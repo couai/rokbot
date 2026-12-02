@@ -1,0 +1,77 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { buildWindowsDelayedInstallCommand, createDesktopUpdater } from '../clients/desktop/updater.mjs';
+
+const script = args => args[args.length - 1];
+
+test('Windows hand-off does not wait on the pid it is about to replace', () => {
+  const cmd = script(buildWindowsDelayedInstallCommand("C:\\Users\\u\\AppData\\RokBot-Setup.exe", 4242));
+  assert.match(cmd, /Wait-Process -Id 4242 -Timeout 30/);
+  // The client quits before PowerShell starts, so a relaunched instance must not be
+  // mistaken for "still running" for the rest of the wait.
+  assert.match(cmd, /Get-Process -Name 'Grok Bot'/);
+  assert.match(cmd, /Start-Process -FilePath 'C:\\Users\\u\\AppData\\RokBot-Setup\.exe' -ArgumentList '\/S','\/LAUNCH'/);
+  // When the pid is gone there is nothing to wait for.
+  const noPid = script(buildWindowsDelayedInstallCommand('C:\\s.exe', 0));
+  assert.doesNotMatch(noPid, /Wait-Process -Id/);
+  assert.match(noPid, /Start-Process/);
+});
+
+test('Windows hand-off passes the profile folder so a failed install can explain itself', () => {
+  const cmd = script(buildWindowsDelayedInstallCommand('C:\\s.exe', 7, { profileDir: "C:\\Users\\o'neil\\AppData\\Roaming\\RokBot Local" }));
+  assert.match(cmd, /\$env:ROKBOT_PROFILE_DIR = 'C:\\Users\\o''neil\\AppData\\Roaming\\RokBot Local'/);
+  assert.match(cmd, /Start-Process/);
+});
+
+test('a failed Windows install shows the installer reason, not a blank "check permissions"', async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'rokbot-win-handoff-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const updates = path.join(dir, 'updates');
+  await fs.promises.mkdir(updates, { recursive: true });
+  const installer = path.join(dir, 'RokBot-1.3.11-x64-Setup.exe');
+  await writeFile(installer, 'stale-bytes');
+  const meta = {
+    version: '1.3.11', kind: 'file', file: installer, size: 11,
+    sha256: 'a'.repeat(64), installAttempt: { fromVersion: '1.3.10', at: Date.now() - 1000 },
+  };
+  await writeFile(path.join(updates, 'pending-stable.json'), JSON.stringify(meta));
+  await writeFile(path.join(updates, 'install-error.json'), JSON.stringify({
+    version: '1.3.11', code: 'permission_denied', message: 'move C:\\Programs\\RokBot\\Grok Bot.exe: Access is denied.', at: Date.now(),
+  }));
+  const updater = createDesktopUpdater({
+    appVersion: '1.3.10', platformId: 'win32-x64', profileDir: dir, retryDelayMs: 5,
+    config: { updateUrl: 'https://updates.invalid', updatePublicKey: 'x' },
+    fetchImpl: async () => { throw new Error('offline'); },
+  });
+  const status = updater.status();
+  assert.equal(status.state.type, 'idle');
+  assert.match(status.state.lastCheck.errorMessage, /Access is denied/);
+  assert.doesNotMatch(status.state.lastCheck.errorMessage, /请检查应用安装目录权限/);
+  assert.equal(status.state.lastCheck.failure.kind, 'permission_denied');
+});
+
+test('a failed Windows install with no recorded reason points at the log, not at "permissions"', async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'rokbot-win-nolog-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const updates = path.join(dir, 'updates');
+  await fs.promises.mkdir(updates, { recursive: true });
+  const installer = path.join(dir, 'RokBot-1.3.11-x64-Setup.exe');
+  await writeFile(installer, 'stale-bytes');
+  await writeFile(path.join(updates, 'pending-stable.json'), JSON.stringify({
+    version: '1.3.11', kind: 'file', file: installer, size: 11,
+    sha256: 'a'.repeat(64), installAttempt: { fromVersion: '1.3.10', at: Date.now() - 1000 },
+  }));
+  const updater = createDesktopUpdater({
+    appVersion: '1.3.10', platformId: 'win32-x64', profileDir: dir, retryDelayMs: 5,
+    config: { updateUrl: 'https://updates.invalid', updatePublicKey: 'x' },
+    fetchImpl: async () => { throw new Error('offline'); },
+  });
+  const message = updater.status().state.lastCheck.errorMessage;
+  assert.match(message, /1\.3\.11 安装失败/);
+  assert.match(message, /install-error\.json/);
+  assert.doesNotMatch(message, /请检查应用安装目录权限/);
+});

@@ -10,24 +10,31 @@ export class ConnectorMcp {
     this.sessions = new Map();
   }
   async close(id) {
-    const pending = this.sessions.get(id);
-    this.sessions.delete(id);
-    if (pending) {
-      const client = await pending.catch(() => null);
-      await client?.close().catch(() => {});
-    }
+    const keys = [...this.sessions.keys()].filter(key => key === id || key.startsWith(`${id}#`));
+    await Promise.all(keys.map(async key => {
+      const pending = this.sessions.get(key);
+      this.sessions.delete(key);
+      if (pending) {
+        const client = await pending.catch(() => null);
+        await client?.close().catch(() => {});
+      }
+    }));
   }
   async shutdown() {
     await Promise.all([...this.sessions.keys()].map((id) => this.close(id)));
   }
-  async client(row) {
+  sessionKey(row, accountKey) {
+    return accountKey ? `${row.id}#${accountKey}` : row.id;
+  }
+  async client(row, accountKey) {
+    const key = this.sessionKey(row, accountKey);
     check(row.enabled && row.installed, 403, "连接器尚未启用或授权");
-    if (!this.sessions.has(row.id)) {
+    if (!this.sessions.has(key)) {
       const pending = (async () => {
         if (row.builtin) return this.builtinClient(row);
         if (row.pluginId && row.pluginRuntime !== 'remote-mcp') {
           const client = await this.pluginClient(row);
-          client.onclose = () => { if (this.sessions.get(row.id) === pending) this.sessions.delete(row.id); };
+          client.onclose = () => { if (this.sessions.get(key) === pending) this.sessions.delete(key); };
           return client;
         }
         const origin = new URL(row.url).origin;
@@ -45,7 +52,7 @@ export class ConnectorMcp {
           );
           const headers = new Headers(init.headers);
           for (const [key, value] of Object.entries(
-            await this.oauth.headers(row),
+            await this.oauth.headers(row, accountKey),
           ))
             headers.set(key, value);
           return fetch(input, {
@@ -77,21 +84,21 @@ export class ConnectorMcp {
           throw new Error("MCP 连接失败，请检查服务地址、传输类型和授权");
         }
         client.onclose = () => {
-          if (this.sessions.get(row.id) === pending)
-            this.sessions.delete(row.id);
+          if (this.sessions.get(key) === pending)
+            this.sessions.delete(key);
         };
         return client;
       })();
-      this.sessions.set(row.id, pending);
+      this.sessions.set(key, pending);
       pending.catch(() => {
-        if (this.sessions.get(row.id) === pending) this.sessions.delete(row.id);
+        if (this.sessions.get(key) === pending) this.sessions.delete(key);
       });
     }
-    return this.sessions.get(row.id);
+    return this.sessions.get(key);
   }
-  async tools(id) {
+  async tools(id, { accountKey, persist = true } = {}) {
     const row = this.store.find(id), tools = [];
-    let client = await this.client(row);
+    let client = await this.client(row, accountKey);
     let cursor;
     for (let page = 0; page < 20; page++) {
       let result;
@@ -99,7 +106,7 @@ export class ConnectorMcp {
       catch (error) {
         if (!row.pluginId || error.status !== 404 || cursor) throw error;
         // Only discovery is replayed after an idle container has been reclaimed.
-        await this.close(id); client = await this.client(row);
+        await this.close(id); client = await this.client(row, accountKey);
         result = await client.listTools(undefined, { timeout: 20_000 });
       }
       for (const tool of result.tools) {
@@ -117,6 +124,7 @@ export class ConnectorMcp {
       if (!cursor) break;
     }
     check(!cursor, 502, "MCP 工具分页过多");
+    if (!persist) return tools;
     await this.store.update(
       row,
       () => {
@@ -134,7 +142,7 @@ export class ConnectorMcp {
     );
     return tools;
   }
-  async call(id, name, args) {
+  async call(id, name, args, { accountKey } = {}) {
     const row = this.store.find(id);
     check(
       typeof name === "string" &&
@@ -145,7 +153,7 @@ export class ConnectorMcp {
       "MCP 工具请求无效",
     );
     check(!row.disabledTools.includes(name), 403, "此工具已禁用");
-    const tools = row.tools.length ? row.tools : await this.tools(id);
+    const tools = row.tools.length ? row.tools : await this.tools(id, { accountKey });
     check(
       tools.some((t) => t.name === name),
       404,
@@ -153,7 +161,7 @@ export class ConnectorMcp {
     );
     try {
       return await (
-        await this.client(row)
+        await this.client(row, accountKey)
       ).callTool({ name, arguments: args }, undefined, { timeout: 60_000 });
     } catch {
       return {

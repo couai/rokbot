@@ -22,6 +22,9 @@ export async function adminExtensions(request, response, path, { harness, skills
   if (path === '/admin/api/execution/test' && method === 'POST') {
     sendJson(response, 200, await executionNode.test(await jsonBody(request))); return true;
   }
+  if (path === '/admin/api/execution/instabox' && method === 'POST') {
+    sendJson(response, 200, await executionNode.onboardInstabox(await jsonBody(request))); return true;
+  }
   if (path === '/admin/api/harness') {
     if (method === 'GET') { sendJson(response, 200, harness.current()); return true; }
     if (method === 'PUT') { sendJson(response, 200, await harness.save(await jsonBody(request))); return true; }

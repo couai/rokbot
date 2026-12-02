@@ -39,7 +39,7 @@
 
 | 会话列表与对话 | Bot 的电脑：实时桌面画面 |
 | --- | --- |
-| <img src="images/rokbot-web-desktop.png" width="420" alt="桌面布局：会话按待处理、未读、已读分组，右侧是运维助手的巡检结果" /> | <img src="images/rokbot-client-live-vnc.png" width="420" alt="对话旁边显示 Bot 电脑的实时画面" /> |
+| <img src="images/rokbot-web-desktop.png" width="420" alt="桌面布局：会话按待处理、进行中、未读、已读分组，右侧是运维助手的巡检结果" /> | <img src="images/rokbot-client-live-vnc.png" width="420" alt="对话旁边显示 Bot 电脑的实时画面" /> |
 
 ## 管理页
 

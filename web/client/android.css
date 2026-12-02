@@ -1374,6 +1374,19 @@ html.rokbot-phone .rokbot-bot-profile__avatar img {
   width: 88px !important;
   height: 88px !important;
 }
+html.rokbot-phone .rokbot-bot-profile__avatar-fallback {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 88px;
+  height: 88px;
+  border-radius: 26px;
+  background: var(--rokbot-fill-3);
+  color: var(--rokbot-label);
+  font-size: 34px;
+  font-weight: 600;
+  opacity: 0.8;
+}
 html.rokbot-phone .rokbot-bot-profile__name {
   margin: 0;
   font-size: 22px;

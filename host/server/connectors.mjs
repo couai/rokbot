@@ -3,6 +3,14 @@ export { mobileConnectorMethods } from "./connectors-mobile.mjs";
 import { ConnectorStore, numericId } from "./connectors-store.mjs";
 import { ConnectorOAuth } from "./connectors-oauth.mjs";
 import { ConnectorMcp } from "./connectors-mcp.mjs";
+import { OAuthAppDirectory, findOAuthApp, OAUTH_APPS } from "./oauth-app-catalog.mjs";
+import { numericId as numericIdOf } from "./connectors-store.mjs";
+
+/** Every directory entry with its persisted state (if it was added). */
+function findOAuthAppRows(service) {
+  const states = new Map((service.store.data.oauthApps ?? []).map(row => [row.id, row]));
+  return OAUTH_APPS.flatMap(app => app.entries.map(entry => ({ app, entry, state: states.get(entry.id) })));
+}
 import { check } from "./security.mjs";
 
 export const connectorApiMethods = new Set([
@@ -20,6 +28,16 @@ export const connectorApiMethods = new Set([
   "setMcpCustomInstructions",
   "listMcpServerTools",
   "toggleMcpToolDisabled",
+  "listOAuthApps",
+  "getOAuthApp",
+  "addOAuthApp",
+  "removeOAuthApp",
+  "setOAuthAppTool",
+  "renameOAuthAppAccount",
+  "removeOAuthAppAccount",
+  "setOAuthAppActiveAccount",
+  "setOAuthAppClient",
+  "setOAuthAppToken",
 ]);
 const identifier = (row) => `host-${row.id}`;
 export class Connectors {
@@ -29,6 +47,7 @@ export class Connectors {
       ...options,
       changed: (id) => this.mcp.close(id),
     });
+    this.oauthDirectory = new OAuthAppDirectory(this);
     this.mcp = new ConnectorMcp(this.store, this.oauth);
   }
   async load() {
@@ -38,8 +57,29 @@ export class Connectors {
   close() {
     return this.mcp.shutdown();
   }
+  /** Directory entries as discovery cards: "add" until added, never "connected" (see preview()). */
+  directoryCatalog(locale = "zh-CN") {
+    return findOAuthAppRows(this).map(({ app, entry, state }) => {
+      const name = typeof entry.name === "string" ? entry.name : entry.name[locale] ?? entry.name.en;
+      return {
+        id: numericId(entry.id),
+        appId: entry.id,
+        name,
+        displayName: name,
+        description: entry.reauthDescription?.[locale] ?? entry.reauthDescription?.en ?? "",
+        category: entry.category,
+        iconUrl: entry.iconDataUrl,
+        connectors: [],
+        nightshiftRequirement: { vpn: false, reportData: false, proxy: false },
+        skills: [],
+        fields: entry.discovery || entry.builtinPending ? [] : [
+          { key: "secret", type: "string", label: "OAuth Client ID", isRequired: !state?.clientId, isSecret: true },
+        ],
+      };
+    });
+  }
   catalog() {
-    return this.store.data.connectors
+    return [...this.store.data.connectors
       .filter((row) => row.enabled)
       .map((row) => ({
         id: numericId(row.id),
@@ -62,7 +102,7 @@ export class Connectors {
               },
             ]
           : [],
-      }));
+      })), ...this.directoryCatalog()];
   }
   effective() {
     return this.store.data.connectors
@@ -153,9 +193,21 @@ export class Connectors {
     check(typeof id === "string", 400, "连接器 ID 无效");
     return this.store.find(id.startsWith("host-") ? id.slice(5) : id);
   }
+  /** Directory rows resolve by directory id; unknown ids fall back to connectors. */
+  resolve(id) {
+    check(typeof id === "string", 400, "连接器 ID 无效");
+    const plain = id.startsWith("host-") ? id.slice(5) : id;
+    return this.store.findConnector(plain) ?? this.store.findOAuthApp(plain) ?? this.store.find(plain);
+  }
   async authorize(id, input, origin, actor) {
     const row = this.resolve(id);
     check(row.enabled, 400, "连接器已停用");
+    if (row.oauthApp) {
+      if (row.auth.type === "pending") {
+        check(false, 409, "此应用由官方客户端负责授权，RokBot Host 暂不能代为完成连接");
+      }
+      return this.oauth.begin(row.id, origin, actor, input.returnTo ?? "client", input.accountKey);
+    }
     if (row.pluginId && row.pluginRuntime !== 'remote-mcp') {
       await this.plugins.configure(row.pluginId, input.values ?? {}, { install: true });
       if (row.auth.type === 'none') return { ok: true, connector: this.store.public(this.resolve(id)) };
@@ -171,7 +223,7 @@ export class Connectors {
         actor,
         input.returnTo ?? "client",
       );
-    if (row.auth.type !== "none") {
+    if (row.auth.type !== "none" && row.auth.type !== "pending") {
       check(
         typeof input.secret === "string" &&
           input.secret.length > 0 &&
@@ -192,8 +244,15 @@ export class Connectors {
     await this.mcp.close(row.id);
     return { ok: true, connector: this.store.public(row) };
   }
-  async disconnect(id) {
+  async disconnect(id, accountKey) {
     const row = this.resolve(id);
+    if (row.oauthApp) {
+      if (accountKey !== undefined) return this.removeOAuthAppAccount(row.id, accountKey);
+      for (const account of row.accounts.items) await this.store.updateAccount(row.id, account.key, { credential: undefined, connectedAt: undefined });
+      await this.store.updateAccount(row.id, null, { installed: false, connectionStatus: "unchecked" });
+      await this.mcp.close(row.id);
+      return { ok: true };
+    }
     await this.store.mutate((data) => {
       row.installed = false;
       row.connectionStatus = "unchecked";
@@ -207,6 +266,169 @@ export class Connectors {
     });
     await this.mcp.close(row.id);
     return { ok: true };
+  }
+  /**
+   * Directory entries follow the official connected-apps verbs: detail, add,
+   * authorize (browser consent), disconnect, and per-tool switches on the
+   * shared connector route so every client reaches them the same way.
+   */
+  async oauthAppRoute(role, method, row, parts, input, origin, actor) {
+    check(role === "admin", 403, "仅管理员可以管理应用目录");
+    const view = this.oauthDirectory.view(row.id);
+    if (parts.length === 1) {
+      if (method === "DELETE") return this.oauthDirectory.remove(row.id);
+      check(method === "POST", 405, "不支持此操作");
+      return { ok: true, app: view };
+    }
+    if (parts[1] === "authorize") return this.authorize(row.id, input, origin, actor);
+    if (parts[1] === "disconnect") return this.disconnect(row.id, input?.accountKey);
+    if (parts[1] === "test") return this.test(row.id);
+    if (parts[1] === "tools" && method === "POST") return this.oauthDirectory.setTool(row.id, input?.toolName, input?.enabled);
+    if (parts[1] === "client" && method === "POST") return this.setOAuthAppClient(row.id, input);
+    if (parts[1] === "token" && method === "POST") return this.setOAuthAppToken(row.id, input?.token);
+    if (parts[1] === "accounts") {
+      if (method === "PUT") return this.setOAuthAppActiveAccount(row.id, input?.accountKey);
+      if (method === "DELETE") return this.removeOAuthAppAccount(row.id, input?.accountKey);
+    }
+    check(false, 404, "应用操作不存在");
+  }
+  /** Every state except "connected" is reported as added-but-needs-auth. */
+  preview(id, { origin, deployOrigin } = {}) {
+    const row = this.store.data.oauthApps.find(item => item.id === id);
+    check(row, 404, "应用尚未添加");
+    const view = this.oauthDirectory.view(id);
+    const redirectUri = OAuthAppDirectory.normalizeDeployOrigin(deployOrigin ?? origin);
+    const account = (row.accounts?.items ?? []).find(item => item.sealedCredential);
+    const available = Boolean(account) && (view.tools ?? []).some(tool => !(row.disabledTools ?? []).includes(tool.name)) && !row.builtinPending;
+    return {
+      id: numericIdOf(id),
+      appId: id,
+      name: typeof view.name === "string" ? view.name : view.name.en,
+      status: available ? "connected" : "needs_auth",
+      state: row.builtinPending ? "product_managed" : available ? "connected" : "needs_auth",
+      ...(redirectUri ? { redirectUri: `${redirectUri}/connectors/oauth/callback` } : {}),
+      ...(available ? {} : { statusDetail: { kind: row.builtinPending ? "product_managed" : "authentication_required" } }),
+      note: row.builtinPending ? "This app is authorized by the product client; add it there to connect." : row.accounts?.items.length ? "Added but not authenticated yet: Added is not Connected." : "Not added yet.",
+    };
+  }
+  setOAuthAppClient(id, input) {
+    const row = this.oauthDirectory.row(id);
+    check(!row.builtinPending, 409, "此应用由官方客户端负责授权");
+    const found = findOAuthApp(id).entry;
+    check(!found.discovery, 400, "此应用通过动态客户端注册获取 Client ID");
+    const clientId = typeof input?.clientId === "string" ? input.clientId.trim() : "";
+    check(clientId.length <= 512 && !/[\0\r\n]/.test(clientId), 400, "Client ID 无效");
+    if (input?.clientSecret !== undefined) {
+      check(typeof input.clientSecret === "string" && input.clientSecret.length <= 8192 && !/[\0\r\n]/.test(input.clientSecret), 400, "Client Secret 无效");
+    }
+    return this.store.updateAccount(id, null, { clientId, clientConfiguredAt: Date.now() }).then(() => {
+      if (input?.clientSecret !== undefined) return this.store.updateAccount(id, null, { clientSecret: this.store.seal(input.clientSecret) });
+    }).then(() => this.oauthDirectory.view(id));
+  }
+  /**
+   * Manual access token for providers that do not hand one out through a web
+   * callback (GitHub OAuth Apps). Stored sealed in the same per-account slot.
+   */
+  async setOAuthAppToken(id, token) {
+    const row = this.oauthDirectory.row(id);
+    check(!row.builtinPending, 409, "此应用由官方客户端负责授权");
+    check(typeof token === "string" && token.length > 0 && token.length <= 16384 && !/[\r\n\0]/.test(token), 400, "请输入有效的访问令牌");
+    const key = this.activeAccount(id) ?? this.oauth.nextAccountKey(this.store.findOAuthApp(id));
+    check(key, 400, "账号数量已达上限");
+    await this.store.mutate((data) => {
+      const state = data.oauthApps.find(item => item.id === id);
+      if (!state.accounts || !Array.isArray(state.accounts.items)) state.accounts = { next: this.oauth.nextAccountKey(this.store.findOAuthApp(id)), items: [] };
+      let account = state.accounts.items.find(item => item.key === key);
+      if (!account) {
+        account = { key, label: "", createdAt: Date.now() };
+        state.accounts.items.push(account);
+      }
+      const index = state.accounts.items.indexOf(account);
+      state.accounts.items[index] = { ...account, sealedCredential: this.store.seal(ConnectorOAuth.pastedToken(token)) };
+      state.installed = true;
+      state.connectionStatus = "unchecked";
+    }, { configuration: false });
+    await this.mcp.close(id);
+    return this.oauthDirectory.view(id);
+  }
+  async renameOAuthAppAccount(id, key, label) {
+    const row = this.oauthDirectory.row(id);
+    check(row.accounts?.items.some(item => item.key === key), 404, "账号不存在");
+    const value = OAuthAppDirectory.accountLabel(label);
+    await this.store.updateAccount(id, key, { label: value });
+    return this.oauthDirectory.view(id);
+  }
+  async removeOAuthAppAccount(id, key) {
+    const row = this.oauthDirectory.row(id);
+    check(row.accounts?.items.some(item => item.key === key), 404, "账号不存在");
+    await this.store.patchOAuthApp(id, current => ({
+      ...current,
+      accounts: { ...current.accounts, items: current.accounts.items.filter(item => item.key !== key) },
+      installed: current.accounts.items.some(item => item.key !== key && item.sealedCredential),
+    }), { configuration: false });
+    await this.store.mutate(data => {
+      for (const [server, active] of Object.entries(data.accountPreferences ?? {})) {
+        if (active === key && server === `host-${id}`) delete data.accountPreferences[server];
+      }
+    }, { configuration: false });
+    await this.mcp.close(id);
+    return this.oauthDirectory.view(id);
+  }
+  async setOAuthAppActiveAccount(id, key) {
+    const row = this.oauthDirectory.row(id);
+    check(row.accounts?.items.some(item => item.key === key), 404, "账号不存在");
+    await this.store.mutate(data => { data.accountPreferences ??= {}; data.accountPreferences[`host-${id}`] = key; }, { configuration: false });
+    return this.oauthDirectory.view(id);
+  }
+  /**
+   * Which labelled account a Bot uses: an explicit choice, otherwise the
+   * oldest connected one, so a fresh consent is usable without extra setup.
+   */
+  activeAccount(id) {
+    const row = this.store.findOAuthApp(id);
+    const items = row?.accounts?.items ?? [];
+    const key = this.store.data.accountPreferences?.[`host-${id}`];
+    if (items.some(item => item.key === key)) return key;
+    return items.filter(item => item.sealedCredential).sort((a, b) => (a.connectedAt ?? 0) - (b.connectedAt ?? 0))[0]?.key;
+  }
+  accounts() {
+    return (this.store.data.oauthApps ?? []).map(row => ({ serverIdentifier: `host-${row.id}`, id: numericIdOf(row.id),
+      accounts: (row.accounts?.items ?? []).map(({ sealedCredential, ...rest }) => ({ ...rest, hasToken: Boolean(sealedCredential) })) }));
+  }
+  /**
+   * Directory entries in the connected-app list. Only an authenticated account
+   * with at least one enabled tool is "connected"; anything else is needs_auth.
+   */
+  directoryServers(origin) {
+    return findOAuthAppRows(this).filter(({ state }) => state).map(({ entry }) => {
+      const row = this.store.findOAuthApp(entry.id);
+      const preview = this.preview(entry.id, { origin });
+      return {
+        id: numericIdOf(entry.id),
+        name: entry.id,
+        serverIdentifier: identifier(row),
+        rowServerIdentifier: identifier(row),
+        pluginId: numericIdOf(entry.id),
+        accountKey: this.activeAccount(entry.id) ?? "default",
+        singleAccount: false,
+        transport: "http",
+        url: row.url,
+        toolCount: (row.tools ?? []).filter(tool => !(row.disabledTools ?? []).includes(tool.name)).length,
+        disabledToolCount: (row.disabledTools ?? []).length,
+        isTeamServer: false,
+        customInstructions: row.customInstructions,
+        status: preview.status === "connected" ? "connected" : "needsAuth",
+        ...(preview.statusDetail ? { statusDetail: preview.statusDetail } : {}),
+        accounts: row.accounts.items.map(({ sealedCredential, ...rest }) => ({ ...rest, hasToken: Boolean(sealedCredential) })),
+        activeAccountKey: this.activeAccount(entry.id) ?? null,
+      };
+    });
+  }
+  /** The official client's "Tool permissions" switch; writes the same call the Bot runtime honours. */
+  oauthAppPermission(id) {
+    const row = this.store.data.oauthApps?.find(item => item.id === id);
+    return { serverIdentifier: `host-${id}`, serverId: numericIdOf(id), tools: [], disabledTools: [...(row?.disabledTools ?? [])], policy: { tools: {} },
+      accounts: (row?.accounts?.items ?? []).map(({ sealedCredential, ...rest }) => ({ ...rest, hasToken: Boolean(sealedCredential) })) };
   }
   async test(id) {
     try {
@@ -247,7 +469,11 @@ export class Connectors {
         connectors: this.store.data.connectors
           .filter((row) => role === "admin" || row.enabled)
           .map((row) => this.store.public(row)),
-        redirectUri: new URL("/connectors/oauth/callback", origin).href,
+        // The callback is shown even when it falls back to loopback; the status says why it will be refused.
+        redirectUri: this.oauthDirectory.list({ origin, deployOrigin: this.oauth.deployOrigin() }).redirectUri,
+        deploy: this.oauthDirectory.deployStatus({ origin, deployOrigin: this.oauth.deployOrigin() }),
+        ...(role === "admin" ? { oauthApps: this.store.data.oauthApps.map(row => this.oauthDirectory.view(row.id)),
+          categories: this.oauthDirectory.list({ origin, deployOrigin: this.oauth.deployOrigin() }).categories } : {}),
       };
     if (!parts.length && method === "POST") {
       check(role === "admin", 403, "仅管理员可以添加连接器");
@@ -256,6 +482,7 @@ export class Connectors {
     check(parts.length > 0, 405, "不支持此操作");
     const row = this.resolve(parts[0]);
     check(role === "admin" || row.enabled, 404, "连接器不存在");
+    if (row.oauthApp) return this.oauthAppRoute(role, method, row, parts, input, origin, actor);
     if (parts.length === 1) {
       if (method === "GET") return this.store.public(row);
       check(role === "admin", 403, "仅管理员可以修改连接器定义");
@@ -283,7 +510,25 @@ export class Connectors {
     check(false, 404, "连接器操作不存在");
   }
   async original(method, args = {}, origin, actor) {
-    if (method === "getMcpState") return this.state();
+    if (method === "listOAuthApps")
+      return this.oauthDirectory.list({ origin, deployOrigin: this.oauth.deployOrigin(), locale: args.locale });
+    if (method === "addOAuthApp") {
+      const before = this.store.data.oauthApps.some(row => row.id === args.appId);
+      return this.oauthDirectory.add(args.appId).then(result => ({ created: !before, app: result.app }));
+    }
+    if (method === "removeOAuthApp") return this.oauthDirectory.remove(args.appId);
+    if (method === "getOAuthApp") return this.oauthDirectory.view(args.appId);
+    if (method === "setOAuthAppTool")
+      return this.oauthDirectory.add(args.appId).then(() => this.oauthDirectory.setTool(args.appId, args.toolName, args.enabled));
+    if (method === "setOAuthAppClient")
+      // Configuring the client implies the user kept the entry: make sure it is in the list.
+      return this.oauthDirectory.add(args.appId).then(() => this.setOAuthAppClient(args.appId, args));
+    if (method === "setOAuthAppToken") return this.setOAuthAppToken(args.appId, args.token);
+    if (method === "renameOAuthAppAccount") return this.renameOAuthAppAccount(args.appId, args.accountKey, args.label);
+    if (method === "removeOAuthAppAccount") return this.removeOAuthAppAccount(args.appId, args.accountKey);
+    if (method === "setOAuthAppActiveAccount") return this.setOAuthAppActiveAccount(args.appId, args.accountKey);
+    if (method === "getMcpState")
+      return { servers: [...this.state().servers.filter(server => !findOAuthApp(server.name)), ...this.directoryServers(origin)] };
     if (method === "getMcpCatalog") return this.catalog();
     if (method === "getEffectiveMcpPlugins") return this.effective();
     if (method === "getMcpPluginLogo") {
@@ -323,6 +568,8 @@ export class Connectors {
       return this.state();
     }
     if (method === "authenticateMcpServer") {
+      if (row.oauthApp && row.auth.type === "pending")
+        check(false, 409, "此应用由官方客户端负责授权，RokBot Host 暂不能代为完成连接");
       if (row.auth.type !== "oauth2")
         return row.auth.type === "none" || row.credential
           ? { status: "already-authenticated", serverName: row.name }
@@ -409,13 +656,20 @@ export class Connectors {
           const row = this.resolve(id);
           let tools = [],
             status = "needsAuth";
-          if (row.auth.type === "none" || row.credential) {
+          const accountKey = row.oauthApp ? this.activeAccount(row.id) : undefined;
+          const accounts = row.oauthApp ? row.accounts.items.filter(item => item.sealedCredential) : [];
+          if (row.auth.type === "none" || row.credential || accounts.length) {
             try {
-              tools = await this.mcp.tools(row.id);
+              tools = await this.mcp.tools(row.id, { accountKey });
               status = "connected";
             } catch {
               status = "error";
             }
+          }
+          if (row.oauthApp) {
+            // Already classified at build time; discovery belongs to the connect step.
+            if (!tools.length) tools = (row.builtinPending ? [] : this.store.oauthAppTools(row.id));
+            tools = tools.filter(tool => !(row.disabledTools ?? []).includes(tool.name));
           }
           return {
             serverIdentifier: identifier(row),
@@ -458,6 +712,8 @@ export class Connectors {
           ? args.toolName.slice(prefix.length)
           : args.toolName,
         args.args,
+        // Sessions are per account, so a labelled account can be selected per call.
+        { accountKey: row.oauthApp ? (args.accountKey ?? this.activeAccount(row.id)) : undefined },
       );
     }
     check(false, 404, "内部连接器方法不存在");

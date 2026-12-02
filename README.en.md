@@ -52,6 +52,30 @@
 | An API key for a model service | Any service compatible with OpenAI Chat Completions, OpenAI Responses or Anthropic Messages |
 | Node.js 22.12+ | Only for step 3, which builds the web client |
 
+### Recommended configuration
+
+For one Host running a single Bot for personal or family use, **2 cores and 4 GB RAM** is the floor and **4 cores and 8 GB RAM** is the recommendation. Both numbers come from deploying from scratch on a 2C4G and a 4C8G VM and running the full feature pass (pairing, attachments, two real conversations, cancel, history after restart), plus the measured footprint of a production instance over about a week: Host peak 0.9 GB, execution desktop 1.7 GB, and roughly 13 GB for both images together. Two timed runs on 2C2G never finished.
+
+| Resource | Minimum | Recommended | Why |
+| --- | --- | --- | --- |
+| CPU | 2 cores | 4 cores | The first build of the Host and desktop images is the heaviest step |
+| Memory | 4 GB | 8 GB | About 0.9 GB for the Host and 1.7 GB for the desktop, leaving room for the build and the system |
+| Disk | 20 GB free | 40 GB free | Around 13 GB of images plus build cache, volumes and backups |
+
+A few settings decide the footprint directly. They live in `~/rokbot/.env`, which `python3 deploy.py init` writes:
+
+| Variable | Default | When to change it |
+| --- | --- | --- |
+| `ROKBOT_LISTEN_ADDRESS` | `127.0.0.1` | Set it to the server's LAN address when other devices should connect; behind a firewall `0.0.0.0` works, but published Docker ports bypass ufw |
+| `ROKBOT_BOX_SHM_SIZE` | `1gb` | Raise it when Bots drive a browser or other heavy desktop work, otherwise Chrome tends to crash |
+| `ROKBOT_BOX_MEM_LIMIT` | `0` (unlimited) | Cap the execution desktop, for example `4g`, when the machine also runs other things |
+| `ROKBOT_PUBLIC_URL` / `ROKBOT_WEB_PUBLIC_URL` | empty | The address clients should use; `init --public-url` usually writes these |
+| `TZ` | `Asia/Singapore` | Set your own zone, for example `Asia/Shanghai` |
+
+There is no `ROKBOT_BOX_CPU_LIMIT`; to limit CPU, add `cpus` to the `box` service in `host/release/compose.yaml`.
+
+In short: start at 4 cores and 8 GB when you can; a 2C4G machine still works, just do not stack other clients and services on top of it.
+
 ### 1. Deploy the Host
 
 ```bash
@@ -114,15 +138,23 @@ Full steps are in [docs/AI-INSTALL.en.md](docs/AI-INSTALL.en.md) and [docs/faq.e
 <details>
 <summary><strong>Use the <code>rokbot</code> CLI instead of <code>deploy.py</code></strong></summary>
 
-`rokbot` puts deployment, admin setup, environment checks, update and rollback, and local packing behind one command. It needs only Node.js 20+ and calls the same `host/deploy.py` underneath. Install it from your clone:
+`rokbot` puts deployment, admin setup, environment checks, update and rollback, and local packing behind one command. It needs only Node.js 20+ and calls the same `host/deploy.py` underneath. It is published to npm, so you do not have to clone the repository first:
 
 ```bash
-bash scripts/install-cli.sh        # link rokbot into ~/.local/bin
-rokbot doctor                      # check Node, Docker, ports, disk and certificates
-rokbot init --mode source          # wizard: source mode, writes the config
-rokbot up                          # start the Host and the execution desktop
-rokbot admin                       # set the admin password for the first time
+npx rokbot doctor                  # check Node, Docker, ports, disk and certificates
+npx rokbot init --mode source      # wizard: source mode, writes the config
+npx rokbot up                      # start the Host and the execution desktop
+npx rokbot admin                   # set the admin password for the first time
 ```
+
+For regular use, install it globally and then call `rokbot` directly:
+
+```bash
+npm i -g rokbot
+rokbot --version
+```
+
+You can also stay in the source tree and run `bash scripts/install-cli.sh`, which links `rokbot` into `~/.local/bin`.
 
 Image mode needs Host and box images that you supply yourself (this repository publishes no images); source mode does not. See the [CLI guide](docs/cli.md) (Chinese) for everything else.
 
@@ -306,7 +338,7 @@ Open a group for the details and screenshots.
 <summary><img src="docs/images/icons/terminal.svg" width="18" height="18" alt="" /> <strong>rokbot CLI</strong>: deploy, update, roll back and pack with one command</summary>
 
 - **One command for operations:** `rokbot` covers deployment, admin setup, environment checks, update and rollback, and local packing. It needs only Node.js 20+ and has no third-party dependencies.
-- **Install once:** run `bash scripts/install-cli.sh` in your clone to link `rokbot` into `~/.local/bin`, then use `rokbot doctor`, `rokbot init`, `rokbot up` and `rokbot update`.
+- **Install once:** `npm i -g rokbot` for a global install, or skip installing and run `npx rokbot`; from the source tree you can also run `bash scripts/install-cli.sh` to link it into `~/.local/bin`. Then use `rokbot doctor`, `rokbot init`, `rokbot up` and `rokbot update`.
 - **Updates you can undo:** each update backs up first and records a rollback point, so `rokbot rollback` takes you back; see the [CLI guide](docs/cli.md) (Chinese).
 
 </details>

@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs';
 import { cp, readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
 
-export const APP_DISPLAY_NAME = 'RokBot Local';
+export const APP_DISPLAY_NAME = 'RokBot';
 export const APP_USER_MODEL_ID = 'dev.rokbot.local';
 export const PROFILE_DISPLAY_PATH = '%APPDATA%\\RokBot Local';
 export const WINDOWS_PE_VERSION_STRINGS = {
@@ -11,7 +11,7 @@ export const WINDOWS_PE_VERSION_STRINGS = {
   FileDescription: APP_DISPLAY_NAME,
   CompanyName: 'RokBot',
   InternalName: APP_DISPLAY_NAME,
-  OriginalFilename: 'RokBot Local.exe',
+  OriginalFilename: 'RokBot.exe',
   LegalCopyright: 'RokBot',
 };
 const RENDERER_APP_ICON_RE = /^app-icon-[^/]+\.png$/;

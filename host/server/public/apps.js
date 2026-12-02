@@ -3,6 +3,7 @@ import { $, node, item, badge, menu, empty, button, toggle, confirmAction, dialo
 import { icon } from './icons.js';
 import { createConnectorForm } from './connector-form.js';
 import { appCopy, createAppPackage } from './app-package.js';
+import { createOAuthAppsEditor } from './oauth-apps-editor.js';
 
 const statusNames = { connected: '已授权', needs_auth: '需要授权', disconnected: '未连接', error: '连接错误' };
 
@@ -10,6 +11,7 @@ export function createApps(context) {
   const { api, toast, act } = context;
   $('[data-panel=apps]').innerHTML = html(`<header class="page-header"><h1>应用</h1><div class="page-actions"><button id="refresh-connectors" class="icon-btn" type="button" aria-label="刷新">${icon('refresh')}</button><button id="app-import" class="btn" type="button">导入</button><button id="add-connector" class="btn btn-primary" type="button">添加应用</button></div></header>
     <section class="section"><p id="connectors-error" class="error" role="alert" hidden></p><div id="connector-list" class="card"></div></section>
+    <div id="oauth-apps-host"></div>
     <section id="preset-connectors-section" class="section">
       <div class="section-head"><h2 class="section-title">开源 MCP 预置</h2><p class="section-hint">本地运行的常用开源 MCP 预置，默认全部关闭；开启前会提示可访问范围。</p></div>
       <div id="preset-connector-list" class="card"></div>
@@ -35,6 +37,7 @@ export function createApps(context) {
   const presetDialog = dialog($('#preset-enable-dialog'));
   const editor = createConnectorForm({ ...context, onSave: load, getRedirectUri: () => redirectUri });
   const packages = createAppPackage({ ...context, onSave: load });
+  const oauthApps = createOAuthAppsEditor({ ...context, onSave: load });
 
   async function run(app, action) {
     const id = encodeURIComponent(app.id), name = appCopy(app.name), endpoint = `/admin/api/apps/${id}`;
@@ -189,6 +192,7 @@ export function createApps(context) {
       const presets = Array.isArray(result.presets) ? result.presets : [];
       $('#preset-connectors-section').hidden = presets.length === 0;
       $('#preset-connector-list').replaceChildren(...presets.map(presetRow));
+      await oauthApps.load();
     } catch (error) { errorText('#connectors-error', error); }
     finally { pending = false; }
   }
@@ -224,5 +228,5 @@ export function createApps(context) {
       } catch (error) { errorText('#preset-enable-error', error); }
     });
   });
-  return { load, reset() { redirectUri = ''; authorizing = null; enablingPreset = null; editor.reset(); packages.reset(); authorizeDialog.close(); presetDialog.close(); $('#connector-list').replaceChildren(); $('#preset-connector-list').replaceChildren(); } };
+  return { load, reset() { oauthApps.reset(); redirectUri = ''; authorizing = null; enablingPreset = null; editor.reset(); packages.reset(); authorizeDialog.close(); presetDialog.close(); $('#connector-list').replaceChildren(); $('#preset-connector-list').replaceChildren(); } };
 }

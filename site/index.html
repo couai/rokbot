@@ -174,10 +174,10 @@
 
     <div class="container hero-grid">
       <div class="hero-copy">
-        <a class="kicker-pill" href="#whatsnew">
+        <a class="kicker-pill" href="#whatsnew-1201">
           <i class="pulse-dot" aria-hidden="true"></i>
-          <span lang="zh">11 月 28 日更新 · Bot 详情页 · 设置分组导航 · 输入建议</span>
-          <span lang="en">Nov 28 update · Bot details · Grouped settings · Suggestions</span>
+          <span lang="zh">12 月 1 日更新 · 自动放行规则 · 生图交付 · 库同步容错</span>
+          <span lang="en">Dec 1 update · Auto-approve rules · image delivery · resilient library sync</span>
           <svg class="ico ico-13" aria-hidden="true"><use href="#i-arrow-right"></use></svg>
         </a>
         <h1>
@@ -269,7 +269,7 @@
         <div class="metric-sub"><span lang="zh">402/408/429/5xx 首字前无感切换</span><span lang="en">Pre-stream failover on 429/5xx</span></div>
       </div>
       <div class="metric-card reveal">
-        <div class="metric-val mono"><span data-count-to="170">170</span></div>
+        <div class="metric-val mono"><span data-count-to="220">220</span></div>
         <div class="metric-label"><span lang="zh">仓库自动化测试文件</span><span lang="en">Automated test suites</span></div>
         <div class="metric-sub"><span lang="zh">覆盖 Host、补丁器与 4 级 E2E 套件</span><span lang="en">Host, patchers &amp; 4-tier E2E suites</span></div>
       </div>
@@ -385,6 +385,81 @@ node web/patchers/patch.mjs --upload http://127.0.0.1:18080</code></pre>
           <h3><span lang="zh">从 Grok Bot 迁移</span><span lang="en">Move from Grok Bot</span><svg class="ico ico-14" aria-hidden="true"><use href="#i-arrow-up-right"></use></svg></h3>
           <p><span lang="zh">把 Bot、记忆、技能和例程搬过来，可预览、可重复执行。</span><span lang="en">Bring your Bots, memories, skills and routines over, with a preview and safe re-runs.</span></p>
         </a>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== WHAT'S NEW (2026-12-01) — BENTO ==================== -->
+  <!-- Shipped on main up to 3f9a81c (tag v2026.12.01). Only what is merged; multi-tenant, the OAuth app directory, Bot-created groups for tools and the Windows installer redesign are not here. -->
+  <section class="section whatsnew-section" id="whatsnew-1201" aria-labelledby="whatsnew1201Heading">
+    <div class="container">
+      <div class="section-head">
+        <span class="section-kicker">What’s new · 2026-12-01</span>
+        <h2 id="whatsnew1201Heading"><span lang="zh">12 月 1 日：自动放行有据可查，生成的图片不再悄悄丢失</span><span lang="en">Dec 1: auto-approve with a paper trail, and generated images no longer vanish</span></h2>
+        <p>
+          <span lang="zh">自动审核可以按规则放行并留审计记录；Bot 生成的图片在每个补丁里都能落到对话；资料库和技能同步失败不再拖慢整轮对话。管理页新增「运行诊断」与「备份与恢复」，Webhook 按 Bot 并发处理，用量报表翻页不再重复计算。</span>
+          <span lang="en">Auto-review can settle approval cards by rule and keeps an audit log; images a Bot generates now land in the chat through every patch; a failed library or skill sync no longer drags the whole turn down. The admin console gains Runtime diagnostics and Backup &amp; restore, webhook events run per Bot in parallel, and usage report pages stop re-summing the range.</span>
+        </p>
+      </div>
+
+      <div class="bento bento-v4">
+        <article class="bento-card v4-wide reveal">
+          <header class="bento-head">
+            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-shield-check"></use></svg></span>
+            <span class="bento-tag mono">Auto-approve</span>
+          </header>
+          <h3><span lang="zh">审批卡片可以按规则放行，每一步都留记录</span><span lang="en">Approval cards settle by rule, every step on record</span></h3>
+          <p><span lang="zh">为自动审核写放行规则：按操作类型、工具、判定结果和操作对象匹配，三种模式可选——关闭、只记日志、直接执行。每次自动处理都写进审计日志；卡片的「始终允许」只放行同一个 Bot 上的同一个具体操作，24 小时后失效。多个常驻 Bot 不必再让人整天点「全部允许」。</span><span lang="en">Write allow rules for auto-review that match on surface, tool kind, decision and target, in one of three modes: off, log only, or apply. Every automatic settlement is written to an audit log, and “always allow” on a card only covers that one exact action on that one Bot for 24 hours. A fleet of always-on Bots no longer needs someone clicking Approve all day.</span></p>
+        </article>
+
+        <article class="bento-card v4-side reveal">
+          <header class="bento-head">
+            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-image"></use></svg></span>
+            <span class="bento-tag mono">Image delivery</span>
+          </header>
+          <h3><span lang="zh">生成的图片，一定回到对话里</span><span lang="en">Generated images always reach the chat</span></h3>
+          <p><span lang="zh">生图的交付流程补进了全部配方的补丁：图片写入、附件挂载和失败回报在各端行为一致，失败时会明确指出卡在哪一步、为什么失败，而不是只显示一句「没有结果」。</span><span lang="en">Image delivery now ships in every recipe patch: writing the file, attaching it to the chat and reporting failures behave the same on every client, and a failure names the stage where it broke instead of just showing “no result”.</span></p>
+        </article>
+
+        <article class="bento-card v4-third reveal">
+          <header class="bento-head">
+            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-folder"></use></svg></span>
+            <span class="bento-tag mono">Library sync</span>
+          </header>
+          <h3><span lang="zh">资料库同步更抗抖动</span><span lang="en">Library sync survives a flaky link</span></h3>
+          <p><span lang="zh">Bot 资料库和技能同步只上传有变化的文件，单次同步有超时上限，每个文件只算一次哈希；同步失败时对话照常继续，不再把整轮卡住。</span><span lang="en">Bot library and skill sync upload only what changed, each sync is bounded by a timeout and every file is hashed once; when a sync fails the turn keeps going instead of stalling.</span></p>
+        </article>
+
+        <article class="bento-card v4-third reveal">
+          <header class="bento-head">
+            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-gauge"></use></svg></span>
+            <span class="bento-tag mono">Usage</span>
+          </header>
+          <h3><span lang="zh">用量报表翻页不再从头算</span><span lang="en">Report pages keep their sums</span></h3>
+          <p><span lang="zh">同一个时间范围在翻页时沿用已算好的合计与趋势，只有在数据真的有变化时才重算；大账本的用量页翻得更快，数字和现算完全一致。</span><span lang="en">Paging through one range reuses the sums and trend already worked out and only re-folds when the data actually changed, so big ledgers page faster while the numbers match a fresh read exactly.</span></p>
+        </article>
+
+        <article class="bento-card v4-third reveal">
+          <header class="bento-head">
+            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-file-text"></use></svg></span>
+            <span class="bento-tag mono">Diagnostics</span>
+          </header>
+          <h3><span lang="zh">运行诊断与脱敏配置备份</span><span lang="en">Runtime diagnostics and redacted backups</span></h3>
+          <p><span lang="zh">管理页「系统设置与日志」新增「运行诊断」和「备份与恢复」：前者只读地列出运行状态、磁盘与各项健康检查，后者按章节导出配置快照，密钥、密码和会话凭据一律不导出。</span><span lang="en">System settings and logs gains Runtime diagnostics and Backup &amp; restore: the first lists runtime state, disk and health checks read-only, the second exports a config snapshot section by section and never includes keys, passwords or session credentials.</span></p>
+        </article>
+      </div>
+
+      <div class="release-strip reveal">
+        <span class="release-strip-label"><span lang="zh">同批其他修复</span><span lang="en">Also fixed</span></span>
+        <span class="release-strip-items">
+          <span><svg class="ico ico-14" aria-hidden="true"><use href="#i-zap"></use></svg><span lang="zh">不同 Bot 的 Webhook 事件并发处理</span><span lang="en">Webhook events of different Bots run in parallel</span></span>
+          <span><svg class="ico ico-14" aria-hidden="true"><use href="#i-monitor"></use></svg><span lang="zh">从对话打开「Bot 的电脑」能连上正确的桌面</span><span lang="en">The Bot computer viewer reaches the right desktop</span></span>
+          <span><svg class="ico ico-14" aria-hidden="true"><use href="#i-bot"></use></svg><span lang="zh">Bot 多了以后会话列表不再超时，头像加载更快</span><span lang="en">Long Bot lists load without timing out, avatars arrive lighter</span></span>
+          <span><svg class="ico ico-14" aria-hidden="true"><use href="#i-upload"></use></svg><span lang="zh">群聊里的图片和文件发给每个成员</span><span lang="en">Room attachments reach every group member</span></span>
+          <span><svg class="ico ico-14" aria-hidden="true"><use href="#i-plat-android"></use></svg><span lang="zh">Android 视频全屏不再闪退，通话挂断不再排队卡住</span><span lang="en">Android video fullscreen and call hang-up fixed</span></span>
+          <span><svg class="ico ico-14" aria-hidden="true"><use href="#i-rotate-cw"></use></svg><span lang="zh">自动更新更稳；失败状态在 Bot 错误条里可见</span><span lang="en">Steadier desktop updates; async failures show in the Bot error tray</span></span>
+        </span>
+        <a class="link-ico" href="https://github.com/hongfaqiu/rokbot/blob/main/docs/releases/2026-11-30.md" rel="noopener"><span lang="zh">完整更新说明</span><span lang="en">Full release notes</span><svg class="ico ico-14" aria-hidden="true"><use href="#i-arrow-up-right"></use></svg></a>
       </div>
     </div>
   </section>
@@ -1532,7 +1607,7 @@ node web/patchers/patch.mjs --upload http://127.0.0.1:18080</code></pre>
         <div class="plat-row">
           <span class="plat-name"><span class="plat-name-ico" aria-hidden="true"><svg class="ico ico-15" aria-hidden="true"><use href="#i-plat-android"></use></svg></span>Android</span>
           <span class="plat-form"><span lang="zh">原生 APK（arm64-v8a，正式签名，可覆盖升级）</span><span lang="en">Native APK (arm64-v8a, release-signed, in-place upgrades)</span></span>
-          <span class="plat-base mono">1.26.0-rokbot.15</span>
+          <span class="plat-base mono">1.27.0-rokbot.5</span>
           <span class="plat-how"><span lang="zh">自行构建 / 从自己的 Host 获取</span><span lang="en">Build yourself / From your Host</span></span>
           <a class="plat-doc" href="https://github.com/hongfaqiu/rokbot/blob/main/android/README.md" rel="noopener"><span lang="zh">文档</span><span lang="en">Docs</span><svg class="ico ico-14" aria-hidden="true"><use href="#i-arrow-right"></use></svg></a>
         </div>
@@ -1546,35 +1621,35 @@ node web/patchers/patch.mjs --upload http://127.0.0.1:18080</code></pre>
         <div class="plat-row">
           <span class="plat-name"><span class="plat-name-ico" aria-hidden="true"><svg class="ico ico-15" aria-hidden="true"><use href="#i-plat-macos"></use></svg></span>macOS</span>
           <span class="plat-form"><span lang="zh">Apple Silicon 桌面端（GUI 控制，自动更新）</span><span lang="en">Apple Silicon desktop (GUI control, auto-update)</span></span>
-          <span class="plat-base mono">1.3.5 · 1.2.3</span>
+          <span class="plat-base mono">1.3.11 · 1.2.3</span>
           <span class="plat-how"><span lang="zh">自行构建 / 从自己的 Host 获取</span><span lang="en">Build yourself / From your Host</span></span>
           <a class="plat-doc" href="https://github.com/hongfaqiu/rokbot/blob/main/mac/README.md" rel="noopener"><span lang="zh">文档</span><span lang="en">Docs</span><svg class="ico ico-14" aria-hidden="true"><use href="#i-arrow-right"></use></svg></a>
         </div>
         <div class="plat-row">
           <span class="plat-name"><span class="plat-name-ico" aria-hidden="true"><svg class="ico ico-15" aria-hidden="true"><use href="#i-plat-windows"></use></svg></span>Windows</span>
           <span class="plat-form"><span lang="zh">x64 安装版与便携版（支持本机命令）</span><span lang="en">x64 installer &amp; portable (local shell)</span></span>
-          <span class="plat-base mono">1.3.5 · 1.2.3 · 0.71.2</span>
+          <span class="plat-base mono">1.3.11 · 1.2.3 · 0.71.2</span>
           <span class="plat-how"><span lang="zh">自行构建 / 从自己的 Host 获取</span><span lang="en">Build yourself / From your Host</span></span>
           <a class="plat-doc" href="https://github.com/hongfaqiu/rokbot/blob/main/windows/README.md" rel="noopener"><span lang="zh">文档</span><span lang="en">Docs</span><svg class="ico ico-14" aria-hidden="true"><use href="#i-arrow-right"></use></svg></a>
         </div>
         <div class="plat-row">
           <span class="plat-name"><span class="plat-name-ico" aria-hidden="true"><svg class="ico ico-15" aria-hidden="true"><use href="#i-plat-linux"></use></svg></span><span lang="zh">Linux 桌面</span><span lang="en">Linux</span></span>
           <span class="plat-form"><span lang="zh">x64 / arm64：<code>.deb</code>、<code>.tar.gz</code> 与便携目录</span><span lang="en">x64 / arm64: <code>.deb</code>, <code>.tar.gz</code> &amp; portable</span></span>
-          <span class="plat-base mono">1.3.5</span>
+          <span class="plat-base mono">1.3.11</span>
           <span class="plat-how"><span lang="zh">自行构建 / 从自己的 Host 获取</span><span lang="en">Build yourself / From your Host</span></span>
           <a class="plat-doc" href="https://github.com/hongfaqiu/rokbot/blob/main/linux/README.md" rel="noopener"><span lang="zh">文档</span><span lang="en">Docs</span><svg class="ico ico-14" aria-hidden="true"><use href="#i-arrow-right"></use></svg></a>
         </div>
         <div class="plat-row">
           <span class="plat-name"><span class="plat-name-ico" aria-hidden="true"><svg class="ico ico-15" aria-hidden="true"><use href="#i-globe"></use></svg></span>Web</span>
           <span class="plat-form"><span lang="zh">浏览器界面（由自己的 Host :18081 托管）</span><span lang="en">Browser UI (served by your Host :18081)</span></span>
-          <span class="plat-base mono">1.3.5 UI</span>
+          <span class="plat-base mono">1.3.11 UI</span>
           <span class="plat-how"><span lang="zh">自行构建界面包并上传至 Host</span><span lang="en">Build UI bundle &amp; upload to Host</span></span>
           <a class="plat-doc" href="https://github.com/hongfaqiu/rokbot/blob/main/web/README.md" rel="noopener"><span lang="zh">文档</span><span lang="en">Docs</span><svg class="ico ico-14" aria-hidden="true"><use href="#i-arrow-right"></use></svg></a>
         </div>
         <div class="plat-row">
           <span class="plat-name"><span class="plat-name-ico" aria-hidden="true"><svg class="ico ico-15" aria-hidden="true"><use href="#i-plat-linux"></use></svg></span><span lang="zh">Linux 服务端</span><span lang="en">Linux Server</span></span>
           <span class="plat-form"><span lang="zh">Docker：<code>host</code> (amd64/arm64) + <code>box</code> (amd64)</span><span lang="en">Docker: <code>host</code> (amd64/arm64) + <code>box</code> (amd64)</span></span>
-          <span class="plat-base mono">Host 7891cb0</span>
+          <span class="plat-base mono">Host 3f9a81c</span>
           <span class="plat-how"><span lang="zh">本地源码构建（不提供预构建镜像）</span><span lang="en">Build from source locally (no pre-built images)</span></span>
           <a class="plat-doc" href="https://github.com/hongfaqiu/rokbot/blob/main/host/README.md" rel="noopener"><span lang="zh">文档</span><span lang="en">Docs</span><svg class="ico ico-14" aria-hidden="true"><use href="#i-arrow-right"></use></svg></a>
         </div>
@@ -1643,7 +1718,7 @@ node web/patchers/patch.mjs --upload http://127.0.0.1:18080</code></pre>
 
           <div data-patch-panel="p-mac" hidden>
             <div class="code-wrap">
-              <pre><code>node mac/patchers/desktop/patch.mjs --app-version 1.3.5</code></pre>
+              <pre><code>node mac/patchers/desktop/patch.mjs --app-version 1.3.0</code></pre>
               <button class="copy-btn" type="button" aria-label="复制 Copy"><span class="copy-txt"><svg class="ico ico-13" aria-hidden="true"><use href="#i-copy"></use></svg><span lang="zh">复制</span><span lang="en">Copy</span></span><span class="copied-txt"><svg class="ico ico-13" aria-hidden="true"><use href="#i-check"></use></svg><span lang="zh">已复制</span><span lang="en">Copied</span></span></button>
             </div>
             <p><small><span lang="zh">macOS · Node.js 22.12+ · 自动下载并校验官方安装包，生成 <code>mac/output.noindex/RokBot.app</code>；已有安装包时用 <code>--source</code> 指定。详见 <a href="https://github.com/hongfaqiu/rokbot/blob/main/mac/README.md" rel="noopener">mac/README.md</a></span><span lang="en">macOS · Node.js 22.12+ · Downloads and verifies the official build, then writes <code>mac/output.noindex/RokBot.app</code>; pass <code>--source</code> to use a file you already have. See <a href="https://github.com/hongfaqiu/rokbot/blob/main/mac/README.en.md" rel="noopener">mac/README.en.md</a></span></small></p>
@@ -1651,7 +1726,7 @@ node web/patchers/patch.mjs --upload http://127.0.0.1:18080</code></pre>
 
           <div data-patch-panel="p-win" hidden>
             <div class="code-wrap">
-              <pre><code>node windows/patchers/desktop/patch.mjs --app-version 1.3.5</code></pre>
+              <pre><code>node windows/patchers/desktop/patch.mjs --app-version 1.3.0</code></pre>
               <button class="copy-btn" type="button" aria-label="复制 Copy"><span class="copy-txt"><svg class="ico ico-13" aria-hidden="true"><use href="#i-copy"></use></svg><span lang="zh">复制</span><span lang="en">Copy</span></span><span class="copied-txt"><svg class="ico ico-13" aria-hidden="true"><use href="#i-check"></use></svg><span lang="zh">已复制</span><span lang="en">Copied</span></span></button>
             </div>
             <p><small><span lang="zh">Windows x64 · Node.js 22.12+ · 自动下载并校验官方安装包，生成安装版与便携 ZIP；已有安装包时用 <code>--source</code> 指定。详见 <a href="https://github.com/hongfaqiu/rokbot/blob/main/windows/README.md" rel="noopener">windows/README.md</a></span><span lang="en">Windows x64 · Node.js 22.12+ · Downloads and verifies the official build, then writes the installer &amp; portable ZIP; pass <code>--source</code> to use a file you already have. See <a href="https://github.com/hongfaqiu/rokbot/blob/main/windows/README.en.md" rel="noopener">windows/README.en.md</a></span></small></p>
@@ -1660,7 +1735,7 @@ node web/patchers/patch.mjs --upload http://127.0.0.1:18080</code></pre>
           <div data-patch-panel="p-linux" hidden>
             <div class="code-wrap">
               <pre><code>npm install --prefix mac/patchers/desktop
-node linux/patchers/desktop/patch.mjs --arch x64 --app-version 1.3.5</code></pre>
+node linux/patchers/desktop/patch.mjs --arch x64 --app-version 1.3.0</code></pre>
               <button class="copy-btn" type="button" aria-label="复制 Copy"><span class="copy-txt"><svg class="ico ico-13" aria-hidden="true"><use href="#i-copy"></use></svg><span lang="zh">复制</span><span lang="en">Copy</span></span><span class="copied-txt"><svg class="ico ico-13" aria-hidden="true"><use href="#i-check"></use></svg><span lang="zh">已复制</span><span lang="en">Copied</span></span></button>
             </div>
             <p><small><span lang="zh">Linux 或 macOS · Node.js 22.12+ · 自动下载锁定版本并生成 <code>.deb</code>、<code>.tar.gz</code> 与便携目录，<code>--arch arm64</code> 构建 arm64。详见 <a href="https://github.com/hongfaqiu/rokbot/blob/main/linux/README.md" rel="noopener">linux/README.md</a></span><span lang="en">Linux or macOS · Node.js 22.12+ · Downloads the pinned build and outputs <code>.deb</code>, <code>.tar.gz</code> and a portable folder; use <code>--arch arm64</code> for arm64. See <a href="https://github.com/hongfaqiu/rokbot/blob/main/linux/README.en.md" rel="noopener">linux/README.en.md</a></span></small></p>
@@ -1684,7 +1759,7 @@ node linux/patchers/desktop/patch.mjs --arch x64 --app-version 1.3.5</code></pre
           <ol class="host-steps">
             <li><span lang="zh">管理员按左侧步骤构建并签名对应平台的客户端包。</span><span lang="en">Build and sign the client packages locally using the patch tools.</span></li>
             <li><span lang="zh">在管理页「客户端更新」上传并发布，支持基于旧版本生成增量差分补丁。</span><span lang="en">Upload in Admin → Client updates and optionally generate delta patches from an older build.</span></li>
-            <li><span lang="zh">已配对的 Android 与桌面客户端（macOS、Windows、Linux 1.3.5）自动从你的 Host 校验（SHA-256 / ECDSA P-256 / 证书一致）并升级；iOS 支持 <code>itms-services</code> 与 AltStore / SideStore 源。</span><span lang="en">Paired Android &amp; desktop clients (macOS, Windows, Linux 1.3.5) verify SHA-256 / ECDSA P-256 / certs and update directly; iOS supports <code>itms-services</code> and AltStore / SideStore feeds.</span></li>
+            <li><span lang="zh">已配对的 Android 与桌面客户端（macOS、Windows、Linux）自动从你的 Host 校验（SHA-256 / ECDSA P-256 / 证书一致）并升级；当前发布版为桌面与网页 1.3.11、安卓 1.27.0-rokbot.5；iOS 支持 <code>itms-services</code> 与 AltStore / SideStore 源。</span><span lang="en">Paired Android &amp; desktop clients (macOS, Windows, Linux) verify SHA-256 / ECDSA P-256 / certs and update directly; the current release is desktop &amp; web 1.3.11 and Android 1.27.0-rokbot.5; iOS supports <code>itms-services</code> and AltStore / SideStore feeds.</span></li>
           </ol>
           <p><a class="link-ico" href="https://github.com/hongfaqiu/rokbot/blob/main/docs/AGENT_DEPLOY.md" rel="noopener"><span lang="zh">查看完整发布与分发手册</span><span lang="en">Read the full distribution guide</span><svg class="ico ico-14" aria-hidden="true"><use href="#i-arrow-right"></use></svg></a></p>
         </div>
@@ -1719,7 +1794,11 @@ node linux/patchers/desktop/patch.mjs --arch x64 --app-version 1.3.5</code></pre
         </div>
         <div class="faq-card reveal">
           <h3><span lang="zh">Android 升级会丢数据吗？</span><span lang="en">Will an Android upgrade wipe my data?</span></h3>
-          <p><span lang="zh">不会。正式版统一使用 RokBot 签名证书，<code>1.26.0-rokbot.15</code> 可直接覆盖上一版安装；证书不一致的包在构建阶段就会被拦下。</span><span lang="en">No. Release builds share the RokBot signing certificate, so <code>1.26.0-rokbot.15</code> installs over the previous version; mismatched builds are rejected at build time.</span></p>
+          <p><span lang="zh">不会。正式版统一使用 RokBot 签名证书，当前的 <code>1.27.0-rokbot.5</code> 可直接覆盖上一版安装；证书不一致的包在构建阶段就会被拦下。</span><span lang="en">No. Release builds share the RokBot signing certificate, so the current <code>1.27.0-rokbot.5</code> installs over the previous version; mismatched builds are rejected at build time.</span></p>
+        </div>
+        <div class="faq-card reveal">
+          <h3><span lang="zh">自动审核每张卡片都要我点吗？</span><span lang="en">Do I have to approve every card myself?</span></h3>
+          <p><span lang="zh">不必。自动审核可以按规则放行：按操作类型、工具、判定和对象匹配，默认关闭，可选只记日志或直接执行，每次自动处理都会写进审计日志。卡片的「始终允许」只覆盖同一个 Bot 的同一个具体操作，24 小时后失效。</span><span lang="en">No. Auto-review can settle cards by rule — matching surface, tool kind, decision and target — in off, log-only or apply mode, and every automatic settlement goes into an audit log. “Always allow” covers one exact action on one Bot and lapses after 24 hours.</span></p>
         </div>
         <div class="faq-card reveal">
           <h3><span lang="zh">怎么备份与迁移数据？</span><span lang="en">How do I back up and restore data?</span></h3>

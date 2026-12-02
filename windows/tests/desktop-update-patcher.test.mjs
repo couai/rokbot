@@ -191,7 +191,9 @@ test('Windows 1.3.0 pins, notification-policy.json, and desktop local-client bun
     source: 'dist/electron-main/main-app.cjs',
     sourceSha256: 'bd525f37f0b9f711115ac906c0e776ba37a7210809d1ffb92229fa855cbc92c0',
     sha256: '31dfb1354cacd135e4092a80c96e4a903373db6b99cc4b932dbeff2f249620d4',
-    byteOffset: 3191546,
+    // Its minified anchor rather than a byte offset: the 1.3.0 offsets happen to match the
+    // macOS build, but the marker keeps the slice pinned if an upstream build shifts it.
+    startMarker: 'var yqn=5e3;function Eme(e,t){let n=[];for(let r of t){let o',
     byteLength: 4485,
     exportName: 'SO',
   });

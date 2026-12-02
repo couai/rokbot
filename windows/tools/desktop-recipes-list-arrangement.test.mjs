@@ -4,7 +4,9 @@ import test from 'node:test';
 import vm from 'node:vm';
 
 const extDir = new URL('./desktop-recipes/extensions/', import.meta.url);
-const source = await readFile(new URL('list-arrangement.js', extDir), 'utf8');
+// The extension is appended right after the shared grouping module (spec.mjs), in one scope.
+const groups = await readFile(new URL('../../mac/clients/desktop/list-groups.cjs', import.meta.url), 'utf8');
+const source = `${groups}\n${await readFile(new URL('list-arrangement.js', extDir), 'utf8')}`;
 const generalPane = (await readFile(new URL('general-pane.js', extDir), 'utf8')).replace(/export \{[^}]+\};?/g, '')
   .replaceAll('import.meta.url', JSON.stringify(new URL('module.js', extDir).href));
 
@@ -30,7 +32,7 @@ function eventTarget() {
 /** The extension in a fresh page: React hooks run outside a renderer (memo recomputes). */
 function load({ storage = memoryStorage(), window = eventTarget() } = {}) {
   const context = vm.createContext({
-    localStorage: storage, window, grokText: zh,
+    localStorage: storage, window, grokText: zh, JSON,
     X: { useSyncExternalStore: (subscribe, getSnapshot) => getSnapshot(), useMemo: fn => fn() },
   });
   context.globalThis = context;
@@ -40,7 +42,7 @@ function load({ storage = memoryStorage(), window = eventTarget() } = {}) {
 
 const agent = (id, fields = {}) => ({ id, name: id, createdAt: 1, updatedAt: 1, hasUnread: false, isRunning: false, awaitingUserResponse: null, ...fields });
 
-test('activity order: waiting on you, then unread, then read; each newest message first', () => {
+test('activity order: the Android groups (needs attention, in progress, unread, read); each newest message first', () => {
   const { context } = load();
   const rows = [
     agent('read-old', { lastActivityAt: 100 }),
@@ -52,23 +54,52 @@ test('activity order: waiting on you, then unread, then read; each newest messag
     agent('handoff', { awaitingUserResponse: { tabId: 'box', reason: 'Sign in', since: 5 }, lastActivityAt: 5, hasUnread: true }),
     agent('typing', { isComposingMessage: true, lastActivityAt: 70 }),
   ];
-  const { agents, groups } = context.rokArrangeAgents(rows);
+  const { agents, groups: arranged } = context.rokArrangeAgents(rows);
+  // A running (or composing) Bot is "In progress", not "Needs attention", exactly as on Android.
   assert.deepEqual(agents.map(item => item.id), ['question', 'handoff', 'typing', 'running', 'thread-unread', 'unread-old', 'read-new', 'read-old']);
-  assert.deepEqual(JSON.parse(JSON.stringify(groups)), [
-    { id: 'rokbot:pending', kind: 'pending', agentIds: ['question', 'handoff', 'typing', 'running'] },
+  assert.deepEqual(JSON.parse(JSON.stringify(arranged)), [
+    { id: 'rokbot:pending', kind: 'pending', agentIds: ['question', 'handoff'] },
+    { id: 'rokbot:running', kind: 'running', agentIds: ['typing', 'running'] },
     { id: 'rokbot:unread', kind: 'unread', agentIds: ['thread-unread', 'unread-old'] },
     { id: 'rokbot:read', kind: 'read', agentIds: ['read-new', 'read-old'] },
   ]);
 });
 
-test('the last message time uses the Host field, then the official activity time, then creation', () => {
+test('the groups and their titles are the Android ones (android/tests/list-groups.test.mjs, hermes-settings.mjs)', () => {
   const { context } = load();
-  assert.equal(context.rokListLastMessageAt(agent('a', { lastMessageAt: 500, lastActivityAt: 400 })), 500);
-  assert.equal(context.rokListLastMessageAt(agent('a', { lastMessageAt: 400, lastActivityAt: 600 })), 600, 'a newer message seen before the next summary');
-  assert.equal(context.rokListLastMessageAt(agent('a', { lastMessageAt: null, createdAt: 42 })), 42);
-  const { agents } = context.rokArrangeAgents([agent('same-1', { lastActivityAt: 5 }), agent('same-2', { lastActivityAt: 5 }), null, { name: 'no id' }]);
-  assert.deepEqual(agents.map(item => item.id), ['same-1', 'same-2'], 'ties keep the incoming order; invalid rows are dropped');
-  assert.equal(context.rokArrangeAgents(undefined).groups.length, 0);
+  assert.deepEqual(JSON.parse(vm.runInContext('JSON.stringify(ROK_LIST_GROUPS)', context)), [
+    { id: 'rokbot:pending', kind: 'pending', zh: '待处理', en: 'Needs attention' },
+    { id: 'rokbot:running', kind: 'running', zh: '进行中', en: 'In progress' },
+    { id: 'rokbot:unread', kind: 'unread', zh: '未读', en: 'Unread' },
+    { id: 'rokbot:read', kind: 'read', zh: '已读', en: 'Read' },
+  ]);
+  for (const [kind, zhText, en] of [['pending', '待处理', 'Needs attention'], ['running', '进行中', 'In progress'], ['unread', '未读', 'Unread'], ['read', '已读', 'Read']])
+    assert.equal(context.rokListGroupName(`rokbot:${kind}`, text => text), zhText, kind);
+  // The same signals, in the same precedence, whatever other flags a row carries.
+  const rows = [
+    [{ pendingAction: { kind: 'approval' } }, 'pending'],
+    [{ awaitingUserResponse: { since: 1 } }, 'pending'],
+    [{ pendingAction: { kind: 'question' }, isRunning: true, hasUnread: true }, 'pending'],
+    [{ isRunning: true }, 'running'],
+    [{ isComposingMessage: true, hasUnread: true }, 'running'],
+    [{ hasUnread: true }, 'unread'],
+    [{ unreadThreadCount: 3 }, 'unread'],
+    [{ unreadThreadCount: 0 }, 'read'],
+    [{}, 'read'],
+    [{ pendingAction: null, awaitingUserResponse: null, isRunning: false, isComposingMessage: false, hasUnread: false, unreadThreadCount: 0 }, 'read'],
+  ];
+  for (const [fields, kind] of rows) assert.equal(context.rokListGroupOf(agent('x', fields)), kind, JSON.stringify(fields));
+  // Empty groups are left out.
+  assert.deepEqual(JSON.parse(JSON.stringify(context.rokArrangeAgents([agent('a')]).groups.map(group => group.kind))), ['read']);
+});
+
+test('the section titles come from the shared grouping module (the Web client ships the same file)', async () => {
+  const shared = await readFile(new URL('../../mac/clients/desktop/list-groups.cjs', import.meta.url), 'utf8');
+  assert.doesNotMatch(shared, /^\s*(import|export)\s/m, 'a plain script: the Web bundle ships it as an ES module copy');
+  const patch = await readFile(new URL('../../web/patchers/patch.mjs', import.meta.url), 'utf8');
+  assert.match(patch, /sharedAssets = \[[^\]]*'list-groups\.cjs'/, 'the Web bundle carries it');
+  const spec = await readFile(new URL('./desktop-recipes/spec.mjs', import.meta.url), 'utf8');
+  assert.match(spec, /mac\/clients\/desktop\/list-groups\.cjs/, 'the desktop recipe carries it');
 });
 
 test('the choice and folded groups persist, and follow other tabs', () => {
@@ -121,16 +152,18 @@ test('activity mode: generated sections, local folding, and no section edits rea
   const store = context.rokListStore();
   store.setMode('activity');
   store.setCollapsed('rokbot:read', true);
+  store.setCollapsed('rokbot:running', true);
   const folded = [], edits = [];
   const input = {
-    visibleAgents: [agent('read', { lastActivityAt: 1 }), agent('unread', { hasUnread: true })],
+    visibleAgents: [agent('read', { lastActivityAt: 1 }), agent('unread', { hasUnread: true }), agent('busy', { isRunning: true })],
     sidebarSections: [{ id: 'mine', name: 'Mine', agentIds: ['read'] }],
     setSectionCollapsed: (id, collapsed) => folded.push([id, collapsed]),
     editSections: { create: name => { edits.push(['create', name]); return 'new-id'; }, assign: (ids, to) => { edits.push(['assign', ids, to]); return true; }, label: 'kept' },
   };
   const result = context.RokUseArrangedSidebar(input);
-  assert.deepEqual(result.visibleAgents.map(item => item.id), ['unread', 'read']);
+  assert.deepEqual(result.visibleAgents.map(item => item.id), ['busy', 'unread', 'read']);
   assert.deepEqual(JSON.parse(JSON.stringify(result.sidebarSections)), [
+    { id: 'rokbot:running', name: '进行中', agentIds: ['busy'], isCollapsed: true },
     { id: 'rokbot:unread', name: '未读', agentIds: ['unread'], isCollapsed: false },
     { id: 'rokbot:read', name: '已读', agentIds: ['read'], isCollapsed: true },
   ]);
@@ -138,15 +171,16 @@ test('activity mode: generated sections, local folding, and no section edits rea
   assert.equal(store.isCollapsed('rokbot:unread'), true);
   result.setSectionCollapsed('mine', true);
   assert.deepEqual(folded, [['mine', true]], 'a real section folds through the original store');
-  assert.equal(result.editSections.assign(['read'], 'rokbot:unread'), null);
+  assert.equal(result.editSections.assign(['read'], 'rokbot:running'), null);
   assert.equal(result.editSections.assign(['read'], 'mine'), true);
   assert.equal(result.editSections.create('Work'), 'new-id');
   assert.equal(result.editSections.label, 'kept');
   assert.deepEqual(edits, [['assign', ['read'], 'mine'], ['create', 'Work']]);
   assert.equal(context.rokListGuardEdits(null), null);
-  assert.equal(context.rokListIsGroupId('rokbot:pending'), true);
+  for (const id of ['rokbot:pending', 'rokbot:running', 'rokbot:unread', 'rokbot:read']) assert.equal(context.rokListIsGroupId(id), true, id);
   assert.equal(context.rokListIsGroupId('__agents__'), false);
   assert.equal(context.rokListGroupName('rokbot:pending', (zhText, en) => en), 'Needs attention');
+  assert.equal(context.rokListGroupName('rokbot:running', (zhText, en) => en), 'In progress');
 });
 
 test('Settings > General switches the arrangement through the shared store', () => {

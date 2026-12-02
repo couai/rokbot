@@ -606,15 +606,43 @@ function renderBotProfile() {
   setText(root.querySelector('.rokbot-bot-profile__caption'), s.notifyCaption);
 
   const avatarSlot = root.querySelector('.rokbot-bot-profile__avatar');
-  const headerAvatar = document.querySelector('.sand-chat-header__avatar > *, .sand-chat-header__avatar');
-  if (headerAvatar) {
-    const key = headerAvatar.outerHTML.slice(0, 120) + title;
+  if (avatarSlot) {
+    // Same mark as the header, re-sized for the profile well: stripping the inline size of the
+    // official still <img> left a 0x0 picture in the well (a blank square) on both layouts.
+    const headerAvatar = document.querySelector('.sand-chat-header__avatar > *, .sand-chat-header__avatar');
+    const key = headerAvatar ? headerAvatar.outerHTML.slice(0, 120) + title : '';
     if (avatarSlot.dataset.key !== key) {
       avatarSlot.dataset.key = key;
-      const clone = headerAvatar.cloneNode(true);
-      clone.removeAttribute?.('style');
-      for (const el of clone.querySelectorAll?.('[style]') ?? []) el.removeAttribute('style');
-      avatarSlot.replaceChildren(clone);
+      const clone = headerAvatar ? headerAvatar.cloneNode(true) : null;
+      if (clone) {
+        const fill = [clone, ...(clone.matches?.('img, svg, canvas, video, picture') ? [clone] : []),
+          ...(clone.querySelectorAll?.('img, svg, canvas, video, picture') ?? [])];
+        for (const el of fill) {
+          el.style.width = '100%';
+          el.style.height = '100%';
+          el.style.display = 'block';
+          if (el.tagName?.toLowerCase() === 'img') el.style.objectFit = 'contain';
+        }
+      }
+      let swapped = false;
+      const fallback = () => {
+        if (swapped) return;
+        swapped = true;
+        const initial = document.createElement('span');
+        initial.className = 'rokbot-bot-profile__avatar-fallback';
+        initial.textContent = String(title || 'Bot').trim().slice(0, 1).toUpperCase() || 'B';
+        avatarSlot.replaceChildren(initial);
+      };
+      if (clone) {
+        avatarSlot.replaceChildren(clone);
+        const img = clone.matches?.('img') ? clone : clone.querySelector?.('img');
+        if (img) {
+          if (img.complete && img.naturalWidth === 0 && img.getAttribute('src')) fallback();
+          else img.addEventListener('error', fallback, { once: true });
+        }
+      } else {
+        fallback();
+      }
     }
   }
 

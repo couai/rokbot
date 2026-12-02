@@ -57,7 +57,7 @@ node mac/patchers/desktop/patch.mjs --source "/path/to/Grok_Bot_1.3.0.dmg"
 node windows/patchers/desktop/patch.mjs --source C:\path\to\Grok_Bot_1.3.0_Setup.exe
 ```
 
-- 在 `windows/output/` 生成便携目录 `RokBot Local/`、`RokBotLocal-1.3.0-x64-portable.zip`、按用户安装的 `RokBotLocal-1.3.0-x64-Setup.exe`，以及补丁记录 `RokBotLocal-1.3.0-x64.patch.json`。加 `--no-installer` 只生成便携版本。
+- 在 `windows/output/` 生成便携目录 `RokBot/`、`RokBot-1.3.0-x64-portable.zip`、按用户安装的 `RokBot-1.3.0-x64-Setup.exe`，以及补丁记录 `RokBot-1.3.0-x64.patch.json`。加 `--no-installer` 只生成便携版本。
 - 1.3.0 用不了时，可用 `--version 1.2.3` 或 `--version 0.71.2` 回退，输出文件名中的版本号随之改变。
 - 补丁会移除因修改而失效的原签名，生成的程序和安装包都未签名。详见 [`windows/README.md`](../windows/README.md)。
 

@@ -358,10 +358,11 @@ export async function openExportFileViaConnect({
 function resolveExecExportUrl(box, env) {
   const execUrl = (env?.ROKBOT_EXECUTION_URL ?? env?.GROKBOT_EXECUTION_URL)?.trim();
   if (execUrl) {
+    const edgeCookie = (env?.ROKBOT_EXECUTION_COOKIE ?? env?.GROKBOT_EXECUTION_COOKIE)?.trim();
     return {
       url: `${execUrl.replace(/\/+$/, '')}/exec/agent.v1.ControlService/ExportFile`,
       token: env?.ROKBOT_BOX_TOKEN || env?.GROKBOT_BOX_TOKEN || box?.options?.authToken || 'local',
-      headers: {},
+      headers: edgeCookie ? { cookie: edgeCookie } : {},
     };
   }
   if (typeof box?.primaryEndpoint === 'function') {

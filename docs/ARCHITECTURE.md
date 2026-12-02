@@ -153,7 +153,7 @@ Bot 做有风险的操作前，原版会问官方分类服务。这里改用你�
 - **Windows 运行时**：关窗后留在托盘；通知用带 AppUserModelID 的开始菜单快捷方式；本机命令用 PowerShell 并打开 UTF-8 输出（从 Git Bash 启动会改变 `cmd /c` 参数，请从开始菜单启动）；委派用本机 `codex.exe`，结束时 `taskkill /T`。Windows 没有 Mac 的鼠标键盘组件。
 - **1.1.0 接口**：preload 按 `desktop-mount`、`main`、`spotlight` 三条边声明方法，`local-services.mjs` 按边注册处理器；全局搜索由 `gateway.mjs` 转为 Host 的 `searchAgents` / `searchMedia`；听写把 16 kHz PCM 攒成 WAV 交给 Host 的 `/local/audio/transcriptions`。
 - **recipe**：1.1.0 的 recipe 由 `windows/tools/desktop-recipes/build.mjs` 生成。`spec.mjs` 的每处修改以原文件里只出现一次的文本为锚点，追加的本项目代码在 `extensions/`；`--check` 从官方安装包重新生成并逐字节比较。0.71.2 的 recipe 由 `windows/tools/port-desktop-recipes.mjs` 从同版本的 Mac recipe 对齐生成，供 Windows 回退使用。`mac/clients/desktop/*-settings-extension.js` 是 0.71.2 recipe 加进设置页的代码的源码。
-- **安装器**：`windows/installer/` 用 Go 标准库把 `stub.exe`、便携 ZIP 和 32 字节尾部拼成按用户安装包，目标安装目录 `%LOCALAPPDATA%\Programs\RokBot Local`，支持 `/S`、`/D=目录`。重建 stub：在 `windows/installer/` 运行 `go build -trimpath -ldflags="-H=windowsgui -s -w" -o ../dist/installer/rokbot-setup-stub.exe .`；重建 Tailcat：`python host/network/build-tailcat.py --target windows-amd64 --output windows/dist/network`。
+- **安装器**：`windows/installer/` 用 Go 标准库把 `stub.exe`、便携 ZIP 和 32 字节尾部拼成按用户安装包，目标安装目录 `%LOCALAPPDATA%\Programs\RokBot`，支持 `/S`、`/D=目录`。重建 stub：在 `windows/installer/` 运行 `go build -trimpath -ldflags="-H=windowsgui -s -w" -o ../dist/installer/rokbot-setup-stub.exe .`；重建 Tailcat：`python host/network/build-tailcat.py --target windows-amd64 --output windows/dist/network`。
 
 <a id="desktop-protocol"></a>
 **共享协议**：
@@ -303,7 +303,7 @@ node --expose-internals windows/tools/inspect-desktop-preload.mjs <preload.cjs> 
 1. Windows 与网页版：把当前版本的输入和 recipe 移到 `windows/patchers/desktop/<版本>/` 作为回退，更新 `windows/patchers/desktop/supported.json`，按新原文件调整 `spec.mjs` 的锚点后运行 `build.mjs`。网页版另外验证浏览器桥接和 `web/patchers/renderer-patches.mjs`，再更新 `web/patchers/supported.json`（旧版本移进 `fallback`）。
 2. 检查 preload 的接口变化、Bot 目录和资料库、表格、弹窗与输入法，并确认错版输入会被拒绝。
 3. 在真实客户端上验证配对、吊销、Bot 列表与历史、两轮对话、取消、附件上传并读回、重连不重复、重启后历史仍在。
-4. 官方通道的观测记录在 `ci/official-snapshot.json`。更新它之后可运行 `node ci/homepage-versions.mjs --write`（如启用版本标记）；这不改变补丁接受的版本。
+4. 官方通道的观测记录在 `ci/official-snapshot.json`（实测依据见 [`ci/official-snapshot.md`](../ci/official-snapshot.md)，`node --test ci/official-snapshot.test.mjs` 核对它与各 pin 一致）。更新它之后可运行 `node ci/homepage-versions.mjs --write`（如启用版本标记）；这不改变补丁接受的版本。
 
 发布打包与校验规范见 `ci/release-packages.py`、`ci/verify-release.py`，品牌重命名边界与上游固定常量清单见 [REBRAND_COMPAT.md](REBRAND_COMPAT.md)。
 

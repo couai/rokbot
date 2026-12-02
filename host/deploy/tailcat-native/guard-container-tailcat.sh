@@ -20,6 +20,9 @@ if ! job_loaded; then
 fi
 state
 echo "$(ts) GUARD: container tailcat enabled=$EN serve_pids='${PIDS}'"
+# 外部节点模式：容器里设了 ROKBOT_TAILCAT_EXTERNAL_DIR 时，Host 只读展示原生节点状态、不自己起 serve，enabled=true 是正常的
+EXT=$(docker exec "$C" printenv ROKBOT_TAILCAT_EXTERNAL_DIR 2>/dev/null)
+if [ -n "$EXT" ] && [ -z "$PIDS" ]; then echo "$(ts) GUARD: OK 外部节点模式（$EXT），容器内无 serve 进程"; exit 0; fi
 if [ "$EN" = false ] && [ -z "$PIDS" ]; then echo "$(ts) GUARD: OK 容器 Tailcat 已关"; exit 0; fi
 echo "$(ts) GUARD ALERT: 容器内 Tailcat 又起来了（与原生 launchd 节点同身份冲突）"
 osascript -e 'display notification "容器内 Tailcat 又起来了，正在/需要关闭" with title "RokBot 部署防护"' >/dev/null 2>&1 || true

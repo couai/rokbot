@@ -541,7 +541,7 @@ test('the 输入建议 page keeps the official header and body it clones', () =>
   assert.match(source, /header\.classList\.add\('rokbot-sug-page__header'\)/);
 });
 
-test('Bot details fields come from the existing interfaces (model, usage, connection summaries)', () => {
+test('Bot details fields come from the existing interfaces (model and usage summaries)', () => {
   const config = {
     profiles: [{ id: 'opus', name: 'Claude Opus', model: 'claude-opus-5-5' }, { id: 'mini', model: 'gpt-5-mini' }],
     botRoutes: { 'bot-a': { profileId: 'opus', effort: 'high' }, 'bot-b': { profileId: 'mini', effort: 'default' } },
@@ -554,12 +554,10 @@ test('Bot details fields come from the existing interfaces (model, usage, connec
     botProfile.usageSummary({ ok: true, total: 13345, requests: 2, periods: [{ id: 'today', total: 1000, requests: 3 }, { id: '7d', total: 13345 }] }),
     { ok: true, today: 1000, requests: 3, text: '' },
   );
-  assert.deepEqual(
-    botProfile.connectionSummary({ connected: true, paired: true, transportPath: 'direct', server: 'http://127.0.0.1:9', version: '1.2.3' }),
-    { connected: true, paired: true, transport: 'direct', host: 'http://127.0.0.1:9', version: '1.2.3', error: '' },
-  );
-  assert.equal(botProfile.connectionSummary({ connection: { connected: true, tailcat: true } }).transport, 'tailcat');
-  assert.equal(botProfile.connectionSummary({}).connected, false);
+  // The Android Bot card (BotProfileCardBridge.buildProfilePayload) has model + usage rows and no
+  // connection & pairing row, so neither has this page; the helper went with the row.
+  assert.equal(botProfile.connectionSummary, undefined);
+  assert.doesNotMatch(read('bot-profile.cjs'), /连接与配对|Connection & pairing|已配对|Tailcat · /);
   assert.equal(botProfile.formatCount(13345), '13k');
   assert.equal(botProfile.formatCount(999), '999');
 });
@@ -577,7 +575,7 @@ test('Bot details page opens from the conversation header on a desktop and lists
     clearTimeout,
     console,
     Promise,
-    localBot: { connectionStatus: async () => ({ connected: true, paired: true, transportPath: 'direct', server: 'http://host' }) },
+    localBot: { connectionStatus: async () => { throw new Error('the Bot page never asks for the connection'); } },
   };
   doc.defaultView = win;
   const notifyCalls = [];
@@ -648,9 +646,16 @@ test('Bot details page opens from the conversation header on a desktop and lists
   assert.equal(text('.rokbot-bot-details__name'), '研究员');
   assert.equal(text('.rokbot-bot-details__intro'), '帮我查资料并整理结论。');
   assert.equal(text('[data-bot-fact="model"] .rokbot-bot-details__fact-value'), 'Claude Opus · medium');
-  assert.match(text('[data-bot-fact="connection"] .rokbot-bot-details__fact-value'), /已连接/);
-  assert.match(text('[data-bot-fact="connection"] .rokbot-bot-details__fact-value'), /已配对/);
   assert.equal(text('[data-bot-fact="usage"] .rokbot-bot-details__fact-value'), '今日 4.2k tokens · 7 次请求');
+  // No connection & pairing row: the Android Bot card has model + usage only.
+  assert.equal(root.querySelector('[data-bot-fact="connection"]'), null);
+  assert.deepEqual(JSON.parse(JSON.stringify([...root.querySelectorAll('[data-bot-fact]')].map(el => el.getAttribute('data-bot-fact')))), ['model', 'usage']);
+  assert.doesNotMatch(text('[data-bot-fact="model"] .rokbot-bot-details__fact-value'), /Tailcat|直连|已连接|已配对|RokBot Host/);
+  // The header mark is copied into the 72 px well and sized to fill it (it was 0x0 before).
+  const slot = root.querySelector('.rokbot-bot-details__avatar');
+  assert.equal(slot.children.length, 1, 'the header mark is shown in the hero');
+  assert.equal(slot.children[0].style.width, '100%');
+  assert.equal(slot.children[0].style.height, '100%');
   assert.equal(text('[data-bot-meta="routines"]'), '2 已开启');
   assert.equal(root.querySelector('[data-bot-toggle="notify"]').getAttribute('aria-checked'), 'false');
   assert.equal(usageCalls.length, 1, 'usage comes from the host bridge registered by the client');
@@ -672,6 +677,116 @@ test('Bot details page opens from the conversation header on a desktop and lists
   root.querySelector('.rokbot-bot-details__back').click();
   assert.equal(ui.isOpen, false);
   ui.destroy();
+  delete globalThis.__rokbotProfile;
+});
+
+/**
+ * Opens the Bot details page on a desktop with the given conversation-header mark and returns the
+ * page root. The rest of the header is the official markup the page reads.
+ */
+function openDetails(headerAvatar) {
+  const doc = createDocument();
+  const win = {
+    document: doc,
+    matchMedia: () => ({ matches: true }),
+    requestAnimationFrame: fn => fn(0),
+    addEventListener() {},
+    removeEventListener() {},
+    setTimeout,
+    clearTimeout,
+    console,
+    Promise,
+  };
+  doc.defaultView = win;
+  globalThis.__rokbotProfile = {
+    getAgent: async id => ({ agent: { id, name: '研究员', description: '帮我查资料。', notifyOnUpdatesEnabled: true } }),
+    getAutomations: async () => ({ automations: [] }),
+    setNotify: async () => ({ ok: true }),
+  };
+  const chat = doc.createElement('div');
+  chat.className = 'sand-chat';
+  const header = doc.createElement('div');
+  header.className = 'sand-chat-header';
+  const identity = doc.createElement('button');
+  identity.className = 'sand-chat-header__identity';
+  const title = doc.createElement('span');
+  title.className = 'sand-chat-header__title';
+  title.textContent = '研究员';
+  identity.appendChild(title);
+  const avatar = doc.createElement('span');
+  avatar.className = 'sand-chat-header__avatar';
+  avatar.style.display = 'contents';
+  avatar.appendChild(headerAvatar);
+  header.append(identity, avatar);
+  chat.appendChild(header);
+  const sidebar = doc.createElement('nav');
+  sidebar.className = 'sand-agents-sidebar';
+  const item = doc.createElement('div');
+  item.className = 'sand-agent-item';
+  item.setAttribute('aria-current', 'page');
+  item.setAttribute('data-agent-id', 'bot-a');
+  sidebar.appendChild(item);
+  const pane = doc.createElement('section');
+  pane.className = 'sand-info-pane';
+  pane.setAttribute('data-open', 'true');
+  const inner = doc.createElement('div');
+  inner.className = 'sand-info-pane__inner';
+  pane.appendChild(inner);
+  doc.root.append(chat, sidebar, pane);
+  const ui = botProfile.installBotProfile({ document: doc, window: win, locale: 'zh-CN', usage: async () => null, modelConfig: async () => null });
+  const event = { target: identity };
+  for (const fn of doc.listeners.get('click') || []) fn(event);
+  return { doc, ui, root: inner.querySelector('.rokbot-bot-details') };
+}
+
+test('Bot details hero sizes every kind of header mark to the 72 px well', () => {
+  for (const kind of ['img', 'svg', 'canvas']) {
+    // The official still mark is an <img> / <svg> / <canvas> inside the sized header span.
+    const mark = new StubElement(kind, null);
+    mark.className = 'sand-kit-base-avatar';
+    mark.style = { width: '22px', height: '22px' };
+    const { ui, root } = openDetails(mark);
+    const slot = root.querySelector('.rokbot-bot-details__avatar');
+    assert.equal(slot.children.length, 1, kind);
+    const shown = slot.children[0];
+    assert.equal(shown.tagName, kind.toUpperCase(), `${kind}: the mark is carried over`);
+    assert.equal(shown.style.width, '100%', `${kind}: fills the well`);
+    assert.equal(shown.style.height, '100%', `${kind}: fills the well`);
+    if (kind === 'img') assert.equal(shown.style.objectFit, 'contain');
+    ui.destroy();
+    delete globalThis.__rokbotProfile;
+  }
+});
+
+test('a header picture that cannot load falls back to the Bot initial instead of a blank square', () => {
+  const broken = new StubElement('img', null);
+  broken.className = 'sand-kit-base-avatar';
+  broken.setAttribute('src', 'blob:stale');
+  broken.style = {};
+  broken.complete = true;
+  broken.naturalWidth = 0;
+  const first = openDetails(broken);
+  const slot = first.root.querySelector('.rokbot-bot-details__avatar');
+  assert.equal(slot.children.length, 1);
+  // The page draws a copy of the header mark; a copy that cannot load is swapped for the initial.
+  slot.firstElementChild.dispatch('error');
+  assert.equal(slot.children[0].className, 'rokbot-bot-details__avatar-fallback');
+  assert.equal(slot.children[0].textContent, '研');
+  first.ui.destroy();
+
+  // A picture that fails later (an error event) is replaced by the initial too.
+  const late = new StubElement('img', null);
+  late.setAttribute('src', 'data:image/png;base64,AA');
+  late.style = {};
+  late.complete = false;
+  late.naturalWidth = 0;
+  const second = openDetails(late);
+  const well = second.root.querySelector('.rokbot-bot-details__avatar');
+  assert.equal(well.children[0].tagName, 'IMG', 'shown while it loads');
+  well.children[0].dispatch('error');
+  assert.equal(well.children[0].className, 'rokbot-bot-details__avatar-fallback');
+  assert.equal(well.children[0].textContent, '研');
+  second.ui.destroy();
   delete globalThis.__rokbotProfile;
 });
 
@@ -742,4 +857,21 @@ test('the new desktop files contain no legacy brand strings and no emoji', () =>
   }
   const css = read('workspace.css').replace(/\/\*[\s\S]*?\*\//g, '');
   assert.doesNotMatch(css.slice(css.indexOf('First-level "Input suggestions" settings page')), forbiddenBrand);
+});
+
+test('the phone Bot profile sizes the header mark for its well and falls back when the picture fails', () => {
+  const layout = readFileSync(path.join(REPO, 'web/client/layout.js'), 'utf8');
+  const at = layout.indexOf('const avatarSlot = root.querySelector(\'.rokbot-bot-profile__avatar\');');
+  assert.ok(at > 0, 'the phone profile still fills its avatar well');
+  const block = layout.slice(at, at + 2400);
+  // The header mark is copied and re-sized, not stripped: a stripped still <img> was 0x0.
+  assert.doesNotMatch(block, /removeAttribute\?\.\('style'\)|removeAttribute\('style'\)/, 'never strips the inline size');
+  assert.match(block, /el\.style\.width = '100%'/);
+  assert.match(block, /el\.style\.height = '100%'/);
+  assert.match(block, /objectFit = 'contain'/);
+  // A picture that cannot load becomes the initial instead of an empty square.
+  assert.match(block, /rokbot-bot-profile__avatar-fallback/);
+  assert.match(block, /addEventListener\('error', fallback, \{ once: true \}\)/);
+  const css = readFileSync(path.join(REPO, 'web/client/android.css'), 'utf8');
+  assert.match(css, /\.rokbot-bot-profile__avatar-fallback \{/);
 });

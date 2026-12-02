@@ -1,11 +1,13 @@
 // The usage dashboard: the Host's usage report (GET /local/usage/report, host/runtime/usage-report.mjs)
 // as one interactive view for the admin overview and the desktop / web settings (Usage section).
 // Plain DOM and SVG, no dependencies: mountUsageDashboard(root, { load, exportCsv }) owns `root`.
-// Range switch (today / 7 / 30 days / all / custom dates), filters, summary cards compared with the
-// previous range, the trend per hour or day (by model, by token type, requests), breakdowns per
-// model / provider / profile / scene / bot with a ring chart and sortable tables, and the requests
-// a page at a time with CSV export. Styles: usage-dashboard.css. The desktop gets this file as
-// rok-usage-dashboard.js and the CSS as ROK_USAGE_DASHBOARD_CSS (windows/tools/desktop-recipes/spec.mjs).
+// Range switch (today by default; 7 / 30 days / all / custom dates), filter chips, a Magpie-style
+// totals hero (requests primary with change pill, compact secondary stats, range footer), the trend
+// per hour or day (by model, by token type, requests) with a slim token-mix band beneath it,
+// breakdowns per model / provider / profile / scene / bot with a ring chart and sortable tables,
+// and the requests a page at a time with CSV export. Styles: usage-dashboard.css. The desktop gets
+// this file as rok-usage-dashboard.js and the CSS as ROK_USAGE_DASHBOARD_CSS
+// (windows/tools/desktop-recipes/spec.mjs).
 import { formatCount, formatExactCount, usageLanguage } from './usage-format.js';
 import { usageTicks } from './usage-charts.js';
 
@@ -148,8 +150,13 @@ export function sortUsageRows(rows, key = 'total', direction = 'desc', label = r
   });
 }
 
+/** Default range for the usage dashboard: today first so live activity leads on open. */
+export function defaultRangeFor() {
+  return 'today';
+}
+
 /** The query string of a report request: range, custom dates, filters and the page. */
-export function usageQuery({ timeZone, range = '7d', from, to, filters = {}, offset = 0, limit = PAGE, exportCsv = false } = {}) {
+export function usageQuery({ timeZone, range = defaultRangeFor(), from, to, filters = {}, offset = 0, limit = PAGE, exportCsv = false } = {}) {
   const query = new URLSearchParams();
   if (timeZone) query.set('timeZone', timeZone);
   query.set('range', range);
@@ -392,7 +399,7 @@ function columnPath(x, top, width, height, radius) {
  * and tips per bucket ({ title, rows: [{ series | tone, name, value }], total }).
  */
 function trendChart(document, report, mode, width, locale) {
-  const text = textFor(locale), buckets = report.buckets ?? [], unit = report.range?.unit ?? 'day', series = seriesOf(report);
+  const text = textFor(locale), buckets = report.buckets ?? [], unit = report.range?.unit ?? (report.range?.id === 'today' ? 'hour' : 'day'), series = seriesOf(report);
   const layers = bucket => {
     if (mode === 'requests') return [{ key: 'ok', cls: 'rud-fill-ok', value: bucket.requests - bucket.failed, name: text.okRequests },
       { key: 'failed', cls: 'rud-fill-failed', value: bucket.failed, name: text.failedRequests }];
@@ -497,7 +504,7 @@ function ringChart(document, rows, total, { size = 148, limit = 6, colorOf, cent
  * called). `exportCsv(query)` returns { filename, csv } or is missing (no export button).
  * Returns { refresh, destroy }.
  */
-export function mountUsageDashboard(root, { load, exportCsv, locale, range = '7d', onUnsupported, now = () => new Date() } = {}) {
+export function mountUsageDashboard(root, { load, exportCsv, locale, range = defaultRangeFor(), onUnsupported, now = () => new Date() } = {}) {
   const document = root.ownerDocument, window = document.defaultView, text = textFor(locale);
   const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
   const state = { range, from: null, to: null, filters: {}, offset: 0, trend: 'model', dimension: 'model', sort: { key: 'total', direction: 'desc' },
@@ -606,7 +613,7 @@ export function mountUsageDashboard(root, { load, exportCsv, locale, range = '7d
     }), entries.length > 1 ? el(document, 'button', { type: 'button', class: 'rud-link', onclick: () => { state.filters = {}; state.offset = 0; void fetchReport(); } }, text.clear) : null);
   }
 
-  // ---- summary cards
+  // ---- totals hero
   function change(key) {
     const report = state.report, ratio = report.changes?.[key];
     const value = formatChange(ratio, locale);
@@ -618,46 +625,71 @@ export function mountUsageDashboard(root, { load, exportCsv, locale, range = '7d
       value.direction === 'flat' ? null : el(document, 'svg', { class: 'rud-change-arrow', viewBox: '0 0 10 10', width: 10, height: 10, 'aria-hidden': 'true' },
         el(document, 'path', { d: value.direction === 'up' ? 'M5 1.5L9 7H1z' : 'M5 8.5L1 3h8z', fill: 'currentColor' })), value.text);
   }
-  function card(key, label, value, { sub, changeKey = key, muted = false, wide = false } = {}) {
-    return el(document, 'div', { class: `rud-card${muted ? ' rud-muted' : ''}${wide ? ' rud-wide' : ''}`, 'data-card': key },
-      el(document, 'div', { class: 'rud-card-label' }, label),
-      el(document, 'div', { class: 'rud-card-value' }, value),
-      el(document, 'div', { class: 'rud-card-foot' }, changeKey ? change(changeKey) : null, sub ? el(document, 'span', { class: 'rud-card-sub' }, sub) : null));
+  function heroStat(key, label, value, { sub, changeKey = key, muted = false } = {}) {
+    return el(document, 'div', { class: `rud-hero-stat${muted ? ' rud-muted' : ''}`, 'data-stat': key },
+      el(document, 'div', { class: 'rud-hero-stat-label' }, label),
+      el(document, 'div', { class: 'rud-hero-stat-row' },
+        el(document, 'div', { class: 'rud-hero-stat-value' }, value),
+        changeKey ? change(changeKey) : null),
+      sub ? el(document, 'div', { class: 'rud-hero-stat-sub' }, sub) : null);
   }
-  function cards() {
-    const report = state.report, totals = report.totals, recorded = report.recorded ?? {};
+  // Magpie-style top band: requests leads as the hero figure; the five remaining metrics sit in a compact secondary column.
+  function hero() {
+    const report = state.report, totals = report.totals;
     const partial = (count, all) => count && count < all ? fill(text.recordedOf, formatExactCount(count, locale), formatExactCount(all, locale)) : null;
     const costValue = report.priced ? formatCost(totals.cost ?? 0, report.currency, locale) : null;
     const latency = formatDuration(totals.avgDurationMs, locale), failure = formatPercent(totals.failureRate, locale);
-    const list = [
-      card('cost', text.cost, costValue ?? text.costUnset, { muted: !costValue, changeKey: costValue ? 'cost' : null,
-        sub: costValue && totals.costRecorded < totals.requests ? fill(text.costPartial, formatExactCount(totals.costRecorded, locale), formatExactCount(totals.requests, locale)) : null }),
-      card('total', text.total, countNode(document, totals.total, locale), { sub: totals.total >= 10000 ? `${formatExactCount(totals.total, locale)} ${text.tokensUnit}` : null }),
-      card('requests', text.requests, countNode(document, totals.requests, locale), {
-        sub: totals.cancelled ? fill(text.cancelledCount, formatExactCount(totals.cancelled, locale)) : null }),
-      card('latency', text.latency, latency ?? text.notRecorded, { changeKey: 'avgDurationMs', muted: !latency, sub: partial(totals.durationRecorded, totals.requests) }),
-      card('failure', text.failure, failure ?? text.notRecorded, { changeKey: 'failureRate', muted: !failure,
-        sub: failure ? [fill(text.failedCount, formatExactCount(totals.failed, locale)), partial(totals.statusRecorded, totals.requests)].filter(Boolean).join(' · ') : null }),
-      card('hit', text.hitRate, formatPercent(totals.cacheHitRate, locale) ?? '—', { changeKey: null,
-        sub: `${text.cached} ${formatCount(totals.cached, locale)} / ${text.input} ${formatCount(totals.input, locale)}` }),
-    ];
-    void recorded;
-    return el(document, 'div', { class: 'rud-cards' }, list);
+    const hitRate = formatPercent(totals.cacheHitRate, locale);
+    const primary = el(document, 'div', { class: 'rud-hero-main', 'data-stat': 'requests' },
+      el(document, 'div', { class: 'rud-hero-label' }, text.requests),
+      el(document, 'div', { class: 'rud-hero-figure' },
+        countNode(document, totals.requests, locale, 'rud-count rud-hero-value'),
+        change('requests')),
+      totals.cancelled ? el(document, 'div', { class: 'rud-hero-sub' }, fill(text.cancelledCount, formatExactCount(totals.cancelled, locale))) : null);
+    const secondary = el(document, 'div', { class: 'rud-hero-stats' }, [
+      heroStat('total', text.total, countNode(document, totals.total, locale), {
+        sub: totals.total >= 10000 ? `${formatExactCount(totals.total, locale)} ${text.tokensUnit}` : null,
+      }),
+      heroStat('cost', text.cost, costValue ?? text.costUnset, {
+        muted: !costValue, changeKey: costValue ? 'cost' : null,
+        sub: costValue && totals.costRecorded < totals.requests ? fill(text.costPartial, formatExactCount(totals.costRecorded, locale), formatExactCount(totals.requests, locale)) : null,
+      }),
+      heroStat('latency', text.latency, latency ?? text.notRecorded, {
+        changeKey: 'avgDurationMs', muted: !latency, sub: partial(totals.durationRecorded, totals.requests),
+      }),
+      heroStat('failure', text.failure, failure ?? text.notRecorded, {
+        changeKey: 'failureRate', muted: !failure,
+        sub: failure ? [fill(text.failedCount, formatExactCount(totals.failed, locale)), partial(totals.statusRecorded, totals.requests)].filter(Boolean).join(' · ') : null,
+      }),
+      heroStat('hit', text.hitRate, hitRate ?? '—', {
+        muted: !hitRate, changeKey: null,
+        sub: `${text.cached} ${formatCount(totals.cached, locale)} / ${text.input} ${formatCount(totals.input, locale)}`,
+      }),
+    ]);
+    return el(document, 'section', { class: 'rud-hero', 'aria-label': text.title },
+      el(document, 'div', { class: 'rud-hero-top' }, primary, secondary),
+      rangeLine());
   }
+  // Slim one-row band beneath the trend so token composition stays visible without competing with the chart.
   function mix() {
     const totals = state.report.totals, parts = tokenParts(totals), sum = totals.input + totals.output;
+    if (!sum) return null;
     const names = { uncached: text.uncached, cached: text.cached, output: text.outputPlain, reasoning: text.reasoning };
     const bar = el(document, 'div', { class: 'rud-mix-bar', role: 'img', 'aria-label': parts.map(part => `${names[part.key]} ${formatPercent(part.share, locale)}`).join('，') },
       parts.filter(part => part.value > 0).map(part => el(document, 'span', { class: `rud-mix-part rud-fill-${part.key}`, style: { 'flex-grow': String(part.value) }, title: `${names[part.key]} ${formatExactCount(part.value, locale)}` })));
-    const legend = el(document, 'div', { class: 'rud-mix-legend' }, parts.map(part => el(document, 'div', { class: 'rud-mix-item' },
-      el(document, 'i', { class: `rud-key rud-fill-${part.key}`, 'aria-hidden': 'true' }),
-      el(document, 'span', { class: 'rud-mix-name' }, names[part.key]),
-      el(document, 'strong', {}, countNode(document, part.value, locale)),
-      el(document, 'span', { class: 'rud-mix-share' }, formatPercent(part.share, locale) ?? '0%'))),
-    totals.cacheWrite ? el(document, 'div', { class: 'rud-mix-item rud-mix-note' }, el(document, 'i', { class: 'rud-key', 'aria-hidden': 'true' }),
-      el(document, 'span', { class: 'rud-mix-name' }, text.cacheWrite), el(document, 'strong', {}, countNode(document, totals.cacheWrite, locale)),
-      el(document, 'span', { class: 'rud-mix-share' }, `${formatPercent(totals.input ? totals.cacheWrite / totals.input : 0, locale)} · ${text.input}`)) : null);
-    return section(text.tokenParts, null, sum ? [bar, legend] : el(document, 'p', { class: 'rud-note' }, text.empty), 'rud-mix');
+    const legend = el(document, 'div', { class: 'rud-mix-legend' },
+      el(document, 'span', { class: 'rud-mix-title' }, text.tokenParts),
+      parts.map(part => el(document, 'span', { class: 'rud-mix-item' },
+        el(document, 'i', { class: `rud-key rud-fill-${part.key}`, 'aria-hidden': 'true' }),
+        el(document, 'span', { class: 'rud-mix-name' }, names[part.key]),
+        el(document, 'strong', {}, countNode(document, part.value, locale)),
+        el(document, 'span', { class: 'rud-mix-share' }, formatPercent(part.share, locale) ?? '0%'))),
+      totals.cacheWrite ? el(document, 'span', { class: 'rud-mix-item rud-mix-note' },
+        el(document, 'i', { class: 'rud-key', 'aria-hidden': 'true' }),
+        el(document, 'span', { class: 'rud-mix-name' }, text.cacheWrite),
+        el(document, 'strong', {}, countNode(document, totals.cacheWrite, locale)),
+        el(document, 'span', { class: 'rud-mix-share' }, `${formatPercent(totals.input ? totals.cacheWrite / totals.input : 0, locale)} · ${text.input}`)) : null);
+    return el(document, 'section', { class: 'rud-mix', 'aria-label': text.tokenParts }, bar, legend);
   }
   function section(title, accessory, body, className = '') {
     return el(document, 'section', { class: `rud-block ${className}` },
@@ -667,7 +699,7 @@ export function mountUsageDashboard(root, { load, exportCsv, locale, range = '7d
 
   // ---- trend
   function trend() {
-    const report = state.report, unit = report.range.unit;
+    const report = state.report, unit = report.range?.unit ?? (report.range?.id === 'today' ? 'hour' : 'day');
     const modes = el(document, 'div', { class: 'rud-segmented rud-small', role: 'radiogroup', 'aria-label': text.trend },
       [['model', text.byModel], ['type', text.byType], ['requests', text.byRequests]].map(([id, label]) => el(document, 'button', { type: 'button', role: 'radio',
         class: 'rud-segment', 'aria-checked': state.trend === id ? 'true' : 'false', onclick: () => { if (state.trend !== id) { state.trend = id; renderTrend(); } } }, label)));
@@ -682,7 +714,7 @@ export function mountUsageDashboard(root, { load, exportCsv, locale, range = '7d
     if (!block || !state.report) return;
     for (const button of block.querySelectorAll('.rud-block-head .rud-segment')) button.setAttribute('aria-checked', String(button.textContent === ({ model: text.byModel, type: text.byType, requests: text.byRequests })[state.trend]));
     const holder = block.querySelector('.rud-chart'), legend = block.querySelector('.rud-legend');
-    const width = Math.max(240, Math.floor(holder.clientWidth || state.width - 40 || 560));
+    const width = Math.max(240, Math.floor(holder.clientWidth || state.width - 48 || 560));
     const chart = trendChart(document, state.report, state.trend, width, locale);
     holder.replaceChildren(chart.svg);
     holder.dataset.mode = state.trend;
@@ -870,16 +902,22 @@ export function mountUsageDashboard(root, { load, exportCsv, locale, range = '7d
     if (selector === '.rud-trend') renderTrend();
   }
   function rangeLine() {
-    const report = state.report, year = report.today.slice(0, 4);
-    const parts = [formatSpan(report.range.from, report.range.to, locale, year),
+    const report = state.report, year = (report.today ?? '').slice(0, 4);
+    const rangeName = text.ranges[report.range.id], span = formatSpan(report.range.from, report.range.to, locale, year);
+    const parts = [rangeName ? `${rangeName} · ${span}` : span,
       report.previous ? fill(text.compare, formatSpan(report.previous.from, report.previous.to, locale, year)) : text.noCompare, report.timeZone];
     return el(document, 'div', { class: 'rud-range' }, parts.map((part, index) => el(document, 'span', { class: index ? 'rud-range-extra' : 'rud-range-main' }, part)));
   }
   function renderSkeleton() {
     view.dataset.state = 'loading';
     const bone = (cls = '') => el(document, 'span', { class: `rud-bone ${cls}` });
+    const heroBone = el(document, 'section', { class: 'rud-hero rud-skeleton' },
+      el(document, 'div', { class: 'rud-hero-top' },
+        el(document, 'div', { class: 'rud-hero-main' }, bone('rud-bone-s'), bone('rud-bone-hero')),
+        el(document, 'div', { class: 'rud-hero-stats' }, Array.from({ length: 5 }, () => el(document, 'div', { class: 'rud-hero-stat' }, bone('rud-bone-s'), bone('rud-bone-m'))))),
+      el(document, 'div', { class: 'rud-range' }, bone('rud-bone-range')));
     view.replaceChildren(toolbar(), el(document, 'div', { class: 'rud-body', 'aria-busy': 'true', 'aria-label': text.title },
-      el(document, 'div', { class: 'rud-cards' }, Array.from({ length: 6 }, () => el(document, 'div', { class: 'rud-card rud-skeleton' }, bone('rud-bone-s'), bone('rud-bone-l'), bone('rud-bone-s')))),
+      heroBone,
       el(document, 'div', { class: 'rud-block rud-skeleton' }, bone('rud-bone-s'), el(document, 'div', { class: 'rud-bone-bars' },
         Array.from({ length: 18 }, (_, index) => el(document, 'span', { class: 'rud-bone', style: { height: `${30 + ((index * 37) % 60)}%` } })))),
       el(document, 'div', { class: 'rud-block rud-skeleton' }, bone('rud-bone-s'), bone('rud-bone-row'), bone('rud-bone-row'), bone('rud-bone-row'))));
@@ -898,10 +936,10 @@ export function mountUsageDashboard(root, { load, exportCsv, locale, range = '7d
     const report = state.report;
     view.dataset.state = 'ready';
     const empty = !report.totals.requests;
-    const body = el(document, 'div', { class: 'rud-body rud-enter' }, rangeLine(), filterChips(), cards(),
+    const body = el(document, 'div', { class: 'rud-body rud-enter' }, filterChips(), hero(),
       empty ? el(document, 'div', { class: 'rud-state rud-empty' }, el(document, 'svg', { class: 'rud-empty-art', viewBox: '0 0 64 40', width: 64, height: 40, 'aria-hidden': 'true' },
         [8, 20, 32, 44].map((x, index) => el(document, 'rect', { x, y: 30 - index * 5, width: 8, height: 8 + index * 5, rx: 2 }))),
-      el(document, 'strong', {}, Object.keys(state.filters).length ? text.emptyFiltered : text.empty)) : [mix(), trend(), breakdown(), list()]);
+      el(document, 'strong', {}, Object.keys(state.filters).length ? text.emptyFiltered : text.empty)) : [trend(), mix(), breakdown(), list()]);
     view.replaceChildren(toolbar(), body);
     if (state.error) notice(`${text.loadFailed}：${state.error}`, true);
     if (!empty) renderTrend();

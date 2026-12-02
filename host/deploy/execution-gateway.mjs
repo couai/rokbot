@@ -135,9 +135,13 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const tls = certFile ? { cert: await readFile(certFile), key: await readFile(keyFile) } : undefined;
   const boxHost = process.env.ROKBOT_BOX_HOST ?? process.env.GROKBOT_BOX_HOST ?? 'box';
   const boxToken = process.env.ROKBOT_BOX_TOKEN ?? process.env.GROKBOT_BOX_TOKEN ?? 'local';
-  const gateway = createExecutionGateway({ token, tls, boxHost, boxToken });
+  const desktopPort = Number(process.env.ROKBOT_DESKTOP_PORT ?? process.env.GROKBOT_DESKTOP_PORT ?? 0);
+  const ports = Number.isInteger(desktopPort) && desktopPort > 0 && desktopPort <= 65535
+    ? { desktop: desktopPort, fork: desktopPort }
+    : {};
+  const gateway = createExecutionGateway({ token, tls, boxHost, boxToken, ports });
   const address = await gateway.start(Number(process.env.ROKBOT_NODE_PORT ?? process.env.GROKBOT_NODE_PORT ?? 8443), process.env.ROKBOT_NODE_BIND ?? process.env.GROKBOT_NODE_BIND ?? '0.0.0.0');
-  const internal = tls && (process.env.ROKBOT_TAILCAT_ENABLED ?? process.env.GROKBOT_TAILCAT_ENABLED) === '1' ? createExecutionGateway({ token, boxHost, boxToken }) : null;
+  const internal = tls && (process.env.ROKBOT_TAILCAT_ENABLED ?? process.env.GROKBOT_TAILCAT_ENABLED) === '1' ? createExecutionGateway({ token, boxHost, boxToken, ports }) : null;
   const tailcatPort = internal ? (await internal.start(0, '127.0.0.1')).port : address.port;
   const tunnel = await startExecutionTailcat(tailcatPort);
   console.log('[execution-node] ready');

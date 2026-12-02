@@ -8,12 +8,15 @@
 // - Only whitelisted, key-free diagnostic lines (endpoints / netcheck) reach the log.
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
-import { readFileSync, writeFileSync, renameSync, chmodSync } from "node:fs";
+import { readFileSync, writeFileSync, renameSync, chmodSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 
 const dir = process.env.TAILCAT_DIR || new URL(".", import.meta.url).pathname;
 const stateDir = join(dir, process.env.TAILCAT_STATE || "state");
 const configFile = join(stateDir, "tailcat.json");
+// Key-free view for the Host container (mount read-only, set ROKBOT_TAILCAT_EXTERNAL_DIR to it): status.json + link only.
+const publicDir = join(dir, process.env.TAILCAT_PUBLIC || "public");
+mkdirSync(publicDir, { recursive: true, mode: 0o700 });
 const binary = process.env.TAILCAT_BINARY || join(dir, "bin/rokbot-tailcat");
 const target = process.env.TAILCAT_TARGET || "127.0.0.1:18080";
 const port = Number(process.env.TAILCAT_PORT || 8000);
@@ -28,11 +31,13 @@ const config = { mode: "serve", target, port, identity: stored.identity ?? undef
 const child = spawn(binary, [], { stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, ROKBOT_TAILCAT_DEBUG: "1" } });
 log(`started helper pid=${child.pid} target=${target} virtualPort=${port} (tailcat tunnel port, not host TCP) relay=${config.relay || "(derp map)"}`);
 child.stdin.write(JSON.stringify(config) + "\n"); // stdin stays open: helper exits when it closes
-let last = "", endpoints = [], netcheck = "", lastNetcheck = "", stopping = false;
+let lastStatus = null, last = "", endpoints = [], netcheck = "", lastNetcheck = "", stopping = false;
 const writeStatus = status => {
   const out = { pid: child.pid, updatedAt: new Date().toISOString(), state: status.state, path: status.path, listening: status.listening,
     virtualPort: port, target, accepted: status.accepted, forwarded: status.forwarded, error: status.error || "", publicKey: status.publicKey, endpoints, netcheck };
-  writePrivate(join(stateDir, "status.json"), JSON.stringify(out, null, 1) + "\n");
+  lastStatus = status;
+  const text = JSON.stringify(out, null, 1) + "\n";
+  writePrivate(join(stateDir, "status.json"), text); writePrivate(join(publicDir, "status.json"), text);
   const summary = `${status.state}/${status.listening ? "listening" : "not-listening"}${status.error ? " error=" + status.error : ""}`;
   if (summary !== last) { log(`status ${summary}`); last = summary; }
 };
@@ -43,7 +48,7 @@ createInterface({ input: child.stdout }).on("line", line => {
     const before = JSON.stringify(stored.identity ?? null), after = JSON.stringify(value.identity ?? null);
     if (before !== after) { stored.identity = value.identity; writePrivate(configFile, JSON.stringify(stored)); log(`identity ${before === "null" ? "created" : "public info updated"} and saved (contents not logged)`); }
     else log("identity unchanged");
-    if (value.status?.link) writePrivate(join(stateDir, "link"), value.status.link + "\n");
+    if (value.status?.link) { writePrivate(join(stateDir, "link"), value.status.link + "\n"); writePrivate(join(publicDir, "link"), value.status.link + "\n"); }
   }
   if (value.status) writeStatus(value.status);
 });
@@ -53,5 +58,6 @@ createInterface({ input: child.stderr }).on("line", line => {
   if ((m = line.match(/endpoints changed: (.*)$/))) { endpoints = m[1].split(/,\s*/).map(s => s.trim()).filter(Boolean); log(`endpoints ${redact(m[1])}`); }
   else if ((m = line.match(/netcheck: (?:\[v\d\] )?report: (.*)$/))) { netcheck = redact(m[1]).slice(0, 600); const key = netcheck.replace(/ derpdist=\S*/, ""); if (key !== lastNetcheck) { lastNetcheck = key; log(`netcheck ${netcheck}`); } }
 });
+setInterval(() => { if (lastStatus) writeStatus(lastStatus); }, 15000).unref(); // heartbeat: Host treats a status older than ~90s as not reporting
 for (const sig of ["SIGTERM", "SIGINT"]) process.on(sig, () => { stopping = true; log(`${sig}: stopping helper`); child.kill("SIGTERM"); setTimeout(() => child.kill("SIGKILL"), 5000).unref(); });
 child.on("exit", (code, signal) => { log(`helper exited code=${code} signal=${signal}`); process.exit(stopping ? 0 : 1); }); // unexpected helper exit => non-zero => launchd restarts

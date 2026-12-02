@@ -3,7 +3,7 @@ import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { JsonStore, readJson, writePrivate } from './storage.mjs';
-import { check } from './security.mjs';
+import { HttpError, check } from './security.mjs';
 import { tailcatLink, TailcatProcess } from '../clients/shared/tailcat-process.mjs';
 import { DesktopDisplayResolver, DISPLAY_TOKEN_PARAM, PROBE_COMMAND, socketPath, withDisplayQuery } from '../runtime/box-desktop-display.mjs';
 
@@ -14,6 +14,7 @@ export function validateExecutionNode(input, previous = {}) {
   check(typeof enabled === 'boolean' && typeof privateNetwork === 'boolean', 400, 'Invalid execution node state');
   check(input.name === undefined || typeof input.name === 'string', 400, 'Invalid execution node name');
   check(input.token === undefined || typeof input.token === 'string', 400, 'Invalid execution node key');
+  check(input.edgeCookie === undefined || typeof input.edgeCookie === 'string', 400, 'Invalid execution node edge cookie');
   const name = (input.name ?? previous.name ?? 'Bot computer').trim();
   check(name && name.length <= 100 && !/[\r\n\0]/.test(name), 400, 'Invalid execution node name');
   let address = String(input.url ?? previous.url ?? '').trim().replace(/\/+$/, '');
@@ -27,9 +28,18 @@ export function validateExecutionNode(input, previous = {}) {
   }
   const changed = address !== previous.url;
   const token = input.token?.trim() || (changed || input.clearToken ? '' : previous.token ?? '');
+  const edgeCookie = input.edgeCookie?.trim() || (changed || input.clearEdgeCookie ? '' : previous.edgeCookie ?? '');
   check(!token || /^[A-Za-z0-9_-]{32,256}$/.test(token), 400, 'Execution node key must contain 32–256 letters, digits, underscores or hyphens');
+  check(!edgeCookie || /^[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,128}=[^;\r\n\0\s]{1,512}$/.test(edgeCookie), 400, 'Execution node edge cookie must be a single name=value pair');
   check(!enabled || (address && token), 400, 'Execution node URL and key are required');
-  return { enabled, name, url: address, privateNetwork, token };
+  return { enabled, name, url: address, privateNetwork, token, edgeCookie };
+}
+
+function executionAuthHeaders(config) {
+  return {
+    authorization: `Bearer ${config.token}`,
+    ...(config.edgeCookie ? { cookie: config.edgeCookie } : {}),
+  };
 }
 
 export async function loadExecutionNode(dataDir) {
@@ -42,7 +52,7 @@ const DISPLAY_REFRESH_MS = 5_000;
 /** After a failed refresh, retry promptly: the session desktop appears a moment after the image's :1. */
 const DISPLAY_RETRY_MS = 15_000;
 export class ExecutionNode {
-  constructor(dataDir, { network, boxViewerOrigin, builtinBox = false } = {}) {
+  constructor(dataDir, { network, boxViewerOrigin, builtinBox = false, instaboxFactory = null } = {}) {
     this.dataDir = dataDir;
     this.network = network;
     this.store = new JsonStore(join(dataDir, 'execution-node.json'), { version: 1, revision: '', config: validateExecutionNode({}) });
@@ -52,6 +62,7 @@ export class ExecutionNode {
     // the same way an execution node does (issue #92).
     this.boxViewerOrigin = boxViewerOrigin ?? null;
     this.builtinBox = builtinBox === true;
+    this.instaboxFactory = instaboxFactory;
   }
   /**
    * The viewer origin to resolve a built-in box's display against, or null when this is not one.
@@ -74,8 +85,8 @@ export class ExecutionNode {
     catch (error) { if (error.code === 'ENOENT') return null; throw error; }
   }
   publicConfig() {
-    const { token, ...config } = this.store.value.config, active = this.active();
-    return { ...config, hasToken: Boolean(token), revision: this.store.value.revision,
+    const { token, edgeCookie, ...config } = this.store.value.config, active = this.active();
+    return { ...config, hasToken: Boolean(token), hasEdgeCookie: Boolean(edgeCookie), revision: this.store.value.revision,
       applied: active?.revision === this.store.value.revision, activeName: active?.config?.name ?? null };
   }
   async save(input) {
@@ -91,7 +102,7 @@ export class ExecutionNode {
     check(config.url && config.token, 400, 'Execution node URL and key are required');
     try {
       const url = this.network ? await this.network.resolve(config.url) : config.url;
-      const response = await fetch(`${url}/health`, { headers: { authorization: `Bearer ${config.token}` },
+      const response = await fetch(`${url}/health`, { headers: executionAuthHeaders(config),
         signal: AbortSignal.timeout(15000), redirect: 'error' });
       if (!response.ok) return { ok: false, status: response.status };
       const body = await response.json();
@@ -99,10 +110,73 @@ export class ExecutionNode {
         protocol: body.protocol, services: body.services };
     } catch { return { ok: false, error: 'Execution node is unavailable' }; }
   }
+  async onboardInstabox(input = {}) {
+    check(input && typeof input === 'object' && !Array.isArray(input), 400, 'Invalid Instabox onboarding request');
+    const rawKey = typeof input.apiKey === 'string' ? input.apiKey.trim() : '';
+    const apiKey = rawKey || String(process.env.INSTABOX_API_KEY ?? '').trim();
+    check(apiKey, 400, 'Instabox API key is required');
+    check(/^ibk_[A-Za-z0-9_-]{16,}$/.test(apiKey), 400, 'Instabox API key must start with ibk_');
+    const machineId = typeof input.machineId === 'string' ? input.machineId.trim() : '';
+    check(!machineId || /^(m_[a-z2-7]{26}|[A-Za-z0-9][A-Za-z0-9-]{0,62})$/.test(machineId), 400, 'Invalid Instabox machine ID');
+    const name = typeof input.name === 'string' ? input.name.trim() : '';
+    check(!name || (name.length <= 63 && !/[\r\n\0]/.test(name)), 400, 'Invalid Instabox machine name');
+    const snapshotId = typeof input.snapshotId === 'string' ? input.snapshotId.trim() : '';
+    const templateId = typeof input.templateId === 'string' ? input.templateId.trim() : '';
+    check(!(snapshotId && templateId), 400, 'Provide at most one of snapshotId or templateId');
+    const gatewayPort = input.gatewayPort === undefined || input.gatewayPort === '' ? undefined : Number(input.gatewayPort);
+    check(gatewayPort === undefined || (Number.isInteger(gatewayPort) && gatewayPort >= 1024 && gatewayPort <= 65535 && gatewayPort !== 22),
+      400, 'Invalid gateway port');
+
+    const { createInstaboxProvider, redact } = await import('../runtime/instabox-provider.mjs');
+    const { BOX_PROVIDER_CODES } = await import('../runtime/box-provider.mjs');
+    const env = {
+      ...process.env,
+      INSTABOX_API_KEY: apiKey,
+      ...(machineId ? { INSTABOX_MACHINE_ID: machineId } : { INSTABOX_MACHINE_ID: '' }),
+      ...(gatewayPort ? { INSTABOX_GATEWAY_PORT: String(gatewayPort) } : {}),
+    };
+    try {
+      const created = this.instaboxFactory
+        ? await this.instaboxFactory({ env, input })
+        : { provider: createInstaboxProvider(env), onboardOptions: {} };
+      const provider = created?.provider ?? created;
+      const extraOptions = created?.onboardOptions ?? {};
+      return await provider.onboard({
+        executionNode: this,
+        name: name || undefined,
+        machineId: machineId || undefined,
+        snapshotId: snapshotId || undefined,
+        templateId: templateId || undefined,
+        spec: input.spec,
+        gatewayPort,
+        slimRoot: typeof input.slimRoot === 'boolean' ? input.slimRoot : undefined,
+        rotateToken: input.rotateToken === true,
+        ...extraOptions,
+      });
+    } catch (error) {
+      if (error instanceof HttpError) throw new HttpError(error.status, redact(error.message, [apiKey]));
+      const statusByCode = {
+        [BOX_PROVIDER_CODES.API_KEY_MISSING]: 400,
+        [BOX_PROVIDER_CODES.UNAUTHORIZED]: 401,
+        [BOX_PROVIDER_CODES.MACHINE_NOT_FOUND]: 404,
+        [BOX_PROVIDER_CODES.MACHINE_BUSY]: 409,
+        [BOX_PROVIDER_CODES.TIMEOUT]: 504,
+        [BOX_PROVIDER_CODES.UNSUPPORTED]: 400,
+      };
+      const status = statusByCode[error?.code] ?? 502;
+      throw new HttpError(status, redact(error?.message ?? 'Instabox onboarding failed', [apiKey]));
+    }
+  }
   vnc(slot, path) {
     const active = this.active(); if (!active?.config?.enabled) return null;
     const target = new URL(active.config.url);
-    return { target, path: `${target.pathname.replace(/\/$/, '')}/vnc/${slot}${path}`, token: active.config.token, revision: active.revision };
+    return {
+      target,
+      path: `${target.pathname.replace(/\/$/, '')}/vnc/${slot}${path}`,
+      token: active.config.token,
+      ...(active.config.edgeCookie ? { extraHeaders: { cookie: active.config.edgeCookie } } : {}),
+      revision: active.revision,
+    };
   }
   /**
    * Viewer target per slot in the box container (issue #61). Both slots are desktops of the same box,
@@ -170,7 +244,7 @@ export class ExecutionNode {
     const url = `${String(base).replace(/\/+$/, '')}/exec/agent.v1.ControlService/Exec`;
     const response = await fetch(url, {
       method: 'POST',
-      headers: { authorization: `Bearer ${this.active().config.token}`, 'content-type': 'application/json' },
+      headers: { ...executionAuthHeaders(this.active().config), 'content-type': 'application/json' },
       body: JSON.stringify([{ id: 1, shellStreamArgs: { command: PROBE_COMMAND, workingDirectory: '/workspace',
         stdio: [{ case: 'stdoutPipe' }, { case: 'stderrPipe' }] } }]),
       signal: AbortSignal.timeout(10_000),

@@ -180,18 +180,23 @@ test('rsrc_windows_amd64.syso is deterministically reproducible and setup stub e
   assert.equal(extracted.png.equals(png256Bytes), true);
   assert.equal(stub.includes(Buffer.from('ROKBOT-SETUP-V1\0', 'latin1')), true);
   assert.equal(stub.includes(Buffer.from('GROKBOT-SETUP-V1', 'latin1')), false);
-  assert.equal(stub.includes(Buffer.from('RokBot Local', 'utf8')), true);
+  assert.equal(stub.includes(Buffer.from('RokBot', 'utf8')), true);
+  const stubInfo = versionInfo(stub);
+  assert.equal(stubInfo.ProductName, 'RokBot');
+  assert.equal(stubInfo.FileDescription, 'RokBot');
+  assert.equal(stubInfo.InternalName, 'RokBot');
+  assert.equal(stubInfo.OriginalFilename, 'RokBot.exe');
 });
 
 test('Windows branding, installer ownership receipt, ASAR integrity, and RBD1/GBD1 updater contracts align', async t => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'rokbot-win-contract-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
 
-  assert.equal(APP_DISPLAY_NAME, 'RokBot Local');
+  assert.equal(APP_DISPLAY_NAME, 'RokBot');
   assert.equal(WINDOWS_APP_USER_MODEL_ID, 'dev.rokbot.local');
   assert.equal(PROFILE_DISPLAY_PATH, '%APPDATA%\\RokBot Local');
   assert.equal(APP_USER_MODEL_ID, 'dev.rokbot.local');
-  assert.equal(SHORTCUT_NAME, 'RokBot Local.lnk');
+  assert.equal(SHORTCUT_NAME, 'RokBot.lnk');
 
   const appDataDir = path.join(dir, 'appdata');
   assert.equal(resolveDesktopProfile({ env: {}, appDataDir }).profile, path.join(appDataDir, 'RokBot Local'));
@@ -269,7 +274,7 @@ test('Windows branding, installer ownership receipt, ASAR integrity, and RBD1/GB
       version: '1.2.4',
       sha256: sha(targetInstaller),
       size: targetInstaller.length,
-      url: 'https://updates.example/RokBotLocal-1.2.4-x64-Setup.exe',
+      url: 'https://updates.example/RokBot-1.2.4-x64-Setup.exe',
       publishedAt: '2026-11-19T12:00:00.000Z',
       deltas: [{
         baseSha256: sha(baseInstaller),
@@ -352,7 +357,7 @@ test('Windows Host /local/updates/windows.json asarDeltas (RBD1/GBD1) reconstruc
       version: '1.2.4',
       sha256: sha(Buffer.from('full-setup-1.2.4')),
       size: 16,
-      url: 'https://host.example/local/updates/files/windows/RokBotLocal-1.2.4-x64-Setup.exe',
+      url: 'https://host.example/local/updates/files/windows/RokBot-1.2.4-x64-Setup.exe',
       publishedAt: '2026-11-19T12:00:00.000Z',
       asarDeltas: [{
         baseSha256: sha(baseAsarBytes),
@@ -644,12 +649,12 @@ test('pe.replaceResources replaces RT_ICON, RT_GROUP_ICON, and RT_VERSION while 
   assert.equal(applicationIcon(patchedPe).png.equals(rokbot256Png), true);
   assert.deepEqual(versionInfo(patchedPe), {
     CompanyName: 'RokBot',
-    FileDescription: 'RokBot Local',
+    FileDescription: 'RokBot',
     FileVersion: '1.2.3',
-    InternalName: 'RokBot Local',
+    InternalName: 'RokBot',
     LegalCopyright: 'RokBot',
-    OriginalFilename: 'RokBot Local.exe',
-    ProductName: 'RokBot Local',
+    OriginalFilename: 'RokBot.exe',
+    ProductName: 'RokBot',
     ProductVersion: '1.2.3',
   });
   assert.deepEqual(fixedVersionInfo(patchedPe), { fileVersion: '0.0.0.0', productVersion: '0.0.0.0' });
@@ -662,7 +667,7 @@ test('pe.replaceResources replaces RT_ICON, RT_GROUP_ICON, and RT_VERSION while 
   });
   assert.equal(versionInfo(bumpedPe).FileVersion, '1.3.1');
   assert.equal(versionInfo(bumpedPe).ProductVersion, '1.3.1');
-  assert.equal(versionInfo(bumpedPe).ProductName, 'RokBot Local');
+  assert.equal(versionInfo(bumpedPe).ProductName, 'RokBot');
   assert.deepEqual(fixedVersionInfo(bumpedPe), { fileVersion: '1.3.1.0', productVersion: '1.3.1.0' });
   assert.equal(applicationIcon(bumpedPe).ico.equals(rokbotIco), true);
   assert.equal(bumpedPe.includes(manifestXml), true);

@@ -1,7 +1,7 @@
 import { rokText } from './i18n.mjs';
 import { readFile, writeFile, rename } from 'node:fs/promises';
 import path from 'node:path';
-import { subscribe } from './streams.mjs';
+import { subscribe as defaultSubscribe } from './streams.mjs';
 import { NotificationDecider } from './notification-policy.mjs';
 import { notificationTransition, DEFAULT_NOTIFICATION_FREQUENCY, NOTIFICATION_FREQUENCIES } from '../shared/notification-frequency.mjs';
 export { agentFromLink } from './platform.mjs';
@@ -20,8 +20,8 @@ function summary(value) {
   const segments = [...new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(text)];
   return segments.length > 140 ? segments.slice(0,139).map(item => item.segment).join('') + '…' : text;
 }
-export async function createNotifications({ config, profile, Notification, openAgent, onUnauthorized,
-  sounds, command, getWindow, reportDecision = () => {}, now = Date.now }) {
+export async function createNotifications({ config, profile, Notification, openAgent, onUnauthorized, subscribe = defaultSubscribe,
+  sounds, command, getWindow, reportDecision = () => {}, now = Date.now, fetch = globalThis.fetch }) {
   const filename = path.join(profile, 'notifications.json');
   let preferences = { sound: 'ping-1-open-blip', playSound: true };
   try { preferences = { ...preferences, ...JSON.parse(await readFile(filename, 'utf8')).preferences }; } catch {}
@@ -98,7 +98,7 @@ export async function createNotifications({ config, profile, Notification, openA
     frequency = data.frequency; settingsReady = true;
     if (seeded) for (const frame of pending.splice(0)) ingest(frame);
     reportDecision({ outcome: 'settings-updated', frequency });
-  }), controller.signal, { onUnauthorized }).catch(() => { if (!stopped) reportDecision({ outcome: 'settings-stream-unavailable' }); });
+  }), controller.signal, { onUnauthorized, fetch }).catch(() => { if (!stopped) reportDecision({ outcome: 'settings-stream-unavailable' }); });
   let retry;
   const refreshWithRetry = () => {
     clearTimeout(retry);
@@ -108,7 +108,7 @@ export async function createNotifications({ config, profile, Notification, openA
     });
   };
   void subscribe(config, '/events', ({ data }) => enqueue(() => ingest(data)), controller.signal, {
-    onUnauthorized,
+    onUnauthorized, fetch,
     onConnected: refreshWithRetry,
   }).catch(() => { if (!stopped) reportDecision({ outcome: 'stream-unavailable' }); });
   return {

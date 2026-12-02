@@ -321,11 +321,11 @@ export function proxyHttp(
   });
   request.pipe(upstream);
 }
-export function proxyWebSocket(request, socket, head, { target, path, token, origin }) {
+export function proxyWebSocket(request, socket, head, { target, path, token, origin, extraHeaders }) {
   const transport = target.protocol === "https:" ? https : http;
   const upstream = transport.request(target, {
     path,
-    headers: upstreamHeaders(request.headers, target, token, true, origin),
+    headers: upstreamHeaders(request.headers, target, token, true, origin, extraHeaders),
   });
   const timer = setTimeout(() => upstream.destroy(), 15_000);
   socket.on("close", () => upstream.destroy());

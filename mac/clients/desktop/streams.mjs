@@ -37,6 +37,7 @@ export async function readSse(body, consume) {
 }
 
 export async function subscribe(config, endpoint, consume, signal, options = {}) {
+  const fetcher = options.fetch ?? globalThis.fetch;
   let retryMs = FIRST_RETRY_MS, lastId = options.lastId ?? '';
   while (!signal.aborted) {
     let openedAt;
@@ -46,7 +47,7 @@ export async function subscribe(config, endpoint, consume, signal, options = {})
     const timeout = setTimeout(() => request.abort(), 15000);
     try {
       signal.throwIfAborted();
-      const response = await fetch(`${config.server}${endpoint}`, {
+      const response = await fetcher(`${config.server}${endpoint}`, {
         headers: { Accept: 'text/event-stream', Authorization: `Bearer ${config.token}`, ...(lastId ? { 'Last-Event-ID': lastId } : {}) },
         signal: request.signal, redirect: 'error',
       });

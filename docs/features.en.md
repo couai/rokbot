@@ -13,7 +13,7 @@
 ## Continuity across devices and notifications
 
 - Conversations and settings live on the Host, and every client connects to the same Host. You can start a task on your computer and follow up on your phone or in the browser.
-- The chat list can be sorted by last message and grouped: Needs attention, Unread and Read on desktop and web, with an additional In progress group on Android.
+- The chat list can be sorted by last message and grouped; desktop, web and Android all use the same four groups: Needs attention, In progress, Unread and Read.
 - On Android, tapping the `+` button in the top-right corner of the chat list opens a native bottom sheet to create either a new Bot or a new group chat with multiple Bots collaborating together.
 - Desktop (macOS, Windows, Linux) and Web clients also include a "New group" button next to the sidebar "New Bot" button, letting you pick up to 6 Bots and jump straight into the created group chat.
 - Web and Android show contextual input suggestions above the chat composer; tap any suggestion to fill the input box. Suggestions use the dedicated Input suggestions scenario model and fall back to built-in Chinese/English presets when no model is configured or the request fails.
@@ -63,17 +63,22 @@
 - A blocked action appears as a native approval card where you deny or allow it.
 - Cards expire after 30 minutes by default; `ROKBOT_AUTO_REVIEW_APPROVAL_TTL_MS` sets the timeout.
 - Auto-review is turned on in the client settings.
+- Auto-review can settle cards by rule instead of a person clicking each one: rules match surface, tool kind, decision and target, in off (default), log-only or apply mode, and every automatic settlement goes into its own audit log.
+- “Always allow” on a card covers one exact action on one Bot and lapses after 24 hours.
 
 ## Usage statistics
 
 - Input, output, cache read/write and reasoning tokens are recorded per model.
 - The admin Overview page and the client settings chart usage for today (hourly) and for the last 7 or 30 days (daily). They also show each model's share, a detail table and the cache hit rate.
+- Paging through one range reuses the sums and trend already worked out and only re-folds when the data changed.
 
 ## Self-hosted deployment and networking
 
 - **Builds:** the default path builds from source: `host/deploy.py` (or `npx rokbot init --mode source`) downloads and verifies the original files on the first build, then runs everything locally with no registry login. Offline installs are supported; image mode is optional and needs your own Host and box images.
 - **Architectures:** the Host image supports `linux/amd64` and `linux/arm64`. The `box` desktop image is `linux/amd64` only, so ARM hosts need binfmt/QEMU or Rosetta.
 - **Ports:** the admin console (`18080`) and the web client (`18081`) listen on `127.0.0.1` by default. `ROKBOT_LISTEN_ADDRESS` changes the listen address.
+- **Diagnostics & backup:** System settings and logs offers Runtime diagnostics (runtime state, load, disk, local tools and health checks, read-only) and Backup & restore, which exports a config snapshot section by section — workspace profile, built-in switches, notification preferences, auto-compaction, suggestions and quick phrases, prompts, skills, apps and plugins, connector and webhook definitions — and never keys, passwords or session credentials.
+- **Webhooks:** events of different Bots are handled in parallel, so a backlog on one Bot does not hold up the others.
 - **Sign-in:** no cloud account is needed. Devices sign in with a single-use 6-digit pairing code that is valid for 5 minutes, or with the admin password.
 - **LAN:** clients can connect directly by IP address, and the Android client can scan the local network for Hosts.
 - **Remote access:** the built-in Tailcat encrypted network needs no Tailscale account. Tailscale and HTTPS reverse proxies also work.

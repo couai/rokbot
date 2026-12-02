@@ -11,6 +11,9 @@
 import { readFileSync } from 'node:fs';
 
 const extension = name => readFileSync(new URL(`./extensions/${name}`, import.meta.url), 'utf8');
+// The session list grouping shared with the Web client and the Android build (a plain script: the
+// extension reads RokBotListGroups from the same module scope).
+const listGroupsSource = readFileSync(new URL('../../../mac/clients/desktop/list-groups.cjs', import.meta.url), 'utf8');
 // The admin page's count formatter and usage charts, shipped to the settings (Usage section).
 const publicFile = name => readFileSync(new URL(`../../../host/server/public/${name}`, import.meta.url), 'utf8');
 const usageFormat = () => publicFile('usage-format.js');
@@ -413,9 +416,12 @@ export function specForTarget(target = 'windows') {
         text: 'openAfterUserFirstGrace(){this.cancelUserFirstOpen()}' },
       { replace: 'resumption:{enabled:!0}', text: 'resumption:{enabled:!1}' },
       { append: `\nconst ROK_LIBRARY_CHUNK = './${chunks.library}';\nconst ROK_GENERAL_PANE_CHUNK = './${chunks.generalPane}';\n` },
-      // Session list arrangement: "activity" ranks Bots on their last message in the groups
-      // waiting on you / unread / read (extensions/list-arrangement.js). The generated groups
-      // are sections the user cannot rename or delete, and open cards also mark a row.
+      // Session list arrangement: "activity" ranks Bots on their last message in the four groups
+      // of the Android client, Needs attention / In progress / Unread / Read
+      // (extensions/list-arrangement.js). The membership rule is the Android one and lives in
+      // mac/clients/desktop/list-groups.cjs, which is appended right before the extension so the
+      // two lists cannot drift apart. The generated groups are sections the user cannot rename or
+      // delete, and open cards also mark a row.
       { replace: 'let{visibleAgents:ie,hiddenAgents:ae}=re,oe;',
         text: 'let{visibleAgents:ie,hiddenAgents:ae}=re,oe;({visibleAgents:ie,sidebarSections:A,setSectionCollapsed:P,editSections:j}=RokUseArrangedSidebar({visibleAgents:ie,sidebarSections:A,setSectionCollapsed:P,editSections:j}));' },
       { replace: 'isSynthetic:e.id===Cd,', text: 'isSynthetic:e.id===Cd||rokListIsGroupId(e.id),' },
@@ -447,7 +453,7 @@ export function specForTarget(target = 'windows') {
         text: 'function GO(e){let rokStyledStill=RokUseAvatarStyle()!==`official`;GO.d=133;' },
       { replace: 'if(A!=null||g&&!v){', text: 'if(A!=null||g&&!v&&!rokStyledStill){' },
       { append: extension('eager-app.js') },
-      { append: extension('list-arrangement.js') },
+      { append: `\n${listGroupsSource}\n${extension('list-arrangement.js')}` },
       { append: extension('avatar-style.js') },
       { append: extension('batch-image-download.js') },
       { append: extension('canvas.js') },

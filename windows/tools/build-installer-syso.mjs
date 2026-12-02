@@ -5,6 +5,7 @@ import path from 'node:path';
 
 const RT_ICON = 3;
 const RT_GROUP_ICON = 14;
+const RT_VERSION = 16;
 const LANG_ENGLISH_US = 0x0409;
 const IMAGE_FILE_MACHINE_AMD64 = 0x8664;
 const IMAGE_REL_AMD64_ADDR32NB = 0x0003;
@@ -14,11 +15,73 @@ const IMAGE_SYM_CLASS_STATIC = 3;
 
 const align4 = value => (value + 3) & ~3;
 
+
+const align4b = value => (value + 3) & ~3;
+
+/**
+ * Build one VS_VERSIONINFO-style block: wLength, wValueLength (bytes or words),
+ * wType, a null-terminated UTF-16 key, the value (DWORD-aligned after the key),
+ * then any child blocks. Lengths are filled in once the whole block is known.
+ */
+function versionBlock(key, valueBytes, children, { type = 1 } = {}) {
+  children = Buffer.concat(children);
+  const keyBuf = Buffer.from(key + '\0', 'utf-16le');
+  const head = Buffer.alloc(6);
+  const keyEnd = 6 + keyBuf.length;
+  const keyPad = Buffer.alloc(align4b(keyEnd) - keyEnd);
+  const valueEnd = keyEnd + keyPad.length + valueBytes.length;
+  const valuePad = Buffer.alloc(align4b(valueEnd) - valueEnd);
+  const total = valueEnd + valuePad.length + children.length;
+  head.writeUInt16LE(total, 0);
+  head.writeUInt16LE(valueBytes.length, 2); // value length in bytes (wValueLength for strings holds a count by spec, but Explorer reads the text)
+  head.writeUInt16LE(type, 4);
+  return Buffer.concat([head, keyBuf, keyPad, valueBytes, valuePad, children]);
+}
+
+/** A fixed 13-DWORD VS_FIXEDFILEINFO with the given numeric version. */
+function fixedFileInfo(version) {
+  const [major, minor, build, revision] = version.split('.').map(n => Number.parseInt(n, 10) || 0);
+  const ms = ((major & 0xffff) << 16) | (minor & 0xffff);
+  const ls = ((build & 0xffff) << 16) | (revision & 0xffff);
+  const buf = Buffer.alloc(52);
+  buf.writeUInt32LE(0xfeef04bd, 0); // signature
+  buf.writeUInt32LE(0x00010000, 4); // struct version
+  buf.writeUInt32LE(ms, 8); buf.writeUInt32LE(ls, 12); // FileVersion
+  buf.writeUInt32LE(ms, 16); buf.writeUInt32LE(ls, 20); // ProductVersion
+  buf.writeUInt32LE(0x3f, 24); // FileFlagsMask
+  buf.writeUInt32LE(0x0, 28); // FileFlags
+  buf.writeUInt32LE(0x4, 32); // FileOS VOS_NT_WINDOWS32
+  buf.writeUInt32LE(0x1, 36); // FileType VFT_APP
+  return buf;
+}
+
+/** RT_VERSION payload: ProductName / FileDescription / CompanyName / InternalName / OriginalFilename = RokBot. */
+function versionResource({ productName, version = '0.0.0.0' }) {
+  const str = value => Buffer.from(value + '\0', 'utf-16le');
+  const strings = [
+    versionBlock('CompanyName', str('RokBot'), [], { type: 1 }),
+    versionBlock('FileDescription', str(productName), [], { type: 1 }),
+    versionBlock('FileVersion', str(version), [], { type: 1 }),
+    versionBlock('InternalName', str(productName), [], { type: 1 }),
+    versionBlock('OriginalFilename', str(productName + '.exe'), [], { type: 1 }),
+    versionBlock('ProductName', str(productName), [], { type: 1 }),
+    versionBlock('ProductVersion', str(version), [], { type: 1 }),
+  ];
+  const table = versionBlock('040904b0', Buffer.alloc(0), strings, { type: 1 });
+  const stringFileInfo = versionBlock('StringFileInfo', Buffer.alloc(0), [table], { type: 1 });
+  const transBytes = Buffer.alloc(4); transBytes.writeUInt16LE(0x0409, 0); transBytes.writeUInt16LE(1200, 2);
+  const fixed = fixedFileInfo(version);
+  const root = versionBlock('VS_VERSION_INFO', fixed, [stringFileInfo], { type: 0 });
+  // Root's wValueLength is the fixed-file-info size in bytes.
+  root.writeUInt16LE(fixed.length, 2);
+  return root;
+}
+
 /**
  * Parse a Windows .ico file and produce a deterministic amd64 COFF .syso resource
  * object containing RT_ICON (1..N) and RT_GROUP_ICON (1) with zero timestamps.
  */
-export function buildWindowsResourceSyso(icoBuffer) {
+export function buildWindowsResourceSyso(icoBuffer, { productName = 'RokBot', resourceVersion = '1.3.0' } = {}) {
   const ico = Buffer.isBuffer(icoBuffer) ? icoBuffer : Buffer.from(icoBuffer);
   if (ico.length < 6 || ico.readUInt16LE(0) !== 0 || ico.readUInt16LE(2) !== 1) {
     throw new Error('Invalid .ico header');
@@ -47,25 +110,31 @@ export function buildWindowsResourceSyso(icoBuffer) {
     groupData.writeUInt16LE(id, 6 + i * 14 + 12);
   }
 
+  const versionData = versionResource({ productName: productName, version: resourceVersion });
   const items = [
     ...icons.map(item => ({ type: RT_ICON, id: item.id, data: item.data })),
     { type: RT_GROUP_ICON, id: 1, data: groupData },
+    { type: RT_VERSION, id: 1, data: versionData },
   ];
 
-  // Directory layout:
-  // root (16 + 2*8) -> type RT_ICON (16 + count*8) -> type RT_GROUP_ICON (16 + 1*8)
-  // -> lang dirs ((count+1)*(16 + 8)) -> data entries ((count+1)*16) -> aligned payloads
-  const rootDirOffset = 0;
-  const rootDirSize = 16 + 2 * 8;
-  const iconTypeDirOffset = rootDirOffset + rootDirSize;
-  const iconTypeDirSize = 16 + icons.length * 8;
-  const groupTypeDirOffset = iconTypeDirOffset + iconTypeDirSize;
-  const groupTypeDirSize = 16 + 8;
-  const langDirsOffset = groupTypeDirOffset + groupTypeDirSize;
+  // Group items by resource type; each type gets its own one-level directory.
+  const typeOrder = [...new Set(items.map(item => item.type))].sort((a, b) => a - b);
+  const byType = new Map(typeOrder.map(type => [type, items.filter(item => item.type === type).sort((a, b) => a.id - b.id)]));
+
+  // Layout: root -> one directory per type -> one language directory per item -> data entries -> aligned payloads.
+  const rootDirSize = 16 + typeOrder.length * 8;
+  const typeDirSize = type => 16 + byType.get(type).length * 8;
   const langDirStride = 16 + 8;
-  const dataEntriesOffset = langDirsOffset + items.length * langDirStride;
   const dataEntryStride = 16;
-  let payloadCursor = align4(dataEntriesOffset + items.length * dataEntryStride);
+
+  let cursor = rootDirSize;
+  const typeDirOffset = new Map();
+  for (const type of typeOrder) { typeDirOffset.set(type, cursor); cursor += typeDirSize(type); }
+  const langDirsOffset = cursor;
+  cursor += items.length * langDirStride;
+  const dataEntriesOffset = cursor;
+  cursor += items.length * dataEntryStride;
+  let payloadCursor = align4(cursor);
 
   const payloadOffsets = items.map(item => {
     const at = payloadCursor;
@@ -83,40 +152,39 @@ export function buildWindowsResourceSyso(icoBuffer) {
     rsrc.writeUInt32LE((target | (isSubdir ? 0x80000000 : 0)) >>> 0, offset + 4);
   };
 
-  // Root directory (sorted by ID ascending: RT_ICON=3, RT_GROUP_ICON=14)
-  writeDirHeader(rootDirOffset, 2);
-  writeDirEntry(rootDirOffset + 16, RT_ICON, iconTypeDirOffset, true);
-  writeDirEntry(rootDirOffset + 24, RT_GROUP_ICON, groupTypeDirOffset, true);
+  // Root directory, one entry per resource type (ascending).
+  writeDirHeader(0, typeOrder.length);
+  typeOrder.forEach((type, index) => writeDirEntry(16 + index * 8, type, typeDirOffset.get(type), true));
 
-  // RT_ICON directory (IDs 1..N)
-  writeDirHeader(iconTypeDirOffset, icons.length);
-  for (let i = 0; i < icons.length; i++) {
-    writeDirEntry(iconTypeDirOffset + 16 + i * 8, icons[i].id, langDirsOffset + i * langDirStride, true);
+  // Per-type directories point at each item's language directory; language directories carry the data entry.
+  const langOffsetOf = new Map();
+  let langCursor = langDirsOffset;
+  for (const item of items) { langOffsetOf.set(item, langCursor); langCursor += langDirStride; }
+
+  for (const type of typeOrder) {
+    const list = byType.get(type);
+    writeDirHeader(typeDirOffset.get(type), list.length);
+    list.forEach((item, index) => writeDirEntry(typeDirOffset.get(type) + 16 + index * 8, item.id, langOffsetOf.get(item), true));
   }
 
-  // RT_GROUP_ICON directory (ID 1)
-  writeDirHeader(groupTypeDirOffset, 1);
-  writeDirEntry(groupTypeDirOffset + 16, 1, langDirsOffset + icons.length * langDirStride, true);
-
-  // Language directories, IMAGE_RESOURCE_DATA_ENTRY records, payloads, and relocations
   const relocations = Buffer.alloc(items.length * 10);
-  for (let i = 0; i < items.length; i++) {
-    const langOffset = langDirsOffset + i * langDirStride;
-    const entryOffset = dataEntriesOffset + i * dataEntryStride;
-    const dataOffset = payloadOffsets[i];
+  items.forEach((item, index) => {
+    const langOffset = langOffsetOf.get(item);
+    const entryOffset = dataEntriesOffset + index * dataEntryStride;
+    const dataOffset = payloadOffsets[index];
 
     writeDirHeader(langOffset, 1);
     writeDirEntry(langOffset + 16, LANG_ENGLISH_US, entryOffset, false);
 
     rsrc.writeUInt32LE(dataOffset, entryOffset);
-    rsrc.writeUInt32LE(items[i].data.length, entryOffset + 4);
-    items[i].data.copy(rsrc, dataOffset);
+    rsrc.writeUInt32LE(item.data.length, entryOffset + 4);
+    item.data.copy(rsrc, dataOffset);
 
-    const relocAt = i * 10;
+    const relocAt = index * 10;
     relocations.writeUInt32LE(entryOffset, relocAt); // VirtualAddress within .rsrc
     relocations.writeUInt32LE(0, relocAt + 4); // SymbolTableIndex (.rsrc)
     relocations.writeUInt16LE(IMAGE_REL_AMD64_ADDR32NB, relocAt + 8);
-  }
+  });
 
   const coffHeaderSize = 20;
   const sectionHeaderSize = 40;
@@ -158,13 +226,15 @@ export function buildWindowsResourceSyso(icoBuffer) {
 export async function writeInstallerSyso({
   icoPath,
   outPath,
+  productName = 'RokBot',
+  resourceVersion = '1.3.0',
 } = {}) {
   const here = path.dirname(fileURLToPath(import.meta.url));
   const windowsRoot = path.resolve(here, '..');
   const repoRoot = path.resolve(windowsRoot, '..');
   const resolvedIco = icoPath ?? path.join(repoRoot, 'assets/logo/rokbot.ico');
   const resolvedOut = outPath ?? path.join(windowsRoot, 'installer/rsrc_windows_amd64.syso');
-  const syso = buildWindowsResourceSyso(await readFile(resolvedIco));
+  const syso = buildWindowsResourceSyso(await readFile(resolvedIco), { productName, resourceVersion });
   await writeFile(resolvedOut, syso);
   return { icoPath: resolvedIco, outPath: resolvedOut, bytes: syso.length };
 }
@@ -175,7 +245,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     const index = args.indexOf(name);
     return index >= 0 ? args[index + 1] : undefined;
   };
-  writeInstallerSyso({ icoPath: arg('--ico'), outPath: arg('--out') })
+  writeInstallerSyso({ icoPath: arg('--ico'), outPath: arg('--out'), productName: arg('--product') ?? 'RokBot', resourceVersion: arg('--version') ?? '1.3.0' })
     .then(result => console.log(JSON.stringify(result)))
     .catch(error => { console.error(error.message); process.exitCode = 1; });
 }

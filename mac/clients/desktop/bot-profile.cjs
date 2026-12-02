@@ -6,13 +6,12 @@
 // `.sand-info-pane__inner`, presenting the Android Bot profile fields from existing interfaces:
 //   - avatar, name, intro (getAgent / DOM header)
 //   - model route & effort (GET /local/model -> botRoutes + defaultRoute)
-//   - connection & pairing status (connectionStatus / HostProfile)
 //   - usage summary (GET /local/usage -> today / 7d tokens & requests)
 //   - quick actions (Routines, Library, Computer, Notifications toggle, Bot Settings, Edit)
 //
 // Clicking a quick action steps aside so the official subpage inside `.sand-info-pane` is shown
 // with full native behaviour; clicking Back returns to the Bot details page or closes the pane.
-// Pure helpers (modelSummary, usageSummary, connectionSummary, formatCount) have no DOM dependency.
+// Pure helpers (modelSummary, usageSummary, formatCount) have no DOM dependency.
 (function (root, factory) {
   const api = factory();
   if (typeof module === 'object' && module && module.exports) module.exports = api;
@@ -36,7 +35,6 @@
     computer: SVG('<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/>'),
     notify: SVG('<path d="M18 8a6 6 0 1 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.7 21a2 2 0 0 1-3.4 0"/>'),
     model: SVG('<rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/>'),
-    connection: SVG('<path d="M9 3H5a2 2 0 0 0-2 2v4"/><path d="M15 3h4a2 2 0 0 1 2 2v4"/><path d="M9 21H5a2 2 0 0 1-2-2v-4"/><path d="M15 21h4a2 2 0 0 0 2-2v-4"/>'),
     usage: SVG('<path d="M4 19V5"/><path d="M4 19h16"/><path d="M8 15l4-4 3 3 5-6"/>'),
     settings: SVG('<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>'),
     chevron: SVG('<path d="M9 6l6 6-6 6"/>', { size: 16, width: 2 }),
@@ -44,26 +42,22 @@
 
   const STRINGS = {
     zh: {
-      back: '返回', details: 'Bot 详情', edit: '编辑', intro: '简介', model: '模型', connection: '连接与配对',
+      back: '返回', details: 'Bot 详情', edit: '编辑', intro: '简介', model: '模型',
       usage: '用量', today: '今日', week: '近 7 天', month: '近 30 天', requests: n => `${n} 次请求`,
       tokens: n => `${formatCount(n)} tokens`, idle: '空闲', actions: '快捷操作', routines: '定时任务',
       library: '资料库', computer: '电脑', notify: '通知', settings: 'Bot 设置', share: '分享 Bot',
       noIntro: '还没有简介，点编辑补充这个 Bot 的用途。', notRouted: '跟随默认模型',
-      notRoutedWith: name => `跟随默认模型（${name}）`, noConnection: '未连接',
-      connected: '已连接', connecting: '正在连接', paired: '已配对', unpaired: '未配对',
-      direct: '直连', relay: '中继', statusTitle: '模型与状态',
+      notRoutedWith: name => `跟随默认模型（${name}）`, statusTitle: '模型与状态',
       noUsage: '暂无用量记录', loading: '加载中…', activeCount: n => `${n} 已开启`,
       notifyCaption: 'Bot 完成任务或需要你处理时通知你',
     },
     en: {
-      back: 'Back', details: 'Bot details', edit: 'Edit', intro: 'About', model: 'Model', connection: 'Connection & pairing',
+      back: 'Back', details: 'Bot details', edit: 'Edit', intro: 'About', model: 'Model',
       usage: 'Usage', today: 'Today', week: '7 days', month: '30 days', requests: n => `${n} requests`,
       tokens: n => `${formatCount(n)} tokens`, idle: 'Idle', actions: 'Quick actions', routines: 'Routines',
       library: 'Library', computer: 'Computer', notify: 'Notifications', settings: 'Bot settings', share: 'Share Bot',
       noIntro: 'No description yet. Use Edit to describe what this Bot is for.', notRouted: 'Follows default model',
-      notRoutedWith: name => `Follows default (${name})`, noConnection: 'Disconnected',
-      connected: 'Connected', connecting: 'Connecting', paired: 'Paired', unpaired: 'Not paired',
-      direct: 'Direct', relay: 'Relay', statusTitle: 'Model & status',
+      notRoutedWith: name => `Follows default (${name})`, statusTitle: 'Model & status',
       noUsage: 'No usage recorded yet', loading: 'Loading…', activeCount: n => `${n} active`,
       notifyCaption: 'Notify when this Bot finishes a task or needs your input',
     },
@@ -122,41 +116,6 @@
     return Number.isFinite(week?.total) ? week.total : null;
   }
 
-  /** A connection record (`connectionStatus()` or boot data) reduced to status fields. */
-  function connectionSummary(status) {
-    const info = status && typeof status === 'object'
-      ? (status.connection && typeof status.connection === 'object' ? status.connection : status)
-      : {};
-    const connected = info.connected === true || info.ok === true || info.state === 'online';
-    const paired = typeof info.paired === 'boolean' ? info.paired : null;
-    const transport = typeof info.transportPath === 'string' && info.transportPath
-      ? (info.tailcat === true ? `tailcat:${info.transportPath}` : info.transportPath)
-      : info.tailcat === true ? 'tailcat' : '';
-    const hostName = typeof info.profile?.hostName === 'string' && info.profile.hostName.trim()
-      ? info.profile.hostName.trim()
-      : '';
-    return {
-      connected,
-      paired,
-      transport: info.tailcat === true && !info.transportPath ? 'tailcat'
-        : typeof info.transportPath === 'string' ? info.transportPath
-          : transport,
-      host: hostName || (typeof info.server === 'string' ? info.server : ''),
-      version: typeof info.version === 'string' ? info.version
-        : typeof status?.localVersion === 'string' ? status.localVersion : '',
-      error: typeof info.error === 'string' ? info.error : '',
-    };
-  }
-
-  function formatTransport(conn, s) {
-    if (!conn) return '';
-    const raw = String(conn.transport || '').toLowerCase();
-    if (raw === 'direct') return s.direct;
-    if (raw === 'relay') return s.relay;
-    if (raw === 'tailcat') return 'Tailcat';
-    return conn.transport || '';
-  }
-
   function installBotProfile({
     document: doc = globalThis.document,
     window: win = globalThis.window,
@@ -167,18 +126,12 @@
     setNotify,
     usage,
     modelConfig,
-    connection,
   } = {}) {
     if (!doc || !win) return { open() { return false; }, close() {}, setLocale() {}, get isOpen() { return false; }, get botId() { return ''; }, destroy() {} };
 
     let locale = initialLocale;
     const usageOf = () => (usage || globalThis.RokBotBotProfileDeps?.usage)?.() ?? Promise.resolve(null);
     const modelOf = () => (modelConfig || globalThis.RokBotBotProfileDeps?.modelConfig)?.() ?? Promise.resolve(null);
-    const connectionOf = () => {
-      const read = connection || globalThis.RokBotBotProfileDeps?.connection
-        || (win.localBot?.connectionStatus ? () => win.localBot.connectionStatus() : null);
-      return read ? read() : Promise.resolve(null);
-    };
     const agentOf = id => {
       const fn = getAgent || (win.__rokbotProfile ?? globalThis.__rokbotProfile)?.getAgent;
       return fn ? fn(id) : Promise.resolve(null);
@@ -225,6 +178,62 @@
       return fromHeader || fromSidebar || fromAttr || (id ? id : 'Bot');
     }
 
+    // The conversation header draws the Bot mark (the official still <img>, or an inline <svg>) at
+    // about 22 px inside a sized `display: contents` wrapper. The details page shows the very same
+    // mark in a 72 px well, so the clone is re-sized instead of stripped: an <img> without its inline
+    // width/height (or its intrinsic size) collapses to 0x0 in the well and the empty grey well is
+    // all that is left on screen.
+    const HEADER_MARK = ['.sand-chat-header__avatar > *', '.sand-chat-header__avatar', '.sand-chat-header__identity > span:first-child'];
+    const MARK_MEDIA = 'img, svg, canvas, video, picture';
+
+    function headerMark() {
+      for (const selector of HEADER_MARK) {
+        const found = doc.querySelector(selector);
+        if (found) return found;
+      }
+      return null;
+    }
+
+    // A mark whose picture cannot load (a data URL the renderer refuses, a stale blob URL, a
+    // broken file) falls back to the Bot's initial, so the well is never an empty grey square.
+    function fallbackMark(name) {
+      if (!doc.createElement) return null;
+      const fallback = doc.createElement('span');
+      fallback.className = 'rokbot-bot-details__avatar-fallback';
+      fallback.textContent = String(name || 'Bot').trim().slice(0, 1).toUpperCase() || 'B';
+      return fallback;
+    }
+
+    function fillSlot(mark, name, slot = null) {
+      const clone = mark.cloneNode ? mark.cloneNode(true) : null;
+      if (!clone) return mark;
+      const pictures = [...(clone.matches?.(MARK_MEDIA) ? [clone] : []), ...(clone.querySelectorAll?.(MARK_MEDIA) ?? [])];
+      const fill = [clone, ...pictures];
+      for (const el of fill) {
+        if (!el?.style) continue;
+        el.style.width = '100%';
+        el.style.height = '100%';
+        el.style.display = 'block';
+        if (el.tagName?.toLowerCase() === 'img') el.style.objectFit = 'contain';
+      }
+      // The copy is not in the document yet while the page fills the well, so the fallback goes
+      // through the well itself, once.
+      let replaced = false;
+      const fallback = () => {
+        if (replaced) return;
+        replaced = true;
+        const next = fallbackMark(name);
+        if (next && slot?.replaceChildren) slot.replaceChildren(next);
+        else if (next && clone.replaceWith) clone.replaceWith(next);
+      };
+      for (const el of pictures) {
+        if (el.tagName?.toLowerCase() !== 'img') continue;
+        if (el.complete === true && el.naturalWidth === 0 && el.getAttribute?.('src')) fallback();
+        el.addEventListener?.('error', fallback, { once: true });
+      }
+      return clone;
+    }
+
     function introOf(agent) {
       const value = agent?.description ?? agent?.intro ?? agent?.about ?? '';
       return typeof value === 'string' ? value.trim() : '';
@@ -233,12 +242,11 @@
     async function load() {
       const id = state?.botId;
       const seq = ++loadSeq;
-      const [agentRes, automationRes, usageRes, modelRes, connectionRes] = await Promise.allSettled([
+      const [agentRes, automationRes, usageRes, modelRes] = await Promise.allSettled([
         id ? agentOf(id) : Promise.resolve(null),
         id ? automationsOf(id) : Promise.resolve(null),
         usageOf(),
         modelOf(),
-        connectionOf(),
       ]);
       if (!state || seq !== loadSeq || state.botId !== id) return;
       const agent = agentRes.status === 'fulfilled' ? (agentRes.value?.agent ?? agentRes.value) : null;
@@ -262,11 +270,6 @@
         const cfg = modelRes.value?.config ?? modelRes.value;
         state.model = modelSummary(cfg, id);
         state.defaultModel = defaultModelName(cfg);
-      }
-      if (connectionRes.status === 'fulfilled' && connectionRes.value) {
-        state.connection = connectionSummary(connectionRes.value);
-        state.connectionState = typeof connectionRes.value?.state === 'string' ? connectionRes.value.state : '';
-        state.connectionTailcat = connectionRes.value?.tailcat === true;
       }
       state.loaded = true;
       render();
@@ -333,9 +336,6 @@
         defaultModel: '',
         usage: null,
         weekUsage: null,
-        connection: null,
-        connectionState: '',
-        connectionTailcat: false,
         routines: null,
         notify: true,
         loaded: false,
@@ -393,10 +393,6 @@
                 <span class="rokbot-bot-details__fact-icon">${ICON.model}</span>
                 <span class="rokbot-bot-details__fact-body"><span class="rokbot-bot-details__fact-label">${s.model}</span><span class="rokbot-bot-details__fact-value"></span></span>
               </div>
-              <div class="rokbot-bot-details__fact" data-bot-fact="connection">
-                <span class="rokbot-bot-details__fact-icon">${ICON.connection}</span>
-                <span class="rokbot-bot-details__fact-body"><span class="rokbot-bot-details__fact-label">${s.connection}</span><span class="rokbot-bot-details__fact-value"></span></span>
-              </div>
               <div class="rokbot-bot-details__fact" data-bot-fact="usage">
                 <span class="rokbot-bot-details__fact-icon">${ICON.usage}</span>
                 <span class="rokbot-bot-details__fact-body"><span class="rokbot-bot-details__fact-label">${s.usage}</span><span class="rokbot-bot-details__fact-value"></span></span>
@@ -447,16 +443,15 @@
       if (!root || !state) return;
       const s = t();
       const avatarSlot = root.querySelector('.rokbot-bot-details__avatar');
-      const headerAvatar = doc.querySelector('.sand-chat-header__avatar > *, .sand-chat-header__avatar, .sand-chat-header__identity > span:first-child');
-      if (avatarSlot && headerAvatar) {
-        const key = (headerAvatar.outerHTML || headerAvatar.textContent || '').slice(0, 120);
+      if (avatarSlot) {
+        const mark = headerMark();
+        const key = mark ? (mark.outerHTML || mark.textContent || '').slice(0, 120) : '';
         if (avatarSlot.dataset.key !== key) {
           avatarSlot.dataset.key = key;
-          const clone = headerAvatar.cloneNode ? headerAvatar.cloneNode(true) : null;
-          if (clone) {
-            clone.removeAttribute?.('style');
-            for (const el of clone.querySelectorAll?.('[style]') ?? []) el.removeAttribute('style');
-            avatarSlot.replaceChildren(clone);
+          if (mark && avatarSlot.replaceChildren) {
+            avatarSlot.replaceChildren(fillSlot(mark, state.name || botName(state.botId), avatarSlot));
+          } else if (avatarSlot.replaceChildren) {
+            avatarSlot.replaceChildren(fallbackMark(state.name || botName(state.botId)));
           }
         }
       }
@@ -476,22 +471,6 @@
           ? model.text
           : state.defaultModel ? s.notRoutedWith(state.defaultModel) : s.notRouted;
       setText('[data-bot-fact="model"] .rokbot-bot-details__fact-value', modelText);
-
-      const conn = state.connection;
-      let connectionText = s.loading;
-      if (state.loaded) {
-        if (!conn) {
-          connectionText = s.noConnection;
-        } else {
-          const stateText = conn.connected ? s.connected : (state.connectionState === 'connecting' ? s.connecting : s.noConnection);
-          const pairText = conn.paired === true ? s.paired : conn.paired === false ? s.unpaired : '';
-          const via = state.connectionTailcat
-            ? (conn.transport && conn.transport !== 'tailcat' ? `Tailcat · ${formatTransport(conn, s)}` : 'Tailcat')
-            : formatTransport(conn, s);
-          connectionText = [stateText, pairText, via, conn.host].filter(Boolean).join(' · ');
-        }
-      }
-      setText('[data-bot-fact="connection"] .rokbot-bot-details__fact-value', connectionText);
 
       const usageVal = state.usage;
       let usageText = s.loading;
@@ -678,7 +657,9 @@ html.light .${ROOT_CLASS} {
 .${ROOT_CLASS}__scroll { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 0 16px 28px; }
 .${ROOT_CLASS}__hero { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 12px 0 18px; text-align: center; }
 .${ROOT_CLASS}__avatar { display: flex; align-items: center; justify-content: center; width: 72px; height: 72px; border-radius: 20px; overflow: hidden; background: color-mix(in srgb, currentColor 8%, transparent); }
-.${ROOT_CLASS}__avatar > * { width: 100%; height: 100%; display: flex; align-items: center; justify-content: center; }
+.${ROOT_CLASS}__avatar > *, .${ROOT_CLASS}__avatar img, .${ROOT_CLASS}__avatar svg, .${ROOT_CLASS}__avatar canvas { width: 100%; height: 100%; display: block; }
+.${ROOT_CLASS}__avatar img, .${ROOT_CLASS}__avatar canvas { object-fit: contain; }
+.${ROOT_CLASS}__avatar-fallback { display: flex; align-items: center; justify-content: center; width: 100%; height: 100%; font-size: 28px; font-weight: 600; opacity: 0.72; }
 .${ROOT_CLASS}__name { margin: 0; font-size: 20px; line-height: 26px; font-weight: 600; }
 .${ROOT_CLASS}__edit { display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 12px; border: 1px solid color-mix(in srgb, currentColor 16%, transparent); border-radius: 15px; background: transparent; color: inherit; font-family: inherit; font-size: 13px; cursor: pointer; }
 .${ROOT_CLASS}__edit:hover { background: color-mix(in srgb, currentColor 6%, transparent); }
@@ -723,7 +704,6 @@ button.${ROOT_CLASS}__row:hover { background: color-mix(in srgb, currentColor 6%
     PHONE_SPLIT_QUERY,
     modelSummary,
     usageSummary,
-    connectionSummary,
     formatCount,
     installBotProfile,
   };

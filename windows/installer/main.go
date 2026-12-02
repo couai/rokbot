@@ -22,17 +22,37 @@ import (
 )
 
 const (
-	appName      = "RokBot Local"
-	exeName      = "Grok Bot.exe"
-	uninstaller  = "Uninstall RokBot Local.exe"
-	registryKey  = `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\RokBotLocal`
-	footerMagic  = "ROKBOT-SETUP-V1\x00"
-	footerLength = 8 + 8 + 16
+	appName     = "RokBot"
+	exeName     = "Grok Bot.exe"
+	uninstaller = "Uninstall RokBot.exe"
+	registryKey = `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\RokBotLocal`
+	// Windows only shows toasts for an app whose Start menu shortcut carries this AppUserModelID;
+	// it matches app.setAppUserModelId(APP_USER_MODEL_ID) in the client.
+	appUserModelID = "dev.rokbot.local"
+	// System.AppUserModel.ID, a property in the .lnk's own store.
+	appUserModelPropertyKey = "System.AppUserModel.ID"
+	footerMagic             = "ROKBOT-SETUP-V1\x00"
+	footerLength            = 8 + 8 + 16
 )
+
+// payloadPrefixes lists every top folder the payload archive may carry: the current
+// product name first, then the pre-rename name, so a build of either revision installs.
+var payloadPrefixes = []string{appName, "RokBot Local"}
+
+// payloadPrefix returns the folder prefix (with its trailing slash) that firstName
+// sits under, trying the current name before the pre-rename one.
+func payloadPrefix(firstName string) (string, bool) {
+	for _, candidate := range payloadPrefixes {
+		if strings.HasPrefix(firstName, candidate+"/") {
+			return candidate + "/", true
+		}
+	}
+	return "", false
+}
 
 var (
 	footerMagicBytes = []byte(footerMagic)
-	errInUse         = errors.New("RokBot Local is running. Quit it first.")
+	errInUse         = errors.New("RokBot is running. Quit it first.")
 	user32           = syscall.NewLazyDLL("user32.dll")
 	kernel32         = syscall.NewLazyDLL("kernel32.dll")
 	messageBox       = user32.NewProc("MessageBoxW")
@@ -178,8 +198,8 @@ func waitUntilClosed(directory string) (bool, error) {
 		if silent {
 			return false, errInUse
 		}
-		if !ask(text("无法自动关闭运行中的 RokBot Local。请在通知区域图标菜单中选择“退出”，然后点“是”继续。",
-			"Could not automatically close the running RokBot Local. Choose Quit from its notification-area icon, then select Yes to continue."), mbIconWarning) {
+		if !ask(text("无法自动关闭运行中的 RokBot。请在通知区域图标菜单中选择“退出”，然后点“是”继续。",
+			"Could not automatically close the running RokBot. Choose Quit from its notification-area icon, then select Yes to continue."), mbIconWarning) {
 			return false, nil
 		}
 	}
@@ -193,7 +213,15 @@ func extract(data *payload, target string, report func(done, total int)) (uint64
 	}
 	var written uint64
 	// The payload is also the portable archive: everything sits under one top folder.
-	prefix := appName + "/"
+	// The folder was renamed with the product, so accept either name rather than
+	// rejecting a payload built by the other revision.
+	if len(reader.File) == 0 {
+		return 0, errors.New("unexpected payload layout")
+	}
+	prefix, ok := payloadPrefix(reader.File[0].Name)
+	if !ok {
+		return 0, errors.New("unexpected payload layout")
+	}
 	for index, entry := range reader.File {
 		if !strings.HasPrefix(entry.Name, prefix) {
 			return 0, fmt.Errorf("unexpected payload path %q", entry.Name)
@@ -270,11 +298,12 @@ func registry(directory string, version string, size uint64) error {
 }
 
 // Shortcuts are written by the shell's own COM object; paths travel in the environment.
+// The Start menu link must carry the AppUserModelID or Windows 11 silently drops every toast.
 func shortcuts(directory string, desktop bool) error {
 	script := `$ErrorActionPreference = 'Stop'
 $shell = New-Object -ComObject WScript.Shell
 $targets = @($env:RB_START_MENU)
-if ($env:RB_DESKTOP -eq '1') { $targets += Join-Path ([Environment]::GetFolderPath('Desktop')) 'RokBot Local.lnk' }
+if ($env:RB_DESKTOP -eq '1') { $targets += Join-Path ([Environment]::GetFolderPath('Desktop')) 'RokBot.lnk' }
 foreach ($path in $targets) {
   $item = Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
   if ($item -and ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint))) { continue }
@@ -283,8 +312,23 @@ foreach ($path in $targets) {
   $link.TargetPath = $env:RB_TARGET
   $link.WorkingDirectory = $env:RB_DIRECTORY
   $link.IconLocation = "$($env:RB_TARGET),0"
-  $link.Description = 'RokBot Local'
+  $link.Description = 'RokBot'
   $link.Save()
+}
+# WScript.Shell cannot set AppUserModelID (it lives in the link's property store); the
+# Start menu link is the one Windows associates toasts with, so stamp it there.
+$start = $shell.CreateShortcut($env:RB_START_MENU)
+if ($start.TargetPath -eq $env:RB_TARGET) {
+  $bytes = [Text.Encoding]::Unicode.GetBytes($env:RB_AUMID)
+  $props = [Activator]::CreateInstance([Type]::GetTypeFromCLSID('9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3'), $env:RB_START_MENU, 'ReadWrite')
+  $existing = $null
+  try { $existing = [Text.Encoding]::Unicode.GetString($props.GetValue($env:RB_AUMID_PKEY)).TrimEnd([char]0) } catch { }
+  if ($existing -ne $env:RB_AUMID) {
+    $props.SetValue($env:RB_AUMID_PKEY, $bytes)
+    $props.Commit()
+  }
+  [void][Runtime.InteropServices.Marshal]::ReleaseComObject($props)
+}
 }`
 	command := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script)
 	command.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
@@ -293,7 +337,8 @@ foreach ($path in $targets) {
 		flag = "1"
 	}
 	command.Env = append(os.Environ(), "RB_START_MENU="+startMenuShortcut(), "RB_DESKTOP="+flag,
-		"RB_TARGET="+filepath.Join(directory, exeName), "RB_DIRECTORY="+directory)
+		"RB_TARGET="+filepath.Join(directory, exeName), "RB_DIRECTORY="+directory,
+		"RB_AUMID="+appUserModelID, "RB_AUMID_PKEY="+appUserModelPropertyKey)
 	if output, err := command.CombinedOutput(); err != nil {
 		return fmt.Errorf("shortcuts: %v: %s", err, bytes.TrimSpace(output))
 	}
@@ -305,7 +350,7 @@ foreach ($path in $targets) {
 func removeIntegration(directory string) error {
 	script := `$ErrorActionPreference = 'Stop'
 $shell = New-Object -ComObject WScript.Shell
-foreach ($path in @($env:RB_START_MENU, (Join-Path ([Environment]::GetFolderPath('Desktop')) 'RokBot Local.lnk'))) {
+foreach ($path in @($env:RB_START_MENU, (Join-Path ([Environment]::GetFolderPath('Desktop')) 'RokBot.lnk'))) {
   $item = Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
   if ($item -and !$item.PSIsContainer -and !($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -and $shell.CreateShortcut($path).TargetPath -eq $env:RB_TARGET) {
     Remove-Item -LiteralPath $path -Force
@@ -377,7 +422,7 @@ func installToGuided(self, directory, version string, shell shellIntegration, op
 	}
 	var window *asyncProgress
 	if onProgress == nil {
-		window = showProgress(text("正在安装 RokBot Local…", "Installing RokBot Local…"))
+		window = showProgress(text("正在安装 RokBot…", "Installing RokBot…"))
 		defer window.close()
 	}
 	reportProgress := func(pct int, msg string) {
@@ -392,7 +437,7 @@ func installToGuided(self, directory, version string, shell shellIntegration, op
 		size, err = extract(data, stage, func(done, total int) {
 			if done%8 == 0 || done == total {
 				pct := done * 75 / total
-				msg := text(fmt.Sprintf("正在安装 RokBot Local… %d%%", done*100/total), fmt.Sprintf("Installing RokBot Local… %d%%", done*100/total))
+				msg := text(fmt.Sprintf("正在安装 RokBot… %d%%", done*100/total), fmt.Sprintf("Installing RokBot… %d%%", done*100/total))
 				reportProgress(pct, msg)
 			}
 		})
@@ -431,7 +476,7 @@ func installToGuided(self, directory, version string, shell shellIntegration, op
 		tell(fmt.Sprintf(text("并行安装完成。请先退出另一版本，再打开：\n%s\n配对和设置沿用原配置。", "Side-by-side installation complete. Quit the other version, then open:\n%s\nExisting pairing and settings are shared."), filepath.Join(directory, exeName)), mbOK|mbIconInfo)
 		return true, nil
 	}
-	if !silent && ask(text("安装完成。现在打开 RokBot Local？", "Installation complete. Open RokBot Local now?"), mbIconInfo) {
+	if !silent && ask(text("安装完成。现在打开 RokBot？", "Installation complete. Open RokBot now?"), mbIconInfo) {
 		command := exec.Command(filepath.Join(directory, exeName))
 		command.Dir = directory
 		command.Start()
@@ -502,7 +547,7 @@ func uninstall(self, directory string, shell shellIntegration, worker bool) erro
 		}
 		return nil
 	}
-	if !ask(text("卸载 RokBot Local？", "Uninstall RokBot Local?"), mbIconWarning|mbDefButton2) && !silent {
+	if !ask(text("卸载 RokBot？", "Uninstall RokBot?"), mbIconWarning|mbDefButton2) && !silent {
 		return nil
 	}
 	if proceed, err := waitUntilClosed(directory); !proceed {
@@ -519,7 +564,7 @@ func uninstall(self, directory string, shell shellIntegration, worker bool) erro
 	}, installOptions{}); err != nil {
 		return err
 	}
-	tell(text("RokBot Local 已卸载。已保留配对、设置及个人文件。", "RokBot Local has been uninstalled. Pairing, settings and personal files have been kept."), mbOK|mbIconInfo)
+	tell(text("RokBot 已卸载。已保留配对、设置及个人文件。", "RokBot has been uninstalled. Pairing, settings and personal files have been kept."), mbOK|mbIconInfo)
 	return nil
 }
 
@@ -603,12 +648,19 @@ func main() {
 		err = uninstall(self, filepath.Clean(directory), windowsShell, worker)
 	}
 	if err != nil {
+		// A silent (in-app update) run cannot show a dialog, so record the real reason
+		// where the client reads it and pick a distinct exit code for headless logs.
+		code := 1
 		if errors.Is(err, errInUse) {
-			tell(text("RokBot Local 正在运行，请先退出。", errInUse.Error()), mbIconError)
-			os.Exit(3)
+			code = 3
+			if silent && mode != "uninstall" {
+				writeInstallError(version, err) // keep exit 3 for a running client; just explain it.
+			}
+		} else if silent && mode != "uninstall" && writeInstallError(version, err) != "" {
+			code = 4
 		}
 		tell(text("操作未完成：", "The operation did not finish: ")+err.Error(), mbIconError)
-		os.Exit(1)
+		os.Exit(code)
 	}
 }
 

@@ -22,22 +22,23 @@ export function withLocalGroups(api, manager, nonces = new Map()) {
     memberIds: args.memberAgentIds ?? [],
     ...(args.namedBy === undefined ? {} : { namedBy: args.namedBy }),
   });
-  return {
-    ...api,
-    createGroup: async (args = {}) => {
-      // Only Bots can be members locally; humanMemberUserIds and a temporal route need the server.
-      const nonce = typeof args.clientNonce === 'string' && args.clientNonce ? args.clientNonce : null;
-      if (nonce === null) return create(args);
-      // A retried request (same nonce) answers with the group made the first time.
-      if (!nonces.has(nonce)) {
-        const pending = create(args);
-        nonces.set(nonce, pending);
-        pending.catch(() => nonces.delete(nonce));
-        while (nonces.size > NONCE_CAP) nonces.delete(nonces.keys().next().value);
-      }
-      return nonces.get(nonce);
-    },
+  const createGroupLocal = async (args = {}) => {
+    // Only Bots can be members locally; humanMemberUserIds and a temporal route need the server.
+    const nonce = typeof args.clientNonce === 'string' && args.clientNonce ? args.clientNonce : null;
+    if (nonce === null) return create(args);
+    // A retried request (same nonce) answers with the group made the first time.
+    if (!nonces.has(nonce)) {
+      const pending = create(args);
+      nonces.set(nonce, pending);
+      pending.catch(() => nonces.delete(nonce));
+      while (nonces.size > NONCE_CAP) nonces.delete(nonces.keys().next().value);
+    }
+    return nonces.get(nonce);
   };
+  // Names the manager behind this call: the harness bridge gives CreateGroupChat that manager, which
+  // takes `memberIds` (a gateway request says memberAgentIds and this function translates).
+  createGroupLocal[Symbol.for('rokbot.localGroups.manager')] = manager;
+  return { ...api, createGroup: createGroupLocal };
 }
 
 /** Patch `SandHost#getApi` so every API (gateway server, tests, internal callers) creates groups locally. */

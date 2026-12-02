@@ -13,9 +13,22 @@ import { MAC_INSTALL_ERROR_FILENAME } from './mac-install.mjs';
 export const DESKTOP_UPDATE_SCHEMA = 'rokbot-desktop-update/v1';
 const SUPPORTED_DESKTOP_UPDATE_SCHEMAS = new Set([DESKTOP_UPDATE_SCHEMA, 'grokbot-desktop-update/v1']);
 
-export function buildWindowsDelayedInstallCommand(installerPath, pid = process.pid) {
+// Start the setup after this process exits. The app calls app.quit() first, so by the
+// time PowerShell runs the old process is usually already gone; waiting on a vanished
+// pid used to burn the whole delay before installing. We wait on the named client
+// instead, so a still-shutting-down instance is not replaced under itself, and we pass
+// the profile folder so a failed silent install can record its reason where it is read.
+export function buildWindowsDelayedInstallCommand(installerPath, pid = process.pid, { profileDir = '', processName = 'Grok Bot' } = {}) {
   const escaped = String(installerPath).replace(/'/g, "''");
-  const script = `try { Wait-Process -Id ${Number(pid)} -Timeout 30 -ErrorAction SilentlyContinue } catch {}; Start-Process -FilePath '${escaped}' -ArgumentList '/S','/LAUNCH' -WindowStyle Hidden`;
+  const profile = profileDir ? String(profileDir).replace(/'/g, "''") : '';
+  const wait = Number(pid) > 0
+    ? `try { Wait-Process -Id ${Number(pid)} -Timeout 30 -ErrorAction SilentlyContinue } catch {}; `
+    : '';
+  const byName = `try { while (Get-Process -Name '${String(processName).replace(/'/g, "''")}' -ErrorAction SilentlyContinue) { Start-Sleep -Milliseconds 200 } } catch {}; `;
+  const env = profile
+    ? `$env:ROKBOT_PROFILE_DIR = '${profile}'; $env:RB_PROFILE_DIR = '${profile}'; `
+    : '';
+  const script = `${env}${wait}${byName}Start-Process -FilePath '${escaped}' -ArgumentList '/S','/LAUNCH' -WindowStyle Hidden`;
   return ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', script];
 }
 
@@ -653,8 +666,11 @@ export function createDesktopUpdater({
     const installFailed = saved.installAttempt && compareVersions(saved.version, appVersion) > 0;
     if (installFailed) {
       console.warn('[updater] update', saved.version, 'was handed to the installer but', appVersion, 'is still running; discarding the staged update');
+      // When the setup recorded why it failed, show that; otherwise point at the file
+      // where it recorded it rather than guessing "check folder permissions".
+      const logPath = installErrorPath();
       const errMsg = installError?.message
-        || `更新至 ${saved.version} 安装失败，当前仍为 ${appVersion}，请检查应用安装目录权限或重新下载安装。`;
+        || `更新至 ${saved.version} 安装失败，当前仍为 ${appVersion}。详细信息见 ${logPath || '安装目录'}，或重新下载安装包手动安装。`;
       state = {
         type: 'idle',
         lastCheck: {

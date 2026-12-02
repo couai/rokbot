@@ -76,7 +76,7 @@ test('the zip archive round-trips names, contents and the version comment', asyn
     await writeFile(path.join(source, 'Grok Bot.exe'), Buffer.alloc(4096, 7));
     await writeFile(path.join(source, 'resources', '中文', 'note.txt'), 'hello');
     const archive = path.join(root, 'out.zip');
-    const { entries } = await writeZip(source, archive, { prefix: 'RokBot Local', comment: '0.71.2' });
+    const { entries } = await writeZip(source, archive, { prefix: 'RokBot', comment: '0.71.2' });
     assert.equal(entries, 2);
     const bytes = await readFile(archive);
     const end = bytes.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]));
@@ -91,9 +91,9 @@ test('the zip archive round-trips names, contents and the version comment', asyn
       files[name] = method === 8 ? inflateRawSync(body) : body;
       at += 46 + nameLength + bytes.readUInt16LE(at + 30) + bytes.readUInt16LE(at + 32);
     }
-    assert.deepEqual(Object.keys(files).sort(), ['RokBot Local/Grok Bot.exe', 'RokBot Local/resources/中文/note.txt']);
-    assert.equal(files['RokBot Local/resources/中文/note.txt'].toString(), 'hello');
-    assert.ok(files['RokBot Local/Grok Bot.exe'].equals(Buffer.alloc(4096, 7)));
+    assert.deepEqual(Object.keys(files).sort(), ['RokBot/Grok Bot.exe', 'RokBot/resources/中文/note.txt']);
+    assert.equal(files['RokBot/resources/中文/note.txt'].toString(), 'hello');
+    assert.ok(files['RokBot/Grok Bot.exe'].equals(Buffer.alloc(4096, 7)));
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 

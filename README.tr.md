@@ -52,6 +52,30 @@
 | Bir model hizmetinin API anahtarı | OpenAI Chat Completions, OpenAI Responses veya Anthropic Messages ile uyumlu herhangi bir hizmet |
 | Node.js 22.12+ | Yalnızca web istemcisini oluşturan 3. adım için |
 
+### Önerilen yapılandırma
+
+Kişisel veya aile kullanımında tek Host ve tek Bot için **2 çekirdek 4 GB RAM** alt sınır, **4 çekirdek 8 GB RAM** ise önerilen yapılandırmadır. İki değer de 2C4G ve 4C8G iki sanal makinede sıfırdan dağıtıp tam özellik turunu çalıştırmaktan (eşleştirme, ek dosyalar, iki gerçek sohbet, iptal, yeniden başlatma sonrası geçmiş) ve bir üretim örneğinin yaklaşık bir haftalık ölçülen kullanımından gelir: Host tepe 0,9 GB, masaüstü 1,7 GB, iki imaj birlikte yaklaşık 13 GB. 2C2G üzerinde yapılan iki süreli deneme hiç tamamlanmadı.
+
+| Kaynak | En az | Önerilen | Neden |
+| --- | --- | --- | --- |
+| CPU | 2 çekirdek | 4 çekirdek | Host ve masaüstü imajlarının ilk derlemesi en ağır adımdır |
+| Bellek | 4 GB | 8 GB | Host için yaklaşık 0,9 GB, masaüstü için 1,7 GB; derlemeye ve sisteme de yer kalır |
+| Disk | 20 GB boş | 40 GB boş | Yaklaşık 13 GB imaj, üstüne derleme önbelleği, birimler ve yedekler |
+
+Kullanımı doğrudan belirleyen birkaç ayar `~/rokbot/.env` içinde durur; `python3 deploy.py init` bu dosyayı yazar:
+
+| Değişken | Varsayılan | Ne zaman değiştirilir |
+| --- | --- | --- |
+| `ROKBOT_LISTEN_ADDRESS` | `127.0.0.1` | Başka cihazlar bağlanacaksa sunucunun yerel ağ adresini yazın; güvenlik duvarı arkasında `0.0.0.0` çalışır, ama Docker'ın açtığı portlar ufw'yi atlar |
+| `ROKBOT_BOX_SHM_SIZE` | `1gb` | Botlar masaüstünde tarayıcı gibi ağır işler yaptığında artırın, aksi halde Chrome kolayca çöker |
+| `ROKBOT_BOX_MEM_LIMIT` | `0` (sınırsız) | Makinede başka şeyler de çalışıyorsa masaüstüne üst sınır koyun, örneğin `4g` |
+| `ROKBOT_PUBLIC_URL` / `ROKBOT_WEB_PUBLIC_URL` | boş | İstemcilerin kullanacağı adres; genellikle `init --public-url` bunları yazar |
+| `TZ` | `Asia/Singapore` | Kendi saat diliminizi yazın, örneğin `Asia/Shanghai` |
+
+`ROKBOT_BOX_CPU_LIMIT` diye bir değişken yok; CPU sınırlamak için `host/release/compose.yaml` içindeki `box` servisine `cpus` ekleyin.
+
+Kısacası: imkân varsa 4 çekirdek 8 GB ile başlayın; 2C4G bir makine de çalışır, yalnız üstüne başka istemci ve servis yığmayın.
+
 ### 1. Host'u dağıtın
 
 ```bash
@@ -114,15 +138,23 @@ Tüm adımlar [docs/AI-INSTALL.en.md](docs/AI-INSTALL.en.md) ve [docs/faq.en.md]
 <details>
 <summary><strong><code>deploy.py</code> yerine <code>rokbot</code> CLI kullanmak</strong></summary>
 
-`rokbot`; dağıtımı, yönetici kurulumunu, ortam denetimlerini, güncelleme ve geri almayı ve yerel paketlemeyi tek komutta toplar. Yalnızca Node.js 20+ ister ve altta aynı `host/deploy.py` betiğini çağırır. Klonladığınız depodan kurun:
+`rokbot`; dağıtımı, yönetici kurulumunu, ortam denetimlerini, güncelleme ve geri almayı ve yerel paketlemeyi tek komutta toplar. Yalnızca Node.js 20+ ister ve altta aynı `host/deploy.py` betiğini çağırır. npm üzerinde yayımlandığı için depoyu önce klonlamanız gerekmez:
 
 ```bash
-bash scripts/install-cli.sh        # rokbot komutunu ~/.local/bin içine bağla
-rokbot doctor                      # Node, Docker, portlar, disk ve sertifikaları denetle
-rokbot init --mode source          # sihirbaz: kaynak modu, yapılandırmayı yazar
-rokbot up                          # Host'u ve yürütme masaüstünü başlat
-rokbot admin                       # yönetici parolasını ilk kez ayarla
+npx rokbot doctor                  # Node, Docker, portlar, disk ve sertifikaları denetle
+npx rokbot init --mode source      # sihirbaz: kaynak modu, yapılandırmayı yazar
+npx rokbot up                      # Host'u ve yürütme masaüstünü başlat
+npx rokbot admin                   # yönetici parolasını ilk kez ayarla
 ```
+
+Düzenli kullanım için global kurup doğrudan `rokbot` yazabilirsiniz:
+
+```bash
+npm i -g rokbot
+rokbot --version
+```
+
+Kaynak kodda kalmak isterseniz `bash scripts/install-cli.sh` çalıştırarak `rokbot` komutunu `~/.local/bin` içine bağlayabilirsiniz.
 
 İmaj modu, kendi sağladığınız Host ve box imajlarını gerektirir (bu depo imaj yayımlamaz); kaynak modu gerektirmez. Diğer her şey için [CLI kılavuzuna](docs/cli.md) (Çince) bakın.
 
@@ -306,7 +338,7 @@ Ayrıntılar ve ekran görüntüleri için bir grubu açın.
 <summary><img src="docs/images/icons/terminal.svg" width="18" height="18" alt="" /> <strong>rokbot CLI</strong>: dağıtım, güncelleme, geri alma ve paketleme tek komutta</summary>
 
 - **İşlemler için tek komut:** `rokbot`; dağıtım, yönetici kurulumu, ortam kontrolleri, güncelleme ve geri alma ile yerel paketlemeyi kapsar. Yalnızca Node.js 20+ gerektirir ve üçüncü taraf bağımlılığı yoktur.
-- **Bir kez kurun:** Klonladığınız depoda `bash scripts/install-cli.sh` çalıştırarak `rokbot` komutunu `~/.local/bin` içine bağlayın; ardından `rokbot doctor`, `rokbot init`, `rokbot up` ve `rokbot update` komutlarını kullanın.
+- **Bir kez kurun:** `npm i -g rokbot` ile global kurun ya da hiç kurmadan `npx rokbot` çalıştırın; kaynak depoda `bash scripts/install-cli.sh` ile `rokbot` komutunu `~/.local/bin` içine de bağlayabilirsiniz. Ardından `rokbot doctor`, `rokbot init`, `rokbot up` ve `rokbot update` komutlarını kullanın.
 - **Geri alabileceğiniz güncellemeler:** Her güncelleme önce yedek alır ve bir geri alma noktası kaydeder; böylece `rokbot rollback` sizi geri götürür; bkz. [CLI kılavuzu](docs/cli.md) (Çince).
 
 </details>

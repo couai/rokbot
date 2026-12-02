@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 
 import { withLocalGroups, installLocalGroups } from '../runtime/local-groups.mjs';
 
+// What the model is offered: read off a captured request (tool-name lists differ between kernels).
+const offeredTool = (names, pattern) => (names ?? []).find((name) => pattern.test(String(name)));
 // Unit checks run everywhere. The real-seed end-to-end checks need the materialized 7891cb0 seed:
 //   ROKBOT_TEST_HOST_SEED=/tmp/rokbot-seed/seed node --test host/tests/local-group-chat-e2e.test.mjs
 const configuredSeed = process.env.ROKBOT_TEST_HOST_SEED || process.env.PROKBOT_TEST_HOST_SEED;
@@ -164,6 +166,17 @@ async function realHostHarness(t) {
     const text = textOf(lastUser);
     const inGroup = text.includes('[Group chat: ');
     requests.push({ bot, text, inGroup, system, messages, tools: (body.tools ?? []).map((tool) => tool.function?.name) });
+    // The real tool name the model was offered for creating a group (same kernel, same list).
+    const createName = offeredTool((body.tools ?? []).map((tool) => tool.function?.name), /group/i.test(bot) ? /^$/ : /^CreateGroupChat$/);
+    const createMatch = !inGroup && text.match(/CREATE_ROOM (\S+) (\S+)/);
+    if (createMatch) {
+      if (results.length === 0) {
+        return toolCall(res, createName ?? 'CreateGroupChat',
+          { name: createMatch[1], memberBotIds: [createMatch[2]] }, `call_${calls}`);
+      }
+      finalResults.set('create', { tool: createName, results, tools: requests.at(-1)?.tools });
+      return say(res, 'Room made.');
+    }
     const rmTarget = text.match(new RegExp(`GROUP_RM_${bot} (\\S+)`))?.[1];
     if (rmTarget) {
       const command = `rm -rf ${rmTarget}`;
@@ -449,6 +462,46 @@ if (configuredSeed) {
       assert.ok(!existsSync(dir));
       await host.transcript.runLifecycle.drainExclusiveRuns(groupId);
       assert.deepEqual(await cardsIn(api, groupId), []);
+    } finally {
+      await host.dispose();
+    }
+  });
+
+  test('real 7891cb0 Host: a Bot starts a group with CreateGroupChat, the room is listed with both members, and it answers as a group', async (t) => {
+    const h = await realHostHarness(t);
+    const host = await h.startHost();
+    try {
+      const api = host.getApi();
+      const alpha = (await api.createAgent({ name: 'alpha', description: 'BOTTAG_ALPHA' })).agent.id;
+      const beta = (await api.createAgent({ name: 'beta', description: 'BOTTAG_BETA' })).agent.id;
+
+      // Nothing is stubbed: CreateGroupChat runs its own createGroup against the real group store, so
+      // this covers the tool, the member list it sends and the room that results.
+
+      // The owner talks to alpha; alpha is offered CreateGroupChat and puts itself and beta in a room.
+      await api.openAgent({ id: alpha });
+      await api.sendPrompt({ agentId: alpha, prompt: `CREATE_ROOM 发布小组 ${beta}`, clientNonce: 'cg-1' });
+      const result = await waitFor(() => h.finalResults.get('create'), { what: 'alpha\'s CreateGroupChat result' });
+      assert.equal(result.tool, 'CreateGroupChat', `the kernel offered the Bot the tool under its name; offered: ${JSON.stringify(result.tools)}`);
+      assert.match(result.results.join('\n'), /Created group "发布小组"/, `result: ${result.results.join(' | ').slice(0, 300)}`);
+      await host.transcript.runLifecycle.drainExclusiveRuns(alpha);
+
+      const groups = (await api.listAgents()).filter((agent) => agent.isGroup);
+      assert.equal(groups.length, 1);
+      const group = groups[0];
+      assert.equal(group.name, '发布小组');
+      assert.deepEqual([...group.memberIds].sort(), [alpha, beta].sort());
+      assert.match(result.results.join('\n'), new RegExp(`\\(${group.id}\\)`), 'the answer names the room id it made');
+
+      // It is a normal room: a message gets one reply per member, authored by the member.
+      await api.openAgent({ id: group.id });
+      await api.sendPrompt({ agentId: group.id, prompt: 'GROUP_HELLO everyone', clientNonce: 'cg-hello' });
+      await waitFor(async () => (await memberPosts(api, group.id)).length >= 2, { what: 'member replies in the Bot-made group' });
+      assert.deepEqual(await memberPosts(api, group.id), [
+        { author: alpha, text: 'REPLY_ALPHA' },
+        { author: beta, text: 'REPLY_BETA' },
+      ]);
+      await host.transcript.runLifecycle.drainExclusiveRuns(group.id);
     } finally {
       await host.dispose();
     }

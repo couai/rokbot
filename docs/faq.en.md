@@ -24,6 +24,10 @@ This repository distributes only the code and documentation this project wrote i
 
 API keys are stored in `/data/model.env` on the Host data volume. The admin API and the clients only see whether a key is set, never the key itself.
 
+**Do I have to approve every auto-review card myself?**
+
+No. Auto-review can settle cards by rule: rules match on surface, tool kind, decision and target, in off (default), log-only or apply mode, and every automatic settlement is written to an audit log. “Always allow” on a card covers one exact action on one Bot and lapses after 24 hours.
+
 **How do I back up my data?**
 
 Data lives in three volumes: `host-data` (mounted at `/data`), `box-home` and `box-workspace`. With a `host/deploy.py` deployment, run `python3 host/deploy.py backup`. For recovery, see [`docs/AI-INSTALL.en.md`](AI-INSTALL.en.md#volume-recovery). Backups contain conversations and keys, so keep them safe. Do not run `docker compose down -v`, which deletes the volumes.

@@ -2,14 +2,48 @@ import QRCode from 'qrcode';
 import { createHash } from 'node:crypto';
 import { tailcatIngress } from './tailcat-ingress.mjs';
 import { join } from 'node:path';
+import { readFile } from 'node:fs/promises';
 import { JsonStore, readJson, writePrivate } from './storage.mjs';
 import { check, jsonBody, sendJson } from './security.mjs';
 import { TailcatProcess, tailcatLink } from '../clients/shared/tailcat-process.mjs';
 
+/**
+ * Read-only view of a Tailcat serve node that runs outside this process (e.g. the macOS launchd node from
+ * deploy/tailcat-native, which can hole-punch where a Docker Desktop container cannot). The node publishes
+ * `status.json` and `link` into a directory that is mounted here; Host never spawns its own helper in that mode,
+ * so there is no second node with the same identity, and the admin page still shows the real state and link.
+ */
+export class ExternalTailcat {
+  constructor(directory, { staleMs = 90000, intervalMs = 5000 } = {}) {
+    this.directory = directory; this.staleMs = staleMs; this.intervalMs = intervalMs;
+    this.status = { state: 'connecting', path: 'unknown' };
+  }
+  async refresh() {
+    let next;
+    try {
+      const value = JSON.parse(await readFile(join(this.directory, 'status.json'), 'utf8'));
+      const link = (await readFile(join(this.directory, 'link'), 'utf8').catch(() => '')).trim();
+      const age = Date.now() - Date.parse(value.updatedAt);
+      const fresh = Number.isFinite(age) && age < this.staleMs;
+      const ready = fresh && value.state === 'ready' && value.listening !== false && Boolean(link);
+      next = { state: ready ? 'ready' : fresh ? (value.state === 'ready' ? 'connecting' : value.state || 'connecting') : 'reconnecting',
+        path: 'unknown', publicKey: String(value.publicKey ?? ''), error: fresh ? String(value.error ?? '') : 'Native Tailcat node is not reporting',
+        ...(ready ? { link } : {}) };
+    } catch { next = { state: 'reconnecting', path: 'unknown', error: 'Native Tailcat node is not reporting' }; }
+    this.status = next; return next;
+  }
+  async start() {
+    await this.refresh(); clearInterval(this.timer);
+    this.timer = setInterval(() => void this.refresh(), this.intervalMs); this.timer.unref(); return this.status;
+  }
+  async close() { clearInterval(this.timer); this.status = { state: 'disabled', path: 'unknown' }; }
+}
+
 /** Service-side transport configuration. Keys and connection links stay private. */
 export class TailcatNetwork {
   constructor(directory, options = {}) {
-    this.directory = directory; this.options = options;
+    const { externalDir = process.env.ROKBOT_TAILCAT_EXTERNAL_DIR ?? '', ...rest } = options;
+    this.directory = directory; this.options = rest; this.externalDir = externalDir;
     this.store = new JsonStore(join(directory, 'tailcat.json'), { version: 1, enabled: false, derpMapURL: '', relay: '', identity: null });
     this.outbound = new Map(); this.operations = Promise.resolve(); this.closed = false;
   }
@@ -17,12 +51,13 @@ export class TailcatNetwork {
   config() {
     const { enabled, derpMapURL, relay } = this.store.value;
     const { state = enabled ? 'connecting' : 'disabled', path = 'unknown', publicKey = '', error = '' } = this.listener?.status ?? {};
-    return { enabled, derpMapURL, relay, state, path, publicKey, error };
+    return { enabled, derpMapURL, relay, state, path, publicKey, error, external: Boolean(this.externalDir) };
   }
   start(target) { this.starting = (async () => { this.ingress = await tailcatIngress(target); this.target = this.ingress.target; if (this.store.value.enabled) await this.listen(); })(); return this.starting; }
   isIngress(request) { return this.ingress?.matches(request) === true; }
   async listen() {
     if (this.closed || !this.target) return;
+    if (this.externalDir) { this.listener = new ExternalTailcat(this.externalDir, this.options.external); await this.listener.start(); return; }
     const { identity, derpMapURL, relay } = this.store.value;
     this.listener = new TailcatProcess({ mode: 'serve', target: this.target, port: 8000, identity, derpMapURL, relay }, {
       ...this.options, onIdentity: value => this.store.mutate(state => { state.identity = value; }),
@@ -39,6 +74,11 @@ export class TailcatNetwork {
       }
       check(!relay || /^[A-Za-z0-9.-]+(?::[0-9]{1,5})?$/.test(relay), 400, 'Invalid DERP relay');
       check(!relay || !derpMapURL, 400, 'Choose a relay or a DERP map');
+      if (this.externalDir) {
+        const current = this.store.value;
+        check(input.rotate !== true, 409, 'The Tailcat link is managed by the native node on the host machine');
+        check(derpMapURL === (current.derpMapURL ?? '') && relay === (current.relay ?? ''), 409, 'Relay settings are managed by the native node on the host machine');
+      }
       await this.listener?.close(); this.listener = null;
       await this.store.mutate(state => {
         if (input.rotate === true) state.identity = null;

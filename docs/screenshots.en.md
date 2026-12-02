@@ -39,7 +39,7 @@ The desktop clients (macOS, Windows and Linux) share their interface with the we
 
 | Chat list and conversation | The Bot's computer: live desktop view |
 | --- | --- |
-| <img src="images/rokbot-web-desktop.png" width="420" alt="Desktop layout: chats grouped into Needs attention, Unread and Read, with an operations Bot's check report" /> | <img src="images/rokbot-client-live-vnc.png" width="420" alt="Live view of the Bot's computer beside the conversation" /> |
+| <img src="images/rokbot-web-desktop.png" width="420" alt="Desktop layout: chats grouped into Needs attention, In progress, Unread and Read, with an operations Bot's check report" /> | <img src="images/rokbot-client-live-vnc.png" width="420" alt="Live view of the Bot's computer beside the conversation" /> |
 
 ## Admin console
 

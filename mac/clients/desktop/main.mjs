@@ -37,7 +37,7 @@ const clientRoot = path.dirname(fileURLToPath(import.meta.url));
 const payload = path.join(clientRoot, '../dist');
 const { isolatedProfile, profile, debugPort } = resolveDesktopProfile({ appDataDir: app.getPath('appData') });
 app.setPath('userData', profile);
-app.setName('RokBot Local');
+app.setName('RokBot');
 // Windows groups windows and delivers toasts by this ID; it matches the Start menu shortcut.
 if (isWindows) app.setAppUserModelId(APP_USER_MODEL_ID);
 const clientSettings = loadSettings(profile);
@@ -325,7 +325,7 @@ async function showWorkspace() {
         // Ensure child processes (transport / Tailcat) and tray handles release all install-dir locks before replacing.
         await prepareBeforeQuit();
         try {
-          spawn('powershell.exe', buildWindowsDelayedInstallCommand(file, process.pid), {
+          spawn('powershell.exe', buildWindowsDelayedInstallCommand(file, process.pid, { profileDir: profile }), {
             detached: true,
             stdio: 'ignore',
             windowsHide: true,
@@ -381,6 +381,7 @@ async function showWorkspace() {
     attachmentHandlers: { ...uploads.handlers, ...createAttachmentHandlers({
       command: gateway.command,
       withStaged: uploads.withStaged,
+      clipboard, nativeImage,
       chooseDestination: async name => {
         const result = await dialog.showSaveDialog(win, { defaultPath: path.join(app.getPath('downloads'), name) });
         return result.canceled ? null : result.filePath;

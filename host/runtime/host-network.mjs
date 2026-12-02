@@ -4,10 +4,27 @@ import http2 from 'node:http2';
 import { syncBuiltinESMExports } from 'node:module';
 
 /** Host background services may reach only local endpoints and the configured model. */
-export function installHostNetworkBoundary(modelBaseUrls, { additionalHosts = [] } = {}) {
+export function installHostNetworkBoundary(modelBaseUrls, { additionalHosts = [], executionCookie = null } = {}) {
   const values = Array.isArray(modelBaseUrls) ? modelBaseUrls : [modelBaseUrls];
   const modelHosts = values.filter(Boolean).map(value => new URL(value).hostname);
   const allowedHosts = new Set(['127.0.0.1', 'localhost', '::1', '[::1]', ...modelHosts, ...additionalHosts]);
+  const cookieOrigin = executionCookie?.origin && executionCookie?.cookie ? new URL(executionCookie.origin).origin : null;
+  const cookieValue = cookieOrigin ? String(executionCookie.cookie) : null;
+  const resolveOrigin = (input, defaultProtocol) => {
+    try {
+      if (typeof input === 'string' || input instanceof URL) return new URL(input).origin;
+      if (input instanceof Request) return new URL(input.url).origin;
+      if (input && typeof input === 'object') {
+        const protocol = input.protocol ?? defaultProtocol ?? 'http:';
+        const hostname = input.hostname ?? input.host?.split(':')[0];
+        if (!hostname) return null;
+        const port = input.port ?? (input.host?.includes(':') ? input.host.split(':')[1] : '');
+        return new URL(`${protocol}//${hostname}${port ? `:${port}` : ''}`).origin;
+      }
+    } catch {}
+    return null;
+  };
+  const hasCookieHeader = headers => Object.keys(headers ?? {}).some(key => key.toLowerCase() === 'cookie');
   const assertAllowed = input => {
     const url = typeof input === 'string' || input instanceof URL ? new URL(input)
       : input instanceof Request ? new URL(input.url) : null;
@@ -20,12 +37,30 @@ export function installHostNetworkBoundary(modelBaseUrls, { additionalHosts = []
   const fetch = globalThis.fetch;
   globalThis.fetch = async (input, options) => {
     assertAllowed(input);
+    if (cookieOrigin && resolveOrigin(input) === cookieOrigin) {
+      const headers = new Headers(options?.headers ?? (input instanceof Request ? input.headers : undefined));
+      if (!headers.has('cookie')) headers.set('cookie', cookieValue);
+      return fetch(input, { ...options, headers });
+    }
     return fetch(input, options);
   };
-  for (const transport of [http, https]) {
+  for (const [transport, defaultProtocol] of [[http, 'http:'], [https, 'https:']]) {
     const request = transport.request;
     transport.request = function (input, ...args) {
       assertAllowed(input);
+      if (cookieOrigin && resolveOrigin(input, defaultProtocol) === cookieOrigin) {
+        if (typeof input === 'string' || input instanceof URL) {
+          if (args[0] && typeof args[0] === 'object') {
+            if (!hasCookieHeader(args[0].headers)) {
+              args = [{ ...args[0], headers: { ...args[0].headers, cookie: cookieValue } }, ...args.slice(1)];
+            }
+          } else {
+            args = [{ headers: { cookie: cookieValue } }, ...args];
+          }
+        } else if (input && typeof input === 'object' && !hasCookieHeader(input.headers)) {
+          input = { ...input, headers: { ...input.headers, cookie: cookieValue } };
+        }
+      }
       return request.call(this, input, ...args);
     };
     transport.get = function (input, ...args) {

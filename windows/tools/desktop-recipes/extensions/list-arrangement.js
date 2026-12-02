@@ -1,62 +1,34 @@
-
 // Session list arrangement, appended to the original 1.2.3 app module (desktop and Web).
 // "default" keeps the official sidebar: pinned Bots, the user's sections, row recency.
-// "activity" lists Bots and groups by their last chat message, newest first, in three
-// groups: waiting on you (a question, form or approval card, a handoff, or a running turn),
-// unread, read. The choice and folded groups are kept in this client's localStorage.
+// "activity" lists Bots by their last chat message, newest first, in the four groups of the
+// Android client, in its order:
+//   Needs attention (pendingAction / awaitingUserResponse) -> In progress (isRunning /
+//   isComposingMessage) -> Unread (hasUnread / unreadThreadCount) -> Read.
+// The groups and the membership rule come from mac/clients/desktop/list-groups.cjs (prepended
+// ahead of this file by the recipe), so the desktop and the Android list cannot drift apart.
 // Signals follow the official client: awaitingUserResponse is "Needs attention", isRunning /
 // isComposingMessage is "working", hasUnread / unreadThreadCount is "Unread". The Host adds
 // pendingAction (open cards) and lastMessageAt (host/runtime/list-arrangement.mjs).
 const ROK_LIST_STORAGE_KEY = 'rokbot.listArrangement.v1';
 const ROK_LIST_MODES = ['default', 'activity'];
-const ROK_LIST_GROUPS = [
-  { id: 'rokbot:pending', kind: 'pending', zh: '待处理', en: 'Needs attention' },
-  { id: 'rokbot:unread', kind: 'unread', zh: '未读', en: 'Unread' },
-  { id: 'rokbot:read', kind: 'read', zh: '已读', en: 'Read' },
-];
+const ROK_LIST_GROUPS = RokBotListGroups.LIST_GROUPS.map(group => ({
+  id: `rokbot:${group.kind}`, kind: group.kind, zh: group.zh, en: group.en,
+}));
 
 function rokListIsGroupId(id) {
   return typeof id === 'string' && ROK_LIST_GROUPS.some(group => group.id === id);
 }
 
-function rokListNumber(value) {
-  const number = Number(value);
-  return Number.isFinite(number) && number > 0 ? number : 0;
-}
-
-/** 0: waits on the user, 1: working, null: nothing pending. */
-function rokListPendingRank(agent) {
-  if (agent?.awaitingUserResponse != null || agent?.pendingAction != null) return 0;
-  if (agent?.isRunning === true || agent?.isComposingMessage === true) return 1;
-  return null;
-}
-
-function rokListIsUnread(agent) {
-  return agent?.hasUnread === true || rokListNumber(agent?.unreadThreadCount) > 0;
-}
-
-/** When the last chat message was written; a Bot without messages ranks on its creation. */
-function rokListLastMessageAt(agent) {
-  const at = Math.max(rokListNumber(agent?.lastMessageAt), rokListNumber(agent?.lastActivityAt));
-  return at > 0 ? at : rokListNumber(agent?.createdAt);
-}
-
+/** The Android membership rule (mac/clients/desktop/list-groups.cjs). */
 function rokListGroupOf(agent) {
-  if (rokListPendingRank(agent) !== null) return 'pending';
-  return rokListIsUnread(agent) ? 'unread' : 'read';
+  return RokBotListGroups.groupOf(agent);
 }
 
 /** The agents in list order and the non-empty groups that hold them. */
 function rokArrangeAgents(agents) {
-  const rows = (Array.isArray(agents) ? agents : []).filter(agent => agent != null && typeof agent.id === 'string');
-  const groupIndex = kind => ROK_LIST_GROUPS.findIndex(group => group.kind === kind);
-  const keyed = rows.map((agent, index) => ({ agent, index, group: groupIndex(rokListGroupOf(agent)),
-    rank: rokListPendingRank(agent) ?? 0, at: rokListLastMessageAt(agent) }));
-  keyed.sort((a, b) => a.group - b.group || a.rank - b.rank || b.at - a.at || a.index - b.index);
-  const ordered = keyed.map(item => item.agent);
-  const groups = ROK_LIST_GROUPS.map((group, index) => ({ id: group.id, kind: group.kind,
-    agentIds: keyed.filter(item => item.group === index).map(item => item.agent.id) })).filter(group => group.agentIds.length > 0);
-  return { agents: ordered, groups };
+  const { agents: ordered, groups } = RokBotListGroups.arrangeAgents(agents);
+  const idOf = kind => ROK_LIST_GROUPS.find(group => group.kind === kind).id;
+  return { agents: ordered, groups: groups.map(group => ({ id: idOf(group.kind), kind: group.kind, agentIds: group.agentIds })) };
 }
 
 function rokListGroupName(id, text) {
@@ -69,6 +41,14 @@ function rokListGroupName(id, text) {
 function rokListSections(groups, collapsed, text) {
   return groups.map(group => ({ id: group.id, name: rokListGroupName(group.id, text), agentIds: group.agentIds,
     isCollapsed: collapsed.includes(group.id) }));
+}
+
+/**
+ * When the last chat message was written; a Bot without messages ranks on its creation. Kept for
+ * the recipe's rank hook and the tests; the ordering itself is the shared helper's.
+ */
+function rokListLastMessageAt(agent) {
+  return RokBotListGroups.lastMessageAt(agent);
 }
 
 function rokListParse(raw) {

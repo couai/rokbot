@@ -50,11 +50,13 @@ function load({ storage = memoryStorage(), window = eventTarget(), extra = {} } 
     mo: (root, style) => ({ className: root?.className ?? '', style: style ?? {} }),
     kst: { root: { className: 'sand-root' } },
     JS: (...parts) => parts.filter(Boolean).join(' '),
+    // The official Mst: --grok-bot-ink = ink ?? iC(color), and iC(undefined) is the theme's own
+    // --grok-bot-ink token (the official colour map has no entry for "no colour").
     Mst: (props, color, ink, eyeColor, style) => ({
       ...style,
       width: props.sizePx ?? '100%',
       height: props.sizePx ?? '100%',
-      '--grok-bot-ink': ink ?? `var(--${color})`,
+      '--grok-bot-ink': ink ?? (color === undefined ? 'var(--grok-bot-ink)' : `var(--${color})`),
       ...(eyeColor === undefined ? {} : { '--grok-bot-eye': eyeColor }),
     }),
     ...extra,
@@ -159,17 +161,30 @@ test('RokGrokBotMark and RokGrokBotMarkMirror preserve mirror DOM structure, sha
   const markTree = context.RokGrokBotMark({ sizePx: 22, className: 'custom', color: undefined, shape: 'star' });
   assert.equal(markTree.type, 'span');
   assert.ok(markTree.props.className.includes('sand-grok-bot-mark'));
-  assert.equal(markTree.props.style['--grok-bot-ink'], 'var(--cyan)');
+  // No colour: the official Mst keeps the theme's own ink, exactly as bT_orig does.
+  assert.equal(markTree.props.style['--grok-bot-ink'], 'var(--grok-bot-ink)');
+  assert.equal(context.RokGrokBotMark({ color: 'red' }).props.style['--grok-bot-ink'], 'var(--red)', 'an explicit colour still wins');
   assert.equal(markTree.props['data-rokbot-avatar-style'], 'chassis');
   assert.equal(markTree.props['data-rokbot-avatar-shape'], 'star');
 
   const mirrorTree = context.RokGrokBotMarkMirror({ sourceId: 'bot-1', sizePx: 22, shape: 'heart' });
   assert.ok(mirrorTree.props.className.includes('sand-grok-bot-mark--mirror'));
-  assert.equal(mirrorTree.props.style['--grok-bot-ink'], 'var(--cyan)');
+  assert.equal(mirrorTree.props.style['--grok-bot-ink'], 'var(--grok-bot-ink)');
   assert.equal(mirrorTree.props['data-rokbot-avatar-shape'], 'heart');
 
   assert.equal(context.rokResolveShapePathD('star'), 'M 10 10 L 90 10 L 50 90 Z');
   assert.deepEqual(shapes, ['shape:star']);
+});
+
+test('a Bot without its own colour takes the theme ink, as the official GrokBotMark does', () => {
+  // Official iC(): the colour map only knows named colours; anything else (undefined) keeps the
+  // theme's --grok-bot-ink. RokBot used to force "cyan", which recoloured every uncoloured Bot.
+  const { context } = load();
+  const plain = context.RokGrokBotMark({ shape: 'blob' });
+  assert.equal(plain.props.style['--grok-bot-ink'], 'var(--grok-bot-ink)');
+  assert.equal(plain.props.style['--grok-bot-eye'], undefined, 'no eye colour unless the caller sets one');
+  const ink = context.RokGrokBotMark({ shape: 'blob', ink: 'var(--sand-bg-red-bright)' });
+  assert.equal(ink.props.style['--grok-bot-ink'], 'var(--sand-bg-red-bright)', 'an explicit ink wins');
 });
 
 test('Settings > General renders all 6 avatar style radio options and switches live via shared store', () => {

@@ -350,10 +350,14 @@ export async function createSelfHostServer(options = {}) {
   // shared noVNC named by ROKBOT_VNC_URL, the same origin the desktop slot already forwards to.
   const executionNode = await new ExecutionNode(dataDir, { network,
     boxViewerOrigin: targets.desktop.origin,
-    builtinBox: /^(1|true|yes|on)$/i.test(String(process.env.ROKBOT_BOX_BUILTIN ?? '')) }).load();
+    builtinBox: /^(1|true|yes|on)$/i.test(String(process.env.ROKBOT_BOX_BUILTIN ?? '')),
+    instaboxFactory: options.instaboxFactory ?? null }).load();
   const profile = await new Profile(dataDir).load();
   const userProfilePhoto = new UserProfilePhoto({ profile, origin: request => requestOrigin(request) });
+  // OAuth callbacks always return to the deployment domain, never to an ad-hoc request host.
+  const deployOriginForOAuth = () => (canonical ? new URL(canonical).origin : null);
   const connectors = await new Connectors(dataDir, {
+    deployOrigin: deployOriginForOAuth,
     actorActive: actor => actor?.kind === "device" ? Boolean(auth.device(actor.id)) :
       actor?.kind === "admin" && auth.store.value.sessions.some(item => item.hash === actor.hash && item.expiresAt > Date.now()),
   }).load();
@@ -1189,11 +1193,11 @@ export async function createSelfHostServer(options = {}) {
         response.writeHead(303, { location: "/connectors/result?status=error" });
         return response.end();
       }
-      if (result.returnTo === "admin") {
-        response.writeHead(303, { location: `/admin?view=connectors&authorization=${result.ok ? "success" : "error"}` });
-        return response.end();
-      }
-      response.writeHead(303, { location: `/connectors/result?status=${result.ok ? "success" : "error"}` });
+      // Absolute redirect to the deployment domain set by the browser round-trip.
+      const back = new URL(result.returnTo === "admin"
+        ? `/admin?view=connectors&authorization=${result.ok ? "success" : "error"}`
+        : `/connectors/result?status=${result.ok ? "success" : "error"}`, canonical ? canonical : url.origin).href;
+      response.writeHead(303, { location: back });
       return response.end();
     }
     if (path === "/local/connectors" || path.startsWith("/local/connectors/")) {

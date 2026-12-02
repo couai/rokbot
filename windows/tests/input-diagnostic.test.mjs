@@ -126,7 +126,7 @@ test('an unknown explicit installer is explained in both languages without any f
 test('the Windows CLI explains an unknown installer and leaves the output untouched',
   { skip: process.platform !== 'win32' }, async t => {
     const root = await disposable(t), output = path.join(root, 'output'), source = path.join(root, 'Grok_Bot_1.3.0_Setup.exe');
-    const keep = 'RokBotLocal-1.3.0-x64.patch.json';
+    const keep = 'RokBot-1.3.0-x64.patch.json';
     await fs.mkdir(output);
     await fs.writeFile(path.join(output, keep), 'previous build');
     await fs.writeFile(source, Buffer.alloc(4096, 'x'));

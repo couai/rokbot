@@ -24,6 +24,10 @@
 
 API Key 保存在 Host 数据卷的 `/data/model.env`。管理接口和客户端只能看到「是否已设置」，读不到 Key 本身。
 
+**自动审核每张卡片都要我点吗？**
+
+不用。自动审核可以按规则放行：按操作类型、工具、判定结果和操作对象匹配，默认关闭，也可以选「只记日志」或「直接执行」，每次自动处理都会写进审计日志。卡片上的「始终允许」只覆盖同一个 Bot 上的同一个具体操作，24 小时后失效。
+
 **怎么备份数据？**
 
 数据在 `host-data`（挂载为 `/data`）、`box-home` 和 `box-workspace` 三个数据卷里。用 `host/deploy.py` 部署时，可以运行 `python3 host/deploy.py backup`，恢复步骤见 [`docs/AI-INSTALL.md`](AI-INSTALL.md#volume-recovery)。备份里有对话记录和 Key，请妥善保管。不要运行 `docker compose down -v`，它会删除数据卷。

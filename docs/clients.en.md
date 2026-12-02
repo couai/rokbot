@@ -57,7 +57,7 @@ node mac/patchers/desktop/patch.mjs --source "/path/to/Grok_Bot_1.3.0.dmg"
 node windows/patchers/desktop/patch.mjs --source C:\path\to\Grok_Bot_1.3.0_Setup.exe
 ```
 
-- Produces, in `windows/output/`, the portable directory `RokBot Local/`, `RokBotLocal-1.3.0-x64-portable.zip`, the per-user installer `RokBotLocal-1.3.0-x64-Setup.exe` and the patch record `RokBotLocal-1.3.0-x64.patch.json`. Add `--no-installer` to build only the portable version.
+- Produces, in `windows/output/`, the portable directory `RokBot/`, `RokBot-1.3.0-x64-portable.zip`, the per-user installer `RokBot-1.3.0-x64-Setup.exe` and the patch record `RokBot-1.3.0-x64.patch.json`. Add `--no-installer` to build only the portable version.
 - If 1.3.0 does not work for you, use `--version 1.2.3` or `--version 0.71.2`; the version in the file names changes accordingly.
 - The patch removes the original signature, which no longer matches once the program is modified, so the generated program and installer are unsigned. See [`windows/README.en.md`](../windows/README.en.md).
 

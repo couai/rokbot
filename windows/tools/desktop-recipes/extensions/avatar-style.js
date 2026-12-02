@@ -940,8 +940,10 @@ function RokGrokBotMark(e) {
   const pausedFlag = Boolean(isPaused);
   const rootMeta = mo(kst.root, style);
   const fullClass = JS('sand-grok-bot-mark', rootMeta.className, className);
-  const safeColor = color === void 0 && ink === void 0 ? 'cyan' : color;
-  const fullStyle = Mst(e, safeColor, ink, eyeColor, rootMeta.style);
+  // Official bT_orig: Mst(e, color, ink, eyeColor) -> --grok-bot-ink = ink ?? iC(color). Without a
+  // colour the ink is iC(undefined), i.e. the theme's --grok-bot-ink. Forcing 'cyan' drew the
+  // never-coloured Bot in the cyan palette instead of the theme colour.
+  const fullStyle = Mst(e, color, ink, eyeColor, rootMeta.style);
   return Z.jsxs('span', {
     'aria-hidden': true,
     className: fullClass,
@@ -977,7 +979,7 @@ function RokGrokBotMarkMirror(e) {
   const mirrorEntry = sourceId ? rokAvatarSources.get(sourceId) : null;
   const resolvedShape = rokNormalizeShapeName(shape ?? mirrorEntry?.shape);
   const resolvedState = state === void 0 ? (mirrorEntry?.state ?? 'idle') : state;
-  const safeColor = color ?? mirrorEntry?.color ?? ((ink ?? mirrorEntry?.ink) === void 0 ? 'cyan' : void 0);
+  const safeColor = color ?? mirrorEntry?.color;
   const safeInk = ink ?? mirrorEntry?.ink;
   const safeEye = eyeColor ?? mirrorEntry?.eyeColor;
   const rootMeta = mo(kst.root, style);

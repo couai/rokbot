@@ -15,6 +15,7 @@ export function createNetworkEditor({ api, toast, act, copy }) {
       <div class="row"><span class="row-copy"><span class="row-title">状态</span></span><span id="network-status" class="status" role="status"></span></div>
       <div class="row"><span class="row-copy"><span class="row-title">连接链接</span><span class="row-hint">在客户端粘贴链接或扫描二维码</span></span>
         <span class="row-control auto"><button type="button" id="network-test" class="btn">测试连接</button><button type="button" id="network-qr" class="icon-btn" aria-label="二维码">${icon('qr')}</button><button type="button" id="network-copy" class="btn">复制连接链接</button></span></div>
+      <div class="row" id="network-external" hidden><span class="row-copy"><span class="row-title">由宿主机节点提供</span><span class="row-hint">Tailcat 由 Host 所在电脑上的原生节点运行，这里显示它的状态和链接；中继和更换链接请在该电脑上操作</span></span></div>
       <details class="disclosure"><summary>高级设置</summary>
         <label class="row"><span class="row-copy"><span class="row-title">中继域名</span></span><input name="relay" placeholder="derp.example.com" spellcheck="false" /></label>
         <label class="row"><span class="row-copy"><span class="row-title">DERP 配置地址</span><span class="row-hint">留空使用公共中继</span></span><input name="derpMapURL" type="url" placeholder="https://example.com/derpmap.json" spellcheck="false" /></label>
@@ -29,7 +30,9 @@ export function createNetworkEditor({ api, toast, act, copy }) {
     const [label, tone] = states[value.state] ?? [value.state, ''];
     $('#network-status').textContent = t(label); $('#network-status').dataset.tone = tone;
     for (const id of ['network-copy', 'network-qr', 'network-test']) $(`#${id}`).disabled = value.state !== 'ready';
-    $('#network-rotate').disabled = !value.enabled;
+    $('#network-rotate').disabled = !value.enabled || value.external;
+    form.elements.relay.disabled = form.elements.derpMapURL.disabled = Boolean(value.external);
+    $('#network-external').hidden = !value.external;
   }
   async function save(rotate = false) {
     render(await api('/admin/api/network', { method: 'PUT', body: { enabled: form.elements.enabled.checked,

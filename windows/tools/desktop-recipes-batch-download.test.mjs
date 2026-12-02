@@ -154,3 +154,130 @@ test('batch-image-download.js tracks images per conversation and renders Media V
   // Verify no emoji characters anywhere in the extension UI
   assert.doesNotMatch(extSource, /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u);
 });
+
+// A small DOM stand-in for the right-click menu and the lightbox (portal-less render).
+function fakeDom() {
+  const made = [];
+  const listeners = new Map();
+  const node = (tag) => {
+    const el = {
+      tagName: String(tag).toUpperCase(), style: {}, dataset: {}, children: [], parentNode: null, textContent: '',
+      className: '', type: '', attrs: {}, _closest: null, _focus: false,
+      setAttribute(k, v) { this.attrs[k] = v; },
+      getAttribute(k) { return this.attrs[k] ?? null; },
+      appendChild(child) { this.children.push(child); child.parentNode = this; return child; },
+      append() { for (const c of arguments) this.children.push(c); },
+      remove() { const p = this.parentNode; if (p) p.children = p.children.filter(c => c !== this); this.parentNode = null; return el; },
+      addEventListener(type, fn) { el._on = el._on || {}; (el._on[type] ||= []).push(fn); },
+      removeEventListener() {},
+      contains(other) { let n = other; while (n) { if (n === el) return true; n = n.parentNode; } return false; },
+      getBoundingClientRect() { return { width: 200, height: 80 }; },
+      closest() { return el._closest; },
+      focus() { el._focus = true; },
+      set innerHTML(v) { el._inner = v; }, get innerHTML() { return el._inner || ''; },
+      dispatch(type, ev) { for (const fn of (el._on?.[type] || [])) fn(ev); },
+    };
+    made.push(el);
+    return el;
+  };
+  const doc = {
+    body: node('body'),
+    createElement: tag => (tag === 'style' ? Object.assign(node('style'), { textContent: '' }) : node(tag)),
+    createTextNode: text => ({ nodeType: 3, textContent: text }),
+    addEventListener: (type, fn) => listeners.set(type, [...(listeners.get(type) ?? []), fn]),
+    removeEventListener: () => {},
+    dispatch: (type, ev) => { for (const fn of (listeners.get(type) ?? [])) fn(ev); },
+  };
+  return { doc, node, made, listeners };
+}
+
+function menuContext(dom, main) {
+  const jsx = (type, props, key) => ({ type, props, key });
+  const win = {
+    desktop: { main: main || {} },
+    innerWidth: 1200, innerHeight: 800,
+    addEventListener: () => {}, removeEventListener: () => {},
+  };
+  const ctx = vm.createContext({
+    window: win, document: dom.doc, Event: class Event { constructor(type) { this.type = type; } },
+    setTimeout: fn => { fn(); return 0; }, clearTimeout: () => {},
+    grokText: zh => zh, Z: { jsx, jsxs: jsx, Fragment: 'Fragment' },
+    X: {
+      useMemo: fn => fn(), useState: init => [typeof init === 'function' ? init() : init, () => {}],
+      useEffect: fn => { ctx.__effects.push(fn); }, useRef: v => ({ current: v }),
+      useSyncExternalStore: (_s, snap) => snap(),
+    },
+    BS: {}, Yt: () => null, IC: 'IconButton', le: 'Tooltip',
+  });
+  ctx.globalThis = ctx; ctx.__effects = [];
+  vm.runInContext(extSource, ctx);
+  return ctx;
+}
+
+test('a right-clicked data: image opens a menu with Copy and Save-as that call the main process', async () => {
+  const dom = fakeDom();
+  const copied = [], saved = [];
+  const main = {
+    copyAttachmentImage: async arg => (copied.push(arg), true),
+    downloadAttachment: async arg => (saved.push(arg), true),
+  };
+  const ctx = menuContext(dom, main);
+  ctx.rokSetActiveAgentId('bot-1');
+  ctx.rokBatchImageStore().record({ source: '/a/1.png', src: 'data:image/png;base64,AAA' });
+
+  const img = dom.node('img');
+  img.className = 'sand-media-viewer__image';
+  img.attrs.src = 'data:image/png;base64,AAA';
+  img.attrs.alt = '';
+  const target = ctx.rokBatchImageTarget(img);
+  assert.equal(target.source, '/a/1.png');
+  assert.equal(target.src, 'data:image/png;base64,AAA');
+
+  const opened = ctx.rokBatchOpenImageMenu(10, 10, target);
+  assert.equal(opened, true);
+  const menu = dom.doc.body.children.find(c => c.className === 'rok-imgmenu');
+  assert.ok(menu, 'menu host is mounted');
+  const labels = menu.children.filter(c => c.className === 'rok-imgmenu-item').map(b => b.children.at(-1).textContent);
+  assert.deepEqual(labels, ['复制图片', '图片另存为…']);
+
+  const [copyBtn, saveBtn] = menu.children.filter(c => c.className === 'rok-imgmenu-item');
+  copyBtn.dispatch('click', { preventDefault() {}, stopPropagation() {} });
+  await Promise.resolve(); await Promise.resolve();
+  saveBtn.dispatch('click', { preventDefault() {}, stopPropagation() {} });
+  await Promise.resolve(); await Promise.resolve();
+  assert.equal(copied.length, 1);
+  assert.equal(copied[0].path, '/a/1.png');
+  assert.equal(saved.length, 1);
+  assert.equal(saved[0].path, '/a/1.png');
+});
+
+test('a non-data: image and a viewer without desktop.main yield no menu', () => {
+  const dom = fakeDom();
+  const ctx = menuContext(dom, {});
+  const img = dom.node('img'); img.attrs.src = 'https://example.com/a.png';
+  assert.equal(ctx.rokBatchImageTarget(img), null);
+  const data = dom.node('img'); data.attrs.src = 'data:image/png;base64,AAA';
+  assert.equal(ctx.rokBatchOpenImageMenu(0, 0, ctx.rokBatchImageTarget(data)), false, 'no main: no menu');
+});
+
+test('the viewer draws a stage image and a copy button when the current image is drawn', () => {
+  const jsx = (type, props, key) => ({ type, props, key });
+  const dom = fakeDom();
+  const ctx = menuContext(dom, { copyAttachmentImage: async () => true });
+  ctx.rokSetActiveAgentId('bot-1');
+  const items = [
+    { source: '/a/1.png', src: 'data:image/png;base64,AAA', suggestedName: '1.png' },
+    { source: '/a/2.png', src: 'data:image/png;base64,BBB', suggestedName: '2.png' },
+  ];
+  const tree = ctx.RokBatchImageModal({ items, onClose: () => {} });
+  const json = JSON.stringify(tree);
+  assert.match(json, /rok-batch-stage-img/);
+  assert.match(json, /data-rokbot-batch-shot/);
+  assert.match(json, /复制图片/);
+  assert.match(json, /rok-batch-strip/);
+});
+
+// No emoji anywhere in the merged extension, including the menu helpers.
+test('the merged extension has no emoji', () => {
+  assert.doesNotMatch(extSource, /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u);
+});

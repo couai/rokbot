@@ -82,9 +82,9 @@ async function build() {
   const explicitSource = arg('--source');
   const { directory, supported } = await selectWindowsRelease({ source: explicitSource, version: arg('--version') });
   const appVersion = resolveAppVersion(requestedAppVersion, supported.version);
-  const portableZip = path.join(outputRoot, `RokBotLocal-${appVersion}-x64-portable.zip`);
-  const setupExe = path.join(outputRoot, `RokBotLocal-${appVersion}-x64-Setup.exe`);
-  const manifestPath = path.join(outputRoot, `RokBotLocal-${appVersion}-x64.patch.json`);
+  const portableZip = path.join(outputRoot, `RokBot-${appVersion}-x64-portable.zip`);
+  const setupExe = path.join(outputRoot, `RokBot-${appVersion}-x64-Setup.exe`);
+  const manifestPath = path.join(outputRoot, `RokBot-${appVersion}-x64.patch.json`);
   const source = await acquireDesktopSource({ source: explicitSource, cacheDirectory: path.join(windowsRoot, '.cache'), supported,
     onDownload: ({ version }) => console.error(`正在下载 Grok Bot ${version} Windows x64…`) });
   const app = await withInstallerDiagnostic(unpackOriginal(source, temporary, supported), explicitSource && source, supported, releases);

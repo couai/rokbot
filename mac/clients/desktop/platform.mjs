@@ -9,7 +9,7 @@ import { lstat, readFile } from 'node:fs/promises';
 export const isWindows = process.platform === 'win32';
 export const isLinux = process.platform === 'linux';
 export const APP_USER_MODEL_ID = 'dev.rokbot.local';
-export const SHORTCUT_NAME = 'RokBot Local.lnk';
+export const SHORTCUT_NAME = 'RokBot.lnk';
 
 export function resolveDesktopProfile({ env = process.env, appDataDir }) {
   const debugPort = typeof env.ROKBOT_LOCAL_DEBUG_PORT === 'string' && env.ROKBOT_LOCAL_DEBUG_PORT.trim()
@@ -115,7 +115,7 @@ export function ensureStartMenuShortcut({ app, shell, execPath = process.execPat
     if (!shell.writeShortcutLink(link, 'update', { appUserModelId: APP_USER_MODEL_ID })) throw new Error('Could not update the Start menu shortcut');
     return true;
   }
-  const options = { target: execPath, cwd: path.dirname(execPath), description: 'RokBot Local',
+  const options = { target: execPath, cwd: path.dirname(execPath), description: 'RokBot',
     icon: execPath, iconIndex: 0, appUserModelId: APP_USER_MODEL_ID };
   // Electron's create mode overwrites. Publish the finished link only if the destination is still free.
   const stage = mkdtempSync(path.join(path.dirname(link), '.rokbot-link-')), pending = path.join(stage, SHORTCUT_NAME);

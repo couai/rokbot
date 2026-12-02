@@ -79,9 +79,15 @@ test('List arrangement: companion wiring (always applied, no reload, titles lang
   assert.deepEqual(LIST_GROUP_TITLES.zh, ['待处理', '进行中', '未读', '已读']);
   assert.deepEqual(LIST_GROUP_TITLES.en, ['Needs attention', 'In progress', 'Unread', 'Read']);
   assert.equal(LIST_MODE_ID, 'sorted');
-  // Same wording as the Web / desktop arrangement for the groups it has.
+  // Same groups, order and wording as the Web / desktop arrangement: both read the one shared
+  // module (mac/clients/desktop/list-groups.cjs), and the desktop extension renames its ids.
+  const shared = fs.readFileSync(path.join(PROJECT_ROOT, 'mac/clients/desktop/list-groups.cjs'), 'utf8');
+  LIST_GROUP_TITLES.zh.forEach((zh, i) => assert.ok(
+    shared.includes(`{ id: '${LIST_GROUP_IDS[i]}', kind: '${LIST_GROUP_IDS[i]}', zh: '${zh}', en: '${LIST_GROUP_TITLES.en[i]}' }`),
+    `shared grouping: ${LIST_GROUP_IDS[i]}`));
   const web = fs.readFileSync(path.join(PROJECT_ROOT, 'windows/tools/desktop-recipes/extensions/list-arrangement.js'), 'utf8');
-  for (const i of [0, 2, 3]) assert.ok(web.includes(`zh: '${LIST_GROUP_TITLES.zh[i]}', en: '${LIST_GROUP_TITLES.en[i]}'`));
+  assert.match(web, /RokBotListGroups\.LIST_GROUPS\.map\(/, 'the desktop extension builds its groups from the shared module');
+  assert.doesNotMatch(web, /zh: '待处理'|join \(' · '\)/, 'no separate copy of the group wording');
   const hp = fs.readFileSync(path.join(SRC, 'HermesPatcher.java'), 'utf8');
   assert.match(hp, /if \(applyListArrangement\(bundle, meta\.optJSONObject\("listSort"\), ListArrangement\.titleLanguage\(context\)\) == LIST_SORT_NONE\)/,
     'applied to every paired bundle, whatever the mode');

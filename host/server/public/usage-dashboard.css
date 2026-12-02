@@ -1,11 +1,12 @@
-/* The usage dashboard (usage-dashboard.js) on the admin overview and in the desktop / web settings.
+/* The usage dashboard (usage-dashboard.js) on the admin overview and in the desktop / web settings:
+   today by default, Magpie-style totals hero, trend strip with slim token-mix band, and breakdowns.
    Builds on usage-charts.css (.rok-usage-view: series colours --rok-usage-c0…c7, ink, lines and
    surfaces from the --sand-* tokens of both pages). Dark theme: data-theme="dark" (admin page),
    data-theme="cursor-dark" (desktop renderer). Menus and the date picker are appended to <body>. */
 .rud {
   --rud-ok: #1baf7a; --rud-failed: #e5484d; --rud-good: var(--sand-text-success-primary, #12805c); --rud-bad: var(--sand-text-danger-primary, #c62a2f);
   --rud-cached: #2a78d6; --rud-uncached: #8fbbf0; --rud-output: #eb6834; --rud-reasoning: #f5b48f;
-  --rud-radius: 14px; --rud-gap: 12px; --rud-ease: cubic-bezier(.2, .8, .2, 1);
+  --rud-radius: 14px; --rud-gap: 16px; --rud-hero-value: 42px; --rud-ease: cubic-bezier(.2, .8, .2, 1);
   --rud-accent: var(--sand-text-primary, #1c1c1c);
   --rud-chip: color-mix(in srgb, var(--rok-usage-ink) 6%, transparent);
   --rud-hover: color-mix(in srgb, var(--rok-usage-ink) 4%, transparent);
@@ -28,7 +29,7 @@
 .rud-icon { flex: none; display: block; }
 
 /* Toolbar: the range switch, then filter, export and refresh. */
-.rud-toolbar { min-width: 0; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.rud-toolbar { min-width: 0; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
 .rud-actions { display: flex; align-items: center; gap: 6px; margin-left: auto; }
 .rud-segmented { position: relative; display: inline-flex; flex-wrap: nowrap; gap: 2px; max-width: 100%; padding: 3px; border-radius: 10px; background: var(--rud-chip); overflow-x: auto; scrollbar-width: none; }
 .rud-segmented::-webkit-scrollbar { display: none; }
@@ -63,11 +64,31 @@
 .rud-chip-remove:hover { background: color-mix(in srgb, currentColor 14%, transparent); }
 .rud-chip-remove .rud-icon { width: 12px; height: 12px; }
 
-/* Cards. */
+/* Totals hero (Magpie-style: big requests figure + compact secondary stats + range footer). */
 .rud-body { display: grid; gap: var(--rud-gap); min-width: 0; transition: opacity 200ms var(--rud-ease); }
 .rud-body[aria-busy="true"], .rud-list[aria-busy="true"] { opacity: .55; pointer-events: none; }
-.rud-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; }
-.rud-card { display: grid; grid-template-rows: auto auto 1fr; gap: 4px; min-width: 0; padding: 14px 16px 12px; border-radius: var(--rud-radius); background: var(--rok-usage-surface);
+.rud-hero { display: grid; gap: 18px; min-width: 0; padding: 24px 24px 18px; border-radius: var(--rud-radius); background: var(--rok-usage-surface);
+  box-shadow: 0 0 0 0.5px var(--rok-usage-axis), 0 1px 2px var(--sand-shadow-card, #1c1c1c09); animation: rud-rise 360ms var(--rud-ease) both; }
+.rud-hero-top { display: grid; grid-template-columns: minmax(180px, auto) minmax(0, 1fr); align-items: start; gap: 20px 28px; min-width: 0; }
+.rud-hero-main { display: grid; align-content: start; gap: 6px; min-width: 0; }
+.rud-hero-label { color: var(--rok-usage-ink-2); font-size: 12px; line-height: 16px; font-weight: 500; }
+.rud-hero-figure { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px 10px; min-width: 0; }
+.rud-hero-value { color: var(--rok-usage-ink); font-size: var(--rud-hero-value); line-height: 1.06; font-weight: 700; letter-spacing: -0.03em; font-variant-numeric: tabular-nums; }
+.rud-hero-sub { color: var(--rok-usage-ink-3); font-size: 12px; line-height: 16px; overflow-wrap: anywhere; }
+.rud-hero-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(124px, 1fr)); gap: 14px 20px; min-width: 0; padding-left: 28px; border-left: 0.5px solid var(--rok-usage-line); }
+.rud-hero-stat { display: grid; align-content: start; gap: 3px; min-width: 0; }
+.rud-hero-stat-label { color: var(--rok-usage-ink-2); font-size: 12px; line-height: 16px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.rud-hero-stat-row { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 6px; min-width: 0; }
+.rud-hero-stat-value { min-width: 0; color: var(--rok-usage-ink); font-size: 18px; line-height: 24px; font-weight: 600; letter-spacing: -0.015em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
+.rud-hero-stat.rud-muted .rud-hero-stat-value { color: var(--rok-usage-ink-3); font-size: 14px; font-weight: 500; letter-spacing: 0; }
+.rud-hero-stat-sub { color: var(--rok-usage-ink-3); font-size: 11.5px; line-height: 15px; overflow-wrap: anywhere; }
+.rud-hero .rud-range { padding-top: 14px; border-top: 0.5px solid var(--rok-usage-line); }
+.rud-hero .rud-range-main { color: var(--rok-usage-ink-2); font-size: 12.5px; }
+.rud-hero .rud-range-extra:last-child { margin-left: auto; }
+
+/* Cards (retained with roomier padding for any callers referencing .rud-cards). */
+.rud-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(168px, 1fr)); gap: 12px; }
+.rud-card { display: grid; grid-template-rows: auto auto 1fr; gap: 4px; min-width: 0; padding: 18px 20px 16px; border-radius: var(--rud-radius); background: var(--rok-usage-surface);
   box-shadow: 0 0 0 0.5px var(--rok-usage-axis), 0 1px 2px var(--sand-shadow-card, #1c1c1c09); animation: rud-rise 360ms var(--rud-ease) both; }
 .rud-card:nth-child(2) { animation-delay: 30ms; } .rud-card:nth-child(3) { animation-delay: 60ms; } .rud-card:nth-child(4) { animation-delay: 90ms; }
 .rud-card:nth-child(5) { animation-delay: 120ms; } .rud-card:nth-child(6) { animation-delay: 150ms; }
@@ -84,7 +105,7 @@
 .rud-count[role="button"] { cursor: help; border-radius: 3px; -webkit-touch-callout: none; user-select: none; }
 
 /* Blocks. */
-.rud-block { display: grid; gap: 12px; min-width: 0; padding: 16px 18px 18px; border-radius: var(--rud-radius); background: var(--rok-usage-surface);
+.rud-block { display: grid; gap: 16px; min-width: 0; padding: 22px 24px 24px; border-radius: var(--rud-radius); background: var(--rok-usage-surface);
   box-shadow: 0 0 0 0.5px var(--rok-usage-axis), 0 1px 2px var(--sand-shadow-card, #1c1c1c09); animation: rud-rise 420ms var(--rud-ease) both; }
 .rud-block-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; min-height: 24px; }
 .rud-block-title { margin: 0; color: var(--rok-usage-ink); font-size: 14px; line-height: 20px; font-weight: 600; }
@@ -95,14 +116,18 @@
 .rud-mono { font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace); font-size: 12px; }
 .rud-missing { color: var(--rok-usage-ink-3); }
 
-/* Token mix. */
-.rud-mix-bar { display: flex; gap: 2px; height: 12px; border-radius: 6px; overflow: hidden; background: var(--rok-usage-wash); }
+/* Token mix: slim one-row band beneath the trend. */
+.rud-mix { display: grid; gap: 10px; min-width: 0; padding: 14px 24px 16px; border-radius: var(--rud-radius); background: var(--rok-usage-surface);
+  box-shadow: 0 0 0 0.5px var(--rok-usage-axis), 0 1px 2px var(--sand-shadow-card, #1c1c1c09); animation: rud-rise 420ms var(--rud-ease) both; }
+.rud-mix-bar { display: flex; gap: 2px; height: 14px; border-radius: 7px; overflow: hidden; background: var(--rok-usage-wash); }
 .rud-mix-part { flex: 1 1 0; min-width: 3px; background: var(--rud-c); transform-origin: left center; animation: rud-grow-x 620ms var(--rud-ease) both; }
-.rud-mix-legend { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px 16px; }
-.rud-mix-item { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 2px 8px; min-width: 0; }
+.rud-mix-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; min-width: 0; }
+.rud-mix-title { color: var(--rok-usage-ink-3); font-size: 12px; font-weight: 600; margin-right: 2px; }
+.rud-mix-item { display: inline-flex; align-items: baseline; gap: 5px; min-width: 0; white-space: nowrap; }
+.rud-mix-item .rud-key { align-self: center; width: 8px; height: 8px; border-radius: 2px; }
 .rud-mix-name { color: var(--rok-usage-ink-2); font-size: 12px; line-height: 16px; }
-.rud-mix-item strong { font-size: 15px; font-weight: 600; text-align: right; }
-.rud-mix-share { grid-column: 2 / -1; color: var(--rok-usage-ink-3); font-size: 11.5px; }
+.rud-mix-item strong { color: var(--rok-usage-ink); font-size: 12.5px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.rud-mix-share { color: var(--rok-usage-ink-3); font-size: 11.5px; font-variant-numeric: tabular-nums; }
 .rud-mix-note .rud-key { background: none; box-shadow: inset 0 0 0 1.5px var(--rud-cached); }
 
 /* Trend. */
@@ -145,7 +170,7 @@
 .rud-tab[aria-selected="true"] { color: var(--rok-usage-ink); font-weight: 600; }
 .rud-tab[aria-selected="true"]::after { content: ""; position: absolute; left: 10px; right: 10px; bottom: -0.5px; height: 2px; border-radius: 2px; background: var(--rud-accent); animation: rud-grow-x 240ms var(--rud-ease) both; }
 .rud-tab-count { min-width: 18px; padding: 0 5px; border-radius: 999px; background: var(--rud-chip); color: var(--rok-usage-ink-3); font-size: 11px; line-height: 16px; font-weight: 500; text-align: center; }
-.rud-breakdown-body { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: start; gap: 18px 24px; }
+.rud-breakdown-body { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: start; gap: 20px 28px; }
 .rud-ring-wrap { position: relative; flex: none; margin-top: 6px; }
 .rud-ring { display: block; }
 .rud-ring-track { fill: none; stroke: var(--rok-usage-wash); }
@@ -156,13 +181,13 @@
 .rud-ring-center span:last-child { color: var(--rok-usage-ink-3); font-size: 11px; }
 .rud-table { display: grid; min-width: 0; overflow-x: auto; }
 .rud-table-head, .rud-table-row { display: grid; grid-template-columns: minmax(120px, 1.6fr) minmax(110px, 1.4fr) minmax(64px, .8fr) minmax(52px, .7fr) minmax(64px, .8fr) minmax(52px, .7fr);
-  align-items: center; gap: 12px; min-width: 560px; padding: 0 8px; }
+  align-items: center; gap: 12px; min-width: 560px; padding: 0 10px; }
 .rud-table.rud-priced .rud-table-head, .rud-table.rud-priced .rud-table-row { grid-template-columns: minmax(120px, 1.6fr) minmax(110px, 1.4fr) minmax(64px, .8fr) minmax(52px, .7fr) minmax(64px, .8fr) minmax(52px, .7fr) minmax(64px, .8fr); min-width: 640px; }
 .rud-table-head { padding-bottom: 6px; border-bottom: 0.5px solid var(--rok-usage-line); }
 .rud-sort { display: inline-flex; align-items: center; gap: 3px; padding: 0; border: 0; background: none; color: var(--rok-usage-ink-3); font: inherit; font-size: 12px; font-weight: 500; cursor: pointer; white-space: nowrap; }
 .rud-sort:hover, .rud-sort[data-sorted] { color: var(--rok-usage-ink); }
 .rud-sort-mark { width: 8px; font-size: 11px; }
-.rud-table-row { min-height: 42px; border-radius: 9px; cursor: pointer; transition: background-color 120ms; animation: rud-fade 300ms var(--rud-ease) both; animation-delay: calc(var(--rud-i, 0) * 18ms); }
+.rud-table-row { min-height: 46px; border-radius: 9px; cursor: pointer; transition: background-color 120ms; animation: rud-fade 300ms var(--rud-ease) both; animation-delay: calc(var(--rud-i, 0) * 18ms); }
 .rud-table-row:hover { background: var(--rud-hover); }
 .rud-table-row.rud-active { background: var(--sand-bg-accent-secondary, #1e86fc14); box-shadow: inset 2px 0 0 var(--sand-text-accent-primary, #1a6fd1); }
 .rud-cell { min-width: 0; text-align: right; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
@@ -178,7 +203,7 @@
 /* Requests. */
 .rud-req-table { display: grid; min-width: 0; overflow-x: auto; }
 .rud-req { display: grid; grid-template-columns: minmax(86px, .9fr) minmax(76px, 1fr) minmax(70px, .8fr) minmax(120px, 1.4fr) minmax(140px, 1.3fr) minmax(60px, .7fr) minmax(96px, 1fr);
-  align-items: center; gap: 12px; min-width: 720px; min-height: 40px; padding: 0 8px; border-bottom: 0.5px solid var(--rok-usage-line); animation: rud-fade 260ms var(--rud-ease) both; animation-delay: calc(var(--rud-i, 0) * 12ms); }
+  align-items: center; gap: 12px; min-width: 720px; min-height: 44px; padding: 0 10px; border-bottom: 0.5px solid var(--rok-usage-line); animation: rud-fade 260ms var(--rud-ease) both; animation-delay: calc(var(--rud-i, 0) * 12ms); }
 .rud-req:last-child { border-bottom: 0; }
 .rud-req:not(.rud-req-head):hover { background: var(--rud-hover); }
 .rud-req-head { min-height: 30px; color: var(--rok-usage-ink-3); font-size: 12px; font-weight: 500; animation: none; }
@@ -208,7 +233,9 @@
 .rud-empty-art rect { fill: var(--rud-bone); }
 .rud-skeleton { pointer-events: none; animation: none; }
 .rud-bone { display: block; border-radius: 6px; background: var(--rud-bone); animation: rud-pulse 1.4s ease-in-out infinite; }
-.rud-bone-s { width: 38%; height: 12px; } .rud-bone-l { width: 64%; height: 26px; margin: 4px 0; }
+.rud-bone-s { width: 38%; height: 12px; } .rud-bone-m { width: 72%; height: 22px; margin: 2px 0; }
+.rud-bone-l { width: 64%; height: 26px; margin: 4px 0; } .rud-bone-hero { width: 140px; height: var(--rud-hero-value); margin: 4px 0; }
+.rud-bone-range { width: 220px; max-width: 100%; height: 14px; }
 .rud-bone-row { width: 100%; height: 30px; }
 .rud-bone-bars { display: flex; align-items: flex-end; gap: 8px; height: 170px; padding-top: 10px; }
 .rud-bone-bars .rud-bone { flex: 1; border-radius: 4px 4px 0 0; animation-delay: calc(var(--rud-i, 0) * 40ms); }
@@ -264,10 +291,17 @@
   .rud-actions { margin-left: 0; min-width: 0; }
   .rud-actions .rud-button { flex: 1 1 0; min-width: 0; }
   .rud-actions .rud-icon-button { flex: none; }
+  .rud-hero { --rud-hero-value: 34px; padding: 16px 14px; gap: 14px; }
+  .rud-hero-top { grid-template-columns: minmax(0, 1fr); gap: 14px; }
+  .rud-hero-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 14px; padding-left: 0; padding-top: 14px; border-left: 0; border-top: 0.5px solid var(--rok-usage-line); }
+  .rud-hero-stat-value { font-size: 17px; line-height: 22px; }
+  .rud-hero .rud-range-extra:last-child { margin-left: 0; }
   .rud-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
-  .rud-card { padding: 12px 12px 10px; }
+  .rud-card { padding: 14px; }
   .rud-card-value { font-size: 20px; line-height: 26px; }
-  .rud-block { padding: 14px 12px 14px; }
+  .rud-block { padding: 16px 14px; }
+  .rud-mix { padding: 12px 14px; }
+  .rud-mix-legend { gap: 6px 12px; }
   .rud-breakdown-body { grid-template-columns: minmax(0, 1fr); justify-items: center; }
   .rud-breakdown-body .rud-table { justify-self: stretch; }
   .rud-table-head { display: none; }

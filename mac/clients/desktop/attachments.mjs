@@ -150,7 +150,8 @@ async function localChunk(file, offset, length) {
   return bytes;
 }
 
-export function createAttachmentHandlers({ command, chooseDestination, chooseDirectory, showDownloadError, withStaged = async () => null }) {
+export function createAttachmentHandlers({ command, chooseDestination, chooseDirectory, showDownloadError, withStaged = async () => null,
+  clipboard = null, nativeImage = null }) {
   const request = (method, args) => command(method, args, AbortSignal.timeout(30000));
   const scope = ({ path: source, agentId }) => {
     const value = remoteAttachmentPath(source);
@@ -216,6 +217,37 @@ export function createAttachmentHandlers({ command, chooseDestination, chooseDir
     }
     return { name: prepared.name, data: out };
   }
+  // The bytes for one image, read from a staged draft when the path is one, else through the
+  // Host's chunk reader. Used by copy (clipboard) and save-as, which are image-only paths.
+  async function imageBytes(input) {
+    const staged = await withStaged(input.path, async (file, size) => {
+      if (size > PREVIEW_BYTES) throw new Error(rokText('附件过大，无法处理。', 'Attachment is too large to handle.'));
+      return localChunk(file, 0, size);
+    });
+    if (staged !== null) return { bytes: staged, name: input.suggestedName || path.basename(input.path || 'image.png') };
+    const args = scope(input);
+    if (args === null) throw new Error('Invalid attachment path');
+    const info = await request('readAttachmentChunk', { ...args, offset: 0, length: 0 });
+    if (info === null) throw new Error('Attachment not found');
+    const size = totalSize(info);
+    if (size > PREVIEW_BYTES) throw new Error(rokText('附件过大，无法处理。', 'Attachment is too large to handle.'));
+    const bytes = Buffer.alloc(size);
+    for (let offset = 0; offset < size;) {
+      const part = await readChunk(args, offset, Math.min(CHUNK_BYTES, size - offset), size);
+      if (part === null) throw new Error('Attachment not found');
+      part.copy(bytes, offset); offset += part.length;
+    }
+    return { bytes, name: input.suggestedName || info.resolvedName || args.path };
+  }
+  // The image to copy: a data: URL the renderer drew, else the stored attachment bytes.
+  async function imageForCopy(input) {
+    if (typeof input?.dataUrl === 'string' && /^data:image\/(png|jpeg|webp|gif);base64,/.test(input.dataUrl)) {
+      return nativeImage.createFromDataURL(input.dataUrl);
+    }
+    if (!input?.path) return null;
+    return nativeImage.createFromBuffer((await imageBytes(input)).bytes);
+  }
+
   return {
     async readAttachmentText(input) {
       const staged = await withStaged(input.path, async (file, size) => ({ kind: 'text',
@@ -321,6 +353,37 @@ export function createAttachmentHandlers({ command, chooseDestination, chooseDir
         return await writeAtomic(destination, zipBytes.length, async (offset, length) => zipBytes.subarray(offset, offset + length));
       } catch (error) {
         console.error('[attachment-download-zip]', error.message);
+        await showDownloadError();
+        return false;
+      }
+    },
+    // Copy an image to the OS clipboard. The renderer's viewer shows data: URLs on an insecure
+    // origin, where navigator.clipboard is unavailable, so the main process writes the clipboard.
+    async copyAttachmentImage(input) {
+      if (!clipboard || !nativeImage) return false;
+      try {
+        const image = await imageForCopy(input);
+        if (!image || image.isEmpty()) throw new Error(rokText('无法读取图片。', 'Could not read this image.'));
+        clipboard.writeImage(image);
+        return true;
+      } catch (error) {
+        console.error('[attachment-copy-image]', error.message);
+        return false;
+      }
+    },
+    // Save an image the viewer drew as a data: URL (no attachment source) with a save dialog.
+    async saveImageData(input) {
+      const match = /^data:image\/(png|jpeg|webp|gif);base64,([A-Za-z0-9+/=]+)$/.exec(typeof input?.dataUrl === 'string' ? input.dataUrl : '');
+      if (!match) return false;
+      try {
+        const bytes = Buffer.from(match[2], 'base64');
+        if (bytes.length === 0) return false;
+        const extension = match[1] === 'jpeg' ? 'jpg' : match[1];
+        const base = String(input.suggestedName || `rokbot-image.${extension}`).replace(/\.[a-z0-9]{2,5}$/i, '');
+        return await saveDownload(bytes.length, `${base || 'rokbot-image'}.${extension}`,
+          (offset, length) => bytes.subarray(offset, offset + length));
+      } catch (error) {
+        console.error('[attachment-save-image]', error.message);
         await showDownloadError();
         return false;
       }
