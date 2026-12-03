@@ -26,6 +26,16 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
+    # Optional: let Host manage per-user/shared Boxes directly via host Docker.
+    # Disabled by default — standard container deployments do not expose the host Docker daemon.
+    # SECURITY WARNING: mounting /var/run/docker.sock grants this container full control over
+    # the host Docker daemon (equivalent to root on the Docker host). Evaluate the risk first,
+    # and use a Host image built with `--with-docker-cli` (WITH_DOCKER_CLI=1).
+    # To enable:
+    #   1. Set ROKBOT_DOCKER_GID in .env to the host socket GID (Linux: `stat -c '%g' /var/run/docker.sock`).
+    #   2. Uncomment `group_add` below and the `/var/run/docker.sock` line under `volumes`.
+    # group_add:
+    #   - "${ROKBOT_DOCKER_GID:-999}"
     # Omit `user:` so the image's default user initializes the `/data` named volume without EACCES.
     extra_hosts:
       - "host.docker.internal:host-gateway"
@@ -42,6 +52,7 @@ services:
       ROKBOT_WEB_PUBLIC_URL: ${ROKBOT_WEB_PUBLIC_URL:-}
       ROKBOT_WEB_PUBLIC_PORT: ${ROKBOT_WEB_PUBLIC_PORT:-${ROKBOT_WEB_PORT:-18081}}
       ROKBOT_BOX_HOST: box
+      ROKBOT_BOX_IMAGE: ${ROKBOT_BOX_IMAGE:-}
       ROKBOT_BOX_TOKEN: ${ROKBOT_BOX_TOKEN:-local}
       # Both viewer slots use the box's token noVNC (6081), which selects a display by ?token=N.
       # 6080 is the image's own noVNC: fixed to :1, no token plugin, ?token=N ignored (issue #61).
@@ -51,6 +62,8 @@ services:
       # itself (issue #92): it asks the shared noVNC which token it accepts. Unset for a Host that
       # only proxies a foreign noVNC, where the tokens are not the Host's to guess.
       ROKBOT_BOX_BUILTIN: "1"
+      ROKBOT_BOX_MANAGER_URL: ${ROKBOT_BOX_MANAGER_URL:-}
+      ROKBOT_BOX_MANAGER_TOKEN: ${ROKBOT_BOX_MANAGER_TOKEN:-}
       ROKBOT_DEFAULT_MACHINE_ID: ${ROKBOT_DEFAULT_MACHINE_ID:-}
       ROKBOT_ALLOW_DEVICE_MODEL_CONFIG: ${ROKBOT_ALLOW_DEVICE_MODEL_CONFIG:-1}
       ROKBOT_TTS_ENDPOINT: ${ROKBOT_TTS_ENDPOINT:-}
@@ -64,6 +77,9 @@ services:
       TZ: ${TZ:-Asia/Singapore}
     volumes:
       - host-data:/data
+      # Uncomment together with `group_add` above (and a WITH_DOCKER_CLI=1 Host image) to let
+      # Host start/stop tenant Boxes directly. Grants host-Docker control — see warning above.
+      # - /var/run/docker.sock:/var/run/docker.sock
     networks:
       - rokbot
     depends_on:

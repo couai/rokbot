@@ -6,8 +6,8 @@
 //   modules  one entry per page module: id -> [file, exported factory, options?]. app.js creates
 //            every module at start-up (they share the 5 s status poll), except those registered with
 //            { lazy: true }: those are imported and created on the first visit to a page using them.
-//   pages    the left navigation, in order. A page has a title, a one-line description, an icon
-//            (icons.js) and one or more tabs; every tab has its own URL: #/<page>/<tab>.
+//   pages    the left navigation, in order. A page has a group, a title, a one-line description, an icon
+//            (icons.js) and one or more tabs (at most 2); every tab has its own URL: #/<page>/<tab>.
 //   blocks   what a tab shows: module panels, in order. `only` keeps just the panel parts that match
 //            (or contain a match for) one of the selectors; `except` hides matching parts. The page
 //            header of a module (its action buttons) shows unless `actions: false`, or `only` is
@@ -45,87 +45,142 @@ export const modules = {
   diagnostics: ['diagnostics.js', 'createDiagnosticsPage', { lazy: true }],
   backup: ['backup.js', 'createBackupPage', { lazy: true }],
   migrate: ['migrate.js', 'createMigratePage', { lazy: true }],
+  users: ['users.js', 'createUsersPage'],
 };
 
 // The model form keeps one save bar for all of its sections; both model tabs show it.
 const modelSave = ['#legacy-routing-notice', '#model-error', '#model-form > .actions'];
 
 export const pages = [
-  { id: 'overview', label: '概览', icon: 'overview', layout: 'overview',
+  { id: 'overview', group: '日常', label: '概览', icon: 'overview', layout: 'overview',
     description: '运行状态、今日用量和需要处理的事项。',
     tabs: [{ id: 'home', label: '概览', blocks: [{ view: 'overview' }] }] },
-  { id: 'models', label: '模型', icon: 'model',
-    description: '接入模型服务，配置模型档案、默认路由、备用模型和场景模型，以及语音、图片与联网工具。',
+
+  { id: 'usage', group: '日常', label: '用量统计', icon: 'chart', layout: 'wide',
+    description: '按时间、模型、服务商和 Bot 查看 Token、请求次数与花费，可导出 CSV。',
+    tabs: [{ id: 'report', label: '用量统计', blocks: [{ view: 'usage' }] }] },
+
+  { id: 'bots', group: 'Bot', label: 'Bot 与数据', icon: 'toggles',
+    description: '开关 Bot 的内置能力，以及打包发布或导入分享的 Bot 与技能。',
+    tabs: [
+      { id: 'harness', label: '内置能力', summary: 'harness', blocks: [{ view: 'harness' }] },
+      { id: 'sharing', label: '分享', summary: 'sharing', blocks: [{ view: 'sharing' }] },
+    ] },
+
+  { id: 'skills', group: 'Bot', label: '技能', icon: 'book',
+    description: '管理可复用的技能说明与工作流，供 Bot 按需调用。',
+    tabs: [{ id: 'list', label: '技能', summary: 'skills', blocks: [{ view: 'skills' }] }] },
+
+  { id: 'apps', group: 'Bot', label: '应用', icon: 'plug',
+    description: '管理开源 MCP 预置、已授权的第三方应用与自定义连接器。',
+    tabs: [{ id: 'list', label: '应用', summary: 'apps', blocks: [{ view: 'apps' }] }] },
+
+  { id: 'prompts', group: 'Bot', label: '提示词', icon: 'text', layout: 'wide',
+    description: '查看、编辑和对比 Bot 使用的系统提示词与工具说明。',
+    tabs: [{ id: 'editor', label: '提示词', blocks: [{ view: 'prompts' }] }] },
+
+  { id: 'webhooks', group: 'Bot', label: 'Webhook', icon: 'bolt',
+    description: '配置外部事件触发的自动化 Webhook 与签名凭证。',
+    tabs: [{ id: 'list', label: 'Webhook', summary: 'webhooks', blocks: [{ view: 'webhooks', except: ['section:has(#hook-events)'] }] }] },
+
+  { id: 'devices', group: '电脑与设备', label: '设备与配对', icon: 'devices',
+    description: '生成配对码，查看和管理已配对的桌面端与移动端设备。',
+    tabs: [{ id: 'list', label: '设备与配对', summary: 'devices',
+      blocks: [{ view: 'devices', actions: true, only: ['#pairing-panel', 'section:has(#device-list)'] }] }] },
+
+  { id: 'notifications', group: '电脑与设备', label: '通知与推送', icon: 'bell',
+    description: '设置通知频率、发送测试通知，并配置 Apple 与 Android 推送通道。',
+    tabs: [{ id: 'main', label: '通知与推送',
+      blocks: [{ view: 'devices', only: ['section:has(#notification-frequency)', 'section:has(#device-test-agent)', '#push-form'] }] }] },
+
+  { id: 'network', group: '电脑与设备', label: '远程访问', icon: 'link',
+    description: '配置 Host 对外访问地址与 Tailcat 远程连接。',
+    tabs: [{ id: 'main', label: '远程访问', summary: 'network', blocks: [{ view: 'network' }] }] },
+
+  { id: 'execution', group: '电脑与设备', label: '执行环境', icon: 'monitor',
+    description: '连接和配置 Bot 运行命令与浏览器任务的执行电脑或 Instabox。',
+    tabs: [{ id: 'main', label: '执行环境', summary: 'execution', blocks: [{ view: 'execution' }] }] },
+
+  { id: 'federation', group: '电脑与设备', label: 'Host 协作', icon: 'swap',
+    description: '配置本机协作身份，并与其它 RokBot Host 建立配对协作。',
+    tabs: [{ id: 'main', label: 'Host 协作', summary: 'federation', blocks: [{ view: 'federation' }] }] },
+
+  { id: 'models', group: '模型与对外', label: '模型', icon: 'model',
+    description: '接入模型服务，配置模型档案、默认路由、备用模型和场景模型。',
     tabs: [
       { id: 'providers', label: '服务与档案', summary: 'model',
         blocks: [{ view: 'model', only: ['section:has(#model-providers)', 'section:has(#sync-model-contexts)', ...modelSave] }] },
       { id: 'routing', label: '路由与备用', summary: 'routes',
         blocks: [{ view: 'model', only: ['section:has(#model-default-route)', '#model-scenario-section', 'section:has(#model-bot-routes)',
           '#model-adaptive-section', ...modelSave] }] },
-      { id: 'speech', label: '语音', summary: 'speech', blocks: [{ view: 'speech' }] },
-      { id: 'media', label: '图片与视频', summary: 'media', blocks: [{ view: 'media' }] },
-      { id: 'web', label: '联网工具', summary: 'web-services', blocks: [{ view: 'web-services' }] },
     ] },
-  { id: 'usage', label: '用量统计', icon: 'chart', layout: 'wide',
-    description: '按时间、模型、服务商和 Bot 查看 Token、请求次数与花费，可导出 CSV。',
-    tabs: [{ id: 'report', label: '用量统计', blocks: [{ view: 'usage' }] }] },
-  { id: 'clients', label: '客户端与发布', icon: 'package',
-    description: '网页版、桌面端、安卓和 iOS 客户端的安装包、更新通道与签名。',
+  { id: 'speech', group: '模型与对外', label: '语音', icon: 'voice',
+    description: '配置语音识别、实时语音通话、候选音色与试听。',
+    tabs: [{ id: 'main', label: '语音', summary: 'speech', blocks: [{ view: 'speech' }] }] },
+
+  { id: 'media', group: '模型与对外', label: '图片与视频', icon: 'image',
+    description: '配置图片与视频生成的供应商、模型清单与默认模型。',
+    tabs: [{ id: 'main', label: '图片与视频', summary: 'media', blocks: [{ view: 'media' }] }] },
+
+  { id: 'web-tools', group: '模型与对外', label: '联网工具', icon: 'globe',
+    description: '配置搜索与网页抓取服务、模型路由规则并在线测试。',
+    tabs: [{ id: 'main', label: '联网工具', summary: 'web-services', blocks: [{ view: 'web-services' }] }] },
+
+  { id: 'web-client', group: '模型与对外', label: '网页版', icon: 'window',
+    description: '管理网页版客户端的访问入口与前端界面包。',
+    tabs: [{ id: 'main', label: '网页版', summary: 'web-client', blocks: [{ view: 'web-client' }] }] },
+
+  { id: 'updates', group: '模型与对外', label: '客户端更新', icon: 'package',
+    description: '发布桌面端、安卓和 iOS 客户端更新包、iOS OTA 与清单签名公钥。',
     tabs: [
-      { id: 'web', label: '网页版', summary: 'web-client', blocks: [{ view: 'web-client' }] },
-      { id: 'updates', label: '客户端更新', blocks: [{ view: 'updates', except: ['section:has(#updates-key-spki)'] }] },
+      { id: 'releases', label: '版本发布', blocks: [{ view: 'updates', except: ['section:has(#updates-key-spki)'] }] },
       { id: 'signing', label: '签名公钥', blocks: [{ view: 'updates', only: ['section:has(#updates-key-spki)'] }] },
     ] },
-  { id: 'devices', label: '设备与连接', icon: 'devices',
-    description: '配对和管理设备，设置通知与推送，以及远程访问、执行电脑和 Host 协作。',
-    tabs: [
-      { id: 'list', label: '设备与配对', summary: 'devices',
-        blocks: [{ view: 'devices', actions: true, only: ['#pairing-panel', 'section:has(#device-list)'] }] },
-      { id: 'notify', label: '通知与推送',
-        blocks: [{ view: 'devices', only: ['section:has(#notification-frequency)', 'section:has(#device-test-agent)', '#push-form'] }] },
-      { id: 'network', label: '远程访问', summary: 'network', blocks: [{ view: 'network' }] },
-      { id: 'execution', label: '执行环境', summary: 'execution', blocks: [{ view: 'execution' }] },
-      { id: 'federation', label: 'Host 协作', summary: 'federation', blocks: [{ view: 'federation' }] },
-    ] },
-  { id: 'bots', label: 'Bot 与数据', icon: 'toggles',
-    description: 'Bot 的内置能力、技能、应用、提示词、自动化 Webhook、分享，以及从 Grok Bot 迁移数据。',
-    tabs: [
-      { id: 'harness', label: '内置能力', summary: 'harness', blocks: [{ view: 'harness' }] },
-      { id: 'skills', label: '技能', summary: 'skills', blocks: [{ view: 'skills' }] },
-      { id: 'apps', label: '应用', summary: 'apps', blocks: [{ view: 'apps' }] },
-      { id: 'prompts', label: '提示词', layout: 'wide', blocks: [{ view: 'prompts' }] },
-      { id: 'webhooks', label: 'Webhook', summary: 'webhooks', blocks: [{ view: 'webhooks', except: ['section:has(#hook-events)'] }] },
-      { id: 'sharing', label: '分享', summary: 'sharing', blocks: [{ view: 'sharing' }] },
-      { id: 'migrate', label: '从 Grok Bot 迁移', blocks: [{ view: 'migrate' }] },
-    ] },
-  { id: 'account', label: '安全与账号', icon: 'shield',
-    description: '管理员资料、登录状态，以及客户端修改模型配置的权限。',
+
+  { id: 'users', group: '系统', label: '用户', icon: 'users',
+    description: '管理多租户用户、邀请链接、用户配对码与执行容器分配模式。',
+    tabs: [{ id: 'list', label: '用户', blocks: [{ view: 'users' }] }] },
+
+  { id: 'account', group: '系统', label: '安全与账号', icon: 'shield',
+    description: '个人资料、登录状态，以及客户端修改模型配置的权限。',
     tabs: [{ id: 'admin', label: '安全与账号', blocks: [
       { view: 'general', only: ['#profile-form', 'section:has(#logout)'] },
       { view: 'model', only: ['#model-device-policy'] },
     ] }] },
-  { id: 'system', label: '系统设置与日志', icon: 'settings',
-    description: 'Host 运行信息、界面外观，以及模型路由、通知和 Webhook 的记录。',
+
+  { id: 'system', group: '系统', label: '系统设置', icon: 'settings',
+    description: '查看 Host 运行信息，并切换控制台界面主题外观。',
+    tabs: [{ id: 'settings', label: '系统设置', blocks: [{ view: 'system' }, { view: 'general', only: ['section:has([data-theme-picker])'] }] }] },
+
+  { id: 'diagnostics', group: '系统', label: '运行诊断', icon: 'pulse',
+    description: '检查 Host 健康状态、进程资源与本地工具状态，并导出脱敏报告。',
+    tabs: [{ id: 'checks', label: '运行诊断', blocks: [{ view: 'diagnostics' }] }] },
+
+  { id: 'backup', group: '系统', label: '备份与迁移', icon: 'archive',
+    description: '导出和恢复脱敏配置快照，或从 Grok Bot 迁移历史数据。',
     tabs: [
-      { id: 'settings', label: '设置', blocks: [{ view: 'system' }, { view: 'general', only: ['section:has([data-theme-picker])'] }] },
-      { id: 'diagnostics', label: '运行诊断', blocks: [{ view: 'diagnostics' }] },
-      { id: 'backup', label: '备份与恢复', blocks: [{ view: 'backup' }] },
-      { id: 'logs', label: '日志', blocks: [
-        { view: 'model', only: ['section:has(#routing-log)'] },
-        { view: 'devices', only: ['section:has(#notification-list)'] },
-        { view: 'webhooks', only: ['section:has(#hook-events)'] },
-      ] },
+      { id: 'restore', label: '备份与恢复', blocks: [{ view: 'backup' }] },
+      { id: 'migrate', label: '从 Grok Bot 迁移', blocks: [{ view: 'migrate' }] },
     ] },
+
+  { id: 'logs', group: '系统', label: '日志', icon: 'log',
+    description: '查看模型路由记录、最近通知与 Webhook 运行记录。',
+    tabs: [{ id: 'all', label: '日志', blocks: [
+      { view: 'model', only: ['section:has(#routing-log)'] },
+      { view: 'devices', only: ['section:has(#notification-list)'] },
+      { view: 'webhooks', only: ['section:has(#hook-events)'] },
+    ] }] },
+
 ];
 
 // Former ?view=<id> values (and their old aliases) -> the page/tab that holds that content now.
 export const legacyViews = {
   overview: 'overview/home', general: 'account/admin', profile: 'account/admin',
-  model: 'models/providers', speech: 'models/speech', media: 'models/media', 'web-services': 'models/web',
-  harness: 'bots/harness', skills: 'bots/skills', apps: 'bots/apps', plugins: 'bots/apps', connectors: 'bots/apps',
-  prompts: 'bots/prompts', webhooks: 'bots/webhooks', sharing: 'bots/sharing', migrate: 'bots/migrate',
-  devices: 'devices/list', notifications: 'devices/notify', network: 'devices/network', execution: 'devices/execution',
-  federation: 'devices/federation', 'web-client': 'clients/web', updates: 'clients/updates',
+  model: 'models/providers', speech: 'speech/main', media: 'media/main', 'web-services': 'web-tools/main',
+  harness: 'bots/harness', skills: 'skills/list', apps: 'apps/list', plugins: 'apps/list', connectors: 'apps/list',
+  prompts: 'prompts/editor', webhooks: 'webhooks/list', sharing: 'bots/sharing', migrate: 'backup/migrate',
+  devices: 'devices/list', notifications: 'notifications/main', network: 'network/main', execution: 'execution/main',
+  federation: 'federation/main', 'web-client': 'web-client/main', updates: 'updates/releases',
 };
 
 // Former in-page anchors (#id) -> [route, element to scroll to once the page shows].
@@ -136,12 +191,12 @@ export const legacyAnchors = {
   'model-default-route': ['models/routing', 'model-default-route'], 'model-scenario-section': ['models/routing', 'model-scenario-section'],
   'model-scenario-routes': ['models/routing', 'model-scenario-section'], 'model-bot-routes': ['models/routing', 'model-bot-routes'],
   'model-adaptive-section': ['models/routing', 'model-adaptive-section'], 'model-device-policy': ['account/admin', 'model-device-policy'],
-  'routing-log': ['system/logs', 'routing-log'], 'profile-form': ['account/admin', 'profile-form'],
-  'pairing-panel': ['devices/list'], 'device-list': ['devices/list', 'device-list'], 'push-form': ['devices/notify', 'push-form'],
-  'notification-list': ['system/logs', 'notification-list'], 'hook-events': ['system/logs', 'hook-events'],
-  'updates-ios-section': ['clients/updates', 'updates-ios-section'], 'updates-releases': ['clients/updates', 'updates-releases'],
-  'updates-key-spki': ['clients/signing'],
-  'migrate-root': ['bots/migrate'],
+  'routing-log': ['logs/all', 'routing-log'], 'profile-form': ['account/admin', 'profile-form'],
+  'pairing-panel': ['devices/list'], 'device-list': ['devices/list', 'device-list'], 'push-form': ['notifications/main', 'push-form'],
+  'notification-list': ['logs/all', 'notification-list'], 'hook-events': ['logs/all', 'hook-events'],
+  'updates-ios-section': ['updates/releases', 'updates-ios-section'], 'updates-releases': ['updates/releases', 'updates-releases'],
+  'updates-key-spki': ['updates/signing'],
+  'migrate-root': ['backup/migrate'],
 };
 
 const byId = new Map(pages.map(page => [page.id, page]));

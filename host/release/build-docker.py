@@ -124,6 +124,8 @@ def main():
     web.add_argument('--web-source', type=Path,
                      help='Official Grok_Bot_1.2.3_Setup.exe: build the web client bundle into this local-only image')
     web.add_argument('--web-bundle', type=Path, help='A bundle ZIP from web/patchers/patch.mjs to build into this local-only image')
+    parser.add_argument('--with-docker-cli', action='store_true',
+                        help='Install the Docker CLI in the Host image (WITH_DOCKER_CLI=1) so Host can manage Boxes directly when /var/run/docker.sock is mounted')
     args = parser.parse_args()
     manifest = INPUTS
     started = time.monotonic()
@@ -176,10 +178,12 @@ def main():
         run('docker', 'build', '--platform', platform, '-f', str(ROOT / 'release/Dockerfile.host'),
             '--build-arg', f'PATCH_IMAGE={args.base_image}', '--build-arg', f'RUNTIME_IMAGE={runtime_image}',
             '--build-arg', f'HOST_REVISION={manifest["archive"]["version"]}',
-            '--build-arg', f'WEB_BUNDLE_SHA256={web_sha256 or ""}', '-t', args.image, str(work))
+            '--build-arg', f'WEB_BUNDLE_SHA256={web_sha256 or ""}',
+            '--build-arg', f'WITH_DOCKER_CLI={"1" if args.with_docker_cli else "0"}',
+            '-t', args.image, str(work))
     print(json.dumps({'image': args.image, 'platform': platform, 'boxImage': box_image, 'inputSeconds': round(input_seconds, 3),
         'baseBuildSeconds': round(base_seconds, 3), 'finalBuildSeconds': round(time.monotonic()-started-input_seconds-base_seconds, 3),
-        'originalImageId': identity, 'webBundleSha256': web_sha256, 'distribution': 'local-only'}))
+        'originalImageId': identity, 'webBundleSha256': web_sha256, 'withDockerCli': bool(args.with_docker_cli), 'distribution': 'local-only'}))
 
 
 if __name__ == '__main__':

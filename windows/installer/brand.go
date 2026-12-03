@@ -30,8 +30,8 @@ func rgb(r, g, b uint32) uint32 {
 
 // brandBannerWidth and brandBannerHeight are the sidebar's size at 96 dpi.
 const (
-	brandBannerWidth  = 148
-	brandBannerHeight = 380
+	brandBannerWidth  = 176
+	brandBannerHeight = 420
 )
 
 // point is a signed pixel coordinate; polygons are drawn in ints so the marks

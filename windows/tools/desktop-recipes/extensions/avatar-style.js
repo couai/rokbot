@@ -142,17 +142,86 @@ function rokAvatarParseCssColor(input) {
   if (typeof input !== 'string') return null;
   const s = input.trim();
   if (!s) return null;
-  const hex = s.match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i);
+  // An unresolved CSS custom property ("var(--sand-bg-chrome)") or any other keyword
+  // ('inherit', 'currentColor', ...) is not a colour: canvas APIs throw on it. Only the
+  // concrete syntaxes below are accepted; everything else returns null so callers fall back.
+  const hex = s.match(/^#([0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$/i);
   if (hex) {
-    const h = hex[1].length === 3
-      ? hex[1][0] + hex[1][0] + hex[1][1] + hex[1][1] + hex[1][2] + hex[1][2]
-      : hex[1];
+    const raw = hex[1];
+    if (raw.length === 4 && parseInt(raw[3], 16) === 0) return null;
+    if (raw.length === 8 && parseInt(raw.slice(6, 8), 16) === 0) return null;
+    const h = raw.length <= 4
+      ? raw[0] + raw[0] + raw[1] + raw[1] + raw[2] + raw[2]
+      : raw.slice(0, 6);
     const n = parseInt(h, 16);
     return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
   }
-  const rgb = s.match(/^rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)/i);
+  const rgb = s.match(/^rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:\s*[,/]\s*([\d.]+%?))?/i);
   if (rgb) {
+    if (rgb[4] !== undefined) {
+      const alpha = rgb[4].endsWith('%') ? parseFloat(rgb[4]) / 100 : Number(rgb[4]);
+      if (Number.isFinite(alpha) && alpha <= 0) return null;
+    }
     return [rokAvatarClampByte(Number(rgb[1])), rokAvatarClampByte(Number(rgb[2])), rokAvatarClampByte(Number(rgb[3]))];
+  }
+  return null;
+}
+
+// Canvas colour guard. Custom-property reads (getPropertyValue) hand back the *raw* token
+// text, so in some theme contexts --grok-bot-ink can be "var(--sand-bg-chrome)". Passing that
+// straight to fillStyle/strokeStyle throws SyntaxError, and gradient stops throw
+// "'addColorStop' on 'CanvasGradient' ... could not be parsed as a color". Anything we are not
+// sure canvas accepts goes through rokAvatarColorOr(): concrete colours pass untouched, bad
+// values are swapped for the caller's fallback and warned about once per distinct value.
+const ROK_AVATAR_COLOR_SYNTAX = /^(#[0-9a-f]{3,8}|(?:rgb|rgba|hsl|hsla|color)\([^)]*\)|transparent|currentcolor|[a-z]+)$/i;
+const rokAvatarWarnedColors = new Set();
+let rokAvatarProbeWarned = false;
+let rokAvatarColorWarnHook = null;
+
+function rokAvatarIsCanvasColor(input) {
+  if (typeof input !== 'string') return false;
+  const s = input.trim();
+  if (!s) return false;
+  if (/var\(|env\(|calc\(|attr\(/i.test(s)) return false;
+  return ROK_AVATAR_COLOR_SYNTAX.test(s);
+}
+
+function rokAvatarIsCanvasPaint(input) {
+  if (rokAvatarIsCanvasColor(input)) return true;
+  if (!input || typeof input !== 'object') return false;
+  if (typeof CanvasGradient === 'function' && input instanceof CanvasGradient) return true;
+  if (typeof CanvasPattern === 'function' && input instanceof CanvasPattern) return true;
+  return typeof input.addColorStop === 'function' || typeof input.setTransform === 'function';
+}
+
+function rokAvatarColorOr(value, fallback, where) {
+  if (rokAvatarIsCanvasColor(value)) return value.trim();
+  if (value != null && value !== '' && !rokAvatarWarnedColors.has(String(value))) {
+    rokAvatarWarnedColors.add(String(value));
+    const message = `[rokbot avatar] ${where || 'canvas'} got a non-colour value ${JSON.stringify(String(value))}; using ${fallback}`;
+    try { (rokAvatarColorWarnHook || console.warn)?.(message); } catch {}
+  }
+  return rokAvatarIsCanvasColor(fallback) ? fallback.trim() : '#ffffff';
+}
+
+// Turn an unresolved token (var(--x), a bare --x name, inherit, ...) into a real colour by letting
+// the browser parse it; concrete colours come back untouched, and anything that still cannot be
+// parsed returns null so the palette falls back to a preset instead of throwing on the canvas.
+function rokAvatarConcreteColor(value) {
+  if (rokAvatarIsCanvasColor(value)) return value.trim();
+  if (typeof value !== 'string') return null;
+  const raw = value.trim();
+  if (!raw) return null;
+  const probe = globalThis.document?.createElement?.('span');
+  if (!probe?.style) return null;
+  try {
+    probe.style.color = raw;
+    const parsed = probe.style.color;
+    if (parsed && rokAvatarIsCanvasColor(parsed)) return parsed.trim();
+  } catch {}
+  if (!rokAvatarProbeWarned) {
+    rokAvatarProbeWarned = true;
+    try { (rokAvatarColorWarnHook || console.warn)?.(`[rokbot avatar] could not resolve colour token ${JSON.stringify(raw)}; falling back`); } catch {}
   }
   return null;
 }
@@ -220,11 +289,27 @@ function rokRoundedRectPath(ctx, x, y, w, h, r) {
   ctx.closePath();
 }
 
+function rokNormalizePalette(pal) {
+  const base = ROK_AVATAR_PRESETS.cyan;
+  if (!pal || typeof pal !== 'object') return base;
+  return {
+    top: rokAvatarColorOr(pal.top, base.top, 'avatar palette top'),
+    mid: rokAvatarColorOr(pal.mid, base.mid, 'avatar palette mid'),
+    bot: rokAvatarColorOr(pal.bot, base.bot, 'avatar palette bot'),
+    accent: rokAvatarColorOr(pal.accent, base.accent, 'avatar palette accent'),
+    rim: rokAvatarColorOr(pal.rim, base.rim, 'avatar palette rim'),
+  };
+}
+
 function rokMakeAvatarGrad(ctx, pal, y0, y1) {
-  const g = ctx.createLinearGradient(0, y0, 0, y1);
-  g.addColorStop(0, pal.top);
-  g.addColorStop(0.55, pal.mid);
-  g.addColorStop(1, pal.bot);
+  const safe = pal || ROK_AVATAR_PRESETS.cyan;
+  const mid = rokAvatarColorOr(safe.mid, ROK_AVATAR_PRESETS.cyan.mid, 'avatar gradient');
+  const startY = Number.isFinite(y0) ? y0 : 0;
+  const endY = Number.isFinite(y1) ? y1 : 100;
+  const g = ctx.createLinearGradient(0, startY, 0, endY);
+  g.addColorStop(0, rokAvatarColorOr(safe.top, mid, 'avatar gradient top'));
+  g.addColorStop(0.55, mid);
+  g.addColorStop(1, rokAvatarColorOr(safe.bot, mid, 'avatar gradient bottom'));
   return g;
 }
 
@@ -233,8 +318,9 @@ function rokSignalColor(state, pal) {
   if (state === 'waiting') return '#fbbf24';
   if (state === 'happy') return '#4ade80';
   if (state === 'sleeping') return 'rgba(255,255,255,0.35)';
-  if (state === 'working') return pal.accent || '#38bdf8';
-  return pal.accent;
+  const accent = rokAvatarColorOr(pal?.accent, ROK_AVATAR_PRESETS.cyan.accent, 'avatar signal');
+  if (state === 'working') return accent || '#38bdf8';
+  return accent;
 }
 
 function rokFillShape(ctx, shapePath, pal, isLight, lineWidth = 2.4) {
@@ -638,11 +724,70 @@ const ROK_AVATAR_RENDERERS = {
   orb: rokDrawOrb,
 };
 
+// Belt-and-braces around the drawing pass: some style descriptions still write colours through
+// plain properties, so every colour assignment on this ctx is checked here too (no-op for a ctx
+// that already accepts everything, e.g. tests that pass a plain object).
+const rokAvatarGuardedCtxs = new WeakSet();
+
+function rokAvatarGuardCtx(ctx) {
+  if (!ctx || typeof ctx !== 'object' || rokAvatarGuardedCtxs.has(ctx)) return ctx;
+  rokAvatarGuardedCtxs.add(ctx);
+  try {
+    const guardProp = (name) => {
+      const desc = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(ctx) || {}, name)
+        || Object.getOwnPropertyDescriptor(ctx, name);
+      if (!desc || typeof desc.set !== 'function') return;
+      const getValue = (target) => (typeof desc.get === 'function' ? desc.get.call(target) : desc.value);
+      Object.defineProperty(ctx, name, {
+        configurable: true,
+        enumerable: true,
+        get() { return getValue(this); },
+        set(value) {
+          if (rokAvatarIsCanvasPaint(value)) {
+            desc.set.call(this, typeof value === 'string' ? value.trim() : value);
+            return;
+          }
+          desc.set.call(this, rokAvatarColorOr(value, ROK_AVATAR_PRESETS.cyan.mid, name));
+        },
+      });
+    };
+    guardProp('fillStyle');
+    guardProp('strokeStyle');
+  } catch {}
+  return ctx;
+}
+
+function rokAvatarContrastEye(eyeInk, pal, isDarkScreen) {
+  if (!eyeInk || typeof eyeInk !== 'string') return null;
+  const eyeRgb = rokAvatarParseCssColor(eyeInk);
+  if (!eyeRgb) return eyeInk;
+  if (isDarkScreen) {
+    // Antenna, visor, and pixel styles draw eyes inside a dark (#090d16 / #0f172a / #0b101b)
+    // screen; reject dark eye inks (such as dark-mode --sand-bg-chrome) so eyes stay bright.
+    const lum = 0.2126 * eyeRgb[0] + 0.7152 * eyeRgb[1] + 0.0722 * eyeRgb[2];
+    if (lum < 95) return null;
+  } else {
+    const midRgb = rokAvatarParseCssColor(pal?.mid);
+    if (midRgb) {
+      const dist = Math.hypot(eyeRgb[0] - midRgb[0], eyeRgb[1] - midRgb[1], eyeRgb[2] - midRgb[2]);
+      if (dist < 55) return null;
+    }
+  }
+  return eyeInk;
+}
+
 function rokDrawAvatarStyle(ctx, styleId, shapeName, s, t, gaze, blink, poke, rawState, pal, isLight, eyeInk, isEmphasized) {
   const fn = ROK_AVATAR_RENDERERS[styleId] || rokDrawChassis;
   const state = rokNormalizeAvatarState(rawState);
   const shapePath = rokGetShapePath(shapeName);
-  fn(ctx, shapePath, s, t, gaze || { x: 0, y: 0 }, blink || 0, poke || { angle: 0, bounce: 0 }, state, pal || ROK_AVATAR_PRESETS.cyan, Boolean(isLight), eyeInk || null, Boolean(isEmphasized));
+  const safePal = rokNormalizePalette(pal);
+  // Last-line guard: a style's eye colour may be the raw token from --grok-bot-eye, so it is
+  // normalised here, before any style writes it to fillStyle/strokeStyle/addColorStop.
+  const isDarkScreen = styleId === 'antenna' || styleId === 'visor' || styleId === 'pixel';
+  const checkedEye = rokAvatarContrastEye(eyeInk, safePal, isDarkScreen);
+  const safeEye = checkedEye ? rokAvatarColorOr(checkedEye, safePal.accent || ROK_AVATAR_PRESETS.cyan.accent, 'avatar eye colour') : null;
+  const safeCtx = rokAvatarGuardCtx(ctx);
+  fn(safeCtx, shapePath, s, t, gaze || { x: 0, y: 0 }, blink || 0, poke || { angle: 0, bounce: 0 }, state, safePal, Boolean(isLight), safeEye, Boolean(isEmphasized));
 }
 
 // One shared animation ticker + pointer tracker for every mounted avatar canvas.
@@ -651,6 +796,196 @@ let rokAvatarRaf = 0;
 let rokAvatarHiddenBound = false;
 const rokAvatarPointer = { x: 0, y: 0, active: false, watchers: 0, bound: false };
 const rokAvatarSources = new Map();
+const rokAvatarSourceListeners = new Map();
+const rokMountedAvatarCanvases = new WeakSet();
+
+function rokNotifyAvatarSource(sourceId) {
+  const listeners = rokAvatarSourceListeners.get(sourceId);
+  if (!listeners || listeners.size === 0) return;
+  for (const fn of [...listeners]) {
+    try { fn(); } catch {}
+  }
+}
+
+function rokSubscribeAvatarSource(sourceId, fn) {
+  let set = rokAvatarSourceListeners.get(sourceId);
+  if (!set) {
+    set = new Set();
+    rokAvatarSourceListeners.set(sourceId, set);
+  }
+  set.add(fn);
+  return () => {
+    set.delete(fn);
+    if (set.size === 0) rokAvatarSourceListeners.delete(sourceId);
+  };
+}
+
+function rokParsePositivePx(value) {
+  if (typeof value === 'number') return Number.isFinite(value) && value > 0 ? value : 0;
+  if (typeof value !== 'string') return 0;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.endsWith('%')) return 0;
+  const n = parseFloat(trimmed);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+function rokMeasureCanvasBox(canvas) {
+  const markEl = canvas.closest?.('.sand-grok-bot-mark') || null;
+  const chain = [canvas, canvas.parentElement, markEl, markEl?.parentElement];
+  const seen = new Set();
+  let w = 0, h = 0;
+  for (const el of chain) {
+    if (!el || seen.has(el)) continue;
+    seen.add(el);
+    const cw = Number(el.clientWidth) || 0;
+    const ch = Number(el.clientHeight) || 0;
+    if (!w && cw > 0) w = cw;
+    if (!h && ch > 0) h = ch;
+    if (w > 0 && h > 0) break;
+    const rect = el.getBoundingClientRect?.();
+    if (!w && rect?.width > 0) w = rect.width;
+    if (!h && rect?.height > 0) h = rect.height;
+    if (w > 0 && h > 0) break;
+    const sw = rokParsePositivePx(el.style?.width);
+    const sh = rokParsePositivePx(el.style?.height);
+    if (!w && sw > 0) w = sw;
+    if (!h && sh > 0) h = sh;
+    if (w > 0 && h > 0) break;
+  }
+  const fromLayout = w > 0 || h > 0;
+  const rectW = w || h || 24;
+  const rectH = h || w || 24;
+  return { rectW, rectH, fromLayout };
+}
+
+function rokResolveThemeColorFor(el, token, depth = 0) {
+  if (!token || typeof token !== 'string' || depth > 6) return null;
+  const trimmed = token.trim();
+  if (!trimmed) return null;
+  if (rokAvatarIsCanvasColor(trimmed)) return trimmed;
+  const varMatch = trimmed.match(/^var\(\s*(--[^,)\s]+)(?:\s*,\s*([^)]+))?\s*\)$/i);
+  const name = varMatch ? varMatch[1].trim() : trimmed;
+  const varFallback = varMatch?.[2]?.trim() || '';
+  const read = (node) => {
+    try { return node && globalThis.getComputedStyle ? String(globalThis.getComputedStyle(node).getPropertyValue(name) || '').trim() : ''; } catch { return ''; }
+  };
+  const candidates = name.startsWith('--')
+    ? [read(globalThis.document?.documentElement), read(el), ...(varFallback ? [varFallback] : [])]
+    : [trimmed];
+  for (const raw of candidates) {
+    if (!raw || raw === trimmed) continue;
+    if (rokAvatarIsCanvasColor(raw)) return raw;
+    const probe = globalThis.document?.createElement?.('span');
+    if (probe?.style) {
+      try {
+        probe.style.color = raw;
+        const parsed = String(probe.style.color || '').trim();
+        if (parsed && parsed !== raw && rokAvatarIsCanvasColor(parsed)) return parsed;
+      } catch {}
+    }
+    if (/^var\(/i.test(raw)) {
+      const nested = rokResolveThemeColorFor(el, raw, depth + 1);
+      if (nested) return nested;
+    }
+  }
+  return null;
+}
+
+function rokPaintClonedMark(markEl) {
+  if (!markEl) return false;
+  const canvas = markEl.tagName?.toLowerCase() === 'canvas' ? markEl : markEl.querySelector?.('canvas');
+  if (!canvas || rokMountedAvatarCanvases.has(canvas)) return false;
+  const ctx = canvas.getContext?.('2d');
+  if (!ctx) return false;
+  const activeStyle = rokAvatarStyleStore().getStyle();
+  const attrStyle = markEl.getAttribute?.('data-rokbot-avatar-style');
+  const styleId = rokAvatarIsValidStyle(activeStyle) && activeStyle !== 'official'
+    ? activeStyle
+    : (rokAvatarIsValidStyle(attrStyle) && attrStyle !== 'official' ? attrStyle : ROK_AVATAR_DEFAULT_STYLE);
+  const shape = rokNormalizeShapeName(markEl.getAttribute?.('data-rokbot-avatar-shape'));
+  const state = markEl.getAttribute?.('data-grok-state') || 'idle';
+  const dpr = Math.max(1, Math.min(Number(globalThis.window?.devicePixelRatio) || 1, 2));
+  const { rectW, rectH } = rokMeasureCanvasBox(canvas);
+  const logical = Math.max(12, Math.min(rectW, rectH));
+  const pxW = Math.max(1, Math.round(rectW * dpr));
+  const pxH = Math.max(1, Math.round(rectH * dpr));
+  if (canvas.width !== pxW || canvas.height !== pxH) {
+    canvas.width = pxW;
+    canvas.height = pxH;
+  }
+  let resolvedInk = null;
+  let resolvedEye = null;
+  try {
+    const cs = globalThis.getComputedStyle?.(markEl);
+    const inkRaw = cs?.getPropertyValue?.('--grok-bot-ink')?.trim() || '';
+    const eyeRaw = cs?.getPropertyValue?.('--grok-bot-eye')?.trim() || '';
+    resolvedInk = rokAvatarIsCanvasColor(inkRaw)
+      ? inkRaw
+      : rokResolveThemeColorFor(markEl, inkRaw) || rokResolveThemeColorFor(markEl, '--sand-text-primary') || null;
+    resolvedEye = eyeRaw
+      ? (rokAvatarIsCanvasColor(eyeRaw) ? eyeRaw : rokResolveThemeColorFor(markEl, eyeRaw))
+      : null;
+  } catch {}
+  const isLight = rokAvatarIsLightTheme();
+  const pal = rokAvatarPalette(undefined, resolvedInk, isLight);
+  const now = (globalThis.performance?.now?.() ?? 0) / 1000;
+  ctx.save();
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, rectW, rectH);
+  ctx.translate((rectW - logical) / 2, (rectH - logical) / 2);
+  rokDrawAvatarStyle(ctx, styleId, shape, logical, now, { x: 0, y: 0 }, 0, { angle: 0, bounce: 0 }, state, pal, isLight, resolvedEye, false);
+  ctx.restore();
+  return true;
+}
+
+function rokRepaintClonedMarks() {
+  const doc = globalThis.document;
+  if (!doc?.querySelectorAll) return 0;
+  let painted = 0;
+  for (const mark of doc.querySelectorAll('.sand-grok-bot-mark')) {
+    if (rokPaintClonedMark(mark)) painted += 1;
+  }
+  return painted;
+}
+
+let rokCloneObserverBound = false;
+function rokEnsureCloneObserver() {
+  if (rokCloneObserverBound) return;
+  const doc = globalThis.document;
+  const Observer = globalThis.MutationObserver;
+  if (!doc || typeof Observer !== 'function') return;
+  rokCloneObserverBound = true;
+  let queued = false;
+  const schedule = () => {
+    if (queued) return;
+    queued = true;
+    const flush = () => {
+      queued = false;
+      try { rokRepaintClonedMarks(); } catch {}
+    };
+    if (typeof globalThis.requestAnimationFrame === 'function') globalThis.requestAnimationFrame(flush);
+    else setTimeout(flush, 0);
+  };
+  try {
+    const bodyTarget = doc.body || doc.documentElement;
+    if (bodyTarget) {
+      const mo = new Observer(mutations => {
+        for (const m of mutations) {
+          for (const node of m.addedNodes || []) {
+            if (!node || node.nodeType !== 1) continue;
+            if (node.matches?.('.sand-grok-bot-mark, .rokbot-bot-details__avatar, .rokbot-bot-profile__avatar')
+              || node.querySelector?.('.sand-grok-bot-mark')) {
+              schedule();
+              return;
+            }
+          }
+        }
+      });
+      mo.observe(bodyTarget, { childList: true, subtree: true });
+    }
+    rokAvatarStyleStore().subscribe(schedule);
+  } catch {}
+}
 
 function rokOnPointerMove(event) {
   rokAvatarPointer.x = event.clientX;
@@ -786,8 +1121,9 @@ function RokAvatarCanvas({ styleId, shape, color, ink, eyeColor, state, sourceId
     return () => rokTrackGlobalPointer(false);
   }, [isFollowingPointer]);
 
-  // Publish live state + shape into mirror source registry so RokGrokBotMarkMirror stays in sync.
-  X.useEffect(() => {
+  // Publish live state + shape into mirror source registry synchronously before paint so
+  // RokGrokBotMarkMirror stays in sync even when paused or mounted before its source.
+  rokUseIsomorphicLayoutEffect(() => {
     if (!sourceId || mirrorOf) return undefined;
     const entry = rokAvatarSources.get(sourceId) || {};
     entry.shape = shape;
@@ -797,6 +1133,7 @@ function RokAvatarCanvas({ styleId, shape, color, ink, eyeColor, state, sourceId
     entry.state = state;
     entry.anim = animRef.current;
     rokAvatarSources.set(sourceId, entry);
+    rokNotifyAvatarSource(sourceId);
     return () => {
       const current = rokAvatarSources.get(sourceId);
       if (current?.anim === animRef.current) rokAvatarSources.delete(sourceId);
@@ -806,38 +1143,78 @@ function RokAvatarCanvas({ styleId, shape, color, ink, eyeColor, state, sourceId
   rokUseIsomorphicLayoutEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return undefined;
+    rokMountedAvatarCanvases.add(canvas);
+    rokEnsureCloneObserver();
+
+    const markEl = canvas.closest?.('.sand-grok-bot-mark') || canvas.parentElement;
+    const resolveThemeColor = (token, depth = 0) => rokResolveThemeColorFor(markEl, token, depth);
+
+    // A token like currentColor/inherit resolves to whatever the element actually inherits; ask the
+    // browser for the computed colour of this very element before giving up on the palette.
+    const resolveInheritedColor = () => {
+      try {
+        if (!markEl || !globalThis.getComputedStyle) return null;
+        const parsed = String(globalThis.getComputedStyle(markEl).color || '').trim();
+        return parsed && rokAvatarIsCanvasColor(parsed) ? parsed : null;
+      } catch { return null; }
+    };
 
     const refreshCssVars = () => {
       try {
-        const parent = canvas.closest?.('.sand-grok-bot-mark') || canvas.parentElement;
-        if (!parent || !globalThis.getComputedStyle) return;
-        const cs = globalThis.getComputedStyle(parent);
-        animRef.current.resolvedInk = cs.getPropertyValue('--grok-bot-ink')?.trim() || null;
-        animRef.current.resolvedEye = cs.getPropertyValue('--grok-bot-eye')?.trim() || null;
+        if (!markEl || !globalThis.getComputedStyle) return;
+        const cs = globalThis.getComputedStyle(markEl);
+        const inkRaw = cs.getPropertyValue('--grok-bot-ink')?.trim() || '';
+        const eyeRaw = cs.getPropertyValue('--grok-bot-eye')?.trim() || '';
+        animRef.current.resolvedInk = rokAvatarIsCanvasColor(inkRaw)
+          ? inkRaw
+          : resolveThemeColor(inkRaw) || resolveThemeColor('--sand-text-primary') || resolveInheritedColor() || null;
+        // Leave resolvedEye null when --grok-bot-eye is unset so each renderer uses its own
+        // high-contrast white/LED eye colour instead of painting eyes in the body ink colour.
+        animRef.current.resolvedEye = eyeRaw
+          ? (rokAvatarIsCanvasColor(eyeRaw) ? eyeRaw : resolveThemeColor(eyeRaw))
+          : null;
       } catch {}
+    };
+
+    const resolveEffectiveColor = (propVal, mirrorVal, resolvedCss) => {
+      for (const candidate of [propVal, mirrorVal]) {
+        if (candidate == null || candidate === '') continue;
+        const resolved = resolveThemeColor(candidate) || rokAvatarConcreteColor(candidate);
+        if (resolved) return resolved;
+      }
+      if (resolvedCss == null || resolvedCss === '') return null;
+      return resolveThemeColor(resolvedCss) || rokAvatarConcreteColor(resolvedCss);
     };
 
     const drawOne = (t, nowMs) => {
       const p = propsRef.current;
       const a = animRef.current;
-      const dpr = Math.min(globalThis.window?.devicePixelRatio || 1, 2);
-      const rectW = canvas.clientWidth || canvas.parentElement?.clientWidth || 24;
-      const rectH = canvas.clientHeight || canvas.parentElement?.clientHeight || rectW;
+      const dpr = Math.max(1, Math.min(Number(globalThis.window?.devicePixelRatio) || 1, 2));
+      const { rectW, rectH, fromLayout } = rokMeasureCanvasBox(canvas);
       const logical = Math.max(12, Math.min(rectW, rectH));
-      const pxW = Math.round(rectW * dpr);
-      const pxH = Math.round(rectH * dpr);
+      const pxW = Math.max(1, Math.round(rectW * dpr));
+      const pxH = Math.max(1, Math.round(rectH * dpr));
       if (canvas.width !== pxW || canvas.height !== pxH) {
         canvas.width = pxW;
         canvas.height = pxH;
       }
       const ctx = canvas.getContext?.('2d');
-      if (!ctx) return;
+      if (!ctx) return fromLayout;
 
       const mirrorEntry = p.mirrorOf ? rokAvatarSources.get(p.mirrorOf) : null;
       const effShape = p.shape ?? mirrorEntry?.shape ?? 'blob';
       const effColor = p.color ?? mirrorEntry?.color;
-      const effInk = p.ink ?? mirrorEntry?.ink ?? a.resolvedInk;
-      const effEye = p.eyeColor ?? mirrorEntry?.eyeColor ?? a.resolvedEye;
+      if (p.mirrorOf && markEl?.setAttribute && effShape) {
+        const normShape = rokNormalizeShapeName(effShape);
+        if (markEl.getAttribute?.('data-rokbot-avatar-shape') !== normShape) {
+          try { markEl.setAttribute('data-rokbot-avatar-shape', normShape); } catch {}
+        }
+      }
+      // Every source of ink can be an unresolved CSS token (the prop, a mirror's registry entry, or
+      // the CSS read above). Resolve through the theme tokens before falling back so var() props
+      // like --sand-activity-mark-ink keep their real colour.
+      const effInk = resolveEffectiveColor(p.ink, mirrorEntry?.ink, a.resolvedInk);
+      const effEye = resolveEffectiveColor(p.eyeColor, mirrorEntry?.eyeColor, a.resolvedEye);
       const effState = p.state ?? mirrorEntry?.state ?? 'idle';
       const normState = rokNormalizeAvatarState(effState);
 
@@ -886,20 +1263,40 @@ function RokAvatarCanvas({ styleId, shape, color, ink, eyeColor, state, sourceId
       rokDrawAvatarStyle(ctx, p.styleId, effShape, logical, t, a.gaze, blink, { angle: pokeAngle, bounce: pokeBounce }, normState, pal, isLight, effEye, p.isEmphasized);
       ctx.restore();
       a.lastDrawMs = nowMs;
+      return fromLayout;
     };
 
     refreshCssVars();
     const initNow = globalThis.performance?.now?.() ?? 0;
-    drawOne(initNow / 1000, initNow);
+    const hadLayout = drawOne(initNow / 1000, initNow);
+
+    let settleRaf = 0;
+    if (!hadLayout && typeof globalThis.requestAnimationFrame === 'function') {
+      settleRaf = globalThis.requestAnimationFrame(nowMs => {
+        settleRaf = 0;
+        refreshCssVars();
+        drawOne(nowMs / 1000, nowMs);
+      });
+    }
 
     let ro = null;
     if (typeof ResizeObserver === 'function') {
       ro = new ResizeObserver(() => {
+        refreshCssVars();
         const now = globalThis.performance?.now?.() ?? 0;
         drawOne(now / 1000, now);
       });
-      ro.observe(canvas);
+      const targets = new Set([canvas, canvas.parentElement, markEl].filter(Boolean));
+      for (const target of targets) ro.observe(target);
     }
+
+    const unsubMirror = mirrorOf
+      ? rokSubscribeAvatarSource(mirrorOf, () => {
+        refreshCssVars();
+        const now = globalThis.performance?.now?.() ?? 0;
+        drawOne(now / 1000, now);
+      })
+      : null;
 
     const unsub = rokSubscribeTicker((t, nowMs) => {
       const p = propsRef.current;
@@ -911,9 +1308,11 @@ function RokAvatarCanvas({ styleId, shape, color, ink, eyeColor, state, sourceId
 
     return () => {
       unsub();
+      unsubMirror?.();
+      if (settleRaf) globalThis.cancelAnimationFrame?.(settleRaf);
       ro?.disconnect?.();
     };
-  }, [styleId, shape, color, ink, eyeColor, state, isPaused]);
+  }, [styleId, shape, color, ink, eyeColor, state, mirrorOf, isPaused]);
 
   return Z.jsx('span', {
     style: { display: 'block', width: '100%', height: '100%', position: 'relative' },
@@ -944,6 +1343,8 @@ function RokGrokBotMark(e) {
   // colour the ink is iC(undefined), i.e. the theme's --grok-bot-ink. Forcing 'cyan' drew the
   // never-coloured Bot in the cyan palette instead of the theme colour.
   const fullStyle = Mst(e, color, ink, eyeColor, rootMeta.style);
+  if (fullStyle && fullStyle.width == null) fullStyle.width = '100%';
+  if (fullStyle && fullStyle.height == null) fullStyle.height = '100%';
   return Z.jsxs('span', {
     'aria-hidden': true,
     className: fullClass,
@@ -985,6 +1386,8 @@ function RokGrokBotMarkMirror(e) {
   const rootMeta = mo(kst.root, style);
   const fullClass = JS('sand-grok-bot-mark', 'sand-grok-bot-mark--mirror', rootMeta.className, className);
   const fullStyle = Mst(e, safeColor, safeInk, safeEye, rootMeta.style);
+  if (fullStyle && fullStyle.width == null) fullStyle.width = '100%';
+  if (fullStyle && fullStyle.height == null) fullStyle.height = '100%';
   return Z.jsxs('span', {
     'aria-hidden': true,
     className: fullClass,
@@ -1017,5 +1420,9 @@ try {
     styles: ROK_AVATAR_STYLES,
     isLight: rokAvatarIsLightTheme,
     normalizeState: rokNormalizeAvatarState,
+    // White-box hooks for the resolver tests: the same functions the canvas draw path uses.
+    concreteColor: rokAvatarConcreteColor,
+    isCanvasColor: rokAvatarIsCanvasColor,
+    repaintClonedMarks: rokRepaintClonedMarks,
   };
 } catch {}

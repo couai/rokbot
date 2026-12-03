@@ -6,9 +6,17 @@ import { pages, routeHash } from './admin-routes.js';
 // The sidebar and the page tabs both come from the registry in admin-routes.js.
 export function renderNavigation(root) {
   root.replaceChildren();
+  let currentGroup = null;
   for (const page of pages) {
+    if (page.group && page.group !== currentGroup) {
+      currentGroup = page.group;
+      const heading = node('div', 'nav-group-label', t(page.group));
+      heading.dataset.group = page.group;
+      root.append(heading);
+    }
     const link = node('a', 'nav-item');
     link.href = routeHash(page); link.dataset.route = page.id;
+    if (page.group) link.dataset.group = page.group;
     link.innerHTML = icon(page.icon);
     link.append(node('span', '', t(page.label)));
     root.append(link);

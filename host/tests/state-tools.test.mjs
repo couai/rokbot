@@ -843,3 +843,29 @@ if (configuredSeed || configuredArchive) {
     }
   });
 }
+
+test('createLocalAgentStatePort writes routines to the session automationSession() names (the group room during a room turn)', async () => {
+  const storeFor = (label) => {
+    const saved = new Map();
+    return { saved, automations: {
+      upsert: (spec) => { const rec = { id: `${label}-1`, name: spec.name }; saved.set(rec.id, rec); return rec; },
+      update: (id, spec) => (saved.has(id) ? { id, name: spec.name } : null),
+      setEnabled: (id) => saved.get(id) ?? null,
+      get: (id) => saved.get(id) ?? null,
+      remove: (id) => saved.delete(id),
+    } };
+  };
+  const own = storeFor('own');
+  const room = storeFor('room');
+  let inRoom = true;
+  const port = createLocalAgentStatePort({ tm: {}, session: own, agentId: 'lead',
+    automationSession: () => (inRoom ? room : own) });
+  const created = await port.createAutomation({ spec: { name: 'daily' } });
+  assert.match(created.message ?? JSON.stringify(created), /room-1/);
+  assert.deepEqual([...room.saved.keys()], ['room-1']);
+  assert.equal(own.saved.size, 0, 'nothing lands on the Bot that was asked in the room');
+  assert.match(JSON.stringify(await port.setAutomationEnabled({ id: 'room-1', isEnabled: false })), /Paused/);
+  inRoom = false;
+  await port.createAutomation({ spec: { name: 'mine' } });
+  assert.deepEqual([...own.saved.keys()], ['own-1'], 'outside the room the Bot keeps its own routines');
+});

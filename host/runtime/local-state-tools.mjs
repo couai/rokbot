@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
 import { listAgentLibraryFiles } from '../server/library.mjs';
+import { readAgentOwnerSync, VALID_USER_ID_RE } from '../server/tenants.mjs';
 
 const AVATAR_MAX_BYTES = 5 * 1024 * 1024;
 const BOX_TRANSFER_TIMEOUT_MS = 60_000;
@@ -54,10 +55,16 @@ function writeMemoryDirFile(filePath, content) {
   writeFileSync(filePath, content, { mode: 0o600 });
 }
 
-/** Shared user-level memory store at `<sandRoot>/user-memory`. */
-export function createLocalUserMemoryStore(library, sandRoot) {
+/** Shared user-level memory store at `<sandRoot>/user-memory` (or `<sandRoot>/tenants/<userId>/user-memory` in multi-tenant mode). */
+export function createLocalUserMemoryStore(library, sandRoot, { userId, agentId } = {}) {
   if (!sandRoot || typeof library?.MemoryFolderView !== 'function') return undefined;
-  const memoryDir = join(sandRoot, 'user-memory');
+  let resolvedUserId = typeof userId === 'string' && VALID_USER_ID_RE.test(userId) ? userId : null;
+  if (!resolvedUserId && agentId) {
+    resolvedUserId = readAgentOwnerSync(sandRoot, agentId);
+  }
+  const memoryDir = resolvedUserId
+    ? join(sandRoot, 'tenants', resolvedUserId, 'user-memory')
+    : join(sandRoot, 'user-memory');
   const view = new library.MemoryFolderView(
     memoryDir,
     () => readMemoryDirFiles(memoryDir),
@@ -167,6 +174,9 @@ export function createLocalAgentStatePort({
   userMemory,
   remoteBox,
   automationsExt,
+  // The session whose routines these calls write: the Bot's own, or the group room while the Bot
+  // takes a turn in it (a routine asked for in a group belongs to that group, see local-group-turns.mjs).
+  automationSession = () => session,
 }) {
   const selectMemory = (scope) => (scope === 'user' && userMemory ? userMemory : memoryStore);
 
@@ -197,7 +207,8 @@ export function createLocalAgentStatePort({
     },
 
     async createAutomation({ spec, provenance = 'user' }) {
-      const store = session.automations;
+      const target = automationSession();
+      const store = target.automations;
       if (!store || typeof store.upsert !== 'function') {
         return stateWriteFailed('Routine storage is unavailable for this agent.');
       }
@@ -205,12 +216,13 @@ export function createLocalAgentStatePort({
       if (!created) {
         return stateWriteFailed('Could not create routine (check schedule validity or routine limit).');
       }
-      notifyAutomationsChanged(tm, session, automationsExt);
+      notifyAutomationsChanged(tm, target, automationsExt);
       return stateWriteOk(`Created routine "${created.name}" (id: ${created.id}).`);
     },
 
     async updateAutomation({ id, spec, provenance = 'user' }) {
-      const store = session.automations;
+      const target = automationSession();
+      const store = target.automations;
       if (!store || typeof store.update !== 'function') {
         return stateWriteFailed('Routine storage is unavailable for this agent.');
       }
@@ -218,23 +230,25 @@ export function createLocalAgentStatePort({
       if (!updated) {
         return stateWriteFailed(`Routine "${id}" could not be updated or was not found.`);
       }
-      notifyAutomationsChanged(tm, session, automationsExt);
+      notifyAutomationsChanged(tm, target, automationsExt);
       return stateWriteOk(`Updated routine "${updated.name}" (id: ${updated.id}).`);
     },
 
     async setAutomationEnabled({ id, isEnabled }) {
-      const store = session.automations;
+      const target = automationSession();
+      const store = target.automations;
       if (!store || typeof store.setEnabled !== 'function') {
         return stateWriteFailed('Routine storage is unavailable for this agent.');
       }
       const updated = store.setEnabled(id, Boolean(isEnabled));
       if (!updated) return stateWriteFailed(`Routine "${id}" was not found.`);
-      notifyAutomationsChanged(tm, session, automationsExt);
+      notifyAutomationsChanged(tm, target, automationsExt);
       return stateWriteOk(`${isEnabled ? 'Resumed' : 'Paused'} routine "${updated.name}" (id: ${updated.id}).`);
     },
 
     async deleteAutomation({ id }) {
-      const store = session.automations;
+      const target = automationSession();
+      const store = target.automations;
       const removeFn = store?.remove ?? store?.delete;
       if (!store || typeof removeFn !== 'function') {
         return stateWriteFailed('Routine storage is unavailable for this agent.');
@@ -242,7 +256,7 @@ export function createLocalAgentStatePort({
       const existing = store.get?.(id);
       const deleted = removeFn.call(store, id);
       if (!deleted) return stateWriteFailed(`Routine "${id}" was not found.`);
-      notifyAutomationsChanged(tm, session, automationsExt);
+      notifyAutomationsChanged(tm, target, automationsExt);
       return stateWriteOk(`Deleted routine "${existing?.name ?? id}" (id: ${id}).`);
     },
 
@@ -1015,14 +1029,21 @@ export function createLocalTrackedTasksPort({ library, agentDir }) {
   };
 }
 
-/** Local `agentManagement` port backing ListSections, CreateAgent, UpdateAgent, SetPrimaryBot. */
-export function createLocalAgentManagementPort({ tm, dataDir }) {
+/**
+ * Local `agentManagement` port backing ListSections, CreateAgent, UpdateAgent, SetPrimaryBot.
+ *
+ * `canReach(agentId)` says whether a Bot belongs to this Bot's user. `hostLists` is false for a
+ * Bot of any user but the primary one: the sidebar sections and the primary Bot are single files
+ * for the whole Host and stay the primary user's, and a Bot created here would get no owner
+ * record (the gateway writes those), which makes it the primary user's too.
+ */
+export function createLocalAgentManagementPort({ tm, dataDir, canReach = () => true, hostLists = true }) {
   const sectionsPath = dataDir ? join(dataDir, 'sidebar-sections.json') : null;
   const primaryBotPath = dataDir ? join(dataDir, 'primary-bot.json') : null;
 
   return {
     async listSections() {
-      if (!sectionsPath) return [];
+      if (!sectionsPath || !hostLists) return [];
       const stored = readJsonFileSync(sectionsPath, []);
       const list = Array.isArray(stored) ? stored : (Array.isArray(stored?.sections) ? stored.sections : []);
       return list
@@ -1030,6 +1051,9 @@ export function createLocalAgentManagementPort({ tm, dataDir }) {
         .map((s) => ({ id: s.id, name: s.name }));
     },
     async create({ name, description, sectionId }) {
+      if (!hostLists) {
+        throw new Error('Creating a Bot from a conversation is not available for this account. Ask the user to create it in the app.');
+      }
       const cleanName = String(name ?? '').trim() || 'Assistant';
       const cleanDesc = String(description ?? '').trim();
       if (typeof tm.sessionStore?.createSession === 'function') {
@@ -1054,13 +1078,14 @@ export function createLocalAgentManagementPort({ tm, dataDir }) {
       return { id: created.agent.id, name: created.agent.name };
     },
     async update(targetId, patch) {
+      if (!canReach(targetId)) return null;
       const updated = await tm.agentLifecycle?.updateAgent?.(targetId, patch);
       if (!updated) return null;
       return { id: updated.id, name: updated.name };
     },
     async setPrimaryBot(targetId) {
       const agents = tm.roster?.listAgentsSync?.() ?? [];
-      const target = agents.find((a) => a.id === targetId && !a.isGroup);
+      const target = hostLists ? agents.find((a) => a.id === targetId && !a.isGroup && canReach(a.id)) : null;
       if (!target) {
         return { kind: 'refused', reason: 'not_owner' };
       }
@@ -1098,8 +1123,9 @@ function isSpokenTranscriptEntry(entry) {
 }
 
 /** Local group chat ports backing ListGroupBots, ReadGroupChat, PostToGroupChat, RemoveGroupBot. */
-export function createLocalGroupChatPorts({ tm, agentId }) {
-  const listGroups = () => (tm.roster?.listAgentsSync?.() ?? []).filter((a) => a.isGroup);
+export function createLocalGroupChatPorts({ tm, agentId, canReach = () => true }) {
+  // Every lookup below goes through this list, so a group of another user is simply not found.
+  const listGroups = () => (tm.roster?.listAgentsSync?.() ?? []).filter((a) => a.isGroup && canReach(a.id));
   const groupMemberIds = (groupId) => {
     try {
       const dir = tm.sessionStore?.getAgentDir?.(groupId);
@@ -1109,7 +1135,7 @@ export function createLocalGroupChatPorts({ tm, agentId }) {
       return [];
     }
   };
-  const agentNameById = (id) => tm.roster?.listAgentsSync?.()?.find((a) => a.id === id)?.name ?? id;
+  const agentNameById = (id) => tm.roster?.listAgentsSync?.()?.find((a) => a.id === id && canReach(a.id))?.name ?? id;
 
   const messagingGroupBots = {
     async list() {
@@ -1212,8 +1238,11 @@ export function createLocalGroupChatPorts({ tm, agentId }) {
 }
 
 /** Local `transcriptReader` port backing ReadTranscript and SearchTranscripts. */
-export function createLocalTranscriptReaderPort({ tm, session, agentId }) {
-  const listAgents = () => tm.roster?.listAgentsSync?.() ?? [];
+export function createLocalTranscriptReaderPort({ tm, session, agentId, canReach = () => true }) {
+  // The Bots whose transcripts this Bot may read: its user's. A transcript of anyone else's Bot is
+  // answered as one that does not exist, by id as well as by name.
+  const listAgents = () => (tm.roster?.listAgentsSync?.() ?? []).filter((a) => canReach(a.id));
+  const readable = (id) => id === agentId || listAgents().some((a) => a.id === id);
   const resolveAgentId = (target) => {
     if (!target || target.kind === 'self') return agentId;
     if (target.kind === 'session') return target.sessionId;
@@ -1256,7 +1285,7 @@ export function createLocalTranscriptReaderPort({ tm, session, agentId }) {
   const openSpoken = async (_ctx, target) => {
     const targetId = resolveAgentId(target);
     if (!targetId) return { kind: 'refused', message: 'Unknown transcript target.' };
-    if (targetId !== agentId && !listAgents().some((a) => a.id === targetId)) {
+    if (!readable(targetId)) {
       return { kind: 'refused', message: `No transcript found for ${targetId}.` };
     }
     return {
@@ -1326,6 +1355,7 @@ export function createLocalTranscriptReaderPort({ tm, session, agentId }) {
     async searchTranscript(_ctx, target, req) {
       const targetId = resolveAgentId(target);
       if (!targetId) return { kind: 'refused', message: 'Unknown transcript target.' };
+      if (!readable(targetId)) return { kind: 'refused', message: `No transcript found for ${targetId}.` };
       const { hits, searched } = await searchInAgent(targetId, req);
       return searchOutcome(hits, req.limit ?? 10, searched, labelFor(targetId));
     },
@@ -1346,10 +1376,10 @@ export function createLocalTranscriptReaderPort({ tm, session, agentId }) {
 }
 
 /** Local `agentActivity` port backing ReadAgentActivity. */
-export function createLocalAgentActivityPort({ tm, agentId }) {
+export function createLocalAgentActivityPort({ tm, agentId, canReach = () => true }) {
   return {
     async readOwnedAgentActivity({ sinceHours = 24, maxAgents = 10, excerptChars = 600 }) {
-      const others = (tm.roster?.listAgentsSync?.() ?? []).filter((a) => a.id !== agentId && !a.isGroup);
+      const others = (tm.roster?.listAgentsSync?.() ?? []).filter((a) => a.id !== agentId && !a.isGroup && canReach(a.id));
       if (others.length === 0) return { kind: 'unavailable' };
       const cutoff = Date.now() - sinceHours * 3600 * 1000;
       const summaries = [];

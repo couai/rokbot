@@ -7,6 +7,21 @@ RUN python3 release/patch-host.py --archive /inputs/host.tgz --output /generated
 FROM ${RUNTIME_IMAGE}
 ARG HOST_REVISION
 ARG WEB_BUNDLE_SHA256=
+# Optional: install the Docker CLI in the Host image so it can manage tenant Boxes directly
+# when /var/run/docker.sock is mounted. Disabled by default (0).
+# Usage: python3 host/release/build-docker.py --with-docker-cli
+#    or: docker build --build-arg WITH_DOCKER_CLI=1 -f host/release/Dockerfile.host ...
+ARG WITH_DOCKER_CLI=0
+RUN if [ "${WITH_DOCKER_CLI}" = "1" ]; then \
+      apt-get update && \
+      if apt-cache show docker-cli >/dev/null 2>&1; then \
+        apt-get install -y --no-install-recommends docker-cli; \
+      else \
+        apt-get install -y --no-install-recommends docker.io; \
+      fi && \
+      rm -rf /var/lib/apt/lists/* && \
+      docker --version; \
+    fi
 WORKDIR /opt/rokbot
 COPY --from=patch /opt/rokbot /opt/rokbot
 # The web client bundle (build-docker.py --web-source/--web-bundle); empty unless asked for.

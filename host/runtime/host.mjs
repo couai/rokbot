@@ -11,6 +11,9 @@ import { withLibraryCleanup } from './host-library-files.mjs';
 import { installDefaultMachineRouting, observeHostComputers } from './host-computers.mjs';
 import { loadExecutionNode, connectExecutionNode } from '../server/execution-node.mjs';
 import { writePrivate } from '../server/storage.mjs';
+import { loadBoxRegistry } from './box-registry.mjs';
+import { createBotBoxRouter } from './box-router.mjs';
+import { computerSandBoxBindings, createSandBoxForConnection } from './remote-box.mjs';
 import { decorateLocalSharingApi } from './sharing-import.mjs';
 import { decorateLocalMigrationApi } from './migrate-import.mjs';
 import { installLocalPromptPolicy } from './prompt-runtime.mjs';
@@ -39,12 +42,32 @@ await provisionResources(stateDir, originalDir);
 const revision = (await readFile(join(originalDir, 'version'), 'utf8')).trim();
 const executionTransport = await connectExecutionNode(await loadExecutionNode(dataDir), dataDir);
 const executionNode = executionTransport.config;
+const boxRegistry = await loadBoxRegistry(dataDir, {
+  agentsRootDir: join(process.env.SAND_DATA_ROOT, 'agents'),
+  env: process.env,
+});
 if (executionNode?.enabled) {
   process.env.ROKBOT_EXECUTION_URL = executionNode.url;
   process.env.ROKBOT_BOX_HOST = new URL(executionNode.url).hostname;
   process.env.ROKBOT_BOX_TOKEN = executionNode.token;
   if (executionNode.edgeCookie) process.env.ROKBOT_EXECUTION_COOKIE = executionNode.edgeCookie;
   else delete process.env.ROKBOT_EXECUTION_COOKIE;
+} else {
+  const defaultResolved = boxRegistry.resolveConnectionForBot(null);
+  if (defaultResolved.mode === 'box' && defaultResolved.connection) {
+    const conn = defaultResolved.connection;
+    if (conn.executionUrl) {
+      process.env.ROKBOT_EXECUTION_URL = conn.executionUrl;
+      process.env.ROKBOT_BOX_HOST = conn.host;
+      if (conn.token) process.env.ROKBOT_BOX_TOKEN = conn.token;
+      if (conn.edgeCookie) process.env.ROKBOT_EXECUTION_COOKIE = conn.edgeCookie;
+      else delete process.env.ROKBOT_EXECUTION_COOKIE;
+    } else if (conn.host) {
+      process.env.ROKBOT_BOX_HOST = conn.host;
+      if (conn.execPort) process.env.ROKBOT_BOX_EXEC_PORT = String(conn.execPort);
+      if (conn.token) process.env.ROKBOT_BOX_TOKEN = conn.token;
+    }
+  }
 }
 const model = await loadModelConfig();
 const tokenFile = process.env.ROKBOT_INTERNAL_HOST_TOKEN_FILE ?? process.env.GROKBOT_INTERNAL_HOST_TOKEN_FILE;
@@ -52,14 +75,18 @@ const internalToken = tokenFile
   ? (await readFile(tokenFile, 'utf8')).trim() : undefined;
 if (internalToken !== undefined && !/^[A-Za-z0-9_-]{32,256}$/.test(internalToken)) throw new Error('Invalid internal Host token');
 const boxHost = process.env.ROKBOT_BOX_HOST ?? process.env.GROKBOT_BOX_HOST;
-const allowedHosts = boxHost ? [boxHost] : [];
+const allowedHosts = [...new Set([...(boxHost ? [boxHost] : []), ...boxRegistry.allowedHosts()])];
 const notificationUrl = process.env.ROKBOT_NOTIFICATION_URL ?? process.env.GROKBOT_NOTIFICATION_URL;
 if (notificationUrl) allowedHosts.push(new URL(notificationUrl).hostname);
 if (model.policy.mode === 'adaptive' || model.modelRouting?.adaptiveRouting?.enabled) allowedHosts.push('api.typesafe.ai');
 const executionCookie = executionNode?.enabled && executionNode.edgeCookie
   ? { origin: new URL(executionNode.url).origin, cookie: executionNode.edgeCookie }
   : null;
-installHostNetworkBoundary(model.modelBaseUrls ?? model.baseUrl, { additionalHosts: allowedHosts, executionCookie });
+const networkBoundary = installHostNetworkBoundary(model.modelBaseUrls ?? model.baseUrl, {
+  additionalHosts: allowedHosts,
+  executionCookie,
+  executionCookies: boxRegistry.executionCookies(),
+});
 const require = createRequire(import.meta.url);
 const recovered = (process.env.ROKBOT_RECOVERED_CORE ?? process.env.GROKBOT_RECOVERED_CORE) === '1';
 let libraryPath = resolve(stateDir, 'host-library.cjs'), repaired;
@@ -70,12 +97,23 @@ if (recovered) {
 const library = require(libraryPath);
 const core = recovered ? await loadRecoveredHostCore(library, repaired.directory) : { mode: 'bundled' };
 if (recovered) core.reliability = repaired.status;
+const computerOriginal = typeof library.getComputerRecoveryBindings === 'function' ? library.getComputerRecoveryBindings() : {};
+const computerBindings = computerSandBoxBindings(core.computer, library, computerOriginal);
+const boxRouter = createBotBoxRouter({
+  registry: boxRegistry,
+  FeatureUnsupportedError: computerOriginal.SandBoxFeatureUnsupportedError ?? library.SandBoxFeatureUnsupportedError,
+  createSandBoxForConnection: (conn) => {
+    if (conn.host) networkBoundary.addAllowedHost(conn.host);
+    if (conn.executionUrl && conn.edgeCookie) networkBoundary.setExecutionCookie(conn.executionUrl, conn.edgeCookie);
+    return createSandBoxForConnection(conn, computerBindings, computerOriginal, process.env);
+  },
+});
 installLocalOnboarding(library);
 library.activateHostLocale();
 const prompts = await installLocalPromptPolicy(dataDir, library, { revision, modelIdentity: modelIdentityDirective(model) });
 const host = new library.SandHost({
   environment: library.readSandHostEnvironment(process.env),
-  startExtensions: createExtensionStarter(library, model),
+  startExtensions: createExtensionStarter(library, model, { boxRouter }),
 });
 let gateway, computers;
 let stopping = false;
@@ -134,6 +172,21 @@ try {
     if (args?.action === 'rokbot.manual-summary') return summarizeAgent(host, library, args.agentId);
     if (args?.action === 'rokbot.auto-compaction-status') {
       return host.transcript?.rokbotAutoCompaction?.getStatus?.() ?? { enabled: false, agents: {} };
+    }
+    if (args?.action === 'rokbot.box-resolve') {
+      boxRegistry.reloadSync();
+      return boxRegistry.resolveForBot(args.agentId);
+    }
+    if (args?.action === 'rokbot.box-exec') {
+      return boxRouter.execForBot(args.agentId, args.command, {
+        cwd: args.cwd,
+        timeoutMs: args.timeoutMs,
+        requireBox: args.requireBox === true,
+        capability: args.capability,
+      });
+    }
+    if (args?.action === 'rokbot.box-desktop') {
+      return boxRouter.requestDesktopForBot(args.agentId, { capability: args.capability });
     }
     return host.requireHostExtensions().api('mcp').applicationRpc(args);
   };

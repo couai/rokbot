@@ -5,13 +5,23 @@ import { fileKind } from './model-common.mjs';
 export const OMITTED_IMAGE_NOTE =
   '[Earlier image omitted from context to reduce request size; ask or re-read the file if needed.]';
 
-const DEFAULT_KEEP_MIN = 4;
-const DEFAULT_PRUNE_BATCH = 4;
+const DEFAULT_KEEP_MIN = 2;
+const DEFAULT_PRUNE_BATCH = 2;
+const DEFAULT_STALE_TURNS = 3;
+const DEFAULT_TOOL_KEEP_MIN = 1;
+const DEFAULT_TOOL_PRUNE_BATCH = 2;
+const DEFAULT_TOOL_STALE_TURNS = 2;
 const DEFAULT_MAX_DIM = 1024;
-const DEFAULT_JPEG_QUALITY = 80;
-const MIN_COMPRESS_BYTES = 80 * 1024;
-const DEFAULT_MAX_IMAGE_BYTES = 512 * 1024;
+const DEFAULT_JPEG_QUALITY = 72;
+const MIN_COMPRESS_BYTES = 48 * 1024;
+const DEFAULT_MAX_IMAGE_BYTES = 160 * 1024;
 const MAX_CACHE_ENTRIES = 256;
+const IMAGE_MAX_EDGE = 2048;
+const IMAGE_TILE_PIXELS = 512;
+const IMAGE_TOKENS_PER_TILE = 170;
+const IMAGE_BASE_TOKENS = 85;
+const IMAGE_PIXELS_PER_TOKEN = 750;
+const MIN_IMAGE_TOKENS = 1024;
 
 const require = createRequire(import.meta.url);
 const imageCache = new Map();
@@ -25,6 +35,12 @@ function positiveInt(value, fallback, maximum = 1_000_000) {
   if (value === undefined || value === null || value === '') return fallback;
   const parsed = Number(value);
   return Number.isSafeInteger(parsed) && parsed > 0 && parsed <= maximum ? parsed : fallback;
+}
+
+function nonNegativeInt(value, fallback, maximum = 1_000_000) {
+  if (value === undefined || value === null || value === '') return fallback;
+  const parsed = Number(value);
+  return Number.isSafeInteger(parsed) && parsed >= 0 && parsed <= maximum ? parsed : fallback;
 }
 
 function clampQuality(value, fallback = DEFAULT_JPEG_QUALITY) {
@@ -61,6 +77,108 @@ function cacheSet(key, value) {
 
 export function resetImageCache() {
   imageCache.clear();
+}
+
+function toBuffer(bytes) {
+  if (!bytes) return null;
+  if (Buffer.isBuffer(bytes)) return bytes;
+  if (bytes instanceof ArrayBuffer) return Buffer.from(bytes);
+  if (ArrayBuffer.isView(bytes)) return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  return null;
+}
+
+function validDims(width, height) {
+  return Number.isSafeInteger(width) && Number.isSafeInteger(height) && width > 0 && height > 0
+    ? { width, height }
+    : null;
+}
+
+/**
+ * Parse pixel dimensions from PNG, JPEG, GIF, or WebP headers without decoding pixels.
+ */
+export function readImageDimensions(input) {
+  const bytes = toBuffer(input);
+  if (!bytes || bytes.length < 10) return null;
+
+  // PNG: 8-byte signature + IHDR chunk (width at 16, height at 20).
+  if (
+    bytes.length >= 24 &&
+    bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47 &&
+    bytes[4] === 0x0d && bytes[5] === 0x0a && bytes[6] === 0x1a && bytes[7] === 0x0a &&
+    bytes.toString('ascii', 12, 16) === 'IHDR'
+  ) {
+    return validDims(bytes.readUInt32BE(16), bytes.readUInt32BE(20));
+  }
+
+  // GIF: GIF87a / GIF89a logical screen descriptor.
+  const gifSig = bytes.toString('ascii', 0, 6);
+  if (gifSig === 'GIF87a' || gifSig === 'GIF89a') {
+    return validDims(bytes.readUInt16LE(6), bytes.readUInt16LE(8));
+  }
+
+  // WebP: RIFF....WEBP (VP8X, VP8, VP8L).
+  if (bytes.length >= 25 && bytes.toString('ascii', 0, 4) === 'RIFF' && bytes.toString('ascii', 8, 12) === 'WEBP') {
+    const chunk = bytes.toString('ascii', 12, 16);
+    if (chunk === 'VP8X' && bytes.length >= 30) {
+      return validDims(1 + bytes.readUIntLE(24, 3), 1 + bytes.readUIntLE(27, 3));
+    }
+    if (chunk === 'VP8 ' && bytes.length >= 30 && bytes[23] === 0x9d && bytes[24] === 0x01 && bytes[25] === 0x2a) {
+      return validDims(bytes.readUInt16LE(26) & 0x3fff, bytes.readUInt16LE(28) & 0x3fff);
+    }
+    if (chunk === 'VP8L' && bytes[20] === 0x2f) {
+      const bits = bytes.readUInt32LE(21);
+      return validDims((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1);
+    }
+    return null;
+  }
+
+  // JPEG: scan markers for SOF0..SOF3, SOF5..SOF7, SOF9..SOF11, SOF13..SOF15.
+  if (bytes[0] === 0xff && bytes[1] === 0xd8) {
+    let offset = 2;
+    while (offset + 1 < bytes.length) {
+      while (offset < bytes.length && bytes[offset] !== 0xff) offset++;
+      while (offset < bytes.length && bytes[offset] === 0xff) offset++;
+      if (offset >= bytes.length) break;
+      const marker = bytes[offset];
+      offset++;
+      if (marker === 0x00 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) continue;
+      if (marker === 0xd9 || marker === 0xda) break;
+      if (offset + 2 > bytes.length) break;
+      const segmentLen = bytes.readUInt16BE(offset);
+      if (segmentLen < 2 || offset + segmentLen > bytes.length) break;
+      const isSof = (marker >= 0xc0 && marker <= 0xc3) ||
+        (marker >= 0xc5 && marker <= 0xc7) ||
+        (marker >= 0xc9 && marker <= 0xcb) ||
+        (marker >= 0xcd && marker <= 0xcf);
+      if (isSof && segmentLen >= 7) {
+        return validDims(bytes.readUInt16BE(offset + 5), bytes.readUInt16BE(offset + 3));
+      }
+      offset += segmentLen;
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Conservative vision-tile token estimate modeled on Rakazo's pi-image-context policy.
+ */
+export function estimateImageTokens(bytesOrDims) {
+  const dims = bytesOrDims && typeof bytesOrDims === 'object' && 'width' in bytesOrDims && 'height' in bytesOrDims
+    ? validDims(bytesOrDims.width, bytesOrDims.height)
+    : readImageDimensions(bytesOrDims);
+  if (!dims) return MIN_IMAGE_TOKENS;
+  const { width, height } = dims;
+  if (!Number.isSafeInteger(width * height)) return MIN_IMAGE_TOKENS;
+  const scale = Math.min(1, IMAGE_MAX_EDGE / Math.max(width, height));
+  const scaledWidth = Math.ceil(width * scale);
+  const scaledHeight = Math.ceil(height * scale);
+  const tiles = Math.ceil(scaledWidth / IMAGE_TILE_PIXELS) * Math.ceil(scaledHeight / IMAGE_TILE_PIXELS);
+  return Math.max(
+    MIN_IMAGE_TOKENS,
+    IMAGE_BASE_TOKENS + tiles * IMAGE_TOKENS_PER_TILE,
+    Math.ceil((scaledWidth * scaledHeight) / IMAGE_PIXELS_PER_TOKEN),
+  );
 }
 
 function collectImageLocations(messages) {
@@ -130,20 +248,59 @@ function cloneWithOmittedImages(messages, evictedLocations) {
   });
 }
 
+function selectEvictionsForGroup(groupLocations, messages, lastAssistantIndex, assistantPrefix, { minKeep, batchSize, staleTurns }) {
+  if (!groupLocations.length) return [];
+
+  let staleEvictCount = 0;
+  if (staleTurns > 0) {
+    const historicalLocations = groupLocations.filter(location => location.msgIndex < lastAssistantIndex);
+    for (let i = historicalLocations.length - 1; i >= 0; i--) {
+      const startMsg = historicalLocations[i].msgIndex;
+      const endMsg = i + 1 < historicalLocations.length
+        ? historicalLocations[i + 1].msgIndex
+        : messages.length;
+      const assistantGap = endMsg > startMsg + 1
+        ? assistantPrefix[endMsg] - assistantPrefix[startMsg + 1]
+        : 0;
+      if (assistantGap >= staleTurns) {
+        staleEvictCount = i + 1;
+        break;
+      }
+    }
+  }
+
+  const remaining = groupLocations.slice(staleEvictCount);
+  let batchEvictCount = 0;
+  if (remaining.length > minKeep + batchSize) {
+    const rawEvict = Math.floor((remaining.length - minKeep) / batchSize) * batchSize;
+    if (rawEvict > 0) {
+      let protectedCount = 0;
+      for (const location of remaining) {
+        if (location.msgIndex > lastAssistantIndex) protectedCount++;
+      }
+      batchEvictCount = Math.min(rawEvict, remaining.length - protectedCount);
+    }
+  }
+
+  const evictCount = staleEvictCount + batchEvictCount;
+  return evictCount > 0 ? groupLocations.slice(0, evictCount) : [];
+}
+
 /**
- * Evict older images in fixed batches so prompt prefixes stay identical across
- * non-image turns and most new-image turns, preserving KV prompt caching.
+ * Evict older images in fixed batches (or atomically after enough image-free assistant turns)
+ * so prompt prefixes stay identical across turns, preserving KV prompt caching.
+ * Tool screenshots and user-uploaded images use independent retention budgets.
  */
 export function pruneHistoricalImages(messages, options = {}) {
   if (!Array.isArray(messages) || !messages.length) return messages;
   const minKeep = positiveInt(options.minKeep, DEFAULT_KEEP_MIN);
   const batchSize = positiveInt(options.batchSize, DEFAULT_PRUNE_BATCH);
+  const staleTurns = nonNegativeInt(options.staleTurns, DEFAULT_STALE_TURNS);
+  const toolKeepMin = positiveInt(options.toolKeepMin, DEFAULT_TOOL_KEEP_MIN);
+  const toolBatchSize = positiveInt(options.toolBatchSize, DEFAULT_TOOL_PRUNE_BATCH);
+  const toolStaleTurns = nonNegativeInt(options.toolStaleTurns, DEFAULT_TOOL_STALE_TURNS);
   const locations = collectImageLocations(messages);
-  const total = locations.length;
-  if (total <= minKeep + batchSize) return messages;
-
-  const rawEvict = Math.floor((total - minKeep) / batchSize) * batchSize;
-  if (rawEvict <= 0) return messages;
+  if (!locations.length) return messages;
 
   let lastAssistantIndex = -1;
   for (let i = messages.length - 1; i >= 0; i--) {
@@ -152,17 +309,37 @@ export function pruneHistoricalImages(messages, options = {}) {
       break;
     }
   }
-  let protectedCount = 0;
-  for (const location of locations) {
-    if (location.msgIndex > lastAssistantIndex) protectedCount++;
-  }
-  const evictCount = Math.min(rawEvict, total - protectedCount);
-  if (evictCount <= 0) return messages;
 
-  return cloneWithOmittedImages(messages, locations.slice(0, evictCount));
+  const assistantPrefix = new Array(messages.length + 1).fill(0);
+  for (let i = 0; i < messages.length; i++) {
+    assistantPrefix[i + 1] = assistantPrefix[i] + (messages[i]?.role === 'assistant' ? 1 : 0);
+  }
+
+  const userLocations = [];
+  const toolLocations = [];
+  for (const location of locations) {
+    if (location.expIndex === -1) userLocations.push(location);
+    else toolLocations.push(location);
+  }
+
+  const evicted = [
+    ...selectEvictionsForGroup(userLocations, messages, lastAssistantIndex, assistantPrefix, {
+      minKeep,
+      batchSize,
+      staleTurns,
+    }),
+    ...selectEvictionsForGroup(toolLocations, messages, lastAssistantIndex, assistantPrefix, {
+      minKeep: toolKeepMin,
+      batchSize: toolBatchSize,
+      staleTurns: toolStaleTurns,
+    }),
+  ];
+  if (!evicted.length) return messages;
+
+  return cloneWithOmittedImages(messages, evicted);
 }
 
-function extractImagePayload(part) {
+export function extractImagePayload(part) {
   if (!part || typeof part !== 'object') return null;
   const key = part.image !== undefined ? 'image' : part.data !== undefined ? 'data' : part.url !== undefined ? 'url' : null;
   if (!key) return null;
@@ -201,13 +378,13 @@ function applyCompressedPayload(part, payload, compressed) {
   return { ...part, [payload.key]: encoded, mimeType: compressed.mimeType };
 }
 
-async function encodeJpegWithCanvas(bytes, { maxDimension, jpegQuality, maxImageBytes }) {
+async function encodeJpegWithCanvas(bytes, { mimeType, maxDimension, jpegQuality, maxImageBytes }) {
   const canvas = loadCanvas();
   if (!canvas) return null;
   const img = await canvas.loadImage(bytes);
   if (!img?.width || !img?.height) return null;
 
-  const render = async (dim, quality) => {
+  const renderSurface = (dim) => {
     const scale = Math.min(1, dim / Math.max(img.width, img.height));
     const width = Math.max(1, Math.round(img.width * scale));
     const height = Math.max(1, Math.round(img.height * scale));
@@ -216,30 +393,68 @@ async function encodeJpegWithCanvas(bytes, { maxDimension, jpegQuality, maxImage
     ctx.fillStyle = '#ffffff';
     ctx.fillRect(0, 0, width, height);
     ctx.drawImage(img, 0, 0, width, height);
+    return { surface, width, height };
+  };
+
+  const renderJpeg = async (dim, quality) => {
+    const { surface, width, height } = renderSurface(dim);
     const buffer = typeof surface.encode === 'function'
       ? await surface.encode('jpeg', quality)
       : surface.toBuffer('image/jpeg', quality);
     return { buffer: Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer), width, height };
   };
 
-  let out = await render(maxDimension, jpegQuality);
-  if (out.buffer.length > maxImageBytes && maxDimension > 768) {
-    out = await render(768, Math.min(jpegQuality, 72));
+  const steps = [
+    [maxDimension, jpegQuality],
+    [Math.min(maxDimension, 896), Math.min(jpegQuality, 65)],
+    [Math.min(maxDimension, 768), Math.min(jpegQuality, 58)],
+    [Math.min(maxDimension, 640), Math.min(jpegQuality, 50)],
+  ];
+  let smallest = null;
+  let prevDim;
+  let prevQuality;
+  for (const [dim, quality] of steps) {
+    if (dim === prevDim && quality === prevQuality) continue;
+    prevDim = dim;
+    prevQuality = quality;
+    const candidate = await renderJpeg(dim, quality);
+    if (!smallest || candidate.buffer.length < smallest.buffer.length) {
+      smallest = candidate;
+    }
+    if (candidate.buffer.length <= maxImageBytes) break;
   }
+
+  let outBytes = smallest.buffer;
+  let outMime = 'image/jpeg';
+  const wasDownscaled = smallest.width < img.width || smallest.height < img.height;
+  if (mimeType === 'image/png' && wasDownscaled && smallest.buffer.length <= maxImageBytes) {
+    const { surface } = renderSurface(Math.max(smallest.width, smallest.height));
+    const pngRaw = typeof surface.encode === 'function'
+      ? await surface.encode('png')
+      : surface.toBuffer('image/png');
+    const pngBuffer = Buffer.isBuffer(pngRaw) ? pngRaw : Buffer.from(pngRaw);
+    if (pngBuffer.length > 0 && pngBuffer.length < smallest.buffer.length) {
+      outBytes = pngBuffer;
+      outMime = 'image/png';
+    }
+  }
+
   return {
-    bytes: out.buffer,
-    mimeType: 'image/jpeg',
+    bytes: outBytes,
+    mimeType: outMime,
     origWidth: img.width,
     origHeight: img.height,
-    width: out.width,
-    height: out.height,
+    width: smallest.width,
+    height: smallest.height,
   };
 }
 
 async function compressCached(payload, { maxDimension, jpegQuality, maxImageBytes, minCompressBytes, compressImage }) {
-  if (payload.bytes.length <= minCompressBytes) return null;
+  const dims = readImageDimensions(payload.bytes);
+  const needsResize = dims !== null && Math.max(dims.width, dims.height) > maxDimension;
+  if (payload.bytes.length <= minCompressBytes && !needsResize) return null;
   const digest = createHash('sha256').update(payload.bytes).digest('hex');
-  const key = `${digest}:${payload.mimeType}:${maxDimension}:${jpegQuality}`;
+  const key = `${digest}:${payload.mimeType}:${maxDimension}:${jpegQuality}:${maxImageBytes}`;
   const cached = cacheGet(key);
   if (cached !== undefined) return cached;
 
@@ -253,7 +468,15 @@ async function compressCached(payload, { maxDimension, jpegQuality, maxImageByte
     const outBytes = result?.bytes
       ? (Buffer.isBuffer(result.bytes) ? result.bytes : Buffer.from(result.bytes))
       : null;
-    if (!outBytes || outBytes.length === 0 || outBytes.length >= payload.bytes.length) {
+    const wasDownscaled = Boolean(
+      result?.origWidth && result?.width &&
+      (result.width < result.origWidth || result.height < result.origHeight),
+    );
+    const acceptable = Boolean(
+      outBytes && outBytes.length > 0 &&
+      (outBytes.length < payload.bytes.length || (wasDownscaled && outBytes.length <= maxImageBytes)),
+    );
+    if (!acceptable) {
       cacheSet(key, null);
       return null;
     }
@@ -263,21 +486,22 @@ async function compressCached(payload, { maxDimension, jpegQuality, maxImageByte
       bytes: outBytes.length,
     };
     cacheSet(key, entry);
-    const dims = result.origWidth && result.width
+    const dimsText = result.origWidth && result.width
       ? `, ${result.origWidth}x${result.origHeight}->${result.width}x${result.height}`
       : '';
     console.info(
-      `[image-context] compressed ${Math.round(payload.bytes.length / 1024)}KB->${Math.round(outBytes.length / 1024)}KB (${payload.mimeType}->${entry.mimeType}${dims})`
+      `[image-context] compressed ${Math.round(payload.bytes.length / 1024)}KB->${Math.round(outBytes.length / 1024)}KB (${payload.mimeType}->${entry.mimeType}${dimsText})`
     );
     return entry;
-  } catch {
+  } catch (error) {
+    console.warn(`[image-context] compression failed: ${error?.message ?? error}`);
     cacheSet(key, null);
     return null;
   }
 }
 
 /**
- * Bound historical images in context and downscale/re-encode oversized inline images.
+ * Bound historical images in context and downscale/re-encode oversized or high-resolution inline images.
  */
 export async function optimizeMessageImages(messages, options = {}) {
   if (!Array.isArray(messages) || !messages.length) return messages;
@@ -286,21 +510,35 @@ export async function optimizeMessageImages(messages, options = {}) {
 
   const minKeep = positiveInt(options.minKeep ?? envValue('IMAGE_KEEP_MIN'), DEFAULT_KEEP_MIN);
   const batchSize = positiveInt(options.batchSize ?? envValue('IMAGE_PRUNE_BATCH'), DEFAULT_PRUNE_BATCH);
+  const staleTurns = nonNegativeInt(options.staleTurns ?? envValue('IMAGE_STALE_TURNS'), DEFAULT_STALE_TURNS);
+  const toolKeepMin = positiveInt(options.toolKeepMin ?? envValue('IMAGE_TOOL_KEEP_MIN'), DEFAULT_TOOL_KEEP_MIN);
+  const toolBatchSize = positiveInt(options.toolBatchSize ?? envValue('IMAGE_TOOL_PRUNE_BATCH'), DEFAULT_TOOL_PRUNE_BATCH);
+  const toolStaleTurns = nonNegativeInt(options.toolStaleTurns ?? envValue('IMAGE_TOOL_STALE_TURNS'), DEFAULT_TOOL_STALE_TURNS);
   const maxDimension = positiveInt(options.maxDimension ?? envValue('IMAGE_MAX_DIM'), DEFAULT_MAX_DIM, 16384);
   const jpegQuality = clampQuality(options.jpegQuality ?? envValue('IMAGE_JPEG_QUALITY'), DEFAULT_JPEG_QUALITY);
   const minCompressBytes = positiveInt(options.minCompressBytes, MIN_COMPRESS_BYTES, 100_000_000);
-  const maxImageBytes = positiveInt(options.maxImageBytes, DEFAULT_MAX_IMAGE_BYTES, 100_000_000);
+  const maxImageBytes = positiveInt(options.maxImageBytes ?? envValue('IMAGE_MAX_BYTES'), DEFAULT_MAX_IMAGE_BYTES, 100_000_000);
   const compressImage = options.compressImage ?? encodeJpegWithCanvas;
   const signal = options.signal;
+  const startIndex = nonNegativeInt(options.startIndex, 0, messages.length);
 
-  const pruned = pruneHistoricalImages(messages, { minKeep, batchSize });
+  const pruned = options.prune === false
+    ? messages
+    : pruneHistoricalImages(messages, {
+        minKeep,
+        batchSize,
+        staleTurns,
+        toolKeepMin,
+        toolBatchSize,
+        toolStaleTurns,
+      });
   const compressOptions = { maxDimension, jpegQuality, maxImageBytes, minCompressBytes, compressImage };
 
   let anyMessageChanged = false;
   const output = new Array(pruned.length);
   for (let i = 0; i < pruned.length; i++) {
     const message = pruned[i];
-    if (!message || !Array.isArray(message.content) || (message.role !== 'user' && message.role !== 'tool')) {
+    if (i < startIndex || !message || !Array.isArray(message.content) || (message.role !== 'user' && message.role !== 'tool')) {
       output[i] = message;
       continue;
     }
@@ -313,7 +551,7 @@ export async function optimizeMessageImages(messages, options = {}) {
         const part = nextContent[j];
         if (!(part?.type === 'image' || (part?.type === 'file' && fileKind(part) === 'image'))) continue;
         const payload = extractImagePayload(part);
-        if (!payload || payload.bytes.length <= minCompressBytes) continue;
+        if (!payload) continue;
         signal?.throwIfAborted();
         const compressed = await compressCached(payload, compressOptions);
         if (compressed) {
@@ -331,7 +569,7 @@ export async function optimizeMessageImages(messages, options = {}) {
           const item = nextExp[k];
           if (item?.type !== 'image') continue;
           const payload = extractImagePayload(item);
-          if (!payload || payload.bytes.length <= minCompressBytes) continue;
+          if (!payload) continue;
           signal?.throwIfAborted();
           const compressed = await compressCached(payload, compressOptions);
           if (compressed) {

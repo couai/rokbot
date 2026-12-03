@@ -171,11 +171,12 @@ export function createInference(config, library, services, { fetchImpl, sessionF
 }
 
 /** Keep original stateful extensions; substitute account and inference boundaries. */
-export function createExtensionStarter(library, modelConfig) {
+export function createExtensionStarter(library, modelConfig, { boxRouter = null } = {}) {
   // Group chats are local Bots; the shipped gateway would send createGroup to the official server.
   installLocalGroups(library);
   let capabilities, services;
   const apis = new Map();
+  if (boxRouter) apis.set('box-router', boxRouter);
   const replacements = {
     auth: () => localAuth(),
     'agent-identity': context => localIdentity(context),
@@ -251,6 +252,9 @@ export function createExtensionStarter(library, modelConfig) {
         });
       }
       const api = await (replacements[extension.id] ? replacements[extension.id](context) : extension.start(context));
+      if (extension.id === 'forever-box' && boxRouter && !boxRouter.defaultBox && api?.box) {
+        boxRouter.defaultBox = api.box;
+      }
       if (extension.id === 'attachments') return services.decorateAttachments(api);
       if (extension.id === 'secrets') return installOwnWriteSecretStatus(api, { log: message => host.log(message) });
       if (extension.id === 'experiments') {

@@ -116,6 +116,7 @@ Ardından yönetici konsoluna dönün, **Web client** sayfasını açın ve sağ
 | --- | --- |
 | Masaüstü veya telefon istemcisi kullanmak | [İstemcileri Edinin](#i̇stemcileri-edinin) bölümündeki gibi bir istemci oluşturup kurun, yönetici konsolunda **Devices & notifications** altında 6 haneli eşleştirme kodu oluşturun, sonra istemciye Host adresini ve kodu girin |
 | Web istemcisini başka bir cihazda kullanmak | Tarayıcıda `<Host adresi>/web/` adresini açın (Host'un kendisinde `http://127.0.0.1:18081/web/`) ve 6 haneli eşleştirme koduyla oturum açın |
+| Tek Host'u birden fazla kişiyle paylaşmak | Yönetici **Güvenlik ve Hesap → Kullanıcılar ve İzinler** altından hesap açar veya tek kullanımlık davet bağlantısı oluşturur; her üyenin Botları, anıları ve cihazları diğerlerinden izoledir; bkz. [çok kullanıcılı kılavuz](docs/multi-tenant.en.md) |
 | Host'unuza dışarıdan ulaşmak | Yönetici konsolunda **Remote access** altında yerleşik Tailcat ağını açın veya Tailscale ya da HTTPS ters vekil kullanın; bkz. [SSS](docs/faq.en.md) |
 | Güncellemek | `rokbot-src` içinde `git pull --ff-only`, ardından `host/` içinde `python3 deploy.py update` çalıştırın. Önce yeni sürümü derler, sonra verilerinizi yedekleyip geçiş yapar |
 | Yedeklemek | `python3 deploy.py backup`; geri yükleme [işletim kılavuzunda](docs/AI-INSTALL.en.md) anlatılır |
@@ -343,7 +344,7 @@ Ayrıntılar ve ekran görüntüleri için bir grubu açın.
 
 </details>
 
-Tam özellik kılavuzu için [docs/features.en.md](docs/features.en.md), daha fazla ekran için [Ekran Görüntüleri](docs/screenshots.en.md) ve son değişiklikler için [2026-11-27 sürüm notları](docs/releases/2026-11-27.md) (Çince) belgelerine bakın.
+Tam özellik kılavuzu için [docs/features.en.md](docs/features.en.md), daha fazla ekran için [Ekran Görüntüleri](docs/screenshots.en.md) ve son değişiklikler için [2026-12-02 sürüm notları](docs/releases/2026-12-02.md) (Çince) belgelerine bakın.
 
 ## Yeni Yönelimler & Yol Haritası
 
@@ -376,11 +377,14 @@ Tam özellik kılavuzu için [docs/features.en.md](docs/features.en.md), daha fa
 | [docs/cli.md](docs/cli.md) | rokbot CLI: dağıtım, yönetici, kontroller, güncelleme ve geri alma, paketleme (Çince) |
 | [docs/migrate-from-grokbot.md](docs/migrate-from-grokbot.md) | Grok Bot'tan Botları, anıları, becerileri, rutinleri ve sohbetleri taşıma (Çince) |
 | [docs/usage-report.md](docs/usage-report.md) | Kullanım raporu API'si ve ekran yapısı (Çince) |
+| [docs/multi-tenant.en.md](docs/multi-tenant.en.md) | Tek Host'u birden fazla kişiyle paylaşma: roller, yalıtım, 3 kademeli Box modu, geri alma (İngilizce) |
+| [docs/multi-tenant-troubleshooting.en.md](docs/multi-tenant-troubleshooting.en.md) | Çok kullanıcılı sorun giderme: box 503, geri alma dizinleri, üye 403, tanılama (İngilizce) |
 | [docs/deployment.en.md](docs/deployment.en.md) | Dağıtım adımları, betik bayrakları, başlatma ve model kurulumu |
 | [docs/clients.en.md](docs/clients.en.md) | Desteklenen sürümler, platform başına derleme komutları ve Host dağıtımı |
 | [docs/architecture-overview.en.md](docs/architecture-overview.en.md) | Mimariye genel bakış |
 | [docs/faq.en.md](docs/faq.en.md) | SSS ve dağıtım/uyumluluk notları |
-| [docs/releases/2026-11-27.md](docs/releases/2026-11-27.md) | 2026-11-27 sürüm notları (Çince) |
+| [docs/releases/2026-12-03.md](docs/releases/2026-12-03.md) | 2026-12-03 sürüm notları (Çince) |
+| [docs/releases/2026-12-02.md](docs/releases/2026-12-02.md) | 2026-12-02 sürüm notları (Çince) |
 | [docs/AGENT_DEPLOY.en.md](docs/AGENT_DEPLOY.en.md) | Yapay zeka kodlama ajanları için dağıtım kılavuzu |
 | [docs/AI-INSTALL.en.md](docs/AI-INSTALL.en.md) | `host/deploy.py` dağıtımı, işlemler ve yedekleme/geri yükleme |
 | [docs/ARCHITECTURE.en.md](docs/ARCHITECTURE.en.md) | Tam teknik mimari ve dizin düzeni |

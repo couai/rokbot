@@ -18,6 +18,7 @@ import {
 import { extractNotificationPolicy } from '../patchers/desktop/extract-policy.mjs';
 import {
   HELPER_DIGEST,
+  HELPER_PROFILES,
   TEAM_OFFSETS,
   patchNativeHelperTeam,
 } from '../patchers/desktop/native-helper.mjs';
@@ -391,14 +392,20 @@ test('macOS 1.3.0 supported.json & recipes/manifest.json match verified digests 
   await assert.rejects(applyReleaseRecipes(unpacked, badRecipeDir), /Patch destination already exists/);
 });
 
-test('native-helper.mjs enforces 1.3.0 CUGrokBotService digest/offsets and patches Team ID cleanly', async t => {
-  assert.equal(HELPER_DIGEST, '62d2486a2ac6fd75a563ddc6cee9b1593a57ced8b05e83c4ca77d646c43c6fcb');
-  assert.deepEqual(TEAM_OFFSETS, [0x257f68, 0x6c1b18]);
+test('native-helper.mjs pins the recommended 1.6.0 CUGrokBotService digest/offsets and patches Team ID cleanly', async t => {
+  // The recommended release leads the profile list; older releases stay available as fallbacks.
+  assert.equal(HELPER_DIGEST, '5525cdfd539be0481f9f34627f1be3d7312b0c9b78c00f29d23e6fd7dbd12728');
+  assert.deepEqual(TEAM_OFFSETS, [0x285ac0, 0x73b4b0]);
+  assert.deepEqual(HELPER_PROFILES.map(item => [item.version, item.digest, [...item.offsets]]), [
+    ['1.6.0', '5525cdfd539be0481f9f34627f1be3d7312b0c9b78c00f29d23e6fd7dbd12728', [0x285ac0, 0x73b4b0]],
+    ['1.3.0', '62d2486a2ac6fd75a563ddc6cee9b1593a57ced8b05e83c4ca77d646c43c6fcb', [0x257f68, 0x6c1b18]],
+    ['1.2.3', '2fc251e6eed8979a34c3ac3a189cce4c9dac6f02bf89a268906148ff3673da03', [0x256f68, 0x6bdb18]],
+  ]);
 
   const tmp = await mkdtemp(path.join(os.tmpdir(), 'rokbot-native-helper-'));
   t.after(() => rm(tmp, { recursive: true, force: true }));
   const binPath = path.join(tmp, 'CUGrokBotService');
-  const buf = Buffer.alloc(0x6c1b18 + 32, 0);
+  const buf = Buffer.alloc(TEAM_OFFSETS[1] + 32, 0);
   for (const offset of TEAM_OFFSETS) {
     buf.write('DCNK4UB866', offset, 'ascii');
     buf[offset + 15] = 0xea;

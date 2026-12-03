@@ -94,7 +94,7 @@ To reach this Host from other devices on your LAN or over the internet, pass `--
 ### 2. Set the admin password and add a model
 
 1. Open `http://127.0.0.1:18080/admin`, enter the setup key from step 1 and set an admin password (12–128 characters).
-2. Go to **Chat model** and add a model service: pick the API format, then fill in the Base URL and API key.
+2. Go to **Models & clients → Models** and add a model service: pick the API format, then fill in the Base URL and API key.
 3. Fetch the model list, create a model profile, test the connection and make it the default route.
 
 ### 3. Open the web client and start chatting
@@ -114,8 +114,9 @@ Then go back to the admin console, open **Web client** and click **Open in this 
 
 | You want to | Do this |
 | --- | --- |
-| Use a desktop or phone client | Build and install one as described in [Get the Clients](#get-the-clients), create a 6-digit pairing code under **Devices & notifications** in the admin console, then enter the Host address and the code in the client |
+| Use a desktop or phone client | Build and install one as described in [Get the Clients](#get-the-clients), create a 6-digit pairing code under **Computers & devices → Devices & pairing** in the admin console, then enter the Host address and the code in the client |
 | Use the web client on another device | Open `<Host address>/web/` in a browser (`http://127.0.0.1:18081/web/` on the Host itself) and sign in with a 6-digit pairing code |
+| Share one Host with several people | The administrator creates accounts or sends invite links under **System → Users**; each member's Bots, memories and devices are invisible to the others; see the [multi-user guide](docs/multi-tenant.en.md) |
 | Reach your Host from outside | Turn on the built-in Tailcat network under **Remote access** in the admin console, or use Tailscale or an HTTPS reverse proxy; see the [FAQ](docs/faq.en.md) |
 | Update | Run `git pull --ff-only` in `rokbot-src`, then `python3 deploy.py update` in `host/`. It builds the new version first, then backs up your data and switches over |
 | Back up | `python3 deploy.py backup`; restoring is covered in the [operations guide](docs/AI-INSTALL.en.md) |
@@ -191,21 +192,50 @@ Open a group for the details and screenshots.
 <details>
 <summary><img src="docs/images/icons/server.svg" width="18" height="18" alt="" /> <strong>Self-hosting & Data</strong>: your data and API keys stay on your machine; pick any model, six scenario routes with fallbacks</summary>
 
-<img src="site/img/admin-models.webp" width="420" align="right" alt="Admin console Chat model page: providers, profiles and default route" />
+<img src="site/img/admin-models.webp" width="420" align="right" alt="Admin console Models & clients → Models page: providers, profiles and default route" />
 
 - **Your data stays on your machine:** the Host and the execution desktop run in Docker on your server; chats, files, settings and API keys live on local volumes, and telemetry is off on every client.
 - **Choose your own models:** works with OpenAI Chat Completions, OpenAI Responses and Anthropic Messages, so you decide which provider and model to use.
 - **Per-scenario model routing:** input suggestions, context compaction, memory extraction, auto-review, sub-agents and routines can each use their own model and reasoning effort, and any single Bot can have its own model too.
 - **Automatic fallback when the main model fails:** each route takes up to 8 fallback models; on error RokBot switches automatically, and never swaps models in the middle of a reply that has started streaming.
 - **Migrate from Grok Bot:** read the local Grok Bot data in one click, or copy a migration prompt so Grok Bot exports its memories, skills and routines; review, then import, as often as you like without duplicates. See the [migration guide](docs/migrate-from-grokbot.md) (Chinese).
-- **Paged admin console:** the admin console is split into Overview, Models, Usage, Clients, Devices, Bots, Account and System pages with left-hand navigation; each page loads only its own modules and the navigation folds into a menu on narrow screens.
-- **No cloud account needed:** pair with a single-use 6-digit code, and reach the Host remotely through the built-in Tailcat network, Tailscale or an HTTPS reverse proxy.
+- **Grouped & polished admin console:** organized into 5 sidebar groups (`Daily`, `Bot`, `Computers & devices`, `Models & clients`, `System`) across 24 top-level pages with at most 2 tabs per page (Voice, Images & video, Web tools, and Users each get their own page); each page loads only its own modules and collapses into a menu on narrow screens.
+- **No cloud account needed:** pair with a single-use 6-digit code, and reach the Host remotely through the built-in Tailcat network, Tailscale or an HTTPS reverse proxy; when `ROKBOT_TAILCAT_EXTERNAL_DIR` points to a native launchd Tailcat node on the host machine, **Remote access** displays its live status, connection link and QR code read-only.
 
 <br clear="right" />
 
 <table>
   <tr>
     <td align="center"><img src="docs/images/readme/android-migrate.webp" width="200" alt="Android client Migrate from Grok Bot page" /><br /><sub>Migrate from Grok Bot</sub></td>
+    <td align="center"><img src="site/img/admin-network-external.webp" width="380" alt="Admin console Remote access showing an external native Tailcat node" /><br /><sub>Remote access (external Tailcat)</sub></td>
+  </tr>
+</table>
+
+</details>
+
+<details>
+<summary><img src="docs/images/icons/users.svg" width="18" height="18" alt="" /> <strong>Multi-user & 3-tier Box Modes</strong>: share one Host with per-user isolation, invite links and reversible rollback</summary>
+
+<img src="site/img/admin-tenant-users.webp" width="420" align="right" alt="Admin console System → Users list and per-user Box status" />
+
+- **How to enable:** on the first boot after upgrading to the multi-tenant Host, existing Bots, memories and libraries migrate idempotently into the primary administrator (`default`). Open **System → Users** in the admin console to add users, create invite links and switch Box allocation modes live without restarting the Host.
+- **How members join and role boundaries:**
+  - The administrator creates accounts directly (picking `member` / `admin` and a Box preset) or issues a **single-use invite link** (`/invite/<token>`) so a member can set their own username and password; the admin can also issue per-user 6-digit pairing codes.
+  - Members sign in to the web client (`/web/login`), desktop or mobile apps with username/password or a pairing code and can change their own password; **members cannot sign in to the Host admin console** (returns 403 `member-console-closed` with a link to `/web/login`).
+  - Members inherit Host-level model, media and voice settings read-only (`/local/model` and Instabox onboarding reject member calls with 403); any cross-user access to another person's Bots, chats, memories or transcripts returns **404**.
+- **Choosing a Box mode:**
+  - `shared` (resource-saving): one shared container (`rokbot-tenant-box-shared`) backed by a named volume `/data/users` (`0711`), deterministic non-root POSIX UIDs (`20000–59999`) and `0700` per-user directories enforced by the Linux kernel.
+  - `per-user` (default): starts an on-demand container and isolated Docker bridge network per user with `2C4G` (`standard`) / `4C8G` (`high`) quotas, idle auto-stop and a concurrency cap (`maxRunning`); stopping a Box or deleting a user cleans up both the container and its network.
+  - `advanced`: supports a local Docker pool or an external `ROKBOT_BOX_MANAGER_URL` service, enforces `maxContainers` with FIFO queueing (returns **202** `queued` and starts automatically as slots free up) and supports per-user quota or dedicated-host overrides.
+  - If the hardened image Host has neither a mounted Docker socket nor `ROKBOT_BOX_MANAGER_URL`, starting a Box returns an actionable **503** with remediation steps instead of 500.
+- **How to roll back:** run `rokbot tenants status` to check migration state, `rokbot tenants rollback` to merge all user data back into the legacy paths and persist `rolled_back` (name collisions write into `merged-from-<id>/` without overwriting primary admin files), and `rokbot tenants migrate` to re-enable multi-tenant directories later. See [docs/multi-tenant.en.md](docs/multi-tenant.en.md) and [docs/multi-tenant-troubleshooting.en.md](docs/multi-tenant-troubleshooting.en.md).
+
+<br clear="right" />
+
+<table>
+  <tr>
+    <td align="center"><img src="site/img/admin-tenant-box-mode.webp" width="380" alt="Admin console three-tier tenant Box mode selector" /><br /><sub>3-tier Box mode dialog</sub></td>
+    <td align="center"><img src="site/img/admin-tenant-box-quota.webp" width="380" alt="Admin console per-user Box quota and running state dialog" /><br /><sub>Per-user Box quota & state</sub></td>
   </tr>
 </table>
 
@@ -325,12 +355,18 @@ Open a group for the details and screenshots.
 <img src="site/img/desktop-live-vnc.webp" width="420" align="right" alt="Desktop client watching and taking over the Bot's computer live" />
 
 - **The Bot's computer:** a built-in Linux desktop container where you can watch and take over the Bot live over VNC.
-- **Remote execution node:** the built-in desktop can be swapped for a remote Linux machine under Execution environment in the admin console.
-- **Work on your own computer:** a Bot can run commands and drive the GUI on a Mac, and run local commands on Windows.
+- **Remote execution nodes, multi-Box registry & one-click Instabox:** under **Computers & devices → Execution**, register multiple local, remote, or Instabox execution backends, bind `executionBoxId` per Bot, or set `none` (no-box mode, running locally without silent fallback); or enter an Instabox API key (used in memory only, never written to disk or logs) to provision the cloud desktop, install the host-direct box, publish private port 18443 and write the edge cookie in one click.
+- **Work on your own computer:** a Bot can run commands and drive the GUI on a Mac, and run local commands on Windows (the desktop media viewer supports right-click Copy / Save image and a batch-download lightbox).
 - **No open ports:** clients connect out to the Host, so your computer never opens a port; sensitive actions go through auto-review and approval cards first.
 - **Reading is not limited to a folder:** a Bot can read files, list folders and copy files to its own computer from anywhere on yours, except SSH/GPG keys, cloud and GitHub CLI credentials, keychains, browser passwords and cookies, credential files and RokBot's own sign-in data (also when reached through a symlink). Writing, deleting and copying files onto your computer still go through approval or auto-review first.
 
 <br clear="right" />
+
+<table>
+  <tr>
+    <td align="center"><img src="site/img/admin-instabox.webp" width="420" alt="Admin console Execution environment one-click Instabox onboarding form" /><br /><sub>One-click Instabox onboarding</sub></td>
+  </tr>
+</table>
 
 </details>
 
@@ -343,7 +379,7 @@ Open a group for the details and screenshots.
 
 </details>
 
-See [docs/features.en.md](docs/features.en.md) for the full feature guide, [Screenshots](docs/screenshots.en.md) for more screens, and the [2026-11-27 release notes](docs/releases/2026-11-27.md) (Chinese) for recent changes.
+See [docs/features.en.md](docs/features.en.md) for the full feature guide, [Screenshots](docs/screenshots.en.md) for more screens, and the [2026-12-03 release notes](docs/releases/2026-12-03.md) (Chinese) for recent changes.
 
 ## New Directions & Roadmap
 
@@ -376,11 +412,14 @@ See [docs/features.en.md](docs/features.en.md) for the full feature guide, [Scre
 | [docs/cli.md](docs/cli.md) | rokbot CLI: deployment, admin, checks, update and rollback, packing (Chinese) |
 | [docs/migrate-from-grokbot.md](docs/migrate-from-grokbot.md) | Migrating Bots, memories, skills, routines and chats from Grok Bot (Chinese) |
 | [docs/usage-report.md](docs/usage-report.md) | Usage report API and screen structure (Chinese) |
+| [docs/multi-tenant.en.md](docs/multi-tenant.en.md) | Running one Host for several users: roles, isolation, migration and rollback, boxes, limitations |
+| [docs/multi-tenant-troubleshooting.en.md](docs/multi-tenant-troubleshooting.en.md) | Multi-user troubleshooting: box 503, rollback directory roots, member 403, diagnostics |
 | [docs/deployment.en.md](docs/deployment.en.md) | Deployment steps, script flags, initialization and model setup |
 | [docs/clients.en.md](docs/clients.en.md) | Supported versions, per-platform build commands and Host distribution |
 | [docs/architecture-overview.en.md](docs/architecture-overview.en.md) | Architecture overview |
 | [docs/faq.en.md](docs/faq.en.md) | FAQ and distribution/compliance notes |
-| [docs/releases/2026-11-27.md](docs/releases/2026-11-27.md) | 2026-11-27 release notes (Chinese) |
+| [docs/releases/2026-12-03.md](docs/releases/2026-12-03.md) | 2026-12-03 release notes (5-group/24-page admin nav & visual polish, multi-Box per-Bot routing/no-box, image & context latency, client fixes) (Chinese) |
+| [docs/releases/2026-12-02.md](docs/releases/2026-12-02.md) | 2026-12-02 release notes (multi-tenant, 3-tier Box modes, Instabox, external Tailcat, client fixes) (Chinese) |
 | [docs/AGENT_DEPLOY.en.md](docs/AGENT_DEPLOY.en.md) | Deployment runbook for AI coding agents |
 | [docs/AI-INSTALL.en.md](docs/AI-INSTALL.en.md) | `host/deploy.py` deployment, operations and backup/restore |
 | [docs/ARCHITECTURE.en.md](docs/ARCHITECTURE.en.md) | Full technical architecture and directory layout |

@@ -1,6 +1,6 @@
-import { appendFile, mkdir, readFile, stat } from 'node:fs/promises';
+import { appendFile, mkdir, open, readFile, readdir, rename, rm, stat } from 'node:fs/promises';
 import { join } from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 
 export function usageCounts(raw = {}) {
   const count = value => Number.isSafeInteger(value) && value >= 0 ? value : 0;
@@ -161,7 +161,7 @@ function buckets(items, period, today) {
  * and the last 30 local days, each with the same totals, a per-model breakdown and `buckets`
  * (per hour for today, per day otherwise). `period` keeps only that period in `periods`.
  */
-export async function usageSummary(directory, timeZone = 'UTC', now = new Date(), { period: only } = {}) {
+export async function usageSummary(directory, timeZone = 'UTC', now = new Date(), { period: only, rowFilter = null } = {}) {
   const zone = new Intl.DateTimeFormat('en-CA', { timeZone }).resolvedOptions().timeZone;
   const today = new Intl.DateTimeFormat('en-CA', { timeZone: zone, year: 'numeric', month: '2-digit', day: '2-digit' }).format(now);
   const longest = Math.max(...USAGE_PERIODS.map(period => period.days));
@@ -172,6 +172,7 @@ export async function usageSummary(directory, timeZone = 'UTC', now = new Date()
     if (!entry) continue;
     const stamps = localHours(entry, zone);
     entry.rows.forEach((row, index) => {
+      if (rowFilter && !rowFilter(row)) return;
       const stamp = stamps[index], date = stamp.slice(0, 10);
       if (date < first || date > today || seen.has(row.id)) return;
       seen.add(row.id); rows.push({ row, date, stamp });
@@ -189,3 +190,51 @@ export async function usageSummary(directory, timeZone = 'UTC', now = new Date()
 
 /** The original name: today's usage, now with `periods` as well. */
 export const todayUsage = usageSummary;
+
+/** Remove ledger rows belonging to deleted Bots (`agentIds`). Returns number of removed rows. */
+export async function removeUsageForAgents(directory, agentIds) {
+  const doomed = new Set((agentIds ?? []).filter(id => typeof id === 'string' && id));
+  if (!directory || !doomed.size) return 0;
+  const entries = await readdir(directory).catch(error => (error.code === 'ENOENT' ? [] : Promise.reject(error)));
+  let removed = 0;
+  for (const name of entries) {
+    if (!/^\d{4}-\d{2}-\d{2}\.jsonl$/.test(name)) continue;
+    const filePath = join(directory, name);
+    const raw = await readFile(filePath, 'utf8').catch(error => (error.code === 'ENOENT' ? null : Promise.reject(error)));
+    if (raw === null) continue;
+    const lines = raw.split('\n');
+    const kept = [];
+    let fileRemoved = 0;
+    for (const line of lines) {
+      if (!line) continue;
+      let parsed = null;
+      try { parsed = JSON.parse(line); } catch {}
+      if (parsed && typeof parsed.agentId === 'string' && doomed.has(parsed.agentId)) {
+        fileRemoved++;
+        continue;
+      }
+      kept.push(line);
+    }
+    if (!fileRemoved) continue;
+    removed += fileRemoved;
+    files.delete(filePath);
+    if (kept.length === 0) {
+      await rm(filePath, { force: true });
+      continue;
+    }
+    const tmp = `${filePath}.${randomBytes(8).toString('hex')}.tmp`;
+    let handle;
+    try {
+      handle = await open(tmp, 'wx', 0o600);
+      await handle.writeFile(`${kept.join('\n')}\n`);
+      await handle.sync();
+      await handle.close();
+      handle = null;
+      await rename(tmp, filePath);
+    } finally {
+      await handle?.close();
+      await rm(tmp, { force: true });
+    }
+  }
+  return removed;
+}

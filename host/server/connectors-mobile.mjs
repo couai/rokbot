@@ -142,7 +142,7 @@ function buildServerPolicyResponse(row) {
   };
 }
 
-export async function mobileRpc(service, method, args, origin, actor) {
+export async function mobileRpc(service, method, args, origin, actor, { statusOnly = false } = {}) {
   check(mobileConnectorMethods.has(method), 404, "连接器方法不存在");
   const all = service.store.data.connectors.filter((row) => row.enabled);
   const installed = all.filter((row) => row.installed);
@@ -361,7 +361,9 @@ export async function mobileRpc(service, method, args, origin, actor) {
           const row = service.resolve(String(id)),
             hasToken = row.auth.type === "none" || Boolean(row.credential);
           let authUrl;
-          if (row.auth.type === "oauth2" && (!hasToken || args.forceReauth))
+          // Starting an authorization configures the plugin and, once completed, replaces the
+          // credential every user's Bots share. A status check by a member only reports.
+          if (!statusOnly && row.auth.type === "oauth2" && (!hasToken || args.forceReauth))
             authUrl = (await service.authorize(row.id, {}, origin, actor))
               .authorizationUrl;
           return {

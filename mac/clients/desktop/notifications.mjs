@@ -2,8 +2,11 @@ import { rokText } from './i18n.mjs';
 import { readFile, writeFile, rename } from 'node:fs/promises';
 import path from 'node:path';
 import { subscribe as defaultSubscribe } from './streams.mjs';
-import { NotificationDecider } from './notification-policy.mjs';
 import { notificationTransition, DEFAULT_NOTIFICATION_FREQUENCY, NOTIFICATION_FREQUENCIES } from '../shared/notification-frequency.mjs';
+// The patcher replaces this module with the official decider extracted from the verified
+// 1.3.0 app.asar; a release without desktop recipes (1.6.0) ships an empty policy instead.
+// The patch-time filter matches any definition of NotificationDecider, not only this one.
+import { NotificationDecider } from './notification-policy.mjs';
 export { agentFromLink } from './platform.mjs';
 export function notificationAgent(agent) {
   return { id: agent.id, name: agent.name, purpose: agent.purpose, isGroup: agent.isGroup,

@@ -4,12 +4,21 @@ import http2 from 'node:http2';
 import { syncBuiltinESMExports } from 'node:module';
 
 /** Host background services may reach only local endpoints and the configured model. */
-export function installHostNetworkBoundary(modelBaseUrls, { additionalHosts = [], executionCookie = null } = {}) {
+export function installHostNetworkBoundary(modelBaseUrls, { additionalHosts = [], executionCookie = null, executionCookies = [] } = {}) {
   const values = Array.isArray(modelBaseUrls) ? modelBaseUrls : [modelBaseUrls];
   const modelHosts = values.filter(Boolean).map(value => new URL(value).hostname);
   const allowedHosts = new Set(['127.0.0.1', 'localhost', '::1', '[::1]', ...modelHosts, ...additionalHosts]);
-  const cookieOrigin = executionCookie?.origin && executionCookie?.cookie ? new URL(executionCookie.origin).origin : null;
-  const cookieValue = cookieOrigin ? String(executionCookie.cookie) : null;
+  const cookiesByOrigin = new Map();
+  const setExecutionCookie = (origin, cookie) => {
+    if (!origin || !cookie) return;
+    try { cookiesByOrigin.set(new URL(origin).origin, String(cookie)); } catch {}
+  };
+  if (executionCookie?.origin && executionCookie?.cookie) {
+    setExecutionCookie(executionCookie.origin, executionCookie.cookie);
+  }
+  for (const item of executionCookies ?? []) {
+    if (item?.origin && item?.cookie) setExecutionCookie(item.origin, item.cookie);
+  }
   const resolveOrigin = (input, defaultProtocol) => {
     try {
       if (typeof input === 'string' || input instanceof URL) return new URL(input).origin;
@@ -24,6 +33,11 @@ export function installHostNetworkBoundary(modelBaseUrls, { additionalHosts = []
     } catch {}
     return null;
   };
+  const cookieFor = (input, defaultProtocol) => {
+    if (cookiesByOrigin.size === 0) return null;
+    const origin = resolveOrigin(input, defaultProtocol);
+    return origin ? (cookiesByOrigin.get(origin) ?? null) : null;
+  };
   const hasCookieHeader = headers => Object.keys(headers ?? {}).some(key => key.toLowerCase() === 'cookie');
   const assertAllowed = input => {
     const url = typeof input === 'string' || input instanceof URL ? new URL(input)
@@ -37,7 +51,8 @@ export function installHostNetworkBoundary(modelBaseUrls, { additionalHosts = []
   const fetch = globalThis.fetch;
   globalThis.fetch = async (input, options) => {
     assertAllowed(input);
-    if (cookieOrigin && resolveOrigin(input) === cookieOrigin) {
+    const cookieValue = cookieFor(input);
+    if (cookieValue) {
       const headers = new Headers(options?.headers ?? (input instanceof Request ? input.headers : undefined));
       if (!headers.has('cookie')) headers.set('cookie', cookieValue);
       return fetch(input, { ...options, headers });
@@ -48,7 +63,8 @@ export function installHostNetworkBoundary(modelBaseUrls, { additionalHosts = []
     const request = transport.request;
     transport.request = function (input, ...args) {
       assertAllowed(input);
-      if (cookieOrigin && resolveOrigin(input, defaultProtocol) === cookieOrigin) {
+      const cookieValue = cookieFor(input, defaultProtocol);
+      if (cookieValue) {
         if (typeof input === 'string' || input instanceof URL) {
           if (args[0] && typeof args[0] === 'object') {
             if (!hasCookieHeader(args[0].headers)) {
@@ -75,4 +91,11 @@ export function installHostNetworkBoundary(modelBaseUrls, { additionalHosts = []
     return connect.call(this, authority, ...args);
   };
   syncBuiltinESMExports();
+  return {
+    addAllowedHost(hostname) { if (hostname) allowedHosts.add(String(hostname)); },
+    setExecutionCookie,
+    removeExecutionCookie(origin) {
+      try { cookiesByOrigin.delete(new URL(origin).origin); } catch {}
+    },
+  };
 }

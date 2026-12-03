@@ -5,6 +5,11 @@ import { createHash } from 'node:crypto';
 // peer policy, one entry in each architecture. The UID/signature checks stay intact.
 export const HELPER_PROFILES = Object.freeze([
   Object.freeze({
+    version: '1.6.0',
+    digest: '5525cdfd539be0481f9f34627f1be3d7312b0c9b78c00f29d23e6fd7dbd12728',
+    offsets: Object.freeze([0x285ac0, 0x73b4b0]),
+  }),
+  Object.freeze({
     version: '1.3.0',
     digest: '62d2486a2ac6fd75a563ddc6cee9b1593a57ced8b05e83c4ca77d646c43c6fcb',
     offsets: Object.freeze([0x257f68, 0x6c1b18]),

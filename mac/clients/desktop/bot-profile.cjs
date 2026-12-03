@@ -204,9 +204,45 @@
       return fallback;
     }
 
+    function copyCanvasBitmaps(source, cloned) {
+      const collect = node => [
+        ...(node?.tagName?.toLowerCase() === 'canvas' ? [node] : []),
+        ...(node?.querySelectorAll?.('canvas') ?? []),
+      ];
+      const srcList = collect(source);
+      const dstList = collect(cloned);
+      const count = Math.min(srcList.length, dstList.length);
+      for (let i = 0; i < count; i += 1) {
+        const src = srcList[i];
+        const dst = dstList[i];
+        if (!src || !dst || !(src.width > 0) || !(src.height > 0)) continue;
+        try {
+          dst.width = src.width;
+          dst.height = src.height;
+          const ctx = dst.getContext?.('2d');
+          if (ctx?.drawImage) ctx.drawImage(src, 0, 0);
+        } catch {}
+      }
+    }
+
+    function markSignature(mark, botId) {
+      if (!mark) return '';
+      const styleAttr = mark.getAttribute?.('data-rokbot-avatar-style') || '';
+      const shapeAttr = mark.getAttribute?.('data-rokbot-avatar-shape') || '';
+      const inlineStyle = mark.getAttribute?.('style') || '';
+      const img = mark.tagName?.toLowerCase() === 'img' ? mark : mark.querySelector?.('img');
+      const imgSrc = img?.getAttribute?.('src')?.slice(0, 120) || '';
+      const canvas = mark.tagName?.toLowerCase() === 'canvas' ? mark : mark.querySelector?.('canvas');
+      const canvasSize = canvas ? `${canvas.width}x${canvas.height}` : '';
+      return `${botId || ''}|${mark.tagName || ''}|${styleAttr}|${shapeAttr}|${inlineStyle}|${imgSrc}|${canvasSize}|${(mark.outerHTML || mark.textContent || '').slice(0, 120)}`;
+    }
+
     function fillSlot(mark, name, slot = null) {
       const clone = mark.cloneNode ? mark.cloneNode(true) : null;
       if (!clone) return mark;
+      // cloneNode(true) leaves every cloned <canvas> with an empty transparent bitmap; copy the
+      // rendered pixels synchronously so custom-style avatars never appear as a grey empty box.
+      copyCanvasBitmaps(mark, clone);
       const pictures = [...(clone.matches?.(MARK_MEDIA) ? [clone] : []), ...(clone.querySelectorAll?.(MARK_MEDIA) ?? [])];
       const fill = [clone, ...pictures];
       for (const el of fill) {
@@ -445,7 +481,7 @@
       const avatarSlot = root.querySelector('.rokbot-bot-details__avatar');
       if (avatarSlot) {
         const mark = headerMark();
-        const key = mark ? (mark.outerHTML || mark.textContent || '').slice(0, 120) : '';
+        const key = markSignature(mark, state.botId);
         if (avatarSlot.dataset.key !== key) {
           avatarSlot.dataset.key = key;
           if (mark && avatarSlot.replaceChildren) {

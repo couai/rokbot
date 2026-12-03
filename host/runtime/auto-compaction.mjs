@@ -336,11 +336,11 @@ function readObservationFromSession(session) {
 function observedInputTokens(observation) {
   if (!observation) return 0;
   const input = Number.isFinite(observation.inputTokens) && observation.inputTokens >= 0 ? observation.inputTokens : 0;
-  if (input > 0) return input;
   const cacheRead = Number.isFinite(observation.cacheReadTokens) && observation.cacheReadTokens >= 0
     ? observation.cacheReadTokens
     : 0;
-  return cacheRead;
+  if (input <= 0) return cacheRead;
+  return cacheRead > input ? input + cacheRead : input;
 }
 
 /**

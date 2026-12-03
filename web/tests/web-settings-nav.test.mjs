@@ -875,3 +875,54 @@ test('the phone Bot profile sizes the header mark for its well and falls back wh
   const css = readFileSync(path.join(REPO, 'web/client/android.css'), 'utf8');
   assert.match(css, /\.rokbot-bot-profile__avatar-fallback \{/);
 });
+
+test('Bot details copies canvas bitmap pixels when cloning a custom-style header mark (never leaves a blank grey box)', () => {
+  const drawCalls = [];
+  const origClone = StubElement.prototype.cloneNode;
+  const mark = new StubElement('span', null);
+  mark.className = 'sand-agent-avatar';
+  mark.setAttribute('data-rokbot-avatar-style', 'chassis');
+  mark.setAttribute('data-rokbot-avatar-shape', 'star');
+  const inner = new StubElement('span', null);
+  const srcCanvas = new StubElement('canvas', null);
+  srcCanvas.width = 48;
+  srcCanvas.height = 48;
+  srcCanvas.style = { width: '100%', height: '100%' };
+  inner.appendChild(srcCanvas);
+  mark.appendChild(inner);
+
+  // Give cloned canvases a 2d context spy so we verify drawImage(srcCanvas, 0, 0) runs.
+  StubElement.prototype.cloneNode = function cloneWithCanvas(deep = false) {
+    const copy = origClone.call(this, deep);
+    if (this.tagName === 'CANVAS') {
+      copy.width = 300;
+      copy.height = 150;
+      copy.getContext = (type) => type === '2d' ? {
+        drawImage: (src, dx, dy) => { drawCalls.push({ src, dx, dy, dstW: copy.width, dstH: copy.height }); },
+      } : null;
+    }
+    return copy;
+  };
+  try {
+    const { ui, root } = openDetails(mark);
+    const slot = root.querySelector('.rokbot-bot-details__avatar');
+    const clonedCanvas = slot.querySelector('canvas');
+    assert.ok(clonedCanvas, 'cloned mark retains its canvas');
+    assert.equal(drawCalls.length, 1, 'cloned canvas must copy pixels from source canvas via drawImage');
+    assert.equal(drawCalls[0].src, srcCanvas, 'drawImage source must be the header canvas');
+    assert.equal(drawCalls[0].dstW, 48, 'cloned canvas width must match source canvas bitmap width');
+    assert.equal(drawCalls[0].dstH, 48, 'cloned canvas height must match source canvas bitmap height');
+    ui.destroy();
+    delete globalThis.__rokbotProfile;
+  } finally {
+    StubElement.prototype.cloneNode = origClone;
+  }
+});
+
+test('the phone Bot profile copies canvas bitmaps when cloning a custom-style header mark', () => {
+  const layout = readFileSync(path.join(REPO, 'web/client/layout.js'), 'utf8');
+  assert.match(layout, /function copyClonedCanvasBitmaps[\s\S]*?drawImage/);
+  const at = layout.indexOf('const avatarSlot = root.querySelector(\'.rokbot-bot-profile__avatar\');');
+  const block = layout.slice(at, at + 2400);
+  assert.match(block, /copyClonedCanvasBitmaps/, 'phone profile must copy canvas pixels after cloneNode(true)');
+});

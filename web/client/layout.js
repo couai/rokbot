@@ -605,16 +605,39 @@ function renderBotProfile() {
   setText(root.querySelector('[data-profile-label="notify"]'), s.notify);
   setText(root.querySelector('.rokbot-bot-profile__caption'), s.notifyCaption);
 
+  function copyClonedCanvasBitmaps(source, clone) {
+    const list = node => [
+      ...(node?.tagName?.toLowerCase() === 'canvas' ? [node] : []),
+      ...(node?.querySelectorAll?.('canvas') ?? []),
+    ];
+    const srcList = list(source);
+    const dstList = list(clone);
+    for (let i = 0; i < Math.min(srcList.length, dstList.length); i += 1) {
+      const src = srcList[i];
+      const dst = dstList[i];
+      if (!src || !dst || !(src.width > 0) || !(src.height > 0)) continue;
+      try {
+        dst.width = src.width;
+        dst.height = src.height;
+        dst.getContext?.('2d')?.drawImage?.(src, 0, 0);
+      } catch {}
+    }
+  }
+
   const avatarSlot = root.querySelector('.rokbot-bot-profile__avatar');
   if (avatarSlot) {
     // Same mark as the header, re-sized for the profile well: stripping the inline size of the
     // official still <img> left a 0x0 picture in the well (a blank square) on both layouts.
     const headerAvatar = document.querySelector('.sand-chat-header__avatar > *, .sand-chat-header__avatar');
-    const key = headerAvatar ? headerAvatar.outerHTML.slice(0, 120) + title : '';
+    const styleAttr = headerAvatar?.getAttribute?.('data-rokbot-avatar-style') || '';
+    const shapeAttr = headerAvatar?.getAttribute?.('data-rokbot-avatar-shape') || '';
+    const inlineStyle = headerAvatar?.getAttribute?.('style') || '';
+    const key = headerAvatar ? `${styleAttr}|${shapeAttr}|${inlineStyle}|${headerAvatar.outerHTML.slice(0, 120)}|${title}` : '';
     if (avatarSlot.dataset.key !== key) {
       avatarSlot.dataset.key = key;
       const clone = headerAvatar ? headerAvatar.cloneNode(true) : null;
       if (clone) {
+        copyClonedCanvasBitmaps(headerAvatar, clone);
         const fill = [clone, ...(clone.matches?.('img, svg, canvas, video, picture') ? [clone] : []),
           ...(clone.querySelectorAll?.('img, svg, canvas, video, picture') ?? [])];
         for (const el of fill) {

@@ -84,7 +84,9 @@ const ORIGINAL_TRANSPORT_BASE = `    baseUrl: process.env.ROKBOT_EXECUTION_URL
       ? process.env.ROKBOT_EXECUTION_URL + (endpoint.port === 1339 ? '/windows' : '/exec')
       : \`http://\${endpoint.host}:\${endpoint.port}\`,`;
 
-const PATCHED_TRANSPORT_BASE = `    baseUrl: (process.env.ROKBOT_EXECUTION_URL || process.env.GROKBOT_EXECUTION_URL)
+const PATCHED_TRANSPORT_BASE = `    baseUrl: endpoint.executionUrl !== undefined
+      ? (endpoint.executionUrl ? String(endpoint.executionUrl).replace(/\\/+$/, "") + (endpoint.port === 1339 ? "/windows" : endpoint.port >= 14000 && endpoint.port < 15000 ? "/exec-fork/" + (endpoint.port - 14000) : "/exec") : \`http://\${endpoint.host}:\${endpoint.port}\`)
+      : (process.env.ROKBOT_EXECUTION_URL || process.env.GROKBOT_EXECUTION_URL)
       ? (process.env.ROKBOT_EXECUTION_URL || process.env.GROKBOT_EXECUTION_URL).replace(/\\/+$/, "") + (endpoint.port === 1339 ? "/windows" : endpoint.port >= 14000 && endpoint.port < 15000 ? "/exec-fork/" + (endpoint.port - 14000) : "/exec")
       : \`http://\${endpoint.host}:\${endpoint.port}\`,`;
 

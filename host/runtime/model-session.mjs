@@ -5,6 +5,8 @@ import { ModelRequestError } from './model-common.mjs';
 import { isInputTokenLimitError, parseContextLimitDetailsFromError } from './model-errors.mjs';
 import { clampSupportedEffort, summaryThresholdFor } from './model-policy.mjs';
 import { contextEntryKey, persistObservedCeiling, readContextCacheSync, resolveEffectiveContext, resolveEffectiveEfforts } from './model-context-cache.mjs';
+import { ContextCacheTracker, estimateMessagesSize, messageDigest, rebuildPaysOff } from './context-cache-tracker.mjs';
+import { pruneHistoricalToolResults } from './context-pruning.mjs';
 import { optimizeMessageImages } from './image-context.mjs';
 import { chatEndpoint, chatTurn, convertChatMessages, convertChatTools } from './openai-chat.mjs';
 import { responsesEndpoint, responsesTurn } from './openai-responses.mjs';
@@ -24,9 +26,14 @@ export function clearObservedContextCeilings() {
 export const MAX_ROUTE_COOLDOWN_MS = 5 * 60 * 1000;
 const MAX_ROUTE_COOLDOWNS = 256;
 const DEFAULT_ROUTE_COOLDOWNS = new Map();
+const DEFAULT_CONTEXT_CACHE_TRACKER = new ContextCacheTracker();
 
 export function clearRouteCooldowns() {
   DEFAULT_ROUTE_COOLDOWNS.clear();
+}
+
+export function clearContextCacheTracker() {
+  DEFAULT_CONTEXT_CACHE_TRACKER.clear();
 }
 
 /** How long the provider asked callers of this route to wait, or 0 when it did not say. */
@@ -264,7 +271,8 @@ function compactionCapabilities({ contextWindowTokens, summaryThresholdTokens })
 /** Usage arrives normalized to OpenAI Chat fields from every format. */
 function usageValues(raw = {}, contextWindowTokens = 0) {
   const count = value => Number.isFinite(value) && value >= 0 ? value : 0;
-  const inputTokens = count(raw.prompt_tokens), outputTokens = count(raw.completion_tokens);
+  const rawInputTokens = count(raw.prompt_tokens), outputTokens = count(raw.completion_tokens);
+  const cacheReadTokens = count(raw.prompt_cache_hit_tokens ?? raw.prompt_tokens_details?.cached_tokens);
   const cacheCreationBreakdown = count(raw.cache_creation?.ephemeral_5m_input_tokens)
     + count(raw.cache_creation?.ephemeral_1h_input_tokens);
   const cacheWriteTokens = Math.max(
@@ -272,20 +280,24 @@ function usageValues(raw = {}, contextWindowTokens = 0) {
       ?? raw.prompt_tokens_details?.cache_write_tokens ?? raw.input_tokens_details?.cache_write_tokens),
     cacheCreationBreakdown,
   );
+  // Some OpenAI-compatible gateways report uncached-only prompt_tokens alongside a larger
+  // cached token count; normalize back to total prompt tokens so compaction thresholds see the real context size.
+  const inputTokens = cacheReadTokens > rawInputTokens
+    ? rawInputTokens + cacheReadTokens + cacheWriteTokens
+    : rawInputTokens;
+  const totalTokens = Math.max(count(raw.total_tokens ?? inputTokens + outputTokens), inputTokens + outputTokens);
   return {
-    usage: { promptTokens: inputTokens, completionTokens: outputTokens,
-      totalTokens: count(raw.total_tokens ?? inputTokens + outputTokens) },
-    extendedUsage: { inputTokens, outputTokens,
-      cacheReadTokens: count(raw.prompt_cache_hit_tokens ?? raw.prompt_tokens_details?.cached_tokens),
-      cacheWriteTokens, maxTokens: count(contextWindowTokens) },
+    usage: { promptTokens: inputTokens, completionTokens: outputTokens, totalTokens },
+    extendedUsage: { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, maxTokens: count(contextWindowTokens) },
   };
 }
 
 export function createModelSession({ baseUrl, apiKey, model, onRequestId, apiFormat = 'openai', policy,
   fetchImpl = globalThis.fetch, headers = {}, requestOptions = {}, contextWindowTokens = 0,
   summaryThresholdTokens = 0, contextMode, effortsMode, mapError = error => error, onUsage = async () => {}, selectRequest,
-  onFallback = async () => {}, idleTimeoutMs = 300_000, profileId, providerId, effort, efforts, imageContext,
-  observedCeilings = DEFAULT_OBSERVED_CEILINGS, routeCooldowns = DEFAULT_ROUTE_COOLDOWNS, contextCachePath } = {}) {
+  onFallback = async () => {}, idleTimeoutMs = 300_000, profileId, providerId, effort, efforts, imageContext, contextPruning,
+  observedCeilings = DEFAULT_OBSERVED_CEILINGS, routeCooldowns = DEFAULT_ROUTE_COOLDOWNS,
+  contextCacheTracker = DEFAULT_CONTEXT_CACHE_TRACKER, contextCachePath } = {}) {
   if (typeof model !== 'string' || !model.trim() || model !== model.trim() || model.length > 256 || /[\r\n\0]/.test(model)) {
     throw new TypeError('model must be an explicitly selected, nonempty model ID');
   }
@@ -319,12 +331,14 @@ export function createModelSession({ baseUrl, apiKey, model, onRequestId, apiFor
     constructor(initialMessages, trackModel) {
       this.messages = initialMessages ? [...(Array.isArray(initialMessages) ? initialMessages : [initialMessages])] : [];
       this.trackModel = trackModel;
+      this.sentState = null;
     }
     appendMessages(value) { this.messages.push(...(Array.isArray(value) ? value : [value])); return this; }
     getState() { return [...this.messages]; }
     getMessages() { return [...this.messages]; }
-    clearMessages() { this.messages = []; }
+    clearMessages() { this.messages = []; this.sentState = null; }
     stream(ctx, invocationId, tools, options = {}) {
+      const executor = this;
       const slots = Object.fromEntries(['response', 'usage', 'extendedUsage', 'providerMetadata', 'invocationId'].map(key => [key, deferred()]));
       const controller = new AbortController();
       const signal = ctx?.signal;
@@ -413,7 +427,51 @@ export function createModelSession({ baseUrl, apiKey, model, onRequestId, apiFor
           const initialCache = readCacheOnce(contextCachePath);
           let requestContext = resolveCandidateContext(primary, observedCeilings, initialCache, { maxTokens: options.maxTokens });
           if (trackModel) { selectedContext = requestContext; earlyCompaction = undefined; lastContextObservation = undefined; }
-          const requestMessages = await optimizeMessageImages(messages, { ...imageContext, signal: controller.signal });
+          const freshPruned = pruneHistoricalToolResults(messages, contextPruning);
+          const freshMessages = await optimizeMessageImages(freshPruned, { ...imageContext, signal: controller.signal });
+          const sourceHashes = messages.map(messageDigest);
+          const prevSent = executor.sentState;
+          let requestMessages = freshMessages;
+          let nextSentState;
+          const strictPrefix = Boolean(
+            prevSent &&
+            prevSent.sourceHashes.length <= sourceHashes.length &&
+            prevSent.sourceHashes.every((hash, idx) => hash === sourceHashes[idx]),
+          );
+          if (strictPrefix) {
+            const tail = messages.slice(prevSent.sourceHashes.length);
+            const compressedTail = tail.length
+              ? await optimizeMessageImages(tail, { ...imageContext, prune: false, signal: controller.signal })
+              : [];
+            const appended = [...prevSent.messages, ...compressedTail];
+            const keptSize = estimateMessagesSize(appended);
+            const freshSize = estimateMessagesSize(freshMessages);
+            const windowLimit = requestContext.contextWindowTokens > 0 ? requestContext.contextWindowTokens : Infinity;
+            const overTokens = keptSize.tokens > windowLimit && freshSize.tokens <= windowLimit;
+            if (!overTokens && !rebuildPaysOff(keptSize, freshSize, prevSent.rebuiltTokens, prevSent.appends)) {
+              requestMessages = appended;
+              nextSentState = {
+                sourceHashes,
+                messages: appended,
+                rebuiltTokens: prevSent.rebuiltTokens,
+                appends: prevSent.appends + 1,
+              };
+            } else {
+              nextSentState = {
+                sourceHashes,
+                messages: freshMessages,
+                rebuiltTokens: freshSize.tokens,
+                appends: 0,
+              };
+            }
+          } else {
+            nextSentState = {
+              sourceHashes,
+              messages: freshMessages,
+              rebuiltTokens: estimateMessagesSize(freshMessages).tokens,
+              appends: 0,
+            };
+          }
           let turn;
           let activeIterator;
           for (let attempt = 0; attempt < candidates.length; attempt++) {
@@ -533,6 +591,11 @@ export function createModelSession({ baseUrl, apiKey, model, onRequestId, apiFor
           const values = usageValues(turn.usage, requestContext.contextWindowTokens);
           const compaction = compactionCapabilities(requestContext);
           const servedCandidate = reportedCandidate ?? primary;
+          executor.sentState = nextSentState;
+          contextCacheTracker?.record(
+            { scope: candidateKey(servedCandidate), prefixMessages: requestMessages },
+            values.extendedUsage.cacheReadTokens,
+          );
           routeCooldowns.delete(candidateKey(servedCandidate));
           // A turn that started on another route while its primary cooled down stays there, like a
           // turn that fell back.

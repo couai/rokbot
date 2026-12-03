@@ -47,18 +47,42 @@ for (const file of ['compose.yaml', 'compose.execution.yaml']) {
   assert.ok(compose.split('\n  box:\n')[1]?.includes(`platform: ${host.box.platform}`), `wrong desktop platform in ${file}`);
 }
 const versions = { host: host.archive.version, desktop: `${host.box.localTag} (${host.box.platform})` };
-async function checkDesktop(dir) {
-  const original = await json(`${dir}/supported.json`);
+async function checkDesktop(dir, fallbackPin) {
+  // The recommended release keeps its pins in supported.json. A fallback release keeps them in
+  // <version>/supported.json when its recipes live beside them, or in a flat <version>.supported.json
+  // (recipesDir: null or a recipe manifest without supported.json) when they do not.
+  let original, hasRecipes = false;
+  try {
+    original = await json(`${dir}/supported.json`);
+    hasRecipes = true;
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    try {
+      hasRecipes = true;
+      await json(`${dir}/recipes/manifest.json`);
+      original = await json(fallbackPin);
+    } catch (inner) {
+      if (inner.code !== 'ENOENT') throw inner;
+      hasRecipes = false;
+      original = await json(fallbackPin);
+    }
+  }
   assert.match(original.archive.sha256, /^[0-9a-f]{64}$/);
-  const list = (await json(`${dir}/recipes/manifest.json`)).files;
-  const pins = await checkRecipes(`${dir}/recipes`, list, 'recipe');
-  // Windows 1.1.0 keeps the original preload, which the archive digest already pins.
-  const preload = pins.get('dist/electron-preload/preload.cjs');
-  if (preload) assert.equal(preload.input, original.preloadSha256, `${dir}: stale preload source`);
-  const policy = await json(`${dir}/notification-policy.json`);
-  const source = list.find(item => item.source === policy.source);
-  assert.ok(source, `${dir}: missing notification policy source`);
-  assert.equal(pins.get(source.path).input, policy.sourceSha256, `${dir}: stale notification policy source`);
+  const pins = new Map();
+  if (hasRecipes) {
+    const list = (await json(`${dir}/recipes/manifest.json`)).files;
+    for (const [target, value] of await checkRecipes(`${dir}/recipes`, list, 'recipe')) pins.set(target, value);
+    // Windows 1.1.0 keeps the original preload, which the archive digest already pins.
+    const preload = pins.get('dist/electron-preload/preload.cjs');
+    if (preload) assert.equal(preload.input, original.preloadSha256, `${dir}: stale preload source`);
+    const policy = await json(`${dir}/notification-policy.json`);
+    // The policy slices the official main bundle. A release whose recipes rewrite that bundle
+    // exposes the original bytes as a recipe input; one that leaves it untouched (the 1.6.0 pack)
+    // records the original digest in the pin itself.
+    const source = list.find(item => item.source === policy.source);
+    if (source) assert.equal(pins.get(source.path).input, policy.sourceSha256, `${dir}: stale notification policy source`);
+    else assert.match(policy.sourceSha256, /^[0-9a-f]{64}$/, `${dir}: notification policy has no source pin`);
+  }
   return { original, pins };
 }
 const desktopPins = {};
@@ -77,14 +101,14 @@ for (const arch of ['x64', 'arm64']) {
 const windowsFallback = [];
 for (const { directory, supported } of (await windowsReleases()).slice(1)) {
   const dir = relative(root, directory).replaceAll('\\', '/');
-  desktopPins[dir] = await checkDesktop(dir);
+  desktopPins[dir] = await checkDesktop(dir, `windows/patchers/desktop/${supported.version}.supported.json`);
   windowsFallback.push(supported.version);
 }
 versions.windowsFallback = windowsFallback;
 const macFallback = [];
 for (const { directory, supported } of (await macReleases()).slice(1)) {
   const dir = relative(root, directory).replaceAll('\\', '/');
-  desktopPins[dir] = await checkDesktop(dir);
+  desktopPins[dir] = await checkDesktop(dir, `mac/patchers/desktop/${supported.version}.supported.json`);
   macFallback.push(supported.version);
 }
 versions.macFallback = macFallback;

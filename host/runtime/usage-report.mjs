@@ -240,13 +240,18 @@ function emptyFold(range, detail) {
 const fileState = entry => ({ key: entry?.key ?? null, count: entry?.rows.length ?? 0, last: entry?.rows.at(-1) ?? null });
 
 // The rows of a parsed file from `start` on that fall on local dates [from, to], as { row, date, stamp }.
-function itemsOf(entry, start, { zone, from, to }) {
+function itemsOf(entry, start, { zone, from, to, rowFilter }) {
   const items = [];
   if (!entry) return items;
   const stamps = localHours(entry, zone);
   for (let index = start; index < entry.rows.length; index++) {
     const stamp = stamps[index], date = stamp.slice(0, 10);
-    if (date >= from && date <= to) items.push({ row: entry.rows[index], date, stamp });
+    if (date < from || date > to) continue;
+    const { [index]: row } = entry.rows;
+    // `rowFilter` keeps only the rows a member may see, so options, recorded and every total below
+    // count their own Bots only, exactly as the uncached path did.
+    if (rowFilter && !rowFilter(row)) continue;
+    items.push({ row, date, stamp });
   }
   return items;
 }
@@ -337,13 +342,15 @@ function remember(key, fold) {
 
 // The fold of `range` for the query, up to date with the ledger files.
 async function foldRange(directory, query, range, detail) {
-  const { zone, applied, priced, pricesKey } = query, { from, to } = range;
+  const { zone, applied, priced, pricesKey, rowFilter = null } = query, { from, to } = range;
   const paths = [];
   // Every UTC day that can hold a row of a local day in [from, to], whatever the offset.
   for (let day = shiftDate(from, -1); day <= shiftDate(to, 1); day = shiftDate(day, 1)) paths.push(join(directory, day + '.jsonl'));
   const versions = await Promise.all(paths.map(ledgerKey));
-  const key = pricesKey === null ? null : JSON.stringify([directory, zone, from, to, detail, applied, pricesKey]);
-  const context = { zone, from, to, filters: applied, priced, unit: range.unit };
+  // A per-user `rowFilter` is a closure, so it cannot form a cache key: those reports are folded
+  // once per request and never shared, while the unfiltered ones keep the cached folds.
+  const key = pricesKey === null || rowFilter ? null : JSON.stringify([directory, zone, from, to, detail, applied, pricesKey]);
+  const context = { zone, from, to, filters: applied, priced, unit: range.unit, rowFilter };
   const fold = key === null ? undefined : folds.get(key);
   const first = fold ? versions.findIndex((version, index) => version !== fold.files[index].key) : 0;
   if (fold && first < 0) return remember(key, fold);
@@ -379,13 +386,13 @@ function pricesKey(prices) {
  * `names`: { agents, profiles, providers } as Maps or objects of id → name (or { name }).
  * `prices`: see rowCost(); without prices every cost is null.
  */
-async function prepare(directory, { timeZone = 'UTC', now = new Date(), range: id = '7d', from, to, filters, names, prices } = {}) {
+async function prepare(directory, { timeZone = 'UTC', now = new Date(), range: id = '7d', from, to, filters, names, prices, rowFilter = null } = {}) {
   const zone = new Intl.DateTimeFormat('en-CA', { timeZone }).resolvedOptions().timeZone;
   const today = localDate(now, zone);
   const first = id === 'all' ? await firstLedgerDate(directory) : null;
   const range = resolveRange(id, { today, from, to, first });
   const applied = normalizeFilters(filters), labels = labelsFrom(names), priced = prices && Object.keys(prices).length ? prices : null;
-  return { zone, today, range, applied, labels, priced, pricesKey: pricesKey(priced) };
+  return { zone, today, range, applied, labels, priced, rowFilter, pricesKey: pricesKey(priced) };
 }
 
 export async function usageReport(directory, request = {}) {

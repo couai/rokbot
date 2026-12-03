@@ -799,3 +799,49 @@ test('web-login input classifier, HTML copy, and loginAssets cover pairing codes
   assert.equal(assets.has('web-login.js'), true);
   assert.equal(assets.has('web-login-input.js'), true);
 });
+
+test('a VNC ticket stays valid while it is used; a signed-in browser reconnecting with a lost ticket gets a new one',
+  { skip: !dependencies && 'run npm ci --prefix host/server' }, async t => {
+  const { VncTickets } = await import('../server/vnc.mjs');
+  t.mock.timers.enable({ apis: ['Date'] });
+  const live = new VncTickets({ device: () => ({ id: 'd' }) });
+  const used = live.issue('d', 'fork', '5');
+  t.mock.timers.tick(9 * 60_000);
+  assert.ok(live.validate(used, 'fork'), 'used at 9 minutes');
+  t.mock.timers.tick(9 * 60_000);
+  assert.ok(live.validate(used, 'fork'), 'still valid 18 minutes after issue, because it was used');
+  t.mock.timers.tick(10 * 60_000);
+  assert.equal(live.validate(used, 'fork'), null, 'unused for its whole lifetime: gone');
+  t.mock.timers.reset();
+
+  const { createSelfHostServer } = await import('../server/index.mjs');
+  const dir = await mkdtemp(join(tmpdir(), 'rokbot-vnc-reissue-'));
+  const upgrades = [];
+  const shared = http.createServer((request, response) => { response.writeHead(200, { 'content-type': 'text/html' }); response.end('<html></html>'); });
+  shared.on('upgrade', (request, socket) => {
+    upgrades.push(request.url);
+    socket.end('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n');
+  });
+  await new Promise(resolve => shared.listen(0, '127.0.0.1', resolve));
+  const sharedUrl = `http://127.0.0.1:${shared.address().port}`;
+  const host = await createSelfHostServer({ dataDir: dir, hostUrl: sharedUrl, vncUrl: sharedUrl, forkVncUrl: sharedUrl,
+    internalToken: 'a'.repeat(40) });
+  await host.start(0, '127.0.0.1', 0);
+  t.after(async () => { await host.close(); await new Promise(resolve => shared.close(resolve)); await rm(dir, { recursive: true, force: true }); });
+  await host.webClient.install(bundle());
+  const { token } = await host.auth.addWebDevice('Browser');
+  const port = host.webServer.address().port, webOrigin = `http://127.0.0.1:${port}`;
+  const upgrade = (path, cookie) => new Promise(resolve => {
+    const request = http.request({ host: '127.0.0.1', port, path, headers: { connection: 'Upgrade', upgrade: 'websocket', origin: webOrigin,
+      'sec-websocket-version': '13', 'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==', ...(cookie ? { cookie } : {}) } });
+    request.on('upgrade', (response, socket) => { socket.destroy(); resolve(response.statusCode); });
+    request.on('response', response => { response.resume(); resolve(response.statusCode); });
+    request.on('error', () => resolve('error'));
+    request.end();
+  });
+  const stale = '/vnc/fork/websockify?token=5&ticket=' + 'x'.repeat(43);
+  assert.equal(await upgrade(stale), 401, 'without the browser cookie a lost ticket is still refused');
+  assert.equal(upgrades.length, 0);
+  assert.equal(await upgrade(stale, `rokbot_web=${token}`), 101, 'the signed-in browser gets through');
+  assert.deepEqual(upgrades, ['/websockify?token=5'], 'to the window its page was opened on');
+});

@@ -16,51 +16,59 @@ import (
 )
 
 var (
-	gdi32                = syscall.NewLazyDLL("gdi32.dll")
-	shell32              = syscall.NewLazyDLL("shell32.dll")
-	ole32                = syscall.NewLazyDLL("ole32.dll")
-	comctl32             = syscall.NewLazyDLL("comctl32.dll")
-	uxtheme              = syscall.NewLazyDLL("uxtheme.dll")
-	registerClassExW     = user32.NewProc("RegisterClassExW")
-	defWindowProcW       = user32.NewProc("DefWindowProcW")
-	getMessageW          = user32.NewProc("GetMessageW")
-	postMessageW         = user32.NewProc("PostMessageW")
-	sendMessageW         = user32.NewProc("SendMessageW")
-	postQuitMessage      = user32.NewProc("PostQuitMessage")
-	isDialogMessageW     = user32.NewProc("IsDialogMessageW")
-	enableWindow         = user32.NewProc("EnableWindow")
-	getWindowTextLengthW = user32.NewProc("GetWindowTextLengthW")
-	getWindowTextW       = user32.NewProc("GetWindowTextW")
-	getDlgItem           = user32.NewProc("GetDlgItem")
-	getSystemMenu        = user32.NewProc("GetSystemMenu")
-	enableMenuItem       = user32.NewProc("EnableMenuItem")
-	loadCursorW          = user32.NewProc("LoadCursorW")
-	loadIconW            = user32.NewProc("LoadIconW")
-	getSysColor          = user32.NewProc("GetSysColor")
-	getSysColorBrush     = user32.NewProc("GetSysColorBrush")
-	setProcessDPIAware   = user32.NewProc("SetProcessDPIAware")
-	redrawWindow         = user32.NewProc("RedrawWindow")
-	showWindow           = user32.NewProc("ShowWindow")
-	getDC                = user32.NewProc("GetDC")
-	releaseDC            = user32.NewProc("ReleaseDC")
-	getDeviceCaps        = gdi32.NewProc("GetDeviceCaps")
-	createFontW          = gdi32.NewProc("CreateFontW")
-	deleteObject         = gdi32.NewProc("DeleteObject")
-	setBkMode            = gdi32.NewProc("SetBkMode")
-	setTextColor         = gdi32.NewProc("SetTextColor")
-	getModuleHandleW     = kernel32.NewProc("GetModuleHandleW")
-	mulDiv               = kernel32.NewProc("MulDiv")
-	initCommonControlsEx = comctl32.NewProc("InitCommonControlsEx")
-	setWindowTheme       = uxtheme.NewProc("SetWindowTheme")
-	shBrowseForFolderW   = shell32.NewProc("SHBrowseForFolderW")
-	shGetPathFromIDListW = shell32.NewProc("SHGetPathFromIDListW")
-	coInitializeEx       = ole32.NewProc("CoInitializeEx")
-	coUninitialize       = ole32.NewProc("CoUninitialize")
-	coTaskMemFree        = ole32.NewProc("CoTaskMemFree")
-	ellipse              = gdi32.NewProc("Ellipse")
-	roundRect            = gdi32.NewProc("RoundRect")
-	getStockObject       = gdi32.NewProc("GetStockObject")
-	nullBrush            = 5
+	gdi32                 = syscall.NewLazyDLL("gdi32.dll")
+	shell32               = syscall.NewLazyDLL("shell32.dll")
+	ole32                 = syscall.NewLazyDLL("ole32.dll")
+	comctl32              = syscall.NewLazyDLL("comctl32.dll")
+	uxtheme               = syscall.NewLazyDLL("uxtheme.dll")
+	dwmapi                = syscall.NewLazyDLL("dwmapi.dll")
+	registerClassExW      = user32.NewProc("RegisterClassExW")
+	defWindowProcW        = user32.NewProc("DefWindowProcW")
+	getMessageW           = user32.NewProc("GetMessageW")
+	postMessageW          = user32.NewProc("PostMessageW")
+	sendMessageW          = user32.NewProc("SendMessageW")
+	postQuitMessage       = user32.NewProc("PostQuitMessage")
+	isDialogMessageW      = user32.NewProc("IsDialogMessageW")
+	enableWindow          = user32.NewProc("EnableWindow")
+	getWindowTextLengthW  = user32.NewProc("GetWindowTextLengthW")
+	getWindowTextW        = user32.NewProc("GetWindowTextW")
+	getDlgItem            = user32.NewProc("GetDlgItem")
+	getSystemMenu         = user32.NewProc("GetSystemMenu")
+	enableMenuItem        = user32.NewProc("EnableMenuItem")
+	loadCursorW           = user32.NewProc("LoadCursorW")
+	loadIconW             = user32.NewProc("LoadIconW")
+	getSysColor           = user32.NewProc("GetSysColor")
+	getSysColorBrush      = user32.NewProc("GetSysColorBrush")
+	setProcessDPIAware    = user32.NewProc("SetProcessDPIAware")
+	redrawWindow          = user32.NewProc("RedrawWindow")
+	showWindow            = user32.NewProc("ShowWindow")
+	adjustWindowRectEx    = user32.NewProc("AdjustWindowRectEx")
+	trackMouseEventProc   = user32.NewProc("TrackMouseEvent")
+	setWindowLongPtrW     = user32.NewProc("SetWindowLongPtrW")
+	callWindowProcW       = user32.NewProc("CallWindowProcW")
+	getDlgCtrlID          = user32.NewProc("GetDlgCtrlID")
+	getDC                 = user32.NewProc("GetDC")
+	releaseDC             = user32.NewProc("ReleaseDC")
+	getDeviceCaps         = gdi32.NewProc("GetDeviceCaps")
+	createFontW           = gdi32.NewProc("CreateFontW")
+	deleteObject          = gdi32.NewProc("DeleteObject")
+	setBkMode             = gdi32.NewProc("SetBkMode")
+	setBkColor            = gdi32.NewProc("SetBkColor")
+	setTextColor          = gdi32.NewProc("SetTextColor")
+	getModuleHandleW      = kernel32.NewProc("GetModuleHandleW")
+	mulDiv                = kernel32.NewProc("MulDiv")
+	initCommonControlsEx  = comctl32.NewProc("InitCommonControlsEx")
+	setWindowTheme        = uxtheme.NewProc("SetWindowTheme")
+	dwmSetWindowAttribute = dwmapi.NewProc("DwmSetWindowAttribute")
+	shBrowseForFolderW    = shell32.NewProc("SHBrowseForFolderW")
+	shGetPathFromIDListW  = shell32.NewProc("SHGetPathFromIDListW")
+	coInitializeEx        = ole32.NewProc("CoInitializeEx")
+	coUninitialize        = ole32.NewProc("CoUninitialize")
+	coTaskMemFree         = ole32.NewProc("CoTaskMemFree")
+	ellipse               = gdi32.NewProc("Ellipse")
+	roundRect             = gdi32.NewProc("RoundRect")
+	getStockObject        = gdi32.NewProc("GetStockObject")
+	nullBrush             = 5
 )
 
 const (
@@ -72,6 +80,8 @@ const (
 	wmCtlColorBtn    = 0x0135
 	wmCtlColorStatic = 0x0138
 	wmDrawItem       = 0x002B
+	wmMouseMove      = 0x0200
+	wmMouseLeave     = 0x02A3
 	wmApp            = 0x8000
 	wmSetProgress    = wmApp + 1
 	wmInstallDone    = wmApp + 2
@@ -84,6 +94,8 @@ const (
 	mfGrayed         = 0x0001
 	mfEnabled        = 0x0000
 	bnClicked        = 0
+	enSetFocus       = 0x0100
+	enKillFocus      = 0x0200
 	bmGetCheck       = 0x00F0
 	bmSetCheck       = 0x00F1
 	bstChecked       = 1
@@ -92,6 +104,7 @@ const (
 	wsCaption        = 0x00C00000
 	wsSysMenu        = 0x00080000
 	wsMinimizeBox    = 0x00020000
+	wsClipChildren   = 0x02000000
 	wsChild          = 0x40000000
 	wsVisible        = 0x10000000
 	wsTabStop        = 0x00010000
@@ -99,7 +112,11 @@ const (
 	wsExClientEdge   = 0x0200
 	esAutoHScroll    = 0x0080
 	ssLeft           = 0x0000
+	ssRight          = 0x0002
+	ssOwnerDraw      = 0x0000000D
 	ssNoPrefix       = 0x0080
+	ssCenterImage    = 0x0200
+	ssEndEllipsis    = 0x0000C000
 	bsPushButton     = 0x0000
 	bsDefPushButton  = 0x0001
 	bsAutoCheckBox   = 0x0003
@@ -107,6 +124,7 @@ const (
 	colorBtnFace     = 15
 	colorWindowText  = 8
 	transparentMode  = 1
+	opaqueMode       = 2
 	logPixelsY       = 90
 	idcArrow         = 32512
 	idiApplication   = 32512
@@ -115,6 +133,10 @@ const (
 	bifReturnOnlyFs  = 0x0001
 	bifEditBox       = 0x0010
 	bifNewDialog     = 0x0040
+	tmeLeave         = 0x00000002
+	gwlpWndProc      = ^uintptr(3)
+	dwmCaptionColor  = 35
+	dwmTextColor     = 36
 
 	idOk          = 1
 	idCancel      = 2
@@ -125,7 +147,18 @@ const (
 	idProgressBar = 105
 	idLaunchChk   = 106
 	idPhaseLbl    = 107
+	idLocationLbl = 108
+	idPctLbl      = 109
+	idHeadingLbl  = 110
+	idSubLbl      = 111
 )
+
+type trackMouseEventInfo struct {
+	cbSize      uint32
+	dwFlags     uint32
+	hwndTrack   uintptr
+	dwHoverTime uint32
+}
 
 type wndClassExW struct {
 	cbSize        uint32
@@ -303,29 +336,59 @@ const (
 )
 
 type wizardState struct {
-	self       string
-	version    string
-	shell      shellIntegration
-	hwnd       uintptr
-	dpi        int32
-	fontBody   uintptr
-	fontStrong uintptr
-	fontSmall  uintptr
-	fontButton uintptr
-	scale      func(int32) int32
-	banner     *canvas
-	badge      *canvas
+	self        string
+	version     string
+	shell       shellIntegration
+	hwnd        uintptr
+	dpi         int32
+	fontBody    uintptr
+	fontStrong  uintptr
+	fontSmall   uintptr
+	fontLabel   uintptr
+	fontButton  uintptr
+	scale       func(int32) int32
+	banner      *canvas
+	badge       *canvas
+	brushPaper  uintptr
+	brushWash   uintptr
+	brushFooter uintptr
+	existingUpg bool
+	baseHeading string
+	baseSub     string
 
-	mu          sync.Mutex
-	phase       int
-	installing  bool
-	progressPct int
-	statusText  string
-	installErr  error
-	cancelled   bool
-	finalDir    string
-	sideBySide  bool
-	launched    bool
+	mu             sync.Mutex
+	phase          int
+	installing     bool
+	progressPct    int
+	statusText     string
+	doneSummary    string
+	installErr     error
+	cancelled      bool
+	finalDir       string
+	sideBySide     bool
+	launched       bool
+	desktopChecked bool
+	launchChecked  bool
+	editFocused    bool
+	hoverID        uint32
+}
+
+func applyLightTitleBar(hwnd uintptr) {
+	if hwnd == 0 || dwmSetWindowAttribute.Find() != nil {
+		return
+	}
+	caption := brandPaper
+	ink := brandInk
+	dwmSetWindowAttribute.Call(hwnd, dwmCaptionColor, uintptr(unsafe.Pointer(&caption)), unsafe.Sizeof(caption))
+	dwmSetWindowAttribute.Call(hwnd, dwmTextColor, uintptr(unsafe.Pointer(&ink)), unsafe.Sizeof(ink))
+}
+
+func adjustClientSize(clientW, clientH int32, style, exStyle uintptr) (int32, int32) {
+	rc := rect{0, 0, clientW, clientH}
+	if ok, _, _ := adjustWindowRectEx.Call(uintptr(unsafe.Pointer(&rc)), style, 0, exStyle); ok != 0 {
+		return rc.right - rc.left, rc.bottom - rc.top
+	}
+	return clientW, clientH
 }
 
 func (w *wizardState) postProgress(pct int, status string) {
@@ -352,16 +415,22 @@ func (w *wizardState) applyProgress() {
 	w.mu.Lock()
 	pct := w.progressPct
 	status := w.statusText
+	phase := w.phase
 	w.mu.Unlock()
 	if lbl, _, _ := getDlgItem.Call(w.hwnd, idStatusLbl); lbl != 0 {
 		if status != "" {
 			setControlText(lbl, status)
 		}
 	}
+	if pctLbl, _, _ := getDlgItem.Call(w.hwnd, idPctLbl); pctLbl != 0 {
+		pctText := ""
+		if phase != phaseOptions || pct > 0 {
+			pctText = fmt.Sprintf("%d%%", pct)
+		}
+		setControlText(pctLbl, pctText)
+	}
 	if bar, _, _ := getDlgItem.Call(w.hwnd, idProgressBar); bar != 0 {
-		setControlText(bar, fmt.Sprint(pct))
-		// InvalidateTextRect-style refresh: tell the owner-drawn bar to repaint.
-		redrawWindow.Call(bar, 0, 0, 0, 0x0001|0x0100|0x0400)
+		redrawWindow.Call(bar, 0, 0, 0, rdwInvalidate|rdwUpdNow)
 	}
 }
 
@@ -390,33 +459,56 @@ func (w *wizardState) applyPhase() {
 		}
 		setControlText(cancel, label)
 	}
+	if headLbl, _, _ := getDlgItem.Call(w.hwnd, idHeadingLbl); headLbl != 0 {
+		if phase == phaseDone {
+			setControlText(headLbl, text("安装完成", "Ready to go"))
+		} else {
+			setControlText(headLbl, w.baseHeading)
+		}
+	}
+	if subLbl, _, _ := getDlgItem.Call(w.hwnd, idSubLbl); subLbl != 0 {
+		if phase == phaseDone {
+			setControlText(subLbl, text("RokBot 已准备就绪，随时可以开始使用", "RokBot is installed and ready on this PC"))
+		} else {
+			setControlText(subLbl, w.baseSub)
+		}
+	}
+
+	locLbl, _, _ := getDlgItem.Call(w.hwnd, idLocationLbl)
 	edit, _, _ := getDlgItem.Call(w.hwnd, idPathEdit)
 	browse, _, _ := getDlgItem.Call(w.hwnd, idBrowseBtn)
 	desk, _, _ := getDlgItem.Call(w.hwnd, idDesktopChk)
 	launch, _, _ := getDlgItem.Call(w.hwnd, idLaunchChk)
-	if phase != phaseOptions {
-		if edit != 0 {
-			enableWindow.Call(edit, 0)
-		}
-		if browse != 0 {
-			enableWindow.Call(browse, 0)
-		}
-		if desk != 0 {
-			enableWindow.Call(desk, 0)
+
+	showOpts := uintptr(swShow)
+	showLaunch := uintptr(swHide)
+	if phase == phaseDone {
+		showOpts = swHide
+		showLaunch = swShow
+	}
+	for _, ctrl := range []uintptr{locLbl, edit, browse, desk} {
+		if ctrl != 0 {
+			showWindow.Call(ctrl, showOpts)
 		}
 	}
 	if launch != 0 {
-		show := uintptr(0)
-		if phase == phaseDone {
-			show = 1
+		showWindow.Call(launch, showLaunch)
+	}
+	enableOpts := uintptr(0)
+	if phase == phaseOptions {
+		enableOpts = 1
+	}
+	for _, ctrl := range []uintptr{edit, browse, desk} {
+		if ctrl != 0 {
+			enableWindow.Call(ctrl, enableOpts)
 		}
-		showWindow.Call(launch, show)
 	}
 	if label, _, _ := getDlgItem.Call(w.hwnd, idPhaseLbl); label != 0 {
 		setControlText(label, phaseCaption(phase))
 		redrawWindow.Call(label, 0, 0, 0, 0x0001|0x0100|0x0400)
 	}
-	// The banner's step indicator follows the phase.
+	w.applyProgress()
+	// Repaint the wizard surfaces (stepper, input box / finish card).
 	redrawWindow.Call(w.hwnd, 0, 0, 0, 0x0001|0x0100|0x0400)
 }
 
@@ -438,19 +530,14 @@ func (w *wizardState) startInstall() {
 		tell(text("安装路径无效：\n", "Invalid installation directory:\n")+err.Error(), mbIconError)
 		return
 	}
-	chk, _, _ := getDlgItem.Call(w.hwnd, idDesktopChk)
-	desktop := true
-	if chk != 0 {
-		checked, _, _ := sendMessageW.Call(chk, bmGetCheck, 0, 0)
-		desktop = checked == bstChecked
-	}
-
 	w.mu.Lock()
+	desktop := w.desktopChecked
 	w.installing = true
 	w.installErr = nil
 	w.cancelled = false
 	w.finalDir = chosenDir
 	w.sideBySide = false
+	w.doneSummary = ""
 	w.mu.Unlock()
 
 	w.setPhase(phaseInstalling)
@@ -518,24 +605,22 @@ func (w *wizardState) handleInstallDone() {
 		w.postProgress(0, text("已取消，可修改目录后重新安装", "Cancelled. Adjust the folder or click Cancel."))
 		return
 	}
-	// The finish page replaces the folder row: a branded confirmation with an
-	// optional launch. Side-by-side installs explain which copy was written.
+	// The finish page replaces the folder row with a branded completion card
+	// and an explicit launch opt-in.
 	summary := fmt.Sprintf(text("已安装到 %s", "Installed to %s"), finalDir)
 	if sideBySide {
 		summary = fmt.Sprintf(text("已并行安装到 %s（沿用原有配对与设置）", "Installed side by side at %s (reuses your pairing and settings)"), finalDir)
 	}
-	w.postProgress(100, summary)
+	w.mu.Lock()
+	w.doneSummary = summary
+	w.mu.Unlock()
+	w.postProgress(100, text("所有文件已就绪", "All files installed"))
 	w.setPhase(phaseDone)
 }
 
 func (w *wizardState) finishAndClose() {
-	chk, _, _ := getDlgItem.Call(w.hwnd, idLaunchChk)
-	want := false
-	if chk != 0 {
-		checked, _, _ := sendMessageW.Call(chk, bmGetCheck, 0, 0)
-		want = checked == bstChecked
-	}
 	w.mu.Lock()
+	want := w.launchChecked
 	finalDir := w.finalDir
 	w.mu.Unlock()
 	destroyWindow.Call(w.hwnd)
@@ -554,78 +639,170 @@ func runInstallWizard(self, initialDir, version string, shell shellIntegration, 
 	defer runtime.UnlockOSThread()
 
 	dpi := initGUI()
-	scale := func(px int32) int32 { return px * dpi / 96 }
+	scale := func(px int32) int32 { return scaleDPI(px, dpi) }
 
 	hInstance, _, _ := getModuleHandleW.Call(0)
 	fontBody := createGUIFont(dpi, 9, 400)
 	fontStrong := createGUIFont(dpi, 14, 600)
 	fontSmall := createGUIFont(dpi, 8, 400)
+	fontLabel := createGUIFont(dpi, 9, 600)
 	fontButton := createGUIFont(dpi, 9, 600)
+	brushPaper, _, _ := createSolidBrush.Call(uintptr(brandPaper))
+	brushWash, _, _ := createSolidBrush.Call(uintptr(brandWash))
 	defer func() {
-		for _, font := range []uintptr{fontBody, fontStrong, fontSmall, fontButton} {
-			if font != 0 {
-				deleteObject.Call(font)
+		for _, obj := range []uintptr{fontBody, fontStrong, fontSmall, fontLabel, fontButton, brushPaper, brushWash} {
+			if obj != 0 {
+				deleteObject.Call(obj)
 			}
 		}
 	}()
 
+	existingUpgrade := false
+	if old, _, inspectErr := inspectDirectory(initialDir, true); inspectErr == nil && old != nil {
+		existingUpgrade = true
+	}
+	baseHeading := text("欢迎安装 RokBot", "Welcome to RokBot")
+	baseSub := fmt.Sprintf(text("版本 %s · 连接你自己的 Host", "Version %s · connects to your own Host"), version)
+	if existingUpgrade {
+		baseHeading = text("升级 RokBot", "Update RokBot")
+		baseSub = text("检测到已有安装，将覆盖升级并保留配对与设置", "Existing installation found — upgrades in place and keeps your pairing")
+	}
+
 	w := &wizardState{
-		self:       self,
-		version:    version,
-		shell:      shell,
-		dpi:        dpi,
-		fontBody:   fontBody,
-		fontStrong: fontStrong,
-		fontSmall:  fontSmall,
-		fontButton: fontButton,
-		scale:      scale,
+		self:           self,
+		version:        version,
+		shell:          shell,
+		dpi:            dpi,
+		fontBody:       fontBody,
+		fontStrong:     fontStrong,
+		fontSmall:      fontSmall,
+		fontLabel:      fontLabel,
+		fontButton:     fontButton,
+		scale:          scale,
+		brushPaper:     brushPaper,
+		brushWash:      brushWash,
+		existingUpg:    existingUpgrade,
+		baseHeading:    baseHeading,
+		baseSub:        baseSub,
+		desktopChecked: !existingUpgrade,
+		launchChecked:  true,
+	}
+	w.brushFooter, _, _ = createSolidBrush.Call(uintptr(w.footerColor()))
+	defer func() {
+		if w.brushFooter != 0 {
+			deleteObject.Call(w.brushFooter)
+		}
+	}()
+
+	origProcs := make(map[uintptr]uintptr)
+	hoverSubProc := syscall.NewCallback(func(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
+		orig := origProcs[hwnd]
+		switch msg {
+		case wmMouseMove:
+			idRet, _, _ := getDlgCtrlID.Call(hwnd)
+			ctlID := uint32(idRet)
+			w.mu.Lock()
+			changed := w.hoverID != ctlID
+			if changed {
+				w.hoverID = ctlID
+			}
+			w.mu.Unlock()
+			tme := trackMouseEventInfo{
+				cbSize:    uint32(unsafe.Sizeof(trackMouseEventInfo{})),
+				dwFlags:   tmeLeave,
+				hwndTrack: hwnd,
+			}
+			trackMouseEventProc.Call(uintptr(unsafe.Pointer(&tme)))
+			if changed {
+				redrawWindow.Call(hwnd, 0, 0, 0, rdwInvalidate|rdwUpdNow)
+			}
+		case wmMouseLeave:
+			idRet, _, _ := getDlgCtrlID.Call(hwnd)
+			ctlID := uint32(idRet)
+			w.mu.Lock()
+			changed := w.hoverID == ctlID
+			if changed {
+				w.hoverID = 0
+			}
+			w.mu.Unlock()
+			if changed {
+				redrawWindow.Call(hwnd, 0, 0, 0, rdwInvalidate|rdwUpdNow)
+			}
+		}
+		if orig != 0 {
+			res, _, _ := callWindowProcW.Call(orig, hwnd, uintptr(msg), wParam, lParam)
+			return res
+		}
+		res, _, _ := defWindowProcW.Call(hwnd, uintptr(msg), wParam, lParam)
+		return res
+	})
+	attachHover := func(ctrl uintptr) {
+		if ctrl == 0 {
+			return
+		}
+		prev, _, _ := setWindowLongPtrW.Call(ctrl, gwlpWndProc, hoverSubProc)
+		if prev != 0 {
+			origProcs[ctrl] = prev
+		}
 	}
 
 	var wndProc uintptr
 	wndProc = syscall.NewCallback(func(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		switch msg {
 		case wmEraseBkgnd:
-			// A painted window: blank the background with the content colour so
-			// resizing never flashes the system grey.
-			hdc := wParam
-			brush, _, _ := createSolidBrush.Call(uintptr(brandPaper))
-			if brush != 0 {
-				hwndRect := rect{}
-				getClientRect.Call(hwnd, uintptr(unsafe.Pointer(&hwndRect)))
-				fillRect.Call(hdc, uintptr(unsafe.Pointer(&hwndRect)), brush)
-				deleteObject.Call(brush)
-			}
 			return 1
 		case wmPaint:
 			w.paint(hwnd)
 			return 0
 		case wmCtlColorBtn:
-			// Buttons are owner-drawn; give the static caption row the paper colour.
-			brush, _, _ := createSolidBrush.Call(uintptr(brandPaper))
-			return brush
+			if w.brushPaper != 0 {
+				return w.brushPaper
+			}
 		case wmCtlColorStatic:
 			setBkMode.Call(wParam, transparentMode)
-			setTextColor.Call(wParam, uintptr(brandInk))
-			brush, _, _ := createSolidBrush.Call(uintptr(brandPaper))
-			return brush
+			idRet, _, _ := getDlgCtrlID.Call(lParam)
+			color := brandInk
+			if idRet == idSubLbl || idRet == idStatusLbl {
+				color = brandInkSoft
+			}
+			setTextColor.Call(wParam, uintptr(color))
+			if w.brushPaper != 0 {
+				return w.brushPaper
+			}
 		case wmCtlColorEdit:
-			setBkMode.Call(wParam, transparentMode)
-			setTextColor.Call(wParam, uintptr(brandInk))
-			brush, _, _ := createSolidBrush.Call(uintptr(brandPaper))
-			return brush
+			w.mu.Lock()
+			phase := w.phase
+			w.mu.Unlock()
+			bgColor := brandPaper
+			brush := w.brushPaper
+			txtColor := brandInk
+			if phase != phaseOptions {
+				bgColor = brandWash
+				brush = w.brushWash
+				txtColor = brandInkSoft
+			}
+			setBkMode.Call(wParam, opaqueMode)
+			setBkColor.Call(wParam, uintptr(bgColor))
+			setTextColor.Call(wParam, uintptr(txtColor))
+			if brush != 0 {
+				return brush
+			}
 		case wmDrawItem:
 			if lParam != 0 {
 				// lParam points at a DRAWITEMSTRUCT owned by the control for the
 				// duration of WM_DRAWITEM. go vet flags the uintptr->pointer
 				// conversion, which is the documented Win32 contract here.
 				dis := (*drawItemStruct)(unsafe.Pointer(lParam))
-				if id := int(dis.CtlID); id == idOk || id == idCancel || id == idBrowseBtn {
+				switch dis.CtlID {
+				case idOk, idCancel, idBrowseBtn:
 					w.drawButton(dis)
-					return 0
-				}
-				if dis.CtlID == idProgressBar {
+					return 1
+				case idDesktopChk, idLaunchChk:
+					w.drawCheckbox(dis)
+					return 1
+				case idProgressBar:
 					w.drawProgress(dis)
-					return 0
+					return 1
 				}
 			}
 			return 0
@@ -641,12 +818,42 @@ func runInstallWizard(self, initialDir, version string, shell shellIntegration, 
 		case wmCommand:
 			id := wParam & 0xffff
 			code := (wParam >> 16) & 0xffff
+			if id == idPathEdit && (code == enSetFocus || code == enKillFocus) {
+				w.mu.Lock()
+				w.editFocused = (code == enSetFocus)
+				w.mu.Unlock()
+				var client rect
+				getClientRect.Call(hwnd, uintptr(unsafe.Pointer(&client)))
+				inR := w.inputRect(client.right)
+				inR.left -= scale(2)
+				inR.top -= scale(2)
+				inR.right += scale(2)
+				inR.bottom += scale(2)
+				redrawWindow.Call(hwnd, uintptr(unsafe.Pointer(&inR)), 0, rdwInvalidate|rdwUpdNow)
+				return 0
+			}
 			if code == bnClicked {
 				switch id {
 				case idBrowseBtn:
 					edit, _, _ := getDlgItem.Call(hwnd, idPathEdit)
 					if picked := browseForInstallFolder(hwnd, getControlText(edit)); picked != "" {
 						setControlText(edit, picked)
+					}
+					return 0
+				case idDesktopChk:
+					w.mu.Lock()
+					w.desktopChecked = !w.desktopChecked
+					w.mu.Unlock()
+					if chk, _, _ := getDlgItem.Call(hwnd, idDesktopChk); chk != 0 {
+						redrawWindow.Call(chk, 0, 0, 0, rdwInvalidate|rdwUpdNow)
+					}
+					return 0
+				case idLaunchChk:
+					w.mu.Lock()
+					w.launchChecked = !w.launchChecked
+					w.mu.Unlock()
+					if chk, _, _ := getDlgItem.Call(hwnd, idLaunchChk); chk != 0 {
+						redrawWindow.Call(chk, 0, 0, 0, rdwInvalidate|rdwUpdNow)
 					}
 					return 0
 				case idOk:
@@ -703,9 +910,9 @@ func runInstallWizard(self, initialDir, version string, shell shellIntegration, 
 	}
 	registerClassExW.Call(uintptr(unsafe.Pointer(&wc)))
 
-	// Sidebar + content column, with a hairline between them.
-	bannerW := scale(brandBannerWidth)
-	winW, winH := scale(612), scale(brandBannerHeight)
+	style := uintptr(wsOverlapped | wsCaption | wsSysMenu | wsMinimizeBox | wsClipChildren | wsVisible)
+	desiredClientW, desiredClientH := scale(640), scale(brandBannerHeight)
+	winW, winH := adjustClientSize(desiredClientW, desiredClientH, style, 0)
 	screenW, _, _ := systemMetrics.Call(0)
 	screenH, _, _ := systemMetrics.Call(1)
 	x := (int32(screenW) - winW) / 2
@@ -713,7 +920,6 @@ func runInstallWizard(self, initialDir, version string, shell shellIntegration, 
 
 	title := text("安装 RokBot", "Install RokBot")
 	titlePtr, _ := syscall.UTF16PtrFromString(title)
-	style := uintptr(wsOverlapped | wsCaption | wsSysMenu | wsMinimizeBox | wsVisible)
 	hwnd, _, _ := createWindow.Call(
 		0,
 		uintptr(unsafe.Pointer(className)),
@@ -726,80 +932,74 @@ func runInstallWizard(self, initialDir, version string, shell shellIntegration, 
 		return installEntry(self, initialDir, version, shell, false)
 	}
 	w.hwnd = hwnd
+	applyLightTitleBar(hwnd)
 
-	// Render the sidebar and the heading badge once; the window blits them.
+	var client rect
+	getClientRect.Call(hwnd, uintptr(unsafe.Pointer(&client)))
+	clientW, clientH := client.right, client.bottom
+
+	// Render the sidebar and the heading badge once before releasing dc.
+	badgeSize := scale(36)
 	dc, _, _ := getDC.Call(hwnd)
 	w.banner = banner(dc, dpi)
+	w.badge = brandIcon(dc, badgeSize)
 	if dc != 0 {
 		releaseDC.Call(hwnd, dc)
 	}
 
-	existingUpgrade := false
-	if old, _, inspectErr := inspectDirectory(initialDir, true); inspectErr == nil && old != nil {
-		existingUpgrade = true
-	}
-
+	bannerW := scale(brandBannerWidth)
 	left := bannerW + scale(1)
-	pad := scale(26)
-	contentW := winW - left - pad*2
+	pad := scale(28)
 	contentX := left + pad
+	contentW := clientW - contentX - pad
 
-	heading := text("欢迎安装 RokBot", "Welcome to RokBot")
-	if existingUpgrade {
-		heading = text("升级 RokBot", "Update RokBot")
-	}
-	badgeSize := scale(34)
-	w.badge = brandIcon(dc, badgeSize)
-	createControl(0, "STATIC", heading,
-		wsChild|wsVisible|ssLeft|ssNoPrefix, contentX+badgeSize+scale(12), scale(26), contentW-badgeSize-scale(12), scale(26), hwnd, 0, hInstance, fontStrong)
-	sub := fmt.Sprintf(text("版本 %s · 连接你自己的 Host", "Version %s · connects to your own Host"), version)
-	if existingUpgrade {
-		sub = text("检测到已有安装，将覆盖升级并保留配对与设置", "Existing installation found — upgrades in place and keeps your pairing")
-	}
-	createControl(0, "STATIC", sub,
-		wsChild|wsVisible|ssLeft|ssNoPrefix, contentX+badgeSize+scale(12), scale(50), contentW-badgeSize-scale(12), scale(18), hwnd, 0, hInstance, fontSmall)
+	createControl(0, "STATIC", baseHeading,
+		wsChild|wsVisible|ssLeft|ssNoPrefix, contentX+badgeSize+scale(12), scale(22), contentW-badgeSize-scale(12), scale(26), hwnd, idHeadingLbl, hInstance, fontStrong)
+	createControl(0, "STATIC", baseSub,
+		wsChild|wsVisible|ssLeft|ssNoPrefix|ssEndEllipsis, contentX+badgeSize+scale(12), scale(50), contentW-badgeSize-scale(12), scale(20), hwnd, idSubLbl, hInstance, fontSmall)
 
 	createControl(0, "STATIC", text("安装位置", "Install location"),
-		wsChild|wsVisible|ssLeft|ssNoPrefix, contentX, scale(92), contentW, scale(18), hwnd, 0, hInstance, fontSmall)
+		wsChild|wsVisible|ssLeft|ssNoPrefix, contentX, scale(102), contentW, scale(20), hwnd, idLocationLbl, hInstance, fontLabel)
 
-	// The folder field gets most of the row; the browse button stays compact so a
-	// long %LOCALAPPDATA% path still shows its tail instead of clipping.
-	browseW := scale(72)
-	editW := contentW - browseW - scale(8)
-	edit := createControl(wsExClientEdge, "EDIT", initialDir,
-		wsChild|wsVisible|wsTabStop|esAutoHScroll, contentX, scale(114), editW, scale(28), hwnd, idPathEdit, hInstance, fontBody)
+	browseW := scale(80)
+	editBoxW := contentW - browseW - scale(10)
+	editH := scale(18)
+	editY := scale(128) + (scale(38)-editH)/2
+	edit := createControl(0, "EDIT", initialDir,
+		wsChild|wsVisible|wsTabStop|esAutoHScroll, contentX+scale(10), editY, editBoxW-scale(20), editH, hwnd, idPathEdit, hInstance, fontBody)
 	if edit != 0 {
 		sendMessageW.Call(edit, emSetLimitText, 32760, 0)
 	}
-	createControl(0, "BUTTON", text("浏览…", "Browse…"),
-		wsChild|wsVisible|wsTabStop|bsOwnerDraw, contentX+editW+scale(8), scale(113), browseW, scale(30), hwnd, idBrowseBtn, hInstance, fontSmall)
+	browseBtn := createControl(0, "BUTTON", text("浏览…", "Browse…"),
+		wsChild|wsVisible|wsTabStop|bsOwnerDraw, contentX+editBoxW+scale(10), scale(128), browseW, scale(38), hwnd, idBrowseBtn, hInstance, fontBody)
+	attachHover(browseBtn)
 
-	chk := createControl(0, "BUTTON", text("创建桌面快捷方式", "Create a desktop shortcut"),
-		wsChild|wsVisible|wsTabStop|bsAutoCheckBox, contentX, scale(152), contentW, scale(22), hwnd, idDesktopChk, hInstance, fontBody)
-	if chk != 0 && !existingUpgrade {
-		sendMessageW.Call(chk, bmSetCheck, bstChecked, 0)
-	}
-	launch := createControl(0, "BUTTON", text("立即启动 RokBot", "Launch RokBot now"),
-		wsChild|wsTabStop|bsAutoCheckBox, contentX, scale(152), contentW, scale(22), hwnd, idLaunchChk, hInstance, fontBody)
-	if launch != 0 {
-		sendMessageW.Call(launch, bmSetCheck, bstChecked, 0)
-	}
+	deskChk := createControl(0, "BUTTON", text("创建桌面快捷方式", "Create a desktop shortcut"),
+		wsChild|wsVisible|wsTabStop|bsOwnerDraw, contentX, scale(182), contentW, scale(26), hwnd, idDesktopChk, hInstance, fontBody)
+	attachHover(deskChk)
 
-	// Status line + owner-drawn progress bar.
+	launchChk := createControl(0, "BUTTON", text("立即启动 RokBot", "Launch RokBot now"),
+		wsChild|wsTabStop|bsOwnerDraw, contentX, scale(216), contentW, scale(26), hwnd, idLaunchChk, hInstance, fontBody)
+	attachHover(launchChk)
+
+	// Status line, percentage and owner-drawn progress bar.
 	w.statusText = text("点击“安装”开始，安装过程可随时取消。", "Click Install to start. You can cancel while it runs.")
-	statusLbl := createControl(0, "STATIC", w.statusText,
-		wsChild|wsVisible|ssLeft|ssNoPrefix, contentX, scale(186), contentW, scale(20), hwnd, idStatusLbl, hInstance, fontSmall)
-	createControl(0, "STATIC", "", wsChild|wsVisible|bsOwnerDraw,
-		contentX, scale(210), contentW, scale(6), hwnd, idProgressBar, hInstance, 0)
-	_ = statusLbl
+	createControl(0, "STATIC", w.statusText,
+		wsChild|wsVisible|ssLeft|ssNoPrefix|ssEndEllipsis, contentX, scale(262), contentW-scale(48), scale(20), hwnd, idStatusLbl, hInstance, fontSmall)
+	createControl(0, "STATIC", "",
+		wsChild|wsVisible|ssRight|ssNoPrefix, contentX+contentW-scale(44), scale(262), scale(44), scale(20), hwnd, idPctLbl, hInstance, fontLabel)
+	createControl(0, "STATIC", "", wsChild|wsVisible|ssOwnerDraw,
+		contentX, scale(288), contentW, scale(8), hwnd, idProgressBar, hInstance, 0)
 
-	// Footer: right-aligned primary + secondary buttons on a hairline.
-	btnW, btnH := scale(92), scale(32)
-	btnY := winH - scale(52)
-	createControl(0, "BUTTON", text("取消", "Cancel"),
-		wsChild|wsVisible|wsTabStop|bsOwnerDraw, winW-pad-btnW, btnY, btnW, btnH, hwnd, idCancel, hInstance, fontButton)
-	createControl(0, "BUTTON", text("安装", "Install"),
-		wsChild|wsVisible|wsTabStop|bsOwnerDraw|bsDefPushButton, winW-pad-btnW*2-scale(10), btnY, btnW, btnH, hwnd, idOk, hInstance, fontButton)
+	// Footer: right-aligned primary + secondary buttons inside the footer band.
+	btnW, btnH := scale(98), scale(36)
+	btnY := clientH - scale(53)
+	cancelBtn := createControl(0, "BUTTON", text("取消", "Cancel"),
+		wsChild|wsVisible|wsTabStop|bsOwnerDraw, clientW-pad-btnW, btnY, btnW, btnH, hwnd, idCancel, hInstance, fontButton)
+	attachHover(cancelBtn)
+	okBtn := createControl(0, "BUTTON", text("安装", "Install"),
+		wsChild|wsVisible|wsTabStop|bsOwnerDraw|bsDefPushButton, clientW-pad-btnW*2-scale(10), btnY, btnW, btnH, hwnd, idOk, hInstance, fontButton)
+	attachHover(okBtn)
 
 	w.applyPhase()
 
@@ -815,6 +1015,7 @@ func runInstallWizard(self, initialDir, version string, shell shellIntegration, 
 			dispatchMessageW.Call(uintptr(unsafe.Pointer(&m)))
 		}
 	}
+	runtime.KeepAlive(hoverSubProc)
 	runtime.KeepAlive(wndProc)
 	w.banner.release()
 	if w.badge != nil {
@@ -866,11 +1067,15 @@ func showAsyncProgress(message string) *asyncProgress {
 		defer close(ap.closed)
 
 		dpi := initGUI()
-		scale := func(px int32) int32 { return px * dpi / 96 }
+		scale := func(px int32) int32 { return scaleDPI(px, dpi) }
 		font := createGUIFont(dpi, 9, 400)
+		brushPaper, _, _ := createSolidBrush.Call(uintptr(brandPaper))
 		defer func() {
 			if font != 0 {
 				deleteObject.Call(font)
+			}
+			if brushPaper != 0 {
+				deleteObject.Call(brushPaper)
 			}
 		}()
 
@@ -890,7 +1095,8 @@ func showAsyncProgress(message string) *asyncProgress {
 						deleteObject.Call(paper)
 					}
 					if mark := brandIcon(hdc, scale(28)); mark != nil {
-						bitBlt.Call(hdc, uintptr(scale(12)), uintptr(scale(12)), uintptr(mark.w), uintptr(mark.h), mark.dc, 0, 0, srcCopy)
+						my := (client.bottom - mark.h) / 2
+						bitBlt.Call(hdc, uintptr(scale(20)), uintptr(my), uintptr(mark.w), uintptr(mark.h), mark.dc, 0, 0, srcCopy)
 						mark.release()
 					}
 					line, _, _ := createSolidBrush.Call(uintptr(brandSky))
@@ -905,8 +1111,9 @@ func showAsyncProgress(message string) *asyncProgress {
 			case wmCtlColorStatic:
 				setBkMode.Call(wParam, transparentMode)
 				setTextColor.Call(wParam, uintptr(brandInk))
-				brush, _, _ := createSolidBrush.Call(uintptr(brandPaper))
-				return brush
+				if brushPaper != 0 {
+					return brushPaper
+				}
 			case wmProgressText:
 				ap.mu.Lock()
 				t := ap.text
@@ -941,23 +1148,28 @@ func showAsyncProgress(message string) *asyncProgress {
 		}
 		registerClassExW.Call(uintptr(unsafe.Pointer(&wc)))
 
-		width, height := scale(420), scale(96)
+		style := uintptr(wsOverlapped | wsCaption | wsClipChildren | wsVisible)
+		exStyle := uintptr(0x8) // WS_EX_TOPMOST
+		winW, winH := adjustClientSize(scale(420), scale(88), style, exStyle)
 		screenW, _, _ := systemMetrics.Call(0)
 		screenH, _, _ := systemMetrics.Call(1)
 		titlePtr, _ := syscall.UTF16PtrFromString(appName)
 		hwnd, _, _ := createWindow.Call(
-			0x8, // WS_EX_TOPMOST
+			exStyle,
 			uintptr(unsafe.Pointer(className)),
 			uintptr(unsafe.Pointer(titlePtr)),
-			uintptr(wsOverlapped|wsCaption|wsVisible),
-			uintptr((int32(screenW)-width)/2), uintptr((int32(screenH)-height)/2),
-			uintptr(width), uintptr(height),
+			style,
+			uintptr((int32(screenW)-winW)/2), uintptr((int32(screenH)-winH)/2),
+			uintptr(winW), uintptr(winH),
 			0, 0, hInstance, 0,
 		)
 		if hwnd != 0 {
+			applyLightTitleBar(hwnd)
+			var client rect
+			getClientRect.Call(hwnd, uintptr(unsafe.Pointer(&client)))
 			createControl(0, "STATIC", message,
-				wsChild|wsVisible|0x1|0x200|ssNoPrefix,
-				scale(12), scale(14), width-scale(32), scale(36), hwnd, idStatusLbl, hInstance, font)
+				wsChild|wsVisible|ssLeft|ssCenterImage|ssNoPrefix|ssEndEllipsis,
+				scale(60), scale(14), client.right-scale(76), client.bottom-scale(28), hwnd, idStatusLbl, hInstance, font)
 		}
 		ready <- hwnd
 		if hwnd == 0 {

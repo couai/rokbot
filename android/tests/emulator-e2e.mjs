@@ -580,10 +580,12 @@ async function run() {
     await waitForNode(n => n['content-desc'] === 'host_url_input', 'PairingActivity host_url_input');
     capturePng('/tmp/emu_rn_pairing.png');
 
-    // Verify auth segmented switcher exists
-    await tapNodeWithScroll(n => n['content-desc'] === 'auth_mode_password_tab', 'Admin password tab');
+    // Account/password is the default path; the pairing code hides behind a collapsible toggle.
     await waitForNode(n => n['content-desc'] === 'admin_password_input', 'admin_password_input');
-    await tapNodeWithScroll(n => n['content-desc'] === 'auth_mode_code_tab', 'Pairing code tab');
+    assert.ok(!parseNodes(await dumpNativeXml()).some(n => n['content-desc'] === 'pairing_code_input'),
+      'pairing_code_input must stay collapsed while account mode is active');
+    await tapNodeWithScroll(n => n['content-desc'] === 'auth_mode_code_toggle', 'Pairing code toggle');
+    await waitForNode(n => n['content-desc'] === 'pairing_code_input', 'pairing_code_input after expanding');
 
     await tapNodeWithScroll(n => n['content-desc'] === 'host_url_input', 'host_url_input');
     await sleep(200);

@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 
 import {
   createAgentMessageSender,
+  installGroupRoomRoutines,
+  routineStoreFollowing,
   createRunnerForSession,
   installLocalHarnessBridge,
   preserveGatewayReplyFields,
@@ -180,6 +182,39 @@ test('SendToAgent delivers to a local teammate instead of the federation service
   assert.equal(h.wakes[0].messages[0].text, '把这个 bug 告诉 cc');
 });
 
+test('SendToAgent to a member of the room during a room turn is an @mention post in the room, not a private wake', async () => {
+  const h = agentMessagingHarness();
+  const posts = [];
+  const turn = { room: { id: 'group-1', members: [{ id: ROKBOT, name: 'rokbot' }, { id: IKUN, name: 'ikun 总管' }] },
+    onRoomPost: (message) => posts.push(message) };
+  const send = createAgentMessageSender({ tm: h.tm, fromAgentId: ROKBOT, federation: h.federation, groupTurn: () => turn });
+  const ack = await send(IKUN, ' 去查一下今天的资讯 ', undefined, false);
+  assert.deepEqual(posts, [{ type: 'text', content: '@ikun 总管 去查一下今天的资讯' }]);
+  assert.match(ack, /posted to the room as "@ikun 总管/);
+  assert.equal(h.inbound.length + h.wakes.length + h.outbound.length, 0, 'nothing went to the private 1:1');
+  assert.match(await send(IKUN, '   ', undefined, false), /empty/);
+  assert.equal(posts.length, 1);
+
+  // A teammate outside this room, or an image the room post cannot carry, keeps the private path.
+  const outside = { ...turn, room: { id: 'group-1', members: [{ id: ROKBOT, name: 'rokbot' }] } };
+  const sendOutside = createAgentMessageSender({ tm: h.tm, fromAgentId: ROKBOT, groupTurn: () => outside });
+  assert.match(await sendOutside(IKUN, 'private', undefined, false), /^Delivered to ikun 总管/);
+  assert.match(await send(IKUN, 'with image', [{ url: 'https://x/a.png' }], false), /^Delivered to ikun 总管/);
+  assert.equal(posts.length, 1);
+});
+
+test('SendToAgent outside a room turn points at a group the two Bots share', async () => {
+  const h = agentMessagingHarness();
+  h.tm.sessionStore = { getAgentDir: (id) => `/agents/${id}` };
+  h.tm.groupChat = { localGroupConfig: (dir) => (dir === '/agents/group-1' ? { memberIds: [ROKBOT, IKUN] } : null) };
+  const send = createAgentMessageSender({ tm: h.tm, fromAgentId: ROKBOT });
+  const ack = await send(IKUN, 'daily run', undefined, false);
+  assert.match(ack, /^Delivered to ikun 总管/);
+  assert.match(ack, /both in the group "room" \(group-1\).*PostToGroupChat \{ groupBotId: "group-1" \}.*"@ikun 总管/);
+  h.tm.groupChat = { localGroupConfig: () => ({ memberIds: [ROKBOT] }) };
+  assert.doesNotMatch(await send(IKUN, 'again', undefined, false), /PostToGroupChat/);
+});
+
 test('SendToAgent sends peer addresses to federation with the expected argument object', async () => {
   const h = agentMessagingHarness();
   const send = createAgentMessageSender({ tm: h.tm, fromAgentId: ROKBOT, federation: h.federation });
@@ -349,3 +384,56 @@ if (configuredSeed) {
     }
   });
 }
+
+test('routineStoreFollowing reads the room store during a room turn and the Bot store otherwise', () => {
+  const own = { name: 'own', list() { return [this.name]; } };
+  const room = { name: 'room', list() { return [this.name]; } };
+  let current = null;
+  const store = routineStoreFollowing(() => current, own);
+  assert.deepEqual(store.list(), ['own']);
+  current = { automations: room };
+  assert.deepEqual(store.list(), ['room'], 'methods run against the room store');
+  current = { id: 'no-store' };
+  assert.deepEqual(store.list(), ['own']);
+  assert.equal(routineStoreFollowing(() => current, undefined), undefined);
+});
+
+test('installGroupRoomRoutines runs a group room routine in the room and leaves Bot routines alone', async () => {
+  const calls = [];
+  const roomSession = { id: 'group-1', dbPath: '/agents/group-1/store.db', db: { appendTranscriptEntry: (e) => calls.push(['line', e.content]) } };
+  const api = {
+    runServerScheduledAutomation: async ({ agentId }) => { calls.push(['bot-run', agentId]); return 'ok'; },
+    groupChat: {
+      isGroupAgentId: (id) => id === 'group-1',
+      isGroupSession: (s) => s.id === 'group-1',
+      runGroupTurn: async (s) => { calls.push(['room-turn', s.id]); },
+    },
+    sessions: { resolveBackgroundSession: async () => roomSession, activeSession: null },
+    sendPipeline: { nextTurnEpoch: () => 2 },
+    runLifecycle: { enqueueExclusiveRun: async (_id, task) => task() },
+  };
+  assert.equal(installGroupRoomRoutines(api), true);
+  assert.equal(installGroupRoomRoutines(api), false, 'once');
+  assert.equal(await api.runServerScheduledAutomation({ agentId: IKUN, automation: { id: 'a', prompt: 'p' }, runUuid: 'u' }), 'ok');
+  assert.equal(await api.runServerScheduledAutomation({ agentId: 'group-1', automation: { id: 'd', name: 'daily', prompt: '@lead go' }, runUuid: 'u' }), 'ok');
+  assert.deepEqual(calls, [['bot-run', IKUN], ['line', '@lead go'], ['room-turn', 'group-1']]);
+});
+
+test('installGroupRoomRoutines also runs a group room webhook routine in the room', async () => {
+  const calls = [];
+  const roomSession = { id: 'group-1', dbPath: '/agents/group-1/store.db', db: { appendTranscriptEntry: (e) => calls.push(['line', e.content]) } };
+  const api = {
+    runServerScheduledAutomation: async () => 'ok',
+    runServerAutomationForEvent: async ({ agentId }) => { calls.push(['bot-event', agentId]); return 'ok'; },
+    groupChat: { isGroupAgentId: (id) => id === 'group-1', isGroupSession: (s) => s.id === 'group-1',
+      runGroupTurn: async (s) => { calls.push(['room-turn', s.id]); } },
+    sessions: { resolveBackgroundSession: async () => roomSession, activeSession: null },
+    sendPipeline: { nextTurnEpoch: () => 2 },
+    runLifecycle: { enqueueExclusiveRun: async (_id, task) => task() },
+  };
+  installGroupRoomRoutines(api);
+  await api.runServerAutomationForEvent({ agentId: IKUN, automation: { id: 'a', prompt: 'p' }, runUuid: 'u', event: {} });
+  await api.runServerAutomationForEvent({ agentId: 'group-1', automation: { id: 'h', name: 'hook', prompt: 'go' }, runUuid: 'u',
+    event: { context: 'ctx' } });
+  assert.deepEqual(calls, [['bot-event', IKUN], ['line', 'ctx\n\ngo'], ['room-turn', 'group-1']]);
+});

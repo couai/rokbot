@@ -269,3 +269,20 @@ test('composer assist in a browser: a quote while focused and empty is asked for
   assert.equal((await generations()).length, 3);
   assert.ok((await aiChips()).length > 0);
 });
+
+const FOCUS_SCRIPT = "const wait = ms => new Promise(resolve => setTimeout(resolve, ms));\n\n(async () => {\n  const input = document.querySelector('#input');\n  const bar = () => document.querySelector('.rokbot-suggestions');\n  const visible = () => bar() && !bar().hidden && !bar().classList.contains('rokbot-suggestions--leaving');\n  window.RokBotComposerAssist.installComposerSuggestions({\n    installSettings: false,\n    getViewingAgentId: () => 'demo',\n    request: async (path, body) => path.endsWith('/settings')\n      ? { enabled: true, aiEnabled: true, quickPhrases: [] }\n      : { source: 'model', agentId: body.agentId, requestId: body.requestId, aiSuggestions: ['查看进度'] },\n  });\n  input.focus();\n  for (let attempt = 0; attempt < 25 && !visible(); attempt++) await wait(100);\n  if (!visible()) throw new Error('Initial suggestions did not appear');\n  const transient = [];\n  for (let cycle = 0; cycle < 3; cycle++) {\n    input.blur();\n    await wait(40);\n    transient.push(visible());\n    input.focus();\n    await wait(250);\n    if (!visible()) throw new Error('Suggestions did not return after refocus');\n  }\n  input.blur();\n  await wait(650);\n  if (!bar().hidden) throw new Error('Suggestions remained visible after genuine blur');\n  document.body.dataset.transient = JSON.stringify(transient);\n  document.body.dataset.testResult = transient.every(Boolean) ? 'passed' : 'failed';\n})().catch(error => {\n  document.body.dataset.testResult = 'failed';\n  document.body.dataset.testError = error.message;\n});\n";
+
+
+test('suggestions stay visible during brief composer focus loss', { skip: !PW && 'set ROKBOT_TEST_PLAYWRIGHT_CORE' }, async t => {
+  const { chromium } = createRequire(import.meta.url)(PW);
+  const browser = await chromium.launch({ executablePath: process.env.ROKBOT_TEST_CHROMIUM, args: ['--no-sandbox'] });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.setContent(PAGE_130);
+  await page.addScriptTag({ content: fs.readFileSync(path.join(REPO, 'mac/clients/desktop/composer-assist.cjs'), 'utf8') });
+  await page.addScriptTag({ content: FOCUS_SCRIPT });
+  await page.waitForFunction(() => document.body.dataset.testResult);
+  const { transient, testError } = await page.evaluate(() => document.body.dataset);
+  assert.equal(testError, undefined);
+  assert.deepEqual(JSON.parse(transient), [true, true, true]);
+});

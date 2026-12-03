@@ -8,7 +8,7 @@
 - Clients can open a live VNC view of the Bot's computer and take over with mouse, keyboard or touch.
 - Bots can also work on your own computer through the Host: on a Mac they can run commands and control the GUI, and on Windows they can run local commands. The client connects out to the Host, so the computer does not need any open ports.
 - Reading files, listing folders and copying files to the Bot's computer are not limited to a folder. Only a fixed list of sensitive paths is off limits: SSH/GPG keys, cloud and GitHub CLI credentials, keychains, browser passwords and cookies, credential files such as `auth.json`, `credentials.json`, `secrets.json`, `model.env`, `setup-key` and `android-signing.json`, and RokBot's own data folder, also when reached through a symlink. Writing, deleting and copying files onto your computer still go through approval or auto-review; files copied from the Bot's computer are saved in RokBot's local workspace.
-- You can replace the built-in `box` with a remote Linux execution node, configured on the Execution page of the admin console.
+- Under **Computers & devices → Execution** in the admin console, you can register multiple local, remote Linux, or Instabox execution backends and bind `executionBoxId` per Bot (or set `none` for no-box local execution without silent fallback).
 
 ## Continuity across devices and notifications
 
@@ -28,7 +28,7 @@
 - Three API formats are supported: OpenAI Chat Completions, OpenAI Responses and Anthropic Messages. Any service that speaks one of these formats can be connected.
 - Model services and model profiles organize several providers and models.
 - The default route and per-Bot routes each set the model, the reasoning effort and a fallback order, with up to 8 fallbacks per route.
-- Per-scenario model routing: on the Chat model page of the admin console and in Android Model Settings, you can assign a dedicated model profile and reasoning effort to each of 6 scenarios — Input suggestions, Context summarization, Memory extraction, Auto-review, Subagents and Automations. Any unset scenario follows the default route.
+- Per-scenario model routing: under **Models & clients → Models → Routing & fallbacks** in the admin console and in Android Model Settings, you can assign a dedicated model profile and reasoning effort to each of 6 scenarios — Input suggestions, Context summarization, Memory extraction, Auto-review, Subagents and Automations. Any unset scenario follows the default route.
 - You can fetch model lists and test connections in the admin console or in the clients. On Android, you can also assign a dedicated model directly from an individual Bot's details screen. Changing the model configuration from a client requires a device paired with the admin password.
 - If the primary model fails with 402, 408, 429, 5xx or a network error before producing any output, the next fallback takes over. Once output has started there is no switch, so output and tool calls are never repeated.
 - Optional JEV routing picks a model profile by task difficulty. It requires an API key for the JEV service and is off by default.
@@ -77,7 +77,7 @@
 - **Builds:** the default path builds from source: `host/deploy.py` (or `npx rokbot init --mode source`) downloads and verifies the original files on the first build, then runs everything locally with no registry login. Offline installs are supported; image mode is optional and needs your own Host and box images.
 - **Architectures:** the Host image supports `linux/amd64` and `linux/arm64`. The `box` desktop image is `linux/amd64` only, so ARM hosts need binfmt/QEMU or Rosetta.
 - **Ports:** the admin console (`18080`) and the web client (`18081`) listen on `127.0.0.1` by default. `ROKBOT_LISTEN_ADDRESS` changes the listen address.
-- **Diagnostics & backup:** System settings and logs offers Runtime diagnostics (runtime state, load, disk, local tools and health checks, read-only) and Backup & restore, which exports a config snapshot section by section — workspace profile, built-in switches, notification preferences, auto-compaction, suggestions and quick phrases, prompts, skills, apps and plugins, connector and webhook definitions — and never keys, passwords or session credentials.
+- **Diagnostics & backup:** the admin console is organized into 5 groups (`Daily`, `Bot`, `Computers & devices`, `Models & clients`, `System`) across 24 top-level pages; **System → Diagnostics** shows runtime state, load, disk, local tools and health checks read-only, and **System → Backup & migration** exports a config snapshot section by section — workspace profile, built-in switches, notification preferences, auto-compaction, suggestions and quick phrases, prompts, skills, apps and plugins, connector and webhook definitions — and never keys, passwords or session credentials.
 - **Webhooks:** events of different Bots are handled in parallel, so a backlog on one Bot does not hold up the others.
 - **Sign-in:** no cloud account is needed. Devices sign in with a single-use 6-digit pairing code that is valid for 5 minutes, or with the admin password.
 - **LAN:** clients can connect directly by IP address, and the Android client can scan the local network for Hosts.

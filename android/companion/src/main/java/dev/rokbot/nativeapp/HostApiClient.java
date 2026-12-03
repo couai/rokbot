@@ -37,6 +37,8 @@ import javax.net.ssl.HttpsURLConnection;
 import javax.net.ssl.SSLSocket;
 import javax.net.ssl.SSLSocketFactory;
 
+import dev.grokbot.local.TailcatBridge;
+
 public class HostApiClient {
     public static final int CHUNK_BYTES = 4 * 1024 * 1024;
     public static final long REGULAR_FILE_LIMIT = 25L * 1024 * 1024;
@@ -183,17 +185,22 @@ public class HostApiClient {
     }
 
     public static PairResult pair(Context context, String rawAddress, String pairingKey, String password) throws Exception {
-        return pair(context, rawAddress, pairingKey, password, TailcatManager.looksLikeTailcatInput(rawAddress));
+        return pair(context, rawAddress, pairingKey, "", password, TailcatManager.looksLikeTailcatInput(rawAddress));
     }
 
     public static PairResult pair(Context context, String rawAddress, String pairingKey, String password, boolean isTailcat) throws Exception {
+        return pair(context, rawAddress, pairingKey, "", password, isTailcat);
+    }
+
+    public static PairResult pair(Context context, String rawAddress, String pairingKey, String username, String password, boolean isTailcat) throws Exception {
         String trimmedKey = halfWidth(pairingKey).toUpperCase(Locale.US);
+        String trimmedUsername = username != null ? username.trim() : "";
         boolean byPassword = password != null && !password.isEmpty();
 
         if (byPassword && !trimmedKey.isEmpty()) {
             throw new ApiException(400, Localize.t(context,
-                    "请只填写配对码或管理员密码其中之一。",
-                    "Provide either a pairing code or admin password, not both."));
+                    "请只填写配对码或账号密码其中之一。",
+                    "Provide either a pairing code or account password, not both."));
         }
         JSONObject payload = new JSONObject();
         payload.put("deviceName", deviceName(context));
@@ -202,8 +209,14 @@ public class HostApiClient {
         payload.put("clientDeviceId", clientDeviceId(context));
         payload.put("bundleId", context.getPackageName());
         if (byPassword) {
+            if (trimmedUsername.length() > 64) {
+                throw new ApiException(400, Localize.t(context, "用户名过长。", "Username is too long."));
+            }
             if (password.length() > 128) {
-                throw new ApiException(400, Localize.t(context, "管理员密码过长。", "Admin password too long."));
+                throw new ApiException(400, Localize.t(context, "密码过长。", "Password is too long."));
+            }
+            if (!trimmedUsername.isEmpty()) {
+                payload.put("username", trimmedUsername);
             }
             payload.put("password", password);
         } else {
@@ -213,11 +226,13 @@ public class HostApiClient {
             payload.put("pairingKey", trimmedKey);
         }
 
+        boolean explicitTailcat = TailcatManager.looksLikeTailcatInput(rawAddress);
+        boolean tryTailcat = isTailcat || explicitTailcat;
         TailcatManager.TunnelSession pending = null;
         boolean committed = false;
         String server;
         String canonicalAddress;
-        if (isTailcat) {
+        if (explicitTailcat) {
             canonicalAddress = TailcatManager.normalizeLink(context, rawAddress);
             String existingId = Storage.getTailcatIdentity(context);
             pending = TailcatManager.get().startPending(context, canonicalAddress, existingId);
@@ -244,7 +259,9 @@ public class HostApiClient {
                 if (msg.isEmpty()) {
                     if (res.code == 401) {
                         msg = byPassword
-                                ? Localize.t(context, "管理员密码不正确。", "Admin password is incorrect.")
+                                ? (!trimmedUsername.isEmpty()
+                                    ? Localize.t(context, "用户名或密码不正确。", "Username or password is incorrect.")
+                                    : Localize.t(context, "密码不正确。", "Password is incorrect."))
                                 : Localize.t(context, "配对码无效或已过期。", "Pairing code is invalid or expired.");
                     } else if (res.code == 429) {
                         msg = Localize.t(context, "尝试次数过多，请稍后再试。", "Too many attempts. Try again later.");
@@ -265,11 +282,27 @@ public class HostApiClient {
                 throw new ApiException(502, Localize.t(context, "Host 返回了无效的设备凭证。", "Host returned invalid device credentials."));
             }
             String reportedGatewayUrl = !gatewayRaw.isEmpty() ? normalizeServerUrl(gatewayRaw) : "";
-            if (isTailcat) {
+            if (explicitTailcat) {
                 TailcatManager.get().commitPending(pending);
                 committed = true;
                 return new PairResult(deviceId, token, canonicalAddress, notificationUrl, true, canonicalAddress, pending.identityJson, reportedGatewayUrl);
             } else {
+                String discoveredTailcat = UiChrome.jsonStr(json, "tailcatLink").trim();
+                if (tryTailcat && !discoveredTailcat.isEmpty() && TailcatBridge.isAvailable()) {
+                    TailcatManager.TunnelSession autoTunnel = null;
+                    try {
+                        String tcLink = TailcatManager.normalizeLink(context, discoveredTailcat);
+                        String existingId = Storage.getTailcatIdentity(context);
+                        autoTunnel = TailcatManager.get().startPending(context, tcLink, existingId);
+                        checkStatus(autoTunnel.localUrl, token);
+                        TailcatManager.get().commitPending(autoTunnel);
+                        return new PairResult(deviceId, token, tcLink, notificationUrl, true, tcLink, autoTunnel.identityJson, server);
+                    } catch (Throwable ignored) {
+                        if (autoTunnel != null) {
+                            try { TailcatManager.get().dropPending(autoTunnel); } catch (Throwable ignoredDrop) {}
+                        }
+                    }
+                }
                 return new PairResult(deviceId, token, server, notificationUrl, false, server, "", reportedGatewayUrl);
             }
         } finally {

@@ -5,11 +5,18 @@ import { renderNavigation, markNavigation, renderPageHead, pageTitle } from './n
 import { modules, resolve, viewsOf } from './admin-routes.js';
 import { setupPrivacy } from './privacy.js';
 import { createLoginStage } from './login.js';
+import {
+  ADMIN_ONLY_PAGES,
+  ADMIN_ONLY_TABS,
+  INHERITED_READONLY_TABS,
+  createRoleLockController,
+} from './role-locks.js';
 
 const sessionPaths = new Set(['/admin/api/session', '/admin/api/login', '/admin/api/setup']);
 const expiredSession = () => new Error(t('会话已过期，请重新登录。'));
 let initialized = false, state = null, route = null, poll = null, toastTimer;
-let consoleSession = null, statusPending = null;
+let consoleSession = null, statusPending = null, currentUser = null, webLoginUrl = '/web/login';
+const roleLocks = createRoleLockController($('#page-body'));
 
 function toast(message, error = false) {
   clearTimeout(toastTimer);
@@ -43,7 +50,16 @@ async function api(path, { method = 'GET', body, signal = consoleSession?.signal
   }
   if (!response.ok) {
     const value = await response.json().catch(() => null);
-    throw new Error(typeof value?.error === 'string' && value.error.trim() ? t(value.error) : t('请求失败 ({0})', response.status));
+    const rawMessage = typeof value?.error === 'string'
+      ? value.error
+      : typeof value?.error?.error === 'string'
+        ? value.error.error
+        : '';
+    const err = new Error(rawMessage.trim() ? t(rawMessage) : t('请求失败 ({0})', response.status));
+    err.status = response.status;
+    err.code = value?.code || value?.error?.code || response.headers.get('x-rokbot-error') || '';
+    if (typeof value?.webLoginUrl === 'string' && value.webLoginUrl) err.webLoginUrl = value.webLoginUrl;
+    throw err;
   }
   if (binary) return response.blob();
   if (response.status === 204) return {};
@@ -96,16 +112,22 @@ $('#nav-toggle').innerHTML = icon('menu');
 function showAuth(message = '') {
   consoleSession?.abort(); consoleSession = null;
   statusPending?.abort(); statusPending = null;
-  clearInterval(poll); poll = null; state = null;
+  clearInterval(poll); poll = null; state = null; currentUser = null;
   $('#console').hidden = true; $('#loading').hidden = true; $('#auth-screen').hidden = false;
   $('#auth-title').textContent = initialized ? t('登录 Host') : t('设置 Host');
   $('#setup-key-label').hidden = initialized;
   $('#setup-key').required = !initialized;
   $('#setup-key').placeholder = t('初始化密钥，见数据目录中的 setup-key 文件');
+  const userLabel = $('#auth-username-label'), userInput = $('#auth-username');
+  if (userLabel && userInput) {
+    userLabel.hidden = !initialized;
+    userInput.value = '';
+  }
   $('#auth-password').autocomplete = initialized ? 'current-password' : 'new-password';
-  $('#auth-password').placeholder = initialized ? t('管理员密码') : t('新的管理员密码，至少 12 个字符');
+  $('#auth-password').placeholder = initialized ? t('密码') : t('新的管理员密码，至少 12 个字符');
   $('#auth-submit').setAttribute('aria-label', initialized ? t('登录') : t('创建管理员'));
   $('#auth-password').value = '';
+  roleLocks.disconnect();
   for (const view of Object.values(views)) view.reset?.();
   for (const dialog of all('dialog[open]')) dialog.close();
   loginStage.show(message);
@@ -148,8 +170,44 @@ function applyBlock(panel, block) {
   }
 }
 
+function applyRoleLocks() {
+  const isMember = currentUser?.role === 'member';
+  const navLinks = all('#nav .nav-item[data-route]');
+  for (const link of navLinks) {
+    link.hidden = isMember && ADMIN_ONLY_PAGES.has(link.dataset.route);
+  }
+  for (const heading of all('#nav .nav-group-label[data-group]')) {
+    const items = navLinks.filter(link => link.dataset.group === heading.dataset.group);
+    heading.hidden = items.length > 0 && items.every(link => link.hidden);
+  }
+  if (route) {
+    for (const tabLink of all('#page-head .route-tab[data-tab]')) {
+      tabLink.hidden = isMember && ADMIN_ONLY_TABS.has(`${route.page.id}/${tabLink.dataset.tab}`);
+    }
+  }
+  const policyEl = $('#model-device-policy');
+  if (policyEl) policyEl.hidden = isMember;
+
+  let banner = $('#inherited-config-banner');
+  const routeKey = route ? `${route.page.id}/${route.tab.id}` : '';
+  const showBanner = isMember && INHERITED_READONLY_TABS.has(routeKey);
+  if (!banner && showBanner) {
+    banner = node('p', 'hint', t('当前后台配置跟随管理员设置（只读），如需调整请联系管理员。'));
+    banner.id = 'inherited-config-banner';
+    $('#page-head').append(banner);
+  } else if (banner) {
+    banner.hidden = !showBanner;
+  }
+
+  roleLocks.sync(isMember);
+}
+
 function showRoute(scrollTo = null) {
-  const next = resolve(location.hash, location.search);
+  let next = resolve(location.hash, location.search);
+  if (currentUser?.role === 'member' && (ADMIN_ONLY_PAGES.has(next.page.id) || ADMIN_ONLY_TABS.has(`${next.page.id}/${next.tab.id}`))) {
+    next = resolve('#/overview');
+    history.replaceState(history.state, '', `${location.pathname}${next.hash}`);
+  }
   if (next.hash !== location.hash || new URLSearchParams(location.search).has('view')) {
     const params = new URLSearchParams(location.search); params.delete('view');
     const search = params.size ? `?${params}` : '';
@@ -161,6 +219,7 @@ function showRoute(scrollTo = null) {
   const { page, tab } = route;
   markNavigation($('#sidebar'), page);
   renderPageHead($('#page-head'), page, tab);
+  applyRoleLocks();
   const shown = viewsOf(tab);
   $('#page').className = `page ${tab.layout ?? page.layout ?? ''}`.trim();
   $('#page').dataset.route = `${page.id}/${tab.id}`;
@@ -169,14 +228,17 @@ function showRoute(scrollTo = null) {
     panel.hidden = index < 0; panel.style.order = index < 0 ? '' : String(index);
   }
   for (const block of tab.blocks) applyBlock(panelFor(block.view), block);
+  applyRoleLocks();
   document.title = `${pageTitle(page, tab)} · RokBot Host`;
   closeMenu();
   if (changed) window.scrollTo(0, 0);
   for (const id of shown) {
-    createView(id).then(view => {
+    createView(id).then(async view => {
       if (route !== next) return;
       for (const block of tab.blocks.filter(block => block.view === id)) applyBlock(panelFor(id), block);
-      return view.load?.();
+      applyRoleLocks();
+      await view.load?.();
+      if (route === next) applyRoleLocks();
     }).catch(error => toast(error.message, true));
   }
   const target = scrollTo ?? next.scrollTo;
@@ -218,6 +280,8 @@ async function refresh(showError = false) {
     const next = await api('/admin/api/status', { signal: request.signal });
     if (request !== statusPending) return;
     state = next;
+    if (next.user) currentUser = next.user;
+    applyRoleLocks();
     setHealth(...hostTitle());
     for (const [id, view] of Object.entries(views)) view.status?.(state, isActive(id));
   } catch (error) {
@@ -242,13 +306,25 @@ $('#auth-form').addEventListener('submit', event => {
   busy($('#auth-submit'), async () => {
     loginStage.thinking();
     try {
+      const username = $('#auth-username')?.value?.trim() || '';
       await api(`/admin/api/${initialized ? 'login' : 'setup'}`, { method: 'POST',
-        body: { setupKey: $('#setup-key').value, password: $('#auth-password').value } });
+        body: { setupKey: $('#setup-key').value, ...(username ? { username } : {}), password: $('#auth-password').value } });
       initialized = true;
+      const session = await api('/admin/api/session');
+      if (typeof session.webLoginUrl === 'string' && session.webLoginUrl) webLoginUrl = session.webLoginUrl;
+      currentUser = session.user ?? null;
       await loginStage.success();
       await showConsole();
     } catch (error) {
-      loginStage.error(error.message);
+      const isMemberRejected = error.code === 'member-console-closed';
+      loginStage.error(
+        isMemberRejected
+          ? t('管理后台仅供管理员使用。普通用户请使用桌面端、移动端或网页版客户端登录。')
+          : error.message,
+        isMemberRejected
+          ? { href: error.webLoginUrl || webLoginUrl, label: t('前往网页版客户端登录') }
+          : null,
+      );
     }
   });
 });
@@ -270,6 +346,8 @@ document.addEventListener('rokbot:logout', () => showAuth());
 try {
   const session = await api('/admin/api/session');
   initialized = session.initialized;
+  if (typeof session.webLoginUrl === 'string' && session.webLoginUrl) webLoginUrl = session.webLoginUrl;
+  currentUser = session.user ?? null;
   const params = new URLSearchParams(location.search);
   showRoute();
   if (params.has('authorization')) {

@@ -64,14 +64,14 @@
       "target": "assets/gateway-template.hbc",
       "patch": "gateway-template-3283.hbc.gbp.gz",
       "sourceSha256": "64e24ecfe7957772290fa9780901639dcbfafa7b7c71951c7dcb7f1dc60d5fb6",
-      "targetSha256": "b428da832d741c368091dbfad222657c1b3f52bf14390ddd200a9881bbea65fc",
-      "targetBytes": 42023280
+      "targetSha256": "7d608ad5d2bfc50a6686400d4456724339bd10a201ae677a7073e0352d20456a",
+      "targetBytes": 42023332
     },
     {
       "target": "assets/gateway-template.json",
       "patch": "gateway-template-3283.json.gbp.gz",
       "sourceSha256": "64e24ecfe7957772290fa9780901639dcbfafa7b7c71951c7dcb7f1dc60d5fb6",
-      "targetSha256": "d07f914d793f521cc0e068109069337f70dd050d84a92a02bf1446fd712af2bd",
+      "targetSha256": "72dc58f46ba6188b9b79e861beb667a10b7cd9295cfa682246e37245cdc36753",
       "targetBytes": 2185
     }
   ]

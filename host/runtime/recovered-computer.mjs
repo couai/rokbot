@@ -107,7 +107,10 @@ export async function installRecoveredComputer(library, directory) {
       }
     };
   }
+  // `bindings` is what the library's installRecoveredComputer reports; the classes a per-box SandBox is
+  // built from (LoopbackSandBox, buildHostShellArgs, ...) are the constructed ones (host.mjs, box-router).
   return { installed: true, factoryLifetime: 'Once per Host process, before Harness and Host construction',
-    bindings, sharedBindings: library.computerRecoveryPlan.modules.flatMap(module => module.sharedExports ?? []),
+    bindings, classes: constructed.bindings,
+    sharedBindings: library.computerRecoveryPlan.modules.flatMap(module => module.sharedExports ?? []),
     modules: constructed.modules, originalDependencyCount: constructed.originalDependencyCount, deployment };
 }

@@ -124,8 +124,19 @@ async function listWithIndex(dataDir, agentId, index, readLibraryFile = readHand
 }
 /** Read-only helper shared with Host task setup. Paths belong to the Host filesystem, not the execution Box. */
 export async function listAgentLibraryFiles(dataDir, agentId, { readLibraryFile } = {}) {
+  let effectiveDir = dataDir;
+  const tenants = await readJson(join(dataDir, "tenants.json"), null);
+  const ownerId = tenants?.botOwners?.[agentId]?.ownerId;
+  if (typeof ownerId === "string" && /^[a-z0-9][a-z0-9_-]{1,62}$/.test(ownerId)) {
+    effectiveDir = join(dataDir, "tenants", ownerId);
+  } else if (tenants?.migration?.status === "completed") {
+    const primary = typeof tenants.primaryUserId === "string" && /^[a-z0-9][a-z0-9_-]{1,62}$/.test(tenants.primaryUserId)
+      ? tenants.primaryUserId
+      : "default";
+    effectiveDir = join(dataDir, "tenants", primary);
+  }
   const index = await readJson(
-    join(dataDir, "library-index.json"),
+    join(effectiveDir, "library-index.json"),
     emptyIndex(),
   );
   check(
@@ -133,7 +144,7 @@ export async function listAgentLibraryFiles(dataDir, agentId, { readLibraryFile 
     500,
     "资料库索引格式错误",
   );
-  return listWithIndex(dataDir, agentId, index, readLibraryFile);
+  return listWithIndex(effectiveDir, agentId, index, readLibraryFile);
 }
 export class Library {
   constructor(dataDir) {
@@ -143,6 +154,51 @@ export class Library {
       join(dataDir, "library-index.json"),
       emptyIndex(),
     );
+    this.userLibraries = new Map();
+    this.userLoads = new Map();
+  }
+  async forUser(userId = "default") {
+    check(
+      typeof userId === "string" && /^[a-z0-9][a-z0-9_-]{1,62}$/.test(userId),
+      400,
+      "用户 ID 无效",
+    );
+    let lib = this.userLibraries.get(userId);
+    if (!lib) {
+      lib = new Library(join(this.dataDir, "tenants", userId));
+      this.userLibraries.set(userId, lib);
+    }
+    if (!lib.index.value) {
+      let pending = this.userLoads.get(userId);
+      if (!pending) {
+        pending = lib.load().finally(() => this.userLoads.delete(userId));
+        this.userLoads.set(userId, pending);
+      }
+      await pending;
+    }
+    return lib;
+  }
+  async removeUser(userId) {
+    check(
+      typeof userId === "string" && /^[a-z0-9][a-z0-9_-]{1,62}$/.test(userId),
+      400,
+      "用户 ID 无效",
+    );
+    if (userId === "default") return;
+    const pending = this.userLoads.get(userId);
+    if (pending) await pending.catch(() => {});
+    const lib = this.userLibraries.get(userId);
+    if (lib) {
+      await Promise.all([lib.tail, lib.index.tail]).catch(() => {});
+      this.userLibraries.delete(userId);
+    }
+  }
+  async flush() {
+    await Promise.all([
+      this.tail,
+      this.index.tail,
+      ...[...this.userLibraries.values()].flatMap((lib) => [lib.tail, lib.index.tail]),
+    ]);
   }
   async load() {
     await this.index.load();

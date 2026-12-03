@@ -12,9 +12,14 @@ import {
 /** Map a box daemon endpoint onto the split-mode execution gateway URL.
  *  Primary exec (1337) -> /exec, window router (1339) -> /windows,
  *  fork exec-daemons (14000+) -> /exec-fork/<index>. Local mode (no URL) is unchanged.
+ *  When `endpoint.executionUrl` is explicitly provided (`string` or `null`), it overrides
+ *  the process-wide `ROKBOT_EXECUTION_URL` so multiple boxes can coexist in one Host process.
  */
 export function executionGatewayBaseUrl(endpoint, env = process.env) {
-  const root = (env.ROKBOT_EXECUTION_URL ?? env.GROKBOT_EXECUTION_URL)?.trim().replace(/\/+$/, '');
+  const perEndpoint = endpoint?.executionUrl;
+  const root = perEndpoint !== undefined
+    ? (typeof perEndpoint === 'string' ? perEndpoint.trim().replace(/\/+$/, '') : '')
+    : (env.ROKBOT_EXECUTION_URL ?? env.GROKBOT_EXECUTION_URL)?.trim().replace(/\/+$/, '');
   if (!root) return `http://${endpoint.host}:${endpoint.port}`;
   const port = Number(endpoint.port);
   if (port === 1339) return `${root}/windows`;
@@ -356,6 +361,26 @@ export async function openExportFileViaConnect({
 }
 
 function resolveExecExportUrl(box, env) {
+  if (typeof box?.primaryEndpoint === 'function') {
+    const ep = box.primaryEndpoint();
+    if (ep?.executionUrl !== undefined) {
+      const root = typeof ep.executionUrl === 'string' ? ep.executionUrl.trim().replace(/\/+$/, '') : '';
+      if (root) {
+        return {
+          url: `${root}/exec/agent.v1.ControlService/ExportFile`,
+          token: ep.authToken ?? box?.authToken ?? box?.options?.authToken ?? 'local',
+          headers: ep.headers ?? {},
+        };
+      }
+      if (ep.host && ep.port) {
+        return {
+          url: `http://${ep.host}:${ep.port}/agent.v1.ControlService/ExportFile`,
+          token: ep.authToken ?? box?.authToken ?? box?.options?.authToken ?? 'local',
+          headers: ep.headers ?? {},
+        };
+      }
+    }
+  }
   const execUrl = (env?.ROKBOT_EXECUTION_URL ?? env?.GROKBOT_EXECUTION_URL)?.trim();
   if (execUrl) {
     const edgeCookie = (env?.ROKBOT_EXECUTION_COOKIE ?? env?.GROKBOT_EXECUTION_COOKIE)?.trim();
@@ -918,4 +943,152 @@ export function installRemoteBoxAdapter(bindings, original, env = process.env, e
   const executionUrl = (env.ROKBOT_EXECUTION_URL ?? env.GROKBOT_EXECUTION_URL)?.trim();
   bindings.formatSandBoxStartupSummary = () => `[sand-host] remote execution desktop: ${host}${executionUrl ? ` via ${executionUrl}` : ''}`;
   return { mode: 'remote-exec', host, maxDownloadBytes };
+}
+
+/**
+ * The classes createSandBoxForConnection builds a per-box SandBox from. With the recovered core they
+ * are the constructed Computer/Box classes (`computer.classes`); `computer.bindings` is only what the
+ * library reports back and carries no LoopbackSandBox, which left every Bot without a runner ("LoopbackSandBox
+ * binding is required"). Without the recovered core, the bundled library's class and the original
+ * shell helpers.
+ */
+export function computerSandBoxBindings(computer, library, original = {}) {
+  const classes = computer?.classes;
+  if (typeof classes?.LoopbackSandBox === 'function') return classes;
+  return {
+    LoopbackSandBox: library?.LoopbackSandBox ?? original.LoopbackSandBox,
+    buildHostShellArgs: original.buildHostShellArgs ?? library?.buildHostShellArgs,
+  };
+}
+
+/**
+ * Construct an isolated per-box SandBox instance for a single BoxRegistry connection
+ * (`{ boxId, kind, host, execPort, executionUrl, token, edgeCookie, hasDesktop }`) without
+ * mutating `process.env`. Multiple boxes can coexist and run concurrently in one Host process.
+ */
+export function createSandBoxForConnection(connection, bindings, original, env = process.env) {
+  const { LoopbackSandBox, buildHostShellArgs } = bindings ?? {};
+  const { shellExecutorResource, writeExecutorResource, WriteArgs, BoxFileUnreadableError } = original ?? {};
+  if (!LoopbackSandBox) {
+    throw new Error('LoopbackSandBox binding is required to create a per-box SandBox');
+  }
+  const host = String(connection?.host || '127.0.0.1').trim();
+  const execPort = Number(connection?.execPort || 1337);
+  const executionUrl = connection?.executionUrl ? String(connection.executionUrl).trim().replace(/\/+$/, '') : null;
+  const authToken = String(connection?.token || (connection?.kind === 'local' ? 'local' : '')).trim();
+  const edgeCookie = String(connection?.edgeCookie || '').trim();
+  const baseHeaders = edgeCookie ? { cookie: edgeCookie } : {};
+  const hasDesktop = connection?.hasDesktop !== false;
+
+  class RoutedSandBox extends LoopbackSandBox {
+    constructor(options = {}) {
+      super({ ...options, host, authToken, homeDir: '/home/box' });
+      this.boxId = connection?.boxId ?? null;
+      this.boxKind = connection?.kind ?? 'remote';
+      this.executionUrl = executionUrl;
+      this.edgeCookie = edgeCookie;
+      this.hasDesktop = hasDesktop;
+    }
+
+    describe() {
+      return {
+        backend: executionUrl ? 'remote-exec' : 'local-box',
+        boxId: this.boxId,
+        kind: this.boxKind,
+        host,
+        ...(executionUrl ? { executionUrl } : { execPort }),
+      };
+    }
+
+    primaryEndpoint() {
+      return {
+        host,
+        port: execPort,
+        authToken: authToken || 'local',
+        executionUrl,
+        headers: { ...baseHeaders },
+      };
+    }
+
+    async openDownloadStream(ctx, agentId, boxPath, options = {}) {
+      const resolved = posix.resolve('/workspace', boxPath);
+      await this.assertFileReadAllowed(resolved);
+      const limit = minByteLimit(options.maxBytes, resolveMaxTransferBytes(env));
+      const exportEndpoint = (resolved === '/workspace' || resolved.startsWith('/workspace/'))
+        ? resolveExecExportUrl(this, env)
+        : null;
+      if (exportEndpoint) {
+        try {
+          await this.ensureReady(ctx, agentId);
+          return await openExportFileViaConnect({
+            url: exportEndpoint.url,
+            token: exportEndpoint.token,
+            headers: exportEndpoint.headers,
+            filePath: resolved,
+            workspaceRootPath: '/workspace',
+            maxBytes: limit,
+            signal: ctx?.signal,
+          });
+        } catch (error) {
+          if (ctx?.signal?.aborted) throw error;
+          if (error?.connectCode === 'not_found') {
+            const missing = new (BoxFileUnreadableError ?? Error)(`Remote file could not be read: ${resolved}`);
+            missing.code = 'ENOENT';
+            missing.cause = error;
+            throw missing;
+          }
+          if (/exceeds transfer size limit/i.test(error?.message ?? '')) throw error;
+        }
+      }
+      if (!buildHostShellArgs || !shellExecutorResource) {
+        throw new Error('Remote Box dependencies are missing for shell download fallback');
+      }
+      return await openShellDownloadStream({
+        ctx,
+        box: this,
+        agentId,
+        resolved,
+        buildHostShellArgs,
+        shellExecutorResource,
+        BoxFileUnreadableError: BoxFileUnreadableError ?? Error,
+        maxBytes: limit,
+      });
+    }
+
+    async uploadFileStream(ctx, agentId, boxPath, chunkIterable, options = {}) {
+      const limit = minByteLimit(options.maxBytes, resolveMaxTransferBytes(env));
+      await uploadStreamViaExecDaemon({
+        ctx,
+        box: this,
+        agentId,
+        boxPath,
+        chunkIterable,
+        buildHostShellArgs,
+        shellExecutorResource,
+        writeExecutorResource,
+        WriteArgs,
+        expectedBytes: options.expectedBytes,
+        getExpectedDigest: options.getExpectedDigest,
+        chunkBytes: options.chunkBytes,
+        maxBytes: limit,
+      });
+    }
+
+    async downloadFile(ctx, agentId, boxPath, options = {}) {
+      const stream = await this.openDownloadStream(ctx, agentId, boxPath, options);
+      const parts = [];
+      let total = 0;
+      try {
+        for await (const chunk of stream.chunks()) {
+          parts.push(chunk);
+          total += chunk.length;
+        }
+      } finally {
+        await stream.close?.().catch(() => {});
+      }
+      return Buffer.concat(parts, total);
+    }
+  }
+
+  return new RoutedSandBox();
 }

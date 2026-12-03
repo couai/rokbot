@@ -53,8 +53,11 @@ code.addEventListener('input', () => { if (!message.hidden) say(''); });
 form.addEventListener('submit', async event => {
   event.preventDefault();
   if (composing) return;
-  const credential = buildWebPairCredential(code.value);
-  if (!credential) { say(t('请输入 6 位配对码或管理员密码。')); code.focus(); return; }
+  const username = $('#web-username')?.value?.trim() || '';
+  const credential = username
+    ? (code.value ? { username, password: code.value } : null)
+    : buildWebPairCredential(code.value);
+  if (!credential) { say(t('请输入账号密码或 6 位配对码。')); code.focus(); return; }
   $('.auth-talk').classList.add('pending');
   $('#web-submit').disabled = true;
   try {
@@ -78,6 +81,34 @@ $('#web-logout').addEventListener('click', async () => {
   $('#web-logout').disabled = true;
   try { await call('/web/api/logout', {}); location.reload(); }
   catch (error) { note(error.message); $('#web-logout').disabled = false; }
+});
+const pwForm = $('#web-password-form'), pwMsg = $('#web-password-message');
+const sayPw = text => { if (!pwMsg) return; pwMsg.textContent = text; pwMsg.hidden = !text; };
+$('#web-password-toggle')?.addEventListener('click', () => {
+  if (!pwForm) return;
+  pwForm.hidden = !pwForm.hidden;
+  sayPw('');
+  if (!pwForm.hidden) $('#web-current-password')?.focus();
+});
+pwForm?.addEventListener('submit', async event => {
+  event.preventDefault();
+  const currentPassword = $('#web-current-password')?.value || '';
+  const newPassword = $('#web-new-password')?.value || '';
+  const confirmPassword = $('#web-confirm-password')?.value || '';
+  if (newPassword !== confirmPassword) { sayPw(t('两次输入的新密码不一致。')); return; }
+  const submitBtn = $('#web-password-submit');
+  if (submitBtn) submitBtn.disabled = true;
+  sayPw('');
+  try {
+    await call('/web/api/password', { currentPassword, newPassword });
+    pwForm.reset();
+    pwForm.hidden = true;
+    note(t('密码已更新，下次登录请使用新密码。'));
+  } catch (error) {
+    sayPw(error.message);
+  } finally {
+    if (submitBtn) submitBtn.disabled = false;
+  }
 });
 $('#web-open').href = next();
 

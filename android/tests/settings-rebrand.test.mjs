@@ -217,7 +217,7 @@ test(
     const meta = JSON.parse(paired.gatewayTemplateJson.toString('utf8'));
     assert.equal(meta.templateSha256, crypto.createHash('sha256').update(paired.gatewayTemplateHbc).digest('hex'));
     assert.equal(meta.bodyOffset, 41996148);
-    assert.equal(meta.bodyLengthOffset, 42023192);
+    assert.equal(meta.bodyLengthOffset, 42023244);
     assert.ok(footerOk(paired.gatewayTemplateHbc));
     assert.ok(footerOk(paired.buffer));
 

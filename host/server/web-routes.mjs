@@ -11,7 +11,7 @@ import { join } from 'node:path';
 import { check, cookie, HttpError, jsonBody, sendJson } from './security.mjs';
 import { webManifest } from './web-client.mjs';
 
-const WEB_DEVICE_PATHS = /^(\/(local\/(device(\/push\/test)?|profile|status|usage(\/report)?|model(\/(?:catalog|test))?|files(\/content)?|canvases(\/[0-9a-f-]{36}(\/(visibility|link))?)?|computers|connectors(\/.*)?|notification-settings(\/events)?|mobile-rpc\/.*|audio\/transcriptions|voice\/(status|session)|suggestions(\/(settings|complete|phrases(\/(reorder|[A-Za-z0-9_-]{1,64}))?))?)|vnc\/(desktop|fork)\/.*|connect\/(status|attachment)|notifications(\/events)?|api\/[a-zA-Z][a-zA-Z0-9]*|events|avatars\/[^/]+))$/;
+const WEB_DEVICE_PATHS = /^(\/(local\/(account\/password|device(\/push\/test)?|profile|status|usage(\/report)?|model(\/(?:catalog|test))?|files(\/content)?|canvases(\/[0-9a-f-]{36}(\/(visibility|link))?)?|computers|connectors(\/.*)?|notification-settings(\/events)?|mobile-rpc\/.*|audio\/transcriptions|voice\/(status|session)|suggestions(\/(settings|complete|phrases(\/(reorder|[A-Za-z0-9_-]{1,64}))?))?)|vnc\/(desktop|fork)\/.*|connect\/(status|attachment)|notifications(\/events)?|api\/[a-zA-Z][a-zA-Z0-9]*|events|avatars\/[^/]+))$/;
 const VNC_SCRIPT = /^\/vnc\/(desktop|fork)\/__rokbot-(vnc-bridge|vnc-preload)\.js$/;
 const VNC_DISPLAY = /^\/vnc\/(desktop|fork)\/__rokbot-vnc-display$/;
 
@@ -68,11 +68,15 @@ export function createWebRoutes({ viewers = {},
 
     if (method === 'GET' && path === '/web/api/session') {
       const signedIn = webClient.browserDevice(request), status = webClient.status();
+      const user = signedIn?.device?.userId ? auth.user(signedIn.device.userId) : null;
       return sendJson(response, 200, {
         available: status.available,
         rendererVersion: status.rendererVersion,
         paired: Boolean(signedIn),
         deviceName: signedIn?.device.name ?? null,
+        userId: signedIn?.device.userId ?? null,
+        username: user?.username ?? null,
+        role: signedIn?.device.role ?? null,
         secure: origin.startsWith('https:'),
       });
     }
@@ -82,17 +86,18 @@ export function createWebRoutes({ viewers = {},
       check(webClient.available, 404, '网页版未启用');
       limiter.check(`pair:${request.socket.remoteAddress}`, 6);
       limiter.check('pair:global', 60);
-      const { pairingKey, password, deviceName, clientDeviceId } = await jsonBody(request);
+      const { pairingKey, password, username, deviceName, clientDeviceId } = await jsonBody(request);
       const pairInput = { deviceName, clientDeviceId };
       if (pairingKey !== undefined && pairingKey !== null) pairInput.pairingKey = pairingKey;
       if (password !== undefined && password !== null) pairInput.password = password;
+      if (username !== undefined && username !== null) pairInput.username = username;
       const previous = webClient.browserDevice(request);
       const result = await auth.pair(pairInput, { web: true });
       // Signing in again replaces this browser's earlier device instead of leaving it behind.
       if (previous && previous.device.id !== result.deviceId) await revokeDevice(previous.device.id);
       if (cleanupPairedResult) await cleanupPairedResult(result);
       response.setHeader('set-cookie', webClient.sessionCookie(result.token, origin));
-      return sendJson(response, 201, { ok: true, deviceId: result.deviceId });
+      return sendJson(response, 201, { ok: true, deviceId: result.deviceId, userId: result.userId });
     }
     if (method === 'POST' && path === '/web/api/ticket') {
       // "Open in this browser" on the admin page: its one-time ticket instead of a pairing code.
@@ -100,13 +105,26 @@ export function createWebRoutes({ viewers = {},
       fromPage();
       check(webClient.available, 404, '网页版未启用');
       limiter.check(`web-ticket:${request.socket.remoteAddress}`, 10);
-      const { deviceName, clientDeviceId } = webClient.redeemTicket((await jsonBody(request)).ticket);
-      // A browser that is already signed in keeps its device instead of gaining another.
-      if (webClient.browserDevice(request)) return sendJson(response, 200, { ok: true });
-      const result = await auth.addWebDevice(deviceName, { clientDeviceId });
+      const { deviceName, clientDeviceId, userId = 'default' } = webClient.redeemTicket((await jsonBody(request)).ticket);
+      const existing = webClient.browserDevice(request);
+      // A browser already signed in as the same user keeps its device; switching user replaces it.
+      if (existing && (existing.device.userId ?? 'default') === (userId ?? 'default')) {
+        return sendJson(response, 200, { ok: true, userId: existing.device.userId });
+      }
+      if (existing) await revokeDevice(existing.device.id);
+      const result = await auth.addWebDevice(deviceName, { clientDeviceId, userId });
       if (cleanupPairedResult) await cleanupPairedResult(result);
       response.setHeader('set-cookie', webClient.sessionCookie(result.token, origin));
-      return sendJson(response, 201, { ok: true, deviceId: result.deviceId });
+      return sendJson(response, 201, { ok: true, deviceId: result.deviceId, userId: result.userId });
+    }
+    if (method === 'POST' && path === '/web/api/password') {
+      fromPage();
+      const signedIn = webClient.browserDevice(request);
+      check(signedIn, 401, '请先登录网页版');
+      limiter.check(`change-password:${signedIn.device.userId}`, 10);
+      const { currentPassword, newPassword } = await jsonBody(request, 4096);
+      await auth.changePassword(signedIn.device.userId, currentPassword, newPassword);
+      return sendJson(response, 200, { ok: true });
     }
     if (method === 'POST' && path === '/web/api/logout') {
       fromPage();

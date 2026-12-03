@@ -9,27 +9,39 @@ const readJson = async filename => JSON.parse(await readFile(filename, 'utf8'));
 const VERSION = /^\d+\.\d+\.\d+$/;
 const newestFirst = (a, b) => b.supported.version.localeCompare(a.supported.version, 'en', { numeric: true });
 
-// supported.json and recipes/ beside this file follow the recommended macOS release. Older
-// releases that still build (the fallback) keep their pins and recipes in a directory named
-// after their version.
+// supported.json and recipes/ beside this file follow the recommended macOS release. Every
+// other release keeps its pins in `<version>.supported.json` and its recipes and notification
+// policy in a `<version>/` directory. A record that names no recipes directory (recipesDir:
+// null) opts out of recipes entirely.
 export async function macInputs(version, root = desktop) {
   if (!VERSION.test(version)) throw new Error(`Invalid macOS version: ${version}`);
   const current = await readJson(path.join(root, 'supported.json'));
   const directory = current.version === version ? root : path.join(root, version);
-  const supported = directory === root ? current : await readJson(path.join(directory, 'supported.json')).catch(error => {
-    if (error.code === 'ENOENT') throw new Error(`No macOS ${version} inputs under mac/patchers/desktop.`);
+  const flatPin = path.join(root, `${version}.supported.json`);
+  let fromFlat = false;
+  const supported = directory === root ? current : await readJson(path.join(directory, 'supported.json'))
+    .catch(() => { fromFlat = true; return readJson(flatPin); }).catch(error => {
+    if (error.code === 'ENOENT' && error.path?.endsWith('supported.json')) throw new Error(`No macOS ${version} inputs under mac/patchers/desktop.`);
     throw error;
   });
   if (supported.version !== version) throw new Error(`macOS inputs in ${directory} are for ${supported.version}, not ${version}.`);
-  return { directory, supported };
+  // A flat <version>.supported.json has no directory of its own; its recipes (if any) sit in <version>/.
+  const recipesRoot = fromFlat ? path.join(root, version) : directory;
+  const recipesDir = supported.recipesDir === null ? null : path.join(recipesRoot, 'recipes');
+  return { directory, supported, recipesDir };
 }
 
 /** Every macOS release with pins and recipes, the recommended one first. */
 export async function macReleases(root = desktop) {
   const current = await macInputs((await readJson(path.join(root, 'supported.json'))).version, root);
-  const older = [];
-  for (const entry of await readdir(root, { withFileTypes: true }))
-    if (entry.isDirectory() && VERSION.test(entry.name)) older.push(await macInputs(entry.name, root));
+  const older = [], seen = new Set();
+  for (const entry of await readdir(root, { withFileTypes: true })) {
+    // A release may appear as <version>/ and as a flat <version>.supported.json; list it once.
+    const name = entry.isDirectory() && VERSION.test(entry.name) ? entry.name
+      : entry.name.endsWith('.supported.json') && VERSION.test(entry.name.slice(0, -'.supported.json'.length)) ? entry.name.slice(0, -'.supported.json'.length)
+      : null;
+    if (name && !seen.has(name)) { seen.add(name); older.push(await macInputs(name, root)); }
+  }
   return [current, ...older.sort(newestFirst)];
 }
 

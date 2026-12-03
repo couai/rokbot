@@ -6,7 +6,7 @@ import { adminCommand } from './lib/admin.mjs';
 import { doctorCommand } from './lib/doctor.mjs';
 import { COMMAND_HELP, helpFor, MAIN_HELP } from './lib/help.mjs';
 import { initCommand } from './lib/init.mjs';
-import { downCommand, logsCommand, rollbackCommand, statusCommand, upCommand, updateCommand } from './lib/ops.mjs';
+import { downCommand, logsCommand, rollbackCommand, statusCommand, tenantsCommand, upCommand, updateCommand } from './lib/ops.mjs';
 import { packCommand } from './lib/pack.mjs';
 import { CliError, err, out, REPO_ROOT } from './lib/util.mjs';
 
@@ -19,6 +19,7 @@ export const COMMANDS = {
   update: updateCommand,
   rollback: rollbackCommand,
   admin: adminCommand,
+  tenants: tenantsCommand,
   doctor: doctorCommand,
   pack: packCommand,
 };

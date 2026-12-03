@@ -94,7 +94,7 @@ python3 deploy.py setup-key  # 显示一次性初始化密钥，下一步要用
 ### 2. 设置管理员，接上模型
 
 1. 用浏览器打开 `http://127.0.0.1:18080/admin`，输入上一步的初始化密钥，设置管理员密码（12–128 位）。
-2. 进入「对话模型」，添加模型服务：选择接口格式，填写 Base URL 和 API Key。
+2. 进入「模型与对外 → 模型」，添加模型服务：选择接口格式，填写 Base URL 和 API Key。
 3. 读取模型列表，创建模型档案并测试连接，再把它设为默认路由。
 
 ### 3. 打开网页版，开始对话
@@ -114,8 +114,9 @@ node web/patchers/patch.mjs --upload http://127.0.0.1:18080
 
 | 想做的事 | 做法 |
 | --- | --- |
-| 用桌面或手机客户端 | 按下方[获取客户端](#获取客户端)生成并安装，再到管理页「设备与通知」创建 6 位配对码，在客户端里填 Host 地址和配对码 |
+| 用桌面或手机客户端 | 按下方[获取客户端](#获取客户端)生成并安装，再到管理页「电脑与设备 → 设备与配对」创建 6 位配对码，在客户端里填 Host 地址和配对码 |
 | 在别的设备上用网页版 | 浏览器打开 `Host 地址/web/`（本机是 `http://127.0.0.1:18081/web/`），用 6 位配对码登录 |
+| 多个人共用一台 Host | 管理员在「系统 → 用户」建号或发邀请链接，成员各用自己的 Bot、记忆和设备互不可见；见[多用户指南](docs/multi-tenant.md) |
 | 从外面连回自己的 Host | 在管理页「远程访问」开启内置的 Tailcat 组网，或使用 Tailscale、HTTPS 反向代理，见[常见问题](docs/faq.md) |
 | 更新 | 在 `rokbot-src` 里 `git pull --ff-only`，再到 `host/` 运行 `python3 deploy.py update`，它先构建新版本，再备份数据并切换 |
 | 备份 | `python3 deploy.py backup`，恢复步骤见[运维手册](docs/AI-INSTALL.md) |
@@ -191,21 +192,50 @@ rokbot --version
 <details>
 <summary><img src="docs/images/icons/server.svg" width="18" height="18" alt="" /> <strong>自部署与数据</strong>：数据和 API Key 都留在自己的机器上，模型自选，6 个场景路由加备用模型</summary>
 
-<img src="site/img/admin-models.webp" width="420" align="right" alt="管理页「对话模型」：模型服务、档案与默认路由" />
+<img src="site/img/admin-models.webp" width="420" align="right" alt="管理页「模型与对外 → 模型」：模型服务、档案与默认路由" />
 
 - **数据在自己的机器上**：Host 和执行桌面以 Docker 跑在你的服务器上，对话、文件、配置和 API Key 都存在本地数据卷，全端关闭遥测。
 - **模型自己选**：兼容 OpenAI Chat Completions、OpenAI Responses 和 Anthropic Messages，接哪家服务、用哪个模型由你决定。
 - **场景模型路由**：输入建议、上下文压缩、记忆提取、自动审核、子 Agent、定时任务 6 个场景可以各用一个模型和思考强度，单个 Bot 也能单独指定。
 - **主模型挂了自动切备用**：每条路由最多 8 个备用模型，主模型出错时自动切换，已经开始输出的回复不会中途换模型。
 - **从 Grok Bot 迁移**：一键读取本机 Grok Bot 数据，或复制迁移 prompt 让 Grok Bot 导出记忆、技能和例程，预览后导入，可重复执行不产生重复，详见[迁移指南](docs/migrate-from-grokbot.md)。
-- **管理后台分页**：管理后台按概览、模型、用量、客户端、设备、Bot、账号、系统分成独立页面，左侧导航，每页只加载自己的模块，窄屏下折叠为菜单。
-- **无需云端账号**：用 6 位一次性配对码接入，外网访问可用内置的 Tailcat 组网、Tailscale 或 HTTPS 反向代理。
+- **管理后台分组导航与视觉统一**：管理后台按「日常 / Bot / 电脑与设备 / 模型与对外 / 系统」5 大分组组织为 24 个一级页面（每页最多 2 个 Tab，语音、图片与视频、联网工具、用户均独立成页），每页只加载自己的模块，窄屏下折叠为菜单。
+- **无需云端账号**：用 6 位一次性配对码接入，外网访问可用内置的 Tailcat 组网、Tailscale 或 HTTPS 反向代理；若宿主机运行了原生 launchd Tailcat 节点并设置 `ROKBOT_TAILCAT_EXTERNAL_DIR`，后台「远程访问」会只读展示该节点的状态、连接链接与二维码。
 
 <br clear="right" />
 
 <table>
   <tr>
     <td align="center"><img src="docs/images/readme/android-migrate.webp" width="200" alt="安卓客户端「从 Grok Bot 迁移」页面" /><br /><sub>从 Grok Bot 迁移</sub></td>
+    <td align="center"><img src="site/img/admin-network-external.webp" width="380" alt="管理后台「远程访问」显示宿主机外部 Tailcat 节点" /><br /><sub>远程访问（外部 Tailcat 节点）</sub></td>
+  </tr>
+</table>
+
+</details>
+
+<details>
+<summary><img src="docs/images/icons/users.svg" width="18" height="18" alt="" /> <strong>多用户与三档 Box 模式</strong>：一台 Host 多人共用，数据隔离、邀请入门、可逆回滚</summary>
+
+<img src="site/img/admin-tenant-users.webp" width="420" align="right" alt="管理后台「系统 → 用户」里的用户列表与 Box 状态" />
+
+- **怎么开**：升级最新版 Host 后首次启动会自动将存量 Bot、记忆与资料库幂等迁入主管理员（`default`）名下；管理员进入后台「系统 → 用户」即可添加用户、生成邀请链接，并在顶部配置 Box 分配模式（切换立即生效，无需重启 Host）。
+- **成员怎么进来与权限边界**：
+  - 管理员直接创建账号（可选 `member` / `admin` 与 Box 配额），或生成**单次有效邀请链接**（`/invite/<token>`）让对方自助设用户名和密码；也可为成员签发专属 6 位配对码。
+  - 成员用账号密码或配对码登录网页版（`/web/login`）、桌面端或手机客户端，并可自助改密；**普通成员不能登录 Host 管理后台**（返回 403 `member-console-closed` 并提示网页版入口）。
+  - 成员只读继承管理员配置的模型路由、媒体、语音等 Host 级设置（`/local/model` 与 Instabox 接入接口均禁止成员调用）；跨用户访问他人的 Bot、会话、记忆与转录一律返回 **404**。
+- **三档 Box 模式怎么选**：
+  - `shared`（共享模式 / 省资源）：全 Host 共用单个容器 `rokbot-tenant-box-shared`，通过命名卷 `/data/users`（`0711`）、独立非 root POSIX UID（`20000–59999`）与每用户 `0700` 目录隔离文件系统；适合硬件资源有限的多人场景。
+  - `per-user`（每用户独立模式，默认）：按需为每人拉起独立容器与独立 Docker bridge 网络，支持 `2 核 4G`（`standard`）/`4 核 8G`（`high`）配额、空闲自动停止与并发排队（`maxRunning`），停止或删号会一并清理容器与独立网络。
+  - `advanced`（进阶模式）：支持本地容器池或外接 `ROKBOT_BOX_MANAGER_URL` 远端管理服务，超出 `maxContainers` 时返回 **202** `queued` 进入 FIFO 排队并在空位释放后自动拉起，支持按用户覆盖规格或指定独立主机。
+  - 标准加固镜像模式未挂载 Docker socket 且未配置 `ROKBOT_BOX_MANAGER_URL` 时，启动 Box 会返回带原因码与修法的 **503** 提示（不再 500）。
+- **回滚怎么做**：运行 `rokbot tenants status` 查看迁移状态；需要退回单用户路径时运行 `rokbot tenants rollback` 把全部用户数据合并回旧路径并持久化 `rolled_back`（非主用户重名记忆/笔记写入 `merged-from-<id>/` 不覆盖主管理员文件），恢复多租户时再执行 `rokbot tenants migrate`。详见[多用户指南](docs/multi-tenant.md)与[排障手册](docs/multi-tenant-troubleshooting.md)。
+
+<br clear="right" />
+
+<table>
+  <tr>
+    <td align="center"><img src="site/img/admin-tenant-box-mode.webp" width="380" alt="管理后台多租户 Box 三档分配模式选择器" /><br /><sub>Box 三档分配模式</sub></td>
+    <td align="center"><img src="site/img/admin-tenant-box-quota.webp" width="380" alt="管理后台单用户 Box 配额与运行状态弹窗" /><br /><sub>单用户 Box 配额与状态</sub></td>
   </tr>
 </table>
 
@@ -325,12 +355,18 @@ rokbot --version
 <img src="site/img/desktop-live-vnc.webp" width="420" align="right" alt="桌面端实时查看并接管 Bot 的电脑" />
 
 - **Bot 的电脑**：内置 Linux 桌面容器，Bot 在里面操作时你可以通过 VNC 实时查看和接管。
-- **远程执行节点**：内置桌面也可以换成一台远程 Linux 机器，在管理页「执行环境」配置。
-- **操作你的电脑**：Bot 可以在 Mac 上执行命令和操作图形界面，在 Windows 上执行本机命令。
+- **远程执行节点、多 Box 注册表与 Instabox 一键接入**：在管理页「电脑与设备 → 执行环境」可注册多台本地、远程或 Instabox 执行后端，支持按 Bot 单独绑定 `executionBoxId` 或设为 `none`（No-Box 模式，纯本机执行、绝不静默回退）；也可直接填入 Instabox API Key（仅内存使用、不落盘）一键完成云电脑准备、宿主直起 box 安装、私有 18443 端口发布与边缘 Cookie 写入。
+- **操作你的电脑**：Bot 可以在 Mac 上执行命令和操作图形界面，在 Windows 上执行本机命令（桌面端支持图片查看器右键「复制图片 / 图片另存为」与批量下载灯箱）。
 - **不用开端口**：由客户端主动连接 Host，你的电脑不需要对外开放端口；敏感操作先经自动审核和审批卡片。
 - **读文件不限目录**：Bot 读取你电脑上的文件、列目录、把文件复制到 Bot 的电脑，不限于某个目录（SSH/GPG 密钥、云服务和 GitHub 命令行凭据、钥匙串、浏览器密码与 Cookie、凭据文件和 RokBot 自己的登录数据除外，经符号链接也读不到）。写入、删除和复制到你电脑上的文件仍先经审批或自动审核。
 
 <br clear="right" />
+
+<table>
+  <tr>
+    <td align="center"><img src="site/img/admin-instabox.webp" width="420" alt="管理后台「执行环境」中的 Instabox 一键接入表单" /><br /><sub>Instabox 一键接入</sub></td>
+  </tr>
+</table>
 
 </details>
 
@@ -343,7 +379,7 @@ rokbot --version
 
 </details>
 
-完整功能说明见 [docs/features.md](docs/features.md)，更多截图见 [界面截图](docs/screenshots.md)，最近的更新见 [2026-11-27 更新说明](docs/releases/2026-11-27.md)。
+完整功能说明见 [docs/features.md](docs/features.md)，更多截图见 [界面截图](docs/screenshots.md)，最近的更新见 [2026-12-03 更新说明](docs/releases/2026-12-03.md)。
 
 ## 新方向与路线图
 
@@ -376,11 +412,14 @@ rokbot --version
 | [docs/cli.md](docs/cli.md) | rokbot 命令行：部署、管理员、环境检查、更新回滚、打包 |
 | [docs/migrate-from-grokbot.md](docs/migrate-from-grokbot.md) | 从 Grok Bot 迁移 Bot、记忆、技能、例程与聊天记录 |
 | [docs/usage-report.md](docs/usage-report.md) | 用量报表接口与界面结构 |
+| [docs/multi-tenant.md](docs/multi-tenant.md) | 一台 Host 供多人使用：角色、隔离、迁移与回滚、box、已知局限 |
+| [docs/multi-tenant-troubleshooting.md](docs/multi-tenant-troubleshooting.md) | 多用户排障手册：box 503、回滚路径、成员 403 与常用诊断命令 |
 | [docs/deployment.md](docs/deployment.md) | 部署步骤、脚本参数、初始化与模型配置 |
 | [docs/clients.md](docs/clients.md) | 支持版本、各端构建命令与 Host 分发 |
 | [docs/architecture-overview.md](docs/architecture-overview.md) | 架构概览 |
 | [docs/faq.md](docs/faq.md) | 常见问题与分发合规说明 |
-| [docs/releases/2026-11-27.md](docs/releases/2026-11-27.md) | 2026-11-27 更新说明 |
+| [docs/releases/2026-12-03.md](docs/releases/2026-12-03.md) | 2026-12-03 更新说明（后台 5 组 24 页导航与视觉升级、多 Box 按 Bot 路由/No-Box、图片与上下文提速、客户端修复） |
+| [docs/releases/2026-12-02.md](docs/releases/2026-12-02.md) | 2026-12-02 更新说明（多租户、Box 三档、Instabox、外部 Tailcat 与客户端修复） |
 | [docs/AGENT_DEPLOY.md](docs/AGENT_DEPLOY.md) | 写给 AI 编程助手的部署手册 |
 | [docs/AI-INSTALL.md](docs/AI-INSTALL.md) | `host/deploy.py` 部署、日常运维与备份恢复 |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 完整技术架构与目录结构 |

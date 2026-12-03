@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, statSync, lstatSync, readlinkSync } from 'node:fs';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -267,6 +267,88 @@ test('admin: needs an instance', () => {
   const result = cli(['admin', '--status']);
   assert.equal(result.code, 1);
   assert.match(result.stderr, /rokbot init/);
+});
+
+test('tenants: unknown subcommand is refused and status needs an instance', () => {
+  const home = path.join(os.tmpdir(), `rokbot-no-instance-${process.pid}`);
+  const unknown = cli(['tenants', 'bogus', '--home', home]);
+  assert.equal(unknown.code, 2);
+  assert.match(unknown.stderr, /未知子命令/);
+  // requireState fails before any Docker call when the instance is missing.
+  assert.equal(cli(['tenants', 'status', '--home', home]).code, 1);
+});
+
+test('tenants: status, rollback and migrate parse tool stdout JSON and report per-user merges', async t => {
+  const root = await tempDir(t, 'rokbot-tenants-cli-');
+  const home = path.join(root, 'home');
+  const dataDir = path.join(root, 'data');
+  const hostDataDir = path.join(dataDir, 'runtime', 'host-data');
+  const binDir = path.join(root, 'bin');
+  await mkdir(home, { recursive: true });
+  await mkdir(path.join(hostDataDir, 'agents', 'bot-1'), { recursive: true });
+  await mkdir(binDir, { recursive: true });
+  await writeFile(path.join(home, 'rokbot.json'), JSON.stringify({ schema: 'rokbot-cli/v1', mode: 'image', project: 'rb-cli-test' }));
+  await writeFile(path.join(home, '.env'), 'ROKBOT_HOST_IMAGE=test-host:1\nROKBOT_BOX_IMAGE=test-box:1\n');
+  await writeFile(path.join(home, 'docker-compose.images.yml'), 'services:\n  host:\n    image: test-host:1\n');
+
+  const { TenantStore } = await import(path.join(repo, 'host/server/tenants.mjs'));
+  const store = await new TenantStore(dataDir, { hostDataDir }).load();
+  await store.ensureUserWorkspace('u_member1');
+  await writeFile(path.join(store.userMemoryDir('default'), 'default.md'), 'default mem\n');
+  await writeFile(path.join(store.userMemoryDir('u_member1'), 'member.md'), 'member mem\n');
+
+  const toolPath = path.join(repo, 'host/tools/host-tenant.mjs');
+  const fakeDocker = path.join(binDir, 'docker');
+  await writeFile(fakeDocker, `#!/usr/bin/env node
+import { spawnSync } from 'node:child_process';
+const args = process.argv.slice(2);
+if (args[0] === 'info') process.exit(0);
+if (args[0] === 'ps') { console.log('fake-host-cid'); process.exit(0); }
+if (args[0] === 'inspect') {
+  console.log(JSON.stringify([{ Image: 'test-host:1', State: { Running: true }, Mounts: [{ Destination: '/data', Type: 'volume', Name: 'rb-cli-test_host-data' }] }]));
+  process.exit(0);
+}
+if (args[0] === 'stop' || args[0] === 'start') process.exit(0);
+const idx = args.indexOf('tools/host-tenant.mjs');
+if (idx >= 0) {
+  const cmd = args[idx + 1];
+  const r = spawnSync(${JSON.stringify(process.execPath)}, [${JSON.stringify(toolPath)}, cmd, '--data-dir', ${JSON.stringify(dataDir)}], {
+    encoding: 'utf8',
+    env: { ...process.env, ROKBOT_HOST_DATA_DIR: ${JSON.stringify(hostDataDir)} },
+  });
+  process.stdout.write(r.stdout ?? '');
+  process.stderr.write(r.stderr ?? '');
+  process.exit(r.status ?? 1);
+}
+process.exit(0);
+`);
+  await chmod(fakeDocker, 0o755);
+  const env = { PATH: `${binDir}:${process.env.PATH}` };
+
+  const statusJson = cli(['tenants', 'status', '--json', '--home', home], { env });
+  assert.equal(statusJson.code, 0, statusJson.stderr);
+  const parsedStatus = JSON.parse(statusJson.stdout);
+  assert.equal(parsedStatus.status, 'completed');
+  assert.equal(parsedStatus.ownedBots, 1);
+
+  const statusText = cli(['tenants', 'status', '--home', home], { env });
+  assert.equal(statusText.code, 0, statusText.stderr);
+  assert.match(statusText.stdout, /多租户迁移状态：completed/);
+
+  const rollbackText = cli(['tenants', 'rollback', '-y', '--home', home], { env });
+  assert.equal(rollbackText.code, 0, rollbackText.stderr);
+  assert.match(rollbackText.stdout, /已回滚多租户迁移/);
+  assert.match(rollbackText.stdout, /default（主管理员）/);
+  assert.match(rollbackText.stdout, /u_member1/);
+
+  const rolledStatus = JSON.parse(cli(['tenants', 'status', '--json', '--home', home], { env }).stdout);
+  assert.equal(rolledStatus.status, 'rolled_back');
+
+  const migrateJson = cli(['tenants', 'migrate', '-y', '--json', '--home', home], { env });
+  assert.equal(migrateJson.code, 0, migrateJson.stderr);
+  const parsedMigrate = JSON.parse(migrateJson.stdout);
+  assert.equal(parsedMigrate.status, 'completed');
+  assert.equal(parsedMigrate.previousStatus, 'rolled_back');
 });
 
 // ---------- pack ----------

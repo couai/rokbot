@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSy
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { withLocalLibraryRunner } from './host-library-files.mjs';
-import { captureGroupSend, installLocalGroupTurns, isLocalGroupRoom } from './local-group-turns.mjs';
+import { captureGroupSend, installLocalGroupTurns, isLocalGroupRoom, runRoomRoutine } from './local-group-turns.mjs';
 import { BackgroundRecovery, pendingWakeFilePath, resolveBackgroundRecoveryConfig } from './background-recovery.mjs';
 import {
   promisesLaterReport,
@@ -55,6 +55,7 @@ import {
   logImageDeliveryFailure,
   readGeneratedImageBytes,
 } from './image-delivery.mjs';
+import { PRIMARY_USER_ID, VALID_USER_ID_RE, readAgentOwnerSync } from '../server/tenants.mjs';
 
 const patchedLibraries = new WeakSet();
 
@@ -173,8 +174,11 @@ function agentInboundWakeText(message) {
 /**
  * SendToAgent transport for the local runner: teammates on this Host are delivered
  * locally and woken; only federation `peer:` addresses go to the remote Host service.
+ * `groupTurn()` is the sender's current room turn (local-group-turns.mjs), if any: a message to a
+ * member of that room is posted to the room as an @mention, so the hand-off happens where the user
+ * can follow it and the member answers there on its own turn, instead of in a private 1:1.
  */
-export function createAgentMessageSender({ tm, fromAgentId, federation }) {
+export function createAgentMessageSender({ tm, fromAgentId, federation, canReach = () => true, groupTurn = () => null }) {
   return async function sendToAgent(toAgentId, text, images, priority) {
     const targetId = typeof toAgentId === 'string' ? toAgentId.trim() : '';
     const attached = Array.isArray(images) && images.length > 0 ? images : undefined;
@@ -189,12 +193,22 @@ export function createAgentMessageSender({ tm, fromAgentId, federation }) {
     }
 
     const roster = tm.roster?.listAgentsSync?.() ?? [];
-    const target = roster.find((agent) => agent.id === targetId);
+    // A Bot of another user of this Host is answered exactly like an id nobody has.
+    const target = roster.find((agent) => agent.id === targetId && canReach(agent.id));
     if (!target || target.isGroup || tm.sessions?.isAgentGone?.(targetId)) {
       return `No teammate with id ${targetId || '(empty)'} on this Host. Use an id from your teammates list.`;
     }
     if (tm.sessions?.isServerHostedAgent?.(targetId)) {
       return `Cannot message ${target.name}: it is hosted on the server, not on this Host.`;
+    }
+    const turn = groupTurn();
+    const roomMember = turn?.room?.members?.find?.((member) => member?.id === targetId);
+    if (roomMember && typeof turn.onRoomPost === 'function' && !attached) {
+      const body = typeof text === 'string' ? text.trim() : '';
+      if (!body) return 'The message is empty, so nothing was sent.';
+      turn.onRoomPost({ type: 'text', content: `@${roomMember.name} ${body}` });
+      return `${roomMember.name} is in this group, so this was posted to the room as "@${roomMember.name} ..." `
+        + 'instead of a private message. They will answer in the room on their own turn.';
     }
     const agentToAgent = tm.backgroundWakes?.agentToAgent;
     if (typeof agentToAgent?.receiveFromPeer !== 'function' || typeof agentToAgent.runAgentInboundWake !== 'function') {
@@ -216,8 +230,74 @@ export function createAgentMessageSender({ tm, fromAgentId, federation }) {
       : wake()).catch((error) => {
       tm.hostLog?.(`agent message wake for ${targetId} failed: ${error?.message ?? error}`, 'error');
     });
-    return `Delivered to ${target.name} (id: ${targetId}). Delivery is asynchronous; a reply, if any, arrives in this conversation.`;
+    const delivered = `Delivered to ${target.name} (id: ${targetId}). Delivery is asynchronous; a reply, if any, arrives in this conversation.`;
+    const shared = sharedGroupRooms(tm, roster.filter((agent) => canReach(agent.id)), fromAgentId, targetId);
+    if (shared.length === 0) return delivered;
+    const room = shared[0];
+    return `${delivered} You and ${target.name} are both in the group "${room.name}" (${room.id}): for work the user `
+      + `should follow there, use PostToGroupChat { groupBotId: "${room.id}" } with "@${target.name} ..." instead.`;
   };
+}
+
+/** Local group rooms on the roster that hold both agents (none when the glue cannot say). */
+function sharedGroupRooms(tm, roster, a, b) {
+  const glue = tm.groupChat;
+  if (typeof glue?.localGroupConfig !== 'function' || typeof tm.sessionStore?.getAgentDir !== 'function') return [];
+  const rooms = [];
+  for (const agent of roster) {
+    if (!agent?.isGroup) continue;
+    try {
+      const memberIds = glue.localGroupConfig(tm.sessionStore.getAgentDir(agent.id))?.memberIds ?? [];
+      if (memberIds.includes(a) && memberIds.includes(b)) rooms.push({ id: agent.id, name: agent.name });
+    } catch {}
+  }
+  return rooms;
+}
+
+/**
+ * The runner's routine store, read through `sessionOf()` on every access: the Bot's own store, or the
+ * group room's while the Bot takes a turn there. Undefined when the Bot has no store at all.
+ */
+export function routineStoreFollowing(sessionOf, own) {
+  if (!own) return undefined;
+  const current = () => sessionOf()?.automations ?? own;
+  return new Proxy(own, {
+    get(_target, key) {
+      const store = current();
+      const value = Reflect.get(store, key, store);
+      return typeof value === 'function' ? value.bind(store) : value;
+    },
+    has(_target, key) { return Reflect.has(current(), key); },
+  });
+}
+
+/**
+ * Runs of a routine that belongs to a local group room, on its schedule or for a webhook event, speak
+ * in the room (runRoomRoutine); every other routine keeps the existing run. Returns false when there
+ * is nothing to wrap.
+ */
+export function installGroupRoomRoutines(api) {
+  let wrapped = false;
+  for (const name of ['runServerScheduledAutomation', 'runServerAutomationForEvent']) {
+    const original = api?.[name];
+    if (typeof original !== 'function' || original.__rokbotGroupRoutines) continue;
+    const run = async function runGroupAwareRoutine(args) {
+      const agentId = args?.agentId;
+      let isRoom = false;
+      try { isRoom = typeof agentId === 'string' && api.groupChat?.isGroupAgentId?.(agentId) === true; } catch {}
+      if (!isRoom) return await original.call(api, args);
+      return await withBackgroundSessionLease(api.sessions, agentId, async (session) => (
+        isLocalGroupRoom(api, session)
+          ? await runRoomRoutine(api, session, { automation: args.automation, runUuid: args.runUuid,
+            ...(name === 'runServerAutomationForEvent' ? { event: args.event ?? {} } : {}) })
+          : await original.call(api, args)
+      ));
+    };
+    run.__rokbotGroupRoutines = true;
+    api[name] = run;
+    wrapped = true;
+  }
+  return wrapped;
 }
 
 const VISION_IMAGE_MIME_BY_EXT = {
@@ -726,11 +806,12 @@ export function localAutoReviewOptions({ tm, session, autoReviewExt, settingsExt
 export function remoteBoxDesktopOptions(remoteBox, env = process.env) {
   const override = String(env.ROKBOT_REMOTE_BOX_DESKTOP ?? '').trim().toLowerCase();
   const disabled = ['0', 'false', 'off', 'no'].includes(override);
-  const hasDesktop = Boolean(remoteBox) && !disabled;
+  const isAvailableSync = () => Boolean(remoteBox) && remoteBox.isNoBox !== true && remoteBox.isUnavailable !== true;
+  const hasDesktop = isAvailableSync() && remoteBox.hasDesktop !== false && !disabled;
   return {
     remoteBoxHasDesktop: hasDesktop,
-    // Must be synchronous; the forever-box HostBox exposes no sync probe, so presence is availability.
-    getRemoteBoxAvailable: () => Boolean(remoteBox),
+    // Must be synchronous; respects dynamic no-box and unavailable-box guards on per-bot proxies.
+    getRemoteBoxAvailable: isAvailableSync,
   };
 }
 
@@ -761,7 +842,10 @@ export function createRunnerForSession(library, tm, session, { extensions, emitG
   const agentDir = tm.sessionStore?.getAgentDir?.(agentId) ?? '';
   const dataDir = process.env.ROKBOT_DATA_DIR ?? process.env.GROKBOT_DATA_DIR ?? process.env.ROKBOT_STATE_DIR ?? process.env.GROKBOT_STATE_DIR ?? '';
   const sandRoot = library.getSandRootDir?.() ?? (dataDir ? join(dataDir, 'host-data') : '');
-  const remoteBox = foreverBoxExt?.box;
+  const boxRouter = extApi('box-router') ?? tm.boxRouter;
+  const remoteBox = boxRouter
+    ? boxRouter.createBotSandBoxProxy(agentId)
+    : foreverBoxExt?.box;
   if (localExecExt && !localExecExt.box) {
     throw new Error('local-exec extension is missing box; refusing to fall back to forever-box');
   }
@@ -769,7 +853,22 @@ export function createRunnerForSession(library, tm, session, { extensions, emitG
   const memoryStore = memoryExt?.createAgentStore
     ? memoryExt.createAgentStore(agentDir)
     : createLocalAgentMemoryStore(library, agentDir);
-  const userMemory = memoryExt?.userMemory ?? createLocalUserMemoryStore(library, sandRoot);
+  const agentOwnerId = readAgentOwnerSync(sandRoot, agentId);
+  const userMemory = agentOwnerId
+    ? createLocalUserMemoryStore(library, sandRoot, { userId: agentOwnerId })
+    : (memoryExt?.userMemory ?? createLocalUserMemoryStore(library, sandRoot, { agentId }));
+  // The core keeps one roster for the whole Host. Every tool of this Bot that looks at other Bots
+  // (teammates, messages, transcripts, activity, group chats) sees only its owner's. Without the
+  // gateway's ownership mirror there are no users and every Bot is the one user's.
+  // The runner option may already filter reachability (the multi-tenant Host passes one scoped to the
+  // caller's own Bots); layer the owner check on top, then derive `reachable` from the result.
+  const ownerScoped = agentOwnerId
+    ? (id) => readAgentOwnerSync(sandRoot, id) === agentOwnerId
+    : () => true;
+  const reachable = typeof canReachAgent === 'function'
+    ? (id) => canReachAgent(id) && ownerScoped(id)
+    : ownerScoped;
+  const ownedByPrimaryUser = !agentOwnerId || agentOwnerId === PRIMARY_USER_ID;
 
   const baseGates = typeof pt.defaultSandRunnerGates === 'function'
     ? pt.defaultSandRunnerGates('local-host')
@@ -1032,8 +1131,11 @@ export function createRunnerForSession(library, tm, session, { extensions, emitG
     reactionBlockReason: () => (groupTurn ? 'Reactions are not available in group chats.' : undefined),
   };
 
+  // A routine asked for during a group turn belongs to the room, not to this Bot (local-group-turns.mjs):
+  // routine writes and the routine list follow the room's session for the length of that turn.
+  const automationSession = () => groupTurn?.room?.session?.automations ? groupTurn.room.session : session;
   const agentState = createLocalAgentStatePort({
-    library, tm, session, agentId, agentDir, memoryStore, userMemory, remoteBox, automationsExt,
+    library, tm, session, agentId, agentDir, memoryStore, userMemory, remoteBox, automationsExt, automationSession,
   });
   const automationRunLog = createLocalAutomationRunLogPort({ session });
   const botReference = agentDir ? createLocalBotReferencePort({ agentDir, agentId, remoteBox, library }) : undefined;
@@ -1041,13 +1143,12 @@ export function createRunnerForSession(library, tm, session, { extensions, emitG
     agentId, dataDir, session, tm, mcpExt,
   });
   const trackedTasks = agentDir ? createLocalTrackedTasksPort({ library, agentDir }) : undefined;
-  const agentManagement = createLocalAgentManagementPort({ tm, dataDir });
-  const { messagingGroupBots, messagingGroupRead, messagingGroupPost } = createLocalGroupChatPorts({ tm, agentId });
+  const agentManagement = createLocalAgentManagementPort({ tm, dataDir, canReach: reachable, hostLists: ownedByPrimaryUser });
+  const { messagingGroupBots, messagingGroupRead, messagingGroupPost } = createLocalGroupChatPorts({ tm, agentId, canReach: reachable });
   // CreateGroupChat asks the same local `createGroup` the clients' "+ 创建群聊" sends, through the
   // caller's owned gateway API (installLocalGroups patches that API), so the room is an ordinary local
   // group. The owner is read per call: a runner is usually built by the first caller to need it
   // (onboarding runs before the Host API exists), and a captured owner would then be missing forever.
-  const reachable = typeof canReachAgent === 'function' ? canReachAgent : () => true;
   const groupTools = createLocalGroupTools({
     library, agentId, tm, canReach: reachable,
     createGroup: typeof createGroup === 'function'
@@ -1069,8 +1170,8 @@ export function createRunnerForSession(library, tm, session, { extensions, emitG
         });
       },
   }).tools;
-  const transcriptReader = createLocalTranscriptReaderPort({ tm, session, agentId });
-  const agentActivity = createLocalAgentActivityPort({ tm, agentId });
+  const transcriptReader = createLocalTranscriptReaderPort({ tm, session, agentId, canReach: reachable });
+  const agentActivity = createLocalAgentActivityPort({ tm, agentId, canReach: reachable });
   const boxHandoff = createLocalBoxHandoffPort({ sessionExt });
   const userForm = createLocalUserFormPort({ sessionExt });
   const botFileCopy = createLocalBotFileCopyPort({ dataDir, agentId, remoteBox, library });
@@ -1078,13 +1179,20 @@ export function createRunnerForSession(library, tm, session, { extensions, emitG
   const effortTool = createLocalEffortToolPort({ session });
   // Local canvases replace the official cloud canvas service (WriteCanvas & co.).
   const canvasTools = dataDir ? createLocalCanvasTools({ library, dataDir, agentId }).tools : [];
-  const notesTools = (dataDir || process.env.ROKBOT_NOTES_DIR) ? createLocalNotesTools({ library, dataDir }).tools : [];
+  // Notes are the user's, not the Host's: the primary user keeps <dataDir>/notes (or ROKBOT_NOTES_DIR),
+  // every other user's Bots get a folder of their own.
+  const notesDir = ownedByPrimaryUser || !dataDir || !VALID_USER_ID_RE.test(agentOwnerId)
+    ? undefined
+    : join(resolve(dataDir), 'tenants', agentOwnerId, 'notes');
+  const notesTools = ownedByPrimaryUser
+    ? ((dataDir || process.env.ROKBOT_NOTES_DIR) ? createLocalNotesTools({ library, dataDir }).tools : [])
+    : (notesDir ? createLocalNotesTools({ library, dataDir, notesDir }).tools : []);
   const routineTools = createLocalRoutineTools({
     library,
     session,
     defaultTimeZone: settingsExt?.getUserTimeZone?.(),
   }).tools;
-  const systemTools = createLocalSystemTools({ library, dataDir, session, tm, mcpExt }).tools;
+  const systemTools = createLocalSystemTools({ library, dataDir, session, tm, mcpExt, canReach: reachable, notesDir }).tools;
   // Read-only CurrentModel: the model (or fallback) that actually served this runner's latest call,
   // plus the configured route for the next turns from the same live routing object inference uses.
   const servedModels = createServedModelTracker();
@@ -1210,7 +1318,7 @@ export function createRunnerForSession(library, tm, session, { extensions, emitG
     ...(userMemory ? { userMemory } : {}),
     memorySnapshots: session.db,
     profilePromptSnapshots: session.db,
-    automationStore: session.automations,
+    automationStore: routineStoreFollowing(automationSession, session.automations),
     automationRunLog,
     ...(botReference ? { botReference } : {}),
     botResources,
@@ -1259,7 +1367,7 @@ export function createRunnerForSession(library, tm, session, { extensions, emitG
     ),
     agentDirectory: () => {
       const local = (tm.roster?.listAgentsSync?.() ?? [])
-        .filter((a) => a.id !== agentId && !a.isGroup)
+        .filter((a) => a.id !== agentId && !a.isGroup && reachable(a.id))
         .map(({ id, name, description }) => ({ id, name, description }));
       const remote = federationExt?.directory?.(agentId) ?? [];
       return [...local, ...remote];
@@ -1270,7 +1378,8 @@ export function createRunnerForSession(library, tm, session, { extensions, emitG
       }),
       resolveRules: async () => (await skillsExt?.resolveTeamRules?.()) ?? [],
     },
-    sendToAgent: createAgentMessageSender({ tm, fromAgentId: agentId, federation: federationExt }),
+    sendToAgent: createAgentMessageSender({ tm, fromAgentId: agentId, federation: federationExt, canReach: reachable,
+      groupTurn: () => groupTurn }),
     transport,
   });
   // Record who started each run; ProposeModelChange refuses outside a client-sent user turn.
@@ -1989,7 +2098,10 @@ export function installLocalHarnessBridge(library, { extensions, emitGatewayEven
           if (isGroupRoom) this.tm.groupChat.deliveryFor?.(session);
 
           const attachmentsExt = extensions?.('attachments');
-          const hasRemoteBox = Boolean(extensions?.('forever-box')?.box);
+          const boxRouterForAttachments = extensions?.('box-router') ?? this.tm.boxRouter;
+          const hasRemoteBox = boxRouterForAttachments
+            ? boxRouterForAttachments.resolveSandBoxForBot(agentId).available === true
+            : Boolean(extensions?.('forever-box')?.box);
           const preparedAttachments = attachmentPaths.length > 0
             ? await prepareTurnAttachments(attachmentPaths, { attachmentsExt, hasRemoteBox, options })
             : {};
@@ -2300,6 +2412,7 @@ export function decorateHostExtensionsFor2bb5e41(extension, api, { context, libr
     if (typeof api.runServerAutomationForEvent !== 'function' && api.automationRuntime?.runServerAutomationForEvent) {
       api.runServerAutomationForEvent = (...args) => api.automationRuntime.runServerAutomationForEvent(...args);
     }
+    installGroupRoomRoutines(api);
     installLocalUserFormResume(api, { extensions: (id) => apis.get(id) }, { library });
     if (api.widgetResponses && typeof api.widgetResponses.respondToWidget === 'function' && !api.widgetResponses.respondToWidget.__rokbotResourceRemoval) {
       const origRespondToWidget = api.widgetResponses.respondToWidget.bind(api.widgetResponses);

@@ -53,12 +53,30 @@ const rokConnectionStyles = `
 function RokHostConnection() {
   const [open, setOpen] = Q.useState(false), [server, setServer] = Q.useState(''), [key, setKey] = Q.useState('');
   const [editing, setEditing] = Q.useState(false), [tailcat, setTailcat] = Q.useState(false);
+  const [changingPassword, setChangingPassword] = Q.useState(false);
+  const [currentPassword, setCurrentPassword] = Q.useState(''), [newPassword, setNewPassword] = Q.useState(''), [confirmPassword, setConfirmPassword] = Q.useState('');
+  const [notice, setNotice] = Q.useState('');
+  const [localRole, setLocalRole] = Q.useState(null);
+  const [accounts, setAccounts] = Q.useState([]);
   const [busy, setBusy] = Q.useState(false), [error, setError] = Q.useState(''), [status, setStatus] = Q.useState(null);
   const input = Q.useRef(null), submitting = Q.useRef(false), composing = Q.useRef(false), editingRef = Q.useRef(false);
   editingRef.current = editing;
-  const applyStatus = value => { setStatus(value); if (!editingRef.current && !submitting.current) { setTailcat(value.tailcat === true); if (value.server) setServer(value.server); } };
-  const refresh = () => window.localBot.connectionStatus().then(applyStatus).catch(failure => setError(failure.message));
-  const request = () => { window.__rokLocalConnectionRequested = false; window.__grokLocalConnectionRequested = false; setError(''); setKey(''); setEditing(false); setOpen(true); void refresh(); };
+  const applyStatus = value => {
+    setStatus(value);
+    if (value?.role) setLocalRole(value.role);
+    if (!editingRef.current && !submitting.current) { setTailcat(value.tailcat === true); if (value.server) setServer(value.server); }
+  };
+  const refresh = () => {
+    const req = window.localBot.connectionStatus().then(applyStatus).catch(failure => setError(failure.message));
+    if (typeof window.localBot.getLocalStatus === 'function') {
+      void window.localBot.getLocalStatus().then(res => { if (res?.role) setLocalRole(res.role); }).catch(() => {});
+    }
+    if (typeof window.localBot.listAccounts === 'function') {
+      void window.localBot.listAccounts().then(res => { if (Array.isArray(res?.accounts)) setAccounts(res.accounts); }).catch(() => {});
+    }
+    return req;
+  };
+  const request = () => { window.__rokLocalConnectionRequested = false; window.__grokLocalConnectionRequested = false; setError(''); setNotice(''); setKey(''); setEditing(false); setChangingPassword(false); setCurrentPassword(''); setNewPassword(''); setConfirmPassword(''); setOpen(true); void refresh(); };
   Q.useEffect(() => {
     void refresh();
     return window.localBot.onConnectionChanged(applyStatus);
@@ -90,10 +108,26 @@ function RokHostConnection() {
   };
   const disconnect = async () => {
     if (submitting.current) return;
-    submitting.current = true; setBusy(true); setError('');
+    submitting.current = true; setBusy(true); setError(''); setNotice('');
     try { await window.localBot.disconnect(); setStatus({ paired: false }); setKey(''); }
     catch (failure) { setError(failure?.message || rokText('操作失败，请重试。', 'Something went wrong. Try again.')); }
     finally { submitting.current = false; setBusy(false); }
+  };
+  const submitPasswordChange = async event => {
+    event.preventDefault();
+    if (submitting.current || !currentPassword || !newPassword) return;
+    if (newPassword !== confirmPassword) { setError(rokText('两次输入的新密码不一致。', 'New passwords do not match.')); return; }
+    submitting.current = true; setBusy(true); setError(''); setNotice('');
+    try {
+      await window.localBot.changePassword({ currentPassword, newPassword });
+      setCurrentPassword(''); setNewPassword(''); setConfirmPassword('');
+      setChangingPassword(false);
+      setNotice(rokText('密码已更新，下次登录请使用新密码。', 'Password updated. Use your new password next time you sign in.'));
+    } catch (failure) {
+      setError(failure?.message || rokText('修改密码失败，请重试。', 'Could not update password. Try again.'));
+    } finally {
+      submitting.current = false; setBusy(false);
+    }
   };
   Q.useEffect(() => { if (open && status && !status.paired) input.current?.focus(); }, [open, status?.paired]);
   const retainFocus = event => {
@@ -118,7 +152,17 @@ function RokHostConnection() {
     open ? l.jsxs(RokDialogParts.Root, { 'aria-label': title, open: true, onOpenChange: setOpen,
       variant: 'rich', className: 'rok-host-dialog', initialFocus: input, onKeyDown: retainFocus, children: [
       l.jsx('style', { children: rokConnectionStyles }), l.jsx(RokDialogParts.CloseButton, {}),
-      !status ? l.jsx('div', { className: 'rok-host-content', role: 'status', children: error || rokText('正在读取连接…', 'Loading connection…') }) : paired && !editing ?
+      !status ? l.jsx('div', { className: 'rok-host-content', role: 'status', children: error || rokText('正在读取连接…', 'Loading connection…') }) : paired && changingPassword ?
+      l.jsxs('form', { className: 'rok-host-content', onSubmit: submitPasswordChange, children: [
+        l.jsx('header', { children: l.jsx(RokDialogParts.Title, { children: rokText('修改密码', 'Change password') }) }),
+        l.jsxs('div', { className: 'rok-host-fields', children: [
+          l.jsxs('label', { children: [rokText('当前密码', 'Current password'), l.jsx('input', { className: rokInputClass, type: 'password', value: currentPassword, maxLength: 128, required: true, disabled: busy, autoComplete: 'current-password', onChange: event => setCurrentPassword(event.currentTarget.value) })] }),
+          l.jsxs('label', { children: [rokText('新密码', 'New password'), l.jsx('input', { className: rokInputClass, type: 'password', value: newPassword, minLength: 8, maxLength: 128, required: true, disabled: busy, autoComplete: 'new-password', placeholder: rokText('至少 8 位', 'At least 8 characters'), onChange: event => setNewPassword(event.currentTarget.value) })] }),
+          l.jsxs('label', { children: [rokText('确认新密码', 'Confirm new password'), l.jsx('input', { className: rokInputClass, type: 'password', value: confirmPassword, minLength: 8, maxLength: 128, required: true, disabled: busy, autoComplete: 'new-password', onChange: event => setConfirmPassword(event.currentTarget.value) })] }),
+          error ? l.jsx('p', { className: 'rok-host-error', role: 'alert', children: error }) : null] }),
+        l.jsxs('div', { className: 'rok-host-actions', children: [
+          l.jsx(RokDialogParts.Action, { type: 'button', onClick: () => { setChangingPassword(false); setError(''); }, disabled: busy, variant: 'secondary', children: rokText('取消', 'Cancel') }),
+          l.jsx(RokDialogParts.Action, { type: 'submit', disabled: busy || !currentPassword || newPassword.length < 8 || !confirmPassword, pending: busy, variant: 'primary', children: busy ? rokText('正在保存…', 'Saving…') : rokText('保存密码', 'Save password') })] })] }) : paired && !editing ?
       l.jsxs('section', { className: 'rok-host-content', children: [
         l.jsxs('header', { children: [l.jsx(RokDialogParts.Title, { children: title }),
           null] }),
@@ -132,10 +176,33 @@ function RokHostConnection() {
           l.jsxs('div', { className: 'rok-host-detail', children: [l.jsx('span', { children: rokText('连接状态', 'Status') }),
             l.jsx('span', { className: 'rok-host-status', 'data-online': status.state === 'online', role: 'status', children: stateLabel })] }),
           l.jsxs('div', { className: 'rok-host-detail', children: [l.jsx('span', { children: rokText('连接方式', 'Connection') }),
-            l.jsx('span', { children: status.tailcat ? 'Tailcat' + (status.transportPath === 'relay' ? ' · ' + rokText('中继', 'Relay') : status.transportPath === 'direct' ? ' · ' + rokText('直连', 'Direct') : '') : rokText('直接连接', 'Direct') })] })] }),
+            l.jsx('span', { children: status.tailcat ? 'Tailcat' + (status.transportPath === 'relay' ? ' · ' + rokText('中继', 'Relay') : status.transportPath === 'direct' ? ' · ' + rokText('直连', 'Direct') : '') : rokText('直接连接', 'Direct') })] }),
+          l.jsxs('div', { className: 'rok-host-detail', children: [l.jsx('span', { children: rokText('配置权限', 'Config scope') }),
+            l.jsx('span', { 'data-role': localRole === 'member' ? 'member' : 'admin', children: localRole === 'member'
+              ? rokText('普通用户 · 只读继承 Host 配置', 'Member · Inherited Host config (read-only)')
+              : rokText('管理员 · 可编辑全部配置', 'Admin · Full configuration access') })] })] }),
+        accounts.length > 1 ? l.jsxs('div', { className: 'rok-host-details', children: [
+          l.jsx('div', { className: 'rok-host-detail', children: l.jsx('span', { children: rokText('切换账号', 'Switch account') }) }),
+          ...accounts.map(acc => l.jsxs('div', { className: 'rok-host-detail', children: [
+            l.jsx('span', { children: `${acc.user?.displayName || acc.user?.username || acc.deviceId}${acc.server ? ` (${acc.server})` : ''}` }),
+            acc.active
+              ? l.jsx('span', { children: rokText('当前', 'Active') })
+              : l.jsx('button', { type: 'button', disabled: busy, onClick: async () => {
+                  setBusy(true); setError('');
+                  try {
+                    const res = await window.localBot.switchAccount(acc.id);
+                    if (!res?.ok) throw new Error(res?.error || rokText('切换账号失败', 'Could not switch account'));
+                    setOpen(false);
+                  } catch (failure) { setError(failure?.message || rokText('切换账号失败', 'Could not switch account')); }
+                  finally { setBusy(false); }
+                }, style: { border: '1px solid currentColor', borderRadius: 8, padding: '2px 10px', background: 'transparent', color: 'inherit', cursor: 'pointer', fontSize: 12 }, children: rokText('切换', 'Switch') }),
+          ] }, acc.id)),
+        ] }) : null,
+        notice ? l.jsx('p', { role: 'status', style: { color: '#62ad87', margin: 0, fontSize: 13 }, children: notice }) : null,
         error ? l.jsx('p', { className: 'rok-host-error', role: 'alert', children: error }) : null,
         l.jsxs('div', { className: 'rok-host-actions rok-host-paired-actions', children: [
           l.jsx(RokDialogParts.Action, { type: 'button', onClick: disconnect, disabled: busy, pending: busy, variant: 'secondary', children: busy ? rokText('正在退出…', 'Disconnecting…') : rokText('退出连接', 'Disconnect') }),
+          typeof window.localBot?.changePassword === 'function' ? l.jsx(RokDialogParts.Action, { type: 'button', onClick: () => { setError(''); setNotice(''); setChangingPassword(true); }, variant: 'secondary', children: rokText('修改密码', 'Change password') }) : null,
           l.jsx(RokDialogParts.Action, { type: 'button', onClick: () => setEditing(true), variant: 'secondary', children: rokText('编辑连接', 'Edit connection') }),
           l.jsx(RokDialogParts.Action, { type: 'button', onClick: () => setOpen(false), variant: 'primary', children: rokText('完成', 'Done') })] })] }) :
       l.jsxs('form', { className: 'rok-host-content', onSubmit: connect, children: [

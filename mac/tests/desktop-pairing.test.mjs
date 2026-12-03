@@ -38,15 +38,22 @@ test('pairing preserves HTTP errors and rejects unusable device identities and w
 });
 
 async function formFixture(t, state, disconnect = async () => {}) {
-  class Field extends EventTarget { value = ''; style = {}; }
+  class Field extends EventTarget {
+    value = ''; style = {}; attributes = new Map();
+    setAttribute(name, value) { this.attributes.set(name, String(value)); }
+    getAttribute(name) { return this.attributes.has(name) ? this.attributes.get(name) : null; }
+  }
   const fields = new Map(), requests = [];
   const document = { documentElement: {}, querySelector(id) {
     if (!fields.has(id)) fields.set(id, new Field());
     return fields.get(id);
   } };
   const window = { connection: { locale: 'en', status: async () => state, disconnect,
-    pair: async (address, code, tailcat, edit, mode) => {
-      requests.push(mode === undefined ? { address, code, tailcat, edit } : { address, code, tailcat, edit, mode });
+    pair: async (address, code, tailcat, edit, mode, username) => {
+      const entry = { address, code, tailcat, edit };
+      if (mode !== undefined) entry.mode = mode;
+      if (username !== undefined && username !== '') entry.username = username;
+      requests.push(entry);
       return { ok: true };
     } } };
   Object.assign(globalThis, { document, window });
@@ -61,6 +68,7 @@ async function formFixture(t, state, disconnect = async () => {}) {
 
 test('pairing form preserves an active IME composition and submits the entire normalized paste', async t => {
   const { fields, requests, submit } = await formFixture(t, {});
+  fields.get('#toggle-code').dispatchEvent(new Event('click'));
   const field = fields.get('#key');
   const paste = '\uff41\uff42\uff43-\uff12\uff13\uff14';
   const html = await readFile(new URL('../clients/desktop/connect.html', import.meta.url), 'utf8');
@@ -72,7 +80,7 @@ test('pairing form preserves an active IME composition and submits the entire no
   assert.equal(field.value, key);
   fields.get('#server').value = server;
   await submit();
-  assert.deepEqual(requests, [{ address: server, code: key, tailcat: false, edit: false }]);
+  assert.deepEqual(requests, [{ address: server, code: key, tailcat: true, edit: false, mode: 'code' }]);
 });
 
 test('the pairing window can retry a saved transport without a new code or explicitly forget it', async t => {
@@ -80,6 +88,7 @@ test('the pairing window can retry a saved transport without a new code or expli
   const { fields, requests, submit } = await formFixture(t, { paired: true, connected: false, server, tailcat: true, error: 'offline' }, async () => {
     if (fail) throw new Error('fixture clear failed');
   });
+  fields.get('#toggle-code').dispatchEvent(new Event('click'));
   assert.equal(fields.get('#disconnect').hidden, false);
   assert.equal(fields.get('#key').required, false);
   fields.get('#server').value = 'https://changed-fixture.invalid';
@@ -88,7 +97,7 @@ test('the pairing window can retry a saved transport without a new code or expli
   fields.get('#server').value = server;
   fields.get('#server').dispatchEvent(new Event('input'));
   await submit();
-  assert.deepEqual(requests, [{ address: server, code: '', tailcat: true, edit: true }]);
+  assert.deepEqual(requests, [{ address: server, code: '', tailcat: true, edit: true, mode: 'code' }]);
   fields.get('#key').value = key;
   await submit();
   assert.equal(requests[1].edit, false, 'an explicit new code performs a fresh pairing');
@@ -101,53 +110,114 @@ test('the pairing window can retry a saved transport without a new code or expli
   assert.equal(fields.get('#key').required, true);
 });
 
-test('password pairing sends exact Host admin password, validates input, and switches modes cleanly in connect.js', async t => {
+test('account password pairing sends username and password, defaults to account mode, and keeps pairing code secondary', async t => {
   const requests = [];
   const fetcher = async (url, options) => { requests.push({ url, body: JSON.parse(options.body) }); return reply(); };
-  await assert.rejects(connection.pair(server, '', fetcher, { mode: 'password' }), /admin password/i);
+  await assert.rejects(connection.pair(server, '', fetcher, { mode: 'password' }), /password/i);
   await assert.rejects(connection.pair(server, 'x'.repeat(129), fetcher, { mode: 'password' }), /too long/i);
+  await assert.rejects(connection.pair(server, 'secret123', fetcher, { mode: 'password', username: 'u'.repeat(65) }), /too long/i);
   assert.equal(requests.length, 0);
 
   const secret = 'Host Pass 123!';
   assert.deepEqual(await connection.pair(server, secret, fetcher, { mode: 'password' }), record);
   assert.equal(requests.length, 1);
   assert.equal(requests[0].body.password, secret);
+  assert.equal('username' in requests[0].body, false);
   assert.equal('pairingKey' in requests[0].body, false);
+
+  const userReply = { id: 'u_alice', username: 'alice', displayName: 'Alice', role: 'member' };
+  const memberFetcher = async (url, options) => {
+    requests.push({ url, body: JSON.parse(options.body) });
+    return reply({ user: userReply });
+  };
+  assert.deepEqual(
+    await connection.pair(server, secret, memberFetcher, { mode: 'password', username: '  alice  ' }),
+    { ...record, user: userReply },
+  );
+  assert.equal(requests[1].body.username, 'alice');
+  assert.equal(requests[1].body.password, secret);
+
+  await assert.rejects(connection.pair(server, secret, async () => new Response('bad', { status: 401 }), { mode: 'password', username: 'alice' }), /username or password/i);
   await assert.rejects(connection.pair(server, secret, async () => new Response('bad', { status: 401 }), { mode: 'password' }), /incorrect/i);
   await assert.rejects(connection.pair(server, secret, async () => new Response('slow down', { status: 429 }), { mode: 'password' }), /too many/i);
   await assert.rejects(connection.pair(server, secret, async () => Response.json({ error: 'Not initialized' }, { status: 409 }), { mode: 'password' }), /Not initialized/);
 
   const { fields, requests: formRequests, submit } = await formFixture(t, { paired: true, connected: false, server, tailcat: false });
+  assert.equal(fields.get('#password-group').hidden, false, 'account/password mode must be the default primary path');
+  assert.equal(fields.get('#key-group').hidden, true);
+  assert.equal(fields.get('#password').disabled, false);
+  assert.equal(fields.get('#username').disabled, false);
+  assert.equal(fields.get('#key').disabled, true);
+  assert.equal(fields.get('#server').type, 'text', 'Host input accepts public URLs and Tailcat links regardless of toggle');
+  fields.get('#tailcat').checked = true;
+  fields.get('#tailcat').onchange();
+  assert.equal(fields.get('#server').type, 'text');
+  assert.equal(fields.get('#server').placeholder, 'https://bot.example.com');
+  fields.get('#tailcat').checked = false;
+  fields.get('#tailcat').onchange();
+  assert.equal(fields.get('#server').type, 'text');
+
+  fields.get('#username').value = 'alice';
+  fields.get('#password').value = secret;
+  await submit();
+  assert.deepEqual(formRequests, [{ address: server, code: secret, tailcat: false, edit: false, mode: 'password', username: 'alice' }]);
+  assert.equal(fields.get('#password').value, '');
+
+  fields.get('#toggle-code').dispatchEvent(new Event('click'));
   assert.equal(fields.get('#key-group').hidden, false);
   assert.equal(fields.get('#password-group').hidden, true);
   assert.equal(fields.get('#key').disabled, false);
   assert.equal(fields.get('#password').disabled, true);
-  assert.equal(fields.get('#server').type, 'url');
-  fields.get('#tailcat').checked = true;
-  fields.get('#tailcat').onchange();
-  assert.equal(fields.get('#server').type, 'text');
-  fields.get('#tailcat').checked = false;
-  fields.get('#tailcat').onchange();
-  assert.equal(fields.get('#server').type, 'url');
+  assert.equal(fields.get('#username').disabled, true);
+  assert.equal(fields.get('#key').required, false, 'switching to code mode supports canRetry reconnect behavior');
 
   fields.get('#key').value = 'AB1';
-  fields.get('#mode-password').dispatchEvent(new Event('click'));
+  fields.get('#toggle-code').dispatchEvent(new Event('click'));
   assert.equal(fields.get('#key-group').hidden, true);
   assert.equal(fields.get('#password-group').hidden, false);
   assert.equal(fields.get('#key').disabled, true, 'hidden partial pairing code must be disabled so HTML5 pattern validation does not block password submit');
   assert.equal(fields.get('#password').disabled, false);
-  assert.equal(fields.get('#key').required, false);
-  assert.equal(fields.get('#password').required, true);
-  fields.get('#password').value = secret;
-  await submit();
-  assert.deepEqual(formRequests, [{ address: server, code: secret, tailcat: false, edit: false, mode: 'password' }]);
-  assert.equal(fields.get('#password').value, '');
-  fields.get('#mode-code').dispatchEvent(new Event('click'));
-  assert.equal(fields.get('#key-group').hidden, false);
+});
+
+test('pairing code is a collapsible secondary path, not a peer tab, and toggling keeps each mode\'s input intact', async t => {
+  const { fields, requests, submit } = await formFixture(t, {});
+  const toggle = fields.get('#toggle-code');
+  const html = await readFile(new URL('../clients/desktop/connect.html', import.meta.url), 'utf8');
+
+  // The removed segment buttons must not exist; the pairing code lives behind this one link.
+  assert.equal(html.includes('id="mode-code"'), false, 'pairing code should not be a peer tab button');
+  assert.equal(html.includes('id="mode-password"'), false);
+  assert.equal(toggle.textContent, 'Use a pairing code instead');
+  assert.equal(toggle.getAttribute('aria-expanded'), 'false');
+  assert.equal(fields.get('#password-group').hidden, false, 'account/password is the default, primary path');
+  assert.equal(fields.get('#key-group').hidden, true, 'device-code pairing starts collapsed');
+
+  fields.get('#password').value = 'stays-put';
+  toggle.dispatchEvent(new Event('click'));
+  assert.equal(toggle.textContent, 'Use account sign-in instead');
+  assert.equal(toggle.getAttribute('aria-expanded'), 'true');
+  assert.equal(fields.get('#key-group').hidden, false, 'expanding reveals the pairing code field');
   assert.equal(fields.get('#password-group').hidden, true);
-  assert.equal(fields.get('#key').disabled, false);
-  assert.equal(fields.get('#password').disabled, true);
-  assert.equal(fields.get('#key').required, false, 'switching back to code mode restores canRetry reconnect behavior');
+  assert.equal(fields.get('#password').value, 'stays-put', 'collapsing never clears the credential of the other mode');
+
+  fields.get('#key').value = 'abc234';
+  toggle.dispatchEvent(new Event('click'));
+  assert.equal(fields.get('#key').value, 'abc234', 'collapsing back to account mode preserves a drafted pairing code');
+  assert.equal(toggle.textContent, 'Use a pairing code instead');
+});
+
+test('password is only sent to /connect/pair and never written to the saved-account record', async () => {
+  const secret = 'Never Persist Me 42!';
+  const seen = [];
+  const fetcher = async (url, options) => { seen.push({ url, body: JSON.parse(options.body) }); return reply(); };
+  const record = await connection.pair(server, secret, fetcher, { mode: 'password', username: 'alice' });
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].url, `${server}/connect/pair`);
+  assert.equal(seen[0].body.password, secret);
+  const persisted = JSON.stringify(record);
+  assert.equal(persisted.includes(secret), false, 'the returned/saved record must never carry the password');
+  assert.equal('password' in record, false);
+  assert.equal('username' in record, false);
 });
 
 test('a saved device may retry its original origin or tunnel, never a different Host or transport', () => {
@@ -241,4 +311,143 @@ test('unusable saved credentials do not activate a workspace and a failed replac
   }
   await store.save(record);
   assert.equal((await store.load()).token, token);
+});
+
+test('public Host address defaults to trying Tailcat direct and automatically falls back to public URL on failure', async t => {
+  const tcId = `tc${'a'.repeat(32)}`;
+  const tcLink = `tailcat://connect/${tcId}?port=8000`;
+
+  // 1) connect.js checks "Try Tailcat direct" by default on a fresh unpaired screen.
+  const { fields } = await formFixture(t, {});
+  assert.equal(fields.get('#tailcat').checked, true, 'Try Tailcat direct must be enabled by default');
+  assert.equal(fields.get('#server').placeholder, 'https://bot.example.com');
+
+  // 2) Public URL + tryTailcat=true discovers Tailcat from /connect/status and upgrades when healthy.
+  const statusFetcher = async (url) => {
+    assert.equal(url, `${server}/connect/status`);
+    return Response.json({ connected: true, tailcat: { enabled: true, ready: true, link: tcLink } });
+  };
+  const upgraded = await connection.resolveTransportWithFallback({
+    address: server,
+    tryTailcat: true,
+    token,
+    fetcher: statusFetcher,
+    open: async (addr, enabled) => enabled
+      ? { server: 'http://127.0.0.1:41234', address: addr, tailcat: true, close: async () => {} }
+      : { server: addr, address: addr, tailcat: false, close: async () => {} },
+  });
+  assert.equal(upgraded.tailcat, true);
+  assert.equal(upgraded.fallbackUsed, false);
+  assert.equal(upgraded.publicServer, server);
+  assert.equal(upgraded.server, 'http://127.0.0.1:41234');
+
+  // 3) If Tailcat startup fails, seamlessly falls back to the public URL.
+  const fallbackOnErr = await connection.resolveTransportWithFallback({
+    address: server,
+    tryTailcat: true,
+    tailcatLink: tcLink,
+    open: async (addr, enabled) => {
+      if (enabled) throw new Error('tailcat helper unavailable');
+      return { server: addr, address: addr, tailcat: false, close: async () => {} };
+    },
+  });
+  assert.equal(fallbackOnErr.tailcat, false);
+  assert.equal(fallbackOnErr.fallbackUsed, true);
+  assert.equal(fallbackOnErr.server, server);
+  assert.equal(fallbackOnErr.publicServer, server);
+
+  // 4) If tryTailcat=false, connects directly without fetching /connect/status.
+  let fetchCalled = false;
+  const directOnly = await connection.resolveTransportWithFallback({
+    address: server,
+    tryTailcat: false,
+    token,
+    fetcher: async () => { fetchCalled = true; return Response.json({}); },
+    open: async (addr, enabled) => {
+      assert.equal(enabled, false);
+      return { server: addr, address: addr, tailcat: false, close: async () => {} };
+    },
+  });
+  assert.equal(fetchCalled, false);
+  assert.equal(directOnly.tailcat, false);
+  assert.equal(directOnly.fallbackUsed, false);
+  assert.equal(directOnly.server, server);
+
+  // 5) restoreConnection falls back to saved publicServer if Tailcat fails on startup.
+  const savedWithFallback = { ...record, tailcat: true, address: tcLink, publicServer: server, preferTailcat: true };
+  const restored = await connection.restoreConnection(
+    { load: async () => savedWithFallback },
+    'fixture-helper',
+    async (addr, enabled) => {
+      if (enabled) throw new Error('offline');
+      return { server: addr, address: addr, tailcat: false, close: async () => {} };
+    },
+  );
+  assert.equal(restored.connectionError, '');
+  assert.equal(restored.config.server, server);
+  assert.equal(restored.config.tailcat, false);
+  assert.equal(restored.transport.fallbackUsed, true);
+});
+
+test('desktop credentialStore saves multiple accounts with encrypted tokens, switches cleanly, and removes accounts safely', async t => {
+  const profile = await mkdtemp(path.join(tmpdir(), 'rokbot-multi-acct-'));
+  t.after(() => rm(profile, { recursive: true, force: true }));
+  const storage = { isEncryptionAvailable: () => true, encryptString: s => Buffer.from(`enc:${s}`), decryptString: b => b.toString().replace(/^enc:/, '') };
+  const store = connection.credentialStore(profile, storage);
+
+  const adminConn = {
+    server,
+    publicServer: server,
+    preferTailcat: true,
+    deviceId: 'dev-admin',
+    token: 'admin-token-0123456789abcdef',
+    user: { id: 'default', username: 'admin', displayName: 'Admin', role: 'admin' },
+  };
+  const aliceConn = {
+    server,
+    publicServer: server,
+    preferTailcat: true,
+    deviceId: 'dev-alice',
+    token: 'alice-token-0123456789abcdef',
+    user: { id: 'u_alice', username: 'alice', displayName: 'Alice', role: 'member' },
+  };
+  const otherHostConn = {
+    server: 'https://second.invalid',
+    publicServer: 'https://second.invalid',
+    preferTailcat: false,
+    deviceId: 'dev-second',
+    token: 'second-token-0123456789abcdef',
+    user: { id: 'u_alice', username: 'alice', displayName: 'Alice @ Second', role: 'member' },
+  };
+
+  const adminId = await store.saveAccount(adminConn);
+  const aliceId = await store.saveAccount(aliceConn);
+  const secondId = await store.saveAccount(otherHostConn);
+  assert.equal(new Set([adminId, aliceId, secondId]).size, 3, 'same Host different users and different Hosts get distinct keys');
+
+  // listAccounts never leaks raw tokens.
+  const listed = await store.listAccounts();
+  assert.equal(listed.length, 3);
+  assert.ok(listed.every(a => !('token' in a) && !('encryptedToken' in a)));
+  assert.equal(listed.find(a => a.id === secondId).active, true);
+  assert.equal((await store.load()).deviceId, 'dev-second');
+
+  // Switching back to Alice activates her token and user metadata.
+  const switched = await store.switchAccount(aliceId);
+  assert.equal(switched.deviceId, 'dev-alice');
+  assert.equal(switched.token, aliceConn.token);
+  assert.equal(switched.user.username, 'alice');
+  assert.equal((await store.load()).token, aliceConn.token);
+  assert.equal((await store.listAccounts()).find(a => a.id === aliceId).active, true);
+
+  // Removing an inactive account keeps the active connection intact.
+  const remAdmin = await store.removeAccount(adminId);
+  assert.deepEqual(remAdmin, { removed: true, wasActive: false });
+  assert.equal((await store.load()).token, aliceConn.token);
+
+  // Removing the active account clears connection.json cleanly.
+  const remAlice = await store.removeAccount(aliceId);
+  assert.deepEqual(remAlice, { removed: true, wasActive: true });
+  assert.equal(await store.load(), null);
+  assert.equal((await store.listAccounts()).length, 1);
 });

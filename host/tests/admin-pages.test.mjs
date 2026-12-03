@@ -69,20 +69,32 @@ const formerSections = {
 const mentions = (selectors, id) => (selectors ?? []).some(selector => selector.includes(`#${id}`) || selector.includes(`[${id}]`));
 const blockShows = (block, id) => block.only ? mentions(block.only, id) : !mentions(block.except, id);
 
-test('the registry lists the pages in order, each with a title, description, icon and tabs', async () => {
-  assert.deepEqual(pages.map(page => page.id), ['overview', 'models', 'usage', 'clients', 'devices', 'bots', 'account', 'system']);
+test('the registry lists the pages in order, each with a group, title, description, icon and at most 2 tabs', async () => {
+  assert.deepEqual(pages.map(page => page.id), [
+    'overview', 'usage',
+    'bots', 'skills', 'apps', 'prompts', 'webhooks',
+    'devices', 'notifications', 'network', 'execution', 'federation',
+    'models', 'speech', 'media', 'web-tools', 'web-client', 'updates',
+    'users', 'account', 'system', 'diagnostics', 'backup', 'logs',
+  ]);
   const icons = await read('icons.js');
   const seen = new Set();
+  const groupCounts = new Map();
   for (const page of pages) {
     assert.ok(!seen.has(page.id), `duplicate page ${page.id}`); seen.add(page.id);
+    assert.match(page.group, /\S/, `${page.id} has a group`);
+    groupCounts.set(page.group, (groupCounts.get(page.group) ?? 0) + 1);
     assert.match(page.label, /\S/); assert.ok(page.description.length >= 8, `${page.id} has a description`);
     assert.ok(icons.includes(`  ${page.icon}: '`), `icon ${page.icon} exists`);
-    assert.ok(page.tabs.length >= 1);
+    assert.ok(page.tabs.length >= 1 && page.tabs.length <= 2, `${page.id} has 1 or 2 tabs`);
     assert.equal(new Set(page.tabs.map(tab => tab.id)).size, page.tabs.length, `${page.id} tab ids are unique`);
     for (const tab of page.tabs) {
       assert.ok(tab.blocks.length >= 1, `${page.id}/${tab.id} shows something`);
       for (const block of tab.blocks) assert.ok(modules[block.view], `${page.id}/${tab.id} uses a registered module (${block.view})`);
     }
+  }
+  for (const [group, count] of groupCounts) {
+    assert.ok(count <= 6, `group "${group}" has at most 6 pages (got ${count})`);
   }
 });
 
@@ -107,6 +119,11 @@ test('routes resolve to canonical #/page/tab hashes and unknown ones fall back t
   assert.equal(resolve('#/models').hash, '#/models/providers', 'a page opens its first tab');
   assert.equal(resolve('#/usage').hash, '#/usage', 'single-tab pages have a one-part hash');
   assert.equal(resolve('#/usage/report').hash, '#/usage');
+  assert.equal(resolve('#/users').hash, '#/users');
+  assert.equal(resolve('#/users').redirected, false);
+  assert.equal(resolve('#/users').page.id, 'users');
+  assert.equal('users' in legacyViews, false, 'no legacyViews mapping for users');
+  assert.equal(Object.values(legacyAnchors).some(([path]) => path.startsWith('users/')), false, 'no legacyAnchors mapping for users');
   assert.equal(resolve('#/overview').hash, '#/overview');
   assert.equal(resolve('').hash, '#/overview');
   assert.equal(resolve('#/nope').hash, '#/overview');
@@ -131,18 +148,24 @@ test('former ?view= links, view hashes and in-page anchors redirect to the page 
     assert.equal(resolve(`#/${view}`).hash, fromQuery.hash, `#/${view}`);
   }
   // The connector OAuth callback (index.mjs) and share links (sharing.mjs) still use ?view=.
-  assert.equal(resolve('', '?view=connectors&authorization=success').hash, '#/bots/apps');
+  assert.equal(resolve('', '?view=connectors&authorization=success').hash, '#/apps');
   assert.equal(resolve('', '?view=sharing').hash, '#/bots/sharing');
   assert.equal(resolve('#usage').hash, '#/usage');
   assert.deepEqual([resolve('#model-scenario-section').hash, resolve('#model-scenario-section').scrollTo], ['#/models/routing', 'model-scenario-section']);
-  assert.equal(resolve('#routing-log').hash, '#/system/logs');
+  assert.equal(resolve('#routing-log').hash, '#/logs');
   assert.equal(resolve('#model-device-policy').hash, '#/account');
-  assert.equal(resolve('#push-form').hash, '#/devices/notify');
-  assert.equal(resolve('#/devices/notify', '?view=model').hash, '#/devices/notify', 'a new hash wins over an old ?view=');
+  assert.equal(resolve('#push-form').hash, '#/notifications');
+  assert.equal(resolve('#/notifications', '?view=model').hash, '#/notifications', 'a new hash wins over an old ?view=');
   for (const [anchor, [path, scrollTo]] of Object.entries(legacyAnchors)) {
     assert.ok(lookup(path), `#${anchor} -> ${path}`);
     if (scrollTo) assert.match(scrollTo, /^[a-z][\w-]*$/);
   }
+  // Old multi-tab hashes from the 8-page layout have no compatibility mapping.
+  assert.deepEqual([resolve('#/clients/web').hash, resolve('#/clients/web').redirected], ['#/overview', true]);
+  assert.deepEqual([resolve('#/models/speech').hash, resolve('#/models/speech').redirected], ['#/models/providers', true]);
+  assert.deepEqual([resolve('#/bots/skills').hash, resolve('#/bots/skills').redirected], ['#/bots/harness', true]);
+  assert.deepEqual([resolve('#/devices/network').hash, resolve('#/devices/network').redirected], ['#/devices', true]);
+  assert.deepEqual([resolve('#/system/logs').hash, resolve('#/system/logs').redirected], ['#/system', true]);
 });
 
 test('every former section is shown by at least one tab, and each tab only loads its own modules', async () => {
@@ -159,6 +182,8 @@ test('every former section is shown by at least one tab, and each tab only loads
     assert.ok(tab.blocks[0].only.includes('#model-form > .actions'), `${path} keeps the save button`);
   }
   for (const page of pages) for (const tab of page.tabs) assert.ok(viewsOf(tab).length <= 3, `${page.id}/${tab.id} loads at most 3 modules`);
+  assert.deepEqual(viewsOf(lookup('users').tab), ['users']);
+  assert.equal(viewsOf(lookup('account').tab).includes('users'), false);
   const overview = await read('overview.js');
   assert.doesNotMatch(overview, /usage\/report|mountUsageDashboard/, 'the overview no longer loads the full usage report');
   assert.match(await read('usage.js'), /mountUsageDashboard/);
@@ -174,6 +199,8 @@ test('the shell has one page container, hash routing and a collapsible menu', as
   assert.match(app, /params\.delete\('view'\)/, 'an old ?view= is removed from the address bar');
   assert.match(app, /data-route-hidden/);
   assert.match(nav, /aria-current/);
+  assert.match(nav, /nav-group-label/);
+  assert.match(shell, /\.nav-group-label/);
   assert.match(shell, /\[data-route-hidden\] \{ display: none !important; \}/);
   assert.match(shell, /@media \(max-width: 820px\)[\s\S]*\.sidebar\.open/);
   assert.match(shell, /\.route-tabs \{[^}]*overflow-x: auto/);
@@ -196,15 +223,39 @@ test('pages use the Sand drop-down instead of native selects', async () => {
 test('page labels have English text and the new files stay free of emoji and the upstream name', async () => {
   const english = (await import('../server/public/locales-en.js')).default;
   for (const page of pages) {
-    for (const text of [page.label, page.description, ...page.tabs.map(tab => tab.label)])
+    for (const text of [page.group, page.label, page.description, ...page.tabs.map(tab => tab.label)])
       assert.ok(text in english || /^[\x20-\x7e]+$/.test(text), `English for ${text}`);
   }
-  for (const file of ['admin-routes.js', 'navigation.js', 'app.js', 'overview.js', 'usage.js', 'system.js', 'shell.css', 'stage.css', 'index.html']) {
+  for (const file of ['admin-routes.js', 'navigation.js', 'app.js', 'overview.js', 'usage.js', 'system.js', 'users.js', 'login.js', 'shell.css', 'stage.css', 'index.html']) {
     const source = await read(file);
     assert.doesNotMatch(source, emoji, `${file} has no emoji`);
     // The only allowed mention is the migration source, spelled exactly "Grok Bot".
     assert.doesNotMatch(source.replaceAll('Grok Bot', ''), /grok/i, `${file} has no upstream product name`);
   }
+  const usersJs = await read('users.js');
+  assert.match(usersJs, /\/box\/\$\{action\}/);
+  assert.match(usersJs, /启动 Box/);
+  assert.match(usersJs, /停止 Box/);
+  assert.match(usersJs, /独立 Docker 网络/);
+  assert.match(usersJs, /boxRuntime\.reasonCode === 'docker-cli-missing' && boxRuntime\.expectedInContainer === true/);
+  assert.match(usersJs, /classList\.remove\('is-warn'\)/);
+  assert.match(usersJs, /classList\.add\('is-neutral'\)/);
+  assert.match(usersJs, /classList\.add\('is-warn'\)/);
+  assert.match(usersJs, /默认部署下 Host 不直接管理 Box/);
+  assert.match(usersJs, /<details class="disclosure runtime-hint-details">/);
+  const stageCss = await read('stage.css');
+  assert.match(stageCss, /#user-box-runtime-hint\.is-warn\s*\{[^}]*--sand-text-warn-primary/);
+  assert.doesNotMatch(stageCss, /#user-box-runtime-hint\s*\{[^}]*--sand-text-warn-primary/);
+  for (const key of [
+    '默认部署下 Host 不直接管理 Box',
+    '查看如何开启每用户 Box 管理',
+    '宿主机源码模式：直接在已安装 Docker CLI 且可访问 Docker 守护进程的宿主机上运行 Host。',
+  ]) {
+    assert.ok(key in english, `English for ${key}`);
+  }
+  const appJs = await read('app.js');
+  assert.match(appJs, /value\?\.error\?\.error/);
+  assert.match(appJs, /member-console-closed/);
 });
 
 // ---- Real browser (optional): needs playwright-core and a Chromium build. ----
@@ -281,6 +332,8 @@ test('every page renders in a browser; tabs, history, reload, redirects and the 
     assert.equal(await page.$$eval('#page select', items => items.length), 0, `${hash} has no native select`);
   }
   // Sections from the former pages show where the registry says.
+  await page.evaluate(() => { location.hash = '#/models/providers'; });
+  await page.waitForFunction(() => location.hash === '#/models/providers');
   await page.evaluate(() => { location.hash = '#/models/routing'; });
   await page.waitForFunction(() => location.hash === '#/models/routing');
   assert.equal(await visible('#model-default-route'), true);
@@ -288,16 +341,16 @@ test('every page renders in a browser; tabs, history, reload, redirects and the 
   assert.equal(await visible('#model-form > .actions button[type=submit]'), true);
 
   // Back and forward walk the visited tabs; a reload stays on the current one.
-  await page.goBack(); await page.waitForFunction(() => location.hash === '#/system/logs');
-  assert.equal(await page.textContent('.route-tab[aria-current=page]'), '日志');
+  await page.goBack(); await page.waitForFunction(() => location.hash === '#/models/providers');
+  assert.equal(await page.textContent('.route-tab[aria-current=page]'), '服务与档案');
   await page.goForward(); await page.waitForFunction(() => location.hash === '#/models/routing');
   await page.reload(); await page.waitForSelector('#console:not([hidden])');
   await page.waitForFunction(() => document.querySelector('#page')?.dataset.route === 'models/routing');
   assert.equal(await page.textContent('.route-tab[aria-current=page]'), '路由与备用');
 
   // Clicking a tab and a sidebar entry uses real links.
-  await page.click('.route-tab[data-tab=speech]');
-  await page.waitForFunction(() => location.hash === '#/models/speech');
+  await page.click('.route-tab[data-tab=providers]');
+  await page.waitForFunction(() => location.hash === '#/models/providers');
   await page.click('#nav .nav-item[data-route=usage]');
   await page.waitForFunction(() => location.hash === '#/usage');
   // An old anchor and an old in-page button land on the new page.
@@ -306,7 +359,7 @@ test('every page renders in a browser; tabs, history, reload, redirects and the 
   await page.goto(`${origin}/admin#/overview`);
   await page.waitForSelector('#attention:not([hidden]) [data-view=devices]');
   await page.click('#attention [data-view=devices]');
-  await page.waitForFunction(() => location.hash === '#/devices/list');
+  await page.waitForFunction(() => location.hash === '#/devices');
   assert.deepEqual(errors, []);
 
   // 390 px: the sidebar folds into a menu button; choosing a page closes it.
@@ -314,10 +367,10 @@ test('every page renders in a browser; tabs, history, reload, redirects and the 
     storageState: await context.storageState() });
   const mobile = await phone.newPage();
   mobile.on('pageerror', error => errors.push(String(error)));
-  await mobile.goto(`${origin}/admin#/devices/notify`);
+  await mobile.goto(`${origin}/admin#/notifications`);
   await mobile.waitForSelector('#console:not([hidden])');
-  await mobile.waitForFunction(() => document.querySelector('#page')?.dataset.route === 'devices/notify');
-  assert.equal(await mobile.textContent('#route-title'), 'Devices & connections');
+  await mobile.waitForFunction(() => document.querySelector('#page')?.dataset.route === 'notifications/main');
+  assert.equal(await mobile.textContent('#route-title'), 'Notifications & push');
   assert.equal(await mobile.isVisible('#nav'), false);
   await mobile.click('#nav-toggle');
   assert.equal(await mobile.isVisible('#nav'), true);

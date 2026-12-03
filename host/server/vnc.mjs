@@ -76,11 +76,19 @@ export class VncTickets {
     this.tickets.set(ticket, { deviceId, slot, display, expiresAt: now + this.ttlMs });
     return ticket;
   }
+  /**
+   * The ticket's record while it is valid. Each use moves its expiry forward: a viewer that stays open
+   * keeps reconnecting with the ticket in its page, so a fixed lifetime ended a working viewer ten
+   * minutes after it was opened, at its first reconnect.
+   */
   validate(ticket, slot) {
     const item = this.tickets.get(ticket);
-    if (!item || item.slot !== slot || item.expiresAt <= Date.now())
+    const now = Date.now();
+    if (!item || item.slot !== slot || item.expiresAt <= now)
       return null;
-    return this.auth.device(item.deviceId) ? item : null;
+    if (!this.auth.device(item.deviceId)) return null;
+    item.expiresAt = Math.max(item.expiresAt, now + this.ttlMs);
+    return item;
   }
   revoke(deviceId) {
     for (const [ticket, item] of this.tickets)
@@ -137,7 +145,7 @@ export class VncTickets {
   }
 }
 /** A box window token from a vncUrl's socket (`2`..`63`, the X display number), or null. */
-function windowToken(value) {
+export function windowToken(value) {
   const text = String(value ?? "");
   const number = Number(text);
   return /^\d+$/.test(text) && number > 1 && number <= 63 ? String(number) : null;

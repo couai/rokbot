@@ -640,3 +640,31 @@ test('AutoCompactionSettings persistence, validation, hot-reload, and env overri
   assert.equal(c1, c2);
   c1.dispose();
 });
+
+test('auto-compaction counts uncached-only inputTokens + cacheReadTokens when cacheReadTokens > inputTokens', async () => {
+  const fixture = makeHostFixture();
+  const timers = fakeTimers();
+  const controller = createAutoCompactionController({
+    host: fixture.host,
+    config: { ...DEFAULT_AUTO_COMPACTION_CONFIG, idleMs: 0 },
+    setTimer: timers.setTimer,
+    clearTimer: timers.clearTimer,
+    log: () => {},
+  });
+
+  controller.onTurnFinished(fixture.agentId, {
+    observation: {
+      inputTokens: 556,
+      cacheReadTokens: 130_688,
+      contextWindowTokens: 1_048_576,
+      explicitSummaryThresholdTokens: 100_000,
+      model: 'deepseek-v4.1-flash',
+    },
+  });
+  await timers.drainAll(controller);
+  assert.equal(fixture.calls.filter(c => c.type === 'run').length, 1);
+  const status = controller.getStatus().agents[fixture.agentId];
+  assert.equal(status.inputTokens, 131_244);
+  assert.equal(status.lastDecision.action, 'completed');
+  controller.dispose();
+});

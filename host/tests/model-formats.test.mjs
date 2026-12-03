@@ -590,3 +590,56 @@ test('chat session reports Magpie prompt_tokens_details.cache_write_tokens as ca
     assert.equal((await result.usage).promptTokens, 11199);
   }
 });
+
+test('chat replays reasoning_content only for the active turn after the last user message', () => {
+  const messages = convertChatMessages([
+    { role: 'user', content: 'first task' },
+    { role: 'assistant', content: [
+      { type: 'reasoning', text: 'old turn thought', ...chatTag('deepseek-v4.1-flash') },
+      { type: 'tool-call', toolCallId: 'call_old', toolName: 'get_weather', args: { city: 'Paris' } },
+    ] },
+    { role: 'tool', content: [{ type: 'tool-result', toolCallId: 'call_old', toolName: 'get_weather', result: 'sunny' }] },
+    { role: 'assistant', content: [
+      { type: 'reasoning', text: 'old final thought', ...chatTag('deepseek-v4.1-flash') },
+      { type: 'text', text: 'Sunny in Paris.' },
+    ] },
+    { role: 'user', content: 'second task' },
+    { role: 'assistant', content: [
+      { type: 'reasoning', text: 'active loop thought', ...chatTag('deepseek-v4.1-flash') },
+      { type: 'tool-call', toolCallId: 'call_new', toolName: 'get_weather', args: { city: 'Tokyo' } },
+    ] },
+    { role: 'tool', content: [{ type: 'tool-result', toolCallId: 'call_new', toolName: 'get_weather', result: 'rainy' }] },
+  ], { model: 'deepseek-v4.1-flash' });
+
+  const assistants = messages.filter(m => m.role === 'assistant');
+  assert.equal(assistants.length, 3);
+  assert.equal(assistants[0].reasoning_content, undefined);
+  assert.equal(assistants[1].reasoning_content, undefined);
+  assert.equal(assistants[2].reasoning_content, 'active loop thought');
+});
+
+test('chat session normalizes uncached-only prompt_tokens when cached_tokens exceeds prompt_tokens', async () => {
+  const session = createModelSession({
+    apiFormat: 'openai',
+    baseUrl: 'https://api.example.com/v1',
+    apiKey: 'k',
+    model: 'deepseek-v4.1-flash',
+    fetchImpl: async () => sse([
+      { id: 'c1', choices: [{ index: 0, delta: { content: 'ok' }, finish_reason: 'stop' }] },
+      { id: 'c1', choices: [], usage: {
+        prompt_tokens: 556,
+        completion_tokens: 162,
+        total_tokens: 718,
+        prompt_tokens_details: { cached_tokens: 130_688 },
+      } },
+    ], { done: true }),
+  });
+  const result = session.getExecutor([{ role: 'user', content: 'hi' }]).stream({}, 'inv', []);
+  for await (const _ of result.fullStream) void _;
+  const usage = await result.usage;
+  const ext = await result.extendedUsage;
+  assert.equal(usage.promptTokens, 131_244);
+  assert.equal(usage.totalTokens, 131_406);
+  assert.equal(ext.inputTokens, 131_244);
+  assert.equal(ext.cacheReadTokens, 130_688);
+});

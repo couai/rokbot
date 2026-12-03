@@ -22,6 +22,8 @@ const messages = {
     'profile-type': '头像需要 PNG、JPEG 或 WebP 的图片数据，或留空清除头像。',
     'profile-too-large': '头像最大为 2 MiB。',
     'profile-invalid': '资料格式不正确。',
+    'member-console-closed': '普通用户不能登录 Host 后台，请使用客户端登录。',
+    'tenant-box-unavailable': '当前 Host 无法启停每用户独立 Box，请检查 Docker 访问权限或外部 Box 管理服务配置。',
   },
   en: {
     'method-not-supported': 'This operation is not supported.',
@@ -44,6 +46,8 @@ const messages = {
     'profile-type': 'The avatar must be PNG, JPEG or WebP image data, or empty to clear it.',
     'profile-too-large': 'Avatars are limited to 2 MiB.',
     'profile-invalid': 'The profile is malformed.',
+    'member-console-closed': 'Member accounts cannot sign in to the Host console; use the client app instead.',
+    'tenant-box-unavailable': 'This Host cannot start or stop per-user boxes; check Docker access or configure an external box manager.',
   },
 };
 
@@ -73,7 +77,11 @@ export function sendAppError(request, response, error) {
   const code = APP_ERROR_CODES.has(error?.appCode) ? error.appCode : (DEFAULT_CODE[status] ?? 'failed');
   const language = requestLanguage(request.headers?.['accept-language']);
   const message = String(error?.message || appErrorMessage(code, request.headers?.['accept-language'])).slice(0, 500);
-  const payload = Buffer.from(JSON.stringify({ error: { error: message, code } }));
+  const body = { error: { error: message, code } };
+  if (typeof error?.webLoginUrl === 'string' && error.webLoginUrl) {
+    body.webLoginUrl = error.webLoginUrl;
+  }
+  const payload = Buffer.from(JSON.stringify(body));
   // Headers go through writeHead: sendJson settles the response itself.
   response.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'content-length': payload.length,
     'cache-control': 'no-store', 'x-rokbot-error': code, 'x-rokbot-error-language': language });

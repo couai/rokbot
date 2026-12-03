@@ -15,6 +15,7 @@ services:
       ROKBOT_WEB_PUBLIC_URL: ${ROKBOT_WEB_PUBLIC_URL:-${GROKBOT_WEB_PUBLIC_URL:-}}
       ROKBOT_WEB_PUBLIC_PORT: ${ROKBOT_WEB_PUBLIC_PORT:-${GROKBOT_WEB_PUBLIC_PORT:-18081}}
       ROKBOT_BOX_HOST: box
+      ROKBOT_BOX_IMAGE: ${ROKBOT_BOX_IMAGE:-${GROKBOT_BOX_IMAGE:-rokbot-box-input:7891cb0}}
       # Both viewer slots use the box's token noVNC (6081), which selects a display by ?token=N.
       # 6080 is the image's own noVNC: fixed to :1, no token plugin, ?token=N ignored (issue #61).
       ROKBOT_VNC_URL: ${ROKBOT_VNC_URL:-http://box:6081}

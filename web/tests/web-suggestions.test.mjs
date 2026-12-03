@@ -155,3 +155,35 @@ test('habits: settings defaults, strip motion, feedback / clear wiring', () => {
   const reduced = css.slice(css.indexOf('@media (prefers-reduced-motion: reduce)'));
   assert.ok(reduced.includes('.rokbot-suggestions--enter') && reduced.includes('.rokbot-suggestions--leaving'), 'reduced motion: none');
 });
+
+test('suggestions: the strip takes no room when hidden, is not pinned open, and a conversation switch hides it at once', () => {
+  const css = fs.readFileSync(path.join(REPO, 'mac/clients/desktop/workspace.css'), 'utf8');
+  const rule = selector => {
+    const match = new RegExp(`${selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} \\{([^}]*)\\}`).exec(css);
+    assert.ok(match, `missing rule ${selector}`);
+    return match[1];
+  };
+  const strip = rule('.rokbot-suggestions');
+  const hidden = rule('.rokbot-suggestions[hidden]');
+  // Hidden (and not yet shown) the strip takes no room: display:none, and the base rule carries no
+  // height that could reserve a fixed slot (the group's "fixed 29px + visibility:hidden" proposal).
+  assert.match(hidden, /display:\s*none\s*!important/);
+  assert.doesNotMatch(hidden, /visibility/);
+  assert.doesNotMatch(strip, /(^|;)\s*visibility\s*:/, 'no permanent placeholder');
+  assert.doesNotMatch(strip, /(^|;)\s*height\s*:/, 'no fixed height that reserves room while hidden');
+  assert.doesNotMatch(strip, /min-height/);
+
+  // A hide on a show / hide cycle hands the full height back: nothing keeps the 29px.
+  const src = fs.readFileSync(path.join(REPO, 'mac/clients/desktop/composer-assist.cjs'), 'utf8');
+  assert.ok(src.includes('el.hidden = true;'), 'the strip collapses through the hidden attribute');
+  // Another Bot / another chat on screen: the strip of the previous conversation is dropped at once
+  // (no fade left over the new state) and the new one renders for the new key without a show animation.
+  assert.ok(src.includes('if (barShownKey !== currentKey) hideBarNow(el);'), 'key change before the show check');
+  assert.ok(src.includes("barShownKey = '';   // the strip on screen answered the previous conversation"));
+  assert.ok(src.includes('barShownKey = currentKey;'));
+  // Clicking a chip hides the strip with the same call, never through a state the next render sees as
+  // still shown (the composer has to move up in the same turn the choice was made).
+  const clickHandlers = src.slice(src.indexOf("if (item.type === 'match') {"), src.indexOf('const dismiss = doc.createElement'));
+  assert.equal(clickHandlers.match(/hideBarNow\(el\);/g)?.length, 2);
+  assert.ok(!clickHandlers.includes('el.hidden = true;'));
+});

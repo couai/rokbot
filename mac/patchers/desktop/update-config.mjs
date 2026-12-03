@@ -93,6 +93,11 @@ const UPDATE_SETTINGS_ANCHOR_123 =
 const UPDATE_SETTINGS_REPLACEMENT_123 =
   'function GrokLocalUpdateSettings(){return u().row({loading:(0,x.jsx)(GrokLocalVersion,{}),empty:(0,x.jsx)(GrokLocalVersion,{}),unavailable:(0,x.jsx)(GrokLocalVersion,{}),value:t=>t?.delivery==="in-app"?(0,x.jsx)(T,{}):(0,x.jsx)(GrokLocalVersion,{})})}function D(){D.d=2788;return(0,x.jsx)(_,{children:(0,x.jsx)(GrokLocalUpdateSettings,{})})}';
 
+const UPDATE_SETTINGS_ANCHOR_160 =
+  'function T(){T.d=3193;let e=(0,v.c)(4),t=c(),n;e[0]===t?n=e[1]:(n=t.row({value:E}),e[0]=t,e[1]=n);let r;return e[2]===n?r=e[3]:(r=(0,x.jsx)(h,{anchorId:`grok-bot-updates`,children:n}),e[2]=n,e[3]=r),r}function E(e){return(0,x.jsx)(fe,{status:e})}';
+const UPDATE_SETTINGS_REPLACEMENT_160 =
+  'function GrokLocalUpdateSettings(){return c().row({loading:(0,x.jsx)(fe,{status:{delivery:"in-app",state:{type:"checking"}}}),empty:(0,x.jsx)(fe,{status:{delivery:"in-app",state:{type:"checking"}}}),unavailable:(0,x.jsx)(fe,{status:{delivery:"in-app",state:{type:"checking"}}}),value:t=>t?.delivery==="in-app"?(0,x.jsx)(fe,{status:t}):(0,x.jsx)(fe,{status:{delivery:"in-app",state:{type:"checking"}}})})}function T(){T.d=3193;let e=(0,v.c)(1);return e[0]===Symbol.for(`react.memo_cache_sentinel`)?(e[0]=(0,x.jsx)(h,{anchorId:`grok-bot-updates`,children:(0,x.jsx)(GrokLocalUpdateSettings,{})}),e[0]):e[0]}function E(e){return(0,x.jsx)(fe,{status:e})}';
+
 const UPDATE_SETTINGS_ANCHOR_130 =
   'function D(){D.d=3030;let e=(0,v.c)(1),t;return e[0]===Symbol.for(`react.memo_cache_sentinel`)?(t=(0,x.jsx)(_,{children:(0,x.jsx)(GrokLocalVersion,{})}),e[0]=t):t=e[0],t}';
 const UPDATE_SETTINGS_REPLACEMENT_130 =
@@ -107,6 +112,9 @@ export async function patchDesktopUpdateSettingsUi(unpacked) {
     const content = await readFile(filename, 'utf8');
     if (content.includes('function GrokOriginalUpdateSettings(')) {
       candidates.push({ kind: '0.71.2', name, filename, content });
+    } else if (content.includes(UPDATE_SETTINGS_ANCHOR_160)) {
+      // 1.6.0 renders the update status card from the tracked update state (versions 305).
+      candidates.push({ kind: '1.6.0', name, filename, content });
     } else if (content.includes('function GrokLocalVersion(')) {
       const is130 =
         content.includes('D.d=3030') ||
@@ -144,6 +152,12 @@ export async function patchDesktopUpdateSettingsUi(unpacked) {
     }
     anchor = UPDATE_SETTINGS_ANCHOR_110;
     replacement = UPDATE_SETTINGS_REPLACEMENT_110;
+  } else if (kind === '1.6.0') {
+    if (!content.includes('function fe(') || !content.includes('(0,x.jsx)')) {
+      throw new Error(`更新设置模块缺少必需符号：${name}`);
+    }
+    anchor = UPDATE_SETTINGS_ANCHOR_160;
+    replacement = UPDATE_SETTINGS_REPLACEMENT_160;
   } else if (kind === '1.2.3') {
     if (!content.includes('u()') || !content.includes('function T(') || !content.includes('(0,x.jsx)')) {
       throw new Error(`更新设置模块缺少必需符号：${name}`);

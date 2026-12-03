@@ -6,12 +6,21 @@ export function createLoginStage() {
   const face = createFace();
   face.classList.add('login-face');
   $('#auth-face').append(face);
-  const password = $('#auth-password'), form = $('#auth-form'), message = $('#auth-error');
+  const password = $('#auth-password'), username = $('#auth-username'), form = $('#auth-form'), message = $('#auth-error'), clientLink = $('#auth-client-link');
   const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
   // Errors appear in a bubble above the composer only while they apply.
-  function say(text = '') {
+  function say(text = '', link = null) {
     form.classList.remove('pending');
     message.textContent = text; message.hidden = !text;
+    if (clientLink) {
+      if (link?.href) {
+        clientLink.href = link.href;
+        clientLink.textContent = link.label || clientLink.textContent;
+        clientLink.hidden = false;
+      } else {
+        clientLink.hidden = true;
+      }
+    }
   }
   let stopBlink = () => {}, pointer = null;
   const state = value => { if (value) face.dataset.state = value; else delete face.dataset.state; };
@@ -31,12 +40,13 @@ export function createLoginStage() {
   });
   for (const type of ['focus', 'blur', 'input']) password.addEventListener(type, follow);
   password.addEventListener('input', () => { if (!message.hidden) say(); });
+  username?.addEventListener('input', () => { if (!message.hidden) say(); });
   return {
     show(message) { say(message); stopBlink(); stopBlink = blink(() => [face]); follow(); },
     hide() { stopBlink(); },
     thinking() { form.classList.add('pending'); state('up'); },
-    async error(text) {
-      say(text);
+    async error(text, link = null) {
+      say(text, link);
       state('down');
       if (!reduced) { face.classList.remove('shake'); void face.offsetWidth; face.classList.add('shake'); }
       await new Promise(resolve => setTimeout(resolve, 900));

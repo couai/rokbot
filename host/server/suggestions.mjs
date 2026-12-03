@@ -187,6 +187,9 @@ function sanitizeStoredState(raw) {
 
 export class SuggestionsSettings {
   constructor(directory) {
+    this.directory = directory;
+    this.userSettings = new Map();
+    this.userLoads = new Map();
     this.store = new JsonStore(join(directory, 'suggestions-settings.json'), {
       version: 1,
       enabled: true,
@@ -197,6 +200,44 @@ export class SuggestionsSettings {
       quickPhrases: [],
       updatedAt: null,
     });
+  }
+
+  async forUser(userId = 'default') {
+    check(typeof userId === 'string' && /^[a-z0-9][a-z0-9_-]{1,62}$/.test(userId), 400, '用户 ID 无效');
+    if (userId === 'default') return this;
+    let instance = this.userSettings.get(userId);
+    if (!instance) {
+      instance = new SuggestionsSettings(join(this.directory, 'tenants', userId));
+      this.userSettings.set(userId, instance);
+    }
+    if (!instance.store.value) {
+      let pending = this.userLoads.get(userId);
+      if (!pending) {
+        pending = instance.load().finally(() => this.userLoads.delete(userId));
+        this.userLoads.set(userId, pending);
+      }
+      await pending;
+    }
+    return instance;
+  }
+
+  async removeUser(userId) {
+    check(typeof userId === 'string' && /^[a-z0-9][a-z0-9_-]{1,62}$/.test(userId), 400, '用户 ID 无效');
+    if (userId === 'default') return;
+    const pending = this.userLoads.get(userId);
+    if (pending) await pending.catch(() => {});
+    const instance = this.userSettings.get(userId);
+    if (instance) {
+      await instance.store.tail.catch(() => {});
+      this.userSettings.delete(userId);
+    }
+  }
+
+  async flush() {
+    await Promise.all([
+      this.store.tail,
+      ...[...this.userSettings.values()].map(item => item.store.tail),
+    ]);
   }
 
   async load() {
@@ -891,9 +932,10 @@ export class SuggestionsService {
     }
   }
 
-  async generate({ agentId = '', lastEntryId = '', locale = '', recentMessages, quotes: rawQuotes, force = false, foreground = true } = {}) {
+  async generate({ agentId = '', lastEntryId = '', locale = '', recentMessages, quotes: rawQuotes, force = false, foreground = true, settings: settingsOverride = null } = {}) {
     const quotes = normalizeQuotes(rawQuotes);
-    const cfg = this.settings?.current?.() ?? { enabled: true, aiEnabled: true, quickPhrases: [] };
+    const activeSettings = settingsOverride ?? this.settings;
+    const cfg = activeSettings?.current?.() ?? { enabled: true, aiEnabled: true, quickPhrases: [] };
     const initialLang = detectSuggestionLanguage(locale, []);
     const learning = cfg.learningEnabled !== false;
     const localCompletion = cfg.localCompletionEnabled !== false;
@@ -1002,8 +1044,8 @@ export class SuggestionsService {
   }
 
   /** Client feedback (a tapped suggestion, a dismissed strip). */
-  async feedback({ agentId = '', action = '', text = '', shown = [] } = {}) {
-    const cfg = this.settings?.current?.() ?? {};
+  async feedback({ agentId = '', action = '', text = '', shown = [], settings: settingsOverride = null } = {}) {
+    const cfg = (settingsOverride ?? this.settings)?.current?.() ?? {};
     if (!agentId || !AGENT_ID_RE.test(agentId) || cfg.learningEnabled === false) return { recorded: false };
     if (!['tap', 'dismiss'].includes(action)) return { recorded: false };
     const clean = list => (Array.isArray(list) ? list : [])
@@ -1022,9 +1064,45 @@ export class SuggestionsService {
     return { cleared: true, ...this.habits.summary() };
   }
 
-  habitsSummary() {
-    const cfg = this.settings?.current?.() ?? {};
-    return { learningEnabled: cfg.learningEnabled !== false, ...this.habits.summary() };
+  async removeAgents(agentIds) {
+    const doomed = new Set((agentIds ?? []).filter(id => typeof id === 'string' && id));
+    if (!doomed.size) return 0;
+    for (const id of doomed) {
+      const timer = this.prefetchTimers.get(id);
+      if (timer) clearTimeout(timer);
+      this.prefetchTimers.delete(id);
+      for (const key of this.cache.keys()) {
+        if (key.startsWith(`${id}|`)) this.cache.delete(key);
+      }
+      for (const key of this.completionCache.keys()) {
+        if (key.startsWith(`${id}|`)) this.completionCache.delete(key);
+      }
+    }
+    const habitsRemoved = (await this.habits.removeAgents?.([...doomed]).catch(() => 0)) ?? 0;
+    let persistedRemoved = 0;
+    if (this.persisted?.value) {
+      persistedRemoved = await this.persisted.mutate(state => {
+        let count = 0;
+        for (const id of doomed) {
+          if (state.agents && Object.hasOwn(state.agents, id)) {
+            delete state.agents[id];
+            count++;
+          }
+        }
+        return count;
+      }).catch(() => 0);
+    }
+    return habitsRemoved + persistedRemoved;
+  }
+
+  habitsSummary({ settings: settingsOverride = null, agentFilter = null } = {}) {
+    const cfg = (settingsOverride ?? this.settings)?.current?.() ?? {};
+    const summary = this.habits.summary();
+    if (!agentFilter || !Array.isArray(summary.agents)) {
+      return { learningEnabled: cfg.learningEnabled !== false, ...summary };
+    }
+    const agents = summary.agents.filter(item => agentFilter(item.agentId));
+    return { learningEnabled: cfg.learningEnabled !== false, ...summary, agents, agentCount: agents.length };
   }
 
   async #resolveRoute() {
@@ -1138,8 +1216,8 @@ export class SuggestionsService {
    * or the chat has no history. Failures are silent ({ completion: '' }) and never cached.
    * `signal` cancels the model call (the client went away or sent a newer request).
    */
-  async complete({ agentId = '', lastEntryId = '', locale = '', text = '', recentMessages, signal } = {}) {
-    const cfg = this.settings?.current?.() ?? { completionEnabled: true };
+  async complete({ agentId = '', lastEntryId = '', locale = '', text = '', recentMessages, signal, settings: settingsOverride = null } = {}) {
+    const cfg = (settingsOverride ?? this.settings)?.current?.() ?? { completionEnabled: true };
     const draft = typeof text === 'string' ? text.slice(-COMPLETION_MAX_INPUT_CHARS) : '';
     const result = (completion, source, extra = {}) => ({
       enabled: cfg.completionEnabled !== false,

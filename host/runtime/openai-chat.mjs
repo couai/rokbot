@@ -43,7 +43,9 @@ function contentPart(part, role) {
 
 /**
  * Translate CoreMessages without losing screenshots. reasoning_content is replayed only for
- * reasoning this format produced for the same model (DeepSeek needs it during tool use).
+ * the active user turn's tool-call loop (`msgIndex > lastUserIndex`) and only for reasoning
+ * this format produced for the same model (DeepSeek needs it during tool use), never for
+ * earlier completed turns.
  */
 export function convertChatMessages(messages, { model, providerId, replayReasoning = true } = {}) {
   const output = [];
@@ -54,7 +56,15 @@ export function convertChatMessages(messages, { model, providerId, replayReasoni
     output.push({ role: 'user', content: [{ type: 'text', text: 'Screenshots from the preceding tool results:' }, ...toolImages] });
     toolImages = [];
   };
-  for (const message of messages) {
+  let lastUserIndex = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i]?.role === 'user') {
+      lastUserIndex = i;
+      break;
+    }
+  }
+  for (let msgIndex = 0; msgIndex < messages.length; msgIndex++) {
+    const message = messages[msgIndex];
     if (message.role !== 'tool') flushToolImages();
     const parts = messageParts(message);
     if (message.role === 'tool') {
@@ -68,7 +78,8 @@ export function convertChatMessages(messages, { model, providerId, replayReasoni
       }
     } else if (message.role === 'assistant') {
       const content = parts.filter(p => p.type === 'text').map(p => p.text).join('');
-      const reasoning = replayReasoning ? parts.filter(p => {
+      const shouldReplayReasoning = replayReasoning && msgIndex > lastUserIndex;
+      const reasoning = shouldReplayReasoning ? parts.filter(p => {
         if (p.type !== 'reasoning' || !p.text) return false;
         const origin = reasoningOrigin(p);
         // Legacy parts carry no origin; signed parts belong to another API format.

@@ -73,7 +73,7 @@ if (args.includes('--help')) {
 const updateConfig = await resolveDesktopUpdateConfig(args);
 if (process.platform !== 'darwin') throw new Error('macOS App 构建与签名必须在 macOS 上进行。');
 const explicitSource = arg('--source');
-const { directory: releaseDir, supported } = await selectMacRelease({ source: explicitSource, version: arg('--version') });
+const { directory: releaseDir, supported, recipesDir } = await selectMacRelease({ source: explicitSource, version: arg('--version') });
 const appVersion = resolveAppVersion(appVersionArg(args), supported.version);
 let source;
 const output = path.resolve(arg('--output') ?? path.join(root, 'output.noindex/RokBot.app'));
@@ -139,15 +139,22 @@ try {
   const originalUnpacked = new Set(unpackedFiles(originalHeader.header));
   const unpacked = path.join(temporary, 'app');
   asar.extractAll(asarPath, unpacked);
-  const notificationPolicy = await extractNotificationPolicy(unpacked, releaseDir);
+  // Releases without desktop recipes (1.6.0 until they are ported) ship the unmodified
+  // app.asar; the official preload declares its own IPC edges, so our client runs without them.
+  const notificationPolicy = await extractNotificationPolicy(unpacked, releaseDir)
+    .catch(error => {
+      // A release that ships no decider (or renames it) gets the empty policy instead.
+      console.warn(`[notification-policy] ${error.message}`);
+      return null;
+    });
   const pkgPath = path.join(unpacked, 'package.json');
   const pkg = JSON.parse(await readFile(pkgPath));
   if (pkg.version !== supported.version) throw new Error('ASAR 包版本不一致。');
   const patchStarted = performance.now();
-  await applyReleaseRecipes(unpacked, path.join(releaseDir, 'recipes'));
+  if (recipesDir) await applyReleaseRecipes(unpacked, recipesDir);
   await patchDesktopUpdateSettingsUi(unpacked);
   timings.patchSeconds = Number(((performance.now() - patchStarted) / 1000).toFixed(3));
-  console.log(JSON.stringify({ verified: true, recipesVerified: true, version: supported.version, appVersion, recommended: supported.version === releases[0], architecture: supported.architecture, asarSha256 }));
+  console.log(JSON.stringify({ verified: true, recipesVerified: Boolean(recipesDir), version: supported.version, appVersion, recommended: supported.version === releases[0], architecture: supported.architecture, asarSha256 }));
   if (!args.includes('--verify-only')) {
     if (await exists(output)) throw new Error(`输出已存在，不会覆盖：${output}`);
     if (output === backup || output.startsWith(`${backup}/`) || backup.startsWith(`${output}/`)) throw new Error('输出与备份路径必须独立。');
@@ -165,8 +172,11 @@ try {
     pkg.main = 'local-client/main.mjs';
     pkg.version = appVersion; // app.getVersion() and the updater compare against this.
     await writeFile(pkgPath, JSON.stringify(pkg, null, 2));
-    await cp(path.join(root, 'clients/desktop'), path.join(unpacked, 'local-client'), { recursive: true, filter: filename => !filename.endsWith('/notification-policy.mjs') });
-    await writeFile(path.join(unpacked, 'local-client/notification-policy.mjs'), notificationPolicy);
+    await cp(path.join(root, 'clients/desktop'), path.join(unpacked, 'local-client'), { recursive: true, filter: filename => !(filename.endsWith('/notification-policy.mjs') || filename.endsWith('/notification-decider.mjs')) });
+    // notifications.mjs imports the module unconditionally. A release without desktop
+    // recipes gets the empty policy (deliver everything) instead of the official decider.
+    await writeFile(path.join(unpacked, 'local-client/notification-policy.mjs'),
+      notificationPolicy ?? await readFile(path.join(root, 'clients/desktop/notification-decider.mjs')));
     await cp(path.join(root, 'clients/shared'), path.join(unpacked, 'shared'), { recursive: true });
     await cp(resolveTailcatSource(root), path.join(output, 'Contents/Resources/rokbot-tailcat'));
     // Copies made on Windows or extracted from some archives lose the executable bit.
@@ -246,7 +256,7 @@ try {
       asarModule: asar,
     });
     const manifest = { patchedAt: new Date().toISOString(), source, output, backup,
-      version: appVersion, upstreamVersion: supported.version, architecture: supported.architecture, originalAsarSha256: asarSha256,
+      version: appVersion, upstreamVersion: supported.version, desktopRecipes: Boolean(recipesDir), architecture: supported.architecture, originalAsarSha256: asarSha256,
       patchedAsarSha256: await hash(outAsar), originalEntry: previousMain, patchedEntry: pkg.main,
       bundleId: info.CFBundleIdentifier, signature: signingKind, ...iconVerification,
       originalFrameworkSha256: frameworkSha256, originalUnchanged: true,

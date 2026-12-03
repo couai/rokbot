@@ -233,3 +233,28 @@ docker rm -f rokbot-instabox-smoke
 - [x] `docs/instabox-box-provider.md`：本文
 - [ ] 接进 `host.mjs` 启动流程（下一 PR）
 - [ ] UI 里选 box 来源（下一 PR）
+
+## 5. 管理页面里怎么选 Box（全局默认 / 按 Bot）
+
+所有 Box（本机自带、远程执行节点、Instabox 云电脑）都在「设备与连接 → 执行环境」页的**已注册 Box 列表**里，
+并且可以在这页直接决定谁用哪台：
+
+| 想做的事 | 在这页怎么点 | 落到哪里 |
+| --- | --- | --- |
+| 让没有单独指定的 Bot 都改用某台 Box | 列表里那台的「设为全局默认」，或在「全局默认 Box」下拉里选它 | `boxes.json` 里该条 `isDefault: true`，其余清掉 |
+| 让某一台 Bot 单独用某台 Box | 「Bot 使用的 Box」里那个 Bot 的下拉选它 | `host-data/agents/<botId>/box-settings.json` 的 `executionBoxId`，同时写 `boxes.json` 的 `botBindings` |
+| 让某一台 Bot 不跑 Box 能力 | 那个 Bot 的下拉选「不使用 Box」 | `executionBoxId: "none"`，**不会**回落到任何 Box |
+| 取消单独指定、跟随全局默认 | 那个 Bot 的下拉选「跟随全局默认」 | `DELETE /admin/api/bots/{botId}/box`，文件与 `botBindings` 一起清掉 |
+
+几个容易踩的点：
+
+- **本机 Box 不在 `boxes.json` 里**。它由 `ROKBOT_BOX_HOST` / `ROKBOT_EXECUTION_URL` 决定，id 是 `env-local-box`
+  或 `env-execution-node`，`BoxRegistry.list()` 会把它作为 `builtin: true` 的一条合并到末尾，所以能显示、能选、
+  能给 Bot 单独绑定，但**不落盘**。把它设为全局默认的实现是「把其它条目的 `isDefault` 全部清掉」，
+  因为解析顺序是「有 `isDefault` 就用它，否则先看本机 Box，再看第一台可用 Box」。
+- **`ROKBOT_BOX_BUILTIN=1` 和「本机 Box 进不进列表」是两件事**。前者只决定 noVNC 显示号从哪解析；
+  后者只看有没有 `ROKBOT_BOX_HOST` / `ROKBOT_EXECUTION_URL`。
+- **旧入口仍在**：「远程执行节点（单节点旧入口）」表单写的是 `execution-node.json`，注册了多台 Box 后它的
+  `enabled` 不再有优先权，改 Box 请用上面的列表与下拉。
+- `GET /admin/api/boxes` 现在额外返回 `defaultBoxId`（全局默认那台的 id，本机 Box 为默认时也算），
+  页面用它渲染「跟随全局默认」当前指向谁。

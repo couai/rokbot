@@ -359,7 +359,7 @@ export class WebClient {
     return token;
   }
   /** A ticket the admin page passes to the web client's sign-in page; it works once, for two minutes. */
-  issueTicket(deviceName, { clientDeviceId = null } = {}) {
+  issueTicket(deviceName, { clientDeviceId = null, userId = 'default' } = {}) {
     validDeviceName(deviceName);
     const now = Date.now();
     for (const [key, item] of this.tickets) if (item.expiresAt <= now) this.tickets.delete(key);
@@ -368,9 +368,21 @@ export class WebClient {
     this.tickets.set(hash(ticket), {
       deviceName,
       clientDeviceId: typeof clientDeviceId === 'string' && clientDeviceId.trim() ? clientDeviceId.trim() : null,
+      userId: typeof userId === 'string' && userId ? userId : 'default',
       expiresAt: now + TICKET_MS,
     });
     return ticket;
+  }
+  revokeUserTickets(userId) {
+    if (typeof userId !== 'string' || !userId) return 0;
+    let revoked = 0;
+    for (const [key, item] of this.tickets) {
+      if ((item.userId ?? 'default') === userId) {
+        this.tickets.delete(key);
+        revoked++;
+      }
+    }
+    return revoked;
   }
   /** Consumes a ticket and returns the device metadata it was issued for. */
   redeemTicket(ticket) {
@@ -378,7 +390,11 @@ export class WebClient {
     const item = key && this.tickets.get(key);
     if (item) this.tickets.delete(key);
     check(item && item.expiresAt > Date.now(), 401, '登录链接已失效，请在管理页重新打开网页版');
-    return { deviceName: item.deviceName, clientDeviceId: item.clientDeviceId };
+    return {
+      deviceName: item.deviceName,
+      clientDeviceId: item.clientDeviceId,
+      ...(item.userId && item.userId !== 'default' ? { userId: item.userId } : {}),
+    };
   }
 
   // ---- files ---------------------------------------------------------------------------------

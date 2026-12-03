@@ -74,23 +74,26 @@ test('an explicit installer, payload or install directory selects its release on
   await assert.rejects(windowsReleaseFor(undefined, []), /No Windows releases/);
 });
 
-test('this repository builds Windows 1.3.0 (recommended) and 1.2.3/0.71.2 (fallbacks) with distinct pins', async () => {
+test('this repository builds Windows 1.3.0 (recommended) and 1.6.0/1.2.3/0.71.2 (fallbacks) with distinct pins', async () => {
   const releases = await windowsReleases();
-  assert.deepEqual(releases.map(({ supported }) => supported.version), ['1.3.0', '1.2.3', '0.71.2']);
+  assert.deepEqual(releases.map(({ supported }) => supported.version), ['1.3.0', '1.6.0', '1.2.3', '0.71.2']);
   const digests = releases.flatMap(({ supported }) => [supported.archive.sha256, supported.payload.sha256, supported.asarSha256]);
   assert.equal(new Set(digests).size, digests.length);
   for (const { directory, supported } of releases) {
     assert.equal(supported.architecture, 'x64');
     assert.ok(supported.archive.url.endsWith(`/win32-x64/${supported.version}/Grok_Bot_${supported.version}_Setup.exe`), supported.version);
     for (const name of ['recipes/manifest.json', 'notification-policy.json']) await fs.access(path.join(directory, name));
+    // 1.6.0 keeps its pins in a flat 1.6.0.supported.json next to its 1.6.0/ recipes directory.
+    assert.ok(releases.every(({ recipesDir }) => recipesDir), `${supported.version} should keep recipes`);
   }
   for (const key of ['exeSha256', 'asarSha256', 'asarHeaderSha256', 'preloadSha256', 'vncPreloadSha256']) {
     assert.match(releases[0].supported[key] ?? '', /^[0-9a-f]{64}$/, `1.3.0 missing ${key}`);
   }
+  assert.equal((await selectWindowsRelease({ version: '1.6.0' })).supported.version, '1.6.0');
   assert.equal((await selectWindowsRelease({ version: '1.2.3' })).supported.version, '1.2.3');
   assert.equal((await selectWindowsRelease({ version: '0.71.2' })).supported.version, '0.71.2');
   assert.equal((await selectWindowsRelease({})).supported.version, '1.3.0');
-  await assert.rejects(selectWindowsRelease({ version: '0.70.0' }), /不支持 Grok Bot 0\.70\.0。可用版本：1\.3\.0、1\.2\.3、0\.71\.2。/);
+  await assert.rejects(selectWindowsRelease({ version: '0.70.0' }), /不支持 Grok Bot 0\.70\.0。可用版本：1\.3\.0、1\.6\.0、1\.2\.3、0\.71\.2。/);
   await assert.rejects(selectWindowsRelease({ version: '1.3.0', accepted: ['0.71.2'] }), /可用版本：0\.71\.2。/);
   await assert.rejects(fs.access(new URL('windows/patchers/desktop/known-unsupported.json', repo)), { code: 'ENOENT' });
 });
