@@ -22,6 +22,7 @@ import { summarizeAgent } from './host-summarize.mjs';
 import { installModelRejectionGuard } from './model-rejection-guard.mjs';
 import { preserveGatewayReplyFields } from './local-harness-bridge.mjs';
 import { createListArrangement, withListArrangement, subscribeWithListArrangement, transcriptTailReader, rosterRefresher } from './list-arrangement.mjs';
+import { subscribeVoiceCallStream, withLocalVoiceCall } from './local-voice-call.mjs';
 import { installLocalOnboarding, withLocalOnboarding } from './local-onboarding.mjs';
 import { withSearchAnswer } from './search-answer.mjs';
 
@@ -122,6 +123,49 @@ async function saveHostStatus(status) {
   const temporary = `${destination}.${process.pid}.tmp`;
   await writeFile(temporary, JSON.stringify(status, null, 2) + '\n', { mode: 0o600 });
   await rename(temporary, destination);
+}
+function countRunningTurns(targetHost) {
+  const lifecycle = targetHost?.transcript?.runLifecycle;
+  if (lifecycle) {
+    if (typeof lifecycle.runningAgentIds === 'function') {
+      try {
+        const size = lifecycle.runningAgentIds()?.size;
+        if (Number.isInteger(size) && size >= 0) return size;
+      } catch {}
+    }
+    if (lifecycle.inFlightRunCounts && typeof lifecycle.inFlightRunCounts.values === 'function') {
+      try {
+        let count = 0;
+        for (const value of lifecycle.inFlightRunCounts.values()) {
+          if (Number.isFinite(value) && value > 0) count++;
+        }
+        return count;
+      } catch {}
+    }
+  }
+  const agents = targetHost?.transcript?.listAgentsSync?.();
+  if (Array.isArray(agents)) {
+    return agents.filter(item => item?.isRunning === true).length;
+  }
+  return null;
+}
+async function hasPendingForceReload(dir) {
+  try {
+    const [reqRaw, forceRaw] = await Promise.all([
+      readFile(join(dir, 'model-reload-request.json'), 'utf8'),
+      readFile(join(dir, 'model-reload-force.json'), 'utf8'),
+    ]);
+    const req = JSON.parse(reqRaw);
+    const force = JSON.parse(forceRaw);
+    return Boolean(
+      req && typeof req === 'object' && !Array.isArray(req) &&
+      force && typeof force === 'object' && !Array.isArray(force) &&
+      typeof req.revision === 'string' && req.revision.length > 0 &&
+      force.revision === req.revision,
+    );
+  } catch {
+    return false;
+  }
 }
 async function stop(signal) {
   if (stopping) return;
@@ -239,13 +283,17 @@ try {
     const base = host.getHealth();
     const searchIndex = host.hostExtensions?.api('content-search')?.getHealth?.();
     const autoCompaction = host.transcript?.rokbotAutoCompaction?.getStatus?.();
+    const runningTurns = Number.isInteger(base?.runningTurns) && base.runningTurns >= 0
+      ? base.runningTurns
+      : countRunningTurns(host);
     return {
       ...base,
+      ...(Number.isInteger(runningTurns) && runningTurns >= 0 ? { runningTurns } : {}),
       ...(searchIndex ? { searchIndex } : {}),
       ...(autoCompaction ? { autoCompaction } : {}),
     };
   };
-  const hostApi = withListArrangement(preserveGatewayReplyFields(withLocalOnboarding(withLibraryCleanup(host.getApi(), host, library), host, { library })), listArrangement);
+  const hostApi = withListArrangement(withLocalVoiceCall(preserveGatewayReplyFields(withLocalOnboarding(withLibraryCleanup(host.getApi(), host, library), host, { library })), host), listArrangement);
   const baseSetHostSettings = hostApi.setHostSettings?.bind(hostApi);
   if (typeof baseSetHostSettings === 'function') {
     hostApi.setHostSettings = async (args, ...rest) => {
@@ -259,7 +307,9 @@ try {
   const subscribeGateway = listener => {
     const unsubHost = host.subscribe(listener);
     const unsubProgress = host.transcript?.rokbotTaskProgress?.subscribe?.(listener);
+    const unsubVoice = subscribeVoiceCallStream(listener);
     return () => {
+      try { unsubVoice?.(); } catch {}
       try { unsubProgress?.(); } catch {}
       return unsubHost();
     };
@@ -274,8 +324,10 @@ try {
     prepareForUpgrade: async () => {
       if (internalToken) {
         // Freeze new turns in the same synchronous step as the idle check.
-        // The original upgrade path otherwise awaits work before pausing turns.
-        if (!host.transcript.isForcedUpgradePauseActive() && host.getHealth().isBusy)
+        // When a force-reload request matches the pending revision, freeze new turns immediately
+        // even while existing turns are still running so they can drain within the grace window.
+        const forceRequested = await hasPendingForceReload(dataDir);
+        if (!forceRequested && !host.transcript.isForcedUpgradePauseActive() && host.getHealth().isBusy)
           return { quiescing: false, runningTurns: 1 };
         const paused = await host.transcript.pauseTurnsForUpgrade();
         if (!paused.quiescing || paused.runningTurns > 0) return paused;

@@ -99,18 +99,18 @@ test('batch-image-download.js tracks images per conversation and renders Media V
     document: { body: null },
     Event: class Event { constructor(type) { this.type = type; } },
     grokText: (zh) => zh,
-    Z: { jsx, jsxs: jsx, Fragment: 'Fragment' },
-    X: {
+    Q: { jsx, jsxs: jsx, Fragment: 'Fragment' },
+    Z: {
       useMemo: fn => fn(),
       useState: init => [typeof init === 'function' ? init() : init, () => {}],
       useEffect: () => {},
       useRef: v => ({ current: v }),
       useSyncExternalStore: (_sub, snap) => snap(),
     },
-    BS: {},
-    Yt: () => null,
-    IC: 'IconButton',
-    le: 'Tooltip',
+    fg: {},
+    oc: () => null,
+    Wl: 'IconButton',
+    Ym: 'Tooltip',
   });
   ctx.globalThis = ctx;
   vm.runInContext(extSource, ctx);
@@ -149,7 +149,7 @@ test('batch-image-download.js tracks images per conversation and renders Media V
 
   // No always-visible floating button any more; the header control is wired into the chat header
   assert.doesNotMatch(extSource, /rok-batch-fab/);
-  assert.match(specSource, /\(0,Z\.jsx\)\(RokChatHeaderBatchButton,\{agentId:n\.id\}\)/);
+  assert.match(specSource, /\(0,Q\.jsx\)\(RokChatHeaderBatchButton,\{agentId:n\}\)/);
 
   // Verify no emoji characters anywhere in the extension UI
   assert.doesNotMatch(extSource, /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u);
@@ -201,13 +201,13 @@ function menuContext(dom, main) {
   const ctx = vm.createContext({
     window: win, document: dom.doc, Event: class Event { constructor(type) { this.type = type; } },
     setTimeout: fn => { fn(); return 0; }, clearTimeout: () => {},
-    grokText: zh => zh, Z: { jsx, jsxs: jsx, Fragment: 'Fragment' },
-    X: {
+    grokText: zh => zh, Q: { jsx, jsxs: jsx, Fragment: 'Fragment' },
+    Z: {
       useMemo: fn => fn(), useState: init => [typeof init === 'function' ? init() : init, () => {}],
       useEffect: fn => { ctx.__effects.push(fn); }, useRef: v => ({ current: v }),
       useSyncExternalStore: (_s, snap) => snap(),
     },
-    BS: {}, Yt: () => null, IC: 'IconButton', le: 'Tooltip',
+    fg: {}, oc: () => null, Wl: 'IconButton', Ym: 'Tooltip',
   });
   ctx.globalThis = ctx; ctx.__effects = [];
   vm.runInContext(extSource, ctx);

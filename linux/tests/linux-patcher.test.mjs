@@ -35,29 +35,29 @@ const repoRoot = fileURLToPath(new URL('../..', import.meta.url));
 const linuxPatchCli = fileURLToPath(new URL('../patchers/desktop/patch.mjs', import.meta.url));
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 
-test('Linux x64 and arm64 1.3.0 supported.json, notification-policy.json, recipes, and tailcat binaries are aligned', async () => {
+test('Linux x64 and arm64 1.7.0 supported.json, notification-policy.json, recipes, and tailcat binaries are aligned', async () => {
   assert.equal(normalizeLinuxArch('amd64'), 'x64');
   assert.equal(normalizeLinuxArch('x86_64'), 'x64');
   assert.equal(normalizeLinuxArch('aarch64'), 'arm64');
   assert.throws(() => normalizeLinuxArch('riscv64'), /不支持的 Linux 架构/);
 
   const releases = await allLinuxReleases();
-  assert.deepEqual(releases.map(r => `${r.arch}:${r.supported.version}`), ['x64:1.3.0', 'arm64:1.3.0']);
+  assert.deepEqual(releases.map(r => `${r.arch}:${r.supported.version}`), ['x64:1.7.0', 'arm64:1.7.0']);
 
   for (const arch of ['x64', 'arm64']) {
     const list = await linuxReleasesForArch(arch);
     assert.equal(list.length, 1);
     const { supported, directory } = list[0];
-    assert.equal(supported.version, '1.3.0');
+    assert.equal(supported.version, '1.7.0');
     assert.equal(supported.architecture, arch);
     assert.equal(supported.debianArchitecture, arch === 'x64' ? 'amd64' : 'arm64');
     for (const key of ['binSha256', 'asarSha256', 'asarHeaderSha256', 'preloadSha256', 'vncPreloadSha256']) {
       assert.match(supported[key] ?? '', /^[0-9a-f]{64}$/, `linux-${arch} missing ${key}`);
     }
     const policy = JSON.parse(await readFile(path.join(directory, 'notification-policy.json'), 'utf8'));
-    assert.equal(policy.exportName, 'SO');
-    assert.equal(policy.byteOffset, 3191546);
-    assert.equal(policy.byteLength, 4485);
+    assert.equal(policy.exportName, 'SL');
+    assert.equal(policy.byteOffset, 3608620);
+    assert.equal(policy.byteLength, 4522);
 
     const { binaryPath } = resolveLinuxTailcatBinary(repoRoot, arch);
     assert.equal(existsSync(binaryPath), true, `Missing prebuilt Tailcat for linux-${arch}: ${binaryPath}`);

@@ -29,10 +29,8 @@ const (
 	// Windows only shows toasts for an app whose Start menu shortcut carries this AppUserModelID;
 	// it matches app.setAppUserModelId(APP_USER_MODEL_ID) in the client.
 	appUserModelID = "dev.rokbot.local"
-	// System.AppUserModel.ID, a property in the .lnk's own store.
-	appUserModelPropertyKey = "System.AppUserModel.ID"
-	footerMagic             = "ROKBOT-SETUP-V1\x00"
-	footerLength            = 8 + 8 + 16
+	footerMagic    = "ROKBOT-SETUP-V1\x00"
+	footerLength   = 8 + 8 + 16
 )
 
 // payloadPrefixes lists every top folder the payload archive may carry: the current
@@ -315,21 +313,8 @@ foreach ($path in $targets) {
   $link.Description = 'RokBot'
   $link.Save()
 }
-# WScript.Shell cannot set AppUserModelID (it lives in the link's property store); the
-# Start menu link is the one Windows associates toasts with, so stamp it there.
 $start = $shell.CreateShortcut($env:RB_START_MENU)
-if ($start.TargetPath -eq $env:RB_TARGET) {
-  $bytes = [Text.Encoding]::Unicode.GetBytes($env:RB_AUMID)
-  $props = [Activator]::CreateInstance([Type]::GetTypeFromCLSID('9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3'), $env:RB_START_MENU, 'ReadWrite')
-  $existing = $null
-  try { $existing = [Text.Encoding]::Unicode.GetString($props.GetValue($env:RB_AUMID_PKEY)).TrimEnd([char]0) } catch { }
-  if ($existing -ne $env:RB_AUMID) {
-    $props.SetValue($env:RB_AUMID_PKEY, $bytes)
-    $props.Commit()
-  }
-  [void][Runtime.InteropServices.Marshal]::ReleaseComObject($props)
-}
-}`
+if ($start.TargetPath -eq $env:RB_TARGET) { Write-Output 'ROKBOT_STAMP_AUMID' }`
 	command := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script)
 	command.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
 	flag := "0"
@@ -337,10 +322,13 @@ if ($start.TargetPath -eq $env:RB_TARGET) {
 		flag = "1"
 	}
 	command.Env = append(os.Environ(), "RB_START_MENU="+startMenuShortcut(), "RB_DESKTOP="+flag,
-		"RB_TARGET="+filepath.Join(directory, exeName), "RB_DIRECTORY="+directory,
-		"RB_AUMID="+appUserModelID, "RB_AUMID_PKEY="+appUserModelPropertyKey)
-	if output, err := command.CombinedOutput(); err != nil {
+		"RB_TARGET="+filepath.Join(directory, exeName), "RB_DIRECTORY="+directory)
+	output, err := command.CombinedOutput()
+	if err != nil {
 		return fmt.Errorf("shortcuts: %v: %s", err, bytes.TrimSpace(output))
+	}
+	if bytes.Contains(output, []byte("ROKBOT_STAMP_AUMID")) {
+		_ = stampShortcutAppUserModelID(startMenuShortcut(), appUserModelID)
 	}
 	return nil
 }
@@ -417,6 +405,14 @@ func installToGuided(self, directory, version string, shell shellIntegration, op
 		fmt.Sprintf("Install %s %s to:\n%s\n\nExisting pairing and settings are kept.", appName, version, directory)), mbIconInfo) {
 		return false, nil
 	}
+	reportProgress := func(pct int, msg string) {
+		if onProgress != nil {
+			onProgress(pct, msg)
+		}
+	}
+	if inUse(directory) {
+		reportProgress(2, text("正在关闭运行中的 RokBot…", "Closing running RokBot…"))
+	}
 	if proceed, err := waitUntilClosed(directory); !proceed {
 		return false, err
 	}
@@ -425,7 +421,7 @@ func installToGuided(self, directory, version string, shell shellIntegration, op
 		window = showProgress(text("正在安装 RokBot…", "Installing RokBot…"))
 		defer window.close()
 	}
-	reportProgress := func(pct int, msg string) {
+	reportProgress = func(pct int, msg string) {
 		if onProgress != nil {
 			onProgress(pct, msg)
 		} else if window != nil {

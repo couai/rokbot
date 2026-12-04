@@ -110,11 +110,12 @@ final class TaskProgressOverlay {
             if (!sResumed) return;
             Activity act = sActivity.get();
             String id = activeAgentId();
-            if (act != null && !id.isEmpty() && Storage.isPaired(act)) {
+            boolean capsuleEnabled = act == null || Storage.isTaskCapsuleEnabled(act);
+            if (act != null && !id.isEmpty() && Storage.isPaired(act) && capsuleEnabled) {
                 fetchSnapshot(act, id, false);
             }
             TaskProgressModel.AgentProgressSnapshot snap = id.isEmpty() ? null : CACHE.get(id);
-            boolean active = snap != null && (snap.isRunning || !snap.workers.isEmpty()
+            boolean active = capsuleEnabled && snap != null && (snap.isRunning || !snap.workers.isEmpty()
                     || (snap.activeProgress != null && snap.activeProgress.open > 0));
             MAIN.postDelayed(this, active ? POLL_ACTIVE_MS : POLL_IDLE_MS);
         }
@@ -254,6 +255,12 @@ final class TaskProgressOverlay {
         if (screen.isBotProfile) {
             removePopoverImmediate(decor);
             renderProfilePill(act, (ViewGroup) decor, agentId, sLastBotName);
+            return;
+        }
+
+        if (!Storage.isTaskCapsuleEnabled(act)) {
+            hideOverlay(decor);
+            removePopoverImmediate(decor);
             return;
         }
 

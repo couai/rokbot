@@ -285,11 +285,16 @@ test('Image viewer wiring: React activities only, nothing inserted into React Na
   assert.match(view, /drawBitmap\(base, drawMatrix, paint\)/);
   assert.doesNotMatch(view, /evictTiles\(/);
   assert.doesNotMatch(view, /LAYER_TYPE_SOFTWARE/);
+  for (const removed of ['sBatchFab', 'ensureBatchFab', 'BATCH_DOWNLOAD', 'BatchImageSaver']) {
+    assert.doesNotMatch(takeover, new RegExp(`\\b${removed}\\b`), `${removed} must not remain in ImageViewerTakeover`);
+  }
 });
 
 test('Image viewer classes are in the shipped companion dex', () => {
+  assert.equal(fs.existsSync(path.join(SRC, 'BatchImageSaver.java')), false, 'BatchImageSaver.java should be removed');
   const dex = fs.readFileSync(path.join(NATIVE_ROOT, 'bin/classes2.dex'));
   for (const cls of ['ImageViewerTakeover', 'ImageViewerMath', 'ZoomImageView']) {
     assert.ok(dex.includes(Buffer.from(`Ldev/rokbot/nativeapp/${cls};`)), `${cls} missing from bin/classes2.dex (run companion/build.sh)`);
   }
+  assert.equal(dex.includes(Buffer.from('Ldev/rokbot/nativeapp/BatchImageSaver;')), false, 'BatchImageSaver must not remain in bin/classes2.dex');
 });

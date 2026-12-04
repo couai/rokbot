@@ -25,7 +25,7 @@ const TEXT = {
     dims: { model: '模型', provider: '服务商', profile: '配置', kind: '场景', agent: 'Bot', status: '状态' },
     cost: '总花费', costUnset: '未配置单价', costPartial: '{0} / {1} 次请求有单价', total: '总 Token', requests: '请求次数',
     latency: '平均耗时', latencyTitle: '延迟统计', failure: '失败率', hitRate: '缓存命中率', hitShort: '缓存命中',
-    throughput: 'Token 吞吐', tps: '吞吐', totalTpsSub: '总吞吐 {0}', p50: 'P50 {0}', p95: 'P95 {0}',
+    throughput: 'Token 吞吐', tps: '吞吐', totalTpsSub: '总吞吐 {0}', ttft: '首字 {0}', p50: 'P50 {0}', p95: 'P95 {0}',
     failedCount: '失败 {0} 次', cancelledCount: '取消 {0} 次',
     recordedOf: '{0} / {1} 次请求有记录', notRecorded: '未记录', vsPrevious: '上一周期 {0}', newSince: '上一周期为 0',
     exact: '精确值 {0}', tokenParts: 'Token 构成', uncached: '未命中输入', cached: '缓存命中', cacheWrite: '缓存写入',
@@ -50,7 +50,7 @@ const TEXT = {
     dims: { model: 'Model', provider: 'Provider', profile: 'Profile', kind: 'Scene', agent: 'Bot', status: 'Status' },
     cost: 'Total cost', costUnset: 'No prices set', costPartial: '{0} of {1} requests priced', total: 'Total tokens', requests: 'Requests',
     latency: 'Avg. latency', latencyTitle: 'Latency', failure: 'Failure rate', hitRate: 'Cache hit rate', hitShort: 'Cache hit',
-    throughput: 'Throughput', tps: 'Throughput', totalTpsSub: 'Total {0}', p50: 'P50 {0}', p95: 'P95 {0}',
+    throughput: 'Throughput', tps: 'Throughput', totalTpsSub: 'Total {0}', ttft: 'TTFT {0}', p50: 'P50 {0}', p95: 'P95 {0}',
     failedCount: '{0} failed', cancelledCount: '{0} cancelled',
     recordedOf: 'Recorded for {0} of {1} requests', notRecorded: 'Not recorded', vsPrevious: 'Previous {0}', newSince: 'Previous was 0',
     exact: 'Exact {0}', tokenParts: 'Token mix', uncached: 'Uncached input', cached: 'Cache read', cacheWrite: 'Cache write',
@@ -138,9 +138,11 @@ export function rowCacheHitRate(row) {
 
 export function rowOutputTps(row) {
   if (!row || typeof row !== 'object') return null;
+  if (row.status === 'error' || row.status === 'cancelled') return null;
   if (typeof row.outputTokensPerSec === 'number' && Number.isFinite(row.outputTokensPerSec)) return row.outputTokensPerSec;
-  if (typeof row.durationMs === 'number' && row.durationMs > 0 && typeof row.output === 'number' && row.output > 0) {
-    return Math.round((row.output / (row.durationMs / 1000)) * 10) / 10;
+  const durMs = typeof row.generationMs === 'number' && row.generationMs > 0 ? row.generationMs : row.durationMs;
+  if (typeof durMs === 'number' && durMs > 0 && typeof row.output === 'number' && row.output > 0) {
+    return Math.round((row.output / (durMs / 1000)) * 10) / 10;
   }
   if (typeof row.avgDurationMs === 'number' && row.avgDurationMs > 0 && typeof row.durationRecorded === 'number' && row.durationRecorded > 0 && typeof row.output === 'number' && row.output > 0) {
     return Math.round((row.output / ((row.avgDurationMs * row.durationRecorded) / 1000)) * 10) / 10;
@@ -150,6 +152,7 @@ export function rowOutputTps(row) {
 
 export function rowTotalTps(row) {
   if (!row || typeof row !== 'object') return null;
+  if (row.status === 'error' || row.status === 'cancelled') return null;
   if (typeof row.totalTokensPerSec === 'number' && Number.isFinite(row.totalTokensPerSec)) return row.totalTokensPerSec;
   if (typeof row.durationMs === 'number' && row.durationMs > 0 && typeof row.total === 'number' && row.total > 0) {
     return Math.round((row.total / (row.durationMs / 1000)) * 10) / 10;
@@ -726,7 +729,8 @@ export function mountUsageDashboard(root, { load, exportCsv, locale, range = def
     const hitRate = formatPercent(rowCacheHitRate(totals), locale);
     const outTps = formatThroughput(rowOutputTps(totals), locale), totalTps = formatThroughput(rowTotalTps(totals), locale);
     const p50 = formatDuration(totals.p50DurationMs, locale), p95 = formatDuration(totals.p95DurationMs, locale);
-    const latencySub = [p50 ? fill(text.p50, p50) : null, p95 ? fill(text.p95, p95) : null, partial(totals.durationRecorded, totals.requests)].filter(Boolean).join(' · ') || null;
+    const ttft = formatDuration(totals.avgTtftMs, locale);
+    const latencySub = [ttft ? fill(text.ttft, ttft) : null, p50 ? fill(text.p50, p50) : null, p95 ? fill(text.p95, p95) : null, partial(totals.durationRecorded, totals.requests)].filter(Boolean).join(' · ') || null;
     const tpsSub = totalTps ? fill(text.totalTpsSub, totalTps) : null;
     const primary = el(document, 'div', { class: 'rud-hero-main', 'data-stat': 'requests' },
       el(document, 'div', { class: 'rud-hero-label' }, text.requests),

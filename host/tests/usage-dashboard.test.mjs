@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import {
   bucketLabel, calendarWeeks, changeTone, defaultRangeFor, dimensionLabel, formatChange, formatCost, formatDuration, formatPercent, formatSpan,
-  kindLabel, mountUsageDashboard, NONE, seriesOf, sortUsageRows, tokenParts, usageQuery,
+  kindLabel, mountUsageDashboard, NONE, rowOutputTps, seriesOf, sortUsageRows, tokenParts, usageQuery,
 } from '../server/public/usage-dashboard.js';
 
 test('durations, percentages, changes and costs', () => {
@@ -293,12 +293,17 @@ test('mountUsageDashboard opens Filter and Custom range popovers inside Base UI 
 
   const report = sampleReport('today');
   report.totals.outputTokensPerSec = 125;
+  report.totals.avgTtftMs = 1400;
   report.totals.p50DurationMs = 950;
   report.totals.p95DurationMs = 2400;
   report.dimensions.model[0].outputTokensPerSec = 125;
   report.dimensions.model[0].cacheHitRate = 0.6;
   report.requests.items[0].outputTokensPerSec = 150;
   report.requests.items[0].cacheHitRate = 0.6;
+
+  assert.equal(rowOutputTps({ status: 'ok', output: 200, durationMs: 4000, generationMs: 1000 }), 200);
+  assert.equal(rowOutputTps({ status: 'cancelled', output: 200, durationMs: 4000, generationMs: 1000 }), null);
+  assert.equal(rowOutputTps({ status: 'error', output: 0, durationMs: 4000 }), null);
 
   const queries = [];
   const dashboard = mountUsageDashboard(mountNode, {
@@ -319,6 +324,7 @@ test('mountUsageDashboard opens Filter and Custom range popovers inside Base UI 
   assert.ok(pickerInsideDialog, 'custom date picker must mount inside base-dialog-popup');
 
   assert.match(mountNode.querySelector('.rud-hero').textContent, /tok\/s/);
+  assert.match(mountNode.querySelector('.rud-hero').textContent, /首字 1\.4 秒/);
   assert.match(mountNode.querySelector('.rud-hero').textContent, /P50/);
   assert.match(mountNode.querySelector('.rud-table-row').textContent, /60%|125/);
   assert.match(mountNode.querySelectorAll('.rud-req')[1].textContent, /150 tok\/s/);

@@ -491,7 +491,28 @@ function profileStrings() {
     notify: '通知',
     notifyCaption: 'Bot完成任务或等你处理时通知你',
     activeCount: n => `${n}已开启`,
+    tasksCount: n => (n > 0 ? `${n} 进行中` : ''),
     idle: '空闲',
+    viewTasks: '查看任务进度',
+    proactiveMode: '主动模式',
+    proactiveStyle: '互动风格',
+    proactiveQuiet: '免打扰时段',
+    quietInherit: r => (r ? `跟随全局（${r}）` : '跟随全局（已关闭）'),
+    quietCustom: '自定义时段',
+    quietOff: '不免打扰（全天）',
+    modeInherit: '跟随默认',
+    modeFull: '完整主动互动',
+    modeTaskOnly: '仅任务节点汇报',
+    modeOff: '关闭',
+    styleAuto: '跟随人设自动适配',
+    styleExecutive: '执行助理',
+    styleCompanion: '温暖伙伴',
+    styleCoach: '督促教练',
+    styleResearcher: '情报研究',
+    styleConcise: '极简克制',
+    save: '保存',
+    test: '测试互动',
+    saved: '已保存',
   } : {
     back: 'Back',
     more: 'More options',
@@ -503,7 +524,28 @@ function profileStrings() {
     notify: 'Notifications',
     notifyCaption: 'Notify when this Bot finishes a task or needs your input',
     activeCount: n => `${n} active`,
+    tasksCount: n => (n > 0 ? `${n} active` : ''),
     idle: 'Idle',
+    viewTasks: 'View task progress',
+    proactiveMode: 'Mode',
+    proactiveStyle: 'Style',
+    proactiveQuiet: 'Quiet hours',
+    quietInherit: r => (r ? `Follow global (${r})` : 'Follow global (off)'),
+    quietCustom: 'Custom hours',
+    quietOff: 'No quiet hours (24/7)',
+    modeInherit: 'Inherit default',
+    modeFull: 'Full proactive',
+    modeTaskOnly: 'Task milestones only',
+    modeOff: 'Off',
+    styleAuto: 'Auto-adapt',
+    styleExecutive: 'Executive Assistant',
+    styleCompanion: 'Warm Companion',
+    styleCoach: 'Accountability Coach',
+    styleResearcher: 'Research Analyst',
+    styleConcise: 'Minimal & Quiet',
+    save: 'Save',
+    test: 'Test check-in',
+    saved: 'Saved',
   };
 }
 
@@ -547,10 +589,53 @@ function getAgentProfileEntry(agentId) {
       const saved = localStorage.getItem(`rokbot.notify.${agentId}`);
       if (saved === 'false') notify = false;
     } catch {}
-    entry = { notify, activeRoutines: null, loadedFor: '', loading: false };
+    entry = { notify, activeRoutines: null, openTasks: null, proactiveAll: null, proactiveBot: null, loadedFor: '', loading: false };
     phone.profileState.set(agentId, entry);
   }
   return entry;
+}
+
+function countCurrentTasksSnapshot(snap) {
+  if (!snap || typeof snap !== 'object') return 0;
+  const tasks = Array.isArray(snap.tasks) ? snap.tasks : [];
+  const workers = Array.isArray(snap.workers) ? snap.workers : [];
+  const isRunning = snap.isRunning === true;
+  const filterFn = globalThis.RokBotTasksProactive?.filterCurrentTasks;
+  if (typeof filterFn === 'function') {
+    return filterFn(tasks, { isRunning, workers }).length;
+  }
+  const nowMs = Date.now();
+  const hasWorker = workers.some(w => w && w.status === 'running');
+  return tasks.filter(t => {
+    if (!t || t.status === 'done' || t.status === 'canceled') return false;
+    const stamp = Number(t.updatedAtMs || t.createdAtMs || 0);
+    if (stamp > 0) {
+      const age = nowMs - stamp;
+      if (age > 24 * 60 * 60 * 1000) return false;
+      if (t.status === 'in_progress' && !isRunning && !hasWorker && age > 6 * 60 * 60 * 1000) return false;
+    }
+    return true;
+  }).length;
+}
+
+function ensurePhoneLiveSubscriptions() {
+  if (phone.profileLiveSubscribed) return;
+  const lb = globalThis.window?.localBot;
+  if (!lb) return;
+  if (typeof lb.onTaskProgress !== 'function' && typeof lb.onAutomations !== 'function') return;
+  phone.profileLiveSubscribed = true;
+  lb.onTaskProgress?.(payload => {
+    if (!payload?.agentId) return;
+    const entry = getAgentProfileEntry(payload.agentId);
+    if (payload.snapshot) entry.openTasks = countCurrentTasksSnapshot(payload.snapshot);
+    if (phone.infoOpen && (phone.agent || currentAgentId()) === payload.agentId) renderBotProfile();
+  });
+  lb.onAutomations?.(payload => {
+    if (!payload?.agentId || !Array.isArray(payload.automations)) return;
+    const entry = getAgentProfileEntry(payload.agentId);
+    entry.activeRoutines = countActiveRoutines(payload.automations);
+    if (phone.infoOpen && (phone.agent || currentAgentId()) === payload.agentId) renderBotProfile();
+  });
 }
 
 function countDomWorkflows(pane) {
@@ -568,13 +653,16 @@ export function countActiveRoutines(list) {
 function refreshBotProfileData(agentId) {
   const api = globalThis.__rokbotProfile;
   if (!agentId || !api) return;
+  ensurePhoneLiveSubscriptions();
   const entry = getAgentProfileEntry(agentId);
   if (entry.loading || entry.loadedFor === agentId) return;
   entry.loading = true;
   Promise.all([
     api.getAgent?.(agentId).catch(() => null),
     api.getAutomations?.(agentId).catch(() => null),
-  ]).then(([agentRes, wfRes]) => {
+    globalThis.window?.localBot?.tasksGet?.(agentId).catch(() => null),
+    globalThis.window?.localBot?.proactiveSettingsGet?.().catch(() => null),
+  ]).then(([agentRes, wfRes, taskRes, proactiveRes]) => {
     const agentObj = agentRes?.agent ?? agentRes;
     if (typeof agentObj?.notifyOnUpdatesEnabled === 'boolean') {
       entry.notify = agentObj.notifyOnUpdatesEnabled;
@@ -582,6 +670,11 @@ function refreshBotProfileData(agentId) {
     const list = Array.isArray(wfRes?.automations) ? wfRes.automations
       : Array.isArray(wfRes) ? wfRes : null;
     if (list) entry.activeRoutines = countActiveRoutines(list);
+    if (taskRes?.snapshot) entry.openTasks = countCurrentTasksSnapshot(taskRes.snapshot);
+    if (proactiveRes?.settings) entry.proactiveAll = proactiveRes.settings;
+    if (Array.isArray(proactiveRes?.bots)) {
+      entry.proactiveBot = proactiveRes.bots.find(b => b?.agentId === agentId) ?? null;
+    }
     entry.loadedFor = agentId;
     entry.loading = false;
     renderBotProfile();
@@ -751,6 +844,62 @@ function ensureBotProfile(inner) {
         <span class="rokbot-bot-profile__row-right">${CHEVRON_ICON}</span>
       </button>
     </div>
+    <div class="rokbot-bot-profile__card" data-mobile-proactive="card">
+      <button type="button" class="rokbot-bot-profile__row" data-profile-action="tasks">
+        <span class="rokbot-bot-profile__row-left">
+          <span class="rokbot-bot-profile__row-icon">${CLOCK_ICON}</span>
+          <span data-profile-label="tasks"></span>
+        </span>
+        <span class="rokbot-bot-profile__row-right">
+          <span class="rokbot-bot-profile__row-meta" data-profile-meta="tasks"></span>
+          ${CHEVRON_ICON}
+        </span>
+      </button>
+      <label class="rokbot-bot-profile__row">
+        <span class="rokbot-bot-profile__row-left">
+          <span data-profile-label="proactiveMode"></span>
+        </span>
+        <select class="rokbot-bot-profile__row-select" data-mobile-proactive="mode">
+          <option value="inherit"></option>
+          <option value="full"></option>
+          <option value="task_only"></option>
+          <option value="off"></option>
+        </select>
+      </label>
+      <label class="rokbot-bot-profile__row">
+        <span class="rokbot-bot-profile__row-left">
+          <span data-profile-label="proactiveStyle"></span>
+        </span>
+        <select class="rokbot-bot-profile__row-select" data-mobile-proactive="style">
+          <option value="auto"></option>
+          <option value="executive"></option>
+          <option value="companion"></option>
+          <option value="coach"></option>
+          <option value="researcher"></option>
+          <option value="concise"></option>
+        </select>
+      </label>
+      <label class="rokbot-bot-profile__row">
+        <span class="rokbot-bot-profile__row-left">
+          <span data-profile-label="proactiveQuiet"></span>
+        </span>
+        <select class="rokbot-bot-profile__row-select" data-mobile-proactive="quietMode">
+          <option value="inherit"></option>
+          <option value="custom"></option>
+          <option value="off"></option>
+        </select>
+      </label>
+      <div class="rokbot-bot-profile__quiet-times" data-mobile-proactive="quietTimes" hidden>
+        <input type="time" class="rokbot-bot-profile__time-input" data-mobile-proactive="quietStart" value="22:30" />
+        <span>–</span>
+        <input type="time" class="rokbot-bot-profile__time-input" data-mobile-proactive="quietEnd" value="08:00" />
+      </div>
+      <div class="rokbot-bot-profile__proactive-actions">
+        <button type="button" class="rokbot-bot-profile__pill" data-mobile-proactive="test"></button>
+        <button type="button" class="rokbot-bot-profile__pill rokbot-bot-profile__pill--primary" data-mobile-proactive="save"></button>
+        <span class="rokbot-bot-profile__proactive-status" data-mobile-proactive="status"></span>
+      </div>
+    </div>
     <div class="rokbot-bot-profile__card">
       <div class="rokbot-bot-profile__row" role="group">
         <span class="rokbot-bot-profile__row-left">
@@ -771,8 +920,76 @@ function ensureBotProfile(inner) {
     if (!openBotContextMenu() && controls[0]) triggerClick(controls[0]);
   });
   for (const actionBtn of root.querySelectorAll('[data-profile-action]')) {
-    actionBtn.addEventListener('click', () => openInfoSubpage(actionBtn.dataset.profileAction));
+    actionBtn.addEventListener('click', () => {
+      const action = actionBtn.dataset.profileAction;
+      if (action === 'tasks') {
+        const agentId = phone.agent || currentAgentId();
+        closeInfoPane();
+        if (agentId) globalThis.__rokbotTasksProactiveController?.openDrawer?.(agentId);
+        return;
+      }
+      openInfoSubpage(action);
+    });
   }
+  const mMode = root.querySelector('[data-mobile-proactive="mode"]');
+  const mStyle = root.querySelector('[data-mobile-proactive="style"]');
+  const mQuietMode = root.querySelector('[data-mobile-proactive="quietMode"]');
+  const mQuietTimes = root.querySelector('[data-mobile-proactive="quietTimes"]');
+  const mQuietStart = root.querySelector('[data-mobile-proactive="quietStart"]');
+  const mQuietEnd = root.querySelector('[data-mobile-proactive="quietEnd"]');
+  const mSave = root.querySelector('[data-mobile-proactive="save"]');
+  const mTest = root.querySelector('[data-mobile-proactive="test"]');
+  const mStatus = root.querySelector('[data-mobile-proactive="status"]');
+  for (const el of [mMode, mStyle, mQuietMode, mQuietStart, mQuietEnd]) {
+    el?.addEventListener('change', () => { el.dataset.dirty = '1'; });
+  }
+  mQuietMode?.addEventListener('change', () => {
+    if (mQuietTimes) mQuietTimes.hidden = mQuietMode.value !== 'custom';
+  });
+  mSave?.addEventListener('click', () => {
+    const agentId = phone.agent || currentAgentId();
+    const putFn = globalThis.window?.localBot?.proactiveSettingsPut;
+    if (!agentId || typeof putFn !== 'function' || mSave.disabled) return;
+    const entry = getAgentProfileEntry(agentId);
+    const current = entry.proactiveAll ?? { defaults: {}, bots: {} };
+    const nextBots = { ...(current.bots ?? {}) };
+    const defQ = current.defaults?.quietHours ?? { start: '22:30', end: '08:00' };
+    const botCfg = {
+      ...(nextBots[agentId] ?? {}),
+      mode: mMode?.value || 'inherit',
+      styleOverride: mStyle?.value || 'auto',
+    };
+    const qMode = mQuietMode?.value || 'inherit';
+    if (qMode === 'inherit') delete botCfg.quietHours;
+    else {
+      botCfg.quietHours = {
+        enabled: qMode !== 'off',
+        start: mQuietStart?.value || defQ.start || '22:30',
+        end: mQuietEnd?.value || defQ.end || '08:00',
+      };
+    }
+    nextBots[agentId] = botCfg;
+    mSave.disabled = true;
+    void putFn({ defaults: current.defaults, bots: nextBots }).then(res => {
+      if (res?.settings) entry.proactiveAll = res.settings;
+      for (const el of [mMode, mStyle, mQuietMode, mQuietStart, mQuietEnd]) if (el) el.dataset.dirty = '';
+      if (mStatus) mStatus.textContent = profileStrings().saved;
+      renderBotProfile();
+    }).catch(err => {
+      if (mStatus) mStatus.textContent = String(err?.message || '');
+    }).finally(() => { mSave.disabled = false; });
+  });
+  mTest?.addEventListener('click', () => {
+    const agentId = phone.agent || currentAgentId();
+    const trigFn = globalThis.window?.localBot?.proactiveTrigger;
+    if (!agentId || typeof trigFn !== 'function' || mTest.disabled) return;
+    mTest.disabled = true;
+    void trigFn(agentId, {}).then(res => {
+      if (mStatus) mStatus.textContent = res?.preview || res?.decision || '';
+    }).catch(err => {
+      if (mStatus) mStatus.textContent = String(err?.message || '');
+    }).finally(() => { mTest.disabled = false; });
+  });
   const notifySwitch = root.querySelector('[data-profile-toggle="notify"]');
   notifySwitch.addEventListener('click', () => {
     const agentId = phone.agent || currentAgentId();
@@ -944,6 +1161,45 @@ function renderBotProfile() {
   setText(root.querySelector('[data-profile-meta="computer"]'), computerText);
 
   setAttr(root.querySelector('[data-profile-toggle="notify"]'), 'aria-checked', String(entry ? entry.notify !== false : true));
+
+  setText(root.querySelector('[data-profile-label="tasks"]'), s.viewTasks);
+  setText(
+    root.querySelector('[data-profile-meta="tasks"]'),
+    typeof entry?.openTasks === 'number' ? s.tasksCount(entry.openTasks) : '',
+  );
+  setText(root.querySelector('[data-profile-label="proactiveMode"]'), s.proactiveMode);
+  setText(root.querySelector('[data-profile-label="proactiveStyle"]'), s.proactiveStyle);
+  setText(root.querySelector('[data-profile-label="proactiveQuiet"]'), s.proactiveQuiet);
+  setText(root.querySelector('[data-mobile-proactive="save"]'), s.save);
+  setText(root.querySelector('[data-mobile-proactive="test"]'), s.test);
+  const botCfg = entry?.proactiveAll?.bots?.[agentId] ?? {};
+  const defQ = entry?.proactiveAll?.defaults?.quietHours ?? { enabled: true, start: '22:30', end: '08:00' };
+  const defRange = defQ.enabled === false ? '' : `${defQ.start || '22:30'}–${defQ.end || '08:00'}`;
+  const fillSelectOpts = (sel, opts) => {
+    if (!sel) return;
+    for (const [val, lbl] of opts) {
+      const opt = sel.querySelector(`option[value="${val}"]`);
+      if (opt && opt.textContent !== lbl) opt.textContent = lbl;
+    }
+  };
+  const mMode = root.querySelector('[data-mobile-proactive="mode"]');
+  fillSelectOpts(mMode, [['inherit', s.modeInherit], ['full', s.modeFull], ['task_only', s.modeTaskOnly], ['off', s.modeOff]]);
+  if (mMode && mMode.dataset.dirty !== '1') mMode.value = botCfg.mode || 'inherit';
+  const mStyle = root.querySelector('[data-mobile-proactive="style"]');
+  fillSelectOpts(mStyle, [['auto', s.styleAuto], ['executive', s.styleExecutive], ['companion', s.styleCompanion], ['coach', s.styleCoach], ['researcher', s.styleResearcher], ['concise', s.styleConcise]]);
+  if (mStyle && mStyle.dataset.dirty !== '1') mStyle.value = botCfg.styleOverride || 'auto';
+  const mQuietMode = root.querySelector('[data-mobile-proactive="quietMode"]');
+  fillSelectOpts(mQuietMode, [['inherit', s.quietInherit(defRange)], ['custom', s.quietCustom], ['off', s.quietOff]]);
+  if (mQuietMode && mQuietMode.dataset.dirty !== '1') {
+    const bq = botCfg.quietHours;
+    mQuietMode.value = !bq ? 'inherit' : (bq.enabled === false ? 'off' : 'custom');
+  }
+  const mQuietStart = root.querySelector('[data-mobile-proactive="quietStart"]');
+  const mQuietEnd = root.querySelector('[data-mobile-proactive="quietEnd"]');
+  if (mQuietStart && mQuietStart.dataset.dirty !== '1') mQuietStart.value = botCfg.quietHours?.start || defQ.start || '22:30';
+  if (mQuietEnd && mQuietEnd.dataset.dirty !== '1') mQuietEnd.value = botCfg.quietHours?.end || defQ.end || '08:00';
+  const mQuietTimes = root.querySelector('[data-mobile-proactive="quietTimes"]');
+  if (mQuietTimes && mQuietMode) mQuietTimes.hidden = mQuietMode.value !== 'custom';
 }
 
 const SETTINGS_ICONS = {

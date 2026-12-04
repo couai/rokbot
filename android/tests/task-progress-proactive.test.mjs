@@ -113,7 +113,10 @@ public class TaskProgressHarness {
     eq(TaskProgressModel.statusLabel("for_review", false), "Needs Review", "status en");
 
     JSONObject proactiveRes = new JSONObject()
-      .put("settings", new JSONObject().put("defaults", new JSONObject().put("enabled", true).put("mode", "full").put("maxDailyPerBot", 5)))
+      .put("settings", new JSONObject()
+        .put("defaults", new JSONObject().put("enabled", true).put("mode", "full").put("maxDailyPerBot", 5))
+        .put("bots", new JSONObject().put("bot-1", new JSONObject()
+          .put("quietHours", new JSONObject().put("enabled", true).put("start", "23:00").put("end", "07:00")))))
       .put("bots", new JSONArray().put(new JSONObject()
         .put("agentId", "bot-1")
         .put("name", "Mimi")
@@ -123,6 +126,22 @@ public class TaskProgressHarness {
     eq(bundle.defaults.maxDailyPerBot, 5, "maxDailyPerBot");
     eq(bundle.bots.size(), 1, "bots size");
     eq(bundle.bots.get(0).persona.archetype, "companion", "bot archetype");
+    eq(bundle.bots.get(0).quietMode, "custom", "bot quietMode");
+    eq(bundle.bots.get(0).quietStart, "23:00", "bot quietStart");
+    eq(bundle.bots.get(0).quietEnd, "07:00", "bot quietEnd");
+
+    long nowMs = 1_800_000_000_000L;
+    java.util.List<TaskProgressModel.TaskItem> rawTasks = java.util.Arrays.asList(
+      new TaskProgressModel.TaskItem("T-1", "Done", "done", "", nowMs - 1000L),
+      new TaskProgressModel.TaskItem("T-2", "Old", "for_review", "", nowMs - TaskProgressModel.STALE_OPEN_MS - 1000L),
+      new TaskProgressModel.TaskItem("T-3", "Stale", "in_progress", "", nowMs - TaskProgressModel.STALE_IN_PROGRESS_MS - 1000L),
+      new TaskProgressModel.TaskItem("T-4", "Older", "in_progress", "", nowMs - 60_000L),
+      new TaskProgressModel.TaskItem("T-5", "Newest", "in_progress", "", nowMs - 5_000L)
+    );
+    java.util.List<TaskProgressModel.TaskItem> filtered = TaskProgressModel.filterCurrentTasks(rawTasks, false, false, nowMs);
+    eq(filtered.size(), 2, "filtered current tasks size");
+    eq(filtered.get(0).key, "T-5", "filtered newest first");
+    eq(filtered.get(1).key, "T-4", "filtered second");
   }
 }`);
 
@@ -146,4 +165,11 @@ test('Android companion DEX and manifest register TaskProgressActivity and Proac
   const boot = fs.readFileSync(path.join(SRC, 'RokBotBootstrap.java'), 'utf8');
   assert.ok(boot.includes('TaskProgressOverlay.onReactResumed'));
   assert.ok(!boot.includes('BotProfileModelOverlay.onReactResumed'));
+
+  const storageJava = fs.readFileSync(path.join(SRC, 'Storage.java'), 'utf8');
+  assert.ok(storageJava.includes('isTaskCapsuleEnabled') && storageJava.includes('setTaskCapsuleEnabled'));
+  const overlayJava = fs.readFileSync(path.join(SRC, 'TaskProgressOverlay.java'), 'utf8');
+  assert.ok(overlayJava.includes('Storage.isTaskCapsuleEnabled'));
+  const proactiveJava = fs.readFileSync(path.join(SRC, 'ProactiveSettingsActivity.java'), 'utf8');
+  assert.ok(proactiveJava.includes('Storage.isTaskCapsuleEnabled') && proactiveJava.includes('Storage.setTaskCapsuleEnabled'));
 });

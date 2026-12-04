@@ -49,7 +49,7 @@
 .rud-button:hover:not(:disabled), .rud-icon-button:hover:not(:disabled) { background: color-mix(in srgb, var(--rok-usage-surface) 92%, var(--rok-usage-ink)); }
 .rud-button:disabled, .rud-icon-button:disabled { opacity: .45; cursor: default; }
 .rud-button[aria-expanded="true"] { box-shadow: 0 0 0 1px var(--sand-border-primary-translucent, #1c1c1c33), 0 0 0 3px var(--sand-bg-accent-secondary, #1e86fc1f); }
-.rud-button-primary { background: var(--sand-bg-primary, #1c1c1c); color: var(--sand-text-on-primary, #fff); box-shadow: none; }
+.rud-button-primary { background: var(--sand-bg-primary, #1c1c1c); color: var(--sand-text-inverted, #fff); box-shadow: none; }
 .rud-button-primary:hover:not(:disabled) { background: var(--sand-bg-primary-hover, #333); }
 .rud :focus-visible, .rud-menu :focus-visible { outline: 2px solid var(--sand-border-focus-primary, #1e86fc); outline-offset: 2px; }
 .rud-link { border: 0; background: none; padding: 2px 4px; color: var(--rok-usage-ink-2); font: inherit; font-size: 12px; cursor: pointer; text-decoration: underline; text-underline-offset: 3px; }

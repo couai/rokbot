@@ -179,7 +179,7 @@ rokbot --version
 
 - 桌面端和网页版不带 `--source` 时，工具会自动下载锁定版本的官方安装包并校验大小和 SHA-256；桌面端需要 Node.js 22.12+。
 - Android 和 iOS 的原版安装包要自己准备：安卓可从 [APKPure](https://apkpure.com/grok-bot/ai.x.grok.bot) 获取，iOS（IPA）可从 [IPA Filezone](https://ipafilezone.com/app/x-corp/grok-bot/6794501026) 获取。
-- 装好后，在管理页「设备与通知」创建 6 位配对码，在客户端里填 Host 地址和配对码即可接入。
+- 装好后，在管理页「电脑与设备 → 设备与配对」创建 6 位配对码，在客户端里填 Host 地址和配对码即可接入。
 - 之后的升级可以交给 Host：管理员把新安装包上传到管理页「客户端更新」并发布，已配对的桌面端和安卓会自动检查、校验并升级，iOS 通过 `itms-services` 或 AltStore / SideStore 源安装。
 
 支持的官方版本、各平台的参数和签名细节见[客户端构建与获取指南](docs/clients.md)。
@@ -190,13 +190,13 @@ rokbot --version
 点开每一组查看细节和截图。
 
 <details>
-<summary><img src="docs/images/icons/server.svg" width="18" height="18" alt="" /> <strong>自部署与数据</strong>：数据和 API Key 都留在自己的机器上，模型自选，6 个场景路由加备用模型</summary>
+<summary><img src="docs/images/icons/server.svg" width="18" height="18" alt="" /> <strong>自部署与数据</strong>：数据和 API Key 都留在自己的机器上，模型自选，7 个场景路由加备用模型</summary>
 
 <img src="site/img/admin-models.webp" width="420" align="right" alt="管理页「模型与对外 → 模型」：模型服务、档案与默认路由" />
 
 - **数据在自己的机器上**：Host 和执行桌面以 Docker 跑在你的服务器上，对话、文件、配置和 API Key 都存在本地数据卷，全端关闭遥测。
 - **模型自己选**：兼容 OpenAI Chat Completions、OpenAI Responses 和 Anthropic Messages，接哪家服务、用哪个模型由你决定。
-- **场景模型路由**：输入建议、上下文压缩、记忆提取、自动审核、子 Agent、定时任务 6 个场景可以各用一个模型和思考强度，单个 Bot 也能单独指定。
+- **场景模型路由与热重载**：输入建议、上下文压缩、记忆提取、自动审核、子 Agent、定时任务、主动互动 7 个场景可以各用一个模型和思考强度，单个 Bot 也能单独指定；修改模型后支持强制应用待生效的重载。
 - **主模型挂了自动切备用**：每条路由最多 8 个备用模型，主模型出错时自动切换，已经开始输出的回复不会中途换模型。
 - **从 Grok Bot 迁移**：一键读取本机 Grok Bot 数据，或复制迁移 prompt 让 Grok Bot 导出记忆、技能和例程，预览后导入，可重复执行不产生重复，详见[迁移指南](docs/migrate-from-grokbot.md)。
 - **管理后台分组导航与视觉统一**：管理后台按「日常 / Bot / 电脑与设备 / 模型与对外 / 系统」5 大分组组织为 24 个一级页面（每页最多 2 个 Tab，语音、图片与视频、联网工具、用户均独立成页），每页只加载自己的模块，窄屏下折叠为菜单。
@@ -214,15 +214,15 @@ rokbot --version
 </details>
 
 <details>
-<summary><img src="docs/images/icons/users.svg" width="18" height="18" alt="" /> <strong>多用户与三档 Box 模式</strong>：一台 Host 多人共用，数据隔离、邀请入门、可逆回滚</summary>
+<summary><img src="docs/images/icons/users.svg" width="18" height="18" alt="" /> <strong>多用户、细粒度权限与三档 Box 模式</strong>：按人配权限与模型策略、Web 多账号凭证库、可逆回滚</summary>
 
 <img src="site/img/admin-tenant-users.webp" width="420" align="right" alt="管理后台「系统 → 用户」里的用户列表与 Box 状态" />
 
 - **怎么开**：升级最新版 Host 后首次启动会自动将存量 Bot、记忆与资料库幂等迁入主管理员（`default`）名下；管理员进入后台「系统 → 用户」即可添加用户、生成邀请链接，并在顶部配置 Box 分配模式（切换立即生效，无需重启 Host）。
 - **成员怎么进来与权限边界**：
   - 管理员直接创建账号（可选 `member` / `admin` 与 Box 配额），或生成**单次有效邀请链接**（`/invite/<token>`）让对方自助设用户名和密码；也可为成员签发专属 6 位配对码。
-  - 成员用账号密码或配对码登录网页版（`/web/login`）、桌面端或手机客户端，并可自助改密；**普通成员不能登录 Host 管理后台**（返回 403 `member-console-closed` 并提示网页版入口）。
-  - 成员只读继承管理员配置的模型路由、媒体、语音等 Host 级设置（`/local/model` 与 Instabox 接入接口均禁止成员调用）；跨用户访问他人的 Bot、会话、记忆与转录一律返回 **404**。
+  - 成员用账号密码或配对码登录网页版（`/web/login`）、桌面端或手机客户端，并可自助改密；Web 端提供多账号凭证库与统一账号切换界面，移动端布局与手势导航对齐安卓；**普通成员不能登录 Host 管理后台**（返回 403 `member-console-closed` 并提示网页版入口）。
+  - 成员默认继承管理员配置的 Host 级设置，管理员可在「系统 → 用户」按用户细粒度配置权限开关（如语音通话、模型切换）、虚拟电脑访问范围与专属模型策略；跨用户访问他人的 Bot、会话、记忆与转录一律返回 **404**。
 - **三档 Box 模式怎么选**：
   - `shared`（共享模式 / 省资源）：全 Host 共用单个容器 `rokbot-tenant-box-shared`，通过命名卷 `/data/users`（`0711`）、独立非 root POSIX UID（`20000–59999`）与每用户 `0700` 目录隔离文件系统；适合硬件资源有限的多人场景。
   - `per-user`（每用户独立模式，默认）：按需为每人拉起独立容器与独立 Docker bridge 网络，支持 `2 核 4G`（`standard`）/`4 核 8G`（`high`）配额、空闲自动停止与并发排队（`maxRunning`），停止或删号会一并清理容器与独立网络。
@@ -242,33 +242,73 @@ rokbot --version
 </details>
 
 <details>
-<summary><img src="docs/images/icons/devices.svg" width="18" height="18" alt="" /> <strong>多端</strong>：网页、Mac、Windows、Linux、安卓和 iOS 连同一台 Host</summary>
+<summary><img src="docs/images/icons/devices.svg" width="18" height="18" alt="" /> <strong>多端与 1.7.0 升级</strong>：桌面与网页 1.7.0、Web 多账号与移动端对齐安卓、Windows 新安装器</summary>
 
 <img src="site/img/desktop-chat.webp" width="420" align="right" alt="桌面端对话界面" />
 
 - **六端覆盖**：网页、Mac、Windows、Linux（x64 / arm64）、安卓和 iOS 连同一台 Host，电脑上布置的任务可以在手机上接着看。
-- **桌面端自动更新**：桌面端 1.3.3 通过自建 Host 的「客户端更新」自动检查新版本，并支持只下载差异部分的增量更新。
-- **安卓直接覆盖升级**：安卓正式版统一用 RokBot 正式签名，新版本可以直接覆盖安装，不用卸载重装。
-- **原生安卓客户端**：原生界面加系统分享、原生图片查看器和多选批量保存到相册。
+- **桌面端 1.7.0 与增量自动更新**：macOS、Windows、Linux 桌面端基座升至 **1.7.0**（Windows 采用重设计的安装向导，桌面端支持悬浮输入栏纵向滚轮接力），自 1.3.3 起支持通过自建 Host 的「客户端更新」检查并下载增量补丁。
+- **Web 多账号与移动端对齐**：Web 客户端新增多账号凭证库与统一账号/连接切换入口，移动端布局、手势导航与登录体验全面对齐安卓。
+- **安卓直接覆盖升级**：安卓正式版（`1.27.0-rokbot.6`）统一用 RokBot 正式签名，新版本可以直接覆盖安装，不用卸载重装，原生界面加系统分享与原生图片查看器。
 
 <br clear="right" />
+
+<table>
+  <tr>
+    <td align="center"><img src="docs/images/windows-installer/wizard-phases.png" width="300" alt="Windows 重设计安装向导分步进度" /><br /><sub>Windows 安装向导</sub></td>
+    <td align="center"><img src="docs/images/readme/web-settings-main.webp" width="300" alt="Web 1.7.0 通用设置、账户与连接入口及动态图标" /><br /><sub>Web 1.7.0 设置与多账号入口</sub></td>
+    <td align="center"><img src="docs/images/readme/web-login-mobile.webp" width="140" alt="Web 移动端登录与布局对齐安卓" /><br /><sub>Web 移动端对齐安卓</sub></td>
+  </tr>
+</table>
 
 </details>
 
 <details>
-<summary><img src="docs/images/icons/message.svg" width="18" height="18" alt="" /> <strong>对话体验</strong>：输入建议、行内补全、语音、生图、不限大小的文件上传</summary>
+<summary><img src="docs/images/icons/message.svg" width="18" height="18" alt="" /> <strong>对话体验</strong>：输入建议、行内补全、流式语音、生图、不限大小的文件上传</summary>
 
 - **输入建议**：输入框获得焦点时，上方出现按当前对话生成的建议，点一下直接发送；空白会话只显示你的常用语，常用语存在 Host 上、多端同步。可以整体关闭，也可以只关掉 AI 生成。
 - **行内补全**：打字时用浅色文字提示后半句，按 Tab 或右方向键接受，兼容输入法组字，可单独关闭。
 - **快，而且不串台**：建议按 Bot 隔离，Bot 回复后提前生成好下一轮，聚焦输入框到出现建议从约 1960ms 降到约 165ms；生成中显示加载动效，输入建议设置在设置一级菜单。
 - **上传不限大小**：电脑和 Bot 工作区之间的文件改为分块流式传输，默认不限制单个文件大小。
-- **语音**：语音输入和语音通话，识别与合成接你自己配置的服务。
-- **生图**：图片和视频生成可以单独指定模型，结果作为附件发回对话，支持多选批量下载。
+- **生图**：图片和视频生成可以单独指定模型，结果作为附件发回对话，桌面端灯箱支持批量下载。
 
 <table>
   <tr>
     <td align="center"><img src="docs/images/readme/android-suggestions.webp" width="200" alt="安卓客户端输入框上方的输入建议" /><br /><sub>输入建议</sub></td>
     <td align="center"><img src="site/img/android-image-generation.webp" width="200" alt="安卓客户端里与设计助手对话并生成图片" /><br /><sub>生图</sub></td>
+  </tr>
+</table>
+
+</details>
+
+<details>
+<summary><img src="docs/images/icons/message.svg" width="18" height="18" alt="" /> <strong>流式语音通话与实时调声</strong>：大模型吐字即合成播放、通话栏实时选音色语速、VAD 滞回与麦克风 AGC</summary>
+
+- **流式分句预取 TTS**：大模型在语音通话轮次吐出文本 delta 即通过内部 SSE 频道 `voice-call-stream` 按句切分并预取合成下一句，降低首包响应延迟，同时豁免语音通话轮次的空回复重试。
+- **回退缓存与音质平滑**：`VoiceSynthesis` 按服务与模型记住 WAV→PCM 回退结果，流式合并零散音频分片并做 `240 ms` 首包抖动缓冲；音色试听保留原生 WAV 采样率并支持逐条试听。
+- **VAD 滞回与麦克风 AGC**：`VoiceActivity` 采用起音/维持双阈值滞回防止句中截断，ASR 前对轻声非 AGC 录音做保守峰值限幅归一化；Desktop 与 Web 端默认开启浏览器原生 `autoGainControl: true`。
+- **通话栏实时调节与安卓入口**：通话栏齿轮可直接打开语音设置并按 Bot 实时切换音色和语速；安卓 1.27 默认开启语音通话入口。
+
+<table>
+  <tr>
+    <td align="center"><img src="docs/images/readme/web-voice-call-settings.webp" width="380" alt="Web 通话栏实时切换 Bot 音色与语速" /><br /><sub>通话栏实时选音色与语速</sub></td>
+    <td align="center"><img src="site/img/admin-voice.webp" width="380" alt="管理后台语音服务与多音色候选配置" /><br /><sub>后台语音服务与音色目录</sub></td>
+  </tr>
+</table>
+
+</details>
+
+<details>
+<summary><img src="docs/images/icons/bot.svg" width="18" height="18" alt="" /> <strong>任务进度胶囊与主动互动</strong>：Muse 风格悬浮胶囊、实时执行摘要、停止自动清理、人格自适应主动问候</summary>
+
+- **Muse 风格任务进度胶囊**：桌面、网页与安卓端在对话顶部提供可折叠的悬浮任务进度胶囊，支持显隐开关、精确活跃计数与实时执行活动摘要；当用户要求停止或取消对话时，自动清理未完结任务状态。
+- **人格自适应主动交互**：内置 `proactive-engine` 与人格适配策略，Bot 可在静默时段之外主动巡检与汇报进度；桌面、网页、安卓设置页及 Bot 详情均支持配置全局/单 Bot 静默时段与测试触发主动问候。
+- **专属场景路由**：管理页「模型」新增第 7 个场景路由「主动互动」，可单独指定轻量快速模型。
+
+<table>
+  <tr>
+    <td align="center"><img src="docs/images/readme/web-task-capsule.webp" width="380" alt="对话顶部 Muse 风格任务进度胶囊与实时执行摘要弹窗" /><br /><sub>Muse 风格任务进度胶囊</sub></td>
+    <td align="center"><img src="docs/images/readme/web-proactive-settings.webp" width="380" alt="主动互动与进度汇报设置、免打扰时段与历史记录" /><br /><sub>主动互动与免打扰设置</sub></td>
   </tr>
 </table>
 
@@ -304,7 +344,7 @@ rokbot --version
 
 - **记忆**：Bot 可以在自建 Host 上更新和回忆长期记忆。
 - **例程**：Bot 能自己修改例行任务并查看执行记录。
-- **任务跟踪**：跟踪任务的进度和结果会正常显示在对话里。
+- **任务进度胶囊与主动互动**：桌面、网页与安卓端支持 Muse 风格悬浮任务进度胶囊（可折叠、开关显隐并展示实时执行摘要，停止对话时自动清理未完结任务），并支持人格自适应主动交互与静默时段配置。
 - **改资料**：Bot 可以更新自己的个人资料。
 - **写技能**：Bot 可以为自己编写和更新技能。
 - **新建 bot**：Bot 能直接创建新的 Agent。
@@ -335,10 +375,10 @@ rokbot --version
 <details>
 <summary><img src="docs/images/icons/palette.svg" width="18" height="18" alt="" /> <strong>自有设计</strong>：RokBot 自己的控件、动态头像和图标</summary>
 
-- **RokBot 自己的选择器和控件**：模型路由等页面的系统原生下拉框换成了 RokBot 风格的下拉菜单，安卓上以底部选择面板呈现。
+- **RokBot 自己的选择器和控件**：设置页与 Bot 详情统一采用官方 `Select`、`Button`、`Section` 风格组件，安卓上以底部选择面板呈现。
 - **深浅色都适配**：菜单、底部面板和设置页跟随系统深浅色和中英文界面。
 - **动态头像**：Bot 默认使用 RokBot 动态头像，覆盖 26 种形状，可以在应用内切换头像样式。
-- **统一的图标**：桌面端、应用内和「关于」页统一使用 RokBot 图标。
+- **统一的图标与关于页**：桌面端、应用内与独立「关于 / 免责声明 / GitHub 链接」设置页统一使用 RokBot 图标。
 
 <table>
   <tr>
@@ -350,7 +390,7 @@ rokbot --version
 </details>
 
 <details>
-<summary><img src="docs/images/icons/monitor.svg" width="18" height="18" alt="" /> <strong>远程电脑与本机执行</strong>：Bot 有自己的 Linux 桌面，经你审批后也能操作你的电脑</summary>
+<summary><img src="docs/images/icons/monitor.svg" width="18" height="18" alt="" /> <strong>远程电脑、多 Box 注册表与 Instabox</strong>：按 Bot 绑定云/本地桌面、No-Box 模式与本机控制</summary>
 
 <img src="site/img/desktop-live-vnc.webp" width="420" align="right" alt="桌面端实时查看并接管 Bot 的电脑" />
 
@@ -379,7 +419,7 @@ rokbot --version
 
 </details>
 
-完整功能说明见 [docs/features.md](docs/features.md)，更多截图见 [界面截图](docs/screenshots.md)，最近的更新见 [2026-12-03 更新说明](docs/releases/2026-12-03.md)。
+完整功能说明见 [docs/features.md](docs/features.md)，更多截图见 [界面截图](docs/screenshots.md)，最近的更新见 [2026-12-05 更新说明](docs/releases/2026-12-05.md)。
 
 ## 新方向与路线图
 
@@ -395,11 +435,14 @@ rokbot --version
 
 | 维度 | 官方版 | ProkBot | prokbot-plus | RokBot |
 | --- | --- | --- | --- | --- |
-| 部署与数据 | 官方云端 | 自托管 Docker | 自托管，支持 ARM64 与备份恢复 | 自托管 + 源码构建或自备镜像部署 |
-| 模型路由 | 仅官方模型 | 自选模型 | 单 Bot 路由与备用 | 6 个场景路由，每路最多 8 个备用 |
-| 客户端 | 官方各端 | macOS、iOS | 新增 Windows 与网页版 | 六端，新增 Linux 与原生安卓 |
-| 对话与 Bot | 官方云端功能 | 基础对话与云电脑 | 应用目录、Webhook、用量统计 | 输入建议与补全、本地画布、用量报表、Bot 自管理、原生建群 |
-| 隐私 | 官方账号与遥测 | 关闭遥测 | 关闭遥测 | 全端关闭遥测，API Key 只写不读 |
+| 部署与管理后台 | 官方云端 | 自托管 Docker | 自托管，支持 ARM64 与备份恢复 | 自托管 + 源码构建/镜像，5 组 24 页管理后台与运行诊断 |
+| 多用户与权限 | 单人账号 | 单用户 | 单用户 | 多用户隔离、单次邀请链接、按人权限开关与模型策略、可逆回滚 |
+| 执行电脑（Box） | 官方云端 | 单容器本地 Docker | 单容器本地 Docker | 三档多租户 Box（共享/每用户/池）、多 Box 注册表、按 Bot 绑定或 No-Box、Instabox 一键云电脑 |
+| 模型路由与统计 | 仅官方模型 | 自选模型 | 单 Bot 路由与备用 | 7 个场景路由（含主动互动）+ 最多 8 备用、模型热重载、TTFT/吞吐与 CSV 用量报表 |
+| 任务与主动协作 | 官方云端 | 无 | 无 | Muse 风格任务进度胶囊（显隐可控/停止清理）+ 人格自适应主动互动与静默时段 |
+| 客户端与升级 | 官方各端 | macOS、iOS | 新增 Windows 与网页版 | 六端（含 Linux 与原生安卓 1.27）、桌面 1.7.0 增量自动更新、Web 多账号与移动端对齐 |
+| 对话与 Bot | 官方云端功能 | 基础对话与云电脑 | 应用目录、Webhook、用量统计 | 输入建议与行内补全、本地画布、Bot 自管理、6 Bot 群聊、本机文件/GUI 接管 |
+| 隐私与安全 | 官方账号与遥测 | 关闭遥测 | 关闭遥测 | 全端关闭遥测，API Key 只写不读，凭据脱敏与敏感路径防穿越 |
 
 ## 完整文档
 
@@ -418,6 +461,7 @@ rokbot --version
 | [docs/clients.md](docs/clients.md) | 支持版本、各端构建命令与 Host 分发 |
 | [docs/architecture-overview.md](docs/architecture-overview.md) | 架构概览 |
 | [docs/faq.md](docs/faq.md) | 常见问题与分发合规说明 |
+| [docs/releases/2026-12-05.md](docs/releases/2026-12-05.md) | 2026-12-05 更新说明（桌面与网页 1.7.0、流式语音通话与 AGC、任务进度胶囊与主动互动、多租户细粒度权限、Web 移动端对齐） |
 | [docs/releases/2026-12-03.md](docs/releases/2026-12-03.md) | 2026-12-03 更新说明（后台 5 组 24 页导航与视觉升级、多 Box 按 Bot 路由/No-Box、图片与上下文提速、客户端修复） |
 | [docs/releases/2026-12-02.md](docs/releases/2026-12-02.md) | 2026-12-02 更新说明（多租户、Box 三档、Instabox、外部 Tailcat 与客户端修复） |
 | [docs/AGENT_DEPLOY.md](docs/AGENT_DEPLOY.md) | 写给 AI 编程助手的部署手册 |

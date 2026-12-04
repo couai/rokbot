@@ -319,14 +319,16 @@ html.rokbot-phone .rokbot-ghost__key {
 /* ---- Input suggestions settings controls --------------------------------------------------- */
 .rokbot-sug-settings__heading {
   margin: 0;
-  font-size: 13px;
-  font-weight: 500;
-  color: var(--rokbot-label-2, rgba(140, 140, 150, 0.85));
+  font-size: var(--sand-font-size-xs, 12px);
+  line-height: var(--sand-line-height-xs, 16px);
+  font-weight: var(--sand-font-weight-regular, 400);
+  color: var(--sand-text-secondary, color-mix(in srgb, currentColor 66%, transparent));
+  padding-inline: 14px 4px;
 }
 .rokbot-sug-settings__card {
-  border: 1px solid color-mix(in srgb, currentColor 12%, transparent);
-  background: color-mix(in srgb, currentColor 3%, transparent);
-  border-radius: 12px;
+  border: 0.5px solid var(--sand-border-tertiary-translucent, color-mix(in srgb, currentColor 12%, transparent));
+  background: var(--sand-bg-elevated, color-mix(in srgb, currentColor 3%, transparent));
+  border-radius: var(--cursor-radius-xl, 14px);
   overflow: hidden;
 }
 .rokbot-sug-settings__row {
@@ -334,8 +336,8 @@ html.rokbot-phone .rokbot-ghost__key {
   align-items: center;
   justify-content: space-between;
   gap: 16px;
-  padding: 12px 14px;
-  border-bottom: 1px solid color-mix(in srgb, currentColor 10%, transparent);
+  padding: 10px 14px;
+  border-bottom: 0.5px solid var(--sand-border-tertiary-translucent, color-mix(in srgb, currentColor 10%, transparent));
 }
 .rokbot-sug-settings__row--disabled {
   opacity: 0.48;
@@ -346,44 +348,52 @@ html.rokbot-phone .rokbot-ghost__key {
   gap: 2px;
 }
 .rokbot-sug-settings__label {
-  font-size: 14px;
+  font-size: var(--sand-font-size-sm, 13px);
   font-weight: 500;
-  line-height: 1.35;
+  line-height: var(--sand-line-height-sm, 18px);
+  color: var(--sand-text-primary, inherit);
 }
 .rokbot-sug-settings__desc {
-  font-size: 12px;
-  line-height: 1.45;
-  opacity: 0.65;
+  font-size: var(--sand-font-size-sm, 13px);
+  line-height: var(--sand-line-height-sm, 18px);
+  color: var(--sand-text-secondary, color-mix(in srgb, currentColor 66%, transparent));
 }
 .rokbot-sug-settings__switch {
   position: relative;
-  width: 40px;
-  height: 22px;
+  width: 32px;
+  height: 20px;
   border: 0;
-  border-radius: 11px;
-  padding: 2px;
-  background: color-mix(in srgb, currentColor 24%, transparent);
+  border-radius: 9999px;
+  padding: 0;
+  background: var(--sand-bg-secondary, color-mix(in srgb, currentColor 18%, transparent));
+  box-shadow: inset 0 0 0 0.5px var(--sand-border-quaternary-translucent, transparent);
   cursor: pointer;
   flex: none;
   transition: background-color 160ms ease;
 }
 .rokbot-sug-settings__switch[aria-checked="true"] {
-  background: #1677ff;
+  background: var(--sand-bg-accent-primary, #1680f3);
+}
+.rokbot-sug-settings__switch[aria-checked="true"]:hover:not(:disabled) {
+  background: var(--sand-bg-accent-primary-hover, #126fd4);
 }
 .rokbot-sug-settings__switch:disabled {
   cursor: not-allowed;
 }
 .rokbot-sug-settings__switch-thumb {
+  position: absolute;
+  top: 2px;
+  left: 2px;
   display: block;
-  width: 18px;
-  height: 18px;
-  border-radius: 9px;
-  background: #fff;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
+  width: 16px;
+  height: 16px;
+  border-radius: 9999px;
+  background: var(--sand-bg-thumb, #fff);
+  box-shadow: var(--shadow-thumb, 0 1px 3px rgba(0, 0, 0, 0.25));
   transition: transform 160ms ease;
 }
 .rokbot-sug-settings__switch[aria-checked="true"] .rokbot-sug-settings__switch-thumb {
-  transform: translateX(18px);
+  transform: translateX(12px);
 }
 .rokbot-sug-settings__phrases {
   padding: 12px 14px 14px;
@@ -407,34 +417,51 @@ html.rokbot-phone .rokbot-ghost__key {
   height: 34px;
   padding: 0 10px;
   border-radius: 8px;
-  border: 1px solid color-mix(in srgb, currentColor 16%, transparent);
-  background: color-mix(in srgb, currentColor 4%, transparent);
-  color: inherit;
+  border: 1px solid var(--sand-border-secondary-translucent, color-mix(in srgb, currentColor 16%, transparent));
+  background: var(--sand-bg-secondary, color-mix(in srgb, currentColor 4%, transparent));
+  color: var(--sand-text-primary, inherit);
   font-family: inherit;
   font-size: 13px;
   outline: none;
 }
-.rokbot-sug-settings__input:focus {
-  border-color: #1677ff;
+.rokbot-sug-settings__input:focus,
+.rokbot-sug-settings__input:focus-visible {
+  border-color: var(--sand-border-focus-primary, #1e86fc);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--sand-border-focus-primary, #1e86fc) 22%, transparent);
 }
 .rokbot-sug-settings__add-btn {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  height: 34px;
-  padding: 0 12px;
-  border-radius: 8px;
+  height: 30px;
+  padding: 0 13px;
+  border-radius: 15px;
   border: 0;
-  background: #1677ff;
-  color: #fff;
+  background: var(--sand-bg-accent-primary, #1680f3);
+  color: var(--sand-text-on-primary, #ffffff);
   font-family: inherit;
   font-size: 13px;
   font-weight: 500;
   cursor: pointer;
   flex: none;
 }
+.rokbot-sug-settings__add-btn:hover:not(:disabled) {
+  background: var(--sand-bg-accent-primary-hover, #126fd4);
+}
 .rokbot-sug-settings__danger-btn {
   flex: none;
+  border: 1px solid var(--sand-border-secondary-translucent, color-mix(in srgb, currentColor 18%, transparent));
+  background: transparent;
+  color: inherit;
+}
+.rokbot-sug-settings__danger-btn:hover:not(:disabled) {
+  background: var(--sand-bg-secondary, color-mix(in srgb, currentColor 8%, transparent));
+}
+.rokbot-sug-settings__danger-btn[data-armed="true"],
+.rokbot-sug-settings__danger-btn[data-armed="true"]:hover:not(:disabled) {
+  background: var(--sand-bg-danger-secondary, rgba(251, 43, 62, 0.09));
+  border-color: var(--sand-border-danger-translucent, rgba(231, 46, 59, 0.28));
+  color: var(--sand-text-danger-primary, #cd2834);
 }
 .rokbot-sug-settings__add-btn:disabled {
   opacity: 0.5;
@@ -443,7 +470,7 @@ html.rokbot-phone .rokbot-ghost__key {
 .rokbot-sug-settings__error {
   margin: 0;
   font-size: 12px;
-  color: #df6464;
+  color: var(--sand-text-danger-primary, #cd2834);
 }
 .rokbot-sug-settings__list {
   list-style: none;
@@ -455,9 +482,9 @@ html.rokbot-phone .rokbot-ghost__key {
 .rokbot-sug-settings__empty {
   padding: 10px 12px;
   border-radius: 8px;
-  background: color-mix(in srgb, currentColor 3%, transparent);
+  background: var(--sand-bg-secondary, color-mix(in srgb, currentColor 3%, transparent));
+  color: var(--sand-text-secondary, color-mix(in srgb, currentColor 66%, transparent));
   font-size: 12px;
-  opacity: 0.6;
   text-align: center;
 }
 .rokbot-sug-settings__item {
@@ -466,14 +493,14 @@ html.rokbot-phone .rokbot-ghost__key {
   gap: 8px;
   padding: 7px 10px;
   border-radius: 8px;
-  border: 1px solid color-mix(in srgb, currentColor 10%, transparent);
-  background: color-mix(in srgb, currentColor 2.5%, transparent);
+  border: 0.5px solid var(--sand-border-tertiary-translucent, color-mix(in srgb, currentColor 10%, transparent));
+  background: var(--sand-bg-secondary, color-mix(in srgb, currentColor 2.5%, transparent));
 }
 .rokbot-sug-settings__item-icon {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  color: #1677ff;
+  color: var(--sand-text-accent-primary, #0b6dd3);
   flex: none;
 }
 .rokbot-sug-settings__item-text {
@@ -498,26 +525,33 @@ html.rokbot-phone .rokbot-ghost__key {
   height: 26px;
   padding: 0;
   border-radius: 6px;
-  border: 1px solid color-mix(in srgb, currentColor 12%, transparent);
+  border: 1px solid var(--sand-border-secondary-translucent, color-mix(in srgb, currentColor 12%, transparent));
   background: transparent;
   color: inherit;
   cursor: pointer;
 }
 .rokbot-sug-settings__icon-btn:hover:not(:disabled) {
-  background: color-mix(in srgb, currentColor 8%, transparent);
+  background: var(--sand-bg-secondary-hover, color-mix(in srgb, currentColor 8%, transparent));
 }
 .rokbot-sug-settings__icon-btn:disabled {
   opacity: 0.3;
   cursor: not-allowed;
 }
 .rokbot-sug-settings__icon-btn--primary {
-  border-color: #1677ff;
-  background: #1677ff;
-  color: #fff;
+  border-color: var(--sand-bg-accent-primary, #1680f3);
+  background: var(--sand-bg-accent-primary, #1680f3);
+  color: var(--sand-text-on-primary, #ffffff);
 }
 .rokbot-sug-settings__icon-btn--danger:hover:not(:disabled) {
-  color: #df6464;
-  border-color: rgba(223, 100, 100, 0.4);
+  color: var(--sand-text-danger-primary, #cd2834);
+  border-color: var(--sand-border-danger-translucent, rgba(223, 100, 100, 0.4));
+}
+.rokbot-sug-settings__switch:focus-visible,
+.rokbot-sug-settings__add-btn:focus-visible,
+.rokbot-sug-settings__icon-btn:focus-visible,
+.rokbot-about-link:focus-visible {
+  outline: 2px solid var(--sand-border-focus-primary, #1e86fc);
+  outline-offset: 2px;
 }
 
 /* ---- Mobile suggestions strip parity (rokbot-android-suggestions.png) ---------------------- */
@@ -728,6 +762,17 @@ html.rokbot-phone .rokbot-suggestions__dismiss {
   line-height: 1.58;
   opacity: 0.78;
 }
+.rokbot-migrate-settings {
+  margin-top: 20px;
+}
+[data-rokbot-migrate-settings] .rokbot-sug-settings__add-btn {
+  background: var(--sand-bg-secondary, color-mix(in srgb, currentColor 8%, transparent));
+  color: var(--sand-text-primary, inherit);
+  box-shadow: inset 0 0 0 0.5px var(--sand-border-quaternary-translucent, transparent);
+}
+[data-rokbot-migrate-settings] .rokbot-sug-settings__add-btn:hover:not(:disabled) {
+  background: var(--sand-bg-secondary-hover, color-mix(in srgb, currentColor 14%, transparent));
+}
 
 /* ---- Muse-style Task Progress Capsule, Floating Popover & Proactive UI ---------------------- */
 @keyframes rokbot-ring-spin {
@@ -758,14 +803,14 @@ html.rokbot-phone .rokbot-suggestions__dismiss {
   margin-top: 2px;
   font-size: 11px;
   line-height: 15px;
-  color: var(--rokbot-label-2, #6e6e73);
+  color: var(--sand-text-secondary, var(--rokbot-label-2, #6e6e73));
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.rokbot-row-progress[data-phase="working"] { color: var(--rokbot-label-2, #6e6e73); }
-.rokbot-row-progress[data-phase="blocked"] { color: var(--rokbot-warning, #b45309); font-weight: 500; }
-.rokbot-row-progress[data-phase="done"] { color: var(--rokbot-label-2, #6e6e73); }
+.rokbot-row-progress[data-phase="working"] { color: var(--sand-text-secondary, var(--rokbot-label-2, #6e6e73)); }
+.rokbot-row-progress[data-phase="blocked"] { color: var(--sand-text-warn-primary, var(--rokbot-warning, #b45309)); font-weight: 500; }
+.rokbot-row-progress[data-phase="done"] { color: var(--sand-text-secondary, var(--rokbot-label-2, #6e6e73)); }
 
 .sand-chat-header__identity-row {
   display: flex !important;
@@ -782,8 +827,9 @@ html.rokbot-phone .rokbot-suggestions__dismiss {
 }
 
 .rokbot-task-capsule {
-  --cap-accent: var(--rokbot-accent, #141414);
-  --cap-ring: var(--rokbot-accent, #141414);
+  --cap-accent: var(--tp-accent);
+  --cap-ring: var(--tp-accent);
+  --cap-reveal: 0;
   position: relative;
   display: inline-flex;
   align-items: center;
@@ -791,24 +837,48 @@ html.rokbot-phone .rokbot-suggestions__dismiss {
   flex: 0 1 auto;
   min-width: 0;
   max-width: 196px;
-  height: 38px;
-  padding: 0 10px 0 8px;
+  height: 36px;
+  padding: 0 11px 0 9px;
   border-radius: 999px;
   border: 0;
-  background: var(--rokbot-glass, #ffffff);
-  color: var(--rokbot-label, #141414);
+  background: var(--tp-glass);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  color: var(--tp-text);
   font-family: inherit;
   font-size: 12px;
   font-weight: 500;
   line-height: 1;
-  box-shadow: var(--rokbot-glass-shadow, 0 2px 12px rgba(0, 0, 0, 0.06), 0 0 0 0.5px rgba(20, 20, 20, 0.086));
+  box-shadow: var(--rokbot-glass-shadow, 0 2px 12px rgba(0, 0, 0, 0.06), 0 0 0 0.5px var(--tp-border));
   cursor: pointer;
   pointer-events: auto;
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
   user-select: none;
-  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 180ms ease, opacity 140ms ease;
+  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 180ms ease, background-color 140ms ease, opacity 140ms ease;
+}
+.rokbot-task-capsule[hidden],
+.rokbot-task-popover[hidden],
+.rokbot-proactive-pane[hidden] {
+  display: none !important;
+}
+[data-voice-call-popover],
+[data-voice-call-popover] button {
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
+}
+.rokbot-task-capsule * {
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
+}
+.rokbot-task-capsule:hover,
+.rokbot-task-capsule:focus-visible,
+.rokbot-task-capsule.is-open {
+  --cap-reveal: 1;
 }
 .rokbot-task-capsule:hover {
   transform: translateY(-0.5px);
+  background: color-mix(in srgb, var(--tp-glass) 94%, currentColor 6%);
 }
 .rokbot-task-capsule:active {
   transform: scale(0.95);
@@ -816,35 +886,19 @@ html.rokbot-phone .rokbot-suggestions__dismiss {
 }
 .rokbot-task-capsule.is-open {
   box-shadow:
-    var(--rokbot-glass-shadow, 0 2px 12px rgba(0, 0, 0, 0.06), 0 0 0 0.5px rgba(20, 20, 20, 0.086)),
-    0 0 0 1px color-mix(in srgb, var(--rokbot-label, #141414) 18%, transparent);
+    var(--rokbot-glass-shadow, 0 2px 12px rgba(0, 0, 0, 0.06), 0 0 0 0.5px var(--tp-border)),
+    0 0 0 1px color-mix(in srgb, var(--tp-text) 18%, transparent);
 }
-.rokbot-task-capsule[data-phase="blocked"] { --cap-ring: var(--rokbot-warning, #d97706); }
-.rokbot-task-capsule[data-phase="done"] { --cap-ring: var(--rokbot-accent, #141414); }
+.rokbot-task-capsule[data-phase="blocked"] { --cap-ring: var(--tp-warn); }
+.rokbot-task-capsule[data-phase="done"] { --cap-ring: var(--tp-accent); }
 
 html.dark .rokbot-task-capsule,
 html[data-theme*="dark"] .rokbot-task-capsule {
-  background: var(--rokbot-glass, #2c2c2e);
-  color: var(--rokbot-label, #f5f5f7);
-  --cap-accent: var(--rokbot-accent, #f5f5f7);
-  --cap-ring: var(--rokbot-accent, #f5f5f7);
-  box-shadow: var(--rokbot-glass-shadow, 0 4px 22px rgba(0, 0, 0, 0.24), 0 0 0 0.5px rgba(252, 252, 252, 0.15));
+  box-shadow: var(--rokbot-glass-shadow, 0 4px 22px rgba(0, 0, 0, 0.24), 0 0 0 0.5px var(--tp-border));
 }
 @media (prefers-color-scheme: dark) {
   html:not([data-theme*="light"]):not(.light) .rokbot-task-capsule {
-    background: var(--rokbot-glass, #2c2c2e);
-    color: var(--rokbot-label, #f5f5f7);
-    --cap-accent: var(--rokbot-accent, #f5f5f7);
-    --cap-ring: var(--rokbot-accent, #f5f5f7);
-    box-shadow: var(--rokbot-glass-shadow, 0 4px 22px rgba(0, 0, 0, 0.24), 0 0 0 0.5px rgba(252, 252, 252, 0.15));
-  }
-  html:not([data-theme*="light"]):not(.light) .rokbot-task-popover {
-    border-color: var(--rokbot-border, #303038);
-    background: var(--rokbot-card, #1e1e22);
-    color: var(--rokbot-label, #f5f5f7);
-    --cap-accent: var(--rokbot-accent, #f5f5f7);
-    --cap-ring: var(--rokbot-accent, #f5f5f7);
-    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.42);
+    box-shadow: var(--rokbot-glass-shadow, 0 4px 22px rgba(0, 0, 0, 0.24), 0 0 0 0.5px var(--tp-border));
   }
 }
 
@@ -853,18 +907,24 @@ html.rokbot-phone .sand-chat-header__identity {
   flex: 0 0 auto !important;
 }
 html.rokbot-phone .rokbot-task-capsule {
+  --cap-reveal: 1;
   height: 44px;
   padding: 0 10px 0 8px;
   gap: 5px;
   max-width: 146px;
   border-radius: 22px;
   border: 0;
-  background: var(--rokbot-glass, #ffffff);
-  box-shadow: var(--rokbot-glass-shadow, 0 4px 22px rgba(0, 0, 0, 0.07), 0 0 0 0.5px rgba(20, 20, 20, 0.086));
+  background: var(--tp-glass);
+  box-shadow: var(--rokbot-glass-shadow, 0 4px 22px rgba(0, 0, 0, 0.07), 0 0 0 0.5px var(--tp-border));
+}
+@media (hover: none) {
+  .rokbot-task-capsule {
+    --cap-reveal: 1;
+  }
 }
 html.rokbot-phone[data-theme*="dark"] .rokbot-task-capsule {
-  background: var(--rokbot-glass, #2c2c2e);
-  box-shadow: var(--rokbot-glass-shadow, 0 4px 22px rgba(0, 0, 0, 0.24), 0 0 0 0.5px rgba(252, 252, 252, 0.15));
+  background: var(--tp-glass);
+  box-shadow: var(--rokbot-glass-shadow, 0 4px 22px rgba(0, 0, 0, 0.24), 0 0 0 0.5px var(--tp-border));
 }
 
 .rokbot-task-capsule__stack {
@@ -881,7 +941,7 @@ html.rokbot-phone[data-theme*="dark"] .rokbot-task-capsule {
   font-weight: 600;
   font-size: 11.5px;
   line-height: 13px;
-  color: var(--rokbot-label, #141414);
+  color: var(--tp-text);
   max-width: 124px;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -915,66 +975,64 @@ html.rokbot-phone .rokbot-task-capsule__caption {
   height: 4.5px;
   border-radius: 50%;
   flex: none;
-  background: var(--rokbot-label-2, #6e6e73);
+  background: var(--tp-muted);
 }
 .rokbot-task-capsule__check {
   font-size: 9.5px;
   line-height: 1;
   font-weight: 700;
-  color: var(--rokbot-label-2, #6e6e73);
+  color: var(--tp-muted);
   flex: none;
 }
 .rokbot-task-capsule__caption-text {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
-  color: var(--rokbot-label-2, #6e6e73);
+  color: var(--tp-muted);
 }
 .rokbot-task-capsule__caption[data-phase="working"] .rokbot-task-capsule__dot {
-  background: var(--rokbot-accent, #141414);
+  background: var(--tp-accent);
   animation: rokbot-caption-pulse 1.3s ease-in-out infinite;
 }
 .rokbot-task-capsule__caption[data-phase="working"] .rokbot-task-capsule__caption-text {
   color: transparent;
-  background: linear-gradient(90deg, #6e6e73 0%, #6e6e73 36%, #141414 50%, #6e6e73 64%, #6e6e73 100%);
+  background: linear-gradient(90deg, var(--tp-muted) 0%, var(--tp-muted) 36%, var(--tp-text) 50%, var(--tp-muted) 64%, var(--tp-muted) 100%);
   background-size: 220% 100%;
   -webkit-background-clip: text;
   background-clip: text;
   animation: rokbot-caption-shimmer 2.1s linear infinite;
 }
 .rokbot-task-capsule__caption[data-phase="blocked"] .rokbot-task-capsule__dot {
-  background: #d97706;
+  background: var(--tp-warn);
   animation: rokbot-caption-halo 1.8s ease-out infinite;
 }
 .rokbot-task-capsule__caption[data-phase="blocked"] .rokbot-task-capsule__caption-text {
-  color: #b45309;
+  color: var(--tp-warn);
 }
 .rokbot-task-capsule__caption[data-phase="stalled"] .rokbot-task-capsule__dot {
-  background: #d97706;
+  background: var(--tp-warn);
   animation: rokbot-caption-blink 1.4s ease-in-out infinite;
 }
 .rokbot-task-capsule__caption[data-phase="stalled"] .rokbot-task-capsule__caption-text {
-  color: #b45309;
-}
-html.dark .rokbot-task-capsule__caption[data-phase="working"] .rokbot-task-capsule__caption-text,
-html[data-theme*="dark"] .rokbot-task-capsule__caption[data-phase="working"] .rokbot-task-capsule__caption-text {
-  background-image: linear-gradient(90deg, #8e8e93 0%, #8e8e93 36%, #f5f5f7 50%, #8e8e93 64%, #8e8e93 100%);
-}
-html.dark .rokbot-task-capsule__caption[data-phase="blocked"] .rokbot-task-capsule__caption-text,
-html.dark .rokbot-task-capsule__caption[data-phase="stalled"] .rokbot-task-capsule__caption-text,
-html[data-theme*="dark"] .rokbot-task-capsule__caption[data-phase="blocked"] .rokbot-task-capsule__caption-text,
-html[data-theme*="dark"] .rokbot-task-capsule__caption[data-phase="stalled"] .rokbot-task-capsule__caption-text {
-  color: #fbbf24;
+  color: var(--tp-warn);
 }
 
 .rokbot-task-capsule__chev {
   flex: none;
-  color: var(--rokbot-label-2, #6e6e73);
-  transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1);
+  width: calc(var(--cap-reveal, 1) * 12px);
+  opacity: var(--cap-reveal, 1);
+  overflow: hidden;
+  margin-inline-start: calc((1 - var(--cap-reveal, 1)) * -6px);
+  color: var(--tp-muted);
+  transform: translateX(calc((1 - var(--cap-reveal, 1)) * -5px));
+  transition: width 140ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 140ms ease,
+    margin-inline-start 140ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 .rokbot-task-capsule.is-open .rokbot-task-capsule__chev {
   transform: rotate(180deg);
-  color: var(--rokbot-label, #141414);
+  color: var(--tp-text);
 }
 
 .rokbot-task-ring {
@@ -982,53 +1040,101 @@ html[data-theme*="dark"] .rokbot-task-capsule__caption[data-phase="stalled"] .ro
   display: block;
 }
 .rokbot-task-ring__track {
-  stroke: color-mix(in srgb, var(--rokbot-label, #141414) 13%, transparent);
+  stroke: color-mix(in srgb, var(--tp-text) 13%, transparent);
 }
 .rokbot-task-ring__arc {
-  stroke: var(--cap-ring, #141414);
+  stroke: var(--cap-ring, var(--tp-accent));
   transition: stroke-dashoffset 280ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 .rokbot-task-ring__orbit {
-  stroke: color-mix(in srgb, var(--cap-ring, #141414) 55%, transparent);
+  stroke: color-mix(in srgb, var(--cap-ring, var(--tp-accent)) 55%, transparent);
   transform-origin: 12px 12px;
   animation: rokbot-ring-spin 1.15s linear infinite;
 }
 .rokbot-task-ring__check {
-  stroke: var(--rokbot-accent, #141414);
+  stroke: var(--tp-accent);
 }
 
 .rokbot-task-popover {
-  --cap-accent: var(--rokbot-accent, #141414);
-  --cap-ring: var(--rokbot-accent, #141414);
+  --cap-accent: var(--tp-accent);
+  --cap-ring: var(--tp-accent);
   position: fixed;
   z-index: 9991;
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
   display: flex;
   flex-direction: column;
   border-radius: 16px;
-  border: 1px solid var(--rokbot-border, #e5e5ea);
-  background: var(--rokbot-card, #ffffff);
-  color: var(--rokbot-label, #141414);
-  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.09), 0 1px 4px rgba(0, 0, 0, 0.04);
+  border: 1px solid var(--tp-border);
+  background: var(--tp-bg);
+  color: var(--tp-text);
+  box-shadow: var(--shadow-popover, 0 10px 28px rgba(0, 0, 0, 0.09), 0 1px 4px rgba(0, 0, 0, 0.04));
   overflow: hidden;
   opacity: 0;
+  pointer-events: none;
   transform: translateY(-10px) scale(0.95);
   transition: opacity 220ms ease, transform 260ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 .rokbot-task-popover[data-open="true"] {
   opacity: 1;
+  pointer-events: auto;
   transform: translateY(0) scale(1);
 }
-.rokbot-task-popover[data-phase="blocked"] { --cap-ring: var(--rokbot-warning, #d97706); }
-.rokbot-task-popover[data-phase="done"] { --cap-ring: var(--rokbot-accent, #141414); }
+.rokbot-task-popover[data-phase="blocked"] { --cap-ring: var(--tp-warn); }
+.rokbot-task-popover[data-phase="done"] { --cap-ring: var(--tp-accent); }
+
+.rokbot-task-capsule,
+.rokbot-task-popover {
+  --tp-bg: var(--sand-bg-elevated, var(--rokbot-card, #ffffff));
+  --tp-glass: var(--sand-bg-elevated, var(--rokbot-glass, rgba(255, 255, 255, 0.88)));
+  --tp-surface: var(--sand-bg-secondary, var(--rokbot-surface-2, #f2f2f7));
+  --tp-border: var(--sand-border-secondary-translucent, var(--rokbot-border, #e5e5ea));
+  --tp-text: var(--sand-text-primary, var(--rokbot-label, #141414));
+  --tp-muted: var(--sand-text-secondary, var(--rokbot-label-2, #6e6e73));
+  --tp-accent: var(--sand-bg-primary, var(--rokbot-accent, #141414));
+  --tp-accent-text: var(--sand-text-inverted, var(--rokbot-accent-text, #ffffff));
+  --tp-warn: var(--sand-text-warn-primary, var(--rokbot-warning, #b45309));
+  --tp-danger: var(--sand-text-danger-primary, var(--rokbot-danger, #dc2626));
+}
+html.dark .rokbot-task-capsule,
+html.dark .rokbot-task-popover,
+html[data-theme*="dark"] .rokbot-task-capsule,
+html[data-theme*="dark"] .rokbot-task-popover {
+  --tp-bg: var(--sand-bg-elevated, var(--rokbot-card, #1e1e22));
+  --tp-glass: var(--sand-bg-elevated, var(--rokbot-glass, #2c2c2e));
+  --tp-surface: var(--sand-bg-secondary, var(--rokbot-surface-2, rgba(245, 245, 245, 0.08)));
+  --tp-border: var(--sand-border-secondary-translucent, var(--rokbot-border, #303038));
+  --tp-text: var(--sand-text-primary, var(--rokbot-label, #f5f5f7));
+  --tp-muted: var(--sand-text-secondary, var(--rokbot-label-2, #9e9ea6));
+  --tp-accent: var(--sand-bg-primary, var(--rokbot-accent, #f5f5f7));
+  --tp-accent-text: var(--sand-text-inverted, var(--rokbot-accent-text, #141414));
+  --tp-warn: var(--sand-text-warn-primary, var(--rokbot-warning, #fbbf24));
+  --tp-danger: var(--sand-text-danger-primary, var(--rokbot-danger, #ff6463));
+}
+@media (prefers-color-scheme: dark) {
+  html:not([data-theme*="light"]):not(.light) .rokbot-task-capsule,
+  html:not([data-theme*="light"]):not(.light) .rokbot-task-popover {
+    --tp-bg: var(--sand-bg-elevated, var(--rokbot-card, #1e1e22));
+    --tp-glass: var(--sand-bg-elevated, var(--rokbot-glass, #2c2c2e));
+    --tp-surface: var(--sand-bg-secondary, var(--rokbot-surface-2, rgba(245, 245, 245, 0.08)));
+    --tp-border: var(--sand-border-secondary-translucent, var(--rokbot-border, #303038));
+    --tp-text: var(--sand-text-primary, var(--rokbot-label, #f5f5f7));
+    --tp-muted: var(--sand-text-secondary, var(--rokbot-label-2, #9e9ea6));
+    --tp-accent: var(--sand-bg-primary, var(--rokbot-accent, #f5f5f7));
+    --tp-accent-text: var(--sand-text-inverted, var(--rokbot-accent-text, #141414));
+    --tp-warn: var(--sand-text-warn-primary, var(--rokbot-warning, #fbbf24));
+    --tp-danger: var(--sand-text-danger-primary, var(--rokbot-danger, #ff6463));
+  }
+}
 
 html.dark .rokbot-task-popover,
 html[data-theme*="dark"] .rokbot-task-popover {
-  border-color: var(--rokbot-border, #303038);
-  background: var(--rokbot-card, #1e1e22);
-  color: var(--rokbot-label, #f5f5f7);
-  --cap-accent: var(--rokbot-accent, #f5f5f7);
-  --cap-ring: var(--rokbot-accent, #f5f5f7);
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.42);
+  box-shadow: var(--shadow-popover, 0 12px 32px rgba(0, 0, 0, 0.42));
+}
+@media (prefers-color-scheme: dark) {
+  html:not([data-theme*="light"]):not(.light) .rokbot-task-popover {
+    box-shadow: var(--shadow-popover, 0 12px 32px rgba(0, 0, 0, 0.42));
+  }
 }
 
 .rokbot-task-popover__head {
@@ -1051,9 +1157,9 @@ html[data-theme*="dark"] .rokbot-task-popover {
   width: 22px;
   height: 22px;
   border-radius: 50%;
-  border: 1px solid var(--rokbot-border, #e5e5ea);
-  background: var(--rokbot-surface-2, #f2f2f7);
-  color: var(--rokbot-label, #141414);
+  border: 1px solid var(--tp-border);
+  background: var(--tp-surface);
+  color: var(--tp-text);
   font-size: 13px;
   line-height: 1;
   display: inline-flex;
@@ -1066,13 +1172,13 @@ html[data-theme*="dark"] .rokbot-task-popover {
   height: 2.5px;
   margin: 0 10px 5px;
   border-radius: 999px;
-  background: var(--rokbot-surface-2, #f2f2f7);
+  background: var(--tp-surface);
   overflow: hidden;
 }
 .rokbot-task-popover__fill {
   height: 100%;
   border-radius: 999px;
-  background: var(--cap-ring, #141414);
+  background: var(--cap-ring, var(--tp-accent));
   transition: width 280ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 .rokbot-task-popover__body {
@@ -1082,20 +1188,21 @@ html[data-theme*="dark"] .rokbot-task-popover {
   padding: 2px 8px 7px;
   max-height: min(36vh, 215px);
   overflow-y: auto;
+  overscroll-behavior: contain;
 }
 .rokbot-task-popover__footer {
   display: flex;
   align-items: center;
   gap: 6px;
   padding: 6px 10px;
-  border-top: 1px solid var(--rokbot-border, #e5e5ea);
+  border-top: 1px solid var(--tp-border);
 }
 .rokbot-task-popover__pct {
   margin-left: auto;
   font-size: 10.5px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
-  color: var(--rokbot-label-2, #6e6e73);
+  color: var(--tp-muted);
 }
 
 .rokbot-worker-pulse {
@@ -1103,8 +1210,8 @@ html[data-theme*="dark"] .rokbot-task-popover {
   height: 6.5px;
   border-radius: 50%;
   flex: none;
-  background: var(--rokbot-accent, #141414);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--rokbot-accent, #141414) 14%, transparent);
+  background: var(--tp-accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--tp-accent) 14%, transparent);
   animation: rokbot-pulse-soft 1.6s ease-in-out infinite;
 }
 
@@ -1113,9 +1220,9 @@ html[data-theme*="dark"] .rokbot-task-popover {
   height: 28px;
   padding: 0;
   border-radius: 50%;
-  border: 1px solid var(--rokbot-border, #e5e5ea);
-  background: var(--rokbot-surface-2, #f2f2f7);
-  color: var(--rokbot-label, #141414);
+  border: 1px solid var(--tp-border);
+  background: var(--tp-surface);
+  color: var(--tp-text);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -1125,19 +1232,19 @@ html[data-theme*="dark"] .rokbot-task-popover {
 }
 .rokbot-task-icon-btn:active { transform: scale(0.92); opacity: 0.78; }
 .rokbot-task-icon-btn--primary {
-  background: var(--rokbot-accent, #141414);
-  border-color: var(--rokbot-accent, #141414);
-  color: var(--rokbot-accent-text, #ffffff);
+  background: var(--tp-accent);
+  border-color: var(--tp-accent);
+  color: var(--tp-accent-text);
 }
 .rokbot-task-icon-btn.is-active {
-  border-color: var(--rokbot-accent, #141414);
+  border-color: var(--tp-accent);
 }
 .rokbot-task-icon-btn--danger {
   width: 22px;
   height: 22px;
-  color: var(--rokbot-danger, #dc2626);
-  border-color: color-mix(in srgb, var(--rokbot-danger, #dc2626) 25%, transparent);
-  background: color-mix(in srgb, var(--rokbot-danger, #dc2626) 7%, transparent);
+  color: var(--tp-danger);
+  border-color: color-mix(in srgb, var(--tp-danger) 25%, transparent);
+  background: color-mix(in srgb, var(--tp-danger) 7%, transparent);
 }
 
 .rokbot-task-btn {
@@ -1146,9 +1253,9 @@ html[data-theme*="dark"] .rokbot-task-popover {
   height: 24px;
   padding: 0 9px;
   border-radius: 999px;
-  border: 1px solid var(--rokbot-border, #e5e5ea);
-  background: var(--rokbot-card, #ffffff);
-  color: var(--rokbot-label, #141414);
+  border: 1px solid var(--tp-border);
+  background: var(--tp-bg);
+  color: var(--tp-text);
   font-size: 11px;
   font-weight: 600;
   font-family: inherit;
@@ -1164,7 +1271,7 @@ html[data-theme*="dark"] .rokbot-task-popover {
   padding: 5px 8px;
   border-radius: 9px;
   border: 0;
-  background: var(--rokbot-surface-2, #f2f2f7);
+  background: var(--tp-surface);
 }
 .rokbot-task-drawer__check {
   width: 18px;
@@ -1181,23 +1288,23 @@ html[data-theme*="dark"] .rokbot-task-popover {
 }
 .rokbot-task-drawer__check:active { transform: scale(0.86); }
 .rokbot-status-icon { display: block; flex: none; }
-.rokbot-status-icon__done-bg { fill: var(--rokbot-accent, #141414); }
-.rokbot-status-icon__done-mark { stroke: var(--rokbot-accent-text, #ffffff); }
+.rokbot-status-icon__done-bg { fill: var(--tp-accent); }
+.rokbot-status-icon__done-mark { stroke: var(--tp-accent-text); }
 .rokbot-status-icon__review-bg {
-  fill: rgba(217, 119, 6, 0.14);
-  stroke: var(--rokbot-warning, #d97706);
+  fill: color-mix(in srgb, var(--tp-warn) 14%, transparent);
+  stroke: var(--tp-warn);
 }
-.rokbot-status-icon__review-mark { stroke: var(--rokbot-warning, #d97706); }
-.rokbot-status-icon__review-dot { fill: var(--rokbot-warning, #d97706); }
-.rokbot-status-icon__track { stroke: color-mix(in srgb, var(--rokbot-label, #141414) 16%, transparent); }
+.rokbot-status-icon__review-mark { stroke: var(--tp-warn); }
+.rokbot-status-icon__review-dot { fill: var(--tp-warn); }
+.rokbot-status-icon__track { stroke: color-mix(in srgb, var(--tp-text) 16%, transparent); }
 .rokbot-status-icon__spin {
-  stroke: var(--rokbot-accent, #141414);
+  stroke: var(--tp-accent);
   transform-origin: 10px 10px;
   animation: rokbot-ring-spin 1.1s linear infinite;
 }
-.rokbot-status-icon__queued-ring { stroke: color-mix(in srgb, var(--rokbot-label-2, #6e6e73) 65%, transparent); }
-.rokbot-status-icon__muted-ring { stroke: color-mix(in srgb, var(--rokbot-label-2, #6e6e73) 45%, transparent); }
-.rokbot-status-icon__muted-x { stroke: var(--rokbot-label-2, #6e6e73); }
+.rokbot-status-icon__queued-ring { stroke: color-mix(in srgb, var(--tp-muted) 65%, transparent); }
+.rokbot-status-icon__muted-ring { stroke: color-mix(in srgb, var(--tp-muted) 45%, transparent); }
+.rokbot-status-icon__muted-x { stroke: var(--tp-muted); }
 
 .rokbot-task-drawer__copy { flex: 1 1 auto; min-width: 0; }
 .rokbot-task-drawer__item[data-status="done"] .rokbot-task-drawer__copy { opacity: 0.72; }
@@ -1208,11 +1315,41 @@ html[data-theme*="dark"] .rokbot-task-popover {
 .rokbot-task-drawer__title { font-size: 12px; font-weight: 600; line-height: 1.3; }
 .rokbot-task-drawer__note, .rokbot-task-drawer__empty {
   font-size: 10.5px;
-  color: var(--rokbot-label-2, #6e6e73);
+  color: var(--tp-muted);
   margin-top: 1px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+.rokbot-task-drawer__subhead {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--tp-muted);
+  padding: 4px 4px 2px;
+}
+.rokbot-task-drawer__activity {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: 9px;
+  background: var(--tp-surface);
+}
+.rokbot-task-drawer__activity-dot {
+  width: 6px;
+  height: 6px;
+  margin-top: 5px;
+  border-radius: 50%;
+  flex: none;
+  background: var(--tp-muted);
+  opacity: 0.65;
+}
+.rokbot-task-drawer__activity-time {
+  font-size: 10px;
+  color: var(--tp-muted);
+  font-variant-numeric: tabular-nums;
+  flex: none;
+  margin-top: 1px;
 }
 .rokbot-task-drawer__add { display: flex; gap: 5px; margin-top: 2px; }
 .rokbot-task-drawer__input {
@@ -1221,35 +1358,401 @@ html[data-theme*="dark"] .rokbot-task-popover {
   height: 28px;
   padding: 0 10px;
   border-radius: 999px;
-  border: 1px solid var(--rokbot-border, #e5e5ea);
-  background: var(--rokbot-surface-2, #f2f2f7);
-  color: var(--rokbot-label, #141414);
+  border: 1px solid var(--tp-border);
+  background: var(--tp-surface);
+  color: var(--tp-text);
   font-size: 11.5px;
 }
+.rokbot-task-capsule:focus-visible,
+.rokbot-task-popover__close:focus-visible,
+.rokbot-task-icon-btn:focus-visible,
+.rokbot-task-btn:focus-visible,
+.rokbot-task-drawer__check:focus-visible,
+.rokbot-task-drawer__input:focus-visible {
+  outline: 2px solid var(--sand-border-focus-primary, #1e86fc);
+  outline-offset: 2px;
+}
 
-.rokbot-proactive-pane { display: flex; flex-direction: column; gap: 12px; padding: 6px 2px; }
-.rokbot-proactive-pane__title { margin: 0; font-size: 16px; font-weight: 600; }
-.rokbot-proactive-pane__desc { margin: 0; font-size: 12.5px; color: var(--rokbot-label-2, #6e6e73); line-height: 1.45; }
-.rokbot-proactive-pane__row {
+.sand-settings-panel.rokbot-proactive-page-open {
+  display: flex !important;
+  flex-direction: column !important;
+  min-height: 0 !important;
+  height: 100% !important;
+  overflow: hidden !important;
+}
+.sand-settings-panel.rokbot-proactive-page-open > :not(.rokbot-proactive-page):not(:first-child) {
+  display: none !important;
+}
+.rokbot-proactive-page {
+  display: flex !important;
+  flex-direction: column !important;
+  flex: 1 1 auto !important;
+  min-height: 0 !important;
+  height: 100% !important;
+  overflow: hidden !important;
+}
+.rokbot-proactive-page__header {
+  flex: none !important;
+}
+.rokbot-proactive-page__body {
+  display: block !important;
+  flex: 1 1 auto !important;
+  min-height: 0 !important;
+  overflow-x: hidden !important;
+  overflow-y: auto !important;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+}
+.rokbot-proactive-page__body:focus-visible {
+  outline: none;
+}
+.rokbot-proactive-pane {
   display: flex;
-  justify-content: space-between;
-  align-items: center;
+  flex-direction: column;
   gap: 12px;
-  padding: 11px 13px;
-  border-radius: 14px;
-  background: var(--rokbot-surface-2, #f2f2f7);
-  font-size: 13.5px;
+  height: auto !important;
+  overflow: visible !important;
 }
-.rokbot-proactive-pane .rokbot-sug-settings__switch[aria-checked="true"] {
-  background: var(--rokbot-switch-on, #141414);
+.rokbot-proactive-pane[hidden] { display: none !important; }
+.rokbot-proactive-history__badge {
+  flex: none;
+  font-size: 11px;
+  line-height: 16px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--sand-bg-secondary, color-mix(in srgb, currentColor 8%, transparent));
+  color: var(--sand-text-secondary, color-mix(in srgb, currentColor 66%, transparent));
 }
-.rokbot-proactive-pane .rokbot-sug-settings__switch[aria-checked="true"] .rokbot-sug-settings__switch-thumb {
-  background: var(--rokbot-switch-thumb-on, #ffffff);
+.rokbot-proactive-history__badge[data-decision="sent"] {
+  background: var(--sand-bg-success-secondary, rgba(20, 193, 111, 0.09));
+  color: var(--sand-text-success-primary, #00854a);
 }
-.rokbot-proactive-pane__history-item {
-  padding: 9px 11px;
-  border-radius: 12px;
-  background: var(--rokbot-surface-2, #f2f2f7);
+
+/* ---- Sand polish overrides for recipe-injected Settings controls --------------------------- */
+.rok-avatar-check svg {
+  stroke: var(--sand-text-inverted, #ffffff) !important;
+}
+.rok-host-error {
+  color: var(--sand-text-danger-primary, #cd2834) !important;
+}
+.rok-host-status:before {
+  background: var(--sand-bg-warn-primary, #da830e) !important;
+}
+.rok-host-status[data-online="true"]:before {
+  background: var(--sand-bg-success-primary, #10ab61) !important;
+}
+.rok-host-btn:hover:not(:disabled) {
+  background: var(--sand-bg-secondary-hover, color-mix(in srgb, currentColor 10%, transparent));
+}
+.rok-host-btn:focus-visible,
+.rok-host-mode-btn:focus-visible,
+.rok-model-input:focus-visible {
+  outline: 2px solid var(--sand-border-focus-primary, #1e86fc);
+  outline-offset: 2px;
+}
+
+/* ---- Desktop Model Config & Usage Dashboard Sand 1.7.0 Alignment ---------------------------- */
+[data-rokbot-section="usage"] > section > div:has(> .rok-usage-host),
+[data-rokbot-section="usage"] > section > div:has(> .rok-usage-legacy-head) {
+  background: transparent !important;
+  outline: none !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  padding: 0 !important;
+  overflow: visible !important;
+  box-shadow: none !important;
+}
+[data-rokbot-virtual-solo="1"][data-rokbot-section="usage"] > section > div:has(> h3) {
+  display: none !important;
+}
+
+.rok-model-settings-root {
+  display: grid;
+  gap: 20px;
+  min-width: 0;
+}
+.rok-model-view {
+  gap: 18px;
+}
+.rok-select-wrap {
+  display: block;
+  min-width: 0;
+  flex: 1 1 160px;
+}
+.rok-select-wrap > .sand-jp7ctv {
+  display: block;
+  width: 100%;
+}
+.rok-select-wrap-effort {
+  flex: 0 1 136px;
+  min-width: 108px;
+}
+
+[data-rokbot-section="usage"] .rok-usage-host {
+  padding: 0;
+  container-type: inline-size;
+}
+[data-rokbot-section="usage"] .rud {
+  --rud-gap: 14px;
+  padding: 0;
+}
+[data-rokbot-section="usage"] .rud-toolbar {
+  gap: 8px;
+  padding: 0;
+}
+[data-rokbot-section="usage"] .rud-segmented {
+  border-radius: 10px;
+  background: var(--sand-bg-secondary, var(--rud-chip));
+}
+[data-rokbot-section="usage"] .rud-button,
+[data-rokbot-section="usage"] .rud-icon-button {
+  border-radius: 9999px;
+  background: var(--sand-bg-elevated, var(--rok-usage-surface));
+  box-shadow: inset 0 0 0 0.5px var(--sand-border-secondary-translucent, var(--rok-usage-axis));
+}
+[data-rokbot-section="usage"] .rud-hero {
+  padding: 18px 20px 16px;
+  border-radius: var(--cursor-radius-xl, 14px);
+  box-shadow: inset 0 0 0 0.5px var(--sand-border-tertiary-translucent, var(--rok-usage-axis));
+}
+[data-rokbot-section="usage"] .rud-block {
+  padding: 18px 20px 20px;
+  border-radius: var(--cursor-radius-xl, 14px);
+  box-shadow: inset 0 0 0 0.5px var(--sand-border-tertiary-translucent, var(--rok-usage-axis));
+}
+[data-rokbot-section="usage"] .rud-mix {
+  padding: 14px 20px 16px;
+  border-radius: var(--cursor-radius-xl, 14px);
+  box-shadow: inset 0 0 0 0.5px var(--sand-border-tertiary-translucent, var(--rok-usage-axis));
+}
+
+.rokbot-proactive-select {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex: none;
+  min-width: 148px;
+  max-width: 210px;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: var(--cursor-radius-lg, 8px);
+  border: 0.5px solid var(--sand-border-secondary-translucent, color-mix(in srgb, currentColor 16%, transparent));
+  background: var(--sand-bg-elevated, #ffffff);
+  color: var(--sand-text-primary, inherit);
+  font-family: inherit;
+  font-size: var(--sand-font-size-xs, 12px);
+  line-height: 18px;
+  text-align: left;
+  cursor: pointer;
+  box-sizing: border-box;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+.rokbot-proactive-select:hover:not(:disabled) {
+  background: var(--sand-bg-hover, color-mix(in srgb, currentColor 5%, transparent));
+}
+.rokbot-proactive-select:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.rokbot-proactive-select:focus-visible {
+  outline: 2px solid var(--sand-border-focus-primary, #1e86fc);
+  outline-offset: 2px;
+}
+.rokbot-proactive-select__label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rokbot-proactive-select__chev {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  opacity: 0.65;
+  transition: transform 140ms ease;
+}
+.rokbot-proactive-select[aria-expanded="true"] .rokbot-proactive-select__chev {
+  transform: rotate(180deg);
+}
+.rokbot-proactive-select-menu {
+  position: fixed;
+  z-index: 2147483000;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px;
+  border-radius: var(--cursor-radius-xl, 12px);
+  border: 0.5px solid var(--sand-border-tertiary-translucent, color-mix(in srgb, currentColor 12%, transparent));
+  background: var(--sand-bg-elevated, #ffffff);
+  color: var(--sand-text-primary, #1c1c1c);
+  box-shadow: var(--ui-popup-box-shadow, 0 10px 15px -3px rgba(0, 0, 0, 0.12), 0 4px 6px -4px rgba(0, 0, 0, 0.08));
+  box-sizing: border-box;
+}
+html.dark .rokbot-proactive-select,
+html[data-theme*="dark"] .rokbot-proactive-select,
+html.dark .rokbot-proactive-select-menu,
+html[data-theme*="dark"] .rokbot-proactive-select-menu {
+  background: var(--sand-bg-elevated, #232326);
+  color: var(--sand-text-primary, #f5f5f7);
+}
+.rokbot-proactive-select-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  min-height: 30px;
+  padding: 5px 10px;
+  border: 0;
+  border-radius: var(--cursor-radius-lg, 8px);
+  background: transparent;
+  color: inherit;
+  font-family: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+.rokbot-proactive-select-option:hover,
+.rokbot-proactive-select-option:focus-visible {
+  background: var(--sand-bg-hover, color-mix(in srgb, currentColor 7%, transparent));
+  outline: none;
+}
+.rokbot-proactive-select-option[aria-selected="true"] {
+  font-weight: 500;
+}
+.rokbot-proactive-select-check {
+  flex: none;
+  color: var(--sand-text-primary, inherit);
+}
+.rokbot-proactive-time-range {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+.rokbot-proactive-time-sep {
   font-size: 12px;
-  line-height: 1.45;
+  color: var(--sand-text-secondary, color-mix(in srgb, currentColor 60%, transparent));
+}
+.rokbot-proactive-time-input {
+  height: 30px;
+  padding: 0 8px;
+  border-radius: var(--cursor-radius-base, 8px);
+  border: 0.5px solid var(--sand-border-secondary-translucent, color-mix(in srgb, currentColor 16%, transparent));
+  background: var(--sand-bg-secondary, color-mix(in srgb, currentColor 4%, transparent));
+  color: var(--sand-text-primary, inherit);
+  font-family: inherit;
+  font-size: var(--sand-font-size-xs, 12px);
+  font-variant-numeric: tabular-nums;
+  box-sizing: border-box;
+}
+.rokbot-proactive-time-input:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.rokbot-proactive-time-input:focus-visible {
+  outline: 2px solid var(--sand-border-focus-primary, #1e86fc);
+  outline-offset: 2px;
+}
+.rokbot-proactive-link-row {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.rokbot-proactive-link-row:hover {
+  background: var(--sand-bg-secondary, color-mix(in srgb, currentColor 4%, transparent));
+}
+.rokbot-proactive-link-row__meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  max-width: 48%;
+  font-size: var(--sand-font-size-xs, 12px);
+  color: var(--sand-text-secondary, color-mix(in srgb, currentColor 64%, transparent));
+}
+.rokbot-proactive-link-row__value {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Call settings tray (voice-call-settings.cjs): RokBot's panel replaces the original voice
+   controls, which the Host does not speak with. Colors follow the text color so the panel reads
+   in both themes. */
+[data-voice-call-settings][data-rokbot-voice-settings] > :not(.rokbot-voice-settings) {
+  display: none !important;
+}
+.rokbot-voice-settings {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 4px 0 6px;
+  font-size: 13px;
+  line-height: 18px;
+  color: inherit;
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
+}
+.rokbot-voice-settings__heading {
+  font-weight: 600;
+}
+.rokbot-voice-settings__label {
+  font-size: 12px;
+  color: var(--rokbot-label-2, color-mix(in srgb, currentColor 60%, transparent));
+}
+.rokbot-voice-settings__voices {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.rokbot-voice-settings__voice,
+.rokbot-voice-settings__reset {
+  border: 1px solid color-mix(in srgb, currentColor 16%, transparent);
+  border-radius: 999px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 12px;
+  padding: 3px 10px;
+  cursor: pointer;
+}
+.rokbot-voice-settings__voice:hover:not(:disabled),
+.rokbot-voice-settings__reset:hover:not(:disabled) {
+  background: color-mix(in srgb, currentColor 7%, transparent);
+}
+.rokbot-voice-settings__voice[aria-checked="true"] {
+  border-color: currentColor;
+  background: color-mix(in srgb, currentColor 10%, transparent);
+  font-weight: 600;
+}
+.rokbot-voice-settings__voice:disabled,
+.rokbot-voice-settings__reset:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+.rokbot-voice-settings__speed {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.rokbot-voice-settings__range {
+  flex: 1;
+  min-width: 80px;
+  accent-color: currentColor;
+}
+.rokbot-voice-settings__value {
+  min-width: 34px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+.rokbot-voice-settings__note {
+  font-size: 12px;
+  color: var(--rokbot-label-2, color-mix(in srgb, currentColor 60%, transparent));
 }

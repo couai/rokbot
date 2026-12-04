@@ -151,10 +151,25 @@ function isSupportedImageBytes(bytes) {
   return false;
 }
 
-function notifyAutomationsChanged(tm, session, automationsExt) {
+/**
+ * Broadcasts routine changes for `session` even when it is not currently the Host's `activeSession`,
+ * because upstream `emitAutomations` drops non-active sessions while clients rely on live SSE updates.
+ */
+export function publishAutomationsForSession(tm, session) {
+  if (!tm || !session) return;
+  try {
+    if (typeof tm.automationRuntime?.publishAutomations === 'function' && session.id && typeof session.automations?.list === 'function') {
+      tm.automationRuntime.publishAutomations(session.id, session.automations.list().slice(0, 50));
+      return;
+    }
+  } catch {}
   try {
     tm.automationRuntime?.emitAutomations?.(session);
   } catch {}
+}
+
+function notifyAutomationsChanged(tm, session, automationsExt) {
+  publishAutomationsForSession(tm, session);
   try {
     void automationsExt?.reconcileNow?.().catch?.(() => {});
   } catch {}
@@ -882,6 +897,15 @@ export function mutateTrackedTaskFile(agentDir, payload = {}) {
     const before = data.tasks.length;
     data.tasks = data.tasks.filter((t) => t.status !== 'done' && t.status !== 'canceled');
     changed = data.tasks.length !== before;
+  } else if (op === 'clear_open') {
+    for (const task of data.tasks) {
+      if (task && task.status !== 'done' && task.status !== 'canceled') {
+        task.status = 'canceled';
+        task.version = (task.version ?? 1) + 1;
+        task.updatedAtMs = now;
+        changed = true;
+      }
+    }
   } else {
     throw new Error(`Unsupported task operation: ${op || '(empty)'}`);
   }

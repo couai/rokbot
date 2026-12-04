@@ -160,6 +160,7 @@ export function createInference(config, library, services, { fetchImpl, sessionF
             selectRequest = createModelRouter(routerConfig, { agentId, userRoute, fetchImpl: modelFetch, onDecision: decision => console.info('[model-router]', JSON.stringify(decision)) });
           }
           return sessionFactory({ ...sessionConfig, onRequestId,
+            voiceStreamEnabled: scenario === null,
             contextCachePath: contextCacheFilePath(config.dataDirectory),
             selectRequest,
             onFallback: event => recordRouting(config.routingDirectory, { kind: 'model-fallback', status: 'fallback', agentId,

@@ -12,10 +12,15 @@
   try { locale = ipcRenderer.sendSync('rokbot-local:locale') || ''; } catch {}
   let viewingAgentId = '';
   try { viewingAgentId = ipcRenderer.sendSync('rokbot-local:viewing-agent-get') || ''; } catch {}
-  ipcRenderer.on?.('rokbot-local:viewing-agent', (_event, id) => { if (typeof id === 'string') viewingAgentId = id; });
+  let controller = null;
+  ipcRenderer.on?.('rokbot-local:viewing-agent', (_event, id) => {
+    if (typeof id !== 'string' || id === viewingAgentId) return;
+    viewingAgentId = id;
+    controller?.onAgentChange?.(id);
+  });
 
   const start = () => {
-    const controller = tasksProactive.installTasksProactive({
+    controller = tasksProactive.installTasksProactive({
       document,
       window,
       locale,

@@ -19,6 +19,10 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 import { applyBytepatch, synthesizeHermesBytecode } from './hermes.mjs';
+import {
+  TAG_FALSE, TAG_TRUE, decodeLiteralValues, opcodeIndex, readAllStrings, readFunction, readLayout, shapeKeys,
+  walkInstructions,
+} from './hbc-bundle.mjs';
 
 const HBC_MAGIC = 0x1f1903c103bc1fc6n;
 const HBC_VERSION = 98;
@@ -1309,6 +1313,72 @@ export function discoverHbcAnchors(origBuf) {
   return { hbc, anchors };
 }
 
+// Feature gates whose SandFeatureFlags default is switched to true in the paired (gateway-template)
+// bundle. Statsig is stubbed off (isStatsigDisabled -> true), so resolveFeatureGate returns each flag's
+// `default` once buildPinnedGate/overrideOf have nothing for it. The official 1.26/1.27 bundles declare
+// `voiceCall: { name: "sand_voice_call", default: false }`, and every Voice Call entry
+// (useSeatsVoiceCallEntry, useStartChatVoiceCall, isVoiceCallEnabled -> VoiceCallDial.canOfferStart)
+// reads that gate, so without this edit the app never shows the call button. The call itself is
+// already redirected (MintSandVoiceCallSecret -> /local/voice/session, realtime -> /local/voice/realtime).
+export const ENABLED_DEFAULT_FEATURE_GATES = ['sand_voice_call'];
+
+const SERIALIZED_VALUE_WIDTH = { 4: 4, 5: 2, 6: 1 }; // long / short / byte string ids
+
+/**
+ * Locates the serialized `default: false` of each `{ name: <gate>, default }` SandFeatureFlags literal.
+ * Every site must be the only NewObject/NewArrayWithBuffer that reads its literal bytes, so flipping
+ * the one FALSE tag byte cannot change any other object in the bundle.
+ * Returns [{ name, functionIndex, literalOffset, tagOffset }] (tagOffset is absolute in `buf`).
+ */
+export function findFeatureGateDefaultSites(buf, gateNames = ENABLED_DEFAULT_FEATURE_GATES) {
+  const L = readLayout(buf);
+  if (!L) throw new Error('Unable to read HBC layout for feature gate defaults');
+  const strings = readAllStrings(buf, L);
+  const objOps = new Set(['NewObjectWithBuffer', 'NewObjectWithBufferLong'].map(opcodeIndex));
+  const arrOps = new Set(['NewArrayWithBuffer', 'NewArrayWithBufferLong'].map(opcodeIndex));
+  const wanted = new Set(gateNames);
+  const refs = [];
+  const found = new Map(gateNames.map(name => [name, []]));
+  for (let i = 0; i < L.functionCount; i++) {
+    const fn = readFunction(buf, L, i);
+    const body = fn.overflowed ? fn.fullHeader : fn;
+    if (!body || !body.size) continue;
+    walkInstructions(buf, body.offset, body.size, (_rel, spec, ops) => {
+      if (arrOps.has(spec.id)) { refs.push(ops[3]); return; }
+      if (!objOps.has(spec.id)) return;
+      refs.push(ops[2]);
+      const keys = shapeKeys(buf, L, ops[1], strings);
+      if (!keys || keys.length !== 2 || keys[0] !== 'name' || keys[1] !== 'default') return;
+      const { values } = decodeLiteralValues(buf, L, L.lvOff, ops[2], 2, strings);
+      if (wanted.has(values[0])) found.get(values[0]).push({ functionIndex: i, literalOffset: ops[2], values });
+    });
+  }
+  return gateNames.map(name => {
+    const list = found.get(name);
+    if (list.length !== 1) throw new Error(`Expected exactly 1 SandFeatureFlags literal for ${name}, got ${list.length}`);
+    const [{ functionIndex, literalOffset, values }] = list;
+    if (values[1] !== false) throw new Error(`${name} default is ${JSON.stringify(values[1])}, expected false`);
+    const start = L.lvOff + literalOffset;
+    const nameTag = buf[start];
+    const width = SERIALIZED_VALUE_WIDTH[(nameTag >> 4) & 7];
+    if ((nameTag & 0x8f) !== 1 || !width) throw new Error(`${name}: unexpected name tag 0x${nameTag.toString(16)}`);
+    const tagOffset = start + 1 + width;
+    if (buf[tagOffset] !== ((TAG_FALSE << 4) | 1)) throw new Error(`${name}: default is not a single FALSE tag`);
+    const shared = refs.filter(off => off >= literalOffset && off <= tagOffset - L.lvOff);
+    if (shared.length !== 1) throw new Error(`${name}: literal bytes are read by ${shared.length} sites, expected 1`);
+    return { name, functionIndex, literalOffset, tagOffset };
+  });
+}
+
+/** Rewrites each site's FALSE tag into a TRUE tag (same length, payload-free). */
+export function enableFeatureGateDefaults(buf, sites) {
+  for (const site of sites) {
+    if (buf[site.tagOffset] !== ((TAG_FALSE << 4) | 1)) throw new Error(`${site.name}: default tag moved`);
+    buf[site.tagOffset] = (TAG_TRUE << 4) | 1;
+  }
+  return buf;
+}
+
 function writeFooterSha1AndLength(buf) {
   buf.writeUInt32LE(buf.length >>> 0, 32);
   const sha1 = crypto.createHash('sha1').update(buf.subarray(0, buf.length - FOOTER_SIZE)).digest();
@@ -1563,6 +1633,10 @@ export function buildAndroidHbcRecipes(origBuf) {
   // stampSender -> LoadConstUndefined r0; Ret r0 (gateway-template only)
   Buffer.from([HBC98_OPCODES.LoadConstUndefined, 0, HBC98_OPCODES.Ret, 0]).copy(gatewayBuf, anchors.stampSender.offset);
 
+  // sand_voice_call default -> true (gateway-template only: the call needs a paired Host)
+  const featureGateDefaults = findFeatureGateDefaultSites(origBuf);
+  enableFeatureGateDefaults(gatewayBuf, featureGateDefaults);
+
   // Point DevGatewayOverride.read SmallFuncHeader to readLfhOff
   writeOverflowSmallHeader(gatewayBuf, anchors.read.smallOff, readLfhOff);
 
@@ -1693,6 +1767,7 @@ export function buildAndroidHbcRecipes(origBuf) {
     anchors: Object.fromEntries(
       Object.entries(anchors).map(([k, v]) => [k, typeof v === 'object' && v ? { index: v.index, name: v.name, offset: v.offset, size: v.bytecodeSize } : v])
     ),
+    featureGateDefaults,
     unpairedBuf,
     gatewayBuf,
     gatewayMeta,
@@ -1743,6 +1818,7 @@ function main() {
     urlKey: result.gatewayMeta.urlKey,
     tokenKey: result.gatewayMeta.tokenKey,
     anchors: result.anchors,
+    featureGateDefaults: result.featureGateDefaults,
   };
 
   if (outDir && !dryRun) {

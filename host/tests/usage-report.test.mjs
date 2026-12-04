@@ -424,3 +424,40 @@ test('usageReport computes cacheHitRate, p50/p95 duration quantiles, and through
   assert.equal(itemR1.outputTokensPerSec, 200);
   assert.equal(itemR1.totalTokensPerSec, 1200);
 });
+
+test('usageReport uses decode generationMs when recorded, excludes failed/cancelled 0-token rows, and exposes TTFT stats', async t => {
+  const rows = [
+    // Cancelled/error requests with 0 output must NOT drag down throughput denominators.
+    row('cancel-1', '2026-11-25T01:00:00Z', { model: 'm1', input: 0, output: 0, total: 0, durationMs: 30000, status: 'cancelled' }),
+    row('err-1', '2026-11-25T01:05:00Z', { model: 'm1', input: 0, output: 0, total: 0, durationMs: 20000, status: 'error', error: 'HTTP 504' }),
+    // Legacy row without generationMs (slow prefill + fast decode = 4s total, 200 out)
+    row('legacy-ok', '2026-11-25T01:10:00Z', { model: 'm1', input: 1000, output: 200, total: 1200, durationMs: 4000, status: 'ok' }),
+    // Streaming rows with TTFT and decode-only generationMs: (400 + 600) / ((1000 + 2000) / 1000) = 333.3 tok/s
+    row('stream-1', '2026-11-25T02:00:00Z', { model: 'm1', input: 1000, output: 400, total: 1400, durationMs: 4000, ttftMs: 3000, generationMs: 1000, status: 'ok' }),
+    row('stream-2', '2026-11-25T02:05:00Z', { model: 'm1', input: 1000, output: 600, total: 1600, durationMs: 6000, ttftMs: 4000, generationMs: 2000, status: 'ok' }),
+  ];
+  const directory = await ledger(t, { '2026-11-25': rows });
+  const report = await uncached.usageReport(directory, { timeZone: 'UTC', now: NOW, range: 'today' });
+
+  // Throughput comes from decode generationMs on rows that recorded it (excluding TTFT & cancelled/error rows)
+  assert.equal(report.totals.outputTokensPerSec, 333.3);
+  // totalTokensPerSec sums total across eligible rows (1200+1400+1600 = 4200 over 4+4+6 = 14s -> 300.0)
+  assert.equal(report.totals.totalTokensPerSec, 300);
+  assert.equal(report.totals.avgTtftMs, 3500);
+  assert.equal(report.totals.p50TtftMs, 3000);
+
+  const s1 = report.requests.items.find(item => item.id === 'stream-1');
+  assert.equal(s1.ttftMs, 3000);
+  assert.equal(s1.generationMs, 1000);
+  assert.equal(s1.outputTokensPerSec, 400);
+
+  const cancelled = report.requests.items.find(item => item.id === 'cancel-1');
+  assert.equal(cancelled.outputTokensPerSec, null);
+  assert.equal(cancelled.totalTokensPerSec, null);
+
+  // Legacy-only report falls back to ok output/durationMs while still excluding cancelled/error 0-token rows
+  const legacyDir = await ledger(t, { '2026-11-25': rows.slice(0, 3) });
+  const legacyReport = await uncached.usageReport(legacyDir, { timeZone: 'UTC', now: NOW, range: 'today' });
+  assert.equal(legacyReport.totals.outputTokensPerSec, 50);
+  assert.equal(legacyReport.totals.avgTtftMs, null);
+});

@@ -171,7 +171,7 @@ function incomplete(reason) {
 /** One streamed Responses turn; yields Harness stream parts, returns the assembled message. */
 export async function* responsesTurn(context) {
   const { fetchImpl, endpoint, apiKey, headers, model, messages, tools, effort, efforts, maxTokens, signal, waitForIO, state,
-    providerId, notifyRequest, onModel, onId, onUsage } = context;
+    providerId, notifyRequest, onModel, onId, onUsage, onToken } = context;
   const functions = convertResponsesTools(tools);
   let replayed = 0, inlineImages = false;
   const { http } = await postWithFallback({ fetchImpl, url: endpoint, apiKey, signal, waitForIO, state, optional: OPTIONAL,
@@ -230,7 +230,7 @@ export async function* responsesTurn(context) {
       if (!text.startsWith(entry.text)) throw new ModelRequestError('Conflicting model output text');
       const suffix = text.slice(entry.text.length);
       entry.text = text;
-      if (suffix) yield { type: 'text-delta', textDelta: suffix };
+      if (suffix) { onToken?.(); yield { type: 'text-delta', textDelta: suffix }; }
     } else if (entry.type === 'function_call') {
       if ((entry.name && snapshot.name && entry.name !== snapshot.name) ||
           (entry.callId && snapshot.call_id && entry.callId !== snapshot.call_id)) throw new ModelRequestError('Conflicting model tool call identity');
@@ -246,6 +246,7 @@ export async function* responsesTurn(context) {
       const summary = entry.summary.filter(Boolean).join('\n\n'), text = summary || entry.reasoning;
       if (!text.startsWith(prior)) throw new ModelRequestError('Conflicting model reasoning text');
       if (text.length > prior.length) {
+        onToken?.();
         entry.emitted = true;
         yield { type: 'reasoning', textDelta: text.slice(prior.length), ...reasoningOptions(entry, Boolean(summary)) };
       }
@@ -273,6 +274,7 @@ export async function* responsesTurn(context) {
       }
       case 'response.reasoning_summary_text.delta': case 'response.reasoning_text.delta': {
         if (!event.delta) break;
+        onToken?.();
         const entry = item(event.output_index, 'reasoning', event.item_id), summarized = event.type === 'response.reasoning_summary_text.delta';
         let delta = event.delta;
         if (summarized) {
@@ -286,12 +288,14 @@ export async function* responsesTurn(context) {
       }
       case 'response.output_text.delta': case 'response.refusal.delta': {
         if (!event.delta) break;
+        onToken?.();
         const entry = item(event.output_index, 'message', event.item_id);
         entry.text += event.delta;
         yield { type: 'text-delta', textDelta: event.delta };
         break;
       }
       case 'response.function_call_arguments.delta':
+        if (event.delta) onToken?.();
         item(event.output_index, 'function_call', event.item_id).arguments += event.delta ?? '';
         break;
       case 'response.function_call_arguments.done':

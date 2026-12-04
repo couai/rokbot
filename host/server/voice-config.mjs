@@ -18,6 +18,23 @@ const MAX_VOICE_CANDIDATES = 50;
 const MAX_CANDIDATE_KEYWORDS = 24;
 const MAX_CANDIDATE_LANGUAGES = 8;
 const disabledSelection = Object.freeze({ enabled: false, candidates: [] });
+export const CALL_SPEED = Object.freeze({ min: 0.5, max: 2 });
+
+/**
+ * A caller's per-call voice preference: a candidate ID from the administrator's list ('' keeps
+ * the automatic choice) and an optional speaking speed. Unknown IDs are resolved later, so a
+ * preference saved before the administrator removed a voice falls back instead of failing.
+ */
+export function callVoicePreference(value) {
+  if (value === undefined || value === null) return null;
+  check(value && typeof value === 'object' && !Array.isArray(value), 400, 'Invalid call voice');
+  const id = value.id ?? '';
+  check(typeof id === 'string' && (id === '' || /^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$/.test(id)), 400, 'Invalid call voice ID');
+  const speed = value.speed ?? null;
+  check(speed === null || (typeof speed === 'number' && Number.isFinite(speed) && speed >= CALL_SPEED.min && speed <= CALL_SPEED.max),
+    400, 'Call voice speed must be 0.5–2');
+  return { id, speed: speed === null ? null : Math.round(speed * 100) / 100 };
+}
 
 function endpoint(value) {
   check(typeof value === 'string' && value.length <= 2048, 400, 'Invalid voice endpoint');
@@ -167,13 +184,49 @@ export class VoiceConfig {
     });
     return this.publicConfig();
   }
-  resolveSynthesisConfig(agent) {
+  /** What a caller may choose for a call: only voices the current provider can speak. */
+  callOptions() {
+    const { enabled, tts } = this.store.value;
+    const selection = this.store.value.selection ?? disabledSelection;
+    return { enabled, automatic: selection.enabled === true, speed: { ...CALL_SPEED, default: tts.speed },
+      voices: enabled ? selection.candidates.filter(item => item.provider === tts.provider)
+        .map(item => ({ id: item.id, name: item.name, languages: [...(item.languages ?? [])] })) : [] };
+  }
+  resolveSynthesisConfig(agent, preference = null) {
     check(this.store.value.enabled, 503, 'Voice chat is not configured');
     const base = this.validateReady(this.store.value.tts, 503);
-    const selected = selectVoiceCandidate(this.store.value.selection ?? disabledSelection, base.provider, agent);
-    if (!selected) return base;
-    const { candidate } = selected;
-    return { ...base, referenceId: candidate.referenceId || base.referenceId, voice: candidate.voice || base.voice };
+    const speed = preference?.speed ?? base.speed;
+    const selection = this.store.value.selection ?? disabledSelection;
+    // A caller's explicit choice wins over automatic matching, but only for a voice the
+    // administrator listed for the current provider; anything else keeps the Host's choice.
+    const chosen = preference?.id ? selection.candidates.find(item => item.id === preference.id && item.provider === base.provider) : null;
+    const candidate = chosen ?? selectVoiceCandidate(selection, base.provider, agent)?.candidate;
+    if (!candidate) return { ...base, speed };
+    return { ...base, speed, referenceId: candidate.referenceId || base.referenceId, voice: candidate.voice || base.voice };
+  }
+  resolvePreviewConfig(override) {
+    check(this.store.value.enabled, 503, 'Voice chat is not configured');
+    const base = this.validateReady(this.store.value.tts, 503);
+    if (override == null) return base;
+    check(typeof override === 'object' && !Array.isArray(override), 400, 'Invalid voice configuration');
+    if (override.provider !== undefined && override.provider !== '') {
+      const provider = field(override.provider, 'candidate provider', 20);
+      check(provider === base.provider, 400, 'Voice candidate does not match its provider');
+    }
+    const next = { ...base };
+    if (base.provider === 'fish' && override.referenceId !== undefined) {
+      const referenceId = field(override.referenceId, 'reference ID');
+      if (referenceId) next.referenceId = referenceId;
+    }
+    if (base.provider === 'openai' && override.voice !== undefined) {
+      const voice = field(override.voice, 'voice');
+      if (voice) next.voice = voice;
+    }
+    if (override.speed !== undefined) {
+      check(Number.isFinite(override.speed) && override.speed >= 0.5 && override.speed <= 2, 400, 'Voice speed must be 0.5–2');
+      next.speed = override.speed;
+    }
+    return next;
   }
   async close() { await this.store.tail; }
 }

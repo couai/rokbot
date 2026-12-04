@@ -320,3 +320,115 @@ test('suggestions: the focused request uses the key captured when it was schedul
   assert.match(chip, /height: 24px/);
   assert.match(chip, /font-size: 12px/);
 });
+
+test('wheel over composer dock forwards vertical scroll to transcript scroller and respects inner scroll', () => {
+  const makeNode = (opts = {}) => {
+    const node = {
+      nodeType: 1,
+      parentElement: null,
+      scrollHeight: opts.scrollHeight ?? 0,
+      clientHeight: opts.clientHeight ?? 0,
+      _scrollTop: opts.scrollTop ?? 0,
+      get scrollTop() { return this._scrollTop; },
+      set scrollTop(v) {
+        const max = Math.max(0, this.scrollHeight - this.clientHeight);
+        this._scrollTop = Math.max(0, Math.min(max, v));
+      },
+      _style: { overflowY: opts.overflowY ?? 'visible', overscrollBehaviorY: opts.overscrollBehaviorY ?? 'auto' },
+      _matches: opts.matches ?? [],
+      contains(other) {
+        for (let cur = other; cur; cur = cur.parentElement) if (cur === this) return true;
+        return false;
+      },
+      closest(sel) {
+        const tokens = sel.split(',').map(s => s.trim());
+        for (let cur = this; cur; cur = cur.parentElement) {
+          if (tokens.some(t => cur._matches.includes(t))) return cur;
+        }
+        return null;
+      },
+      querySelector: opts.querySelector ?? (() => null),
+    };
+    return node;
+  };
+
+  const body = makeNode();
+  const main = makeNode({ matches: ['main.sand-chat'] });
+  main.parentElement = body;
+  const scroller = makeNode({ overflowY: 'auto', scrollHeight: 2000, clientHeight: 500, scrollTop: 300 });
+  scroller.parentElement = main;
+  const transcript = makeNode({ matches: ['.sand-virtual-transcript'] });
+  transcript.parentElement = scroller;
+  const msg = makeNode();
+  msg.parentElement = transcript;
+
+  const dock = makeNode();
+  dock.parentElement = main;
+  const suggestions = makeNode({ matches: ['.rokbot-suggestions'] });
+  suggestions.parentElement = dock;
+  const form = makeNode({ matches: ['.sand-prompt-form'] });
+  form.parentElement = dock;
+  const input = makeNode({ overflowY: 'auto', scrollHeight: 160, clientHeight: 100, scrollTop: 20 });
+  input.parentElement = form;
+  const textNode = { nodeType: 3, parentElement: input };
+
+  main.querySelector = sel => (sel === '.sand-prompt-form' ? form : null);
+  const doc = {
+    body,
+    defaultView: { getComputedStyle: el => el._style, innerHeight: 800 },
+    querySelector: sel => (sel === '.sand-virtual-transcript' ? transcript : sel === '.sand-prompt-form' ? form : sel === 'main.sand-chat' ? main : null),
+  };
+
+  const makeWheel = (target, extra = {}) => {
+    let prevented = false;
+    return {
+      target,
+      deltaX: 0,
+      deltaY: 40,
+      deltaMode: 0,
+      ctrlKey: false,
+      metaKey: false,
+      defaultPrevented: false,
+      preventDefault() { prevented = true; this.defaultPrevented = true; },
+      get prevented() { return prevented; },
+      ...extra,
+    };
+  };
+
+  // Hovering the dock padding or suggestions strip scrolls the transcript scroller.
+  const evDock = makeWheel(dock, { deltaY: 50 });
+  assert.equal(assist.forwardComposerWheel(doc, evDock), true);
+  assert.equal(scroller.scrollTop, 350);
+  assert.equal(evDock.prevented, true);
+
+  const evSug = makeWheel(suggestions, { deltaY: -30 });
+  assert.equal(assist.forwardComposerWheel(doc, evSug), true);
+  assert.equal(scroller.scrollTop, 320);
+
+  // Inner scrollable input scrolls itself first while it still has room.
+  const evInner = makeWheel(textNode, { deltaY: 20 });
+  assert.equal(assist.forwardComposerWheel(doc, evInner), false);
+  assert.equal(scroller.scrollTop, 320);
+  assert.equal(evInner.prevented, false);
+
+  // Once the inner input hits its top/bottom boundary, wheel chains to the transcript scroller.
+  input._scrollTop = 60;
+  const evChainDown = makeWheel(input, { deltaY: 25 });
+  assert.equal(assist.forwardComposerWheel(doc, evChainDown), true);
+  assert.equal(scroller.scrollTop, 345);
+  assert.equal(evChainDown.prevented, true);
+
+  // Events inside transcript scroller, horizontal scrolls, or ctrl+wheel zoom are untouched.
+  const evInLog = makeWheel(msg, { deltaY: 40 });
+  assert.equal(assist.forwardComposerWheel(doc, evInLog), false);
+  const evHoriz = makeWheel(form, { deltaX: 50, deltaY: 10 });
+  assert.equal(assist.forwardComposerWheel(doc, evHoriz), false);
+  const evZoom = makeWheel(form, { deltaY: -20, ctrlKey: true });
+  assert.equal(assist.forwardComposerWheel(doc, evZoom), false);
+  assert.equal(scroller.scrollTop, 345);
+
+  // Line deltaMode (1) is scaled.
+  const evLine = makeWheel(form, { deltaY: 2, deltaMode: 1 });
+  assert.equal(assist.forwardComposerWheel(doc, evLine), true);
+  assert.equal(scroller.scrollTop, 377);
+});

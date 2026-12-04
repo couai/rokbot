@@ -126,7 +126,9 @@ public class TaskProgressActivity extends Activity {
                 mMain.post(() -> {
                     mLoading = false;
                     UiChrome.setIconButtonBusy(mRefreshBtn, false);
-                    mStatusLine.setText(Localize.t(this, "加载失败: ", "Load failed: ") + err.getMessage());
+                    String msg = Localize.t(this, "加载失败: ", "Load failed: ") + err.getMessage();
+                    mStatusLine.setText(msg);
+                    Toast.makeText(this, msg, Toast.LENGTH_SHORT).show();
                 });
             }
         }).start();
@@ -210,7 +212,7 @@ public class TaskProgressActivity extends Activity {
         taskHead.setOrientation(LinearLayout.HORIZONTAL);
         taskHead.setGravity(Gravity.CENTER_VERTICAL);
         TextView taskHeading = new TextView(this);
-        taskHeading.setText(zh ? "拆解步骤" : "Action Plan");
+        taskHeading.setText(zh ? "当前任务" : "Current Tasks");
         taskHeading.setTextColor(p.textPrimary);
         taskHeading.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
         taskHeading.setTypeface(Typeface.DEFAULT_BOLD);
@@ -220,15 +222,25 @@ public class TaskProgressActivity extends Activity {
         taskHead.addView(addStepBtn);
         tasksCard.addView(taskHead);
 
-        if (mSnapshot.tasks.isEmpty()) {
+        boolean hasRunningWorker = false;
+        for (TaskProgressModel.WorkerItem w : mSnapshot.workers) {
+            if (w != null && "running".equals(w.status)) {
+                hasRunningWorker = true;
+                break;
+            }
+        }
+        List<TaskProgressModel.TaskItem> currentTasks = TaskProgressModel.filterCurrentTasks(
+                mSnapshot.tasks, mSnapshot.isRunning, hasRunningWorker, System.currentTimeMillis());
+
+        if (currentTasks.isEmpty()) {
             TextView empty = new TextView(this);
-            empty.setText(zh ? "暂无拆解任务步骤" : "No tracked steps yet");
+            empty.setText(zh ? "当前暂无进行中的任务" : "No active tasks");
             empty.setTextColor(p.textSecondary);
             empty.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
             empty.setPadding(0, UiChrome.dp(this, 10), 0, 0);
             tasksCard.addView(empty);
         } else {
-            for (TaskProgressModel.TaskItem item : mSnapshot.tasks) {
+            for (TaskProgressModel.TaskItem item : currentTasks) {
                 LinearLayout row = new LinearLayout(this);
                 row.setOrientation(LinearLayout.HORIZONTAL);
                 row.setGravity(Gravity.CENTER_VERTICAL);

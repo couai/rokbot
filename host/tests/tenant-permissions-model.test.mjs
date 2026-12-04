@@ -568,6 +568,8 @@ test("HTTP gateway enforces fine-grained permissions, VNC ticket revocation, and
   for (const [method, path, body] of [
     ["GET", "/local/voice/status", undefined],
     ["POST", "/local/voice/session", { agentId: AGENT_BOB_1 }],
+    ["GET", "/local/voice/options", undefined],
+    ["PUT", "/local/voice/preference", { agentId: AGENT_BOB_1, voice: { id: "" } }],
     ["POST", "/local/audio/transcriptions", {}],
     ["POST", "/local/audio/speech", { agentId: AGENT_BOB_1, text: "hi" }],
   ]) {

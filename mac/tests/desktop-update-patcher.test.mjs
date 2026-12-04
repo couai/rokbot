@@ -347,28 +347,28 @@ test('patchDesktopUpdateSettingsUi supports 1.2.3 chunk-view-BuQdbmNp.js, preser
   await assert.rejects(patchDesktopUpdateSettingsUi(dir), /存在多个更新设置模块/);
 });
 
-test('macOS 1.3.0 supported.json & recipes/manifest.json match verified digests and fail closed on recipe tamper or destination collision', async t => {
+test('macOS 1.7.0 supported.json & recipes/manifest.json match verified digests and fail closed on recipe tamper or destination collision', async t => {
   const supported = JSON.parse(await readFile(path.join(macPatchDir, 'supported.json'), 'utf8'));
-  assert.equal(supported.version, '1.3.0');
+  assert.equal(supported.version, '1.7.0');
   assert.equal(supported.bundleId, 'com.anysphere.sand');
   assert.equal(supported.architecture, 'arm64');
-  assert.equal(supported.archive.url, 'https://downloads.cursor.com/grokbot/stable/darwin-arm64/1.3.0/Grok_Bot_1.3.0.dmg');
-  assert.equal(supported.archive.bytes, 160753982);
-  assert.equal(supported.archive.sha256, '85914908760b4503962ac9794622a16877657be77d5a2925ba99c2fc37d80a8c');
-  assert.equal(supported.asarSha256, 'e4ee91c221544516d2d774151eb6a10a76f100ac91b1293013221620cbb51a71');
-  assert.equal(supported.asarHeaderSha256, 'b7b40c35bd828e68787671a67bdb1e1e01e890112519e6196537efae2184314a');
-  assert.equal(supported.frameworkSha256, '2e13e33b1a95b44be5f7ebf19bb944b31b12bb90a5074a5e4ea1af6ea35680b6');
-  assert.equal(supported.preloadSha256, 'e85046e06d5dc2834bd478af3f0b2e54d983c0ca847bd6e1636491a6252647d9');
-  assert.equal(supported.vncPreloadSha256, '4875cd8f20c2398f818b43674490bb23c223c9e06031159a57a0ce2f3e2a1487');
+  assert.equal(supported.archive.url, 'https://downloads.cursor.com/grokbot/stable/darwin-arm64/1.7.0/Grok_Bot_1.7.0.dmg');
+  assert.equal(supported.archive.bytes, 162718457);
+  assert.equal(supported.archive.sha256, '97ad6b12e594c699dfdeb6135f338dac28f552586313fe0a7695aaf3476a9beb');
+  assert.equal(supported.asarSha256, '165c6db066b5ea19996887a8cd5ea3a5bf04c12ef07bfecedf82c21e8e4001be');
+  assert.equal(supported.asarHeaderSha256, '70c118c546b6148ff040bc21bf697959af05c29d387364185c0f2eb29407d54a');
+  assert.equal(supported.frameworkSha256, '62e2e0349138ba0f49d18eeefc9abba2239cc57671975f0b97dde40bbc0480e1');
+  assert.equal(supported.preloadSha256, '05d433e6ef2a9acda36c472c042b1d9594979018a9f762659854962a25077ebf');
+  assert.equal(supported.vncPreloadSha256, '3db9333e60c937c4f81f8526107b1d2e507f69182ecd9894513cc34f0e46a86c');
 
   const recipesDir = path.join(macPatchDir, 'recipes');
   const manifest = JSON.parse(await readFile(path.join(recipesDir, 'manifest.json'), 'utf8'));
-  assert.equal(manifest.files.length, 20);
+  assert.equal(manifest.files.length, 21);
   const entry012 = manifest.files.find(entry => entry.recipe === '012.gbp.gz');
   assert.ok(entry012);
-  assert.equal(entry012.path, 'dist/renderer/assets/chunk-view-vZqeG1gy.js');
+  assert.equal(entry012.path, 'dist/renderer/assets/chunk-view-BxLgpU7p.js');
   const recipe012 = JSON.parse(gunzipSync(await readFile(path.join(recipesDir, '012.gbp.gz'))).toString('utf8'));
-  assert.equal(recipe012.targetSha256, '9101ae2562f95eefc473a8caaca15d6ac2c11d1e0a6253cffeae1469264d4e39');
+  assert.equal(recipe012.targetSha256, '5dbc4220d30d70b7cbdf86bc694f7664ab656b20d0c83cb2f072e20dcef4e740');
 
   const tmp = await mkdtemp(path.join(os.tmpdir(), 'rokbot-recipe-guard-'));
   t.after(() => rm(tmp, { recursive: true, force: true }));
@@ -392,11 +392,12 @@ test('macOS 1.3.0 supported.json & recipes/manifest.json match verified digests 
   await assert.rejects(applyReleaseRecipes(unpacked, badRecipeDir), /Patch destination already exists/);
 });
 
-test('native-helper.mjs pins the recommended 1.6.0 CUGrokBotService digest/offsets and patches Team ID cleanly', async t => {
+test('native-helper.mjs pins the recommended 1.7.0 CUGrokBotService digest/offsets and patches Team ID cleanly', async t => {
   // The recommended release leads the profile list; older releases stay available as fallbacks.
-  assert.equal(HELPER_DIGEST, '5525cdfd539be0481f9f34627f1be3d7312b0c9b78c00f29d23e6fd7dbd12728');
+  assert.equal(HELPER_DIGEST, '2c63382f709b2bc7e8956408acbbb088e7ee3f23872ff4d60f5c35886a7196e3');
   assert.deepEqual(TEAM_OFFSETS, [0x285ac0, 0x73b4b0]);
   assert.deepEqual(HELPER_PROFILES.map(item => [item.version, item.digest, [...item.offsets]]), [
+    ['1.7.0', '2c63382f709b2bc7e8956408acbbb088e7ee3f23872ff4d60f5c35886a7196e3', [0x285ac0, 0x73b4b0]],
     ['1.6.0', '5525cdfd539be0481f9f34627f1be3d7312b0c9b78c00f29d23e6fd7dbd12728', [0x285ac0, 0x73b4b0]],
     ['1.3.0', '62d2486a2ac6fd75a563ddc6cee9b1593a57ced8b05e83c4ca77d646c43c6fcb', [0x257f68, 0x6c1b18]],
     ['1.2.3', '2fc251e6eed8979a34c3ac3a189cce4c9dac6f02bf89a268906148ff3673da03', [0x256f68, 0x6bdb18]],
@@ -440,15 +441,15 @@ test('native-helper.mjs pins the recommended 1.6.0 CUGrokBotService digest/offse
   );
 });
 
-test('notification-policy.json pins 1.3.0 SO export and extractNotificationPolicy fails closed on drift', async t => {
+test('notification-policy.json pins 1.7.0 SL export and extractNotificationPolicy fails closed on drift', async t => {
   const policy = JSON.parse(await readFile(path.join(macPatchDir, 'notification-policy.json'), 'utf8'));
   assert.deepEqual(policy, {
     source: 'dist/electron-main/main-app.cjs',
-    sourceSha256: 'b8b142c5328386306725acbfe68b9c851917068f3c1b02812f116cbefe4148ce',
-    sha256: '31dfb1354cacd135e4092a80c96e4a903373db6b99cc4b932dbeff2f249620d4',
-    byteOffset: 3191546,
-    byteLength: 4485,
-    exportName: 'SO',
+    sourceSha256: '56c47b055edf17d3578af964370f7e1216928a4f9f320f85430ea03c64b596df',
+    sha256: 'b7bb06e3d9123a96d47f55c4db5558a1aec8869728a415164235b7c914c57831',
+    byteOffset: 3608620,
+    byteLength: 4522,
+    exportName: 'SL',
   });
 
   const tmp = await mkdtemp(path.join(os.tmpdir(), 'rokbot-policy-'));

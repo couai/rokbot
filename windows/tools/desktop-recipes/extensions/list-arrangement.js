@@ -130,24 +130,24 @@ function rokArrangeSidebar(input, state, text) {
   };
 }
 
-// React glue for the app module (X is its React).
+// React glue for the app module (Z is its React).
 function RokUseListArrangement() {
   const store = rokListStore();
-  return X.useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
+  return Z.useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
 }
 
 function RokUseArrangedSidebar(input) {
   const state = RokUseListArrangement();
   const { visibleAgents, sidebarSections, setSectionCollapsed, editSections } = input;
-  return X.useMemo(() => rokArrangeSidebar({ visibleAgents, sidebarSections, setSectionCollapsed, editSections }, state, grokText),
+  return Z.useMemo(() => rokArrangeSidebar({ visibleAgents, sidebarSections, setSectionCollapsed, editSections }, state, grokText),
     [state, visibleAgents, sidebarSections, setSectionCollapsed, editSections]);
 }
 
 // Settings reads the same store before the sidebar first renders.
 try { rokListStore(); } catch {}
 
-// Quick toggle in the list header, left of Search: the official round header button (OT) with
-// its selected state, the official tooltip (le) and the header button style (qA.newButton).
+// Quick toggle in the list header, left of Search: the official round header button (Wf) with
+// its selected state, the official tooltip (Ym) and the header button style (B5.newButton).
 // It reads and writes the same store as Settings > General > Chat list.
 // Draws a bell glyph on the 16 px grid of the official icons with their ~1.3 px stroke;
 // the bell body fills in while the arrangement is on.
@@ -166,13 +166,13 @@ function RokBellGlyph({ isOn }) {
   const line = (width = 1.3, fill = 'none') => ({ fill, stroke: 'currentColor', strokeWidth: width, strokeLinecap: 'round', strokeLinejoin: 'round' });
   const parts = [
     // Bell body: outlined while off, filled while on.
-    Z.jsx('path', { d: 'M8 2.2a3.8 3.8 0 0 0-3.8 3.8v2.5c0 .9-.4 1.8-1.1 2.4l-.4.4h10.6l-.4-.4c-.7-.6-1.1-1.5-1.1-2.4V6A3.8 3.8 0 0 0 8 2.2Z', ...line(1.3, isOn ? 'currentColor' : 'none') }, 'body'),
+    Q.jsx('path', { d: 'M8 2.2a3.8 3.8 0 0 0-3.8 3.8v2.5c0 .9-.4 1.8-1.1 2.4l-.4.4h10.6l-.4-.4c-.7-.6-1.1-1.5-1.1-2.4V6A3.8 3.8 0 0 0 8 2.2Z', ...line(1.3, isOn ? 'currentColor' : 'none') }, 'body'),
     // Bell clapper.
-    Z.jsx('path', { d: 'M6.4 13.1a1.7 1.7 0 0 0 3.2 0', ...line(1.3) }, 'clapper'),
+    Q.jsx('path', { d: 'M6.4 13.1a1.7 1.7 0 0 0 3.2 0', ...line(1.3) }, 'clapper'),
   ];
-  return Z.jsx('span', {
+  return Q.jsx('span', {
     'aria-hidden': true, className: ROK_LIST_ICON_CLASS, 'data-size': 'lg', 'data-rokbot-icon': 'bell',
-    children: Z.jsx('svg', { width: 16, height: 16, viewBox: '0 0 16 16', focusable: 'false', 'aria-hidden': true, children: parts }),
+    children: Q.jsx('svg', { width: 16, height: 16, viewBox: '0 0 16 16', focusable: 'false', 'aria-hidden': true, children: parts }),
   });
 }
 
@@ -181,9 +181,9 @@ function RokListModeButton() {
   const store = rokListStore();
   const isOn = state.mode === 'activity';
   const { label, tooltip } = rokListToggleText(isOn, grokText);
-  return Z.jsx(le, { content: tooltip, children: Z.jsx(OT, {
+  return Q.jsx(Ym, { content: tooltip, children: Q.jsx(Wf, {
     'aria-label': label, 'aria-pressed': isOn, isSelected: isOn, className: ROK_LIST_TOGGLE_CLASS,
-    'data-rokbot-list-mode': state.mode, glyph: Z.jsx(RokBellGlyph, { isOn }), onClick: () => store.toggle(),
-    style: qA.newButton,
+    'data-rokbot-list-mode': state.mode, glyph: Q.jsx(RokBellGlyph, { isOn }), onClick: () => store.toggle(),
+    style: B5.newButton,
   }) });
 }

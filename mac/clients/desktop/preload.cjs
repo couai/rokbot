@@ -4,9 +4,11 @@ require('./group-create-loader.cjs');
 require('./settings-nav-loader.cjs');
 require('./bot-profile-loader.cjs');
 require('./tasks-proactive-loader.cjs');
+require('./voice-call-settings-loader.cjs');
 require('./migrate-settings.cjs');
 require('./about-settings-loader.cjs');
 require('./brand-text-loader.cjs');
+require('./voice-mic-agc.cjs');
 require('../dist/electron-preload/preload.cjs');
 const { ipcRenderer, contextBridge } = require('electron');
 contextBridge.exposeInMainWorld('localBot', {
@@ -35,6 +37,7 @@ contextBridge.exposeInMainWorld('localBot', {
   updateModelConfig: payload => ipcRenderer.invoke('rokbot-local:model-put', payload),
   fetchModelCatalog: payload => ipcRenderer.invoke('rokbot-local:model-catalog', payload),
   testModelConfig: payload => ipcRenderer.invoke('rokbot-local:model-test', payload),
+  forceReloadModel: payload => ipcRenderer.invoke('rokbot-local:model-force-reload', payload),
   getSuggestionsSettings: () => ipcRenderer.invoke('rokbot-local:suggestions-settings-get'),
   updateSuggestionsSettings: payload => ipcRenderer.invoke('rokbot-local:suggestions-settings-put', payload),
   addQuickPhrase: text => ipcRenderer.invoke('rokbot-local:suggestions-phrase-add', { text }),
@@ -72,5 +75,10 @@ contextBridge.exposeInMainWorld('localBot', {
     const listener = (_event, payload) => callback(payload);
     ipcRenderer.on('rokbot-local:task-progress', listener);
     return () => ipcRenderer.removeListener('rokbot-local:task-progress', listener);
+  },
+  onAutomations: callback => {
+    const listener = (_event, payload) => callback(payload);
+    ipcRenderer.on('rokbot-local:automations', listener);
+    return () => ipcRenderer.removeListener('rokbot-local:automations', listener);
   },
 });

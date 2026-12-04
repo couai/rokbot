@@ -46,7 +46,8 @@ import {
   installModelChangeConfirmation, userTypedTextForRun,
 } from './model-change.mjs';
 import { installAutoCompaction } from './auto-compaction.mjs';
-import { createTaskProgressHub } from './task-progress.mjs';
+import { createTaskProgressHub, isStopTaskPrompt } from './task-progress.mjs';
+import { publishAutomationsForSession } from './local-state-tools.mjs';
 import { createProactiveEngine } from './proactive-engine.mjs';
 import { isSummarizingAgent } from './host-summarize.mjs';
 import { Models } from '../server/models.mjs';
@@ -1406,34 +1407,46 @@ export function createRunnerForSession(library, tm, session, { extensions, emitG
   // Record who started each run; ProposeModelChange refuses outside a client-sent user turn.
   if (typeof runner.run === 'function') {
     const runUnrecorded = runner.run.bind(runner);
-    runner.run = (prompt, options, ...rest) => turnProvenance.run({
-      hidden: options?.hidden === true,
-      requestSource: options?.requestSource,
-      inAutomationRun: options?.inAutomationRun === true,
-      group: groupTurn != null,
-      // A run whose user line was not written to the chat (a silent card answer) was not typed now.
-      typedText: options?.hidden === true || options?.appendUserMessage === false
+    runner.run = (prompt, options, ...rest) => {
+      const turnStartMs = Date.now();
+      const typedText = options?.hidden === true || options?.appendUserMessage === false
         ? null
-        : userTypedTextForRun(readSessionTranscriptEntries(tm, session), prompt),
-    }, async () => {
-      let result;
-      let threw = false;
-      try {
-        result = await runUnrecorded(prompt, options, ...rest);
-        return result;
-      } catch (error) {
-        threw = true;
-        throw error;
-      } finally {
-        if (!isSummarizingAgent(agentId) && !tm.rokbotAutoCompaction?.isCompacting?.(agentId)) {
-          tm.rokbotAutoCompaction?.onTurnFinished?.(agentId, {
-            aborted: Boolean(threw || result?.aborted || result?.pausedForUpgrade),
-            isGroupMemberTurn: groupTurn != null,
-          });
-        }
+        : userTypedTextForRun(readSessionTranscriptEntries(tm, session), prompt);
+      const userText = typeof typedText === 'string'
+        ? typedText
+        : (typeof prompt === 'string' ? prompt : '');
+      return turnProvenance.run({
+        hidden: options?.hidden === true,
+        requestSource: options?.requestSource,
+        inAutomationRun: options?.inAutomationRun === true,
+        group: groupTurn != null,
+        // A run whose user line was not written to the chat (a silent card answer) was not typed now.
+        typedText,
+      }, async () => {
+        let result;
+        let threw = false;
         tm.rokbotTaskProgress?.invalidateAndEmit?.(agentId);
-      }
-    });
+        try {
+          result = await runUnrecorded(prompt, options, ...rest);
+          return result;
+        } catch (error) {
+          threw = true;
+          throw error;
+        } finally {
+          const aborted = Boolean(threw || result?.aborted);
+          if (!isSummarizingAgent(agentId) && !tm.rokbotAutoCompaction?.isCompacting?.(agentId)) {
+            tm.rokbotAutoCompaction?.onTurnFinished?.(agentId, {
+              aborted: Boolean(threw || result?.aborted || result?.pausedForUpgrade),
+              isGroupMemberTurn: groupTurn != null,
+            });
+          }
+          if (!result?.pausedForUpgrade && (aborted || isStopTaskPrompt(userText))) {
+            tm.rokbotTaskProgress?.reconcileStoppedTurn?.(agentId, { turnStartMs, aborted });
+          }
+          tm.rokbotTaskProgress?.invalidateAndEmit?.(agentId);
+        }
+      });
+    };
   }
   tm.rokbotBackgroundRecovery?.attachRunner(runner, agentId);
   runner.rokbotBeginGroupTurn = (capture) => {
@@ -2003,7 +2016,7 @@ export function installLocalHarnessBridge(library, { extensions, emitGatewayEven
                 ...(detail ? { detail } : {}),
               });
               session.automations?.recordRunDefinition?.(automation.id, finishedAt);
-              try { this.automationRuntime?.emitAutomations?.(session); } catch {}
+              publishAutomationsForSession(this, session);
             }
           };
           if (this.runLifecycle?.enqueueExclusiveRun) {
@@ -2060,7 +2073,7 @@ export function installLocalHarnessBridge(library, { extensions, emitGatewayEven
                 ...(detail ? { detail } : {}),
               });
               session.automations?.recordRunDefinition?.(automation.id, finishedAt);
-              try { this.automationRuntime?.emitAutomations?.(session); } catch {}
+              publishAutomationsForSession(this, session);
             }
           };
           if (this.runLifecycle?.enqueueExclusiveRun) {

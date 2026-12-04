@@ -33,6 +33,16 @@
       saveProactiveSettings: payload => ipcRenderer.invoke('rokbot-local:proactive-settings-put', payload),
       triggerProactive: (id, payload) => ipcRenderer.invoke('rokbot-local:proactive-trigger', { agentId: id, payload }),
       openTaskDrawer: id => globalThis.__rokbotTasksProactiveController?.openDrawer?.(id),
+      onTaskProgress: cb => {
+        const listener = (_event, payload) => cb(payload);
+        ipcRenderer.on('rokbot-local:task-progress', listener);
+        return () => ipcRenderer.removeListener('rokbot-local:task-progress', listener);
+      },
+      onAutomations: cb => {
+        const listener = (_event, payload) => cb(payload);
+        ipcRenderer.on('rokbot-local:automations', listener);
+        return () => ipcRenderer.removeListener('rokbot-local:automations', listener);
+      },
     });
     ipcRenderer.on?.('rokbot-local:locale', (_event, next) => { if (typeof next === 'string') ui?.setLocale?.(next); });
   };

@@ -19,6 +19,16 @@ test('web: connection / account dialogs submit on click even after an IME compos
   assert.match(pane, /onClick: \(\) => setOpen\(false\), variant: 'primary', children: \w+Text\('完成', 'Done'\)/, '完成 closes the dialog');
 });
 
+test('web: general-pane and bridge expose force-apply pending model reload UI and API', () => {
+  const pane = read('windows/tools/desktop-recipes/extensions/general-pane.js');
+  const bridge = read('web/client/bridge.js');
+  assert.match(bridge, /forceReloadModel:\s*payload => modelBridge\.forceReloadModel\(payload\)/);
+  assert.match(pane, /立即强制应用/);
+  assert.match(pane, /Force apply now/);
+  assert.match(pane, /这会中断当前正在运行的任务并重启 Host，被中断的会话会自动恢复。确定立即应用吗？/);
+  assert.match(pane, /已保存。当前有 \$\{running\} 个会话在运行，空闲后自动应用。/);
+});
+
 test('web: the migration wizard shows the import report (and 完成) before refreshing the list', () => {
   const wizard = read('host/server/public/migrate-wizard.js');
   assert.equal(wizard, read('mac/clients/desktop/migrate-wizard.js'));

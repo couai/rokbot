@@ -2,8 +2,9 @@ import { rokText } from './i18n.mjs';
 import { readFileSync } from 'node:fs';
 import { writeFile, rename } from 'node:fs/promises';
 import path from 'node:path';
+import voiceCallSettings from './voice-call-settings.cjs';
 
-const defaults = { theme: 'system', language: 'system', spellCheck: true, hardwareAcceleration: true, botColor: false, timeZone: null, realtimeVoice: false };
+const defaults = { theme: 'system', language: 'system', spellCheck: true, hardwareAcceleration: true, botColor: false, timeZone: null, realtimeVoice: false, voiceCall: { agents: {} } };
 export function loadSettings(profile) {
   try { return { ...defaults, ...JSON.parse(readFileSync(path.join(profile, 'settings.json'), 'utf8')) }; }
   catch { return { ...defaults }; }
@@ -50,6 +51,13 @@ export function createSettings({ profile, window, app, nativeTheme, settings, en
       if (!window.isDestroyed()) window.webContents.send('rokbot-local:voice-preference', enabled);
       await onVoicePreference?.();
       return enabled;
+    },
+    // Call settings (voice-call-settings.cjs): the voice and speed chosen per Bot.
+    getVoiceCallPreference: ({ agentId } = {}) => voiceCallSettings.readPreference(settings.voiceCall, agentId),
+    setVoiceCallPreference: async ({ agentId, voice } = {}) => {
+      if (typeof agentId !== 'string' || !/^[A-Za-z0-9_-]{1,256}$/.test(agentId)) throw new Error('Invalid Bot id');
+      settings.voiceCall = voiceCallSettings.writePreference(settings.voiceCall, agentId, voice); await persist();
+      return voiceCallSettings.readPreference(settings.voiceCall, agentId);
     },
     getThemeState: () => ({ ...theme }),
     setThemePreference: async ({ preference }) => {

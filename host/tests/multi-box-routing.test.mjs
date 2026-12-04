@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import net from 'node:net';
 import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
 import { hostname as osHostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -518,4 +519,298 @@ test('desktopUrlForBot answers per Bot, so a Bot computer opens the desktop of t
   const url = router.desktopUrlForBot('bot-cloud');
   assert.equal(url.includes(REMOTE_GW_TOKEN), false);
   assert.equal(url.includes('ibp_'), false);
+});
+
+function rawHttpRequest(port, { method = 'GET', path, hostHeader, originHeader, headers = {}, upgrade = false }) {
+  return new Promise((resolve, reject) => {
+    const socket = net.connect(port, '127.0.0.1', () => {
+      const lines = [
+        `${method} ${path} HTTP/1.1`,
+        `Host: ${hostHeader}`,
+        ...(originHeader !== undefined ? [`Origin: ${originHeader}`] : []),
+        ...(upgrade
+          ? [
+              'Connection: Upgrade',
+              'Upgrade: websocket',
+              'Sec-WebSocket-Version: 13',
+              'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==',
+            ]
+          : ['Connection: close']),
+        ...Object.entries(headers).map(([k, v]) => `${k}: ${v}`),
+        '',
+        '',
+      ];
+      socket.write(lines.join('\r\n'));
+    });
+    let data = '';
+    socket.on('data', chunk => {
+      data += chunk.toString('utf8');
+      if (upgrade) {
+        const end = data.indexOf('\r\n\r\n');
+        if (end !== -1) {
+          const head = data.slice(0, end);
+          socket.destroy();
+          resolve({ status: Number(head.split('\r\n')[0].split(' ')[1]), head });
+        }
+      }
+    });
+    socket.on('end', () => {
+      if (upgrade) return;
+      const idx = data.indexOf('\r\n\r\n');
+      const head = idx === -1 ? data : data.slice(0, idx);
+      const body = idx === -1 ? '' : data.slice(idx + 4);
+      resolve({ status: Number(head.split('\r\n')[0].split(' ')[1]), head, body });
+    });
+    socket.on('error', reject);
+    socket.setTimeout(5000, () => { socket.destroy(); reject(new Error('rawHttpRequest timed out')); });
+  });
+}
+
+test('getForeverBoxStatus rewrites per-Bot VNC tickets and routes remote/local/LAN desktops end-to-end', async t => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'rokbot-selfhost-vnc-routing-'));
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+
+  const internalToken = 'v'.repeat(40);
+  const remoteSeen = { http: [], ws: [] };
+  const remoteVncUpstream = http.createServer((req, res) => {
+    remoteSeen.http.push({
+      url: req.url,
+      auth: req.headers.authorization ?? '',
+      cookie: req.headers.cookie ?? '',
+    });
+    res.writeHead(200, { 'content-type': 'text/html' });
+    res.end('<html><body>remote-novnc</body></html>');
+  });
+  remoteVncUpstream.on('upgrade', (req, socket) => {
+    remoteSeen.ws.push({
+      url: req.url,
+      auth: req.headers.authorization ?? '',
+      cookie: req.headers.cookie ?? '',
+    });
+    socket.end(
+      'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n' +
+      'Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n',
+    );
+  });
+  const remoteAddr = await listen(remoteVncUpstream);
+  t.after(() => close(remoteVncUpstream));
+
+  const gw = createExecutionGateway({
+    token: REMOTE_GW_TOKEN,
+    boxHost: '127.0.0.1',
+    boxToken: 'local',
+    ports: { exec: remoteAddr.port, windows: remoteAddr.port, desktop: remoteAddr.port, fork: remoteAddr.port },
+  });
+  const gwAddr = await gw.start(0, '127.0.0.1');
+  t.after(() => gw.close());
+
+  // Spy proxy in front of the execution gateway so we verify Self-Host sends the gateway token,
+  // edge cookie, and display query upstream before the gateway resolves its local container display.
+  const gwIncoming = { http: [], ws: [] };
+  const gwProxy = http.createServer((req, res) => {
+    gwIncoming.http.push({ url: req.url, auth: req.headers.authorization ?? '', cookie: req.headers.cookie ?? '' });
+    const up = http.request({
+      host: '127.0.0.1',
+      port: gwAddr.port,
+      method: req.method,
+      path: req.url,
+      headers: req.headers,
+    }, upRes => {
+      res.writeHead(upRes.statusCode, upRes.headers);
+      upRes.pipe(res);
+    });
+    up.on('error', () => { if (!res.headersSent) res.writeHead(502); res.end(); });
+    req.pipe(up);
+  });
+  gwProxy.on('upgrade', (req, socket, head) => {
+    gwIncoming.ws.push({ url: req.url, auth: req.headers.authorization ?? '', cookie: req.headers.cookie ?? '' });
+    const up = http.request({
+      host: '127.0.0.1',
+      port: gwAddr.port,
+      method: req.method,
+      path: req.url,
+      headers: req.headers,
+    });
+    up.on('upgrade', (upRes, upSock, upHead) => {
+      let raw = `HTTP/1.1 ${upRes.statusCode} ${upRes.statusMessage}\r\n`;
+      for (let i = 0; i < upRes.rawHeaders.length; i += 2) {
+        raw += `${upRes.rawHeaders[i]}: ${upRes.rawHeaders[i + 1]}\r\n`;
+      }
+      socket.write(`${raw}\r\n`);
+      if (upHead.length) socket.write(upHead);
+      if (head.length) upSock.write(head);
+      upSock.pipe(socket).pipe(upSock);
+    });
+    up.on('response', upRes => { upRes.resume(); socket.end(`HTTP/1.1 ${upRes.statusCode} Rejected\r\nConnection: close\r\n\r\n`); });
+    up.end();
+  });
+  const gwProxyAddr = await listen(gwProxy);
+  t.after(() => close(gwProxy));
+
+  const coreUpstream = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+    if (req.url === '/api/getForeverBoxStatus') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        agentId: body.id ?? 'bot-default',
+        status: 'running',
+        vncUrl: 'http://box:6080/vnc.html?path=websockify%3Ftoken%3D3',
+      }));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end('null');
+  });
+  const coreAddr = await listen(coreUpstream);
+  t.after(() => close(coreUpstream));
+  const coreUrl = `http://127.0.0.1:${coreAddr.port}`;
+
+  const selfHost = await createSelfHostServer({
+    dataDir,
+    hostUrl: coreUrl,
+    vncUrl: coreUrl,
+    forkVncUrl: coreUrl,
+    internalToken,
+    publicUrl: 'https://rokbot.example.com',
+  });
+  const hostAddr = await selfHost.start(0, '127.0.0.1', 0);
+  t.after(() => selfHost.close());
+  const origin = `http://127.0.0.1:${hostAddr.port}`;
+
+  await selfHost.auth.setup(selfHost.auth.setupKey, 'AdminPass123');
+  const paired = await selfHost.auth.pair({ password: 'AdminPass123', deviceName: 'WinPC', platform: 'desktop' });
+
+  // Register a remote execution-gateway box (with edgeCookie) and bind bots.
+  const adminLogin = await fetch(`${origin}/admin/api/login`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-rokbot-csrf': '1' },
+    body: JSON.stringify({ password: 'AdminPass123' }),
+  });
+  const adminCookie = adminLogin.headers.get('set-cookie').split(';')[0];
+  const adminCall = (method, path, body) => fetch(`${origin}${path}`, {
+    method,
+    headers: { cookie: adminCookie, 'x-rokbot-csrf': '1', 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  assert.equal((await adminCall('POST', '/admin/api/boxes', {
+    id: 'remote-box',
+    name: 'Remote Instabox',
+    kind: 'remote',
+    endpoint: {
+      url: `http://127.0.0.1:${gwProxyAddr.port}`,
+      privateNetwork: true,
+      token: REMOTE_GW_TOKEN,
+      edgeCookie: REMOTE_EDGE_COOKIE,
+    },
+  })).status, 201);
+  assert.equal((await adminCall('PUT', '/admin/api/bots/bot-remote/box', { executionBoxId: 'remote-box' })).status, 200);
+  assert.equal((await adminCall('PUT', '/admin/api/bots/bot-none/box', { executionBoxId: 'none' })).status, 200);
+
+  // 1. VncTickets.rewrite accepts both standard box ports (preserving display & botId) and gateway-style URLs.
+  const rewrittenStandard = selfHost.tickets.rewrite(
+    { vncUrl: 'http://box:6080/vnc.html?path=websockify%3Ftoken%3D4' },
+    paired.deviceId,
+    origin,
+    { botId: 'bot-remote' },
+  );
+  assert.ok(rewrittenStandard.vncUrl.startsWith(`${origin}/vnc/desktop/vnc.html?`));
+  const stdTicket = new URL(rewrittenStandard.vncUrl).searchParams.get('ticket');
+  assert.equal(selfHost.tickets.validate(stdTicket, 'desktop')?.display, '4');
+  assert.equal(selfHost.tickets.validate(stdTicket, 'desktop')?.botId, 'bot-remote');
+
+  const rewrittenGateway = selfHost.tickets.rewrite(
+    { vncUrl: 'https://18443-example.instabox.tech/vnc/desktop/vnc.html?path=%2Fvnc%2Fdesktop%2Fwebsockify%3Ftoken%3D2' },
+    paired.deviceId,
+    origin,
+    { botId: 'bot-remote' },
+  );
+  assert.ok(rewrittenGateway.vncUrl, 'gateway-style vncUrl must not be wiped to null');
+  assert.ok(rewrittenGateway.vncUrl.startsWith(`${origin}/vnc/desktop/vnc.html?`));
+
+  // 2. POST /api/getForeverBoxStatus for bot-remote returns a valid Host-proxied vncUrl and routes GET + WS to gw.
+  const boxStatusRes = await fetch(`${origin}/api/getForeverBoxStatus`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${paired.token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ id: 'bot-remote' }),
+  });
+  assert.equal(boxStatusRes.status, 200);
+  const boxStatus = await boxStatusRes.json();
+  assert.ok(typeof boxStatus.vncUrl === 'string' && boxStatus.vncUrl.startsWith(`${origin}/vnc/desktop/vnc.html?`));
+
+  const pageRes = await fetch(boxStatus.vncUrl);
+  assert.equal(pageRes.status, 200);
+  assert.match(await pageRes.text(), /remote-novnc/);
+  assert.equal(remoteSeen.http.at(-1)?.auth, 'Bearer local');
+
+  const wsPath = new URL(boxStatus.vncUrl).searchParams.get('path');
+  const wsUpgrade = await rawHttpRequest(hostAddr.port, {
+    path: wsPath,
+    hostHeader: `127.0.0.1:${hostAddr.port}`,
+    originHeader: origin,
+    upgrade: true,
+  });
+  assert.equal(wsUpgrade.status, 101);
+  assert.equal(gwIncoming.http.at(-1)?.auth, `Bearer ${REMOTE_GW_TOKEN}`);
+  assert.equal(gwIncoming.http.at(-1)?.cookie, REMOTE_EDGE_COOKIE);
+  assert.equal(gwIncoming.ws.at(-1)?.url, '/vnc/desktop/websockify?token=3');
+  assert.equal(gwIncoming.ws.at(-1)?.auth, `Bearer ${REMOTE_GW_TOKEN}`);
+  assert.equal(gwIncoming.ws.at(-1)?.cookie, REMOTE_EDGE_COOKIE);
+  assert.equal(remoteSeen.ws.at(-1)?.url, '/websockify');
+
+  // 3. POST /api/getForeverBoxStatus for bot-none clears vncUrl (boxState.state === 'absent') and
+  //    tickets minted for bot-none refuse /vnc/desktop/vnc.html with 403.
+  const noneStatusRes = await fetch(`${origin}/api/getForeverBoxStatus`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${paired.token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ id: 'bot-none' }),
+  });
+  assert.equal(noneStatusRes.status, 200);
+  const noneStatus = await noneStatusRes.json();
+  assert.equal(noneStatus.vncUrl, null);
+  assert.equal(noneStatus.boxState?.state, 'absent');
+  const noneTicket = selfHost.tickets.issue(paired.deviceId, 'desktop', null, 'bot-none');
+  const noneVncRes = await fetch(`${origin}/vnc/desktop/vnc.html?ticket=${noneTicket}`);
+  assert.equal(noneVncRes.status, 403);
+
+  // 4. Direct unproxied LAN Host header keeps the LAN origin instead of publicUrl (https://rokbot.example.com).
+  const lanHost = `192.168.1.50:${hostAddr.port}`;
+  const lanOrigin = `http://${lanHost}`;
+  const lanStatus = await new Promise((resolve, reject) => {
+    const req = http.request({
+      host: '127.0.0.1',
+      port: hostAddr.port,
+      method: 'POST',
+      path: '/api/getForeverBoxStatus',
+      headers: {
+        host: lanHost,
+        authorization: `Bearer ${paired.token}`,
+        'content-type': 'application/json',
+      },
+    }, res => {
+      let body = '';
+      res.on('data', c => { body += c; });
+      res.on('end', () => resolve({ status: res.statusCode, body: JSON.parse(body) }));
+    });
+    req.on('error', reject);
+    req.end(JSON.stringify({ id: 'bot-remote' }));
+  });
+  assert.equal(lanStatus.status, 200);
+  assert.ok(lanStatus.body.vncUrl.startsWith(`${lanOrigin}/vnc/desktop/vnc.html?`), `expected LAN origin ${lanOrigin}, got ${lanStatus.body.vncUrl}`);
+
+  const lanUrl = new URL(lanStatus.body.vncUrl);
+  const lanPage = await rawHttpRequest(hostAddr.port, {
+    path: `${lanUrl.pathname}${lanUrl.search}`,
+    hostHeader: lanHost,
+    originHeader: lanOrigin,
+  });
+  assert.equal(lanPage.status, 200);
+  const lanWs = await rawHttpRequest(hostAddr.port, {
+    path: lanUrl.searchParams.get('path'),
+    hostHeader: lanHost,
+    originHeader: lanOrigin,
+    upgrade: true,
+  });
+  assert.equal(lanWs.status, 101);
 });

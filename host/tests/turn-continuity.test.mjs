@@ -426,6 +426,15 @@ test('wrapCreateTurnAgentComposition + wrapAnysphereAgent enable empty-response 
   assert.equal(userComp.buildAgentForRun({}, {}, { isSilenceAllowed: false, isGroupMemberTurn: true }).config.featureFlags.enableEmptyResponseRetry, false);
   assert.equal(userComp.buildAgentForRun({}, {}, { explicit: false }).config.featureFlags.enableEmptyResponseRetry, false);
 
+  // Voice-call turn answers in plain text for speech -> disabled; other sources keep the retry.
+  let source = 'voice-call';
+  const voiceComp = createComposition({ isSubagentRunner: false, activeTurnRequestSource: () => source });
+  assert.equal(voiceComp.buildAgentForRun({}, {}, { isSilenceAllowed: false, isGroupMemberTurn: false }).config.featureFlags.enableEmptyResponseRetry, false);
+  source = 'turn';
+  assert.equal(voiceComp.buildAgentForRun({}, {}, { isSilenceAllowed: false, isGroupMemberTurn: false }).config.featureFlags.enableEmptyResponseRetry, true);
+  const throwingComp = createComposition({ isSubagentRunner: false, activeTurnRequestSource: () => { throw new Error('not started'); } });
+  assert.equal(throwingComp.buildAgentForRun({}, {}, { isSilenceAllowed: false, isGroupMemberTurn: false }).config.featureFlags.enableEmptyResponseRetry, true);
+
   // Also test 7891cb0 { agent, outOfStepToolCallRecorder } return shape.
   const wrappedComposition = wrapCreateTurnAgentComposition(() => ({
     buildAgentForRun() {

@@ -19,6 +19,7 @@ import './desktop/settings-nav.js';
 import './desktop/about-settings.js';
 import './desktop/bot-profile.js';
 import './desktop/tasks-proactive.js';
+import './desktop/voice-call-settings.js';
 import './desktop/brand-text.js';
 import './desktop/list-groups.js';
 import { installComposerSuggestions } from './suggestions.js';
@@ -32,6 +33,31 @@ import {
 
 // Before the renderer sets any inline style (module scripts run in document order).
 const anchorFallback = installAnchorFallback();
+
+// Enable Chromium native AGC for voice calls when echoCancellation is enabled and autoGainControl is omitted.
+(() => {
+  const md = globalThis.navigator?.mediaDevices;
+  if (!md || typeof md.getUserMedia !== 'function' || md.__rokbotVoiceAgcPatched) return;
+  md.__rokbotVoiceAgcPatched = true;
+  const original = md.getUserMedia.bind(md);
+  md.getUserMedia = (constraints) => {
+    if (
+      constraints &&
+      typeof constraints === 'object' &&
+      constraints.audio &&
+      typeof constraints.audio === 'object' &&
+      !Array.isArray(constraints.audio) &&
+      constraints.audio.echoCancellation === true &&
+      constraints.audio.autoGainControl === undefined
+    ) {
+      return original({
+        ...constraints,
+        audio: { ...constraints.audio, autoGainControl: true },
+      });
+    }
+    return original(constraints);
+  };
+})();
 
 const settings = { theme: 'system', language: 'system', realtimeVoice: false, botColor: false, spellCheck: true, ...androidBoot.settings };
 const systemLocale = androidBoot.systemLocale || navigator.language || 'en';
@@ -129,6 +155,9 @@ function reportFocus() {
 profile = createProfile({ request: gateway.request, server, emit, onChange: reportConnection });
 const voice = createVoiceAvailability({ request: gateway.request, experiments, emit, getPreference: () => settings.realtimeVoice === true });
 const persistence = createPersistence(androidBoot.persistence);
+const voiceCallSettings = globalThis.RokBotVoiceCallSettings ?? null;
+const VOICE_CALL_KEY = 'rokbot:voice-call-settings';
+let voiceCallAgentId = '';
 const staging = createStaging();
 const attachments = createAttachments({ command: gateway.command, staging,
   onProgress: progress => emit('attachment-commit-progress', progress) });
@@ -306,7 +335,10 @@ window.localBot = Object.freeze({
   mintVoiceCredential: async agentId => {
     try {
       if (settings.realtimeVoice !== true) throw new Error(rokText('请启用实时语音。', 'Enable realtime voice.'));
-      return { ok: true, credential: await mintVoiceCredential({ request: gateway.request }, agentId) };
+      const voice = voiceCallSettings?.requestVoice(voiceCallSettings.readPreference(persistence.readClientPersistence({ key: VOICE_CALL_KEY }), agentId));
+      const credential = await mintVoiceCredential({ request: gateway.request }, agentId, voice);
+      voiceCallAgentId = agentId;
+      return { ok: true, credential };
     // 1.1.0 reads a missing usage refusal as a usage limit; this failure is never one.
     } catch (error) { return { ok: false, fault: { reason: 'unavailable' }, usageRefusal: null, detail: error.message }; }
   },
@@ -355,6 +387,7 @@ window.localBot = Object.freeze({
   updateModelConfig: payload => modelBridge.updateModelConfig(payload),
   fetchModelCatalog: payload => modelBridge.fetchModelCatalog(payload),
   testModelConfig: payload => modelBridge.testModelConfig(payload),
+  forceReloadModel: payload => modelBridge.forceReloadModel(payload),
   getSuggestionsSettings: () => gateway.request('/local/suggestions/settings', null, timeout(10000), 'GET'),
   updateSuggestionsSettings: payload => gateway.request('/local/suggestions/settings', payload, timeout(10000), 'PUT'),
   addQuickPhrase: text => gateway.request('/local/suggestions/phrases', { text }, timeout(10000), 'POST'),
@@ -386,6 +419,7 @@ window.localBot = Object.freeze({
   },
   proactiveTrigger: (agentId, payload) => gateway.request(`/local/proactive/${encodeURIComponent(String(agentId ?? ''))}/trigger`, payload ?? {}, timeout(90000), 'POST'),
   onTaskProgress: callback => gateway.onChannel('task-progress', callback),
+  onAutomations: callback => gateway.onChannel('automations', callback),
 });
 
 officialPreload(name => {
@@ -411,7 +445,7 @@ if (settingsNavUi && typeof MutationObserver === 'function') {
     const target = m.target;
     if (!target) return false;
     if (target === document.documentElement && m.type === 'attributes' && m.attributeName === 'class') return true;
-    return typeof target.closest === 'function' && Boolean(target.closest('.rokbot-settings-nav-host, [data-rokbot-settings-pane], [data-rokbot-proactive-nav], [data-rokbot-about-settings], [data-rokbot-about-page], [data-rokbot-about-nav]'));
+    return typeof target.closest === 'function' && Boolean(target.closest('.rokbot-settings-nav-host, [data-rokbot-settings-pane], [data-rokbot-proactive-page], [data-rokbot-proactive-nav], [data-rokbot-about-settings], [data-rokbot-about-page], [data-rokbot-about-nav], [data-rokbot-suggestions-page], [data-rokbot-suggestions-nav]'));
   };
   let navObserver = null;
   const runNavSync = () => {
@@ -435,6 +469,27 @@ globalThis.RokBotAboutSettings?.installAboutSettings?.({
   locale,
   version: androidBoot.appVersion || '',
 });
+// The gear in the call bar (mac/clients/desktop/voice-call-settings.cjs): the voice and speed are
+// kept per Bot in the client persistence, sent with the next call and applied to the active one.
+voiceCallSettings?.installVoiceCallSettings({
+  document,
+  window,
+  locale,
+  load: async () => ({
+    agentId: voiceCallAgentId,
+    options: await gateway.request('/local/voice/options', null, timeout(10000), 'GET'),
+    preference: voiceCallSettings.readPreference(persistence.readClientPersistence({ key: VOICE_CALL_KEY }), voiceCallAgentId),
+  }),
+  save: async (agentId, voice) => {
+    if (typeof agentId !== 'string' || !/^[A-Za-z0-9_-]{1,256}$/.test(agentId)) throw new Error('Invalid Bot id');
+    const stored = voiceCallSettings.writePreference(persistence.readClientPersistence({ key: VOICE_CALL_KEY }), agentId, voice);
+    await persistence.writeClientPersistence({ key: VOICE_CALL_KEY, value: stored });
+    const preference = voiceCallSettings.readPreference(stored, agentId);
+    const result = await gateway.request('/local/voice/preference', { agentId, voice: voiceCallSettings.requestVoice(preference) ?? {} },
+      timeout(10000), 'PUT').catch(() => ({ applied: false }));
+    return { applied: result?.applied === true, preference };
+  },
+});
 // Task progress strip/drawer & Proactive interaction settings (mac/clients/desktop/tasks-proactive.cjs).
 const tasksProactiveController = globalThis.RokBotTasksProactive?.installTasksProactive?.({
   document,
@@ -451,6 +506,7 @@ const tasksProactiveController = globalThis.RokBotTasksProactive?.installTasksPr
   triggerProactive: (agentId, payload) => window.localBot.proactiveTrigger(agentId, payload),
   onTaskProgress: cb => window.localBot.onTaskProgress(cb),
 });
+globalThis.__rokbotTasksProactiveController = tasksProactiveController;
 // Data for the desktop Bot details page (mac/clients/desktop/bot-profile.cjs).
 globalThis.RokBotBotProfile?.installBotProfile?.({
   document,
@@ -465,6 +521,8 @@ globalThis.RokBotBotProfile?.installBotProfile?.({
   saveProactiveSettings: payload => window.localBot.proactiveSettingsPut(payload),
   triggerProactive: (id, payload) => window.localBot.proactiveTrigger(id, payload),
   openTaskDrawer: id => tasksProactiveController?.openDrawer?.(id),
+  onTaskProgress: cb => window.localBot.onTaskProgress(cb),
+  onAutomations: cb => window.localBot.onAutomations(cb),
 });
 globalThis.RokBotGroupCreate?.installGroupCreate?.({
   document,

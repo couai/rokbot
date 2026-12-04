@@ -89,6 +89,7 @@ test('preload.cjs exposes all window.localBot methods including /local/status an
     'updateModelConfig',
     'fetchModelCatalog',
     'testModelConfig',
+    'forceReloadModel',
     'getUsage',
   ]) {
     assert.ok(name in api, `missing window.localBot.${name}`);
@@ -98,6 +99,7 @@ test('preload.cjs exposes all window.localBot methods including /local/status an
   api.getModelConfig();
   api.updateModelConfig({ defaultRoute: { profileId: 'p1' } });
   api.fetchModelCatalog({ providerId: 'prov1' });
+  api.forceReloadModel({ adminPassword: 'pw' });
   api.testModelConfig({ profileId: 'p1' });
   api.getUsage({ timeZone: 'Asia/Shanghai' });
 
@@ -106,6 +108,7 @@ test('preload.cjs exposes all window.localBot methods including /local/status an
     { channel: 'rokbot-local:model-get', arg: undefined },
     { channel: 'rokbot-local:model-put', arg: { defaultRoute: { profileId: 'p1' } } },
     { channel: 'rokbot-local:model-catalog', arg: { providerId: 'prov1' } },
+    { channel: 'rokbot-local:model-force-reload', arg: { adminPassword: 'pw' } },
     { channel: 'rokbot-local:model-test', arg: { profileId: 'p1' } },
     { channel: 'rokbot-local:usage', arg: { timeZone: 'Asia/Shanghai' } },
   ]);
@@ -219,6 +222,20 @@ test('model-bridge + gateway handle 200, 401 without revoking valid device, 403,
       res.end(JSON.stringify({ ok: true, model: 'gpt-5', message: 'OK' }));
       return;
     }
+    if (req.url === '/local/model/reload/force' && req.method === 'POST') {
+      res.writeHead(202, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        ok: true,
+        reload: {
+          revision: 'rev-2',
+          status: 'waiting',
+          runningTurns: 2,
+          forceable: true,
+          forceRequestedAt: '2026-11-19T21:00:05Z',
+        },
+      }));
+      return;
+    }
     res.writeHead(404);
     res.end();
   });
@@ -284,6 +301,14 @@ test('model-bridge + gateway handle 200, 401 without revoking valid device, 403,
   assert.equal(testRes.reply, 'OK');
   assert.equal(typeof testRes.latencyMs, 'number');
   assert.ok(testRes.latencyMs >= 0);
+
+  const forceRes = await bridge.forceReloadModel({ adminPassword: 'pw-force' });
+  assert.equal(forceRes.ok, true);
+  assert.equal(forceRes.reload.status, 'waiting');
+  assert.equal(forceRes.reload.forceRequestedAt, '2026-11-19T21:00:05Z');
+  assert.equal(forceRes.reload.error, '');
+  const forceReq = requests.find(r => r.url === '/local/model/reload/force' && r.method === 'POST');
+  assert.equal(forceReq.adminPassword, 'pw-force');
 
   // GET /local/usage carries the time zone; an invalid one falls back to this computer's.
   const usageRes = await bridge.getUsage({ timeZone: 'Asia/Shanghai' });

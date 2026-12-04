@@ -39,7 +39,7 @@ function normalizeReload(reload) {
   if (!reload || typeof reload !== 'object') return reload;
   return {
     ...reload,
-    error: reload.error ?? reload.message ?? '',
+    error: reload.error ?? (reload.status === 'error' ? reload.message : '') ?? '',
   };
 }
 
@@ -181,6 +181,18 @@ export function createModelBridge({ getGateway, getConnected, text = rokText } =
           latencyMs: typeof data?.latencyMs === 'number' ? data.latencyMs : elapsed,
           reply: data?.reply ?? data?.message ?? '',
         };
+      } catch (error) {
+        return failureResult(error);
+      }
+    },
+
+    async forceReloadModel(payload = {}) {
+      const gw = activeGateway();
+      if (!gw) return disconnectedResult();
+      try {
+        const headers = extractAdminHeaders(payload);
+        const data = await gw.request('/local/model/reload/force', {}, AbortSignal.timeout(15000), 'POST', headers);
+        return normalizeModelResponse(data);
       } catch (error) {
         return failureResult(error);
       }

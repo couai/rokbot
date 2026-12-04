@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { readJson, writePrivate } from "../server/storage.mjs";
@@ -26,6 +27,7 @@ export class HostSupervisor {
     retryMs = 5000,
     stopMs = 15000,
     startupMs = 120000,
+    forceGraceMs = 15000,
     log = (message) => console.log(`[supervisor] ${message}`),
   }) {
     Object.assign(this, {
@@ -39,6 +41,7 @@ export class HostSupervisor {
       retryMs,
       stopMs,
       startupMs,
+      forceGraceMs,
       log,
     });
     this.controller = new AbortController();
@@ -49,6 +52,9 @@ export class HostSupervisor {
     this.nextStartAt = 0;
     this.pendingRevision = undefined;
     this.appliedRevision = undefined;
+    this.forceState = null;
+    this.forcedStopRevision = undefined;
+    this.appliedMessage = undefined;
     this.statusTail = Promise.resolve();
     this.lastStatus = null;
     this.computerSnapshot = null;
@@ -111,6 +117,7 @@ export class HostSupervisor {
     this.pendingRevision = revision;
     this.lastExit = null;
     this.quiescing = false;
+    this.forceState = null;
     this.startedAt = Date.now();
     const child = spawn(process.execPath, [this.entry], {
       env: this.env,
@@ -161,6 +168,14 @@ export class HostSupervisor {
       this.intentionalStop = null;
     }
   }
+  async clearForceRequestFor(revision) {
+    if (typeof revision !== "string" || !revision) return;
+    const forcePath = join(this.dataDir, "model-reload-force.json");
+    const force = await safeReadJsonObject(forcePath);
+    if (force?.revision === revision) {
+      await rm(forcePath, { force: true }).catch(() => {});
+    }
+  }
   async tick() {
     const request = await safeReadJsonObject(
       join(this.dataDir, "model-reload-request.json"),
@@ -200,39 +215,87 @@ export class HostSupervisor {
     if (this.pendingRevision !== undefined) {
       this.appliedRevision = this.pendingRevision;
       this.pendingRevision = undefined;
-      await this.status(this.appliedRevision, "applied");
+      const wasForced = this.forcedStopRevision === this.appliedRevision;
+      if (wasForced) this.forcedStopRevision = undefined;
+      this.appliedMessage = wasForced ? "已强制应用" : undefined;
+      await this.clearForceRequestFor(this.appliedRevision);
+      await this.status(this.appliedRevision, "applied", this.appliedMessage);
     }
     // A request for the model file the child already started with needs no restart: the save
     // finished while the child was starting (model.env is written before the request).
     if (revision !== this.appliedRevision && this.startedModel !== null && this.startedModel !== undefined &&
         this.modelFile() === this.startedModel) {
       this.appliedRevision = revision;
+      this.appliedMessage = undefined;
+      await this.clearForceRequestFor(this.appliedRevision);
     }
     if (revision === this.appliedRevision) {
-      await this.status(this.appliedRevision, "applied");
+      await this.clearForceRequestFor(this.appliedRevision);
+      await this.status(this.appliedRevision, "applied", this.appliedMessage);
       return;
     }
-    if (health.isBusy !== false && !this.quiescing) {
-      await this.status(revision, "waiting", "当前任务完成后应用模型配置");
+    const force = await safeReadJsonObject(
+      join(this.dataDir, "model-reload-force.json"),
+    );
+    const forceMatches = Boolean(
+      force &&
+        typeof force.revision === "string" &&
+        force.revision.length > 0 &&
+        force.revision === revision,
+    );
+    if (!forceMatches) {
+      this.forceState = null;
+      if (health.isBusy !== false && !this.quiescing) {
+        await this.status(revision, "waiting", "当前任务完成后应用模型配置");
+        return;
+      }
+      // Host performs its own synchronous idle check and freezes new starts before acknowledging.
+      const prepared = await this.request("/prepare-upgrade", "POST");
+      if (this.stopping || this.child !== child) return;
+      // A lost response may follow a successful freeze. Keep polling, but require
+      // an explicit idle acknowledgement below before stopping the process.
+      this.quiescing = prepared === null || prepared.quiescing === true;
+      if (prepared?.quiescing !== true || prepared.runningTurns !== 0) {
+        await this.status(
+          revision,
+          prepared === null ? "error" : "waiting",
+          prepared === null
+            ? "Host 尚未确认可应用配置，保留当前任务"
+            : "当前任务完成后应用模型配置",
+        );
+        return;
+      }
+      await this.status(revision, "waiting", "正在应用模型配置");
+      await this.stopHost();
+      this.nextStartAt = 0;
       return;
     }
-    // Host performs its own synchronous idle check and freezes new starts before acknowledging.
+    const graceMs = Number.isFinite(force.graceMs) && force.graceMs >= 0
+      ? Math.min(force.graceMs, 300_000)
+      : this.forceGraceMs;
+    if (!this.forceState || this.forceState.child !== child || this.forceState.revision !== revision) {
+      this.forceState = { child, revision, startedAt: Date.now() };
+    }
+    // Freeze new turns immediately even if runningTurns > 0, then wait up to graceMs for drain.
     const prepared = await this.request("/prepare-upgrade", "POST");
     if (this.stopping || this.child !== child) return;
-    // A lost response may follow a successful freeze. Keep polling, but require
-    // an explicit idle acknowledgement below before stopping the process.
     this.quiescing = prepared === null || prepared.quiescing === true;
-    if (prepared?.quiescing !== true || prepared.runningTurns !== 0) {
-      await this.status(
-        revision,
-        prepared === null ? "error" : "waiting",
-        prepared === null
-          ? "Host 尚未确认可应用配置，保留当前任务"
-          : "当前任务完成后应用模型配置",
-      );
+    if (prepared?.quiescing === true && prepared.runningTurns === 0) {
+      this.forceState = null;
+      this.forcedStopRevision = undefined;
+      await this.status(revision, "waiting", "正在应用模型配置");
+      await this.stopHost();
+      this.nextStartAt = 0;
       return;
     }
-    await this.status(revision, "waiting", "正在应用模型配置");
+    const elapsed = Date.now() - this.forceState.startedAt;
+    if (elapsed < graceMs) {
+      await this.status(revision, "waiting", "已请求强制应用，正在等待当前任务结束…");
+      return;
+    }
+    this.forceState = null;
+    this.forcedStopRevision = revision;
+    await this.status(revision, "waiting", "宽限期已到，正在强制应用模型配置");
     await this.stopHost();
     this.nextStartAt = 0;
   }

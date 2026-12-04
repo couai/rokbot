@@ -186,6 +186,11 @@ export async function createLocalServices(profile, window, { command, request, a
     listCursorTeamMemberships: () => [],
     listCursorTeamMembers: () => ({ members: [] }),
     getGrokBotInviteByEmailEligibility: () => 'unknown',
+    // 1.7.0 checks SCIM/Okta Bot creation availability before opening the local "+ Create a Bot" flow.
+    // An unimplemented error maps to undefined and blocks creation with "Couldn't check how to create Bots".
+    getOktaBotCreateAvailability: () => ({ kind: 'unavailable' }),
+    createOktaBot: () => ({ kind: 'unserved' }),
+    findOktaCreatedBot: () => ({ agentId: null }),
     getCursorAvatar: () => null,
     getSandAccess: () => access,
     getSandAccessFresh: () => access,

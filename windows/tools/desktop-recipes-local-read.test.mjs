@@ -29,7 +29,8 @@ const OLD_MESSAGE = 'outside the allowed local-exec root';
 const EXTENSION = new URL('./desktop-recipes/extensions/local-exec-transfer.js', import.meta.url);
 const DAEMON = 'dist/local-exec-daemon/main.cjs';
 const RECIPE_DIRS = {
-  '1.3.0': ['windows/patchers/desktop/recipes', 'mac/patchers/desktop/recipes', 'linux/patchers/desktop/x64/recipes', 'linux/patchers/desktop/arm64/recipes'],
+  '1.7.0': ['windows/patchers/desktop/recipes', 'mac/patchers/desktop/recipes', 'linux/patchers/desktop/x64/recipes', 'linux/patchers/desktop/arm64/recipes'],
+  '1.3.0': ['mac/patchers/desktop/1.3.0/recipes', 'windows/patchers/desktop/1.3.0/recipes'],
   '1.2.3': ['mac/patchers/desktop/1.2.3/recipes', 'windows/patchers/desktop/1.2.3/recipes'],
   '0.71.2': ['windows/patchers/desktop/0.71.2/recipes'],
 };
@@ -55,17 +56,17 @@ const addedText = recipe => recipe.ops.filter(op => op[0] === 'add').map(op => B
 // --- spec and committed recipes -------------------------------------------------------------
 
 for (const target of ['windows', 'mac', 'linux-x64', 'linux-arm64']) {
-  test(`${target}: the 1.3.0 daemon entry sends Read, ls and download through rokbotLocalReadPath`, () => {
+  test(`${target}: the 1.7.0 daemon entry sends Read, ls and download through rokbotLocalReadPath`, () => {
     const entry = specForTarget(target).find(item => item.path === DAEMON);
     assert.deepEqual(entry, localExecDaemonEntry(targetMeta(target).version));
     const replaced = entry.edits.filter(edit => 'replace' in edit);
     const reads = replaced.filter(edit => edit.text.includes('rokbotLocalReadPath('));
     assert.equal(reads.length, 3, 'Read, ls and download');
-    for (const edit of reads) assert.ok(edit.replace.includes('await j4({root:'), edit.replace);
+    for (const edit of reads) assert.ok(edit.replace.includes('await TS({root:'), edit.replace);
     // Upload keeps the workspace-limited resolver; only its refusal text changes.
     const refusals = replaced.filter(edit => edit.replace.includes(OLD_MESSAGE));
     assert.equal(refusals.length, 2);
-    for (const edit of refusals) assert.match(edit.text, /^throw new Bx\(rokbotLocalWriteRefusal\(t,e(,!0)?\)\)$/);
+    for (const edit of refusals) assert.match(edit.text, /^throw new lA\(rokbotLocalWriteRefusal\(t,e(,!0)?\)\)$/);
   });
 }
 

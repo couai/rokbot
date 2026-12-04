@@ -27,7 +27,6 @@ server.placeholder = 'https://bot.example.com';
 document.querySelector('[for=key]').textContent = text('配对码', 'Pairing code');
 document.querySelector('[for=username]').textContent = text('用户名', 'Username');
 document.querySelector('[for=password]').textContent = text('密码', 'Password');
-authHint.textContent = text('输入 Host 地址和账号密码登录（默认管理员可留空用户名）', 'Sign in with the Host address and your account (username optional for the admin)');
 if (toggleCode) toggleCode.textContent = text('改用设备码配对', 'Use a pairing code instead');
 key.placeholder = text('配对码', 'Pairing code');
 username.placeholder = text('用户名（默认管理员可留空）', 'Username (optional for admin)');
@@ -53,7 +52,12 @@ const setAuthMode = nextMode => {
   key.disabled = isPassword;
   username.disabled = !isPassword;
   password.disabled = !isPassword;
-  if (authHint) authHint.hidden = !isPassword;
+  if (authHint) {
+    authHint.hidden = false;
+    authHint.textContent = isPassword
+      ? text('输入 Host 地址和账号密码登录（默认管理员可留空用户名）', 'Sign in with the Host address and your account (username optional for the admin)')
+      : text('输入 Host 地址和 6 位设备配对码完成配对', 'Sign in with the Host address and a 6-digit pairing code');
+  }
   if (toggleCode) {
     toggleCode.textContent = isPassword
       ? text('改用设备码配对', 'Use a pairing code instead')
@@ -97,10 +101,17 @@ window.connection.status().then(result => {
   if (result.error) setStatus(result.error, 'error');
   if (result.connected) connect.textContent = text('重新配对', 'Pair again');
 }).catch(error => { setStatus(error.message, 'error'); });
+const setBusy = busy => {
+  connect.disabled = busy;
+  disconnect.disabled = busy;
+  if (toggleCode) toggleCode.disabled = busy;
+  if (busy) document.body?.setAttribute?.('aria-busy', 'true');
+  else document.body?.removeAttribute?.('aria-busy');
+};
 document.querySelector('#form').addEventListener('submit', async event => {
   event.preventDefault();
   if (connect.disabled) return;
-  connect.disabled = true; disconnect.disabled = true; if (toggleCode) toggleCode.disabled = true;
+  setBusy(true);
   setStatus(text('正在连接…', 'Connecting…'), 'info');
   try {
     const trimmedUsername = username.value.trim();
@@ -111,16 +122,16 @@ document.querySelector('#form').addEventListener('submit', async event => {
     if (!result.ok) throw new Error(result.error || text('连接失败，请检查地址和凭证后重试。', 'Could not connect. Check the address and credentials, then try again.'));
     key.value = ''; password.value = ''; setStatus(text('已连接', 'Connected'), 'ok');
   } catch (error) { setStatus(error?.message || text('连接失败，请重试。', 'Could not connect. Try again.'), 'error'); }
-  finally { connect.disabled = false; disconnect.disabled = false; if (toggleCode) toggleCode.disabled = false; }
+  finally { setBusy(false); }
 });
 disconnect.addEventListener('click', async () => {
   if (disconnect.disabled) return;
-  connect.disabled = true; disconnect.disabled = true; if (toggleCode) toggleCode.disabled = true;
+  setBusy(true);
   try {
     await window.connection.disconnect(); key.value = ''; username.value = ''; password.value = ''; disconnect.hidden = true; saved = null; updateRetry();
     connect.textContent = text('连接', 'Connect'); setStatus(text('已断开', 'Disconnected'), 'info');
   } catch (error) { setStatus(error?.message || text('连接失败，请重试。', 'Could not connect. Try again.'), 'error'); }
-  finally { connect.disabled = false; disconnect.disabled = false; if (toggleCode) toggleCode.disabled = false; }
+  finally { setBusy(false); }
 });
 
 const savedAccountsBox = document.querySelector('#saved-accounts');
@@ -142,30 +153,38 @@ async function loadSavedAccounts() {
       meta.className = 'saved-account-meta';
       const title = document.createElement('strong');
       const label = acc.user?.displayName || acc.user?.username || acc.deviceId;
-      title.textContent = acc.active ? `${label} · ${text('当前', 'Active')}` : label;
+      title.textContent = label;
       const sub = document.createElement('span');
       sub.textContent = acc.server || (acc.tailcat ? 'Tailcat' : '');
       meta.append(title, sub);
       const actions = document.createElement('div');
       actions.className = 'saved-account-actions';
-      const switchBtn = document.createElement('button');
-      switchBtn.type = 'button';
-      switchBtn.textContent = text('切换', 'Switch');
-      switchBtn.disabled = acc.active;
-      switchBtn.onclick = async () => {
-        setStatus(text('正在切换账号…', 'Switching account…'), 'info');
-        const switched = await window.connection.switchAccount(acc.id);
-        if (!switched?.ok) { setStatus(switched?.error || text('切换失败', 'Switch failed'), 'error'); }
-        else { setStatus(text('已切换', 'Switched'), 'ok'); void loadSavedAccounts(); }
-      };
+      if (acc.active) {
+        const badge = document.createElement('span');
+        badge.className = 'account-badge';
+        badge.textContent = text('当前', 'Active');
+        actions.append(badge);
+      } else {
+        const switchBtn = document.createElement('button');
+        switchBtn.type = 'button';
+        switchBtn.textContent = text('切换', 'Switch');
+        switchBtn.onclick = async () => {
+          setStatus(text('正在切换账号…', 'Switching account…'), 'info');
+          const switched = await window.connection.switchAccount(acc.id);
+          if (!switched?.ok) { setStatus(switched?.error || text('切换失败', 'Switch failed'), 'error'); }
+          else { setStatus(text('已切换', 'Switched'), 'ok'); void loadSavedAccounts(); }
+        };
+        actions.append(switchBtn);
+      }
       const removeBtn = document.createElement('button');
       removeBtn.type = 'button';
+      removeBtn.className = 'ghost account-remove';
       removeBtn.textContent = text('移除', 'Remove');
       removeBtn.onclick = async () => {
         await window.connection.removeAccount(acc.id);
         void loadSavedAccounts();
       };
-      actions.append(switchBtn, removeBtn);
+      actions.append(removeBtn);
       row.append(meta, actions);
       return row;
     });

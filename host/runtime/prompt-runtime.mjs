@@ -18,9 +18,19 @@ function taskProgressDirective() {
   return [
     'Task progress & proactive collaboration:',
     'When handling multi-step, long-running, or background-delegated work, create a brief 3-6 step plan upfront with CreateTrackedTasks and update step status/notes via UpdateTrackedTasks as you progress, block (for_review), or finish (done).',
+    'Promptly mark finished, superseded, or abandoned tracked tasks as done or canceled with UpdateTrackedTasks so only active current tasks remain open. When the user asks to stop, cancel, pause, or take over work — or whenever you terminate running processes — immediately call UpdateTrackedTasks to mark all stopped/abandoned tasks as canceled or done before replying.',
     'When blocked on a decision, ambiguity, or approval, ask clearly via RequestUserForm or concise options instead of guessing or stalling silently.',
   ].join(' ');
 }
+
+// The original voice runtime asks for plain text in each hidden voice-call turn,
+// while the base prompt makes SendToUser the only channel. State the exception at
+// the same level so a model that ranks system instructions first can speak.
+export const VOICE_CALL_DIRECTIVE = [
+  "Voice calls are enabled. A hidden turn that introduces itself as the user's active voice call request is the one exception to SendToUser being your only voice: while the caller is on the line, your plain assistant text on that turn is read aloud to them, and a SendToUser message is not.",
+  'On such a turn, give the spoken answer as plain text and do not also put it in SendToUser. Use SendToUser there only for something that must appear on screen, such as a link or file they asked for.',
+  'Every other turn follows the normal SendToUser rule.',
+].join(' ');
 
 /** Only base instructions are catalogued. Profile, memory, skills and user content stay in the original assembler. */
 export async function installLocalPromptPolicy(directory, library, {
@@ -32,8 +42,9 @@ export async function installLocalPromptPolicy(directory, library, {
   modelIdentity = null,
 } = {}) {
   const settingsPath = join(directory, 'prompt-settings.json'), catalogPath = join(directory, 'prompt-catalog.json');
+  const voicePath = join(directory, 'voice.json');
   let settings = { version: 1, entries: {} }, catalog = await readJson(catalogPath, { version: 1, entries: [] }), tail = Promise.resolve(), reading = false;
-  let stopped = false;
+  let stopped = false, voiceCalls = false;
   const flush = () => {
     const snapshot = JSON.stringify(catalog);
     tail = tail.catch(() => {}).then(() => writePrivate(catalogPath, snapshot));
@@ -55,6 +66,8 @@ export async function installLocalPromptPolicy(directory, library, {
   async function refresh() {
     if (stopped || reading) return; reading = true;
     try {
+      // The admin service owns voice.json; only its enabled switch matters here.
+      try { voiceCalls = (await readJson(voicePath, null))?.enabled === true; } catch { voiceCalls = false; }
       const value = await readJson(settingsPath, { version: 1, entries: {} });
       if (value.version !== 1 || !value.entries || typeof value.entries !== 'object') throw new Error('Invalid prompt settings');
       settings = value;
@@ -70,7 +83,7 @@ export async function installLocalPromptPolicy(directory, library, {
   await tail;
   const policy = {
     snapshot() {
-      const frozen = structuredClone(settings.entries);
+      const frozen = structuredClone(settings.entries), voice = voiceCalls;
       let id, assembly, tools;
       function publish() {
         if (!id || !assembly) return;
@@ -91,12 +104,15 @@ export async function installLocalPromptPolicy(directory, library, {
         if (typeof modelIdentity === 'string' && modelIdentity && (role === 'parent' || role === 'automation')) directives.push(modelIdentity);
         if (role === 'parent' && memoryMounts) directives.push(memoryAccessDirective(memoryRoot));
         if (role === 'parent' && taskProgressGuide) directives.push(taskProgressDirective());
-        if (!directives.length) return rendered;
-        try {
-          return validatePrompt([rendered.trimEnd(), ...directives].join('\n\n'));
-        } catch {
-          return rendered;
+        if (role === 'parent' && voice) directives.push(VOICE_CALL_DIRECTIVE);
+        for (const directive of directives) {
+          try {
+            rendered = validatePrompt(`${rendered.trimEnd()}\n\n${directive}`);
+          } catch {
+            // Too long for the prompt limit; keep what fits.
+          }
         }
+        return rendered;
       };
       render.recordAssembly = value => { assembly = value; publish(); };
       render.recordTools = values => {

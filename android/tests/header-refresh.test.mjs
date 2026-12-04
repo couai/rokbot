@@ -34,6 +34,8 @@ const PAGES = [
   { file: 'ComputersActivity.java', field: 'mRefreshButton', desc: 'refresh_computers_button' },
   { file: 'ComputerViewerActivity.java', field: 'mRefreshButton', desc: 'refresh_computer_button' },
   { file: 'ModelsActivity.java', field: 'mRefreshButton', desc: 'refresh_models_button' },
+  { file: 'ProactiveSettingsActivity.java', field: 'mRefreshBtn', desc: 'refresh_proactive' },
+  { file: 'TaskProgressActivity.java', field: 'mRefreshBtn', desc: 'refresh_tasks' },
 ];
 
 test('every header refresh button is wired to a load that drives the busy state both ways', () => {

@@ -63,6 +63,7 @@ let supervisor;
 const service = await createSelfHostServer({
   computers: () => supervisor?.getComputers() ?? { available: false, computers: [] },
   onModelSaved: () => supervisor?.wake(),
+  onModelForceReload: () => supervisor?.wake(),
 });
 const address = await service.start();
 console.log(

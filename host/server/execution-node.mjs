@@ -230,10 +230,13 @@ export class ExecutionNode {
   vnc(slot, path, { boxId = null, botId = null } = {}) {
     if (botId || boxId) {
       let conn = null;
+      let isSyntheticBuiltin = false;
       if (botId) {
         const resolved = this.boxRegistry.resolveConnectionForBot(botId);
-        if (resolved.mode === 'none') throw createNoBoxError(botId, 'desktop VNC');
-        if (resolved.mode === 'unavailable') {
+        if (resolved.mode === 'none') {
+          if (resolved.binding === 'none') throw createNoBoxError(botId, 'desktop VNC');
+          conn = null;
+        } else if (resolved.mode === 'unavailable') {
           throw createBoxUnavailableError({
             botId,
             boxId: resolved.box?.id ?? resolved.binding,
@@ -241,8 +244,11 @@ export class ExecutionNode {
             boxStatus: resolved.box?.status ?? 'unavailable',
             reason: resolved.reason,
           });
+        } else {
+          if (resolved.connection?.hasDesktop === false) throw createNoBoxError(botId, 'desktop VNC');
+          conn = resolved.connection;
+          isSyntheticBuiltin = resolved.entry?.synthetic === true;
         }
-        conn = resolved.connection;
       } else if (boxId) {
         const entry = this.boxRegistry.getInternalBox(boxId);
         if (!entry || entry.enabled === false) return null;
@@ -254,24 +260,29 @@ export class ExecutionNode {
           edgeCookie: entry.endpoint?.edgeCookie ?? '',
         };
       }
-      if (!conn) return null;
-      if (conn.executionUrl) {
-        const target = new URL(conn.executionUrl);
-        return {
-          target,
-          path: `${target.pathname.replace(/\/$/, '')}/vnc/${slot}${path}`,
-          token: conn.token,
-          ...(conn.edgeCookie ? { extraHeaders: { cookie: conn.edgeCookie } } : {}),
-          revision: this.boxRegistry.revision(),
-        };
+      if (conn) {
+        if (conn.executionUrl) {
+          const target = new URL(conn.executionUrl);
+          return {
+            target,
+            path: `${target.pathname.replace(/\/$/, '')}/vnc/${slot}${path}`,
+            token: conn.token,
+            ...(conn.edgeCookie ? { extraHeaders: { cookie: conn.edgeCookie } } : {}),
+            revision: this.boxRegistry.revision(),
+            isRemoteBox: true,
+          };
+        }
+        if (!isSyntheticBuiltin) {
+          const target = new URL(`http://${conn.host}:${conn.vncPort ?? 6081}`);
+          return {
+            target,
+            path,
+            token: conn.token,
+            revision: this.boxRegistry.revision(),
+            isBotLocalBox: true,
+          };
+        }
       }
-      const target = new URL(`http://${conn.host}:${conn.vncPort ?? 6081}`);
-      return {
-        target,
-        path,
-        token: conn.token,
-        revision: this.boxRegistry.revision(),
-      };
     }
     const active = this.active(); if (!active?.config?.enabled) return null;
     const target = new URL(active.config.url);

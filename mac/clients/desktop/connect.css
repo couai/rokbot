@@ -1,30 +1,23 @@
 :root {
   color-scheme: light dark;
-  --bg: #111113;
-  --surface: #18191d;
-  --surface-hover: #212228;
-  --input-bg: #121316;
-  --input-border: rgba(255, 255, 255, 0.14);
-  --input-focus: rgba(255, 255, 255, 0.36);
-  --focus-ring: rgba(255, 255, 255, 0.1);
-  --card-border: rgba(255, 255, 255, 0.08);
-  --text: #f3f4f6;
-  --text-muted: #9ca3af;
-  --btn-bg: #f3f4f6;
-  --btn-text: #111113;
-  --btn-secondary-bg: #26272d;
-  --btn-secondary-text: #d1d5db;
-  --switch-track: rgba(255, 255, 255, 0.2);
-  --switch-active: #f3f4f6;
-  --switch-thumb: #111113;
-  --error-bg: rgba(239, 68, 68, 0.14);
-  --error-text: #fca5a5;
-  --info-bg: rgba(255, 255, 255, 0.06);
-  --info-text: #d1d5db;
-  --ok-bg: rgba(34, 197, 94, 0.14);
-  --ok-text: #86efac;
-  --accent-link: #d1d5db;
-  font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei UI", sans-serif;
+  --bg: #161616;
+  --surface: #1f1f1f;
+  --surface-2: rgba(245, 245, 245, 0.06);
+  --text: #f5f5f5;
+  --muted: rgba(245, 245, 245, 0.66);
+  --line: rgba(245, 245, 245, 0.10);
+  --line-2: rgba(245, 245, 245, 0.22);
+  --accent: #f5f5f5;
+  --accent-text: #121212;
+  --switch-on: #116dd2;
+  --focus-ring: rgba(24, 132, 252, 0.24);
+  --focus-border: #1884fc;
+  --danger: #ff6463;
+  --ok: #00ba69;
+  --error-bg: rgba(251, 43, 62, 0.10);
+  --error-text: #ff6463;
+  --ok-bg: rgba(20, 195, 112, 0.12);
+  font: 14px/1.45 -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
   background: var(--bg);
   color: var(--text);
 }
@@ -32,29 +25,22 @@
 @media (prefers-color-scheme: light) {
   :root {
     --bg: #ffffff;
-    --surface: #f7f8fa;
-    --surface-hover: #eff1f5;
-    --input-bg: #ffffff;
-    --input-border: rgba(17, 24, 39, 0.14);
-    --input-focus: rgba(17, 24, 39, 0.42);
-    --focus-ring: rgba(17, 24, 39, 0.08);
-    --card-border: rgba(17, 24, 39, 0.08);
-    --text: #111827;
-    --text-muted: #6b7280;
-    --btn-bg: #111827;
-    --btn-text: #ffffff;
-    --btn-secondary-bg: #eceef2;
-    --btn-secondary-text: #374151;
-    --switch-track: rgba(17, 24, 39, 0.2);
-    --switch-active: #111827;
-    --switch-thumb: #ffffff;
-    --error-bg: rgba(220, 38, 38, 0.08);
-    --error-text: #b91c1c;
-    --info-bg: rgba(17, 24, 39, 0.05);
-    --info-text: #4b5563;
-    --ok-bg: rgba(22, 163, 74, 0.1);
-    --ok-text: #15803d;
-    --accent-link: #4b5563;
+    --surface: #f5f5f5;
+    --surface-2: rgba(28, 28, 28, 0.05);
+    --text: #1c1c1c;
+    --muted: rgba(28, 28, 28, 0.68);
+    --line: rgba(28, 28, 28, 0.12);
+    --line-2: rgba(28, 28, 28, 0.24);
+    --accent: #1c1c1c;
+    --accent-text: #fcfcfc;
+    --switch-on: #1680f3;
+    --focus-ring: rgba(30, 134, 252, 0.16);
+    --focus-border: #1e86fc;
+    --danger: #cd2834;
+    --ok: #00854a;
+    --error-bg: rgba(251, 43, 62, 0.09);
+    --error-text: #cd2834;
+    --ok-bg: rgba(20, 193, 111, 0.10);
   }
 }
 
@@ -88,7 +74,7 @@ main.scroll-area {
   overflow-x: hidden;
   overscroll-behavior: contain;
   scrollbar-width: thin;
-  scrollbar-color: var(--input-border) transparent;
+  scrollbar-color: var(--line-2) transparent;
 }
 
 main.scroll-area::-webkit-scrollbar {
@@ -100,7 +86,7 @@ main.scroll-area::-webkit-scrollbar-track {
 }
 
 main.scroll-area::-webkit-scrollbar-thumb {
-  background: var(--input-border);
+  background: var(--line-2);
   border-radius: 999px;
 }
 
@@ -146,7 +132,7 @@ h1 {
   margin: 0;
   font-size: 12px;
   line-height: 1.45;
-  color: var(--text-muted);
+  color: var(--muted);
 }
 
 form#form {
@@ -158,7 +144,7 @@ form#form {
   padding: 14px;
   border-radius: 14px;
   background: var(--surface);
-  border: 1px solid var(--card-border);
+  border: 1px solid var(--line);
   display: grid;
   gap: 12px;
 }
@@ -189,9 +175,9 @@ input {
   width: 100%;
   padding: 9px 12px;
   min-height: 38px;
-  border: 1px solid var(--input-border);
-  border-radius: 9px;
-  background: var(--input-bg);
+  border: 1px solid var(--line-2);
+  border-radius: 8px;
+  background: var(--bg);
   color: var(--text);
   font: inherit;
   font-size: 13.5px;
@@ -200,7 +186,7 @@ input {
 }
 
 input:focus {
-  border-color: var(--input-focus);
+  border-color: var(--focus-border);
   box-shadow: 0 0 0 3px var(--focus-ring);
 }
 
@@ -218,7 +204,7 @@ input:focus {
   padding-top: 2px;
   font-size: 12.5px;
   font-weight: 500;
-  color: var(--text-muted);
+  color: var(--muted);
   cursor: pointer;
 }
 
@@ -226,17 +212,17 @@ input:focus {
   appearance: none;
   -webkit-appearance: none;
   position: relative;
-  width: 38px;
-  height: 22px;
-  min-height: 22px;
+  width: 32px;
+  height: 20px;
+  min-height: 20px;
   padding: 0;
   margin: 0;
   flex-shrink: 0;
   border: 0;
   border-radius: 999px;
-  background: var(--switch-track);
+  background: var(--line-2);
   cursor: pointer;
-  transition: background 0.18s;
+  transition: background 0.16s cubic-bezier(0.2, 0, 0, 1);
 }
 
 .network-toggle input[type="checkbox"]::after {
@@ -244,20 +230,20 @@ input:focus {
   position: absolute;
   top: 2px;
   left: 2px;
-  width: 18px;
-  height: 18px;
+  width: 16px;
+  height: 16px;
   border-radius: 50%;
-  background: var(--switch-thumb);
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
-  transition: transform 0.18s;
+  background: #ffffff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.28);
+  transition: transform 0.16s cubic-bezier(0.2, 0, 0, 1);
 }
 
 .network-toggle input[type="checkbox"]:checked {
-  background: var(--switch-active);
+  background: var(--switch-on);
 }
 
 .network-toggle input[type="checkbox"]:checked::after {
-  transform: translateX(16px);
+  transform: translateX(12px);
 }
 
 .network-toggle input[type="checkbox"]:focus-visible {
@@ -280,13 +266,13 @@ input:focus {
 }
 
 #status[data-tone="info"] {
-  background: var(--info-bg);
-  color: var(--info-text);
+  background: var(--surface-2);
+  color: var(--muted);
 }
 
 #status[data-tone="ok"] {
   background: var(--ok-bg);
-  color: var(--ok-text);
+  color: var(--ok);
 }
 
 .actions-bar {
@@ -311,9 +297,9 @@ button {
   padding: 9px 20px;
   min-height: 36px;
   cursor: pointer;
-  font: 550 13.5px/1.2 -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei UI", sans-serif;
-  background: var(--btn-bg);
-  color: var(--btn-text);
+  font: 550 13.5px/1.2 -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
+  background: var(--accent);
+  color: var(--accent-text);
   transition: opacity 0.15s, background 0.15s, transform 0.1s;
 }
 
@@ -327,12 +313,17 @@ button:active:not(:disabled) {
 
 button:disabled {
   opacity: 0.45;
+  cursor: default;
+}
+
+body[aria-busy="true"] button:disabled {
   cursor: wait;
 }
 
 #disconnect {
-  background: var(--btn-secondary-bg);
-  color: var(--btn-secondary-text);
+  background: var(--surface-2);
+  color: var(--text);
+  border: 1px solid var(--line);
 }
 
 .link-toggle {
@@ -340,27 +331,22 @@ button:disabled {
   min-height: 32px;
   border-radius: 8px;
   background: transparent;
-  color: var(--accent-link);
+  color: var(--muted);
   font-size: 12.5px;
   font-weight: 500;
   text-decoration: none;
 }
 
 .link-toggle:hover:not(:disabled) {
-  background: var(--surface);
+  background: var(--surface-2);
   color: var(--text);
   opacity: 1;
-}
-
-.link-toggle:disabled {
-  opacity: 0.45;
-  cursor: wait;
 }
 
 .saved-accounts {
   margin-top: 2px;
   padding-top: 14px;
-  border-top: 1px solid var(--card-border);
+  border-top: 1px solid var(--line);
   display: grid;
   gap: 8px;
 }
@@ -372,7 +358,7 @@ button:disabled {
 .saved-accounts h2 {
   font-size: 12px;
   font-weight: 600;
-  color: var(--text-muted);
+  color: var(--muted);
   margin: 0;
 }
 
@@ -389,7 +375,7 @@ button:disabled {
   padding: 10px 12px;
   border-radius: 12px;
   background: var(--surface);
-  border: 1px solid var(--card-border);
+  border: 1px solid var(--line);
 }
 
 .saved-account-meta {
@@ -408,7 +394,7 @@ button:disabled {
 
 .saved-account-meta span {
   font-size: 11.5px;
-  color: var(--text-muted);
+  color: var(--muted);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -416,6 +402,7 @@ button:disabled {
 
 .saved-account-actions {
   display: flex;
+  align-items: center;
   gap: 6px;
   flex-shrink: 0;
 }
@@ -427,7 +414,44 @@ button:disabled {
   border-radius: 999px;
 }
 
-.saved-account-actions button:last-child {
-  background: var(--btn-secondary-bg);
-  color: var(--btn-secondary-text);
+.saved-account-actions button.ghost {
+  background: transparent;
+  color: var(--muted);
+  border: 1px solid var(--line);
+}
+
+.saved-account-actions button.ghost:hover:not(:disabled) {
+  background: var(--surface-2);
+  color: var(--text);
+  opacity: 1;
+}
+
+.saved-account-actions .account-remove:hover:not(:disabled) {
+  background: var(--error-bg);
+  color: var(--danger);
+  border-color: transparent;
+  opacity: 1;
+}
+
+.account-badge {
+  display: inline-flex;
+  align-items: center;
+  min-height: 24px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  input,
+  button,
+  .network-toggle input[type="checkbox"],
+  .network-toggle input[type="checkbox"]::after {
+    transition: none;
+  }
 }

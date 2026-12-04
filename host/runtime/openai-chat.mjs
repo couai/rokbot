@@ -119,7 +119,7 @@ const OPTIONAL = ['stream_options', 'reasoning_effort', 'thinking', 'max_tokens'
 /** One streamed Chat Completions turn; yields Harness stream parts, returns the assembled message. */
 export async function* chatTurn(context) {
   const { fetchImpl, endpoint, apiKey, headers, model, messages, tools, effort, maxTokens, requestOptions, signal, waitForIO, state, providerId,
-    notifyRequest, onModel, onId, onUsage } = context;
+    notifyRequest, onModel, onId, onUsage, onToken } = context;
   const functions = convertChatTools(tools);
   const { http } = await postWithFallback({ fetchImpl, url: endpoint, apiKey, signal, waitForIO, state, optional: OPTIONAL,
     fallbacks: [{ name: 'retry without replayed reasoning', applies: (error, body) => error.status === 400 &&
@@ -158,13 +158,14 @@ export async function* chatTurn(context) {
     const delta = choice.delta ?? {};
     // DeepSeek and Qwen use reasoning_content; OpenRouter and vLLM use reasoning.
     const thought = typeof delta.reasoning_content === 'string' ? delta.reasoning_content : typeof delta.reasoning === 'string' ? delta.reasoning : '';
-    if (thought) { reasoning += thought; yield { type: 'reasoning', textDelta: thought, ...options() }; }
+    if (thought) { onToken?.(); reasoning += thought; yield { type: 'reasoning', textDelta: thought, ...options() }; }
     for (const value of [delta.content, delta.refusal]) {
-      if (typeof value === 'string' && value) { text += value; yield { type: 'text-delta', textDelta: value }; }
+      if (typeof value === 'string' && value) { onToken?.(); text += value; yield { type: 'text-delta', textDelta: value }; }
     }
     for (const part of delta.tool_calls ?? []) {
       const index = part.index ?? 0;
       const call = toolCalls.get(index) ?? { id: '', name: '', arguments: '' };
+      if (part.id || part.function?.name || part.function?.arguments) onToken?.();
       if (part.id) call.id += part.id;
       if (part.function?.name) call.name += part.function.name;
       if (part.function?.arguments) call.arguments += part.function.arguments;

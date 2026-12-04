@@ -430,22 +430,91 @@ func (w *wizardState) applyProgress() {
 		setControlText(pctLbl, pctText)
 	}
 	if bar, _, _ := getDlgItem.Call(w.hwnd, idProgressBar); bar != 0 {
-		redrawWindow.Call(bar, 0, 0, 0, rdwInvalidate|rdwUpdNow)
+		redrawWindow.Call(bar, 0, 0, rdwInvalidate|rdwUpdNow)
+	}
+}
+
+func locationHeadingAndSub(version string, upgrade bool) (string, string) {
+	if upgrade {
+		return text("升级 RokBot", "Update RokBot"),
+			text("检测到已有安装，将覆盖升级并保留配对与设置", "Existing installation found — upgrades in place and keeps your pairing")
+	}
+	return text("欢迎安装 RokBot", "Welcome to RokBot"),
+		fmt.Sprintf(text("版本 %s · 连接你自己的 Host", "Version %s · connects to your own Host"), version)
+}
+
+func initialStatusText(upgrade, running bool) string {
+	if running {
+		return text("检测到 RokBot 正在运行，开始升级时将自动关闭应用（配对和设置均保留）。", "RokBot is currently running and will be closed automatically to upgrade (pairing and settings are kept).")
+	}
+	if upgrade {
+		return text("点击“升级”开始，升级过程可随时取消。", "Click Update to start. You can cancel while it runs.")
+	}
+	return text("点击“安装”开始，安装过程可随时取消。", "Click Install to start. You can cancel while it runs.")
+}
+
+func (w *wizardState) refreshLocationState(dir string) {
+	chosen := normalizeWizardDir(dir)
+	upgrade := false
+	if old, _, err := inspectDirectory(chosen, true); err == nil && old != nil {
+		upgrade = true
+	}
+	running := inUse(chosen)
+	heading, sub := locationHeadingAndSub(w.version, upgrade)
+	status := initialStatusText(upgrade, running)
+
+	w.mu.Lock()
+	w.existingUpg = upgrade
+	w.baseHeading = heading
+	w.baseSub = sub
+	w.statusText = status
+	phase := w.phase
+	w.mu.Unlock()
+
+	if w.hwnd != 0 && phase == phaseOptions {
+		if headLbl, _, _ := getDlgItem.Call(w.hwnd, idHeadingLbl); headLbl != 0 {
+			setControlText(headLbl, heading)
+		}
+		if subLbl, _, _ := getDlgItem.Call(w.hwnd, idSubLbl); subLbl != 0 {
+			setControlText(subLbl, sub)
+		}
+		if lbl, _, _ := getDlgItem.Call(w.hwnd, idStatusLbl); lbl != 0 {
+			setControlText(lbl, status)
+		}
+		if ok, _, _ := getDlgItem.Call(w.hwnd, idOk); ok != 0 {
+			if upgrade {
+				setControlText(ok, text("升级", "Update"))
+			} else {
+				setControlText(ok, text("安装", "Install"))
+			}
+			redrawWindow.Call(ok, 0, 0, rdwInvalidate|rdwUpdNow)
+		}
 	}
 }
 
 func (w *wizardState) applyPhase() {
 	w.mu.Lock()
 	phase := w.phase
+	upgrade := w.existingUpg
+	baseHeading := w.baseHeading
+	baseSub := w.baseSub
 	w.mu.Unlock()
 	ok, _, _ := getDlgItem.Call(w.hwnd, idOk)
 	if ok != 0 {
 		switch phase {
 		case phaseOptions:
-			setControlText(ok, text("安装", "Install"))
+			if upgrade {
+				setControlText(ok, text("升级", "Update"))
+			} else {
+				setControlText(ok, text("安装", "Install"))
+			}
 			enableWindow.Call(ok, 1)
 		case phaseInstalling:
-			setControlText(ok, text("安装中…", "Installing…"))
+			if upgrade {
+				setControlText(ok, text("升级中…", "Updating…"))
+			} else {
+				setControlText(ok, text("安装中…", "Installing…"))
+			}
 			enableWindow.Call(ok, 0)
 		case phaseDone:
 			setControlText(ok, text("完成", "Finish"))
@@ -463,14 +532,14 @@ func (w *wizardState) applyPhase() {
 		if phase == phaseDone {
 			setControlText(headLbl, text("安装完成", "Ready to go"))
 		} else {
-			setControlText(headLbl, w.baseHeading)
+			setControlText(headLbl, baseHeading)
 		}
 	}
 	if subLbl, _, _ := getDlgItem.Call(w.hwnd, idSubLbl); subLbl != 0 {
 		if phase == phaseDone {
 			setControlText(subLbl, text("RokBot 已准备就绪，随时可以开始使用", "RokBot is installed and ready on this PC"))
 		} else {
-			setControlText(subLbl, w.baseSub)
+			setControlText(subLbl, baseSub)
 		}
 	}
 
@@ -505,11 +574,11 @@ func (w *wizardState) applyPhase() {
 	}
 	if label, _, _ := getDlgItem.Call(w.hwnd, idPhaseLbl); label != 0 {
 		setControlText(label, phaseCaption(phase))
-		redrawWindow.Call(label, 0, 0, 0, 0x0001|0x0100|0x0400)
+		redrawWindow.Call(label, 0, 0, rdwInvalidate|rdwUpdNow|rdwAll)
 	}
 	w.applyProgress()
 	// Repaint the wizard surfaces (stepper, input box / finish card).
-	redrawWindow.Call(w.hwnd, 0, 0, 0, 0x0001|0x0100|0x0400)
+	redrawWindow.Call(w.hwnd, 0, 0, rdwInvalidate|rdwErase|rdwUpdNow|rdwAll)
 }
 
 func phaseCaption(phase int) string {
@@ -530,6 +599,16 @@ func (w *wizardState) startInstall() {
 		tell(text("安装路径无效：\n", "Invalid installation directory:\n")+err.Error(), mbIconError)
 		return
 	}
+	w.refreshLocationState(chosenDir)
+	running := inUse(chosenDir)
+	if running {
+		if !ask(text(
+			"检测到 RokBot 正在运行。\n\n继续将自动关闭当前运行的 RokBot 应用以完成升级（配对和设置均会保留）。是否继续？",
+			"RokBot is currently running.\n\nContinuing will automatically close the running RokBot app to finish the upgrade (your pairing and settings are kept). Continue?",
+		), mbIconInfo) {
+			return
+		}
+	}
 	w.mu.Lock()
 	desktop := w.desktopChecked
 	w.installing = true
@@ -542,7 +621,11 @@ func (w *wizardState) startInstall() {
 
 	w.setPhase(phaseInstalling)
 	w.setControlsEnabled(false)
-	w.postProgress(0, text("正在准备安装…", "Preparing installation…"))
+	if running {
+		w.postProgress(0, text("正在关闭运行中的 RokBot…", "Closing running RokBot…"))
+	} else {
+		w.postProgress(0, text("正在准备安装…", "Preparing installation…"))
+	}
 
 	go func() {
 		finalDir, sideBySide, cancelled, err := runWizardInstall(w.self, chosenDir, w.version, w.shell, desktop, w.postProgress)
@@ -661,12 +744,7 @@ func runInstallWizard(self, initialDir, version string, shell shellIntegration, 
 	if old, _, inspectErr := inspectDirectory(initialDir, true); inspectErr == nil && old != nil {
 		existingUpgrade = true
 	}
-	baseHeading := text("欢迎安装 RokBot", "Welcome to RokBot")
-	baseSub := fmt.Sprintf(text("版本 %s · 连接你自己的 Host", "Version %s · connects to your own Host"), version)
-	if existingUpgrade {
-		baseHeading = text("升级 RokBot", "Update RokBot")
-		baseSub = text("检测到已有安装，将覆盖升级并保留配对与设置", "Existing installation found — upgrades in place and keeps your pairing")
-	}
+	baseHeading, baseSub := locationHeadingAndSub(version, existingUpgrade)
 
 	w := &wizardState{
 		self:           self,
@@ -714,7 +792,7 @@ func runInstallWizard(self, initialDir, version string, shell shellIntegration, 
 			}
 			trackMouseEventProc.Call(uintptr(unsafe.Pointer(&tme)))
 			if changed {
-				redrawWindow.Call(hwnd, 0, 0, 0, rdwInvalidate|rdwUpdNow)
+				redrawWindow.Call(hwnd, 0, 0, rdwInvalidate|rdwUpdNow)
 			}
 		case wmMouseLeave:
 			idRet, _, _ := getDlgCtrlID.Call(hwnd)
@@ -726,7 +804,7 @@ func runInstallWizard(self, initialDir, version string, shell shellIntegration, 
 			}
 			w.mu.Unlock()
 			if changed {
-				redrawWindow.Call(hwnd, 0, 0, 0, rdwInvalidate|rdwUpdNow)
+				redrawWindow.Call(hwnd, 0, 0, rdwInvalidate|rdwUpdNow)
 			}
 		}
 		if orig != 0 {
@@ -838,6 +916,7 @@ func runInstallWizard(self, initialDir, version string, shell shellIntegration, 
 					edit, _, _ := getDlgItem.Call(hwnd, idPathEdit)
 					if picked := browseForInstallFolder(hwnd, getControlText(edit)); picked != "" {
 						setControlText(edit, picked)
+						w.refreshLocationState(picked)
 					}
 					return 0
 				case idDesktopChk:
@@ -845,7 +924,7 @@ func runInstallWizard(self, initialDir, version string, shell shellIntegration, 
 					w.desktopChecked = !w.desktopChecked
 					w.mu.Unlock()
 					if chk, _, _ := getDlgItem.Call(hwnd, idDesktopChk); chk != 0 {
-						redrawWindow.Call(chk, 0, 0, 0, rdwInvalidate|rdwUpdNow)
+						redrawWindow.Call(chk, 0, 0, rdwInvalidate|rdwUpdNow)
 					}
 					return 0
 				case idLaunchChk:
@@ -853,7 +932,7 @@ func runInstallWizard(self, initialDir, version string, shell shellIntegration, 
 					w.launchChecked = !w.launchChecked
 					w.mu.Unlock()
 					if chk, _, _ := getDlgItem.Call(hwnd, idLaunchChk); chk != 0 {
-						redrawWindow.Call(chk, 0, 0, 0, rdwInvalidate|rdwUpdNow)
+						redrawWindow.Call(chk, 0, 0, rdwInvalidate|rdwUpdNow)
 					}
 					return 0
 				case idOk:
@@ -983,7 +1062,7 @@ func runInstallWizard(self, initialDir, version string, shell shellIntegration, 
 	attachHover(launchChk)
 
 	// Status line, percentage and owner-drawn progress bar.
-	w.statusText = text("点击“安装”开始，安装过程可随时取消。", "Click Install to start. You can cancel while it runs.")
+	w.statusText = initialStatusText(existingUpgrade, inUse(initialDir))
 	createControl(0, "STATIC", w.statusText,
 		wsChild|wsVisible|ssLeft|ssNoPrefix|ssEndEllipsis, contentX, scale(262), contentW-scale(48), scale(20), hwnd, idStatusLbl, hInstance, fontSmall)
 	createControl(0, "STATIC", "",

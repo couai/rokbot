@@ -106,7 +106,9 @@
 
   function isUpdatesOrAboutPane(panel, nav) {
     if (!panel) return false;
-    if (panel.classList?.contains('rokbot-sug-page-open') || panel.classList?.contains('rokbot-about-page-open')) {
+    if (panel.classList?.contains('rokbot-sug-page-open')
+      || panel.classList?.contains('rokbot-about-page-open')
+      || panel.classList?.contains('rokbot-proactive-page-open')) {
       return false;
     }
     if (nav) {
@@ -122,7 +124,7 @@
     return /^(更新|应用更新|检查更新|关于|關於|updates?|app updates?|check for updates|about)$/i.test(title);
   }
 
-  function buildAboutContent({ document: doc = globalThis.document, locale = '', version = '' } = {}) {
+  function buildAboutContent({ document: doc = globalThis.document, locale = '', version = '', look = {} } = {}) {
     const zh = isZhLocale(locale);
     const tr = (zhText, enText) => (zh ? zhText : enText);
 
@@ -133,17 +135,41 @@
     root.setAttribute('data-rokbot-about-locale', zh ? 'zh' : 'en');
     root.setAttribute('data-setting-anchor', 'rokbot-about');
 
+    const makeSection = (headingText, ...cardChildren) => {
+      const sec = doc.createElement('section');
+      sec.className = `${look?.section || ''} rokbot-sug-settings__section`.trim();
+      let heading;
+      if (look?.title && typeof look.title.cloneNode === 'function') {
+        heading = look.title.cloneNode(true);
+        heading.querySelectorAll?.('button, input, select, a, svg').forEach(el => el.remove?.());
+        const leaves = [...(heading.querySelectorAll?.('*') || [])].filter(
+          el => (el.children?.length || 0) === 0 && composedText(el),
+        );
+        if (leaves.length) {
+          leaves[0].textContent = headingText;
+          leaves.slice(1).forEach(el => el.remove?.());
+        } else {
+          heading.textContent = headingText;
+        }
+        heading.classList?.add('rokbot-sug-settings__title-row');
+      } else {
+        heading = doc.createElement('h3');
+        heading.className = typeof look?.title === 'string' && look.title.trim()
+          ? `${look.title.trim()} rokbot-sug-settings__heading`
+          : 'rokbot-sug-settings__heading';
+        heading.textContent = headingText;
+      }
+      const card = doc.createElement('div');
+      card.className = 'rokbot-sug-settings__card';
+      if (look?.card) {
+        card.classList.add('rokbot-sug-settings__card--official', ...String(look.card).split(/\s+/).filter(Boolean));
+      }
+      card.append(...cardChildren);
+      sec.append(heading, card);
+      return sec;
+    };
+
     // Section 1: About RokBot & Links
-    const aboutSection = doc.createElement('section');
-    aboutSection.className = 'rokbot-sug-settings__section';
-
-    const aboutHeading = doc.createElement('h3');
-    aboutHeading.className = 'rokbot-sug-settings__heading';
-    aboutHeading.textContent = tr('关于 RokBot', 'About RokBot');
-
-    const aboutCard = doc.createElement('div');
-    aboutCard.className = 'rokbot-sug-settings__card';
-
     const summaryRow = doc.createElement('div');
     summaryRow.className = 'rokbot-sug-settings__row rokbot-about-summary';
     const summaryCopy = doc.createElement('div');
@@ -156,9 +182,8 @@
     summaryDesc.textContent = zh ? SUMMARY.zh : SUMMARY.en;
     summaryCopy.append(summaryTitle, summaryDesc);
     summaryRow.appendChild(summaryCopy);
-    aboutCard.appendChild(summaryRow);
 
-    for (const item of ABOUT_LINKS) {
+    const linkRows = ABOUT_LINKS.map(item => {
       const link = doc.createElement('a');
       link.className = 'rokbot-sug-settings__row rokbot-about-link';
       link.setAttribute('href', item.url);
@@ -187,21 +212,12 @@
       meta.append(valueText, extIcon);
 
       link.append(copy, meta);
-      aboutCard.appendChild(link);
-    }
+      return link;
+    });
 
-    aboutSection.append(aboutHeading, aboutCard);
+    const aboutSection = makeSection(tr('关于 RokBot', 'About RokBot'), summaryRow, ...linkRows);
 
     // Section 2: Disclaimer
-    const disclaimerSection = doc.createElement('section');
-    disclaimerSection.className = 'rokbot-sug-settings__section';
-
-    const disclaimerHeading = doc.createElement('h3');
-    disclaimerHeading.className = 'rokbot-sug-settings__heading';
-    disclaimerHeading.textContent = tr('免责声明', 'Disclaimer');
-
-    const disclaimerCard = doc.createElement('div');
-    disclaimerCard.className = 'rokbot-sug-settings__card';
     const disclaimerBody = doc.createElement('div');
     disclaimerBody.className = 'rokbot-about-disclaimer';
     for (const line of (zh ? DISCLAIMER.zh : DISCLAIMER.en)) {
@@ -210,8 +226,7 @@
       p.textContent = line;
       disclaimerBody.appendChild(p);
     }
-    disclaimerCard.appendChild(disclaimerBody);
-    disclaimerSection.append(disclaimerHeading, disclaimerCard);
+    const disclaimerSection = makeSection(tr('免责声明', 'Disclaimer'), disclaimerBody);
 
     root.append(aboutSection, disclaimerSection);
     return root;
@@ -227,6 +242,7 @@
     let page = null;
     let open = false;
     let swapped = null;
+    let look = {};
     let observer = null;
     let syncing = false;
 
@@ -234,6 +250,34 @@
     const tr = (zhText, enText) => (zh() ? zhText : enText);
     const navItems = nav => [...(nav?.querySelectorAll?.(':scope > .sand-settings-nav__item') || [])]
       .filter(el => el !== navButton && el.getAttribute?.('data-rokbot-about-nav') !== '1');
+    const isInjectedPage = el => Boolean(
+      el === page
+      || el?.classList?.contains('rokbot-about-page')
+      || el?.classList?.contains('rokbot-sug-page')
+      || el?.classList?.contains('rokbot-proactive-page'),
+    );
+    const findOfficialParts = panel => {
+      const children = [...(panel?.children || [])].filter(el => !isInjectedPage(el));
+      const officialHeader = children.find(el =>
+        el.classList?.contains('sand-settings-pane-header')
+        || String(el.tagName || '').toUpperCase() === 'HEADER'
+        || (String(el.tagName || '').toUpperCase() === 'DIV' && [...(el.children || [])].some(c => String(c.tagName || '').toUpperCase() === 'H2')),
+      ) || null;
+      const officialBody = children.find(el => el.classList?.contains('sand-settings-panel__body')) || null;
+      const officialPane = officialBody?.querySelector?.('.sand-settings-pane') || null;
+      return { officialHeader, officialBody, officialPane };
+    };
+    const extractLook = officialPane => {
+      if (!officialPane) return {};
+      const sections = [...(officialPane.querySelectorAll?.('section') || [])];
+      const officialSection = sections.find(sec => !sec.closest?.('[data-rokbot-about-settings="1"]')) || null;
+      return {
+        pane: officialPane.getAttribute?.('class') ?? '',
+        section: officialSection?.getAttribute?.('class') ?? '',
+        title: officialSection?.children?.length >= 2 ? officialSection.children[0] : null,
+        card: officialSection?.children?.length >= 2 ? officialSection.children[1].getAttribute?.('class') : '',
+      };
+    };
 
     function buildNavButton(nav) {
       const items = navItems(nav);
@@ -265,7 +309,7 @@
       const pane = page.querySelector?.('[data-rokbot-about-body="1"]');
       if (!pane) return;
       pane.textContent = '';
-      pane.appendChild(buildAboutContent({ document: doc, locale: zh() ? 'zh-CN' : 'en-US', version }));
+      pane.appendChild(buildAboutContent({ document: doc, locale: zh() ? 'zh-CN' : 'en-US', version, look }));
     }
 
     function mountPage(panel) {
@@ -281,9 +325,8 @@
       page.setAttribute('data-rokbot-about-page', '1');
       page.setAttribute('role', 'region');
 
-      const officialHeader = panel.querySelector?.(':scope > .sand-settings-pane-header, :scope > header, :scope > div:has(> h2)');
-      const officialBody = panel.querySelector?.(':scope > .sand-settings-panel__body');
-      const officialPane = officialBody?.querySelector?.('.sand-settings-pane');
+      const { officialHeader, officialBody, officialPane } = findOfficialParts(panel);
+      look = extractLook(officialPane);
 
       let header;
       if (officialHeader && typeof officialHeader.cloneNode === 'function') {
@@ -308,7 +351,7 @@
       body.classList?.add('rokbot-about-page__body');
 
       const pane = doc.createElement('div');
-      pane.className = `${officialPane?.getAttribute?.('class') || 'sand-settings-pane'} rokbot-sug-settings`;
+      pane.className = `${look.pane || 'sand-settings-pane'} rokbot-sug-settings`;
       pane.setAttribute('data-rokbot-about-body', '1');
       body.appendChild(pane);
 
@@ -408,16 +451,16 @@
           navButton?.remove?.();
           navButton = null;
           if (isUpdatesOrAboutPane(panel, nav)) {
-            const container = panel.querySelector?.('.sand-settings-pane')
-              || panel.querySelector?.('.sand-settings-panel__body')
-              || panel;
+            const { officialBody, officialPane } = findOfficialParts(panel);
+            const container = officialPane || officialBody || panel;
             const currentLocale = zh() ? 'zh' : 'en';
             const existing = container.querySelector?.('[data-rokbot-about-settings="1"]');
             if (existing && existing.getAttribute?.('data-rokbot-about-locale') === currentLocale) {
               return;
             }
             removeInlineAbout();
-            container.appendChild(buildAboutContent({ document: doc, locale: zh() ? 'zh-CN' : 'en-US', version }));
+            const inlineLook = extractLook(officialPane);
+            container.appendChild(buildAboutContent({ document: doc, locale: zh() ? 'zh-CN' : 'en-US', version, look: inlineLook }));
           } else {
             removeInlineAbout();
           }
@@ -449,10 +492,32 @@
     }
 
     const onNavClick = ev => {
-      const item = ev?.target?.closest?.('.sand-settings-nav__item');
-      if (!item || item === navButton || item.closest?.('[data-rokbot-about-nav]')) return;
-      closePage();
-      Promise.resolve().then(sync);
+      const target = ev?.target;
+      if (!target || typeof target.closest !== 'function') return;
+      const item = target.closest('.sand-settings-nav__item');
+      if (item) {
+        if (item === navButton || item.closest?.('[data-rokbot-about-nav]')) return;
+        closePage();
+        Promise.resolve().then(sync);
+        return;
+      }
+      const row = target.closest('.rokbot-settings-nav-list__row');
+      if (row) {
+        if (row.getAttribute?.('data-rokbot-settings-row') === 'about') return;
+        closePage();
+        Promise.resolve().then(sync);
+        return;
+      }
+      const groupBtn = target.closest('.rokbot-settings-nav-list__group');
+      if (groupBtn) {
+        const section = groupBtn.closest('.rokbot-settings-nav-list__section');
+        const ownRow = section?.querySelector?.('[data-rokbot-settings-row="about"]');
+        const firstRow = section?.querySelector?.('.rokbot-settings-nav-list__row');
+        if (!ownRow || (firstRow && firstRow !== ownRow)) {
+          closePage();
+          Promise.resolve().then(sync);
+        }
+      }
     };
     doc.addEventListener?.('click', onNavClick, true);
 
@@ -464,6 +529,11 @@
         || target.closest('[data-rokbot-about-page]')
         || target.closest('[data-rokbot-about-nav]')
         || target.closest('.rokbot-settings-nav-host')
+        || target.closest('[data-rokbot-proactive-page]')
+        || target.closest('[data-rokbot-proactive-nav]')
+        || target.closest('[data-rokbot-settings-pane]')
+        || target.closest('[data-rokbot-suggestions-page]')
+        || target.closest('[data-rokbot-suggestions-nav]')
       );
     };
 

@@ -642,12 +642,37 @@ html[data-theme*="dark"] .rokbot-group-create__backdrop,
 }
 
 .rokbot-group-create__checkbox {
+  position: relative;
   flex: none;
-  width: 15px;
-  height: 15px;
+  width: 18px;
+  height: 18px;
   margin: 0;
-  accent-color: var(--rgc-primary-bg);
+  appearance: none;
+  -webkit-appearance: none;
+  border-radius: 6px;
+  border: 1.5px solid var(--sand-border-secondary-translucent, var(--rgc-border-strong));
+  background: var(--sand-bg-elevated, transparent);
   cursor: inherit;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+.rokbot-group-create__checkbox:checked {
+  border-color: var(--rgc-primary-bg);
+  background: var(--rgc-primary-bg);
+}
+.rokbot-group-create__checkbox:checked::after {
+  content: "";
+  position: absolute;
+  left: 5px;
+  top: 1.5px;
+  width: 4.5px;
+  height: 8.5px;
+  border: solid var(--rgc-primary-fg);
+  border-width: 0 1.8px 1.8px 0;
+  transform: rotate(42deg);
+}
+.rokbot-group-create__checkbox:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 2px;
 }
 
 .rokbot-group-create__avatar {

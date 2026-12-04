@@ -37,6 +37,7 @@ public class ProactiveSettingsActivity extends Activity {
     private static final List<String> MODE_KEYS = Arrays.asList("inherit", "full", "task_only", "off");
     private static final List<String> GLOBAL_MODE_KEYS = Arrays.asList("full", "task_only", "off");
     private static final List<String> STYLE_KEYS = Arrays.asList("auto", "executive", "companion", "coach", "researcher", "concise");
+    private static final List<String> QUIET_MODE_KEYS = Arrays.asList("inherit", "custom", "off");
 
     private String mAgentId = "";
     private String mAgentName = "";
@@ -239,6 +240,44 @@ public class ProactiveSettingsActivity extends Activity {
         styleField.setSelection(Math.max(0, STYLE_KEYS.indexOf(curStyle)));
         cfgCard.addView(styleField);
 
+        cfgCard.addView(UiChrome.makeSectionLabel(this, zh ? "免打扰时段" : "Quiet Hours Override", p));
+        ChoiceField quietField = new ChoiceField(this);
+        quietField.setTitle(zh ? "选择免打扰策略" : "Select Quiet Hours Rule");
+        String globalRange = mBundle.defaults.quietEnabled
+                ? (mBundle.defaults.quietStart + "–" + mBundle.defaults.quietEnd)
+                : "";
+        java.util.List<String> quietLabels = new java.util.ArrayList<>();
+        for (String k : QUIET_MODE_KEYS) quietLabels.add(TaskProgressModel.quietModeLabel(k, globalRange, zh));
+        quietField.setOptions(quietLabels);
+        String curQMode = bot != null ? bot.quietMode : "inherit";
+        quietField.setSelection(Math.max(0, QUIET_MODE_KEYS.indexOf(curQMode)));
+        cfgCard.addView(quietField);
+
+        LinearLayout qTimeRow = new LinearLayout(this);
+        qTimeRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams qTimeRowLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        qTimeRowLp.topMargin = UiChrome.dp(this, 8);
+        EditText bqStart = new EditText(this);
+        UiChrome.styleEditText(bqStart, p, this);
+        bqStart.setText(bot != null ? bot.quietStart : mBundle.defaults.quietStart);
+        bqStart.setHint("22:30");
+        EditText bqEnd = new EditText(this);
+        UiChrome.styleEditText(bqEnd, p, this);
+        bqEnd.setText(bot != null ? bot.quietEnd : mBundle.defaults.quietEnd);
+        bqEnd.setHint("08:00");
+        LinearLayout.LayoutParams bqlp1 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        LinearLayout.LayoutParams bqlp2 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        bqlp2.leftMargin = UiChrome.dp(this, 8);
+        qTimeRow.addView(bqStart, bqlp1);
+        qTimeRow.addView(bqEnd, bqlp2);
+        qTimeRow.setVisibility("custom".equals(curQMode) ? View.VISIBLE : View.GONE);
+        quietField.setOnChoiceListener(pos -> {
+            String sel = QUIET_MODE_KEYS.get(Math.max(0, Math.min(QUIET_MODE_KEYS.size() - 1, pos)));
+            qTimeRow.setVisibility("custom".equals(sel) ? View.VISIBLE : View.GONE);
+        });
+        cfgCard.addView(qTimeRow, qTimeRowLp);
+
         cfgCard.addView(UiChrome.makeSectionLabel(this, zh ? "自定义主动提示（可选）" : "Custom Proactive Hint (optional)", p));
         EditText hintInput = new EditText(this);
         UiChrome.styleEditText(hintInput, p, this);
@@ -254,8 +293,11 @@ public class ProactiveSettingsActivity extends Activity {
         TextView saveBtn = UiChrome.makePillButton(this, zh ? "保存设置" : "Save", false, p, v -> {
             String mode = MODE_KEYS.get(Math.max(0, modeField.getSelectedItemPosition()));
             String style = STYLE_KEYS.get(Math.max(0, styleField.getSelectedItemPosition()));
+            String qMode = QUIET_MODE_KEYS.get(Math.max(0, quietField.getSelectedItemPosition()));
+            String qStartVal = bqStart.getText() != null ? bqStart.getText().toString().trim() : mBundle.defaults.quietStart;
+            String qEndVal = bqEnd.getText() != null ? bqEnd.getText().toString().trim() : mBundle.defaults.quietEnd;
             String hint = hintInput.getText() != null ? hintInput.getText().toString().trim() : "";
-            savePerBot(mode, style, hint);
+            savePerBot(mode, style, qMode, qStartVal, qEndVal, hint);
         });
         TextView testBtn = UiChrome.makePillButton(this, zh ? "立即测试互动" : "Test Check-in", true, p, v -> {
             String hint = hintInput.getText() != null ? hintInput.getText().toString().trim() : "";
@@ -334,6 +376,12 @@ public class ProactiveSettingsActivity extends Activity {
                 zh ? "夜间免打扰时段" : "Enable Quiet Hours",
                 zh ? "非阻塞主动互动将在夜间静默延后" : "Pause non-blocking check-ins during quiet hours",
                 d.quietEnabled, p);
+        switchGroup.addView(UiChrome.makeRowDivider(this, p));
+        Switch capsuleSw = makeSwitchRow(switchGroup,
+                zh ? "显示顶部任务进度胶囊" : "Show Task Progress Capsule",
+                zh ? "在聊天顶栏显示悬浮任务胶囊，关闭后仍可从 Bot 详情查看任务" : "Show floating task capsule in chat header; tasks remain accessible in Bot Details",
+                Storage.isTaskCapsuleEnabled(this), p);
+        capsuleSw.setOnCheckedChangeListener((buttonView, isChecked) -> Storage.setTaskCapsuleEnabled(this, isChecked));
         mBody.addView(switchGroup, cardLp);
 
         LinearLayout card = UiChrome.makeCard(this, p);
@@ -397,6 +445,14 @@ public class ProactiveSettingsActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         slp.topMargin = UiChrome.dp(this, 14);
         card.addView(saveBtn, slp);
+
+        TextView modelRouteBtn = UiChrome.makePillButton(this, zh ? "配置任务进度与主动提醒模型 ›" : "Proactive & Progress Model ›", false, p, v -> {
+            startActivity(new Intent(this, ModelsActivity.class));
+        });
+        LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        mlp.topMargin = UiChrome.dp(this, 8);
+        card.addView(modelRouteBtn, mlp);
         mBody.addView(card, cardLp);
 
         if (!mBundle.bots.isEmpty()) {
@@ -461,7 +517,7 @@ public class ProactiveSettingsActivity extends Activity {
         }
     }
 
-    private void savePerBot(String mode, String style, String hint) {
+    private void savePerBot(String mode, String style, String qMode, String qStart, String qEnd, String hint) {
         try {
             JSONObject raw = new JSONObject(mBundle.rawSettings.toString());
             JSONObject bots = raw.optJSONObject("bots");
@@ -471,6 +527,15 @@ public class ProactiveSettingsActivity extends Activity {
             entry.put("mode", mode);
             entry.put("styleOverride", style);
             entry.put("customHint", hint);
+            if ("inherit".equals(qMode)) {
+                entry.remove("quietHours");
+            } else {
+                JSONObject qh = new JSONObject();
+                qh.put("enabled", !"off".equals(qMode));
+                qh.put("start", qStart.isEmpty() ? mBundle.defaults.quietStart : qStart);
+                qh.put("end", qEnd.isEmpty() ? mBundle.defaults.quietEnd : qEnd);
+                entry.put("quietHours", qh);
+            }
             bots.put(mAgentId, entry);
             raw.put("bots", bots);
             savePayload(raw);

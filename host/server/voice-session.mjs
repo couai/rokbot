@@ -1,14 +1,15 @@
 import { randomUUID } from 'node:crypto';
-import { VoiceActivity, decodeAudio, pcmWav } from './voice-audio.mjs';
+import { normalizeAsrPcm, VoiceActivity, decodeAudio, pcmWav } from './voice-audio.mjs';
 import { createVoiceHostSession } from './voice-host.mjs';
 import { check, RateLimit } from './security.mjs';
 import { VoicePlayback } from './voice-playback.mjs';
+import { createVoiceSynthesisPipeline, VoiceSentenceChunker } from './voice-stream.mjs';
 
 /** Adapts the original client's realtime events to Host voice turns and configurable speech services. */
 export class VoiceSession {
-  constructor({ ws, speech, synthesis, hostCall, agent, agentId, callId = randomUUID(), clientAEC = false, bargeInMs = 400, bufferedBargeIn = false, onClose }) {
-    Object.assign(this, { ws, speech, synthesis, agent, callId, clientAEC, bargeInMs, bufferedBargeIn, onClose });
-    this.host = createVoiceHostSession({ hostCall, agentId, callId });
+  constructor({ ws, speech, synthesis, hostCall, hostEvents = null, agent, agentId, callId = randomUUID(), clientAEC = false, bargeInMs = 400, bufferedBargeIn = false, voicePreference = null, onClose }) {
+    Object.assign(this, { ws, speech, synthesis, agent, agentId, callId, clientAEC, bargeInMs, bufferedBargeIn, voicePreference, onClose });
+    this.host = createVoiceHostSession({ hostCall, hostEvents, agentId, callId });
     this.closed = false; this.jobs = new Set(); this.limiter = new RateLimit(); this.playback = new Map();
     this.speaker = new VoicePlayback();
     this.alive = true;
@@ -81,11 +82,14 @@ export class VoiceSession {
       default: break;
     }
   }
-  cancel() {
+  cancel(exclude = null) {
     this.playback.clear();
     this.speaker.cancel();
-    for (const job of this.jobs) job.abort.abort();
-    this.jobs.clear();
+    for (const job of [...this.jobs]) {
+      if (job === exclude) continue;
+      job.abort.abort();
+      this.jobs.delete(job);
+    }
     if (this.responseId) {
       this.emit('response.cancelled', { response: { id: this.responseId, status: 'cancelled', output: [] } });
       this.responseId = null;
@@ -94,7 +98,9 @@ export class VoiceSession {
   speechStarted({ audioStartMs }) {
     this.inputId = randomUUID();
     this.emit('input_audio_buffer.speech_started', { item_id: this.inputId, audio_start_ms: audioStartMs });
-    this.cancel();
+    // Immediate barge-in when the Bot is speaking; while still thinking/waiting,
+    // wait for non-empty ASR before cancelling so ambient noise does not abort a turn.
+    if (this.speaker.isPlaying()) this.cancel();
   }
   speechEnded({ pcm, audioEndMs }) {
     const id = this.inputId ?? randomUUID(); this.inputId = null;
@@ -112,27 +118,62 @@ export class VoiceSession {
   async turn(id, pcm, job) {
     this.limiter.check('turns', 30);
     const signal = job.abort.signal;
-    const result = await this.speech.transcribe({ audioBase64: pcmWav(pcm).toString('base64'), mimeType: 'audio/wav' }, signal);
+    const result = await this.speech.transcribe({ audioBase64: pcmWav(normalizeAsrPcm(pcm)).toString('base64'), mimeType: 'audio/wav' }, signal);
     signal.throwIfAborted();
     if (!result.text.trim()) return;
+    if (this.responseId || this.jobs.size > 1) this.cancel(job);
     this.emit('conversation.item.input_audio_transcription.completed', { item_id: id, content_index: 0, transcript: result.text });
     const responseId = randomUUID(), itemId = randomUUID(); this.responseId = responseId;
     this.emit('response.created', { response: { id: responseId, object: 'realtime.response', status: 'in_progress', output: [] } });
-    const reply = await this.host.turn({ id, text: result.text, signal });
-    signal.throwIfAborted();
-    if (reply.text) {
+    const chunker = new VoiceSentenceChunker();
+    let itemStarted = false;
+    let streamedTranscript = '';
+    const ensureItemStarted = () => {
+      if (itemStarted) return;
+      itemStarted = true;
       this.emit('response.output_item.added', { response_id: responseId, output_index: 0,
         item: { id: itemId, type: 'message', role: 'assistant', status: 'in_progress', content: [] } });
-      this.emit('response.audio_transcript.delta', { response_id: responseId, item_id: itemId, output_index: 0, content_index: 0, delta: reply.text });
-      this.playback.set(itemId, { id, text: reply.text });
-      for await (const chunk of this.synthesis.stream(reply.text, { signal, agent: this.agent })) {
+    };
+    const pipeline = createVoiceSynthesisPipeline({
+      signal,
+      synthesize: (sentence, ttsSignal) => this.synthesis.stream(sentence, { signal: ttsSignal, agent: this.agent, preference: this.voicePreference }),
+      onSegmentStart: (sentence) => {
+        signal.throwIfAborted();
+        ensureItemStarted();
+        const delta = streamedTranscript ? ` ${sentence}` : sentence;
+        streamedTranscript += delta;
+        this.emit('response.audio_transcript.delta', { response_id: responseId, item_id: itemId, output_index: 0, content_index: 0, delta });
+      },
+      onChunk: (chunk) => {
         signal.throwIfAborted();
         this.speaker.append(itemId, chunk.length);
         if (!this.clientAEC) this.vad.clear();
         this.emit('response.audio.delta', { response_id: responseId, item_id: itemId, output_index: 0, content_index: 0, delta: chunk.toString('base64') });
-      }
+      },
+    });
+    let sawDeltas = false;
+    const reply = await this.host.turn({
+      id,
+      text: result.text,
+      signal,
+      onDelta: (delta) => {
+        sawDeltas = true;
+        for (const segment of chunker.push(delta)) pipeline.push(segment);
+      },
+    });
+    signal.throwIfAborted();
+    if (sawDeltas) {
+      for (const tail of chunker.flush()) pipeline.push(tail);
+    } else if (reply.text) {
+      pipeline.push(reply.text);
+    }
+    await pipeline.finish();
+    signal.throwIfAborted();
+    if (itemStarted) {
+      const spokenText = reply.text || streamedTranscript;
+      if (spokenText) this.playback.set(itemId, { id, text: spokenText });
       this.emit('response.audio.done', { response_id: responseId, item_id: itemId, output_index: 0, content_index: 0 });
-      this.emit('response.audio_transcript.done', { response_id: responseId, item_id: itemId, output_index: 0, content_index: 0, transcript: reply.text });
+      this.emit('response.audio_transcript.done', { response_id: responseId, item_id: itemId, output_index: 0, content_index: 0, transcript: spokenText });
     }
     this.emit('response.done', { response: { id: responseId, object: 'realtime.response', status: 'completed', output: [] } });
     if (this.responseId === responseId) this.responseId = null;

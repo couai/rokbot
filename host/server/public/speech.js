@@ -28,7 +28,10 @@ const row = (title, control, { hint = '', id = '', hidden = false } = {}) =>
 
 const markup = `<header class="page-header"><h1>语音</h1></header>
   <form id="speech-form" class="section">
-    <div class="section-head"><h2 class="section-title">语音识别</h2></div>
+    <div class="section-head">
+      <h2 class="section-title">语音识别</h2>
+      <p class="section-hint">开启后，客户端可将用户的语音输入实时转为文字；实时语音通话也依赖此服务。</p>
+    </div>
     <div class="card">
       ${row('启用语音识别', '<input name="enabled" type="checkbox" role="switch" />', { hint: '<span class="row-hint">客户端录音转为文字</span>' })}
       ${row('服务', `<select name="provider">${providers}</select>`)}
@@ -42,7 +45,10 @@ const markup = `<header class="page-header"><h1>语音</h1></header>
     <div class="actions"><span id="speech-state" class="status-text" role="status">正在读取设置…</span><button id="speech-retry" type="button" class="btn" hidden>重试</button><button type="submit" class="btn btn-primary" disabled>保存</button></div>
   </form>
   <section class="section">
-    <div class="section-head"><h2 class="section-title">测试识别</h2></div>
+    <div class="section-head">
+      <h2 class="section-title">测试识别</h2>
+      <p class="section-hint">上传一段短音频，验证上方已保存的语音识别服务是否可用。</p>
+    </div>
     <div class="card">
       <div class="row"><span class="row-copy"><span id="speech-file-name" class="row-title" data-private>尚未选择文件</span><span id="speech-file-hint" class="row-hint">WAV、MP3、M4A 或 WebM</span></span>
         <span class="row-control auto"><button id="speech-choose-file" type="button" class="btn">选择音频</button><button id="speech-test" type="button" class="btn btn-primary" disabled>开始识别</button></span></div>
@@ -54,7 +60,30 @@ const markup = `<header class="page-header"><h1>语音</h1></header>
   </section>
   <form id="voice-form" class="sections">
     <section class="section">
-      <div class="section-head"><h2 class="section-title">语音通话</h2></div>
+      <div class="section-head">
+        <h2 class="section-title">语音通话配置步骤</h2>
+        <p class="section-hint">按顺序完成以下三步即可使用实时语音通话，并试听每个音色。</p>
+      </div>
+      <div id="voice-guide" class="card voice-guide">
+        <div class="voice-guide-step">
+          <div class="voice-guide-head"><span class="voice-guide-num">1</span><span class="voice-guide-title">启用语音识别</span><span id="voice-guide-1-status" class="status">未配置</span></div>
+          <p class="row-hint">在上方配置语音识别服务并保存。</p>
+        </div>
+        <div class="voice-guide-step">
+          <div class="voice-guide-head"><span class="voice-guide-num">2</span><span class="voice-guide-title">保存合成服务与默认音色</span><span id="voice-guide-2-status" class="status">未保存</span></div>
+          <p class="row-hint">开启语音通话、填写合成服务并点击底部「保存」。</p>
+        </div>
+        <div class="voice-guide-step">
+          <div class="voice-guide-head"><span class="voice-guide-num">3</span><span class="voice-guide-title">试听并设置候选音色</span><span id="voice-guide-3-status" class="status">待启用</span></div>
+          <p class="row-hint">服务保存后可试听默认音色及下方每个候选音色。</p>
+        </div>
+      </div>
+    </section>
+    <section class="section">
+      <div class="section-head">
+        <h2 class="section-title">语音通话</h2>
+        <p class="section-hint">配置文本转语音（TTS）服务，用于语音通话回复与语音消息朗读。</p>
+      </div>
       <div class="card">
         ${row('启用语音通话', '<input name="enabled" type="checkbox" role="switch" />', { hint: '<span class="row-hint">使用当前 Bot 的模型、上下文和工具。</span><span id="voice-asr-status" class="row-hint"></span>' })}
         ${row('合成服务', `<select name="provider">${providers}</select>`)}
@@ -67,43 +96,61 @@ const markup = `<header class="page-header"><h1>语音</h1></header>
       </div>
     </section>
     <section class="section">
-      <div class="section-head"><h2 class="section-title">音色</h2></div>
+      <div class="section-head">
+        <h2 class="section-title">默认音色</h2>
+        <p class="section-hint">未开启自动选音色，或 Bot 资料未命中下方关键词时使用；也可在下方候选列表中一键设为默认。</p>
+      </div>
       <div class="card">
         <div id="voice-library-row">
           <div class="row"><input id="voice-library-search" class="grow" maxlength="100" autocomplete="off" aria-label="查找音色" placeholder="查找音色" />
             <span class="row-control auto"><select id="voice-library-language" aria-label="语言"><option value="zh">简体中文</option><option value="en">English</option></select><button id="voice-library-load" type="button" class="btn">读取音色</button></span></div>
           <div id="voice-library-results" class="row" hidden><select id="voice-library" class="grow" aria-label="公开音色"><option value="">选择音色</option></select><button id="voice-library-next" type="button" class="btn" hidden>下一页</button></div>
         </div>
-        ${row('音色 ID', '<input name="referenceId" autocomplete="off" spellcheck="false" placeholder="选择音色或填写 ID" />', { id: 'voice-reference-row' })}
-        ${row('音色', '<input name="voice" autocomplete="off" spellcheck="false" />', { id: 'voice-name-row', hidden: true })}
+        ${row('默认音色 ID', '<input name="referenceId" autocomplete="off" spellcheck="false" placeholder="选择音色或填写 ID" />', { id: 'voice-reference-row' })}
+        ${row('默认音色', '<input name="voice" autocomplete="off" spellcheck="false" placeholder="例如 alloy、nova 或服务端音色 ID" />', { id: 'voice-name-row', hidden: true })}
       </div>
-      <div class="section-head voice-selection-head"><h2 class="section-title">自动选择</h2><div class="section-actions"><button id="voice-candidate-add" type="button" class="btn btn-sm">添加音色</button></div></div>
+    </section>
+    <section class="section" id="voice-preview-section">
+      <div class="section-head">
+        <h2 class="section-title">试听</h2>
+        <p class="section-hint">输入文本后可试听上方默认音色，或直接点击下方任意候选音色的播放按钮试听。</p>
+      </div>
+      <div class="card">
+        <div class="row"><input id="voice-preview-text" class="grow" maxlength="300" aria-label="试听文字" placeholder="输入要试听的文本（最多 300 字）" /><button id="voice-preview" type="button" class="btn" disabled>试听默认音色</button></div>
+        <div id="voice-preview-now" class="row voice-preview-now" hidden>
+          <span id="voice-preview-label" class="status" data-tone="accent"></span>
+          <button id="voice-preview-stop" type="button" class="btn btn-sm">停止</button>
+        </div>
+        <audio id="voice-audio" class="voice-audio" controls hidden></audio>
+        <p id="voice-preview-hint" class="hint" hidden></p>
+      </div>
+    </section>
+    <section class="section">
+      <div class="section-head voice-selection-head">
+        <h2 class="section-title">自动选择</h2>
+        <div class="section-actions"><button id="voice-candidate-add" type="button" class="btn btn-sm">添加音色</button></div>
+        <p class="section-hint">按 Bot 资料自动匹配最合适的音色；每个候选音色都支持直接试听或设为默认。</p>
+      </div>
       <div class="card">
         ${row('按 Bot 资料自动选音色', '<input name="selectionEnabled" type="checkbox" role="switch" />', { hint: '<span class="row-hint">只匹配名称、标题和说明；没有关键词命中时使用上方默认音色。</span>' })}
         <div id="voice-candidates"></div>
       </div>
       <p id="voice-error" class="error" role="alert" hidden></p>
-      <div class="actions"><button type="submit" class="btn btn-primary" disabled>保存</button></div>
-    </section>
-    <section class="section">
-      <div class="section-head"><h2 class="section-title">试听</h2></div>
-      <div class="card">
-        <div class="row"><input id="voice-preview-text" class="grow" maxlength="300" aria-label="试听文字" /><button id="voice-preview" type="button" class="btn" disabled>试听</button></div>
-        <audio id="voice-audio" class="voice-audio" controls hidden></audio>
-      </div>
+      <div class="actions voice-actions"><span id="voice-state" class="status-text" role="status"></span><button type="submit" class="btn btn-primary" disabled>保存</button></div>
     </section>
   </form>`;
 
 export function createSpeechPage(context) {
   $('[data-panel=speech]').innerHTML = html(markup);
-  const speech = createSpeechEditor(context), voice = createVoiceEditor(context);
+  const voice = createVoiceEditor(context);
+  const speech = createSpeechEditor({ ...context, onSaved: value => voice.setAsrConfigured(Boolean(value.enabled)) });
   return {
     async load() { await Promise.all([speech.load(), voice.load()]); },
     reset() { speech.reset(); voice.reset(); },
   };
 }
 
-function createSpeechEditor({ api, toast, busy }) {
+function createSpeechEditor({ api, toast, busy, onSaved }) {
   const form = $('#speech-form'), fields = form.elements;
   const save = form.querySelector('[type="submit"]'), test = $('#speech-test'), picker = $('#speech-audio-file');
   let config = null, dirty = false, loading = false, testing = false, version = 0;
@@ -193,6 +240,7 @@ function createSpeechEditor({ api, toast, busy }) {
         const value = await api('/admin/api/speech');
         if (current !== version) return;
         render(value);
+        onSaved?.(value);
         toast(t('语音识别配置已保存'));
       } catch (error) { if (current === version) failure('#speech-error', error); }
     }).then(() => { save.disabled = !dirty; });

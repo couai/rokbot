@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 // Maintainer tool: regenerate the Windows, macOS, and Linux desktop recipes from the official
-// 1.3.0 packages and the anchored edits in spec.mjs. Every anchor must occur exactly
+// 1.7.0 packages and the anchored edits in spec.mjs. Every anchor must occur exactly
 // once in its source; unchanged original bytes become copy ranges, so a recipe adds
 // only this project's code.
 //
 //   node windows/tools/desktop-recipes/build.mjs [--target windows|mac|linux-x64|linux-arm64|all] [--source <Setup.exe|app-64.7z|.dmg|.app|.deb|dir>] [--check]
 //
-// Without --source the pinned official 1.3.0 installer/DMG/.deb is downloaded and verified.
+// Without --source the pinned official 1.7.0 installer/DMG/.deb is downloaded and verified.
 // --check rebuilds in memory and fails unless the committed recipes are byte-identical.
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';

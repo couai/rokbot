@@ -100,6 +100,7 @@ export function scopeEventFrame(frame, { canAccess, isPrimary }) {
   }
 
   const { channel } = frame;
+  if (channel === "voice-call-stream") return null;
   const payload = frame.payload;
 
   if (channel === "agents") {

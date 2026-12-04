@@ -4,15 +4,15 @@ import { check, hash, secret } from './security.mjs';
 import { VoiceSession } from './voice-session.mjs';
 
 export class Voice {
-  constructor({ config, speech, synthesis, hostCall, auth, connections, canUseVoice = null }) {
-    Object.assign(this, { config, speech, synthesis, hostCall, auth, connections, canUseVoice });
+  constructor({ config, speech, synthesis, hostCall, hostEvents = null, auth, connections, canUseVoice = null }) {
+    Object.assign(this, { config, speech, synthesis, hostCall, hostEvents, auth, connections, canUseVoice });
     this.tickets = new Map(); this.sessions = new Map();
     this.websockets = new WebSocketServer({ noServer: true, maxPayload: 256 * 1024, perMessageDeflate: false,
       handleProtocols: protocols => [...protocols].find(value => value.startsWith('xai-client-secret.')) ?? false });
   }
-  issue(deviceId, agent, origin, audioProcessing) {
+  issue(deviceId, agent, origin, audioProcessing, voicePreference = null) {
     check(agent && typeof agent.id === 'string', 400, 'Invalid voice Bot');
-    this.config.resolveSynthesisConfig(agent);
+    this.config.resolveSynthesisConfig(agent, voicePreference);
     check(this.speech.publicConfig().enabled, 503, 'Speech recognition is not configured');
     for (const [key, item] of this.tickets) if (item.expiresAt <= Date.now() || item.deviceId === deviceId) this.tickets.delete(key);
     check(this.tickets.size < 64, 429, 'Too many pending voice sessions');
@@ -20,9 +20,16 @@ export class Voice {
     const bufferedBargeIn = audioProcessing === 'native-aec3-buffered-v1';
     const clientAEC = bufferedBargeIn || ['native-aec-v1', 'native-aec3-v1'].includes(audioProcessing);
     const bargeInMs = audioProcessing === 'native-aec3-v1' ? 240 : 400;
-    this.tickets.set(hash(clientSecret), { deviceId, agent, agentId: agent.id, origin, expiresAt, clientAEC, bargeInMs, bufferedBargeIn, callId: randomUUID() });
+    this.tickets.set(hash(clientSecret), { deviceId, agent, agentId: agent.id, origin, expiresAt, clientAEC, bargeInMs, bufferedBargeIn, voicePreference, callId: randomUUID() });
     const websocketUrl = new URL('/local/voice/realtime', origin); websocketUrl.protocol = websocketUrl.protocol === 'https:' ? 'wss:' : 'ws:';
     return { clientSecret, websocketUrl: websocketUrl.href, model: 'host-configured', expiresAtUnixSeconds: Math.floor(expiresAt / 1000) };
+  }
+  /** Applies a caller's new voice choice to their active call with this Bot, from its next reply. */
+  updatePreference(deviceId, agentId, voicePreference) {
+    const session = this.sessions.get(deviceId);
+    if (!session || session.closed || session.agentId !== agentId) return { applied: false };
+    session.voicePreference = voicePreference;
+    return { applied: true };
   }
   upgrade(request, socket, head) {
     const protocols = String(request.headers['sec-websocket-protocol'] ?? '').split(',').map(item => item.trim());
@@ -37,11 +44,12 @@ export class Voice {
     const localDesktop = device.platform === 'desktop' && ['null', 'file://'].includes(request.headers.origin);
     check(!request.headers.origin || request.headers.origin === ticket.origin || localDesktop, 403, 'Voice origin does not match');
     check(this.sessions.size < 4 && !this.sessions.has(ticket.deviceId), 409, 'A voice call is already active');
-    this.config.resolveSynthesisConfig(ticket.agent);
+    this.config.resolveSynthesisConfig(ticket.agent, ticket.voicePreference);
     this.tickets.delete(key);
     this.websockets.handleUpgrade(request, socket, head, ws => {
       this.connections.track(ticket.deviceId, socket);
-      const session = new VoiceSession({ ...ticket, ws, speech: this.speech, synthesis: this.synthesis, hostCall: this.hostCall,
+      const session = new VoiceSession({ ...ticket, ws, speech: this.speech, synthesis: this.synthesis,
+        hostCall: this.hostCall, hostEvents: this.hostEvents,
         onClose: () => this.sessions.delete(ticket.deviceId) });
       this.sessions.set(ticket.deviceId, session);
     });

@@ -32,9 +32,13 @@
       return typeof target.closest === 'function'
         && Boolean(target.closest('.rokbot-settings-nav-host')
           || target.closest('[data-rokbot-settings-pane]')
+          || target.closest('[data-rokbot-proactive-page]')
+          || target.closest('[data-rokbot-proactive-nav]')
           || target.closest('[data-rokbot-about-settings]')
           || target.closest('[data-rokbot-about-page]')
-          || target.closest('[data-rokbot-about-nav]'));
+          || target.closest('[data-rokbot-about-nav]')
+          || target.closest('[data-rokbot-suggestions-page]')
+          || target.closest('[data-rokbot-suggestions-nav]'));
     };
     let observer = null;
     const runSync = () => {

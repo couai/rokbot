@@ -234,7 +234,7 @@ export function createTasksPage({ api, toast, act }) {
     const targets = await ensureSnapshots(overviewItems);
     const container = $('#tasks-bot-cards');
     if (targets.length === 0) {
-      container.replaceChildren(empty(t('当前没有匹配的任务进度'), t('当 Bot 拆分多步任务或启动后台子任务时，进度会实时显示在这里。')));
+      container.replaceChildren(empty(t('当前暂无进行中的任务'), t('仅展示当前正在推进或待确认的活跃任务；历史已完成或长时间停滞的任务会自动隐藏。')));
       return;
     }
 
@@ -438,6 +438,28 @@ export function createTasksPage({ api, toast, act }) {
       const controls = node('div', 'proactive-bot-controls');
       const modeSel = makeDropdown(Object.entries(MODE_LABELS).map(([k, v]) => [k, t(v)]), cfg.mode || 'inherit', t('默认互动模式'));
       const styleSel = makeDropdown(Object.entries(STYLE_LABELS).map(([k, v]) => [k, t(v)]), cfg.styleOverride || 'auto', t('人设适配'));
+      const qCfg = cfg.quietHours;
+      const initialQuietMode = !qCfg ? 'inherit' : (qCfg.enabled === false ? 'off' : 'custom');
+      const quietSel = makeDropdown([
+        ['inherit', t('跟随全局免打扰')],
+        ['custom', t('自定义免打扰时段')],
+        ['off', t('全天允许（不免打扰）')],
+      ], initialQuietMode, t('免打扰时段'));
+      const defQuiet = proactiveData.settings?.defaults?.quietHours ?? {};
+      const quietTimesWrap = node('div', 'proactive-bot-quiet-times');
+      quietTimesWrap.style.display = initialQuietMode === 'custom' ? 'inline-flex' : 'none';
+      quietTimesWrap.style.gap = '6px';
+      quietTimesWrap.style.alignItems = 'center';
+      const quietStart = node('input', 'proactive-time-input');
+      quietStart.type = 'time';
+      quietStart.value = qCfg?.start || defQuiet.start || '22:30';
+      const quietEnd = node('input', 'proactive-time-input');
+      quietEnd.type = 'time';
+      quietEnd.value = qCfg?.end || defQuiet.end || '08:00';
+      quietTimesWrap.append(quietStart, node('span', '', '–'), quietEnd);
+      quietSel.addEventListener('change', () => {
+        quietTimesWrap.style.display = quietSel.value === 'custom' ? 'inline-flex' : 'none';
+      });
       const hintInput = node('input', 'proactive-hint-input');
       hintInput.type = 'text';
       hintInput.placeholder = t('自定义主动互动提示（可选）');
@@ -448,12 +470,22 @@ export function createTasksPage({ api, toast, act }) {
         onClick: (ev) => act(ev.currentTarget, async () => {
           const current = proactiveData.settings ?? { defaults: {}, bots: {} };
           const nextBots = { ...(current.bots ?? {}) };
-          nextBots[bot.agentId] = {
+          const entry = {
             ...(nextBots[bot.agentId] ?? {}),
             mode: modeSel.value,
             styleOverride: styleSel.value,
             customHint: hintInput.value.trim(),
           };
+          if (quietSel.value === 'inherit') {
+            delete entry.quietHours;
+          } else {
+            entry.quietHours = {
+              enabled: quietSel.value !== 'off',
+              start: quietStart.value || defQuiet.start || '22:30',
+              end: quietEnd.value || defQuiet.end || '08:00',
+            };
+          }
+          nextBots[bot.agentId] = entry;
           proactiveData = await api('/admin/api/proactive/settings', {
             method: 'PUT',
             body: { defaults: current.defaults, bots: nextBots },
@@ -480,7 +512,7 @@ export function createTasksPage({ api, toast, act }) {
         }),
       });
 
-      controls.append(modeSel, styleSel, hintInput, saveBtn, testBtn);
+      controls.append(modeSel, styleSel, quietSel, quietTimesWrap, hintInput, saveBtn, testBtn);
       row.append(info, controls);
       return row;
     });

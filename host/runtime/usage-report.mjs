@@ -114,7 +114,8 @@ export function rowCost(row, prices) {
 
 function emptyTotals() {
   return { requests: 0, ...Object.fromEntries(USAGE_FIELDS.map(key => [key, 0])), failed: 0, cancelled: 0,
-    statusRecorded: 0, durationRecorded: 0, durationMs: 0, durationPositiveMs: 0, durationOutputTokens: 0, durationTotalTokens: 0,
+    statusRecorded: 0, durationRecorded: 0, durationMs: 0, ttftRecorded: 0, ttftMs: 0, ttfts: [],
+    genDurationMs: 0, genOutputTokens: 0, okOutputDurationMs: 0, okOutputTokens: 0, okTotalDurationMs: 0, okTotalTokens: 0,
     durations: [], cost: 0, costRecorded: 0 };
 }
 function addRow(sum, row, prices, cost = prices ? rowCost(row, prices) : null) {
@@ -129,10 +130,28 @@ function addRow(sum, row, prices, cost = prices ? rowCost(row, prices) : null) {
     sum.durationRecorded++;
     sum.durationMs += row.durationMs;
     sum.durations.push(row.durationMs);
-    if (row.durationMs > 0) {
-      sum.durationPositiveMs += row.durationMs;
-      sum.durationOutputTokens += counted(row.output);
-      sum.durationTotalTokens += counted(row.total);
+  }
+  if (Number.isFinite(row.ttftMs) && row.ttftMs >= 0) {
+    sum.ttftRecorded++;
+    sum.ttftMs += row.ttftMs;
+    sum.ttfts.push(row.ttftMs);
+  }
+  const eligible = row.status !== 'error' && row.status !== 'cancelled';
+  if (eligible) {
+    const outTok = counted(row.output), totTok = counted(row.total);
+    if (Number.isFinite(row.generationMs) && row.generationMs > 0 && outTok > 0) {
+      sum.genDurationMs += row.generationMs;
+      sum.genOutputTokens += outTok;
+    }
+    if (Number.isFinite(row.durationMs) && row.durationMs > 0) {
+      if (outTok > 0) {
+        sum.okOutputDurationMs += row.durationMs;
+        sum.okOutputTokens += outTok;
+      }
+      if (totTok > 0) {
+        sum.okTotalDurationMs += row.durationMs;
+        sum.okTotalTokens += totTok;
+      }
     }
   }
   if (cost !== null) { sum.cost += cost; sum.costRecorded++; }
@@ -146,15 +165,22 @@ function percentile(values, p) {
 }
 // Totals with the derived values: null whenever nothing in the range recorded them.
 function finish(sum, priced) {
-  const { durationMs, durationPositiveMs, durationOutputTokens, durationTotalTokens, durations, cost, costRecorded, ...rest } = sum;
+  const { durationMs, ttftMs, ttfts, genDurationMs, genOutputTokens, okOutputDurationMs, okOutputTokens,
+    okTotalDurationMs, okTotalTokens, durations, cost, costRecorded, ...rest } = sum;
+  const outputTokensPerSec = genDurationMs > 0 && genOutputTokens > 0
+    ? Math.round((genOutputTokens / (genDurationMs / 1000)) * 10) / 10
+    : okOutputDurationMs > 0 && okOutputTokens > 0
+      ? Math.round((okOutputTokens / (okOutputDurationMs / 1000)) * 10) / 10
+      : null;
   return { ...rest,
     avgDurationMs: sum.durationRecorded ? Math.round(durationMs / sum.durationRecorded) : null,
     p50DurationMs: percentile(durations, 0.5),
     p95DurationMs: percentile(durations, 0.95),
-    outputTokensPerSec: durationPositiveMs > 0 && durationOutputTokens > 0
-      ? Math.round((durationOutputTokens / (durationPositiveMs / 1000)) * 10) / 10 : null,
-    totalTokensPerSec: durationPositiveMs > 0 && durationTotalTokens > 0
-      ? Math.round((durationTotalTokens / (durationPositiveMs / 1000)) * 10) / 10 : null,
+    avgTtftMs: sum.ttftRecorded ? Math.round(ttftMs / sum.ttftRecorded) : null,
+    p50TtftMs: percentile(ttfts, 0.5),
+    outputTokensPerSec,
+    totalTokensPerSec: okTotalDurationMs > 0 && okTotalTokens > 0
+      ? Math.round((okTotalTokens / (okTotalDurationMs / 1000)) * 10) / 10 : null,
     failureRate: sum.statusRecorded ? sum.failed / sum.statusRecorded : null,
     cacheHitRate: sum.input ? sum.cached / sum.input : null,
     cost: priced && costRecorded ? Math.round(cost * 1e6) / 1e6 : null, costRecorded: priced ? costRecorded : 0 };
@@ -229,15 +255,19 @@ function requestItem(row, labels, prices) {
   const value = (dimension, key) => key ? labels[dimension](key) : null;
   const counts = Object.fromEntries(USAGE_FIELDS.map(key => [key, counted(row[key])]));
   const durationMs = Number.isFinite(row.durationMs) ? row.durationMs : null;
+  const ttftMs = Number.isFinite(row.ttftMs) ? row.ttftMs : null;
+  const generationMs = Number.isFinite(row.generationMs) && row.generationMs > 0 ? row.generationMs : null;
+  const eligible = row.status !== 'error' && row.status !== 'cancelled';
+  const outDurMs = generationMs ?? durationMs;
   return { id: row.id, at: new Date(row.atMs).toISOString(), kind: row.kind ?? null, model: text(row.model) ?? null,
     agentId: row.agentId ?? null, agent: value('agent', row.agentId),
     profileId: row.profileId ?? null, profile: value('profile', row.profileId),
     providerId: row.providerId ?? null, provider: value('provider', row.providerId), effort: row.effort ?? null,
     ...counts,
-    durationMs,
+    durationMs, ttftMs, generationMs,
     cacheHitRate: counts.input > 0 ? counts.cached / counts.input : null,
-    outputTokensPerSec: durationMs > 0 && counts.output > 0 ? Math.round((counts.output / (durationMs / 1000)) * 10) / 10 : null,
-    totalTokensPerSec: durationMs > 0 && counts.total > 0 ? Math.round((counts.total / (durationMs / 1000)) * 10) / 10 : null,
+    outputTokensPerSec: eligible && outDurMs > 0 && counts.output > 0 ? Math.round((counts.output / (outDurMs / 1000)) * 10) / 10 : null,
+    totalTokensPerSec: eligible && durationMs > 0 && counts.total > 0 ? Math.round((counts.total / (durationMs / 1000)) * 10) / 10 : null,
     status: row.status ?? null, error: row.error ?? null,
     cost: prices ? rowCost(row, prices) : null, requestId: row.requestId ?? null };
 }

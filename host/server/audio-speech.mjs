@@ -94,6 +94,10 @@ export class AudioSpeech {
     try { config = this.config(); } catch (error) { throw new HttpError(503, error.message); }
     if (config) return this.synthesizeRemote(text.trim(), config, signal);
     check(this.synthesis, 503, 'Speech synthesis is not configured');
+    if (typeof this.synthesis.synthesizeWav === 'function') {
+      const { wav } = await this.synthesis.synthesizeWav(text, { signal, agent });
+      return { audio: wav, mimeType: 'audio/wav' };
+    }
     const chunks = [];
     for await (const chunk of this.synthesis.stream(text, { signal, agent })) chunks.push(chunk);
     return { audio: pcmWav(Buffer.concat(chunks)), mimeType: 'audio/wav' };

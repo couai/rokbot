@@ -29,10 +29,12 @@ export function createVoiceAvailability({ request, window, experiments, getPrefe
 }
 
 /** Only a short-lived call ticket crosses into the original renderer. */
-export async function mintVoiceCredential({ request, server }, agentId) {
+export async function mintVoiceCredential({ request, server }, agentId, voice) {
   if (typeof agentId !== 'string' || !/^[A-Za-z0-9_-]{1,256}$/.test(agentId))
     throw new Error(rokText('请选择 Bot。', 'Choose a Bot.'));
-  const value = await request('/local/voice/session', { agentId, audioProcessing: 'native-aec-v1' }, AbortSignal.timeout(15_000));
+  // `voice` is the caller's call setting for this Bot (voice-call-settings.cjs requestVoice).
+  const value = await request('/local/voice/session', { agentId, audioProcessing: 'native-aec-v1', ...(voice ? { voice } : {}) },
+    AbortSignal.timeout(15_000));
   const expected = new URL('/local/voice/realtime', server);
   expected.protocol = expected.protocol === 'https:' ? 'wss:' : 'ws:';
   const expires = value?.expiresAtUnixSeconds;

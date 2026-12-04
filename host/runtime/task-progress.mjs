@@ -3,10 +3,61 @@ import { readTrackedTasksFile, mutateTrackedTaskFile } from './local-state-tools
 
 const ACTIVITY_RING_LIMIT = 24;
 const SUMMARY_CACHE_MS = 1500;
+export const STALE_IN_PROGRESS_MS = 6 * 60 * 60 * 1000;
+export const STALE_OPEN_MS = 24 * 60 * 60 * 1000;
+
+function taskStampMs(task) {
+  return Number(task?.updatedAtMs || task?.createdAtMs || 0);
+}
+
+/**
+ * Selects only current active tasks for display and summaries:
+ * - excludes historical `done` and `canceled` items
+ * - excludes open items untouched for > 24h
+ * - excludes idle `in_progress` items stopped moving for > 6h when no worker/turn is active
+ * - sorts newest-updated first
+ */
+export function selectCurrentTasks(tasks = [], {
+  nowMs = Date.now(),
+  isRunning = false,
+  workers = [],
+} = {}) {
+  const list = Array.isArray(tasks) ? tasks : [];
+  const hasRunningWorker = Array.isArray(workers) && workers.some((w) => w && w.status === 'running');
+  const activeRun = Boolean(isRunning || hasRunningWorker);
+  const current = [];
+  for (let i = 0; i < list.length; i += 1) {
+    const t = list[i];
+    if (!t || t.status === 'done' || t.status === 'canceled') continue;
+    const stamp = taskStampMs(t);
+    if (stamp > 0 && nowMs > 0) {
+      const age = nowMs - stamp;
+      if (age > STALE_OPEN_MS) continue;
+      if (t.status === 'in_progress' && !activeRun && age > STALE_IN_PROGRESS_MS) continue;
+    }
+    current.push({ t, i, stamp });
+  }
+  current.sort((a, b) => {
+    if (b.stamp !== a.stamp) return b.stamp - a.stamp;
+    return b.i - a.i;
+  });
+  return current.map((entry) => entry.t);
+}
 
 function clip(text, max = 140) {
   const value = String(text ?? '').replace(/\s+/g, ' ').trim();
   return value.length > max ? `${value.slice(0, max - 1)}…` : value;
+}
+
+const STOP_PROMPT_RE = /(?:别跑了|都别跑了|停止(?:任务|运行|执行)?|取消(?:全部|当前)?任务|不用跑了|停掉(?:任务|进程)?|我自己(?:去)?解决|stop\s+(?:it|now|all|running|tasks?)|cancel\s+(?:all|current\s+)?tasks?)/i;
+const STOP_PREFIX_RE = /^(?:别跑|都别跑|停止|取消|不用跑|停掉|stop\b|cancel\b)/i;
+
+export function isStopTaskPrompt(text) {
+  if (typeof text !== 'string') return false;
+  const cleaned = text.replace(/\s+/g, ' ').trim();
+  if (!cleaned) return false;
+  if (cleaned.length > 120 && !STOP_PREFIX_RE.test(cleaned)) return false;
+  return STOP_PROMPT_RE.test(cleaned);
 }
 
 function defaultAgentDirResolver(library, tm, agentId) {
@@ -27,19 +78,20 @@ export function computeActiveProgress({
   pendingAction = null,
   isRunning = false,
   updatedAtMs = 0,
+  nowMs = Date.now(),
 } = {}) {
   const list = Array.isArray(tasks) ? tasks : [];
   const workerList = Array.isArray(workers) ? workers : [];
-  const openTasks = list.filter((t) => t.status !== 'done' && t.status !== 'canceled');
-  const inProgressTasks = list.filter((t) => t.status === 'in_progress');
-  const blockedTasks = list.filter((t) => t.status === 'for_review');
-  const doneTasks = list.filter((t) => t.status === 'done');
+  const openTasks = selectCurrentTasks(list, { nowMs, isRunning, workers: workerList });
+  const inProgressTasks = openTasks.filter((t) => t.status === 'in_progress');
+  const blockedTasks = openTasks.filter((t) => t.status === 'for_review');
   const activeWorkers = workerList.filter((w) => w.status === 'running' && w.kind !== 'turn');
   const runningTurns = workerList.filter((w) => w.status === 'running' && w.kind === 'turn');
   const stalledWorkers = activeWorkers.filter((w) => w.stalled);
+  const activelyExecuting = Boolean(isRunning || runningTurns.length > 0 || activeWorkers.length > 0);
 
-  const total = list.filter((t) => t.status !== 'canceled').length;
-  const done = doneTasks.length;
+  const done = 0;
+  const total = openTasks.length;
   const inProgress = inProgressTasks.length;
   const blocked = blockedTasks.length + (pendingAction ? 1 : 0);
   const runningWorkers = activeWorkers.length;
@@ -49,11 +101,9 @@ export function computeActiveProgress({
 
   let phase = 'idle';
   if (pendingAction || blockedTasks.length > 0 || stalledWorkers.length > 0) phase = 'blocked';
-  else if (isRunning || runningTurns.length > 0 || runningWorkers > 0 || inProgressTasks.length > 0) phase = 'working';
+  else if (activelyExecuting) phase = 'working';
   else if (openTasks.length > 0) phase = 'waiting';
-  else if (total > 0 && done === total) phase = 'done';
 
-  const ratio = total > 0 ? `${done}/${total}` : '';
   const currentTask = inProgressTasks[0] ?? blockedTasks[0] ?? openTasks[0] ?? null;
   const primaryWorker = activeWorkers[0] ?? runningTurns[0] ?? null;
   const liveLabel = primaryWorker?.lastActivity || primaryWorker?.title || activity?.at?.(-1)?.label || '';
@@ -64,9 +114,9 @@ export function computeActiveProgress({
   else if (stalledWorkers.length > 0) summary = `后台任务停滞 · ${clip(stalledWorkers[0].title, 40)}`;
   else if (blockedTasks.length > 0) summary = `待确认 · ${clip(blockedTasks[0].title, 48)}`;
   else if (currentTask && liveLabel && liveLabel !== currentTask.title) {
-    summary = `${ratio ? `${ratio} · ` : ''}${clip(currentTask.title, 34)} (${clip(liveLabel, 28)})`;
+    summary = `${clip(currentTask.title, 36)} (${clip(liveLabel, 28)})`;
   } else if (currentTask) {
-    summary = `${ratio ? `${ratio} · ` : ''}${clip(currentTask.title, 56)}`;
+    summary = clip(currentTask.title, 56);
   } else if (liveLabel) {
     summary = clip(liveLabel, 60);
   } else if (runningWorkers > 0) {
@@ -159,20 +209,26 @@ export function createTaskProgressHub({
       if (Array.isArray(snap)) runnerActivity = snap.slice(-8).map((line) => clip(line, 160));
     } catch {}
     const activity = activityByAgent.get(agentId) ?? [];
-    const mergedActivity = activity.length > 0
-      ? activity
-      : runnerActivity.map((line, i) => ({
-          id: `runner-${i}`,
-          atMs: now(),
-          kind: 'tool',
-          label: line,
-        }));
+    const seenTail = new Set(activity.slice(-8).map((entry) => entry.label));
+    const extraRunner = runnerActivity
+      .filter((line) => line && !seenTail.has(line))
+      .map((line, i) => ({
+        id: `runner-${i}`,
+        atMs: now(),
+        kind: 'tool',
+        label: line,
+      }));
+    const mergedActivity = extraRunner.length > 0
+      ? [...activity, ...extraRunner].slice(-ACTIVITY_RING_LIMIT)
+      : activity;
+    const currentNowMs = now();
     const rosterEntry = readAgentSummaryRecord(agentId);
     const isRunning = rosterEntry?.isRunning === true || workers.some((w) => w.status === 'running');
-    const latestTaskAt = tracked.tasks.reduce((max, t) => Math.max(max, Number(t.updatedAtMs) || 0), 0);
+    const currentTasks = selectCurrentTasks(tracked.tasks, { nowMs: currentNowMs, isRunning, workers });
+    const latestTaskAt = currentTasks.reduce((max, t) => Math.max(max, taskStampMs(t)), 0);
     const latestWorkerAt = workers.reduce((max, w) => Math.max(max, Number(w.lastProgressAtMs || w.startedAtMs) || 0), 0);
     const latestActivityAt = mergedActivity.reduce((max, a) => Math.max(max, Number(a.atMs) || 0), 0);
-    const updatedAtMs = Math.max(latestTaskAt, latestWorkerAt, latestActivityAt, 0) || now();
+    const updatedAtMs = Math.max(latestTaskAt, latestWorkerAt, latestActivityAt, 0) || currentNowMs;
     const activeProgress = computeActiveProgress({
       tasks: tracked.tasks,
       workers,
@@ -180,13 +236,15 @@ export function createTaskProgressHub({
       pendingAction: rosterEntry?.pendingAction ?? null,
       isRunning,
       updatedAtMs,
+      nowMs: currentNowMs,
     });
-    summaryCache.set(agentId, { at: now(), value: activeProgress });
+    summaryCache.set(agentId, { at: currentNowMs, value: activeProgress });
     return {
       agentId,
       name: rosterEntry?.name || rosterEntry?.title || '',
       isRunning,
-      tasks: tracked.tasks,
+      tasks: currentTasks,
+      archivedCount: Math.max(0, tracked.tasks.length - currentTasks.length),
       tags: tracked.tags,
       workers,
       activity: mergedActivity,
@@ -214,9 +272,10 @@ export function createTaskProgressHub({
       seen.add(agent.id);
       const snap = getSnapshot(agent.id);
       const tasks = snap?.tasks ?? [];
-      const openTasks = tasks.filter((t) => t.status !== 'done' && t.status !== 'canceled');
       const blockedTasks = tasks.filter((t) => t.status === 'for_review');
       const workers = snap?.workers ?? [];
+      const doneTaskCount = snap?.activeProgress?.done ?? 0;
+      const totalTaskCount = snap?.activeProgress?.total ?? tasks.length;
       items.push({
         agentId: agent.id,
         name: agent.name || agent.title || agent.id,
@@ -224,11 +283,11 @@ export function createTaskProgressHub({
         isRunning: snap?.isRunning === true,
         isGroup: agent.isGroup === true,
         activeProgress: snap?.activeProgress ?? null,
-        openTaskCount: openTasks.length,
+        openTaskCount: tasks.length,
         blockedTaskCount: blockedTasks.length,
         runningWorkerCount: workers.filter((w) => w.status === 'running' && w.kind !== 'turn').length,
-        totalTaskCount: tasks.filter((t) => t.status !== 'canceled').length,
-        doneTaskCount: tasks.filter((t) => t.status === 'done').length,
+        totalTaskCount,
+        doneTaskCount,
         updatedAtMs: snap?.updatedAtMs ?? now(),
       });
     }
@@ -239,8 +298,7 @@ export function createTaskProgressHub({
         const snap = getSnapshot(id);
         if (!snap) continue;
         const tasks = snap.tasks ?? [];
-        const openTasks = tasks.filter((t) => t.status !== 'done' && t.status !== 'canceled');
-        if (openTasks.length === 0 && snap.workers.length === 0) continue;
+        if (tasks.length === 0 && snap.workers.length === 0) continue;
         items.push({
           agentId: id,
           name: id,
@@ -248,11 +306,11 @@ export function createTaskProgressHub({
           isRunning: snap.isRunning,
           isGroup: false,
           activeProgress: snap.activeProgress,
-          openTaskCount: openTasks.length,
+          openTaskCount: tasks.length,
           blockedTaskCount: tasks.filter((t) => t.status === 'for_review').length,
           runningWorkerCount: snap.workers.filter((w) => w.status === 'running' && w.kind !== 'turn').length,
-          totalTaskCount: tasks.filter((t) => t.status !== 'canceled').length,
-          doneTaskCount: tasks.filter((t) => t.status === 'done').length,
+          totalTaskCount: snap.activeProgress?.total ?? tasks.length,
+          doneTaskCount: snap.activeProgress?.done ?? 0,
           updatedAtMs: snap.updatedAtMs,
         });
       }
@@ -301,7 +359,9 @@ export function createTaskProgressHub({
         ? `新增任务: ${result.task?.title ?? ''}`
         : payload?.op === 'clear_closed'
           ? '清理已结束任务'
-          : `更新任务 ${result.task?.key ?? ''}: ${result.task?.status ?? ''}`;
+          : payload?.op === 'clear_open'
+            ? '清空当前任务'
+            : `更新任务 ${result.task?.key ?? ''}: ${result.task?.status ?? ''}`;
       noteActivity(agentId, { kind: 'tasks', label });
       invalidateAndEmit(agentId);
     }
@@ -311,6 +371,23 @@ export function createTaskProgressHub({
       task: result.task,
       snapshot: getSnapshot(agentId),
     };
+  }
+
+  function reconcileStoppedTurn(agentId, { turnStartMs = 0, aborted = false } = {}) {
+    if (disposed || !agentId) return { changed: false };
+    const agentDir = resolveAgentDir(agentId);
+    if (!agentDir) return { changed: false };
+    const workers = tm?.rokbotBackgroundRecovery?.getLiveWork?.(agentId) ?? [];
+    if (workers.some((w) => w && w.status === 'running' && w.kind !== 'turn')) {
+      return { changed: false };
+    }
+    const tracked = readTrackedTasksFile(agentDir);
+    const open = (tracked.tasks ?? []).filter((t) => t && t.status !== 'done' && t.status !== 'canceled');
+    if (open.length === 0) return { changed: false };
+    const updatedDuringTurn = turnStartMs > 0 && open.some((t) => taskStampMs(t) >= turnStartMs);
+    if (!aborted && updatedDuringTurn) return { changed: false };
+    mutateTask(agentId, { op: 'clear_open' });
+    return { changed: true };
   }
 
   async function nudge(agentId, { kind = 'status', workId = '', message = '' } = {}) {
@@ -370,6 +447,7 @@ export function createTaskProgressHub({
     noteActivity,
     notifyTasksChanged,
     invalidateAndEmit,
+    reconcileStoppedTurn,
     getSnapshot,
     getSummary,
     getOverview,

@@ -2051,6 +2051,89 @@ html.rokbot-phone .rokbot-bot-profile__caption {
   line-height: 18px;
   color: var(--rokbot-label-2);
 }
+html.rokbot-phone .rokbot-bot-profile__row-select,
+html.rokbot-phone .rokbot-bot-profile__time-input {
+  height: 32px;
+  border-radius: 10px;
+  border: 0.5px solid var(--rokbot-border);
+  background: var(--rokbot-fill-3);
+  color: var(--rokbot-label);
+  font-family: inherit;
+  font-size: 13px;
+  box-sizing: border-box;
+}
+html.rokbot-phone .rokbot-bot-profile__row-select {
+  appearance: none;
+  -webkit-appearance: none;
+  max-width: 56%;
+  padding: 0 26px 0 10px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='13' height='13' viewBox='0 0 24 24' fill='none' stroke='%23888890' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 8px center;
+  background-size: 13px 13px;
+}
+html.rokbot-phone .rokbot-bot-profile__quiet-times {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 16px;
+  position: relative;
+}
+html.rokbot-phone .rokbot-bot-profile__quiet-times::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 16px;
+  right: 16px;
+  height: 0.5px;
+  background: var(--rokbot-border);
+}
+html.rokbot-phone .rokbot-bot-profile__quiet-times[hidden] {
+  display: none !important;
+}
+html.rokbot-phone .rokbot-bot-profile__time-input {
+  flex: 1 1 0;
+  min-width: 0;
+  padding: 0 10px;
+  font-variant-numeric: tabular-nums;
+}
+html.rokbot-phone .rokbot-bot-profile__proactive-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 16px 12px;
+  position: relative;
+}
+html.rokbot-phone .rokbot-bot-profile__proactive-actions::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 16px;
+  right: 16px;
+  height: 0.5px;
+  background: var(--rokbot-border);
+}
+html.rokbot-phone .rokbot-bot-profile__pill {
+  height: 32px;
+  padding: 0 14px;
+  border-radius: 16px;
+  border: 0;
+  background: var(--rokbot-fill-3);
+  color: var(--rokbot-label);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 500;
+}
+html.rokbot-phone .rokbot-bot-profile__pill--primary {
+  background: var(--rokbot-label);
+  color: var(--rokbot-card);
+}
+html.rokbot-phone .rokbot-bot-profile__proactive-status {
+  flex: 1 1 100%;
+  font-size: 12px;
+  color: var(--rokbot-label-2);
+}
 
 /* + Chooser Bottom Sheet (Create Bot / Create Group). */
 html.rokbot-phone .rokbot-chooser-backdrop {

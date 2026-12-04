@@ -445,9 +445,10 @@ export function createVoiceAvailability({ request, experiments, emit, getPrefere
 }
 
 /** Only a short-lived call ticket reaches the renderer; the socket goes through the shell. */
-export async function mintVoiceCredential({ request }, agentId) {
+export async function mintVoiceCredential({ request }, agentId, voice) {
   if (typeof agentId !== 'string' || !/^[A-Za-z0-9_-]{1,256}$/.test(agentId)) throw new Error(rokText('请选择 Bot。', 'Choose a Bot.'));
-  const value = await request('/local/voice/session', { agentId, audioProcessing: 'native-aec-v1' }, timeout(15000));
+  // `voice` is the caller's call setting for this Bot (desktop/voice-call-settings.js requestVoice).
+  const value = await request('/local/voice/session', { agentId, audioProcessing: 'native-aec-v1', ...(voice ? { voice } : {}) }, timeout(15000));
   const expires = value?.expiresAtUnixSeconds;
   if (typeof value?.clientSecret !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(value.clientSecret) ||
       typeof value.websocketUrl !== 'string' || new URL(value.websocketUrl).pathname !== '/local/voice/realtime' ||

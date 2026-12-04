@@ -437,7 +437,7 @@ test('web/client/bridge.js guards navObserver against self-triggered class mutat
   const bridge = readFileSync(path.resolve(HERE, '../../web/client/bridge.js'), 'utf8');
   const start = bridge.indexOf('const settingsNavUi =');
   assert.ok(start > 0, 'settingsNavUi block present in web/client/bridge.js');
-  const block = bridge.slice(start, start + 900);
+  const block = bridge.slice(start, start + 1400);
   assert.match(block, /takeRecords/, 'web/client/bridge.js drains MutationObserver records around sync()');
   assert.match(block, /documentElement/, 'web/client/bridge.js ignores self-mutations on documentElement');
 });

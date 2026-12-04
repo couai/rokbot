@@ -1,15 +1,15 @@
 {
-  "version": "1.3.0",
+  "version": "1.7.0",
   "architecture": "arm64",
   "debianArchitecture": "arm64",
   "archive": {
-    "url": "https://downloads.cursor.com/grokbot/stable/bfb372966cec77c6ec2750957965f2a2268da17d/linux/arm64/grok-bot_1.3.0_arm64.deb",
-    "bytes": 114013936,
-    "sha256": "f9168a4a6182201a24977c18f42751cd964f8daf300289333c37c4f0baf40ed3"
+    "url": "https://downloads.cursor.com/grokbot/stable/6a60430c0dc190e5160df6a7fc69e7d674205e1f/linux/arm64/grok-bot_1.7.0_arm64.deb",
+    "bytes": 115207376,
+    "sha256": "5728317649730dc2baa5176872b2742a5af61bdb3f4256fda1438c685be46095"
   },
   "binSha256": "96e7f6a29c1b950873ebc847a771208b6a24655ff68da04cfbdfab0d1c6e415e",
-  "asarSha256": "1ff460cb559ba047f715990e1d29073d806f965e11c681a699a680e6af816cb6",
-  "asarHeaderSha256": "9ef17f3fe3e8ec7454ce4757131df261012c7a3e1f35cbed259a1c90f0f4f01b",
-  "preloadSha256": "e85046e06d5dc2834bd478af3f0b2e54d983c0ca847bd6e1636491a6252647d9",
-  "vncPreloadSha256": "4875cd8f20c2398f818b43674490bb23c223c9e06031159a57a0ce2f3e2a1487"
+  "asarSha256": "aa926ac470a4631fe7605b642772bf7f6b768695ef4e3e730a732734f87500ae",
+  "asarHeaderSha256": "41fe4aeab01211a051d0558067cce0c142cdb734707a0701ff2e140de3e933f1",
+  "preloadSha256": "05d433e6ef2a9acda36c472c042b1d9594979018a9f762659854962a25077ebf",
+  "vncPreloadSha256": "3db9333e60c937c4f81f8526107b1d2e507f69182ecd9894513cc34f0e46a86c"
 }

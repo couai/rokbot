@@ -179,7 +179,7 @@ More options, offline installs and split deployments are in the [Deployment Guid
 
 - Without `--source`, the desktop and web tools download the pinned official installer and verify its size and SHA-256. The desktop tools need Node.js 22.12+.
 - You supply the official Android and iOS packages yourself: the Android package can be obtained from [APKPure](https://apkpure.com/grok-bot/ai.x.grok.bot) and the iOS package (IPA) from [IPA Filezone](https://ipafilezone.com/app/x-corp/grok-bot/6794501026).
-- Once a client is installed, create a 6-digit pairing code under **Devices & notifications** in the admin console and enter the Host address and the code in the client.
+- Once a client is installed, create a 6-digit pairing code under **Computers & devices → Devices & pairing** in the admin console and enter the Host address and the code in the client.
 - Later upgrades can go through the Host: the admin uploads the new installer under **Client updates** and publishes it. Paired desktop and Android clients then check, verify and upgrade by themselves; iOS installs through `itms-services` or an AltStore / SideStore source.
 
 Supported official versions, per-platform options and signing details are in [Getting the Clients](docs/clients.en.md).
@@ -190,13 +190,13 @@ Supported official versions, per-platform options and signing details are in [Ge
 Open a group for the details and screenshots.
 
 <details>
-<summary><img src="docs/images/icons/server.svg" width="18" height="18" alt="" /> <strong>Self-hosting & Data</strong>: your data and API keys stay on your machine; pick any model, six scenario routes with fallbacks</summary>
+<summary><img src="docs/images/icons/server.svg" width="18" height="18" alt="" /> <strong>Self-hosting & Data</strong>: your data and API keys stay on your machine; pick any model, seven scenario routes with fallbacks</summary>
 
 <img src="site/img/admin-models.webp" width="420" align="right" alt="Admin console Models & clients → Models page: providers, profiles and default route" />
 
 - **Your data stays on your machine:** the Host and the execution desktop run in Docker on your server; chats, files, settings and API keys live on local volumes, and telemetry is off on every client.
 - **Choose your own models:** works with OpenAI Chat Completions, OpenAI Responses and Anthropic Messages, so you decide which provider and model to use.
-- **Per-scenario model routing:** input suggestions, context compaction, memory extraction, auto-review, sub-agents and routines can each use their own model and reasoning effort, and any single Bot can have its own model too.
+- **Per-scenario model routing & force reload:** input suggestions, context compaction, memory extraction, auto-review, sub-agents, routines and proactive reminders can each use their own model and reasoning effort, and any single Bot can have its own model too; pending model changes support force-applying reloads.
 - **Automatic fallback when the main model fails:** each route takes up to 8 fallback models; on error RokBot switches automatically, and never swaps models in the middle of a reply that has started streaming.
 - **Migrate from Grok Bot:** read the local Grok Bot data in one click, or copy a migration prompt so Grok Bot exports its memories, skills and routines; review, then import, as often as you like without duplicates. See the [migration guide](docs/migrate-from-grokbot.md) (Chinese).
 - **Grouped & polished admin console:** organized into 5 sidebar groups (`Daily`, `Bot`, `Computers & devices`, `Models & clients`, `System`) across 24 top-level pages with at most 2 tabs per page (Voice, Images & video, Web tools, and Users each get their own page); each page loads only its own modules and collapses into a menu on narrow screens.
@@ -214,15 +214,15 @@ Open a group for the details and screenshots.
 </details>
 
 <details>
-<summary><img src="docs/images/icons/users.svg" width="18" height="18" alt="" /> <strong>Multi-user & 3-tier Box Modes</strong>: share one Host with per-user isolation, invite links and reversible rollback</summary>
+<summary><img src="docs/images/icons/users.svg" width="18" height="18" alt="" /> <strong>Multi-user, Fine-grained Permissions & 3-tier Box Modes</strong>: per-user policies, web multi-account vault and reversible rollback</summary>
 
 <img src="site/img/admin-tenant-users.webp" width="420" align="right" alt="Admin console System → Users list and per-user Box status" />
 
 - **How to enable:** on the first boot after upgrading to the multi-tenant Host, existing Bots, memories and libraries migrate idempotently into the primary administrator (`default`). Open **System → Users** in the admin console to add users, create invite links and switch Box allocation modes live without restarting the Host.
 - **How members join and role boundaries:**
   - The administrator creates accounts directly (picking `member` / `admin` and a Box preset) or issues a **single-use invite link** (`/invite/<token>`) so a member can set their own username and password; the admin can also issue per-user 6-digit pairing codes.
-  - Members sign in to the web client (`/web/login`), desktop or mobile apps with username/password or a pairing code and can change their own password; **members cannot sign in to the Host admin console** (returns 403 `member-console-closed` with a link to `/web/login`).
-  - Members inherit Host-level model, media and voice settings read-only (`/local/model` and Instabox onboarding reject member calls with 403); any cross-user access to another person's Bots, chats, memories or transcripts returns **404**.
+  - Members sign in to the web client (`/web/login`), desktop or mobile apps with username/password or a pairing code and can change their own password; the web client includes a multi-account vault for switching accounts and mobile gestures/login aligned with Android; **members cannot sign in to the Host admin console** (returns 403 `member-console-closed` with a link to `/web/login`).
+  - Members inherit Host-level settings by default, and administrators can configure per-user permissions (such as voice calls and model switching), virtual computer access and per-user model policies under **System → Users**; any cross-user access to another person's Bots, chats, memories or transcripts returns **404**.
 - **Choosing a Box mode:**
   - `shared` (resource-saving): one shared container (`rokbot-tenant-box-shared`) backed by a named volume `/data/users` (`0711`), deterministic non-root POSIX UIDs (`20000–59999`) and `0700` per-user directories enforced by the Linux kernel.
   - `per-user` (default): starts an on-demand container and isolated Docker bridge network per user with `2C4G` (`standard`) / `4C8G` (`high`) quotas, idle auto-stop and a concurrency cap (`maxRunning`); stopping a Box or deleting a user cleans up both the container and its network.
@@ -242,33 +242,73 @@ Open a group for the details and screenshots.
 </details>
 
 <details>
-<summary><img src="docs/images/icons/devices.svg" width="18" height="18" alt="" /> <strong>Every Platform</strong>: web, Mac, Windows, Linux, Android and iOS on one Host</summary>
+<summary><img src="docs/images/icons/devices.svg" width="18" height="18" alt="" /> <strong>Every Platform & 1.7.0 Upgrade</strong>: Desktop & Web 1.7.0, Web multi-account & mobile parity with Android, new Windows installer</summary>
 
 <img src="site/img/desktop-chat.webp" width="420" align="right" alt="Desktop chat window" />
 
 - **Six platforms:** web, Mac, Windows, Linux (x64 / arm64), Android and iOS all connect to one Host, so a task you start on your computer can be followed on your phone.
-- **Desktop auto-update:** desktop 1.3.3 checks for new versions through Client updates on your own Host and supports delta updates that only download what changed.
-- **Android upgrades in place:** Android releases are all signed with the RokBot release key, so a new version installs over the old one without uninstalling.
-- **Native Android client:** native screens plus system share, a native image viewer and multi-select batch saving to the gallery.
+- **Desktop 1.7.0 & delta auto-update:** macOS, Windows and Linux desktop bases are upgraded to **1.7.0** (with a redesigned Windows setup wizard and smooth wheel forwarding from the floating composer dock), checking for new versions through Client updates on your own Host with delta patches since 1.3.3.
+- **Web multi-account & mobile parity:** the web client adds a multi-account vault with unified account/connection switching, and aligns its mobile layout, gesture navigation and login flow with Android.
+- **Android upgrades in place:** Android releases (`1.27.0-rokbot.6`) are all signed with the RokBot release key, so a new version installs over the old one without uninstalling, with native screens, system share and a native image viewer.
 
 <br clear="right" />
+
+<table>
+  <tr>
+    <td align="center"><img src="docs/images/windows-installer/wizard-phases.png" width="300" alt="Redesigned Windows setup wizard showing phase progress" /><br /><sub>Windows setup wizard</sub></td>
+    <td align="center"><img src="docs/images/readme/web-settings-main.webp" width="300" alt="Web 1.7.0 General settings, account/connection switcher and Bot avatars" /><br /><sub>Web 1.7.0 settings &amp; account switcher</sub></td>
+    <td align="center"><img src="docs/images/readme/web-login-mobile.webp" width="140" alt="Web mobile login matching the Android layout" /><br /><sub>Web mobile parity with Android</sub></td>
+  </tr>
+</table>
 
 </details>
 
 <details>
-<summary><img src="docs/images/icons/message.svg" width="18" height="18" alt="" /> <strong>Chat Experience</strong>: suggestions, inline completion, voice, image generation, uploads of any size</summary>
+<summary><img src="docs/images/icons/message.svg" width="18" height="18" alt="" /> <strong>Chat Experience</strong>: suggestions, inline completion, streaming voice, image generation, uploads of any size</summary>
 
 - **Input suggestions:** when the composer has focus, suggestions written from the current conversation appear above it and send with one tap; a blank chat shows only your quick phrases, which live on the Host and sync across clients. Turn the bar off entirely, or only the AI-generated part.
 - **Inline completion:** gray ghost text suggests the rest of the sentence as you type; press Tab or the Right Arrow to accept. IME-aware, and it has its own switch.
 - **Fast, and never from the wrong Bot:** suggestions are kept per Bot and prefetched after each Bot reply, so focus-to-suggestion time dropped from about 1960 ms to about 165 ms; a shimmer shows while they generate, and the settings sit at the top level of Settings.
 - **Uploads without a size limit:** files between your computer and the Bot's workspace are streamed in chunks, with no per-file size limit by default.
-- **Voice:** voice input and voice calls, with speech recognition and synthesis on services you configure.
-- **Image generation:** image and video generation each take their own model, results come back as attachments, and you can batch-download several at once.
+- **Image generation:** image and video generation each take their own model, results come back as attachments, and the desktop media viewer supports batch download.
 
 <table>
   <tr>
     <td align="center"><img src="docs/images/readme/android-suggestions.webp" width="200" alt="Android client input suggestions above the composer" /><br /><sub>Input suggestions</sub></td>
     <td align="center"><img src="site/img/android-image-generation.webp" width="200" alt="Android client chatting with a design Bot that generates images" /><br /><sub>Image generation</sub></td>
+  </tr>
+</table>
+
+</details>
+
+<details>
+<summary><img src="docs/images/icons/message.svg" width="18" height="18" alt="" /> <strong>Streaming Voice Calls & Live Tuning</strong>: sentence-chunked prefetch TTS, live voice/speed picker, VAD hysteresis and mic AGC</summary>
+
+- **Sentence-chunked prefetch TTS:** as the model streams text deltas during a voice call, an internal SSE channel (`voice-call-stream`) splits clauses into sentence-sized synthesis jobs with prefetching, cutting first-audio latency while skipping empty-response retries on voice-call turns.
+- **Fallback caching & smooth playback:** `VoiceSynthesis` remembers WAV-to-PCM fallbacks per provider/endpoint/model, coalesces tiny upstream chunks with a `240 ms` initial jitter buffer, and preserves native WAV sample rates for per-voice previews.
+- **VAD hysteresis & mic AGC:** `VoiceActivity` uses onset/hold hysteresis to avoid clipping soft syllables, `normalizeAsrPcm` lifts quiet non-AGC speech conservatively, and Desktop/Web enable Chromium `autoGainControl: true` on voice calls by default.
+- **Live call-bar controls & Android entry:** click the call-bar gear to pick voice and speaking speed per Bot live, and Android 1.27 enables the voice-call entry by default.
+
+<table>
+  <tr>
+    <td align="center"><img src="docs/images/readme/web-voice-call-settings.webp" width="380" alt="Web call-bar gear tray picking per-Bot voice and speaking speed live" /><br /><sub>Live call-bar voice &amp; speed picker</sub></td>
+    <td align="center"><img src="site/img/admin-voice.webp" width="380" alt="Admin console voice providers and multi-voice candidate catalog" /><br /><sub>Admin console voice catalog</sub></td>
+  </tr>
+</table>
+
+</details>
+
+<details>
+<summary><img src="docs/images/icons/bot.svg" width="18" height="18" alt="" /> <strong>Task Progress Capsule & Proactive Check-ins</strong>: Muse-style floating capsule, live activity, stop-turn cleanup and quiet hours</summary>
+
+- **Muse-style task progress capsule:** desktop, web and Android show a collapsible floating capsule in the header with a visibility toggle, accurate active task counts and live execution summaries; stopping or canceling a turn cleans up unfinished tracked tasks automatically.
+- **Persona-adaptive proactive interactions:** `proactive-engine` lets Bots perform background check-ins adapted to their persona; desktop, web, Android settings and Bot details support global/per-Bot quiet hours and one-click test check-ins.
+- **Dedicated scenario route:** **Models** adds a 7th scenario route (`proactive`) so background check-ins can use a fast, lightweight model.
+
+<table>
+  <tr>
+    <td align="center"><img src="docs/images/readme/web-task-capsule.webp" width="380" alt="Header Muse-style task progress capsule popover with live activity summary" /><br /><sub>Muse-style task progress capsule</sub></td>
+    <td align="center"><img src="docs/images/readme/web-proactive-settings.webp" width="380" alt="Proactive check-in settings, quiet hours and recent history" /><br /><sub>Proactive check-ins &amp; quiet hours</sub></td>
   </tr>
 </table>
 
@@ -304,7 +344,7 @@ Open a group for the details and screenshots.
 
 - **Memory:** a Bot can update and recall its long-term memory on your own Host.
 - **Routines:** a Bot can edit its own routines and check their run history.
-- **Tracked tasks:** progress and results of tracked tasks show up in the conversation.
+- **Task progress capsule & proactive check-ins:** desktop, web and Android feature a Muse-style floating task progress capsule (collapsible, toggleable, showing live execution summaries and clearing stopped tasks on cancel) alongside persona-adaptive proactive interactions and quiet hours.
 - **Profile edits:** a Bot can update its own profile.
 - **Skill writing:** a Bot can write and update its own skills.
 - **New Bots:** a Bot can create new agents directly.
@@ -335,10 +375,10 @@ Open a group for the details and screenshots.
 <details>
 <summary><img src="docs/images/icons/palette.svg" width="18" height="18" alt="" /> <strong>RokBot's Own Design</strong>: RokBot’s own controls, animated avatars and icons</summary>
 
-- **RokBot's own pickers and controls:** native system drop-downs on model routing pages are replaced by RokBot-style menus, shown as bottom sheets on Android.
+- **RokBot's own pickers and controls:** settings and Bot details use official-styled `Select`, `Button` and `Section` components, shown as bottom sheets on Android.
 - **Light and dark themes:** menus, bottom sheets and settings follow the system theme and the Chinese or English interface.
 - **Animated avatars:** Bots use RokBot animated avatars by default, across 26 shapes, with an in-app style switcher.
-- **Unified icons:** the desktop, in-app and About page icons all use the RokBot mark.
+- **Unified icons & About page:** the desktop, in-app and standalone About / Disclaimer / GitHub links page all use the RokBot mark.
 
 <table>
   <tr>
@@ -350,7 +390,7 @@ Open a group for the details and screenshots.
 </details>
 
 <details>
-<summary><img src="docs/images/icons/monitor.svg" width="18" height="18" alt="" /> <strong>Remote Computer & Local Execution</strong>: a Linux desktop for the Bot, plus your own computer once you approve</summary>
+<summary><img src="docs/images/icons/monitor.svg" width="18" height="18" alt="" /> <strong>Remote Computer, Multi-Box Registry & Instabox</strong>: per-Bot cloud/local desktop routing, no-box mode and local control</summary>
 
 <img src="site/img/desktop-live-vnc.webp" width="420" align="right" alt="Desktop client watching and taking over the Bot's computer live" />
 
@@ -379,7 +419,7 @@ Open a group for the details and screenshots.
 
 </details>
 
-See [docs/features.en.md](docs/features.en.md) for the full feature guide, [Screenshots](docs/screenshots.en.md) for more screens, and the [2026-12-03 release notes](docs/releases/2026-12-03.md) (Chinese) for recent changes.
+See [docs/features.en.md](docs/features.en.md) for the full feature guide, [Screenshots](docs/screenshots.en.md) for more screens, and the [2026-12-05 release notes](docs/releases/2026-12-05.md) (Chinese) for recent changes.
 
 ## New Directions & Roadmap
 
@@ -395,11 +435,14 @@ See [docs/features.en.md](docs/features.en.md) for the full feature guide, [Scre
 
 | Area | Official app | ProkBot | prokbot-plus | RokBot |
 | --- | --- | --- | --- | --- |
-| Hosting & data | Official cloud | Self-hosted Docker | Self-hosted, with ARM64 and backup/restore | Self-hosted with source build or your own images |
-| Model routing | Official models only | Bring your own model | Per-Bot routes and fallbacks | 6 scenario routes, up to 8 fallbacks each |
-| Clients | Official apps | macOS, iOS | Adds Windows and web | Six platforms, adds Linux and native Android |
-| Chat & Bots | Official cloud features | Core chat and cloud desktop | App catalog, webhooks, usage stats | Input suggestions and completion, local canvas, usage reports, self-managing Bots, native group creation |
-| Privacy | Official account and telemetry | Telemetry off | Telemetry off | Telemetry off everywhere, write-only API keys |
+| Hosting & admin console | Official cloud | Self-hosted Docker | Self-hosted, with ARM64 and backup/restore | Self-hosted source or image builds, 5-group/24-page admin console and diagnostics |
+| Multi-user & permissions | Single account | Single user | Single user | Per-user isolation, single-use invite links, per-user permissions & model policies, reversible rollback |
+| Execution computers (Box) | Official cloud | Single Docker container | Single Docker container | 3-tier tenant Box (shared/per-user/pool), multi-Box registry, per-Bot binding or no-box, one-click Instabox |
+| Model routing & usage | Official models only | Bring your own model | Per-Bot routes and fallbacks | 7 scenario routes (incl. proactive) with up to 8 fallbacks, force model reload, TTFT/throughput & CSV usage |
+| Tasks & proactive collaboration | Official cloud | None | None | Muse-style task progress capsule (toggleable & stop-turn cleanup) + persona-adaptive proactive check-ins & quiet hours |
+| Clients & updates | Official apps | macOS, iOS | Adds Windows and web | Six platforms (adds Linux & native Android 1.27), desktop 1.7.0 delta auto-update, Web multi-account & mobile parity |
+| Chat & Bots | Official cloud features | Core chat and cloud desktop | App catalog, webhooks, usage stats | Input suggestions & completion, local canvas, self-managing Bots, 6-Bot group chats, local file/GUI control |
+| Privacy & security | Official account and telemetry | Telemetry off | Telemetry off | Telemetry off everywhere, write-only API keys, log redaction & symlink-safe local read guards |
 
 ## Documentation
 
@@ -418,6 +461,7 @@ See [docs/features.en.md](docs/features.en.md) for the full feature guide, [Scre
 | [docs/clients.en.md](docs/clients.en.md) | Supported versions, per-platform build commands and Host distribution |
 | [docs/architecture-overview.en.md](docs/architecture-overview.en.md) | Architecture overview |
 | [docs/faq.en.md](docs/faq.en.md) | FAQ and distribution/compliance notes |
+| [docs/releases/2026-12-05.md](docs/releases/2026-12-05.md) | 2026-12-05 release notes (Desktop & Web 1.7.0, streaming voice calls & AGC, task progress capsule & proactive check-ins, per-user permissions, Web mobile parity) (Chinese) |
 | [docs/releases/2026-12-03.md](docs/releases/2026-12-03.md) | 2026-12-03 release notes (5-group/24-page admin nav & visual polish, multi-Box per-Bot routing/no-box, image & context latency, client fixes) (Chinese) |
 | [docs/releases/2026-12-02.md](docs/releases/2026-12-02.md) | 2026-12-02 release notes (multi-tenant, 3-tier Box modes, Instabox, external Tailcat, client fixes) (Chinese) |
 | [docs/AGENT_DEPLOY.en.md](docs/AGENT_DEPLOY.en.md) | Deployment runbook for AI coding agents |

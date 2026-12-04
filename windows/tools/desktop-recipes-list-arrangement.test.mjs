@@ -33,7 +33,7 @@ function eventTarget() {
 function load({ storage = memoryStorage(), window = eventTarget() } = {}) {
   const context = vm.createContext({
     localStorage: storage, window, grokText: zh, JSON,
-    X: { useSyncExternalStore: (subscribe, getSnapshot) => getSnapshot(), useMemo: fn => fn() },
+    Z: { useSyncExternalStore: (subscribe, getSnapshot) => getSnapshot(), useMemo: fn => fn() },
   });
   context.globalThis = context;
   vm.runInContext(source, context);
@@ -131,7 +131,7 @@ test('the choice and folded groups persist, and follow other tabs', () => {
 
 test('unreadable or missing storage falls back to the official order', () => {
   assert.equal(load({ storage: memoryStorage({ 'rokbot.listArrangement.v1': '{not json' }) }).context.rokListStore().getMode(), 'default');
-  const context = vm.createContext({ window: null, X: {}, grokText: zh });
+  const context = vm.createContext({ window: null, Z: {}, grokText: zh });
   context.globalThis = context;
   Object.defineProperty(context, 'localStorage', { get() { throw new Error('denied'); } });
   vm.runInContext(source, context);
@@ -190,7 +190,7 @@ test('Settings > General switches the arrangement through the shared store', () 
   const context = vm.createContext({
     __rokListArrangement: store, grokText: zh, window: {},
     $: { jsx, jsxs: jsx }, Q: { useSyncExternalStore: (subscribe, getSnapshot) => getSnapshot() },
-    Wn: 'Section', X: 'Row', He: 'Toggle', K: 'Button', L: {}, vr: {},
+    qn: 'Section', X: 'Row', q: 'Toggle', J: 'Button', bt: {}, vr: {},
   });
   context.globalThis = context;
   vm.runInContext(generalPane, context);
@@ -218,7 +218,7 @@ test('Settings > General switches the arrangement through the shared store', () 
 function loadWithHeader(options) {
   const page = load(options);
   const jsx = (type, props, key) => ({ type, props, key });
-  Object.assign(page.context, { Z: { jsx, jsxs: jsx }, le: 'Tooltip', OT: 'HeaderButton', qA: { newButton: { header: true } } });
+  Object.assign(page.context, { Q: { jsx, jsxs: jsx }, Ym: 'Tooltip', Wf: 'HeaderButton', B5: { newButton: { header: true } } });
   return page;
 }
 const svgParts = glyph => {
@@ -275,7 +275,7 @@ test('the toggle and the Settings switch stay in sync both ways', () => {
   const settings = vm.createContext({
     __rokListArrangement: store, grokText: zh, window: {},
     $: { jsx, jsxs: jsx }, Q: { useSyncExternalStore: (subscribe, getSnapshot) => getSnapshot() },
-    Wn: 'Section', X: 'Row', He: 'Toggle', K: 'Button', L: {}, vr: {},
+    qn: 'Section', X: 'Row', q: 'Toggle', J: 'Button', bt: {}, vr: {},
   });
   settings.globalThis = settings;
   vm.runInContext(generalPane, settings);

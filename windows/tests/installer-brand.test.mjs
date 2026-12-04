@@ -94,3 +94,20 @@ test('the Windows-only sources stay free of the stock grey dialog colours for ne
   assert.equal(/getSysColorBrush\.Call\(colorBtnFace\)/.test(wizard), false);
   assert.ok(joined.includes('brandPaper'));
 });
+
+test('wizard.go calls Win32 RedrawWindow with 4 args and prompts before closing a running app', async () => {
+  const wizard = await read('wizard.go');
+  const main = await read('main.go');
+
+  const calls = wizard.match(/redrawWindow\.Call\(.+/g) ?? [];
+  assert.ok(calls.length >= 6, 'wizard.go should call redrawWindow.Call for progress, phase, hover, and checkbox updates');
+  for (const call of calls) {
+    assert.equal(call.split(',').length, 4, `RedrawWindow expects 4 args, found ${call}`);
+  }
+  assert.match(wizard, /redrawWindow\.Call\(w\.hwnd,\s*0,\s*0,\s*rdwInvalidate\|rdwErase\|rdwUpdNow\|rdwAll\)/);
+
+  assert.match(wizard, /running := inUse\(chosenDir\)/);
+  assert.match(wizard, /自动关闭当前运行的 RokBot 应用/);
+  assert.match(wizard, /automatically close the running RokBot app/);
+  assert.match(main, /正在关闭运行中的 RokBot/);
+});

@@ -52,12 +52,12 @@ const bot = overrides => notificationAgent({
   ...overrides,
 });
 
-async function harness(t) {
+async function harness(t, { protocolLaunch = false, agentId = 'bot-1' } = {}) {
   FakeNotification.created.length = 0;
   const profile = await mkdtemp(path.join(tmpdir(), 'rokbot-notify-'));
   t.after(() => rm(profile, { recursive: true, force: true }));
   const streams = {}, played = [], decisions = [];
-  let agents = [bot()];
+  let agents = [bot({ id: agentId })];
   const settle = async () => { for (let i = 0; i < 30; i++) await new Promise(resolve => setImmediate(resolve)); };
   const until = async predicate => {
     for (let i = 0; i < 200; i++) { if (predicate()) return; await settle(); }
@@ -67,7 +67,7 @@ async function harness(t) {
     config: { server: 'http://127.0.0.1:1', token: 't' }, profile, Notification: FakeNotification,
     openAgent: () => {}, onUnauthorized: () => {}, sounds: { play: sound => played.push(sound), stop() {} },
     command: async () => agents, getWindow: () => null, reportDecision: item => decisions.push(item),
-    now: () => 1_000, subscribe: fakeSubscribe(streams),
+    now: () => 1_000, subscribe: fakeSubscribe(streams), protocolLaunch,
   });
   t.after(() => notices.stop());
   await until(() => streams['/events'] && streams['/local/notification-settings/events']);
@@ -78,7 +78,7 @@ async function harness(t) {
   return {
     notices, played, decisions, profile,
     async reply(preview = 'second reply') {
-      agents = [bot({ lastMessageId: 'm-2', lastMessagePreview: preview, snapshotSeq: 2 })];
+      agents = [bot({ id: agentId, lastMessageId: 'm-2', lastMessagePreview: preview, snapshotSeq: 2 })];
       streams['/events'].send({ channel: 'agents', payload: { agents } });
       await settle();
     },
@@ -121,4 +121,21 @@ test('unknown sounds or a non-boolean switch are rejected', async t => {
   const { notices } = await harness(t);
   await assert.rejects(notices.setPreferences({ sound: 'nope', playSound: true }), /Invalid notification preferences/);
   await assert.rejects(notices.setPreferences({ sound: 'ping-1-open-blip', playSound: 'yes' }), /Invalid notification preferences/);
+});
+
+test('protocolLaunch adds Windows protocol-activation toastXml only for valid agent links', async t => {
+  const enabled = await harness(t, { protocolLaunch: true, agentId: 'bot-1' });
+  await enabled.reply('ready');
+  const toastWithXml = FakeNotification.created.at(-1);
+  assert.match(toastWithXml.options.toastXml, /activationType="protocol"/);
+  assert.match(toastWithXml.options.toastXml, /launch="rokbot-local:\/\/agent\/bot-1"/);
+  assert.match(toastWithXml.options.toastXml, /<audio silent="true"\/>/);
+
+  const disabled = await harness(t, { protocolLaunch: false, agentId: 'bot-1' });
+  await disabled.reply('ready');
+  assert.equal(FakeNotification.created.at(-1).options.toastXml, undefined);
+
+  const invalidId = await harness(t, { protocolLaunch: true, agentId: 'bad id?x=1' });
+  await invalidId.reply('ready');
+  assert.equal(FakeNotification.created.at(-1).options.toastXml, undefined);
 });

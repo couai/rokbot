@@ -74,27 +74,26 @@ test('an explicit installer, payload or install directory selects its release on
   await assert.rejects(windowsReleaseFor(undefined, []), /No Windows releases/);
 });
 
-test('this repository builds Windows 1.3.0 (recommended) and 1.6.0/1.2.3/0.71.2 (fallbacks) with distinct pins', async () => {
+test('this repository builds Windows 1.7.0 (recommended) and 1.3.0/1.2.3/0.71.2 (fallbacks) with distinct pins', async () => {
   const releases = await windowsReleases();
-  assert.deepEqual(releases.map(({ supported }) => supported.version), ['1.3.0', '1.6.0', '1.2.3', '0.71.2']);
+  assert.deepEqual(releases.map(({ supported }) => supported.version), ['1.7.0', '1.3.0', '1.2.3', '0.71.2']);
   const digests = releases.flatMap(({ supported }) => [supported.archive.sha256, supported.payload.sha256, supported.asarSha256]);
   assert.equal(new Set(digests).size, digests.length);
   for (const { directory, supported } of releases) {
     assert.equal(supported.architecture, 'x64');
     assert.ok(supported.archive.url.endsWith(`/win32-x64/${supported.version}/Grok_Bot_${supported.version}_Setup.exe`), supported.version);
     for (const name of ['recipes/manifest.json', 'notification-policy.json']) await fs.access(path.join(directory, name));
-    // 1.6.0 keeps its pins in a flat 1.6.0.supported.json next to its 1.6.0/ recipes directory.
     assert.ok(releases.every(({ recipesDir }) => recipesDir), `${supported.version} should keep recipes`);
   }
   for (const key of ['exeSha256', 'asarSha256', 'asarHeaderSha256', 'preloadSha256', 'vncPreloadSha256']) {
-    assert.match(releases[0].supported[key] ?? '', /^[0-9a-f]{64}$/, `1.3.0 missing ${key}`);
+    assert.match(releases[0].supported[key] ?? '', /^[0-9a-f]{64}$/, `1.7.0 missing ${key}`);
   }
-  assert.equal((await selectWindowsRelease({ version: '1.6.0' })).supported.version, '1.6.0');
+  assert.equal((await selectWindowsRelease({ version: '1.3.0' })).supported.version, '1.3.0');
   assert.equal((await selectWindowsRelease({ version: '1.2.3' })).supported.version, '1.2.3');
   assert.equal((await selectWindowsRelease({ version: '0.71.2' })).supported.version, '0.71.2');
-  assert.equal((await selectWindowsRelease({})).supported.version, '1.3.0');
-  await assert.rejects(selectWindowsRelease({ version: '0.70.0' }), /不支持 Grok Bot 0\.70\.0。可用版本：1\.3\.0、1\.6\.0、1\.2\.3、0\.71\.2。/);
-  await assert.rejects(selectWindowsRelease({ version: '1.3.0', accepted: ['0.71.2'] }), /可用版本：0\.71\.2。/);
+  assert.equal((await selectWindowsRelease({})).supported.version, '1.7.0');
+  await assert.rejects(selectWindowsRelease({ version: '0.70.0' }), /不支持 Grok Bot 0\.70\.0。可用版本：1\.7\.0、1\.3\.0、1\.2\.3、0\.71\.2。/);
+  await assert.rejects(selectWindowsRelease({ version: '1.7.0', accepted: ['0.71.2'] }), /可用版本：0\.71\.2。/);
   await assert.rejects(fs.access(new URL('windows/patchers/desktop/known-unsupported.json', repo)), { code: 'ENOENT' });
 });
 
@@ -105,18 +104,18 @@ test('an unknown explicit installer is explained in both languages without any f
   t.after(() => { for (const read of reads) read.mock.restore(); syncBuiltinESMExports(); });
 
   const cause = new Error(MISMATCH);
-  await assert.rejects(withInstallerDiagnostic(Promise.reject(cause), 'C:\\Downloads\\Setup.EXE', supported, ['1.3.0', '1.2.3', '0.71.2']), error => {
+  await assert.rejects(withInstallerDiagnostic(Promise.reject(cause), 'C:\\Downloads\\Setup.EXE', supported, ['1.7.0', '1.2.3', '0.71.2']), error => {
     assert.equal(error.cause, cause);
     assert.match(error.message, /未进入配对/);
-    assert.ok(error.message.includes('官方 Grok Bot 1.3.0（推荐）、1.2.3 或 0.71.2 Windows x64 安装包'));
+    assert.ok(error.message.includes('官方 Grok Bot 1.7.0（推荐）、1.2.3 或 0.71.2 Windows x64 安装包'));
     assert.match(error.message, /The version and origin of this file are unverified\. Pairing did not run\./);
-    assert.ok(error.message.includes('Grok Bot 1.3.0 (recommended), 1.2.3 or 0.71.2 Windows x64 installer'));
-    assert.ok(error.message.includes('Omit --source to fetch the exact supported Grok Bot 1.3.0 Windows x64 installer'));
+    assert.ok(error.message.includes('Grok Bot 1.7.0 (recommended), 1.2.3 or 0.71.2 Windows x64 installer'));
+    assert.ok(error.message.includes('Omit --source to fetch the exact supported Grok Bot 1.7.0 Windows x64 installer'));
     assert.match(error.message, /No need to uninstall your existing app/);
     return true;
   });
   await assert.rejects(withInstallerDiagnostic(Promise.reject(cause), 'Setup.exe', supported), error =>
-    error.message.includes('1.3.0 (recommended) Windows x64') && !error.message.includes('0.71.2'));
+    error.message.includes('1.7.0 (recommended) Windows x64') && !error.message.includes('0.71.2'));
   // Success, other errors, and sources that are not an installer pass through unchanged.
   assert.equal(await withInstallerDiagnostic(Promise.resolve('payload'), 'Setup.exe', supported), 'payload');
   for (const [source, error] of [[null, cause], ['app-64.7z', cause], ['C:\\install', cause], ['Setup.exe', new Error('EACCES')],

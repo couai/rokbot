@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { anthropicUsage } from '../runtime/anthropic-messages.mjs';
-import { recordUsage, todayUsage, usageCounts, usageSummary, USAGE_PERIODS } from '../runtime/usage-ledger.mjs';
+import { ledgerRows, recordUsage, todayUsage, usageCounts, usageSummary, USAGE_PERIODS } from '../runtime/usage-ledger.mjs';
 
 const row = (id, at, model, input, output, extra = {}) =>
   JSON.stringify({ id, at, model, kind: 'chat', input, output, total: input + output, cached: 0, reasoning: 0, ...extra }) + '\n';
@@ -210,4 +210,23 @@ test('usageCounts reads Magpie prompt_tokens_details.cache_write_tokens without 
   // The ephemeral 5m/1h breakdown still wins when it is larger.
   assert.equal(usageCounts({ ...write, cache_creation: { ephemeral_5m_input_tokens: 11000, ephemeral_1h_input_tokens: 196 } }).cacheWrite, 11196);
   assert.equal(usageCounts({ ...write, cache_creation: { ephemeral_5m_input_tokens: 100, ephemeral_1h_input_tokens: 0 } }).cacheWrite, 11195);
+});
+
+test('recordUsage and ledgerRows preserve ttftMs and generationMs when provided', async t => {
+  const directory = await ledger(t, {});
+  const at = new Date('2026-11-25T07:00:00Z');
+  await recordUsage(directory, {
+    raw: { prompt_tokens: 1000, completion_tokens: 200 },
+    model: 'deepseek-v4.1-flash',
+    durationMs: 3200.4,
+    ttftMs: 1200.6,
+    generationMs: 1999.7,
+    status: 'ok',
+    at,
+  });
+  const entry = await ledgerRows(join(directory, '2026-11-25.jsonl'));
+  assert.equal(entry.rows.length, 1);
+  assert.equal(entry.rows[0].durationMs, 3200);
+  assert.equal(entry.rows[0].ttftMs, 1201);
+  assert.equal(entry.rows[0].generationMs, 2000);
 });

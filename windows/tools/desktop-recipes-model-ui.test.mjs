@@ -326,6 +326,13 @@ async function startModelTestServer() {
         return send(400, { error: err.message });
       }
     }
+    if (req.url === '/local/model/reload/force' && req.method === 'POST') {
+      if (reload?.status !== 'waiting') {
+        return send(409, { error: 'No model configuration is waiting to be applied.', code: 'reload-not-waiting' });
+      }
+      reload = { ...reload, forceRequestedAt: new Date().toISOString() };
+      return send(202, { ok: true, reload });
+    }
     return send(404, { error: 'Not found' });
   });
 
@@ -357,6 +364,7 @@ async function startModelTestServer() {
     updateModelConfig: payload => httpLocalBot._req('/local/model', 'PUT', payload),
     fetchModelCatalog: payload => httpLocalBot._req('/local/model/catalog', 'POST', payload),
     testModelConfig: payload => httpLocalBot._req('/local/model/test', 'POST', payload),
+    forceReloadModel: payload => httpLocalBot._req('/local/model/reload/force', 'POST', payload ?? {}),
   };
 
   return {
@@ -396,10 +404,23 @@ async function loadExtensionsInVm(harness, localBot, dashboard = {}) {
     Body: ({ children }) => harness.JSX.jsx('div', { children }),
     Action: ({ children, ...p }) => harness.JSX.jsx('button', { ...p, children }),
   };
-  const Section = ({ children, title, anchorId, titleAccessory }) => harness.JSX.jsxs('section', { 'data-anchor': anchorId, children: [title ? harness.JSX.jsx('h3', { children: title }) : null, titleAccessory ?? null, children] });
+  const Section = ({ children, title, anchorId, titleAccessory, footer }) => harness.JSX.jsxs('section', { 'data-anchor': anchorId, children: [title ? harness.JSX.jsx('h3', { children: title }) : null, titleAccessory ?? null, children, footer ?? null] });
   const Row = ({ children, label, description }) => harness.JSX.jsxs('div', { 'data-row': label, children: [label, description, children] });
   const Button = ({ children, ...p }) => harness.JSX.jsx('button', { type: 'button', ...p, children });
   const Toggle = ({ isChecked, onToggle, label }) => harness.JSX.jsx('input', { type: 'checkbox', checked: isChecked, 'aria-label': label, onChange: onToggle });
+  const Select = ({ options = [], value, onValueChange, placeholder, disabled, 'aria-label': ariaLabel }) => harness.JSX.jsxs('div', {
+    'data-sand-select': '1',
+    role: 'combobox',
+    'aria-label': ariaLabel,
+    'aria-disabled': disabled ? 'true' : undefined,
+    value,
+    options,
+    onValueChange,
+    children: [
+      harness.JSX.jsx('span', { children: (options.find(o => o.value === value)?.label) || placeholder || '' }),
+      ...options.map(o => harness.JSX.jsx('span', { 'data-option': o.value, children: o.label }, o.value)),
+    ],
+  });
   const Text = ({ children, ...p }) => harness.JSX.jsx('span', { ...p, children });
   const lD = ({ title, body, actions, sentiment, dismiss }) => harness.JSX.jsxs('div', {
     'data-sand-banner': sentiment,
@@ -429,8 +450,8 @@ async function loadExtensionsInVm(harness, localBot, dashboard = {}) {
   const gpCtx = vm.createContext({
     ...sharedGlobals,
     grokText: i18nCtx.grokText,
-    $: harness.JSX, Q: harness.React, K: Button, He: Toggle, L: Dialog,
-    vr: { actionWeakBorder: {} }, Wn: Section, X: Row,
+    $: harness.JSX, Q: harness.React, J: Button, q: Toggle, bt: Dialog,
+    vr: { actionWeakBorder: {} }, qn: Section, X: Row, rt: Select,
     // rok-usage-dashboard.js draws into a real element; here a stub that calls `dashboard.mount`.
     rokMountUsageDashboard: (element, options) => { dashboard.mounted = { element, options }; dashboard.mount?.(options); return { refresh() {}, destroy() { dashboard.destroyed = true; } }; },
     ROK_USAGE_DASHBOARD_CSS: '.rud{display:grid}',
@@ -452,8 +473,8 @@ async function loadExtensionsInVm(harness, localBot, dashboard = {}) {
   const eaCtx = vm.createContext({
     ...sharedGlobals,
     grokText: i18nCtx.grokText,
-    X: eaReact, Z: harness.JSX, BS: harness.ReactDOM, Yt: () => doc.body,
-    DD: lD, OD: uD, yXr: { passThrough: {} }, MPt: () => null, IN: () => null, Pw: Dialog,
+    Z: eaReact, Q: harness.JSX, fg: harness.ReactDOM, oc: () => doc.body,
+    au: lD, Tu: uD, _Fn: { passThrough: {} }, VWt: () => null, b0: () => null, zp: Dialog,
     __out: eaExports,
   });
   eaCtx.globalThis = eaCtx;
@@ -463,7 +484,7 @@ async function loadExtensionsInVm(harness, localBot, dashboard = {}) {
   const uvCtx = vm.createContext({
     ...sharedGlobals,
     grokText: i18nCtx.grokText,
-    x: harness.JSX, h: Section, oe: Row, te: Button, t: Text, re: { body2: {}, sm: {} },
+    E: harness.JSX, x: Section, fe: Row, g: Button, oe: Text, b: { body2: {}, sm: {} },
     __out: uvExports,
   });
   uvCtx.globalThis = uvCtx;
@@ -473,7 +494,7 @@ async function loadExtensionsInVm(harness, localBot, dashboard = {}) {
   const libCtx = vm.createContext({
     ...sharedGlobals,
     grokText: i18nCtx.grokText,
-    D: harness.React, V: harness.JSX, GrokButton: Button, de: () => null,
+    O: harness.React, V: harness.JSX, GrokButton: Button, de: () => null,
     __out: libExports,
   });
   libCtx.globalThis = libCtx;
@@ -483,7 +504,7 @@ async function loadExtensionsInVm(harness, localBot, dashboard = {}) {
   const compCtx = vm.createContext({
     ...sharedGlobals,
     grokText: i18nCtx.grokText,
-    Q: harness.JSX, $e: Section, Y: Row, W: Button, Ie: { body2: {}, sm: {} },
+    Q: harness.JSX, Qe: Section, Y: Row, P: Button, W: { body2: {}, sm: {} },
     __out: compExports,
   });
   compCtx.globalThis = compCtx;
@@ -552,10 +573,10 @@ test('needsModel banner opens RokModelConfigModal directly without Settings, per
 
   const fetchBtn = findNodes(harness.getTree(), n => n.tag === 'button' && n.props.children === 'Fetch catalog')[0];
   fetchBtn.props.onClick();
-  const catalogSelect = await harness.waitFor(t => findNodes(t, n => n.tag === 'select' && collectText(n).includes('gpt-4o'))[0]);
+  const catalogSelect = await harness.waitFor(t => findNodes(t, n => n.props?.['data-sand-select'] === '1' && collectText(n).includes('gpt-4o'))[0]);
   assert.match(collectText(harness.getTree()), /Fetched 2 models/);
 
-  catalogSelect.props.onChange({ currentTarget: { value: 'gpt-4o' } });
+  catalogSelect.props.onValueChange('gpt-4o');
   harness.rerender();
 
   const profForm = findNodes(harness.getTree(), n => n.tag === 'form' && collectText(n).includes('Apply profile'))[0];
@@ -676,7 +697,7 @@ test('handles reload error polling, timer cleanup on close, canConfigureModel=fa
   assert.equal(Boolean(win.__rokModelModalHostMounted), false);
 });
 
-test('update-view.js renders RokBot 1.3.0 and non-blocking inline update states without alert/confirm', async () => {
+test('update-view.js renders RokBot 1.7.0 and non-blocking inline update states without alert/confirm', async () => {
   const harness = createReactTestHarness();
   let alertCalled = false;
   const origAlert = globalThis.alert;
@@ -705,7 +726,7 @@ test('update-view.js renders RokBot 1.3.0 and non-blocking inline update states 
       }));
       const txt = collectText(harness.getTree());
       assert.match(txt, /RokBot/);
-      assert.match(txt, /1\.3\.0/);
+      assert.match(txt, /1\.7\.0/);
       if (status.state.type === 'downloading') {
         assert.doesNotMatch(txt, /NaN%|Infinity%/);
         if (status.state.progress === 0.5) assert.match(txt, /50%/);
@@ -1342,8 +1363,13 @@ test('RokModelSettings renders Bot names via listAgents, scenarioRoutes round-tr
   void baseGet;
 
   const gpSrc = await readFile(new URL('./desktop-recipes/extensions/general-pane.js', import.meta.url), 'utf8');
-  assert.doesNotMatch(gpSrc, /\.rok-model-btn-primary\{background:currentColor;color:#111\}/);
-  assert.match(gpSrc, /\.rok-model-btn-primary\{background:var\(--sand-bg-primary,#18181b\);color:var\(--sand-text-on-primary,#ffffff\)/);
+  assert.doesNotMatch(gpSrc, /\$\.jsxs?\('select',/);
+  assert.doesNotMatch(gpSrc, /type:\s*'checkbox'/);
+  assert.doesNotMatch(gpSrc, /\.rok-model-btn-primary\b/);
+  assert.match(gpSrc, /function RokOfficialSelect\(/);
+  assert.match(gpSrc, /\$\.jsx\(rt,\s*\{/);
+  assert.match(gpSrc, /\$\.jsx\(J,\s*\{[^}]*variant:\s*'primary'/);
+  assert.match(gpSrc, /\.rok-avatar-settings\{display:grid;gap:12px;padding:8px 16px 12px\}/);
 
   const { RokModelSettings, win } = await loadExtensionsInVm(harness, customBot);
   win.__rokbotPendingModelTarget = { agentId: '1979689f-uuid', agentName: '通用 bot' };
@@ -1357,8 +1383,8 @@ test('RokModelSettings renders Bot names via listAgents, scenarioRoutes round-tr
   // Update a scenario route and save
   const autoReviewRow = findNodes(harness.getTree(), n => n.props?.['data-scenario'] === 'autoReview')[0];
   assert.ok(autoReviewRow, 'scenarioRoutes row must render');
-  const scenarioSelect = findNodes(autoReviewRow, n => n.tag === 'select')[0];
-  scenarioSelect.props.onChange({ currentTarget: { value: 'prof-ds' } });
+  const scenarioSelect = findNodes(autoReviewRow, n => n.props?.['data-sand-select'] === '1')[0];
+  scenarioSelect.props.onValueChange('prof-ds');
   harness.rerender();
 
   const saveBtn = findNodes(harness.getTree(), n => n.tag === 'button' && n.props.children === 'Save configuration')[0];
@@ -1368,4 +1394,97 @@ test('RokModelSettings renders Bot names via listAgents, scenarioRoutes round-tr
     suggestions: { profileId: 'prof-ds', effort: 'low' },
     autoReview: { profileId: 'prof-ds', effort: 'default' },
   });
+});
+
+test('RokModelConfigModal renders runningTurns waiting copy, bilingual Force apply button with confirm, and continues polling to applied', async t => {
+  const harness = createReactTestHarness();
+  t.after(() => harness.unmount());
+
+  let locale = 'zh-CN';
+  let reloadState = {
+    revision: 'rev-wait-1',
+    status: 'waiting',
+    runningTurns: 2,
+    forceable: true,
+    forceRequestedAt: null,
+  };
+  let forceCalls = 0;
+  let confirmCalls = [];
+  let confirmResult = false;
+  harness.window.confirm = msg => {
+    confirmCalls.push(msg);
+    return confirmResult;
+  };
+
+  const localBot = {
+    get locale() { return locale; },
+    getLocalStatus: async () => ({ ok: true, role: 'admin', needsModel: false, canConfigureModel: true }),
+    getModelConfig: async () => ({
+      ok: true,
+      config: { version: 1, providers: [], profiles: [], defaultRoute: null, botRoutes: {} },
+      configured: true,
+      needsModel: false,
+      routingMigrated: false,
+      reload: reloadState,
+      canConfigureModel: true,
+    }),
+    forceReloadModel: async () => {
+      forceCalls++;
+      reloadState = { ...reloadState, forceRequestedAt: '2026-12-04T09:00:00.000Z' };
+      return { ok: true, reload: reloadState };
+    },
+  };
+
+  const { RokModelConfigModal } = await loadExtensionsInVm(harness, localBot);
+
+  // 1) Chinese waiting with runningTurns: 2 + forceable: true
+  harness.mount(harness.JSX.jsx(RokModelConfigModal, { open: true, onOpenChange: () => {} }));
+  await harness.waitFor(tree => /当前有 2 个会话在运行/.test(collectText(tree)));
+  assert.match(collectText(harness.getTree()), /已保存。当前有 2 个会话在运行，空闲后自动应用。/);
+
+  const forceBtnZh = findNodes(harness.getTree(), n => n.tag === 'button' && n.props['data-rokbot-force-reload'] === 'true')[0];
+  assert.ok(forceBtnZh, 'force apply button must render when waiting && forceable');
+  assert.equal(forceBtnZh.props.children, '立即强制应用');
+
+  // Cancelling confirm does not call forceReloadModel
+  confirmResult = false;
+  forceBtnZh.props.onClick();
+  await harness.flushMicrotasks();
+  assert.equal(confirmCalls.length, 1);
+  assert.match(confirmCalls[0], /这会中断当前正在运行的任务并重启 Host，被中断的会话会自动恢复。确定立即应用吗？/);
+  assert.equal(forceCalls, 0);
+
+  // Confirming calls forceReloadModel and updates notice + disables button
+  confirmResult = true;
+  forceBtnZh.props.onClick();
+  await harness.waitFor(() => forceCalls === 1);
+  await harness.waitFor(tree => /已请求强制应用/.test(collectText(tree)));
+  const disabledBtn = findNodes(harness.getTree(), n => n.tag === 'button' && n.props['data-rokbot-force-reload'] === 'true')[0];
+  assert.equal(disabledBtn.props.disabled, true);
+
+  // Poll transitions to applied and removes force button
+  reloadState = { revision: 'rev-wait-1', status: 'applied', runningTurns: 0, forceable: false, forceRequestedAt: null };
+  await harness.runNextTimer();
+  await harness.waitFor(tree => /配置已应用到 Host/.test(collectText(tree)));
+  assert.equal(findNodes(harness.getTree(), n => n.tag === 'button' && n.props['data-rokbot-force-reload'] === 'true').length, 0);
+
+  // 2) English waiting with runningTurns: null & forceable: false hides button and shows generic waiting copy
+  locale = 'en-US';
+  reloadState = { revision: 'rev-wait-2', status: 'waiting', runningTurns: null, forceable: false, forceRequestedAt: null };
+  harness.unmount();
+  harness.mount(harness.JSX.jsx(RokModelConfigModal, { open: true, onOpenChange: () => {} }));
+  await harness.waitFor(tree => /Saved\. Waiting for Host to apply configuration/.test(collectText(tree)));
+  assert.equal(findNodes(harness.getTree(), n => n.tag === 'button' && n.props['data-rokbot-force-reload'] === 'true').length, 0);
+
+  // 3) English waiting with forceable: true & runningTurns: 1 shows Force apply now and English confirm copy
+  reloadState = { revision: 'rev-wait-3', status: 'waiting', runningTurns: 1, forceable: true, forceRequestedAt: null };
+  await harness.runNextTimer();
+  await harness.waitFor(tree => /1 session is currently running/.test(collectText(tree)));
+  const forceBtnEn = findNodes(harness.getTree(), n => n.tag === 'button' && n.props['data-rokbot-force-reload'] === 'true')[0];
+  assert.ok(forceBtnEn);
+  assert.equal(forceBtnEn.props.children, 'Force apply now');
+  confirmResult = false;
+  forceBtnEn.props.onClick();
+  await harness.flushMicrotasks();
+  assert.match(confirmCalls.at(-1), /interrupt currently running tasks and restart the Host/i);
 });

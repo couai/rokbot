@@ -170,32 +170,30 @@ test('Windows 0.71.2 recipe 009 preserves Android pinned target hash while patch
   await assert.rejects(patchDesktopUpdateSettingsUi(dir123), /更新设置模块锚点不唯一/);
 });
 
-test('Windows 1.3.0 pins, notification-policy.json, and desktop local-client bundle contracts are aligned', async () => {
+test('Windows 1.7.0 pins, notification-policy.json, and desktop local-client bundle contracts are aligned', async () => {
   const supported = JSON.parse(await readFile(path.join(winDesktopDir, 'supported.json'), 'utf8'));
-  assert.equal(supported.version, '1.3.0');
+  assert.equal(supported.version, '1.7.0');
   assert.equal(supported.architecture, 'x64');
-  assert.equal(supported.archive.url, 'https://downloads.cursor.com/grokbot/stable/win32-x64/1.3.0/Grok_Bot_1.3.0_Setup.exe');
-  assert.equal(supported.archive.bytes, 128235976);
-  assert.equal(supported.archive.sha256, '0a141fff67a43684e3a70469eb6d5b0455c40241eae34858d065061e7011f1b7');
+  assert.equal(supported.archive.url, 'https://downloads.cursor.com/grokbot/stable/win32-x64/1.7.0/Grok_Bot_1.7.0_Setup.exe');
+  assert.equal(supported.archive.bytes, 129380208);
+  assert.equal(supported.archive.sha256, '731ccbc68698c620ac89db8513d7b1a385a8fe3521978b03092050241e79f314');
   assert.equal(supported.payload.name, 'app-64.7z');
-  assert.equal(supported.payload.bytes, 127310975);
-  assert.equal(supported.payload.sha256, 'f56d738f0b5cd119827fdde706568f64a0bf3f021d2c81cf625960a96327cc72');
-  assert.equal(supported.exeSha256, '65ea9f0a12526de97b3c111fbfb9778433c1b260d438872dc78315370f30cd54');
-  assert.equal(supported.asarSha256, '21f191ffb4858d9f4d8a57d56a3ce424b03a19b7d7b901530a50a92628ddd315');
-  assert.equal(supported.asarHeaderSha256, '6db588436982502a5ac83ac5c291b5fbca850f28a0117a2d28db9cda06b61bb0');
-  assert.equal(supported.preloadSha256, 'e85046e06d5dc2834bd478af3f0b2e54d983c0ca847bd6e1636491a6252647d9');
-  assert.equal(supported.vncPreloadSha256, '4875cd8f20c2398f818b43674490bb23c223c9e06031159a57a0ce2f3e2a1487');
+  assert.equal(supported.payload.bytes, 128455155);
+  assert.equal(supported.payload.sha256, 'e63b1d6e1af4f004f87b613f90fb2182cb581160c4cd663661bc42068a88ee19');
+  assert.equal(supported.exeSha256, 'bd21f1608b89c8c2e1e9e756f20a93debf0aaea512d9da18cb7a5c4991b5fdf0');
+  assert.equal(supported.asarSha256, '9111147c28d47a1bb83672fc2dca22224d9d144f3ee763648aa57a5d240a9f5f');
+  assert.equal(supported.asarHeaderSha256, 'da1bc449a89c94951562bb585a512a2f9aedfaf7ea221f8a0d4eff0874cd60ed');
+  assert.equal(supported.preloadSha256, '05d433e6ef2a9acda36c472c042b1d9594979018a9f762659854962a25077ebf');
+  assert.equal(supported.vncPreloadSha256, '3db9333e60c937c4f81f8526107b1d2e507f69182ecd9894513cc34f0e46a86c');
 
   const policy = JSON.parse(await readFile(path.join(winDesktopDir, 'notification-policy.json'), 'utf8'));
   assert.deepEqual(policy, {
     source: 'dist/electron-main/main-app.cjs',
-    sourceSha256: 'bd525f37f0b9f711115ac906c0e776ba37a7210809d1ffb92229fa855cbc92c0',
-    sha256: '31dfb1354cacd135e4092a80c96e4a903373db6b99cc4b932dbeff2f249620d4',
-    // Its minified anchor rather than a byte offset: the 1.3.0 offsets happen to match the
-    // macOS build, but the marker keeps the slice pinned if an upstream build shifts it.
-    startMarker: 'var yqn=5e3;function Eme(e,t){let n=[];for(let r of t){let o',
-    byteLength: 4485,
-    exportName: 'SO',
+    sourceSha256: 'e48dd233a5adde839d778a12f093961d925debe3f489f78611885dad25a0da9c',
+    sha256: 'b7bb06e3d9123a96d47f55c4db5558a1aec8869728a415164235b7c914c57831',
+    byteOffset: 3608620,
+    byteLength: 4522,
+    exportName: 'SL',
   });
 
   for (const rel of [
@@ -211,7 +209,7 @@ test('Windows 1.3.0 pins, notification-policy.json, and desktop local-client bun
     assert.equal(existsSync(path.join(repoRoot, rel)), true, `Missing desktop client file: ${rel}`);
   }
   const preload = await readFile(path.join(repoRoot, 'mac/clients/desktop/preload.cjs'), 'utf8');
-  for (const method of ['getLocalStatus', 'getModelConfig', 'updateModelConfig', 'fetchModelCatalog', 'testModelConfig']) {
+  for (const method of ['getLocalStatus', 'getModelConfig', 'updateModelConfig', 'fetchModelCatalog', 'testModelConfig', 'forceReloadModel']) {
     assert.match(preload, new RegExp(`\\b${method}\\b`), `preload.cjs missing window.localBot.${method}`);
   }
 });

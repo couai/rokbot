@@ -21,12 +21,13 @@ export function usageCounts(raw = {}) {
     reasoning: count(raw.completion_tokens_details?.reasoning_tokens ?? raw.output_tokens_details?.thinking_tokens) };
 }
 // Optional request details (every field may be missing in older rows, shown as "not recorded"):
-// agentId (the bot), durationMs (request start to the end of the response), status ("ok",
-// "error" or "cancelled") and error (a short code such as "HTTP 429", never a message).
+// agentId (the bot), durationMs (request start to the end of the response), ttftMs (request start
+// to first streamed token), generationMs (first token to end of stream, decode-only duration),
+// status ("ok", "error" or "cancelled") and error (a short code such as "HTTP 429", never a message).
 export const USAGE_STATUSES = Object.freeze(['ok', 'error', 'cancelled']);
 const shortText = (value, limit = 200) => typeof value === 'string' && value.trim() ? value.trim().slice(0, limit) : undefined;
 export async function recordUsage(directory, { raw, model, kind = 'chat', effort, requestId, profileId, providerId, agentId,
-  durationMs, status, error, at = new Date() }) {
+  durationMs, ttftMs, generationMs, status, error, at = new Date() }) {
   const known = USAGE_STATUSES.includes(status) ? status : undefined;
   // A failed or cancelled request is kept without token counts; a finished one needs them.
   if (!directory || ((!raw || !Object.keys(raw).length) && (!known || known === 'ok'))) return;
@@ -35,6 +36,8 @@ export async function recordUsage(directory, { raw, model, kind = 'chat', effort
   const entry = { id: randomUUID(), at: timestamp, model, kind, effort, requestId,
     ...(profileId ? { profileId } : {}), ...(providerId ? { providerId } : {}), ...(agent ? { agentId: agent } : {}),
     ...(Number.isFinite(durationMs) && durationMs >= 0 ? { durationMs: Math.round(durationMs) } : {}),
+    ...(Number.isFinite(ttftMs) && ttftMs >= 0 ? { ttftMs: Math.round(ttftMs) } : {}),
+    ...(Number.isFinite(generationMs) && generationMs > 0 ? { generationMs: Math.round(generationMs) } : {}),
     ...(known ? { status: known } : {}), ...(code ? { error: code } : {}), ...usageCounts(raw ?? {}) };
   await mkdir(directory, { recursive: true, mode: 0o700 });
   // Each process appends one short JSON line; no read/modify/write race with the admin server.
@@ -58,7 +61,7 @@ const files = new Map();
 let parsedRows = 0;
 // Text fields kept per row for the report (usage-report.mjs) besides the counts.
 const DETAIL_FIELDS = ['kind', 'effort', 'requestId', 'profileId', 'providerId', 'agentId', 'status', 'error'];
-const ROW_FIELDS = ['id', 'model', 'atMs', ...USAGE_FIELDS, ...DETAIL_FIELDS, 'durationMs'];
+const ROW_FIELDS = ['id', 'model', 'atMs', ...USAGE_FIELDS, ...DETAIL_FIELDS, 'durationMs', 'ttftMs', 'generationMs'];
 /** The version of a ledger file, "size:mtimeMs", or null when it does not exist. */
 export async function ledgerKey(path) {
   const info = await stat(path).catch(error => { if (error.code === 'ENOENT') return null; throw error; });
@@ -78,6 +81,8 @@ export async function ledgerRows(path) {
     for (const field of USAGE_FIELDS) kept[field] = row[field];
     for (const field of DETAIL_FIELDS) if (typeof row[field] === 'string' && row[field]) kept[field] = row[field];
     if (Number.isFinite(row.durationMs) && row.durationMs >= 0) kept.durationMs = row.durationMs;
+    if (Number.isFinite(row.ttftMs) && row.ttftMs >= 0) kept.ttftMs = row.ttftMs;
+    if (Number.isFinite(row.generationMs) && row.generationMs > 0) kept.generationMs = row.generationMs;
     rows.push(kept);
   }
   // After an append the rows parsed before keep their objects, which is how a cached report

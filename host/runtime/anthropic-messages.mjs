@@ -337,7 +337,7 @@ function mergeUsageObjects(target, source) {
 /** One streamed Messages API turn; yields Harness stream parts and returns the assembled message. */
 export async function* anthropicTurn(context) {
   const { fetchImpl, endpoint, apiKey, headers, model, messages, tools, effort, maxTokens, signal, waitForIO, state,
-    providerId, notifyRequest, onModel, onId, onUsage, requestOptions, cacheTtl, env,
+    providerId, notifyRequest, onModel, onId, onUsage, onToken, requestOptions, cacheTtl, env,
     log = message => console.info(message) } = context;
   const cacheControl = anthropicCacheControl({ cacheTtl: cacheTtl ?? requestOptions?.cache_ttl ?? requestOptions?.cacheTtl, env });
   const anthropicTools = convertAnthropicTools(tools, { cacheControl });
@@ -386,10 +386,10 @@ export async function* anthropicTurn(context) {
       const block = event.content_block ?? {};
       if (block.type === 'text') {
         blocks.set(event.index, { type: 'text', text: block.text ?? '' });
-        if (block.text) yield { type: 'text-delta', textDelta: block.text };
+        if (block.text) { onToken?.(); yield { type: 'text-delta', textDelta: block.text }; }
       } else if (block.type === 'thinking') {
         blocks.set(event.index, { type: 'reasoning', text: block.thinking ?? '', signature: block.signature ?? '' });
-        if (block.thinking) yield { type: 'reasoning', textDelta: block.thinking, ...reasoningOptions() };
+        if (block.thinking) { onToken?.(); yield { type: 'reasoning', textDelta: block.thinking, ...reasoningOptions() }; }
       } else if (block.type === 'redacted_thinking') {
         blocks.set(event.index, { type: 'redacted-reasoning', data: block.data ?? '' });
         if (block.data) yield { type: 'redacted-reasoning', data: block.data, ...reasoningOptions() };
@@ -400,14 +400,17 @@ export async function* anthropicTurn(context) {
       const block = blocks.get(event.index), delta = event.delta ?? {};
       if (!block) continue;
       if (delta.type === 'text_delta' && block.type === 'text' && delta.text) {
+        onToken?.();
         block.text += delta.text;
         yield { type: 'text-delta', textDelta: delta.text };
       } else if (delta.type === 'thinking_delta' && block.type === 'reasoning' && delta.thinking) {
+        onToken?.();
         block.text += delta.thinking;
         yield { type: 'reasoning', textDelta: delta.thinking, ...reasoningOptions() };
       } else if (delta.type === 'signature_delta' && block.type === 'reasoning') {
         block.signature += delta.signature ?? '';
       } else if (delta.type === 'input_json_delta' && block.type === 'tool-use') {
+        if (delta.partial_json) onToken?.();
         block.json += delta.partial_json ?? '';
       }
     } else if (event.type === 'content_block_stop') {

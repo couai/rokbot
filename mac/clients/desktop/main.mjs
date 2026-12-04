@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { rokText as localText, setLocaleSource } from './i18n.mjs';
 import { credentialStore, credentialUnavailableText, finishPairingWindow, isTailcatAddress, normalizeServer, pair, verifyDevice, openTransport, resolveTransportWithFallback, restoreConnection, savedConnectionMatches } from './connection.mjs';
 import { APP_USER_MODEL_ID, canRegisterDesktopIntegration, connectWindowChrome, createTray, ensureStartMenuShortcut, initialLink, isLinux, isWindows,
-  normalizeDesktopWindowTitle, resolveDesktopProfile, windowChrome, windowHandlers, windowIcon } from './platform.mjs';
+  normalizeDesktopWindowTitle, presentWindow, resolveDesktopProfile, windowChrome, windowHandlers, windowIcon } from './platform.mjs';
 import { createGateway } from './gateway.mjs';
 import { createClientPersistence } from './client-persistence.mjs';
 import { createAttachmentHandlers, createAttachmentMediaResolver } from './attachments.mjs';
@@ -18,6 +18,7 @@ import { createLocalExec } from './local-exec.mjs';
 import { createBrowserProviders } from './browser-providers.mjs';
 import { createSounds } from './sounds.mjs';
 import { mintVoiceCredential, createVoiceAvailability } from './voice.mjs';
+import voiceCallSettings from './voice-call-settings.cjs';
 import { externalHttpUrl } from './external-url.mjs';
 import { installExternalLinks } from './external-links.mjs';
 import { CANVAS_SCHEME, canvasAppId, createCanvasBridge } from './canvas-bridge.mjs';
@@ -55,6 +56,7 @@ let config, mainWindow, connectWindow, gateway, notifications, connectionError =
 let quitting = false, starting = true;
 let transport, tray;
 const transportBinary = path.join(process.resourcesPath, isWindows ? 'rokbot-tailcat.exe' : 'rokbot-tailcat');
+let voiceCallAgentId = '';
 let methodCall, accountProfile, localExec, browserProviders, voiceAvailability, deepLinksReady = false, pendingAgent = null;
 const ports = new Set();
 const store = credentialStore(profile, safeStorage);
@@ -70,19 +72,28 @@ app.on('open-url', (event, url) => { event.preventDefault(); routeLink(url); });
 // transition, just as closing the regular window keeps the client running
 // (in the menu bar on macOS, in the notification area on Windows).
 app.on('window-all-closed', () => {});
+function serverOrigin(value) {
+  try { return typeof value === 'string' && value ? new URL(value).origin : ''; }
+  catch { return ''; }
+}
+function bringToFront(win) {
+  presentWindow(win, { focusApp: opts => app.focus(opts) });
+}
 /** Bring back the current window, as the Dock icon does on macOS. */
 async function showApp() {
   if (!app.isReady()) return;
   const window = mainWindow && !mainWindow.isDestroyed() ? mainWindow : connectWindow;
   if (window && !window.isDestroyed()) {
-    // Windows may bring a hidden window back iconic when the call comes from the background.
-    window.show();
-    if (window.isMinimized()) window.restore();
-    window.focus(); return;
+    bringToFront(window);
+    return;
   }
   if (!starting) await (transport && config ? showWorkspace() : showConnection());
 }
-function routeLink(url) { const id = agentFromLink(url); if (id) openAgent(id); }
+function routeLink(url) {
+  const id = agentFromLink(url);
+  if (id) openAgent(id);
+  else void showApp();
+}
 // The chat on screen, as the official renderer reports it (setViewingAgent) or a link opens it.
 // The composer suggestions (suggestions-composer.cjs) only show answers for this Bot.
 let suggestionsAgentId = '';
@@ -97,10 +108,10 @@ function openAgent(id) {
   pendingAgent = id;
   if (!mainWindow || mainWindow.isDestroyed()) {
     if (transport && config && app.isReady()) void showWorkspace();
+    else void showApp();
     return;
   }
-  if (mainWindow.isMinimized()) mainWindow.restore();
-  mainWindow.show(); mainWindow.focus();
+  bringToFront(mainWindow);
   if (deepLinksReady) {
     mainWindow.webContents.send('dune-rpc:main:e:focus-agent', { id });
     pendingAgent = null;
@@ -159,16 +170,16 @@ async function openExternal(value) {
   const canvasId = canvasAppId(value);
   if (canvasId && mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send('rokbot-local:open-canvas', canvasId);
-    mainWindow.show(); mainWindow.focus();
+    bringToFront(mainWindow);
     return;
   }
   await openBrowser(value);
 }
 async function showConnection() {
   if (!app.isReady()) return;
-  if (connectWindow && !connectWindow.isDestroyed()) { connectWindow.show(); connectWindow.focus(); return; }
+  if (connectWindow && !connectWindow.isDestroyed()) { bringToFront(connectWindow); return; }
   nativeTheme.themeSource = ['dark', 'light', 'system'].includes(clientSettings.theme) ? clientSettings.theme : 'system';
-  const resolveConnectBg = () => (nativeTheme.shouldUseDarkColors ? '#111113' : '#ffffff');
+  const resolveConnectBg = () => (nativeTheme.shouldUseDarkColors ? '#161616' : '#ffffff');
   const connectBg = resolveConnectBg();
   const desktopIcon = windowIcon(clientRoot);
   const workHeight = screen.getPrimaryDisplay?.().workAreaSize?.height ?? 800;
@@ -211,15 +222,28 @@ const migration = createMigration({ getConfig: () => config, request: (...args) 
 /** "Migrate from Grok Bot" window: the shared wizard over the device migration API. */
 async function showMigration() {
   if (!app.isReady() || !config) return;
-  if (migrateWindow && !migrateWindow.isDestroyed()) { migrateWindow.show(); migrateWindow.focus(); return; }
-  const background = nativeTheme.shouldUseDarkColors ? '#1c1c1e' : '#ffffff';
+  if (migrateWindow && !migrateWindow.isDestroyed()) { bringToFront(migrateWindow); return; }
+  const resolveMigrateBg = () => (nativeTheme.shouldUseDarkColors ? '#161616' : '#ffffff');
+  const background = resolveMigrateBg();
   const desktopIcon = windowIcon(clientRoot);
   migrateWindow = new BrowserWindow({ width: 940, height: 780, minWidth: 560, minHeight: 520, title: localText('从 Grok Bot 迁移', 'Migrate from Grok Bot'),
     backgroundColor: background, ...(desktopIcon ? { icon: desktopIcon } : {}), ...windowChrome(background),
     webPreferences: { preload: path.join(clientRoot, 'migrate-preload.cjs'), sandbox: true, nodeIntegration: false, contextIsolation: true } });
+  const onMigrateTheme = () => {
+    if (!migrateWindow || migrateWindow.isDestroyed()) return;
+    const nextBg = resolveMigrateBg();
+    migrateWindow.setBackgroundColor(nextBg);
+    if (isWindows) {
+      migrateWindow.setTitleBarOverlay(windowChrome(nextBg, 'win32').titleBarOverlay);
+    }
+  };
+  nativeTheme.on('updated', onMigrateTheme);
   migrateWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   migrateWindow.webContents.on('will-navigate', event => event.preventDefault());
-  migrateWindow.on('closed', () => { migrateWindow = null; });
+  migrateWindow.on('closed', () => {
+    nativeTheme.removeListener('updated', onMigrateTheme);
+    migrateWindow = null;
+  });
   await migrateWindow.loadFile(path.join(clientRoot, 'migrate.html'));
 }
 for (const [name, handler] of Object.entries({
@@ -264,6 +288,8 @@ async function showWorkspace() {
   gateway = createGateway(activeConfig, unauthorized, reportFocus, reportConnection, (channel, payload) => {
     if (channel === 'task-progress' && mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send('rokbot-local:task-progress', payload);
+    } else if (channel === 'automations' && mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('rokbot-local:automations', payload);
     }
   });
   // The Host lists unnamed desktop clients as Macs; Windows and Linux report themselves once per session.
@@ -307,6 +333,7 @@ async function showWorkspace() {
   notifications = await createNotifications({ config: activeConfig, profile, Notification, openAgent,
     sounds: await createSounds(profile, payload), command: gateway.command, getWindow: () => BrowserWindow.getFocusedWindow() ?? mainWindow,
     reportDecision: item => { if (debugPort) console.log('[notification-decision]', JSON.stringify(item)); },
+    protocolLaunch: () => isWindows && typeof app.isDefaultProtocolClient === 'function' && app.isDefaultProtocolClient('rokbot-local'),
     onUnauthorized: unauthorized });
   const uploads = createAttachmentUploads({ profile, command: gateway.command,
     onProgress: progress => { if (!win.isDestroyed()) win.webContents.send('dune-rpc:main:e:attachment-commit-progress', progress); } });
@@ -453,8 +480,18 @@ async function showWorkspace() {
   installExternalLinks(win, { openExternal, clipboard, Menu, text: localText });
   win.webContents.on('will-attach-webview', (event, preferences, params) => {
     try {
+      if (params.src === 'about:blank') {
+        preferences.sandbox = true; preferences.nodeIntegration = false; preferences.contextIsolation = true;
+        preferences.preload = path.join(clientRoot, 'preload-vnc.cjs');
+        return;
+      }
       const url = new URL(params.src);
-      if (url.origin !== activeConfig.server || !['http:', 'https:'].includes(url.protocol)) { event.preventDefault(); return; }
+      const expected = serverOrigin(activeConfig.server);
+      if (!expected || url.origin !== expected || !['http:', 'https:'].includes(url.protocol)) {
+        console.warn('[webview] blocked', url.origin);
+        event.preventDefault();
+        return;
+      }
       preferences.sandbox = true; preferences.nodeIntegration = false; preferences.contextIsolation = true;
       preferences.preload = path.join(clientRoot, 'preload-vnc.cjs');
     } catch { event.preventDefault(); }
@@ -531,6 +568,10 @@ ipcMain.handle('rokbot-local:model-catalog', (event, payload) => {
 ipcMain.handle('rokbot-local:model-test', (event, payload) => {
   if (!trusted(event, mainWindow)) throw new Error('Unexpected renderer');
   return modelBridge.testModelConfig(payload);
+});
+ipcMain.handle('rokbot-local:model-force-reload', (event, payload) => {
+  if (!trusted(event, mainWindow)) throw new Error('Unexpected renderer');
+  return modelBridge.forceReloadModel(payload);
 });
 ipcMain.handle('rokbot-local:suggestions-settings-get', event => {
   if (!trusted(event, mainWindow) || !gateway) throw new Error('Unexpected renderer');
@@ -698,10 +739,28 @@ ipcMain.handle('rokbot-local:voice-credential', async (event, agentId) => {
   if (!trusted(event, mainWindow) || !config || !gateway) throw new Error('Unexpected renderer');
   try {
     if (clientSettings.realtimeVoice !== true) throw new Error(localText('请启用实时语音。', 'Enable realtime voice.'));
-    return { ok: true, credential: await mintVoiceCredential({ request: gateway.request, server: config.server }, agentId) };
+    const voice = voiceCallSettings.requestVoice(voiceCallSettings.readPreference(clientSettings.voiceCall, agentId));
+    const credential = await mintVoiceCredential({ request: gateway.request, server: config.server }, agentId, voice);
+    voiceCallAgentId = agentId;
+    return { ok: true, credential };
   }
   // 1.1.0 reads a missing usage refusal as a usage limit; this failure is never one.
   catch (error) { return { ok: false, fault: { reason: 'unavailable' }, usageRefusal: null, detail: error.message }; }
+});
+// The gear in the call bar (voice-call-settings.cjs): the Bot of the latest call, the Host's
+// choices and this client's saved choice; a change is kept per Bot and sent to the active call.
+ipcMain.handle('rokbot-local:voice-call-settings', async event => {
+  if (!trusted(event, mainWindow) || !gateway) throw new Error('Unexpected renderer');
+  const options = await gateway.request('/local/voice/options', null, AbortSignal.timeout(10_000), 'GET');
+  return { agentId: voiceCallAgentId, options, preference: voiceCallSettings.readPreference(clientSettings.voiceCall, voiceCallAgentId) };
+});
+ipcMain.handle('rokbot-local:voice-call-preference', async (event, payload) => {
+  if (!trusted(event, mainWindow) || !gateway || !methodCall) throw new Error('Unexpected renderer');
+  const agentId = payload?.agentId;
+  const preference = await methodCall('setVoiceCallPreference', { agentId, voice: payload?.voice });
+  const result = await gateway.request('/local/voice/preference', { agentId, voice: voiceCallSettings.requestVoice(preference) ?? {} },
+    AbortSignal.timeout(10_000), 'PUT').catch(() => ({ applied: false }));
+  return { applied: result?.applied === true, preference };
 });
 ipcMain.handle('rokbot-local:voice-preference', async (event, enabled) => {
   if (!trusted(event, mainWindow) || !methodCall) throw new Error('Unexpected renderer');
@@ -877,10 +936,12 @@ if (registerIntegration && (!isWindows || !app.getApplicationNameForProtocol('ro
 // is restricted to the current Host; credentials stay in this main process.
 const restrict = target => target.webRequest.onBeforeRequest((details, callback) => {
   try {
+    if (details.url === 'about:blank') { callback({ cancel: false }); return; }
     const url = new URL(details.url);
     const isAsset = ['file:', 'data:', 'blob:', 'devtools:', `${CANVAS_SCHEME}:`].includes(url.protocol);
     const hostOrigin = ['ws:', 'wss:'].includes(url.protocol) ? url.origin.replace(/^ws/, 'http') : url.origin;
-    callback({ cancel: !(isAsset || (config && hostOrigin === config.server)) });
+    const expected = serverOrigin(config?.server);
+    callback({ cancel: !(isAsset || (expected && hostOrigin === expected)) });
   } catch { callback({ cancel: true }); }
 });
 restrict(session.defaultSession); app.on('session-created', restrict);
@@ -910,7 +971,7 @@ ipcMain.handle('dune-rpc:main:probe', (event, method) => probeLocalMethod(truste
 updateMenu();
 app.on('activate', () => {
   if (starting) return;
-  if (mainWindow) { mainWindow.show(); mainWindow.focus(); }
+  if (mainWindow && !mainWindow.isDestroyed()) bringToFront(mainWindow);
   else if (!connectWindow) void (transport && config ? showWorkspace() : showConnection());
 });
 if (isWindows) {

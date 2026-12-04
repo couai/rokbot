@@ -455,6 +455,7 @@ export async function runRoomRoutine(tm, session, { automation, runUuid, event }
     session.automations?.finishRunDefinition?.({ id: automation.id, runId: runUuid, status, at: finishedAt,
       ...(detail ? { detail } : {}) });
     session.automations?.recordRunDefinition?.(automation.id, finishedAt);
-    try { tm.automationRuntime?.emitAutomations?.(session); } catch {}
+    try { tm.automationRuntime?.publishAutomations?.(session.id, session.automations.list().slice(0, 50)); }
+    catch { try { tm.automationRuntime?.emitAutomations?.(session); } catch {} }
   }
 }

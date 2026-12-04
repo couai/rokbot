@@ -93,7 +93,8 @@ export class VncTickets {
    * carries it so a viewer reaches that window even when the Host resolves no display of its own
    * (the built-in box: no execution node, so no resolver). A ticket never changes its display.
    */
-  issue(deviceId, slot, display = null) {
+  issue(deviceId, slot, display = null, botId = null) {
+    const ownerBotId = typeof botId === "string" && botId ? botId : null;
     const now = Date.now();
     for (const [ticket, item] of this.tickets) {
       if (item.expiresAt <= now || !this.auth.device(item.deviceId))
@@ -102,12 +103,13 @@ export class VncTickets {
         item.deviceId === deviceId &&
         item.slot === slot &&
         item.display === display &&
+        (item.botId ?? null) === ownerBotId &&
         item.expiresAt - now > 30_000
       )
         return ticket;
     }
     const ticket = secret();
-    this.tickets.set(ticket, { deviceId, slot, display, expiresAt: now + this.ttlMs });
+    this.tickets.set(ticket, { deviceId, slot, display, botId: ownerBotId, expiresAt: now + this.ttlMs });
     return ticket;
   }
   /**
@@ -128,14 +130,15 @@ export class VncTickets {
     for (const [ticket, item] of this.tickets)
       if (item.deviceId === deviceId) this.tickets.delete(ticket);
   }
-  rewrite(value, deviceId, origin) {
+  rewrite(value, deviceId, origin, { botId = null } = {}) {
     if (!value || typeof value !== "object") return value;
     if (Array.isArray(value))
-      return value.map((item) => this.rewrite(item, deviceId, origin));
+      return value.map((item) => this.rewrite(item, deviceId, origin, { botId }));
+    const currentBotId = typeof value.agentId === "string" && value.agentId ? value.agentId : botId;
     return Object.fromEntries(
       Object.entries(value).map(([key, item]) => {
-        if (key !== "vncUrl" || typeof item !== "string")
-          return [key, this.rewrite(item, deviceId, origin)];
+        if ((key !== "vncUrl" && key !== "forkVncUrl") || typeof item !== "string")
+          return [key, this.rewrite(item, deviceId, origin, { botId: currentBotId })];
         try {
           const original = new URL(item);
           if (original.protocol !== "http:" && original.protocol !== "https:")
@@ -156,10 +159,10 @@ export class VncTickets {
           );
           if (
             socket.origin !== "http://vnc.invalid" ||
-            socket.pathname !== "/websockify"
+            (socket.pathname !== "/websockify" && !/^\/vnc\/(desktop|fork)\/websockify$/.test(socket.pathname))
           )
             return [key, null];
-          const ticket = this.issue(deviceId, slot, windowToken(socket.searchParams.get("token")));
+          const ticket = this.issue(deviceId, slot, windowToken(socket.searchParams.get("token")), currentBotId);
           socket.searchParams.delete("gateway_token");
           socket.searchParams.set("ticket", ticket);
           const result = new URL(`/vnc/${slot}${path}`, origin);

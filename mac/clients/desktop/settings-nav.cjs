@@ -122,7 +122,7 @@
 
   // Icons in the style of the official nav glyphs (15px, stroke follows currentColor).
   const ICON = body => '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" '
-    + 'stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + body + '</svg>';
+    + 'stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + body + '</svg>';
   const GROUP_ICON_SVG = {
     general: ICON('<path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/>'),
     notifications: ICON('<path d="M18 8a6 6 0 1 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.7 21a2 2 0 0 1-3.4 0"/>'),
@@ -333,7 +333,7 @@
   flex-direction: column;
   gap: 2px;
   width: 100%;
-  padding: 2px 0 12px;
+  padding: 0;
 }
 .rokbot-settings-nav-list__section {
   display: flex;
@@ -347,28 +347,29 @@
 .rokbot-settings-nav-list__group {
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 9px;
   width: 100%;
   min-height: 28px;
-  padding: 4px 10px;
+  padding: 5px 9px;
   border: 0;
   border-radius: 8px;
   background: transparent;
-  color: inherit;
+  color: var(--sand-text-secondary, color-mix(in srgb, currentColor 68%, transparent));
   font-family: inherit;
-  font-size: 12px;
-  font-weight: 600;
+  font-size: var(--sand-font-size-xs, 12px);
+  line-height: var(--sand-line-height-xs, 16px);
+  font-weight: var(--sand-font-weight-medium, 500);
   letter-spacing: 0.01em;
-  opacity: 0.65;
   text-align: left;
   cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
 }
 .rokbot-settings-nav-list__group:hover {
-  opacity: 0.9;
-  background: color-mix(in srgb, currentColor 5%, transparent);
+  background: var(--sand-bg-secondary, color-mix(in srgb, currentColor 5%, transparent));
+  color: var(--sand-text-primary, inherit);
 }
 .rokbot-settings-nav-list__group[aria-current="page"] {
-  opacity: 1;
+  color: var(--sand-text-primary, inherit);
 }
 .rokbot-settings-nav-list__icon {
   display: inline-flex;
@@ -377,6 +378,11 @@
   flex: none;
   width: 15px;
   height: 15px;
+  color: var(--sand-icon-secondary, currentColor);
+}
+.rokbot-settings-nav-list__group:hover .rokbot-settings-nav-list__icon,
+.rokbot-settings-nav-list__group[aria-current="page"] .rokbot-settings-nav-list__icon {
+  color: var(--sand-icon-primary, currentColor);
 }
 .rokbot-settings-nav-list__label {
   overflow: hidden;
@@ -386,39 +392,48 @@
   min-width: 0;
 }
 .rokbot-settings-nav-list__count {
-  font-size: 11px;
+  font-size: var(--sand-font-size-xxs, 11px);
+  line-height: var(--sand-line-height-xxs, 16px);
   font-weight: 400;
-  opacity: 0.55;
+  color: var(--sand-text-quaternary, color-mix(in srgb, currentColor 42%, transparent));
+  font-variant-numeric: tabular-nums;
   flex: none;
 }
 .rokbot-settings-nav-list__row {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 9px;
   width: 100%;
   min-height: 32px;
-  padding: 5px 10px 5px 28px;
+  padding: 7px 9px 7px 33px;
   border: 0;
   border-radius: 8px;
   background: transparent;
-  color: inherit;
+  color: var(--sand-text-primary, inherit);
   font-family: inherit;
-  font-size: 13.5px;
-  line-height: 18px;
+  font-size: var(--cursor-font-size-base, 13px);
+  line-height: var(--cursor-line-height-base, 18px);
+  font-weight: var(--sand-font-weight-regular, 400);
   text-align: left;
   cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
 }
 .rokbot-settings-nav-list__row:hover {
-  background: color-mix(in srgb, currentColor 6%, transparent);
+  background: var(--sand-bg-secondary, color-mix(in srgb, currentColor 6%, transparent));
 }
 .rokbot-settings-nav-list__row[aria-current="page"],
 .rokbot-settings-nav-list__row[data-active="true"] {
-  background: color-mix(in srgb, currentColor 10%, transparent);
-  font-weight: 500;
+  background: var(--sand-bg-active, color-mix(in srgb, currentColor 8%, transparent));
+  color: var(--sand-text-primary, inherit);
+}
+.rokbot-settings-nav-list__group:focus-visible,
+.rokbot-settings-nav-list__row:focus-visible {
+  outline: 2px solid var(--sand-border-focus-primary, #1e86fc);
+  outline-offset: -2px;
 }
 .rokbot-settings-nav-list__row--direct {
-  padding-left: 10px;
+  padding-inline-start: 9px;
 }
 .rokbot-settings-nav-list__row-text {
   overflow: hidden;
@@ -434,7 +449,7 @@
   flex: none;
   width: 15px;
   height: 15px;
-  opacity: 0.78;
+  color: var(--sand-icon-primary, currentColor);
 }
 /* General-pane section filtering when a functional group (通知 / 模型与用量 / 数据与迁移 / 通用与外观) is chosen. */
 [data-rokbot-section-hidden="1"] {
@@ -620,18 +635,26 @@
       for (const el of panel.querySelectorAll?.('[data-rokbot-section-hidden]') ?? []) {
         el.removeAttribute('data-rokbot-section-hidden');
       }
+      for (const el of panel.querySelectorAll?.('[data-rokbot-virtual-solo]') ?? []) {
+        el.removeAttribute('data-rokbot-virtual-solo');
+      }
     }
 
     function panelTitleEl(panel) {
       if (!panel) return null;
       for (const child of panel.children || []) {
-        if (child.classList?.contains('rokbot-sug-page')) continue;
+        if (child.classList?.contains('rokbot-sug-page')
+          || child.classList?.contains('rokbot-about-page')
+          || child.classList?.contains('rokbot-proactive-page')) continue;
         if (String(child.tagName || '').toUpperCase() === 'H2') return child;
         if (child.classList?.contains('sand-settings-pane-header')
           || String(child.tagName || '').toUpperCase() === 'HEADER'
           || child.querySelector) {
           const h2 = child.querySelector?.('h2');
-          if (h2 && !h2.closest?.('.sand-settings-pane') && !h2.closest?.('.rokbot-sug-page')) return h2;
+          if (h2 && !h2.closest?.('.sand-settings-pane')
+            && !h2.closest?.('.rokbot-sug-page')
+            && !h2.closest?.('.rokbot-about-page')
+            && !h2.closest?.('.rokbot-proactive-page')) return h2;
         }
       }
       return null;
@@ -644,7 +667,7 @@
     }
 
     function syncHeaderTitle(panel) {
-      if (!panel || panel.classList?.contains('rokbot-sug-page-open') || panel.classList?.contains('rokbot-about-page-open')) return;
+      if (!panel || panel.classList?.contains('rokbot-sug-page-open') || panel.classList?.contains('rokbot-about-page-open') || panel.classList?.contains('rokbot-proactive-page-open')) return;
       const h2 = panelTitleEl(panel);
       if (!h2) return;
       const nav = layoutOf() && officialNavOf(layoutOf());
@@ -669,7 +692,7 @@
       if (!panel) return;
       const sections = generalSectionsOf(panel);
       if (!sections.length) return;
-      if (!activeVirtualGroup || panel.classList?.contains('rokbot-sug-page-open') || panel.classList?.contains('rokbot-about-page-open')) {
+      if (!activeVirtualGroup || panel.classList?.contains('rokbot-sug-page-open') || panel.classList?.contains('rokbot-about-page-open') || panel.classList?.contains('rokbot-proactive-page-open')) {
         clearSectionFilter(panel);
         return;
       }
@@ -683,8 +706,16 @@
         const sec = classifyGeneralSection(el);
         if (sec === activeVirtualGroup) {
           if (el.hasAttribute?.('data-rokbot-section-hidden')) el.removeAttribute('data-rokbot-section-hidden');
-        } else if (el.getAttribute?.('data-rokbot-section-hidden') !== '1') {
-          el.setAttribute('data-rokbot-section-hidden', '1');
+          if (activeVirtualGroup !== 'general') {
+            if (el.getAttribute?.('data-rokbot-virtual-solo') !== '1') el.setAttribute('data-rokbot-virtual-solo', '1');
+          } else if (el.hasAttribute?.('data-rokbot-virtual-solo')) {
+            el.removeAttribute('data-rokbot-virtual-solo');
+          }
+        } else {
+          if (el.getAttribute?.('data-rokbot-section-hidden') !== '1') {
+            el.setAttribute('data-rokbot-section-hidden', '1');
+          }
+          if (el.hasAttribute?.('data-rokbot-virtual-solo')) el.removeAttribute('data-rokbot-virtual-solo');
         }
       }
     }
@@ -698,7 +729,7 @@
       for (const meta of VIRTUAL_SECTIONS) {
         if (!buckets.has(meta.id)) continue;
         // Only synthesize a virtual entry when no official top-level button already owns that group.
-        const hasDedicatedOfficial = officialKeys.some(key => key !== 'general' && groupOf(key) === meta.group);
+        const hasDedicatedOfficial = officialKeys.some(key => key !== 'general' && key !== 'proactive-interaction' && groupOf(key) === meta.group);
         if (!hasDedicatedOfficial) detectedVirtualSections.add(meta.id);
       }
     }
@@ -708,7 +739,10 @@
       const panel = panelOf(layout);
       activeVirtualGroup = sectionId;
       if (generalOfficialBtn) {
-        if (!isActive(generalOfficialBtn) || panel?.classList?.contains('rokbot-sug-page-open') || panel?.classList?.contains('rokbot-about-page-open')) {
+        if (!isActive(generalOfficialBtn)
+          || panel?.classList?.contains('rokbot-sug-page-open')
+          || panel?.classList?.contains('rokbot-about-page-open')
+          || panel?.classList?.contains('rokbot-proactive-page-open')) {
           click(generalOfficialBtn);
         }
       }
@@ -746,12 +780,16 @@
       const virtualSectionsByGroup = new Map();
       for (const meta of VIRTUAL_SECTIONS) {
         if (!detectedVirtualSections.has(meta.id)) continue;
-        if (byGroup.has(meta.group) && !byGroup.get(meta.group).virtual) continue;
+        const existingEntry = byGroup.get(meta.group);
+        const hasDedicatedOfficial = existingEntry && !existingEntry.virtual
+          && (existingEntry.rows || []).some(key => key !== 'proactive-interaction');
+        if (hasDedicatedOfficial) continue;
         if (!virtualSectionsByGroup.has(meta.group)) virtualSectionsByGroup.set(meta.group, []);
         virtualSectionsByGroup.get(meta.group).push(meta.id);
       }
       for (const [vGroup, secIds] of virtualSectionsByGroup.entries()) {
-        byGroup.set(vGroup, { group: vGroup, label: labelOf(vGroup, locale), rows: [], virtual: true, sections: secIds });
+        const extraRows = byGroup.get(vGroup)?.rows || [];
+        byGroup.set(vGroup, { group: vGroup, label: labelOf(vGroup, locale), rows: extraRows, virtual: true, sections: secIds });
       }
       const orderedGroups = GROUP_ORDER.filter(g => byGroup.has(g)).map(g => byGroup.get(g));
 
@@ -837,6 +875,24 @@
               virtual: true,
             });
           }
+          for (const key of entry.rows || []) {
+            const official = items.find(item => item.key === key && !usedOfficial.has(item.el))?.el;
+            if (!official) continue;
+            usedOfficial.add(official);
+            const row = doc.createElement('button');
+            row.type = 'button';
+            row.className = 'rokbot-settings-nav-list__row';
+            row.setAttribute('data-rokbot-settings-row', key);
+            const label = doc.createElement('span');
+            label.className = 'rokbot-settings-nav-list__row-text';
+            label.textContent = composedText(official);
+            row.appendChild(label);
+            row.addEventListener('click', () => activateOfficial(official, entry.group));
+            sectionEl.appendChild(row);
+            const cell = { official, row, group: entry.group, key };
+            rows.set(official, cell);
+            vCells.push(cell);
+          }
           groupBtn.addEventListener('click', () => activateVirtualGroup(secIds[0]));
           count.textContent = vCells.length > 1 ? String(vCells.length) : '';
           rootEl.appendChild(sectionEl);
@@ -906,6 +962,7 @@
       if (!nav) return;
       const sugOpen = Boolean(panel?.classList?.contains('rokbot-sug-page-open'));
       const aboutOpen = Boolean(panel?.classList?.contains('rokbot-about-page-open'));
+      const proactiveOpen = Boolean(panel?.classList?.contains('rokbot-proactive-page-open'));
       const activeOfficial = navItems(nav).find(el => !el.closest('.rokbot-settings-nav-host') && isActive(el)) || null;
       const entry = activeOfficial ? rows.get(activeOfficial) : null;
 
@@ -913,6 +970,7 @@
       let activeGroup = null;
       if (sugOpen) activeGroup = 'general';
       else if (aboutOpen) activeGroup = 'about';
+      else if (proactiveOpen) activeGroup = 'notifications';
       else if (activeOfficial === generalOfficialBtn && activeVirtualGroup) {
         activeGroup = VIRTUAL_SECTION_MAP.get(activeVirtualGroup)?.group ?? activeVirtualGroup;
       } else if (entry) {
@@ -927,11 +985,13 @@
           ? cell.key === 'input-suggestions'
           : aboutOpen
             ? cell.key === 'about'
-            : (cell.official === activeOfficial && !(cell.official === generalOfficialBtn && activeVirtualGroup && activeVirtualGroup !== 'general'));
+            : proactiveOpen
+              ? cell.key === 'proactive-interaction'
+              : (cell.official === activeOfficial && !(cell.official === generalOfficialBtn && activeVirtualGroup && activeVirtualGroup !== 'general'));
         setActive(cell.row, match);
       }
       for (const [vSection, vCell] of virtualRows.entries()) {
-        const match = !sugOpen && !aboutOpen && activeOfficial === generalOfficialBtn && activeVirtualGroup === vSection;
+        const match = !sugOpen && !aboutOpen && !proactiveOpen && activeOfficial === generalOfficialBtn && activeVirtualGroup === vSection;
         setActive(vCell.row, match);
       }
     }

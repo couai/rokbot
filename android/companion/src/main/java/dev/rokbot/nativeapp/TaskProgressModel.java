@@ -4,6 +4,7 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 
 /**
@@ -13,6 +14,9 @@ import java.util.List;
  */
 public final class TaskProgressModel {
     private TaskProgressModel() {}
+
+    public static final long STALE_IN_PROGRESS_MS = 6L * 3600_000L;
+    public static final long STALE_OPEN_MS = 24L * 3600_000L;
 
     public static final class TaskItem {
         public final String key;
@@ -151,6 +155,9 @@ public final class TaskProgressModel {
         public final String mode;
         public final String styleOverride;
         public final String customHint;
+        public final String quietMode;
+        public final String quietStart;
+        public final String quietEnd;
         public final PersonaProfile persona;
         public final int dailySentCount;
         public final int maxDaily;
@@ -161,11 +168,22 @@ public final class TaskProgressModel {
         public BotProactiveConfig(String agentId, String name, String mode, String styleOverride, String customHint,
                                   PersonaProfile persona, int dailySentCount, int maxDaily, int unansweredCount,
                                   boolean inQuietHours, boolean backedOff) {
+            this(agentId, name, mode, styleOverride, customHint, "inherit", "22:30", "08:00",
+                    persona, dailySentCount, maxDaily, unansweredCount, inQuietHours, backedOff);
+        }
+
+        public BotProactiveConfig(String agentId, String name, String mode, String styleOverride, String customHint,
+                                  String quietMode, String quietStart, String quietEnd,
+                                  PersonaProfile persona, int dailySentCount, int maxDaily, int unansweredCount,
+                                  boolean inQuietHours, boolean backedOff) {
             this.agentId = agentId;
             this.name = name;
             this.mode = mode;
             this.styleOverride = styleOverride;
             this.customHint = customHint;
+            this.quietMode = quietMode;
+            this.quietStart = quietStart;
+            this.quietEnd = quietEnd;
             this.persona = persona;
             this.dailySentCount = dailySentCount;
             this.maxDaily = maxDaily;
@@ -393,12 +411,19 @@ public final class TaskProgressModel {
                         s(p, "toneZh", ""),
                         s(p, "toneEn", "")
                 );
+                JSONObject bq = cfg != null ? cfg.optJSONObject("quietHours") : null;
+                String quietMode = bq == null ? "inherit" : (bq.optBoolean("enabled", true) ? "custom" : "off");
+                String quietStart = s(bq, "start", defaults.quietStart);
+                String quietEnd = s(bq, "end", defaults.quietEnd);
                 bots.add(new BotProactiveConfig(
                         id,
                         s(b, "name", id),
                         s(cfg, "mode", "inherit"),
                         s(cfg, "styleOverride", "auto"),
                         s(cfg, "customHint", ""),
+                        quietMode,
+                        quietStart,
+                        quietEnd,
                         persona,
                         st != null ? st.optInt("dailySentCount", 0) : 0,
                         eff != null ? eff.optInt("maxDaily", defaults.maxDailyPerBot) : defaults.maxDailyPerBot,
@@ -469,6 +494,15 @@ public final class TaskProgressModel {
         return zh ? "完整主动互动" : "Full Proactive";
     }
 
+    public static String quietModeLabel(String mode, String globalRange, boolean zh) {
+        if ("custom".equals(mode)) return zh ? "自定义时段" : "Custom hours";
+        if ("off".equals(mode)) return zh ? "不免打扰（全天允许）" : "No quiet hours (24/7)";
+        if (globalRange != null && !globalRange.isEmpty()) {
+            return zh ? ("跟随全局 (" + globalRange + ")") : ("Follow global (" + globalRange + ")");
+        }
+        return zh ? "跟随全局 (已关闭)" : "Follow global (off)";
+    }
+
     public static String decisionLabel(String decision, boolean zh) {
         if ("sent".equals(decision)) return zh ? "已发送" : "Sent";
         if ("superseded".equals(decision)) return zh ? "被打断" : "Superseded";
@@ -476,9 +510,48 @@ public final class TaskProgressModel {
         return zh ? "保持静默" : "Stayed Silent";
     }
 
+    public static List<TaskItem> filterCurrentTasks(List<TaskItem> tasks, boolean isRunning, boolean hasRunningWorker, long nowMs) {
+        List<TaskItem> current = new ArrayList<>();
+        if (tasks == null) return current;
+        boolean activeRun = isRunning || hasRunningWorker;
+        for (TaskItem t : tasks) {
+            if (t == null) continue;
+            if ("done".equals(t.status) || "canceled".equals(t.status)) continue;
+            if (t.updatedAtMs > 0 && nowMs > 0) {
+                long age = nowMs - t.updatedAtMs;
+                if (age > STALE_OPEN_MS) continue;
+                if ("in_progress".equals(t.status) && !activeRun && age > STALE_IN_PROGRESS_MS) continue;
+            }
+            current.add(t);
+        }
+        Collections.sort(current, (a, b) -> Long.compare(b.updatedAtMs, a.updatedAtMs));
+        return current;
+    }
+
     public static String formatStripSummary(AgentProgressSnapshot snap, boolean zh) {
         if (snap == null) return "";
-        if (snap.activeProgress != null && !snap.activeProgress.summary.isEmpty()) {
+        long nowMs = System.currentTimeMillis();
+        boolean hasRunningWorker = false;
+        for (WorkerItem w : snap.workers) {
+            if (w != null && "running".equals(w.status)) {
+                hasRunningWorker = true;
+                break;
+            }
+        }
+        boolean hasStaleOpenTask = false;
+        for (TaskItem t : snap.tasks) {
+            if (t == null || "done".equals(t.status) || "canceled".equals(t.status)) continue;
+            if (t.updatedAtMs > 0 && nowMs > 0) {
+                long age = nowMs - t.updatedAtMs;
+                if (age > STALE_OPEN_MS || ("in_progress".equals(t.status) && !snap.isRunning && !hasRunningWorker && age > STALE_IN_PROGRESS_MS)) {
+                    hasStaleOpenTask = true;
+                    break;
+                }
+            }
+        }
+        List<TaskItem> current = filterCurrentTasks(snap.tasks, snap.isRunning, hasRunningWorker, nowMs);
+        boolean activeAndFresh = !hasStaleOpenTask && (!current.isEmpty() || hasRunningWorker || snap.isRunning);
+        if (snap.activeProgress != null && !snap.activeProgress.summary.isEmpty() && activeAndFresh) {
             String ratio = snap.activeProgress.total > 0
                     ? (snap.activeProgress.done + "/" + snap.activeProgress.total)
                     : "";
@@ -487,14 +560,8 @@ public final class TaskProgressModel {
             }
             return snap.activeProgress.summary;
         }
-        int total = 0;
-        int done = 0;
-        for (TaskItem t : snap.tasks) {
-            if (!"canceled".equals(t.status)) total++;
-            if ("done".equals(t.status)) done++;
-        }
-        if (total > 0) return (zh ? "任务进度 " : "Progress ") + done + "/" + total;
-        if (!snap.workers.isEmpty()) return snap.workers.size() + (zh ? " 个后台任务" : " active worker(s)");
+        if (!current.isEmpty()) return current.get(0).title.isEmpty() ? current.get(0).key : current.get(0).title;
+        if (hasRunningWorker) return snap.workers.size() + (zh ? " 个后台任务" : " active worker(s)");
         return snap.isRunning ? (zh ? "正在处理中…" : "Working…") : "";
     }
 }

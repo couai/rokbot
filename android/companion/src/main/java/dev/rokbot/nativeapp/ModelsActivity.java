@@ -72,7 +72,7 @@ public class ModelsActivity extends Activity {
                     "后台子代理与并发任务执行", "Background subagent and helper runs"),
             new ScenarioDef("automation", "定时任务与自动化", "Automations & Routines",
                     "定时触发的自动运行任务", "Scheduled routine and automation runs"),
-            new ScenarioDef("proactive", "主动互动", "Proactive Check-in",
+            new ScenarioDef("proactive", "任务进度与主动提醒", "Proactive & Progress",
                     "Bot 后台主动巡检与进度汇报", "Background proactive check-ins & progress updates"),
     };
 
@@ -101,6 +101,8 @@ public class ModelsActivity extends Activity {
     private String mReloadStatus = "none";
     private String mReloadRevision = "";
     private String mReloadError = "";
+    private int mReloadRunningTurns = -1;
+    private String mReloadForceRequestedAt = "";
     private String mAdminPassword = "";
     private final Map<String, String> mPendingApiKeys = new HashMap<>();
 
@@ -505,6 +507,8 @@ public class ModelsActivity extends Activity {
             mReloadStatus = "none";
             mReloadRevision = "";
             mReloadError = "";
+            mReloadRunningTurns = -1;
+            mReloadForceRequestedAt = "";
             return;
         }
         mReloadStatus = UiChrome.jsonStr(reload, "status", "none");
@@ -514,6 +518,24 @@ public class ModelsActivity extends Activity {
             err = UiChrome.jsonStr(reload, "message");
         }
         mReloadError = err;
+        mReloadRunningTurns = (reload.has("runningTurns") && !reload.isNull("runningTurns"))
+                ? reload.optInt("runningTurns", -1)
+                : -1;
+        mReloadForceRequestedAt = UiChrome.jsonStr(reload, "forceRequestedAt");
+    }
+
+    private String formatWaitingReloadText() {
+        if (!mReloadForceRequestedAt.isEmpty()) {
+            return Localize.t(this,
+                    "已请求强制应用，正在等待 Host 重启…",
+                    "Force apply requested. Waiting for Host to restart…");
+        }
+        if (mReloadRunningTurns > 0) {
+            return Localize.t(this,
+                    "已保存。当前有 " + mReloadRunningTurns + " 个会话在运行，空闲后自动应用。",
+                    "Saved. " + mReloadRunningTurns + (mReloadRunningTurns == 1 ? " session is" : " sessions are") + " currently running; changes will apply automatically once idle.");
+        }
+        return Localize.t(this, "已保存，正在等待 Host 应用配置…", "Saved. Waiting for Host to apply configuration…");
     }
 
     private void renderData() {
@@ -1726,7 +1748,7 @@ public class ModelsActivity extends Activity {
                     renderData();
                     if ("waiting".equals(mReloadStatus) || "pending".equals(mReloadStatus)) {
                         mActionResultText.setTextColor(p.warning);
-                        mActionResultText.setText(Localize.t(this, "配置已保存，等待 Host 应用中…", "Saved. Waiting for Host reload…"));
+                        mActionResultText.setText(formatWaitingReloadText());
                         scheduleReloadPoll(myToken, mReloadRevision, 0);
                     } else if ("error".equals(mReloadStatus)) {
                         mActionProgress.setVisibility(View.GONE);
@@ -1807,6 +1829,8 @@ public class ModelsActivity extends Activity {
                             mActionResultText.setText(Localize.t(this, "Host 应用配置失败: ", "Host reload failed: ") + mReloadError);
                             renderData();
                         } else {
+                            mActionResultText.setTextColor(p.warning);
+                            mActionResultText.setText(formatWaitingReloadText());
                             renderData();
                             scheduleReloadPoll(token, expectedRevision, attempt + 1);
                         }

@@ -54,10 +54,10 @@ test('every desktop target wires the canvas card, the stage host, the Bot detail
   for (const target of Object.keys(TARGETS)) {
     const app = specForTarget(target).find(entry => entry.path.endsWith(TARGETS[target].chunks.eagerApp));
     const edits = JSON.stringify(app.edits);
-    assert.ok(edits.includes('(0,Z.jsx)(RokCanvasStageHost,{})'), target);
+    assert.ok(edits.includes('(0,Q.jsx)(RokCanvasStageHost,{})'), target);
     assert.ok(edits.includes('if(rokCanvasLinkId(e)!=null)return{kind:`external`};'), target);
-    assert.ok(edits.includes('rokCanvasLinkId(e.href)!=null?(0,Z.jsx)(RokCanvasLinkCard,e):(0,Z.jsx)(CZ_orig,e)'), target);
-    assert.ok(edits.includes('(0,Z.jsx)(RokBotCanvasSection,{agentId:n,headingId:`${y}-canvases`})'), target);
+    assert.ok(edits.includes('rokCanvasLinkId(e.href)!=null?(0,Q.jsx)(RokCanvasLinkCard,e):(0,Q.jsx)(NJ_orig,e)'), target);
+    assert.ok(edits.includes('(0,Q.jsx)(RokBotCanvasSection,{agentId:n.id,headingId:`${yn}-canvases`})'), target);
     assert.ok(app.edits.some(edit => edit.append === source), `${target} appends canvas.js`);
   }
 });

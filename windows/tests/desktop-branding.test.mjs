@@ -429,7 +429,7 @@ test('ROKBOT_DESKTOP_DOWNLOAD_BASE overrides Windows official installer URLs and
 
   const supportedCurrent = JSON.parse(await readFile(path.join(windowsRoot, 'patchers/desktop/supported.json'), 'utf8'));
   const supported0712 = JSON.parse(await readFile(path.join(windowsRoot, 'patchers/desktop/0.71.2/supported.json'), 'utf8'));
-  assert.equal(supportedCurrent.version, '1.3.0');
+  assert.equal(supportedCurrent.version, '1.7.0');
 
   assert.equal(
     resolveDesktopDownloadUrl(supportedCurrent.archive.url, 'https://mirror.rokbot.example/desktop///'),
@@ -764,4 +764,27 @@ test('pe.replaceResources replaces RT_ICON, RT_GROUP_ICON, and RT_VERSION while 
   assert.equal(applicationIcon(shrunkPe).ico.equals(rokbotIco), true);
   assert.equal(versionInfo(shrunkPe).ProductVersion, '1.3.3');
   assert.equal(shrunkPe.includes(manifestXml), true);
+});
+
+test('Windows installer shortcut PowerShell scripts have balanced braces and stamp AUMID via IPropertyStore', async () => {
+  const mainGo = await readFile(path.join(windowsRoot, 'installer/main.go'), 'utf8');
+  const aumidGo = await readFile(path.join(windowsRoot, 'installer/shortcut_aumid.go'), 'utf8');
+  for (const fnName of ['func shortcuts(', 'func removeIntegration(']) {
+    const fnStart = mainGo.indexOf(fnName);
+    assert.ok(fnStart >= 0, `${fnName} missing`);
+    const scriptStart = mainGo.indexOf('script := `', fnStart);
+    const scriptEnd = mainGo.indexOf('`', scriptStart + 'script := `'.length);
+    assert.ok(scriptStart > fnStart && scriptEnd > scriptStart, `${fnName} script backticks missing`);
+    const script = mainGo.slice(scriptStart + 'script := `'.length, scriptEnd);
+    let depth = 0;
+    for (const ch of script) {
+      if (ch === '{') depth++;
+      else if (ch === '}') depth--;
+      assert.ok(depth >= 0, `${fnName} PowerShell script has unmatched closing brace`);
+    }
+    assert.equal(depth, 0, `${fnName} PowerShell script has unclosed brace`);
+  }
+  assert.doesNotMatch(mainGo, /GetTypeFromCLSID\('9F4C2855/);
+  assert.match(aumidGo, /SHGetPropertyStoreFromParsingName/);
+  assert.match(aumidGo, /stampShortcutAppUserModelID/);
 });

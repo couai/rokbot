@@ -643,3 +643,94 @@ test('chat session normalizes uncached-only prompt_tokens when cached_tokens exc
   assert.equal(ext.inputTokens, 131_244);
   assert.equal(ext.cacheReadTokens, 130_688);
 });
+
+test('createModelSession records ttftMs and decode generationMs on multi-chunk text and tool streams, and omits generationMs for 1-chunk streams', async () => {
+  const timedSse = chunks => {
+    const encoder = new TextEncoder();
+    const stream = new ReadableStream({
+      async start(controller) {
+        for (const { delayMs, event } of chunks) {
+          if (delayMs) await new Promise(r => setTimeout(r, delayMs));
+          const line = event === '[DONE]' ? 'data: [DONE]\n\n' : `data: ${JSON.stringify(event)}\n\n`;
+          controller.enqueue(encoder.encode(line));
+        }
+        controller.close();
+      },
+    });
+    return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream', 'x-request-id': 'req_ttft' } });
+  };
+
+  // Multi-chunk text stream: TTFT ~ 30ms, decode generationMs >= 20ms, total durationMs >= ttftMs + generationMs
+  let usageMulti;
+  const multiDone = new Promise(resolve => {
+    const session = createModelSession({
+      apiFormat: 'openai',
+      baseUrl: 'https://api.example.com/v1',
+      apiKey: 'k',
+      model: 'm-stream',
+      fetchImpl: async () => timedSse([
+        { delayMs: 30, event: { id: 'c1', choices: [{ index: 0, delta: { content: 'Hello ' } }] } },
+        { delayMs: 30, event: { id: 'c1', choices: [{ index: 0, delta: { content: 'world' }, finish_reason: 'stop' }] } },
+        { delayMs: 0, event: { id: 'c1', choices: [], usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 } } },
+        { delayMs: 0, event: '[DONE]' },
+      ]),
+      onUsage: u => { usageMulti = u; resolve(); },
+    });
+    void (async () => {
+      const res = session.getExecutor([{ role: 'user', content: 'hi' }]).stream({}, 'inv-m', []);
+      for await (const _ of res.fullStream) void _;
+    })();
+  });
+  await multiDone;
+  assert.ok(Number.isFinite(usageMulti.ttftMs) && usageMulti.ttftMs >= 15, `expected ttftMs >= 15, got ${usageMulti.ttftMs}`);
+  assert.ok(Number.isFinite(usageMulti.generationMs) && usageMulti.generationMs >= 15, `expected generationMs >= 15, got ${usageMulti.generationMs}`);
+  assert.ok(usageMulti.durationMs >= usageMulti.ttftMs + usageMulti.generationMs - 2);
+
+  // Pure tool-call stream with 2+ deltas also captures ttftMs & generationMs
+  let usageTool;
+  const toolDone = new Promise(resolve => {
+    const session = createModelSession({
+      apiFormat: 'openai',
+      baseUrl: 'https://api.example.com/v1',
+      apiKey: 'k',
+      model: 'm-tool',
+      fetchImpl: async () => timedSse([
+        { delayMs: 20, event: { id: 'c2', choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'call_1', function: { name: 'get_weather', arguments: '' } }] } }] } },
+        { delayMs: 25, event: { id: 'c2', choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: '{"city":"Paris"}' } }] }, finish_reason: 'tool_calls' }] } },
+        { delayMs: 0, event: { id: 'c2', choices: [], usage: { prompt_tokens: 50, completion_tokens: 10, total_tokens: 60 } } },
+        { delayMs: 0, event: '[DONE]' },
+      ]),
+      onUsage: u => { usageTool = u; resolve(); },
+    });
+    void (async () => {
+      const res = session.getExecutor([{ role: 'user', content: 'weather' }]).stream({}, 'inv-t', weatherTool);
+      for await (const _ of res.fullStream) void _;
+    })();
+  });
+  await toolDone;
+  assert.ok(Number.isFinite(usageTool.ttftMs) && usageTool.ttftMs >= 10);
+  assert.ok(Number.isFinite(usageTool.generationMs) && usageTool.generationMs >= 15);
+
+  // Single-chunk stream: records ttftMs, omits generationMs so decode TPS isn't inflated by 1ms burst
+  let usageSingle;
+  const singleDone = new Promise(resolve => {
+    const session = createModelSession({
+      apiFormat: 'openai',
+      baseUrl: 'https://api.example.com/v1',
+      apiKey: 'k',
+      model: 'm-single',
+      fetchImpl: async () => sse([
+        { id: 'c3', choices: [{ index: 0, delta: { content: 'only one chunk' }, finish_reason: 'stop' }] },
+        { id: 'c3', choices: [], usage: { prompt_tokens: 10, completion_tokens: 3, total_tokens: 13 } },
+      ], { done: true }),
+      onUsage: u => { usageSingle = u; resolve(); },
+    });
+    void (async () => {
+      const res = session.getExecutor([{ role: 'user', content: 'hi' }]).stream({}, 'inv-s', []);
+      for await (const _ of res.fullStream) void _;
+    })();
+  });
+  await singleDone;
+  assert.ok(Number.isFinite(usageSingle.ttftMs));
+  assert.equal(usageSingle.generationMs, undefined);
+});
