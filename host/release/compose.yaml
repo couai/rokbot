@@ -1,4 +1,17 @@
 name: rokbot
+x-proxy-environment: &proxy-environment
+  # Optional outbound proxy for the Host's own API calls (Instabox, model providers, updates).
+  # Linux Docker does not route through the desktop's TUN, so an unset value means a direct fetch.
+  HTTP_PROXY: ${HTTP_PROXY:-${http_proxy:-}}
+  HTTPS_PROXY: ${HTTPS_PROXY:-${https_proxy:-}}
+  NO_PROXY: ${NO_PROXY:-${no_proxy:-}}
+  http_proxy: ${http_proxy:-${HTTP_PROXY:-}}
+  https_proxy: ${https_proxy:-${HTTPS_PROXY:-}}
+  no_proxy: ${no_proxy:-${NO_PROXY:-}}
+  # Node's fetch ignores the proxy variables above unless this is set, and it is only meaningful
+  # when a proxy was actually given: without one, leave it empty so a direct fetch stays direct.
+  NODE_USE_ENV_PROXY: ${NODE_USE_ENV_PROXY:-${HTTPS_PROXY:+1}}
+
 services:
   host:
     # Source mode uses the locally built image. Set ROKBOT_HOST_IMAGE only to point at your own Host image instead.
@@ -9,6 +22,7 @@ services:
       - "${ROKBOT_LISTEN_ADDRESS:-${GROKBOT_LISTEN_ADDRESS:-127.0.0.1}}:${ROKBOT_PUBLIC_PORT:-${GROKBOT_PUBLIC_PORT:-18080}}:8000"
       - "${ROKBOT_LISTEN_ADDRESS:-${GROKBOT_LISTEN_ADDRESS:-127.0.0.1}}:${ROKBOT_WEB_PUBLIC_PORT:-${GROKBOT_WEB_PUBLIC_PORT:-18081}}:8001"
     environment:
+      <<: *proxy-environment
       ROKBOT_PUBLIC_URL: ${ROKBOT_PUBLIC_URL:-${GROKBOT_PUBLIC_URL:-}}
       ROKBOT_BLOB_DB_QUICK_CHECK_MAX_BYTES: ${ROKBOT_BLOB_DB_QUICK_CHECK_MAX_BYTES:-${GROKBOT_BLOB_DB_QUICK_CHECK_MAX_BYTES:-}}
       ROKBOT_PUBLIC_PORT: ${ROKBOT_PUBLIC_PORT:-${GROKBOT_PUBLIC_PORT:-18080}}
@@ -34,6 +48,8 @@ services:
       ROKBOT_UPDATE_DIR: ${ROKBOT_UPDATE_DIR:-/data/updates}
       SAND_BOX_MAX_WINDOWS: ${SAND_BOX_MAX_WINDOWS:-100}
       TZ: ${TZ:-Asia/Singapore}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - host-data:/data
     depends_on:
@@ -53,6 +69,8 @@ services:
     image: ${ROKBOT_BOX_IMAGE:-${GROKBOT_BOX_IMAGE:-rokbot-box-input:7891cb0}}
     platform: linux/amd64
     restart: unless-stopped
+    environment:
+      <<: *proxy-environment
     shm_size: ${ROKBOT_BOX_SHM_SIZE:-${GROKBOT_BOX_SHM_SIZE:-1gb}}
     mem_limit: ${ROKBOT_BOX_MEM_LIMIT:-${GROKBOT_BOX_MEM_LIMIT:-0}}
     volumes:

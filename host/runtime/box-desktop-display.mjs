@@ -228,9 +228,10 @@ export async function discoverDisplaysByUpgrade(upgrade, { first = DISCOVERY_FIR
 }
 
 /**
- * One WebSocket upgrade against the shared websockify for `display`, resolved to its HTTP status
- * (101 accepted, anything else refused). The socket is destroyed either way and never carries a
- * payload: the upgrade answer alone says whether that token selects a live desktop.
+ * One WebSocket upgrade against the shared websockify for `display` (an X display number, or any window
+ * token with `probeTokenUpgrade`), resolved to its HTTP status (101 accepted, anything else refused).
+ * The socket is destroyed either way and never carries a payload: the upgrade answer alone says whether
+ * that token selects a live desktop.
  */
 export async function probeWebsocketUpgrade({ host, port, secure = false, display, timeoutMs = 2_500, origin } = {}) {
   const transport = secure ? await import('node:https') : await import('node:http');
@@ -257,6 +258,16 @@ export async function probeWebsocketUpgrade({ host, port, secure = false, displa
     request.on('timeout', () => finish(null));
     request.end();
   });
+}
+
+/**
+ * One WebSocket upgrade against the shared websockify for an explicit window token, resolved to its
+ * HTTP status (101 accepted, anything else refused). Discovery scans displays; this asks about the one
+ * window a ticket names, so the Host knows whether the box answers that token before forwarding to it
+ * (issue #175: a fork window's token is written after its websockify starts, so it can be missing).
+ */
+export async function probeTokenUpgrade({ host, port, secure = false, token, timeoutMs = 2_500, origin } = {}) {
+  return probeWebsocketUpgrade({ host, port, secure, display: token, timeoutMs, origin });
 }
 
 /** The query that shows the newest display a discovery found, or '' when it found none. */
@@ -305,23 +316,32 @@ function configuredState(origin, reason, checkedAt) {
  * there is no per-display port, only the shared websockify that reads the token.
  */
 export class DesktopDisplayResolver {
-  constructor({ slot, origin, probe, discover, fetchImpl = globalThis.fetch, log = console.warn,
-    ttlMs = 10_000, retryAfterMs = 30_000, lastSeen = null, now = Date.now } = {}) {
+  constructor({ slot, origin, probe, discover, discoverToken, fetchImpl = globalThis.fetch, log = console.warn,
+    ttlMs = 10_000, retryAfterMs = 30_000, noDisplayRetryAfterMs = null, lastSeen = null, now = Date.now } = {}) {
     this.slot = slot;
     this.origin = origin;
     this.probe = probe;
     // Where Exec is unavailable (a built-in box), the shared websockify is asked directly. Returns
     // the displays whose token it accepts, newest first; undefined when the caller has no transport.
     this.discover = discover;
+    // The one window a ticket names (`websockify?token=N`): whether the box answers that token yet.
+    // Undefined when the caller has no transport; the ticket's window is then used as before.
+    this.discoverToken = discoverToken;
     this.fetchImpl = fetchImpl;
     this.log = log;
     this.ttlMs = ttlMs;
     this.retryAfterMs = retryAfterMs;
+    // A box that just has not created its desktop yet (no discovery answered) is asked again soon: the
+    // held-back button lasts long enough to hide a desktop that appears a few seconds later (issue #175).
+    this.noDisplayRetryAfterMs = Number.isFinite(noDisplayRetryAfterMs) && noDisplayRetryAfterMs >= 0
+      ? Math.min(noDisplayRetryAfterMs, retryAfterMs) : retryAfterMs;
     this.now = now;
     // Remembered displays from an older Host carried a port that followed the display; keep the display only.
     this.lastSeen = lastSeen && Number.isInteger(lastSeen.display) ? { display: lastSeen.display, at: lastSeen.at } : null;
     this.current = configuredState(origin, null, null);
     this.previousTarget = null;
+    // The window a ticket named whose token the box has not accepted yet (issue #175).
+    this.pendingDisplay = null;
     this.cached = null;
     this.inFlight = null;
   }
@@ -338,6 +358,7 @@ export class DesktopDisplayResolver {
       fallback: current.fallback,
       reason: current.reason,
       checkedAt: current.checkedAt,
+      pendingDisplay: this.pendingDisplay,
       lastSeen: lastSeen?.display ? { display: lastSeen.display, novncPort: portOf(this.origin), at: lastSeen.at } : null,
     };
   }
@@ -355,11 +376,71 @@ export class DesktopDisplayResolver {
 
   /** Current viewer target; a failed refresh keeps the last answer and marks it as fallback. */
   async resolve() {
-    const fresh = this.cached && this.now() - this.cached.at < (this.cached.ok ? this.ttlMs : this.retryAfterMs);
+    // A box that just has no desktop yet gets asked again in a few seconds, not after the answer backoff.
+    const backoff = this.current.source === 'pending' ? this.noDisplayRetryAfterMs : this.retryAfterMs;
+    const fresh = this.cached && this.now() - this.cached.at < (this.cached.ok ? this.ttlMs : backoff);
     if (!fresh) {
       if (!this.inFlight) this.inFlight = this.refresh().catch(() => {}).finally(() => { this.inFlight = null; });
       await this.inFlight;
     }
+    return this.view();
+  }
+
+  /**
+   * The viewer target for a socket that names a window (`websockify?token=N`), issue #175. The box's
+   * per-window token can be missing from the shared websockify for reasons no Host resolution can fix -
+   * the fork desktop writes its token after websockify started, and the box never re-reads the token
+   * directory - so forwarding to whatever the resolution decided would send the socket to a display the
+   * box answers "Token 'N' not found" for, however long the viewer retried.
+   *
+   * The window the ticket names comes first: it is asked for one upgrade, and used when the box accepts
+   * it. When the box refuses it, or the caller has no transport, the resolution's own answer is kept
+   * unless it is a display the box must answer with the same refusal - a guessed or remembered one, never
+   * the newest display a discovery just accepted. A window still missing keeps its own answer (with a
+   * reason) so the viewer says "still starting" rather than showing another window.
+   */
+  async targetForWindow(display) {
+    const resolution = await this.resolve();
+    const window = Number.isInteger(Number(display)) && Number(display) > 1 ? Number(display) : null;
+    if (typeof this.discoverToken !== 'function') {
+      this.pendingDisplay = null;
+      return resolution;
+    }
+    const candidates = window ? [window] : [];
+    // A remembered display the box may not accept any more (the fork slot kept it across boxes).
+    if (resolution.state.source === 'last-seen' && Number.isInteger(resolution.state.display) && resolution.state.display !== window) {
+      candidates.push(resolution.state.display);
+    }
+    for (const candidate of candidates) {
+      const status = await this.discoverToken(candidate).catch(() => null);
+      if (status === 101) {
+        this.pendingDisplay = null;
+        const target = new URL(resolution.target);
+        return {
+          target: target.origin,
+          query: displayQuery(candidate),
+          state: { ...resolution.state, display: candidate, novncQuery: displayQuery(candidate),
+            source: candidate === window ? 'ticket' : 'last-seen', fallback: false, reason: null },
+        };
+      }
+    }
+    // Nothing named was accepted: a resolved display is only answerable when a discovery or the box's
+    // own process listing produced it just now.
+    const answerable = resolution.state.source === 'session'
+      && (!window || (resolution.state.display === window && this.pendingDisplay === null));
+    if (answerable) {
+      this.pendingDisplay = null;
+      return resolution;
+    }
+    this.pendingDisplay = window;
+    const reason = window
+      ? `窗口 :${window} 尚未在 box 的共享 noVNC 上就绪（fork 桌面的令牌在 websockify 启动之后才写入），仍在等待`
+      : resolution.state.reason ?? '无法确认会话显示';
+    // The socket is answered (and retried by the page) rather than refused: the Host's 401 would only
+    // report a failed ticket, and the box's "Token not found" 404 says nothing the viewer can act on.
+    const next = { target: new URL(resolution.target).origin, display: null, query: '', novncPort: portOf(resolution.target),
+      source: 'pending', fallback: true, reason, checkedAt: new Date(this.now()).toISOString() };
+    this.current = next;
     return this.view();
   }
 
@@ -408,7 +489,9 @@ export class DesktopDisplayResolver {
           return this.fallback(`共享 noVNC 只认领了显示 :1（镜像自检用），没有会话显示`);
         }
         this.cached = { at: this.now(), ok: true };
-        if (this.slot === 'desktop') this.lastSeen = { display: discovered.displays[0], at: checkedAt };
+        // Both slots remember: a fork window's display is the only one the box may hold a token for, so
+        // forgetting it made every retry rescan ~60 tokens instead of asking the one it had (issue #175).
+        this.lastSeen = { display: discovered.displays[0], at: checkedAt };
         this.current = { target, display: discovered.displays[0], query, novncPort: portOf(target), source: 'session', fallback: false, reason: null, checkedAt };
         const shown = `${target}${query}`;
         if (this.previousTarget !== shown) {
@@ -451,8 +534,8 @@ export class DesktopDisplayResolver {
       return this.fallback(`会话显示 :${session.display} 的共享 noVNC（${shown}）没有返回查看页（HTTP ${response?.status ?? '无响应'}）`, { keepTarget: true });
     }
     this.cached = { at: this.now(), ok: true };
-    // :1 is shared by every bot of the box, so only the desktop slot remembers a seen display.
-    if (this.slot === 'desktop') this.lastSeen = { display: session.display, at: checkedAt };
+    // :1 is shared by every bot of the box, so only a session display (never :1) is remembered.
+    if (session.display > 1) this.lastSeen = { display: session.display, at: checkedAt };
     this.current = { target, display: session.display, query: session.query, novncPort: portOf(target), source: 'session', fallback: false, reason: null, checkedAt };
     if (this.previousTarget !== shown) {
       if (this.previousTarget) this.log(`[vnc] ${this.slot} viewer target moved to ${shown} (session display :${session.display})`);

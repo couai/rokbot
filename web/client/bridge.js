@@ -16,8 +16,11 @@ import { installLayoutFixes, computerStageOpen, phoneBack, showConversation } fr
 import './desktop/composer-assist.js';
 import './desktop/group-create.js';
 import './desktop/settings-nav.js';
+import './desktop/about-settings.js';
 import './desktop/bot-profile.js';
+import './desktop/tasks-proactive.js';
 import './desktop/brand-text.js';
+import './desktop/list-groups.js';
 import { installComposerSuggestions } from './suggestions.js';
 import { installAnchorFallback } from './anchor-fallback.js';
 import { rokText } from './desktop/i18n.mjs';
@@ -102,11 +105,12 @@ async function refreshRole() {
   } catch {}
 }
 function connectionStatus() {
-  const role = localStatus?.role ?? 'admin';
+  const role = localStatus?.role ?? connection.role ?? 'admin';
   const hostConfigReadOnly = localStatus?.hostConfigReadOnly === true || role === 'member';
   return { paired: true, connected: true, server, tailcat: connection.tailcat === true,
     transportPath: connection.transportPath ?? 'direct',
     role, hostConfigReadOnly,
+    ...(connection.username ? { username: connection.username } : {}),
     state: gateway.getState(), profile: profile?.current() ?? null, error: '' };
 }
 function reportConnection() {
@@ -314,7 +318,11 @@ window.localBot = Object.freeze({
       const result = await native('pair', {
         server: args?.server ?? '',
         key: args?.key ?? '',
+        ...(args?.mode !== undefined ? { mode: args.mode } : {}),
+        ...(args?.username !== undefined ? { username: args.username } : {}),
+        ...(args?.password !== undefined ? { password: args.password } : {}),
         edit: args?.edit === true,
+        ...(args?.keepPrevious === true ? { keepPrevious: true } : {}),
         ...(args?.tailcat === true ? { tailcat: true } : {}),
       });
       if (result?.ok && result.connection) {
@@ -326,6 +334,9 @@ window.localBot = Object.freeze({
     } catch (error) { return { ok: false, error: error.message }; }
   },
   disconnect: async () => { await native('disconnect'); return { ok: true }; },
+  listAccounts: () => native('accounts-list'),
+  switchAccount: accountId => native('accounts-switch', { accountId }),
+  removeAccount: accountId => native('accounts-remove', { accountId }),
   onConnectionChanged: callback => { connectionListeners.add(callback); return () => connectionListeners.delete(callback); },
   pushState: () => native('push-state'),
   configurePush: config => native('push-config', config),
@@ -334,6 +345,10 @@ window.localBot = Object.freeze({
   checkForUpdates: () => native('update-check'),
   installUpdate: expectedVersion => native('update-install', { expectedVersion: expectedVersion ?? '' }),
   getLocalStatus: () => modelBridge.getLocalStatus(),
+  listAgents: async () => {
+    const reply = await gateway.command('listAgents', {}, timeout(15000));
+    return Array.isArray(reply) ? reply : (Array.isArray(reply?.agents) ? reply.agents : []);
+  },
   changePassword: ({ currentPassword, newPassword } = {}) => gateway.request('/local/account/password', { currentPassword, newPassword }, timeout(15000), 'POST'),
   getModelConfig: () => modelBridge.getModelConfig(),
   getUsage: payload => modelBridge.getUsage(payload),
@@ -356,6 +371,21 @@ window.localBot = Object.freeze({
   canvasDelete: ({ id } = {}) => gateway.request(`/local/canvases/${canvasId(id)}`, null, timeout(15000), 'DELETE'),
   canvasOpenExternal: url => native('open-external', { url }),
   canvasFrameUrl: ({ id, theme } = {}) => `/canvas/app/${canvasId(id)}/frame?theme=${theme === 'dark' ? 'dark' : 'light'}`,
+  tasksOverview: () => gateway.request('/local/tasks/overview', null, timeout(15000), 'GET'),
+  tasksGet: agentId => gateway.request(`/local/tasks/${encodeURIComponent(String(agentId ?? ''))}`, null, timeout(15000), 'GET'),
+  tasksMutate: (agentId, payload) => gateway.request(`/local/tasks/${encodeURIComponent(String(agentId ?? ''))}/mutate`, payload ?? {}, timeout(15000), 'POST'),
+  tasksNudge: (agentId, payload) => gateway.request(`/local/tasks/${encodeURIComponent(String(agentId ?? ''))}/nudge`, payload ?? {}, timeout(90000), 'POST'),
+  proactiveSettingsGet: () => gateway.request('/local/proactive/settings', null, timeout(15000), 'GET'),
+  proactiveSettingsPut: payload => gateway.request('/local/proactive/settings', payload ?? {}, timeout(15000), 'PUT'),
+  proactiveHistory: opts => {
+    const params = new URLSearchParams();
+    if (opts?.agentId) params.set('agentId', String(opts.agentId));
+    if (opts?.limit) params.set('limit', String(opts.limit));
+    const qs = params.toString();
+    return gateway.request(`/local/proactive/history${qs ? `?${qs}` : ''}`, null, timeout(15000), 'GET');
+  },
+  proactiveTrigger: (agentId, payload) => gateway.request(`/local/proactive/${encodeURIComponent(String(agentId ?? ''))}/trigger`, payload ?? {}, timeout(90000), 'POST'),
+  onTaskProgress: callback => gateway.onChannel('task-progress', callback),
 });
 
 officialPreload(name => {
@@ -381,8 +411,7 @@ if (settingsNavUi && typeof MutationObserver === 'function') {
     const target = m.target;
     if (!target) return false;
     if (target === document.documentElement && m.type === 'attributes' && m.attributeName === 'class') return true;
-    return typeof target.closest === 'function'
-      && Boolean(target.closest('.rokbot-settings-nav-host') || target.closest('[data-rokbot-settings-pane]'));
+    return typeof target.closest === 'function' && Boolean(target.closest('.rokbot-settings-nav-host, [data-rokbot-settings-pane], [data-rokbot-proactive-nav], [data-rokbot-about-settings], [data-rokbot-about-page], [data-rokbot-about-nav]'));
   };
   let navObserver = null;
   const runNavSync = () => {
@@ -400,6 +429,28 @@ if (settingsNavUi && typeof MutationObserver === 'function') {
   navObserver.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['aria-current', 'data-active', 'class'] });
   runNavSync();
 }
+globalThis.RokBotAboutSettings?.installAboutSettings?.({
+  document,
+  window,
+  locale,
+  version: androidBoot.appVersion || '',
+});
+// Task progress strip/drawer & Proactive interaction settings (mac/clients/desktop/tasks-proactive.cjs).
+const tasksProactiveController = globalThis.RokBotTasksProactive?.installTasksProactive?.({
+  document,
+  window,
+  locale,
+  getViewingAgentId: () => viewingAgentId,
+  listOverview: () => window.localBot.tasksOverview(),
+  getSnapshot: agentId => window.localBot.tasksGet(agentId),
+  mutateTask: (agentId, payload) => window.localBot.tasksMutate(agentId, payload),
+  nudgeTask: (agentId, payload) => window.localBot.tasksNudge(agentId, payload),
+  getProactiveSettings: () => window.localBot.proactiveSettingsGet(),
+  saveProactiveSettings: payload => window.localBot.proactiveSettingsPut(payload),
+  getProactiveHistory: opts => window.localBot.proactiveHistory(opts),
+  triggerProactive: (agentId, payload) => window.localBot.proactiveTrigger(agentId, payload),
+  onTaskProgress: cb => window.localBot.onTaskProgress(cb),
+});
 // Data for the desktop Bot details page (mac/clients/desktop/bot-profile.cjs).
 globalThis.RokBotBotProfile?.installBotProfile?.({
   document,
@@ -409,6 +460,11 @@ globalThis.RokBotBotProfile?.installBotProfile?.({
   usage: () => modelBridge.getUsage({}),
   modelConfig: () => modelBridge.getModelConfig(),
   connection: () => window.localBot.connectionStatus(),
+  getTaskProgress: id => window.localBot.tasksGet(id),
+  getProactiveSettings: () => window.localBot.proactiveSettingsGet(),
+  saveProactiveSettings: payload => window.localBot.proactiveSettingsPut(payload),
+  triggerProactive: (id, payload) => window.localBot.proactiveTrigger(id, payload),
+  openTaskDrawer: id => tasksProactiveController?.openDrawer?.(id),
 });
 globalThis.RokBotGroupCreate?.installGroupCreate?.({
   document,

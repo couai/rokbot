@@ -15,6 +15,17 @@ export function normalizeVncUpgradeUrl(rawUrl) {
 }
 /** Device kinds whose official app views the desktop from inline HTML (`Origin: null`). */
 export const NATIVE_APP_VNC_PLATFORMS = new Set(["ios", "android"]);
+/**
+ * The header the Host's own noVNC bridge adds to a socket (issue #175). Its value is either the retry it
+ * was handed (worth one window's reconnect once) or `VNC_RETRY_ASK`, which answers with a fresh retry for
+ * the window the page shows. Nothing else can mint or use one.
+ */
+export const VNC_RETRY_HEADER = "x-rokbot-vnc-retry";
+export const VNC_RETRY_ASK = "ask";
+/** The query the bridge's own socket carries when it asks for a retry (a page cannot set a Header). */
+export const VNC_RETRY_QUERY = "vnc-bridge";
+/** The retry values the Host minted (`secret()` is 43 URL-safe characters), never the ask. */
+export const BRIDGE_VNC_RETRY = /^[A-Za-z0-9_-]{43}$/;
 /** One log line for a refused WebSocket upgrade: status, reason, path and origin, never the query (it carries the ticket). */
 export function vncUpgradeRejectionLog(request, error) {
   const raw = typeof request?.url === "string" ? request.url : "";
@@ -49,10 +60,33 @@ export function vncPath(rawPath, upgrade = false) {
   return { slot: match[1], path };
 }
 export class VncTickets {
-  constructor(auth, { ttlMs = 10 * 60_000 } = {}) {
+  constructor(auth, { ttlMs = 10 * 60_000, retryTtlMs = 2 * 60_000 } = {}) {
     this.auth = auth;
     this.ttlMs = ttlMs;
+    // How long a page that lost its ticket may keep reconnecting with it (see `issueRetry`).
+    this.retryTtlMs = retryTtlMs;
     this.tickets = new Map();
+    this.retries = new Map();
+  }
+  /**
+   * A page whose ticket the Host has forgotten keeps that ticket in noVNC's own URL, so every reconnect
+   * is refused and the browser cannot mint another (issue #175). The bridge asks once (`?vnc-bridge=1`,
+   * naming the window the page shows); this is what the socket's 204 answer carries, and the next
+   * sockets reconnect with it. Only the window is kept, never a device.
+   */
+  issueRetry(slot, display = null) {
+    const retry = secret();
+    this.retries.set(retry, { slot, display, expiresAt: Date.now() + this.retryTtlMs });
+    // One entry per slot is enough: a page that asks again replaces its own, and forgotten ones expire.
+    for (const [other, item] of this.retries) if (other !== retry && item.slot === slot) this.retries.delete(other);
+    return retry;
+  }
+  /** The window a bridge-issued retry stands for, once; null for anything else. */
+  takeRetry(retry, slot) {
+    const item = retry ? this.retries.get(retry) : null;
+    if (!item) return null;
+    this.retries.delete(retry);
+    return item.slot === slot && item.expiresAt > Date.now() ? item : null;
   }
   /**
    * `display` is the window token the box itself put in a vncUrl (`websockify?token=N`). The ticket
@@ -104,10 +138,17 @@ export class VncTickets {
           return [key, this.rewrite(item, deviceId, origin)];
         try {
           const original = new URL(item);
-          const slot = allowedPorts.get(original.port);
-          if (!slot) return [key, null];
-          const path =
+          if (original.protocol !== "http:" && original.protocol !== "https:")
+            return [key, null];
+          let slot = allowedPorts.get(original.port);
+          let path =
             original.pathname === "/" ? "/vnc.html" : original.pathname;
+          if (!slot) {
+            const matched = vncPath(original.pathname);
+            if (!matched) return [key, null];
+            slot = matched.slot;
+            path = matched.path;
+          }
           if (!vncPath(`/vnc/${slot}${path}`)) return [key, null];
           const socket = new URL(
             original.searchParams.get("path") ?? "websockify",

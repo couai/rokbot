@@ -1672,4 +1672,48 @@ public class HostApiClient {
             return "";
         }
     }
+
+    public static JSONObject getTasksOverview(Context context) throws Exception {
+        return requireJsonObject(authedRequest(context, "GET", "/local/tasks/overview", null, 15000));
+    }
+
+    public static JSONObject getAgentTaskProgress(Context context, String agentId) throws Exception {
+        return requireJsonObject(authedRequest(context, "GET", "/local/tasks/" + encodeQuery(agentId), null, 15000));
+    }
+
+    public static JSONObject mutateAgentTask(Context context, String agentId, JSONObject body) throws Exception {
+        return requireJsonObject(authedRequest(context, "POST", "/local/tasks/" + encodeQuery(agentId) + "/mutate",
+                body != null ? body : new JSONObject(), 15000));
+    }
+
+    public static JSONObject nudgeAgentTask(Context context, String agentId, JSONObject body) throws Exception {
+        return requireJsonObject(authedRequest(context, "POST", "/local/tasks/" + encodeQuery(agentId) + "/nudge",
+                body != null ? body : new JSONObject(), 90000));
+    }
+
+    public static JSONObject getProactiveSettings(Context context) throws Exception {
+        return requireJsonObject(authedRequest(context, "GET", "/local/proactive/settings", null, 15000));
+    }
+
+    public static JSONObject updateProactiveSettings(Context context, JSONObject body) throws Exception {
+        return requireJsonObject(authedRequest(context, "PUT", "/local/proactive/settings",
+                body != null ? body : new JSONObject(), 15000));
+    }
+
+    public static JSONObject getProactiveHistory(Context context, String agentId, int limit) throws Exception {
+        StringBuilder q = new StringBuilder("/local/proactive/history?limit=").append(Math.max(1, limit));
+        if (agentId != null && !agentId.trim().isEmpty()) {
+            q.append("&agentId=").append(encodeQuery(agentId.trim()));
+        }
+        return requireJsonObject(authedRequest(context, "GET", q.toString(), null, 15000));
+    }
+
+    public static JSONObject triggerProactiveCheckIn(Context context, String agentId, String promptHint) throws Exception {
+        JSONObject body = new JSONObject();
+        if (promptHint != null && !promptHint.trim().isEmpty()) {
+            body.put("promptHint", promptHint.trim());
+        }
+        return requireJsonObject(authedRequest(context, "POST",
+                "/local/proactive/" + encodeQuery(agentId) + "/trigger", body, 90000));
+    }
 }

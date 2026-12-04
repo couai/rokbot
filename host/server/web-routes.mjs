@@ -9,9 +9,9 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { check, cookie, HttpError, jsonBody, sendJson } from './security.mjs';
-import { webManifest } from './web-client.mjs';
+import { WEB_ACCOUNTS_COOKIE, webManifest } from './web-client.mjs';
 
-const WEB_DEVICE_PATHS = /^(\/(local\/(account\/password|device(\/push\/test)?|profile|status|usage(\/report)?|model(\/(?:catalog|test))?|files(\/content)?|canvases(\/[0-9a-f-]{36}(\/(visibility|link))?)?|computers|connectors(\/.*)?|notification-settings(\/events)?|mobile-rpc\/.*|audio\/transcriptions|voice\/(status|session)|suggestions(\/(settings|complete|phrases(\/(reorder|[A-Za-z0-9_-]{1,64}))?))?)|vnc\/(desktop|fork)\/.*|connect\/(status|attachment)|notifications(\/events)?|api\/[a-zA-Z][a-zA-Z0-9]*|events|avatars\/[^/]+))$/;
+const WEB_DEVICE_PATHS = /^(\/(local\/(account\/password|device(\/push\/test)?|profile|status|usage(\/report)?|model(\/(?:catalog|test))?|files(\/content)?|canvases(\/[0-9a-f-]{36}(\/(visibility|link))?)?|computers|connectors(\/.*)?|notification-settings(\/events)?|mobile-rpc\/.*|audio\/transcriptions|voice\/(status|session)|suggestions(\/(settings|complete|phrases(\/(reorder|[A-Za-z0-9_-]{1,64}))?))?|tasks(\/(overview|[A-Za-z0-9_-]{1,128}(\/(mutate|nudge))?))?|proactive(\/(settings|history|[A-Za-z0-9_-]{1,128}\/trigger))?)|vnc\/(desktop|fork)\/.*|connect\/(status|attachment)|notifications(\/events)?|api\/[a-zA-Z][a-zA-Z0-9]*|events|avatars\/[^/]+))$/;
 const VNC_SCRIPT = /^\/vnc\/(desktop|fork)\/__rokbot-(vnc-bridge|vnc-preload)\.js$/;
 const VNC_DISPLAY = /^\/vnc\/(desktop|fork)\/__rokbot-vnc-display$/;
 
@@ -80,24 +80,110 @@ export function createWebRoutes({ viewers = {},
         secure: origin.startsWith('https:'),
       });
     }
+    if (method === 'GET' && path === '/web/api/accounts') {
+      const signedIn = webClient.browserDevice(request);
+      const accounts = [];
+      if (webClient.available) {
+        const seenIds = new Set();
+        for (const token of webClient.accountTokens(request)) {
+          const device = auth.authenticate(token);
+          if (device?.platform !== 'web' || seenIds.has(device.id)) continue;
+          seenIds.add(device.id);
+          const user = device.userId ? auth.user(device.userId) : null;
+          accounts.push({
+            id: device.id,
+            deviceId: device.id,
+            server: origin,
+            active: signedIn ? device.id === signedIn.device.id : false,
+            user: {
+              id: user?.id ?? device.userId ?? 'default',
+              username: user?.username ?? null,
+              displayName: user?.displayName ?? user?.username ?? null,
+              role: user?.role ?? device.role ?? 'admin',
+            },
+          });
+        }
+      }
+      return sendJson(response, 200, { ok: true, accounts, activeDeviceId: signedIn?.device.id ?? null });
+    }
     if (method === 'POST' && path === '/web/api/pair') {
       check(federation.role() === 'primary', 403, 'Connect to the primary Host');
       fromPage();
       check(webClient.available, 404, '网页版未启用');
       limiter.check(`pair:${request.socket.remoteAddress}`, 6);
       limiter.check('pair:global', 60);
-      const { pairingKey, password, username, deviceName, clientDeviceId } = await jsonBody(request);
-      const pairInput = { deviceName, clientDeviceId };
+      const { pairingKey, password, username, deviceName, clientDeviceId, keepPrevious } = await jsonBody(request);
+      const keep = keepPrevious === true;
+      // Omit clientDeviceId when adding another account so auth.addDevice does not revoke the previous user's device slot.
+      const pairInput = { deviceName, ...(keep ? {} : { clientDeviceId }) };
       if (pairingKey !== undefined && pairingKey !== null) pairInput.pairingKey = pairingKey;
       if (password !== undefined && password !== null) pairInput.password = password;
       if (username !== undefined && username !== null) pairInput.username = username;
       const previous = webClient.browserDevice(request);
+      const existingVault = webClient.accountTokens(request);
       const result = await auth.pair(pairInput, { web: true });
-      // Signing in again replaces this browser's earlier device instead of leaving it behind.
-      if (previous && previous.device.id !== result.deviceId) await revokeDevice(previous.device.id);
+      // Signing in again without keepPrevious replaces this browser's earlier device instead of leaving it behind.
+      if (!keep && previous && previous.device.id !== result.deviceId) await revokeDevice(previous.device.id);
       if (cleanupPairedResult) await cleanupPairedResult(result);
-      response.setHeader('set-cookie', webClient.sessionCookie(result.token, origin));
+      const nextVault = existingVault.filter(token => {
+        if (!keep && previous && token === previous.token) return false;
+        const dev = auth.authenticate(token);
+        return dev?.platform === 'web';
+      });
+      if (!nextVault.includes(result.token)) nextVault.push(result.token);
+      if (keep || cookie(request, WEB_ACCOUNTS_COOKIE)) {
+        response.setHeader('set-cookie', webClient.sessionCookies(result.token, nextVault, origin));
+      } else {
+        response.setHeader('set-cookie', webClient.sessionCookie(result.token, origin));
+      }
       return sendJson(response, 201, { ok: true, deviceId: result.deviceId, userId: result.userId });
+    }
+    if (method === 'POST' && path === '/web/api/accounts/switch') {
+      fromPage();
+      check(webClient.available, 404, '网页版未启用');
+      const { accountId } = await jsonBody(request);
+      const targetId = typeof accountId === 'string' ? accountId.trim() : '';
+      check(targetId, 400, '请选择要切换的账号');
+      let matchedToken = '';
+      const validVault = [];
+      for (const token of webClient.accountTokens(request)) {
+        const device = auth.authenticate(token);
+        if (device?.platform !== 'web') continue;
+        validVault.push(token);
+        if (!matchedToken && device.id === targetId) matchedToken = token;
+      }
+      check(matchedToken, 404, '未找到已保存的账号连接');
+      response.setHeader('set-cookie', webClient.sessionCookies(matchedToken, validVault, origin));
+      return sendJson(response, 200, { ok: true, accountId: targetId });
+    }
+    if (method === 'POST' && path === '/web/api/accounts/remove') {
+      fromPage();
+      check(webClient.available, 404, '网页版未启用');
+      const { accountId } = await jsonBody(request);
+      const targetId = typeof accountId === 'string' ? accountId.trim() : '';
+      check(targetId, 400, '账号 ID 无效');
+      const active = webClient.browserDevice(request);
+      const validEntries = [];
+      for (const token of webClient.accountTokens(request)) {
+        const device = auth.authenticate(token);
+        if (device?.platform === 'web') validEntries.push({ token, device });
+      }
+      const target = validEntries.find(entry => entry.device.id === targetId);
+      check(target, 404, '未找到已保存的账号连接');
+      await revokeDevice(targetId);
+      const remaining = validEntries.filter(entry => entry.device.id !== targetId);
+      const remainingTokens = remaining.map(entry => entry.token);
+      const wasActive = active?.device.id === targetId;
+      const nextActiveEntry = wasActive
+        ? (remaining[0] ?? null)
+        : (remaining.find(entry => entry.token === active?.token) ?? null);
+      response.setHeader('set-cookie', webClient.sessionCookies(nextActiveEntry?.token ?? '', remainingTokens, origin));
+      return sendJson(response, 200, {
+        ok: true,
+        removed: true,
+        wasActive,
+        activeDeviceId: nextActiveEntry?.device.id ?? null,
+      });
     }
     if (method === 'POST' && path === '/web/api/ticket') {
       // "Open in this browser" on the admin page: its one-time ticket instead of a pairing code.
@@ -111,10 +197,21 @@ export function createWebRoutes({ viewers = {},
       if (existing && (existing.device.userId ?? 'default') === (userId ?? 'default')) {
         return sendJson(response, 200, { ok: true, userId: existing.device.userId });
       }
+      const existingVault = webClient.accountTokens(request);
       if (existing) await revokeDevice(existing.device.id);
       const result = await auth.addWebDevice(deviceName, { clientDeviceId, userId });
       if (cleanupPairedResult) await cleanupPairedResult(result);
-      response.setHeader('set-cookie', webClient.sessionCookie(result.token, origin));
+      const nextVault = existingVault.filter(token => {
+        if (existing && token === existing.token) return false;
+        const dev = auth.authenticate(token);
+        return dev?.platform === 'web';
+      });
+      if (!nextVault.includes(result.token)) nextVault.push(result.token);
+      if (cookie(request, WEB_ACCOUNTS_COOKIE)) {
+        response.setHeader('set-cookie', webClient.sessionCookies(result.token, nextVault, origin));
+      } else {
+        response.setHeader('set-cookie', webClient.sessionCookie(result.token, origin));
+      }
       return sendJson(response, 201, { ok: true, deviceId: result.deviceId, userId: result.userId });
     }
     if (method === 'POST' && path === '/web/api/password') {
@@ -129,8 +226,13 @@ export function createWebRoutes({ viewers = {},
     if (method === 'POST' && path === '/web/api/logout') {
       fromPage();
       const signedIn = webClient.browserDevice(request);
+      const remaining = webClient.accountTokens(request).filter(token => {
+        if (signedIn && token === signedIn.token) return false;
+        const device = auth.authenticate(token);
+        return device?.platform === 'web' && device.id !== signedIn?.device.id;
+      });
       if (signedIn) await revokeDevice(signedIn.device.id);
-      response.setHeader('set-cookie', webClient.sessionCookie('', origin));
+      response.setHeader('set-cookie', webClient.sessionCookies('', remaining, origin));
       return sendJson(response, 200, { ok: true });
     }
     if (method === 'GET' && path === '/web/manifest.webmanifest') {

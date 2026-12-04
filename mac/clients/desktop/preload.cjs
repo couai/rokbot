@@ -3,7 +3,9 @@ require('./suggestions-composer.cjs');
 require('./group-create-loader.cjs');
 require('./settings-nav-loader.cjs');
 require('./bot-profile-loader.cjs');
+require('./tasks-proactive-loader.cjs');
 require('./migrate-settings.cjs');
+require('./about-settings-loader.cjs');
 require('./brand-text-loader.cjs');
 require('../dist/electron-preload/preload.cjs');
 const { ipcRenderer, contextBridge } = require('electron');
@@ -27,6 +29,7 @@ contextBridge.exposeInMainWorld('localBot', {
   removeAccount: accountId => ipcRenderer.invoke('rokbot-local:accounts-remove', { accountId }),
   changePassword: payload => ipcRenderer.invoke('rokbot-local:change-password', payload),
   getLocalStatus: () => ipcRenderer.invoke('rokbot-local:local-status'),
+  listAgents: () => ipcRenderer.invoke('rokbot-local:group-list-agents'),
   getModelConfig: () => ipcRenderer.invoke('rokbot-local:model-get'),
   getUsage: payload => ipcRenderer.invoke('rokbot-local:usage', payload),
   updateModelConfig: payload => ipcRenderer.invoke('rokbot-local:model-put', payload),
@@ -56,5 +59,18 @@ contextBridge.exposeInMainWorld('localBot', {
     const listener = (_event, status) => callback(status);
     ipcRenderer.on('rokbot-local:connection-changed', listener);
     return () => ipcRenderer.removeListener('rokbot-local:connection-changed', listener);
+  },
+  tasksOverview: () => ipcRenderer.invoke('rokbot-local:tasks-overview'),
+  tasksGet: agentId => ipcRenderer.invoke('rokbot-local:tasks-get', { agentId }),
+  tasksMutate: (agentId, payload) => ipcRenderer.invoke('rokbot-local:tasks-mutate', { agentId, payload }),
+  tasksNudge: (agentId, payload) => ipcRenderer.invoke('rokbot-local:tasks-nudge', { agentId, payload }),
+  proactiveSettingsGet: () => ipcRenderer.invoke('rokbot-local:proactive-settings-get'),
+  proactiveSettingsPut: payload => ipcRenderer.invoke('rokbot-local:proactive-settings-put', payload),
+  proactiveHistory: opts => ipcRenderer.invoke('rokbot-local:proactive-history', opts ?? {}),
+  proactiveTrigger: (agentId, payload) => ipcRenderer.invoke('rokbot-local:proactive-trigger', { agentId, payload }),
+  onTaskProgress: callback => {
+    const listener = (_event, payload) => callback(payload);
+    ipcRenderer.on('rokbot-local:task-progress', listener);
+    return () => ipcRenderer.removeListener('rokbot-local:task-progress', listener);
   },
 });

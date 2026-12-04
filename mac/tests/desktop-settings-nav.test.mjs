@@ -441,3 +441,100 @@ test('web/client/bridge.js guards navObserver against self-triggered class mutat
   assert.match(block, /takeRecords/, 'web/client/bridge.js drains MutationObserver records around sync()');
   assert.match(block, /documentElement/, 'web/client/bridge.js ignores self-mutations on documentElement');
 });
+
+test('bot-profile-loader wires openSettings to rokbot-local:open-settings IPC', () => {
+  const sent = [];
+  let capturedOptions = null;
+  const fakeElectron = {
+    ipcRenderer: {
+      sendSync: () => 'zh-CN',
+      invoke: async () => ({ ok: true }),
+      send: (ch, payload) => sent.push([ch, payload]),
+      on() {},
+    },
+  };
+  const fakeProfile = {
+    installBotProfile: opts => {
+      capturedOptions = opts;
+      return { setLocale() {}, destroy() {} };
+    },
+  };
+  const origLoad = Module._load;
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const loaderPath = require.resolve(path.join(DESKTOP, 'bot-profile-loader.cjs'));
+  delete require.cache[loaderPath];
+  globalThis.document = { readyState: 'complete' };
+  globalThis.window = { top: null };
+  globalThis.window.top = globalThis.window;
+  Module._load = function (request, parent, isMain) {
+    if (request === 'electron') return fakeElectron;
+    if (request === './bot-profile.cjs') return fakeProfile;
+    return origLoad.call(this, request, parent, isMain);
+  };
+  try {
+    require(loaderPath);
+  } finally {
+    Module._load = origLoad;
+    delete require.cache[loaderPath];
+    if (prevDoc === undefined) delete globalThis.document; else globalThis.document = prevDoc;
+    if (prevWin === undefined) delete globalThis.window; else globalThis.window = prevWin;
+  }
+  assert.equal(typeof capturedOptions?.openSettings, 'function');
+  capturedOptions.openSettings();
+  assert.deepEqual(sent, [['rokbot-local:open-settings', undefined]]);
+});
+
+test('settings-nav-loader syncs rokbot-local:modal-scrim IPC when modal dialogs open and close', () => {
+  const { doc, MutationObserver: FakeMO, flushMutations } = createWhatwgMutationEnv();
+  const sentScrims = [];
+  const observers = [];
+  const fakeElectron = {
+    ipcRenderer: {
+      send(channel, value) {
+        if (channel === 'rokbot-local:modal-scrim') sentScrims.push(value);
+      },
+      on() {},
+    },
+  };
+  const origLoad = Module._load;
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevMO = globalThis.MutationObserver;
+  const prevElement = globalThis.Element;
+  const loaderPath = require.resolve(path.join(DESKTOP, 'settings-nav-loader.cjs'));
+  delete require.cache[loaderPath];
+
+  globalThis.document = doc;
+  globalThis.window = { top: null, addEventListener() {} };
+  globalThis.window.top = globalThis.window;
+  globalThis.MutationObserver = class extends FakeMO {
+    constructor(cb) { super(cb); observers.push(this); }
+  };
+  globalThis.Element = doc.documentElement.constructor;
+
+  Module._load = function (request, parent, isMain) {
+    if (request === 'electron') return fakeElectron;
+    return origLoad.call(this, request, parent, isMain);
+  };
+  try {
+    require(loaderPath);
+    const dialog = doc.createElement('div');
+    dialog.className = 'sand-settings-dialog';
+    doc.body.append(dialog);
+    flushMutations(20);
+    assert.equal(sentScrims.at(-1), true);
+
+    dialog.remove();
+    flushMutations(20);
+    assert.equal(sentScrims.at(-1), false);
+  } finally {
+    for (const obs of observers) obs.disconnect();
+    Module._load = origLoad;
+    delete require.cache[loaderPath];
+    if (prevDoc === undefined) delete globalThis.document; else globalThis.document = prevDoc;
+    if (prevWin === undefined) delete globalThis.window; else globalThis.window = prevWin;
+    if (prevMO === undefined) delete globalThis.MutationObserver; else globalThis.MutationObserver = prevMO;
+    if (prevElement === undefined) delete globalThis.Element; else globalThis.Element = prevElement;
+  }
+});

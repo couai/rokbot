@@ -21,7 +21,7 @@ import { mintVoiceCredential, createVoiceAvailability } from './voice.mjs';
 import { externalHttpUrl } from './external-url.mjs';
 import { installExternalLinks } from './external-links.mjs';
 import { CANVAS_SCHEME, canvasAppId, createCanvasBridge } from './canvas-bridge.mjs';
-import { auth, boot, theme, language, experiments, createLocalServices, desktopEdges, probeLocalMethod } from './local-services.mjs';
+import { auth, boot, theme, language, experiments, createLocalServices, desktopEdges, localFailureFor, probeLocalMethod } from './local-services.mjs';
 import { createModelBridge } from './model-bridge.mjs';
 import {
   buildWindowsDelayedInstallCommand,
@@ -168,15 +168,39 @@ async function showConnection() {
   if (!app.isReady()) return;
   if (connectWindow && !connectWindow.isDestroyed()) { connectWindow.show(); connectWindow.focus(); return; }
   nativeTheme.themeSource = ['dark', 'light', 'system'].includes(clientSettings.theme) ? clientSettings.theme : 'system';
-  const connectBg = nativeTheme.shouldUseDarkColors ? '#111111' : '#ffffff';
+  const resolveConnectBg = () => (nativeTheme.shouldUseDarkColors ? '#111113' : '#ffffff');
+  const connectBg = resolveConnectBg();
   const desktopIcon = windowIcon(clientRoot);
-  connectWindow = new BrowserWindow({ width: 510, height: 550, resizable: false, maximizable: false,
-    title: localText('连接 RokBot', 'Connect RokBot'), backgroundColor: connectBg,
-    ...(desktopIcon ? { icon: desktopIcon } : {}), ...connectWindowChrome(),
-    webPreferences: { preload: path.join(clientRoot, 'connect-preload.cjs'), sandbox: true, nodeIntegration: false, contextIsolation: true } });
+  const workHeight = screen.getPrimaryDisplay?.().workAreaSize?.height ?? 800;
+  const height = Math.min(680, Math.max(520, workHeight - 48));
+  connectWindow = new BrowserWindow({
+    width: 480,
+    height,
+    minWidth: 420,
+    minHeight: 460,
+    resizable: true,
+    maximizable: false,
+    title: localText('连接 RokBot', 'Connect RokBot'),
+    backgroundColor: connectBg,
+    ...(desktopIcon ? { icon: desktopIcon } : {}),
+    ...connectWindowChrome(process.platform, connectBg),
+    webPreferences: { preload: path.join(clientRoot, 'connect-preload.cjs'), sandbox: true, nodeIntegration: false, contextIsolation: true },
+  });
+  const onConnectTheme = () => {
+    if (!connectWindow || connectWindow.isDestroyed()) return;
+    const nextBg = resolveConnectBg();
+    connectWindow.setBackgroundColor(nextBg);
+    if (isWindows) {
+      connectWindow.setTitleBarOverlay(connectWindowChrome('win32', nextBg).titleBarOverlay);
+    }
+  };
+  nativeTheme.on('updated', onConnectTheme);
   connectWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   connectWindow.webContents.on('will-navigate', event => event.preventDefault());
-  connectWindow.on('closed', () => { connectWindow = null; });
+  connectWindow.on('closed', () => {
+    nativeTheme.removeListener('updated', onConnectTheme);
+    connectWindow = null;
+  });
   await connectWindow.loadFile(path.join(clientRoot, 'connect.html'));
 }
 let migrateWindow = null;
@@ -237,7 +261,11 @@ async function showWorkspace() {
     void gateway.command('setWindowFocused', { isFocused: Boolean(mainWindow?.isFocused()) }).catch(() => {});
     if (mainWindow?.isFocused()) void accountProfile?.refresh().catch(() => {});
   };
-  gateway = createGateway(activeConfig, unauthorized, reportFocus, reportConnection);
+  gateway = createGateway(activeConfig, unauthorized, reportFocus, reportConnection, (channel, payload) => {
+    if (channel === 'task-progress' && mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('rokbot-local:task-progress', payload);
+    }
+  });
   // The Host lists unnamed desktop clients as Macs; Windows and Linux report themselves once per session.
   if (isWindows || isLinux) void gateway.request('/local/device', { kind: 'desktop', clientKind: isWindows ? 'windows' : 'linux', appVersion: app.getVersion() },
     AbortSignal.timeout(15000), 'PUT').catch(() => {});
@@ -252,6 +280,10 @@ async function showWorkspace() {
       nodeIntegration: false, sandbox: false, webviewTag: true } });
   mainWindow = win;
   const chrome = windowHandlers(win, background, { workArea: window => screen.getDisplayMatching(window.getBounds()).workArea });
+  const onModalScrim = (event, active) => {
+    if (trusted(event, win)) chrome.setModalScrim(active === true);
+  };
+  ipcMain.on('rokbot-local:modal-scrim', onModalScrim);
   voiceAvailability = createVoiceAvailability({ request: gateway.request, window: win, experiments, getPreference: () => clientSettings.realtimeVoice });
   void voiceAvailability.refresh();
   accountProfile = createProfile({ request: gateway.request, window: win, auth, server: activeConfig.server, onChange: reportConnection });
@@ -428,6 +460,7 @@ async function showWorkspace() {
     } catch { event.preventDefault(); }
   });
   win.on('closed', () => {
+    ipcMain.removeListener('rokbot-local:modal-scrim', onModalScrim);
     localExec?.close(); localExec = null;
     for (const dispose of ports) dispose(); ports.clear();
     deepLinksReady = false;
@@ -540,6 +573,50 @@ ipcMain.handle('rokbot-local:suggestions-habits-clear', event => {
   if (!trusted(event, mainWindow) || !gateway) throw new Error('Unexpected renderer');
   return gateway.request('/local/suggestions/habits', null, AbortSignal.timeout(10000), 'DELETE');
 });
+ipcMain.handle('rokbot-local:tasks-overview', event => {
+  if (!trusted(event, mainWindow) || !gateway) throw new Error('Unexpected renderer');
+  return gateway.request('/local/tasks/overview', null, AbortSignal.timeout(15000), 'GET');
+});
+ipcMain.handle('rokbot-local:tasks-get', (event, payload) => {
+  if (!trusted(event, mainWindow) || !gateway) throw new Error('Unexpected renderer');
+  const agentId = String(payload?.agentId ?? '').trim();
+  if (!agentId) return { ok: true, snapshot: null };
+  return gateway.request(`/local/tasks/${encodeURIComponent(agentId)}`, null, AbortSignal.timeout(15000), 'GET');
+});
+ipcMain.handle('rokbot-local:tasks-mutate', (event, payload) => {
+  if (!trusted(event, mainWindow) || !gateway) throw new Error('Unexpected renderer');
+  const agentId = String(payload?.agentId ?? '').trim();
+  if (!agentId) throw new Error('Invalid agentId');
+  return gateway.request(`/local/tasks/${encodeURIComponent(agentId)}/mutate`, payload?.payload ?? {}, AbortSignal.timeout(15000), 'POST');
+});
+ipcMain.handle('rokbot-local:tasks-nudge', (event, payload) => {
+  if (!trusted(event, mainWindow) || !gateway) throw new Error('Unexpected renderer');
+  const agentId = String(payload?.agentId ?? '').trim();
+  if (!agentId) throw new Error('Invalid agentId');
+  return gateway.request(`/local/tasks/${encodeURIComponent(agentId)}/nudge`, payload?.payload ?? {}, AbortSignal.timeout(90000), 'POST');
+});
+ipcMain.handle('rokbot-local:proactive-settings-get', event => {
+  if (!trusted(event, mainWindow) || !gateway) throw new Error('Unexpected renderer');
+  return gateway.request('/local/proactive/settings', null, AbortSignal.timeout(15000), 'GET');
+});
+ipcMain.handle('rokbot-local:proactive-settings-put', (event, payload) => {
+  if (!trusted(event, mainWindow) || !gateway) throw new Error('Unexpected renderer');
+  return gateway.request('/local/proactive/settings', payload ?? {}, AbortSignal.timeout(15000), 'PUT');
+});
+ipcMain.handle('rokbot-local:proactive-history', (event, payload) => {
+  if (!trusted(event, mainWindow) || !gateway) throw new Error('Unexpected renderer');
+  const params = new URLSearchParams();
+  if (payload?.agentId) params.set('agentId', String(payload.agentId));
+  if (payload?.limit) params.set('limit', String(payload.limit));
+  const qs = params.toString();
+  return gateway.request(`/local/proactive/history${qs ? `?${qs}` : ''}`, null, AbortSignal.timeout(15000), 'GET');
+});
+ipcMain.handle('rokbot-local:proactive-trigger', (event, payload) => {
+  if (!trusted(event, mainWindow) || !gateway) throw new Error('Unexpected renderer');
+  const agentId = String(payload?.agentId ?? '').trim();
+  if (!agentId) throw new Error('Invalid agentId');
+  return gateway.request(`/local/proactive/${encodeURIComponent(agentId)}/trigger`, payload?.payload ?? {}, AbortSignal.timeout(90000), 'POST');
+});
 // Composer suggestions and inline completion. Each call carries a renderer request id so a newer
 // keystroke (rokbot-local:suggestions-cancel) aborts the Host request it replaces.
 const suggestionCalls = new Map();
@@ -590,6 +667,10 @@ ipcMain.on('rokbot-local:open-agent', (event, id) => {
   const trimmed = id.trim();
   if (!trimmed || trimmed.length > 128) return;
   openAgent(trimmed);
+});
+ipcMain.on('rokbot-local:open-settings', event => {
+  if (!trusted(event, mainWindow) || mainWindow.isDestroyed()) return;
+  mainWindow.webContents.send('dune-rpc:main:e:open-settings', {});
 });
 ipcMain.handle('rokbot-local:bot-profile-get', (event, payload) => {
   if (!trusted(event, mainWindow) || !gateway) throw new Error('Unexpected renderer');
@@ -819,7 +900,11 @@ for (const method of names) ipcMain.handle(`dune-rpc:main:m:${method}`, async (e
       return { ok: true, value: null };
     }
     return { ok: true, value: await methodCall(method, args) };
-  } catch (error) { return { ok: false, failure: { code: 'edge/handler-failed', detail: error.message } }; }
+  } catch (error) {
+    // A method that knows why it cannot run names its own failure (the renderer treats
+    // `edge/handler-failed` as "still checking" and retries forever); anything else stays generic.
+    return { ok: false, failure: localFailureFor(error) ?? { code: 'edge/handler-failed', detail: error.message } };
+  }
 });
 ipcMain.handle('dune-rpc:main:probe', (event, method) => probeLocalMethod(trusted(event, mainWindow), names, methodCall, method));
 updateMenu();

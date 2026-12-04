@@ -69,14 +69,14 @@ function adaptiveClassifierPolicy(modelRouting) {
   return { models: [...modelsById.values()], routes };
 }
 
-export function createModelRouter(config, { fetchImpl = fetch, onDecision = () => {}, agentId } = {}) {
+export function createModelRouter(config, { fetchImpl = fetch, onDecision = () => {}, agentId, userRoute } = {}) {
   if (config.modelRouting) {
-    const route = modelRouteForAgent(config.modelRouting, agentId);
+    const route = modelRouteForAgent(config.modelRouting, agentId, { userRoute });
     const select = candidate => ({ ...candidate,
       requestOptions: reasoningOptions(candidate.model, candidate.effort) });
     const adaptive = config.modelRouting.adaptiveRouting;
-    // Precedence: explicit per-Bot route overrides global JEV adaptive routing.
-    if (!adaptive?.enabled || route.routeSource === 'bot') {
+    // Precedence: explicit per-Bot or per-User route overrides global JEV adaptive routing.
+    if (!adaptive?.enabled || route.routeSource === 'bot' || route.routeSource === 'user') {
       const selected = { ...select(route), fallbacks: route.fallbacks.map(select) };
       return async ({ signal } = {}) => {
         signal?.throwIfAborted();

@@ -77,7 +77,7 @@ import {
 import { DeviceConnections, proxyHttp, proxyWebSocket } from "./proxy.mjs";
 import { proxyLocalExec } from "./local-exec-proxy.mjs";
 import { handleUpdateProxy, normalizeSelfOrigins } from "./update-proxy.mjs";
-import { VncTickets, vncPath, normalizeVncUpgradeUrl, vncUpgradeRejectionLog, NATIVE_APP_VNC_PLATFORMS, windowToken } from "./vnc.mjs";
+import { VncTickets, vncPath, normalizeVncUpgradeUrl, vncUpgradeRejectionLog, NATIVE_APP_VNC_PLATFORMS, BRIDGE_VNC_RETRY, VNC_RETRY_HEADER, VNC_RETRY_ASK, VNC_RETRY_QUERY, windowToken } from "./vnc.mjs";
 import { selectionTokenFor, socketPath, withDisplayQuery } from "../runtime/box-desktop-display.mjs";
 import { WebClient, rawBody } from "./web-client.mjs";
 import { createWebRoutes, webMoved } from "./web-routes.mjs";
@@ -100,11 +100,13 @@ import {
 } from "./security.mjs";
 import {
   BOX_QUOTA_PRESETS,
+  DEFAULT_USER_PERMISSIONS,
   PRIMARY_USER_ID,
   TenantStore,
   VALID_OWNER_AGENT_ID_RE,
   validateBoxConfig,
   validateTenantBoxSettings,
+  validateUserPolicy,
 } from "./tenants.mjs";
 import {
   agentIdsInAttachmentPath,
@@ -121,6 +123,7 @@ import { routeCanvas } from "./canvas-http.mjs";
 import { routeCanvasApi } from "./canvas-api.mjs";
 import { createSpeedTest } from "./speedtest.mjs";
 import { SuggestionsService, SuggestionsSettings } from "./suggestions.mjs";
+import { createTasksProactiveApi } from "./tasks-proactive-api.mjs";
 
 const publicDir = fileURLToPath(new URL("./public/", import.meta.url));
 const assetTypes = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml" };
@@ -165,6 +168,28 @@ const localPreferenceRpcPaths = new Set([
   "/aiserver.v1.DashboardService/GetTeamAdminSettingsOrEmptyIfNotInTeam",
   "/aiserver.v1.BackgroundComposerService/GetBackgroundComposerUserSettings",
 ]);
+const VIRTUAL_COMPUTER_RPCS = new Set(["getForeverBoxStatus", "ensureForeverBox", "handBackForeverBox"]);
+const BOT_CREATE_RPCS = new Set(["createAgent", "createGroup", "duplicateAgent", "createAgentFromTemplate"]);
+const AUTOMATION_RPCS = new Set([
+  "createAgentAutomation",
+  "updateAgentAutomation",
+  "deleteAgentAutomation",
+  "setAgentAutomationEnabled",
+  "runAgentAutomationNow",
+  "rerunAutomationFromCard",
+  "acceptAutomationSuggestion",
+  "getAutomationWebhookCredential",
+  "runAutomationWebhook",
+]);
+const VOICE_RPCS = new Set([
+  "transcribeAudio",
+  "previewVoice",
+  "recordVoiceCall",
+  "setVoiceCallPresence",
+  "getVoiceCall",
+  "nudgeVoiceCall",
+  "readVoiceCallSentMessages",
+]);
 const bootAt = new Date().toISOString();
 function endpoint(value) {
   const url = new URL(value);
@@ -203,6 +228,16 @@ function configuredTarget(request, configured) {
     return configured;
   }
 }
+/**
+ * A ticket that names a window always marks the target with it: proxies reuse one `URL`, so the window
+ * cannot ride on the object, and a Host-restarted fresh ticket (#158) has already lost its display.
+ */
+function configuredWindow(target, slot, window) {
+  if (!window) return target;
+  const marked = new URL(target.href);
+  marked.searchParams.set('token', String(window));
+  return marked;
+}
 function isDirectLoopback(request) {
   if (
     request.headers["x-forwarded-host"] ||
@@ -215,6 +250,173 @@ function isDirectLoopback(request) {
   const host = String(request.headers.host ?? "").trim().toLowerCase();
   return /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/.test(host);
 }
+
+const BOX_UNAVAILABLE_STATUSES = new Set(['disabled', 'stopped', 'unavailable']);
+
+/**
+ * Rewrite `getForeverBoxStatus` / `ensureForeverBox` reply `vncUrl`/`forkVncUrl` and attach
+ * `boxState` using the Bot's box resolution from `boxRouter`.
+ */
+export function rewriteBoxDesktopForReply(value, requestedAgentId, boxRouter) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+  const agentId =
+    (typeof value.agentId === 'string' && value.agentId.trim()) ||
+    (typeof requestedAgentId === 'string' && requestedAgentId.trim()) ||
+    null;
+  if (!agentId) {
+    return {
+      ...value,
+      boxState: {
+        state: value?.state ?? null,
+        resolved: false,
+        reason: 'no-agent-id',
+      },
+    };
+  }
+  try {
+    const inspected = boxRouter?.inspectBot?.(agentId);
+    if (!inspected || typeof inspected !== 'object') {
+      return {
+        ...value,
+        boxState: {
+          resolved: false,
+          reason: 'resolve-failed',
+        },
+      };
+    }
+    const box = inspected.box ?? null;
+    const boxId = box?.id ?? null;
+    const boxName = box?.name ?? null;
+    const next = { ...value };
+    const isUsableBox =
+      inspected.mode === 'box' &&
+      inspected.available === true &&
+      box?.enabled !== false &&
+      !BOX_UNAVAILABLE_STATUSES.has(box?.status);
+    if (isUsableBox) {
+      let desktop = null;
+      let desktopThrew = false;
+      try {
+        desktop = boxRouter?.desktopUrlForBot?.(agentId) ?? null;
+      } catch (err) {
+        desktopThrew = true;
+        const errName = err && typeof err === 'object' && err.name ? String(err.name) : 'Error';
+        const errMessage =
+          err && typeof err === 'object' && 'message' in err ? String(err.message) : String(err);
+        console.warn(`[vnc] box desktop rewrite failed for ${agentId}: ${errName}: ${errMessage}`);
+      }
+      if (desktopThrew) {
+        return {
+          ...value,
+          boxState: {
+            resolved: false,
+            reason: 'resolve-failed',
+          },
+        };
+      }
+      if (!desktop) {
+        const conn = inspected.connection ?? null;
+        const host = conn?.host ? String(conn.host) : 'none';
+        const executionUrl = conn?.executionUrl ? 'present' : 'absent';
+        console.warn(
+          `[vnc] box desktop unresolved for ${agentId}: mode=${inspected.mode} available=${inspected.available} status=${box?.status ?? 'unknown'} host=${host} executionUrl=${executionUrl}`,
+        );
+        // The box runs, but its desktop address could not be computed: leaving the deployment-wide
+        // `vncUrl` in place would show a viewer that looks connected to the wrong computer, so it is
+        // cleared and the state says "running, no address yet" rather than "running".
+        return {
+          ...value,
+          vncUrl: null,
+          forkVncUrl: null,
+          boxState: {
+            state: 'starting',
+            resolved: false,
+            boxId,
+            boxName,
+            source: 'registry',
+            reason: 'desktop-unresolved',
+          },
+        };
+      }
+      const withOriginalDisplayPath = (targetUrl, originalUrl) => {
+        try {
+          const dest = new URL(targetUrl);
+          if (dest.searchParams.has('path')) return dest.href;
+          const orig = new URL(originalUrl);
+          const rawPath = orig.searchParams.get('path');
+          if (!rawPath) return dest.href;
+          const socket = new URL(rawPath, 'http://vnc.invalid/');
+          if (socket.origin !== 'http://vnc.invalid' || socket.pathname !== '/websockify') {
+            return dest.href;
+          }
+          const display = windowToken(socket.searchParams.get('token'));
+          if (!display) return dest.href;
+          dest.searchParams.set('path', `websockify?token=${display}`);
+          return dest.href;
+        } catch {
+          return targetUrl;
+        }
+      };
+      if (typeof value.vncUrl === 'string' && value.vncUrl) {
+        next.vncUrl = withOriginalDisplayPath(desktop, value.vncUrl);
+      }
+      // A fork desktop is a window of the same box, so it follows the same address.
+      if (typeof value.forkVncUrl === 'string' && value.forkVncUrl) {
+        next.forkVncUrl = withOriginalDisplayPath(desktop, value.forkVncUrl);
+      }
+      next.boxState = {
+        state: 'running',
+        resolved: true,
+        boxId,
+        boxName,
+        source: 'registry',
+      };
+      return next;
+    }
+    if (inspected.mode === 'unavailable' || inspected.mode === 'box') {
+      next.vncUrl = null;
+      next.forkVncUrl = null;
+      next.boxState = {
+        state: 'absent',
+        resolved: true,
+        boxId,
+        boxName,
+        reason: inspected.reason ?? null,
+        code: inspected.code ?? null,
+      };
+      return next;
+    }
+    if (inspected.mode === 'none') {
+      next.vncUrl = null;
+      next.forkVncUrl = null;
+      next.boxState = {
+        state: 'absent',
+        resolved: true,
+        boxId: null,
+        boxName: null,
+        reason: inspected.reason ?? null,
+        ...(inspected.code !== undefined ? { code: inspected.code } : {}),
+      };
+      return next;
+    }
+    return {
+      ...value,
+      boxState: {
+        resolved: false,
+        reason: 'resolve-failed',
+      },
+    };
+  } catch {
+    return {
+      ...value,
+      boxState: {
+        resolved: false,
+        reason: 'resolve-failed',
+      },
+    };
+  }
+}
+
 export async function createSelfHostServer(options = {}) {
   // Primary ROKBOT_* env vars with GROKBOT_* fallback for smooth .env migration.
   const dataDir = resolve(
@@ -347,22 +549,26 @@ export async function createSelfHostServer(options = {}) {
   const upstreamPath = (access, request) => request.headers.upgrade?.toLowerCase() === 'websocket'
     ? withDisplayQuery(socketPath(access.path), access.displayQuery ?? '')
     : access.path;
-  const viewerTargetFor = async (request, slot) => {
+  const viewerTargetFor = async (request, slot, window = null) => {
     const configured = configuredTarget(request, targets[slot]);
     // Serving noVNC's page is how the Host checks a resolved display; asking again would recurse.
-    if (desktopPage(request, request.url?.split('?')[0] ?? '', slot)) return configured;
+    if (desktopPage(request, request.url?.split('?')[0] ?? '', slot)) return configuredWindow(configured, slot, window);
     try {
-      const resolved = await executionNode.viewerTarget(slot);
+      // A socket names the window its page was opened on; the Host checks that window before it
+      // forwards to another display (issue #175: the box's fork token can be missing).
+      const resolved = window
+        ? await executionNode.viewerTargetForWindow(slot, window)
+        : await executionNode.viewerTarget(slot);
       if (!resolved) return configured;
       // The origin is validated on its own; the display selection is carried as a query beside it.
       const target = endpoint(resolved.target);
       const query = String(resolved.query ?? '').replace(/^\?/, '');
-      if (!query) return target;
+      if (!query) return configuredWindow(target, slot, window);
       target.search = `?${query}`;
       return target;
     } catch (error) {
       console.warn(`[vnc] ${slot} viewer target could not be resolved: ${error?.message ?? error}`);
-      return configured;
+      return configuredWindow(configured, slot, window);
     }
   };
   const auth = await new Auth(dataDir, options.authOptions).load();
@@ -428,23 +634,8 @@ export async function createSelfHostServer(options = {}) {
    * with the address of the box this Bot actually runs on. The reply is left untouched whenever the
    * Bot's box cannot name a better desktop (no box, no desktop, or a local box reached in-process).
    */
-  const boxDesktopForReply = (value) => {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
-    const agentId = typeof value.agentId === 'string' ? value.agentId : null;
-    if (!agentId) return value;
-    let desktop = null;
-    try {
-      desktop = executionNode.boxRouter?.desktopUrlForBot?.(agentId) ?? null;
-    } catch {
-      desktop = null;
-    }
-    if (!desktop) return value;
-    const next = { ...value };
-    if (typeof value.vncUrl === 'string' && value.vncUrl) next.vncUrl = desktop;
-    // A fork desktop is a window of the same box, so it follows the same address.
-    if (typeof value.forkVncUrl === 'string' && value.forkVncUrl) next.forkVncUrl = desktop;
-    return next;
-  };
+  const boxDesktopForReply = (value, requestedAgentId) =>
+    rewriteBoxDesktopForReply(value, requestedAgentId, executionNode.boxRouter);
   const profile = await new Profile(dataDir).load();
   const userProfilePhoto = new UserProfilePhoto({ profile, origin: request => requestOrigin(request) });
   // OAuth callbacks always return to the deployment domain, never to an ad-hoc request host.
@@ -480,8 +671,20 @@ export async function createSelfHostServer(options = {}) {
   const tickets = new VncTickets(auth, options.ticketOptions);
   const connections = new DeviceConnections();
   federation.onRoleChange = () => connections.close();
+  function userPermissionsFor(found) {
+    if (found?.role === "admin") {
+      return { ...DEFAULT_USER_PERMISSIONS, allowModelSwitch: true };
+    }
+    return tenants.policyForUser(found?.userId ?? PRIMARY_USER_ID).permissions;
+  }
+  function revokeUserVncTickets(targetId) {
+    for (const dev of auth.devices({ userId: targetId })) {
+      tickets.revoke(dev.id);
+    }
+  }
   const voice = new Voice({ config: voiceConfig, speech, synthesis, auth, connections,
-    hostCall: internalHostClient(hostUrl, internalToken) });
+    hostCall: internalHostClient(hostUrl, internalToken),
+    canUseVoice: (dev) => userPermissionsFor(dev).voice !== false });
   const modelContextSyncIntervalMs = options.modelContextSyncIntervalMs ?? 6 * 60 * 60_000;
   const modelContextSyncTimer = options.modelAutoSync !== false && modelContextSyncIntervalMs > 0
     ? setInterval(() => {
@@ -519,6 +722,16 @@ export async function createSelfHostServer(options = {}) {
     webhooks,
   });
   const canAccessAgent = (userId, agentId) => tenants.canAccessAgent(userId ?? PRIMARY_USER_ID, agentId);
+  const tasksProactiveApi = createTasksProactiveApi({
+    dataDir,
+    hostCall: internalHostClient(hostUrl, internalToken),
+    canAccessAgent,
+    listAccessibleAgentIds: async (uid) => {
+      const status = await hostStatus({ userId: uid });
+      return status.connected ? status.agents.map((item) => item.id) : [];
+    },
+    limiter,
+  });
   const usageFilterFor = (userId, isAdmin) =>
     isAdmin || !userId ? null : (row) => Boolean(row?.agentId && canAccessAgent(userId, row.agentId));
   // ?timeZone= (default: the Host's) and an optional ?period=today|7d|30d to return one period.
@@ -674,7 +887,13 @@ export async function createSelfHostServer(options = {}) {
       request.headers.upgrade?.toLowerCase() === "websocket",
     );
     check(route, 404, "桌面资源不存在");
-    let found, ticket, ticketDisplay = null, nativeAppTicket = false;
+    let found, ticket, ticketDisplay = null, nativeAppTicket = false, ticketValue = null;
+    // A socket the Host's own noVNC bridge sends after it answered a page whose ticket is gone (issue
+    // #175): the Host minted the retry, it names the window the page shows, and the signed-in web cookie
+    // still decides who is viewing. It only fills in a socket whose own ticket is not in force.
+    const retryHeader = request.headers[VNC_RETRY_HEADER];
+    const bridgeMember = web && request.headers.upgrade?.toLowerCase() === "websocket" && BRIDGE_VNC_RETRY.test(retryHeader ?? "");
+    const findBridgeRetry = () => (bridgeMember ? tickets.takeRetry(retryHeader, route.slot) : null);
     if (!web && request.headers.authorization !== undefined) {
       found = device(request, false);
       ticket = tickets.issue(found.id, route.slot);
@@ -683,19 +902,33 @@ export async function createSelfHostServer(options = {}) {
         url.searchParams.get("ticket") ??
         cookie(request, `rokbot_vnc_${route.slot}`);
       let value = tickets.validate(ticket, route.slot);
-      if (!value && web) {
+      // The bridge's retry stands in for a ticket the Host no longer has, but only once the page's own
+      // ticket is gone; a ticket in force is served exactly as before.
+      let bridgeRetry = null;
+      if (!value && web && bridgeMember) bridgeRetry = findBridgeRetry();
+      if (!value && web && !bridgeRetry) {
         // The signed-in browser reconnecting with a ticket that is gone (the Host restarted, or it lay
         // unused past its lifetime) gets a new one instead of a 401 on every retry: its cookie already
         // proves who it is. The window it asked for is the one its page was opened on.
         const signedIn = webClient.browserDevice(request);
         if (signedIn) {
-          ticket = tickets.issue(signedIn.device.id, route.slot, windowToken(url.searchParams.get('token')));
+          ticket = tickets.issue(signedIn.device.id, route.slot, windowToken(url.searchParams.get("token")));
           value = tickets.validate(ticket, route.slot);
         }
       }
-      check(value && (auth.device(value.deviceId)?.platform === "web") === web, 401, "桌面访问票据已失效，请重新打开电脑预览");
-      found = { id: value.deviceId };
-      ticketDisplay = value.display ?? null;
+      if (found) {
+        // Nothing more to do: the bridge's retry already named the viewer.
+      } else if (bridgeRetry) {
+        const signedIn = webClient.browserDevice(request);
+        check(signedIn, 401, "桌面访问票据已失效，请重新打开电脑预览");
+        found = { id: signedIn.device.id };
+        ticketDisplay = bridgeRetry.display ?? windowToken(url.searchParams.get("token"));
+      } else {
+        check(value, 401, "桌面访问票据已失效，请重新打开电脑预览");
+        found = { id: value.deviceId };
+        ticketDisplay = value.display ?? null;
+        ticketValue = value;
+      }
       // The official apps' embedded viewers (iOS, and the Android "Bot computer" screen with its
       // take-over button) load noVNC as inline HTML, so their socket carries `Origin: null`. Accept that
       // only for a native app's ticket passed in the socket URL itself.
@@ -711,13 +944,19 @@ export async function createSelfHostServer(options = {}) {
       403,
       "桌面请求来源不匹配",
     );
+    const vncDevice = auth.device(found.id);
+    check(vncDevice, 401, "桌面访问票据已失效，请重新打开电脑预览");
+    check(userPermissionsFor(vncDevice).virtualComputer !== false, 403, "管理员已关闭该账号的虚拟电脑权限");
     url.searchParams.delete("ticket");
     const execution = executionNode.vnc(route.slot, `${route.path}${url.search}`);
     const activeRevision = executionNode.active()?.revision;
     if (activeRevision !== executionRevision) {
       executionRevision = activeRevision; connections.close();
     }
-    let upstream = (await viewerTargetFor(request, route.slot));
+    // The window this ticket was issued for is checked before any other display is forwarded to (issue
+    // #175: the box writes a fork window's token after its websockify starts, so the one it named may
+    // not be answerable yet).
+    let upstream = (await viewerTargetFor(request, route.slot, ticketDisplay));
     // The display selection is the Host's decision, so the request cannot pick another display itself.
     for (const name of ['token', 'password'])
       url.searchParams.delete(name);
@@ -725,10 +964,21 @@ export async function createSelfHostServer(options = {}) {
     // fork window, and a resolved or discovered display (the newest one, #92) need not be the bot's. The
     // Host's own resolution only fills in a ticket that names no window. The shared noVNC (6081) refuses
     // a socket without a token ("Token not present").
+    // A ticket whose window is not answerable yet (#175) has no resolved display to attach to: the socket
+    // is not forwarded, so the page reconnects with a ticket the Host knows.
+    if (upstream?.state?.source === 'pending') {
+      return { refused: upstream.state.reason, ticketCookie: `rokbot_vnc_${route.slot}=${ticket}; Path=/vnc/${route.slot}/; HttpOnly; SameSite=Strict; Max-Age=${Math.floor(tickets.ttlMs / 1000)}${origin.startsWith("https:") ? "; Secure" : ""}` };
+    }
     const ticketToken = ticketDisplay && selectionTokenFor(upstream.href, Number(ticketDisplay));
     if (ticketToken) {
       upstream = new URL(upstream.href);
       upstream.search = `?token=${ticketToken}`;
+    }
+    if (upstream?.state?.source === 'pending') {
+      // The box has not answered the window this viewer is attached to yet. Nothing is forwarded, so the
+      // Host does not send the socket to a display the box would answer "Token 'N' not found" for; the
+      // open socket is closed and noVNC reconnects in a few seconds, now with a ticket the Host knows.
+      return { refused: upstream.state.reason, ticketCookie: `rokbot_vnc_${route.slot}=${ticket}; Path=/vnc/${route.slot}/; HttpOnly; SameSite=Strict; Max-Age=${Math.floor(tickets.ttlMs / 1000)}${origin.startsWith("https:") ? "; Secure" : ""}` };
     }
     return {
       target: upstream,
@@ -971,9 +1221,12 @@ export async function createSelfHostServer(options = {}) {
       requireAdmin(actor);
       if (method === "GET") {
         const tenantBox = tenants.tenantBoxSettings(tenantBoxOpts());
+        const currentModels = await models.currentOrEmpty();
+        const publicRouting = publicModelRouting(currentModels.routing);
         const usersWithBox = auth.users().map((u) => ({
           ...u,
           box: tenantBoxes.statusForUser(u.id),
+          policy: tenants.policyForUser(u.id),
         }));
         return sendJson(response, 200, {
           users: usersWithBox,
@@ -983,16 +1236,22 @@ export async function createSelfHostServer(options = {}) {
           boxImage: tenantBoxes.boxImage,
           boxPresets: Object.values(BOX_QUOTA_PRESETS),
           boxRuntime: await tenantBoxes.probeAvailability(),
+          modelProfiles: publicRouting.profiles,
+          defaultModelProfileId: currentModels.routing?.defaultRoute?.profileId ?? null,
         });
       }
       if (method === "POST") {
         const body = await jsonBody(request);
         if (body?.box !== undefined) validateBoxConfig(body.box);
+        if (body?.policy !== undefined) validateUserPolicy(body.policy);
         const created = await auth.createUser(body);
         try {
           await tenants.ensureUserWorkspace(created.id, created.tenantId);
           if (body?.box !== undefined) {
             await tenants.setBoxConfigForUser(created.id, body.box);
+          }
+          if (body?.policy !== undefined) {
+            await tenants.setPolicyForUser(created.id, body.policy);
           }
         } catch (error) {
           // No account without its workspace: it could sign in and its Bots would have no owner's folder.
@@ -1000,8 +1259,38 @@ export async function createSelfHostServer(options = {}) {
           throw error;
         }
         return sendJson(response, 201, {
-          user: { ...created, box: tenantBoxes.statusForUser(created.id) },
+          user: {
+            ...created,
+            box: tenantBoxes.statusForUser(created.id),
+            policy: tenants.policyForUser(created.id),
+          },
         });
+      }
+      throw new HttpError(405, "Method not allowed");
+    }
+    const userPolicyMatch = /^\/admin\/api\/users\/([a-z0-9][a-z0-9_-]{1,62})\/policy$/.exec(path);
+    if (userPolicyMatch) {
+      requireAdmin(actor);
+      const targetId = userPolicyMatch[1];
+      check(auth.user(targetId), 404, "用户不存在");
+      if (method === "GET") {
+        return sendJson(response, 200, { policy: tenants.policyForUser(targetId) });
+      }
+      if (method === "PUT" || method === "PATCH") {
+        const body = await jsonBody(request);
+        const input =
+          body &&
+          typeof body === "object" &&
+          !Array.isArray(body) &&
+          Object.hasOwn(body, "policy") &&
+          Object.keys(body).length === 1
+            ? body.policy
+            : body;
+        const saved = await tenants.setPolicyForUser(targetId, input);
+        if (saved.permissions?.virtualComputer === false) {
+          revokeUserVncTickets(targetId);
+        }
+        return sendJson(response, 200, { policy: saved });
       }
       throw new HttpError(405, "Method not allowed");
     }
@@ -1101,16 +1390,32 @@ export async function createSelfHostServer(options = {}) {
       if (method === "PATCH") {
         const body = await jsonBody(request);
         if (body?.box !== undefined) validateBoxConfig(body.box);
+        let validatedPolicy = null;
+        if (body?.policy !== undefined) {
+          check(auth.user(targetId), 404, "用户不存在");
+          validatedPolicy = validateUserPolicy(body.policy, tenants.policyForUser(targetId));
+        }
         const result = await auth.updateUser(targetId, body, { actorId: userId, actorSessionHash: actor.hash });
         if (body?.box !== undefined) {
           await tenants.setBoxConfigForUser(targetId, body.box);
+        }
+        let savedPolicy = null;
+        if (body?.policy !== undefined) {
+          savedPolicy = await tenants.setPolicyForUser(targetId, validatedPolicy);
+          if (savedPolicy.permissions?.virtualComputer === false) {
+            revokeUserVncTickets(targetId);
+          }
         }
         if (result.user?.disabled || body?.role !== undefined || body?.password) {
           webClient.revokeUserTickets(targetId);
         }
         await revokeUserDevices(result.revokedDeviceIds);
         return sendJson(response, 200, {
-          user: { ...result.user, box: tenantBoxes.statusForUser(targetId) },
+          user: {
+            ...result.user,
+            box: tenantBoxes.statusForUser(targetId),
+            policy: savedPolicy ?? tenants.policyForUser(targetId),
+          },
         });
       }
       if (method === "DELETE") {
@@ -1352,6 +1657,19 @@ export async function createSelfHostServer(options = {}) {
         requireAdmin(actor);
         return sendJson(response, 200, { settings: await autoCompactionSettings.save(await jsonBody(request)) });
       }
+    }
+    if (path.startsWith('/admin/api/tasks') || path.startsWith('/admin/api/proactive')) {
+      if (method !== 'GET') requireAdmin(actor);
+      const handled = await tasksProactiveApi.handleTasksAndProactive({
+        request,
+        response,
+        path,
+        prefix: '/admin/api',
+        userId,
+        rateKey: `admin:${userId}`,
+        url,
+      });
+      if (handled !== false) return handled;
     }
     if (method === "POST" && path === "/admin/api/pairing-keys") {
       const body = await jsonBody(request, 8192, { allowEmpty: true });
@@ -1717,6 +2035,7 @@ export async function createSelfHostServer(options = {}) {
     }
     if (request.method === 'POST' && path === '/local/audio/transcriptions') {
       const found = device(request, web);
+      check(userPermissionsFor(found).voice !== false, 403, '管理员已关闭该账号的语音权限');
       limiter.check(`speech:${found.id}`, 30);
       connections.track(found.id, response);
       return speech.route(request, response);
@@ -1725,6 +2044,7 @@ export async function createSelfHostServer(options = {}) {
       // Voice-memo playback. The RPC path also answers clients whose interceptor forwards
       // /aiserver.v1.AiService/TextToSpeech unchanged; it always replies in the RPC JSON shape.
       const found = device(request, web);
+      check(userPermissionsFor(found).voice !== false, 403, '管理员已关闭该账号的语音权限');
       limiter.check(`speech-synthesis:${found.id}`, 30);
       connections.track(found.id, response);
       return audioSpeech.route(request, response, { json: path === SPEECH_RPC_PATH,
@@ -1740,12 +2060,15 @@ export async function createSelfHostServer(options = {}) {
       return avatarImage.route(request, response);
     }
     if (request.method === 'POST' && path === '/local/voice/session') {
-      const found = device(request, web); limiter.check(`voice-session:${found.id}`, 10);
+      const found = device(request, web);
+      check(userPermissionsFor(found).voice !== false, 403, '管理员已关闭该账号的语音权限');
+      limiter.check(`voice-session:${found.id}`, 10);
       const { agentId, audioProcessing } = await jsonBody(request, 2048);
       return sendJson(response, 200, voice.issue(found.id, await verifyAgent(agentId, { includeProfile: true, userId: found.userId }), origin, audioProcessing));
     }
     if (request.method === 'GET' && path === '/local/voice/status') {
-      device(request, web);
+      const found = device(request, web);
+      check(userPermissionsFor(found).voice !== false, 403, '管理员已关闭该账号的语音权限');
       return sendJson(response, 200, { enabled: voiceConfig.publicConfig().enabled && speech.publicConfig().enabled });
     }
     if (request.method === "POST" && path.startsWith("/internal/connectors/")) {
@@ -1882,6 +2205,7 @@ export async function createSelfHostServer(options = {}) {
         models.localReloadStatus(),
         readHostVersion(),
       ]);
+      const policy = tenants.policyForUser(found.userId ?? PRIMARY_USER_ID);
       return sendJson(response, 200, {
         ok: true,
         brand: "RokBot",
@@ -1894,6 +2218,8 @@ export async function createSelfHostServer(options = {}) {
         role: found.role,
         isAdmin: found.role === "admin",
         hostConfigReadOnly: found.role !== "admin",
+        permissions: userPermissionsFor(found),
+        modelPolicy: policy.model,
         hostVersion,
         defaultMachineId: resolveDefaultMachineId(),
         deviceId: found.id,
@@ -2081,6 +2407,19 @@ export async function createSelfHostServer(options = {}) {
         settings: userSuggestionsSettings,
       }), requestId });
     }
+    if (path.startsWith("/local/tasks") || path.startsWith("/local/proactive")) {
+      const found = device(request, web);
+      const handled = await tasksProactiveApi.handleTasksAndProactive({
+        request,
+        response,
+        path,
+        prefix: "/local",
+        userId: found.userId,
+        rateKey: found.id,
+        url,
+      });
+      if (handled !== false) return handled;
+    }
     if (["GET", "PUT"].includes(request.method) && path === "/local/device") {
       const found = device(request, web);
       return sendJson(
@@ -2149,7 +2488,8 @@ export async function createSelfHostServer(options = {}) {
       for (const item of desktopCapabilities.list()) {
         const previous = computers.get(item.machineId);
         computers.set(item.machineId, { ...previous, id: item.machineId, label: item.label, connected: true, platform: item.platform ?? 'darwin',
-          capabilities: [...new Set([...(previous?.capabilities ?? []), 'gui'])] });
+          capabilities: [...new Set([...(previous?.capabilities ?? []), 'gui'])],
+          ...(previous?.localToolPermission ? { localToolPermission: previous.localToolPermission } : {}) });
       }
       return sendJson(response, 200, { available: status.available || computers.size > 0, computers: [...computers.values()] });
     }
@@ -2212,7 +2552,8 @@ export async function createSelfHostServer(options = {}) {
     }
     if (await routeCanvasApi(request, response, path, url, { store: canvasStore, origin,
       device: req => device(req, web), publicOrigin: async () => configuredCanvasOrigin() ?? mainOrigin,
-      authorizeAgent: (agentId, dev) => canAccessAgent(dev.userId, agentId) })) return;
+      authorizeAgent: (agentId, dev) => canAccessAgent(dev.userId, agentId),
+      authorizeShare: (dev) => userPermissionsFor(dev).sharing !== false })) return;
     if (
       path === "/local/files" &&
       ["GET", "POST", "DELETE"].includes(request.method)
@@ -2311,6 +2652,9 @@ export async function createSelfHostServer(options = {}) {
           path: `${path}${url.search}`,
           token: internalToken,
           rewrite: (value) => {
+            if (value?.channel === "forever-box" && userPermissionsFor(found).virtualComputer === false) {
+              return null;
+            }
             const scoped = scopeEventFrame(value, {
               canAccess: (id) => canAccessAgent(userId, id),
               isPrimary: (userId ?? PRIMARY_USER_ID) === tenants.primaryUserId,
@@ -2364,6 +2708,26 @@ export async function createSelfHostServer(options = {}) {
       assertOwnedAgents(
         rpcPolicy.access === "unknown" ? agentRefsByKeyName(rpcMethod, input) : agentRefsIn(input, rpcPolicy.agentPaths),
       );
+      if (VIRTUAL_COMPUTER_RPCS.has(rpcMethod)) {
+        check(userPermissionsFor(found).virtualComputer !== false, 403, "管理员已关闭该账号的虚拟电脑权限");
+      }
+      if (BOT_CREATE_RPCS.has(rpcMethod)) {
+        const perms = userPermissionsFor(found);
+        check(perms.createBots !== false, 403, "管理员已关闭该账号创建 Bot 的权限");
+        if (typeof perms.maxBots === "number" && found.role !== "admin") {
+          check(
+            tenants.agentIdsForUser(callerId).size < perms.maxBots,
+            403,
+            `已达到管理员设置的 Bot 数量上限（${perms.maxBots} 个）`,
+          );
+        }
+      }
+      if (AUTOMATION_RPCS.has(rpcMethod)) {
+        check(userPermissionsFor(found).automations !== false, 403, "管理员已关闭该账号的自动化任务权限");
+      }
+      if (VOICE_RPCS.has(rpcMethod)) {
+        check(userPermissionsFor(found).voice !== false, 403, "管理员已关闭该账号的语音权限");
+      }
       if (rpcMethod === "setHostSettings" && found.role !== "admin") {
         check(input && typeof input === "object" && !Array.isArray(input), 400, "配置格式无效");
         const keys = Object.keys(input);
@@ -2522,7 +2886,9 @@ export async function createSelfHostServer(options = {}) {
         }
         // The Bot computer's address must be the desktop of the box that Bot runs on, not the
         // deployment-wide one upstream builds it from.
-        if (rpcMethod === "getForeverBoxStatus") return boxDesktopForReply(value);
+        if (rpcMethod === "getForeverBoxStatus" || rpcMethod === "ensureForeverBox") {
+          return boxDesktopForReply(value, input?.id ?? input?.agentId);
+        }
         return value;
       };
 
@@ -2609,7 +2975,29 @@ export async function createSelfHostServer(options = {}) {
         const url = new URL(request.url, origin);
         check(federation.role() === 'primary', 403, 'Connect to the primary Host');
         if (url.pathname === '/local/voice/realtime') return voice.upgrade(request, socket, head);
-        const access = await vncAccess(request, url, request.url.split("?")[0], origin, web);
+        // The Host's own noVNC bridge (web viewer) puts the retry it was handed in the socket's query;
+        // the Host moves it to a header before anything else looks at the request (issue #175).
+        let bridgeAsk = false;
+        if (web && url.searchParams.get(VNC_RETRY_QUERY) === '1') {
+          url.searchParams.delete(VNC_RETRY_QUERY);
+          request.url = `${url.pathname}${url.search}`;
+          request.headers[VNC_RETRY_HEADER] = VNC_RETRY_ASK;
+          // A page whose ticket is still in force is served normally; only a page whose ticket the Host
+          // has forgotten is answered here (the bridge then reconnects with the retry it was given).
+          bridgeAsk = Boolean(webClient.browserDevice(request)) && !tickets.validate(
+            url.searchParams.get('ticket') ?? cookie(request, `rokbot_vnc_${vncPath(url.pathname, true)?.slot}`), vncPath(url.pathname, true)?.slot);
+          if (!bridgeAsk) delete request.headers[VNC_RETRY_HEADER];
+        }
+        const access = await vncAccess(request, url, url.pathname, origin, web);
+        if (bridgeAsk) {
+          // The bridge asked for a retry for its page: the same Host GET served the page, so this says
+          // what that page's next socket carries, and closing this one makes noVNC reconnect with it.
+          // The retry names the window the page shows, never a device.
+          const slot = vncPath(url.pathname, true)?.slot;
+          const retry = tickets.issueRetry(slot, windowToken(url.searchParams.get('token')));
+          socket.end(`HTTP/1.1 204 No Content\r\nretry: ${retry}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+          return;
+        }
         connections.track(access.deviceId, socket);
         // The shared websockify upgrades only its own page's Origin; the same display meets it here.
         proxyWebSocket(request, socket, head, { ...access, path: upstreamPath(access, request), origin: viewerOrigin(access, request) });

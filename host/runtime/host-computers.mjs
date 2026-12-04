@@ -142,38 +142,65 @@ export function installDefaultMachineRouting(localExec, rawDefaultMachineId) {
   return defaultMachineId;
 }
 
+const VALID_PERMISSIONS = new Set(['ask', 'always', 'never']);
+
+function capPermission(value, ceiling) {
+  const perm = VALID_PERMISSIONS.has(value) ? value : 'ask';
+  if (ceiling === 'never') return 'never';
+  if (ceiling === 'ask' && perm === 'always') return 'ask';
+  return perm;
+}
+
 /** Report the original bridge's registered/live machines to its parent process. */
-export function observeHostComputers(bridge, { send, intervalMs = 5000 } = {}) {
-  if (!send && !process.send) return { bridge, close() {} };
+export function observeHostComputers(bridge, { send, intervalMs = 5000, getPermissions } = {}) {
+  if (!send && !process.send) return { bridge, refresh() {}, close() {} };
   send ??= value => {
     if (process.connected) process.send(value, () => {});
   };
-  const publish = () => {
+  let publishing = false;
+  const publish = async () => {
+    if (publishing) return;
+    publishing = true;
     try {
-      const computers = bridge.userComputers.list().map(({ id, label, connected }) => ({
-        id, label, connected: connected === true,
-        platform: id.startsWith('mac-') ? 'darwin' : id.startsWith('win-') ? 'win32' : 'unknown',
-        capabilities: ['exec', 'files'],
-      }));
+      let perms = null;
+      if (typeof getPermissions === 'function') {
+        try { perms = await getPermissions(); } catch {}
+      }
+      const ceiling = VALID_PERMISSIONS.has(perms?.ceiling) ? perms.ceiling : undefined;
+      const defaultPermission = VALID_PERMISSIONS.has(perms?.defaultPermission) ? perms.defaultPermission : undefined;
+      const byMachine = perms?.byMachineId && typeof perms.byMachineId === 'object' ? perms.byMachineId : null;
+      const computers = bridge.userComputers.list().map(({ id, label, connected }) => {
+        const rawPerm = VALID_PERMISSIONS.has(byMachine?.[id]) ? byMachine[id] : defaultPermission;
+        const localToolPermission = rawPerm !== undefined ? capPermission(rawPerm, ceiling) : undefined;
+        return {
+          id, label, connected: connected === true,
+          platform: id.startsWith('mac-') ? 'darwin' : id.startsWith('win-') ? 'win32' : 'unknown',
+          capabilities: ['exec', 'files'],
+          ...(localToolPermission !== undefined ? { localToolPermission } : {}),
+        };
+      });
       send({ type: 'local-computers', available: true, computers });
     } catch {
       send({ type: 'local-computers', available: false, computers: [] });
+    } finally {
+      publishing = false;
     }
   };
-  const timer = setInterval(publish, intervalMs);
+  const timer = setInterval(() => void publish(), intervalMs);
   timer.unref();
-  publish();
+  void publish();
   return {
+    refresh: () => void publish(),
     bridge: {
       ...bridge,
       registerProvider(sendFrame) {
         const unregister = bridge.registerProvider(sendFrame);
-        publish();
-        return () => { unregister(); publish(); };
+        void publish();
+        return () => { unregister(); void publish(); };
       },
       submitResponses(batch) {
         const result = bridge.submitResponses(batch);
-        publish();
+        void publish();
         return result;
       },
     },

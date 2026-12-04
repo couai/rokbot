@@ -16,10 +16,10 @@
 
 <p align="center">
   <a href="docs/media/rokbot-promo.mp4">
-    <img src="docs/media/rokbot-promo-teaser.webp" width="800" alt="RokBot promo teaser: the Bot's computer, multi-device handoff, image generation, voice chat and model choice" />
+    <img src="docs/media/rokbot-promo-teaser.webp" width="800" alt="RokBot promo teaser: multi-user isolation, Instabox cloud desktop, multi-Bot group chat, local Canvas, 6-platform handoff and model routing" />
   </a>
   <br />
-  <sub><a href="docs/media/rokbot-promo.mp4">Watch the full promo video (80 seconds, with narration; in Chinese)</a></sub>
+  <sub><a href="docs/media/rokbot-promo.mp4">Watch the full promo video (78 seconds, Chinese narration with bilingual ZH/EN subtitles)</a></sub>
 </p>
 
 <!-- 用户可在 GitHub 网页编辑器中把 mp4 拖入此处，生成 user-attachments 链接后即可内嵌播放 -->

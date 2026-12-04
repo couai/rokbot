@@ -697,7 +697,7 @@ export function createServices(context) {
     listMessagesAllowedRecipients: () => [],
     listComputerUseAllowedApps: () => [],
     attachProdBoxStatus: () => ({ enabled: false }),
-    getSandMachines: () => fetchSandMachines({ request, signal: timeout(5000) }),
+    getSandMachines: () => fetchSandMachines({ request, command, signal: timeout(5000) }),
     getLocalToolPermission: () => 'never',
     setLocalToolPermission: unavailable,
     recordLocalToolApproval: unavailable,

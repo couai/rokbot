@@ -102,7 +102,8 @@ export function createExecutionEditor({ api, toast, act }) {
       const copy = node('span', 'row-copy');
       const title = node('span', 'row-title', `${box.name} (${box.id})`);
       const hint = node('span', 'row-hint',
-        `${boxLabel(box)}${box.isDefault ? ` · ${t('全局默认')}` : ''} · ${target(box)}`);
+        `${boxLabel(box)}${box.isDefault ? ` · ${t('全局默认')}` : ''} · ${target(box)}`
+        + (box.lastError ? ` · ${box.lastError}` : ''));
       copy.append(title, hint);
       const actions = node('span', 'actions');
       const test = button(t('测试连接'), { onClick: async () => {

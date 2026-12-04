@@ -576,6 +576,182 @@ export function validateTenantBoxSettings(
   };
 }
 
+const VALID_USER_POLICY_EFFORTS = new Set([
+  "default",
+  "none",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+]);
+const VALID_PROFILE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+
+export const DEFAULT_USER_PERMISSIONS = Object.freeze({
+  virtualComputer: true,
+  createBots: true,
+  maxBots: null, // null = unlimited, or integer 1..200
+  automations: true,
+  voice: true,
+  sharing: true,
+  allowModelSwitch: false,
+});
+
+export const DEFAULT_USER_MODEL_POLICY = Object.freeze({
+  profileId: null, // null = follow Host default
+  effort: "default", // "default" | "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+  allowedProfileIds: null, // null = unrestricted, or non-empty string[] allowlist
+});
+
+const USER_PERMISSION_BOOLEANS = [
+  "virtualComputer",
+  "createBots",
+  "automations",
+  "voice",
+  "sharing",
+  "allowModelSwitch",
+];
+
+export function validateUserPermissions(input = {}, previous = null) {
+  check(
+    input && typeof input === "object" && !Array.isArray(input),
+    400,
+    "用户权限配置无效",
+  );
+  checkAllowedKeys(input, Object.keys(DEFAULT_USER_PERMISSIONS), "permissions");
+  const prev = previous && typeof previous === "object" && !Array.isArray(previous) ? previous : {};
+  const out = { ...DEFAULT_USER_PERMISSIONS };
+  for (const key of USER_PERMISSION_BOOLEANS) {
+    if (typeof prev[key] === "boolean") out[key] = prev[key];
+  }
+  if (Number.isInteger(prev.maxBots) && prev.maxBots >= 1 && prev.maxBots <= 200) {
+    out.maxBots = prev.maxBots;
+  }
+
+  for (const key of USER_PERMISSION_BOOLEANS) {
+    if (input[key] !== undefined) {
+      check(typeof input[key] === "boolean", 400, `permissions.${key} 必须是布尔值`);
+      out[key] = input[key];
+    }
+  }
+  if (input.maxBots !== undefined) {
+    if (input.maxBots === null || input.maxBots === "") {
+      out.maxBots = null;
+    } else {
+      const parsed = Number(input.maxBots);
+      check(
+        typeof input.maxBots !== "boolean" &&
+          Number.isInteger(parsed) &&
+          parsed >= 1 &&
+          parsed <= 200,
+        400,
+        "maxBots 必须为 null 或 1–200 的整数",
+      );
+      out.maxBots = parsed;
+    }
+  }
+  return out;
+}
+
+export function validateUserModelPolicy(input = {}, previous = null) {
+  check(
+    input && typeof input === "object" && !Array.isArray(input),
+    400,
+    "用户模型策略无效",
+  );
+  checkAllowedKeys(input, Object.keys(DEFAULT_USER_MODEL_POLICY), "model");
+  const prev = previous && typeof previous === "object" && !Array.isArray(previous) ? previous : {};
+  const out = {
+    profileId:
+      typeof prev.profileId === "string" && VALID_PROFILE_ID_RE.test(prev.profileId)
+        ? prev.profileId
+        : DEFAULT_USER_MODEL_POLICY.profileId,
+    effort:
+      typeof prev.effort === "string" && VALID_USER_POLICY_EFFORTS.has(prev.effort)
+        ? prev.effort
+        : DEFAULT_USER_MODEL_POLICY.effort,
+    allowedProfileIds: Array.isArray(prev.allowedProfileIds)
+      ? (() => {
+          const valid = [...new Set(prev.allowedProfileIds.filter((id) => typeof id === "string" && VALID_PROFILE_ID_RE.test(id)))];
+          return valid.length > 0 ? valid : null;
+        })()
+      : null,
+  };
+
+  if (input.profileId !== undefined) {
+    if (input.profileId === null || input.profileId === "") {
+      out.profileId = null;
+    } else {
+      check(
+        typeof input.profileId === "string" && VALID_PROFILE_ID_RE.test(input.profileId.trim()),
+        400,
+        "model.profileId 无效",
+      );
+      out.profileId = input.profileId.trim();
+    }
+  }
+
+  if (input.effort !== undefined) {
+    if (input.effort === null || input.effort === "") {
+      out.effort = "default";
+    } else {
+      check(
+        typeof input.effort === "string" && VALID_USER_POLICY_EFFORTS.has(input.effort),
+        400,
+        "model.effort 无效",
+      );
+      out.effort = input.effort;
+    }
+  }
+
+  if (input.allowedProfileIds !== undefined) {
+    if (input.allowedProfileIds === null) {
+      out.allowedProfileIds = null;
+    } else {
+      check(
+        Array.isArray(input.allowedProfileIds),
+        400,
+        "model.allowedProfileIds 必须是数组或 null",
+      );
+      const normalized = [];
+      const seen = new Set();
+      for (const item of input.allowedProfileIds) {
+        check(
+          typeof item === "string" && VALID_PROFILE_ID_RE.test(item.trim()),
+          400,
+          "model.allowedProfileIds 包含无效的模型配置 ID",
+        );
+        const trimmed = item.trim();
+        if (!seen.has(trimmed)) {
+          seen.add(trimmed);
+          normalized.push(trimmed);
+        }
+      }
+      out.allowedProfileIds = normalized.length > 0 ? normalized : null;
+    }
+  }
+  return out;
+}
+
+export function validateUserPolicy(input = {}, previous = null) {
+  check(
+    input && typeof input === "object" && !Array.isArray(input),
+    400,
+    "用户策略配置无效",
+  );
+  checkAllowedKeys(input, ["permissions", "model", "updatedAt"], "policy");
+  const prev = previous && typeof previous === "object" && !Array.isArray(previous) ? previous : {};
+  return {
+    permissions: input.permissions !== undefined
+      ? validateUserPermissions(input.permissions, prev.permissions ?? null)
+      : validateUserPermissions({}, prev.permissions ?? null),
+    model: input.model !== undefined
+      ? validateUserModelPolicy(input.model, prev.model ?? null)
+      : validateUserModelPolicy({}, prev.model ?? null),
+  };
+}
+
 const emptyTenants = () => ({
   version: 1,
   defaultTenantId: DEFAULT_TENANT_ID,
@@ -583,6 +759,7 @@ const emptyTenants = () => ({
   botOwners: {},
   userBoxes: {},
   userSettings: {},
+  userPolicies: {},
   tenantBox: null,
   migration: null,
 });
@@ -965,6 +1142,40 @@ export class TenantStore {
     return merged;
   }
 
+  policyForUser(userId) {
+    const safeId = validateUserId(userId);
+    const saved = this.store.value.userPolicies?.[safeId] ?? null;
+    let normalized;
+    try {
+      normalized = validateUserPolicy({}, saved);
+    } catch {
+      normalized = {
+        permissions: { ...DEFAULT_USER_PERMISSIONS },
+        model: { ...DEFAULT_USER_MODEL_POLICY },
+      };
+    }
+    return {
+      ...normalized,
+      updatedAt: saved?.updatedAt ?? null,
+    };
+  }
+
+  async setPolicyForUser(userId, patch) {
+    const safeId = validateUserId(userId);
+    let saved;
+    await this.store.mutate((state) => {
+      state.userPolicies ??= {};
+      const next = validateUserPolicy(patch, state.userPolicies[safeId] ?? null);
+      saved = {
+        ...next,
+        updatedAt: new Date().toISOString(),
+      };
+      state.userPolicies[safeId] = saved;
+    });
+    await this.syncOwnersMirror();
+    return structuredClone(saved);
+  }
+
   async ensureUserWorkspace(userId, tenantId = DEFAULT_TENANT_ID) {
     const safeUserId = validateUserId(userId);
     const safeTenantId = validateTenantId(tenantId);
@@ -990,6 +1201,7 @@ export class TenantStore {
       version: 1,
       primaryUserId: this.primaryUserId,
       botOwners: this.store.value.botOwners ?? {},
+      userPolicies: this.store.value.userPolicies ?? {},
       updatedAt: new Date().toISOString(),
     };
     await writePrivate(this.ownersMirrorPath, `${JSON.stringify(payload, null, 2)}\n`);
@@ -1080,6 +1292,9 @@ export class TenantStore {
       if (state.userSettings && Object.hasOwn(state.userSettings, safeId)) {
         delete state.userSettings[safeId];
       }
+      if (state.userPolicies && Object.hasOwn(state.userPolicies, safeId)) {
+        delete state.userPolicies[safeId];
+      }
       if (
         state.tenantBox?.advanced?.perUserOverrides &&
         Object.hasOwn(state.tenantBox.advanced.perUserOverrides, safeId)
@@ -1087,6 +1302,7 @@ export class TenantStore {
         delete state.tenantBox.advanced.perUserOverrides[safeId];
       }
     });
+    await this.syncOwnersMirror();
     await rm(this.userDataDir(safeId), { recursive: true, force: true });
     await rm(this.userHostDir(safeId), { recursive: true, force: true });
   }
@@ -1348,12 +1564,8 @@ export class TenantStore {
 
 const ownerMirrorCache = new Map();
 
-/**
- * Synchronous helper for host/runtime to resolve an agent's ownerId from bot-owners.json.
- * Returns null if multi-tenant mirror has not been initialized.
- */
-export function readAgentOwnerSync(hostDataDir, agentId) {
-  if (!hostDataDir || typeof agentId !== "string" || !agentId) return null;
+function readOwnersMirrorSync(hostDataDir) {
+  if (!hostDataDir) return null;
   const mirrorPath = join(resolve(hostDataDir), "tenants", "bot-owners.json");
   let info;
   try {
@@ -1371,15 +1583,58 @@ export function readAgentOwnerSync(hostDataDir, agentId) {
         size: info.size,
         primaryUserId: parsed?.primaryUserId || PRIMARY_USER_ID,
         botOwners: parsed?.botOwners && typeof parsed.botOwners === "object" ? parsed.botOwners : {},
+        userPolicies: parsed?.userPolicies && typeof parsed.userPolicies === "object" ? parsed.userPolicies : {},
       };
       ownerMirrorCache.set(mirrorPath, cached);
     } catch {
       return null;
     }
   }
+  return cached;
+}
+
+/**
+ * Synchronous helper for host/runtime to resolve an agent's ownerId from bot-owners.json.
+ * Returns null if multi-tenant mirror has not been initialized.
+ */
+export function readAgentOwnerSync(hostDataDir, agentId) {
+  if (!hostDataDir || typeof agentId !== "string" || !agentId) return null;
+  const cached = readOwnersMirrorSync(hostDataDir);
+  if (!cached) return null;
   const owner = cached.botOwners[agentId]?.ownerId;
   if (typeof owner === "string" && VALID_USER_ID_RE.test(owner)) return owner;
   return cached.primaryUserId;
+}
+
+/**
+ * Synchronous helper for host/runtime to resolve an agent's owner policy (permissions + model)
+ * from bot-owners.json. Returns null if multi-tenant mirror has not been initialized.
+ */
+export function readAgentUserPolicySync(hostDataDir, agentId) {
+  if (!hostDataDir || typeof agentId !== "string" || !agentId) return null;
+  const cached = readOwnersMirrorSync(hostDataDir);
+  if (!cached) return null;
+  const rawOwner = cached.botOwners[agentId]?.ownerId;
+  const ownerId =
+    typeof rawOwner === "string" && VALID_USER_ID_RE.test(rawOwner)
+      ? rawOwner
+      : cached.primaryUserId;
+  const isPrimary = ownerId === cached.primaryUserId;
+  let policy;
+  try {
+    policy = validateUserPolicy({}, cached.userPolicies?.[ownerId] ?? null);
+  } catch {
+    policy = {
+      permissions: { ...DEFAULT_USER_PERMISSIONS },
+      model: { ...DEFAULT_USER_MODEL_POLICY },
+    };
+  }
+  return {
+    ownerId,
+    isPrimary,
+    permissions: policy.permissions,
+    model: policy.model,
+  };
 }
 
 /**

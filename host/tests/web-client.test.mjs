@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { crc32, deflateRawSync } from 'node:zlib';
 import { Auth } from '../server/auth.mjs';
-import { BUNDLE_SCHEMA, WebClient, adminDisabled, builtinBundlePath, bundlePath, readBundleZip, verifyBundle, webManifest } from '../server/web-client.mjs';
+import { BUNDLE_SCHEMA, WEB_ACCOUNTS_COOKIE, WebClient, adminDisabled, builtinBundlePath, bundlePath, readBundleZip, verifyBundle, webManifest } from '../server/web-client.mjs';
 import { createWebRoutes, loginAssets } from '../server/web-routes.mjs';
 import { HttpError, RateLimit, sendJson } from '../server/security.mjs';
 import { buildWebPairCredential } from '../server/public/web-login-input.js';
@@ -575,7 +575,10 @@ test('Host routes: sign-in, cookie API, sign-out, VNC bridge and admin upload', 
 
   // The computer view: the noVNC page gains the bridge, served with the page's ticket, on the web listener only.
   const ticket = host.tickets.issue(deviceId, 'desktop');
-  assert.equal((await call(`/vnc/desktop/vnc.html?ticket=${ticket}`)).status, 401);
+  // The main listener never injects the bridge, so the same web ticket there is answered as an app one.
+  assert.equal((await call(`/vnc/desktop/vnc.html?ticket=${ticket}`)).status, 200);
+  assert.doesNotMatch(await (await call(`/vnc/desktop/vnc.html?ticket=${ticket}`)).text(), /__rokbot-vnc/);
+  assert.equal((await call('/vnc/desktop/vnc.html?ticket=forged')).status, 401, 'an unknown ticket is refused');
   const vnc = await web(`/vnc/desktop/vnc.html?ticket=${ticket}`);
   assert.match(await vnc.text(), /<head><script src="\/vnc\/desktop\/__rokbot-vnc-bridge\.js"><\/script>/);
   const vncCookie = vnc.headers.get('set-cookie').split(';')[0];
@@ -584,7 +587,9 @@ test('Host routes: sign-in, cookie API, sign-out, VNC bridge and admin upload', 
   assert.match(await bridge.text(), new RegExp(`^window\\.__rokbotAppOrigin = "${webOrigin.replace(/\./g, '\\.')}";`));
   assert.equal((await web('/vnc/desktop/__rokbot-vnc-bridge.js')).status, 401);
   const desktopTicket = host.tickets.issue(desktop.deviceId, 'desktop');
-  assert.equal((await web(`/vnc/desktop/vnc.html?ticket=${desktopTicket}`)).status, 401);
+  // #175: the reconnect path (#158) now knows which window a fresh ticket is for, so a signed-in web page
+  // whose ticket the Host lost loads instead of 401ing forever; apps still need their own ticket.
+  assert.equal((await web(`/vnc/desktop/vnc.html?ticket=${desktopTicket}`)).status, 200);
   assert.doesNotMatch(await (await call(`/vnc/desktop/vnc.html?ticket=${desktopTicket}`)).text(), /__rokbot-vnc/,
     'apps keep the unmodified noVNC page');
 
@@ -844,4 +849,196 @@ test('a VNC ticket stays valid while it is used; a signed-in browser reconnectin
   assert.equal(upgrades.length, 0);
   assert.equal(await upgrade(stale, `rokbot_web=${token}`), 101, 'the signed-in browser gets through');
   assert.deepEqual(upgrades, ['/websockify?token=5'], 'to the window its page was opened on');
+});
+
+test('WebClient multi-account cookie helpers read up to 8 tokens and serialize HttpOnly cookies', async t => {
+  const { web } = await fixture(t);
+  const tokens = Array.from({ length: 10 }, (_, i) => `tok_${String(i).padStart(2, '0')}_${'a'.repeat(30)}`);
+  const jsonReq = {
+    headers: {
+      cookie: `rokbot_web=${tokens[9]}; ${WEB_ACCOUNTS_COOKIE}=${encodeURIComponent(JSON.stringify(tokens.slice(0, 8)))}`,
+    },
+  };
+  const readJson = web.accountTokens(jsonReq);
+  assert.equal(readJson.length, 8);
+  assert.ok(readJson.includes(tokens[9]), 'active rokbot_web token is always included');
+
+  const delimitedReq = {
+    headers: {
+      cookie: `${WEB_ACCOUNTS_COOKIE}=${tokens[0]}|${tokens[1]},invalid-short; rokbot_web=${tokens[2]}`,
+    },
+  };
+  assert.deepEqual(web.accountTokens(delimitedReq), [tokens[0], tokens[1], tokens[2]]);
+
+  const setList = web.sessionCookies(tokens[1], [tokens[0], tokens[1]], 'https://host.example');
+  assert.equal(setList.length, 2);
+  assert.match(setList[0], new RegExp(`^rokbot_web=${tokens[1]}; Path=/; HttpOnly; SameSite=Strict; Max-Age=\\d+; Secure$`));
+  assert.match(setList[1], new RegExp(`^${WEB_ACCOUNTS_COOKIE}=[^;]+; Path=/; HttpOnly; SameSite=Strict; Max-Age=\\d+; Secure$`));
+  assert.match(web.accountsCookie([], 'http://127.0.0.1'), new RegExp(`^${WEB_ACCOUNTS_COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0$`));
+});
+
+test('Web multi-account API: list without leaking tokens, keepPrevious pair, switch, remove, and logout', async t => {
+  const { auth, origin, postPair } = await startWebPairRouteFixture(t);
+  await auth.setup(auth.setupKey, 'demo-admin-password');
+  const alice = await auth.createUser({
+    username: 'alice',
+    password: 'alice-password-1',
+    displayName: 'Alice Member',
+    role: 'member',
+  });
+
+  const cookieMapFrom = res => {
+    const map = new Map();
+    for (const header of res.headers.getSetCookie()) {
+      const pair = header.split(';')[0];
+      const eq = pair.indexOf('=');
+      const name = pair.slice(0, eq);
+      const val = pair.slice(eq + 1);
+      if (/Max-Age=0\b/.test(header)) map.delete(name);
+      else map.set(name, val);
+    }
+    return map;
+  };
+  const cookieHeader = map => [...map.entries()].map(([k, v]) => `${k}=${v}`).join('; ');
+  const api = (path, { method = 'GET', cookies, body } = {}) => fetch(`${origin}${path}`, {
+    method,
+    headers: {
+      'x-rokbot-web': '1',
+      origin,
+      ...(cookies?.size ? { cookie: cookieHeader(cookies) } : {}),
+      ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
+    },
+    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+  });
+
+  // 1) Pair first account (admin)
+  const adminPair = await postPair({
+    password: 'demo-admin-password',
+    deviceName: 'Web client · Chrome',
+    clientDeviceId: 'web-browser-1',
+  });
+  assert.equal(adminPair.status, 201);
+  const cookies = cookieMapFrom(adminPair);
+  const adminBody = await adminPair.json();
+  const adminToken = cookies.get('rokbot_web');
+  assert.ok(adminToken);
+
+  const list1 = await api('/web/api/accounts', { cookies }).then(r => r.json());
+  assert.equal(list1.ok, true);
+  assert.equal(list1.activeDeviceId, adminBody.deviceId);
+  assert.equal(list1.accounts.length, 1);
+  assert.equal(list1.accounts[0].active, true);
+  assert.equal(list1.accounts[0].user.role, 'admin');
+  assert.equal(JSON.stringify(list1).includes(adminToken), false, 'raw token must never leak');
+
+  // 2) Add second account (alice) with keepPrevious: true and same clientDeviceId
+  const alicePair = await postPair({
+    username: 'alice',
+    password: 'alice-password-1',
+    deviceName: 'Web client · Chrome',
+    clientDeviceId: 'web-browser-1',
+    keepPrevious: true,
+  }, { cookie: cookieHeader(cookies) });
+  assert.equal(alicePair.status, 201);
+  for (const [k, v] of cookieMapFrom(alicePair)) cookies.set(k, v);
+  const aliceBody = await alicePair.json();
+  assert.equal(aliceBody.userId, alice.id);
+  const aliceToken = cookies.get('rokbot_web');
+  assert.notEqual(aliceToken, adminToken);
+  assert.ok(cookies.has(WEB_ACCOUNTS_COOKIE));
+  assert.ok(auth.device(adminBody.deviceId), 'previous admin device must stay active');
+  assert.ok(auth.device(aliceBody.deviceId), 'new alice device must be active');
+
+  const list2 = await api('/web/api/accounts', { cookies }).then(r => r.json());
+  assert.equal(list2.accounts.length, 2);
+  assert.equal(list2.activeDeviceId, aliceBody.deviceId);
+  assert.equal(list2.accounts.find(a => a.id === aliceBody.deviceId).active, true);
+  assert.equal(list2.accounts.find(a => a.id === adminBody.deviceId).active, false);
+  assert.equal(list2.accounts.find(a => a.id === aliceBody.deviceId).user.username, 'alice');
+  assert.equal(list2.accounts.find(a => a.id === aliceBody.deviceId).user.role, 'member');
+  assert.equal(JSON.stringify(list2).includes(adminToken), false);
+  assert.equal(JSON.stringify(list2).includes(aliceToken), false);
+
+  // 3) Switch back to admin
+  const switchRes = await api('/web/api/accounts/switch', {
+    method: 'POST',
+    cookies,
+    body: { accountId: adminBody.deviceId },
+  });
+  assert.equal(switchRes.status, 200);
+  assert.equal((await switchRes.json()).accountId, adminBody.deviceId);
+  for (const [k, v] of cookieMapFrom(switchRes)) cookies.set(k, v);
+  assert.equal(cookies.get('rokbot_web'), adminToken);
+
+  const list3 = await api('/web/api/accounts', { cookies }).then(r => r.json());
+  assert.equal(list3.activeDeviceId, adminBody.deviceId);
+  assert.equal(list3.accounts.find(a => a.id === adminBody.deviceId).active, true);
+  assert.equal(list3.accounts.find(a => a.id === aliceBody.deviceId).active, false);
+
+  // 4) Remove inactive alice account -> revokes alice device, keeps admin active
+  const removeAlice = await api('/web/api/accounts/remove', {
+    method: 'POST',
+    cookies,
+    body: { accountId: aliceBody.deviceId },
+  });
+  assert.equal(removeAlice.status, 200);
+  const removeAliceBody = await removeAlice.json();
+  assert.deepEqual(removeAliceBody, { ok: true, removed: true, wasActive: false, activeDeviceId: adminBody.deviceId });
+  assert.equal(auth.device(aliceBody.deviceId), undefined);
+  for (const [k, v] of cookieMapFrom(removeAlice)) cookies.set(k, v);
+  const list4 = await api('/web/api/accounts', { cookies }).then(r => r.json());
+  assert.equal(list4.accounts.length, 1);
+  assert.equal(list4.accounts[0].id, adminBody.deviceId);
+
+  // 5) Re-add alice (active) and logout -> revokes alice, clears rokbot_web, leaves admin in vault
+  const alicePair2 = await postPair({
+    username: 'alice',
+    password: 'alice-password-1',
+    deviceName: 'Web client · Chrome',
+    keepPrevious: true,
+  }, { cookie: cookieHeader(cookies) });
+  assert.equal(alicePair2.status, 201);
+  const aliceBody2 = await alicePair2.json();
+  for (const [k, v] of cookieMapFrom(alicePair2)) cookies.set(k, v);
+
+  const logoutRes = await api('/web/api/logout', { method: 'POST', cookies, body: {} });
+  assert.equal(logoutRes.status, 200);
+  assert.equal(auth.device(aliceBody2.deviceId), undefined);
+  assert.ok(auth.device(adminBody.deviceId), 'other saved account remains valid after logout');
+  for (const [k, v] of cookieMapFrom(logoutRes)) cookies.set(k, v);
+  if (logoutRes.headers.getSetCookie().some(h => h.startsWith('rokbot_web=;') || /rokbot_web=.*Max-Age=0/.test(h))) {
+    cookies.delete('rokbot_web');
+  }
+  assert.equal(cookies.has('rokbot_web'), false, 'active rokbot_web cookie cleared on logout');
+  const list5 = await api('/web/api/accounts', { cookies }).then(r => r.json());
+  assert.equal(list5.activeDeviceId, null);
+  assert.deepEqual(list5.accounts.map(a => a.id), [adminBody.deviceId]);
+
+  // 6) Removing the active account promotes the remaining account
+  const switchToAdmin = await api('/web/api/accounts/switch', {
+    method: 'POST',
+    cookies,
+    body: { accountId: adminBody.deviceId },
+  });
+  for (const [k, v] of cookieMapFrom(switchToAdmin)) cookies.set(k, v);
+  const alicePair3 = await postPair({
+    username: 'alice',
+    password: 'alice-password-1',
+    deviceName: 'Web client · Chrome',
+    keepPrevious: true,
+  }, { cookie: cookieHeader(cookies) });
+  const aliceBody3 = await alicePair3.json();
+  for (const [k, v] of cookieMapFrom(alicePair3)) cookies.set(k, v);
+  const removeActive = await api('/web/api/accounts/remove', {
+    method: 'POST',
+    cookies,
+    body: { accountId: aliceBody3.deviceId },
+  });
+  assert.equal(removeActive.status, 200);
+  assert.deepEqual(await removeActive.json(), {
+    ok: true,
+    removed: true,
+    wasActive: true,
+    activeDeviceId: adminBody.deviceId,
+  });
 });

@@ -253,4 +253,5 @@ test('desktop defaults theme to follow system and pairing window supports light 
   const connectCss = await readFile(path.join(macRoot, 'clients/desktop/connect.css'), 'utf8');
   assert.match(connectCss, /color-scheme:\s*light dark/);
   assert.match(connectCss, /@media\s*\(prefers-color-scheme:\s*light\)/);
+  assert.match(connectCss, /overflow-y:\s*auto/);
 });

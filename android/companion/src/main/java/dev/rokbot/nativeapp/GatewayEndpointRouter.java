@@ -86,6 +86,7 @@ public final class GatewayEndpointRouter {
             if (!id.isEmpty() && id.length() <= 256) {
                 setLastAgentId(id);
                 ComposerSuggestionsOverlay.onGatewayRequest(path, id);
+                TaskProgressOverlay.onGatewayRequest(path, id);
             }
         }
     }
@@ -105,7 +106,10 @@ public final class GatewayEndpointRouter {
         String id = obj.optString("agentId", "");
         if (id.isEmpty()) id = obj.optString("id", "");
         if (id.isEmpty()) id = obj.optString("agent_id", "");
-        if (!id.isEmpty() && id.length() <= 256) ComposerSuggestionsOverlay.onGatewayRequest(path, id);
+        if (!id.isEmpty() && id.length() <= 256) {
+            ComposerSuggestionsOverlay.onGatewayRequest(path, id);
+            TaskProgressOverlay.onGatewayRequest(path, id);
+        }
     }
 
     public static JSONObject parseJsonObject(byte[] data) {

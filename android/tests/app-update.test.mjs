@@ -29,6 +29,9 @@ test('Update manifest patch: registers UpdateActivity, the APK FileProvider and 
   const updateActivity = app.children.find(c => c.name === 'activity' && attr(c, 'name') === 'dev.rokbot.nativeapp.UpdateActivity');
   assert.ok(updateActivity, 'UpdateActivity must be registered');
   assert.equal(attr(updateActivity, 'exported'), false);
+  const aboutActivity = app.children.find(c => c.name === 'activity' && attr(c, 'name') === 'dev.rokbot.nativeapp.AboutActivity');
+  assert.ok(aboutActivity, 'AboutActivity must be registered');
+  assert.equal(attr(aboutActivity, 'exported'), false);
   const provider = app.children.find(c => c.name === 'provider' && attr(c, 'name') === 'dev.rokbot.nativeapp.ApkUpdateProvider');
   assert.equal(attr(provider, 'authorities'), 'dev.rokbot.local.rokbot.updateprovider');
   assert.equal(attr(provider, 'grantUriPermissions'), true);
@@ -124,6 +127,20 @@ test('Update wiring: auto-check trigger, verified hand-off to the installer and 
   assert.doesNotMatch(ua, /startActivity\(new Intent\(this, UpdateActivity\.class\)/, 'UpdateActivity never starts itself');
   const pairing = read('PairingActivity.java');
   assert.doesNotMatch(pairing, /runUpdateCheck|UpdateManager\.stageFromInfoAsync/, 'PairingActivity does not repeat the update flow');
+
+  assert.match(ua, /AboutActivity\.appendAboutSections\(this,\s*root,\s*p\)/, 'UpdateActivity renders About & Disclaimer sections');
+  const aboutJava = read('AboutActivity.java');
+  assert.match(aboutJava, /https:\/\/github\.com\/hongfaqiu\/rokbot/);
+  assert.match(aboutJava, /https:\/\/github\.com\/hongfaqiu\/rokbot\/issues/);
+  assert.match(aboutJava, /https:\/\/rokbot\.cosfoc\.com/);
+  assert.match(aboutJava, /免责声明/);
+  assert.match(aboutJava, /Disclaimer/);
+  assert.doesNotMatch(aboutJava, /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u);
+  for (const upstream of ['ferretgeek', 'prokbot', 'ahaduoduoduo', 'cursor.com', 'grok.com']) {
+    assert.ok(!aboutJava.toLowerCase().includes(upstream), `AboutActivity must not reference ${upstream}`);
+  }
+  assert.match(boot, /matchesAboutLabel\(s\)/);
+  assert.match(boot, /\?\s*AboutActivity\.class/);
 });
 
 test('Update policy (JVM): 6 h throttle, versionCode comparison, version line and entry labels', () => {

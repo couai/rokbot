@@ -41,6 +41,7 @@ export const BOX_PROVIDER_CODES = Object.freeze({
   UNAUTHORIZED: 'E_INSTABOX_UNAUTHORIZED',
   MACHINE_NOT_FOUND: 'E_MACHINE_NOT_FOUND',
   MACHINE_BUSY: 'E_MACHINE_BUSY',
+  MACHINE_COOLDOWN: 'E_INSTABOX_MACHINE_COOLDOWN',
   TIMEOUT: 'E_TIMEOUT',
   NETWORK: 'E_NETWORK',
   REMOTE_EXIT: 'E_REMOTE_EXIT',
@@ -66,6 +67,52 @@ export function redactBoxSecrets(value, secrets = []) {
     if (token.length >= 8) out = out.replaceAll(token, '<redacted>');
   }
   return out;
+}
+
+/**
+ * A positive number of seconds from a provider's `retryAfterSeconds` (a number or numeric string),
+ * or null for anything else. One definition, because `boxErrorSummary` and the registry's structured
+ * `detail` must always agree on what counts as a real cooldown.
+ */
+export function parsePositiveSeconds(value) {
+  if (value === null || value === undefined || value === '' || typeof value === 'boolean') return null;
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+/** Short Chinese summary of a box provider error for admin box lists and diagnostics. */
+export function boxErrorSummary(error, { now = Date.now(), zone = 'Asia/Shanghai' } = {}) {
+  const code = error?.code;
+  if (code === BOX_PROVIDER_CODES.MACHINE_COOLDOWN) {
+    const retryAfterSeconds = parsePositiveSeconds(error?.detail?.retryAfterSeconds ?? error?.retryAfterSeconds);
+    if (retryAfterSeconds !== null) {
+      const hhmm = new Intl.DateTimeFormat('zh-CN', {
+        timeZone: zone,
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false,
+      }).format(new Date(now + retryAfterSeconds * 1000));
+      return `Instabox 免费机冷却中，约 ${hhmm} 后可 resume`;
+    }
+    return 'Instabox 免费机冷却中，请稍后再试';
+  }
+  if (code === BOX_PROVIDER_CODES.NETWORK) {
+    return 'Instabox 连不上：网络或代理不可用（E_NETWORK）';
+  }
+  if (code === BOX_PROVIDER_CODES.TIMEOUT) {
+    return 'Instabox 连接超时（E_TIMEOUT）';
+  }
+  if (code === BOX_PROVIDER_CODES.MACHINE_BUSY) {
+    const detailCode = typeof error?.detail?.code === 'string' && error.detail.code.trim()
+      ? error.detail.code.trim()
+      : 'operation_conflict';
+    return `Instabox 机器忙（${detailCode}）`;
+  }
+  if (code === BOX_PROVIDER_CODES.UNAUTHORIZED) {
+    return 'Instabox 密钥被拒绝（E_INSTABOX_UNAUTHORIZED）';
+  }
+  const raw = String(error?.message ?? 'Box health check failed').trim() || 'Box health check failed';
+  return raw.length > 40 ? raw.slice(0, 40) : raw;
 }
 
 function unsupported(verb, kind = 'local') {

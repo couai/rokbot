@@ -46,6 +46,8 @@ import {
   installModelChangeConfirmation, userTypedTextForRun,
 } from './model-change.mjs';
 import { installAutoCompaction } from './auto-compaction.mjs';
+import { createTaskProgressHub } from './task-progress.mjs';
+import { createProactiveEngine } from './proactive-engine.mjs';
 import { isSummarizingAgent } from './host-summarize.mjs';
 import { Models } from '../server/models.mjs';
 import {
@@ -1071,6 +1073,13 @@ export function createRunnerForSession(library, tm, session, { extensions, emitG
         };
         persistTranscriptEntry(tm, session, entry);
         lastSentMessageId = sendId;
+        if (update.message?.type === 'user-form' || update.message?.type === 'widget') {
+          tm.rokbotTaskProgress?.noteActivity?.(agentId, { kind: 'form', label: '等待用户确认表单/选项' });
+        } else if (update.message?.type === 'auto-review-approval') {
+          tm.rokbotTaskProgress?.noteActivity?.(agentId, { kind: 'approval', label: '等待操作审批' });
+        } else if (typeof update.message?.content === 'string' && update.message.content.trim()) {
+          tm.rokbotTaskProgress?.noteActivity?.(agentId, { kind: 'message', label: update.message.content.trim() });
+        }
         emitGatewayEvent?.({ type: 'transcript', agentId, update });
         // A card raised in a group turn stays in this 1:1 chat; the room only gets a notice.
         if (routed?.approval) groupTurn.onApproval(update.message);
@@ -1124,6 +1133,16 @@ export function createRunnerForSession(library, tm, session, { extensions, emitG
         emitGatewayEvent?.({ type: 'transcript', agentId, update });
         return;
       }
+      if (typeof update.toolName === 'string' || typeof update.name === 'string') {
+        tm.rokbotTaskProgress?.noteActivity?.(agentId, {
+          kind: 'tool',
+          label: `执行工具: ${update.toolName || update.name}`,
+          status: update.status,
+        });
+      } else if (update.type === 'status' || update.type === 'progress' || update.type === 'activity') {
+        const text = update.label || update.message || update.text || update.status;
+        if (text) tm.rokbotTaskProgress?.noteActivity?.(agentId, { kind: 'tool', label: String(text) });
+      }
       emitGatewayEvent?.({ type: 'transcript', agentId, update });
     },
     lastSentMessageId: () => lastSentMessageId,
@@ -1142,7 +1161,9 @@ export function createRunnerForSession(library, tm, session, { extensions, emitG
   const { botResources, botResourceRemoval } = createLocalBotResourcesPorts({
     agentId, dataDir, session, tm, mcpExt,
   });
-  const trackedTasks = agentDir ? createLocalTrackedTasksPort({ library, agentDir }) : undefined;
+  const trackedTasks = agentDir
+    ? createLocalTrackedTasksPort({ library, agentDir, onChange: () => tm.rokbotTaskProgress?.notifyTasksChanged?.(agentId) })
+    : undefined;
   const agentManagement = createLocalAgentManagementPort({ tm, dataDir, canReach: reachable, hostLists: ownedByPrimaryUser });
   const { messagingGroupBots, messagingGroupRead, messagingGroupPost } = createLocalGroupChatPorts({ tm, agentId, canReach: reachable });
   // CreateGroupChat asks the same local `createGroup` the clients' "+ 创建群聊" sends, through the
@@ -1199,7 +1220,7 @@ export function createRunnerForSession(library, tm, session, { extensions, emitG
   const liveRouting = inferenceExt?.liveModelRouting;
   // T-59 part 2: ProposeModelChange. Who started each run is recorded around runner.run (below).
   const turnProvenance = createTurnProvenance();
-  const modelChange = modelChangeControllerFor(tm, { dataDir, liveRouting, nextEntryId, createSendMessageEntry });
+  const modelChange = modelChangeControllerFor(tm, { dataDir, hostDataDir: sandRoot || undefined, liveRouting, nextEntryId, createSendMessageEntry });
   const localExtraTools = [
     ...canvasTools,
     ...notesTools,
@@ -1410,6 +1431,7 @@ export function createRunnerForSession(library, tm, session, { extensions, emitG
             isGroupMemberTurn: groupTurn != null,
           });
         }
+        tm.rokbotTaskProgress?.invalidateAndEmit?.(agentId);
       }
     });
   }
@@ -1444,12 +1466,13 @@ export function groupOwner(tm) {
  * One ProposeModelChange controller per transcript manager. It installs the confirmation hook on
  * the kernel's submitUserForm / dismissUserForm; if that is impossible every proposal is refused.
  */
-function modelChangeControllerFor(tm, { dataDir, liveRouting, nextEntryId, createSendMessageEntry }) {
+function modelChangeControllerFor(tm, { dataDir, hostDataDir, liveRouting, nextEntryId, createSendMessageEntry }) {
   const existing = modelChangeControllers.get(tm);
   if (existing) return existing;
   const modelFile = process.env.ROKBOT_MODEL_ENV ?? process.env.GROKBOT_MODEL_ENV;
   const controller = createModelChangeController({
     dataDir,
+    hostDataDir,
     liveRouting,
     openModels: () => (modelFile && dataDir ? new Models(dataDir, { filename: modelFile }) : null),
   });
@@ -1528,14 +1551,25 @@ export async function runLocalGroupMemberOnRunner(tm, runtimeCtx, memberId, prom
  * Run one hidden wake turn for a bot, serialized with its other runs (the d0a4baa
  * subagent-revival path). Resolves 'delivered', 'superseded', 'paused' or 'cancelled'.
  */
-export async function runBackgroundWake(tm, runtimeCtx, agentId, prompt, { source = 'background-revival', entries } = {}) {
+export async function runBackgroundWake(
+  tm,
+  runtimeCtx,
+  agentId,
+  prompt,
+  { source = 'background-revival', entries, isProactiveCheckIn = false, skipPlainTextNudge = false } = {},
+) {
   return await withBackgroundSessionLease(tm.sessions, agentId, async (session) => {
     const runner = tm.ensureRunnerRegistry(runtimeCtx).getRunner(session);
     let outcome = 'cancelled';
     const task = async () => {
       tm.runLifecycle?.beginSessionRun?.(session);
       try {
-        const wakeOptions = { hidden: true, isSilenceAllowed: true, autoReviewEpoch: 'continue' };
+        const wakeOptions = {
+          hidden: true,
+          isSilenceAllowed: true,
+          autoReviewEpoch: 'continue',
+          ...(isProactiveCheckIn ? { isProactiveCheckIn: true, requestSource: 'proactive' } : {}),
+        };
         const result = await runner.run(prompt, wakeOptions, { kind: 'all' });
         if (result?.aborted) outcome = 'superseded';
         else if (result?.pausedForUpgrade === true) outcome = 'paused';
@@ -1543,7 +1577,7 @@ export async function runBackgroundWake(tm, runtimeCtx, agentId, prompt, { sourc
         // The wake is silence-allowed, so plain text it ends on is never shown. That text is often
         // the very result the bot promised the user; ask once whether it is meant for them.
         // A failed nudge must not turn a delivered wake into a retried (duplicate) one.
-        if (outcome === 'delivered' && entries && followUpChecksEnabled() && wakeEndedOnUndeliveredAnswer(result)) {
+        if (!skipPlainTextNudge && outcome === 'delivered' && entries && followUpChecksEnabled() && wakeEndedOnUndeliveredAnswer(result)) {
           const log = tm.rokbotBackgroundRecovery?.log ?? console.log;
           log(`[rokbot:follow-up] ${agentId} answered a background wake with plain text; asking it to deliver or stay quiet`);
           try {
@@ -2156,6 +2190,9 @@ export function installLocalHarnessBridge(library, { extensions, emitGatewayEven
               timestampMs: Date.now(),
               ...(nonce ? { clientNonce: nonce } : {}),
             });
+            if (!options.hidden) {
+              this.tm.rokbotProactive?.noteUserTurn?.(agentId);
+            }
           }
 
           if (isGroupRoom) {
@@ -2404,6 +2441,48 @@ export function decorateHostExtensionsFor2bb5e41(extension, api, { context, libr
     });
     if (autoCompaction) {
       context?.onStop?.(() => autoCompaction.dispose());
+    }
+    const runtimeCtx = { extensions: (id) => apis.get(id) };
+    const stateDir = process.env.ROKBOT_STATE_DIR ?? process.env.GROKBOT_STATE_DIR ?? '/research/state';
+    const dataDir = process.env.ROKBOT_DATA_DIR ?? process.env.GROKBOT_DATA_DIR ?? stateDir;
+    const hostFlowBindings = library?.getHostFlowRecoveryBindings?.() ?? {};
+    const wakeEntries = {
+      nextEntryId: hostFlowBindings.nextEntryId ?? fallbackNextEntryId,
+      createSendMessageEntry: hostFlowBindings.createSendMessageEntry ?? fallbackCreateSendMessageEntry,
+    };
+    const runWake = (targetId, wakePrompt, opts = {}) => runBackgroundWake(api, runtimeCtx, targetId, wakePrompt, {
+      entries: wakeEntries,
+      ...opts,
+    });
+    if (!api.rokbotTaskProgress) {
+      const taskProgress = createTaskProgressHub({
+        tm: api,
+        library,
+        runWake,
+        rosterRefresh: (targetId) => { void api.roster?.emitAgentUpdate?.(targetId); },
+      });
+      api.rokbotTaskProgress = taskProgress;
+      context?.onStop?.(() => taskProgress.dispose());
+    }
+    if (!api.rokbotProactive && (process.env.ROKBOT_PROACTIVE ?? '1') !== '0') {
+      const proactive = createProactiveEngine({
+        tm: api,
+        library,
+        dataDir,
+        stateDir,
+        taskProgress: api.rokbotTaskProgress,
+        settingsExt: apis.get('settings'),
+        isReady: () => {
+          if (api.disposed) return false;
+          if (apis.get('turn-execution')?.isLocalWorkAllowed === false) return false;
+          return (api.getPauseState?.()?.owner ?? null) === null;
+        },
+        runWake,
+        log: (line) => (api.hostLog ? api.hostLog(line) : console.log(line)),
+      });
+      api.rokbotProactive = proactive;
+      context?.onStop?.(() => proactive.dispose());
+      proactive.start();
     }
     api.ensureRunnerRegistry?.({ extensions: (id) => apis.get(id) });
     if (typeof api.runServerScheduledAutomation !== 'function' && api.automationRuntime?.runServerScheduledAutomation) {

@@ -111,16 +111,40 @@ function clientDeviceId() {
 
 const calls = {
   status: () => hostCall('/web/api/session', null, 'GET'),
-  async pair({ server, key, edit }) {
+  async pair({ server, key, password, username, mode, edit, keepPrevious }) {
     let target = location.origin;
     try { if (server) target = new URL(server).origin; } catch {}
     if (target !== location.origin)
       return { ok: false, error: text('网页版只连接提供这个网页的 Host。要换 Host，请打开那台 Host 的网页版。',
         'The web client connects only to the Host that serves this page. To use another Host, open its web client.') };
-    if (edit || !key) return { ok: true };
-    await hostCall('/web/api/pair', { pairingKey: key, deviceName: deviceName(), clientDeviceId: clientDeviceId() });
+    if (edit) return { ok: true };
+    if (mode === 'password') {
+      if (!password) return { ok: false, error: text('请输入密码。', 'Enter your password.') };
+    } else if (!key) {
+      return { ok: true };
+    }
+    const cleanUsername = typeof username === 'string' ? username.trim() : '';
+    await hostCall('/web/api/pair', {
+      ...(mode === 'password' ? { ...(cleanUsername ? { username: cleanUsername } : {}), password } : { pairingKey: key }),
+      deviceName: deviceName(),
+      clientDeviceId: clientDeviceId(),
+      ...(keepPrevious ? { keepPrevious: true } : {}),
+    });
     location.assign('/web/');
     return { ok: true };
+  },
+  'accounts-list': () => hostCall('/web/api/accounts', null, 'GET'),
+  async 'accounts-switch'({ accountId }) {
+    const result = await hostCall('/web/api/accounts/switch', { accountId });
+    location.assign('/web/');
+    return result;
+  },
+  async 'accounts-remove'({ accountId }) {
+    const result = await hostCall('/web/api/accounts/remove', { accountId });
+    if (result?.wasActive) {
+      location.assign(result.activeDeviceId ? '/web/' : '/web/login');
+    }
+    return result;
   },
   async disconnect() {
     await hostCall('/web/api/logout', {}).catch(() => {});

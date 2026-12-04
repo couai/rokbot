@@ -519,3 +519,737 @@ html.rokbot-phone .rokbot-ghost__key {
   color: #df6464;
   border-color: rgba(223, 100, 100, 0.4);
 }
+
+/* ---- Mobile suggestions strip parity (rokbot-android-suggestions.png) ---------------------- */
+@media (max-width: 599px) {
+  .rokbot-suggestions {
+    padding: 0 12px 2px;
+    gap: 6px;
+    min-height: 32px;
+  }
+  .rokbot-suggestions__list {
+    gap: 5px;
+  }
+  .rokbot-suggestions__chip {
+    height: 26px;
+    min-height: 26px;
+    max-width: 200px;
+    padding: 0 11px;
+    border-radius: 13px;
+    font-size: 12px;
+    line-height: 16px;
+  }
+  .rokbot-suggestions__chip--phrase {
+    background: #eef5ff;
+    border: 0.9px solid rgba(22, 119, 255, 0.4);
+    color: #141414;
+  }
+  .rokbot-suggestions__chip--ai {
+    background: #ffffff;
+    border: 0.9px solid var(--rokbot-glass-stroke, rgba(20, 20, 20, 0.086));
+    color: #141414;
+  }
+  html[data-theme*="dark"] .rokbot-suggestions__chip--phrase {
+    background: #1d2b42;
+    border: 0.9px solid rgba(59, 130, 246, 0.6);
+    color: #f5f5f7;
+  }
+  html[data-theme*="dark"] .rokbot-suggestions__chip--ai {
+    background: #26262c;
+    border: 0.9px solid var(--rokbot-glass-stroke, rgba(252, 252, 252, 0.15));
+    color: #f5f5f7;
+  }
+  .rokbot-suggestions__skeleton {
+    height: 26px;
+    border-radius: 13px;
+  }
+  .rokbot-suggestions__dismiss {
+    width: 24px;
+    height: 24px;
+    border-radius: 12px;
+  }
+}
+
+@media (max-width: 599px) and (prefers-color-scheme: dark) {
+  html:not([data-theme*="light"]) .rokbot-suggestions__chip--phrase {
+    background: #1d2b42;
+    border: 0.9px solid rgba(59, 130, 246, 0.6);
+    color: #f5f5f7;
+  }
+  html:not([data-theme*="light"]) .rokbot-suggestions__chip--ai {
+    background: #26262c;
+    border: 0.9px solid var(--rokbot-glass-stroke, rgba(252, 252, 252, 0.15));
+    color: #f5f5f7;
+  }
+}
+
+html.rokbot-phone .rokbot-suggestions {
+  padding: 0 12px 2px;
+  gap: 6px;
+  min-height: 32px;
+}
+html.rokbot-phone .rokbot-suggestions__list {
+  gap: 5px;
+}
+html.rokbot-phone .rokbot-suggestions__chip {
+  height: 26px;
+  min-height: 26px;
+  max-width: 200px;
+  padding: 0 11px;
+  border-radius: 13px;
+  font-size: 12px;
+  line-height: 16px;
+}
+html.rokbot-phone .rokbot-suggestions__chip--phrase {
+  background: #eef5ff;
+  border: 0.9px solid rgba(22, 119, 255, 0.4);
+  color: #141414;
+}
+html.rokbot-phone .rokbot-suggestions__chip--ai {
+  background: #ffffff;
+  border: 0.9px solid var(--rokbot-glass-stroke, rgba(20, 20, 20, 0.086));
+  color: #141414;
+}
+html.rokbot-phone[data-theme*="dark"] .rokbot-suggestions__chip--phrase {
+  background: #1d2b42;
+  border: 0.9px solid rgba(59, 130, 246, 0.6);
+  color: #f5f5f7;
+}
+html.rokbot-phone[data-theme*="dark"] .rokbot-suggestions__chip--ai {
+  background: #26262c;
+  border: 0.9px solid var(--rokbot-glass-stroke, rgba(252, 252, 252, 0.15));
+  color: #f5f5f7;
+}
+@media (prefers-color-scheme: dark) {
+  html.rokbot-phone:not([data-theme*="light"]) .rokbot-suggestions__chip--phrase {
+    background: #1d2b42;
+    border: 0.9px solid rgba(59, 130, 246, 0.6);
+    color: #f5f5f7;
+  }
+  html.rokbot-phone:not([data-theme*="light"]) .rokbot-suggestions__chip--ai {
+    background: #26262c;
+    border: 0.9px solid var(--rokbot-glass-stroke, rgba(252, 252, 252, 0.15));
+    color: #f5f5f7;
+  }
+}
+html.rokbot-phone .rokbot-suggestions__skeleton {
+  height: 26px;
+  border-radius: 13px;
+}
+html.rokbot-phone .rokbot-suggestions__dismiss {
+  width: 24px;
+  height: 24px;
+  border-radius: 12px;
+}
+
+/* ---- About & Disclaimer settings section / standalone page -------------------------------- */
+.sand-settings-panel.rokbot-about-page-open {
+  display: flex !important;
+  flex-direction: column !important;
+  min-height: 0 !important;
+  height: 100% !important;
+  overflow: hidden !important;
+}
+.sand-settings-panel.rokbot-about-page-open > :not(.rokbot-about-page):not(:first-child) {
+  display: none !important;
+}
+.rokbot-about-page {
+  display: flex !important;
+  flex-direction: column !important;
+  flex: 1 1 auto !important;
+  min-height: 0 !important;
+  height: 100% !important;
+  overflow: hidden !important;
+}
+.rokbot-about-page__header {
+  flex: none !important;
+}
+.rokbot-about-page__body {
+  display: block !important;
+  flex: 1 1 auto !important;
+  min-height: 0 !important;
+  overflow-x: hidden !important;
+  overflow-y: auto !important;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+}
+.rokbot-about-page__body:focus-visible {
+  outline: none;
+}
+.rokbot-about-settings {
+  display: grid;
+  align-content: start;
+  gap: 20px;
+  margin-top: 20px;
+}
+.rokbot-about-page .rokbot-about-settings {
+  margin-top: 0;
+}
+.rokbot-about-summary {
+  align-items: flex-start;
+}
+.rokbot-about-link {
+  text-decoration: none;
+  color: inherit;
+  cursor: pointer;
+  transition: background-color 140ms ease;
+}
+.rokbot-about-link:hover {
+  background: color-mix(in srgb, currentColor 5%, transparent);
+}
+.rokbot-about-link__meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  max-width: 52%;
+  font-size: 12px;
+  color: var(--rokbot-label-2, rgba(140, 140, 150, 0.9));
+}
+.rokbot-about-link__value {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rokbot-about-link__icon {
+  display: inline-flex;
+  align-items: center;
+  opacity: 0.7;
+  flex: none;
+}
+.rokbot-about-disclaimer {
+  padding: 12px 14px;
+  display: grid;
+  gap: 8px;
+}
+.rokbot-about-disclaimer__p {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.58;
+  opacity: 0.78;
+}
+
+/* ---- Muse-style Task Progress Capsule, Floating Popover & Proactive UI ---------------------- */
+@keyframes rokbot-ring-spin {
+  to { transform: rotate(360deg); }
+}
+@keyframes rokbot-pulse-soft {
+  0%, 100% { transform: scale(1); opacity: 0.9; }
+  50% { transform: scale(1.28); opacity: 0.45; }
+}
+@keyframes rokbot-caption-shimmer {
+  0% { background-position: 100% 50%; }
+  100% { background-position: 0% 50%; }
+}
+@keyframes rokbot-caption-pulse {
+  0%, 100% { opacity: 0.45; transform: scale(0.86); }
+  50% { opacity: 1; transform: scale(1.15); }
+}
+@keyframes rokbot-caption-halo {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(217, 119, 6, 0.35); }
+  50% { box-shadow: 0 0 0 3px rgba(217, 119, 6, 0); }
+}
+@keyframes rokbot-caption-blink {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.28; }
+}
+
+.rokbot-row-progress {
+  margin-top: 2px;
+  font-size: 11px;
+  line-height: 15px;
+  color: var(--rokbot-label-2, #6e6e73);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.rokbot-row-progress[data-phase="working"] { color: var(--rokbot-label-2, #6e6e73); }
+.rokbot-row-progress[data-phase="blocked"] { color: var(--rokbot-warning, #b45309); font-weight: 500; }
+.rokbot-row-progress[data-phase="done"] { color: var(--rokbot-label-2, #6e6e73); }
+
+.sand-chat-header__identity-row {
+  display: flex !important;
+  flex-direction: row !important;
+  align-items: center !important;
+  gap: 8px;
+  min-width: 0;
+}
+.sand-chat-header__identity-row > .sand-chat-header__identity {
+  order: 0 !important;
+}
+.sand-chat-header__identity-row > .rokbot-task-capsule {
+  order: 1 !important;
+}
+
+.rokbot-task-capsule {
+  --cap-accent: var(--rokbot-accent, #141414);
+  --cap-ring: var(--rokbot-accent, #141414);
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 196px;
+  height: 38px;
+  padding: 0 10px 0 8px;
+  border-radius: 999px;
+  border: 0;
+  background: var(--rokbot-glass, #ffffff);
+  color: var(--rokbot-label, #141414);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  box-shadow: var(--rokbot-glass-shadow, 0 2px 12px rgba(0, 0, 0, 0.06), 0 0 0 0.5px rgba(20, 20, 20, 0.086));
+  cursor: pointer;
+  pointer-events: auto;
+  user-select: none;
+  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 180ms ease, opacity 140ms ease;
+}
+.rokbot-task-capsule:hover {
+  transform: translateY(-0.5px);
+}
+.rokbot-task-capsule:active {
+  transform: scale(0.95);
+  opacity: 0.8;
+}
+.rokbot-task-capsule.is-open {
+  box-shadow:
+    var(--rokbot-glass-shadow, 0 2px 12px rgba(0, 0, 0, 0.06), 0 0 0 0.5px rgba(20, 20, 20, 0.086)),
+    0 0 0 1px color-mix(in srgb, var(--rokbot-label, #141414) 18%, transparent);
+}
+.rokbot-task-capsule[data-phase="blocked"] { --cap-ring: var(--rokbot-warning, #d97706); }
+.rokbot-task-capsule[data-phase="done"] { --cap-ring: var(--rokbot-accent, #141414); }
+
+html.dark .rokbot-task-capsule,
+html[data-theme*="dark"] .rokbot-task-capsule {
+  background: var(--rokbot-glass, #2c2c2e);
+  color: var(--rokbot-label, #f5f5f7);
+  --cap-accent: var(--rokbot-accent, #f5f5f7);
+  --cap-ring: var(--rokbot-accent, #f5f5f7);
+  box-shadow: var(--rokbot-glass-shadow, 0 4px 22px rgba(0, 0, 0, 0.24), 0 0 0 0.5px rgba(252, 252, 252, 0.15));
+}
+@media (prefers-color-scheme: dark) {
+  html:not([data-theme*="light"]):not(.light) .rokbot-task-capsule {
+    background: var(--rokbot-glass, #2c2c2e);
+    color: var(--rokbot-label, #f5f5f7);
+    --cap-accent: var(--rokbot-accent, #f5f5f7);
+    --cap-ring: var(--rokbot-accent, #f5f5f7);
+    box-shadow: var(--rokbot-glass-shadow, 0 4px 22px rgba(0, 0, 0, 0.24), 0 0 0 0.5px rgba(252, 252, 252, 0.15));
+  }
+  html:not([data-theme*="light"]):not(.light) .rokbot-task-popover {
+    border-color: var(--rokbot-border, #303038);
+    background: var(--rokbot-card, #1e1e22);
+    color: var(--rokbot-label, #f5f5f7);
+    --cap-accent: var(--rokbot-accent, #f5f5f7);
+    --cap-ring: var(--rokbot-accent, #f5f5f7);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.42);
+  }
+}
+
+/* Mobile Web phone bar parity: match exact `.sand-chat-header__identity` 44px soft glass pill */
+html.rokbot-phone .sand-chat-header__identity {
+  flex: 0 0 auto !important;
+}
+html.rokbot-phone .rokbot-task-capsule {
+  height: 44px;
+  padding: 0 10px 0 8px;
+  gap: 5px;
+  max-width: 146px;
+  border-radius: 22px;
+  border: 0;
+  background: var(--rokbot-glass, #ffffff);
+  box-shadow: var(--rokbot-glass-shadow, 0 4px 22px rgba(0, 0, 0, 0.07), 0 0 0 0.5px rgba(20, 20, 20, 0.086));
+}
+html.rokbot-phone[data-theme*="dark"] .rokbot-task-capsule {
+  background: var(--rokbot-glass, #2c2c2e);
+  box-shadow: var(--rokbot-glass-shadow, 0 4px 22px rgba(0, 0, 0, 0.24), 0 0 0 0.5px rgba(252, 252, 252, 0.15));
+}
+
+.rokbot-task-capsule__stack {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 1.5px;
+  min-width: 0;
+  flex: 0 1 auto;
+}
+.rokbot-task-capsule__headline {
+  flex: none;
+  font-weight: 600;
+  font-size: 11.5px;
+  line-height: 13px;
+  color: var(--rokbot-label, #141414);
+  max-width: 124px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+html.rokbot-phone .rokbot-task-capsule__headline {
+  font-size: 11.5px;
+  line-height: 13.5px;
+  max-width: 86px;
+}
+
+/* State-aware micro-label placed cleanly inside the capsule below the headline */
+.rokbot-task-capsule__caption {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  max-width: 124px;
+  font-size: 9.5px;
+  line-height: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+  min-width: 0;
+}
+html.rokbot-phone .rokbot-task-capsule__caption {
+  max-width: 82px;
+  font-size: 9.5px;
+  line-height: 11px;
+}
+.rokbot-task-capsule__dot {
+  width: 4.5px;
+  height: 4.5px;
+  border-radius: 50%;
+  flex: none;
+  background: var(--rokbot-label-2, #6e6e73);
+}
+.rokbot-task-capsule__check {
+  font-size: 9.5px;
+  line-height: 1;
+  font-weight: 700;
+  color: var(--rokbot-label-2, #6e6e73);
+  flex: none;
+}
+.rokbot-task-capsule__caption-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--rokbot-label-2, #6e6e73);
+}
+.rokbot-task-capsule__caption[data-phase="working"] .rokbot-task-capsule__dot {
+  background: var(--rokbot-accent, #141414);
+  animation: rokbot-caption-pulse 1.3s ease-in-out infinite;
+}
+.rokbot-task-capsule__caption[data-phase="working"] .rokbot-task-capsule__caption-text {
+  color: transparent;
+  background: linear-gradient(90deg, #6e6e73 0%, #6e6e73 36%, #141414 50%, #6e6e73 64%, #6e6e73 100%);
+  background-size: 220% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  animation: rokbot-caption-shimmer 2.1s linear infinite;
+}
+.rokbot-task-capsule__caption[data-phase="blocked"] .rokbot-task-capsule__dot {
+  background: #d97706;
+  animation: rokbot-caption-halo 1.8s ease-out infinite;
+}
+.rokbot-task-capsule__caption[data-phase="blocked"] .rokbot-task-capsule__caption-text {
+  color: #b45309;
+}
+.rokbot-task-capsule__caption[data-phase="stalled"] .rokbot-task-capsule__dot {
+  background: #d97706;
+  animation: rokbot-caption-blink 1.4s ease-in-out infinite;
+}
+.rokbot-task-capsule__caption[data-phase="stalled"] .rokbot-task-capsule__caption-text {
+  color: #b45309;
+}
+html.dark .rokbot-task-capsule__caption[data-phase="working"] .rokbot-task-capsule__caption-text,
+html[data-theme*="dark"] .rokbot-task-capsule__caption[data-phase="working"] .rokbot-task-capsule__caption-text {
+  background-image: linear-gradient(90deg, #8e8e93 0%, #8e8e93 36%, #f5f5f7 50%, #8e8e93 64%, #8e8e93 100%);
+}
+html.dark .rokbot-task-capsule__caption[data-phase="blocked"] .rokbot-task-capsule__caption-text,
+html.dark .rokbot-task-capsule__caption[data-phase="stalled"] .rokbot-task-capsule__caption-text,
+html[data-theme*="dark"] .rokbot-task-capsule__caption[data-phase="blocked"] .rokbot-task-capsule__caption-text,
+html[data-theme*="dark"] .rokbot-task-capsule__caption[data-phase="stalled"] .rokbot-task-capsule__caption-text {
+  color: #fbbf24;
+}
+
+.rokbot-task-capsule__chev {
+  flex: none;
+  color: var(--rokbot-label-2, #6e6e73);
+  transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.rokbot-task-capsule.is-open .rokbot-task-capsule__chev {
+  transform: rotate(180deg);
+  color: var(--rokbot-label, #141414);
+}
+
+.rokbot-task-ring {
+  flex: none;
+  display: block;
+}
+.rokbot-task-ring__track {
+  stroke: color-mix(in srgb, var(--rokbot-label, #141414) 13%, transparent);
+}
+.rokbot-task-ring__arc {
+  stroke: var(--cap-ring, #141414);
+  transition: stroke-dashoffset 280ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.rokbot-task-ring__orbit {
+  stroke: color-mix(in srgb, var(--cap-ring, #141414) 55%, transparent);
+  transform-origin: 12px 12px;
+  animation: rokbot-ring-spin 1.15s linear infinite;
+}
+.rokbot-task-ring__check {
+  stroke: var(--rokbot-accent, #141414);
+}
+
+.rokbot-task-popover {
+  --cap-accent: var(--rokbot-accent, #141414);
+  --cap-ring: var(--rokbot-accent, #141414);
+  position: fixed;
+  z-index: 9991;
+  display: flex;
+  flex-direction: column;
+  border-radius: 16px;
+  border: 1px solid var(--rokbot-border, #e5e5ea);
+  background: var(--rokbot-card, #ffffff);
+  color: var(--rokbot-label, #141414);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.09), 0 1px 4px rgba(0, 0, 0, 0.04);
+  overflow: hidden;
+  opacity: 0;
+  transform: translateY(-10px) scale(0.95);
+  transition: opacity 220ms ease, transform 260ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.rokbot-task-popover[data-open="true"] {
+  opacity: 1;
+  transform: translateY(0) scale(1);
+}
+.rokbot-task-popover[data-phase="blocked"] { --cap-ring: var(--rokbot-warning, #d97706); }
+.rokbot-task-popover[data-phase="done"] { --cap-ring: var(--rokbot-accent, #141414); }
+
+html.dark .rokbot-task-popover,
+html[data-theme*="dark"] .rokbot-task-popover {
+  border-color: var(--rokbot-border, #303038);
+  background: var(--rokbot-card, #1e1e22);
+  color: var(--rokbot-label, #f5f5f7);
+  --cap-accent: var(--rokbot-accent, #f5f5f7);
+  --cap-ring: var(--rokbot-accent, #f5f5f7);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.42);
+}
+
+.rokbot-task-popover__head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 8px 10px 6px;
+}
+.rokbot-task-popover__title {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.3;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rokbot-task-popover__close {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  border: 1px solid var(--rokbot-border, #e5e5ea);
+  background: var(--rokbot-surface-2, #f2f2f7);
+  color: var(--rokbot-label, #141414);
+  font-size: 13px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex: none;
+}
+.rokbot-task-popover__track {
+  height: 2.5px;
+  margin: 0 10px 5px;
+  border-radius: 999px;
+  background: var(--rokbot-surface-2, #f2f2f7);
+  overflow: hidden;
+}
+.rokbot-task-popover__fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--cap-ring, #141414);
+  transition: width 280ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.rokbot-task-popover__body {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 2px 8px 7px;
+  max-height: min(36vh, 215px);
+  overflow-y: auto;
+}
+.rokbot-task-popover__footer {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-top: 1px solid var(--rokbot-border, #e5e5ea);
+}
+.rokbot-task-popover__pct {
+  margin-left: auto;
+  font-size: 10.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--rokbot-label-2, #6e6e73);
+}
+
+.rokbot-worker-pulse {
+  width: 6.5px;
+  height: 6.5px;
+  border-radius: 50%;
+  flex: none;
+  background: var(--rokbot-accent, #141414);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--rokbot-accent, #141414) 14%, transparent);
+  animation: rokbot-pulse-soft 1.6s ease-in-out infinite;
+}
+
+.rokbot-task-icon-btn {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1px solid var(--rokbot-border, #e5e5ea);
+  background: var(--rokbot-surface-2, #f2f2f7);
+  color: var(--rokbot-label, #141414);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex: none;
+  transition: transform 140ms ease, opacity 140ms ease, background-color 140ms ease;
+}
+.rokbot-task-icon-btn:active { transform: scale(0.92); opacity: 0.78; }
+.rokbot-task-icon-btn--primary {
+  background: var(--rokbot-accent, #141414);
+  border-color: var(--rokbot-accent, #141414);
+  color: var(--rokbot-accent-text, #ffffff);
+}
+.rokbot-task-icon-btn.is-active {
+  border-color: var(--rokbot-accent, #141414);
+}
+.rokbot-task-icon-btn--danger {
+  width: 22px;
+  height: 22px;
+  color: var(--rokbot-danger, #dc2626);
+  border-color: color-mix(in srgb, var(--rokbot-danger, #dc2626) 25%, transparent);
+  background: color-mix(in srgb, var(--rokbot-danger, #dc2626) 7%, transparent);
+}
+
+.rokbot-task-btn {
+  flex: none;
+  white-space: nowrap;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid var(--rokbot-border, #e5e5ea);
+  background: var(--rokbot-card, #ffffff);
+  color: var(--rokbot-label, #141414);
+  font-size: 11px;
+  font-weight: 600;
+  font-family: inherit;
+  cursor: pointer;
+  transition: transform 140ms ease, opacity 140ms ease;
+}
+.rokbot-task-btn:active { transform: scale(0.96); opacity: 0.75; }
+.rokbot-task-drawer__section { display: flex; flex-direction: column; gap: 3px; }
+.rokbot-task-drawer__item, .rokbot-task-drawer__worker {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: 9px;
+  border: 0;
+  background: var(--rokbot-surface-2, #f2f2f7);
+}
+.rokbot-task-drawer__check {
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  cursor: pointer;
+  transition: transform 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.rokbot-task-drawer__check:active { transform: scale(0.86); }
+.rokbot-status-icon { display: block; flex: none; }
+.rokbot-status-icon__done-bg { fill: var(--rokbot-accent, #141414); }
+.rokbot-status-icon__done-mark { stroke: var(--rokbot-accent-text, #ffffff); }
+.rokbot-status-icon__review-bg {
+  fill: rgba(217, 119, 6, 0.14);
+  stroke: var(--rokbot-warning, #d97706);
+}
+.rokbot-status-icon__review-mark { stroke: var(--rokbot-warning, #d97706); }
+.rokbot-status-icon__review-dot { fill: var(--rokbot-warning, #d97706); }
+.rokbot-status-icon__track { stroke: color-mix(in srgb, var(--rokbot-label, #141414) 16%, transparent); }
+.rokbot-status-icon__spin {
+  stroke: var(--rokbot-accent, #141414);
+  transform-origin: 10px 10px;
+  animation: rokbot-ring-spin 1.1s linear infinite;
+}
+.rokbot-status-icon__queued-ring { stroke: color-mix(in srgb, var(--rokbot-label-2, #6e6e73) 65%, transparent); }
+.rokbot-status-icon__muted-ring { stroke: color-mix(in srgb, var(--rokbot-label-2, #6e6e73) 45%, transparent); }
+.rokbot-status-icon__muted-x { stroke: var(--rokbot-label-2, #6e6e73); }
+
+.rokbot-task-drawer__copy { flex: 1 1 auto; min-width: 0; }
+.rokbot-task-drawer__item[data-status="done"] .rokbot-task-drawer__copy { opacity: 0.72; }
+.rokbot-task-drawer__item[data-status="canceled"] .rokbot-task-drawer__title {
+  text-decoration: line-through;
+  opacity: 0.55;
+}
+.rokbot-task-drawer__title { font-size: 12px; font-weight: 600; line-height: 1.3; }
+.rokbot-task-drawer__note, .rokbot-task-drawer__empty {
+  font-size: 10.5px;
+  color: var(--rokbot-label-2, #6e6e73);
+  margin-top: 1px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.rokbot-task-drawer__add { display: flex; gap: 5px; margin-top: 2px; }
+.rokbot-task-drawer__input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--rokbot-border, #e5e5ea);
+  background: var(--rokbot-surface-2, #f2f2f7);
+  color: var(--rokbot-label, #141414);
+  font-size: 11.5px;
+}
+
+.rokbot-proactive-pane { display: flex; flex-direction: column; gap: 12px; padding: 6px 2px; }
+.rokbot-proactive-pane__title { margin: 0; font-size: 16px; font-weight: 600; }
+.rokbot-proactive-pane__desc { margin: 0; font-size: 12.5px; color: var(--rokbot-label-2, #6e6e73); line-height: 1.45; }
+.rokbot-proactive-pane__row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding: 11px 13px;
+  border-radius: 14px;
+  background: var(--rokbot-surface-2, #f2f2f7);
+  font-size: 13.5px;
+}
+.rokbot-proactive-pane .rokbot-sug-settings__switch[aria-checked="true"] {
+  background: var(--rokbot-switch-on, #141414);
+}
+.rokbot-proactive-pane .rokbot-sug-settings__switch[aria-checked="true"] .rokbot-sug-settings__switch-thumb {
+  background: var(--rokbot-switch-thumb-on, #ffffff);
+}
+.rokbot-proactive-pane__history-item {
+  padding: 9px 11px;
+  border-radius: 12px;
+  background: var(--rokbot-surface-2, #f2f2f7);
+  font-size: 12px;
+  line-height: 1.45;
+}

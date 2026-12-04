@@ -368,7 +368,7 @@ export function specForTarget(target = 'windows') {
       // Account menu: connection settings instead of adding a cloud account; no mobile app offer.
       { replace: '(et=(0,Z.jsxs)(Rw.Section,{children:[Ye,Xe,$e]}),', text: '(et=(0,Z.jsxs)(Rw.Section,{children:[Xe,$e]}),' },
       { replace: 'onSelect:ze,children:(0,Z.jsx)($o,{id:`MPPZ54`})}):null,',
-        text: 'onSelect:()=>{window.__grokLocalConnectionRequested=true;c(`general`);window.dispatchEvent(new Event(`grokbot-local:connect-request`))},children:grokText(`连接设置`,`Connection settings`)}):null,' },
+        text: 'onSelect:()=>{window.__grokLocalConnectionRequested=true;c(`general`);window.dispatchEvent(new Event(`grokbot-local:connect-request`))},children:grokText(`账户与连接`,`Account & connection`)}):null,' },
       // Signing out disconnects from the Host; nothing stays on a cloud computer.
       { replace: 'description:toe(e)===null?xi._({id:`5qRD8O`}):xi._({id:`W51kAS`})', text: 'description:``' },
       // Bot settings: title, instructions and library files are kept on the Host; the Host

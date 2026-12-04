@@ -41,6 +41,7 @@ export const modules = {
   webhooks: ['webhooks.js', 'createWebhookEditor'],
   sharing: ['sharing.js', 'createSharingEditor'],
   usage: ['usage.js', 'createUsagePage'],
+  tasks: ['tasks.js', 'createTasksPage', { lazy: true }],
   system: ['system.js', 'createSystemPage'],
   diagnostics: ['diagnostics.js', 'createDiagnosticsPage', { lazy: true }],
   backup: ['backup.js', 'createBackupPage', { lazy: true }],
@@ -59,6 +60,13 @@ export const pages = [
   { id: 'usage', group: '日常', label: '用量统计', icon: 'chart', layout: 'wide',
     description: '按时间、模型、服务商和 Bot 查看 Token、请求次数与花费，可导出 CSV。',
     tabs: [{ id: 'report', label: '用量统计', blocks: [{ view: 'usage' }] }] },
+
+  { id: 'tasks', group: '日常', label: '任务与互动', icon: 'tasks', layout: 'wide',
+    description: '查看各 Bot 的实时任务进度与后台子任务，并按 Bot 人设配置主动互动策略。',
+    tabs: [
+      { id: 'board', label: '任务进度', blocks: [{ view: 'tasks', only: ['#tasks-board-section'] }] },
+      { id: 'proactive', label: '主动互动', blocks: [{ view: 'tasks', only: ['#proactive-defaults-section', '#proactive-bots-section', '#proactive-history-section'] }] },
+    ] },
 
   { id: 'bots', group: 'Bot', label: 'Bot 与数据', icon: 'toggles',
     description: '开关 Bot 的内置能力，以及打包发布或导入分享的 Bot 与技能。',

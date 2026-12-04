@@ -118,19 +118,31 @@ webview > iframe.rokbot-webview-frame {
    Details and settings open as full screens, other dialogs and menus as sheets from the bottom. */
 
 html.rokbot-phone {
-  --rokbot-paper: rgb(20, 20, 20);
-  --rokbot-chrome: rgb(30, 30, 30);
-  --rokbot-glass: #2c2c2e;
+  --rokbot-paper: #141414;
+  --rokbot-chrome: #1A1A1E;
+  --rokbot-card: #1E1E22;
+  --rokbot-surface-2: #2C2C32;
+  --rokbot-glass: #2C2C2E;
   --rokbot-glass-stroke: rgba(252, 252, 252, 0.15);
-  --rokbot-glass-shadow: 0 4px 22px rgba(0, 0, 0, 0.07), 0 0 0 0.5px var(--rokbot-glass-stroke);
-  --rokbot-label: #fff;
-  --rokbot-label-2: rgba(235, 235, 245, 0.6);
-  --rokbot-label-3: rgba(235, 235, 245, 0.3);
+  --rokbot-border: #303038;
+  --rokbot-glass-shadow: 0 4px 22px rgba(0, 0, 0, 0.24), 0 0 0 0.5px var(--rokbot-glass-stroke);
+  --rokbot-label: #F5F5F7;
+  --rokbot-label-2: #A1A1AA;
+  --rokbot-label-3: #71717A;
+  --rokbot-accent: #F5F5F7;
+  --rokbot-accent-text: #141414;
+  --rokbot-blue: #60A5FA;
+  --rokbot-danger: #F87171;
+  --rokbot-success: #4ADE80;
+  --rokbot-warning: #FBBF24;
+  --rokbot-switch-on: #F5F5F7;
+  --rokbot-switch-thumb-on: #141414;
   --rokbot-fill: rgba(120, 120, 128, 0.32);
   --rokbot-fill-3: rgba(118, 118, 128, 0.24);
   --rokbot-bubble-user: #5c5c5c;
   --rokbot-bubble-bot: rgba(247, 234, 234, 0.055);
   --rokbot-scrim: rgba(0, 0, 0, 0.28);
+  --rokbot-sheet-scrim: rgba(0, 0, 0, 0.54);
   --rokbot-back-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M15 5l-7 7 7 7'/%3E%3C/svg%3E");
   --rokbot-close-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round'%3E%3Cpath d='M6 6l12 12M18 6L6 18'/%3E%3C/svg%3E");
   --rokbot-chevron-down-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E");
@@ -147,18 +159,31 @@ html.rokbot-phone {
   --sand-transcript-prose-one-line-height: 40px;
 }
 html.rokbot-phone[data-theme*="light"] {
-  --rokbot-paper: rgb(252, 252, 252);
-  --rokbot-chrome: rgb(247, 247, 247);
-  --rokbot-glass: #fff;
+  --rokbot-paper: #FCFCFC;
+  --rokbot-chrome: #F7F7F7;
+  --rokbot-card: #FFFFFF;
+  --rokbot-surface-2: #F2F2F7;
+  --rokbot-glass: #FFFFFF;
   --rokbot-glass-stroke: rgba(20, 20, 20, 0.086);
-  --rokbot-label: #000;
-  --rokbot-label-2: rgba(60, 60, 67, 0.6);
-  --rokbot-label-3: rgba(60, 60, 67, 0.3);
+  --rokbot-border: #E5E5EA;
+  --rokbot-glass-shadow: 0 4px 22px rgba(0, 0, 0, 0.07), 0 0 0 0.5px var(--rokbot-glass-stroke);
+  --rokbot-label: #141414;
+  --rokbot-label-2: #6E6E73;
+  --rokbot-label-3: #8E8E93;
+  --rokbot-accent: #141414;
+  --rokbot-accent-text: #FFFFFF;
+  --rokbot-blue: #1677FF;
+  --rokbot-danger: #DC2626;
+  --rokbot-success: #16A34A;
+  --rokbot-warning: #D97706;
+  --rokbot-switch-on: #141414;
+  --rokbot-switch-thumb-on: #FFFFFF;
   --rokbot-fill: rgba(120, 120, 128, 0.16);
   --rokbot-fill-3: rgba(118, 118, 128, 0.12);
   --rokbot-bubble-user: #0b0b0b;
   --rokbot-bubble-bot: rgba(16, 16, 0, 0.043);
   --rokbot-scrim: rgba(0, 0, 0, 0.19);
+  --rokbot-sheet-scrim: rgba(0, 0, 0, 0.4);
 }
 html.rokbot-phone,
 html.rokbot-phone body {
@@ -245,13 +270,16 @@ html.rokbot-phone .sand-info-pane__resize-handle {
    Connect apps button, and bottom full-width Search pill (matching official phone screenshots). The
    bottom controls stay above the official list rows (z-index 10), which reach the bottom of the screen. */
 html.rokbot-phone .sand-agents-sidebar__header {
-  height: 56px !important;
-  min-height: 56px !important;
-  padding: 0 12px !important;
+  height: calc(56px + env(safe-area-inset-top, 0px)) !important;
+  min-height: calc(56px + env(safe-area-inset-top, 0px)) !important;
+  padding: env(safe-area-inset-top, 0px) 12px 0 !important;
   border: 0 !important;
 }
 html.rokbot-phone .sand-agents-sidebar__new-actions {
   gap: 8px !important;
+}
+html.rokbot-phone .sand-agents-sidebar__new-actions button[data-rokbot-group-create="1"] {
+  display: none !important;
 }
 html.rokbot-phone .sand-agents-sidebar__new-actions .sand-kit-icon {
   transform: scale(1.15);
@@ -273,14 +301,14 @@ html.rokbot-phone .sand-agents-sidebar__footer > * {
 html.rokbot-phone .sand-agents-sidebar__footer button[aria-haspopup="menu"] {
   position: fixed !important;
   z-index: 4 !important;
-  top: 6px !important;
+  top: calc(6px + env(safe-area-inset-top, 0px)) !important;
   left: 12px !important;
 }
 html.rokbot-phone .sand-agents-sidebar__footer button:not([aria-haspopup="menu"]):not(#\#):not(#\#):not(#\#):not(#\#) {
   position: fixed !important;
   z-index: 11 !important;
   left: 12px !important;
-  bottom: 12px !important;
+  bottom: calc(12px + env(safe-area-inset-bottom, 0px)) !important;
   width: 44px !important;
   min-width: 44px !important;
   max-width: 44px !important;
@@ -314,7 +342,7 @@ html.rokbot-phone button.sand-agents-sidebar__search:not(#\#):not(#\#):not(#\#):
   z-index: 11 !important;
   left: 64px !important;
   right: 12px !important;
-  bottom: 12px !important;
+  bottom: calc(12px + env(safe-area-inset-bottom, 0px)) !important;
   width: auto !important;
   min-width: 0 !important;
   max-width: none !important;
@@ -344,12 +372,31 @@ html.rokbot-phone button.sand-agents-sidebar__search:not(#\#):not(#\#):not(#\#):
   font-weight: 400;
   color: var(--rokbot-label-2);
 }
+/* Subtle bottom paper gradient fade scrim so rows scroll cleanly underneath the floating bar. */
+html.rokbot-phone .sand-agents-sidebar::after {
+  content: "";
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: calc(76px + env(safe-area-inset-bottom, 0px));
+  background: linear-gradient(to bottom, color-mix(in srgb, var(--rokbot-paper) 0%, transparent) 0%, var(--rokbot-paper) 78%);
+  pointer-events: none;
+  z-index: 10;
+}
 /* The list order toggle (sort by last message) stays in the header beside New Bot, a round header
-   button like it; while on it keeps the official selected tint of the desktop header button. On
-   phones its wind chime is drawn as a copper bell, on the official 16 px grid and ~1.3 px stroke. */
+   button like it; while on it keeps the official selected tint token and renders Android copper (#C27400). */
 html.rokbot-phone button.rokbot-list-mode-toggle[aria-pressed="true"]:not(#\#):not(#\#):not(#\#):not(#\#) {
   background: linear-gradient(var(--sand-bg-accent-secondary), var(--sand-bg-accent-secondary)), var(--rokbot-glass) !important;
   color: var(--sand-text-accent-primary) !important;
+}
+html.rokbot-phone .sand-agents-sidebar__new-actions button.rokbot-list-mode-toggle[aria-pressed="true"]:not(#\#):not(#\#):not(#\#):not(#\#) {
+  background: linear-gradient(rgba(194, 116, 0, 0.08), rgba(194, 116, 0, 0.08)), var(--rokbot-glass) !important;
+  color: #C27400 !important;
+}
+html.rokbot-phone:not([data-theme*="light"]) .sand-agents-sidebar__new-actions button.rokbot-list-mode-toggle[aria-pressed="true"]:not(#\#):not(#\#):not(#\#):not(#\#) {
+  background: linear-gradient(rgba(224, 145, 32, 0.14), rgba(224, 145, 32, 0.14)), var(--rokbot-glass) !important;
+  color: #E09120 !important;
 }
 html.rokbot-phone button.rokbot-list-mode-toggle [data-rokbot-icon] > svg {
   display: none !important;
@@ -370,14 +417,68 @@ html.rokbot-phone button.rokbot-list-mode-toggle[aria-pressed="true"] [data-rokb
 html.rokbot-phone .sand-agents-sidebar__footer button[aria-haspopup="menu"] .sand-kit-base-avatar {
   width: 44px !important;
   height: 44px !important;
+  border-radius: 50% !important;
   font-size: 17px !important;
+  font-weight: 600 !important;
+}
+html.rokbot-phone .sand-agents-sidebar__footer button[aria-haspopup="menu"] .sand-kit-base-avatar:not(:has(img)) {
+  background: linear-gradient(135deg, #4F46E5, #2563EB) !important;
+  color: #FFFFFF !important;
 }
 html.rokbot-phone .sand-agents-sidebar__footer button[aria-haspopup="menu"] .sand-kit-base-avatar > * {
   width: 100% !important;
   height: 100% !important;
+  border-radius: 50% !important;
+}
+html.rokbot-phone .sand-agents-sidebar__footer button[aria-haspopup="menu"] .sand-kit-base-avatar img {
+  object-fit: cover !important;
 }
 html.rokbot-phone .sand-agents-list__rows {
-  padding: 4px 12px 76px !important;
+  padding: 4px 12px calc(84px + env(safe-area-inset-bottom, 0px)) !important;
+}
+/* Collapsible group headers (Needs attention, In progress, Unread, Read) with inline rotating chevron. */
+html.rokbot-phone .sand-agents-section__header:not(#\#):not(#\#):not(#\#):not(#\#) {
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: flex-start !important;
+  gap: 5px !important;
+  width: auto !important;
+  max-width: 100% !important;
+  padding: 12px 8px 4px !important;
+  font-size: 14px !important;
+  line-height: 20px !important;
+  font-weight: 500 !important;
+  color: var(--rokbot-label-2) !important;
+}
+html.rokbot-phone .sand-agents-section__header > span:last-child:not(#\#):not(#\#):not(#\#):not(#\#) {
+  position: static !important;
+  opacity: 1 !important;
+  visibility: visible !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  gap: 4px !important;
+  color: var(--rokbot-label-2) !important;
+}
+html.rokbot-phone .sand-agents-section__header span:has(> :is(svg, i, .cursor-icon)):not(#\#):not(#\#):not(#\#):not(#\#) {
+  position: static !important;
+  opacity: 1 !important;
+  visibility: visible !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  width: 16px !important;
+  height: 16px !important;
+  transform: rotate(90deg) !important;
+  transition: transform 180ms ease !important;
+}
+html.rokbot-phone .sand-agents-section__header:is([data-collapsed="true"], [aria-expanded="false"]) span:has(> :is(svg, i, .cursor-icon)):not(#\#):not(#\#):not(#\#):not(#\#) {
+  transform: rotate(0deg) !important;
+}
+html.rokbot-phone .sand-agents-section__header :is(svg, i.cursor-icon, .cursor-icon):not(#\#):not(#\#):not(#\#):not(#\#) {
+  display: inline-flex !important;
+  opacity: 0.78 !important;
+  visibility: visible !important;
+  transform: none !important;
 }
 html.rokbot-phone button.sand-agents-more-unreads:not(#\#):not(#\#):not(#\#):not(#\#) {
   position: absolute !important;
@@ -400,7 +501,7 @@ html.rokbot-phone button.sand-agents-more-unreads:not(#\#):not(#\#):not(#\#):not
 }
 html.rokbot-phone button.sand-agents-more-unreads:not([data-direction="above"]):not(#\#):not(#\#):not(#\#):not(#\#) {
   top: auto !important;
-  bottom: 68px !important;
+  bottom: calc(68px + env(safe-area-inset-bottom, 0px)) !important;
 }
 html.rokbot-phone button.sand-agents-more-unreads[data-direction="above"]:not(#\#):not(#\#):not(#\#):not(#\#) {
   top: 10px !important;
@@ -436,16 +537,22 @@ html.rokbot-phone button.sand-agents-more-unreads[data-direction="above"] > :fir
   transform: rotate(180deg);
 }
 html.rokbot-phone .sand-agent-item {
+  position: relative !important;
   min-height: 0 !important;
-  padding: 14px 8px !important;
+  padding: 12px 8px !important;
   gap: 14px !important;
   border-radius: 10px !important;
+  align-items: center !important;
 }
-html.rokbot-phone .sand-agent-item[data-active="true"]:not([aria-pressed="true"], [aria-selected="true"]) {
+html.rokbot-phone .sand-agent-item:is([data-active="true"], [aria-current="page"], [aria-selected="true"]):not(:active) {
   background: transparent !important;
 }
 html.rokbot-phone .sand-agent-item:active {
   background: var(--rokbot-fill) !important;
+}
+html.rokbot-phone .sand-agent-item__avatar {
+  position: relative !important;
+  overflow: visible !important;
 }
 html.rokbot-phone .sand-agent-item__avatar,
 html.rokbot-phone .sand-agent-item__avatar-disc,
@@ -454,8 +561,42 @@ html.rokbot-phone .sand-agent-item__avatar .sand-grok-bot-mark > span {
   width: 48px !important;
   height: 48px !important;
 }
+/* Green in-progress dot with paper ring at bottom-right of avatar. */
+html.rokbot-phone .sand-agent-item[data-rokbot-running="true"] .sand-agent-item__corner-dot,
+html.rokbot-phone .sand-agent-item .sand-agent-item__avatar .rokbot-agent-active-dot,
+html.rokbot-phone .sand-agent-item__corner-dot:has([data-status="working"]) {
+  display: block !important;
+  opacity: 1 !important;
+  visibility: visible !important;
+  position: absolute !important;
+  right: -1px !important;
+  bottom: -1px !important;
+  top: auto !important;
+  left: auto !important;
+  width: 12px !important;
+  height: 12px !important;
+  border-radius: 50% !important;
+  background: #22C55E !important;
+  border: 2px solid var(--rokbot-paper) !important;
+  box-sizing: border-box !important;
+  z-index: 2 !important;
+}
+html.rokbot-phone .sand-agent-item[data-rokbot-running="true"] .sand-agent-item__corner-dot > *,
+html.rokbot-phone .sand-agent-item__corner-dot:has([data-status="working"]) > * {
+  display: none !important;
+}
 html.rokbot-phone .sand-agent-item__body {
-  gap: 4px !important;
+  gap: 3px !important;
+  padding-right: 0 !important;
+  min-width: 0 !important;
+  flex: 1 1 auto !important;
+}
+html.rokbot-phone .sand-agent-item__title {
+  display: flex !important;
+  align-items: center !important;
+  gap: 6px !important;
+  width: 100% !important;
+  min-width: 0 !important;
 }
 html.rokbot-phone .sand-agent-item__name {
   font-size: 17px !important;
@@ -463,19 +604,67 @@ html.rokbot-phone .sand-agent-item__name {
   font-weight: 500 !important;
   color: var(--rokbot-label) !important;
 }
-html.rokbot-phone .sand-agent-item__preview {
+html.rokbot-phone .sand-agent-item__preview-row {
+  display: flex !important;
+  align-items: center !important;
+  width: 100% !important;
+  min-width: 0 !important;
+  padding-right: 20px !important;
+  box-sizing: border-box !important;
+}
+html.rokbot-phone .sand-agent-item__preview,
+html.rokbot-phone .sand-agent-item__activity {
   font-size: 15px !important;
-  line-height: 19px !important;
+  line-height: 20px !important;
   color: var(--rokbot-label-2) !important;
+  overflow: hidden !important;
+  text-overflow: ellipsis !important;
+  white-space: nowrap !important;
+  min-width: 0 !important;
 }
 /* When the Bot was last active (added by renderer-patches.mjs). */
 html.rokbot-phone .sand-agent-item__time {
-  flex: none;
+  flex: none !important;
   margin-left: auto !important;
-  padding-left: 8px;
-  font-size: 15px !important;
-  line-height: 19px !important;
+  padding-left: 8px !important;
+  font-size: 14px !important;
+  line-height: 18px !important;
   color: var(--rokbot-label-2) !important;
+}
+/* Trailing unread / attention dot: below timestamp on 2-line rows, inline beside timestamp on 1-line rows (never overlapping text). */
+html.rokbot-phone .sand-agent-item:has(.sand-agent-item__preview-row) .sand-agent-item__trailing:not(#\#):not(#\#):not(#\#):not(#\#) {
+  position: absolute !important;
+  top: auto !important;
+  bottom: 13px !important;
+  right: 10px !important;
+  transform: none !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+}
+html.rokbot-phone .sand-agent-item:not(:has(.sand-agent-item__preview-row)) .sand-agent-item__trailing:not(#\#):not(#\#):not(#\#):not(#\#) {
+  position: static !important;
+  transform: none !important;
+  flex: none !important;
+  margin-left: 2px !important;
+  align-self: center !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+}
+html.rokbot-phone .sand-agent-item__trailing [data-status="info"]:not(#\#):not(#\#):not(#\#):not(#\#) {
+  width: 8px !important;
+  height: 8px !important;
+  border-radius: 50% !important;
+  background: #1677FF !important;
+  color: #1677FF !important;
+}
+html.rokbot-phone .sand-agent-item__trailing [data-status="needs-attention"]:not(#\#):not(#\#):not(#\#):not(#\#) {
+  width: 8px !important;
+  height: 8px !important;
+  border-radius: 50% !important;
+  background: var(--rokbot-warning) !important;
+  color: var(--rokbot-warning) !important;
 }
 /* Pinned Bots: large avatars with the name below, three to a row. */
 html.rokbot-phone .sand-pinned-grid__tiles {
@@ -507,10 +696,12 @@ html.rokbot-phone .sand-pinned-grid .sand-agent-item__caption {
 /* Conversation: a round back button (added by layout.js) and the Bot's name in a pill float
    over the messages; the composer is a round add button next to a pill-shaped field. */
 html.rokbot-phone .sand-toolbar {
-  height: 64px !important;
+  height: calc(64px + env(safe-area-inset-top, 0px)) !important;
+  padding-top: env(safe-area-inset-top, 0px) !important;
   border: 0 !important;
   background: linear-gradient(var(--rokbot-paper) 70%, color-mix(in srgb, var(--rokbot-paper) 0%, transparent)) !important;
   pointer-events: none;
+  box-sizing: border-box !important;
 }
 html.rokbot-phone .sand-toolbar :is(button, [role="button"], a) {
   pointer-events: auto;
@@ -537,6 +728,9 @@ html.rokbot-phone .sand-chat-header__identity-row {
 html.rokbot-phone .sand-chat-header__controls {
   grid-column: 2 !important;
   gap: 8px !important;
+}
+html.rokbot-phone .sand-chat-header__controls:has(.rokbot-chat-more-btn) > button:not(.rokbot-chat-more-btn) {
+  display: none !important;
 }
 html.rokbot-phone .sand-chat-header__identity {
   height: 44px !important;
@@ -574,16 +768,57 @@ html.rokbot-phone .sand-chat-header__title {
 html.rokbot-phone .rokbot-nav-back {
   position: absolute;
   z-index: 4;
-  top: 6px;
+  top: calc(6px + env(safe-area-inset-top, 0px));
   left: 12px;
   display: flex;
   align-items: center;
   justify-content: center;
 }
+/* Floating model warning toast / status banner: sit cleanly below header in chat, above footer in list, and stay interactive. */
+html.rokbot-phone :is([data-needs-model-banner], body > div[style*="position: fixed"]:has([role="status"])):not(#\#):not(#\#):not(#\#):not(#\#) {
+  position: fixed !important;
+  top: calc(64px + env(safe-area-inset-top, 0px)) !important;
+  left: 12px !important;
+  right: 12px !important;
+  transform: none !important;
+  width: auto !important;
+  max-width: calc(100vw - 24px) !important;
+  z-index: 45 !important;
+  box-sizing: border-box !important;
+}
+html.rokbot-phone.rokbot-view-list :is([data-needs-model-banner], body > div[style*="position: fixed"]:has([role="status"])):not(#\#):not(#\#):not(#\#):not(#\#) {
+  top: auto !important;
+  bottom: calc(68px + env(safe-area-inset-bottom, 0px)) !important;
+}
+html.rokbot-phone [data-needs-model-banner] > div,
+html.rokbot-phone [data-needs-model-banner] [role="status"],
+html.rokbot-phone body > div[style*="position: fixed"]:has([role="status"]) [role="status"] {
+  width: 100% !important;
+  max-width: 100% !important;
+  min-width: 0 !important;
+  box-sizing: border-box !important;
+  flex-wrap: wrap !important;
+  white-space: normal !important;
+  border-radius: 16px !important;
+  pointer-events: auto !important;
+}
+html.rokbot-phone [data-needs-model-banner] [role="status"] :is(button, a, [role="button"]),
+html.rokbot-phone body > div[style*="position: fixed"]:has([role="status"]) [role="status"] :is(button, a, [role="button"]) {
+  pointer-events: auto !important;
+}
+html.rokbot-phone [data-needs-model-banner] [role="status"] *,
+html.rokbot-phone body > div[style*="position: fixed"]:has([role="status"]) [role="status"] * {
+  min-width: 0 !important;
+  max-width: 100% !important;
+  overflow-wrap: anywhere !important;
+  white-space: normal !important;
+}
 html.rokbot-phone .sand-virtual-transcript {
   overflow-x: clip !important;
   overscroll-behavior-x: contain;
+  width: 100% !important;
   max-width: 100% !important;
+  box-sizing: border-box !important;
 }
 html.rokbot-phone .sand-virtual-transcript:not(#\#):not(#\#):not(#\#):not(#\#) {
   padding-inline: 12px !important;
@@ -592,10 +827,19 @@ html.rokbot-phone .sand-virtual-transcript__inner,
 html.rokbot-phone .sand-transcript-row,
 html.rokbot-phone .sand-row-content,
 html.rokbot-phone .sand-message-block,
+html.rokbot-phone .sand-message-action-anchor,
 html.rokbot-phone .sand-message {
   min-width: 0 !important;
   max-width: 100% !important;
   box-sizing: border-box !important;
+}
+html.rokbot-phone .sand-virtual-transcript__inner > *,
+html.rokbot-phone .sand-transcript-row *,
+html.rokbot-phone .sand-message-prose * {
+  min-width: 0;
+}
+html.rokbot-phone .sand-transcript-row :is(.sand-row-content, .sand-message-block, .sand-message, .sand-message-prose) {
+  overflow-x: hidden !important;
 }
 html.rokbot-phone .sand-virtual-transcript {
   touch-action: pan-y;
@@ -616,7 +860,8 @@ html.rokbot-phone .sand-message-action-anchor.rokbot-swipe-dragging {
   transition: none !important;
   translate: var(--rokbot-swipe-drag, 0px) 0 !important;
 }
-html.rokbot-phone.rokbot-swipe-probing .sand-message-hover-actions {
+/* Desktop hover toolbars must stay invisible on phones so tapping cards/images never leaves them floating. */
+html.rokbot-phone .sand-message-hover-actions {
   opacity: 0 !important;
   pointer-events: none !important;
 }
@@ -663,25 +908,97 @@ html.rokbot-phone .sand-message-prose {
 }
 html.rokbot-phone .sand-message-prose :is(p, li, ul, ol, blockquote, h1, h2, h3, h4, h5, h6, div):not(#\#):not(#\#):not(#\#):not(#\#) {
   max-width: 100% !important;
+  min-width: 0 !important;
+  box-sizing: border-box !important;
 }
 html.rokbot-phone .sand-message-prose :is(p, li, code, a) {
   overflow-wrap: anywhere;
   word-break: break-word;
 }
-html.rokbot-phone .sand-message-prose :is(pre, .ui-default-code) {
+html.rokbot-phone .sand-message-prose :is(pre, .ui-default-code, .sand-code-block, .ui-code-block) {
   max-width: 100% !important;
-  overflow-x: auto !important;
-}
-html.rokbot-phone .sand-message-prose > div:has(> table),
-html.rokbot-phone .sand-message-prose .katex-display {
-  max-width: 100% !important;
+  min-width: 0 !important;
+  box-sizing: border-box !important;
   overflow-x: auto !important;
   -webkit-overflow-scrolling: touch;
+}
+html.rokbot-phone .sand-message-prose pre {
+  padding-right: 44px !important;
+}
+html.rokbot-phone .sand-message-prose .ui-default-code__line-content {
+  padding-right: 40px !important;
+}
+html.rokbot-phone .sand-message-prose div:has(> table),
+html.rokbot-phone .sand-message-prose .katex-display {
+  max-width: 100% !important;
+  min-width: 0 !important;
+  overflow-x: auto !important;
+  -webkit-overflow-scrolling: touch;
+}
+html.rokbot-phone .sand-message-prose table {
+  width: max-content !important;
+  min-width: 100% !important;
+  max-width: none !important;
 }
 html.rokbot-phone .sand-transcript-time-separator {
   font-size: 13px !important;
   line-height: 16px !important;
   color: var(--rokbot-label-2) !important;
+}
+/* NEW / 新消息 unread divider line. */
+html.rokbot-phone .sand-unread-divider {
+  gap: 10px !important;
+  margin: 12px 0 !important;
+}
+html.rokbot-phone .sand-unread-divider > span[aria-hidden="true"] {
+  height: 1px !important;
+  background: #93C5FD !important;
+}
+html.rokbot-phone:not([data-theme*="light"]) .sand-unread-divider > span[aria-hidden="true"] {
+  background: rgba(96, 165, 250, 0.55) !important;
+}
+html.rokbot-phone .sand-unread-divider__label {
+  color: #1677FF !important;
+  font-size: 12px !important;
+  line-height: 16px !important;
+  font-weight: 600 !important;
+}
+html.rokbot-phone:not([data-theme*="light"]) .sand-unread-divider__label {
+  color: #60A5FA !important;
+}
+/* Question & Approval cards in transcript. */
+html.rokbot-phone .sand-transcript-row [role="group"]:not([data-image]):not([data-role]) {
+  border-radius: 18px !important;
+  background: var(--rokbot-card) !important;
+  border: 1px solid var(--rokbot-border) !important;
+  max-width: 100% !important;
+  box-sizing: border-box !important;
+}
+html.rokbot-phone .sand-transcript-row [role="group"]:not([data-image]):not([data-role]) button[data-variant="primary"] {
+  border-radius: 999px !important;
+  min-height: 38px !important;
+  padding: 0 16px !important;
+  border: 0 !important;
+  background: var(--rokbot-accent) !important;
+  color: var(--rokbot-accent-text) !important;
+  font-weight: 500 !important;
+}
+html.rokbot-phone .sand-transcript-row [role="group"]:not([data-image]):not([data-role]) button:is([data-variant="secondary"], [data-variant="tertiary"]) {
+  border-radius: 999px !important;
+  min-height: 38px !important;
+  padding: 0 16px !important;
+  border: 0 !important;
+  background: var(--rokbot-surface-2) !important;
+  color: var(--rokbot-label) !important;
+  font-weight: 500 !important;
+}
+html.rokbot-phone .sand-transcript-row [role="group"]:not([data-image]):not([data-role]) :is(pre, code) {
+  max-width: 100% !important;
+  overflow-x: auto !important;
+  border-radius: 10px !important;
+}
+html.rokbot-phone .sand-chat > :last-child:has(.sand-prompt-shell) {
+  padding-bottom: calc(10px + env(safe-area-inset-bottom, 0px)) !important;
 }
 html.rokbot-phone .sand-prompt-shell {
   min-height: 44px;
@@ -853,12 +1170,30 @@ html.rokbot-phone :is(.ui-dialog, [data-component="base-dialog-popup"]):is(.sand
   border-radius: 0 !important;
   background: var(--rokbot-paper) !important;
 }
+html.rokbot-phone :is(.ui-dialog, [data-component="base-dialog-popup"]).sand-command-palette {
+  display: flex !important;
+  flex-direction: column !important;
+  padding-top: env(safe-area-inset-top, 0px) !important;
+  padding-bottom: env(safe-area-inset-bottom, 0px) !important;
+  box-sizing: border-box !important;
+}
 html.rokbot-phone :is(.ui-dialog, [data-component="base-dialog-popup"]):is(:has(.sand-settings-layout), :has(.sand-plugins-layout)) > *,
-html.rokbot-phone .ui-dialog.sand-command-palette > .ui-scroll-area {
-  flex: 1 1 auto;
-  min-height: 0;
+html.rokbot-phone .ui-dialog.sand-command-palette > .ui-scroll-area,
+html.rokbot-phone [data-component="base-dialog-popup"].sand-command-palette > div,
+html.rokbot-phone [data-component="base-dialog-popup"].sand-command-palette > div > div,
+html.rokbot-phone [data-component="base-dialog-popup"].sand-command-palette .ui-scroll-area,
+html.rokbot-phone [data-component="base-dialog-popup"].sand-command-palette [role="listbox"] {
+  display: flex !important;
+  flex-direction: column !important;
+  flex: 1 1 auto !important;
+  min-height: 0 !important;
   max-height: none !important;
   height: auto !important;
+}
+html.rokbot-phone .ui-dialog.sand-command-palette > .ui-scroll-area,
+html.rokbot-phone [data-component="base-dialog-popup"].sand-command-palette [role="listbox"] {
+  overflow-y: auto !important;
+  -webkit-overflow-scrolling: touch;
 }
 /* The search field is a round floating field, like the official app's search bars. */
 html.rokbot-phone .ui-dialog.sand-command-palette > :first-child {
@@ -866,8 +1201,9 @@ html.rokbot-phone .ui-dialog.sand-command-palette > :first-child {
   box-sizing: border-box;
   height: 44px;
   margin: 6px 16px 8px;
-  padding: 0 16px !important;
-  gap: 4px;
+  padding: 0 12px 0 16px !important;
+  gap: 6px;
+  flex-direction: row !important;
   align-items: center !important;
   border: 0 !important;
   border-radius: 22px;
@@ -876,15 +1212,20 @@ html.rokbot-phone .ui-dialog.sand-command-palette > :first-child {
 }
 html.rokbot-phone .ui-dialog.sand-command-palette > :first-child input {
   font-size: 17px !important;
+  min-width: 0 !important;
+  flex: 1 1 auto !important;
 }
-/* 1.1.0 nests the field row two levels inside the popup. */
+/* 1.1.0/1.2.3 nests the field row two levels inside the popup. */
 html.rokbot-phone [data-component="base-dialog-popup"].sand-command-palette > div > div > div:first-child:has(> input) {
+  flex: none !important;
+  display: flex !important;
+  flex-direction: row !important;
   box-sizing: border-box;
   width: auto !important;
-  height: 44px;
+  height: 44px !important;
   margin: 6px 16px 8px !important;
-  padding: 0 16px !important;
-  gap: 4px;
+  padding: 0 10px 0 16px !important;
+  gap: 6px !important;
   align-items: center !important;
   border: 0 !important;
   border-radius: 22px;
@@ -893,22 +1234,63 @@ html.rokbot-phone [data-component="base-dialog-popup"].sand-command-palette > di
 }
 html.rokbot-phone [data-component="base-dialog-popup"].sand-command-palette > div > div > div:first-child > input {
   font-size: 17px !important;
+  min-width: 0 !important;
+  flex: 1 1 auto !important;
+}
+html.rokbot-phone .rokbot-search-cancel {
+  flex: none;
+  height: 32px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 16px;
+  background: var(--rokbot-fill-3);
+  color: var(--rokbot-label);
+  font-size: 14px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+html.rokbot-phone .rokbot-search-cancel:active {
+  opacity: 0.7;
 }
 html.rokbot-phone .sand-settings-layout {
+  position: relative !important;
   width: 100% !important;
   height: 100% !important;
   max-height: none !important;
+  background: var(--rokbot-chrome) !important;
 }
 html.rokbot-phone .sand-settings-nav {
   min-height: 56px;
   align-items: center !important;
-  padding: 6px 12px 6px 72px !important;
+  padding: calc(6px + env(safe-area-inset-top, 0px)) 12px 6px 72px !important;
   border: 0 !important;
 }
 html.rokbot-phone .sand-settings-nav__item {
   min-height: 40px !important;
   padding: 0 14px !important;
   font-size: 15px !important;
+}
+/* Two-level mobile Settings navigation (Level 0 Hub vs Level 1 Subpage). */
+html.rokbot-phone .sand-settings-layout[data-rokbot-settings-view="hub"] > .sand-settings-nav,
+html.rokbot-phone .sand-settings-layout[data-rokbot-settings-view="hub"] > .sand-settings-panel,
+html.rokbot-phone .sand-settings-layout[data-rokbot-settings-view="subpage"] > .sand-settings-nav,
+html.rokbot-phone .sand-settings-layout[data-rokbot-settings-view="subpage"] > .rokbot-settings-hub {
+  display: none !important;
+}
+html.rokbot-phone .sand-settings-layout[data-rokbot-settings-view="subpage"] > .sand-settings-panel {
+  display: flex !important;
+  flex-direction: column !important;
+  flex: 1 1 auto !important;
+  width: 100% !important;
+  min-height: 0 !important;
+  background: var(--rokbot-chrome) !important;
+}
+html.rokbot-phone .sand-settings-layout[data-rokbot-settings-view="subpage"] .sand-settings-panel__close,
+html.rokbot-phone .sand-settings-layout[data-rokbot-settings-view="subpage"] .sand-settings-panel > .sand-kit-icon-button:first-child {
+  display: none !important;
 }
 /* The selected tab already names the section. 1.1.0 wraps the title in a div. */
 html.rokbot-phone .sand-settings-pane-header > h2,
@@ -923,13 +1305,13 @@ html.rokbot-phone .sand-settings-pane-header {
   padding: 8px 4px 0 !important;
   min-height: 0 !important;
 }
-/* The close button becomes a back arrow at the start of the tab row. */
+/* The close button becomes a back arrow at the start of the tab row when hub isn't active. */
 html.rokbot-phone .sand-settings-panel {
   position: static !important;
 }
 html.rokbot-phone :is(.sand-settings-panel__close, .sand-settings-panel > .sand-kit-icon-button:first-child) {
   position: absolute !important;
-  top: 6px !important;
+  top: calc(6px + env(safe-area-inset-top, 0px)) !important;
   left: 16px !important;
   right: auto !important;
   width: 44px !important;
@@ -949,9 +1331,91 @@ html.rokbot-phone :is(.sand-settings-panel__close, .sand-settings-panel > .sand-
 html.rokbot-phone .sand-settings-panel__body {
   padding-left: 16px !important;
   padding-right: 16px !important;
+  min-width: 0 !important;
+  max-width: 100% !important;
+  box-sizing: border-box !important;
 }
 html.rokbot-phone .sand-settings-panel__body .sand-settings-pane {
-  padding: 8px 0 28px !important;
+  padding: 8px 0 calc(28px + env(safe-area-inset-bottom, 0px)) !important;
+  min-width: 0 !important;
+  max-width: 100% !important;
+  box-sizing: border-box !important;
+}
+/* Fix double-border on Bot Icon Style picker inside settings card, Usage table clipping, and Models wrapping. */
+html.rokbot-phone .sand-settings-pane .rok-avatar-settings {
+  border: 0 !important;
+  background: transparent !important;
+  padding: 0 !important;
+  border-radius: 0 !important;
+}
+html.rokbot-phone :is(.rok-usage-host, .rok-usage-view, .rud, .rok-usage-block, .rok-model-view) {
+  min-width: 0 !important;
+  max-width: 100% !important;
+  box-sizing: border-box !important;
+}
+html.rokbot-phone .rok-usage-table-wrap {
+  max-width: 100% !important;
+  overflow-x: auto !important;
+  -webkit-overflow-scrolling: touch;
+  margin: 0 !important;
+  padding: 0 0 6px !important;
+}
+html.rokbot-phone .rok-usage-table {
+  font-size: 11px !important;
+  line-height: 15px !important;
+}
+html.rokbot-phone .rok-usage-table thead th {
+  font-size: 10.5px !important;
+  line-height: 13px !important;
+  white-space: normal !important;
+  vertical-align: bottom !important;
+}
+html.rokbot-phone .rok-usage-table th,
+html.rokbot-phone .rok-usage-table td {
+  padding: 6px 3px !important;
+}
+html.rokbot-phone .rok-usage-table .rok-usage-table-model {
+  max-width: 80px !important;
+  padding-left: 0 !important;
+}
+html.rokbot-phone .rok-usage-table-name {
+  max-width: 80px !important;
+  gap: 4px !important;
+  font-size: 11px !important;
+}
+html.rokbot-phone .rok-model-section,
+html.rokbot-phone .rok-model-summary-bar,
+html.rokbot-phone .rok-model-item {
+  border-radius: 16px !important;
+  background: var(--rokbot-card) !important;
+  border-color: var(--rokbot-border) !important;
+  min-width: 0 !important;
+  max-width: 100% !important;
+  box-sizing: border-box !important;
+}
+html.rokbot-phone .rok-model-inline,
+html.rokbot-phone .rok-model-grid2,
+html.rokbot-phone .rok-model-inline > *,
+html.rokbot-phone .rok-model-subcard > * {
+  min-width: 0 !important;
+  max-width: 100% !important;
+}
+/* Align settings and info-pane switches to Android monochrome style. */
+html.rokbot-phone :is(.sand-settings-layout, .sand-info-pane) [role="switch"][aria-checked="true"]:not(#\#):not(#\#):not(#\#):not(#\#) {
+  background: var(--rokbot-switch-on) !important;
+  border-color: var(--rokbot-switch-on) !important;
+}
+html.rokbot-phone :is(.sand-settings-layout, .sand-info-pane) [role="switch"][aria-checked="true"] > span:not(#\#):not(#\#):not(#\#):not(#\#) {
+  background: var(--rokbot-switch-thumb-on) !important;
+}
+html.rokbot-phone :is(.sand-settings-layout, .sand-info-pane) [role="switch"][aria-checked="false"]:not(#\#):not(#\#):not(#\#):not(#\#) {
+  background: var(--rokbot-fill) !important;
+}
+html.rokbot-phone .rokbot-sug-settings__switch[aria-checked="true"] {
+  background: var(--rokbot-switch-on) !important;
+}
+html.rokbot-phone .rokbot-sug-settings__switch[aria-checked="true"] .rokbot-sug-settings__switch-thumb {
+  background: var(--rokbot-switch-thumb-on) !important;
 }
 /* Connected apps: a round back button at the top left, full-height scrollable catalog below. */
 html.rokbot-phone .sand-plugins-layout {
@@ -962,6 +1426,9 @@ html.rokbot-phone .sand-plugins-layout {
   display: flex !important;
   flex-direction: column !important;
   background: var(--rokbot-paper) !important;
+  padding-top: env(safe-area-inset-top, 0px) !important;
+  padding-bottom: env(safe-area-inset-bottom, 0px) !important;
+  box-sizing: border-box !important;
 }
 html.rokbot-phone .sand-plugins-layout > div {
   height: 100% !important;
@@ -1008,7 +1475,7 @@ html.rokbot-phone .sand-plugins-layout > div > div > div {
   background: transparent !important;
 }
 html.rokbot-phone .sand-plugins-layout > .sand-kit-icon-button {
-  top: 6px !important;
+  top: calc(6px + env(safe-area-inset-top, 0px)) !important;
   left: 12px !important;
   right: auto !important;
   z-index: 6 !important;
@@ -1040,10 +1507,10 @@ html.rokbot-phone .sand-computer-stage > :not(.sand-computer-stage__frame) {
   background: transparent !important;
 }
 html.rokbot-phone .sand-computer-top-bar {
-  height: 56px !important;
-  min-height: 56px !important;
+  height: calc(56px + env(safe-area-inset-top, 0px)) !important;
+  min-height: calc(56px + env(safe-area-inset-top, 0px)) !important;
+  padding: env(safe-area-inset-top, 0px) 16px 0 !important;
   justify-content: flex-start !important;
-  padding: 0 16px !important;
   background: transparent !important;
 }
 html.rokbot-phone .sand-computer-top-bar__actions {
@@ -1069,9 +1536,14 @@ html.rokbot-phone .sand-computer-top-bar__actions .sand-kit-icon-button:last-chi
   mask: var(--rokbot-close-icon) center / 22px no-repeat;
 }
 
-/* Image viewer: black, the picture as wide as the screen, close on the left and save on the right. */
+/* Image viewer: black, zoom/pan/swipe-dismiss support, top bar counter pill, × left, Save/More right. */
 html.rokbot-phone .sand-media-viewer {
   background: #000 !important;
+  transform: translateY(var(--rokbot-viewer-drag-y, 0px));
+  transition: transform 200ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+html.rokbot-phone .sand-media-viewer.rokbot-viewer-dragging {
+  transition: none !important;
 }
 html.rokbot-phone .sand-media-viewer__media-cell {
   align-self: stretch !important;
@@ -1083,19 +1555,34 @@ html.rokbot-phone .sand-media-viewer__media-cell {
   display: flex !important;
   align-items: center;
   justify-content: center;
+  overflow: hidden !important;
 }
 html.rokbot-phone .sand-media-viewer__image {
   max-width: 100% !important;
   max-height: 100% !important;
   margin: 0 !important;
+  transform: translate3d(var(--rokbot-viewer-tx, 0px), var(--rokbot-viewer-ty, 0px), 0) scale(var(--rokbot-viewer-scale, 1));
+  transform-origin: center center;
+  transition: transform 180ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  touch-action: none;
+  will-change: transform;
+}
+html.rokbot-phone .sand-media-viewer__image.rokbot-viewer-gesturing {
+  transition: none !important;
 }
 html.rokbot-phone .sand-media-viewer__top-bar {
   left: 16px !important;
   right: 16px !important;
-  top: 6px !important;
+  top: calc(10px + env(safe-area-inset-top, 0px)) !important;
   transform: none !important;
   display: flex !important;
+  align-items: center !important;
   justify-content: space-between !important;
+  transition: opacity 150ms ease;
+}
+html.rokbot-phone .sand-media-viewer[data-chrome-hidden="true"] .sand-media-viewer__top-bar {
+  opacity: 0 !important;
+  pointer-events: none !important;
 }
 html.rokbot-phone .sand-media-viewer__top-bar > .sand-kit-icon-button {
   width: 44px !important;
@@ -1103,10 +1590,34 @@ html.rokbot-phone .sand-media-viewer__top-bar > .sand-kit-icon-button {
   border: 0 !important;
   border-radius: 22px !important;
   color: #fff !important;
-  background: rgba(255, 255, 255, 0.14) !important;
+  background: rgba(58, 58, 60, 0.72) !important;
+  backdrop-filter: blur(8px);
 }
-html.rokbot-phone .sand-media-viewer__top-bar > .sand-kit-icon-button:last-child {
-  order: -1;
+html.rokbot-phone .sand-media-viewer__top-bar > .sand-media-viewer__close {
+  order: -1 !important;
+}
+html.rokbot-phone .sand-media-viewer__top-bar > .rokbot-viewer-counter {
+  order: 0 !important;
+  margin: 0 auto !important;
+}
+html.rokbot-phone .sand-media-viewer__top-bar > .sand-kit-icon-button:not(.sand-media-viewer__close) {
+  order: 1 !important;
+  margin-left: 0 !important;
+}
+html.rokbot-phone .rokbot-viewer-counter {
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 16px;
+  background: rgba(58, 58, 60, 0.6);
+  color: #fff;
+  font-size: 13px;
+  line-height: 18px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin: 0 auto;
+  backdrop-filter: blur(8px);
 }
 
 /* Other dialogs are sheets from the bottom, as in the official app: a round close button on the
@@ -1120,14 +1631,28 @@ html.rokbot-phone :is(.ui-dialog, [data-component="base-dialog-popup"]):not(.san
   width: 100% !important;
   max-width: none !important;
   max-height: calc(100% - 40px) !important;
-  transform: none !important;
+  transform: translateY(var(--rokbot-sheet-drag, 0px)) !important;
+  padding-top: 10px !important;
+  padding-bottom: env(safe-area-inset-bottom, 0px) !important;
   border: 0 !important;
   border-radius: 28px 28px 0 0 !important;
   background: var(--rokbot-chrome) !important;
   animation: rokbot-sheet-in 220ms cubic-bezier(0.2, 0.8, 0.2, 1);
 }
+html.rokbot-phone :is(.ui-dialog, [data-component="base-dialog-popup"]):not(.sand-command-palette, :has(.sand-settings-layout), :has(.sand-plugins-layout))::before {
+  content: "";
+  position: absolute;
+  top: 8px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 38px;
+  height: 4.5px;
+  border-radius: 999px;
+  background: var(--rokbot-label-3);
+  pointer-events: none;
+}
 html.rokbot-phone :is(.ui-dialog, [data-component="base-dialog-popup"]):not(.sand-command-palette, :has(.sand-settings-layout), :has(.sand-plugins-layout)) > :is(.ui-dialog-close, [data-component="base-dialog-close"], .sand-kit-icon-button:first-child) {
-  top: 14px !important;
+  top: 18px !important;
   left: 16px !important;
   right: auto !important;
   width: 44px !important;
@@ -1146,7 +1671,7 @@ html.rokbot-phone :is(.ui-dialog, [data-component="base-dialog-popup"]):not(.san
   flex-direction: row !important;
   justify-content: flex-start !important;
   align-items: center !important;
-  padding: 0 16px 0 72px !important;
+  padding: 6px 16px 0 72px !important;
   border: 0 !important;
 }
 html.rokbot-phone :is(.ui-dialog, [data-component="base-dialog-popup"]):not(.sand-command-palette, :has(.sand-settings-layout), :has(.sand-plugins-layout)) > div:has(> h2) > h2 {
@@ -1167,8 +1692,8 @@ html.rokbot-phone :is(.ui-dialog, [data-component="base-dialog-popup"]):not(.san
 }
 html.rokbot-phone :is(.ui-dialog, [data-component="base-dialog-popup"]) > div:last-child:has(> button) > button[data-variant="primary"] {
   border: 0 !important;
-  background: var(--rokbot-label) !important;
-  color: var(--rokbot-paper) !important;
+  background: var(--rokbot-accent) !important;
+  color: var(--rokbot-accent-text) !important;
 }
 html.rokbot-phone :is(.ui-dialog, [data-component="base-dialog-popup"]) > div:last-child:has(> button) > button[data-variant="primary"]:disabled {
   opacity: 0.35;
@@ -1235,14 +1760,16 @@ html.rokbot-phone .ui-menu:not(.ui-menu--virtualized) {
   position: fixed !important;
   z-index: 10035 !important;
   top: auto !important;
-  bottom: 8px !important;
+  bottom: calc(8px + env(safe-area-inset-bottom, 0px)) !important;
   left: 8px !important;
   right: 8px !important;
   width: auto !important;
   min-width: 0 !important;
   max-width: none !important;
   max-height: 70% !important;
-  transform: none !important;
+  padding-top: 18px !important;
+  border-radius: 24px !important;
+  transform: translateY(var(--rokbot-sheet-drag, 0px)) !important;
   animation: rokbot-sheet-in 200ms cubic-bezier(0.2, 0.8, 0.2, 1);
 }
 /* Context menus and choice lists of the base components (the Bot actions on a long press,
@@ -1250,23 +1777,36 @@ html.rokbot-phone .ui-menu:not(.ui-menu--virtualized) {
 html.rokbot-phone :is([data-component="menu-positioner"], [data-component="select-positioner"]):not(#\#):not(#\#):not(#\#):not(#\#) {
   z-index: 10035 !important;
   top: auto !important;
-  bottom: 8px !important;
+  bottom: calc(8px + env(safe-area-inset-bottom, 0px)) !important;
   left: 8px !important;
   right: 8px !important;
   width: auto !important;
-  transform: none !important;
+  transform: translateY(var(--rokbot-sheet-drag, 0px)) !important;
   box-shadow: 0 0 0 100vmax var(--rokbot-scrim);
-  border-radius: 18px;
+  border-radius: 24px;
 }
 html.rokbot-phone :is([data-component="menu-popup"], [data-component="select-popup"]) {
+  position: relative !important;
   width: 100% !important;
   min-width: 0 !important;
   max-width: none !important;
   max-height: 70vh;
   overflow: auto;
-  border-radius: 18px !important;
-  padding: 6px !important;
+  border-radius: 24px !important;
+  padding: 18px 6px 8px !important;
   animation: rokbot-sheet-in 200ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+html.rokbot-phone :is(.ui-menu:not(.ui-menu--virtualized), [data-component="menu-popup"], [data-component="select-popup"])::before {
+  content: "";
+  position: absolute;
+  top: 8px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 38px;
+  height: 4.5px;
+  border-radius: 999px;
+  background: var(--rokbot-label-3);
+  pointer-events: none;
 }
 html.rokbot-phone :is(.ui-dialog, [data-component="base-dialog-popup"], [data-component="base-alert-dialog-popup"], [role="dialog"], [role="alertdialog"]):not(#\#):not(#\#):not(#\#):not(#\#) {
   z-index: 10025 !important;
@@ -1298,6 +1838,10 @@ html.rokbot-phone .ui-menu__toggle-row {
   from { translate: 0 24px; opacity: 0; }
   to { translate: 0 0; opacity: 1; }
 }
+@keyframes rokbot-fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
 
 /* Official phone Bot details hub: hides upstream Overview/Settings body while active so only
    the hub cards appear; clicking a row switches to Overview/Settings/Library with back to hub. */
@@ -1320,7 +1864,8 @@ html.rokbot-phone .rokbot-bot-profile {
   flex-direction: column;
   overflow-y: auto;
   background: var(--rokbot-chrome);
-  padding: 0 14px 28px;
+  padding: env(safe-area-inset-top, 0px) 14px calc(28px + env(safe-area-inset-bottom, 0px));
+  box-sizing: border-box;
 }
 html.rokbot-phone .rokbot-bot-profile[hidden] {
   display: none !important;
@@ -1336,6 +1881,9 @@ html.rokbot-phone .rokbot-bot-profile__right {
   display: flex;
   align-items: center;
   gap: 8px;
+}
+html.rokbot-phone .rokbot-bot-profile__share {
+  display: none !important;
 }
 html.rokbot-phone .rokbot-bot-profile__icon-btn {
   width: 44px;
@@ -1410,8 +1958,8 @@ html.rokbot-phone .rokbot-bot-profile__edit:active {
 }
 html.rokbot-phone .rokbot-bot-profile__card {
   border-radius: 20px;
-  background: var(--rokbot-glass);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.03), 0 0 0 0.5px var(--rokbot-glass-stroke);
+  background: var(--rokbot-card);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.03), 0 0 0 0.5px var(--rokbot-border);
   overflow: hidden;
   margin-bottom: 14px;
 }
@@ -1440,7 +1988,7 @@ html.rokbot-phone .rokbot-bot-profile__row + .rokbot-bot-profile__row::before {
   left: 50px;
   right: 16px;
   height: 0.5px;
-  background: var(--rokbot-glass-stroke);
+  background: var(--rokbot-border);
 }
 html.rokbot-phone .rokbot-bot-profile__row-left {
   display: flex;
@@ -1465,7 +2013,8 @@ html.rokbot-phone .rokbot-bot-profile__row-right {
   font-size: 15px;
   flex: none;
 }
-html.rokbot-phone .rokbot-bot-profile__switch {
+html.rokbot-phone .rokbot-bot-profile__switch,
+html.rokbot-phone .rokbot-settings-row__switch {
   position: relative;
   width: 50px;
   height: 30px;
@@ -1475,27 +2024,375 @@ html.rokbot-phone .rokbot-bot-profile__switch {
   background: var(--rokbot-fill);
   transition: background-color 180ms ease;
   flex: none;
+  cursor: pointer;
 }
-html.rokbot-phone .rokbot-bot-profile__switch[aria-checked="true"] {
-  background: #6c4ce6;
+html.rokbot-phone .rokbot-bot-profile__switch[aria-checked="true"],
+html.rokbot-phone .rokbot-settings-row__switch[aria-checked="true"] {
+  background: var(--rokbot-switch-on);
 }
-html.rokbot-phone .rokbot-bot-profile__switch-thumb {
+html.rokbot-phone .rokbot-bot-profile__switch-thumb,
+html.rokbot-phone .rokbot-settings-row__switch-thumb {
   display: block;
   width: 26px;
   height: 26px;
   border-radius: 13px;
   background: #fff;
   box-shadow: 0 2px 4px rgba(0, 0, 0, 0.2);
-  transition: transform 180ms ease;
+  transition: transform 180ms ease, background-color 180ms ease;
 }
-html.rokbot-phone .rokbot-bot-profile__switch[aria-checked="true"] .rokbot-bot-profile__switch-thumb {
+html.rokbot-phone .rokbot-bot-profile__switch[aria-checked="true"] .rokbot-bot-profile__switch-thumb,
+html.rokbot-phone .rokbot-settings-row__switch[aria-checked="true"] .rokbot-settings-row__switch-thumb {
   transform: translateX(20px);
+  background: var(--rokbot-switch-thumb-on);
 }
 html.rokbot-phone .rokbot-bot-profile__caption {
   padding: 0 16px;
   font-size: 13px;
   line-height: 18px;
   color: var(--rokbot-label-2);
+}
+
+/* + Chooser Bottom Sheet (Create Bot / Create Group). */
+html.rokbot-phone .rokbot-chooser-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 10030;
+  display: flex;
+  align-items: flex-end;
+  justify-content: stretch;
+  background: var(--rokbot-sheet-scrim);
+  animation: rokbot-fade-in 180ms ease;
+}
+html.rokbot-phone .rokbot-chooser-sheet {
+  width: 100%;
+  box-sizing: border-box;
+  background: var(--rokbot-glass);
+  color: var(--rokbot-label);
+  border-radius: 24px 24px 0 0;
+  padding: 10px 16px calc(24px + env(safe-area-inset-bottom, 0px));
+  box-shadow: 0 -8px 32px rgba(0, 0, 0, 0.16);
+  transform: translateY(var(--rokbot-sheet-drag, 0px));
+  transition: transform 220ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  animation: rokbot-sheet-in 240ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+html.rokbot-phone .rokbot-chooser-sheet.rokbot-sheet-dragging {
+  transition: none;
+}
+html.rokbot-phone .rokbot-sheet-handle {
+  width: 38px;
+  height: 4.5px;
+  border-radius: 999px;
+  background: #D4D4D8;
+  margin: 0 auto 14px;
+}
+html.rokbot-phone:not([data-theme*="light"]) .rokbot-sheet-handle {
+  background: #4B4B55;
+}
+html.rokbot-phone .rokbot-chooser-title {
+  margin: 0 4px 14px;
+  font-size: 18px;
+  line-height: 24px;
+  font-weight: 700;
+  color: var(--rokbot-label);
+}
+html.rokbot-phone .rokbot-chooser-card {
+  border-radius: 18px;
+  background: #F7F7F9;
+  border: 0.8px solid rgba(20, 20, 20, 0.08);
+  overflow: hidden;
+}
+html.rokbot-phone:not([data-theme*="light"]) .rokbot-chooser-card {
+  background: #25252B;
+  border-color: rgba(255, 255, 255, 0.1);
+}
+html.rokbot-phone .rokbot-chooser-row {
+  width: 100%;
+  min-height: 72px;
+  padding: 12px 14px;
+  border: 0;
+  background: transparent;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  text-align: left;
+  color: var(--rokbot-label);
+  position: relative;
+  cursor: pointer;
+  box-sizing: border-box;
+}
+html.rokbot-phone .rokbot-chooser-row:active {
+  background: var(--rokbot-fill-3);
+}
+html.rokbot-phone .rokbot-chooser-row + .rokbot-chooser-row::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 72px;
+  right: 14px;
+  height: 0.5px;
+  background: var(--rokbot-border);
+}
+html.rokbot-phone .rokbot-chooser-icon {
+  width: 44px;
+  height: 44px;
+  border-radius: 22px;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--rokbot-glass);
+  border: 0.8px solid var(--rokbot-border);
+  color: var(--rokbot-label);
+}
+html.rokbot-phone .rokbot-chooser-row-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+html.rokbot-phone .rokbot-chooser-row-title {
+  font-size: 16px;
+  line-height: 22px;
+  font-weight: 600;
+  color: var(--rokbot-label);
+}
+html.rokbot-phone .rokbot-chooser-row-sub {
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--rokbot-label-2);
+}
+html.rokbot-phone .rokbot-chooser-chevron {
+  flex: none;
+  color: var(--rokbot-label-3);
+  display: inline-flex;
+  align-items: center;
+}
+
+/* Settings Home InsetGroup (Level 0 Hub) & Level 1 Subpage Header. */
+html.rokbot-phone .rokbot-settings-hub {
+  position: absolute;
+  inset: 0;
+  z-index: 8;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  background: var(--rokbot-chrome);
+  padding: calc(68px + env(safe-area-inset-top, 0px)) 14px calc(28px + env(safe-area-inset-bottom, 0px));
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+}
+html.rokbot-phone .rokbot-settings-hub[hidden] {
+  display: none !important;
+}
+html.rokbot-phone .rokbot-settings-hub__close {
+  position: fixed;
+  top: calc(10px + env(safe-area-inset-top, 0px));
+  left: 14px;
+  z-index: 12;
+  width: 44px;
+  height: 44px;
+  border: 0;
+  border-radius: 22px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--rokbot-glass);
+  box-shadow: var(--rokbot-glass-shadow);
+  color: var(--rokbot-label);
+  cursor: pointer;
+}
+html.rokbot-phone .rokbot-settings-hub__close:active {
+  opacity: 0.7;
+}
+html.rokbot-phone .rokbot-settings-group-label {
+  padding: 0 14px 6px;
+  margin-top: 6px;
+  font-size: 13px;
+  line-height: 18px;
+  font-weight: 500;
+  color: var(--rokbot-label-2);
+}
+html.rokbot-phone .rokbot-settings-card {
+  border-radius: 20px;
+  background: var(--rokbot-card);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.03), 0 0 0 0.5px var(--rokbot-border);
+  overflow: hidden;
+  margin-bottom: 14px;
+  flex: none;
+}
+html.rokbot-phone .rokbot-settings-row {
+  width: 100%;
+  min-height: 54px;
+  padding: 12px 16px;
+  border: 0;
+  background: transparent;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  color: var(--rokbot-label);
+  font-size: 16px;
+  line-height: 22px;
+  text-align: left;
+  position: relative;
+  box-sizing: border-box;
+  cursor: pointer;
+}
+html.rokbot-phone .rokbot-settings-row:active {
+  background: var(--rokbot-fill-3);
+}
+html.rokbot-phone .rokbot-settings-row + .rokbot-settings-row::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 16px;
+  right: 16px;
+  height: 0.5px;
+  background: var(--rokbot-border);
+}
+html.rokbot-phone .rokbot-settings-row:has(.rokbot-settings-row__icon) + .rokbot-settings-row::before {
+  left: 52px;
+}
+html.rokbot-phone .rokbot-settings-row--danger {
+  color: var(--rokbot-danger);
+}
+html.rokbot-phone .rokbot-settings-row__icon {
+  width: 24px;
+  height: 24px;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--rokbot-label-2);
+}
+html.rokbot-phone .rokbot-settings-row__avatar {
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: linear-gradient(135deg, #4F46E5, #2563EB);
+  color: #fff;
+  font-size: 16px;
+  font-weight: 600;
+  overflow: hidden;
+}
+html.rokbot-phone .rokbot-settings-row__avatar img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+html.rokbot-phone .rokbot-settings-row__text {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+html.rokbot-phone .rokbot-settings-row__title {
+  font-size: 16px;
+  line-height: 22px;
+  font-weight: 450;
+  color: inherit;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+html.rokbot-phone .rokbot-settings-row__sub {
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--rokbot-label-2);
+}
+html.rokbot-phone .rokbot-settings-row__value {
+  font-size: 15px;
+  line-height: 20px;
+  color: var(--rokbot-label-2);
+  flex: none;
+}
+html.rokbot-phone .rokbot-settings-row__chevron {
+  flex: none;
+  color: var(--rokbot-label-3);
+  display: inline-flex;
+  align-items: center;
+}
+html.rokbot-phone .rokbot-settings-footer {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 20px 16px 12px;
+  gap: 6px;
+  text-align: center;
+  flex: none;
+}
+html.rokbot-phone .rokbot-settings-footer__logo {
+  width: 56px;
+  height: 56px;
+  margin-bottom: 4px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+html.rokbot-phone .rokbot-settings-footer__title {
+  font-size: 20px;
+  line-height: 26px;
+  font-weight: 600;
+  color: var(--rokbot-label);
+}
+html.rokbot-phone .rokbot-settings-footer__version {
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--rokbot-label-2);
+}
+html.rokbot-phone .rokbot-settings-footer__link {
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--rokbot-label-2);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+html.rokbot-phone .rokbot-settings-subpage-bar {
+  flex: none;
+  height: calc(56px + env(safe-area-inset-top, 0px));
+  min-height: calc(56px + env(safe-area-inset-top, 0px));
+  padding: env(safe-area-inset-top, 0px) 16px 0;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  background: var(--rokbot-chrome);
+  box-sizing: border-box;
+}
+html.rokbot-phone .rokbot-settings-subpage-back {
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  border: 0;
+  border-radius: 22px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--rokbot-glass);
+  box-shadow: var(--rokbot-glass-shadow);
+  color: var(--rokbot-label);
+  cursor: pointer;
+}
+html.rokbot-phone .rokbot-settings-subpage-back:active {
+  opacity: 0.7;
+}
+html.rokbot-phone .rokbot-settings-subpage-title {
+  margin: 0;
+  min-width: 0;
+  font-size: 18px;
+  line-height: 24px;
+  font-weight: 600;
+  color: var(--rokbot-label);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* Input suggestions, the loading shimmer, inline completion and the settings page: client/desktop/workspace.css

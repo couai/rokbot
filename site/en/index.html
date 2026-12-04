@@ -1,0 +1,2603 @@
+<!doctype html>
+<!--
+  SITE_URL placeholder: https://rokbot.cosfoc.com
+  Replace https://rokbot.cosfoc.com in index.html, robots.txt, sitemap.xml, lang.js when finalized.
+-->
+<html lang="en" data-lang="en" data-page="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RokBot · Self-Hosted AI Bot Team, Linux Cloud Desktop & 6 Native Clients</title>
+<meta name="description" content="RokBot is a self-hosted private AI Bot team on your own server: Docker Host and Linux execution desktop (box) with live VNC takeover, bring-your-own OpenAI / Anthropic-compatible models with 6 per-scenario routes and up to 8 fallbacks, multi-user isolation, built-in Tailcat networking, zero telemetry, and native clients for macOS, Windows, Linux, Android, iOS, and Web.">
+<meta name="robots" content="index, follow, max-snippet:-1, max-image-preview:large, max-video-preview:-1">
+<meta name="author" content="RokBot Contributors">
+<meta name="application-name" content="RokBot">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#F5F5F4" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0C0C0D" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#F5F5F4">
+<meta name="keywords" content="RokBot, self-hosted AI assistant, private AI Bot, Bot Host, Docker cloud desktop, noVNC, OpenAI, Anthropic, per-scenario model routing, Tailcat, Android, iOS, macOS, Windows, Linux">
+<link rel="canonical" href="https://rokbot.cosfoc.com/en/">
+<link rel="alternate" hreflang="zh-CN" href="https://rokbot.cosfoc.com/">
+<link rel="alternate" hreflang="en" href="https://rokbot.cosfoc.com/en/">
+<link rel="alternate" hreflang="x-default" href="https://rokbot.cosfoc.com/">
+<link rel="alternate" type="text/plain" title="LLMs.txt" href="https://rokbot.cosfoc.com/llms.txt">
+<link rel="alternate" type="text/plain" title="LLMs Full Documentation" href="https://rokbot.cosfoc.com/llms-full.txt">
+<link rel="manifest" href="/site.webmanifest">
+<link rel="preload" as="image" href="/img/desktop-live-vnc.webp" fetchpriority="high">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="RokBot">
+<meta property="og:title" content="RokBot · Your Bot team. On hardware you own.">
+<meta property="og:description" content="RokBot is a self-hosted private AI Bot team on your own server: Docker Host and Linux execution desktop (box) with live VNC takeover, bring-your-own OpenAI / Anthropic-compatible models with 6 per-scenario routes and up to 8 fallbacks, multi-user isolation, built-in Tailcat networking, zero telemetry, and native clients for macOS, Windows, Linux, Android, iOS, and Web.">
+<meta property="og:image" content="https://rokbot.cosfoc.com/og.png">
+<meta property="og:image:type" content="image/png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="RokBot: self-hosted Bot Host, Linux cloud desktop and native clients">
+<meta property="og:url" content="https://rokbot.cosfoc.com/en/">
+<meta property="og:locale" content="en_US">
+<meta property="og:locale:alternate" content="zh_CN">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="RokBot · Self-Hosted AI Bot Team, Linux Cloud Desktop & 6 Native Clients">
+<meta name="twitter:description" content="RokBot is a self-hosted private AI Bot team on your own server: Docker Host and Linux execution desktop (box) with live VNC takeover, bring-your-own OpenAI / Anthropic-compatible models with 6 per-scenario routes and up to 8 fallbacks, multi-user isolation, built-in Tailcat networking, zero telemetry, and native clients for macOS, Windows, Linux, Android, iOS, and Web.">
+<meta name="twitter:image" content="https://rokbot.cosfoc.com/og.png">
+<meta name="twitter:image:alt" content="RokBot: self-hosted Bot Host and six native clients">
+<script type="application/ld+json">{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "WebSite",
+      "@id": "https://rokbot.cosfoc.com/#website",
+      "url": "https://rokbot.cosfoc.com/",
+      "name": "RokBot",
+      "description": "Self-hosted AI Bot team, Docker Host, shared Linux cloud desktop, and six native client platforms",
+      "inLanguage": [
+        "zh-CN",
+        "en"
+      ]
+    },
+    {
+      "@type": "Organization",
+      "@id": "https://rokbot.cosfoc.com/#organization",
+      "name": "RokBot",
+      "url": "https://rokbot.cosfoc.com/",
+      "logo": {
+        "@type": "ImageObject",
+        "url": "https://rokbot.cosfoc.com/img/icon.png",
+        "width": 512,
+        "height": 512
+      },
+      "sameAs": [
+        "https://github.com/hongfaqiu/rokbot",
+        "https://www.npmjs.com/package/rokbot"
+      ]
+    },
+    {
+      "@type": "WebPage",
+      "@id": "https://rokbot.cosfoc.com/en/#webpage",
+      "url": "https://rokbot.cosfoc.com/en/",
+      "name": "RokBot · Self-Hosted AI Bot Team, Linux Cloud Desktop & 6 Native Clients",
+      "description": "RokBot is a self-hosted private AI Bot team on your own server: Docker Host and Linux execution desktop (box) with live VNC takeover, bring-your-own OpenAI / Anthropic-compatible models with 6 per-scenario routes and up to 8 fallbacks, multi-user isolation, built-in Tailcat networking, zero telemetry, and native clients for macOS, Windows, Linux, Android, iOS, and Web.",
+      "isPartOf": {
+        "@id": "https://rokbot.cosfoc.com/#website"
+      },
+      "about": {
+        "@id": "https://rokbot.cosfoc.com/#software"
+      },
+      "primaryImageOfPage": {
+        "@type": "ImageObject",
+        "url": "https://rokbot.cosfoc.com/og.png",
+        "width": 1200,
+        "height": 630
+      },
+      "inLanguage": "en",
+      "datePublished": "2026-11-27",
+      "dateModified": "2026-12-04"
+    },
+    {
+      "@type": "SoftwareApplication",
+      "@id": "https://rokbot.cosfoc.com/#software",
+      "name": "RokBot",
+      "applicationCategory": "DeveloperApplication",
+      "applicationSubCategory": "Self-Hosted AI Assistant",
+      "operatingSystem": "Linux (Docker amd64/arm64), macOS, Windows, Linux Desktop, Android, iOS, Web",
+      "softwareVersion": "1.3.12 / Android 1.27.0-rokbot.5",
+      "softwareRequirements": "Docker Engine 26.0+, Docker Compose v2.26+, Python 3.9+, Node.js 22.12+ (20+ for CLI)",
+      "memoryRequirements": "4 GB RAM minimum, 8 GB RAM recommended",
+      "storageRequirements": "20 GB free disk minimum, 40 GB recommended",
+      "url": "https://rokbot.cosfoc.com/en/",
+      "image": "https://rokbot.cosfoc.com/og.png",
+      "screenshot": [
+        "https://rokbot.cosfoc.com/img/desktop-live-vnc.webp",
+        "https://rokbot.cosfoc.com/img/android-bot-list.webp",
+        "https://rokbot.cosfoc.com/img/admin-overview.webp"
+      ],
+      "codeRepository": "https://github.com/hongfaqiu/rokbot",
+      "license": "https://github.com/hongfaqiu/rokbot/blob/main/LICENSE",
+      "releaseNotes": "https://github.com/hongfaqiu/rokbot/blob/main/docs/releases/2026-12-03.md",
+      "publisher": {
+        "@id": "https://rokbot.cosfoc.com/#organization"
+      },
+      "offers": {
+        "@type": "Offer",
+        "price": "0",
+        "priceCurrency": "USD",
+        "availability": "https://schema.org/InStock"
+      },
+      "featureList": [
+        "Docker Bot Host and isolated Linux execution cloud desktop (box) with live noVNC takeover",
+        "Full support for OpenAI Chat Completions, OpenAI Responses, and Anthropic Messages APIs",
+        "6 per-scenario model routes with up to 8 pre-stream fallback models",
+        "Multi-Box registry, per-Bot execution routing, and No-Box local execution mode",
+        "Native clients for macOS, Windows, Linux, Android, iOS, and Web with real-time handoff",
+        "Multi-user isolation, 3-tier Box quotas, built-in Tailcat networking, and zero telemetry"
+      ],
+      "description": "RokBot is a self-hosted private AI Bot team on your own server: Docker Host and Linux execution desktop (box) with live VNC takeover, bring-your-own OpenAI / Anthropic-compatible models with 6 per-scenario routes and up to 8 fallbacks, multi-user isolation, built-in Tailcat networking, zero telemetry, and native clients for macOS, Windows, Linux, Android, iOS, and Web."
+    },
+    {
+      "@type": "VideoObject",
+      "@id": "https://rokbot.cosfoc.com/en/#promo-video",
+      "name": "RokBot 78-second product walkthrough",
+      "description": "Covers multi-user isolation, Instabox cloud desktop, multi-Bot group chat, local Canvas, 6-platform handoff, and 5-group admin console (Chinese narration with ZH/EN subtitles).",
+      "thumbnailUrl": "https://rokbot.cosfoc.com/img/video-poster.webp",
+      "contentUrl": "https://rokbot.cosfoc.com/media/rokbot-promo.mp4",
+      "uploadDate": "2026-12-03",
+      "duration": "PT1M18S",
+      "inLanguage": "en"
+    },
+    {
+      "@type": "HowTo",
+      "@id": "https://rokbot.cosfoc.com/en/#quickstart-howto",
+      "name": "Deploy self-hosted RokBot Host and Web client in 3 steps",
+      "description": "Use host/deploy.py to launch the Docker Host and Linux execution desktop, configure admin credentials and a model provider, and upload the web client bundle.",
+      "totalTime": "PT15M",
+      "supply": [
+        {
+          "@type": "HowToSupply",
+          "name": "Linux (amd64) or macOS server (4C8G recommended)"
+        },
+        {
+          "@type": "HowToSupply",
+          "name": "OpenAI- or Anthropic-compatible model API key"
+        }
+      ],
+      "tool": [
+        {
+          "@type": "HowToTool",
+          "name": "Docker Engine 26.0+ & Compose v2.26+"
+        },
+        {
+          "@type": "HowToTool",
+          "name": "git, Python 3.9+, Node.js 22.12+"
+        }
+      ],
+      "step": [
+        {
+          "@type": "HowToStep",
+          "position": 1,
+          "name": "Deploy the Host & box",
+          "text": "Clone the repository and run python3 deploy.py doctor, init, up, and setup-key to verify the environment, write config, build and start containers, and print the setup key.",
+          "url": "https://rokbot.cosfoc.com/en/#quickstart"
+        },
+        {
+          "@type": "HowToStep",
+          "position": 2,
+          "name": "Set the admin & add a model",
+          "text": "Open http://127.0.0.1:18080/admin, enter the setup key, set a 12-128 character admin password, then add an OpenAI Chat, OpenAI Responses, or Anthropic provider under Models & clients -> Models.",
+          "url": "https://rokbot.cosfoc.com/en/#quickstart"
+        },
+        {
+          "@type": "HowToStep",
+          "position": 3,
+          "name": "Open the web client & chat",
+          "text": "From the repo root run node web/patchers/patch.mjs --upload http://127.0.0.1:18080, then open Web client in Admin and click Open in this browser to create a Bot and chat.",
+          "url": "https://rokbot.cosfoc.com/en/#quickstart"
+        }
+      ]
+    },
+    {
+      "@type": "FAQPage",
+      "@id": "https://rokbot.cosfoc.com/en/#faq",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "What is RokBot, and how does it differ from official Grok Bot, ProkBot, and prokbot-plus?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "RokBot is a self-hosted private AI Bot team derived from ProkBot and prokbot-plus. Compared with official cloud-only clients, RokBot keeps all chats, files, and API keys on your own server with zero telemetry; compared with ProkBot and prokbot-plus, it adds Linux desktop and native Android support across 6 platforms, 6 per-scenario model routes with up to 8 fallbacks, multi-Box per-Bot routing, multi-user isolation, inline Tab completion, local Canvas, and a 5-group 24-page admin console."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Which LLM providers and API protocols does RokBot support?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "RokBot supports OpenAI Chat Completions, OpenAI Responses, and Anthropic Messages APIs, so you can connect Claude, GPT, DeepSeek, or any compatible local or hosted endpoint. Image and video generation support OpenAI-compatible APIs, WaveSpeed, and custom HTTP JSON, while voice supports Fish Audio, OpenAI-compatible STT, and local Mac models."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "What server specs does RokBot require, and does it support multi-user isolation?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Minimum is 2 cores, 4 GB RAM, and 20 GB free disk; 4 cores, 8 GB RAM, and 40 GB free disk are recommended (measured Host peak ~0.9 GB RAM, Box ~1.7 GB RAM, combined images ~13 GB). Multi-user mode isolates each member’s Bots, memories, chats, and devices, with shared, per-user, and advanced Box allocation tiers."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "How do I connect remotely without a public IP?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Enable built-in Tailcat encrypted networking under Remote access (no Tailscale account required), or use Tailscale, VPN, or an HTTPS reverse proxy. Never expose the admin port directly to the public internet; see SECURITY.md."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Where are API keys stored?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "All keys are stored write-only inside your Host volume at /data/model.env. Neither the admin API nor any client can read plaintext keys back."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Can I deploy on an ARM server?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Yes. Host supports both linux/amd64 and linux/arm64. The box desktop image is linux/amd64 (runs via binfmt/QEMU or Rosetta, or deploy box on a separate x86 node)."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Is there a file size limit?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Not by default. Copies between your computer and the Bot workspace stream in chunks; set ROKBOT_MAX_TRANSFER_BYTES on the Host to impose a cap."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Will an Android upgrade wipe my data?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "No. Release builds share the RokBot signing certificate, so the current 1.27.0-rokbot.5 installs over the previous version; mismatched builds are rejected at build time."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Do I have to approve every card myself?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "No. Auto-review can settle cards by rule — matching surface, tool kind, decision and target — in off, log-only or apply mode, and every automatic settlement goes into an audit log. “Always allow” covers one exact action on one Bot and lapses after 24 hours."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "How do I back up and restore data?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "All state lives in host-data, box-home, and box-workspace Docker volumes. Run python3 host/deploy.py backup to archive them, and avoid docker compose down -v."
+          }
+        }
+      ]
+    }
+  ]
+}</script>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="/favicon.png" type="image/png" sizes="32x32">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<script src="/theme.js?v=4"></script>
+<link rel="stylesheet" href="/style.css?v=6">
+<link rel="stylesheet" href="/demos.css?v=6">
+<script src="/lang.js?v=5" defer></script>
+<script src="/site.js?v=5" defer></script>
+<script src="/demos.js?v=6" defer></script>
+</head>
+<body>
+<!-- Unified Inline SVG Icon Sprite (Lucide-style 24x24, currentColor) -->
+<svg class="svg-sprite" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+  <!-- Theme & Navigation -->
+  <symbol id="i-contrast" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 18a6 6 0 0 0 0-12v12z" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></symbol>
+  <symbol id="i-moon" viewBox="0 0 24 24"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></symbol>
+  <symbol id="i-menu" viewBox="0 0 24 24"><line x1="4" x2="20" y1="6" y2="6"/><line x1="4" x2="20" y1="12" y2="12"/><line x1="4" x2="20" y1="18" y2="18"/></symbol>
+  <!-- Arrows & Chevrons -->
+  <symbol id="i-sparkles" viewBox="0 0 24 24"><path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"/><path d="M20 3v4"/><path d="M22 5h-4"/></symbol>
+  <symbol id="i-users" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></symbol>
+  <symbol id="i-list-check" viewBox="0 0 24 24"><path d="M11 18H3"/><path d="m15 18 2 2 4-4"/><path d="M16 12H3"/><path d="M16 6H3"/></symbol>
+  <symbol id="i-wrench" viewBox="0 0 24 24"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></symbol>
+  <symbol id="i-download" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/><path d="M12 15V3"/></symbol>
+  <symbol id="i-upload" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m17 8-5-5-5 5"/><path d="M12 3v12"/></symbol>
+  <symbol id="i-badge-check" viewBox="0 0 24 24"><path d="M3.85 8.62a4 4 0 0 1 4.78-4.77 4 4 0 0 1 6.74 0 4 4 0 0 1 4.78 4.78 4 4 0 0 1 0 6.74 4 4 0 0 1-4.77 4.78 4 4 0 0 1-6.75 0 4 4 0 0 1-4.78-4.77 4 4 0 0 1 0-6.76Z"/><path d="m9 12 2 2 4-4"/></symbol>
+  <symbol id="i-send" viewBox="0 0 24 24"><path d="M14.54 21.69a.5.5 0 0 0 .93-.03l6.5-19a.5.5 0 0 0-.64-.64l-19 6.5a.5.5 0 0 0-.03.93l7.93 3.18a2 2 0 0 1 1.11 1.11z"/><path d="m21.85 2.15-10.94 10.93"/></symbol>
+  <symbol id="i-chevrons-up-down" viewBox="0 0 24 24"><path d="m7 15 5 5 5-5"/><path d="m7 9 5-5 5 5"/></symbol>
+  <symbol id="i-brain" viewBox="0 0 24 24"><path d="M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z"/><path d="M12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18Z"/><path d="M12 5v13"/></symbol>
+  <symbol id="i-calendar-clock" viewBox="0 0 24 24"><path d="M21 7.5V6a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h3.5"/><path d="M16 2v4"/><path d="M8 2v4"/><path d="M3 10h5"/><path d="M17.5 17.5 16 16.3V14"/><circle cx="16" cy="16" r="6"/></symbol>
+  <symbol id="i-file-text" viewBox="0 0 24 24"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M10 9H8"/><path d="M16 13H8"/><path d="M16 17H8"/></symbol>
+  <symbol id="i-gauge" viewBox="0 0 24 24"><path d="m12 14 4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/></symbol>
+  <symbol id="i-bot" viewBox="0 0 24 24"><path d="M12 8V4H8"/><rect width="16" height="12" x="4" y="8" rx="2"/><path d="M2 14h2"/><path d="M20 14h2"/><path d="M15 13v2"/><path d="M9 13v2"/></symbol>
+  <symbol id="i-form" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M7 8h10"/><path d="M7 12h10"/><path d="M7 16h6"/></symbol>
+  <symbol id="i-user-pen" viewBox="0 0 24 24"><path d="M11.5 15H7a4 4 0 0 0-4 4v2"/><path d="M21.378 16.626a1 1 0 0 0-3.004-3.004l-4.01 4.012a2 2 0 0 0-.506.854l-.837 2.87a.5.5 0 0 0 .62.62l2.87-.837a2 2 0 0 0 .854-.506z"/><circle cx="10" cy="7" r="4"/></symbol>
+  <symbol id="i-github" viewBox="0 0 24 24"><path d="M15 22v-4a4.8 4.8 0 0 0-1-3.5c3 0 6-2 6-5.5.08-1.25-.27-2.48-1-3.5.28-1.15.28-2.35 0-3.5 0 0-1 0-3 1.5-2.64-.5-5.36-.5-8 0C6 2 5 2 5 2c-.3 1.15-.3 2.35 0 3.5A5.403 5.403 0 0 0 4 9c0 3.5 3 5.5 6 5.5-.39.49-.68 1.05-.85 1.65-.17.6-.22 1.23-.15 1.85v4"/><path d="M9 18c-4.51 2-5-2-7-2"/></symbol>
+  <symbol id="i-arrow-right" viewBox="0 0 24 24"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></symbol>
+  <symbol id="i-arrow-left" viewBox="0 0 24 24"><path d="m12 19-7-7 7-7"/><path d="M19 12H5"/></symbol>
+  <symbol id="i-arrow-down" viewBox="0 0 24 24"><path d="M12 5v14"/><path d="m19 12-7 7-7-7"/></symbol>
+  <symbol id="i-arrow-up-right" viewBox="0 0 24 24"><path d="M7 7h10v10"/><path d="M7 17 17 7"/></symbol>
+  <symbol id="i-chevron-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+  <symbol id="i-chevron-left" viewBox="0 0 24 24"><path d="m15 18-6-6 6-6"/></symbol>
+  <symbol id="i-chevron-right" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></symbol>
+  <!-- Core UI & Demo Actions -->
+  <symbol id="i-bell" viewBox="0 0 24 24"><path d="M10.268 21a2 2 0 0 0 3.464 0"/><path d="M3.262 15.326A1 1 0 0 0 4 17h16a1 1 0 0 0 .74-1.673C19.41 13.956 18 12.499 18 8A6 6 0 0 0 6 8c0 4.499-1.411 5.956-2.738 7.326"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M5 12h14"/><path d="M12 5v14"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></symbol>
+  <symbol id="i-terminal" viewBox="0 0 24 24"><polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/></symbol>
+  <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/></symbol>
+  <symbol id="i-folder" viewBox="0 0 24 24"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></symbol>
+  <symbol id="i-zap" viewBox="0 0 24 24"><path d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></symbol>
+  <symbol id="i-check-circle" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/></symbol>
+  <symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></symbol>
+  <symbol id="i-x-circle" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="m15 9-6 6"/><path d="m9 9 6 6"/></symbol>
+  <symbol id="i-monitor" viewBox="0 0 24 24"><rect width="20" height="14" x="2" y="3" rx="2"/><line x1="8" x2="16" y1="21" y2="21"/><line x1="12" x2="12" y1="17" y2="21"/></symbol>
+  <symbol id="i-rotate-cw" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></symbol>
+  <symbol id="i-loader" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></symbol>
+  <symbol id="i-layout-grid" viewBox="0 0 24 24"><rect width="7" height="7" x="3" y="3" rx="1"/><rect width="7" height="7" x="14" y="3" rx="1"/><rect width="7" height="7" x="14" y="14" rx="1"/><rect width="7" height="7" x="3" y="14" rx="1"/></symbol>
+  <symbol id="i-play" viewBox="0 0 24 24"><polygon points="6 3 20 12 6 21 6 3" fill="currentColor"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></symbol>
+  <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></symbol>
+  <!-- Feature & Capability Icons -->
+  <symbol id="i-layers" viewBox="0 0 24 24"><path d="m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z"/><path d="m22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65"/><path d="m22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65"/></symbol>
+  <symbol id="i-cpu" viewBox="0 0 24 24"><rect width="16" height="16" x="4" y="4" rx="2"/><rect width="6" height="6" x="9" y="9" rx="1"/><path d="M15 2v2"/><path d="M15 20v2"/><path d="M2 15h2"/><path d="M2 9h2"/><path d="M20 15h2"/><path d="M20 9h2"/><path d="M9 2v2"/><path d="M9 20v2"/></symbol>
+  <symbol id="i-shield-check" viewBox="0 0 24 24"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></symbol>
+  <symbol id="i-lock" viewBox="0 0 24 24"><rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></symbol>
+  <symbol id="i-mic" viewBox="0 0 24 24"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" x2="12" y1="19" y2="22"/></symbol>
+  <symbol id="i-image" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2" ry="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/></symbol>
+  <!-- Simplified Monochrome Geometric Platform Icons -->
+  <symbol id="i-plat-docker" viewBox="0 0 24 24"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/></symbol>
+  <symbol id="i-plat-android" viewBox="0 0 24 24"><path d="M4.5 18a7.5 7.5 0 0 1 15 0Z"/><path d="M8.5 11.4 6.6 8"/><path d="M15.5 11.4 17.4 8"/><path d="M9.5 14.5h.01"/><path d="M14.5 14.5h.01"/></symbol>
+  <symbol id="i-plat-ios" viewBox="0 0 24 24"><rect width="14" height="20" x="5" y="2" rx="2.5" ry="2.5"/><path d="M10 6h4"/><path d="M12 18h.01"/></symbol>
+  <symbol id="i-plat-macos" viewBox="0 0 24 24"><path d="M15 6v12a3 3 0 1 0 3-3H6a3 3 0 1 0 3 3V6a3 3 0 1 0-3 3h12a3 3 0 1 0-3-3"/></symbol>
+  <symbol id="i-plat-windows" viewBox="0 0 24 24"><rect width="7.5" height="7.5" x="3.5" y="3.5" rx="1.2"/><rect width="7.5" height="7.5" x="13" y="3.5" rx="1.2"/><rect width="7.5" height="7.5" x="13" y="13" rx="1.2"/><rect width="7.5" height="7.5" x="3.5" y="13" rx="1.2"/></symbol>
+  <symbol id="i-plat-linux" viewBox="0 0 24 24"><rect width="20" height="8" x="2" y="2" rx="2" ry="2"/><rect width="20" height="8" x="2" y="14" rx="2" ry="2"/><line x1="6" x2="6.01" y1="6" y2="6"/><line x1="6" x2="6.01" y1="18" y2="18"/></symbol>
+</svg>
+
+<header class="site-header" id="top">
+  <div class="container header-inner">
+    <a class="brand" href="/">
+      <img src="/img/icon.png" width="28" height="28" alt="RokBot">
+      <span class="brand-name">RokBot</span>
+      <span class="brand-tag"><span lang="en">Self-Hosted</span></span>
+    </a>
+    <nav class="primary-nav" aria-label="Main navigation">
+      <a href="#quickstart"><span lang="en">Quick Start</span></a>
+      <a href="#whatsnew"><span lang="en">What’s New</span></a>
+      <a href="#demos"><span lang="en">Live Demos</span></a>
+      <a href="#workflow"><span lang="en">Workflow</span></a>
+      <a href="#gallery"><span lang="en">Gallery</span></a>
+      <a href="#clients"><span lang="en">Clients</span></a>
+      <a href="https://github.com/hongfaqiu/rokbot" rel="noopener">GitHub<svg class="ico ico-13" aria-hidden="true"><use href="#i-arrow-up-right"></use></svg></a>
+    </nav>
+    <div class="header-actions">
+      <div class="theme-seg" id="themeSeg" role="radiogroup" aria-label="Appearance">
+        <button type="button" role="radio" data-theme-pref="system" aria-checked="true" title="System">
+          <svg class="ico ico-15" aria-hidden="true"><use href="#i-contrast"></use></svg>
+        </button>
+        <button type="button" role="radio" data-theme-pref="light" aria-checked="false" title="Light">
+          <svg class="ico ico-15" aria-hidden="true"><use href="#i-sun"></use></svg>
+        </button>
+        <button type="button" role="radio" data-theme-pref="dark" aria-checked="false" title="Dark">
+          <svg class="ico ico-15" aria-hidden="true"><use href="#i-moon"></use></svg>
+        </button>
+      </div>
+      <button class="lang-btn" id="langBtn" type="button" aria-label="Switch language">
+        <span lang="en">中文</span>
+      </button>
+      <button class="mobile-menu-btn" id="mobileMenuBtn" type="button" aria-expanded="false" aria-controls="mobileDrawer" aria-label="Open navigation menu">
+        <svg class="ico ico-18" aria-hidden="true"><use href="#i-menu"></use></svg>
+      </button>
+    </div>
+  </div>
+  <div class="mobile-drawer" id="mobileDrawer">
+    <nav>
+      <a href="#quickstart"><span lang="en">Quick Start</span></a>
+      <a href="#whatsnew"><span lang="en">What’s New</span></a>
+      <a href="#demos"><span lang="en">Live Demos</span></a>
+      <a href="#workflow"><span lang="en">Workflow</span></a>
+      <a href="#gallery"><span lang="en">Gallery</span></a>
+      <a href="#video"><span lang="en">Video</span></a>
+      <a href="#platforms"><span lang="en">Platforms</span></a>
+      <a href="#clients"><span lang="en">Get Clients</span></a>
+      <a href="https://github.com/hongfaqiu/rokbot" rel="noopener">GitHub<svg class="ico ico-13" aria-hidden="true"><use href="#i-arrow-up-right"></use></svg></a>
+    </nav>
+  </div>
+</header>
+
+<main>
+  <!-- ==================== HERO ==================== -->
+  <section class="hero-section" id="hero">
+    <div class="hero-bg" aria-hidden="true">
+      <div class="hero-orb hero-orb-1"></div>
+      <div class="hero-orb hero-orb-2"></div>
+      <div class="hero-grid-overlay"></div>
+      <canvas class="hero-canvas" id="heroCanvas"></canvas>
+    </div>
+
+    <div class="container hero-grid">
+      <div class="hero-copy">
+        <a class="kicker-pill" href="#whatsnew">
+          <i class="pulse-dot" aria-hidden="true"></i>
+          
+          <span lang="en">Dec 3 update · 5-group 24-page admin polish · Multi-Box per-Bot routing · password login</span>
+          <svg class="ico ico-13" aria-hidden="true"><use href="#i-arrow-right"></use></svg>
+        </a>
+        <h1>
+          
+          <span lang="en">Your Bot team.<br><span class="grad-text">On hardware you own.</span></span>
+        </h1>
+        <p class="hero-lead">
+          
+          <span lang="en">Deploy the Host and a Linux execution desktop (<code>box</code>) with Docker. Bring any OpenAI- or Anthropic-compatible model, route it per scenario with up to 8 fallbacks, and hand off between Mac, Windows, Linux, phone and browser — every chat, file and key stays on your machine.</span>
+        </p>
+        <div class="hero-ctas">
+          <a class="btn-primary-panel" href="#quickstart">
+            <span class="btn-panel-main"><span lang="en">Get started in 3 steps</span></span>
+            <span class="btn-panel-sub mono">Docker Compose · amd64 / arm64</span>
+            <i class="btn-led" aria-hidden="true"></i>
+          </a>
+          <a class="btn-outline" href="https://github.com/hongfaqiu/rokbot" rel="noopener">
+            <svg class="ico ico-16" aria-hidden="true"><use href="#i-github"></use></svg>
+            
+            <span lang="en">View on GitHub</span>
+          </a>
+          <a class="hero-jump" href="#demos">
+            
+            <span lang="en">Try the live demos</span>
+            <svg class="ico ico-15" aria-hidden="true"><use href="#i-arrow-down"></use></svg>
+          </a>
+        </div>
+        <div class="hero-platforms">
+          <span class="plat-chip"><svg class="ico ico-14" aria-hidden="true"><use href="#i-plat-docker"></use></svg>Docker Host</span>
+          <span class="plat-chip"><svg class="ico ico-14" aria-hidden="true"><use href="#i-plat-macos"></use></svg>macOS</span>
+          <span class="plat-chip"><svg class="ico ico-14" aria-hidden="true"><use href="#i-plat-windows"></use></svg>Windows</span>
+          <span class="plat-chip"><svg class="ico ico-14" aria-hidden="true"><use href="#i-plat-linux"></use></svg>Linux</span>
+          <span class="plat-chip"><svg class="ico ico-14" aria-hidden="true"><use href="#i-plat-android"></use></svg>Android</span>
+          <span class="plat-chip"><svg class="ico ico-14" aria-hidden="true"><use href="#i-plat-ios"></use></svg>iOS</span>
+          <span class="plat-chip"><svg class="ico ico-14" aria-hidden="true"><use href="#i-globe"></use></svg>Web</span>
+        </div>
+      </div>
+
+      <div class="hero-visual">
+        <div class="hero-stage-stack" id="heroStack">
+          <div class="hero-desktop-frame">
+            <div class="win-bar">
+              <span class="win-dots"><i></i><i></i><i></i></span>
+              <span class="win-title mono">RokBot · Live VNC &amp; Sandbox</span>
+              <span class="win-badge">rokbot-box</span>
+            </div>
+            <img src="/img/desktop-live-vnc.webp" width="1400" height="875" fetchpriority="high" alt="RokBot Desktop client with Bot live VNC cloud desktop view">
+          </div>
+
+          <div class="hero-phone-frame">
+            <div class="phone-notch" aria-hidden="true"></div>
+            <img src="/img/android-bot-list.webp" width="540" height="1200" fetchpriority="high" alt="RokBot Android native client four-group chat list">
+          </div>
+
+          <div class="float-chip float-chip-1">
+            <i class="chip-dot is-cyan"></i>
+            <span class="mono">Host :18080 · Tailcat</span>
+          </div>
+          <div class="float-chip float-chip-2">
+            <i class="chip-dot is-amber"></i>
+            
+            <span lang="en">Auto-review · Approval ready</span>
+          </div>
+          <div class="float-chip float-chip-3">
+            <i class="chip-dot is-green"></i>
+            <span class="mono">Anthropic → OpenAI · 0ms</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== VERIFIABLE REAL METRICS ==================== -->
+  <div class="metrics-band">
+    <div class="container metrics-grid">
+      <div class="metric-card reveal">
+        <div class="metric-val mono"><span data-count-to="6">6</span></div>
+        <div class="metric-label"><span lang="en">Client platforms</span></div>
+        <div class="metric-sub"><span lang="en">macOS · Windows · Linux · Android · iOS · Web</span></div>
+      </div>
+      <div class="metric-card reveal">
+        <div class="metric-val mono"><span data-count-to="6">6</span></div>
+        <div class="metric-label"><span lang="en">Per-scenario model routes</span></div>
+        <div class="metric-sub"><span lang="en">Suggest · compact · memory · review · sub-agent · cron</span></div>
+      </div>
+      <div class="metric-card reveal">
+        <div class="metric-val mono"><span data-count-to="8">8</span><span class="unit">×</span></div>
+        <div class="metric-label"><span lang="en">Fallbacks per route</span></div>
+        <div class="metric-sub"><span lang="en">Pre-stream failover on 429/5xx</span></div>
+      </div>
+      <div class="metric-card reveal">
+        <div class="metric-val mono"><span data-count-to="220">220</span></div>
+        <div class="metric-label"><span lang="en">Automated test suites</span></div>
+        <div class="metric-sub"><span lang="en">Host, patchers &amp; 4-tier E2E suites</span></div>
+      </div>
+      <div class="metric-card reveal">
+        <div class="metric-val mono"><span data-count-to="0">0</span></div>
+        <div class="metric-label"><span lang="en">Telemetry &amp; cloud accounts</span></div>
+        <div class="metric-sub"><span lang="en">Write-only keys in /data/model.env</span></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== QUICK START ==================== -->
+  <!-- Keep in sync with the "快速开始 / Quick Start" section of README.md and README.en.md. -->
+  <section class="section" id="quickstart" aria-labelledby="qsHeading">
+    <div class="container">
+      <div class="section-head">
+        <span class="section-kicker">Quick Start</span>
+        <h2 id="qsHeading"><span lang="en">Three steps from zero to your first chat</span></h2>
+        <p>
+          
+          <span lang="en">Deploy the Host, add a model, open the web client. Everything you need is in this section, or hand the <a href="https://github.com/hongfaqiu/rokbot/blob/main/docs/AGENT_DEPLOY.en.md" rel="noopener">AI agent deployment guide</a> to your coding assistant.</span>
+        </p>
+        <ul class="prereq-list" aria-label="Before you start">
+          <li><svg class="ico ico-14" aria-hidden="true"><use href="#i-check"></use></svg><span lang="en">Linux (amd64) or macOS, 4C8G recommended</span></li>
+          <li><svg class="ico ico-14" aria-hidden="true"><use href="#i-check"></use></svg><span>Docker Engine 26.0+ · Compose v2.26+</span></li>
+          <li><svg class="ico ico-14" aria-hidden="true"><use href="#i-check"></use></svg><span>git · Python 3.9+</span></li>
+          <li><svg class="ico ico-14" aria-hidden="true"><use href="#i-check"></use></svg><span lang="en">A model API key (OpenAI- or Anthropic-compatible)</span></li>
+          <li><svg class="ico ico-14" aria-hidden="true"><use href="#i-check"></use></svg><span lang="en">Node.js 22.12+ (step 3 only)</span></li>
+        </ul>
+      </div>
+
+      <div class="qs-motion-grid" id="qsMotionStage">
+        <ol class="qs-steps" id="qsSteps">
+          <li class="qs-step-card reveal is-active" data-qs-step="0">
+            <button type="button" class="qs-step-trigger" data-qs-jump="0" aria-current="step">
+              <span class="step-tag">01</span>
+              <span class="qs-step-title">
+                
+                <span lang="en">Deploy the Host &amp; box</span>
+              </span>
+              <span class="qs-step-state" data-qs-state="0">
+                <span lang="en">Running</span>
+              </span>
+            </button>
+            <div class="qs-step-body">
+              <p>
+                
+                <span lang="en">Clone the repo and let the deploy tool <code>host/deploy.py</code> check the environment, write the config, then build and start everything. The first build downloads and verifies the original files, so it takes longer than later updates; when it finishes it prints the admin and web client addresses.</span>
+              </p>
+              <div class="code-wrap">
+                <pre><code>git clone https://github.com/hongfaqiu/rokbot.git rokbot-src
+cd rokbot-src/host
+python3 deploy.py doctor
+python3 deploy.py init
+python3 deploy.py up
+python3 deploy.py setup-key</code></pre>
+                <button class="copy-btn" type="button" aria-label="Copy command"><span class="copy-txt"><svg class="ico ico-13" aria-hidden="true"><use href="#i-copy"></use></svg><span lang="en">Copy</span></span><span class="copied-txt"><svg class="ico ico-13" aria-hidden="true"><use href="#i-check"></use></svg><span lang="en">Copied</span></span></button>
+              </div>
+              <p>
+                
+                <span lang="en">It listens on <code>127.0.0.1:18080</code> only by default. Pass <code>--public-url</code> to <code>init</code> to let other devices connect; ARM machines and offline builds are covered in the <a href="https://github.com/hongfaqiu/rokbot/blob/main/docs/deployment.en.md" rel="noopener">deployment guide</a>.</span>
+              </p>
+            </div>
+          </li>
+
+          <li class="qs-step-card reveal" data-qs-step="1">
+            <button type="button" class="qs-step-trigger" data-qs-jump="1" aria-current="false">
+              <span class="step-tag">02</span>
+              <span class="qs-step-title">
+                
+                <span lang="en">Set the admin &amp; add a model</span>
+              </span>
+              <span class="qs-step-state" data-qs-state="1">
+                <span lang="en">Queued</span>
+              </span>
+            </button>
+            <div class="qs-step-body">
+              <p>
+                
+                <span lang="en">Open <code>http://127.0.0.1:18080/admin</code>, enter the setup key printed at the end of step 1 and set an admin password (12–128 characters).</span>
+              </p>
+              <p>
+                
+                <span lang="en">Then open Models &amp; clients → Models, add your OpenAI Chat, OpenAI Responses or Anthropic service and API key, fetch the model list, test the connection and make it the default route.</span>
+              </p>
+            </div>
+          </li>
+
+          <li class="qs-step-card reveal" data-qs-step="2">
+            <button type="button" class="qs-step-trigger" data-qs-jump="2" aria-current="false">
+              <span class="step-tag">03</span>
+              <span class="qs-step-title">
+                
+                <span lang="en">Open the web client &amp; chat</span>
+              </span>
+              <span class="qs-step-state" data-qs-state="2">
+                <span lang="en">Queued</span>
+              </span>
+            </button>
+            <div class="qs-step-body">
+              <p>
+                
+                <span lang="en">The web client is the quickest one to get running, and you do not need to find an installer: the tool downloads and verifies the pinned official installer, builds the web bundle and installs it on your Host. It asks for the admin password in the terminal.</span>
+              </p>
+              <div class="code-wrap">
+                <pre><code>cd ..
+node web/patchers/patch.mjs --upload http://127.0.0.1:18080</code></pre>
+                <button class="copy-btn" type="button" aria-label="Copy command"><span class="copy-txt"><svg class="ico ico-13" aria-hidden="true"><use href="#i-copy"></use></svg><span lang="en">Copy</span></span><span class="copied-txt"><svg class="ico ico-13" aria-hidden="true"><use href="#i-check"></use></svg><span lang="en">Copied</span></span></button>
+              </div>
+              <p>
+                
+                <span lang="en">Then go back to the admin console, open Web client and click “Open in this browser” in the top right. Create a Bot and start chatting.</span>
+              </p>
+            </div>
+          </li>
+        </ol>
+
+        <div class="qs-term-col">
+          <div class="qs-terminal reveal" id="qsTerminal" aria-live="polite">
+            <div class="qs-term-bar">
+              <div class="qs-term-dots" aria-hidden="true"><i></i><i></i><i></i></div>
+              <span class="qs-term-title mono">rokbot-src/host — deploy.py</span>
+              <button class="demo-status-pill" id="qsToggle" type="button" aria-pressed="false">
+                <i></i><span id="qsToggleTxt"><span lang="en">Pause demo</span></span>
+              </button>
+            </div>
+            <div class="qs-cmd-tabs" id="qsCmdTabs" role="tablist" aria-label="Deploy commands">
+              <button type="button" role="tab" data-qs-cmd="0" aria-selected="true"><span class="mono">doctor</span></button>
+              <button type="button" role="tab" data-qs-cmd="1" aria-selected="false" tabindex="-1"><span class="mono">init</span></button>
+              <button type="button" role="tab" data-qs-cmd="2" aria-selected="false" tabindex="-1"><span class="mono">up</span></button>
+              <button type="button" role="tab" data-qs-cmd="3" aria-selected="false" tabindex="-1"><span class="mono">setup-key</span></button>
+            </div>
+            <div class="qs-term-body" id="qsTermBody"></div>
+            <div class="qs-term-foot" id="qsTermFoot">
+              <div class="qs-endpoints">
+                <span class="qs-ep-chip"><b>Admin</b><code>http://127.0.0.1:18080/admin</code></span>
+                <span class="qs-ep-chip"><b>Web</b><code>http://127.0.0.1:18081/web/</code></span>
+              </div>
+              <p class="qs-term-note" id="qsTermNote"></p>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="next-grid">
+        <a class="next-card reveal" href="#clients">
+          <h3><span lang="en">Add more devices</span><svg class="ico ico-14" aria-hidden="true"><use href="#i-arrow-right"></use></svg></h3>
+          <p><span lang="en">Desktop and phone clients join the same Host with a 6-digit pairing code.</span></p>
+        </a>
+        <a class="next-card reveal" href="#compliance">
+          <h3><span lang="en">Connect from outside</span><svg class="ico ico-14" aria-hidden="true"><use href="#i-arrow-right"></use></svg></h3>
+          <p><span lang="en">No public IP needed: turn on the built-in Tailcat network under Remote access.</span></p>
+        </a>
+        <a class="next-card reveal" href="https://github.com/hongfaqiu/rokbot/blob/main/docs/AI-INSTALL.en.md" rel="noopener" data-href-en="https://github.com/hongfaqiu/rokbot/blob/main/docs/AI-INSTALL.en.md">
+          <h3><span lang="en">Update &amp; back up</span><svg class="ico ico-14" aria-hidden="true"><use href="#i-arrow-up-right"></use></svg></h3>
+          <p><span lang="en"><code>deploy.py update</code> builds first, then backs up and switches; <code>deploy.py backup</code> archives the volumes.</span></p>
+        </a>
+        <a class="next-card reveal" href="https://github.com/hongfaqiu/rokbot/blob/main/docs/migrate-from-grokbot.md" rel="noopener">
+          <h3><span lang="en">Move from Grok Bot</span><svg class="ico ico-14" aria-hidden="true"><use href="#i-arrow-up-right"></use></svg></h3>
+          <p><span lang="en">Bring your Bots, memories, skills and routines over, with a preview and safe re-runs.</span></p>
+        </a>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== WHAT'S NEW (2026-12-03) — BENTO ==================== -->
+  <!-- Shipped on main up to cbc7c88 (68d341f..cbc7c88): #149, #147, #150, #151, #148, #125, #146, #155. -->
+  <section class="section whatsnew-section" id="whatsnew" aria-labelledby="whatsnewHeading">
+    <div class="container">
+      <div class="section-head">
+        <span class="section-kicker">What’s new · 2026-12-03</span>
+        <h2 id="whatsnewHeading"><span lang="en">Dec 3: 5-group/24-page admin polish, multi-Box per-Bot routing &amp; faster context</span></h2>
+        <p>
+          
+          <span lang="en">The admin console reorganizes into 5 sidebar groups across 24 top-level pages with unified design tokens; the Host adds a multi-Box registry, per-Bot routing and a no-box mode; image/context pruning cuts long-turn latency, alongside container hint and client fixes.</span>
+        </p>
+      </div>
+
+      <div class="bento bento-v4">
+        <!-- 12-03 A · Admin nav restructure & visual polish -->
+        <article class="bento-card v4-wide reveal">
+          <header class="bento-head">
+            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-layout-grid"></use></svg></span>
+            <span class="bento-tag mono">Admin Console</span>
+          </header>
+          <h3><span lang="en">5-group, 24-page navigation &amp; unified visual polish</span></h3>
+          <p><span lang="en">Organized into 5 groups across 24 top-level pages with at most 2 tabs per page (Voice, Images &amp; video, Web tools, and Users each get their own page), preserving legacy redirects and role locks. Unified light/dark tokens polish Overview hierarchy, blocking vs. non-blocking items, and reduced-motion support.</span></p>
+          <div class="wn-widget wn-nav-demo" id="wnNavDemo" role="region" aria-label="5-group 24-page admin navigation preview">
+            <div class="wn-nav-rail" role="tablist" aria-label="Admin groups">
+              <button type="button" class="wn-nav-btn is-active" role="tab" data-wn-nav="daily" aria-selected="true"><span lang="en">Daily</span></button>
+              <button type="button" class="wn-nav-btn" role="tab" data-wn-nav="bot" aria-selected="false"><span lang="en">Bot</span></button>
+              <button type="button" class="wn-nav-btn" role="tab" data-wn-nav="devices" aria-selected="false"><span lang="en">Devices</span></button>
+              <button type="button" class="wn-nav-btn" role="tab" data-wn-nav="models" aria-selected="false"><span lang="en">Models</span></button>
+              <button type="button" class="wn-nav-btn" role="tab" data-wn-nav="system" aria-selected="false"><span lang="en">System</span></button>
+            </div>
+            <div class="wn-nav-stage">
+              <div class="wn-nav-pane is-active" data-wn-nav-pane="daily">
+                <div class="wn-nav-top">
+                  <strong class="wn-nav-title"><span lang="en">Daily</span></strong>
+                  <span class="wn-pill mono">24 pages · ≤2 tabs</span>
+                </div>
+                <div class="wn-nav-chips">
+                  <span class="wn-page-chip is-accent"><span lang="en">Overview</span><b class="wn-todo-tag"><span lang="en">Required</span></b></span>
+                  <span class="wn-page-chip"><span lang="en">Usage</span></span>
+                </div>
+                <div class="wn-nav-trace mono"><span>?view=overview</span><svg class="ico ico-12" aria-hidden="true"><use href="#i-arrow-right"></use></svg><span>#/overview</span></div>
+              </div>
+              <div class="wn-nav-pane" data-wn-nav-pane="bot">
+                <div class="wn-nav-top">
+                  <strong class="wn-nav-title"><span lang="en">Bot</span></strong>
+                  <span class="wn-pill mono">5 pages · 2 tabs max</span>
+                </div>
+                <div class="wn-nav-chips">
+                  <span class="wn-page-chip"><span lang="en">Bots &amp; Data</span></span>
+                  <span class="wn-page-chip"><span lang="en">Skills</span></span>
+                  <span class="wn-page-chip"><span lang="en">Apps</span></span>
+                  <span class="wn-page-chip"><span lang="en">Prompts</span></span>
+                  <span class="wn-page-chip">Webhook</span>
+                </div>
+                <div class="wn-nav-trace mono"><span>?view=sharing</span><svg class="ico ico-12" aria-hidden="true"><use href="#i-arrow-right"></use></svg><span>#/bots/sharing</span></div>
+              </div>
+              <div class="wn-nav-pane" data-wn-nav-pane="devices">
+                <div class="wn-nav-top">
+                  <strong class="wn-nav-title"><span lang="en">Computers &amp; Devices</span></strong>
+                  <span class="wn-pill mono">5 pages · ≤2 tabs</span>
+                </div>
+                <div class="wn-nav-chips">
+                  <span class="wn-page-chip"><span lang="en">Devices</span></span>
+                  <span class="wn-page-chip"><span lang="en">Push</span></span>
+                  <span class="wn-page-chip"><span lang="en">Access</span></span>
+                  <span class="wn-page-chip is-accent"><span lang="en">Execution</span></span>
+                  <span class="wn-page-chip"><span lang="en">Federation</span></span>
+                </div>
+                <div class="wn-nav-trace mono"><span>?view=execution</span><svg class="ico ico-12" aria-hidden="true"><use href="#i-arrow-right"></use></svg><span>#/execution</span></div>
+              </div>
+              <div class="wn-nav-pane" data-wn-nav-pane="models">
+                <div class="wn-nav-top">
+                  <strong class="wn-nav-title"><span lang="en">Models &amp; External</span></strong>
+                  <span class="wn-pill mono">6 pages · split</span>
+                </div>
+                <div class="wn-nav-chips">
+                  <span class="wn-page-chip"><span lang="en">Models</span></span>
+                  <span class="wn-page-chip is-accent"><span lang="en">Voice</span><b>L1</b></span>
+                  <span class="wn-page-chip is-accent"><span lang="en">Media</span><b>L1</b></span>
+                  <span class="wn-page-chip is-accent"><span lang="en">Web Tools</span><b>L1</b></span>
+                  <span class="wn-page-chip"><span lang="en">Web</span></span>
+                  <span class="wn-page-chip"><span lang="en">Updates</span></span>
+                </div>
+                <div class="wn-nav-trace mono"><span>?view=speech</span><svg class="ico ico-12" aria-hidden="true"><use href="#i-arrow-right"></use></svg><span>#/speech</span></div>
+              </div>
+              <div class="wn-nav-pane" data-wn-nav-pane="system">
+                <div class="wn-nav-top">
+                  <strong class="wn-nav-title"><span lang="en">System</span></strong>
+                  <span class="wn-pill mono">6 pages · role-locked</span>
+                </div>
+                <div class="wn-nav-chips">
+                  <span class="wn-page-chip is-accent"><span lang="en">Users</span><b>L1</b></span>
+                  <span class="wn-page-chip"><span lang="en">Account</span></span>
+                  <span class="wn-page-chip"><span lang="en">System</span></span>
+                  <span class="wn-page-chip"><span lang="en">Diagnostics</span></span>
+                  <span class="wn-page-chip"><span lang="en">Backup</span></span>
+                  <span class="wn-page-chip"><span lang="en">Logs</span></span>
+                </div>
+                <div class="wn-nav-trace mono"><span>member /users</span><svg class="ico ico-12" aria-hidden="true"><use href="#i-arrow-right"></use></svg><span>403 ADMIN_ONLY</span></div>
+              </div>
+            </div>
+          </div>
+        </article>
+
+        <!-- 12-03 B · Multi-Box registry & no-box -->
+        <article class="bento-card v4-side reveal">
+          <header class="bento-head">
+            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-cpu"></use></svg></span>
+            <span class="bento-tag mono">Multi-Box</span>
+          </header>
+          <h3><span lang="en">Multi-Box registry, per-Bot routing &amp; no-box mode</span></h3>
+          <p><span lang="en">Register multiple <code>local</code> / <code>instabox</code> / <code>remote</code> backends in <code>boxes.json</code> (with strict redaction) and bind <code>executionBoxId</code> per Bot. Unavailable targets return <code>503 E_BOX_UNAVAILABLE</code> without silent fallback, while <code>none</code> runs locally without a box.</span></p>
+          <div class="wn-widget wn-box-demo" id="wnBoxDemo" role="region" aria-label="Multi-Box routing demo">
+            <div class="wn-seg-bar" role="group" aria-label="executionBoxId">
+              <button type="button" class="wn-seg-btn is-active" data-wn-box="local" aria-pressed="true">local</button>
+              <button type="button" class="wn-seg-btn" data-wn-box="instabox" aria-pressed="false">instabox</button>
+              <button type="button" class="wn-seg-btn" data-wn-box="none" aria-pressed="false">none</button>
+              <button type="button" class="wn-seg-btn" data-wn-box="offline" aria-pressed="false">offline</button>
+            </div>
+            <div class="wn-box-pipe mono">
+              <span class="wn-node">Bot</span>
+              <span class="wn-wire"><i></i></span>
+              <span class="wn-node">box-router</span>
+              <span class="wn-wire"><i></i></span>
+              <span class="wn-node is-target" data-wn-box-target>local-box</span>
+            </div>
+            <div class="wn-status-pane is-active mono" data-wn-box-pane="local"><i class="wn-dot is-ok"></i><span>200 OK · local-box (VNC :6081)</span></div>
+            <div class="wn-status-pane mono" data-wn-box-pane="instabox"><i class="wn-dot is-ok"></i><span>200 OK · instabox-cloud (:18443)</span></div>
+            <div class="wn-status-pane mono" data-wn-box-pane="none"><i class="wn-dot is-muted"></i><span>Local exec · desktop → 400 E_NO_BOX</span></div>
+            <div class="wn-status-pane mono" data-wn-box-pane="offline"><i class="wn-dot is-warn"></i><span>503 E_BOX_UNAVAILABLE · no fallback</span></div>
+          </div>
+        </article>
+
+        <!-- 12-03 C · Image & context latency -->
+        <article class="bento-card v4-wide reveal">
+          <header class="bento-head">
+            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-zap"></use></svg></span>
+            <span class="bento-tag mono">Latency &amp; Cache</span>
+          </header>
+          <h3><span lang="en">Lower image &amp; long-context latency</span></h3>
+          <p><span lang="en">Reads PNG/JPEG/GIF/WebP header dimensions to downscale high-res Retina PNGs, picks the smaller PNG/JPEG encoding, prunes superseding snapshots and oversized tool outputs in batches, stays strictly append-only until cache rebuild pays off, and scopes OpenAI Chat reasoning replay to the active turn.</span></p>
+          <div class="wn-widget wn-ctx-demo" id="wnCtxDemo" role="region" aria-label="Image compression and prefix KV reuse comparison">
+            <div class="wn-ctx-head">
+              <div class="wn-seg-bar" role="group" aria-label="Context mode">
+                <button type="button" class="wn-seg-btn is-active" data-wn-ctx="opt" aria-pressed="true"><span lang="en">After</span></button>
+                <button type="button" class="wn-seg-btn" data-wn-ctx="raw" aria-pressed="false"><span lang="en">Before</span></button>
+              </div>
+              <span class="wn-pill mono wn-ctx-badge" data-wn-ctx-pane="opt" data-active="true">KV HIT · append-only</span>
+              <span class="wn-pill mono wn-ctx-badge" data-wn-ctx-pane="raw" data-active="false">Cache rebuild · heavy</span>
+            </div>
+            <div class="wn-ctx-track" aria-hidden="true">
+              <span class="wn-ctx-blk is-prefix mono"><span lang="en">Prefix KV</span></span>
+              <span class="wn-ctx-blk is-snap mono"><span lang="en">Snaps×4</span></span>
+              <span class="wn-ctx-blk is-img mono">1024/q72</span>
+            </div>
+            <div class="wn-ctx-metrics mono">
+              <div class="wn-ctx-row is-active" data-wn-ctx-pane="opt">
+                <span>Retina PNG → JPEG: <b>3.2 MB → 118 KB</b></span>
+                <span class="wn-ctx-good"><span lang="en">94% KV hit</span></span>
+              </div>
+              <div class="wn-ctx-row" data-wn-ctx-pane="raw">
+                <span>Retina 2880×1800: <b>3.2 MB · 6400 tok</b></span>
+                <span class="wn-ctx-warn"><span lang="en">Full re-prefill</span></span>
+              </div>
+            </div>
+          </div>
+        </article>
+
+        <!-- 12-03 D · Hardened container hint & clients -->
+        <article class="bento-card v4-side reveal">
+          <header class="bento-head">
+            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-wrench"></use></svg></span>
+            <span class="bento-tag mono">Container &amp; Clients</span>
+          </header>
+          <h3><span lang="en">Quiet hardened container hint &amp; client fixes</span></h3>
+          <p><span lang="en">Missing Docker CLI in hardened containers now renders a neutral info card with expandable setup steps (plus opt-in <code>--with-docker-cli</code>); desktop delays suggestion cleanup by 180 ms on brief blur; Android 1.27.0 bypasses cloud auth for auto-review preference RPCs and fixes the Companion build.</span></p>
+          <div class="wn-widget wn-hint-demo" id="wnHintDemo" role="region" aria-label="Container hint and client fixes">
+            <button type="button" class="wn-hint-toggle" aria-expanded="false">
+              <svg class="ico ico-14" aria-hidden="true"><use href="#i-info"></use></svg>
+              <span><span lang="en">Host does not manage Boxes directly by default</span></span>
+              <svg class="ico ico-14 wn-hint-chev" aria-hidden="true"><use href="#i-chevron-down"></use></svg>
+            </button>
+            <div class="wn-hint-body" hidden>
+              <ul class="wn-hint-opts mono">
+                <li><span>1.</span> ROKBOT_BOX_MANAGER_URL</li>
+                <li><span>2.</span> <span lang="en">Host source mode</span></li>
+                <li><span>3.</span> build-docker.py --with-docker-cli</li>
+              </ul>
+            </div>
+            <div class="wn-hint-foot mono">
+              <span><i class="wn-dot is-ok"></i>Blur guard · 180 ms</span>
+              <span><i class="wn-dot is-ok"></i>Android 1.27 RPC</span>
+            </div>
+          </div>
+        </article>
+      </div>
+
+      <div class="release-strip reveal">
+        <span class="release-strip-label"><span lang="en">Merged PRs</span></span>
+        <span class="release-strip-items">
+          <span><svg class="ico ico-14" aria-hidden="true"><use href="#i-layout-grid"></use></svg><span lang="en">Admin nav &amp; polish (#147, #149)</span></span>
+          <span><svg class="ico ico-14" aria-hidden="true"><use href="#i-cpu"></use></svg><span lang="en">Multi-Box (#150) &amp; perf (#151)</span></span>
+          <span><svg class="ico ico-14" aria-hidden="true"><use href="#i-wrench"></use></svg><span lang="en">Container (#148) &amp; clients (#125/#146/#155)</span></span>
+        </span>
+        <a class="link-ico" href="https://github.com/hongfaqiu/rokbot/blob/main/docs/releases/2026-12-03.md" rel="noopener"><span lang="en">Full release notes</span><svg class="ico ico-14" aria-hidden="true"><use href="#i-arrow-up-right"></use></svg></a>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== WHAT'S NEW (2026-12-01) — BENTO ==================== -->
+  <!-- Shipped on main up to 3f9a81c (tag v2026.12.01). -->
+  <section class="section whatsnew-section" id="whatsnew-1201" aria-labelledby="whatsnew1201Heading">
+    <div class="container">
+      <div class="section-head">
+        <span class="section-kicker">What’s new · 2026-12-01</span>
+        <h2 id="whatsnew1201Heading"><span lang="en">Dec 1: auto-approve with a paper trail, and generated images no longer vanish</span></h2>
+        <p>
+          
+          <span lang="en">Auto-review can settle approval cards by rule and keeps an audit log; images a Bot generates now land in the chat through every patch; a failed library or skill sync no longer drags the whole turn down. The admin console gains Runtime diagnostics and Backup &amp; restore, webhook events run per Bot in parallel, and usage report pages stop re-summing the range.</span>
+        </p>
+      </div>
+
+      <div class="bento bento-v4">
+        <article class="bento-card v4-wide reveal">
+          <header class="bento-head">
+            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-shield-check"></use></svg></span>
+            <span class="bento-tag mono">Auto-approve</span>
+          </header>
+          <h3><span lang="en">Approval cards settle by rule, every step on record</span></h3>
+          <p><span lang="en">Write allow rules for auto-review that match on surface, tool kind, decision and target, in one of three modes: off, log only, or apply. Every automatic settlement is written to an audit log, and “always allow” on a card only covers that one exact action on that one Bot for 24 hours. A fleet of always-on Bots no longer needs someone clicking Approve all day.</span></p>
+          <div class="wn-widget wn-approve-demo" id="wnApproveDemo" role="region" aria-label="Auto-approve rule mode demo">
+            <div class="wn-seg-bar" role="group" aria-label="Rule mode">
+              <button type="button" class="wn-seg-btn" data-wn-mode="off" aria-pressed="false"><span lang="en">Off</span></button>
+              <button type="button" class="wn-seg-btn" data-wn-mode="log" aria-pressed="false"><span lang="en">Log only</span></button>
+              <button type="button" class="wn-seg-btn is-active" data-wn-mode="apply" aria-pressed="true"><span lang="en">Apply</span></button>
+            </div>
+            <div class="wn-approve-card">
+              <div class="wn-approve-cmd mono"><span>shell · git status</span><b class="wn-pill">24h scoped</b></div>
+              <div class="wn-approve-res mono is-active" data-wn-mode-pane="apply"><i class="wn-dot is-ok"></i><span>AUTO_ALLOW · rule #2 · audit #418</span></div>
+              <div class="wn-approve-res mono" data-wn-mode-pane="log"><i class="wn-dot is-warn"></i><span>DRY_RUN · matched rule #2 · logged</span></div>
+              <div class="wn-approve-res mono" data-wn-mode-pane="off"><i class="wn-dot is-muted"></i><span>PENDING · awaiting manual tap</span></div>
+            </div>
+          </div>
+        </article>
+
+        <article class="bento-card v4-side reveal">
+          <header class="bento-head">
+            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-image"></use></svg></span>
+            <span class="bento-tag mono">Image delivery</span>
+          </header>
+          <h3><span lang="en">Generated images always reach the chat</span></h3>
+          <p><span lang="en">Image delivery now ships in every recipe patch: writing the file, attaching it to the chat and reporting failures behave the same on every client, and a failure names the stage where it broke instead of just showing “no result”.</span></p>
+          <div class="wn-widget wn-img-demo" id="wnImgDemo" role="region" aria-label="Image delivery pipeline demo">
+            <div class="wn-seg-bar" role="group" aria-label="Delivery outcome">
+              <button type="button" class="wn-seg-btn is-active" data-wn-img="ok" aria-pressed="true"><span lang="en">Delivered</span></button>
+              <button type="button" class="wn-seg-btn" data-wn-img="err" aria-pressed="false"><span lang="en">Stage error</span></button>
+            </div>
+            <div class="wn-img-pipe mono">
+              <span class="wn-pipe-step is-ok"><span lang="en">Write</span></span>
+              <svg class="ico ico-12" aria-hidden="true"><use href="#i-arrow-right"></use></svg>
+              <span class="wn-pipe-step" data-wn-img-attach><span lang="en">Attach</span></span>
+              <svg class="ico ico-12" aria-hidden="true"><use href="#i-arrow-right"></use></svg>
+              <span class="wn-pipe-step" data-wn-img-chat><span lang="en">Chat</span></span>
+            </div>
+            <div class="wn-status-pane is-active mono" data-wn-img-pane="ok"><i class="wn-dot is-ok"></i><span>poster.png → chat attachment ready</span></div>
+            <div class="wn-status-pane mono" data-wn-img-pane="err"><i class="wn-dot is-warn"></i><span>attach failed: 413 payload too large</span></div>
+          </div>
+        </article>
+
+        <article class="bento-card v4-third reveal">
+          <header class="bento-head">
+            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-folder"></use></svg></span>
+            <span class="bento-tag mono">Library sync</span>
+          </header>
+          <h3><span lang="en">Library sync survives a flaky link</span></h3>
+          <p><span lang="en">Bot library and skill sync upload only what changed, each sync is bounded by a timeout and every file is hashed once; when a sync fails the turn keeps going instead of stalling.</span></p>
+          <div class="wn-widget wn-sync-demo" aria-hidden="true">
+            <div class="wn-sync-row mono"><span>guide.md</span><span class="wn-sync-skip">unchanged · skip</span></div>
+            <div class="wn-sync-row mono"><span>notes.md</span><span class="wn-sync-up">Δ upload</span></div>
+            <div class="wn-sync-bar"><i></i></div>
+            <div class="wn-sync-foot mono"><span>hash ×1 · timeout 12s</span><b>turn ok</b></div>
+          </div>
+        </article>
+
+        <article class="bento-card v4-third reveal">
+          <header class="bento-head">
+            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-gauge"></use></svg></span>
+            <span class="bento-tag mono">Usage</span>
+          </header>
+          <h3><span lang="en">Report pages keep their sums</span></h3>
+          <p><span lang="en">Paging through one range reuses the sums and trend already worked out and only re-folds when the data actually changed, so big ledgers page faster while the numbers match a fresh read exactly.</span></p>
+          <div class="wn-widget wn-fold-demo" id="wnFoldDemo" role="region" aria-label="Usage pagination cache demo">
+            <div class="wn-fold-top mono">
+              <span>4.64M tok · 94% cache</span>
+              <span class="wn-pill wn-fold-pill">SUM CACHED</span>
+            </div>
+            <div class="wn-fold-rows mono">
+              <div class="wn-fold-page is-active" data-wn-page-pane="1">
+                <span>#101 · sonnet-4.6 · 1.2s</span><span>#102 · haiku-4.5 · 0.4s</span>
+              </div>
+              <div class="wn-fold-page" data-wn-page-pane="2">
+                <span>#103 · gpt-5.1 · 1.6s</span><span>#104 · deepseek-v4 · 0.9s</span>
+              </div>
+              <div class="wn-fold-page" data-wn-page-pane="3">
+                <span>#105 · sonnet-4.6 · 1.1s</span><span>#106 · haiku-4.5 · 0.3s</span>
+              </div>
+            </div>
+            <div class="wn-fold-pager" role="group" aria-label="Page">
+              <span class="mono wn-fold-lbl"><span lang="en">Page</span></span>
+              <button type="button" class="wn-page-btn is-active" data-wn-page="1" aria-pressed="true">1</button>
+              <button type="button" class="wn-page-btn" data-wn-page="2" aria-pressed="false">2</button>
+              <button type="button" class="wn-page-btn" data-wn-page="3" aria-pressed="false">3</button>
+            </div>
+          </div>
+        </article>
+
+        <article class="bento-card v4-third reveal">
+          <header class="bento-head">
+            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-file-text"></use></svg></span>
+            <span class="bento-tag mono">Diagnostics</span>
+          </header>
+          <h3><span lang="en">Runtime diagnostics and redacted backups</span></h3>
+          <p><span lang="en">System settings and logs gains Runtime diagnostics and Backup &amp; restore: the first lists runtime state, disk and health checks read-only, the second exports a config snapshot section by section and never includes keys, passwords or session credentials.</span></p>
+          <div class="wn-widget wn-diag-demo" id="wnDiagDemo" role="region" aria-label="Runtime diagnostics and config snapshot toggle">
+            <div class="wn-seg-bar" role="group" aria-label="View">
+              <button type="button" class="wn-seg-btn is-active" data-wn-diag="health" aria-pressed="true"><span lang="en">Diagnostics</span></button>
+              <button type="button" class="wn-seg-btn" data-wn-diag="backup" aria-pressed="false"><span lang="en">Backup</span></button>
+            </div>
+            <div class="wn-diag-pane is-active mono" data-wn-diag-pane="health">
+              <div><span>Host runtime</span><b class="wn-ok-txt">ready</b></div>
+              <div><span>Disk free</span><b>42.8 GB</b></div>
+              <div><span>Box check</span><b class="wn-ok-txt">healthy</b></div>
+            </div>
+            <div class="wn-diag-pane mono" data-wn-diag-pane="backup">
+              <div class="wn-snap-chips"><span>✓ Skills</span><span>✓ Prompts</span><span>✓ Hooks</span></div>
+              <div class="wn-redacted"><svg class="ico ico-12" aria-hidden="true"><use href="#i-lock"></use></svg><span>API keys &amp; passwords omitted</span></div>
+            </div>
+          </div>
+        </article>
+      </div>
+
+      <div class="release-strip reveal">
+        <span class="release-strip-label"><span lang="en">Also fixed</span></span>
+        <span class="release-strip-items">
+          <span><svg class="ico ico-14" aria-hidden="true"><use href="#i-zap"></use></svg><span lang="en">Webhook events of different Bots run in parallel</span></span>
+          <span><svg class="ico ico-14" aria-hidden="true"><use href="#i-monitor"></use></svg><span lang="en">The Bot computer viewer reaches the right desktop</span></span>
+          <span><svg class="ico ico-14" aria-hidden="true"><use href="#i-bot"></use></svg><span lang="en">Long Bot lists load without timing out, avatars arrive lighter</span></span>
+          <span><svg class="ico ico-14" aria-hidden="true"><use href="#i-upload"></use></svg><span lang="en">Room attachments reach every group member</span></span>
+          <span><svg class="ico ico-14" aria-hidden="true"><use href="#i-plat-android"></use></svg><span lang="en">Android video fullscreen and call hang-up fixed</span></span>
+          <span><svg class="ico ico-14" aria-hidden="true"><use href="#i-rotate-cw"></use></svg><span lang="en">Steadier desktop updates; async failures show in the Bot error tray</span></span>
+        </span>
+        <a class="link-ico" href="https://github.com/hongfaqiu/rokbot/blob/main/docs/releases/2026-11-30.md" rel="noopener"><span lang="en">Full release notes</span><svg class="ico ico-14" aria-hidden="true"><use href="#i-arrow-up-right"></use></svg></a>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== WHAT'S NEW (2026-11-27) — BENTO ==================== -->
+  <section class="section whatsnew-section" id="whatsnew-1127" aria-labelledby="whatsnew1127Heading">
+    <div class="container">
+      <div class="section-head">
+        <span class="section-kicker">What’s new · 2026-11-27</span>
+        <h2 id="whatsnew1127Heading"><span lang="en">Fourth drop: canvas, usage, migration and a CLI</span></h2>
+        <p>
+          
+          <span lang="en">Canvases open in the app and can be shared publicly, usage reports on every client, one-step migration from Grok Bot, faster suggestions with inline completion, a paged admin console and the new rokbot CLI. Desktop and web 1.3.3, Android 1.26.0-rokbot.11.</span>
+        </p>
+      </div>
+
+      <div class="bento bento-v4">
+        <!-- V4 A · Suggestions v4 -->
+        <article class="bento-card v4-wide reveal">
+          <header class="bento-head">
+            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-sparkles"></use></svg></span>
+            <span class="bento-tag mono">Suggestions v4</span>
+          </header>
+          <h3><span lang="en">Suggestions: 12x faster, and they finish your sentence</span></h3>
+          <p><span lang="en">Suggestions are kept per Bot and prefetched after each reply; as you type, ghost text offers the rest of the sentence. Press Tab to accept, IME-aware.</span></p>
+          <div class="ghost-input mono" aria-hidden="true"><span class="ghost-typed"><span lang="en">Turn this report</span></span><span class="ghost-rest"><span lang="en">&nbsp;into a three-point summary</span></span><span class="ghost-key">Tab</span></div>
+          <div class="v4-stat" aria-hidden="true">
+            <div><span class="mono v4-stat-old">~1960 ms</span><svg class="ico ico-14"><use href="#i-arrow-right"></use></svg><span class="mono v4-stat-new">~165 ms</span></div>
+            <span><span lang="en">from composer focus to suggestions</span></span>
+          </div>
+        </article>
+
+        <!-- V4 B · Canvas -->
+        <article class="bento-card v4-side reveal">
+          <header class="bento-head">
+            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-layout-grid"></use></svg></span>
+            <span class="bento-tag mono">Canvas</span>
+          </header>
+          <h3><span lang="en">Canvas: opens in the app, private by default</span></h3>
+          <p><span lang="en">Pages your Bots write are hosted by your Host and open inside every client. Share publicly when you want; unsharing kills the link at once. Bot details list all of its canvases.</span></p>
+          <div class="share-mock" aria-hidden="true">
+            <div><svg class="ico ico-14"><use href="#i-lock"></use></svg><span lang="en">Private</span><b class="mono">/canvas/app/…</b></div>
+            <div class="is-on"><svg class="ico ico-14"><use href="#i-globe"></use></svg><span lang="en">Shared</span><b class="mono">/canvas/7f3c…</b></div>
+          </div>
+        </article>
+
+        <!-- V4 C · Usage -->
+        <article class="bento-card v4-third reveal">
+          <header class="bento-head">
+            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-gauge"></use></svg></span>
+            <span class="bento-tag mono">Usage</span>
+          </header>
+          <h3><span lang="en">Usage reports on every client</span></h3>
+          <p><span lang="en">Every model call records its model, Bot, duration and status. Filter by range, see trends and requests, export CSV.</span></p>
+          <div class="usage-bars" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+        </article>
+
+        <!-- V4 D · Migration -->
+        <article class="bento-card v4-third reveal">
+          <header class="bento-head">
+            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-upload"></use></svg></span>
+            <span class="bento-tag mono">Migrate</span>
+          </header>
+          <h3><span lang="en">Migrate from Grok Bot</span></h3>
+          <p><span lang="en">Bring Bots, instructions, memories, skills, routines and chats along. Preview, then import; reruns never duplicate.</span></p>
+          <ol class="step-list mono" aria-hidden="true"><li><span>01</span><span lang="en">Read local data or export</span></li><li><span>02</span><span lang="en">Preview</span></li><li><span>03</span><span lang="en">Import</span></li></ol>
+        </article>
+
+        <!-- V4 E · CLI -->
+        <article class="bento-card v4-third reveal">
+          <header class="bento-head">
+            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-terminal"></use></svg></span>
+            <span class="bento-tag mono">rokbot CLI</span>
+          </header>
+          <h3><span lang="en">One command for operations</span></h3>
+          <p><span lang="en">Deploy, set up the admin, check the environment, update, roll back and pack. Node.js 20+ only.</span></p>
+          <pre class="cli-mock mono" aria-hidden="true"><span>$ npx rokbot doctor</span>
+<span>$ npx rokbot init</span>
+<span>$ npx rokbot up</span></pre>
+        </article>
+
+        <!-- V4 F · Admin pages -->
+        <article class="bento-card v4-half reveal">
+          <header class="bento-head">
+            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-layers"></use></svg></span>
+            <span class="bento-tag mono">Admin console</span>
+          </header>
+          <h3><span lang="en">A paged admin console</span></h3>
+          <p><span lang="en">Overview, Models, Usage, Clients, Devices, Bots, Account and System each get a page with left-hand navigation and their own modules; old links redirect.</span></p>
+        </article>
+
+        <!-- V4 G · Android + license -->
+        <article class="bento-card v4-half reveal">
+          <header class="bento-head">
+            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-plat-android"></use></svg></span>
+            <span class="bento-tag mono">1.26.0-rokbot.11</span>
+          </header>
+          <h3><span lang="en">Steadier Android cold starts, one sharp splash logo</span></h3>
+          <p><span lang="en">Fixes a cold-start crash, and the splash shows a sharp RokBot logo from the first frame. Licensing moves to the RokBot Noncommercial License 1.0, with the upstream ProkBot license kept as is.</span></p>
+        </article>
+      </div>
+
+      <p class="bento-sublabel mono"><span lang="en">Earlier drops the same day</span></p>
+
+      <div class="bento">
+        <!-- A · Suggestions v2 -->
+        <article class="bento-card bento-a reveal">
+          <header class="bento-head">
+            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-sparkles"></use></svg></span>
+            <span class="bento-tag mono">Suggestions v2</span>
+          </header>
+          <h3><span lang="en">Suggestions v2: shows on focus, sends on tap</span></h3>
+          <p><span lang="en">With history, a model writes suggestions from the live context; empty chats show only your quick phrases. Don’t want model calls? Turn off AI suggestions.</span></p>
+
+          <div class="sugg-demo" aria-hidden="true">
+            <div class="sugg-msg sugg-msg-user"><span lang="en">Why do suggestions always show the same text?</span></div>
+            <div class="sugg-msg sugg-msg-bot"><span lang="en">Found it: the default route used high effort and timed out. Timeout relaxed, lowest effort applied.</span></div>
+            <div class="sugg-msg sugg-msg-sent"><span lang="en">Add unit tests too</span></div>
+            <div class="sugg-chips">
+              <span class="sugg-chip is-phrase"><svg class="ico ico-12"><use href="#i-zap"></use></svg><span lang="en">Continue</span></span>
+              <span class="sugg-chip is-phrase"><svg class="ico ico-12"><use href="#i-zap"></use></svg><span lang="en">Summarize</span></span>
+              <span class="sugg-chip is-ai is-pick"><svg class="ico ico-12"><use href="#i-sparkles"></use></svg><span lang="en">Add unit tests too</span></span>
+              <span class="sugg-chip is-ai"><svg class="ico ico-12"><use href="#i-sparkles"></use></svg><span lang="en">Show the updated API docs</span></span>
+            </div>
+            <div class="sugg-input"><span class="sugg-caret"></span><span class="sugg-ph"><span lang="en">Message Engineer…</span></span><span class="sugg-send"><svg class="ico ico-14"><use href="#i-send"></use></svg></span></div>
+          </div>
+
+          <ul class="bento-points">
+            <li><svg class="ico ico-14" aria-hidden="true"><use href="#i-check"></use></svg><span lang="en">Master switch plus a separate AI-generation switch</span></li>
+            <li><svg class="ico ico-14" aria-hidden="true"><use href="#i-check"></use></svg><span lang="en">Custom quick phrases live on the Host and sync to desktop, web and Android</span></li>
+            <li><svg class="ico ico-14" aria-hidden="true"><use href="#i-check"></use></svg><span lang="en">Tap to send instantly; only visible while the composer is focused</span></li>
+          </ul>
+        </article>
+
+        <!-- B · Android create group -->
+        <article class="bento-card bento-b reveal">
+          <header class="bento-head">
+            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-users"></use></svg></span>
+            <span class="bento-tag mono">Android · New Group</span>
+          </header>
+          <h3><span lang="en">Android group chats, desktop-identical</span></h3>
+          <p><span lang="en">One screen, a “To:” recipient bar, up to 6 Bots, create a Bot inline. Same auto-naming as desktop, and failures roll back cleanly.</span></p>
+          <div class="bento-phone">
+            <div class="phone-bezel">
+              <img class="th-light" src="/img/android-create-group.webp" width="540" height="1200" loading="lazy" decoding="async" alt="Android New Group: 3 Bots selected in the top To bar">
+              <img class="th-dark" src="/img/android-create-group-dark.webp" width="540" height="1200" loading="lazy" decoding="async" alt="Android New Group dark mode UI">
+            </div>
+          </div>
+        </article>
+
+        <!-- C · RokBot pickers -->
+        <article class="bento-card bento-c reveal">
+          <header class="bento-head">
+            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-chevrons-up-down"></use></svg></span>
+            <span class="bento-tag mono">Pickers</span>
+          </header>
+          <h3><span lang="en">Pickers in RokBot’s own style</span></h3>
+          <p><span lang="en">Native selects in default, scenario and per-Bot routes are gone: the web admin gets a matching drop-down menu, Android gets a bottom sheet — tuned for light and dark.</span></p>
+          <div class="picker-stage">
+            <div class="browser-frame picker-web">
+              <div class="win-bar"><span class="win-dots"><i></i><i></i><i></i></span><span class="win-title mono">:18080/admin?view=model</span></div>
+              <img class="th-light" src="/img/admin-model-select-light.webp" width="1400" height="984" loading="lazy" decoding="async" alt="Admin Console scenario model picker (light theme)">
+              <img class="th-dark" src="/img/admin-model-select-dark.webp" width="1400" height="984" loading="lazy" decoding="async" alt="Admin Console scenario model picker (dark theme)">
+            </div>
+            <div class="phone-bezel picker-phone">
+              <img class="th-light" src="/img/android-model-sheet-light.webp" width="540" height="1200" loading="lazy" decoding="async" alt="Android model profile bottom-sheet picker (light theme)">
+              <img class="th-dark" src="/img/android-model-sheet-dark.webp" width="540" height="1200" loading="lazy" decoding="async" alt="Android model profile bottom-sheet picker (dark theme)">
+            </div>
+          </div>
+        </article>
+
+        <!-- D · Self-management tools -->
+        <article class="bento-card bento-d reveal">
+          <header class="bento-head">
+            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-wrench"></use></svg></span>
+            <span class="bento-tag mono">Self-hosted tools</span>
+          </header>
+          <h3><span lang="en">Bots manage themselves again</span></h3>
+          <p><span lang="en">Self-hosted Hosts now ship every self-management tool, so Bots can update memory, tune routines, edit profile and skills, and spawn new agents.</span></p>
+          <ul class="tool-grid">
+            <li style="--i:0"><svg class="ico ico-14" aria-hidden="true"><use href="#i-brain"></use></svg><span lang="en">Memory</span></li>
+            <li style="--i:1"><svg class="ico ico-14" aria-hidden="true"><use href="#i-calendar-clock"></use></svg><span lang="en">Routines</span></li>
+            <li style="--i:2"><svg class="ico ico-14" aria-hidden="true"><use href="#i-list-check"></use></svg><span class="mono">Tracked Tasks</span></li>
+            <li style="--i:3"><svg class="ico ico-14" aria-hidden="true"><use href="#i-user-pen"></use></svg><span class="mono">UpdateProfile</span></li>
+            <li style="--i:4"><svg class="ico ico-14" aria-hidden="true"><use href="#i-file-text"></use></svg><span class="mono">UpdateSkill</span></li>
+            <li style="--i:5"><svg class="ico ico-14" aria-hidden="true"><use href="#i-bot"></use></svg><span class="mono">CreateAgent</span></li>
+            <li style="--i:6"><svg class="ico ico-14" aria-hidden="true"><use href="#i-gauge"></use></svg><span class="mono">SetEffort</span></li>
+            <li style="--i:7"><svg class="ico ico-14" aria-hidden="true"><use href="#i-form"></use></svg><span class="mono">RequestUserForm</span></li>
+          </ul>
+          <p class="bento-note"><svg class="ico ico-14" aria-hidden="true"><use href="#i-check-circle"></use></svg><span lang="en">Fixed empty Tracked Tasks results: progress and output now show up correctly.</span></p>
+        </article>
+
+        <!-- E · Desktop 1.3.1 -->
+        <article class="bento-card bento-e reveal">
+          <header class="bento-head">
+            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-rotate-cw"></use></svg></span>
+            <span class="bento-tag mono">Desktop 1.3.1</span>
+          </header>
+          <h3><span lang="en">Desktop 1.3.1, auto-updating</span></h3>
+          <p><span lang="en">Bumped to 1.3.1 so existing 1.3.0 installs on macOS, Windows and Linux get the update offer from your Host.</span></p>
+          <div class="update-mock" aria-hidden="true">
+            <div class="update-row"><span class="mono">1.3.0</span><svg class="ico ico-14"><use href="#i-arrow-right"></use></svg><span class="mono strong">1.3.1</span><span class="update-state"><i></i><span lang="en">Updating</span></span></div>
+            <div class="update-bar"><i></i></div>
+            <div class="update-meta mono"><span>ASAR delta</span><span>SHA-256 verified</span></div>
+          </div>
+        </article>
+
+        <!-- F · Android signing -->
+        <article class="bento-card bento-f reveal">
+          <header class="bento-head">
+            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-badge-check"></use></svg></span>
+            <span class="bento-tag mono">1.26.0-rokbot.10</span>
+          </header>
+          <h3><span lang="en">Official Android signing, in-place upgrades</span></h3>
+          <p><span lang="en">Release builds always use the RokBot signing certificate; a missing or mismatched key fails the build instead of producing an APK that can’t upgrade.</span></p>
+          <div class="cert-mock mono" aria-hidden="true">
+            <div><span>installed</span><b>9F:2A:…:C4:71</b></div>
+            <div><span>update</span><b>9F:2A:…:C4:71</b></div>
+            <div class="cert-ok"><svg class="ico ico-13"><use href="#i-check"></use></svg><span lang="en">Certificate match · upgrade in place</span></div>
+          </div>
+        </article>
+
+        <!-- G · No size limit -->
+        <article class="bento-card bento-g reveal">
+          <header class="bento-head">
+            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-upload"></use></svg></span>
+            <span class="bento-tag mono">Streaming copy</span>
+          </header>
+          <h3><span lang="en">No more single-file size limit</span></h3>
+          <p><span lang="en">Copies between your computer and the Bot workspace now stream in chunks. Need a cap? Set <code>ROKBOT_MAX_TRANSFER_BYTES</code>.</span></p>
+          <div class="stream-mock" aria-hidden="true">
+            <span class="mono">dataset.tar · 4.2 GB</span>
+            <div class="stream-lane"><i></i><i></i><i></i><i></i><i></i><i></i></div>
+            <span class="mono stream-cap">∞</span>
+          </div>
+        </article>
+      </div>
+
+      <div class="release-strip reveal">
+        <span class="release-strip-label"><span lang="en">Earlier that day</span></span>
+        <span class="release-strip-items">
+          <span><svg class="ico ico-14" aria-hidden="true"><use href="#i-plat-linux"></use></svg><span lang="en">Linux desktop x64 / arm64</span></span>
+          <span><svg class="ico ico-14" aria-hidden="true"><use href="#i-cpu"></use></svg><span lang="en">6 per-scenario model routes</span></span>
+          <span><svg class="ico ico-14" aria-hidden="true"><use href="#i-download"></use></svg><span lang="en">Multi-select image download</span></span>
+          <span><svg class="ico ico-14" aria-hidden="true"><use href="#i-layers"></use></svg><span lang="en">Desktop &amp; web on the 1.3.0 baseline</span></span>
+        </span>
+        <a class="link-ico" href="https://github.com/hongfaqiu/rokbot/blob/main/docs/releases/2026-11-27.md" rel="noopener"><span lang="en">Full release notes</span><svg class="ico ico-14" aria-hidden="true"><use href="#i-arrow-up-right"></use></svg></a>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== INTERACTIVE PLAYGROUND (5 LIVE SIMULATIONS) ==================== -->
+  <section class="section demos-section" id="demos" aria-labelledby="demosHeading">
+    <div class="container">
+      <div class="section-head">
+        <span class="section-kicker">Interactive Playground</span>
+        <h2 id="demosHeading"><span lang="en">Try the real workflows right in your browser</span></h2>
+        <p>
+          
+          <span lang="en">Five live HTML/CSS/JS recreations of RokBot’s core workflows. Autoplay pauses offscreen and hands control straight to you the moment you click.</span>
+        </p>
+      </div>
+
+      <div class="demo-top-bar">
+        <div class="demo-tabs" id="demoTabs" role="tablist" aria-label="Interactive demos">
+          <button class="demo-tab" type="button" role="tab" data-demo-tab="android" aria-selected="true">
+            <span class="tab-num">01</span>
+            <span lang="en">Android Bot List</span>
+          </button>
+          <button class="demo-tab" type="button" role="tab" data-demo-tab="chat" aria-selected="false" tabindex="-1">
+            <span class="tab-num">02</span>
+            <span lang="en">Chat · Approve · Image</span>
+          </button>
+          <button class="demo-tab" type="button" role="tab" data-demo-tab="vnc" aria-selected="false" tabindex="-1">
+            <span class="tab-num">03</span>
+            <span lang="en">Cloud VNC Takeover</span>
+          </button>
+          <button class="demo-tab" type="button" role="tab" data-demo-tab="models" aria-selected="false" tabindex="-1">
+            <span class="tab-num">04</span>
+            <span lang="en">Model Fallbacks</span>
+          </button>
+          <button class="demo-tab" type="button" role="tab" data-demo-tab="auto" aria-selected="false" tabindex="-1">
+            <span class="tab-num">05</span>
+            <span lang="en">Cron &amp; Webhooks</span>
+          </button>
+        </div>
+        <div class="demo-controls">
+          <button class="demo-status-pill" id="demoToggle" type="button" aria-pressed="false" hidden>
+            <i aria-hidden="true"></i>
+            <span id="demoToggleTxt">Pause demo</span>
+          </button>
+        </div>
+      </div>
+
+      <p class="demo-caption-bar" id="demoCaption" aria-live="polite"></p>
+
+      <div class="demo-stage" id="demoStage">
+        <!-- Animated Fake Pointer -->
+        <div class="demo-pointer" id="demoPointer" aria-hidden="true">
+          <svg viewBox="0 0 18 22"><path d="M1.5 1.5v16.5l4.4-4.1 2.9 6.2 2.8-1.2-2.8-6.1h6.1z"/></svg>
+        </div>
+
+        <!-- ===== DEMO 1: ANDROID 4-GROUP BOT LIST ===== -->
+        <div class="demo-pane is-active" data-demo-pane="android">
+          <div class="sim-android-layout">
+            <div class="sim-phone">
+              <div class="sim-phone-status">
+                <span>5:12</span>
+                <span>5G · 96%</span>
+              </div>
+              <div class="sim-phone-top">
+                <span class="sim-avatar-me">R</span>
+                <div class="sim-phone-actions">
+                  <span class="sim-circle-ico" aria-hidden="true"><svg class="ico ico-15" aria-hidden="true"><use href="#i-bell"></use></svg><span class="sim-bell-badge" id="androidBellBadge">2</span></span>
+                  <span class="sim-circle-ico" aria-hidden="true"><svg class="ico ico-15" aria-hidden="true"><use href="#i-plus"></use></svg></span>
+                </div>
+              </div>
+              <div class="sim-bot-scroll" id="androidBotScroll"></div>
+              <div class="sim-phone-search">
+                <div class="sim-search-pill"><svg class="ico ico-14" aria-hidden="true"><use href="#i-search"></use></svg><span lang="en">Search Bots or chats</span></div>
+              </div>
+            </div>
+
+            <div class="sim-inspector">
+              <div class="sim-inspector-head">
+                <h3><span lang="en">Live State &amp; Multi-Device Sync</span></h3>
+                <div class="sim-action-row">
+                  <button class="sim-btn is-primary" id="androidSimEventBtn" type="button">
+                    <span lang="en">Simulate Event</span>
+                  </button>
+                  <button class="sim-btn" id="androidResetBtn" type="button">
+                    <span lang="en">Reset</span>
+                  </button>
+                </div>
+              </div>
+              <div class="sim-preview-box">
+                <div class="sim-preview-top">
+                  <span class="bot-blob c-green" id="androidPreviewBlob"></span>
+                  <strong id="androidPreviewName">Code Review</strong>
+                  <span class="sim-group-tag g-pending" id="androidPreviewGroup">Needs attention</span>
+                </div>
+                <p id="androidPreviewMsg"></p>
+              </div>
+              <div>
+                <span class="sim-field-label"><span lang="en">Host SSE Event Stream (/notifications/events)</span></span>
+                <ul class="sim-event-feed" id="androidEventFeed"></ul>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- ===== DEMO 2: CHAT STREAM + APPROVAL CARD + IMAGE GENERATION ===== -->
+        <div class="demo-pane" data-demo-pane="chat">
+          <div class="sim-chat-window">
+            <aside class="sim-chat-side">
+              <div class="sim-chat-side-title"><span lang="en">ACTIVE BOT</span></div>
+              <div class="sim-chat-thread">
+                <span class="bot-blob c-teal"></span>
+                <div>
+                  <strong><span lang="en">Release &amp; Design</span></strong>
+                  <div class="mono"><small>claude-sonnet-4.6</small></div>
+                </div>
+              </div>
+              <div class="sim-chat-side-title"><span lang="en">PIPELINE</span></div>
+              <div class="sim-chat-steps" id="simChatSteps">
+                <div class="sim-step-item is-done"><i></i><span lang="en">1. Prompt received</span></div>
+                <div class="sim-step-item is-done"><i></i><span lang="en">2. Streaming reply</span></div>
+                <div class="sim-step-item is-now"><i></i><span lang="en">3. Auto-review card</span></div>
+                <div class="sim-step-item"><i></i><span lang="en">4. Generate 16:9 image</span></div>
+              </div>
+            </aside>
+            <div class="sim-chat-main">
+              <div class="sim-chat-header">
+                <span class="sim-chat-bot-pill">
+                  <span class="bot-blob c-teal"></span>
+                  <span lang="en">Release &amp; Design Bot</span>
+                </span>
+                <button class="sim-btn" id="chatReplayBtn" type="button">
+                  <svg class="ico ico-14" aria-hidden="true"><use href="#i-rotate-cw"></use></svg>
+                  <span lang="en">Replay Flow</span>
+                </button>
+              </div>
+              <div class="sim-chat-body" id="simChatBody"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- ===== DEMO 3: CLOUD COMPUTER LIVE VNC + TAKEOVER ===== -->
+        <div class="demo-pane" data-demo-pane="vnc">
+          <div class="sim-vnc-layout">
+            <div class="sim-vnc-side">
+              <span class="vnc-status-badge" id="vncModeBadge"><i></i><span>Bot operating autonomously</span></span>
+              <h3><span lang="en">Bot’s Linux Cloud Desktop</span></h3>
+              <p><small><span lang="en">Runs inside isolated Docker container <code>rokbot-box</code>. Click Take over anytime to control terminal &amp; browser directly.</span></small></p>
+              <button class="sim-btn is-amber" id="vncTakeBtn" type="button">Take over</button>
+              <ul class="vnc-log-list" id="vncLogList"></ul>
+            </div>
+
+            <div class="sim-vnc-monitor" id="simVncMonitor">
+              <div class="vnc-toolbar">
+                <div class="vnc-toolbar-left">
+                  <span class="win-dots"><i></i><i></i><i></i></span>
+                  <span class="mono">noVNC · rokbot-box (Debian 13 · 1280×800)</span>
+                </div>
+                <span class="mono">60 FPS · WS</span>
+              </div>
+              <div class="vnc-desktop">
+                <div class="vnc-topbar">
+                  <span>Activities · Terminal · Chromium</span>
+                  <span>rokbot-box · /workspace</span>
+                </div>
+
+                <div class="vnc-win-term">
+                  <div class="vnc-win-head"><i></i><i></i><i></i><span>box@rokbot:~/workspace</span></div>
+                  <div class="vnc-term-body" id="vncTermBody">
+                    <div class="t-cmd">box@rokbot:~/workspace$ ls -la</div>
+                    <div class="t-ok">metrics.csv  render_chart.py  report.html  .rokbot-skills/</div>
+                  </div>
+                  <div class="vnc-term-input-row">
+                    <span>$</span>
+                    <input class="vnc-term-input" id="vncTermInput" type="text" disabled placeholder="Click Take over to run commands here..." aria-label="Sandbox terminal command">
+                  </div>
+                </div>
+
+                <div class="vnc-win-browser">
+                  <div class="vnc-urlbar">
+                    <span>http://127.0.0.1:8080/report</span>
+                    <i class="vnc-url-dot" aria-hidden="true"></i>
+                  </div>
+                  <div class="vnc-browser-body">
+                    <strong><span lang="en">Daily Ops Telemetry</span></strong>
+                    <div class="vnc-chart-bars" id="vncChartBars">
+                      <span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span>
+                    </div>
+                    <button class="vnc-browser-btn" id="vncBrowserRefresh" type="button">
+                      <svg class="ico ico-12" aria-hidden="true"><use href="#i-rotate-cw"></use></svg>
+                      <span lang="en">Refresh Data</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div class="vnc-dock" aria-hidden="true">
+                  <button type="button" tabindex="-1"><svg class="ico ico-15" aria-hidden="true"><use href="#i-terminal"></use></svg></button>
+                  <button type="button" tabindex="-1"><svg class="ico ico-15" aria-hidden="true"><use href="#i-globe"></use></svg></button>
+                  <button type="button" tabindex="-1"><svg class="ico ico-15" aria-hidden="true"><use href="#i-folder"></use></svg></button>
+                </div>
+
+                <div class="vnc-bot-cursor" id="vncBotCursor" aria-hidden="true">
+                  <svg width="16" height="20" viewBox="0 0 18 22"><path d="M1.5 1.5v16.5l4.4-4.1 2.9 6.2 2.8-1.2-2.8-6.1h6.1z" fill="#38BDF8" stroke="#0F172A" stroke-width="1.5"/></svg>
+                  <span class="vnc-cursor-tag">RokBot</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- ===== DEMO 4: MODEL ROUTING & 8-TIER FALLBACK ===== -->
+        <div class="demo-pane" data-demo-pane="models">
+          <div class="sim-model-layout">
+            <div class="sim-card">
+              <h3><span lang="en">Primary Model &amp; Effort</span></h3>
+              <div>
+                <label class="sim-field-label" for="simModelSelect"><span lang="en">Primary Model Profile</span></label>
+                <select class="sim-select" id="simModelSelect">
+                  <option value="claude">claude-sonnet-4.6 · Anthropic Messages</option>
+                  <option value="gpt5">gpt-5 · OpenAI Responses</option>
+                  <option value="deepseek">deepseek-v4 · OpenAI Chat</option>
+                </select>
+              </div>
+              <div>
+                <span class="sim-field-label"><span lang="en">Reasoning Effort</span></span>
+                <div class="effort-pills" id="simEffortPills">
+                  <button class="effort-pill" type="button" data-effort="low">low</button>
+                  <button class="effort-pill" type="button" data-effort="medium">medium</button>
+                  <button class="effort-pill is-on" type="button" data-effort="high">high</button>
+                  <button class="effort-pill" type="button" data-effort="max">max</button>
+                </div>
+              </div>
+              <div class="sim-action-row">
+                <button class="sim-btn is-primary" id="simTriggerFailBtn" type="button">
+                  <svg class="ico ico-14" aria-hidden="true"><use href="#i-zap"></use></svg>
+                  <span lang="en">Simulate 429 Failover</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="sim-card">
+              <h3><span lang="en">Fallback Chain (Up to 8)</span></h3>
+              <div class="fallback-chain" id="simFallbackChain">
+                <div class="chain-node">
+                  <span class="idx">P0</span>
+                  <span class="chain-name mono">claude-sonnet-4.6 (Anthropic)</span>
+                  <span class="chain-status">Ready</span>
+                </div>
+                <div class="chain-node">
+                  <span class="idx">F1</span>
+                  <span class="chain-name mono">gpt-5 (OpenAI Responses)</span>
+                  <span class="chain-status">Ready</span>
+                </div>
+                <div class="chain-node">
+                  <span class="idx">F2</span>
+                  <span class="chain-name mono">deepseek-v4 (OpenAI Chat)</span>
+                  <span class="chain-status">Ready</span>
+                </div>
+              </div>
+              <div class="sim-stream-box" id="simModelStream"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- ===== DEMO 5: CRON TIMELINE & HMAC WEBHOOK ===== -->
+        <div class="demo-pane" data-demo-pane="auto">
+          <div class="sim-auto-layout">
+            <div class="sim-card">
+              <div class="cron-clock-row">
+                <h3><span lang="en">Built-in Local Cron Routines</span></h3>
+                <span class="cron-clock" id="simCronClock">07:40</span>
+              </div>
+              <div class="cron-bar-wrap"><div class="cron-bar-fill" id="simCronBar"></div></div>
+              <div class="cron-list" id="simCronList">
+                <div class="cron-row" data-at="480">
+                  <span class="c-time">08:00</span>
+                  <div><strong><span lang="en">Morning Brief Bot</span></strong><span class="c-expr">0 8 * * 1-5 · single-flight</span></div>
+                  <span class="cron-pill">Pending</span>
+                </div>
+                <div class="cron-row" data-at="840">
+                  <span class="c-time">14:00</span>
+                  <div><strong><span lang="en">Price Watch Bot</span></strong><span class="c-expr">0 14 * * * · catch-up merge</span></div>
+                  <span class="cron-pill">Pending</span>
+                </div>
+                <div class="cron-row" data-at="1380">
+                  <span class="c-time">23:00</span>
+                  <div><strong><span lang="en">NAS Ops Audit</span></strong><span class="c-expr">0 23 * * 0 · box sandbox</span></div>
+                  <span class="cron-pill">Pending</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="sim-card">
+              <div class="cron-clock-row">
+                <h3><span lang="en">Signed Webhook Triggers</span></h3>
+                <button class="sim-btn is-primary" id="simWhFireBtn" type="button">
+                  <span lang="en">Fire Webhook</span>
+                </button>
+              </div>
+              <ul class="wh-checks" id="simWhChecks">
+                <li><span>HMAC-SHA256 Signature</span><span class="wh-ok"><svg class="ico ico-13" aria-hidden="true"><use href="#i-check"></use></svg></span></li>
+                <li><span>Timestamp Window (±5 min)</span><span class="wh-ok"><svg class="ico ico-13" aria-hidden="true"><use href="#i-check"></use></svg></span></li>
+                <li><span>Event Filter &amp; Rate Limit</span><span class="wh-ok"><svg class="ico ico-13" aria-hidden="true"><use href="#i-check"></use></svg></span></li>
+              </ul>
+              <ul class="wh-deliveries" id="simWhDeliveries">
+                <li><span>08:02 · github.release.published</span><span class="stream-ok">202 Accepted</span></li>
+              </ul>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== STICKY FEATURE WALKTHROUGH ==================== -->
+  <section class="section" id="workflow" aria-labelledby="workflowHeading">
+    <div class="container">
+      <div class="section-head">
+        <span class="section-kicker">Architecture &amp; Workflow</span>
+        <h2 id="workflowHeading"><span lang="en">From cloud desktop to mobile, every step stays yours</span></h2>
+        <p>
+          
+          <span lang="en">Scroll through each chapter on the left (or click any card) to follow along with real product views on the right.</span>
+        </p>
+      </div>
+
+      <div class="sticky-layout">
+        <div class="sticky-steps">
+          <article class="sticky-step is-active" data-step="1" aria-current="step">
+            <span class="step-num"><span class="step-num-ico" aria-hidden="true"><svg class="ico ico-14" aria-hidden="true"><use href="#i-monitor"></use></svg></span>01 / CLOUD DESKTOP</span>
+            <h3><span lang="en">Shared Linux Desktop &amp; Live Takeover</span></h3>
+            <p>
+              
+              <span lang="en">Your Host includes an isolated Linux desktop container (<code>box</code>) with browser, terminal and persistent volumes — or attach a remote Linux node. Open live VNC anytime to take over, or let Bots work on your Mac/Windows PC over an outbound connection with no open ports.</span>
+            </p>
+            <ul class="step-bullets">
+              <li>noVNC Live View</li>
+              <li>box-home / box-workspace</li>
+              <li>Mac GUI + Shell</li>
+              <li>Windows Shell</li>
+            </ul>
+          </article>
+
+          <article class="sticky-step" data-step="2">
+            <span class="step-num"><span class="step-num-ico" aria-hidden="true"><svg class="ico ico-14" aria-hidden="true"><use href="#i-layers"></use></svg></span>02 / MULTI-DEVICE</span>
+            <h3><span lang="en">Seamless Handoff &amp; Native Clients</span></h3>
+            <p>
+              
+              <span lang="en">Conversations and state live on your Host. Start a long task on desktop and follow up on Android, iOS, Linux, or Web with native question cards, approval cards, and grouped lists. Alerts deliver via APNs, Bark, ntfy, UnifiedPush, FCM, or Webhooks.</span>
+            </p>
+            <ul class="step-bullets">
+              <li>Android Native APK</li>
+              <li>iOS IPA</li>
+              <li>macOS / Windows / Linux</li>
+              <li>APNs · Bark · ntfy · FCM</li>
+            </ul>
+          </article>
+
+          <article class="sticky-step" data-step="3">
+            <span class="step-num"><span class="step-num-ico" aria-hidden="true"><svg class="ico ico-14" aria-hidden="true"><use href="#i-cpu"></use></svg></span>03 / BYO MODELS &amp; MEDIA</span>
+            <h3><span lang="en">Bring Your Own Models, Media &amp; Voice</span></h3>
+            <p>
+              
+              <span lang="en">Connect OpenAI Chat, OpenAI Responses, or Anthropic Messages endpoints with per-Bot reasoning effort, up to 8 fallbacks, and separate models for 6 scenarios (suggestions, compaction, memory, auto-review, sub-agents, cron). Plug in OpenAI-compatible or WaveSpeed media APIs plus Fish Audio / local Mac STT and voice calls.</span>
+            </p>
+            <ul class="step-bullets">
+              <li>Anthropic · OpenAI</li>
+              <li>WaveSpeed / HTTP JSON</li>
+              <li>Fish Audio / Local STT</li>
+              <li>8-Tier Fallback</li>
+            </ul>
+          </article>
+
+          <article class="sticky-step" data-step="4">
+            <span class="step-num"><span class="step-num-ico" aria-hidden="true"><svg class="ico ico-14" aria-hidden="true"><use href="#i-shield-check"></use></svg></span>04 / SAFETY &amp; USAGE</span>
+            <h3><span lang="en">Auto-Review &amp; Transparent Usage Ledger</span></h3>
+            <p>
+              
+              <span lang="en">Risky shell commands, MCP tools, computer actions, and sub-agents are evaluated by your chosen model against custom rules before running. Track hourly, 7-day, and 30-day input/output/cache/reasoning tokens in both Admin and mobile settings.</span>
+            </p>
+            <ul class="step-bullets">
+              <li>30m Approval TTL</li>
+              <li>Custom Allow/Block Rules</li>
+              <li>Cache Hit Rate</li>
+              <li>Per-Model Ledger</li>
+            </ul>
+          </article>
+
+          <article class="sticky-step" data-step="5">
+            <span class="step-num"><span class="step-num-ico" aria-hidden="true"><svg class="ico ico-14" aria-hidden="true"><use href="#i-lock"></use></svg></span>05 / ZERO-TRUST NETWORK</span>
+            <h3><span lang="en">No Cloud Account, LAN Scan &amp; Tailcat</span></h3>
+            <p>
+              
+              <span lang="en">No cloud registration required. Pair devices via 5-minute 6-digit codes or admin password, discover LAN Hosts directly from Android, or turn on built-in Tailcat encrypted networking for remote access without a Tailscale account.</span>
+            </p>
+            <ul class="step-bullets">
+              <li>6-Digit Pairing</li>
+              <li>Android LAN Scan</li>
+              <li>Built-in Tailcat</li>
+              <li>Write-Only Keys</li>
+            </ul>
+          </article>
+        </div>
+
+        <div class="sticky-visual-col">
+          <div class="sticky-stage">
+            <!-- Slide 1 -->
+            <div class="sticky-slide is-active" data-slide="1">
+              <div class="browser-frame">
+                <div class="win-bar">
+                  <span class="win-dots"><i></i><i></i><i></i></span>
+                  <span class="win-title mono">RokBot Desktop · Live VNC</span>
+                </div>
+                <img src="/img/desktop-live-vnc.webp" width="1400" height="875" loading="lazy" alt="Desktop chat alongside Bot live VNC Linux cloud desktop">
+              </div>
+              <div class="sticky-slide-caption">
+                <span><span lang="en">Live Linux desktop preview alongside chat — click to take over</span></span>
+                <span class="mono">rokbot-box</span>
+              </div>
+            </div>
+
+            <!-- Slide 2 -->
+            <div class="sticky-slide" data-slide="2">
+              <div class="dual-phones">
+                <div class="phone-bezel">
+                  <img src="/img/android-bot-list.webp" width="540" height="1200" loading="lazy" alt="Android native grouped conversation list">
+                </div>
+                <div class="phone-bezel">
+                  <img src="/img/android-question-card.webp" width="540" height="1200" loading="lazy" alt="Android native multiple-choice question card in chat">
+                </div>
+              </div>
+              <div class="sticky-slide-caption">
+                <span><span lang="en">Native Android UI: 4-group chat list + interactive question cards</span></span>
+                <span class="mono">arm64-v8a</span>
+              </div>
+            </div>
+
+            <!-- Slide 3 -->
+            <div class="sticky-slide" data-slide="3">
+              <div class="admin-stack">
+                <div class="browser-frame">
+                  <div class="win-bar">
+                    <span class="win-dots"><i></i><i></i><i></i></span>
+                    <span class="win-title mono">Host Admin · Models &amp; Fallback Routing</span>
+                  </div>
+                  <img src="/img/admin-models.webp" width="1400" height="875" loading="lazy" alt="Admin Console chat models, providers and fallback chain settings">
+                </div>
+                <div class="admin-mini-row">
+                  <div class="browser-frame">
+                    <img src="/img/admin-media.webp" width="1400" height="875" loading="lazy" alt="Admin Console image and video generation provider settings">
+                  </div>
+                  <div class="browser-frame">
+                    <img src="/img/admin-voice.webp" width="1400" height="875" loading="lazy" alt="Admin Console speech recognition and live voice call settings">
+                  </div>
+                </div>
+              </div>
+              <div class="sticky-slide-caption">
+                <span><span lang="en">Unified console for chat models, media generation &amp; voice</span></span>
+                <span class="mono">/admin</span>
+              </div>
+            </div>
+
+            <!-- Slide 4 -->
+            <div class="sticky-slide" data-slide="4">
+              <div class="combo-stage">
+                <div class="browser-frame">
+                  <div class="win-bar">
+                    <span class="win-dots"><i></i><i></i><i></i></span>
+                    <span class="win-title mono">Host Admin · Overview &amp; Usage Ledger</span>
+                  </div>
+                  <img src="/img/admin-overview.webp" width="1400" height="875" loading="lazy" alt="Admin Console overview and hourly token usage chart">
+                </div>
+                <div class="phone-bezel combo-phone">
+                  <img src="/img/android-usage.webp" width="540" height="1200" loading="lazy" alt="Android client token usage ledger">
+                </div>
+              </div>
+              <div class="sticky-slide-caption">
+                <span><span lang="en">Hourly token usage &amp; cache hit rate synced across Admin and mobile</span></span>
+                <span class="mono">48% cache hit</span>
+              </div>
+            </div>
+
+            <!-- Slide 5 -->
+            <div class="sticky-slide" data-slide="5">
+              <div class="dual-phones">
+                <div class="phone-bezel">
+                  <img src="/img/android-pairing.webp" width="540" height="1200" loading="lazy" alt="Android Connect Host page: Tailcat, LAN scan and 6-digit pairing code">
+                </div>
+                <div class="phone-bezel">
+                  <img src="/img/android-connection.webp" width="540" height="1200" loading="lazy" alt="Android connection log and diagnostics page">
+                </div>
+              </div>
+              <div class="sticky-slide-caption">
+                <span><span lang="en">LAN scan, 6-digit pairing &amp; built-in Tailcat encrypted tunnel</span></span>
+                <span class="mono">Zero Cloud</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== FULL GALLERY (28 NATIVE/DESKTOP/ADMIN SCREENSHOTS) ==================== -->
+  <section class="section" id="gallery" aria-labelledby="galleryHeading">
+    <div class="container">
+      <div class="section-head">
+        <span class="section-kicker">Real Native Screens</span>
+        <h2 id="galleryHeading"><span lang="en">28 real screenshots — click any to zoom</span></h2>
+        <p>
+          
+          <span lang="en">Captured directly from a RokBot Host and native clients with demo data. Drag the phone carousel, toggle full grid, or click any frame for full-size inspection.</span>
+        </p>
+      </div>
+
+      <!-- Part A: 14 Native Android Screenshots -->
+      <div class="gallery-subhead">
+        <h3>
+          <span lang="en">Android Native Client</span>
+          <span class="count-pill">14</span>
+        </h3>
+        <div class="gallery-controls">
+          <button class="icon-circle-btn" id="phonePrev" type="button" aria-label="Scroll left"><svg class="ico ico-16" aria-hidden="true"><use href="#i-arrow-left"></use></svg></button>
+          <button class="icon-circle-btn" id="phoneNext" type="button" aria-label="Scroll right"><svg class="ico ico-16" aria-hidden="true"><use href="#i-arrow-right"></use></svg></button>
+          <button class="pill-toggle" id="phoneGridToggle" type="button" aria-pressed="false">
+            <svg class="ico ico-14" aria-hidden="true"><use href="#i-layout-grid"></use></svg>
+            <span lang="en">Toggle Grid</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="phone-gallery-wrap">
+        <div class="phone-track" id="phoneTrack">
+          <figure class="phone-card">
+            <button class="phone-card-btn" type="button" data-lightbox-src="/img/android-bot-list.webp" data-cap-zh="Android · 四组会话列表（待处理 / 进行中 / 未读 / 已读）" data-cap-en="Android · Grouped Bot List (Needs attention / In progress / Unread / Read)">
+              <img src="/img/android-bot-list.webp" width="540" height="1200" loading="lazy" alt="Android native conversation list grouped by Needs attention, In progress, Unread, and Read">
+            </button>
+            <figcaption><span lang="en">Grouped chat list</span><small><span lang="en">4 live status groups</span></small></figcaption>
+          </figure>
+
+          <figure class="phone-card">
+            <button class="phone-card-btn" type="button" data-lightbox-src="/img/android-create-group.webp" data-cap-zh="Android · 新建群组：To 收件人栏、最多 6 个 Bot" data-cap-en="Android · New Group: To-bar recipients, up to 6 Bots">
+              <img src="/img/android-create-group.webp" width="540" height="1200" loading="lazy" alt="Android New Group screen with top To recipient bar">
+            </button>
+            <figcaption><span lang="en">New group</span><small><span lang="en">Same flow as desktop</span></small></figcaption>
+          </figure>
+
+          <figure class="phone-card">
+            <button class="phone-card-btn" type="button" data-lightbox-src="/img/android-model-sheet-light.webp" data-cap-zh="Android · 模型档案底部选择面板" data-cap-en="Android · Model profile bottom sheet">
+              <img src="/img/android-model-sheet-light.webp" width="540" height="1200" loading="lazy" alt="Android scenario model bottom-sheet picker">
+            </button>
+            <figcaption><span lang="en">Bottom-sheet picker</span><small><span lang="en">Scenario &amp; per-Bot routes</span></small></figcaption>
+          </figure>
+
+          <figure class="phone-card">
+            <button class="phone-card-btn" type="button" data-lightbox-src="/img/android-approval-card.webp" data-cap-zh="Android · 高风险操作原生审批卡片" data-cap-en="Android · Native Action Approval Card">
+              <img src="/img/android-approval-card.webp" width="540" height="1200" loading="lazy" alt="Android native action approval card in chat">
+            </button>
+            <figcaption><span lang="en">Approval card</span><small><span lang="en">Approve or deny commands</span></small></figcaption>
+          </figure>
+
+          <figure class="phone-card">
+            <button class="phone-card-btn" type="button" data-lightbox-src="/img/android-question-card.webp" data-cap-zh="Android · 对话中的多选项问题卡片" data-cap-en="Android · Multiple-Choice Question Card">
+              <img src="/img/android-question-card.webp" width="540" height="1200" loading="lazy" alt="Android multiple-choice question card in chat">
+            </button>
+            <figcaption><span lang="en">Question card</span><small><span lang="en">Quick-reply options in chat</span></small></figcaption>
+          </figure>
+
+          <figure class="phone-card">
+            <button class="phone-card-btn" type="button" data-lightbox-src="/img/android-image-generation.webp" data-cap-zh="Android · 设计助手生成 16:9 图片附件发回对话" data-cap-en="Android · Generated 16:9 Image Attachment in Chat">
+              <img src="/img/android-image-generation.webp" width="540" height="1200" loading="lazy" alt="Generated 16:9 sunset poster attachment in Android chat">
+            </button>
+            <figcaption><span lang="en">Image generation</span><small><span lang="en">Generated media attachments</span></small></figcaption>
+          </figure>
+
+          <figure class="phone-card">
+            <button class="phone-card-btn" type="button" data-lightbox-src="/img/android-bot-details.webp" data-cap-zh="Android · Bot 详情页（例行任务、资料库、云电脑与说明）" data-cap-en="Android · Bot Details (Routines, Library, Computer &amp; Instructions)">
+              <img src="/img/android-bot-details.webp" width="540" height="1200" loading="lazy" alt="Android Bot details page: routines, library and cloud desktop">
+            </button>
+            <figcaption><span lang="en">Bot details</span><small><span lang="en">Routines, library &amp; desktop</span></small></figcaption>
+          </figure>
+
+          <figure class="phone-card">
+            <button class="phone-card-btn" type="button" data-lightbox-src="/img/android-usage.webp" data-cap-zh="Android · Token 用量统计与缓存命中率" data-cap-en="Android · Token Usage &amp; Cache Hit Rate">
+              <img src="/img/android-usage.webp" width="540" height="1200" loading="lazy" alt="Android usage statistics: hourly tokens and cache hit rate">
+            </button>
+            <figcaption><span lang="en">Usage ledger</span><small><span lang="en">Hourly &amp; multi-day charts</span></small></figcaption>
+          </figure>
+
+          <figure class="phone-card">
+            <button class="phone-card-btn" type="button" data-lightbox-src="/img/android-models.webp" data-cap-zh="Android · 客户端模型服务与模型档案管理" data-cap-en="Android · Model Providers &amp; Profiles">
+              <img src="/img/android-models.webp" width="540" height="1200" loading="lazy" alt="Android model settings: providers and model profiles">
+            </button>
+            <figcaption><span lang="en">Model settings</span><small><span lang="en">Providers &amp; model profiles</span></small></figcaption>
+          </figure>
+
+          <figure class="phone-card">
+            <button class="phone-card-btn" type="button" data-lightbox-src="/img/android-settings.webp" data-cap-zh="Android · 设置页（用量、时区、Bot 电脑与通知）" data-cap-en="Android · Settings (Usage, Timezone, Bot Computer &amp; Notifications)">
+              <img src="/img/android-settings.webp" width="540" height="1200" loading="lazy" alt="Android settings: usage, timezone, Bot computer and notifications">
+            </button>
+            <figcaption><span lang="en">Native settings</span><small><span lang="en">Alerts, review &amp; computer</span></small></figcaption>
+          </figure>
+
+          <figure class="phone-card">
+            <button class="phone-card-btn" type="button" data-lightbox-src="/img/android-pairing.webp" data-cap-zh="Android · 连接 Host（Tailcat、局域网扫描与 6 位配对码）" data-cap-en="Android · Connect Host (Tailcat, LAN Scan &amp; 6-Digit Pairing)">
+              <img src="/img/android-pairing.webp" width="540" height="1200" loading="lazy" alt="Android Connect Host page: LAN scan and 6-digit pairing code">
+            </button>
+            <figcaption><span lang="en">Host pairing</span><small><span lang="en">LAN scan &amp; 6-digit code</span></small></figcaption>
+          </figure>
+
+          <figure class="phone-card">
+            <button class="phone-card-btn" type="button" data-lightbox-src="/img/android-connection.webp" data-cap-zh="Android · 连接与诊断（当前 Host、历史记录与头像风格）" data-cap-en="Android · Connection &amp; Diagnostics">
+              <img src="/img/android-connection.webp" width="540" height="1200" loading="lazy" alt="Android connection log and diagnostics page">
+            </button>
+            <figcaption><span lang="en">Connection log</span><small><span lang="en">Host history &amp; diagnostics</span></small></figcaption>
+          </figure>
+
+          <figure class="phone-card">
+            <button class="phone-card-btn" type="button" data-lightbox-src="/img/android-share.webp" data-cap-zh="Android · 系统分享面板直接发给指定 Bot" data-cap-en="Android · Native System Share Sheet to Any Bot">
+              <img src="/img/android-share.webp" width="540" height="1200" loading="lazy" alt="Android native system share sheet sending to a Bot">
+            </button>
+            <figcaption><span lang="en">System share</span><small><span lang="en">Share straight to a Bot</span></small></figcaption>
+          </figure>
+
+          <figure class="phone-card">
+            <button class="phone-card-btn" type="button" data-lightbox-src="/img/android-about.webp" data-cap-zh="Android · 应用版本与自建 Host 增量更新检查" data-cap-en="Android · App Version &amp; Self-Hosted Delta Updates">
+              <img src="/img/android-about.webp" width="540" height="1200" loading="lazy" alt="Android About and self-hosted delta update page">
+            </button>
+            <figcaption><span lang="en">About &amp; updates</span><small><span lang="en">Verified delta updates</span></small></figcaption>
+          </figure>
+        </div>
+      </div>
+
+      <!-- Part B: 14 Desktop & Admin Console Screenshots -->
+      <div class="gallery-subhead">
+        <h3>
+          <span lang="en">Desktop, Web &amp; Host Admin Console</span>
+          <span class="count-pill">14</span>
+        </h3>
+        <div class="filter-pills" id="desktopFilters">
+          <button class="filter-pill is-active" type="button" data-filter="all"><span lang="en">All (14)</span></button>
+          <button class="filter-pill" type="button" data-filter="desktop"><span lang="en">Desktop &amp; Web (4)</span></button>
+          <button class="filter-pill" type="button" data-filter="admin"><span lang="en">Admin (10)</span></button>
+        </div>
+      </div>
+
+      <div class="desktop-grid" id="desktopGrid">
+        <figure class="desktop-card reveal" data-cat="desktop">
+          <button class="desktop-card-btn" type="button" data-lightbox-src="/img/web-suggestions.webp" data-cap-zh="网页版 · 输入框聚焦时出现常用语与 AI 建议，点击直接发送" data-cap-en="Web · Quick phrases &amp; AI suggestions on focus, tap to send">
+            <div class="win-bar"><span class="win-dots"><i></i><i></i><i></i></span><span class="win-title mono">RokBot Web · Suggestions v2</span></div>
+            <img src="/img/web-suggestions.webp" width="1400" height="910" loading="lazy" alt="Web client quick phrases and AI-generated suggestions above the composer">
+          </button>
+          <figcaption><span><span lang="en">Suggestions v2</span></span><small>Web · Desktop · Android</small></figcaption>
+        </figure>
+
+        <figure class="desktop-card reveal" data-cat="desktop">
+          <button class="desktop-card-btn" type="button" data-lightbox-src="/img/web-suggestion-settings.webp" data-cap-zh="设置 · 输入建议开关、AI 生成开关与自定义常用语" data-cap-en="Settings · Suggestion switches &amp; custom quick phrases">
+            <div class="win-bar"><span class="win-dots"><i></i><i></i><i></i></span><span class="win-title mono">Settings · General</span></div>
+            <img src="/img/web-suggestion-settings.webp" width="1400" height="910" loading="lazy" alt="Settings for suggestion switches and custom quick phrases">
+          </button>
+          <figcaption><span><span lang="en">Switches &amp; quick phrases</span></span><small><span lang="en">Synced via Host</span></small></figcaption>
+        </figure>
+
+        <figure class="desktop-card reveal" data-cat="admin">
+          <button class="desktop-card-btn" type="button" data-lightbox-src="/img/admin-model-select-light.webp" data-cap-zh="Host 管理页 · 场景模型的 RokBot 样式下拉菜单" data-cap-en="Host Admin · Scenario models with RokBot drop-down menus">
+            <div class="win-bar"><span class="win-dots"><i></i><i></i><i></i></span><span class="win-title mono">127.0.0.1:18080/admin#/models/routing</span></div>
+            <img class="th-light" src="/img/admin-model-select-light.webp" width="1440" height="900" loading="lazy" alt="Admin Console scenario model picker (light theme)">
+            <img class="th-dark" src="/img/admin-model-select-dark.webp" width="1440" height="900" loading="lazy" alt="Admin Console scenario model picker (dark theme)">
+          </button>
+          <figcaption><span><span lang="en">Admin · Scenario pickers</span></span><small><span lang="en">6 scenarios</span></small></figcaption>
+        </figure>
+
+        <figure class="desktop-card reveal" data-cat="desktop">
+          <button class="desktop-card-btn" type="button" data-lightbox-src="/img/desktop-chat.webp" data-cap-zh="桌面端 · 会话分组列表与运维巡检表格" data-cap-en="Desktop · Grouped Sidebar &amp; Structured Ops Table">
+            <div class="win-bar"><span class="win-dots"><i></i><i></i><i></i></span><span class="win-title mono">RokBot Desktop · macOS / Windows</span></div>
+            <img src="/img/desktop-chat.webp" width="1400" height="875" loading="lazy" alt="RokBot Desktop grouped sidebar and structured ops inspection table">
+          </button>
+          <figcaption><span><span lang="en">Desktop · Chats &amp; Tables</span></span><small>macOS · Windows · Web</small></figcaption>
+        </figure>
+
+        <figure class="desktop-card reveal" data-cat="desktop">
+          <button class="desktop-card-btn" type="button" data-lightbox-src="/img/desktop-live-vnc.webp" data-cap-zh="桌面端 · 对话旁实时显示 Bot 云电脑 VNC 画面" data-cap-en="Desktop · Live VNC Cloud Desktop Beside Chat">
+            <div class="win-bar"><span class="win-dots"><i></i><i></i><i></i></span><span class="win-title mono">RokBot Desktop · Live VNC</span></div>
+            <img src="/img/desktop-live-vnc.webp" width="1400" height="875" loading="lazy" alt="RokBot Desktop live VNC cloud desktop view">
+          </button>
+          <figcaption><span><span lang="en">Bot’s Computer · Live VNC</span></span><small>rokbot-box</small></figcaption>
+        </figure>
+
+        <figure class="desktop-card reveal" data-cat="admin">
+          <button class="desktop-card-btn" type="button" data-lightbox-src="/img/admin-overview.webp" data-cap-zh="Host 管理页 · 概览与运行状态" data-cap-en="Host Admin · Overview &amp; Runtime Status">
+            <div class="win-bar"><span class="win-dots"><i></i><i></i><i></i></span><span class="win-title mono">127.0.0.1:18080/admin#/overview</span></div>
+            <img src="/img/admin-overview.webp" width="1440" height="900" loading="lazy" alt="Host Admin Console overview and runtime status">
+          </button>
+          <figcaption><span><span lang="en">Admin · Overview &amp; Status</span></span><small>:18080/admin</small></figcaption>
+        </figure>
+
+        <figure class="desktop-card reveal" data-cat="admin">
+          <button class="desktop-card-btn" type="button" data-lightbox-src="/img/admin-models.webp" data-cap-zh="Host 管理页 · 对话模型服务、档案与备用链" data-cap-en="Host Admin · Chat Models, Profiles &amp; Fallbacks">
+            <div class="win-bar"><span class="win-dots"><i></i><i></i><i></i></span><span class="win-title mono">127.0.0.1:18080/admin#/models/providers</span></div>
+            <img src="/img/admin-models.webp" width="1440" height="900" loading="lazy" alt="Host Admin Console chat models and profiles">          </button>
+          <figcaption><span><span lang="en">Admin · Models &amp; Routing</span></span><small>Chat · Responses · Anthropic</small></figcaption>
+        </figure>
+
+        <figure class="desktop-card reveal" data-cat="admin">
+          <button class="desktop-card-btn" type="button" data-lightbox-src="/img/admin-media.webp" data-cap-zh="Host 管理页 · 图片生成与视频生成服务商配置" data-cap-en="Host Admin · Image &amp; Video Providers">
+            <div class="win-bar"><span class="win-dots"><i></i><i></i><i></i></span><span class="win-title mono">127.0.0.1:18080/admin#/models/media</span></div>            <img src="/img/admin-media.webp" width="1440" height="900" loading="lazy" alt="Host Admin Console image and video generation settings">
+          </button>
+          <figcaption><span><span lang="en">Admin · Image &amp; Video</span></span><small>OpenAI · WaveSpeed · HTTP</small></figcaption>
+        </figure>
+
+        <figure class="desktop-card reveal" data-cat="admin">
+          <button class="desktop-card-btn" type="button" data-lightbox-src="/img/admin-voice.webp" data-cap-zh="Host 管理页 · 语音识别（STT）与实时语音通话配置" data-cap-en="Host Admin · Speech Recognition &amp; Voice Call Settings">
+            <div class="win-bar"><span class="win-dots"><i></i><i></i><i></i></span><span class="win-title mono">127.0.0.1:18080/admin#/models/speech</span></div>            <img src="/img/admin-voice.webp" width="1440" height="900" loading="lazy" alt="Host Admin Console speech recognition and voice call settings">
+          </button>
+          <figcaption><span><span lang="en">Admin · Voice &amp; STT/TTS</span></span><small>Fish Audio · OpenAI · Mac Local</small></figcaption>
+        </figure>
+
+        <figure class="desktop-card reveal" data-cat="admin">
+          <button class="desktop-card-btn" type="button" data-lightbox-src="/img/admin-tenant-users.webp" data-cap-zh="Host 管理页 · 系统 → 用户及每用户 Box 状态" data-cap-en="Host Admin · System → Users &amp; Per-user Box Status">
+            <div class="win-bar"><span class="win-dots"><i></i><i></i><i></i></span><span class="win-title mono">127.0.0.1:18080/admin#/users</span></div>
+            <img class="th-light" src="/img/admin-tenant-users.webp" width="1440" height="900" loading="lazy" alt="Host Admin Console user list and per-user Box status (light theme)">
+            <img class="th-dark" src="/img/admin-tenant-users-dark.webp" width="1440" height="900" loading="lazy" alt="Host Admin Console user list and per-user Box status (dark theme)">
+          </button>
+          <figcaption><span><span lang="en">Admin · Users &amp; Box status</span></span><small>shared · per-user · advanced</small></figcaption>
+        </figure>
+
+        <figure class="desktop-card reveal" data-cat="admin">
+          <button class="desktop-card-btn" type="button" data-lightbox-src="/img/admin-tenant-box-mode.webp" data-cap-zh="Host 管理页 · 多租户 Box 三档分配模式选择器" data-cap-en="Host Admin · Three-tier Tenant Box Mode Selector">
+            <div class="win-bar"><span class="win-dots"><i></i><i></i><i></i></span><span class="win-title mono">127.0.0.1:18080/admin#/users</span></div>
+            <img class="th-light" src="/img/admin-tenant-box-mode.webp" width="2560" height="1223" loading="lazy" alt="Host Admin Console three-tier Box allocation dialog (light theme)">
+            <img class="th-dark" src="/img/admin-tenant-box-mode-dark.webp" width="2560" height="1223" loading="lazy" alt="Host Admin Console three-tier Box allocation dialog (dark theme)">
+          </button>
+          <figcaption><span><span lang="en">Admin · 3-tier Box mode dialog</span></span><small>shared · per-user · advanced</small></figcaption>
+        </figure>
+
+        <figure class="desktop-card reveal" data-cat="admin">
+          <button class="desktop-card-btn" type="button" data-lightbox-src="/img/admin-tenant-box-quota.webp" data-cap-zh="Host 管理页 · 单用户 Box 配额与运行状态" data-cap-en="Host Admin · Per-user Box Quota &amp; Running State">
+            <div class="win-bar"><span class="win-dots"><i></i><i></i><i></i></span><span class="win-title mono">127.0.0.1:18080/admin#/users</span></div>
+            <img class="th-light" src="/img/admin-tenant-box-quota.webp" width="1440" height="900" loading="lazy" alt="Host Admin Console per-user Box quota and running state (light theme)">
+            <img class="th-dark" src="/img/admin-tenant-box-quota-dark.webp" width="1440" height="900" loading="lazy" alt="Host Admin Console per-user Box quota and running state (dark theme)">
+          </button>
+          <figcaption><span><span lang="en">Admin · User Box quota &amp; state</span></span><small>2C4G / 4C8G · idle stop</small></figcaption>
+        </figure>
+
+        <figure class="desktop-card reveal" data-cat="admin">
+          <button class="desktop-card-btn" type="button" data-lightbox-src="/img/admin-instabox.webp" data-cap-zh="Host 管理页 · 电脑与设备 → 执行环境（Instabox 一键接入与多 Box 列表）" data-cap-en="Host Admin · Computers &amp; devices → Execution (Instabox &amp; Multi-Box)">
+            <div class="win-bar"><span class="win-dots"><i></i><i></i><i></i></span><span class="win-title mono">127.0.0.1:18080/admin#/execution</span></div>
+            <img class="th-light" src="/img/admin-instabox.webp" width="1440" height="900" loading="lazy" alt="Host Admin Console execution environment Instabox onboarding and multi-Box list (light theme)">
+            <img class="th-dark" src="/img/admin-instabox-dark.webp" width="1440" height="900" loading="lazy" alt="Host Admin Console execution environment Instabox onboarding and multi-Box list (dark theme)">
+          </button>
+          <figcaption><span><span lang="en">Admin · Execution &amp; Multi-Box</span></span><small>#/execution</small></figcaption>
+        </figure>
+
+        <figure class="desktop-card reveal" data-cat="admin">
+          <button class="desktop-card-btn" type="button" data-lightbox-src="/img/admin-network-external.webp" data-cap-zh="Host 管理页 · 远程访问中的宿主机外部 Tailcat 节点" data-cap-en="Host Admin · External Native Tailcat Node in Remote Access">
+            <div class="win-bar"><span class="win-dots"><i></i><i></i><i></i></span><span class="win-title mono">127.0.0.1:18080/admin#/network</span></div>
+            <img class="th-light" src="/img/admin-network-external.webp" width="1440" height="900" loading="lazy" alt="Host Admin Console external native Tailcat node in Remote Access (light theme)">
+            <img class="th-dark" src="/img/admin-network-external-dark.webp" width="1440" height="900" loading="lazy" alt="Host Admin Console external native Tailcat node in Remote Access (dark theme)">
+          </button>
+          <figcaption><span><span lang="en">Admin · External Tailcat node</span></span><small>ROKBOT_TAILCAT_EXTERNAL_DIR</small></figcaption>
+        </figure>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== PROMO VIDEO (CLICK-TO-LOAD MP4) ==================== -->
+  <section class="section" id="video" aria-labelledby="videoHeading">
+    <div class="container">
+      <div class="section-head">
+        <span class="section-kicker">Product Film</span>
+        <h2 id="videoHeading"><span lang="en">78-second product walkthrough</span></h2>
+        <p>
+          
+          <span lang="en">Silently previews product highlights; the 720p MP4 only downloads when you press Play, keeping initial page load instant.</span>
+        </p>
+      </div>
+
+      <div class="video-stage reveal" id="videoStage" data-mp4="/media/rokbot-promo.mp4" data-poster="/img/video-poster.webp" data-teaser="/media/rokbot-promo-teaser.webp">
+        <img class="video-cover-img" id="videoCoverImg" src="/img/video-poster.webp" width="800" height="450" loading="lazy" alt="RokBot product walkthrough animated preview">
+        <div class="video-overlay">
+          <button class="video-play-btn" id="videoPlayBtn" type="button" aria-label="Play 78s product walkthrough video">
+            <svg class="ico ico-18" aria-hidden="true"><use href="#i-play"></use></svg>
+            
+            <span lang="en">Play full video (78s)</span>
+          </button>
+          <span class="video-meta-badge">720p MP4 · 4.5 MB · <span lang="en">Click to load</span></span>
+        </div>
+      </div>
+      <div class="video-foot">
+        <span><span lang="en">Covers multi-user isolation, Instabox cloud desktop, group chat, local Canvas, 6-platform handoff &amp; 5-group console (Chinese narration + ZH/EN subtitles).</span></span>
+        <a href="/media/rokbot-promo.mp4"><span lang="en">Direct MP4 link</span><svg class="ico ico-13" aria-hidden="true"><use href="#i-arrow-up-right"></use></svg></a>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== LIVE CAPABILITY TILES & PLATFORMS ==================== -->
+  <section class="section" id="platforms" aria-labelledby="platformsHeading">
+    <div class="container">
+      <div class="section-head">
+        <span class="section-kicker">Full Stack Capabilities</span>
+        <h2 id="platformsHeading"><span lang="en">Built-in capabilities &amp; supported platforms</span></h2>
+        <p>
+          
+          <span lang="en">Covers six client platforms plus Docker Host &amp; execution desktop. Every patch verifies pinned baseline hashes strictly.</span>
+        </p>
+      </div>
+
+      <!-- 3 Strata-Style Animated Live Tiles -->
+      <div class="cap-tiles-grid" id="capTiles">
+        <div class="cap-tile reveal">
+          <div class="cap-tile-bar">
+            <span class="cap-tile-title"><span class="cap-tile-ico" aria-hidden="true"><svg class="ico ico-14" aria-hidden="true"><use href="#i-mic"></use></svg></span><span lang="en">Voice STT &amp; Calls</span></span>
+            <span class="cap-live-dot"><i></i>24 kHz PCM</span>
+          </div>
+          <div class="cap-tile-body">
+            <div class="voice-bars" aria-hidden="true">
+              <i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i>
+            </div>
+            <p class="cap-tile-desc">
+              
+              <span lang="en">Fish Audio, OpenAI-compatible STT, or local Mac models. Experimental live voice calls reuse your Bot’s full context and tools.</span>
+            </p>
+          </div>
+        </div>
+
+        <div class="cap-tile reveal">
+          <div class="cap-tile-bar">
+            <span class="cap-tile-title"><span class="cap-tile-ico" aria-hidden="true"><svg class="ico ico-14" aria-hidden="true"><use href="#i-image"></use></svg></span><span lang="en">Image &amp; Video Gen</span></span>
+            <span class="cap-live-dot"><i></i>BYO Key</span>
+          </div>
+          <div class="cap-tile-body">
+            <div class="media-ratios">
+              <span class="ratio-chip is-on">16:9</span>
+              <span class="ratio-chip">1:1</span>
+              <span class="ratio-chip">9:16</span>
+            </div>
+            <p class="cap-tile-desc">
+              
+              <span lang="en">Plug in OpenAI-compatible media APIs, WaveSpeed, or custom HTTP JSON endpoints with outputs returned directly in chat.</span>
+            </p>
+          </div>
+        </div>
+
+        <div class="cap-tile reveal">
+          <div class="cap-tile-bar">
+            <span class="cap-tile-title"><span class="cap-tile-ico" aria-hidden="true"><svg class="ico ico-14" aria-hidden="true"><use href="#i-shield-check"></use></svg></span><span lang="en">Self-Hosted Delta Updates</span></span>
+            <span class="cap-live-dot"><i></i>ECDSA P-256</span>
+          </div>
+          <div class="cap-tile-body">
+            <ul class="sig-steps">
+              <li class="is-on"><span>SHA-256 &amp; Cert Match</span><span class="sig-check"><svg class="ico ico-14" aria-hidden="true"><use href="#i-check"></use></svg></span></li>
+              <li class="is-on"><span>ECDSA P-256 Manifest</span><span class="sig-check"><svg class="ico ico-14" aria-hidden="true"><use href="#i-check"></use></svg></span></li>
+              <li><span>Delta Patch / AltStore</span><span class="sig-check"><svg class="ico ico-14" aria-hidden="true"><use href="#i-check"></use></svg></span></li>
+            </ul>
+            <p class="cap-tile-desc">
+              
+              <span lang="en">Publish signed delta updates from your own Admin console; Android verifies certs, iOS supports itms-services &amp; AltStore.</span>
+            </p>
+          </div>
+        </div>
+      </div>
+
+      <!-- Interactive Device Array & Capability Detail Panel -->
+      <div class="plat-motion-wrap" id="platMotionStage">
+        <div class="plat-motion-bar">
+          <p class="plat-motion-hint">
+            
+            <span lang="en">Hover or click any device card to inspect capabilities (auto-cycle stops on interaction)</span>
+          </p>
+          <button class="demo-status-pill" id="platToggle" type="button" aria-pressed="false">
+            <i></i><span id="platToggleTxt"><span lang="en">Pause cycle</span></span>
+          </button>
+        </div>
+
+        <div class="plat-showcase reveal" id="platShowcase">
+          <div class="plat-cards-grid" id="platCards" role="tablist" aria-label="Client platforms">
+            <button type="button" class="plat-card is-active" role="tab" data-plat="macos" aria-selected="true">
+              <div class="plat-card-top">
+                <span class="plat-name-ico" aria-hidden="true"><svg class="ico ico-15" aria-hidden="true"><use href="#i-plat-macos"></use></svg></span>
+                <span class="plat-card-arch mono">Apple Silicon</span>
+              </div>
+              <div class="plat-card-title">macOS</div>
+              <div class="plat-card-ver mono">1.3.12</div>
+              <div class="plat-card-caps">
+                <span class="plat-cap-tag"><span lang="en">Desktop</span></span>
+                <span class="plat-cap-tag"><span lang="en">Image</span></span>
+                <span class="plat-cap-tag"><span lang="en">Voice</span></span>
+              </div>
+              <span class="plat-card-bar" aria-hidden="true"></span>
+            </button>
+
+            <button type="button" class="plat-card" role="tab" data-plat="windows" aria-selected="false" tabindex="-1">
+              <div class="plat-card-top">
+                <span class="plat-name-ico" aria-hidden="true"><svg class="ico ico-15" aria-hidden="true"><use href="#i-plat-windows"></use></svg></span>
+                <span class="plat-card-arch mono">x64</span>
+              </div>
+              <div class="plat-card-title">Windows</div>
+              <div class="plat-card-ver mono">1.3.12</div>
+              <div class="plat-card-caps">
+                <span class="plat-cap-tag"><span lang="en">Desktop</span></span>
+                <span class="plat-cap-tag"><span lang="en">Image</span></span>
+                <span class="plat-cap-tag"><span lang="en">Voice</span></span>
+              </div>
+              <span class="plat-card-bar" aria-hidden="true"></span>
+            </button>
+
+            <button type="button" class="plat-card" role="tab" data-plat="linux" aria-selected="false" tabindex="-1">
+              <div class="plat-card-top">
+                <span class="plat-name-ico" aria-hidden="true"><svg class="ico ico-15" aria-hidden="true"><use href="#i-plat-linux"></use></svg></span>
+                <span class="plat-card-arch mono">x64 · arm64</span>
+              </div>
+              <div class="plat-card-title"><span lang="en">Linux</span></div>
+              <div class="plat-card-ver mono">1.3.12</div>
+              <div class="plat-card-caps">
+                <span class="plat-cap-tag"><span lang="en">Desktop</span></span>
+                <span class="plat-cap-tag"><span lang="en">Image</span></span>
+                <span class="plat-cap-tag"><span lang="en">Voice</span></span>
+              </div>
+              <span class="plat-card-bar" aria-hidden="true"></span>
+            </button>
+
+            <button type="button" class="plat-card" role="tab" data-plat="android" aria-selected="false" tabindex="-1">
+              <div class="plat-card-top">
+                <span class="plat-name-ico" aria-hidden="true"><svg class="ico ico-15" aria-hidden="true"><use href="#i-plat-android"></use></svg></span>
+                <span class="plat-card-arch mono">arm64-v8a</span>
+              </div>
+              <div class="plat-card-title">Android</div>
+              <div class="plat-card-ver mono">1.27.0-rokbot.5</div>
+              <div class="plat-card-caps">
+                <span class="plat-cap-tag"><span lang="en">Mobile</span></span>
+                <span class="plat-cap-tag"><span lang="en">Image</span></span>
+                <span class="plat-cap-tag"><span lang="en">Voice</span></span>
+              </div>
+              <span class="plat-card-bar" aria-hidden="true"></span>
+            </button>
+
+            <button type="button" class="plat-card" role="tab" data-plat="ios" aria-selected="false" tabindex="-1">
+              <div class="plat-card-top">
+                <span class="plat-name-ico" aria-hidden="true"><svg class="ico ico-15" aria-hidden="true"><use href="#i-plat-ios"></use></svg></span>
+                <span class="plat-card-arch mono">arm64 IPA</span>
+              </div>
+              <div class="plat-card-title">iOS</div>
+              <div class="plat-card-ver mono">1.27.0</div>
+              <div class="plat-card-caps">
+                <span class="plat-cap-tag"><span lang="en">Mobile</span></span>
+                <span class="plat-cap-tag"><span lang="en">Image</span></span>
+                <span class="plat-cap-tag"><span lang="en">Voice</span></span>
+              </div>
+              <span class="plat-card-bar" aria-hidden="true"></span>
+            </button>
+
+            <button type="button" class="plat-card" role="tab" data-plat="web" aria-selected="false" tabindex="-1">
+              <div class="plat-card-top">
+                <span class="plat-name-ico" aria-hidden="true"><svg class="ico ico-15" aria-hidden="true"><use href="#i-globe"></use></svg></span>
+                <span class="plat-card-arch mono">Host :18081</span>
+              </div>
+              <div class="plat-card-title">Web</div>
+              <div class="plat-card-ver mono">1.3.12 UI</div>
+              <div class="plat-card-caps">
+                <span class="plat-cap-tag"><span lang="en">Browser</span></span>
+                <span class="plat-cap-tag"><span lang="en">Image</span></span>
+                <span class="plat-cap-tag"><span lang="en">Voice</span></span>
+              </div>
+              <span class="plat-card-bar" aria-hidden="true"></span>
+            </button>
+          </div>
+
+          <div class="plat-detail-panel" id="platDetail" role="tabpanel" aria-live="polite"></div>
+        </div>
+
+        <div class="plat-server-strip reveal">
+          <div class="plat-server-id">
+            <span class="plat-name-ico" aria-hidden="true"><svg class="ico ico-15" aria-hidden="true"><use href="#i-plat-docker"></use></svg></span>
+            <div>
+              <strong><span lang="en">Linux Server</span></strong>
+              <span class="plat-server-desc"><span lang="en">Docker: <code>host</code> (amd64/arm64) + <code>box</code> (amd64)</span></span>
+            </div>
+          </div>
+          <span class="plat-base mono">Host 7891cb0</span>
+          <span class="plat-how"><span lang="en">Build from source locally (no pre-built images)</span></span>
+          <a class="plat-doc" href="https://github.com/hongfaqiu/rokbot/blob/main/host/README.en.md" data-href-en="https://github.com/hongfaqiu/rokbot/blob/main/host/README.en.md" rel="noopener"><span lang="en">Docs</span><svg class="ico ico-14" aria-hidden="true"><use href="#i-arrow-right"></use></svg></a>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== GET CLIENTS (NO INSTALLER DOWNLOAD BUTTONS) ==================== -->
+  <section class="section" id="clients" aria-labelledby="clientsHeading">
+    <div class="container">
+      <div class="section-head">
+        <span class="section-kicker">Get Clients</span>
+        <h2 id="clientsHeading"><span lang="en">Get the clients</span></h2>
+        <p>
+          
+          <span lang="en">The web client is already installed in step 3 of the <a href="#quickstart">Quick Start</a>. Build desktop and phone clients on your own computer with the patch tools, pair them with a 6-digit code, and let your Host handle upgrades from then on.</span>
+        </p>
+      </div>
+
+      <!-- Multi-Device Session Relay Demo -->
+      <div class="relay-stage reveal" id="relayStage">
+        <div class="demo-pointer" id="relayPointer" aria-hidden="true">
+          <svg viewBox="0 0 18 22"><path d="M1.5 1.5v16.5l4.4-4.1 2.9 6.2 2.8-1.2-2.8-6.1h6.1z"/></svg>
+        </div>
+        <div class="relay-top-bar">
+          <div class="relay-tabs" id="relayTabs" role="tablist" aria-label="Multi-device session relay">
+            <button type="button" class="demo-tab" role="tab" data-relay-tab="phone" aria-selected="true">
+              <span class="tab-num">01</span>
+              <svg class="ico ico-14" aria-hidden="true"><use href="#i-plat-ios"></use></svg>
+              <span lang="en">Phone</span>
+            </button>
+            <button type="button" class="demo-tab" role="tab" data-relay-tab="desktop" aria-selected="false" tabindex="-1">
+              <span class="tab-num">02</span>
+              <svg class="ico ico-14" aria-hidden="true"><use href="#i-monitor"></use></svg>
+              <span lang="en">Desktop</span>
+            </button>
+            <button type="button" class="demo-tab" role="tab" data-relay-tab="web" aria-selected="false" tabindex="-1">
+              <span class="tab-num">03</span>
+              <svg class="ico ico-14" aria-hidden="true"><use href="#i-globe"></use></svg>
+              <span lang="en">Web</span>
+            </button>
+          </div>
+          <button class="demo-status-pill" id="relayToggle" type="button" aria-pressed="false">
+            <i></i><span id="relayToggleTxt"><span lang="en">Pause demo</span></span>
+          </button>
+        </div>
+
+        <p class="relay-caption" id="relayCaption" aria-live="polite"></p>
+
+        <div class="relay-body">
+          <div class="relay-device-wrap" id="relayDeviceWrap"></div>
+
+          <div class="relay-bridge" aria-hidden="true">
+            <span class="relay-bridge-line"></span>
+            <span class="relay-bridge-dot"></span>
+            <span class="relay-bridge-tag mono">Host WSS</span>
+            <span class="relay-bridge-dot"></span>
+            <span class="relay-bridge-line"></span>
+          </div>
+
+          <aside class="relay-host-card" id="relayHostCard" aria-label="Self-hosted Host state"></aside>
+        </div>
+      </div>
+
+      <div class="notice-banner reveal">
+        <span class="notice-ico" aria-hidden="true"><svg class="ico ico-18" aria-hidden="true"><use href="#i-info"></use></svg></span>
+        <div>
+          
+          <span lang="en">Neither this site nor the repository <strong>offers public installer downloads</strong> (no APK / IPA / DMG / EXE / DEB). Obtain clients either by <strong>building them yourself</strong> with the patch tools, or <strong>directly from your own deployed Host</strong>.</span>
+        </div>
+      </div>
+
+      <div class="client-grid">
+        <div class="client-card reveal">
+          <h3><span class="mono">01</span><span lang="en">Build yourself with patch tools</span></h3>
+          <p>
+            
+            <span lang="en">Run the platform patcher from the repo root. Desktop and web download the pinned official installer for you; bring your own for Android and iOS. Patchers verify size and SHA-256 strictly and apply copy/append-only patches without decompiling.</span>
+          </p>
+
+          <div class="patch-tabs" id="patchTabs" role="tablist" aria-label="Patch platforms">
+            <button type="button" role="tab" data-tab="p-android" aria-selected="true"><svg class="ico ico-13" aria-hidden="true"><use href="#i-plat-android"></use></svg>Android</button>
+            <button type="button" role="tab" data-tab="p-ios" aria-selected="false" tabindex="-1"><svg class="ico ico-13" aria-hidden="true"><use href="#i-plat-ios"></use></svg>iOS</button>
+            <button type="button" role="tab" data-tab="p-mac" aria-selected="false" tabindex="-1"><svg class="ico ico-13" aria-hidden="true"><use href="#i-plat-macos"></use></svg>macOS</button>
+            <button type="button" role="tab" data-tab="p-win" aria-selected="false" tabindex="-1"><svg class="ico ico-13" aria-hidden="true"><use href="#i-plat-windows"></use></svg>Windows</button>
+            <button type="button" role="tab" data-tab="p-linux" aria-selected="false" tabindex="-1"><svg class="ico ico-13" aria-hidden="true"><use href="#i-plat-linux"></use></svg>Linux</button>
+            <button type="button" role="tab" data-tab="p-web" aria-selected="false" tabindex="-1"><svg class="ico ico-13" aria-hidden="true"><use href="#i-globe"></use></svg>Web</button>
+          </div>
+
+          <div data-patch-panel="p-android">
+            <div class="code-wrap">
+              <pre><code>node android/release/patch-android.mjs \
+  --input-apk /path/to/official-1.26.0.xapk \
+  --output-apk android/output/rokbot-android-patched.apk \
+  --dev-signing --keystore ~/.rokbot-local/android-dev-signing.json</code></pre>
+              <button class="copy-btn" type="button" aria-label="Copy"><span class="copy-txt"><svg class="ico ico-13" aria-hidden="true"><use href="#i-copy"></use></svg><span lang="en">Copy</span></span><span class="copied-txt"><svg class="ico ico-13" aria-hidden="true"><use href="#i-check"></use></svg><span lang="en">Copied</span></span></button>
+            </div>
+            <p><small><span lang="en">Node.js 20+ · Outputs a 16KB-aligned APK. <code>--dev-signing</code> signs with your own key; the key file is created on first run and later upgrades must reuse it. Only the maintainer holds the RokBot release key. See <a href="https://github.com/hongfaqiu/rokbot/blob/main/android/README.en.md" rel="noopener">android/README.en.md</a></span></small></p>
+          </div>
+
+          <div data-patch-panel="p-ios" hidden>
+            <div class="code-wrap">
+              <pre><code>python3 ios/release/patch-ios.py \
+  --input /path/to/decrypted.ipa \
+  --output ios/output/RokBot-Patched \
+  --bundle-id dev.rokbot.local</code></pre>
+              <button class="copy-btn" type="button" aria-label="Copy"><span class="copy-txt"><svg class="ico ico-13" aria-hidden="true"><use href="#i-copy"></use></svg><span lang="en">Copy</span></span><span class="copied-txt"><svg class="ico ico-13" aria-hidden="true"><use href="#i-check"></use></svg><span lang="en">Copied</span></span></button>
+            </div>
+            <p><small><span lang="en">Python 3.9+ · Sign the output IPA with your own certificate. See <a href="https://github.com/hongfaqiu/rokbot/blob/main/ios/README.en.md" rel="noopener">ios/README.en.md</a></span></small></p>
+          </div>
+
+          <div data-patch-panel="p-mac" hidden>
+            <div class="code-wrap">
+              <pre><code>node mac/patchers/desktop/patch.mjs --app-version 1.3.0</code></pre>
+              <button class="copy-btn" type="button" aria-label="Copy"><span class="copy-txt"><svg class="ico ico-13" aria-hidden="true"><use href="#i-copy"></use></svg><span lang="en">Copy</span></span><span class="copied-txt"><svg class="ico ico-13" aria-hidden="true"><use href="#i-check"></use></svg><span lang="en">Copied</span></span></button>
+            </div>
+            <p><small><span lang="en">macOS · Node.js 22.12+ · Downloads and verifies the official build, then writes <code>mac/output.noindex/RokBot.app</code>; pass <code>--source</code> to use a file you already have. See <a href="https://github.com/hongfaqiu/rokbot/blob/main/mac/README.en.md" rel="noopener">mac/README.en.md</a></span></small></p>
+          </div>
+
+          <div data-patch-panel="p-win" hidden>
+            <div class="code-wrap">
+              <pre><code>node windows/patchers/desktop/patch.mjs --app-version 1.3.0</code></pre>
+              <button class="copy-btn" type="button" aria-label="Copy"><span class="copy-txt"><svg class="ico ico-13" aria-hidden="true"><use href="#i-copy"></use></svg><span lang="en">Copy</span></span><span class="copied-txt"><svg class="ico ico-13" aria-hidden="true"><use href="#i-check"></use></svg><span lang="en">Copied</span></span></button>
+            </div>
+            <p><small><span lang="en">Windows x64 · Node.js 22.12+ · Downloads and verifies the official build, then writes the installer &amp; portable ZIP; pass <code>--source</code> to use a file you already have. See <a href="https://github.com/hongfaqiu/rokbot/blob/main/windows/README.en.md" rel="noopener">windows/README.en.md</a></span></small></p>
+          </div>
+
+          <div data-patch-panel="p-linux" hidden>
+            <div class="code-wrap">
+              <pre><code>npm install --prefix mac/patchers/desktop
+node linux/patchers/desktop/patch.mjs --arch x64 --app-version 1.3.0</code></pre>
+              <button class="copy-btn" type="button" aria-label="Copy"><span class="copy-txt"><svg class="ico ico-13" aria-hidden="true"><use href="#i-copy"></use></svg><span lang="en">Copy</span></span><span class="copied-txt"><svg class="ico ico-13" aria-hidden="true"><use href="#i-check"></use></svg><span lang="en">Copied</span></span></button>
+            </div>
+            <p><small><span lang="en">Linux or macOS · Node.js 22.12+ · Downloads the pinned build and outputs <code>.deb</code>, <code>.tar.gz</code> and a portable folder; use <code>--arch arm64</code> for arm64. See <a href="https://github.com/hongfaqiu/rokbot/blob/main/linux/README.en.md" rel="noopener">linux/README.en.md</a></span></small></p>
+          </div>
+
+          <div data-patch-panel="p-web" hidden>
+            <div class="code-wrap">
+              <pre><code>node web/patchers/patch.mjs --upload http://127.0.0.1:18080</code></pre>
+              <button class="copy-btn" type="button" aria-label="Copy"><span class="copy-txt"><svg class="ico ico-13" aria-hidden="true"><use href="#i-copy"></use></svg><span lang="en">Copy</span></span><span class="copied-txt"><svg class="ico ico-13" aria-hidden="true"><use href="#i-check"></use></svg><span lang="en">Copied</span></span></button>
+            </div>
+            <p><small><span lang="en">Node.js 22.12+ · Builds the UI bundle and installs it on the Host; without <code>--upload</code> it only writes the ZIP for Admin → Web client. See <a href="https://github.com/hongfaqiu/rokbot/blob/main/web/README.en.md" rel="noopener">web/README.en.md</a></span></small></p>
+          </div>
+        </div>
+
+        <div class="client-card reveal">
+          <h3><span class="mono">02</span><span lang="en">Get from your own deployed Host</span></h3>
+          <p>
+            
+            <span lang="en">Host administrators can upload self-built, signed client packages to their own Host and distribute delta updates directly to paired devices:</span>
+          </p>
+          <ol class="host-steps">
+            <li><span lang="en">Build and sign the client packages locally using the patch tools.</span></li>
+            <li><span lang="en">Upload in Admin → Client updates and optionally generate delta patches from an older build.</span></li>
+            <li><span lang="en">Paired Android &amp; desktop clients (macOS, Windows, Linux) verify SHA-256 / ECDSA P-256 / certs and update directly; the current release is desktop &amp; web 1.3.12 and Android 1.27.0-rokbot.5; iOS supports <code>itms-services</code> and AltStore / SideStore feeds.</span></li>
+          </ol>
+          <p><a class="link-ico" href="https://github.com/hongfaqiu/rokbot/blob/main/docs/AGENT_DEPLOY.md" rel="noopener"><span lang="en">Read the full distribution guide</span><svg class="ico ico-14" aria-hidden="true"><use href="#i-arrow-right"></use></svg></a></p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== COMPARISON & RESOURCE FOOTPRINT ==================== -->
+  <section class="section" id="compare" aria-labelledby="compareHeading">
+    <div class="container">
+      <div class="section-head">
+        <span class="section-kicker">Comparison &amp; Sizing</span>
+        <h2 id="compareHeading"><span lang="en">How RokBot compares &amp; verified server sizing</span></h2>
+        <p>
+          
+          <span lang="en">Derived from open-source ProkBot and ferretgeek/prokbot-plus, paired with verified footprints from 2C4G and 4C8G end-to-end deployments.</span>
+        </p>
+      </div>
+
+      <div class="spec-strip reveal" aria-label="Server sizing and measured footprint">
+        <span class="spec-pill"><strong><span lang="en">Minimum</span></strong><span>2 vCPU · 4 GB RAM · 20 GB Disk</span></span>
+        <span class="spec-pill"><strong><span lang="en">Recommended</span></strong><span>4 vCPU · 8 GB RAM · 40 GB Disk</span></span>
+        <span class="spec-pill"><strong><span lang="en">Measured RAM peak</span></strong><span>Host ~0.9 GB · Box ~1.7 GB</span></span>
+        <span class="spec-pill"><strong><span lang="en">Combined images</span></strong><span>~13 GB</span></span>
+      </div>
+
+      <div class="compare-wrap reveal">
+        <table class="compare-table">
+          <thead>
+            <tr>
+              <th scope="col"><span lang="en">Dimension</span></th>
+              <th scope="col"><span lang="en">Official Cloud</span></th>
+              <th scope="col">ProkBot</th>
+              <th scope="col">prokbot-plus</th>
+              <th scope="col" class="is-rokbot">RokBot</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th scope="row"><span lang="en">Deployment &amp; Data</span></th>
+              <td><span lang="en">Vendor cloud only</span></td>
+              <td><span lang="en">Self-hosted Docker</span></td>
+              <td><span lang="en">Self-hosted, ARM64 &amp; backup/restore</span></td>
+              <td class="is-rokbot"><span lang="en">Self-hosted + local build, multi-Box per-Bot routing &amp; No-Box mode</span></td>
+            </tr>
+            <tr>
+              <th scope="row"><span lang="en">Models &amp; Routing</span></th>
+              <td><span lang="en">Official models only</span></td>
+              <td><span lang="en">Bring your own models</span></td>
+              <td><span lang="en">Per-Bot routing &amp; fallbacks</span></td>
+              <td class="is-rokbot"><span lang="en">OpenAI Chat / Responses &amp; Anthropic, 6 scenario routes &amp; up to 8 fallbacks</span></td>
+            </tr>
+            <tr>
+              <th scope="row"><span lang="en">Clients</span></th>
+              <td><span lang="en">Official clients</span></td>
+              <td>macOS、iOS</td>
+              <td><span lang="en">Adds Windows &amp; Web</span></td>
+              <td class="is-rokbot"><span lang="en">All 6 platforms: macOS, Windows, Linux desktop, native Android, iOS &amp; Web</span></td>
+            </tr>
+            <tr>
+              <th scope="row"><span lang="en">Chat &amp; Features</span></th>
+              <td><span lang="en">Official cloud features</span></td>
+              <td><span lang="en">Basic chat &amp; cloud desktop</span></td>
+              <td><span lang="en">App catalog, Webhooks, usage stats</span></td>
+              <td class="is-rokbot"><span lang="en">~165 ms Tab completion, local Canvas, usage ledger, Bot self-tools, 6-Bot group chat</span></td>
+            </tr>
+            <tr>
+              <th scope="row"><span lang="en">Multi-Tenant &amp; Admin</span></th>
+              <td><span lang="en">Cloud account tiers</span></td>
+              <td><span lang="en">Single-user focus</span></td>
+              <td><span lang="en">Single-user admin</span></td>
+              <td class="is-rokbot"><span lang="en">Multi-user isolation + 3-tier Box quotas + 5-group 24-page admin + built-in Tailcat</span></td>
+            </tr>
+            <tr>
+              <th scope="row"><span lang="en">Privacy &amp; Keys</span></th>
+              <td><span lang="en">Cloud account &amp; telemetry</span></td>
+              <td><span lang="en">Telemetry disabled</span></td>
+              <td><span lang="en">Telemetry disabled</span></td>
+              <td class="is-rokbot"><span lang="en">Zero telemetry across all clients, no cloud account, write-only keys in /data/model.env</span></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="compare-note">
+        
+        <span lang="en">Note: 2C2G timed out twice during timed build runs; use at least 2 vCPU / 4 GB RAM, with 4 vCPU / 8 GB RAM recommended. See <a href="https://github.com/hongfaqiu/rokbot/blob/main/README.en.md" rel="noopener">README.en.md</a>.</span>
+      </p>
+    </div>
+  </section>
+
+  <!-- ==================== FAQ & COMPLIANCE ==================== -->
+  <section class="section" id="compliance" aria-labelledby="faqHeading">
+    <div class="container">
+      <div class="section-head">
+        <span class="section-kicker">FAQ &amp; Compliance</span>
+        <h2 id="faqHeading"><span lang="en">FAQ, License &amp; Compliance</span></h2>
+      </div>
+
+      <div class="faq-grid">
+        <div class="faq-card reveal">
+          <h3><span lang="en">What is RokBot, and how does it differ from official Grok Bot, ProkBot, and prokbot-plus?</span></h3>
+          <p><span lang="en">RokBot is a self-hosted private AI Bot team derived from ProkBot and prokbot-plus. Compared with official cloud-only clients, RokBot keeps all chats, files, and API keys on your own server with zero telemetry; compared with ProkBot and prokbot-plus, it adds Linux desktop and native Android support across 6 platforms, 6 per-scenario model routes with up to 8 fallbacks, multi-Box per-Bot routing, multi-user isolation, inline Tab completion, local Canvas, and a 5-group 24-page admin console.</span></p>
+        </div>
+        <div class="faq-card reveal">
+          <h3><span lang="en">Which LLM providers and API protocols does RokBot support?</span></h3>
+          <p><span lang="en">RokBot supports OpenAI Chat Completions, OpenAI Responses, and Anthropic Messages APIs, so you can connect Claude, GPT, DeepSeek, or any compatible local or hosted endpoint. Image and video generation support OpenAI-compatible APIs, WaveSpeed, and custom HTTP JSON, while voice supports Fish Audio, OpenAI-compatible STT, and local Mac models.</span></p>
+        </div>
+        <div class="faq-card reveal">
+          <h3><span lang="en">What server specs does RokBot require, and does it support multi-user isolation?</span></h3>
+          <p><span lang="en">Minimum is 2 cores, 4 GB RAM, and 20 GB free disk; 4 cores, 8 GB RAM, and 40 GB free disk are recommended (measured Host peak ~0.9 GB RAM, Box ~1.7 GB RAM, combined images ~13 GB). Multi-user mode isolates each member’s Bots, memories, chats, and devices, with shared, per-user, and advanced Box allocation tiers.</span></p>
+        </div>
+        <div class="faq-card reveal">
+          <h3><span lang="en">How do I connect remotely without a public IP?</span></h3>
+          <p><span lang="en">Enable built-in Tailcat encrypted networking under Remote access (no Tailscale account required), or use Tailscale, VPN, or an HTTPS reverse proxy. Never expose the admin port directly to the public internet; see <a href="https://github.com/hongfaqiu/rokbot/blob/main/SECURITY.md" rel="noopener">SECURITY.md</a>.</span></p>
+        </div>
+        <div class="faq-card reveal">
+          <h3><span lang="en">Where are API keys stored?</span></h3>
+          <p><span lang="en">All keys are stored write-only inside your Host volume at <code>/data/model.env</code>. Neither the admin API nor any client can read plaintext keys back.</span></p>
+        </div>
+        <div class="faq-card reveal">
+          <h3><span lang="en">Can I deploy on an ARM server?</span></h3>
+          <p><span lang="en">Yes. Host supports both <code>linux/amd64</code> and <code>linux/arm64</code>. The <code>box</code> desktop image is <code>linux/amd64</code> (runs via binfmt/QEMU or Rosetta, or deploy <code>box</code> on a separate x86 node).</span></p>
+        </div>
+        <div class="faq-card reveal">
+          <h3><span lang="en">Is there a file size limit?</span></h3>
+          <p><span lang="en">Not by default. Copies between your computer and the Bot workspace stream in chunks; set <code>ROKBOT_MAX_TRANSFER_BYTES</code> on the Host to impose a cap.</span></p>
+        </div>
+        <div class="faq-card reveal">
+          <h3><span lang="en">Will an Android upgrade wipe my data?</span></h3>
+          <p><span lang="en">No. Release builds share the RokBot signing certificate, so the current <code>1.27.0-rokbot.5</code> installs over the previous version; mismatched builds are rejected at build time.</span></p>
+        </div>
+        <div class="faq-card reveal">
+          <h3><span lang="en">Do I have to approve every card myself?</span></h3>
+          <p><span lang="en">No. Auto-review can settle cards by rule — matching surface, tool kind, decision and target — in off, log-only or apply mode, and every automatic settlement goes into an audit log. “Always allow” covers one exact action on one Bot and lapses after 24 hours.</span></p>
+        </div>
+        <div class="faq-card reveal">
+          <h3><span lang="en">How do I back up and restore data?</span></h3>
+          <p><span lang="en">All state lives in <code>host-data</code>, <code>box-home</code>, and <code>box-workspace</code> Docker volumes. Run <code>python3 host/deploy.py backup</code> to archive them, and avoid <code>docker compose down -v</code>.</span></p>
+        </div>
+      </div>
+
+      <div class="compliance-box reveal">
+        <p><strong><span lang="en">License: </span></strong><span lang="en">RokBot is licensed under <a href="https://github.com/hongfaqiu/rokbot/blob/main/LICENSE" rel="noopener">RokBot Noncommercial License 1.0</a> — personal self-hosting, study, and noncommercial distribution only; commercial use is prohibited.</span></p>
+        <p><strong><span lang="en">Disclaimer: </span></strong><span lang="en">RokBot is an independent open-source project not affiliated with or endorsed by the rights holders of the upstream official clients or by Cursor / Anysphere; all related names and marks belong to their respective owners. This repository neither contains nor distributes third-party binaries or client installers.</span></p>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer class="site-footer">
+  <div class="container footer-inner">
+    <div class="footer-brand">
+      <a class="brand" href="/"><img src="/img/icon.png" width="24" height="24" alt="" loading="lazy"><span class="brand-name">RokBot</span></a>
+      <p><span lang="en">A private Bot team on your own server. © 2026 RokBot · Noncommercial license.</span></p>
+    </div>
+    <nav class="footer-links" aria-label="Footer">
+      <a href="/" data-lang-link="zh">简体中文</a>
+      <a href="/llms.txt">llms.txt</a>
+      <a href="https://github.com/hongfaqiu/rokbot" rel="noopener">GitHub</a>
+      <a href="https://github.com/hongfaqiu/rokbot/blob/main/docs/releases/2026-12-03.md" rel="noopener"><span lang="en">Release notes</span></a>
+      <a href="https://github.com/hongfaqiu/rokbot/blob/main/docs/ARCHITECTURE.en.md" data-href-en="https://github.com/hongfaqiu/rokbot/blob/main/docs/ARCHITECTURE.en.md" rel="noopener"><span lang="en">Architecture</span></a>
+      <a href="https://github.com/hongfaqiu/rokbot/blob/main/docs/AGENT_DEPLOY.en.md" data-href-en="https://github.com/hongfaqiu/rokbot/blob/main/docs/AGENT_DEPLOY.en.md" rel="noopener"><span lang="en">Agent Deploy</span></a>
+      <a href="https://github.com/hongfaqiu/rokbot/blob/main/SECURITY.md" rel="noopener"><span lang="en">Security</span></a>
+      <a href="https://github.com/hongfaqiu/rokbot/blob/main/LICENSE" rel="noopener">License</a>
+    </nav>
+  </div>
+</footer>
+
+<!-- Fullscreen Lightbox Modal -->
+<div class="lightbox" id="lightbox" hidden role="dialog" aria-modal="true" aria-label="Screenshot preview">
+  <button class="lightbox-close" id="lightboxClose" type="button" aria-label="Close"><svg class="ico ico-20" aria-hidden="true"><use href="#i-x"></use></svg></button>
+  <button class="lightbox-nav lightbox-prev" id="lightboxPrev" type="button" aria-label="Previous"><svg class="ico ico-20" aria-hidden="true"><use href="#i-chevron-left"></use></svg></button>
+  <div class="lightbox-inner">
+    <img class="lightbox-img" id="lightboxImg" src="/img/desktop-live-vnc.webp" alt="">
+    <div class="lightbox-bar">
+      <span id="lightboxCaption"></span>
+      <span class="mono" id="lightboxCounter">1 / 28</span>
+    </div>
+  </div>
+  <button class="lightbox-nav lightbox-next" id="lightboxNext" type="button" aria-label="Next"><svg class="ico ico-20" aria-hidden="true"><use href="#i-chevron-right"></use></svg></button>
+</div>
+
+</body>
+</html>

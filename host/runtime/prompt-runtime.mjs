@@ -14,12 +14,21 @@ function memoryAccessDirective(memoryRoot) {
   ].join(' ');
 }
 
+function taskProgressDirective() {
+  return [
+    'Task progress & proactive collaboration:',
+    'When handling multi-step, long-running, or background-delegated work, create a brief 3-6 step plan upfront with CreateTrackedTasks and update step status/notes via UpdateTrackedTasks as you progress, block (for_review), or finish (done).',
+    'When blocked on a decision, ambiguity, or approval, ask clearly via RequestUserForm or concise options instead of guessing or stalling silently.',
+  ].join(' ');
+}
+
 /** Only base instructions are catalogued. Profile, memory, skills and user content stay in the original assembler. */
 export async function installLocalPromptPolicy(directory, library, {
   pollMs = 1000,
   revision = 'local',
   memoryRoot = process.env.SAND_DATA_ROOT ?? '/data/runtime/host-data',
   memoryMounts = (process.env.ROKBOT_HOST_MEMORY_MOUNTS ?? process.env.GROKBOT_HOST_MEMORY_MOUNTS) === '1',
+  taskProgressGuide = (process.env.ROKBOT_TASK_PROGRESS_PROMPT ?? '1') !== '0' && Boolean(library),
   modelIdentity = null,
 } = {}) {
   const settingsPath = join(directory, 'prompt-settings.json'), catalogPath = join(directory, 'prompt-catalog.json');
@@ -81,6 +90,7 @@ export async function installLocalPromptPolicy(directory, library, {
         const directives = [];
         if (typeof modelIdentity === 'string' && modelIdentity && (role === 'parent' || role === 'automation')) directives.push(modelIdentity);
         if (role === 'parent' && memoryMounts) directives.push(memoryAccessDirective(memoryRoot));
+        if (role === 'parent' && taskProgressGuide) directives.push(taskProgressDirective());
         if (!directives.length) return rendered;
         try {
           return validatePrompt([rendered.trimEnd(), ...directives].join('\n\n'));

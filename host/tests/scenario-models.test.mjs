@@ -57,7 +57,7 @@ const anthropicSse = text => new Response([
 ].join(''), { status: 200, headers: { 'content-type': 'text/event-stream' } });
 
 test('scenarioRoutes validates backward-compatibly, rejects bad entries, and round-trips through Models', async t => {
-  assert.deepEqual([...SCENARIO_KEYS], ['suggestions', 'summarization', 'memoryExtraction', 'autoReview', 'subagent', 'automation']);
+  assert.deepEqual([...SCENARIO_KEYS], ['suggestions', 'summarization', 'memoryExtraction', 'autoReview', 'subagent', 'automation', 'proactive']);
 
   // Absent scenarioRoutes loads cleanly and omits the empty field from persisted config.
   const withoutScenarios = validateModelRouting(scenarioFixture());
@@ -76,6 +76,7 @@ test('scenarioRoutes validates backward-compatibly, rejects bad entries, and rou
     autoReview: { profileId: 'claude-mini', effort: 'high' },
     subagent: { profileId: 'careful', effort: 'high' },
     automation: { profileId: 'fast', effort: 'low' },
+    proactive: { profileId: 'fast', effort: 'none' },
   }));
   assert.deepEqual(configured.scenarioRoutes, {
     suggestions: { profileId: 'fast', effort: 'none' },
@@ -84,6 +85,7 @@ test('scenarioRoutes validates backward-compatibly, rejects bad entries, and rou
     autoReview: { profileId: 'claude-mini', effort: 'high' },
     subagent: { profileId: 'careful', effort: 'high' },
     automation: { profileId: 'fast', effort: 'low' },
+    proactive: { profileId: 'fast', effort: 'none' },
   });
   assert.deepEqual(publicModelRouting(configured).scenarioRoutes, configured.scenarioRoutes);
 
@@ -131,6 +133,7 @@ test('Host inference routes summarization, memoryExtraction, subagent, and autom
   assert.equal(scenarioForSessionOptions({ modelId: 'sand-memory-extraction' }), 'memoryExtraction');
   assert.equal(scenarioForSessionOptions({ isSubagent: true }), 'subagent');
   assert.equal(scenarioForSessionOptions({ inAutomationRun: true }), 'automation');
+  assert.equal(scenarioForSessionOptions({ isProactiveCheckIn: true }), 'proactive');
   assert.equal(scenarioForSessionOptions({ agentId: 'bot_alpha' }), null);
 
   const directory = await mkdtemp(join(tmpdir(), 'host-scenario-inference-'));

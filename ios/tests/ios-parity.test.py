@@ -140,6 +140,28 @@ class ParitySources(unittest.TestCase):
         ios_keys = re.search(r'RBModelsScenarioKeys\(void\) \{\s*return @\[(.*?)\];', models, re.S).group(1)
         self.assertEqual(re.findall(r'@"([A-Za-z]+)"', ios_keys), keys)
 
+    def test_about_and_disclaimer_contract(self):
+        build = source('build.py')
+        self.assertIn("'RBAbout.m'", build)
+        conn = source('RBConnection.m')
+        self.assertIn('rokbot.host.about', conn)
+        self.assertIn('RBShowAboutFrom(self)', conn)
+        about = source('RBAbout.m')
+        for url in [
+            'https://github.com/hongfaqiu/rokbot',
+            'https://github.com/hongfaqiu/rokbot/issues',
+            'https://rokbot.cosfoc.com',
+            'https://github.com/hongfaqiu/rokbot/blob/main/LICENSE',
+            'https://github.com/hongfaqiu/rokbot/blob/main/SECURITY.md',
+        ]:
+            self.assertIn(url, about)
+        self.assertIn('免责声明', about)
+        self.assertIn('Disclaimer', about)
+        for literal in string_literals(about):
+            self.assertIsNone(EMOJI.search(literal), f'RBAbout.m: emoji in {literal!r}')
+        for upstream in ('ferretgeek', 'prokbot', 'ahaduoduoduo', 'cursor.com', 'grok.com'):
+            self.assertNotIn(upstream, about.lower())
+
     def test_all_recipe_manifests_pin_the_shipped_dylib(self):
         import hashlib
         digest = hashlib.sha256((ROOT / 'bin' / 'RokBotLocal.dylib').read_bytes()).hexdigest()

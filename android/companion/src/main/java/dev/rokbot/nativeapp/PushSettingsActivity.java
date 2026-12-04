@@ -138,6 +138,16 @@ public class PushSettingsActivity extends Activity {
         testBtn.setTextColor(p.success);
         root.addView(testBtn);
 
+        addSpacing(root, 12);
+        TextView tasksBtn = UiChrome.makePillButton(this, Localize.t(this, "Bot 任务进度看板", "Bot Task Progress Board"), false, p,
+                v -> startActivity(new android.content.Intent(this, TaskProgressActivity.class)));
+        root.addView(tasksBtn);
+
+        addSpacing(root, 10);
+        TextView proactiveBtn = UiChrome.makePillButton(this, Localize.t(this, "主动互动与人设策略", "Proactive & Persona Rules"), false, p,
+                v -> startActivity(new android.content.Intent(this, ProactiveSettingsActivity.class)));
+        root.addView(proactiveBtn);
+
         setContentView(scroll);
         UiChrome.applyRootInsets(this, scroll);
     }

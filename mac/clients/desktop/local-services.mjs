@@ -1,3 +1,5 @@
+// Unavailable local-app errors attach error.localFailure ({ code, detail }, read via localFailureFor).
+// main.mjs 后续应优先用 error.localFailure（覆盖其默认的 edge/handler-failed 失败码）。
 import { rokText } from './i18n.mjs';
 import { createConnectorHandlers } from './connectors.mjs';
 import { externalHttpUrl } from './external-url.mjs';
@@ -58,6 +60,21 @@ const access = {
 };
 export function probeLocalMethod(trusted, declared, call, method) {
   return { ok: Boolean(trusted), value: Boolean(trusted && declared.has(method) && call?.supports(method)) };
+}
+
+export function localFailureFor(error) {
+  const failure = error?.localFailure;
+  if (!failure || typeof failure.code !== 'string' || !failure.code) return null;
+  return {
+    code: failure.code,
+    detail: typeof failure.detail === 'string' ? failure.detail : (error?.message ?? ''),
+  };
+}
+
+function localUnavailableError(detail, code = 'device-tool/unavailable') {
+  const error = new Error(detail);
+  error.localFailure = { code, detail };
+  return error;
 }
 
 /**
@@ -244,6 +261,15 @@ export async function createLocalServices(profile, window, { command, request, a
     setMacMailSendEnabled: () => { throw new Error(rokText('邮件发送服务不可用。', 'Mail send service unavailable.')); },
     getLocalToolActionGrant: () => ({ granted: false }),
     setLocalToolActionGrant: () => ({ stored: false }),
+    // No existing device-tool permission or Obsidian vault schema exists in local-services.mjs;
+    // return minimal usable unavailable shapes and throw device-tool/unavailable errors for actions.
+    readDeviceToolPermission: () => ({ tools: {}, unavailable: true }),
+    requestDeviceToolPermission: () => { throw localUnavailableError(rokText('本机应用权限服务不可用。', 'Local device tool permission service unavailable.')); },
+    openDeviceToolPermissionSettings: () => { throw localUnavailableError(rokText('本机应用权限设置不可用。', 'Local device tool permission settings unavailable.')); },
+    disconnectDeviceTool: () => { throw localUnavailableError(rokText('本机应用连接服务不可用。', 'Local device tool service unavailable.')); },
+    readObsidianVault: () => ({ vault: null, available: false }),
+    chooseObsidianVault: () => { throw localUnavailableError(rokText('Obsidian 仓库连接不可用。', 'Obsidian vault connection unavailable.')); },
+    clearObsidianVault: () => { throw localUnavailableError(rokText('Obsidian 仓库连接不可用。', 'Obsidian vault connection unavailable.')); },
     getDesktopNotificationPermission: () => ({ status: 'granted', canOpenSettings: false }),
     requestDesktopNotificationPermission: () => ({ status: 'granted', canOpenSettings: false }),
     openDesktopNotificationSettings: () => false,
@@ -253,7 +279,7 @@ export async function createLocalServices(profile, window, { command, request, a
     listComputerUseAllowedApps: () => [],
     attachProdBoxStatus: () => ({ enabled: false }),
     getGrokBotAutomationPurchase: () => null,
-    getSandMachines: () => fetchSandMachines({ request, signal: AbortSignal.timeout(10000) }),
+    getSandMachines: () => fetchSandMachines({ request, command, signal: AbortSignal.timeout(10000) }),
     getFinanceOverview: () => ({ connections: [] }),
     forceReconnectGateway: async () => { await command("listAgents"); return { connected: true }; },
     openExternal: async ({ url }) => {

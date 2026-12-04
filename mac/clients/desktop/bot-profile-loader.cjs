@@ -27,6 +27,12 @@
       usage: () => ipcRenderer.invoke('rokbot-local:usage', {}),
       modelConfig: () => ipcRenderer.invoke('rokbot-local:model-get'),
       connection: () => ipcRenderer.invoke('rokbot-local:status'),
+      openSettings: () => ipcRenderer.send?.('rokbot-local:open-settings'),
+      getTaskProgress: id => ipcRenderer.invoke('rokbot-local:tasks-get', { agentId: id }),
+      getProactiveSettings: () => ipcRenderer.invoke('rokbot-local:proactive-settings-get'),
+      saveProactiveSettings: payload => ipcRenderer.invoke('rokbot-local:proactive-settings-put', payload),
+      triggerProactive: (id, payload) => ipcRenderer.invoke('rokbot-local:proactive-trigger', { agentId: id, payload }),
+      openTaskDrawer: id => globalThis.__rokbotTasksProactiveController?.openDrawer?.(id),
     });
     ipcRenderer.on?.('rokbot-local:locale', (_event, next) => { if (typeof next === 'string') ui?.setLocale?.(next); });
   };

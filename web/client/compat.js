@@ -306,6 +306,69 @@
     added.push('ResizeObserver device-pixel-content-box');
   }
 
+  // 1.2.3 pre-baked RokAvatarCanvas exposes { poke, setGaze }, while the renderer's Bot list
+  // (Elt.setMarkGaze) and computer preview (gkt -> Ilt) call .gaze(vec) and .setExpression(expr).
+  // Patch Map entries and add a non-enumerable fallback on Object.prototype for useRef handles.
+  (function () {
+    var noop = function () {};
+    function patchAvatarHandle(value) {
+      if (!value || typeof value !== 'object') return value;
+      if (typeof value.poke !== 'function' || typeof value.setGaze !== 'function') return value;
+      if (typeof value.gaze !== 'function') {
+        Object.defineProperty(value, 'gaze', { value: value.setGaze, writable: true, configurable: true, enumerable: false });
+      }
+      if (typeof value.setExpression !== 'function') {
+        Object.defineProperty(value, 'setExpression', { value: noop, writable: true, configurable: true, enumerable: false });
+      }
+      return value;
+    }
+    if (typeof Map === 'function' && Map.prototype && typeof Map.prototype.set === 'function') {
+      var origMapSet = Map.prototype.set;
+      Object.defineProperty(Map.prototype, 'set', {
+        writable: true,
+        configurable: true,
+        enumerable: false,
+        value: function set(key, value) {
+          return origMapSet.call(this, key, patchAvatarHandle(value));
+        },
+      });
+    }
+    if (typeof Object.defineProperty === 'function') {
+      var proto = Object.prototype;
+      if (!('gaze' in proto)) {
+        Object.defineProperty(proto, 'gaze', {
+          configurable: true,
+          enumerable: false,
+          get: function () {
+            if (this != null && typeof this === 'object' && typeof this.setGaze === 'function' && typeof this.poke === 'function') {
+              return this.setGaze;
+            }
+            return undefined;
+          },
+          set: function (val) {
+            Object.defineProperty(this, 'gaze', { value: val, writable: true, configurable: true, enumerable: true });
+          },
+        });
+      }
+      if (!('setExpression' in proto)) {
+        Object.defineProperty(proto, 'setExpression', {
+          configurable: true,
+          enumerable: false,
+          get: function () {
+            if (this != null && typeof this === 'object' && typeof this.setGaze === 'function' && typeof this.poke === 'function') {
+              return noop;
+            }
+            return undefined;
+          },
+          set: function (val) {
+            Object.defineProperty(this, 'setExpression', { value: val, writable: true, configurable: true, enumerable: true });
+          },
+        });
+      }
+    }
+    added.push('RokAvatarCanvas.gaze');
+  })();
+
   // ---- startup check -----------------------------------------------------------------------
 
   var userAgent = (global.navigator && global.navigator.userAgent) || '';

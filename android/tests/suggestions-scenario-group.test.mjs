@@ -10,7 +10,7 @@ const SRC = path.join(PROJECT_ROOT, 'android/companion/src/main/java/dev/rokbot/
 
 test('Android companion sources wire scenario models, per-Bot model routes, create group, and suggestions v2', () => {
   const models = fs.readFileSync(path.join(SRC, 'ModelsActivity.java'), 'utf8');
-  for (const key of ['suggestions', 'summarization', 'memoryExtraction', 'autoReview', 'subagent', 'automation']) {
+  for (const key of ['suggestions', 'summarization', 'memoryExtraction', 'autoReview', 'subagent', 'automation', 'proactive']) {
     assert.ok(models.includes(`"${key}"`), `ModelsActivity includes scenario ${key}`);
   }
   assert.ok(models.includes('EXTRA_AGENT_ID'), 'ModelsActivity accepts EXTRA_AGENT_ID for per-Bot launch');

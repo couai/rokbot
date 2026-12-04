@@ -30,11 +30,9 @@
     return key;
   }
 
-  // Pages outside the official nav list (输入建议 added by composer-assist.cjs).
-  const PAGE_KEYS = [
-    [/^(输入建议|輸入建議|input suggestions)$/i, 'input-suggestions'],
-  ];
-  const PAGE_LABELS = { 'input-suggestions': { zh: '输入建议', en: 'Input suggestions' } };
+  // Pages outside the official nav list (输入建议 added by composer-assist.cjs, grouped inside 通用与外观).
+  const PAGE_KEYS = [];
+  const PAGE_LABELS = {};
 
   const GROUP_ORDER = ['general', 'notifications', 'models', 'computer', 'data', 'about'];
   const GROUP_LABELS = {
@@ -48,14 +46,20 @@
   const GROUP_ICONS = {
     general: 'sliders', notifications: 'bell', models: 'cpu', computer: 'monitor', data: 'database', about: 'info',
   };
-  const VIRTUAL_SECTION_GROUPS = ['general', 'notifications', 'models', 'data'];
+  const VIRTUAL_SECTIONS = [
+    { id: 'notifications', group: 'notifications', label: { zh: '通知', en: 'Notifications' } },
+    { id: 'model', group: 'models', label: { zh: '模型配置', en: 'Models' } },
+    { id: 'usage', group: 'models', label: { zh: '模型用量', en: 'Usage' } },
+    { id: 'data', group: 'data', label: { zh: '数据与迁移', en: 'Data & migration' } },
+  ];
+  const VIRTUAL_SECTION_MAP = new Map(VIRTUAL_SECTIONS.map(entry => [entry.id, entry]));
 
   // Preferred order inside a group.
   const SECTION_ORDER = [
     'general', 'account', 'appearance', 'theme', 'accent', 'bot', 'bot-color', 'language', 'timezone', 'spell-check',
     'microphone', 'network-debugger', 'hardware-acceleration', 'security', 'passkeys', 'security-keys',
     'selfie', 'input-suggestions',
-    'notifications', 'notification-sound-enabled', 'notification-sound',
+    'notifications', 'notification-sound-enabled', 'notification-sound', 'proactive-interaction',
     'model', 'usage-and-billing', 'usage', 'plan', 'manage-plan', 'personal-usage', 'usage-limits', 'on-demand',
     'billing', 'usage-breakdown', 'bot-usage', 'cancel-trial', 'usage-resets', 'additional-usage', 'my-plan',
     'computer', 'your-computer', 'computers', 'manage-devices', 'computer-use', 'bot-computer', 'computer-status',
@@ -71,9 +75,9 @@
     general: [
       'general', 'account', 'appearance', 'theme', 'accent', 'bot', 'bot-color', 'language', 'timezone', 'spell-check',
       'microphone', 'network-debugger', 'hardware-acceleration', 'hardware-acceleration-restart', 'security',
-      'passkeys', 'security-keys', 'selfie',
+      'passkeys', 'security-keys', 'selfie', 'input-suggestions',
     ],
-    notifications: ['notifications', 'notification-sound-enabled', 'notification-sound'],
+    notifications: ['notifications', 'notification-sound-enabled', 'notification-sound', 'proactive-interaction'],
     models: [
       'model', 'usage-and-billing', 'usage', 'plan', 'manage-plan', 'personal-usage', 'usage-limits',
       'additional-usage', 'my-plan', 'on-demand', 'billing', 'usage-breakdown', 'bot-usage',
@@ -159,17 +163,21 @@
     [/^(已连接应用|已連接應用|connected apps?)$/i, 'connected-apps'],
     [/^(通知|notifications?)$/i, 'notifications'],
     [/^(模型|模型配置|model|models|model settings?)$/i, 'model'],
+    [/^(输入建议|輸入建議|input suggestions)$/i, 'input-suggestions'],
+    [/^(主动互动|主動互動|proactive|proactive interactions?)$/i, 'proactive-interaction'],
+    [/^(关于|關於|about)$/i, 'about'],
   ];
 
   function sectionKey(el) {
     if (!el) return '';
     if (el.getAttribute?.('data-rokbot-suggestions-nav') === '1') return 'input-suggestions';
+    if (el.getAttribute?.('data-rokbot-proactive-nav') === '1') return 'proactive-interaction';
+    if (el.getAttribute?.('data-rokbot-about-nav') === '1') return 'about';
     const controls = el.getAttribute?.('aria-controls') || '';
     const match = /^sand-settings-panel-(.+)$/.exec(controls);
     if (match) return match[1];
     const text = composedText(el).toLowerCase().replace(/\s*[:：]$/, '');
     if (!text) return '';
-    for (const [pattern, pageGroup] of PAGE_KEYS) if (pattern.test(text)) return `label:${text}`;
     for (const [pattern, key] of LABEL_TO_KEY) if (pattern.test(text)) return key;
     return `label:${text}`;
   }
@@ -178,10 +186,11 @@
   function groupOf(rawKey) {
     const key = officialKey(String(rawKey || '').toLowerCase());
     if (!key) return 'general';
-    if (key === 'input-suggestions') return 'input-suggestions';
+    if (key === 'input-suggestions') return 'general';
     for (const group of GROUP_ORDER) if ((GROUP_KEYS[group] || []).includes(key)) return group;
     if (key.startsWith('label:')) {
       const text = key.slice(6);
+      if (/^(输入建议|輸入建議|input suggestions)$/i.test(text)) return 'general';
       for (const [group, pattern] of GROUP_LABEL_PATTERNS) if (pattern.test(text)) return group;
       return 'general';
     }
@@ -194,10 +203,9 @@
     return 'general';
   }
 
-  /** The group of a standalone injected page (e.g. 输入建议), or null. */
+  /** The group of a standalone injected page (if any), or null. */
   function pageGroupOf(key) {
     const raw = String(key || '');
-    if (raw === 'input-suggestions') return 'input-suggestions';
     const text = raw.startsWith('label:') ? raw.slice(6) : '';
     for (const [pattern, group] of PAGE_KEYS) if (pattern.test(text)) return group;
     return null;
@@ -205,11 +213,15 @@
 
   /**
    * Classifies a `<section>` inside the consolidated General settings pane (`.sand-settings-general`
-   * or `.sand-settings-pane`) into its functional group. Unknown sections default to `'general'`
-   * so no setting is ever hidden or lost.
+   * or `.sand-settings-pane`) into its virtual sub-section (`'general' | 'notifications' | 'model' | 'usage' | 'data'`).
+   * Unknown sections default to `'general'` so no setting is ever hidden or lost.
    */
   function classifyGeneralSection(input) {
     if (!input) return 'general';
+    const explicit = input.getAttribute?.('data-rokbot-section') || input.dataset?.rokbotSection || '';
+    if (explicit === 'model' || explicit === 'usage' || explicit === 'notifications' || explicit === 'data' || explicit === 'general') {
+      return explicit;
+    }
     // Accept either a DOM Element or a plain descriptor `{ heading, id, isMigrate, anchors }` for unit tests.
     const isMigrate = Boolean(
       input.isMigrate
@@ -224,7 +236,9 @@
     if (typeof input.getAttribute === 'function') {
       const elId = input.getAttribute('id');
       if (elId) ids.push(elId);
-      for (const node of input.querySelectorAll?.('[id^="sand-setting-"], [data-setting-anchor]') ?? []) {
+      for (const node of input.querySelectorAll?.('[id^="sand-setting-"], [data-setting-anchor], [data-rokbot-section]') ?? []) {
+        const secAttr = node.getAttribute?.('data-rokbot-section');
+        if (secAttr === 'model' || secAttr === 'usage' || secAttr === 'notifications' || secAttr === 'data') return secAttr;
         const nid = node.getAttribute?.('id');
         const anchor = node.getAttribute?.('data-setting-anchor');
         if (nid) ids.push(nid.replace(/^sand-setting-/, ''));
@@ -234,7 +248,8 @@
     const allIds = [...anchors, ...ids].map(v => String(v || '').toLowerCase());
     for (const id of allIds) {
       if (/^notification/.test(id)) return 'notifications';
-      if (/^(model|usage|plan|billing)/.test(id)) return 'models';
+      if (/^model/.test(id)) return 'model';
+      if (/^(usage|plan|billing)/.test(id)) return 'usage';
       if (/^(data-sharing|import-memory|migrate|vault|auto-review|permissions)/.test(id)) return 'data';
     }
 
@@ -245,7 +260,8 @@
     }
     const text = heading.trim();
     if (/^(通知|通知声音|通知聲音|notifications?)/i.test(text)) return 'notifications';
-    if (/^(模型|模型配置|用量|使用情况|使用情況|models?|model settings?|usage)/i.test(text)) return 'models';
+    if (/^(对话模型|對話模型|模型配置|模型|chat models?|models?|model settings?)/i.test(text)) return 'model';
+    if (/^(模型用量|用量|使用情况|使用情況|usage)/i.test(text)) return 'usage';
     if (/^(迁移|数据迁移|資料移轉|数据共享|导入记忆|導入記憶|数据|資料|migration|data migration|data sharing|import memory|privacy|data)/i.test(text)) return 'data';
     return 'general';
   }
@@ -528,16 +544,22 @@
     let status = { view: 'closed', group: null, hidden: false };
     let rows = new Map();        // official nav button -> { official, row, group, key }
     let renderedEls = [];        // ordered official nav buttons from last render()
-    let virtualRows = new Map(); // virtual general-section group -> { row, group, official }
+    let virtualRows = new Map(); // virtual section id -> { row, section, group, official }
     let groups = [];             // [{ group, button, count, label, cells, virtual }]
-    let detectedVirtualGroups = new Set(); // remembered across tab switches within one open dialog
-    let activeVirtualGroup = null;         // 'general' | 'notifications' | 'models' | 'data' | null
+    let detectedVirtualSections = new Set(); // 'notifications' | 'model' | 'usage' | 'data'
+    let activeVirtualGroup = null;           // 'general' | 'notifications' | 'model' | 'usage' | 'data' | null
     let generalOfficialBtn = null;
     const isHidden = wasHidden || (el => el.hidden === true || el.hasAttribute?.('hidden') || el.style.display === 'none');
+    const win = doc.defaultView || (typeof globalThis.window !== 'undefined' ? globalThis.window : null);
 
     function setRootGrouped(enabled) {
       const cl = doc.documentElement?.classList;
       if (!cl) return;
+      if (typeof cl.contains !== 'function') {
+        if (enabled) cl.add?.('rokbot-settings-grouped');
+        else cl.remove?.('rokbot-settings-grouped');
+        return;
+      }
       if (enabled) {
         if (!cl.contains('rokbot-settings-grouped')) cl.add('rokbot-settings-grouped');
       } else if (cl.contains('rokbot-settings-grouped')) {
@@ -600,11 +622,54 @@
       }
     }
 
+    function panelTitleEl(panel) {
+      if (!panel) return null;
+      for (const child of panel.children || []) {
+        if (child.classList?.contains('rokbot-sug-page')) continue;
+        if (String(child.tagName || '').toUpperCase() === 'H2') return child;
+        if (child.classList?.contains('sand-settings-pane-header')
+          || String(child.tagName || '').toUpperCase() === 'HEADER'
+          || child.querySelector) {
+          const h2 = child.querySelector?.('h2');
+          if (h2 && !h2.closest?.('.sand-settings-pane') && !h2.closest?.('.rokbot-sug-page')) return h2;
+        }
+      }
+      return null;
+    }
+
+    function virtualSectionLabel(sectionId) {
+      const meta = VIRTUAL_SECTION_MAP.get(sectionId);
+      if (!meta) return '';
+      return isZh(locale) ? meta.label.zh : meta.label.en;
+    }
+
+    function syncHeaderTitle(panel) {
+      if (!panel || panel.classList?.contains('rokbot-sug-page-open') || panel.classList?.contains('rokbot-about-page-open')) return;
+      const h2 = panelTitleEl(panel);
+      if (!h2) return;
+      const nav = layoutOf() && officialNavOf(layoutOf());
+      const activeOfficial = nav ? navItems(nav).find(el => !el.closest('.rokbot-settings-nav-host') && isActive(el)) : null;
+      const virtualMeta = activeOfficial === generalOfficialBtn && activeVirtualGroup && activeVirtualGroup !== 'general'
+        ? VIRTUAL_SECTION_MAP.get(activeVirtualGroup)
+        : null;
+      if (virtualMeta) {
+        if (h2.dataset && h2.dataset.rokbotOrigTitle === undefined) {
+          h2.dataset.rokbotOrigTitle = h2.textContent || '';
+        }
+        const nextTitle = isZh(locale) ? virtualMeta.label.zh : virtualMeta.label.en;
+        if (h2.textContent !== nextTitle) h2.textContent = nextTitle;
+      } else if (h2.dataset && h2.dataset.rokbotOrigTitle !== undefined) {
+        const orig = h2.dataset.rokbotOrigTitle;
+        delete h2.dataset.rokbotOrigTitle;
+        if (h2.textContent !== orig) h2.textContent = orig;
+      }
+    }
+
     function applySectionFilter(panel) {
       if (!panel) return;
       const sections = generalSectionsOf(panel);
       if (!sections.length) return;
-      if (!activeVirtualGroup || panel.classList?.contains('rokbot-sug-page-open')) {
+      if (!activeVirtualGroup || panel.classList?.contains('rokbot-sug-page-open') || panel.classList?.contains('rokbot-about-page-open')) {
         clearSectionFilter(panel);
         return;
       }
@@ -615,8 +680,8 @@
         return;
       }
       for (const el of sections) {
-        const group = classifyGeneralSection(el);
-        if (group === activeVirtualGroup) {
+        const sec = classifyGeneralSection(el);
+        if (sec === activeVirtualGroup) {
           if (el.hasAttribute?.('data-rokbot-section-hidden')) el.removeAttribute('data-rokbot-section-hidden');
         } else if (el.getAttribute?.('data-rokbot-section-hidden') !== '1') {
           el.setAttribute('data-rokbot-section-hidden', '1');
@@ -630,35 +695,36 @@
       if (!sections.length) return;
       const buckets = new Set(sections.map(el => classifyGeneralSection(el)));
       if (buckets.size <= 1) return;
-      for (const group of VIRTUAL_SECTION_GROUPS) {
-        if (group === 'general') continue;
-        if (!buckets.has(group)) continue;
-        // Only synthesize a virtual group entry when no official top-level button already owns that group.
-        const hasDedicatedOfficial = officialKeys.some(key => key !== 'general' && groupOf(key) === group);
-        if (!hasDedicatedOfficial) detectedVirtualGroups.add(group);
+      for (const meta of VIRTUAL_SECTIONS) {
+        if (!buckets.has(meta.id)) continue;
+        // Only synthesize a virtual entry when no official top-level button already owns that group.
+        const hasDedicatedOfficial = officialKeys.some(key => key !== 'general' && groupOf(key) === meta.group);
+        if (!hasDedicatedOfficial) detectedVirtualSections.add(meta.id);
       }
     }
 
-    function activateVirtualGroup(group) {
+    function activateVirtualGroup(sectionId) {
       const layout = layoutOf();
       const panel = panelOf(layout);
-      activeVirtualGroup = group;
+      activeVirtualGroup = sectionId;
       if (generalOfficialBtn) {
-        if (!isActive(generalOfficialBtn) || panel?.classList?.contains('rokbot-sug-page-open')) {
+        if (!isActive(generalOfficialBtn) || panel?.classList?.contains('rokbot-sug-page-open') || panel?.classList?.contains('rokbot-about-page-open')) {
           click(generalOfficialBtn);
         }
       }
       applySectionFilter(panel);
+      syncHeaderTitle(panel);
       scrollPaneToTop(panel);
       syncActive();
-      status = { view: 'group', group, hidden: false };
+      const parentGroup = VIRTUAL_SECTION_MAP.get(sectionId)?.group ?? sectionId;
+      status = { view: 'group', group: parentGroup, section: sectionId, hidden: false };
       report();
     }
 
     function activateOfficial(official, group) {
       const layout = layoutOf();
       const panel = panelOf(layout);
-      if (official === generalOfficialBtn && detectedVirtualGroups.size > 0) {
+      if (official === generalOfficialBtn && detectedVirtualSections.size > 0) {
         activeVirtualGroup = 'general';
       } else {
         activeVirtualGroup = null;
@@ -666,6 +732,7 @@
       }
       click(official);
       applySectionFilter(panel);
+      syncHeaderTitle(panel);
       scrollPaneToTop(panel);
       syncActive();
       status = { view: 'group', group, hidden: false };
@@ -674,16 +741,19 @@
 
     function render(nav, items) {
       const list = catalog(items.map(item => ({ key: item.key, text: composedText(item.el) })), { label: locale });
-      // Fold virtual groups discovered from the consolidated General pane into GROUP_ORDER.
+      // Fold virtual sections discovered from the consolidated General pane into GROUP_ORDER.
       const byGroup = new Map(list.map(entry => [entry.group, entry]));
-      for (const vGroup of VIRTUAL_SECTION_GROUPS) {
-        if (vGroup === 'general' || !detectedVirtualGroups.has(vGroup) || byGroup.has(vGroup)) continue;
-        byGroup.set(vGroup, { group: vGroup, label: labelOf(vGroup, locale), rows: [], virtual: true });
+      const virtualSectionsByGroup = new Map();
+      for (const meta of VIRTUAL_SECTIONS) {
+        if (!detectedVirtualSections.has(meta.id)) continue;
+        if (byGroup.has(meta.group) && !byGroup.get(meta.group).virtual) continue;
+        if (!virtualSectionsByGroup.has(meta.group)) virtualSectionsByGroup.set(meta.group, []);
+        virtualSectionsByGroup.get(meta.group).push(meta.id);
       }
-      const orderedGroups = [
-        ...Object.keys(PAGE_LABELS).filter(g => byGroup.has(g)),
-        ...GROUP_ORDER.filter(g => byGroup.has(g)),
-      ].map(g => byGroup.get(g));
+      for (const [vGroup, secIds] of virtualSectionsByGroup.entries()) {
+        byGroup.set(vGroup, { group: vGroup, label: labelOf(vGroup, locale), rows: [], virtual: true, sections: secIds });
+      }
+      const orderedGroups = GROUP_ORDER.filter(g => byGroup.has(g)).map(g => byGroup.get(g));
 
       const host = hostOf(nav);
       host.textContent = '';
@@ -744,26 +814,38 @@
         sectionEl.appendChild(groupBtn);
 
         if (entry.virtual && generalOfficialBtn) {
-          const row = doc.createElement('button');
-          row.type = 'button';
-          row.className = 'rokbot-settings-nav-list__row';
-          row.setAttribute('data-rokbot-settings-row', `virtual:${entry.group}`);
-          const rLabel = doc.createElement('span');
-          rLabel.className = 'rokbot-settings-nav-list__row-text';
-          rLabel.textContent = entry.label;
-          row.appendChild(rLabel);
-          const onPick = () => activateVirtualGroup(entry.group);
-          row.addEventListener('click', onPick);
-          groupBtn.addEventListener('click', onPick);
-          sectionEl.appendChild(row);
+          const secIds = entry.sections || [entry.group];
+          const vCells = [];
+          for (const secId of secIds) {
+            const row = doc.createElement('button');
+            row.type = 'button';
+            row.className = 'rokbot-settings-nav-list__row';
+            row.setAttribute('data-rokbot-settings-row', `virtual:${secId}`);
+            const rLabel = doc.createElement('span');
+            rLabel.className = 'rokbot-settings-nav-list__row-text';
+            rLabel.textContent = virtualSectionLabel(secId) || entry.label;
+            row.appendChild(rLabel);
+            row.addEventListener('click', () => activateVirtualGroup(secId));
+            sectionEl.appendChild(row);
+            virtualRows.set(secId, { row, section: secId, group: entry.group, official: generalOfficialBtn });
+            vCells.push({
+              official: generalOfficialBtn,
+              row,
+              group: entry.group,
+              section: secId,
+              key: `virtual:${secId}`,
+              virtual: true,
+            });
+          }
+          groupBtn.addEventListener('click', () => activateVirtualGroup(secIds[0]));
+          count.textContent = vCells.length > 1 ? String(vCells.length) : '';
           rootEl.appendChild(sectionEl);
-          virtualRows.set(entry.group, { row, group: entry.group, official: generalOfficialBtn });
           groups.push({
             group: entry.group,
             button: groupBtn,
             count,
             label: entry.label,
-            cells: [{ official: generalOfficialBtn, row, group: entry.group, key: `virtual:${entry.group}`, virtual: true }],
+            cells: vCells,
             virtual: true,
           });
           continue;
@@ -823,35 +905,66 @@
       const panel = layout && panelOf(layout);
       if (!nav) return;
       const sugOpen = Boolean(panel?.classList?.contains('rokbot-sug-page-open'));
+      const aboutOpen = Boolean(panel?.classList?.contains('rokbot-about-page-open'));
       const activeOfficial = navItems(nav).find(el => !el.closest('.rokbot-settings-nav-host') && isActive(el)) || null;
       const entry = activeOfficial ? rows.get(activeOfficial) : null;
 
       // Determine the active functional group (respecting virtual section filter when on the General tab).
       let activeGroup = null;
-      if (sugOpen) activeGroup = 'input-suggestions';
-      else if (activeOfficial === generalOfficialBtn && activeVirtualGroup) activeGroup = activeVirtualGroup;
-      else if (entry) activeGroup = entry.group;
+      if (sugOpen) activeGroup = 'general';
+      else if (aboutOpen) activeGroup = 'about';
+      else if (activeOfficial === generalOfficialBtn && activeVirtualGroup) {
+        activeGroup = VIRTUAL_SECTION_MAP.get(activeVirtualGroup)?.group ?? activeVirtualGroup;
+      } else if (entry) {
+        activeGroup = entry.group;
+      }
 
       for (const group of groups) {
         setActive(group.button, Boolean(activeGroup) && group.group === activeGroup);
       }
       for (const cell of rows.values()) {
         const match = sugOpen
-          ? cell.group === 'input-suggestions'
-          : (cell.official === activeOfficial && !(cell.official === generalOfficialBtn && activeVirtualGroup && activeVirtualGroup !== 'general'));
+          ? cell.key === 'input-suggestions'
+          : aboutOpen
+            ? cell.key === 'about'
+            : (cell.official === activeOfficial && !(cell.official === generalOfficialBtn && activeVirtualGroup && activeVirtualGroup !== 'general'));
         setActive(cell.row, match);
       }
-      for (const [vGroup, vCell] of virtualRows.entries()) {
-        const match = !sugOpen && activeOfficial === generalOfficialBtn && activeVirtualGroup === vGroup;
+      for (const [vSection, vCell] of virtualRows.entries()) {
+        const match = !sugOpen && !aboutOpen && activeOfficial === generalOfficialBtn && activeVirtualGroup === vSection;
         setActive(vCell.row, match);
       }
     }
 
+    function showSection(sectionId) {
+      if (!sectionId) return false;
+      if (virtualRows.has(sectionId)) {
+        activateVirtualGroup(sectionId);
+        return true;
+      }
+      for (const cell of rows.values()) {
+        if (cell.key === sectionId || (sectionId === 'usage' && /^usage|^plan|^billing/.test(cell.key))) {
+          activateOfficial(cell.official, cell.group);
+          return true;
+        }
+      }
+      return false;
+    }
+
     function showGroup(group) {
+      if (virtualRows.has(group)) {
+        activateVirtualGroup(group);
+        return;
+      }
+      if (group === 'input-suggestions') {
+        void showSection('input-suggestions');
+        return;
+      }
       const entry = groups.find(item => item.group === group);
       if (!entry) return;
       if (entry.virtual) {
-        activateVirtualGroup(group);
+        const firstSection = entry.cells[0]?.section || group;
+        activateVirtualGroup(firstSection);
         return;
       }
       const first = entry.cells[0]?.official;
@@ -861,12 +974,59 @@
     function showAll() {
       const layout = layoutOf();
       if (!layout) return;
+      const panel = panelOf(layout);
       activeVirtualGroup = null;
-      clearSectionFilter(panelOf(layout));
+      clearSectionFilter(panel);
+      syncHeaderTitle(panel);
       syncActive();
       status = { view: 'all', group: null, hidden: false };
       report();
     }
+
+    function dispatchTargetFollowUp(target) {
+      if (!win || !target) return;
+      if (target.section === 'model' && target.agentId) {
+        win.__rokbotPendingModelTarget = { agentId: target.agentId, agentName: target.agentName || '' };
+        try {
+          const ev = typeof win.CustomEvent === 'function'
+            ? new win.CustomEvent('rokbot-local:model-focus-request', { detail: win.__rokbotPendingModelTarget })
+            : new Event('rokbot-local:model-focus-request');
+          win.dispatchEvent?.(ev);
+        } catch {}
+      } else if (target.section === 'usage' && (target.agentId || target.range)) {
+        win.__rokbotPendingUsageFilter = {
+          ...(target.agentId ? { agentId: target.agentId } : {}),
+          ...(target.range ? { range: target.range } : {}),
+        };
+        try {
+          const ev = typeof win.CustomEvent === 'function'
+            ? new win.CustomEvent('rokbot-local:usage-filter-request', { detail: win.__rokbotPendingUsageFilter })
+            : new Event('rokbot-local:usage-filter-request');
+          win.dispatchEvent?.(ev);
+        } catch {}
+      }
+    }
+
+    function applyPendingTarget() {
+      const target = win?.__rokbotPendingSettingsTarget;
+      if (!target || !layoutOf()) return;
+      const section = target.section || target.group;
+      if (!section) {
+        win.__rokbotPendingSettingsTarget = null;
+        return;
+      }
+      const hasVirtual = virtualRows.has(section);
+      const hasOfficial = [...rows.values()].some(c => c.key === section || (section === 'usage' && /^usage|^plan|^billing/.test(c.key)));
+      if (!hasVirtual && !hasOfficial && !groups.some(g => g.group === section)) return;
+      win.__rokbotPendingSettingsTarget = null;
+      if (!showSection(section)) showGroup(section);
+      dispatchTargetFollowUp(target);
+    }
+
+    const onOpenSettingsTarget = () => {
+      if (layoutOf()) sync();
+    };
+    win?.addEventListener?.('rokbot-local:open-settings-target', onOpenSettingsTarget);
 
     function sync() {
       if (destroyed) return;
@@ -875,7 +1035,7 @@
         const was = status.view;
         status = { view: 'closed', group: null, hidden: false };
         activeVirtualGroup = null;
-        detectedVirtualGroups = new Set();
+        detectedVirtualSections = new Set();
         generalOfficialBtn = null;
         for (const official of rows.keys()) {
           official.hidden = false;
@@ -905,10 +1065,10 @@
 
       generalOfficialBtn = items.find(item => item.key === 'general')?.el || null;
 
-      // Discover virtual sub-groups inside the General pane (e.g. 通知, 模型与用量, 数据与迁移).
+      // Discover virtual sub-sections inside the General pane (e.g. 通知, 模型配置, 模型用量, 数据与迁移).
       scanVirtualGroups(panel, items.map(item => item.key));
 
-      const signature = items.map(item => item.key).join('|') + '::' + [...detectedVirtualGroups].sort().join(',');
+      const signature = items.map(item => item.key).join('|') + '::' + [...detectedVirtualSections].sort().join(',');
       if (renderedEls.length !== items.length
         || renderedEls.some((el, idx) => el !== items[idx].el)
         || nav.dataset.rokbotSettingsSignature !== signature) {
@@ -923,21 +1083,24 @@
         }
       }
 
-      // If we just opened on a consolidated General pane with virtual groups, default filter to 'general'.
+      // If we just opened on a consolidated General pane with virtual sections, default filter to 'general'.
       if (status.view === 'closed') {
-        if (detectedVirtualGroups.size > 0 && generalOfficialBtn && isActive(generalOfficialBtn)) {
+        if (detectedVirtualSections.size > 0 && generalOfficialBtn && isActive(generalOfficialBtn)) {
           activeVirtualGroup = 'general';
         }
         status = { view: 'all', group: activeVirtualGroup, hidden: false };
       }
 
       applySectionFilter(panel);
+      syncHeaderTitle(panel);
       syncActive();
+      applyPendingTarget();
     }
 
     return {
       sync,
       showGroup,
+      showSection,
       showAll,
       setLocale(next) {
         if (typeof next !== 'string' || next === locale) return;
@@ -948,11 +1111,14 @@
             || group.button.querySelector?.('.rokbot-settings-nav-list__row-text');
           if (labelNode) labelNode.textContent = group.label;
           if (group.virtual) {
-            const vRow = virtualRows.get(group.group)?.row;
-            const vLabel = vRow?.querySelector?.('.rokbot-settings-nav-list__row-text');
-            if (vLabel) vLabel.textContent = group.label;
+            for (const cell of group.cells) {
+              const vLabel = cell.row?.querySelector?.('.rokbot-settings-nav-list__row-text');
+              if (vLabel) vLabel.textContent = virtualSectionLabel(cell.section) || group.label;
+            }
           }
         }
+        const panel = panelOf(layoutOf());
+        syncHeaderTitle(panel);
       },
       get hidden() { return false; },
       get view() { return status.view; },
@@ -962,14 +1128,24 @@
           group: group.group,
           label: group.label,
           virtual: Boolean(group.virtual),
-          rows: group.cells.map(cell => ({ key: cell.key, text: cell.virtual ? group.label : composedText(cell.official) })),
+          rows: group.cells.map(cell => ({
+            key: cell.key,
+            text: cell.virtual ? (virtualSectionLabel(cell.section) || group.label) : composedText(cell.official),
+          })),
         }));
       },
       destroy() {
         destroyed = true;
+        win?.removeEventListener?.('rokbot-local:open-settings-target', onOpenSettingsTarget);
         setRootGrouped(false);
         const layout = layoutOf();
-        clearSectionFilter(panelOf(layout));
+        const panel = panelOf(layout);
+        clearSectionFilter(panel);
+        const h2 = panelTitleEl(panel);
+        if (h2?.dataset && h2.dataset.rokbotOrigTitle !== undefined) {
+          h2.textContent = h2.dataset.rokbotOrigTitle;
+          delete h2.dataset.rokbotOrigTitle;
+        }
         const groupNav = layout && officialNavOf(layout);
         if (groupNav) {
           for (const el of navItems(groupNav)) {
@@ -988,7 +1164,7 @@
         renderedEls = [];
         virtualRows = new Map();
         groups = [];
-        detectedVirtualGroups = new Set();
+        detectedVirtualSections = new Set();
         activeVirtualGroup = null;
         status = { view: 'closed', group: null, hidden: false };
       },

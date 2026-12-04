@@ -1,26 +1,433 @@
-:root{color-scheme:light dark;font:14px -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei UI",sans-serif;background:#111;color:#f4f4f4}*{box-sizing:border-box}body{margin:0;overflow:hidden}.drag{height:34px;-webkit-app-region:drag}main{max-width:390px;margin:0 auto;padding:6px 0 20px}.icon{width:50px;height:50px;display:block;margin-bottom:12px}h1{font-size:24px;font-weight:600;letter-spacing:-.5px;margin:0 0 18px}label{display:block;margin:14px 0 6px;font-weight:500}input{width:100%;padding:12px 14px;border:1px solid #444;border-radius:9px;background:#1e1e1e;color:white;font:inherit;outline:none}input:focus{border-color:#aaa;box-shadow:0 0 0 2px #ffffff15}.actions{display:flex;justify-content:flex-end;gap:10px}button{border:0;border-radius:20px;padding:10px 25px;cursor:pointer;font:500 14px -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei UI",sans-serif;background:#eee;color:#111}button:disabled{opacity:.5;cursor:wait}#disconnect{background:#292929;color:#ccc}#status{min-height:22px;color:#f09b94;font-size:13px;margin:12px 0;line-height:1.5}
-
-.network-toggle{display:flex;align-items:center;justify-content:space-between}.network-toggle input{width:20px;height:20px;accent-color:currentColor}
-.auth-hint{margin:16px 0 0;font-size:12px;line-height:1.5;color:#9a9a9a}
-.link-toggle{margin:10px 0 0;padding:4px 0;border:0;background:transparent;color:#8ab4f8;font-size:13px;cursor:pointer;text-decoration:underline;text-underline-offset:2px}
-.link-toggle:disabled{opacity:.5;cursor:wait}
-.saved-accounts{margin-top:18px;padding-top:14px;border-top:1px solid #2b2b2b}
-.saved-accounts h2{font-size:12px;font-weight:600;opacity:.65;margin:0 0 8px}
-.saved-account-row{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 10px;border-radius:9px;background:#1b1b1b;margin-bottom:6px}
-.saved-account-meta{min-width:0;display:grid;gap:2px}
-.saved-account-meta strong{font-size:13px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.saved-account-meta span{font-size:11px;opacity:.6;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.saved-account-actions{display:flex;gap:6px;flex-shrink:0}
-.saved-account-actions button{padding:5px 10px;font-size:12px;border-radius:14px}
-
-@media (prefers-color-scheme:light){
-  :root{background:#fff;color:#111}
-  input{border-color:#d0d0d0;background:#f5f5f5;color:#111}
-  input:focus{border-color:#888;box-shadow:0 0 0 2px #00000012}
-  button{background:#111;color:#fff}
-  #disconnect{background:#ececec;color:#333}
-  #status{color:#c62828}
-  .auth-hint{color:#6a6a6a}
-  .link-toggle{color:#1a5fd0}
+:root {
+  color-scheme: light dark;
+  --bg: #111113;
+  --surface: #18191d;
+  --surface-hover: #212228;
+  --input-bg: #121316;
+  --input-border: rgba(255, 255, 255, 0.14);
+  --input-focus: rgba(255, 255, 255, 0.36);
+  --focus-ring: rgba(255, 255, 255, 0.1);
+  --card-border: rgba(255, 255, 255, 0.08);
+  --text: #f3f4f6;
+  --text-muted: #9ca3af;
+  --btn-bg: #f3f4f6;
+  --btn-text: #111113;
+  --btn-secondary-bg: #26272d;
+  --btn-secondary-text: #d1d5db;
+  --switch-track: rgba(255, 255, 255, 0.2);
+  --switch-active: #f3f4f6;
+  --switch-thumb: #111113;
+  --error-bg: rgba(239, 68, 68, 0.14);
+  --error-text: #fca5a5;
+  --info-bg: rgba(255, 255, 255, 0.06);
+  --info-text: #d1d5db;
+  --ok-bg: rgba(34, 197, 94, 0.14);
+  --ok-text: #86efac;
+  --accent-link: #d1d5db;
+  font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei UI", sans-serif;
+  background: var(--bg);
+  color: var(--text);
 }
 
+@media (prefers-color-scheme: light) {
+  :root {
+    --bg: #ffffff;
+    --surface: #f7f8fa;
+    --surface-hover: #eff1f5;
+    --input-bg: #ffffff;
+    --input-border: rgba(17, 24, 39, 0.14);
+    --input-focus: rgba(17, 24, 39, 0.42);
+    --focus-ring: rgba(17, 24, 39, 0.08);
+    --card-border: rgba(17, 24, 39, 0.08);
+    --text: #111827;
+    --text-muted: #6b7280;
+    --btn-bg: #111827;
+    --btn-text: #ffffff;
+    --btn-secondary-bg: #eceef2;
+    --btn-secondary-text: #374151;
+    --switch-track: rgba(17, 24, 39, 0.2);
+    --switch-active: #111827;
+    --switch-thumb: #ffffff;
+    --error-bg: rgba(220, 38, 38, 0.08);
+    --error-text: #b91c1c;
+    --info-bg: rgba(17, 24, 39, 0.05);
+    --info-text: #4b5563;
+    --ok-bg: rgba(22, 163, 74, 0.1);
+    --ok-text: #15803d;
+    --accent-link: #4b5563;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html, body {
+  height: 100%;
+  margin: 0;
+  overflow: hidden;
+  background: var(--bg);
+  color: var(--text);
+}
+
+body {
+  display: flex;
+  flex-direction: column;
+}
+
+.drag {
+  flex: 0 0 42px;
+  height: 42px;
+  -webkit-app-region: drag;
+}
+
+main.scroll-area {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--input-border) transparent;
+}
+
+main.scroll-area::-webkit-scrollbar {
+  width: 6px;
+}
+
+main.scroll-area::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+main.scroll-area::-webkit-scrollbar-thumb {
+  background: var(--input-border);
+  border-radius: 999px;
+}
+
+.connect-shell {
+  width: 100%;
+  max-width: 416px;
+  margin: 0 auto;
+  padding: 2px 24px 28px;
+  display: grid;
+  gap: 16px;
+}
+
+.connect-hero {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.icon {
+  width: 46px;
+  height: 46px;
+  border-radius: 12px;
+  flex-shrink: 0;
+  display: block;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.08);
+}
+
+.hero-copy {
+  min-width: 0;
+  display: grid;
+  gap: 3px;
+}
+
+h1 {
+  font-size: 20px;
+  font-weight: 650;
+  letter-spacing: -0.4px;
+  line-height: 1.25;
+  margin: 0;
+}
+
+.auth-hint {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-muted);
+}
+
+form#form {
+  display: grid;
+  gap: 12px;
+}
+
+.connect-card {
+  padding: 14px;
+  border-radius: 14px;
+  background: var(--surface);
+  border: 1px solid var(--card-border);
+  display: grid;
+  gap: 12px;
+}
+
+.field {
+  display: grid;
+  gap: 6px;
+}
+
+#password-group, #key-group {
+  display: grid;
+  gap: 12px;
+}
+
+#password-group[hidden], #key-group[hidden] {
+  display: none;
+}
+
+label {
+  display: block;
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 550;
+  color: var(--text);
+}
+
+input {
+  width: 100%;
+  padding: 9px 12px;
+  min-height: 38px;
+  border: 1px solid var(--input-border);
+  border-radius: 9px;
+  background: var(--input-bg);
+  color: var(--text);
+  font: inherit;
+  font-size: 13.5px;
+  outline: none;
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+
+input:focus {
+  border-color: var(--input-focus);
+  box-shadow: 0 0 0 3px var(--focus-ring);
+}
+
+#key {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  letter-spacing: 2px;
+  text-transform: uppercase;
+}
+
+.network-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-top: 2px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.network-toggle input[type="checkbox"] {
+  appearance: none;
+  -webkit-appearance: none;
+  position: relative;
+  width: 38px;
+  height: 22px;
+  min-height: 22px;
+  padding: 0;
+  margin: 0;
+  flex-shrink: 0;
+  border: 0;
+  border-radius: 999px;
+  background: var(--switch-track);
+  cursor: pointer;
+  transition: background 0.18s;
+}
+
+.network-toggle input[type="checkbox"]::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--switch-thumb);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
+  transition: transform 0.18s;
+}
+
+.network-toggle input[type="checkbox"]:checked {
+  background: var(--switch-active);
+}
+
+.network-toggle input[type="checkbox"]:checked::after {
+  transform: translateX(16px);
+}
+
+.network-toggle input[type="checkbox"]:focus-visible {
+  box-shadow: 0 0 0 3px var(--focus-ring);
+}
+
+#status {
+  margin: 0;
+  padding: 9px 12px;
+  border-radius: 10px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  background: var(--error-bg);
+  color: var(--error-text);
+  overflow-wrap: anywhere;
+}
+
+#status:empty {
+  display: none;
+}
+
+#status[data-tone="info"] {
+  background: var(--info-bg);
+  color: var(--info-text);
+}
+
+#status[data-tone="ok"] {
+  background: var(--ok-bg);
+  color: var(--ok-text);
+}
+
+.actions-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-top: 2px;
+}
+
+.actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-left: auto;
+}
+
+button {
+  border: 0;
+  border-radius: 999px;
+  padding: 9px 20px;
+  min-height: 36px;
+  cursor: pointer;
+  font: 550 13.5px/1.2 -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei UI", sans-serif;
+  background: var(--btn-bg);
+  color: var(--btn-text);
+  transition: opacity 0.15s, background 0.15s, transform 0.1s;
+}
+
+button:hover:not(:disabled) {
+  opacity: 0.9;
+}
+
+button:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+button:disabled {
+  opacity: 0.45;
+  cursor: wait;
+}
+
+#disconnect {
+  background: var(--btn-secondary-bg);
+  color: var(--btn-secondary-text);
+}
+
+.link-toggle {
+  padding: 6px 10px;
+  min-height: 32px;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--accent-link);
+  font-size: 12.5px;
+  font-weight: 500;
+  text-decoration: none;
+}
+
+.link-toggle:hover:not(:disabled) {
+  background: var(--surface);
+  color: var(--text);
+  opacity: 1;
+}
+
+.link-toggle:disabled {
+  opacity: 0.45;
+  cursor: wait;
+}
+
+.saved-accounts {
+  margin-top: 2px;
+  padding-top: 14px;
+  border-top: 1px solid var(--card-border);
+  display: grid;
+  gap: 8px;
+}
+
+.saved-accounts[hidden] {
+  display: none;
+}
+
+.saved-accounts h2 {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+  margin: 0;
+}
+
+#saved-accounts-list {
+  display: grid;
+  gap: 6px;
+}
+
+.saved-account-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--surface);
+  border: 1px solid var(--card-border);
+}
+
+.saved-account-meta {
+  min-width: 0;
+  display: grid;
+  gap: 2px;
+}
+
+.saved-account-meta strong {
+  font-size: 13px;
+  font-weight: 550;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.saved-account-meta span {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.saved-account-actions {
+  display: flex;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.saved-account-actions button {
+  padding: 5px 11px;
+  min-height: 28px;
+  font-size: 12px;
+  border-radius: 999px;
+}
+
+.saved-account-actions button:last-child {
+  background: var(--btn-secondary-bg);
+  color: var(--btn-secondary-text);
+}

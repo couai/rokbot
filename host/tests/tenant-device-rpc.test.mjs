@@ -32,7 +32,14 @@ const TINY_PNG = Buffer.from(
 test("device RPC policy reads the keys the core reads, not the ones that look like a Bot id", () => {
   assert.deepEqual(deviceRpcPolicy("getAgentTranscript"), { access: "agent", agentPaths: ["id"] });
   assert.equal(deviceRpcPolicy("setBoxSecrets").access, "admin");
-  for (const method of ["ensureForeverBox", "handBackForeverBox", "getForeverBoxStatus", "getBoxSecretsStatus"]) {
+  for (const method of ["ensureForeverBox", "handBackForeverBox", "getForeverBoxStatus"]) {
+    assert.deepEqual(
+      deviceRpcPolicy(method),
+      { access: "agent", agentPaths: ["id", "agentId"] },
+      `${method} must be agent-scoped`,
+    );
+  }
+  for (const method of ["getBoxSecretsStatus", "updateForeverBox"]) {
     assert.equal(deviceRpcPolicy(method).access, "admin", `${method} must be admin-only`);
   }
   assert.equal(deviceRpcPolicy("deliverAgentMessage").access, "host-only");
@@ -312,16 +319,29 @@ test("a member's device cannot reach another user's Bot through /api, /avatars o
   await refused("syncUserSecrets", bobToken, { secrets: {} }, 403);
   await refused("deliverAgentMessage", adminToken, { messageId: "m", from: "x", toAgentId: AGENT_B, text: "t" }, 404);
 
-  // Host-level configuration, shared ForeverBox controls, and secrets.
+  // Host-level configuration, ForeverBox update controls, and secrets.
   for (const method of [
     "setBoxSecrets", "getBoxSecretsStatus", "revealBoxCardSecrets", "carryBoxSecretsToBot",
-    "ensureForeverBox", "handBackForeverBox", "getForeverBoxStatus",
+    "updateForeverBox",
     "updateHostNow", "publishBotTemplate", "completeMcpOAuth", "setHostSettings",
   ]) {
     await refused(method, bobToken, {}, 403);
   }
+  // ForeverBox status/ensure/handBack are agent-scoped (members can access their own Bots, 404 on others, 403 when disabled).
+  for (const method of ["ensureForeverBox", "handBackForeverBox", "getForeverBoxStatus"]) {
+    assert.equal((await call(method, bobToken, { id: AGENT_B })).status, 200, `member must be able to call ${method} for own Bot`);
+    assert.equal((await call(method, bobToken, { agentId: AGENT_B })).status, 200, `member must be able to call ${method} with agentId for own Bot`);
+    await refused(method, bobToken, { id: AGENT_A }, 404);
+    await refused(method, bobToken, { id: AGENT_A, agentId: AGENT_B }, 404);
+    assert.equal((await call(method, adminToken, {})).status, 200, `admin must be able to call ${method}`);
+  }
+  await server.tenants.setPolicyForUser(bobUser.id, { permissions: { virtualComputer: false } });
+  for (const method of ["ensureForeverBox", "handBackForeverBox", "getForeverBoxStatus"]) {
+    await refused(method, bobToken, { id: AGENT_B }, 403);
+  }
+  await server.tenants.setPolicyForUser(bobUser.id, { permissions: { virtualComputer: true } });
   assert.equal((await call("revealBoxCardSecrets", adminToken, { names: [] })).status, 200);
-  for (const method of ["ensureForeverBox", "handBackForeverBox", "getForeverBoxStatus", "getBoxSecretsStatus"]) {
+  for (const method of ["getBoxSecretsStatus", "updateForeverBox"]) {
     assert.equal((await call(method, adminToken, {})).status, 200, `admin must be able to call ${method}`);
   }
 

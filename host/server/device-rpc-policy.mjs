@@ -116,6 +116,9 @@ const AGENT_METHODS = {
   readAttachmentText: ["agentId"],
   readAttachmentChunk: ["agentId"],
   refreshMcp: ["completion.requestingAgentId"],
+  getForeverBoxStatus: ["id", "agentId"],
+  ensureForeverBox: ["id", "agentId"],
+  handBackForeverBox: ["id", "agentId"],
 };
 
 // Name no Bot. The ones whose reply lists Bots of every user (listAgents, listAllAutomations,
@@ -166,9 +169,6 @@ const ADMIN_METHODS = {
   carryBoxSecretsToBot: [],
   revealBoxCardSecrets: [],
   completeMcpOAuth: [],
-  getForeverBoxStatus: [],
-  ensureForeverBox: [],
-  handBackForeverBox: [],
   updateForeverBox: [],
   updateHostNow: [],
 };

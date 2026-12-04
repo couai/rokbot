@@ -51,9 +51,9 @@
       "source": "dist/renderer/assets/chunk-general-pane-BYlQ0xzS.js",
       "newFile": false,
       "recipe": "005.gbp.gz",
-      "sha256": "5630aabe2ff50541a8dadf3da165c65de7730a9e6fc5892685ccd34d9c0eb539",
-      "targetBytes": 247007,
-      "addedBytes": 114381
+      "sha256": "7fca2373ceeb17e2cef7cb6e4f8c4a7c159d78c631f93ac8f05f8bfec7ddbcc6",
+      "targetBytes": 273883,
+      "addedBytes": 141257
     },
     {
       "path": "dist/renderer/assets/chunk-marketplace-browse-model-C2vE2WYs.js",
@@ -132,9 +132,9 @@
       "source": "dist/renderer/assets/index.eager-app-BrdVnhlw.js",
       "newFile": false,
       "recipe": "014.gbp.gz",
-      "sha256": "1de1ec6c2fbeed5595a7016df618af31557d43cb4db41426584e1a80f80ad8d3",
-      "targetBytes": 5917216,
-      "addedBytes": 174767
+      "sha256": "80b33b2c0dac4c675f7bfb5fa9f82f9830d98c6d809d2f0d8003e7c06f934971",
+      "targetBytes": 5917220,
+      "addedBytes": 174771
     },
     {
       "path": "dist/renderer/assets/index.eager-common-rGW_2t4Y.js",
@@ -159,9 +159,9 @@
       "source": null,
       "newFile": true,
       "recipe": "017.gbp.gz",
-      "sha256": "2070eeb1b62a67b0e8f69fb2677d5fb5245e94917fd93803560c220b4eeb1bd4",
-      "targetBytes": 104429,
-      "addedBytes": 104429
+      "sha256": "7057219ac54cb28577fbe49b5f19f8828743c134a1c04e38466764eae722588e",
+      "targetBytes": 113173,
+      "addedBytes": 113173
     },
     {
       "path": "dist/renderer/assets/rok-usage-format.js",

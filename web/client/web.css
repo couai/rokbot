@@ -9,7 +9,10 @@ html.rokbot-web body {
 }
 html.rokbot-web body {
   position: fixed;
-  inset: 0;
+  top: var(--rokbot-viewport-offset-top, 0px);
+  left: 0;
+  right: 0;
+  bottom: auto;
   height: var(--rokbot-viewport-height, 100%);
 }
 @supports (height: 100dvh) {

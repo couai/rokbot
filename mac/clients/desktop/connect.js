@@ -81,20 +81,27 @@ const tidyKey = () => { key.value = normalizePairingCode(key.value); updateRetry
 key.addEventListener('input', event => { if (!event.isComposing) tidyKey(); });
 key.addEventListener('compositionend', tidyKey);
 disconnect.textContent = text('退出连接', 'Disconnect');
+const setStatus = (message, tone = 'error') => {
+  status.textContent = message;
+  if (typeof status.setAttribute === 'function') {
+    if (message) status.setAttribute('data-tone', tone);
+    else status.removeAttribute?.('data-tone');
+  }
+};
 window.connection.status().then(result => {
   saved = result.paired && !result.connected ? result : null;
   server.value = result.publicServer || result.server || '';
   tailcat.checked = result.preferTailcat !== undefined ? result.preferTailcat === true : (result.paired ? result.tailcat === true : true);
   tailcat.onchange();
   disconnect.hidden = !result.paired;
-  if (result.error) status.textContent = result.error;
+  if (result.error) setStatus(result.error, 'error');
   if (result.connected) connect.textContent = text('重新配对', 'Pair again');
-}).catch(error => { status.textContent = error.message; });
+}).catch(error => { setStatus(error.message, 'error'); });
 document.querySelector('#form').addEventListener('submit', async event => {
   event.preventDefault();
   if (connect.disabled) return;
   connect.disabled = true; disconnect.disabled = true; if (toggleCode) toggleCode.disabled = true;
-  status.textContent = text('正在连接…', 'Connecting…'); status.style.color = '#aaa';
+  setStatus(text('正在连接…', 'Connecting…'), 'info');
   try {
     const trimmedUsername = username.value.trim();
     const isPasswordRetry = authMode === 'password' && canRetry() && !password.value && !trimmedUsername;
@@ -102,8 +109,8 @@ document.querySelector('#form').addEventListener('submit', async event => {
       ? await window.connection.pair(server.value, password.value, tailcat.checked, isPasswordRetry, 'password', trimmedUsername)
       : await window.connection.pair(server.value, key.value, tailcat.checked, canRetry() && !key.value, 'code');
     if (!result.ok) throw new Error(result.error || text('连接失败，请检查地址和凭证后重试。', 'Could not connect. Check the address and credentials, then try again.'));
-    key.value = ''; password.value = ''; status.textContent = text('已连接', 'Connected');
-  } catch (error) { status.textContent = error?.message || text('连接失败，请重试。', 'Could not connect. Try again.'); status.style.color = '#f09b94'; }
+    key.value = ''; password.value = ''; setStatus(text('已连接', 'Connected'), 'ok');
+  } catch (error) { setStatus(error?.message || text('连接失败，请重试。', 'Could not connect. Try again.'), 'error'); }
   finally { connect.disabled = false; disconnect.disabled = false; if (toggleCode) toggleCode.disabled = false; }
 });
 disconnect.addEventListener('click', async () => {
@@ -111,8 +118,8 @@ disconnect.addEventListener('click', async () => {
   connect.disabled = true; disconnect.disabled = true; if (toggleCode) toggleCode.disabled = true;
   try {
     await window.connection.disconnect(); key.value = ''; username.value = ''; password.value = ''; disconnect.hidden = true; saved = null; updateRetry();
-    connect.textContent = text('连接', 'Connect'); status.textContent = text('已断开', 'Disconnected');
-  } catch (error) { status.textContent = error?.message || text('连接失败，请重试。', 'Could not connect. Try again.'); status.style.color = '#f09b94'; }
+    connect.textContent = text('连接', 'Connect'); setStatus(text('已断开', 'Disconnected'), 'info');
+  } catch (error) { setStatus(error?.message || text('连接失败，请重试。', 'Could not connect. Try again.'), 'error'); }
   finally { connect.disabled = false; disconnect.disabled = false; if (toggleCode) toggleCode.disabled = false; }
 });
 
@@ -146,10 +153,10 @@ async function loadSavedAccounts() {
       switchBtn.textContent = text('切换', 'Switch');
       switchBtn.disabled = acc.active;
       switchBtn.onclick = async () => {
-        status.textContent = text('正在切换账号…', 'Switching account…'); status.style.color = '#aaa';
+        setStatus(text('正在切换账号…', 'Switching account…'), 'info');
         const switched = await window.connection.switchAccount(acc.id);
-        if (!switched?.ok) { status.textContent = switched?.error || text('切换失败', 'Switch failed'); status.style.color = '#f09b94'; }
-        else { status.textContent = text('已切换', 'Switched'); void loadSavedAccounts(); }
+        if (!switched?.ok) { setStatus(switched?.error || text('切换失败', 'Switch failed'), 'error'); }
+        else { setStatus(text('已切换', 'Switched'), 'ok'); void loadSavedAccounts(); }
       };
       const removeBtn = document.createElement('button');
       removeBtn.type = 'button';

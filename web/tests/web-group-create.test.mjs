@@ -54,3 +54,41 @@ test('group-create.cjs exposes globalThis.RokBotGroupCreate in a browser script 
   assert.equal(sandbox.RokBotGroupCreate.autoGroupName([{ name: 'A' }, { name: 'B' }, { name: 'C' }], true), 'A、B和C');
   assert.equal(sandbox.RokBotGroupCreate.autoGroupName([{ name: 'A' }, { name: 'B' }, { name: 'C' }], false), 'A, B, and C');
 });
+
+test('createGroupBody supports optional description and keeps empty string by default', async () => {
+  const src = await readFile(path.join(REPO, 'mac/clients/desktop/group-create.cjs'), 'utf8');
+  const sandbox = {};
+  sandbox.globalThis = sandbox;
+  sandbox.window = sandbox;
+  vm.runInNewContext(src, sandbox);
+
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(sandbox.RokBotGroupCreate.createGroupBody('  Product Squad  ', ['a', 'b', 'a']))),
+    { name: 'Product Squad', description: '', memberAgentIds: ['a', 'b'] },
+  );
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(sandbox.RokBotGroupCreate.createGroupBody('  Product Squad  ', ['a', 'b'], '  Sync reviews and release plan.  '))),
+    { name: 'Product Squad', description: 'Sync reviews and release plan.', memberAgentIds: ['a', 'b'] },
+  );
+});
+
+test('group-create.cjs includes mobile full-screen InsetGroup styles, description field, shaped avatars, and zero legacy brand or emoji', async () => {
+  const src = await readFile(path.join(REPO, 'mac/clients/desktop/group-create.cjs'), 'utf8');
+  const forbiddenBrand = new RegExp(['g', 'rok'].join(''), 'i');
+  const emojiRe = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\uFE0F]/u;
+  assert.doesNotMatch(src, forbiddenBrand);
+  assert.doesNotMatch(src, emojiRe);
+
+  for (const needle of [
+    'html.rokbot-phone .rokbot-group-create__dialog',
+    '@media (max-width: 599px)',
+    'rokbot-group-create__back',
+    'rokbot-group-create__refresh',
+    'rokbot-group-create__info-card',
+    'rokbot-group-create__field--desc',
+    'rokbot-group-create__avatar-shape',
+    'rokbot-group-create-desc',
+  ]) {
+    assert.ok(src.includes(needle), `group-create.cjs includes ${needle}`);
+  }
+});

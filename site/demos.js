@@ -1742,9 +1742,249 @@
     renderFrame(motionOK() ? 'phone' : 'web', false);
   }
 
+  function initWhatsNewDemos() {
+    var cycleTimers = [];
+    function autoCycle(root, items, applyFn, delayMs) {
+      if (!root || !items || items.length < 2) return;
+      var stopped = false;
+      var hovered = false;
+      var visible = false;
+      var idx = 0;
+      var timer = null;
+
+      function stopForever() {
+        stopped = true;
+        if (timer) { clearInterval(timer); timer = null; }
+      }
+      function tick() {
+        if (stopped || hovered || !visible || document.hidden || !motionOK()) return;
+        idx = (idx + 1) % items.length;
+        applyFn(items[idx], false);
+      }
+      function start() {
+        if (stopped || timer || !motionOK()) return;
+        timer = setInterval(tick, delayMs || 3400);
+      }
+      root.addEventListener('pointerdown', function () { stopForever(); }, true);
+      root.addEventListener('keydown', function (e) {
+        if (e.key === 'Enter' || e.key === ' ') stopForever();
+      }, true);
+      root.addEventListener('pointerenter', function (e) {
+        if (e.pointerType === 'mouse') hovered = true;
+      });
+      root.addEventListener('pointerleave', function () { hovered = false; });
+
+      if ('IntersectionObserver' in window) {
+        new IntersectionObserver(function (entries) {
+          visible = entries[0].isIntersecting;
+          if (visible && !stopped && motionOK()) start();
+          else if (!visible && timer) { clearInterval(timer); timer = null; }
+        }, { threshold: 0.15 }).observe(root);
+      } else {
+        visible = true;
+        start();
+      }
+      document.addEventListener('visibilitychange', function () {
+        if (document.hidden && timer) { clearInterval(timer); timer = null; }
+        else if (!document.hidden && visible && !stopped && motionOK()) start();
+      });
+      cycleTimers.push(stopForever);
+    }
+
+    // 1. 12-03 A: Admin 5-group nav
+    var navDemo = $('#wnNavDemo');
+    if (navDemo) {
+      var navBtns = $$('[data-wn-nav]', navDemo);
+      var navPanes = $$('[data-wn-nav-pane]', navDemo);
+      var setNav = function (id) {
+        navBtns.forEach(function (b) {
+          var on = b.dataset.wnNav === id;
+          b.classList.toggle('is-active', on);
+          b.setAttribute('aria-selected', on ? 'true' : 'false');
+        });
+        navPanes.forEach(function (p) {
+          p.classList.toggle('is-active', p.dataset.wnNavPane === id);
+        });
+      };
+      navBtns.forEach(function (b) {
+        b.addEventListener('click', function () { setNav(b.dataset.wnNav); });
+      });
+      autoCycle(navDemo, navBtns.map(function (b) { return b.dataset.wnNav; }), setNav, 3200);
+    }
+
+    // 2. 12-03 B: Multi-Box routing
+    var boxDemo = $('#wnBoxDemo');
+    if (boxDemo) {
+      var boxBtns = $$('[data-wn-box]', boxDemo);
+      var boxPanes = $$('[data-wn-box-pane]', boxDemo);
+      var boxTarget = $('[data-wn-box-target]', boxDemo);
+      var TARGET_NAMES = {
+        local: 'local-box',
+        instabox: 'instabox-cloud',
+        none: 'host-local',
+        offline: '503 unavailable'
+      };
+      var setBox = function (id) {
+        boxBtns.forEach(function (b) {
+          var on = b.dataset.wnBox === id;
+          b.classList.toggle('is-active', on);
+          b.setAttribute('aria-pressed', on ? 'true' : 'false');
+        });
+        boxPanes.forEach(function (p) {
+          p.classList.toggle('is-active', p.dataset.wnBoxPane === id);
+        });
+        if (boxTarget) boxTarget.textContent = TARGET_NAMES[id] || id;
+        boxDemo.classList.toggle('is-err', id === 'offline' || id === 'none');
+      };
+      boxBtns.forEach(function (b) {
+        b.addEventListener('click', function () { setBox(b.dataset.wnBox); });
+      });
+      autoCycle(boxDemo, ['local', 'instabox', 'none', 'offline'], setBox, 3000);
+    }
+
+    // 3. 12-03 C: Image & context prefix reuse
+    var ctxDemo = $('#wnCtxDemo');
+    if (ctxDemo) {
+      var ctxBtns = $$('[data-wn-ctx]', ctxDemo);
+      var ctxPanes = $$('[data-wn-ctx-pane]', ctxDemo);
+      var setCtx = function (id) {
+        ctxBtns.forEach(function (b) {
+          var on = b.dataset.wnCtx === id;
+          b.classList.toggle('is-active', on);
+          b.setAttribute('aria-pressed', on ? 'true' : 'false');
+        });
+        ctxPanes.forEach(function (p) {
+          var on = p.dataset.wnCtxPane === id;
+          p.classList.toggle('is-active', on);
+          if (p.hasAttribute('data-active')) p.setAttribute('data-active', on ? 'true' : 'false');
+        });
+        ctxDemo.classList.toggle('is-raw', id === 'raw');
+      };
+      ctxBtns.forEach(function (b) {
+        b.addEventListener('click', function () { setCtx(b.dataset.wnCtx); });
+      });
+      autoCycle(ctxDemo, ['opt', 'raw'], setCtx, 3600);
+    }
+
+    // 4. 12-03 D: Container hint disclosure
+    var hintDemo = $('#wnHintDemo');
+    if (hintDemo) {
+      var hintBtn = $('.wn-hint-toggle', hintDemo);
+      var hintBody = $('.wn-hint-body', hintDemo);
+      if (hintBtn && hintBody) {
+        hintBtn.addEventListener('click', function () {
+          var next = hintBtn.getAttribute('aria-expanded') !== 'true';
+          hintBtn.setAttribute('aria-expanded', next ? 'true' : 'false');
+          hintBody.hidden = !next;
+        });
+      }
+    }
+
+    // 5. 12-01 A: Auto-approve rule modes
+    var approveDemo = $('#wnApproveDemo');
+    if (approveDemo) {
+      var modeBtns = $$('[data-wn-mode]', approveDemo);
+      var modePanes = $$('[data-wn-mode-pane]', approveDemo);
+      var setMode = function (id) {
+        modeBtns.forEach(function (b) {
+          var on = b.dataset.wnMode === id;
+          b.classList.toggle('is-active', on);
+          b.setAttribute('aria-pressed', on ? 'true' : 'false');
+        });
+        modePanes.forEach(function (p) {
+          p.classList.toggle('is-active', p.dataset.wnModePane === id);
+        });
+      };
+      modeBtns.forEach(function (b) {
+        b.addEventListener('click', function () { setMode(b.dataset.wnMode); });
+      });
+      autoCycle(approveDemo, ['apply', 'log', 'off'], setMode, 3200);
+    }
+
+    // 6. 12-01 B: Image delivery pipeline
+    var imgDemo = $('#wnImgDemo');
+    if (imgDemo) {
+      var imgBtns = $$('[data-wn-img]', imgDemo);
+      var imgPanes = $$('[data-wn-img-pane]', imgDemo);
+      var stepAttach = $('[data-wn-img-attach]', imgDemo);
+      var stepChat = $('[data-wn-img-chat]', imgDemo);
+      var setImg = function (id) {
+        imgBtns.forEach(function (b) {
+          var on = b.dataset.wnImg === id;
+          b.classList.toggle('is-active', on);
+          b.setAttribute('aria-pressed', on ? 'true' : 'false');
+        });
+        imgPanes.forEach(function (p) {
+          p.classList.toggle('is-active', p.dataset.wnImgPane === id);
+        });
+        if (stepAttach) {
+          stepAttach.classList.toggle('is-ok', id === 'ok');
+          stepAttach.classList.toggle('is-err', id === 'err');
+        }
+        if (stepChat) {
+          stepChat.classList.toggle('is-ok', id === 'ok');
+        }
+      };
+      setImg('ok');
+      imgBtns.forEach(function (b) {
+        b.addEventListener('click', function () { setImg(b.dataset.wnImg); });
+      });
+      autoCycle(imgDemo, ['ok', 'err'], setImg, 3400);
+    }
+
+    // 7. 12-01 D: Usage fold pagination
+    var foldDemo = $('#wnFoldDemo');
+    if (foldDemo) {
+      var pageBtns = $$('[data-wn-page]', foldDemo);
+      var pagePanes = $$('[data-wn-page-pane]', foldDemo);
+      var foldPill = $('.wn-fold-pill', foldDemo);
+      var setPage = function (id, flash) {
+        pageBtns.forEach(function (b) {
+          var on = b.dataset.wnPage === id;
+          b.classList.toggle('is-active', on);
+          b.setAttribute('aria-pressed', on ? 'true' : 'false');
+        });
+        pagePanes.forEach(function (p) {
+          p.classList.toggle('is-active', p.dataset.wnPagePane === id);
+        });
+        if (flash && foldPill && motionOK()) {
+          foldPill.classList.remove('is-flash');
+          void foldPill.offsetWidth;
+          foldPill.classList.add('is-flash');
+        }
+      };
+      pageBtns.forEach(function (b) {
+        b.addEventListener('click', function () { setPage(b.dataset.wnPage, true); });
+      });
+      autoCycle(foldDemo, ['1', '2', '3'], function (id) { setPage(id, true); }, 3100);
+    }
+
+    // 8. 12-01 E: Diagnostics & redacted backup
+    var diagDemo = $('#wnDiagDemo');
+    if (diagDemo) {
+      var diagBtns = $$('[data-wn-diag]', diagDemo);
+      var diagPanes = $$('[data-wn-diag-pane]', diagDemo);
+      var setDiag = function (id) {
+        diagBtns.forEach(function (b) {
+          var on = b.dataset.wnDiag === id;
+          b.classList.toggle('is-active', on);
+          b.setAttribute('aria-pressed', on ? 'true' : 'false');
+        });
+        diagPanes.forEach(function (p) {
+          p.classList.toggle('is-active', p.dataset.wnDiagPane === id);
+        });
+      };
+      diagBtns.forEach(function (b) {
+        b.addEventListener('click', function () { setDiag(b.dataset.wnDiag); });
+      });
+      autoCycle(diagDemo, ['health', 'backup'], setDiag, 3500);
+    }
+  }
+
   measureWork('rokbot-motion-init', function () {
     initQuickstartMotion();
     initPlatformsMotion();
     initClientsRelayMotion();
+    initWhatsNewDemos();
   });
 })();

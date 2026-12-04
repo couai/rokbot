@@ -26,7 +26,7 @@ export function classifyTransportKind(error) {
   return 'network';
 }
 
-export function createGateway(config, onUnauthorized, onConnected, onStateChanged) {
+export function createGateway(config, onUnauthorized, onConnected, onStateChanged, onChannelEvent) {
   const lifetime = new AbortController();
   const streams = new Set();
   let state = 'connecting';
@@ -114,7 +114,10 @@ export function createGateway(config, onUnauthorized, onConnected, onStateChange
         subscribed = true;
         send({ kind: 'lifecycle', phase: 'ready', protocolVersion: COORDINATOR_VERSION });
         void subscribe(config, '/events', ({ data }) => {
-          if (data.channel) emit(data.channel, data.payload);
+          if (data.channel) {
+            emit(data.channel, data.payload);
+            try { onChannelEvent?.(data.channel, data.payload); } catch {}
+          }
         }, controller.signal, {
           onConnected: () => {
             streams.add(controller); updateState('online');

@@ -38,10 +38,12 @@ import { check, cookie, hash, secret } from './security.mjs';
 
 const gzip = promisify(gzipCallback);
 export const WEB_COOKIE = 'rokbot_web';
+export const WEB_ACCOUNTS_COOKIE = 'rokbot_web_accounts';
 export const BUNDLE_SCHEMA = 'rokbot-web-bundle/v1';
 export const MAX_BUNDLE_BYTES = 256 * 1024 * 1024;
 const MAX_FILES = 5000, MAX_FILE_BYTES = 64 * 1024 * 1024, MAX_TOTAL_BYTES = 512 * 1024 * 1024;
-const COOKIE_SECONDS = 400 * 24 * 60 * 60, TICKET_MS = 2 * 60_000, MAX_TICKETS = 32;
+const COOKIE_SECONDS = 400 * 24 * 60 * 60, TICKET_MS = 2 * 60_000, MAX_TICKETS = 32, MAX_WEB_ACCOUNTS = 8;
+const WEB_TOKEN_PATTERN = /^[A-Za-z0-9_-]{32,256}$/;
 // The files the web client cannot start without; the rest is whatever the interface contains.
 const REQUIRED = ['renderer/index.html', 'client/boot-data.js', 'client/compat.js', 'client/bridge.js', 'client/native.js',
   'client/web-shell.js', 'client/official-preload.js', 'client/vnc-bridge.js', 'client/vnc-preload.js', 'client/icon.png'];
@@ -335,13 +337,62 @@ export class WebClient {
 
   // ---- sign-in -------------------------------------------------------------------------------
 
-  sessionCookie(token, origin) {
-    return `${WEB_COOKIE}=${token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${token ? COOKIE_SECONDS : 0}${origin.startsWith('https:') ? '; Secure' : ''}`;
+  sessionCookie(token, origin = '') {
+    return `${WEB_COOKIE}=${token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${token ? COOKIE_SECONDS : 0}${String(origin).startsWith('https:') ? '; Secure' : ''}`;
+  }
+  /** Reads up to 8 valid web tokens from `rokbot_web_accounts` plus the active `rokbot_web` cookie. */
+  accountTokens(request) {
+    const tokens = [];
+    const seen = new Set();
+    const push = token => {
+      const trimmed = typeof token === 'string' ? token.trim() : '';
+      if (!trimmed || !WEB_TOKEN_PATTERN.test(trimmed) || seen.has(trimmed)) return;
+      seen.add(trimmed);
+      tokens.push(trimmed);
+    };
+    const raw = cookie(request, WEB_ACCOUNTS_COOKIE);
+    if (raw) {
+      let decoded = raw;
+      try { decoded = decodeURIComponent(raw); } catch {}
+      let parsed = null;
+      if (decoded.startsWith('[')) {
+        try { parsed = JSON.parse(decoded); } catch {}
+      }
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) push(item);
+      } else {
+        for (const item of decoded.split(/[,|\s]+/)) push(item);
+      }
+    }
+    push(cookie(request, WEB_COOKIE));
+    return tokens.slice(-MAX_WEB_ACCOUNTS);
+  }
+  accountsCookie(tokens, origin = '') {
+    const clean = [];
+    const seen = new Set();
+    for (const token of Array.isArray(tokens) ? tokens : []) {
+      const trimmed = typeof token === 'string' ? token.trim() : '';
+      if (!trimmed || !WEB_TOKEN_PATTERN.test(trimmed) || seen.has(trimmed)) continue;
+      seen.add(trimmed);
+      clean.push(trimmed);
+    }
+    const limited = clean.slice(-MAX_WEB_ACCOUNTS);
+    const value = limited.length ? encodeURIComponent(JSON.stringify(limited)) : '';
+    return `${WEB_ACCOUNTS_COOKIE}=${value}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${limited.length ? COOKIE_SECONDS : 0}${String(origin).startsWith('https:') ? '; Secure' : ''}`;
+  }
+  sessionCookies(activeToken, vaultTokens, origin = '') {
+    const active = typeof activeToken === 'string' && WEB_TOKEN_PATTERN.test(activeToken) ? activeToken : '';
+    const list = Array.isArray(vaultTokens) ? [...vaultTokens] : [];
+    if (active && !list.includes(active)) list.push(active);
+    return [
+      this.sessionCookie(active, origin),
+      this.accountsCookie(list, origin),
+    ];
   }
   /** The browser device signed in on this request, from its cookie; null when there is none. */
   browserDevice(request) {
     const token = cookie(request, WEB_COOKIE);
-    if (!this.available || !token || !/^[A-Za-z0-9_-]{32,256}$/.test(token)) return null;
+    if (!this.available || !token || !WEB_TOKEN_PATTERN.test(token)) return null;
     const device = this.auth.authenticate(token);
     return device?.platform === 'web' ? { device, token } : null;
   }

@@ -56,6 +56,8 @@ export async function loadExecutionNode(dataDir) {
 const DISPLAY_REFRESH_MS = 5_000;
 /** After a failed refresh, retry promptly: the session desktop appears a moment after the image's :1. */
 const DISPLAY_RETRY_MS = 15_000;
+// A box that has no desktop answer yet (its fork window still starting) is asked again this soon.
+const DISPLAY_PENDING_RETRY_MS = 3_000;
 export class ExecutionNode {
   constructor(dataDir, { network, boxViewerOrigin, builtinBox = false, tenantBoxes = null, instaboxFactory = null, hostDataDir = null, agentsRootDir = null } = {}) {
     this.dataDir = dataDir;
@@ -210,11 +212,19 @@ export class ExecutionNode {
         [BOX_PROVIDER_CODES.UNAUTHORIZED]: 401,
         [BOX_PROVIDER_CODES.MACHINE_NOT_FOUND]: 404,
         [BOX_PROVIDER_CODES.MACHINE_BUSY]: 409,
+        [BOX_PROVIDER_CODES.MACHINE_COOLDOWN]: 409,
         [BOX_PROVIDER_CODES.TIMEOUT]: 504,
         [BOX_PROVIDER_CODES.UNSUPPORTED]: 400,
       };
       const status = statusByCode[error?.code] ?? 502;
-      throw new HttpError(status, redact(error?.message ?? 'Instabox onboarding failed', [apiKey]));
+      const httpError = new HttpError(status, redact(error?.message ?? 'Instabox onboarding failed', [apiKey]));
+      if (error?.detail) {
+        httpError.detail = {
+          code: error.detail.code ?? null,
+          retryAfterSeconds: error.detail.retryAfterSeconds ?? null,
+        };
+      }
+      throw httpError;
     }
   }
   vnc(slot, path, { boxId = null, botId = null } = {}) {
@@ -280,6 +290,22 @@ export class ExecutionNode {
    * checks) is never reported as a session.
    */
   async viewerTarget(slot) {
+    const viewer = await this.viewerFor(slot);
+    if (!viewer) return null;
+    return this.settleMemory(slot, await viewer.resolve());
+  }
+  /**
+   * The viewer target for a socket that names a window in its vncUrl (`websockify?token=N`, issue #175).
+   * On a box whose shared websockify is asked directly, the window the ticket names is checked first:
+   * see DesktopDisplayResolver#targetForWindow. Every other deployment resolves as `viewerTarget` does.
+   */
+  async viewerTargetForWindow(slot, display) {
+    const viewer = await this.viewerFor(slot);
+    if (!viewer) return null;
+    return this.settleMemory(slot, await viewer.targetForWindow(display));
+  }
+  /** `viewerTarget`/`viewerTargetForWindow` without the ticket's window, for callers that have none. */
+  async viewerFor(slot) {
     const active = this.active();
     const builtin = active?.config?.enabled ? null : this.builtinViewerOrigin();
     if (!active?.config?.enabled && !builtin) return null;
@@ -296,17 +322,23 @@ export class ExecutionNode {
         probe: () => this.probeViewerSession(),
         // Only a built-in box has no Exec: it asks the shared websockify which token it accepts.
         discover: builtin ? origin => this.discoverBuiltinViewer(origin) : undefined,
+        // The same transport for the one window a ticket names (issue #175).
+        discoverToken: builtin ? token => this.probeBuiltinToken(origin.origin, token) : undefined,
         fetchImpl: fetch,
         ttlMs: DISPLAY_REFRESH_MS,
         retryAfterMs: DISPLAY_RETRY_MS,
+        noDisplayRetryAfterMs: DISPLAY_PENDING_RETRY_MS,
         lastSeen: (await this.readRememberedViewers())[slot] ?? null,
         log: line => console.warn(line),
       });
       this.viewers.set(slot, viewer);
     }
-    const resolved = await viewer.resolve();
+    return viewer;
+  }
+  /** Keep the display each slot resolved, so a restart asks for it first instead of rescanning. */
+  async settleMemory(slot, resolved) {
     const remembered = await this.readRememberedViewers();
-    const shown = resolved.state.source === 'session' || resolved.state.source === 'last-seen';
+    const shown = resolved.state.source === 'session' || resolved.state.source === 'ticket' || resolved.state.source === 'last-seen';
     if (shown && remembered[slot]?.display !== resolved.state.display) {
       // Only the display is remembered: on a box the port is always the shared noVNC's, never 6080 + N.
       await this.writeRememberedViewer({ ...remembered, [slot]: {
@@ -314,6 +346,18 @@ export class ExecutionNode {
       } }).catch(error => console.warn('[vnc] could not remember the session display:', error?.message ?? error));
     }
     return resolved;
+  }
+  /**
+   * One upgrade for a window token the box itself named in a vncUrl: 101 means the box answers it now.
+   * A box that has not written that token yet (its fork desktop starts after websockify) answers 404.
+   */
+  async probeBuiltinToken(origin, token) {
+    const { probeTokenUpgrade } = await import('../runtime/box-desktop-display.mjs');
+    const url = new URL(origin), protocol = url.protocol;
+    return probeTokenUpgrade({
+      host: url.hostname, port: Number(url.port || (protocol === 'https:' ? 443 : 80)),
+      token, timeoutMs: 2_500,
+    });
   }
   createViewer(options) { return new DesktopDisplayResolver(options); }
   /** What the last resolution for a slot concluded, without probing again (status pages). */

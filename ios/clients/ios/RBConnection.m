@@ -7,6 +7,7 @@
 #import "RBMigrate.h"
 #import "RBTheme.h"
 #import "RBUpdater.h"
+#import "RBAbout.h"
 #import "RBNetwork.h"
 #import "RBNetworkScanner.h"
 #import "RBHTTP.h"
@@ -560,6 +561,17 @@ BOOL RBShowRequiredPairing(void) {
     [updatesButton.heightAnchor constraintEqualToConstant:50].active = YES;
     [updatesButton addTarget:self action:@selector(openUpdater) forControlEvents:UIControlEventTouchUpInside];
     [stack addArrangedSubview:updatesButton];
+    UIButton *aboutButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    UIButtonConfiguration *aboutConfig = UIButtonConfiguration.tintedButtonConfiguration;
+    aboutConfig.title = RBL(@"关于与免责声明", @"About & Disclaimer");
+    aboutConfig.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
+    aboutConfig.baseForegroundColor = UIColor.labelColor;
+    aboutConfig.baseBackgroundColor = UIColor.secondarySystemGroupedBackgroundColor;
+    aboutButton.configuration = aboutConfig;
+    aboutButton.accessibilityIdentifier = @"rokbot.host.about";
+    [aboutButton.heightAnchor constraintEqualToConstant:50].active = YES;
+    [aboutButton addTarget:self action:@selector(openAbout) forControlEvents:UIControlEventTouchUpInside];
+    [stack addArrangedSubview:aboutButton];
     UIButton *edit = [UIButton buttonWithType:UIButtonTypeSystem];
     UIButtonConfiguration *editConfig = UIButtonConfiguration.tintedButtonConfiguration;
     editConfig.title = RBL(@"编辑连接", @"Edit connection"); editConfig.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
@@ -655,6 +667,7 @@ BOOL RBShowRequiredPairing(void) {
 }
 - (void)openAvatarStyle { RBShowAvatarStyleFrom(self); }
 - (void)openUpdater { RBShowUpdaterFrom(self); }
+- (void)openAbout { RBShowAboutFrom(self); }
 - (void)togglePairingCode {
   BOOL passwordMode = (self.authMode.selectedSegmentIndex == 0);
   self.authMode.selectedSegmentIndex = passwordMode ? 1 : 0;

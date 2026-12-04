@@ -374,10 +374,10 @@ test('settings groups keep pages outside the official list as links and never dr
   const items = [{ key: 'general', text: '常规' }, { key: 'label:输入建议', text: '输入建议' }];
   const groups = settingsNav.catalog(items, { label: 'zh-CN' });
   assert.deepEqual(groups, [
-    { group: 'input-suggestions', label: '输入建议', rows: ['label:输入建议'] },
-    { group: 'general', label: '通用与外观', rows: ['general'] },
+    { group: 'general', label: '通用与外观', rows: ['general', 'label:输入建议'] },
   ]);
-  assert.deepEqual(settingsNav.catalog(items, { label: 'en' })[0], { group: 'input-suggestions', label: 'Input suggestions', rows: ['label:输入建议'] });
+  assert.deepEqual(settingsNav.catalog(items, { label: 'en' })[0], { group: 'general', label: 'General & appearance', rows: ['general', 'label:输入建议'] });
+  assert.equal(settingsNav.groupOf('label:输入建议'), 'general');
   assert.equal(settingsNav.groupOf('label:mystery'), 'general');
   assert.equal(settingsNav.groupOf('label:检查更新'), 'about');
   assert.equal(settingsNav.groupOf('label:通知'), 'notifications');
@@ -432,7 +432,7 @@ test('installSettingsNav rebuilds the official nav into groups while keeping off
 
 test('installSettingsNav splits consolidated desktop General pane sections into functional groups without losing any section', () => {
   const doc = createDocument();
-  const { panel, rows } = officialSettings(doc, {
+  const { header, panel, rows } = officialSettings(doc, {
     items: [
       ['general', '常规'],
       ['input-suggestions', '输入建议'],
@@ -449,13 +449,27 @@ test('installSettingsNav splits consolidated desktop General pane sections into 
       { heading: '未知新设置' },
     ],
   });
+  const h2 = doc.createElement('h2');
+  h2.textContent = '通用';
+  header.appendChild(h2);
   const ui = settingsNav.installSettingsNav({ document: doc, locale: 'zh-CN' });
   ui.sync();
 
   assert.deepEqual(
     ui.groups.map(g => g.group),
-    ['input-suggestions', 'general', 'notifications', 'models', 'computer', 'data', 'about'],
+    ['general', 'notifications', 'models', 'computer', 'data', 'about'],
   );
+  const generalRowKeys = doc.querySelectorAll('[data-rokbot-settings-section="general"] [data-rokbot-settings-row]')
+    .map(el => el.getAttribute('data-rokbot-settings-row'));
+  assert.ok(generalRowKeys.includes('input-suggestions'), '输入建议 is inside general group');
+  const modelsRowKeys = doc.querySelectorAll('[data-rokbot-settings-section="models"] [data-rokbot-settings-row]')
+    .map(el => el.getAttribute('data-rokbot-settings-row'));
+  assert.deepEqual(modelsRowKeys, ['virtual:model', 'virtual:usage']);
+  const modelsGroup = ui.groups.find(g => g.group === 'models');
+  assert.deepEqual(modelsGroup.rows, [
+    { key: 'virtual:model', text: '模型配置' },
+    { key: 'virtual:usage', text: '模型用量' },
+  ]);
 
   const visibleHeadings = () => [...panel.querySelectorAll('.sand-settings-general > section')]
     .filter(sec => sec.getAttribute('data-rokbot-section-hidden') !== '1')
@@ -463,26 +477,38 @@ test('installSettingsNav splits consolidated desktop General pane sections into 
 
   // Initially on General: shows general/appearance/unknown sections (unknown is never dropped).
   assert.deepEqual(visibleHeadings(), ['账户', '外观', '未知新设置']);
+  assert.equal(h2.textContent, '通用');
 
-  // Switching to 通知 filters to notification section only.
+  // Switching to 通知 filters to notification section only and updates header title.
   ui.showGroup('notifications');
   assert.deepEqual(visibleHeadings(), ['通知']);
+  assert.equal(h2.textContent, '通知');
 
-  // Switching to 模型与用量 shows Model & Usage sections.
-  ui.showGroup('models');
-  assert.deepEqual(visibleHeadings(), ['模型配置', '用量']);
+  // Clicking 模型配置 vs 模型用量 isolates the respective section and updates header title.
+  const modelBtn = doc.querySelectorAll('.rokbot-settings-nav-list__row').find(r => r.getAttribute('data-rokbot-settings-row') === 'virtual:model');
+  modelBtn.click();
+  assert.deepEqual(visibleHeadings(), ['模型配置']);
+  assert.equal(h2.textContent, '模型配置');
 
-  // Switching to 数据与迁移 shows Migration section.
+  const usageBtn = doc.querySelectorAll('.rokbot-settings-nav-list__row').find(r => r.getAttribute('data-rokbot-settings-row') === 'virtual:usage');
+  usageBtn.click();
+  assert.deepEqual(visibleHeadings(), ['用量']);
+  assert.equal(h2.textContent, '模型用量');
+
+  // Switching to 数据与迁移 shows Migration section and updates header title.
   ui.showGroup('data');
   assert.deepEqual(visibleHeadings(), ['迁移']);
+  assert.equal(h2.textContent, '数据与迁移');
 
-  // Switching to 电脑 clicks the official Computer tab and clears section filtering.
+  // Switching to 电脑 clicks the official Computer tab, clears section filtering, and restores header title.
   ui.showGroup('computer');
   assert.equal(rows.get('computer').clicked, 1);
   assert.equal(panel.querySelectorAll('[data-rokbot-section-hidden="1"]').length, 0);
+  assert.equal(h2.textContent, '通用');
 
-  // Switching to 输入建议 clicks composer-assist's nav button.
-  ui.showGroup('input-suggestions');
+  // Switching to 输入建议 inside 通用与外观 clicks composer-assist's nav button.
+  const sugBtn = doc.querySelectorAll('.rokbot-settings-nav-list__row').find(r => r.getAttribute('data-rokbot-settings-row') === 'input-suggestions');
+  sugBtn.click();
   assert.equal(rows.get('input-suggestions').clicked, 1);
 
   ui.destroy();
@@ -565,12 +591,15 @@ test('Bot details fields come from the existing interfaces (model and usage summ
 test('Bot details page opens from the conversation header on a desktop and lists the Android Bot screen fields', async () => {
   const doc = createDocument();
   const raf = [];
+  const dispatchedTargets = [];
   const win = {
     document: doc,
     matchMedia: () => ({ matches: true }),
     requestAnimationFrame: fn => raf.push(fn),
+    CustomEvent: class { constructor(type, init = {}) { this.type = type; this.detail = init.detail; } },
     addEventListener() {},
     removeEventListener() {},
+    dispatchEvent(ev) { dispatchedTargets.push(ev); return true; },
     setTimeout,
     clearTimeout,
     console,
@@ -625,10 +654,12 @@ test('Bot details page opens from the conversation header on a desktop and lists
   doc.root.append(chat, sidebar, pane);
 
   const usageCalls = [];
+  const openSettingsCalls = [];
   const ui = botProfile.installBotProfile({
     document: doc,
     window: win,
     locale: 'zh-CN',
+    openSettings: () => openSettingsCalls.push(1),
     usage: async () => { usageCalls.push(1); return { ok: true, periods: [{ id: 'today', total: 4200, requests: 7 }] }; },
     modelConfig: async () => ({ ok: true, config: { profiles: [{ id: 'opus', name: 'Claude Opus' }], botRoutes: { 'bot-a': { profileId: 'opus', effort: 'medium' } } } }),
   });
@@ -672,6 +703,17 @@ test('Bot details page opens from the conversation header on a desktop and lists
   assert.equal(settingsRow.clicked, 1);
   assert.equal(root.hidden, true);
   assert.equal(doc.documentElement.classList.contains('rokbot-bot-details-open'), false);
+
+  // Clicking Model / Usage facts opens Settings with corresponding target for this Bot.
+  root.querySelector('[data-bot-action="model"]').click();
+  assert.equal(openSettingsCalls.length, 1);
+  assert.deepEqual(win.__rokbotPendingSettingsTarget, { group: 'models', section: 'model', agentId: 'bot-a', agentName: '研究员' });
+  assert.deepEqual(dispatchedTargets.at(-1).detail, { group: 'models', section: 'model', agentId: 'bot-a', agentName: '研究员' });
+
+  root.querySelector('[data-bot-action="usage"]').click();
+  assert.equal(openSettingsCalls.length, 2);
+  assert.deepEqual(win.__rokbotPendingSettingsTarget, { group: 'models', section: 'usage', agentId: 'bot-a', agentName: '研究员', range: 'today' });
+  assert.deepEqual(dispatchedTargets.at(-1).detail, { group: 'models', section: 'usage', agentId: 'bot-a', agentName: '研究员', range: 'today' });
 
   // Back closes the page instead of leaving the conversation.
   root.querySelector('.rokbot-bot-details__back').click();
@@ -826,10 +868,11 @@ test('settings nav, the 输入建议 page and Bot details are shared by the Web 
   assert.match(profileLoader, /rokbot-local:status/);
 
   const patch = readFileSync(path.join(REPO, 'web/patchers/patch.mjs'), 'utf8');
-  for (const asset of ['settings-nav.cjs', 'bot-profile.cjs']) assert.match(patch, new RegExp(`sharedAssets = \\[[^\\]]*'${asset.replace('.', '\\.')}'`), asset);
+  for (const asset of ['settings-nav.cjs', 'about-settings.cjs', 'bot-profile.cjs']) assert.match(patch, new RegExp(`sharedAssets = \\[[^\\]]*'${asset.replace('.', '\\.')}'`), asset);
   const bridge = readFileSync(path.join(REPO, 'web/client/bridge.js'), 'utf8');
-  for (const asset of ['settings-nav.js', 'bot-profile.js']) assert.ok(bridge.includes(`import './desktop/${asset}';`), asset);
+  for (const asset of ['settings-nav.js', 'about-settings.js', 'bot-profile.js']) assert.ok(bridge.includes(`import './desktop/${asset}';`), asset);
   assert.match(bridge, /RokBotSettingsNav\?\.installSettingsNav\?\./);
+  assert.match(bridge, /RokBotAboutSettings\?\.installAboutSettings\?\./);
   assert.match(bridge, /RokBotBotProfile\?\.installBotProfile\?\./);
   assert.match(bridge, /modelBridge\.getUsage/, 'the Web client hands the usage bridge to the Bot page');
   assert.match(bridge, /modelBridge\.getModelConfig/, 'the Web client hands the model bridge to the Bot page');

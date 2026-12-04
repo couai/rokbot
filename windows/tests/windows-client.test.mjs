@@ -9,7 +9,7 @@ import path from 'node:path';
 import { align, mapRange } from '../tools/byte-align.mjs';
 import { replaceAsarIntegrity } from '../patchers/desktop/pe.mjs';
 import { writeZip } from '../patchers/desktop/zip.mjs';
-import { titleBarOverlay, windowChrome, initialLink, agentFromLink } from '../../mac/clients/desktop/platform.mjs';
+import { titleBarOverlay, windowChrome, connectWindowChrome, windowHandlers, initialLink, agentFromLink } from '../../mac/clients/desktop/platform.mjs';
 import { windowsNativeCodex, findCodex } from '../../mac/clients/desktop/codex-process.mjs';
 import { remoteAttachmentPath } from '../../mac/clients/desktop/attachments.mjs';
 import { loadLocalExecDaemon } from '../../mac/clients/desktop/local-exec.mjs';
@@ -100,7 +100,33 @@ test('the zip archive round-trips names, contents and the version comment', asyn
 test('Windows chrome follows the original title-bar overlay values', () => {
   assert.deepEqual(titleBarOverlay('#111111'), { color: '#111111', symbolColor: '#FFFFFF', height: 51 });
   assert.deepEqual(titleBarOverlay('#ffffff'), { color: '#ffffff', symbolColor: '#000000', height: 51 });
+  assert.deepEqual(titleBarOverlay('#ffffff', false, { modal: true }), { color: '#00000000', symbolColor: '#FFFFFF', height: 51 });
+  assert.deepEqual(titleBarOverlay('#111111', false, { modal: true }), { color: '#00000000', symbolColor: '#FFFFFF', height: 51 });
   assert.equal(titleBarOverlay('#111111', true).height, 43);
+
+  const overlays = [];
+  const fakeWin = {
+    isDestroyed: () => false,
+    isFullScreen: () => false,
+    isMaximized: () => false,
+    on() {},
+    setTitleBarOverlay: value => overlays.push(value),
+  };
+  const chrome = windowHandlers(fakeWin, '#ffffff', { platform: 'win32' });
+  chrome.setModalScrim(true);
+  assert.deepEqual(overlays.at(-1), { color: '#00000000', symbolColor: '#FFFFFF', height: 51 });
+  chrome.setModalScrim(false);
+  assert.deepEqual(overlays.at(-1), { color: '#ffffff', symbolColor: '#000000', height: 51 });
+  assert.deepEqual(connectWindowChrome('win32', '#ffffff'), {
+    frame: false,
+    titleBarStyle: 'hidden',
+    titleBarOverlay: { color: '#ffffff', symbolColor: '#000000', height: 42 },
+  });
+  assert.deepEqual(connectWindowChrome('win32', '#111113'), {
+    frame: false,
+    titleBarStyle: 'hidden',
+    titleBarOverlay: { color: '#111113', symbolColor: '#FFFFFF', height: 42 },
+  });
   assert.deepEqual(windowChrome('#111111', 'win32').frame, false);
   assert.deepEqual(windowChrome('#111111', 'darwin'), { frame: true, titleBarStyle: 'hiddenInset', trafficLightPosition: { x: 16, y: 15 } });
   assert.equal(initialLink(['Grok Bot.exe', '--flag', 'rokbot-local://agent/abc']), 'rokbot-local://agent/abc');

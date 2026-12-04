@@ -16,10 +16,10 @@
 
 <p align="center">
   <a href="docs/media/rokbot-promo.mp4">
-    <img src="docs/media/rokbot-promo-teaser.webp" width="800" alt="RokBot tanıtım fragmanı: Bot'un bilgisayarı, çoklu cihaz geçişi, görsel üretimi, sesli sohbet ve model seçimi" />
+    <img src="docs/media/rokbot-promo-teaser.webp" width="800" alt="RokBot tanıtım fragmanı: çoklu kullanıcı izolasyonu, Instabox bulut bilgisayarı, çoklu Bot grup sohbeti, yerel Canvas, 6 platform geçişi ve model seçimi" />
   </a>
   <br />
-  <sub><a href="docs/media/rokbot-promo.mp4">Tam tanıtım videosunu izleyin (80 saniye, anlatımlı; Çince)</a></sub>
+  <sub><a href="docs/media/rokbot-promo.mp4">Tam tanıtım videosunu izleyin (78 saniye, Çince anlatım ve Çince/İngilizce altyazılı)</a></sub>
 </p>
 
 <!-- 用户可在 GitHub 网页编辑器中把 mp4 拖入此处，生成 user-attachments 链接后即可内嵌播放 -->

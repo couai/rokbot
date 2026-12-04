@@ -205,6 +205,7 @@ public class UpdateActivity extends Activity {
         root.addView(foot);
 
         root.addView(buildDeltaCard(p));
+        AboutActivity.appendAboutSections(this, root, p);
 
         setContentView(scroll);
         UiChrome.applyRootInsets(this, scroll);

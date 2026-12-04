@@ -108,6 +108,18 @@ class FakeElement {
   getAttribute(name) { return this.attributes.get(name) ?? null; }
   removeAttribute(name) { this.attributes.delete(name); }
   hasAttribute(name) { return this.attributes.has(name); }
+  closest(selector) {
+    let cur = this;
+    while (cur) {
+      if (typeof cur.matches === 'function' && cur.matches(selector)) return cur;
+      cur = cur.parentNode;
+    }
+    return null;
+  }
+  getBoundingClientRect() {
+    return { top: 40, left: 60, right: 180, bottom: 72, width: 120, height: 32 };
+  }
+  focus() {}
   append(...children) {
     for (const child of children) {
       if (child === null || child === undefined) continue;
@@ -236,7 +248,7 @@ test('mountUsageDashboard opens on today with a Magpie-style totals hero and sli
   const hero = view.querySelector('.rud-hero');
   assert.equal(hero.querySelector('.rud-hero-value').textContent, '42');
   assert.equal(hero.querySelector('.rud-hero-figure .rud-change').textContent, '+40%');
-  assert.deepEqual(hero.querySelectorAll('.rud-hero-stat').map(node => node.getAttribute('data-stat')), ['total', 'cost', 'latency', 'failure', 'hit']);
+  assert.deepEqual(hero.querySelectorAll('.rud-hero-stat').map(node => node.getAttribute('data-stat')), ['total', 'cost', 'latency', 'failure', 'hit', 'throughput']);
   const rangeText = hero.querySelector('.rud-range').textContent;
   assert.match(rangeText, /今天/);
   assert.match(rangeText, /12月2日/);
@@ -268,6 +280,48 @@ test('mountUsageDashboard opens on today with a Magpie-style totals hero and sli
   assert.equal(view.classList.contains('rud-narrow'), true);
   triggerResize(800);
   assert.equal(view.classList.contains('rud-narrow'), false);
+  dashboard.destroy();
+});
+
+test('mountUsageDashboard opens Filter and Custom range popovers inside Base UI dialog popup and renders cache hit rate, throughput and latency metrics', async () => {
+  const { root } = fakeEnv(800);
+  const dialogPopup = root.ownerDocument.createElement('div');
+  dialogPopup.setAttribute('data-component', 'base-dialog-popup');
+  const mountNode = root.ownerDocument.createElement('div');
+  dialogPopup.append(mountNode);
+  root.append(dialogPopup);
+
+  const report = sampleReport('today');
+  report.totals.outputTokensPerSec = 125;
+  report.totals.p50DurationMs = 950;
+  report.totals.p95DurationMs = 2400;
+  report.dimensions.model[0].outputTokensPerSec = 125;
+  report.dimensions.model[0].cacheHitRate = 0.6;
+  report.requests.items[0].outputTokensPerSec = 150;
+  report.requests.items[0].cacheHitRate = 0.6;
+
+  const queries = [];
+  const dashboard = mountUsageDashboard(mountNode, {
+    locale: 'zh-CN',
+    load: async query => { queries.push(query); return report; },
+  });
+  await new Promise(resolve => setImmediate(resolve));
+
+  const filterBtn = mountNode.querySelector('.rud-actions .rud-button');
+  filterBtn.click();
+  const menuInsideDialog = dialogPopup.querySelector('.rud-menu');
+  assert.ok(menuInsideDialog, 'filter popover must mount inside base-dialog-popup');
+  assert.equal(root.ownerDocument.body.querySelector('.rud-menu'), menuInsideDialog, 'only one menu rendered inside popup');
+
+  const customBtn = mountNode.querySelector('[data-range="custom"]');
+  customBtn.click();
+  const pickerInsideDialog = dialogPopup.querySelector('.rud-picker');
+  assert.ok(pickerInsideDialog, 'custom date picker must mount inside base-dialog-popup');
+
+  assert.match(mountNode.querySelector('.rud-hero').textContent, /tok\/s/);
+  assert.match(mountNode.querySelector('.rud-hero').textContent, /P50/);
+  assert.match(mountNode.querySelector('.rud-table-row').textContent, /60%|125/);
+  assert.match(mountNode.querySelectorAll('.rud-req')[1].textContent, /150 tok\/s/);
   dashboard.destroy();
 });
 

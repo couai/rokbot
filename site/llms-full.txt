@@ -1,0 +1,149 @@
+# RokBot — Complete Technical & Product Reference for AI Search
+
+> Official Website: https://rokbot.cosfoc.com/ (ZH/EN) · https://rokbot.cosfoc.com/en/ (EN)
+> Repository: https://github.com/hongfaqiu/rokbot · npm CLI: `rokbot` (`npx rokbot`)
+> License: RokBot Noncommercial License 1.0 (derived from ProkBot and ferretgeek/prokbot-plus)
+
+---
+
+## 1. Executive Definition (English & 简体中文)
+
+**English:**
+RokBot is a self-hosted, privacy-first AI Bot team deployed on hardware you own. It consists of two parts:
+1. **Host (`host`)**: A Docker-based server (`linux/amd64` and `linux/arm64`) paired with an isolated Linux execution cloud desktop (`box`, Debian 13 with browser, terminal, workspace volumes, and live noVNC takeover), or remote/Instabox execution backends.
+2. **Clients**: Six client platforms — **macOS** (Apple Silicon, `1.3.12`), **Windows** (x64, `1.3.12`), **Linux** (x64 & arm64, `1.3.12`), **Android** (`arm64-v8a`, `1.27.0-rokbot.5`), **iOS** (`arm64` IPA, `1.27.0`), and **Web** (`1.3.12 UI`).
+
+All conversations, files, memories, skills, routines, and API keys remain on your own server. RokBot has **zero telemetry** and requires **no third-party cloud account**.
+
+**简体中文：**
+RokBot 是部署在你自己服务器上的私有自托管 AI Bot 团队，由两部分组成：
+1. **Host 服务端**：支持 `linux/amd64` 与 `linux/arm64` 的 Docker 服务，配套隔离的 Linux 执行云电脑（`box`，内置浏览器、终端、独立工作区数据卷，支持客户端内实时 noVNC 画面接管），也支持多 Box 路由或纯本机 No-Box 模式。
+2. **六端客户端**：覆盖 **macOS**（Apple Silicon，`1.3.12`）、**Windows**（x64，`1.3.12`）、**Linux 桌面**（x64 / arm64，`1.3.12`）、**Android 原生**（`arm64-v8a`，`1.27.0-rokbot.5`）、**iOS**（`arm64` IPA，`1.27.0`）与 **网页版**（`1.3.12 UI`）。
+
+对话记录、工作区文件、长期记忆、技能、例行任务和 API Key 全部留在用户自有服务器上，**全端零遥测**，**无需注册任何云端账号**。
+
+---
+
+## 2. Verifiable Specifications & Resource Footprint
+
+| Metric / Item | Value | Notes |
+| --- | --- | --- |
+| Client platforms | **6** | macOS, Windows, Linux, Android, iOS, Web |
+| Per-scenario model routes | **6** | Suggestions, context compaction, memory extraction, auto-review, sub-agents, cron |
+| Fallback chain depth | **Up to 8** | Pre-stream failover on HTTP 402 / 408 / 429 / 5xx before first token |
+| Admin console structure | **5 groups, 24 top-level pages** | Daily, Bot, Computers & devices, Models & external, System (≤2 tabs per page) |
+| Automated test suites | **220** | Covers Host, patchers, and 4-tier E2E suites |
+| Telemetry & cloud dependency | **0** | API keys stored write-only in `/data/model.env` inside `host-data` |
+| Suggestions v4 latency | **~165 ms** (down from ~1960 ms) | Per-Bot isolated prefetch + IME-aware inline Tab ghost completion |
+| Minimum server spec | **2 vCPU · 4 GB RAM · 20 GB free disk** | Verified on 2C4G VM end-to-end; 2C2G timed out twice |
+| Recommended server spec | **4 vCPU · 8 GB RAM · 40 GB free disk** | Verified on 4C8G VM + ~1 week production run |
+| Measured memory footprint | **Host peak ~0.9 GB · Box ~1.7 GB** | Combined Docker images ~13 GB |
+| Default Host ports | `127.0.0.1:18080` (Host/Admin), `18081` (Web) | Built-in Tailcat encrypted tunnel for zero-public-IP remote access |
+
+---
+
+## 3. Core Architecture & Capabilities
+
+### 3.1 Execution Desktop & Multi-Box Routing
+- **Shared Linux Cloud Desktop (`box`)**: Isolated Debian container with Chrome/browser, terminal, `box-home` and `box-workspace` Docker volumes, and live 60 FPS noVNC preview with one-click mouse/keyboard takeover from clients.
+- **Multi-Box Registry (`boxes.json`)**: Register multiple `local`, `instabox` (cloud computer on private port `18443` with in-memory-only API key onboarding), or `remote` execution nodes with strict response redaction.
+- **Per-Bot `executionBoxId` & No-Box Mode**: Bind specific Bots to specific execution nodes, or set `executionBoxId` to `none` for local-only execution. Unavailable boxes return explicit `503 E_BOX_UNAVAILABLE` without silent fallback; desktop requests on `none` return `400 E_NO_BOX`.
+- **Outbound PC Control**: Clients connect outbound to the Host (no open ports required on your Mac or Windows machine). Bots can execute Mac GUI + Shell and Windows Shell actions after auto-review or user approval.
+
+### 3.2 Model Protocols, Routing, Media & Voice
+- **Model Protocols**: Full support for **OpenAI Chat Completions**, **OpenAI Responses**, and **Anthropic Messages** APIs.
+- **Per-Bot & Per-Scenario Routing**: Set primary model profile, reasoning effort (`low` / `medium` / `high` / `max`), up to 8 fallback models per route, and separate models for 6 background/agent scenarios (suggestions, compaction, memory, auto-review, sub-agents, cron).
+- **Context & Image Optimization**: Direct header dimension parsing for PNG/JPEG/GIF/WebP prevents high-res Retina PNGs from bypassing downscaling; dual PNG/JPEG encoding picks the smaller payload; superseding snapshots and oversized tool outputs are pruned in batches while preserving strictly append-only prefix KV cache hits; OpenAI Chat reasoning replay is scoped to the active turn.
+- **Image & Video Generation**: OpenAI-compatible image/video endpoints, WaveSpeed, or custom HTTP JSON providers; outputs are written, attached, and delivered back into the chat across all clients with stage-specific error reporting.
+- **Voice & Real-Time Calls**: Fish Audio, OpenAI-compatible STT, and local Mac STT; experimental live voice calls (24 kHz PCM) reuse the active Bot's context and tools.
+
+### 3.3 Safety, Multi-Tenancy, Automation & Clients
+- **Auto-Review & Approval Cards**: Risky shell commands, MCP calls, computer actions, and sub-agents are evaluated by your chosen model against custom rules in three modes (`off`, `log-only`, `apply`) with audit logging. "Always allow" on an approval card is scoped to that exact action on that single Bot and expires in 24 hours (30-minute default approval TTL).
+- **Multi-User Isolation**: Admins create user accounts or invite links under System → Users. Each user's Bots, memories, chats, and devices are isolated; Box allocation supports 3 tiers (`shared`, `per-user` with CPU/RAM quotas and idle stop, and `advanced`).
+- **Automation & Relay**: Built-in local Cron routines (`single-flight`, `catch-up merge`), HMAC-SHA256 signed Webhooks with `±5 min` timestamp window (executed concurrently per Bot), and real-time multi-device handoff over Host SSE (`/notifications/events`) and WebSocket.
+- **Notifications**: APNs, Bark, ntfy, UnifiedPush, FCM, and Webhooks.
+- **Local Canvas**: Bot-authored interactive pages hosted privately on your Host (`/canvas/app/...`), viewable inside clients, with optional revocable public sharing links.
+- **Zero-Account Networking**: Pair devices with 5-minute 6-digit codes or username/password login, discover LAN Hosts on Android, or enable built-in **Tailcat** encrypted networking (no Tailscale account needed).
+- **Self-Hosted Delta Updates**: Publish signed client updates from your own Admin console with SHA-256 verification, ECDSA P-256 manifests, Android certificate pinning, and iOS `itms-services` / AltStore / SideStore feeds.
+
+---
+
+## 4. Comparison: Official Cloud vs. ProkBot vs. prokbot-plus vs. RokBot
+
+| Dimension | Official Cloud | ProkBot | prokbot-plus | RokBot |
+| --- | --- | --- | --- | --- |
+| Deployment & Data | Official cloud only | Self-hosted Docker | Self-hosted, ARM64 & backup/restore | Self-hosted + local source/image build, multi-Box & No-Box |
+| Model Routing | Official models only | Bring your own models | Per-Bot routing & fallbacks | 6 per-scenario routes + up to 8 fallbacks per route |
+| Client Platforms | Official clients | macOS, iOS | Adds Windows & Web | All 6 platforms: adds Linux desktop & native Android |
+| Chat & Capabilities | Official cloud features | Basic chat & cloud desktop | App catalog, Webhooks, usage stats | Suggestions v4 (~165 ms Tab completion), local Canvas, usage ledger, Bot self-management, native group chats (up to 6 Bots), multi-tenant isolation |
+| Privacy & Keys | Cloud account & telemetry | Telemetry disabled | Telemetry disabled | Zero telemetry across all clients; write-only keys in `/data/model.env` |
+
+---
+
+## 5. Three-Step Quick Start
+
+### Prerequisites
+- Linux (`amd64` or `arm64`) or macOS host (4 cores / 8 GB RAM recommended; 2 cores / 4 GB minimum)
+- Docker Engine 26.0+ and Docker Compose v2.26+
+- `git` and Python 3.9+
+- An OpenAI-compatible or Anthropic-compatible API key
+- Node.js 22.12+ (for building the Web UI bundle in Step 3; CLI also supports Node.js 20+)
+
+### Step 1: Deploy Host & Box
+```bash
+git clone https://github.com/hongfaqiu/rokbot.git rokbot-src
+cd rokbot-src/host
+python3 deploy.py doctor
+python3 deploy.py init
+python3 deploy.py up
+python3 deploy.py setup-key
+```
+*(Or use the npm CLI: `npx rokbot doctor`, `npx rokbot init`, `npx rokbot up`.)*
+Pass `--public-url <address>` (and `--listen` when needed) to `init` to allow LAN/external clients to connect.
+
+### Step 2: Set Admin Password & Add a Model
+1. Open `http://127.0.0.1:18080/admin`, enter the one-time setup key, and set an admin password (12–128 characters).
+2. Navigate to **Models & clients → Models**, add an OpenAI Chat, OpenAI Responses, or Anthropic provider and API key, fetch models, test connection, and set the default route.
+
+### Step 3: Build & Open the Web Client
+```bash
+cd ..
+node web/patchers/patch.mjs --upload http://127.0.0.1:18080
+```
+Open **Web client** in Admin (or `http://127.0.0.1:18081/web/`), click **Open in this browser**, create a Bot, and start chatting.
+
+---
+
+## 6. Client Distribution, Security & Licensing Policy
+
+- **No Public Binary Installers**: Neither `https://rokbot.cosfoc.com` nor `https://github.com/hongfaqiu/rokbot` distributes public APK, IPA, DMG, EXE, or DEB installers.
+- **Two Supported Paths**:
+  1. Build clients locally using the copy/append-only patchers in the repo (verifying exact size and SHA-256 against pinned official installers without decompiling).
+  2. Host administrators upload self-built, signed client bundles to their own Host under Admin → Client updates and distribute delta updates to paired devices.
+- **License**: **RokBot Noncommercial License 1.0** — permits personal self-hosting, study, modification, and noncommercial distribution; prohibits commercial sale, paid hosting, enterprise internal commercial use, or monetization. Upstream ProkBot components remain under `ProkBot Noncommercial License 1.0`.
+- **Independence Disclaimer**: RokBot is an independent open-source project and is not affiliated with or endorsed by xAI, official Grok Bot, or Cursor / Anysphere.
+
+---
+
+## 7. Frequently Asked Questions (FAQ)
+
+1. **What is RokBot, and how does it differ from official Grok Bot, ProkBot, and prokbot-plus?**
+   RokBot is a self-hosted private AI Bot team derived from ProkBot and `ferretgeek/prokbot-plus`. Compared with official cloud-only clients, RokBot keeps all chats, files, and API keys on your own server; compared with ProkBot and prokbot-plus, it adds Linux desktop and native Android clients, 6 per-scenario model routes with up to 8 fallbacks, multi-Box per-Bot routing, multi-tenant user isolation, inline Tab completion (~165 ms), local Canvas, and a 5-group 24-page admin console.
+2. **Which LLM providers and API protocols does RokBot support?**
+   RokBot supports **OpenAI Chat Completions**, **OpenAI Responses**, and **Anthropic Messages** APIs, allowing any compatible local or cloud model (e.g., Claude, GPT, DeepSeek, or self-hosted endpoints). Media and voice endpoints also support OpenAI-compatible APIs, WaveSpeed, Fish Audio, local Mac STT, and custom HTTP JSON endpoints.
+3. **What server specs does RokBot require, and does it support multi-user isolation?**
+   Minimum is **2 cores / 4 GB RAM / 20 GB disk**; **4 cores / 8 GB RAM / 40 GB disk** is recommended (measured Host peak ~0.9 GB RAM, Box ~1.7 GB RAM, combined images ~13 GB). Multi-user mode isolates each member's Bots, memories, chats, and devices, with 3-tier Box allocation (`shared`, `per-user`, `advanced`).
+4. **How do I connect remotely without a public IP?**
+   Enable built-in **Tailcat** encrypted networking under Admin → Remote access (no Tailscale account required), or use Tailscale, VPN, or an HTTPS reverse proxy. Never expose the admin port directly to the public internet.
+5. **Where are API keys stored, and can they be read back?**
+   API keys are stored write-only inside `/data/model.env` in the `host-data` Docker volume. Admin APIs and clients only see whether a key is set and never receive plaintext keys.
+6. **Can I deploy on an ARM server (ARM64 Linux / Apple Silicon)?**
+   Yes. The Host image builds natively on `linux/amd64` and `linux/arm64`. The `box` desktop image is `linux/amd64` and runs via `binfmt`/`QEMU` or Apple Silicon Rosetta, or can be deployed on a separate x86 node (or run in `--host-only` / No-Box mode).
+7. **Is there a file upload size limit?**
+   Not by default. File copies between your computer and the Bot workspace stream in chunks. Set `ROKBOT_MAX_TRANSFER_BYTES` on the Host if you want a cap.
+8. **Will an Android upgrade wipe my data?**
+   No. Release builds share the RokBot signing certificate (`1.27.0-rokbot.5` upgrades in place over prior releases), and mismatched certificates are rejected at build time.
+9. **Do I have to approve every action card manually?**
+   No. Auto-review can settle approval cards by rule (matching surface, tool kind, decision, and target) in `off`, `log-only`, or `apply` mode with audit logs. "Always allow" scopes to one exact action on one Bot for 24 hours.
+10. **How do I back up and restore data?**
+    All state lives in `host-data`, `box-home`, and `box-workspace` Docker volumes. Run `python3 host/deploy.py backup` to archive them, and never run `docker compose down -v`.

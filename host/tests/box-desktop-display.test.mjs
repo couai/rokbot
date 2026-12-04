@@ -15,6 +15,9 @@ import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { createHash } from 'node:crypto';
+import { crc32 } from 'node:zlib';
+const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 import { createExecutionGateway, createViewerRouter } from '../deploy/execution-gateway.mjs';
 import { ExecutionNode } from '../server/execution-node.mjs';
 import {
@@ -268,8 +271,10 @@ test('each slot remembers its own display, and the fork slot never shares the de
   seen.push(desktop.state().lastSeen?.display);
   const fork = make('fork');
   const forkView = await fork.resolve();
-  seen.push(fork.state().lastSeen);
-  assert.deepEqual(seen, [2, null]);
+  seen.push(fork.state().lastSeen?.display ?? null);
+  // The fork slot keeps its own remembered display too: a fork window's token is the only one the box
+  // may hold, so forgetting it made every retry rescan instead of asking the one it had (issue #175).
+  assert.deepEqual(seen, [2, 2]);
   // The fork slot's own origin is kept; only the display token decides what it shows.
   assert.equal(desktopView.target, 'http://box:6081');
   assert.equal(forkView.target, 'http://box:6081');
@@ -570,7 +575,9 @@ test('the Host keeps the configured desktop unless its own loopback lookup names
   });
   const port = host.server.address().port;
   await host.auth.setup(host.auth.setupKey, 'AdminPass123');
-  const paired = await host.auth.pair({ password: 'AdminPass123', deviceName: 'Caller', platform: 'desktop', clientKind: 'desktop' });
+  // A web device: these tests fetch the viewer page over HTTP like the web client does, and a socket's
+  // ticket is checked against the listener it arrives on.
+  const paired = await host.auth.pair({ password: 'AdminPass123', deviceName: 'Web', platform: 'desktop' }, { web: true });
   const ticket = host.tickets.issue(paired.deviceId, 'desktop');
   const page = (headers = {}, search = '') =>
     fetch(`http://127.0.0.1:${port}/vnc/desktop/vnc.html?ticket=${ticket}&path=websockify${search}`, { headers });
@@ -626,7 +633,7 @@ test('the Host forwards the viewer socket with the display token and the sharing
     await rm(dir, { recursive: true, force: true });
   });
   await host.auth.setup(host.auth.setupKey, 'AdminPass123');
-  const paired = await host.auth.pair({ password: 'AdminPass123', deviceName: 'Caller', platform: 'desktop', clientKind: 'desktop' });
+  const paired = await host.auth.pair({ password: 'AdminPass123', deviceName: 'Web', platform: 'desktop' }, { web: true });
   const ticket = host.tickets.issue(paired.deviceId, 'desktop');
   const port = host.server.address().port;
   const seen = new Promise(resolve => shared.once('upgrade', (request, socket) => { stubbed = socket; resolve(request); }));
@@ -683,7 +690,7 @@ test('without an execution node the viewer socket carries the window the box nam
     await rm(dir, { recursive: true, force: true });
   });
   await host.auth.setup(host.auth.setupKey, 'AdminPass123');
-  const paired = await host.auth.pair({ password: 'AdminPass123', deviceName: 'Caller', platform: 'desktop', clientKind: 'desktop' });
+  const paired = await host.auth.pair({ password: 'AdminPass123', deviceName: 'Web', platform: 'desktop' }, { web: true });
   const port = host.server.address().port;
   const origin = `http://127.0.0.1:${port}`;
   // What the box reports for a bot's fork window on :5 (host-main.cjs: `vnc.html?path=websockify?token=5`).
@@ -758,7 +765,7 @@ test('on a built-in box the ticket\'s window wins over the newest discovered dis
   });
   assert.equal((await host.executionNode.viewerTarget('fork'))?.state?.display, 10, 'discovery picks the newest display');
   await host.auth.setup(host.auth.setupKey, 'AdminPass123');
-  const paired = await host.auth.pair({ password: 'AdminPass123', deviceName: 'Caller', platform: 'desktop', clientKind: 'desktop' });
+  const paired = await host.auth.pair({ password: 'AdminPass123', deviceName: 'Web', platform: 'desktop' }, { web: true });
   const port = host.server.address().port;
   const origin = `http://127.0.0.1:${port}`;
   const { vncUrl } = host.tickets.rewrite({ vncUrl: 'http://box:6081/vnc.html?path=websockify%3Ftoken%3D5' }, paired.deviceId, origin);
@@ -891,4 +898,126 @@ test('an execution node keeps reading /proc, so the built-in discovery never run
   } finally {
     await rm(dir3, { recursive: true, force: true });
   }
+});
+
+
+// --- Issue #175: a page whose ticket the Host has forgotten reconnects with a bridge retry ---------
+// The bridge (web/client/vnc-bridge.js) is only injected into the web client's own noVNC page, so these
+// run against a Host with an interface bundle installed, exactly what a browser finds in production.
+const REQUIRED = ['renderer/index.html', 'client/boot-data.js', 'client/compat.js', 'client/bridge.js', 'client/native.js',
+  'client/web-shell.js', 'client/official-preload.js', 'client/vnc-bridge.js', 'client/vnc-preload.js', 'client/icon.png'];
+/** A minimal ZIP writer: stored entries, as web/patchers/patch.mjs produces. */
+function zipStored(entries) {
+  const parts = [], central = [];
+  let offset = 0;
+  for (const [name, data] of entries) {
+    const nameBytes = Buffer.from(name);
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0); local.writeUInt16LE(20, 4);
+    local.writeUInt32LE(crc32(data), 14); local.writeUInt32LE(data.length, 18); local.writeUInt32LE(data.length, 22);
+    local.writeUInt16LE(nameBytes.length, 26);
+    const entry = Buffer.alloc(46);
+    entry.writeUInt32LE(0x02014b50, 0); entry.writeUInt16LE(20, 4); entry.writeUInt16LE(20, 6);
+    entry.writeUInt32LE(crc32(data), 16); entry.writeUInt32LE(data.length, 20); entry.writeUInt32LE(data.length, 24);
+    entry.writeUInt16LE(nameBytes.length, 28); entry.writeUInt32LE(offset, 42);
+    parts.push(local, nameBytes, data); central.push(entry, nameBytes);
+    offset += 30 + nameBytes.length + data.length;
+  }
+  const directory = Buffer.concat(central), end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0); end.writeUInt16LE(entries.length, 8); end.writeUInt16LE(entries.length, 10);
+  end.writeUInt32LE(directory.length, 12); end.writeUInt32LE(offset, 16);
+  return Buffer.concat([...parts, directory, end]);
+}
+/** The interface bundle a browser needs: the required files plus the manifest that names them. */
+function webBundle() {
+  const files = new Map(REQUIRED.map(name => [name, Buffer.from(`/* ${name} */`)]));
+  files.set('renderer/index.html', Buffer.from('<!doctype html><title>Demo</title>'));
+  const manifest = { schema: 'rokbot-web-bundle/v1', rendererVersion: '1.1.0', recommended: true, builtAt: '2026-01-01T00:00:00.000Z',
+    files: Object.fromEntries([...files].map(([name, bytes]) => [name, { bytes: bytes.length, sha256: sha256(bytes) }])) };
+  return zipStored([['web-bundle.json', Buffer.from(JSON.stringify(manifest))], ...[...files]]);
+}
+/** A Host beside a fake box: the box's shared noVNC is the loopback server the caller started. */
+async function webHost(t, { shared, core, dir, sockets }) {
+  const { createSelfHostServer } = await import('../server/index.mjs');
+  const origin = `http://127.0.0.1:${shared.address().port}`;
+  const previous = process.env.ROKBOT_BOX_BUILTIN;
+  process.env.ROKBOT_BOX_BUILTIN = '1';
+  let host;
+  try {
+    host = await createSelfHostServer({ dataDir: dir, hostUrl: `http://127.0.0.1:${core.address().port}`,
+      vncUrl: origin, forkVncUrl: origin, internalToken: 'v'.repeat(40) });
+  } finally {
+    if (previous === undefined) delete process.env.ROKBOT_BOX_BUILTIN; else process.env.ROKBOT_BOX_BUILTIN = previous;
+  }
+  await host.start(0, '127.0.0.1');
+  t.after(async () => {
+    for (const socket of sockets) socket.destroy();
+    await host.close();
+    shared.close();
+    core.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+  await host.auth.setup(host.auth.setupKey, 'AdminPass123');
+  return host;
+}
+
+test('a web viewer whose ticket is gone asks the bridge once and its retry reaches the window it shows',
+  { skip: !existsSync(new URL('../server/node_modules/ws', import.meta.url)) && 'run npm ci --prefix host/server' }, async t => {
+  const live = new Set(['2']);
+  const upgrades = [];
+  const sockets = [];
+  const shared = http.createServer((request, response) => {
+    response.writeHead(200, { server: 'WebSockify Python/3.13.5', 'content-type': 'text/html' });
+    response.end('<html></html>');
+  });
+  shared.on('upgrade', (request, socket) => {
+    sockets.push(socket);
+    upgrades.push(request.url);
+    const token = new URL(request.url, 'http://x').searchParams.get('token');
+    if (live.has(token)) socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n');
+    else socket.end('HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n');
+  });
+  await listen(shared);
+  const core = http.createServer((request, response) => { response.writeHead(200, { 'content-type': 'application/json' }); response.end('null'); });
+  await listen(core);
+  const dir = await mkdtemp(join(tmpdir(), 'rokbot-vnc-retry-'));
+  const host = await webHost(t, { shared, core, dir, sockets });
+  await host.webClient.install(webBundle());
+  assert.equal(host.webClient.available, true, 'the bridge only runs with the web client installed');
+  const paired = await host.auth.pair({ password: 'AdminPass123', deviceName: 'Web', platform: 'desktop' }, { web: true });
+  // Only a signed-in browser is answered: the request carries the web cookie like the page's own does.
+  const cookieHeader = `rokbot_web=${paired.token}`;
+  // The page was opened before a Host restart: its ticket is no longer known, but it still shows window 2.
+  // The viewer page comes from the web client's listener, so its sockets do too.
+  const port = host.webServer.address().port;
+  const origin = `http://127.0.0.1:${port}`;
+  const upgrade = path => new Promise(resolve => {
+    const request = http.request({ host: '127.0.0.1', port, path,
+      headers: { connection: 'Upgrade', upgrade: 'websocket', origin, cookie: cookieHeader,
+        'sec-websocket-version': '13', 'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==' } });
+    request.on('upgrade', () => resolve({ status: 101, retry: null }));
+    request.on('response', response => { response.resume(); resolve({ status: response.statusCode, retry: response.headers.retry ?? null }); });
+    request.on('error', () => resolve({ status: 'error', retry: null }));
+    request.end();
+  });
+  const answer = await upgrade('/vnc/fork/websockify?vnc-bridge=1&token=2&ticket=gone');
+  assert.equal(answer.status, 204, 'the bridge is answered instead of the page 401ing on every retry');
+  assert.match(answer.retry ?? '', /^[A-Za-z0-9_-]{43}$/, 'the answer carries a retry');
+  // The page reconnects with it: the same window, no ticket of its own.
+  upgrades.length = 0;
+  const retried = await new Promise(resolve => {
+    const request = http.request({ host: '127.0.0.1', port, path: '/vnc/fork/websockify?token=2&ticket=gone',
+      headers: { connection: 'Upgrade', upgrade: 'websocket', origin, cookie: cookieHeader, 'x-rokbot-vnc-retry': answer.retry,
+        'sec-websocket-version': '13', 'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==' } });
+    request.on('upgrade', (response, socket) => { socket.destroy(); resolve(response.statusCode); });
+    request.on('response', response => { response.resume(); resolve(response.statusCode); });
+    request.on('error', () => resolve('error'));
+    request.end();
+  });
+  assert.equal(retried, 101, 'the retry reaches the box');
+  assert.equal(upgrades.at(-1), '/websockify?token=2', 'and asks for the window the page shows');
+  // A retry is spent by the socket it was minted for: the next page holding the dead ticket is refused.
+  upgrades.length = 0;
+  const other = await upgrade('/vnc/fork/websockify?token=3&ticket=gone2');
+  assert.notEqual(other.status, 101, 'a retry does not authenticate a page that never held one');
 });

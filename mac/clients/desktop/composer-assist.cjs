@@ -1950,7 +1950,7 @@
     void syncSettings(true).then(() => schedulePrefetch());
 
     const observer = new MutationObserver(mutations => {
-      if (mutations.every(m => m.target instanceof Element && (m.target.closest('.rokbot-suggestions') || m.target.closest('.rokbot-ghost') || m.target.closest('[data-rokbot-suggestions-page]') || m.target.closest('[data-rokbot-suggestions-nav]') || m.target.closest('.rokbot-settings-nav-host')))) return;
+      if (mutations.every(m => m.target instanceof Element && (m.target.closest('.rokbot-suggestions') || m.target.closest('.rokbot-ghost') || m.target.closest('[data-rokbot-suggestions-page]') || m.target.closest('[data-rokbot-suggestions-nav]') || m.target.closest('.rokbot-settings-nav-host') || m.target.closest('[data-rokbot-about-settings]') || m.target.closest('[data-rokbot-about-page]') || m.target.closest('[data-rokbot-about-nav]')))) return;
       // A page at the bottom keeps its last message in view while the input area changes height.
       // (The strip's own changes are handled in renderBar; this covers the transcript's re-pin.)
       claimTranscriptBottom(doc);
@@ -2462,7 +2462,7 @@
     doc.addEventListener('click', onNavClick, true);
 
     const observer = new MutationObserver(mutations => {
-      if (mutations.every(m => m.target instanceof Element && (m.target.closest('[data-rokbot-suggestions-page]') || m.target.closest('[data-rokbot-suggestions-nav]') || m.target.closest('.rokbot-settings-nav-host')))) return;
+      if (mutations.every(m => m.target instanceof Element && (m.target.closest('[data-rokbot-suggestions-page]') || m.target.closest('[data-rokbot-suggestions-nav]') || m.target.closest('.rokbot-settings-nav-host') || m.target.closest('[data-rokbot-about-settings]') || m.target.closest('[data-rokbot-about-page]') || m.target.closest('[data-rokbot-about-nav]')))) return;
       ensureMounted();
     });
     observer.observe(doc.documentElement, { childList: true, subtree: true });

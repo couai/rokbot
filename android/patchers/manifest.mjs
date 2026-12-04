@@ -954,6 +954,16 @@ export function patchManifest(axmlBuffer, options = {}) {
     makeAttrBool('exported', false),
   ]);
 
+  upsertAppChild('activity', 'dev.rokbot.nativeapp.TaskProgressActivity', [
+    makeAttrStr('name', 'dev.rokbot.nativeapp.TaskProgressActivity'),
+    makeAttrBool('exported', false),
+  ]);
+
+  upsertAppChild('activity', 'dev.rokbot.nativeapp.ProactiveSettingsActivity', [
+    makeAttrStr('name', 'dev.rokbot.nativeapp.ProactiveSettingsActivity'),
+    makeAttrBool('exported', false),
+  ]);
+
   upsertAppChild('activity', 'dev.rokbot.nativeapp.ProfileActivity', [
     makeAttrStr('name', 'dev.rokbot.nativeapp.ProfileActivity'),
     makeAttrBool('exported', false),
@@ -961,6 +971,11 @@ export function patchManifest(axmlBuffer, options = {}) {
 
   upsertAppChild('activity', 'dev.rokbot.nativeapp.UpdateActivity', [
     makeAttrStr('name', 'dev.rokbot.nativeapp.UpdateActivity'),
+    makeAttrBool('exported', false),
+  ]);
+
+  upsertAppChild('activity', 'dev.rokbot.nativeapp.AboutActivity', [
+    makeAttrStr('name', 'dev.rokbot.nativeapp.AboutActivity'),
     makeAttrBool('exported', false),
   ]);
 

@@ -29,6 +29,7 @@ export function resolveDesktopProfile({ env = process.env, appDataDir }) {
 // modal dimming layers used while a sheet covers the window.
 const OVERLAY_HEIGHT = 51, OVERLAY_TONE_HEIGHT = 43;
 const COVER = { rgb: [20, 20, 20], alpha: 0.95 }, TOP_BAR = { rgb: [0, 0, 0], alpha: 0.55 }, FALLBACK = [24, 24, 24];
+const MODAL_SCRIM = { rgb: [0, 0, 0], alpha: 0.52 };
 const rgb = hex => /^#[0-9a-f]{6}$/i.test(hex) ? [1, 3, 5].map(at => Number.parseInt(hex.slice(at, at + 2), 16)) : undefined;
 const blend = (layer, hex) => {
   const base = rgb(hex) ?? FALLBACK;
@@ -40,7 +41,11 @@ const symbolColor = hex => {
   return (red * 299 + green * 587 + blue * 114) / 1000 < 128 ? '#FFFFFF' : '#000000';
 };
 
-export function titleBarOverlay(background, tone = false) {
+export function titleBarOverlay(background, tone = false, { modal = false } = {}) {
+  if (!tone && modal) {
+    const scrim = blend(MODAL_SCRIM, background);
+    return { color: '#00000000', symbolColor: symbolColor(scrim), height: OVERLAY_HEIGHT };
+  }
   const color = tone ? blend(TOP_BAR, blend(COVER, background)) : background;
   return { color, symbolColor: symbolColor(color), height: tone ? OVERLAY_TONE_HEIGHT : OVERLAY_HEIGHT };
 }
@@ -52,22 +57,28 @@ export function windowChrome(background, platform = process.platform) {
 }
 
 /** The pairing window keeps its 42 px drag strip on macOS/Windows and uses native chrome on Linux. */
-export function connectWindowChrome(platform = process.platform) {
-  if (platform === 'win32') return { frame: false, titleBarStyle: 'hidden', titleBarOverlay: { color: '#111111', symbolColor: '#FFFFFF', height: 42 } };
+export function connectWindowChrome(platform = process.platform, background = '#111111') {
+  if (platform === 'win32') return { frame: false, titleBarStyle: 'hidden', titleBarOverlay: { color: background, symbolColor: symbolColor(background), height: 42 } };
   if (platform === 'linux') return {};
   return { titleBarStyle: 'hiddenInset', trafficLightPosition: { x: 16, y: 15 } };
 }
 
 /** Original window RPCs used by the Windows renderer's title bar. */
 export function windowHandlers(win, background, { platform = process.platform, workArea } = {}) {
-  let color = background, tone = false;
+  let color = background, tone = false, modal = false;
   const windows = platform === 'win32';
-  const apply = () => { if (windows && !win.isDestroyed()) win.setTitleBarOverlay(titleBarOverlay(color, tone)); };
+  const apply = () => { if (windows && !win.isDestroyed()) win.setTitleBarOverlay(titleBarOverlay(color, tone, { modal })); };
   const state = () => ({ isFullscreen: win.isFullScreen(), isMaximized: win.isMaximized() });
   if (windows) for (const event of ['maximize', 'unmaximize', 'enter-full-screen', 'leave-full-screen'])
     win.on(event, () => { if (!win.isDestroyed()) win.webContents.send('dune-rpc:main:e:window-state', state()); });
   return {
     setBackground(value) { color = value; apply(); },
+    setModalScrim(active) {
+      const next = active === true;
+      if (next === modal) return;
+      modal = next;
+      apply();
+    },
     handlers: windows ? {
       getWindowState: state,
       minimizeWindow: () => { win.minimize(); return null; },

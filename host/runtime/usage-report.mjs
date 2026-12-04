@@ -114,7 +114,8 @@ export function rowCost(row, prices) {
 
 function emptyTotals() {
   return { requests: 0, ...Object.fromEntries(USAGE_FIELDS.map(key => [key, 0])), failed: 0, cancelled: 0,
-    statusRecorded: 0, durationRecorded: 0, durationMs: 0, cost: 0, costRecorded: 0 };
+    statusRecorded: 0, durationRecorded: 0, durationMs: 0, durationPositiveMs: 0, durationOutputTokens: 0, durationTotalTokens: 0,
+    durations: [], cost: 0, costRecorded: 0 };
 }
 function addRow(sum, row, prices, cost = prices ? rowCost(row, prices) : null) {
   sum.requests++;
@@ -124,15 +125,36 @@ function addRow(sum, row, prices, cost = prices ? rowCost(row, prices) : null) {
     if (row.status === 'error') sum.failed++;
     else if (row.status === 'cancelled') sum.cancelled++;
   }
-  if (Number.isFinite(row.durationMs)) { sum.durationRecorded++; sum.durationMs += row.durationMs; }
+  if (Number.isFinite(row.durationMs)) {
+    sum.durationRecorded++;
+    sum.durationMs += row.durationMs;
+    sum.durations.push(row.durationMs);
+    if (row.durationMs > 0) {
+      sum.durationPositiveMs += row.durationMs;
+      sum.durationOutputTokens += counted(row.output);
+      sum.durationTotalTokens += counted(row.total);
+    }
+  }
   if (cost !== null) { sum.cost += cost; sum.costRecorded++; }
   return sum;
 }
+function percentile(values, p) {
+  if (!values.length) return null;
+  const sorted = values.slice().sort((a, b) => a - b);
+  const index = Math.min(sorted.length - 1, Math.max(0, Math.ceil(sorted.length * p) - 1));
+  return Math.round(sorted[index]);
+}
 // Totals with the derived values: null whenever nothing in the range recorded them.
 function finish(sum, priced) {
-  const { durationMs, cost, costRecorded, ...rest } = sum;
+  const { durationMs, durationPositiveMs, durationOutputTokens, durationTotalTokens, durations, cost, costRecorded, ...rest } = sum;
   return { ...rest,
     avgDurationMs: sum.durationRecorded ? Math.round(durationMs / sum.durationRecorded) : null,
+    p50DurationMs: percentile(durations, 0.5),
+    p95DurationMs: percentile(durations, 0.95),
+    outputTokensPerSec: durationPositiveMs > 0 && durationOutputTokens > 0
+      ? Math.round((durationOutputTokens / (durationPositiveMs / 1000)) * 10) / 10 : null,
+    totalTokensPerSec: durationPositiveMs > 0 && durationTotalTokens > 0
+      ? Math.round((durationTotalTokens / (durationPositiveMs / 1000)) * 10) / 10 : null,
     failureRate: sum.statusRecorded ? sum.failed / sum.statusRecorded : null,
     cacheHitRate: sum.input ? sum.cached / sum.input : null,
     cost: priced && costRecorded ? Math.round(cost * 1e6) / 1e6 : null, costRecorded: priced ? costRecorded : 0 };
@@ -143,7 +165,7 @@ export function totalsOf(rows, prices) {
   return finish(sum, Boolean(prices));
 }
 
-const CHANGE_KEYS = ['requests', 'total', 'input', 'output', 'cached', 'reasoning', 'cost', 'avgDurationMs', 'failureRate'];
+const CHANGE_KEYS = ['requests', 'total', 'input', 'output', 'cached', 'reasoning', 'cost', 'avgDurationMs', 'failureRate', 'cacheHitRate', 'outputTokensPerSec'];
 /**
  * The change from `previous` to `current` per key: (current - previous) / previous, or null when
  * either side did not record the value or the previous one was 0.
@@ -205,12 +227,18 @@ function labelsFrom(names = {}) {
 /** One request of the details list. Missing fields are null ("not recorded"). */
 function requestItem(row, labels, prices) {
   const value = (dimension, key) => key ? labels[dimension](key) : null;
+  const counts = Object.fromEntries(USAGE_FIELDS.map(key => [key, counted(row[key])]));
+  const durationMs = Number.isFinite(row.durationMs) ? row.durationMs : null;
   return { id: row.id, at: new Date(row.atMs).toISOString(), kind: row.kind ?? null, model: text(row.model) ?? null,
     agentId: row.agentId ?? null, agent: value('agent', row.agentId),
     profileId: row.profileId ?? null, profile: value('profile', row.profileId),
     providerId: row.providerId ?? null, provider: value('provider', row.providerId), effort: row.effort ?? null,
-    ...Object.fromEntries(USAGE_FIELDS.map(key => [key, counted(row[key])])),
-    durationMs: Number.isFinite(row.durationMs) ? row.durationMs : null, status: row.status ?? null, error: row.error ?? null,
+    ...counts,
+    durationMs,
+    cacheHitRate: counts.input > 0 ? counts.cached / counts.input : null,
+    outputTokensPerSec: durationMs > 0 && counts.output > 0 ? Math.round((counts.output / (durationMs / 1000)) * 10) / 10 : null,
+    totalTokensPerSec: durationMs > 0 && counts.total > 0 ? Math.round((counts.total / (durationMs / 1000)) * 10) / 10 : null,
+    status: row.status ?? null, error: row.error ?? null,
     cost: prices ? rowCost(row, prices) : null, requestId: row.requestId ?? null };
 }
 
@@ -408,7 +436,10 @@ export async function usageReport(directory, request = {}) {
     const buckets = [...fold.buckets].map(([start, { sum: summed, models }]) => {
       const sum = finish(summed, Boolean(priced));
       return { start, requests: sum.requests, total: sum.total, input: sum.input, output: sum.output, cached: sum.cached,
-        cacheWrite: sum.cacheWrite, reasoning: sum.reasoning, failed: sum.failed, avgDurationMs: sum.avgDurationMs, cost: sum.cost,
+        cacheWrite: sum.cacheWrite, reasoning: sum.reasoning, failed: sum.failed, avgDurationMs: sum.avgDurationMs,
+        p50DurationMs: sum.p50DurationMs, p95DurationMs: sum.p95DurationMs,
+        outputTokensPerSec: sum.outputTokensPerSec, totalTokensPerSec: sum.totalTokensPerSec,
+        cacheHitRate: sum.cacheHitRate, cost: sum.cost,
         models: [...models].map(([model, total]) => ({ model, total })).sort((a, b) => b.total - a.total) };
     });
     const dimensions = Object.fromEntries(USAGE_DIMENSIONS.map(dimension => [dimension,
@@ -457,12 +488,16 @@ const localStamp = (iso, zone) => {
 /** The requests as CSV (UTF-8 with BOM for spreadsheets), local times in `zone`. */
 export function usageCsv(items, zone = 'UTC', { priced = false } = {}) {
   const heads = ['时间', 'Bot', '场景', '模型', '服务商', '配置', '输入 Token', '缓存命中 Token', '缓存写入 Token', '输出 Token', '推理 Token',
-    '合计 Token', ...(priced ? ['花费'] : []), '耗时（毫秒）', '状态', '错误', '请求 ID'];
+    '合计 Token', '缓存命中率', '输出吞吐（tok/s）', ...(priced ? ['花费'] : []), '耗时（毫秒）', '状态', '错误', '请求 ID'];
   const lines = [heads.map(csvCell).join(',')];
   for (const item of items) {
+    const hitRate = typeof item.cacheHitRate === 'number' ? item.cacheHitRate : (item.input > 0 ? item.cached / item.input : null);
+    const tps = typeof item.outputTokensPerSec === 'number' ? item.outputTokensPerSec
+      : (item.durationMs > 0 && item.output > 0 ? Math.round((item.output / (item.durationMs / 1000)) * 10) / 10 : null);
     lines.push([localStamp(item.at, zone), item.agent ?? MISSING, item.kind ? KIND_LABELS[item.kind] ?? item.kind : MISSING,
       item.model ?? MISSING, item.provider ?? MISSING, item.profile ?? MISSING, item.input, item.cached, item.cacheWrite, item.output,
-      item.reasoning, item.total, ...(priced ? [item.cost === null ? MISSING : Number(item.cost.toFixed(6))] : []),
+      item.reasoning, item.total, hitRate === null ? MISSING : `${(hitRate * 100).toFixed(1)}%`, tps === null ? MISSING : tps,
+      ...(priced ? [item.cost === null ? MISSING : Number(item.cost.toFixed(6))] : []),
       item.durationMs ?? MISSING, item.status ? STATUS_LABELS[item.status] ?? item.status : MISSING, item.error ?? '', item.requestId ?? '']
       .map(csvCell).join(','));
   }

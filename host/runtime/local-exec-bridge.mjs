@@ -10,8 +10,23 @@ const DEFAULT_SAND_COMPUTER_ID = 'this-computer';
 const SAND_LOCAL_EXEC_LIVENESS_WINDOW_MS = 90_000;
 const FALLBACK_TERMINALS_FOLDER = 'terminals';
 const DEFAULT_MAX_LOCAL_EXEC_FILE_BYTES = Infinity;
-const SAND_MACHINE_ID_REQUIRED_MESSAGE = 'More than one user machine is registered. Call ListMachines and retry with machineId so the action is not sent to the wrong machine.';
-const SAND_NO_LOCAL_MACHINE_MESSAGE = 'No local machine is connected.';
+export const SAND_MACHINE_ID_REQUIRED_MESSAGE = 'More than one user machine is registered. Call ListMachines and retry with machineId so the action is not sent to the wrong machine.';
+/** The same refusal, naming the machines: a bare "specify a machine" leaves the caller guessing. */
+function machineIdRequiredMessage(computers) {
+  const choices = computers
+    .map(computer => `${computer.label ?? 'this computer'} (${computer.id})`)
+    .join(', ');
+  return `${SAND_MACHINE_ID_REQUIRED_MESSAGE} Registered: ${choices}`;
+}
+export const SAND_NO_LOCAL_MACHINE_MESSAGE = 'No local machine is connected.';
+
+/** Return the provider's explicit computerId or a stable per-connection fallback id. */
+export function computerIdFor(provider) {
+  if (typeof provider?.computerId === 'string' && provider.computerId.length > 0) {
+    return provider.computerId;
+  }
+  return `local-${provider.id}`;
+}
 
 function computerKindFor(id, provider) {
   if (provider?.kind) return provider.kind;
@@ -595,7 +610,7 @@ export function createLocalExecBridge({ clock = Date, gate, logs, onComputerAtta
     },
 
     providerComputerId(provider) {
-      return provider.computerId ?? DEFAULT_SAND_COMPUTER_ID;
+      return computerIdFor(provider);
     },
 
     isLive(provider, now = clock.now()) {
@@ -625,6 +640,9 @@ export function createLocalExecBridge({ clock = Date, gate, logs, onComputerAtta
     },
 
     resolveProvider(computerId, live = bridge.liveProviders()) {
+      if (computerId === DEFAULT_SAND_COMPUTER_ID) {
+        return live.length === 1 ? live[0] : undefined;
+      }
       const matching = computerId === undefined
         ? live
         : live.filter((provider) => bridge.providerComputerId(provider) === computerId);
@@ -636,20 +654,25 @@ export function createLocalExecBridge({ clock = Date, gate, logs, onComputerAtta
     },
 
     requireProvider(computerId, reqGate = { site: 'exec' }, allowImplicitSelection = false) {
+      const isImplicit = computerId === undefined || computerId === DEFAULT_SAND_COMPUTER_ID;
       if (computerId === undefined && !allowImplicitSelection && bridge.listComputers().length > 1) {
         bridge.reportRefused('computer_ambiguous', reqGate);
-        throw new SandLocalExecError(SAND_MACHINE_ID_REQUIRED_MESSAGE);
+        throw new SandLocalExecError(machineIdRequiredMessage(bridge.listComputers()));
       }
       const live = reqGate.site === 'messages-op'
         ? bridge.liveProviders().filter((provider) => provider.messagesOp === true)
         : bridge.liveProviders();
       const provider = bridge.resolveProvider(computerId, live);
       if (provider !== undefined) return provider;
+      if (isImplicit && live.length > 1) {
+        bridge.reportRefused('computer_ambiguous', reqGate);
+        throw new SandLocalExecError(machineIdRequiredMessage(bridge.listComputers()));
+      }
       if (providers.size === 0) {
         bridge.reportRefused('no_providers', reqGate);
         throw new SandLocalExecError(SAND_NO_LOCAL_MACHINE_MESSAGE);
       }
-      if (computerId !== undefined && !bridge.hasComputerId(computerId)) {
+      if (!isImplicit && !bridge.hasComputerId(computerId)) {
         bridge.reportRefused('computer_unknown', reqGate);
         throw new SandLocalExecError(SAND_NO_LOCAL_MACHINE_MESSAGE);
       }
@@ -694,9 +717,10 @@ export function createLocalExecBridge({ clock = Date, gate, logs, onComputerAtta
       }
       return [...byComputerId.entries()].map(([id, provider]) => ({
         id,
-        label: provider.label ?? 'this computer',
+        label: provider.label ?? (provider.computerIdPresent ? id : 'this computer'),
         kind: computerKindFor(id, provider),
         connected: bridge.isLive(provider, now),
+        aliases: provider.computerIdPresent ? [] : [DEFAULT_SAND_COMPUTER_ID],
       }));
     },
 

@@ -258,8 +258,23 @@ function httpError(status, payload, secrets = []) {
       { status, detail: { code: body.code ?? null, requestId } });
   }
   if (status === 409) {
-    return new BoxProviderError(BOX_PROVIDER_CODES.MACHINE_BUSY, `Instabox machine is busy: ${message}`,
-      { status, retryable: true, detail: { code: body.code ?? null, requestId } });
+    const rawRetryAfter = body.retryAfterSeconds;
+    const parsedRetryAfter = (rawRetryAfter !== null && rawRetryAfter !== undefined && rawRetryAfter !== '' && typeof rawRetryAfter !== 'boolean')
+      ? Number(rawRetryAfter)
+      : NaN;
+    const retryAfterSeconds = Number.isFinite(parsedRetryAfter) && parsedRetryAfter > 0 ? parsedRetryAfter : null;
+    if (body.code === 'machine_cooldown' || retryAfterSeconds !== null) {
+      return new BoxProviderError(
+        BOX_PROVIDER_CODES.MACHINE_COOLDOWN,
+        `Instabox machine is in cooldown: ${message}`,
+        { status, retryable: false, detail: { code: body.code ?? null, requestId, retryAfterSeconds } },
+      );
+    }
+    return new BoxProviderError(
+      BOX_PROVIDER_CODES.MACHINE_BUSY,
+      `Instabox machine is busy: ${message}`,
+      { status, retryable: false, detail: { code: body.code ?? null, requestId } },
+    );
   }
   return new BoxProviderError(BOX_PROVIDER_CODES.BAD_RESPONSE, `Instabox answered ${status}: ${message}`,
     { status, retryable: isRetryableStatus(status), detail: { code: body.code ?? null, requestId } });

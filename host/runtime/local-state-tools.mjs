@@ -6,7 +6,7 @@ import { readAgentOwnerSync, VALID_USER_ID_RE } from '../server/tenants.mjs';
 
 const AVATAR_MAX_BYTES = 5 * 1024 * 1024;
 const BOX_TRANSFER_TIMEOUT_MS = 60_000;
-const TRACKED_TASK_STATUSES = ['queued', 'in_progress', 'for_review', 'done', 'canceled'];
+export const TRACKED_TASK_STATUSES = ['queued', 'in_progress', 'for_review', 'done', 'canceled'];
 const EFFORT_LEVELS = ['low', 'high'];
 
 function readJsonFileSync(filePath, fallback) {
@@ -806,21 +806,101 @@ export function makeLocalHarnessTool(library, { name, description, schema, conte
   };
 }
 
+export function readTrackedTasksFile(agentDir) {
+  if (!agentDir) return { nextSeq: 1, tags: [], tasks: [] };
+  const filePath = join(agentDir, 'tracked-tasks.json');
+  const data = readJsonFileSync(filePath, { nextSeq: 1, tags: [], tasks: [] });
+  return {
+    nextSeq: Number.isInteger(data?.nextSeq) && data.nextSeq > 0 ? data.nextSeq : 1,
+    tags: Array.isArray(data?.tags) ? data.tags : [],
+    tasks: Array.isArray(data?.tasks) ? data.tasks : [],
+  };
+}
+
+export function mutateTrackedTaskFile(agentDir, payload = {}) {
+  if (!agentDir) throw new Error('Agent directory is required');
+  const filePath = join(agentDir, 'tracked-tasks.json');
+  const data = readTrackedTasksFile(agentDir);
+  const op = String(payload?.op ?? '').trim();
+  const now = Date.now();
+  let changed = false;
+  let affectedTask = null;
+
+  if (op === 'create') {
+    const title = String(payload.title ?? '').trim().slice(0, 240);
+    if (!title) throw new Error('Task title is required');
+    const key = `T-${data.nextSeq++}`;
+    const status = TRACKED_TASK_STATUSES.includes(payload.status) ? payload.status : 'queued';
+    const tags = Array.isArray(payload.tags) ? payload.tags.map((s) => String(s).trim()).filter(Boolean).slice(0, 16) : [];
+    for (const tag of tags) if (!data.tags.includes(tag)) data.tags.push(tag);
+    affectedTask = {
+      key,
+      title,
+      status,
+      version: 1,
+      notes: typeof payload.notes === 'string' ? payload.notes.trim().slice(0, 2000) : '',
+      tags,
+      links: [],
+      createdAtMs: now,
+      updatedAtMs: now,
+    };
+    data.tasks.push(affectedTask);
+    changed = true;
+  } else if (op === 'update' || op === 'cancel') {
+    const key = String(payload.key ?? payload.task_key ?? '').trim();
+    const task = data.tasks.find((t) => t.key === key);
+    if (!task) throw new Error(`Task ${key || '(empty)'} not found`);
+    if (op === 'cancel') {
+      task.status = 'canceled';
+      changed = true;
+    } else {
+      if (typeof payload.title === 'string' && payload.title.trim()) {
+        task.title = payload.title.trim().slice(0, 240);
+        changed = true;
+      }
+      if (payload.status !== undefined) {
+        if (!TRACKED_TASK_STATUSES.includes(payload.status)) throw new Error('Invalid task status');
+        task.status = payload.status;
+        changed = true;
+      }
+      if (typeof payload.notes === 'string') {
+        task.notes = payload.notes.trim().slice(0, 2000);
+        changed = true;
+      }
+      if (Array.isArray(payload.tags)) {
+        task.tags = payload.tags.map((s) => String(s).trim()).filter(Boolean).slice(0, 16);
+        for (const tag of task.tags) if (!data.tags.includes(tag)) data.tags.push(tag);
+        changed = true;
+      }
+    }
+    if (changed) {
+      task.version = (task.version ?? 1) + 1;
+      task.updatedAtMs = now;
+    }
+    affectedTask = task;
+  } else if (op === 'clear_closed') {
+    const before = data.tasks.length;
+    data.tasks = data.tasks.filter((t) => t.status !== 'done' && t.status !== 'canceled');
+    changed = data.tasks.length !== before;
+  } else {
+    throw new Error(`Unsupported task operation: ${op || '(empty)'}`);
+  }
+
+  if (changed) writeJsonFileSync(filePath, data);
+  return { data, changed, task: affectedTask };
+}
+
 /**
  * Local JSON-backed Tracked Tasks store + tools
  * (ListTrackedTasks, CreateTrackedTasks, UpdateTrackedTasks, UpdateTrackedTaskTags).
  */
-export function createLocalTrackedTasksPort({ library, agentDir }) {
+export function createLocalTrackedTasksPort({ library, agentDir, onChange } = {}) {
   const filePath = join(agentDir, 'tracked-tasks.json');
-  const load = () => {
-    const data = readJsonFileSync(filePath, { nextSeq: 1, tags: [], tasks: [] });
-    return {
-      nextSeq: Number.isInteger(data.nextSeq) && data.nextSeq > 0 ? data.nextSeq : 1,
-      tags: Array.isArray(data.tags) ? data.tags : [],
-      tasks: Array.isArray(data.tasks) ? data.tasks : [],
-    };
+  const load = () => readTrackedTasksFile(agentDir);
+  const save = (data) => {
+    writeJsonFileSync(filePath, data);
+    try { onChange?.(data); } catch {}
   };
-  const save = (data) => writeJsonFileSync(filePath, data);
 
   const formatTaskLine = (t) => {
     const tagStr = Array.isArray(t.tags) && t.tags.length > 0 ? ` [${t.tags.join(', ')}]` : '';

@@ -72,6 +72,7 @@ const SCENARIO_DEFS = [
   ['autoReview', '自动审核', '执行敏感工具调用前的安全分类器'],
   ['subagent', '子 Agent 执行', '运行委派子任务与电脑操作子 Agent 时使用'],
   ['automation', '定时任务', '定时触发与 Webhook 自动化执行时使用'],
+  ['proactive', '主动互动', 'Bot 后台主动巡检与进度汇报时使用，推荐使用轻量快速模型'],
 ];
 
 function editor(panel, id) {

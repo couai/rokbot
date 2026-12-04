@@ -23,7 +23,7 @@ export const CANVAS_API_PATH_RE = /^\/local\/canvases(?:\/[0-9a-f-]{36}(?:\/(?:v
  * (throws HttpError 401), `origin` is the caller's origin, `publicOrigin()` resolves where public
  * links point (ROKBOT_PUBLIC_URL, else the main listener the caller reached).
  */
-export async function routeCanvasApi(request, response, path, url, { store, device, origin, publicOrigin, authorizeAgent = null, onChange = () => {} }) {
+export async function routeCanvasApi(request, response, path, url, { store, device, origin, publicOrigin, authorizeAgent = null, authorizeShare = null, onChange = () => {} }) {
   if (path !== "/local/canvases" && !path.startsWith("/local/canvases/")) return false;
   const found = device(request);
   const method = request.method;
@@ -60,12 +60,18 @@ export async function routeCanvasApi(request, response, path, url, { store, devi
   if (action === "visibility") {
     const body = await jsonBody(request, 4 * 1024);
     check(["private", "public"].includes(body?.visibility), 400, "可见性无效");
+    if (body.visibility === "public" && authorizeShare) {
+      check(await authorizeShare(found), 403, "管理员已关闭该账号的公开分享权限");
+    }
     const next = await store.setVisibility(canvasId, body.visibility);
     check(next, 404, "画布不存在");
     onChange({ kind: "visibility", canvasId, agentId: next.agentId ?? null, visibility: body.visibility });
     return sendJson(response, 200, { canvas: await view(next) }), true;
   }
   await jsonBody(request, 4 * 1024, { allowEmpty: true });
+  if (authorizeShare) {
+    check(await authorizeShare(found), 403, "管理员已关闭该账号的公开分享权限");
+  }
   const next = await store.regenerateToken(canvasId);
   check(next, 404, "画布不存在");
   onChange({ kind: "link", canvasId, agentId: next.agentId ?? null });

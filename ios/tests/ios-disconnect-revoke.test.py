@@ -79,6 +79,7 @@ void RBShowSuggestionsSettingsFrom(UIViewController *presenter) {}
 void RBSuggestionsInvalidate(void) {}
 void RBShowCreateGroupFrom(UIViewController *presenter) {}
 void RBShowMigrateFrom(UIViewController *presenter) {}
+void RBShowAboutFrom(UIViewController *presenter) {}
 @implementation RBSegmentControl
 - (instancetype)initWithItems:(NSArray<NSString *> *)items { return [super initWithFrame:(CGRect){{0, 0}, {0, 0}}]; }
 - (NSUInteger)numberOfSegments { return 2; }

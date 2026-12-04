@@ -24,7 +24,9 @@ const TEXT = {
     filter: '筛选', clear: '清除筛选', filterBy: '按{0}筛选', remove: '移除筛选 {0}',
     dims: { model: '模型', provider: '服务商', profile: '配置', kind: '场景', agent: 'Bot', status: '状态' },
     cost: '总花费', costUnset: '未配置单价', costPartial: '{0} / {1} 次请求有单价', total: '总 Token', requests: '请求次数',
-    latency: '平均耗时', failure: '失败率', hitRate: '缓存命中率', failedCount: '失败 {0} 次', cancelledCount: '取消 {0} 次',
+    latency: '平均耗时', latencyTitle: '延迟统计', failure: '失败率', hitRate: '缓存命中率', hitShort: '缓存命中',
+    throughput: 'Token 吞吐', tps: '吞吐', totalTpsSub: '总吞吐 {0}', p50: 'P50 {0}', p95: 'P95 {0}',
+    failedCount: '失败 {0} 次', cancelledCount: '取消 {0} 次',
     recordedOf: '{0} / {1} 次请求有记录', notRecorded: '未记录', vsPrevious: '上一周期 {0}', newSince: '上一周期为 0',
     exact: '精确值 {0}', tokenParts: 'Token 构成', uncached: '未命中输入', cached: '缓存命中', cacheWrite: '缓存写入',
     output: '输出', reasoning: '推理', outputPlain: '输出（不含推理）', input: '输入',
@@ -47,7 +49,9 @@ const TEXT = {
     filter: 'Filter', clear: 'Clear filters', filterBy: 'Filter by {0}', remove: 'Remove filter {0}',
     dims: { model: 'Model', provider: 'Provider', profile: 'Profile', kind: 'Scene', agent: 'Bot', status: 'Status' },
     cost: 'Total cost', costUnset: 'No prices set', costPartial: '{0} of {1} requests priced', total: 'Total tokens', requests: 'Requests',
-    latency: 'Avg. latency', failure: 'Failure rate', hitRate: 'Cache hit rate', failedCount: '{0} failed', cancelledCount: '{0} cancelled',
+    latency: 'Avg. latency', latencyTitle: 'Latency', failure: 'Failure rate', hitRate: 'Cache hit rate', hitShort: 'Cache hit',
+    throughput: 'Throughput', tps: 'Throughput', totalTpsSub: 'Total {0}', p50: 'P50 {0}', p95: 'P95 {0}',
+    failedCount: '{0} failed', cancelledCount: '{0} cancelled',
     recordedOf: 'Recorded for {0} of {1} requests', notRecorded: 'Not recorded', vsPrevious: 'Previous {0}', newSince: 'Previous was 0',
     exact: 'Exact {0}', tokenParts: 'Token mix', uncached: 'Uncached input', cached: 'Cache read', cacheWrite: 'Cache write',
     output: 'Output', reasoning: 'Reasoning', outputPlain: 'Output (no reasoning)', input: 'Input',
@@ -118,11 +122,49 @@ export function formatChange(ratio, locale) {
   return { text: `${ratio > 0 ? '+' : '−'}${shown}%`, direction: ratio > 0 ? 'up' : 'down' };
 }
 
-/** Whether a change is good, bad or neutral: more latency or failures is bad, less is good. */
+/** Whether a change is good, bad or neutral: more latency or failures is bad; higher hit rate or throughput is good. */
 export function changeTone(key, direction) {
   if (!direction || direction === 'flat') return 'neutral';
   if (key === 'avgDurationMs' || key === 'failureRate') return direction === 'up' ? 'bad' : 'good';
+  if (key === 'cacheHitRate' || key === 'outputTokensPerSec') return direction === 'up' ? 'good' : 'bad';
   return 'neutral';
+}
+
+export function rowCacheHitRate(row) {
+  if (!row || typeof row !== 'object') return null;
+  if (typeof row.cacheHitRate === 'number' && Number.isFinite(row.cacheHitRate)) return row.cacheHitRate;
+  return typeof row.input === 'number' && row.input > 0 && typeof row.cached === 'number' ? row.cached / row.input : null;
+}
+
+export function rowOutputTps(row) {
+  if (!row || typeof row !== 'object') return null;
+  if (typeof row.outputTokensPerSec === 'number' && Number.isFinite(row.outputTokensPerSec)) return row.outputTokensPerSec;
+  if (typeof row.durationMs === 'number' && row.durationMs > 0 && typeof row.output === 'number' && row.output > 0) {
+    return Math.round((row.output / (row.durationMs / 1000)) * 10) / 10;
+  }
+  if (typeof row.avgDurationMs === 'number' && row.avgDurationMs > 0 && typeof row.durationRecorded === 'number' && row.durationRecorded > 0 && typeof row.output === 'number' && row.output > 0) {
+    return Math.round((row.output / ((row.avgDurationMs * row.durationRecorded) / 1000)) * 10) / 10;
+  }
+  return null;
+}
+
+export function rowTotalTps(row) {
+  if (!row || typeof row !== 'object') return null;
+  if (typeof row.totalTokensPerSec === 'number' && Number.isFinite(row.totalTokensPerSec)) return row.totalTokensPerSec;
+  if (typeof row.durationMs === 'number' && row.durationMs > 0 && typeof row.total === 'number' && row.total > 0) {
+    return Math.round((row.total / (row.durationMs / 1000)) * 10) / 10;
+  }
+  if (typeof row.avgDurationMs === 'number' && row.avgDurationMs > 0 && typeof row.durationRecorded === 'number' && row.durationRecorded > 0 && typeof row.total === 'number' && row.total > 0) {
+    return Math.round((row.total / ((row.avgDurationMs * row.durationRecorded) / 1000)) * 10) / 10;
+  }
+  return null;
+}
+
+export function formatThroughput(tps, locale) {
+  if (typeof tps !== 'number' || !Number.isFinite(tps) || tps <= 0) return null;
+  const shown = tps >= 1000 ? formatCount(tps, locale)
+    : tps.toLocaleString(numberLocale(locale), { maximumFractionDigits: tps < 100 ? 1 : 0 });
+  return `${shown} tok/s`;
 }
 
 /** A cost: "¥12.35" / "$0.0042" with the currency, or a plain number without one. */
@@ -139,12 +181,13 @@ export function formatCost(value, currency, locale) {
 /** Breakdown rows sorted by `key` (a number field or "name"); rows without the value go last. */
 export function sortUsageRows(rows, key = 'total', direction = 'desc', label = row => row.label ?? '') {
   const sign = direction === 'asc' ? 1 : -1;
+  const metric = (row, k) => (k === 'cacheHitRate' ? rowCacheHitRate(row) : k === 'outputTokensPerSec' ? rowOutputTps(row) : row[k]);
   return rows.slice().sort((a, b) => {
     if (key === 'name') {
       if ((a.key === NONE) !== (b.key === NONE)) return a.key === NONE ? 1 : -1;
       return sign * String(label(a)).localeCompare(String(label(b)));
     }
-    const x = a[key], y = b[key], missingX = typeof x !== 'number', missingY = typeof y !== 'number';
+    const x = metric(a, key), y = metric(b, key), missingX = typeof x !== 'number', missingY = typeof y !== 'number';
     if (missingX || missingY) return missingX === missingY ? 0 : missingX ? 1 : -1;
     return sign * (x - y) || b.total - a.total;
   });
@@ -273,11 +316,17 @@ function countNode(document, value, locale, className = 'rud-count', { interacti
   return node;
 }
 
+// Mount popovers inside the enclosing modal dialog popup when rendered inside one (so Base UI
+// inert/outside-pointer blocking never locks out the menu or date picker), otherwise <body>.
+function popoverHost(document, anchor) {
+  return anchor?.closest?.('[data-component="base-dialog-popup"], .sand-settings-dialog, dialog, [role="dialog"]') ?? document.body;
+}
+
 // A popover menu in the page's own style (not a native select): `items` are { label, hint,
 // selected, onSelect } or { heading }. Anchored below (or above) `anchor`; Escape, Tab, a click
 // outside, scrolling or resizing close it. Arrow keys move, Enter chooses.
 function openMenu(document, anchor, items, { label, className = '' } = {}) {
-  const window = document.defaultView;
+  const window = document.defaultView, host = popoverHost(document, anchor);
   const menu = el(document, 'div', { class: `rud-menu ${className}`, role: 'menu', 'aria-label': label, tabindex: -1 });
   const entries = [];
   for (const item of items) {
@@ -306,16 +355,40 @@ function openMenu(document, anchor, items, { label, className = '' } = {}) {
     else if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); close(); anchor.focus(); }
     else if (event.key === 'Tab') close();
   });
-  document.body.append(menu);
+  host.append(menu);
   anchor.setAttribute('aria-expanded', 'true');
-  place(window, anchor, menu);
+  place(window, anchor, menu, host);
   document.addEventListener('pointerdown', outside, true); window.addEventListener('resize', close); window.addEventListener('scroll', onScroll, true);
   (entries.find(entry => entry.getAttribute('aria-checked') === 'true') ?? entries[0])?.focus({ preventScroll: true });
-  return close;
+  return Object.assign(close, { anchor });
 }
-// Below the anchor, or above it when there is more room there; kept inside the window.
-function place(window, anchor, panel) {
-  const box = anchor.getBoundingClientRect(), width = panel.offsetWidth, height = panel.offsetHeight;
+// Below the anchor, or above it when there is more room there; kept inside the host/window.
+function place(window, anchor, panel, host) {
+  const box = anchor.getBoundingClientRect?.();
+  if (!box) return;
+  const width = panel.offsetWidth || 220, height = panel.offsetHeight || 260;
+  if (host && host !== anchor.ownerDocument?.body && typeof host.getBoundingClientRect === 'function') {
+    panel.style.position = 'absolute';
+    const hostRect = host.getBoundingClientRect();
+    const sx = host.offsetWidth && hostRect.width ? hostRect.width / host.offsetWidth : 1;
+    const sy = host.offsetHeight && hostRect.height ? hostRect.height / host.offsetHeight : 1;
+    const availW = host.clientWidth || host.offsetWidth || window.innerWidth;
+    const availH = host.clientHeight || host.offsetHeight || window.innerHeight;
+    const anchorLeft = (box.left - hostRect.left) / sx + (host.scrollLeft || 0);
+    const anchorTop = (box.top - hostRect.top) / sy + (host.scrollTop || 0);
+    const anchorBottom = (box.bottom - hostRect.top) / sy + (host.scrollTop || 0);
+    const viewTop = host.scrollTop || 0;
+    const below = viewTop + availH - anchorBottom - 8;
+    const above = anchorTop - viewTop - 8;
+    const up = below < Math.min(height, 240) && above > below;
+    const maxH = Math.max(160, Math.min(420, up ? above : below) - 4);
+    panel.style.maxHeight = `${maxH}px`;
+    const minLeft = (host.scrollLeft || 0) + 8;
+    const maxLeft = Math.max(minLeft, (host.scrollLeft || 0) + availW - width - 8);
+    panel.style.left = `${Math.max(minLeft, Math.min(anchorLeft, maxLeft))}px`;
+    panel.style.top = up ? `${Math.max(viewTop + 8, anchorTop - 6 - Math.min(height, maxH))}px` : `${anchorBottom + 6}px`;
+    return;
+  }
   const below = window.innerHeight - box.bottom - 8, above = box.top - 8, up = below < Math.min(height, 240) && above > below;
   panel.style.maxHeight = `${Math.max(160, Math.min(420, up ? above : below) - 4)}px`;
   panel.style.left = `${Math.max(8, Math.min(box.left, window.innerWidth - width - 8))}px`;
@@ -325,7 +398,7 @@ function place(window, anchor, panel) {
 // The custom range picker: one month, a click picks the start and a second click the end
 // (either order), days after `today` are disabled. Calls onApply(from, to).
 function openRangePicker(document, anchor, { from, to, today, locale, onApply }) {
-  const window = document.defaultView, text = textFor(locale), zh = usageLanguage(locale) === 'zh';
+  const window = document.defaultView, host = popoverHost(document, anchor), text = textFor(locale), zh = usageLanguage(locale) === 'zh';
   let start = from ?? null, end = to ?? null, hover = null;
   let [year, month] = dateParts(end ?? today);
   const panel = el(document, 'div', { class: 'rud-menu rud-picker', role: 'dialog', 'aria-label': text.ranges.custom, tabindex: -1 });
@@ -376,12 +449,12 @@ function openRangePicker(document, anchor, { from, to, today, locale, onApply })
   const outside = event => { if (!panel.contains(event.target) && !anchor.contains(event.target)) close(); };
   panel.addEventListener('keydown', event => { if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); close(); anchor.focus(); } });
   draw();
-  document.body.append(panel);
+  host.append(panel);
   anchor.setAttribute('aria-expanded', 'true');
-  place(window, anchor, panel);
+  place(window, anchor, panel, host);
   document.addEventListener('pointerdown', outside, true); window.addEventListener('resize', close);
   panel.focus({ preventScroll: true });
-  return close;
+  return Object.assign(close, { anchor });
 }
 
 // ------------------------------------------------------------------------------- charts
@@ -504,10 +577,11 @@ function ringChart(document, rows, total, { size = 148, limit = 6, colorOf, cent
  * called). `exportCsv(query)` returns { filename, csv } or is missing (no export button).
  * Returns { refresh, destroy }.
  */
-export function mountUsageDashboard(root, { load, exportCsv, locale, range = defaultRangeFor(), onUnsupported, now = () => new Date() } = {}) {
+export function mountUsageDashboard(root, { load, exportCsv, locale, range = defaultRangeFor(), initialFilters = {}, onUnsupported, now = () => new Date() } = {}) {
   const document = root.ownerDocument, window = document.defaultView, text = textFor(locale);
   const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
-  const state = { range, from: null, to: null, filters: {}, offset: 0, trend: 'model', dimension: 'model', sort: { key: 'total', direction: 'desc' },
+  const state = { range, from: null, to: null, filters: { ...(initialFilters && typeof initialFilters === 'object' ? initialFilters : {}) },
+    offset: 0, trend: 'model', dimension: 'model', sort: { key: 'total', direction: 'desc' },
     report: null, loading: false, error: null, generation: 0, width: 0, exporting: false, notice: null };
   let closeMenu = null, tipNode = null, destroyed = false;
   const view = el(document, 'div', { class: 'rok-usage-view rud', 'data-state': 'loading' });
@@ -550,7 +624,10 @@ export function mountUsageDashboard(root, { load, exportCsv, locale, range = def
         ? formatSpan(state.from, state.to, locale, (state.report?.today ?? '').slice(0, 4)) : text.ranges[id]));
       button.addEventListener('click', () => {
         if (id === 'custom') {
+          const sameOpen = closeMenu?.anchor === button && button.getAttribute('aria-expanded') === 'true';
           closeMenu?.();
+          closeMenu = null;
+          if (sameOpen) return;
           const today = state.report?.today ?? isoToday();
           closeMenu = openRangePicker(document, button, { from: state.from, to: state.to, today, locale,
             onApply: (from, to) => { state.range = 'custom'; state.from = from; state.to = to; state.offset = 0; void fetchReport(); } });
@@ -568,7 +645,12 @@ export function mountUsageDashboard(root, { load, exportCsv, locale, range = def
       event.preventDefault(); buttons[(at + (event.key === 'ArrowRight' ? 1 : -1) + buttons.length) % buttons.length].focus();
     });
     const filter = el(document, 'button', { type: 'button', class: 'rud-button', 'aria-haspopup': 'menu', 'aria-expanded': 'false' }, icon(document, 'filter'), el(document, 'span', {}, text.filter));
-    filter.addEventListener('click', () => openFilterMenu(filter));
+    filter.addEventListener('click', () => {
+      const sameOpen = closeMenu?.anchor === filter && filter.getAttribute('aria-expanded') === 'true';
+      closeMenu?.();
+      closeMenu = null;
+      if (!sameOpen) openFilterMenu(filter);
+    });
     const actions = [filter];
     if (exportCsv) {
       const button = el(document, 'button', { type: 'button', class: 'rud-button', disabled: state.exporting || !state.report?.requests?.total },
@@ -619,7 +701,9 @@ export function mountUsageDashboard(root, { load, exportCsv, locale, range = def
     const value = formatChange(ratio, locale);
     if (!value) return null;
     const before = report.previousTotals?.[key];
-    const previous = key === 'avgDurationMs' ? formatDuration(before, locale) : key === 'failureRate' ? formatPercent(before, locale)
+    const previous = key === 'avgDurationMs' ? formatDuration(before, locale)
+      : key === 'failureRate' || key === 'cacheHitRate' ? formatPercent(before, locale)
+      : key === 'outputTokensPerSec' ? formatThroughput(before, locale)
       : key === 'cost' ? formatCost(before, report.currency, locale) : formatExactCount(before, locale);
     return el(document, 'span', { class: `rud-change rud-${changeTone(key, value.direction)} rud-${value.direction}`, title: fill(text.vsPrevious, previous ?? '—') },
       value.direction === 'flat' ? null : el(document, 'svg', { class: 'rud-change-arrow', viewBox: '0 0 10 10', width: 10, height: 10, 'aria-hidden': 'true' },
@@ -633,13 +717,17 @@ export function mountUsageDashboard(root, { load, exportCsv, locale, range = def
         changeKey ? change(changeKey) : null),
       sub ? el(document, 'div', { class: 'rud-hero-stat-sub' }, sub) : null);
   }
-  // Magpie-style top band: requests leads as the hero figure; the five remaining metrics sit in a compact secondary column.
+  // Unified mobile-style KPI cards + hero: requests leads, then 6 compact metric cards (including hit rate, throughput, latency).
   function hero() {
     const report = state.report, totals = report.totals;
     const partial = (count, all) => count && count < all ? fill(text.recordedOf, formatExactCount(count, locale), formatExactCount(all, locale)) : null;
     const costValue = report.priced ? formatCost(totals.cost ?? 0, report.currency, locale) : null;
     const latency = formatDuration(totals.avgDurationMs, locale), failure = formatPercent(totals.failureRate, locale);
-    const hitRate = formatPercent(totals.cacheHitRate, locale);
+    const hitRate = formatPercent(rowCacheHitRate(totals), locale);
+    const outTps = formatThroughput(rowOutputTps(totals), locale), totalTps = formatThroughput(rowTotalTps(totals), locale);
+    const p50 = formatDuration(totals.p50DurationMs, locale), p95 = formatDuration(totals.p95DurationMs, locale);
+    const latencySub = [p50 ? fill(text.p50, p50) : null, p95 ? fill(text.p95, p95) : null, partial(totals.durationRecorded, totals.requests)].filter(Boolean).join(' · ') || null;
+    const tpsSub = totalTps ? fill(text.totalTpsSub, totalTps) : null;
     const primary = el(document, 'div', { class: 'rud-hero-main', 'data-stat': 'requests' },
       el(document, 'div', { class: 'rud-hero-label' }, text.requests),
       el(document, 'div', { class: 'rud-hero-figure' },
@@ -654,16 +742,20 @@ export function mountUsageDashboard(root, { load, exportCsv, locale, range = def
         muted: !costValue, changeKey: costValue ? 'cost' : null,
         sub: costValue && totals.costRecorded < totals.requests ? fill(text.costPartial, formatExactCount(totals.costRecorded, locale), formatExactCount(totals.requests, locale)) : null,
       }),
-      heroStat('latency', text.latency, latency ?? text.notRecorded, {
-        changeKey: 'avgDurationMs', muted: !latency, sub: partial(totals.durationRecorded, totals.requests),
+      heroStat('latency', text.latencyTitle, latency ?? text.notRecorded, {
+        changeKey: 'avgDurationMs', muted: !latency, sub: latencySub,
       }),
       heroStat('failure', text.failure, failure ?? text.notRecorded, {
         changeKey: 'failureRate', muted: !failure,
         sub: failure ? [fill(text.failedCount, formatExactCount(totals.failed, locale)), partial(totals.statusRecorded, totals.requests)].filter(Boolean).join(' · ') : null,
       }),
       heroStat('hit', text.hitRate, hitRate ?? '—', {
-        muted: !hitRate, changeKey: null,
+        muted: !hitRate, changeKey: 'cacheHitRate',
         sub: `${text.cached} ${formatCount(totals.cached, locale)} / ${text.input} ${formatCount(totals.input, locale)}`,
+      }),
+      heroStat('throughput', text.throughput, outTps ?? text.notRecorded, {
+        muted: !outTps, changeKey: 'outputTokensPerSec',
+        sub: tpsSub,
       }),
     ]);
     return el(document, 'section', { class: 'rud-hero', 'aria-label': text.title },
@@ -779,7 +871,8 @@ export function mountUsageDashboard(root, { load, exportCsv, locale, range = def
     const colorOf = row => dimension === 'model' ? `rud-s${series(row.key)}` : `rud-s${rank.get(row.key) ?? 0}`;
     const ring = ringChart(document, rows, report.totals.total, { colorOf: row => colorOf(row), centerValue: countNode(document, report.totals.total, locale, 'rud-count rud-ring-value'),
       centerLabel: text.tokensUnit, size: state.width && state.width < 520 ? 128 : 148 });
-    const columns = [['name', text.name], ['share', text.share], ['total', text.tokens], ['requests', text.requests], ['avgDurationMs', text.avgLatency],
+    const columns = [['name', text.name], ['share', text.share], ['total', text.tokens], ['requests', text.requests],
+      ['cacheHitRate', text.hitShort], ['outputTokensPerSec', text.tps], ['avgDurationMs', text.avgLatency],
       ['failureRate', text.failRate], ...(report.priced ? [['cost', text.cost]] : [])];
     const head = el(document, 'div', { class: 'rud-table-head', role: 'row' }, columns.map(([key, name]) => {
       const sorted = state.sort.key === key;
@@ -795,9 +888,21 @@ export function mountUsageDashboard(root, { load, exportCsv, locale, range = def
     const largest = Math.max(1, ...rows.map(row => row.total));
     const body = sorted.map((row, index) => {
       const active = state.filters[dimension] === row.key;
-      const meta = [fill(text.requestsUnit, formatExactCount(row.requests, locale)), `${text.avgLatency} ${formatDuration(row.avgDurationMs, locale) ?? text.notRecorded}`,
-        `${text.failRate} ${formatPercent(row.failureRate, locale) ?? text.notRecorded}`, report.priced ? formatCost(row.cost, report.currency, locale) : null].filter(Boolean).join(' · ');
-      const item = el(document, 'div', { class: `rud-table-row${active ? ' rud-active' : ''}`, role: 'row', tabindex: 0, 'data-key': row.key, 'data-meta': meta,
+      const hitStr = formatPercent(rowCacheHitRate(row), locale) ?? text.notRecorded;
+      const tpsStr = formatThroughput(rowOutputTps(row), locale) ?? text.notRecorded;
+      const latStr = formatDuration(row.avgDurationMs, locale) ?? text.notRecorded;
+      const p50Str = formatDuration(row.p50DurationMs, locale);
+      const p95Str = formatDuration(row.p95DurationMs, locale);
+      const latTip = [latStr, p50Str ? fill(text.p50, p50Str) : null, p95Str ? fill(text.p95, p95Str) : null].filter(Boolean).join(' · ');
+      const metaItems = [
+        fill(text.requestsUnit, formatExactCount(row.requests, locale)),
+        `${text.hitShort} ${hitStr}`,
+        `${text.tps} ${tpsStr}`,
+        `${text.avgLatency} ${latStr}${p95Str ? ` (${fill(text.p95, p95Str)})` : ''}`,
+        `${text.failRate} ${formatPercent(row.failureRate, locale) ?? text.notRecorded}`,
+        report.priced ? formatCost(row.cost, report.currency, locale) : null,
+      ].filter(Boolean);
+      const item = el(document, 'div', { class: `rud-table-row${active ? ' rud-active' : ''}`, role: 'row', tabindex: 0, 'data-key': row.key, 'data-meta': metaItems.join(' · '),
         title: fill(text.filterBy, `${text.dims[dimension]}：${label(row)}`), style: { '--rud-i': String(index) } },
       el(document, 'div', { class: 'rud-cell rud-col-name', role: 'cell' }, el(document, 'i', { class: `rud-swatch ${colorOf(row)}`, 'aria-hidden': 'true' }),
         el(document, 'span', { class: `rud-name${dimension === 'model' && row.key !== NONE ? ' rud-mono' : ''}${row.key === NONE ? ' rud-missing' : ''}`, title: label(row) }, label(row))),
@@ -806,9 +911,12 @@ export function mountUsageDashboard(root, { load, exportCsv, locale, range = def
         el(document, 'span', { class: 'rud-share-text' }, formatPercent(row.share, locale) ?? '0%')),
       el(document, 'div', { class: 'rud-cell rud-col-total', role: 'cell' }, countNode(document, row.total, locale, 'rud-count', { interactive: false })),
       el(document, 'div', { class: 'rud-cell rud-col-requests', role: 'cell' }, countNode(document, row.requests, locale, 'rud-count', { interactive: false })),
-      el(document, 'div', { class: `rud-cell rud-col-avgDurationMs${row.avgDurationMs === null ? ' rud-missing' : ''}`, role: 'cell' }, formatDuration(row.avgDurationMs, locale) ?? text.notRecorded),
+      el(document, 'div', { class: `rud-cell rud-col-cacheHitRate${hitStr === text.notRecorded ? ' rud-missing' : ''}`, role: 'cell' }, hitStr),
+      el(document, 'div', { class: `rud-cell rud-col-outputTokensPerSec${tpsStr === text.notRecorded ? ' rud-missing' : ''}`, role: 'cell' }, tpsStr),
+      el(document, 'div', { class: `rud-cell rud-col-avgDurationMs${row.avgDurationMs === null ? ' rud-missing' : ''}`, role: 'cell', title: latTip }, latStr),
       el(document, 'div', { class: `rud-cell rud-col-failureRate${row.failureRate === null ? ' rud-missing' : row.failureRate >= 0.05 ? ' rud-warn' : ''}`, role: 'cell' }, formatPercent(row.failureRate, locale) ?? text.notRecorded),
-      report.priced ? el(document, 'div', { class: `rud-cell rud-col-cost${row.cost === null ? ' rud-missing' : ''}`, role: 'cell' }, formatCost(row.cost, report.currency, locale) ?? text.notRecorded) : null);
+      report.priced ? el(document, 'div', { class: `rud-cell rud-col-cost${row.cost === null ? ' rud-missing' : ''}`, role: 'cell' }, formatCost(row.cost, report.currency, locale) ?? text.notRecorded) : null,
+      el(document, 'div', { class: 'rud-row-meta' }, metaItems.map(m => el(document, 'span', { class: 'rud-meta-pill' }, m))));
       const choose = () => setFilter(dimension, active ? null : row.key);
       item.addEventListener('click', choose);
       item.addEventListener('keydown', event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); choose(); } });
@@ -842,19 +950,33 @@ export function mountUsageDashboard(root, { load, exportCsv, locale, range = def
       const tokens = el(document, 'span', { class: 'rud-req-tokens', title: `${text.input} ${formatExactCount(item.input, locale)}（${text.cached} ${formatExactCount(item.cached, locale)}）· ${text.output} ${formatExactCount(item.output, locale)}${item.reasoning ? `（${text.reasoning} ${formatExactCount(item.reasoning, locale)}）` : ''}` },
         el(document, 'strong', {}, formatCount(item.total, locale)),
         el(document, 'span', { class: 'rud-req-io' }, `${formatCount(item.input, locale)} / ${formatCount(item.output, locale)}`));
-      const meta = [time.short, item.agent ?? text.notRecorded, item.kind ? kindLabel(item.kind, locale) : null, formatDuration(item.durationMs, locale)].filter(Boolean).join(' · ');
-      return el(document, 'div', { class: `rud-req${status === 'error' ? ' rud-req-error' : ''}`, role: 'row', 'data-meta': meta, style: { '--rud-i': String(index) } },
+      const hitStr = formatPercent(rowCacheHitRate(item), locale);
+      const tpsStr = formatThroughput(rowOutputTps(item), locale);
+      const totalTpsStr = formatThroughput(rowTotalTps(item), locale);
+      const durStr = formatDuration(item.durationMs, locale);
+      const metaItems = [
+        time.short,
+        item.agent ?? text.notRecorded,
+        item.kind ? kindLabel(item.kind, locale) : null,
+        `${text.hitShort} ${hitStr ?? text.notRecorded}`,
+        `${text.tps} ${tpsStr ?? text.notRecorded}`,
+        `${text.duration} ${durStr ?? text.notRecorded}`,
+      ].filter(Boolean);
+      return el(document, 'div', { class: `rud-req${status === 'error' ? ' rud-req-error' : ''}`, role: 'row', 'data-meta': metaItems.join(' · '), style: { '--rud-i': String(index) } },
         el(document, 'div', { class: 'rud-cell rud-req-time', role: 'cell', title: time.full }, time.short),
         el(document, 'div', { class: 'rud-cell rud-req-bot', role: 'cell' }, item.agent ? el(document, 'span', { title: item.agent }, item.agent) : missing()),
         el(document, 'div', { class: 'rud-cell rud-req-kind', role: 'cell' }, item.kind ? el(document, 'span', { class: 'rud-tag' }, kindLabel(item.kind, locale)) : missing()),
         el(document, 'div', { class: 'rud-cell rud-req-model', role: 'cell' }, item.model ? el(document, 'span', { class: 'rud-mono', title: [item.model, item.profile, item.provider].filter(Boolean).join(' · ') }, item.model) : missing()),
         el(document, 'div', { class: 'rud-cell rud-req-total', role: 'cell' }, tokens),
-        el(document, 'div', { class: 'rud-cell rud-req-duration', role: 'cell' }, formatDuration(item.durationMs, locale) ?? missing()),
-        el(document, 'div', { class: 'rud-cell rud-req-status', role: 'cell' }, badge));
+        el(document, 'div', { class: 'rud-cell rud-req-hit', role: 'cell' }, hitStr ?? missing()),
+        el(document, 'div', { class: 'rud-cell rud-req-tps', role: 'cell', title: totalTpsStr ? fill(text.totalTpsSub, totalTpsStr) : undefined }, tpsStr ?? missing()),
+        el(document, 'div', { class: 'rud-cell rud-req-duration', role: 'cell' }, durStr ?? missing()),
+        el(document, 'div', { class: 'rud-cell rud-req-status', role: 'cell' }, badge),
+        el(document, 'div', { class: 'rud-row-meta' }, metaItems.map(m => el(document, 'span', { class: 'rud-meta-pill' }, m))));
     });
     const head = el(document, 'div', { class: 'rud-req rud-req-head', role: 'row' },
-      [text.time, text.bot, text.scene, text.model, text.tokens, text.duration, text.state].map((name, index) =>
-        el(document, 'div', { class: `rud-cell ${['rud-req-time', 'rud-req-bot', 'rud-req-kind', 'rud-req-model', 'rud-req-total', 'rud-req-duration', 'rud-req-status'][index]}`, role: 'columnheader' }, name)));
+      [text.time, text.bot, text.scene, text.model, text.tokens, text.hitShort, text.tps, text.duration, text.state].map((name, index) =>
+        el(document, 'div', { class: `rud-cell ${['rud-req-time', 'rud-req-bot', 'rud-req-kind', 'rud-req-model', 'rud-req-total', 'rud-req-hit', 'rud-req-tps', 'rud-req-duration', 'rud-req-status'][index]}`, role: 'columnheader' }, name)));
     const first = page.total ? page.offset + 1 : 0, last = Math.min(page.total, page.offset + items.length);
     const pager = el(document, 'div', { class: 'rud-pager' },
       el(document, 'span', { class: 'rud-pager-text' }, fill(text.page, formatExactCount(first, locale), formatExactCount(last, locale), formatExactCount(page.total, locale))),
@@ -959,6 +1081,12 @@ export function mountUsageDashboard(root, { load, exportCsv, locale, range = def
   void fetchReport();
   return {
     refresh: () => fetchReport(),
+    setFilterState: ({ range: nextRange, filters: nextFilters } = {}) => {
+      if (nextRange && USAGE_RANGE_IDS.includes(nextRange)) state.range = nextRange;
+      if (nextFilters && typeof nextFilters === 'object') state.filters = { ...nextFilters };
+      state.offset = 0;
+      return fetchReport();
+    },
     destroy: () => { destroyed = true; closeMenu?.(); resize.disconnect(); root.replaceChildren(); },
   };
 }

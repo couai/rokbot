@@ -4,8 +4,8 @@ import { check, hash, secret } from './security.mjs';
 import { VoiceSession } from './voice-session.mjs';
 
 export class Voice {
-  constructor({ config, speech, synthesis, hostCall, auth, connections }) {
-    Object.assign(this, { config, speech, synthesis, hostCall, auth, connections });
+  constructor({ config, speech, synthesis, hostCall, auth, connections, canUseVoice = null }) {
+    Object.assign(this, { config, speech, synthesis, hostCall, auth, connections, canUseVoice });
     this.tickets = new Map(); this.sessions = new Map();
     this.websockets = new WebSocketServer({ noServer: true, maxPayload: 256 * 1024, perMessageDeflate: false,
       handleProtocols: protocols => [...protocols].find(value => value.startsWith('xai-client-secret.')) ?? false });
@@ -31,6 +31,9 @@ export class Voice {
     const key = hash(credentials[0].slice('xai-client-secret.'.length)), ticket = this.tickets.get(key);
     const device = ticket && this.auth.device(ticket.deviceId);
     check(ticket && ticket.expiresAt > Date.now() && device, 401, 'Voice credential expired');
+    if (this.canUseVoice) {
+      check(this.canUseVoice(device), 403, '管理员已关闭该账号的语音权限');
+    }
     const localDesktop = device.platform === 'desktop' && ['null', 'file://'].includes(request.headers.origin);
     check(!request.headers.origin || request.headers.origin === ticket.origin || localDesktop, 403, 'Voice origin does not match');
     check(this.sessions.size < 4 && !this.sessions.has(ticket.deviceId), 409, 'A voice call is already active');

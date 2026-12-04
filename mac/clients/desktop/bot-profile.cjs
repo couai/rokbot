@@ -50,6 +50,27 @@
       notRoutedWith: name => `跟随默认模型（${name}）`, statusTitle: '模型与状态',
       noUsage: '暂无用量记录', loading: '加载中…', activeCount: n => `${n} 已开启`,
       notifyCaption: 'Bot 完成任务或需要你处理时通知你',
+      tasksProactiveTitle: '任务进度与主动互动',
+      viewTasks: '查看任务进度',
+      tasksCount: n => (n > 0 ? `${n} 个进行中` : '暂无进行中'),
+      proactivePersona: '人设适配',
+      proactiveMode: '主动模式',
+      proactiveStyle: '互动风格',
+      proactiveHint: '主动互动提示（可选）',
+      proactiveSave: '保存',
+      proactiveTest: '立即测试互动',
+      proactiveSaved: '已保存',
+      proactiveSilent: '评估后保持静默',
+      modeInherit: '跟随默认',
+      modeFull: '完整主动互动',
+      modeTaskOnly: '仅任务节点汇报',
+      modeOff: '关闭',
+      styleAuto: '跟随人设自动适配',
+      styleExecutive: '执行助理',
+      styleCompanion: '温暖伙伴',
+      styleCoach: '督促教练',
+      styleResearcher: '情报研究',
+      styleConcise: '极简克制',
     },
     en: {
       back: 'Back', details: 'Bot details', edit: 'Edit', intro: 'About', model: 'Model',
@@ -60,6 +81,27 @@
       notRoutedWith: name => `Follows default (${name})`, statusTitle: 'Model & status',
       noUsage: 'No usage recorded yet', loading: 'Loading…', activeCount: n => `${n} active`,
       notifyCaption: 'Notify when this Bot finishes a task or needs your input',
+      tasksProactiveTitle: 'Tasks & Proactive',
+      viewTasks: 'View task progress',
+      tasksCount: n => (n > 0 ? `${n} active` : 'None active'),
+      proactivePersona: 'Persona style',
+      proactiveMode: 'Mode',
+      proactiveStyle: 'Interaction style',
+      proactiveHint: 'Custom proactive hint (optional)',
+      proactiveSave: 'Save',
+      proactiveTest: 'Test check-in',
+      proactiveSaved: 'Saved',
+      proactiveSilent: 'Stayed silent',
+      modeInherit: 'Inherit default',
+      modeFull: 'Full proactive',
+      modeTaskOnly: 'Task milestones only',
+      modeOff: 'Off',
+      styleAuto: 'Auto-adapt from persona',
+      styleExecutive: 'Executive Assistant',
+      styleCompanion: 'Warm Companion',
+      styleCoach: 'Accountability Coach',
+      styleResearcher: 'Research Analyst',
+      styleConcise: 'Minimal & Quiet',
     },
   };
 
@@ -126,6 +168,12 @@
     setNotify,
     usage,
     modelConfig,
+    openSettings,
+    getTaskProgress,
+    getProactiveSettings,
+    saveProactiveSettings,
+    triggerProactive,
+    openTaskDrawer,
   } = {}) {
     if (!doc || !win) return { open() { return false; }, close() {}, setLocale() {}, get isOpen() { return false; }, get botId() { return ''; }, destroy() {} };
 
@@ -278,11 +326,13 @@
     async function load() {
       const id = state?.botId;
       const seq = ++loadSeq;
-      const [agentRes, automationRes, usageRes, modelRes] = await Promise.allSettled([
+      const [agentRes, automationRes, usageRes, modelRes, taskRes, proactiveRes] = await Promise.allSettled([
         id ? agentOf(id) : Promise.resolve(null),
         id ? automationsOf(id) : Promise.resolve(null),
         usageOf(),
         modelOf(),
+        id && typeof getTaskProgress === 'function' ? getTaskProgress(id) : Promise.resolve(null),
+        typeof getProactiveSettings === 'function' ? getProactiveSettings() : Promise.resolve(null),
       ]);
       if (!state || seq !== loadSeq || state.botId !== id) return;
       const agent = agentRes.status === 'fulfilled' ? (agentRes.value?.agent ?? agentRes.value) : null;
@@ -307,6 +357,14 @@
         state.model = modelSummary(cfg, id);
         state.defaultModel = defaultModelName(cfg);
       }
+      if (taskRes.status === 'fulfilled' && taskRes.value?.snapshot) {
+        const snap = taskRes.value.snapshot;
+        state.openTasks = (snap.tasks ?? []).filter(t => t.status !== 'done' && t.status !== 'canceled').length;
+      }
+      if (proactiveRes.status === 'fulfilled' && proactiveRes.value) {
+        state.proactiveAll = proactiveRes.value.settings ?? null;
+        state.proactiveBot = (proactiveRes.value.bots ?? []).find(b => b?.agentId === id) ?? null;
+      }
       state.loaded = true;
       render();
     }
@@ -314,6 +372,69 @@
     function setOverlayVisible(visible) {
       if (root) root.hidden = !visible;
       doc.documentElement.classList.toggle(OPEN_CLASS, Boolean(visible && state));
+    }
+
+    function bindControls() {
+      if (!root) return;
+      root.querySelector('.rokbot-bot-details__back')?.addEventListener('click', close);
+      for (const button of root.querySelectorAll('[data-bot-action]')) {
+        button?.addEventListener('click', () => run(button.getAttribute('data-bot-action')));
+      }
+      const modeEl = root.querySelector('[data-bot-proactive="mode"]');
+      const styleEl = root.querySelector('[data-bot-proactive="style"]');
+      const hintEl = root.querySelector('[data-bot-proactive="hint"]');
+      for (const el of [modeEl, styleEl, hintEl]) {
+        el?.addEventListener('input', () => { el.dataset.dirty = '1'; });
+        el?.addEventListener('change', () => { el.dataset.dirty = '1'; });
+      }
+      root.querySelector('[data-bot-proactive="save"]')?.addEventListener('click', () => {
+        const id = state?.botId;
+        if (!id || typeof saveProactiveSettings !== 'function') return;
+        const s = t();
+        const current = state.proactiveAll ?? { defaults: {}, bots: {} };
+        const nextBots = { ...(current.bots ?? {}) };
+        nextBots[id] = {
+          ...(nextBots[id] ?? {}),
+          mode: modeEl?.value || 'inherit',
+          styleOverride: styleEl?.value || 'auto',
+          customHint: String(hintEl?.value || '').trim(),
+        };
+        setText('[data-bot-proactive="status"]', '…');
+        void saveProactiveSettings({ defaults: current.defaults, bots: nextBots }).then((res) => {
+          if (res?.settings) state.proactiveAll = res.settings;
+          const updatedBot = (res?.bots ?? []).find(b => b?.agentId === id);
+          if (updatedBot) state.proactiveBot = updatedBot;
+          if (modeEl) modeEl.dataset.dirty = '';
+          if (styleEl) styleEl.dataset.dirty = '';
+          if (hintEl) hintEl.dataset.dirty = '';
+          setText('[data-bot-proactive="status"]', s.proactiveSaved);
+          render();
+        }).catch(() => {});
+      });
+      root.querySelector('[data-bot-proactive="test"]')?.addEventListener('click', () => {
+        const id = state?.botId;
+        if (!id || typeof triggerProactive !== 'function') return;
+        const s = t();
+        setText('[data-bot-proactive="status"]', '…');
+        void triggerProactive(id, { promptHint: String(hintEl?.value || '').trim() }).then((res) => {
+          setText('[data-bot-proactive="status"]', res?.decision === 'sent' ? (res.preview || s.proactiveSaved) : s.proactiveSilent);
+        }).catch(() => {});
+      });
+      const toggle = root.querySelector('[data-bot-toggle="notify"]');
+      toggle?.addEventListener('click', () => {
+        const next = toggle.getAttribute('aria-checked') !== 'true';
+        toggle.setAttribute('aria-checked', String(next));
+        if (state) state.notify = next;
+        const id = state?.botId;
+        if (id) {
+          Promise.resolve(notifySet(id, next)).catch(() => {
+            if (state && state.botId === id) {
+              state.notify = !next;
+              toggle.setAttribute('aria-checked', String(!next));
+            }
+          });
+        }
+      });
     }
 
     function mount() {
@@ -331,25 +452,7 @@
       root.setAttribute(BODY_ATTR, '1');
       root.innerHTML = template();
       inner.appendChild(root);
-      root.querySelector('.rokbot-bot-details__back')?.addEventListener('click', close);
-      for (const button of root.querySelectorAll('[data-bot-action]')) {
-        button?.addEventListener('click', () => run(button.getAttribute('data-bot-action')));
-      }
-      const toggle = root.querySelector('[data-bot-toggle="notify"]');
-      toggle?.addEventListener('click', () => {
-        const next = toggle.getAttribute('aria-checked') !== 'true';
-        toggle.setAttribute('aria-checked', String(next));
-        if (state) state.notify = next;
-        const id = state?.botId;
-        if (id) {
-          Promise.resolve(notifySet(id, next)).catch(() => {
-            if (state && state.botId === id) {
-              state.notify = !next;
-              toggle.setAttribute('aria-checked', String(!next));
-            }
-          });
-        }
-      });
+      bindControls();
       setOverlayVisible(true);
       return true;
     }
@@ -425,13 +528,56 @@
           <div class="rokbot-bot-details__section">
             <h3 class="rokbot-bot-details__heading">${s.statusTitle}</h3>
             <div class="rokbot-bot-details__facts">
-              <div class="rokbot-bot-details__fact" data-bot-fact="model">
+              <button type="button" class="rokbot-bot-details__fact rokbot-bot-details__fact--interactive" data-bot-fact="model" data-bot-action="model">
                 <span class="rokbot-bot-details__fact-icon">${ICON.model}</span>
-                <span class="rokbot-bot-details__fact-body"><span class="rokbot-bot-details__fact-label">${s.model}</span><span class="rokbot-bot-details__fact-value"></span></span>
-              </div>
-              <div class="rokbot-bot-details__fact" data-bot-fact="usage">
+                <span class="rokbot-bot-details__fact-body"><span class="rokbot-bot-details__fact-label">${s.model}</span><span class="rokbot-bot-details__fact-value"></span></span>${ICON.chevron}
+              </button>
+              <button type="button" class="rokbot-bot-details__fact rokbot-bot-details__fact--interactive" data-bot-fact="usage" data-bot-action="usage">
                 <span class="rokbot-bot-details__fact-icon">${ICON.usage}</span>
-                <span class="rokbot-bot-details__fact-body"><span class="rokbot-bot-details__fact-label">${s.usage}</span><span class="rokbot-bot-details__fact-value"></span></span>
+                <span class="rokbot-bot-details__fact-body"><span class="rokbot-bot-details__fact-label">${s.usage}</span><span class="rokbot-bot-details__fact-value"></span></span>${ICON.chevron}
+              </button>
+            </div>
+          </div>
+          <div class="rokbot-bot-details__section">
+            <h3 class="rokbot-bot-details__heading">${s.tasksProactiveTitle}</h3>
+            <div class="rokbot-bot-details__card">
+              <button type="button" class="rokbot-bot-details__row" data-bot-action="tasks">
+                <span class="rokbot-bot-details__row-icon">${ICON.routines}</span>
+                <span class="rokbot-bot-details__row-label">${s.viewTasks}</span>
+                <span class="rokbot-bot-details__row-meta" data-bot-meta="tasks"></span>${ICON.chevron}
+              </button>
+              <div class="rokbot-bot-details__proactive-box">
+                <div class="rokbot-bot-details__proactive-persona">
+                  <span>${s.proactivePersona}</span>
+                  <strong data-bot-proactive="persona">—</strong>
+                </div>
+                <div class="rokbot-bot-details__proactive-tone" data-bot-proactive="tone"></div>
+                <div class="rokbot-bot-details__proactive-fields">
+                  <label><span>${s.proactiveMode}</span>
+                    <select data-bot-proactive="mode">
+                      <option value="inherit">${s.modeInherit}</option>
+                      <option value="full">${s.modeFull}</option>
+                      <option value="task_only">${s.modeTaskOnly}</option>
+                      <option value="off">${s.modeOff}</option>
+                    </select>
+                  </label>
+                  <label><span>${s.proactiveStyle}</span>
+                    <select data-bot-proactive="style">
+                      <option value="auto">${s.styleAuto}</option>
+                      <option value="executive">${s.styleExecutive}</option>
+                      <option value="companion">${s.styleCompanion}</option>
+                      <option value="coach">${s.styleCoach}</option>
+                      <option value="researcher">${s.styleResearcher}</option>
+                      <option value="concise">${s.styleConcise}</option>
+                    </select>
+                  </label>
+                </div>
+                <input type="text" class="rokbot-bot-details__proactive-hint" data-bot-proactive="hint" placeholder="${s.proactiveHint}" maxlength="500" />
+                <div class="rokbot-bot-details__proactive-actions">
+                  <button type="button" class="rokbot-bot-details__pill-btn" data-bot-proactive="save">${s.proactiveSave}</button>
+                  <button type="button" class="rokbot-bot-details__pill-btn rokbot-bot-details__pill-btn--primary" data-bot-proactive="test">${s.proactiveTest}</button>
+                  <span class="rokbot-bot-details__proactive-status" data-bot-proactive="status"></span>
+                </div>
               </div>
             </div>
           </div>
@@ -523,13 +669,63 @@
       setText('[data-bot-fact="usage"] .rokbot-bot-details__fact-value', usageText);
 
       setText('[data-bot-meta="routines"]', typeof state.routines === 'number' ? s.activeCount(state.routines) : '');
+      setText('[data-bot-meta="tasks"]', typeof state.openTasks === 'number' ? s.tasksCount(state.openTasks) : '');
       const computerStatus = doc.querySelector('.sand-computer-card__status')?.textContent?.trim() || s.idle;
       setText('[data-bot-meta="computer"]', computerStatus);
       root.querySelector('[data-bot-toggle="notify"]')?.setAttribute('aria-checked', String(state.notify !== false));
+
+      const botCfg = state.proactiveAll?.bots?.[state.botId] ?? {};
+      const persona = state.proactiveBot?.persona ?? {};
+      const isZh = /^zh\b/i.test(String(locale || ''));
+      setText('[data-bot-proactive="persona"]', (isZh ? persona.labelZh : persona.labelEn) || '—');
+      setText('[data-bot-proactive="tone"]', (isZh ? persona.toneZh : persona.toneEn) || '');
+      const modeEl = root.querySelector('[data-bot-proactive="mode"]');
+      if (modeEl && modeEl.dataset.dirty !== '1') modeEl.value = botCfg.mode || 'inherit';
+      const styleEl = root.querySelector('[data-bot-proactive="style"]');
+      if (styleEl && styleEl.dataset.dirty !== '1') styleEl.value = botCfg.styleOverride || 'auto';
+      const hintEl = root.querySelector('[data-bot-proactive="hint"]');
+      if (hintEl && hintEl.dataset.dirty !== '1') hintEl.value = botCfg.customHint || '';
       root.dataset.botId = state.botId || '';
     }
 
     function run(action) {
+      if (action === 'tasks') {
+        const id = state?.botId || '';
+        close();
+        if (typeof openTaskDrawer === 'function') openTaskDrawer(id);
+        return;
+      }
+      if (action === 'model' || action === 'usage') {
+        const target = {
+          group: 'models',
+          section: action,
+          agentId: state?.botId || '',
+          agentName: state?.name || botName(state?.botId),
+          ...(action === 'usage' ? { range: 'today' } : {}),
+        };
+        win.__rokbotPendingSettingsTarget = target;
+        try {
+          const ev = typeof win.CustomEvent === 'function'
+            ? new win.CustomEvent('rokbot-local:open-settings-target', { detail: target })
+            : new Event('rokbot-local:open-settings-target');
+          win.dispatchEvent?.(ev);
+        } catch {}
+        if (typeof openSettings === 'function') {
+          openSettings(target);
+        } else if (!doc.querySelector('.sand-settings-layout') && typeof win.KeyboardEvent === 'function') {
+          const isMac = /mac/i.test(String(win.navigator?.platform || ''));
+          win.dispatchEvent?.(new win.KeyboardEvent('keydown', {
+            key: ',',
+            code: 'Comma',
+            metaKey: isMac,
+            ctrlKey: !isMac,
+            bubbles: true,
+            cancelable: true,
+          }));
+        }
+        return;
+      }
+
       const pane = doc.querySelector('.sand-info-pane[data-open="true"]');
       if (!pane) return;
       const clickByText = pattern => [...pane.querySelectorAll('button, [role="button"]')]
@@ -610,6 +806,11 @@
     };
     win.addEventListener('keydown', onKeyDown);
 
+    const onModelUpdated = () => {
+      if (state) void load();
+    };
+    win.addEventListener?.('rokbot-local:model-config-updated', onModelUpdated);
+
     // Keep state in sync if React closes `.sand-info-pane` externally or switches Bots.
     if (typeof win.MutationObserver === 'function' || typeof globalThis.MutationObserver === 'function') {
       const MO = win.MutationObserver || globalThis.MutationObserver;
@@ -640,10 +841,7 @@
         locale = next;
         if (root && state) {
           root.innerHTML = template();
-          root.querySelector('.rokbot-bot-details__back')?.addEventListener('click', close);
-          for (const button of root.querySelectorAll('[data-bot-action]')) {
-            button?.addEventListener('click', () => run(button.getAttribute('data-bot-action')));
-          }
+          bindControls();
           render();
         }
       },
@@ -654,6 +852,7 @@
         observer = null;
         doc.removeEventListener('click', onHeaderClick, true);
         win.removeEventListener('keydown', onKeyDown);
+        win.removeEventListener?.('rokbot-local:model-config-updated', onModelUpdated);
         unmount();
       },
     };
@@ -704,10 +903,12 @@ html.light .${ROOT_CLASS} {
 .${ROOT_CLASS}__intro { margin: 0; padding: 12px 14px; font-size: 13px; line-height: 20px; border-radius: 12px; background: color-mix(in srgb, currentColor 4%, transparent); white-space: pre-wrap; }
 .${ROOT_CLASS}__intro[data-empty="true"] { opacity: 0.6; }
 .${ROOT_CLASS}__facts { display: flex; flex-direction: column; border-radius: 12px; background: color-mix(in srgb, currentColor 4%, transparent); overflow: hidden; }
-.${ROOT_CLASS}__fact { display: flex; align-items: center; gap: 12px; min-height: 52px; padding: 8px 14px; }
+.${ROOT_CLASS}__fact { display: flex; align-items: center; gap: 12px; width: 100%; min-height: 52px; padding: 8px 14px; border: 0; background: transparent; color: inherit; font-family: inherit; text-align: left; }
+button.${ROOT_CLASS}__fact { cursor: pointer; }
+button.${ROOT_CLASS}__fact:hover { background: color-mix(in srgb, currentColor 6%, transparent); }
 .${ROOT_CLASS}__fact + .${ROOT_CLASS}__fact { border-top: 1px solid color-mix(in srgb, currentColor 8%, transparent); }
 .${ROOT_CLASS}__fact-icon, .${ROOT_CLASS}__row-icon { display: inline-flex; flex: none; opacity: 0.7; }
-.${ROOT_CLASS}__fact-body { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.${ROOT_CLASS}__fact-body { display: flex; flex-direction: column; gap: 2px; flex: 1 1 auto; min-width: 0; }
 .${ROOT_CLASS}__fact-label { font-size: 11px; opacity: 0.6; }
 .${ROOT_CLASS}__fact-value { font-size: 13px; overflow-wrap: anywhere; }
 .${ROOT_CLASS}__card { display: flex; flex-direction: column; border-radius: 12px; background: color-mix(in srgb, currentColor 4%, transparent); overflow: hidden; }
@@ -722,6 +923,16 @@ button.${ROOT_CLASS}__row:hover { background: color-mix(in srgb, currentColor 6%
 .${ROOT_CLASS}__switch > span { position: absolute; top: 2px; left: 2px; width: 20px; height: 20px; border-radius: 50%; background: #fff; box-shadow: 0 1px 2px rgb(0 0 0 / 0.3); transition: transform 120ms ease; }
 .${ROOT_CLASS}__switch[aria-checked="true"] { background: #2f7cf6; }
 .${ROOT_CLASS}__switch[aria-checked="true"] > span { transform: translateX(16px); }
+.${ROOT_CLASS}__proactive-box { display: flex; flex-direction: column; gap: 8px; padding: 10px 14px 12px; border-top: 1px solid color-mix(in srgb, currentColor 8%, transparent); }
+.${ROOT_CLASS}__proactive-persona { display: flex; justify-content: space-between; align-items: center; font-size: 13px; }
+.${ROOT_CLASS}__proactive-tone { font-size: 12px; opacity: 0.68; line-height: 1.4; }
+.${ROOT_CLASS}__proactive-fields { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.${ROOT_CLASS}__proactive-fields label { display: flex; flex-direction: column; gap: 4px; font-size: 11px; opacity: 0.78; }
+.${ROOT_CLASS}__proactive-fields select, .${ROOT_CLASS}__proactive-hint { width: 100%; min-height: 30px; padding: 4px 8px; border-radius: 8px; border: 1px solid color-mix(in srgb, currentColor 16%, transparent); background: transparent; color: inherit; font-size: 12px; font-family: inherit; box-sizing: border-box; }
+.${ROOT_CLASS}__proactive-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.${ROOT_CLASS}__pill-btn { height: 28px; padding: 0 12px; border-radius: 14px; border: 1px solid color-mix(in srgb, currentColor 18%, transparent); background: transparent; color: inherit; font-size: 12px; cursor: pointer; }
+.${ROOT_CLASS}__pill-btn--primary { background: var(--rokbot-accent, #141414); border-color: var(--rokbot-accent, #141414); color: var(--rokbot-accent-text, #ffffff); font-weight: 600; }
+.${ROOT_CLASS}__proactive-status { font-size: 11px; opacity: 0.75; flex: 1; min-width: 80px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 @media (prefers-reduced-motion: reduce) {
   .${ROOT_CLASS}__switch, .${ROOT_CLASS}__switch > span { transition: none; }
 }

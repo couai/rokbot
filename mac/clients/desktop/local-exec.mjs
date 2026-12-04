@@ -84,7 +84,11 @@ export async function createLocalExec({ payload, profile, config, command, reque
     handlers: {
       getLocalToolPermission: () => permission,
       setLocalToolPermission: async args => {
-        if (!['ask', 'never', 'always'].includes(args.permission) || args.machineId && args.machineId !== machineId) throw new Error(rokText('无效的本机权限设置', 'Invalid local access permission'));
+        if (!['ask', 'never', 'always'].includes(args?.permission)) throw new Error(rokText('无效的本机权限设置', 'Invalid local access permission'));
+        if (args.machineId && args.machineId !== machineId) {
+          await command('setHostSettings', { localToolPermission: args.permission, localToolPermissionMachineId: args.machineId });
+          return args.permission;
+        }
         await publishPermission(args.permission);
         permission = args.permission; await serialize(() => save(settingsPath, { permission }));
         if (permission === 'never') codex?.stop();
@@ -101,6 +105,7 @@ export async function createLocalExec({ payload, profile, config, command, reque
       clearLocalToolApprovals: () => serialize(async () => { await rm(approvalsPath, { force: true }); await rm(retirementsPath, { force: true }); }),
       getSandMachines: () => fetchSandMachines({
         request,
+        command,
         signal: AbortSignal.timeout(10000),
         currentMachine: {
           machineId,

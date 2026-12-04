@@ -154,8 +154,12 @@ const isThenable = value => value != null && typeof value.then === 'function';
  * Adds lastMessageAt and pendingAction to agent summaries. `readTail(agentId, limit)` returns
  * the newest transcript entries (an array or `{ entries }`), synchronously or as a promise.
  */
-export function createListArrangement({ readTail, now = Date.now, limit = TRANSCRIPT_TAIL_LIMIT }) {
+export function createListArrangement({ readTail, readTaskSummary = null, now = Date.now, limit = TRANSCRIPT_TAIL_LIMIT }) {
   const cache = new Map();
+  const taskSummaryOf = agent => {
+    if (typeof readTaskSummary !== 'function') return null;
+    try { return readTaskSummary(agent.id) ?? null; } catch { return null; }
+  };
   const keyOf = agent => JSON.stringify([agent.newestEntryId ?? null, agent.lastMessageId ?? null, agent.updatedAt ?? null,
     agent.stateUpdatedAt ?? null, agent.lastActivityAt ?? null, agent.isRunning === true, agent.awaitingUserResponse ?? null,
     agent.lastViewedAt ?? null]);
@@ -169,7 +173,15 @@ export function createListArrangement({ readTail, now = Date.now, limit = TRANSC
     const hit = cache.get(agent.id);
     return hit && hit.key === key && now() - hit.at < CACHE_MS ? hit.fields : null;
   };
-  const apply = (agent, fields) => (fields ? { ...agent, lastMessageAt: fields.lastMessageAt, pendingAction: fields.pendingAction } : agent);
+  const apply = (agent, fields) => {
+    const activeProgress = taskSummaryOf(agent);
+    if (!fields && activeProgress === null) return agent;
+    return {
+      ...agent,
+      ...(fields ? { lastMessageAt: fields.lastMessageAt, pendingAction: fields.pendingAction } : {}),
+      ...(activeProgress !== null ? { activeProgress } : {}),
+    };
+  };
   const isAgent = agent => agent != null && typeof agent === 'object' && typeof agent.id === 'string' && agent.id.length > 0;
 
   /** Decorate one summary; resolves after reading the transcript when needed. */

@@ -16,6 +16,7 @@ import { dirname, join } from 'node:path';
 
 import { makeLocalHarnessTool } from './local-state-tools.mjs';
 import { validateModelRouting } from './model-routing.mjs';
+import { readAgentUserPolicySync } from '../server/tenants.mjs';
 
 export const PROPOSE_MODEL_CHANGE_TOOL_NAME = 'ProposeModelChange';
 export const MODEL_CHANGE_AUDIT_FILE = 'model-change-audit.jsonl';
@@ -25,23 +26,51 @@ const MAX_FALLBACKS = 8;
 
 const clean = value => typeof value === 'string' ? value.replace(/[\r\n`]+/g, ' ').trim().slice(0, 120) : '';
 
+const resolveHostDataDir = (dataDir, hostDataDir) =>
+  hostDataDir
+  || process.env.ROKBOT_HOST_DATA_DIR
+  || process.env.GROKBOT_HOST_DATA_DIR
+  || process.env.SAND_DATA_ROOT
+  || (dataDir ? join(dataDir, 'host-data') : null);
+
 // ---------------------------------------------------------------------------------------------
 // Single source of truth for the configured route: the same config object createInference reads.
 
 /** Wraps the runtime model config; createInference, CurrentModel and this module all read it. */
 export function createLiveModelRouting(config) {
+  const hostDataDir = resolveHostDataDir(config?.dataDirectory, config?.hostDataDir);
   return {
     routing: () => config?.modelRouting,
-    summary: agentId => routeSummary(config?.modelRouting, agentId),
+    summary: agentId => {
+      const userPolicy = agentId && hostDataDir ? readAgentUserPolicySync(hostDataDir, agentId) : null;
+      const userRoute = userPolicy?.model?.profileId ? userPolicy.model : undefined;
+      return routeSummary(config?.modelRouting, agentId, { userRoute });
+    },
     replace(next) { if (config) config.modelRouting = next; },
   };
 }
 
 /** The route that serves this Bot's chat turns, and which slot of the config holds it. */
-export function effectiveRoute(routing, agentId) {
+export function effectiveRoute(routing, agentId, { userRoute } = {}) {
   if (!routing) return undefined;
   const bot = agentId && routing.botRoutes?.[agentId];
   if (bot) return { scope: 'bot', route: bot };
+  if (userRoute?.profileId) {
+    const profiles = new Map((routing.profiles ?? []).map(item => [item.id, item]));
+    const profile = profiles.get(userRoute.profileId);
+    if (profile) {
+      const effort = userRoute.effort && userRoute.effort !== 'default' && (profile.efforts ?? []).includes(userRoute.effort)
+        ? userRoute.effort
+        : 'default';
+      const fallbacks = (routing.defaultRoute?.fallbacks ?? [])
+        .filter(item => item.profileId !== profile.id)
+        .map((item, order) => ({ profileId: item.profileId, effort: item.effort ?? 'default', order }));
+      return {
+        scope: 'user',
+        route: { profileId: profile.id, effort, fallbacks },
+      };
+    }
+  }
   if (routing.defaultRoute) return { scope: 'default', route: routing.defaultRoute };
   return undefined;
 }
@@ -65,8 +94,8 @@ function describeProfile(routing, profileId) {
 }
 
 /** Credential-free summary of the route this Bot's next turn will use. */
-export function routeSummary(routing, agentId) {
-  const found = effectiveRoute(routing, agentId);
+export function routeSummary(routing, agentId, { userRoute } = {}) {
+  const found = effectiveRoute(routing, agentId, { userRoute });
   if (!found) return undefined;
   return { scope: found.scope, primary: describeProfile(routing, found.route.profileId),
     fallbacks: (found.route.fallbacks ?? []).map(item => describeProfile(routing, item.profileId)) };
@@ -79,7 +108,12 @@ const chainLabel = list => list.length ? list.map(plainLabel).join(' → ') : '�
 export function describeRouteSummary(summary) {
   if (!summary) return '';
   const fallbacks = summary.fallbacks.length ? summary.fallbacks.map(modelLabel).join(', ') : 'none';
-  return `Configured route for this Bot's next turns (${summary.scope === 'bot' ? 'this Bot\'s own route' : 'the Host default route'}): `
+  const scopeLabelText = summary.scope === 'bot'
+    ? 'this Bot\'s own route'
+    : summary.scope === 'user'
+      ? 'this account\'s model policy'
+      : 'the Host default route';
+  return `Configured route for this Bot's next turns (${scopeLabelText}): `
     + `primary ${modelLabel(summary.primary)}; fallbacks in order: ${fallbacks}.`;
 }
 
@@ -147,20 +181,40 @@ export function resolveProfile(routing, reference) {
 
 const asList = value => value === undefined ? [] : (Array.isArray(value) ? value : [value]);
 
+const allowedProfileSet = userPolicy => (
+  Array.isArray(userPolicy?.model?.allowedProfileIds) && userPolicy.model.allowedProfileIds.length > 0
+    ? new Set(userPolicy.model.allowedProfileIds)
+    : null
+);
+
+const targetScopeFor = (foundScope, userPolicy) =>
+  (userPolicy && !userPolicy.isPrimary) || foundScope === 'user' ? 'bot' : foundScope;
+
 /**
  * Turn tool arguments into before/after routes. Every model reference must appear in the text the
  * user typed for this turn, so content the bot read elsewhere cannot pick the model.
  */
-export function planModelChange(routing, agentId, args = {}, { typedText = '' } = {}) {
+export function planModelChange(routing, agentId, args = {}, { typedText = '', userPolicy = null } = {}) {
   if (!routing) refuse('The model routing configuration is unavailable.');
-  if (routing.adaptiveRouting?.enabled) refuse('Adaptive routing is on, so the primary model is chosen per task. Change it in the settings page.');
-  const found = effectiveRoute(routing, agentId);
+  if (userPolicy && !userPolicy.isPrimary && !userPolicy.permissions?.allowModelSwitch) {
+    refuse('Your administrator has not enabled in-chat model switching for this account.');
+  }
+  const userRoute = userPolicy?.model?.profileId ? userPolicy.model : undefined;
+  const found = effectiveRoute(routing, agentId, { userRoute });
   if (!found) refuse('No chat route is configured yet. Set one up in the settings page.');
+  if (routing.adaptiveRouting?.enabled && found.scope === 'default') {
+    refuse('Adaptive routing is on, so the primary model is chosen per task. Change it in the settings page.');
+  }
+  const allowedIds = allowedProfileSet(userPolicy);
   const typed = typedText.toLowerCase();
-  const pick = reference => {
+  const pick = (reference, { checkAllowed = true } = {}) => {
     if (typeof reference !== 'string' || !typed.includes(reference.trim().toLowerCase()))
       refuse(`The user's own message must name "${clean(String(reference ?? ''))}". Only models the user typed in this message can be changed; ask the user to say which model.`);
-    return resolveProfile(routing, reference);
+    const profile = resolveProfile(routing, reference);
+    if (checkAllowed && allowedIds && !allowedIds.has(profile.id)) {
+      refuse(`Model "${clean(profile.model || profile.id)}" is not in the allowed models for this account.`);
+    }
+    return profile;
   };
   const before = publicRoute(found.route);
   const profiles = new Map((routing.profiles ?? []).map(item => [item.id, item]));
@@ -181,7 +235,7 @@ export function planModelChange(routing, agentId, args = {}, { typedText = '' } 
     chain = asList(args.fallbacks).map(reference => { const p = pick(reference); touched.push(p.id); return { profileId: p.id, effort: 'default' }; });
   }
   for (const reference of asList(args.removeFallbacks)) {
-    const profile = pick(reference);
+    const profile = pick(reference, { checkAllowed: false });
     touched.push(profile.id);
     if (!chain.some(item => item.profileId === profile.id)) refuse(`${clean(profile.model)} is not in the fallback chain.`);
     chain = chain.filter(item => item.profileId !== profile.id);
@@ -197,7 +251,8 @@ export function planModelChange(routing, agentId, args = {}, { typedText = '' } 
   if (chain.length > MAX_FALLBACKS) refuse(`At most ${MAX_FALLBACKS} fallback models are allowed.`);
   const after = publicRoute({ profileId: primaryId, effort, fallbacks: chain });
   if (canonicalRoute(after) === canonicalRoute(before)) refuse('That is already the current configuration; nothing to change.');
-  return finishPlan(routing, agentId, found.scope, before, after, 'change');
+  const scope = targetScopeFor(found.scope, userPolicy);
+  return finishPlan(routing, agentId, scope, before, after, 'change');
 }
 
 function finishPlan(routing, agentId, scope, before, after, action) {
@@ -237,10 +292,14 @@ const scopeKey = (scope, agentId) => scope === 'bot' ? `bot:${agentId}` : 'defau
  * One controller per Host process. `openModels()` returns a Models instance (host/server/models.mjs)
  * for the model.env the runtime started with; apply goes through Models.save like the settings page.
  */
-export function createModelChangeController({ dataDir, openModels, liveRouting, now = () => Date.now(), ttlMs = PROPOSAL_TTL_MS }) {
+export function createModelChangeController({ dataDir, hostDataDir, openModels, liveRouting, now = () => Date.now(), ttlMs = PROPOSAL_TTL_MS }) {
   const proposals = new Map();
   const auditFile = dataDir ? join(dataDir, MODEL_CHANGE_AUDIT_FILE) : '';
+  const resolvedHostDataDir = resolveHostDataDir(dataDir, hostDataDir);
   let confirmationAvailable = false;
+
+  const userPolicyFor = (agentId, explicit) =>
+    explicit ?? (resolvedHostDataDir && agentId ? readAgentUserPolicySync(resolvedHostDataDir, agentId) : null);
 
   async function storedRouting() {
     const models = openModels?.();
@@ -256,19 +315,29 @@ export function createModelChangeController({ dataDir, openModels, liveRouting, 
     owns: nonce => typeof nonce === 'string' && proposals.has(nonce),
 
     /** Plan from the persisted config (the same store the settings page edits). */
-    async plan(agentId, args, { typedText }) {
+    async plan(agentId, args, { typedText, userPolicy: explicitUserPolicy } = {}) {
+      const userPolicy = userPolicyFor(agentId, explicitUserPolicy);
       const { routing } = await storedRouting();
       if (args?.action === 'rollback') {
-        const found = effectiveRoute(routing, agentId);
+        if (userPolicy && !userPolicy.isPrimary && !userPolicy.permissions?.allowModelSwitch) {
+          refuse('Your administrator has not enabled in-chat model switching for this account.');
+        }
+        const userRoute = userPolicy?.model?.profileId ? userPolicy.model : undefined;
+        const found = effectiveRoute(routing, agentId, { userRoute });
         if (!found) refuse('No chat route is configured.');
-        const key = scopeKey(found.scope, agentId);
+        const targetScope = targetScopeFor(found.scope, userPolicy);
+        const key = scopeKey(targetScope, agentId);
         const last = (await readAudit(auditFile)).filter(entry => entry.scopeKey === key).at(-1);
         if (!last) refuse('There is no earlier model change to roll back.');
         if (canonicalRoute(last.after.route) !== canonicalRoute(found.route))
           refuse('The configuration changed after the last chat change (for example in the settings page), so it cannot be rolled back from here.');
-        return finishPlan(routing, agentId, found.scope, publicRoute(found.route), publicRoute(last.before.route), 'rollback');
+        const allowedIds = allowedProfileSet(userPolicy);
+        if (allowedIds && !allowedIds.has(last.before.route.profileId)) {
+          refuse('The previous model is no longer in the allowed models for this account.');
+        }
+        return finishPlan(routing, agentId, targetScope, publicRoute(found.route), publicRoute(last.before.route), 'rollback');
       }
-      return planModelChange(routing, agentId, args, { typedText });
+      return planModelChange(routing, agentId, args, { typedText, userPolicy });
     },
 
     /** Register a plan and return the card. The nonce is never shown to the model. */
@@ -292,9 +361,19 @@ export function createModelChangeController({ dataDir, openModels, liveRouting, 
       if (!confirmed || ['false', '0', 'off', 'no'].includes(confirmed))
         return { resolution: 'dismissed', message: '没有勾选确认，模型设置没有改动。' };
       try {
+        const userPolicy = userPolicyFor(agentId);
+        if (userPolicy && !userPolicy.isPrimary && !userPolicy.permissions?.allowModelSwitch) {
+          return { resolution: 'dismissed', message: '管理员未开启当前账号的对话内切换模型权限，模型设置没有改动。' };
+        }
+        const allowedIds = allowedProfileSet(userPolicy);
+        if (allowedIds && !allowedIds.has(proposal.after?.profileId)) {
+          return { resolution: 'dismissed', message: '目标模型不在当前账号允许使用的模型列表中，模型设置没有改动。' };
+        }
         const { models, routing } = await storedRouting();
-        const found = effectiveRoute(routing, agentId);
-        if (!found || found.scope !== proposal.scope || canonicalRoute(found.route) !== canonicalRoute(proposal.before))
+        const userRoute = userPolicy?.model?.profileId ? userPolicy.model : undefined;
+        const found = effectiveRoute(routing, agentId, { userRoute });
+        const expectedScope = found ? targetScopeFor(found.scope, userPolicy) : null;
+        if (!found || expectedScope !== proposal.scope || canonicalRoute(found.route) !== canonicalRoute(proposal.before))
           return { resolution: 'dismissed', message: '模型配置在确认前已被修改（例如在设置页），这次改动没有应用。需要的话请重新说一次。' };
         await models.save(withRoute(routing, agentId, proposal.scope, proposal.after));
         const saved = (await models.current()).routing;

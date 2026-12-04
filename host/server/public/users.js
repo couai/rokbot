@@ -1,5 +1,5 @@
 import { t, html } from './i18n.js';
-import { $, all, node, item, badge, button, confirmAction, dialog, copyText } from './ui.js';
+import { $, all, node, item, badge, button, menu, confirmAction, dialog, copyText } from './ui.js';
 import { icon } from './icons.js';
 
 export function createUsersPage({ api, toast, busy, refresh }) {
@@ -52,6 +52,7 @@ export function createUsersPage({ api, toast, busy, refresh }) {
         <label class="field">登录密码<input name="password" type="password" required minlength="8" maxlength="128" autocomplete="new-password" placeholder="至少 8 个字符" /></label>
         <label class="field">角色权限<select name="role"><option value="member">普通用户（跟随上级配置）</option><option value="admin">管理员</option></select></label>
         <label class="field">执行容器配额（按需拉起）<select name="boxPreset"><option value="standard">2核 4G（默认）</option><option value="high">4核 8G</option></select></label>
+        <label class="field">默认模型配置<select name="modelProfileId"><option value="">跟随 Host 默认模型</option></select></label>
         <p class="hint">每用户独立容器与独立 Docker 网络，镜像跟随 Host 统一版本且空闲自动停止。</p>
       </div>
       <div class="dialog-foot"><button type="button" class="btn" data-close>取消</button><button type="submit" class="btn btn-primary">创建用户</button></div>
@@ -122,6 +123,33 @@ export function createUsersPage({ api, toast, busy, refresh }) {
         <label class="field">新密码<input name="password" type="password" required minlength="8" maxlength="128" autocomplete="new-password" placeholder="至少 8 个字符" /></label>
       </div>
       <div class="dialog-foot"><button type="button" class="btn" data-close>取消</button><button type="submit" class="btn btn-primary">保存</button></div>
+    </form></dialog>
+    <dialog id="user-policy-dialog" class="dialog"><form id="user-policy-form">
+      <div class="dialog-head"><h2 id="user-policy-title">模型与权限</h2><button type="button" data-close class="icon-btn" aria-label="关闭">${icon('close')}</button></div>
+      <div class="dialog-body">
+        <p id="user-policy-summary" class="hint"></p>
+        <h3 class="section-title">模型配置</h3>
+        <label class="field">默认模型配置<select name="modelProfileId"><option value="">跟随 Host 默认模型</option></select></label>
+        <label class="field">推理强度<select name="modelEffort"><option value="default">默认</option></select></label>
+        <label class="check"><input name="allowModelSwitch" type="checkbox" /><span>允许在对话中为自己的 Bot 切换模型</span></label>
+        <div class="field">
+          <span>可用模型白名单</span>
+          <span class="hint">不勾选表示不限制（可使用全部模型）。</span>
+          <div id="user-policy-allowed-profiles" class="check-list"></div>
+        </div>
+        <h3 class="section-title">功能权限</h3>
+        <p id="user-policy-admin-hint" class="hint" hidden>管理员账号默认拥有全部功能权限，无需单独限制。</p>
+        <label class="check"><input name="virtualComputer" type="checkbox" checked /><span>允许连接虚拟电脑（查看与接管屏幕）</span></label>
+        <label class="check"><input name="createBots" type="checkbox" checked /><span>允许创建与复制 Bot / 群聊</span></label>
+        <label class="field">Bot 数量上限（留空不限制）<input name="maxBots" type="number" min="1" max="200" placeholder="不限制" /></label>
+        <label class="check"><input name="automations" type="checkbox" checked /><span>允许创建与管理例行任务</span></label>
+        <label class="check"><input name="voice" type="checkbox" checked /><span>允许使用语音通话与语音输入</span></label>
+        <label class="check"><input name="sharing" type="checkbox" checked /><span>允许生成画布公开分享链接</span></label>
+      </div>
+      <div class="dialog-foot">
+        <button type="button" class="btn" data-close>取消</button>
+        <button type="submit" class="btn btn-primary">保存配置</button>
+      </div>
     </form></dialog>`);
 
   const section = $('#users-section'), list = $('#user-list');
@@ -132,8 +160,87 @@ export function createUsersPage({ api, toast, busy, refresh }) {
     boxStartBtn = $('#user-box-start-btn'), boxStopBtn = $('#user-box-stop-btn');
   const modeDialog = dialog($('#tenant-box-mode-dialog')), modeForm = $('#tenant-box-mode-form');
   const passwordDialog = dialog($('#user-password-dialog')), passwordForm = $('#user-password-form');
+  const policyDialog = dialog($('#user-policy-dialog')), policyForm = $('#user-policy-form'),
+    allowedProfilesList = $('#user-policy-allowed-profiles'), policyAdminHint = $('#user-policy-admin-hint');
   let users = [], invites = [], currentUser = null, loaded = false, editingUser = null,
-    hostBoxImage = '', boxRuntime = null, tenantBox = null, boxSummary = null;
+    hostBoxImage = '', boxRuntime = null, tenantBox = null, boxSummary = null,
+    modelProfiles = [], defaultModelProfileId = null;
+
+  const effortLabels = { default: '默认', none: '无', minimal: '极低', low: '轻度', medium: '中度', high: '高度', xhigh: '超高', max: '最高' };
+
+  function profileLabel(profile) {
+    if (!profile) return '';
+    if (profile.name && profile.model && profile.name !== profile.model) return `${profile.name} (${profile.model})`;
+    return profile.name || profile.model || profile.id || '';
+  }
+
+  function profileEfforts(profile) {
+    if (!profile) return [];
+    if (Array.isArray(profile.effectiveEfforts?.efforts) && profile.effectiveEfforts.efforts.length) {
+      return profile.effectiveEfforts.efforts;
+    }
+    return Array.isArray(profile.efforts) ? profile.efforts : [];
+  }
+
+  function defaultModelLabel() {
+    const fallback = defaultModelProfileId ? modelProfiles.find(p => p.id === defaultModelProfileId) : null;
+    return fallback
+      ? t('跟随 Host 默认模型（{0}）', fallback.name || fallback.model || fallback.id)
+      : t('跟随 Host 默认模型');
+  }
+
+  function populateModelProfileSelect(select, selectedId) {
+    if (!select) return;
+    const value = selectedId || '';
+    const options = [
+      new Option(defaultModelLabel(), ''),
+      ...modelProfiles.map(profile => new Option(profileLabel(profile), profile.id)),
+    ];
+    if (value && !modelProfiles.some(profile => profile.id === value)) {
+      options.push(new Option(t('未知配置 ({0})', value), value));
+    }
+    select.replaceChildren(...options);
+    select.value = options.some(option => option.value === value) ? value : '';
+  }
+
+  function populateEffortSelect(select, profileId, selectedEffort) {
+    if (!select) return;
+    const profile = modelProfiles.find(p => p.id === profileId) || null;
+    const efforts = profileEfforts(profile);
+    const options = [
+      new Option(t('默认'), 'default'),
+      ...efforts.map(level => new Option(t(effortLabels[level] ?? level), level)),
+    ];
+    select.replaceChildren(...options);
+    select.value = selectedEffort && efforts.includes(selectedEffort) ? selectedEffort : 'default';
+  }
+
+  function renderAllowedProfiles(allowedProfileIds) {
+    if (!allowedProfilesList) return;
+    if (modelProfiles.length === 0) {
+      allowedProfilesList.replaceChildren(node('span', 'hint', t('暂无可用模型配置')));
+      return;
+    }
+    const allowedSet = new Set(Array.isArray(allowedProfileIds) ? allowedProfileIds : []);
+    allowedProfilesList.replaceChildren(...modelProfiles.map(profile => {
+      const row = node('label', 'check');
+      const checkbox = document.createElement('input');
+      checkbox.type = 'checkbox';
+      checkbox.name = 'allowedProfileId';
+      checkbox.value = profile.id;
+      checkbox.checked = allowedSet.has(profile.id);
+      row.append(checkbox, node('span', '', profileLabel(profile)));
+      return row;
+    }));
+  }
+
+  policyForm.elements.modelProfileId.addEventListener('change', () => {
+    populateEffortSelect(
+      policyForm.elements.modelEffort,
+      policyForm.elements.modelProfileId.value,
+      policyForm.elements.modelEffort.value,
+    );
+  });
 
   function syncModeDialogPanels() {
     const selected = modeForm.elements.mode.value || 'per-user';
@@ -252,6 +359,7 @@ export function createUsersPage({ api, toast, busy, refresh }) {
 
   $('#user-add-btn').onclick = () => {
     createForm.reset();
+    populateModelProfileSelect(createForm.elements.modelProfileId, '');
     createDialog.showModal();
   };
 
@@ -274,15 +382,20 @@ export function createUsersPage({ api, toast, busy, refresh }) {
     event.preventDefault();
     busy($('[type=submit]', createDialog), async () => {
       try {
+        const selectedProfileId = createForm.elements.modelProfileId?.value || '';
+        const body = {
+          username: createForm.elements.username.value.trim(),
+          displayName: createForm.elements.displayName.value.trim(),
+          password: createForm.elements.password.value,
+          role: createForm.elements.role.value,
+          box: { preset: createForm.elements.boxPreset?.value || 'standard' },
+        };
+        if (selectedProfileId) {
+          body.policy = { model: { profileId: selectedProfileId } };
+        }
         await api('/admin/api/users', {
           method: 'POST',
-          body: {
-            username: createForm.elements.username.value.trim(),
-            displayName: createForm.elements.displayName.value.trim(),
-            password: createForm.elements.password.value,
-            role: createForm.elements.role.value,
-            box: { preset: createForm.elements.boxPreset?.value || 'standard' },
-          },
+          body,
         });
         createDialog.close();
         toast(t('用户已创建'));
@@ -392,6 +505,140 @@ export function createUsersPage({ api, toast, busy, refresh }) {
       } catch (error) { toast(error.message, true); }
     });
   };
+
+  policyForm.onsubmit = event => {
+    event.preventDefault();
+    if (!editingUser) return;
+    const isAdminUser = editingUser.role === 'admin';
+    const rawMaxBots = policyForm.elements.maxBots.value.trim();
+    const maxBots = rawMaxBots ? Number(rawMaxBots) : null;
+    if (!isAdminUser && rawMaxBots && (!Number.isInteger(maxBots) || maxBots < 1 || maxBots > 200)) {
+      toast(t('Bot 数量上限必须为 1 到 200 之间的整数'), true);
+      return;
+    }
+    const allowedProfileIds = all('input[name="allowedProfileId"]:checked', policyForm).map(el => el.value);
+    const body = {
+      model: {
+        profileId: policyForm.elements.modelProfileId.value || null,
+        effort: policyForm.elements.modelEffort.value || 'default',
+        allowedProfileIds,
+      },
+      permissions: isAdminUser
+        ? {
+            allowModelSwitch: true,
+            virtualComputer: true,
+            createBots: true,
+            maxBots: null,
+            automations: true,
+            voice: true,
+            sharing: true,
+          }
+        : {
+            allowModelSwitch: Boolean(policyForm.elements.allowModelSwitch.checked),
+            virtualComputer: Boolean(policyForm.elements.virtualComputer.checked),
+            createBots: Boolean(policyForm.elements.createBots.checked),
+            maxBots,
+            automations: Boolean(policyForm.elements.automations.checked),
+            voice: Boolean(policyForm.elements.voice.checked),
+            sharing: Boolean(policyForm.elements.sharing.checked),
+          },
+    };
+    busy($('[type=submit]', policyDialog), async () => {
+      try {
+        await api(`/admin/api/users/${editingUser.id}/policy`, {
+          method: 'PUT',
+          body,
+        });
+        policyDialog.close();
+        toast(t('模型与权限已更新并立即生效'));
+        await load();
+      } catch (error) { toast(error.message, true); }
+    });
+  };
+
+  function openPolicyDialog(user) {
+    editingUser = user;
+    const isAdminUser = user.role === 'admin';
+    const policy = user.policy || {};
+    const model = policy.model || {};
+    const perms = policy.permissions || {};
+
+    $('#user-policy-title').textContent = t('“{0}”的模型与权限', user.username);
+    $('#user-policy-summary').textContent = t(
+      '账号：{0} · 角色：{1}',
+      user.displayName ? `${user.displayName} (@${user.username})` : `@${user.username}`,
+      isAdminUser ? t('管理员') : t('普通用户'),
+    );
+
+    const profileId = model.profileId || '';
+    populateModelProfileSelect(policyForm.elements.modelProfileId, profileId);
+    populateEffortSelect(policyForm.elements.modelEffort, profileId, model.effort || 'default');
+    renderAllowedProfiles(model.allowedProfileIds);
+
+    if (policyAdminHint) policyAdminHint.hidden = !isAdminUser;
+
+    const allowModelSwitchEl = policyForm.elements.allowModelSwitch;
+    const virtualComputerEl = policyForm.elements.virtualComputer;
+    const createBotsEl = policyForm.elements.createBots;
+    const maxBotsEl = policyForm.elements.maxBots;
+    const automationsEl = policyForm.elements.automations;
+    const voiceEl = policyForm.elements.voice;
+    const sharingEl = policyForm.elements.sharing;
+
+    if (isAdminUser) {
+      allowModelSwitchEl.checked = true;
+      virtualComputerEl.checked = true;
+      createBotsEl.checked = true;
+      maxBotsEl.value = '';
+      automationsEl.checked = true;
+      voiceEl.checked = true;
+      sharingEl.checked = true;
+    } else {
+      allowModelSwitchEl.checked = Boolean(perms.allowModelSwitch ?? model.allowModelSwitch);
+      virtualComputerEl.checked = perms.virtualComputer !== false;
+      createBotsEl.checked = perms.createBots !== false;
+      maxBotsEl.value = perms.maxBots != null ? String(perms.maxBots) : '';
+      automationsEl.checked = perms.automations !== false;
+      voiceEl.checked = perms.voice !== false;
+      sharingEl.checked = perms.sharing !== false;
+    }
+
+    for (const input of [allowModelSwitchEl, virtualComputerEl, createBotsEl, maxBotsEl, automationsEl, voiceEl, sharingEl]) {
+      input.disabled = isAdminUser;
+    }
+
+    policyDialog.showModal();
+  }
+
+  function openBoxDialog(user) {
+    editingUser = user;
+    const b = user.box || {};
+    $('#user-box-title').textContent = t('“{0}”的 Box 配置', user.username);
+    const detail = [
+      t('模式：{0}', modeLabel(b.effectiveMode, b)),
+      t('容器：{0}', b.containerName || '-'),
+      b.shared ? t('隔离目录：{0} (UID {1})', b.workdir || '-', b.isolation?.uid ?? '-') : t('独立网络：{0}', b.networkName || '-'),
+      t('状态：{0}', boxStateText(b)),
+      b.dedicatedHost ? t('独立主机：{0}', b.dedicatedHost) : '',
+      b.endpoint ? t('地址：{0}', b.endpoint) : (b.port ? t('端口：{0}', b.port) : ''),
+      b.state === 'error' && b.error ? t('错误：{0}', b.error) : '',
+    ].filter(Boolean).join(' · ');
+    $('#user-box-summary').textContent = detail;
+    boxForm.elements.image.value = b.image || hostBoxImage || '';
+    boxForm.elements.preset.value = b.quota?.preset === 'high' ? 'high' : 'standard';
+    boxForm.elements.idleStopMinutes.value = String(b.quota?.idleStopMinutes ?? 30);
+    boxForm.elements.enabled.checked = b.quota?.enabled !== false;
+    boxStartBtn.hidden = b.state === 'running' || b.state === 'queued' || b.quota?.enabled === false;
+    boxStopBtn.hidden = b.state !== 'running' && b.state !== 'queued';
+    boxDialog.showModal();
+  }
+
+  function openPasswordDialog(user) {
+    editingUser = user;
+    passwordForm.reset();
+    $('#user-password-title').textContent = t('重置“{0}”密码', user.username);
+    passwordDialog.showModal();
+  }
 
   function modeLabel(mode, box) {
     if (mode === 'shared') return t('共享模式（穷鬼版）');
@@ -514,6 +761,14 @@ export function createUsersPage({ api, toast, busy, refresh }) {
       ];
       if (user.isPrimary) badges.push(badge(t('主账号')));
       if (user.disabled) badges.push(badge(t('已禁用'), 'warn'));
+      const assignedProfileId = user.policy?.model?.profileId;
+      if (assignedProfileId) {
+        const assignedProfile = modelProfiles.find(p => p.id === assignedProfileId);
+        const modelLabel = assignedProfile
+          ? (assignedProfile.name || assignedProfile.model || assignedProfileId)
+          : assignedProfileId;
+        badges.push(badge(t('模型 · {0}', modelLabel)));
+      }
       const box = user.box;
       if (box) {
         const boxStateLabel = boxStateText(box);
@@ -555,100 +810,87 @@ export function createUsersPage({ api, toast, busy, refresh }) {
         }
       }
 
-      const boxBtn = button(t('Box 配置'), { size: 'sm' });
-      boxBtn.onclick = () => {
-        editingUser = user;
-        const b = user.box || {};
-        $('#user-box-title').textContent = t('“{0}”的 Box 配置', user.username);
-        const detail = [
-          t('模式：{0}', modeLabel(b.effectiveMode, b)),
-          t('容器：{0}', b.containerName || '-'),
-          b.shared ? t('隔离目录：{0} (UID {1})', b.workdir || '-', b.isolation?.uid ?? '-') : t('独立网络：{0}', b.networkName || '-'),
-          t('状态：{0}', boxStateText(b)),
-          b.dedicatedHost ? t('独立主机：{0}', b.dedicatedHost) : '',
-          b.endpoint ? t('地址：{0}', b.endpoint) : (b.port ? t('端口：{0}', b.port) : ''),
-          b.state === 'error' && b.error ? t('错误：{0}', b.error) : '',
-        ].filter(Boolean).join(' · ');
-        $('#user-box-summary').textContent = detail;
-        boxForm.elements.image.value = b.image || hostBoxImage || '';
-        boxForm.elements.preset.value = b.quota?.preset === 'high' ? 'high' : 'standard';
-        boxForm.elements.idleStopMinutes.value = String(b.quota?.idleStopMinutes ?? 30);
-        boxForm.elements.enabled.checked = b.quota?.enabled !== false;
-        boxStartBtn.hidden = b.state === 'running' || b.state === 'queued' || b.quota?.enabled === false;
-        boxStopBtn.hidden = b.state !== 'running' && b.state !== 'queued';
-        boxDialog.showModal();
-      };
-      actions.push(boxBtn);
-
-      const pwdBtn = button(t('改密'), { size: 'sm' });
-      pwdBtn.onclick = () => {
-        editingUser = user;
-        passwordForm.reset();
-        $('#user-password-title').textContent = t('重置“{0}”密码', user.username);
-        passwordDialog.showModal();
-      };
-      actions.push(pwdBtn);
-
-      const clearDataBtn = button(t('清 Bot 数据'), { size: 'sm' });
-      clearDataBtn.onclick = async () => {
-        if (!(await confirmAction({
-          title: t('清理用户“{0}”的 Bot 数据？', user.username),
-          message: t('将永久删除该用户名下的所有 Bot、对话记录、记忆、资料库与画布，但会保留该用户的账号与登录凭证。'),
-          action: t('清理数据'),
-        }))) return;
-        busy(clearDataBtn, async () => {
-          try {
-            const res = await api(`/admin/api/users/${user.id}/clear-data`, { method: 'POST', body: {} });
-            toast(t('已清理该用户名下 {0} 个 Bot 及相关数据（账号已保留）', res.deletedAgents ?? 0));
-            await load();
-          } catch (error) { toast(error.message, true); }
-        });
-      };
-      actions.push(clearDataBtn);
-
       // The server refuses a role change or a disable of the signed-in account, like a delete.
-      if (!user.isPrimary && user.id !== currentUser?.id) {
-        const nextRole = user.role === 'admin' ? 'member' : 'admin';
-        const roleBtn = button(nextRole === 'admin' ? t('设为管理员') : t('设为普通用户'), { size: 'sm' });
-        roleBtn.onclick = () => busy(roleBtn, async () => {
-          try {
-            await api(`/admin/api/users/${user.id}`, { method: 'PATCH', body: { role: nextRole } });
-            await load();
-            await refresh();
-          } catch (error) { toast(error.message, true); }
-        });
-        actions.push(roleBtn);
-
-        const toggleBtn = button(user.disabled ? t('启用') : t('禁用'), { size: 'sm' });
-        toggleBtn.onclick = () => busy(toggleBtn, async () => {
-          try {
-            await api(`/admin/api/users/${user.id}`, { method: 'PATCH', body: { disabled: !user.disabled } });
-            await load();
-          } catch (error) { toast(error.message, true); }
-        });
-        actions.push(toggleBtn);
-
-        if (user.id !== currentUser?.id) {
-          const delBtn = button(t('删除'), { size: 'sm', variant: 'danger' });
-          delBtn.onclick = async () => {
+      const canManageAccount = !user.isPrimary && user.id !== currentUser?.id;
+      const nextRole = user.role === 'admin' ? 'member' : 'admin';
+      const moreEntries = [
+        { label: t('模型与权限'), run: () => openPolicyDialog(user) },
+        { label: t('Box 配置'), run: () => openBoxDialog(user) },
+        { label: t('改密'), run: () => openPasswordDialog(user) },
+        canManageAccount && {
+          label: nextRole === 'admin' ? t('设为管理员') : t('设为普通用户'),
+          run: trigger => busy(trigger, async () => {
+            try {
+              await api(`/admin/api/users/${user.id}`, { method: 'PATCH', body: { role: nextRole } });
+              await load();
+              await refresh();
+            } catch (error) { toast(error.message, true); }
+          }),
+        },
+        canManageAccount && {
+          label: user.disabled ? t('启用') : t('禁用'),
+          run: trigger => busy(trigger, async () => {
+            try {
+              await api(`/admin/api/users/${user.id}`, { method: 'PATCH', body: { disabled: !user.disabled } });
+              await load();
+            } catch (error) { toast(error.message, true); }
+          }),
+        },
+        {
+          label: t('清 Bot 数据'),
+          danger: true,
+          run: async trigger => {
+            if (!(await confirmAction({
+              title: t('清理用户“{0}”的 Bot 数据？', user.username),
+              message: t('将永久删除该用户名下的所有 Bot、对话记录、记忆、资料库与画布，但会保留该用户的账号与登录凭证。'),
+              action: t('清理数据'),
+            }))) return;
+            busy(trigger, async () => {
+              try {
+                const res = await api(`/admin/api/users/${user.id}/clear-data`, { method: 'POST', body: {} });
+                toast(t('已清理该用户名下 {0} 个 Bot 及相关数据（账号已保留）', res.deletedAgents ?? 0));
+                await load();
+              } catch (error) { toast(error.message, true); }
+            });
+          },
+        },
+        canManageAccount && {
+          label: t('删除'),
+          danger: true,
+          run: async trigger => {
             if (!(await confirmAction({
               title: t('删除用户“{0}”？', user.username),
               message: t('该用户的账号、会话与设备将被立即撤销，名下全部 Bot 数据（Bot、对话、记忆与资料库）将被永久删除且无法恢复，同时会立即停止其独立 Box 容器并清理对应的独立 Docker 网络（{0}）。如只想清空数据请使用「清 Bot 数据」。', user.box?.networkName || '-'),
               action: t('永久删除'),
             }))) return;
-            busy(delBtn, async () => {
+            busy(trigger, async () => {
               try {
                 await api(`/admin/api/users/${user.id}`, { method: 'DELETE' });
                 toast(t('用户已删除，名下 Bot 数据、独立 Box 及网络已清理'));
                 await load();
               } catch (error) { toast(error.message, true); }
             });
-          };
-          actions.push(delBtn);
-        }
-      }
+          },
+        },
+      ];
+      actions.push(menu(t('{0} 的更多操作', user.username), moreEntries));
 
       const meta = [user.createdAt ? t('创建于 {0}', new Date(user.createdAt).toLocaleDateString()) : ''];
+      if (user.role !== 'admin') {
+        const perms = user.policy?.permissions || {};
+        const modelPolicy = user.policy?.model || {};
+        const permParts = [];
+        if (perms.virtualComputer === false) permParts.push(t('禁止虚拟电脑'));
+        if (perms.createBots === false) permParts.push(t('禁止建 Bot'));
+        if (perms.maxBots != null) permParts.push(t('Bot 上限 {0}', perms.maxBots));
+        if (perms.automations === false) permParts.push(t('禁止例行任务'));
+        if (perms.voice === false) permParts.push(t('禁止语音'));
+        if (perms.sharing === false) permParts.push(t('禁止分享'));
+        if (perms.allowModelSwitch === true || modelPolicy.allowModelSwitch === true) permParts.push(t('允许切模型'));
+        if (permParts.length > 0) {
+          meta.push(t('权限：{0}', permParts.join(' · ')));
+        }
+      }
       if (box) {
         const boxMeta = box.shared
           ? [
@@ -729,6 +971,8 @@ export function createUsersPage({ api, toast, busy, refresh }) {
       boxRuntime = res.boxRuntime ?? null;
       tenantBox = res.tenantBox ?? null;
       boxSummary = res.boxSummary ?? null;
+      modelProfiles = res.modelProfiles ?? [];
+      defaultModelProfileId = res.defaultModelProfileId ?? null;
       loaded = true;
       render();
     } catch (error) {
@@ -758,6 +1002,8 @@ export function createUsersPage({ api, toast, busy, refresh }) {
       boxRuntime = null;
       tenantBox = null;
       boxSummary = null;
+      modelProfiles = [];
+      defaultModelProfileId = null;
       section.hidden = true;
       invitesSection.hidden = true;
       const modeCard = $('#tenant-box-mode-card');

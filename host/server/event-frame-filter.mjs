@@ -17,6 +17,7 @@
 // Carry one Bot's data; the Bot is payload.agentId (payload.activeAgentId on a transcript snapshot).
 const BOT_CHANNELS = new Set([
   "transcript", "automations", "workflows", "outline", "todos", "reasoning", "voice-call-nudge",
+  "task-progress",
 ]);
 
 // Host-wide state every user of this Host shares in stage 1 (one Box, Host-level connectors).

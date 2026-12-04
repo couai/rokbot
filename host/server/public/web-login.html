@@ -2,9 +2,9 @@
 <html lang="zh-CN">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <meta name="color-scheme" content="light dark" />
-    <meta name="theme-color" content="#0e0e0e" />
+    <meta name="theme-color" content="#fcfcfc" />
     <title>RokBot</title>
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" sizes="any" />
     <link rel="apple-touch-icon" href="/rokbot-icon.png" />
@@ -18,40 +18,62 @@
     <script type="module" src="/web-login.js"></script>
   </head>
   <body>
-    <div id="web-login" class="auth theme-dark">
-      <header class="auth-top">
-        <span class="brand"><svg class="brand-mark" viewBox="0 0 1024 1024" aria-hidden="true"><defs><linearGradient id="rokbot-tile-login" x1="287.55" y1="-104.66" x2="736.45" y2="1128.66" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#f4fbfe"/><stop offset="1" stop-color="#c9eef7"/></linearGradient><linearGradient id="rokbot-chassis-login" x1="512" y1="56" x2="512" y2="960" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#242936"/><stop offset="1" stop-color="#12141b"/></linearGradient></defs><rect class="brand-tile" width="1024" height="1024" rx="308" fill="url(#rokbot-tile-login)"/><rect class="brand-tile-rim" x="12" y="12" width="1000" height="1000" rx="296"/><rect class="brand-tile-edge" x="2" y="2" width="1020" height="1020" rx="306"/><g transform="translate(512 512) scale(0.84) translate(-512 -506)"><path class="brand-face" fill="url(#rokbot-chassis-login)" d="M 340 148 C 408 148 476 144 540 144 C 618 144 664 60 756 56 C 836 52 892 104 884 176 C 878 214 932 272 956 368 C 964 464 960 564 948 656 C 928 816 820 924 636 944 C 532 956 424 960 324 952 C 156 938 76 836 68 668 C 62 548 64 424 72 336 C 84 200 184 148 340 148 Z"/><rect class="brand-eye" x="304" y="396" width="144" height="336" rx="72" transform="rotate(-26 376 564)"/><rect class="brand-eye" x="576" y="370" width="144" height="268" rx="72" transform="rotate(-26 648 504)"/><circle class="brand-accent" cx="768" cy="144" r="42"/></g></svg><span>RokBot <small>网页版</small></span></span>
+    <div id="web-login" class="auth web-auth">
+      <header class="auth-top web-top">
+        <span class="web-top-brand">RokBot</span>
+        <div class="web-top-controls">
+          <button id="web-lang-toggle" class="web-lang-pill" type="button" aria-label="切换语言">EN/中</button>
+          <button id="web-theme-toggle" class="web-theme-btn" type="button" aria-label="切换深浅色主题">
+            <svg class="web-theme-icon web-theme-icon--sun" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+            <svg class="web-theme-icon web-theme-icon--moon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+          </button>
+        </div>
       </header>
       <main class="auth-talk web-talk">
-        <h1 id="web-title">登录网页版</h1>
-        <p id="web-lead" class="web-lead">可以输入 6 位配对码，或直接输入管理员密码，登录后即可在这个浏览器里使用你的 Bot。</p>
-        <form id="web-form" class="web-form" hidden>
-          <p id="web-message" class="auth-bubble" role="alert" hidden></p>
-          <label class="composer"><span class="sr-only">用户名</span><input id="web-username" name="username" autocomplete="username" autocapitalize="off" autocorrect="off" spellcheck="false" maxlength="32" placeholder="用户名（配对码或默认管理员可留空）" /></label>
-          <div class="composer">
-            <label class="sr-only" for="web-code">配对码或管理员密码</label>
-            <input id="web-code" type="password" name="code" autocomplete="current-password" autocapitalize="off" autocorrect="off" spellcheck="false" maxlength="128" required placeholder="配对码或管理员密码" />
-            <button id="web-submit" class="send-btn icon-btn" type="submit" aria-label="登录"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5M6 11l6-6 6 6"/></svg></button>
+        <div class="web-hero">
+          <div class="web-logo-wrap" aria-hidden="true">
+            <svg class="brand-mark" viewBox="0 0 1024 1024" aria-hidden="true"><defs><linearGradient id="rokbot-tile-login" x1="287.55" y1="-104.66" x2="736.45" y2="1128.66" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#f4fbfe"/><stop offset="1" stop-color="#c9eef7"/></linearGradient><linearGradient id="rokbot-chassis-login" x1="512" y1="56" x2="512" y2="960" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#242936"/><stop offset="1" stop-color="#12141b"/></linearGradient></defs><rect class="brand-tile" width="1024" height="1024" rx="308" fill="url(#rokbot-tile-login)"/><rect class="brand-tile-rim" x="12" y="12" width="1000" height="1000" rx="296"/><rect class="brand-tile-edge" x="2" y="2" width="1020" height="1020" rx="306"/><g transform="translate(512 512) scale(0.84) translate(-512 -506)"><path class="brand-face" fill="url(#rokbot-chassis-login)" d="M 340 148 C 408 148 476 144 540 144 C 618 144 664 60 756 56 C 836 52 892 104 884 176 C 878 214 932 272 956 368 C 964 464 960 564 948 656 C 928 816 820 924 636 944 C 532 956 424 960 324 952 C 156 938 76 836 68 668 C 62 548 64 424 72 336 C 84 200 184 148 340 148 Z"/><rect class="brand-eye" x="304" y="396" width="144" height="336" rx="72" transform="rotate(-26 376 564)"/><rect class="brand-eye" x="576" y="370" width="144" height="268" rx="72" transform="rotate(-26 648 504)"/><circle class="brand-accent" cx="768" cy="144" r="42"/></g></svg>
           </div>
+          <p id="web-subtitle" class="web-subtitle">RokBot · 网页版</p>
+          <h1 id="web-title">连接你的 RokBot</h1>
+          <p id="web-lead" class="web-lead">可以输入 6 位配对码，或直接输入管理员密码，登录你的工作区。</p>
+        </div>
+        <form id="web-form" class="web-form" hidden>
+          <div class="web-mode-switch" role="tablist" aria-label="登录方式">
+            <button id="web-mode-pairing" class="web-mode-tab is-active" type="button" role="tab" aria-selected="true" data-mode="pairing">配对码</button>
+            <button id="web-mode-password" class="web-mode-tab" type="button" role="tab" aria-selected="false" data-mode="password">管理员密码</button>
+          </div>
+          <p id="web-message" class="auth-bubble web-alert" role="alert" hidden></p>
+          <div id="web-username-field" class="web-field" hidden>
+            <label id="web-username-label" class="web-field-label" for="web-username">用户名（可选）</label>
+            <input id="web-username" class="web-input" name="username" autocomplete="username" autocapitalize="off" autocorrect="off" spellcheck="false" maxlength="32" placeholder="用户名（配对码或默认管理员可留空）" />
+          </div>
+          <div class="web-field">
+            <label id="web-code-label" class="web-field-label" for="web-code">配对码</label>
+            <input id="web-code" class="web-input" type="password" name="code" autocomplete="one-time-code" autocapitalize="characters" autocorrect="off" spellcheck="false" maxlength="128" required placeholder="配对码或管理员密码" />
+          </div>
+          <button id="web-submit" class="web-submit-btn" type="submit">
+            <span id="web-submit-label">连接</span>
+          </button>
         </form>
         <section id="web-paired" class="web-paired" hidden>
           <p id="web-device" class="web-device"></p>
           <div class="web-actions"><button id="web-logout" class="btn" type="button">退出登录</button><button id="web-password-toggle" class="btn" type="button">修改密码</button><a id="web-open" class="btn btn-primary" href="/web/">进入网页版</a></div>
-          <form id="web-password-form" class="web-form" hidden style="margin-top:16px">
-            <p id="web-password-message" class="auth-bubble" role="alert" hidden></p>
-            <label class="composer"><span class="sr-only">当前密码</span><input id="web-current-password" type="password" name="currentPassword" autocomplete="current-password" maxlength="128" required placeholder="当前密码" /></label>
-            <label class="composer"><span class="sr-only">新密码</span><input id="web-new-password" type="password" name="newPassword" autocomplete="new-password" minlength="8" maxlength="128" required placeholder="新密码（至少 8 位）" /></label>
-            <div class="composer">
+          <form id="web-password-form" class="web-form web-password-form" hidden>
+            <p id="web-password-message" class="auth-bubble web-alert" role="alert" hidden></p>
+            <label class="web-field"><span class="sr-only">当前密码</span><input id="web-current-password" class="web-input" type="password" name="currentPassword" autocomplete="current-password" maxlength="128" required placeholder="当前密码" /></label>
+            <label class="web-field"><span class="sr-only">新密码</span><input id="web-new-password" class="web-input" type="password" name="newPassword" autocomplete="new-password" minlength="8" maxlength="128" required placeholder="新密码（至少 8 位）" /></label>
+            <div class="web-password-confirm-row">
               <label class="sr-only" for="web-confirm-password">确认新密码</label>
-              <input id="web-confirm-password" type="password" name="confirmPassword" autocomplete="new-password" minlength="8" maxlength="128" required placeholder="确认新密码" />
-              <button id="web-password-submit" class="send-btn icon-btn" type="submit" aria-label="保存新密码"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6L9 17l-5-5"/></svg></button>
+              <input id="web-confirm-password" class="web-input" type="password" name="confirmPassword" autocomplete="new-password" minlength="8" maxlength="128" required placeholder="确认新密码" />
+              <button id="web-password-submit" class="web-submit-btn web-submit-btn--compact" type="submit" aria-label="保存新密码"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6L9 17l-5-5"/></svg></button>
             </div>
           </form>
         </section>
         <p id="web-status" class="web-note" role="status" hidden></p>
-        <p id="web-insecure" class="web-note" hidden>这个地址没有加密（http）。网页版可以用，但语音输入、麦克风和浏览器通知需要 https 地址；在公网使用时请配置 https。</p>
+        <p id="web-insecure" class="web-note" hidden>当前为 HTTP 连接；语音输入与浏览器通知需要 HTTPS 地址。</p>
       </main>
-      <div id="web-face" class="auth-horizon"></div>
+      <div id="web-face" class="auth-horizon" hidden></div>
     </div>
   </body>
 </html>

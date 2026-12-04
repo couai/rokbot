@@ -167,8 +167,17 @@ export function createGateway({ onUnauthorized, onConnected, onStateChanged, str
   const lifetime = new AbortController();
   const streams = new Set();
   const reconnectors = new Set();
+  const channelListeners = new Map();
   let state = 'connecting';
   let lastActivityAt = 0;
+
+  function onChannel(channel, fn) {
+    if (!channel || typeof fn !== 'function') return () => {};
+    let set = channelListeners.get(channel);
+    if (!set) { set = new Set(); channelListeners.set(channel, set); }
+    set.add(fn);
+    return () => set.delete(fn);
+  }
   const updateState = value => { if (state !== value) { state = value; onStateChanged?.(value); } };
   const closed = () => new Error(rokText('已退出连接，请重新连接。', 'Disconnected. Connect again.'));
   // Each vncUrl holds a ticket that expires ten minutes after the Host issues it, but the
@@ -341,7 +350,11 @@ export function createGateway({ onUnauthorized, onConnected, onStateChanged, str
         send({ kind: 'lifecycle', phase: 'ready', protocolVersion: COORDINATOR_VERSION });
         void subscribe('/events', ({ data }) => {
           if (data.channel === 'forever-box') noteDesktops(data.payload);
-          if (data.channel) emit(data.channel, data.payload);
+          if (data.channel) {
+            emit(data.channel, data.payload);
+            const listeners = channelListeners.get(data.channel);
+            if (listeners) for (const fn of [...listeners]) { try { fn(data.payload); } catch {} }
+          }
         }, controller.signal, {
           requireEventStream: true,
           idleTimeoutMs: streamIdleTimeoutMs,
@@ -414,7 +427,7 @@ export function createGateway({ onUnauthorized, onConnected, onStateChanged, str
     return reconnectors.size > 0;
   }
 
-  return { command, request, attach, desktopTicket, getState: () => state,
+  return { command, request, attach, desktopTicket, onChannel, getState: () => state,
     reconnectStreams, getLastActivityAt: () => lastActivityAt,
     close: () => { lifetime.abort(); updateState('disconnected'); } };
 }

@@ -9,8 +9,14 @@
 //   not on screen. Closed pages get nothing; Bark or the phone apps cover that.
 import { subscribe } from './gateway.js';
 import { webState } from './native.js';
+import { mobileBack } from './layout.js';
 
-const shell = window.__rokbotAndroid;
+const baseShell = window.__rokbotAndroid;
+const shell = baseShell && typeof baseShell === 'object' ? Object.freeze({
+  event: (...args) => baseShell.event(...args),
+  back: () => (mobileBack() === 'handled' ? 'handled' : baseShell.back()),
+}) : { event: () => {}, back: () => mobileBack() };
+try { window.__rokbotAndroid = shell; } catch {}
 const AGENT_ID = /^[A-Za-z0-9_-]{1,128}$/;
 
 // ---- back -------------------------------------------------------------------------------------
@@ -38,6 +44,7 @@ if (viewport) {
   const apply = () => {
     frame = 0;
     root.style.setProperty('--rokbot-viewport-height', `${Math.round(viewport.height)}px`);
+    root.style.setProperty('--rokbot-viewport-offset-top', `${Math.round(viewport.offsetTop)}px`);
     // iOS scrolls the whole page to reveal a focused field; the page itself never scrolls.
     if (window.scrollY !== 0 || window.scrollX !== 0) window.scrollTo(0, 0);
   };

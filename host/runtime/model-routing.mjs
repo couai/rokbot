@@ -14,6 +14,7 @@ export const SCENARIO_KEYS = Object.freeze([
   'autoReview',
   'subagent',
   'automation',
+  'proactive',
 ]);
 export const ADAPTIVE_TIERS = Object.freeze(['simple', 'medium', 'complex']);
 export const DIFFICULTY_TO_ADAPTIVE_TIER = Object.freeze({ routine: 'simple', reasoning: 'medium', expert: 'complex' });
@@ -348,21 +349,42 @@ function routeContext(candidates) {
 }
 
 /** Resolve the configured direct route for a Bot. The returned values include private transport details. */
-export function modelRouteForAgent(config, agentId) {
+export function modelRouteForAgent(config, agentId, { userRoute } = {}) {
   const profiles = new Map(config.profiles.map(item => [item.id, item]));
   const providers = new Map(config.providers.map(item => [item.id, item]));
-  const botRoute = agentId && config.botRoutes?.[agentId];
-  const route = botRoute ?? config.defaultRoute;
-  if (!route) fail('No default model route');
   const resolve = item => {
     const profile = profiles.get(item.profileId);
     const provider = profile ? providers.get(profile.providerId) : undefined;
     if (!profile || !provider) fail(`Invalid configured profile: ${item.profileId}`);
     return candidate(profile, provider, item);
   };
+  const botRoute = agentId && config.botRoutes?.[agentId];
+  if (botRoute) {
+    const primary = resolve(botRoute);
+    const fallbacks = botRoute.fallbacks.map(resolve);
+    return { ...primary, fallbacks, routeSource: 'bot', agentId: agentId || undefined,
+      ...routeContext([primary, ...fallbacks]) };
+  }
+  const userProfileId = typeof userRoute?.profileId === 'string' ? userRoute.profileId : null;
+  const userProfile = userProfileId ? profiles.get(userProfileId) : undefined;
+  const userProvider = userProfile ? providers.get(userProfile.providerId) : undefined;
+  if (userProfile && userProvider) {
+    const rawEffort = userRoute?.effort;
+    const effort = rawEffort && rawEffort !== 'default' && (userProfile.efforts ?? []).includes(rawEffort)
+      ? rawEffort
+      : 'default';
+    const primary = candidate(userProfile, userProvider, { profileId: userProfile.id, effort });
+    const fallbacks = (config.defaultRoute?.fallbacks ?? [])
+      .filter(item => item.profileId !== userProfile.id)
+      .map(resolve);
+    return { ...primary, fallbacks, routeSource: 'user', agentId: agentId || undefined,
+      ...routeContext([primary, ...fallbacks]) };
+  }
+  const route = config.defaultRoute;
+  if (!route) fail('No default model route');
   const primary = resolve(route);
   const fallbacks = route.fallbacks.map(resolve);
-  return { ...primary, fallbacks, routeSource: botRoute ? 'bot' : 'default', agentId: agentId || undefined,
+  return { ...primary, fallbacks, routeSource: 'default', agentId: agentId || undefined,
     ...routeContext([primary, ...fallbacks]) };
 }
 
@@ -419,11 +441,11 @@ export function modelRouteForAdaptiveTier(config, tier, { agentId, resolvedEffor
  * Resolve a scenario route (e.g. suggestions, summarization, memoryExtraction, autoReview,
  * subagent, automation). When absent, falls back to the Bot/default route.
  */
-export function modelRouteForScenario(config, scenario, { agentId, direct = false } = {}) {
+export function modelRouteForScenario(config, scenario, { agentId, userRoute, direct = false } = {}) {
   if (!SCENARIO_KEYS.includes(scenario)) fail(`Unknown scenario: ${scenario}`);
   const entry = config?.scenarioRoutes?.[scenario];
   if (!entry) {
-    const base = modelRouteForAgent(config, agentId);
+    const base = modelRouteForAgent(config, agentId, { userRoute });
     if (!direct) return base;
     return { ...base, fallbacks: [], ...routeContext([base]) };
   }

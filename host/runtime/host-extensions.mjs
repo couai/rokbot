@@ -1,3 +1,4 @@
+import { join } from 'node:path';
 import { createModelSession } from './model-session.mjs';
 import { startLocalHostMcp } from './host-mcp.mjs';
 import { decorateLocalHostAutomations } from './host-automations.mjs';
@@ -26,6 +27,7 @@ import { decorateHostExtensionsFor2bb5e41 } from './local-harness-bridge.mjs';
 import { installOwnWriteSecretStatus } from './agent-bound-cards.mjs';
 import { startLocalContentSearch } from './content-search.mjs';
 import { installLocalGroups } from './local-groups.mjs';
+import { readAgentUserPolicySync } from '../server/tenants.mjs';
 
 const unsubscribe = () => () => {};
 export function unavailable(capability) {
@@ -98,6 +100,7 @@ export function scenarioForSessionOptions(options) {
   if (options?.isSummarizationSession) return 'summarization';
   if (options?.modelId === 'sand-memory-extraction') return 'memoryExtraction';
   if (options?.isSubagent) return 'subagent';
+  if (options?.isProactiveCheckIn) return 'proactive';
   if (options?.inAutomationRun) return 'automation';
   return null;
 }
@@ -107,13 +110,17 @@ const USAGE_KIND_BY_SCENARIO = {
   memoryExtraction: 'memory',
   subagent: 'subagent',
   automation: 'automation',
+  proactive: 'proactive',
 };
 
 export function createInference(config, library, services, { fetchImpl, sessionFactory = createModelSession } = {}) {
   const modelFetch = fetchImpl ?? globalThis.fetch;
-  const explicitScenarioRoute = (scenario, agentId) => (
+  const hostDataDir = config.hostDataDir
+    || process.env.SAND_DATA_ROOT
+    || (config.dataDirectory ? join(config.dataDirectory, 'host-data') : null);
+  const explicitScenarioRoute = (scenario, agentId, userRoute) => (
     scenario && config.modelRouting?.scenarioRoutes?.[scenario]
-      ? modelRouteForScenario(config.modelRouting, scenario, { agentId })
+      ? modelRouteForScenario(config.modelRouting, scenario, { agentId, userRoute })
       : undefined
   );
   return {
@@ -129,9 +136,11 @@ export function createInference(config, library, services, { fetchImpl, sessionF
         ? services.createVideoSession(options.localMediaKind, onRequestId)
         : (() => {
           const agentId = inferenceAgentId(options);
+          const userPolicy = agentId && hostDataDir ? readAgentUserPolicySync(hostDataDir, agentId) : null;
+          const userRoute = userPolicy?.model?.profileId ? userPolicy.model : undefined;
           const scenario = scenarioForSessionOptions(options);
-          const scenarioRoute = explicitScenarioRoute(scenario, agentId);
-          const route = scenarioRoute ?? (config.modelRouting ? modelRouteForAgent(config.modelRouting, agentId) : undefined);
+          const scenarioRoute = explicitScenarioRoute(scenario, agentId, userRoute);
+          const route = scenarioRoute ?? (config.modelRouting ? modelRouteForAgent(config.modelRouting, agentId, { userRoute }) : undefined);
           const sessionConfig = route ? { ...config, ...route } : { ...config, ...contextPolicyFor(config, config.model) };
           const usageKind = (scenario && USAGE_KIND_BY_SCENARIO[scenario]) || 'chat';
           let selectRequest;
@@ -140,7 +149,7 @@ export function createInference(config, library, services, { fetchImpl, sessionF
             const selected = { ...select(scenarioRoute), fallbacks: scenarioRoute.fallbacks.map(select) };
             selectRequest = async ({ signal } = {}) => { signal?.throwIfAborted(); return selected; };
           } else {
-            const disableAdaptive = scenario === 'summarization' || scenario === 'memoryExtraction';
+            const disableAdaptive = scenario === 'summarization' || scenario === 'memoryExtraction' || scenario === 'proactive';
             const routerConfig = disableAdaptive
               ? (config.modelRouting
                 ? (config.modelRouting.adaptiveRouting?.enabled
@@ -148,7 +157,7 @@ export function createInference(config, library, services, { fetchImpl, sessionF
                   : config)
                 : (config.policy ? { ...config, policy: { ...config.policy, mode: 'manual' } } : config))
               : config;
-            selectRequest = createModelRouter(routerConfig, { agentId, fetchImpl: modelFetch, onDecision: decision => console.info('[model-router]', JSON.stringify(decision)) });
+            selectRequest = createModelRouter(routerConfig, { agentId, userRoute, fetchImpl: modelFetch, onDecision: decision => console.info('[model-router]', JSON.stringify(decision)) });
           }
           return sessionFactory({ ...sessionConfig, onRequestId,
             contextCachePath: contextCacheFilePath(config.dataDirectory),

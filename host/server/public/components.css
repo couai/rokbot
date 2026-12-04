@@ -59,7 +59,7 @@ label.row { cursor: pointer; }
 .card > .error, .card > .hint, .disclosure > .hint { padding: var(--space-2) var(--space-4) var(--space-3); }
 
 /* Lists of managed objects (skills, plugins, devices, users…) share uniform row alignment and dividers. */
-.item { display: flex; align-items: flex-start; gap: var(--space-3); min-height: 60px; padding: var(--space-3) var(--space-4); transition: background-color var(--duration-fast) var(--ease-out); }
+.item { display: flex; flex-wrap: wrap; align-items: flex-start; gap: var(--space-3); min-height: 60px; padding: var(--space-3) var(--space-4); transition: background-color var(--duration-fast) var(--ease-out); }
 .item:hover { background: var(--sand-bg-quaternary); }
 .item + .item, .card > .disclosure + .item, .item + .disclosure { border-top: var(--hairline) solid var(--sand-border-tertiary-translucent); }
 .item-icon {
@@ -78,11 +78,11 @@ label.row { cursor: pointer; }
 }
 .item-icon img { width: 100%; height: 100%; object-fit: cover; }
 .item-icon svg { width: 16px; height: 16px; }
-.item-copy { display: flex; flex: 1; flex-direction: column; gap: var(--space-1); min-width: 0; }
+.item-copy { display: flex; flex: 1 1 min(220px, calc(100% - 44px)); flex-direction: column; gap: var(--space-1); min-width: 0; }
 .item-title { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); color: var(--sand-text-primary); font: var(--text-card-title); overflow-wrap: anywhere; }
 .item-meta { color: var(--sand-text-tertiary); font: var(--text-meta); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .item-desc { color: var(--sand-text-secondary); font: var(--text-secondary); overflow-wrap: anywhere; }
-.item-actions { display: flex; flex: none; flex-wrap: wrap; align-items: center; align-self: center; justify-content: flex-end; gap: var(--space-2); }
+.item-actions { display: flex; flex: 0 1 auto; flex-wrap: wrap; align-items: center; align-self: center; justify-content: flex-end; gap: var(--space-2); max-width: 100%; margin-left: auto; }
 .item.revoked { opacity: .6; }
 
 .empty { display: flex; flex-direction: column; align-items: center; gap: var(--space-2); padding: var(--space-8) var(--space-4); text-align: center; }

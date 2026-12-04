@@ -127,7 +127,7 @@ test('costs come from prices per million tokens; changes are null without a prev
   const items = breakdown([{ model: 'm1', input: 1_000_000, output: 0, total: 1_000_000 }, { model: 'x', input: 5, output: 0, total: 5 }], 'model', { prices });
   assert.deepEqual(items.map(item => [item.key, item.cost, item.costRecorded]), [['m1', 2, 1], ['x', null, 0]]);
   assert.deepEqual(usageChanges({ total: 5, requests: 2, avgDurationMs: null }, { total: 0, requests: 1, avgDurationMs: 10 }),
-    { requests: 1, total: null, input: null, output: null, cached: null, reasoning: null, cost: null, avgDurationMs: null, failureRate: null });
+    { requests: 1, total: null, input: null, output: null, cached: null, reasoning: null, cost: null, avgDurationMs: null, failureRate: null, cacheHitRate: null, outputTokensPerSec: null });
   assert.equal(usageChanges({}, null), null);
 });
 
@@ -141,8 +141,8 @@ test('CSV: Chinese headers, local times, "未记录" for missing fields, quoting
     input: 10, cached: 2, cacheWrite: 0, output: 3, reasoning: 0, total: 13, durationMs: null, status: 'error', error: 'HTTP 429', requestId: 'r1' }], 'Asia/Shanghai');
   const [head, line] = csv.slice(1).trim().split('\r\n');
   assert.ok(csv.startsWith('﻿'));
-  assert.equal(head, '时间,Bot,场景,模型,服务商,配置,输入 Token,缓存命中 Token,缓存写入 Token,输出 Token,推理 Token,合计 Token,耗时（毫秒）,状态,错误,请求 ID');
-  assert.equal(line, '2026-11-25 09:02:03,"写作,助手",输入建议,m1,未记录,未记录,10,2,0,3,0,13,未记录,失败,HTTP 429,r1');
+  assert.equal(head, '时间,Bot,场景,模型,服务商,配置,输入 Token,缓存命中 Token,缓存写入 Token,输出 Token,推理 Token,合计 Token,缓存命中率,输出吞吐（tok/s）,耗时（毫秒）,状态,错误,请求 ID');
+  assert.equal(line, '2026-11-25 09:02:03,"写作,助手",输入建议,m1,未记录,未记录,10,2,0,3,0,13,20.0%,未记录,未记录,失败,HTTP 429,r1');
 
   const directory = await ledger(t, { '2026-11-25': [row('a', '2026-11-25T01:00:00Z', { agentId: 'bot-1' }), row('b', '2026-11-25T02:00:00Z')] });
   const result = await usageExport(directory, { timeZone: 'UTC', now: NOW, range: 'today', filters: { agent: 'bot-1' }, names: { agents: { 'bot-1': '写作助手' } } });
@@ -397,4 +397,30 @@ test('usageReport: requests at the same time, also while a row is appended, each
     reports.forEach((report, index) => assert.ok(isDeepStrictEqual(report, before[index]) || isDeepStrictEqual(report, after[index]), `round ${round}, query ${index}`));
     assert.deepEqual(await Promise.all([...queries.map(item => usageReport(directory, item)), usageExport(directory, query)]), after);
   }
+});
+
+test('usageReport computes cacheHitRate, p50/p95 duration quantiles, and throughput stats on totals, breakdowns and request items', async t => {
+  const rows = [
+    row('r1', '2026-11-25T01:00:00Z', { model: 'm1', input: 1000, cached: 800, output: 200, total: 1200, durationMs: 1000 }),
+    row('r2', '2026-11-25T02:00:00Z', { model: 'm1', input: 1000, cached: 600, output: 300, total: 1300, durationMs: 2000 }),
+    row('r3', '2026-11-25T03:00:00Z', { model: 'm1', input: 1000, cached: 400, output: 500, total: 1500, durationMs: 10000 }),
+  ];
+  const directory = await ledger(t, { '2026-11-25': rows });
+  const report = await uncached.usageReport(directory, { timeZone: 'UTC', now: NOW, range: 'today' });
+  assert.equal(report.totals.cacheHitRate, 1800 / 3000);
+  assert.equal(report.totals.p50DurationMs, 2000);
+  assert.equal(report.totals.p95DurationMs, 10000);
+  assert.equal(report.totals.outputTokensPerSec, 76.9);
+  assert.equal(report.totals.totalTokensPerSec, 307.7);
+
+  const modelRow = report.dimensions.model.find(item => item.key === 'm1');
+  assert.equal(modelRow.p50DurationMs, 2000);
+  assert.equal(modelRow.p95DurationMs, 10000);
+  assert.equal(modelRow.outputTokensPerSec, 76.9);
+  assert.equal(modelRow.cacheHitRate, 0.6);
+
+  const itemR1 = report.requests.items.find(item => item.id === 'r1');
+  assert.equal(itemR1.cacheHitRate, 0.8);
+  assert.equal(itemR1.outputTokensPerSec, 200);
+  assert.equal(itemR1.totalTokensPerSec, 1200);
 });

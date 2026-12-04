@@ -1,11 +1,446 @@
-/* Sign-in page of the web client; the stage and composer come from stage.css. */
-html:has(#web-login) { background: #0e0e0e; }
-.web-talk { gap: 16px; text-align: center; }
-.web-talk h1 { margin: 0; font: 600 24px/32px var(--font-sans); }
-.web-lead, .web-note, .web-device { margin: 0; color: var(--sand-text-secondary); font: 15px/22px var(--font-sans); }
-.web-note { font-size: 13px; line-height: 20px; }
-.web-form { position: relative; width: 100%; margin-top: 44px; }
-.web-paired { display: grid; gap: 16px; width: 100%; }
-.web-device { color: var(--sand-text-primary); }
-.web-actions { display: flex; gap: 12px; justify-content: center; flex-wrap: wrap; }
-.web-actions .btn { min-width: 140px; justify-content: center; }
+/* Sign-in page of the web client (/web/login) and invite page shared styles. */
+html:has(#invite-page) {
+  background: #0e0e0e;
+}
+
+/* Android-aligned Light & Dark palette for /web/login (follows theme.js & prefers-color-scheme). */
+html:has(#web-login) {
+  --wl-paper: #fcfcfc;
+  --wl-card: #ffffff;
+  --wl-surface: #f2f2f7;
+  --wl-text: #141414;
+  --wl-text-secondary: #6e6e73;
+  --wl-text-muted: #8e8e93;
+  --wl-border: #e5e5ea;
+  --wl-primary-bg: #141414;
+  --wl-primary-fg: #ffffff;
+  --wl-primary-hover: #2c2c30;
+  --wl-danger-bg: rgba(220, 38, 38, 0.08);
+  --wl-danger-border: rgba(220, 38, 38, 0.24);
+  --wl-danger-text: #dc2626;
+  background: var(--wl-paper);
+  color: var(--wl-text);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]):has(#web-login) {
+    --wl-paper: #141414;
+    --wl-card: #1e1e22;
+    --wl-surface: #2c2c32;
+    --wl-text: #f5f5f7;
+    --wl-text-secondary: #a1a1aa;
+    --wl-text-muted: #71717a;
+    --wl-border: #303038;
+    --wl-primary-bg: #f5f5f7;
+    --wl-primary-fg: #141414;
+    --wl-primary-hover: #e4e4e7;
+    --wl-danger-bg: rgba(248, 113, 113, 0.14);
+    --wl-danger-border: rgba(248, 113, 113, 0.34);
+    --wl-danger-text: #fca5a5;
+  }
+}
+
+:root[data-theme="dark"]:has(#web-login) {
+  --wl-paper: #141414;
+  --wl-card: #1e1e22;
+  --wl-surface: #2c2c32;
+  --wl-text: #f5f5f7;
+  --wl-text-secondary: #a1a1aa;
+  --wl-text-muted: #71717a;
+  --wl-border: #303038;
+  --wl-primary-bg: #f5f5f7;
+  --wl-primary-fg: #141414;
+  --wl-primary-hover: #e4e4e7;
+  --wl-danger-bg: rgba(248, 113, 113, 0.14);
+  --wl-danger-border: rgba(248, 113, 113, 0.34);
+  --wl-danger-text: #fca5a5;
+}
+
+#web-login.web-auth {
+  display: flex;
+  flex-direction: column;
+  min-height: 100dvh;
+  max-height: 100dvh;
+  overflow-x: hidden;
+  overflow-y: auto;
+  background: var(--wl-paper);
+  color: var(--wl-text);
+  padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px) env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px);
+  box-sizing: border-box;
+}
+
+#web-login .web-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px;
+  flex: none;
+}
+
+#web-login .web-top-brand {
+  font: 600 16px/22px var(--font-sans);
+  letter-spacing: -0.01em;
+  color: var(--wl-text);
+}
+
+#web-login .web-top-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+#web-login .web-lang-pill,
+#web-login .web-theme-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 36px;
+  border: 1px solid var(--wl-border);
+  border-radius: 9999px;
+  background: var(--wl-card);
+  color: var(--wl-text);
+  font-family: var(--font-sans);
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease, transform 100ms ease;
+}
+
+#web-login .web-lang-pill {
+  padding: 0 14px;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+
+#web-login .web-theme-btn {
+  width: 36px;
+  padding: 0;
+}
+
+#web-login .web-lang-pill:hover,
+#web-login .web-theme-btn:hover {
+  background: var(--wl-surface);
+}
+
+#web-login .web-lang-pill:active,
+#web-login .web-theme-btn:active {
+  transform: scale(0.96);
+}
+
+#web-login .web-theme-icon--sun { display: none; }
+#web-login .web-theme-icon--moon { display: block; }
+:root[data-theme="dark"] #web-login .web-theme-icon--sun { display: block; }
+:root[data-theme="dark"] #web-login .web-theme-icon--moon { display: none; }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) #web-login .web-theme-icon--sun { display: block; }
+  :root:not([data-theme="light"]) #web-login .web-theme-icon--moon { display: none; }
+}
+
+.web-talk {
+  gap: 16px;
+  text-align: center;
+}
+
+#web-login .web-talk {
+  flex: 1 1 auto;
+  justify-content: center;
+  align-items: center;
+  width: min(400px, calc(100% - 40px));
+  margin: 0 auto;
+  padding: 8px 0 24px;
+  gap: 20px;
+}
+
+#web-login .web-hero {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+}
+
+#web-login .web-logo-wrap {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-bottom: 4px;
+}
+
+#web-login .web-logo-wrap .brand-mark {
+  width: 60px;
+  height: 60px;
+  display: block;
+}
+
+#web-login .web-subtitle {
+  margin: 0;
+  font: 500 13px/18px var(--font-sans);
+  color: var(--wl-text-secondary);
+}
+
+.web-talk h1 {
+  margin: 0;
+  font: 600 24px/32px var(--font-sans);
+}
+
+#web-login .web-talk h1 {
+  margin: 0;
+  font: 700 26px/32px var(--font-sans);
+  letter-spacing: -0.02em;
+  color: var(--wl-text);
+}
+
+.web-lead, .web-note, .web-device {
+  margin: 0;
+  color: var(--sand-text-secondary);
+  font: 15px/22px var(--font-sans);
+}
+
+#web-login .web-lead {
+  color: var(--wl-text-secondary);
+  font: 14px/20px var(--font-sans);
+  max-width: 340px;
+}
+
+.web-note {
+  font-size: 13px;
+  line-height: 20px;
+}
+
+#web-login .web-note {
+  color: var(--wl-text-muted);
+  font-size: 12.5px;
+  line-height: 18px;
+  max-width: 340px;
+}
+
+.web-form {
+  position: relative;
+  width: 100%;
+  margin-top: 44px;
+}
+
+#web-login .web-form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  width: 100%;
+  margin-top: 0;
+  text-align: left;
+}
+
+#web-login .web-mode-switch {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  padding: 4px;
+  border-radius: 9999px;
+  background: var(--wl-surface);
+  border: 1px solid var(--wl-border);
+  box-sizing: border-box;
+}
+
+#web-login .web-mode-tab {
+  height: 36px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 9999px;
+  background: transparent;
+  color: var(--wl-text-secondary);
+  font: 500 14px/20px var(--font-sans);
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+#web-login .web-mode-tab.is-active {
+  background: var(--wl-primary-bg);
+  color: var(--wl-primary-fg);
+  font-weight: 600;
+}
+
+#web-login .web-alert {
+  position: static;
+  width: 100%;
+  margin: 0;
+  padding: 10px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--wl-danger-border);
+  background: var(--wl-danger-bg);
+  color: var(--wl-danger-text);
+  font: 500 13.5px/19px var(--font-sans);
+  text-align: left;
+  box-sizing: border-box;
+}
+
+#web-login .web-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+}
+
+#web-login .web-field[hidden] {
+  display: none;
+}
+
+#web-login .web-field-label {
+  font: 600 13px/18px var(--font-sans);
+  color: var(--wl-text-secondary);
+  padding-left: 2px;
+}
+
+#web-login input.web-input {
+  width: 100%;
+  height: 46px;
+  min-height: 46px;
+  padding: 0 16px;
+  border: 1.5px solid transparent;
+  border-radius: 14px;
+  background: var(--wl-surface);
+  color: var(--wl-text);
+  font: 16px/22px var(--font-sans);
+  box-sizing: border-box;
+  box-shadow: none;
+  outline: none;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+#web-login input.web-input::placeholder {
+  color: var(--wl-text-muted);
+  font-size: 14.5px;
+}
+
+#web-login input.web-input:focus {
+  border-color: var(--wl-text);
+  background: var(--wl-card);
+  box-shadow: none;
+}
+
+#web-login .web-submit-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 48px;
+  margin-top: 2px;
+  padding: 0 20px;
+  border: 0;
+  border-radius: 9999px;
+  background: var(--wl-primary-bg);
+  color: var(--wl-primary-fg);
+  font: 600 15.5px/22px var(--font-sans);
+  cursor: pointer;
+  transition: background-color 140ms ease, opacity 140ms ease, transform 100ms ease;
+}
+
+#web-login .web-submit-btn:hover:not(:disabled) {
+  background: var(--wl-primary-hover);
+}
+
+#web-login .web-submit-btn:active:not(:disabled) {
+  transform: scale(0.99);
+}
+
+#web-login .web-submit-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+#web-login .auth-talk.pending .web-submit-btn > span {
+  opacity: 0;
+}
+
+#web-login .auth-talk.pending .web-submit-btn::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 18px;
+  height: 18px;
+  margin: auto;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 9999px;
+  animation: spin 700ms linear infinite;
+}
+
+.web-paired {
+  display: grid;
+  gap: 16px;
+  width: 100%;
+}
+
+.web-device {
+  color: var(--sand-text-primary);
+}
+
+#web-login .web-device {
+  color: var(--wl-text);
+  font-size: 15px;
+}
+
+.web-actions {
+  display: flex;
+  gap: 12px;
+  justify-content: center;
+  flex-wrap: wrap;
+}
+
+.web-actions .btn {
+  min-width: 140px;
+  justify-content: center;
+}
+
+#web-login .web-actions .btn {
+  min-width: 112px;
+  height: 42px;
+  border-radius: 9999px;
+  border-color: var(--wl-border);
+  background: var(--wl-card);
+  color: var(--wl-text);
+}
+
+#web-login .web-actions .btn-primary {
+  border-color: transparent;
+  background: var(--wl-primary-bg);
+  color: var(--wl-primary-fg);
+}
+
+#web-login .web-password-form {
+  margin-top: 8px;
+}
+
+#web-login .web-password-confirm-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+#web-login .web-submit-btn--compact {
+  width: 46px;
+  height: 46px;
+  flex: none;
+  margin-top: 0;
+  padding: 0;
+}
+
+#web-login #web-face {
+  display: none !important;
+}
+
+@media (max-height: 700px) {
+  #web-login .web-talk {
+    gap: 14px;
+    padding: 4px 0 16px;
+  }
+  #web-login .web-logo-wrap .brand-mark {
+    width: 56px;
+    height: 56px;
+  }
+  #web-login .web-talk h1 {
+    font-size: 24px;
+    line-height: 30px;
+  }
+  #web-login .web-form {
+    gap: 11px;
+  }
+}

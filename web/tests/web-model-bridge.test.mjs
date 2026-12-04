@@ -22,6 +22,11 @@ async function stageClientDir(t) {
   // The bundle serves shared .cjs scripts as .js (web/patchers/patch.mjs bundleFiles).
   await cp(path.join(repo, 'mac/clients/desktop/composer-assist.cjs'), path.join(clientStage, 'desktop/composer-assist.js'));
   await cp(path.join(repo, 'mac/clients/desktop/group-create.cjs'), path.join(clientStage, 'desktop/group-create.js'));
+  await cp(path.join(repo, 'mac/clients/desktop/settings-nav.cjs'), path.join(clientStage, 'desktop/settings-nav.js'));
+  await cp(path.join(repo, 'mac/clients/desktop/about-settings.cjs'), path.join(clientStage, 'desktop/about-settings.js'));
+  await cp(path.join(repo, 'mac/clients/desktop/bot-profile.cjs'), path.join(clientStage, 'desktop/bot-profile.js'));
+  await cp(path.join(repo, 'mac/clients/desktop/brand-text.cjs'), path.join(clientStage, 'desktop/brand-text.js'));
+  try { await cp(path.join(repo, 'mac/clients/desktop/list-groups.cjs'), path.join(clientStage, 'desktop/list-groups.js')); } catch {}
   return { stageDir, clientStage };
 }
 
@@ -374,6 +379,11 @@ test('real bridge.js + services.js + boot-data.js + model-bridge.mjs against liv
   // The bundle serves shared .cjs scripts as .js (web/patchers/patch.mjs bundleFiles).
   await cp(path.join(repo, 'mac/clients/desktop/composer-assist.cjs'), path.join(clientStage, 'desktop/composer-assist.js'));
   await cp(path.join(repo, 'mac/clients/desktop/group-create.cjs'), path.join(clientStage, 'desktop/group-create.js'));
+  await cp(path.join(repo, 'mac/clients/desktop/settings-nav.cjs'), path.join(clientStage, 'desktop/settings-nav.js'));
+  await cp(path.join(repo, 'mac/clients/desktop/about-settings.cjs'), path.join(clientStage, 'desktop/about-settings.js'));
+  await cp(path.join(repo, 'mac/clients/desktop/bot-profile.cjs'), path.join(clientStage, 'desktop/bot-profile.js'));
+  await cp(path.join(repo, 'mac/clients/desktop/brand-text.cjs'), path.join(clientStage, 'desktop/brand-text.js'));
+  try { await cp(path.join(repo, 'mac/clients/desktop/list-groups.cjs'), path.join(clientStage, 'desktop/list-groups.js')); } catch {}
   await writeFile(path.join(clientStage, 'official-preload.js'), [
     'export const methods = ["listAgents"];',
     'export const edges = { "desktop-mount": ["mountPanel"] };',

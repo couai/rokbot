@@ -1,0 +1,39 @@
+# RokBot
+
+> RokBot is a self-hosted, privacy-first AI Bot team that runs on your own server. It combines a Docker Bot Host (`host`), an isolated Linux execution cloud desktop with live VNC takeover (`box`), bring-your-own OpenAI / Anthropic-compatible models with 6 per-scenario routes and up to 8 fallbacks, multi-Box & No-Box routing, multi-tenant user isolation, built-in zero-account Tailcat remote networking, and 6 native clients (macOS, Windows, Linux, Android, iOS, Web) under the RokBot Noncommercial License 1.0.
+
+- Website (Simplified Chinese / Bilingual): https://rokbot.cosfoc.com/
+- Website (English): https://rokbot.cosfoc.com/en/
+- Complete AI Technical Reference: https://rokbot.cosfoc.com/llms-full.txt
+- Source Repository: https://github.com/hongfaqiu/rokbot
+- CLI Package (npm): https://www.npmjs.com/package/rokbot
+- License: https://github.com/hongfaqiu/rokbot/blob/main/LICENSE
+
+## Core Documentation
+
+- [README (Simplified Chinese)](https://github.com/hongfaqiu/rokbot/blob/main/README.md): Overview, hardware requirements, 3-step quick start, upstream comparison, and full doc index.
+- [README (English)](https://github.com/hongfaqiu/rokbot/blob/main/README.en.md): English overview, hardware requirements, 3-step quick start, and upstream comparison.
+- [Features Guide (ZH)](https://github.com/hongfaqiu/rokbot/blob/main/docs/features.md): Detailed breakdown of models, routing, canvas, usage, multi-Bot group chats, auto-review, voice, media, and remote control.
+- [Features Guide (EN)](https://github.com/hongfaqiu/rokbot/blob/main/docs/features.en.md): English feature documentation.
+- [Deployment Guide (ZH)](https://github.com/hongfaqiu/rokbot/blob/main/docs/deployment.md): `host/deploy.py` flags, LAN/public URL setup, ARM64 / Apple Silicon notes, and model provider setup.
+- [Deployment Guide (EN)](https://github.com/hongfaqiu/rokbot/blob/main/docs/deployment.en.md): English deployment guide.
+- [Clients & Patchers (ZH)](https://github.com/hongfaqiu/rokbot/blob/main/docs/clients.md): Supported baseline versions, local patcher commands for all 6 clients, and Host-hosted delta updates.
+- [Clients & Patchers (EN)](https://github.com/hongfaqiu/rokbot/blob/main/docs/clients.en.md): English client build and distribution guide.
+- [CLI Reference](https://github.com/hongfaqiu/rokbot/blob/main/docs/cli.md): `rokbot` (`npx rokbot`) commands for doctor, init, up, update, rollback, backup, and client packing.
+
+## Architecture, Multi-Tenancy & Operations
+
+- [Technical Architecture (ZH)](https://github.com/hongfaqiu/rokbot/blob/main/docs/ARCHITECTURE.md): Host, Box, Tailcat, client patchers, and storage layout.
+- [Technical Architecture (EN)](https://github.com/hongfaqiu/rokbot/blob/main/docs/ARCHITECTURE.en.md): English technical architecture reference.
+- [Multi-User & Isolation Guide (ZH)](https://github.com/hongfaqiu/rokbot/blob/main/docs/multi-tenant.md): Roles, per-user Bot/memory isolation, 3-tier Box allocation, and migration.
+- [Multi-User & Isolation Guide (EN)](https://github.com/hongfaqiu/rokbot/blob/main/docs/multi-tenant.en.md): English multi-tenant guide.
+- [AI Agent Deployment Manual (ZH)](https://github.com/hongfaqiu/rokbot/blob/main/docs/AGENT_DEPLOY.md): Step-by-step runbook designed for coding assistants deploying and operating RokBot.
+- [AI Agent Deployment Manual (EN)](https://github.com/hongfaqiu/rokbot/blob/main/docs/AGENT_DEPLOY.en.md): English coding-assistant deployment runbook.
+- [Migrate from Grok Bot](https://github.com/hongfaqiu/rokbot/blob/main/docs/migrate-from-grokbot.md): Idempotent migration with dry-run preview for Bots, memories, skills, routines, and chats.
+- [Latest Release Notes (2026-12-03)](https://github.com/hongfaqiu/rokbot/blob/main/docs/releases/2026-12-03.md): 5-group 24-page admin console, multi-Box per-Bot routing, No-Box mode, image/KV-cache pruning, and client fixes.
+
+## Compliance & Security
+
+- [FAQ & Compliance (ZH)](https://github.com/hongfaqiu/rokbot/blob/main/docs/faq.md): Frequently asked questions, binary distribution policy, and noncommercial license scope.
+- [FAQ & Compliance (EN)](https://github.com/hongfaqiu/rokbot/blob/main/docs/faq.en.md): English FAQ and compliance policy.
+- [Security Policy](https://github.com/hongfaqiu/rokbot/blob/main/SECURITY.md): Vulnerability reporting and network exposure guidance.
