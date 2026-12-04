@@ -7,6 +7,7 @@ import {
 } from './file-transfer.mjs';
 
 const DEFAULT_SAND_COMPUTER_ID = 'this-computer';
+const SAND_LOCAL_EXEC_HELLO_WINDOW_MS = 30_000;
 const SAND_LOCAL_EXEC_LIVENESS_WINDOW_MS = 90_000;
 const FALLBACK_TERMINALS_FOLDER = 'terminals';
 const DEFAULT_MAX_LOCAL_EXEC_FILE_BYTES = Infinity;
@@ -540,18 +541,19 @@ export function createLocalExecBridge({ clock = Date, gate, logs, onComputerAtta
     },
 
     submitResponses(batch) {
-      const provider = bridge.providerForBatch(batch?.providerId);
+      const frames = Array.isArray(batch?.frames) ? batch.frames : [];
+      const provider = bridge.providerForBatch(batch?.providerId, frames);
       if (provider === undefined) return;
-      for (const frame of batch?.frames ?? []) {
+      for (const frame of frames) {
         if (frame.kind === 'hello') {
           const rehello = provider.hadHello;
           provider.hadHello = true;
-          if (frame.computerId !== undefined && frame.computerId.length > 0) {
+          if (typeof frame.computerId === 'string' && frame.computerId.trim().length > 0) {
             provider.computerIdPresent = true;
-            provider.computerId = frame.computerId;
+            provider.computerId = frame.computerId.trim();
           }
-          if (frame.label !== undefined && frame.label.length > 0) {
-            provider.label = frame.label;
+          if (typeof frame.label === 'string' && frame.label.trim().length > 0) {
+            provider.label = frame.label.trim();
           }
           if (frame.terminalsFolder !== undefined && frame.terminalsFolder.length > 0) {
             provider.terminalsFolder = frame.terminalsFolder;
@@ -597,12 +599,32 @@ export function createLocalExecBridge({ clock = Date, gate, logs, onComputerAtta
       }
     },
 
-    providerForBatch(providerId) {
-      if (providerId !== undefined) {
-        const exact = byId.get(providerId);
-        if (exact !== undefined) return exact;
+    providerForBatch(providerId, frames = []) {
+      if (typeof providerId === 'string' && providerId.length > 0) {
+        return byId.get(providerId);
       }
-      return [...providers].at(-1);
+      const list = [...providers];
+      if (list.length === 0) return undefined;
+      const helloFrame = frames.find((frame) => frame?.kind === 'hello');
+      if (helloFrame) {
+        const awaitingHello = list.find((provider) => !provider.hadHello);
+        if (awaitingHello !== undefined) return awaitingHello;
+        if (typeof helloFrame.computerId === 'string' && helloFrame.computerId.trim().length > 0) {
+          const cid = helloFrame.computerId.trim();
+          const matching = list.findLast((provider) => provider.computerId === cid);
+          if (matching !== undefined) return matching;
+        }
+        return list.length === 1 ? list[0] : undefined;
+      }
+      for (const frame of frames) {
+        if (frame?.requestId) {
+          const pendingProvider = pendingRequests.get(frame.requestId)?.provider;
+          if (pendingProvider !== undefined && byId.has(pendingProvider.id)) {
+            return pendingProvider;
+          }
+        }
+      }
+      return list.length === 1 ? list[0] : undefined;
     },
 
     hasProvider() {
@@ -614,6 +636,9 @@ export function createLocalExecBridge({ clock = Date, gate, logs, onComputerAtta
     },
 
     isLive(provider, now = clock.now()) {
+      if (!provider.hadHello) {
+        return now - provider.lastSeenAt <= SAND_LOCAL_EXEC_HELLO_WINDOW_MS;
+      }
       if (!provider.hasHeartbeat) return true;
       return now - provider.lastSeenAt <= SAND_LOCAL_EXEC_LIVENESS_WINDOW_MS;
     },
@@ -641,7 +666,10 @@ export function createLocalExecBridge({ clock = Date, gate, logs, onComputerAtta
 
     resolveProvider(computerId, live = bridge.liveProviders()) {
       if (computerId === DEFAULT_SAND_COMPUTER_ID) {
-        return live.length === 1 ? live[0] : undefined;
+        const candidates = live.some((provider) => provider.hadHello)
+          ? live.filter((provider) => provider.hadHello)
+          : live;
+        return candidates.length === 1 ? candidates[0] : undefined;
       }
       const matching = computerId === undefined
         ? live
@@ -709,9 +737,19 @@ export function createLocalExecBridge({ clock = Date, gate, logs, onComputerAtta
       const now = clock.now();
       const byComputerId = new Map();
       for (const provider of providers) {
+        if (!provider.hadHello) continue;
         const id = bridge.providerComputerId(provider);
         const existing = byComputerId.get(id);
-        if (existing === undefined || provider.lastSeenAt >= existing.lastSeenAt) {
+        if (existing === undefined) {
+          byComputerId.set(id, provider);
+          continue;
+        }
+        const providerLive = bridge.isLive(provider, now);
+        const existingLive = bridge.isLive(existing, now);
+        if (
+          (providerLive && !existingLive) ||
+          (providerLive === existingLive && provider.lastSeenAt >= existing.lastSeenAt)
+        ) {
           byComputerId.set(id, provider);
         }
       }

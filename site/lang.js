@@ -14,8 +14,8 @@
     en: 'RokBot · Self-Hosted AI Bot Team, Linux Cloud Desktop & 6 Native Clients'
   };
   var DESCS = {
-    zh: 'RokBot 是部署在你自己服务器上的私有自托管 AI Bot 团队：Docker 一键部署 Host 与 Linux 云电脑（box），支持 OpenAI / Anthropic 兼容模型、6 个场景路由与 8 级备用链、多租户隔离与内置 Tailcat 组网，数据全留本地，配套 macOS、Windows、Linux、Android、iOS 与网页客户端。',
-    en: 'RokBot is a self-hosted private AI Bot team on your own server: Docker Host and Linux execution desktop (box) with live VNC takeover, bring-your-own OpenAI / Anthropic-compatible models with 6 per-scenario routes and up to 8 fallbacks, multi-user isolation, built-in Tailcat networking, zero telemetry, and native clients for macOS, Windows, Linux, Android, iOS, and Web.'
+    zh: 'RokBot 是部署在你自己服务器上的私有自托管 AI Bot 团队：Docker 一键部署 Host 与 Linux 云电脑（box），支持 OpenAI / Anthropic 兼容模型、7 个场景路由与 8 级备用链、流式分句语音通话、任务进度胶囊与主动互动、多租户隔离与内置 Tailcat 组网，数据全留本地，配套 macOS、Windows、Linux、Android、iOS 与网页客户端。',
+    en: 'RokBot is a self-hosted private AI Bot team on your own server: Docker Host and Linux execution desktop (box) with live VNC takeover, bring-your-own OpenAI / Anthropic-compatible models with 7 per-scenario routes and up to 8 fallbacks, streaming sentence-chunked voice calls, task progress capsule and proactive check-ins, multi-user isolation, built-in Tailcat networking, zero telemetry, and native clients for macOS, Windows, Linux, Android, iOS, and Web.'
   };
 
   function set(l) {

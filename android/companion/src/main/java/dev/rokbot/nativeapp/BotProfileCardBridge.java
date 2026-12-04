@@ -31,6 +31,8 @@ public final class BotProfileCardBridge {
 
     static final String ACTION_MODEL = "model";
     static final String ACTION_USAGE = "usage";
+    static final String ACTION_TASKS = "tasks";
+    static final String ACTION_PROACTIVE = "proactive";
 
     private static final long MODEL_CACHE_TTL_MS = 10_000L;
     private static final long PARALLEL_FETCH_TIMEOUT_MS = 8_000L;
@@ -39,6 +41,9 @@ public final class BotProfileCardBridge {
     private static String sCachedModelScope;
     private static JSONObject sCachedModelConfig;
     private static long sCachedModelAtMs;
+    private static String sCachedProactiveScope;
+    private static TaskProgressModel.ProactiveSettingsBundle sCachedProactiveBundle;
+    private static long sCachedProactiveAtMs;
 
     static final class BridgeResponse {
         final int statusCode;
@@ -75,6 +80,9 @@ public final class BotProfileCardBridge {
             sCachedModelScope = null;
             sCachedModelConfig = null;
             sCachedModelAtMs = 0L;
+            sCachedProactiveScope = null;
+            sCachedProactiveBundle = null;
+            sCachedProactiveAtMs = 0L;
         }
     }
 
@@ -110,11 +118,11 @@ public final class BotProfileCardBridge {
 
         if (!paired) {
             String notPaired = zh ? "未配对" : "Not paired";
-            JSONObject payload = buildProfilePayload(notPaired, notPaired, zh);
+            JSONObject payload = buildProfilePayload(notPaired, notPaired, notPaired, notPaired, zh);
             return new BridgeResponse(200, payload.toString());
         }
 
-        // Fetch /local/model and /local/usage/report in parallel so the card paints promptly.
+        // Fetch model, usage, task progress, and proactive settings in parallel so the card paints promptly.
         final JSONObject[] usageHolder = new JSONObject[1];
         final int[] usageErr = new int[1];
         Thread usageThread = new Thread(() -> {
@@ -135,6 +143,33 @@ public final class BotProfileCardBridge {
         }, "RokBotCardUsage");
         usageThread.start();
 
+        final TaskProgressModel.AgentProgressSnapshot[] tasksHolder = new TaskProgressModel.AgentProgressSnapshot[1];
+        final int[] tasksErr = new int[1];
+        Thread tasksThread = new Thread(() -> {
+            try {
+                JSONObject res = HostApiClient.getAgentTaskProgress(context, agentId);
+                tasksHolder[0] = TaskProgressModel.parseSnapshot(res);
+            } catch (HostApiClient.ApiException ae) {
+                tasksErr[0] = ae.statusCode;
+            } catch (Throwable t) {
+                tasksErr[0] = -1;
+            }
+        }, "RokBotCardTasks");
+        tasksThread.start();
+
+        final TaskProgressModel.ProactiveSettingsBundle[] proactiveHolder = new TaskProgressModel.ProactiveSettingsBundle[1];
+        final int[] proactiveErr = new int[1];
+        Thread proactiveThread = new Thread(() -> {
+            try {
+                proactiveHolder[0] = fetchProactiveBundleWithCache(context);
+            } catch (HostApiClient.ApiException ae) {
+                proactiveErr[0] = ae.statusCode;
+            } catch (Throwable t) {
+                proactiveErr[0] = -1;
+            }
+        }, "RokBotCardProactive");
+        proactiveThread.start();
+
         JSONObject modelConfig = null;
         int modelErr = 0;
         try {
@@ -145,16 +180,54 @@ public final class BotProfileCardBridge {
             modelErr = -1;
         }
 
-        try {
-            usageThread.join(PARALLEL_FETCH_TIMEOUT_MS);
-        } catch (InterruptedException ie) {
-            Thread.currentThread().interrupt();
-        }
+        long deadlineMs = System.currentTimeMillis() + PARALLEL_FETCH_TIMEOUT_MS;
+        joinThreadBounded(usageThread, deadlineMs);
+        joinThreadBounded(tasksThread, deadlineMs);
+        joinThreadBounded(proactiveThread, deadlineMs);
 
         String modelDetail = formatModelDetail(modelConfig, agentId, modelErr, zh);
         String usageDetail = formatUsageDetail(usageHolder[0], usageErr[0], zh);
-        JSONObject payload = buildProfilePayload(modelDetail, usageDetail, zh);
+        String tasksDetail = formatTasksDetail(tasksHolder[0], tasksErr[0], zh);
+        String proactiveDetail = formatProactiveDetail(proactiveHolder[0], agentId, proactiveErr[0], zh);
+        JSONObject payload = buildProfilePayload(modelDetail, usageDetail, tasksDetail, proactiveDetail, zh);
         return new BridgeResponse(200, payload.toString());
+    }
+
+    private static void joinThreadBounded(Thread thread, long deadlineMs) {
+        long remaining = deadlineMs - System.currentTimeMillis();
+        if (remaining <= 0L) return;
+        try {
+            thread.join(remaining);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private static TaskProgressModel.ProactiveSettingsBundle fetchProactiveBundleWithCache(Context context) throws Exception {
+        String scope = "";
+        try {
+            String dev = Storage.getDeviceId(context);
+            scope = dev != null ? dev : "";
+        } catch (Throwable ignored) {}
+        long now = System.currentTimeMillis();
+        synchronized (CACHE_LOCK) {
+            if (sCachedProactiveBundle != null
+                    && scope.equals(sCachedProactiveScope)
+                    && now >= sCachedProactiveAtMs
+                    && (now - sCachedProactiveAtMs) < MODEL_CACHE_TTL_MS) {
+                return sCachedProactiveBundle;
+            }
+        }
+        JSONObject fresh = HostApiClient.getProactiveSettings(context);
+        TaskProgressModel.ProactiveSettingsBundle parsed = TaskProgressModel.parseProactiveSettings(fresh);
+        if (parsed != null) {
+            synchronized (CACHE_LOCK) {
+                sCachedProactiveScope = scope;
+                sCachedProactiveBundle = parsed;
+                sCachedProactiveAtMs = System.currentTimeMillis();
+            }
+        }
+        return parsed;
     }
 
     private static JSONObject fetchModelConfigWithCache(Context context) throws Exception {
@@ -218,6 +291,14 @@ public final class BotProfileCardBridge {
                     intent = new Intent(launcher, UsageActivity.class);
                     intent.putExtra(UsageActivity.EXTRA_RANGE, "today");
                     if (!req.agentId.isEmpty()) intent.putExtra(UsageActivity.EXTRA_AGENT_ID, req.agentId);
+                } else if (ACTION_TASKS.equals(req.action)) {
+                    intent = new Intent(launcher, TaskProgressActivity.class);
+                    if (!req.agentId.isEmpty()) intent.putExtra(TaskProgressActivity.EXTRA_AGENT_ID, req.agentId);
+                    if (!req.agentName.isEmpty()) intent.putExtra(TaskProgressActivity.EXTRA_AGENT_NAME, req.agentName);
+                } else if (ACTION_PROACTIVE.equals(req.action)) {
+                    intent = new Intent(launcher, ProactiveSettingsActivity.class);
+                    if (!req.agentId.isEmpty()) intent.putExtra(ProactiveSettingsActivity.EXTRA_AGENT_ID, req.agentId);
+                    if (!req.agentName.isEmpty()) intent.putExtra(ProactiveSettingsActivity.EXTRA_AGENT_NAME, req.agentName);
                 } else {
                     return;
                 }
@@ -279,6 +360,8 @@ public final class BotProfileCardBridge {
     static String resolveActionTarget(String action) {
         if (ACTION_MODEL.equals(action)) return "ModelsActivity";
         if (ACTION_USAGE.equals(action)) return "UsageActivity";
+        if (ACTION_TASKS.equals(action)) return "TaskProgressActivity";
+        if (ACTION_PROACTIVE.equals(action)) return "ProactiveSettingsActivity";
         return null;
     }
 
@@ -391,9 +474,134 @@ public final class BotProfileCardBridge {
                 : ("Today " + tokText + " tokens · " + reqText);
     }
 
+    static String formatTasksDetail(TaskProgressModel.AgentProgressSnapshot snap, int errorStatusCode, boolean zh) {
+        if (errorStatusCode == 404) {
+            return zh ? "任务进度暂不可用（需升级 Host）" : "Task progress unavailable (update Host)";
+        }
+        if (errorStatusCode == 403) {
+            return zh ? "需管理员权限查看" : "Admin permission required";
+        }
+        if (snap == null) {
+            return zh ? "查看任务进度与后台状态" : "View task progress & background status";
+        }
+        int runningWorkers = 0;
+        if (snap.workers != null) {
+            for (TaskProgressModel.WorkerItem w : snap.workers) {
+                if (w != null && "running".equals(w.status)) runningWorkers++;
+            }
+            if (runningWorkers == 0 && !snap.workers.isEmpty()) {
+                runningWorkers = snap.workers.size();
+            }
+        }
+        int total = snap.activeProgress != null ? snap.activeProgress.total : (snap.tasks != null ? snap.tasks.size() : 0);
+        int open = 0;
+        int blocked = 0;
+        if (snap.activeProgress != null) {
+            open = Math.max(0, snap.activeProgress.open);
+            blocked = Math.max(0, snap.activeProgress.blocked);
+        } else if (snap.tasks != null) {
+            for (TaskProgressModel.TaskItem t : snap.tasks) {
+                if (t == null) continue;
+                if ("for_review".equals(t.status) || "blocked".equals(t.status)) {
+                    blocked++;
+                    open++;
+                } else if (!"done".equals(t.status) && !"canceled".equals(t.status)) {
+                    open++;
+                }
+            }
+        }
+        if (runningWorkers > 0 && open > 0) {
+            return zh
+                    ? ("执行中 · " + runningWorkers + " 个后台任务 · " + open + " 项待办")
+                    : ("Running · " + runningWorkers + " workers · " + open + " open");
+        }
+        if (runningWorkers > 0) {
+            return zh
+                    ? ("执行中 · " + runningWorkers + " 个后台任务")
+                    : ("Running · " + runningWorkers + " workers");
+        }
+        if (snap.isRunning) {
+            return zh ? "任务进行中" : "Task in progress";
+        }
+        if (blocked > 0) {
+            return zh
+                    ? (open + " 项待办 · " + blocked + " 项受阻")
+                    : (open + " open · " + blocked + " blocked");
+        }
+        if (open > 0) {
+            return zh ? (open + " 项待完成") : (open + " open");
+        }
+        if (total > 0) {
+            return zh ? ("全部完成（" + total + " 项）") : ("All done (" + total + ")");
+        }
+        return zh ? "暂无进行中的任务" : "No active tasks";
+    }
+
+    static String formatProactiveDetail(
+            TaskProgressModel.ProactiveSettingsBundle bundle,
+            String agentId,
+            int errorStatusCode,
+            boolean zh) {
+        if (errorStatusCode == 404) {
+            return zh ? "主动互动暂不可用（需升级 Host）" : "Proactive settings unavailable (update Host)";
+        }
+        if (errorStatusCode == 403) {
+            return zh ? "需管理员权限查看" : "Admin permission required";
+        }
+        if (bundle == null || bundle.defaults == null) {
+            return zh ? "管理主动互动与人格策略" : "Manage proactive interactions";
+        }
+        String safeAgentId = trimToEmpty(agentId);
+        TaskProgressModel.BotProactiveConfig bot = null;
+        if (bundle.bots != null && !safeAgentId.isEmpty()) {
+            for (TaskProgressModel.BotProactiveConfig item : bundle.bots) {
+                if (item != null && safeAgentId.equals(item.agentId)) {
+                    bot = item;
+                    break;
+                }
+            }
+        }
+        String rawMode = bot != null ? trimToEmpty(bot.mode) : "inherit";
+        String effectiveMode = ("inherit".equals(rawMode) || rawMode.isEmpty())
+                ? trimToEmpty(bundle.defaults.mode)
+                : rawMode;
+        if (!bundle.defaults.enabled || "off".equals(effectiveMode)) {
+            return zh ? "已关闭" : "Off";
+        }
+        String modeText = TaskProgressModel.modeLabel(effectiveMode, zh);
+        String personaText = "";
+        if (bot != null) {
+            String style = trimToEmpty(bot.styleOverride);
+            if (!style.isEmpty() && !"auto".equals(style)) {
+                personaText = TaskProgressModel.archetypeLabel(style, zh);
+            } else if (bot.persona != null) {
+                personaText = trimToEmpty(zh ? bot.persona.labelZh : bot.persona.labelEn);
+            }
+        }
+        String prefix = zh ? "已开启" : "On";
+        if (personaText.isEmpty()) {
+            return prefix + " · " + modeText;
+        }
+        return prefix + " · " + modeText + " · " + personaText;
+    }
+
     static JSONObject buildProfilePayload(
             String modelDetail,
             String usageDetail,
+            boolean zh) {
+        return buildProfilePayload(
+                modelDetail,
+                usageDetail,
+                formatTasksDetail(null, 0, zh),
+                formatProactiveDetail(null, "", 0, zh),
+                zh);
+    }
+
+    static JSONObject buildProfilePayload(
+            String modelDetail,
+            String usageDetail,
+            String tasksDetail,
+            String proactiveDetail,
             boolean zh) {
         JSONObject root = new JSONObject();
         try {
@@ -402,6 +610,8 @@ public final class BotProfileCardBridge {
             JSONArray rows = new JSONArray();
             rows.put(buildRow(ACTION_MODEL, zh ? "模型" : "Model", modelDetail, ACTION_MODEL));
             rows.put(buildRow(ACTION_USAGE, zh ? "用量" : "Usage", usageDetail, ACTION_USAGE));
+            rows.put(buildRow(ACTION_TASKS, zh ? "任务进度" : "Task Progress", tasksDetail, ACTION_TASKS));
+            rows.put(buildRow(ACTION_PROACTIVE, zh ? "主动互动" : "Proactive Interaction", proactiveDetail, ACTION_PROACTIVE));
             root.put("rows", rows);
         } catch (Throwable ignored) {}
         return root;

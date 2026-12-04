@@ -123,6 +123,8 @@ export const BACKEND_LOCAL_BYPASS_RPCS = [
   'aiserver.v1.GrokBotService/ListGrokBotAgents',
   'aiserver.v1.GrokBotService/UpdateGrokBotAgent',
   'aiserver.v1.GrokBotService/MintSandVoiceCallSecret',
+  'aiserver.v1.GrokBotService/RecordGrokBotVoiceCall',
+  'aiserver.v1.GrokBotService/GetGrokBotVoiceCall',
   'aiserver.v1.DashboardService/ListMarketplacePlugins',
   'aiserver.v1.GrokBotService/ListPublicGrokBotMarketplaceListings',
   'aiserver.v1.DashboardService/GetTeamPluginPopularity',
@@ -142,6 +144,19 @@ export const BACKEND_LOCAL_BYPASS_RPCS = [
   'aiserver.v1.GrokBotService/SetGrokBotMcpToolPermissions',
   'aiserver.v1.DashboardService/GetTeamAdminSettingsOrEmptyIfNotInTeam',
   'aiserver.v1.BackgroundComposerService/GetBackgroundComposerUserSettings',
+];
+
+// RPCs whose un-slashed servicePath is absent from the official HBC string table, so we compare
+// "/" + servicePath against the existing slashed path string (e.g., RPCVoiceCallHarness slices "/").
+export const BACKEND_LOCAL_BYPASS_SLASHED_RPCS = [
+  '/aiserver.v1.GrokBotService/VoiceCallHarnessSession',
+  '/aiserver.v1.GrokBotService/VoiceCallHarnessTool',
+];
+
+// Optional voice RPCs present in 1.27.0+ bundles (skipped cleanly on older bundles).
+export const OPTIONAL_BACKEND_LOCAL_BYPASS_RPCS = [
+  'aiserver.v1.GrokBotService/ReportGrokBotClientPresence',
+  'aiserver.v1.GrokBotService/SetGrokBotAgentVoice',
 ];
 
 const align4 = n => (n + 3) & ~3;
@@ -556,7 +571,12 @@ function buildPromiseResolveFalse(hbc) {
 export function buildBackendCallBody(hbc, innerClosureFnIdx) {
   const sidPost = requireStringId(hbc, 'post');
   const sidApply = requireStringId(hbc, 'apply');
-  const rpcSids = BACKEND_LOCAL_BYPASS_RPCS.map(r => requireStringId(hbc, r));
+  const sidSlash = requireStringId(hbc, '/');
+  const rpcSids = [
+    ...BACKEND_LOCAL_BYPASS_RPCS.map(r => requireStringId(hbc, r)),
+    ...OPTIONAL_BACKEND_LOCAL_BYPASS_RPCS.map(r => hbc.stringFirstId.get(r)).filter(id => id !== undefined),
+  ];
+  const slashedSids = BACKEND_LOCAL_BYPASS_SLASHED_RPCS.map(r => requireStringId(hbc, r));
 
   // Fallback original async dispatch:
   //   LoadConstUndefined r0; LoadConstUndefined r1; ReifyArgumentsStrict r1; Mov r4, r1;
@@ -595,12 +615,20 @@ export function buildBackendCallBody(hbc, innerClosureFnIdx) {
   );
 
   // Prefix: LoadParam r0, 1; for each rpcSid: LoadConstString[Long] r1, sid; JStrictEqualLong bypass, r0, r1
+  // Then r2 = "/" + r0; for each slashedSid: LoadConstString[Long] r1, sid; JStrictEqualLong bypass, r2, r1
   const prefix = [HBC98_OPCODES.LoadParam, 0, 1];
   const jmpPositions = [];
   for (const sid of rpcSids) {
     emitLoadConstString(prefix, 1, sid);
     jmpPositions.push(prefix.length);
     prefix.push(HBC98_OPCODES.JStrictEqualLong, 0, 0, 0, 0, 0, 1);
+  }
+  emitLoadConstString(prefix, 2, sidSlash);
+  prefix.push(HBC98_OPCODES.Add, 2, 2, 0);
+  for (const sid of slashedSids) {
+    emitLoadConstString(prefix, 1, sid);
+    jmpPositions.push(prefix.length);
+    prefix.push(HBC98_OPCODES.JStrictEqualLong, 0, 0, 0, 0, 2, 1);
   }
   const bypassOffset = prefix.length + fallback.length;
   for (const pos of jmpPositions) {
@@ -1379,6 +1407,77 @@ export function enableFeatureGateDefaults(buf, sites) {
   return buf;
 }
 
+const REALTIME_ENDPOINT_ERR = ' is not the Sand voice-call realtime endpoint';
+
+/**
+ * Locates `credential.websocketUrl.startsWith("wss://api.x.ai/")` in `XaiRealtimeSession` (1.27.0+)
+ * so gateway-template can bypass the origin assertion when routing to a paired Host `/local/voice/realtime`.
+ */
+export function findRealtimeEndpointCheckSites(buf) {
+  const L = readLayout(buf);
+  if (!L) throw new Error('Unable to read HBC layout for realtime endpoint check');
+  const strings = readAllStrings(buf, L);
+  const strOps = new Set(['LoadConstString', 'LoadConstStringLongIndex'].map(opcodeIndex));
+  const call2Op = opcodeIndex('Call2');
+  const jmpTrueOp = opcodeIndex('JmpTrue');
+  const jmpTrueLongOp = opcodeIndex('JmpTrueLong');
+  const hasEndpointStrings = strings.includes(REALTIME_ENDPOINT_ERR);
+  const sites = [];
+
+  for (let i = 0; i < L.functionCount; i++) {
+    const fn = readFunction(buf, L, i);
+    const body = fn.overflowed ? fn.fullHeader : fn;
+    if (!body || !body.size) continue;
+    const insns = [];
+    const errRels = [];
+    walkInstructions(buf, body.offset, body.size, (rel, spec, ops) => {
+      insns.push({ rel, id: spec.id, ops });
+      if (strOps.has(spec.id) && strings[ops[1]] === REALTIME_ENDPOINT_ERR) {
+        errRels.push(rel);
+      }
+    });
+    if (errRels.length === 0) continue;
+
+    let matched = false;
+    for (let k = 0; k + 1 < insns.length; k++) {
+      const callInsn = insns[k];
+      const jmpInsn = insns[k + 1];
+      if (callInsn.id !== call2Op) continue;
+      if (jmpInsn.id !== jmpTrueOp && jmpInsn.id !== jmpTrueLongOp) continue;
+      if (jmpInsn.ops[1] !== callInsn.ops[0] || jmpInsn.ops[0] <= 0) continue;
+      const targetRel = jmpInsn.rel + jmpInsn.ops[0];
+      if (!errRels.some(r => r > jmpInsn.rel && r < targetRel)) continue;
+      sites.push({
+        functionIndex: i,
+        call2AbsOff: body.offset + callInsn.rel,
+        call2Rel: callInsn.rel,
+        jmpTargetRel: targetRel,
+      });
+      matched = true;
+      break;
+    }
+    if (!matched) {
+      throw new Error(`Function ${i} references ${REALTIME_ENDPOINT_ERR} without expected Call2 + JmpTrue guard`);
+    }
+  }
+  if (hasEndpointStrings && sites.length === 0) {
+    throw new Error(`Bundle defines ${REALTIME_ENDPOINT_ERR} but no realtime endpoint check site was found`);
+  }
+  return sites;
+}
+
+/** Overwrites the 5-byte Call2 guard with a 5-byte JmpLong straight to the pass continuation. */
+export function allowLocalVoiceRealtimeEndpoint(buf, sites) {
+  for (const site of sites) {
+    if (buf[site.call2AbsOff] !== HBC98_OPCODES.Call2) {
+      throw new Error(`Expected Call2 opcode at 0x${site.call2AbsOff.toString(16)}, got ${buf[site.call2AbsOff]}`);
+    }
+    buf[site.call2AbsOff] = HBC98_OPCODES.JmpLong;
+    buf.writeInt32LE(site.jmpTargetRel - site.call2Rel, site.call2AbsOff + 1);
+  }
+  return buf;
+}
+
 function writeFooterSha1AndLength(buf) {
   buf.writeUInt32LE(buf.length >>> 0, 32);
   const sha1 = crypto.createHash('sha1').update(buf.subarray(0, buf.length - FOOTER_SIZE)).digest();
@@ -1636,6 +1735,8 @@ export function buildAndroidHbcRecipes(origBuf) {
   // sand_voice_call default -> true (gateway-template only: the call needs a paired Host)
   const featureGateDefaults = findFeatureGateDefaultSites(origBuf);
   enableFeatureGateDefaults(gatewayBuf, featureGateDefaults);
+  const realtimeCheckSites = findRealtimeEndpointCheckSites(origBuf);
+  allowLocalVoiceRealtimeEndpoint(gatewayBuf, realtimeCheckSites);
 
   // Point DevGatewayOverride.read SmallFuncHeader to readLfhOff
   writeOverflowSmallHeader(gatewayBuf, anchors.read.smallOff, readLfhOff);
@@ -1768,6 +1869,7 @@ export function buildAndroidHbcRecipes(origBuf) {
       Object.entries(anchors).map(([k, v]) => [k, typeof v === 'object' && v ? { index: v.index, name: v.name, offset: v.offset, size: v.bytecodeSize } : v])
     ),
     featureGateDefaults,
+    realtimeCheckSites,
     unpairedBuf,
     gatewayBuf,
     gatewayMeta,
@@ -1819,6 +1921,7 @@ function main() {
     tokenKey: result.gatewayMeta.tokenKey,
     anchors: result.anchors,
     featureGateDefaults: result.featureGateDefaults,
+    realtimeCheckSites: result.realtimeCheckSites,
   };
 
   if (outDir && !dryRun) {

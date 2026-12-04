@@ -129,6 +129,7 @@ export function createVoiceSynthesisPipeline({ synthesize, onChunk, onSegmentSta
       while (true) {
         if (signal?.aborted) break;
         while (item.chunks.length > 0) {
+          if (signal?.aborted) break;
           const chunk = item.chunks.shift();
           await onChunk(chunk, item.text);
         }

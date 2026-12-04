@@ -17,7 +17,8 @@ html.rokbot-android :is(#sand-setting-hardware-acceleration, #sand-setting-hardw
 }
 /* Android supports Tailcat via its built-in tunnel; keep the desktop Host dialog toggle visible. */
 /* The Bot cannot run commands on the phone, so there is nothing to allow under "This computer". */
-html.rokbot-android .sand-settings-panel section:has(#sand-setting-local-execution) {
+html.rokbot-android .sand-settings-panel section:has(#sand-setting-local-execution),
+html.rokbot-android .sand-settings-panel :is(#sand-setting-your-computer, section:has(#sand-setting-your-computer)) {
   display: none !important;
 }
 

@@ -511,6 +511,21 @@ function pickImageFile() {
   });
 }
 
+export function localFailureFor(error) {
+  const failure = error?.localFailure;
+  if (!failure || typeof failure.code !== 'string' || !failure.code) return null;
+  return {
+    code: failure.code,
+    detail: typeof failure.detail === 'string' ? failure.detail : (error?.message ?? ''),
+  };
+}
+
+function localUnavailableError(detail, code = 'device-tool/unavailable') {
+  const error = new Error(detail);
+  error.localFailure = { code, detail };
+  return error;
+}
+
 export function createServices(context) {
   const { gateway, server, emit, settings, systemLocale, theme, language, boot, experiments,
     profile, voice, persistence, attachments, onSettingsChanged } = context;
@@ -553,6 +568,14 @@ export function createServices(context) {
       audioBase64: toBase64(audio), mimeType, ...(spoken ? { language: spoken } : {}),
     }, timeout(120000)),
     ...createDictation({ request, emit: value => emit('dictation-text', value) }),
+    synthesizeSpeech: async ({ text, voiceId } = {}) => {
+      const reply = await request('/local/audio/speech', { text, ...(voiceId ? { voiceId } : {}) },
+        timeout(60000), 'POST', { Accept: 'application/json' });
+      if (typeof reply?.audio !== 'string' || typeof reply?.mimeType !== 'string') {
+        throw new Error(rokText('Host 没有返回语音。', 'The Host returned no speech audio.'));
+      }
+      return { audioBase64: reply.audio, mimeType: reply.mimeType };
+    },
     openSelfHostedConnection: () => context.showConnection(),
     loginCursor: () => context.showConnection(),
     addCursorAccount: () => context.showConnection(),
@@ -610,6 +633,13 @@ export function createServices(context) {
     listCursorAccounts: () => ({ accounts: [auth], activeAccountId: auth.authId, corrupt: false }),
     getCursorSelectedTeam: () => ({ selectedTeamId: null, fallback: null }),
     listCursorTeamMemberships: () => [],
+    listCursorTeamMembers: () => ({ members: [] }),
+    getGrokBotInviteByEmailEligibility: () => 'unknown',
+    // 1.7.0 checks SCIM/Okta Bot creation availability before opening the local "+ Create a Bot" flow.
+    // An unimplemented error maps to undefined and blocks creation with "Couldn't check how to create Bots".
+    getOktaBotCreateAvailability: () => ({ kind: 'unavailable' }),
+    createOktaBot: () => ({ kind: 'unserved' }),
+    findOktaCreatedBot: () => ({ agentId: null }),
     getSandAccess: () => access,
     getSandAccessFresh: () => access,
     getGrokBotTermsRecord: () => ({ seenAtMs: Date.now(), version: 1 }),
@@ -691,6 +721,7 @@ export function createServices(context) {
     getCursorBonfireStatus: () => ({ kind: 'ineligible' }),
     getLocalPitmanState: () => ({ isRecorderReady: false, session: null }),
     getPendingRestartToUpdate: () => null,
+    confirmRestartToUpdate: () => null,
     getMicrosoftTeamsAccountLinkStatus: () => ({ links: [], teamEnablement: null }),
     getCurrentMachineMessagesEnabled: () => false,
     listSecrets: () => [],
@@ -698,6 +729,7 @@ export function createServices(context) {
     listMessagesAllowedRecipients: () => [],
     listComputerUseAllowedApps: () => [],
     attachProdBoxStatus: () => ({ enabled: false }),
+    getGrokBotAutomationPurchase: () => null,
     getSandMachines: () => fetchSandMachines({ request, command, signal: timeout(5000) }),
     getLocalToolPermission: () => 'never',
     setLocalToolPermission: unavailable,
@@ -765,6 +797,13 @@ export function createServices(context) {
     setMacMailSendEnabled: () => { throw new Error(rokText('邮件发送服务不可用。', 'Mail send service unavailable.')); },
     getLocalToolActionGrant: () => ({ granted: false }),
     setLocalToolActionGrant: () => ({ stored: false }),
+    readDeviceToolPermission: () => ({ tools: {}, unavailable: true }),
+    requestDeviceToolPermission: () => { throw localUnavailableError(rokText('本机应用权限服务不可用。', 'Local device tool permission service unavailable.')); },
+    openDeviceToolPermissionSettings: () => { throw localUnavailableError(rokText('本机应用权限设置不可用。', 'Local device tool permission settings unavailable.')); },
+    disconnectDeviceTool: () => { throw localUnavailableError(rokText('本机应用连接服务不可用。', 'Local device tool service unavailable.')); },
+    readObsidianVault: () => ({ vault: null, available: false }),
+    chooseObsidianVault: () => { throw localUnavailableError(rokText('Obsidian 仓库连接不可用。', 'Obsidian vault connection unavailable.')); },
+    clearObsidianVault: () => { throw localUnavailableError(rokText('Obsidian 仓库连接不可用。', 'Obsidian vault connection unavailable.')); },
     getDesktopNotificationPermission: () => ({ status: 'granted', canOpenSettings: false }),
     requestDesktopNotificationPermission: () => ({ status: 'granted', canOpenSettings: false }),
     openDesktopNotificationSettings: () => false,

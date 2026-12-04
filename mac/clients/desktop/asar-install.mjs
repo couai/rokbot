@@ -1,15 +1,16 @@
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { constants } from 'node:fs';
-import { access, copyFile, lstat, mkdir, readFile, readlink, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { rawFsPromises } from '../shared/delta.mjs';
 import {
   buildDarwinSwapScript,
   MAC_INSTALL_ERROR_FILENAME,
   resolveDarwinAppBundle,
   stripQuarantineAttr,
 } from './mac-install.mjs';
+const { access, copyFile, lstat, mkdir, readFile, readlink, realpath, rm, stat, writeFile } = rawFsPromises;
 
 const execFileAsync = promisify(execFile);
 const WIN_INTEGRITY_RE = /\[\{"file":"resources\\\\app\.asar","alg":"SHA256","value":"([0-9a-f]{64})"\}\]/g;

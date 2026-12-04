@@ -16,10 +16,10 @@
 
 <p align="center">
   <a href="docs/media/rokbot-promo.mp4">
-    <img src="docs/media/rokbot-promo-teaser.webp" width="800" alt="RokBot tanıtım fragmanı: çoklu kullanıcı izolasyonu, Instabox bulut bilgisayarı, çoklu Bot grup sohbeti, yerel Canvas, 6 platform geçişi ve model seçimi" />
+    <img src="docs/media/rokbot-promo-teaser.webp" width="800" alt="RokBot tanıtım fragmanı: akışlı sesli arama, görev kapsülü, çoklu kullanıcı izolasyonu, Instabox bulut bilgisayarı, çoklu Bot grup sohbeti, yerel Canvas ve 1.7.1 altı platform geçişi" />
   </a>
   <br />
-  <sub><a href="docs/media/rokbot-promo.mp4">Tam tanıtım videosunu izleyin (78 saniye, Çince anlatım ve Çince/İngilizce altyazılı)</a></sub>
+  <sub><a href="docs/media/rokbot-promo.mp4">Tam tanıtım videosunu izleyin (93 saniye, Çince anlatım ve Çince/İngilizce altyazılı)</a></sub>
 </p>
 
 <!-- 用户可在 GitHub 网页编辑器中把 mp4 拖入此处，生成 user-attachments 链接后即可内嵌播放 -->
@@ -220,7 +220,7 @@ Ayrıntılar ve ekran görüntüleri için bir grubu açın.
 - **Altı platform:** Web, Mac, Windows, Linux (x64 / arm64), Android ve iOS aynı Host'a bağlanır; böylece bilgisayarınızda başlattığınız bir görevi telefonunuzdan takip edebilirsiniz.
 - **Masaüstü 1.7.0 ve delta otomatik güncelleme:** macOS, Windows ve Linux masaüstü tabanları **1.7.0** sürümüne yükseltildi (yeniden tasarlanmış Windows kurulum sihirbazı ve kayan yazma alanından tekerlek kaydırma iletimi dâhil); 1.3.3'ten beri kendi Host'unuzdaki İstemci güncellemeleri üzerinden delta güncellemeleri destekler.
 - **Web çoklu hesap ve mobil uyum:** Web istemcisi birleşik hesap/bağlantı geçişli çoklu hesap kasası ekler ve mobil düzen, kaydırma hareketleri ile oturum açmayı Android ile hizalar.
-- **Android yerinde yükseltme:** Android sürümlerinin tümü (`1.27.0-rokbot.6`) RokBot sürüm anahtarıyla imzalanmıştır; yeni sürüm eskisini kaldırmadan üzerine kurulur, yerel ekranlar, sistem paylaşımı ve yerel görsel görüntüleyici sunar.
+- **Android yerinde yükseltme:** Android sürümlerinin tümü (`1.27.0-rokbot.7`) RokBot sürüm anahtarıyla imzalanmıştır; yeni sürüm eskisini kaldırmadan üzerine kurulur, yerel ekranlar, sistem paylaşımı ve yerel görsel görüntüleyici sunar.
 
 <br clear="right" />
 
@@ -278,8 +278,16 @@ Ayrıntılar ve ekran görüntüleri için bir grubu açın.
 
 <table>
   <tr>
-    <td align="center"><img src="docs/images/readme/web-task-capsule.webp" width="380" alt="Üst çubukta canlı etkinlik özetiyle Muse tarzı görev ilerleme kapsülü" /><br /><sub>Muse tarzı görev ilerleme kapsülü</sub></td>
-    <td align="center"><img src="docs/images/readme/web-proactive-settings.webp" width="380" alt="Proaktif kontrol ayarları, sessiz saatler ve son geçmiş" /><br /><sub>Proaktif kontroller ve sessiz saatler</sub></td>
+    <td align="center"><img src="docs/images/readme/web-task-capsule.webp" width="380" alt="Üst çubukta canlı etkinlik özetiyle Muse tarzı görev ilerleme kapsülü" /><br /><sub>Web görev ilerleme kapsülü</sub></td>
+    <td align="center"><img src="docs/images/readme/web-proactive-settings.webp" width="380" alt="Proaktif kontrol ayarları, sessiz saatler ve son geçmiş" /><br /><sub>Web proaktif ayarlar ve sessiz saatler</sub></td>
+  </tr>
+</table>
+
+<table>
+  <tr>
+    <td align="center"><img src="docs/images/readme/android-task-capsule.webp" width="190" alt="Android 1.27 sohbet başlığında Muse tarzı görev ilerleme kapsülü ve sesli arama düğmesi" /><br /><sub>Android 1.27 görev kapsülü</sub></td>
+    <td align="center"><img src="docs/images/readme/android-task-progress.webp" width="190" alt="Android 1.27 Bot görevleri, arka plan çalışanları ve son etkinlikler" /><br /><sub>Android 1.27 görev ayrıntıları</sub></td>
+    <td align="center"><img src="docs/images/readme/android-proactive-settings.webp" width="190" alt="Android 1.27 proaktif ayarlar, sessiz saatler ve Bot kişilik kuralları" /><br /><sub>Android 1.27 proaktif ayarlar</sub></td>
   </tr>
 </table>
 

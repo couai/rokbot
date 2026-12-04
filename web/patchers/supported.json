@@ -1,10 +1,16 @@
 {
   "schema": "rokbot-web-build/v1",
-  "desktopVersion": "1.3.0",
-  "rendererIndexSha256": "5ea1a0aa729a3a416b63c6f0aad62cabd0ab0986b5dba2750c8af72bd015961d",
-  "preloadSha256": "e85046e06d5dc2834bd478af3f0b2e54d983c0ca847bd6e1636491a6252647d9",
-  "vncPreloadSha256": "4875cd8f20c2398f818b43674490bb23c223c9e06031159a57a0ce2f3e2a1487",
+  "desktopVersion": "1.7.0",
+  "rendererIndexSha256": "87c3db06180905b162ab7b5ea3feb4ba249ece8d8c37884cd0e5a08a8a6c217f",
+  "preloadSha256": "05d433e6ef2a9acda36c472c042b1d9594979018a9f762659854962a25077ebf",
+  "vncPreloadSha256": "3db9333e60c937c4f81f8526107b1d2e507f69182ecd9894513cc34f0e46a86c",
   "fallback": [
+    {
+      "desktopVersion": "1.3.0",
+      "rendererIndexSha256": "5ea1a0aa729a3a416b63c6f0aad62cabd0ab0986b5dba2750c8af72bd015961d",
+      "preloadSha256": "e85046e06d5dc2834bd478af3f0b2e54d983c0ca847bd6e1636491a6252647d9",
+      "vncPreloadSha256": "4875cd8f20c2398f818b43674490bb23c223c9e06031159a57a0ce2f3e2a1487"
+    },
     {
       "desktopVersion": "1.2.3",
       "rendererIndexSha256": "c89a91707b4f52a8a0caeca184efcfa1dc01141ec7867f554765e3cae97ea91e",

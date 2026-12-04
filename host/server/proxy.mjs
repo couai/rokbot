@@ -147,6 +147,65 @@ export function sseRewriter(rewrite) {
     },
   });
 }
+export function sseEventObserver(onEvent, maxInspectBytes = 64 * 1024) {
+  const decoder = new StringDecoder("utf8");
+  let buffered = "";
+  let inspectedBytes = 0;
+  let doneObserving = false;
+  function inspectBlock(text) {
+    const lines = text.split(/\r?\n/);
+    const data = lines
+      .filter((line) => line.startsWith("data:"))
+      .map((line) => line.slice(5).trimStart());
+    if (!data.length) return false;
+    let value;
+    try {
+      value = JSON.parse(data.join("\n"));
+    } catch {
+      return false;
+    }
+    return onEvent(value) === true;
+  }
+  return new Transform({
+    transform(chunk, _encoding, done) {
+      if (!doneObserving) {
+        try {
+          inspectedBytes += chunk.length;
+          if (inspectedBytes > maxInspectBytes) {
+            doneObserving = true;
+            buffered = "";
+          } else {
+            buffered += decoder.write(chunk);
+            let boundary;
+            while (!doneObserving && (boundary = /\r?\n\r?\n/.exec(buffered))) {
+              if (inspectBlock(buffered.slice(0, boundary.index))) {
+                doneObserving = true;
+                buffered = "";
+                break;
+              }
+              buffered = buffered.slice(boundary.index + boundary[0].length);
+            }
+          }
+        } catch {
+          doneObserving = true;
+          buffered = "";
+        }
+      }
+      done(null, chunk);
+    },
+    flush(done) {
+      if (!doneObserving) {
+        try {
+          buffered += decoder.end();
+          if (buffered) inspectBlock(buffered);
+        } catch {}
+        doneObserving = true;
+        buffered = "";
+      }
+      done();
+    },
+  });
+}
 export const DEFAULT_SSE_KEEPALIVE_MS = 20_000;
 export const DEFAULT_UPSTREAM_HEADERS_TIMEOUT_MS = 120_000;
 const MAX_TIMEOUT_MS = 0x7fff_ffff;
@@ -215,7 +274,9 @@ export function proxyHttp(
     path,
     token,
     body: bufferedBody = null,
+    bodyStream = null,
     rewrite,
+    observeSseEvent = null,
     ticketCookie,
     transformHtml,
     sseKeepaliveMs = DEFAULT_SSE_KEEPALIVE_MS,
@@ -330,6 +391,9 @@ export function proxyHttp(
       response.flushHeaders();
       const streams = [incoming];
       if (sse) streams.push(sseRewriter(rewrite));
+      if (isSse && okStream && identity && typeof observeSseEvent === "function") {
+        streams.push(sseEventObserver(observeSseEvent));
+      }
       if (keepalive) streams.push(sseKeepalive(keepaliveDelay));
       streams.push(response);
       pipeline(...streams, () => upstream.destroy());
@@ -338,7 +402,7 @@ export function proxyHttp(
   if (bodyBuffer !== null) {
     upstream.end(bodyBuffer);
   } else {
-    request.pipe(upstream);
+    (bodyStream ?? request).pipe(upstream);
   }
 }
 export function proxyWebSocket(request, socket, head, { target, path, token, origin, extraHeaders }) {

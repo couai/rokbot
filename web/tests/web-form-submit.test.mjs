@@ -1,4 +1,4 @@
-// Web ships the 1.3.0 desktop recipes (web/patchers/patch.mjs -> applyReleaseRecipes) and the Host
+// Web ships the 1.7.0 desktop recipes (web/patchers/patch.mjs -> applyReleaseRecipes) and the Host
 // migration wizard: their 「完成」 / submit paths never end in a silent no-op.
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -14,7 +14,7 @@ test('web: connection / account dialogs submit on click even after an IME compos
   const pane = read('windows/tools/desktop-recipes/extensions/general-pane.js');
   assert.doesNotMatch(pane, /if \(composing\.current \|\| submitting\.current/);
   assert.doesNotMatch(pane, /isComposing \|\| composing\.current/);
-  assert.match(pane, /throw new Error\(result\.error \|\| \w+Text\('连接失败/);
+  assert.match(pane, /throw new Error\(result\??\.error \|\| \w+Text\('连接失败/);
   assert.match(pane, /setError\(failure\?\.message \|\| \w+Text\('操作失败，请重试。'/);
   assert.match(pane, /onClick: \(\) => setOpen\(false\), variant: 'primary', children: \w+Text\('完成', 'Done'\)/, '完成 closes the dialog');
 });

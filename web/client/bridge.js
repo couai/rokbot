@@ -20,6 +20,7 @@ import './desktop/about-settings.js';
 import './desktop/bot-profile.js';
 import './desktop/tasks-proactive.js';
 import './desktop/voice-call-settings.js';
+import './desktop/voice-call-replay.js';
 import './desktop/brand-text.js';
 import './desktop/list-groups.js';
 import { installComposerSuggestions } from './suggestions.js';
@@ -28,7 +29,7 @@ import { rokText } from './desktop/i18n.mjs';
 import { createModelBridge } from './desktop/model-bridge.mjs';
 import {
   auth, themeState, languageState, createStaging, createAttachments, createProfile,
-  createVoiceAvailability, mintVoiceCredential, createPersistence, createServices,
+  createVoiceAvailability, mintVoiceCredential, createPersistence, createServices, localFailureFor,
 } from './services.js';
 
 // Before the renderer sets any inline style (module scripts run in document order).
@@ -252,7 +253,7 @@ async function invoke(channel, args) {
   if (channel.startsWith('dune-rpc:main:m:')) {
     const method = channel.slice('dune-rpc:main:m:'.length);
     try { return { ok: true, value: await services.call(method, args) }; }
-    catch (error) { return { ok: false, failure: { code: 'edge/handler-failed', detail: error?.message ?? String(error) } }; }
+    catch (error) { return { ok: false, failure: localFailureFor(error) ?? { code: 'edge/handler-failed', detail: error?.message ?? String(error) } }; }
   }
   const edge = /^dune-rpc:([a-z][a-z-]*):(probe|m:)/.exec(channel);
   if (edge && otherEdges.has(edge[1])) return edge[2] === 'probe' ? { ok: true, value: false }
@@ -488,6 +489,25 @@ voiceCallSettings?.installVoiceCallSettings({
     const result = await gateway.request('/local/voice/preference', { agentId, voice: voiceCallSettings.requestVoice(preference) ?? {} },
       timeout(10000), 'PUT').catch(() => ({ applied: false }));
     return { applied: result?.applied === true, preference };
+  },
+});
+// Saved voice-call turn replay buttons (mac/clients/desktop/voice-call-replay.cjs).
+globalThis.RokBotVoiceCallReplay?.installVoiceCallReplay({
+  document,
+  window,
+  locale,
+  getViewingAgentId: () => viewingAgentId,
+  replay: async ({ agentId, speaker, text }) => {
+    const resolvedId = (typeof agentId === 'string' && agentId.trim()) ? agentId.trim() : viewingAgentId;
+    const voice = voiceCallSettings?.requestVoice?.(
+      voiceCallSettings.readPreference(persistence.readClientPersistence({ key: VOICE_CALL_KEY }), resolvedId),
+    ) ?? null;
+    return gateway.request('/local/voice/replay', {
+      agentId: resolvedId,
+      speaker,
+      text,
+      ...(voice ? { voice } : {}),
+    }, timeout(60000), 'POST');
   },
 });
 // Task progress strip/drawer & Proactive interaction settings (mac/clients/desktop/tasks-proactive.cjs).

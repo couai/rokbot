@@ -1,6 +1,52 @@
 import { createHash } from 'node:crypto';
-import { createReadStream } from 'node:fs';
-import { mkdir, open, rename, rm, stat } from 'node:fs/promises';
+import * as nodeFs from 'node:fs';
+import * as nodeFsPromises from 'node:fs/promises';
+import { createRequire } from 'node:module';
+
+let cachedRawFs;
+
+export function loadRawFs() {
+  if (cachedRawFs) return cachedRawFs;
+  if (process.versions?.electron) {
+    try {
+      const req = createRequire(import.meta.url);
+      const orig = req('original-fs');
+      if (orig && typeof orig.openSync === 'function') {
+        cachedRawFs = orig;
+        return cachedRawFs;
+      }
+    } catch {
+      // Fall back to node:fs when original-fs is unavailable (e.g. plain Node tests).
+    }
+  }
+  cachedRawFs = nodeFs;
+  return cachedRawFs;
+}
+
+export const rawFs = new Proxy(nodeFs, {
+  get(target, prop) {
+    const fsImpl = loadRawFs();
+    const impl = prop in fsImpl ? fsImpl : target;
+    const val = impl[prop];
+    return typeof val === 'function' ? val.bind(impl) : val;
+  },
+});
+
+export const rawFsPromises = new Proxy(nodeFsPromises, {
+  get(target, prop) {
+    const promisesImpl = loadRawFs().promises || target;
+    const impl = prop in promisesImpl ? promisesImpl : target;
+    const val = impl[prop];
+    return typeof val === 'function' ? val.bind(impl) : val;
+  },
+});
+
+const createReadStream = (...args) => rawFs.createReadStream(...args);
+const mkdir = (...args) => rawFsPromises.mkdir(...args);
+const open = (...args) => rawFsPromises.open(...args);
+const rename = (...args) => rawFsPromises.rename(...args);
+const rm = (...args) => rawFsPromises.rm(...args);
+const stat = (...args) => rawFsPromises.stat(...args);
 import path from 'node:path';
 import { createGunzip, gunzipSync, gzipSync } from 'node:zlib';
 
@@ -260,7 +306,7 @@ export function applyDeltaBuffer(source, compressedDelta) {
 }
 
 export async function createDeltaFile(sourcePath, targetPath, deltaPath) {
-  const { readFile, writeFile } = await import('node:fs/promises');
+  const { readFile, writeFile } = rawFsPromises;
   const [sourceBuf, targetBuf] = await Promise.all([readFile(sourcePath), readFile(targetPath)]);
   const compressed = createDeltaBuffer(sourceBuf, targetBuf);
   const roundTrip = applyDeltaBuffer(sourceBuf, compressed);

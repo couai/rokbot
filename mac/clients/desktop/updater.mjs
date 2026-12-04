@@ -1,35 +1,73 @@
 import { createHash, createPublicKey, verify } from 'node:crypto';
-import { constants, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { access, mkdir, open, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { constants } from 'node:fs';
 import path from 'node:path';
 import {
   applyDeltaFile,
   canonicalDesktopDeltasPayload,
+  rawFs,
+  rawFsPromises,
   readAsarHeaderInfo,
   sha256File,
 } from '../shared/delta.mjs';
 import { MAC_INSTALL_ERROR_FILENAME } from './mac-install.mjs';
 
+const { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } = rawFs;
+const { access, mkdir, open, readdir, readFile, rename, rm, stat, writeFile } = rawFsPromises;
+
 export const DESKTOP_UPDATE_SCHEMA = 'rokbot-desktop-update/v1';
 const SUPPORTED_DESKTOP_UPDATE_SCHEMAS = new Set([DESKTOP_UPDATE_SCHEMA, 'grokbot-desktop-update/v1']);
 
+function escapePowerShellSingleQuoted(value) {
+  return String(value).replace(/'/g, "''");
+}
+
 // Start the setup after this process exits. The app calls app.quit() first, so by the
-// time PowerShell runs the old process is usually already gone; waiting on a vanished
-// pid used to burn the whole delay before installing. We wait on the named client
-// instead, so a still-shutting-down instance is not replaced under itself, and we pass
-// the profile folder so a failed silent install can record its reason where it is read.
-export function buildWindowsDelayedInstallCommand(installerPath, pid = process.pid, { profileDir = '', processName = 'Grok Bot' } = {}) {
-  const escaped = String(installerPath).replace(/'/g, "''");
-  const profile = profileDir ? String(profileDir).replace(/'/g, "''") : '';
-  const wait = Number(pid) > 0
-    ? `try { Wait-Process -Id ${Number(pid)} -Timeout 30 -ErrorAction SilentlyContinue } catch {}; `
+// time PowerShell runs the old process is usually already gone; wait bounded on both pid
+// and client process names, pass /D=<installDir>, check ExitCode, record a fallback
+// install-error.json if missing, and relaunch execPath if the app is not already running.
+export function buildWindowsDelayedInstallCommand(
+  installerPath,
+  pid = process.pid,
+  {
+    profileDir = '',
+    installDir = '',
+    execPath = '',
+    processName = 'RokBot',
+    version = '',
+    waitSeconds = 15,
+  } = {},
+) {
+  const escaped = escapePowerShellSingleQuoted(installerPath);
+  const profile = profileDir ? escapePowerShellSingleQuoted(profileDir) : '';
+  const cleanInstallDir = typeof installDir === 'string'
+    ? installDir.trim().replace(/[\\/]+$/, '')
     : '';
-  const byName = `try { while (Get-Process -Name '${String(processName).replace(/'/g, "''")}' -ErrorAction SilentlyContinue) { Start-Sleep -Milliseconds 200 } } catch {}; `;
+  const escapedInstallDir = cleanInstallDir ? escapePowerShellSingleQuoted(cleanInstallDir) : '';
+  const escapedExecPath = execPath ? escapePowerShellSingleQuoted(execPath) : '';
+  const escapedVersion = version ? escapePowerShellSingleQuoted(version) : '';
+  const timeoutSec = Math.max(1, Number(waitSeconds) || 15);
+  const processNames = Array.from(new Set([processName, 'RokBot', 'Grok Bot'].filter(Boolean)));
+  const namesList = processNames.map(n => `'${escapePowerShellSingleQuoted(n)}'`).join(',');
+  const wait = Number(pid) > 0
+    ? `try { Wait-Process -Id ${Number(pid)} -Timeout ${timeoutSec} -ErrorAction SilentlyContinue } catch {}; `
+    : '';
+  const byName = `try { $deadline = [DateTime]::UtcNow.AddSeconds(${timeoutSec}); while ((Get-Process -Name ${namesList} -ErrorAction SilentlyContinue) -and ([DateTime]::UtcNow -lt $deadline)) { Start-Sleep -Milliseconds 200 } } catch {}; `;
   const env = profile
     ? `$env:ROKBOT_PROFILE_DIR = '${profile}'; $env:RB_PROFILE_DIR = '${profile}'; `
     : '';
-  const script = `${env}${wait}${byName}Start-Process -FilePath '${escaped}' -ArgumentList '/S','/LAUNCH' -WindowStyle Hidden`;
-  return ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', script];
+  const argParts = [`'/S'`, `'/LAUNCH'`];
+  if (escapedInstallDir) {
+    argParts.push(`'/D=${escapedInstallDir}'`);
+  }
+  const argsExpr = `@(${argParts.join(',')})`;
+  const errorFallback = profile
+    ? `$errFile = Join-Path '${profile}' 'updates\\install-error.json'; if (-not (Test-Path -LiteralPath $errFile)) { New-Item -ItemType Directory -Force -Path (Split-Path -Parent $errFile) | Out-Null; $payload = (@{version='${escapedVersion}';code=('exit_' + $ec);message=('Installer exited with code ' + $ec);at=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()} | ConvertTo-Json -Compress); [System.IO.File]::WriteAllText($errFile, $payload, [System.Text.UTF8Encoding]::new($false)) }; `
+    : '';
+  const relaunchOnFail = escapedExecPath
+    ? `if (-not (Get-Process -Name ${namesList} -ErrorAction SilentlyContinue)) { Start-Process -FilePath '${escapedExecPath}' }`
+    : '';
+  const script = `${env}${wait}${byName}$p = $null; try { $p = Start-Process -FilePath '${escaped}' -ArgumentList ${argsExpr} -Wait -PassThru -WindowStyle Hidden } catch {}; if (-not $p -or $p.ExitCode -ne 0) { $ec = if ($p) { $p.ExitCode } else { -1 }; ${errorFallback}${relaunchOnFail} }`;
+  return ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-Command', script];
 }
 
 export function createTailcatUpdateFetch({

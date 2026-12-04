@@ -118,15 +118,29 @@ public class NetworkInterceptor implements Interceptor {
             boolean isDashboard = "POST".equals(httpMethod) && getDashboardMethod(path) != null;
             boolean isWebhookCredential = "POST".equals(httpMethod) && GatewayEndpointRouter.isWebhookCredentialAliasPath(path);
             boolean isUserProfile = GatewayEndpointRouter.rewriteUserProfilePath(path) != null;
+            String voiceHarnessJson = "POST".equals(httpMethod)
+                    ? GatewayEndpointRouter.localVoiceHarnessResponseJson(path)
+                    : null;
+            boolean isVoiceRecord = "POST".equals(httpMethod)
+                    && GatewayEndpointRouter.isVoiceCallRecordRpc(path);
 
             String token = Storage.getToken(mContext);
-            if ((isVoiceMint || isTranscribe || isTextToSpeech || isAvatarImage || isAppIntent || isDashboard || isUserProfile || isWebhookCredential) && (token == null || token.isEmpty())) {
+            if ((isVoiceMint || isTranscribe || isTextToSpeech || isAvatarImage || isAppIntent || isDashboard || isUserProfile || isWebhookCredential || voiceHarnessJson != null || isVoiceRecord) && (token == null || token.isEmpty())) {
                 return jsonErrorResponse(request, 401, Localize.t(mContext, "未连接 Host。", "Not connected"));
             }
             // Auto-review switch preference reads: a paired Host has no team or cloud-agent settings.
             if ("POST".equals(httpMethod) && GatewayEndpointRouter.isLocalPreferenceRpc(path)
                     && token != null && !token.isEmpty()) {
                 return jsonOkResponse(request, "{}");
+            }
+            if (voiceHarnessJson != null) {
+                return jsonOkResponse(request, voiceHarnessJson);
+            }
+            String voiceStub = ("POST".equals(httpMethod) && token != null && !token.isEmpty())
+                    ? GatewayEndpointRouter.localVoiceStubResponse(path)
+                    : null;
+            if (voiceStub != null) {
+                return jsonOkResponse(request, voiceStub);
             }
 
             String gatewayUrl;
@@ -177,6 +191,7 @@ public class NetworkInterceptor implements Interceptor {
                         try {
                             normalized.put("agentId", agentId);
                             normalized.put("audioProcessing", GatewayEndpointRouter.resolveAudioProcessingMode());
+                            GatewayEndpointRouter.attachVoicePreference(mContext, normalized);
                         } catch (Exception e) {
                             return jsonErrorResponse(request, 400, "Invalid voice request");
                         }
@@ -253,6 +268,19 @@ public class NetworkInterceptor implements Interceptor {
                             newReq.removeHeader("Content-Length");
                             newReq.header("Content-Type", "application/json");
                         }
+                    } else if (isVoiceRecord) {
+                        byte[] raw = observedRaw != null
+                                ? observedRaw
+                                : readRequestBodyBytes(request.body(), MAX_APP_INTENT_BYTES);
+                        if (raw == null && request.body() != null) {
+                            return jsonErrorResponse(request, 413, "Voice record payload too large");
+                        }
+                        if (GatewayEndpointRouter.GET_VOICE_CALL_RPC.equals(path)) {
+                            raw = GatewayEndpointRouter.normalizeGetVoiceCallBody(raw);
+                        }
+                        newReq.method("POST", createJsonRequestBody(raw != null ? new String(raw, StandardCharsets.UTF_8) : "{}"));
+                        newReq.removeHeader("Content-Length");
+                        newReq.header("Content-Type", "application/json");
                     } else if (observedRaw != null && request.body() != null) {
                         MediaType origType = request.body().contentType();
                         newReq.method(httpMethod, RequestBody.create(
@@ -314,6 +342,7 @@ public class NetworkInterceptor implements Interceptor {
                             return jsonErrorResponse(request, 502, Localize.t(mContext, "无法连接语音服务。", "Could not connect to the voice service."));
                         }
                         GatewayEndpointRouter.rewriteVoiceCredentialUrls(mContext, cred);
+                        VoiceCallOverlay.onVoiceCallMinted(mContext, GatewayEndpointRouter.getLastAgentId());
                         return response.newBuilder()
                             .header("Content-Type", "application/json")
                             .body(createBody("application/json", cred.toString().getBytes(StandardCharsets.UTF_8)))
@@ -322,7 +351,7 @@ public class NetworkInterceptor implements Interceptor {
                     return response;
                 }
             }
-            if (isVoiceMint || isTranscribe || isTextToSpeech || isAvatarImage || isAppIntent || isDashboard || isUserProfile || isWebhookCredential) {
+            if (isVoiceMint || isTranscribe || isTextToSpeech || isAvatarImage || isAppIntent || isDashboard || isUserProfile || isWebhookCredential || isVoiceRecord) {
                 return jsonErrorResponse(request, 401, Localize.t(mContext, "未连接 Host。", "Not connected"));
             }
         }

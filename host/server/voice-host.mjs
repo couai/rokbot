@@ -221,13 +221,25 @@ export class VoiceHostSession {
   /** Record only text actually played; cancelled/generated text stays in nudges. */
   spoken(id, text) {
     const request = this.requests.get(id);
-    check(request && typeof request.answer === 'string', 404, 'Voice response not found');
-    check(typeof text === 'string' && request.answer.startsWith(text), 400, 'Invalid spoken text');
+    check(request, 404, 'Voice response not found');
+    check(typeof text === 'string', 400, 'Invalid spoken text');
+    const compact = value => value.replace(/\s+/g, '');
+    if (typeof request.answer === 'string') {
+      check(
+        request.answer.startsWith(text) || compact(request.answer).startsWith(compact(text)),
+        400,
+        'Invalid spoken text',
+      );
+    }
     if (!text || this.endedAtMs !== null) return;
     const turnId = `${id}-assistant`;
     const existing = this.turns.find(turn => turn.id === turnId);
     if (existing) {
-      check(text.startsWith(existing.text), 409, 'Spoken text cannot shrink');
+      check(
+        text.startsWith(existing.text) || compact(text).startsWith(compact(existing.text)),
+        409,
+        'Spoken text cannot shrink',
+      );
       existing.text = text;
     } else this.turns.push({ id: turnId, speaker: 'assistant', text, atMs: this.now() });
   }

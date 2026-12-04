@@ -2343,7 +2343,7 @@
   }
 }
 
-/* === What's New Interactive Micro-Demos (2026-12-03 & 2026-12-01) === */
+/* === What's New Interactive Micro-Demos (2026-12-05, 2026-12-03 & 2026-12-01) === */
 .bento-card > p + .wn-widget {
   margin-top: auto;
 }
@@ -2699,6 +2699,30 @@ html.motion .wn-sync-bar i { animation: wn-sync 2.6s var(--ease) infinite; }
 .wn-snap-chips span { padding: 2px 6px; border-radius: 4px; background: var(--accent-soft); color: var(--ink); font-size: 11px; }
 .wn-redacted { justify-content: flex-start !important; align-items: center; gap: 6px !important; color: var(--ink-3) !important; padding-top: 4px; border-top: 1px solid var(--line); }
 
+/* 12-05 A: Streaming voice call pipeline */
+.wn-voice-demo.is-batch .wn-node.is-target { border-color: var(--amber); color: var(--amber-text); background: var(--amber-soft); }
+.wn-voice-demo.is-batch .wn-wire i { background: var(--amber); animation-duration: 3.2s; }
+
+/* 12-05 B: Task capsule & proactive */
+.wn-cap-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+
+/* 12-05 C: 1.7.0 platform highlights */
+.wn-c170-pane { display: none; gap: 10px; }
+.wn-c170-pane.is-active { display: grid; animation: wn-fade .22s var(--ease); }
+
+/* 12-05 D: Per-user policy presets */
+.wn-perm-pane {
+  display: none;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line);
+  background: var(--surface);
+  font-size: 11.5px;
+}
+.wn-perm-pane.is-active { display: grid; animation: wn-fade .22s var(--ease); }
+.wn-perm-pane > div { display: flex; justify-content: space-between; gap: 8px; color: var(--ink-2); }
+
 @keyframes wn-fade { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
 @keyframes wn-pulse { from { left: -14px; } to { left: 100%; } }
 @keyframes wn-sync { 0% { transform: translateX(-100%); } 65%, 100% { transform: translateX(240%); } }
@@ -2726,7 +2750,9 @@ html.motion .wn-sync-bar i { animation: wn-sync 2.6s var(--ease) infinite; }
   .wn-ctx-row.is-active,
   .wn-approve-res.is-active,
   .wn-fold-page.is-active,
-  .wn-diag-pane.is-active {
+  .wn-diag-pane.is-active,
+  .wn-c170-pane.is-active,
+  .wn-perm-pane.is-active {
     animation: none !important;
   }
 }

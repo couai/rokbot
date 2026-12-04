@@ -8,22 +8,40 @@ import { buildWindowsDelayedInstallCommand, createDesktopUpdater } from '../clie
 
 const script = args => args[args.length - 1];
 
-test('Windows hand-off does not wait on the pid it is about to replace', () => {
-  const cmd = script(buildWindowsDelayedInstallCommand("C:\\Users\\u\\AppData\\RokBot-Setup.exe", 4242));
-  assert.match(cmd, /Wait-Process -Id 4242 -Timeout 30/);
-  // The client quits before PowerShell starts, so a relaunched instance must not be
-  // mistaken for "still running" for the rest of the wait.
-  assert.match(cmd, /Get-Process -Name 'Grok Bot'/);
-  assert.match(cmd, /Start-Process -FilePath 'C:\\Users\\u\\AppData\\RokBot-Setup\.exe' -ArgumentList '\/S','\/LAUNCH'/);
+test('Windows hand-off waits bounded on pid and client names, passes /D, records errors, and relaunches on failure', () => {
+  const args = buildWindowsDelayedInstallCommand('C:\\Users\\u\\AppData\\RokBot-Setup.exe', 4242);
+  assert.ok(args.includes('-NonInteractive'));
+  assert.ok(args.includes('-ExecutionPolicy'));
+  assert.ok(args.includes('Bypass'));
+  const cmd = script(args);
+  assert.match(cmd, /Wait-Process -Id 4242 -Timeout 15/);
+  assert.match(cmd, /\$deadline = \[DateTime\]::UtcNow\.AddSeconds\(15\)/);
+  assert.match(cmd, /Get-Process -Name 'RokBot','Grok Bot'/);
+  assert.match(cmd, /Start-Process -FilePath 'C:\\Users\\u\\AppData\\RokBot-Setup\.exe' -ArgumentList @\('\/S','\/LAUNCH'\) -Wait -PassThru -WindowStyle Hidden/);
   // When the pid is gone there is nothing to wait for.
   const noPid = script(buildWindowsDelayedInstallCommand('C:\\s.exe', 0));
   assert.doesNotMatch(noPid, /Wait-Process -Id/);
   assert.match(noPid, /Start-Process/);
+
+  const fullArgs = buildWindowsDelayedInstallCommand('C:\\s.exe', 7, {
+    profileDir: "C:\\Users\\o'neil\\AppData\\Roaming\\RokBot Local",
+    installDir: 'C:\\Program Files\\RokBot\\',
+    execPath: 'C:\\Program Files\\RokBot\\RokBot.exe',
+    version: '1.7.2',
+  });
+  const fullCmd = script(fullArgs);
+  assert.doesNotMatch(fullCmd, /"/);
+  assert.match(fullCmd, /@\('\/S','\/LAUNCH','\/D=C:\\Program Files\\RokBot'\)/);
+  assert.match(fullCmd, /updates\\install-error\.json/);
+  assert.match(fullCmd, /code=\('exit_' \+ \$ec\)/);
+  assert.match(fullCmd, /ToUnixTimeMilliseconds\(\)/);
+  assert.match(fullCmd, /Start-Process -FilePath 'C:\\Program Files\\RokBot\\RokBot\.exe'/);
 });
 
 test('Windows hand-off passes the profile folder so a failed install can explain itself', () => {
   const cmd = script(buildWindowsDelayedInstallCommand('C:\\s.exe', 7, { profileDir: "C:\\Users\\o'neil\\AppData\\Roaming\\RokBot Local" }));
   assert.match(cmd, /\$env:ROKBOT_PROFILE_DIR = 'C:\\Users\\o''neil\\AppData\\Roaming\\RokBot Local'/);
+  assert.match(cmd, /\$env:RB_PROFILE_DIR = 'C:\\Users\\o''neil\\AppData\\Roaming\\RokBot Local'/);
   assert.match(cmd, /Start-Process/);
 });
 

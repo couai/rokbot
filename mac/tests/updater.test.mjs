@@ -519,3 +519,14 @@ test('updater & delta support rokbot-* schemas, RBD1 magic, rokbot-local-* confi
   assert.equal(requestedUrls.some(u => u.includes('/local/updates/macos.json?')), true);
   assert.equal(requestedUrls.some(u => u.includes('.json/')), false);
 });
+
+test('delta.mjs exports rawFs and rawFsPromises bypassing Electron virtual ASAR filesystem when original-fs is present', async () => {
+  const { loadRawFs, rawFs, rawFsPromises } = await import('../clients/shared/delta.mjs');
+  const resolved = loadRawFs();
+  assert.equal(typeof resolved.openSync, 'function');
+  assert.equal(typeof rawFs.createReadStream, 'function');
+  assert.equal(typeof rawFs.statSync, 'function');
+  assert.equal(typeof rawFsPromises.stat, 'function');
+  assert.equal(typeof rawFsPromises.open, 'function');
+  assert.equal(typeof rawFsPromises.copyFile, 'function');
+});

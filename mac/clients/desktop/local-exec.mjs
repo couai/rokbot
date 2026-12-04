@@ -29,6 +29,85 @@ export function loadLocalExecDaemon(file, platform = process.platform) {
   return daemon.exports;
 }
 
+export function deferHelloUntilWelcome(provider, { fallbackDelayMs = 2000 } = {}) {
+  if (!provider || typeof provider.postBatch !== 'function' || typeof provider.handleRequest !== 'function') {
+    return provider;
+  }
+  const origPostBatch = provider.postBatch.bind(provider);
+  const origHandleRequest = provider.handleRequest.bind(provider);
+  const origStreamRequests = typeof provider.streamRequests === 'function' ? provider.streamRequests.bind(provider) : null;
+  let pendingHello = null;
+  let fallbackTimer = null;
+
+  const clearPending = () => {
+    if (fallbackTimer !== null) {
+      clearTimeout(fallbackTimer);
+      fallbackTimer = null;
+    }
+    pendingHello = null;
+  };
+
+  provider.postBatch = async (frames, deadline, ...rest) => {
+    const hasHello = Array.isArray(frames) && frames.some(frame => frame?.kind === 'hello');
+    if (hasHello && !provider.providerId) {
+      clearPending();
+      pendingHello = { frames, deadline, rest };
+      fallbackTimer = setTimeout(() => {
+        const pending = pendingHello;
+        fallbackTimer = null;
+        if (!pending) return;
+        pendingHello = null;
+        void origPostBatch(pending.frames, pending.deadline, ...pending.rest);
+      }, fallbackDelayMs);
+      fallbackTimer.unref?.();
+      return { kind: 'deferred' };
+    }
+    return origPostBatch(frames, deadline, ...rest);
+  };
+
+  provider.handleRequest = async (frame, ...rest) => {
+    const result = await origHandleRequest(frame, ...rest);
+    if (frame?.kind === 'welcome' && provider.providerId) {
+      if (pendingHello) {
+        const pending = pendingHello;
+        clearPending();
+        await origPostBatch(pending.frames, pending.deadline, ...pending.rest);
+      } else if (provider.executor) {
+        let supervised;
+        try {
+          supervised = await provider.currentSupervised?.();
+        } catch {}
+        const hello = {
+          kind: 'hello',
+          localRoot: provider.executor.root,
+          terminalsFolder: provider.executor.terminalsFolder,
+          computerId: provider.executor.computerId,
+          label: provider.executor.computerLabel,
+          ...(supervised !== undefined ? { supervised } : {}),
+          ...(provider.options?.variant !== undefined ? { variant: provider.options.variant } : {}),
+          capabilities: {
+            ...(provider.executor.messages?.available?.() ? { messagesOp: true } : {}),
+          },
+        };
+        await origPostBatch([hello], provider.controlPostDeadline);
+      }
+    }
+    return result;
+  };
+
+  if (origStreamRequests) {
+    provider.streamRequests = async (...args) => {
+      try {
+        return await origStreamRequests(...args);
+      } finally {
+        clearPending();
+      }
+    };
+  }
+
+  return provider;
+}
+
 export async function createLocalExec({ payload, profile, config, command, request, window }) {
   const original = loadLocalExecDaemon(path.join(payload, 'local-exec-daemon/main.cjs'));
   const directory = path.join(profile, 'local-exec');
@@ -54,6 +133,7 @@ export async function createLocalExec({ payload, profile, config, command, reque
       approvalsPath, retirementsPath, standingGrantsPath }),
     onApprovalRetired: id => serialize(() => original.retireApproval(id, approvalsPath, retirementsPath)),
   });
+  deferHelloUntilWelcome(provider);
   const publishPermission = async (value = permission) => {
     // The original Host has separate single-machine and per-machine stores.
     await command('setHostSettings', { localToolPermission: value });

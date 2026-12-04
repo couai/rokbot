@@ -549,6 +549,7 @@ public class ProactiveSettingsActivity extends Activity {
         new Thread(() -> {
             try {
                 JSONObject res = HostApiClient.updateProactiveSettings(this, raw);
+                BotProfileCardBridge.invalidateCache();
                 TaskProgressModel.ProactiveSettingsBundle bundle = TaskProgressModel.parseProactiveSettings(res);
                 mMain.post(() -> {
                     mBundle = bundle;

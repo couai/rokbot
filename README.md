@@ -16,10 +16,10 @@
 
 <p align="center">
   <a href="docs/media/rokbot-promo.mp4">
-    <img src="docs/media/rokbot-promo-teaser.webp" width="800" alt="RokBot 宣传片预告动图：多用户隔离、Instabox 云电脑、多 Bot 群聊、本地画布、六端接力与模型自选" />
+    <img src="docs/media/rokbot-promo-teaser.webp" width="800" alt="RokBot 宣传片预告动图：流式语音通话、任务进度胶囊、多用户隔离、Instabox 云电脑、多 Bot 群聊、本地画布与 1.7.1 六端接力" />
   </a>
   <br />
-  <sub><a href="docs/media/rokbot-promo.mp4">观看完整宣传片（78 秒，带配音与中英字幕）</a></sub>
+  <sub><a href="docs/media/rokbot-promo.mp4">观看完整宣传片（93 秒，带配音与中英字幕）</a></sub>
 </p>
 
 <!-- 用户可在 GitHub 网页编辑器中把 mp4 拖入此处，生成 user-attachments 链接后即可内嵌播放 -->
@@ -207,6 +207,7 @@ rokbot --version
 <table>
   <tr>
     <td align="center"><img src="docs/images/readme/android-migrate.webp" width="200" alt="安卓客户端「从 Grok Bot 迁移」页面" /><br /><sub>从 Grok Bot 迁移</sub></td>
+    <td align="center"><img src="docs/images/readme/android-scenario-models.webp" width="200" alt="安卓客户端 7 个场景模型路由配置" /><br /><sub>7 个场景路由</sub></td>
     <td align="center"><img src="site/img/admin-network-external.webp" width="380" alt="管理后台「远程访问」显示宿主机外部 Tailcat 节点" /><br /><sub>远程访问（外部 Tailcat 节点）</sub></td>
   </tr>
 </table>
@@ -249,14 +250,19 @@ rokbot --version
 - **六端覆盖**：网页、Mac、Windows、Linux（x64 / arm64）、安卓和 iOS 连同一台 Host，电脑上布置的任务可以在手机上接着看。
 - **桌面端 1.7.0 与增量自动更新**：macOS、Windows、Linux 桌面端基座升至 **1.7.0**（Windows 采用重设计的安装向导，桌面端支持悬浮输入栏纵向滚轮接力），自 1.3.3 起支持通过自建 Host 的「客户端更新」检查并下载增量补丁。
 - **Web 多账号与移动端对齐**：Web 客户端新增多账号凭证库与统一账号/连接切换入口，移动端布局、手势导航与登录体验全面对齐安卓。
-- **安卓直接覆盖升级**：安卓正式版（`1.27.0-rokbot.6`）统一用 RokBot 正式签名，新版本可以直接覆盖安装，不用卸载重装，原生界面加系统分享与原生图片查看器。
+- **安卓直接覆盖升级**：安卓正式版（`1.27.0-rokbot.7`）统一用 RokBot 正式签名，新版本可以直接覆盖安装，不用卸载重装，原生界面加系统分享与原生图片查看器。
 
 <br clear="right" />
 
 <table>
   <tr>
     <td align="center"><img src="docs/images/windows-installer/wizard-phases.png" width="300" alt="Windows 重设计安装向导分步进度" /><br /><sub>Windows 安装向导</sub></td>
+    <td align="center"><img src="docs/images/readme/desktop-sidebar-groups.webp" width="340" alt="桌面端 1.7.0 会话列表按状态分组" /><br /><sub>桌面端 1.7.0 会话分组</sub></td>
     <td align="center"><img src="docs/images/readme/web-settings-main.webp" width="300" alt="Web 1.7.0 通用设置、账户与连接入口及动态图标" /><br /><sub>Web 1.7.0 设置与多账号入口</sub></td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/images/readme/android-chat-home.webp" width="180" alt="安卓 1.27.0-rokbot.7 对话首页" /><br /><sub>安卓 1.27 对话首页</sub></td>
+    <td align="center"><img src="docs/images/readme/desktop-bot-details.webp" width="340" alt="桌面端 1.7.0 Bot 详情与任务进度/主动互动入口" /><br /><sub>桌面端 1.7.0 Bot 详情</sub></td>
     <td align="center"><img src="docs/images/readme/web-login-mobile.webp" width="140" alt="Web 移动端登录与布局对齐安卓" /><br /><sub>Web 移动端对齐安卓</sub></td>
   </tr>
 </table>
@@ -274,8 +280,10 @@ rokbot --version
 
 <table>
   <tr>
-    <td align="center"><img src="docs/images/readme/android-suggestions.webp" width="200" alt="安卓客户端输入框上方的输入建议" /><br /><sub>输入建议</sub></td>
-    <td align="center"><img src="site/img/android-image-generation.webp" width="200" alt="安卓客户端里与设计助手对话并生成图片" /><br /><sub>生图</sub></td>
+    <td align="center"><img src="docs/images/readme/android-suggestions.webp" width="190" alt="安卓客户端输入框上方的输入建议" /><br /><sub>安卓输入建议</sub></td>
+    <td align="center"><img src="docs/images/readme/android-suggestions-settings.webp" width="190" alt="安卓客户端输入建议设置" /><br /><sub>输入建议设置</sub></td>
+    <td align="center"><img src="docs/images/readme/desktop-suggestions.webp" width="340" alt="桌面端 1.7.0 输入框上方输入建议" /><br /><sub>桌面端输入建议</sub></td>
+    <td align="center"><img src="site/img/android-image-generation.webp" width="190" alt="安卓客户端里与设计助手对话并生成图片" /><br /><sub>生图</sub></td>
   </tr>
 </table>
 
@@ -307,8 +315,16 @@ rokbot --version
 
 <table>
   <tr>
-    <td align="center"><img src="docs/images/readme/web-task-capsule.webp" width="380" alt="对话顶部 Muse 风格任务进度胶囊与实时执行摘要弹窗" /><br /><sub>Muse 风格任务进度胶囊</sub></td>
-    <td align="center"><img src="docs/images/readme/web-proactive-settings.webp" width="380" alt="主动互动与进度汇报设置、免打扰时段与历史记录" /><br /><sub>主动互动与免打扰设置</sub></td>
+    <td align="center"><img src="docs/images/readme/web-task-capsule.webp" width="380" alt="对话顶部 Muse 风格任务进度胶囊与实时执行摘要弹窗" /><br /><sub>Web 任务进度胶囊</sub></td>
+    <td align="center"><img src="docs/images/readme/web-proactive-settings.webp" width="380" alt="主动互动与进度汇报设置、免打扰时段与历史记录" /><br /><sub>Web 主动互动与免打扰设置</sub></td>
+  </tr>
+</table>
+
+<table>
+  <tr>
+    <td align="center"><img src="docs/images/readme/android-task-capsule.webp" width="190" alt="安卓 1.27 对话顶部 Muse 风格任务进度胶囊展开浮层及语音通话入口" /><br /><sub>安卓 1.27 任务进度胶囊</sub></td>
+    <td align="center"><img src="docs/images/readme/android-task-progress.webp" width="190" alt="安卓 1.27 Bot 任务进度、后台子 Agent 与实时活动详情页" /><br /><sub>安卓 1.27 任务与后台 Worker 详情</sub></td>
+    <td align="center"><img src="docs/images/readme/android-proactive-settings.webp" width="190" alt="安卓 1.27 主动互动设置、免打扰时段与按 Bot 人格规则" /><br /><sub>安卓 1.27 主动互动设置</sub></td>
   </tr>
 </table>
 
@@ -321,6 +337,13 @@ rokbot --version
 - **App 内打开**：网页、桌面端、安卓和 iOS 都在应用内直接打开画布。
 - **默认私有，按需公开**：新画布默认只有你能看；分享后生成公开链接，可复制或重新生成，取消分享后链接立即失效。
 - **Bot 详情里的画布列表**：在 Bot 详情页查看、打开和管理这个 Bot 创建的所有画布。
+
+<table>
+  <tr>
+    <td align="center"><img src="docs/images/readme/desktop-canvas-view.webp" width="380" alt="桌面端 1.7.0 内嵌打开交互式画布（示例数据）" /><br /><sub>画布实时预览（示例数据）</sub></td>
+    <td align="center"><img src="docs/images/readme/desktop-canvas-card.webp" width="380" alt="桌面端 1.7.0 对话流中的画布预览卡片" /><br /><sub>对话中的画布卡片</sub></td>
+  </tr>
+</table>
 
 </details>
 
@@ -365,8 +388,14 @@ rokbot --version
 
 <table>
   <tr>
-    <td align="center"><img src="docs/images/readme/android-chat-list.webp" width="200" alt="安卓客户端会话列表：按进行中、已读分组" /><br /><sub>会话列表（按状态分组）</sub></td>
-    <td align="center"><img src="docs/images/readme/android-create-group.webp" width="200" alt="安卓客户端创建群聊：顶部「To:」栏选成员" /><br /><sub>创建群聊</sub></td>
+    <td align="center"><img src="docs/images/readme/android-chat-list.webp" width="190" alt="安卓客户端会话列表：按待处理、进行中、未读、已读分组" /><br /><sub>会话列表（按状态分组）</sub></td>
+    <td align="center"><img src="docs/images/readme/android-create-group.webp" width="190" alt="安卓客户端创建群聊：顶部「收件人」栏选成员" /><br /><sub>安卓创建群聊</sub></td>
+    <td align="center"><img src="docs/images/readme/android-group-chat.webp" width="190" alt="安卓客户端多 Bot 群聊协作" /><br /><sub>安卓多 Bot 群聊</sub></td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/images/readme/desktop-create-group.webp" width="260" alt="桌面端 1.7.0 新建群组弹窗" /><br /><sub>桌面端新建群组</sub></td>
+    <td align="center"><img src="docs/images/readme/desktop-group-chat.webp" width="260" alt="桌面端 1.7.0 多 Bot 群聊" /><br /><sub>桌面端多 Bot 群聊</sub></td>
+    <td align="center"><img src="docs/images/readme/desktop-group-members.webp" width="260" alt="桌面端 1.7.0 群聊详情与成员配置" /><br /><sub>群聊详情与成员</sub></td>
   </tr>
 </table>
 
@@ -382,8 +411,10 @@ rokbot --version
 
 <table>
   <tr>
-    <td align="center"><img src="docs/images/readme/android-settings.webp" width="200" alt="安卓客户端设置页：RokBot 自定义的一级菜单" /><br /><sub>设置（RokBot 一级菜单）</sub></td>
-    <td align="center"><img src="site/img/android-models.webp" width="200" alt="安卓客户端模型设置页" /><br /><sub>模型设置</sub></td>
+    <td align="center"><img src="docs/images/readme/android-settings.webp" width="190" alt="安卓客户端设置页：RokBot 自定义的一级菜单" /><br /><sub>设置（RokBot 一级菜单）</sub></td>
+    <td align="center"><img src="site/img/android-models.webp" width="190" alt="安卓客户端模型设置页" /><br /><sub>模型设置</sub></td>
+    <td align="center"><img src="docs/images/readme/android-avatar-style.webp" width="190" alt="安卓客户端动态头像样式选择（5 种动态图标与官方原版）" /><br /><sub>Bot 图标样式</sub></td>
+    <td align="center"><img src="docs/images/readme/android-connection.webp" width="190" alt="安卓客户端连接与诊断（敏感地址与设备 ID 已脱敏）" /><br /><sub>连接与诊断</sub></td>
   </tr>
 </table>
 

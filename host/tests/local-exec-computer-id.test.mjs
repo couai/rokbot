@@ -138,3 +138,112 @@ test('requireProvider throws SAND_MACHINE_ID_REQUIRED_MESSAGE when multiple prov
 
   p1.detach();
 });
+
+test('concurrent connections sending hello with undefined providerId match distinct awaiting providers with zero "this computer" entries', () => {
+  const bridge = createLocalExecBridge();
+  const d1 = bridge.registerProvider(() => {});
+  const d2 = bridge.registerProvider(() => {});
+  const d3 = bridge.registerProvider(() => {});
+
+  bridge.submitResponses({
+    providerId: undefined,
+    frames: [{ kind: 'hello', computerId: 'mac-mini', label: 'liangqishideMac-mini.local' }],
+  });
+  bridge.submitResponses({
+    providerId: undefined,
+    frames: [{ kind: 'hello', computerId: 'mac-mbp', label: 'hongfaqiudeMacBook-Pro.local' }],
+  });
+  bridge.submitResponses({
+    providerId: undefined,
+    frames: [{ kind: 'hello', computerId: 'win-desktop', label: 'DESKTOP-JBGUQCK' }],
+  });
+
+  const computers = bridge.listComputers();
+  assert.equal(computers.length, 3);
+  assert.deepEqual(
+    computers.map((c) => [c.id, c.label, c.connected]),
+    [
+      ['mac-mini', 'liangqishideMac-mini.local', true],
+      ['mac-mbp', 'hongfaqiudeMacBook-Pro.local', true],
+      ['win-desktop', 'DESKTOP-JBGUQCK', true],
+    ],
+  );
+  assert.equal(computers.some((c) => c.label === 'this computer'), false);
+
+  d1();
+  d2();
+  d3();
+});
+
+test('unknown or stale explicit providerId is ignored and never overwrites another machine', () => {
+  const bridge = createLocalExecBridge();
+  const mbp = attachProvider(bridge, { computerId: 'mac-mbp', label: 'MacBook Pro' });
+
+  bridge.submitResponses({
+    providerId: 'stale-provider-id',
+    frames: [{ kind: 'hello', computerId: 'mac-mini', label: 'Mac mini' }],
+  });
+
+  const computers = bridge.listComputers();
+  assert.equal(computers.length, 1);
+  assert.equal(computers[0].id, 'mac-mbp');
+  assert.equal(computers[0].label, 'MacBook Pro');
+
+  mbp.detach();
+});
+
+test('un-helloed provider does not appear in listComputers() and expires after SAND_LOCAL_EXEC_HELLO_WINDOW_MS', () => {
+  let now = 1_000;
+  const bridge = createLocalExecBridge({ clock: { now: () => now } });
+  const pending = [];
+  const detachPending = bridge.registerProvider((frame) => pending.push(frame));
+
+  assert.deepEqual(bridge.listComputers(), []);
+  assert.equal(bridge.liveProviders().length, 1);
+
+  now += 31_000;
+  assert.equal(bridge.liveProviders().length, 0);
+  assert.deepEqual(bridge.listComputers(), []);
+
+  detachPending();
+});
+
+test('listComputers() prefers live provider over stale duplicate for the same computerId', () => {
+  let now = 1_000;
+  const bridge = createLocalExecBridge({ clock: { now: () => now } });
+
+  const stale = attachProvider(bridge, { computerId: 'mac-mini', label: 'Old Mini' });
+  bridge.submitResponses({ providerId: stale.providerId, frames: [{ kind: 'ping' }] });
+  now += 100_000; // stale exceeds 90s heartbeat window
+
+  const fresh = attachProvider(bridge, { computerId: 'mac-mini', label: 'Mac mini' });
+  // Make fresh slightly older in lastSeenAt than a hypothetical ping, or test when stale receives a newer frame?
+  // Even if stale had a later timestamp before expiring or equal timestamp, live wins:
+  const computers = bridge.listComputers();
+  assert.equal(computers.length, 1);
+  assert.equal(computers[0].id, 'mac-mini');
+  assert.equal(computers[0].label, 'Mac mini');
+  assert.equal(computers[0].connected, true);
+
+  // Also test reverse registration order: fresh registered first, then stale registered later and goes stale.
+  fresh.detach();
+  stale.detach();
+
+  now = 1_000;
+  const liveFirst = attachProvider(bridge, { computerId: 'mac-mini', label: 'Live Mini' });
+  const staleSecond = attachProvider(bridge, { computerId: 'mac-mini', label: 'Stale Mini' });
+  bridge.submitResponses({ providerId: liveFirst.providerId, frames: [{ kind: 'ping' }] });
+  bridge.submitResponses({ providerId: staleSecond.providerId, frames: [{ kind: 'ping' }] });
+  now += 50_000;
+  bridge.submitResponses({ providerId: liveFirst.providerId, frames: [{ kind: 'ping' }] });
+  // Advance past 90s for staleSecond, while liveFirst is at 50s.
+  now += 50_000;
+
+  const list2 = bridge.listComputers();
+  assert.equal(list2.length, 1);
+  assert.equal(list2[0].label, 'Live Mini');
+  assert.equal(list2[0].connected, true);
+
+  liveFirst.detach();
+  staleSecond.detach();
+});

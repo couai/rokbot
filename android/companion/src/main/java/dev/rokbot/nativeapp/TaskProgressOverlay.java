@@ -62,7 +62,8 @@ import java.util.concurrent.Executors;
  *   right next to the Bot identity pill in the top header bar. Tapping opens a smooth
  *   spring-animated floating glassmorphic progress popover with checklist toggles, live
  *   background workers, and quick actions.
- * - In a Bot Profile screen: shows a matching floating quick-action pill ("任务进度 | 主动互动").
+ * - Bot Profile quick-action rows ("任务进度" and "主动互动") live inside the native-backed
+ *   top "Model & Status" settings card via {@link BotProfileCardBridge}.
  */
 final class TaskProgressOverlay {
     private static final String TAG = "RokBotTaskOverlay";
@@ -150,6 +151,10 @@ final class TaskProgressOverlay {
             hideOverlay(decor);
             removePopoverImmediate(decor);
         }
+    }
+
+    static void onVoiceCallScreenChanged() {
+        if (sResumed) scheduleScan(0L);
     }
 
     static void onGatewayRequest(String path, String agentId) {
@@ -253,8 +258,13 @@ final class TaskProgressOverlay {
         }
 
         if (screen.isBotProfile) {
+            hideOverlay(decor);
             removePopoverImmediate(decor);
-            renderProfilePill(act, (ViewGroup) decor, agentId, sLastBotName);
+            return;
+        }
+        if (VoiceCallOverlay.isCallScreenActive()) {
+            hideOverlay(decor);
+            removePopoverImmediate(decor);
             return;
         }
 
@@ -323,9 +333,15 @@ final class TaskProgressOverlay {
 
     private static void walkTree(Activity act, View v, ScreenState st, int[] profileHits,
                                  int screenW, int headerMinY, int headerMaxY, int depth) {
-        if (v == null || v.getVisibility() != View.VISIBLE || depth > 64) return;
+        if (v == null || v.getVisibility() != View.VISIBLE || v.getAlpha() <= 0.05f || depth > 64) return;
         Object tag = v.getTag();
         if (Integer.valueOf(OVERLAY_TAG).equals(tag) || Integer.valueOf(POPOVER_TAG).equals(tag)) return;
+        int w = v.getWidth();
+        int h = v.getHeight();
+        if (w <= 0 || h <= 0) return;
+        int[] vLoc = new int[2];
+        v.getLocationOnScreen(vLoc);
+        if (vLoc[0] + w <= 0 || vLoc[0] >= screenW || vLoc[1] + h <= 0) return;
 
         if (v instanceof EditText) {
             if (v.getHeight() > 0 && v.getWidth() > 0) st.hasComposer = true;
@@ -392,8 +408,19 @@ final class TaskProgressOverlay {
 
         if (v instanceof ViewGroup) {
             ViewGroup vg = (ViewGroup) v;
-            for (int i = 0; i < vg.getChildCount(); i++) {
-                walkTree(act, vg.getChildAt(i), st, profileHits, screenW, headerMinY, headerMaxY, depth + 1);
+            String clsName = vg.getClass().getSimpleName();
+            boolean isScreenStack = clsName.contains("ScreenStack") || clsName.contains("ScreenContainer");
+            for (int i = vg.getChildCount() - 1; i >= 0; i--) {
+                View child = vg.getChildAt(i);
+                if (child == null || child.getVisibility() != View.VISIBLE || child.getAlpha() <= 0.05f) continue;
+                int cw = child.getWidth();
+                int ch = child.getHeight();
+                if (cw <= 0 || ch <= 0) continue;
+                int[] cLoc = new int[2];
+                child.getLocationOnScreen(cLoc);
+                if (cLoc[0] + cw <= 0 || cLoc[0] >= screenW) continue;
+                walkTree(act, child, st, profileHits, screenW, headerMinY, headerMaxY, depth + 1);
+                if (isScreenStack) break;
             }
         }
     }
@@ -1063,47 +1090,6 @@ final class TaskProgressOverlay {
                 MAIN.post(() -> Toast.makeText(act, err.getMessage(), Toast.LENGTH_SHORT).show());
             }
         });
-    }
-
-    private static void renderProfilePill(Activity act, ViewGroup decor, String agentId, String botName) {
-        boolean zh = Localize.isChinese(act);
-        UiChrome.Palette p = UiChrome.palette(act);
-        LinearLayout box = ensureContainer(act, decor);
-        box.setVisibility(View.VISIBLE);
-        box.removeAllViews();
-
-        FrameLayout.LayoutParams flp = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL
-        );
-        flp.setMargins(UiChrome.dp(act, 16), 0, UiChrome.dp(act, 16), bottomInsetPx(decor, act) + UiChrome.dp(act, 16));
-        box.setLayoutParams(flp);
-
-        LinearLayout row = new LinearLayout(act);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setBackground(new TactileCapsuleDrawable(p, false, UiChrome.dp(act, 22)));
-        row.setElevation(UiChrome.dp(act, 4));
-        row.setPadding(UiChrome.dp(act, 6), UiChrome.dp(act, 6), UiChrome.dp(act, 6), UiChrome.dp(act, 6));
-
-        TextView tasksBtn = UiChrome.makePillButton(act, zh ? "任务进度" : "Tasks", false, p, v -> {
-            Intent i = new Intent(act, TaskProgressActivity.class);
-            i.putExtra(TaskProgressActivity.EXTRA_AGENT_ID, agentId);
-            if (!botName.isEmpty()) i.putExtra(TaskProgressActivity.EXTRA_AGENT_NAME, botName);
-            act.startActivity(i);
-        });
-        TextView proactiveBtn = UiChrome.makePillButton(act, zh ? "主动互动" : "Proactive", true, p, v -> {
-            Intent i = new Intent(act, ProactiveSettingsActivity.class);
-            i.putExtra(ProactiveSettingsActivity.EXTRA_AGENT_ID, agentId);
-            if (!botName.isEmpty()) i.putExtra(ProactiveSettingsActivity.EXTRA_AGENT_NAME, botName);
-            act.startActivity(i);
-        });
-        LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        plp.leftMargin = UiChrome.dp(act, 6);
-        row.addView(tasksBtn);
-        row.addView(proactiveBtn, plp);
-        box.addView(row);
     }
 
     /** Native RokBot floating glass pill drawable matching `<`, Bot name, and `...`. */

@@ -56,10 +56,10 @@ test('site/index.html has complete SEO, hreflang, llms.txt, and Schema.org @grap
   assert.equal(faqNode.mainEntity.length, 10);
   assert.equal(faqCards.length, 10);
 
-  // Gallery counts match section copy (14 phone + 14 desktop = 28)
-  assert.equal((html.match(/<figure class="phone-card">/g) || []).length, 14);
-  assert.equal((html.match(/<figure class="desktop-card\b/g) || []).length, 14);
-  assert.equal((html.match(/data-cat="desktop"/g) || []).length, 4);
+  // Gallery counts match section copy (17 phone + 18 desktop = 35)
+  assert.equal((html.match(/<figure class="phone-card">/g) || []).length, 17);
+  assert.equal((html.match(/<figure class="desktop-card\b/g) || []).length, 18);
+  assert.equal((html.match(/data-cat="desktop"/g) || []).length, 8);
   assert.equal((html.match(/data-cat="admin"/g) || []).length, 10);
 
   // Comparison table present

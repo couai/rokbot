@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -13,6 +13,13 @@ import { bundleFiles, bundleZip, readWebIcons, webIndexHtml } from '../patchers/
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 
+async function copySharedDesktopCjs(desktopDir) {
+  for (const name of await readdir(path.join(repo, 'mac/clients/desktop'))) {
+    if (!name.endsWith('.cjs')) continue;
+    await cp(path.join(repo, 'mac/clients/desktop', name), path.join(desktopDir, name.replace(/\.cjs$/, '.js')));
+  }
+}
+
 async function stageClientDir(t) {
   const stageDir = await mkdtemp(path.join(tmpdir(), 'rokbot-web-m33-client-'));
   t.after(() => rm(stageDir, { recursive: true, force: true }));
@@ -20,15 +27,7 @@ async function stageClientDir(t) {
   await cp(path.join(repo, 'web/client'), clientStage, { recursive: true });
   await cp(path.join(repo, 'mac/clients/desktop'), path.join(clientStage, 'desktop'), { recursive: true });
   // The bundle serves shared .cjs scripts as .js (web/patchers/patch.mjs bundleFiles).
-  await cp(path.join(repo, 'mac/clients/desktop/composer-assist.cjs'), path.join(clientStage, 'desktop/composer-assist.js'));
-  await cp(path.join(repo, 'mac/clients/desktop/group-create.cjs'), path.join(clientStage, 'desktop/group-create.js'));
-  await cp(path.join(repo, 'mac/clients/desktop/settings-nav.cjs'), path.join(clientStage, 'desktop/settings-nav.js'));
-  await cp(path.join(repo, 'mac/clients/desktop/about-settings.cjs'), path.join(clientStage, 'desktop/about-settings.js'));
-  await cp(path.join(repo, 'mac/clients/desktop/bot-profile.cjs'), path.join(clientStage, 'desktop/bot-profile.js'));
-  await cp(path.join(repo, 'mac/clients/desktop/brand-text.cjs'), path.join(clientStage, 'desktop/brand-text.js'));
-  await cp(path.join(repo, 'mac/clients/desktop/tasks-proactive.cjs'), path.join(clientStage, 'desktop/tasks-proactive.js'));
-  await cp(path.join(repo, 'mac/clients/desktop/voice-call-settings.cjs'), path.join(clientStage, 'desktop/voice-call-settings.js'));
-  try { await cp(path.join(repo, 'mac/clients/desktop/list-groups.cjs'), path.join(clientStage, 'desktop/list-groups.js')); } catch {}
+  await copySharedDesktopCjs(path.join(clientStage, 'desktop'));
   return { stageDir, clientStage };
 }
 
@@ -379,15 +378,7 @@ test('real bridge.js + services.js + boot-data.js + model-bridge.mjs against liv
   await cp(path.join(repo, 'web/client'), clientStage, { recursive: true });
   await cp(path.join(repo, 'mac/clients/desktop'), path.join(clientStage, 'desktop'), { recursive: true });
   // The bundle serves shared .cjs scripts as .js (web/patchers/patch.mjs bundleFiles).
-  await cp(path.join(repo, 'mac/clients/desktop/composer-assist.cjs'), path.join(clientStage, 'desktop/composer-assist.js'));
-  await cp(path.join(repo, 'mac/clients/desktop/group-create.cjs'), path.join(clientStage, 'desktop/group-create.js'));
-  await cp(path.join(repo, 'mac/clients/desktop/settings-nav.cjs'), path.join(clientStage, 'desktop/settings-nav.js'));
-  await cp(path.join(repo, 'mac/clients/desktop/about-settings.cjs'), path.join(clientStage, 'desktop/about-settings.js'));
-  await cp(path.join(repo, 'mac/clients/desktop/bot-profile.cjs'), path.join(clientStage, 'desktop/bot-profile.js'));
-  await cp(path.join(repo, 'mac/clients/desktop/brand-text.cjs'), path.join(clientStage, 'desktop/brand-text.js'));
-  await cp(path.join(repo, 'mac/clients/desktop/tasks-proactive.cjs'), path.join(clientStage, 'desktop/tasks-proactive.js'));
-  await cp(path.join(repo, 'mac/clients/desktop/voice-call-settings.cjs'), path.join(clientStage, 'desktop/voice-call-settings.js'));
-  try { await cp(path.join(repo, 'mac/clients/desktop/list-groups.cjs'), path.join(clientStage, 'desktop/list-groups.js')); } catch {}
+  await copySharedDesktopCjs(path.join(clientStage, 'desktop'));
   await writeFile(path.join(clientStage, 'official-preload.js'), [
     'export const methods = ["listAgents"];',
     'export const edges = { "desktop-mount": ["mountPanel"] };',
@@ -614,6 +605,40 @@ test('real bridge.js + services.js + boot-data.js + model-bridge.mjs against liv
   assert.deepEqual(await ipc.invoke('dune-rpc:main:m:getDesktopNotificationPermission'), { ok: true, value: { status: 'granted', canOpenSettings: false } });
   assert.deepEqual(await ipc.invoke('dune-rpc:main:m:requestDesktopNotificationPermission'), { ok: true, value: { status: 'granted', canOpenSettings: false } });
   assert.deepEqual(await ipc.invoke('dune-rpc:main:m:openDesktopNotificationSettings'), { ok: true, value: false });
+
+  // Verify 1.7.0 IPC methods, Okta stubs, device-tool errors, and Obsidian stubs
+  for (const name of [
+    'getOktaBotCreateAvailability',
+    'createOktaBot',
+    'findOktaCreatedBot',
+    'listCursorTeamMembers',
+    'getGrokBotInviteByEmailEligibility',
+    'getGrokBotAutomationPurchase',
+    'confirmRestartToUpdate',
+    'readDeviceToolPermission',
+    'requestDeviceToolPermission',
+    'openDeviceToolPermissionSettings',
+    'disconnectDeviceTool',
+    'readObsidianVault',
+    'chooseObsidianVault',
+    'clearObsidianVault',
+  ]) {
+    assert.deepEqual(await ipc.invoke('dune-rpc:main:probe', name), { ok: true, value: true }, `probe ${name}`);
+  }
+  assert.deepEqual(await ipc.invoke('dune-rpc:main:m:getOktaBotCreateAvailability'), { ok: true, value: { kind: 'unavailable' } });
+  assert.deepEqual(await ipc.invoke('dune-rpc:main:m:createOktaBot', { teamId: 't', name: 'bot' }), { ok: true, value: { kind: 'unserved' } });
+  assert.deepEqual(await ipc.invoke('dune-rpc:main:m:findOktaCreatedBot', { teamId: 't', oktaUserId: 'u', login: 'l' }), { ok: true, value: { agentId: null } });
+  assert.deepEqual(await ipc.invoke('dune-rpc:main:m:listCursorTeamMembers', { teamId: 1 }), { ok: true, value: { members: [] } });
+  assert.deepEqual(await ipc.invoke('dune-rpc:main:m:getGrokBotInviteByEmailEligibility'), { ok: true, value: 'unknown' });
+  assert.deepEqual(await ipc.invoke('dune-rpc:main:m:getGrokBotAutomationPurchase', { agentId: 'a', automationId: 'b' }), { ok: true, value: null });
+  assert.deepEqual(await ipc.invoke('dune-rpc:main:m:confirmRestartToUpdate', { version: '1.7.0' }), { ok: true, value: null });
+  assert.deepEqual(await ipc.invoke('dune-rpc:main:m:readDeviceToolPermission'), { ok: true, value: { tools: {}, unavailable: true } });
+  for (const failMethod of ['requestDeviceToolPermission', 'openDeviceToolPermissionSettings', 'disconnectDeviceTool', 'chooseObsidianVault', 'clearObsidianVault']) {
+    const res = await ipc.invoke(`dune-rpc:main:m:${failMethod}`);
+    assert.equal(res.ok, false, `${failMethod} must fail`);
+    assert.equal(res.failure.code, 'device-tool/unavailable', `${failMethod} must preserve device-tool/unavailable code`);
+  }
+  assert.deepEqual(await ipc.invoke('dune-rpc:main:m:readObsidianVault'), { ok: true, value: { vault: null, available: false } });
 
   // window.localBot.getUsage reads the Host's usage ledger: today's totals plus periods per model.
   const usageAt = new Date(Date.now() - 60000).toISOString();

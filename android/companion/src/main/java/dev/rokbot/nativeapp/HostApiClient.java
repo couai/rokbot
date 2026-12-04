@@ -789,6 +789,30 @@ public class HostApiClient {
         return requireJsonObject(res);
     }
 
+    public static JSONObject getVoiceOptions(Context context) throws Exception {
+        HttpResult res = authedGet(context, "/local/voice/options");
+        return requireJsonObject(res);
+    }
+
+    public static JSONObject putVoicePreference(Context context, String agentId, JSONObject voicePref) throws Exception {
+        JSONObject req = new JSONObject();
+        req.put("agentId", agentId);
+        req.put("voice", voicePref != null ? voicePref : new JSONObject());
+        HttpResult res = authedRequest(context, "PUT", "/local/voice/preference", req, 15000);
+        return requireJsonObject(res);
+    }
+
+    public static JSONObject fetchVoiceReplay(
+            Context context, String agentId, String speaker, String text, JSONObject voicePref) throws Exception {
+        JSONObject req = new JSONObject();
+        req.put("agentId", agentId);
+        req.put("speaker", speaker);
+        req.put("text", text);
+        if (voicePref != null) req.put("voice", voicePref);
+        HttpResult res = authedPost(context, "/local/voice/replay", req, 60000);
+        return requireJsonObject(res);
+    }
+
     public static JSONObject getProfile(Context context) throws Exception {
         HttpResult res = authedGet(context, "/local/profile");
         return requireJsonObject(res);

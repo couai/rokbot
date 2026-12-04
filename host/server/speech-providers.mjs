@@ -43,6 +43,23 @@ async function responseJson(response) {
   catch { throw new HttpError(502, 'Speech service returned an invalid response'); }
 }
 
+/**
+ * Strip model-emitted special tokens (e.g. `<|speaker:0|>`, `<|endoftext|>`)
+ * and bracketed sound-effect markers (e.g. `[电话中的声音]`, `[混响]`,
+ * `[背景音乐]`) from ASR transcript output while preserving spoken text.
+ *
+ * @param {unknown} text
+ * @returns {string}
+ */
+export function cleanTranscriptText(text) {
+  if (typeof text !== 'string') return '';
+  return text
+    .replace(/<\|[^|<>]*\|>/g, ' ')
+    .replace(/\[(?:电话中的声音|混响|背景音乐|音乐|掌声|笑声|咳嗽|呼吸|噪音|噪声|静音|杂音|环境音)\]/g, ' ')
+    .replace(/[ \t]{2,}/g, ' ')
+    .trim();
+}
+
 export async function recognizeAudio(input, config, signal) {
   const request = await speechProviders[config.provider].request(input, config, signal);
   const response = await fetch(config.endpoint, {
@@ -59,5 +76,5 @@ export async function recognizeAudio(input, config, signal) {
   }
   const result = await responseJson(response);
   check(typeof result.text === 'string', 502, 'Speech service returned no transcript');
-  return result.text.trim();
+  return cleanTranscriptText(result.text);
 }

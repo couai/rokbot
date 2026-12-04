@@ -1,6 +1,6 @@
 # RokBot
 
-> RokBot is a self-hosted, privacy-first AI Bot team that runs on your own server. It combines a Docker Bot Host (`host`), an isolated Linux execution cloud desktop with live VNC takeover (`box`), bring-your-own OpenAI / Anthropic-compatible models with 6 per-scenario routes and up to 8 fallbacks, multi-Box & No-Box routing, multi-tenant user isolation, built-in zero-account Tailcat remote networking, and 6 native clients (macOS, Windows, Linux, Android, iOS, Web) under the RokBot Noncommercial License 1.0.
+> RokBot is a self-hosted, privacy-first AI Bot team that runs on your own server. It combines a Docker Bot Host (`host`), an isolated Linux execution cloud desktop with live VNC takeover (`box`), bring-your-own OpenAI / Anthropic-compatible models with 7 per-scenario routes (including proactive check-ins) and up to 8 fallbacks, streaming sentence-chunked TTS voice calls with mic AGC, Muse-style task progress capsule, multi-Box & No-Box routing, multi-tenant user isolation with per-user policies, built-in zero-account Tailcat remote networking, and 6 native clients (macOS, Windows, Linux, Android, iOS, Web) under the RokBot Noncommercial License 1.0.
 
 - Website (Simplified Chinese / Bilingual): https://rokbot.cosfoc.com/
 - Website (English): https://rokbot.cosfoc.com/en/
@@ -30,7 +30,7 @@
 - [AI Agent Deployment Manual (ZH)](https://github.com/hongfaqiu/rokbot/blob/main/docs/AGENT_DEPLOY.md): Step-by-step runbook designed for coding assistants deploying and operating RokBot.
 - [AI Agent Deployment Manual (EN)](https://github.com/hongfaqiu/rokbot/blob/main/docs/AGENT_DEPLOY.en.md): English coding-assistant deployment runbook.
 - [Migrate from Grok Bot](https://github.com/hongfaqiu/rokbot/blob/main/docs/migrate-from-grokbot.md): Idempotent migration with dry-run preview for Bots, memories, skills, routines, and chats.
-- [Latest Release Notes (2026-12-03)](https://github.com/hongfaqiu/rokbot/blob/main/docs/releases/2026-12-03.md): 5-group 24-page admin console, multi-Box per-Bot routing, No-Box mode, image/KV-cache pruning, and client fixes.
+- [Latest Release Notes (2026-12-05)](https://github.com/hongfaqiu/rokbot/blob/main/docs/releases/2026-12-05.md): Desktop & Web 1.7.1 (1.7.0 renderer baseline), streaming sentence-chunked voice calls with barge-in, ASR tag cleanup & click-to-replay, Muse-style task progress capsule & persona-adaptive proactive check-ins, per-user permissions & model policies, Web multi-account & mobile parity, and Android 1.27.0-rokbot.8.
 
 ## Compliance & Security
 

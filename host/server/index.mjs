@@ -16,10 +16,11 @@ import { createAutoApproveStore } from "../runtime/auto-approve-rules.mjs";
 import { isConfiguredModelRouting, publicModelRouting } from "../runtime/model-routing.mjs";
 import { UpdatesManager } from "./updates.mjs";
 import { Speech } from "./speech.mjs";
-import { VoiceConfig, callVoicePreference } from './voice-config.mjs';
+import { VoiceConfig, MAX_VOICE_TEXT, callVoicePreference } from './voice-config.mjs';
 import { VoiceSynthesis } from './voice-synthesis.mjs';
 import { listFishVoices } from './voice-catalog.mjs';
 import { Voice } from './voice.mjs';
+import { VoiceCallAudioCache } from './voice-call-audio.mjs';
 import { AudioSpeech, SPEECH_RPC_PATH } from './audio-speech.mjs';
 import { AvatarImage, AVATAR_IMAGE_LOCAL_PATH, AVATAR_IMAGE_RPC_PATH } from './avatar-image.mjs';
 import { HarnessSettings } from './harness-settings.mjs';
@@ -74,7 +75,7 @@ import {
   validateAttachmentFilename,
 } from "./attachments.mjs";
 import { DeviceConnections, proxyHttp, proxyWebSocket } from "./proxy.mjs";
-import { proxyLocalExec } from "./local-exec-proxy.mjs";
+import { LocalExecProxy } from "./local-exec-proxy.mjs";
 import { handleUpdateProxy, normalizeSelfOrigins } from "./update-proxy.mjs";
 import { VncTickets, vncPath, normalizeVncUpgradeUrl, vncUpgradeRejectionLog, NATIVE_APP_VNC_PLATFORMS, BRIDGE_VNC_RETRY, VNC_RETRY_HEADER, VNC_RETRY_ASK, VNC_RETRY_QUERY, windowToken } from "./vnc.mjs";
 import { selectionTokenFor, socketPath, withDisplayQuery } from "../runtime/box-desktop-display.mjs";
@@ -685,7 +686,9 @@ export async function createSelfHostServer(options = {}) {
       tickets.revoke(dev.id);
     }
   }
+  const voiceCallAudio = new VoiceCallAudioCache(dataDir);
   const voice = new Voice({ config: voiceConfig, speech, synthesis, auth, connections,
+    audioCache: voiceCallAudio,
     hostCall: internalHostClient(hostUrl, internalToken),
     hostEvents: internalHostEvents(hostUrl, internalToken),
     canUseVoice: (dev) => userPermissionsFor(dev).voice !== false });
@@ -700,6 +703,7 @@ export async function createSelfHostServer(options = {}) {
   modelContextSyncTimer?.unref();
   const desktopCapabilities = new DesktopCapabilities({ authenticate: device, connections, internalToken, enabled: () => harness.current().macComputer });
   const browserProviders = new DesktopBrowserProviders({ authenticate: device, connections, hostUrl, internalToken, enabled: key => harness.current()[key] });
+  const localExecProxy = new LocalExecProxy({ authenticate: device, connections, hostUrl, internalToken });
   let executionRevision = executionNode.active()?.revision;
   const limiter = options.rateLimit ?? new RateLimit();
   const speedTest = createSpeedTest({ limiter });
@@ -2148,6 +2152,32 @@ export async function createSelfHostServer(options = {}) {
       check(typeof agentId === 'string' && agentId.length > 0 && agentId.length <= 256, 400, 'Invalid voice Bot');
       return sendJson(response, 200, voice.updatePreference(found.id, agentId, callVoicePreference(preference) ?? null));
     }
+    if (request.method === 'POST' && path === '/local/voice/replay') {
+      const found = device(request, web);
+      check(userPermissionsFor(found).voice !== false, 403, '管理员已关闭该账号的语音权限');
+      limiter.check(`voice-replay:${found.id}`, 60);
+      connections.track(found.id, response);
+      const { agentId, speaker, text, voice: preference } = await jsonBody(request, 64 * 1024);
+      check(speaker === 'assistant' || speaker === 'user', 400, 'Invalid voice speaker');
+      check(typeof text === 'string' && text.trim().length > 0 && text.length <= MAX_VOICE_TEXT, 400, 'Voice text is required');
+      check(typeof agentId === 'string' && agentId.trim().length > 0 && agentId.length <= 256, 400, 'Invalid voice Bot');
+      const agent = await verifyAgent(agentId.trim(), { includeProfile: true, userId: found.userId });
+      const normalizedText = text.trim();
+      const cached = await voiceCallAudio.get({ agentId: agent.id, speaker, text: normalizedText });
+      if (cached) {
+        return sendJson(response, 200, { audioBase64: cached.toString('base64'), mimeType: 'audio/wav', cache: 'hit' });
+      }
+      check(speaker === 'assistant', 404, '该条用户原声缓存已过期或未保存');
+      const abort = new AbortController();
+      response.on('close', () => { if (!response.writableFinished) abort.abort(); });
+      const { wav } = await synthesis.synthesizeWav(normalizedText, {
+        agent,
+        preference: callVoicePreference(preference),
+        signal: abort.signal,
+      });
+      await voiceCallAudio.put({ agentId: agent.id, speaker, text: normalizedText }, wav).catch(() => {});
+      return sendJson(response, 200, { audioBase64: wav.toString('base64'), mimeType: 'audio/wav', cache: 'miss' });
+    }
     if (request.method === 'GET' && path === '/local/voice/status') {
       const found = device(request, web);
       check(userPermissionsFor(found).voice !== false, 403, '管理员已关闭该账号的语音权限');
@@ -2237,14 +2267,7 @@ export async function createSelfHostServer(options = {}) {
     }
     if (await desktopCapabilities.route(request, response, path)) return;
     if (await browserProviders.route(request, response, path)) return;
-    if (
-      proxyLocalExec(request, response, path, {
-        authenticate: device,
-        connections,
-        hostUrl,
-        internalToken,
-      })
-    ) return;
+    if (await localExecProxy.route(request, response, path)) return;
     if (request.method === "GET" && path === "/connect/status") {
       const hasCredential = web ? Boolean(cookie(request, "rokbot_web")) : request.headers.authorization !== undefined;
       const summary = await models.statusSummary();
@@ -2824,6 +2847,9 @@ export async function createSelfHostServer(options = {}) {
       if (VOICE_RPCS.has(rpcMethod)) {
         check(userPermissionsFor(found).voice !== false, 403, "管理员已关闭该账号的语音权限");
       }
+      if (rpcMethod === "recordVoiceCall" && voice?.hasRecentCall?.(found.id, input?.record?.agentId)) {
+        return sendJson(response, 200, {});
+      }
       if (rpcMethod === "setHostSettings" && found.role !== "admin") {
         check(input && typeof input === "object" && !Array.isArray(input), 400, "配置格式无效");
         const keys = Object.keys(input);
@@ -3181,7 +3207,7 @@ export async function createSelfHostServer(options = {}) {
       tenantBoxes.stopIdleSweeper();
       await federation.close();
       await network.close();
-      desktopCapabilities.close(); browserProviders.close();
+      desktopCapabilities.close(); browserProviders.close(); localExecProxy.close();
       if (modelContextSyncTimer) clearInterval(modelContextSyncTimer);
       await models.close();
       await voice.close(); await synthesis.close(); await voiceConfig.close();

@@ -130,6 +130,10 @@ test('Update wiring: auto-check trigger, verified hand-off to the installer and 
 
   assert.match(ua, /AboutActivity\.appendAboutSections\(this,\s*root,\s*p\)/, 'UpdateActivity renders About & Disclaimer sections');
   const aboutJava = read('AboutActivity.java');
+  assert.match(aboutJava, /关于 RokBot/);
+  assert.match(aboutJava, /About RokBot/);
+  assert.match(aboutJava, /源代码、发布记录与文档/);
+  assert.match(aboutJava, /Source code, releases, and documentation/);
   assert.match(aboutJava, /https:\/\/github\.com\/hongfaqiu\/rokbot/);
   assert.match(aboutJava, /https:\/\/github\.com\/hongfaqiu\/rokbot\/issues/);
   assert.match(aboutJava, /https:\/\/rokbot\.cosfoc\.com/);

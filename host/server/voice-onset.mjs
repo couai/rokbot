@@ -1,6 +1,9 @@
 // Durations count captured audio, not network packet arrival times.
 export const BUFFERED_BARGE_IN = Object.freeze({
-  voicedMs: 560, spanMs: 640, gapMs: 600, windowMs: 2000, preRollMs: 1000,
+  voicedMs: 360, spanMs: 420, gapMs: 600, windowMs: 2000, preRollMs: 1000,
+});
+const BARGE_IN_TOLERANCE = Object.freeze({
+  gapMs: 140, windowMs: 1200,
 });
 
 /** Confirm sustained speech while preserving syllables separated by brief pauses. */
@@ -20,9 +23,12 @@ export class VoiceOnset {
     pending.voicedMs += voiced ? 20 : 0;
     pending.gapMs = voiced ? 0 : pending.gapMs + 20;
     const policy = BUFFERED_BARGE_IN;
+    const isToleranceBargeIn = !pending.buffered && onsetMs > 120;
     const rejected = pending.buffered
       ? pending.gapMs >= policy.gapMs || pending.spanMs > policy.windowMs
-      : !voiced;
+      : isToleranceBargeIn
+        ? pending.gapMs >= BARGE_IN_TOLERANCE.gapMs || pending.spanMs > BARGE_IN_TOLERANCE.windowMs
+        : !voiced;
     if (rejected) {
       this.reset();
       if (voiced) this.pending = { buffered, voicedMs: 20, spanMs: 20, gapMs: 0 };

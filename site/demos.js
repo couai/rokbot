@@ -1298,18 +1298,18 @@
       macos: {
         ico: 'plat-macos',
         name: { zh: 'macOS', en: 'macOS' },
-        release: '1.3.11',
-        pin: { zh: '官方原版 1.3.0（也支持 1.2.3）', en: 'Official pin 1.3.0 (also 1.2.3)' },
+        release: '1.7.1',
+        pin: { zh: '官方原版 1.7.0（支持 1.6.0 / 1.3.0 / 1.2.3）', en: 'Official pin 1.7.0 (1.6.0 / 1.3.0 / 1.2.3)' },
         form: { zh: 'Apple Silicon 桌面客户端（.app）', en: 'Apple Silicon desktop app (.app)' },
         dist: { zh: '自行构建 / 从自己的 Host 获取', en: 'Build yourself / From your Host' },
-        cmd: 'node mac/patchers/desktop/patch.mjs --app-version 1.3.11',
+        cmd: 'node mac/patchers/desktop/patch.mjs',
         docZh: 'https://github.com/hongfaqiu/rokbot/blob/main/mac/README.md',
         docEn: 'https://github.com/hongfaqiu/rokbot/blob/main/mac/README.en.md',
         caps: [
           { label: { zh: '本地执行', en: 'Local exec' }, val: { zh: 'GUI 控制（--identity auto）+ 本机命令', en: 'GUI control (--identity auto) + shell' }, ok: true },
           { label: { zh: '云电脑 VNC', en: 'Live VNC' }, val: { zh: '支持实时观察与人工接管', en: 'Live view & instant takeover' }, ok: true },
           { label: { zh: '图片与视频', en: 'Image & Video' }, val: { zh: '附件预览、多选下载、参考图修图', en: 'Attachments, batch download, edit' }, ok: true },
-          { label: { zh: '语音能力', en: 'Voice' }, val: { zh: 'Fish / OpenAI STT + Mac 本地模型 + 通话', en: 'Fish / OpenAI STT + local Mac + calls' }, ok: true },
+          { label: { zh: '语音能力', en: 'Voice' }, val: { zh: '流式分句语音通话、打断与通话气泡重播 + AGC', en: 'Streaming voice calls, barge-in & replay + AGC' }, ok: true },
           { label: { zh: '自动更新', en: 'Auto-update' }, val: { zh: 'Host ECDSA 签名 .rbdelta 增量更新', en: 'Signed Host .rbdelta updates' }, ok: true },
           { label: { zh: '登录方式', en: 'Auth' }, val: { zh: '账号密码 + 6 位配对码 + 多账号切换', en: 'Account login + 6-digit code + multi-account' }, ok: true }
         ]
@@ -1317,18 +1317,18 @@
       windows: {
         ico: 'plat-windows',
         name: { zh: 'Windows', en: 'Windows' },
-        release: '1.3.11',
-        pin: { zh: '官方原版 1.3.0（也支持 1.2.3 / 0.71.2）', en: 'Official pin 1.3.0 (1.2.3 / 0.71.2)' },
-        form: { zh: 'x64 用户级安装版 & 便携 ZIP', en: 'x64 per-user Setup.exe & portable ZIP' },
+        release: '1.7.1',
+        pin: { zh: '官方原版 1.7.0（支持 1.6.0 / 1.3.0 / 1.2.3）', en: 'Official pin 1.7.0 (1.6.0 / 1.3.0 / 1.2.3)' },
+        form: { zh: 'x64 重设安装向导 Setup.exe & 便携 ZIP', en: 'x64 redesigned Setup.exe & portable ZIP' },
         dist: { zh: '自行构建 / 从自己的 Host 获取', en: 'Build yourself / From your Host' },
-        cmd: 'node windows/patchers/desktop/patch.mjs --app-version 1.3.11',
+        cmd: 'node windows/patchers/desktop/patch.mjs',
         docZh: 'https://github.com/hongfaqiu/rokbot/blob/main/windows/README.md',
         docEn: 'https://github.com/hongfaqiu/rokbot/blob/main/windows/README.en.md',
         caps: [
-          { label: { zh: '本地执行', en: 'Local exec' }, val: { zh: '支持本机命令、系统通知与提示音', en: 'Local shell, native toast & sound' }, ok: true },
+          { label: { zh: '本地执行', en: 'Local exec' }, val: { zh: '本机命令、toast 置前唤醒与提示音', en: 'Local shell, toast focus-to-front & sound' }, ok: true },
           { label: { zh: '云电脑 VNC', en: 'Live VNC' }, val: { zh: '支持实时观察与人工接管', en: 'Live view & instant takeover' }, ok: true },
           { label: { zh: '图片与视频', en: 'Image & Video' }, val: { zh: '图片查看器右键菜单与批量导出', en: 'Viewer context menu & batch save' }, ok: true },
-          { label: { zh: '语音能力', en: 'Voice' }, val: { zh: '语音转写与实时通话（实验）', en: 'Voice STT & live calls (beta)' }, ok: true },
+          { label: { zh: '语音能力', en: 'Voice' }, val: { zh: '流式语音通话、打断与气泡点击重播 + AGC', en: 'Streaming voice calls, barge-in & replay + AGC' }, ok: true },
           { label: { zh: '自动更新', en: 'Auto-update' }, val: { zh: 'Host 分发安装包与增量更新', en: 'Host installer & delta handoff' }, ok: true },
           { label: { zh: '登录方式', en: 'Auth' }, val: { zh: '账号密码 + 6 位配对码', en: 'Account login + 6-digit code' }, ok: true }
         ]
@@ -1336,18 +1336,18 @@
       linux: {
         ico: 'plat-linux',
         name: { zh: 'Linux 桌面', en: 'Linux Desktop' },
-        release: '1.3.11',
-        pin: { zh: '官方原版 1.3.0（x64 / arm64）', en: 'Official pin 1.3.0 (x64 / arm64)' },
+        release: '1.7.1',
+        pin: { zh: '官方原版 1.7.0（x64 / arm64）', en: 'Official pin 1.7.0 (x64 / arm64)' },
         form: { zh: '.deb、.tar.gz 与便携目录（支持跨平台打包）', en: '.deb, .tar.gz & portable (cross-buildable)' },
         dist: { zh: '自行构建 / 从自己的 Host 获取', en: 'Build yourself / From your Host' },
-        cmd: 'node linux/patchers/desktop/patch.mjs --arch x64 --app-version 1.3.11',
+        cmd: 'node linux/patchers/desktop/patch.mjs --arch x64',
         docZh: 'https://github.com/hongfaqiu/rokbot/blob/main/linux/README.md',
         docEn: 'https://github.com/hongfaqiu/rokbot/blob/main/linux/README.en.md',
         caps: [
           { label: { zh: '本地执行', en: 'Local exec' }, val: { zh: '本机命令执行 + 已移除上游 apt 源', en: 'Local shell + upstream apt source stripped' }, ok: true },
           { label: { zh: '云电脑 VNC', en: 'Live VNC' }, val: { zh: '支持实时观察与人工接管', en: 'Live view & instant takeover' }, ok: true },
           { label: { zh: '图片与视频', en: 'Image & Video' }, val: { zh: '对话生图、参考图修图与视频预览', en: 'In-chat generation, editing & video' }, ok: true },
-          { label: { zh: '语音能力', en: 'Voice' }, val: { zh: '支持 Host 配置的语音转写服务', en: 'Host-configured Voice STT' }, ok: true },
+          { label: { zh: '语音能力', en: 'Voice' }, val: { zh: '流式语音通话、打断与气泡点击重播 + AGC', en: 'Streaming voice calls, barge-in & replay + AGC' }, ok: true },
           { label: { zh: '自动更新', en: 'Auto-update' }, val: { zh: 'Host ECDSA P-256 校验更新', en: 'ECDSA P-256 verified Host updates' }, ok: true },
           { label: { zh: '双架构打包', en: 'Architectures' }, val: { zh: 'x64 与 arm64 原生支持', en: 'Native x64 & arm64 packages' }, ok: true }
         ]
@@ -1355,7 +1355,7 @@
       android: {
         ico: 'plat-android',
         name: { zh: 'Android', en: 'Android' },
-        release: '1.27.0-rokbot.5',
+        release: '1.27.0-rokbot.8',
         pin: { zh: '官方原版 1.27.0（build 3283）', en: 'Official pin 1.27.0 (build 3283)' },
         form: { zh: '16KB 对齐原生 APK（arm64-v8a）', en: '16KB-aligned native APK (arm64-v8a)' },
         dist: { zh: '自行构建 / 从自己的 Host 覆盖升级', en: 'Build yourself / In-place Host upgrade' },
@@ -1363,10 +1363,10 @@
         docZh: 'https://github.com/hongfaqiu/rokbot/blob/main/android/README.md',
         docEn: 'https://github.com/hongfaqiu/rokbot/blob/main/android/README.en.md',
         caps: [
-          { label: { zh: '移动端交互', en: 'Mobile UX' }, val: { zh: '四组折叠列表 + 原生审批卡片', en: '4-group list + native approval cards' }, ok: true },
+          { label: { zh: '移动端交互', en: 'Mobile UX' }, val: { zh: '四组列表、任务进度胶囊与主动互动设置', en: '4-group list, task capsule & proactive settings' }, ok: true },
           { label: { zh: '云电脑 VNC', en: 'Live VNC' }, val: { zh: '内置 WebView 远程查看与接管', en: 'Built-in WebView live control' }, ok: true },
           { label: { zh: '图片与视频', en: 'Image & Video' }, val: { zh: '高清预览、保存与分块流式上传', en: 'Hi-res viewer, save & chunked upload' }, ok: true },
-          { label: { zh: '语音能力', en: 'Voice' }, val: { zh: '语音消息播放、转写与实时通话', en: 'Voice playback, STT & live calls' }, ok: true },
+          { label: { zh: '语音能力', en: 'Voice' }, val: { zh: '原生通话齿轮调声、打断与通话气泡重播', en: 'Native call gear tuning, barge-in & replay' }, ok: true },
           { label: { zh: '安全升级', en: 'Safe upgrades' }, val: { zh: '校验签名证书一致性，保留配对数据', en: 'Verifies signing cert; keeps pairing' }, ok: true },
           { label: { zh: '远程组网', en: 'Tailcat' }, val: { zh: '内置 Tailcat 加密直连自有 Host', en: 'Built-in Tailcat mesh to your Host' }, ok: true }
         ]
@@ -1393,20 +1393,20 @@
       web: {
         ico: 'globe',
         name: { zh: 'Web 网页版', en: 'Web Client' },
-        release: '1.3.11 UI',
-        pin: { zh: '界面取自 Windows 1.3.0（1.2.3 / 0.71.2）', en: 'UI from Windows 1.3.0 (1.2.3 / 0.71.2)' },
+        release: '1.7.1 UI',
+        pin: { zh: '界面取自 Windows 1.7.0（支持 1.3.0 / 1.2.3 / 0.71.2）', en: 'UI from Windows 1.7.0 (1.3.0 / 1.2.3 / 0.71.2)' },
         form: { zh: '零安装浏览器应用（由 Host :18081 独立托管）', en: 'Zero-install browser app (served on Host :18081)' },
         dist: { zh: 'node web/patchers/patch.mjs --upload 上传至 Host', en: 'Upload bundle via patch.mjs --upload' },
         cmd: 'node web/patchers/patch.mjs --upload http://127.0.0.1:18080',
         docZh: 'https://github.com/hongfaqiu/rokbot/blob/main/web/README.md',
         docEn: 'https://github.com/hongfaqiu/rokbot/blob/main/web/README.en.md',
         caps: [
-          { label: { zh: '桌面端执行', en: 'Desktop shell' }, val: { zh: '浏览器沙箱运行，命令走云端 Box', en: 'Browser client; commands run on Host Box' }, ok: false },
+          { label: { zh: '多账号凭证', en: 'Multi-account' }, val: { zh: '内置多账号凭证库与统一连接切换', en: 'Multi-account vault & connection switcher' }, ok: true },
           { label: { zh: '云电脑 VNC', en: 'Live VNC' }, val: { zh: '浏览器内实时查看并接管桌面', en: 'In-browser live desktop takeover' }, ok: true },
           { label: { zh: '图片与视频', en: 'Image & Video' }, val: { zh: '生图/视频附件与大文件分块上传', en: 'Media attachments & chunked upload' }, ok: true },
-          { label: { zh: '语音能力', en: 'Voice' }, val: { zh: '支持录音转写与 TTS 语音播报', en: 'Voice recording STT & TTS playback' }, ok: true },
+          { label: { zh: '语音能力', en: 'Voice' }, val: { zh: '流式语音通话、打断与气泡点击重播 + AGC', en: 'Streaming voice calls, barge-in & replay + AGC' }, ok: true },
           { label: { zh: '升级方式', en: 'Updates' }, val: { zh: '管理页上传新界面包即刻生效', en: 'Instant update via Admin Web Client page' }, ok: true },
-          { label: { zh: '自适应排版', en: 'Responsive' }, val: { zh: '桌面用桌面版排版，手机自动切手机版', en: 'Desktop layout on PC, mobile layout on phone' }, ok: true }
+          { label: { zh: '自适应排版', en: 'Responsive' }, val: { zh: '移动端布局、手势导航与登录对齐安卓', en: 'Mobile layout, gestures & login match Android' }, ok: true }
         ]
       }
     };
@@ -1789,6 +1789,96 @@
         else if (!document.hidden && visible && !stopped && motionOK()) start();
       });
       cycleTimers.push(stopForever);
+    }
+
+    // 0. 12-05 A: Streaming voice calls
+    var voiceDemo = $('#wnVoiceDemo');
+    if (voiceDemo) {
+      var voiceBtns = $$('[data-wn-voice]', voiceDemo);
+      var voicePanes = $$('[data-wn-voice-pane]', voiceDemo);
+      var voiceTarget = $('[data-wn-voice-target]', voiceDemo);
+      var setVoice = function (id) {
+        voiceBtns.forEach(function (b) {
+          var on = b.dataset.wnVoice === id;
+          b.classList.toggle('is-active', on);
+          b.setAttribute('aria-pressed', on ? 'true' : 'false');
+        });
+        voicePanes.forEach(function (p) {
+          p.classList.toggle('is-active', p.dataset.wnVoicePane === id);
+        });
+        if (voiceTarget) voiceTarget.textContent = id === 'batch' ? 'Wait Full Text' : '240 ms Jitter';
+        voiceDemo.classList.toggle('is-batch', id === 'batch');
+      };
+      voiceBtns.forEach(function (b) {
+        b.addEventListener('click', function () { setVoice(b.dataset.wnVoice); });
+      });
+      autoCycle(voiceDemo, ['stream', 'batch'], setVoice, 3400);
+    }
+
+    // 0b. 12-05 B: Task capsule & proactive check-ins
+    var capDemo = $('#wnCapsuleDemo');
+    if (capDemo) {
+      var capBtns = $$('[data-wn-cap]', capDemo);
+      var capPanes = $$('[data-wn-cap-pane]', capDemo);
+      var capPill = $('[data-wn-cap-pill]', capDemo);
+      var CAP_PILLS = { running: 'Capsule · ON', quiet: 'Quiet · DND', stopped: 'Cleared · 0' };
+      var setCap = function (id) {
+        capBtns.forEach(function (b) {
+          var on = b.dataset.wnCap === id;
+          b.classList.toggle('is-active', on);
+          b.setAttribute('aria-pressed', on ? 'true' : 'false');
+        });
+        capPanes.forEach(function (p) {
+          p.classList.toggle('is-active', p.dataset.wnCapPane === id);
+        });
+        if (capPill) capPill.textContent = CAP_PILLS[id] || id;
+      };
+      capBtns.forEach(function (b) {
+        b.addEventListener('click', function () { setCap(b.dataset.wnCap); });
+      });
+      autoCycle(capDemo, ['running', 'quiet', 'stopped'], setCap, 3200);
+    }
+
+    // 0c. 12-05 C: 1.7.0 platform highlights
+    var c170Demo = $('#wnClient170Demo');
+    if (c170Demo) {
+      var c170Btns = $$('[data-wn-c170]', c170Demo);
+      var c170Panes = $$('[data-wn-c170-pane]', c170Demo);
+      var setC170 = function (id) {
+        c170Btns.forEach(function (b) {
+          var on = b.dataset.wnC170 === id;
+          b.classList.toggle('is-active', on);
+          b.setAttribute('aria-pressed', on ? 'true' : 'false');
+        });
+        c170Panes.forEach(function (p) {
+          p.classList.toggle('is-active', p.dataset.wnC170Pane === id);
+        });
+      };
+      c170Btns.forEach(function (b) {
+        b.addEventListener('click', function () { setC170(b.dataset.wnC170); });
+      });
+      autoCycle(c170Demo, ['desktop', 'web', 'android'], setC170, 3300);
+    }
+
+    // 0d. 12-05 D: Per-user policy presets
+    var permDemo = $('#wnPermDemo');
+    if (permDemo) {
+      var permBtns = $$('[data-wn-perm]', permDemo);
+      var permPanes = $$('[data-wn-perm-pane]', permDemo);
+      var setPerm = function (id) {
+        permBtns.forEach(function (b) {
+          var on = b.dataset.wnPerm === id;
+          b.classList.toggle('is-active', on);
+          b.setAttribute('aria-pressed', on ? 'true' : 'false');
+        });
+        permPanes.forEach(function (p) {
+          p.classList.toggle('is-active', p.dataset.wnPermPane === id);
+        });
+      };
+      permBtns.forEach(function (b) {
+        b.addEventListener('click', function () { setPerm(b.dataset.wnPerm); });
+      });
+      autoCycle(permDemo, ['admin', 'member', 'restricted'], setPerm, 3100);
     }
 
     // 1. 12-03 A: Admin 5-group nav

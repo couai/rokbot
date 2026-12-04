@@ -83,15 +83,29 @@ public final class R8OkHttpInterceptor implements oj.v {
             boolean isWebhookCredential = "POST".equals(httpMethod)
                     && GatewayEndpointRouter.isWebhookCredentialAliasPath(path);
             boolean isUserProfile = GatewayEndpointRouter.rewriteUserProfilePath(path) != null;
+            String voiceHarnessJson = "POST".equals(httpMethod)
+                    ? GatewayEndpointRouter.localVoiceHarnessResponseJson(path)
+                    : null;
+            boolean isVoiceRecord = "POST".equals(httpMethod)
+                    && GatewayEndpointRouter.isVoiceCallRecordRpc(path);
 
             String token = Storage.getToken(mContext);
-            if ((isVoiceMint || isTranscribe || isTextToSpeech || isAvatarImage || isAppIntent || isDashboard || isUserProfile || isWebhookCredential) && (token == null || token.isEmpty())) {
+            if ((isVoiceMint || isTranscribe || isTextToSpeech || isAvatarImage || isAppIntent || isDashboard || isUserProfile || isWebhookCredential || voiceHarnessJson != null || isVoiceRecord) && (token == null || token.isEmpty())) {
                 return jsonErrorResponse(request, 401, Localize.t(mContext, "未连接 Host。", "Not connected"));
             }
             // Auto-review switch preference reads: a paired Host has no team or cloud-agent settings.
             if ("POST".equals(httpMethod) && GatewayEndpointRouter.isLocalPreferenceRpc(path)
                     && token != null && !token.isEmpty()) {
                 return jsonOkResponse(request, "{}");
+            }
+            if (voiceHarnessJson != null) {
+                return jsonOkResponse(request, voiceHarnessJson);
+            }
+            String voiceStub = ("POST".equals(httpMethod) && token != null && !token.isEmpty())
+                    ? GatewayEndpointRouter.localVoiceStubResponse(path)
+                    : null;
+            if (voiceStub != null) {
+                return jsonOkResponse(request, voiceStub);
             }
 
             String gatewayUrl;
@@ -124,6 +138,7 @@ public final class R8OkHttpInterceptor implements oj.v {
                     try {
                         normalized.put("agentId", agentId);
                         normalized.put("audioProcessing", GatewayEndpointRouter.resolveAudioProcessingMode());
+                        GatewayEndpointRouter.attachVoicePreference(mContext, normalized);
                     } catch (Throwable ignored) {}
                     newReq.g("POST", createJsonRequestBody(normalized.toString()));
                     newReq.e("Content-Type", "application/json");
@@ -202,6 +217,16 @@ public final class R8OkHttpInterceptor implements oj.v {
                         newReq.g("POST", createJsonRequestBody(new String(photoBody, StandardCharsets.UTF_8)));
                         newReq.e("Content-Type", "application/json");
                     }
+                } else if (isVoiceRecord) {
+                    byte[] raw = observedRaw != null ? observedRaw : readRequestBodyBytes(request.a(), MAX_APP_INTENT_BYTES);
+                    if (raw == null && request.a() != null) {
+                        return jsonErrorResponse(request, 413, "Voice record payload too large");
+                    }
+                    if (GatewayEndpointRouter.GET_VOICE_CALL_RPC.equals(path)) {
+                        raw = GatewayEndpointRouter.normalizeGetVoiceCallBody(raw);
+                    }
+                    newReq.g("POST", createJsonRequestBody(raw != null ? new String(raw, StandardCharsets.UTF_8) : "{}"));
+                    newReq.e("Content-Type", "application/json");
                 } else if (observedRaw != null && request.a() != null) {
                     oj.D origBody = request.a();
                     oj.x mt = origBody.b() != null
@@ -251,6 +276,7 @@ public final class R8OkHttpInterceptor implements oj.v {
                         return jsonErrorResponse(request, 502, Localize.t(mContext, "无法连接语音服务。", "Could not connect to the voice service."));
                     }
                     GatewayEndpointRouter.rewriteVoiceCredentialUrls(mContext, cred);
+                    VoiceCallOverlay.onVoiceCallMinted(mContext, GatewayEndpointRouter.getLastAgentId());
                     return resp.x0()
                             .j("Content-Type", "application/json")
                             .b(oj.F.a.d(cred.toString().getBytes(StandardCharsets.UTF_8), oj.x.e.c("application/json")))
@@ -258,7 +284,7 @@ public final class R8OkHttpInterceptor implements oj.v {
                 }
                 return resp;
             }
-            if (isVoiceMint || isTranscribe || isTextToSpeech || isAvatarImage || isAppIntent || isDashboard || isUserProfile || isWebhookCredential) {
+            if (isVoiceMint || isTranscribe || isTextToSpeech || isAvatarImage || isAppIntent || isDashboard || isUserProfile || isWebhookCredential || isVoiceRecord) {
                 return jsonErrorResponse(request, 401, Localize.t(mContext, "未连接 Host。", "Not connected"));
             }
         }

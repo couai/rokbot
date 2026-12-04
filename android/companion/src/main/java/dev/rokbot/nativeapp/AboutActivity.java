@@ -82,39 +82,49 @@ public class AboutActivity extends Activity {
         hero.addView(summary);
         root.addView(hero);
 
-        appendAboutSections(this, root, p);
+        appendAboutSections(this, root, p, false);
 
         setContentView(scroll);
         UiChrome.applyRootInsets(this, scroll);
     }
 
-    /** Appends the About & Links card and the Disclaimer card to a ScrollView's root LinearLayout. */
+    /** Appends the About & Links card (with summary row) and Disclaimer card to a ScrollView's root LinearLayout. */
     static void appendAboutSections(Activity activity, LinearLayout root, UiChrome.Palette p) {
+        appendAboutSections(activity, root, p, true);
+    }
+
+    /** Appends the About & Links card and the Disclaimer card to a ScrollView's root LinearLayout. */
+    static void appendAboutSections(Activity activity, LinearLayout root, UiChrome.Palette p, boolean includeSummaryRow) {
         if (activity == null || root == null || p == null) return;
 
         root.addView(UiChrome.makeSectionLabel(activity,
-                Localize.t(activity, "关于与开源", "About & Links"), p));
+                Localize.t(activity, "关于 RokBot", "About RokBot"), p));
 
         LinearLayout linksCard = UiChrome.makeRowGroup(activity, p);
+        if (includeSummaryRow) {
+            addSummaryRow(activity, linksCard, p);
+            linksCard.addView(UiChrome.makeRowDivider(activity, p));
+        }
         addLinkRow(activity, linksCard, p,
                 Localize.t(activity, "GitHub 仓库", "GitHub Repository"),
+                Localize.t(activity, "源代码、发布记录与文档", "Source code, releases, and documentation"),
                 "github.com/hongfaqiu/rokbot", URL_GITHUB, true);
         addLinkRow(activity, linksCard, p,
                 Localize.t(activity, "问题反馈", "Issues & Feedback"),
+                Localize.t(activity, "提交 Bug 报告或功能建议", "Report bugs or request features"),
                 "github.com/hongfaqiu/rokbot/issues", URL_ISSUES, true);
         addLinkRow(activity, linksCard, p,
                 Localize.t(activity, "官方网站", "Website"),
+                Localize.t(activity, "项目介绍与在线演示", "Project overview and live demo"),
                 "rokbot.cosfoc.com", URL_WEBSITE, true);
         addLinkRow(activity, linksCard, p,
                 Localize.t(activity, "开源许可", "License"),
-                Localize.t(activity, "RokBot Noncommercial License 1.0 · 仅限个人与非商业使用",
-                        "RokBot Noncommercial License 1.0 · Noncommercial use only"),
-                URL_LICENSE, true);
+                Localize.t(activity, "仅限个人、自托管与非商业使用", "Personal, self-hosted, noncommercial use only"),
+                "RokBot Noncommercial License 1.0", URL_LICENSE, true);
         addLinkRow(activity, linksCard, p,
                 Localize.t(activity, "安全报告", "Security"),
-                Localize.t(activity, "SECURITY.md · 漏洞请私下报告",
-                        "SECURITY.md · Report vulnerabilities privately"),
-                URL_SECURITY, false);
+                Localize.t(activity, "漏洞请通过安全说明私下报告", "Report vulnerabilities privately via SECURITY.md"),
+                "SECURITY.md", URL_SECURITY, false);
         root.addView(linksCard);
 
         root.addView(UiChrome.makeSectionLabel(activity,
@@ -143,8 +153,34 @@ public class AboutActivity extends Activity {
         root.addView(disclaimerCard);
     }
 
+    private static void addSummaryRow(Activity activity, LinearLayout group, UiChrome.Palette p) {
+        LinearLayout row = new LinearLayout(activity);
+        row.setOrientation(LinearLayout.VERTICAL);
+        row.setPadding(UiChrome.dp(activity, 16), UiChrome.dp(activity, 12), UiChrome.dp(activity, 16), UiChrome.dp(activity, 12));
+
+        String ver = AppUpdater.installedVersionLabel(activity);
+        TextView titleView = new TextView(activity);
+        titleView.setText(TextUtils.isEmpty(ver) ? "RokBot" : "RokBot " + ver);
+        titleView.setTextColor(p.textPrimary);
+        titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        titleView.setTypeface(Typeface.DEFAULT_BOLD);
+        row.addView(titleView);
+
+        TextView descView = new TextView(activity);
+        descView.setText(Localize.t(activity,
+                "部署在你自己服务器上的私有 AI 助手：数据留在本地，模型自主选择，多端随时接力。",
+                "A self-hosted private AI assistant: your data stays local, you choose your own models, and all clients stay in sync."));
+        descView.setTextColor(p.textSecondary);
+        descView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        descView.setLineSpacing(0f, 1.2f);
+        descView.setPadding(0, UiChrome.dp(activity, 4), 0, 0);
+        row.addView(descView);
+
+        group.addView(row);
+    }
+
     private static void addLinkRow(Activity activity, LinearLayout group, UiChrome.Palette p,
-                                   String title, String subtitle, String url, boolean withDivider) {
+                                   String title, String desc, String displayValue, String url, boolean withDivider) {
         LinearLayout row = new LinearLayout(activity);
         row.setOrientation(LinearLayout.VERTICAL);
         row.setPadding(UiChrome.dp(activity, 16), UiChrome.dp(activity, 12), UiChrome.dp(activity, 16), UiChrome.dp(activity, 12));
@@ -162,14 +198,21 @@ public class AboutActivity extends Activity {
         titleView.setTypeface(Typeface.DEFAULT_BOLD);
         row.addView(titleView);
 
-        TextView subView = new TextView(activity);
-        subView.setText(subtitle);
-        subView.setTextColor(p.blueAccent);
-        subView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        subView.setSingleLine(true);
-        subView.setEllipsize(TextUtils.TruncateAt.MIDDLE);
-        subView.setPadding(0, UiChrome.dp(activity, 2), 0, 0);
-        row.addView(subView);
+        TextView descView = new TextView(activity);
+        descView.setText(desc);
+        descView.setTextColor(p.textSecondary);
+        descView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        descView.setPadding(0, UiChrome.dp(activity, 2), 0, 0);
+        row.addView(descView);
+
+        TextView valueView = new TextView(activity);
+        valueView.setText(displayValue + " \u2197");
+        valueView.setTextColor(p.blueAccent);
+        valueView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        valueView.setSingleLine(true);
+        valueView.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+        valueView.setPadding(0, UiChrome.dp(activity, 4), 0, 0);
+        row.addView(valueView);
 
         group.addView(row);
         if (withDivider) {

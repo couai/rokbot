@@ -655,6 +655,14 @@ func main() {
 		} else if silent && mode != "uninstall" && writeInstallError(version, err) != "" {
 			code = 4
 		}
+		if silent && relaunch && mode == "install" {
+			targetExe := filepath.Join(filepath.Clean(directory), exeName)
+			if _, statErr := os.Stat(targetExe); statErr == nil {
+				cmd := exec.Command(targetExe)
+				cmd.Dir = filepath.Clean(directory)
+				_ = cmd.Start()
+			}
+		}
 		tell(text("操作未完成：", "The operation did not finish: ")+err.Error(), mbIconError)
 		os.Exit(code)
 	}

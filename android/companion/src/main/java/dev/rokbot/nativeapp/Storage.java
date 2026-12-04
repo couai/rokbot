@@ -571,6 +571,48 @@ public class Storage {
         prefs(context).edit().remove("stagedUpdateMeta").commit();
     }
 
+    public static String getVoicePreferenceId(Context context) {
+        if (context == null) return "";
+        String id = prefs(context).getString("voicePreferenceId", "");
+        return id != null ? id.trim() : "";
+    }
+
+    public static float getVoicePreferenceSpeed(Context context) {
+        if (context == null) return 1.0f;
+        float speed = prefs(context).getFloat("voicePreferenceSpeed", 1.0f);
+        if (Float.isNaN(speed) || speed < 0.5f || speed > 2.0f) return 1.0f;
+        return Math.round(speed * 20.0f) / 20.0f;
+    }
+
+    public static void saveVoicePreference(Context context, String voiceId, float speed) {
+        if (context == null) return;
+        float clamped = Math.max(0.5f, Math.min(2.0f, Math.round(speed * 20.0f) / 20.0f));
+        String cleanId = voiceId != null ? voiceId.trim() : "";
+        SharedPreferences.Editor ed = prefs(context).edit();
+        if (cleanId.isEmpty()) ed.remove("voicePreferenceId");
+        else ed.putString("voicePreferenceId", cleanId);
+        if (Math.abs(clamped - 1.0f) < 0.005f) ed.remove("voicePreferenceSpeed");
+        else ed.putFloat("voicePreferenceSpeed", clamped);
+        ed.commit();
+    }
+
+    public static JSONObject getVoicePreferenceObject(Context context) {
+        if (context == null) return null;
+        String id = getVoicePreferenceId(context);
+        float speed = getVoicePreferenceSpeed(context);
+        boolean hasId = !id.isEmpty();
+        boolean hasSpeed = Math.abs(speed - 1.0f) >= 0.005f;
+        if (!hasId && !hasSpeed) return null;
+        JSONObject obj = new JSONObject();
+        try {
+            if (hasId) obj.put("id", id);
+            if (hasSpeed) obj.put("speed", (double) speed);
+            return obj;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
     public static String getPreconfiguredHost(Context context) {
         JSONObject cfg = readPreconfigAsset(context);
         return cfg != null ? cfg.optString("host", "") : "";

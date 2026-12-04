@@ -353,9 +353,21 @@ export function decodeAudio(value) {
 }
 
 const VAD_DETECTION_GAIN = 2;
-const VAD_MIN_RMS = 140;
+const VAD_MIN_RMS = 105;
 const VAD_HOLD_MIN_RMS = 80;
 const clampInt16 = value => Math.max(-32768, Math.min(32767, Math.round(value)));
+
+export function pcmRms(pcm) {
+  if (!Buffer.isBuffer(pcm) || pcm.length < 2) return 0;
+  const usable = pcm.length - (pcm.length % 2);
+  if (usable <= 0) return 0;
+  let sumSq = 0;
+  for (let i = 0; i < usable; i += 2) {
+    const sample = pcm.readInt16LE(i);
+    sumSq += sample * sample;
+  }
+  return Math.round(Math.sqrt(sumSq / (usable / 2)));
+}
 
 /**
  * Conservative peak-limited RMS normalization for ASR input: gently lifts very quiet
@@ -386,12 +398,23 @@ export function normalizeAsrPcm(pcm) {
   return out;
 }
 
+/** Normalize and downsample 24 kHz PCM to a 16 kHz mono WAV for ASR transcription. */
+export function prepareAsrWav(pcm, inputSampleRate = SAMPLE_RATE) {
+  const normalized = normalizeAsrPcm(pcm);
+  const resampler = new PcmResampler(
+    { audioFormat: 1, channels: 1, sampleRate: inputSampleRate, bitsPerSample: 16 },
+    16_000,
+  );
+  const pcm16k = Buffer.concat([resampler.push(normalized), resampler.flush()]);
+  return pcmWav(pcm16k, { sampleRate: 16_000, channels: 1, bitsPerSample: 16 });
+}
+
 /** WebRTC speech detection, 20 ms frames, onset confirmation and a short pre-roll. */
 export class VoiceActivity {
-  constructor({ onStart, onEnd, onDecision, silenceMs = 700, maxMs = 30_000, onsetMs = 120, buffered = false } = {}) {
+  constructor({ onStart, onEnd, onDecision, silenceMs = 850, maxMs = 30_000, onsetMs = 120, buffered = false } = {}) {
     Object.assign(this, { onStart, onEnd, onDecision, silenceMs, maxMs, onsetMs, buffered });
     this.onset = new VoiceOnset();
-    this.detector = new WebRTCVoiceDetector(VADMode.AGGRESSIVE, 48_000);
+    this.detector = new WebRTCVoiceDetector(VADMode.LOW_BITRATE, 48_000);
     this.analysisFrame = new Int16Array(960);
     this.noise = 90; this.offsetMs = 0; this.remainder = Buffer.alloc(0); this.reset();
   }
@@ -430,7 +453,9 @@ export class VoiceActivity {
       if (this.pre.length > preFrames) this.pre.splice(0, this.pre.length - preFrames);
       // Pauses inside a candidate are not a new ambient-noise baseline.
       if (!voiced && !this.onset.pending) this.noise = this.noise * 0.98 + rms * 0.02;
-      if (decision.rejected?.buffered) this.onDecision?.({ state: 'rejected', ...decision.rejected, atMs: this.offsetMs });
+      if (decision.rejected && (decision.rejected.buffered || decision.rejected.voicedMs >= 80)) {
+        this.onDecision?.({ state: 'rejected', ...decision.rejected, atMs: this.offsetMs });
+      }
       if (!decision.confirmed) return;
       this.active = true; this.frames = this.pre; this.pre = [];
       this.duration = this.frames.length * 20;

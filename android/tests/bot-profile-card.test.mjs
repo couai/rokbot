@@ -605,6 +605,8 @@ public class BotProfileCardHarness {
     eq(BotProfileCardBridge.resolveActionTarget("model"), "ModelsActivity", "route model");
     eq(BotProfileCardBridge.resolveActionTarget("connection"), null, "reject removed connection action");
     eq(BotProfileCardBridge.resolveActionTarget("usage"), "UsageActivity", "route usage");
+    eq(BotProfileCardBridge.resolveActionTarget("tasks"), "TaskProgressActivity", "route tasks");
+    eq(BotProfileCardBridge.resolveActionTarget("proactive"), "ProactiveSettingsActivity", "route proactive");
     eq(BotProfileCardBridge.resolveActionTarget("unknown"), null, "reject unknown action");
     BotProfileCardBridge.BridgeResponse connAct = BotProfileCardBridge.handleHttpRequest(
       null, "POST", "/bot/action", "https://rokbot.local/bot/action",
@@ -615,6 +617,34 @@ public class BotProfileCardHarness {
       "{\\"action\\":\\"bad\\"}".getBytes(StandardCharsets.UTF_8));
     eq(badAct.statusCode, 400, "bad action returns 400");
 
+    // 5b. Tasks & Proactive detail formatting
+    eq(BotProfileCardBridge.formatTasksDetail(null, 404, true), "任务进度暂不可用（需升级 Host）", "tasks 404 zh");
+    eq(BotProfileCardBridge.formatTasksDetail(null, 403, false), "Admin permission required", "tasks 403 en");
+    eq(BotProfileCardBridge.formatTasksDetail(null, 0, true), "查看任务进度与后台状态", "tasks fallback zh");
+    TaskProgressModel.AgentProgressSnapshot tpSnap = TaskProgressModel.parseSnapshot(
+      new JSONObject()
+        .put("snapshot", new JSONObject()
+          .put("agentId", "bot-1")
+          .put("isRunning", true)
+          .put("activeProgress", new JSONObject().put("total", 3).put("open", 2).put("blocked", 0))
+          .put("workers", new JSONArray().put(new JSONObject().put("status", "running")))));
+    eq(BotProfileCardBridge.formatTasksDetail(tpSnap, 0, true), "执行中 · 1 个后台任务 · 2 项待办", "tasks running zh");
+    eq(BotProfileCardBridge.formatTasksDetail(tpSnap, 0, false), "Running · 1 workers · 2 open", "tasks running en");
+
+    eq(BotProfileCardBridge.formatProactiveDetail(null, "bot-1", 404, true), "主动互动暂不可用（需升级 Host）", "proactive 404 zh");
+    eq(BotProfileCardBridge.formatProactiveDetail(null, "bot-1", 0, false), "Manage proactive interactions", "proactive fallback en");
+    TaskProgressModel.ProactiveSettingsBundle pBundle = TaskProgressModel.parseProactiveSettings(
+      new JSONObject()
+        .put("settings", new JSONObject()
+          .put("defaults", new JSONObject().put("enabled", true).put("mode", "full")))
+        .put("bots", new JSONArray().put(new JSONObject()
+          .put("agentId", "bot-1")
+          .put("mode", "task_only")
+          .put("persona", new JSONObject().put("labelZh", "温暖伙伴").put("labelEn", "Warm Companion")))));
+    ok(BotProfileCardBridge.formatProactiveDetail(pBundle, "bot-1", 0, true).contains("已开启")
+      && BotProfileCardBridge.formatProactiveDetail(pBundle, "bot-1", 0, true).contains("温暖伙伴"), "proactive detail zh");
+    ok(BotProfileCardBridge.formatProactiveDetail(pBundle, "bot-1", 0, false).startsWith("On · "), "proactive detail en");
+
     // 6. Group / empty agentId fallback
     BotProfileCardBridge.BridgeResponse groupRes = BotProfileCardBridge.handleHttpRequest(
       null, "GET", "/bot/profile", "https://rokbot.local/bot/profile?agentId=grp-1&isGroup=1", null);
@@ -624,24 +654,35 @@ public class BotProfileCardHarness {
       null, "GET", "/bot/profile", "https://rokbot.local/bot/profile?agentId=", null);
     eq(new JSONObject(emptyRes.jsonBody).optBoolean("ok", true), false, "empty agentId returns ok=false");
 
-    // 7. Payload structure (2 rows: model + usage)
-    JSONObject payload = BotProfileCardBridge.buildProfilePayload("m", "u", true);
+    // 7. Payload structure (4 rows: model + usage + tasks + proactive)
+    JSONObject payload = BotProfileCardBridge.buildProfilePayload("m", "u", "t", "p", true);
     eq(payload.optString("header"), "模型与状态", "payload header zh");
     JSONArray rows = payload.optJSONArray("rows");
-    eq(rows.length(), 2, "payload has 2 rows");
+    eq(rows.length(), 4, "payload has 4 rows");
     eq(rows.optJSONObject(0).optString("key"), "model", "row 0 key");
     eq(rows.optJSONObject(0).optString("label"), "模型", "row 0 label");
     eq(rows.optJSONObject(0).optString("action"), "model", "row 0 action");
     eq(rows.optJSONObject(1).optString("key"), "usage", "row 1 key");
     eq(rows.optJSONObject(1).optString("label"), "用量", "row 1 label");
     eq(rows.optJSONObject(1).optString("action"), "usage", "row 1 action");
+    eq(rows.optJSONObject(2).optString("key"), "tasks", "row 2 key");
+    eq(rows.optJSONObject(2).optString("label"), "任务进度", "row 2 label");
+    eq(rows.optJSONObject(2).optString("action"), "tasks", "row 2 action");
+    eq(rows.optJSONObject(3).optString("key"), "proactive", "row 3 key");
+    eq(rows.optJSONObject(3).optString("label"), "主动互动", "row 3 label");
+    eq(rows.optJSONObject(3).optString("action"), "proactive", "row 3 action");
 
-    JSONObject payloadEn = BotProfileCardBridge.buildProfilePayload("m", "u", false);
+    JSONObject payloadEn = BotProfileCardBridge.buildProfilePayload("m", "u", "t", "p", false);
     eq(payloadEn.optString("header"), "Model & Status", "payload header en");
     JSONArray rowsEn = payloadEn.optJSONArray("rows");
-    eq(rowsEn.length(), 2, "en payload has 2 rows");
+    eq(rowsEn.length(), 4, "en payload has 4 rows");
     eq(rowsEn.optJSONObject(0).optString("label"), "Model", "en row 0 label");
     eq(rowsEn.optJSONObject(1).optString("label"), "Usage", "en row 1 label");
+    eq(rowsEn.optJSONObject(2).optString("label"), "Task Progress", "en row 2 label");
+    eq(rowsEn.optJSONObject(3).optString("label"), "Proactive Interaction", "en row 3 label");
+
+    JSONObject compatPayload = BotProfileCardBridge.buildProfilePayload("m", "u", true);
+    eq(compatPayload.optJSONArray("rows").length(), 4, "3-arg compat overload delegates to 4-row payload");
 
     System.out.println("BOT_PROFILE_CARD_JVM_OK");
   }

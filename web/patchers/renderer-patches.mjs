@@ -20,6 +20,44 @@ const ACTIVITY_TIME = name => `${name}=${name}??globalThis.rokbotActivityTime?.(
 const anchorKeep = inset => inset.map(([name, value]) => `"--rokbot-anchor-${name}":${value}`).join(',');
 
 export const RENDERER_PATCHES = {
+  '1.7.0': [
+    {
+      file: 'assets/index.eager-app-BDcuaw5P.js',
+      input: 'windows-recipe',
+      sha256: '581d900372ee194eaa23022616fd10a5b6157dfb73ce25a9b6956f509760602d',
+      edits: [
+        ['function Og(e){return e.windowWidth>=Dg(e.sidebar,mg)}', 'function Og(e){return!0}'],
+        ['function mxe(e){return Math.max(0,Dg(e.sidebar,mg)-e.windowWidth)}', 'function mxe(e){return 0}'],
+        ['function hxe(e){let t=e.expandedWidth+pg+(e.openInfoPaneWidth??0);return Math.max(0,t-e.windowWidth)}', 'function hxe(e){return 0}'],
+        ['(ce=R==null?{}:{onTeachClick:R},', '(ce={},'],
+        ['let Zt=o.isRosterTabStop?0:-1,Qt;n[124]===Ge?Qt=n[125]:(Qt=Ge?(0,Q.jsx)(gCn,{}):null,n[124]=Ge,n[125]=Qt);',
+          'let Zt=o.isRosterTabStop?0:-1,Qt;n[124]===Ge?Qt=n[125]:(Qt=Ge?(0,Q.jsx)(gCn,{}):null,n[124]=Ge,n[125]=Qt);' +
+          `${ACTIVITY_TIME('Qt')}r.lastActivityAt)??null;`],
+      ],
+    },
+    {
+      file: 'assets/chunk-computer-screen-preview-D8SN34oB.js',
+      input: 'original',
+      sha256: '6b1a251c4dd89ae4a200fb089bd078d9af1798b4b86cdc3a160ff053852d22ee',
+      edits: [
+        ['var ye={positionAnchor:B,top:`anchor(top)`,right:`anchor(right)`,bottom:`anchor(bottom)`,left:`anchor(left)`},' +
+          'be={positionAnchor:z,top:`anchor(top)`,left:`anchor(left)`,width:`anchor-size(width)`,height:`anchor-size(height)`},',
+        'var ye={positionAnchor:B,top:`anchor(top)`,right:`anchor(right)`,bottom:`anchor(bottom)`,left:`anchor(left)`,' +
+          anchorKeep([['top', '`anchor(top)`'], ['right', '`anchor(right)`'], ['bottom', '`anchor(bottom)`'], ['left', '`anchor(left)`']]) + '},' +
+          'be={positionAnchor:z,top:`anchor(top)`,left:`anchor(left)`,width:`anchor-size(width)`,height:`anchor-size(height)`,' +
+          anchorKeep([['top', '`anchor(top)`'], ['left', '`anchor(left)`'], ['width', '`anchor-size(width)`'], ['height', '`anchor-size(height)`']]) + '},'],
+      ],
+    },
+    {
+      file: 'assets/chunk-view-CA585xtH.js',
+      input: 'windows-recipe',
+      sha256: 'c3b93534ddcb8e9c1252ba1d82cbe50e236ea76a4a7f5bee415aa7e6ad6abafa',
+      edits: [
+        ['function I(){I.d=1626;let e=(0,C.c)(1),t;return e[0]===Symbol.for(`react.memo_cache_sentinel`)?(t=(0,E.jsx)(a,{children:(0,E.jsx)(GrokLocalVersion,{})}),e[0]=t):t=e[0],t}',
+          'function I(){I.d=1626;let e=(0,C.c)(1),t;return e[0]===Symbol.for(`react.memo_cache_sentinel`)?(t=(0,E.jsx)(a,{children:globalThis.__rokbotAndroidBoot?.updateStatus?.delivery==="in-app"?(0,E.jsx)(P,{}):(0,E.jsx)(GrokLocalVersion,{})}),e[0]=t):t=e[0],t}'],
+      ],
+    },
+  ],
   '1.3.0': [
     {
       file: 'assets/index.eager-app-B8R_eIgV.js',

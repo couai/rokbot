@@ -283,7 +283,7 @@ export function specForTarget(target = 'windows') {
     { path: asset('rok-usage-dashboard.js'), source: null, edits: [{ append: usageDashboard() }] },
 
     // No crash reports leave the local client; realtime voice calls go to the Host relay
-    // (host/server/voice-session.mjs) and play through a media element.
+    // (host/server/voice-session.mjs) and play through a native-rate AudioContext.
     edit(chunks.sentrySdk, [
       { replaceAll: 'const noop=()=>{};export function initSandSentrySdk(){return{captureException:noop,captureMessage:noop,setTag:noop,withScope:noop}}' },
     ]),
@@ -307,11 +307,17 @@ export function specForTarget(target = 'windows') {
         text: 'function LZ(e){return{session:async()=>({instructions:``,tools:[],hasOverheard:!1,greeting:{direction:``,withLandedWork:``}}),callTool:async()=>{throw Error(`Voice tools are managed by the Host`)}}}' },
       { replace: ',j$=class e{static DIALABLE_ORIGIN=`wss://api.x.ai/`;static isDialableURL(t){return t.startsWith(e.DIALABLE_ORIGIN)}',
         text: ';let grokVoiceEndpoint=null;var j$=class e{static isDialableURL(t){return typeof t==`string`&&t===grokVoiceEndpoint}' },
-      // Speech plays through a media element, and the Host hears playback.done & session.close.
+      // Play speech directly to native hardware-rate AudioContext.destination (Chromium wide AEC
+      // handles echo cancellation without a 24 kHz MediaStreamAudioDestination -> AudioElement hop),
+      // and notify the Host on playback.done & session.close.
       { replace: 'let s=r.createMediaStreamDestination(),c=new e(r,a,o,s,t);return c.hold(n,i),',
-        text: 'let s=r.createMediaStreamDestination(),speaker=new Audio;speaker.autoplay=!0,speaker.srcObject=s.stream,await speaker.play();let c=new e(r,a,o,s,t);return c.localOutput=speaker,c.hold(n,i),' },
-      { replace: 'r.connect(this.context.destination),r.connect(this.speakerTap);', text: 'r.connect(this.speakerTap);' },
-      { replace: 'teardown(){this.dropScheduledSpeech(),', text: 'teardown(){this.localOutput?.pause(),this.localOutput&&(this.localOutput.srcObject=null),this.dropScheduledSpeech(),' },
+        text: 'let p=new AudioContext,s=p.createMediaStreamDestination(),c=new e(r,a,o,s,t);return c.playContext=p,c.hold(n,i),' },
+      { replace: 'schedule(e,t){if(e.length===0)return null;let n=this.context.createBuffer(1,e.length,F$);n.copyToChannel(e,0);let r=this.context.createBufferSource();r.buffer=n,r.connect(this.context.destination),r.connect(this.speakerTap);let i=Math.max(this.context.currentTime,this.playbackCursor);return r.start(i),this.scheduledSpeech.add(r),this.playbackCursor=i+n.duration,t!==void 0&&t.itemId!==null&&this.items.schedule(r,{itemId:t.itemId,startsAt:i,endsAt:this.playbackCursor}),r.onended=()=>{this.scheduledSpeech.delete(r),this.items.rendered(r),t?.onRendered?.(),this.scheduledSpeech.size>0||(this.speakingSpans.clear(),this.speechEnded())},{startsAt:i,endsAt:this.playbackCursor}}',
+        text: 'schedule(e,t){if(e.length===0)return null;let p=this.playContext??this.context;p.state===`suspended`&&void p.resume().catch(()=>{});let n=p.createBuffer(1,e.length,F$);n.copyToChannel(e,0);let r=p.createBufferSource();r.buffer=n,r.connect(p.destination),r.connect(this.speakerTap);let c=p.currentTime,i=this.playbackCursor>c?this.playbackCursor:c+.05;return r.start(i),this.scheduledSpeech.add(r),this.playbackCursor=i+n.duration,t!==void 0&&t.itemId!==null&&this.items.schedule(r,{itemId:t.itemId,startsAt:i,endsAt:this.playbackCursor}),r.onended=()=>{r.disconnect(),this.scheduledSpeech.delete(r),this.items.rendered(r),t?.onRendered?.(),this.scheduledSpeech.size>0||(this.speakingSpans.clear(),this.speechEnded())},{startsAt:i,endsAt:this.playbackCursor}}' },
+      { replace: 'unheardSpeech(){let e=this.context.currentTime,t=[];',
+        text: 'unheardSpeech(){let e=(this.playContext??this.context).currentTime,t=[];' },
+      { replace: 'this.captureSink.disconnect(),this.speakerTap.disconnect(),',
+        text: 'this.captureSink.disconnect(),this.speakerTap.disconnect(),this.playContext?.close(),' },
       { replace: 'responseHeard=[];socket;router;responses;', text: 'responseHeard=[];localVoiceHeard=new Set;localVoiceGeneration=0;socket;router;responses;' },
       { replace: 'onCallerInterrupted:()=>{this.cancelUserFirstOpen(),', text: 'onCallerInterrupted:()=>{this.localVoiceGeneration++,this.localVoiceHeard.clear(),this.cancelUserFirstOpen(),' },
       { replace: 'onAssistantResponseEnded:e=>{this.sendTruncations(', text: 'onAssistantResponseEnded:e=>{e||void this.localVoicePlaybackDone(),this.sendTruncations(' },

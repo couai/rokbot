@@ -179,6 +179,7 @@ public class RokBotBootstrap {
                 if (isReactActivity(activity)) ImageViewerTakeover.onReactResumed(activity);
                 if (isReactActivity(activity)) ComposerSuggestionsOverlay.onReactResumed(activity);
                 if (isReactActivity(activity)) TaskProgressOverlay.onReactResumed(activity);
+                if (isReactActivity(activity)) VoiceCallOverlay.onReactResumed(activity);
                 // Retired: BotProfileModelOverlay is replaced by the inline HBC top Bot Profile card (BotProfileCardBridge).
                 if (isReactActivity(activity) && Storage.isPaired(activity)) {
                     // Returning from ProfileActivity or another app: repaint, then re-fetch.
@@ -199,6 +200,7 @@ public class RokBotBootstrap {
                     ImageViewerTakeover.onReactPaused(activity);
                     ComposerSuggestionsOverlay.onReactPaused(activity);
                     TaskProgressOverlay.onReactPaused(activity);
+                    VoiceCallOverlay.onReactPaused(activity);
                 }
             }
 
@@ -714,6 +716,7 @@ public class RokBotBootstrap {
         }
         ComposerSuggestionsOverlay.onDeepLinkAgent(agentId);
         TaskProgressOverlay.onGatewayRequest("/api/openAgentWindowed", agentId);
+        VoiceCallOverlay.onGatewayRequest("/api/openAgentWindowed", agentId);
     }
 
     private static boolean isBootstrapProxy(Object obj) {
@@ -1879,9 +1882,10 @@ public class RokBotBootstrap {
         return matchesLabelOrCommaPrefix(s, "模型配置", false) || matchesLabelOrCommaPrefix(s, "Model Settings", true);
     }
 
-    /** rokbot.7 first-level row (MENU_LABELS.suggestions) -> SuggestionsSettingsActivity. */
+    /** rokbot.7 first-level row (MENU_LABELS.suggestions; zh-Hant 输入建議) -> SuggestionsSettingsActivity. */
     static boolean matchesSuggestionsSettingsLabel(String s) {
-        return matchesLabelOrCommaPrefix(s, "输入建议", false) || matchesLabelOrCommaPrefix(s, "Input Suggestions", true);
+        return matchesLabelOrCommaPrefix(s, "输入建议", false) || matchesLabelOrCommaPrefix(s, "Input Suggestions", true)
+                || matchesLabelOrCommaPrefix(s, "输入建議", false);
     }
 
     /** rokbot.8 first-level row (MENU_LABELS.migrate; zh-Hant 資料迁移) -> MigrateActivity. */
@@ -2023,7 +2027,6 @@ public class RokBotBootstrap {
                     || matchesSuggestionsSettingsLabel(s)
                     || matchesDataMigrationLabel(s)
                     || matchesSoftwareUpdateLabel(s)
-                    || matchesAboutLabel(s)
                     || matchesAvatarStyleLabel(s)
                     || matchesComputersLabel(s))) {
                 return null;
@@ -2147,7 +2150,7 @@ public class RokBotBootstrap {
             return (paired && isInteractiveTarget && effW >= 240f && effH >= 40f && effH <= 140f) ? UpdateActivity.class : null;
         }
         if (matchesAboutLabel(s)) {
-            return (paired && isInteractiveTarget && effW >= 240f && effH >= 40f && effH <= 140f) ? AboutActivity.class : null;
+            return (isInteractiveTarget && effW >= 240f && effH >= 40f && effH <= 140f) ? AboutActivity.class : null;
         }
         if (matchesAvatarStyleLabel(s)) {
             return (paired && isInteractiveTarget && effW >= 240f && effH >= 40f && effH <= 140f) ? AvatarStyleActivity.class : null;
@@ -2221,7 +2224,7 @@ public class RokBotBootstrap {
 
     private static void launchNativeTarget(Activity activity, Class<?> target) {
         if (activity == null || target == null) return;
-        Class<?> dest = Storage.isPaired(activity) ? target : PairingActivity.class;
+        Class<?> dest = (Storage.isPaired(activity) || target == AboutActivity.class) ? target : PairingActivity.class;
         if (!shouldLaunchNativeTarget(activity.getClass().getName(), dest)) return;
         Intent i = new Intent(activity, dest);
         i.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);

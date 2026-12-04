@@ -19,7 +19,7 @@ const outPath = resolve(root, 'site/en/index.html');
 const SITE_URL = 'https://rokbot.cosfoc.com';
 
 const EN_TITLE = 'RokBot · Self-Hosted AI Bot Team, Linux Cloud Desktop & 6 Native Clients';
-const EN_DESC = 'RokBot is a self-hosted private AI Bot team on your own server: Docker Host and Linux execution desktop (box) with live VNC takeover, bring-your-own OpenAI / Anthropic-compatible models with 6 per-scenario routes and up to 8 fallbacks, multi-user isolation, built-in Tailcat networking, zero telemetry, and native clients for macOS, Windows, Linux, Android, iOS, and Web.';
+const EN_DESC = 'RokBot is a self-hosted private AI Bot team on your own server: Docker Host and Linux execution desktop (box) with live VNC takeover, bring-your-own OpenAI / Anthropic-compatible models with 7 per-scenario routes and up to 8 fallbacks, streaming sentence-chunked voice calls, task progress capsule and proactive check-ins, multi-user isolation, built-in Tailcat networking, zero telemetry, and native clients for macOS, Windows, Linux, Android, iOS, and Web.';
 const EN_KEYWORDS = 'RokBot, self-hosted AI assistant, private AI Bot, Bot Host, Docker cloud desktop, noVNC, OpenAI, Anthropic, per-scenario model routing, Tailcat, Android, iOS, macOS, Windows, Linux';
 
 const ALT_MAP = new Map([
@@ -54,6 +54,13 @@ const ALT_MAP = new Map([
   ['Android 连接 Host 页面：局域网扫描与 6 位配对码', 'Android Connect Host page: LAN scan and 6-digit pairing code'],
   ['Android 系统分享面板发送到指定 Bot', 'Android native system share sheet sending to a Bot'],
   ['Android 关于与更新页面', 'Android About and self-hosted delta update page'],
+  ['Android 对话顶部 Muse 风格任务进度胶囊与语音通话入口', 'Android header Muse-style task progress capsule and voice-call entry'],
+  ['Android 主动互动设置、静默时段与单 Bot 人格规则', 'Android proactive settings, quiet hours, and per-Bot persona rules'],
+  ['Android 7 个场景模型路由配置页面', 'Android 7 per-scenario model routes settings page'],
+  ['网页版对话顶部 Muse 风格任务进度胶囊与实时活动摘要', 'Web header Muse-style task progress capsule and live activity summary'],
+  ['网页版通话栏齿轮实时切换当前 Bot 音色与语速', 'Web call-bar gear switching per-Bot voice and speaking speed live'],
+  ['网页版主动互动设置、免打扰时段与历史记录', 'Web proactive settings, quiet hours, and check-in history'],
+  ['桌面端 1.7.0 Bot 详情、任务进度与主动互动入口', 'Desktop 1.7.0 Bot details with task progress and proactive entries'],
   ['网页版输入框上方的常用语与 AI 生成建议', 'Web client quick phrases and AI-generated suggestions above the composer'],
   ['设置中的输入建议开关与常用语编辑', 'Settings for suggestion switches and custom quick phrases'],
   ['RokBot 桌面端会话分组与运维助手巡检表格', 'RokBot Desktop grouped sidebar and structured ops inspection table'],
@@ -95,11 +102,15 @@ const ATTR_MAP = new Map([
   ['aria-label="生图交付链路演示"', 'aria-label="Image delivery pipeline demo"'],
   ['aria-label="用量翻页缓存演示"', 'aria-label="Usage pagination cache demo"'],
   ['aria-label="运行诊断与配置快照切换"', 'aria-label="Runtime diagnostics and config snapshot toggle"'],
+  ['aria-label="流式语音通话分句合成演示"', 'aria-label="Streaming sentence-chunked voice call synthesis demo"'],
+  ['aria-label="任务进度胶囊与主动互动状态演示"', 'aria-label="Task progress capsule and proactive check-in state demo"'],
+  ['aria-label="1.7.0 各端升级要点切换"', 'aria-label="1.7.0 client platform highlights toggle"'],
+  ['aria-label="按用户权限与模型策略演示"', 'aria-label="Per-user permissions and model policy demo"'],
   ['aria-label="交互演示 Demos"', 'aria-label="Interactive demos"'],
   ['placeholder="点击「接管操作」后可在此输入命令..."', 'placeholder="Click Take over to run commands here..."'],
   ['aria-label="向左滚动 Scroll left"', 'aria-label="Scroll left"'],
   ['aria-label="向右滚动 Scroll right"', 'aria-label="Scroll right"'],
-  ['aria-label="播放 78 秒产品宣传片 Play 78s product video"', 'aria-label="Play 78s product walkthrough video"'],
+  ['aria-label="播放 93 秒产品宣传片 Play 93s product video"', 'aria-label="Play 93s product walkthrough video"'],
   ['aria-label="客户端平台 Client platforms"', 'aria-label="Client platforms"'],
   ['aria-label="多端会话接力 Multi-device session relay"', 'aria-label="Multi-device session relay"'],
   ['aria-label="自有 Host 本地状态 Self-hosted Host state"', 'aria-label="Self-hosted Host state"'],
@@ -157,7 +168,7 @@ function buildEnglishJsonLd() {
         },
         inLanguage: 'en',
         datePublished: '2026-11-27',
-        dateModified: '2026-12-04',
+        dateModified: '2026-12-05',
       },
       {
         '@type': 'SoftwareApplication',
@@ -166,7 +177,7 @@ function buildEnglishJsonLd() {
         applicationCategory: 'DeveloperApplication',
         applicationSubCategory: 'Self-Hosted AI Assistant',
         operatingSystem: 'Linux (Docker amd64/arm64), macOS, Windows, Linux Desktop, Android, iOS, Web',
-        softwareVersion: '1.3.12 / Android 1.27.0-rokbot.5',
+        softwareVersion: '1.7.1 / Android 1.27.0-rokbot.8',
         softwareRequirements: 'Docker Engine 26.0+, Docker Compose v2.26+, Python 3.9+, Node.js 22.12+ (20+ for CLI)',
         memoryRequirements: '4 GB RAM minimum, 8 GB RAM recommended',
         storageRequirements: '20 GB free disk minimum, 40 GB recommended',
@@ -179,7 +190,7 @@ function buildEnglishJsonLd() {
         ],
         codeRepository: 'https://github.com/hongfaqiu/rokbot',
         license: 'https://github.com/hongfaqiu/rokbot/blob/main/LICENSE',
-        releaseNotes: 'https://github.com/hongfaqiu/rokbot/blob/main/docs/releases/2026-12-03.md',
+        releaseNotes: 'https://github.com/hongfaqiu/rokbot/blob/main/docs/releases/2026-12-05.md',
         publisher: { '@id': `${SITE_URL}/#organization` },
         offers: {
           '@type': 'Offer',
@@ -190,22 +201,24 @@ function buildEnglishJsonLd() {
         featureList: [
           'Docker Bot Host and isolated Linux execution cloud desktop (box) with live noVNC takeover',
           'Full support for OpenAI Chat Completions, OpenAI Responses, and Anthropic Messages APIs',
-          '6 per-scenario model routes with up to 8 pre-stream fallback models',
+          '7 per-scenario model routes (incl. proactive check-ins) with up to 8 pre-stream fallback models',
+          'Sentence-chunked streaming TTS voice calls, responsive barge-in, ASR tag cleanup, and click-to-replay',
+          'Muse-style task progress capsule and persona-adaptive proactive check-ins',
           'Multi-Box registry, per-Bot execution routing, and No-Box local execution mode',
           'Native clients for macOS, Windows, Linux, Android, iOS, and Web with real-time handoff',
-          'Multi-user isolation, 3-tier Box quotas, built-in Tailcat networking, and zero telemetry',
+          'Multi-user isolation with per-user policies, 3-tier Box quotas, built-in Tailcat networking, and zero telemetry',
         ],
         description: EN_DESC,
       },
       {
         '@type': 'VideoObject',
         '@id': `${SITE_URL}/en/#promo-video`,
-        name: 'RokBot 78-second product walkthrough',
-        description: 'Covers multi-user isolation, Instabox cloud desktop, multi-Bot group chat, local Canvas, 6-platform handoff, and 5-group admin console (Chinese narration with ZH/EN subtitles).',
+        name: 'RokBot 93-second product walkthrough',
+        description: 'Covers 7-scene model routing, streaming voice calls with barge-in and replay, Muse-style task capsule and proactive check-ins, Instabox cloud desktop, multi-user isolation, multi-Bot group chat, local Canvas, 1.7.1 6-platform handoff, and 5-group admin console (Chinese narration with ZH/EN subtitles).',
         thumbnailUrl: `${SITE_URL}/img/video-poster.webp`,
         contentUrl: `${SITE_URL}/media/rokbot-promo.mp4`,
-        uploadDate: '2026-12-03',
-        duration: 'PT1M18S',
+        uploadDate: '2026-12-05',
+        duration: 'PT1M33S',
         inLanguage: 'en',
       },
       {
@@ -255,7 +268,7 @@ function buildEnglishJsonLd() {
             name: 'What is RokBot, and how does it differ from official Grok Bot, ProkBot, and prokbot-plus?',
             acceptedAnswer: {
               '@type': 'Answer',
-              text: 'RokBot is a self-hosted private AI Bot team derived from ProkBot and prokbot-plus. Compared with official cloud-only clients, RokBot keeps all chats, files, and API keys on your own server with zero telemetry; compared with ProkBot and prokbot-plus, it adds Linux desktop and native Android support across 6 platforms, 6 per-scenario model routes with up to 8 fallbacks, multi-Box per-Bot routing, multi-user isolation, inline Tab completion, local Canvas, and a 5-group 24-page admin console.',
+              text: 'RokBot is a self-hosted private AI Bot team derived from ProkBot and prokbot-plus. Compared with official cloud-only clients, RokBot keeps all chats, files, and API keys on your own server with zero telemetry; compared with ProkBot and prokbot-plus, it adds Linux desktop and native Android support across 6 platforms (Desktop & Web 1.7.1, Android 1.27), 7 per-scenario model routes (incl. proactive) with up to 8 fallbacks, streaming sentence-chunked TTS voice calls (with barge-in and click-to-replay), Muse-style task progress capsule, multi-Box per-Bot routing, multi-user isolation with per-user policies, inline Tab completion, local Canvas, and a 5-group 24-page admin console.',
             },
           },
           {
@@ -263,7 +276,7 @@ function buildEnglishJsonLd() {
             name: 'Which LLM providers and API protocols does RokBot support?',
             acceptedAnswer: {
               '@type': 'Answer',
-              text: 'RokBot supports OpenAI Chat Completions, OpenAI Responses, and Anthropic Messages APIs, so you can connect Claude, GPT, DeepSeek, or any compatible local or hosted endpoint. Image and video generation support OpenAI-compatible APIs, WaveSpeed, and custom HTTP JSON, while voice supports Fish Audio, OpenAI-compatible STT, and local Mac models.',
+              text: 'RokBot supports OpenAI Chat Completions, OpenAI Responses, and Anthropic Messages APIs, so you can connect Claude, GPT, DeepSeek, or any compatible local or hosted endpoint (with force model reload). Image and video generation support OpenAI-compatible APIs, WaveSpeed, and custom HTTP JSON, while voice supports Fish Audio, OpenAI-compatible STT, local Mac models, sentence-chunked streaming TTS, and mic AGC.',
             },
           },
           {
@@ -271,7 +284,7 @@ function buildEnglishJsonLd() {
             name: 'What server specs does RokBot require, and does it support multi-user isolation?',
             acceptedAnswer: {
               '@type': 'Answer',
-              text: 'Minimum is 2 cores, 4 GB RAM, and 20 GB free disk; 4 cores, 8 GB RAM, and 40 GB free disk are recommended (measured Host peak ~0.9 GB RAM, Box ~1.7 GB RAM, combined images ~13 GB). Multi-user mode isolates each member’s Bots, memories, chats, and devices, with shared, per-user, and advanced Box allocation tiers.',
+              text: 'Minimum is 2 cores, 4 GB RAM, and 20 GB free disk; 4 cores, 8 GB RAM, and 40 GB free disk are recommended (measured Host peak ~0.9 GB RAM, Box ~1.7 GB RAM, combined images ~13 GB). Multi-user mode isolates each member’s Bots, memories, chats, and devices, with per-user permissions, model bindings, and shared, per-user, and advanced Box allocation tiers.',
             },
           },
           {
@@ -311,7 +324,7 @@ function buildEnglishJsonLd() {
             name: 'Will an Android upgrade wipe my data?',
             acceptedAnswer: {
               '@type': 'Answer',
-              text: 'No. Release builds share the RokBot signing certificate, so the current 1.27.0-rokbot.5 installs over the previous version; mismatched builds are rejected at build time.',
+              text: 'No. Release builds share the RokBot signing certificate, so the current 1.27.0-rokbot.8 installs over the previous version; mismatched builds are rejected at build time.',
             },
           },
           {

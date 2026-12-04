@@ -202,7 +202,23 @@ final class RokBotSvgVector {
         }
         if (largest == null || largestArea < 4f) return null;
         int color = sampled != 0 ? sampled : 0xFF1E86FC;
-        return new Shape(fillContours(largest), 0xFF000000 | color, key);
+        return new Shape(normalizeSmallShape(fillContours(largest)), 0xFF000000 | color, key);
+    }
+
+    /** Scales undersized animated body leaves up into the 0..100 design box so eyes and beacon stay aligned. */
+    private static Path normalizeSmallShape(Path path) {
+        RectF bounds = new RectF();
+        path.computeBounds(bounds, true);
+        float maxDim = Math.max(bounds.width(), bounds.height());
+        if (maxDim > 0.5f && maxDim < 48f) {
+            float scale = 72f / maxDim;
+            Matrix matrix = new Matrix();
+            matrix.postTranslate(-bounds.centerX(), -bounds.centerY());
+            matrix.postScale(scale, scale);
+            matrix.postTranslate(50f, 50f);
+            path.transform(matrix);
+        }
+        return path;
     }
 
     /** Every contour filled on its own, unioned: the outline with any holes (eye cut-outs) filled. */

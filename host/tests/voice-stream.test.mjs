@@ -3,6 +3,7 @@ import { createRequire } from 'node:module';
 import test from 'node:test';
 import { scopeEventFrame } from '../server/event-frame-filter.mjs';
 import { normalizeAsrPcm, VoiceActivity } from '../server/voice-audio.mjs';
+import { VoiceOnset } from '../server/voice-onset.mjs';
 import { createVoiceSynthesisPipeline, VoiceSentenceChunker } from '../server/voice-stream.mjs';
 
 const require = createRequire(import.meta.url);
@@ -124,14 +125,14 @@ test('VoiceActivity applies 2x detection gain to analysisFrame while keeping com
     destroy() {},
   };
   try {
-    // 0.3s silence + 0.5s speech at ~RMS 110 (peak 155) + 0.9s silence (> 700ms cutoff)
+    // 0.3s silence + 0.5s speech at ~RMS 110 (peak 155) + 1.0s silence (> 850ms cutoff)
     const silence = (sec) => Buffer.alloc(Math.round(24000 * sec) * 2);
     const speech = Buffer.alloc(24000 * 2 * 0.5);
     const peakInput = 155;
     for (let i = 0; i < speech.length / 2; i++) {
       speech.writeInt16LE(Math.round(peakInput * Math.sin(2 * Math.PI * 220 * (i / 24000))), i * 2);
     }
-    vad.append(Buffer.concat([silence(0.3), speech, silence(0.9)]));
+    vad.append(Buffer.concat([silence(0.3), speech, silence(1.0)]));
     assert.equal(starts, 1);
     assert.equal(maxAnalyzed, peakInput * 2);
     assert.ok(committed && committed.length > 0);
@@ -145,7 +146,7 @@ test('VoiceActivity applies 2x detection gain to analysisFrame while keeping com
   }
 });
 
-test('VoiceActivity bridges a brief 0.35s pause and commits cleanly after 0.9s trailing silence', () => {
+test('VoiceActivity bridges a brief 0.35s pause and commits cleanly after 1.0s trailing silence', () => {
   let starts = 0;
   const commits = [];
   const vad = new VoiceActivity({
@@ -161,7 +162,7 @@ test('VoiceActivity bridges a brief 0.35s pause and commits cleanly after 0.9s t
       return buf;
     };
     const silence = (sec) => Buffer.alloc(Math.round(24000 * sec) * 2);
-    vad.append(Buffer.concat([silence(0.2), tone(0.5), silence(0.35), tone(0.5), silence(0.9)]));
+    vad.append(Buffer.concat([silence(0.2), tone(0.5), silence(0.35), tone(0.5), silence(1.0)]));
     assert.equal(starts, 1);
     assert.equal(commits.length, 1);
   } finally {
@@ -236,4 +237,39 @@ test('VoiceActivity does not false-trigger on low-level ambient noise (~RMS 18)'
   } finally {
     vad.close();
   }
+});
+
+test('VoiceOnset tolerates brief AEC3/syllable dips during barge-in and keeps idle strict', () => {
+  // Non-buffered barge-in (onsetMs = 240): 120 ms voiced + 60 ms dip + 120 ms voiced confirms.
+  const bargeIn = new VoiceOnset();
+  let last;
+  for (let i = 0; i < 6; i++) last = bargeIn.push(true, { buffered: false, onsetMs: 240 });
+  assert.equal(last.confirmed, false);
+  for (let i = 0; i < 3; i++) last = bargeIn.push(false, { buffered: false, onsetMs: 240 });
+  assert.equal(last.confirmed, false);
+  assert.equal(last.rejected, undefined);
+  for (let i = 0; i < 6; i++) last = bargeIn.push(true, { buffered: false, onsetMs: 240 });
+  assert.equal(last.confirmed, true);
+
+  // Non-buffered barge-in rejects after 140 ms (7 frames) continuous gap.
+  const gapped = new VoiceOnset();
+  for (let i = 0; i < 6; i++) gapped.push(true, { buffered: false, onsetMs: 240 });
+  for (let i = 0; i < 7; i++) last = gapped.push(false, { buffered: false, onsetMs: 240 });
+  assert.ok(last.rejected);
+  assert.equal(gapped.pending, null);
+
+  // Idle onsetMs = 120 still resets on a single unvoiced frame.
+  const idle = new VoiceOnset();
+  idle.push(true, { buffered: false, onsetMs: 120 });
+  last = idle.push(false, { buffered: false, onsetMs: 120 });
+  assert.ok(last.rejected);
+  assert.equal(idle.pending, null);
+
+  // Buffered barge-in (Android native-aec3-buffered-v1) confirms at 360 ms voiced / 420 ms span.
+  const buffered = new VoiceOnset();
+  for (let i = 0; i < 18; i++) buffered.push(true, { buffered: true, onsetMs: 400 });
+  for (let i = 0; i < 2; i++) last = buffered.push(false, { buffered: true, onsetMs: 400 });
+  assert.equal(last.confirmed, false);
+  last = buffered.push(true, { buffered: true, onsetMs: 400 });
+  assert.equal(last.confirmed, true);
 });

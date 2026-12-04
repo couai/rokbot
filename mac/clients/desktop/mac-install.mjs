@@ -1,11 +1,11 @@
 import { execFile, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { constants } from 'node:fs';
-import { access, lstat, mkdir, mkdtemp, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { readAsarHeaderInfo } from '../shared/delta.mjs';
+import { rawFsPromises, readAsarHeaderInfo } from '../shared/delta.mjs';
+const { access, lstat, mkdir, mkdtemp, readdir, realpath, rm, stat, writeFile } = rawFsPromises;
 
 const execFileAsync = promisify(execFile);
 

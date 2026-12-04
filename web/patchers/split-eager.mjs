@@ -37,6 +37,20 @@ const REGEX_BEFORE_WORD = new Set([
  * - `noop-preload`: post-boot idle preloader for a secondary chunk that would eagerly fetch deferred code.
  */
 export const EAGER_SPLIT_CUTS = {
+  '1.7.0': {
+    reactId: 'Z',
+    jsxId: 'Q',
+    cuts: [
+      { name: 'YPn', kind: 'lazy-component', label: 'command-palette' },
+      { name: 'SW', kind: 'lazy-component', label: 'media-lightbox' },
+      { name: 'Mke', kind: 'lazy-component', label: 'async-tasks-panel' },
+      { name: 'N8', kind: 'lazy-component', label: 'voice-call-popover' },
+      { name: 'TCn', kind: 'lazy-component', label: 'access-blocked-screen' },
+      { name: 'RokCanvasStage', kind: 'lazy-component', label: 'rokbot-canvas-stage' },
+      { name: 'RokBatchImageModal', kind: 'lazy-component', label: 'rokbot-batch-image-modal' },
+      { name: 'Skn', kind: 'gated-component', gateExpr: 'Boolean(e?.pane?.isOpen)', label: 'conversation-info-pane' },
+    ],
+  },
   '1.3.0': {
     reactId: 'X',
     jsxId: 'Z',

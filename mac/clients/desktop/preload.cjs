@@ -5,6 +5,7 @@ require('./settings-nav-loader.cjs');
 require('./bot-profile-loader.cjs');
 require('./tasks-proactive-loader.cjs');
 require('./voice-call-settings-loader.cjs');
+require('./voice-call-replay-loader.cjs');
 require('./migrate-settings.cjs');
 require('./about-settings-loader.cjs');
 require('./brand-text-loader.cjs');

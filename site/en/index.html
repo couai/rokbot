@@ -8,7 +8,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>RokBot · Self-Hosted AI Bot Team, Linux Cloud Desktop & 6 Native Clients</title>
-<meta name="description" content="RokBot is a self-hosted private AI Bot team on your own server: Docker Host and Linux execution desktop (box) with live VNC takeover, bring-your-own OpenAI / Anthropic-compatible models with 6 per-scenario routes and up to 8 fallbacks, multi-user isolation, built-in Tailcat networking, zero telemetry, and native clients for macOS, Windows, Linux, Android, iOS, and Web.">
+<meta name="description" content="RokBot is a self-hosted private AI Bot team on your own server: Docker Host and Linux execution desktop (box) with live VNC takeover, bring-your-own OpenAI / Anthropic-compatible models with 7 per-scenario routes and up to 8 fallbacks, streaming sentence-chunked voice calls, task progress capsule and proactive check-ins, multi-user isolation, built-in Tailcat networking, zero telemetry, and native clients for macOS, Windows, Linux, Android, iOS, and Web.">
 <meta name="robots" content="index, follow, max-snippet:-1, max-image-preview:large, max-video-preview:-1">
 <meta name="author" content="RokBot Contributors">
 <meta name="application-name" content="RokBot">
@@ -28,7 +28,7 @@
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="RokBot">
 <meta property="og:title" content="RokBot · Your Bot team. On hardware you own.">
-<meta property="og:description" content="RokBot is a self-hosted private AI Bot team on your own server: Docker Host and Linux execution desktop (box) with live VNC takeover, bring-your-own OpenAI / Anthropic-compatible models with 6 per-scenario routes and up to 8 fallbacks, multi-user isolation, built-in Tailcat networking, zero telemetry, and native clients for macOS, Windows, Linux, Android, iOS, and Web.">
+<meta property="og:description" content="RokBot is a self-hosted private AI Bot team on your own server: Docker Host and Linux execution desktop (box) with live VNC takeover, bring-your-own OpenAI / Anthropic-compatible models with 7 per-scenario routes and up to 8 fallbacks, streaming sentence-chunked voice calls, task progress capsule and proactive check-ins, multi-user isolation, built-in Tailcat networking, zero telemetry, and native clients for macOS, Windows, Linux, Android, iOS, and Web.">
 <meta property="og:image" content="https://rokbot.cosfoc.com/og.png">
 <meta property="og:image:type" content="image/png">
 <meta property="og:image:width" content="1200">
@@ -39,7 +39,7 @@
 <meta property="og:locale:alternate" content="zh_CN">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="RokBot · Self-Hosted AI Bot Team, Linux Cloud Desktop & 6 Native Clients">
-<meta name="twitter:description" content="RokBot is a self-hosted private AI Bot team on your own server: Docker Host and Linux execution desktop (box) with live VNC takeover, bring-your-own OpenAI / Anthropic-compatible models with 6 per-scenario routes and up to 8 fallbacks, multi-user isolation, built-in Tailcat networking, zero telemetry, and native clients for macOS, Windows, Linux, Android, iOS, and Web.">
+<meta name="twitter:description" content="RokBot is a self-hosted private AI Bot team on your own server: Docker Host and Linux execution desktop (box) with live VNC takeover, bring-your-own OpenAI / Anthropic-compatible models with 7 per-scenario routes and up to 8 fallbacks, streaming sentence-chunked voice calls, task progress capsule and proactive check-ins, multi-user isolation, built-in Tailcat networking, zero telemetry, and native clients for macOS, Windows, Linux, Android, iOS, and Web.">
 <meta name="twitter:image" content="https://rokbot.cosfoc.com/og.png">
 <meta name="twitter:image:alt" content="RokBot: self-hosted Bot Host and six native clients">
 <script type="application/ld+json">{
@@ -77,7 +77,7 @@
       "@id": "https://rokbot.cosfoc.com/en/#webpage",
       "url": "https://rokbot.cosfoc.com/en/",
       "name": "RokBot · Self-Hosted AI Bot Team, Linux Cloud Desktop & 6 Native Clients",
-      "description": "RokBot is a self-hosted private AI Bot team on your own server: Docker Host and Linux execution desktop (box) with live VNC takeover, bring-your-own OpenAI / Anthropic-compatible models with 6 per-scenario routes and up to 8 fallbacks, multi-user isolation, built-in Tailcat networking, zero telemetry, and native clients for macOS, Windows, Linux, Android, iOS, and Web.",
+      "description": "RokBot is a self-hosted private AI Bot team on your own server: Docker Host and Linux execution desktop (box) with live VNC takeover, bring-your-own OpenAI / Anthropic-compatible models with 7 per-scenario routes and up to 8 fallbacks, streaming sentence-chunked voice calls, task progress capsule and proactive check-ins, multi-user isolation, built-in Tailcat networking, zero telemetry, and native clients for macOS, Windows, Linux, Android, iOS, and Web.",
       "isPartOf": {
         "@id": "https://rokbot.cosfoc.com/#website"
       },
@@ -92,7 +92,7 @@
       },
       "inLanguage": "en",
       "datePublished": "2026-11-27",
-      "dateModified": "2026-12-04"
+      "dateModified": "2026-12-05"
     },
     {
       "@type": "SoftwareApplication",
@@ -101,7 +101,7 @@
       "applicationCategory": "DeveloperApplication",
       "applicationSubCategory": "Self-Hosted AI Assistant",
       "operatingSystem": "Linux (Docker amd64/arm64), macOS, Windows, Linux Desktop, Android, iOS, Web",
-      "softwareVersion": "1.3.12 / Android 1.27.0-rokbot.5",
+      "softwareVersion": "1.7.1 / Android 1.27.0-rokbot.8",
       "softwareRequirements": "Docker Engine 26.0+, Docker Compose v2.26+, Python 3.9+, Node.js 22.12+ (20+ for CLI)",
       "memoryRequirements": "4 GB RAM minimum, 8 GB RAM recommended",
       "storageRequirements": "20 GB free disk minimum, 40 GB recommended",
@@ -114,7 +114,7 @@
       ],
       "codeRepository": "https://github.com/hongfaqiu/rokbot",
       "license": "https://github.com/hongfaqiu/rokbot/blob/main/LICENSE",
-      "releaseNotes": "https://github.com/hongfaqiu/rokbot/blob/main/docs/releases/2026-12-03.md",
+      "releaseNotes": "https://github.com/hongfaqiu/rokbot/blob/main/docs/releases/2026-12-05.md",
       "publisher": {
         "@id": "https://rokbot.cosfoc.com/#organization"
       },
@@ -127,22 +127,24 @@
       "featureList": [
         "Docker Bot Host and isolated Linux execution cloud desktop (box) with live noVNC takeover",
         "Full support for OpenAI Chat Completions, OpenAI Responses, and Anthropic Messages APIs",
-        "6 per-scenario model routes with up to 8 pre-stream fallback models",
+        "7 per-scenario model routes (incl. proactive check-ins) with up to 8 pre-stream fallback models",
+        "Sentence-chunked streaming TTS voice calls, responsive barge-in, ASR tag cleanup, and click-to-replay",
+        "Muse-style task progress capsule and persona-adaptive proactive check-ins",
         "Multi-Box registry, per-Bot execution routing, and No-Box local execution mode",
         "Native clients for macOS, Windows, Linux, Android, iOS, and Web with real-time handoff",
-        "Multi-user isolation, 3-tier Box quotas, built-in Tailcat networking, and zero telemetry"
+        "Multi-user isolation with per-user policies, 3-tier Box quotas, built-in Tailcat networking, and zero telemetry"
       ],
-      "description": "RokBot is a self-hosted private AI Bot team on your own server: Docker Host and Linux execution desktop (box) with live VNC takeover, bring-your-own OpenAI / Anthropic-compatible models with 6 per-scenario routes and up to 8 fallbacks, multi-user isolation, built-in Tailcat networking, zero telemetry, and native clients for macOS, Windows, Linux, Android, iOS, and Web."
+      "description": "RokBot is a self-hosted private AI Bot team on your own server: Docker Host and Linux execution desktop (box) with live VNC takeover, bring-your-own OpenAI / Anthropic-compatible models with 7 per-scenario routes and up to 8 fallbacks, streaming sentence-chunked voice calls, task progress capsule and proactive check-ins, multi-user isolation, built-in Tailcat networking, zero telemetry, and native clients for macOS, Windows, Linux, Android, iOS, and Web."
     },
     {
       "@type": "VideoObject",
       "@id": "https://rokbot.cosfoc.com/en/#promo-video",
-      "name": "RokBot 78-second product walkthrough",
-      "description": "Covers multi-user isolation, Instabox cloud desktop, multi-Bot group chat, local Canvas, 6-platform handoff, and 5-group admin console (Chinese narration with ZH/EN subtitles).",
+      "name": "RokBot 93-second product walkthrough",
+      "description": "Covers 7-scene model routing, streaming voice calls with barge-in and replay, Muse-style task capsule and proactive check-ins, Instabox cloud desktop, multi-user isolation, multi-Bot group chat, local Canvas, 1.7.1 6-platform handoff, and 5-group admin console (Chinese narration with ZH/EN subtitles).",
       "thumbnailUrl": "https://rokbot.cosfoc.com/img/video-poster.webp",
       "contentUrl": "https://rokbot.cosfoc.com/media/rokbot-promo.mp4",
-      "uploadDate": "2026-12-03",
-      "duration": "PT1M18S",
+      "uploadDate": "2026-12-05",
+      "duration": "PT1M33S",
       "inLanguage": "en"
     },
     {
@@ -204,7 +206,7 @@
           "name": "What is RokBot, and how does it differ from official Grok Bot, ProkBot, and prokbot-plus?",
           "acceptedAnswer": {
             "@type": "Answer",
-            "text": "RokBot is a self-hosted private AI Bot team derived from ProkBot and prokbot-plus. Compared with official cloud-only clients, RokBot keeps all chats, files, and API keys on your own server with zero telemetry; compared with ProkBot and prokbot-plus, it adds Linux desktop and native Android support across 6 platforms, 6 per-scenario model routes with up to 8 fallbacks, multi-Box per-Bot routing, multi-user isolation, inline Tab completion, local Canvas, and a 5-group 24-page admin console."
+            "text": "RokBot is a self-hosted private AI Bot team derived from ProkBot and prokbot-plus. Compared with official cloud-only clients, RokBot keeps all chats, files, and API keys on your own server with zero telemetry; compared with ProkBot and prokbot-plus, it adds Linux desktop and native Android support across 6 platforms (Desktop & Web 1.7.1, Android 1.27), 7 per-scenario model routes (incl. proactive) with up to 8 fallbacks, streaming sentence-chunked TTS voice calls (with barge-in and click-to-replay), Muse-style task progress capsule, multi-Box per-Bot routing, multi-user isolation with per-user policies, inline Tab completion, local Canvas, and a 5-group 24-page admin console."
           }
         },
         {
@@ -212,7 +214,7 @@
           "name": "Which LLM providers and API protocols does RokBot support?",
           "acceptedAnswer": {
             "@type": "Answer",
-            "text": "RokBot supports OpenAI Chat Completions, OpenAI Responses, and Anthropic Messages APIs, so you can connect Claude, GPT, DeepSeek, or any compatible local or hosted endpoint. Image and video generation support OpenAI-compatible APIs, WaveSpeed, and custom HTTP JSON, while voice supports Fish Audio, OpenAI-compatible STT, and local Mac models."
+            "text": "RokBot supports OpenAI Chat Completions, OpenAI Responses, and Anthropic Messages APIs, so you can connect Claude, GPT, DeepSeek, or any compatible local or hosted endpoint (with force model reload). Image and video generation support OpenAI-compatible APIs, WaveSpeed, and custom HTTP JSON, while voice supports Fish Audio, OpenAI-compatible STT, local Mac models, sentence-chunked streaming TTS, and mic AGC."
           }
         },
         {
@@ -220,7 +222,7 @@
           "name": "What server specs does RokBot require, and does it support multi-user isolation?",
           "acceptedAnswer": {
             "@type": "Answer",
-            "text": "Minimum is 2 cores, 4 GB RAM, and 20 GB free disk; 4 cores, 8 GB RAM, and 40 GB free disk are recommended (measured Host peak ~0.9 GB RAM, Box ~1.7 GB RAM, combined images ~13 GB). Multi-user mode isolates each member’s Bots, memories, chats, and devices, with shared, per-user, and advanced Box allocation tiers."
+            "text": "Minimum is 2 cores, 4 GB RAM, and 20 GB free disk; 4 cores, 8 GB RAM, and 40 GB free disk are recommended (measured Host peak ~0.9 GB RAM, Box ~1.7 GB RAM, combined images ~13 GB). Multi-user mode isolates each member’s Bots, memories, chats, and devices, with per-user permissions, model bindings, and shared, per-user, and advanced Box allocation tiers."
           }
         },
         {
@@ -260,7 +262,7 @@
           "name": "Will an Android upgrade wipe my data?",
           "acceptedAnswer": {
             "@type": "Answer",
-            "text": "No. Release builds share the RokBot signing certificate, so the current 1.27.0-rokbot.5 installs over the previous version; mismatched builds are rejected at build time."
+            "text": "No. Release builds share the RokBot signing certificate, so the current 1.27.0-rokbot.8 installs over the previous version; mismatched builds are rejected at build time."
           }
         },
         {
@@ -288,10 +290,10 @@
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <script src="/theme.js?v=4"></script>
 <link rel="stylesheet" href="/style.css?v=6">
-<link rel="stylesheet" href="/demos.css?v=6">
-<script src="/lang.js?v=5" defer></script>
+<link rel="stylesheet" href="/demos.css?v=7">
+<script src="/lang.js?v=6" defer></script>
 <script src="/site.js?v=5" defer></script>
-<script src="/demos.js?v=6" defer></script>
+<script src="/demos.js?v=7" defer></script>
 </head>
 <body>
 <!-- Unified Inline SVG Icon Sprite (Lucide-style 24x24, currentColor) -->
@@ -427,7 +429,7 @@
         <a class="kicker-pill" href="#whatsnew">
           <i class="pulse-dot" aria-hidden="true"></i>
           
-          <span lang="en">Dec 3 update · 5-group 24-page admin polish · Multi-Box per-Bot routing · password login</span>
+          <span lang="en">Dec 5 update · Desktop &amp; Web 1.7.1 · Streaming voice calls &amp; replay · Task capsule &amp; proactive · Per-user policies</span>
           <svg class="ico ico-13" aria-hidden="true"><use href="#i-arrow-right"></use></svg>
         </a>
         <h1>
@@ -436,7 +438,7 @@
         </h1>
         <p class="hero-lead">
           
-          <span lang="en">Deploy the Host and a Linux execution desktop (<code>box</code>) with Docker. Bring any OpenAI- or Anthropic-compatible model, route it per scenario with up to 8 fallbacks, and hand off between Mac, Windows, Linux, phone and browser — every chat, file and key stays on your machine.</span>
+          <span lang="en">Deploy the Host and a Linux execution desktop (<code>box</code>) with Docker. Bring any OpenAI- or Anthropic-compatible model across 7 scenario routes with up to 8 fallbacks, stream live voice calls, track tasks in a capsule, and hand off between Mac, Windows, Linux, phone and browser — every chat, file and key stays on your machine.</span>
         </p>
         <div class="hero-ctas">
           <a class="btn-primary-panel" href="#quickstart">
@@ -509,9 +511,9 @@
         <div class="metric-sub"><span lang="en">macOS · Windows · Linux · Android · iOS · Web</span></div>
       </div>
       <div class="metric-card reveal">
-        <div class="metric-val mono"><span data-count-to="6">6</span></div>
+        <div class="metric-val mono"><span data-count-to="7">7</span></div>
         <div class="metric-label"><span lang="en">Per-scenario model routes</span></div>
-        <div class="metric-sub"><span lang="en">Suggest · compact · memory · review · sub-agent · cron</span></div>
+        <div class="metric-sub"><span lang="en">Suggest · compact · memory · review · sub-agent · cron · proactive</span></div>
       </div>
       <div class="metric-card reveal">
         <div class="metric-val mono"><span data-count-to="8">8</span><span class="unit">×</span></div>
@@ -519,7 +521,7 @@
         <div class="metric-sub"><span lang="en">Pre-stream failover on 429/5xx</span></div>
       </div>
       <div class="metric-card reveal">
-        <div class="metric-val mono"><span data-count-to="220">220</span></div>
+        <div class="metric-val mono"><span data-count-to="332">332</span></div>
         <div class="metric-label"><span lang="en">Automated test suites</span></div>
         <div class="metric-sub"><span lang="en">Host, patchers &amp; 4-tier E2E suites</span></div>
       </div>
@@ -685,13 +687,164 @@ node web/patchers/patch.mjs --upload http://127.0.0.1:18080</code></pre>
     </div>
   </section>
 
-  <!-- ==================== WHAT'S NEW (2026-12-03) — BENTO ==================== -->
-  <!-- Shipped on main up to cbc7c88 (68d341f..cbc7c88): #149, #147, #150, #151, #148, #125, #146, #155. -->
+  <!-- ==================== WHAT'S NEW (2026-12-05) — BENTO ==================== -->
+  <!-- Shipped on main up to v2026.12.05.2 (PR #211 / #212). -->
   <section class="section whatsnew-section" id="whatsnew" aria-labelledby="whatsnewHeading">
     <div class="container">
       <div class="section-head">
+        <span class="section-kicker">What’s new · 2026-12-05</span>
+        <h2 id="whatsnewHeading"><span lang="en">Dec 5: Desktop &amp; Web 1.7.1, streaming voice calls &amp; replay, task capsule &amp; proactive check-ins</span></h2>
+        <p>
+          
+          <span lang="en">Desktop and Web ship 1.7.1 on the 1.7.0 renderer baseline with unified official UI components; live voice calls add sentence-chunked streaming TTS, 240 ms jitter buffering, barge-in, ASR tag cleanup, and bidirectional click-to-replay, with Android 1.27.0-rokbot.8 adding native top-gear voice controls and bubble replay; plus Muse-style task capsule, proactive check-ins (7th route), and per-user policies.</span>
+        </p>
+      </div>
+
+      <div class="bento bento-v4">
+        <!-- 12-05 A · Streaming Voice Calls -->
+        <article class="bento-card v4-wide reveal">
+          <header class="bento-head">
+            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-mic"></use></svg></span>
+            <span class="bento-tag mono">Voice Call · Streaming TTS</span>
+          </header>
+          <h3><span lang="en">Sentence-chunked streaming TTS, barge-in &amp; click-to-replay</span></h3>
+          <p><span lang="en">Model deltas stream via <code>voice-call-stream</code> into sentence-chunked prefetch TTS; desktop plays at native sample rate with <code>ChromeWideEchoCancellation</code>, mic AGC, <code>240 ms</code> jitter buffer, and responsive barge-in; <code>cleanTranscriptText</code> strips ASR speaker/SFX tags, <code>POST /local/voice/replay</code> enables click-to-replay, and Android 1.27.0-rokbot.8 adds native top-gear voice/speed controls (<code>0.5x–2.0x</code>).</span></p>
+          <div class="wn-widget wn-voice-demo" id="wnVoiceDemo" role="region" aria-label="Streaming sentence-chunked voice call synthesis demo">
+            <div class="wn-seg-bar" role="group" aria-label="TTS delivery mode">
+              <button type="button" class="wn-seg-btn is-active" data-wn-voice="stream" aria-pressed="true"><span lang="en">Sentence-chunked</span></button>
+              <button type="button" class="wn-seg-btn" data-wn-voice="batch" aria-pressed="false"><span lang="en">Full-reply wait</span></button>
+            </div>
+            <div class="wn-box-pipe mono">
+              <span class="wn-node">LLM Delta</span>
+              <span class="wn-wire"><i></i></span>
+              <span class="wn-node">Chunker</span>
+              <span class="wn-wire"><i></i></span>
+              <span class="wn-node">Prefetch TTS</span>
+              <span class="wn-wire"><i></i></span>
+              <span class="wn-node is-target" data-wn-voice-target>240 ms Jitter</span>
+            </div>
+            <div class="wn-status-pane is-active mono" data-wn-voice-pane="stream"><i class="wn-dot is-ok"></i><span>First audio ~420 ms · VAD hysteresis · Mic AGC</span></div>
+            <div class="wn-status-pane mono" data-wn-voice-pane="batch"><i class="wn-dot is-warn"></i><span>Wait full reply ~3.8 s · no prefetch</span></div>
+          </div>
+        </article>
+
+        <!-- 12-05 B · Task Progress Capsule & Proactive Check-ins -->
+        <article class="bento-card v4-side reveal">
+          <header class="bento-head">
+            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-sparkles"></use></svg></span>
+            <span class="bento-tag mono">Tasks &amp; Proactive</span>
+          </header>
+          <h3><span lang="en">Muse-style task progress capsule &amp; proactive check-ins</span></h3>
+          <p><span lang="en">Desktop, Web, and Android render a collapsible header task capsule with visibility toggle, accurate active counts, live activity summaries, and stop-turn cleanup; <code>proactive-engine</code> and a 7th <code>proactive</code> scenario route support global/per-Bot quiet hours and one-click test check-ins.</span></p>
+          <div class="wn-widget wn-cap-demo" id="wnCapsuleDemo" role="region" aria-label="Task progress capsule and proactive check-in state demo">
+            <div class="wn-cap-head">
+              <div class="wn-seg-bar" role="group" aria-label="Capsule state">
+                <button type="button" class="wn-seg-btn is-active" data-wn-cap="running" aria-pressed="true"><span lang="en">Active</span></button>
+                <button type="button" class="wn-seg-btn" data-wn-cap="quiet" aria-pressed="false"><span lang="en">Quiet hours</span></button>
+                <button type="button" class="wn-seg-btn" data-wn-cap="stopped" aria-pressed="false"><span lang="en">Stop cleanup</span></button>
+              </div>
+              <span class="wn-pill mono" data-wn-cap-pill>Capsule · ON</span>
+            </div>
+            <div class="wn-status-pane is-active mono" data-wn-cap-pane="running"><i class="wn-dot is-ok"></i><span>2 active · build-web · verify-e2e</span></div>
+            <div class="wn-status-pane mono" data-wn-cap-pane="quiet"><i class="wn-dot is-warn"></i><span>23:00–08:00 · proactive suppressed · route #7</span></div>
+            <div class="wn-status-pane mono" data-wn-cap-pane="stopped"><i class="wn-dot is-muted"></i><span>Turn stopped · unfinished tasks cleared</span></div>
+          </div>
+        </article>
+
+        <!-- 12-05 C · Desktop & Web 1.7.1 + Web Multi-Account & Mobile Parity -->
+        <article class="bento-card v4-wide reveal">
+          <header class="bento-head">
+            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-layers"></use></svg></span>
+            <span class="bento-tag mono">Clients 1.7.1</span>
+          </header>
+          <h3><span lang="en">Desktop &amp; Web 1.7.1, multi-account vault &amp; mobile parity</span></h3>
+          <p><span lang="en">macOS, Windows (redesigned setup wizard), Linux, and Web ship 1.7.1 on the official 1.7.0 renderer baseline (with 1.6.0/1.3.0 fallbacks), adopting official <code>Select</code>/<code>Button</code>/<code>Section</code> UI, a dedicated About/Disclaimer/GitHub page, and composer wheel forwarding; Web adds a multi-account vault and Android-aligned mobile gestures, alongside Android <code>1.27.0-rokbot.8</code>.</span></p>
+          <div class="wn-widget wn-c170-demo" id="wnClient170Demo" role="region" aria-label="1.7.0 client platform highlights toggle">
+            <div class="wn-seg-bar" role="group" aria-label="Client platform highlights">
+              <button type="button" class="wn-seg-btn is-active" data-wn-c170="desktop" aria-pressed="true">Desktop 1.7.1</button>
+              <button type="button" class="wn-seg-btn" data-wn-c170="web" aria-pressed="false">Web 1.7.1</button>
+              <button type="button" class="wn-seg-btn" data-wn-c170="android" aria-pressed="false">Android .8</button>
+            </div>
+            <div class="wn-c170-pane is-active" data-wn-c170-pane="desktop">
+              <div class="wn-nav-top"><strong class="wn-nav-title">macOS · Windows · Linux</strong><span class="wn-pill mono">1.7.1 (1.7.0 base)</span></div>
+              <div class="wn-nav-chips">
+                <span class="wn-page-chip is-accent"><span lang="en">Official Select/Button</span></span>
+                <span class="wn-page-chip"><span lang="en">New Win setup wizard</span></span>
+                <span class="wn-page-chip"><span lang="en">Composer wheel relay</span></span>
+              </div>
+            </div>
+            <div class="wn-c170-pane" data-wn-c170-pane="web">
+              <div class="wn-nav-top"><strong class="wn-nav-title">Web Client</strong><span class="wn-pill mono">1.7.1 UI (1.7.0)</span></div>
+              <div class="wn-nav-chips">
+                <span class="wn-page-chip is-accent"><span lang="en">Multi-account vault</span></span>
+                <span class="wn-page-chip"><span lang="en">Android gesture parity</span></span>
+                <span class="wn-page-chip"><span lang="en">Live call-bar gear</span></span>
+              </div>
+            </div>
+            <div class="wn-c170-pane" data-wn-c170-pane="android">
+              <div class="wn-nav-top"><strong class="wn-nav-title">Android Native</strong><span class="wn-pill mono">1.27.0-rokbot.8</span></div>
+              <div class="wn-nav-chips">
+                <span class="wn-page-chip is-accent"><span lang="en">Top gear + replay</span></span>
+                <span class="wn-page-chip"><span lang="en">Capsule + proactive</span></span>
+                <span class="wn-page-chip"><span lang="en">About page &amp; reload</span></span>
+              </div>
+            </div>
+          </div>
+        </article>
+
+        <!-- 12-05 D · Per-User Permissions, Model Reload & VNC/Instabox -->
+        <article class="bento-card v4-side reveal">
+          <header class="bento-head">
+            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-shield-check"></use></svg></span>
+            <span class="bento-tag mono">Multi-Tenant &amp; Ops</span>
+          </header>
+          <h3><span lang="en">Per-user policies, force model reload &amp; VNC/Instabox fixes</span></h3>
+          <p><span lang="en">System → Users adds per-user toggles for voice calls, model switching, box access, and model bindings; force-apply pending model reloads and accurate decode-only stats; per-Bot/LAN and HTTPS VNC routing, Instabox cooldown checks, and unique <code>local-exec</code> IDs.</span></p>
+          <div class="wn-widget wn-perm-demo" id="wnPermDemo" role="region" aria-label="Per-user permissions and model policy demo">
+            <div class="wn-seg-bar" role="group" aria-label="Tenant policy preset">
+              <button type="button" class="wn-seg-btn is-active" data-wn-perm="admin" aria-pressed="true"><span lang="en">Admin</span></button>
+              <button type="button" class="wn-seg-btn" data-wn-perm="member" aria-pressed="false"><span lang="en">Member</span></button>
+              <button type="button" class="wn-seg-btn" data-wn-perm="restricted" aria-pressed="false"><span lang="en">Restricted</span></button>
+            </div>
+            <div class="wn-perm-pane is-active mono" data-wn-perm-pane="admin">
+              <div><span>Voice Call / Model Switch</span><b class="wn-ok-txt">allow · allow</b></div>
+              <div><span>Box / Model Binding</span><b>per-user · all profiles</b></div>
+            </div>
+            <div class="wn-perm-pane mono" data-wn-perm-pane="member">
+              <div><span>Voice Call / Model Switch</span><b class="wn-ok-txt">allow · allow</b></div>
+              <div><span>Box / Model Binding</span><b>shared · team-sonnet</b></div>
+            </div>
+            <div class="wn-perm-pane mono" data-wn-perm-pane="restricted">
+              <div><span>Voice Call / Model Switch</span><b class="wn-ctx-warn">deny · locked</b></div>
+              <div><span>Box / Model Binding</span><b>none · fast-haiku only</b></div>
+            </div>
+            <div class="wn-hint-foot mono">
+              <span><i class="wn-dot is-ok"></i>Model reload · force-apply ready</span>
+              <span><i class="wn-dot is-ok"></i>HTTPS VNC ticket</span>
+            </div>
+          </div>
+        </article>
+      </div>
+
+      <div class="release-strip reveal">
+        <span class="release-strip-label"><span lang="en">Merged PRs</span></span>
+        <span class="release-strip-items">
+          <span><svg class="ico ico-14" aria-hidden="true"><use href="#i-layers"></use></svg><span lang="en">1.7.1 &amp; UI parity (#173/#179/#188/#201/#205–#209)</span></span>
+          <span><svg class="ico ico-14" aria-hidden="true"><use href="#i-mic"></use></svg><span lang="en">Streaming voice, barge-in &amp; replay (#196/#199/#203/#211)</span></span>
+          <span><svg class="ico ico-14" aria-hidden="true"><use href="#i-sparkles"></use></svg><span lang="en">Capsule, proactive &amp; policies (#180–#186/#193/#200/#202/#210/#212)</span></span>
+        </span>
+        <a class="link-ico" href="https://github.com/hongfaqiu/rokbot/blob/main/docs/releases/2026-12-05.md" rel="noopener"><span lang="en">Full release notes</span><svg class="ico ico-14" aria-hidden="true"><use href="#i-arrow-up-right"></use></svg></a>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== WHAT'S NEW (2026-12-03) — BENTO ==================== -->
+  <!-- Shipped on main up to cbc7c88 (68d341f..cbc7c88): #149, #147, #150, #151, #148, #125, #146, #155. -->
+  <section class="section whatsnew-section" id="whatsnew-1203" aria-labelledby="whatsnew1203Heading">
+    <div class="container">
+      <div class="section-head">
         <span class="section-kicker">What’s new · 2026-12-03</span>
-        <h2 id="whatsnewHeading"><span lang="en">Dec 3: 5-group/24-page admin polish, multi-Box per-Bot routing &amp; faster context</span></h2>
+        <h2 id="whatsnew1203Heading"><span lang="en">Dec 3: 5-group/24-page admin polish, multi-Box per-Bot routing &amp; faster context</span></h2>
         <p>
           
           <span lang="en">The admin console reorganizes into 5 sidebar groups across 24 top-level pages with unified design tokens; the Host adds a multi-Box registry, per-Bot routing and a no-box mode; image/context pruning cuts long-turn latency, alongside container hint and client fixes.</span>
@@ -1643,15 +1796,15 @@ node web/patchers/patch.mjs --upload http://127.0.0.1:18080</code></pre>
 
           <article class="sticky-step" data-step="3">
             <span class="step-num"><span class="step-num-ico" aria-hidden="true"><svg class="ico ico-14" aria-hidden="true"><use href="#i-cpu"></use></svg></span>03 / BYO MODELS &amp; MEDIA</span>
-            <h3><span lang="en">Bring Your Own Models, Media &amp; Voice</span></h3>
+            <h3><span lang="en">Bring Your Own Models, Media &amp; Streaming Voice</span></h3>
             <p>
               
-              <span lang="en">Connect OpenAI Chat, OpenAI Responses, or Anthropic Messages endpoints with per-Bot reasoning effort, up to 8 fallbacks, and separate models for 6 scenarios (suggestions, compaction, memory, auto-review, sub-agents, cron). Plug in OpenAI-compatible or WaveSpeed media APIs plus Fish Audio / local Mac STT and voice calls.</span>
+              <span lang="en">Connect OpenAI Chat, OpenAI Responses, or Anthropic Messages endpoints with per-Bot reasoning effort, up to 8 fallbacks, force model reload, and separate models for 7 scenarios (suggestions, compaction, memory, auto-review, sub-agents, cron, proactive). Plug in OpenAI-compatible or WaveSpeed media APIs plus Fish Audio / local Mac STT and sentence-chunked streaming voice calls.</span>
             </p>
             <ul class="step-bullets">
               <li>Anthropic · OpenAI</li>
               <li>WaveSpeed / HTTP JSON</li>
-              <li>Fish Audio / Local STT</li>
+              <li>Streaming TTS / AGC</li>
               <li>8-Tier Fallback</li>
             </ul>
           </article>
@@ -1786,23 +1939,23 @@ node web/patchers/patch.mjs --upload http://127.0.0.1:18080</code></pre>
     </div>
   </section>
 
-  <!-- ==================== FULL GALLERY (28 NATIVE/DESKTOP/ADMIN SCREENSHOTS) ==================== -->
+  <!-- ==================== FULL GALLERY (35 NATIVE/DESKTOP/ADMIN SCREENSHOTS) ==================== -->
   <section class="section" id="gallery" aria-labelledby="galleryHeading">
     <div class="container">
       <div class="section-head">
         <span class="section-kicker">Real Native Screens</span>
-        <h2 id="galleryHeading"><span lang="en">28 real screenshots — click any to zoom</span></h2>
+        <h2 id="galleryHeading"><span lang="en">35 real screenshots — click any to zoom</span></h2>
         <p>
           
           <span lang="en">Captured directly from a RokBot Host and native clients with demo data. Drag the phone carousel, toggle full grid, or click any frame for full-size inspection.</span>
         </p>
       </div>
 
-      <!-- Part A: 14 Native Android Screenshots -->
+      <!-- Part A: 17 Native Android Screenshots -->
       <div class="gallery-subhead">
         <h3>
           <span lang="en">Android Native Client</span>
-          <span class="count-pill">14</span>
+          <span class="count-pill">17</span>
         </h3>
         <div class="gallery-controls">
           <button class="icon-circle-btn" id="phonePrev" type="button" aria-label="Scroll left"><svg class="ico ico-16" aria-hidden="true"><use href="#i-arrow-left"></use></svg></button>
@@ -1913,29 +2066,82 @@ node web/patchers/patch.mjs --upload http://127.0.0.1:18080</code></pre>
             </button>
             <figcaption><span lang="en">About &amp; updates</span><small><span lang="en">Verified delta updates</span></small></figcaption>
           </figure>
+
+          <figure class="phone-card">
+            <button class="phone-card-btn" type="button" data-lightbox-src="/img/android-task-capsule.webp" data-cap-zh="Android 1.27 · Muse 风格任务进度胶囊与语音通话入口" data-cap-en="Android 1.27 · Muse-style Task Progress Capsule &amp; Voice Call Entry">
+              <img src="/img/android-task-capsule.webp" width="540" height="1200" loading="lazy" alt="Android header Muse-style task progress capsule and voice-call entry">
+            </button>
+            <figcaption><span lang="en">Task capsule</span><small><span lang="en">Live tasks &amp; voice call</span></small></figcaption>
+          </figure>
+
+          <figure class="phone-card">
+            <button class="phone-card-btn" type="button" data-lightbox-src="/img/android-proactive-settings.webp" data-cap-zh="Android 1.27 · 主动互动设置、静默时段与人格规则" data-cap-en="Android 1.27 · Proactive Check-in Settings, Quiet Hours &amp; Persona Rules">
+              <img src="/img/android-proactive-settings.webp" width="540" height="1200" loading="lazy" alt="Android proactive settings, quiet hours, and per-Bot persona rules">
+            </button>
+            <figcaption><span lang="en">Proactive settings</span><small><span lang="en">Quiet hours &amp; persona</span></small></figcaption>
+          </figure>
+
+          <figure class="phone-card">
+            <button class="phone-card-btn" type="button" data-lightbox-src="/img/android-scenario-models.webp" data-cap-zh="Android 1.27 · 7 个场景独立模型路由配置" data-cap-en="Android 1.27 · 7 Per-Scenario Model Routes">
+              <img src="/img/android-scenario-models.webp" width="540" height="1200" loading="lazy" alt="Android 7 per-scenario model routes settings page">
+            </button>
+            <figcaption><span lang="en">Scenario routes</span><small><span lang="en">7 per-scenario routes</span></small></figcaption>
+          </figure>
         </div>
       </div>
 
-      <!-- Part B: 14 Desktop & Admin Console Screenshots -->
+      <!-- Part B: 18 Desktop & Admin Console Screenshots -->
       <div class="gallery-subhead">
         <h3>
           <span lang="en">Desktop, Web &amp; Host Admin Console</span>
-          <span class="count-pill">14</span>
+          <span class="count-pill">18</span>
         </h3>
         <div class="filter-pills" id="desktopFilters">
-          <button class="filter-pill is-active" type="button" data-filter="all"><span lang="en">All (14)</span></button>
-          <button class="filter-pill" type="button" data-filter="desktop"><span lang="en">Desktop &amp; Web (4)</span></button>
+          <button class="filter-pill is-active" type="button" data-filter="all"><span lang="en">All (18)</span></button>
+          <button class="filter-pill" type="button" data-filter="desktop"><span lang="en">Desktop &amp; Web (8)</span></button>
           <button class="filter-pill" type="button" data-filter="admin"><span lang="en">Admin (10)</span></button>
         </div>
       </div>
 
       <div class="desktop-grid" id="desktopGrid">
         <figure class="desktop-card reveal" data-cat="desktop">
+          <button class="desktop-card-btn" type="button" data-lightbox-src="/img/web-task-capsule.webp" data-cap-zh="网页版 1.7.0 · 对话顶部 Muse 风格任务进度胶囊与实时活动摘要" data-cap-en="Web 1.7.0 · Header Muse-Style Task Progress Capsule &amp; Live Summary">
+            <div class="win-bar"><span class="win-dots"><i></i><i></i><i></i></span><span class="win-title mono">RokBot Web 1.7.0 · Task Capsule</span></div>
+            <img src="/img/web-task-capsule.webp" width="1280" height="800" loading="lazy" alt="Web header Muse-style task progress capsule and live activity summary">
+          </button>
+          <figcaption><span><span lang="en">Task progress capsule</span></span><small>Web · Desktop · Android</small></figcaption>
+        </figure>
+
+        <figure class="desktop-card reveal" data-cat="desktop">
+          <button class="desktop-card-btn" type="button" data-lightbox-src="/img/web-voice-call-settings.webp" data-cap-zh="网页版 1.7.0 · 通话栏齿轮实时切换当前 Bot 音色与语速" data-cap-en="Web 1.7.0 · Live Call-Bar Gear Voice &amp; Speed Picker">
+            <div class="win-bar"><span class="win-dots"><i></i><i></i><i></i></span><span class="win-title mono">RokBot Web 1.7.0 · Voice Call Settings</span></div>
+            <img src="/img/web-voice-call-settings.webp" width="1280" height="800" loading="lazy" alt="Web call-bar gear switching per-Bot voice and speaking speed live">
+          </button>
+          <figcaption><span><span lang="en">Live call-bar voice picker</span></span><small><span lang="en">Preview · speed</span></small></figcaption>
+        </figure>
+
+        <figure class="desktop-card reveal" data-cat="desktop">
+          <button class="desktop-card-btn" type="button" data-lightbox-src="/img/web-proactive-settings.webp" data-cap-zh="网页版 1.7.0 · 主动互动设置、免打扰时段与触发记录" data-cap-en="Web 1.7.0 · Proactive Settings, Quiet Hours &amp; Check-in History">
+            <div class="win-bar"><span class="win-dots"><i></i><i></i><i></i></span><span class="win-title mono">Settings · Proactive Check-ins</span></div>
+            <img src="/img/web-proactive-settings.webp" width="1280" height="800" loading="lazy" alt="Web proactive settings, quiet hours, and check-in history">
+          </button>
+          <figcaption><span><span lang="en">Proactive &amp; quiet hours</span></span><small>proactive-engine</small></figcaption>
+        </figure>
+
+        <figure class="desktop-card reveal" data-cat="desktop">
+          <button class="desktop-card-btn" type="button" data-lightbox-src="/img/desktop-bot-details.webp" data-cap-zh="桌面端 1.7.0 · Bot 详情、任务进度与主动互动统一组件" data-cap-en="Desktop 1.7.0 · Bot Details with Task Progress &amp; Proactive Entries">
+            <div class="win-bar"><span class="win-dots"><i></i><i></i><i></i></span><span class="win-title mono">RokBot Desktop 1.7.0 · Bot Details</span></div>
+            <img src="/img/desktop-bot-details.webp" width="1280" height="800" loading="lazy" alt="Desktop 1.7.0 Bot details with task progress and proactive entries">
+          </button>
+          <figcaption><span><span lang="en">Desktop 1.7.0 · Bot details</span></span><small>Select · Button · Section</small></figcaption>
+        </figure>
+
+        <figure class="desktop-card reveal" data-cat="desktop">
           <button class="desktop-card-btn" type="button" data-lightbox-src="/img/web-suggestions.webp" data-cap-zh="网页版 · 输入框聚焦时出现常用语与 AI 建议，点击直接发送" data-cap-en="Web · Quick phrases &amp; AI suggestions on focus, tap to send">
-            <div class="win-bar"><span class="win-dots"><i></i><i></i><i></i></span><span class="win-title mono">RokBot Web · Suggestions v2</span></div>
+            <div class="win-bar"><span class="win-dots"><i></i><i></i><i></i></span><span class="win-title mono">RokBot Web · Suggestions v4</span></div>
             <img src="/img/web-suggestions.webp" width="1400" height="910" loading="lazy" alt="Web client quick phrases and AI-generated suggestions above the composer">
           </button>
-          <figcaption><span><span lang="en">Suggestions v2</span></span><small>Web · Desktop · Android</small></figcaption>
+          <figcaption><span><span lang="en">Suggestions v4</span></span><small>Web · Desktop · Android</small></figcaption>
         </figure>
 
         <figure class="desktop-card reveal" data-cat="desktop">
@@ -1952,7 +2158,7 @@ node web/patchers/patch.mjs --upload http://127.0.0.1:18080</code></pre>
             <img class="th-light" src="/img/admin-model-select-light.webp" width="1440" height="900" loading="lazy" alt="Admin Console scenario model picker (light theme)">
             <img class="th-dark" src="/img/admin-model-select-dark.webp" width="1440" height="900" loading="lazy" alt="Admin Console scenario model picker (dark theme)">
           </button>
-          <figcaption><span><span lang="en">Admin · Scenario pickers</span></span><small><span lang="en">6 scenarios</span></small></figcaption>
+          <figcaption><span><span lang="en">Admin · Scenario pickers</span></span><small><span lang="en">7 scenarios</span></small></figcaption>
         </figure>
 
         <figure class="desktop-card reveal" data-cat="desktop">
@@ -2053,7 +2259,7 @@ node web/patchers/patch.mjs --upload http://127.0.0.1:18080</code></pre>
     <div class="container">
       <div class="section-head">
         <span class="section-kicker">Product Film</span>
-        <h2 id="videoHeading"><span lang="en">78-second product walkthrough</span></h2>
+        <h2 id="videoHeading"><span lang="en">93-second product walkthrough</span></h2>
         <p>
           
           <span lang="en">Silently previews product highlights; the 720p MP4 only downloads when you press Play, keeping initial page load instant.</span>
@@ -2063,16 +2269,16 @@ node web/patchers/patch.mjs --upload http://127.0.0.1:18080</code></pre>
       <div class="video-stage reveal" id="videoStage" data-mp4="/media/rokbot-promo.mp4" data-poster="/img/video-poster.webp" data-teaser="/media/rokbot-promo-teaser.webp">
         <img class="video-cover-img" id="videoCoverImg" src="/img/video-poster.webp" width="800" height="450" loading="lazy" alt="RokBot product walkthrough animated preview">
         <div class="video-overlay">
-          <button class="video-play-btn" id="videoPlayBtn" type="button" aria-label="Play 78s product walkthrough video">
+          <button class="video-play-btn" id="videoPlayBtn" type="button" aria-label="Play 93s product walkthrough video">
             <svg class="ico ico-18" aria-hidden="true"><use href="#i-play"></use></svg>
             
-            <span lang="en">Play full video (78s)</span>
+            <span lang="en">Play full video (93s)</span>
           </button>
-          <span class="video-meta-badge">720p MP4 · 4.5 MB · <span lang="en">Click to load</span></span>
+          <span class="video-meta-badge">720p MP4 · 5.2 MB · <span lang="en">Click to load</span></span>
         </div>
       </div>
       <div class="video-foot">
-        <span><span lang="en">Covers multi-user isolation, Instabox cloud desktop, group chat, local Canvas, 6-platform handoff &amp; 5-group console (Chinese narration + ZH/EN subtitles).</span></span>
+        <span><span lang="en">Covers 7-scene routing, streaming voice calls &amp; replay, task capsule, Instabox cloud desktop, multi-user isolation, local Canvas, 1.7.1 6-platform handoff &amp; 5-group console (Chinese narration + ZH/EN subtitles).</span></span>
         <a href="/media/rokbot-promo.mp4"><span lang="en">Direct MP4 link</span><svg class="ico ico-13" aria-hidden="true"><use href="#i-arrow-up-right"></use></svg></a>
       </div>
     </div>
@@ -2094,8 +2300,8 @@ node web/patchers/patch.mjs --upload http://127.0.0.1:18080</code></pre>
       <div class="cap-tiles-grid" id="capTiles">
         <div class="cap-tile reveal">
           <div class="cap-tile-bar">
-            <span class="cap-tile-title"><span class="cap-tile-ico" aria-hidden="true"><svg class="ico ico-14" aria-hidden="true"><use href="#i-mic"></use></svg></span><span lang="en">Voice STT &amp; Calls</span></span>
-            <span class="cap-live-dot"><i></i>24 kHz PCM</span>
+            <span class="cap-tile-title"><span class="cap-tile-ico" aria-hidden="true"><svg class="ico ico-14" aria-hidden="true"><use href="#i-mic"></use></svg></span><span lang="en">Streaming Voice STT &amp; Calls</span></span>
+            <span class="cap-live-dot"><i></i>240 ms · AGC</span>
           </div>
           <div class="cap-tile-body">
             <div class="voice-bars" aria-hidden="true">
@@ -2103,7 +2309,7 @@ node web/patchers/patch.mjs --upload http://127.0.0.1:18080</code></pre>
             </div>
             <p class="cap-tile-desc">
               
-              <span lang="en">Fish Audio, OpenAI-compatible STT, or local Mac models. Experimental live voice calls reuse your Bot’s full context and tools.</span>
+              <span lang="en">Fish Audio, OpenAI-compatible STT, or local Mac models. Live voice calls cut latency via sentence-chunked prefetch TTS, 240 ms jitter buffering, VAD hysteresis, mic AGC, and live call-bar voice/speed controls.</span>
             </p>
           </div>
         </div>
@@ -2165,7 +2371,7 @@ node web/patchers/patch.mjs --upload http://127.0.0.1:18080</code></pre>
                 <span class="plat-card-arch mono">Apple Silicon</span>
               </div>
               <div class="plat-card-title">macOS</div>
-              <div class="plat-card-ver mono">1.3.12</div>
+              <div class="plat-card-ver mono">1.7.1</div>
               <div class="plat-card-caps">
                 <span class="plat-cap-tag"><span lang="en">Desktop</span></span>
                 <span class="plat-cap-tag"><span lang="en">Image</span></span>
@@ -2180,7 +2386,7 @@ node web/patchers/patch.mjs --upload http://127.0.0.1:18080</code></pre>
                 <span class="plat-card-arch mono">x64</span>
               </div>
               <div class="plat-card-title">Windows</div>
-              <div class="plat-card-ver mono">1.3.12</div>
+              <div class="plat-card-ver mono">1.7.1</div>
               <div class="plat-card-caps">
                 <span class="plat-cap-tag"><span lang="en">Desktop</span></span>
                 <span class="plat-cap-tag"><span lang="en">Image</span></span>
@@ -2195,7 +2401,7 @@ node web/patchers/patch.mjs --upload http://127.0.0.1:18080</code></pre>
                 <span class="plat-card-arch mono">x64 · arm64</span>
               </div>
               <div class="plat-card-title"><span lang="en">Linux</span></div>
-              <div class="plat-card-ver mono">1.3.12</div>
+              <div class="plat-card-ver mono">1.7.1</div>
               <div class="plat-card-caps">
                 <span class="plat-cap-tag"><span lang="en">Desktop</span></span>
                 <span class="plat-cap-tag"><span lang="en">Image</span></span>
@@ -2210,7 +2416,7 @@ node web/patchers/patch.mjs --upload http://127.0.0.1:18080</code></pre>
                 <span class="plat-card-arch mono">arm64-v8a</span>
               </div>
               <div class="plat-card-title">Android</div>
-              <div class="plat-card-ver mono">1.27.0-rokbot.5</div>
+              <div class="plat-card-ver mono">1.27.0-rokbot.8</div>
               <div class="plat-card-caps">
                 <span class="plat-cap-tag"><span lang="en">Mobile</span></span>
                 <span class="plat-cap-tag"><span lang="en">Image</span></span>
@@ -2240,7 +2446,7 @@ node web/patchers/patch.mjs --upload http://127.0.0.1:18080</code></pre>
                 <span class="plat-card-arch mono">Host :18081</span>
               </div>
               <div class="plat-card-title">Web</div>
-              <div class="plat-card-ver mono">1.3.12 UI</div>
+              <div class="plat-card-ver mono">1.7.1 UI</div>
               <div class="plat-card-caps">
                 <span class="plat-cap-tag"><span lang="en">Browser</span></span>
                 <span class="plat-cap-tag"><span lang="en">Image</span></span>
@@ -2354,7 +2560,7 @@ node web/patchers/patch.mjs --upload http://127.0.0.1:18080</code></pre>
           <div data-patch-panel="p-android">
             <div class="code-wrap">
               <pre><code>node android/release/patch-android.mjs \
-  --input-apk /path/to/official-1.26.0.xapk \
+  --input-apk /path/to/official-1.27.0.xapk \
   --output-apk android/output/rokbot-android-patched.apk \
   --dev-signing --keystore ~/.rokbot-local/android-dev-signing.json</code></pre>
               <button class="copy-btn" type="button" aria-label="Copy"><span class="copy-txt"><svg class="ico ico-13" aria-hidden="true"><use href="#i-copy"></use></svg><span lang="en">Copy</span></span><span class="copied-txt"><svg class="ico ico-13" aria-hidden="true"><use href="#i-check"></use></svg><span lang="en">Copied</span></span></button>
@@ -2375,7 +2581,7 @@ node web/patchers/patch.mjs --upload http://127.0.0.1:18080</code></pre>
 
           <div data-patch-panel="p-mac" hidden>
             <div class="code-wrap">
-              <pre><code>node mac/patchers/desktop/patch.mjs --app-version 1.3.0</code></pre>
+              <pre><code>node mac/patchers/desktop/patch.mjs</code></pre>
               <button class="copy-btn" type="button" aria-label="Copy"><span class="copy-txt"><svg class="ico ico-13" aria-hidden="true"><use href="#i-copy"></use></svg><span lang="en">Copy</span></span><span class="copied-txt"><svg class="ico ico-13" aria-hidden="true"><use href="#i-check"></use></svg><span lang="en">Copied</span></span></button>
             </div>
             <p><small><span lang="en">macOS · Node.js 22.12+ · Downloads and verifies the official build, then writes <code>mac/output.noindex/RokBot.app</code>; pass <code>--source</code> to use a file you already have. See <a href="https://github.com/hongfaqiu/rokbot/blob/main/mac/README.en.md" rel="noopener">mac/README.en.md</a></span></small></p>
@@ -2383,7 +2589,7 @@ node web/patchers/patch.mjs --upload http://127.0.0.1:18080</code></pre>
 
           <div data-patch-panel="p-win" hidden>
             <div class="code-wrap">
-              <pre><code>node windows/patchers/desktop/patch.mjs --app-version 1.3.0</code></pre>
+              <pre><code>node windows/patchers/desktop/patch.mjs</code></pre>
               <button class="copy-btn" type="button" aria-label="Copy"><span class="copy-txt"><svg class="ico ico-13" aria-hidden="true"><use href="#i-copy"></use></svg><span lang="en">Copy</span></span><span class="copied-txt"><svg class="ico ico-13" aria-hidden="true"><use href="#i-check"></use></svg><span lang="en">Copied</span></span></button>
             </div>
             <p><small><span lang="en">Windows x64 · Node.js 22.12+ · Downloads and verifies the official build, then writes the installer &amp; portable ZIP; pass <code>--source</code> to use a file you already have. See <a href="https://github.com/hongfaqiu/rokbot/blob/main/windows/README.en.md" rel="noopener">windows/README.en.md</a></span></small></p>
@@ -2392,7 +2598,7 @@ node web/patchers/patch.mjs --upload http://127.0.0.1:18080</code></pre>
           <div data-patch-panel="p-linux" hidden>
             <div class="code-wrap">
               <pre><code>npm install --prefix mac/patchers/desktop
-node linux/patchers/desktop/patch.mjs --arch x64 --app-version 1.3.0</code></pre>
+node linux/patchers/desktop/patch.mjs --arch x64</code></pre>
               <button class="copy-btn" type="button" aria-label="Copy"><span class="copy-txt"><svg class="ico ico-13" aria-hidden="true"><use href="#i-copy"></use></svg><span lang="en">Copy</span></span><span class="copied-txt"><svg class="ico ico-13" aria-hidden="true"><use href="#i-check"></use></svg><span lang="en">Copied</span></span></button>
             </div>
             <p><small><span lang="en">Linux or macOS · Node.js 22.12+ · Downloads the pinned build and outputs <code>.deb</code>, <code>.tar.gz</code> and a portable folder; use <code>--arch arm64</code> for arm64. See <a href="https://github.com/hongfaqiu/rokbot/blob/main/linux/README.en.md" rel="noopener">linux/README.en.md</a></span></small></p>
@@ -2416,7 +2622,7 @@ node linux/patchers/desktop/patch.mjs --arch x64 --app-version 1.3.0</code></pre
           <ol class="host-steps">
             <li><span lang="en">Build and sign the client packages locally using the patch tools.</span></li>
             <li><span lang="en">Upload in Admin → Client updates and optionally generate delta patches from an older build.</span></li>
-            <li><span lang="en">Paired Android &amp; desktop clients (macOS, Windows, Linux) verify SHA-256 / ECDSA P-256 / certs and update directly; the current release is desktop &amp; web 1.3.12 and Android 1.27.0-rokbot.5; iOS supports <code>itms-services</code> and AltStore / SideStore feeds.</span></li>
+            <li><span lang="en">Paired Android &amp; desktop clients (macOS, Windows, Linux) verify SHA-256 / ECDSA P-256 / certs and update directly; the current release is desktop &amp; web 1.7.1 and Android 1.27.0-rokbot.8; iOS supports <code>itms-services</code> and AltStore / SideStore feeds.</span></li>
           </ol>
           <p><a class="link-ico" href="https://github.com/hongfaqiu/rokbot/blob/main/docs/AGENT_DEPLOY.md" rel="noopener"><span lang="en">Read the full distribution guide</span><svg class="ico ico-14" aria-hidden="true"><use href="#i-arrow-right"></use></svg></a></p>
         </div>
@@ -2467,28 +2673,35 @@ node linux/patchers/desktop/patch.mjs --arch x64 --app-version 1.3.0</code></pre
               <td><span lang="en">Official models only</span></td>
               <td><span lang="en">Bring your own models</span></td>
               <td><span lang="en">Per-Bot routing &amp; fallbacks</span></td>
-              <td class="is-rokbot"><span lang="en">OpenAI Chat / Responses &amp; Anthropic, 6 scenario routes &amp; up to 8 fallbacks</span></td>
+              <td class="is-rokbot"><span lang="en">OpenAI Chat / Responses &amp; Anthropic, 7 scenario routes (incl. proactive), up to 8 fallbacks &amp; force reload</span></td>
+            </tr>
+            <tr>
+              <th scope="row"><span lang="en">Tasks &amp; Proactive</span></th>
+              <td><span lang="en">Official cloud</span></td>
+              <td><span lang="en">None</span></td>
+              <td><span lang="en">None</span></td>
+              <td class="is-rokbot"><span lang="en">Muse-style task progress capsule (toggleable &amp; stop-turn cleanup) + persona-adaptive proactive check-ins &amp; quiet hours</span></td>
             </tr>
             <tr>
               <th scope="row"><span lang="en">Clients</span></th>
               <td><span lang="en">Official clients</span></td>
               <td>macOS、iOS</td>
               <td><span lang="en">Adds Windows &amp; Web</span></td>
-              <td class="is-rokbot"><span lang="en">All 6 platforms: macOS, Windows, Linux desktop, native Android, iOS &amp; Web</span></td>
+              <td class="is-rokbot"><span lang="en">All 6 platforms: Desktop &amp; Web 1.7.1, Linux desktop, native Android 1.27, iOS, Web multi-account &amp; mobile parity</span></td>
             </tr>
             <tr>
               <th scope="row"><span lang="en">Chat &amp; Features</span></th>
               <td><span lang="en">Official cloud features</span></td>
               <td><span lang="en">Basic chat &amp; cloud desktop</span></td>
               <td><span lang="en">App catalog, Webhooks, usage stats</span></td>
-              <td class="is-rokbot"><span lang="en">~165 ms Tab completion, local Canvas, usage ledger, Bot self-tools, 6-Bot group chat</span></td>
+              <td class="is-rokbot"><span lang="en">Streaming sentence-chunked voice calls, ~165 ms Tab completion, local Canvas, usage ledger, Bot self-tools, 6-Bot group chat</span></td>
             </tr>
             <tr>
               <th scope="row"><span lang="en">Multi-Tenant &amp; Admin</span></th>
               <td><span lang="en">Cloud account tiers</span></td>
               <td><span lang="en">Single-user focus</span></td>
               <td><span lang="en">Single-user admin</span></td>
-              <td class="is-rokbot"><span lang="en">Multi-user isolation + 3-tier Box quotas + 5-group 24-page admin + built-in Tailcat</span></td>
+              <td class="is-rokbot"><span lang="en">Multi-user isolation + per-user policies &amp; model bindings + 3-tier Box quotas + 5-group 24-page admin + built-in Tailcat</span></td>
             </tr>
             <tr>
               <th scope="row"><span lang="en">Privacy &amp; Keys</span></th>
@@ -2518,15 +2731,15 @@ node linux/patchers/desktop/patch.mjs --arch x64 --app-version 1.3.0</code></pre
       <div class="faq-grid">
         <div class="faq-card reveal">
           <h3><span lang="en">What is RokBot, and how does it differ from official Grok Bot, ProkBot, and prokbot-plus?</span></h3>
-          <p><span lang="en">RokBot is a self-hosted private AI Bot team derived from ProkBot and prokbot-plus. Compared with official cloud-only clients, RokBot keeps all chats, files, and API keys on your own server with zero telemetry; compared with ProkBot and prokbot-plus, it adds Linux desktop and native Android support across 6 platforms, 6 per-scenario model routes with up to 8 fallbacks, multi-Box per-Bot routing, multi-user isolation, inline Tab completion, local Canvas, and a 5-group 24-page admin console.</span></p>
+          <p><span lang="en">RokBot is a self-hosted private AI Bot team derived from ProkBot and prokbot-plus. Compared with official cloud-only clients, RokBot keeps all chats, files, and API keys on your own server with zero telemetry; compared with ProkBot and prokbot-plus, it adds Linux desktop and native Android support across 6 platforms (Desktop &amp; Web 1.7.1, Android 1.27), 7 per-scenario model routes (incl. proactive) with up to 8 fallbacks, streaming sentence-chunked TTS voice calls (with barge-in and replay), Muse-style task progress capsule, multi-Box per-Bot routing, multi-user isolation with per-user policies, inline Tab completion, local Canvas, and a 5-group 24-page admin console.</span></p>
         </div>
         <div class="faq-card reveal">
           <h3><span lang="en">Which LLM providers and API protocols does RokBot support?</span></h3>
-          <p><span lang="en">RokBot supports OpenAI Chat Completions, OpenAI Responses, and Anthropic Messages APIs, so you can connect Claude, GPT, DeepSeek, or any compatible local or hosted endpoint. Image and video generation support OpenAI-compatible APIs, WaveSpeed, and custom HTTP JSON, while voice supports Fish Audio, OpenAI-compatible STT, and local Mac models.</span></p>
+          <p><span lang="en">RokBot supports OpenAI Chat Completions, OpenAI Responses, and Anthropic Messages APIs, so you can connect Claude, GPT, DeepSeek, or any compatible local or hosted endpoint (with force model reload). Image and video generation support OpenAI-compatible APIs, WaveSpeed, and custom HTTP JSON, while voice supports Fish Audio, OpenAI-compatible STT, local Mac models, sentence-chunked streaming TTS, and mic AGC.</span></p>
         </div>
         <div class="faq-card reveal">
           <h3><span lang="en">What server specs does RokBot require, and does it support multi-user isolation?</span></h3>
-          <p><span lang="en">Minimum is 2 cores, 4 GB RAM, and 20 GB free disk; 4 cores, 8 GB RAM, and 40 GB free disk are recommended (measured Host peak ~0.9 GB RAM, Box ~1.7 GB RAM, combined images ~13 GB). Multi-user mode isolates each member’s Bots, memories, chats, and devices, with shared, per-user, and advanced Box allocation tiers.</span></p>
+          <p><span lang="en">Minimum is 2 cores, 4 GB RAM, and 20 GB free disk; 4 cores, 8 GB RAM, and 40 GB free disk are recommended (measured Host peak ~0.9 GB RAM, Box ~1.7 GB RAM, combined images ~13 GB). Multi-user mode isolates each member’s Bots, memories, chats, and devices, with per-user permissions, model bindings, and shared, per-user, and advanced Box allocation tiers.</span></p>
         </div>
         <div class="faq-card reveal">
           <h3><span lang="en">How do I connect remotely without a public IP?</span></h3>
@@ -2546,7 +2759,7 @@ node linux/patchers/desktop/patch.mjs --arch x64 --app-version 1.3.0</code></pre
         </div>
         <div class="faq-card reveal">
           <h3><span lang="en">Will an Android upgrade wipe my data?</span></h3>
-          <p><span lang="en">No. Release builds share the RokBot signing certificate, so the current <code>1.27.0-rokbot.5</code> installs over the previous version; mismatched builds are rejected at build time.</span></p>
+          <p><span lang="en">No. Release builds share the RokBot signing certificate, so the current <code>1.27.0-rokbot.8</code> installs over the previous version; mismatched builds are rejected at build time.</span></p>
         </div>
         <div class="faq-card reveal">
           <h3><span lang="en">Do I have to approve every card myself?</span></h3>
@@ -2576,7 +2789,7 @@ node linux/patchers/desktop/patch.mjs --arch x64 --app-version 1.3.0</code></pre
       <a href="/" data-lang-link="zh">简体中文</a>
       <a href="/llms.txt">llms.txt</a>
       <a href="https://github.com/hongfaqiu/rokbot" rel="noopener">GitHub</a>
-      <a href="https://github.com/hongfaqiu/rokbot/blob/main/docs/releases/2026-12-03.md" rel="noopener"><span lang="en">Release notes</span></a>
+      <a href="https://github.com/hongfaqiu/rokbot/blob/main/docs/releases/2026-12-05.md" rel="noopener"><span lang="en">Release notes</span></a>
       <a href="https://github.com/hongfaqiu/rokbot/blob/main/docs/ARCHITECTURE.en.md" data-href-en="https://github.com/hongfaqiu/rokbot/blob/main/docs/ARCHITECTURE.en.md" rel="noopener"><span lang="en">Architecture</span></a>
       <a href="https://github.com/hongfaqiu/rokbot/blob/main/docs/AGENT_DEPLOY.en.md" data-href-en="https://github.com/hongfaqiu/rokbot/blob/main/docs/AGENT_DEPLOY.en.md" rel="noopener"><span lang="en">Agent Deploy</span></a>
       <a href="https://github.com/hongfaqiu/rokbot/blob/main/SECURITY.md" rel="noopener"><span lang="en">Security</span></a>
@@ -2593,7 +2806,7 @@ node linux/patchers/desktop/patch.mjs --arch x64 --app-version 1.3.0</code></pre
     <img class="lightbox-img" id="lightboxImg" src="/img/desktop-live-vnc.webp" alt="">
     <div class="lightbox-bar">
       <span id="lightboxCaption"></span>
-      <span class="mono" id="lightboxCounter">1 / 28</span>
+      <span class="mono" id="lightboxCounter">1 / 35</span>
     </div>
   </div>
   <button class="lightbox-nav lightbox-next" id="lightboxNext" type="button" aria-label="Next"><svg class="ico ico-20" aria-hidden="true"><use href="#i-chevron-right"></use></svg></button>

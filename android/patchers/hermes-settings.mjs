@@ -764,25 +764,15 @@ const MENU_PROLOGUE_END = 3722;
 const MENU_TAIL = 3778;
 const MENU_TAIL_END = 3788;
 export const MENU_LABELS = {
-  zh: { avatar: 'Bot 图标样式', models: '模型配置', suggestions: '输入建议', migrate: '数据迁移', update: '应用更新' },
-  en: { avatar: 'Bot Icon Style', models: 'Model Settings', suggestions: 'Input Suggestions', migrate: 'Data Migration', update: 'App Updates' },
+  zh: { avatar: 'Bot 图标样式', models: '模型配置', suggestions: '输入建议', migrate: '数据迁移', update: '应用更新', about: '关于' },
+  en: { avatar: 'Bot Icon Style', models: 'Model Settings', suggestions: 'Input Suggestions', migrate: 'Data Migration', update: 'App Updates', about: 'About' },
 };
-// English labels reuse strings of the bundle (cheaper than char codes); { m } is an official
-// i18n message id (en catalog: "Suggestions").
-// rokbot.8: { cap, w } is a capital letter string + word.slice(1) (r32 = String.prototype.slice once
-// the avatar label is built: 13 bytes instead of 16 per two letters of String.fromCharCode).
-const MENU_EN_PIECES = {
-  avatar: ['Bot', { s: ' ' }, { s: 'Icon' }, { s: ' ' }, { s: 'Style' }],
-  models: [{ cap: 'M', w: 'model' }, { s: ' ' }, { s: 'Settings' }],
-  suggestions: [{ cap: 'I', w: 'input' }, { s: ' ' }, { m: '8J32PY' }],
-  update: [{ s: 'App' }, { s: ' ' }, { cap: 'U', w: 'updates' }],
-};
+// English labels reuse strings of the bundle (cheaper than char codes).
 export const SUGGESTIONS_MESSAGE = { id: '8J32PY', literal: 382263 };
 // Official i18n message "Data" (zh 数据, zh-Hant 資料): the first word of the Data Migration row.
 export const DATA_MESSAGE = { id: 'HKH-W-', literal: 354894 };
 const MIGRATION_SOURCE = 'previousSessionMigration';
-export const MENU_ORDER = ['avatar', 'appearance', 'language', 'usage', 'models', 'suggestions', 'migrate', 'connection', 'update'];
-const NATIVE_ROWS = ['avatar', 'models', 'suggestions', 'update'];
+export const MENU_ORDER = ['avatar', 'appearance', 'language', 'usage', 'models', 'suggestions', 'migrate', 'connection', 'update', 'about'];
 // Memo cache slots of the official row elements (SettingsSheet stores them before +2993).
 const MEMO_SLOTS = { usage: 19, appearance: 60, language: 71 };
 export const SHEET_CHILD_INDEX = 3;
@@ -836,16 +826,6 @@ function emitLabel(emit, dst, pieces, call4 = 'none') {
     return 9;
   };
   for (const piece of pieces) {
-    if (typeof piece !== 'string' && piece.cap !== undefined) {
-      // dst += cap + word.slice(1); r32 = slice, r0 = 1 (set up by the caller).
-      const target = put();
-      emit(loadStr(target, piece.cap));
-      if (target !== dst) emit(ins(OPX.Add, dst, dst, 9));
-      emit(loadStr(9, piece.w));
-      emit(ins(OPX.Call2, 9, 32, 9, 0));
-      emit(ins(OPX.Add, dst, dst, 9));
-      continue;
-    }
     if (typeof piece !== 'string') {
       const target = put();
       if (piece.lit !== undefined) {
@@ -917,10 +897,8 @@ export function applySettingsMenu(hbcBuffer) {
   const S = rel => settings.offset + rel;
   const expectAt = (abs, bytes) => buf.subarray(abs, abs + bytes.length).equals(bytes);
 
-  const words = is127
-    ? ['Icon', 'Style', 'Settings', 'App', 'Grok Bot', 'viewModel', 'ZodInput', 'useUpdates', 'customData', MIGRATION_SOURCE, 'slice']
-    : ['Icon', 'Style', 'Settings', 'App', 'M', 'I', 'U', 'model', 'input', 'updates', MIGRATION_SOURCE, 'slice'];
-  const wanted = new Set([BRAND_NAME, 'jsxs', 'charCodeAt', 'String', 'fromCharCode', ' ', '&', 'Diagnostics', 'string', 'push',
+  const words = ['AboutBlock', 'Icon', 'Style', 'Settings', 'App', 'Grok Bot', 'viewModel', 'ZodInput', 'useUpdates', 'customData', MIGRATION_SOURCE, 'slice'];
+  const wanted = new Set([BRAND_NAME, 'jsxs', 'charCodeAt', 'String', 'fromCharCode', ' ', '&', 'Diagnostics', 'string',
     SUGGESTIONS_MESSAGE.id, 'exyUec', ...(is127 ? [] : [DATA_MESSAGE.id]), ...words]);
   const ids = findStringIds(buf, L, wanted);
   const sid = {};
@@ -928,7 +906,7 @@ export function applySettingsMenu(hbcBuffer) {
     if (ids.get(name).length !== 1) return skip(`string "${name}" not found exactly once`);
     sid[name] = ids.get(name)[0];
   }
-  if (sid.jsxs >= 256 || sid.charCodeAt >= 256 || sid.push >= 256 || sid.slice >= 256 || sid.String >= 65536 || sid.fromCharCode >= 65536) {
+  if (sid.jsxs >= 256 || sid.charCodeAt >= 256 || sid.slice >= 256 || sid.String >= 65536 || sid.fromCharCode >= 65536) {
     return skip('string ids out of range');
   }
   for (const name of [' ', '&', 'Diagnostics', 'string']) if (sid[name] >= 65536) return skip(`string "${name}" needs a long index`);
@@ -989,12 +967,6 @@ export function applySettingsMenu(hbcBuffer) {
     return skip('rokbot.3 label builder not found');
   }
 
-  const resolve = pieces => pieces.map(p => {
-    if (typeof p === 'string') return p;
-    if (p.m) return { lit: suggestionsLiteral };
-    if (p.cap) return { cap: sid[p.cap], w: sid[p.w] };
-    return { id: sid[p.s] };
-  });
   const POS = key => MENU_ORDER.indexOf(key);
   const shared = { back: P.fbBack, memo: P.memoStoreAt };
   const loadStr = (reg, id) => (id < 65536 ? ins(OPX.LoadConstString, reg, u16le(id)) : ins(OPX.LoadConstStringLongIndex, reg, u32le(id)));
@@ -1020,37 +992,72 @@ export function applySettingsMenu(hbcBuffer) {
   A.near(OP.JStrictEqual, 'zh', 0, 9);                           // r9 = 连 (Pr)
   A.emit(ins(OPX.LoadConstInt, 9, i32le(0x9023)));                // 連
   A.far(214 /* JStrictNotEqualLong */, 'en', 0, 9);
+  const emitSlice = (dst, strName, start) => {
+    A.emit(loadStr(dst, sid[strName]));
+    A.emit(ins(139, 0, start));
+    A.emit(ins(OPX.Call2, dst, 32, dst, 0));
+  };
   if (!is127) {
     A.here('zh');
-    for (const key of ['avatar', 'models', 'suggestions']) {        // r40 is free: 3-code chunks
+    for (const key of ['avatar', 'models']) {                      // r40 is free: 3-code chunks
       emitLabel(A.emit, 39, [MENU_LABELS.zh[key]], 'all');
       A.emit(ins(90, 34, 39, POS(key)));
     }
+    emitLabel(A.emit, 39, ['输入'], 'all');
+    A.emit(ins(OPX.NewObjectWithBufferLong, 9, u32le(idShape), u32le(suggestionsLiteral)));
+    A.emit(ins(OPX.Call2, 9, 31, 1, 9));
+    A.emit(ins(OPX.Add, 39, 39, 9));
+    A.emit(ins(90, 34, 39, POS('suggestions')));
+    emitLabel(A.emit, 39, [MENU_LABELS.zh.about], 'all');
+    A.emit(ins(90, 34, 39, POS('about')));
     emitLabel(A.emit, 39, ['连接与诊断'], 'all');
     emitLabel(A.emit, 40, [MENU_LABELS.zh.update], 'first');       // stored by T
     emitLabel(A.emit, 19, ['迁移'], 'none');                       // r19 = suffix of the migrate label (M)
     A.far(OPX.JmpLong, 'migrate');
     A.here('en');
-    A.emit(ins(OPX.LoadConstString, 9, u16le(sid[' '])));
-    A.emit(ins(OPX.Add, 39, 39, 9));
-    A.emit(ins(OPX.LoadConstString, 40, u16le(sid['&'])));
+    A.emit(loadStr(19, sid[' ']));                                 // r19 = ' ' until migrate
+    A.emit(ins(OPX.Add, 39, 39, 19));
+    A.emit(loadStr(40, sid['&']));
     A.emit(ins(OPX.Add, 39, 39, 40));
-    A.emit(ins(OPX.Add, 39, 39, 9));
-    A.emit(ins(OPX.LoadConstString, 40, u16le(sid.Diagnostics)));
+    A.emit(ins(OPX.Add, 39, 39, 19));
+    A.emit(loadStr(40, sid.Diagnostics));
     A.emit(ins(OPX.Add, 39, 39, 40));                             // "<Connection> & Diagnostics"
-    for (const key of NATIVE_ROWS) {
-      emitLabel(A.emit, 40, resolve(MENU_EN_PIECES[key]), 'first');
-      if (key !== 'update') A.emit(ins(90, 34, 40, POS(key)));
-      if (key === 'avatar') {                                     // the last String.fromCharCode call
-        A.emit(ins(OPX.GetByIdShort, 32, 9, P.rcSlice, sid.slice)); // r32 = String.prototype.slice
-        A.emit(ins(139, 0, 1));                                   // r0 = 1 (word.slice(1))
-      }
-    }
-    // r19 = " Migration": ' ' + 'previousSessionMigration'.slice(15) (no "Migration" string in the bundle).
-    A.emit(ins(OPX.LoadConstString, 19, u16le(sid[' '])));
-    A.emit(ins(OPX.LoadConstString, 9, u16le(sid[MIGRATION_SOURCE])));
-    A.emit(ins(139, 0, MIGRATION_SOURCE.indexOf('Migration')));
+    A.emit(ins(OPX.GetByIdShort, 32, 19, P.rcSlice, sid.slice));  // r32 = String.prototype.slice
+    // "Bot Icon Style" = 'Grok Bot'.slice(5) + ' ' + 'Icon' + ' ' + 'Style' (leaves r0 = 5)
+    emitSlice(40, 'Grok Bot', 5);
+    A.emit(ins(OPX.Add, 40, 40, 19));
+    A.emit(loadStr(9, sid.Icon));
+    A.emit(ins(OPX.Add, 40, 40, 9));
+    A.emit(ins(OPX.Add, 40, 40, 19));
+    A.emit(loadStr(9, sid.Style));
+    A.emit(ins(OPX.Add, 40, 40, 9));
+    A.emit(ins(90, 34, 40, POS('avatar')));
+    // "About" = 'AboutBlock'.slice(0, 5) (reuses r0 = 5)
+    A.emit(loadStr(40, sid.AboutBlock));
+    A.emit(ins(OPX.LoadConstZero, 9));
+    A.emit(ins(OPX.Call3, 40, 32, 40, 9, 0));
+    A.emit(ins(90, 34, 40, POS('about')));
+    // "Model Settings" = 'viewModel'.slice(4) + ' ' + 'Settings'
+    emitSlice(40, 'viewModel', 4);
+    A.emit(ins(OPX.Add, 40, 40, 19));
+    A.emit(loadStr(9, sid.Settings));
+    A.emit(ins(OPX.Add, 40, 40, 9));
+    A.emit(ins(90, 34, 40, POS('models')));
+    // "Input Suggestions" = 'ZodInput'.slice(3) + ' ' + i18n._({id:'8J32PY'}) (leaves r0 = 3)
+    emitSlice(40, 'ZodInput', 3);
+    A.emit(ins(OPX.Add, 40, 40, 19));
+    A.emit(ins(OPX.NewObjectWithBufferLong, 9, u32le(idShape), u32le(suggestionsLiteral)));
+    A.emit(ins(OPX.Call2, 9, 31, 1, 9));
+    A.emit(ins(OPX.Add, 40, 40, 9));
+    A.emit(ins(90, 34, 40, POS('suggestions')));
+    // "App Updates" = 'App' + ' ' + 'useUpdates'.slice(3) -> r40 (reuses r0 = 3, stored by T)
+    A.emit(loadStr(40, sid.App));
+    A.emit(ins(OPX.Add, 40, 40, 19));
+    A.emit(loadStr(9, sid.useUpdates));
     A.emit(ins(OPX.Call2, 9, 32, 9, 0));
+    A.emit(ins(OPX.Add, 40, 40, 9));
+    // r19 = " Migration": ' ' + 'previousSessionMigration'.slice(15)
+    emitSlice(9, MIGRATION_SOURCE, MIGRATION_SOURCE.indexOf('Migration'));
     A.emit(ins(OPX.Add, 19, 19, 9));
     // M (both branches): r9 = i18n._({id:'HKH-W-'}) + r19 ("数据迁移" / "資料迁移" / "Data Migration"),
     // stored into the spec by T.
@@ -1060,14 +1067,20 @@ export function applySettingsMenu(hbcBuffer) {
     A.emit(ins(OPX.Add, 9, 9, 19));
     A.far(OPX.JmpLong, 'tail');
   } else {
-    // 1.27.0: HKH-W- is absent; build Chinese labels via fromCharCode and English labels via bundle slice().
+    // 1.27.0: HKH-W- is absent; build Chinese labels via fromCharCode + i18n and English labels via bundle slice().
     A.here('zh');
-    for (const key of ['avatar', 'models', 'suggestions', 'update']) {
+    for (const key of ['avatar', 'models', 'update']) {
       emitLabel(A.emit, 39, [MENU_LABELS.zh[key]], 'all');
       A.emit(ins(90, 34, 39, POS(key)));
     }
+    emitLabel(A.emit, 39, ['输入'], 'all');
+    A.emit(ins(OPX.NewObjectWithBufferLong, 9, u32le(idShape), u32le(suggestionsLiteral)));
+    A.emit(ins(OPX.Call2, 9, 31, 1, 9));
+    A.emit(ins(OPX.Add, 39, 39, 9));
+    A.emit(ins(90, 34, 39, POS('suggestions')));
     emitLabel(A.emit, 39, ['连接与诊断'], 'all');
     emitLabel(A.emit, 40, [MENU_LABELS.zh.migrate], 'first');      // stored into r34[POS('migrate')] by T
+    emitLabel(A.emit, 9, [MENU_LABELS.zh.about], 'none');          // stored into r34[POS('about')] by T
     A.far(OPX.JmpLong, 'tail');
     A.here('en');
     A.emit(loadStr(19, sid[' ']));                                 // r19 = ' '
@@ -1078,28 +1091,14 @@ export function applySettingsMenu(hbcBuffer) {
     A.emit(loadStr(40, sid.Diagnostics));
     A.emit(ins(OPX.Add, 39, 39, 40));                             // "<Connection> & Diagnostics"
     A.emit(ins(OPX.GetByIdShort, 32, 19, P.rcSlice, sid.slice));  // r32 = String.prototype.slice
-    const emitSlice = (dst, strName, start) => {
-      A.emit(loadStr(dst, sid[strName]));
-      A.emit(ins(139, 0, start));
-      A.emit(ins(OPX.Call2, dst, 32, dst, 0));
-    };
-    // "Bot Icon Style" = 'Grok Bot'.slice(5) + ' ' + 'Icon' + ' ' + 'Style'
-    emitSlice(40, 'Grok Bot', 5);
-    A.emit(ins(OPX.Add, 40, 40, 19));
-    A.emit(loadStr(9, sid.Icon));
-    A.emit(ins(OPX.Add, 40, 40, 9));
-    A.emit(ins(OPX.Add, 40, 40, 19));
-    A.emit(loadStr(9, sid.Style));
-    A.emit(ins(OPX.Add, 40, 40, 9));
-    A.emit(ins(90, 34, 40, POS('avatar')));
     // "Model Settings" = 'viewModel'.slice(4) + ' ' + 'Settings'
     emitSlice(40, 'viewModel', 4);
     A.emit(ins(OPX.Add, 40, 40, 19));
     A.emit(loadStr(9, sid.Settings));
     A.emit(ins(OPX.Add, 40, 40, 9));
     A.emit(ins(90, 34, 40, POS('models')));
-    // "Input Suggestions" = 'ZodInput'.slice(3) + ' ' + i18n._({id:'8J32PY'})
-    emitSlice(40, 'ZodInput', 3);                                 // leaves r0 = 3
+    // "Input Suggestions" = 'ZodInput'.slice(3) + ' ' + i18n._({id:'8J32PY'}) (leaves r0 = 3)
+    emitSlice(40, 'ZodInput', 3);
     A.emit(ins(OPX.Add, 40, 40, 19));
     A.emit(ins(OPX.NewObjectWithBufferLong, 9, u32le(idShape), u32le(suggestionsLiteral)));
     A.emit(ins(OPX.Call2, 9, 31, 1, 9));
@@ -1112,11 +1111,24 @@ export function applySettingsMenu(hbcBuffer) {
     A.emit(ins(OPX.Call2, 9, 32, 9, 0));
     A.emit(ins(OPX.Add, 40, 40, 9));
     A.emit(ins(90, 34, 40, POS('update')));
+    // "Bot Icon Style" = 'Grok Bot'.slice(5) + ' ' + 'Icon' + ' ' + 'Style' (leaves r0 = 5)
+    emitSlice(40, 'Grok Bot', 5);
+    A.emit(ins(OPX.Add, 40, 40, 19));
+    A.emit(loadStr(9, sid.Icon));
+    A.emit(ins(OPX.Add, 40, 40, 9));
+    A.emit(ins(OPX.Add, 40, 40, 19));
+    A.emit(loadStr(9, sid.Style));
+    A.emit(ins(OPX.Add, 40, 40, 9));
+    A.emit(ins(90, 34, 40, POS('avatar')));
+    // "About" = 'AboutBlock'.slice(0, 5) -> r9 (reuses r0 = 5, stored by T)
+    A.emit(loadStr(9, sid.AboutBlock));
+    A.emit(ins(OPX.LoadConstZero, 40));
+    A.emit(ins(OPX.Call3, 9, 32, 9, 40, 0));
     // "Data Migration" = 'customData'.slice(6) + ' ' + 'previousSessionMigration'.slice(15) -> r40 (stored by T)
     emitSlice(40, 'customData', 6);
     A.emit(ins(OPX.Add, 40, 40, 19));
-    emitSlice(9, MIGRATION_SOURCE, MIGRATION_SOURCE.indexOf('Migration'));
-    A.emit(ins(OPX.Add, 40, 40, 9));
+    emitSlice(19, MIGRATION_SOURCE, MIGRATION_SOURCE.indexOf('Migration'));
+    A.emit(ins(OPX.Add, 40, 40, 19));
     A.far(OPX.JmpLong, 'tail');
   }
 
@@ -1142,8 +1154,7 @@ export function applySettingsMenu(hbcBuffer) {
   A.emit(ins(82, 35, 38, 1));                                     // onPress: rokbot.3 no-op
   A.emit(ins(OPX.Call3, 39, 37, 1, 36, 35));                      // jsx(InsetGroupNavRow, props)
   A.here('push');
-  A.emit(ins(OPX.GetByIdShort, 9, 40, P.rcPush, sid.push));
-  A.emit(ins(OPX.Call2, 9, 9, 40, 39));                           // r40.push(r39)
+  A.emit(ins(97 /* PutByValStrict */, 40, 0, 39));                // r40[r0] = r39
   A.emit(ins(OPX.Add, 0, 0, 19));
   A.near(174 /* Jmp */, 'loop');
   A.here('done');
@@ -1163,6 +1174,7 @@ export function applySettingsMenu(hbcBuffer) {
     T.emit(ins(90, 34, 9, POS('migrate')));
   } else {
     T.emit(ins(90, 34, 40, POS('migrate')));
+    T.emit(ins(90, 34, 9, POS('about')));
   }
   const tail = T.build({});
   // menuToRows: the connection row into the spec, then B.
