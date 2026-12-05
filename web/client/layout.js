@@ -1793,10 +1793,11 @@ function scrollSettingsAnchorIntoView(layout, anchor) {
   const panel = layout.querySelector('.sand-settings-panel');
   if (!panel) return;
   const findTarget = () => {
-    if (anchor === 'avatar-style') return panel.querySelector('.rok-avatar-settings, [data-rokbot-section="avatar"]');
+    if (anchor === 'avatar-style') return panel.querySelector('.rok-avatar-settings, [data-rokbot-section="avatar"], #sand-setting-avatar-style');
     if (anchor === 'connection') return panel.querySelector('.rok-conn-card, [data-rokbot-connection]');
     if (anchor === 'rokbot-about') return panel.querySelector('[data-rokbot-about-settings="1"]');
-    return panel.querySelector(`[data-setting-anchor="${anchor}"], #sand-setting-${anchor}, section:has(#sand-setting-${anchor})`);
+    if (anchor === 'migrate') return panel.querySelector('#sand-setting-migrate, [data-setting-anchor="migrate"], [data-rokbot-migrate-settings="1"]');
+    return panel.querySelector(`[data-setting-anchor="${anchor}"], #sand-setting-${anchor}, [data-rokbot-section="${anchor}"], section:has(#sand-setting-${anchor})`);
   };
   waitForElement(findTarget, target => {
     target.scrollIntoView?.({ block: 'start', behavior: 'smooth' });
@@ -1873,16 +1874,18 @@ function syncSettingsHub() {
     phone.settingsSectionTitle = '';
   }
 
+  if (!phone.pendingSettingsTarget && globalThis.__rokbotPendingSettingsTarget) {
+    phone.pendingSettingsTarget = { ...globalThis.__rokbotPendingSettingsTarget };
+  }
   if (phone.pendingSettingsTarget) {
     const pending = phone.pendingSettingsTarget;
     if (Date.now() - (pending.at || 0) > 2500) {
       phone.pendingSettingsTarget = null;
     } else {
-      const targetKey = pending.section === 'model'
-        ? 'virtual:model'
-        : pending.section === 'usage'
-          ? 'virtual:usage'
-          : pending.section;
+      const VIRTUAL_HUB_SECTIONS = new Set(['model', 'usage', 'notifications', 'data']);
+      const targetKey = VIRTUAL_HUB_SECTIONS.has(pending.section)
+        ? `virtual:${pending.section}`
+        : pending.section;
       const tab = (targetKey ? findOfficialSettingsTab(layout, targetKey) : null)
         || (pending.section ? findOfficialSettingsTab(layout, pending.section) : null);
       if (tab) {
@@ -1890,6 +1893,14 @@ function syncSettingsHub() {
         phone.settingsView = 'subpage';
         phone.settingsSectionTitle = pending.title || '';
         tab.click();
+        if (pending.action === 'connection') {
+          requestAnimationFrame(() => {
+            try { window.dispatchEvent(new Event('rokbot-local:connect-request')); } catch {}
+          });
+        }
+        if (pending.anchor) {
+          requestAnimationFrame(() => scrollSettingsAnchorIntoView(layout, pending.anchor));
+        }
       } else if (!pending.waiting) {
         pending.waiting = true;
         requestAnimationFrame(() => syncSettingsHub());
@@ -3034,6 +3045,15 @@ export function installLayoutFixes() {
     schedule();
   }).observe(document.documentElement,
     { childList: true, subtree: true, attributes: true, attributeFilter: ['style', 'class', 'aria-current', 'data-open', 'title'] });
+  addEventListener('rokbot-local:open-settings-target', event => {
+    if (!isPhone()) return;
+    const detail = event?.detail;
+    if (!detail || typeof detail !== 'object') return;
+    phone.pendingSettingsTarget = { ...detail, at: Date.now() };
+    if (document.querySelector('.sand-settings-layout')) {
+      syncSettingsHub();
+    }
+  });
   addEventListener('resize', schedule);
   addEventListener('focusin', schedule, true);
   schedule();

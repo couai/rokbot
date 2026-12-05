@@ -296,6 +296,7 @@ rokbot --version
 - **回退缓存与音质平滑**：`VoiceSynthesis` 按服务与模型记住 WAV→PCM 回退结果，流式合并零散音频分片并做 `240 ms` 首包抖动缓冲；音色试听保留原生 WAV 采样率并支持逐条试听。
 - **VAD 滞回与麦克风 AGC**：`VoiceActivity` 采用起音/维持双阈值滞回防止句中截断，ASR 前对轻声非 AGC 录音做保守峰值限幅归一化；Desktop 与 Web 端默认开启浏览器原生 `autoGainControl: true`。
 - **通话栏实时调节与安卓入口**：通话栏齿轮可直接打开语音设置并按 Bot 实时切换音色和语速；安卓 1.27 默认开启语音通话入口。
+- **配置教程**：推荐使用 OpenRouter 接入 Fish Audio 免费语音模型，详细步骤见 [语音通话配置教程（OpenRouter Fish Audio）](docs/voice-call-setup.md)。
 
 <table>
   <tr>
@@ -450,7 +451,7 @@ rokbot --version
 
 </details>
 
-完整功能说明见 [docs/features.md](docs/features.md)，更多截图见 [界面截图](docs/screenshots.md)，最近的更新见 [2026-12-05 更新说明](docs/releases/2026-12-05.md)。
+完整功能说明见 [docs/features.md](docs/features.md)，语音通话配置见 [语音通话配置教程](docs/voice-call-setup.md)，更多截图见 [界面截图](docs/screenshots.md)，最近的更新见 [2026-12-06 更新说明](docs/releases/2026-12-06.md)。
 
 ## 新方向与路线图
 
@@ -492,6 +493,8 @@ rokbot --version
 | [docs/clients.md](docs/clients.md) | 支持版本、各端构建命令与 Host 分发 |
 | [docs/architecture-overview.md](docs/architecture-overview.md) | 架构概览 |
 | [docs/faq.md](docs/faq.md) | 常见问题与分发合规说明 |
+| [docs/voice-call-setup.md](docs/voice-call-setup.md) | 语音通话配置教程（推荐 OpenRouter Fish Audio） |
+| [docs/releases/2026-12-06.md](docs/releases/2026-12-06.md) | 2026-12-06 更新说明（桌面与网页 1.7.4、安卓 `1.27.0-rokbot.11`、iOS 重打、低延迟流式语音与多账号切换） |
 | [docs/releases/2026-12-05.md](docs/releases/2026-12-05.md) | 2026-12-05 更新说明（桌面与网页 1.7.0、流式语音通话与 AGC、任务进度胶囊与主动互动、多租户细粒度权限、Web 移动端对齐） |
 | [docs/releases/2026-12-03.md](docs/releases/2026-12-03.md) | 2026-12-03 更新说明（后台 5 组 24 页导航与视觉升级、多 Box 按 Bot 路由/No-Box、图片与上下文提速、客户端修复） |
 | [docs/releases/2026-12-02.md](docs/releases/2026-12-02.md) | 2026-12-02 更新说明（多租户、Box 三档、Instabox、外部 Tailcat 与客户端修复） |

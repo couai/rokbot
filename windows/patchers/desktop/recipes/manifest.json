@@ -51,9 +51,9 @@
       "source": "dist/renderer/assets/chunk-general-pane-WEnSpiwZ.js",
       "newFile": false,
       "recipe": "005.gbp.gz",
-      "sha256": "884beee650ba8bce4cdb160cb74ce817ae6d7b5ee700dd4d5cedfbd8d2e97960",
-      "targetBytes": 284409,
-      "addedBytes": 146768
+      "sha256": "9c00a01cd3811c1ca94aa5e356ae54b4763ec12480a3b083786521e843fac048",
+      "targetBytes": 284383,
+      "addedBytes": 146742
     },
     {
       "path": "dist/renderer/assets/chunk-marketplace-browse-model-CDmOB2L5.js",
@@ -87,9 +87,9 @@
       "source": "dist/renderer/assets/chunk-view-BK1Iwxgj.js",
       "newFile": false,
       "recipe": "009.gbp.gz",
-      "sha256": "2fd545492c3045528ac2444fb8d8aa4bd7505d13c7f566f24a79c1aec39e7f79",
-      "targetBytes": 70903,
-      "addedBytes": 729
+      "sha256": "0aca4e5178d2b6a559a84b9c7cf64491329d9208daafc46e353ead90c7c74dd5",
+      "targetBytes": 70901,
+      "addedBytes": 727
     },
     {
       "path": "dist/renderer/assets/chunk-view-CA585xtH.js",
@@ -132,9 +132,9 @@
       "source": "dist/renderer/assets/index.eager-app-BDcuaw5P.js",
       "newFile": false,
       "recipe": "014.gbp.gz",
-      "sha256": "04519678b585e947c0f2889a028215a5ad80b0269fbcf044ca3a4b68d185b8c0",
-      "targetBytes": 3726639,
-      "addedBytes": 113862
+      "sha256": "39dfa692a3e27709c5e94a02c8b79d9a774f7cc4a7a9b9c21704abe90d1f3728",
+      "targetBytes": 3738272,
+      "addedBytes": 125523
     },
     {
       "path": "dist/renderer/assets/index.eager-common-Cl8fOArH.js",
@@ -150,9 +150,9 @@
       "source": "dist/renderer/assets/index.eager-platform-DsZQjJbR.js",
       "newFile": false,
       "recipe": "016.gbp.gz",
-      "sha256": "bca0496b8fc1b1376dc8c88acbcf198107f3acccb3db054987256e4d8b18e6ea",
-      "targetBytes": 3234752,
-      "addedBytes": 59638
+      "sha256": "1c655d5fcaeff70d427cd01d7c075e7516598a4f2dd0ce9ceb8e6d0069458150",
+      "targetBytes": 3235061,
+      "addedBytes": 60042
     },
     {
       "path": "dist/renderer/assets/rok-usage-charts.js",

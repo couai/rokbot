@@ -526,6 +526,22 @@ public final class GatewayEndpointRouter {
                 || "/aiserver.v1.BackgroundComposerService/GetBackgroundComposerUserSettings".equals(path);
     }
 
+    public static final String GET_USER_RUNTIME_SETTINGS_RPC = "/aiserver.v1.GrokBotService/GetGrokBotUserRuntimeSettings";
+    public static final String UPDATE_USER_RUNTIME_SETTINGS_RPC = "/aiserver.v1.GrokBotService/UpdateGrokBotUserRuntimeSettings";
+    private static final String USER_RUNTIME_SETTINGS_JSON = "{\"settings\":{\"hasSeenOnboarding\":true}}";
+
+    /**
+     * Local response for user runtime settings RPCs once paired. Reporting hasSeenOnboarding=true
+     * matches Desktop and Web, preventing 1.27.0 FirstRunFlow from trapping 0-bot paired Hosts on
+     * onboarding where createAgentFromTemplate is unsupported.
+     */
+    public static String localUserRuntimeSettingsResponse(String path) {
+        if (GET_USER_RUNTIME_SETTINGS_RPC.equals(path) || UPDATE_USER_RUNTIME_SETTINGS_RPC.equals(path)) {
+            return USER_RUNTIME_SETTINGS_JSON;
+        }
+        return null;
+    }
+
     /** Optional voice helper RPCs that only need a local stub response when paired to a Host. */
     public static String localVoiceStubResponse(String path) {
         if ("/aiserver.v1.GrokBotService/ReportGrokBotClientPresence".equals(path)

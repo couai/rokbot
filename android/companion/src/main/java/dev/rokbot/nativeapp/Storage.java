@@ -220,6 +220,11 @@ public class Storage {
         ed.remove("notificationCursor");
         ed.remove("seenNotificationIds");
         ed.remove("profileCache");
+        ed.remove("accountUserId");
+        ed.remove("accountUsername");
+        ed.remove("accountDisplayName");
+        ed.remove("accountRole");
+        ed.remove("activeClientDeviceId");
         ed.commit();
         sLastError = null;
     }
@@ -248,6 +253,11 @@ public class Storage {
         ed.remove("notificationCursor");
         ed.remove("seenNotificationIds");
         ed.remove("profileCache");
+        ed.remove("accountUserId");
+        ed.remove("accountUsername");
+        ed.remove("accountDisplayName");
+        ed.remove("accountRole");
+        ed.remove("activeClientDeviceId");
         ed.commit();
         sLastError = null;
     }
@@ -361,10 +371,58 @@ public class Storage {
             .remove("webhookSecret")
             .remove("fcmToken")
             .remove("registrationError")
+            .remove("accountUserId")
+            .remove("accountUsername")
+            .remove("accountDisplayName")
+            .remove("accountRole")
+            .remove("activeClientDeviceId")
             .commit();
         sCachedTokenCiphertext = null;
         sCachedTokenPlaintext = null;
         sLastError = null;
+    }
+
+    public static synchronized void setAccountMeta(
+            Context context, String userId, String username, String displayName, String role, String clientDeviceId) {
+        SharedPreferences.Editor ed = prefs(context).edit();
+        putOrRemoveTrimmed(ed, "accountUserId", userId);
+        putOrRemoveTrimmed(ed, "accountUsername", username);
+        putOrRemoveTrimmed(ed, "accountDisplayName", displayName);
+        putOrRemoveTrimmed(ed, "accountRole", role);
+        putOrRemoveTrimmed(ed, "activeClientDeviceId", clientDeviceId);
+        ed.commit();
+    }
+
+    private static void putOrRemoveTrimmed(SharedPreferences.Editor ed, String key, String value) {
+        String trimmed = value != null ? value.trim() : "";
+        if (trimmed.isEmpty()) ed.remove(key);
+        else ed.putString(key, trimmed);
+    }
+
+    public static String getAccountUserId(Context context) {
+        String v = prefs(context).getString("accountUserId", "");
+        return v != null ? v.trim() : "";
+    }
+
+    public static String getAccountUsername(Context context) {
+        String v = prefs(context).getString("accountUsername", "");
+        return v != null ? v.trim() : "";
+    }
+
+    public static String getAccountDisplayName(Context context) {
+        String v = prefs(context).getString("accountDisplayName", "");
+        return v != null ? v.trim() : "";
+    }
+
+    public static String getAccountRole(Context context) {
+        String v = prefs(context).getString("accountRole", "");
+        return v != null ? v.trim() : "";
+    }
+
+    public static String getActiveClientDeviceId(Context context) {
+        String active = prefs(context).getString("activeClientDeviceId", "");
+        if (active != null && !active.trim().isEmpty()) return active.trim();
+        return HostApiClient.clientDeviceId(context);
     }
 
     // ---- Notification cursor & 256-entry deduplication ring ----

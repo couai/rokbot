@@ -103,9 +103,19 @@ export function createPostingOrder() {
   };
 }
 
-/** The attachments the room message carried, handed to every member turn unchanged. */
+/**
+ * The attachments the room message carried, as this member's own copy: members run in parallel on one
+ * room message, so none of them may edit the lists another member reads (#81).
+ */
 function memberAttachments(request) {
-  const attachments = request?.attachments;
+  const picked = pickAttachments(request?.attachments);
+  if (picked.selectedImages) picked.selectedImages = [...picked.selectedImages];
+  if (picked.attachedFilePaths) picked.attachedFilePaths = [...picked.attachedFilePaths];
+  if (picked.attachedFileSizes) picked.attachedFileSizes = new Map(picked.attachedFileSizes);
+  return picked;
+}
+
+function pickAttachments(attachments) {
   if (!attachments || typeof attachments !== 'object') return {};
   const picked = {};
   if (Array.isArray(attachments.selectedImages)) picked.selectedImages = attachments.selectedImages;
@@ -113,6 +123,43 @@ function memberAttachments(request) {
   if (attachments.attachedFileSizes instanceof Map) picked.attachedFileSizes = attachments.attachedFileSizes;
   if (attachments.attachedFilesOnBox !== undefined) picked.attachedFilesOnBox = attachments.attachedFilesOnBox;
   return picked;
+}
+
+const hasAttachments = (picked) => (picked.selectedImages?.length ?? 0) + (picked.attachedFilePaths?.length ?? 0) > 0;
+
+/**
+ * The attachments of a room's latest user message, for the member turns that answer it (#81).
+ *
+ * The bridge hands them to GroupChatGlue#runGroupTurn as `options.attachments`, but the kernel's
+ * runGroupTurn reads only `isAttachmentOnlyTurn` and `addressed` from its options and builds every
+ * member request itself, so they never reached a member: members saw "the user shared attachments"
+ * and could not open them. They are kept here per room instead and given to each member's first turn
+ * after that message, in whichever run it comes (a member @mentioned later in a relay too), once per
+ * member. The next user message replaces them; a user message without attachments clears them.
+ */
+export function createRoomAttachments() {
+  const rooms = new Map();
+  return {
+    /** Note a room run: a user message sets (or clears) the room's attachments; other runs keep them. */
+    noteRun(roomId, options) {
+      if (options?.lane !== 'user') return;
+      const picked = pickAttachments(options?.attachments);
+      if (hasAttachments(picked)) rooms.set(roomId, { attachments: picked, delivered: new Set() });
+      else rooms.delete(roomId);
+    },
+    /** The request a member turn should run with: the room's attachments when this member has not had them. */
+    forMember(roomId, request) {
+      if (hasAttachments(pickAttachments(request?.attachments))) return request;
+      const room = rooms.get(roomId);
+      const memberId = request?.member?.id;
+      if (!room || !memberId || room.delivered.has(memberId)) return request;
+      return { ...request, attachments: room.attachments };
+    },
+    /** A member turn that was shown has seen them; a turn that failed gets them again on its retry. */
+    noteShown(roomId, memberId) {
+      rooms.get(roomId)?.delivered.add(memberId);
+    },
+  };
 }
 
 function memberPrompt(request) {
@@ -340,6 +387,7 @@ export function installLocalGroupTurns(GroupChatGlue, { runMember }) {
   if (!proto || typeof proto.runGroupMemberTurn !== 'function' || proto[PATCHED]) return false;
   const original = proto.runGroupMemberTurn;
   const order = createPostingOrder();
+  const attachments = createRoomAttachments();
   proto.runGroupMemberTurn = async function runGroupMemberTurn(roomSession, request, isRoomTurnCurrent) {
     let kind;
     try {
@@ -348,15 +396,19 @@ export function installLocalGroupTurns(GroupChatGlue, { runMember }) {
       return original.call(this, roomSession, request, isRoomTurnCurrent);
     }
     if (kind !== 'local') return original.call(this, roomSession, request, isRoomTurnCurrent);
-    return runLocalGroupMemberTurn(this, roomSession, request, isRoomTurnCurrent, {
-      order,
-      runMember: (memberId, prompt, capture, attachments) => runMember(this.tm, memberId, prompt, capture, attachments),
-    });
+    const outcome = await runLocalGroupMemberTurn(this, roomSession, attachments.forMember(roomSession?.id, request),
+      isRoomTurnCurrent, {
+        order,
+        runMember: (memberId, prompt, capture, files) => runMember(this.tm, memberId, prompt, capture, files),
+      });
+    if (outcome?.kind === 'shown') attachments.noteShown(roomSession?.id, request?.member?.id);
+    return outcome;
   };
   if (typeof proto.runGroupTurn === 'function') {
     const originalRun = proto.runGroupTurn;
     const relays = new Map();
     proto.runGroupTurn = async function runGroupTurn(session, epoch, options) {
+      attachments.noteRun(session?.id, options);
       const result = await originalRun.call(this, session, epoch, options);
       try {
         continueRoomRelay(this, session, epoch, relays, { log: (line) => this.tm?.hostLog?.(line, 'warn') });
