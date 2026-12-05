@@ -536,10 +536,11 @@ public final class GatewayEndpointRouter {
         return null;
     }
 
-    /** Attaches the saved per-call voice/speed preference to a /local/voice/session request body. */
+    /** Attaches the saved per-Bot voice/speed preference to a /local/voice/session request body. */
     public static void attachVoicePreference(Context context, JSONObject payload) {
         if (context == null || payload == null) return;
-        JSONObject pref = Storage.getVoicePreferenceObject(context);
+        String agentId = payload.optString("agentId", "").trim();
+        JSONObject pref = Storage.getVoicePreferenceObject(context, agentId);
         if (pref != null) {
             try {
                 payload.put("voice", pref);

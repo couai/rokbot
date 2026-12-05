@@ -146,7 +146,7 @@ async function withLease(sessions, agentId, fn) {
  * (pinned for the whole call), the value is routed with that Bot's card target, and a card that is
  * not in that Bot is refused with an error the client shows.
  */
-function agentBoundSubmitSecret(tm, responses, library, log) {
+function agentBoundSubmitSecret(tm, responses, library, log, { onSecretSubmitted } = {}) {
   return async function submitSecret(entryId, value, agentId) {
     const trimmed = String(value ?? '').trim();
     if (trimmed.length === 0) {
@@ -167,6 +167,7 @@ function agentBoundSubmitSecret(tm, responses, library, log) {
         log(`submitSecret ${entryId}: ${error.message}; saving from the Bot's own session`);
       }
     }
+    let savedSecret = null;
     await withLease(sessions, targetId, async (session) => {
       if (session == null || session.id !== targetId) {
         throw secretRefusal(library, 'This Bot is not available; the secret was not saved.');
@@ -200,7 +201,20 @@ function agentBoundSubmitSecret(tm, responses, library, log) {
       } else if (persisted != null) {
         tm.roster?.emit?.({ type: 'updated', entry: persisted }, session.id);
       }
+      savedSecret = {
+        agentId: session.id,
+        entryId,
+        secretRequest: entry.message.secretRequest,
+        target,
+      };
     });
+    if (savedSecret && typeof onSecretSubmitted === 'function') {
+      try {
+        onSecretSubmitted(savedSecret);
+      } catch (error) {
+        log(`submitSecret onSecretSubmitted callback failed: ${error?.message ?? error}`, 'error');
+      }
+    }
   };
 }
 
@@ -298,7 +312,7 @@ function bindUserForms(tm, library, log) {
 }
 
 /** Install on a transcript manager (the transcript extension's api). Idempotent. */
-export function installAgentBoundCards(tm, { library } = {}) {
+export function installAgentBoundCards(tm, { library, onSecretSubmitted } = {}) {
   const sessions = tm?.sessions;
   const responses = tm?.widgetResponses;
   if (!sessions || typeof sessions.ensureActionTarget !== 'function' || !responses) return false;
@@ -329,7 +343,7 @@ export function installAgentBoundCards(tm, { library } = {}) {
   }
 
   if (typeof responses.submitSecret === 'function' && typeof responses.routeSecret === 'function') {
-    responses.submitSecret = agentBoundSubmitSecret(tm, responses, library, log);
+    responses.submitSecret = agentBoundSubmitSecret(tm, responses, library, log, { onSecretSubmitted });
   }
   guardCardHandler(tm, responses, 'respondToWidget', {
     agentIdOf: (args) => args[2], entryIdOf: (args) => args[0] ?? null, rejected: { accepted: false }, log,

@@ -172,6 +172,7 @@ test('Android companion DEX and manifest register TaskProgressActivity and Proac
   assert.ok(overlayJava.includes('Storage.isTaskCapsuleEnabled'));
   assert.ok(!overlayJava.includes('renderProfilePill'), 'TaskProgressOverlay must not render bottom capsule pill on Bot profile');
   assert.match(overlayJava, /if\s*\(screen\.isBotProfile\)\s*\{\s*hideOverlay\(decor\);\s*removePopoverImmediate\(decor\);\s*return;\s*\}/);
+  assert.ok(overlayJava.includes('fitsInline') && overlayJava.includes('rightControlBottom'), 'TaskProgressOverlay must drop below header controls when inline space is narrow');
   const bridgeJava = fs.readFileSync(path.join(SRC, 'BotProfileCardBridge.java'), 'utf8');
   assert.ok(bridgeJava.includes('TaskProgressActivity.class') && bridgeJava.includes('ProactiveSettingsActivity.class'));
   const proactiveJava = fs.readFileSync(path.join(SRC, 'ProactiveSettingsActivity.java'), 'utf8');

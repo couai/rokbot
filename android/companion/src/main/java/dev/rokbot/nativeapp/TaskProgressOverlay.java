@@ -84,6 +84,8 @@ final class TaskProgressOverlay {
     private static final ConcurrentHashMap<String, Long> LAST_FETCH = new ConcurrentHashMap<>();
 
     private static WeakReference<Activity> sActivity = new WeakReference<>(null);
+    private static int sReactTestIdRes = -1;
+    private static boolean sReactTestIdResolved = false;
     private static volatile String sCurrentAgentId = "";
     private static volatile boolean sResumed = false;
     private static volatile boolean sPopoverOpen = false;
@@ -310,6 +312,24 @@ final class TaskProgressOverlay {
         int pillRight = 0;
         int pillBottom = 0;
         int rightControlLeft = Integer.MAX_VALUE;
+        int rightControlBottom = 0;
+        int callIslandBottom = 0;
+    }
+
+    private static String testIdOf(Context ctx, View v) {
+        if (ctx == null || v == null) return "";
+        if (!sReactTestIdResolved) {
+            sReactTestIdResolved = true;
+            try {
+                sReactTestIdRes = ctx.getResources().getIdentifier("react_test_id", "id", ctx.getPackageName());
+            } catch (Throwable ignored) {}
+        }
+        if (sReactTestIdRes > 0) {
+            Object tag = v.getTag(sReactTestIdRes);
+            if (tag instanceof String) return (String) tag;
+        }
+        Object viewTag = v.getTag();
+        return viewTag instanceof String ? (String) viewTag : "";
     }
 
     private static ScreenState inspectScreen(Activity act, View root, int topInset) {
@@ -342,6 +362,11 @@ final class TaskProgressOverlay {
         int[] vLoc = new int[2];
         v.getLocationOnScreen(vLoc);
         if (vLoc[0] + w <= 0 || vLoc[0] >= screenW || vLoc[1] + h <= 0) return;
+
+        if ("voice-call-island".equals(testIdOf(act, v))) {
+            st.callIslandBottom = Math.max(st.callIslandBottom, vLoc[1] + h);
+            return;
+        }
 
         if (v instanceof EditText) {
             if (v.getHeight() > 0 && v.getWidth() > 0) st.hasComposer = true;
@@ -400,8 +425,9 @@ final class TaskProgressOverlay {
                     st.pillTop = loc[1];
                     st.pillRight = loc[0] + v.getWidth();
                     st.pillBottom = loc[1] + v.getHeight();
-                } else if (loc[0] >= screenW * 0.72f && v.getWidth() <= UiChrome.dp(act, 68)) {
+                } else if (loc[0] >= screenW * 0.65f && v.getWidth() <= UiChrome.dp(act, 80)) {
                     if (loc[0] < st.rightControlLeft) st.rightControlLeft = loc[0];
+                    st.rightControlBottom = Math.max(st.rightControlBottom, loc[1] + v.getHeight());
                 }
             }
         }
@@ -534,20 +560,36 @@ final class TaskProgressOverlay {
         decor.getLocationOnScreen(decorLoc);
         int screenW = decor.getWidth() > 0 ? decor.getWidth() : act.getResources().getDisplayMetrics().widthPixels;
         int pillLeftInDecor = (screen.botPillRight > 0 ? screen.botPillRight : UiChrome.dp(act, 176)) - decorLoc[0] + UiChrome.dp(act, 8);
+        int rightLimitInDecor = (screen.rightControlLeft < Integer.MAX_VALUE
+                ? (screen.rightControlLeft - decorLoc[0])
+                : (screenW - UiChrome.dp(act, 68))) - UiChrome.dp(act, 8);
+        int inlineGap = rightLimitInDecor - pillLeftInDecor;
+        boolean fitsInline = inlineGap >= UiChrome.dp(act, 114) && screen.callIslandBottom <= 0;
+
         int detectedH = screen.botPillBottom > screen.botPillTop ? (screen.botPillBottom - screen.botPillTop) : 0;
         int pillHeight = detectedH > 0
-                ? Math.max(UiChrome.dp(act, 38), Math.min(UiChrome.dp(act, 46), detectedH))
-                : UiChrome.dp(act, 42);
+                ? Math.max(UiChrome.dp(act, 36), Math.min(UiChrome.dp(act, 44), detectedH))
+                : UiChrome.dp(act, 40);
         int centerYInDecor = (screen.botPillBottom > screen.botPillTop
                 ? (screen.botPillTop + screen.botPillBottom) / 2
                 : (topInset + UiChrome.dp(act, 30))) - decorLoc[1];
-        int pillTopInDecor = Math.max(topInset + UiChrome.dp(act, 4), centerYInDecor - pillHeight / 2);
-        int maxAvailW = Math.max(UiChrome.dp(act, 76),
-                (screen.rightControlLeft - decorLoc[0]) - pillLeftInDecor - UiChrome.dp(act, 8));
+        int headerBottomInDecor = Math.max(screen.botPillBottom, screen.rightControlBottom) - decorLoc[1];
+        if (headerBottomInDecor <= 0) headerBottomInDecor = topInset + UiChrome.dp(act, 54);
+        int dropBaseInDecor = Math.max(headerBottomInDecor, screen.callIslandBottom > 0 ? (screen.callIslandBottom - decorLoc[1]) : 0);
+
+        int pillTopInDecor = fitsInline
+                ? Math.max(topInset + UiChrome.dp(act, 4), centerYInDecor - pillHeight / 2)
+                : dropBaseInDecor + UiChrome.dp(act, 6);
+        int rightMarginInDecor = fitsInline
+                ? Math.max(UiChrome.dp(act, 68), screenW - rightLimitInDecor)
+                : UiChrome.dp(act, 16);
+        int maxAvailW = fitsInline
+                ? Math.min(UiChrome.dp(act, 172), inlineGap)
+                : Math.min(UiChrome.dp(act, 196), Math.round(screenW * 0.56f));
 
         String renderKey = agentId + "|" + phase + "|" + captionPhase + "|" + done + "/" + total + "|" + activeSweep
-                + "|" + headlineText + "|" + stateLabel + "|" + pillLeftInDecor + "|" + pillTopInDecor
-                + "|" + pillHeight + "|" + maxAvailW + "|" + p.dark + "|" + sPopoverOpen;
+                + "|" + headlineText + "|" + stateLabel + "|" + fitsInline + "|" + rightMarginInDecor
+                + "|" + pillTopInDecor + "|" + pillHeight + "|" + maxAvailW + "|" + p.dark + "|" + sPopoverOpen;
         LinearLayout box = ensureContainer(act, decor);
         if (renderKey.equals(sRenderedCapsuleKey) && box.getVisibility() == View.VISIBLE) {
             return;
@@ -555,7 +597,7 @@ final class TaskProgressOverlay {
         sRenderedCapsuleKey = renderKey;
 
         box.setVisibility(View.VISIBLE);
-        box.setGravity(Gravity.START);
+        box.setGravity(Gravity.END);
         box.setClipChildren(false);
         box.setClipToPadding(false);
         box.setLayerType(View.LAYER_TYPE_SOFTWARE, null);
@@ -570,9 +612,9 @@ final class TaskProgressOverlay {
         FrameLayout.LayoutParams flp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.TOP | Gravity.START
+                Gravity.TOP | Gravity.END
         );
-        flp.setMargins(pillLeftInDecor - shadowPad, pillTopInDecor - shadowPad, 0, 0);
+        flp.setMargins(0, pillTopInDecor - shadowPad, rightMarginInDecor - shadowPad, 0);
         box.setLayoutParams(flp);
 
         LinearLayout capsule = new LinearLayout(act);
@@ -598,7 +640,7 @@ final class TaskProgressOverlay {
         textStack.setOrientation(LinearLayout.VERTICAL);
         textStack.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
 
-        int maxStackTextW = Math.max(UiChrome.dp(act, 60), Math.min(UiChrome.dp(act, 108), maxAvailW - UiChrome.dp(act, 56)));
+        int maxStackTextW = Math.max(UiChrome.dp(act, 24), Math.min(UiChrome.dp(act, 128), maxAvailW - UiChrome.dp(act, 58)));
         TextView headlineTv = new TextView(act);
         headlineTv.setText(headlineText);
         headlineTv.setTextColor(p.textPrimary);
@@ -626,7 +668,7 @@ final class TaskProgressOverlay {
         capTv.setIncludeFontPadding(false);
         capTv.setSingleLine(true);
         capTv.setEllipsize(TextUtils.TruncateAt.END);
-        capTv.setMaxWidth(Math.max(UiChrome.dp(act, 48), maxStackTextW - UiChrome.dp(act, 10)));
+        capTv.setMaxWidth(Math.max(UiChrome.dp(act, 20), maxStackTextW - UiChrome.dp(act, 10)));
         captionRow.addView(capTv, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
