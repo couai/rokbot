@@ -436,7 +436,7 @@ export async function prepareTurnAttachments(attachmentPaths, { attachmentsExt, 
       } catch {}
 
       if (typeof attachmentsExt?.readImage === 'function') {
-        const rendered = await attachmentsExt.readImage({ path: resolvedPath });
+        const rendered = await attachmentsExt.readImage({ path: resolvedPath, rendition: 'original' });
         const parsed = parseDataUrlBytes(rendered?.dataUrl);
         if (parsed) {
           selectedImages.push({ data: parsed.data, path: resolvedPath, mimeType: parsed.mimeType });

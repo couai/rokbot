@@ -12,6 +12,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Noncommercial%201.0-f59e0b?style=flat-square" alt="License: RokBot Noncommercial License 1.0" /></a>
   <a href="docs/clients.md"><img src="https://img.shields.io/badge/Platforms-macOS%20%7C%20Windows%20%7C%20Linux%20%7C%20iOS%20%7C%20Android%20%7C%20Web-111827?style=flat-square" alt="Platforms: macOS, Windows, Linux, iOS, Android, Web" /></a>
   <a href="#快速开始"><img src="https://img.shields.io/badge/Deploy-Docker%20Compose-0ea5e9?style=flat-square" alt="Deploy: Docker Compose" /></a>
+  <a href="https://github.com/qq124414/RokBot-for-HarmonyOS-NEXT"><img src="https://img.shields.io/badge/HarmonyOS%20NEXT-Community%20Beta-0a59f7?style=flat-square" alt="HarmonyOS NEXT: 社区客户端（Beta）" /></a>
 </p>
 
 <p align="center">
@@ -177,11 +178,13 @@ rokbot --version
 | Linux（x64 / arm64） | `node linux/patchers/desktop/patch.mjs --arch x64` | `.deb`、`.tar.gz` 和便携目录输出到 `linux/output/`，arm64 用 `--arch arm64` |
 | Android | `node android/release/patch-android.mjs --input-apk <原版.xapk> --output-apk <输出.apk> --dev-signing --keystore <你的密钥文件>` | 需要自备原版安装包；密钥文件不存在时自动创建，以后升级要用同一个 |
 | iOS | `python3 ios/release/patch-ios.py --input <已解密.ipa> --output <新目录> --bundle-id dev.rokbot.local` | 需要自备已解密的原版 IPA，生成后用你自己的证书签名安装 |
+| HarmonyOS NEXT（社区版 · Beta） | 见 [RokBot-for-HarmonyOS-NEXT](https://github.com/qq124414/RokBot-for-HarmonyOS-NEXT)（DevEco Studio 自动签名或 `ohpm` + `hvigorw` + `hdc` 构建） | 社区独立维护的纯鸿蒙原生客户端（ArkTS / API 26，无需原版安装包）；直连原版 Host 可用核心功能，增强能力可选装其 `host-patch/` |
 
 - 桌面端和网页版不带 `--source` 时，工具会自动下载锁定版本的官方安装包并校验大小和 SHA-256；桌面端需要 Node.js 22.12+。
 - Android 和 iOS 的原版安装包要自己准备：安卓可从 [APKPure](https://apkpure.com/grok-bot/ai.x.grok.bot) 获取，iOS（IPA）可从 [IPA Filezone](https://ipafilezone.com/app/x-corp/grok-bot/6794501026) 获取。
 - 装好后，在管理页「电脑与设备 → 设备与配对」创建 6 位配对码，在客户端里填 Host 地址和配对码即可接入。
 - 之后的升级可以交给 Host：管理员把新安装包上传到管理页「客户端更新」并发布，已配对的桌面端和安卓会自动检查、校验并升级，iOS 通过 `itms-services` 或 AltStore / SideStore 源安装。
+- **HarmonyOS NEXT（纯血鸿蒙，社区维护）**：由社区开发者 `@qq124414` 独立开源维护（[GitHub 仓库](https://github.com/qq124414/RokBot-for-HarmonyOS-NEXT) · [LINUX DO 帖子](https://linux.do/t/topic/3313512)），纯原生 ArkTS 实现、无需自备原版安装包，支持手机、折叠屏与平板；当前为 Beta 版（协议参考 2026-11-30 的 1.27.0 基线），个人自用推荐用 DevEco Studio（HarmonyOS SDK 26）开启自动签名一键安装真机，直连原版 Host 即可使用核心对话与管理功能，扫码配对 / 内嵌 VNC / Huawei Push / `.hap` 自托管更新等增强能力需按该仓库说明安装 `host-patch/`。体验前请备份 Host 数据，问题反馈与 PR 请前往该仓库提交。
 
 支持的官方版本、各平台的参数和签名细节见[客户端构建与获取指南](docs/clients.md)。
 <!-- clients:end -->
@@ -521,7 +524,7 @@ rokbot --version
 
 ## 致谢
 
-本项目基于 [ProkBot](https://gitee.com/ahaduoduoduo/ProkBot) 和 [ferretgeek/prokbot-plus](https://github.com/ferretgeek/prokbot-plus) 开发，并受到 `rakazo` 在自托管部署方面工作的启发，在此致谢。友情链接：[LINUX DO](https://linux.do)。
+本项目基于 [ProkBot](https://gitee.com/ahaduoduoduo/ProkBot) 和 [ferretgeek/prokbot-plus](https://github.com/ferretgeek/prokbot-plus) 开发，并受到 `rakazo` 在自托管部署方面工作的启发，在此致谢。感谢社区开发者 `@qq124414` 独立维护纯鸿蒙原生客户端 [RokBot-for-HarmonyOS-NEXT](https://github.com/qq124414/RokBot-for-HarmonyOS-NEXT)。友情链接：[LINUX DO](https://linux.do)。
 
 ## 免责声明
 

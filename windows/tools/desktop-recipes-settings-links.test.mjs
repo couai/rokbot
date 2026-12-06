@@ -110,5 +110,8 @@ for (const target of ['windows', 'mac', 'linux-x64', 'linux-arm64']) {
     assert.ok(eaAdded.includes('rokSettingsLinkPreview'), `${target} eagerApp includes rokSettingsLinkPreview`);
     assert.ok(eaAdded.includes('rokPrepareSettingsOpen'), `${target} eagerApp includes rokPrepareSettingsOpen`);
     assert.ok(eaAdded.includes('rokSettingsLabelDescriptor'), `${target} eagerApp includes rokSettingsLabelDescriptor`);
+    // #243: the settings preview must not read `t` before the block own `let t = rhe(...)`.
+    assert.ok(eaAdded.includes('rokSettingsLinkPreview(e.id,e.id,r)'), `${target} eagerApp previews settings links with the route id, not the shadowed t`);
+    assert.ok(!eaAdded.includes('rokSettingsLinkPreview(e.id,t,r)'), `${target} eagerApp does not pass the shadowed t to the preview`);
   });
 }

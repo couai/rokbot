@@ -496,7 +496,7 @@ export function specForTarget(target = 'windows') {
       { replace: 'function oNe(e){return nS(e)?null:$x[e].description}',
         text: 'function oNe(e){return nS(e)?null:($x[e]?.description??null)}' },
       { replace: 'function jZ(e,t,n,r){switch(e.route){case`messages`:return BCt(r);case`settings`:{',
-        text: 'function jZ(e,t,n,r){switch(e.route){case`messages`:return BCt(r);case`settings`:{let rokP=rokSettingsLinkPreview(e.id,t,r);if(rokP!=null)return rokP;' },
+        text: 'function jZ(e,t,n,r){switch(e.route){case`messages`:return BCt(r);case`settings`:{let rokP=rokSettingsLinkPreview(e.id,e.id,r);if(rokP!=null)return rokP;' },
       { replace: 'function _S({id:e},t,n){let r=rhe(e);return gS(hS(r,n),{focusSetting:{anchor:r,arrival:t}})}',
         text: 'function _S({id:e},t,n){let rokO=rokPrepareSettingsOpen(e,n);if(rokO!=null)return gS(rokO.tab,{focusSetting:{anchor:rokO.anchor,arrival:t}});let r=rhe(e);return gS(hS(r,n),{focusSetting:{anchor:r,arrival:t}})}' },
       { append: extension('eager-app.js') },

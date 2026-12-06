@@ -744,6 +744,73 @@ async function openLocalFsDownloadStream({
   };
 }
 
+// --- Box secrets in fork windows.
+// Box secrets reach a box as an environment update: the kernel applies it to the primary exec-daemon,
+// then pings each fork window's exec-daemon by port (14000 + window) and applies it there too. Only
+// the split-mode gateway reaches those ports (/exec-fork/<n>); a box reached directly listens on them
+// at its own loopback alone, so every fork window was skipped. A Bot works in its own fork window
+// (the shared desktop), so its shells never had the secrets the user had just saved for it. Neither
+// does a window opened after the update: nothing gives an opening window the box's environment.
+const FIRST_FORK_WINDOW = 2;
+const BOX_ENVIRONMENT = new WeakMap();
+const WINDOW_ENVIRONMENT = new WeakMap();
+const GIVES_FORK_ENVIRONMENT = Symbol.for('rokbot.remoteBox.forkWindowEnvironment');
+
+/** True when the box's fork exec-daemons are reached by port (split mode, through the gateway). */
+function forkDaemonsReachable(box, env) {
+  const endpoint = { host: box.host, port: 14000 + FIRST_FORK_WINDOW,
+    ...(box.executionUrl !== undefined ? { executionUrl: box.executionUrl } : {}) };
+  return executionGatewayBaseUrl(endpoint, env).includes('/exec-fork/');
+}
+
+/** The fork windows this box has opened, each with the window-router endpoint it is reached through. */
+function openForkWindows(box) {
+  return [...(box.windowConnections?.values?.() ?? [])]
+    .filter((connection) => connection?.endpoint && connection.window?.windowIndex >= FIRST_FORK_WINDOW);
+}
+
+async function giveWindowEnvironment(box, ctx, connection, update) {
+  if (WINDOW_ENVIRONMENT.get(connection) === update) return;
+  try {
+    await box.applyEnvironmentAt(ctx, connection.endpoint, update);
+    WINDOW_ENVIRONMENT.set(connection, update);
+  } catch (error) {
+    console.error(`[sand-host] box secrets: could not apply to window :${connection.window.windowIndex}: ${error?.message ?? error}`);
+  }
+}
+
+/**
+ * Give a box's fork windows its environment through the window router, the way the kernel reaches a
+ * window for everything else (display and owner-token headers): the windows it has open when the
+ * environment changes, and a window when it opens. A split-mode box keeps the kernel's push by port.
+ */
+export function installForkWindowEnvironment(cls, env = process.env) {
+  const proto = cls?.prototype;
+  if (!proto || typeof proto.applyEnvironmentToLiveForkWindows !== 'function' || typeof proto.ensureWindow !== 'function') {
+    return false;
+  }
+  if (proto.applyEnvironmentToLiveForkWindows[GIVES_FORK_ENVIRONMENT]) return true;
+  const pushByPort = proto.applyEnvironmentToLiveForkWindows;
+  const ensureWindow = proto.ensureWindow;
+  proto.applyEnvironmentToLiveForkWindows = async function applyEnvironmentToLiveForkWindows(ctx, update) {
+    BOX_ENVIRONMENT.set(this, update);
+    if (forkDaemonsReachable(this, env)) return await pushByPort.call(this, ctx, update);
+    await Promise.all(openForkWindows(this).map((connection) => giveWindowEnvironment(this, ctx, connection, update)));
+  };
+  proto.ensureWindow = async function ensureForkWindow(ctx, agentId, windowIndex, opts) {
+    const window = await ensureWindow.call(this, ctx, agentId, windowIndex, opts);
+    const update = BOX_ENVIRONMENT.get(this);
+    if (update !== undefined) {
+      const connection = openForkWindows(this)
+        .find((open) => open.window.windowIndex === windowIndex && open.ownerToken === opts?.ownerToken);
+      if (connection) await giveWindowEnvironment(this, ctx, connection, update);
+    }
+    return window;
+  };
+  proto.applyEnvironmentToLiveForkWindows[GIVES_FORK_ENVIRONMENT] = true;
+  return true;
+}
+
 /** Keep the original Exec/window protocol; replace assumptions about shared local files. */
 export function installRemoteBoxAdapter(bindings, original, env = process.env, extraLoopbackClasses = []) {
   const { LoopbackSandBox, buildHostShellArgs } = bindings;
@@ -939,6 +1006,10 @@ export function installRemoteBoxAdapter(bindings, original, env = process.env, e
     if (cls && !patched.includes(cls) && patchListBoundForkWindows(cls)) patched.push(cls);
   }
   console.error(`[sand-host] remote execution: patched fork-window listing on ${patched.length} SandBox class(es)`);
+  const givingEnvironment = [];
+  for (const cls of classes) {
+    if (cls && !givingEnvironment.includes(cls) && installForkWindowEnvironment(cls, env)) givingEnvironment.push(cls);
+  }
 
   const executionUrl = (env.ROKBOT_EXECUTION_URL ?? env.GROKBOT_EXECUTION_URL)?.trim();
   bindings.formatSandBoxStartupSummary = () => `[sand-host] remote execution desktop: ${host}${executionUrl ? ` via ${executionUrl}` : ''}`;
