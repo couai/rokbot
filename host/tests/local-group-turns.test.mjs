@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 
 import {
   GROUP_APPROVAL_NOTE, GROUP_COORDINATION_NOTE, MAX_ROOM_RELAY_CONTINUATIONS, captureGroupSend, continueRoomRelay,
-  createPostingOrder, groupApprovalNotice, installLocalGroupTurns, rewriteRoomMentions, roomMentionAliases, runRoomRoutine,
+  createPostingOrder, groupApprovalNotice, installLocalGroupTurns, resumeMemberInRoom, rewriteRoomMentions, roomCardAnswerPrompt,
+  roomMentionAliases, runRoomRoutine,
   withExactRoomMentions,
   runLocalGroupMemberTurn,
 } from '../runtime/local-group-turns.mjs';
@@ -509,4 +510,50 @@ test('a room message\'s attachments reach the member turns although the kernel d
   // A user message without attachments clears them.
   await glue.runGroupTurn(roomSession, 4, { lane: 'user' });
   assert.deepEqual(seen.at(-1), ['news', [], 0]);
+});
+
+test('resumeMemberInRoom wakes the member in the room with its card answer, after the room run in progress', async () => {
+  let epoch = 1;
+  let tail = Promise.resolve();
+  const runs = [];
+  const tm = {
+    sendPipeline: { nextTurnEpoch: () => { epoch += 1; return epoch; } },
+    runLifecycle: { beginSessionRun() {}, enqueueExclusiveRun: (_id, task) => { tail = tail.then(task); return tail; } },
+    groupChat: {
+      localGroupConfig: (dir) => (dir === '/agents/room-1' ? { memberIds: ['lead', 'news'] } : null),
+      runGroupTurn: async (session, runEpoch, options) => { runs.push({ room: session.id, epoch: runEpoch, options }); },
+    },
+  };
+  let release;
+  void tm.runLifecycle.enqueueExclusiveRun('room-1', () => new Promise((resolve) => { release = resolve; }));
+  const answer = roomCardAnswerPrompt('The user answered your question "Confirm each video first?": publish directly');
+  const resumed = resumeMemberInRoom(tm, roomSession, 'lead', answer);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual([runs, epoch], [[], 1], 'members still answering the earlier run keep their epoch');
+  release();
+  assert.equal(await resumed, true);
+  assert.equal(runs.length, 1);
+  assert.equal(runs[0].room, 'room-1');
+  assert.equal(runs[0].epoch, 2);
+  assert.equal(runs[0].options.lane, 'user');
+  assert.equal(runs[0].options.addressed.memberId, 'lead');
+  assert.match(runs[0].options.addressed.hiddenPrompt, /publish directly[\s\S]*here in the room/);
+  assert.equal(await resumeMemberInRoom(tm, roomSession, 'left-the-room', answer), false, 'a member no longer in the room');
+  assert.equal(runs.length, 1, 'nothing ran for it');
+});
+
+test('a run that wakes one member with its card answer keeps the room message attachments', async () => {
+  const GroupChatGlue = kernelShapedGlue([['lead'], ['news']]);
+  const seen = [];
+  installLocalGroupTurns(GroupChatGlue, {
+    runMember: async (_tm, memberId, _prompt, _capture, attachments) => {
+      seen.push([memberId, attachments.attachedFilePaths ?? []]);
+      return { result: {} };
+    },
+  });
+  const glue = new GroupChatGlue();
+  const session = { id: 'room-card' };
+  await glue.runGroupTurn(session, 1, { lane: 'user', attachments: { attachedFilePaths: ['/data/attachments/plan.md'] } });
+  await glue.runGroupTurn(session, 2, { lane: 'user', addressed: { memberId: 'news', hiddenPrompt: 'answer' } });
+  assert.deepEqual(seen, [['lead', ['/data/attachments/plan.md']], ['news', ['/data/attachments/plan.md']]]);
 });

@@ -69,7 +69,8 @@ Kullanımı doğrudan belirleyen birkaç ayar `~/rokbot/.env` içinde durur; `py
 | `ROKBOT_LISTEN_ADDRESS` | `127.0.0.1` | Başka cihazlar bağlanacaksa sunucunun yerel ağ adresini yazın; güvenlik duvarı arkasında `0.0.0.0` çalışır, ama Docker'ın açtığı portlar ufw'yi atlar |
 | `ROKBOT_BOX_SHM_SIZE` | `1gb` | Botlar masaüstünde tarayıcı gibi ağır işler yaptığında artırın, aksi halde Chrome kolayca çöker |
 | `ROKBOT_BOX_MEM_LIMIT` | `0` (sınırsız) | Makinede başka şeyler de çalışıyorsa masaüstüne üst sınır koyun, örneğin `4g` |
-| `ROKBOT_PUBLIC_URL` / `ROKBOT_WEB_PUBLIC_URL` | boş | İstemcilerin kullanacağı adres; genellikle `init --public-url` bunları yazar |
+| `ROKBOT_PUBLIC_URL` | boş | İstemcilerin kullanacağı adres; `init --public-url` bunu yazar |
+| `ROKBOT_WEB_PUBLIC_URL` | boş | Web istemcisinin kendi adresi. `ROKBOT_PUBLIC_URL` ile aynı olamaz ve `--public-url` bunu yazmaz. Web istemcisi HTTPS ters vekil (Tailscale Serve dahil) üzerinden açılıyorsa, tarayıcıdaki web istemcisi adresine ayarlayın (yol olmadan; `init --web-public-url` bunu yazar); aksi halde web girişi 403 "Use the web client sign-in page" hatasıyla reddedilir |
 | `TZ` | `Asia/Singapore` | Kendi saat diliminizi yazın, örneğin `Asia/Shanghai` |
 
 `ROKBOT_BOX_CPU_LIMIT` diye bir değişken yok; CPU sınırlamak için `host/release/compose.yaml` içindeki `box` servisine `cpus` ekleyin.

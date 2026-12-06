@@ -69,7 +69,8 @@ A few settings decide the footprint directly. They live in `~/rokbot/.env`, whic
 | `ROKBOT_LISTEN_ADDRESS` | `127.0.0.1` | Set it to the server's LAN address when other devices should connect; behind a firewall `0.0.0.0` works, but published Docker ports bypass ufw |
 | `ROKBOT_BOX_SHM_SIZE` | `1gb` | Raise it when Bots drive a browser or other heavy desktop work, otherwise Chrome tends to crash |
 | `ROKBOT_BOX_MEM_LIMIT` | `0` (unlimited) | Cap the execution desktop, for example `4g`, when the machine also runs other things |
-| `ROKBOT_PUBLIC_URL` / `ROKBOT_WEB_PUBLIC_URL` | empty | The address clients should use; `init --public-url` usually writes these |
+| `ROKBOT_PUBLIC_URL` | empty | The address clients should use; `init --public-url` writes it |
+| `ROKBOT_WEB_PUBLIC_URL` | empty | The web client's own address. It must differ from `ROKBOT_PUBLIC_URL`, and `--public-url` does not write it. When the web client is opened through an HTTPS reverse proxy (Tailscale Serve included), set it to the web client's address in the browser (no path; `init --web-public-url` writes it); otherwise web sign-in fails with 403 "Use the web client sign-in page" |
 | `TZ` | `Asia/Singapore` | Set your own zone, for example `Asia/Shanghai` |
 
 There is no `ROKBOT_BOX_CPU_LIMIT`; to limit CPU, add `cpus` to the `box` service in `host/release/compose.yaml`.

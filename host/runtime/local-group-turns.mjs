@@ -15,6 +15,8 @@
 //   - Any card (Auto-review approval, tool permission, form, secret, ...) -> the member's 1:1 chat
 //     with the user, where it can be answered. The room only gets a text "waiting for approval"
 //     notice, so nobody can approve a merge, a release or a Host restart from inside the group.
+//     The card is stamped with the room (`groupRoomId`); its answer wakes the member back in that
+//     room (resumeMemberInRoom), so the work it was doing goes on there, not in the 1:1 chat.
 //   - Nothing sent / "(pass)"                      -> the member stays silent; no room message.
 //
 // Posting order: members of one wave run in parallel, but their replies are handed back in the
@@ -63,6 +65,36 @@ export function groupApprovalNotice(member, message) {
     type: 'text',
     content: `⏳ Waiting for approval: ${cardSummary(message)}. ${name} sent the approval card to its 1:1 chat with you; it can only be approved there, not in this group.`,
   };
+}
+
+/**
+ * The hidden prompt a member gets in the room when the user answers, in its 1:1 chat, a card it raised
+ * during that room's work: the answer (`prompt`, what the 1:1 chat would have got) and where to go on.
+ */
+export function roomCardAnswerPrompt(prompt) {
+  return `${prompt}\n\nYou raised that card in your 1:1 chat while working in this group. Continue that work here `
+    + 'in the room: post your progress and results here, not in your 1:1 chat.';
+}
+
+/**
+ * Wake one member in `session` (a local group room) with `hiddenPrompt`, as the kernel wakes the author
+ * of a form answered in a room (UserFormResponses#wakeFormAuthor). The run queues behind the room's
+ * current one and takes its epoch only when it starts, so members still answering the earlier run are
+ * not cut off. False when the member is no longer in the room; nothing ran.
+ */
+export async function resumeMemberInRoom(tm, session, memberId, hiddenPrompt) {
+  const glue = tm?.groupChat;
+  if (typeof glue?.runGroupTurn !== 'function' || !tm.sendPipeline?.nextTurnEpoch) return false;
+  const dir = session?.dbPath ? dirname(session.dbPath) : null;
+  const memberIds = (dir ? glue.localGroupConfig?.(dir)?.memberIds : null) ?? [];
+  if (!memberIds.includes(memberId)) return false;
+  tm.runLifecycle?.beginSessionRun?.(session);
+  const run = () => glue.runGroupTurn(session, tm.sendPipeline.nextTurnEpoch(session),
+    { lane: 'user', addressed: { memberId, hiddenPrompt } });
+  await (tm.runLifecycle?.enqueueExclusiveRun
+    ? tm.runLifecycle.enqueueExclusiveRun(session.id, run, { lane: 'user', source: 'group' })
+    : run());
+  return true;
 }
 
 /**
@@ -140,9 +172,12 @@ const hasAttachments = (picked) => (picked.selectedImages?.length ?? 0) + (picke
 export function createRoomAttachments() {
   const rooms = new Map();
   return {
-    /** Note a room run: a user message sets (or clears) the room's attachments; other runs keep them. */
+    /**
+     * Note a room run: a user message sets (or clears) the room's attachments; other runs keep them,
+     * including a run that wakes one member with its card's answer (`addressed`).
+     */
     noteRun(roomId, options) {
-      if (options?.lane !== 'user') return;
+      if (options?.lane !== 'user' || options?.addressed) return;
       const picked = pickAttachments(options?.attachments);
       if (hasAttachments(picked)) rooms.set(roomId, { attachments: picked, delivered: new Set() });
       else rooms.delete(roomId);

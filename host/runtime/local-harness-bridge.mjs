@@ -4,7 +4,9 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSy
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { withLocalLibraryRunner } from './host-library-files.mjs';
-import { captureGroupSend, installLocalGroupTurns, isLocalGroupRoom, runRoomRoutine } from './local-group-turns.mjs';
+import {
+  captureGroupSend, installLocalGroupTurns, isLocalGroupRoom, resumeMemberInRoom, roomCardAnswerPrompt, runRoomRoutine,
+} from './local-group-turns.mjs';
 import { BackgroundRecovery, pendingWakeFilePath, resolveBackgroundRecoveryConfig } from './background-recovery.mjs';
 import {
   promisesLaterReport,
@@ -1071,6 +1073,8 @@ export function createRunnerForSession(library, tm, session, { extensions, emitG
             ...(update.boxHandoff.reason != null ? { boxReason: update.boxHandoff.reason } : {}),
           } : {}),
           ...(update.userForm?.requestId ? { formRequestId: update.userForm.requestId } : {}),
+          // A card raised in a group turn: its answer wakes this Bot in that room (resumeRoomCard).
+          ...(routed?.approval && groupTurn.room?.id ? { groupRoomId: groupTurn.room.id } : {}),
         };
         persistTranscriptEntry(tm, session, entry);
         lastSentMessageId = sendId;
@@ -1751,18 +1755,47 @@ export function installLocalUserFormResume(tm, runtimeCtx, { library } = {}) {
     const agentId = located?.session?.id;
     if (typeof agentId !== 'string' || !agentId || typeof prompt !== 'string' || !prompt.trim()) return;
     if (tm.sessions?.isServerHostedAgent?.(agentId)) return await original(located, prompt);
-    void runCardResumeTurn(tm, runtimeCtx, agentId, prompt, {
-      ...entries,
-      source: 'user-form',
-      requestSource: 'user-form',
-      label: 'user form',
-    }).catch((error) => {
+    const isCard = (entry) => entry?.kind === 'send-message' && located.requestId != null
+      && entry.formRequestId === located.requestId;
+    void (async () => {
+      if (await resumeRoomCard(tm, located.session, isCard, prompt)) return;
+      await runCardResumeTurn(tm, runtimeCtx, agentId, prompt, {
+        ...entries,
+        source: 'user-form',
+        requestSource: 'user-form',
+        label: 'user form',
+      });
+    })().catch((error) => {
       tm.hostLog?.(`user form resume turn failed: ${error?.message ?? error}`, 'error');
     });
   };
   wrapped[USER_FORM_RESUME_WRAPPED] = true;
   responses.wakeFormAuthor = wrapped;
   return true;
+}
+
+/**
+ * A card a member raised during a group room turn sits in its 1:1 chat stamped with that room
+ * (`groupRoomId`, see transport.onUpdate). Resuming it in the 1:1 chat ended the room's work there:
+ * the member's replies stayed private and its tools (the room's routines, for one) no longer reached
+ * the room. Its answer wakes the member in the room instead, with `prompt`, what the 1:1 chat would
+ * have got. Resolves false, having run nothing, when the card was not raised in a room or the room
+ * or the member is gone; the caller then resumes the 1:1 chat as before.
+ */
+async function resumeRoomCard(tm, memberSession, isCard, prompt) {
+  const entry = readSessionTranscriptEntries(tm, memberSession).find(isCard);
+  const roomId = entry?.groupRoomId;
+  if (typeof roomId !== 'string' || !roomId || tm.disposed || tm.sessions?.isAgentGone?.(roomId)) return false;
+  memberSession.db?.setAwaitingUserResponse?.(null);
+  void tm.roster?.emitAgentUpdate?.(memberSession.id);
+  return await withBackgroundSessionLease(tm.sessions, roomId,
+    (room) => resumeMemberInRoom(tm, room, memberSession.id, roomCardAnswerPrompt(prompt)));
+}
+
+/** What a member is told of the user's answer to its choice card (the 1:1 chat gets the bare value). */
+function widgetAnswerPrompt(entry, value) {
+  const question = String(entry?.message?.widget?.prompt ?? '').replace(/\s+/g, ' ').trim();
+  return question ? `The user answered your question "${question}": ${value}` : `The user answered your question: ${value}`;
 }
 
 async function runCardResumeTurn(
@@ -2675,6 +2708,23 @@ export function decorateHostExtensionsFor2bb5e41(extension, api, { context, libr
             api.hostLog?.(`bot resource removal widget failed: ${error?.message ?? error}`, 'error');
           }
         }
+        // A choice card a member raised in a group room turn: the answer goes on in that room.
+        if (entryId && trimmed && trimmed !== 'bot-resource:remove') {
+          await api.sessions.ensureActionTarget(agentId);
+          const memberSession = api.sessions.activeSession;
+          const card = memberSession ? readSessionTranscriptEntries(api, memberSession).find((e) => e?.id === entryId) : undefined;
+          if (typeof card?.groupRoomId === 'string') {
+            if (!api.widgetResponses.recordWidgetResponse?.(entryId, trimmed)) return { accepted: false };
+            const memberId = memberSession.id;
+            const prompt = widgetAnswerPrompt(card, trimmed);
+            // Not awaited: the client's call must not wait for a whole room turn.
+            void withBackgroundSessionLease(api.sessions, memberId,
+              (session) => resumeRoomCard(api, session, (e) => e?.id === entryId, prompt))
+              .then((resumed) => resumed || api.sendPrompt(prompt, { agentId: memberId }))
+              .catch((error) => api.hostLog?.(`group card answer failed: ${error?.message ?? error}`, 'error'));
+            return { accepted: true };
+          }
+        }
         // Read at answer time so a settings change applies to the next answer without a restart.
         let showBubble = true;
         try {
@@ -2694,16 +2744,21 @@ export function decorateHostExtensionsFor2bb5e41(extension, api, { context, libr
     // runs inside the same hold).
     installAgentBoundCards(api, {
       library,
-      onSecretSubmitted: ({ agentId, secretRequest }) => {
+      onSecretSubmitted: ({ agentId, entryId, secretRequest }) => {
         if (typeof agentId !== 'string' || !agentId) return;
         if (api.sessions?.isServerHostedAgent?.(agentId)) return;
         const prompt = buildSecretSubmittedAck(secretRequest);
-        void runCardResumeTurn(api, runtimeCtx, agentId, prompt, {
-          ...wakeEntries,
-          source: 'secret-request',
-          requestSource: 'secret-request',
-          label: 'secret',
-        }).catch((error) => {
+        void (async () => {
+          const inRoom = await withBackgroundSessionLease(api.sessions, agentId,
+            (session) => resumeRoomCard(api, session, (e) => e?.id === entryId, prompt));
+          if (inRoom) return;
+          await runCardResumeTurn(api, runtimeCtx, agentId, prompt, {
+            ...wakeEntries,
+            source: 'secret-request',
+            requestSource: 'secret-request',
+            label: 'secret',
+          });
+        })().catch((error) => {
           api.hostLog?.(`secret resume turn failed: ${error?.message ?? error}`, 'error');
         });
       },
