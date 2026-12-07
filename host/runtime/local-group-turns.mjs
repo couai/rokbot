@@ -18,6 +18,9 @@
 //     The card is stamped with the room (`groupRoomId`); its answer wakes the member back in that
 //     room (resumeMemberInRoom), so the work it was doing goes on there, not in the 1:1 chat.
 //   - Nothing sent / "(pass)"                      -> the member stays silent; no room message.
+//   - Background work started in the turn (a subagent, a background shell) outlives it. Its record
+//     names the room (background-recovery.mjs `roomId`), and its completion, stall or restart notice
+//     wakes the member in that room (resumeMemberInRoom), not in its 1:1 chat.
 //
 // Posting order: members of one wave run in parallel, but their replies are handed back in the
 // order they were dispatched, which is the group's member order (createPostingOrder). A member that
@@ -77,22 +80,45 @@ export function roomCardAnswerPrompt(prompt) {
 }
 
 /**
+ * The hidden prompt a member gets in the room when background work it started there (a subagent, a
+ * background shell, a turn a Host restart cut off) finishes or needs it: `prompt` is the notice its
+ * 1:1 chat would have got.
+ */
+export function roomBackgroundPrompt(prompt) {
+  return `${prompt}\n\nYou started that work while working in this group. Report its result here in the room and `
+    + 'carry on the group\'s work here: post files and results to the room, not to your 1:1 chat.';
+}
+
+/**
+ * Added to the prompt of a member's run outside a room turn that carries on work it was given in
+ * `roomName` (local-harness-bridge.mjs createRoomWorkCapture): its posts go to that room.
+ */
+export function roomWorkPrompt(prompt, roomName) {
+  return `${prompt}\n\nThis continues work you were given in the group "${roomName}". What you send with SendToUser `
+    + 'in this run is posted to that group, as in your group turns: report and hand over there with SendToUser '
+    + '(not PostToGroupChat), and do not move the work to your 1:1 chat.';
+}
+
+/**
  * Wake one member in `session` (a local group room) with `hiddenPrompt`, as the kernel wakes the author
  * of a form answered in a room (UserFormResponses#wakeFormAuthor). The run queues behind the room's
  * current one and takes its epoch only when it starts, so members still answering the earlier run are
- * not cut off. False when the member is no longer in the room; nothing ran.
+ * not cut off. `lane` is 'user' for an answer of the user, 'agent' for the member's own work. False
+ * when the member is no longer in the room; nothing ran.
  */
-export async function resumeMemberInRoom(tm, session, memberId, hiddenPrompt) {
+export async function resumeMemberInRoom(tm, session, memberId, hiddenPrompt, { lane = 'user' } = {}) {
   const glue = tm?.groupChat;
   if (typeof glue?.runGroupTurn !== 'function' || !tm.sendPipeline?.nextTurnEpoch) return false;
   const dir = session?.dbPath ? dirname(session.dbPath) : null;
   const memberIds = (dir ? glue.localGroupConfig?.(dir)?.memberIds : null) ?? [];
   if (!memberIds.includes(memberId)) return false;
   tm.runLifecycle?.beginSessionRun?.(session);
-  const run = () => glue.runGroupTurn(session, tm.sendPipeline.nextTurnEpoch(session),
-    { lane: 'user', addressed: { memberId, hiddenPrompt } });
+  const run = () => {
+    if (lane === 'agent') tm.runLifecycle?.activeRequestSources?.set?.(session.id, 'agent');
+    return glue.runGroupTurn(session, tm.sendPipeline.nextTurnEpoch(session), { lane, addressed: { memberId, hiddenPrompt } });
+  };
   await (tm.runLifecycle?.enqueueExclusiveRun
-    ? tm.runLifecycle.enqueueExclusiveRun(session.id, run, { lane: 'user', source: 'group' })
+    ? tm.runLifecycle.enqueueExclusiveRun(session.id, run, { lane, source: lane === 'agent' ? 'agent' : 'group' })
     : run());
   return true;
 }

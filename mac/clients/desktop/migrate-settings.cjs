@@ -17,7 +17,8 @@
     if (!panel) return false;
     if (panel.classList?.contains('rokbot-sug-page-open')
       || panel.classList?.contains('rokbot-about-page-open')
-      || panel.classList?.contains('rokbot-proactive-page-open')) {
+      || panel.classList?.contains('rokbot-proactive-page-open')
+      || panel.classList?.contains('rokbot-plugins-page-open')) {
       return false;
     }
     const activeNav = panel.closest('.sand-settings-layout')?.querySelector(
@@ -34,7 +35,8 @@
     for (const child of panel.children || []) {
       if (child.classList?.contains('rokbot-sug-page')
         || child.classList?.contains('rokbot-about-page')
-        || child.classList?.contains('rokbot-proactive-page')) continue;
+        || child.classList?.contains('rokbot-proactive-page')
+        || child.classList?.contains('rokbot-plugins-page')) continue;
       if (child.classList?.contains('sand-settings-panel__body')) {
         return child.querySelector?.('.sand-settings-pane') || child;
       }
@@ -132,6 +134,9 @@
         || m.target.closest('[data-rokbot-about-settings]')
         || m.target.closest('[data-rokbot-about-page]')
         || m.target.closest('[data-rokbot-about-nav]')
+        || m.target.closest('[data-rokbot-plugins-page]')
+        || m.target.closest('[data-rokbot-plugins-nav]')
+        || m.target.closest('[data-rokbot-plugin-settings]')
         || m.target.closest('[data-rokbot-proactive-page]')
         || m.target.closest('[data-rokbot-proactive-nav]')
         || m.target.closest('[data-rokbot-settings-pane]')

@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { fileKind } from './model-common.mjs';
+import { getToolHints } from './tool-hints.mjs';
 
 export const OMITTED_IMAGE_NOTE =
   '[Earlier image omitted from context to reduce request size; ask or re-read the file if needed.]';
@@ -18,6 +19,26 @@ const DEFAULT_MAX_IMAGE_BYTES = 160 * 1024;
 const DEFAULT_CURRENT_MAX_DIM = 2048;
 const DEFAULT_CURRENT_JPEG_QUALITY = 88;
 const DEFAULT_CURRENT_MAX_IMAGE_BYTES = Math.round(3.5 * 1024 * 1024); // ~4.89 MB base64 < 5 MB API cap
+const DEFAULT_CUA_MAX_DIM = 1920;
+const DEFAULT_CUA_JPEG_QUALITY = 90;
+const DEFAULT_CUA_MIN_COMPRESS_BYTES = 512 * 1024;
+const DEFAULT_CUA_MAX_IMAGE_BYTES = 512 * 1024;
+
+export function isCuaToolName(toolName) {
+  return typeof toolName === 'string' && /(?:^|[-_])cua_/i.test(toolName);
+}
+
+/**
+ * Determine whether a tool result carries high-resolution UI screenshots that should use
+ * the higher resolution/quality retention tier (1920px / 512KB / q90).
+ */
+export function isHighResUiToolName(toolName) {
+  if (typeof toolName !== 'string' || !toolName) return false;
+  const policy = getToolHints(toolName)?.imagePolicy;
+  if (policy === 'high-res-ui') return true;
+  if (policy === 'default') return false;
+  return isCuaToolName(toolName);
+}
 const MAX_CACHE_ENTRIES = 256;
 const IMAGE_MAX_EDGE = 2048;
 const IMAGE_TILE_PIXELS = 512;
@@ -525,7 +546,7 @@ async function compressCached(payload, { maxDimension, jpegQuality, maxImageByte
 
 /**
  * Bound historical images in context and downscale/re-encode oversized or high-resolution inline images
- * in earlier conversation turns (1024px / 160KB / q72).
+ * in earlier conversation turns (1024px / 160KB / q72, or 1920px / 512KB / q90 for CUA tools).
  * Current-turn images only apply an API safety guardrail (2048px / 3.5MB / q88, preserving lossless PNG
  * when within cap) unless `compressCurrentTurn: true` or `ROKBOT_IMAGE_COMPRESS_CURRENT=1` is set.
  */
@@ -586,6 +607,14 @@ export async function optimizeMessageImages(messages, options = {}) {
     compressImage,
     preferLosslessPng: true,
   };
+  const cuaDisabled = envValue('CUA_IMAGE_OPTIMIZE') === '0';
+  const cuaCompressOptions = {
+    maxDimension: positiveInt(options.cuaMaxDimension ?? envValue('CUA_IMAGE_MAX_DIM'), DEFAULT_CUA_MAX_DIM, 16384),
+    jpegQuality: clampQuality(options.cuaJpegQuality ?? envValue('CUA_IMAGE_JPEG_QUALITY'), DEFAULT_CUA_JPEG_QUALITY),
+    minCompressBytes: positiveInt(options.cuaMinCompressBytes ?? envValue('CUA_IMAGE_MIN_COMPRESS_BYTES'), DEFAULT_CUA_MIN_COMPRESS_BYTES, 100_000_000),
+    maxImageBytes: positiveInt(options.cuaMaxImageBytes ?? envValue('CUA_IMAGE_MAX_BYTES'), DEFAULT_CUA_MAX_IMAGE_BYTES, 100_000_000),
+    compressImage,
+  };
 
   let anyMessageChanged = false;
   const output = new Array(pruned.length);
@@ -616,10 +645,14 @@ export async function optimizeMessageImages(messages, options = {}) {
       }
     } else {
       const isCurrentToolTurn = !compressCurrentTurn && i > lastAssistantIndex;
-      const activeToolOptions = isCurrentToolTurn ? currentCompressOptions : compressOptions;
       for (let j = 0; j < nextContent.length; j++) {
         const part = nextContent[j];
         if (part?.type !== 'tool-result' || !Array.isArray(part.experimental_content)) continue;
+        const isCua = isHighResUiToolName(part.toolName);
+        if (isCua && cuaDisabled) continue;
+        const activeCompressOptions = isCurrentToolTurn
+          ? currentCompressOptions
+          : (isCua ? cuaCompressOptions : compressOptions);
         let expChanged = false;
         const nextExp = [...part.experimental_content];
         for (let k = 0; k < nextExp.length; k++) {
@@ -628,7 +661,7 @@ export async function optimizeMessageImages(messages, options = {}) {
           const payload = extractImagePayload(item);
           if (!payload) continue;
           signal?.throwIfAborted();
-          const compressed = await compressCached(payload, activeToolOptions);
+          const compressed = await compressCached(payload, activeCompressOptions);
           if (compressed) {
             nextExp[k] = applyCompressedPayload(item, payload, compressed);
             expChanged = true;

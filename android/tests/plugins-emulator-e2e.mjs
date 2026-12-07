@@ -1,0 +1,537 @@
+#!/usr/bin/env node
+// Full Android Emulator E2E verification for Plugins, NewChatChooserSheet plugin entries,
+// ComputersActivity plugin status card, SettingsDeepLinkRouter plugin routes, CanvasLinks
+// `/plugin-ui/...` in-chat interception, and live Orca Coding Workbench inside WebView.
+import assert from 'node:assert/strict';
+import cp from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  extractActiveNotificationsText,
+  findTopLeftCornerButton,
+  isBotsListReady,
+  parseNodes,
+  parseTopActivityOutput,
+  resolveLauncherComponentFromApk,
+} from './emulator-e2e.mjs';
+import { MockHostServer } from './mock-host.mjs';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const SDK_ROOT = process.env.ANDROID_HOME || '/Users/hongfaqiu/Library/Android/sdk';
+const ADB = path.join(SDK_ROOT, 'platform-tools/adb');
+const TARGET_PKG = process.env.TARGET_PKG || 'dev.rokbot.local';
+const PATCHED_APK_PATH = process.env.PATCHED_APK || path.resolve(__dirname, '../output/rokbot-android-patched.apk');
+const SERIAL = process.env.ANDROID_SERIAL || 'emulator-5554';
+const SHOT_DIR = process.env.PLUGIN_E2E_SHOT_DIR || '/Users/hongfaqiu/.gemini/antigravity/brain/7ff7a461-0fbd-4044-95da-32a3cf782a75';
+const APP_LOCALE = process.env.PLUGIN_E2E_LOCALE || 'zh-Hans-CN';
+
+function adb(...args) {
+  return cp.execFileSync(ADB, ['-s', SERIAL, ...args], {
+    encoding: 'utf8',
+    maxBuffer: 20 * 1024 * 1024,
+  });
+}
+
+function adbSafe(...args) {
+  try {
+    return adb(...args);
+  } catch (err) {
+    return (err.stdout || '') + (err.stderr || '');
+  }
+}
+
+function adbAsync(args, timeoutMs = 15000) {
+  return new Promise((resolve, reject) => {
+    cp.execFile(
+      ADB,
+      ['-s', SERIAL, ...args],
+      { encoding: 'utf8', maxBuffer: 20 * 1024 * 1024, timeout: timeoutMs },
+      (err, stdout, stderr) => {
+        if (err) {
+          err.stdout = stdout;
+          err.stderr = stderr;
+          reject(err);
+        } else {
+          resolve(stdout);
+        }
+      },
+    );
+  });
+}
+
+async function adbSafeAsync(args, timeoutMs = 15000) {
+  try {
+    return await adbAsync(args, timeoutMs);
+  } catch (err) {
+    return (err.stdout || '') + (err.stderr || '');
+  }
+}
+
+function sleep(ms) {
+  return new Promise(r => setTimeout(r, ms));
+}
+
+function capturePng(filename) {
+  fs.mkdirSync(SHOT_DIR, { recursive: true });
+  const localPath = path.join(SHOT_DIR, filename);
+  adb('shell', 'screencap', '-p', '/data/local/tmp/emu_plugin_cap.png');
+  adb('pull', '/data/local/tmp/emu_plugin_cap.png', localPath);
+  if (!fs.existsSync(localPath) || fs.statSync(localPath).size === 0) {
+    throw new Error(`Screenshot failed: ${localPath}`);
+  }
+  return localPath;
+}
+
+function isImeShown() {
+  return /\bmInputShown=true\b/.test(adbSafe('shell', 'dumpsys', 'input_method'));
+}
+
+function dismissImeIfShown() {
+  if (isImeShown()) {
+    adb('shell', 'input', 'keyevent', '4');
+    return true;
+  }
+  return false;
+}
+
+function isMainActivity(top) {
+  return Boolean(top && top.resumed && top.packageName === TARGET_PKG && top.className.endsWith('.MainActivity'));
+}
+
+function isCompanionActivity(top, simpleName) {
+  return Boolean(top && top.resumed && top.packageName === TARGET_PKG && top.className === `dev.rokbot.nativeapp.${simpleName}`);
+}
+
+async function dumpTopActivity() {
+  return parseTopActivityOutput(await adbSafeAsync(['shell', 'dumpsys', 'activity', 'top'], 10000));
+}
+
+async function waitForTopActivity(predicate, description, timeoutMs = 15000) {
+  const deadline = Date.now() + timeoutMs;
+  let lastTop = null;
+  while (Date.now() < deadline) {
+    lastTop = await dumpTopActivity();
+    if (predicate(lastTop)) return lastTop;
+    await sleep(300);
+  }
+  throw new Error(
+    `Timed out waiting for top activity (${description}). Last: activity=${lastTop?.activity} resumed=${lastTop?.resumed}`,
+  );
+}
+
+async function dumpUiXml() {
+  for (let i = 0; i < 3; i++) {
+    const out = await adbSafeAsync(
+      [
+        'shell',
+        'rm -f /data/local/tmp/uidump.xml && timeout 5 uiautomator dump /data/local/tmp/uidump.xml >/dev/null 2>&1 && cat /data/local/tmp/uidump.xml',
+      ],
+      7000,
+    );
+    const idx = out.indexOf('<?xml');
+    if (idx !== -1) return out.slice(idx);
+    await sleep(250);
+  }
+  return '';
+}
+
+async function waitForNode(predicate, description, timeoutMs = 15000) {
+  const deadline = Date.now() + timeoutMs;
+  let lastNodes = [];
+  let lastXml = '';
+  while (Date.now() < deadline) {
+    lastXml = await dumpUiXml();
+    lastNodes = parseNodes(lastXml);
+    const hit = lastNodes.find(predicate);
+    if (hit) return { node: hit, nodes: lastNodes, xml: lastXml };
+    await sleep(350);
+  }
+  const top = await dumpTopActivity();
+  const labels = lastNodes.map(n => n.text || n['content-desc']).filter(Boolean).slice(0, 35);
+  throw new Error(
+    `Timed out waiting for node (${description}) on ${top.activity}. Visible: ${JSON.stringify(labels)}`,
+  );
+}
+
+async function waitForCondition(predicate, description, timeoutMs = 12000, intervalMs = 250) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const val = await predicate();
+    if (val) return val;
+    await sleep(intervalMs);
+  }
+  throw new Error(`Timed out waiting for condition: ${description}`);
+}
+
+function tap(node) {
+  adb('shell', 'input', 'tap', String(node.cx), String(node.cy));
+}
+
+async function tapNodeWithScroll(predicate, description, timeoutMs = 15000) {
+  let res = await waitForNode(predicate, description, timeoutMs);
+  const rootRect = res.nodes[0]?.rect || { x1: 0, y1: 0, x2: 1080, y2: 1920 };
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const { node } = res;
+    const offscreenBottom = node.cy >= rootRect.y2 - 24 || (node['visible-to-user'] === 'false' && node.cy > rootRect.y2 * 0.65);
+    const offscreenTop = node.cy <= rootRect.y1 + 24;
+    if (!offscreenBottom && !offscreenTop) break;
+    const sx = Math.round((rootRect.x1 + rootRect.x2) / 2);
+    const yHigh = Math.round(rootRect.y1 + (rootRect.y2 - rootRect.y1) * 0.72);
+    const yLow = Math.round(rootRect.y1 + (rootRect.y2 - rootRect.y1) * 0.28);
+    if (offscreenBottom) {
+      adb('shell', 'input', 'swipe', String(sx), String(yHigh), String(sx), String(yLow), '300');
+    } else {
+      adb('shell', 'input', 'swipe', String(sx), String(yLow), String(sx), String(yHigh), '300');
+    }
+    await sleep(300);
+    res = await waitForNode(predicate, description, 5000);
+  }
+  tap(res.node);
+  return res;
+}
+
+function typeText(text) {
+  const escaped = text.replace(/ /g, '%s').replace(/([()&|;<>$`"'\\])/g, '\\$1');
+  adb('shell', 'input', 'text', escaped);
+}
+
+async function pairDeviceOnEmulator(hostUrl, launcherComponent) {
+  adb('shell', 'am', 'start', '-W', '-S', '-n', launcherComponent);
+  const launchTop = await waitForTopActivity(
+    t => (isMainActivity(t) || isCompanionActivity(t, 'PairingActivity')) && t.views.some(v => v.visible),
+    'MainActivity or PairingActivity launch',
+    20000,
+  );
+  if (isMainActivity(launchTop)) {
+    await sleep(1200);
+    let openedPairing = false;
+    const settled = await dumpTopActivity();
+    const ctas = settled.views
+      .filter(v => v.visible && v.clickable && v.rect.w > 200 && v.rect.h >= 60 && v.rect.h <= 280 && v.rect.y1 > 600)
+      .sort((a, b) => (b.rect.w * b.rect.h) - (a.rect.w * a.rect.h));
+    for (const cta of ctas.slice(0, 3)) {
+      tap(cta);
+      try {
+        await waitForTopActivity(t => isCompanionActivity(t, 'PairingActivity'), 'PairingActivity', 6000);
+        openedPairing = true;
+        break;
+      } catch {}
+    }
+    assert.ok(openedPairing, 'Onboarding CTA must open PairingActivity');
+  }
+
+  await waitForNode(n => n['content-desc'] === 'auth_mode_code_toggle', 'Pairing code toggle');
+  await tapNodeWithScroll(n => n['content-desc'] === 'auth_mode_code_toggle', 'Pairing code toggle');
+  await waitForNode(n => n['content-desc'] === 'pairing_code_input', 'pairing_code_input');
+
+  await tapNodeWithScroll(n => n['content-desc'] === 'host_url_input', 'host_url_input');
+  await sleep(150);
+  typeText(hostUrl);
+  if (dismissImeIfShown()) await sleep(200);
+
+  await tapNodeWithScroll(n => n['content-desc'] === 'pairing_code_input', 'pairing_code_input');
+  await sleep(150);
+  typeText('ABCDEF');
+  if (dismissImeIfShown()) await sleep(200);
+
+  await tapNodeWithScroll(n => n['content-desc'] === 'connect_pair_button', 'connect_pair_button');
+  await waitForTopActivity(
+    t => isMainActivity(t) && t.views.some(v => v.visible),
+    'Return to MainActivity after pairing',
+    15000,
+  );
+  await waitForCondition(async () => isBotsListReady(await dumpTopActivity()), 'Bots List ready', 15000);
+}
+
+async function run() {
+  assert.ok(fs.existsSync(PATCHED_APK_PATH), `Patched APK missing: ${PATCHED_APK_PATH}`);
+  adbSafe('logcat', '-c');
+
+  const host = new MockHostServer({
+    port: Number(process.env.MOCK_HOST_PORT || 19292),
+    pairingKey: 'ABCDEF',
+    publicUrl: 'http://127.0.0.1:19999',
+    realHostProtocol: true,
+  });
+  await host.start();
+  const port = host.actualPort;
+  const hostUrl = `http://127.0.0.1:${port}`;
+  console.log(`[PluginE2E] MockHostServer running at ${hostUrl}`);
+
+  try {
+    adb('reverse', `tcp:${port}`, `tcp:${port}`);
+    adbSafe('shell', 'am', 'force-stop', TARGET_PKG);
+    try {
+      adb('install', '-r', PATCHED_APK_PATH);
+    } catch {
+      adbSafe('uninstall', TARGET_PKG);
+      adb('install', PATCHED_APK_PATH);
+    }
+    adb('shell', 'pm', 'clear', TARGET_PKG);
+    adbSafe('shell', 'pm', 'grant', TARGET_PKG, 'android.permission.POST_NOTIFICATIONS');
+    adb('shell', 'pm', 'grant', TARGET_PKG, 'android.permission.RECORD_AUDIO');
+
+    const launcherComponent = resolveLauncherComponentFromApk(PATCHED_APK_PATH, TARGET_PKG)
+      || `${TARGET_PKG}/ai.x.grok.bot.MainActivity`;
+
+    console.log('[PluginE2E] 1. Pairing emulator with MockHostServer...');
+    await pairDeviceOnEmulator(hostUrl, launcherComponent);
+    assert.equal(host.devices.size, 1, 'Host must pair 1 device');
+
+    // Switch app locale AND explicitly select 简体中文 in RN Language settings so all Companion & WebView screens use Simplified Chinese immediately.
+    console.log(`[PluginE2E] 1b. Switching app locale & RN language to 简体中文 (${APP_LOCALE})...`);
+    adb('shell', 'cmd', 'locale', 'set-app-locales', TARGET_PKG, '--locales', APP_LOCALE);
+    await waitForCondition(
+      () => adbSafe('shell', 'cmd', 'locale', 'get-app-locales', TARGET_PKG).includes('zh-Hans-CN'),
+      'LocaleManager persisted zh-Hans-CN',
+      6000,
+    );
+    await sleep(600);
+    adb('shell', 'am', 'start', '-W', '-a', 'android.intent.action.VIEW', '-d', "'grokbot://app/v1/settings?id=language'", TARGET_PKG);
+    await sleep(1000);
+    // Tap "简体中文" row in RN Language picker (seen at y~610 on 1080x2400)
+    adb('shell', 'input', 'tap', '300', '610');
+    await sleep(600);
+    // Force-stop & cold-relaunch once so both RN JS i18n and Companion Localize observe Simplified Chinese from frame 0
+    adb('shell', 'am', 'force-stop', TARGET_PKG);
+    await sleep(500);
+    adb('shell', 'am', 'start', '-W', '-n', launcherComponent);
+    await waitForTopActivity(
+      t => isMainActivity(t) && t.views.some(v => v.visible) && t.raw.includes('zh_CN'),
+      'MainActivity relaunched with zh_CN config',
+      15000,
+    );
+    // Briefly open SettingsSheet once so RokBotBootstrap.observeAppLanguage sees "语言"/"账户"
+    const botsInitTop = await waitForCondition(async () => {
+      const top = await dumpTopActivity();
+      return isBotsListReady(top) ? top : null;
+    }, 'Chinese Bots List ready', 15000);
+    const avatarInitBtn = findTopLeftCornerButton(botsInitTop.views);
+    if (avatarInitBtn) {
+      tap(avatarInitBtn);
+      await sleep(700);
+      adb('shell', 'input', 'keyevent', '4');
+      await sleep(400);
+    }
+
+    // Intentionally seed an unreachable LAN-IP workbench link inside chat to verify:
+    // 1. CodingLinkCardOverlay converts it into a rich native Coding Task Card (hiding raw LAN IP)
+    // 2. Tapping it over an active Host/Tailcat tunnel still routes through PluginWorkbenchActivity cleanly!
+    const workbenchLink = 'http://192.168.31.88:18443/plugin-ui/coding-agents/?session=sess-e2e-1&machine=mac-studio-e2e';
+    const codingTranscript = host._getOrSeedTranscript('agent-coding');
+    codingTranscript.push({
+      kind: 'send-message',
+      id: 'msg-plugin-link-1',
+      seq: codingTranscript.length + 1,
+      streaming: false,
+      message: {
+        type: 'text',
+        content: `[打开编码工作台](${workbenchLink})`,
+      },
+      timestampMs: Date.now(),
+    });
+
+    // 2. Open Home `+` Chooser (`NewChatChooserSheet`) -> verify Plugins are NOT here (moved to Settings)
+    console.log('[PluginE2E] 2. Opening Home "+" NewChatChooserSheet...');
+    await sleep(600);
+    await tapNodeWithScroll(
+      n => n['content-desc'] === 'New Bot' || n['content-desc'] === '新建 Bot' || n['content-desc'] === '新建对话' || n['content-desc'] === 'New chat',
+      'Top-right New Bot (+) button',
+    );
+
+    const chooserRes = await waitForNode(n => n['content-desc'] === 'create_chooser_sheet', 'NewChatChooserSheet');
+    assert.ok(chooserRes.nodes.some(n => n['content-desc'] === 'create_chooser_new_bot'), 'Chooser has New Bot');
+    assert.ok(chooserRes.nodes.some(n => n['content-desc'] === 'create_chooser_new_group'), 'Chooser has New Group');
+    assert.ok(!chooserRes.nodes.some(n => n['content-desc'] === 'create_chooser_plugins'), 'Chooser must NOT contain Plugins');
+    assert.ok(!chooserRes.nodes.some(n => n['content-desc'] === 'create_chooser_coding_workbench'), 'Chooser must NOT contain Coding Workbench');
+    adb('shell', 'input', 'keyevent', '4');
+    await waitForTopActivity(t => isMainActivity(t), 'Dismiss NewChatChooserSheet', 6000);
+    await sleep(400);
+
+    // 3. Open Settings sheet -> verify `插件` row inside `rokbot` section -> tap to launch PluginsActivity
+    console.log('[PluginE2E] 3. Opening Settings -> 插件 -> PluginsActivity...');
+    const homeTop = await waitForCondition(async () => {
+      const t = await dumpTopActivity();
+      return isBotsListReady(t) ? t : null;
+    }, 'Bots List ready before Settings', 10000);
+    const avatarBtn = findTopLeftCornerButton(homeTop.views);
+    assert.ok(avatarBtn, 'Top-left avatar button must exist');
+    tap(avatarBtn);
+    await sleep(900);
+
+    await waitForNode(
+      n => n.text === '插件' || n['content-desc'] === '插件',
+      'Settings sheet "插件" row in rokbot section',
+      12000,
+    );
+    capturePng('android-plugin-zh-settings.png');
+    await tapNodeWithScroll(
+      n => n.text === '插件' || n['content-desc'] === '插件',
+      'Settings sheet "插件" row',
+      8000,
+    );
+
+    await waitForTopActivity(t => isCompanionActivity(t, 'PluginsActivity'), 'PluginsActivity from Settings', 10000);
+    await waitForCondition(
+      () => host.requestLogs.some(r => r.method === 'GET' && r.pathname === '/local/plugins'),
+      'GET /local/plugins from PluginsActivity',
+    );
+    await waitForNode(n => n['content-desc'] === 'plugins_experimental_notice', 'Experimental Marketplace hero card');
+    await waitForNode(n => n['content-desc'] === 'plugin_filter_all', 'Category filter pills');
+    await waitForNode(n => n['content-desc'] === 'plugin_icon_coding-agents', 'Coding Agents plugin icon');
+    await waitForNode(n => n['content-desc'] === 'plugin_icon_cua', 'CUA Driver plugin icon');
+    await waitForNode(n => n['content-desc'] === 'plugin_card_coding-agents', 'Coding Agents plugin card');
+    await waitForNode(n => n['content-desc'] === 'plugin_card_cua', 'CUA Driver plugin card');
+    await waitForNode(n => (n.text || '').includes('Antigravity'), 'Detected engines chip');
+    await waitForNode(n => n['content-desc'] === 'open_coding_workbench_button', 'Open Coding Workbench CTA');
+    capturePng('android-plugin-zh-plugins.png');
+    console.log('[PluginE2E] 3b. Beautified Plugins Marketplace with icons verified & captured.');
+
+    // 4. Tap "Open Coding Workbench" -> Fullscreen PluginWorkbenchActivity WebView + loopback proxy + SSE + POST commands
+    console.log('[PluginE2E] 4. Opening Orca Coding Workbench in fullscreen PluginWorkbenchActivity...');
+    const logIdxBeforeWb = host.requestLogs.length;
+    await tapNodeWithScroll(n => n['content-desc'] === 'open_coding_workbench_button', 'Open Coding Workbench CTA');
+    await waitForTopActivity(t => isCompanionActivity(t, 'PluginWorkbenchActivity'), 'PluginWorkbenchActivity');
+
+    await waitForCondition(
+      () => {
+        const logs = host.requestLogs.slice(logIdxBeforeWb);
+        const hasHtml = logs.some(r => r.method === 'GET' && r.pathname === '/plugin-ui/coding-agents/');
+        const hasJs = logs.some(r => r.method === 'GET' && r.pathname === '/plugin-ui/coding-agents/app.js');
+        const hasSse = logs.some(r => r.method === 'GET' && r.pathname === '/local/plugins/events');
+        const hasCmd = host.pluginCommands.some(c => c.command === 'sessions.list');
+        return hasHtml && hasJs && hasSse && hasCmd;
+      },
+      'Orca SPA assets, SSE /local/plugins/events, and POST sessions.list command via loopback proxy',
+      20000,
+    );
+    await waitForCondition(
+      () => host.pluginCommands.some(c => c.command === 'sessions.get'),
+      'Orca auto-selected sess-e2e-1 via sessions.get',
+      10000,
+    );
+    await sleep(900);
+    const wbNodes = parseNodes(await dumpUiXml());
+    const errOverlay = wbNodes.find(
+      n => n['content-desc'] === 'plugin_workbench_message' && n['visible-to-user'] === 'true' && (n.text || '').trim().length > 0,
+    );
+    assert.equal(errOverlay, undefined, `PluginWorkbenchActivity must not show error overlay: ${errOverlay?.text}`);
+    capturePng('android-plugin-zh-workbench.png');
+    console.log('[PluginE2E] 4b. Orca Coding Workbench rendered live in fullscreen Android WebView!');
+
+    // Close PluginWorkbenchActivity & PluginsActivity & Settings -> return to MainActivity
+    adb('shell', 'input', 'keyevent', '4');
+    await waitForTopActivity(t => isCompanionActivity(t, 'PluginsActivity'), 'Return to PluginsActivity', 8000);
+    adb('shell', 'input', 'keyevent', '4');
+    await waitForTopActivity(t => isMainActivity(t), 'Return to MainActivity', 8000);
+    // Dismiss SettingsSheet if still open
+    await sleep(400);
+    const afterSettingsNodes = parseNodes(await dumpUiXml());
+    if (afterSettingsNodes.some(n => n.text === '插件' || n.text === '连接与诊断')) {
+      adb('shell', 'input', 'keyevent', '4');
+      await sleep(400);
+    }
+
+    // 5. Real in-chat `/plugin-ui/coding-agents/?session=sess-e2e-1&machine=mac-studio-e2e` link card ->
+    //    Floating Drawer (`PluginWorkbenchSheetActivity`) -> Expand to Fullscreen (`完整页面`)
+    console.log('[PluginE2E] 5. Opening agent-coding chat -> Coding Task Card -> Floating Drawer -> Fullscreen expand...');
+    adb('shell', 'am', 'start', '-W', '-a', 'android.intent.action.VIEW', '-d', 'rokbot-local://agent/agent-coding', TARGET_PKG);
+    await waitForTopActivity(t => isMainActivity(t) && t.views.some(v => v.visible), 'MainActivity agent-coding chat', 12000);
+    await sleep(1600);
+
+    const cmdCountBeforeChatLink = host.pluginCommands.length;
+    const isLinkCardView = v =>
+      v.visible &&
+      v.clickable &&
+      v.rect.x1 <= 120 &&
+      v.rect.w >= 450 &&
+      v.rect.w <= 950 &&
+      v.rect.h >= 120 &&
+      v.rect.h <= 280 &&
+      ((v.rect.y1 >= 1200 && v.rect.y2 <= 2120) || (v.rect.y1 >= 300 && v.rect.y2 <= 950));
+    const chatTop = await waitForCondition(async () => {
+      const top = await dumpTopActivity();
+      return top.views.some(isLinkCardView) ? top : null;
+    }, 'In-chat Coding Task Card in RN transcript', 12000);
+    const linkCandidates = chatTop.views
+      .filter(isLinkCardView)
+      .map(v => ({
+        cx: v.cx,
+        // Chat transcript FlatList renders inverted (scaleY = -1) in RN; mirror Y back to screen space.
+        cy: v.rect.y1 < 1000 ? 2400 - v.cy : v.cy,
+      }));
+    capturePng('android-plugin-zh-chat-card.png');
+
+    let openedDrawer = false;
+    for (const cand of linkCandidates.slice(0, 6)) {
+      tap(cand);
+      try {
+        await waitForTopActivity(
+          t => isCompanionActivity(t, 'PluginWorkbenchSheetActivity'),
+          'PluginWorkbenchSheetActivity floating drawer from in-chat link',
+          4000,
+        );
+        openedDrawer = true;
+        break;
+      } catch {
+        const cur = await dumpTopActivity();
+        if (!isMainActivity(cur)) {
+          adb('shell', 'input', 'keyevent', '4');
+          await waitForTopActivity(t => isMainActivity(t), 'Restore chat screen', 6000);
+        }
+      }
+    }
+    assert.ok(openedDrawer, 'Tapping in-chat /plugin-ui/coding-agents/ card must open PluginWorkbenchSheetActivity floating drawer');
+
+    await waitForCondition(
+      () => host.pluginCommands.slice(cmdCountBeforeChatLink).some(c => c.command === 'sessions.get' && c.args?.sessionId === 'sess-e2e-1'),
+      'Floating drawer loads target session sess-e2e-1',
+      15000,
+    );
+    await waitForNode(n => n['content-desc'] === 'workbench_drawer_scrim', 'Floating drawer scrim');
+    await waitForNode(n => n['content-desc'] === 'workbench_drawer_handle', 'Floating drawer drag handle');
+    await waitForNode(n => n['content-desc'] === 'expand_workbench_fullscreen', 'Expand to Fullscreen button');
+    await sleep(900);
+    capturePng('android-plugin-zh-drawer.png');
+    console.log('[PluginE2E] 5b. Floating workbench drawer verified & captured!');
+
+    // 6. Tap "完整页面" inside drawer -> expands seamlessly in-place to full screen without reloading
+    console.log('[PluginE2E] 6. Expanding drawer into full-screen workbench...');
+    await tapNodeWithScroll(n => n['content-desc'] === 'expand_workbench_fullscreen', 'Expand to Fullscreen button');
+    await waitForNode(n => n['content-desc'] === 'open_plugins_from_workbench', 'Plugins pill visible after fullscreen expand');
+    const expandedNodes = parseNodes(await dumpUiXml());
+    assert.equal(
+      expandedNodes.find(n => n['content-desc'] === 'expand_workbench_fullscreen'),
+      undefined,
+      'Expand button must hide after expanding to fullscreen',
+    );
+    const expandedErr = expandedNodes.find(
+      n => n['content-desc'] === 'plugin_workbench_message' && n['visible-to-user'] === 'true' && (n.text || '').trim().length > 0,
+    );
+    assert.equal(expandedErr, undefined, 'Expanded fullscreen view must have zero WebView errors');
+    await sleep(500);
+    capturePng('android-plugin-zh-session.png');
+    console.log('[PluginE2E] 6b. Seamless drawer -> fullscreen expansion verified & captured!');
+
+    // 7. Logcat safety checks
+    const logs = adbSafe('logcat', '-d');
+    assert.ok(!logs.includes('FATAL EXCEPTION'), 'Logcat must have zero FATAL EXCEPTION crashes');
+    assert.ok(!/^\S+\s+\S+\s+\d+\s+\d+\s+E\s+ReactNativeJS\b/m.test(logs), 'Logcat must have zero E ReactNativeJS errors');
+
+    // Clean check of notifications dump helper export
+    assert.equal(typeof extractActiveNotificationsText(''), 'string');
+
+    console.log('\n[PluginE2E] ALL ANDROID EMULATOR PLUGIN E2E CHECKS PASSED.');
+  } finally {
+    adbSafe('reverse', '--remove', `tcp:${port}`);
+    await host.stop();
+  }
+}
+
+run().catch(err => {
+  console.error('[PluginE2E FAILURE]', err);
+  process.exit(1);
+});

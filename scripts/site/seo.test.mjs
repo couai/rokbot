@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFile, access } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { transformToEnglish } from './generate-en.mjs';
+import { transformToEnglish, transformChangelogToEnglish } from './generate-en.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const siteDir = resolve(root, 'site');
@@ -56,14 +56,33 @@ test('site/index.html has complete SEO, hreflang, llms.txt, and Schema.org @grap
   assert.equal(faqNode.mainEntity.length, 10);
   assert.equal(faqCards.length, 10);
 
-  // Gallery counts match section copy (17 phone + 18 desktop = 35)
-  assert.equal((html.match(/<figure class="phone-card">/g) || []).length, 17);
-  assert.equal((html.match(/<figure class="desktop-card\b/g) || []).length, 18);
-  assert.equal((html.match(/data-cat="desktop"/g) || []).length, 8);
+  // Gallery counts match section copy (19 mobile + 22 desktop = 41)
+  assert.equal((html.match(/<figure class="phone-card">/g) || []).length, 19);
+  assert.equal((html.match(/<figure class="desktop-card\b/g) || []).length, 22);
+  assert.equal((html.match(/data-cat="desktop"/g) || []).length, 12);
   assert.equal((html.match(/data-cat="admin"/g) || []).length, 10);
 
   // Comparison table present
   assert.match(html, /class="compare-table"/);
+
+  // Homepage focuses on features only: no chronological whatsnew sections inline, links to /changelog/
+  assert.equal((html.match(/id="whatsnew/g) || []).length, 0, 'Homepage should keep changelogs out of index.html');
+  assert.match(html, /id="features"/);
+  assert.match(html, /href="\/changelog\/"/);
+});
+
+test('site/changelog/index.html and site/en/changelog/index.html stay in sync and cover releases', async () => {
+  const [zhCh, enCh] = await Promise.all([readSite('changelog/index.html'), readSite('en/changelog/index.html')]);
+  assert.equal(enCh, transformChangelogToEnglish(zhCh), 'site/en/changelog/index.html is out of sync; run generate-en.mjs');
+  assert.match(zhCh, /<html lang="zh-CN" data-lang="zh" data-page="changelog">/);
+  assert.match(enCh, /<html lang="en" data-lang="en" data-page="en-changelog">/);
+  assert.equal((zhCh.match(/<h1\b/g) || []).length, 1);
+  assert.equal((enCh.match(/<h1\b/g) || []).length, 1);
+  assert.equal((enCh.match(/<span lang="zh">/g) || []).length, 0);
+  for (const id of ['v2026-12-07', 'v2026-12-06', 'v2026-12-05', 'v2026-12-03', 'v2026-12-01', 'v2026-11-27']) {
+    assert.match(zhCh, new RegExp(`id="${id}"`));
+    assert.match(enCh, new RegExp(`id="${id}"`));
+  }
 });
 
 test('site/en/index.html is in sync with site/index.html and contains pure English SEO metadata', async () => {
@@ -93,18 +112,19 @@ test('site/en/index.html is in sync with site/index.html and contains pure Engli
 });
 
 test('all local asset references in index.html and en/index.html exist under site/', async () => {
-  for (const page of ['index.html', 'en/index.html']) {
+  for (const page of ['index.html', 'en/index.html', 'changelog/index.html', 'en/changelog/index.html']) {
     const html = await readSite(page);
     const matches = html.matchAll(/(?:src|href|data-lightbox-src|data-mp4|data-poster|data-teaser)="(\/[^"#?]+(?:\?[^"]*)?)"/g);
     const checked = new Set();
     for (const m of matches) {
       const path = m[1];
-      if (path === '/' || path === '/en/') continue;
+      if (path === '/' || path === '/en/' || path === '/changelog/' || path === '/en/changelog/') continue;
       if (checked.has(path)) continue;
       checked.add(path);
       await assert.doesNotReject(() => assertExistsInSite(path), `Missing asset referenced in ${page}: ${path}`);
     }
-    assert.ok(checked.size > 20, `Expected >20 local asset references in ${page}`);
+    const minExpected = page.includes('changelog') ? 5 : 20;
+    assert.ok(checked.size > minExpected, `Expected >${minExpected} local asset references in ${page}`);
   }
 });
 

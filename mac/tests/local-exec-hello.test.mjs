@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { deferHelloUntilWelcome } from '../clients/desktop/local-exec.mjs';
+import { createDecideLocalUse, deferHelloUntilWelcome } from '../clients/desktop/local-exec.mjs';
 
 function makeFakeProvider() {
   const posted = [];
@@ -86,4 +86,40 @@ test('deferHelloUntilWelcome cancels pending hello and fallback timer when strea
   await assert.rejects(() => provider.streamRequests(), /stream aborted/);
   await new Promise((r) => setTimeout(r, 50));
   assert.equal(posted.length, 0);
+});
+
+test('createDecideLocalUse allows use-app when permission is always while delegating ask, never, and non-app actions', async () => {
+  let perm = 'always';
+  const delegated = [];
+  const decide = createDecideLocalUse({
+    getPermission: () => perm,
+    approvalsPath: '/tmp/a.json',
+    retirementsPath: '/tmp/r.json',
+    standingGrantsPath: '/tmp/s.json',
+    originalDecide: async args => {
+      delegated.push(args);
+      if (args.permission === 'never') return { kind: 'deny' };
+      return { kind: 'ask' };
+    },
+  });
+
+  // Always allow permits use-app directly without hitting subject-scoped ask prompt
+  assert.deepEqual(await decide({ describes: { action: 'use-app', target: 'com.google.antigravity' } }), { kind: 'allow' });
+  assert.equal(delegated.length, 0);
+
+  // Ask still delegates to upstream prompt
+  perm = 'ask';
+  assert.deepEqual(await decide({ describes: { action: 'use-app', target: 'com.google.antigravity' } }), { kind: 'ask' });
+  assert.equal(delegated.length, 1);
+
+  // Never still denies
+  perm = 'never';
+  assert.deepEqual(await decide({ describes: { action: 'use-app', target: 'com.google.antigravity' } }), { kind: 'deny' });
+  assert.equal(delegated.length, 2);
+
+  // Other actions always delegate even when permission is always
+  perm = 'always';
+  assert.deepEqual(await decide({ describes: { action: 'run-command', target: 'ls' } }), { kind: 'ask' });
+  assert.equal(delegated.length, 3);
+  assert.equal(delegated[2].permission, 'always');
 });

@@ -108,7 +108,8 @@
     if (!panel) return false;
     if (panel.classList?.contains('rokbot-sug-page-open')
       || panel.classList?.contains('rokbot-about-page-open')
-      || panel.classList?.contains('rokbot-proactive-page-open')) {
+      || panel.classList?.contains('rokbot-proactive-page-open')
+      || panel.classList?.contains('rokbot-plugins-page-open')) {
       return false;
     }
     if (nav) {
@@ -254,7 +255,8 @@
       el === page
       || el?.classList?.contains('rokbot-about-page')
       || el?.classList?.contains('rokbot-sug-page')
-      || el?.classList?.contains('rokbot-proactive-page'),
+      || el?.classList?.contains('rokbot-proactive-page')
+      || el?.classList?.contains('rokbot-plugins-page'),
     );
     const findOfficialParts = panel => {
       const children = [...(panel?.children || [])].filter(el => !isInjectedPage(el));
@@ -528,6 +530,11 @@
         target.closest('[data-rokbot-about-settings]')
         || target.closest('[data-rokbot-about-page]')
         || target.closest('[data-rokbot-about-nav]')
+        || target.closest('[data-rokbot-plugins-page]')
+        || target.closest('[data-rokbot-plugins-nav]')
+        || target.closest('[data-rokbot-plugin-settings]')
+        || target.closest('[data-rokbot-coding-entry]')
+        || target.closest('[data-rokbot-coding-card]')
         || target.closest('.rokbot-settings-nav-host')
         || target.closest('[data-rokbot-proactive-page]')
         || target.closest('[data-rokbot-proactive-nav]')

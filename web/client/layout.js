@@ -1550,7 +1550,7 @@ function closeChooserSheet() {
 function isHeaderNewBotButton(button) {
   return Boolean(button)
     && Boolean(button.closest('.sand-agents-sidebar__new-actions'))
-    && !button.closest('.rokbot-list-mode-toggle, .sand-agents-sidebar__collapse, .sand-agents-sidebar__search, [data-rokbot-group-create="1"]');
+    && !button.closest('.rokbot-list-mode-toggle, .sand-agents-sidebar__collapse, .sand-agents-sidebar__search, [data-rokbot-group-create="1"], [data-rokbot-coding-entry="1"]');
 }
 
 /** Extracts display name and avatar initial from an account trigger button without duplicating the avatar disc text. */
@@ -1592,6 +1592,14 @@ function openChooserSheet(newBotTrigger) {
           </span>
           <span class="rokbot-chooser-chevron">${CHEVRON_ICON}</span>
         </button>
+        <button type="button" class="rokbot-chooser-row" data-chooser-action="coding-workbench">
+          <span class="rokbot-chooser-icon"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><polyline points="7 9 10 12 7 15"/><line x1="12" y1="15" x2="17" y2="15"/></svg></span>
+          <span class="rokbot-chooser-row-text">
+            <span class="rokbot-chooser-row-title">${zh ? '本地编码工作台' : 'Coding Workbench'}</span>
+            <span class="rokbot-chooser-row-sub">${zh ? '管理本机 Antigravity / Claude Code / Codex 会话' : 'Monitor & take over local Antigravity, Claude Code & Codex'}</span>
+          </span>
+          <span class="rokbot-chooser-chevron">${CHEVRON_ICON}</span>
+        </button>
       </div>
     </div>
   `;
@@ -1610,6 +1618,10 @@ function openChooserSheet(newBotTrigger) {
     const groupBtn = document.querySelector('button[data-rokbot-group-create="1"]');
     if (groupBtn) runBypassed(() => triggerClick(groupBtn));
     else globalThis.RokBotGroupCreate?.open?.();
+  });
+  backdrop.querySelector('[data-chooser-action="coding-workbench"]').addEventListener('click', () => {
+    closeChooserSheet();
+    window.open(new URL('/plugin-ui/coding-agents/', location.origin).href, '_blank', 'noopener,noreferrer');
   });
   document.body.appendChild(backdrop);
   phone.chooserEl = backdrop;
@@ -1761,6 +1773,10 @@ function findOfficialSettingsTab(layout, key) {
   if (cleanKey === 'about') {
     const aboutNav = layout.querySelector('[data-rokbot-about-nav="1"]');
     if (aboutNav) return aboutNav;
+  }
+  if (cleanKey === 'plugins' || cleanKey === 'cua-driver' || cleanKey === 'coding-agents') {
+    const pluginsNav = layout.querySelector('[data-rokbot-plugins-nav="1"]');
+    if (pluginsNav) return pluginsNav;
   }
   const navButtons = [...layout.querySelectorAll('.sand-settings-nav__item')];
   const byAria = navButtons.find(btn => btn.getAttribute('aria-controls') === `sand-settings-panel-${cleanKey}`);

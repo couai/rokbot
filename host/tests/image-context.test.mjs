@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   OMITTED_IMAGE_NOTE,
   estimateImageTokens,
+  isCuaToolName,
   optimizeMessageImages,
   pruneHistoricalImages,
   readImageDimensions,
@@ -616,6 +617,74 @@ test('catalogContextPolicy scales summaryThresholdTokens proportionally for 1M a
     summaryThresholdTokens: 96_000,
     contextSource: 'provider',
   });
+});
+
+test('optimizeMessageImages preserves CUA screenshots up to 1920px / 512KB while still capping generic Screenshot', async () => {
+  resetImageCache();
+  assert.equal(isCuaToolName('local_mac_abc123-cua_get_window_state'), true);
+  assert.equal(isCuaToolName('cua_click'), true);
+  assert.equal(isCuaToolName('Screenshot'), false);
+
+  const makePng = (width, height, byteLen) => {
+    const buf = Buffer.alloc(byteLen, 0x33);
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(buf, 0);
+    buf.write('IHDR', 12, 'ascii');
+    buf.writeUInt32BE(width, 16);
+    buf.writeUInt32BE(height, 20);
+    return buf.toString('base64');
+  };
+
+  // 1280x800, 100KB: generic Screenshot compresses, CUA stays untouched
+  const midPng = makePng(1280, 800, 100 * 1024);
+  // 2560x1600, 100KB: exceeds CUA 1920px bound, so CUA compresses with q=90 / maxDim=1920
+  const hugePng = makePng(2560, 1600, 100 * 1024);
+
+  const seen = [];
+  const compressImage = async (_bytes, opts) => {
+    seen.push({ maxDimension: opts.maxDimension, jpegQuality: opts.jpegQuality, maxImageBytes: opts.maxImageBytes });
+    return { bytes: Buffer.from('jpeg-out'), mimeType: 'image/jpeg', origWidth: 2560, origHeight: 1600, width: 1920, height: 1200 };
+  };
+
+  const messages = [
+    { role: 'user', content: 'check' },
+    {
+      role: 'tool',
+      content: [
+        {
+          type: 'tool-result',
+          toolCallId: 'c_cua_mid',
+          toolName: 'local_mac_abc123-cua_get_window_state',
+          result: 'ok',
+          experimental_content: [{ type: 'image', data: midPng, mimeType: 'image/png' }],
+        },
+        {
+          type: 'tool-result',
+          toolCallId: 'c_generic_mid',
+          toolName: 'Screenshot',
+          result: 'ok',
+          experimental_content: [{ type: 'image', data: midPng, mimeType: 'image/png' }],
+        },
+        {
+          type: 'tool-result',
+          toolCallId: 'c_cua_huge',
+          toolName: 'local_win_xyz-cua_get_desktop_state',
+          result: 'ok',
+          experimental_content: [{ type: 'image', data: hugePng, mimeType: 'image/png' }],
+        },
+      ],
+    },
+    { role: 'assistant', content: [{ type: 'text', text: 'done' }] },
+  ];
+
+  const out = await optimizeMessageImages(messages, { compressImage });
+  assert.equal(out[1].content[0].experimental_content[0].mimeType, 'image/png');
+  assert.equal(out[1].content[0].experimental_content[0].data, midPng);
+  assert.equal(out[1].content[1].experimental_content[0].mimeType, 'image/jpeg');
+  assert.equal(out[1].content[2].experimental_content[0].mimeType, 'image/jpeg');
+  assert.deepEqual(seen, [
+    { maxDimension: 1024, jpegQuality: 72, maxImageBytes: 160 * 1024 },
+    { maxDimension: 1920, jpegQuality: 90, maxImageBytes: 512 * 1024 },
+  ]);
 });
 
 test('optimizeMessageImages enforces current-turn API safety guardrail (2048px / 3.5MB / q88) and env overrides', async () => {

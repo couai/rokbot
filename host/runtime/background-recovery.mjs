@@ -281,7 +281,7 @@ export function buildNoticePrompt(items, now) {
     '',
     items.map(({ entry, notice }) => describeNotice(entry, notice, now)).join('\n\n'),
     '',
-    'The user cannot see this report. When you tell them something, lead with the concrete task, not a bare pronoun. Keep your status current.',
+    'The user cannot see this report. When you tell them something, lead with the concrete task, not a bare pronoun. Keep your status current and sync any changed steps with UpdateTrackedTasks.',
   ].join('\n');
 }
 
@@ -318,7 +318,7 @@ function fallbackCompletionPrompt(completions) {
     '',
     blocks.join('\n\n'),
     '',
-    'Pick the work back up: review the result(s), then either keep going or wrap up. If this result is new and relevant to the user, or the user asked to be told when it finished, tell them with a SendToUser. If it is stale or a duplicate, stay silent.',
+    'Pick the work back up: review the result(s), then either keep going or wrap up. Update any affected tracked steps with UpdateTrackedTasks. If this result is new and relevant to the user, or the user asked to be told when it finished, tell them with a SendToUser. If it is stale or a duplicate, stay silent.',
   ].join('\n');
 }
 
@@ -327,11 +327,33 @@ function clipCompletion(completion) {
   return { ...completion, result: `${completion.result.slice(0, RESULT_MAX - 1)}…` };
 }
 
+/** The local group room a runner is taking a member turn in right now, if any (local-harness-bridge). */
+function roomOfRunner(runner) {
+  try {
+    return nonEmpty(runner?.rokbotGroupRoomId?.());
+  } catch {
+    return undefined;
+  }
+}
+
+/** Entries grouped by the room they were started in ('' for the bot's 1:1 chat), in first-seen order. */
+function byRoom(entries) {
+  const groups = new Map();
+  for (const entry of entries) {
+    const roomId = entry.roomId ?? '';
+    if (!groups.has(roomId)) groups.set(roomId, []);
+    groups.get(roomId).push(entry);
+  }
+  return groups;
+}
+
 /**
  * @param {object} deps
  * @param {string} deps.filePath           host-pending-wakes.json path
- * @param {(agentId: string, prompt: string, info: {source: string}) => Promise<string>} deps.deliver
- *        runs a hidden wake turn for the bot; resolves 'delivered' | 'superseded' | 'paused' | 'cancelled'
+ * @param {(agentId: string, prompt: string, info: {source: string, roomId?: string}) => Promise<string>} deps.deliver
+ *        runs a hidden wake turn for the bot; resolves 'delivered' | 'superseded' | 'paused' | 'cancelled'.
+ *        `roomId` names the local group room the work was started in (during a member's room turn):
+ *        the wake belongs in that room, not in the bot's 1:1 chat.
  * @param {() => boolean} [deps.isReady]   local turns may run (resume-ownership released, inference ready)
  * @param {(agentId: string) => boolean} [deps.isAgentGone]
  * @param {(agentId: string) => Promise<object|undefined>} [deps.getRunner] runner for re-watching shells
@@ -378,6 +400,84 @@ export class BackgroundRecovery {
     this.detachedLogged = new Set();
     this.lastSummaryAtMs = 0;
     this.tickCount = 0;
+    this.listeners = new Set();
+  }
+
+  subscribe(listener) {
+    if (typeof listener !== 'function') return () => {};
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  notifyChange(agentId) {
+    if (this.disposed || !agentId) return;
+    for (const listener of [...this.listeners]) {
+      try {
+        listener(agentId);
+      } catch {}
+    }
+  }
+
+  getLiveWork(agentId = null) {
+    const now = this.now();
+    const out = [];
+    for (const entry of this.store.list()) {
+      if (!entry || entry.hostBootId !== this.bootId || entry.status !== 'running') continue;
+      if (agentId && entry.agentId !== agentId) continue;
+      const startedAtMs = Number(entry.startedAtMs || entry.markedAtMs || now);
+      const lastProgressAtMs = Number(entry.lastProgressAtMs || startedAtMs);
+      out.push({
+        agentId: entry.agentId,
+        kind: entry.kind,
+        workId: entry.workId,
+        title: entry.title || entry.workId,
+        status: entry.status,
+        startedAtMs,
+        lastProgressAtMs,
+        elapsedMs: Math.max(0, now - startedAtMs),
+        toolCallCount: Number(entry.toolCallCount || 0),
+        lastActivity: entry.lastActivity || '',
+        stalled: Boolean(entry.pendingNotice?.type === 'stall' || (entry.stallNotices ?? 0) > 0),
+      });
+    }
+    return out;
+  }
+
+  abortWorker(agentId, workId) {
+    if (!agentId || !workId) return { ok: false, reason: 'invalid-args', workId: workId ?? '' };
+    const entry = this.store.list().find(
+      (item) => item && item.agentId === agentId && item.workId === workId && (item.kind === 'subagent' || item.kind === 'shell'),
+    );
+    if (!entry) return { ok: false, reason: 'not-found', workId };
+    const key = keyOf(entry);
+    const live = this.live.get(key);
+    let abortedLive = false;
+    if (live?.runner) {
+      try {
+        if (entry.kind === 'subagent') {
+          if (typeof live.runner.abortSubagent === 'function') {
+            live.runner.abortSubagent(workId);
+            abortedLive = true;
+          } else if (typeof live.runner.subagents?.abort === 'function') {
+            live.runner.subagents.abort(workId);
+            abortedLive = true;
+          }
+        } else if (entry.kind === 'shell') {
+          if (typeof live.runner.abortBackgroundShell === 'function') {
+            live.runner.abortBackgroundShell(workId);
+            abortedLive = true;
+          } else if (typeof live.runner.killBackgroundShell === 'function') {
+            live.runner.killBackgroundShell(workId);
+            abortedLive = true;
+          }
+        }
+      } catch {}
+    }
+    this.live.delete(key);
+    this.orphanSince.delete(key);
+    this.store.remove(key);
+    this.notifyChange(agentId);
+    return { ok: true, abortedLive, workId };
   }
 
   debug(line) {
@@ -486,6 +586,7 @@ export class BackgroundRecovery {
     const key = pendingWakeKey(agentId, event.kind, workId);
     const now = this.now();
     const existing = this.store.get(key);
+    const roomId = roomOfRunner(runner) ?? existing?.roomId;
     // A resumed subagent re-arms the id it settled under: drop the old result and retry state so the
     // delivery of that result does not remove the new run's marker, and a restart does not replay it.
     const {
@@ -505,6 +606,7 @@ export class BackgroundRecovery {
       ...(event.subagentType ? { subagentType: event.subagentType } : {}),
       ...(event.automationRunUuid ? { automationRunUuid: event.automationRunUuid } : {}),
       ...(event.quietOrigin ? { quietOrigin: event.quietOrigin } : {}),
+      ...(roomId ? { roomId } : {}),
       status: 'running',
       hostBootId: this.bootId,
       lastSeenAtMs: now,
@@ -516,6 +618,7 @@ export class BackgroundRecovery {
     this.orphanSince.delete(key);
     this.detachedLogged.delete(key);
     this.debug(`[rokbot:background] tracking ${event.kind} ${workId} for ${agentId}${existing ? ' (re-armed)' : ''}`);
+    this.notifyChange(agentId);
   }
 
   noteDispatch(runner, agentId, params) {
@@ -544,6 +647,7 @@ export class BackgroundRecovery {
     if (!entry || entry.status !== 'running' || entry.kind !== 'subagent' || parentTurnActive || runner === undefined || this.shuttingDown) {
       this.store.remove(key);
       if (entry) this.log(`[rokbot:background] ${event.kind} ${event.workId} of ${event.parentAgentId} was stopped by its parent; no wake`);
+      this.notifyChange(event.parentAgentId);
       return;
     }
     this.log(`[rokbot:background] ${event.kind} ${event.workId} of ${event.parentAgentId} was stopped outside its parent's turn; waking the parent`);
@@ -603,8 +707,10 @@ export class BackgroundRecovery {
     });
     if (this.isAgentGone(agentId)) {
       this.store.remove(key);
+      this.notifyChange(agentId);
       return;
     }
+    this.notifyChange(agentId);
     this.queueDelivery(agentId);
   }
 
@@ -635,17 +741,21 @@ export class BackgroundRecovery {
       prompt: clip(prompt, 1500),
       requestSource: options?.requestSource ?? 'turn',
       ...(options?.hidden ? { hidden: true } : {}),
+      ...(roomOfRunner(runner) ? { roomId: roomOfRunner(runner) } : {}),
       status: 'running',
       hostBootId: this.bootId,
       lastSeenAtMs: now,
     });
     const key = keyOf(entry);
     this.live.set(key, { runner, missingSinceMs: undefined });
+    this.notifyChange(agentId);
     return key;
   }
 
   endTurn(key, result) {
     if (!key) return;
+    const entry = this.store.get(key);
+    const agentId = entry?.agentId;
     this.live.delete(key);
     if (this.shuttingDown) {
       this.markInterrupted(key, 'host-stop');
@@ -656,6 +766,7 @@ export class BackgroundRecovery {
       return;
     }
     this.store.remove(key);
+    this.notifyChange(agentId);
   }
 
   /** Sweep work the previous Host process left behind. */
@@ -728,9 +839,13 @@ export class BackgroundRecovery {
     const now = this.now();
     const ready = deliver && this.ready();
     const notify = new Set();
+    const changedAgents = new Set();
     const seen = [];
     this.tickCount++;
-    if (deliver) for (const agentId of this.adoptOrphans(now)) notify.add(agentId);
+    if (deliver) for (const agentId of this.adoptOrphans(now)) {
+      notify.add(agentId);
+      changedAgents.add(agentId);
+    }
     for (const [key, live] of this.live) {
       const entry = this.store.get(key);
       if (!entry) {
@@ -738,7 +853,7 @@ export class BackgroundRecovery {
         continue;
       }
       if (entry.kind === 'turn') {
-        this.recordTurnProgress(key, entry, live.runner, now);
+        if (this.recordTurnProgress(key, entry, live.runner, now)) changedAgents.add(entry.agentId);
         continue;
       }
       if (entry.kind !== 'subagent' || entry.status !== 'running') {
@@ -767,6 +882,7 @@ export class BackgroundRecovery {
             this.store.patch(key, { pendingNotice: { type: 'vanished', atMs: now, reason: 'its runner no longer has it running and no result was delivered' } }, { flush: false });
             this.log(`[rokbot:background] subagent ${entry.workId} of ${entry.agentId} vanished without a result (missing for ${formatDuration(now - live.missingSinceMs)}); waking the parent`);
             notify.add(entry.agentId);
+            changedAgents.add(entry.agentId);
           }
           continue;
         }
@@ -775,7 +891,10 @@ export class BackgroundRecovery {
         live.missingSinceMs = undefined;
         this.store.patch(key, { lastSeenAtMs: now }, { flush: false });
         seen.push(`${entry.workId.slice(-8)}:${held ? 'held' : 'no-info'} idle ${formatDuration(now - (entry.lastProgressAtMs || entry.startedAtMs || now))}`);
-        if (this.maybeStall(key, this.store.get(key), now, ready, undefined)) notify.add(entry.agentId);
+        if (this.maybeStall(key, this.store.get(key), now, ready, undefined)) {
+          notify.add(entry.agentId);
+          changedAgents.add(entry.agentId);
+        }
         continue;
       }
       live.missingSinceMs = undefined;
@@ -788,15 +907,28 @@ export class BackgroundRecovery {
       if (signature !== entry.progressSignature) {
         Object.assign(update, { progressSignature: signature, lastProgressAtMs: now, stallNotices: 0, nextStallNoticeAtMs: undefined });
       }
+      const prevActivity = entry.lastActivity;
+      const prevCount = entry.toolCallCount;
+      const prevStallNotices = entry.stallNotices ?? 0;
       const current = this.store.patch(key, update, { flush: false });
+      const stalled = this.maybeStall(key, current, now, ready, info.elapsedMs);
+      if (
+        (update.lastActivity && update.lastActivity !== prevActivity)
+        || (update.toolCallCount !== undefined && update.toolCallCount !== prevCount)
+        || (current.stallNotices ?? 0) !== prevStallNotices
+        || stalled
+      ) {
+        changedAgents.add(entry.agentId);
+      }
       seen.push(`${entry.workId.slice(-8)}:${current.toolCallCount ?? 0} calls idle ${formatDuration(now - (current.lastProgressAtMs || now))}`);
-      if (this.maybeStall(key, current, now, ready, info.elapsedMs)) notify.add(entry.agentId);
+      if (stalled) notify.add(entry.agentId);
     }
     if (this.store.entries.size > 0) {
       this.store.heartbeatAtMs = now;
       this.store.dirty = true;
     }
     this.store.flush();
+    for (const agentId of changedAgents) this.notifyChange(agentId);
     if (deliver) {
       this.debug(`[rokbot:background] watchdog pass ${this.tickCount}: ${this.store.entries.size} record(s), ${this.live.size} live${seen.length ? ` [${seen.join(', ')}]` : ''}${ready ? '' : ' (deliveries paused: not ready)'}`);
       this.maybeSummary(now);
@@ -906,8 +1038,13 @@ export class BackgroundRecovery {
       const count = runner.getObservedToolCallCount?.();
       if (typeof count === 'number') update.toolCallCount = count;
     } catch {}
+    const changed = Boolean(
+      (update.lastActivity && update.lastActivity !== entry.lastActivity)
+      || (update.toolCallCount !== undefined && update.toolCallCount !== entry.toolCallCount),
+    );
     if (update.lastActivity && update.lastActivity !== entry.lastActivity) update.lastProgressAtMs = now;
     this.store.patch(key, update, { flush: false });
+    return changed;
   }
 
   queueDelivery(agentId, delayMs = 0) {
@@ -964,13 +1101,16 @@ export class BackgroundRecovery {
     this.delivering.add(agentId);
     try {
       const { completions, notices } = this.pendingFor(agentId);
-      if (completions.length > 0) {
-        const payloads = completions.map((entry) => entry.completedPayload);
-        await this.attemptDelivery(agentId, completions, this.completionPrompt(payloads), 'background-completion');
+      // Work started in a group room is answered in that room, the rest in the bot's 1:1 chat: one
+      // wake per room, so neither carries the other's results.
+      for (const [roomId, group] of byRoom(completions)) {
+        const payloads = group.map((entry) => entry.completedPayload);
+        await this.attemptDelivery(agentId, group, this.completionPrompt(payloads), 'background-completion', roomId);
       }
-      if (notices.length > 0 && !this.shuttingDown && !this.disposed) {
-        const prompt = buildNoticePrompt(notices.map((entry) => ({ entry, notice: entry.pendingNotice })), this.now());
-        await this.attemptDelivery(agentId, notices, prompt, `background-${notices[0].pendingNotice.type}`);
+      for (const [roomId, group] of byRoom(notices)) {
+        if (this.shuttingDown || this.disposed) break;
+        const prompt = buildNoticePrompt(group.map((entry) => ({ entry, notice: entry.pendingNotice })), this.now());
+        await this.attemptDelivery(agentId, group, prompt, `background-${group[0].pendingNotice.type}`, roomId);
       }
     } finally {
       this.delivering.delete(agentId);
@@ -992,12 +1132,12 @@ export class BackgroundRecovery {
     return ids.length > 0 ? `${prompt}\n\nTask ids (for CheckSubagent or Task resume):\n${ids.join('\n')}` : prompt;
   }
 
-  async attemptDelivery(agentId, entries, prompt, source) {
+  async attemptDelivery(agentId, entries, prompt, source, roomId = '') {
     let outcome;
     let failure;
     this.ownPrompts.add(prompt);
     try {
-      outcome = await this.ownRun.run(true, () => this.deliverWake(agentId, prompt, { source }));
+      outcome = await this.ownRun.run(true, () => this.deliverWake(agentId, prompt, { source, ...(roomId ? { roomId } : {}) }));
     } catch (error) {
       failure = error;
       outcome = 'error';
@@ -1017,7 +1157,8 @@ export class BackgroundRecovery {
         }
       }
       this.store.flush();
-      this.log(`[rokbot:background] woke ${agentId} (${source}, ${entries.length} item(s))`);
+      this.log(`[rokbot:background] woke ${agentId} (${source}, ${entries.length} item(s)${roomId ? `, in room ${roomId}` : ''})`);
+      this.notifyChange(agentId);
       return true;
     }
     if (this.shuttingDown || this.disposed) return false;

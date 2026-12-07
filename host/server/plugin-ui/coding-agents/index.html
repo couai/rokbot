@@ -1,0 +1,415 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="referrer" content="no-referrer">
+  <title>Orca Workbench · Coding Agents - RokBot</title>
+  <link rel="stylesheet" href="/plugin-ui/coding-agents/tokens.css">
+  <link rel="stylesheet" href="/plugin-ui/coding-agents/app.css">
+  <script type="module" src="/plugin-ui/coding-agents/app.js"></script>
+</head>
+<body>
+  <div class="orca-shell" id="app">
+    <!-- Desktop / Web Top Bar (42px, single-row, no-wrap) -->
+    <header class="orca-topbar" id="topbar">
+      <div class="orca-topbar-left">
+        <button type="button" class="orca-icon-btn" id="btn-toggle-sidebar" title="Toggle Sidebar (⌘B)" aria-label="Toggle Sidebar">
+          <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="1.75" y="2.5" width="12.5" height="11" rx="2"/><line x1="5.75" y1="2.5" x2="5.75" y2="13.5"/></svg>
+        </button>
+        <div class="orca-machine-pill">
+          <span class="orca-sse-dot" id="sse-indicator" title="Stream status"></span>
+          <select id="machine-select" class="orca-select-bare" aria-label="Target Machine"></select>
+        </div>
+      </div>
+
+      <div class="orca-tabstrip-wrap">
+        <div class="orca-tabstrip" id="worktree-tabs" role="tablist" aria-label="Open Worktrees"></div>
+        <button type="button" class="orca-icon-btn orca-tab-add" id="btn-new-tab" title="New Worktree (⌘N)" aria-label="New Worktree">
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><line x1="8" y1="3" x2="8" y2="13"/><line x1="3" y1="8" x2="13" y2="8"/></svg>
+        </button>
+      </div>
+
+      <div class="orca-topbar-right">
+        <div class="orca-segmented" id="layout-switcher" role="group" aria-label="Workspace Layout">
+          <button type="button" class="orca-seg-btn" data-layout="agent" id="mode-agent">Agent</button>
+          <button type="button" class="orca-seg-btn is-active" data-layout="split" id="mode-split">Split</button>
+          <button type="button" class="orca-seg-btn" data-layout="diff" id="mode-diff">Diff</button>
+          <button type="button" class="orca-seg-btn" data-layout="terminal" id="mode-terminal">Terminal</button>
+          <button type="button" class="orca-seg-btn" data-layout="preview" id="mode-preview">Preview</button>
+        </div>
+        <button type="button" class="orca-icon-btn orca-kbd-btn" id="btn-cmd-palette" title="Command Palette (⌘K)" aria-label="Command Palette">
+          <span>⌘K</span>
+        </button>
+        <button type="button" class="orca-icon-btn" id="btn-refresh" title="Refresh" aria-label="Refresh">
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 8a5.5 5.5 0 1 1-1.35-3.6"/><path d="M13.5 2.75v2.75h-2.75"/></svg>
+        </button>
+        <button type="button" class="orca-icon-btn" id="btn-theme" title="Toggle Theme" aria-label="Toggle Theme">
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="3.2"/><path d="M8 1.75v1.35M8 12.9v1.35M3.58 3.58l.95.95M11.47 11.47l.95.95M1.75 8h1.35M12.9 8h1.35M3.58 12.42l.95-.95M11.47 4.53l.95-.95"/></svg>
+        </button>
+        <button type="button" class="orca-btn orca-btn-ghost orca-btn-xs" id="btn-lang" aria-label="Switch Language">EN</button>
+      </div>
+    </header>
+
+    <!-- Mobile Top Header (<= 860px) -->
+    <header class="orca-mobile-header" id="mobile-header">
+      <button type="button" class="orca-icon-btn" id="btn-mobile-drawer" aria-label="Worktrees">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><line x1="2.5" y1="4.5" x2="13.5" y2="4.5"/><line x1="2.5" y1="8" x2="13.5" y2="8"/><line x1="2.5" y1="11.5" x2="13.5" y2="11.5"/></svg>
+      </button>
+      <div class="orca-mobile-title-wrap">
+        <span class="orca-sse-dot" id="mobile-sse-dot"></span>
+        <span class="orca-mobile-title" id="mobile-header-title">Coding Workbench</span>
+      </div>
+      <div class="orca-mobile-header-actions">
+        <button type="button" class="orca-icon-btn" id="btn-mobile-new" aria-label="New Worktree">
+          <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><line x1="8" y1="3" x2="8" y2="13"/><line x1="3" y1="8" x2="13" y2="8"/></svg>
+        </button>
+        <button type="button" class="orca-icon-btn" id="btn-mobile-theme" aria-label="Toggle Theme">
+          <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="3.2"/><path d="M8 1.75v1.35M8 12.9v1.35M3.58 3.58l.95.95M11.47 11.47l.95.95M1.75 8h1.35M12.9 8h1.35M3.58 12.42l.95-.95M11.47 4.53l.95-.95"/></svg>
+        </button>
+        <button type="button" class="orca-btn orca-btn-ghost orca-btn-xs" id="btn-mobile-lang" aria-label="Switch Language">EN</button>
+      </div>
+    </header>
+
+    <!-- Main IDE Workspace -->
+    <main class="wb-workspace orca-workspace" id="workspace" data-layout="split" data-mobile-panel="worktrees">
+      <!-- Left Sidebar: Repo -> Worktree Tree -->
+      <aside class="orca-sidebar" id="sidebar" data-panel="worktrees">
+        <div class="orca-sidebar-top">
+          <div class="orca-search-box">
+            <svg class="orca-search-icon" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="7" cy="7" r="4.5"/><line x1="10.5" y1="10.5" x2="14" y2="14"/></svg>
+            <input type="search" id="session-search" class="orca-search-input" placeholder="筛选仓库、分支、会话..." autocomplete="off">
+          </div>
+          <div class="orca-filter-bar" id="status-filters" role="tablist">
+            <button type="button" class="orca-filter-pill is-active" data-filter="all" id="filter-all">全部</button>
+            <button type="button" class="orca-filter-pill" data-filter="working" id="filter-working">运行中</button>
+            <button type="button" class="orca-filter-pill" data-filter="attention" id="filter-attention">待处理</button>
+          </div>
+        </div>
+
+        <div class="orca-repo-tree" id="repo-tree" role="tree" aria-label="Repositories and Worktrees"></div>
+        <div class="orca-sidebar-empty" id="sidebar-empty" hidden>暂无工作区，点击下方「新建 Worktree」启动代理。</div>
+
+        <div class="orca-sidebar-footer">
+          <div class="orca-engine-strip" id="engine-chips" aria-label="Local Coding Engines"></div>
+          <div class="orca-sidebar-footer-actions">
+            <button type="button" class="orca-btn orca-btn-primary orca-btn-full" id="btn-new-session">
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><line x1="8" y1="3" x2="8" y2="13"/><line x1="3" y1="8" x2="13" y2="8"/></svg>
+              <span id="lbl-btn-new-session">新建 Worktree</span>
+            </button>
+            <button type="button" class="orca-btn orca-btn-secondary orca-btn-full" id="btn-import-history">
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 8a5.5 5.5 0 1 0 1.4-3.65"/><polyline points="2.5 2.5 2.5 5.5 5.5 5.5"/><polyline points="8 5 8 8.25 10.25 9.5"/></svg>
+              <span id="lbl-btn-import-history">继续本机历史会话</span>
+            </button>
+          </div>
+        </div>
+      </aside>
+
+      <div class="orca-resizer" id="resizer-sidebar" role="separator" aria-orientation="vertical" title="Resize Sidebar"></div>
+
+      <!-- Stage: Agent Pane + Resizable Right Multi-Tool Inspector -->
+      <div class="orca-stage" id="stage">
+        <!-- Agent Conversation Pane -->
+        <section class="orca-agent-pane" id="agent-pane" data-panel="agent">
+          <div class="orca-session-bar" id="session-header" hidden>
+            <div class="orca-session-bar-left">
+              <span class="orca-dot" id="session-status-dot"></span>
+              <h2 class="orca-session-title" id="session-title"></h2>
+              <span class="orca-branch-badge mono" id="session-branch-badge" hidden>
+                <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="4.5" cy="3.5" r="1.5"/><circle cx="4.5" cy="12.5" r="1.5"/><circle cx="11.5" cy="5.5" r="1.5"/><path d="M4.5 5v6M4.5 9.5c0-1.5 7-1 7-2.5"/></svg>
+                <span id="session-branch-text"></span>
+              </span>
+              <span class="orca-engine-pill" id="session-engine-badge"></span>
+              <span class="orca-status-badge" id="session-status-badge"></span>
+            </div>
+            <div class="orca-session-bar-right">
+              <button type="button" class="orca-cwd-btn mono" id="session-cwd" title="Click to copy path"></button>
+              <button type="button" class="orca-btn orca-btn-secondary orca-btn-xs" id="btn-header-diff" title="Open Diff">Diff</button>
+              <button type="button" class="orca-btn orca-btn-danger-soft orca-btn-xs" id="btn-header-stop" hidden>停止</button>
+            </div>
+          </div>
+
+          <div class="orca-center-empty" id="center-empty">
+            <div class="orca-hero">
+              <div class="orca-hero-badge">ORCA · WORKTREE IDE</div>
+              <h1 id="empty-hero-title">为每个任务启动独立 Git Worktree</h1>
+              <p id="empty-hero-sub">并行运行 Antigravity、Claude Code 与 Codex，实时审查 Diff、行级批注、内置终端与预览。</p>
+            </div>
+            <div class="orca-empty-engines" id="empty-engine-cards"></div>
+            <div class="orca-empty-repos" id="empty-repos-wrap" hidden>
+              <div class="orca-section-label" id="lbl-recent-repos">本地 Git 仓库</div>
+              <div class="orca-repo-chips" id="empty-repo-chips"></div>
+            </div>
+          </div>
+
+          <div class="orca-timeline" id="timeline" role="log" aria-live="polite" hidden></div>
+
+          <button type="button" class="orca-scroll-bottom-btn" id="btn-scroll-bottom" title="Scroll to bottom" aria-label="Scroll to bottom" hidden>
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><line x1="8" y1="3" x2="8" y2="12.5"/><polyline points="4 9 8 13 12 9"/></svg>
+          </button>
+
+          <div class="orca-pending-bar" id="pending-bar" hidden></div>
+
+          <form class="orca-composer" id="composer" hidden>
+            <div class="orca-review-queue" id="composer-review-queue" hidden>
+              <span class="orca-review-queue-text" id="composer-review-text"></span>
+              <button type="button" class="orca-link-btn" id="btn-clear-review-notes">清空</button>
+            </div>
+            <div class="orca-composer-box">
+              <textarea id="composer-input" rows="2" placeholder="向当前工作区编码代理发送指令，或随时切换引擎接力..."></textarea>
+              <div class="orca-composer-footer">
+                <div class="orca-composer-selectors">
+                  <label class="orca-inline-select">
+                    <span id="lbl-composer-engine">引擎</span>
+                    <select id="composer-engine" class="orca-select-compact">
+                      <option value="antigravity">Antigravity</option>
+                      <option value="claude">Claude Code</option>
+                      <option value="codex">Codex</option>
+                    </select>
+                  </label>
+                  <label class="orca-inline-select">
+                    <span id="lbl-composer-mode">权限</span>
+                    <select id="composer-mode" class="orca-select-compact">
+                      <option value="default">default</option>
+                      <option value="acceptEdits">acceptEdits</option>
+                      <option value="plan">plan</option>
+                    </select>
+                  </label>
+                  <span class="orca-composer-hint" id="composer-hint">⌘↵ 发送</span>
+                </div>
+                <div class="orca-composer-actions">
+                  <button type="button" class="orca-btn orca-btn-danger-soft orca-btn-sm" id="btn-stop" hidden>停止</button>
+                  <button type="submit" class="orca-btn orca-btn-primary orca-btn-sm" id="btn-send">发送</button>
+                </div>
+              </div>
+            </div>
+          </form>
+        </section>
+
+        <div class="orca-resizer" id="resizer-inspector" role="separator" aria-orientation="vertical" title="Resize Inspector"></div>
+
+        <!-- Right Multi-Tool Inspector Pane -->
+        <aside class="orca-inspector-pane" id="inspector-pane" data-panel="inspector">
+          <div class="orca-inspector-tabs" id="inspector-tabs" role="tablist">
+            <button type="button" class="orca-subtab is-active" data-subtab="diff" id="subtab-diff">
+              <span id="lbl-subtab-diff">变更</span>
+              <span class="orca-count-pill" id="diff-count">0</span>
+            </button>
+            <button type="button" class="orca-subtab" data-subtab="terminal" id="subtab-terminal">
+              <span class="orca-dot" id="terminal-run-dot" hidden></span>
+              <span id="lbl-subtab-terminal">终端</span>
+            </button>
+            <button type="button" class="orca-subtab" data-subtab="files" id="subtab-files">
+              <span id="lbl-subtab-files">文件</span>
+            </button>
+            <button type="button" class="orca-subtab" data-subtab="preview" id="subtab-preview">
+              <span id="lbl-subtab-preview">预览</span>
+            </button>
+          </div>
+
+          <!-- Sub-panel: Diff & Source Control -->
+          <div class="orca-subpanel" id="panel-diff"></div>
+
+          <!-- Sub-panel: Worktree Terminal -->
+          <div class="orca-subpanel" id="panel-terminal" hidden></div>
+
+          <!-- Sub-panel: Files Explorer -->
+          <div class="orca-subpanel orca-files-panel" id="panel-files" hidden>
+            <div class="orca-panel-toolbar">
+              <input type="search" id="files-filter" class="orca-input-sm" placeholder="筛选工作区文件..." autocomplete="off">
+              <button type="button" class="orca-btn orca-btn-secondary orca-btn-xs" id="btn-refresh-files">刷新</button>
+            </div>
+            <div class="orca-files-body">
+              <div class="orca-files-tree" id="files-list"></div>
+              <div class="orca-file-viewer" id="files-viewer">
+                <div class="orca-panel-empty" id="files-empty">选择左侧文件查看源码内容。</div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Sub-panel: Browser Preview -->
+          <div class="orca-subpanel orca-preview-panel" id="panel-preview" hidden>
+            <div class="orca-panel-toolbar orca-preview-toolbar">
+              <form id="preview-url-form" class="orca-preview-url-form">
+                <input type="url" id="preview-url" class="orca-input-sm mono" value="http://localhost:3000" placeholder="http://localhost:3000" aria-label="Preview URL">
+                <button type="submit" class="orca-btn orca-btn-secondary orca-btn-xs" id="btn-preview-go">打开</button>
+              </form>
+              <button type="button" class="orca-icon-btn" id="btn-preview-reload" title="Reload Preview" aria-label="Reload Preview">
+                <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 8a5.5 5.5 0 1 1-1.35-3.6"/><path d="M13.5 2.75v2.75h-2.75"/></svg>
+              </button>
+              <div class="orca-segmented orca-viewport-seg" id="preview-viewport-switcher">
+                <button type="button" class="orca-seg-btn is-active" data-vp="desktop">Desktop</button>
+                <button type="button" class="orca-seg-btn" data-vp="tablet">768</button>
+                <button type="button" class="orca-seg-btn" data-vp="mobile">390</button>
+              </div>
+              <a id="btn-preview-external" class="orca-icon-btn" title="Open Externally" aria-label="Open Externally" target="_blank" rel="noopener noreferrer" href="http://localhost:3000">
+                <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9.5 2.5h4v4"/><path d="M13.5 2.5 7 9"/><path d="M12.5 9.2v3.3a1 1 0 0 1-1 1h-8a1 1 0 0 1-1-1v-8a1 1 0 0 1 1-1H6.8"/></svg>
+              </a>
+            </div>
+            <div class="orca-preview-stage" id="preview-stage" data-vp="desktop">
+              <iframe id="preview-frame" class="orca-preview-frame" sandbox="allow-scripts allow-same-origin allow-forms allow-popups" referrerpolicy="no-referrer" title="Live Workspace Preview"></iframe>
+            </div>
+            <div class="orca-preview-note" id="preview-note">提示：若目标服务设置了 X-Frame-Options 拒绝内嵌，请点击右上角 ↗ 在外部浏览器打开。</div>
+          </div>
+        </aside>
+      </div>
+    </main>
+
+    <!-- Mobile Bottom Navigation Bar (<= 860px) -->
+    <nav class="orca-mobile-nav" id="mobile-nav" aria-label="Mobile Navigation">
+      <button type="button" class="orca-mnav-btn is-active" data-tab="worktrees" id="mnav-worktrees">
+        <svg width="17" height="17" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2 3.5h4l1.5 1.5H14v8H2z"/></svg>
+        <span id="lbl-mnav-worktrees">工作区</span>
+      </button>
+      <button type="button" class="orca-mnav-btn" data-tab="agent" id="mnav-agent">
+        <svg width="17" height="17" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 3.5h11v7.5H6l-3.5 2.5z"/></svg>
+        <span id="lbl-mnav-agent">对话</span>
+      </button>
+      <button type="button" class="orca-mnav-btn" data-tab="diff" id="mnav-diff">
+        <span class="orca-mnav-badge-wrap">
+          <svg width="17" height="17" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><circle cx="4.5" cy="3.5" r="1.5"/><circle cx="4.5" cy="12.5" r="1.5"/><circle cx="11.5" cy="5.5" r="1.5"/><path d="M4.5 5v6M4.5 9.5c0-1.5 7-1 7-2.5"/></svg>
+          <span class="orca-mnav-badge" id="mnav-diff-badge" hidden>0</span>
+        </span>
+        <span id="lbl-mnav-diff">变更</span>
+      </button>
+      <button type="button" class="orca-mnav-btn" data-tab="terminal" id="mnav-terminal">
+        <span class="orca-mnav-badge-wrap">
+          <svg width="17" height="17" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="1.75" y="2.5" width="12.5" height="11" rx="2"/><path d="m4.5 6 2.5 2-2.5 2M8.5 10h3"/></svg>
+          <span class="orca-mnav-dot" id="mnav-terminal-dot" hidden></span>
+        </span>
+        <span id="lbl-mnav-terminal">终端</span>
+      </button>
+    </nav>
+  </div>
+
+  <!-- New Worktree / Session Modal -->
+  <div class="orca-modal-backdrop" id="new-session-modal" hidden>
+    <div class="orca-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+      <div class="orca-sheet-handle" aria-hidden="true"></div>
+      <div class="orca-modal-header">
+        <h2 id="modal-title">新建编码 Worktree</h2>
+        <button type="button" class="orca-icon-btn" id="btn-modal-close" aria-label="Close">
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><line x1="3.5" y1="3.5" x2="12.5" y2="12.5"/><line x1="12.5" y1="3.5" x2="3.5" y2="12.5"/></svg>
+        </button>
+      </div>
+      <form id="new-session-form" class="orca-modal-body">
+        <div class="orca-field">
+          <label for="modal-machine" id="lbl-modal-machine">目标设备</label>
+          <select id="modal-machine" class="orca-select"></select>
+        </div>
+
+        <div class="orca-field" id="modal-repos-field" hidden>
+          <span class="orca-field-label" id="lbl-modal-repos">快速选择仓库</span>
+          <div class="orca-repo-chips" id="modal-repo-chips"></div>
+        </div>
+
+        <div class="orca-field">
+          <div class="orca-field-head">
+            <span class="orca-field-label" id="lbl-modal-cwd">项目目录</span>
+            <div class="orca-field-actions">
+              <button type="button" class="orca-link-btn" id="btn-toggle-dir-browser">浏览文件夹</button>
+              <button type="button" class="orca-link-btn" id="btn-toggle-manual-cwd">手动输入</button>
+            </div>
+          </div>
+
+          <div class="orca-selected-dir" id="modal-selected-dir">
+            <div class="orca-selected-dir-info">
+              <div class="orca-selected-dir-top">
+                <span class="orca-selected-dir-name" id="modal-dir-name">未选择目录</span>
+                <span class="orca-git-badge" id="modal-dir-git-pill" hidden>Git</span>
+              </div>
+              <div class="orca-selected-dir-path mono" id="modal-dir-path">从上方仓库或下方文件夹列表点击选择</div>
+            </div>
+          </div>
+
+          <div class="orca-dir-browser" id="dir-browser">
+            <div class="orca-dir-roots" id="dir-browser-roots"></div>
+            <div class="orca-dir-nav">
+              <button type="button" class="orca-btn orca-btn-secondary orca-btn-xs" id="btn-dir-up">↑ 上一级</button>
+              <div class="orca-dir-crumb mono" id="dir-browser-crumb"></div>
+              <button type="button" class="orca-btn orca-btn-accent orca-btn-xs" id="btn-select-current-dir">选择当前</button>
+            </div>
+            <input type="search" id="dir-browser-filter" class="orca-input-sm" placeholder="筛选当前目录下的子文件夹..." autocomplete="off">
+            <div class="orca-dir-list" id="dir-browser-list" role="listbox" aria-label="Folders"></div>
+          </div>
+
+          <input type="text" id="modal-cwd" class="orca-input mono" placeholder="/Users/you/workspace/project" hidden required>
+        </div>
+
+        <div class="orca-field orca-worktree-box">
+          <label class="orca-checkbox-row">
+            <input type="checkbox" id="modal-worktree" checked>
+            <span id="lbl-modal-worktree">创建独立 Git Worktree 隔离分支开发</span>
+          </label>
+          <input type="text" id="modal-branch" class="orca-input mono" placeholder="分支名称（可选，如 feat/orca-ui）">
+        </div>
+
+        <div class="orca-field">
+          <span class="orca-field-label" id="lbl-modal-engine">编码引擎</span>
+          <div class="orca-modal-engines" id="modal-engines"></div>
+        </div>
+
+        <div class="orca-field">
+          <label for="modal-mode" id="lbl-modal-mode">权限模式</label>
+          <select id="modal-mode" class="orca-select">
+            <option value="default">default（危险操作需确认）</option>
+            <option value="acceptEdits">acceptEdits（自动允许文件编辑）</option>
+            <option value="plan">plan（仅规划只读）</option>
+          </select>
+        </div>
+
+        <div class="orca-field">
+          <label for="modal-prompt" id="lbl-modal-prompt">初始指令（可选）</label>
+          <textarea id="modal-prompt" class="orca-textarea" rows="3" placeholder="描述希望编码代理完成的首个任务..."></textarea>
+        </div>
+
+        <div class="orca-modal-error" id="modal-error" hidden></div>
+
+        <div class="orca-modal-footer">
+          <button type="button" class="orca-btn orca-btn-secondary" id="btn-modal-cancel">取消</button>
+          <button type="submit" class="orca-btn orca-btn-primary" id="btn-modal-create">创建并启动</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Import Local History (Antigravity / Claude) Modal -->
+  <div class="orca-modal-backdrop" id="import-history-modal" hidden>
+    <div class="orca-modal orca-import-modal" role="dialog" aria-modal="true" aria-labelledby="import-modal-title">
+      <div class="orca-sheet-handle" aria-hidden="true"></div>
+      <div class="orca-modal-header">
+        <h2 id="import-modal-title">导入并继续本机历史会话</h2>
+        <button type="button" class="orca-icon-btn" id="btn-import-close" aria-label="Close">
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><line x1="3.5" y1="3.5" x2="12.5" y2="12.5"/><line x1="12.5" y1="3.5" x2="3.5" y2="12.5"/></svg>
+        </button>
+      </div>
+      <div class="orca-modal-body">
+        <div class="orca-import-toolbar">
+          <div class="orca-segmented" id="import-engine-filter">
+            <button type="button" class="orca-seg-btn is-active" data-engine="all" id="import-filter-all">全部</button>
+            <button type="button" class="orca-seg-btn" data-engine="antigravity" id="import-filter-agy">Antigravity</button>
+            <button type="button" class="orca-seg-btn" data-engine="claude" id="import-filter-claude">Claude</button>
+          </div>
+          <button type="button" class="orca-btn orca-btn-secondary orca-btn-xs" id="btn-refresh-import">刷新列表</button>
+        </div>
+        <input type="search" id="import-search" class="orca-input-sm" placeholder="搜索本机历史标题、项目目录或分支..." autocomplete="off">
+        <div class="orca-import-list" id="import-history-list" role="listbox" aria-label="External Sessions"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ⌘K Command Palette -->
+  <div class="orca-modal-backdrop orca-palette-backdrop" id="cmd-palette-modal" hidden>
+    <div class="orca-palette" role="dialog" aria-modal="true" aria-label="Command Palette">
+      <div class="orca-palette-head">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="7" cy="7" r="4.5"/><line x1="10.5" y1="10.5" x2="14" y2="14"/></svg>
+        <input type="text" id="cmd-palette-input" class="orca-palette-input" placeholder="搜索 Worktree、切换视图或执行命令..." autocomplete="off">
+        <kbd class="orca-kbd">ESC</kbd>
+      </div>
+      <div class="orca-palette-list" id="cmd-palette-list" role="listbox"></div>
+    </div>
+  </div>
+
+  <div class="orca-toast-root" id="toast-root" aria-live="polite"></div>
+</body>
+</html>

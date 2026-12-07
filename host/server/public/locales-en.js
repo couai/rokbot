@@ -236,6 +236,8 @@ export default {
   '导入浏览器登录状态': 'Import Browser Sessions',
   '通行密钥': 'Passkeys',
   'Mac 图形操作': 'Mac Computer Use',
+  '本机图形操作': 'Local Computer Use',
+  '在已连接的 Mac / Windows / Linux 电脑上操作图形界面（支持 Cua Driver）': 'Control GUI on connected Mac / Windows / Linux computers (supports Cua Driver).',
   "不支持此录音格式": "Unsupported audio format",
   "无法读取录音，请重试": "Could not decode the recording",
   "Host 缺少 FFmpeg": "Audio conversion requires FFmpeg",

@@ -289,7 +289,11 @@ public class TaskProgressActivity extends Activity {
         mBody.addView(tasksCard, clp);
 
         // Layer 3: Live Workers card
-        if (!mSnapshot.workers.isEmpty()) {
+        List<TaskProgressModel.WorkerItem> visibleWorkers = new ArrayList<>();
+        for (TaskProgressModel.WorkerItem w : mSnapshot.workers) {
+            if (w != null && !"turn".equals(w.kind)) visibleWorkers.add(w);
+        }
+        if (!visibleWorkers.isEmpty()) {
             LinearLayout wCard = UiChrome.makeCard(this, p);
             TextView wHeading = new TextView(this);
             wHeading.setText(zh ? "后台运行子任务" : "Live Background Workers");
@@ -298,7 +302,7 @@ public class TaskProgressActivity extends Activity {
             wHeading.setTypeface(Typeface.DEFAULT_BOLD);
             wCard.addView(wHeading);
 
-            for (TaskProgressModel.WorkerItem w : mSnapshot.workers) {
+            for (TaskProgressModel.WorkerItem w : visibleWorkers) {
                 LinearLayout wRow = new LinearLayout(this);
                 wRow.setOrientation(LinearLayout.HORIZONTAL);
                 wRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -307,15 +311,18 @@ public class TaskProgressActivity extends Activity {
                 LinearLayout wCopy = new LinearLayout(this);
                 wCopy.setOrientation(LinearLayout.VERTICAL);
                 TextView wTitle = new TextView(this);
-                wTitle.setText("[" + w.kind + "] " + (w.title.isEmpty() ? w.workId : w.title));
+                String wTitleText = TaskProgressModel.humanizeProgressText(w.title.isEmpty() ? w.workId : w.title, zh);
+                if (wTitleText.isEmpty()) wTitleText = w.workId;
+                wTitle.setText("[" + TaskProgressModel.workerKindLabel(w.kind, zh) + "] " + wTitleText);
                 wTitle.setTextColor(p.textPrimary);
                 wTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
                 wCopy.addView(wTitle);
 
+                String wLastAct = TaskProgressModel.humanizeProgressText(w.lastActivity, zh);
                 String meta = TaskProgressModel.formatDuration(w.elapsedMs, zh)
                         + " · " + w.toolCallCount + (zh ? " 次调用" : " calls")
                         + (w.stalled ? (zh ? " · 疑似停滞" : " · Stalled") : "")
-                        + (w.lastActivity.isEmpty() ? "" : (" · " + w.lastActivity));
+                        + (wLastAct.isEmpty() ? "" : (" · " + wLastAct));
                 TextView wMeta = new TextView(this);
                 wMeta.setText(meta);
                 wMeta.setTextColor(w.stalled ? p.warning : p.textSecondary);
@@ -351,8 +358,10 @@ public class TaskProgressActivity extends Activity {
             int start = Math.max(0, mSnapshot.activity.size() - 8);
             for (int i = mSnapshot.activity.size() - 1; i >= start; i--) {
                 TaskProgressModel.ActivityStep step = mSnapshot.activity.get(i);
+                String label = TaskProgressModel.humanizeProgressText(step.label, zh);
+                if (label.isEmpty()) continue;
                 TextView line = new TextView(this);
-                line.setText("• " + step.label);
+                line.setText("• " + label);
                 line.setTextColor(p.textSecondary);
                 line.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
                 line.setPadding(0, UiChrome.dp(this, 6), 0, 0);

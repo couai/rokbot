@@ -41,6 +41,20 @@ The desktop clients (macOS, Windows and Linux) share their interface with the we
 | --- | --- |
 | <img src="images/rokbot-web-desktop.png" width="420" alt="Desktop layout: chats grouped into Needs attention, In progress, Unread and Read, with an operations Bot's check report" /> | <img src="images/rokbot-client-live-vnc.png" width="420" alt="Live view of the Bot's computer beside the conversation" /> |
 
+## Experimental Plugins, Orca Coding Workbench & In-Chat Floating Drawer
+
+> The desktop plugin system, CUA GUI driver, and local coding agents workbench / in-chat floating drawer are **experimental** and remain under active iteration.
+
+| In-chat session card | Floating drawer · Activity (Dark) |
+| --- | --- |
+| <img src="images/readme/coding-chat-card.webp" width="420" alt="In-chat Orca coding session card (Experimental)" /> | <img src="images/readme/coding-drawer-dark.webp" width="420" alt="Desktop in-chat floating coding drawer: Activity (Dark)" /> |
+| **In-chat Diff review & commit** | **Standalone Orca workbench (Dark)** |
+| <img src="images/readme/coding-drawer-diff.webp" width="420" alt="In-chat coding drawer Diff review and commit bar" /> | <img src="images/readme/coding-workbench-dark.webp" width="420" alt="Standalone Orca Coding Workbench (Experimental)" /> |
+
+| Mobile dark bottom sheet · Activity | Mobile light bottom sheet · Diff |
+| --- | --- |
+| <img src="images/readme/coding-drawer-mobile-dark.webp" width="220" alt="Mobile dark in-chat coding bottom sheet" /> | <img src="images/readme/coding-drawer-mobile-light.webp" width="220" alt="Mobile light in-chat coding bottom sheet Diff view" /> |
+
 ## Admin console
 
 | Overview and usage | Chat models and routing |

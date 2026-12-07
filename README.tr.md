@@ -388,6 +388,31 @@ Ayrıntılar ve ekran görüntüleri için bir grubu açın.
 </details>
 
 <details>
+<summary><img src="docs/images/icons/terminal.svg" width="18" height="18" alt="" /> <strong>Eklenti Sistemi, CUA Sürücüsü ve Yerel Kodlama Çalışma Alanı (Deneysel)</strong>: sohbet içi yüzer çekmece, Orca arayüzü, Worktree yalıtımı ve geçmiş aktarımı</summary>
+
+> **Deneysel Uyarı:** Masaüstü eklenti barındırıcısı ve yerleşik eklentiler (`cua` GUI sürücüsü, `coding-agents` çalışma alanı ve Orca tarzı sohbet içi yüzer çekmece) `v2026.12.07` sürümünde **deneysel (experimental)** durumdadır. Arayüzler, izinler ve yapılandırma şemaları gelecek sürümlerde değişebilir; önce kritik olmayan çalışma dizinlerinde deneyip diff/onay kontrollerini gözden geçirdikten sonra commit yapın.
+
+- **Eklenti Barındırıcısı ve Ayrı Eklentiler Sekmesi:** Masaüstü ve web ayarlarında ayrı Eklentiler sekmesi, özel slot zamanlaması, paralel eklenti desteği ile Host tarafında `/local/plugins`, `/plugin-ui/*` ve SSE olay akışı.
+- **Platformlar Arası CUA GUI Sürücüsü (Deneysel):** macOS, Windows ve Linux için tek geçişli (single-flight) CUA kurulumu ve izin denetimi; `tool-hints` sayesinde yüksek çözünürlüklü ekran görüntüleri `1920px / 512KB / q90` kalitesinde korunur.
+- **Yerel Kodlama Ajanları ve Sohbet İçi Yüzer Çekmece (Deneysel):** **Codex CLI**, **Claude Code** ve **Antigravity ACP** oturumlarını Git Worktree yalıtımı, görsel klasör seçici ve yerel geçmiş devamıyla bağlayın. Sohbetten ayrılmadan onay vermek, satır içi diff yorumları eklemek, motor değiştirmek ve terminal komutları çalıştırmak için Bot kartına tıklayıp sağ/alt çekmeceyi açabilirsiniz.
+
+<table>
+  <tr>
+    <td align="center"><img src="docs/images/readme/coding-chat-card.webp" width="380" alt="Sohbet içi Orca kodlama oturum kartı (Deneysel)" /><br /><sub>Sohbet içi oturum kartı (Deneysel)</sub></td>
+    <td align="center"><img src="docs/images/readme/coding-drawer-dark.webp" width="380" alt="Masaüstü sohbet içi yüzer çekmece: Etkinlik ve araçlar (Koyu)" /><br /><sub>Yüzer çekmece · Etkinlik</sub></td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/images/readme/coding-drawer-diff.webp" width="380" alt="Sohbet içi kodlama çekmecesi Diff inceleme ve commit çubuğu" /><br /><sub>Satır içi Diff ve commit</sub></td>
+    <td align="center"><img src="docs/images/readme/coding-drawer-mobile-dark.webp" width="180" alt="Mobil sohbet içi kodlama alt sayfası (Deneysel)" /><br /><sub>Mobil alt çekmece</sub></td>
+  </tr>
+  <tr>
+    <td align="center" colspan="2"><img src="docs/images/readme/coding-workbench-dark.webp" width="520" alt="Bağımsız Orca Kodlama Çalışma Alanı (Deneysel): çoklu worktree, Diff ve terminal" /><br /><sub>Bağımsız Orca Çalışma Alanı (Codex / Claude Code / Antigravity)</sub></td>
+  </tr>
+</table>
+
+</details>
+
+<details>
 <summary><img src="docs/images/icons/terminal.svg" width="18" height="18" alt="" /> <strong>rokbot CLI</strong>: dağıtım, güncelleme, geri alma ve paketleme tek komutta</summary>
 
 - **İşlemler için tek komut:** `rokbot`; dağıtım, yönetici kurulumu, ortam kontrolleri, güncelleme ve geri alma ile yerel paketlemeyi kapsar. Yalnızca Node.js 20+ gerektirir ve üçüncü taraf bağımlılığı yoktur.
@@ -396,7 +421,7 @@ Ayrıntılar ve ekran görüntüleri için bir grubu açın.
 
 </details>
 
-Tam özellik kılavuzu için [docs/features.en.md](docs/features.en.md), daha fazla ekran için [Ekran Görüntüleri](docs/screenshots.en.md) ve son değişiklikler için [2026-12-05 sürüm notları](docs/releases/2026-12-05.md) (Çince) belgelerine bakın.
+Tam özellik kılavuzu için [docs/features.en.md](docs/features.en.md), daha fazla ekran için [Ekran Görüntüleri](docs/screenshots.en.md) ve son değişiklikler için [2026-12-07 sürüm notları](docs/releases/2026-12-07.md) (Çince; `1.7.5`, deneysel eklenti uyarısı içerir) belgelerine bakın.
 
 ## Yeni Yönelimler & Yol Haritası
 
@@ -417,8 +442,8 @@ Tam özellik kılavuzu için [docs/features.en.md](docs/features.en.md), daha fa
 | Yürütme bilgisayarları (Box) | Resmî bulut | Tek Docker kapsayıcısı | Tek Docker kapsayıcısı | 3 kademeli Box (paylaşımlı/kişisel/havuz), çoklu Box kayıt defteri, Bot başına yönlendirme/Box'sız mod, tek tıkla Instabox |
 | Model yönlendirme ve kullanım | Yalnızca resmî modeller | Kendi modelini getir | Bot başına rotalar ve yedeklemeler | 7 senaryo rotası (proaktif dâhil) + 8 yedek, anında model yenileme, TTFT/verim ve CSV raporları |
 | Görev ve proaktif işbirliği | Resmî bulut | Yok | Yok | Muse tarzı görev ilerleme kapsülü (gizlenebilir/durdurulunca temizlenir) + kişiliğe uyarlanabilir proaktif kontroller |
-| İstemciler ve güncellemeler | Resmî uygulamalar | macOS, iOS | Windows ve web ekler | Altı platform (Linux ve yerel Android 1.27 dâhil), masaüstü 1.7.0 delta güncelleme, Web çoklu hesap ve mobil uyum |
-| Sohbet ve Botlar | Resmî bulut özellikleri | Çekirdek sohbet ve bulut masaüstü | Uygulama kataloğu, webhook'lar, kullanım istatistikleri | Girdi önerileri ve tamamlama, yerel canvas, kendini yöneten Botlar, 6 Botlu grup sohbeti, yerel dosya/GUI kontrolü |
+| İstemciler ve güncellemeler | Resmî uygulamalar | macOS, iOS | Windows ve web ekler | Altı platform (Linux ve yerel Android 1.27.0-rokbot.12 dâhil), masaüstü 1.7.5 delta güncelleme, Web çoklu hesap ve mobil uyum |
+| Sohbet ve Botlar | Resmî bulut özellikleri | Çekirdek sohbet ve bulut masaüstü | Uygulama kataloğu, webhook'lar, kullanım istatistikleri | Girdi önerileri ve tamamlama, yerel canvas, kendini yöneten Botlar, 6 Botlu grup sohbeti, yerel dosya/GUI kontrolü, **deneysel eklenti barındırıcısı ve sohbet içi çekmece** |
 | Gizlilik ve güvenlik | Resmî hesap ve telemetri | Telemetri kapalı | Telemetri kapalı | Her yerde telemetri kapalı, yalnızca yazılabilir API anahtarları, günlük maskeleme ve sembolik bağlantı koruması |
 
 ## Belgeler
@@ -438,6 +463,8 @@ Tam özellik kılavuzu için [docs/features.en.md](docs/features.en.md), daha fa
 | [docs/clients.en.md](docs/clients.en.md) | Desteklenen sürümler, platform başına derleme komutları ve Host dağıtımı |
 | [docs/architecture-overview.en.md](docs/architecture-overview.en.md) | Mimariye genel bakış |
 | [docs/faq.en.md](docs/faq.en.md) | SSS ve dağıtım/uyumluluk notları |
+| [docs/releases/2026-12-07.md](docs/releases/2026-12-07.md) | 2026-12-07 sürüm notları (1.7.5, Android 1.27.0-rokbot.12, **deneysel eklentiler/CUA/Orca çekmecesi**) (Çince) |
+| [docs/releases/2026-12-06.md](docs/releases/2026-12-06.md) | 2026-12-06 sürüm notları (1.7.4, Android 1.27.0-rokbot.11, iOS yeniden derleme, akışlı ses) (Çince) |
 | [docs/releases/2026-12-05.md](docs/releases/2026-12-05.md) | 2026-12-05 sürüm notları (Çince) |
 | [docs/releases/2026-12-03.md](docs/releases/2026-12-03.md) | 2026-12-03 sürüm notları (Çince) |
 | [docs/releases/2026-12-02.md](docs/releases/2026-12-02.md) | 2026-12-02 sürüm notları (Çince) |

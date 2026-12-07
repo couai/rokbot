@@ -964,7 +964,7 @@ export function createLocalTrackedTasksPort({ library, agentDir, onChange } = {}
 
   const createTool = makeLocalHarnessTool(library, {
     name: 'CreateTrackedTasks',
-    description: 'Create one or more tracked tasks to organize work streams and subagent handoffs.',
+    description: 'Create one or more tracked tasks (3-6 brief steps in execution order) to organize multi-step work and keep the user progress card synced.',
     schema: {
       type: 'object',
       properties: {
@@ -1020,7 +1020,7 @@ export function createLocalTrackedTasksPort({ library, agentDir, onChange } = {}
 
   const updateTool = makeLocalHarnessTool(library, {
     name: 'UpdateTrackedTasks',
-    description: 'Update status, title, notes, tags, or worker links on one or more existing tracked tasks.',
+    description: 'Update status, title, notes, tags, or worker links on existing tracked tasks. Always call this before SendToUser whenever a step completes or transitions so the user UI stays in sync.',
     schema: {
       type: 'object',
       properties: {

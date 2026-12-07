@@ -910,6 +910,28 @@ public class HostApiClient {
         return requireJsonObject(res);
     }
 
+    public static JSONObject getPlugins(Context context) throws Exception {
+        HttpResult res = authedGet(context, "/local/plugins");
+        return requireJsonObject(res);
+    }
+
+    public static JSONObject sendPluginCommand(Context context, String machineId, String pluginId,
+                                               String command, JSONObject args) throws Exception {
+        String cleanMachine = PluginModel.sanitizeMachineId(machineId);
+        String cleanPlugin = PluginModel.normalizePluginId(pluginId);
+        String cleanCommand = command != null ? command.trim() : "";
+        if (cleanMachine.isEmpty() || cleanPlugin.isEmpty() || cleanCommand.isEmpty()) {
+            throw new ApiException(400, "Invalid plugin command parameters.");
+        }
+        JSONObject req = new JSONObject();
+        req.put("command", cleanCommand);
+        req.put("args", args != null ? args : new JSONObject());
+        String path = "/local/plugins/" + PluginModel.urlEncode(cleanMachine)
+                + "/" + PluginModel.urlEncode(cleanPlugin) + "/command";
+        HttpResult res = authedPost(context, path, req, 30000);
+        return requireJsonObject(res);
+    }
+
     public static JSONObject createAgent(Context context, String name, String title, String description) throws Exception {
         JSONObject req = new JSONObject();
         req.put("name", name != null ? name.trim() : "");

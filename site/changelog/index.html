@@ -1,0 +1,1168 @@
+<!doctype html>
+<html lang="zh-CN" data-lang="zh" data-page="changelog">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>更新日志 · RokBot</title>
+<meta name="description" content="RokBot 各版本完整更新记录与交互演示：覆盖 v2026.12.07（1.7.5 与实验性插件/CUA/聊天页内编码抽屉）、v2026.12.06、v2026.12.05（流式语音与任务胶囊）、v2026.12.03、v2026.12.01 与 v2026.11.27。">
+<meta name="robots" content="index, follow, max-snippet:-1, max-image-preview:large, max-video-preview:-1">
+<meta name="author" content="RokBot Contributors">
+<meta name="application-name" content="RokBot">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#F5F5F4" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0C0C0D" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#F5F5F4">
+<meta name="keywords" content="RokBot Changelog, RokBot 更新日志, 1.7.5, 1.27.0-rokbot.12, 实验性插件, CUA Driver, Orca Workbench">
+<link rel="canonical" href="https://rokbot.cosfoc.com/changelog/">
+<link rel="alternate" hreflang="zh-CN" href="https://rokbot.cosfoc.com/changelog/">
+<link rel="alternate" hreflang="en" href="https://rokbot.cosfoc.com/en/changelog/">
+<link rel="alternate" hreflang="x-default" href="https://rokbot.cosfoc.com/changelog/">
+<link rel="alternate" type="text/plain" title="LLMs.txt" href="https://rokbot.cosfoc.com/llms.txt">
+<link rel="alternate" type="text/plain" title="LLMs Full Documentation" href="https://rokbot.cosfoc.com/llms-full.txt">
+<link rel="manifest" href="/site.webmanifest">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="RokBot">
+<meta property="og:title" content="更新日志 · RokBot">
+<meta property="og:description" content="RokBot 各版本完整更新记录与交互演示（v2026.12.07 至 v2026.11.27）。">
+<meta property="og:image" content="https://rokbot.cosfoc.com/og.png">
+<meta property="og:url" content="https://rokbot.cosfoc.com/changelog/">
+<meta property="og:locale" content="zh_CN">
+<meta property="og:locale:alternate" content="en_US">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="更新日志 · RokBot">
+<meta name="twitter:description" content="RokBot 各版本完整更新记录与交互演示（v2026.12.07 至 v2026.11.27）。">
+<meta name="twitter:image" content="https://rokbot.cosfoc.com/og.png">
+<script type="application/ld+json">{
+  "@context": "https://schema.org",
+  "@type": "CollectionPage",
+  "url": "https://rokbot.cosfoc.com/changelog/",
+  "name": "更新日志 · RokBot",
+  "description": "RokBot 各版本完整更新记录（v2026.12.07 至 v2026.11.27）",
+  "inLanguage": "zh-CN",
+  "datePublished": "2026-11-27",
+  "dateModified": "2026-12-07",
+  "isPartOf": { "@id": "https://rokbot.cosfoc.com/#website" }
+}</script>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="/favicon.png" type="image/png" sizes="32x32">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<script src="/theme.js?v=4"></script>
+<link rel="stylesheet" href="/style.css?v=8">
+<link rel="stylesheet" href="/demos.css?v=8">
+<script src="/lang.js?v=7" defer></script>
+<script src="/site.js?v=5" defer></script>
+<script src="/demos.js?v=7" defer></script>
+</head>
+<body>
+<!-- Unified Inline SVG Icon Sprite (Lucide-style 24x24, currentColor) -->
+<svg class="svg-sprite" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+  <!-- Theme & Navigation -->
+  <symbol id="i-contrast" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 18a6 6 0 0 0 0-12v12z" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></symbol>
+  <symbol id="i-moon" viewBox="0 0 24 24"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></symbol>
+  <symbol id="i-menu" viewBox="0 0 24 24"><line x1="4" x2="20" y1="6" y2="6"/><line x1="4" x2="20" y1="12" y2="12"/><line x1="4" x2="20" y1="18" y2="18"/></symbol>
+  <!-- Arrows & Chevrons -->
+  <symbol id="i-sparkles" viewBox="0 0 24 24"><path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"/><path d="M20 3v4"/><path d="M22 5h-4"/></symbol>
+  <symbol id="i-users" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></symbol>
+  <symbol id="i-list-check" viewBox="0 0 24 24"><path d="M11 18H3"/><path d="m15 18 2 2 4-4"/><path d="M16 12H3"/><path d="M16 6H3"/></symbol>
+  <symbol id="i-wrench" viewBox="0 0 24 24"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></symbol>
+  <symbol id="i-download" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/><path d="M12 15V3"/></symbol>
+  <symbol id="i-upload" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m17 8-5-5-5 5"/><path d="M12 3v12"/></symbol>
+  <symbol id="i-badge-check" viewBox="0 0 24 24"><path d="M3.85 8.62a4 4 0 0 1 4.78-4.77 4 4 0 0 1 6.74 0 4 4 0 0 1 4.78 4.78 4 4 0 0 1 0 6.74 4 4 0 0 1-4.77 4.78 4 4 0 0 1-6.75 0 4 4 0 0 1-4.78-4.77 4 4 0 0 1 0-6.76Z"/><path d="m9 12 2 2 4-4"/></symbol>
+  <symbol id="i-send" viewBox="0 0 24 24"><path d="M14.54 21.69a.5.5 0 0 0 .93-.03l6.5-19a.5.5 0 0 0-.64-.64l-19 6.5a.5.5 0 0 0-.03.93l7.93 3.18a2 2 0 0 1 1.11 1.11z"/><path d="m21.85 2.15-10.94 10.93"/></symbol>
+  <symbol id="i-chevrons-up-down" viewBox="0 0 24 24"><path d="m7 15 5 5 5-5"/><path d="m7 9 5-5 5 5"/></symbol>
+  <symbol id="i-brain" viewBox="0 0 24 24"><path d="M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z"/><path d="M12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18Z"/><path d="M12 5v13"/></symbol>
+  <symbol id="i-calendar-clock" viewBox="0 0 24 24"><path d="M21 7.5V6a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h3.5"/><path d="M16 2v4"/><path d="M8 2v4"/><path d="M3 10h5"/><path d="M17.5 17.5 16 16.3V14"/><circle cx="16" cy="16" r="6"/></symbol>
+  <symbol id="i-file-text" viewBox="0 0 24 24"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M10 9H8"/><path d="M16 13H8"/><path d="M16 17H8"/></symbol>
+  <symbol id="i-gauge" viewBox="0 0 24 24"><path d="m12 14 4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/></symbol>
+  <symbol id="i-bot" viewBox="0 0 24 24"><path d="M12 8V4H8"/><rect width="16" height="12" x="4" y="8" rx="2"/><path d="M2 14h2"/><path d="M20 14h2"/><path d="M15 13v2"/><path d="M9 13v2"/></symbol>
+  <symbol id="i-form" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M7 8h10"/><path d="M7 12h10"/><path d="M7 16h6"/></symbol>
+  <symbol id="i-user-pen" viewBox="0 0 24 24"><path d="M11.5 15H7a4 4 0 0 0-4 4v2"/><path d="M21.378 16.626a1 1 0 0 0-3.004-3.004l-4.01 4.012a2 2 0 0 0-.506.854l-.837 2.87a.5.5 0 0 0 .62.62l2.87-.837a2 2 0 0 0 .854-.506z"/><circle cx="10" cy="7" r="4"/></symbol>
+  <symbol id="i-github" viewBox="0 0 24 24"><path d="M15 22v-4a4.8 4.8 0 0 0-1-3.5c3 0 6-2 6-5.5.08-1.25-.27-2.48-1-3.5.28-1.15.28-2.35 0-3.5 0 0-1 0-3 1.5-2.64-.5-5.36-.5-8 0C6 2 5 2 5 2c-.3 1.15-.3 2.35 0 3.5A5.403 5.403 0 0 0 4 9c0 3.5 3 5.5 6 5.5-.39.49-.68 1.05-.85 1.65-.17.6-.22 1.23-.15 1.85v4"/><path d="M9 18c-4.51 2-5-2-7-2"/></symbol>
+  <symbol id="i-arrow-right" viewBox="0 0 24 24"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></symbol>
+  <symbol id="i-arrow-left" viewBox="0 0 24 24"><path d="m12 19-7-7 7-7"/><path d="M19 12H5"/></symbol>
+  <symbol id="i-arrow-down" viewBox="0 0 24 24"><path d="M12 5v14"/><path d="m19 12-7 7-7-7"/></symbol>
+  <symbol id="i-arrow-up-right" viewBox="0 0 24 24"><path d="M7 7h10v10"/><path d="M7 17 17 7"/></symbol>
+  <symbol id="i-chevron-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+  <symbol id="i-chevron-left" viewBox="0 0 24 24"><path d="m15 18-6-6 6-6"/></symbol>
+  <symbol id="i-chevron-right" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></symbol>
+  <!-- Core UI & Demo Actions -->
+  <symbol id="i-bell" viewBox="0 0 24 24"><path d="M10.268 21a2 2 0 0 0 3.464 0"/><path d="M3.262 15.326A1 1 0 0 0 4 17h16a1 1 0 0 0 .74-1.673C19.41 13.956 18 12.499 18 8A6 6 0 0 0 6 8c0 4.499-1.411 5.956-2.738 7.326"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M5 12h14"/><path d="M12 5v14"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></symbol>
+  <symbol id="i-terminal" viewBox="0 0 24 24"><polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/></symbol>
+  <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/></symbol>
+  <symbol id="i-folder" viewBox="0 0 24 24"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></symbol>
+  <symbol id="i-zap" viewBox="0 0 24 24"><path d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></symbol>
+  <symbol id="i-check-circle" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/></symbol>
+  <symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></symbol>
+  <symbol id="i-x-circle" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="m15 9-6 6"/><path d="m9 9 6 6"/></symbol>
+  <symbol id="i-monitor" viewBox="0 0 24 24"><rect width="20" height="14" x="2" y="3" rx="2"/><line x1="8" x2="16" y1="21" y2="21"/><line x1="12" x2="12" y1="17" y2="21"/></symbol>
+  <symbol id="i-rotate-cw" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></symbol>
+  <symbol id="i-loader" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></symbol>
+  <symbol id="i-layout-grid" viewBox="0 0 24 24"><rect width="7" height="7" x="3" y="3" rx="1"/><rect width="7" height="7" x="14" y="3" rx="1"/><rect width="7" height="7" x="14" y="14" rx="1"/><rect width="7" height="7" x="3" y="14" rx="1"/></symbol>
+  <symbol id="i-play" viewBox="0 0 24 24"><polygon points="6 3 20 12 6 21 6 3" fill="currentColor"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></symbol>
+  <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></symbol>
+  <!-- Feature & Capability Icons -->
+  <symbol id="i-layers" viewBox="0 0 24 24"><path d="m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z"/><path d="m22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65"/><path d="m22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65"/></symbol>
+  <symbol id="i-cpu" viewBox="0 0 24 24"><rect width="16" height="16" x="4" y="4" rx="2"/><rect width="6" height="6" x="9" y="9" rx="1"/><path d="M15 2v2"/><path d="M15 20v2"/><path d="M2 15h2"/><path d="M2 9h2"/><path d="M20 15h2"/><path d="M20 9h2"/><path d="M9 2v2"/><path d="M9 20v2"/></symbol>
+  <symbol id="i-shield-check" viewBox="0 0 24 24"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></symbol>
+  <symbol id="i-lock" viewBox="0 0 24 24"><rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></symbol>
+  <symbol id="i-mic" viewBox="0 0 24 24"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" x2="12" y1="19" y2="22"/></symbol>
+  <symbol id="i-image" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2" ry="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/></symbol>
+  <!-- Simplified Monochrome Geometric Platform Icons -->
+  <symbol id="i-plat-docker" viewBox="0 0 24 24"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/></symbol>
+  <symbol id="i-plat-android" viewBox="0 0 24 24"><path d="M4.5 18a7.5 7.5 0 0 1 15 0Z"/><path d="M8.5 11.4 6.6 8"/><path d="M15.5 11.4 17.4 8"/><path d="M9.5 14.5h.01"/><path d="M14.5 14.5h.01"/></symbol>
+  <symbol id="i-plat-ios" viewBox="0 0 24 24"><rect width="14" height="20" x="5" y="2" rx="2.5" ry="2.5"/><path d="M10 6h4"/><path d="M12 18h.01"/></symbol>
+  <symbol id="i-plat-macos" viewBox="0 0 24 24"><path d="M15 6v12a3 3 0 1 0 3-3H6a3 3 0 1 0 3 3V6a3 3 0 1 0-3 3h12a3 3 0 1 0-3-3"/></symbol>
+  <symbol id="i-plat-windows" viewBox="0 0 24 24"><rect width="7.5" height="7.5" x="3.5" y="3.5" rx="1.2"/><rect width="7.5" height="7.5" x="13" y="3.5" rx="1.2"/><rect width="7.5" height="7.5" x="13" y="13" rx="1.2"/><rect width="7.5" height="7.5" x="3.5" y="13" rx="1.2"/></symbol>
+  <symbol id="i-plat-linux" viewBox="0 0 24 24"><rect width="20" height="8" x="2" y="2" rx="2" ry="2"/><rect width="20" height="8" x="2" y="14" rx="2" ry="2"/><line x1="6" x2="6.01" y1="6" y2="6"/><line x1="6" x2="6.01" y1="18" y2="18"/></symbol>
+  <symbol id="i-plat-harmony" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M8.5 14a3.5 3.5 0 0 1 7 0"/><line x1="8" x2="16" y1="16.8" y2="16.8"/></symbol>
+</svg>
+
+<header class="site-header" id="top">
+  <div class="container header-inner">
+    <a class="brand" href="/" data-href-en="/en/">
+      <img src="/img/icon.png" width="28" height="28" alt="RokBot">
+      <span class="brand-name">RokBot</span>
+      <span class="brand-tag"><span lang="zh">私有自托管</span><span lang="en">Self-Hosted</span></span>
+    </a>
+    <nav class="primary-nav" aria-label="主导航 Main navigation">
+      <a href="/#quickstart" data-href-en="/en/#quickstart"><span lang="zh">快速开始</span><span lang="en">Quick Start</span></a>
+      <a href="/#features" data-href-en="/en/#features"><span lang="zh">核心功能</span><span lang="en">Features</span></a>
+      <a href="/#demos" data-href-en="/en/#demos"><span lang="zh">交互演示</span><span lang="en">Live Demos</span></a>
+      <a href="/#workflow" data-href-en="/en/#workflow"><span lang="zh">工作流</span><span lang="en">Workflow</span></a>
+      <a href="/#gallery" data-href-en="/en/#gallery"><span lang="zh">界面画廊</span><span lang="en">Gallery</span></a>
+      <a href="/#clients" data-href-en="/en/#clients"><span lang="zh">客户端</span><span lang="en">Clients</span></a>
+      <a href="/changelog/" data-href-en="/en/changelog/" aria-current="page"><span lang="zh">更新日志</span><span lang="en">Changelog</span></a>
+      <a href="https://github.com/hongfaqiu/rokbot" rel="noopener">GitHub<svg class="ico ico-13" aria-hidden="true"><use href="#i-arrow-up-right"></use></svg></a>
+    </nav>
+    <div class="header-actions">
+      <div class="theme-seg" id="themeSeg" role="radiogroup" aria-label="外观 Appearance">
+        <button type="button" role="radio" data-theme-pref="system" aria-checked="true" title="跟随系统 · System">
+          <svg class="ico ico-15" aria-hidden="true"><use href="#i-contrast"></use></svg>
+        </button>
+        <button type="button" role="radio" data-theme-pref="light" aria-checked="false" title="浅色 · Light">
+          <svg class="ico ico-15" aria-hidden="true"><use href="#i-sun"></use></svg>
+        </button>
+        <button type="button" role="radio" data-theme-pref="dark" aria-checked="false" title="深色 · Dark">
+          <svg class="ico ico-15" aria-hidden="true"><use href="#i-moon"></use></svg>
+        </button>
+      </div>
+      <button class="lang-btn" id="langBtn" type="button" aria-label="Switch language">
+        <span lang="zh">EN</span><span lang="en">中文</span>
+      </button>
+      <button class="mobile-menu-btn" id="mobileMenuBtn" type="button" aria-expanded="false" aria-controls="mobileDrawer" aria-label="打开导航菜单 Menu">
+        <svg class="ico ico-18" aria-hidden="true"><use href="#i-menu"></use></svg>
+      </button>
+    </div>
+  </div>
+  <div class="mobile-drawer" id="mobileDrawer">
+    <nav>
+      <a href="/#quickstart" data-href-en="/en/#quickstart"><span lang="zh">快速开始</span><span lang="en">Quick Start</span></a>
+      <a href="/#features" data-href-en="/en/#features"><span lang="zh">核心功能</span><span lang="en">Features</span></a>
+      <a href="/#demos" data-href-en="/en/#demos"><span lang="zh">交互演示</span><span lang="en">Live Demos</span></a>
+      <a href="/#workflow" data-href-en="/en/#workflow"><span lang="zh">工作流</span><span lang="en">Workflow</span></a>
+      <a href="/#gallery" data-href-en="/en/#gallery"><span lang="zh">界面画廊</span><span lang="en">Gallery</span></a>
+      <a href="/#clients" data-href-en="/en/#clients"><span lang="zh">获取客户端</span><span lang="en">Get Clients</span></a>
+      <a href="/changelog/" data-href-en="/en/changelog/" aria-current="page"><span lang="zh">更新日志</span><span lang="en">Changelog</span></a>
+      <a href="https://github.com/hongfaqiu/rokbot" rel="noopener">GitHub<svg class="ico ico-13" aria-hidden="true"><use href="#i-arrow-up-right"></use></svg></a>
+    </nav>
+  </div>
+</header>
+
+<main>
+  <section class="changelog-hero" id="changelogTop">
+    <div class="container changelog-hero-inner">
+      <span class="section-kicker">Changelog · Release History</span>
+      <h1><span lang="zh">更新日志</span><span lang="en">Changelog</span></h1>
+      <p class="changelog-hero-lead">
+        <span lang="zh">按发布时间汇总 RokBot Host 与六端客户端的历史演进与交互演示，首页仅保留功能与架构介绍。当前最新版本为 <code>v2026.12.07</code>（桌面与网页 <code>1.7.5</code> / 安卓 <code>1.27.0-rokbot.12</code>）；其中桌面端插件系统及内置 CUA、编码工作台插件处于<strong>实验性质</strong>阶段。</span>
+        <span lang="en">Chronological release notes and interactive highlights for RokBot Host and all six clients, kept separate from the feature-focused homepage. Latest release: <code>v2026.12.07</code> (Desktop &amp; Web <code>1.7.5</code> / Android <code>1.27.0-rokbot.12</code>), featuring an <strong>experimental</strong> desktop plugin system, CUA Driver, and in-chat coding drawer.</span>
+      </p>
+      <div class="changelog-jumps" aria-label="版本时间线跳转 Release timeline">
+        <a class="changelog-jump-pill is-latest" href="#v2026-12-07"><span>v2026.12.07</span><span class="mono">1.7.5 · Experimental Plugins</span></a>
+        <a class="changelog-jump-pill" href="#v2026-12-06"><span>v2026.12.06</span><span class="mono">1.7.4 · Voice &amp; iOS</span></a>
+        <a class="changelog-jump-pill" href="#v2026-12-05"><span>v2026.12.05</span><span class="mono">1.7.1 · Capsule &amp; Proactive</span></a>
+        <a class="changelog-jump-pill" href="#v2026-12-03"><span>v2026.12.03</span><span class="mono">Admin 5×24 · Multi-Box</span></a>
+        <a class="changelog-jump-pill" href="#v2026-12-01"><span>v2026.12.01</span><span class="mono">Auto-Approve · Media</span></a>
+        <a class="changelog-jump-pill" href="#v2026-11-27"><span>v2026.11.27</span><span class="mono">Canvas · Usage · CLI</span></a>
+      </div>
+      <div class="changelog-list-meta">
+        <a class="link-ico" href="/" data-href-en="/en/"><span lang="zh">返回官网首页</span><span lang="en">Back to home</span><svg class="ico ico-14" aria-hidden="true"><use href="#i-arrow-right"></use></svg></a>
+        <a class="link-ico" href="https://github.com/hongfaqiu/rokbot/releases" rel="noopener">GitHub Releases<svg class="ico ico-14" aria-hidden="true"><use href="#i-arrow-up-right"></use></svg></a>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== WHAT'S NEW (2026-12-07) — BENTO ==================== -->
+  <!-- Shipped on main up to v2026.12.07 (PR #239-#256). -->
+  <section class="section whatsnew-section" id="v2026-12-07" aria-labelledby="whatsnewHeading">
+    <div class="container">
+      <div class="section-head">
+        <span class="section-kicker">What’s new · 2026-12-07</span>
+        <h2 id="whatsnewHeading"><span lang="zh">12 月 7 日：1.7.5 发布、实验性插件系统与聊天页内编码抽屉</span><span lang="en">Dec 7: 1.7.5 release, experimental plugin system &amp; in-chat coding drawer</span></h2>
+        <p>
+          <span lang="zh">全桌面端与网页版升至 1.7.5、安卓升至 <code>1.27.0-rokbot.12</code>。本次重点引入<strong>实验性质</strong>的桌面插件宿主、CUA 图形驱动与本地编码代理插件（支持 Codex / Claude Code / Antigravity 与聊天页内 Orca 浮动抽屉，不脱离主对话）；插件接口与交互仍在快速演进，建议先在测试目录试用。</span>
+          <span lang="en">Desktop and Web advance to 1.7.5 alongside Android <code>1.27.0-rokbot.12</code>. Highlights include an <strong>experimental</strong> desktop plugin host with CUA GUI Driver and Local Coding Agents (Codex / Claude Code / Antigravity, Worktree isolation, and an Orca-styled in-chat floating drawer that keeps you inside the conversation); plugin APIs and UI remain experimental.</span>
+        </p>
+      </div>
+
+      <div class="bento bento-v4">
+        <!-- 12-07 A · In-Chat Coding Card & Floating Drawer (Experimental) -->
+        <article class="bento-card v4-wide reveal">
+          <header class="bento-head">
+            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-terminal"></use></svg></span>
+            <span class="wn-exp-pill"><span lang="zh">实验性质</span><span lang="en">Experimental</span></span>
+            <span class="bento-tag mono">Coding Drawer · Orca UI</span>
+          </header>
+          <h3><span lang="zh">聊天页内编码卡片与浮动抽屉，不脱离主对话完成审批与 Diff</span><span lang="en">In-chat coding card &amp; floating drawer — review diffs &amp; approve without leaving chat</span></h3>
+          <p><span lang="zh">本地编码代理插件支持在 Bot 消息中渲染状态卡片，点击即在当前页右侧（手机端为底部抽屉）展开 Orca 浮动面板，直接完成对话审批、行级 Diff 批注、切换 Codex/Claude/Antigravity 接力以及 Worktree 终端命令；另有独立工作台、免手输文件夹选择器与本机历史导入。</span><span lang="en">Local Coding Agents turn session links in Bot messages into live Orca cards. Click to slide open an in-page right drawer (or mobile bottom sheet) directly over chat for tool approvals, inline diff review comments, engine handoff (Codex/Claude/Antigravity), and worktree shell commands — plus a full standalone workbench, visual folder picker, and history import.</span></p>
+          <div class="wn-widget" id="wnDrawerDemo" role="region" aria-label="聊天页内编码浮动抽屉动态演示">
+            <div class="wn-seg-bar" role="group" aria-label="Drawer state">
+              <button type="button" class="wn-seg-btn is-active" data-wn-drawer="card" aria-pressed="true"><span lang="zh">聊天卡片</span><span lang="en">Chat card</span></button>
+              <button type="button" class="wn-seg-btn" data-wn-drawer="activity" aria-pressed="false"><span lang="zh">对话与审批</span><span lang="en">Activity</span></button>
+              <button type="button" class="wn-seg-btn" data-wn-drawer="diff" aria-pressed="false"><span lang="zh">Diff 批注</span><span lang="en">Diff review</span></button>
+              <button type="button" class="wn-seg-btn" data-wn-drawer="terminal" aria-pressed="false"><span lang="zh">Worktree 终端</span><span lang="en">Terminal</span></button>
+            </div>
+            <div class="wn-drawer-stage" data-wn-drawer-stage>
+              <div class="wn-mini-chat">
+                <div class="wn-mini-msg"><span lang="zh">已为你接管本地编码会话（实验性质），点卡片直接在当前聊天页展开抽屉：</span><span lang="en">Local coding session ready (Experimental). Click to expand inside chat:</span></div>
+                <div class="wn-mini-card">
+                  <div class="wn-mini-card-meta">
+                    <div class="wn-mini-card-top">
+                      <span class="wn-exp-pill">Claude Code</span>
+                      <span class="mono">+24 -1</span>
+                      <span class="mono">feat/inpage-drawer</span>
+                    </div>
+                    <div class="wn-mini-card-title">Refine math helpers &amp; unit tests</div>
+                  </div>
+                  <button type="button" class="wn-mini-open-btn" data-wn-drawer-open><span lang="zh">展开会话</span><span lang="en">Expand</span></button>
+                </div>
+              </div>
+              <div class="wn-float-drawer">
+                <div class="wn-float-head">
+                  <span>feat/inpage-drawer · Experimental</span>
+                  <button type="button" class="wn-seg-btn" data-wn-drawer-close aria-label="收起抽屉">×</button>
+                </div>
+                <div class="wn-float-pane is-active mono" data-wn-drawer-pane="activity">
+                  <div class="wn-tool-line"><span>Read src/math.mjs</span><span class="wn-ok-txt">done</span></div>
+                  <div class="wn-tool-line"><span>Edit test/math.test.mjs</span><span class="wn-ok-txt">done</span></div>
+                  <div class="wn-tool-line"><span>Approval: npm test</span><span class="wn-exp-pill"><span lang="zh">待允许</span><span lang="en">Approve</span></span></div>
+                </div>
+                <div class="wn-float-pane mono" data-wn-drawer-pane="diff">
+                  <div class="wn-diff-line is-add">+ export function multiply(a, b) {</div>
+                  <div class="wn-diff-line is-add">+   return a * b;</div>
+                  <div class="wn-diff-note"><span lang="zh">行级批注 #src/math.mjs:4 已附加</span><span lang="en">Inline comment attached at src/math.mjs:4</span></div>
+                </div>
+                <div class="wn-float-pane mono" data-wn-drawer-pane="terminal">
+                  <div class="wn-tool-line"><span>$ node --test &amp;&amp; git status -s</span><span class="wn-ok-txt">0</span></div>
+                  <div class="wn-diff-line is-add">2 pass · 0 fail · worktree clean</div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </article>
+
+        <!-- 12-07 B · Experimental Plugin Host & CUA Driver -->
+        <article class="bento-card v4-side reveal">
+          <header class="bento-head">
+            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-cpu"></use></svg></span>
+            <span class="wn-exp-pill"><span lang="zh">实验性质</span><span lang="en">Experimental</span></span>
+            <span class="bento-tag mono">Plugin Host &amp; CUA</span>
+          </header>
+          <h3><span lang="zh">实验性插件宿主、CUA 图形驱动与高分截图策略</span><span lang="en">Experimental plugin host, CUA Driver &amp; high-res UI policy</span></h3>
+          <p><span lang="zh">独立「插件」设置页与槽位互斥调度，支持 Mac/Windows/Linux 按需安装 CUA Driver（单飞防重入）；由 <code>tool-hints</code> 自动驱使历史高分 UI 截图以 <code>1920px / 512KB / q90</code> 清晰保留。</span><span lang="en">Standalone Plugins settings tab with exclusive slot scheduling and single-flight CUA Driver install for Mac/Windows/Linux; <code>tool-hints</code> automatically preserves UI screenshots up to <code>1920px / 512KB / q90</code>.</span></p>
+          <div class="wn-widget" id="wnCuaDemo" role="region" aria-label="插件宿主与 CUA 驱动模式切换">
+            <div class="wn-seg-bar" role="group" aria-label="Plugin slot mode">
+              <button type="button" class="wn-seg-btn is-active" data-wn-cua="cua" aria-pressed="true">CUA Driver</button>
+              <button type="button" class="wn-seg-btn" data-wn-cua="native" aria-pressed="false"><span lang="zh">原生回退</span><span lang="en">Native fallback</span></button>
+              <button type="button" class="wn-seg-btn" data-wn-cua="hires" aria-pressed="false">1920px UI</button>
+            </div>
+            <div class="wn-cua-pane is-active mono" data-wn-cua-pane="cua">
+              <div><span>computer-gui slot</span><b class="wn-ok-txt">cua-bridge · hot-reloaded</b></div>
+              <div><span>Platforms</span><b>macOS · Win · Linux</b></div>
+            </div>
+            <div class="wn-cua-pane mono" data-wn-cua-pane="native">
+              <div><span>computer-gui slot</span><b>native-computer-plugin</b></div>
+              <div><span>Missing TCC perm</span><b class="wn-ctx-warn">permissionHelp</b></div>
+            </div>
+            <div class="wn-cua-pane mono" data-wn-cua-pane="hires">
+              <div><span>tool-hints tier</span><b class="wn-ok-txt">high-res-ui</b></div>
+              <div><span>Retention cap</span><b>1920px · 512KB · q90</b></div>
+            </div>
+          </div>
+        </article>
+
+        <!-- 12-07 C · Task Progress Sync, Shell Humanizer & Group/Box Relay -->
+        <article class="bento-card v4-wide reveal">
+          <header class="bento-head">
+            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-sparkles"></use></svg></span>
+            <span class="bento-tag mono">Tasks · Group · Box</span>
+          </header>
+          <h3><span lang="zh">任务进度实时同步、Shell 语义化、群聊续跑与 Box 路由修复</span><span lang="en">Live task sync, humanized shell activity, group relay &amp; Box fixes</span></h3>
+          <p><span lang="zh">实时同步后台进度并将繁琐 Shell 命令语义化为简洁摘要，修复 Android 顶栏胶囊重叠（#252）；支持群聊卡片原群回发与成员任务完成后回归原群续跑（#240/#253），同时修复内置/直连 Box 的窗口定位与密钥同步（#242/#245）。</span><span lang="en">Syncs live task progress and humanizes raw shell commands while fixing Android header capsule overlap (#252); group cards and member tasks continue in their originating group (#240/#253), and built-in / direct Box windows get exact window affinity and secrets (#242/#245).</span></p>
+          <div class="wn-widget" id="wnTasks1207Demo" role="region" aria-label="任务同步与群聊续跑演示">
+            <div class="wn-seg-bar" role="group" aria-label="Sync and relay items">
+              <button type="button" class="wn-seg-btn is-active" data-wn-t1207="shell" aria-pressed="true"><span lang="zh">Shell 语义化</span><span lang="en">Humanized shell</span></button>
+              <button type="button" class="wn-seg-btn" data-wn-t1207="group" aria-pressed="false"><span lang="zh">群聊续跑</span><span lang="en">Group relay</span></button>
+              <button type="button" class="wn-seg-btn" data-wn-t1207="box" aria-pressed="false"><span lang="zh">Box 密钥与窗口</span><span lang="en">Box secrets</span></button>
+            </div>
+            <div class="wn-t1207-pane is-active mono" data-wn-t1207-pane="shell">
+              <div><span>Raw command</span><span>git diff --stat &amp;&amp; npm test</span></div>
+              <div><span>Android/Web Capsule</span><b class="wn-ok-txt"><span lang="zh">检查变更并运行测试</span><span lang="en">Reviewing diff &amp; tests</span></b></div>
+            </div>
+            <div class="wn-t1207-pane mono" data-wn-t1207-pane="group">
+              <div><span>Group turn owner</span><b>@architect → subagent</b></div>
+              <div><span>Completion target</span><b class="wn-ok-txt">same group room (#253)</b></div>
+            </div>
+            <div class="wn-t1207-pane mono" data-wn-t1207-pane="box">
+              <div><span>Built-in / direct fork</span><b class="wn-ok-txt">window + secrets synced</b></div>
+              <div><span>PR fixes</span><b>#242 · #245</b></div>
+            </div>
+          </div>
+        </article>
+
+        <!-- 12-07 D · Image Guardrail & 1.7.5 Polish -->
+        <article class="bento-card v4-side reveal">
+          <header class="bento-head">
+            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-image"></use></svg></span>
+            <span class="bento-tag mono">Guardrail · 1.7.5</span>
+          </header>
+          <h3><span lang="zh">当轮图片无损护栏、防闪烁与 1.7.5 全端细节加固</span><span lang="en">Current-turn image guardrail, anti-blink &amp; 1.7.5 polish</span></h3>
+          <p><span lang="zh">当前对话轮次图片在 <code>2048px / 3.5MB</code> 护栏内无损直传（#246）；修复虚拟滚动消息列表导致的输入建议条闪烁（#249）、设置链接 TDZ 报错（#244）与未描述应用保护（#254）。</span><span lang="en">Current-turn images remain uncompressed within the <code>2048px / 3.5MB</code> guardrail (#246); eliminates virtualized transcript suggestion blinking (#249), link preview TDZ errors (#244), and undescribed app descriptor crashes (#254).</span></p>
+          <div class="wn-widget" id="wnGuard1207Demo" role="region" aria-label="1.7.5 图片护栏与稳定性切换">
+            <div class="wn-seg-bar" role="group" aria-label="1.7.5 polish items">
+              <button type="button" class="wn-seg-btn is-active" data-wn-g1207="guard" aria-pressed="true"><span lang="zh">图片护栏</span><span lang="en">Image cap</span></button>
+              <button type="button" class="wn-seg-btn" data-wn-g1207="blink" aria-pressed="false"><span lang="zh">防闪烁</span><span lang="en">Anti-blink</span></button>
+              <button type="button" class="wn-seg-btn" data-wn-g1207="preview" aria-pressed="false"><span lang="zh">异常保护</span><span lang="en">Guards</span></button>
+            </div>
+            <div class="wn-g1207-pane is-active mono" data-wn-g1207-pane="guard">
+              <div><span>Current turn</span><b class="wn-ok-txt">Lossless ≤ 2048px / 3.5MB</b></div>
+              <div><span>Prior turns</span><b>Optimized + cached</b></div>
+            </div>
+            <div class="wn-g1207-pane mono" data-wn-g1207-pane="blink">
+              <div><span>Virtualized transcript</span><b class="wn-ok-txt">0 re-mount flicker (#249)</b></div>
+              <div><span>Desktop &amp; Web</span><b>1.7.5</b></div>
+            </div>
+            <div class="wn-g1207-pane mono" data-wn-g1207-pane="preview">
+              <div><span>Settings link / apps</span><b class="wn-ok-txt">TDZ &amp; null guards (#244/#254)</b></div>
+              <div><span>Android</span><b>1.27.0-rokbot.12</b></div>
+            </div>
+          </div>
+        </article>
+      </div>
+
+      <div class="release-strip reveal">
+        <span class="release-strip-label"><span lang="zh">对应 PR</span><span lang="en">Merged PRs</span></span>
+        <span class="release-strip-items">
+          <span><svg class="ico ico-14" aria-hidden="true"><use href="#i-terminal"></use></svg><span lang="zh">实验性插件、CUA 与 Orca 抽屉（#255）</span><span lang="en">Experimental plugins, CUA &amp; Orca drawer (#255)</span></span>
+          <span><svg class="ico ico-14" aria-hidden="true"><use href="#i-sparkles"></use></svg><span lang="zh">任务同步与群聊/Box 修复（#240/#242/#245/#252/#253）</span><span lang="en">Task sync &amp; group/Box fixes (#240/#242/#245/#252/#253)</span></span>
+          <span><svg class="ico ico-14" aria-hidden="true"><use href="#i-image"></use></svg><span lang="zh">图片护栏与客户端稳定性（#239/#244/#246/#248/#249/#254）</span><span lang="en">Image guardrail &amp; stability (#239/#244/#246/#248/#249/#254)</span></span>
+        </span>
+        <a class="link-ico" href="https://github.com/hongfaqiu/rokbot/blob/main/docs/releases/2026-12-07.md" rel="noopener"><span lang="zh">完整更新说明</span><span lang="en">Full release notes</span><svg class="ico ico-14" aria-hidden="true"><use href="#i-arrow-up-right"></use></svg></a>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== WHAT'S NEW (2026-12-06) ==================== -->
+  <section class="section whatsnew-section" id="v2026-12-06" aria-labelledby="whatsnew1206Heading">
+    <div class="container">
+      <div class="section-head">
+        <span class="section-kicker">Release · 2026-12-06 · v2026.12.06</span>
+        <h2 id="whatsnew1206Heading"><span lang="zh">12 月 6 日：1.7.4 低延迟流式语音调优、多账号完善与 iOS 重打</span><span lang="en">Dec 6: 1.7.4 low-latency streaming voice tuning, multi-account polish &amp; iOS rebuild</span></h2>
+        <p>
+          <span lang="zh">桌面与网页版升至 <code>1.7.4</code>、安卓升至 <code>1.27.0-rokbot.11</code>（<code>328311</code>）并重编 <code>RokBotLocal.dylib</code> 同步重打 iOS <code>1.26.0</code> 未签名 IPA。围绕实时语音通话将首句分句字符门槛减半、字幕即时流式下发、VAD 静音截断降至 <code>550 ms</code>、TTS 首包预缓冲升至 <code>960 ms</code> 并配合 <code>prefetch=1</code> 与 HTTP 429 重试防止 OpenRouter 通道限流断音；同步修复 0-Bot 配对引导死循环、跨端 AI 设置深度链接、Android 任务胶囊顶栏对齐，以及群聊引用附件与表单提交后自动续跑。</span>
+          <span lang="en">Desktop and Web ship <code>1.7.4</code> alongside Android <code>1.27.0-rokbot.11</code> (<code>328311</code>) and a rebuilt <code>RokBotLocal.dylib</code> / unsigned iOS <code>1.26.0</code> IPA. Live voice calls cut first-sentence chunk thresholds in half, stream captions immediately, trim VAD end-silence to <code>550 ms</code>, boost initial TTS prebuffer to <code>960 ms</code>, and use <code>prefetch=1</code> with abortable HTTP 429 retries; also fixes the 0-Bot pairing loop, cross-client AI settings deep links, Android task capsule header layout, and group attachment / interactive form continuation.</span>
+        </p>
+      </div>
+      <div class="release-strip reveal">
+        <span class="release-strip-label"><span lang="zh">对应 PR</span><span lang="en">Merged PRs</span></span>
+        <span class="release-strip-items">
+          <span><svg class="ico ico-14" aria-hidden="true"><use href="#i-mic"></use></svg><span lang="zh">低延迟语音、首包预缓冲与音色连续性（#225/#226/#228/#231/#232/#236）</span><span lang="en">Voice latency, prebuffer &amp; tone continuity (#225/#226/#228/#231/#232/#236)</span></span>
+          <span><svg class="ico ico-14" aria-hidden="true"><use href="#i-users"></use></svg><span lang="zh">多账号切换、群聊续跑与深度链接（#224/#227/#229/#230/#233/#234/#235/#237/#238）</span><span lang="en">Multi-account, group continuation &amp; deep links (#224/#227/#229/#230/#233–#238)</span></span>
+        </span>
+        <a class="link-ico" href="https://github.com/hongfaqiu/rokbot/blob/main/docs/releases/2026-12-06.md" rel="noopener"><span lang="zh">完整更新说明</span><span lang="en">Full release notes</span><svg class="ico ico-14" aria-hidden="true"><use href="#i-arrow-up-right"></use></svg></a>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== WHAT'S NEW (2026-12-05) — BENTO ==================== -->
+  <!-- Shipped on main up to v2026.12.05.2 (PR #211 / #212). -->
+  <section class="section whatsnew-section" id="v2026-12-05" aria-labelledby="whatsnew1205Heading">
+    <div class="container">
+      <div class="section-head">
+        <span class="section-kicker">What’s new · 2026-12-05</span>
+        <h2 id="whatsnew1205Heading"><span lang="zh">12 月 5 日：全平台升至 1.7.1、流式语音通话与重播、任务胶囊与主动互动</span><span lang="en">Dec 5: Desktop &amp; Web 1.7.1, streaming voice calls &amp; replay, task capsule &amp; proactive check-ins</span></h2>
+        <p>
+          <span lang="zh">macOS、Windows、Linux 与网页端基于 1.7.0 渲染基座升至 1.7.1 并统一官方组件；语音通话支持流式分句 TTS、240 ms 抖动缓冲、流畅打断、ASR 标签过滤与双向点击重播，安卓 1.27.0-rokbot.8 同步补齐原生顶部齿轮调声与气泡重播；新增 Muse 风格任务进度胶囊与人格自适应主动互动（第 7 个场景路由）及按用户细粒度权限。</span>
+          <span lang="en">Desktop and Web ship 1.7.1 on the 1.7.0 renderer baseline with unified official UI components; live voice calls add sentence-chunked streaming TTS, 240 ms jitter buffering, barge-in, ASR tag cleanup, and bidirectional click-to-replay, with Android 1.27.0-rokbot.8 adding native top-gear voice controls and bubble replay; plus Muse-style task capsule, proactive check-ins (7th route), and per-user policies.</span>
+        </p>
+      </div>
+
+      <div class="bento bento-v4">
+        <!-- 12-05 A · Streaming Voice Calls -->
+        <article class="bento-card v4-wide reveal">
+          <header class="bento-head">
+            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-mic"></use></svg></span>
+            <span class="bento-tag mono">Voice Call · Streaming TTS</span>
+          </header>
+          <h3><span lang="zh">流式分句 TTS 语音通话、流畅打断与点击重播</span><span lang="en">Sentence-chunked streaming TTS, barge-in &amp; click-to-replay</span></h3>
+          <p><span lang="zh">大模型吐字即通过 <code>voice-call-stream</code> 按句预取 TTS，桌面端原生采样率播放配 <code>ChromeWideEchoCancellation</code> 与 AGC、<code>240 ms</code> 抖动缓冲与打断短时容差；<code>cleanTranscriptText</code> 自动剥离 ASR 说话人及音效标签，<code>POST /local/voice/replay</code> 缓存双向 WAV 支持通话气泡点击重播，安卓 1.27.0-rokbot.8 补齐顶部齿轮实时调音色/语速（<code>0.5x–2.0x</code>）。</span><span lang="en">Model deltas stream via <code>voice-call-stream</code> into sentence-chunked prefetch TTS; desktop plays at native sample rate with <code>ChromeWideEchoCancellation</code>, mic AGC, <code>240 ms</code> jitter buffer, and responsive barge-in; <code>cleanTranscriptText</code> strips ASR speaker/SFX tags, <code>POST /local/voice/replay</code> enables click-to-replay, and Android 1.27.0-rokbot.8 adds native top-gear voice/speed controls (<code>0.5x–2.0x</code>).</span></p>
+          <div class="wn-widget wn-voice-demo" id="wnVoiceDemo" role="region" aria-label="流式语音通话分句合成演示">
+            <div class="wn-seg-bar" role="group" aria-label="TTS delivery mode">
+              <button type="button" class="wn-seg-btn is-active" data-wn-voice="stream" aria-pressed="true"><span lang="zh">流式分句</span><span lang="en">Sentence-chunked</span></button>
+              <button type="button" class="wn-seg-btn" data-wn-voice="batch" aria-pressed="false"><span lang="zh">整段等待</span><span lang="en">Full-reply wait</span></button>
+            </div>
+            <div class="wn-box-pipe mono">
+              <span class="wn-node">LLM Delta</span>
+              <span class="wn-wire"><i></i></span>
+              <span class="wn-node">Chunker</span>
+              <span class="wn-wire"><i></i></span>
+              <span class="wn-node">Prefetch TTS</span>
+              <span class="wn-wire"><i></i></span>
+              <span class="wn-node is-target" data-wn-voice-target>240 ms Jitter</span>
+            </div>
+            <div class="wn-status-pane is-active mono" data-wn-voice-pane="stream"><i class="wn-dot is-ok"></i><span>First audio ~420 ms · VAD hysteresis · Mic AGC</span></div>
+            <div class="wn-status-pane mono" data-wn-voice-pane="batch"><i class="wn-dot is-warn"></i><span>Wait full reply ~3.8 s · no prefetch</span></div>
+          </div>
+        </article>
+
+        <!-- 12-05 B · Task Progress Capsule & Proactive Check-ins -->
+        <article class="bento-card v4-side reveal">
+          <header class="bento-head">
+            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-sparkles"></use></svg></span>
+            <span class="bento-tag mono">Tasks &amp; Proactive</span>
+          </header>
+          <h3><span lang="zh">Muse 风格任务进度胶囊与人格自适应主动互动</span><span lang="en">Muse-style task progress capsule &amp; proactive check-ins</span></h3>
+          <p><span lang="zh">桌面、网页与安卓端对话顶部提供可折叠的任务进度胶囊，支持显隐开关、精确活跃计数与实时活动摘要，停止或取消对话自动清理未完结任务；新增 <code>proactive-engine</code> 与第 7 个场景路由「主动互动」，支持全局/单 Bot 静默时段与一键测试主动问候。</span><span lang="en">Desktop, Web, and Android render a collapsible header task capsule with visibility toggle, accurate active counts, live activity summaries, and stop-turn cleanup; <code>proactive-engine</code> and a 7th <code>proactive</code> scenario route support global/per-Bot quiet hours and one-click test check-ins.</span></p>
+          <div class="wn-widget wn-cap-demo" id="wnCapsuleDemo" role="region" aria-label="任务进度胶囊与主动互动状态演示">
+            <div class="wn-cap-head">
+              <div class="wn-seg-bar" role="group" aria-label="Capsule state">
+                <button type="button" class="wn-seg-btn is-active" data-wn-cap="running" aria-pressed="true"><span lang="zh">执行中</span><span lang="en">Active</span></button>
+                <button type="button" class="wn-seg-btn" data-wn-cap="quiet" aria-pressed="false"><span lang="zh">静默时段</span><span lang="en">Quiet hours</span></button>
+                <button type="button" class="wn-seg-btn" data-wn-cap="stopped" aria-pressed="false"><span lang="zh">停止清理</span><span lang="en">Stop cleanup</span></button>
+              </div>
+              <span class="wn-pill mono" data-wn-cap-pill>Capsule · ON</span>
+            </div>
+            <div class="wn-status-pane is-active mono" data-wn-cap-pane="running"><i class="wn-dot is-ok"></i><span>2 active · build-web · verify-e2e</span></div>
+            <div class="wn-status-pane mono" data-wn-cap-pane="quiet"><i class="wn-dot is-warn"></i><span>23:00–08:00 · proactive suppressed · route #7</span></div>
+            <div class="wn-status-pane mono" data-wn-cap-pane="stopped"><i class="wn-dot is-muted"></i><span>Turn stopped · unfinished tasks cleared</span></div>
+          </div>
+        </article>
+
+        <!-- 12-05 C · Desktop & Web 1.7.1 + Web Multi-Account & Mobile Parity -->
+        <article class="bento-card v4-wide reveal">
+          <header class="bento-head">
+            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-layers"></use></svg></span>
+            <span class="bento-tag mono">Clients 1.7.1</span>
+          </header>
+          <h3><span lang="zh">全桌面端与网页升至 1.7.1，Web 多账号与移动端对齐安卓</span><span lang="en">Desktop &amp; Web 1.7.1, multi-account vault &amp; mobile parity</span></h3>
+          <p><span lang="zh">macOS、Windows（重做安装向导）、Linux（x64/arm64）与网页端基于官方 1.7.0 渲染基座升至 1.7.1（保留 1.6.0/1.3.0 回退），采用官方 <code>Select</code> / <code>Button</code> / <code>Section</code> 组件，新增独立「关于 / 免责声明 / GitHub」页与悬浮输入栏滚轮接力；Web 新增多账号凭证库并全面对齐安卓手势与登录，安卓同步升至 <code>1.27.0-rokbot.8</code>。</span><span lang="en">macOS, Windows (redesigned setup wizard), Linux, and Web ship 1.7.1 on the official 1.7.0 renderer baseline (with 1.6.0/1.3.0 fallbacks), adopting official <code>Select</code>/<code>Button</code>/<code>Section</code> UI, a dedicated About/Disclaimer/GitHub page, and composer wheel forwarding; Web adds a multi-account vault and Android-aligned mobile gestures, alongside Android <code>1.27.0-rokbot.8</code>.</span></p>
+          <div class="wn-widget wn-c170-demo" id="wnClient170Demo" role="region" aria-label="1.7.0 各端升级要点切换">
+            <div class="wn-seg-bar" role="group" aria-label="Client platform highlights">
+              <button type="button" class="wn-seg-btn is-active" data-wn-c170="desktop" aria-pressed="true">Desktop 1.7.1</button>
+              <button type="button" class="wn-seg-btn" data-wn-c170="web" aria-pressed="false">Web 1.7.1</button>
+              <button type="button" class="wn-seg-btn" data-wn-c170="android" aria-pressed="false">Android .8</button>
+            </div>
+            <div class="wn-c170-pane is-active" data-wn-c170-pane="desktop">
+              <div class="wn-nav-top"><strong class="wn-nav-title">macOS · Windows · Linux</strong><span class="wn-pill mono">1.7.1 (1.7.0 base)</span></div>
+              <div class="wn-nav-chips">
+                <span class="wn-page-chip is-accent"><span lang="zh">官方 Select/Button</span><span lang="en">Official Select/Button</span></span>
+                <span class="wn-page-chip"><span lang="zh">Windows 新安装向导</span><span lang="en">New Win setup wizard</span></span>
+                <span class="wn-page-chip"><span lang="zh">输入栏滚轮接力</span><span lang="en">Composer wheel relay</span></span>
+              </div>
+            </div>
+            <div class="wn-c170-pane" data-wn-c170-pane="web">
+              <div class="wn-nav-top"><strong class="wn-nav-title">Web Client</strong><span class="wn-pill mono">1.7.1 UI (1.7.0)</span></div>
+              <div class="wn-nav-chips">
+                <span class="wn-page-chip is-accent"><span lang="zh">多账号凭证库</span><span lang="en">Multi-account vault</span></span>
+                <span class="wn-page-chip"><span lang="zh">移动端手势对齐</span><span lang="en">Android gesture parity</span></span>
+                <span class="wn-page-chip"><span lang="zh">通话栏实时选声</span><span lang="en">Live call-bar gear</span></span>
+              </div>
+            </div>
+            <div class="wn-c170-pane" data-wn-c170-pane="android">
+              <div class="wn-nav-top"><strong class="wn-nav-title">Android Native</strong><span class="wn-pill mono">1.27.0-rokbot.8</span></div>
+              <div class="wn-nav-chips">
+                <span class="wn-page-chip is-accent"><span lang="zh">原生通话调声 + 重播</span><span lang="en">Top gear + replay</span></span>
+                <span class="wn-page-chip"><span lang="zh">任务胶囊 + 主动设置</span><span lang="en">Capsule + proactive</span></span>
+                <span class="wn-page-chip"><span lang="zh">独立关于页与热重载</span><span lang="en">About page &amp; reload</span></span>
+              </div>
+            </div>
+          </div>
+        </article>
+
+        <!-- 12-05 D · Per-User Permissions, Model Reload & VNC/Instabox -->
+        <article class="bento-card v4-side reveal">
+          <header class="bento-head">
+            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-shield-check"></use></svg></span>
+            <span class="bento-tag mono">Multi-Tenant &amp; Ops</span>
+          </header>
+          <h3><span lang="zh">按用户细粒度权限、模型热重载与 VNC 路由修复</span><span lang="en">Per-user policies, force model reload &amp; VNC/Instabox fixes</span></h3>
+          <p><span lang="zh">「系统 → 用户」支持按人开关语音通话、模型切换、虚拟电脑访问与专属模型策略；支持强制应用待生效的模型重载并修复仅 decode 吞吐统计；按 Bot/LAN 与 HTTPS 网关重写 VNC 票据，区分 Instabox 冷却与不可达状态，并为每个 <code>local-exec</code> 连接分配独立 computer ID。</span><span lang="en">System → Users adds per-user toggles for voice calls, model switching, box access, and model bindings; force-apply pending model reloads and accurate decode-only stats; per-Bot/LAN and HTTPS VNC routing, Instabox cooldown checks, and unique <code>local-exec</code> IDs.</span></p>
+          <div class="wn-widget wn-perm-demo" id="wnPermDemo" role="region" aria-label="按用户权限与模型策略演示">
+            <div class="wn-seg-bar" role="group" aria-label="Tenant policy preset">
+              <button type="button" class="wn-seg-btn is-active" data-wn-perm="admin" aria-pressed="true"><span lang="zh">管理员</span><span lang="en">Admin</span></button>
+              <button type="button" class="wn-seg-btn" data-wn-perm="member" aria-pressed="false"><span lang="zh">成员</span><span lang="en">Member</span></button>
+              <button type="button" class="wn-seg-btn" data-wn-perm="restricted" aria-pressed="false"><span lang="zh">受限</span><span lang="en">Restricted</span></button>
+            </div>
+            <div class="wn-perm-pane is-active mono" data-wn-perm-pane="admin">
+              <div><span>Voice Call / Model Switch</span><b class="wn-ok-txt">allow · allow</b></div>
+              <div><span>Box / Model Binding</span><b>per-user · all profiles</b></div>
+            </div>
+            <div class="wn-perm-pane mono" data-wn-perm-pane="member">
+              <div><span>Voice Call / Model Switch</span><b class="wn-ok-txt">allow · allow</b></div>
+              <div><span>Box / Model Binding</span><b>shared · team-sonnet</b></div>
+            </div>
+            <div class="wn-perm-pane mono" data-wn-perm-pane="restricted">
+              <div><span>Voice Call / Model Switch</span><b class="wn-ctx-warn">deny · locked</b></div>
+              <div><span>Box / Model Binding</span><b>none · fast-haiku only</b></div>
+            </div>
+            <div class="wn-hint-foot mono">
+              <span><i class="wn-dot is-ok"></i>Model reload · force-apply ready</span>
+              <span><i class="wn-dot is-ok"></i>HTTPS VNC ticket</span>
+            </div>
+          </div>
+        </article>
+      </div>
+
+      <div class="release-strip reveal">
+        <span class="release-strip-label"><span lang="zh">对应 PR</span><span lang="en">Merged PRs</span></span>
+        <span class="release-strip-items">
+          <span><svg class="ico ico-14" aria-hidden="true"><use href="#i-layers"></use></svg><span lang="zh">1.7.1 与 UI 对齐（#173/#179/#188/#201/#205–#209）</span><span lang="en">1.7.1 &amp; UI parity (#173/#179/#188/#201/#205–#209)</span></span>
+          <span><svg class="ico ico-14" aria-hidden="true"><use href="#i-mic"></use></svg><span lang="zh">流式语音、打断与重播（#196/#199/#203/#211）</span><span lang="en">Streaming voice, barge-in &amp; replay (#196/#199/#203/#211)</span></span>
+          <span><svg class="ico ico-14" aria-hidden="true"><use href="#i-sparkles"></use></svg><span lang="zh">任务胶囊、主动互动与权限（#180–#186/#193/#200/#202/#210/#212）</span><span lang="en">Capsule, proactive &amp; policies (#180–#186/#193/#200/#202/#210/#212)</span></span>
+        </span>
+        <a class="link-ico" href="https://github.com/hongfaqiu/rokbot/blob/main/docs/releases/2026-12-05.md" rel="noopener"><span lang="zh">完整更新说明</span><span lang="en">Full release notes</span><svg class="ico ico-14" aria-hidden="true"><use href="#i-arrow-up-right"></use></svg></a>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== WHAT'S NEW (2026-12-03) — BENTO ==================== -->
+  <!-- Shipped on main up to cbc7c88 (68d341f..cbc7c88): #149, #147, #150, #151, #148, #125, #146, #155. -->
+  <section class="section whatsnew-section" id="v2026-12-03" aria-labelledby="whatsnew1203Heading">
+    <div class="container">
+      <div class="section-head">
+        <span class="section-kicker">What’s new · 2026-12-03</span>
+        <h2 id="whatsnew1203Heading"><span lang="zh">12 月 3 日：后台 5 组 24 页与视觉升级，多 Box 按 Bot 路由与上下文提速</span><span lang="en">Dec 3: 5-group/24-page admin polish, multi-Box per-Bot routing &amp; faster context</span></h2>
+        <p>
+          <span lang="zh">管理后台重构为 5 大分组 24 个一级页面并统一设计 Token 与概览视觉；Host 支持注册多台 Box、按 Bot 绑定执行节点或设为不依赖 Box 的纯本机模式；图片压缩与前缀复用进一步降低长会话延迟，容器提示与安卓/桌面体验同步修复。</span>
+          <span lang="en">The admin console reorganizes into 5 sidebar groups across 24 top-level pages with unified design tokens; the Host adds a multi-Box registry, per-Bot routing and a no-box mode; image/context pruning cuts long-turn latency, alongside container hint and client fixes.</span>
+        </p>
+      </div>
+
+      <div class="bento bento-v4">
+        <!-- 12-03 A · Admin nav restructure & visual polish -->
+        <article class="bento-card v4-wide reveal">
+          <header class="bento-head">
+            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-layout-grid"></use></svg></span>
+            <span class="bento-tag mono">Admin Console</span>
+          </header>
+          <h3><span lang="zh">5 组 24 页分组导航与全站视觉升级</span><span lang="en">5-group, 24-page navigation &amp; unified visual polish</span></h3>
+          <p><span lang="zh">管理后台按「日常 / Bot / 电脑与设备 / 模型与对外 / 系统」收拢为 24 个一级页、每页最多 2 个 Tab（「语音」「图片与视频」「联网工具」「用户」均独立成页），保留旧链接重定向与权限锁；引入明暗语义 Token，收敛「概览」标题与球体比例，区分阻塞/非阻塞待办并支持 <code>prefers-reduced-motion</code>。</span><span lang="en">Organized into 5 groups across 24 top-level pages with at most 2 tabs per page (Voice, Images &amp; video, Web tools, and Users each get their own page), preserving legacy redirects and role locks. Unified light/dark tokens polish Overview hierarchy, blocking vs. non-blocking items, and reduced-motion support.</span></p>
+          <div class="wn-widget wn-nav-demo" id="wnNavDemo" role="region" aria-label="后台 5 组 24 页导航预览">
+            <div class="wn-nav-rail" role="tablist" aria-label="后台分组">
+              <button type="button" class="wn-nav-btn is-active" role="tab" data-wn-nav="daily" aria-selected="true"><span lang="zh">日常</span><span lang="en">Daily</span></button>
+              <button type="button" class="wn-nav-btn" role="tab" data-wn-nav="bot" aria-selected="false"><span lang="zh">Bot</span><span lang="en">Bot</span></button>
+              <button type="button" class="wn-nav-btn" role="tab" data-wn-nav="devices" aria-selected="false"><span lang="zh">电脑与设备</span><span lang="en">Devices</span></button>
+              <button type="button" class="wn-nav-btn" role="tab" data-wn-nav="models" aria-selected="false"><span lang="zh">模型与对外</span><span lang="en">Models</span></button>
+              <button type="button" class="wn-nav-btn" role="tab" data-wn-nav="system" aria-selected="false"><span lang="zh">系统</span><span lang="en">System</span></button>
+            </div>
+            <div class="wn-nav-stage">
+              <div class="wn-nav-pane is-active" data-wn-nav-pane="daily">
+                <div class="wn-nav-top">
+                  <strong class="wn-nav-title"><span lang="zh">日常</span><span lang="en">Daily</span></strong>
+                  <span class="wn-pill mono">24 pages · ≤2 tabs</span>
+                </div>
+                <div class="wn-nav-chips">
+                  <span class="wn-page-chip is-accent"><span lang="zh">概览</span><span lang="en">Overview</span><b class="wn-todo-tag"><span lang="zh">需先完成</span><span lang="en">Required</span></b></span>
+                  <span class="wn-page-chip"><span lang="zh">用量统计</span><span lang="en">Usage</span></span>
+                </div>
+                <div class="wn-nav-trace mono"><span>?view=overview</span><svg class="ico ico-12" aria-hidden="true"><use href="#i-arrow-right"></use></svg><span>#/overview</span></div>
+              </div>
+              <div class="wn-nav-pane" data-wn-nav-pane="bot">
+                <div class="wn-nav-top">
+                  <strong class="wn-nav-title"><span lang="zh">Bot</span><span lang="en">Bot</span></strong>
+                  <span class="wn-pill mono">5 pages · 2 tabs max</span>
+                </div>
+                <div class="wn-nav-chips">
+                  <span class="wn-page-chip"><span lang="zh">Bot 与数据</span><span lang="en">Bots &amp; Data</span></span>
+                  <span class="wn-page-chip"><span lang="zh">技能</span><span lang="en">Skills</span></span>
+                  <span class="wn-page-chip"><span lang="zh">应用</span><span lang="en">Apps</span></span>
+                  <span class="wn-page-chip"><span lang="zh">提示词</span><span lang="en">Prompts</span></span>
+                  <span class="wn-page-chip">Webhook</span>
+                </div>
+                <div class="wn-nav-trace mono"><span>?view=sharing</span><svg class="ico ico-12" aria-hidden="true"><use href="#i-arrow-right"></use></svg><span>#/bots/sharing</span></div>
+              </div>
+              <div class="wn-nav-pane" data-wn-nav-pane="devices">
+                <div class="wn-nav-top">
+                  <strong class="wn-nav-title"><span lang="zh">电脑与设备</span><span lang="en">Computers &amp; Devices</span></strong>
+                  <span class="wn-pill mono">5 pages · ≤2 tabs</span>
+                </div>
+                <div class="wn-nav-chips">
+                  <span class="wn-page-chip"><span lang="zh">设备与配对</span><span lang="en">Devices</span></span>
+                  <span class="wn-page-chip"><span lang="zh">通知与推送</span><span lang="en">Push</span></span>
+                  <span class="wn-page-chip"><span lang="zh">远程访问</span><span lang="en">Access</span></span>
+                  <span class="wn-page-chip is-accent"><span lang="zh">执行环境</span><span lang="en">Execution</span></span>
+                  <span class="wn-page-chip"><span lang="zh">Host 协作</span><span lang="en">Federation</span></span>
+                </div>
+                <div class="wn-nav-trace mono"><span>?view=execution</span><svg class="ico ico-12" aria-hidden="true"><use href="#i-arrow-right"></use></svg><span>#/execution</span></div>
+              </div>
+              <div class="wn-nav-pane" data-wn-nav-pane="models">
+                <div class="wn-nav-top">
+                  <strong class="wn-nav-title"><span lang="zh">模型与对外</span><span lang="en">Models &amp; External</span></strong>
+                  <span class="wn-pill mono">6 pages · split</span>
+                </div>
+                <div class="wn-nav-chips">
+                  <span class="wn-page-chip"><span lang="zh">模型</span><span lang="en">Models</span></span>
+                  <span class="wn-page-chip is-accent"><span lang="zh">语音</span><span lang="en">Voice</span><b>L1</b></span>
+                  <span class="wn-page-chip is-accent"><span lang="zh">图片与视频</span><span lang="en">Media</span><b>L1</b></span>
+                  <span class="wn-page-chip is-accent"><span lang="zh">联网工具</span><span lang="en">Web Tools</span><b>L1</b></span>
+                  <span class="wn-page-chip"><span lang="zh">网页版</span><span lang="en">Web</span></span>
+                  <span class="wn-page-chip"><span lang="zh">客户端更新</span><span lang="en">Updates</span></span>
+                </div>
+                <div class="wn-nav-trace mono"><span>?view=speech</span><svg class="ico ico-12" aria-hidden="true"><use href="#i-arrow-right"></use></svg><span>#/speech</span></div>
+              </div>
+              <div class="wn-nav-pane" data-wn-nav-pane="system">
+                <div class="wn-nav-top">
+                  <strong class="wn-nav-title"><span lang="zh">系统</span><span lang="en">System</span></strong>
+                  <span class="wn-pill mono">6 pages · role-locked</span>
+                </div>
+                <div class="wn-nav-chips">
+                  <span class="wn-page-chip is-accent"><span lang="zh">用户</span><span lang="en">Users</span><b>L1</b></span>
+                  <span class="wn-page-chip"><span lang="zh">安全与账号</span><span lang="en">Account</span></span>
+                  <span class="wn-page-chip"><span lang="zh">系统设置</span><span lang="en">System</span></span>
+                  <span class="wn-page-chip"><span lang="zh">运行诊断</span><span lang="en">Diagnostics</span></span>
+                  <span class="wn-page-chip"><span lang="zh">备份与迁移</span><span lang="en">Backup</span></span>
+                  <span class="wn-page-chip"><span lang="zh">日志</span><span lang="en">Logs</span></span>
+                </div>
+                <div class="wn-nav-trace mono"><span>member /users</span><svg class="ico ico-12" aria-hidden="true"><use href="#i-arrow-right"></use></svg><span>403 ADMIN_ONLY</span></div>
+              </div>
+            </div>
+          </div>
+        </article>
+
+        <!-- 12-03 B · Multi-Box registry & no-box -->
+        <article class="bento-card v4-side reveal">
+          <header class="bento-head">
+            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-cpu"></use></svg></span>
+            <span class="bento-tag mono">Multi-Box</span>
+          </header>
+          <h3><span lang="zh">多 Box 注册表、按 Bot 指定与 No-Box 模式</span><span lang="en">Multi-Box registry, per-Bot routing &amp; no-box mode</span></h3>
+          <p><span lang="zh">支持在 <code>boxes.json</code> 注册多台 <code>local</code> / <code>instabox</code> / <code>remote</code> 执行后端（响应严格脱敏），按 Bot 的 <code>executionBoxId</code> 单独绑定；目标不可用明确返回 <code>503 E_BOX_UNAVAILABLE</code> 绝不静默回退，设为 <code>none</code> 时本机运行（桌面请求返回 <code>400 E_NO_BOX</code>）。</span><span lang="en">Register multiple <code>local</code> / <code>instabox</code> / <code>remote</code> backends in <code>boxes.json</code> (with strict redaction) and bind <code>executionBoxId</code> per Bot. Unavailable targets return <code>503 E_BOX_UNAVAILABLE</code> without silent fallback, while <code>none</code> runs locally without a box.</span></p>
+          <div class="wn-widget wn-box-demo" id="wnBoxDemo" role="region" aria-label="多 Box 路由切换演示">
+            <div class="wn-seg-bar" role="group" aria-label="executionBoxId">
+              <button type="button" class="wn-seg-btn is-active" data-wn-box="local" aria-pressed="true">local</button>
+              <button type="button" class="wn-seg-btn" data-wn-box="instabox" aria-pressed="false">instabox</button>
+              <button type="button" class="wn-seg-btn" data-wn-box="none" aria-pressed="false">none</button>
+              <button type="button" class="wn-seg-btn" data-wn-box="offline" aria-pressed="false">offline</button>
+            </div>
+            <div class="wn-box-pipe mono">
+              <span class="wn-node">Bot</span>
+              <span class="wn-wire"><i></i></span>
+              <span class="wn-node">box-router</span>
+              <span class="wn-wire"><i></i></span>
+              <span class="wn-node is-target" data-wn-box-target>local-box</span>
+            </div>
+            <div class="wn-status-pane is-active mono" data-wn-box-pane="local"><i class="wn-dot is-ok"></i><span>200 OK · local-box (VNC :6081)</span></div>
+            <div class="wn-status-pane mono" data-wn-box-pane="instabox"><i class="wn-dot is-ok"></i><span>200 OK · instabox-cloud (:18443)</span></div>
+            <div class="wn-status-pane mono" data-wn-box-pane="none"><i class="wn-dot is-muted"></i><span>Local exec · desktop → 400 E_NO_BOX</span></div>
+            <div class="wn-status-pane mono" data-wn-box-pane="offline"><i class="wn-dot is-warn"></i><span>503 E_BOX_UNAVAILABLE · no fallback</span></div>
+          </div>
+        </article>
+
+        <!-- 12-03 C · Image & context latency -->
+        <article class="bento-card v4-wide reveal">
+          <header class="bento-head">
+            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-zap"></use></svg></span>
+            <span class="bento-tag mono">Latency &amp; Cache</span>
+          </header>
+          <h3><span lang="zh">图片与长会话前缀复用提速</span><span lang="en">Lower image &amp; long-context latency</span></h3>
+          <p><span lang="zh">直接解析 PNG/JPEG/GIF/WebP 文件头分辨率并估算视觉分块 Token，防止小体积高分 Retina PNG 绕过缩放；PNG/JPEG 双编码取较小值并渐进降阶；按批折叠覆盖快照与超大工具输出，每轮严格仅追加前缀以保 KV Cache 命中率，OpenAI Chat 仅当轮回放推理过程。</span><span lang="en">Reads PNG/JPEG/GIF/WebP header dimensions to downscale high-res Retina PNGs, picks the smaller PNG/JPEG encoding, prunes superseding snapshots and oversized tool outputs in batches, stays strictly append-only until cache rebuild pays off, and scopes OpenAI Chat reasoning replay to the active turn.</span></p>
+          <div class="wn-widget wn-ctx-demo" id="wnCtxDemo" role="region" aria-label="图片压缩与前缀复用对比">
+            <div class="wn-ctx-head">
+              <div class="wn-seg-bar" role="group" aria-label="上下文模式">
+                <button type="button" class="wn-seg-btn is-active" data-wn-ctx="opt" aria-pressed="true"><span lang="zh">优化后</span><span lang="en">After</span></button>
+                <button type="button" class="wn-seg-btn" data-wn-ctx="raw" aria-pressed="false"><span lang="zh">压缩前</span><span lang="en">Before</span></button>
+              </div>
+              <span class="wn-pill mono wn-ctx-badge" data-wn-ctx-pane="opt" data-active="true">KV HIT · append-only</span>
+              <span class="wn-pill mono wn-ctx-badge" data-wn-ctx-pane="raw" data-active="false">Cache rebuild · heavy</span>
+            </div>
+            <div class="wn-ctx-track" aria-hidden="true">
+              <span class="wn-ctx-blk is-prefix mono"><span lang="zh">前缀 KV</span><span lang="en">Prefix KV</span></span>
+              <span class="wn-ctx-blk is-snap mono"><span lang="zh">快照×4</span><span lang="en">Snaps×4</span></span>
+              <span class="wn-ctx-blk is-img mono">1024/q72</span>
+            </div>
+            <div class="wn-ctx-metrics mono">
+              <div class="wn-ctx-row is-active" data-wn-ctx-pane="opt">
+                <span>Retina PNG → JPEG: <b>3.2 MB → 118 KB</b></span>
+                <span class="wn-ctx-good"><span lang="zh">前缀命中 94%</span><span lang="en">94% KV hit</span></span>
+              </div>
+              <div class="wn-ctx-row" data-wn-ctx-pane="raw">
+                <span>Retina 2880×1800: <b>3.2 MB · 6400 tok</b></span>
+                <span class="wn-ctx-warn"><span lang="zh">全量重算</span><span lang="en">Full re-prefill</span></span>
+              </div>
+            </div>
+          </div>
+        </article>
+
+        <!-- 12-03 D · Hardened container hint & clients -->
+        <article class="bento-card v4-side reveal">
+          <header class="bento-head">
+            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-wrench"></use></svg></span>
+            <span class="bento-tag mono">Container &amp; Clients</span>
+          </header>
+          <h3><span lang="zh">容器默认提示降噪与桌面/安卓修复</span><span lang="en">Quiet hardened container hint &amp; client fixes</span></h3>
+          <p><span lang="zh">加固容器无 Docker CLI 改为中性信息卡片与展开指引（真故障仍告警），镜像构建新增可选 <code>--with-docker-cli</code>；桌面端输入建议失焦延迟 180ms 避免闪退；安卓 1.27.0 补齐自动审查偏好 RPC 本地放行及 Companion <code>TailcatBridge</code> 构建修复。</span><span lang="en">Missing Docker CLI in hardened containers now renders a neutral info card with expandable setup steps (plus opt-in <code>--with-docker-cli</code>); desktop delays suggestion cleanup by 180 ms on brief blur; Android 1.27.0 bypasses cloud auth for auto-review preference RPCs and fixes the Companion build.</span></p>
+          <div class="wn-widget wn-hint-demo" id="wnHintDemo" role="region" aria-label="容器提示与客户端修复">
+            <button type="button" class="wn-hint-toggle" aria-expanded="false">
+              <svg class="ico ico-14" aria-hidden="true"><use href="#i-info"></use></svg>
+              <span><span lang="zh">默认部署下 Host 不直接管理 Box</span><span lang="en">Host does not manage Boxes directly by default</span></span>
+              <svg class="ico ico-14 wn-hint-chev" aria-hidden="true"><use href="#i-chevron-down"></use></svg>
+            </button>
+            <div class="wn-hint-body" hidden>
+              <ul class="wn-hint-opts mono">
+                <li><span>1.</span> ROKBOT_BOX_MANAGER_URL</li>
+                <li><span>2.</span> <span lang="zh">宿主机源码直跑</span><span lang="en">Host source mode</span></li>
+                <li><span>3.</span> build-docker.py --with-docker-cli</li>
+              </ul>
+            </div>
+            <div class="wn-hint-foot mono">
+              <span><i class="wn-dot is-ok"></i>Blur guard · 180 ms</span>
+              <span><i class="wn-dot is-ok"></i>Android 1.27 RPC</span>
+            </div>
+          </div>
+        </article>
+      </div>
+
+      <div class="release-strip reveal">
+        <span class="release-strip-label"><span lang="zh">对应 PR</span><span lang="en">Merged PRs</span></span>
+        <span class="release-strip-items">
+          <span><svg class="ico ico-14" aria-hidden="true"><use href="#i-layout-grid"></use></svg><span lang="zh">后台导航与视觉（#147、#149）</span><span lang="en">Admin nav &amp; polish (#147, #149)</span></span>
+          <span><svg class="ico ico-14" aria-hidden="true"><use href="#i-cpu"></use></svg><span lang="zh">多 Box 路由（#150）与性能（#151）</span><span lang="en">Multi-Box (#150) &amp; perf (#151)</span></span>
+          <span><svg class="ico ico-14" aria-hidden="true"><use href="#i-wrench"></use></svg><span lang="zh">容器提示（#148）与客户端（#125/#146/#155）</span><span lang="en">Container (#148) &amp; clients (#125/#146/#155)</span></span>
+        </span>
+        <a class="link-ico" href="https://github.com/hongfaqiu/rokbot/blob/main/docs/releases/2026-12-03.md" rel="noopener"><span lang="zh">完整更新说明</span><span lang="en">Full release notes</span><svg class="ico ico-14" aria-hidden="true"><use href="#i-arrow-up-right"></use></svg></a>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== WHAT'S NEW (2026-12-01) — BENTO ==================== -->
+  <!-- Shipped on main up to 3f9a81c (tag v2026.12.01). -->
+  <section class="section whatsnew-section" id="v2026-12-01" aria-labelledby="whatsnew1201Heading">
+    <div class="container">
+      <div class="section-head">
+        <span class="section-kicker">What’s new · 2026-12-01</span>
+        <h2 id="whatsnew1201Heading"><span lang="zh">12 月 1 日：自动放行有据可查，生成的图片不再悄悄丢失</span><span lang="en">Dec 1: auto-approve with a paper trail, and generated images no longer vanish</span></h2>
+        <p>
+          <span lang="zh">自动审核可以按规则放行并留审计记录；Bot 生成的图片在每个补丁里都能落到对话；资料库和技能同步失败不再拖慢整轮对话。管理页新增「运行诊断」与「备份与恢复」，Webhook 按 Bot 并发处理，用量报表翻页不再重复计算。</span>
+          <span lang="en">Auto-review can settle approval cards by rule and keeps an audit log; images a Bot generates now land in the chat through every patch; a failed library or skill sync no longer drags the whole turn down. The admin console gains Runtime diagnostics and Backup &amp; restore, webhook events run per Bot in parallel, and usage report pages stop re-summing the range.</span>
+        </p>
+      </div>
+
+      <div class="bento bento-v4">
+        <article class="bento-card v4-wide reveal">
+          <header class="bento-head">
+            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-shield-check"></use></svg></span>
+            <span class="bento-tag mono">Auto-approve</span>
+          </header>
+          <h3><span lang="zh">审批卡片可以按规则放行，每一步都留记录</span><span lang="en">Approval cards settle by rule, every step on record</span></h3>
+          <p><span lang="zh">为自动审核写放行规则：按操作类型、工具、判定结果和操作对象匹配，三种模式可选——关闭、只记日志、直接执行。每次自动处理都写进审计日志；卡片的「始终允许」只放行同一个 Bot 上的同一个具体操作，24 小时后失效。多个常驻 Bot 不必再让人整天点「全部允许」。</span><span lang="en">Write allow rules for auto-review that match on surface, tool kind, decision and target, in one of three modes: off, log only, or apply. Every automatic settlement is written to an audit log, and “always allow” on a card only covers that one exact action on that one Bot for 24 hours. A fleet of always-on Bots no longer needs someone clicking Approve all day.</span></p>
+          <div class="wn-widget wn-approve-demo" id="wnApproveDemo" role="region" aria-label="自动放行规则模式演示">
+            <div class="wn-seg-bar" role="group" aria-label="Rule mode">
+              <button type="button" class="wn-seg-btn" data-wn-mode="off" aria-pressed="false"><span lang="zh">关闭</span><span lang="en">Off</span></button>
+              <button type="button" class="wn-seg-btn" data-wn-mode="log" aria-pressed="false"><span lang="zh">只记日志</span><span lang="en">Log only</span></button>
+              <button type="button" class="wn-seg-btn is-active" data-wn-mode="apply" aria-pressed="true"><span lang="zh">直接执行</span><span lang="en">Apply</span></button>
+            </div>
+            <div class="wn-approve-card">
+              <div class="wn-approve-cmd mono"><span>shell · git status</span><b class="wn-pill">24h scoped</b></div>
+              <div class="wn-approve-res mono is-active" data-wn-mode-pane="apply"><i class="wn-dot is-ok"></i><span>AUTO_ALLOW · rule #2 · audit #418</span></div>
+              <div class="wn-approve-res mono" data-wn-mode-pane="log"><i class="wn-dot is-warn"></i><span>DRY_RUN · matched rule #2 · logged</span></div>
+              <div class="wn-approve-res mono" data-wn-mode-pane="off"><i class="wn-dot is-muted"></i><span>PENDING · awaiting manual tap</span></div>
+            </div>
+          </div>
+        </article>
+
+        <article class="bento-card v4-side reveal">
+          <header class="bento-head">
+            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-image"></use></svg></span>
+            <span class="bento-tag mono">Image delivery</span>
+          </header>
+          <h3><span lang="zh">生成的图片，一定回到对话里</span><span lang="en">Generated images always reach the chat</span></h3>
+          <p><span lang="zh">生图的交付流程补进了全部配方的补丁：图片写入、附件挂载和失败回报在各端行为一致，失败时会明确指出卡在哪一步、为什么失败，而不是只显示一句「没有结果」。</span><span lang="en">Image delivery now ships in every recipe patch: writing the file, attaching it to the chat and reporting failures behave the same on every client, and a failure names the stage where it broke instead of just showing “no result”.</span></p>
+          <div class="wn-widget wn-img-demo" id="wnImgDemo" role="region" aria-label="生图交付链路演示">
+            <div class="wn-seg-bar" role="group" aria-label="Delivery outcome">
+              <button type="button" class="wn-seg-btn is-active" data-wn-img="ok" aria-pressed="true"><span lang="zh">正常交付</span><span lang="en">Delivered</span></button>
+              <button type="button" class="wn-seg-btn" data-wn-img="err" aria-pressed="false"><span lang="zh">失败定位</span><span lang="en">Stage error</span></button>
+            </div>
+            <div class="wn-img-pipe mono">
+              <span class="wn-pipe-step is-ok"><span lang="zh">写入</span><span lang="en">Write</span></span>
+              <svg class="ico ico-12" aria-hidden="true"><use href="#i-arrow-right"></use></svg>
+              <span class="wn-pipe-step" data-wn-img-attach><span lang="zh">挂载</span><span lang="en">Attach</span></span>
+              <svg class="ico ico-12" aria-hidden="true"><use href="#i-arrow-right"></use></svg>
+              <span class="wn-pipe-step" data-wn-img-chat><span lang="zh">对话</span><span lang="en">Chat</span></span>
+            </div>
+            <div class="wn-status-pane is-active mono" data-wn-img-pane="ok"><i class="wn-dot is-ok"></i><span>poster.png → chat attachment ready</span></div>
+            <div class="wn-status-pane mono" data-wn-img-pane="err"><i class="wn-dot is-warn"></i><span>attach failed: 413 payload too large</span></div>
+          </div>
+        </article>
+
+        <article class="bento-card v4-third reveal">
+          <header class="bento-head">
+            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-folder"></use></svg></span>
+            <span class="bento-tag mono">Library sync</span>
+          </header>
+          <h3><span lang="zh">资料库同步更抗抖动</span><span lang="en">Library sync survives a flaky link</span></h3>
+          <p><span lang="zh">Bot 资料库和技能同步只上传有变化的文件，单次同步有超时上限，每个文件只算一次哈希；同步失败时对话照常继续，不再把整轮卡住。</span><span lang="en">Bot library and skill sync upload only what changed, each sync is bounded by a timeout and every file is hashed once; when a sync fails the turn keeps going instead of stalling.</span></p>
+          <div class="wn-widget wn-sync-demo" aria-hidden="true">
+            <div class="wn-sync-row mono"><span>guide.md</span><span class="wn-sync-skip">unchanged · skip</span></div>
+            <div class="wn-sync-row mono"><span>notes.md</span><span class="wn-sync-up">Δ upload</span></div>
+            <div class="wn-sync-bar"><i></i></div>
+            <div class="wn-sync-foot mono"><span>hash ×1 · timeout 12s</span><b>turn ok</b></div>
+          </div>
+        </article>
+
+        <article class="bento-card v4-third reveal">
+          <header class="bento-head">
+            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-gauge"></use></svg></span>
+            <span class="bento-tag mono">Usage</span>
+          </header>
+          <h3><span lang="zh">用量报表翻页不再从头算</span><span lang="en">Report pages keep their sums</span></h3>
+          <p><span lang="zh">同一个时间范围在翻页时沿用已算好的合计与趋势，只有在数据真的有变化时才重算；大账本的用量页翻得更快，数字和现算完全一致。</span><span lang="en">Paging through one range reuses the sums and trend already worked out and only re-folds when the data actually changed, so big ledgers page faster while the numbers match a fresh read exactly.</span></p>
+          <div class="wn-widget wn-fold-demo" id="wnFoldDemo" role="region" aria-label="用量翻页缓存演示">
+            <div class="wn-fold-top mono">
+              <span>4.64M tok · 94% cache</span>
+              <span class="wn-pill wn-fold-pill">SUM CACHED</span>
+            </div>
+            <div class="wn-fold-rows mono">
+              <div class="wn-fold-page is-active" data-wn-page-pane="1">
+                <span>#101 · sonnet-4.6 · 1.2s</span><span>#102 · haiku-4.5 · 0.4s</span>
+              </div>
+              <div class="wn-fold-page" data-wn-page-pane="2">
+                <span>#103 · gpt-5.1 · 1.6s</span><span>#104 · deepseek-v4 · 0.9s</span>
+              </div>
+              <div class="wn-fold-page" data-wn-page-pane="3">
+                <span>#105 · sonnet-4.6 · 1.1s</span><span>#106 · haiku-4.5 · 0.3s</span>
+              </div>
+            </div>
+            <div class="wn-fold-pager" role="group" aria-label="Page">
+              <span class="mono wn-fold-lbl"><span lang="zh">翻页</span><span lang="en">Page</span></span>
+              <button type="button" class="wn-page-btn is-active" data-wn-page="1" aria-pressed="true">1</button>
+              <button type="button" class="wn-page-btn" data-wn-page="2" aria-pressed="false">2</button>
+              <button type="button" class="wn-page-btn" data-wn-page="3" aria-pressed="false">3</button>
+            </div>
+          </div>
+        </article>
+
+        <article class="bento-card v4-third reveal">
+          <header class="bento-head">
+            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-file-text"></use></svg></span>
+            <span class="bento-tag mono">Diagnostics</span>
+          </header>
+          <h3><span lang="zh">运行诊断与脱敏配置备份</span><span lang="en">Runtime diagnostics and redacted backups</span></h3>
+          <p><span lang="zh">管理页「系统设置与日志」新增「运行诊断」和「备份与恢复」：前者只读地列出运行状态、磁盘与各项健康检查，后者按章节导出配置快照，密钥、密码和会话凭据一律不导出。</span><span lang="en">System settings and logs gains Runtime diagnostics and Backup &amp; restore: the first lists runtime state, disk and health checks read-only, the second exports a config snapshot section by section and never includes keys, passwords or session credentials.</span></p>
+          <div class="wn-widget wn-diag-demo" id="wnDiagDemo" role="region" aria-label="运行诊断与配置快照切换">
+            <div class="wn-seg-bar" role="group" aria-label="View">
+              <button type="button" class="wn-seg-btn is-active" data-wn-diag="health" aria-pressed="true"><span lang="zh">运行诊断</span><span lang="en">Diagnostics</span></button>
+              <button type="button" class="wn-seg-btn" data-wn-diag="backup" aria-pressed="false"><span lang="zh">配置快照</span><span lang="en">Backup</span></button>
+            </div>
+            <div class="wn-diag-pane is-active mono" data-wn-diag-pane="health">
+              <div><span>Host runtime</span><b class="wn-ok-txt">ready</b></div>
+              <div><span>Disk free</span><b>42.8 GB</b></div>
+              <div><span>Box check</span><b class="wn-ok-txt">healthy</b></div>
+            </div>
+            <div class="wn-diag-pane mono" data-wn-diag-pane="backup">
+              <div class="wn-snap-chips"><span>✓ Skills</span><span>✓ Prompts</span><span>✓ Hooks</span></div>
+              <div class="wn-redacted"><svg class="ico ico-12" aria-hidden="true"><use href="#i-lock"></use></svg><span>API keys &amp; passwords omitted</span></div>
+            </div>
+          </div>
+        </article>
+      </div>
+
+      <div class="release-strip reveal">
+        <span class="release-strip-label"><span lang="zh">同批其他修复</span><span lang="en">Also fixed</span></span>
+        <span class="release-strip-items">
+          <span><svg class="ico ico-14" aria-hidden="true"><use href="#i-zap"></use></svg><span lang="zh">不同 Bot 的 Webhook 事件并发处理</span><span lang="en">Webhook events of different Bots run in parallel</span></span>
+          <span><svg class="ico ico-14" aria-hidden="true"><use href="#i-monitor"></use></svg><span lang="zh">从对话打开「Bot 的电脑」能连上正确的桌面</span><span lang="en">The Bot computer viewer reaches the right desktop</span></span>
+          <span><svg class="ico ico-14" aria-hidden="true"><use href="#i-bot"></use></svg><span lang="zh">Bot 多了以后会话列表不再超时，头像加载更快</span><span lang="en">Long Bot lists load without timing out, avatars arrive lighter</span></span>
+          <span><svg class="ico ico-14" aria-hidden="true"><use href="#i-upload"></use></svg><span lang="zh">群聊里的图片和文件发给每个成员</span><span lang="en">Room attachments reach every group member</span></span>
+          <span><svg class="ico ico-14" aria-hidden="true"><use href="#i-plat-android"></use></svg><span lang="zh">Android 视频全屏不再闪退，通话挂断不再排队卡住</span><span lang="en">Android video fullscreen and call hang-up fixed</span></span>
+          <span><svg class="ico ico-14" aria-hidden="true"><use href="#i-rotate-cw"></use></svg><span lang="zh">自动更新更稳；失败状态在 Bot 错误条里可见</span><span lang="en">Steadier desktop updates; async failures show in the Bot error tray</span></span>
+        </span>
+        <a class="link-ico" href="https://github.com/hongfaqiu/rokbot/blob/main/docs/releases/2026-11-30.md" rel="noopener"><span lang="zh">完整更新说明</span><span lang="en">Full release notes</span><svg class="ico ico-14" aria-hidden="true"><use href="#i-arrow-up-right"></use></svg></a>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== WHAT'S NEW (2026-11-27) — BENTO ==================== -->
+  <section class="section whatsnew-section" id="v2026-11-27" aria-labelledby="whatsnew1127Heading">
+    <div class="container">
+      <div class="section-head">
+        <span class="section-kicker">What’s new · 2026-11-27</span>
+        <h2 id="whatsnew1127Heading"><span lang="zh">第四版：画布、用量、迁移与命令行</span><span lang="en">Fourth drop: canvas, usage, migration and a CLI</span></h2>
+        <p>
+          <span lang="zh">画布在 App 内打开并可公开分享，用量统计覆盖每个端，从 Grok Bot 一键迁移，输入建议更快并支持行内补全，管理后台分页，新增 rokbot 命令行。桌面与网页 1.3.3，安卓 1.26.0-rokbot.11。</span>
+          <span lang="en">Canvases open in the app and can be shared publicly, usage reports on every client, one-step migration from Grok Bot, faster suggestions with inline completion, a paged admin console and the new rokbot CLI. Desktop and web 1.3.3, Android 1.26.0-rokbot.11.</span>
+        </p>
+      </div>
+
+      <div class="bento bento-v4">
+        <!-- V4 A · Suggestions v4 -->
+        <article class="bento-card v4-wide reveal">
+          <header class="bento-head">
+            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-sparkles"></use></svg></span>
+            <span class="bento-tag mono">Suggestions v4</span>
+          </header>
+          <h3><span lang="zh">输入建议：快 12 倍，还会帮你补完后半句</span><span lang="en">Suggestions: 12x faster, and they finish your sentence</span></h3>
+          <p><span lang="zh">建议按 Bot 隔离，Bot 回复后就提前生成好；打字时浅色文字提示后半句，按 Tab 接受，兼容输入法。</span><span lang="en">Suggestions are kept per Bot and prefetched after each reply; as you type, ghost text offers the rest of the sentence. Press Tab to accept, IME-aware.</span></p>
+          <div class="ghost-input mono" aria-hidden="true"><span class="ghost-typed"><span lang="zh">帮我把这份报告</span><span lang="en">Turn this report</span></span><span class="ghost-rest"><span lang="zh">整理成三点摘要</span><span lang="en">&nbsp;into a three-point summary</span></span><span class="ghost-key">Tab</span></div>
+          <div class="v4-stat" aria-hidden="true">
+            <div><span class="mono v4-stat-old">~1960 ms</span><svg class="ico ico-14"><use href="#i-arrow-right"></use></svg><span class="mono v4-stat-new">~165 ms</span></div>
+            <span><span lang="zh">从聚焦输入框到出现建议</span><span lang="en">from composer focus to suggestions</span></span>
+          </div>
+        </article>
+
+        <!-- V4 B · Canvas -->
+        <article class="bento-card v4-side reveal">
+          <header class="bento-head">
+            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-layout-grid"></use></svg></span>
+            <span class="bento-tag mono">Canvas</span>
+          </header>
+          <h3><span lang="zh">画布：App 内打开，默认私有</span><span lang="en">Canvas: opens in the app, private by default</span></h3>
+          <p><span lang="zh">Bot 写的页面由你的 Host 托管，各端在 App 内直接打开；需要时公开分享，取消分享链接立即失效。Bot 详情页列出它的全部画布。</span><span lang="en">Pages your Bots write are hosted by your Host and open inside every client. Share publicly when you want; unsharing kills the link at once. Bot details list all of its canvases.</span></p>
+          <div class="share-mock" aria-hidden="true">
+            <div><svg class="ico ico-14"><use href="#i-lock"></use></svg><span lang="zh">私有</span><span lang="en">Private</span><b class="mono">/canvas/app/…</b></div>
+            <div class="is-on"><svg class="ico ico-14"><use href="#i-globe"></use></svg><span lang="zh">公开分享</span><span lang="en">Shared</span><b class="mono">/canvas/7f3c…</b></div>
+          </div>
+        </article>
+
+        <!-- V4 C · Usage -->
+        <article class="bento-card v4-third reveal">
+          <header class="bento-head">
+            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-gauge"></use></svg></span>
+            <span class="bento-tag mono">Usage</span>
+          </header>
+          <h3><span lang="zh">用量统计，每个端都能看</span><span lang="en">Usage reports on every client</span></h3>
+          <p><span lang="zh">每次模型调用记下模型、Bot、耗时与状态；按范围筛选，看趋势和明细，导出 CSV。</span><span lang="en">Every model call records its model, Bot, duration and status. Filter by range, see trends and requests, export CSV.</span></p>
+          <div class="usage-bars" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+        </article>
+
+        <!-- V4 D · Migration -->
+        <article class="bento-card v4-third reveal">
+          <header class="bento-head">
+            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-upload"></use></svg></span>
+            <span class="bento-tag mono">Migrate</span>
+          </header>
+          <h3><span lang="zh">从 Grok Bot 迁移</span><span lang="en">Migrate from Grok Bot</span></h3>
+          <p><span lang="zh">Bot、指令、记忆、技能、例程和聊天记录一起搬过来；预览后导入，重复执行不产生重复。</span><span lang="en">Bring Bots, instructions, memories, skills, routines and chats along. Preview, then import; reruns never duplicate.</span></p>
+          <ol class="step-list mono" aria-hidden="true"><li><span>01</span><span lang="zh">读取本机数据或导出</span><span lang="en">Read local data or export</span></li><li><span>02</span><span lang="zh">预览</span><span lang="en">Preview</span></li><li><span>03</span><span lang="zh">导入</span><span lang="en">Import</span></li></ol>
+        </article>
+
+        <!-- V4 E · CLI -->
+        <article class="bento-card v4-third reveal">
+          <header class="bento-head">
+            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-terminal"></use></svg></span>
+            <span class="bento-tag mono">rokbot CLI</span>
+          </header>
+          <h3><span lang="zh">一个命令管部署</span><span lang="en">One command for operations</span></h3>
+          <p><span lang="zh">部署、管理员初始化、环境检查、更新回滚与本地打包，只需要 Node.js 20+。</span><span lang="en">Deploy, set up the admin, check the environment, update, roll back and pack. Node.js 20+ only.</span></p>
+          <pre class="cli-mock mono" aria-hidden="true"><span>$ npx rokbot doctor</span>
+<span>$ npx rokbot init</span>
+<span>$ npx rokbot up</span></pre>
+        </article>
+
+        <!-- V4 F · Admin pages -->
+        <article class="bento-card v4-half reveal">
+          <header class="bento-head">
+            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-layers"></use></svg></span>
+            <span class="bento-tag mono">Admin console</span>
+          </header>
+          <h3><span lang="zh">管理后台分页</span><span lang="en">A paged admin console</span></h3>
+          <p><span lang="zh">按概览、模型、用量、客户端、设备、Bot、账号、系统分页，左侧导航，每页只加载自己的模块；旧链接自动跳转。</span><span lang="en">Overview, Models, Usage, Clients, Devices, Bots, Account and System each get a page with left-hand navigation and their own modules; old links redirect.</span></p>
+        </article>
+
+        <!-- V4 G · Android + license -->
+        <article class="bento-card v4-half reveal">
+          <header class="bento-head">
+            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-plat-android"></use></svg></span>
+            <span class="bento-tag mono">1.26.0-rokbot.11</span>
+          </header>
+          <h3><span lang="zh">安卓冷启动更稳，开屏只有一个清晰 logo</span><span lang="en">Steadier Android cold starts, one sharp splash logo</span></h3>
+          <p><span lang="zh">修复冷启动闪退；开屏从第一帧起就是清晰的 RokBot logo。许可证改为 RokBot Noncommercial License 1.0，上游 ProkBot 许可证原样保留。</span><span lang="en">Fixes a cold-start crash, and the splash shows a sharp RokBot logo from the first frame. Licensing moves to the RokBot Noncommercial License 1.0, with the upstream ProkBot license kept as is.</span></p>
+        </article>
+      </div>
+
+      <p class="bento-sublabel mono"><span lang="zh">同日第二、三版</span><span lang="en">Earlier drops the same day</span></p>
+
+      <div class="bento">
+        <!-- A · Suggestions v2 -->
+        <article class="bento-card bento-a reveal">
+          <header class="bento-head">
+            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-sparkles"></use></svg></span>
+            <span class="bento-tag mono">Suggestions v2</span>
+          </header>
+          <h3><span lang="zh">输入建议 v2：聚焦才出现，点一下就发送</span><span lang="en">Suggestions v2: shows on focus, sends on tap</span></h3>
+          <p><span lang="zh">有对话记录时，由模型根据当前上下文生成建议；空白会话只显示你的常用语。不想调用模型？关掉「AI 生成建议」即可。</span><span lang="en">With history, a model writes suggestions from the live context; empty chats show only your quick phrases. Don’t want model calls? Turn off AI suggestions.</span></p>
+
+          <div class="sugg-demo" aria-hidden="true">
+            <div class="sugg-msg sugg-msg-user"><span lang="zh">帮我看看为什么建议总是固定文案</span><span lang="en">Why do suggestions always show the same text?</span></div>
+            <div class="sugg-msg sugg-msg-bot"><span lang="zh">找到了：默认路由思考强度偏高，请求超时。已放宽超时并改用最低强度。</span><span lang="en">Found it: the default route used high effort and timed out. Timeout relaxed, lowest effort applied.</span></div>
+            <div class="sugg-msg sugg-msg-sent"><span lang="zh">补充一下单元测试</span><span lang="en">Add unit tests too</span></div>
+            <div class="sugg-chips">
+              <span class="sugg-chip is-phrase"><svg class="ico ico-12"><use href="#i-zap"></use></svg><span lang="zh">继续</span><span lang="en">Continue</span></span>
+              <span class="sugg-chip is-phrase"><svg class="ico ico-12"><use href="#i-zap"></use></svg><span lang="zh">总结一下</span><span lang="en">Summarize</span></span>
+              <span class="sugg-chip is-ai is-pick"><svg class="ico ico-12"><use href="#i-sparkles"></use></svg><span lang="zh">补充一下单元测试</span><span lang="en">Add unit tests too</span></span>
+              <span class="sugg-chip is-ai"><svg class="ico ico-12"><use href="#i-sparkles"></use></svg><span lang="zh">查看改动后的接口文档</span><span lang="en">Show the updated API docs</span></span>
+            </div>
+            <div class="sugg-input"><span class="sugg-caret"></span><span class="sugg-ph"><span lang="zh">给工程助手发消息…</span><span lang="en">Message Engineer…</span></span><span class="sugg-send"><svg class="ico ico-14"><use href="#i-send"></use></svg></span></div>
+          </div>
+
+          <ul class="bento-points">
+            <li><svg class="ico ico-14" aria-hidden="true"><use href="#i-check"></use></svg><span lang="zh">总开关与「AI 生成建议」开关可分别关闭</span><span lang="en">Master switch plus a separate AI-generation switch</span></li>
+            <li><svg class="ico ico-14" aria-hidden="true"><use href="#i-check"></use></svg><span lang="zh">自定义常用语存在 Host，桌面、网页与 Android 自动同步</span><span lang="en">Custom quick phrases live on the Host and sync to desktop, web and Android</span></li>
+            <li><svg class="ico ico-14" aria-hidden="true"><use href="#i-check"></use></svg><span lang="zh">点击建议直接发送；只在输入框聚焦时出现，不打扰阅读</span><span lang="en">Tap to send instantly; only visible while the composer is focused</span></li>
+          </ul>
+        </article>
+
+        <!-- B · Android create group -->
+        <article class="bento-card bento-b reveal">
+          <header class="bento-head">
+            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-users"></use></svg></span>
+            <span class="bento-tag mono">Android · New Group</span>
+          </header>
+          <h3><span lang="zh">安卓建群，和桌面端一模一样</span><span lang="en">Android group chats, desktop-identical</span></h3>
+          <p><span lang="zh">单页完成，顶部「To:」栏挑成员，最多 6 个 Bot，可当场新建 Bot 加入；群名规则与桌面端一致，失败自动回滚。</span><span lang="en">One screen, a “To:” recipient bar, up to 6 Bots, create a Bot inline. Same auto-naming as desktop, and failures roll back cleanly.</span></p>
+          <div class="bento-phone">
+            <div class="phone-bezel">
+              <img class="th-light" src="/img/android-create-group.webp" width="540" height="1200" loading="lazy" decoding="async" alt="Android 新建群组：顶部 To 收件人栏已选择 3 个 Bot">
+              <img class="th-dark" src="/img/android-create-group-dark.webp" width="540" height="1200" loading="lazy" decoding="async" alt="Android 新建群组深色界面">
+            </div>
+          </div>
+        </article>
+
+        <!-- C · RokBot pickers -->
+        <article class="bento-card bento-c reveal">
+          <header class="bento-head">
+            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-chevrons-up-down"></use></svg></span>
+            <span class="bento-tag mono">Pickers</span>
+          </header>
+          <h3><span lang="zh">RokBot 自有样式的选择器</span><span lang="en">Pickers in RokBot’s own style</span></h3>
+          <p><span lang="zh">默认路由、场景模型、单 Bot 路由里的系统原生下拉框全部换掉：网页管理端是贴合整体风格的下拉菜单，Android 上是底部选择面板，深浅色都调过。</span><span lang="en">Native selects in default, scenario and per-Bot routes are gone: the web admin gets a matching drop-down menu, Android gets a bottom sheet — tuned for light and dark.</span></p>
+          <div class="picker-stage">
+            <div class="browser-frame picker-web">
+              <div class="win-bar"><span class="win-dots"><i></i><i></i><i></i></span><span class="win-title mono">:18080/admin?view=model</span></div>
+              <img class="th-light" src="/img/admin-model-select-light.webp" width="1400" height="984" loading="lazy" decoding="async" alt="管理页场景模型下拉菜单（浅色）">
+              <img class="th-dark" src="/img/admin-model-select-dark.webp" width="1400" height="984" loading="lazy" decoding="async" alt="管理页场景模型下拉菜单（深色）">
+            </div>
+            <div class="phone-bezel picker-phone">
+              <img class="th-light" src="/img/android-model-sheet-light.webp" width="540" height="1200" loading="lazy" decoding="async" alt="Android 模型档案底部选择面板（浅色）">
+              <img class="th-dark" src="/img/android-model-sheet-dark.webp" width="540" height="1200" loading="lazy" decoding="async" alt="Android 模型档案底部选择面板（深色）">
+            </div>
+          </div>
+        </article>
+
+        <!-- D · Self-management tools -->
+        <article class="bento-card bento-d reveal">
+          <header class="bento-head">
+            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-wrench"></use></svg></span>
+            <span class="bento-tag mono">Self-hosted tools</span>
+          </header>
+          <h3><span lang="zh">Bot 能管理自己了</span><span lang="en">Bots manage themselves again</span></h3>
+          <p><span lang="zh">自建 Host 补齐全部自管理工具，Bot 可以直接更新记忆、调整例程、改资料与技能、创建新的 Agent。</span><span lang="en">Self-hosted Hosts now ship every self-management tool, so Bots can update memory, tune routines, edit profile and skills, and spawn new agents.</span></p>
+          <ul class="tool-grid">
+            <li style="--i:0"><svg class="ico ico-14" aria-hidden="true"><use href="#i-brain"></use></svg><span lang="zh">记忆</span><span lang="en">Memory</span></li>
+            <li style="--i:1"><svg class="ico ico-14" aria-hidden="true"><use href="#i-calendar-clock"></use></svg><span lang="zh">例程</span><span lang="en">Routines</span></li>
+            <li style="--i:2"><svg class="ico ico-14" aria-hidden="true"><use href="#i-list-check"></use></svg><span class="mono">Tracked Tasks</span></li>
+            <li style="--i:3"><svg class="ico ico-14" aria-hidden="true"><use href="#i-user-pen"></use></svg><span class="mono">UpdateProfile</span></li>
+            <li style="--i:4"><svg class="ico ico-14" aria-hidden="true"><use href="#i-file-text"></use></svg><span class="mono">UpdateSkill</span></li>
+            <li style="--i:5"><svg class="ico ico-14" aria-hidden="true"><use href="#i-bot"></use></svg><span class="mono">CreateAgent</span></li>
+            <li style="--i:6"><svg class="ico ico-14" aria-hidden="true"><use href="#i-gauge"></use></svg><span class="mono">SetEffort</span></li>
+            <li style="--i:7"><svg class="ico ico-14" aria-hidden="true"><use href="#i-form"></use></svg><span class="mono">RequestUserForm</span></li>
+          </ul>
+          <p class="bento-note"><svg class="ico ico-14" aria-hidden="true"><use href="#i-check-circle"></use></svg><span lang="zh">修复 Tracked Tasks 结果为空：跟踪任务的进度与结果现在正常显示。</span><span lang="en">Fixed empty Tracked Tasks results: progress and output now show up correctly.</span></p>
+        </article>
+
+        <!-- E · Desktop 1.3.1 -->
+        <article class="bento-card bento-e reveal">
+          <header class="bento-head">
+            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-rotate-cw"></use></svg></span>
+            <span class="bento-tag mono">Desktop 1.3.1</span>
+          </header>
+          <h3><span lang="zh">桌面端 1.3.1，自动更新</span><span lang="en">Desktop 1.3.1, auto-updating</span></h3>
+          <p><span lang="zh">版本号升到 1.3.1，已装 1.3.0 的 macOS、Windows、Linux 客户端会从你的 Host 收到更新提示。</span><span lang="en">Bumped to 1.3.1 so existing 1.3.0 installs on macOS, Windows and Linux get the update offer from your Host.</span></p>
+          <div class="update-mock" aria-hidden="true">
+            <div class="update-row"><span class="mono">1.3.0</span><svg class="ico ico-14"><use href="#i-arrow-right"></use></svg><span class="mono strong">1.3.1</span><span class="update-state"><i></i><span lang="zh">下载中</span><span lang="en">Updating</span></span></div>
+            <div class="update-bar"><i></i></div>
+            <div class="update-meta mono"><span>ASAR delta</span><span>SHA-256 verified</span></div>
+          </div>
+        </article>
+
+        <!-- F · Android signing -->
+        <article class="bento-card bento-f reveal">
+          <header class="bento-head">
+            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-badge-check"></use></svg></span>
+            <span class="bento-tag mono">1.26.0-rokbot.10</span>
+          </header>
+          <h3><span lang="zh">安卓正式签名，直接覆盖升级</span><span lang="en">Official Android signing, in-place upgrades</span></h3>
+          <p><span lang="zh">正式版统一使用 RokBot 官方签名证书；缺少密钥或证书不符时构建直接报错，不会再装出无法覆盖的包。</span><span lang="en">Release builds always use the RokBot signing certificate; a missing or mismatched key fails the build instead of producing an APK that can’t upgrade.</span></p>
+          <div class="cert-mock mono" aria-hidden="true">
+            <div><span>installed</span><b>9F:2A:…:C4:71</b></div>
+            <div><span>update</span><b>9F:2A:…:C4:71</b></div>
+            <div class="cert-ok"><svg class="ico ico-13"><use href="#i-check"></use></svg><span lang="zh">证书一致 · 可覆盖安装</span><span lang="en">Certificate match · upgrade in place</span></div>
+          </div>
+        </article>
+
+        <!-- G · No size limit -->
+        <article class="bento-card bento-g reveal">
+          <header class="bento-head">
+            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-upload"></use></svg></span>
+            <span class="bento-tag mono">Streaming copy</span>
+          </header>
+          <h3><span lang="zh">单文件上传，不再限制大小</span><span lang="en">No more single-file size limit</span></h3>
+          <p><span lang="zh">电脑与 Bot 工作区之间改为分块流式传输，大文件也稳定。需要上限时设置 <code>ROKBOT_MAX_TRANSFER_BYTES</code>。</span><span lang="en">Copies between your computer and the Bot workspace now stream in chunks. Need a cap? Set <code>ROKBOT_MAX_TRANSFER_BYTES</code>.</span></p>
+          <div class="stream-mock" aria-hidden="true">
+            <span class="mono">dataset.tar · 4.2 GB</span>
+            <div class="stream-lane"><i></i><i></i><i></i><i></i><i></i><i></i></div>
+            <span class="mono stream-cap">∞</span>
+          </div>
+        </article>
+      </div>
+
+      <div class="release-strip reveal">
+        <span class="release-strip-label"><span lang="zh">同日首版</span><span lang="en">Earlier that day</span></span>
+        <span class="release-strip-items">
+          <span><svg class="ico ico-14" aria-hidden="true"><use href="#i-plat-linux"></use></svg><span lang="zh">Linux 桌面端 x64 / arm64</span><span lang="en">Linux desktop x64 / arm64</span></span>
+          <span><svg class="ico ico-14" aria-hidden="true"><use href="#i-cpu"></use></svg><span lang="zh">6 个场景独立分配模型</span><span lang="en">6 per-scenario model routes</span></span>
+          <span><svg class="ico ico-14" aria-hidden="true"><use href="#i-download"></use></svg><span lang="zh">多选批量下载图片</span><span lang="en">Multi-select image download</span></span>
+          <span><svg class="ico ico-14" aria-hidden="true"><use href="#i-layers"></use></svg><span lang="zh">桌面与网页升级至 1.3.0 基线</span><span lang="en">Desktop &amp; web on the 1.3.0 baseline</span></span>
+        </span>
+        <a class="link-ico" href="https://github.com/hongfaqiu/rokbot/blob/main/docs/releases/2026-11-27.md" rel="noopener"><span lang="zh">完整更新说明</span><span lang="en">Full release notes</span><svg class="ico ico-14" aria-hidden="true"><use href="#i-arrow-up-right"></use></svg></a>
+      </div>
+    </div>
+  </section>
+
+</main>
+
+<footer class="site-footer">
+  <div class="container footer-inner">
+    <div class="footer-brand">
+      <a class="brand" href="/" data-href-en="/en/"><img src="/img/icon.png" width="24" height="24" alt="" loading="lazy"><span class="brand-name">RokBot</span></a>
+      <p><span lang="zh">部署在你自己服务器上的私有 Bot 团队。© 2026 RokBot · 非商业许可。</span><span lang="en">A private Bot team on your own server. © 2026 RokBot · Noncommercial license.</span></p>
+    </div>
+    <nav class="footer-links" aria-label="页脚 Footer">
+      <a href="/en/changelog/" data-lang-link="en">English</a>
+      <a href="/" data-href-en="/en/"><span lang="zh">首页</span><span lang="en">Home</span></a>
+      <a href="/llms.txt">llms.txt</a>
+      <a href="https://github.com/hongfaqiu/rokbot" rel="noopener">GitHub</a>
+      <a href="https://github.com/hongfaqiu/rokbot/releases" rel="noopener">Releases</a>
+      <a href="https://github.com/hongfaqiu/rokbot/blob/main/docs/ARCHITECTURE.md" data-href-en="https://github.com/hongfaqiu/rokbot/blob/main/docs/ARCHITECTURE.en.md" rel="noopener"><span lang="zh">架构文档</span><span lang="en">Architecture</span></a>
+      <a href="https://github.com/hongfaqiu/rokbot/blob/main/SECURITY.md" rel="noopener"><span lang="zh">安全</span><span lang="en">Security</span></a>
+      <a href="https://github.com/hongfaqiu/rokbot/blob/main/LICENSE" rel="noopener">License</a>
+    </nav>
+  </div>
+</footer>
+
+</body>
+</html>

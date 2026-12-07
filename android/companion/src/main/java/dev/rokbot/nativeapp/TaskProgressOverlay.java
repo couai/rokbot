@@ -72,8 +72,9 @@ import java.util.regex.Pattern;
 final class TaskProgressOverlay {
     private static final String TAG = "RokBotTaskOverlay";
     private static final long MIN_SCAN_INTERVAL_MS = 220L;
-    private static final long POLL_ACTIVE_MS = 6_000L;
-    private static final long POLL_IDLE_MS = 22_000L;
+    private static final long POLL_ACTIVE_MS = 2_500L;
+    private static final long POLL_OPEN_IDLE_MS = 6_000L;
+    private static final long POLL_IDLE_MS = 15_000L;
     private static final int OVERLAY_TAG = 0x524b5450; // "RKTP"
     private static final int POPOVER_TAG = 0x524b504f; // "RKPO"
     private static final Pattern RECEIPT_HEADER_RE = Pattern.compile(
@@ -127,9 +128,20 @@ final class TaskProgressOverlay {
                 fetchSnapshot(act, id, false);
             }
             TaskProgressModel.AgentProgressSnapshot snap = id.isEmpty() ? null : CACHE.get(id);
-            boolean active = capsuleEnabled && snap != null && (snap.isRunning || !snap.workers.isEmpty()
-                    || (snap.activeProgress != null && snap.activeProgress.open > 0));
-            MAIN.postDelayed(this, active ? POLL_ACTIVE_MS : POLL_IDLE_MS);
+            boolean hasRunningWorker = false;
+            if (snap != null) {
+                for (TaskProgressModel.WorkerItem w : snap.workers) {
+                    if (w != null && "running".equals(w.status) && !"turn".equals(w.kind)) {
+                        hasRunningWorker = true;
+                        break;
+                    }
+                }
+            }
+            boolean liveRun = capsuleEnabled && snap != null && (sPopoverOpen || snap.isRunning || hasRunningWorker);
+            boolean hasOpenTasks = capsuleEnabled && snap != null
+                    && snap.activeProgress != null && snap.activeProgress.open > 0;
+            long nextDelay = liveRun ? POLL_ACTIVE_MS : (hasOpenTasks ? POLL_OPEN_IDLE_MS : POLL_IDLE_MS);
+            MAIN.postDelayed(this, nextDelay);
         }
     };
 
@@ -174,7 +186,11 @@ final class TaskProgressOverlay {
         String clean = agentId.trim();
         if ("/api/openAgentWindowed".equals(path)
                 || "/api/sendPrompt".equals(path)
-                || "/api/markAgentViewed".equals(path)) {
+                || "/api/markAgentViewed".equals(path)
+                || "/api/markAgentRead".equals(path)
+                || "/api/getAgentTranscriptTail".equals(path)
+                || "/api/getAgentTranscript".equals(path)
+                || "/api/getAgentTranscriptWindow".equals(path)) {
             boolean changed = !clean.equals(sCurrentAgentId);
             sCurrentAgentId = clean;
             Log.i(TAG, "onGatewayRequest path=" + path + " agent=" + clean + " resumed=" + sResumed);
@@ -184,8 +200,17 @@ final class TaskProgressOverlay {
             }
             Activity act = sActivity.get();
             if (act != null && sResumed && Storage.isPaired(act)) {
-                if (changed || "/api/sendPrompt".equals(path)) {
-                    fetchSnapshot(act, clean, true);
+                boolean isPrompt = "/api/sendPrompt".equals(path);
+                if (changed || isPrompt || "/api/getAgentTranscriptTail".equals(path)) {
+                    fetchSnapshot(act, clean, changed || isPrompt);
+                }
+                if (isPrompt) {
+                    MAIN.postDelayed(() -> {
+                        Activity cur = sActivity.get();
+                        if (cur != null && sResumed && Storage.isPaired(cur) && clean.equals(activeAgentId())) {
+                            fetchSnapshot(cur, clean, true);
+                        }
+                    }, 1800L);
                 }
                 scheduleScan(80L);
             }
@@ -211,7 +236,7 @@ final class TaskProgressOverlay {
     private static void fetchSnapshot(Activity act, String agentId, boolean force) {
         long now = SystemClock.uptimeMillis();
         Long last = LAST_FETCH.get(agentId);
-        if (!force && last != null && now - last < 2_500L) return;
+        if (!force && last != null && now - last < 1_200L) return;
         LAST_FETCH.put(agentId, now);
         final Context appCtx = act.getApplicationContext();
         IO.execute(() -> {
@@ -299,8 +324,9 @@ final class TaskProgressOverlay {
                 hideOverlay(decor);
                 return;
             }
+            boolean hasVisibleWorker = snap.workers.stream().anyMatch(w -> w != null && !"turn".equals(w.kind));
             boolean hasVisibleProgress = snap.isRunning
-                    || !snap.workers.isEmpty()
+                    || hasVisibleWorker
                     || (snap.activeProgress != null && (snap.activeProgress.open > 0 || snap.activeProgress.total > 0))
                     || !snap.tasks.isEmpty();
             if (hasVisibleProgress) {
@@ -560,20 +586,51 @@ final class TaskProgressOverlay {
         return bg != null && bg.getOpacity() == PixelFormat.OPAQUE && bg.getAlpha() >= 220;
     }
 
+    private static boolean hasDistinctClickableSibling(Activity act, ViewGroup parent, View cur) {
+        if (parent == null || cur == null) return false;
+        int[] cLoc = new int[2];
+        cur.getLocationOnScreen(cLoc);
+        int cLeft = cLoc[0];
+        int cRight = cLeft + cur.getWidth();
+        int minGap = UiChrome.dp(act, 10);
+        int minSiblingW = UiChrome.dp(act, 24);
+        for (int i = 0; i < parent.getChildCount(); i++) {
+            View child = parent.getChildAt(i);
+            if (child == null || child == cur || child.getVisibility() != View.VISIBLE || child.getAlpha() <= 0.05f) {
+                continue;
+            }
+            if (isSameOrDescendant(cur, child) || isSameOrDescendant(child, cur)) continue;
+            if (!child.isClickable() && !hasVisibleButtonContent(child)) continue;
+            if (child.getWidth() < minSiblingW || child.getHeight() < UiChrome.dp(act, 20)) continue;
+            int[] sLoc = new int[2];
+            child.getLocationOnScreen(sLoc);
+            int sLeft = sLoc[0];
+            int sRight = sLeft + child.getWidth();
+            if (sLeft >= cRight + minGap || sRight + minGap <= cLeft) {
+                if (child.isClickable()) return true;
+            }
+        }
+        return false;
+    }
+
     private static View findBoundingPillAncestor(Activity act, View leaf, int screenW) {
         View cur = leaf;
-        int maxH = UiChrome.dp(act, 54);
-        int maxW = Math.round(screenW * 0.76f);
+        int maxH = UiChrome.dp(act, 64);
+        int maxW = Math.round(screenW * 0.80f);
         int minLeft = UiChrome.dp(act, 44);
-        int slack = UiChrome.dp(act, 10);
-        for (int i = 0; i < 4; i++) {
+        int maxRight = screenW - UiChrome.dp(act, 44);
+        for (int i = 0; i < 8; i++) {
             if (!(cur.getParent() instanceof View)) break;
             View parent = (View) cur.getParent();
-            if (parent.getHeight() <= 0 || parent.getHeight() > maxH || parent.getWidth() > maxW) break;
-            if ((cur.isClickable() || cur.getBackground() != null) && parent.getWidth() > cur.getWidth() + slack) break;
+            if (parent.getHeight() <= 0 || parent.getHeight() > maxH || parent.getWidth() <= 0 || parent.getWidth() > maxW) {
+                break;
+            }
             int[] loc = new int[2];
             parent.getLocationOnScreen(loc);
-            if (loc[0] < minLeft) break;
+            if (loc[0] < minLeft || loc[0] + parent.getWidth() > maxRight) break;
+            if (parent instanceof ViewGroup && hasDistinctClickableSibling(act, (ViewGroup) parent, cur)) {
+                break;
+            }
             cur = parent;
         }
         return cur;
@@ -637,9 +694,12 @@ final class TaskProgressOverlay {
         final TextUtils.TruncateAt origEllipsize;
         final int origMaxLines;
         final int origMaxWidth;
+        final Rect origClipBounds;
+        final Rect origBgBounds;
 
         ShrunkNode(View view, int naturalWidth, int appliedWidth, int origRightInset,
-                   boolean isTitle, TextUtils.TruncateAt origEllipsize, int origMaxLines, int origMaxWidth) {
+                   boolean isTitle, TextUtils.TruncateAt origEllipsize, int origMaxLines, int origMaxWidth,
+                   Rect origClipBounds, Rect origBgBounds) {
             this.viewRef = new WeakReference<>(view);
             this.naturalWidth = naturalWidth;
             this.appliedWidth = appliedWidth;
@@ -648,6 +708,18 @@ final class TaskProgressOverlay {
             this.origEllipsize = origEllipsize;
             this.origMaxLines = origMaxLines;
             this.origMaxWidth = origMaxWidth;
+            this.origClipBounds = origClipBounds;
+            this.origBgBounds = origBgBounds;
+        }
+    }
+
+    private static final class GuardBinding {
+        final WeakReference<View> viewRef;
+        final View.OnLayoutChangeListener listener;
+
+        GuardBinding(View v, View.OnLayoutChangeListener l) {
+            this.viewRef = new WeakReference<>(v);
+            this.listener = l;
         }
     }
 
@@ -657,7 +729,7 @@ final class TaskProgressOverlay {
         final String botName;
         int naturalPillWidth;
         int appliedPillWidth;
-        View.OnLayoutChangeListener layoutGuard;
+        final List<GuardBinding> guards = new ArrayList<>();
         final List<ShrunkNode> nodes = new ArrayList<>();
 
         PillShrinkState(View pill, TextView titleView, String botName, int naturalPillWidth, int appliedPillWidth) {
@@ -668,12 +740,20 @@ final class TaskProgressOverlay {
             this.appliedPillWidth = appliedPillWidth;
         }
 
+        void addGuard(View v, View.OnLayoutChangeListener l) {
+            if (v == null || l == null) return;
+            v.addOnLayoutChangeListener(l);
+            guards.add(new GuardBinding(v, l));
+        }
+
         void detachListener() {
-            View pill = pillRef.get();
-            if (pill != null && layoutGuard != null) {
-                pill.removeOnLayoutChangeListener(layoutGuard);
+            for (GuardBinding gb : guards) {
+                View v = gb.viewRef.get();
+                if (v != null && gb.listener != null) {
+                    v.removeOnLayoutChangeListener(gb.listener);
+                }
             }
-            layoutGuard = null;
+            guards.clear();
         }
 
         boolean allMatchAppliedWidth() {
@@ -737,25 +817,33 @@ final class TaskProgressOverlay {
 
     private static void collectFullBleedBgChildren(Activity act, ViewGroup parent, List<View> chain,
                                                    PillShrinkState cur, int naturalPillW,
-                                                   List<View> out, int depth) {
-        if (parent == null || depth > 2) return;
-        int minFullW = naturalPillW - UiChrome.dp(act, 6);
-        int maxLeft = UiChrome.dp(act, 4);
+                                                   int pillNewRightOnScreen, List<View> out, int depth) {
+        if (parent == null || depth > 6) return;
+        int minFullW = naturalPillW - UiChrome.dp(act, 16);
+        int maxLeft = UiChrome.dp(act, 8);
+        int avatarMaxLeft = UiChrome.dp(act, 16);
+        int avatarMaxW = UiChrome.dp(act, 44);
         for (int i = 0; i < parent.getChildCount(); i++) {
             View child = parent.getChildAt(i);
             if (child == null || child.getVisibility() != View.VISIBLE) continue;
             if (chain.contains(child)) {
                 if (child instanceof ViewGroup) {
-                    collectFullBleedBgChildren(act, (ViewGroup) child, chain, cur, naturalPillW, out, depth + 1);
+                    collectFullBleedBgChildren(act, (ViewGroup) child, chain, cur, naturalPillW, pillNewRightOnScreen, out, depth + 1);
                 }
                 continue;
             }
             ShrunkNode old = findMatchingShrunkNode(cur, child);
             int w = old != null ? old.naturalWidth : child.getWidth();
-            if (child.getLeft() <= maxLeft && w >= minFullW) {
+            if (child.getLeft() <= avatarMaxLeft && w <= avatarMaxW) continue;
+            int[] cLoc = new int[2];
+            child.getLocationOnScreen(cLoc);
+            int cRight = cLoc[0] + w;
+            boolean isFullBleed = child.getLeft() <= maxLeft && w >= minFullW;
+            boolean overflowsRight = w > 0 && cRight > pillNewRightOnScreen;
+            if (isFullBleed || overflowsRight) {
                 out.add(child);
                 if (child instanceof ViewGroup) {
-                    collectFullBleedBgChildren(act, (ViewGroup) child, chain, cur, naturalPillW, out, depth + 1);
+                    collectFullBleedBgChildren(act, (ViewGroup) child, chain, cur, naturalPillW, pillNewRightOnScreen, out, depth + 1);
                 }
             }
         }
@@ -778,19 +866,19 @@ final class TaskProgressOverlay {
             cur.detachListener();
         }
 
-        List<View> chain = buildPillChain(pill, titleView);
-        List<View> bgChildren = new ArrayList<>();
-        if (pill instanceof ViewGroup) {
-            collectFullBleedBgChildren(act, (ViewGroup) pill, chain, cur, naturalPillW, bgChildren, 0);
-        }
-        List<View> targets = new ArrayList<>(chain.size() + bgChildren.size());
-        targets.addAll(chain);
-        targets.addAll(bgChildren);
-
         int[] pillLoc = new int[2];
         pill.getLocationOnScreen(pillLoc);
         int origPillRight = pillLoc[0] + naturalPillW;
         int pillNewRightOnScreen = pillLoc[0] + targetPillW;
+
+        List<View> chain = buildPillChain(pill, titleView);
+        List<View> bgChildren = new ArrayList<>();
+        if (pill instanceof ViewGroup) {
+            collectFullBleedBgChildren(act, (ViewGroup) pill, chain, cur, naturalPillW, pillNewRightOnScreen, bgChildren, 0);
+        }
+        List<View> targets = new ArrayList<>(chain.size() + bgChildren.size());
+        targets.addAll(chain);
+        targets.addAll(bgChildren);
 
         PillShrinkState next = new PillShrinkState(pill, titleView, safeName, naturalPillW, targetPillW);
 
@@ -816,6 +904,13 @@ final class TaskProgressOverlay {
                 int origMaxWidth = old != null
                         ? old.origMaxWidth
                         : (isTitle ? titleView.getMaxWidth() : Integer.MAX_VALUE);
+                Rect origClipBounds = old != null
+                        ? old.origClipBounds
+                        : (node.getClipBounds() != null ? new Rect(node.getClipBounds()) : null);
+                Drawable bg = node.getBackground();
+                Rect origBgBounds = old != null
+                        ? old.origBgBounds
+                        : (bg != null ? new Rect(bg.getBounds()) : null);
 
                 int newW;
                 int nh = node.getHeight();
@@ -825,6 +920,8 @@ final class TaskProgressOverlay {
                         node.measure(View.MeasureSpec.makeMeasureSpec(newW, View.MeasureSpec.EXACTLY),
                                 View.MeasureSpec.makeMeasureSpec(nh, View.MeasureSpec.EXACTLY));
                         node.layout(node.getLeft(), node.getTop(), node.getLeft() + newW, node.getBottom());
+                        node.setClipBounds(new Rect(0, 0, newW, nh));
+                        if (bg != null) bg.setBounds(0, 0, newW, nh);
                         node.invalidate();
                         node.invalidateOutline();
                     }
@@ -846,17 +943,23 @@ final class TaskProgressOverlay {
                         node.measure(View.MeasureSpec.makeMeasureSpec(newW, View.MeasureSpec.EXACTLY),
                                 View.MeasureSpec.makeMeasureSpec(nh, View.MeasureSpec.EXACTLY));
                         node.layout(node.getLeft(), node.getTop(), node.getLeft() + newW, node.getBottom());
+                        node.setClipBounds(new Rect(0, 0, newW, nh));
+                        if (bg != null) bg.setBounds(0, 0, newW, nh);
                         node.invalidate();
                         node.invalidateOutline();
+                    } else if (nh > 0) {
+                        node.setClipBounds(new Rect(0, 0, newW, nh));
+                        if (bg != null) bg.setBounds(0, 0, newW, nh);
                     }
                 }
-                next.nodes.add(new ShrunkNode(node, nodeNatW, newW, origRightInset, isTitle, origEllipsize, origMaxLines, origMaxWidth));
+                next.nodes.add(new ShrunkNode(node, nodeNatW, newW, origRightInset, isTitle,
+                        origEllipsize, origMaxLines, origMaxWidth, origClipBounds, origBgBounds));
             }
         } finally {
             sApplyingShrink = false;
         }
 
-        View.OnLayoutChangeListener guard = (v, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
+        View.OnLayoutChangeListener pillGuard = (v, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
             if (sApplyingShrink) return;
             PillShrinkState st = sShrinkState;
             if (st == null || st.pillRef.get() != v) return;
@@ -871,8 +974,27 @@ final class TaskProgressOverlay {
                 }
             }
         };
-        pill.addOnLayoutChangeListener(guard);
-        next.layoutGuard = guard;
+        next.addGuard(pill, pillGuard);
+        for (int i = 0; i < next.nodes.size(); i++) {
+            ShrunkNode sn = next.nodes.get(i);
+            View nv = sn.viewRef.get();
+            if (nv == null || nv == pill || sn.isTitle) continue;
+            final int expectedW = sn.appliedWidth;
+            next.addGuard(nv, (v, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
+                if (sApplyingShrink) return;
+                PillShrinkState st = sShrinkState;
+                if (st == null) return;
+                int w = right - left;
+                if (w > 0 && w != expectedW) {
+                    sRenderedCapsuleKey = "";
+                    if (sResumed) {
+                        MAIN.removeCallbacks(SCAN);
+                        sScanScheduled = true;
+                        MAIN.post(SCAN);
+                    }
+                }
+            });
+        }
         sShrinkState = next;
     }
 
@@ -892,6 +1014,11 @@ final class TaskProgressOverlay {
                     tv.setMaxWidth(node.origMaxWidth);
                     tv.setMaxLines(node.origMaxLines);
                     tv.setEllipsize(node.origEllipsize);
+                }
+                v.setClipBounds(node.origClipBounds);
+                Drawable bg = v.getBackground();
+                if (bg != null && node.origBgBounds != null) {
+                    bg.setBounds(node.origBgBounds);
                 }
                 int h = v.getHeight();
                 if (h > 0 && node.naturalWidth > 0 && v.getWidth() == node.appliedWidth) {
@@ -922,30 +1049,38 @@ final class TaskProgressOverlay {
                 : (int) snap.tasks.stream().filter(t -> !"canceled".equals(t.status)).count();
         String phase = snap.activeProgress != null ? snap.activeProgress.phase
                 : (snap.tasks.stream().anyMatch(t -> "for_review".equals(t.status)) ? "blocked" : "working");
-        boolean hasStalled = snap.workers.stream().anyMatch(w -> w.stalled);
+        boolean hasStalled = snap.workers.stream().anyMatch(w -> w != null && !"turn".equals(w.kind) && w.stalled);
+        boolean hasRunningWorker = snap.workers.stream().anyMatch(w -> w != null && !"turn".equals(w.kind) && "running".equals(w.status));
         String captionPhase = hasStalled ? "stalled" : phase;
-        boolean activeSweep = "working".equals(phase) || snap.workers.stream().anyMatch(w -> "running".equals(w.status));
+        boolean activeSweep = "working".equals(phase) || snap.isRunning || hasRunningWorker;
 
+        List<TaskProgressModel.TaskItem> currentTasks = TaskProgressModel.filterCurrentTasks(
+                snap.tasks, snap.isRunning, hasRunningWorker, System.currentTimeMillis());
         String firstOpenTitle = "";
-        for (TaskProgressModel.TaskItem item : snap.tasks) {
-            if (!"done".equals(item.status) && !"canceled".equals(item.status) && !item.title.isEmpty()) {
+        for (TaskProgressModel.TaskItem item : currentTasks) {
+            if (!item.title.isEmpty()) {
                 firstOpenTitle = item.title;
                 break;
             }
         }
-        String headlineText = snap.activeProgress != null && !snap.activeProgress.summary.isEmpty()
+        String rawHeadline = snap.activeProgress != null && !snap.activeProgress.summary.isEmpty()
                 ? snap.activeProgress.summary
                 : (!firstOpenTitle.isEmpty() ? firstOpenTitle : (zh ? "任务进度" : "Task Progress"));
-        boolean hasRunningWorker = snap.workers.stream().anyMatch(w -> "running".equals(w.status));
+        String headlineText = TaskProgressModel.humanizeProgressText(rawHeadline, zh);
+        if (headlineText.isEmpty()) headlineText = zh ? "任务进度" : "Task Progress";
         String stateLabel = "stalled".equals(captionPhase)
                 ? (zh ? "疑似停滞" : "Stalled")
                 : "blocked".equals(captionPhase)
                         ? (zh ? "待确认" : "Needs input")
                         : "done".equals(captionPhase)
                                 ? (zh ? "已完成" : "Done")
-                                : hasRunningWorker
-                                        ? (zh ? "后台运行中" : "Running")
-                                        : (zh ? "推进中" : "Working");
+                                : "waiting".equals(captionPhase)
+                                        ? (zh ? "待继续" : "Paused")
+                                        : "idle".equals(captionPhase)
+                                                ? (zh ? "空闲" : "Idle")
+                                                : hasRunningWorker
+                                                        ? (zh ? "后台运行中" : "Running")
+                                                        : (zh ? "推进中" : "Working");
 
         Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         textPaint.setTypeface(Typeface.DEFAULT_BOLD);
@@ -1113,7 +1248,15 @@ final class TaskProgressOverlay {
 
         LinearLayout.LayoutParams capLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, pillHeight);
+        capsule.setLayoutParams(capLp);
         box.addView(capsule, capLp);
+        capsule.measure(
+                View.MeasureSpec.makeMeasureSpec(maxAvailW, View.MeasureSpec.AT_MOST),
+                View.MeasureSpec.makeMeasureSpec(pillHeight, View.MeasureSpec.EXACTLY));
+        if (capsule.getMeasuredWidth() > maxAvailW) {
+            capLp.width = maxAvailW;
+            capsule.setLayoutParams(capLp);
+        }
     }
 
     private static void applyTactilePressPhysics(View view, Runnable onClick) {
@@ -1150,6 +1293,7 @@ final class TaskProgressOverlay {
         sPopoverOpen = true;
         sRenderedCapsuleKey = "";
         if (chev != null) chev.animateExpanded(true);
+        fetchSnapshot(act, agentId, true);
 
         UiChrome.Palette p = UiChrome.palette(act);
         FrameLayout layer = new FrameLayout(act);
@@ -1283,15 +1427,27 @@ final class TaskProgressOverlay {
         UiChrome.Palette p = UiChrome.palette(act);
         card.removeAllViews();
 
+        boolean hasRunningWorker = snap.workers.stream().anyMatch(w -> w != null && !"turn".equals(w.kind) && "running".equals(w.status));
+        List<TaskProgressModel.TaskItem> currentTasks = TaskProgressModel.filterCurrentTasks(
+                snap.tasks, snap.isRunning, hasRunningWorker, System.currentTimeMillis());
+        List<TaskProgressModel.WorkerItem> visibleWorkers = new ArrayList<>();
+        for (TaskProgressModel.WorkerItem w : snap.workers) {
+            if (w != null && !"turn".equals(w.kind)) visibleWorkers.add(w);
+        }
+
         int done = snap.activeProgress != null ? snap.activeProgress.done
                 : (int) snap.tasks.stream().filter(t -> "done".equals(t.status)).count();
         int total = snap.activeProgress != null ? snap.activeProgress.total
-                : (int) snap.tasks.stream().filter(t -> !"canceled".equals(t.status)).count();
+                : (currentTasks.size() + done);
+        if (total < currentTasks.size() + done) total = currentTasks.size() + done;
         String phase = snap.activeProgress != null ? snap.activeProgress.phase
-                : (snap.tasks.stream().anyMatch(t -> "for_review".equals(t.status)) ? "blocked" : "working");
-        boolean activeSweep = "working".equals(phase) || snap.workers.stream().anyMatch(w -> "running".equals(w.status));
+                : (currentTasks.stream().anyMatch(t -> "for_review".equals(t.status)) ? "blocked" : "working");
+        boolean activeSweep = "working".equals(phase) || snap.isRunning || hasRunningWorker;
         int accent = phaseColor(p, phase);
-        int pct = total > 0 ? Math.max(0, Math.min(100, Math.round(done * 100f / total))) : (activeSweep ? 38 : 100);
+        int pct = (done > 0 && total > 0) ? Math.max(0, Math.min(100, Math.round(done * 100f / total))) : 0;
+        int barPct = (done > 0 && total > 0)
+                ? pct
+                : (total > 0 ? (activeSweep ? 32 : 8) : (activeSweep ? 38 : 0));
 
         // Ultra-compact 1-line Header
         LinearLayout head = new LinearLayout(act);
@@ -1300,15 +1456,19 @@ final class TaskProgressOverlay {
         head.setPadding(UiChrome.dp(act, 11), UiChrome.dp(act, 8), UiChrome.dp(act, 9), UiChrome.dp(act, 6));
 
         AnimatedProgressRingView ring = new AnimatedProgressRingView(act,
-                total > 0 ? (done / (float) total) : (activeSweep ? 0.35f : 1f), phase, activeSweep, p);
+                (done > 0 && total > 0) ? (done / (float) total) : (activeSweep ? 0.35f : 1f), phase, activeSweep, p);
         LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(UiChrome.dp(act, 18), UiChrome.dp(act, 18));
         rlp.rightMargin = UiChrome.dp(act, 7);
         head.addView(ring, rlp);
 
         TextView title = new TextView(act);
-        String summaryTitle = (snap.activeProgress != null && !snap.activeProgress.summary.isEmpty())
+        String rawSummaryTitle = (snap.activeProgress != null && !snap.activeProgress.summary.isEmpty())
                 ? snap.activeProgress.summary
-                : (zh ? "当前任务进度" : "Active Task Progress");
+                : (!currentTasks.isEmpty() && !currentTasks.get(0).title.isEmpty()
+                        ? currentTasks.get(0).title
+                        : (zh ? "当前任务进度" : "Active Task Progress"));
+        String summaryTitle = TaskProgressModel.humanizeProgressText(rawSummaryTitle, zh);
+        if (summaryTitle.isEmpty()) summaryTitle = zh ? "当前任务进度" : "Active Task Progress";
         title.setText(summaryTitle);
         title.setTextColor(p.textPrimary);
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
@@ -1334,7 +1494,7 @@ final class TaskProgressOverlay {
         View fill = new View(act);
         fill.setBackground(UiChrome.roundRect(accent, UiChrome.dp(act, 2), 0, 0));
         int fullTrackW = Math.max(UiChrome.dp(act, 140), cardW - UiChrome.dp(act, 22));
-        int fillW = Math.max(UiChrome.dp(act, 10), Math.round(fullTrackW * (pct / 100f)));
+        int fillW = barPct > 0 ? Math.max(UiChrome.dp(act, 10), Math.round(fullTrackW * (barPct / 100f))) : 0;
         trackWrap.addView(fill, new FrameLayout.LayoutParams(fillW, ViewGroup.LayoutParams.MATCH_PARENT));
         LinearLayout.LayoutParams trLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, UiChrome.dp(act, 2.5f));
         trLp.setMargins(UiChrome.dp(act, 11), 0, UiChrome.dp(act, 11), UiChrome.dp(act, 6));
@@ -1352,7 +1512,7 @@ final class TaskProgressOverlay {
         body.setOrientation(LinearLayout.VERTICAL);
         body.setPadding(UiChrome.dp(act, 9), UiChrome.dp(act, 1), UiChrome.dp(act, 9), UiChrome.dp(act, 6));
 
-        for (TaskProgressModel.TaskItem item : snap.tasks) {
+        for (TaskProgressModel.TaskItem item : currentTasks) {
             LinearLayout row = new LinearLayout(act);
             row.setOrientation(LinearLayout.HORIZONTAL);
             row.setGravity(Gravity.CENTER_VERTICAL);
@@ -1427,8 +1587,8 @@ final class TaskProgressOverlay {
             body.addView(row, rowLp);
         }
 
-        if (!snap.workers.isEmpty()) {
-            if (!snap.tasks.isEmpty()) {
+        if (!visibleWorkers.isEmpty()) {
+            if (!currentTasks.isEmpty()) {
                 View sep = new View(act);
                 sep.setBackgroundColor(p.border);
                 LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1);
@@ -1436,7 +1596,7 @@ final class TaskProgressOverlay {
                 body.addView(sep, sLp);
             }
 
-            for (TaskProgressModel.WorkerItem w : snap.workers) {
+            for (TaskProgressModel.WorkerItem w : visibleWorkers) {
                 LinearLayout wRow = new LinearLayout(act);
                 wRow.setOrientation(LinearLayout.HORIZONTAL);
                 wRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -1456,7 +1616,9 @@ final class TaskProgressOverlay {
                 LinearLayout wCopy = new LinearLayout(act);
                 wCopy.setOrientation(LinearLayout.VERTICAL);
                 TextView wTitle = new TextView(act);
-                wTitle.setText("[" + w.kind + "] " + (w.title.isEmpty() ? w.workId : w.title));
+                String wTitleText = TaskProgressModel.humanizeProgressText(w.title.isEmpty() ? w.workId : w.title, zh);
+                if (wTitleText.isEmpty()) wTitleText = w.workId;
+                wTitle.setText("[" + TaskProgressModel.workerKindLabel(w.kind, zh) + "] " + wTitleText);
                 wTitle.setTextColor(p.textPrimary);
                 wTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
                 wTitle.setTypeface(Typeface.DEFAULT_BOLD);
@@ -1464,9 +1626,12 @@ final class TaskProgressOverlay {
                 wTitle.setEllipsize(TextUtils.TruncateAt.END);
                 wCopy.addView(wTitle);
 
+                String wLastAct = TaskProgressModel.humanizeProgressText(w.lastActivity, zh);
+                String metaText = (wLastAct.isEmpty() ? "" : (wLastAct + " · "))
+                        + TaskProgressModel.formatDuration(w.elapsedMs, zh)
+                        + " · " + w.toolCallCount + (zh ? " 次调用" : " calls");
                 TextView wMeta = new TextView(act);
-                wMeta.setText(TaskProgressModel.formatDuration(w.elapsedMs, zh)
-                        + " · " + w.toolCallCount + (zh ? " 次调用" : " calls"));
+                wMeta.setText(metaText);
                 wMeta.setTextColor(w.stalled ? p.warning : p.textSecondary);
                 wMeta.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
                 wMeta.setSingleLine(true);
@@ -1474,6 +1639,38 @@ final class TaskProgressOverlay {
                 wCopy.addView(wMeta);
                 wRow.addView(wCopy, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
                 body.addView(wRow, wLp);
+            }
+        } else if (currentTasks.isEmpty() && !snap.activity.isEmpty()) {
+            int count = 0;
+            for (int i = snap.activity.size() - 1; i >= 0 && count < 5; i--) {
+                TaskProgressModel.ActivityStep step = snap.activity.get(i);
+                String label = step != null ? TaskProgressModel.humanizeProgressText(step.label, zh) : "";
+                if (label.isEmpty()) continue;
+                count++;
+                LinearLayout aRow = new LinearLayout(act);
+                aRow.setOrientation(LinearLayout.HORIZONTAL);
+                aRow.setGravity(Gravity.CENTER_VERTICAL);
+                aRow.setBackground(UiChrome.roundRect(p.bgSurface2, UiChrome.dp(act, 9), 0, 0));
+                aRow.setPadding(UiChrome.dp(act, 8), UiChrome.dp(act, 5), UiChrome.dp(act, 8), UiChrome.dp(act, 5));
+                LinearLayout.LayoutParams aLp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                aLp.bottomMargin = UiChrome.dp(act, 3);
+
+                View dot = new View(act);
+                int dotSz = UiChrome.dp(act, 5.5f);
+                dot.setBackground(UiChrome.circle(count == 1 && activeSweep ? p.accent : p.textMuted, 0, 0));
+                LinearLayout.LayoutParams dLp = new LinearLayout.LayoutParams(dotSz, dotSz);
+                dLp.rightMargin = UiChrome.dp(act, 6);
+                aRow.addView(dot, dLp);
+
+                TextView aTv = new TextView(act);
+                aTv.setText(label);
+                aTv.setTextColor(p.textPrimary);
+                aTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+                aTv.setSingleLine(true);
+                aTv.setEllipsize(TextUtils.TruncateAt.END);
+                aRow.addView(aTv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                body.addView(aRow, aLp);
             }
         }
 
@@ -1524,7 +1721,12 @@ final class TaskProgressOverlay {
         View spacer = new View(act);
         footer.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1f));
         TextView pctNote = new TextView(act);
-        pctNote.setText(pct + "%");
+        String footerText = (done > 0 && total > 0)
+                ? (done + "/" + total + " · " + pct + "%")
+                : (currentTasks.size() > 0
+                        ? (zh ? ("当前 " + currentTasks.size() + " 项") : (currentTasks.size() + " active"))
+                        : (activeSweep ? (zh ? "进行中" : "Running") : ""));
+        pctNote.setText(footerText);
         pctNote.setTextColor(p.textMuted);
         pctNote.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
         pctNote.setTypeface(Typeface.DEFAULT_BOLD);

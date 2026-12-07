@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 
 import {
   GROUP_APPROVAL_NOTE, GROUP_COORDINATION_NOTE, MAX_ROOM_RELAY_CONTINUATIONS, captureGroupSend, continueRoomRelay,
-  createPostingOrder, groupApprovalNotice, installLocalGroupTurns, resumeMemberInRoom, rewriteRoomMentions, roomCardAnswerPrompt,
+  createPostingOrder, groupApprovalNotice, installLocalGroupTurns, resumeMemberInRoom, rewriteRoomMentions, roomBackgroundPrompt, roomCardAnswerPrompt,
   roomMentionAliases, runRoomRoutine,
   withExactRoomMentions,
   runLocalGroupMemberTurn,
@@ -556,4 +556,20 @@ test('a run that wakes one member with its card answer keeps the room message at
   await glue.runGroupTurn(session, 1, { lane: 'user', attachments: { attachedFilePaths: ['/data/attachments/plan.md'] } });
   await glue.runGroupTurn(session, 2, { lane: 'user', addressed: { memberId: 'news', hiddenPrompt: 'answer' } });
   assert.deepEqual(seen, [['lead', ['/data/attachments/plan.md']], ['news', ['/data/attachments/plan.md']]]);
+});
+
+test('resumeMemberInRoom runs a member\'s own background work as an agent run of the room', async () => {
+  const runs = [];
+  const sources = new Map();
+  const tm = {
+    sendPipeline: { nextTurnEpoch: () => 7 },
+    runLifecycle: { beginSessionRun() {}, activeRequestSources: sources, enqueueExclusiveRun: (_id, task, opts) => { runs.push(opts); return task(); } },
+    groupChat: { localGroupConfig: () => ({ memberIds: ['video'] }), runGroupTurn: async (_s, _e, options) => { runs.push(options); } },
+  };
+  assert.equal(await resumeMemberInRoom(tm, roomSession, 'video', roomBackgroundPrompt('[A background task just completed] video.mp4 ready'), { lane: 'agent' }), true);
+  assert.deepEqual(runs[0], { lane: 'agent', source: 'agent' });
+  assert.equal(runs[1].lane, 'agent');
+  assert.equal(runs[1].addressed.memberId, 'video');
+  assert.match(runs[1].addressed.hiddenPrompt, /video\.mp4 ready[\s\S]*here in the room/);
+  assert.equal(sources.get('room-1'), 'agent');
 });

@@ -159,6 +159,8 @@ function i32le(n) { const b = Buffer.alloc(4); b.writeInt32LE(n); return b; }
 const SETTINGS_PROFILES = {
   4376: {
     version: '1.26',
+    showsDebugDead: 462,
+    showsDebugDeadEnd: 544,
     aboutSize: 1840,
     aboutOtaDisp: 0x47,
     showsDebugAt: 453,
@@ -216,6 +218,8 @@ const SETTINGS_PROFILES = {
   },
   4364: {
     version: '1.27',
+    showsDebugDead: 462,
+    showsDebugDeadEnd: 544,
     aboutSize: 1844,
     aboutOtaDisp: 0x4b,
     showsDebugAt: 453,
@@ -764,15 +768,15 @@ const MENU_PROLOGUE_END = 3722;
 const MENU_TAIL = 3778;
 const MENU_TAIL_END = 3788;
 export const MENU_LABELS = {
-  zh: { avatar: 'Bot 图标样式', models: '模型配置', suggestions: '输入建议', migrate: '数据迁移', update: '应用更新', about: '关于' },
-  en: { avatar: 'Bot Icon Style', models: 'Model Settings', suggestions: 'Input Suggestions', migrate: 'Data Migration', update: 'App Updates', about: 'About' },
+  zh: { avatar: 'Bot 图标样式', models: '模型配置', suggestions: '输入建议', plugins: '插件', migrate: '数据迁移', update: '应用更新', about: '关于' },
+  en: { avatar: 'Bot Icon Style', models: 'Model Settings', suggestions: 'Input Suggestions', plugins: 'Plugins', migrate: 'Data Migration', update: 'App Updates', about: 'About' },
 };
 // English labels reuse strings of the bundle (cheaper than char codes).
 export const SUGGESTIONS_MESSAGE = { id: '8J32PY', literal: 382263 };
 // Official i18n message "Data" (zh 数据, zh-Hant 資料): the first word of the Data Migration row.
 export const DATA_MESSAGE = { id: 'HKH-W-', literal: 354894 };
 const MIGRATION_SOURCE = 'previousSessionMigration';
-export const MENU_ORDER = ['avatar', 'appearance', 'language', 'usage', 'models', 'suggestions', 'migrate', 'connection', 'update', 'about'];
+export const MENU_ORDER = ['avatar', 'appearance', 'language', 'usage', 'models', 'suggestions', 'plugins', 'migrate', 'connection', 'update', 'about'];
 // Memo cache slots of the official row elements (SettingsSheet stores them before +2993).
 const MEMO_SLOTS = { usage: 19, appearance: 60, language: 71 };
 export const SHEET_CHILD_INDEX = 3;
@@ -897,7 +901,7 @@ export function applySettingsMenu(hbcBuffer) {
   const S = rel => settings.offset + rel;
   const expectAt = (abs, bytes) => buf.subarray(abs, abs + bytes.length).equals(bytes);
 
-  const words = ['AboutBlock', 'Icon', 'Style', 'Settings', 'App', 'Grok Bot', 'viewModel', 'ZodInput', 'useUpdates', 'customData', MIGRATION_SOURCE, 'slice'];
+  const words = ['AboutBlock', 'Icon', 'Style', 'Settings', 'App', 'Grok Bot', 'viewModel', 'ZodInput', 'useUpdates', 'botPlugins', 'customData', MIGRATION_SOURCE, 'slice'];
   const wanted = new Set([BRAND_NAME, 'jsxs', 'charCodeAt', 'String', 'fromCharCode', ' ', '&', 'Diagnostics', 'string',
     SUGGESTIONS_MESSAGE.id, 'exyUec', ...(is127 ? [] : [DATA_MESSAGE.id]), ...words]);
   const ids = findStringIds(buf, L, wanted);
@@ -906,7 +910,7 @@ export function applySettingsMenu(hbcBuffer) {
     if (ids.get(name).length !== 1) return skip(`string "${name}" not found exactly once`);
     sid[name] = ids.get(name)[0];
   }
-  if (sid.jsxs >= 256 || sid.charCodeAt >= 256 || sid.slice >= 256 || sid.String >= 65536 || sid.fromCharCode >= 65536) {
+  if (sid.jsxs >= 256 || sid.charCodeAt >= 256 || sid.slice >= 256 || sid.String >= 65536 || sid.fromCharCode >= 65536 || sid.botPlugins >= 65536) {
     return skip('string ids out of range');
   }
   for (const name of [' ', '&', 'Diagnostics', 'string']) if (sid[name] >= 65536) return skip(`string "${name}" needs a long index`);
@@ -928,6 +932,8 @@ export function applySettingsMenu(hbcBuffer) {
   const sheetRegs = [[30, 0], [29, 1], [15, 2], [28, 3], [27, 4], [14, 5], [12, 6],
     [26, 7], [25, 8], [24, 9], [11, 10], [23, 11], [10, 12], [9, 13], [8, 14], [22, 15], [21, 16]];
   const checks = [
+    // rokbot.3 disabled header bug button (leaves showsDebugDead +462..+544 unreachable)
+    [P.showsDebugAt, hex('96 0e 96 0e 93 05 b2 55 0e')],
     // account group children -> PutOwnBySlotIdx r9, r27, 0
     [P.accountArrAt, Buffer.concat([ins(8, 27, u16le(P.accountArrCount)), denseWrites(27, P.accountRegs), hex('52 09 1b 00')])],
     // Usage element (r9) stored in memo slot 19 ; Mov rUsage, r9
@@ -1008,6 +1014,8 @@ export function applySettingsMenu(hbcBuffer) {
     A.emit(ins(OPX.Call2, 9, 31, 1, 9));
     A.emit(ins(OPX.Add, 39, 39, 9));
     A.emit(ins(90, 34, 39, POS('suggestions')));
+    emitLabel(A.emit, 39, [MENU_LABELS.zh.plugins], 'all');
+    A.emit(ins(90, 34, 39, POS('plugins')));
     emitLabel(A.emit, 39, [MENU_LABELS.zh.about], 'all');
     A.emit(ins(90, 34, 39, POS('about')));
     emitLabel(A.emit, 39, ['连接与诊断'], 'all');
@@ -1050,6 +1058,10 @@ export function applySettingsMenu(hbcBuffer) {
     A.emit(ins(OPX.Call2, 9, 31, 1, 9));
     A.emit(ins(OPX.Add, 40, 40, 9));
     A.emit(ins(90, 34, 40, POS('suggestions')));
+    // "Plugins" = 'botPlugins'.slice(3) (reuses r0 = 3)
+    A.emit(loadStr(40, sid.botPlugins));
+    A.emit(ins(OPX.Call2, 40, 32, 40, 0));
+    A.emit(ins(90, 34, 40, POS('plugins')));
     // "App Updates" = 'App' + ' ' + 'useUpdates'.slice(3) -> r40 (reuses r0 = 3, stored by T)
     A.emit(loadStr(40, sid.App));
     A.emit(ins(OPX.Add, 40, 40, 19));
@@ -1078,6 +1090,8 @@ export function applySettingsMenu(hbcBuffer) {
     A.emit(ins(OPX.Call2, 9, 31, 1, 9));
     A.emit(ins(OPX.Add, 39, 39, 9));
     A.emit(ins(90, 34, 39, POS('suggestions')));
+    emitLabel(A.emit, 39, [MENU_LABELS.zh.plugins], 'all');
+    A.emit(ins(90, 34, 39, POS('plugins')));
     emitLabel(A.emit, 39, ['连接与诊断'], 'all');
     emitLabel(A.emit, 40, [MENU_LABELS.zh.migrate], 'first');      // stored into r34[POS('migrate')] by T
     emitLabel(A.emit, 9, [MENU_LABELS.zh.about], 'none');          // stored into r34[POS('about')] by T
@@ -1111,6 +1125,10 @@ export function applySettingsMenu(hbcBuffer) {
     A.emit(ins(OPX.Call2, 9, 32, 9, 0));
     A.emit(ins(OPX.Add, 40, 40, 9));
     A.emit(ins(90, 34, 40, POS('update')));
+    // "Plugins" = 'botPlugins'.slice(3) (reuses r0 = 3)
+    A.emit(loadStr(40, sid.botPlugins));
+    A.emit(ins(OPX.Call2, 40, 32, 40, 0));
+    A.emit(ins(90, 34, 40, POS('plugins')));
     // "Bot Icon Style" = 'Grok Bot'.slice(5) + ' ' + 'Icon' + ' ' + 'Style' (leaves r0 = 5)
     emitSlice(40, 'Grok Bot', 5);
     A.emit(ins(OPX.Add, 40, 40, 19));
@@ -1158,14 +1176,27 @@ export function applySettingsMenu(hbcBuffer) {
   A.emit(ins(OPX.Add, 0, 0, 19));
   A.near(174 /* Jmp */, 'loop');
   A.here('done');
-  A.emit(ins(OPX.NewObjectWithBufferLong, 32, u32le(groupShape), u32le(twoNullLit)));
-  A.emit(loadStr(39, sid[BRAND_NAME]));
-  A.emit(ins(82, 32, 39, 0));                                     // header: 'rokbot'
-  A.emit(ins(82, 32, 40, 1));                                     // children
-  A.emit(ins(59 /* LoadFromEnvironment */, 34, 6, P.jsxsEnvSlot));
-  A.emit(ins(OPX.GetByIdShort, 34, 34, P.rcJsxs, sid.jsxs));
-  A.emit(ins(OPX.Call3, 19, 34, 1, 33, 32));                      // r19 = jsxs(InsetGroup, props)
-  A.far(OPX.JmpLong, 'memo');
+  A.far(OPX.JmpLong, 'groupTail');
+
+  // D: rokbot group builder tail placed in the unreachable showsDebugTools block (+462..+544).
+  const D = rangeAsm(P.showsDebugDead);
+  D.emit(ins(OPX.NewObjectWithBufferLong, 32, u32le(groupShape), u32le(twoNullLit)));
+  D.emit(loadStr(39, sid[BRAND_NAME]));
+  D.emit(ins(82, 32, 39, 0));                                     // header: 'rokbot'
+  D.emit(ins(82, 32, 40, 1));                                     // children
+  D.emit(ins(59 /* LoadFromEnvironment */, 34, 6, P.jsxsEnvSlot));
+  D.emit(ins(OPX.GetByIdShort, 34, 34, P.rcJsxs, sid.jsxs));
+  D.emit(ins(OPX.Call3, 19, 34, 1, 33, 32));                      // r19 = jsxs(InsetGroup, props)
+  D.far(OPX.JmpLong, 'memo');
+  let groupTail;
+  try {
+    groupTail = D.build(shared);
+  } catch (error) {
+    return skip(`group tail program: ${error.message}`);
+  }
+  if (P.showsDebugDead + groupTail.length > P.showsDebugDeadEnd) {
+    return skip(`group tail does not fit (${groupTail.length} bytes)`);
+  }
 
   // T: shared tail of both label branches (menuTail, falls into fbBack).
   const T = rangeAsm(P.menuTail);
@@ -1184,7 +1215,7 @@ export function applySettingsMenu(hbcBuffer) {
 
   let block;
   try {
-    block = A.build({ ...shared, tail: P.menuTail });
+    block = A.build({ ...shared, tail: P.menuTail, groupTail: P.showsDebugDead });
   } catch (error) {
     return skip(`menu program: ${error.message}`);
   }
@@ -1202,6 +1233,9 @@ export function applySettingsMenu(hbcBuffer) {
   ]));
   write('settings: rokbot section program in the dead link-group block', S(P.deadBlock), Buffer.concat([
     block, Buffer.alloc(P.deadBlockEnd - P.deadBlock - block.length, OP.AsyncBreakCheck),
+  ]));
+  write('settings: rokbot group builder tail in the dead debug block', S(P.showsDebugDead), Buffer.concat([
+    groupTail, Buffer.alloc(P.showsDebugDeadEnd - P.showsDebugDead - groupTail.length, OP.AsyncBreakCheck),
   ]));
   write('settings: rokbot section rebuilt on every render (prologue over the memo check)', S(P.feedbackMemo), Buffer.concat([
     prologue, Buffer.alloc(P.fbNull - P.feedbackMemo - prologue.length, OP.AsyncBreakCheck),

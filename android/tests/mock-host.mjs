@@ -6,6 +6,8 @@ import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { usageExport, usageReport, UsageReportError } from '../../host/runtime/usage-report.mjs';
+import { createPluginUi } from '../../host/server/plugin-ui.mjs';
+import { HttpError } from '../../host/server/security.mjs';
 import { DEMO_NAMES, writeDemoLedger } from '../../host/tests/fixtures/usage-demo.mjs';
 
 /**
@@ -240,9 +242,163 @@ export class MockHostServer {
 
     // Pre-populate default bots
     this.agents = this._defaultAgents();
+    this._initPluginState();
+    this._pluginUi = createPluginUi({
+      desktopCapabilities: {
+        listPlugins: () => this.pluginMachines,
+        recentPluginEvents: () => [],
+        subscribePluginEvents: () => () => {},
+        sendPluginCommand: ({ machineId, pluginId, command, args }) =>
+          this._handleMockPluginCommand({ machineId, pluginId, command, args }),
+      },
+      authenticateDevice: req => this._authenticate(req),
+    });
 
     this.server = http.createServer((req, res) => this._handleRequest(req, res));
     this.server.on('upgrade', (req, socket, head) => this._handleUpgrade(req, socket, head));
+  }
+
+  _initPluginState() {
+    const now = Date.now();
+    this.pluginMachines = [
+      {
+        machineId: 'mac-studio-e2e',
+        hostname: 'Mac Studio',
+        platform: 'darwin',
+        connected: true,
+        plugins: [
+          {
+            id: 'coding-agents',
+            name: 'Coding Agents',
+            description: 'Local coding workbench (Antigravity / Claude Code / Codex)',
+            icon: 'terminal',
+            category: 'development',
+            version: '0.1.0',
+            experimental: true,
+            enabled: true,
+            running: true,
+            hasUi: true,
+            engines: {
+              antigravity: { available: true, version: '2.0' },
+              claude: { available: true, version: '1.0' },
+              codex: { available: true, version: '0.9' },
+            },
+          },
+          {
+            id: 'cua',
+            name: 'CUA GUI Driver',
+            description: 'Cross-platform desktop GUI automation driver',
+            icon: 'desktop',
+            category: 'automation',
+            version: '0.1.0',
+            experimental: true,
+            enabled: true,
+            running: true,
+          },
+        ],
+      },
+    ];
+    this.pluginRepos = [
+      { name: 'rokbot', path: '/Users/dev/rokbot', branch: 'feat/android-plugins' },
+    ];
+    this.pluginSessions = new Map([
+      [
+        'sess-e2e-1',
+        {
+          id: 'sess-e2e-1',
+          machineId: 'mac-studio-e2e',
+          engine: 'claude',
+          status: 'idle',
+          repoName: 'rokbot',
+          repoDir: '/Users/dev/rokbot',
+          branch: 'feat/android-plugins',
+          cwd: '/Users/dev/rokbot',
+          title: '安卓端插件 E2E 验证',
+          createdAt: now - 60000,
+          updatedAt: now,
+          events: [
+            { id: 'ev-1', type: 'user_message', text: '验证安卓端 Orca 编码工作台与 Tailcat 远程接入', createdAt: now - 30000 },
+            { id: 'ev-2', type: 'assistant_message', text: '已完成插件路由与回环代理校验，支持行级 Diff 审查与工作区切换。', createdAt: now - 10000 },
+          ],
+          timeline: [
+            { id: 'ev-1', type: 'user_message', text: '验证安卓端 Orca 编码工作台与 Tailcat 远程接入', createdAt: now - 30000 },
+            { id: 'ev-2', type: 'assistant_message', text: '已完成插件路由与回环代理校验，支持行级 Diff 审查与工作区切换。', createdAt: now - 10000 },
+          ],
+          pendingApprovals: [],
+          pendingQuestions: [],
+        },
+      ],
+    ]);
+    this.pluginCommands = [];
+  }
+
+  async _handleMockPluginCommand({ machineId, pluginId, command, args = {} }) {
+    this.pluginCommands.push({ machineId, pluginId, command, args });
+    if (command === 'engines') {
+      return {
+        engines: {
+          antigravity: { available: true, version: '2.0' },
+          claude: { available: true, version: '1.0' },
+          codex: { available: true, version: '0.9' },
+        },
+      };
+    }
+    if (command === 'repos.list') {
+      return { repos: this.pluginRepos };
+    }
+    if (command === 'sessions.list') {
+      return { sessions: [...this.pluginSessions.values()] };
+    }
+    if (command === 'sessions.get') {
+      const s = this.pluginSessions.get(args.sessionId) || [...this.pluginSessions.values()][0] || null;
+      return s ? { session: s, events: s.events, timeline: s.timeline } : { session: null, events: [] };
+    }
+    if (command === 'sessions.diff') {
+      const rawDiff = [
+        'diff --git a/PluginModel.java b/PluginModel.java',
+        '--- a/PluginModel.java',
+        '+++ b/PluginModel.java',
+        '@@ -1 +1,2 @@',
+        ' class PluginModel {}',
+        '+// verified on Android emulator',
+      ].join('\n');
+      return {
+        rawDiff,
+        patch: rawDiff,
+        isGitRepo: true,
+        files: [{ path: 'PluginModel.java', additions: 1, deletions: 0, status: 'M' }],
+      };
+    }
+    if (command === 'terminal.state') {
+      return {
+        running: false,
+        cwd: '/Users/dev/rokbot',
+        lines: ['dev@mac-studio:~/rokbot$ git status --short', 'On branch feat/android-plugins'],
+      };
+    }
+    if (command === 'files.list') {
+      return {
+        files: [{ path: 'PluginModel.java', name: 'PluginModel.java', type: 'file', size: 4096 }],
+      };
+    }
+    if (command === 'git.log') {
+      return { commits: [{ hash: 'e2e1234', message: 'feat(android): add plugin workbench', author: 'RokBot' }] };
+    }
+    if (command === 'external.list') {
+      return { sessions: [] };
+    }
+    if (command === 'sessions.send') {
+      const s = this.pluginSessions.get(args.sessionId) || [...this.pluginSessions.values()][0];
+      if (!s) return { ok: false };
+      const now = Date.now();
+      const userEv = { id: `ev-${crypto.randomUUID().slice(0, 8)}`, type: 'user_message', text: String(args.prompt || ''), createdAt: now };
+      const botEv = { id: `ev-${crypto.randomUUID().slice(0, 8)}`, type: 'assistant_message', text: 'Ack from MockHost Orca', createdAt: now + 50 };
+      s.events.push(userEv, botEv);
+      s.timeline.push(userEv, botEv);
+      s.updatedAt = now + 50;
+      return { session: s };
+    }
+    return { ok: true };
   }
 
   _defaultHostSettings() {
@@ -531,6 +687,8 @@ export class MockHostServer {
   }
 
   async stop() {
+    this._pluginUi?.close();
+
     // Terminate all SSE connections
     for (const client of this.eventsClients) {
       if (client.hb) clearInterval(client.hb);
@@ -597,6 +755,7 @@ export class MockHostServer {
     };
     this.androidUpdateManifest = this.options.androidUpdateManifest || null;
     this.androidUpdateArtifacts.clear();
+    this._initPluginState();
   }
 
   _defaultModelConfig() {
@@ -3029,6 +3188,21 @@ export class MockHostServer {
       const wf = this.workflows.find(w => w.id === body.workflowId);
       if (wf) wf.publishedByCurrentUser = pathname !== '/api/unpublishSkill';
       return this._json(res, 200, { ok: true });
+    }
+
+    // Plugins & Orca Workbench UI: /local/plugins*, /plugin-ui/*
+    if (
+      pathname === '/local/plugins' ||
+      pathname.startsWith('/local/plugins/') ||
+      pathname.startsWith('/plugin-ui/')
+    ) {
+      try {
+        const handled = await this._pluginUi.route(req, res, pathname, url, false);
+        if (handled) return;
+      } catch (err) {
+        const status = err instanceof HttpError ? err.status : 500;
+        return this._json(res, status, { error: err?.message || 'Plugin UI error' });
+      }
     }
 
     // Default 404

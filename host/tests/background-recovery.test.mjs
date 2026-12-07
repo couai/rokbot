@@ -137,7 +137,7 @@ function recovery(t, overrides = {}) {
         state.fail--;
         throw new Error('model unavailable');
       }
-      delivered.push({ agentId, prompt, source: info.source });
+      delivered.push({ agentId, prompt, source: info.source, ...(info.roomId ? { roomId: info.roomId } : {}) });
       return state.outcome;
     },
   });
@@ -669,4 +669,88 @@ test('a task resumed during its completion wake keeps its new marker', async (t)
   assert.ok(r.live.has(`${DREAM}\u0000subagent\u0000sand-subagent-e8b9cb3f`));
   const saved = parsePendingWakeFile(readFileSync(r.store.filePath, 'utf8'));
   assert.equal(saved[0].status, 'running', 'a restart would report it as interrupted, not replay the old result');
+});
+
+test('work a member started in a group room wakes it in that room, its 1:1 work in its 1:1 chat', async (t) => {
+  const { r, delivered } = recovery(t, {
+    buildCompletionPrompt: (completions) => completions.map((c) => `${c.title}: ${c.result}`).join('\n'),
+  });
+  const runner = r.attachRunner(fakeRunner(PARENT), PARENT);
+  // The runner takes a member turn in a room (local-harness-bridge sets rokbotGroupRoomId), then not.
+  let room = 'room-mc';
+  runner.rokbotGroupRoomId = () => room;
+  await runner.subagents.dispatchBackgroundSubagent({ subagentAgentId: 'sand-subagent-video', subagentType: 'executor', prompt: 'Render the 98s video' });
+  room = null;
+  await runner.subagents.dispatchBackgroundSubagent({ subagentAgentId: 'sand-subagent-mail', subagentType: 'executor', prompt: 'Check the inbox' });
+  assert.equal(r.store.list().find((entry) => entry.workId === 'sand-subagent-video').roomId, 'room-mc', 'kept with the record, so it survives a restart');
+
+  runner.finish('sand-subagent-video', 'completed', 'video.mp4 ready');
+  runner.finish('sand-subagent-mail', 'completed', 'no new mail');
+  await settle();
+  const inRoom = delivered.filter((wake) => wake.roomId === 'room-mc');
+  const inChat = delivered.filter((wake) => wake.roomId === undefined);
+  assert.equal(inRoom.length, 1);
+  assert.match(inRoom[0].prompt, /video\.mp4 ready/);
+  assert.doesNotMatch(inRoom[0].prompt, /no new mail/);
+  assert.equal(inChat.length, 1);
+  assert.match(inChat[0].prompt, /no new mail/);
+});
+
+test('a room member turn cut off by a restart is resumed in its room', async (t) => {
+  const filePath = tempFile(t);
+  const c = clock();
+  const first = recovery(t, { filePath, clock: c });
+  const runner = first.r.attachRunner(fakeRunner(PARENT), PARENT);
+  runner.rokbotGroupRoomId = () => 'room-mc';
+  first.r.start();
+  runner.block = new Promise(() => {});
+  void runner.run('[Group chat] @视频制作 make the video', { hidden: true });
+  first.r.beginShutdown('SIGTERM');
+  const second = recovery(t, { filePath, clock: c });
+  second.r.start();
+  await settle();
+  assert.equal(second.delivered.length, 1);
+  assert.equal(second.delivered[0].roomId, 'room-mc');
+  assert.match(second.delivered[0].prompt, /previous turn was cut off/);
+});
+
+test('getLiveWork, subscribe, and abortWorker expose real-time running work and abort cleanly', async (t) => {
+  const { r, c } = recovery(t, { config: { tickMs: 60_000 } });
+  const runner = r.attachRunner(fakeRunner(DREAM), DREAM);
+  const abortedSubagents = [];
+  const abortedShells = [];
+  runner.abortSubagent = (id) => { abortedSubagents.push(id); };
+  runner.abortBackgroundShell = (id) => { abortedShells.push(id); };
+  const changed = [];
+  const unsub = r.subscribe((agentId) => changed.push(agentId));
+  t.after(unsub);
+
+  r.start();
+  await settle();
+  await runner.subagents.dispatchBackgroundSubagent({ subagentAgentId: 'sub-live-1', subagentType: 'executor', prompt: 'Deploy site' });
+  runner.watchBackgroundShell('sh-live-1', { title: 'scp bundle.tar.gz sv:/tmp' });
+
+  const live = r.getLiveWork(DREAM);
+  assert.equal(live.length, 2);
+  assert.ok(live.some((w) => w.kind === 'subagent' && w.workId === 'sub-live-1'));
+  assert.ok(live.some((w) => w.kind === 'shell' && w.workId === 'sh-live-1'));
+  assert.ok(changed.includes(DREAM));
+
+  runner.progress('sub-live-1', '[running] Shell: docker compose up -d');
+  c.advance(60_000);
+  await c.runDue();
+  const updatedSub = r.getLiveWork(DREAM).find((w) => w.workId === 'sub-live-1');
+  assert.equal(updatedSub.lastActivity, '[running] Shell: docker compose up -d');
+
+  const resSub = r.abortWorker(DREAM, 'sub-live-1');
+  assert.equal(resSub.ok, true);
+  assert.equal(resSub.abortedLive, true);
+  assert.deepEqual(abortedSubagents, ['sub-live-1']);
+
+  const resShell = r.abortWorker(DREAM, 'sh-live-1');
+  assert.equal(resShell.ok, true);
+  assert.equal(resShell.abortedLive, true);
+  assert.deepEqual(abortedShells, ['sh-live-1']);
+  assert.equal(r.getLiveWork(DREAM).length, 0);
+  assert.equal(r.abortWorker(DREAM, 'missing').ok, false);
 });

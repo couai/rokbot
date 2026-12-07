@@ -2012,7 +2012,7 @@
     doc.addEventListener('wheel', onWheel, { passive: false });
 
     const observer = new MutationObserver(mutations => {
-      if (mutations.every(m => m.target instanceof Element && (m.target.closest('.rokbot-suggestions') || m.target.closest('.rokbot-ghost') || m.target.closest('[data-rokbot-suggestions-page]') || m.target.closest('[data-rokbot-suggestions-nav]') || m.target.closest('.rokbot-settings-nav-host') || m.target.closest('[data-rokbot-about-settings]') || m.target.closest('[data-rokbot-about-page]') || m.target.closest('[data-rokbot-about-nav]') || m.target.closest('[data-rokbot-proactive-page]') || m.target.closest('[data-rokbot-proactive-nav]') || m.target.closest('[data-rokbot-settings-pane]') || m.target.closest('.rokbot-task-capsule') || m.target.closest('.rokbot-task-popover') || m.target.closest('.rokbot-row-progress')))) return;
+      if (mutations.every(m => m.target instanceof Element && (m.target.closest('.rokbot-suggestions') || m.target.closest('.rokbot-ghost') || m.target.closest('[data-rokbot-suggestions-page]') || m.target.closest('[data-rokbot-suggestions-nav]') || m.target.closest('.rokbot-settings-nav-host') || m.target.closest('[data-rokbot-about-settings]') || m.target.closest('[data-rokbot-about-page]') || m.target.closest('[data-rokbot-about-nav]') || m.target.closest('[data-rokbot-plugins-page]') || m.target.closest('[data-rokbot-plugins-nav]') || m.target.closest('[data-rokbot-plugin-settings]') || m.target.closest('[data-rokbot-proactive-page]') || m.target.closest('[data-rokbot-proactive-nav]') || m.target.closest('[data-rokbot-settings-pane]') || m.target.closest('[data-rokbot-coding-entry]') || m.target.closest('[data-rokbot-coding-card]') || m.target.closest('.rokbot-task-capsule') || m.target.closest('.rokbot-task-popover') || m.target.closest('.rokbot-row-progress')))) return;
       // A page at the bottom keeps its last message in view while the input area changes height.
       // (The strip's own changes are handled in renderBar; this covers the transcript's re-pin.)
       claimTranscriptBottom(doc);
@@ -2456,6 +2456,7 @@
         && !el.classList?.contains('rokbot-sug-page')
         && !el.classList?.contains('rokbot-about-page')
         && !el.classList?.contains('rokbot-proactive-page')
+        && !el.classList?.contains('rokbot-plugins-page')
       );
       const officialHeader = officialChildren.find(el =>
         el.classList?.contains('sand-settings-pane-header')
@@ -2557,7 +2558,7 @@
     doc.addEventListener('click', onNavClick, true);
 
     const observer = new MutationObserver(mutations => {
-      if (mutations.every(m => m.target instanceof Element && (m.target.closest('[data-rokbot-suggestions-page]') || m.target.closest('[data-rokbot-suggestions-nav]') || m.target.closest('.rokbot-settings-nav-host') || m.target.closest('[data-rokbot-about-settings]') || m.target.closest('[data-rokbot-about-page]') || m.target.closest('[data-rokbot-about-nav]') || m.target.closest('[data-rokbot-proactive-page]') || m.target.closest('[data-rokbot-proactive-nav]') || m.target.closest('[data-rokbot-settings-pane]') || m.target.closest('.rokbot-task-capsule') || m.target.closest('.rokbot-task-popover') || m.target.closest('.rokbot-row-progress')))) return;
+      if (mutations.every(m => m.target instanceof Element && (m.target.closest('[data-rokbot-suggestions-page]') || m.target.closest('[data-rokbot-suggestions-nav]') || m.target.closest('.rokbot-settings-nav-host') || m.target.closest('[data-rokbot-about-settings]') || m.target.closest('[data-rokbot-about-page]') || m.target.closest('[data-rokbot-about-nav]') || m.target.closest('[data-rokbot-plugins-page]') || m.target.closest('[data-rokbot-plugins-nav]') || m.target.closest('[data-rokbot-plugin-settings]') || m.target.closest('[data-rokbot-proactive-page]') || m.target.closest('[data-rokbot-proactive-nav]') || m.target.closest('[data-rokbot-settings-pane]') || m.target.closest('[data-rokbot-coding-entry]') || m.target.closest('[data-rokbot-coding-card]') || m.target.closest('.rokbot-task-capsule') || m.target.closest('.rokbot-task-popover') || m.target.closest('.rokbot-row-progress')))) return;
       ensureMounted();
     });
     observer.observe(doc.documentElement, { childList: true, subtree: true });

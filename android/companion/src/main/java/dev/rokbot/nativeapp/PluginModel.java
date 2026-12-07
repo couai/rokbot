@@ -1,0 +1,252 @@
+package dev.rokbot.nativeapp;
+
+import java.io.UnsupportedEncodingException;
+import java.net.URI;
+import java.net.URLDecoder;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.Locale;
+import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/**
+ * Pure URL parsing, path allowlist validation, and localization helpers for RokBot desktop
+ * plugins and the in-app Orca coding workbench (`/plugin-ui/coding-agents/`).
+ *
+ * Kept free of Android framework dependencies so JVM unit tests exercise the exact runtime logic.
+ */
+final class PluginModel {
+    static final String CODING_AGENTS_ID = "coding-agents";
+    static final String CUA_ID = "cua";
+
+    private static final Pattern PLUGIN_ID_RE = Pattern.compile("^[a-z0-9][a-z0-9_-]{0,63}$");
+    private static final Pattern MACHINE_ID_RE = Pattern.compile("^[^\\s/\\\\]{1,160}$");
+    private static final Pattern SESSION_ID_RE = Pattern.compile("^[A-Za-z0-9._:-]{1,160}$");
+    private static final Pattern PLUGIN_UI_PATH_RE = Pattern.compile(
+            "^/plugin-ui/([a-z0-9][a-z0-9_-]{0,63})(?:/(.*))?$",
+            Pattern.CASE_INSENSITIVE
+    );
+    private static final Pattern PLUGIN_COMMAND_PATH_RE = Pattern.compile(
+            "^/local/plugins/([^/]+)/([^/]+)/command$"
+    );
+    private static final Set<String> ALLOWED_CODING_AGENTS_FILES = new HashSet<>(Arrays.asList(
+            "",
+            "index.html",
+            "app.css",
+            "app.js",
+            "diff.js",
+            "terminal.js",
+            "tokens.css"
+    ));
+
+    static final class PluginLink {
+        final String pluginId;
+        final String sessionId;
+        final String machineId;
+
+        PluginLink(String pluginId, String sessionId, String machineId) {
+            this.pluginId = pluginId;
+            this.sessionId = sessionId;
+            this.machineId = machineId;
+        }
+    }
+
+    private PluginModel() {}
+
+    static boolean isValidPluginId(String id) {
+        return id != null && PLUGIN_ID_RE.matcher(id).matches();
+    }
+
+    static boolean isValidMachineId(String id) {
+        return id != null && MACHINE_ID_RE.matcher(id).matches();
+    }
+
+    static boolean isValidSessionId(String id) {
+        return id != null && SESSION_ID_RE.matcher(id).matches();
+    }
+
+    static String normalizePluginId(String raw) {
+        if (raw == null) return "";
+        String lower = raw.trim().toLowerCase(Locale.ROOT);
+        return isValidPluginId(lower) ? lower : "";
+    }
+
+    static String sanitizeMachineId(String raw) {
+        if (raw == null) return "";
+        String trimmed = raw.trim();
+        return isValidMachineId(trimmed) ? trimmed : "";
+    }
+
+    static String sanitizeSessionId(String raw) {
+        if (raw == null) return "";
+        String trimmed = raw.trim();
+        return isValidSessionId(trimmed) ? trimmed : "";
+    }
+
+    /** Parses a chat/external `/plugin-ui/<pluginId>/...` or `rokbot-local://plugin-ui/...` link. */
+    static PluginLink parseUiLink(String rawUrl) {
+        if (rawUrl == null || rawUrl.length() > 2048) return null;
+        String trimmed = rawUrl.trim();
+        if (trimmed.isEmpty()) return null;
+        URI uri;
+        try {
+            uri = URI.create(trimmed);
+        } catch (Exception e) {
+            return null;
+        }
+        String scheme = uri.getScheme();
+        if (scheme == null) return null;
+        String lowScheme = scheme.toLowerCase(Locale.US);
+        String pluginId = null;
+
+        if ("rokbot-local".equals(lowScheme) || "grokbot-local".equals(lowScheme)) {
+            String host = uri.getHost() == null ? "" : uri.getHost().toLowerCase(Locale.US);
+            if (!"plugin-ui".equals(host)) return null;
+            String rawPath = uri.getRawPath() == null ? "" : uri.getRawPath();
+            String clean = rawPath.startsWith("/") ? rawPath.substring(1) : rawPath;
+            int slash = clean.indexOf('/');
+            if (slash >= 0) clean = clean.substring(0, slash);
+            pluginId = normalizePluginId(clean);
+            if (pluginId.isEmpty()) return null;
+        } else {
+            if (!"http".equals(lowScheme) && !"https".equals(lowScheme)) {
+                return null;
+            }
+            if (uri.getRawUserInfo() != null || uri.getHost() == null || uri.getHost().isEmpty()) {
+                return null;
+            }
+            String path = uri.getRawPath();
+            if (path == null) return null;
+            Matcher pathMatch = PLUGIN_UI_PATH_RE.matcher(path);
+            if (!pathMatch.matches()) return null;
+            pluginId = pathMatch.group(1).toLowerCase(Locale.ROOT);
+        }
+
+        String rawQuery = uri.getRawQuery();
+        String sessionId = "";
+        String machineId = "";
+        if (rawQuery != null && !rawQuery.isEmpty()) {
+            for (String pair : rawQuery.split("&")) {
+                int eq = pair.indexOf('=');
+                String k = eq >= 0 ? pair.substring(0, eq) : pair;
+                String v = eq >= 0 ? pair.substring(eq + 1) : "";
+                String decoded = urlDecode(v);
+                if (("session".equals(k) || "sessionId".equals(k)) && sessionId.isEmpty()) {
+                    sessionId = sanitizeSessionId(decoded);
+                } else if (("machine".equals(k) || "machineId".equals(k)) && machineId.isEmpty()) {
+                    machineId = sanitizeMachineId(decoded);
+                }
+            }
+        }
+        return new PluginLink(pluginId, sessionId, machineId);
+    }
+
+    /** Returns true when a clickable RN chat link preview card represents a RokBot coding workbench link. */
+    static boolean isCodingLinkCardCandidate(String title, String subtitle) {
+        String t = title == null ? "" : title.trim();
+        String s = subtitle == null ? "" : subtitle.trim();
+        if (t.isEmpty() && s.isEmpty()) return false;
+        String combined = (t + "\n" + s).toLowerCase(Locale.US);
+        if (combined.contains("/plugin-ui/coding-agents") || combined.contains("coding-workbench")) {
+            return true;
+        }
+        boolean codingTitle = combined.contains("编码工作台")
+                || combined.contains("coding workbench")
+                || combined.contains("本地编码")
+                || combined.contains("coding agent")
+                || combined.contains("orca workbench");
+        if (codingTitle) return true;
+        if (combined.contains("rokbot.local") && (combined.contains("编码") || combined.contains("工作台") || combined.contains("coding") || combined.contains("worktree"))) {
+            return true;
+        }
+        return false;
+    }
+
+    /** Strict allowlist for PluginWorkbenchActivity's embedded loopback proxy. */
+    static boolean isAllowedProxyPath(String rawPath, String method) {
+        if (rawPath == null || rawPath.isEmpty() || !rawPath.startsWith("/") || rawPath.startsWith("//")) {
+            return false;
+        }
+        if (rawPath.indexOf('\\') >= 0 || rawPath.indexOf('\r') >= 0 || rawPath.indexOf('\n') >= 0) {
+            return false;
+        }
+        for (String seg : rawPath.split("/", -1)) {
+            if (".".equals(seg) || "..".equals(seg)) return false;
+        }
+        String m = method == null ? "" : method.toUpperCase(Locale.US);
+        if ("GET".equals(m) || "HEAD".equals(m)) {
+            if ("/local/plugins".equals(rawPath) || "/local/plugins/events".equals(rawPath)) {
+                return true;
+            }
+            if ("/plugin-ui/coding-agents".equals(rawPath) || "/plugin-ui/coding-agents/".equals(rawPath)) {
+                return true;
+            }
+            if (rawPath.startsWith("/plugin-ui/coding-agents/")) {
+                String rest = rawPath.substring("/plugin-ui/coding-agents/".length());
+                return ALLOWED_CODING_AGENTS_FILES.contains(rest);
+            }
+            return false;
+        }
+        if ("POST".equals(m)) {
+            Matcher cmd = PLUGIN_COMMAND_PATH_RE.matcher(rawPath);
+            if (!cmd.matches()) return false;
+            String machineId = urlDecode(cmd.group(1));
+            String pluginId = urlDecode(cmd.group(2));
+            return isValidMachineId(machineId) && isValidPluginId(pluginId);
+        }
+        return false;
+    }
+
+    /** Builds the relative URL passed to the loopback auth gate when opening the workbench. */
+    static String buildWorkbenchPath(String pluginId, String sessionId, String machineId,
+                                     boolean dark, boolean chinese) {
+        String id = normalizePluginId(pluginId);
+        if (id.isEmpty()) id = CODING_AGENTS_ID;
+        StringBuilder sb = new StringBuilder();
+        sb.append("/plugin-ui/").append(id).append("/?theme=").append(dark ? "dark" : "light")
+                .append("&lang=").append(chinese ? "zh" : "en");
+        String cleanSession = sanitizeSessionId(sessionId);
+        if (!cleanSession.isEmpty()) {
+            sb.append("&session=").append(urlEncode(cleanSession));
+        }
+        String cleanMachine = sanitizeMachineId(machineId);
+        if (!cleanMachine.isEmpty()) {
+            sb.append("&machine=").append(urlEncode(cleanMachine));
+        }
+        return sb.toString();
+    }
+
+    static String displayName(String pluginId, String rawName, boolean chinese) {
+        String cleanId = pluginId == null ? "" : pluginId.trim().toLowerCase(Locale.ROOT);
+        if (CODING_AGENTS_ID.equals(cleanId)) {
+            return chinese ? "本地编码代理" : "Coding Agents";
+        }
+        if (CUA_ID.equals(cleanId)) {
+            return chinese ? "CUA 图形驱动" : "CUA GUI Driver";
+        }
+        if (rawName != null && !rawName.trim().isEmpty()) {
+            return rawName.trim();
+        }
+        return pluginId != null ? pluginId : "";
+    }
+
+    static String urlEncode(String value) {
+        try {
+            return URLEncoder.encode(value == null ? "" : value, StandardCharsets.UTF_8.name());
+        } catch (UnsupportedEncodingException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    static String urlDecode(String value) {
+        if (value == null) return "";
+        try {
+            return URLDecoder.decode(value, StandardCharsets.UTF_8.name());
+        } catch (IllegalArgumentException | UnsupportedEncodingException e) {
+            return "";
+        }
+    }
+}

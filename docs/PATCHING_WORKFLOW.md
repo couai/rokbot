@@ -57,13 +57,13 @@
 
 ---
 
-## 四、macOS / Windows / Linux 桌面端改造流程（`mac/`、`windows/`、`linux/`，基线 `1.3.0`，保留 `1.2.3` / `0.71.2` 回退）
+## 四、macOS / Windows / Linux 桌面端改造流程（`mac/`、`windows/`、`linux/`）
 
 核心目录：`mac/patchers/desktop/`、`mac/clients/desktop/`、`windows/patchers/desktop/`、`linux/patchers/desktop/`、`windows/tools/desktop-recipes/`、`windows/installer/`。
 
-1. **官方包下载与校验**：按 `supported.json` 固定版本与 SHA-256 拉取官方 `1.3.0` `.dmg`（macOS Apple Silicon）、`Setup.exe`（Windows x64）或 Linux x64/arm64 `.deb`。
+1. **官方包下载与校验**：按各平台的 `supported.json` 固定版本与 SHA-256 下载官方安装包：[macOS Apple Silicon `.dmg`](../mac/patchers/desktop/supported.json)、[Windows x64 `Setup.exe`](../windows/patchers/desktop/supported.json)、[Linux x64 `.deb`](../linux/patchers/desktop/x64/supported.json) 或 [Linux arm64 `.deb`](../linux/patchers/desktop/arm64/supported.json)。
 2. **解包与 ASAR 配方补丁**：
-   - 解包 Electron 的 `app.asar`，运行 `1.3.0` 桌面补丁配方（四端各 19 项核心配方）；
+   - 解包 Electron 的 `app.asar`，应用该平台和版本对应的桌面补丁配方；
    - 重定向远端 API 与更新地址至自托管 Host，禁用遥测，注册 `rokbot-local://` 自定义 URL Scheme；
    - 注入 `preload` 桥接对象 `window.localBot`、应用内模型配置面板、`needsModel` 顶部引导横幅、多选批量下载图片（`batch-image-download.js`）以及 `clientDeviceId` 去重。
 3. **内置网络代理与签名增量更新**：
@@ -73,14 +73,14 @@
 
 ---
 
-## 五、Web 网页版改造流程（`web/`，基线 `1.3.0`，保留 `1.2.3` / `0.71.2` 回退）
+## 五、Web 网页版改造流程（`web/`）
 
 核心目录：`web/patchers/patch.mjs`、`web/client/`。
 
-1. **渲染层提取**：从校验通过的 Windows `1.3.0` 安装包提取 Electron 前端渲染资源，剥离桌面原生 IPC 依赖。
+1. **渲染层提取**：从校验通过的 Windows x64 安装包提取 Electron 前端渲染资源，剥离桌面原生 IPC 依赖。推荐版本与回退版本见 [Web `supported.json`](../web/patchers/supported.json)。
 2. **浏览器兼容桥接**：注入 `web/client/` 下的 `gateway.js`、`bridge.js`、`compat.js`、`native.js` 与 `zip-store.mjs`，用浏览器 `fetch` / `EventSource` / `WebSocket` 承接原桌面端能力与批量 ZIP 下载，接入 `rokbot_web` HttpOnly Cookie 会话认证与 `x-rokbot-web: 1` 头校验。
 3. **品牌与模型 UI 集成**：写入 RokBot PWA 清单（`/web/manifest.webmanifest`）、`/rokbot-icon.png` 图标、多选批量下载图片以及应用内模型配置界面。
-4. **托管发布**：打包为 `web/output/RokBotLocal-web-1.3.0.zip`，通过 Host 管理后台或 `PUT /admin/api/web-client` 上传托管。
+4. **托管发布**：默认输出 `web/output/RokBotLocal-web-<版本>.zip`，通过 Host 管理后台或 `PUT /admin/api/web-client` 上传托管。文件名默认使用上游版本，也可通过 `--app-version` 指定版本。
 
 ---
 

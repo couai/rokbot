@@ -70,6 +70,11 @@ public class ComputersActivity extends Activity {
                 JSONObject res = HostApiClient.getComputers(this);
                 boolean available = res.optBoolean("available", false);
                 JSONArray arr = res.optJSONArray("computers");
+                JSONArray pluginMachines = null;
+                try {
+                    JSONObject pluginsRes = HostApiClient.getPlugins(this);
+                    pluginMachines = pluginsRes.optJSONArray("machines");
+                } catch (Throwable ignored) {}
                 try {
                     JSONArray agents = HostApiClient.listAgents(this);
                     RokBotAvatars.remember(this, agents);
@@ -98,6 +103,7 @@ public class ComputersActivity extends Activity {
                     }
                 } catch (Throwable ignored) {}
 
+                final JSONArray finalPluginMachines = pluginMachines;
                 mMain.post(() -> {
                     if (isDestroyed()) return;
                     mLoading = false;
@@ -112,6 +118,7 @@ public class ComputersActivity extends Activity {
                             Localize.t(this, "由自建 Host 托管的隔离桌面 (noVNC)", "Managed by Host (Docker Box)"),
                             !mDefaultAgentId.isEmpty()
                     );
+                    addPluginsCard(finalPluginMachines);
                     if (arr != null && arr.length() > 0) {
                         for (int i = 0; i < arr.length(); i++) {
                             JSONObject c = arr.optJSONObject(i);
@@ -183,6 +190,79 @@ public class ComputersActivity extends Activity {
             openBtn.setLayoutParams(blp);
             card.addView(openBtn);
         }
+
+        mContainer.addView(card);
+    }
+
+    private void addPluginsCard(JSONArray pluginMachines) {
+        UiChrome.Palette p = UiChrome.palette(this);
+        LinearLayout card = UiChrome.makeCard(this, p);
+        card.setContentDescription("desktop_plugins_card");
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.bottomMargin = UiChrome.dp(this, 10);
+        card.setLayoutParams(lp);
+
+        TextView t = new TextView(this);
+        t.setText(Localize.t(this, "桌面插件（实验性质）", "Desktop Plugins (Experimental)"));
+        t.setTextColor(p.textPrimary);
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        t.setTypeface(Typeface.DEFAULT_BOLD);
+        card.addView(t);
+
+        int machineCount = pluginMachines != null ? pluginMachines.length() : 0;
+        int pluginCount = 0;
+        String firstMachineId = "";
+        if (pluginMachines != null) {
+            for (int i = 0; i < pluginMachines.length(); i++) {
+                JSONObject m = pluginMachines.optJSONObject(i);
+                if (m == null) continue;
+                if (firstMachineId.isEmpty()) firstMachineId = m.optString("machineId", "");
+                JSONArray plugs = m.optJSONArray("plugins");
+                if (plugs != null) pluginCount += plugs.length();
+            }
+        }
+
+        String summary = machineCount > 0 && pluginCount > 0
+                ? Localize.t(this,
+                        "已连接 " + machineCount + " 台桌面设备 · " + pluginCount + " 个可用插件（CUA / 编码工作台）",
+                        machineCount + " desktop host(s) · " + pluginCount + " plugin(s) (CUA / Workbench)")
+                : Localize.t(this,
+                        "查看桌面端 CUA 图形驱动与本地编码代理状态，或在手机端直接打开编码工作台",
+                        "Inspect desktop CUA driver & coding agent status, or open Coding Workbench");
+
+        TextView s = new TextView(this);
+        s.setText(summary);
+        s.setTextColor(p.textSecondary);
+        s.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        s.setPadding(0, UiChrome.dp(this, 4), 0, 0);
+        card.addView(s);
+
+        TextView viewBtn = UiChrome.makePillButton(this,
+                Localize.t(this, "查看插件", "View Plugins"), true, p, v -> {
+                    startActivity(new Intent(this, PluginsActivity.class));
+                });
+        viewBtn.setContentDescription("open_plugins_button");
+        LinearLayout.LayoutParams vlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        vlp.topMargin = UiChrome.dp(this, 12);
+        card.addView(viewBtn, vlp);
+
+        final String targetMachineId = firstMachineId;
+        TextView wbBtn = UiChrome.makePillButton(this,
+                Localize.t(this, "打开编码工作台", "Open Coding Workbench"), false, p, v -> {
+                    Intent i = new Intent(this, PluginWorkbenchActivity.class);
+                    i.putExtra(PluginWorkbenchActivity.EXTRA_PLUGIN_ID, PluginModel.CODING_AGENTS_ID);
+                    if (!targetMachineId.isEmpty()) {
+                        i.putExtra(PluginWorkbenchActivity.EXTRA_MACHINE_ID, targetMachineId);
+                    }
+                    startActivity(i);
+                });
+        wbBtn.setContentDescription("open_coding_workbench_from_computers_button");
+        LinearLayout.LayoutParams wlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        wlp.topMargin = UiChrome.dp(this, 8);
+        card.addView(wbBtn, wlp);
 
         mContainer.addView(card);
     }

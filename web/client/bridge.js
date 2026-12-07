@@ -15,6 +15,7 @@ import { installWebviewFrames } from './webview.js';
 import { installLayoutFixes, computerStageOpen, phoneBack, showConversation } from './layout.js';
 import './desktop/composer-assist.js';
 import './desktop/group-create.js';
+import './desktop/coding-workbench-entry.js';
 import './desktop/settings-nav.js';
 import './desktop/about-settings.js';
 import './desktop/bot-profile.js';
@@ -404,6 +405,14 @@ window.localBot = Object.freeze({
   canvasRegenerateLink: ({ id } = {}) => gateway.request(`/local/canvases/${canvasId(id)}/link`, {}, timeout(15000), 'POST'),
   canvasDelete: ({ id } = {}) => gateway.request(`/local/canvases/${canvasId(id)}`, null, timeout(15000), 'DELETE'),
   canvasOpenExternal: url => native('open-external', { url }),
+  openPluginUi: (pluginId = 'coding-agents', { sessionId, machineId } = {}) => {
+    const id = String(pluginId ?? '').trim().toLowerCase();
+    if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(id)) throw new Error('Invalid plugin ID');
+    const url = new URL(`/plugin-ui/${id}/`, location.origin);
+    if (typeof sessionId === 'string' && sessionId) url.searchParams.set('session', sessionId);
+    if (typeof machineId === 'string' && machineId) url.searchParams.set('machine', machineId);
+    return native('open-external', { url: url.href });
+  },
   canvasFrameUrl: ({ id, theme } = {}) => `/canvas/app/${canvasId(id)}/frame?theme=${theme === 'dark' ? 'dark' : 'light'}`,
   tasksOverview: () => gateway.request('/local/tasks/overview', null, timeout(15000), 'GET'),
   tasksGet: agentId => gateway.request(`/local/tasks/${encodeURIComponent(String(agentId ?? ''))}`, null, timeout(15000), 'GET'),
@@ -449,7 +458,7 @@ if (settingsNavUi && typeof MutationObserver === 'function') {
     const target = m.target;
     if (!target) return false;
     if (target === document.documentElement && m.type === 'attributes' && m.attributeName === 'class') return true;
-    return typeof target.closest === 'function' && Boolean(target.closest('.rokbot-settings-nav-host, [data-rokbot-settings-pane], [data-rokbot-proactive-page], [data-rokbot-proactive-nav], [data-rokbot-about-settings], [data-rokbot-about-page], [data-rokbot-about-nav], [data-rokbot-suggestions-page], [data-rokbot-suggestions-nav]'));
+    return typeof target.closest === 'function' && Boolean(target.closest('.rokbot-settings-nav-host, [data-rokbot-settings-pane], [data-rokbot-proactive-page], [data-rokbot-proactive-nav], [data-rokbot-about-settings], [data-rokbot-about-page], [data-rokbot-about-nav], [data-rokbot-plugins-page], [data-rokbot-plugins-nav], [data-rokbot-plugin-settings], [data-rokbot-suggestions-page], [data-rokbot-suggestions-nav], [data-rokbot-coding-entry], [data-rokbot-coding-card]'));
   };
   let navObserver = null;
   const runNavSync = () => {
@@ -530,6 +539,48 @@ const tasksProactiveController = globalThis.RokBotTasksProactive?.installTasksPr
   onTaskProgress: cb => window.localBot.onTaskProgress(cb),
 });
 globalThis.__rokbotTasksProactiveController = tasksProactiveController;
+// Sidebar Coding Workbench shortcut & chat task cards + in-page drawer (mac/clients/desktop/coding-workbench-entry.cjs).
+async function resolveCodingMachineId(machineId) {
+  if (machineId) return machineId;
+  const pluginsRes = await gateway.request('/local/plugins', null, timeout(10000), 'GET').catch(() => null);
+  const machines = Array.isArray(pluginsRes?.machines) ? pluginsRes.machines : [];
+  return machines.find(m => Array.isArray(m.plugins) && m.plugins.some(p => p.id === 'coding-agents'))?.machineId || '';
+}
+globalThis.RokBotCodingEntry?.installCodingWorkbenchEntry?.({
+  document,
+  window,
+  locale,
+  openWorkbench: opts => {
+    const url = new URL('/plugin-ui/coding-agents/', location.origin);
+    if (opts?.sessionId) url.searchParams.set('session', opts.sessionId);
+    if (opts?.machineId) url.searchParams.set('machine', opts.machineId);
+    const opened = window.open(url.href, '_blank', 'noopener,noreferrer');
+    if (!opened) window.location.assign(url.href);
+  },
+  getPlugins: () => gateway.request('/local/plugins', null, timeout(10000), 'GET'),
+  getSession: async ({ machineId, sessionId }) => {
+    const targetMachine = await resolveCodingMachineId(machineId);
+    if (!targetMachine || !sessionId) return null;
+    const res = await gateway.request(
+      `/local/plugins/${encodeURIComponent(targetMachine)}/coding-agents/command`,
+      { command: 'sessions.get', args: { sessionId } },
+      timeout(10000),
+      'POST',
+    );
+    return res?.data ?? res?.result ?? res;
+  },
+  sendCommand: async ({ machineId, command, args }) => {
+    const targetMachine = await resolveCodingMachineId(machineId);
+    if (!targetMachine) throw new Error('Target machine not connected');
+    const res = await gateway.request(
+      `/local/plugins/${encodeURIComponent(targetMachine)}/coding-agents/command`,
+      { command, args: args && typeof args === 'object' ? args : {} },
+      timeout(25000),
+      'POST',
+    );
+    return res?.data ?? res?.result ?? res;
+  },
+});
 // Data for the desktop Bot details page (mac/clients/desktop/bot-profile.cjs).
 globalThis.RokBotBotProfile?.installBotProfile?.({
   document,

@@ -4,6 +4,7 @@
 
 - Website (Simplified Chinese / Bilingual): https://rokbot.cosfoc.com/
 - Website (English): https://rokbot.cosfoc.com/en/
+- Changelog (ZH / EN): https://rokbot.cosfoc.com/changelog/ · https://rokbot.cosfoc.com/en/changelog/
 - Complete AI Technical Reference: https://rokbot.cosfoc.com/llms-full.txt
 - Source Repository: https://github.com/hongfaqiu/rokbot
 - CLI Package (npm): https://www.npmjs.com/package/rokbot
@@ -31,7 +32,8 @@
 - [AI Agent Deployment Manual (ZH)](https://github.com/hongfaqiu/rokbot/blob/main/docs/AGENT_DEPLOY.md): Step-by-step runbook designed for coding assistants deploying and operating RokBot.
 - [AI Agent Deployment Manual (EN)](https://github.com/hongfaqiu/rokbot/blob/main/docs/AGENT_DEPLOY.en.md): English coding-assistant deployment runbook.
 - [Migrate from Grok Bot](https://github.com/hongfaqiu/rokbot/blob/main/docs/migrate-from-grokbot.md): Idempotent migration with dry-run preview for Bots, memories, skills, routines, and chats.
-- [Latest Release Notes (2026-12-05)](https://github.com/hongfaqiu/rokbot/blob/main/docs/releases/2026-12-05.md): Desktop & Web 1.7.1 (1.7.0 renderer baseline), streaming sentence-chunked voice calls with barge-in, ASR tag cleanup & click-to-replay, Muse-style task progress capsule & persona-adaptive proactive check-ins, per-user permissions & model policies, Web multi-account & mobile parity, and Android 1.27.0-rokbot.8.
+- [Latest Release Notes (2026-12-07)](https://github.com/hongfaqiu/rokbot/blob/main/docs/releases/2026-12-07.md): Desktop & Web 1.7.5, Android 1.27.0-rokbot.12; experimental plugin host, CUA GUI Driver, and Local Coding Agents (Codex / Claude Code / Antigravity, Worktree isolation, Orca workbench & in-chat floating drawer); live task sync & humanized shell activity; group continuation & direct Box secret sync; current-turn image guardrail (2048px / 3.5MB) and transcript anti-blink fixes.
+- [Release Notes (2026-12-05)](https://github.com/hongfaqiu/rokbot/blob/main/docs/releases/2026-12-05.md): Desktop & Web 1.7.1, streaming sentence-chunked voice calls, Muse-style task progress capsule & proactive check-ins, per-user policies, Web multi-account & Android 1.27.0-rokbot.8.
 
 ## Compliance & Security
 

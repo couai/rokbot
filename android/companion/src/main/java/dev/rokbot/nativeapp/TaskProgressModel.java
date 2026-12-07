@@ -6,6 +6,8 @@ import org.json.JSONObject;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Pure-Java data model, JSON parsers, and bilingual formatters for Bot Task Progress
@@ -510,21 +512,86 @@ public final class TaskProgressModel {
         return zh ? "保持静默" : "Stayed Silent";
     }
 
-    public static List<TaskItem> filterCurrentTasks(List<TaskItem> tasks, boolean isRunning, boolean hasRunningWorker, long nowMs) {
-        List<TaskItem> current = new ArrayList<>();
-        if (tasks == null) return current;
-        boolean activeRun = isRunning || hasRunningWorker;
-        for (TaskItem t : tasks) {
-            if (t == null) continue;
-            if ("done".equals(t.status) || "canceled".equals(t.status)) continue;
-            if (t.updatedAtMs > 0 && nowMs > 0) {
-                long age = nowMs - t.updatedAtMs;
-                if (age > STALE_OPEN_MS) continue;
-                if ("in_progress".equals(t.status) && !activeRun && age > STALE_IN_PROGRESS_MS) continue;
-            }
-            current.add(t);
+    private static final Pattern PREFIX_TAG_RE = Pattern.compile("^\\[(?:running|done|error|pending)\\]\\s*", Pattern.CASE_INSENSITIVE);
+    private static final Pattern TOOL_PREFIX_RE = Pattern.compile("^执行工具[:：]\\s*", Pattern.CASE_INSENSITIVE);
+    private static final Pattern BARE_SHELL_RE = Pattern.compile("^(?:shell|bash|run_?shell|exec|terminal)$", Pattern.CASE_INSENSITIVE);
+    private static final Pattern SHELL_WITH_ARG_RE = Pattern.compile("^(?:shell|bash|Background\\s+command)\\s*[:：]\\s*(.+)$", Pattern.CASE_INSENSITIVE);
+    private static final Pattern PAREN_SHELL_RE = Pattern.compile("\\s*\\((?:shell|bash|执行工具[:：]\\s*shell|正在执行终端命令)\\)\\s*$", Pattern.CASE_INSENSITIVE);
+
+    public static String workerKindLabel(String kind, boolean zh) {
+        if ("shell".equals(kind)) return zh ? "后台命令" : "Command";
+        if ("subagent".equals(kind)) return zh ? "后台子任务" : "Subagent";
+        if (kind == null || kind.trim().isEmpty()) return zh ? "后台任务" : "Worker";
+        return kind.trim();
+    }
+
+    public static String humanizeProgressText(String raw, boolean zh) {
+        if (raw == null) return "";
+        String original = raw.trim();
+        if (original.isEmpty()) return "";
+        String withoutParenShell = PAREN_SHELL_RE.matcher(original).replaceAll("").trim();
+        String cleaned = PREFIX_TAG_RE.matcher(withoutParenShell).replaceFirst("").trim();
+        cleaned = TOOL_PREFIX_RE.matcher(cleaned).replaceFirst("").trim();
+        if (cleaned.isEmpty()) return "";
+        if (BARE_SHELL_RE.matcher(cleaned).matches()) {
+            return zh ? "正在执行终端命令" : "Running command";
         }
-        Collections.sort(current, (a, b) -> Long.compare(b.updatedAtMs, a.updatedAtMs));
+        if ("thinking".equalsIgnoreCase(cleaned)) {
+            return zh ? "正在分析与思考" : "Thinking";
+        }
+        Matcher m = SHELL_WITH_ARG_RE.matcher(cleaned);
+        if (m.matches()) {
+            String cmd = m.group(1) != null ? m.group(1).trim() : "";
+            if (cmd.isEmpty()) return zh ? "正在执行终端命令" : "Running command";
+            return (zh ? "执行命令: " : "Command: ") + cmd;
+        }
+        if (cleaned.toLowerCase(java.util.Locale.US).startsWith("background command")) {
+            return zh ? "正在执行后台命令" : "Running command";
+        }
+        return withoutParenShell;
+    }
+
+    private static int taskStatusRank(String status) {
+        if ("in_progress".equals(status) || "for_review".equals(status)) return 0;
+        return 1;
+    }
+
+    private static final class IndexedTask {
+        final TaskItem task;
+        final int idx;
+        final int rank;
+
+        IndexedTask(TaskItem task, int idx) {
+            this.task = task;
+            this.idx = idx;
+            this.rank = taskStatusRank(task.status);
+        }
+    }
+
+    public static List<TaskItem> filterCurrentTasks(List<TaskItem> tasks, boolean isRunning, boolean hasRunningWorker, long nowMs) {
+        List<IndexedTask> indexed = new ArrayList<>();
+        if (tasks != null) {
+            boolean activeRun = isRunning || hasRunningWorker;
+            for (int i = 0; i < tasks.size(); i++) {
+                TaskItem t = tasks.get(i);
+                if (t == null) continue;
+                if ("done".equals(t.status) || "canceled".equals(t.status)) continue;
+                if (t.updatedAtMs > 0 && nowMs > 0) {
+                    long age = nowMs - t.updatedAtMs;
+                    if (age > STALE_OPEN_MS) continue;
+                    if ("in_progress".equals(t.status) && !activeRun && age > STALE_IN_PROGRESS_MS) continue;
+                }
+                indexed.add(new IndexedTask(t, i));
+            }
+        }
+        Collections.sort(indexed, (a, b) -> {
+            if (a.rank != b.rank) return Integer.compare(a.rank, b.rank);
+            int cmpTime = Long.compare(b.task.updatedAtMs, a.task.updatedAtMs);
+            if (cmpTime != 0) return cmpTime;
+            return Integer.compare(a.idx, b.idx);
+        });
+        List<TaskItem> current = new ArrayList<>(indexed.size());
+        for (IndexedTask entry : indexed) current.add(entry.task);
         return current;
     }
 

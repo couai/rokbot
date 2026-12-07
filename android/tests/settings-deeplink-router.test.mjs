@@ -50,7 +50,7 @@ test('SettingsDeepLinkRouter (JVM): parses URLs and resolves RokBot native activ
     for (const act of [
       'UsageActivity', 'ModelsActivity', 'SuggestionsSettingsActivity', 'ProactiveSettingsActivity',
       'MigrateActivity', 'UpdateActivity', 'AboutActivity', 'AvatarStyleActivity',
-      'ComputersActivity', 'PushSettingsActivity', 'ProfileActivity',
+      'ComputersActivity', 'PluginsActivity', 'PluginWorkbenchActivity', 'PushSettingsActivity', 'ProfileActivity',
     ]) {
       fs.writeFileSync(path.join(pkg, `${act}.java`), `package dev.rokbot.nativeapp; public class ${act} {}`);
     }
@@ -76,6 +76,10 @@ public class SettingsDeepLinkHarness {
       clsName(SettingsDeepLinkRouter.resolveTargetActivity("about")),
       clsName(SettingsDeepLinkRouter.resolveTargetActivity("avatar-style")),
       clsName(SettingsDeepLinkRouter.resolveTargetActivity("remote-desktop")),
+      clsName(SettingsDeepLinkRouter.resolveTargetActivity("plugins")),
+      clsName(SettingsDeepLinkRouter.resolveTargetActivity("cua-driver")),
+      clsName(SettingsDeepLinkRouter.resolveTargetActivity("coding-agents")),
+      clsName(SettingsDeepLinkRouter.resolveTargetActivity("coding-workbench")),
       clsName(SettingsDeepLinkRouter.resolveTargetActivity("notifications")),
       clsName(SettingsDeepLinkRouter.resolveTargetActivity("connection")),
       clsName(SettingsDeepLinkRouter.resolveTargetActivity("account")),
@@ -115,6 +119,10 @@ public class SettingsDeepLinkHarness {
       'AboutActivity',
       'AvatarStyleActivity',
       'ComputersActivity',
+      'PluginsActivity',
+      'PluginsActivity',
+      'PluginsActivity',
+      'PluginWorkbenchActivity',
       'PushSettingsActivity',
       'PairingActivity',
       'ProfileActivity',

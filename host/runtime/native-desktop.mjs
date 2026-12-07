@@ -23,24 +23,28 @@ export async function createNativeDesktop({ permission, enabled = () => true, re
     async call({ scope, machineId, toolId, arguments: args = {}, signal }) {
       if (!enabled()) throw new Error('Computer control is disabled');
       const grants = typeof permission === 'function' ? permission() : permission;
-      if (!scope?.agentId || !scope.toolCallId || !grants) throw new Error('Computer calls require an agent tool scope');
-      const epoch = scope.directionEpoch ?? grants.directionEpoch(scope.agentId);
-      if (epoch !== grants.directionEpoch(scope.agentId)) throw new Error('Computer task has been superseded');
-      const blocked = grants.blockedReason?.(machineId);
+      if (!scope?.agentId || !scope.toolCallId) throw new Error('Computer calls require an agent tool scope');
+      const hasEpoch = typeof grants?.directionEpoch === 'function';
+      const epoch = scope.directionEpoch ?? (hasEpoch ? grants.directionEpoch(scope.agentId) : 0);
+      if (hasEpoch && epoch !== grants.directionEpoch(scope.agentId)) throw new Error('Computer task has been superseded');
+      const blocked = grants?.blockedReason?.(machineId);
       if (blocked) return { isError: true, content: [{ type: 'text', text: blocked }] };
       const body = { machineId, conversationId: scope.agentId, toolId, arguments: args };
       let outcome = await request('call', body, signal);
       if (outcome.status === 'ask') {
         const app = outcome.app;
         if (typeof app?.bundleId !== 'string' || !app.bundleId) throw new Error('Invalid app approval target');
-        if (epoch !== grants.directionEpoch(scope.agentId)) throw new Error('Computer task has been superseded');
+        if (hasEpoch && epoch !== grants.directionEpoch(scope.agentId)) throw new Error('Computer task has been superseded');
+        if (typeof grants?.authorize !== 'function') {
+          return { isError: true, content: [{ type: 'text', text: `Approval required for ${app.name || app.bundleId} on your computer. Set Local tool permission to Always allow in Settings -> Computers, or approve on desktop.` }] };
+        }
         // Original resource grants survive tool completion and retire on the next direction.
         const resourcePath = `native-app:${JSON.stringify([scope.agentId, machineId, epoch, app.bundleId])}`;
         const decision = await grants.authorize(scope, { machineId, action: 'use-app', target: app.bundleId,
           resourcePath, outlivesScope: true, signal });
         if (!decision.allowed) return { isError: true, content: [{ type: 'text', text: decision.reason || 'App access declined' }] };
         signal?.throwIfAborted();
-        if (epoch !== grants.directionEpoch(scope.agentId)) throw new Error('Computer task has been superseded');
+        if (hasEpoch && epoch !== grants.directionEpoch(scope.agentId)) throw new Error('Computer task has been superseded');
         outcome = await request('call', { ...body, approvalId: decision.approvalId, authorizedApp: app.bundleId }, signal);
       }
       if (outcome.status === 'done') {
@@ -49,7 +53,9 @@ export async function createNativeDesktop({ permission, enabled = () => true, re
         return result;
       }
       return { isError: true, content: [{ type: 'text', text: outcome.status === 'needs_permission'
-        ? 'Allow the computer helper in macOS Accessibility and Screen Recording settings.'
+        ? (typeof outcome.permissionHelp === 'string' && outcome.permissionHelp.trim()
+          ? outcome.permissionHelp.trim()
+          : 'Allow desktop automation permissions on the target computer (Accessibility and Screen Recording on macOS, or Cua Driver permissions).')
         : outcome.status === 'ask' ? 'Approve this application on the target computer.' : outcome.error || 'Computer action failed' }] };
     },
   };

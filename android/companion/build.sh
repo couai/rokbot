@@ -7,12 +7,18 @@ STUBS_SRC="${SCRIPT_DIR}/compile-stubs/src/main/java"
 SRC_DIR="${SCRIPT_DIR}/src/main/java"
 BUILD_TMP="${TMPDIR:-/tmp}/rokbot-companion-$$"
 
-ANDROID_JAR="${ANDROID_HOME:-/Users/lianqishi/Library/Android/sdk}/platforms/android-36/android.jar"
+ANDROID_JAR="${ANDROID_HOME:-$HOME/Library/Android/sdk}/platforms/android-36/android.jar"
+if [ ! -f "${ANDROID_JAR}" ]; then
+  ANDROID_JAR="/Users/lianqishi/Library/Android/sdk/platforms/android-36/android.jar"
+fi
 if [ ! -f "${ANDROID_JAR}" ]; then
   ANDROID_JAR="/Volumes/ORICO/android/sdk/platforms/android-36/android.jar"
 fi
 
-D8_BIN="${ANDROID_HOME:-/Users/lianqishi/Library/Android/sdk}/build-tools/36.0.0/d8"
+D8_BIN="${ANDROID_HOME:-$HOME/Library/Android/sdk}/build-tools/36.0.0/d8"
+if [ ! -f "${D8_BIN}" ]; then
+  D8_BIN="/Users/lianqishi/Library/Android/sdk/build-tools/36.0.0/d8"
+fi
 if [ ! -f "${D8_BIN}" ]; then
   D8_BIN="/Volumes/ORICO/android/sdk/build-tools/36.0.0/d8"
 fi

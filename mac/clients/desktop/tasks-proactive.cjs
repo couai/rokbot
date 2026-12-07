@@ -93,6 +93,36 @@
     return map[status] || String(status || '');
   }
 
+  function workerKindLabel(kind, isZh = true) {
+    if (kind === 'shell') return isZh ? '后台命令' : 'Command';
+    if (kind === 'subagent') return isZh ? '后台子任务' : 'Subagent';
+    return String(kind || (isZh ? '后台任务' : 'Worker'));
+  }
+
+  function humanizeShellFallback(text, isZh = true) {
+    const raw = String(text || '').trim();
+    if (!raw) return '';
+    const cleaned = raw
+      .replace(/^\[(?:running|done|error|pending)\]\s*/i, '')
+      .replace(/^执行工具[:：]\s*/i, '')
+      .trim();
+    if (/^(?:shell|bash|run_shell|exec|terminal)$/i.test(cleaned)) {
+      return isZh ? '正在执行终端命令' : 'Running command';
+    }
+    if (/^thinking$/i.test(cleaned)) {
+      return isZh ? '正在分析与思考' : 'Thinking';
+    }
+    const shellCmdMatch = /^(?:shell|bash|Background command)\s*[:：]\s*(.+)$/i.exec(cleaned);
+    if (shellCmdMatch) {
+      const cmd = shellCmdMatch[1].trim();
+      return isZh ? `执行命令: ${cmd}` : `Command: ${cmd}`;
+    }
+    if (/^Background command\b/i.test(cleaned)) {
+      return isZh ? '正在执行后台命令' : 'Running command';
+    }
+    return raw;
+  }
+
   const STALE_IN_PROGRESS_MS = 6 * 60 * 60 * 1000;
   const STALE_OPEN_MS = 24 * 60 * 60 * 1000;
 
@@ -170,20 +200,23 @@
       };
     }
     const rawTasks = Array.isArray(snap.tasks) ? snap.tasks : [];
-    const workers = Array.isArray(snap.workers) ? snap.workers : [];
+    const allWorkers = Array.isArray(snap.workers) ? snap.workers : [];
+    const workers = allWorkers.filter((w) => w && w.kind !== 'turn');
     const activity = Array.isArray(snap.activity)
       ? snap.activity.filter((a) => a && String(a.label || '').trim())
       : [];
     const runningWorkers = workers.filter((w) => w && w.status === 'running');
-    const isActivelyExecuting = Boolean(snap.isRunning === true || runningWorkers.length > 0);
+    const isActivelyExecuting = Boolean(snap.isRunning === true || allWorkers.some((w) => w && w.status === 'running'));
     const currentTasks = filterCurrentTasks(rawTasks, {
       nowMs,
       isRunning: snap.isRunning === true,
-      workers,
+      workers: allWorkers,
     });
     const staleFiltered = rawTasks.length > currentTasks.length;
 
     let summary;
+    let done = 0;
+    let total = currentTasks.length;
     if (snap.activeProgress === null) {
       summary = null;
     } else if (staleFiltered) {
@@ -203,20 +236,27 @@
           || runningWorkers[0]?.title
           || latestActivityLabel
           || (snap.isRunning === true ? stripLegacyRatioPrefix(snap.activeProgress?.summary) : ''));
+      const snapDone = Number(snap.activeProgress?.done || 0);
+      const snapTotal = Number(snap.activeProgress?.total || 0);
+      if (snapDone > 0 && snapTotal === currentTasks.length + snapDone) {
+        done = snapDone;
+        total = snapTotal;
+      }
       summary = (currentTasks.length > 0 || runningWorkers.length > 0 || snap.isRunning === true)
-        ? { summary: headlineSummary, phase, done: 0, total: currentTasks.length, open: currentTasks.length, runningWorkers: runningWorkers.length }
+        ? { summary: headlineSummary, phase, done, total, open: currentTasks.length, runningWorkers: runningWorkers.length }
         : null;
     } else {
       const baseSummary = snap.activeProgress !== undefined ? snap.activeProgress : (overviewSummary ?? null);
+      const rawDone = Number(baseSummary?.done || 0);
+      done = Number.isFinite(rawDone) && rawDone > 0 ? rawDone : 0;
+      total = currentTasks.length + done;
       summary = baseSummary && typeof baseSummary === 'object'
-        ? { ...baseSummary, summary: stripLegacyRatioPrefix(baseSummary.summary), done: 0, total: currentTasks.length }
+        ? { ...baseSummary, summary: stripLegacyRatioPrefix(baseSummary.summary), done, total }
         : null;
     }
 
-    const done = 0;
-    const total = currentTasks.length;
-    const pct = 0;
-    const phase = resolvePhase({ ...snap, tasks: currentTasks }, summary);
+    const pct = total > 0 && done > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
+    const phase = resolvePhase({ ...snap, tasks: currentTasks, workers: allWorkers }, summary);
     return { currentTasks, workers, activity, summary, done, total, pct, phase };
   }
 
@@ -226,15 +266,19 @@
       return list.sort((a, b) => a.idx - b.idx).map((entry) => entry.item);
     }
     const isFinished = (item) => item?.status === 'done' || item?.status === 'canceled';
+    const statusRank = (item) => (item?.status === 'in_progress' || item?.status === 'for_review' ? 0 : 1);
     const stampOf = (item) => Number(item?.updatedAtMs || item?.createdAtMs || 0);
     return list
       .sort((a, b) => {
         const aDone = isFinished(a.item) ? 1 : 0;
         const bDone = isFinished(b.item) ? 1 : 0;
         if (aDone !== bDone) return aDone - bDone;
+        const aRank = statusRank(a.item);
+        const bRank = statusRank(b.item);
+        if (aRank !== bRank) return aRank - bRank;
         const diff = stampOf(b.item) - stampOf(a.item);
         if (diff !== 0) return diff;
-        return b.idx - a.idx;
+        return a.idx - b.idx;
       })
       .map((entry) => entry.item);
   }
@@ -260,7 +304,7 @@
   function isOwnNode(node) {
     if (!node || typeof node.closest !== 'function') return false;
     return Boolean(node.closest(
-      `.${CAPSULE_CLASS}, .${POPOVER_CLASS}, .${ROW_BADGE_CLASS}, .rokbot-proactive-select-menu, [${NAV_ATTR}], [${PANE_ATTR}="proactive-interaction"], [${PAGE_ATTR}], [data-rokbot-suggestions-page], [data-rokbot-suggestions-nav], [data-rokbot-about-page], [data-rokbot-about-nav], [data-rokbot-about-settings], .rokbot-settings-nav-host`,
+      `.${CAPSULE_CLASS}, .${POPOVER_CLASS}, .${ROW_BADGE_CLASS}, .rokbot-proactive-select-menu, [${NAV_ATTR}], [${PANE_ATTR}="proactive-interaction"], [${PAGE_ATTR}], [data-rokbot-suggestions-page], [data-rokbot-suggestions-nav], [data-rokbot-about-page], [data-rokbot-about-nav], [data-rokbot-about-settings], [data-rokbot-plugins-page], [data-rokbot-plugins-nav], [data-rokbot-plugin-settings], [data-rokbot-coding-entry], [data-rokbot-coding-card], .rokbot-settings-nav-host`,
     ));
   }
 
@@ -775,10 +819,11 @@
       const phase = eff.phase;
       const isRunning = snap?.isRunning === true;
       const activeSweep = phase === 'working' || isRunning || workers.some((w) => w.status === 'running');
-      const titleText = effSummary?.summary
+      const rawTitleText = effSummary?.summary
         || (rawTasks.length ? t(zh, '当前任务清单', 'Current Tasks')
           : (workers.length || orderedActivity.length || isRunning ? t(zh, '正在处理当前请求…', 'Processing request…')
             : t(zh, '任务与后台进度', 'Task Progress')));
+      const titleText = humanizeShellFallback(rawTitleText, zh) || rawTitleText;
 
       const nextKey = popoverRenderKey(agentId, phase, pct, titleText, sortedTasks, workers, orderedActivity, isRunning, addRowOpen, sortOrder, zh);
       if (!force && popoverEl && !popoverEl.hidden && popoverEl.dataset.open === 'true' && nextKey === lastPopoverRenderKey) {
@@ -818,7 +863,7 @@
       track.className = 'rokbot-task-popover__track';
       const fill = doc.createElement('div');
       fill.className = 'rokbot-task-popover__fill';
-      fill.style.width = `${activeSweep ? 38 : 0}%`;
+      fill.style.width = `${pct > 0 ? pct : (activeSweep ? 38 : 0)}%`;
       track.append(fill);
       pop.append(track);
 
@@ -920,11 +965,14 @@
           wCopy.className = 'rokbot-task-drawer__copy';
           const wName = doc.createElement('div');
           wName.className = 'rokbot-task-drawer__title';
-          wName.textContent = `[${w.kind}] ${w.title || w.workId}`;
+          const wKindText = workerKindLabel(w.kind, zh);
+          const wTitleText = humanizeShellFallback(w.title || w.workId, zh) || w.title || w.workId;
+          wName.textContent = `[${wKindText}] ${wTitleText}`;
           const wMeta = doc.createElement('div');
           wMeta.className = 'rokbot-task-drawer__note';
+          const wLastAct = w.lastActivity ? humanizeShellFallback(String(w.lastActivity).trim(), zh) : '';
           wMeta.textContent = [
-            w.lastActivity ? String(w.lastActivity).trim() : '',
+            wLastAct,
             formatDuration(w.elapsedMs, zh),
             t(zh, `${w.toolCallCount ?? 0} 次调用`, `${w.toolCallCount ?? 0} calls`),
             w.stalled ? t(zh, '停滞', 'Stalled') : '',
@@ -973,7 +1021,8 @@
           actCopy.className = 'rokbot-task-drawer__copy';
           const actTitle = doc.createElement('div');
           actTitle.className = 'rokbot-task-drawer__title';
-          actTitle.textContent = String(entry.label || '').trim();
+          const rawActLabel = String(entry.label || '').trim();
+          actTitle.textContent = humanizeShellFallback(rawActLabel, zh) || rawActLabel;
           actCopy.append(actTitle);
           if (entry.detail) {
             const actNote = doc.createElement('div');
@@ -1118,9 +1167,11 @@
       }
       const pctNote = doc.createElement('span');
       pctNote.className = 'rokbot-task-popover__pct';
-      pctNote.textContent = sortedTasks.length > 0
-        ? t(zh, `当前 ${sortedTasks.length} 项`, `${sortedTasks.length} active`)
-        : (activeSweep ? t(zh, '进行中', 'Running') : '');
+      pctNote.textContent = (done > 0 && total > 0)
+        ? `${done}/${total} · ${pct}%`
+        : sortedTasks.length > 0
+          ? t(zh, `当前 ${sortedTasks.length} 项`, `${sortedTasks.length} active`)
+          : (activeSweep ? t(zh, '进行中', 'Running') : '');
       footer.append(pctNote);
       pop.append(footer);
 
@@ -1202,9 +1253,10 @@
       cap.classList.toggle('is-open', popoverOpen);
 
       const openTaskTitle = tasks[0]?.title || '';
-      const headlineText = String(summary?.summary || '').trim()
+      const rawHeadline = String(summary?.summary || '').trim()
         || openTaskTitle
         || t(zh, '任务进度', 'Task Progress');
+      const headlineText = humanizeShellFallback(rawHeadline, zh) || rawHeadline;
 
       const stateText = captionPhase === 'stalled'
         ? t(zh, '疑似停滞', 'Stalled')
@@ -1782,7 +1834,8 @@
       return el === settingsPage
         || el?.classList?.contains('rokbot-proactive-page')
         || el?.classList?.contains('rokbot-sug-page')
-        || el?.classList?.contains('rokbot-about-page');
+        || el?.classList?.contains('rokbot-about-page')
+        || el?.classList?.contains('rokbot-plugins-page');
     }
 
     function findPanelHeader(panel) {

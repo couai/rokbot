@@ -34,17 +34,18 @@
   const PAGE_KEYS = [];
   const PAGE_LABELS = {};
 
-  const GROUP_ORDER = ['general', 'notifications', 'models', 'computer', 'data', 'about'];
+  const GROUP_ORDER = ['general', 'notifications', 'models', 'computer', 'plugins', 'data', 'about'];
   const GROUP_LABELS = {
     general: { zh: '通用与外观', en: 'General & appearance' },
     notifications: { zh: '通知', en: 'Notifications' },
     models: { zh: '模型与用量', en: 'Models & usage' },
     computer: { zh: '电脑与连接', en: 'Computers' },
+    plugins: { zh: '插件', en: 'Plugins' },
     data: { zh: '数据与迁移', en: 'Data & migration' },
     about: { zh: '关于', en: 'About' },
   };
   const GROUP_ICONS = {
-    general: 'sliders', notifications: 'bell', models: 'cpu', computer: 'monitor', data: 'database', about: 'info',
+    general: 'sliders', notifications: 'bell', models: 'cpu', computer: 'monitor', plugins: 'puzzle', data: 'database', about: 'info',
   };
   const VIRTUAL_SECTIONS = [
     { id: 'notifications', group: 'notifications', label: { zh: '通知', en: 'Notifications' } },
@@ -66,6 +67,7 @@
     'computer', 'remote-desktop', 'your-computer', 'computers', 'manage-devices', 'computer-use', 'bot-computer', 'computer-status',
     'local-execution', 'egress', 'integrations', 'connected-apps', 'messages', 'messages-send',
     'messages-send-without-asking', 'messages-allowed-recipients', 'update-computer', 'reset-computer',
+    'plugins', 'cua-driver', 'coding-agents',
     'migrate', 'data-sharing', 'import-memory', 'vault', 'permissions', 'threads', 'linked-numbers', 'contacts',
     'reference-photos', 'auto-review', 'auto-review-rules', 'team-bot-link-previews', 'always-ask-rules',
     'allow-without-asking-rules',
@@ -91,6 +93,7 @@
       'messages-send', 'messages-send-without-asking', 'messages-allowed-recipients', 'update-computer',
       'reset-computer',
     ],
+    plugins: ['plugins', 'cua-driver', 'coding-agents'],
     data: [
       'migrate', 'vault', 'permissions', 'data-sharing', 'import-memory', 'threads', 'linked-numbers', 'contacts',
       'reference-photos', 'auto-review', 'auto-review-rules', 'team-bot-link-previews', 'always-ask-rules',
@@ -114,6 +117,7 @@
     ['computer', /^(电脑|電腦|computer|computers)$/i],
     ['computer', /^(消息|集成|已连接应用|已連接應用|integrations?|messaging|connected apps?)$/i],
     ['computer', /^(本地执行|本地執行|local execution)$/i],
+    ['plugins', /^(插件|插件管理|扩展|擴展|plugins?|manage plugins|extensions?)$/i],
     ['data', /^(数据|資料|data|data sharing|数据共享)$/i],
     ['data', /^(迁移|数据迁移|資料移轉|migration|data migration|migrate)$/i],
     ['data', /^(保险库|保險庫|vault)$/i],
@@ -130,6 +134,7 @@
     notifications: ICON('<path d="M18 8a6 6 0 1 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.7 21a2 2 0 0 1-3.4 0"/>'),
     models: ICON('<rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/>'),
     computer: ICON('<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/>'),
+    plugins: ICON('<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><path d="M14 17.5h7M17.5 14v7"/>'),
     data: ICON('<ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 1.7 3.6 3 8 3s8-1.3 8-3V5"/><path d="M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/>'),
     about: ICON('<circle cx="12" cy="12" r="9"/><path d="M12 11v5"/><path d="M12 8h.01"/>'),
     'input-suggestions': ICON('<path d="M20 12.5a7.5 7.5 0 0 1-11.06 6.6L4 20.5l1.4-4.5A7.5 7.5 0 1 1 20 12.5z"/><path d="M12.5 8.6l.75 1.95 1.95.75-1.95.75-.75 1.95-.75-1.95-1.95-.75 1.95-.75z"/>'),
@@ -167,6 +172,7 @@
     [/^(模型|模型配置|model|models|model settings?)$/i, 'model'],
     [/^(输入建议|輸入建議|input suggestions)$/i, 'input-suggestions'],
     [/^(主动互动|主動互動|proactive|proactive interactions?)$/i, 'proactive-interaction'],
+    [/^(插件|插件管理|plugins?|manage plugins)$/i, 'plugins'],
     [/^(关于|關於|about)$/i, 'about'],
   ];
 
@@ -174,6 +180,7 @@
     if (!el) return '';
     if (el.getAttribute?.('data-rokbot-suggestions-nav') === '1') return 'input-suggestions';
     if (el.getAttribute?.('data-rokbot-proactive-nav') === '1') return 'proactive-interaction';
+    if (el.getAttribute?.('data-rokbot-plugins-nav') === '1') return 'plugins';
     if (el.getAttribute?.('data-rokbot-about-nav') === '1') return 'about';
     const controls = el.getAttribute?.('aria-controls') || '';
     const match = /^sand-settings-panel-(.+)$/.exec(controls);
@@ -200,6 +207,7 @@
     if (/^update|updates$|^bot-updates$/.test(key)) return 'about';
     if (/^notification/.test(key)) return 'notifications';
     if (/^(computer|computers|messages|your-computer|local-execution|egress|integrations|connected-apps)/.test(key)) return 'computer';
+    if (/^(plugins?|cua-driver|coding-agents)/.test(key)) return 'plugins';
     if (/^(migrate|vault|permissions|data|import-memory|threads|contacts|linked-numbers|auto-review|always-ask|allow-without)/.test(key)) return 'data';
     if (/^model/.test(key)) return 'models';
     return 'general';
@@ -649,7 +657,8 @@
       for (const child of panel.children || []) {
         if (child.classList?.contains('rokbot-sug-page')
           || child.classList?.contains('rokbot-about-page')
-          || child.classList?.contains('rokbot-proactive-page')) continue;
+          || child.classList?.contains('rokbot-proactive-page')
+          || child.classList?.contains('rokbot-plugins-page')) continue;
         if (String(child.tagName || '').toUpperCase() === 'H2') return child;
         if (child.classList?.contains('sand-settings-pane-header')
           || String(child.tagName || '').toUpperCase() === 'HEADER'
@@ -658,7 +667,8 @@
           if (h2 && !h2.closest?.('.sand-settings-pane')
             && !h2.closest?.('.rokbot-sug-page')
             && !h2.closest?.('.rokbot-about-page')
-            && !h2.closest?.('.rokbot-proactive-page')) return h2;
+            && !h2.closest?.('.rokbot-proactive-page')
+            && !h2.closest?.('.rokbot-plugins-page')) return h2;
         }
       }
       return null;
@@ -671,7 +681,7 @@
     }
 
     function syncHeaderTitle(panel) {
-      if (!panel || panel.classList?.contains('rokbot-sug-page-open') || panel.classList?.contains('rokbot-about-page-open') || panel.classList?.contains('rokbot-proactive-page-open')) return;
+      if (!panel || panel.classList?.contains('rokbot-sug-page-open') || panel.classList?.contains('rokbot-about-page-open') || panel.classList?.contains('rokbot-proactive-page-open') || panel.classList?.contains('rokbot-plugins-page-open')) return;
       const h2 = panelTitleEl(panel);
       if (!h2) return;
       const nav = layoutOf() && officialNavOf(layoutOf());
@@ -696,7 +706,7 @@
       if (!panel) return;
       const sections = generalSectionsOf(panel);
       if (!sections.length) return;
-      if (!activeVirtualGroup || panel.classList?.contains('rokbot-sug-page-open') || panel.classList?.contains('rokbot-about-page-open') || panel.classList?.contains('rokbot-proactive-page-open')) {
+      if (!activeVirtualGroup || panel.classList?.contains('rokbot-sug-page-open') || panel.classList?.contains('rokbot-about-page-open') || panel.classList?.contains('rokbot-proactive-page-open') || panel.classList?.contains('rokbot-plugins-page-open')) {
         clearSectionFilter(panel);
         return;
       }
@@ -746,7 +756,8 @@
         if (!isActive(generalOfficialBtn)
           || panel?.classList?.contains('rokbot-sug-page-open')
           || panel?.classList?.contains('rokbot-about-page-open')
-          || panel?.classList?.contains('rokbot-proactive-page-open')) {
+          || panel?.classList?.contains('rokbot-proactive-page-open')
+          || panel?.classList?.contains('rokbot-plugins-page-open')) {
           click(generalOfficialBtn);
         }
       }
@@ -967,6 +978,7 @@
       const sugOpen = Boolean(panel?.classList?.contains('rokbot-sug-page-open'));
       const aboutOpen = Boolean(panel?.classList?.contains('rokbot-about-page-open'));
       const proactiveOpen = Boolean(panel?.classList?.contains('rokbot-proactive-page-open'));
+      const pluginsOpen = Boolean(panel?.classList?.contains('rokbot-plugins-page-open'));
       const activeOfficial = navItems(nav).find(el => !el.closest('.rokbot-settings-nav-host') && isActive(el)) || null;
       const entry = activeOfficial ? rows.get(activeOfficial) : null;
 
@@ -975,6 +987,7 @@
       if (sugOpen) activeGroup = 'general';
       else if (aboutOpen) activeGroup = 'about';
       else if (proactiveOpen) activeGroup = 'notifications';
+      else if (pluginsOpen) activeGroup = 'plugins';
       else if (activeOfficial === generalOfficialBtn && activeVirtualGroup) {
         activeGroup = VIRTUAL_SECTION_MAP.get(activeVirtualGroup)?.group ?? activeVirtualGroup;
       } else if (entry) {
@@ -991,11 +1004,13 @@
             ? cell.key === 'about'
             : proactiveOpen
               ? cell.key === 'proactive-interaction'
-              : (cell.official === activeOfficial && !(cell.official === generalOfficialBtn && activeVirtualGroup && activeVirtualGroup !== 'general'));
+              : pluginsOpen
+                ? cell.key === 'plugins'
+                : (cell.official === activeOfficial && !(cell.official === generalOfficialBtn && activeVirtualGroup && activeVirtualGroup !== 'general'));
         setActive(cell.row, match);
       }
       for (const [vSection, vCell] of virtualRows.entries()) {
-        const match = !sugOpen && !aboutOpen && !proactiveOpen && activeOfficial === generalOfficialBtn && activeVirtualGroup === vSection;
+        const match = !sugOpen && !aboutOpen && !proactiveOpen && !pluginsOpen && activeOfficial === generalOfficialBtn && activeVirtualGroup === vSection;
         setActive(vCell.row, match);
       }
     }
@@ -1054,6 +1069,8 @@
         || panel.querySelector?.(`[data-rokbot-section="${anchor}"]`);
       if (direct) return direct;
       if (anchor === 'migrate') return panel.querySelector?.('[data-rokbot-migrate-settings="1"]');
+      if (anchor === 'cua-driver') return panel.querySelector?.('[data-rokbot-plugin-id="cua-driver"]') || panel.querySelector?.('[data-rokbot-plugin-settings="1"]') || panel.querySelector?.('[data-rokbot-plugins-page="1"]');
+      if (anchor === 'plugins') return panel.querySelector?.('[data-rokbot-plugin-settings="1"]') || panel.querySelector?.('[data-rokbot-plugins-page="1"]');
       if (anchor === 'avatar-style') return panel.querySelector?.('.rok-avatar-settings');
       return null;
     }

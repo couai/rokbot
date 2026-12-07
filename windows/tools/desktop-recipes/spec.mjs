@@ -360,6 +360,9 @@ export function specForTarget(target = 'windows') {
     edit(chunks.connectedApps, [
       { replace: 'l=i?n.filter(sl):n;', text: 'l=n.filter(sl);' },
       { replace: 'onSelect:()=>b(Ln(O)),children:P', text: 'onSelect:()=>b(i.shareUrl),children:P' },
+      // #247: `.command` occurs once here; `?.` leaves the descriptor's command and failure slot
+      // undefined, the "nothing to offer, nothing failed" state the page renders for `ready`.
+      { replace: '.command', text: '?.command' },
     ]),
     edit(chunks.connectedAppsEmpty, [
       { prepend: I18N },

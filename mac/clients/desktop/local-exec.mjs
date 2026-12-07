@@ -6,8 +6,14 @@ import path from 'node:path';
 import os from 'node:os';
 import { createNativeComputer } from './native-computer.mjs';
 import { startNativeProvider } from './native-provider.mjs';
-import { createCodexBridge } from './codex-bridge.mjs';
 import { fetchSandMachines } from './sand-machines.mjs';
+import { createPluginHost, normalizeComputerBackend } from './plugins/plugin-host.mjs';
+import { createNativeComputerPlugin } from './plugins/native-computer-plugin.mjs';
+import { createCuaPlugin } from './plugins/cua/index.mjs';
+import { createCodexPlugin } from './plugins/codex-plugin.mjs';
+import { createCodingAgentsPlugin } from './plugins/coding-agents/index.mjs';
+
+export { normalizeComputerBackend };
 
 // The 0.71.2 Windows daemon runs commands in Windows PowerShell without its own UTF-8 console
 // option, so output in the OEM code page (for example Chinese text) is decoded as UTF-8 and garbled.
@@ -108,7 +114,38 @@ export function deferHelloUntilWelcome(provider, { fallbackDelayMs = 2000 } = {}
   return provider;
 }
 
-export async function createLocalExec({ payload, profile, config, command, request, window }) {
+export function createDecideLocalUse({
+  originalDecide,
+  getPermission,
+  approvalsPath,
+  retirementsPath,
+  standingGrantsPath,
+}) {
+  return async args => {
+    const permission = typeof getPermission === 'function' ? getPermission() : 'ask';
+    if (permission === 'always' && args?.describes?.action === 'use-app') {
+      return { kind: 'allow' };
+    }
+    return originalDecide({
+      ...args,
+      permission,
+      messagesEnabled: false,
+      approvalsPath,
+      retirementsPath,
+      standingGrantsPath,
+    });
+  };
+}
+
+export async function createLocalExec({
+  payload,
+  profile,
+  config,
+  command,
+  request,
+  window,
+  onPluginsChanged,
+}) {
   const original = loadLocalExecDaemon(path.join(payload, 'local-exec-daemon/main.cjs'));
   const directory = path.join(profile, 'local-exec');
   await mkdir(directory, { recursive: true, mode: 0o700 });
@@ -118,7 +155,6 @@ export async function createLocalExec({ payload, profile, config, command, reque
   const approvalsPath = path.join(directory, 'approvals.json');
   const retirementsPath = path.join(directory, 'retirements.json');
   const standingGrantsPath = path.join(directory, 'standing-grants.json');
-  let native, codex, closed = false;
   // The Host derives the platform from this prefix; macOS keeps its original form.
   const machineId = `${process.platform === 'win32' ? 'win' : process.platform === 'linux' ? 'linux' : 'mac'}-${config.deviceId}`;
   let permission = 'ask', writes = Promise.resolve();
@@ -142,25 +178,77 @@ export async function createLocalExec({ payload, profile, config, command, reque
   const streamRequests = provider.streamRequests.bind(provider);
   provider.streamRequests = async (...args) => { await publishPermission(); return streamRequests(...args); };
   provider.start();
-  // Discovery does not delay the workspace. The shipped helper is started only
-  // to read its own schemas; each GUI session retains its original app policy.
-  const decideLocalUse = args => original.decideLocalUse({ ...args, permission, messagesEnabled: false,
-    approvalsPath, retirementsPath, standingGrantsPath });
-  void Promise.allSettled([
-    createNativeComputer({ original, profile, enabled: () => permission !== 'never', decideLocalUse }),
-    createCodexBridge({ profile, config, root, enabled: () => permission !== 'never', decideLocalUse }),
-  ]).then(results => {
-    const providers = results.filter(result => result.status === 'fulfilled').map(result => result.value);
-    if (results[1].status === 'fulfilled') codex = results[1].value;
-    const computer = { tools: providers.flatMap(value => value.tools),
-      call: (request, options) => providers.find(value => value.tools.some(tool => tool.name === request.toolId)).call(request, options),
-      disconnected: () => codex?.stop(),
-      close: () => providers.forEach(value => value.close()) };
-    if (closed) return computer.close();
-    native = startNativeProvider({ config, computer });
-  }).catch(error => console.warn('[native-computer]', error.name));
+  // Discovery does not delay the workspace. Built-in capabilities (Cua Driver, macOS native,
+  // legacy Codex, and multi-engine Coding Agents) run through the unified PluginHost.
+  const decideLocalUse = createDecideLocalUse({
+    originalDecide: original.decideLocalUse,
+    getPermission: () => permission,
+    approvalsPath,
+    retirementsPath,
+    standingGrantsPath,
+  });
+
+  let nativeProvider = null;
+  const emitUiStatus = snapshot => {
+    try {
+      onPluginsChanged?.(snapshot);
+    } catch {}
+  };
+
+  const pluginHost = createPluginHost({
+    profile,
+    config,
+    root,
+    isEnabled: () => permission !== 'never',
+    decideLocalUse,
+    plugins: [
+      createNativeComputerPlugin({
+        createNative: ({ enabled, decideLocalUse: decide }) => createNativeComputer({ original, profile, enabled, decideLocalUse: decide }),
+      }),
+      createCuaPlugin(),
+      createCodexPlugin(),
+      createCodingAgentsPlugin({ profile, config, root, machineId, decideLocalUse, enabled: () => permission !== 'never' }),
+    ],
+    onStatusChanged: snapshot => emitUiStatus(snapshot),
+    onCatalogChanged: () => {
+      void nativeProvider?.refreshCatalog?.().catch(() => {});
+    },
+  });
+
+  nativeProvider = startNativeProvider({ config, computer: pluginHost.computer });
+  void pluginHost.reload().catch(error => console.warn('[plugin-host]', error.name));
+
   return {
-    close: () => { closed = true; provider.close(); native?.close(); },
+    close: () => {
+      provider.close();
+      nativeProvider?.close?.();
+      nativeProvider = null;
+      pluginHost.close();
+    },
+    machineId,
+    getPlugins: () => pluginHost.getSnapshot(),
+    reloadPlugins: async () => {
+      const snapshot = await pluginHost.reload();
+      void nativeProvider?.refreshCatalog?.().catch(() => {});
+      return snapshot;
+    },
+    togglePlugin: async (id, enabled) => {
+      const snapshot = await pluginHost.setPluginEnabled(id, enabled);
+      void nativeProvider?.refreshCatalog?.().catch(() => {});
+      return snapshot;
+    },
+    updatePluginConfig: async (id, patch) => {
+      const snapshot = await pluginHost.updatePluginConfig(id, patch);
+      void nativeProvider?.refreshCatalog?.().catch(() => {});
+      return snapshot;
+    },
+    runPluginAction: async (id, actionId, actionPayload) => {
+      const result = await pluginHost.runPluginAction(id, actionId, actionPayload);
+      emitUiStatus(pluginHost.getSnapshot());
+      void nativeProvider?.refreshCatalog?.().catch(() => {});
+      return result;
+    },
+    handlePluginCommand: (id, cmd, args, opts) => pluginHost.handlePluginCommand(id, cmd, args, opts),
     handlers: {
       getLocalToolPermission: () => permission,
       setLocalToolPermission: async args => {
@@ -171,7 +259,8 @@ export async function createLocalExec({ payload, profile, config, command, reque
         }
         await publishPermission(args.permission);
         permission = args.permission; await serialize(() => save(settingsPath, { permission }));
-        if (permission === 'never') codex?.stop();
+        if (permission === 'never') pluginHost.stopBackground();
+        emitUiStatus(pluginHost.getSnapshot());
         return permission;
       },
       recordLocalToolApproval: args => serialize(async () => {

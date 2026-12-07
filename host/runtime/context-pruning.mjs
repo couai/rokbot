@@ -1,8 +1,18 @@
+import { getToolHints } from './tool-hints.mjs';
+
 export const OMITTED_TOOL_RESULT_MARKER = '[Earlier tool output omitted';
 export const OMITTED_PAGE_STATE_NOTE = '[Earlier page/screen snapshot omitted; later tool results supersede it.]';
 
 const PAGE_STATE_TOOL_RE =
-  /(?:^|[._:/-])(?:browser_(?:navigate|snapshot|act)|computer_(?:observe|act)|playwright_(?:navigate|snapshot|click|type)|browsersnapshot|computeruse|screenshot)$/i;
+  /(?:^|[._:/-])(?:browser_(?:navigate|snapshot|act)|computer_(?:observe|act)|playwright_(?:navigate|snapshot|click|type)|cua_(?:get_window_state|get_desktop_state|list_windows|list_apps)|browsersnapshot|computeruse|screenshot)$/i;
+
+function isPageStateTool(toolName) {
+  if (typeof toolName !== 'string' || !toolName) return false;
+  const policy = getToolHints(toolName)?.pruningPolicy;
+  if (policy === 'ephemeral-snapshot') return true;
+  if (policy === 'keep') return false;
+  return PAGE_STATE_TOOL_RE.test(toolName);
+}
 
 const DEFAULT_PAGE_STATE_KEEP = 3;
 const DEFAULT_PAGE_STATE_BATCH = 2;
@@ -186,7 +196,7 @@ export function pruneHistoricalToolResults(messages, options = {}) {
   const pageStateLocations = collectToolTextLocations(
     messages,
     STALE_PAGE_STATE_MIN_CHARS,
-    part => typeof part.toolName === 'string' && PAGE_STATE_TOOL_RE.test(part.toolName),
+    part => isPageStateTool(part.toolName),
   );
   const evictedPageStates = selectBatchEvictions(pageStateLocations, protectedBoundary, pageStateKeep, pageStateBatch);
   const afterPageState = evictedPageStates.length

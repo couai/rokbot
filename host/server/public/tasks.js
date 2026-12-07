@@ -326,7 +326,7 @@ export function createTasksPage({ api, toast, act }) {
         }
       }
 
-      const workers = (snap.workers ?? []).filter((w) => w.kind !== 'turn' || w.status === 'running');
+      const workers = (snap.workers ?? []).filter((w) => w && w.kind !== 'turn');
       if (workers.length > 0) {
         taskList.append(node('div', 'tasks-subtitle', t('后台运行子任务')));
         for (const w of workers) {
@@ -334,7 +334,7 @@ export function createTasksPage({ api, toast, act }) {
           const wInfo = node('div', 'tasks-task-copy');
           const wTop = node('div', 'tasks-task-topline');
           wTop.append(
-            badge(w.kind, ''),
+            badge(w.kind === 'shell' ? t('后台命令') : (w.kind === 'subagent' ? t('后台子任务') : w.kind), ''),
             node('span', 'tasks-task-title', w.title || w.workId),
             badge(w.stalled ? t('疑似停滞') : t(w.status === 'running' ? '运行中' : '已结算'), w.stalled ? 'warn' : 'accent'),
           );

@@ -43,6 +43,7 @@ import { rewriteSharingUrls } from './sharing-api.mjs';
 import { Federation } from './federation.mjs';
 import { federationInternal } from './federation-api.mjs';
 import { DesktopCapabilities } from './desktop-capabilities.mjs';
+import { createPluginUi } from './plugin-ui.mjs';
 import { DesktopBrowserProviders } from './desktop-browser.mjs';
 import { MediaSettings } from './media-settings.mjs';
 import { WebSettings } from './web-settings.mjs';
@@ -702,6 +703,21 @@ export async function createSelfHostServer(options = {}) {
     : null;
   modelContextSyncTimer?.unref();
   const desktopCapabilities = new DesktopCapabilities({ authenticate: device, connections, internalToken, enabled: () => harness.current().macComputer });
+  const pluginUi = createPluginUi({
+    desktopCapabilities,
+    authenticateDevice: (req, isWeb) => {
+      if (isWeb && req.headers['x-rokbot-web'] !== '1') {
+        check(federation.role() === 'primary', 403, 'Connect to the primary Host');
+        const signedIn = webClient.browserDevice(req)?.device ?? null;
+        check(signedIn, 401, '设备凭证无效，请重新配对');
+        void auth.touch(signedIn.id).catch(() => {});
+        return signedIn;
+      }
+      return device(req, isWeb);
+    },
+    connections,
+    publicDir,
+  });
   const browserProviders = new DesktopBrowserProviders({ authenticate: device, connections, hostUrl, internalToken, enabled: key => harness.current()[key] });
   const localExecProxy = new LocalExecProxy({ authenticate: device, connections, hostUrl, internalToken });
   let executionRevision = executionNode.active()?.revision;
@@ -2266,6 +2282,7 @@ export async function createSelfHostServer(options = {}) {
         : forwarded);
     }
     if (await desktopCapabilities.route(request, response, path)) return;
+    if (await pluginUi.route(request, response, path, url, { web })) return;
     if (await browserProviders.route(request, response, path)) return;
     if (await localExecProxy.route(request, response, path)) return;
     if (request.method === "GET" && path === "/connect/status") {
@@ -3206,7 +3223,7 @@ export async function createSelfHostServer(options = {}) {
       tenantBoxes.stopIdleSweeper();
       await federation.close();
       await network.close();
-      desktopCapabilities.close(); browserProviders.close(); localExecProxy.close();
+      pluginUi.close(); desktopCapabilities.close(); browserProviders.close(); localExecProxy.close();
       if (modelContextSyncTimer) clearInterval(modelContextSyncTimer);
       await models.close();
       await voice.close(); await synthesis.close(); await voiceConfig.close();

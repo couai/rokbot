@@ -179,6 +179,24 @@ public class TaskProgressHarness {
     ok(longBot.botPillWidth < 170, "longBot shrinks bot pill when reserved capsule width is reached");
     ok(longBot.capsuleWidth < 136, "longBot shrinks capsule too");
     eq(longBot.botPillWidth + 6 + longBot.capsuleWidth, 230, "longBot fills row exactly");
+
+    eq(TaskProgressModel.workerKindLabel("shell", true), "后台命令", "workerKindLabel shell zh");
+    eq(TaskProgressModel.workerKindLabel("subagent", false), "Subagent", "workerKindLabel subagent en");
+    eq(TaskProgressModel.humanizeProgressText("shell", true), "正在执行终端命令", "humanize bare shell zh");
+    eq(TaskProgressModel.humanizeProgressText("执行工具: Shell", true), "正在执行终端命令", "humanize tool shell zh");
+    eq(TaskProgressModel.humanizeProgressText("部署环境 (shell)", true), "部署环境", "humanize strips trailing (shell)");
+    eq(TaskProgressModel.humanizeProgressText("[running] Shell: docker ps", true), "执行命令: docker ps", "humanize shell with cmd");
+
+    java.util.List<TaskProgressModel.TaskItem> planTasks = java.util.Arrays.asList(
+      new TaskProgressModel.TaskItem("T-1", "Step 1", "in_progress", "", nowMs - 10_000L),
+      new TaskProgressModel.TaskItem("T-2", "Step 2", "queued", "", nowMs - 10_000L),
+      new TaskProgressModel.TaskItem("T-3", "Step 3", "queued", "", nowMs - 10_000L)
+    );
+    java.util.List<TaskProgressModel.TaskItem> planOrdered = TaskProgressModel.filterCurrentTasks(planTasks, true, false, nowMs);
+    eq(planOrdered.size(), 3, "planOrdered size");
+    eq(planOrdered.get(0).key, "T-1", "planOrdered step 1 first");
+    eq(planOrdered.get(1).key, "T-2", "planOrdered step 2 second");
+    eq(planOrdered.get(2).key, "T-3", "planOrdered step 3 third");
   }
 }`);
 

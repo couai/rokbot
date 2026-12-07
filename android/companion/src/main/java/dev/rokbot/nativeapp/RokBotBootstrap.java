@@ -179,6 +179,7 @@ public class RokBotBootstrap {
                 if (isReactActivity(activity)) ImageViewerTakeover.onReactResumed(activity);
                 if (isReactActivity(activity)) ComposerSuggestionsOverlay.onReactResumed(activity);
                 if (isReactActivity(activity)) TaskProgressOverlay.onReactResumed(activity);
+                if (isReactActivity(activity)) CodingLinkCardOverlay.onReactResumed(activity);
                 if (isReactActivity(activity)) VoiceCallOverlay.onReactResumed(activity);
                 // Retired: BotProfileModelOverlay is replaced by the inline HBC top Bot Profile card (BotProfileCardBridge).
                 if (isReactActivity(activity) && Storage.isPaired(activity)) {
@@ -200,6 +201,7 @@ public class RokBotBootstrap {
                     ImageViewerTakeover.onReactPaused(activity);
                     ComposerSuggestionsOverlay.onReactPaused(activity);
                     TaskProgressOverlay.onReactPaused(activity);
+                    CodingLinkCardOverlay.onReactPaused(activity);
                     VoiceCallOverlay.onReactPaused(activity);
                 }
             }
@@ -684,6 +686,15 @@ public class RokBotBootstrap {
         if (intent == null) return;
         Uri data = intent.getData();
         if (data == null) return;
+        PluginModel.PluginLink pluginLink = PluginModel.parseUiLink(data.toString());
+        if (pluginLink != null && Storage.isPaired(activity)) {
+            if (!intent.getBooleanExtra(EXTRA_SETTINGS_LINK_HANDLED, false)) {
+                intent.putExtra(EXTRA_SETTINGS_LINK_HANDLED, true);
+                CanvasLinks.openPlugin(activity, pluginLink);
+                intent.setData(null);
+                return;
+            }
+        }
         String settingsAnchor = SettingsDeepLinkRouter.parseAnchor(data);
         if (settingsAnchor != null) {
             if (!intent.getBooleanExtra(EXTRA_SETTINGS_LINK_HANDLED, false)
@@ -738,6 +749,7 @@ public class RokBotBootstrap {
         }
         ComposerSuggestionsOverlay.onDeepLinkAgent(agentId);
         TaskProgressOverlay.onGatewayRequest("/api/openAgentWindowed", agentId);
+        CodingLinkCardOverlay.onGatewayRequest("/api/openAgentWindowed", agentId);
         VoiceCallOverlay.onGatewayRequest("/api/openAgentWindowed", agentId);
     }
 
@@ -1956,6 +1968,15 @@ public class RokBotBootstrap {
                 || matchesLabelOrCommaPrefix(s, "输入建議", false);
     }
 
+    static boolean matchesPluginsLabel(String s) {
+        return matchesLabelOrCommaPrefix(s, "插件", false)
+                || matchesLabelOrCommaPrefix(s, "外掛程式", false)
+                || matchesLabelOrCommaPrefix(s, "插件管理", false)
+                || matchesLabelOrCommaPrefix(s, "插件市场", false)
+                || matchesLabelOrCommaPrefix(s, "Plugins", true)
+                || matchesLabelOrCommaPrefix(s, "Plugin Marketplace", true);
+    }
+
     /** rokbot.8 first-level row (MENU_LABELS.migrate; zh-Hant 資料迁移) -> MigrateActivity. */
     static boolean matchesDataMigrationLabel(String s) {
         return matchesLabelOrCommaPrefix(s, "数据迁移", false) || matchesLabelOrCommaPrefix(s, "Data Migration", true)
@@ -2131,6 +2152,7 @@ public class RokBotBootstrap {
                     || matchesUsageLabel(s)
                     || matchesModelSettingsLabel(s)
                     || matchesSuggestionsSettingsLabel(s)
+                    || matchesPluginsLabel(s)
                     || matchesDataMigrationLabel(s)
                     || matchesSoftwareUpdateLabel(s)
                     || matchesAvatarStyleLabel(s)
@@ -2245,6 +2267,9 @@ public class RokBotBootstrap {
         }
         if (matchesSuggestionsSettingsLabel(s)) {
             return (paired && isInteractiveTarget && effW >= 240f && effH >= 40f && effH <= 140f) ? SuggestionsSettingsActivity.class : null;
+        }
+        if (matchesPluginsLabel(s)) {
+            return (paired && isInteractiveTarget && effW >= 240f && effH >= 40f && effH <= 140f) ? PluginsActivity.class : null;
         }
         if (matchesDataMigrationLabel(s)) {
             return (paired && isInteractiveTarget && effW >= 240f && effH >= 40f && effH <= 140f) ? MigrateActivity.class : null;
@@ -2855,6 +2880,9 @@ public class RokBotBootstrap {
         }
         if (matchesSuggestionsSettingsLabel(s)) {
             return SuggestionsSettingsActivity.class;
+        }
+        if (matchesPluginsLabel(s)) {
+            return PluginsActivity.class;
         }
         if (matchesDataMigrationLabel(s)) {
             return MigrateActivity.class;

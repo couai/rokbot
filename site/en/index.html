@@ -92,7 +92,7 @@
       },
       "inLanguage": "en",
       "datePublished": "2026-11-27",
-      "dateModified": "2026-12-05"
+      "dateModified": "2026-12-07"
     },
     {
       "@type": "SoftwareApplication",
@@ -101,7 +101,7 @@
       "applicationCategory": "DeveloperApplication",
       "applicationSubCategory": "Self-Hosted AI Assistant",
       "operatingSystem": "Linux (Docker amd64/arm64), macOS, Windows, Linux Desktop, Android, iOS, Web",
-      "softwareVersion": "1.7.1 / Android 1.27.0-rokbot.8",
+      "softwareVersion": "1.7.5 / Android 1.27.0-rokbot.12",
       "softwareRequirements": "Docker Engine 26.0+, Docker Compose v2.26+, Python 3.9+, Node.js 22.12+ (20+ for CLI)",
       "memoryRequirements": "4 GB RAM minimum, 8 GB RAM recommended",
       "storageRequirements": "20 GB free disk minimum, 40 GB recommended",
@@ -109,12 +109,13 @@
       "image": "https://rokbot.cosfoc.com/og.png",
       "screenshot": [
         "https://rokbot.cosfoc.com/img/desktop-live-vnc.webp",
+        "https://rokbot.cosfoc.com/img/coding-drawer-dark.webp",
         "https://rokbot.cosfoc.com/img/android-bot-list.webp",
         "https://rokbot.cosfoc.com/img/admin-overview.webp"
       ],
       "codeRepository": "https://github.com/hongfaqiu/rokbot",
       "license": "https://github.com/hongfaqiu/rokbot/blob/main/LICENSE",
-      "releaseNotes": "https://github.com/hongfaqiu/rokbot/blob/main/docs/releases/2026-12-05.md",
+      "releaseNotes": "https://github.com/hongfaqiu/rokbot/blob/main/docs/releases/2026-12-07.md",
       "publisher": {
         "@id": "https://rokbot.cosfoc.com/#organization"
       },
@@ -128,8 +129,9 @@
         "Docker Bot Host and isolated Linux execution cloud desktop (box) with live noVNC takeover",
         "Full support for OpenAI Chat Completions, OpenAI Responses, and Anthropic Messages APIs",
         "7 per-scenario model routes (incl. proactive check-ins) with up to 8 pre-stream fallback models",
+        "Experimental desktop plugin host with CUA GUI Driver and Local Coding Agents (Codex / Claude Code / Antigravity, Worktree isolation, Orca workbench & in-chat floating drawer)",
         "Sentence-chunked streaming TTS voice calls, responsive barge-in, ASR tag cleanup, and click-to-replay",
-        "Muse-style task progress capsule and persona-adaptive proactive check-ins",
+        "Muse-style task progress capsule, humanized shell activity, and persona-adaptive proactive check-ins",
         "Multi-Box registry, per-Bot execution routing, and No-Box local execution mode",
         "Native clients for macOS, Windows, Linux, Android, iOS, and Web with real-time handoff",
         "Multi-user isolation with per-user policies, 3-tier Box quotas, built-in Tailcat networking, and zero telemetry"
@@ -289,9 +291,9 @@
 <link rel="icon" href="/favicon.png" type="image/png" sizes="32x32">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <script src="/theme.js?v=4"></script>
-<link rel="stylesheet" href="/style.css?v=7">
-<link rel="stylesheet" href="/demos.css?v=7">
-<script src="/lang.js?v=6" defer></script>
+<link rel="stylesheet" href="/style.css?v=8">
+<link rel="stylesheet" href="/demos.css?v=8">
+<script src="/lang.js?v=7" defer></script>
 <script src="/site.js?v=5" defer></script>
 <script src="/demos.js?v=7" defer></script>
 </head>
@@ -373,11 +375,12 @@
     </a>
     <nav class="primary-nav" aria-label="Main navigation">
       <a href="#quickstart"><span lang="en">Quick Start</span></a>
-      <a href="#whatsnew"><span lang="en">What’s New</span></a>
+      <a href="#features"><span lang="en">Features</span></a>
       <a href="#demos"><span lang="en">Live Demos</span></a>
       <a href="#workflow"><span lang="en">Workflow</span></a>
       <a href="#gallery"><span lang="en">Gallery</span></a>
       <a href="#clients"><span lang="en">Clients</span></a>
+      <a href="/en/changelog/" data-href-en="/en/changelog/"><span lang="en">Changelog</span></a>
       <a href="https://github.com/hongfaqiu/rokbot" rel="noopener">GitHub<svg class="ico ico-13" aria-hidden="true"><use href="#i-arrow-up-right"></use></svg></a>
     </nav>
     <div class="header-actions">
@@ -403,13 +406,14 @@
   <div class="mobile-drawer" id="mobileDrawer">
     <nav>
       <a href="#quickstart"><span lang="en">Quick Start</span></a>
-      <a href="#whatsnew"><span lang="en">What’s New</span></a>
+      <a href="#features"><span lang="en">Features</span></a>
       <a href="#demos"><span lang="en">Live Demos</span></a>
       <a href="#workflow"><span lang="en">Workflow</span></a>
       <a href="#gallery"><span lang="en">Gallery</span></a>
       <a href="#video"><span lang="en">Video</span></a>
       <a href="#platforms"><span lang="en">Platforms</span></a>
       <a href="#clients"><span lang="en">Get Clients</span></a>
+      <a href="/en/changelog/" data-href-en="/en/changelog/"><span lang="en">Changelog</span></a>
       <a href="https://github.com/hongfaqiu/rokbot" rel="noopener">GitHub<svg class="ico ico-13" aria-hidden="true"><use href="#i-arrow-up-right"></use></svg></a>
     </nav>
   </div>
@@ -427,10 +431,10 @@
 
     <div class="container hero-grid">
       <div class="hero-copy">
-        <a class="kicker-pill" href="#whatsnew">
+        <a class="kicker-pill" href="/en/changelog/" data-href-en="/en/changelog/">
           <i class="pulse-dot" aria-hidden="true"></i>
           
-          <span lang="en">Dec 5 update · Desktop &amp; Web 1.7.1 · Streaming voice calls &amp; replay · Task capsule &amp; proactive · Per-user policies</span>
+          <span lang="en">v2026.12.07 · 1.7.5 &amp; experimental plugins · View Changelog</span>
           <svg class="ico ico-13" aria-hidden="true"><use href="#i-arrow-right"></use></svg>
         </a>
         <h1>
@@ -688,28 +692,105 @@ node web/patchers/patch.mjs --upload http://127.0.0.1:18080</code></pre>
     </div>
   </section>
 
-  <!-- ==================== WHAT'S NEW (2026-12-05) — BENTO ==================== -->
-  <!-- Shipped on main up to v2026.12.05.2 (PR #211 / #212). -->
-  <section class="section whatsnew-section" id="whatsnew" aria-labelledby="whatsnewHeading">
+  <!-- ==================== CORE FEATURES — BENTO ==================== -->
+  <section class="section whatsnew-section features-section" id="features" aria-labelledby="featuresHeading">
     <div class="container">
       <div class="section-head">
-        <span class="section-kicker">What’s new · 2026-12-05</span>
-        <h2 id="whatsnewHeading"><span lang="en">Dec 5: Desktop &amp; Web 1.7.1, streaming voice calls &amp; replay, task capsule &amp; proactive check-ins</span></h2>
+        <span class="section-kicker">Core Capabilities</span>
+        <h2 id="featuresHeading"><span lang="en">Core capabilities built into every client</span></h2>
         <p>
           
-          <span lang="en">Desktop and Web ship 1.7.1 on the 1.7.0 renderer baseline with unified official UI components; live voice calls add sentence-chunked streaming TTS, 240 ms jitter buffering, barge-in, ASR tag cleanup, and bidirectional click-to-replay, with Android 1.27.0-rokbot.8 adding native top-gear voice controls and bubble replay; plus Muse-style task capsule, proactive check-ins (7th route), and per-user policies.</span>
+          <span lang="en">From an experimental in-chat coding drawer and CUA GUI Driver to sentence-chunked streaming voice calls, Muse-style task capsules, and multi-tenant policies — everything runs privately on hardware you own.</span>
         </p>
       </div>
 
       <div class="bento bento-v4">
-        <!-- 12-05 A · Streaming Voice Calls -->
+        <!-- Feature A · Experimental Plugin Host & In-Chat Floating Drawer -->
+        <article class="bento-card v4-wide reveal">
+          <header class="bento-head">
+            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-terminal"></use></svg></span>
+            <span class="wn-exp-pill"><span lang="en">Experimental</span></span>
+            <span class="bento-tag mono">Plugins · Coding Drawer</span>
+          </header>
+          <h3><span lang="en">Plugin host, CUA Driver &amp; in-chat coding drawer</span></h3>
+          <p><span lang="en">A dedicated desktop plugin host with CUA GUI Driver onboarding (preserving UI screenshots at <code>1920px / 512KB / q90</code>) and Local Coding Agents for Codex, Claude Code, and Antigravity: click any session card in chat to slide open an Orca floating drawer for approvals, inline diff comments, and worktree shell commands without leaving the conversation.</span></p>
+          <div class="wn-widget" id="wnDrawerDemo" role="region" aria-label="In-chat floating coding drawer interactive demo">
+            <div class="wn-seg-bar" role="group" aria-label="Drawer state">
+              <button type="button" class="wn-seg-btn is-active" data-wn-drawer="card" aria-pressed="true"><span lang="en">Chat card</span></button>
+              <button type="button" class="wn-seg-btn" data-wn-drawer="activity" aria-pressed="false"><span lang="en">Activity</span></button>
+              <button type="button" class="wn-seg-btn" data-wn-drawer="diff" aria-pressed="false"><span lang="en">Diff review</span></button>
+              <button type="button" class="wn-seg-btn" data-wn-drawer="terminal" aria-pressed="false"><span lang="en">Terminal</span></button>
+            </div>
+            <div class="wn-drawer-stage" data-wn-drawer-stage>
+              <div class="wn-mini-chat">
+                <div class="wn-mini-msg"><span lang="en">Local coding session ready (Experimental). Click to expand inside chat:</span></div>
+                <div class="wn-mini-card">
+                  <div class="wn-mini-card-meta">
+                    <div class="wn-mini-card-top">
+                      <span class="wn-exp-pill">Claude Code</span>
+                      <span class="mono">+24 -1</span>
+                      <span class="mono">feat/inpage-drawer</span>
+                    </div>
+                    <div class="wn-mini-card-title">Refine math helpers &amp; unit tests</div>
+                  </div>
+                  <button type="button" class="wn-mini-open-btn" data-wn-drawer-open><span lang="en">Expand</span></button>
+                </div>
+              </div>
+              <div class="wn-float-drawer">
+                <div class="wn-float-head">
+                  <span>feat/inpage-drawer · Experimental</span>
+                  <button type="button" class="wn-seg-btn" data-wn-drawer-close aria-label="Collapse drawer">×</button>
+                </div>
+                <div class="wn-float-pane is-active mono" data-wn-drawer-pane="activity">
+                  <div class="wn-tool-line"><span>Read src/math.mjs</span><span class="wn-ok-txt">done</span></div>
+                  <div class="wn-tool-line"><span>Edit test/math.test.mjs</span><span class="wn-ok-txt">done</span></div>
+                  <div class="wn-tool-line"><span>Approval: npm test</span><span class="wn-exp-pill"><span lang="en">Approve</span></span></div>
+                </div>
+                <div class="wn-float-pane mono" data-wn-drawer-pane="diff">
+                  <div class="wn-diff-line is-add">+ export function multiply(a, b) {</div>
+                  <div class="wn-diff-line is-add">+   return a * b;</div>
+                  <div class="wn-diff-note"><span lang="en">Inline comment attached at src/math.mjs:4</span></div>
+                </div>
+                <div class="wn-float-pane mono" data-wn-drawer-pane="terminal">
+                  <div class="wn-tool-line"><span>$ node --test &amp;&amp; git status -s</span><span class="wn-ok-txt">0</span></div>
+                  <div class="wn-diff-line is-add">2 pass · 0 fail · worktree clean</div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </article>
+
+        <!-- Feature B · Task Progress Capsule & Proactive Check-ins -->
+        <article class="bento-card v4-side reveal">
+          <header class="bento-head">
+            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-sparkles"></use></svg></span>
+            <span class="bento-tag mono">Tasks &amp; Proactive</span>
+          </header>
+          <h3><span lang="en">Muse-style task progress capsule &amp; proactive check-ins</span></h3>
+          <p><span lang="en">Desktop, Web, and Android render a collapsible header task capsule with humanized shell activity, visibility toggles, and stop-turn cleanup; <code>proactive-engine</code> and a 7th <code>proactive</code> scenario route support global and per-Bot quiet hours.</span></p>
+          <div class="wn-widget wn-cap-demo" id="wnCapsuleDemo" role="region" aria-label="Task progress capsule and proactive check-in state demo">
+            <div class="wn-cap-head">
+              <div class="wn-seg-bar" role="group" aria-label="Capsule state">
+                <button type="button" class="wn-seg-btn is-active" data-wn-cap="running" aria-pressed="true"><span lang="en">Active</span></button>
+                <button type="button" class="wn-seg-btn" data-wn-cap="quiet" aria-pressed="false"><span lang="en">Quiet hours</span></button>
+                <button type="button" class="wn-seg-btn" data-wn-cap="stopped" aria-pressed="false"><span lang="en">Stop cleanup</span></button>
+              </div>
+              <span class="wn-pill mono" data-wn-cap-pill>Capsule · ON</span>
+            </div>
+            <div class="wn-status-pane is-active mono" data-wn-cap-pane="running"><i class="wn-dot is-ok"></i><span>2 active · build-web · verify-e2e</span></div>
+            <div class="wn-status-pane mono" data-wn-cap-pane="quiet"><i class="wn-dot is-warn"></i><span>23:00–08:00 · proactive suppressed · route #7</span></div>
+            <div class="wn-status-pane mono" data-wn-cap-pane="stopped"><i class="wn-dot is-muted"></i><span>Turn stopped · unfinished tasks cleared</span></div>
+          </div>
+        </article>
+
+        <!-- Feature C · Streaming Voice Calls & Live Tuning -->
         <article class="bento-card v4-wide reveal">
           <header class="bento-head">
             <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-mic"></use></svg></span>
             <span class="bento-tag mono">Voice Call · Streaming TTS</span>
           </header>
           <h3><span lang="en">Sentence-chunked streaming TTS, barge-in &amp; click-to-replay</span></h3>
-          <p><span lang="en">Model deltas stream via <code>voice-call-stream</code> into sentence-chunked prefetch TTS; desktop plays at native sample rate with <code>ChromeWideEchoCancellation</code>, mic AGC, <code>240 ms</code> jitter buffer, and responsive barge-in; <code>cleanTranscriptText</code> strips ASR speaker/SFX tags, <code>POST /local/voice/replay</code> enables click-to-replay, and Android 1.27.0-rokbot.8 adds native top-gear voice/speed controls (<code>0.5x–2.0x</code>).</span></p>
+          <p><span lang="en">Model deltas stream straight into sentence-chunked prefetch TTS with echo cancellation, mic AGC, jitter buffering, and responsive barge-in; switch voice and speed (<code>0.5x–2.0x</code>) live from the call bar and tap any bubble to replay cached audio.</span></p>
           <div class="wn-widget wn-voice-demo" id="wnVoiceDemo" role="region" aria-label="Streaming sentence-chunked voice call synthesis demo">
             <div class="wn-seg-bar" role="group" aria-label="TTS delivery mode">
               <button type="button" class="wn-seg-btn is-active" data-wn-voice="stream" aria-pressed="true"><span lang="en">Sentence-chunked</span></button>
@@ -729,78 +810,14 @@ node web/patchers/patch.mjs --upload http://127.0.0.1:18080</code></pre>
           </div>
         </article>
 
-        <!-- 12-05 B · Task Progress Capsule & Proactive Check-ins -->
-        <article class="bento-card v4-side reveal">
-          <header class="bento-head">
-            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-sparkles"></use></svg></span>
-            <span class="bento-tag mono">Tasks &amp; Proactive</span>
-          </header>
-          <h3><span lang="en">Muse-style task progress capsule &amp; proactive check-ins</span></h3>
-          <p><span lang="en">Desktop, Web, and Android render a collapsible header task capsule with visibility toggle, accurate active counts, live activity summaries, and stop-turn cleanup; <code>proactive-engine</code> and a 7th <code>proactive</code> scenario route support global/per-Bot quiet hours and one-click test check-ins.</span></p>
-          <div class="wn-widget wn-cap-demo" id="wnCapsuleDemo" role="region" aria-label="Task progress capsule and proactive check-in state demo">
-            <div class="wn-cap-head">
-              <div class="wn-seg-bar" role="group" aria-label="Capsule state">
-                <button type="button" class="wn-seg-btn is-active" data-wn-cap="running" aria-pressed="true"><span lang="en">Active</span></button>
-                <button type="button" class="wn-seg-btn" data-wn-cap="quiet" aria-pressed="false"><span lang="en">Quiet hours</span></button>
-                <button type="button" class="wn-seg-btn" data-wn-cap="stopped" aria-pressed="false"><span lang="en">Stop cleanup</span></button>
-              </div>
-              <span class="wn-pill mono" data-wn-cap-pill>Capsule · ON</span>
-            </div>
-            <div class="wn-status-pane is-active mono" data-wn-cap-pane="running"><i class="wn-dot is-ok"></i><span>2 active · build-web · verify-e2e</span></div>
-            <div class="wn-status-pane mono" data-wn-cap-pane="quiet"><i class="wn-dot is-warn"></i><span>23:00–08:00 · proactive suppressed · route #7</span></div>
-            <div class="wn-status-pane mono" data-wn-cap-pane="stopped"><i class="wn-dot is-muted"></i><span>Turn stopped · unfinished tasks cleared</span></div>
-          </div>
-        </article>
-
-        <!-- 12-05 C · Desktop & Web 1.7.1 + Web Multi-Account & Mobile Parity -->
-        <article class="bento-card v4-wide reveal">
-          <header class="bento-head">
-            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-layers"></use></svg></span>
-            <span class="bento-tag mono">Clients 1.7.1</span>
-          </header>
-          <h3><span lang="en">Desktop &amp; Web 1.7.1, multi-account vault &amp; mobile parity</span></h3>
-          <p><span lang="en">macOS, Windows (redesigned setup wizard), Linux, and Web ship 1.7.1 on the official 1.7.0 renderer baseline (with 1.6.0/1.3.0 fallbacks), adopting official <code>Select</code>/<code>Button</code>/<code>Section</code> UI, a dedicated About/Disclaimer/GitHub page, and composer wheel forwarding; Web adds a multi-account vault and Android-aligned mobile gestures, alongside Android <code>1.27.0-rokbot.8</code>.</span></p>
-          <div class="wn-widget wn-c170-demo" id="wnClient170Demo" role="region" aria-label="1.7.0 client platform highlights toggle">
-            <div class="wn-seg-bar" role="group" aria-label="Client platform highlights">
-              <button type="button" class="wn-seg-btn is-active" data-wn-c170="desktop" aria-pressed="true">Desktop 1.7.1</button>
-              <button type="button" class="wn-seg-btn" data-wn-c170="web" aria-pressed="false">Web 1.7.1</button>
-              <button type="button" class="wn-seg-btn" data-wn-c170="android" aria-pressed="false">Android .8</button>
-            </div>
-            <div class="wn-c170-pane is-active" data-wn-c170-pane="desktop">
-              <div class="wn-nav-top"><strong class="wn-nav-title">macOS · Windows · Linux</strong><span class="wn-pill mono">1.7.1 (1.7.0 base)</span></div>
-              <div class="wn-nav-chips">
-                <span class="wn-page-chip is-accent"><span lang="en">Official Select/Button</span></span>
-                <span class="wn-page-chip"><span lang="en">New Win setup wizard</span></span>
-                <span class="wn-page-chip"><span lang="en">Composer wheel relay</span></span>
-              </div>
-            </div>
-            <div class="wn-c170-pane" data-wn-c170-pane="web">
-              <div class="wn-nav-top"><strong class="wn-nav-title">Web Client</strong><span class="wn-pill mono">1.7.1 UI (1.7.0)</span></div>
-              <div class="wn-nav-chips">
-                <span class="wn-page-chip is-accent"><span lang="en">Multi-account vault</span></span>
-                <span class="wn-page-chip"><span lang="en">Android gesture parity</span></span>
-                <span class="wn-page-chip"><span lang="en">Live call-bar gear</span></span>
-              </div>
-            </div>
-            <div class="wn-c170-pane" data-wn-c170-pane="android">
-              <div class="wn-nav-top"><strong class="wn-nav-title">Android Native</strong><span class="wn-pill mono">1.27.0-rokbot.8</span></div>
-              <div class="wn-nav-chips">
-                <span class="wn-page-chip is-accent"><span lang="en">Top gear + replay</span></span>
-                <span class="wn-page-chip"><span lang="en">Capsule + proactive</span></span>
-                <span class="wn-page-chip"><span lang="en">About page &amp; reload</span></span>
-              </div>
-            </div>
-          </div>
-        </article>
-
-        <!-- 12-05 D · Per-User Permissions, Model Reload & VNC/Instabox -->
+        <!-- Feature D · Multi-Tenant Isolation & Multi-Box Routing -->
         <article class="bento-card v4-side reveal">
           <header class="bento-head">
             <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-shield-check"></use></svg></span>
-            <span class="bento-tag mono">Multi-Tenant &amp; Ops</span>
+            <span class="bento-tag mono">Multi-Tenant &amp; Box</span>
           </header>
-          <h3><span lang="en">Per-user policies, force model reload &amp; VNC/Instabox fixes</span></h3>
-          <p><span lang="en">System → Users adds per-user toggles for voice calls, model switching, box access, and model bindings; force-apply pending model reloads and accurate decode-only stats; per-Bot/LAN and HTTPS VNC routing, Instabox cooldown checks, and unique <code>local-exec</code> IDs.</span></p>
+          <h3><span lang="en">Multi-user isolation, per-user policies &amp; Box tiers</span></h3>
+          <p><span lang="en">Isolates Bots, memories, and chats per member alongside a Web multi-account vault; configure per-user voice, model-switching, and computer policies, mixing shared Boxes, per-user quotas, Instabox cloud desktops, and No-Box local mode.</span></p>
           <div class="wn-widget wn-perm-demo" id="wnPermDemo" role="region" aria-label="Per-user permissions and model policy demo">
             <div class="wn-seg-bar" role="group" aria-label="Tenant policy preset">
               <button type="button" class="wn-seg-btn is-active" data-wn-perm="admin" aria-pressed="true"><span lang="en">Admin</span></button>
@@ -820,624 +837,19 @@ node web/patchers/patch.mjs --upload http://127.0.0.1:18080</code></pre>
               <div><span>Box / Model Binding</span><b>none · fast-haiku only</b></div>
             </div>
             <div class="wn-hint-foot mono">
-              <span><i class="wn-dot is-ok"></i>Model reload · force-apply ready</span>
-              <span><i class="wn-dot is-ok"></i>HTTPS VNC ticket</span>
+              <span><i class="wn-dot is-ok"></i>Multi-account vault</span>
+              <span><i class="wn-dot is-ok"></i>5×24 Admin UI</span>
             </div>
           </div>
         </article>
       </div>
 
       <div class="release-strip reveal">
-        <span class="release-strip-label"><span lang="en">Merged PRs</span></span>
+        <span class="release-strip-label"><span lang="en">Releases</span></span>
         <span class="release-strip-items">
-          <span><svg class="ico ico-14" aria-hidden="true"><use href="#i-layers"></use></svg><span lang="en">1.7.1 &amp; UI parity (#173/#179/#188/#201/#205–#209)</span></span>
-          <span><svg class="ico ico-14" aria-hidden="true"><use href="#i-mic"></use></svg><span lang="en">Streaming voice, barge-in &amp; replay (#196/#199/#203/#211)</span></span>
-          <span><svg class="ico ico-14" aria-hidden="true"><use href="#i-sparkles"></use></svg><span lang="en">Capsule, proactive &amp; policies (#180–#186/#193/#200/#202/#210/#212)</span></span>
+          <span><svg class="ico ico-14" aria-hidden="true"><use href="#i-layers"></use></svg><span lang="en">Latest v2026.12.07 (1.7.5 / Android 1.27.0-rokbot.12, incl. experimental plugins)</span></span>
         </span>
-        <a class="link-ico" href="https://github.com/hongfaqiu/rokbot/blob/main/docs/releases/2026-12-05.md" rel="noopener"><span lang="en">Full release notes</span><svg class="ico ico-14" aria-hidden="true"><use href="#i-arrow-up-right"></use></svg></a>
-      </div>
-    </div>
-  </section>
-
-  <!-- ==================== WHAT'S NEW (2026-12-03) — BENTO ==================== -->
-  <!-- Shipped on main up to cbc7c88 (68d341f..cbc7c88): #149, #147, #150, #151, #148, #125, #146, #155. -->
-  <section class="section whatsnew-section" id="whatsnew-1203" aria-labelledby="whatsnew1203Heading">
-    <div class="container">
-      <div class="section-head">
-        <span class="section-kicker">What’s new · 2026-12-03</span>
-        <h2 id="whatsnew1203Heading"><span lang="en">Dec 3: 5-group/24-page admin polish, multi-Box per-Bot routing &amp; faster context</span></h2>
-        <p>
-          
-          <span lang="en">The admin console reorganizes into 5 sidebar groups across 24 top-level pages with unified design tokens; the Host adds a multi-Box registry, per-Bot routing and a no-box mode; image/context pruning cuts long-turn latency, alongside container hint and client fixes.</span>
-        </p>
-      </div>
-
-      <div class="bento bento-v4">
-        <!-- 12-03 A · Admin nav restructure & visual polish -->
-        <article class="bento-card v4-wide reveal">
-          <header class="bento-head">
-            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-layout-grid"></use></svg></span>
-            <span class="bento-tag mono">Admin Console</span>
-          </header>
-          <h3><span lang="en">5-group, 24-page navigation &amp; unified visual polish</span></h3>
-          <p><span lang="en">Organized into 5 groups across 24 top-level pages with at most 2 tabs per page (Voice, Images &amp; video, Web tools, and Users each get their own page), preserving legacy redirects and role locks. Unified light/dark tokens polish Overview hierarchy, blocking vs. non-blocking items, and reduced-motion support.</span></p>
-          <div class="wn-widget wn-nav-demo" id="wnNavDemo" role="region" aria-label="5-group 24-page admin navigation preview">
-            <div class="wn-nav-rail" role="tablist" aria-label="Admin groups">
-              <button type="button" class="wn-nav-btn is-active" role="tab" data-wn-nav="daily" aria-selected="true"><span lang="en">Daily</span></button>
-              <button type="button" class="wn-nav-btn" role="tab" data-wn-nav="bot" aria-selected="false"><span lang="en">Bot</span></button>
-              <button type="button" class="wn-nav-btn" role="tab" data-wn-nav="devices" aria-selected="false"><span lang="en">Devices</span></button>
-              <button type="button" class="wn-nav-btn" role="tab" data-wn-nav="models" aria-selected="false"><span lang="en">Models</span></button>
-              <button type="button" class="wn-nav-btn" role="tab" data-wn-nav="system" aria-selected="false"><span lang="en">System</span></button>
-            </div>
-            <div class="wn-nav-stage">
-              <div class="wn-nav-pane is-active" data-wn-nav-pane="daily">
-                <div class="wn-nav-top">
-                  <strong class="wn-nav-title"><span lang="en">Daily</span></strong>
-                  <span class="wn-pill mono">24 pages · ≤2 tabs</span>
-                </div>
-                <div class="wn-nav-chips">
-                  <span class="wn-page-chip is-accent"><span lang="en">Overview</span><b class="wn-todo-tag"><span lang="en">Required</span></b></span>
-                  <span class="wn-page-chip"><span lang="en">Usage</span></span>
-                </div>
-                <div class="wn-nav-trace mono"><span>?view=overview</span><svg class="ico ico-12" aria-hidden="true"><use href="#i-arrow-right"></use></svg><span>#/overview</span></div>
-              </div>
-              <div class="wn-nav-pane" data-wn-nav-pane="bot">
-                <div class="wn-nav-top">
-                  <strong class="wn-nav-title"><span lang="en">Bot</span></strong>
-                  <span class="wn-pill mono">5 pages · 2 tabs max</span>
-                </div>
-                <div class="wn-nav-chips">
-                  <span class="wn-page-chip"><span lang="en">Bots &amp; Data</span></span>
-                  <span class="wn-page-chip"><span lang="en">Skills</span></span>
-                  <span class="wn-page-chip"><span lang="en">Apps</span></span>
-                  <span class="wn-page-chip"><span lang="en">Prompts</span></span>
-                  <span class="wn-page-chip">Webhook</span>
-                </div>
-                <div class="wn-nav-trace mono"><span>?view=sharing</span><svg class="ico ico-12" aria-hidden="true"><use href="#i-arrow-right"></use></svg><span>#/bots/sharing</span></div>
-              </div>
-              <div class="wn-nav-pane" data-wn-nav-pane="devices">
-                <div class="wn-nav-top">
-                  <strong class="wn-nav-title"><span lang="en">Computers &amp; Devices</span></strong>
-                  <span class="wn-pill mono">5 pages · ≤2 tabs</span>
-                </div>
-                <div class="wn-nav-chips">
-                  <span class="wn-page-chip"><span lang="en">Devices</span></span>
-                  <span class="wn-page-chip"><span lang="en">Push</span></span>
-                  <span class="wn-page-chip"><span lang="en">Access</span></span>
-                  <span class="wn-page-chip is-accent"><span lang="en">Execution</span></span>
-                  <span class="wn-page-chip"><span lang="en">Federation</span></span>
-                </div>
-                <div class="wn-nav-trace mono"><span>?view=execution</span><svg class="ico ico-12" aria-hidden="true"><use href="#i-arrow-right"></use></svg><span>#/execution</span></div>
-              </div>
-              <div class="wn-nav-pane" data-wn-nav-pane="models">
-                <div class="wn-nav-top">
-                  <strong class="wn-nav-title"><span lang="en">Models &amp; External</span></strong>
-                  <span class="wn-pill mono">6 pages · split</span>
-                </div>
-                <div class="wn-nav-chips">
-                  <span class="wn-page-chip"><span lang="en">Models</span></span>
-                  <span class="wn-page-chip is-accent"><span lang="en">Voice</span><b>L1</b></span>
-                  <span class="wn-page-chip is-accent"><span lang="en">Media</span><b>L1</b></span>
-                  <span class="wn-page-chip is-accent"><span lang="en">Web Tools</span><b>L1</b></span>
-                  <span class="wn-page-chip"><span lang="en">Web</span></span>
-                  <span class="wn-page-chip"><span lang="en">Updates</span></span>
-                </div>
-                <div class="wn-nav-trace mono"><span>?view=speech</span><svg class="ico ico-12" aria-hidden="true"><use href="#i-arrow-right"></use></svg><span>#/speech</span></div>
-              </div>
-              <div class="wn-nav-pane" data-wn-nav-pane="system">
-                <div class="wn-nav-top">
-                  <strong class="wn-nav-title"><span lang="en">System</span></strong>
-                  <span class="wn-pill mono">6 pages · role-locked</span>
-                </div>
-                <div class="wn-nav-chips">
-                  <span class="wn-page-chip is-accent"><span lang="en">Users</span><b>L1</b></span>
-                  <span class="wn-page-chip"><span lang="en">Account</span></span>
-                  <span class="wn-page-chip"><span lang="en">System</span></span>
-                  <span class="wn-page-chip"><span lang="en">Diagnostics</span></span>
-                  <span class="wn-page-chip"><span lang="en">Backup</span></span>
-                  <span class="wn-page-chip"><span lang="en">Logs</span></span>
-                </div>
-                <div class="wn-nav-trace mono"><span>member /users</span><svg class="ico ico-12" aria-hidden="true"><use href="#i-arrow-right"></use></svg><span>403 ADMIN_ONLY</span></div>
-              </div>
-            </div>
-          </div>
-        </article>
-
-        <!-- 12-03 B · Multi-Box registry & no-box -->
-        <article class="bento-card v4-side reveal">
-          <header class="bento-head">
-            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-cpu"></use></svg></span>
-            <span class="bento-tag mono">Multi-Box</span>
-          </header>
-          <h3><span lang="en">Multi-Box registry, per-Bot routing &amp; no-box mode</span></h3>
-          <p><span lang="en">Register multiple <code>local</code> / <code>instabox</code> / <code>remote</code> backends in <code>boxes.json</code> (with strict redaction) and bind <code>executionBoxId</code> per Bot. Unavailable targets return <code>503 E_BOX_UNAVAILABLE</code> without silent fallback, while <code>none</code> runs locally without a box.</span></p>
-          <div class="wn-widget wn-box-demo" id="wnBoxDemo" role="region" aria-label="Multi-Box routing demo">
-            <div class="wn-seg-bar" role="group" aria-label="executionBoxId">
-              <button type="button" class="wn-seg-btn is-active" data-wn-box="local" aria-pressed="true">local</button>
-              <button type="button" class="wn-seg-btn" data-wn-box="instabox" aria-pressed="false">instabox</button>
-              <button type="button" class="wn-seg-btn" data-wn-box="none" aria-pressed="false">none</button>
-              <button type="button" class="wn-seg-btn" data-wn-box="offline" aria-pressed="false">offline</button>
-            </div>
-            <div class="wn-box-pipe mono">
-              <span class="wn-node">Bot</span>
-              <span class="wn-wire"><i></i></span>
-              <span class="wn-node">box-router</span>
-              <span class="wn-wire"><i></i></span>
-              <span class="wn-node is-target" data-wn-box-target>local-box</span>
-            </div>
-            <div class="wn-status-pane is-active mono" data-wn-box-pane="local"><i class="wn-dot is-ok"></i><span>200 OK · local-box (VNC :6081)</span></div>
-            <div class="wn-status-pane mono" data-wn-box-pane="instabox"><i class="wn-dot is-ok"></i><span>200 OK · instabox-cloud (:18443)</span></div>
-            <div class="wn-status-pane mono" data-wn-box-pane="none"><i class="wn-dot is-muted"></i><span>Local exec · desktop → 400 E_NO_BOX</span></div>
-            <div class="wn-status-pane mono" data-wn-box-pane="offline"><i class="wn-dot is-warn"></i><span>503 E_BOX_UNAVAILABLE · no fallback</span></div>
-          </div>
-        </article>
-
-        <!-- 12-03 C · Image & context latency -->
-        <article class="bento-card v4-wide reveal">
-          <header class="bento-head">
-            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-zap"></use></svg></span>
-            <span class="bento-tag mono">Latency &amp; Cache</span>
-          </header>
-          <h3><span lang="en">Lower image &amp; long-context latency</span></h3>
-          <p><span lang="en">Reads PNG/JPEG/GIF/WebP header dimensions to downscale high-res Retina PNGs, picks the smaller PNG/JPEG encoding, prunes superseding snapshots and oversized tool outputs in batches, stays strictly append-only until cache rebuild pays off, and scopes OpenAI Chat reasoning replay to the active turn.</span></p>
-          <div class="wn-widget wn-ctx-demo" id="wnCtxDemo" role="region" aria-label="Image compression and prefix KV reuse comparison">
-            <div class="wn-ctx-head">
-              <div class="wn-seg-bar" role="group" aria-label="Context mode">
-                <button type="button" class="wn-seg-btn is-active" data-wn-ctx="opt" aria-pressed="true"><span lang="en">After</span></button>
-                <button type="button" class="wn-seg-btn" data-wn-ctx="raw" aria-pressed="false"><span lang="en">Before</span></button>
-              </div>
-              <span class="wn-pill mono wn-ctx-badge" data-wn-ctx-pane="opt" data-active="true">KV HIT · append-only</span>
-              <span class="wn-pill mono wn-ctx-badge" data-wn-ctx-pane="raw" data-active="false">Cache rebuild · heavy</span>
-            </div>
-            <div class="wn-ctx-track" aria-hidden="true">
-              <span class="wn-ctx-blk is-prefix mono"><span lang="en">Prefix KV</span></span>
-              <span class="wn-ctx-blk is-snap mono"><span lang="en">Snaps×4</span></span>
-              <span class="wn-ctx-blk is-img mono">1024/q72</span>
-            </div>
-            <div class="wn-ctx-metrics mono">
-              <div class="wn-ctx-row is-active" data-wn-ctx-pane="opt">
-                <span>Retina PNG → JPEG: <b>3.2 MB → 118 KB</b></span>
-                <span class="wn-ctx-good"><span lang="en">94% KV hit</span></span>
-              </div>
-              <div class="wn-ctx-row" data-wn-ctx-pane="raw">
-                <span>Retina 2880×1800: <b>3.2 MB · 6400 tok</b></span>
-                <span class="wn-ctx-warn"><span lang="en">Full re-prefill</span></span>
-              </div>
-            </div>
-          </div>
-        </article>
-
-        <!-- 12-03 D · Hardened container hint & clients -->
-        <article class="bento-card v4-side reveal">
-          <header class="bento-head">
-            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-wrench"></use></svg></span>
-            <span class="bento-tag mono">Container &amp; Clients</span>
-          </header>
-          <h3><span lang="en">Quiet hardened container hint &amp; client fixes</span></h3>
-          <p><span lang="en">Missing Docker CLI in hardened containers now renders a neutral info card with expandable setup steps (plus opt-in <code>--with-docker-cli</code>); desktop delays suggestion cleanup by 180 ms on brief blur; Android 1.27.0 bypasses cloud auth for auto-review preference RPCs and fixes the Companion build.</span></p>
-          <div class="wn-widget wn-hint-demo" id="wnHintDemo" role="region" aria-label="Container hint and client fixes">
-            <button type="button" class="wn-hint-toggle" aria-expanded="false">
-              <svg class="ico ico-14" aria-hidden="true"><use href="#i-info"></use></svg>
-              <span><span lang="en">Host does not manage Boxes directly by default</span></span>
-              <svg class="ico ico-14 wn-hint-chev" aria-hidden="true"><use href="#i-chevron-down"></use></svg>
-            </button>
-            <div class="wn-hint-body" hidden>
-              <ul class="wn-hint-opts mono">
-                <li><span>1.</span> ROKBOT_BOX_MANAGER_URL</li>
-                <li><span>2.</span> <span lang="en">Host source mode</span></li>
-                <li><span>3.</span> build-docker.py --with-docker-cli</li>
-              </ul>
-            </div>
-            <div class="wn-hint-foot mono">
-              <span><i class="wn-dot is-ok"></i>Blur guard · 180 ms</span>
-              <span><i class="wn-dot is-ok"></i>Android 1.27 RPC</span>
-            </div>
-          </div>
-        </article>
-      </div>
-
-      <div class="release-strip reveal">
-        <span class="release-strip-label"><span lang="en">Merged PRs</span></span>
-        <span class="release-strip-items">
-          <span><svg class="ico ico-14" aria-hidden="true"><use href="#i-layout-grid"></use></svg><span lang="en">Admin nav &amp; polish (#147, #149)</span></span>
-          <span><svg class="ico ico-14" aria-hidden="true"><use href="#i-cpu"></use></svg><span lang="en">Multi-Box (#150) &amp; perf (#151)</span></span>
-          <span><svg class="ico ico-14" aria-hidden="true"><use href="#i-wrench"></use></svg><span lang="en">Container (#148) &amp; clients (#125/#146/#155)</span></span>
-        </span>
-        <a class="link-ico" href="https://github.com/hongfaqiu/rokbot/blob/main/docs/releases/2026-12-03.md" rel="noopener"><span lang="en">Full release notes</span><svg class="ico ico-14" aria-hidden="true"><use href="#i-arrow-up-right"></use></svg></a>
-      </div>
-    </div>
-  </section>
-
-  <!-- ==================== WHAT'S NEW (2026-12-01) — BENTO ==================== -->
-  <!-- Shipped on main up to 3f9a81c (tag v2026.12.01). -->
-  <section class="section whatsnew-section" id="whatsnew-1201" aria-labelledby="whatsnew1201Heading">
-    <div class="container">
-      <div class="section-head">
-        <span class="section-kicker">What’s new · 2026-12-01</span>
-        <h2 id="whatsnew1201Heading"><span lang="en">Dec 1: auto-approve with a paper trail, and generated images no longer vanish</span></h2>
-        <p>
-          
-          <span lang="en">Auto-review can settle approval cards by rule and keeps an audit log; images a Bot generates now land in the chat through every patch; a failed library or skill sync no longer drags the whole turn down. The admin console gains Runtime diagnostics and Backup &amp; restore, webhook events run per Bot in parallel, and usage report pages stop re-summing the range.</span>
-        </p>
-      </div>
-
-      <div class="bento bento-v4">
-        <article class="bento-card v4-wide reveal">
-          <header class="bento-head">
-            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-shield-check"></use></svg></span>
-            <span class="bento-tag mono">Auto-approve</span>
-          </header>
-          <h3><span lang="en">Approval cards settle by rule, every step on record</span></h3>
-          <p><span lang="en">Write allow rules for auto-review that match on surface, tool kind, decision and target, in one of three modes: off, log only, or apply. Every automatic settlement is written to an audit log, and “always allow” on a card only covers that one exact action on that one Bot for 24 hours. A fleet of always-on Bots no longer needs someone clicking Approve all day.</span></p>
-          <div class="wn-widget wn-approve-demo" id="wnApproveDemo" role="region" aria-label="Auto-approve rule mode demo">
-            <div class="wn-seg-bar" role="group" aria-label="Rule mode">
-              <button type="button" class="wn-seg-btn" data-wn-mode="off" aria-pressed="false"><span lang="en">Off</span></button>
-              <button type="button" class="wn-seg-btn" data-wn-mode="log" aria-pressed="false"><span lang="en">Log only</span></button>
-              <button type="button" class="wn-seg-btn is-active" data-wn-mode="apply" aria-pressed="true"><span lang="en">Apply</span></button>
-            </div>
-            <div class="wn-approve-card">
-              <div class="wn-approve-cmd mono"><span>shell · git status</span><b class="wn-pill">24h scoped</b></div>
-              <div class="wn-approve-res mono is-active" data-wn-mode-pane="apply"><i class="wn-dot is-ok"></i><span>AUTO_ALLOW · rule #2 · audit #418</span></div>
-              <div class="wn-approve-res mono" data-wn-mode-pane="log"><i class="wn-dot is-warn"></i><span>DRY_RUN · matched rule #2 · logged</span></div>
-              <div class="wn-approve-res mono" data-wn-mode-pane="off"><i class="wn-dot is-muted"></i><span>PENDING · awaiting manual tap</span></div>
-            </div>
-          </div>
-        </article>
-
-        <article class="bento-card v4-side reveal">
-          <header class="bento-head">
-            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-image"></use></svg></span>
-            <span class="bento-tag mono">Image delivery</span>
-          </header>
-          <h3><span lang="en">Generated images always reach the chat</span></h3>
-          <p><span lang="en">Image delivery now ships in every recipe patch: writing the file, attaching it to the chat and reporting failures behave the same on every client, and a failure names the stage where it broke instead of just showing “no result”.</span></p>
-          <div class="wn-widget wn-img-demo" id="wnImgDemo" role="region" aria-label="Image delivery pipeline demo">
-            <div class="wn-seg-bar" role="group" aria-label="Delivery outcome">
-              <button type="button" class="wn-seg-btn is-active" data-wn-img="ok" aria-pressed="true"><span lang="en">Delivered</span></button>
-              <button type="button" class="wn-seg-btn" data-wn-img="err" aria-pressed="false"><span lang="en">Stage error</span></button>
-            </div>
-            <div class="wn-img-pipe mono">
-              <span class="wn-pipe-step is-ok"><span lang="en">Write</span></span>
-              <svg class="ico ico-12" aria-hidden="true"><use href="#i-arrow-right"></use></svg>
-              <span class="wn-pipe-step" data-wn-img-attach><span lang="en">Attach</span></span>
-              <svg class="ico ico-12" aria-hidden="true"><use href="#i-arrow-right"></use></svg>
-              <span class="wn-pipe-step" data-wn-img-chat><span lang="en">Chat</span></span>
-            </div>
-            <div class="wn-status-pane is-active mono" data-wn-img-pane="ok"><i class="wn-dot is-ok"></i><span>poster.png → chat attachment ready</span></div>
-            <div class="wn-status-pane mono" data-wn-img-pane="err"><i class="wn-dot is-warn"></i><span>attach failed: 413 payload too large</span></div>
-          </div>
-        </article>
-
-        <article class="bento-card v4-third reveal">
-          <header class="bento-head">
-            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-folder"></use></svg></span>
-            <span class="bento-tag mono">Library sync</span>
-          </header>
-          <h3><span lang="en">Library sync survives a flaky link</span></h3>
-          <p><span lang="en">Bot library and skill sync upload only what changed, each sync is bounded by a timeout and every file is hashed once; when a sync fails the turn keeps going instead of stalling.</span></p>
-          <div class="wn-widget wn-sync-demo" aria-hidden="true">
-            <div class="wn-sync-row mono"><span>guide.md</span><span class="wn-sync-skip">unchanged · skip</span></div>
-            <div class="wn-sync-row mono"><span>notes.md</span><span class="wn-sync-up">Δ upload</span></div>
-            <div class="wn-sync-bar"><i></i></div>
-            <div class="wn-sync-foot mono"><span>hash ×1 · timeout 12s</span><b>turn ok</b></div>
-          </div>
-        </article>
-
-        <article class="bento-card v4-third reveal">
-          <header class="bento-head">
-            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-gauge"></use></svg></span>
-            <span class="bento-tag mono">Usage</span>
-          </header>
-          <h3><span lang="en">Report pages keep their sums</span></h3>
-          <p><span lang="en">Paging through one range reuses the sums and trend already worked out and only re-folds when the data actually changed, so big ledgers page faster while the numbers match a fresh read exactly.</span></p>
-          <div class="wn-widget wn-fold-demo" id="wnFoldDemo" role="region" aria-label="Usage pagination cache demo">
-            <div class="wn-fold-top mono">
-              <span>4.64M tok · 94% cache</span>
-              <span class="wn-pill wn-fold-pill">SUM CACHED</span>
-            </div>
-            <div class="wn-fold-rows mono">
-              <div class="wn-fold-page is-active" data-wn-page-pane="1">
-                <span>#101 · sonnet-4.6 · 1.2s</span><span>#102 · haiku-4.5 · 0.4s</span>
-              </div>
-              <div class="wn-fold-page" data-wn-page-pane="2">
-                <span>#103 · gpt-5.1 · 1.6s</span><span>#104 · deepseek-v4 · 0.9s</span>
-              </div>
-              <div class="wn-fold-page" data-wn-page-pane="3">
-                <span>#105 · sonnet-4.6 · 1.1s</span><span>#106 · haiku-4.5 · 0.3s</span>
-              </div>
-            </div>
-            <div class="wn-fold-pager" role="group" aria-label="Page">
-              <span class="mono wn-fold-lbl"><span lang="en">Page</span></span>
-              <button type="button" class="wn-page-btn is-active" data-wn-page="1" aria-pressed="true">1</button>
-              <button type="button" class="wn-page-btn" data-wn-page="2" aria-pressed="false">2</button>
-              <button type="button" class="wn-page-btn" data-wn-page="3" aria-pressed="false">3</button>
-            </div>
-          </div>
-        </article>
-
-        <article class="bento-card v4-third reveal">
-          <header class="bento-head">
-            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-file-text"></use></svg></span>
-            <span class="bento-tag mono">Diagnostics</span>
-          </header>
-          <h3><span lang="en">Runtime diagnostics and redacted backups</span></h3>
-          <p><span lang="en">System settings and logs gains Runtime diagnostics and Backup &amp; restore: the first lists runtime state, disk and health checks read-only, the second exports a config snapshot section by section and never includes keys, passwords or session credentials.</span></p>
-          <div class="wn-widget wn-diag-demo" id="wnDiagDemo" role="region" aria-label="Runtime diagnostics and config snapshot toggle">
-            <div class="wn-seg-bar" role="group" aria-label="View">
-              <button type="button" class="wn-seg-btn is-active" data-wn-diag="health" aria-pressed="true"><span lang="en">Diagnostics</span></button>
-              <button type="button" class="wn-seg-btn" data-wn-diag="backup" aria-pressed="false"><span lang="en">Backup</span></button>
-            </div>
-            <div class="wn-diag-pane is-active mono" data-wn-diag-pane="health">
-              <div><span>Host runtime</span><b class="wn-ok-txt">ready</b></div>
-              <div><span>Disk free</span><b>42.8 GB</b></div>
-              <div><span>Box check</span><b class="wn-ok-txt">healthy</b></div>
-            </div>
-            <div class="wn-diag-pane mono" data-wn-diag-pane="backup">
-              <div class="wn-snap-chips"><span>✓ Skills</span><span>✓ Prompts</span><span>✓ Hooks</span></div>
-              <div class="wn-redacted"><svg class="ico ico-12" aria-hidden="true"><use href="#i-lock"></use></svg><span>API keys &amp; passwords omitted</span></div>
-            </div>
-          </div>
-        </article>
-      </div>
-
-      <div class="release-strip reveal">
-        <span class="release-strip-label"><span lang="en">Also fixed</span></span>
-        <span class="release-strip-items">
-          <span><svg class="ico ico-14" aria-hidden="true"><use href="#i-zap"></use></svg><span lang="en">Webhook events of different Bots run in parallel</span></span>
-          <span><svg class="ico ico-14" aria-hidden="true"><use href="#i-monitor"></use></svg><span lang="en">The Bot computer viewer reaches the right desktop</span></span>
-          <span><svg class="ico ico-14" aria-hidden="true"><use href="#i-bot"></use></svg><span lang="en">Long Bot lists load without timing out, avatars arrive lighter</span></span>
-          <span><svg class="ico ico-14" aria-hidden="true"><use href="#i-upload"></use></svg><span lang="en">Room attachments reach every group member</span></span>
-          <span><svg class="ico ico-14" aria-hidden="true"><use href="#i-plat-android"></use></svg><span lang="en">Android video fullscreen and call hang-up fixed</span></span>
-          <span><svg class="ico ico-14" aria-hidden="true"><use href="#i-rotate-cw"></use></svg><span lang="en">Steadier desktop updates; async failures show in the Bot error tray</span></span>
-        </span>
-        <a class="link-ico" href="https://github.com/hongfaqiu/rokbot/blob/main/docs/releases/2026-11-30.md" rel="noopener"><span lang="en">Full release notes</span><svg class="ico ico-14" aria-hidden="true"><use href="#i-arrow-up-right"></use></svg></a>
-      </div>
-    </div>
-  </section>
-
-  <!-- ==================== WHAT'S NEW (2026-11-27) — BENTO ==================== -->
-  <section class="section whatsnew-section" id="whatsnew-1127" aria-labelledby="whatsnew1127Heading">
-    <div class="container">
-      <div class="section-head">
-        <span class="section-kicker">What’s new · 2026-11-27</span>
-        <h2 id="whatsnew1127Heading"><span lang="en">Fourth drop: canvas, usage, migration and a CLI</span></h2>
-        <p>
-          
-          <span lang="en">Canvases open in the app and can be shared publicly, usage reports on every client, one-step migration from Grok Bot, faster suggestions with inline completion, a paged admin console and the new rokbot CLI. Desktop and web 1.3.3, Android 1.26.0-rokbot.11.</span>
-        </p>
-      </div>
-
-      <div class="bento bento-v4">
-        <!-- V4 A · Suggestions v4 -->
-        <article class="bento-card v4-wide reveal">
-          <header class="bento-head">
-            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-sparkles"></use></svg></span>
-            <span class="bento-tag mono">Suggestions v4</span>
-          </header>
-          <h3><span lang="en">Suggestions: 12x faster, and they finish your sentence</span></h3>
-          <p><span lang="en">Suggestions are kept per Bot and prefetched after each reply; as you type, ghost text offers the rest of the sentence. Press Tab to accept, IME-aware.</span></p>
-          <div class="ghost-input mono" aria-hidden="true"><span class="ghost-typed"><span lang="en">Turn this report</span></span><span class="ghost-rest"><span lang="en">&nbsp;into a three-point summary</span></span><span class="ghost-key">Tab</span></div>
-          <div class="v4-stat" aria-hidden="true">
-            <div><span class="mono v4-stat-old">~1960 ms</span><svg class="ico ico-14"><use href="#i-arrow-right"></use></svg><span class="mono v4-stat-new">~165 ms</span></div>
-            <span><span lang="en">from composer focus to suggestions</span></span>
-          </div>
-        </article>
-
-        <!-- V4 B · Canvas -->
-        <article class="bento-card v4-side reveal">
-          <header class="bento-head">
-            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-layout-grid"></use></svg></span>
-            <span class="bento-tag mono">Canvas</span>
-          </header>
-          <h3><span lang="en">Canvas: opens in the app, private by default</span></h3>
-          <p><span lang="en">Pages your Bots write are hosted by your Host and open inside every client. Share publicly when you want; unsharing kills the link at once. Bot details list all of its canvases.</span></p>
-          <div class="share-mock" aria-hidden="true">
-            <div><svg class="ico ico-14"><use href="#i-lock"></use></svg><span lang="en">Private</span><b class="mono">/canvas/app/…</b></div>
-            <div class="is-on"><svg class="ico ico-14"><use href="#i-globe"></use></svg><span lang="en">Shared</span><b class="mono">/canvas/7f3c…</b></div>
-          </div>
-        </article>
-
-        <!-- V4 C · Usage -->
-        <article class="bento-card v4-third reveal">
-          <header class="bento-head">
-            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-gauge"></use></svg></span>
-            <span class="bento-tag mono">Usage</span>
-          </header>
-          <h3><span lang="en">Usage reports on every client</span></h3>
-          <p><span lang="en">Every model call records its model, Bot, duration and status. Filter by range, see trends and requests, export CSV.</span></p>
-          <div class="usage-bars" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
-        </article>
-
-        <!-- V4 D · Migration -->
-        <article class="bento-card v4-third reveal">
-          <header class="bento-head">
-            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-upload"></use></svg></span>
-            <span class="bento-tag mono">Migrate</span>
-          </header>
-          <h3><span lang="en">Migrate from Grok Bot</span></h3>
-          <p><span lang="en">Bring Bots, instructions, memories, skills, routines and chats along. Preview, then import; reruns never duplicate.</span></p>
-          <ol class="step-list mono" aria-hidden="true"><li><span>01</span><span lang="en">Read local data or export</span></li><li><span>02</span><span lang="en">Preview</span></li><li><span>03</span><span lang="en">Import</span></li></ol>
-        </article>
-
-        <!-- V4 E · CLI -->
-        <article class="bento-card v4-third reveal">
-          <header class="bento-head">
-            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-terminal"></use></svg></span>
-            <span class="bento-tag mono">rokbot CLI</span>
-          </header>
-          <h3><span lang="en">One command for operations</span></h3>
-          <p><span lang="en">Deploy, set up the admin, check the environment, update, roll back and pack. Node.js 20+ only.</span></p>
-          <pre class="cli-mock mono" aria-hidden="true"><span>$ npx rokbot doctor</span>
-<span>$ npx rokbot init</span>
-<span>$ npx rokbot up</span></pre>
-        </article>
-
-        <!-- V4 F · Admin pages -->
-        <article class="bento-card v4-half reveal">
-          <header class="bento-head">
-            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-layers"></use></svg></span>
-            <span class="bento-tag mono">Admin console</span>
-          </header>
-          <h3><span lang="en">A paged admin console</span></h3>
-          <p><span lang="en">Overview, Models, Usage, Clients, Devices, Bots, Account and System each get a page with left-hand navigation and their own modules; old links redirect.</span></p>
-        </article>
-
-        <!-- V4 G · Android + license -->
-        <article class="bento-card v4-half reveal">
-          <header class="bento-head">
-            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-plat-android"></use></svg></span>
-            <span class="bento-tag mono">1.26.0-rokbot.11</span>
-          </header>
-          <h3><span lang="en">Steadier Android cold starts, one sharp splash logo</span></h3>
-          <p><span lang="en">Fixes a cold-start crash, and the splash shows a sharp RokBot logo from the first frame. Licensing moves to the RokBot Noncommercial License 1.0, with the upstream ProkBot license kept as is.</span></p>
-        </article>
-      </div>
-
-      <p class="bento-sublabel mono"><span lang="en">Earlier drops the same day</span></p>
-
-      <div class="bento">
-        <!-- A · Suggestions v2 -->
-        <article class="bento-card bento-a reveal">
-          <header class="bento-head">
-            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-sparkles"></use></svg></span>
-            <span class="bento-tag mono">Suggestions v2</span>
-          </header>
-          <h3><span lang="en">Suggestions v2: shows on focus, sends on tap</span></h3>
-          <p><span lang="en">With history, a model writes suggestions from the live context; empty chats show only your quick phrases. Don’t want model calls? Turn off AI suggestions.</span></p>
-
-          <div class="sugg-demo" aria-hidden="true">
-            <div class="sugg-msg sugg-msg-user"><span lang="en">Why do suggestions always show the same text?</span></div>
-            <div class="sugg-msg sugg-msg-bot"><span lang="en">Found it: the default route used high effort and timed out. Timeout relaxed, lowest effort applied.</span></div>
-            <div class="sugg-msg sugg-msg-sent"><span lang="en">Add unit tests too</span></div>
-            <div class="sugg-chips">
-              <span class="sugg-chip is-phrase"><svg class="ico ico-12"><use href="#i-zap"></use></svg><span lang="en">Continue</span></span>
-              <span class="sugg-chip is-phrase"><svg class="ico ico-12"><use href="#i-zap"></use></svg><span lang="en">Summarize</span></span>
-              <span class="sugg-chip is-ai is-pick"><svg class="ico ico-12"><use href="#i-sparkles"></use></svg><span lang="en">Add unit tests too</span></span>
-              <span class="sugg-chip is-ai"><svg class="ico ico-12"><use href="#i-sparkles"></use></svg><span lang="en">Show the updated API docs</span></span>
-            </div>
-            <div class="sugg-input"><span class="sugg-caret"></span><span class="sugg-ph"><span lang="en">Message Engineer…</span></span><span class="sugg-send"><svg class="ico ico-14"><use href="#i-send"></use></svg></span></div>
-          </div>
-
-          <ul class="bento-points">
-            <li><svg class="ico ico-14" aria-hidden="true"><use href="#i-check"></use></svg><span lang="en">Master switch plus a separate AI-generation switch</span></li>
-            <li><svg class="ico ico-14" aria-hidden="true"><use href="#i-check"></use></svg><span lang="en">Custom quick phrases live on the Host and sync to desktop, web and Android</span></li>
-            <li><svg class="ico ico-14" aria-hidden="true"><use href="#i-check"></use></svg><span lang="en">Tap to send instantly; only visible while the composer is focused</span></li>
-          </ul>
-        </article>
-
-        <!-- B · Android create group -->
-        <article class="bento-card bento-b reveal">
-          <header class="bento-head">
-            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-users"></use></svg></span>
-            <span class="bento-tag mono">Android · New Group</span>
-          </header>
-          <h3><span lang="en">Android group chats, desktop-identical</span></h3>
-          <p><span lang="en">One screen, a “To:” recipient bar, up to 6 Bots, create a Bot inline. Same auto-naming as desktop, and failures roll back cleanly.</span></p>
-          <div class="bento-phone">
-            <div class="phone-bezel">
-              <img class="th-light" src="/img/android-create-group.webp" width="540" height="1200" loading="lazy" decoding="async" alt="Android New Group: 3 Bots selected in the top To bar">
-              <img class="th-dark" src="/img/android-create-group-dark.webp" width="540" height="1200" loading="lazy" decoding="async" alt="Android New Group dark mode UI">
-            </div>
-          </div>
-        </article>
-
-        <!-- C · RokBot pickers -->
-        <article class="bento-card bento-c reveal">
-          <header class="bento-head">
-            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-chevrons-up-down"></use></svg></span>
-            <span class="bento-tag mono">Pickers</span>
-          </header>
-          <h3><span lang="en">Pickers in RokBot’s own style</span></h3>
-          <p><span lang="en">Native selects in default, scenario and per-Bot routes are gone: the web admin gets a matching drop-down menu, Android gets a bottom sheet — tuned for light and dark.</span></p>
-          <div class="picker-stage">
-            <div class="browser-frame picker-web">
-              <div class="win-bar"><span class="win-dots"><i></i><i></i><i></i></span><span class="win-title mono">:18080/admin?view=model</span></div>
-              <img class="th-light" src="/img/admin-model-select-light.webp" width="1400" height="984" loading="lazy" decoding="async" alt="Admin Console scenario model picker (light theme)">
-              <img class="th-dark" src="/img/admin-model-select-dark.webp" width="1400" height="984" loading="lazy" decoding="async" alt="Admin Console scenario model picker (dark theme)">
-            </div>
-            <div class="phone-bezel picker-phone">
-              <img class="th-light" src="/img/android-model-sheet-light.webp" width="540" height="1200" loading="lazy" decoding="async" alt="Android model profile bottom-sheet picker (light theme)">
-              <img class="th-dark" src="/img/android-model-sheet-dark.webp" width="540" height="1200" loading="lazy" decoding="async" alt="Android model profile bottom-sheet picker (dark theme)">
-            </div>
-          </div>
-        </article>
-
-        <!-- D · Self-management tools -->
-        <article class="bento-card bento-d reveal">
-          <header class="bento-head">
-            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-wrench"></use></svg></span>
-            <span class="bento-tag mono">Self-hosted tools</span>
-          </header>
-          <h3><span lang="en">Bots manage themselves again</span></h3>
-          <p><span lang="en">Self-hosted Hosts now ship every self-management tool, so Bots can update memory, tune routines, edit profile and skills, and spawn new agents.</span></p>
-          <ul class="tool-grid">
-            <li style="--i:0"><svg class="ico ico-14" aria-hidden="true"><use href="#i-brain"></use></svg><span lang="en">Memory</span></li>
-            <li style="--i:1"><svg class="ico ico-14" aria-hidden="true"><use href="#i-calendar-clock"></use></svg><span lang="en">Routines</span></li>
-            <li style="--i:2"><svg class="ico ico-14" aria-hidden="true"><use href="#i-list-check"></use></svg><span class="mono">Tracked Tasks</span></li>
-            <li style="--i:3"><svg class="ico ico-14" aria-hidden="true"><use href="#i-user-pen"></use></svg><span class="mono">UpdateProfile</span></li>
-            <li style="--i:4"><svg class="ico ico-14" aria-hidden="true"><use href="#i-file-text"></use></svg><span class="mono">UpdateSkill</span></li>
-            <li style="--i:5"><svg class="ico ico-14" aria-hidden="true"><use href="#i-bot"></use></svg><span class="mono">CreateAgent</span></li>
-            <li style="--i:6"><svg class="ico ico-14" aria-hidden="true"><use href="#i-gauge"></use></svg><span class="mono">SetEffort</span></li>
-            <li style="--i:7"><svg class="ico ico-14" aria-hidden="true"><use href="#i-form"></use></svg><span class="mono">RequestUserForm</span></li>
-          </ul>
-          <p class="bento-note"><svg class="ico ico-14" aria-hidden="true"><use href="#i-check-circle"></use></svg><span lang="en">Fixed empty Tracked Tasks results: progress and output now show up correctly.</span></p>
-        </article>
-
-        <!-- E · Desktop 1.3.1 -->
-        <article class="bento-card bento-e reveal">
-          <header class="bento-head">
-            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-rotate-cw"></use></svg></span>
-            <span class="bento-tag mono">Desktop 1.3.1</span>
-          </header>
-          <h3><span lang="en">Desktop 1.3.1, auto-updating</span></h3>
-          <p><span lang="en">Bumped to 1.3.1 so existing 1.3.0 installs on macOS, Windows and Linux get the update offer from your Host.</span></p>
-          <div class="update-mock" aria-hidden="true">
-            <div class="update-row"><span class="mono">1.3.0</span><svg class="ico ico-14"><use href="#i-arrow-right"></use></svg><span class="mono strong">1.3.1</span><span class="update-state"><i></i><span lang="en">Updating</span></span></div>
-            <div class="update-bar"><i></i></div>
-            <div class="update-meta mono"><span>ASAR delta</span><span>SHA-256 verified</span></div>
-          </div>
-        </article>
-
-        <!-- F · Android signing -->
-        <article class="bento-card bento-f reveal">
-          <header class="bento-head">
-            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-badge-check"></use></svg></span>
-            <span class="bento-tag mono">1.26.0-rokbot.10</span>
-          </header>
-          <h3><span lang="en">Official Android signing, in-place upgrades</span></h3>
-          <p><span lang="en">Release builds always use the RokBot signing certificate; a missing or mismatched key fails the build instead of producing an APK that can’t upgrade.</span></p>
-          <div class="cert-mock mono" aria-hidden="true">
-            <div><span>installed</span><b>9F:2A:…:C4:71</b></div>
-            <div><span>update</span><b>9F:2A:…:C4:71</b></div>
-            <div class="cert-ok"><svg class="ico ico-13"><use href="#i-check"></use></svg><span lang="en">Certificate match · upgrade in place</span></div>
-          </div>
-        </article>
-
-        <!-- G · No size limit -->
-        <article class="bento-card bento-g reveal">
-          <header class="bento-head">
-            <span class="bento-ico" aria-hidden="true"><svg class="ico ico-16"><use href="#i-upload"></use></svg></span>
-            <span class="bento-tag mono">Streaming copy</span>
-          </header>
-          <h3><span lang="en">No more single-file size limit</span></h3>
-          <p><span lang="en">Copies between your computer and the Bot workspace now stream in chunks. Need a cap? Set <code>ROKBOT_MAX_TRANSFER_BYTES</code>.</span></p>
-          <div class="stream-mock" aria-hidden="true">
-            <span class="mono">dataset.tar · 4.2 GB</span>
-            <div class="stream-lane"><i></i><i></i><i></i><i></i><i></i><i></i></div>
-            <span class="mono stream-cap">∞</span>
-          </div>
-        </article>
-      </div>
-
-      <div class="release-strip reveal">
-        <span class="release-strip-label"><span lang="en">Earlier that day</span></span>
-        <span class="release-strip-items">
-          <span><svg class="ico ico-14" aria-hidden="true"><use href="#i-plat-linux"></use></svg><span lang="en">Linux desktop x64 / arm64</span></span>
-          <span><svg class="ico ico-14" aria-hidden="true"><use href="#i-cpu"></use></svg><span lang="en">6 per-scenario model routes</span></span>
-          <span><svg class="ico ico-14" aria-hidden="true"><use href="#i-download"></use></svg><span lang="en">Multi-select image download</span></span>
-          <span><svg class="ico ico-14" aria-hidden="true"><use href="#i-layers"></use></svg><span lang="en">Desktop &amp; web on the 1.3.0 baseline</span></span>
-        </span>
-        <a class="link-ico" href="https://github.com/hongfaqiu/rokbot/blob/main/docs/releases/2026-11-27.md" rel="noopener"><span lang="en">Full release notes</span><svg class="ico ico-14" aria-hidden="true"><use href="#i-arrow-up-right"></use></svg></a>
+        <a class="link-ico" href="/en/changelog/" data-href-en="/en/changelog/"><span lang="en">View full changelog</span><svg class="ico ico-14" aria-hidden="true"><use href="#i-arrow-right"></use></svg></a>
       </div>
     </div>
   </section>
@@ -1450,7 +862,7 @@ node web/patchers/patch.mjs --upload http://127.0.0.1:18080</code></pre>
         <h2 id="demosHeading"><span lang="en">Try the real workflows right in your browser</span></h2>
         <p>
           
-          <span lang="en">Five live HTML/CSS/JS recreations of RokBot’s core workflows. Autoplay pauses offscreen and hands control straight to you the moment you click.</span>
+          <span lang="en">Six live HTML/CSS/JS recreations of RokBot’s core workflows (including the experimental in-chat coding drawer). Autoplay pauses offscreen and hands control straight to you the moment you click.</span>
         </p>
       </div>
 
@@ -1475,6 +887,10 @@ node web/patchers/patch.mjs --upload http://127.0.0.1:18080</code></pre>
           <button class="demo-tab" type="button" role="tab" data-demo-tab="auto" aria-selected="false" tabindex="-1">
             <span class="tab-num">05</span>
             <span lang="en">Cron &amp; Webhooks</span>
+          </button>
+          <button class="demo-tab" type="button" role="tab" data-demo-tab="coding" aria-selected="false" tabindex="-1">
+            <span class="tab-num">06</span>
+            <span lang="en">Plugins · In-Chat Drawer</span>
           </button>
         </div>
         <div class="demo-controls">
@@ -1747,6 +1163,117 @@ node web/patchers/patch.mjs --upload http://127.0.0.1:18080</code></pre>
             </div>
           </div>
         </div>
+
+        <!-- ===== DEMO 6: EXPERIMENTAL PLUGINS & IN-CHAT FLOATING CODING DRAWER ===== -->
+        <div class="demo-pane" data-demo-pane="coding">
+          <div class="sim-coding-layout" id="simCodingLayout">
+            <div class="sim-coding-topbar">
+              <div class="sim-coding-title">
+                <span><span lang="en">Plugins Lab · Coding Bot</span></span>
+                <span class="wn-exp-pill"><span lang="en">Experimental</span></span>
+              </div>
+              <span class="mono">rokbot-wt · worktree</span>
+            </div>
+
+            <div class="sim-coding-body">
+              <div class="sim-cmsg-user"><span lang="en">Run Claude Code in a git worktree for unit tests and send the session card</span></div>
+              <div class="sim-cmsg-bot">
+                <div><span lang="en">Session attached. Click the card below to open the floating drawer without leaving chat:</span></div>
+                <div class="sim-orca-card">
+                  <div class="sim-orca-card-head">
+                    <div class="sim-orca-badges">
+                      <span class="sim-orca-engine" id="simOrcaEngineBadge">Claude Code</span>
+                      <span class="sim-orca-branch mono">feat/inpage-drawer</span>
+                      <span class="sim-orca-stats mono">+24 -1</span>
+                    </div>
+                    <button type="button" class="sim-btn is-primary" id="simOrcaOpenBtn">
+                      <span lang="en">Expand Drawer</span>
+                    </button>
+                  </div>
+                  <div class="sim-orca-task">Refine math helpers &amp; add unit test coverage</div>
+                  <div class="sim-orca-foot mono">
+                    <span>worktree · orca-alpha</span>
+                    <span><span lang="en">Experimental (Codex / Claude / Antigravity)</span></span>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="sim-coding-drawer" id="simCodingDrawer" role="dialog" aria-label="In-chat coding session drawer demo">
+              <div class="sim-cd-head">
+                <div class="sim-cd-head-info">
+                  <span class="sim-orca-engine" id="simCdEngineBadge">Claude Code</span>
+                  <span class="sim-orca-branch mono">feat/inpage-drawer</span>
+                  <span class="wn-exp-pill"><span lang="en">Experimental</span></span>
+                </div>
+                <button type="button" class="sim-cd-close" id="simCdCloseBtn" aria-label="Close drawer">×</button>
+              </div>
+              <div class="sim-cd-tabs">
+                <div class="sim-cd-tablist" role="tablist" aria-label="Coding drawer tabs">
+                  <button type="button" class="sim-cd-tab is-active" data-cd-tab="activity"><span lang="en">Activity</span></button>
+                  <button type="button" class="sim-cd-tab" data-cd-tab="diff"><span lang="en">Changes 2</span></button>
+                  <button type="button" class="sim-cd-tab" data-cd-tab="terminal"><span lang="en">Terminal</span></button>
+                </div>
+                <div class="sim-cd-engine-sel" aria-label="Switch engine">
+                  <button type="button" class="sim-cd-eng-btn is-active" data-cd-eng="Claude Code">Claude</button>
+                  <button type="button" class="sim-cd-eng-btn" data-cd-eng="Codex CLI">Codex</button>
+                  <button type="button" class="sim-cd-eng-btn" data-cd-eng="Antigravity">AGY</button>
+                </div>
+              </div>
+              <div class="sim-cd-body">
+                <div class="sim-cd-pane is-active" data-cd-pane="activity">
+                  <div class="sim-cd-tool mono"><span>Read src/math.mjs</span><span class="wn-ok-txt">done</span></div>
+                  <div class="sim-cd-tool mono"><span>Edit test/math.test.mjs</span><span class="wn-ok-txt">done</span></div>
+                  <div class="sim-cd-approval" id="simCdApprovalBox">
+                    <div class="sim-cd-approval-title"><span lang="en">Approval requested: run worktree tests</span></div>
+                    <div class="sim-cd-approval-cmd mono">node --test test/</div>
+                    <div class="sim-cd-approval-btns">
+                      <button type="button" class="sim-btn is-primary" id="simCdApproveBtn"><span lang="en">Allow once</span></button>
+                      <span class="wn-ok-txt mono" id="simCdApprovalStatus" hidden><span lang="en">✓ Approved &amp; passed</span></span>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="sim-cd-pane" data-cd-pane="diff">
+                  <div class="sim-cd-diff-box mono">
+                    <div class="sim-cd-diff-head">
+                      <span>src/math.mjs · +14 -0</span>
+                      <div>
+                        <button type="button" class="sim-btn is-primary" id="simCdCommitBtn"><span lang="en">Commit</span></button>
+                      </div>
+                    </div>
+                    <div class="sim-cd-diff-row is-add">
+                      <button type="button" class="sim-cd-line-btn" id="simCdDiffLineBtn" aria-label="Add inline review comment">+</button>
+                      <span>+ export function multiply(a, b) { return a * b; }</span>
+                    </div>
+                    <div class="sim-cd-comment-box" id="simCdCommentBox" hidden>
+                      
+                      <span lang="en">Inline comment attached · src/math.mjs:4 &quot;Add subtract(a, b) coverage&quot;</span>
+                    </div>
+                  </div>
+                  <div class="wn-ok-txt mono" id="simCdCommitStatus" hidden><span lang="en">✓ Staged &amp; committed to feat/inpage-drawer</span></div>
+                </div>
+
+                <div class="sim-cd-pane" data-cd-pane="terminal">
+                  <div class="sim-action-row">
+                    <button type="button" class="sim-cd-eng-btn" data-cd-cmd="node --test" data-cd-out="$ node --test  →  2 pass, 0 fail (worktree clean)">node --test</button>
+                    <button type="button" class="sim-cd-eng-btn" data-cd-cmd="git status -s" data-cd-out="$ git status -s  →  feat/inpage-drawer · clean">git status -s</button>
+                  </div>
+                  <div class="sim-cd-term mono" id="simCdTermOut">$ node --test  →  2 pass, 0 fail (feat/inpage-drawer)</div>
+                </div>
+              </div>
+              <div class="sim-cd-foot">
+                <span><span lang="en">Stays in chat · switch engine anytime</span></span>
+                <span class="mono">orca-drawer</span>
+              </div>
+            </div>
+
+            <div class="sim-coding-composer">
+              <span><span lang="en">Message Plugins Lab...</span></span>
+              <span class="mono">Esc / ×</span>
+            </div>
+          </div>
+        </div>
       </div>
     </div>
   </section>
@@ -1940,23 +1467,23 @@ node web/patchers/patch.mjs --upload http://127.0.0.1:18080</code></pre>
     </div>
   </section>
 
-  <!-- ==================== FULL GALLERY (35 NATIVE/DESKTOP/ADMIN SCREENSHOTS) ==================== -->
+  <!-- ==================== FULL GALLERY (41 NATIVE/DESKTOP/ADMIN SCREENSHOTS) ==================== -->
   <section class="section" id="gallery" aria-labelledby="galleryHeading">
     <div class="container">
       <div class="section-head">
         <span class="section-kicker">Real Native Screens</span>
-        <h2 id="galleryHeading"><span lang="en">35 real screenshots — click any to zoom</span></h2>
+        <h2 id="galleryHeading"><span lang="en">41 real screenshots — click any to zoom</span></h2>
         <p>
           
-          <span lang="en">Captured directly from a RokBot Host and native clients with demo data. Drag the phone carousel, toggle full grid, or click any frame for full-size inspection.</span>
+          <span lang="en">Captured directly from a RokBot Host and native clients with demo data, now including experimental plugins, Orca coding workbench, and in-chat floating drawer captures. Drag the carousel, toggle grid, or click any frame to zoom.</span>
         </p>
       </div>
 
-      <!-- Part A: 17 Native Android Screenshots -->
+      <!-- Part A: 19 Mobile & Drawer Screenshots -->
       <div class="gallery-subhead">
         <h3>
-          <span lang="en">Android Native Client</span>
-          <span class="count-pill">17</span>
+          <span lang="en">Android Native &amp; Mobile Drawer</span>
+          <span class="count-pill">19</span>
         </h3>
         <div class="gallery-controls">
           <button class="icon-circle-btn" id="phonePrev" type="button" aria-label="Scroll left"><svg class="ico ico-16" aria-hidden="true"><use href="#i-arrow-left"></use></svg></button>
@@ -2088,23 +1615,71 @@ node web/patchers/patch.mjs --upload http://127.0.0.1:18080</code></pre>
             </button>
             <figcaption><span lang="en">Scenario routes</span><small><span lang="en">7 per-scenario routes</span></small></figcaption>
           </figure>
+
+          <figure class="phone-card">
+            <button class="phone-card-btn" type="button" data-lightbox-src="/img/coding-drawer-mobile-dark.webp" data-cap-zh="移动端深色页内编码抽屉（实验性质）· 单行徽章与工具轨迹" data-cap-en="Mobile dark in-chat coding drawer (Experimental) · Single-line badges &amp; tool trail">
+              <img src="/img/coding-drawer-mobile-dark.webp" width="390" height="844" loading="lazy" alt="Mobile dark in-chat floating coding drawer">
+            </button>
+            <figcaption><span lang="en">In-chat drawer · Dark</span><small><span lang="en">Experimental · Activity</span></small></figcaption>
+          </figure>
+
+          <figure class="phone-card">
+            <button class="phone-card-btn" type="button" data-lightbox-src="/img/coding-drawer-mobile-light.webp" data-cap-zh="移动端浅色页内编码抽屉（实验性质）· Diff 审阅与提交操作栏" data-cap-en="Mobile light in-chat coding drawer (Experimental) · Diff review &amp; commit bar">
+              <img src="/img/coding-drawer-mobile-light.webp" width="390" height="844" loading="lazy" alt="Mobile light in-chat floating coding drawer Diff view">
+            </button>
+            <figcaption><span lang="en">In-chat Diff · Light</span><small><span lang="en">Experimental · Diff</span></small></figcaption>
+          </figure>
         </div>
       </div>
 
-      <!-- Part B: 18 Desktop & Admin Console Screenshots -->
+      <!-- Part B: 22 Desktop & Admin Console Screenshots -->
       <div class="gallery-subhead">
         <h3>
           <span lang="en">Desktop, Web &amp; Host Admin Console</span>
-          <span class="count-pill">18</span>
+          <span class="count-pill">22</span>
         </h3>
         <div class="filter-pills" id="desktopFilters">
-          <button class="filter-pill is-active" type="button" data-filter="all"><span lang="en">All (18)</span></button>
-          <button class="filter-pill" type="button" data-filter="desktop"><span lang="en">Desktop &amp; Web (8)</span></button>
+          <button class="filter-pill is-active" type="button" data-filter="all"><span lang="en">All (22)</span></button>
+          <button class="filter-pill" type="button" data-filter="desktop"><span lang="en">Desktop &amp; Web (12)</span></button>
           <button class="filter-pill" type="button" data-filter="admin"><span lang="en">Admin (10)</span></button>
         </div>
       </div>
 
       <div class="desktop-grid" id="desktopGrid">
+        <figure class="desktop-card reveal" data-cat="desktop">
+          <button class="desktop-card-btn" type="button" data-lightbox-src="/img/coding-chat-card.webp" data-cap-zh="聊天页内嵌 Orca 编码会话卡片（实验性质）· 状态、分支、变更统计与展开按钮" data-cap-en="In-chat Orca coding session card (Experimental) · Status, branch, diff stats &amp; expand">
+            <div class="win-bar"><span class="win-dots"><i></i><i></i><i></i></span><span class="win-title mono">RokBot 1.7.5 · In-Chat Card (Experimental)</span></div>
+            <img src="/img/coding-chat-card.webp" width="1280" height="840" loading="lazy" alt="In-chat Orca coding session card (Experimental)">
+          </button>
+          <figcaption><span><span lang="en">In-chat coding card</span></span><small><span lang="en">Experimental · Stay in chat</span></small></figcaption>
+        </figure>
+
+        <figure class="desktop-card reveal" data-cat="desktop">
+          <button class="desktop-card-btn" type="button" data-lightbox-src="/img/coding-drawer-dark.webp" data-cap-zh="桌面端聊天页内浮动编码抽屉（实验性质）· 自适应深浅色与对话工具轨迹" data-cap-en="Desktop in-chat floating coding drawer (Experimental) · Theme-synced activity">
+            <div class="win-bar"><span class="win-dots"><i></i><i></i><i></i></span><span class="win-title mono">RokBot 1.7.5 · Floating Drawer (Experimental)</span></div>
+            <img class="th-light" src="/img/coding-drawer-light.webp" width="1280" height="840" loading="lazy" alt="Desktop in-chat floating coding drawer (light theme)">
+            <img class="th-dark" src="/img/coding-drawer-dark.webp" width="1280" height="840" loading="lazy" alt="Desktop in-chat floating coding drawer (dark theme)">
+          </button>
+          <figcaption><span><span lang="en">In-chat floating drawer</span></span><small><span lang="en">Experimental · Side panel</span></small></figcaption>
+        </figure>
+
+        <figure class="desktop-card reveal" data-cat="desktop">
+          <button class="desktop-card-btn" type="button" data-lightbox-src="/img/coding-drawer-diff.webp" data-cap-zh="页内编码抽屉 Diff 审阅（实验性质）· 暂存、撤销、提交与行级批注" data-cap-en="In-chat coding drawer Diff review (Experimental) · Stage, discard, commit &amp; notes">
+            <div class="win-bar"><span class="win-dots"><i></i><i></i><i></i></span><span class="win-title mono">Orca Drawer · Diff &amp; Review</span></div>
+            <img src="/img/coding-drawer-diff.webp" width="1280" height="840" loading="lazy" alt="In-chat coding drawer Diff review and commit actions">
+          </button>
+          <figcaption><span><span lang="en">In-chat Diff &amp; commit</span></span><small><span lang="en">Experimental · Worktree</span></small></figcaption>
+        </figure>
+
+        <figure class="desktop-card reveal" data-cat="desktop">
+          <button class="desktop-card-btn" type="button" data-lightbox-src="/img/coding-workbench-dark.webp" data-cap-zh="独立 Orca 编码工作台（实验性质）· 多 Worktree 会话、Diff 与终端" data-cap-en="Standalone Orca Coding Workbench (Experimental) · Multi-worktree, Diff &amp; terminal">
+            <div class="win-bar"><span class="win-dots"><i></i><i></i><i></i></span><span class="win-title mono">/plugin-ui/coding-agents/ (Experimental)</span></div>
+            <img class="th-light" src="/img/coding-workbench-light.webp" width="1280" height="840" loading="lazy" alt="Standalone Orca coding workbench (light theme, Experimental)">
+            <img class="th-dark" src="/img/coding-workbench-dark.webp" width="1280" height="840" loading="lazy" alt="Standalone Orca coding workbench (dark theme, Experimental)">
+          </button>
+          <figcaption><span><span lang="en">Standalone Orca workbench</span></span><small><span lang="en">Experimental · 3 engines</span></small></figcaption>
+        </figure>
+
         <figure class="desktop-card reveal" data-cat="desktop">
           <button class="desktop-card-btn" type="button" data-lightbox-src="/img/web-task-capsule.webp" data-cap-zh="网页版 1.7.0 · 对话顶部 Muse 风格任务进度胶囊与实时活动摘要" data-cap-en="Web 1.7.0 · Header Muse-Style Task Progress Capsule &amp; Live Summary">
             <div class="win-bar"><span class="win-dots"><i></i><i></i><i></i></span><span class="win-title mono">RokBot Web 1.7.0 · Task Capsule</span></div>
@@ -2632,7 +2207,7 @@ node linux/patchers/desktop/patch.mjs --arch x64</code></pre>
           <ol class="host-steps">
             <li><span lang="en">Build and sign the client packages locally using the patch tools.</span></li>
             <li><span lang="en">Upload in Admin → Client updates and optionally generate delta patches from an older build.</span></li>
-            <li><span lang="en">Paired Android &amp; desktop clients (macOS, Windows, Linux) verify SHA-256 / ECDSA P-256 / certs and update directly; the current release is desktop &amp; web 1.7.1 and Android 1.27.0-rokbot.8; iOS supports <code>itms-services</code> and AltStore / SideStore feeds.</span></li>
+            <li><span lang="en">Paired Android &amp; desktop clients (macOS, Windows, Linux) verify SHA-256 / ECDSA P-256 / certs and update directly; the current release is desktop &amp; web 1.7.5 and Android 1.27.0-rokbot.12 (with experimental plugins &amp; in-chat coding drawer); iOS supports <code>itms-services</code> and AltStore / SideStore feeds.</span></li>
           </ol>
           <p><a class="link-ico" href="https://github.com/hongfaqiu/rokbot/blob/main/docs/AGENT_DEPLOY.md" rel="noopener"><span lang="en">Read the full distribution guide</span><svg class="ico ico-14" aria-hidden="true"><use href="#i-arrow-right"></use></svg></a></p>
         </div>
@@ -2705,14 +2280,14 @@ node linux/patchers/desktop/patch.mjs --arch x64</code></pre>
               <td><span lang="en">Official clients</span></td>
               <td>macOS、iOS</td>
               <td><span lang="en">Adds Windows &amp; Web</span></td>
-              <td class="is-rokbot"><span lang="en">All 6 platforms: Desktop &amp; Web 1.7.1, Linux desktop, native Android 1.27, iOS, Web multi-account &amp; mobile parity</span></td>
+              <td class="is-rokbot"><span lang="en">All 6 platforms: Desktop &amp; Web 1.7.5, Linux desktop, native Android 1.27 (rokbot.12), iOS, Web multi-account &amp; mobile parity</span></td>
             </tr>
             <tr>
               <th scope="row"><span lang="en">Chat &amp; Features</span></th>
               <td><span lang="en">Official cloud features</span></td>
               <td><span lang="en">Basic chat &amp; cloud desktop</span></td>
               <td><span lang="en">App catalog, Webhooks, usage stats</span></td>
-              <td class="is-rokbot"><span lang="en">Streaming sentence-chunked voice calls, ~165 ms Tab completion, local Canvas, usage ledger, Bot self-tools, 6-Bot group chat</span></td>
+              <td class="is-rokbot"><span lang="en">Streaming voice calls, ~165 ms Tab completion, local Canvas, usage ledger, Bot self-tools, 6-Bot group chat, and experimental plugin host (CUA Driver, Orca coding workbench &amp; in-chat drawer)</span></td>
             </tr>
             <tr>
               <th scope="row"><span lang="en">Multi-Tenant &amp; Admin</span></th>
@@ -2807,7 +2382,7 @@ node linux/patchers/desktop/patch.mjs --arch x64</code></pre>
       <a href="/" data-lang-link="zh">简体中文</a>
       <a href="/llms.txt">llms.txt</a>
       <a href="https://github.com/hongfaqiu/rokbot" rel="noopener">GitHub</a>
-      <a href="https://github.com/hongfaqiu/rokbot/blob/main/docs/releases/2026-12-05.md" rel="noopener"><span lang="en">Release notes</span></a>
+      <a href="/en/changelog/" data-href-en="/en/changelog/"><span lang="en">Changelog</span></a>
       <a href="https://github.com/hongfaqiu/rokbot/blob/main/docs/ARCHITECTURE.en.md" data-href-en="https://github.com/hongfaqiu/rokbot/blob/main/docs/ARCHITECTURE.en.md" rel="noopener"><span lang="en">Architecture</span></a>
       <a href="https://github.com/hongfaqiu/rokbot/blob/main/docs/AGENT_DEPLOY.en.md" data-href-en="https://github.com/hongfaqiu/rokbot/blob/main/docs/AGENT_DEPLOY.en.md" rel="noopener"><span lang="en">Agent Deploy</span></a>
       <a href="https://github.com/hongfaqiu/rokbot/blob/main/SECURITY.md" rel="noopener"><span lang="en">Security</span></a>
@@ -2824,7 +2399,7 @@ node linux/patchers/desktop/patch.mjs --arch x64</code></pre>
     <img class="lightbox-img" id="lightboxImg" src="/img/desktop-live-vnc.webp" alt="">
     <div class="lightbox-bar">
       <span id="lightboxCaption"></span>
-      <span class="mono" id="lightboxCounter">1 / 35</span>
+      <span class="mono" id="lightboxCounter">1 / 41</span>
     </div>
   </div>
   <button class="lightbox-nav lightbox-next" id="lightboxNext" type="button" aria-label="Next"><svg class="ico ico-20" aria-hidden="true"><use href="#i-chevron-right"></use></svg></button>

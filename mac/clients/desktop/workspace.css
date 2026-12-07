@@ -719,6 +719,41 @@ html.rokbot-phone .rokbot-suggestions__dismiss {
 .rokbot-about-page .rokbot-about-settings {
   margin-top: 0;
 }
+
+/* ---- Standalone Plugins settings page ------------------------------------------------------ */
+.sand-settings-panel.rokbot-plugins-page-open {
+  display: flex !important;
+  flex-direction: column !important;
+  min-height: 0 !important;
+  height: 100% !important;
+  overflow: hidden !important;
+}
+.sand-settings-panel.rokbot-plugins-page-open > :not(.rokbot-plugins-page):not(:first-child) {
+  display: none !important;
+}
+.rokbot-plugins-page {
+  display: flex !important;
+  flex-direction: column !important;
+  flex: 1 1 auto !important;
+  min-height: 0 !important;
+  height: 100% !important;
+  overflow: hidden !important;
+}
+.rokbot-plugins-page__header {
+  flex: none !important;
+}
+.rokbot-plugins-page__body {
+  display: block !important;
+  flex: 1 1 auto !important;
+  min-height: 0 !important;
+  overflow-x: hidden !important;
+  overflow-y: auto !important;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+}
+.rokbot-plugins-page__body:focus-visible {
+  outline: none;
+}
 .rokbot-about-summary {
   align-items: flex-start;
 }

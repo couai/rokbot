@@ -7,6 +7,8 @@ require('./tasks-proactive-loader.cjs');
 require('./voice-call-settings-loader.cjs');
 require('./voice-call-replay-loader.cjs');
 require('./migrate-settings.cjs');
+require('./plugin-settings-loader.cjs');
+require('./coding-workbench-entry-loader.cjs');
 require('./about-settings-loader.cjs');
 require('./brand-text-loader.cjs');
 require('./voice-mic-agc.cjs');
@@ -32,6 +34,17 @@ contextBridge.exposeInMainWorld('localBot', {
   removeAccount: accountId => ipcRenderer.invoke('rokbot-local:accounts-remove', { accountId }),
   changePassword: payload => ipcRenderer.invoke('rokbot-local:change-password', payload),
   getLocalStatus: () => ipcRenderer.invoke('rokbot-local:local-status'),
+  getPlugins: () => ipcRenderer.invoke('rokbot-local:plugins-list'),
+  togglePlugin: (pluginId, enabled) => ipcRenderer.invoke('rokbot-local:plugin-toggle', { pluginId, enabled }),
+  updatePluginConfig: (pluginId, patch) => ipcRenderer.invoke('rokbot-local:plugin-config', { pluginId, patch }),
+  runPluginAction: (pluginId, actionId, payload) => ipcRenderer.invoke('rokbot-local:plugin-action', { pluginId, actionId, payload }),
+  openPluginUi: (pluginId, opts) => ipcRenderer.invoke('rokbot-local:plugin-open-ui', { pluginId, ...(opts ?? {}) }),
+  pluginCommand: (machineId, pluginId, command, args) => ipcRenderer.invoke('rokbot-local:plugin-command', { machineId, pluginId, command, args }),
+  onPluginsChanged: callback => {
+    const listener = (_event, snapshot) => callback(snapshot);
+    ipcRenderer.on('rokbot-local:plugins-changed', listener);
+    return () => ipcRenderer.removeListener('rokbot-local:plugins-changed', listener);
+  },
   listAgents: () => ipcRenderer.invoke('rokbot-local:group-list-agents'),
   getModelConfig: () => ipcRenderer.invoke('rokbot-local:model-get'),
   getUsage: payload => ipcRenderer.invoke('rokbot-local:usage', payload),

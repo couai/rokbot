@@ -260,4 +260,32 @@ test('pruneHistoricalToolResults preserves error results and prunes superseding 
   assert.ok(toolResults[4].result.startsWith('SNAPSHOT_4_'));
   assert.ok(toolResults[5].result.startsWith('SNAPSHOT_5_'));
   assert.ok(toolResults[6].result.startsWith('SNAPSHOT_6_'));
+
+  // CUA accessibility-tree snapshots (prefixed by native-mcp provider) are pruned as page states too.
+  const cuaMessages = [];
+  for (let i = 0; i < 6; i++) {
+    cuaMessages.push({ role: 'user', content: `cua ${i}` });
+    cuaMessages.push({
+      role: 'assistant',
+      content: [{ type: 'tool-call', toolCallId: `cua_${i}`, toolName: 'local_mac_abc123-cua_get_window_state', args: {} }],
+    });
+    cuaMessages.push({
+      role: 'tool',
+      content: [{
+        type: 'tool-result',
+        toolCallId: `cua_${i}`,
+        toolName: 'local_mac_abc123-cua_get_window_state',
+        result: `CUA_TREE_${i}_` + 't'.repeat(1_500),
+      }],
+    });
+    cuaMessages.push({ role: 'assistant', content: [{ type: 'text', text: `cua ack ${i}` }] });
+  }
+  cuaMessages.push({ role: 'user', content: 'next cua step' });
+
+  const prunedCua = pruneHistoricalToolResults(cuaMessages);
+  const cuaResults = prunedCua.filter(m => m.role === 'tool').map(m => m.content[0].result);
+  assert.equal(cuaResults[0], OMITTED_PAGE_STATE_NOTE);
+  assert.equal(cuaResults[1], OMITTED_PAGE_STATE_NOTE);
+  assert.ok(cuaResults[2].startsWith('CUA_TREE_2_'));
+  assert.ok(cuaResults[5].startsWith('CUA_TREE_5_'));
 });

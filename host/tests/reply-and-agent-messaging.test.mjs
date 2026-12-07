@@ -437,3 +437,71 @@ test('installGroupRoomRoutines also runs a group room webhook routine in the roo
     event: { context: 'ctx' } });
   assert.deepEqual(calls, [['bot-event', IKUN], ['line', 'ctx\n\ngo'], ['room-turn', 'group-1']]);
 });
+
+// A member's work from a room goes on in runs outside a room turn (a wake, a nudge, a teammate's
+// message). Those runs post to the room; the user's own 1:1 message takes the work back.
+test('a hidden run that carries room work posts to the room; a proactive check-in and the user\'s 1:1 chat stay private', async () => {
+  const h = agentMessagingHarness();
+  const posts = [];
+  const roomRuns = [];
+  let toSend = [];
+  let runnerOptions;
+  const library = {
+    SandAgentRunner: class {
+      constructor(options) { runnerOptions = options; }
+      async run() { for (const update of toSend) runnerOptions.transport.onUpdate(update); return { aborted: false }; }
+    },
+    getPromptToolsRecoveryBindings: () => ({}),
+    getHostFlowRecoveryBindings: () => ({}),
+    ConversationStateStructure: class {},
+  };
+  const db = new FakeDb();
+  const tm = {
+    ...h.tm,
+    sessions: { ...h.tm.sessions, resolveBackgroundSession: async (id) => ({ id }) },
+    sessionStore: { getAgentDir: (id) => `/agents/${id}` },
+    sendPipeline: { nextTurnEpoch: () => 2 },
+    runLifecycle: { ...h.tm.runLifecycle, beginSessionRun() {}, activeRequestSources: new Map() },
+    groupChat: {
+      localGroupConfig: (dir) => (dir === '/agents/group-1' ? { memberIds: [ROKBOT, IKUN] } : null),
+      deliveryFor() {},
+      postGroupMemberMessage: (room, member, message) => posts.push([room.id, member.name, message.type, message.content ?? '']),
+      runGroupTurn: async (room, epoch, options) => { roomRuns.push([room.id, epoch, options.lane]); },
+    },
+  };
+  const runner = createRunnerForSession(library, tm, { id: ROKBOT, db }, {
+    extensions: id => ({ memory: { createAgentStore: () => ({}) } })[id],
+  });
+  const text = (content) => ({ type: 'send-message', message: { type: 'text', content } });
+  const settle = async () => { for (let i = 0; i < 10; i++) await new Promise(resolve => setImmediate(resolve)); };
+
+  // The room gives rokbot its work.
+  const end = runner.rokbotBeginGroupTurn({ room: { id: 'group-1', members: [] }, onRoomPost() {}, onApproval() {} });
+  toSend = [];
+  await runner.run('[Group chat] make the video', { hidden: true, isGroupMemberTurn: true });
+  end();
+
+  // A wake later finishes it: the file and the hand-over reach the room, and the room takes a turn.
+  toSend = [{ type: 'send-message', message: { type: 'attachment', path: '/workspace/video.mp4' } }, text('@ikun 总管 成片做好了')];
+  await runner.run('[A background task just completed]', { hidden: true, isSilenceAllowed: true });
+  await settle();
+  assert.deepEqual(posts, [['group-1', 'rokbot', 'attachment', ''], ['group-1', 'rokbot', 'text', '@ikun 总管 成片做好了']]);
+  assert.equal(db.entries.length, 0, 'nothing in the 1:1 chat');
+  assert.deepEqual(roomRuns, [['group-1', 2, 'agent']]);
+
+  // A proactive check-in is the Bot's own.
+  toSend = [text('早上好')];
+  await runner.run('[check-in]', { hidden: true, isProactiveCheckIn: true });
+  assert.equal(posts.length, 2);
+  assert.equal(db.entries.length, 1);
+
+  // The user's own message in the 1:1 chat takes the work back: the next wake answers there.
+  db.appendTranscriptEntry({ kind: 'message', id: 'u1', role: 'user', content: '先停一下', clientNonce: 'n1' });
+  toSend = [text('好的')];
+  await runner.run('先停一下', {});
+  toSend = [text('后台任务结束了')];
+  await runner.run('[A background task just completed]', { hidden: true });
+  await settle();
+  assert.equal(posts.length, 2);
+  assert.deepEqual(db.entries.filter(e => e.kind === 'send-message').map(e => e.message.content), ['早上好', '好的', '后台任务结束了']);
+});

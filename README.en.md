@@ -446,6 +446,31 @@ Open a group for the details and screenshots.
 </details>
 
 <details>
+<summary><img src="docs/images/icons/terminal.svg" width="18" height="18" alt="" /> <strong>Plugin System, CUA Driver &amp; Local Coding Workbench (Experimental)</strong>: in-chat floating drawer, Orca UI, Git Worktree isolation &amp; history import</summary>
+
+> **Experimental Notice:** The desktop plugin host and built-in plugins (`cua` GUI driver, `coding-agents` workbench, and the Orca-styled in-chat floating session drawer) are **experimental** in `v2026.12.07`. APIs, permissions, and UI layouts may change in future releases — test in non-critical directories first and review diffs and approvals carefully before committing or pushing.
+
+- **Plugin Host &amp; Standalone Plugins Tab:** Dedicated Plugins management tab on desktop and web with exclusive slot scheduling and concurrent non-exclusive plugins, backed by Host `/local/plugins`, `/plugin-ui/*` proxy routes, and SSE event streaming.
+- **Cross-Platform CUA GUI Driver (Experimental):** Single-flight CUA Driver installer and OS permission checks for macOS, Windows, and Linux; `tool-hints` automatically preserves UI screenshots up to `1920px / 512KB / q90`.
+- **Local Coding Agents &amp; In-Chat Floating Drawer (Experimental):** Attach **Codex CLI**, **Claude Code**, and **Antigravity ACP** sessions locally with Git Worktree isolation, visual folder picker, and local history resume. Click any session card inside Bot chat to expand an **in-page floating drawer** (Desktop right panel / Mobile bottom sheet) for approvals, inline diff review comments, engine handoff, and terminal commands without leaving chat.
+
+<table>
+  <tr>
+    <td align="center"><img src="docs/images/readme/coding-chat-card.webp" width="380" alt="In-chat Orca coding session card (Experimental)" /><br /><sub>In-chat session card (Experimental)</sub></td>
+    <td align="center"><img src="docs/images/readme/coding-drawer-dark.webp" width="380" alt="Desktop in-chat floating coding drawer: Activity &amp; tools (Dark)" /><br /><sub>Floating drawer · Activity</sub></td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/images/readme/coding-drawer-diff.webp" width="380" alt="In-chat coding drawer Diff review and commit bar" /><br /><sub>Inline Diff review &amp; commit</sub></td>
+    <td align="center"><img src="docs/images/readme/coding-drawer-mobile-dark.webp" width="180" alt="Mobile in-chat coding bottom sheet (Experimental)" /><br /><sub>Mobile bottom sheet</sub></td>
+  </tr>
+  <tr>
+    <td align="center" colspan="2"><img src="docs/images/readme/coding-workbench-dark.webp" width="520" alt="Standalone Orca Coding Workbench (Experimental): multi-worktree, Diff and terminal" /><br /><sub>Standalone Orca Workbench (Codex / Claude Code / Antigravity)</sub></td>
+  </tr>
+</table>
+
+</details>
+
+<details>
 <summary><img src="docs/images/icons/terminal.svg" width="18" height="18" alt="" /> <strong>rokbot CLI</strong>: deploy, update, roll back and pack with one command</summary>
 
 - **One command for operations:** `rokbot` covers deployment, admin setup, environment checks, update and rollback, and local packing. It needs only Node.js 20+ and has no third-party dependencies.
@@ -454,7 +479,7 @@ Open a group for the details and screenshots.
 
 </details>
 
-See [docs/features.en.md](docs/features.en.md) for the full feature guide, [Screenshots](docs/screenshots.en.md) for more screens, and the [2026-12-05 release notes](docs/releases/2026-12-05.md) (Chinese) for recent changes.
+See [docs/features.en.md](docs/features.en.md) for the full feature guide, [Screenshots](docs/screenshots.en.md) for more screens, and the [2026-12-07 release notes](docs/releases/2026-12-07.md) (Chinese; `1.7.5`, notes experimental plugins).
 
 ## New Directions & Roadmap
 
@@ -475,8 +500,8 @@ See [docs/features.en.md](docs/features.en.md) for the full feature guide, [Scre
 | Execution computers (Box) | Official cloud | Single Docker container | Single Docker container | 3-tier tenant Box (shared/per-user/pool), multi-Box registry, per-Bot binding or no-box, one-click Instabox |
 | Model routing & usage | Official models only | Bring your own model | Per-Bot routes and fallbacks | 7 scenario routes (incl. proactive) with up to 8 fallbacks, force model reload, TTFT/throughput & CSV usage |
 | Tasks & proactive collaboration | Official cloud | None | None | Muse-style task progress capsule (toggleable & stop-turn cleanup) + persona-adaptive proactive check-ins & quiet hours |
-| Clients & updates | Official apps | macOS, iOS | Adds Windows and web | Six platforms (adds Linux & native Android 1.27), desktop 1.7.0 delta auto-update, Web multi-account & mobile parity |
-| Chat & Bots | Official cloud features | Core chat and cloud desktop | App catalog, webhooks, usage stats | Input suggestions & completion, local canvas, self-managing Bots, 6-Bot group chats, local file/GUI control |
+| Clients & updates | Official apps | macOS, iOS | Adds Windows and web | Six platforms (adds Linux & native Android 1.27.0-rokbot.12), desktop 1.7.5 delta auto-update, Web multi-account & mobile parity |
+| Chat & Bots | Official cloud features | Core chat and cloud desktop | App catalog, webhooks, usage stats | Input suggestions & completion, local canvas, self-managing Bots, 6-Bot group chats, local file/GUI control, **experimental plugin host & in-chat coding drawer** |
 | Privacy & security | Official account and telemetry | Telemetry off | Telemetry off | Telemetry off everywhere, write-only API keys, log redaction & symlink-safe local read guards |
 
 ## Documentation
@@ -496,6 +521,8 @@ See [docs/features.en.md](docs/features.en.md) for the full feature guide, [Scre
 | [docs/clients.en.md](docs/clients.en.md) | Supported versions, per-platform build commands and Host distribution |
 | [docs/architecture-overview.en.md](docs/architecture-overview.en.md) | Architecture overview |
 | [docs/faq.en.md](docs/faq.en.md) | FAQ and distribution/compliance notes |
+| [docs/releases/2026-12-07.md](docs/releases/2026-12-07.md) | 2026-12-07 release notes (Desktop & Web 1.7.5, Android `1.27.0-rokbot.12`, **experimental plugins/CUA/Orca drawer**, task sync & image guardrails) (Chinese) |
+| [docs/releases/2026-12-06.md](docs/releases/2026-12-06.md) | 2026-12-06 release notes (Desktop & Web 1.7.4, Android `1.27.0-rokbot.11`, iOS rebuild, low-latency streaming voice & multi-account) (Chinese) |
 | [docs/releases/2026-12-05.md](docs/releases/2026-12-05.md) | 2026-12-05 release notes (Desktop & Web 1.7.0, streaming voice calls & AGC, task progress capsule & proactive check-ins, per-user permissions, Web mobile parity) (Chinese) |
 | [docs/releases/2026-12-03.md](docs/releases/2026-12-03.md) | 2026-12-03 release notes (5-group/24-page admin nav & visual polish, multi-Box per-Bot routing/no-box, image & context latency, client fixes) (Chinese) |
 | [docs/releases/2026-12-02.md](docs/releases/2026-12-02.md) | 2026-12-02 release notes (multi-tenant, 3-tier Box modes, Instabox, external Tailcat, client fixes) (Chinese) |

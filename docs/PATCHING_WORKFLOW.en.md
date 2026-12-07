@@ -56,13 +56,13 @@ Key paths: `android/release/patch-android.mjs`, `android/patchers/`, `android/re
 
 ---
 
-## 4. macOS, Windows & Linux Desktop Adaptation (`mac/`, `windows/`, `linux/`, baseline `1.3.0`, fallbacks `1.2.3` / `0.71.2`)
+## 4. macOS, Windows & Linux Desktop Adaptation (`mac/`, `windows/`, `linux/`)
 
 Key paths: `mac/patchers/desktop/`, `mac/clients/desktop/`, `windows/patchers/desktop/`, `linux/patchers/desktop/`, `windows/tools/desktop-recipes/`, `windows/installer/`.
 
-1. **Official Package Verification**: Downloads and verifies official `1.3.0` `.dmg` (macOS Apple Silicon), `Setup.exe` (Windows x64), or Linux x64/arm64 `.deb` against `supported.json` SHA-256 pins.
+1. **Official Package Verification**: Downloads the official installer and verifies it against the version and SHA-256 pinned in the platform's `supported.json`: [macOS Apple Silicon `.dmg`](../mac/patchers/desktop/supported.json), [Windows x64 `Setup.exe`](../windows/patchers/desktop/supported.json), [Linux x64 `.deb`](../linux/patchers/desktop/x64/supported.json), or [Linux arm64 `.deb`](../linux/patchers/desktop/arm64/supported.json).
 2. **ASAR Unpack & Recipe Patching**:
-   - Unpacks Electron `app.asar` and applies the `1.3.0` desktop recipes (19 recipes for each desktop target);
+   - Unpacks Electron `app.asar` and applies the desktop recipes for the selected platform and version;
    - Redirects API/update endpoints to the self-hosted Host, disables telemetry, registers `rokbot-local://`, and injects the `window.localBot` preload bridge, in-app Model Config UI, `needsModel` banner, multi-select batch image download (`batch-image-download.js`), and `clientDeviceId` dedup.
 3. **Embedded Proxy & Signed Delta Updates**:
    - Embeds platform `rokbot-tailcat` binaries and RokBot icons (`.icns` / `.ico` / Linux hicolor PNGs);
@@ -71,14 +71,14 @@ Key paths: `mac/patchers/desktop/`, `mac/clients/desktop/`, `windows/patchers/de
 
 ---
 
-## 5. Web Client Adaptation (`web/`, baseline `1.3.0`, fallbacks `1.2.3` / `0.71.2`)
+## 5. Web Client Adaptation (`web/`)
 
 Key paths: `web/patchers/patch.mjs`, `web/client/`.
 
-1. **Renderer Extraction**: Extracts the renderer bundle from the verified Windows `1.3.0` installer and strips desktop-only shell hooks.
+1. **Renderer Extraction**: Extracts the renderer bundle from the verified Windows x64 installer and strips desktop-only shell hooks. See [Web `supported.json`](../web/patchers/supported.json) for the recommended version and fallbacks.
 2. **Browser Compatibility Bridge**: Bundles `web/client/` (`gateway.js`, `bridge.js`, `compat.js`, `native.js`) and `zip-store.mjs` using browser `fetch` / `EventSource` / `WebSocket` with `rokbot_web` HttpOnly cookie sessions, `x-rokbot-web: 1`, and browser ZIP batch downloads.
 3. **Branding & Model UI**: Integrates `/web/manifest.webmanifest`, `/rokbot-icon.png`, multi-select batch image download, and the in-app Model Config UI.
-4. **Packaging**: Produces `web/output/RokBotLocal-web-1.3.0.zip` for upload via Host Admin or `PUT /admin/api/web-client`.
+4. **Packaging**: Produces `web/output/RokBotLocal-web-<version>.zip` by default for upload via Host Admin or `PUT /admin/api/web-client`. The filename uses the upstream version unless `--app-version` is set.
 
 ---
 

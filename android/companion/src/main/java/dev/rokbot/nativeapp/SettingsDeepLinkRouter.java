@@ -135,6 +135,12 @@ final class SettingsDeepLinkRouter {
             case "local-execution":
             case "egress":
                 return ComputersActivity.class;
+            case "plugins":
+            case "cua-driver":
+            case "coding-agents":
+                return PluginsActivity.class;
+            case "coding-workbench":
+                return PluginWorkbenchActivity.class;
             case "notifications":
                 return PushSettingsActivity.class;
             case "connection":

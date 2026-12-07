@@ -124,7 +124,15 @@ function trusted(event, window) {
 function requireConnection(event) {
   if (!trusted(event, connectWindow) && !trusted(event, mainWindow)) throw new Error('Unexpected renderer');
 }
+const pluginWindows = new Map();
+function closePluginWindows() {
+  for (const win of [...pluginWindows.values()]) {
+    if (win && !win.isDestroyed()) win.destroy();
+  }
+  pluginWindows.clear();
+}
 function stopConnection() {
+  closePluginWindows();
   voiceAvailability?.close(); voiceAvailability = null;
   browserProviders?.close(); browserProviders = null;
   localExec?.close(); localExec = null;
@@ -165,13 +173,133 @@ async function openBrowser(value) {
 // their frames over sand-canvas:// with this device's credential and calls /local/canvases.
 const canvasBridge = createCanvasBridge({ getConfig: () => config, openExternal: openBrowser,
   request: (...args) => { if (!gateway) throw new Error(localText('未连接 Host。', 'Not connected to a Host.')); return gateway.request(...args); } });
+function pluginUiPathId(value) {
+  if (typeof value !== 'string' || value.length > 2048) return null;
+  let url;
+  try { url = new URL(value.trim(), 'https://rokbot.local'); } catch { return null; }
+  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) return null;
+  const match = /^\/plugin-ui\/([a-z0-9][a-z0-9_-]{0,63})(?:\/.*)?$/i.exec(url.pathname);
+  return match ? match[1].toLowerCase() : null;
+}
+
+async function openPluginWorkbench(pluginId = 'coding-agents', { sessionId = null, machineId = null } = {}) {
+  if (!app.isReady() || !config || !gateway) {
+    throw new Error(localText('尚未连接 Host。', 'Not connected to a Host.'));
+  }
+  const normalizedId = typeof pluginId === 'string' && /^[a-z0-9][a-z0-9_-]{0,63}$/.test(pluginId.trim())
+    ? pluginId.trim()
+    : '';
+  if (!normalizedId) throw new Error(localText('插件 ID 无效。', 'Invalid plugin ID.'));
+
+  const buildTargetUrl = ticketUrl => {
+    const target = new URL(ticketUrl, config.server);
+    target.searchParams.set('theme', nativeTheme.shouldUseDarkColors ? 'dark' : 'light');
+    target.searchParams.set('lang', clientSettings.language === 'en' ? 'en' : 'zh');
+    target.searchParams.set('chrome', 'desktop');
+    target.searchParams.set('platform', process.platform);
+    if (typeof sessionId === 'string' && sessionId) target.searchParams.set('session', sessionId);
+    if (typeof machineId === 'string' && machineId) target.searchParams.set('machine', machineId);
+    return target;
+  };
+
+  const existing = pluginWindows.get(normalizedId);
+  if (existing && !existing.isDestroyed()) {
+    if ((typeof sessionId === 'string' && sessionId) || (typeof machineId === 'string' && machineId)) {
+      const ticketRes = await gateway.request(
+        '/local/plugins/ui-ticket',
+        { pluginId: normalizedId },
+        AbortSignal.timeout(15000),
+        'POST',
+      );
+      if (ticketRes?.url) {
+        await existing.loadURL(buildTargetUrl(ticketRes.url).href);
+      }
+      bringToFront(existing);
+      return { ok: true, reused: true, navigated: true, pluginId: normalizedId };
+    }
+    bringToFront(existing);
+    return { ok: true, reused: true, pluginId: normalizedId };
+  }
+
+  const ticketRes = await gateway.request(
+    '/local/plugins/ui-ticket',
+    { pluginId: normalizedId },
+    AbortSignal.timeout(15000),
+    'POST',
+  );
+  if (!ticketRes?.url) throw new Error(localText('无法获取插件工作台票据。', 'Failed to obtain plugin UI ticket.'));
+
+  const resolveBg = () => (nativeTheme.shouldUseDarkColors ? '#1c1c1c' : '#f5f5f5');
+  const background = resolveBg();
+  const desktopIcon = windowIcon(clientRoot);
+  const pluginWin = new BrowserWindow({
+    width: 1400,
+    height: 880,
+    minWidth: 900,
+    minHeight: 600,
+    title: normalizedId === 'coding-agents'
+      ? localText('本地编码工作台 - RokBot', 'Coding Agents Workbench - RokBot')
+      : `${normalizedId} - RokBot`,
+    backgroundColor: background,
+    ...(desktopIcon ? { icon: desktopIcon } : {}),
+    ...windowChrome(background),
+    webPreferences: {
+      sandbox: true,
+      nodeIntegration: false,
+      contextIsolation: true,
+    },
+  });
+  pluginWindows.set(normalizedId, pluginWin);
+
+  const onTheme = () => {
+    if (pluginWin.isDestroyed()) return;
+    const nextBg = resolveBg();
+    pluginWin.setBackgroundColor(nextBg);
+    if (isWindows) {
+      pluginWin.setTitleBarOverlay(windowChrome(nextBg, 'win32').titleBarOverlay);
+    }
+    const nextScheme = nativeTheme.shouldUseDarkColors ? 'dark' : 'light';
+    void pluginWin.webContents.executeJavaScript(`window.__rokbotApplySystemTheme?.(${JSON.stringify(nextScheme)})`).catch(() => {});
+  };
+  nativeTheme.on('updated', onTheme);
+  pluginWin.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  pluginWin.webContents.on('will-navigate', (event, targetUrl) => {
+    try {
+      const expected = serverOrigin(config?.server);
+      const parsed = new URL(targetUrl);
+      if (!expected || parsed.origin !== expected) event.preventDefault();
+    } catch {
+      event.preventDefault();
+    }
+  });
+  pluginWin.on('closed', () => {
+    nativeTheme.removeListener('updated', onTheme);
+    if (pluginWindows.get(normalizedId) === pluginWin) pluginWindows.delete(normalizedId);
+  });
+
+  const target = buildTargetUrl(ticketRes.url);
+
+  await pluginWin.loadURL(target.href);
+  return { ok: true, pluginId: normalizedId };
+}
+
 // An in-app canvas link that reaches the browser opener (context menu, keyboard) opens in the
-// workspace's canvas view; everything else opens in the browser.
+// workspace's canvas view; plugin UI links open in an in-app Workbench window; everything else opens in the browser.
 async function openExternal(value) {
   const canvasId = canvasAppId(value);
   if (canvasId && mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send('rokbot-local:open-canvas', canvasId);
     bringToFront(mainWindow);
+    return;
+  }
+  const pluginId = pluginUiPathId(value);
+  if (pluginId && config && gateway) {
+    let parsed;
+    try { parsed = new URL(String(value).trim(), config.server); } catch {}
+    await openPluginWorkbench(pluginId, {
+      sessionId: parsed?.searchParams?.get('session') ?? null,
+      machineId: parsed?.searchParams?.get('machine') ?? null,
+    });
     return;
   }
   await openBrowser(value);
@@ -315,7 +443,12 @@ async function showWorkspace() {
   void voiceAvailability.refresh();
   accountProfile = createProfile({ request: gateway.request, window: win, auth, server: activeConfig.server, onChange: reportConnection });
   await accountProfile.refresh().catch(() => {});
-  localExec = await createLocalExec({ payload, profile, config: activeConfig, command: gateway.command, request: gateway.request, window: win });
+  localExec = await createLocalExec({
+    payload, profile, config: activeConfig, command: gateway.command, request: gateway.request, window: win,
+    onPluginsChanged: snapshot => {
+      if (!win.isDestroyed()) win.webContents.send('rokbot-local:plugins-changed', snapshot);
+    },
+  });
   browserProviders = await createBrowserProviders({ payload, profile, config: activeConfig, window: win,
     BrowserWindow, locale: () => language.resolved });
   win.on('focus', reportFocus); win.on('blur', reportFocus);
@@ -553,6 +686,59 @@ ipcMain.handle('rokbot-local:status', async event => {
 ipcMain.handle('rokbot-local:local-status', event => {
   if (!trusted(event, mainWindow)) throw new Error('Unexpected renderer');
   return modelBridge.getLocalStatus();
+});
+ipcMain.handle('rokbot-local:plugins-list', async event => {
+  if (!trusted(event, mainWindow)) throw new Error('Unexpected renderer');
+  return localExec ? localExec.getPlugins() : { platform: process.platform, enabled: true, computerBackendMode: 'auto', activeBackend: 'none', tools: [], plugins: [] };
+});
+ipcMain.handle('rokbot-local:plugin-toggle', async (event, payload) => {
+  if (!trusted(event, mainWindow)) throw new Error('Unexpected renderer');
+  if (!localExec) throw new Error(localText('本机插件管理器尚未就绪', 'Local plugin host is not ready'));
+  return await localExec.togglePlugin(String(payload?.pluginId ?? ''), payload?.enabled === true);
+});
+ipcMain.handle('rokbot-local:plugin-config', async (event, payload) => {
+  if (!trusted(event, mainWindow)) throw new Error('Unexpected renderer');
+  if (!localExec) throw new Error(localText('本机插件管理器尚未就绪', 'Local plugin host is not ready'));
+  return await localExec.updatePluginConfig(String(payload?.pluginId ?? ''), payload?.patch ?? {});
+});
+ipcMain.handle('rokbot-local:plugin-action', async (event, payload) => {
+  if (!trusted(event, mainWindow)) throw new Error('Unexpected renderer');
+  if (!localExec) throw new Error(localText('本机插件管理器尚未就绪', 'Local plugin host is not ready'));
+  return await localExec.runPluginAction(
+    String(payload?.pluginId ?? ''),
+    String(payload?.actionId ?? ''),
+    { ...(payload?.payload ?? {}), openExternal: url => shell.openExternal(url) },
+  );
+});
+ipcMain.handle('rokbot-local:plugin-open-ui', async (event, payload) => {
+  if (!trusted(event, mainWindow)) throw new Error('Unexpected renderer');
+  return await openPluginWorkbench(payload?.pluginId || 'coding-agents', {
+    sessionId: payload?.sessionId ?? null,
+    machineId: payload?.machineId ?? null,
+  });
+});
+ipcMain.handle('rokbot-local:plugin-command', async (event, payload) => {
+  if (!trusted(event, mainWindow)) throw new Error('Unexpected renderer');
+  const pluginId = typeof payload?.pluginId === 'string' && /^[a-z0-9][a-z0-9_-]{0,63}$/.test(payload.pluginId.trim())
+    ? payload.pluginId.trim()
+    : 'coding-agents';
+  const command = typeof payload?.command === 'string' ? payload.command.trim() : '';
+  if (!command) throw new Error(localText('插件命令不能为空。', 'Plugin command is required.'));
+  const args = payload?.args && typeof payload.args === 'object' && !Array.isArray(payload.args) ? payload.args : {};
+  const machineId = typeof payload?.machineId === 'string' && payload.machineId.trim() ? payload.machineId.trim() : null;
+  if (localExec && (!machineId || machineId === localExec.machineId)) {
+    return await localExec.handlePluginCommand(pluginId, command, args);
+  }
+  if (!gateway || !machineId) {
+    throw new Error(localText('未指定或未连接目标设备。', 'Target machine is not connected.'));
+  }
+  const res = await gateway.request(
+    `/local/plugins/${encodeURIComponent(machineId)}/${encodeURIComponent(pluginId)}/command`,
+    { command, args },
+    AbortSignal.timeout(10000),
+    'POST',
+  );
+  return res?.result ?? res;
 });
 ipcMain.handle('rokbot-local:model-get', event => {
   if (!trusted(event, mainWindow)) throw new Error('Unexpected renderer');

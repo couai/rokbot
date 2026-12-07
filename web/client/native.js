@@ -8,6 +8,7 @@ const SETTING_KEYS = new Set(['theme', 'language', 'realtimeVoice', 'botColor', 
 const AGENT_ID = /^[A-Za-z0-9_-]{1,128}$/;
 const CANVAS_PATH = /^\/canvas\/([A-Za-z0-9_-]{43})\/?$/;
 const CANVAS_APP_PATH = /^\/canvas\/app\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/?$/i;
+const PLUGIN_UI_PATH = /^\/plugin-ui\/([a-z0-9][a-z0-9_-]{0,63})(?:\/.*)?$/i;
 const chinese = () => /^zh/i.test(document.documentElement.lang || boot.locale || navigator.language || '');
 const text = (zh, en) => chinese() ? zh : en;
 
@@ -45,6 +46,17 @@ export function localCanvasAppId(value) {
   try { url = new URL(value); } catch { return null; }
   const match = ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password && CANVAS_APP_PATH.exec(url.pathname);
   return match ? match[1].toLowerCase() : null;
+}
+
+/** A local plugin UI link (/plugin-ui/<id>/...) re-pointed at `origin`, or null. */
+export function localPluginUiUrl(value, origin) {
+  let url;
+  try { url = new URL(value, origin); } catch { return null; }
+  const match = ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password && PLUGIN_UI_PATH.exec(url.pathname);
+  if (!match) return null;
+  const target = new URL(`/plugin-ui/${match[1].toLowerCase()}/`, origin);
+  target.search = url.search;
+  return target.href;
 }
 
 async function hostCall(path, body, method = 'POST') {
@@ -188,7 +200,7 @@ const calls = {
     }
     // A public canvas link (/canvas/<token>) opens on this listener, which serves canvases too,
     // whatever Host address the link carries.
-    target = new URL(localCanvasUrl(target.href, location.origin) ?? target.href);
+    target = new URL(localPluginUiUrl(target.href, location.origin) ?? localCanvasUrl(target.href, location.origin) ?? target.href);
     if (target.protocol === 'mailto:') location.href = target.href;
     else window.open(target.href, '_blank', 'noopener,noreferrer');
     return { ok: true };

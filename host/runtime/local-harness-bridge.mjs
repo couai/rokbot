@@ -5,7 +5,9 @@ import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { withLocalLibraryRunner } from './host-library-files.mjs';
 import {
-  captureGroupSend, installLocalGroupTurns, isLocalGroupRoom, resumeMemberInRoom, roomCardAnswerPrompt, runRoomRoutine,
+  captureGroupSend, groupApprovalNotice, installLocalGroupTurns, isLocalGroupRoom, resumeMemberInRoom, roomBackgroundPrompt,
+  roomCardAnswerPrompt, roomWorkPrompt,
+  runRoomRoutine,
 } from './local-group-turns.mjs';
 import { BackgroundRecovery, pendingWakeFilePath, resolveBackgroundRecoveryConfig } from './background-recovery.mjs';
 import {
@@ -48,7 +50,12 @@ import {
   installModelChangeConfirmation, userTypedTextForRun,
 } from './model-change.mjs';
 import { installAutoCompaction } from './auto-compaction.mjs';
-import { createTaskProgressHub, isStopTaskPrompt } from './task-progress.mjs';
+import {
+  createTaskProgressHub,
+  humanizeActivityLabel,
+  isBookkeepingActivity,
+  isStopTaskPrompt,
+} from './task-progress.mjs';
 import { publishAutomationsForSession } from './local-state-tools.mjs';
 import { createProactiveEngine } from './proactive-engine.mjs';
 import { isSummarizingAgent } from './host-summarize.mjs';
@@ -885,6 +892,10 @@ export function createRunnerForSession(library, tm, session, { extensions, emitG
   let activeRequestId = null;
   // Set while this Bot takes a turn in a local group (local-group-turns.mjs).
   let groupTurn = null;
+  // Set while this Bot runs outside a room turn (a wake, a nudge, a message from a teammate) and the
+  // work it was last given came from a room: what it posts goes to that room (createRoomWorkCapture).
+  let workCapture = null;
+  const roomTurn = () => groupTurn ?? workCapture;
 
   const recordRequestId = (requestId) => {
     if (typeof requestId !== 'string' || !requestId) return;
@@ -1054,10 +1065,11 @@ export function createRunnerForSession(library, tm, session, { extensions, emitG
         return;
       }
       if (update.type === 'send-message' && update.message) {
-        const routed = groupTurn ? captureGroupSend(update) : null;
+        const turn = roomTurn();
+        const routed = turn ? captureGroupSend(update) : null;
         if (routed?.route === 'room') {
           // A group reply: the room posts it with this Bot as author; the 1:1 chat does not get it.
-          groupTurn.onRoomPost(update.message);
+          turn.onRoomPost(update.message);
           return undefined;
         }
         const entries = readSessionTranscriptEntries(tm, session);
@@ -1074,7 +1086,7 @@ export function createRunnerForSession(library, tm, session, { extensions, emitG
           } : {}),
           ...(update.userForm?.requestId ? { formRequestId: update.userForm.requestId } : {}),
           // A card raised in a group turn: its answer wakes this Bot in that room (resumeRoomCard).
-          ...(routed?.approval && groupTurn.room?.id ? { groupRoomId: groupTurn.room.id } : {}),
+          ...(routed?.approval && turn.room?.id ? { groupRoomId: turn.room.id } : {}),
         };
         persistTranscriptEntry(tm, session, entry);
         lastSentMessageId = sendId;
@@ -1089,7 +1101,7 @@ export function createRunnerForSession(library, tm, session, { extensions, emitG
         }
         emitGatewayEvent?.({ type: 'transcript', agentId, update });
         // A card raised in a group turn stays in this 1:1 chat; the room only gets a notice.
-        if (routed?.approval) groupTurn.onApproval(update.message);
+        if (routed?.approval) turn.onApproval(update.message);
         return sendId;
       }
       if (update.type === 'react-to-message') {
@@ -1141,14 +1153,37 @@ export function createRunnerForSession(library, tm, session, { extensions, emitG
         return;
       }
       if (typeof update.toolName === 'string' || typeof update.name === 'string') {
-        tm.rokbotTaskProgress?.noteActivity?.(agentId, {
-          kind: 'tool',
-          label: `执行工具: ${update.toolName || update.name}`,
-          status: update.status,
-        });
+        const toolName = String(update.toolName || update.name || '').trim();
+        if (!isBookkeepingActivity(toolName)) {
+          const rawDetail = update.command
+            || update.args?.command
+            || update.input?.command
+            || update.path
+            || update.args?.path
+            || update.input?.path
+            || update.query
+            || update.args?.query
+            || update.label
+            || update.title
+            || update.description
+            || '';
+          const detailText = typeof rawDetail === 'string' ? rawDetail.replace(/\s+/g, ' ').trim() : '';
+          const rawLine = detailText ? `${toolName}: ${detailText}` : toolName;
+          const label = humanizeActivityLabel(rawLine);
+          if (label) {
+            tm.rokbotTaskProgress?.noteActivity?.(agentId, {
+              kind: 'tool',
+              label,
+              status: update.status,
+            });
+          }
+        }
       } else if (update.type === 'status' || update.type === 'progress' || update.type === 'activity') {
-        const text = update.label || update.message || update.text || update.status;
-        if (text) tm.rokbotTaskProgress?.noteActivity?.(agentId, { kind: 'tool', label: String(text) });
+        const text = String(update.label || update.message || update.text || update.status || '').trim();
+        if (text && !isBookkeepingActivity(text)) {
+          const label = humanizeActivityLabel(text);
+          if (label) tm.rokbotTaskProgress?.noteActivity?.(agentId, { kind: 'tool', label });
+        }
       }
       emitGatewayEvent?.({ type: 'transcript', agentId, update });
     },
@@ -1407,7 +1442,7 @@ export function createRunnerForSession(library, tm, session, { extensions, emitG
       resolveRules: async () => (await skillsExt?.resolveTeamRules?.()) ?? [],
     },
     sendToAgent: createAgentMessageSender({ tm, fromAgentId: agentId, federation: federationExt, canReach: reachable,
-      groupTurn: () => groupTurn }),
+      groupTurn: roomTurn }),
     transport,
   });
   // Record who started each run; ProposeModelChange refuses outside a client-sent user turn.
@@ -1431,14 +1466,32 @@ export function createRunnerForSession(library, tm, session, { extensions, emitG
       }, async () => {
         let result;
         let threw = false;
+        // A hidden run outside a room turn (a background or restart wake, a task nudge, a teammate's
+        // message) carries on the work the Bot was last given. When that came from a room, the run
+        // posts there. A proactive check-in is the Bot's own and a routine run has its own destination:
+        // both stay where they were.
+        const workRooms = memberWorkRooms(tm);
+        const ownRun = options?.isProactiveCheckIn === true || options?.requestSource === 'proactive'
+          || options?.inAutomationRun === true;
+        const carriesRoomWork = groupTurn == null && options?.hidden === true && !ownRun && workRooms.has(agentId);
+        const ownCapture = carriesRoomWork ? await createRoomWorkCapture(tm, workRooms.get(agentId), agentId) : null;
+        if (carriesRoomWork && !ownCapture) workRooms.delete(agentId);
+        if (ownCapture) workCapture = ownCapture;
         tm.rokbotTaskProgress?.invalidateAndEmit?.(agentId);
         try {
-          result = await runUnrecorded(prompt, options, ...rest);
+          // The Bot is told where this run's posts go; otherwise it reaches for PostToGroupChat or its 1:1 chat.
+          const runPrompt = ownCapture && typeof prompt === 'string' ? roomWorkPrompt(prompt, ownCapture.room.name) : prompt;
+          result = await runUnrecorded(runPrompt, options, ...rest);
           return result;
         } catch (error) {
           threw = true;
           throw error;
         } finally {
+          if (ownCapture && workCapture === ownCapture) workCapture = null;
+          // A room turn gives the Bot the room's work; the user's own message in the 1:1 chat takes it back.
+          if (groupTurn?.room?.id) workRooms.set(agentId, groupTurn.room.id);
+          else if (typeof typedText === 'string') workRooms.delete(agentId);
+          if (ownCapture) void ownCapture.wakeRoom();
           const aborted = Boolean(threw || result?.aborted);
           if (!isSummarizingAgent(agentId) && !tm.rokbotAutoCompaction?.isCompacting?.(agentId)) {
             tm.rokbotAutoCompaction?.onTurnFinished?.(agentId, {
@@ -1459,6 +1512,9 @@ export function createRunnerForSession(library, tm, session, { extensions, emitG
     groupTurn = capture;
     return () => { if (groupTurn === capture) groupTurn = null; };
   };
+  // The room of the member turn this runner is taking now: background work started in it belongs to
+  // that room (background-recovery.mjs records it and wakes the member there).
+  runner.rokbotGroupRoomId = () => roomTurn()?.room?.id ?? null;
   return runner;
 }
 
@@ -1792,6 +1848,89 @@ async function resumeRoomCard(tm, memberSession, isCard, prompt) {
     (room) => resumeMemberInRoom(tm, room, memberSession.id, roomCardAnswerPrompt(prompt)));
 }
 
+/**
+ * A background wake for work a member started in a group room (background-recovery.mjs `roomId`): the
+ * member is woken in that room, so what the work produced (a file, a result, the next hand-over) is
+ * posted there. A wake in its 1:1 chat put the room's work where the room never saw it. Falls back to
+ * the 1:1 chat when the room or the member is gone.
+ */
+async function deliverBackgroundWake(tm, runtimeCtx, agentId, prompt, { source, roomId, entries }) {
+  if (roomId && !tm.disposed && !tm.sessions?.isAgentGone?.(roomId)) {
+    const woken = await withBackgroundSessionLease(tm.sessions, roomId,
+      (room) => resumeMemberInRoom(tm, room, agentId, roomBackgroundPrompt(prompt), { lane: 'agent' }));
+    if (woken) return 'delivered';
+  }
+  return await runBackgroundWake(tm, runtimeCtx, agentId, prompt, { source, entries });
+}
+
+// --- A member's room work outside room turns.
+// A member's posts reach its room while it takes a room turn. The work it was given there goes on
+// in runs outside one: a task-progress nudge, a wake after its model came back, a teammate's
+// SendToAgent, a restart. Those ran in its 1:1 chat, so the room's work (the finished video, the
+// next hand-over) went where the room never saw it. Each Bot keeps the room its last given work came
+// from (a room turn sets it, the user's own 1:1 message clears it); a hidden run outside a room turn
+// posts to that room through this capture, and the room then takes a turn for whoever it addressed.
+const workRoomsByHost = new WeakMap();
+
+function memberWorkRooms(tm) {
+  let rooms = workRoomsByHost.get(tm);
+  if (!rooms) workRoomsByHost.set(tm, rooms = new Map());
+  return rooms;
+}
+
+/** The ids of a local room's members, or null when the room is gone or the glue cannot say. */
+function roomMemberIds(tm, roomId) {
+  const glue = tm.groupChat;
+  if (tm.disposed || tm.sessions?.isAgentGone?.(roomId) || typeof glue?.localGroupConfig !== 'function') return null;
+  try {
+    const memberIds = glue.localGroupConfig(tm.sessionStore?.getAgentDir?.(roomId))?.memberIds;
+    return Array.isArray(memberIds) ? memberIds : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The capture for a member's run that carries `roomId`'s work, or null when it is no longer a member. */
+async function createRoomWorkCapture(tm, roomId, memberId) {
+  const glue = tm.groupChat;
+  const memberIds = roomMemberIds(tm, roomId);
+  if (!memberIds?.includes(memberId) || typeof glue?.postGroupMemberMessage !== 'function') return null;
+  const roster = tm.roster?.listAgentsSync?.() ?? [];
+  const nameOf = (id) => roster.find((agent) => agent.id === id)?.name || id;
+  const member = { id: memberId, name: nameOf(memberId) };
+  let posted = false;
+  let chain = Promise.resolve();
+  const post = (message) => {
+    posted = true;
+    chain = chain.then(() => withBackgroundSessionLease(tm.sessions, roomId, (room) => {
+      // The delivery record must exist before the line does, or it counts the line as seen.
+      glue.deliveryFor?.(room);
+      glue.postGroupMemberMessage(room, member, message);
+    })).catch((error) => tm.hostLog?.(`room post of ${memberId} to ${roomId} failed: ${error?.message ?? error}`, 'error'));
+  };
+  return {
+    room: { id: roomId, name: nameOf(roomId), members: memberIds.map((id) => ({ id, name: nameOf(id) })) },
+    onRoomPost: post,
+    onApproval: (message) => post(groupApprovalNotice(member, message)),
+    /** After the run: the room takes a turn, so a member its posts addressed answers there. */
+    async wakeRoom() {
+      if (!posted) return;
+      await chain;
+      if (typeof glue.runGroupTurn !== 'function' || !tm.sendPipeline?.nextTurnEpoch) return;
+      await withBackgroundSessionLease(tm.sessions, roomId, async (room) => {
+        tm.runLifecycle?.beginSessionRun?.(room);
+        const run = () => {
+          tm.runLifecycle?.activeRequestSources?.set?.(room.id, 'agent');
+          return glue.runGroupTurn(room, tm.sendPipeline.nextTurnEpoch(room), { lane: 'agent' });
+        };
+        await (tm.runLifecycle?.enqueueExclusiveRun
+          ? tm.runLifecycle.enqueueExclusiveRun(room.id, run, { lane: 'agent', source: 'agent' })
+          : run());
+      }).catch((error) => tm.hostLog?.(`room turn after ${memberId}'s work failed: ${error?.message ?? error}`, 'error'));
+    },
+  };
+}
+
 /** What a member is told of the user's answer to its choice card (the 1:1 chat gets the bare value). */
 function widgetAnswerPrompt(entry, value) {
   const question = String(entry?.message?.widget?.prompt ?? '').replace(/\s+/g, ' ').trim();
@@ -1933,7 +2072,8 @@ export function installBackgroundRecovery(tm, { library, extensions, sandRoot, e
     filePath: pendingWakeFilePath(root),
     config: config ?? resolveBackgroundRecoveryConfig(env),
     log: hostLog,
-    deliver: (agentId, prompt, { source }) => runBackgroundWake(tm, runtimeCtx, agentId, prompt, { source, entries: wakeEntries }),
+    deliver: (agentId, prompt, { source, roomId }) => deliverBackgroundWake(tm, runtimeCtx, agentId, prompt,
+      { source, roomId, entries: wakeEntries }),
     // resume-ownership blocks local work from its start until the startup resume released it;
     // before it has started, the turn-execution default (allowed) says nothing about readiness.
     isReady: () => {

@@ -1270,3 +1270,64 @@ test('desktop scripts replace native select/checkbox controls with official-styl
   const groupCreateSrc = fs.readFileSync(path.join(ROOT, 'mac/clients/desktop/group-create.cjs'), 'utf8');
   assert.match(groupCreateSrc, /\.rokbot-group-create__checkbox\s*\{[^}]*appearance:\s*none/s);
 });
+
+test('tasks-proactive hides turn workers, localizes shell workers, humanizes bare shell, and displays active-plan done/total', async () => {
+  const doc = createDomStub();
+  const win = createWindowStub(doc);
+  const header = doc.createElement('div');
+  header.className = 'sand-chat-header';
+  const row = doc.createElement('div');
+  row.className = 'sand-chat-header__identity-row';
+  const identity = doc.createElement('button');
+  identity.className = 'sand-chat-header__identity';
+  row.append(identity);
+  header.append(row);
+  doc.body.append(header);
+
+  const now = Date.now();
+  const ctrl = tasksProactive.installTasksProactive({
+    document: doc,
+    window: win,
+    locale: 'zh-CN',
+    getViewingAgentId: () => 'bot-sync',
+    listOverview: async () => ({
+      items: [{
+        agentId: 'bot-sync',
+        isRunning: true,
+        activeProgress: { summary: '在 sv 上部署 Caddy', phase: 'working', done: 1, total: 3 },
+        openTaskCount: 2,
+        runningWorkerCount: 1,
+      }],
+    }),
+    getSnapshot: async () => ({
+      ok: true,
+      snapshot: {
+        agentId: 'bot-sync',
+        isRunning: true,
+        activeProgress: { summary: '在 sv 上部署 Caddy', phase: 'working', done: 1, total: 3 },
+        tasks: [
+          { key: 'T-2', title: '在 sv 上部署 Caddy', status: 'in_progress', updatedAtMs: now, createdAtMs: now - 5000 },
+          { key: 'T-3', title: '公网验收', status: 'queued', updatedAtMs: now, createdAtMs: now - 5000 },
+        ],
+        workers: [
+          { kind: 'turn', workId: 'turn-1', status: 'running', title: 'raw turn prompt', elapsedMs: 2000, toolCallCount: 1 },
+          { kind: 'shell', workId: 'sh-1', status: 'running', title: 'shell', lastActivity: '执行工具: shell', elapsedMs: 12000, toolCallCount: 4 },
+        ],
+      },
+    }),
+  });
+
+  await ctrl.refresh();
+  const cap = doc.querySelector('.rokbot-task-capsule');
+  assert.ok(cap && cap.hidden === false);
+  cap.click();
+  await new Promise((r) => setTimeout(r, 10));
+  const popover = doc.querySelector('.rokbot-task-popover');
+  const workerTitles = popover.querySelectorAll('.rokbot-task-drawer__worker .rokbot-task-drawer__title').map((el) => el.textContent);
+  assert.equal(workerTitles.length, 1, 'turn worker is excluded');
+  assert.match(workerTitles[0], /^\[后台命令\] 正在执行终端命令/);
+  assert.equal(popover.querySelector('.rokbot-task-popover__pct').textContent, '1/3 · 33%');
+  assert.equal(popover.querySelector('.rokbot-task-popover__fill').style.width, '33%');
+
+  ctrl.destroy();
+});

@@ -41,6 +41,20 @@
 | --- | --- |
 | <img src="images/rokbot-web-desktop.png" width="420" alt="桌面布局：会话按待处理、进行中、未读、已读分组，右侧是运维助手的巡检结果" /> | <img src="images/rokbot-client-live-vnc.png" width="420" alt="对话旁边显示 Bot 电脑的实时画面" /> |
 
+## 实验性插件、Orca 编码工作台与聊天页内浮动抽屉（实验性质）
+
+> 桌面端插件系统及内置编码代理 / CUA 图形驱动均处于实验阶段（Experimental），交互与接口后续可能继续迭代。
+
+| 聊天页内编码卡片 | 页内右侧浮动抽屉 · 对话（深色） |
+| --- | --- |
+| <img src="images/readme/coding-chat-card.webp" width="420" alt="Bot 对话流内嵌 Orca 编码会话卡片（实验性质）" /> | <img src="images/readme/coding-drawer-dark.webp" width="420" alt="桌面端聊天页内右侧浮动编码抽屉（深色）" /> |
+| **页内 Diff 审阅与行级批注** | **独立 Orca 编码工作台（深色）** |
+| <img src="images/readme/coding-drawer-diff.webp" width="420" alt="页内编码抽屉 Diff 审阅与暂存提交操作" /> | <img src="images/readme/coding-workbench-dark.webp" width="420" alt="独立 Orca 编码工作台（实验性质）" /> |
+
+| 移动端深色页内底部抽屉 · 对话 | 移动端浅色页内底部抽屉 · Diff |
+| --- | --- |
+| <img src="images/readme/coding-drawer-mobile-dark.webp" width="220" alt="移动端深色聊天页内底部编码抽屉" /> | <img src="images/readme/coding-drawer-mobile-light.webp" width="220" alt="移动端浅色聊天页内底部编码抽屉 Diff 视图" /> |
+
 ## 管理页
 
 | 概览与用量 | 对话模型与路由 |

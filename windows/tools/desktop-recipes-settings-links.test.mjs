@@ -113,5 +113,17 @@ for (const target of ['windows', 'mac', 'linux-x64', 'linux-arm64']) {
     // #243: the settings preview must not read `t` before the block own `let t = rhe(...)`.
     assert.ok(eaAdded.includes('rokSettingsLinkPreview(e.id,e.id,r)'), `${target} eagerApp previews settings links with the route id, not the shadowed t`);
     assert.ok(!eaAdded.includes('rokSettingsLinkPreview(e.id,t,r)'), `${target} eagerApp does not pass the shadowed t to the preview`);
+    // #247: an app whose status the client cannot describe (empty tools, unavailable local client)
+    // must not throw while the page reads the descriptor's command. Inside a recipe, bytes the
+    // target shares with the source are copy runs, so `?.command` arrives as a `?` insertion
+    // followed by the copy run starting at `command`.
+    const caEntry = manifest.files.find(e => e.path.endsWith(meta.chunks.connectedApps));
+    assert.ok(caEntry, `${target} manifest lists the connected-apps chunk`);
+    const caRecipe = JSON.parse(gunzipSync(await readFile(new URL(caEntry.recipe, recipesDir))).toString('utf8'));
+    const question = caRecipe.ops.findIndex(op => op[0] === 'add' && Buffer.from(op[1], 'base64').toString('utf8') === '?');
+    const next = caRecipe.ops[question + 1];
+    assert.ok(question > 0 && next?.[0] === 'copy', `${target} connected apps guards the descriptor command`);
+    const source = await readFile(new URL(`../../${caEntry.source}`, new URL('../../', recipesDir)), 'utf8').catch(() => '');
+    if (source) assert.ok(source.startsWith('.command', next[1]), `${target} the guard sits on the descriptor command`);
   });
 }

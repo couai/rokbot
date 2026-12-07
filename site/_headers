@@ -6,6 +6,8 @@
   Link: <https://rokbot.cosfoc.com/llms.txt>; rel="llms-txt"
 /en/*
   Link: <https://rokbot.cosfoc.com/llms.txt>; rel="llms-txt"
+/changelog/*
+  Link: <https://rokbot.cosfoc.com/llms.txt>; rel="llms-txt"
 /404.html
   X-Robots-Tag: noindex, follow
 /llms.txt

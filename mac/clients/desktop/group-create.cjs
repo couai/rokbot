@@ -1829,7 +1829,7 @@ html.rokbot-phone .rokbot-group-create__btn--primary {
         if (Array.isArray(mutations) && mutations.length > 0 && mutations.every(m => {
           const target = m.target;
           return target && typeof target.closest === 'function'
-            && (target.closest('.rokbot-group-create__backdrop') || target.closest(`[${BTN_ATTR}]`));
+            && (target.closest('.rokbot-group-create__backdrop') || target.closest(`[${BTN_ATTR}]`) || target.closest('[data-rokbot-coding-entry]') || target.closest('[data-rokbot-coding-card]'));
         })) return;
         syncEntryButtons();
       });

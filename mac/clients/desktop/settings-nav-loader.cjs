@@ -37,6 +37,11 @@
           || target.closest('[data-rokbot-about-settings]')
           || target.closest('[data-rokbot-about-page]')
           || target.closest('[data-rokbot-about-nav]')
+          || target.closest('[data-rokbot-plugins-page]')
+          || target.closest('[data-rokbot-plugins-nav]')
+          || target.closest('[data-rokbot-plugin-settings]')
+          || target.closest('[data-rokbot-coding-entry]')
+          || target.closest('[data-rokbot-coding-card]')
           || target.closest('[data-rokbot-suggestions-page]')
           || target.closest('[data-rokbot-suggestions-nav]'));
     };

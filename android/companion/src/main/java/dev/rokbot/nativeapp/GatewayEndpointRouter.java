@@ -88,6 +88,7 @@ public final class GatewayEndpointRouter {
                 setLastAgentId(id);
                 ComposerSuggestionsOverlay.onGatewayRequest(path, id);
                 TaskProgressOverlay.onGatewayRequest(path, id);
+                CodingLinkCardOverlay.onGatewayRequest(path, id);
                 VoiceCallOverlay.onGatewayRequest(path, id);
             }
         }
@@ -111,6 +112,7 @@ public final class GatewayEndpointRouter {
         if (!id.isEmpty() && id.length() <= 256) {
             ComposerSuggestionsOverlay.onGatewayRequest(path, id);
             TaskProgressOverlay.onGatewayRequest(path, id);
+            CodingLinkCardOverlay.onGatewayRequest(path, id);
             VoiceCallOverlay.onGatewayRequest(path, id);
         }
     }

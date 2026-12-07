@@ -40,6 +40,25 @@ final class CanvasLinks {
         from.startActivity(i);
     }
 
+    static void openPlugin(Context from, PluginModel.PluginLink link) {
+        openPlugin(from, link, true);
+    }
+
+    static void openPlugin(Context from, PluginModel.PluginLink link, boolean asDrawer) {
+        if (link == null || from == null) return;
+        Class<?> target = asDrawer ? PluginWorkbenchSheetActivity.class : PluginWorkbenchActivity.class;
+        Intent i = new Intent(from, target);
+        i.putExtra(PluginWorkbenchActivity.EXTRA_PLUGIN_ID, link.pluginId);
+        if (link.sessionId != null && !link.sessionId.isEmpty()) {
+            i.putExtra(PluginWorkbenchActivity.EXTRA_SESSION_ID, link.sessionId);
+        }
+        if (link.machineId != null && !link.machineId.isEmpty()) {
+            i.putExtra(PluginWorkbenchActivity.EXTRA_MACHINE_ID, link.machineId);
+        }
+        if (!(from instanceof Activity)) i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        from.startActivity(i);
+    }
+
     /** The canvas id an implicit VIEW intent would send to the browser, or null. */
     static String canvasIdOf(Intent intent) {
         if (intent == null || !Intent.ACTION_VIEW.equals(intent.getAction()) || intent.getComponent() != null) return null;
@@ -48,7 +67,15 @@ final class CanvasLinks {
         return data == null ? null : CanvasModel.appLinkId(data.toString());
     }
 
-    /** expo-web-browser asked for a Custom Tab with a canvas or RokBot settings link: open natively instead. */
+    /** The plugin UI target an implicit VIEW intent would send to the browser, or null. */
+    static PluginModel.PluginLink pluginLinkOf(Intent intent) {
+        if (intent == null || !Intent.ACTION_VIEW.equals(intent.getAction()) || intent.getComponent() != null) return null;
+        if (intent.getBooleanExtra(EXTRA_ALLOW_EXTERNAL, false)) return null;
+        Uri data = intent.getData();
+        return data == null ? null : PluginModel.parseUiLink(data.toString());
+    }
+
+    /** expo-web-browser asked for a Custom Tab with a canvas, plugin UI, or RokBot settings link: open natively instead. */
     static boolean interceptBrowserProxy(Activity activity) {
         if (activity == null || !BROWSER_PROXY.equals(activity.getClass().getName())) return false;
         Intent intent = activity.getIntent();
@@ -56,6 +83,15 @@ final class CanvasLinks {
         if (url == null && intent != null) url = intent.getDataString();
         String id = CanvasModel.appLinkId(url);
         if (id == null) {
+            PluginModel.PluginLink pluginLink = PluginModel.parseUiLink(url);
+            if (pluginLink != null) {
+                intent.removeExtra(EXTRA_BROWSER_URL);
+                intent.setData(null);
+                try { openPlugin(activity, pluginLink); } catch (Throwable t) { Log.w(TAG, "plugin open failed", t); }
+                activity.setResult(Activity.RESULT_CANCELED);
+                activity.finish();
+                return true;
+            }
             if (!SettingsDeepLinkRouter.tryOpen(activity, url)) return false;
             intent.removeExtra(EXTRA_BROWSER_URL);
             intent.setData(null);
@@ -120,6 +156,15 @@ final class CanvasLinks {
                     return null;
                 } catch (Throwable t) {
                     Log.w(TAG, "canvas open failed, falling back to the browser", t);
+                }
+            }
+            PluginModel.PluginLink pluginLink = pluginLinkOf(intent);
+            if (pluginLink != null && who != null) {
+                try {
+                    openPlugin(who, pluginLink);
+                    return null;
+                } catch (Throwable t) {
+                    Log.w(TAG, "plugin UI open failed, falling back to the browser", t);
                 }
             }
             if (intent != null && Intent.ACTION_VIEW.equals(intent.getAction()) && intent.getComponent() == null

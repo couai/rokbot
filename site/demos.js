@@ -27,7 +27,8 @@
         chat: 'Bot 边打字流式回复，遇到风险操作自动弹出原生审批卡片。你可以直接点击「本次允许」看它执行并生成 16:9 图片，或点「拒绝」取消操作。',
         vnc: 'Host 内置 Linux 执行桌面（rokbot-box）。观察 Bot 自主移动鼠标和输入命令，点击「接管操作」即可亲自在沙盒终端里敲命令或点击浏览器。',
         models: '切换主模型与思考强度，点击「模拟 429 限流」体验主模型在首字输出前无感切换至备用链，已输出内容后绝不重复调用工具。',
-        auto: 'Host 内置本地 cron 计时器按时间轴触发例行巡检，同时支持 HMAC-SHA256 签名校验（±5 分钟）的 Webhook 外部触发入口。'
+        auto: 'Host 内置本地 cron 计时器按时间轴触发例行巡检，同时支持 HMAC-SHA256 签名校验（±5 分钟）的 Webhook 外部触发入口。',
+        coding: '【实验性质】在 Bot 对话卡片直接展开页内 Orca 浮动抽屉，不离开主对话即可审批工具、审阅 Diff 行级批注、切换 Codex/Claude/Antigravity 或操作 Worktree 终端。'
       },
       groups: { pending: '待处理', working: '进行中', unread: '未读', read: '已读' },
       bots: {
@@ -76,7 +77,8 @@
         chat: 'Watch the Bot stream a reply, trigger a native Approval Card for a risky shell command (try clicking Allow once or Deny!), and return a generated 16:9 image attachment.',
         vnc: 'Live view of the Linux execution desktop (rokbot-box). Watch the Bot move its cursor and type shell commands — click Take Over to type in the terminal yourself.',
         models: 'Pick a primary model and reasoning effort, then click Simulate 429 to watch zero-token pre-stream failover cascade cleanly to Fallback #1 without duplicate tool calls.',
-        auto: 'Built-in local cron scheduler fires Bot routines on time with single-flight locking, paired with HMAC-SHA256 (±5 min) signed Webhook triggers.'
+        auto: 'Built-in local cron scheduler fires Bot routines on time with single-flight locking, paired with HMAC-SHA256 (±5 min) signed Webhook triggers.',
+        coding: '[Experimental] Click the inline session card in chat to slide open the floating Orca drawer without leaving the conversation — approve commands, review diffs inline, switch engines, or run terminal checks.'
       },
       groups: { pending: 'Needs attention', working: 'In progress', unread: 'Unread', read: 'Read' },
       bots: {
@@ -802,6 +804,32 @@
       await w(2000);
     } else if (activeTab === 'chat') {
       await runChatSequence(g, runner.wait);
+    } else if (activeTab === 'coding') {
+      var cLayout = $('#simCodingLayout');
+      var openBtn = $('#simOrcaOpenBtn');
+      var appBtn = $('#simCdApproveBtn');
+      var diffTabBtn = $('[data-cd-tab="diff"]', cLayout);
+      var lineBtn = $('#simCdDiffLineBtn');
+      var commitBtn = $('#simCdCommitBtn');
+      var termTabBtn = $('[data-cd-tab="terminal"]', cLayout);
+      var closeBtn = $('#simCdCloseBtn');
+      var resetFn = window.__rokbotResetCodingDemo;
+      if (resetFn) resetFn();
+      await w(750);
+      if (openBtn) await pointer.click(openBtn, g);
+      await w(950);
+      if (appBtn) await pointer.click(appBtn, g);
+      await w(900);
+      if (diffTabBtn) await pointer.click(diffTabBtn, g);
+      await w(850);
+      if (lineBtn) await pointer.click(lineBtn, g);
+      await w(950);
+      if (commitBtn) await pointer.click(commitBtn, g);
+      await w(900);
+      if (termTabBtn) await pointer.click(termTabBtn, g);
+      await w(1400);
+      if (closeBtn) await pointer.click(closeBtn, g);
+      await w(1200);
     } else if (activeTab === 'vnc') {
       if (vncHuman) { await w(1500); return; }
       var cmds = [
@@ -1789,6 +1817,164 @@
         else if (!document.hidden && visible && !stopped && motionOK()) start();
       });
       cycleTimers.push(stopForever);
+    }
+
+    // 00. 12-07 A: In-chat Coding Card & Floating Drawer (Experimental)
+    var drawerDemo = $('#wnDrawerDemo');
+    if (drawerDemo) {
+      var dStage = $('[data-wn-drawer-stage]', drawerDemo);
+      var dBtns = $$('[data-wn-drawer]', drawerDemo);
+      var dOpenBtn = $('[data-wn-drawer-open]', drawerDemo);
+      var dCloseBtn = $('[data-wn-drawer-close]', drawerDemo);
+      var dPanes = $$('[data-wn-drawer-pane]', drawerDemo);
+      var setDrawerState = function (mode) {
+        dBtns.forEach(function (b) {
+          var on = b.dataset.wnDrawer === mode;
+          b.classList.toggle('is-active', on);
+          b.setAttribute('aria-pressed', on ? 'true' : 'false');
+        });
+        var isOpen = mode !== 'card';
+        if (dStage) dStage.classList.toggle('is-open', isOpen);
+        dPanes.forEach(function (p) {
+          p.classList.toggle('is-active', p.dataset.wnDrawerPane === (isOpen ? mode : 'activity'));
+        });
+      };
+      dBtns.forEach(function (b) {
+        b.addEventListener('click', function () { setDrawerState(b.dataset.wnDrawer); });
+      });
+      if (dOpenBtn) dOpenBtn.addEventListener('click', function () { setDrawerState('activity'); });
+      if (dCloseBtn) dCloseBtn.addEventListener('click', function () { setDrawerState('card'); });
+      autoCycle(drawerDemo, ['card', 'activity', 'diff', 'terminal'], setDrawerState, 3000);
+    }
+
+    // 00b. 12-07 B: CUA Driver & Plugin Host (Experimental)
+    var cuaDemo = $('#wnCuaDemo');
+    if (cuaDemo) {
+      var cuaBtns = $$('[data-wn-cua]', cuaDemo);
+      var cuaPanes = $$('[data-wn-cua-pane]', cuaDemo);
+      var setCua = function (id) {
+        cuaBtns.forEach(function (b) {
+          var on = b.dataset.wnCua === id;
+          b.classList.toggle('is-active', on);
+          b.setAttribute('aria-pressed', on ? 'true' : 'false');
+        });
+        cuaPanes.forEach(function (p) { p.classList.toggle('is-active', p.dataset.wnCuaPane === id); });
+      };
+      cuaBtns.forEach(function (b) { b.addEventListener('click', function () { setCua(b.dataset.wnCua); }); });
+      autoCycle(cuaDemo, ['cua', 'native', 'hires'], setCua, 3200);
+    }
+
+    // 00c. 12-07 C: Task Sync, Shell Humanizer & Group/Box Relay
+    var t1207Demo = $('#wnTasks1207Demo');
+    if (t1207Demo) {
+      var tBtns = $$('[data-wn-t1207]', t1207Demo);
+      var tPanes = $$('[data-wn-t1207-pane]', t1207Demo);
+      var setT1207 = function (id) {
+        tBtns.forEach(function (b) {
+          var on = b.dataset.wnT1207 === id;
+          b.classList.toggle('is-active', on);
+          b.setAttribute('aria-pressed', on ? 'true' : 'false');
+        });
+        tPanes.forEach(function (p) { p.classList.toggle('is-active', p.dataset.wnT1207Pane === id); });
+      };
+      tBtns.forEach(function (b) { b.addEventListener('click', function () { setT1207(b.dataset.wnT1207); }); });
+      autoCycle(t1207Demo, ['shell', 'group', 'box'], setT1207, 3200);
+    }
+
+    // 00d. 12-07 D: Image Guardrail & 1.7.5 Polish
+    var g1207Demo = $('#wnGuard1207Demo');
+    if (g1207Demo) {
+      var gBtns = $$('[data-wn-g1207]', g1207Demo);
+      var gPanes = $$('[data-wn-g1207-pane]', g1207Demo);
+      var setG1207 = function (id) {
+        gBtns.forEach(function (b) {
+          var on = b.dataset.wnG1207 === id;
+          b.classList.toggle('is-active', on);
+          b.setAttribute('aria-pressed', on ? 'true' : 'false');
+        });
+        gPanes.forEach(function (p) { p.classList.toggle('is-active', p.dataset.wnG1207Pane === id); });
+      };
+      gBtns.forEach(function (b) { b.addEventListener('click', function () { setG1207(b.dataset.wnG1207); }); });
+      autoCycle(g1207Demo, ['guard', 'blink', 'preview'], setG1207, 3300);
+    }
+
+    // Interactive wiring for Playground Tab 06 (Plugins & In-Chat Floating Session Drawer)
+    var cLayout = $('#simCodingLayout');
+    if (cLayout) {
+      var cdTabs = $$('[data-cd-tab]', cLayout);
+      var cdPanes = $$('[data-cd-pane]', cLayout);
+      var cdEngBtns = $$('[data-cd-eng]', cLayout);
+      var cdEngLabel = $('#simCdEngineBadge');
+      var cardEngLabel = $('#simOrcaEngineBadge');
+      var openBtn = $('#simOrcaOpenBtn');
+      var closeBtn = $('#simCdCloseBtn');
+      var appBox = $('#simCdApprovalBox');
+      var appBtn = $('#simCdApproveBtn');
+      var appStat = $('#simCdApprovalStatus');
+      var lineBtn = $('#simCdDiffLineBtn');
+      var commentBox = $('#simCdCommentBox');
+      var commitBtn = $('#simCdCommitBtn');
+      var commitStat = $('#simCdCommitStatus');
+      var termOut = $('#simCdTermOut');
+      var termChips = $$('[data-cd-cmd]', cLayout);
+
+      function selectCdTab(id) {
+        cdTabs.forEach(function (b) { b.classList.toggle('is-active', b.dataset.cdTab === id); });
+        cdPanes.forEach(function (p) { p.classList.toggle('is-active', p.dataset.cdPane === id); });
+      }
+      function setCdOpen(open) {
+        cLayout.classList.toggle('is-drawer-open', Boolean(open));
+      }
+      function resetCodingDemo() {
+        setCdOpen(false);
+        selectCdTab('activity');
+        if (appStat) {
+          appStat.hidden = true;
+        }
+        if (appBox) appBox.classList.remove('is-done');
+        if (appBtn) appBtn.disabled = false;
+        if (commentBox) commentBox.hidden = true;
+        if (commitStat) commitStat.hidden = true;
+        if (commitBtn) commitBtn.disabled = false;
+        if (termOut) termOut.textContent = '$ node --test  →  2 pass, 0 fail (feat/inpage-drawer)';
+      }
+      window.__rokbotResetCodingDemo = resetCodingDemo;
+
+      if (openBtn) openBtn.addEventListener('click', function () { setCdOpen(true); });
+      if (closeBtn) closeBtn.addEventListener('click', function () { setCdOpen(false); });
+      cdTabs.forEach(function (b) {
+        b.addEventListener('click', function () { selectCdTab(b.dataset.cdTab); });
+      });
+      cdEngBtns.forEach(function (b) {
+        b.addEventListener('click', function () {
+          var nm = b.dataset.cdEng;
+          cdEngBtns.forEach(function (x) { x.classList.toggle('is-active', x === b); });
+          if (cdEngLabel) cdEngLabel.textContent = nm;
+          if (cardEngLabel) cardEngLabel.textContent = nm;
+        });
+      });
+      if (appBtn) {
+        appBtn.addEventListener('click', function () {
+          appBtn.disabled = true;
+          if (appStat) appStat.hidden = false;
+        });
+      }
+      if (lineBtn && commentBox) {
+        lineBtn.addEventListener('click', function () {
+          commentBox.hidden = !commentBox.hidden;
+        });
+      }
+      if (commitBtn && commitStat) {
+        commitBtn.addEventListener('click', function () {
+          commitBtn.disabled = true;
+          commitStat.hidden = false;
+        });
+      }
+      termChips.forEach(function (chip) {
+        chip.addEventListener('click', function () {
+          if (termOut) termOut.textContent = chip.dataset.cdOut || chip.dataset.cdCmd;
+        });
+      });
     }
 
     // 0. 12-05 A: Streaming voice calls

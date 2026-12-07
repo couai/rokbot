@@ -447,6 +447,31 @@ rokbot --version
 </details>
 
 <details>
+<summary><img src="docs/images/icons/terminal.svg" width="18" height="18" alt="" /> <strong>插件系统、CUA 图形驱动与本地编码工作台（实验性质）</strong>：聊天页内浮动抽屉、Orca 界面、Worktree 隔离与历史会话导入</summary>
+
+> **实验性质说明**：桌面端插件宿主与内置插件（`cua` 跨平台图形驱动、`coding-agents` 本地编码代理插件、Orca 编码工作台与聊天页内浮动抽屉）目前均处于 **实验阶段（Experimental）**，接口与交互仍在快速演进，建议先在非核心目录或测试工作区试用，并在提交或推送前通过页面审批与 Diff 审阅确认改动。
+
+- **独立插件宿主与「插件」设置页**：桌面端与网页端新增独立「插件」管理页，支持按槽位互斥切换或并行启用非互斥插件；Host 侧通过 `/local/plugins`、`/plugin-ui/*` 与实时事件流打通双向控制。
+- **CUA 跨平台图形驱动（实验性质）**：支持 Mac / Windows / Linux 单飞下载安装 CUA Driver 与系统权限检查；由 `tool-hints` 策略将高分 UI 截图以 `1920px / 512KB / q90` 清晰保留。
+- **本地编码代理插件与聊天页内浮动抽屉（实验性质）**：支持在本机接入 **Codex CLI**、**Claude Code** 与 **Antigravity ACP** 会话，提供 Git Worktree 隔离、免手输文件夹选择器及本机历史会话导入继续；点击 Bot 对话卡片即可**不脱离主对话**展开桌面右侧 / 手机底部 Orca 浮动抽屉，直接审批命令、行级 Diff 批注、切换引擎或操作终端。
+
+<table>
+  <tr>
+    <td align="center"><img src="docs/images/readme/coding-chat-card.webp" width="380" alt="Bot 对话流内嵌 Orca 编码会话卡片（实验性质）" /><br /><sub>聊天页内编码卡片（实验性质）</sub></td>
+    <td align="center"><img src="docs/images/readme/coding-drawer-dark.webp" width="380" alt="桌面端聊天页内右侧浮动编码抽屉：对话与工具轨迹（深色）" /><br /><sub>页内右侧浮动抽屉 · 对话</sub></td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/images/readme/coding-drawer-diff.webp" width="380" alt="页内编码抽屉 Diff 审阅与暂存提交操作" /><br /><sub>页内 Diff 审阅与行级批注</sub></td>
+    <td align="center"><img src="docs/images/readme/coding-drawer-mobile-dark.webp" width="180" alt="移动端聊天页内底部编码抽屉（实验性质）" /><br /><sub>移动端底部抽屉</sub></td>
+  </tr>
+  <tr>
+    <td align="center" colspan="2"><img src="docs/images/readme/coding-workbench-dark.webp" width="520" alt="独立 Orca 编码工作台（实验性质）：多 Worktree、Diff 与 Worktree 终端" /><br /><sub>独立 Orca 编码工作台（Codex / Claude Code / Antigravity）</sub></td>
+  </tr>
+</table>
+
+</details>
+
+<details>
 <summary><img src="docs/images/icons/terminal.svg" width="18" height="18" alt="" /> <strong>rokbot 命令行</strong>：部署、更新、回滚、打包收进一个命令</summary>
 
 - **一个命令管部署**：`rokbot` 把部署、管理员初始化、环境检查、更新与回滚、本地打包收进一个命令，只需要 Node.js 20+，没有第三方依赖。
@@ -455,7 +480,7 @@ rokbot --version
 
 </details>
 
-完整功能说明见 [docs/features.md](docs/features.md)，语音通话配置见 [语音通话配置教程](docs/voice-call-setup.md)，更多截图见 [界面截图](docs/screenshots.md)，最近的更新见 [2026-12-06 更新说明](docs/releases/2026-12-06.md)。
+完整功能说明见 [docs/features.md](docs/features.md)，语音通话配置见 [语音通话配置教程](docs/voice-call-setup.md)，更多截图见 [界面截图](docs/screenshots.md)，最近的更新见 [2026-12-07 更新说明](docs/releases/2026-12-07.md)（1.7.5，含实验性插件说明）。
 
 ## 新方向与路线图
 
@@ -476,8 +501,8 @@ rokbot --version
 | 执行电脑（Box） | 官方云端 | 单容器本地 Docker | 单容器本地 Docker | 三档多租户 Box（共享/每用户/池）、多 Box 注册表、按 Bot 绑定或 No-Box、Instabox 一键云电脑 |
 | 模型路由与统计 | 仅官方模型 | 自选模型 | 单 Bot 路由与备用 | 7 个场景路由（含主动互动）+ 最多 8 备用、模型热重载、TTFT/吞吐与 CSV 用量报表 |
 | 任务与主动协作 | 官方云端 | 无 | 无 | Muse 风格任务进度胶囊（显隐可控/停止清理）+ 人格自适应主动互动与静默时段 |
-| 客户端与升级 | 官方各端 | macOS、iOS | 新增 Windows 与网页版 | 六端（含 Linux 与原生安卓 1.27）、桌面 1.7.0 增量自动更新、Web 多账号与移动端对齐 |
-| 对话与 Bot | 官方云端功能 | 基础对话与云电脑 | 应用目录、Webhook、用量统计 | 输入建议与行内补全、本地画布、Bot 自管理、6 Bot 群聊、本机文件/GUI 接管 |
+| 客户端与升级 | 官方各端 | macOS、iOS | 新增 Windows 与网页版 | 六端（含 Linux 与原生安卓 1.27.0-rokbot.12）、桌面 1.7.5 增量自动更新、Web 多账号与移动端对齐 |
+| 对话与 Bot | 官方云端功能 | 基础对话与云电脑 | 应用目录、Webhook、用量统计 | 输入建议与行内补全、本地画布、Bot 自管理、6 Bot 群聊、本机文件/GUI 接管、**实验性插件宿主与页内编码抽屉** |
 | 隐私与安全 | 官方账号与遥测 | 关闭遥测 | 关闭遥测 | 全端关闭遥测，API Key 只写不读，凭据脱敏与敏感路径防穿越 |
 
 ## 完整文档
@@ -498,6 +523,7 @@ rokbot --version
 | [docs/architecture-overview.md](docs/architecture-overview.md) | 架构概览 |
 | [docs/faq.md](docs/faq.md) | 常见问题与分发合规说明 |
 | [docs/voice-call-setup.md](docs/voice-call-setup.md) | 语音通话配置教程（推荐 OpenRouter Fish Audio） |
+| [docs/releases/2026-12-07.md](docs/releases/2026-12-07.md) | 2026-12-07 更新说明（桌面与网页 1.7.5、安卓 `1.27.0-rokbot.12`、**实验性插件/CUA/Orca 抽屉**、任务同步与图片护栏） |
 | [docs/releases/2026-12-06.md](docs/releases/2026-12-06.md) | 2026-12-06 更新说明（桌面与网页 1.7.4、安卓 `1.27.0-rokbot.11`、iOS 重打、低延迟流式语音与多账号切换） |
 | [docs/releases/2026-12-05.md](docs/releases/2026-12-05.md) | 2026-12-05 更新说明（桌面与网页 1.7.0、流式语音通话与 AGC、任务进度胶囊与主动互动、多租户细粒度权限、Web 移动端对齐） |
 | [docs/releases/2026-12-03.md](docs/releases/2026-12-03.md) | 2026-12-03 更新说明（后台 5 组 24 页导航与视觉升级、多 Box 按 Bot 路由/No-Box、图片与上下文提速、客户端修复） |

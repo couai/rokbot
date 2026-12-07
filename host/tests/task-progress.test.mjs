@@ -7,6 +7,8 @@ import {
   createTaskProgressHub,
   computeActiveProgress,
   selectCurrentTasks,
+  humanizeActivityLabel,
+  isBookkeepingActivity,
   isStopTaskPrompt,
   STALE_IN_PROGRESS_MS,
   STALE_OPEN_MS,
@@ -103,8 +105,8 @@ test('createTaskProgressHub aggregates tracked tasks + live workers, mutates, an
 
   const mutated = hub.mutateTask('bot-1', { op: 'update', key: 'T-1', status: 'done' });
   assert.equal(mutated.ok, true);
-  assert.equal(mutated.snapshot.activeProgress.done, 0);
-  assert.equal(mutated.snapshot.activeProgress.total, 1);
+  assert.equal(mutated.snapshot.activeProgress.done, 1);
+  assert.equal(mutated.snapshot.activeProgress.total, 2);
 
   const nudgeRes = await hub.nudge('bot-1', { kind: 'status' });
   assert.equal(nudgeRes.ok, true);
@@ -259,4 +261,69 @@ test('isStopTaskPrompt, clear_open, and reconcileStoppedTurn clear abandoned tas
   const cleared = hub.mutateTask('b1', { op: 'clear_open' });
   assert.equal(cleared.changed, true);
   assert.equal(cleared.snapshot.tasks.length, 0);
+});
+
+test('humanizeActivityLabel eliminates raw shell strings, filters bookkeeping, preserves step order, and tracks current-plan done count', async (t) => {
+  assert.equal(humanizeActivityLabel('shell'), '正在执行终端命令');
+  assert.equal(humanizeActivityLabel('执行工具: Shell'), '正在执行终端命令');
+  assert.equal(humanizeActivityLabel('[running] Shell: docker compose up -d'), '操作 Docker 容器');
+  assert.equal(humanizeActivityLabel('Shell: scp dist.tar sv:/tmp/'), '传输同步文件');
+  assert.equal(humanizeActivityLabel('Reading server.mjs'), 'Reading server.mjs');
+  assert.equal(isBookkeepingActivity('UpdateTrackedTasks'), true);
+  assert.equal(isBookkeepingActivity('执行工具: CreateTrackedTasks'), true);
+  assert.equal(isBookkeepingActivity('任务清单已更新'), true);
+  assert.equal(isBookkeepingActivity('收到用户消息'), false);
+
+  const dir = await mkdtemp(join(tmpdir(), 'rokbot-tp-plan-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const baseMs = Date.now();
+  const hub = createTaskProgressHub({
+    tm: {
+      roster: { listAgentsSync: () => [{ id: 'b1', name: 'Bot 1', isRunning: true }] },
+      rokbotBackgroundRecovery: {
+        getLiveWork: () => [
+          { agentId: 'b1', kind: 'turn', workId: 'turn-1', status: 'running', title: 'raw prompt' },
+          { agentId: 'b1', kind: 'shell', workId: 'sh-1', status: 'running', title: 'Background command sh-1', lastActivity: 'shell' },
+        ],
+      },
+    },
+    resolveAgentDir: () => dir,
+  });
+  t.after(() => hub.dispose());
+
+  // Historical done task older than the new plan must NOT count in current-plan done/total
+  hub.mutateTask('b1', { op: 'create', title: '昨天历史任务', status: 'done' });
+  await new Promise((r) => setTimeout(r, 15));
+
+  // New 3-step plan created via CreateTrackedTasks
+  const port = createLocalTrackedTasksPort({ library: {}, agentDir: dir, onChange: () => hub.notifyTasksChanged('b1') });
+  const createTool = port.tools.find((x) => x.name === 'CreateTrackedTasks');
+  await createTool.execute({}, null, (async function* () {
+    yield JSON.stringify({
+      tasks: [
+        { title: '步骤1：装环境', status: 'in_progress' },
+        { title: '步骤2：传数据', status: 'queued' },
+        { title: '步骤3：启动服务', status: 'queued' },
+      ],
+    });
+  })());
+
+  // Equal timestamps keep natural step order and active step first
+  let snap = hub.getSnapshot('b1');
+  assert.deepEqual(snap.tasks.map((x) => x.title), ['步骤1：装环境', '步骤2：传数据', '步骤3：启动服务']);
+  assert.equal(snap.workers.length, 1);
+  assert.equal(snap.workers[0].kind, 'shell');
+  assert.doesNotMatch(snap.workers[0].title, /^Background command/);
+  assert.equal(snap.workers[0].lastActivity, '正在执行终端命令');
+  // Generic shell label must not pollute task summary as "(shell)"
+  assert.doesNotMatch(snap.activeProgress.summary, /\bshell\b/i);
+
+  // Mark step 1 done and step 2 in_progress -> current plan shows done=1, total=3 (historical done excluded!)
+  hub.mutateTask('b1', { op: 'update', key: 'T-2', status: 'done' });
+  hub.mutateTask('b1', { op: 'update', key: 'T-3', status: 'in_progress' });
+  snap = hub.getSnapshot('b1');
+  assert.equal(snap.activeProgress.done, 1);
+  assert.equal(snap.activeProgress.total, 3);
+  assert.deepEqual(snap.tasks.map((x) => x.title), ['步骤2：传数据', '步骤3：启动服务']);
+  assert.ok(baseMs > 0);
 });

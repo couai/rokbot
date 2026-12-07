@@ -7,7 +7,7 @@ const capabilities = [
   ['userForm', '交互表单', '需要用户填写信息时显示表单'],
   ['browserLoginImport', '导入浏览器登录状态', '从 Mac 客户端导入网站登录'],
   ['passkeys', '通行密钥', '经客户端完成 WebAuthn 登录'],
-  ['macComputer', 'Mac 图形操作', '在已连接的 Mac 上点击和输入'],
+  ['macComputer', '本机图形操作', '在已连接的 Mac / Windows / Linux 电脑上操作图形界面（支持 Cua Driver）'],
   ['teachTask', '演示任务', '录制操作并整理成技能'],
   ['showWidgetAnswerBubble', '选择卡片回答显示为消息', '关闭后点选选项只在卡片上显示，不再在对话里多一条你的消息；Bot 仍会收到你的选择'],
 ];
