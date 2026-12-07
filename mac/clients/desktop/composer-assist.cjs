@@ -1033,11 +1033,14 @@
   // composer) or the Bot works without one on screen (the working badge on its sidebar row).
   //
   // signature: what the strip answers, so it must change only when the conversation does.
-  //   1.3.0 rows -> `rows:<count>:<last message row key>`. Activity indicators (a running row, a
-  //   spinner, a style attribute) and timestamp separators are outside that: they change every
-  //   tick of a turn and a signature that follows them never settles and re-renders the strip.
-  //   While the last row is still streaming, its own key is replaced by `streaming` (the count stays
-  //   real): the reply is not a new state until it is done, then the signature takes the real key.
+  //   1.3.0 rows -> `rows:<last message row key>`. Activity indicators (a running row, a spinner, a
+  //   style attribute) and timestamp separators are outside that: they change every tick of a turn
+  //   and a signature that follows them never settles and re-renders the strip. Nor does it count
+  //   rows: the transcript is virtualised and renders only the rows in view, so the strip itself,
+  //   taking room above the composer, unmounted a row, changed the count and hid itself, then came
+  //   back once the row did, blinking forever. While the last row is still streaming, its own key
+  //   is replaced by the key of the message before it plus `streaming`: the reply is not a new state
+  //   until it is done, then the signature takes the real key.
   //   The older renderer keeps `n:entryId-or-tail`.
   // Busy detection flaps while a turn streams (the sidebar badge and the Stop button blink), which
   // made the suggestion strip hide and reappear every ~1.5s. Hold a change until it has held: 800ms
@@ -1097,13 +1100,15 @@
     if (entries.length > 0 || hasRowModel) {
       const last = entries[entries.length - 1];
       if (!last) return { hasHistory: false, signature: 'rows:0', lastEntryId: '', streaming, recentMessages: [] };
+      // The reply being written gets its key rewritten every tick: hold a steady placeholder for it
+      // so the signature settles. Once the reply is done the signature goes back to the row's own
+      // key — that change is one new state, not a jitter.
+      const tailStreaming = rowIsStreaming(last.row);
+      const before = entries[entries.length - 2];
       return {
         hasHistory: true,
-        // The reply being written gets its key rewritten every tick: hold a steady placeholder for it
-        // so the signature settles. The count stays real, and once the reply is done the signature
-        // goes back to the row's own key — that change is one new state, not a jitter.
-        signature: `rows:${entries.length}:${rowIsStreaming(last.row) ? 'streaming' : (last.id || last.role)}`,
-        lastEntryId: rowIsStreaming(last.row) ? '' : last.id,
+        signature: tailStreaming ? `rows:${before?.id || ''}:streaming` : `rows:${last.id || last.role}`,
+        lastEntryId: tailStreaming ? '' : last.id,
         streaming,
         recentMessages: extractVisibleMessages(doc),
       };

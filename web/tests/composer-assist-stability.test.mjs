@@ -111,7 +111,7 @@ test('two Bots: while A streams, inspectTranscript(docB, "agent-b") is not strea
   // B has its own page and its own Bot id: it must not inherit A's busy state.
   const b = assist.inspectTranscript(docB, 'agent-b');
   assert.equal(b.streaming, false, 'B is idle while A streams');
-  assert.equal(b.signature, 'rows:1:b-1@1');
+  assert.equal(b.signature, 'rows:b-1@1');
 });
 
 // ---- 3) signature: steady while the tail row streams, real again once done ------------------
@@ -125,15 +125,13 @@ test('signature: a streaming tail row keeps one key; its real key returns when i
   const s3 = assist.inspectTranscript(streamDoc('reply:r1:t3'), 'agent-s').signature;
   assert.equal(s1, s2, 'the stream does not move the signature');
   assert.equal(s2, s3);
-  assert.equal(s1, 'rows:2:streaming');
-  // The count is real (two messages), only the tail key is the placeholder.
-  assert.ok(s1.startsWith('rows:2:'));
+  assert.equal(s1, 'rows:u-1:streaming');
 
   // The reply is finished: the same rows, the last one no longer streaming and with its own key.
   const done = page({ rows: [rowEl({ role: 'user', key: 'u-1' }),
     rowEl({ role: 'assistant', key: 'reply:r1:done', streaming: false, text: '部分 完整的回复' })] }).doc;
   const sDone = assist.inspectTranscript(done, 'agent-s').signature;
-  assert.equal(sDone, 'rows:2:reply:r1:done', 'the real key is back once the reply is done');
+  assert.equal(sDone, 'rows:reply:r1:done', 'the real key is back once the reply is done');
   assert.notEqual(sDone, s1, 'finishing is one new state');
 });
 
@@ -162,4 +160,17 @@ test('finishing a reply triggers exactly one render, not a blink', () => {
   assert.equal(render(doneDoc, true), 'rendered');
   assert.equal(render(doneDoc, true), 'skipped');
   assert.equal(renders.length, 1, 'exactly one re-render when the reply lands');
+});
+
+// ---- 4) the virtualised transcript renders only the rows in view ----------------------------
+// The strip takes room above the composer, the list then renders one row fewer at the top; the
+// conversation did not change, so neither may the signature (it did, and the strip hid itself, the
+// row came back, the strip showed again: a blink every ~1.4s).
+test('signature: rows scrolled out of the rendered window do not change it', () => {
+  const rows = ['t12s0', 't12s1', 't13s0', 't13s2'].map(key => rowEl({ role: 'assistant', key }));
+  const all = assist.inspectTranscript(page({ rows }).doc, 'agent-v').signature;
+  const fewer = assist.inspectTranscript(page({ rows: rows.slice(1) }).doc, 'agent-v').signature;
+  assert.equal(fewer, all);
+  const replied = assist.inspectTranscript(page({ rows: [...rows.slice(1), rowEl({ role: 'assistant', key: 't14s0' })] }).doc, 'agent-v').signature;
+  assert.notEqual(replied, all, 'a new message is a new state');
 });

@@ -262,7 +262,7 @@ test('(a) 1.3.0 rows: the signature follows the messages, not the activity or th
   const a = assist.inspectTranscript(doc(transcript(base)), 'demo');
   assert.equal(a.hasHistory, true);
   assert.equal(a.lastEntryId, 'demo-1@1');
-  assert.equal(a.signature, 'rows:1:demo-1@1');
+  assert.equal(a.signature, 'rows:demo-1@1');
   // Activity: a running row, a spinner in the last row, a new timestamp separator — same state.
   const running = [separator('demo-1@1:timestamp'), msgRow('demo-1@1', 'assistant', 'Here is the screenshot.'),
     msgRow('demo-1@1:run-1', '', '正在执行命令') , separator('run-1:ts')];
@@ -270,14 +270,14 @@ test('(a) 1.3.0 rows: the signature follows the messages, not the activity or th
   // The Bot's reply arrives as a new row: a new state.
   const replied = [...base, separator('demo-1@1:reply-ts'), msgRow('demo-1@1:run-1:reply', 'assistant', '修好了')];
   const b = assist.inspectTranscript(doc(transcript(replied)), 'demo');
-  assert.equal(b.signature, 'rows:2:demo-1@1:run-1:reply');
+  assert.equal(b.signature, 'rows:demo-1@1:run-1:reply');
   assert.notEqual(b.signature, a.signature);
   // The visible messages are the rows, without the author name decoration (data-find-skip) and
   // without a reply quote inside a sent message.
   assert.deepEqual(a.recentMessages.map(m => [m.role, m.id]), [['assistant', 'demo-1@1']]);
-  // Behaviour, not source: the signature is the row count plus the last message's own key while the
+  // Behaviour, not source: the signature is the last message's own key while the
   // reply is done, and holds a steady placeholder while that row is still streaming (issue #104).
-  assert.equal(a.signature, `rows:1:demo-1@1`);
+  assert.equal(a.signature, `rows:demo-1@1`);
   const streamingDoc = t => ({ querySelector: sel => (sel === '.sand-virtual-transcript' ? t : null) });
   const streamingRow = key => {
     const anchor = { getAttribute: name => (name === 'data-role' ? 'assistant' : null), textContent: '半句', querySelector: () => null };
@@ -287,6 +287,6 @@ test('(a) 1.3.0 rows: the signature follows the messages, not the activity or th
   };
   const s1 = assist.inspectTranscript(streamingDoc(transcript([streamingRow('demo-2@1:stream-t1')])), 'demo');
   const s2 = assist.inspectTranscript(streamingDoc(transcript([streamingRow('demo-2@1:stream-t2')])), 'demo');
-  assert.equal(s1.signature, 'rows:1:streaming');
+  assert.equal(s1.signature, 'rows::streaming');
   assert.equal(s2.signature, s1.signature, 'the streaming row does not jitter the signature');
 });
