@@ -1414,6 +1414,29 @@ export function createCodingAgentsPlugin(options = {}) {
         const session = getSessionOrThrow(args?.sessionId);
         return readWorkspaceFile(session.cwd, args?.path ?? args?.filePath, { maxBytes: args?.maxBytes });
       }
+      if (command === 'files.attach') {
+        const session = getSessionOrThrow(args?.sessionId);
+        const rawB64 = typeof args?.dataBase64 === 'string' ? args.dataBase64.trim() : '';
+        if (!rawB64) throw new Error('dataBase64 is required');
+        const cleanedB64 = rawB64.replace(/^data:[^;]+;base64,/, '');
+        const buf = Buffer.from(cleanedB64, 'base64');
+        if (!buf.length || buf.length > Math.floor(1.5 * 1024 * 1024)) {
+          throw new Error('Attachment size must be between 1 byte and 1.5 MB');
+        }
+        const safeSessionId = String(session.id).replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 80) || 'session';
+        const rawBase = path.basename(String(args?.name || 'attachment.bin'));
+        const safeName = rawBase.replace(/[^A-Za-z0-9._-]/g, '_').replace(/^\.+/, '').slice(0, 80) || 'attachment.bin';
+        const attachDir = path.join(profile, 'attachments', safeSessionId);
+        await mkdir(attachDir, { recursive: true, mode: 0o700 });
+        const savedPath = path.join(attachDir, `${Date.now()}-${safeName}`);
+        await writeFile(savedPath, buf, { mode: 0o600 });
+        return {
+          path: savedPath,
+          name: safeName,
+          mime: typeof args?.mime === 'string' && args.mime.trim() ? args.mime.trim().slice(0, 80) : 'application/octet-stream',
+          size: buf.length,
+        };
+      }
       if (command === 'fs.dirs') {
         return browseDirectories({
           dir: args?.dir,

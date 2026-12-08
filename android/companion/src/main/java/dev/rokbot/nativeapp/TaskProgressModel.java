@@ -737,4 +737,21 @@ public final class TaskProgressModel {
         }
         return new InlineHeaderLayout(true, ultraBot + addBot, ultraCap + addCap);
     }
+
+    public static int computeUnclippedTitleWidth(
+            int currentWidth,
+            int measuredTextWidth,
+            int compoundPaddingH,
+            int slackPx,
+            int maxExtraPx,
+            int maxWidthInPill,
+            boolean isEllipsized) {
+        if (currentWidth <= 0 || maxWidthInPill <= currentWidth) return currentWidth;
+        int needed = Math.max(0, measuredTextWidth) + Math.max(0, compoundPaddingH) + Math.max(0, slackPx);
+        if (isEllipsized && needed > maxWidthInPill) return currentWidth;
+        if (needed <= currentWidth) return currentWidth;
+        int capped = Math.min(needed, currentWidth + Math.max(0, maxExtraPx));
+        int target = Math.min(maxWidthInPill, capped);
+        return Math.max(currentWidth, target);
+    }
 }

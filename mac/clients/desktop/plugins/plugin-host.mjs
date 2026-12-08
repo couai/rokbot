@@ -1,6 +1,21 @@
 import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const SDK_LOADER_CANDIDATES = [
+  path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../../plugins/sdk/loader.mjs'),
+  path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../plugins/sdk/loader.mjs'),
+];
+let sdkLoaderPromise = null;
+async function getSdkLoader() {
+  if (!sdkLoaderPromise) {
+    const hit = SDK_LOADER_CANDIDATES.find(p => existsSync(p));
+    sdkLoaderPromise = hit ? import(hit) : Promise.resolve(null);
+  }
+  return sdkLoaderPromise;
+}
 
 const VALID_COMPUTER_BACKENDS = new Set(['auto', 'cua', 'native', 'both']);
 
@@ -128,13 +143,16 @@ export function createPluginHost({
   let reloadTail = Promise.resolve();
   let closed = false;
 
-  const records = (Array.isArray(plugins) ? plugins : []).map(entry => ({
+  const builtinRecords = (Array.isArray(plugins) ? plugins : []).map(entry => ({
     factory: typeof entry === 'function' ? entry : null,
     instance: typeof entry === 'function' ? null : entry,
     active: false,
     started: false,
     tools: [],
+    thirdParty: false,
   }));
+  let externalRecords = [];
+  let records = [...builtinRecords];
 
   let currentTools = [];
   let ownerByTool = new Map();
@@ -339,10 +357,21 @@ export function createPluginHost({
     const category = typeof plugin.category === 'string' && plugin.category.trim()
       ? plugin.category.trim().slice(0, 32)
       : undefined;
+    const tags = Array.isArray(plugin.tags)
+      ? plugin.tags.filter(t => typeof t === 'string' && t.trim()).map(t => t.trim().slice(0, 32)).slice(0, 16)
+      : undefined;
     const version = typeof plugin.version === 'string' && plugin.version.trim()
       ? plugin.version.trim().slice(0, 32)
       : undefined;
+    const author = typeof plugin.author === 'string' && plugin.author.trim()
+      ? plugin.author.trim().slice(0, 120)
+      : undefined;
+    const homepage = typeof plugin.homepage === 'string' && /^https:\/\//i.test(plugin.homepage.trim())
+      ? plugin.homepage.trim().slice(0, 512)
+      : undefined;
     const experimental = typeof plugin.experimental === 'boolean' ? plugin.experimental : undefined;
+    const thirdParty = Boolean(record.thirdParty || plugin.thirdParty);
+    const removable = Boolean(record.removable || plugin.removable || thirdParty);
 
     return {
       id: plugin.id,
@@ -355,8 +384,13 @@ export function createPluginHost({
       ...(icon ? { icon } : {}),
       ...(iconDataUrl ? { iconDataUrl } : {}),
       ...(category ? { category } : {}),
+      ...(tags && tags.length > 0 ? { tags } : {}),
       ...(version ? { version } : {}),
+      ...(author ? { author } : {}),
+      ...(homepage ? { homepage } : {}),
       ...(experimental !== undefined ? { experimental } : {}),
+      ...(thirdParty ? { thirdParty: true } : {}),
+      ...(removable ? { removable: true } : {}),
       ...(ui ? { ui } : {}),
       ...(actions.length > 0 ? { actions } : {}),
       ...(plugin.settingsSchema !== undefined && plugin.settingsSchema !== null ? { settingsSchema: cloneJson(plugin.settingsSchema) } : {}),
@@ -394,8 +428,55 @@ export function createPluginHost({
     };
   }
 
+  async function syncExternalRecords() {
+    if (!profile) return;
+    const loader = await getSdkLoader();
+    if (!loader) return;
+    const discovered = await loader.discoverInstalledPlugins({ profile }).catch(() => []);
+    const builtinIds = new Set(
+      builtinRecords.map(r => r.instance?.id ?? r.factory?.id).filter(Boolean),
+    );
+    const nextExternal = [];
+    for (const item of discovered) {
+      if (builtinIds.has(item.id)) continue;
+      const existing = externalRecords.find(r => (r.instance?.id ?? r.factory?.id) === item.id);
+      if (existing && existing.manifestVersion === item.manifest.version && existing.installedAt === item.meta?.installedAt) {
+        nextExternal.push(existing);
+        continue;
+      }
+      if (existing) {
+        await deactivateRecord(existing, { closeInstance: true });
+      }
+      try {
+        const loaded = await loader.loadExternalPluginRecord(item);
+        nextExternal.push({
+          factory: loaded.factory,
+          instance: null,
+          active: false,
+          started: false,
+          tools: [],
+          thirdParty: true,
+          removable: true,
+          manifestVersion: item.manifest.version,
+          installedAt: item.meta?.installedAt ?? null,
+        });
+      } catch (err) {
+        console.warn(`[plugin-host] failed to load third-party plugin ${item.id}:`, err?.message || err);
+      }
+    }
+    for (const old of externalRecords) {
+      const oldId = old.instance?.id ?? old.factory?.id;
+      if (!nextExternal.some(n => (n.instance?.id ?? n.factory?.id) === oldId)) {
+        await deactivateRecord(old, { closeInstance: true });
+      }
+    }
+    externalRecords = nextExternal;
+    records = [...builtinRecords, ...externalRecords];
+  }
+
   async function runReload() {
     await ensureStoreLoaded();
+    await syncExternalRecords();
     if (closed) return getSnapshot();
 
     for (const record of records) {
@@ -573,9 +654,74 @@ export function createPluginHost({
     return record.instance.runAction(actionId, payload, makeContext(id));
   }
 
+  async function installPlugin({ manifest, files, sourceDir, source = 'marketplace', registryUrl = null } = {}) {
+    if (closed) throw new Error('Plugin host is closed');
+    if (!profile) throw new Error('Profile directory is required to install plugins');
+    const loader = await getSdkLoader();
+    if (!loader) throw new Error('Plugin SDK loader is unavailable');
+    await ensureStoreLoaded();
+    for (const record of builtinRecords) {
+      await resolveRecordInstance(record);
+    }
+    const targetId = manifest?.id;
+    if (targetId && builtinRecords.some(r => (r.instance?.id ?? r.factory?.id) === targetId)) {
+      throw new Error(`Cannot overwrite built-in plugin: ${targetId}`);
+    }
+    const installed = sourceDir
+      ? await loader.installPluginFromDir({ profile, sourceDir })
+      : await loader.installPluginBundle({ profile, manifest, files, source, registryUrl });
+    store.enabled[installed.id] = true;
+    await persistStore();
+    const snapshot = await reload();
+    return {
+      ok: true,
+      plugin: snapshot.plugins.find(p => p.id === installed.id) ?? null,
+      snapshot,
+    };
+  }
+
+  async function uninstallPlugin(pluginId) {
+    if (closed) throw new Error('Plugin host is closed');
+    if (!profile) throw new Error('Profile directory is required to uninstall plugins');
+    const loader = await getSdkLoader();
+    if (!loader) throw new Error('Plugin SDK loader is unavailable');
+    await ensureStoreLoaded();
+    for (const record of records) {
+      await resolveRecordInstance(record);
+    }
+    if (builtinRecords.some(r => (r.instance?.id ?? r.factory?.id) === pluginId)) {
+      throw new Error(`Built-in plugin "${pluginId}" cannot be uninstalled`);
+    }
+    const record = findRecord(pluginId);
+    if (record) {
+      await deactivateRecord(record, { closeInstance: true });
+    }
+    await loader.uninstallPluginDir({ profile, pluginId });
+    delete store.enabled[pluginId];
+    delete store.config[pluginId];
+    await persistStore();
+    const snapshot = await reload();
+    return { ok: true, pluginId, snapshot };
+  }
+
+  async function readPluginUiAsset(pluginId, assetPath = '/') {
+    const record = findRecord(pluginId);
+    if (!record?.instance || typeof record.instance.readUiAsset !== 'function') {
+      return null;
+    }
+    return record.instance.readUiAsset(assetPath);
+  }
+
   async function handlePluginCommand(pluginId, command, args, options) {
     if (closed) {
       throw new Error('Plugin host is closed');
+    }
+    if (pluginId === '__host__') {
+      if (command === 'plugin.install') return installPlugin(args ?? {});
+      if (command === 'plugin.uninstall') return uninstallPlugin(args?.pluginId);
+      if (command === 'plugin.toggle') return setPluginEnabled(args?.pluginId, args?.enabled === true);
+      if (command === 'plugin.ui.asset') return readPluginUiAsset(args?.pluginId, args?.assetPath);
+      throw new Error(`Unknown host plugin command: ${command}`);
     }
     const record = findRecord(pluginId);
     if (!record?.instance) {
@@ -663,6 +809,9 @@ export function createPluginHost({
     setPluginEnabled,
     updatePluginConfig,
     runPluginAction,
+    installPlugin,
+    uninstallPlugin,
+    readPluginUiAsset,
     handlePluginCommand,
     stopBackground,
     close,

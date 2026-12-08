@@ -470,6 +470,84 @@
         background: rgba(239, 68, 68, 0.12);
         color: #dc2626;
       }
+      .rokbot-plugin-settings__tabs {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        padding: 4px;
+        border-radius: 11px;
+        border: 1px solid var(--border-color, rgba(128, 128, 128, 0.22));
+        background: var(--surface-secondary, rgba(128, 128, 128, 0.06));
+        margin-bottom: 12px;
+      }
+      .rokbot-plugin-settings__tab {
+        appearance: none;
+        border: 0;
+        background: transparent;
+        color: var(--color-text-secondary, #64748b);
+        border-radius: 8px;
+        padding: 6px 14px;
+        font-size: 12.5px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      .rokbot-plugin-settings__tab.is-active {
+        background: var(--color-bg-elevated, #ffffff);
+        color: var(--color-text-primary, inherit);
+        box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12);
+      }
+      .rokbot-plugin-settings__mkt-bar {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px;
+        margin-bottom: 12px;
+      }
+      .rokbot-plugin-settings__search {
+        flex: 1 1 220px;
+        min-width: 180px;
+        border: 1px solid var(--border-color, rgba(128, 128, 128, 0.28));
+        border-radius: 10px;
+        padding: 7px 12px;
+        font-size: 13px;
+        background: transparent;
+        color: inherit;
+      }
+      .rokbot-plugin-settings__chips {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        margin-bottom: 12px;
+      }
+      .rokbot-plugin-settings__chip-btn {
+        appearance: none;
+        border: 1px solid var(--border-color, rgba(128, 128, 128, 0.24));
+        border-radius: 999px;
+        padding: 4px 12px;
+        font-size: 12px;
+        background: transparent;
+        color: inherit;
+        cursor: pointer;
+      }
+      .rokbot-plugin-settings__chip-btn.is-active {
+        background: var(--accent-color, #2563eb);
+        border-color: transparent;
+        color: #ffffff;
+      }
+      .rokbot-plugin-settings__registries {
+        margin-top: 14px;
+        padding: 12px 14px;
+        border: 1px dashed var(--border-color, rgba(128, 128, 128, 0.28));
+        border-radius: 14px;
+      }
+      .rokbot-plugin-settings__reg-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 6px 0;
+        font-size: 12px;
+      }
     `;
     doc.head.appendChild(style);
   }
@@ -478,6 +556,13 @@
     if (!doc || !win) return { sync() {}, openPage() {}, closePage() {}, setLocale() {}, refresh() {}, destroy() {} };
     let locale = typeof initialLocale === 'string' ? initialLocale : '';
     let snapshot = null;
+    let activeTab = 'installed';
+    let marketData = null;
+    let marketQuery = '';
+    let marketCategory = 'all';
+    let marketLoading = false;
+    let registriesOpen = false;
+    let registryUrlDraft = '';
     let actionError = null;
     let busyKey = null;
     let destroyed = false;
@@ -493,6 +578,27 @@
     const isZh = () => isZhLocale(locale || doc.documentElement?.lang || win?.navigator?.language || '', doc);
     const tr = (cn, en) => (isZh() ? cn : en);
     const api = () => explicitApi || win.localBot;
+
+    async function refreshMarketplace() {
+      const localBot = api();
+      if (typeof localBot?.getMarketplace !== 'function') return null;
+      marketLoading = true;
+      if (open && activeTab === 'marketplace') renderPageContent();
+      try {
+        const res = await localBot.getMarketplace({ q: marketQuery, category: marketCategory });
+        if (!destroyed && res) {
+          marketData = res;
+          actionError = null;
+        }
+        return res;
+      } catch (err) {
+        if (!destroyed) actionError = err?.message || String(err);
+        return null;
+      } finally {
+        marketLoading = false;
+        if (!destroyed && open && activeTab === 'marketplace') renderPageContent();
+      }
+    }
 
     async function refresh() {
       const localBot = api();
@@ -522,6 +628,7 @@
       try {
         await fn();
         await refresh();
+        if (activeTab === 'marketplace') await refreshMarketplace();
       } catch (err) {
         actionError = err?.message || String(err);
       } finally {
@@ -578,6 +685,214 @@
       hero.append(heroIcon, heroCopy, heroStats);
       section.appendChild(hero);
 
+      const localBot = api();
+      if (typeof localBot?.getMarketplace === 'function') {
+        const tabs = doc.createElement('div');
+        tabs.className = 'rokbot-plugin-settings__tabs';
+        tabs.setAttribute('data-rokbot-plugin-tabs', '1');
+        for (const [key, label] of [
+          ['installed', tr('已安装', 'Installed')],
+          ['marketplace', tr('插件市场', 'Marketplace')],
+        ]) {
+          const tb = doc.createElement('button');
+          tb.type = 'button';
+          tb.className = `rokbot-plugin-settings__tab${activeTab === key ? ' is-active' : ''}`;
+          tb.setAttribute('data-plugin-tab', key);
+          tb.textContent = label;
+          tb.addEventListener('click', () => {
+            if (activeTab === key) return;
+            activeTab = key;
+            renderPageContent();
+            if (key === 'marketplace') void refreshMarketplace();
+          });
+          tabs.appendChild(tb);
+        }
+        section.appendChild(tabs);
+      }
+
+      if (activeTab === 'marketplace') {
+        const mktBar = doc.createElement('div');
+        mktBar.className = 'rokbot-plugin-settings__mkt-bar';
+        const searchInput = doc.createElement('input');
+        searchInput.type = 'search';
+        searchInput.className = 'rokbot-plugin-settings__search';
+        searchInput.setAttribute('data-marketplace-search', '1');
+        searchInput.placeholder = tr('搜索插件名称、作者、标签或能力...', 'Search plugins by name, author, tag...');
+        searchInput.value = marketQuery;
+        searchInput.addEventListener('input', () => {
+          marketQuery = searchInput.value;
+          void refreshMarketplace();
+        });
+        const regToggleBtn = doc.createElement('button');
+        regToggleBtn.type = 'button';
+        regToggleBtn.className = 'rokbot-plugin-settings__btn';
+        regToggleBtn.setAttribute('data-marketplace-registries-btn', '1');
+        regToggleBtn.textContent = tr('第三方插件源', 'Registries');
+        regToggleBtn.addEventListener('click', () => {
+          registriesOpen = !registriesOpen;
+          renderPageContent();
+        });
+        mktBar.append(searchInput, regToggleBtn);
+        section.appendChild(mktBar);
+
+        const chips = doc.createElement('div');
+        chips.className = 'rokbot-plugin-settings__chips';
+        for (const [ckey, clabel] of [
+          ['all', tr('全部', 'All')],
+          ['development', tr('开发', 'Development')],
+          ['automation', tr('自动化', 'Automation')],
+          ['productivity', tr('效率', 'Productivity')],
+          ['utilities', tr('工具', 'Utilities')],
+        ]) {
+          const cbtn = doc.createElement('button');
+          cbtn.type = 'button';
+          cbtn.className = `rokbot-plugin-settings__chip-btn${marketCategory === ckey ? ' is-active' : ''}`;
+          cbtn.textContent = clabel;
+          cbtn.addEventListener('click', () => {
+            marketCategory = ckey;
+            void refreshMarketplace();
+          });
+          chips.appendChild(cbtn);
+        }
+        section.appendChild(chips);
+
+        const list = doc.createElement('div');
+        list.className = 'rokbot-plugin-settings__list';
+        const items = Array.isArray(marketData?.items) ? marketData.items : [];
+        if (marketLoading && items.length === 0) {
+          const empty = doc.createElement('div');
+          empty.className = 'rokbot-plugin-settings__card';
+          empty.textContent = tr('正在加载插件市场目录…', 'Loading marketplace catalog…');
+          list.appendChild(empty);
+        } else if (items.length === 0) {
+          const empty = doc.createElement('div');
+          empty.className = 'rokbot-plugin-settings__card';
+          empty.textContent = tr('未找到匹配的插件。', 'No matching plugins found.');
+          list.appendChild(empty);
+        } else {
+          for (const item of items) {
+            const card = doc.createElement('div');
+            card.className = `${currentLook?.card || ''} rokbot-plugin-settings__card`.trim();
+            card.setAttribute('data-marketplace-plugin-id', item.id);
+            const top = doc.createElement('div');
+            top.className = 'rokbot-plugin-settings__top';
+            const lead = doc.createElement('div');
+            lead.className = 'rokbot-plugin-settings__lead';
+            const iconEl = buildPluginIconEl(doc, item);
+            const copyWrap = doc.createElement('div');
+            copyWrap.className = 'rokbot-plugin-settings__copy';
+            const titleLine = doc.createElement('div');
+            titleLine.className = 'rokbot-plugin-settings__title-line';
+            const nameEl = doc.createElement('span');
+            nameEl.className = 'rokbot-plugin-settings__name';
+            const itemName = typeof item.name === 'object' ? (zh ? (item.name.zh || item.name.en) : (item.name.en || item.name.zh)) : item.name;
+            nameEl.textContent = itemName || item.id;
+            const verEl = doc.createElement('span');
+            verEl.className = 'rokbot-plugin-settings__badge';
+            verEl.setAttribute('data-tone', item.builtin ? 'ok' : 'idle');
+            verEl.textContent = `v${item.version || '1.0.0'} · ${item.builtin ? tr('内置', 'Built-in') : (item.author || 'Community')}`;
+            titleLine.append(nameEl, verEl);
+            if (item.experimental) {
+              const expTag = doc.createElement('span');
+              expTag.className = 'rokbot-plugin-settings__badge';
+              expTag.setAttribute('data-tone', 'warn');
+              expTag.textContent = tr('实验性质', 'Experimental');
+              titleLine.appendChild(expTag);
+            }
+            const descEl = doc.createElement('div');
+            descEl.className = 'rokbot-plugin-settings__desc';
+            descEl.textContent = typeof item.description === 'object'
+              ? (zh ? (item.description.zh || item.description.en) : (item.description.en || item.description.zh))
+              : (item.description || '');
+            copyWrap.append(titleLine, descEl);
+            lead.append(iconEl, copyWrap);
+            top.appendChild(lead);
+
+            const actBtn = doc.createElement('button');
+            actBtn.type = 'button';
+            if (item.builtin) {
+              actBtn.className = 'rokbot-plugin-settings__btn';
+              actBtn.disabled = true;
+              actBtn.textContent = tr('已内置', 'Preinstalled');
+            } else if (item.installed) {
+              actBtn.className = 'rokbot-plugin-settings__btn';
+              actBtn.disabled = Boolean(busyKey) || typeof localBot?.uninstallPlugin !== 'function';
+              actBtn.textContent = busyKey === `uninstall:${item.id}` ? tr('卸载中…', 'Removing…') : tr('卸载', 'Uninstall');
+              actBtn.addEventListener('click', () => {
+                void withBusy(`uninstall:${item.id}`, () => localBot.uninstallPlugin({ pluginId: item.id }));
+              });
+            } else {
+              actBtn.className = 'rokbot-plugin-settings__btn rokbot-plugin-settings__btn--primary';
+              actBtn.disabled = Boolean(busyKey) || typeof localBot?.installPlugin !== 'function';
+              actBtn.textContent = busyKey === `install:${item.id}` ? tr('安装中…', 'Installing…') : tr('安装', 'Install');
+              actBtn.addEventListener('click', () => {
+                void withBusy(`install:${item.id}`, () => localBot.installPlugin({ pluginId: item.id, registryUrl: item.registryUrl }));
+              });
+            }
+            top.appendChild(actBtn);
+            card.appendChild(top);
+            list.appendChild(card);
+          }
+        }
+
+        if (registriesOpen && typeof localBot?.pluginRegistries === 'function') {
+          const regBox = doc.createElement('div');
+          regBox.className = 'rokbot-plugin-settings__registries';
+          const regTitle = doc.createElement('div');
+          regTitle.className = 'rokbot-plugin-settings__name';
+          regTitle.textContent = tr('第三方开放插件市场源 (HTTPS JSON)', 'Third-Party Marketplace Registries');
+          regBox.appendChild(regTitle);
+          for (const reg of marketData?.registries || []) {
+            const row = doc.createElement('div');
+            row.className = 'rokbot-plugin-settings__reg-row';
+            const lbl = doc.createElement('span');
+            lbl.textContent = `${reg.name} (${reg.url})`;
+            row.appendChild(lbl);
+            if (!reg.builtin) {
+              const rmBtn = doc.createElement('button');
+              rmBtn.type = 'button';
+              rmBtn.className = 'rokbot-plugin-settings__btn';
+              rmBtn.textContent = tr('移除', 'Remove');
+              rmBtn.addEventListener('click', () => {
+                void withBusy(`reg-rm:${reg.url}`, () => localBot.pluginRegistries({ action: 'remove', url: reg.url }));
+              });
+              row.appendChild(rmBtn);
+            }
+            regBox.appendChild(row);
+          }
+          const addRow = doc.createElement('div');
+          addRow.className = 'rokbot-plugin-settings__mkt-bar';
+          const urlIn = doc.createElement('input');
+          urlIn.type = 'url';
+          urlIn.className = 'rokbot-plugin-settings__search';
+          urlIn.placeholder = 'https://example.com/rokbot-plugins.json';
+          urlIn.value = registryUrlDraft;
+          urlIn.addEventListener('input', () => { registryUrlDraft = urlIn.value; });
+          const addBtn = doc.createElement('button');
+          addBtn.type = 'button';
+          addBtn.className = 'rokbot-plugin-settings__btn rokbot-plugin-settings__btn--primary';
+          addBtn.textContent = tr('添加源', 'Add Registry');
+          addBtn.addEventListener('click', () => {
+            const u = registryUrlDraft.trim();
+            if (!u) return;
+            registryUrlDraft = '';
+            void withBusy('reg-add', () => localBot.pluginRegistries({ action: 'add', url: u }));
+          });
+          addRow.append(urlIn, addBtn);
+          regBox.appendChild(addRow);
+          list.appendChild(regBox);
+        }
+
+        if (actionError) {
+          const errBox = doc.createElement('div');
+          errBox.className = 'rokbot-plugin-settings__error';
+          errBox.textContent = String(actionError);
+          list.appendChild(errBox);
+        }
+        section.appendChild(list);
+        return;
+      }
+
       const list = doc.createElement('div');
       list.className = 'rokbot-plugin-settings__list';
 
@@ -601,7 +916,7 @@
         return;
       }
 
-      const localBot = api();
+      const localBotInstalled = api();
       for (const plugin of plugins) {
         const card = doc.createElement('div');
         card.className = `${currentLook?.card || ''} rokbot-plugin-settings__card`.trim();
@@ -723,16 +1038,29 @@
         const actionsRow = doc.createElement('div');
         actionsRow.className = 'rokbot-plugin-settings__actions';
 
-        if (plugin.ui?.path && typeof localBot?.openPluginUi === 'function') {
+        if (plugin.ui?.path && typeof localBotInstalled?.openPluginUi === 'function') {
           const openBtn = doc.createElement('button');
           openBtn.type = 'button';
           openBtn.className = 'rokbot-plugin-settings__btn rokbot-plugin-settings__btn--primary';
-          openBtn.textContent = tr('打开编码工作台', 'Open Coding Workbench');
+          openBtn.textContent = plugin.id === 'coding-agents'
+            ? tr('打开编码工作台', 'Open Coding Workbench')
+            : tr('打开插件界面', 'Open Plugin UI');
           openBtn.disabled = !plugin.enabled || Boolean(busyKey);
           openBtn.addEventListener('click', () => {
-            void withBusy(`open:${plugin.id}`, () => localBot.openPluginUi(plugin.id));
+            void withBusy(`open:${plugin.id}`, () => localBotInstalled.openPluginUi(plugin.id));
           });
           actionsRow.appendChild(openBtn);
+        }
+        if (plugin.removable && typeof localBotInstalled?.uninstallPlugin === 'function') {
+          const rmBtn = doc.createElement('button');
+          rmBtn.type = 'button';
+          rmBtn.className = 'rokbot-plugin-settings__btn';
+          rmBtn.textContent = tr('卸载插件', 'Uninstall');
+          rmBtn.disabled = Boolean(busyKey);
+          rmBtn.addEventListener('click', () => {
+            void withBusy(`uninstall:${plugin.id}`, () => localBotInstalled.uninstallPlugin({ pluginId: plugin.id }));
+          });
+          actionsRow.appendChild(rmBtn);
         }
 
         if (Array.isArray(plugin.actions)) {

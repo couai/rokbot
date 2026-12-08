@@ -26,6 +26,7 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.text.Layout;
 import android.text.TextUtils;
 import android.util.Log;
 import android.util.TypedValue;
@@ -314,6 +315,9 @@ final class TaskProgressOverlay {
         if (!Storage.isTaskCapsuleEnabled(act)) {
             hideOverlay(decor);
             removePopoverImmediate(decor);
+            if (screen.hasComposer && screen.hasBotHeader) {
+                ensureUnclippedBotTitle(act, screen.botPillView, screen.botTitleView);
+            }
             return;
         }
 
@@ -322,6 +326,7 @@ final class TaskProgressOverlay {
             if (snap == null) {
                 fetchSnapshot(act, agentId, false);
                 hideOverlay(decor);
+                ensureUnclippedBotTitle(act, screen.botPillView, screen.botTitleView);
                 return;
             }
             boolean hasVisibleWorker = snap.workers.stream().anyMatch(w -> w != null && !"turn".equals(w.kind));
@@ -336,6 +341,9 @@ final class TaskProgressOverlay {
         }
         hideOverlay(decor);
         removePopoverImmediate(decor);
+        if (screen.hasComposer && screen.hasBotHeader) {
+            ensureUnclippedBotTitle(act, screen.botPillView, screen.botTitleView);
+        }
     }
 
     private static final class ScreenState {
@@ -778,8 +786,7 @@ final class TaskProgressOverlay {
             if (pill.getWidth() == st.appliedPillWidth) {
                 return st.naturalPillWidth;
             }
-            st.detachListener();
-            sShrinkState = null;
+            restoreShrunkPill();
             return pill.getWidth();
         }
         restoreShrunkPill();
@@ -871,6 +878,19 @@ final class TaskProgressOverlay {
         int origPillRight = pillLoc[0] + naturalPillW;
         int pillNewRightOnScreen = pillLoc[0] + targetPillW;
 
+        int titleNewRightOnScreen = pillNewRightOnScreen - UiChrome.dp(act, 8);
+        if (titleView != null && isSameOrDescendant(titleView, pill)) {
+            ShrunkNode oldTitle = findMatchingShrunkNode(cur, titleView);
+            int[] titleLoc = new int[2];
+            titleView.getLocationOnScreen(titleLoc);
+            int titleNatW = oldTitle != null ? oldTitle.naturalWidth : titleView.getWidth();
+            int origTitleRightInset = oldTitle != null
+                    ? oldTitle.origRightInset
+                    : Math.max(0, origPillRight - (titleLoc[0] + titleNatW));
+            int titleRightInset = Math.min(UiChrome.dp(act, 12), Math.max(UiChrome.dp(act, 8), origTitleRightInset));
+            titleNewRightOnScreen = pillNewRightOnScreen - titleRightInset;
+        }
+
         List<View> chain = buildPillChain(pill, titleView);
         List<View> bgChildren = new ArrayList<>();
         if (pill instanceof ViewGroup) {
@@ -898,12 +918,14 @@ final class TaskProgressOverlay {
                 TextUtils.TruncateAt origEllipsize = old != null
                         ? old.origEllipsize
                         : (isTitle ? titleView.getEllipsize() : null);
+                int rawMaxLines = isTitle ? titleView.getMaxLines() : Integer.MAX_VALUE;
                 int origMaxLines = old != null
                         ? old.origMaxLines
-                        : (isTitle ? titleView.getMaxLines() : Integer.MAX_VALUE);
+                        : (isTitle && rawMaxLines > 0 ? rawMaxLines : Integer.MAX_VALUE);
+                int rawMaxWidth = isTitle ? titleView.getMaxWidth() : Integer.MAX_VALUE;
                 int origMaxWidth = old != null
                         ? old.origMaxWidth
-                        : (isTitle ? titleView.getMaxWidth() : Integer.MAX_VALUE);
+                        : (isTitle && rawMaxWidth >= 0 ? rawMaxWidth : Integer.MAX_VALUE);
                 Rect origClipBounds = old != null
                         ? old.origClipBounds
                         : (node.getClipBounds() != null ? new Rect(node.getClipBounds()) : null);
@@ -920,14 +942,19 @@ final class TaskProgressOverlay {
                         node.measure(View.MeasureSpec.makeMeasureSpec(newW, View.MeasureSpec.EXACTLY),
                                 View.MeasureSpec.makeMeasureSpec(nh, View.MeasureSpec.EXACTLY));
                         node.layout(node.getLeft(), node.getTop(), node.getLeft() + newW, node.getBottom());
-                        node.setClipBounds(new Rect(0, 0, newW, nh));
-                        if (bg != null) bg.setBounds(0, 0, newW, nh);
+                        if (newW < naturalPillW) {
+                            node.setClipBounds(new Rect(0, 0, newW, nh));
+                            if (bg != null) bg.setBounds(0, 0, newW, nh);
+                        } else {
+                            node.setClipBounds(origClipBounds);
+                            if (bg != null) bg.setBounds(0, 0, newW, nh);
+                        }
                         node.invalidate();
                         node.invalidateOutline();
                     }
                 } else if (isTitle) {
-                    int rightInset = Math.min(UiChrome.dp(act, 12), Math.max(UiChrome.dp(act, 8), origRightInset));
-                    newW = Math.min(nodeNatW, Math.max(UiChrome.dp(act, 20), (pillNewRightOnScreen - rightInset) - nLoc[0]));
+                    int availW = Math.max(UiChrome.dp(act, 20), titleNewRightOnScreen - nLoc[0]);
+                    newW = Math.min(nodeNatW + UiChrome.dp(act, 4), availW);
                     titleView.setMaxLines(1);
                     titleView.setEllipsize(TextUtils.TruncateAt.END);
                     titleView.setMaxWidth(newW);
@@ -938,18 +965,37 @@ final class TaskProgressOverlay {
                         titleView.invalidate();
                     }
                 } else {
-                    newW = Math.min(nodeNatW, Math.max(UiChrome.dp(act, 24), (pillNewRightOnScreen - origRightInset) - nLoc[0]));
+                    boolean inChain = chain.contains(node);
+                    if (inChain) {
+                        int effectiveRight = Math.min(
+                                pillNewRightOnScreen,
+                                Math.max(titleNewRightOnScreen, pillNewRightOnScreen - origRightInset));
+                        int targetChainW = Math.max(UiChrome.dp(act, 24), effectiveRight - nLoc[0]);
+                        newW = Math.min(Math.max(nodeNatW, titleNewRightOnScreen - nLoc[0]), targetChainW);
+                    } else {
+                        newW = Math.min(nodeNatW, Math.max(UiChrome.dp(act, 24), (pillNewRightOnScreen - origRightInset) - nLoc[0]));
+                    }
                     if (nh > 0 && newW != node.getWidth()) {
                         node.measure(View.MeasureSpec.makeMeasureSpec(newW, View.MeasureSpec.EXACTLY),
                                 View.MeasureSpec.makeMeasureSpec(nh, View.MeasureSpec.EXACTLY));
                         node.layout(node.getLeft(), node.getTop(), node.getLeft() + newW, node.getBottom());
-                        node.setClipBounds(new Rect(0, 0, newW, nh));
-                        if (bg != null) bg.setBounds(0, 0, newW, nh);
+                        if (newW < nodeNatW) {
+                            node.setClipBounds(new Rect(0, 0, newW, nh));
+                            if (bg != null) bg.setBounds(0, 0, newW, nh);
+                        } else {
+                            node.setClipBounds(origClipBounds);
+                            if (bg != null) bg.setBounds(0, 0, newW, nh);
+                        }
                         node.invalidate();
                         node.invalidateOutline();
                     } else if (nh > 0) {
-                        node.setClipBounds(new Rect(0, 0, newW, nh));
-                        if (bg != null) bg.setBounds(0, 0, newW, nh);
+                        if (newW < nodeNatW) {
+                            node.setClipBounds(new Rect(0, 0, newW, nh));
+                            if (bg != null) bg.setBounds(0, 0, newW, nh);
+                        } else {
+                            node.setClipBounds(origClipBounds);
+                            if (bg != null) bg.setBounds(0, 0, newW, nh);
+                        }
                     }
                 }
                 next.nodes.add(new ShrunkNode(node, nodeNatW, newW, origRightInset, isTitle,
@@ -1011,20 +1057,31 @@ final class TaskProgressOverlay {
                 if (v == null || !v.isAttachedToWindow()) continue;
                 if (node.isTitle && v instanceof TextView) {
                     TextView tv = (TextView) v;
-                    tv.setMaxWidth(node.origMaxWidth);
-                    tv.setMaxLines(node.origMaxLines);
+                    tv.setMaxWidth(node.origMaxWidth >= 0 ? node.origMaxWidth : Integer.MAX_VALUE);
+                    tv.setMaxLines(node.origMaxLines > 0 ? node.origMaxLines : Integer.MAX_VALUE);
                     tv.setEllipsize(node.origEllipsize);
                 }
                 v.setClipBounds(node.origClipBounds);
                 Drawable bg = v.getBackground();
-                if (bg != null && node.origBgBounds != null) {
-                    bg.setBounds(node.origBgBounds);
-                }
                 int h = v.getHeight();
                 if (h > 0 && node.naturalWidth > 0 && v.getWidth() == node.appliedWidth) {
                     v.measure(View.MeasureSpec.makeMeasureSpec(node.naturalWidth, View.MeasureSpec.EXACTLY),
                             View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY));
                     v.layout(v.getLeft(), v.getTop(), v.getLeft() + node.naturalWidth, v.getBottom());
+                    if (bg != null) {
+                        if (node.origBgBounds != null) {
+                            bg.setBounds(node.origBgBounds);
+                        } else {
+                            bg.setBounds(0, 0, node.naturalWidth, h);
+                        }
+                    }
+                    v.requestLayout();
+                    v.invalidate();
+                    v.invalidateOutline();
+                } else if (h > 0) {
+                    if (bg != null && v.getWidth() > 0) {
+                        bg.setBounds(0, 0, v.getWidth(), h);
+                    }
                     v.invalidate();
                     v.invalidateOutline();
                 }
@@ -1032,6 +1089,85 @@ final class TaskProgressOverlay {
         } finally {
             sApplyingShrink = false;
         }
+    }
+
+    private static void ensureUnclippedBotTitle(Activity act, View pill, TextView titleView) {
+        if (act == null || pill == null || titleView == null || sShrinkState != null) return;
+        if (!pill.isAttachedToWindow() || !titleView.isAttachedToWindow()) return;
+        int curW = titleView.getWidth();
+        int curH = titleView.getHeight();
+        if (curW <= 0 || curH <= 0 || pill.getWidth() <= 0) return;
+        CharSequence cs = titleView.getText();
+        if (cs == null || cs.length() == 0) return;
+        int hGrav = titleView.getGravity() & Gravity.HORIZONTAL_GRAVITY_MASK;
+        if (hGrav == Gravity.CENTER_HORIZONTAL || hGrav == Gravity.RIGHT || hGrav == Gravity.END) return;
+
+        Layout tvLayout = titleView.getLayout();
+        boolean isEllipsized = tvLayout != null && tvLayout.getLineCount() > 0 && tvLayout.getEllipsisCount(0) > 0;
+        float desiredW = Layout.getDesiredWidth(cs, titleView.getPaint());
+        float lineW = (tvLayout != null && tvLayout.getLineCount() > 0) ? tvLayout.getLineWidth(0) : 0f;
+        float lineMaxW = (tvLayout != null && tvLayout.getLineCount() > 0) ? tvLayout.getLineMax(0) : 0f;
+        String raw = cs.toString();
+        float paintW = titleView.getPaint().measureText(raw);
+        Rect textBounds = new Rect();
+        titleView.getPaint().getTextBounds(raw, 0, raw.length(), textBounds);
+        float boundsW = textBounds.right > 0 ? textBounds.right : textBounds.width();
+        int measuredTextW = (int) Math.ceil(Math.max(Math.max(desiredW, paintW), Math.max(Math.max(lineW, lineMaxW), boundsW)));
+        int padH = titleView.getCompoundPaddingLeft() + titleView.getCompoundPaddingRight();
+
+        int[] pillLoc = new int[2];
+        pill.getLocationOnScreen(pillLoc);
+        int[] tvLoc = new int[2];
+        titleView.getLocationOnScreen(tvLoc);
+        int pillRight = pillLoc[0] + pill.getWidth();
+        int minRightPad = UiChrome.dp(act, 6);
+        int maxWInPill = (pillRight - minRightPad) - tvLoc[0];
+        int targetW = TaskProgressModel.computeUnclippedTitleWidth(
+                curW, measuredTextW, padH, UiChrome.dp(act, 4), UiChrome.dp(act, 14), maxWInPill, isEllipsized);
+        if (targetW <= curW) return;
+
+        int targetRight = tvLoc[0] + targetW;
+        List<View> chain = buildPillChain(pill, titleView);
+        for (int i = 0; i < chain.size(); i++) {
+            View node = chain.get(i);
+            if (node == null || node == titleView) continue;
+            int[] nLoc = new int[2];
+            node.getLocationOnScreen(nLoc);
+            if (node instanceof ViewGroup) {
+                ViewGroup vg = (ViewGroup) node;
+                int innerRight = nLoc[0] + vg.getWidth() - vg.getPaddingRight();
+                if (innerRight < targetRight) {
+                    vg.setClipToPadding(false);
+                }
+                if (node != pill && nLoc[0] + vg.getWidth() < targetRight) {
+                    vg.setClipChildren(false);
+                }
+            }
+            if (node != pill) {
+                int nRight = nLoc[0] + node.getWidth();
+                int nh = node.getHeight();
+                if (nRight < targetRight && nh > 0) {
+                    int newWrapW = Math.min((pillRight - minRightPad) - nLoc[0], targetRight - nLoc[0]);
+                    if (newWrapW > node.getWidth()) {
+                        node.setClipBounds(null);
+                        node.measure(
+                                View.MeasureSpec.makeMeasureSpec(newWrapW, View.MeasureSpec.EXACTLY),
+                                View.MeasureSpec.makeMeasureSpec(nh, View.MeasureSpec.EXACTLY));
+                        node.layout(node.getLeft(), node.getTop(), node.getLeft() + newWrapW, node.getBottom());
+                        node.invalidate();
+                    }
+                }
+            }
+        }
+        if (titleView.getMaxWidth() >= 0 && titleView.getMaxWidth() < targetW) {
+            titleView.setMaxWidth(Integer.MAX_VALUE);
+        }
+        titleView.setClipBounds(null);
+        titleView.measure(
+                View.MeasureSpec.makeMeasureSpec(targetW, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(curH, View.MeasureSpec.EXACTLY));
+        titleView.layout(titleView.getLeft(), titleView.getTop(), titleView.getLeft() + targetW, titleView.getBottom());
+        titleView.invalidate();
     }
 
     private static int phaseColor(UiChrome.Palette p, String phase) {
@@ -1112,6 +1248,7 @@ final class TaskProgressOverlay {
         if (!layout.fits) {
             hideOverlay(decor);
             removePopoverImmediate(decor);
+            ensureUnclippedBotTitle(act, screen.botPillView, screen.botTitleView);
             return;
         }
 
@@ -1119,6 +1256,7 @@ final class TaskProgressOverlay {
             applyPillShrink(act, screen.botPillView, screen.botTitleView, botName, naturalPillW, layout.botPillWidth);
         } else {
             restoreShrunkPill();
+            ensureUnclippedBotTitle(act, screen.botPillView, screen.botTitleView);
         }
 
         int detectedH = screen.botPillBottom > screen.botPillTop ? (screen.botPillBottom - screen.botPillTop) : 0;

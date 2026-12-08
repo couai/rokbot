@@ -75,6 +75,42 @@ function sanitizePluginDescriptor(plugin) {
     settingsSchema = plugin.settingsSchema;
   }
 
+  let icon;
+  if (plugin.icon !== undefined && plugin.icon !== null) {
+    check(typeof plugin.icon === 'string' && plugin.icon.length <= 2048, 400, 'Invalid plugin icon');
+    icon = plugin.icon;
+  }
+
+  let iconDataUrl;
+  if (plugin.iconDataUrl !== undefined && plugin.iconDataUrl !== null) {
+    check(typeof plugin.iconDataUrl === 'string' && plugin.iconDataUrl.length <= 262144, 400, 'Invalid plugin iconDataUrl');
+    iconDataUrl = plugin.iconDataUrl;
+  }
+
+  let category;
+  if (plugin.category !== undefined && plugin.category !== null) {
+    check(typeof plugin.category === 'string' && plugin.category.length <= 32, 400, 'Invalid plugin category');
+    category = plugin.category;
+  }
+
+  let tags;
+  if (plugin.tags !== undefined && plugin.tags !== null) {
+    check(Array.isArray(plugin.tags) && plugin.tags.length <= 16 && plugin.tags.every(t => typeof t === 'string' && t.length <= 32), 400, 'Invalid plugin tags');
+    tags = plugin.tags;
+  }
+
+  let version;
+  if (plugin.version !== undefined && plugin.version !== null) {
+    check(typeof plugin.version === 'string' && plugin.version.length <= 64, 400, 'Invalid plugin version');
+    version = plugin.version;
+  }
+
+  let author;
+  if (plugin.author !== undefined && plugin.author !== null) {
+    check(typeof plugin.author === 'string' && plugin.author.length <= 120, 400, 'Invalid plugin author');
+    author = plugin.author;
+  }
+
   return {
     id: plugin.id,
     name,
@@ -83,6 +119,16 @@ function sanitizePluginDescriptor(plugin) {
     enabled: plugin.enabled,
     available: plugin.available,
     status: plugin.status,
+    ...(icon !== undefined ? { icon } : {}),
+    ...(iconDataUrl !== undefined ? { iconDataUrl } : {}),
+    ...(category !== undefined ? { category } : {}),
+    ...(tags !== undefined ? { tags } : {}),
+    ...(version !== undefined ? { version } : {}),
+    ...(author !== undefined ? { author } : {}),
+    ...(typeof plugin.experimental === 'boolean' ? { experimental: plugin.experimental } : {}),
+    ...(typeof plugin.thirdParty === 'boolean' ? { thirdParty: plugin.thirdParty } : {}),
+    ...(typeof plugin.removable === 'boolean' ? { removable: plugin.removable } : {}),
+    ...(typeof plugin.homepage === 'string' && plugin.homepage.length <= 512 ? { homepage: plugin.homepage } : {}),
     ...(ui ? { ui } : {}),
     ...(actions !== undefined ? { actions } : {}),
     ...(settingsSchema !== undefined ? { settingsSchema } : {}),
@@ -202,15 +248,17 @@ export class DesktopCapabilities {
   async sendPluginCommand({ machineId, pluginId, command, args = {}, timeoutMs = 30000 } = {}, signal) {
     check(this.enabled(), 409, 'Computer control is disabled');
     check(validId(machineId), 400, 'Invalid machineId');
-    check(typeof pluginId === 'string' && pluginIdRe.test(pluginId), 400, 'Invalid pluginId');
+    const isHostControl = pluginId === '__host__';
+    check(typeof pluginId === 'string' && (isHostControl || pluginIdRe.test(pluginId)), 400, 'Invalid pluginId');
     check(typeof command === 'string' && command.length > 0 && command.length <= 128, 400, 'Invalid plugin command');
     const commandArgs = args ?? {};
     check(object(commandArgs), 400, 'Invalid plugin command args');
-    check(Buffer.byteLength(JSON.stringify({ pluginId, command, args: commandArgs })) <= 512 * 1024, 413, 'Plugin command payload too large');
+    const maxBytes = isHostControl || pluginId === 'coding-agents' ? 2 * 1024 * 1024 : 512 * 1024;
+    check(Buffer.byteLength(JSON.stringify({ pluginId, command, args: commandArgs })) <= maxBytes, 413, 'Plugin command payload too large');
 
     const provider = [...this.providers.values()].find(p => p.machineId === machineId);
     check(provider && Date.now() - provider.lastSeen <= 35000, 409, 'Computer disconnected');
-    if (Array.isArray(provider.plugins)) {
+    if (!isHostControl && Array.isArray(provider.plugins)) {
       check(provider.plugins.some(plugin => plugin.id === pluginId), 404, 'Plugin not found');
     }
 

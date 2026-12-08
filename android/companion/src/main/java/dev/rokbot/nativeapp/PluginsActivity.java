@@ -1,6 +1,7 @@
 package dev.rokbot.nativeapp;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.Context;
 import android.content.Intent;
 import android.graphics.Bitmap;
@@ -13,11 +14,15 @@ import android.graphics.Typeface;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.text.Editable;
+import android.text.TextUtils;
+import android.text.TextWatcher;
 import android.util.Base64;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.widget.EditText;
 import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
@@ -45,14 +50,26 @@ public class PluginsActivity extends Activity {
     private static final String FILTER_ALL = "all";
     private static final String FILTER_DEV = "development";
     private static final String FILTER_AUTO = "automation";
+    private static final String FILTER_PROD = "productivity";
+    private static final String FILTER_UTIL = "utilities";
+    private static final String TAB_INSTALLED = "installed";
+    private static final String TAB_MARKETPLACE = "marketplace";
 
     private LinearLayout mContainer;
     private TextView mStatus;
     private View mRefreshButton;
+    private EditText mSearchInput;
     private boolean mLoading;
+    private boolean mMarketLoading;
+    private int mMarketReqSeq = 0;
     private JSONArray mLastMachines;
+    private JSONObject mLastMarketplace;
+    private String mActiveTab = TAB_INSTALLED;
     private String mSelectedCategory = FILTER_ALL;
+    private String mSearchQuery = "";
+    private String mBusyPluginAction = "";
     private final Handler mMain = new Handler(Looper.getMainLooper());
+    private final Runnable mMarketSearchRunnable = this::loadMarketplace;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -74,14 +91,80 @@ public class PluginsActivity extends Activity {
         root.setPadding(UiChrome.dp(this, 16), UiChrome.dp(this, 10), UiChrome.dp(this, 16), UiChrome.dp(this, 16));
 
         mRefreshButton = UiChrome.makeVectorIconButton(
-                this, "refresh", "refresh_plugins_button", p, v -> reload());
+                this, "refresh", "refresh_plugins_button", p, v -> reloadActiveTab());
         root.addView(UiChrome.makeHeaderBar(this, Localize.t(this, TITLE_ZH, TITLE_EN), p, v -> finish(), mRefreshButton));
+
+        // Top segmented tabs: 已安装 | 插件市场
+        LinearLayout tabRow = new LinearLayout(this);
+        tabRow.setOrientation(LinearLayout.HORIZONTAL);
+        tabRow.setPadding(UiChrome.dp(this, 4), UiChrome.dp(this, 4), UiChrome.dp(this, 4), UiChrome.dp(this, 4));
+        tabRow.setBackground(UiChrome.roundRect(p.bgSurface2, UiChrome.dp(this, 14), p.border, Math.max(1, UiChrome.dp(this, 0.8f))));
+        LinearLayout.LayoutParams trLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        trLp.topMargin = UiChrome.dp(this, 4);
+        trLp.bottomMargin = UiChrome.dp(this, 8);
+        root.addView(tabRow, trLp);
+        buildModeTabs(tabRow, p);
+
+        // Unified Search input
+        LinearLayout searchWrap = new LinearLayout(this);
+        searchWrap.setOrientation(LinearLayout.HORIZONTAL);
+        searchWrap.setGravity(Gravity.CENTER_VERTICAL);
+        searchWrap.setPadding(UiChrome.dp(this, 12), UiChrome.dp(this, 2), UiChrome.dp(this, 8), UiChrome.dp(this, 2));
+        searchWrap.setBackground(UiChrome.roundRect(p.bgCard, UiChrome.dp(this, 12), p.border, Math.max(1, UiChrome.dp(this, 0.9f))));
+        LinearLayout.LayoutParams swLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        swLp.bottomMargin = UiChrome.dp(this, 6);
+
+        mSearchInput = new EditText(this);
+        mSearchInput.setHint(t("搜索插件名称、标签或能力…", "Search plugins by name, tag, or skill…"));
+        mSearchInput.setHintTextColor(p.textMuted);
+        mSearchInput.setTextColor(p.textPrimary);
+        mSearchInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+        mSearchInput.setSingleLine(true);
+        mSearchInput.setInputType(android.text.InputType.TYPE_CLASS_TEXT
+                | android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        mSearchInput.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH);
+        mSearchInput.setBackground(null);
+        mSearchInput.setPadding(0, UiChrome.dp(this, 8), UiChrome.dp(this, 6), UiChrome.dp(this, 8));
+        mSearchInput.setContentDescription("plugins_search_input");
+        mSearchInput.setOnEditorActionListener((v, actionId, event) -> {
+            if (actionId == android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH
+                    || (event != null && event.getKeyCode() == android.view.KeyEvent.KEYCODE_ENTER)) {
+                mMain.removeCallbacks(mMarketSearchRunnable);
+                if (TAB_MARKETPLACE.equals(mActiveTab)) {
+                    loadMarketplace();
+                } else {
+                    renderCurrentTab();
+                }
+                android.view.inputmethod.InputMethodManager imm =
+                        (android.view.inputmethod.InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+                if (imm != null) imm.hideSoftInputFromWindow(mSearchInput.getWindowToken(), 0);
+                return true;
+            }
+            return false;
+        });
+        mSearchInput.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
+            @Override public void afterTextChanged(Editable s) {
+                mSearchQuery = s != null ? s.toString().trim() : "";
+                if (TAB_MARKETPLACE.equals(mActiveTab)) {
+                    mMain.removeCallbacks(mMarketSearchRunnable);
+                    mMain.postDelayed(mMarketSearchRunnable, 220L);
+                } else {
+                    renderCurrentTab();
+                }
+            }
+        });
+        searchWrap.addView(mSearchInput, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        root.addView(searchWrap, swLp);
 
         mStatus = new TextView(this);
         mStatus.setText(t("正在读取插件市场…", "Loading plugin marketplace…"));
         mStatus.setTextColor(p.textSecondary);
         mStatus.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
-        mStatus.setPadding(UiChrome.dp(this, 4), UiChrome.dp(this, 4), UiChrome.dp(this, 4), UiChrome.dp(this, 10));
+        mStatus.setPadding(UiChrome.dp(this, 4), UiChrome.dp(this, 2), UiChrome.dp(this, 4), UiChrome.dp(this, 8));
         root.addView(mStatus);
 
         ScrollView scroll = new ScrollView(this);
@@ -93,6 +176,72 @@ public class PluginsActivity extends Activity {
 
         setContentView(root);
         UiChrome.applyRootInsets(this, root);
+    }
+
+    private LinearLayout mModeTabRow;
+
+    private void buildModeTabs(LinearLayout row, UiChrome.Palette p) {
+        mModeTabRow = row;
+        renderModeTabs(p);
+    }
+
+    private void renderModeTabs(UiChrome.Palette p) {
+        if (mModeTabRow == null) return;
+        mModeTabRow.removeAllViews();
+        String[][] tabs = {
+                { TAB_INSTALLED, t("已安装", "Installed") },
+                { TAB_MARKETPLACE, t("插件市场", "Marketplace") },
+        };
+        for (int i = 0; i < tabs.length; i++) {
+            final String key = tabs[i][0];
+            String label = tabs[i][1];
+            boolean selected = key.equals(mActiveTab);
+            TextView tv = new TextView(this);
+            tv.setText(label);
+            tv.setGravity(Gravity.CENTER);
+            tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+            tv.setTypeface(selected ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+            tv.setTextColor(selected ? p.textPrimary : p.textSecondary);
+            tv.setPadding(0, UiChrome.dp(this, 7), 0, UiChrome.dp(this, 7));
+            tv.setBackground(selected
+                    ? UiChrome.roundRect(p.bgCard, UiChrome.dp(this, 10), p.border, Math.max(1, UiChrome.dp(this, 0.7f)))
+                    : null);
+            tv.setContentDescription("plugins_tab_" + key);
+            tv.setOnClickListener(v -> {
+                if (!key.equals(mActiveTab)) {
+                    mActiveTab = key;
+                    mSelectedCategory = FILTER_ALL;
+                    mSearchQuery = "";
+                    mMain.removeCallbacks(mMarketSearchRunnable);
+                    if (mSearchInput != null && mSearchInput.getText().length() > 0) {
+                        mSearchInput.setText("");
+                        mMain.removeCallbacks(mMarketSearchRunnable);
+                    }
+                    renderModeTabs(UiChrome.palette(this));
+                    if (TAB_MARKETPLACE.equals(key)) {
+                        loadMarketplace();
+                    } else {
+                        renderCurrentTab();
+                    }
+                }
+            });
+            mModeTabRow.addView(tv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        }
+    }
+
+    private void reloadActiveTab() {
+        reload();
+        if (TAB_MARKETPLACE.equals(mActiveTab)) {
+            loadMarketplace();
+        }
+    }
+
+    private void renderCurrentTab() {
+        if (TAB_MARKETPLACE.equals(mActiveTab)) {
+            renderMarketplace(mLastMarketplace);
+        } else {
+            renderMachines(mLastMachines);
+        }
     }
 
     private void reload() {
@@ -108,14 +257,49 @@ public class PluginsActivity extends Activity {
                     mLoading = false;
                     UiChrome.setIconButtonBusy(mRefreshButton, false);
                     mLastMachines = machines;
-                    renderMachines(machines);
+                    if (TAB_INSTALLED.equals(mActiveTab)) {
+                        renderMachines(machines);
+                    }
                 });
             } catch (Throwable err) {
                 mMain.post(() -> {
                     if (isDestroyed()) return;
                     mLoading = false;
                     UiChrome.setIconButtonBusy(mRefreshButton, false);
-                    renderError(err);
+                    if (TAB_INSTALLED.equals(mActiveTab)) {
+                        renderError(err);
+                    }
+                });
+            }
+        }).start();
+    }
+
+    private void loadMarketplace() {
+        final int reqSeq = ++mMarketReqSeq;
+        mMarketLoading = true;
+        UiChrome.setIconButtonBusy(mRefreshButton, true);
+        final String query = mSearchQuery;
+        final String category = mSelectedCategory;
+        new Thread(() -> {
+            try {
+                JSONObject res = HostApiClient.searchPluginMarketplace(this, query, category);
+                mMain.post(() -> {
+                    if (isDestroyed() || reqSeq != mMarketReqSeq) return;
+                    mMarketLoading = false;
+                    UiChrome.setIconButtonBusy(mRefreshButton, false);
+                    mLastMarketplace = res;
+                    if (TAB_MARKETPLACE.equals(mActiveTab)) {
+                        renderMarketplace(res);
+                    }
+                });
+            } catch (Throwable err) {
+                mMain.post(() -> {
+                    if (isDestroyed() || reqSeq != mMarketReqSeq) return;
+                    mMarketLoading = false;
+                    UiChrome.setIconButtonBusy(mRefreshButton, false);
+                    if (TAB_MARKETPLACE.equals(mActiveTab)) {
+                        renderError(err);
+                    }
                 });
             }
         }).start();
@@ -196,17 +380,268 @@ public class PluginsActivity extends Activity {
     }
 
     private boolean matchesFilter(JSONObject plugin) {
-        if (FILTER_ALL.equals(mSelectedCategory)) return true;
-        return resolveCategoryKey(plugin).equals(mSelectedCategory);
+        if (!FILTER_ALL.equals(mSelectedCategory) && !resolveCategoryKey(plugin).equals(mSelectedCategory)) {
+            return false;
+        }
+        if (!mSearchQuery.isEmpty()) {
+            String q = mSearchQuery.toLowerCase(Locale.US);
+            String id = plugin.optString("id", plugin.optString("pluginId", "")).toLowerCase(Locale.US);
+            String name = plugin.optString("name", plugin.optString("title", "")).toLowerCase(Locale.US);
+            String desc = plugin.optString("description", "").toLowerCase(Locale.US);
+            return id.contains(q) || name.contains(q) || desc.contains(q);
+        }
+        return true;
     }
 
     private String resolveCategoryKey(JSONObject plugin) {
         String cat = plugin.optString("category", "").trim().toLowerCase(Locale.US);
         if (FILTER_DEV.equals(cat) || "coding".equals(cat)) return FILTER_DEV;
         if (FILTER_AUTO.equals(cat) || "gui".equals(cat)) return FILTER_AUTO;
+        if (FILTER_PROD.equals(cat)) return FILTER_PROD;
+        if (FILTER_UTIL.equals(cat)) return FILTER_UTIL;
         String id = plugin.optString("id", plugin.optString("pluginId", "")).toLowerCase(Locale.US);
         if (id.contains("cua") || id.contains("native-computer")) return FILTER_AUTO;
+        if (id.contains("note")) return FILTER_PROD;
+        if (id.contains("hello")) return FILTER_UTIL;
         return FILTER_DEV;
+    }
+
+    private String resolveFirstConnectedMachineId() {
+        if (mLastMachines == null) return "";
+        for (int i = 0; i < mLastMachines.length(); i++) {
+            JSONObject m = mLastMachines.optJSONObject(i);
+            if (m != null && m.optBoolean("connected", true)) {
+                String id = m.optString("machineId", "");
+                if (!id.isEmpty()) return id;
+            }
+        }
+        if (mLastMachines.length() > 0 && mLastMachines.optJSONObject(0) != null) {
+            return mLastMachines.optJSONObject(0).optString("machineId", "");
+        }
+        return "";
+    }
+
+    private void renderMarketplace(JSONObject data) {
+        UiChrome.Palette p = UiChrome.palette(this);
+        mContainer.removeAllViews();
+
+        JSONArray items = data != null ? data.optJSONArray("items") : null;
+        int itemCount = items != null ? items.length() : 0;
+        int installedCount = 0;
+        if (items != null) {
+            for (int i = 0; i < items.length(); i++) {
+                JSONObject it = items.optJSONObject(i);
+                if (it != null && it.optBoolean("installed", false)) installedCount++;
+            }
+        }
+        addMarketplaceHero(p, mLastMachines != null ? mLastMachines.length() : 0, itemCount, installedCount);
+
+        LinearLayout mktActionRow = new LinearLayout(this);
+        mktActionRow.setOrientation(LinearLayout.HORIZONTAL);
+        mktActionRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams marLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        marLp.bottomMargin = UiChrome.dp(this, 8);
+        TextView regCount = new TextView(this);
+        int regLen = data != null && data.optJSONArray("registries") != null ? data.optJSONArray("registries").length() : 1;
+        regCount.setText(t("开放插件市场 · " + regLen + " 个插件源", "Open Marketplace · " + regLen + " registry source(s)"));
+        regCount.setTextColor(p.textSecondary);
+        regCount.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        mktActionRow.addView(regCount, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView addRegBtn = UiChrome.makePillButton(this, t("+ 第三方源", "+ Add Registry"), false, p, v -> promptAddRegistry());
+        addRegBtn.setContentDescription("add_registry_button");
+        addRegBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        addRegBtn.setPadding(UiChrome.dp(this, 11), UiChrome.dp(this, 5), UiChrome.dp(this, 11), UiChrome.dp(this, 5));
+        mktActionRow.addView(addRegBtn);
+        mContainer.addView(mktActionRow, marLp);
+
+        addCategoryFilterStrip(p);
+
+        if (data == null) {
+            mStatus.setText(t("正在加载开放插件市场…", "Loading open marketplace…"));
+            LinearLayout loadingCard = makeStyledCard(p, 16);
+            TextView tv = new TextView(this);
+            tv.setText(t("正在从 Host 获取官方与第三方插件目录…", "Fetching official & third-party plugin catalog from Host…"));
+            tv.setTextColor(p.textSecondary);
+            loadingCard.addView(tv);
+            mContainer.addView(loadingCard);
+            return;
+        }
+
+        mStatus.setText(t("找到 " + itemCount + " 个可扩展插件", "Found " + itemCount + " plugin(s) in marketplace"));
+        if (itemCount == 0) {
+            addNoFilterMatchesCard(p);
+            return;
+        }
+
+        boolean chinese = Localize.isChinese(this);
+        String defaultMachineId = resolveFirstConnectedMachineId();
+        for (int i = 0; i < items.length(); i++) {
+            JSONObject item = items.optJSONObject(i);
+            if (item == null) continue;
+            addMarketplaceCard(p, item, defaultMachineId, chinese);
+        }
+    }
+
+    private void addMarketplaceCard(UiChrome.Palette p, JSONObject item, String defaultMachineId, boolean chinese) {
+        String pluginId = item.optString("id", "");
+        JSONObject nameObj = item.optJSONObject("name");
+        String displayName = nameObj != null
+                ? nameObj.optString(chinese ? "zh" : "en", nameObj.optString("en", pluginId))
+                : item.optString("name", pluginId);
+        JSONObject descObj = item.optJSONObject("description");
+        String desc = descObj != null
+                ? descObj.optString(chinese ? "zh" : "en", descObj.optString("en", ""))
+                : item.optString("description", "");
+        String version = item.optString("version", "1.0.0");
+        String author = item.optString("author", "Community");
+        String iconKey = item.optString("icon", "puzzle");
+        String registryUrl = item.optString("registryUrl", "");
+        boolean builtin = item.optBoolean("builtin", false);
+        boolean installed = item.optBoolean("installed", false);
+        boolean experimental = item.optBoolean("experimental", false);
+
+        LinearLayout card = makeStyledCard(p, 16);
+        card.setContentDescription("marketplace_card_" + pluginId);
+
+        LinearLayout top = new LinearLayout(this);
+        top.setOrientation(LinearLayout.HORIZONTAL);
+        top.setGravity(Gravity.CENTER_VERTICAL);
+
+        View iconBox = makePluginIconBox(p, pluginId, iconKey, "", 44);
+        LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(UiChrome.dp(this, 44), UiChrome.dp(this, 44));
+        ilp.rightMargin = UiChrome.dp(this, 12);
+        top.addView(iconBox, ilp);
+
+        LinearLayout meta = new LinearLayout(this);
+        meta.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout titleLine = new LinearLayout(this);
+        titleLine.setOrientation(LinearLayout.HORIZONTAL);
+        titleLine.setGravity(Gravity.CENTER_VERTICAL);
+
+        TextView nameTv = new TextView(this);
+        nameTv.setText(displayName);
+        nameTv.setTextColor(p.textPrimary);
+        nameTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
+        nameTv.setTypeface(Typeface.DEFAULT_BOLD);
+        nameTv.setSingleLine(true);
+        nameTv.setEllipsize(TextUtils.TruncateAt.END);
+        titleLine.addView(nameTv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        if (experimental) {
+            titleLine.addView(makeBadge(t("实验", "Exp"), p.warning,
+                    p.dark ? 0x26FBBF24 : 0x1AD97706, p.dark ? 0x66FBBF24 : 0x44D97706));
+        }
+        meta.addView(titleLine);
+
+        TextView subTv = new TextView(this);
+        subTv.setText("v" + version + " · " + (builtin ? t("官方内置", "Built-in") : author));
+        subTv.setTextColor(p.textMuted);
+        subTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        subTv.setPadding(0, UiChrome.dp(this, 2), 0, 0);
+        meta.addView(subTv);
+        top.addView(meta, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView actionBtn;
+        boolean busy = pluginId.equals(mBusyPluginAction);
+        if (builtin) {
+            actionBtn = UiChrome.makePillButton(this, t("已内置", "Built-in"), false, p, v -> {});
+            actionBtn.setEnabled(false);
+        } else if (installed) {
+            actionBtn = UiChrome.makePillButton(this, busy ? t("卸载中…", "Removing…") : t("卸载", "Uninstall"), false, p, v -> {
+                if (busy) return;
+                runInstallOrUninstall(defaultMachineId, pluginId, registryUrl, false);
+            });
+            actionBtn.setContentDescription("marketplace_uninstall_" + pluginId);
+        } else {
+            actionBtn = UiChrome.makePillButton(this, busy ? t("安装中…", "Installing…") : t("安装", "Install"), true, p, v -> {
+                if (busy) return;
+                runInstallOrUninstall(defaultMachineId, pluginId, registryUrl, true);
+            });
+            actionBtn.setContentDescription("marketplace_install_" + pluginId);
+        }
+        actionBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        actionBtn.setPadding(UiChrome.dp(this, 13), UiChrome.dp(this, 6), UiChrome.dp(this, 13), UiChrome.dp(this, 6));
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        blp.leftMargin = UiChrome.dp(this, 8);
+        top.addView(actionBtn, blp);
+        card.addView(top);
+
+        if (!desc.isEmpty()) {
+            TextView descTv = new TextView(this);
+            descTv.setText(desc);
+            descTv.setTextColor(p.textSecondary);
+            descTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.8f);
+            descTv.setLineSpacing(0f, 1.25f);
+            descTv.setPadding(0, UiChrome.dp(this, 8), 0, 0);
+            card.addView(descTv);
+        }
+
+        mContainer.addView(card);
+    }
+
+    private void runInstallOrUninstall(String machineId, String pluginId, String registryUrl, boolean install) {
+        if (machineId == null || machineId.isEmpty()) {
+            Toast.makeText(this, t("请先在线连接一台桌面宿主机后再安装/卸载插件。", "Connect a desktop host first."), Toast.LENGTH_SHORT).show();
+            return;
+        }
+        mBusyPluginAction = pluginId;
+        renderCurrentTab();
+        new Thread(() -> {
+            try {
+                if (install) {
+                    HostApiClient.installMarketplacePlugin(this, machineId, pluginId, registryUrl);
+                } else {
+                    HostApiClient.uninstallMarketplacePlugin(this, machineId, pluginId);
+                }
+                JSONObject updatedMachines = HostApiClient.getPlugins(this);
+                JSONObject updatedMarket = HostApiClient.searchPluginMarketplace(this, mSearchQuery, mSelectedCategory);
+                mMain.post(() -> {
+                    if (isDestroyed()) return;
+                    mBusyPluginAction = "";
+                    mLastMachines = updatedMachines.optJSONArray("machines");
+                    mLastMarketplace = updatedMarket;
+                    Toast.makeText(this, install ? t("插件已安装并启用", "Plugin installed") : t("插件已卸载", "Plugin uninstalled"), Toast.LENGTH_SHORT).show();
+                    renderCurrentTab();
+                });
+            } catch (Throwable err) {
+                mMain.post(() -> {
+                    if (isDestroyed()) return;
+                    mBusyPluginAction = "";
+                    renderCurrentTab();
+                    String msg = err.getMessage() != null ? err.getMessage() : "Error";
+                    Toast.makeText(this, (install ? t("安装失败：", "Install failed: ") : t("卸载失败：", "Uninstall failed: ")) + msg, Toast.LENGTH_LONG).show();
+                });
+            }
+        }).start();
+    }
+
+    private void promptAddRegistry() {
+        EditText input = new EditText(this);
+        input.setHint("https://example.com/rokbot-plugins.json");
+        input.setSingleLine(true);
+        new AlertDialog.Builder(this)
+                .setTitle(t("添加第三方插件市场源", "Add Third-Party Plugin Registry"))
+                .setMessage(t("输入兼容 RokBot 注册表格式的 HTTPS JSON 地址。", "Enter an HTTPS JSON URL conforming to RokBot's marketplace schema."))
+                .setView(input)
+                .setNegativeButton(t("取消", "Cancel"), null)
+                .setPositiveButton(t("添加", "Add"), (d, w) -> {
+                    String url = input.getText() != null ? input.getText().toString().trim() : "";
+                    if (url.isEmpty()) return;
+                    new Thread(() -> {
+                        try {
+                            HostApiClient.addPluginRegistry(this, url, "");
+                            mMain.post(() -> {
+                                Toast.makeText(this, t("已添加插件源", "Registry added"), Toast.LENGTH_SHORT).show();
+                                loadMarketplace();
+                            });
+                        } catch (Throwable err) {
+                            mMain.post(() -> Toast.makeText(this, String.valueOf(err.getMessage()), Toast.LENGTH_LONG).show());
+                        }
+                    }).start();
+                })
+                .show();
     }
 
     private void renderError(Throwable err) {
@@ -344,9 +779,11 @@ public class PluginsActivity extends Activity {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         String[][] filters = {
-                { FILTER_ALL, t("全部插件", "All") },
+                { FILTER_ALL, t("全部", "All") },
                 { FILTER_DEV, t("编码开发", "Coding") },
-                { FILTER_AUTO, t("桌面自动化", "Automation") },
+                { FILTER_AUTO, t("自动化", "Automation") },
+                { FILTER_PROD, t("效率", "Productivity") },
+                { FILTER_UTIL, t("工具", "Utilities") },
         };
         for (int i = 0; i < filters.length; i++) {
             final String key = filters[i][0];
@@ -367,7 +804,11 @@ public class PluginsActivity extends Activity {
             pill.setOnClickListener(v -> {
                 if (!key.equals(mSelectedCategory)) {
                     mSelectedCategory = key;
-                    renderMachines(mLastMachines);
+                    if (TAB_MARKETPLACE.equals(mActiveTab)) {
+                        loadMarketplace();
+                    } else {
+                        renderMachines(mLastMachines);
+                    }
                 }
             });
             LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(
@@ -590,19 +1031,38 @@ public class PluginsActivity extends Activity {
             card.addView(chipsRow, clp);
         }
 
-        if (PluginModel.CODING_AGENTS_ID.equalsIgnoreCase(pluginId) || plugin.optBoolean("hasUi", false)) {
+        boolean hasUi = PluginModel.CODING_AGENTS_ID.equalsIgnoreCase(pluginId)
+                || plugin.optBoolean("hasUi", false)
+                || plugin.optJSONObject("ui") != null;
+        boolean removable = plugin.optBoolean("removable", false) || plugin.optBoolean("thirdParty", false);
+        if (hasUi) {
+            String btnLabel = PluginModel.CODING_AGENTS_ID.equalsIgnoreCase(pluginId)
+                    ? t("打开编码工作台", "Open Coding Workbench")
+                    : t("打开插件界面", "Open Plugin UI");
             TextView openBtn = UiChrome.makePillButton(
                     this,
-                    t("打开编码工作台", "Open Coding Workbench"),
+                    btnLabel,
                     true,
                     p,
-                    v -> openWorkbench(machineId));
-            openBtn.setContentDescription("open_coding_workbench_button");
+                    v -> openPluginUi(pluginId, machineId, displayName));
+            if (PluginModel.CODING_AGENTS_ID.equalsIgnoreCase(pluginId)) {
+                openBtn.setContentDescription("open_coding_workbench_button");
+            }
             LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             blp.topMargin = UiChrome.dp(this, 12);
             card.addView(openBtn, blp);
-        } else {
+        }
+        if (removable) {
+            TextView rmBtn = UiChrome.makePillButton(
+                    this, t("卸载插件", "Uninstall"), false, p,
+                    v -> runInstallOrUninstall(machineId, pluginId, "", false));
+            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            rlp.topMargin = UiChrome.dp(this, 8);
+            card.addView(rmBtn, rlp);
+        }
+        if (!hasUi) {
             TextView foot = new TextView(this);
             foot.setText(running
                     ? t("桌面宿主机就绪 · 对话时可由 Bot 自动调用", "Desktop host ready · available to Bots")
@@ -785,10 +1245,17 @@ public class PluginsActivity extends Activity {
     }
 
     private void openWorkbench(String machineId) {
+        openPluginUi(PluginModel.CODING_AGENTS_ID, machineId, null);
+    }
+
+    private void openPluginUi(String pluginId, String machineId, String title) {
         Intent i = new Intent(this, PluginWorkbenchActivity.class);
-        i.putExtra(PluginWorkbenchActivity.EXTRA_PLUGIN_ID, PluginModel.CODING_AGENTS_ID);
+        i.putExtra(PluginWorkbenchActivity.EXTRA_PLUGIN_ID, pluginId);
         if (machineId != null && !machineId.isEmpty()) {
             i.putExtra(PluginWorkbenchActivity.EXTRA_MACHINE_ID, machineId);
+        }
+        if (title != null && !title.isEmpty()) {
+            i.putExtra(PluginWorkbenchActivity.EXTRA_TITLE, title);
         }
         startActivity(i);
     }

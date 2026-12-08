@@ -168,3 +168,57 @@ public class PluginModelHarness {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+
+test('Android companion sources enforce Home guard, WebView IME/file upload, Marketplace, and Composer "+" quick plugins', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const path = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const __dir = path.dirname(fileURLToPath(import.meta.url));
+  const nativeDir = path.resolve(__dir, '../companion/src/main/java/dev/rokbot/nativeapp');
+
+  const overlaySrc = await readFile(path.join(nativeDir, 'CodingLinkCardOverlay.java'), 'utf8');
+  assert.ok(overlaySrc.includes('findChatComposerInput'));
+  assert.ok(overlaySrc.includes('optCleanString'));
+
+  const wbSrc = await readFile(path.join(nativeDir, 'PluginWorkbenchActivity.java'), 'utf8');
+  assert.ok(wbSrc.includes('onShowFileChooser'));
+  assert.ok(wbSrc.includes('setFocusableInTouchMode(true)'));
+
+  const pluginsActSrc = await readFile(path.join(nativeDir, 'PluginsActivity.java'), 'utf8');
+  assert.ok(pluginsActSrc.includes('searchPluginMarketplace'));
+  assert.ok(pluginsActSrc.includes('installMarketplacePlugin'));
+  assert.ok(pluginsActSrc.includes('uninstallMarketplacePlugin'));
+  assert.ok(pluginsActSrc.includes('addPluginRegistry'));
+
+  const plusSheetSrc = await readFile(path.join(nativeDir, 'ComposerPlusSheet.java'), 'utf8');
+  assert.ok(plusSheetSrc.includes('composer_plus_photos'));
+  assert.ok(plusSheetSrc.includes('composer_plus_camera'));
+  assert.ok(plusSheetSrc.includes('composer_plus_files'));
+  assert.ok(plusSheetSrc.includes('composer_plus_plugins_heading'));
+  assert.ok(plusSheetSrc.includes('composer_plus_open_marketplace'));
+  assert.ok(plusSheetSrc.includes('composer_plus_plugin_'));
+
+  const mentionsSrc = await readFile(path.join(nativeDir, 'ComposerPluginMentions.java'), 'utf8');
+  assert.ok(mentionsSrc.includes('ForegroundColorSpan'));
+  assert.ok(!mentionsSrc.includes('UnderlineSpan'));
+  assert.ok(mentionsSrc.includes('findMentionAtPoint'));
+
+  const detailSheetSrc = await readFile(path.join(nativeDir, 'PluginDetailSheet.java'), 'utf8');
+  assert.ok(detailSheetSrc.includes('plugin_detail_sheet'));
+  assert.ok(detailSheetSrc.includes('plugin_detail_open_ui'));
+  assert.ok(detailSheetSrc.includes('plugin_detail_remove_mention'));
+
+  const bootSrc = await readFile(path.join(nativeDir, 'RokBotBootstrap.java'), 'utf8');
+  assert.ok(bootSrc.includes('ComposerPlusTarget'));
+  assert.ok(bootSrc.includes('ComposerPlusSheet.show'));
+  assert.ok(bootSrc.includes('ComposerPluginMentions'));
+  assert.ok(bootSrc.includes('PluginDetailSheet'));
+  assert.ok(bootSrc.includes('PluginMentionTarget'));
+  assert.ok(!bootSrc.includes("'[@'"));
+
+  // PluginModel embed=android overload + 5-arg backwards compatibility (verified via Java source & Host/JVM check)
+  const modelSrc = await readFile(path.join(nativeDir, 'PluginModel.java'), 'utf8');
+  assert.ok(modelSrc.includes('&embed=android'));
+  assert.ok(modelSrc.includes('buildWorkbenchPath(pluginId, sessionId, machineId, dark, chinese, false)'));
+});

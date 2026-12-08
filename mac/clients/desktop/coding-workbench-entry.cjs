@@ -14,7 +14,12 @@
   const LINK_ATTR = 'data-rokbot-coding-link';
   const DRAWER_ATTR = 'data-rokbot-coding-drawer';
   const THEME_ATTR = 'data-rokbot-coding-theme';
-  const SKIP_CHAT_CONTAINER = '.sand-agents-sidebar, .sand-settings-layout, [role="dialog"], [role="alertdialog"], form, [data-rokbot-coding-cards], [data-rokbot-coding-card], [data-rokbot-coding-drawer], [data-rokbot-about-settings]';
+  const PLUS_MENU_ATTR = 'data-rokbot-composer-plus-menu';
+  const PLUS_PLUGINS_ATTR = 'data-rokbot-native-plus-plugins';
+  const MENTION_STRIP_ATTR = 'data-rokbot-composer-mentions';
+  const DETAIL_CARD_ATTR = 'data-rokbot-plugin-detail-card';
+  const PLUGIN_MENTION_LINK_ATTR = 'data-rokbot-plugin-mention';
+  const SKIP_CHAT_CONTAINER = '.sand-agents-sidebar, .sand-settings-layout, [role="dialog"], [role="alertdialog"], form, [data-rokbot-coding-cards], [data-rokbot-coding-card], [data-rokbot-coding-drawer], [data-rokbot-composer-plus-menu], [data-rokbot-native-plus-plugins], [data-rokbot-composer-mentions], [data-rokbot-plugin-detail-card], [data-rokbot-about-settings]';
   const WORKBENCH_PATH_RE = /^\/plugin-ui\/coding-agents(?:\/.*)?$/i;
   const SESSION_CACHE_TTL_MS = 10000;
   const SVG_NS = 'http://www.w3.org/2000/svg';
@@ -211,6 +216,10 @@
       add('path', { d: 'M9.5 2.5h4v4' });
       add('path', { d: 'M13.5 2.5 7 9' });
       add('path', { d: 'M12.5 9.2v3.3a1 1 0 0 1-1 1h-8a1 1 0 0 1-1-1v-8a1 1 0 0 1 1-1H6.8' });
+    } else if (name === 'paperclip') {
+      add('path', { d: 'M13.5 7.5 8 13a3.5 3.5 0 0 1-5-5l6-6a2.3 2.3 0 0 1 3.3 3.3L6.4 11.2a1.1 1.1 0 0 1-1.6-1.6l5-5' });
+    } else if (name === 'puzzle') {
+      add('path', { d: 'M8 2.2l1.6 3.5 3.9.5-2.8 2.7.7 3.9L8 10.9 4.6 12.8l.7-3.9L2.5 6.2l3.9-.5z' });
     } else if (name === 'file-text') {
       add('path', { d: 'M9.5 2H4a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1V5.5z' });
       add('polyline', { points: '9.5 2 9.5 5.5 13 5.5' });
@@ -979,27 +988,63 @@
       }
       .rokbot-cdrawer__textarea:focus { outline: none; }
       .rokbot-cdrawer__cfooter {
+        position: relative;
         display: flex;
         align-items: center;
         justify-content: space-between;
         gap: 8px;
         flex-wrap: wrap;
       }
-      .rokbot-cdrawer__select {
+      .rokbot-cdrawer__pill-btn {
         appearance: none;
-        height: 24px;
-        padding: 0 22px 0 8px;
-        border-radius: 6px;
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        height: 26px;
+        padding: 0 10px;
+        border-radius: 999px;
         border: 1px solid var(--rc-border-subtle);
         background-color: var(--rc-elevated);
-        background-image: var(--rc-chevron-svg);
-        background-repeat: no-repeat;
-        background-position: right 6px center;
-        background-size: 11px;
         color: var(--rc-text);
         font-size: 11.5px;
         font-weight: 500;
         cursor: pointer;
+      }
+      .rokbot-cdrawer__popover {
+        position: absolute;
+        left: 0;
+        bottom: calc(100% + 6px);
+        min-width: 210px;
+        max-height: 220px;
+        overflow-y: auto;
+        padding: 5px;
+        border-radius: 12px;
+        border: 1px solid var(--rc-border);
+        background: var(--rc-surface);
+        box-shadow: 0 10px 28px rgba(0, 0, 0, 0.18);
+        z-index: 30;
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+      }
+      .rokbot-cdrawer__pop-opt {
+        appearance: none;
+        border: 0;
+        background: transparent;
+        color: var(--rc-text);
+        text-align: left;
+        padding: 6px 9px;
+        border-radius: 8px;
+        font-size: 12px;
+        cursor: pointer;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+      }
+      .rokbot-cdrawer__pop-opt:hover,
+      .rokbot-cdrawer__pop-opt.is-active {
+        background: var(--rc-elevated);
+        font-weight: 600;
       }
       .rokbot-cdrawer__btn {
         appearance: none;
@@ -1356,6 +1401,285 @@
           display: none !important;
         }
       }
+      .rokbot-cplus-menu {
+        --rc-bg: #f6f3ec;
+        --rc-surface: #ffffff;
+        --rc-elevated: #efece4;
+        --rc-text: #1c1917;
+        --rc-text-muted: #57534e;
+        --rc-text-dim: #78716c;
+        --rc-border: rgba(28, 25, 23, 0.14);
+        --rc-border-subtle: rgba(28, 25, 23, 0.08);
+        position: fixed;
+        z-index: 2147483001;
+        min-width: 264px;
+        max-width: min(328px, calc(100vw - 24px));
+        padding: 6px;
+        border-radius: 14px;
+        border: 1px solid var(--rc-border);
+        background: var(--rc-surface);
+        color: var(--rc-text);
+        box-shadow: 0 14px 34px rgba(0, 0, 0, 0.16);
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+      }
+      .rokbot-cplus-menu[data-rokbot-coding-theme="dark"] {
+        --rc-bg: #17171a;
+        --rc-surface: #1e1e23;
+        --rc-elevated: #27272d;
+        --rc-text: #ececef;
+        --rc-text-muted: #a1a1aa;
+        --rc-text-dim: #71717a;
+        --rc-border: rgba(255, 255, 255, 0.12);
+        --rc-border-subtle: rgba(255, 255, 255, 0.08);
+      }
+      .rokbot-cplus-menu__sec {
+        padding: 6px 10px 4px;
+        font-size: 11px;
+        font-weight: 600;
+        color: var(--rc-text-dim);
+        letter-spacing: 0.02em;
+      }
+      .rokbot-cplus-menu__sep {
+        height: 1px;
+        margin: 4px 6px;
+        background: var(--rc-border-subtle);
+      }
+      .rokbot-cplus-menu__row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+        width: 100%;
+        padding: 3px 4px;
+        border-radius: 9px;
+        box-sizing: border-box;
+      }
+      .rokbot-cplus-menu__row:hover { background: var(--rc-elevated); }
+      .rokbot-cplus-menu__main {
+        appearance: none;
+        border: 0;
+        background: transparent;
+        color: var(--rc-text);
+        text-align: left;
+        cursor: pointer;
+        padding: 4px 5px;
+        display: flex;
+        align-items: center;
+        gap: 9px;
+        min-width: 0;
+        flex: 1 1 auto;
+      }
+      .rokbot-cplus-menu__icon {
+        width: 26px;
+        height: 26px;
+        border-radius: 7px;
+        background: var(--rc-elevated);
+        color: var(--rc-text);
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        flex: none;
+      }
+      .rokbot-cplus-menu__meta {
+        display: flex;
+        flex-direction: column;
+        min-width: 0;
+        gap: 1px;
+      }
+      .rokbot-cplus-menu__title {
+        font-size: 13px;
+        font-weight: 550;
+        color: var(--rc-text);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .rokbot-cplus-menu__sub {
+        font-size: 11px;
+        color: var(--rc-text-dim);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .rokbot-cplus-menu__pill {
+        appearance: none;
+        flex: none;
+        border: 1px solid var(--rc-border);
+        background: var(--rc-surface);
+        color: var(--rc-text-muted);
+        border-radius: 999px;
+        padding: 2px 8px;
+        font-size: 11px;
+        font-weight: 500;
+        cursor: pointer;
+      }
+      .rokbot-cplus-menu__pill:hover {
+        color: var(--rc-text);
+        background: var(--rc-elevated);
+      }
+      .rokbot-cplus-menu__empty {
+        padding: 6px 10px 8px;
+        font-size: 12px;
+        color: var(--rc-text-dim);
+      }
+      [data-rokbot-native-plus-plugins="1"] {
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+        margin-top: 2px;
+      }
+      .rokbot-cmention-strip {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 6px;
+        padding: 4px 2px 6px;
+        width: 100%;
+      }
+      .rokbot-cmention-strip[hidden] {
+        display: none;
+      }
+      .rokbot-cmention-link {
+        appearance: none;
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        border: 1px solid rgba(11, 87, 208, 0.22);
+        background: rgba(11, 87, 208, 0.08);
+        color: #0b57d0;
+        border-radius: 999px;
+        padding: 3px 10px;
+        font-size: 12px;
+        font-weight: 500;
+        line-height: 1.3;
+        text-decoration: none;
+        cursor: pointer;
+        transition: background 120ms ease, border-color 120ms ease;
+      }
+      .rokbot-cmention-link:hover {
+        background: rgba(11, 87, 208, 0.14);
+        border-color: rgba(11, 87, 208, 0.36);
+      }
+      .rokbot-cmention-strip[data-rokbot-coding-theme="dark"] .rokbot-cmention-link {
+        border-color: rgba(122, 180, 255, 0.28);
+        background: rgba(122, 180, 255, 0.12);
+        color: #7ab4ff;
+      }
+      .rokbot-cmention-strip[data-rokbot-coding-theme="dark"] .rokbot-cmention-link:hover {
+        background: rgba(122, 180, 255, 0.2);
+      }
+      a[data-rokbot-plugin-mention] {
+        color: #0b57d0;
+        text-decoration: none;
+        font-weight: 500;
+        cursor: pointer;
+      }
+      [data-rokbot-coding-theme="dark"] a[data-rokbot-plugin-mention] {
+        color: #7ab4ff;
+      }
+      .rokbot-pdetail-card {
+        position: fixed;
+        z-index: 2147483002;
+        width: 312px;
+        max-width: calc(100vw - 24px);
+        background: var(--rc-surface);
+        border: 1px solid var(--rc-border);
+        border-radius: 14px;
+        padding: 12px 14px;
+        box-shadow: 0 14px 36px rgba(15, 23, 42, 0.16), 0 2px 8px rgba(15, 23, 42, 0.08);
+        color: var(--rc-text);
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      }
+      .rokbot-pdetail-card[data-rokbot-coding-theme="dark"] {
+        background: #1c1d21;
+        border-color: rgba(255, 255, 255, 0.12);
+        box-shadow: 0 18px 42px rgba(0, 0, 0, 0.52);
+      }
+      .rokbot-pdetail-card__head {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+      }
+      .rokbot-pdetail-card__icon {
+        width: 32px;
+        height: 32px;
+        border-radius: 9px;
+        background: var(--rc-elevated);
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        color: var(--rc-accent, #0b57d0);
+        flex: none;
+      }
+      .rokbot-pdetail-card__titlewrap {
+        flex: 1;
+        min-width: 0;
+      }
+      .rokbot-pdetail-card__title {
+        font-size: 14px;
+        font-weight: 600;
+        color: var(--rc-text);
+        line-height: 1.25;
+      }
+      .rokbot-pdetail-card__meta {
+        font-size: 11px;
+        color: var(--rc-text-dim);
+        margin-top: 2px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .rokbot-pdetail-card__close {
+        appearance: none;
+        border: 0;
+        background: transparent;
+        color: var(--rc-text-dim);
+        width: 26px;
+        height: 26px;
+        border-radius: 999px;
+        cursor: pointer;
+        font-size: 15px;
+        line-height: 1;
+      }
+      .rokbot-pdetail-card__close:hover {
+        background: var(--rc-elevated);
+        color: var(--rc-text);
+      }
+      .rokbot-pdetail-card__desc {
+        margin: 10px 0 0;
+        font-size: 12.5px;
+        line-height: 1.5;
+        color: var(--rc-text-muted);
+      }
+      .rokbot-pdetail-card__actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        margin-top: 12px;
+      }
+      .rokbot-pdetail-card__btn {
+        appearance: none;
+        border: 1px solid var(--rc-border);
+        background: var(--rc-surface);
+        color: var(--rc-text);
+        border-radius: 9px;
+        padding: 6px 11px;
+        font-size: 12px;
+        font-weight: 500;
+        cursor: pointer;
+      }
+      .rokbot-pdetail-card__btn.is-primary {
+        background: var(--rc-accent, #0b57d0);
+        border-color: var(--rc-accent, #0b57d0);
+        color: #ffffff;
+      }
+      .rokbot-pdetail-card__btn.is-danger {
+        color: #dc2626;
+        border-color: rgba(220, 38, 38, 0.28);
+      }
     `;
     doc.head.appendChild(style);
   }
@@ -1365,6 +1689,8 @@
     window: win = globalThis.window,
     locale: initialLocale = '',
     openWorkbench,
+    openPluginUi = null,
+    openPluginsSettings = null,
     getPlugins = null,
     getSession = null,
     sendCommand = null,
@@ -1390,6 +1716,15 @@
     let syncing = false;
     let currentTheme = resolveHostTheme(doc, win);
     const isMac = isMacPlatform(win);
+    let latestPluginsSnapshot = null;
+    let plusMenuEl = null;
+    let plusMenuAnchor = null;
+    let detailCardEl = null;
+    let nativePlusTimer = null;
+    let nativePlusAnchor = null;
+    let bypassAttachUntil = 0;
+    const mentionedPlugins = new Map(); // id -> item
+    const wiredComposers = new WeakSet();
 
     const sessionCache = new Map(); // cardKey -> { data, fetchedAt }
     const inFlight = new Set();
@@ -1411,6 +1746,10 @@
       termDraft: '',
       termHistory: [],
       promptDraft: '',
+      selectedEngine: '',
+      selectedModel: '',
+      selectedMode: '',
+      openMenu: '',
       stageAllOnCommit: true,
       reviewNotes: [],
       expandedDetails: new Set(),
@@ -1434,16 +1773,34 @@
         for (const el of doc.querySelectorAll(`[${TRAY_ATTR}="1"]`)) {
           el.setAttribute(THEME_ATTR, currentTheme);
         }
+        for (const el of doc.querySelectorAll(`[${MENTION_STRIP_ATTR}="1"]`)) {
+          el.setAttribute(THEME_ATTR, currentTheme);
+        }
       }
       if (drawerState.backdropEl) {
         drawerState.backdropEl.setAttribute(THEME_ATTR, currentTheme);
       }
+      if (plusMenuEl) {
+        plusMenuEl.setAttribute(THEME_ATTR, currentTheme);
+      }
+      if (detailCardEl) {
+        detailCardEl.setAttribute(THEME_ATTR, currentTheme);
+      }
     }
 
-    function applySnapshot() {
+    function applySnapshot(next) {
+      if (next && typeof next === 'object') latestPluginsSnapshot = next;
       sessionCache.clear();
       sync();
       if (drawerState.open) void refreshDrawerData();
+      if (plusMenuEl && plusMenuAnchor) renderPlusMenu();
+      const openNativeMenus = typeof doc.querySelectorAll === 'function'
+        ? Array.from(doc.querySelectorAll(`[${PLUS_PLUGINS_ATTR}="1"]`))
+        : [];
+      for (const sec of openNativeMenus) {
+        const hostMenu = sec.closest?.('[role="menu"]');
+        if (hostMenu) populateNativePlusSection(hostMenu, nativePlusAnchor);
+      }
     }
 
     async function refreshPluginsStatus() {
@@ -1904,6 +2261,9 @@
         const sess = res?.session || res;
         if (sess && typeof sess === 'object') {
           drawerState.session = sess;
+          if (!drawerState.selectedEngine && sess.engine) drawerState.selectedEngine = String(sess.engine).toLowerCase();
+          if (!drawerState.selectedModel && sess.model) drawerState.selectedModel = String(sess.model);
+          if (!drawerState.selectedMode && sess.permissionMode) drawerState.selectedMode = String(sess.permissionMode);
           if (res?.diff) drawerState.diffData = res.diff;
           syncCachedCardFromDrawer(sess);
         }
@@ -1938,7 +2298,7 @@
       }
     }
 
-    async function handleDrawerSendPrompt(engine, permissionMode) {
+    async function handleDrawerSendPrompt(engine, permissionMode, model) {
       const raw = drawerState.promptDraft.trim();
       const notes = drawerState.reviewNotes;
       if (!raw && notes.length === 0) return;
@@ -1953,6 +2313,7 @@
           prompt: finalPrompt,
           ...(engine ? { engine } : {}),
           ...(permissionMode ? { permissionMode } : {}),
+          ...(model ? { model } : {}),
         });
         await refreshDrawerData();
         scheduleDrawerPoll();
@@ -2293,29 +2654,98 @@
       const cfooter = doc.createElement('div');
       cfooter.className = 'rokbot-cdrawer__cfooter';
 
+      const curEngine = drawerState.selectedEngine || String(session?.engine || 'claude').toLowerCase();
+      const curModel = drawerState.selectedModel !== '' ? drawerState.selectedModel : (session?.model || '');
+      const curMode = drawerState.selectedMode || session?.permissionMode || 'default';
+      const engLabelMap = { antigravity: 'Antigravity', claude: 'Claude Code', codex: 'Codex' };
+      const drawerModels = {
+        antigravity: [
+          { id: '', label: tr('默认模型', 'Default') },
+          { id: 'gemini-3.1-pro', label: 'Gemini 3.1 Pro' },
+          { id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro' },
+          { id: 'claude-sonnet-4-6', label: 'Claude Sonnet 4.6' },
+        ],
+        claude: [
+          { id: '', label: tr('默认模型', 'Default') },
+          { id: 'claude-sonnet-4-6', label: 'Claude Sonnet 4.6' },
+          { id: 'claude-opus-4-6', label: 'Claude Opus 4.6' },
+        ],
+        codex: [
+          { id: '', label: tr('默认模型', 'Default') },
+          { id: 'gpt-5.4', label: 'GPT-5.4' },
+          { id: 'gpt-5.3-codex', label: 'GPT-5.3 Codex' },
+        ],
+      };
+
       const selectors = doc.createElement('div');
       selectors.className = 'rokbot-cdrawer__row';
-      const engSel = doc.createElement('select');
-      engSel.className = 'rokbot-cdrawer__select';
-      engSel.setAttribute('aria-label', tr('编码引擎', 'Engine'));
-      for (const [val, label] of [['antigravity', 'Antigravity'], ['claude', 'Claude Code'], ['codex', 'Codex']]) {
-        const opt = doc.createElement('option');
-        opt.value = val;
-        opt.textContent = label;
-        if (String(session?.engine || 'claude').toLowerCase() === val) opt.selected = true;
-        engSel.appendChild(opt);
+
+      const engBtn = doc.createElement('button');
+      engBtn.type = 'button';
+      engBtn.className = 'rokbot-cdrawer__pill-btn';
+      engBtn.textContent = `${engLabelMap[curEngine] || curEngine}${curModel ? ` · ${curModel}` : ''} ⌄`;
+      engBtn.addEventListener('click', () => {
+        drawerState.openMenu = drawerState.openMenu === 'engine' ? '' : 'engine';
+        renderDrawer();
+      });
+
+      const modeBtn = doc.createElement('button');
+      modeBtn.type = 'button';
+      modeBtn.className = 'rokbot-cdrawer__pill-btn';
+      modeBtn.textContent = `${curMode} ⌄`;
+      modeBtn.addEventListener('click', () => {
+        drawerState.openMenu = drawerState.openMenu === 'mode' ? '' : 'mode';
+        renderDrawer();
+      });
+      selectors.append(engBtn, modeBtn);
+
+      if (drawerState.openMenu === 'engine') {
+        const pop = doc.createElement('div');
+        pop.className = 'rokbot-cdrawer__popover';
+        for (const [val, label] of [['antigravity', 'Antigravity'], ['claude', 'Claude Code'], ['codex', 'Codex']]) {
+          const opt = doc.createElement('button');
+          opt.type = 'button';
+          opt.className = `rokbot-cdrawer__pop-opt${curEngine === val ? ' is-active' : ''}`;
+          opt.textContent = `${tr('引擎', 'Engine')}: ${label}`;
+          opt.addEventListener('click', () => {
+            drawerState.selectedEngine = val;
+            drawerState.selectedModel = '';
+            drawerState.openMenu = '';
+            renderDrawer();
+          });
+          pop.appendChild(opt);
+        }
+        for (const m of drawerModels[curEngine] || drawerModels.antigravity) {
+          const opt = doc.createElement('button');
+          opt.type = 'button';
+          opt.className = `rokbot-cdrawer__pop-opt${curModel === m.id ? ' is-active' : ''}`;
+          opt.textContent = `${tr('模型', 'Model')}: ${m.label}`;
+          opt.addEventListener('click', () => {
+            drawerState.selectedEngine = curEngine;
+            drawerState.selectedModel = m.id;
+            drawerState.openMenu = '';
+            renderDrawer();
+          });
+          pop.appendChild(opt);
+        }
+        cfooter.appendChild(pop);
+      } else if (drawerState.openMenu === 'mode') {
+        const pop = doc.createElement('div');
+        pop.className = 'rokbot-cdrawer__popover';
+        for (const mode of ['default', 'acceptEdits', 'plan']) {
+          const opt = doc.createElement('button');
+          opt.type = 'button';
+          opt.className = `rokbot-cdrawer__pop-opt${curMode === mode ? ' is-active' : ''}`;
+          opt.textContent = mode;
+          opt.addEventListener('click', () => {
+            drawerState.selectedMode = mode;
+            drawerState.openMenu = '';
+            renderDrawer();
+          });
+          pop.appendChild(opt);
+        }
+        cfooter.appendChild(pop);
       }
-      const modeSel = doc.createElement('select');
-      modeSel.className = 'rokbot-cdrawer__select';
-      modeSel.setAttribute('aria-label', tr('权限模式', 'Mode'));
-      for (const mode of ['default', 'acceptEdits', 'plan']) {
-        const opt = doc.createElement('option');
-        opt.value = mode;
-        opt.textContent = mode;
-        if ((session?.permissionMode || 'default') === mode) opt.selected = true;
-        modeSel.appendChild(opt);
-      }
-      selectors.append(engSel, modeSel);
 
       const acts = doc.createElement('div');
       acts.className = 'rokbot-cdrawer__row';
@@ -2338,12 +2768,12 @@
         const mod = isMac ? ev.metaKey : ev.ctrlKey;
         if ((mod || ev.ctrlKey || ev.metaKey) && ev.key === 'Enter') {
           ev.preventDefault();
-          void handleDrawerSendPrompt(engSel.value, modeSel.value);
+          void handleDrawerSendPrompt(curEngine, curMode, curModel);
         }
       });
       composer.addEventListener('submit', ev => {
         ev.preventDefault();
-        void handleDrawerSendPrompt(engSel.value, modeSel.value);
+        void handleDrawerSendPrompt(curEngine, curMode, curModel);
       });
 
       cfooter.append(selectors, acts);
@@ -3058,10 +3488,15 @@
             populateCard(card, parsed, cachedData);
           } else {
             card = buildCardElement(cardKey, parsed, cachedData);
-            tray.appendChild(card);
+          tray.appendChild(card);
           }
           hydrateSession(cardKey, parsed);
         }
+      }
+      syncAllComposerMentionStrips();
+      syncTranscriptPluginLinks();
+      if (pendingNativePlusAnchor && Date.now() < pendingNativePlusUntil) {
+        injectIntoOpenNativeMenus(pendingNativePlusAnchor);
       }
     }
 
@@ -3085,6 +3520,720 @@
       else setTimeout(sync, 16);
     }
 
+    function normalizePluginItems(snapshot) {
+      const seen = new Set();
+      const out = [];
+      const addList = (list, machineId) => {
+        if (!Array.isArray(list)) return;
+        for (const p of list) {
+          if (!p || typeof p !== 'object' || !p.id || p.enabled === false) continue;
+          const id = String(p.id).trim();
+          if (!id || seen.has(id)) continue;
+          seen.add(id);
+          out.push({
+            id,
+            name: p.name ?? id,
+            description: p.description ?? '',
+            version: p.version || '',
+            author: p.author || '',
+            category: p.category || '',
+            icon: p.icon || '',
+            hasUi: Boolean(p.ui || p.hasUi || id === 'coding-agents'),
+            machineId: machineId || '',
+          });
+        }
+      };
+      if (Array.isArray(snapshot?.machines)) {
+        for (const m of snapshot.machines) addList(m?.plugins, m?.machineId || '');
+      }
+      if (Array.isArray(snapshot?.plugins)) {
+        addList(snapshot.plugins, snapshot.machineId || '');
+      }
+      return out.sort((a, b) => {
+        if (a.id === 'coding-agents') return -1;
+        if (b.id === 'coding-agents') return 1;
+        if (a.id === 'cua-driver') return -1;
+        if (b.id === 'cua-driver') return 1;
+        return a.id.localeCompare(b.id);
+      });
+    }
+
+    function pluginDisplayTitle(item) {
+      const zh = zhNow();
+      if (item.id === 'coding-agents') return zh ? '编码工作台' : 'Coding Workbench';
+      if (item.id === 'cua-driver') return zh ? '桌面自动化' : 'Computer Use';
+      if (item.name && typeof item.name === 'object') {
+        return (zh ? (item.name.zh || item.name.en) : (item.name.en || item.name.zh)) || item.id;
+      }
+      return String(item.name || item.id);
+    }
+
+    function pluginDisplaySub(item) {
+      const zh = zhNow();
+      if (item.id === 'coding-agents') return zh ? '引用并派发本地代码任务' : 'Reference & run local coding tasks';
+      if (item.id === 'cua-driver') return zh ? '引用桌面 GUI 操控能力' : 'Reference desktop GUI automation';
+      if (item.description && typeof item.description === 'object') {
+        return (zh ? (item.description.zh || item.description.en) : (item.description.en || item.description.zh)) || item.id;
+      }
+      return String(item.description || item.id);
+    }
+
+    function isNodeInside(rootNode, targetNode) {
+      let cur = targetNode;
+      while (cur) {
+        if (cur === rootNode) return true;
+        cur = cur.parentNode || cur.parentElement || null;
+      }
+      return false;
+    }
+
+    function findAttachPlusButton(target) {
+      if (!target || typeof target.closest !== 'function') return null;
+      const btn = target.closest('button');
+      if (!btn || !btn.closest?.('.sand-prompt-form')) return null;
+      if (btn.classList?.contains?.('sand-prompt-attach')) return btn;
+      const label = String(btn.getAttribute?.('aria-label') || btn.getAttribute?.('title') || '').toLowerCase();
+      if (!label) return null;
+      if (/(send|stop|mic|voice|发送|停止|语音|录音)/.test(label)) return null;
+      if (/(attach|add|upload|plus|添加|附件|文件|图片)/.test(label)) return btn;
+      return null;
+    }
+
+    function findComposerInput(anchorBtn) {
+      const form = anchorBtn?.closest?.('.sand-prompt-form') ?? doc.querySelector?.('.sand-prompt-form') ?? null;
+      if (!form) return null;
+      return form.querySelector?.('textarea')
+        ?? form.querySelector?.('[contenteditable="true"]')
+        ?? form.querySelector?.('[role="textbox"]')
+        ?? null;
+    }
+
+    let pendingNativePlusUntil = 0;
+    let pendingNativePlusAnchor = null;
+
+    function getComposerText(input) {
+      if (!input) return '';
+      if (input.tagName === 'TEXTAREA' || input.tagName === 'INPUT') {
+        return String(input.value ?? '');
+      }
+      return String(input.textContent ?? '');
+    }
+
+    function setComposerText(input, next) {
+      if (!input) return;
+      if (input.tagName === 'TEXTAREA' || input.tagName === 'INPUT') {
+        const proto = input.tagName === 'TEXTAREA' ? win?.HTMLTextAreaElement?.prototype : win?.HTMLInputElement?.prototype;
+        const setter = proto ? Object.getOwnPropertyDescriptor(proto, 'value')?.set : null;
+        if (setter) setter.call(input, next);
+        else input.value = next;
+        try { input.focus?.(); } catch {}
+        try { input.setSelectionRange?.(next.length, next.length); } catch {}
+      } else {
+        input.textContent = next;
+      }
+      const EvCtor = win?.Event || globalThis.Event;
+      if (typeof EvCtor === 'function') input.dispatchEvent?.(new EvCtor('input', { bubbles: true }));
+      else input.dispatchEvent?.({ type: 'input', bubbles: true });
+    }
+
+    function escapeRegExp(s) {
+      return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    }
+
+    function removePluginMentionFromComposer(item, explicitInput = null) {
+      const input = explicitInput || findComposerInput(null);
+      mentionedPlugins.delete(item.id);
+      if (input) {
+        const prev = getComposerText(input);
+        const title = pluginDisplayTitle(item);
+        const re = new RegExp(`(^|\\s)@${escapeRegExp(title)}(?=\\s|$)`, 'g');
+        const cleaned = prev.replace(re, '$1').replace(/  +/g, ' ').replace(/^\s+/, '');
+        if (cleaned !== prev) setComposerText(input, cleaned);
+        syncComposerMentionStrip(null, input);
+      } else {
+        syncAllComposerMentionStrips();
+      }
+    }
+
+    function closePluginDetailCard() {
+      if (detailCardEl) {
+        detailCardEl.remove?.();
+        detailCardEl = null;
+      }
+    }
+
+    function openPluginDetailCard(item, anchorEl, opts = {}) {
+      if (!item || destroyed) return;
+      closePluginDetailCard();
+      ensureStyle(doc);
+      const card = doc.createElement('div');
+      card.className = 'rokbot-pdetail-card';
+      card.setAttribute(DETAIL_CARD_ATTR, '1');
+      card.setAttribute(THEME_ATTR, resolveHostTheme(doc, win));
+      card.setAttribute('data-plugin-id', item.id);
+      card.setAttribute('role', 'dialog');
+
+      const head = doc.createElement('div');
+      head.className = 'rokbot-pdetail-card__head';
+      const iconBox = doc.createElement('span');
+      iconBox.className = 'rokbot-pdetail-card__icon';
+      iconBox.appendChild(createSvgIcon(doc, item.id === 'coding-agents' ? 'terminal' : 'puzzle', 16));
+      const titleWrap = doc.createElement('div');
+      titleWrap.className = 'rokbot-pdetail-card__titlewrap';
+      const titleEl = doc.createElement('div');
+      titleEl.className = 'rokbot-pdetail-card__title';
+      titleEl.textContent = `@${pluginDisplayTitle(item)}`;
+      const metaEl = doc.createElement('div');
+      metaEl.className = 'rokbot-pdetail-card__meta';
+      const metaParts = [item.id];
+      if (item.version) metaParts.push(`v${item.version}`);
+      if (item.category) metaParts.push(item.category);
+      metaEl.textContent = metaParts.join(' · ');
+      titleWrap.append(titleEl, metaEl);
+      const closeBtn = doc.createElement('button');
+      closeBtn.type = 'button';
+      closeBtn.className = 'rokbot-pdetail-card__close';
+      closeBtn.setAttribute('data-rokbot-pdetail-close', '1');
+      closeBtn.textContent = '×';
+      closeBtn.addEventListener('click', ev => {
+        ev.preventDefault?.();
+        ev.stopPropagation?.();
+        closePluginDetailCard();
+      });
+      head.append(iconBox, titleWrap, closeBtn);
+      card.appendChild(head);
+
+      const descEl = doc.createElement('p');
+      descEl.className = 'rokbot-pdetail-card__desc';
+      descEl.textContent = pluginDisplaySub(item);
+      card.appendChild(descEl);
+
+      const actions = doc.createElement('div');
+      actions.className = 'rokbot-pdetail-card__actions';
+      if (item.hasUi) {
+        const openBtn = doc.createElement('button');
+        openBtn.type = 'button';
+        openBtn.className = 'rokbot-pdetail-card__btn is-primary';
+        openBtn.setAttribute('data-rokbot-pdetail-open-ui', '1');
+        openBtn.textContent = item.id === 'coding-agents' ? tr('打开工作台', 'Open Workbench') : tr('打开界面', 'Open UI');
+        openBtn.addEventListener('click', ev => {
+          ev.preventDefault?.();
+          ev.stopPropagation?.();
+          closePluginDetailCard();
+          if (item.id === 'coding-agents') {
+            if (typeof openWorkbench === 'function') openWorkbench({ machineId: item.machineId || undefined });
+            else openPluginUi?.('coding-agents', { machineId: item.machineId || undefined });
+          } else {
+            openPluginUi?.(item.id, { machineId: item.machineId || undefined });
+          }
+        });
+        actions.appendChild(openBtn);
+      }
+
+      const composerInput = opts.composerInput || findComposerInput(anchorEl);
+      const hasMentionInComposer = mentionedPlugins.has(item.id)
+        || (composerInput && getComposerText(composerInput).includes(`@${pluginDisplayTitle(item)}`));
+      if (hasMentionInComposer) {
+        const rmBtn = doc.createElement('button');
+        rmBtn.type = 'button';
+        rmBtn.className = 'rokbot-pdetail-card__btn is-danger';
+        rmBtn.setAttribute('data-rokbot-pdetail-remove', '1');
+        rmBtn.textContent = tr('移除引用', 'Remove Mention');
+        rmBtn.addEventListener('click', ev => {
+          ev.preventDefault?.();
+          ev.stopPropagation?.();
+          removePluginMentionFromComposer(item, composerInput);
+          closePluginDetailCard();
+        });
+        actions.appendChild(rmBtn);
+      }
+
+      const settingsBtn = doc.createElement('button');
+      settingsBtn.type = 'button';
+      settingsBtn.className = 'rokbot-pdetail-card__btn';
+      settingsBtn.setAttribute('data-rokbot-pdetail-settings', '1');
+      settingsBtn.textContent = tr('插件设置', 'Plugin Settings');
+      settingsBtn.addEventListener('click', ev => {
+        ev.preventDefault?.();
+        ev.stopPropagation?.();
+        closePluginDetailCard();
+        if (typeof openPluginsSettings === 'function') openPluginsSettings();
+        else doc.querySelector?.('[data-rokbot-plugins-nav="1"]')?.click?.();
+      });
+      actions.appendChild(settingsBtn);
+
+      card.appendChild(actions);
+      (doc.body || doc.documentElement)?.appendChild?.(card);
+      positionPlusMenu(card, anchorEl);
+      detailCardEl = card;
+    }
+
+    function wireComposerInput(input) {
+      if (!input || wiredComposers.has(input)) return;
+      wiredComposers.add(input);
+      input.addEventListener?.('input', () => {
+        const txt = getComposerText(input);
+        let changed = false;
+        for (const [id, item] of mentionedPlugins.entries()) {
+          if (!txt.includes(`@${pluginDisplayTitle(item)}`)) {
+            mentionedPlugins.delete(id);
+            changed = true;
+          }
+        }
+        if (changed) syncComposerMentionStrip(null, input);
+      });
+      input.addEventListener?.('click', () => {
+        if (input.tagName !== 'TEXTAREA' && input.tagName !== 'INPUT') return;
+        const pos = Number(input.selectionStart);
+        if (!Number.isFinite(pos)) return;
+        const txt = getComposerText(input);
+        for (const item of activeMentionItemsForText(txt)) {
+          const token = `@${pluginDisplayTitle(item)}`;
+          let idx = txt.indexOf(token);
+          while (idx >= 0) {
+            if (pos >= idx && pos <= idx + token.length) {
+              openPluginDetailCard(item, input, { composerInput: input });
+              return;
+            }
+            idx = txt.indexOf(token, idx + token.length);
+          }
+        }
+      });
+    }
+
+    function activeMentionItemsForText(txt) {
+      const itemsById = new Map();
+      for (const item of normalizePluginItems(latestPluginsSnapshot)) {
+        itemsById.set(item.id, item);
+      }
+      for (const [id, item] of mentionedPlugins.entries()) {
+        if (!itemsById.has(id)) itemsById.set(id, item);
+      }
+      const matched = [];
+      for (const item of itemsById.values()) {
+        const title = pluginDisplayTitle(item);
+        if (mentionedPlugins.has(item.id) || (txt && txt.includes(`@${title}`))) {
+          matched.push(item);
+        }
+      }
+      return matched;
+    }
+
+    function syncComposerMentionStrip(anchorBtn, explicitInput = null) {
+      const input = explicitInput || findComposerInput(anchorBtn);
+      const form = input?.closest?.('.sand-prompt-form') ?? anchorBtn?.closest?.('.sand-prompt-form') ?? doc.querySelector?.('.sand-prompt-form') ?? null;
+      if (!form) return;
+      if (input) wireComposerInput(input);
+      const active = activeMentionItemsForText(getComposerText(input));
+      let strip = form.querySelector?.(`[${MENTION_STRIP_ATTR}="1"]`) ?? null;
+      if (active.length === 0) {
+        strip?.remove?.();
+        return;
+      }
+      if (!strip) {
+        strip = doc.createElement('div');
+        strip.className = 'rokbot-cmention-strip';
+        strip.setAttribute(MENTION_STRIP_ATTR, '1');
+        if (input && input.parentNode === form) {
+          form.insertBefore(strip, input);
+        } else {
+          form.prepend ? form.prepend(strip) : form.appendChild(strip);
+        }
+      }
+      strip.setAttribute(THEME_ATTR, resolveHostTheme(doc, win));
+      strip.replaceChildren();
+      for (const item of active) {
+        const pill = doc.createElement('button');
+        pill.type = 'button';
+        pill.className = 'rokbot-cmention-link';
+        pill.setAttribute(PLUGIN_MENTION_LINK_ATTR, item.id);
+        pill.appendChild(createSvgIcon(doc, item.id === 'coding-agents' ? 'terminal' : 'puzzle', 12));
+        const span = doc.createElement('span');
+        span.textContent = `@${pluginDisplayTitle(item)}`;
+        pill.appendChild(span);
+        pill.addEventListener('click', ev => {
+          ev.preventDefault?.();
+          ev.stopPropagation?.();
+          openPluginDetailCard(item, pill, { composerInput: input });
+        });
+        strip.appendChild(pill);
+      }
+    }
+
+    function syncAllComposerMentionStrips() {
+      if (typeof doc.querySelectorAll !== 'function') return;
+      for (const form of doc.querySelectorAll('.sand-prompt-form')) {
+        const input = form.querySelector?.('textarea')
+          ?? form.querySelector?.('[contenteditable="true"]')
+          ?? form.querySelector?.('[role="textbox"]')
+          ?? null;
+        if (input) syncComposerMentionStrip(null, input);
+      }
+    }
+
+    function syncTranscriptPluginLinks() {
+      if (typeof doc.querySelectorAll !== 'function' || typeof doc.createTreeWalker !== 'function') return;
+      const items = normalizePluginItems(latestPluginsSnapshot);
+      if (items.length === 0) return;
+      const byToken = new Map();
+      const tokens = [];
+      for (const item of items) {
+        for (const label of [pluginDisplayTitle(item), item.id]) {
+          if (!label) continue;
+          const tok = `@${label}`;
+          if (!byToken.has(tok)) {
+            byToken.set(tok, item);
+            tokens.push(tok);
+          }
+        }
+      }
+      if (tokens.length === 0) return;
+      tokens.sort((a, b) => b.length - a.length);
+      const tokenRe = new RegExp(`(${tokens.map(escapeRegExp).join('|')})(?=$|\\s|[,.!?;:，。！？；：])`, 'g');
+      const SHOW_TEXT = win?.NodeFilter?.SHOW_TEXT || globalThis.NodeFilter?.SHOW_TEXT || 4;
+      for (const row of doc.querySelectorAll('.sand-transcript-row, [data-message-id], [data-speaker]')) {
+        if (row.closest?.(SKIP_CHAT_CONTAINER)) continue;
+        const walker = doc.createTreeWalker(row, SHOW_TEXT);
+        const textNodes = [];
+        let cur;
+        while ((cur = walker.nextNode())) {
+          const p = cur.parentElement;
+          if (!p) continue;
+          if (p.closest?.(`a, button, pre, code, [${TRAY_ATTR}], [${PLUGIN_MENTION_LINK_ATTR}]`)) continue;
+          if (cur.nodeValue && cur.nodeValue.includes('@')) textNodes.push(cur);
+        }
+        for (const node of textNodes) {
+          const txt = node.nodeValue || '';
+          tokenRe.lastIndex = 0;
+          let m;
+          let last = 0;
+          let frag = null;
+          while ((m = tokenRe.exec(txt)) !== null) {
+            const matched = m[1];
+            const item = byToken.get(matched);
+            if (!item) continue;
+            if (!frag) frag = doc.createDocumentFragment();
+            if (m.index > last) frag.appendChild(doc.createTextNode(txt.slice(last, m.index)));
+            const a = doc.createElement('a');
+            a.href = `#rokbot-plugin-${encodeURIComponent(item.id)}`;
+            a.setAttribute(PLUGIN_MENTION_LINK_ATTR, item.id);
+            a.textContent = `@${pluginDisplayTitle(item)}`;
+            a.addEventListener('click', ev => {
+              ev.preventDefault?.();
+              ev.stopPropagation?.();
+              openPluginDetailCard(item, a);
+            });
+            frag.appendChild(a);
+            last = m.index + matched.length;
+          }
+          if (frag) {
+            if (last < txt.length) frag.appendChild(doc.createTextNode(txt.slice(last)));
+            node.parentNode?.replaceChild?.(frag, node);
+          }
+        }
+      }
+    }
+
+    function insertPluginReferenceIntoComposer(anchorBtn, item) {
+      const input = findComposerInput(anchorBtn);
+      if (!input) return false;
+      wireComposerInput(input);
+      const token = `@${pluginDisplayTitle(item)} `;
+      mentionedPlugins.set(item.id, item);
+      if (input.tagName === 'TEXTAREA' || input.tagName === 'INPUT') {
+        const prev = String(input.value ?? '');
+        const pad = prev.length > 0 && !/\s$/.test(prev) ? ' ' : '';
+        const next = `${prev}${pad}${token}`;
+        setComposerText(input, next);
+        syncComposerMentionStrip(anchorBtn, input);
+        return true;
+      }
+      try { input.focus?.(); } catch {}
+      let inserted = false;
+      try {
+        inserted = Boolean(typeof doc.execCommand === 'function' && doc.execCommand('insertText', false, token));
+      } catch {}
+      if (!inserted) {
+        const prevTxt = String(input.textContent ?? '');
+        const pad = prevTxt.length > 0 && !/\s$/.test(prevTxt) ? ' ' : '';
+        setComposerText(input, `${prevTxt}${pad}${token}`);
+      }
+      syncComposerMentionStrip(anchorBtn, input);
+      return true;
+    }
+
+    function hasNativePlusPopup(btn) {
+      if (!btn) return false;
+      if (btn.getAttribute?.('aria-haspopup') === 'menu') return true;
+      const expanded = btn.getAttribute?.('aria-expanded');
+      if (expanded !== null && expanded !== undefined) return true;
+      if (btn.hasAttribute?.('aria-controls')) return true;
+      return false;
+    }
+
+    function dismissNativePlusMenu(menuEl) {
+      try {
+        const KE = win?.KeyboardEvent || globalThis.KeyboardEvent;
+        if (typeof KE === 'function') {
+          menuEl?.dispatchEvent?.(new KE('keydown', { key: 'Escape', bubbles: true }));
+          doc.dispatchEvent?.(new KE('keydown', { key: 'Escape', bubbles: true }));
+        }
+      } catch {}
+    }
+
+    function makePlusMenuRow({ iconName, title, sub = '', onClick, actionLabel = '', onAction = null }) {
+      const row = doc.createElement('div');
+      row.className = 'rokbot-cplus-menu__row';
+
+      const main = doc.createElement('button');
+      main.type = 'button';
+      main.className = 'rokbot-cplus-menu__main';
+      main.setAttribute('role', 'menuitem');
+      const iconBox = doc.createElement('span');
+      iconBox.className = 'rokbot-cplus-menu__icon';
+      iconBox.appendChild(createSvgIcon(doc, iconName === 'paperclip' || iconName === 'terminal' ? iconName : 'puzzle', 14));
+      const meta = doc.createElement('div');
+      meta.className = 'rokbot-cplus-menu__meta';
+      const tEl = doc.createElement('span');
+      tEl.className = 'rokbot-cplus-menu__title';
+      tEl.textContent = title;
+      meta.appendChild(tEl);
+      if (sub) {
+        const sEl = doc.createElement('span');
+        sEl.className = 'rokbot-cplus-menu__sub';
+        sEl.textContent = sub;
+        meta.appendChild(sEl);
+      }
+      main.append(iconBox, meta);
+      main.addEventListener('click', ev => {
+        ev.preventDefault?.();
+        ev.stopPropagation?.();
+        onClick();
+      });
+      row.appendChild(main);
+
+      if (actionLabel && typeof onAction === 'function') {
+        const pill = doc.createElement('button');
+        pill.type = 'button';
+        pill.className = 'rokbot-cplus-menu__pill';
+        pill.textContent = actionLabel;
+        pill.addEventListener('click', ev => {
+          ev.preventDefault?.();
+          ev.stopPropagation?.();
+          onAction();
+        });
+        row.appendChild(pill);
+      }
+
+      return row;
+    }
+
+    function populatePluginMenuSection(container, anchorRef, dismissFn) {
+      container.replaceChildren();
+      const sep1 = doc.createElement('div');
+      sep1.className = 'rokbot-cplus-menu__sep';
+      const sec = doc.createElement('div');
+      sec.className = 'rokbot-cplus-menu__sec';
+      sec.textContent = tr('插件', 'Plugins');
+      container.append(sep1, sec);
+
+      const items = normalizePluginItems(latestPluginsSnapshot);
+      if (items.length === 0) {
+        const empty = doc.createElement('div');
+        empty.className = 'rokbot-cplus-menu__empty';
+        empty.textContent = latestPluginsSnapshot === null
+          ? tr('正在加载插件列表…', 'Loading plugins…')
+          : tr('暂无已启用插件，可在设置中安装', 'No enabled plugins yet');
+        container.appendChild(empty);
+      } else {
+        for (const item of items) {
+          container.appendChild(makePlusMenuRow({
+            iconName: item.id === 'coding-agents' ? 'terminal' : 'puzzle',
+            title: pluginDisplayTitle(item),
+            sub: pluginDisplaySub(item),
+            onClick: () => {
+              insertPluginReferenceIntoComposer(anchorRef, item);
+              dismissFn();
+            },
+            actionLabel: item.hasUi ? (item.id === 'coding-agents' ? tr('工作台', 'Workbench') : tr('打开', 'Open')) : '',
+            onAction: item.hasUi ? () => {
+              dismissFn();
+              if (item.id === 'coding-agents') {
+                if (typeof openWorkbench === 'function') openWorkbench({ machineId: item.machineId || undefined });
+                else openPluginUi?.('coding-agents', { machineId: item.machineId || undefined });
+              } else {
+                openPluginUi?.(item.id, { machineId: item.machineId || undefined });
+              }
+            } : null,
+          }));
+        }
+      }
+
+      const sep2 = doc.createElement('div');
+      sep2.className = 'rokbot-cplus-menu__sep';
+      container.appendChild(sep2);
+      container.appendChild(makePlusMenuRow({
+        iconName: 'puzzle',
+        title: tr('管理插件与市场…', 'Plugins & Marketplace…'),
+        onClick: () => {
+          dismissFn();
+          if (typeof openPluginsSettings === 'function') openPluginsSettings();
+          else doc.querySelector?.('[data-rokbot-plugins-nav="1"]')?.click?.();
+        },
+      }));
+    }
+
+    function populateNativePlusSection(menuEl, anchorRef) {
+      if (!menuEl || destroyed) return false;
+      ensureStyle(doc);
+      let section = menuEl.querySelector?.(`[${PLUS_PLUGINS_ATTR}="1"]`) ?? null;
+      if (!section) {
+        section = doc.createElement('div');
+        section.setAttribute(PLUS_PLUGINS_ATTR, '1');
+        menuEl.appendChild(section);
+      }
+      section.setAttribute(THEME_ATTR, resolveHostTheme(doc, win));
+      populatePluginMenuSection(section, anchorRef, () => dismissNativePlusMenu(menuEl));
+      return true;
+    }
+
+    function injectIntoOpenNativeMenus(anchorRef) {
+      if (destroyed || typeof doc.querySelectorAll !== 'function') return false;
+      const menus = doc.querySelectorAll('[role="menu"]');
+      let found = false;
+      for (const m of menus) {
+        if (m.getAttribute?.(PLUS_MENU_ATTR) === '1' || m.closest?.(`[${PLUS_MENU_ATTR}="1"]`)) continue;
+        // Skip unrelated context menus if they don't look like attachment menus when closed
+        populateNativePlusSection(m, anchorRef);
+        found = true;
+      }
+      return found;
+    }
+
+    function scheduleNativePlusInjection(anchorBtn) {
+      pendingNativePlusAnchor = anchorBtn;
+      pendingNativePlusUntil = Date.now() + 500;
+      nativePlusAnchor = anchorBtn;
+      if (nativePlusTimer) {
+        clearTimeout(nativePlusTimer);
+        nativePlusTimer = null;
+      }
+      const attempt = () => {
+        if (destroyed) return;
+        injectIntoOpenNativeMenus(anchorBtn);
+      };
+      Promise.resolve().then(attempt);
+      nativePlusTimer = setTimeout(() => {
+        attempt();
+        nativePlusTimer = setTimeout(attempt, 80);
+      }, 15);
+    }
+
+    function closePlusMenu() {
+      if (plusMenuEl) {
+        plusMenuEl.remove?.();
+        plusMenuEl = null;
+      }
+      plusMenuAnchor = null;
+    }
+
+    function positionPlusMenu(menu, anchorBtn) {
+      if (!menu?.style) return;
+      const rect = typeof anchorBtn?.getBoundingClientRect === 'function' ? anchorBtn.getBoundingClientRect() : null;
+      const vh = Number(win?.innerHeight) || 800;
+      const vw = Number(win?.innerWidth) || 1200;
+      if (rect && (rect.width > 0 || rect.height > 0)) {
+        const left = Math.max(12, Math.min(vw - 290, Math.round(rect.left)));
+        const bottom = Math.max(16, Math.round(vh - rect.top + 8));
+        menu.style.left = `${left}px`;
+        menu.style.bottom = `${bottom}px`;
+      } else {
+        menu.style.left = '24px';
+        menu.style.bottom = '84px';
+      }
+    }
+
+    function renderPlusMenu() {
+      if (!plusMenuAnchor || destroyed) return;
+      ensureStyle(doc);
+      if (!plusMenuEl) {
+        plusMenuEl = doc.createElement('div');
+        plusMenuEl.className = 'rokbot-cplus-menu';
+        plusMenuEl.setAttribute(PLUS_MENU_ATTR, '1');
+        plusMenuEl.setAttribute('role', 'menu');
+        (doc.body || doc.documentElement)?.appendChild?.(plusMenuEl);
+      }
+      plusMenuEl.setAttribute(THEME_ATTR, resolveHostTheme(doc, win));
+      positionPlusMenu(plusMenuEl, plusMenuAnchor);
+      plusMenuEl.replaceChildren();
+
+      // 1. Level-1 Attachment Section (preserve original hierarchy)
+      const anchorRef = plusMenuAnchor;
+      plusMenuEl.appendChild(makePlusMenuRow({
+        iconName: 'paperclip',
+        title: tr('照片或文件', 'Photos & files'),
+        sub: tr('从本地选择图片、代码或文档上传', 'Choose photos or local files to attach'),
+        onClick: () => {
+          closePlusMenu();
+          bypassAttachUntil = Date.now() + 800;
+          anchorRef?.click?.();
+        },
+      }));
+
+      // 2. Append Plugins Section under subheading
+      const pluginHost = doc.createElement('div');
+      pluginHost.setAttribute(PLUS_PLUGINS_ATTR, '1');
+      plusMenuEl.appendChild(pluginHost);
+      populatePluginMenuSection(pluginHost, anchorRef, closePlusMenu);
+    }
+
+    const onDocCaptureClick = ev => {
+      if (destroyed) return;
+      const attachBtn = findAttachPlusButton(ev?.target);
+      if (attachBtn) {
+        if (hasNativePlusPopup(attachBtn)) {
+          // Let native Level-1 Radix menu open, then append Plugins subheading section
+          closePlusMenu();
+          closePluginDetailCard();
+          scheduleNativePlusInjection(attachBtn);
+          void refreshPluginsStatus();
+          return;
+        }
+        if (Date.now() < bypassAttachUntil) return;
+        ev.preventDefault?.();
+        ev.stopPropagation?.();
+        ev.stopImmediatePropagation?.();
+        closePluginDetailCard();
+        if (plusMenuEl && plusMenuAnchor === attachBtn) {
+          closePlusMenu();
+          return;
+        }
+        plusMenuAnchor = attachBtn;
+        renderPlusMenu();
+        void refreshPluginsStatus();
+        return;
+      }
+      if (plusMenuEl && !isNodeInside(plusMenuEl, ev?.target)) {
+        closePlusMenu();
+      }
+      if (detailCardEl && !isNodeInside(detailCardEl, ev?.target) && !ev?.target?.closest?.(`[${PLUGIN_MENTION_LINK_ATTR}]`)) {
+        closePluginDetailCard();
+      }
+    };
+
+    const onDocKeyDown = ev => {
+      if (ev?.key === 'Escape') {
+        if (plusMenuEl) closePlusMenu();
+        if (detailCardEl) closePluginDetailCard();
+      }
+    };
+
+    doc.addEventListener?.('click', onDocCaptureClick, true);
+    doc.addEventListener?.('keydown', onDocKeyDown);
+    if (typeof getPlugins === 'function') {
+      void refreshPluginsStatus();
+    }
+
     if (typeof onPluginsChanged === 'function') {
       unsubscribe = onPluginsChanged(snap => applySnapshot(snap));
     }
@@ -3096,7 +4245,7 @@
         if (Array.isArray(mutations) && mutations.length > 0 && mutations.every(m => {
           const target = m?.target;
           return target && typeof target.closest === 'function'
-            && (target.closest(`[${TRAY_ATTR}]`) || target.closest(`[${CARD_ATTR}]`) || target.closest(`[${DRAWER_ATTR}]`));
+            && (target.closest(`[${TRAY_ATTR}]`) || target.closest(`[${CARD_ATTR}]`) || target.closest(`[${DRAWER_ATTR}]`) || target.closest(`[${PLUS_MENU_ATTR}]`) || target.closest(`[${PLUS_PLUGINS_ATTR}]`) || target.closest(`[${MENTION_STRIP_ATTR}]`) || target.closest(`[${DETAIL_CARD_ATTR}]`));
         })) return;
         scheduleSync();
       });
@@ -3131,7 +4280,15 @@
       closeDrawer,
       destroy() {
         destroyed = true;
+        if (nativePlusTimer) {
+          clearTimeout(nativePlusTimer);
+          nativePlusTimer = null;
+        }
+        closePlusMenu();
+        closePluginDetailCard();
         closeDrawer();
+        doc.removeEventListener?.('click', onDocCaptureClick, true);
+        doc.removeEventListener?.('keydown', onDocKeyDown);
         drawerState.backdropEl?.remove?.();
         drawerState.backdropEl = null;
         drawerState.panelEl = null;
@@ -3144,7 +4301,7 @@
         unsubscribe?.();
         unsubscribe = null;
         if (typeof doc.querySelectorAll === 'function') {
-          for (const el of doc.querySelectorAll(`[${TRAY_ATTR}], [${CARD_ATTR}], [${DRAWER_ATTR}]`)) el.remove?.();
+          for (const el of doc.querySelectorAll(`[${TRAY_ATTR}], [${CARD_ATTR}], [${DRAWER_ATTR}], [${PLUS_MENU_ATTR}], [${PLUS_PLUGINS_ATTR}], [${MENTION_STRIP_ATTR}], [${DETAIL_CARD_ATTR}]`)) el.remove?.();
         }
       },
     };

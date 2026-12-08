@@ -1,0 +1,24 @@
+{
+  "id": "workspace-notes",
+  "apiVersion": 1,
+  "version": "1.0.0",
+  "name": {
+    "zh": "工作区随手记",
+    "en": "Workspace Notes"
+  },
+  "description": {
+    "zh": "为本地项目记录架构备忘与待办事项，支持 AI 工具读取与写入。",
+    "en": "Persist local engineering notes and quick todos accessible to both AI tools and workbench UI."
+  },
+  "author": "RokBot Community",
+  "license": "MIT",
+  "category": "productivity",
+  "tags": ["notes", "todo", "productivity", "memory"],
+  "icon": "code",
+  "experimental": true,
+  "platforms": ["darwin", "win32", "linux"],
+  "permissions": {
+    "filesystem": "profile"
+  },
+  "entry": "index.mjs"
+}

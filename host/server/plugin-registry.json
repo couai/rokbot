@@ -1,0 +1,257 @@
+{
+  "schemaVersion": 1,
+  "registryName": "RokBot Official & Community Registry",
+  "updatedAt": "2026-12-08T00:00:00Z",
+  "plugins": [
+    {
+      "id": "coding-agents",
+      "name": {
+        "zh": "本地编码代理 (Orca 工作台)",
+        "en": "Local Coding Agents (Orca Workbench)"
+      },
+      "description": {
+        "zh": "并行编排本机 Antigravity、Claude Code 与 Codex 会话，支持 Git Worktree、行级 Diff 批注、内置终端与手机抽屉接力。",
+        "en": "Orchestrate local Antigravity, Claude Code & Codex sessions with Git Worktree, inline Diff review, terminal & mobile handoff."
+      },
+      "version": "1.0.0",
+      "author": "RokBot",
+      "category": "development",
+      "tags": [
+        "coding",
+        "antigravity",
+        "claude",
+        "codex",
+        "git",
+        "worktree"
+      ],
+      "icon": "terminal",
+      "experimental": true,
+      "builtin": true,
+      "hasUi": true,
+      "platforms": [
+        "darwin",
+        "win32",
+        "linux"
+      ]
+    },
+    {
+      "id": "cua-driver",
+      "name": {
+        "zh": "CUA 图形驱动",
+        "en": "CUA GUI Driver"
+      },
+      "description": {
+        "zh": "跨平台桌面 GUI 视觉感知与鼠键自动化引擎，支持屏幕截图、点击与输入。",
+        "en": "Cross-platform visual desktop GUI automation driver for screen inspection, pointer and keyboard actions."
+      },
+      "version": "1.0.0",
+      "author": "RokBot",
+      "category": "automation",
+      "tags": [
+        "gui",
+        "automation",
+        "cua",
+        "screen"
+      ],
+      "icon": "desktop",
+      "experimental": true,
+      "builtin": true,
+      "hasUi": false,
+      "platforms": [
+        "darwin",
+        "win32",
+        "linux"
+      ]
+    },
+    {
+      "id": "native-computer",
+      "name": {
+        "zh": "macOS 原生桌面控制",
+        "en": "macOS Native Computer Control"
+      },
+      "description": {
+        "zh": "基于 macOS 辅助功能树与原生态 API 的应用状态读取与窗口操作引擎。",
+        "en": "Native macOS Accessibility & Window control engine for low-latency desktop automation."
+      },
+      "version": "1.0.0",
+      "author": "RokBot",
+      "category": "automation",
+      "tags": [
+        "macos",
+        "accessibility",
+        "native",
+        "desktop"
+      ],
+      "icon": "monitor",
+      "experimental": true,
+      "builtin": true,
+      "hasUi": false,
+      "platforms": [
+        "darwin"
+      ]
+    },
+    {
+      "id": "hello-world",
+      "name": {
+        "zh": "Hello World 示例插件",
+        "en": "Hello World Starter"
+      },
+      "description": {
+        "zh": "官方第三方插件模板：演示如何定义自定义 AI 工具、前端 WebUI 与命令通道。",
+        "en": "Official third-party plugin starter demonstrating custom AI tools, WebUI, and command handling."
+      },
+      "version": "1.0.0",
+      "author": "RokBot Community",
+      "category": "utilities",
+      "tags": [
+        "starter",
+        "template",
+        "ui",
+        "tools"
+      ],
+      "icon": "spark",
+      "experimental": true,
+      "builtin": false,
+      "hasUi": true,
+      "exampleDir": "hello-world",
+      "platforms": [
+        "darwin",
+        "win32",
+        "linux"
+      ],
+      "bundle": {
+        "manifest": {
+          "id": "hello-world",
+          "apiVersion": 1,
+          "version": "1.0.0",
+          "name": {
+            "zh": "Hello World 示例插件",
+            "en": "Hello World Starter"
+          },
+          "description": {
+            "zh": "官方第三方插件模板：演示如何定义自定义 AI 工具、前端 WebUI 与命令通道。",
+            "en": "Official third-party plugin starter demonstrating custom AI tools, WebUI, and command handling."
+          },
+          "author": "RokBot Community",
+          "license": "MIT",
+          "category": "utilities",
+          "tags": [
+            "starter",
+            "template",
+            "ui",
+            "tools"
+          ],
+          "icon": "spark",
+          "experimental": true,
+          "platforms": [
+            "darwin",
+            "win32",
+            "linux"
+          ],
+          "entry": "index.mjs",
+          "ui": {
+            "entry": "ui/index.html",
+            "title": {
+              "zh": "Hello World 插件面板",
+              "en": "Hello World Panel"
+            }
+          }
+        },
+        "files": [
+          {
+            "path": "index.mjs",
+            "encoding": "utf8",
+            "content": "export default {\n  setup(ctx) {\n    let pingCount = 0;\n    const defineTool = ctx?.sdk?.defineTool ?? (spec => spec);\n    const tools = [\n      defineTool({\n        name: 'greet',\n        description: 'Generate a friendly bilingual greeting from the Hello World third-party plugin.',\n        inputSchema: {\n          type: 'object',\n          properties: {\n            name: { type: 'string', description: 'Recipient name to greet.' },\n          },\n        },\n      }),\n    ];\n\n    return {\n      tools,\n      async call(request) {\n        if (request?.toolId === 'greet' || request?.namespacedToolId === 'plg_hello_world_greet') {\n          const who = String(request?.arguments?.name || 'Developer').trim() || 'Developer';\n          return {\n            status: 'done',\n            outputJson: JSON.stringify({\n              content: [{ type: 'text', text: `Hello, ${who}! Greetings from RokBot third-party plugin SDK v1.` }],\n            }),\n          };\n        }\n        return { status: 'failed', error: `Unknown tool: ${request?.toolId}` };\n      },\n      async handleCommand(command, args) {\n        if (command === 'ping') {\n          pingCount += 1;\n          return { ok: true, pong: true, count: pingCount, echo: args?.message ?? 'hello' };\n        }\n        throw new Error(`Unknown command: ${command}`);\n      },\n    };\n  },\n};\n"
+          },
+          {
+            "path": "rokbot-plugin.json",
+            "encoding": "utf8",
+            "content": "{\n  \"id\": \"hello-world\",\n  \"apiVersion\": 1,\n  \"version\": \"1.0.0\",\n  \"name\": {\n    \"zh\": \"Hello World 示例插件\",\n    \"en\": \"Hello World Starter\"\n  },\n  \"description\": {\n    \"zh\": \"官方第三方插件模板：演示如何定义自定义 AI 工具、前端 WebUI 与命令通道。\",\n    \"en\": \"Official third-party plugin starter demonstrating custom AI tools, WebUI, and command handling.\"\n  },\n  \"author\": \"RokBot Community\",\n  \"license\": \"MIT\",\n  \"category\": \"utilities\",\n  \"tags\": [\"starter\", \"template\", \"ui\", \"tools\"],\n  \"icon\": \"spark\",\n  \"experimental\": true,\n  \"platforms\": [\"darwin\", \"win32\", \"linux\"],\n  \"entry\": \"index.mjs\",\n  \"ui\": {\n    \"entry\": \"ui/index.html\",\n    \"title\": {\n      \"zh\": \"Hello World 插件面板\",\n      \"en\": \"Hello World Panel\"\n    }\n  }\n}\n"
+          },
+          {
+            "path": "ui/index.html",
+            "encoding": "utf8",
+            "content": "<!doctype html>\n<html lang=\"zh-CN\">\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n  <title>Hello World Plugin</title>\n  <link rel=\"stylesheet\" href=\"/plugin-ui/hello-world/tokens.css\">\n  <style>\n    body {\n      margin: 0;\n      padding: 20px;\n      font-family: var(--font-sans, system-ui, sans-serif);\n      background: var(--sand-bg-pane, #fcfcfc);\n      color: var(--sand-text-primary, #141414);\n    }\n    .card {\n      max-width: 560px;\n      margin: 0 auto;\n      padding: 18px;\n      border-radius: 16px;\n      background: var(--sand-bg-elevated, #ffffff);\n      border: 1px solid var(--sand-border-secondary-translucent, #e5e5ea);\n    }\n    h1 { margin: 0 0 8px; font-size: 18px; }\n    p { margin: 0 0 14px; font-size: 13px; color: var(--sand-text-secondary, #6e6e73); }\n    button {\n      border: 0;\n      border-radius: 999px;\n      padding: 9px 16px;\n      background: var(--sand-bg-accent-primary, #1680f3);\n      color: #fff;\n      font-size: 13px;\n      font-weight: 600;\n      cursor: pointer;\n    }\n    pre {\n      margin: 14px 0 0;\n      padding: 10px 12px;\n      border-radius: 10px;\n      background: var(--sand-bg-secondary, #f2f2f7);\n      font-size: 12px;\n      overflow-x: auto;\n    }\n  </style>\n</head>\n<body>\n  <div class=\"card\">\n    <h1>Hello World Starter Plugin</h1>\n    <p>第三方插件标准面板示例：点击下方按钮通过 `/local/plugins/:machine/hello-world/command` 与桌面宿主机通信。</p>\n    <button type=\"button\" id=\"btn-ping\">发送 Ping 命令</button>\n    <pre id=\"out\">就绪</pre>\n  </div>\n  <script>\n    (async () => {\n      const btn = document.getElementById('btn-ping');\n      const out = document.getElementById('out');\n      const params = new URLSearchParams(location.search);\n      let machineId = params.get('machine') || '';\n      if (params.get('theme') === 'dark') document.documentElement.dataset.theme = 'dark';\n      btn.addEventListener('click', async () => {\n        try {\n          if (!machineId) {\n            const listRes = await fetch('/local/plugins');\n            const listData = await listRes.json();\n            machineId = listData?.machines?.[0]?.machineId || '';\n          }\n          if (!machineId) throw new Error('未检测到在线桌面设备');\n          const res = await fetch(`/local/plugins/${encodeURIComponent(machineId)}/hello-world/command`, {\n            method: 'POST',\n            headers: { 'content-type': 'application/json' },\n            body: JSON.stringify({ command: 'ping', args: { message: '你好 RokBot!' } }),\n          });\n          out.textContent = JSON.stringify(await res.json(), null, 2);\n        } catch (err) {\n          out.textContent = String(err?.message || err);\n        }\n      });\n    })();\n  </script>\n</body>\n</html>\n"
+          }
+        ]
+      }
+    },
+    {
+      "id": "workspace-notes",
+      "name": {
+        "zh": "工作区随手记",
+        "en": "Workspace Notes"
+      },
+      "description": {
+        "zh": "为本地项目记录架构备忘与待办事项，支持 AI 工具读取与写入。",
+        "en": "Persist local engineering notes and quick todos accessible to both AI tools and workbench UI."
+      },
+      "version": "1.0.0",
+      "author": "RokBot Community",
+      "category": "productivity",
+      "tags": [
+        "notes",
+        "todo",
+        "productivity",
+        "memory"
+      ],
+      "icon": "code",
+      "experimental": true,
+      "builtin": false,
+      "hasUi": false,
+      "exampleDir": "workspace-notes",
+      "platforms": [
+        "darwin",
+        "win32",
+        "linux"
+      ],
+      "bundle": {
+        "manifest": {
+          "id": "workspace-notes",
+          "apiVersion": 1,
+          "version": "1.0.0",
+          "name": {
+            "zh": "工作区随手记",
+            "en": "Workspace Notes"
+          },
+          "description": {
+            "zh": "为本地项目记录架构备忘与待办事项，支持 AI 工具读取与写入。",
+            "en": "Persist local engineering notes and quick todos accessible to both AI tools and workbench UI."
+          },
+          "author": "RokBot Community",
+          "license": "MIT",
+          "category": "productivity",
+          "tags": [
+            "notes",
+            "todo",
+            "productivity",
+            "memory"
+          ],
+          "icon": "code",
+          "experimental": true,
+          "platforms": [
+            "darwin",
+            "win32",
+            "linux"
+          ],
+          "permissions": {
+            "filesystem": "profile"
+          },
+          "entry": "index.mjs"
+        },
+        "files": [
+          {
+            "path": "index.mjs",
+            "encoding": "utf8",
+            "content": "import { mkdir, readFile, writeFile } from 'node:fs/promises';\nimport path from 'node:path';\n\nexport default {\n  setup(ctx) {\n    const storeFile = ctx?.profile\n      ? path.join(ctx.profile, 'plugins-data', 'workspace-notes.json')\n      : null;\n\n    async function readNotes() {\n      if (!storeFile) return [];\n      try {\n        const raw = await readFile(storeFile, 'utf8');\n        const parsed = JSON.parse(raw);\n        return Array.isArray(parsed?.notes) ? parsed.notes : [];\n      } catch {\n        return [];\n      }\n    }\n\n    async function writeNotes(notes) {\n      if (!storeFile) return;\n      await mkdir(path.dirname(storeFile), { recursive: true, mode: 0o700 });\n      await writeFile(storeFile, JSON.stringify({ notes }, null, 2), { mode: 0o600 });\n    }\n\n    const tools = [\n      {\n        name: 'list',\n        description: 'List saved workspace notes from the Workspace Notes plugin.',\n        inputSchema: { type: 'object', properties: {} },\n      },\n      {\n        name: 'add',\n        description: 'Save a concise engineering note in the Workspace Notes plugin.',\n        inputSchema: {\n          type: 'object',\n          properties: {\n            text: { type: 'string', description: 'Note content.' },\n          },\n          required: ['text'],\n        },\n      },\n    ];\n\n    return {\n      tools,\n      async call(request) {\n        const toolId = request?.toolId;\n        if (toolId === 'list' || request?.namespacedToolId === 'plg_workspace_notes_list') {\n          const notes = await readNotes();\n          return {\n            status: 'done',\n            outputJson: JSON.stringify({ content: [{ type: 'text', text: JSON.stringify({ notes }) }] }),\n          };\n        }\n        if (toolId === 'add' || request?.namespacedToolId === 'plg_workspace_notes_add') {\n          const body = String(request?.arguments?.text || '').trim();\n          if (!body) return { status: 'failed', error: 'Note text is required' };\n          const notes = await readNotes();\n          const item = { id: `note-${Date.now()}`, text: body, createdAt: new Date().toISOString() };\n          notes.unshift(item);\n          await writeNotes(notes.slice(0, 100));\n          return {\n            status: 'done',\n            outputJson: JSON.stringify({ content: [{ type: 'text', text: JSON.stringify({ added: item }) }] }),\n          };\n        }\n        return { status: 'failed', error: `Unknown tool: ${toolId}` };\n      },\n      async handleCommand(command, args) {\n        if (command === 'notes.list') {\n          return { notes: await readNotes() };\n        }\n        if (command === 'notes.add') {\n          const body = String(args?.text || '').trim();\n          if (!body) throw new Error('Note text is required');\n          const notes = await readNotes();\n          const item = { id: `note-${Date.now()}`, text: body, createdAt: new Date().toISOString() };\n          notes.unshift(item);\n          await writeNotes(notes.slice(0, 100));\n          return { added: item, total: notes.length };\n        }\n        throw new Error(`Unknown command: ${command}`);\n      },\n    };\n  },\n};\n"
+          },
+          {
+            "path": "rokbot-plugin.json",
+            "encoding": "utf8",
+            "content": "{\n  \"id\": \"workspace-notes\",\n  \"apiVersion\": 1,\n  \"version\": \"1.0.0\",\n  \"name\": {\n    \"zh\": \"工作区随手记\",\n    \"en\": \"Workspace Notes\"\n  },\n  \"description\": {\n    \"zh\": \"为本地项目记录架构备忘与待办事项，支持 AI 工具读取与写入。\",\n    \"en\": \"Persist local engineering notes and quick todos accessible to both AI tools and workbench UI.\"\n  },\n  \"author\": \"RokBot Community\",\n  \"license\": \"MIT\",\n  \"category\": \"productivity\",\n  \"tags\": [\"notes\", \"todo\", \"productivity\", \"memory\"],\n  \"icon\": \"code\",\n  \"experimental\": true,\n  \"platforms\": [\"darwin\", \"win32\", \"linux\"],\n  \"permissions\": {\n    \"filesystem\": \"profile\"\n  },\n  \"entry\": \"index.mjs\"\n}\n"
+          }
+        ]
+      }
+    }
+  ]
+}

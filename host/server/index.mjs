@@ -705,6 +705,7 @@ export async function createSelfHostServer(options = {}) {
   const desktopCapabilities = new DesktopCapabilities({ authenticate: device, connections, internalToken, enabled: () => harness.current().macComputer });
   const pluginUi = createPluginUi({
     desktopCapabilities,
+    dataDir,
     authenticateDevice: (req, isWeb) => {
       if (isWeb && req.headers['x-rokbot-web'] !== '1') {
         check(federation.role() === 'primary', 403, 'Connect to the primary Host');

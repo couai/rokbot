@@ -291,10 +291,12 @@ async function run() {
     );
     await sleep(600);
     adb('shell', 'am', 'start', '-W', '-a', 'android.intent.action.VIEW', '-d', "'grokbot://app/v1/settings?id=language'", TARGET_PKG);
-    await sleep(1000);
-    // Tap "简体中文" row in RN Language picker (seen at y~610 on 1080x2400)
-    adb('shell', 'input', 'tap', '300', '610');
-    await sleep(600);
+    await tapNodeWithScroll(
+      n => (n.text || '').includes('简体中文') || (n['content-desc'] || '').includes('简体中文'),
+      'Simplified Chinese row in RN Language picker',
+      10000,
+    );
+    await sleep(700);
     // Force-stop & cold-relaunch once so both RN JS i18n and Companion Localize observe Simplified Chinese from frame 0
     adb('shell', 'am', 'force-stop', TARGET_PKG);
     await sleep(500);
@@ -333,6 +335,25 @@ async function run() {
       },
       timestampMs: Date.now(),
     });
+
+    // 1c. Verify Home Bot List NEVER gets corrupted by Coding Task Cards
+    await waitForCondition(async () => {
+      const top = await dumpTopActivity();
+      if (!isMainActivity(top)) {
+        adbSafe('shell', 'am', 'start', '-W', '-n', launcherComponent);
+        return null;
+      }
+      return isBotsListReady(top) ? top : null;
+    }, 'MainActivity Home Bot List visible before card guard', 10000);
+    await sleep(900);
+    const homeNodes = parseNodes(await dumpUiXml());
+    assert.equal(
+      homeNodes.some(n => (n.text || '').includes('安卓端插件 E') && (n.text || '').includes('就绪')),
+      false,
+      'Home Bot List must never replace Bot rows with Coding Task Cards',
+    );
+    capturePng('android-plugin-zh-home.png');
+    console.log('[PluginE2E] 1c. Home Bot List guard verified & captured.');
 
     // 2. Open Home `+` Chooser (`NewChatChooserSheet`) -> verify Plugins are NOT here (moved to Settings)
     console.log('[PluginE2E] 2. Opening Home "+" NewChatChooserSheet...');
@@ -388,7 +409,47 @@ async function run() {
     await waitForNode(n => (n.text || '').includes('Antigravity'), 'Detected engines chip');
     await waitForNode(n => n['content-desc'] === 'open_coding_workbench_button', 'Open Coding Workbench CTA');
     capturePng('android-plugin-zh-plugins.png');
-    console.log('[PluginE2E] 3b. Beautified Plugins Marketplace with icons verified & captured.');
+    console.log('[PluginE2E] 3b. Beautified Plugins Installed list verified & captured.');
+
+    // 3c. Marketplace tab -> search -> install hello-world -> verify in Installed -> uninstall
+    console.log('[PluginE2E] 3c. Testing Open Plugin Marketplace (search + install + uninstall)...');
+    const reqBeforeMkt = host.requestLogs.length;
+    await tapNodeWithScroll(n => n['content-desc'] === 'plugins_tab_marketplace', 'Marketplace tab');
+    await waitForCondition(
+      () => host.requestLogs.slice(reqBeforeMkt).some(r => r.pathname === '/local/plugins/marketplace'),
+      'GET /local/plugins/marketplace from PluginsActivity',
+    );
+    await waitForNode(n => n['content-desc'] === 'marketplace_card_coding-agents', 'Marketplace coding-agents card');
+    await tapNodeWithScroll(n => n['content-desc'] === 'plugin_filter_utilities', 'Utilities category chip');
+    await waitForCondition(
+      () => host.requestLogs.slice(reqBeforeMkt).some(r => r.pathname === '/local/plugins/marketplace' && r.query?.category === 'utilities'),
+      'GET /local/plugins/marketplace?category=utilities',
+    );
+    await waitForNode(n => n['content-desc'] === 'marketplace_card_hello-world', 'Hello-world card under utilities filter');
+    await tapNodeWithScroll(n => n['content-desc'] === 'plugins_search_input', 'Marketplace search input');
+    await waitForCondition(() => isImeShown(), 'IME shown on Marketplace search input', 3500).catch(() => {});
+    await sleep(300);
+    typeText('hello');
+    adb('shell', 'input', 'keyevent', '66');
+    await sleep(600);
+    if (dismissImeIfShown()) await sleep(250);
+    await waitForNode(n => n['content-desc'] === 'marketplace_card_hello-world', 'Filtered hello-world card');
+    capturePng('android-plugin-zh-marketplace.png');
+
+    await tapNodeWithScroll(n => n['content-desc'] === 'marketplace_install_hello-world', 'Install hello-world button');
+    await waitForCondition(
+      () => host.pluginCommands.some(c => c.pluginId === '__host__' && c.command === 'plugin.install'),
+      'POST marketplace install dispatched plugin.install to __host__',
+    );
+    await waitForNode(n => n['content-desc'] === 'marketplace_uninstall_hello-world', 'Uninstall hello-world button');
+    await tapNodeWithScroll(n => n['content-desc'] === 'marketplace_uninstall_hello-world', 'Uninstall hello-world button');
+    await waitForCondition(
+      () => host.pluginCommands.some(c => c.pluginId === '__host__' && c.command === 'plugin.uninstall'),
+      'POST marketplace uninstall dispatched plugin.uninstall to __host__',
+    );
+    await tapNodeWithScroll(n => n['content-desc'] === 'plugins_tab_installed', 'Back to Installed tab');
+    await waitForNode(n => n['content-desc'] === 'open_coding_workbench_button', 'Open Coding Workbench CTA');
+    console.log('[PluginE2E] 3d. Plugin Marketplace search/install/uninstall verified!');
 
     // 4. Tap "Open Coding Workbench" -> Fullscreen PluginWorkbenchActivity WebView + loopback proxy + SSE + POST commands
     console.log('[PluginE2E] 4. Opening Orca Coding Workbench in fullscreen PluginWorkbenchActivity...');
@@ -436,11 +497,74 @@ async function run() {
     }
 
     // 5. Real in-chat `/plugin-ui/coding-agents/?session=sess-e2e-1&machine=mac-studio-e2e` link card ->
-    //    Floating Drawer (`PluginWorkbenchSheetActivity`) -> Expand to Fullscreen (`完整页面`)
-    console.log('[PluginE2E] 5. Opening agent-coding chat -> Coding Task Card -> Floating Drawer -> Fullscreen expand...');
+    //    Test Chat Composer "+" Quick-Reference Plugin Sheet ->
+    //    Floating Drawer (`PluginWorkbenchSheetActivity`) -> Interactive Workbench Checks -> Expand Fullscreen (`完整页面`)
+    console.log('[PluginE2E] 5. Opening agent-coding chat -> Composer "+" Plugin Sheet -> Coding Task Card -> Drawer -> Fullscreen...');
     adb('shell', 'am', 'start', '-W', '-a', 'android.intent.action.VIEW', '-d', 'rokbot-local://agent/agent-coding', TARGET_PKG);
     await waitForTopActivity(t => isMainActivity(t) && t.views.some(v => v.visible), 'MainActivity agent-coding chat', 12000);
     await sleep(1600);
+
+    // 5a. Locate RN composer EditText via dumpsys activity top (avoids uiautomator idle stall on live chat animations),
+    // tap left "+" button -> open ComposerPlusSheet -> insert plugin @-reference
+    const chatPreTop = await waitForCondition(async () => {
+      const top = await dumpTopActivity();
+      const et = top.views.find(v => v.visible && /EditText|textinput/i.test(v.className) && v.rect.y1 > 1200 && v.rect.w > 200);
+      return et ? { top, et } : null;
+    }, 'Chat composer EditText in MainActivity', 12000);
+    const compEdit = chatPreTop.et;
+    const plusTapX = Math.max(40, compEdit.rect.x1 - 70);
+    const plusTapY = compEdit.cy;
+    adb('shell', 'input', 'tap', String(plusTapX), String(plusTapY));
+
+    await waitForNode(n => n['content-desc'] === 'composer_plus_sheet', 'ComposerPlusSheet from left + button');
+    await waitForNode(n => n['content-desc'] === 'composer_plus_photos', 'ComposerPlusSheet Level-1 photos row');
+    await waitForNode(n => n['content-desc'] === 'composer_plus_camera', 'ComposerPlusSheet Level-1 camera row');
+    await waitForNode(n => n['content-desc'] === 'composer_plus_files', 'ComposerPlusSheet Level-1 files row');
+    await waitForNode(n => n['content-desc'] === 'composer_plus_plugins_heading', 'ComposerPlusSheet Plugins subheading');
+    await waitForNode(n => n['content-desc'] === 'composer_plus_plugin_coding-agents', 'ComposerPlusSheet quick plugin row');
+    await waitForNode(n => n['content-desc'] === 'composer_plus_open_marketplace', 'ComposerPlusSheet marketplace row');
+    capturePng('android-plugin-zh-composer-plus.png');
+
+    await tapNodeWithScroll(n => n['content-desc'] === 'composer_plus_plugin_coding-agents', 'Insert coding-agents @-reference');
+    const expectedMentionLen = '@编码工作台 '.length;
+    await waitForCondition(() => {
+      const imeDump = adbSafe('shell', 'dumpsys', 'input_method');
+      return /\bmServedView=.*textinput/i.test(imeDump)
+        && new RegExp(`\\bmCursorSelEnd=${expectedMentionLen}\\b`).test(imeDump);
+    }, 'Chat composer focused with clean @编码工作台 hyperlink inserted', 8000);
+    await waitForCondition(() => isImeShown(), 'Chat composer soft keyboard visible', 4000).catch(() => {});
+    capturePng('android-plugin-zh-composer-inserted.png');
+    if (dismissImeIfShown()) await sleep(450);
+
+    // 5a-2. Tap @编码工作台 hyperlink inside EditText -> opens PluginDetailSheet -> test Remove Mention
+    const postImeTop = await waitForCondition(async () => {
+      const top = await dumpTopActivity();
+      const et = top.views.find(v => v.visible && /EditText|textinput/i.test(v.className) && v.rect.y1 > 1200 && v.rect.w > 200);
+      return et ? { top, et } : null;
+    }, 'Chat composer EditText after IME dismiss', 8000);
+    const editBounds = postImeTop.et;
+    adb('shell', 'input', 'tap', String(Math.round(editBounds.rect.x1 + 90)), String(editBounds.cy));
+
+    await waitForNode(n => n['content-desc'] === 'plugin_detail_sheet', 'PluginDetailSheet from @plugin hyperlink');
+    await waitForNode(n => n['content-desc'] === 'plugin_detail_title', 'PluginDetailSheet title');
+    await waitForNode(n => n['content-desc'] === 'plugin_detail_open_ui', 'PluginDetailSheet Open UI button');
+    await waitForNode(n => n['content-desc'] === 'plugin_detail_remove_mention', 'PluginDetailSheet Remove Mention button');
+    capturePng('android-plugin-zh-plugin-detail.png');
+
+    await tapNodeWithScroll(n => n['content-desc'] === 'plugin_detail_remove_mention', 'Remove @plugin mention');
+    await waitForCondition(async () => {
+      const top = await dumpTopActivity();
+      const hasComposer = top.views.some(v => v.visible && /EditText|textinput/i.test(v.className) && v.rect.y1 > 1200 && v.rect.w > 200);
+      if (!hasComposer) return false;
+      const xml = await dumpUiXml();
+      return !xml || !xml.includes('plugin_detail_sheet');
+    }, 'PluginDetailSheet dismissed cleanly', 10000);
+    await waitForCondition(() => {
+      const imeDump = adbSafe('shell', 'dumpsys', 'input_method');
+      return /\bmServedView=.*textinput/i.test(imeDump) && /\bmCursorSelEnd=0\b/.test(imeDump);
+    }, 'Composer @plugin mention removed cleanly (cursor at 0)', 4000).catch(() => {});
+    if (dismissImeIfShown()) await sleep(350);
+    console.log('[PluginE2E] 5a. Composer "+" Level-1 hierarchy, clean @plugin hyperlink & PluginDetailSheet verified.');
 
     const cmdCountBeforeChatLink = host.pluginCommands.length;
     const isLinkCardView = v =>
@@ -515,6 +639,65 @@ async function run() {
     await sleep(500);
     capturePng('android-plugin-zh-session.png');
     console.log('[PluginE2E] 6b. Seamless drawer -> fullscreen expansion verified & captured!');
+
+    // 6c. Interactive WebView checks: custom Model picker sheet + Terminal IME soft keyboard + Files/Preview
+    console.log('[PluginE2E] 6c. Verifying custom Model bottom sheet & Terminal IME soft keyboard...');
+    const wbActionNodes = parseNodes(await dumpUiXml());
+    const modelPill = wbActionNodes.find(
+      n => ((n.text || '') + ' ' + (n['content-desc'] || '')).includes('Antigravity') && n.cy > 1600,
+    );
+    if (modelPill) {
+      tap(modelPill);
+      await sleep(600);
+      const sheetNodes = parseNodes(await dumpUiXml());
+      assert.equal(
+        sheetNodes.some(n => (n.class || '').includes('CheckedTextView')),
+        false,
+        'Workbench model selector must NOT open native Android AlertDialog',
+      );
+      capturePng('android-plugin-zh-model-sheet.png');
+      adb('shell', 'input', 'tap', '540', '420');
+      await sleep(350);
+    }
+
+    // Switch to Terminal tab -> tap command input -> verify IME opens (`mInputShown=true`)
+    const termTabRes = await waitForNode(
+      n => (n.text === '终端' || n['content-desc'] === '终端') && n.cy > 2000,
+      'Mobile bottom Terminal tab',
+      8000,
+    );
+    tap(termTabRes.node);
+    await sleep(700);
+    const termNodes = parseNodes(await dumpUiXml());
+    const termInput = termNodes.find(
+      n => n.class === 'android.widget.EditText' && !(n.text || '').includes('筛选'),
+    );
+    assert.ok(termInput, 'Terminal command EditText must render inside WebView');
+    tap(termInput);
+    await waitForCondition(() => isImeShown(), 'Soft keyboard must open when tapping Terminal input', 6000);
+    capturePng('android-plugin-zh-terminal-ime.png');
+    if (dismissImeIfShown()) await sleep(350);
+
+    // Open "文件" then "预览" subtab and confirm Preview does NOT auto-load ERR_CONNECTION_REFUSED
+    const filesSubtab = parseNodes(await dumpUiXml()).find(n => (n.text || '').startsWith('文件') && n.cy < 700);
+    if (filesSubtab) {
+      tap(filesSubtab);
+      await sleep(500);
+      capturePng('android-plugin-zh-files.png');
+    }
+    const previewSubtab = parseNodes(await dumpUiXml()).find(n => (n.text || '').startsWith('预览') && n.cy < 700);
+    if (previewSubtab) {
+      tap(previewSubtab);
+      await sleep(500);
+      const previewNodes = parseNodes(await dumpUiXml());
+      assert.equal(
+        previewNodes.some(n => (n.text || '').includes('ERR_CONNECTION_REFUSED')),
+        false,
+        'Preview tab must show idle state instead of ERR_CONNECTION_REFUSED on launch',
+      );
+      capturePng('android-plugin-zh-preview.png');
+    }
+    console.log('[PluginE2E] 6d. Interactive WebView custom pickers, Terminal IME, Files & Preview verified!');
 
     // 7. Logcat safety checks
     const logs = adbSafe('logcat', '-d');

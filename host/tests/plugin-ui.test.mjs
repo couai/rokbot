@@ -348,3 +348,159 @@ test("GET /local/plugins/events streams snapshot and live plugin_event frames wi
   assert.equal(snap2.event, "snapshot");
   assert.equal(snap2.data.machines.length, 1);
 });
+
+
+test("coding-agents workbench UI contains zero native <select> elements and uses custom pickers", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const { fileURLToPath } = await import("node:url");
+  const uiDir = fileURLToPath(new URL("../server/plugin-ui/coding-agents/", import.meta.url));
+  for (const name of ["index.html", "app.js", "diff.js", "terminal.js"]) {
+    const src = await readFile(uiDir + name, "utf8");
+    assert.equal(/<\s*select\b/i.test(src), false, `${name} must not declare <select>`);
+    assert.equal(/createElement\(\s*['"]select['"]\s*\)/i.test(src), false, `${name} must not create <select> dynamically`);
+  }
+  const appSrc = await readFile(uiDir + "app.js", "utf8");
+  const cssSrc = await readFile(uiDir + "app.css", "utf8");
+  assert.ok(appSrc.includes("params.get('embed')"));
+  assert.ok(cssSrc.includes('data-embed="android"'));
+  assert.ok(appSrc.includes("files.attach"));
+  assert.ok(appSrc.includes("MODEL_CATALOG"));
+});
+
+test("marketplace search, custom registry add/remove, install/uninstall, generic /plugin-ui/, and 2 MB command payload", async (t) => {
+  const { mkdtemp, rm } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const path = await import("node:path");
+
+  const dataDir = await mkdtemp(path.join(tmpdir(), "rokbot-pui-mkt-"));
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+
+  const received = [];
+  const machines = [
+    {
+      machineId: "mac-mkt-1",
+      label: "Mac Mini",
+      platform: "darwin",
+      plugins: [
+        { id: "coding-agents", name: "Coding Agents", hasUi: true },
+        { id: "hello-world", name: "Hello World", ui: { path: "/plugin-ui/hello-world/" } },
+      ],
+    },
+  ];
+  const connections = new DeviceConnections();
+  const pluginUi = createPluginUi({
+    dataDir,
+    desktopCapabilities: {
+      listPlugins: () => machines,
+      recentPluginEvents: () => [],
+      subscribePluginEvents: () => () => {},
+      async sendPluginCommand(payload) {
+        received.push(payload);
+        if (payload.pluginId === "__host__" && payload.command === "plugin.ui.asset") {
+          return {
+            contentType: "text/html; charset=utf-8",
+            contentBase64: Buffer.from("<h1>Hello Plugin UI</h1>", "utf8").toString("base64"),
+          };
+        }
+        return { ok: true, size: JSON.stringify(payload.args || {}).length };
+      },
+    },
+    authenticateDevice: (request) => {
+      if (request.headers.authorization === "Bearer valid-device-token-0123456789abcdef") {
+        return { id: "dev-1", userId: "user-1", role: "admin" };
+      }
+      throw new HttpError(401, "Unauthorized");
+    },
+    connections,
+  });
+
+  const server = createServer(async (request, response) => {
+    const origin = `http://${request.headers.host ?? "127.0.0.1"}`;
+    request.rokbotOrigin = origin;
+    const url = new URL(request.url, origin);
+    try {
+      const handled = await pluginUi(request, response, url.pathname, url, false);
+      if (!handled) sendJson(response, 404, { error: "Not found" });
+    } catch (error) {
+      if (response.headersSent) return response.destroy();
+      sendJson(response, error.status ?? 500, { error: error.message });
+    }
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  t.after(() => {
+    pluginUi.close();
+    connections.close();
+    server.closeAllConnections?.();
+    server.close();
+  });
+
+  const auth = { authorization: "Bearer valid-device-token-0123456789abcdef" };
+
+  // Marketplace search
+  const mktRes = await fetch(`${base}/local/plugins/marketplace?q=hello`, { headers: auth });
+  assert.equal(mktRes.status, 200);
+  const mktData = await mktRes.json();
+  assert.ok(mktData.items.some((p) => p.id === "hello-world"));
+
+  // SSRF / non-HTTPS registry rejection + valid HTTPS add & remove
+  const badReg = await fetch(`${base}/local/plugins/marketplace/registries`, {
+    method: "POST",
+    headers: { ...auth, "content-type": "application/json" },
+    body: JSON.stringify({ url: "http://127.0.0.1:8080/index.json" }),
+  });
+  assert.equal(badReg.status, 400);
+
+  const addReg = await fetch(`${base}/local/plugins/marketplace/registries`, {
+    method: "POST",
+    headers: { ...auth, "content-type": "application/json" },
+    body: JSON.stringify({ url: "https://plugins.example.com/registry.json", name: "Community" }),
+  });
+  assert.equal(addReg.status, 200);
+  const addRegJson = await addReg.json();
+  assert.ok(addRegJson.registries.some((r) => r.url === "https://plugins.example.com/registry.json"));
+
+  const rmReg = await fetch(`${base}/local/plugins/marketplace/registries/remove`, {
+    method: "POST",
+    headers: { ...auth, "content-type": "application/json" },
+    body: JSON.stringify({ url: "https://plugins.example.com/registry.json" }),
+  });
+  assert.equal(rmReg.status, 200);
+  const rmRegJson = await rmReg.json();
+  assert.equal(rmRegJson.registries.some((r) => r.url === "https://plugins.example.com/registry.json"), false);
+
+  // Install & uninstall route forwarding to __host__
+  const instRes = await fetch(`${base}/local/plugins/marketplace/install`, {
+    method: "POST",
+    headers: { ...auth, "content-type": "application/json" },
+    body: JSON.stringify({ machineId: "mac-mkt-1", pluginId: "hello-world" }),
+  });
+  assert.equal(instRes.status, 200);
+  assert.ok(received.some((c) => c.pluginId === "__host__" && c.command === "plugin.install"));
+
+  const uninstRes = await fetch(`${base}/local/plugins/marketplace/uninstall`, {
+    method: "POST",
+    headers: { ...auth, "content-type": "application/json" },
+    body: JSON.stringify({ machineId: "mac-mkt-1", pluginId: "hello-world" }),
+  });
+  assert.equal(uninstRes.status, 200);
+  assert.ok(received.some((c) => c.pluginId === "__host__" && c.command === "plugin.uninstall"));
+
+  // Generic /plugin-ui/<third-party>/ proxying via __host__ plugin.ui.asset
+  const customUiRes = await fetch(`${base}/plugin-ui/hello-world/`, { headers: auth });
+  assert.equal(customUiRes.status, 200);
+  assert.equal(customUiRes.headers.get("content-security-policy"), PLUGIN_UI_CSP);
+  assert.equal(await customUiRes.text(), "<h1>Hello Plugin UI</h1>");
+
+  // 2 MB command payload for coding-agents attachments (~600 KB base64)
+  const bigData = "A".repeat(600 * 1024);
+  const attachRes = await fetch(`${base}/local/plugins/mac-mkt-1/coding-agents/command`, {
+    method: "POST",
+    headers: { ...auth, "content-type": "application/json" },
+    body: JSON.stringify({
+      command: "files.attach",
+      args: { sessionId: "s-1", name: "shot.png", mimeType: "image/png", dataBase64: bigData },
+    }),
+  });
+  assert.equal(attachRes.status, 200);
+});

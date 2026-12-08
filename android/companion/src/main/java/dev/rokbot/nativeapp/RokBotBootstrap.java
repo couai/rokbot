@@ -24,7 +24,9 @@ import android.view.ViewTreeObserver;
 import android.view.Window;
 import android.view.WindowManager;
 import android.view.accessibility.AccessibilityEvent;
+import android.view.inputmethod.InputMethodManager;
 import android.widget.CompoundButton;
+import android.widget.EditText;
 import android.widget.HorizontalScrollView;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -1060,8 +1062,11 @@ public class RokBotBootstrap {
     private static final int TAG_IDENTITY_ROLE = 0x67626f76;
     private static final int TAG_VERSION_LINE = 0x67626f77;
     private static final class NewChatChooserTarget {}
+    private static final class ComposerPlusTarget {}
+    private static final class PluginMentionTarget {}
     private static final class SignOutTarget {}
     private static volatile long sBypassNewChatUntilMs = 0L;
+    private static volatile long sBypassComposerPlusUntilMs = 0L;
 
     private static final class PendingTap {
         final Class<?> target;
@@ -1069,12 +1074,18 @@ public class RokBotBootstrap {
         final boolean inScrollable;
         final float downX;
         final float downY;
+        final ComposerPlusSheet.PluginOption mentionOption;
         PendingTap(Class<?> target, Rect hitRect, boolean inScrollable, float downX, float downY) {
+            this(target, hitRect, inScrollable, downX, downY, null);
+        }
+        PendingTap(Class<?> target, Rect hitRect, boolean inScrollable, float downX, float downY,
+                   ComposerPlusSheet.PluginOption mentionOption) {
             this.target = target;
             this.hitRect = hitRect;
             this.inScrollable = inScrollable;
             this.downX = downX;
             this.downY = downY;
+            this.mentionOption = mentionOption;
         }
     }
 
@@ -1256,9 +1267,30 @@ public class RokBotBootstrap {
                         mPendingTap = null;
                         View decor = mWindow.getDecorView();
                         if (decor != null) {
-                            HitResult hit = findNativeTargetAtPoint(mActivity, decor, ev.getRawX(), ev.getRawY());
-                            if (hit != null) {
-                                mPendingTap = new PendingTap(hit.target, hit.hitRect, hit.inScrollable, ev.getRawX(), ev.getRawY());
+                            if (Storage.isPaired(mActivity)
+                                    && android.os.SystemClock.uptimeMillis() > sBypassComposerPlusUntilMs) {
+                                Rect plusRect = findChatComposerPlusHit(mActivity, decor, ev.getRawX(), ev.getRawY());
+                                if (plusRect != null) {
+                                    mPendingTap = new PendingTap(ComposerPlusTarget.class, plusRect, false, ev.getRawX(), ev.getRawY());
+                                }
+                            }
+                            if (mPendingTap == null && Storage.isPaired(mActivity)) {
+                                EditText composer = findSingleChatComposerInput(mActivity, decor);
+                                if (composer != null) {
+                                    ComposerPluginMentions.attach(mActivity, composer);
+                                    ComposerPlusSheet.PluginOption mention =
+                                            ComposerPluginMentions.findMentionAtPoint(composer, ev.getRawX(), ev.getRawY());
+                                    if (mention != null) {
+                                        mPendingTap = new PendingTap(PluginMentionTarget.class, null, true,
+                                                ev.getRawX(), ev.getRawY(), mention);
+                                    }
+                                }
+                            }
+                            if (mPendingTap == null) {
+                                HitResult hit = findNativeTargetAtPoint(mActivity, decor, ev.getRawX(), ev.getRawY());
+                                if (hit != null) {
+                                    mPendingTap = new PendingTap(hit.target, hit.hitRect, hit.inScrollable, ev.getRawX(), ev.getRawY());
+                                }
                             }
                         }
                     } else if (action == MotionEvent.ACTION_POINTER_DOWN || action == MotionEvent.ACTION_CANCEL) {
@@ -1305,6 +1337,10 @@ public class RokBotBootstrap {
                             }
                             if (tap.target == NewChatChooserTarget.class) {
                                 showNewChatChooser(mActivity, mOrig, tap.downX, tap.downY);
+                            } else if (tap.target == ComposerPlusTarget.class) {
+                                showComposerPlusSheet(mActivity, mOrig, tap.downX, tap.downY, tap.hitRect);
+                            } else if (tap.target == PluginMentionTarget.class) {
+                                showPluginDetailForMention(mActivity, tap.mentionOption);
                             } else if (tap.target == SignOutTarget.class) {
                                 confirmSignOutAndOpenPairing(mActivity);
                             } else {
@@ -2337,6 +2373,283 @@ public class RokBotBootstrap {
         }
     }
 
+    private static EditText findSingleChatComposerInput(Activity activity, View root) {
+        if (activity == null || root == null) return null;
+        int screenW = activity.getResources().getDisplayMetrics().widthPixels;
+        int screenH = activity.getResources().getDisplayMetrics().heightPixels;
+        float density = Math.max(1f, activity.getResources().getDisplayMetrics().density);
+        if (screenW <= 0 || screenH <= 0) return null;
+
+        List<EditText> allVisible = new ArrayList<>();
+        collectVisibleEditTexts(root, allVisible);
+        if (allVisible.size() != 1) return null;
+
+        EditText et = allVisible.get(0);
+        CharSequence hintCs = et.getHint();
+        String hint = hintCs != null ? hintCs.toString().toLowerCase() : "";
+        if (hint.contains("search") || hint.contains("搜索") || hint.contains("查找")) return null;
+
+        int[] loc = new int[2];
+        et.getLocationOnScreen(loc);
+        int w = et.getWidth();
+        int h = et.getHeight();
+        float dpW = w / density;
+        float dpH = h / density;
+        if (dpW < 100f || dpH < 20f || dpH > 180f) return null;
+        if (loc[1] + h < screenH * 0.50f || loc[1] < screenH * 0.30f) return null;
+        return et;
+    }
+
+    private static void collectVisibleEditTexts(View v, List<EditText> out) {
+        if (v == null || v.getVisibility() != View.VISIBLE || !v.isShown()) return;
+        if (v instanceof EditText) {
+            if (v.getWidth() > 0 && v.getHeight() > 0) out.add((EditText) v);
+            return;
+        }
+        if (v instanceof ViewGroup) {
+            ViewGroup vg = (ViewGroup) v;
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                collectVisibleEditTexts(vg.getChildAt(i), out);
+            }
+        }
+    }
+
+    private static Rect findChatComposerPlusHit(Activity activity, View decor, float rawX, float rawY) {
+        EditText composer = findSingleChatComposerInput(activity, decor);
+        if (composer == null) return null;
+        float density = Math.max(1f, activity.getResources().getDisplayMetrics().density);
+        Rect compRect = getScreenRect(composer);
+        if (compRect == null) return null;
+
+        // Only match the attach "+" zone directly to the left of the composer input.
+        int zoneLeft = Math.max(0, compRect.left - Math.round(76f * density));
+        int zoneRight = compRect.left + Math.round(4f * density);
+        int zoneTop = compRect.top - Math.round(18f * density);
+        int zoneBottom = compRect.bottom + Math.round(18f * density);
+        if (zoneRight <= zoneLeft) return null;
+        if (rawX < zoneLeft || rawX > zoneRight || rawY < zoneTop || rawY > zoneBottom) return null;
+
+        int[] loc = new int[2];
+        View matchedButton = findCompactLeftButtonAtPoint(decor, density, compRect, rawX, rawY, loc);
+        if (matchedButton != null) {
+            Rect br = getScreenRect(matchedButton);
+            if (br != null && br.width() > 0 && br.height() > 0) return br;
+        }
+        // If RN wraps the "+" icon inside a non-clickable composite pill left of EditText, allow the tight "+" box
+        int fallbackLeft = Math.max(0, compRect.left - Math.round(54f * density));
+        if (rawX >= fallbackLeft && rawX <= compRect.left && rawY >= compRect.top - Math.round(8f * density)
+                && rawY <= compRect.bottom + Math.round(8f * density)) {
+            return new Rect(fallbackLeft, compRect.top - Math.round(8f * density),
+                    compRect.left, compRect.bottom + Math.round(8f * density));
+        }
+        return null;
+    }
+
+    private static View findCompactLeftButtonAtPoint(
+            View view, float density, Rect compRect, float rawX, float rawY, int[] loc) {
+        if (view == null || view.getVisibility() != View.VISIBLE || !view.isShown()) return null;
+        if (view instanceof EditText) return null;
+        int w = view.getWidth();
+        int h = view.getHeight();
+        if (w <= 0 || h <= 0) return null;
+        view.getLocationOnScreen(loc);
+        int left = loc[0];
+        int top = loc[1];
+        int right = left + w;
+        int bottom = top + h;
+        int pad = Math.round(10f * density);
+        if (rawX < left - pad || rawX > right + pad || rawY < top - pad || rawY > bottom + pad) {
+            return null;
+        }
+        if (view instanceof ViewGroup) {
+            ViewGroup vg = (ViewGroup) view;
+            for (int i = vg.getChildCount() - 1; i >= 0; i--) {
+                View hit = findCompactLeftButtonAtPoint(vg.getChildAt(i), density, compRect, rawX, rawY, loc);
+                if (hit != null) return hit;
+            }
+        }
+        float dpW = w / density;
+        float dpH = h / density;
+        if ((view.isClickable() || view.hasOnClickListeners())
+                && dpW >= 20f && dpW <= 76f && dpH >= 20f && dpH <= 76f
+                && right <= compRect.left + Math.round(10f * density)) {
+            return view;
+        }
+        return null;
+    }
+
+    private static void showComposerPlusSheet(Activity activity, Window.Callback origCallback,
+                                              float rawX, float rawY, Rect anchorRect) {
+        if (activity == null || activity.isFinishing() || activity.isDestroyed()) return;
+        try {
+            ComposerPlusSheet.show(activity, anchorRect, new ComposerPlusSheet.Listener() {
+                @Override
+                public void onNativeAttachOption(String kind) {
+                    sBypassComposerPlusUntilMs = android.os.SystemClock.uptimeMillis() + 2200L;
+                    getMainHandler().postDelayed(() -> {
+                        if (activity.isFinishing() || activity.isDestroyed() || origCallback == null) return;
+                        try {
+                            long now = android.os.SystemClock.uptimeMillis();
+                            MotionEvent down = MotionEvent.obtain(now, now, MotionEvent.ACTION_DOWN, rawX, rawY, 0);
+                            MotionEvent up = MotionEvent.obtain(now, now + 35L, MotionEvent.ACTION_UP, rawX, rawY, 0);
+                            origCallback.dispatchTouchEvent(down);
+                            origCallback.dispatchTouchEvent(up);
+                            down.recycle();
+                            up.recycle();
+                            pollAndClickRnAttachOption(activity, kind, 0);
+                        } catch (Throwable ignored) {}
+                    }, 80L);
+                }
+
+                @Override
+                public void onInsertPluginReference(ComposerPlusSheet.PluginOption option, String displayName) {
+                    getMainHandler().postDelayed(() -> {
+                        if (activity.isFinishing() || activity.isDestroyed()) return;
+                        View decor = activity.getWindow() != null ? activity.getWindow().getDecorView() : null;
+                        EditText composer = findSingleChatComposerInput(activity, decor);
+                        if (composer == null) return;
+                        try {
+                            ComposerPluginMentions.insertCleanMention(activity, composer, option, displayName);
+                            InputMethodManager imm = (InputMethodManager) activity.getSystemService(Context.INPUT_METHOD_SERVICE);
+                            if (imm != null) {
+                                imm.showSoftInput(composer, InputMethodManager.SHOW_IMPLICIT);
+                                composer.postDelayed(() -> {
+                                    if (!activity.isFinishing() && !activity.isDestroyed() && composer.isAttachedToWindow()) {
+                                        composer.requestFocus();
+                                        imm.showSoftInput(composer, InputMethodManager.SHOW_IMPLICIT);
+                                    }
+                                }, 80L);
+                            }
+                        } catch (Throwable t) {
+                            android.util.Log.w("RokBotBootstrap", "onInsertPluginReference failed", t);
+                        }
+                    }, 150L);
+                }
+
+                @Override
+                public void onOpenPluginUi(String pluginId, String machineId) {
+                    openPluginSheetUi(activity, pluginId, machineId);
+                }
+
+                @Override
+                public void onOpenMarketplace() {
+                    try {
+                        activity.startActivity(new Intent(activity, PluginsActivity.class));
+                    } catch (Throwable t) {
+                        android.util.Log.w("RokBotBootstrap", "onOpenMarketplace failed", t);
+                    }
+                }
+            });
+        } catch (Throwable t) {
+            android.util.Log.w("RokBotBootstrap", "showComposerPlusSheet failed", t);
+        }
+    }
+
+    private static void openPluginSheetUi(Activity activity, String pluginId, String machineId) {
+        if (activity == null || pluginId == null || pluginId.isEmpty()) return;
+        try {
+            Intent intent = new Intent(activity, PluginWorkbenchSheetActivity.class);
+            intent.putExtra(PluginWorkbenchActivity.EXTRA_PLUGIN_ID, pluginId);
+            if (machineId != null && !machineId.isEmpty()) {
+                intent.putExtra(PluginWorkbenchActivity.EXTRA_MACHINE_ID, machineId);
+            }
+            activity.startActivity(intent);
+        } catch (Throwable t) {
+            android.util.Log.w("RokBotBootstrap", "openPluginSheetUi failed", t);
+        }
+    }
+
+    private static void showPluginDetailForMention(Activity activity, ComposerPlusSheet.PluginOption option) {
+        if (activity == null || option == null || activity.isFinishing() || activity.isDestroyed()) return;
+        try {
+            View focus = activity.getCurrentFocus();
+            if (focus != null) {
+                InputMethodManager imm = (InputMethodManager) activity.getSystemService(Context.INPUT_METHOD_SERVICE);
+                if (imm != null) imm.hideSoftInputFromWindow(focus.getWindowToken(), 0);
+            }
+        } catch (Throwable ignored) {}
+        PluginDetailSheet.show(activity, option, new PluginDetailSheet.Listener() {
+            @Override
+            public void onOpenUi(ComposerPlusSheet.PluginOption opt) {
+                openPluginSheetUi(activity, opt.id, opt.machineId);
+            }
+
+            @Override
+            public void onRemoveMention(ComposerPlusSheet.PluginOption opt) {
+                View decor = activity.getWindow() != null ? activity.getWindow().getDecorView() : null;
+                EditText composer = findSingleChatComposerInput(activity, decor);
+                if (composer != null) {
+                    ComposerPluginMentions.removeMention(composer, opt, activity);
+                }
+            }
+
+            @Override
+            public void onOpenSettings() {
+                try {
+                    activity.startActivity(new Intent(activity, PluginsActivity.class));
+                } catch (Throwable t) {
+                    android.util.Log.w("RokBotBootstrap", "openPluginsSettings failed", t);
+                }
+            }
+        });
+    }
+
+    private static void pollAndClickRnAttachOption(Activity activity, String kind, int attempt) {
+        if (activity == null || activity.isFinishing() || activity.isDestroyed() || attempt > 9) return;
+        getMainHandler().postDelayed(() -> {
+            if (activity.isFinishing() || activity.isDestroyed()) return;
+            View decor = activity.getWindow() != null ? activity.getWindow().getDecorView() : null;
+            View target = decor != null ? findRnAttachOptionView(decor, kind) : null;
+            if (target != null) {
+                try {
+                    View host = findClickableHostView(target);
+                    host.performClick();
+                    return;
+                } catch (Throwable ignored) {}
+            }
+            pollAndClickRnAttachOption(activity, kind, attempt + 1);
+        }, 90L);
+    }
+
+    private static View findRnAttachOptionView(View view, String kind) {
+        if (view == null || view.getVisibility() != View.VISIBLE || !view.isShown()) return null;
+        if (view instanceof TextView && !(view instanceof EditText)) {
+            CharSequence cs = ((TextView) view).getText();
+            String s = cs != null ? cs.toString().trim() : "";
+            if (!s.isEmpty() && matchesAttachOptionLabel(s, kind)) {
+                return view;
+            }
+        }
+        if (view instanceof ViewGroup) {
+            ViewGroup vg = (ViewGroup) view;
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                View found = findRnAttachOptionView(vg.getChildAt(i), kind);
+                if (found != null) return found;
+            }
+        }
+        return null;
+    }
+
+    private static boolean matchesAttachOptionLabel(String text, String kind) {
+        String low = text.toLowerCase();
+        if ("photos".equals(kind)) {
+            return low.equals("照片") || low.equals("相册") || low.equals("图库")
+                    || low.equals("照片或视频") || low.equals("相册或视频")
+                    || low.equals("photos") || low.equals("photo library")
+                    || low.equals("photos or videos") || low.equals("photo or video");
+        }
+        if ("camera".equals(kind)) {
+            return low.equals("拍照") || low.equals("相机") || low.equals("拍摄照片")
+                    || low.equals("take photo") || low.equals("camera");
+        }
+        if ("files".equals(kind)) {
+            return low.equals("文件") || low.equals("选择文件") || low.equals("选取文件")
+                    || low.equals("choose file") || low.equals("choose files")
+                    || low.equals("select files") || low.equals("files");
+        }
+        return false;
+    }
+
     /**
      * Click hooks are only for third-party (RN / expo) surfaces. Our own native pages
      * (dev.rokbot.nativeapp.*) already wire their buttons; rewiring them is what made
@@ -2733,6 +3046,10 @@ public class RokBotBootstrap {
 
     private static void scanAndWireRnViews(Activity activity, View view) {
         if (view == null) return;
+        if (view instanceof EditText && Storage.isPaired(activity)) {
+            ComposerPlusSheet.prefetchAsync(activity);
+            ComposerPluginMentions.attach(activity, (EditText) view);
+        }
         String label = extractViewText(view);
         if (label != null && !label.isEmpty()) {
             Localize.observeAppLanguage(label);

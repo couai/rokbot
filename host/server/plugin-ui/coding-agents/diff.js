@@ -191,6 +191,24 @@ export function renderDiffPanel(container, ctx) {
     onCommentChanged,
   } = ctx;
 
+  const files = Array.isArray(diffData?.files) ? diffData.files : [];
+  const nextSessionId = session?.id || '';
+  const diffSig = `${nextSessionId}:${selectedFile || ''}:${diffFilter}:${diffMode}:${files.length}:${Boolean(commitsOpen)}`;
+  const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+  if (
+    activeEl
+    && (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA')
+    && container.contains(activeEl)
+    && container.dataset?.renderedSessionId === nextSessionId
+    && container.dataset?.diffRenderSig === diffSig
+  ) {
+    return;
+  }
+  if (container.dataset) {
+    container.dataset.renderedSessionId = nextSessionId;
+    container.dataset.diffRenderSig = diffSig;
+  }
+
   container.replaceChildren();
 
   if (!session) {
@@ -201,7 +219,6 @@ export function renderDiffPanel(container, ctx) {
     return;
   }
 
-  const files = Array.isArray(diffData?.files) ? diffData.files : [];
   const notes = getReviewNotes(session.id);
   const stats = diffData?.stats || {
     files: files.length,

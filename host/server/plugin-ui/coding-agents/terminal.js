@@ -142,72 +142,10 @@ export function appendAnsiText(parent, rawText) {
   }
 }
 
-export function renderTerminalPanel(container, ctx) {
-  const {
-    session,
-    termState,
-    draft,
-    t,
-    onUpdateDraft,
-    onExec,
-    onKill,
-    onClear,
-  } = ctx;
+const TERMINAL_MOUNTS = new WeakMap();
 
-  container.replaceChildren();
-
-  if (!session) {
-    const empty = document.createElement('div');
-    empty.className = 'orca-panel-empty';
-    empty.textContent = t('terminalEmpty');
-    container.appendChild(empty);
-    return;
-  }
-
-  const running = Boolean(termState?.running);
-  const entries = Array.isArray(termState?.entries) ? termState.entries : [];
-  const history = Array.isArray(termState?.history) ? termState.history : [];
-
-  // 1. Toolbar
-  const toolbar = document.createElement('div');
-  toolbar.className = 'orca-term-toolbar';
-
-  const left = document.createElement('div');
-  left.className = 'orca-term-presets';
-  for (const preset of QUICK_COMMANDS) {
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'orca-chip-btn mono';
-    btn.textContent = preset;
-    btn.disabled = running;
-    btn.addEventListener('click', () => onExec(preset));
-    left.appendChild(btn);
-  }
-
-  const right = document.createElement('div');
-  right.className = 'orca-diff-tool-group';
-  if (running) {
-    const btnStop = document.createElement('button');
-    btnStop.type = 'button';
-    btnStop.className = 'orca-btn orca-btn-danger-soft orca-btn-xs';
-    btnStop.textContent = t('termStop');
-    btnStop.addEventListener('click', () => onKill());
-    right.appendChild(btnStop);
-  }
-  const btnClear = document.createElement('button');
-  btnClear.type = 'button';
-  btnClear.className = 'orca-btn orca-btn-ghost orca-btn-xs';
-  btnClear.textContent = t('clear');
-  btnClear.addEventListener('click', () => onClear());
-  right.appendChild(btnClear);
-
-  toolbar.append(left, right);
-  container.appendChild(toolbar);
-
-  // 2. Output Console
-  const consoleEl = document.createElement('div');
-  consoleEl.className = 'orca-term-console mono';
-
+function renderConsoleEntries(consoleEl, { session, entries, t }) {
+  consoleEl.replaceChildren();
   if (entries.length === 0) {
     const hint = document.createElement('div');
     hint.className = 'orca-term-welcome';
@@ -238,19 +176,141 @@ export function renderTerminalPanel(container, ctx) {
       }
     }
   }
-  container.appendChild(consoleEl);
   requestAnimationFrame(() => {
     consoleEl.scrollTop = consoleEl.scrollHeight;
   });
+}
 
-  // 3. Command Prompt Input
+export function renderTerminalPanel(container, ctx) {
+  const {
+    session,
+    termState,
+    draft,
+    t,
+    onUpdateDraft,
+    onExec,
+    onKill,
+    onClear,
+  } = ctx;
+
+  if (!session) {
+    TERMINAL_MOUNTS.delete(container);
+    container.replaceChildren();
+    const empty = document.createElement('div');
+    empty.className = 'orca-panel-empty';
+    empty.textContent = t('terminalEmpty');
+    container.appendChild(empty);
+    return;
+  }
+
+  const running = Boolean(termState?.running);
+  const entries = Array.isArray(termState?.entries) ? termState.entries : [];
+  const history = Array.isArray(termState?.history) ? termState.history : [];
+  const entrySig = `${entries.length}:${entries[entries.length - 1]?.kind || ''}:${entries[entries.length - 1]?.text?.length || 0}`;
+
+  const existing = TERMINAL_MOUNTS.get(container);
+  if (existing && existing.sessionId === session.id && container.contains(existing.form)) {
+    existing.callbacks = { onUpdateDraft, onExec, onKill, onClear };
+    existing.history = history;
+    existing.running = running;
+
+    for (const btn of existing.presetBtns) btn.disabled = running;
+    existing.btnStop.hidden = !running;
+    existing.btnStop.textContent = t('termStop');
+    existing.btnClear.textContent = t('clear');
+    existing.sigil.replaceChildren();
+    if (running) existing.sigil.appendChild(createSpinnerSvg());
+    else existing.sigil.textContent = '$';
+    existing.input.placeholder = t('termPlaceholder');
+    if (document.activeElement !== existing.input && existing.input.value !== (draft || '')) {
+      existing.input.value = draft || '';
+    }
+    existing.btnRun.disabled = running;
+    existing.btnRun.textContent = t('termRun');
+
+    if (existing.entrySig !== entrySig || existing.cwd !== session.cwd) {
+      existing.entrySig = entrySig;
+      existing.cwd = session.cwd;
+      renderConsoleEntries(existing.consoleEl, { session, entries, t });
+    }
+    return;
+  }
+
+  container.replaceChildren();
+
+  const mount = {
+    sessionId: session.id,
+    cwd: session.cwd,
+    entrySig,
+    running,
+    history,
+    callbacks: { onUpdateDraft, onExec, onKill, onClear },
+    presetBtns: [],
+    btnStop: null,
+    btnClear: null,
+    consoleEl: null,
+    form: null,
+    sigil: null,
+    input: null,
+    btnRun: null,
+  };
+
+  // 1. Toolbar
+  const toolbar = document.createElement('div');
+  toolbar.className = 'orca-term-toolbar';
+
+  const left = document.createElement('div');
+  left.className = 'orca-term-presets';
+  for (const preset of QUICK_COMMANDS) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'orca-chip-btn mono';
+    btn.textContent = preset;
+    btn.disabled = running;
+    btn.addEventListener('click', () => mount.callbacks.onExec(preset));
+    mount.presetBtns.push(btn);
+    left.appendChild(btn);
+  }
+
+  const right = document.createElement('div');
+  right.className = 'orca-diff-tool-group';
+  const btnStop = document.createElement('button');
+  btnStop.type = 'button';
+  btnStop.className = 'orca-btn orca-btn-danger-soft orca-btn-xs';
+  btnStop.textContent = t('termStop');
+  btnStop.hidden = !running;
+  btnStop.addEventListener('click', () => mount.callbacks.onKill());
+  mount.btnStop = btnStop;
+  right.appendChild(btnStop);
+
+  const btnClear = document.createElement('button');
+  btnClear.type = 'button';
+  btnClear.className = 'orca-btn orca-btn-ghost orca-btn-xs';
+  btnClear.textContent = t('clear');
+  btnClear.addEventListener('click', () => mount.callbacks.onClear());
+  mount.btnClear = btnClear;
+  right.appendChild(btnClear);
+
+  toolbar.append(left, right);
+  container.appendChild(toolbar);
+
+  // 2. Output Console
+  const consoleEl = document.createElement('div');
+  consoleEl.className = 'orca-term-console mono';
+  mount.consoleEl = consoleEl;
+  renderConsoleEntries(consoleEl, { session, entries, t });
+  container.appendChild(consoleEl);
+
+  // 3. Command Prompt Input (kept mounted across updates so Android IME never dismisses)
   const form = document.createElement('form');
   form.className = 'orca-term-input-row';
+  mount.form = form;
 
   const sigil = document.createElement('span');
   sigil.className = 'orca-term-prompt mono';
   if (running) sigil.appendChild(createSpinnerSvg());
   else sigil.textContent = '$';
+  mount.sigil = sigil;
 
   const input = document.createElement('input');
   input.type = 'text';
@@ -258,27 +318,32 @@ export function renderTerminalPanel(container, ctx) {
   input.placeholder = t('termPlaceholder');
   input.value = draft || '';
   input.autocomplete = 'off';
+  input.setAttribute('autocapitalize', 'off');
+  input.setAttribute('autocorrect', 'off');
+  input.setAttribute('enterkeyhint', 'send');
   input.spellcheck = false;
+  mount.input = input;
 
   let historyIdx = history.length;
   input.addEventListener('input', () => {
-    historyIdx = history.length;
-    onUpdateDraft(input.value);
+    historyIdx = mount.history.length;
+    mount.callbacks.onUpdateDraft(input.value);
   });
   input.addEventListener('keydown', e => {
-    if (e.key === 'ArrowUp' && history.length > 0) {
+    const h = mount.history;
+    if (e.key === 'ArrowUp' && h.length > 0) {
       e.preventDefault();
       historyIdx = Math.max(0, historyIdx - 1);
-      input.value = history[historyIdx] || '';
-      onUpdateDraft(input.value);
-    } else if (e.key === 'ArrowDown' && history.length > 0) {
+      input.value = h[historyIdx] || '';
+      mount.callbacks.onUpdateDraft(input.value);
+    } else if (e.key === 'ArrowDown' && h.length > 0) {
       e.preventDefault();
-      historyIdx = Math.min(history.length, historyIdx + 1);
-      input.value = historyIdx >= history.length ? '' : (history[historyIdx] || '');
-      onUpdateDraft(input.value);
-    } else if (e.ctrlKey && e.key.toLowerCase() === 'c' && running) {
+      historyIdx = Math.min(h.length, historyIdx + 1);
+      input.value = historyIdx >= h.length ? '' : (h[historyIdx] || '');
+      mount.callbacks.onUpdateDraft(input.value);
+    } else if (e.ctrlKey && e.key.toLowerCase() === 'c' && mount.running) {
       e.preventDefault();
-      onKill();
+      mount.callbacks.onKill();
     }
   });
 
@@ -287,16 +352,18 @@ export function renderTerminalPanel(container, ctx) {
   btnRun.className = 'orca-btn orca-btn-primary orca-btn-xs';
   btnRun.textContent = t('termRun');
   btnRun.disabled = running;
+  mount.btnRun = btnRun;
 
   form.addEventListener('submit', e => {
     e.preventDefault();
     const cmd = input.value.trim();
-    if (!cmd || running) return;
-    onUpdateDraft('');
+    if (!cmd || mount.running) return;
+    mount.callbacks.onUpdateDraft('');
     input.value = '';
-    onExec(cmd);
+    mount.callbacks.onExec(cmd);
   });
 
   form.append(sigil, input, btnRun);
   container.appendChild(form);
+  TERMINAL_MOUNTS.set(container, mount);
 }

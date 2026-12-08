@@ -1,6 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { createHostMarketplace } from "./plugin-marketplace.mjs";
 import {
   HttpError,
   check,
@@ -114,12 +115,26 @@ export function createPluginUi({
   desktopCapabilities,
   authenticateDevice,
   connections,
+  dataDir = null,
+  marketplaceAllowLocalHttp = false,
+  marketplaceFetch = globalThis.fetch,
   publicDir = fileURLToPath(new URL("./public/", import.meta.url)),
 } = {}) {
   const pluginUiDir = fileURLToPath(new URL("./plugin-ui/", import.meta.url));
   const tickets = new Map();
   const sessions = new Map();
   const activeSseCleanup = new Set();
+  let marketplacePromise = null;
+  const getMarketplace = () => {
+    if (!marketplacePromise) {
+      marketplacePromise = createHostMarketplace({
+        dataDir,
+        allowLocalHttp: marketplaceAllowLocalHttp,
+        fetchImpl: marketplaceFetch,
+      });
+    }
+    return marketplacePromise;
+  };
 
   function verifyDeviceCredential(request, web, { csrfCheck = false } = {}) {
     check(typeof authenticateDevice === "function", 500, "认证服务未配置");
@@ -223,7 +238,7 @@ export function createPluginUi({
     check(PLUGIN_ID_RE.test(pluginId), 400, "无效的插件 ID");
     authenticateUiOrDevice(request, web, { pluginId, csrfCheck: true });
 
-    const body = await jsonBody(request, 256 * 1024);
+    const body = await jsonBody(request, 2 * 1024 * 1024);
     const command = typeof body.command === "string" ? body.command.trim() : "";
     check(command.length > 0 && command.length <= 160, 400, "插件命令不能为空");
     check(
@@ -288,13 +303,128 @@ export function createPluginUi({
     return true;
   }
 
+  function resolveTargetMachineId(explicitMachineId) {
+    const machines = desktopCapabilities?.listPlugins?.() ?? [];
+    if (typeof explicitMachineId === "string" && explicitMachineId.trim()) {
+      const target = explicitMachineId.trim();
+      check(MACHINE_ID_RE.test(target), 400, "无效的设备 ID");
+      return target;
+    }
+    const first = machines[0]?.machineId;
+    check(typeof first === "string" && first.length > 0, 409, "当前没有在线的桌面插件宿主机");
+    return first;
+  }
+
+  async function handleMarketplaceSearch(request, response, url, web) {
+    check(request.method === "GET", 405, "Method not allowed");
+    authenticateUiOrDevice(request, web);
+    const marketplace = await getMarketplace();
+    const machines = desktopCapabilities?.listPlugins?.() ?? [];
+    const data = await marketplace.search({
+      q: url.searchParams.get("q") ?? "",
+      category: url.searchParams.get("category") ?? "all",
+      tag: url.searchParams.get("tag") ?? "",
+      source: url.searchParams.get("source") ?? "all",
+      machines,
+    });
+    sendJson(response, 200, { ok: true, ...data });
+    return true;
+  }
+
+  async function handleMarketplaceRegistries(request, response, path, web) {
+    const marketplace = await getMarketplace();
+    if (request.method === "GET") {
+      authenticateUiOrDevice(request, web);
+      sendJson(response, 200, { ok: true, registries: await marketplace.listRegistries() });
+      return true;
+    }
+    if (request.method === "POST") {
+      authenticateUiOrDevice(request, web, { csrfCheck: true });
+      const body = await jsonBody(request, 64 * 1024);
+      if (path.endsWith("/remove")) {
+        const res = await marketplace.removeRegistry(body.url);
+        sendJson(response, 200, res);
+        return true;
+      }
+      try {
+        const res = await marketplace.addRegistry({ url: body.url, name: body.name });
+        sendJson(response, 200, res);
+      } catch (err) {
+        throw new HttpError(400, err?.message || "无效的插件源 URL");
+      }
+      return true;
+    }
+    if (request.method === "DELETE") {
+      authenticateUiOrDevice(request, web, { csrfCheck: true });
+      const body = await jsonBody(request, 64 * 1024);
+      const res = await marketplace.removeRegistry(body.url);
+      sendJson(response, 200, res);
+      return true;
+    }
+    throw new HttpError(405, "Method not allowed");
+  }
+
+  async function handleMarketplaceMutation(request, response, action, web) {
+    check(request.method === "POST", 405, "Method not allowed");
+    authenticateUiOrDevice(request, web, { csrfCheck: true });
+    check(typeof desktopCapabilities?.sendPluginCommand === "function", 503, "插件命令通道不可用");
+    const body = await jsonBody(request, 2 * 1024 * 1024);
+    const machineId = resolveTargetMachineId(body.machineId);
+
+    let command;
+    let args;
+    if (action === "install") {
+      const marketplace = await getMarketplace();
+      let bundle;
+      try {
+        bundle = await marketplace.resolveBundle({
+          pluginId: body.pluginId,
+          registryUrl: body.registryUrl,
+          inlineBundle: body.bundle,
+        });
+      } catch (err) {
+        throw mapPluginCommandError(new HttpError(400, err?.message || "无法解析插件安装包"));
+      }
+      command = "plugin.install";
+      args = bundle;
+    } else if (action === "uninstall") {
+      check(typeof body.pluginId === "string" && PLUGIN_ID_RE.test(body.pluginId), 400, "无效的插件 ID");
+      command = "plugin.uninstall";
+      args = { pluginId: body.pluginId };
+    } else if (action === "toggle") {
+      check(typeof body.pluginId === "string" && PLUGIN_ID_RE.test(body.pluginId), 400, "无效的插件 ID");
+      command = "plugin.toggle";
+      args = { pluginId: body.pluginId, enabled: body.enabled === true };
+    } else {
+      throw new HttpError(404, "Unknown marketplace action");
+    }
+
+    let data;
+    try {
+      data = await desktopCapabilities.sendPluginCommand({
+        machineId,
+        pluginId: "__host__",
+        command,
+        args,
+      });
+    } catch (error) {
+      throw mapPluginCommandError(error);
+    }
+    sendJson(response, 200, { ok: true, data });
+    return true;
+  }
+
   async function handleStaticUi(request, response, match, url, web) {
     check(["GET", "HEAD"].includes(request.method), 405, "Method not allowed");
     const pluginId = match[1];
     const restPath = match[2] ?? "/";
-    check(pluginId === "coding-agents", 404, "插件界面不存在");
 
     if (url.searchParams.has("ticket")) {
+      if (pluginId !== "coding-agents") {
+        const machines = desktopCapabilities?.listPlugins?.() ?? [];
+        const existsOnDesktop = machines.some(m => Array.isArray(m.plugins) && m.plugins.some(p => p.id === pluginId && p.ui));
+        check(existsOnDesktop, 404, "插件界面不存在");
+      }
       const ticketToken = url.searchParams.get("ticket") ?? "";
       const now = Date.now();
       const entry = tickets.get(ticketToken);
@@ -331,17 +461,58 @@ export function createPluginUi({
       return true;
     }
 
+    authenticateUiOrDevice(request, web);
+
+    if (pluginId === "coding-agents") {
+      authenticateUiOrDevice(request, web, { pluginId });
+      const asset = STATIC_ASSETS.get(restPath);
+      check(asset, 404, "插件界面资源不存在");
+      const filePath = asset.fromPublic
+        ? join(publicDir, asset.file)
+        : join(pluginUiDir, pluginId, asset.file);
+      const content = await readFile(filePath);
+
+      applyUiSecurityHeaders(response, {
+        "content-type": asset.type,
+        "content-length": content.length,
+      });
+      response.writeHead(200);
+      response.end(request.method === "HEAD" ? undefined : content);
+      return true;
+    }
+
+    const machines = desktopCapabilities?.listPlugins?.() ?? [];
+    const hostMachine = machines.find(m => Array.isArray(m.plugins) && m.plugins.some(p => p.id === pluginId && p.ui));
+    check(hostMachine, 404, "插件界面不存在");
     authenticateUiOrDevice(request, web, { pluginId });
 
-    const asset = STATIC_ASSETS.get(restPath);
-    check(asset, 404, "插件界面资源不存在");
-    const filePath = asset.fromPublic
-      ? join(publicDir, asset.file)
-      : join(pluginUiDir, pluginId, asset.file);
-    const content = await readFile(filePath);
+    if (restPath === "/tokens.css") {
+      const content = await readFile(join(publicDir, "tokens.css"));
+      applyUiSecurityHeaders(response, {
+        "content-type": "text/css; charset=utf-8",
+        "content-length": content.length,
+      });
+      response.writeHead(200);
+      response.end(request.method === "HEAD" ? undefined : content);
+      return true;
+    }
+    check(typeof desktopCapabilities?.sendPluginCommand === "function", 503, "插件命令通道不可用");
 
+    let asset;
+    try {
+      asset = await desktopCapabilities.sendPluginCommand({
+        machineId: hostMachine.machineId,
+        pluginId: "__host__",
+        command: "plugin.ui.asset",
+        args: { pluginId, assetPath: restPath === "" ? "/" : restPath },
+      });
+    } catch (error) {
+      throw mapPluginCommandError(error);
+    }
+    check(asset && typeof asset.contentBase64 === "string", 404, "插件界面资源不存在");
+    const content = Buffer.from(asset.contentBase64, "base64");
     applyUiSecurityHeaders(response, {
-      "content-type": asset.type,
+      "content-type": asset.contentType || "application/octet-stream",
       "content-length": content.length,
     });
     response.writeHead(200);
@@ -360,6 +531,21 @@ export function createPluginUi({
     }
     if (path === "/local/plugins") {
       return handleListPlugins(request, response, web);
+    }
+    if (path === "/local/plugins/marketplace") {
+      return handleMarketplaceSearch(request, response, url, web);
+    }
+    if (path === "/local/plugins/marketplace/registries" || path === "/local/plugins/marketplace/registries/remove") {
+      return handleMarketplaceRegistries(request, response, path, web);
+    }
+    if (path === "/local/plugins/marketplace/install") {
+      return handleMarketplaceMutation(request, response, "install", web);
+    }
+    if (path === "/local/plugins/marketplace/uninstall") {
+      return handleMarketplaceMutation(request, response, "uninstall", web);
+    }
+    if (path === "/local/plugins/marketplace/toggle") {
+      return handleMarketplaceMutation(request, response, "toggle", web);
     }
     if (path === "/local/plugins/events") {
       return handlePluginEvents(request, response, web);

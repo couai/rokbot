@@ -19,7 +19,10 @@
         </button>
         <div class="orca-machine-pill">
           <span class="orca-sse-dot" id="sse-indicator" title="Stream status"></span>
-          <select id="machine-select" class="orca-select-bare" aria-label="Target Machine"></select>
+          <button type="button" id="machine-select" class="orca-picker-btn orca-picker-bare" aria-haspopup="listbox" aria-label="Target Machine">
+            <span id="machine-select-label">Desktop</span>
+            <svg class="orca-picker-chev" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 6 8 10 12 6"/></svg>
+          </button>
         </div>
       </div>
 
@@ -59,6 +62,7 @@
       <div class="orca-mobile-title-wrap">
         <span class="orca-sse-dot" id="mobile-sse-dot"></span>
         <span class="orca-mobile-title" id="mobile-header-title">Coding Workbench</span>
+        <span class="orca-status-badge orca-mobile-status" id="mobile-header-status" hidden></span>
       </div>
       <div class="orca-mobile-header-actions">
         <button type="button" class="orca-icon-btn" id="btn-mobile-new" aria-label="New Worktree">
@@ -155,34 +159,35 @@
               <span class="orca-review-queue-text" id="composer-review-text"></span>
               <button type="button" class="orca-link-btn" id="btn-clear-review-notes">清空</button>
             </div>
-            <div class="orca-composer-box">
-              <textarea id="composer-input" rows="2" placeholder="向当前工作区编码代理发送指令，或随时切换引擎接力..."></textarea>
-              <div class="orca-composer-footer">
-                <div class="orca-composer-selectors">
-                  <label class="orca-inline-select">
-                    <span id="lbl-composer-engine">引擎</span>
-                    <select id="composer-engine" class="orca-select-compact">
-                      <option value="antigravity">Antigravity</option>
-                      <option value="claude">Claude Code</option>
-                      <option value="codex">Codex</option>
-                    </select>
-                  </label>
-                  <label class="orca-inline-select">
-                    <span id="lbl-composer-mode">权限</span>
-                    <select id="composer-mode" class="orca-select-compact">
-                      <option value="default">default</option>
-                      <option value="acceptEdits">acceptEdits</option>
-                      <option value="plan">plan</option>
-                    </select>
-                  </label>
-                  <span class="orca-composer-hint" id="composer-hint">⌘↵ 发送</span>
+            <div class="orca-composer-suggest" id="composer-suggest" role="listbox" hidden></div>
+            <div class="orca-composer-card">
+              <div class="orca-att-strip" id="composer-attachments" hidden></div>
+              <textarea id="composer-input" rows="1" placeholder="向工作区发送指令，输入 @ 引用文件或 / 使用工具..."></textarea>
+              <div class="orca-composer-bar">
+                <div class="orca-composer-left">
+                  <button type="button" class="orca-cbtn-icon" id="btn-composer-add" title="添加文件或工具" aria-label="添加文件或工具">
+                    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><line x1="8" y1="3" x2="8" y2="13"/><line x1="3" y1="8" x2="13" y2="8"/></svg>
+                  </button>
+                  <button type="button" class="orca-model-pill" id="btn-composer-model" aria-haspopup="dialog">
+                    <span class="orca-model-pill-dot" id="composer-mode-dot"></span>
+                    <span class="orca-model-pill-label" id="composer-model-label">Antigravity · 默认模型</span>
+                    <svg class="orca-picker-chev" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 6 8 10 12 6"/></svg>
+                  </button>
                 </div>
-                <div class="orca-composer-actions">
-                  <button type="button" class="orca-btn orca-btn-danger-soft orca-btn-sm" id="btn-stop" hidden>停止</button>
-                  <button type="submit" class="orca-btn orca-btn-primary orca-btn-sm" id="btn-send">发送</button>
+                <div class="orca-composer-right">
+                  <button type="button" class="orca-cbtn-icon orca-cbtn-text" id="btn-composer-at" title="@ 引用工作区文件或上下文" aria-label="@ Mention">@</button>
+                  <button type="button" class="orca-cbtn-icon orca-cbtn-text" id="btn-composer-slash" title="/ 快捷指令" aria-label="Slash Commands">/</button>
+                  <span class="orca-composer-hint" id="composer-hint">⌘↵</span>
+                  <button type="button" class="orca-send-circle is-stop" id="btn-stop" title="停止" aria-label="停止" hidden>
+                    <svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor"><rect x="4" y="4" width="8" height="8" rx="1.5"/></svg>
+                  </button>
+                  <button type="submit" class="orca-send-circle" id="btn-send" title="发送" aria-label="发送">
+                    <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="3" y1="8" x2="13" y2="8"/><polyline points="8.5 3.5 13 8 8.5 12.5"/></svg>
+                  </button>
                 </div>
               </div>
             </div>
+            <input type="file" id="composer-file-input" multiple accept="image/*,.txt,.md,.json,.js,.ts,.mjs,.cjs,.py,.java,.go,.rs,.css,.html,.xml,.yaml,.yml,.sh,.log" hidden>
           </form>
         </section>
 
@@ -247,7 +252,13 @@
               </a>
             </div>
             <div class="orca-preview-stage" id="preview-stage" data-vp="desktop">
-              <iframe id="preview-frame" class="orca-preview-frame" sandbox="allow-scripts allow-same-origin allow-forms allow-popups" referrerpolicy="no-referrer" title="Live Workspace Preview"></iframe>
+              <div class="orca-preview-empty" id="preview-empty">
+                <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3a14 14 0 0 1 0 18"/><path d="M12 3a14 14 0 0 0 0 18"/></svg>
+                <div class="orca-preview-empty-title" id="preview-empty-title">实时预览尚未加载</div>
+                <div class="orca-preview-empty-desc" id="preview-empty-desc">在上方输入本地或局域网开发服务地址并点击「打开」即可内嵌预览。手机端访问电脑服务时请填写电脑局域网 IP。</div>
+                <button type="button" class="orca-btn orca-btn-primary orca-btn-sm" id="btn-preview-start">加载当前地址</button>
+              </div>
+              <iframe id="preview-frame" class="orca-preview-frame" sandbox="allow-scripts allow-same-origin allow-forms allow-popups" referrerpolicy="no-referrer" title="Live Workspace Preview" hidden></iframe>
             </div>
             <div class="orca-preview-note" id="preview-note">提示：若目标服务设置了 X-Frame-Options 拒绝内嵌，请点击右上角 ↗ 在外部浏览器打开。</div>
           </div>
@@ -295,7 +306,10 @@
       <form id="new-session-form" class="orca-modal-body">
         <div class="orca-field">
           <label for="modal-machine" id="lbl-modal-machine">目标设备</label>
-          <select id="modal-machine" class="orca-select"></select>
+          <button type="button" id="modal-machine" class="orca-picker-btn" aria-haspopup="listbox">
+            <span id="modal-machine-label">Desktop</span>
+            <svg class="orca-picker-chev" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 6 8 10 12 6"/></svg>
+          </button>
         </div>
 
         <div class="orca-field" id="modal-repos-field" hidden>
@@ -350,12 +364,19 @@
         </div>
 
         <div class="orca-field">
+          <label for="modal-model" id="lbl-modal-model">默认模型</label>
+          <button type="button" id="modal-model" class="orca-picker-btn" aria-haspopup="listbox">
+            <span id="modal-model-label">默认模型 (Auto)</span>
+            <svg class="orca-picker-chev" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 6 8 10 12 6"/></svg>
+          </button>
+        </div>
+
+        <div class="orca-field">
           <label for="modal-mode" id="lbl-modal-mode">权限模式</label>
-          <select id="modal-mode" class="orca-select">
-            <option value="default">default（危险操作需确认）</option>
-            <option value="acceptEdits">acceptEdits（自动允许文件编辑）</option>
-            <option value="plan">plan（仅规划只读）</option>
-          </select>
+          <button type="button" id="modal-mode" class="orca-picker-btn" aria-haspopup="listbox">
+            <span id="modal-mode-label">acceptEdits（自动允许文件编辑）</span>
+            <svg class="orca-picker-chev" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 6 8 10 12 6"/></svg>
+          </button>
         </div>
 
         <div class="orca-field">
@@ -410,6 +431,7 @@
     </div>
   </div>
 
+  <div class="orca-picker-root" id="picker-root" hidden></div>
   <div class="orca-toast-root" id="toast-root" aria-live="polite"></div>
 </body>
 </html>

@@ -197,6 +197,15 @@ public class TaskProgressHarness {
     eq(planOrdered.get(0).key, "T-1", "planOrdered step 1 first");
     eq(planOrdered.get(1).key, "T-2", "planOrdered step 2 second");
     eq(planOrdered.get(2).key, "T-3", "planOrdered step 3 third");
+
+    // Unclipped Bot title width helper tests (OEM CJK variable font overhang)
+    eq(TaskProgressModel.computeUnclippedTitleWidth(82, 86, 0, 5, 17, 95, false), 91, "unellipsized clipped CJK title expands inside pill");
+    int firstExpand = TaskProgressModel.computeUnclippedTitleWidth(82, 82, 0, 5, 17, 95, false);
+    eq(firstExpand, 87, "OEM under-report adds slack");
+    eq(TaskProgressModel.computeUnclippedTitleWidth(firstExpand, 82, 0, 5, 17, 95, false), 87, "expanded title stays idempotent");
+    eq(TaskProgressModel.computeUnclippedTitleWidth(110, 200, 0, 5, 17, 118, true), 110, "long genuinely ellipsized title unchanged");
+    eq(TaskProgressModel.computeUnclippedTitleWidth(82, 86, 0, 5, 17, 95, true), 91, "short wrongly ellipsized title fits inside pill");
+    eq(TaskProgressModel.computeUnclippedTitleWidth(82, 90, 0, 5, 17, 82, false), 82, "tight pill never overflows");
   }
 }`);
 
@@ -236,6 +245,11 @@ test('Android companion DEX and manifest register TaskProgressActivity and Proac
     'TaskProgressOverlay must hide on voice-call receipt and modal overlays');
   assert.ok(overlayJava.includes('VoiceCallOverlay.isCallScreenActive()') && overlayJava.includes('clsName.contains("ScreenStack")'),
     'TaskProgressOverlay must preserve call-screen and ScreenStack isolation');
+  assert.ok(overlayJava.includes('ensureUnclippedBotTitle') && overlayJava.includes('computeUnclippedTitleWidth'),
+    'TaskProgressOverlay must prevent CJK right-edge clipping of the top Bot title');
+  const resolveMatch = overlayJava.match(/private static int resolveNaturalPillWidth\([^)]*\)\s*\{[\s\S]*?\n    \}/);
+  assert.ok(resolveMatch && !resolveMatch[0].includes('sShrinkState = null'),
+    'resolveNaturalPillWidth must call restoreShrunkPill instead of dropping sShrinkState');
   const bridgeJava = fs.readFileSync(path.join(SRC, 'BotProfileCardBridge.java'), 'utf8');
   assert.ok(bridgeJava.includes('TaskProgressActivity.class') && bridgeJava.includes('ProactiveSettingsActivity.class'));
   const proactiveJava = fs.readFileSync(path.join(SRC, 'ProactiveSettingsActivity.java'), 'utf8');

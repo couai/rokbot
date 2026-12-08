@@ -334,6 +334,61 @@ export class MockHostServer {
 
   async _handleMockPluginCommand({ machineId, pluginId, command, args = {} }) {
     this.pluginCommands.push({ machineId, pluginId, command, args });
+    if (pluginId === '__host__') {
+      const m = this.pluginMachines.find(x => x.machineId === machineId) || this.pluginMachines[0];
+      const plugins = m?.plugins || [];
+      if (command === 'plugin.install') {
+        const man = args?.manifest;
+        const pid = String(man?.id || args?.pluginId || '').trim();
+        if (!pid) throw new Error('manifest.id required');
+        const idx = plugins.findIndex(p => p.id === pid);
+        const entry = {
+          id: pid,
+          name: man?.name || pid,
+          description: man?.description || '',
+          icon: man?.icon || 'puzzle',
+          category: man?.category || 'utilities',
+          version: man?.version || '1.0.0',
+          experimental: Boolean(man?.experimental),
+          thirdParty: true,
+          removable: true,
+          enabled: true,
+          available: true,
+          running: true,
+          hasUi: Boolean(man?.ui),
+          ...(man?.ui ? { ui: { path: `/plugin-ui/${pid}/`, title: man?.ui?.title || man?.name || pid } } : {}),
+        };
+        if (idx >= 0) plugins[idx] = entry;
+        else plugins.push(entry);
+        return { ok: true, id: pid };
+      }
+      if (command === 'plugin.uninstall') {
+        const pid = String(args?.pluginId || '').trim();
+        if (m) m.plugins = plugins.filter(p => p.id !== pid);
+        return { ok: true, pluginId: pid };
+      }
+      if (command === 'plugin.toggle') {
+        const pid = String(args?.pluginId || '').trim();
+        const found = plugins.find(p => p.id === pid);
+        if (found) found.enabled = Boolean(args?.enabled);
+        return { ok: true };
+      }
+      if (command === 'plugin.ui.asset') {
+        return {
+          contentType: 'text/html; charset=utf-8',
+          contentBase64: Buffer.from('<!doctype html><html><body><h1>Third Party Plugin UI</h1></body></html>', 'utf8').toString('base64'),
+        };
+      }
+      return { ok: true };
+    }
+    if (command === 'files.attach') {
+      return {
+        path: '/tmp/mock-attach.png',
+        name: args?.name || 'image.png',
+        mime: args?.mime || 'image/png',
+        size: 128,
+      };
+    }
     if (command === 'engines') {
       return {
         engines: {

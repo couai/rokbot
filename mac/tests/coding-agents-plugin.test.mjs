@@ -1108,3 +1108,105 @@ test('fs.dirs visual folder picker and external.list / external.import resume Cl
     await rm(tmp, { recursive: true, force: true });
   }
 });
+
+
+test('coding-agents files.attach writes attachment inside session folder and Antigravity sends session/set_model', async () => {
+  const tmp = await mkdtemp(path.join(tmpdir(), 'rokbot-attach-model-'));
+  try {
+    const proj = path.join(tmp, 'proj');
+    await mkdir(proj, { recursive: true });
+    const mockBinDir = path.join(tmp, 'bin');
+    await mkdir(mockBinDir, { recursive: true });
+
+    const seenMethodsFile = path.join(tmp, 'seen-methods.json');
+    const mockAgy = await makeMockExecutable(
+      mockBinDir,
+      'agy',
+      `
+      const fs = require('node:fs');
+      const seen = [];
+      let buf = '';
+      process.stdin.setEncoding('utf8');
+      process.stdin.on('data', c => {
+        buf += c;
+        let idx;
+        while ((idx = buf.indexOf('\\n')) >= 0) {
+          const line = buf.slice(0, idx).trim();
+          buf = buf.slice(idx + 1);
+          if (!line) continue;
+          const msg = JSON.parse(line);
+          seen.push({ method: msg.method, params: msg.params });
+          fs.writeFileSync(${JSON.stringify(seenMethodsFile)}, JSON.stringify(seen));
+          if (msg.method === 'initialize') {
+            process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } }) + '\\n');
+          } else if (msg.method === 'session/new') {
+            process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'acp-m1' } }) + '\\n');
+          } else if (msg.method === 'session/set_model') {
+            process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }) + '\\n');
+          } else if (msg.method === 'session/prompt') {
+            process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'acp-m1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'OK' } } } }) + '\\n');
+            process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } }) + '\\n');
+          }
+        }
+      });
+      `,
+    );
+
+    const { createCodingAgentsPlugin } = await import('../clients/desktop/plugins/coding-agents/index.mjs');
+    const profileDir = path.join(tmp, 'profile');
+    const plugin = createCodingAgentsPlugin({
+      profile: profileDir,
+      home: tmp,
+      machineId: 'mac-attach',
+      engines: { antigravity: { executable: mockAgy }, claude: { executable: process.execPath } },
+    });
+    await plugin.init();
+
+    const created = await plugin.handleCommand('sessions.create', {
+      engine: 'antigravity',
+      cwd: proj,
+      worktree: false,
+      model: 'gemini-3-pro',
+      prompt: 'Check model pass-through',
+    });
+    const sessionId = created.session.id;
+
+    // Wait briefly for ACP initialize -> session/new -> session/set_model -> session/prompt
+    const deadline = Date.now() + 5000;
+    let seen = [];
+    while (Date.now() < deadline) {
+      try {
+        seen = JSON.parse(await readFile(seenMethodsFile, 'utf8'));
+        if (seen.some(m => m.method === 'session/prompt')) break;
+      } catch {}
+      await new Promise(r => setTimeout(r, 30));
+    }
+    const setModelCall = seen.find(m => m.method === 'session/set_model');
+    assert.ok(setModelCall, 'Antigravity adapter must send session/set_model when model is selected');
+    assert.equal(setModelCall.params.modelId, 'gemini-3-pro');
+
+    // files.attach writes PNG bytes safely and rejects > 1.5 MB
+    const pngBase64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+    const attachRes = await plugin.handleCommand('files.attach', {
+      sessionId,
+      name: '../shot.png',
+      mimeType: 'image/png',
+      dataBase64: `data:image/png;base64,${pngBase64}`,
+    });
+    assert.equal(attachRes.name, 'shot.png');
+    assert.ok(attachRes.size > 0);
+    assert.ok(attachRes.path.includes(path.join('attachments', sessionId)));
+    const written = await readFile(attachRes.path);
+    assert.equal(written.toString('base64'), pngBase64);
+
+    await assert.rejects(() => plugin.handleCommand('files.attach', {
+      sessionId,
+      name: 'huge.bin',
+      dataBase64: Buffer.alloc(1600 * 1024).toString('base64'),
+    }));
+
+    await plugin.close();
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});

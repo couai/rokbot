@@ -1,0 +1,28 @@
+{
+  "id": "hello-world",
+  "apiVersion": 1,
+  "version": "1.0.0",
+  "name": {
+    "zh": "Hello World 示例插件",
+    "en": "Hello World Starter"
+  },
+  "description": {
+    "zh": "官方第三方插件模板：演示如何定义自定义 AI 工具、前端 WebUI 与命令通道。",
+    "en": "Official third-party plugin starter demonstrating custom AI tools, WebUI, and command handling."
+  },
+  "author": "RokBot Community",
+  "license": "MIT",
+  "category": "utilities",
+  "tags": ["starter", "template", "ui", "tools"],
+  "icon": "spark",
+  "experimental": true,
+  "platforms": ["darwin", "win32", "linux"],
+  "entry": "index.mjs",
+  "ui": {
+    "entry": "ui/index.html",
+    "title": {
+      "zh": "Hello World 插件面板",
+      "en": "Hello World Panel"
+    }
+  }
+}

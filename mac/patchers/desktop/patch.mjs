@@ -178,6 +178,12 @@ try {
     await writeFile(path.join(unpacked, 'local-client/notification-policy.mjs'),
       notificationPolicy ?? await readFile(path.join(root, 'clients/desktop/notification-decider.mjs')));
     await cp(path.join(root, 'clients/shared'), path.join(unpacked, 'shared'), { recursive: true });
+    for (const sub of ['sdk', 'registry', 'examples']) {
+      const srcSub = path.join(repo, 'plugins', sub);
+      if (await exists(srcSub)) {
+        await cp(srcSub, path.join(unpacked, 'plugins', sub), { recursive: true });
+      }
+    }
     await cp(resolveTailcatSource(root), path.join(output, 'Contents/Resources/rokbot-tailcat'));
     // Copies made on Windows or extracted from some archives lose the executable bit.
     await chmod(path.join(output, 'Contents/Resources/rokbot-tailcat'), 0o755);

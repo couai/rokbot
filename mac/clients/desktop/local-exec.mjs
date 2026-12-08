@@ -248,6 +248,16 @@ export async function createLocalExec({
       void nativeProvider?.refreshCatalog?.().catch(() => {});
       return result;
     },
+    installPlugin: async payload => {
+      const res = await pluginHost.installPlugin(payload);
+      void nativeProvider?.refreshCatalog?.().catch(() => {});
+      return res;
+    },
+    uninstallPlugin: async pluginId => {
+      const res = await pluginHost.uninstallPlugin(pluginId);
+      void nativeProvider?.refreshCatalog?.().catch(() => {});
+      return res;
+    },
     handlePluginCommand: (id, cmd, args, opts) => pluginHost.handlePluginCommand(id, cmd, args, opts),
     handlers: {
       getLocalToolPermission: () => permission,

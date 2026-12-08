@@ -20,6 +20,11 @@
         sessionId: opts?.sessionId ?? null,
         machineId: opts?.machineId ?? null,
       }),
+      openPluginUi: (pluginId, opts) => ipcRenderer.invoke('rokbot-local:plugin-open-ui', {
+        pluginId,
+        sessionId: opts?.sessionId ?? null,
+        machineId: opts?.machineId ?? null,
+      }),
       getPlugins: () => ipcRenderer.invoke('rokbot-local:plugins-list'),
       getSession: ({ machineId, sessionId }) => ipcRenderer.invoke('rokbot-local:plugin-command', {
         machineId: machineId || null,

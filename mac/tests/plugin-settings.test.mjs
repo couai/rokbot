@@ -483,3 +483,74 @@ test('plugin-settings-loader wires IPC channels directly for contextIsolated pre
     ['rokbot-local:plugin-open-ui', { pluginId: 'coding-agents', sessionId: 's1' }],
   ]);
 });
+
+
+test('plugin-settings switches to Marketplace tab, filters catalog, adds registry, and installs/uninstalls', async () => {
+  const { nav, panel, doc } = makeFakeDom();
+  const actions = [];
+  const win = {
+    localBot: {
+      getPlugins: async () => ({ platform: 'darwin', plugins: [] }),
+      getMarketplace: async ({ q = '', category = 'all' } = {}) => ({
+        items: [
+          {
+            id: 'hello-world',
+            name: { zh: 'Hello 示例插件', en: 'Hello Starter' },
+            description: { zh: '示例', en: 'Starter plugin' },
+            version: '1.0.0',
+            category: 'utilities',
+            icon: 'puzzle',
+            installed: false,
+            thirdParty: true,
+          },
+          {
+            id: 'git-helper',
+            name: { zh: 'Git 助手', en: 'Git Helper' },
+            description: { zh: 'Git 工具', en: 'Git utility' },
+            version: '1.0.0',
+            category: 'development',
+            icon: 'terminal',
+            installed: true,
+            thirdParty: true,
+          },
+        ].filter(it => (category === 'all' || it.category === category) && (!q || it.id.includes(q))),
+        categories: ['all', 'development', 'automation', 'productivity', 'utilities'],
+        registries: [{ id: 'official', name: 'Official', url: 'builtin://index.json', builtin: true }],
+      }),
+      installPlugin: async payload => { actions.push(['install', payload]); return { ok: true }; },
+      uninstallPlugin: async payload => { actions.push(['uninstall', payload]); return { ok: true }; },
+      onPluginsChanged: () => () => {},
+    },
+  };
+
+  const ui = pluginSettings.installPluginSettings({ document: doc, window: win, locale: 'zh-CN' });
+  await new Promise(resolve => setImmediate(resolve));
+  const navBtn = nav.querySelector('[data-rokbot-plugins-nav="1"]');
+  navBtn.click();
+  await new Promise(resolve => setImmediate(resolve));
+
+  const section = panel.querySelector('[data-rokbot-plugin-settings]');
+  // Default Installed tab keeps <= 2 checkbox inputs
+  assert.ok(section.querySelectorAll('input').length <= 2);
+
+  // Switch to Marketplace tab
+  const tabsWrap = section.querySelector('[data-rokbot-plugin-tabs="1"]');
+  const mktTabBtn = tabsWrap.querySelectorAll('button').find(b => b.textContent.includes('插件市场'));
+  assert.ok(mktTabBtn);
+  mktTabBtn.click();
+  await new Promise(resolve => setImmediate(resolve));
+
+  const searchInput = section.querySelector('[data-marketplace-search="1"]');
+  assert.ok(searchInput, 'Marketplace tab must render search input');
+  assert.ok(section.querySelector('[data-marketplace-plugin-id="hello-world"]'));
+
+  const installBtn = section.querySelector('[data-marketplace-plugin-id="hello-world"]')
+    .querySelectorAll('button')
+    .find(b => b.textContent.includes('安装'));
+  assert.ok(installBtn);
+  installBtn.click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(actions.some(a => a[0] === 'install' && a[1].pluginId === 'hello-world'), true);
+
+  ui.destroy();
+});

@@ -3,6 +3,7 @@ package dev.rokbot.nativeapp;
 import android.animation.Animator;
 import android.animation.AnimatorListenerAdapter;
 import android.app.Activity;
+import android.content.ClipData;
 import android.content.Intent;
 import android.graphics.Color;
 import android.graphics.Insets;
@@ -25,6 +26,8 @@ import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.view.animation.AccelerateInterpolator;
 import android.view.animation.DecelerateInterpolator;
+import android.webkit.ValueCallback;
+import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
@@ -65,7 +68,8 @@ public class PluginWorkbenchActivity extends Activity {
     public static final String EXTRA_MACHINE_ID = "machineId";
     public static final String EXTRA_TITLE = "title";
 
-    private static final int MAX_POST_BODY_BYTES = 256 * 1024;
+    private static final int MAX_POST_BODY_BYTES = 2 * 1024 * 1024;
+    private static final int REQ_FILE_CHOOSER = 4109;
     private static final Pattern SECURE_ATTR_PATTERN = Pattern.compile(";\\s*secure\\b", Pattern.CASE_INSENSITIVE);
 
     private final Handler mMain = new Handler(Looper.getMainLooper());
@@ -74,6 +78,8 @@ public class PluginWorkbenchActivity extends Activity {
     private UiChrome.Palette p;
     private boolean mDrawerMode = false;
     private boolean mDismissing = false;
+    private int mDrawerBaseHeight = 0;
+    private ValueCallback<Uri[]> mFilePathCallback;
     private String mPluginId = PluginModel.CODING_AGENTS_ID;
     private String mSessionId = "";
     private String mMachineId = "";
@@ -183,8 +189,37 @@ public class PluginWorkbenchActivity extends Activity {
     }
 
     @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        if (requestCode == REQ_FILE_CHOOSER) {
+            ValueCallback<Uri[]> cb = mFilePathCallback;
+            mFilePathCallback = null;
+            if (cb != null) {
+                Uri[] results = null;
+                if (resultCode == RESULT_OK && data != null) {
+                    ClipData clip = data.getClipData();
+                    if (clip != null && clip.getItemCount() > 0) {
+                        results = new Uri[clip.getItemCount()];
+                        for (int i = 0; i < clip.getItemCount(); i++) {
+                            results[i] = clip.getItemAt(i).getUri();
+                        }
+                    } else if (data.getData() != null) {
+                        results = new Uri[]{data.getData()};
+                    }
+                }
+                try { cb.onReceiveValue(results); } catch (Throwable ignored) {}
+            }
+            return;
+        }
+        super.onActivityResult(requestCode, resultCode, data);
+    }
+
+    @Override
     protected void onDestroy() {
         mDestroyed = true;
+        if (mFilePathCallback != null) {
+            try { mFilePathCallback.onReceiveValue(null); } catch (Throwable ignored) {}
+            mFilePathCallback = null;
+        }
         stopLoopbackProxy();
         if (mWebView != null) {
             try { mWebView.destroy(); } catch (Throwable ignored) {}
@@ -219,7 +254,6 @@ public class PluginWorkbenchActivity extends Activity {
         mSheetContainer = new LinearLayout(this);
         mSheetContainer.setOrientation(LinearLayout.VERTICAL);
         mSheetContainer.setContentDescription("plugin_workbench_sheet");
-        mSheetContainer.setClickable(true);
 
         // Drag handle visible in floating drawer mode (swipe down to close, swipe up to expand)
         mDragHandleWrap = new LinearLayout(this);
@@ -241,6 +275,7 @@ public class PluginWorkbenchActivity extends Activity {
         LinearLayout bar = new LinearLayout(this);
         bar.setOrientation(LinearLayout.HORIZONTAL);
         bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setClickable(true);
         bar.setPadding(UiChrome.dp(this, 6), UiChrome.dp(this, 6), UiChrome.dp(this, 8), UiChrome.dp(this, 6));
         bar.setBackgroundColor(p.bgHeader);
 
@@ -327,17 +362,56 @@ public class PluginWorkbenchActivity extends Activity {
         FrameLayout stage = new FrameLayout(this);
         mWebView = new WebView(this);
         mWebView.setBackgroundColor(p.bgPaper);
+        mWebView.setFocusable(true);
+        mWebView.setFocusableInTouchMode(true);
+        mWebView.setOnTouchListener((v, ev) -> {
+            int action = ev.getActionMasked();
+            if ((action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_UP) && !v.hasFocus()) {
+                v.requestFocus();
+            }
+            return false;
+        });
         WebSettings ws = mWebView.getSettings();
         ws.setJavaScriptEnabled(true);
         ws.setDomStorageEnabled(true);
         ws.setDatabaseEnabled(false);
         ws.setAllowFileAccess(false);
-        ws.setAllowContentAccess(false);
+        ws.setAllowContentAccess(true);
         ws.setGeolocationEnabled(false);
         ws.setSupportMultipleWindows(false);
         ws.setJavaScriptCanOpenWindowsAutomatically(false);
         ws.setLoadWithOverviewMode(true);
         ws.setUseWideViewPort(true);
+        mWebView.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public boolean onShowFileChooser(WebView webView, ValueCallback<Uri[]> filePathCallback, FileChooserParams fileChooserParams) {
+                if (mFilePathCallback != null) {
+                    try { mFilePathCallback.onReceiveValue(null); } catch (Throwable ignored) {}
+                }
+                mFilePathCallback = filePathCallback;
+                try {
+                    Intent intent = new Intent(Intent.ACTION_GET_CONTENT);
+                    intent.addCategory(Intent.CATEGORY_OPENABLE);
+                    intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+                    String[] accepts = fileChooserParams != null ? fileChooserParams.getAcceptTypes() : null;
+                    String mime = (accepts != null && accepts.length == 1 && accepts[0] != null && accepts[0].contains("/"))
+                            ? accepts[0]
+                            : "*/*";
+                    intent.setType(mime);
+                    startActivityForResult(
+                            Intent.createChooser(intent, t("选择文件或图片", "Choose files or images")),
+                            REQ_FILE_CHOOSER
+                    );
+                    return true;
+                } catch (Throwable err) {
+                    if (mFilePathCallback != null) {
+                        try { mFilePathCallback.onReceiveValue(null); } catch (Throwable ignored) {}
+                        mFilePathCallback = null;
+                    }
+                    return false;
+                }
+            }
+        });
         mWebView.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest req) {
@@ -415,6 +489,7 @@ public class PluginWorkbenchActivity extends Activity {
         if (mDrawerMode) {
             int screenH = getResources().getDisplayMetrics().heightPixels;
             int sheetH = Math.max(UiChrome.dp(this, 360), Math.round(screenH * 0.84f));
+            mDrawerBaseHeight = sheetH;
             FrameLayout.LayoutParams slp = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, sheetH);
             slp.gravity = Gravity.BOTTOM;
             applySheetSurface();
@@ -423,14 +498,21 @@ public class PluginWorkbenchActivity extends Activity {
 
             if (Build.VERSION.SDK_INT >= 30) {
                 mWindowRoot.setOnApplyWindowInsetsListener((v, insets) -> {
-                    Insets bars = insets.getInsets(
-                            WindowInsets.Type.navigationBars()
-                                    | WindowInsets.Type.displayCutout()
-                                    | WindowInsets.Type.ime()
-                    );
-                    if (mDrawerMode) {
-                        mSheetContainer.setPadding(bars.left, 0, bars.right, bars.bottom);
+                    if (!mDrawerMode) return insets;
+                    Insets navBars = insets.getInsets(
+                            WindowInsets.Type.navigationBars() | WindowInsets.Type.displayCutout());
+                    int imeBottom = insets.getInsets(WindowInsets.Type.ime()).bottom;
+                    int statusTop = insets.getInsets(WindowInsets.Type.statusBars()).top;
+                    int bottomPad = Math.max(navBars.bottom, imeBottom);
+                    int targetH = imeBottom > 0
+                            ? Math.max(mDrawerBaseHeight, screenH - statusTop - UiChrome.dp(this, 8))
+                            : mDrawerBaseHeight;
+                    ViewGroup.LayoutParams rawLp = mSheetContainer.getLayoutParams();
+                    if (rawLp != null && rawLp.height != targetH) {
+                        rawLp.height = targetH;
+                        mSheetContainer.setLayoutParams(rawLp);
                     }
+                    mSheetContainer.setPadding(navBars.left, 0, navBars.right, bottomPad);
                     return WindowInsets.CONSUMED;
                 });
                 mWindowRoot.requestApplyInsets();
@@ -583,7 +665,7 @@ public class PluginWorkbenchActivity extends Activity {
         UiChrome.setIconButtonBusy(mRefreshButton, true);
         showMessage(t("正在加载编码工作台…", "Loading Coding Workbench…"));
         boolean chinese = Localize.isChinese(this);
-        String nextTarget = PluginModel.buildWorkbenchPath(mPluginId, mSessionId, mMachineId, p.dark, chinese);
+        String nextTarget = PluginModel.buildWorkbenchPath(mPluginId, mSessionId, mMachineId, p.dark, chinese, true);
         String bootUrl = "http://127.0.0.1:" + mProxyPort + "/__rb_plugin_auth/"
                 + mLoopbackSecret + "?next=" + PluginModel.urlEncode(nextTarget);
         mWebView.loadUrl(bootUrl);

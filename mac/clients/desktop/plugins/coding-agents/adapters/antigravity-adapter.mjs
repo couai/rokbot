@@ -114,6 +114,7 @@ export function createAntigravitySessionAdapter({
   let closed = false;
   let nextId = 1;
   let sessionId = null;
+  let appliedModel = null;
   let agentCapabilities = {};
   let initPromise = null;
   let activeTurn = null;
@@ -388,12 +389,22 @@ export function createAntigravitySessionAdapter({
       await ensureTransport();
       const activeSessionId = await ensureSession(opts.externalSessionId);
       const effectivePermMode = normalizePermissionMode(opts.permissionMode ?? permissionMode);
+      const effectiveModel = opts.model ?? model;
+
+      if (effectiveModel && effectiveModel !== appliedModel) {
+        await sendRequest('session/set_model', {
+          sessionId: activeSessionId,
+          modelId: effectiveModel,
+        }).then(() => {
+          appliedModel = effectiveModel;
+        }).catch(() => {});
+      }
 
       const turnState = {
         text: '',
         cancelled: false,
         permissionMode: effectivePermMode,
-        model: opts.model ?? model,
+        model: effectiveModel,
       };
       activeTurn = turnState;
 

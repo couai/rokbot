@@ -1,5 +1,6 @@
 import { app, BrowserWindow, clipboard, dialog, ipcMain, MessageChannelMain, Menu, nativeImage, nativeTheme, Notification, protocol, safeStorage, screen, session, shell, Tray } from 'electron';
 import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { readFile, mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -709,6 +710,100 @@ ipcMain.handle('rokbot-local:plugin-action', async (event, payload) => {
     String(payload?.actionId ?? ''),
     { ...(payload?.payload ?? {}), openExternal: url => shell.openExternal(url) },
   );
+});
+ipcMain.handle('rokbot-local:plugins-marketplace', async (event, payload) => {
+  if (!trusted(event, mainWindow)) throw new Error('Unexpected renderer');
+  const q = typeof payload?.q === 'string' ? payload.q : '';
+  const category = typeof payload?.category === 'string' ? payload.category : 'all';
+  if (gateway) {
+    try {
+      const qs = new URLSearchParams();
+      if (q) qs.set('q', q);
+      if (category) qs.set('category', category);
+      return await gateway.request(`/local/plugins/marketplace?${qs.toString()}`, undefined, AbortSignal.timeout(12000), 'GET');
+    } catch {}
+  }
+  const regCandidates = [
+    path.resolve(clientRoot, '../../plugins/registry/index.json'),
+    path.resolve(clientRoot, '../plugins/registry/index.json'),
+  ];
+  const regPath = regCandidates.find(p => existsSync(p));
+  if (!regPath) return { ok: true, items: [], categories: ['all', 'development', 'automation', 'productivity', 'utilities'], registries: [], errors: [] };
+  const raw = JSON.parse(await readFile(regPath, 'utf8'));
+  const installedIds = new Set((localExec ? localExec.getPlugins()?.plugins : []).map(p => p.id));
+  const ql = q.trim().toLowerCase();
+  const cl = category.trim().toLowerCase();
+  const items = (Array.isArray(raw?.plugins) ? raw.plugins : [])
+    .filter(e => (cl === 'all' || e.category === cl) && (!ql || `${e.id} ${e.name?.zh || ''} ${e.name?.en || ''} ${e.description?.zh || ''} ${e.description?.en || ''} ${(e.tags || []).join(' ')}`.toLowerCase().includes(ql)))
+    .map(e => {
+      const copy = { ...e };
+      delete copy.bundle;
+      return { ...copy, thirdParty: !e.builtin, installed: installedIds.has(e.id), installedOn: installedIds.has(e.id) && localExec ? [localExec.machineId] : [] };
+    });
+  return { ok: true, items, categories: ['all', 'development', 'automation', 'productivity', 'utilities'], registries: [{ id: 'official', name: 'RokBot Official Registry', url: 'builtin://index.json', builtin: true }], errors: [] };
+});
+ipcMain.handle('rokbot-local:plugin-install', async (event, payload) => {
+  if (!trusted(event, mainWindow)) throw new Error('Unexpected renderer');
+  const pluginId = typeof payload?.pluginId === 'string' ? payload.pluginId.trim() : '';
+  const registryUrl = typeof payload?.registryUrl === 'string' && payload.registryUrl.trim() ? payload.registryUrl.trim() : undefined;
+  const machineId = typeof payload?.machineId === 'string' && payload.machineId.trim() ? payload.machineId.trim() : (localExec?.machineId || undefined);
+  if (gateway && machineId && (!localExec || machineId !== localExec.machineId || !payload?.bundle)) {
+    try {
+      return await gateway.request('/local/plugins/marketplace/install', {
+        machineId,
+        pluginId,
+        ...(registryUrl ? { registryUrl } : {}),
+        ...(payload?.bundle ? { bundle: payload.bundle } : {}),
+      }, AbortSignal.timeout(20000), 'POST');
+    } catch (err) {
+      if (!localExec) throw err;
+    }
+  }
+  if (!localExec) throw new Error(localText('本机插件管理器尚未就绪', 'Local plugin host is not ready'));
+  if (payload?.bundle?.manifest && Array.isArray(payload?.bundle?.files)) {
+    return await localExec.installPlugin({ manifest: payload.bundle.manifest, files: payload.bundle.files, source: 'inline' });
+  }
+  const modCandidates = [
+    path.resolve(clientRoot, '../../plugins/registry/marketplace.mjs'),
+    path.resolve(clientRoot, '../plugins/registry/marketplace.mjs'),
+  ];
+  const regCandidates = [
+    path.resolve(clientRoot, '../../plugins/registry/index.json'),
+    path.resolve(clientRoot, '../plugins/registry/index.json'),
+  ];
+  const exCandidates = [
+    path.resolve(clientRoot, '../../plugins/examples'),
+    path.resolve(clientRoot, '../plugins/examples'),
+  ];
+  const modPath = modCandidates.find(p => existsSync(p));
+  const regPath = regCandidates.find(p => existsSync(p));
+  if (!modPath || !regPath) throw new Error(localText('本地插件注册表未就绪', 'Local plugin registry unavailable'));
+  const { createMarketplaceManager } = await import(modPath);
+  const mgr = createMarketplaceManager({ builtinCatalogPath: regPath, examplesDir: exCandidates.find(p => existsSync(p)) || null });
+  const resolved = await mgr.resolveBundle({ pluginId, registryUrl });
+  return await localExec.installPlugin(resolved);
+});
+ipcMain.handle('rokbot-local:plugin-uninstall', async (event, payload) => {
+  if (!trusted(event, mainWindow)) throw new Error('Unexpected renderer');
+  const pluginId = typeof payload?.pluginId === 'string' ? payload.pluginId.trim() : '';
+  const machineId = typeof payload?.machineId === 'string' && payload.machineId.trim() ? payload.machineId.trim() : (localExec?.machineId || undefined);
+  if (gateway && machineId && (!localExec || machineId !== localExec.machineId)) {
+    return await gateway.request('/local/plugins/marketplace/uninstall', { machineId, pluginId }, AbortSignal.timeout(15000), 'POST');
+  }
+  if (!localExec) throw new Error(localText('本机插件管理器尚未就绪', 'Local plugin host is not ready'));
+  return await localExec.uninstallPlugin(pluginId);
+});
+ipcMain.handle('rokbot-local:plugin-registries', async (event, payload) => {
+  if (!trusted(event, mainWindow)) throw new Error('Unexpected renderer');
+  if (!gateway) throw new Error(localText('尚未连接 Host。', 'Not connected to a Host.'));
+  const action = payload?.action || 'list';
+  if (action === 'add') {
+    return await gateway.request('/local/plugins/marketplace/registries', { url: payload?.url, name: payload?.name }, AbortSignal.timeout(10000), 'POST');
+  }
+  if (action === 'remove') {
+    return await gateway.request('/local/plugins/marketplace/registries/remove', { url: payload?.url }, AbortSignal.timeout(10000), 'POST');
+  }
+  return await gateway.request('/local/plugins/marketplace/registries', undefined, AbortSignal.timeout(10000), 'GET');
 });
 ipcMain.handle('rokbot-local:plugin-open-ui', async (event, payload) => {
   if (!trusted(event, mainWindow)) throw new Error('Unexpected renderer');

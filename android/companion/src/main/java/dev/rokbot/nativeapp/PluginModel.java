@@ -32,14 +32,11 @@ final class PluginModel {
     private static final Pattern PLUGIN_COMMAND_PATH_RE = Pattern.compile(
             "^/local/plugins/([^/]+)/([^/]+)/command$"
     );
-    private static final Set<String> ALLOWED_CODING_AGENTS_FILES = new HashSet<>(Arrays.asList(
-            "",
-            "index.html",
-            "app.css",
-            "app.js",
-            "diff.js",
-            "terminal.js",
-            "tokens.css"
+    private static final Pattern PLUGIN_UI_ASSET_PATH_RE = Pattern.compile(
+            "^/plugin-ui/([a-z0-9][a-z0-9_-]{0,63})(?:/([A-Za-z0-9._/-]*))?$"
+    );
+    private static final Set<String> ALLOWED_UI_EXTS = new HashSet<>(Arrays.asList(
+            "html", "htm", "js", "mjs", "css", "json", "svg", "png", "jpg", "jpeg", "webp"
     ));
 
     static final class PluginLink {
@@ -178,15 +175,19 @@ final class PluginModel {
         }
         String m = method == null ? "" : method.toUpperCase(Locale.US);
         if ("GET".equals(m) || "HEAD".equals(m)) {
-            if ("/local/plugins".equals(rawPath) || "/local/plugins/events".equals(rawPath)) {
+            if ("/local/plugins".equals(rawPath)
+                    || "/local/plugins/events".equals(rawPath)
+                    || "/local/plugins/marketplace".equals(rawPath)) {
                 return true;
             }
-            if ("/plugin-ui/coding-agents".equals(rawPath) || "/plugin-ui/coding-agents/".equals(rawPath)) {
-                return true;
-            }
-            if (rawPath.startsWith("/plugin-ui/coding-agents/")) {
-                String rest = rawPath.substring("/plugin-ui/coding-agents/".length());
-                return ALLOWED_CODING_AGENTS_FILES.contains(rest);
+            Matcher ui = PLUGIN_UI_ASSET_PATH_RE.matcher(rawPath);
+            if (ui.matches()) {
+                String rest = ui.group(2);
+                if (rest == null || rest.isEmpty()) return true;
+                int dot = rest.lastIndexOf('.');
+                if (dot <= 0 || dot >= rest.length() - 1) return false;
+                String ext = rest.substring(dot + 1).toLowerCase(Locale.US);
+                return ALLOWED_UI_EXTS.contains(ext);
             }
             return false;
         }
@@ -203,11 +204,19 @@ final class PluginModel {
     /** Builds the relative URL passed to the loopback auth gate when opening the workbench. */
     static String buildWorkbenchPath(String pluginId, String sessionId, String machineId,
                                      boolean dark, boolean chinese) {
+        return buildWorkbenchPath(pluginId, sessionId, machineId, dark, chinese, false);
+    }
+
+    static String buildWorkbenchPath(String pluginId, String sessionId, String machineId,
+                                     boolean dark, boolean chinese, boolean embedAndroid) {
         String id = normalizePluginId(pluginId);
         if (id.isEmpty()) id = CODING_AGENTS_ID;
         StringBuilder sb = new StringBuilder();
         sb.append("/plugin-ui/").append(id).append("/?theme=").append(dark ? "dark" : "light")
                 .append("&lang=").append(chinese ? "zh" : "en");
+        if (embedAndroid) {
+            sb.append("&embed=android");
+        }
         String cleanSession = sanitizeSessionId(sessionId);
         if (!cleanSession.isEmpty()) {
             sb.append("&session=").append(urlEncode(cleanSession));

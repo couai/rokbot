@@ -19,6 +19,7 @@ import android.text.TextUtils;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewTreeObserver;
+import android.widget.EditText;
 import android.widget.TextView;
 
 import org.json.JSONArray;
@@ -206,12 +207,17 @@ final class CodingLinkCardOverlay {
                             }
                         }
                         if (chosen != null) {
+                            String branch = optCleanString(chosen, "branch", "worktreeBranch");
+                            if (branch.isEmpty()) {
+                                branch = optCleanString(chosen.optJSONObject("worktree"), "branch");
+                            }
+                            String status = optCleanString(chosen, "status");
                             sLatestSession = new SessionSummary(
-                                    chosen.optString("title", ""),
-                                    chosen.optString("engine", ""),
-                                    chosen.optString("repoName", ""),
-                                    chosen.optString("branch", chosen.optString("worktreeBranch", "")),
-                                    chosen.optString("status", "idle")
+                                    optCleanString(chosen, "title"),
+                                    optCleanString(chosen, "engine"),
+                                    optCleanString(chosen, "repoName"),
+                                    branch,
+                                    status.isEmpty() ? "idle" : status
                             );
                         }
                     }
@@ -226,6 +232,63 @@ final class CodingLinkCardOverlay {
         });
     }
 
+    private static String optCleanString(JSONObject obj, String... keys) {
+        if (obj == null || keys == null) return "";
+        for (String key : keys) {
+            if (key == null || obj.isNull(key)) continue;
+            String val = obj.optString(key, "").trim();
+            if (!val.isEmpty() && !"null".equalsIgnoreCase(val) && !"undefined".equalsIgnoreCase(val)) {
+                return val;
+            }
+        }
+        return "";
+    }
+
+    private static EditText findChatComposerInput(Activity act, View root) {
+        int screenW = act.getResources().getDisplayMetrics().widthPixels;
+        int screenH = act.getResources().getDisplayMetrics().heightPixels;
+        float density = Math.max(1f, act.getResources().getDisplayMetrics().density);
+
+        List<EditText> visibleInputs = new ArrayList<>();
+        collectVisibleEditTexts(root, visibleInputs);
+        if (visibleInputs.size() != 1) return null;
+
+        EditText candidate = visibleInputs.get(0);
+        if (candidate.getWidth() < Math.round(120f * density)) return null;
+        if (candidate.getHeight() <= 0 || candidate.getHeight() > Math.round(180f * density)) return null;
+
+        int[] loc = new int[2];
+        candidate.getLocationOnScreen(loc);
+        int top = loc[1];
+        int bottom = top + candidate.getHeight();
+        if (bottom < screenH * 0.25f || top < Math.round(100f * density)) return null;
+        if (loc[0] < 0 || loc[0] + candidate.getWidth() > screenW + Math.round(24f * density)) return null;
+
+        CharSequence hint = candidate.getHint();
+        if (hint != null) {
+            String h = hint.toString().toLowerCase(Locale.US);
+            if (h.contains("search") || h.contains("搜索") || h.contains("搜尋")
+                    || h.contains("name") || h.contains("名称") || h.contains("名稱")) {
+                return null;
+            }
+        }
+        return candidate;
+    }
+
+    private static void collectVisibleEditTexts(View v, List<EditText> out) {
+        if (v == null || v.getVisibility() != View.VISIBLE || !v.isShown()) return;
+        if (v instanceof EditText) {
+            if (v.getWidth() > 0 && v.getHeight() > 0) out.add((EditText) v);
+            return;
+        }
+        if (v instanceof ViewGroup) {
+            ViewGroup vg = (ViewGroup) v;
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                collectVisibleEditTexts(vg.getChildAt(i), out);
+            }
+        }
+    }
+
     private static void scan(Activity activity) {
         if (!Storage.isPaired(activity)) {
             releaseAll();
@@ -234,16 +297,26 @@ final class CodingLinkCardOverlay {
         View decor = activity.getWindow() != null ? activity.getWindow().getDecorView() : null;
         if (!(decor instanceof ViewGroup)) return;
 
+        // Strict active-chat conversation screen guard: never decorate Bot List or Settings screens.
+        EditText composer = findChatComposerInput(activity, decor);
+        if (composer == null) {
+            releaseAll();
+            return;
+        }
+
         float density = activity.getResources().getDisplayMetrics().density;
+        int screenW = activity.getResources().getDisplayMetrics().widthPixels;
         int screenH = activity.getResources().getDisplayMetrics().heightPixels;
         int minHeaderY = Math.round(96f * density);
-        int maxComposerY = screenH - Math.round(84f * density);
+        int[] compLoc = new int[2];
+        composer.getLocationOnScreen(compLoc);
+        int maxComposerY = Math.min(screenH - Math.round(84f * density), compLoc[1] - Math.round(4f * density));
 
         List<ViewGroup> matched = new ArrayList<>();
         List<String> matchedTitles = new ArrayList<>();
         Rect visRect = new Rect();
 
-        collectCards((ViewGroup) decor, density, minHeaderY, maxComposerY, visRect, matched, matchedTitles);
+        collectCards((ViewGroup) decor, density, screenW, minHeaderY, maxComposerY, visRect, matched, matchedTitles);
 
         // Restore any cards that scrolled off screen or ceased to match
         Iterator<Map.Entry<ViewGroup, CardEntry>> it = ACTIVE_CARDS.entrySet().iterator();
@@ -267,7 +340,7 @@ final class CodingLinkCardOverlay {
         }
     }
 
-    private static void collectCards(ViewGroup parent, float density, int minHeaderY, int maxComposerY,
+    private static void collectCards(ViewGroup parent, float density, int screenW, int minHeaderY, int maxComposerY,
                                      Rect visRect, List<ViewGroup> outViews, List<String> outTitles) {
         if (parent == null || parent.getVisibility() != View.VISIBLE) return;
 
@@ -276,7 +349,8 @@ final class CodingLinkCardOverlay {
             int h = parent.getHeight();
             float dpW = w / Math.max(1f, density);
             float dpH = h / Math.max(1f, density);
-            if (dpW >= 150f && dpW <= 390f && dpH >= 44f && dpH <= 125f) {
+            boolean hasChatMargins = w < screenW - Math.round(24f * density);
+            if (hasChatMargins && dpW >= 150f && dpW <= 390f && dpH >= 44f && dpH <= 125f) {
                 if (parent.getGlobalVisibleRect(visRect)) {
                     int topY = Math.min(visRect.top, visRect.bottom);
                     int botY = Math.max(visRect.top, visRect.bottom);
@@ -300,7 +374,7 @@ final class CodingLinkCardOverlay {
         for (int i = 0; i < parent.getChildCount(); i++) {
             View child = parent.getChildAt(i);
             if (child instanceof ViewGroup) {
-                collectCards((ViewGroup) child, density, minHeaderY, maxComposerY, visRect, outViews, outTitles);
+                collectCards((ViewGroup) child, density, screenW, minHeaderY, maxComposerY, visRect, outViews, outTitles);
             }
         }
     }

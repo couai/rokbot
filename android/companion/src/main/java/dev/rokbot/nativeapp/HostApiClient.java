@@ -915,6 +915,54 @@ public class HostApiClient {
         return requireJsonObject(res);
     }
 
+    public static JSONObject searchPluginMarketplace(Context context, String query, String category) throws Exception {
+        StringBuilder path = new StringBuilder("/local/plugins/marketplace");
+        String sep = "?";
+        if (query != null && !query.trim().isEmpty()) {
+            path.append(sep).append("q=").append(PluginModel.urlEncode(query.trim()));
+            sep = "&";
+        }
+        if (category != null && !category.trim().isEmpty() && !"all".equalsIgnoreCase(category.trim())) {
+            path.append(sep).append("category=").append(PluginModel.urlEncode(category.trim()));
+        }
+        HttpResult res = authedGet(context, path.toString());
+        return requireJsonObject(res);
+    }
+
+    public static JSONObject installMarketplacePlugin(Context context, String machineId, String pluginId, String registryUrl) throws Exception {
+        JSONObject req = new JSONObject();
+        if (machineId != null && !machineId.trim().isEmpty()) req.put("machineId", machineId.trim());
+        req.put("pluginId", PluginModel.normalizePluginId(pluginId));
+        if (registryUrl != null && !registryUrl.trim().isEmpty()) req.put("registryUrl", registryUrl.trim());
+        HttpResult res = authedPost(context, "/local/plugins/marketplace/install", req, 30000);
+        return requireJsonObject(res);
+    }
+
+    public static JSONObject uninstallMarketplacePlugin(Context context, String machineId, String pluginId) throws Exception {
+        JSONObject req = new JSONObject();
+        if (machineId != null && !machineId.trim().isEmpty()) req.put("machineId", machineId.trim());
+        req.put("pluginId", PluginModel.normalizePluginId(pluginId));
+        HttpResult res = authedPost(context, "/local/plugins/marketplace/uninstall", req, 20000);
+        return requireJsonObject(res);
+    }
+
+    public static JSONObject togglePlugin(Context context, String machineId, String pluginId, boolean enabled) throws Exception {
+        JSONObject req = new JSONObject();
+        if (machineId != null && !machineId.trim().isEmpty()) req.put("machineId", machineId.trim());
+        req.put("pluginId", PluginModel.normalizePluginId(pluginId));
+        req.put("enabled", enabled);
+        HttpResult res = authedPost(context, "/local/plugins/marketplace/toggle", req, 20000);
+        return requireJsonObject(res);
+    }
+
+    public static JSONObject addPluginRegistry(Context context, String url, String name) throws Exception {
+        JSONObject req = new JSONObject();
+        req.put("url", url != null ? url.trim() : "");
+        if (name != null && !name.trim().isEmpty()) req.put("name", name.trim());
+        HttpResult res = authedPost(context, "/local/plugins/marketplace/registries", req, 15000);
+        return requireJsonObject(res);
+    }
+
     public static JSONObject sendPluginCommand(Context context, String machineId, String pluginId,
                                                String command, JSONObject args) throws Exception {
         String cleanMachine = PluginModel.sanitizeMachineId(machineId);

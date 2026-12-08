@@ -1,0 +1,131 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://rokbot.cosfoc.com/schemas/rokbot-plugin.v1.json",
+  "title": "RokBot Desktop Plugin Manifest (v1)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["id", "name", "version", "apiVersion", "entry"],
+  "properties": {
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{1,63}$",
+      "description": "Unique lowercase plugin identifier."
+    },
+    "name": {
+      "oneOf": [
+        { "type": "string", "minLength": 1, "maxLength": 120 },
+        {
+          "type": "object",
+          "properties": {
+            "zh": { "type": "string", "minLength": 1, "maxLength": 120 },
+            "en": { "type": "string", "minLength": 1, "maxLength": 120 }
+          },
+          "additionalProperties": true
+        }
+      ]
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^\\d+\\.\\d+\\.\\d+(?:-[\\w.-]+)?$"
+    },
+    "apiVersion": {
+      "type": "integer",
+      "const": 1
+    },
+    "entry": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._/-]+\\.m?js$"
+    },
+    "description": {
+      "oneOf": [
+        { "type": "string", "maxLength": 1000 },
+        {
+          "type": "object",
+          "properties": {
+            "zh": { "type": "string", "maxLength": 1000 },
+            "en": { "type": "string", "maxLength": 1000 }
+          },
+          "additionalProperties": true
+        }
+      ]
+    },
+    "author": { "type": "string", "maxLength": 120 },
+    "homepage": { "type": "string", "maxLength": 512 },
+    "repository": { "type": "string", "maxLength": 512 },
+    "license": { "type": "string", "maxLength": 64 },
+    "category": {
+      "type": "string",
+      "enum": ["development", "automation", "productivity", "utilities", "ai", "other"]
+    },
+    "tags": {
+      "type": "array",
+      "maxItems": 16,
+      "items": { "type": "string", "minLength": 1, "maxLength": 32 }
+    },
+    "icon": { "type": "string", "maxLength": 262144 },
+    "experimental": { "type": "boolean" },
+    "platforms": {
+      "type": "array",
+      "items": { "type": "string", "enum": ["darwin", "win32", "linux"] }
+    },
+    "slot": { "type": "string", "maxLength": 64 },
+    "permissions": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "network": {
+          "type": "array",
+          "maxItems": 30,
+          "items": { "type": "string", "maxLength": 256 }
+        },
+        "filesystem": {
+          "type": "string",
+          "enum": ["none", "workspace", "profile"]
+        },
+        "shell": { "type": "boolean" }
+      }
+    },
+    "ui": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["entry"],
+      "properties": {
+        "entry": { "type": "string", "maxLength": 160 },
+        "title": {
+          "oneOf": [
+            { "type": "string", "maxLength": 120 },
+            {
+              "type": "object",
+              "properties": {
+                "zh": { "type": "string", "maxLength": 120 },
+                "en": { "type": "string", "maxLength": 120 }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "actions": {
+      "type": "array",
+      "maxItems": 16,
+      "items": {
+        "type": "object",
+        "required": ["id", "label"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1, "maxLength": 64 },
+          "label": {
+            "oneOf": [
+              { "type": "string", "maxLength": 80 },
+              { "type": "object" }
+            ]
+          },
+          "description": { "type": "string", "maxLength": 240 },
+          "tone": { "type": "string", "maxLength": 32 }
+        }
+      }
+    },
+    "settingsSchema": {
+      "oneOf": [{ "type": "object" }, { "type": "array" }]
+    }
+  }
+}

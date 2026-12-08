@@ -563,3 +563,204 @@ test('coding-workbench-entry expands in-page floating session drawer when sendCo
     ui.destroy();
   }
 });
+
+
+test('coding-workbench-entry drawer uses custom pickers with zero <select> elements', async () => {
+  const { transcript, makeEl, doc } = makeDom();
+  const mockSession = {
+    id: 'sess-noselect',
+    machineId: 'mac-1',
+    engine: 'antigravity',
+    status: 'idle',
+    title: 'Zero Native Select Check',
+    cwd: '/tmp/proj',
+    timeline: [],
+  };
+  const ui = codingEntry.installCodingWorkbenchEntry({
+    document: doc,
+    window: { location: { origin: 'https://prokbot.cosfoc.com' } },
+    locale: 'zh-CN',
+    openWorkbench: () => {},
+    getSession: async () => ({ session: mockSession, diff: { files: [] } }),
+    sendCommand: async () => ({ session: mockSession, files: [] }),
+  });
+  try {
+    const msgRow = makeEl('div');
+    msgRow.className = 'sand-transcript-row';
+    const link = makeEl('a');
+    link.setAttribute('href', 'https://prokbot.cosfoc.com/plugin-ui/coding-agents/?session=sess-noselect&machine=mac-1');
+    link.textContent = '查看工作台';
+    msgRow.appendChild(link);
+    transcript.appendChild(msgRow);
+    ui.sync();
+    await new Promise(resolve => setImmediate(resolve));
+    const card = msgRow.querySelector('[data-rokbot-coding-card="1"]');
+    assert.ok(card);
+    card.click();
+    await new Promise(resolve => setImmediate(resolve));
+    await new Promise(resolve => setImmediate(resolve));
+    const dialog = doc.body.querySelector('[role="dialog"]');
+    assert.ok(dialog);
+    assert.equal(dialog.querySelectorAll('select').length, 0, 'Drawer must contain zero native <select> elements');
+  } finally {
+    ui.destroy();
+  }
+});
+
+
+test('coding-workbench-entry injects quick-reference plugin menu on chat composer left "+" button', async () => {
+  const { makeEl, doc } = makeDom();
+  const captureClickListeners = [];
+  doc.addEventListener = (type, fn, capture) => {
+    if (type === 'click' && capture) captureClickListeners.push(fn);
+  };
+  doc.removeEventListener = (type, fn, capture) => {
+    if (type === 'click' && capture) {
+      const idx = captureClickListeners.indexOf(fn);
+      if (idx >= 0) captureClickListeners.splice(idx, 1);
+    }
+  };
+
+  // Build minimal .sand-prompt-form with .sand-prompt-attach and textarea
+  const form = makeEl('form');
+  form.className = 'sand-prompt-form';
+  const attachBtn = makeEl('button');
+  attachBtn.className = 'sand-prompt-attach';
+  attachBtn.setAttribute('aria-label', '添加附件');
+  let nativePickerOpens = 0;
+  attachBtn.click = () => {
+    const ev = {
+      target: attachBtn,
+      defaultPrevented: false,
+      preventDefault() { this.defaultPrevented = true; },
+      stopPropagation() {},
+      stopImmediatePropagation() {},
+    };
+    for (const fn of [...captureClickListeners]) fn(ev);
+    if (!ev.defaultPrevented) nativePickerOpens += 1;
+  };
+  const composerTa = makeEl('textarea');
+  composerTa.value = 'Check ';
+  form.append(attachBtn, composerTa);
+  doc.body.appendChild(form);
+
+  for (const node of [form, attachBtn, composerTa]) {
+    const prevMatches = node.matches.bind(node);
+    node.matches = sel => {
+      for (const s of String(sel).split(',').map(x => x.trim())) {
+        if (s === '.sand-prompt-form' && node.classList.contains('sand-prompt-form')) return true;
+        if (s === '.sand-prompt-attach' && node.classList.contains('sand-prompt-attach')) return true;
+        if (s === 'textarea' && node.tagName === 'TEXTAREA') return true;
+        if (s === 'button' && node.tagName === 'BUTTON') return true;
+      }
+      return prevMatches(sel);
+    };
+  }
+
+  const findButtons = root => {
+    const out = [];
+    const walk = n => {
+      if (!n) return;
+      if (n.tagName === 'BUTTON') out.push(n);
+      for (const c of n.children || []) walk(c);
+    };
+    walk(root);
+    return out;
+  };
+
+  const openedUi = [];
+  const ui = codingEntry.installCodingWorkbenchEntry({
+    document: doc,
+    window: { location: { origin: 'https://prokbot.cosfoc.com' } },
+    locale: 'zh-CN',
+    openWorkbench: opts => openedUi.push(['workbench', opts]),
+    openPluginUi: (id, opts) => openedUi.push([id, opts]),
+    getPlugins: async () => ({
+      machines: [{
+        machineId: 'mac-plus-1',
+        plugins: [
+          { id: 'coding-agents', name: 'Coding Agents', enabled: true, hasUi: true },
+          { id: 'hello-world', name: { zh: 'Hello 示例插件', en: 'Hello' }, description: 'Starter', enabled: true, hasUi: true },
+        ],
+      }],
+    }),
+  });
+  await new Promise(resolve => setImmediate(resolve));
+
+  try {
+    // 1. Tapping "+" opens quick-reference plugin menu instead of native picker immediately
+    attachBtn.click();
+    assert.equal(nativePickerOpens, 0);
+    const menu = doc.body.querySelector('[data-rokbot-composer-plus-menu="1"]');
+    assert.ok(menu, 'Composer "+" menu must open');
+    assert.ok(menu.textContent.includes('照片或文件'));
+    assert.ok(menu.textContent.includes('插件'));
+    assert.ok(menu.textContent.includes('编码工作台'));
+    assert.ok(menu.textContent.includes('Hello 示例插件'));
+
+    // 2. Clicking a plugin row inserts clean @mention (never raw [@id]) + renders hyperlink strip
+    const helloBtn = findButtons(menu).find(b => b.textContent.includes('Hello 示例插件') && b.getAttribute('role') === 'menuitem');
+    assert.ok(helloBtn);
+    helloBtn.click();
+    assert.ok(composerTa.value.includes('@Hello 示例插件'));
+    assert.ok(!composerTa.value.includes('[@'), 'Must never insert raw [@...] code into composer');
+    assert.equal(doc.body.querySelector('[data-rokbot-composer-plus-menu="1"]'), null);
+
+    // 2b. Clicking the @plugin hyperlink opens plugin detail card with Remove & Settings actions
+    const mentionStrip = form.querySelector('[data-rokbot-composer-mentions="1"]');
+    assert.ok(mentionStrip, 'Must render composer mention strip');
+    const mentionPill = mentionStrip.querySelector('[data-rokbot-plugin-mention="hello-world"]');
+    assert.ok(mentionPill, 'Must render clickable @plugin hyperlink in composer');
+    mentionPill.click();
+    const detailCard = doc.body.querySelector('[data-rokbot-plugin-detail-card="1"]');
+    assert.ok(detailCard, 'Clicking @plugin hyperlink must open plugin detail card');
+    assert.ok(detailCard.textContent.includes('Starter'));
+    const removeBtn = detailCard.querySelector('[data-rokbot-pdetail-remove="1"]');
+    assert.ok(removeBtn);
+    removeBtn.click();
+    assert.ok(!composerTa.value.includes('@Hello 示例插件'));
+    assert.equal(doc.body.querySelector('[data-rokbot-plugin-detail-card="1"]'), null);
+
+    // 3. Re-open menu and click "工作台" pill for coding-agents
+    attachBtn.click();
+    const menu2 = doc.body.querySelector('[data-rokbot-composer-plus-menu="1"]');
+    const wbPill = findButtons(menu2).find(b => b.textContent === '工作台');
+    assert.ok(wbPill);
+    wbPill.click();
+    assert.equal(openedUi[0][0], 'workbench');
+
+    // 4. Re-open menu and click "照片或文件" -> bypasses capture handler and triggers native picker
+    attachBtn.click();
+    const menu3 = doc.body.querySelector('[data-rokbot-composer-plus-menu="1"]');
+    const addFileBtn = findButtons(menu3).find(b => b.textContent.includes('照片或文件'));
+    assert.ok(addFileBtn);
+    addFileBtn.click();
+    assert.equal(nativePickerOpens, 1);
+
+    // 5. Native Radix [role="menu"] attach button preserves Level-1 menu and appends 插件 subheading
+    attachBtn.setAttribute('aria-haspopup', 'menu');
+    attachBtn.setAttribute('aria-expanded', 'false');
+    const nativeMenu = makeEl('div');
+    nativeMenu.setAttribute('role', 'menu');
+    const level1Attach = makeEl('div');
+    level1Attach.setAttribute('role', 'menuitem');
+    level1Attach.textContent = '附加文件';
+    const level1Voice = makeEl('div');
+    level1Voice.setAttribute('role', 'menuitem');
+    level1Voice.textContent = '录制语音消息';
+    nativeMenu.append(level1Attach, level1Voice);
+    doc.body.appendChild(nativeMenu);
+    const prevOpens = nativePickerOpens;
+    attachBtn.click();
+    assert.equal(nativePickerOpens, prevOpens + 1, 'Must NOT block native [role="menu"] trigger');
+    await new Promise(resolve => setTimeout(resolve, 25));
+    const injected = nativeMenu.querySelector('[data-rokbot-native-plus-plugins="1"]');
+    assert.ok(injected, 'Must inject plugin section into native [role="menu"]');
+    assert.ok(nativeMenu.textContent.includes('附加文件'));
+    assert.ok(nativeMenu.textContent.includes('录制语音消息'));
+    assert.ok(injected.textContent.includes('插件'));
+    assert.ok(injected.textContent.includes('编码工作台'));
+  } finally {
+    ui.destroy();
+  }
+});

@@ -75,6 +75,13 @@ function createSvgIcon(name, size = 14, className = '') {
     add('circle', { cx: 8, cy: 8, r: 5.8 });
     add('line', { x1: 8, y1: 5.2, x2: 8, y2: 8.6 });
     add('line', { x1: 8, y1: 10.8, x2: 8.01, y2: 10.8 });
+  } else if (name === 'image') {
+    add('rect', { x: 2, y: 2.5, width: 12, height: 11, rx: 2 });
+    add('circle', { cx: 5.5, cy: 6, r: 1.1 });
+    add('polyline', { points: '3.2 12.2 6.8 8.6 9.6 11 11.4 9.2 13.5 11.5' });
+  } else if (name === 'close') {
+    add('line', { x1: 4, y1: 4, x2: 12, y2: 12 });
+    add('line', { x1: 12, y1: 4, x2: 4, y2: 12 });
   }
   return svg;
 }
@@ -84,6 +91,42 @@ const ENGINE_META = {
   claude: { id: 'claude', short: 'Claude', name: 'Claude Code' },
   codex: { id: 'codex', short: 'Codex', name: 'Codex' },
 };
+
+const MODEL_CATALOG = {
+  antigravity: [
+    { id: '', zh: '默认模型 (Auto)', en: 'Default (Auto)', descZh: '跟随 Antigravity 当前默认配置', descEn: 'Use Antigravity default model' },
+    { id: 'gemini-3.1-pro', zh: 'Gemini 3.1 Pro', en: 'Gemini 3.1 Pro', descZh: '深度推理与复杂工程', descEn: 'Deep reasoning & complex coding' },
+    { id: 'gemini-2.5-pro', zh: 'Gemini 2.5 Pro', en: 'Gemini 2.5 Pro', descZh: '均衡高质量编码', descEn: 'Balanced high-quality coding' },
+    { id: 'claude-sonnet-4-6', zh: 'Claude Sonnet 4.6', en: 'Claude Sonnet 4.6', descZh: '快速精准代码编辑', descEn: 'Fast, precise code edits' },
+    { id: 'claude-opus-4-6', zh: 'Claude Opus 4.6', en: 'Claude Opus 4.6', descZh: '架构设计与疑难排障', descEn: 'Architecture & hard debugging' },
+  ],
+  claude: [
+    { id: '', zh: '默认模型 (Auto)', en: 'Default (Auto)', descZh: '跟随 Claude CLI 默认设置', descEn: 'Use Claude CLI default' },
+    { id: 'claude-sonnet-4-6', zh: 'Claude Sonnet 4.6', en: 'Claude Sonnet 4.6', descZh: '日常开发首选', descEn: 'Best everyday coding model' },
+    { id: 'claude-opus-4-6', zh: 'Claude Opus 4.6', en: 'Claude Opus 4.6', descZh: '深度重构与复杂规划', descEn: 'Heavy refactoring & planning' },
+    { id: 'claude-haiku-4-5', zh: 'Claude Haiku 4.5', en: 'Claude Haiku 4.5', descZh: '轻量高速响应', descEn: 'Fast lightweight tasks' },
+  ],
+  codex: [
+    { id: '', zh: '默认模型 (Auto)', en: 'Default (Auto)', descZh: '跟随 Codex CLI 默认配置', descEn: 'Use Codex CLI default' },
+    { id: 'gpt-5.4', zh: 'GPT-5.4', en: 'GPT-5.4', descZh: '全能旗舰推理模型', descEn: 'Flagship reasoning & code' },
+    { id: 'gpt-5.3-codex', zh: 'GPT-5.3 Codex', en: 'GPT-5.3 Codex', descZh: '代码编辑专项优化', descEn: 'Optimized for code synthesis' },
+    { id: 'o4-mini', zh: 'o4-mini', en: 'o4-mini', descZh: '极速修复与测试', descEn: 'Fast iterative fixes' },
+  ],
+};
+
+const PERMISSION_MODES = [
+  { value: 'default', zh: 'default（危险操作需确认）', en: 'default (Ask before risky edits)' },
+  { value: 'acceptEdits', zh: 'acceptEdits（自动允许文件编辑）', en: 'acceptEdits (Auto-approve edits)' },
+  { value: 'plan', zh: 'plan（仅规划只读）', en: 'plan (Read-only planning)' },
+];
+
+const SLASH_COMMANDS = [
+  { cmd: '/review', zh: '代码审查并指出潜在问题', en: 'Review recent changes for bugs', promptZh: '请审查当前工作区的代码变更，指出潜在 bug、边界条件和可改进之处：', promptEn: 'Review recent changes for bugs, edge cases, and improvements:' },
+  { cmd: '/fix', zh: '定位并修复报错或异常', en: 'Diagnose and fix error', promptZh: '请定位并修复下面描述的问题：', promptEn: 'Diagnose and fix the following issue:' },
+  { cmd: '/test', zh: '编写并运行单元测试', en: 'Write & run tests', promptZh: '请补充相关单元测试并运行验证通过：', promptEn: 'Add unit tests and run them to verify:' },
+  { cmd: '/explain', zh: '解释模块结构与逻辑', en: 'Explain code architecture', promptZh: '请清晰解释以下文件或逻辑的工作原理：', promptEn: 'Explain how this module or logic works:' },
+  { cmd: '/diff', zh: '总结当前 Git Diff', en: 'Summarize Git diff', promptZh: '请总结当前工作区的全部 Git Diff 变更内容。', promptEn: 'Summarize all current Git diff changes in this workspace.' },
+];
 
 const HIDDEN_TIMELINE_TYPES = new Set([
   'turn_started',
@@ -399,8 +442,10 @@ function initChromeAndTheme() {
   const params = new URLSearchParams(location.search);
   const chrome = params.get('chrome') || (/\bElectron\b/i.test(navigator.userAgent || '') ? 'desktop' : 'web');
   const platform = params.get('platform') || (/(Mac|iPhone|iPad)/i.test(navigator.platform || navigator.userAgent || '') ? 'darwin' : 'other');
+  const embed = params.get('embed') || '';
   document.body.dataset.chrome = chrome;
   document.body.dataset.platform = platform;
+  if (embed) document.documentElement.dataset.embed = embed;
 
   const queryTheme = params.get('theme');
   const saved = safeStorageGet('rokbot.orca.theme');
@@ -472,13 +517,20 @@ const state = {
   selectedFilePath: new Map(),
   fileContents: new Map(),
   previewUrl: safeStorageGet('rokbot.orca.previewUrl') || 'http://localhost:3000',
+  previewActive: false,
   previewViewport: 'desktop',
   filterStatus: 'all',
   searchQuery: '',
   drafts: new Map(),
+  composerConfigBySession: new Map(),
+  attachmentsBySession: new Map(),
+  suggestState: { open: false, mode: null, query: '', startIdx: -1, items: [], activeIdx: 0 },
   questionDrafts: new Map(),
   expandedDetails: new Set(),
+  modalMachineId: null,
   modalEngine: 'claude',
+  modalModel: '',
+  modalMode: 'acceptEdits',
   dirBrowserOpen: true,
   dirBrowserData: null,
   dirBrowserLoading: false,
@@ -849,6 +901,663 @@ function makeStatusDotClass(status) {
   return 'orca-dot';
 }
 
+// --- Custom Pickers, Model/Engine Sheet, File Attachments & @ / Tools (Zero Native Selects) ---
+function getComposerConfig(session) {
+  if (!session) return { engine: 'antigravity', model: '', permissionMode: 'acceptEdits' };
+  let cfg = state.composerConfigBySession.get(session.id);
+  if (!cfg) {
+    cfg = {
+      engine: String(session.engine || 'claude').toLowerCase(),
+      model: session.model || '',
+      permissionMode: session.permissionMode || 'acceptEdits',
+    };
+    state.composerConfigBySession.set(session.id, cfg);
+  }
+  return cfg;
+}
+
+function setComposerConfig(sessionId, patch) {
+  if (!sessionId) return;
+  const cur = state.composerConfigBySession.get(sessionId) || { engine: 'claude', model: '', permissionMode: 'acceptEdits' };
+  state.composerConfigBySession.set(sessionId, { ...cur, ...patch });
+}
+
+function findModelLabel(engine, modelId) {
+  if (!modelId) return state.lang === 'zh' ? '默认模型' : 'Default';
+  const list = MODEL_CATALOG[engine] || [];
+  const hit = list.find(m => m.id === modelId);
+  if (hit) return state.lang === 'zh' ? hit.zh : hit.en;
+  return modelId;
+}
+
+function formatModelPillLabel(cfg) {
+  const engName = ENGINE_META[cfg.engine]?.name || cfg.engine || 'Agent';
+  return `${engName} · ${findModelLabel(cfg.engine, cfg.model)}`;
+}
+
+function closeCustomPicker() {
+  if (!els.pickerRoot) return;
+  els.pickerRoot.hidden = true;
+  els.pickerRoot.replaceChildren();
+}
+
+function positionPickerPanel(panel, anchorEl) {
+  if (window.innerWidth <= 860 || !anchorEl?.getBoundingClientRect) return;
+  const rect = anchorEl.getBoundingClientRect();
+  const maxW = 340;
+  const left = Math.max(12, Math.min(window.innerWidth - maxW - 12, rect.left));
+  panel.style.left = `${Math.round(left)}px`;
+  if (rect.top > window.innerHeight * 0.55) {
+    panel.style.bottom = `${Math.round(window.innerHeight - rect.top + 8)}px`;
+  } else {
+    panel.style.top = `${Math.round(rect.bottom + 8)}px`;
+  }
+}
+
+function openCustomPicker({ title, options, value, anchorEl, onSelect }) {
+  if (!els.pickerRoot) return;
+  closeCustomPicker();
+  const backdrop = document.createElement('div');
+  backdrop.className = 'orca-picker-backdrop';
+  backdrop.addEventListener('click', closeCustomPicker);
+
+  const panel = document.createElement('div');
+  panel.className = 'orca-picker-panel';
+  panel.setAttribute('role', 'listbox');
+  positionPickerPanel(panel, anchorEl);
+
+  const head = document.createElement('div');
+  head.className = 'orca-picker-head';
+  const titleEl = document.createElement('span');
+  titleEl.textContent = title || '';
+  const closeBtn = document.createElement('button');
+  closeBtn.type = 'button';
+  closeBtn.className = 'orca-icon-btn';
+  closeBtn.appendChild(createSvgIcon('close', 13));
+  closeBtn.addEventListener('click', closeCustomPicker);
+  head.append(titleEl, closeBtn);
+  panel.appendChild(head);
+
+  for (const opt of options) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    const isSel = opt.value === value;
+    btn.className = `orca-picker-opt${isSel ? ' is-selected' : ''}`;
+    btn.setAttribute('role', 'option');
+    btn.setAttribute('aria-selected', String(isSel));
+    const copy = document.createElement('span');
+    copy.className = 'orca-picker-opt-copy';
+    const tEl = document.createElement('span');
+    tEl.className = 'orca-picker-opt-title';
+    tEl.textContent = opt.label;
+    copy.appendChild(tEl);
+    if (opt.sub) {
+      const sEl = document.createElement('span');
+      sEl.className = 'orca-picker-opt-sub';
+      sEl.textContent = opt.sub;
+      copy.appendChild(sEl);
+    }
+    btn.appendChild(copy);
+    if (isSel) {
+      btn.appendChild(createSvgIcon('check', 14, 'orca-picker-check'));
+    }
+    btn.addEventListener('click', () => {
+      closeCustomPicker();
+      onSelect(opt.value, opt);
+    });
+    panel.appendChild(btn);
+  }
+
+  els.pickerRoot.append(backdrop, panel);
+  els.pickerRoot.hidden = false;
+}
+
+function openEngineModelSheet(anchorEl) {
+  const session = getSelectedSession();
+  if (!session || !els.pickerRoot) return;
+  closeCustomPicker();
+
+  const cfg = { ...getComposerConfig(session) };
+  const backdrop = document.createElement('div');
+  backdrop.className = 'orca-picker-backdrop';
+  backdrop.addEventListener('click', closeCustomPicker);
+
+  const panel = document.createElement('div');
+  panel.className = 'orca-picker-panel';
+  panel.setAttribute('role', 'dialog');
+  positionPickerPanel(panel, anchorEl);
+
+  const renderSheet = () => {
+    panel.replaceChildren();
+    const head = document.createElement('div');
+    head.className = 'orca-picker-head';
+    const titleEl = document.createElement('span');
+    titleEl.textContent = state.lang === 'zh' ? '选择引擎、模型与权限' : 'Engine, Model & Mode';
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'orca-icon-btn';
+    closeBtn.appendChild(createSvgIcon('close', 13));
+    closeBtn.addEventListener('click', closeCustomPicker);
+    head.append(titleEl, closeBtn);
+    panel.appendChild(head);
+
+    const engLbl = document.createElement('div');
+    engLbl.className = 'orca-sheet-section-lbl';
+    engLbl.textContent = state.lang === 'zh' ? '编码引擎' : 'Engine';
+    panel.appendChild(engLbl);
+
+    const engSeg = document.createElement('div');
+    engSeg.className = 'orca-segmented';
+    for (const eng of ['antigravity', 'claude', 'codex']) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = `orca-seg-btn${cfg.engine === eng ? ' is-active' : ''}`;
+      b.textContent = ENGINE_META[eng]?.name || eng;
+      b.addEventListener('click', () => {
+        cfg.engine = eng;
+        const catalog = MODEL_CATALOG[eng] || [];
+        if (cfg.model && !catalog.some(m => m.id === cfg.model)) cfg.model = '';
+        setComposerConfig(session.id, { engine: cfg.engine, model: cfg.model });
+        renderAgentPane();
+        renderSheet();
+      });
+      engSeg.appendChild(b);
+    }
+    panel.appendChild(engSeg);
+
+    const modLbl = document.createElement('div');
+    modLbl.className = 'orca-sheet-section-lbl';
+    modLbl.textContent = state.lang === 'zh' ? '模型选择' : 'Model';
+    panel.appendChild(modLbl);
+
+    for (const m of MODEL_CATALOG[cfg.engine] || []) {
+      const opt = document.createElement('button');
+      opt.type = 'button';
+      const isSel = cfg.model === m.id;
+      opt.className = `orca-picker-opt${isSel ? ' is-selected' : ''}`;
+      const copy = document.createElement('span');
+      copy.className = 'orca-picker-opt-copy';
+      const title = document.createElement('span');
+      title.className = 'orca-picker-opt-title';
+      title.textContent = state.lang === 'zh' ? m.zh : m.en;
+      const sub = document.createElement('span');
+      sub.className = 'orca-picker-opt-sub';
+      sub.textContent = state.lang === 'zh' ? m.descZh : m.descEn;
+      copy.append(title, sub);
+      opt.appendChild(copy);
+      if (isSel) opt.appendChild(createSvgIcon('check', 14, 'orca-picker-check'));
+      opt.addEventListener('click', () => {
+        cfg.model = m.id;
+        setComposerConfig(session.id, { engine: cfg.engine, model: cfg.model, permissionMode: cfg.permissionMode });
+        closeCustomPicker();
+        renderAgentPane();
+      });
+      panel.appendChild(opt);
+    }
+
+    const customRow = document.createElement('div');
+    customRow.className = 'orca-sheet-custom-row';
+    const customIn = document.createElement('input');
+    customIn.type = 'text';
+    customIn.className = 'orca-input-sm mono';
+    customIn.placeholder = state.lang === 'zh' ? '自定义模型 ID (可选)...' : 'Custom model ID...';
+    customIn.value = cfg.model || '';
+    const customApply = document.createElement('button');
+    customApply.type = 'button';
+    customApply.className = 'orca-btn orca-btn-secondary orca-btn-xs';
+    customApply.textContent = state.lang === 'zh' ? '应用' : 'Apply';
+    customApply.addEventListener('click', () => {
+      cfg.model = customIn.value.trim();
+      setComposerConfig(session.id, { engine: cfg.engine, model: cfg.model, permissionMode: cfg.permissionMode });
+      closeCustomPicker();
+      renderAgentPane();
+    });
+    customRow.append(customIn, customApply);
+    panel.appendChild(customRow);
+
+    const permLbl = document.createElement('div');
+    permLbl.className = 'orca-sheet-section-lbl';
+    permLbl.textContent = state.lang === 'zh' ? '执行权限' : 'Permission Mode';
+    panel.appendChild(permLbl);
+
+    const permSeg = document.createElement('div');
+    permSeg.className = 'orca-segmented';
+    for (const pm of ['default', 'acceptEdits', 'plan']) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = `orca-seg-btn${cfg.permissionMode === pm ? ' is-active' : ''}`;
+      b.textContent = pm;
+      b.addEventListener('click', () => {
+        cfg.permissionMode = pm;
+        setComposerConfig(session.id, { permissionMode: pm });
+        renderAgentPane();
+        renderSheet();
+      });
+      permSeg.appendChild(b);
+    }
+    panel.appendChild(permSeg);
+  };
+
+  renderSheet();
+  els.pickerRoot.append(backdrop, panel);
+  els.pickerRoot.hidden = false;
+}
+
+function getAttachments(sessionId) {
+  if (!sessionId) return [];
+  let list = state.attachmentsBySession.get(sessionId);
+  if (!list) {
+    list = [];
+    state.attachmentsBySession.set(sessionId, list);
+  }
+  return list;
+}
+
+function addAttachment(sessionId, item) {
+  if (!sessionId) return;
+  const list = getAttachments(sessionId);
+  if (item.dedupeKey && list.some(x => x.dedupeKey === item.dedupeKey)) return;
+  list.push({ id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, ...item });
+  renderComposerAttachments(sessionId);
+}
+
+function removeAttachment(sessionId, attId) {
+  const list = getAttachments(sessionId).filter(x => x.id !== attId);
+  state.attachmentsBySession.set(sessionId, list);
+  renderComposerAttachments(sessionId);
+}
+
+function renderComposerAttachments(sessionId) {
+  if (!els.composerAttachments) return;
+  const list = getAttachments(sessionId);
+  els.composerAttachments.replaceChildren();
+  if (list.length === 0) {
+    els.composerAttachments.hidden = true;
+    return;
+  }
+  els.composerAttachments.hidden = false;
+  for (const att of list) {
+    if (att.kind === 'image' && att.dataUrl) {
+      const thumb = document.createElement('div');
+      thumb.className = 'orca-att-thumb';
+      const img = document.createElement('img');
+      img.src = att.dataUrl;
+      img.alt = att.name || 'image';
+      const rm = document.createElement('button');
+      rm.type = 'button';
+      rm.className = 'orca-att-remove';
+      rm.textContent = '×';
+      rm.addEventListener('click', () => removeAttachment(sessionId, att.id));
+      thumb.append(img, rm);
+      els.composerAttachments.appendChild(thumb);
+    } else if (att.kind === 'plugin') {
+      const chip = document.createElement('div');
+      chip.className = 'orca-att-chip is-plugin';
+      chip.title = att.pluginMeta?.description || att.label || att.pluginId || 'plugin';
+      const icon = createSvgIcon('terminal', 13);
+      const lbl = document.createElement('span');
+      lbl.className = 'orca-att-chip-label';
+      lbl.textContent = att.label || `@${att.pluginId}`;
+      const rm = document.createElement('button');
+      rm.type = 'button';
+      rm.className = 'orca-att-remove';
+      rm.textContent = '×';
+      rm.addEventListener('click', ev => {
+        ev.stopPropagation();
+        removeAttachment(sessionId, att.id);
+      });
+      chip.addEventListener('click', () => openPluginDetailPicker(sessionId, att, chip));
+      chip.append(icon, lbl, rm);
+      els.composerAttachments.appendChild(chip);
+    } else {
+      const chip = document.createElement('div');
+      chip.className = 'orca-att-chip mono';
+      const icon = createSvgIcon(att.kind === 'context' ? 'sparkles' : 'file-text', 13);
+      const lbl = document.createElement('span');
+      lbl.className = 'orca-att-chip-label';
+      lbl.textContent = att.label || att.path || att.name || 'file';
+      const rm = document.createElement('button');
+      rm.type = 'button';
+      rm.className = 'orca-att-remove';
+      rm.textContent = '×';
+      rm.addEventListener('click', () => removeAttachment(sessionId, att.id));
+      chip.append(icon, lbl, rm);
+      els.composerAttachments.appendChild(chip);
+    }
+  }
+}
+
+function openPluginDetailPicker(sessionId, att, anchorEl) {
+  const zh = state.lang === 'zh';
+  const meta = att.pluginMeta || {};
+  const pid = att.pluginId || '';
+  const desc = (typeof meta.description === 'object'
+    ? (zh ? meta.description.zh || meta.description.en : meta.description.en || meta.description.zh)
+    : meta.description) || '';
+  const uiHref = meta.ui?.entry || (pid === 'coding-agents' ? '/plugin-ui/coding-agents/' : '');
+  const options = [
+    {
+      value: 'info',
+      label: att.label || `@${pid}`,
+      sub: [pid, meta.version ? `v${meta.version}` : '', desc].filter(Boolean).join(' · '),
+    },
+    ...(uiHref ? [{
+      value: 'open-ui',
+      label: zh ? '打开插件界面' : 'Open Plugin UI',
+      sub: uiHref,
+    }] : []),
+    {
+      value: 'remove',
+      label: zh ? '移除插件引用' : 'Remove Plugin Reference',
+      sub: att.label || `@${pid}`,
+    },
+  ];
+  openCustomPicker({
+    title: zh ? `插件详情 · ${att.label || pid}` : `Plugin Details · ${att.label || pid}`,
+    value: 'info',
+    anchorEl,
+    options,
+    onSelect: val => {
+      if (val === 'open-ui' && uiHref && typeof window !== 'undefined') {
+        try { window.open(uiHref, '_blank', 'noopener'); } catch {}
+      } else if (val === 'remove') {
+        removeAttachment(sessionId, att.id);
+      }
+    },
+  });
+}
+
+async function compressImageFile(file) {
+  const rawDataUrl = await new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error('Failed to read image'));
+    reader.readAsDataURL(file);
+  });
+  if (file.size <= 160 * 1024 || typeof Image !== 'function') {
+    const comma = rawDataUrl.indexOf(',');
+    return {
+      dataUrl: rawDataUrl,
+      base64: comma >= 0 ? rawDataUrl.slice(comma + 1) : rawDataUrl,
+      mime: file.type || 'image/png',
+    };
+  }
+  return new Promise(resolve => {
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const maxDim = 1280;
+        let w = img.naturalWidth || img.width;
+        let h = img.naturalHeight || img.height;
+        if (w > maxDim || h > maxDim) {
+          const scale = maxDim / Math.max(w, h);
+          w = Math.max(1, Math.round(w * scale));
+          h = Math.max(1, Math.round(h * scale));
+        }
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(img, 0, 0, w, h);
+        const outUrl = canvas.toDataURL('image/jpeg', 0.82);
+        const comma = outUrl.indexOf(',');
+        resolve({ dataUrl: outUrl, base64: outUrl.slice(comma + 1), mime: 'image/jpeg' });
+      } catch {
+        const comma = rawDataUrl.indexOf(',');
+        resolve({ dataUrl: rawDataUrl, base64: rawDataUrl.slice(comma + 1), mime: file.type || 'image/png' });
+      }
+    };
+    img.onerror = () => {
+      const comma = rawDataUrl.indexOf(',');
+      resolve({ dataUrl: rawDataUrl, base64: rawDataUrl.slice(comma + 1), mime: file.type || 'image/png' });
+    };
+    img.src = rawDataUrl;
+  });
+}
+
+async function handleComposerFilesSelected(fileList) {
+  const session = getSelectedSession();
+  if (!session || !fileList || fileList.length === 0) return;
+  for (const file of [...fileList].slice(0, 6)) {
+    if (file.type && file.type.startsWith('image/')) {
+      try {
+        const compressed = await compressImageFile(file);
+        addAttachment(session.id, {
+          kind: 'image',
+          name: file.name || `photo-${Date.now()}.jpg`,
+          mime: compressed.mime,
+          dataUrl: compressed.dataUrl,
+          base64: compressed.base64,
+          size: compressed.base64.length,
+        });
+      } catch (err) {
+        showToast(err.message, { error: true });
+      }
+    } else {
+      if (file.size > 64 * 1024) {
+        showToast(state.lang === 'zh' ? `${file.name} 超过 64 KB，已跳过` : `${file.name} exceeds 64 KB limit`, { error: true });
+        continue;
+      }
+      const content = await file.text();
+      addAttachment(session.id, {
+        kind: 'textfile',
+        name: file.name || 'file.txt',
+        label: file.name || 'file.txt',
+        content,
+      });
+    }
+  }
+}
+
+function openComposerAddSheet(anchorEl) {
+  const session = getSelectedSession();
+  if (!session) return;
+  const zh = state.lang === 'zh';
+  const machine = state.machines.find(m => m.machineId === (session.machineId || state.selectedMachineId));
+  const extraPlugins = Array.isArray(machine?.plugins)
+    ? machine.plugins.filter(p => p && p.id && p.id !== 'coding-agents' && p.enabled !== false)
+    : [];
+  const options = [
+    { value: 'upload', label: zh ? '上传图片或本地文件' : 'Upload image or local file', sub: zh ? '支持截图、照片与源码文本附带发送' : 'Attach screenshots or text files' },
+    { value: 'mention-file', label: zh ? '引用工作区文件 (@)' : 'Reference workspace file (@)', sub: zh ? '从当前项目树搜索并插入文件引用' : 'Search & mention repo files' },
+    { value: 'ctx-diff', label: zh ? '附带当前 Git Diff (@diff)' : 'Attach Git Diff (@diff)', sub: zh ? '将未提交变更摘要随本条指令发送' : 'Include uncommitted changes summary' },
+    { value: 'ctx-terminal', label: zh ? '附带最近终端输出 (@terminal)' : 'Attach Terminal output (@terminal)', sub: zh ? '将最近命令执行日志作为上下文' : 'Include recent terminal output' },
+    { value: 'ctx-git', label: zh ? '附带最近提交历史 (@git)' : 'Attach Git log (@git)', sub: zh ? '将最近 5 次提交附带给代理' : 'Include last 5 commit subjects' },
+    ...extraPlugins.map(p => {
+      const pname = (p.name && typeof p.name === 'object') ? (zh ? (p.name.zh || p.name.en) : (p.name.en || p.name.zh)) : (p.name || p.id);
+      return {
+        value: `plugin:${p.id}`,
+        label: zh ? `引用插件：${pname}` : `Mention plugin: ${pname}`,
+        sub: p.description && typeof p.description === 'object'
+          ? (zh ? (p.description.zh || p.description.en || p.id) : (p.description.en || p.description.zh || p.id))
+          : (p.description || p.id),
+        pluginName: pname,
+      };
+    }),
+  ];
+  openCustomPicker({
+    title: zh ? '添加文件与上下文工具' : 'Add Files & Context Tools',
+    value: '',
+    anchorEl,
+    options,
+    onSelect: val => {
+      if (val === 'upload') {
+        els.composerFileInput?.click();
+      } else if (val === 'mention-file') {
+        triggerMentionInsert('@');
+      } else if (val === 'ctx-diff') {
+        addAttachment(session.id, { kind: 'context', ctxId: 'diff', dedupeKey: 'ctx:diff', label: '@diff' });
+      } else if (val === 'ctx-terminal') {
+        addAttachment(session.id, { kind: 'context', ctxId: 'terminal', dedupeKey: 'ctx:terminal', label: '@terminal' });
+      } else if (val === 'ctx-git') {
+        addAttachment(session.id, { kind: 'context', ctxId: 'git', dedupeKey: 'ctx:git', label: '@git' });
+      } else if (typeof val === 'string' && val.startsWith('plugin:')) {
+        const pid = val.slice('plugin:'.length);
+        const picked = options.find(o => o.value === val);
+        const label = picked?.pluginName || pid;
+        const meta = extraPlugins.find(p => String(p?.id || '') === pid) || null;
+        addAttachment(session.id, {
+          kind: 'plugin',
+          pluginId: pid,
+          dedupeKey: `plugin:${pid}`,
+          label: `@${label}`,
+          pluginMeta: meta,
+        });
+      }
+    },
+  });
+}
+
+function triggerMentionInsert(char) {
+  if (!els.composerInput) return;
+  const ta = els.composerInput;
+  const pos = ta.selectionStart ?? ta.value.length;
+  const before = ta.value.slice(0, pos);
+  const after = ta.value.slice(pos);
+  const needSpace = char === '@' && before.length > 0 && !/\s$/.test(before) ? ' ' : '';
+  const inserted = char === '/' ? '/' : `${needSpace}@`;
+  ta.value = `${before}${inserted}${after}`;
+  const nextPos = before.length + inserted.length;
+  ta.focus();
+  try { ta.setSelectionRange(nextPos, nextPos); } catch {}
+  const session = getSelectedSession();
+  if (session) state.drafts.set(session.id, ta.value);
+  updateComposerSuggest();
+}
+
+function hideComposerSuggest() {
+  state.suggestState = { open: false, mode: null, query: '', startIdx: -1, items: [], activeIdx: 0 };
+  if (els.composerSuggest) {
+    els.composerSuggest.hidden = true;
+    els.composerSuggest.replaceChildren();
+  }
+}
+
+function renderComposerSuggest() {
+  if (!els.composerSuggest) return;
+  const { open, items, activeIdx } = state.suggestState;
+  if (!open || items.length === 0) {
+    els.composerSuggest.hidden = true;
+    els.composerSuggest.replaceChildren();
+    return;
+  }
+  els.composerSuggest.replaceChildren();
+  items.forEach((item, idx) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `orca-suggest-item${idx === activeIdx ? ' is-active' : ''}`;
+    const main = document.createElement('span');
+    main.className = 'orca-suggest-main';
+    main.appendChild(createSvgIcon(item.icon || 'file-text', 13));
+    const title = document.createElement('span');
+    title.className = 'orca-suggest-title mono';
+    title.textContent = item.title;
+    main.appendChild(title);
+    const sub = document.createElement('span');
+    sub.className = 'orca-suggest-sub';
+    sub.textContent = item.sub || '';
+    btn.append(main, sub);
+    btn.addEventListener('mousedown', e => e.preventDefault());
+    btn.addEventListener('click', () => applySuggestItem(item));
+    els.composerSuggest.appendChild(btn);
+  });
+  els.composerSuggest.hidden = false;
+}
+
+function applySuggestItem(item) {
+  const session = getSelectedSession();
+  if (!session || !els.composerInput) return;
+  const ta = els.composerInput;
+  const { startIdx, mode } = state.suggestState;
+  const pos = ta.selectionStart ?? ta.value.length;
+  if (mode === 'slash') {
+    const zh = state.lang === 'zh';
+    ta.value = `${zh ? item.promptZh : item.promptEn} `;
+    hideComposerSuggest();
+    state.drafts.set(session.id, ta.value);
+    syncComposerHeight();
+    ta.focus();
+    return;
+  }
+  if (item.ctxId) {
+    addAttachment(session.id, { kind: 'context', ctxId: item.ctxId, dedupeKey: `ctx:${item.ctxId}`, label: item.title });
+  } else if (item.filePath) {
+    addAttachment(session.id, { kind: 'workspace-file', path: item.filePath, dedupeKey: `file:${item.filePath}`, label: `@${item.filePath}` });
+  }
+  const replacement = item.ctxId ? `${item.title} ` : `@${item.filePath} `;
+  const before = startIdx >= 0 ? ta.value.slice(0, startIdx) : ta.value;
+  const after = ta.value.slice(pos);
+  ta.value = `${before}${replacement}${after}`;
+  const nextCursor = before.length + replacement.length;
+  state.drafts.set(session.id, ta.value);
+  hideComposerSuggest();
+  syncComposerHeight();
+  ta.focus();
+  try { ta.setSelectionRange(nextCursor, nextCursor); } catch {}
+}
+
+function updateComposerSuggest() {
+  const session = getSelectedSession();
+  if (!session || !els.composerInput) {
+    hideComposerSuggest();
+    return;
+  }
+  const ta = els.composerInput;
+  const pos = ta.selectionStart ?? ta.value.length;
+  const before = ta.value.slice(0, pos);
+
+  const slashMatch = /^\/([a-zA-Z0-9_-]*)$/.exec(before.trimStart());
+  if (slashMatch) {
+    const q = slashMatch[1].toLowerCase();
+    const items = SLASH_COMMANDS
+      .filter(c => !q || c.cmd.slice(1).includes(q))
+      .map(c => ({
+        icon: 'sparkles',
+        title: c.cmd,
+        sub: state.lang === 'zh' ? c.zh : c.en,
+        promptZh: c.promptZh,
+        promptEn: c.promptEn,
+      }));
+    state.suggestState = { open: items.length > 0, mode: 'slash', query: q, startIdx: 0, items, activeIdx: 0 };
+    renderComposerSuggest();
+    return;
+  }
+
+  const atMatch = /(^|\s)@([^\s@]*)$/.exec(before);
+  if (atMatch) {
+    const q = atMatch[2].toLowerCase();
+    const startIdx = before.length - atMatch[2].length - 1;
+    const files = state.filesBySession.get(session.id);
+    if (!files && state.selectedMachineId) {
+      void loadWorkspaceFiles(state.selectedMachineId, session.id).then(() => {
+        if (state.suggestState.open && state.suggestState.mode === 'at') updateComposerSuggest();
+      });
+    }
+    const zh = state.lang === 'zh';
+    const ctxTools = [
+      { icon: 'sparkles', title: '@diff', sub: zh ? '当前 Git 变更' : 'Git diff', ctxId: 'diff' },
+      { icon: 'terminal', title: '@terminal', sub: zh ? '最近终端日志' : 'Terminal output', ctxId: 'terminal' },
+      { icon: 'git-branch', title: '@git', sub: zh ? '最近提交记录' : 'Recent commits', ctxId: 'git' },
+    ].filter(x => !q || x.title.toLowerCase().includes(q));
+
+    const fileMatches = (files || [])
+      .filter(f => f.type === 'file' && (!q || f.path.toLowerCase().includes(q)))
+      .slice(0, 12)
+      .map(f => ({
+        icon: 'file-text',
+        title: `@${f.path}`,
+        sub: zh ? '文件' : 'File',
+        filePath: f.path,
+      }));
+    const items = [...ctxTools, ...fileMatches].slice(0, 14);
+    state.suggestState = { open: items.length > 0, mode: 'at', query: q, startIdx, items, activeIdx: 0 };
+    renderComposerSuggest();
+    return;
+  }
+
+  hideComposerSuggest();
+}
+
 // --- Rendering: Top Bar, Worktree Tabs & Mobile Header ---
 function renderTopBar() {
   document.documentElement.lang = state.lang === 'zh' ? 'zh-CN' : 'en';
@@ -873,22 +1582,13 @@ function renderTopBar() {
 
   const eligible = state.machines.filter(hasCodingAgentsPlugin);
   const machinesToShow = eligible.length > 0 ? eligible : state.machines;
-  els.machineSelect.replaceChildren();
   if (machinesToShow.length === 0) {
-    const opt = document.createElement('option');
-    opt.value = '';
-    opt.textContent = t('noMachines');
-    els.machineSelect.appendChild(opt);
+    if (els.machineSelectLabel) els.machineSelectLabel.textContent = t('noMachines');
     els.machineSelect.disabled = true;
   } else {
     els.machineSelect.disabled = false;
-    for (const m of machinesToShow) {
-      const opt = document.createElement('option');
-      opt.value = m.machineId;
-      opt.textContent = m.label || m.machineId;
-      if (m.machineId === state.selectedMachineId) opt.selected = true;
-      els.machineSelect.appendChild(opt);
-    }
+    const current = machinesToShow.find(m => m.machineId === state.selectedMachineId) || machinesToShow[0];
+    if (els.machineSelectLabel) els.machineSelectLabel.textContent = current.label || current.machineId;
   }
 
   for (const btn of els.layoutSwitcher.querySelectorAll('.orca-seg-btn')) {
@@ -941,6 +1641,15 @@ function renderTopBar() {
   els.mobileHeaderTitle.textContent = activeSession
     ? (activeSession.worktreeBranch || activeSession.title || basename(activeSession.cwd))
     : t('appTitle');
+  if (els.mobileHeaderStatus) {
+    if (activeSession) {
+      els.mobileHeaderStatus.hidden = false;
+      els.mobileHeaderStatus.dataset.status = activeSession.status || 'idle';
+      els.mobileHeaderStatus.textContent = t(`statuses.${activeSession.status || 'idle'}`) || activeSession.status || '';
+    } else {
+      els.mobileHeaderStatus.hidden = true;
+    }
+  }
 }
 
 function closeTab(sessionId) {
@@ -1575,19 +2284,13 @@ function renderAgentPane() {
     els.composerReviewQueue.hidden = true;
   }
 
-  els.lblComposerEngine.textContent = t('composerEngine');
-  els.lblComposerMode.textContent = t('composerMode');
-  els.composerHint.textContent = `${MOD_KEY_LABEL}↵ ${state.lang === 'zh' ? '发送 · 随时切引擎接力' : 'Send · Handoff anytime'}`;
+  const cfg = getComposerConfig(session);
   els.composerInput.placeholder = t('composerPlaceholder');
-  els.btnSend.textContent = t('send');
-  els.btnStop.textContent = t('stop');
+  els.composerHint.textContent = `${MOD_KEY_LABEL}↵`;
+  if (els.composerModelLabel) els.composerModelLabel.textContent = formatModelPillLabel(cfg);
+  if (els.composerModeDot) els.composerModeDot.dataset.mode = cfg.permissionMode || 'default';
+  renderComposerAttachments(session.id);
 
-  if (document.activeElement !== els.composerEngine && session.engine) {
-    els.composerEngine.value = engId;
-  }
-  if (document.activeElement !== els.composerMode && session.permissionMode) {
-    els.composerMode.value = session.permissionMode;
-  }
   const draft = state.drafts.get(session.id) || '';
   if (els.composerInput.value !== draft) {
     els.composerInput.value = draft;
@@ -1652,6 +2355,17 @@ function renderFilesPanel(session) {
 function renderPreviewPanel() {
   els.btnPreviewGo.textContent = t('previewOpen');
   els.previewNote.textContent = t('previewNote');
+  if (els.previewEmptyTitle) {
+    els.previewEmptyTitle.textContent = state.lang === 'zh' ? '实时预览尚未加载' : 'Preview Idle';
+  }
+  if (els.previewEmptyDesc) {
+    els.previewEmptyDesc.textContent = state.lang === 'zh'
+      ? '在上方输入本地或局域网开发服务地址并点击「打开」即可内嵌预览。手机端访问电脑服务时请填写电脑局域网 IP。'
+      : 'Enter a dev server URL above and tap Go to preview. On mobile, use your desktop LAN IP instead of localhost.';
+  }
+  if (els.btnPreviewStart) {
+    els.btnPreviewStart.textContent = state.lang === 'zh' ? '加载当前地址' : 'Load URL';
+  }
   if (document.activeElement !== els.previewUrl) {
     els.previewUrl.value = state.previewUrl;
   }
@@ -1660,7 +2374,9 @@ function renderPreviewPanel() {
   for (const b of els.previewViewportSwitcher.querySelectorAll('.orca-seg-btn')) {
     b.classList.toggle('is-active', b.dataset.vp === state.previewViewport);
   }
-  if (els.previewFrame.src !== state.previewUrl && (state.layout === 'preview' || state.inspectorTab === 'preview')) {
+  if (els.previewEmpty) els.previewEmpty.hidden = state.previewActive;
+  els.previewFrame.hidden = !state.previewActive;
+  if (state.previewActive && els.previewFrame.src !== state.previewUrl && (state.layout === 'preview' || state.inspectorTab === 'preview')) {
     els.previewFrame.src = state.previewUrl;
   }
 }
@@ -1990,6 +2706,7 @@ async function selectSession(sessionId) {
   state.confirmDeleteSessionId = null;
   state.commitsOpen = false;
   state.userScrolledUp = false;
+  hideComposerSuggest();
   if (!state.openTabIds.includes(sessionId)) state.openTabIds.push(sessionId);
   if (window.innerWidth <= 860) state.mobilePanel = 'agent';
   renderAll();
@@ -1998,7 +2715,7 @@ async function selectSession(sessionId) {
       loadSessionDetail(state.selectedMachineId, sessionId),
       loadSessionDiff(state.selectedMachineId, sessionId),
       loadTerminalState(state.selectedMachineId, sessionId),
-      ...(state.inspectorTab === 'files' ? [loadWorkspaceFiles(state.selectedMachineId, sessionId)] : []),
+      loadWorkspaceFiles(state.selectedMachineId, sessionId),
     ]);
   }
 }
@@ -2042,31 +2759,81 @@ async function handleAnswer(questionId, answer) {
 async function handleSendPrompt(event) {
   event?.preventDefault();
   const machineId = state.selectedMachineId;
-  const sessionId = state.selectedSessionId;
+  const session = getSelectedSession();
+  const sessionId = session?.id;
   if (!machineId || !sessionId) return;
   const rawPrompt = els.composerInput.value.trim();
   const notes = getReviewNotes(sessionId);
-  if (!rawPrompt && notes.length === 0) return;
+  const atts = [...getAttachments(sessionId)];
+  if (!rawPrompt && notes.length === 0 && atts.length === 0) return;
 
-  const finalPrompt = notes.length > 0
-    ? `${formatReviewNotesPrompt(notes)}${rawPrompt ? `\n\n${rawPrompt}` : ''}`
-    : rawPrompt;
-
-  const engine = els.composerEngine.value;
-  const permissionMode = els.composerMode.value;
+  const cfg = getComposerConfig(session);
+  const engine = cfg.engine;
+  const permissionMode = cfg.permissionMode;
+  const model = cfg.model || '';
   els.btnSend.disabled = true;
 
   try {
+    const contextBlocks = [];
+    for (const att of atts) {
+      if (att.kind === 'image') {
+        const up = await sendCommand(machineId, 'files.attach', {
+          sessionId,
+          name: att.name,
+          mime: att.mime,
+          dataBase64: att.base64,
+        });
+        if (up?.path) contextBlocks.push(`[Attached image file: ${up.path}]`);
+      } else if (att.kind === 'workspace-file') {
+        contextBlocks.push(`Referenced workspace file: @${att.path}`);
+      } else if (att.kind === 'plugin') {
+        contextBlocks.push(`Referenced plugin ${att.pluginId} (${att.label || '@' + att.pluginId})`);
+      } else if (att.kind === 'textfile') {
+        contextBlocks.push(`Attached file \`${att.name}\`:\n\`\`\`\n${String(att.content || '').slice(0, 12000)}\n\`\`\``);
+      } else if (att.kind === 'context') {
+        if (att.ctxId === 'diff') {
+          const d = state.diffs.get(sessionId) || await sendCommand(machineId, 'sessions.diff', { sessionId }).catch(() => null);
+          const fList = Array.isArray(d?.files) ? d.files.map(f => `- ${f.path} (+${f.additions || 0}/-${f.deletions || 0})`).join('\n') : '';
+          if (fList) contextBlocks.push(`Current Git Diff Summary:\n${fList}`);
+        } else if (att.ctxId === 'terminal') {
+          const ts = state.terminalStates.get(sessionId) || await sendCommand(machineId, 'terminal.state', { sessionId }).catch(() => null);
+          const tail = (ts?.entries || []).slice(-12).map(e => e.text || '').join('\n').trim();
+          if (tail) contextBlocks.push(`Recent Terminal Output:\n\`\`\`\n${tail.slice(-3000)}\n\`\`\``);
+        } else if (att.ctxId === 'git') {
+          const g = await sendCommand(machineId, 'git.log', { sessionId, limit: 5 }).catch(() => null);
+          const commits = (g?.commits || []).map(c => `- ${c.shortSha || ''} ${c.subject || ''}`).join('\n');
+          if (commits) contextBlocks.push(`Recent Git Commits:\n${commits}`);
+        }
+      }
+    }
+
+    const parts = [];
+    if (notes.length > 0) parts.push(formatReviewNotesPrompt(notes));
+    if (contextBlocks.length > 0) parts.push(contextBlocks.join('\n\n'));
+    if (rawPrompt) parts.push(rawPrompt);
+    const finalPrompt = parts.join('\n\n');
+
     state.drafts.set(sessionId, '');
+    state.attachmentsBySession.set(sessionId, []);
     els.composerInput.value = '';
+    hideComposerSuggest();
+    renderComposerAttachments(sessionId);
     syncComposerHeight();
     state.userScrolledUp = false;
     clearReviewNotes(sessionId);
-    await sendCommand(machineId, 'sessions.send', { sessionId, prompt: finalPrompt, engine, permissionMode });
+    await sendCommand(machineId, 'sessions.send', {
+      sessionId,
+      prompt: finalPrompt,
+      engine,
+      permissionMode,
+      ...(model ? { model } : {}),
+    });
     await loadSessionDetail(machineId, sessionId);
   } catch (err) {
     state.drafts.set(sessionId, rawPrompt);
+    state.attachmentsBySession.set(sessionId, atts);
     els.composerInput.value = rawPrompt;
+    renderComposerAttachments(sessionId);
     syncComposerHeight();
     showToast(err.message, { error: true });
   } finally {
@@ -2263,7 +3030,7 @@ function renderDirBrowser() {
   const data = state.dirBrowserData;
   if (!state.dirBrowserOpen) return;
 
-  const machineId = els.modalMachine.value || state.selectedMachineId;
+  const machineId = state.modalMachineId || state.selectedMachineId;
 
   els.dirBrowserRoots.replaceChildren();
   if (Array.isArray(data?.roots)) {
@@ -2418,11 +3185,32 @@ async function loadDirBrowser(machineId, dir = '') {
   }
 }
 
+function syncModalPickerLabels() {
+  const zh = state.lang === 'zh';
+  const eligible = state.machines.filter(hasCodingAgentsPlugin);
+  const list = eligible.length > 0 ? eligible : state.machines;
+  const machine = list.find(m => m.machineId === state.modalMachineId) || state.machines.find(m => m.machineId === state.modalMachineId);
+  if (els.modalMachineLabel) {
+    els.modalMachineLabel.textContent = machine?.label || state.modalMachineId || (zh ? '选择设备' : 'Select Machine');
+  }
+  const catalog = MODEL_CATALOG[state.modalEngine] || MODEL_CATALOG.antigravity;
+  const modelEntry = catalog.find(m => m.id === state.modalModel) || catalog[0];
+  if (els.modalModelLabel && modelEntry) {
+    els.modalModelLabel.textContent = zh ? modelEntry.zh : modelEntry.en;
+  }
+  const modeEntry = PERMISSION_MODES.find(pm => pm.value === state.modalMode) || PERMISSION_MODES[0];
+  if (els.modalModeLabel && modeEntry) {
+    els.modalModeLabel.textContent = zh ? modeEntry.zh : modeEntry.en;
+  }
+}
+
 function openNewSessionModal({ engine = null, cwd = null, worktree = null } = {}) {
+  const zh = state.lang === 'zh';
   els.modalTitle.textContent = t('modalTitle');
   els.lblModalMachine.textContent = t('modalMachine');
   els.lblModalRepos.textContent = t('modalRepos');
   els.lblModalEngine.textContent = t('modalEngine');
+  if (els.lblModalModel) els.lblModalModel.textContent = zh ? '默认模型' : 'Model';
   els.lblModalCwd.textContent = t('modalCwd');
   els.lblModalWorktree.textContent = t('modalWorktree');
   els.modalBranch.placeholder = t('modalBranchPlaceholder');
@@ -2433,18 +3221,12 @@ function openNewSessionModal({ engine = null, cwd = null, worktree = null } = {}
   els.btnModalCreate.textContent = t('createAndStart');
   els.modalError.hidden = true;
 
-  els.modalMachine.replaceChildren();
   const eligible = state.machines.filter(hasCodingAgentsPlugin);
   const list = eligible.length > 0 ? eligible : state.machines;
-  for (const m of list) {
-    const opt = document.createElement('option');
-    opt.value = m.machineId;
-    opt.textContent = m.label || m.machineId;
-    if (m.machineId === state.selectedMachineId) opt.selected = true;
-    els.modalMachine.appendChild(opt);
-  }
+  const preferredMachine = list.find(m => m.machineId === (state.modalMachineId || state.selectedMachineId)) || list[0];
+  state.modalMachineId = preferredMachine?.machineId || state.selectedMachineId || '';
 
-  const machineId = els.modalMachine.value || state.selectedMachineId;
+  const machineId = state.modalMachineId || state.selectedMachineId;
   const repos = (machineId && state.reposByMachine.get(machineId)) || [];
   els.modalReposField.hidden = repos.length === 0;
   els.modalRepoChips.replaceChildren();
@@ -2490,6 +3272,9 @@ function openNewSessionModal({ engine = null, cwd = null, worktree = null } = {}
     const firstAvail = engines.find(e => e.available);
     if (firstAvail) state.modalEngine = firstAvail.id;
   }
+  const catalog = MODEL_CATALOG[state.modalEngine] || MODEL_CATALOG.antigravity;
+  if (state.modalModel && !catalog.some(m => m.id === state.modalModel)) state.modalModel = '';
+  syncModalPickerLabels();
   renderModalEngineCards(engines);
   els.newSessionModal.hidden = false;
   state.dirBrowserFilter = '';
@@ -2508,6 +3293,9 @@ function renderModalEngineCards(engines) {
     btn.className = `orca-modal-engine-btn${state.modalEngine === eng.id ? ' is-selected' : ''}`;
     btn.addEventListener('click', () => {
       state.modalEngine = eng.id;
+      const catalog = MODEL_CATALOG[eng.id] || [];
+      if (state.modalModel && !catalog.some(m => m.id === state.modalModel)) state.modalModel = '';
+      syncModalPickerLabels();
       renderModalEngineCards(engines);
     });
     const top = document.createElement('div');
@@ -2528,7 +3316,7 @@ function renderModalEngineCards(engines) {
 
 async function handleCreateSession(event) {
   event.preventDefault();
-  const machineId = els.modalMachine.value || state.selectedMachineId;
+  const machineId = state.modalMachineId || state.selectedMachineId;
   if (!machineId) {
     els.modalError.textContent = t('machineRequired');
     els.modalError.hidden = false;
@@ -2547,10 +3335,11 @@ async function handleCreateSession(event) {
   try {
     const res = await sendCommand(machineId, 'sessions.create', {
       engine: state.modalEngine,
+      model: state.modalModel || undefined,
       cwd,
       worktree: Boolean(els.modalWorktree.checked),
       branch: els.modalWorktree.checked ? (els.modalBranch.value.trim() || undefined) : undefined,
-      permissionMode: els.modalMode.value,
+      permissionMode: state.modalMode || 'acceptEdits',
       prompt: els.modalPrompt.value.trim() || undefined,
     });
     els.newSessionModal.hidden = true;
@@ -3079,10 +3868,10 @@ function wireResizers() {
 
 function bindDomRefs() {
   const ids = [
-    'topbar', 'btn-toggle-sidebar', 'sse-indicator', 'machine-select', 'worktree-tabs', 'btn-new-tab',
+    'topbar', 'btn-toggle-sidebar', 'sse-indicator', 'machine-select', 'machine-select-label', 'worktree-tabs', 'btn-new-tab',
     'layout-switcher', 'mode-agent', 'mode-split', 'mode-diff', 'mode-terminal', 'mode-preview',
     'btn-cmd-palette', 'btn-refresh', 'btn-theme', 'btn-lang',
-    'mobile-header', 'btn-mobile-drawer', 'mobile-sse-dot', 'mobile-header-title', 'btn-mobile-new',
+    'mobile-header', 'btn-mobile-drawer', 'mobile-sse-dot', 'mobile-header-title', 'mobile-header-status', 'btn-mobile-new',
     'btn-mobile-theme', 'btn-mobile-lang',
     'workspace', 'sidebar', 'session-search', 'status-filters', 'filter-all', 'filter-working',
     'filter-attention', 'repo-tree', 'sidebar-empty', 'engine-chips', 'btn-new-session', 'lbl-btn-new-session',
@@ -3093,29 +3882,32 @@ function bindDomRefs() {
     'center-empty', 'empty-hero-title', 'empty-hero-sub', 'empty-engine-cards', 'empty-repos-wrap',
     'lbl-recent-repos', 'empty-repo-chips', 'timeline', 'btn-scroll-bottom', 'pending-bar',
     'composer', 'composer-review-queue', 'composer-review-text', 'btn-clear-review-notes',
-    'composer-input', 'lbl-composer-engine', 'composer-engine', 'lbl-composer-mode', 'composer-mode',
-    'composer-hint', 'btn-stop', 'btn-send',
+    'composer-suggest', 'composer-attachments', 'composer-input', 'btn-composer-add',
+    'btn-composer-model', 'composer-mode-dot', 'composer-model-label', 'btn-composer-at',
+    'btn-composer-slash', 'composer-hint', 'btn-stop', 'btn-send', 'composer-file-input',
     'resizer-inspector', 'inspector-pane', 'inspector-tabs', 'subtab-diff', 'lbl-subtab-diff', 'diff-count',
     'subtab-terminal', 'terminal-run-dot', 'lbl-subtab-terminal', 'subtab-files', 'lbl-subtab-files',
     'subtab-preview', 'lbl-subtab-preview',
     'panel-diff', 'panel-terminal', 'panel-files', 'files-filter', 'btn-refresh-files',
     'files-list', 'files-viewer', 'files-empty',
     'panel-preview', 'preview-url-form', 'preview-url', 'btn-preview-go', 'btn-preview-reload',
-    'preview-viewport-switcher', 'btn-preview-external', 'preview-stage', 'preview-frame', 'preview-note',
+    'preview-viewport-switcher', 'btn-preview-external', 'preview-stage', 'preview-empty',
+    'preview-empty-title', 'preview-empty-desc', 'btn-preview-start', 'preview-frame', 'preview-note',
     'mobile-nav', 'mnav-worktrees', 'lbl-mnav-worktrees', 'mnav-agent', 'lbl-mnav-agent',
     'mnav-diff', 'mnav-diff-badge', 'lbl-mnav-diff', 'mnav-terminal', 'mnav-terminal-dot', 'lbl-mnav-terminal',
-    'new-session-modal', 'modal-title', 'btn-modal-close', 'new-session-form', 'lbl-modal-machine', 'modal-machine',
+    'new-session-modal', 'modal-title', 'btn-modal-close', 'new-session-form', 'lbl-modal-machine', 'modal-machine', 'modal-machine-label',
     'modal-repos-field', 'lbl-modal-repos', 'modal-repo-chips', 'lbl-modal-engine', 'modal-engines',
+    'lbl-modal-model', 'modal-model', 'modal-model-label',
     'lbl-modal-cwd', 'btn-toggle-dir-browser', 'btn-toggle-manual-cwd', 'modal-selected-dir',
     'modal-dir-name', 'modal-dir-git-pill', 'modal-dir-path', 'dir-browser', 'dir-browser-roots',
     'btn-dir-up', 'dir-browser-crumb', 'btn-select-current-dir', 'dir-browser-filter', 'dir-browser-list',
     'modal-cwd', 'lbl-modal-worktree', 'modal-worktree', 'modal-branch',
-    'lbl-modal-mode', 'modal-mode', 'lbl-modal-prompt', 'modal-prompt', 'modal-error',
+    'lbl-modal-mode', 'modal-mode', 'modal-mode-label', 'lbl-modal-prompt', 'modal-prompt', 'modal-error',
     'btn-modal-cancel', 'btn-modal-create',
     'import-history-modal', 'import-modal-title', 'btn-import-close', 'import-engine-filter',
     'import-filter-all', 'import-filter-agy', 'import-filter-claude', 'btn-refresh-import',
     'import-search', 'import-history-list',
-    'cmd-palette-modal', 'cmd-palette-input', 'cmd-palette-list', 'toast-root',
+    'cmd-palette-modal', 'cmd-palette-input', 'cmd-palette-list', 'picker-root', 'toast-root',
   ];
   for (const id of ids) {
     const camel = id.replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
@@ -3145,11 +3937,23 @@ function wireEvents() {
   els.btnLang.addEventListener('click', flipLang);
   els.btnMobileLang.addEventListener('click', flipLang);
 
-  els.machineSelect.addEventListener('change', async () => {
-    state.selectedMachineId = els.machineSelect.value || null;
-    state.selectedSessionId = null;
-    state.openTabIds = [];
-    await refreshMachineData(state.selectedMachineId);
+  els.machineSelect.addEventListener('click', () => {
+    const eligible = state.machines.filter(hasCodingAgentsPlugin);
+    const list = eligible.length > 0 ? eligible : state.machines;
+    if (list.length === 0) return;
+    openCustomPicker({
+      title: t('modalMachine'),
+      value: state.selectedMachineId,
+      anchorEl: els.machineSelect,
+      options: list.map(m => ({ value: m.machineId, label: m.label || m.machineId, sub: m.platform || '' })),
+      onSelect: async mid => {
+        if (!mid || mid === state.selectedMachineId) return;
+        state.selectedMachineId = mid;
+        state.selectedSessionId = null;
+        state.openTabIds = [];
+        await refreshMachineData(mid);
+      },
+    });
   });
 
   els.layoutSwitcher.addEventListener('click', e => {
@@ -3201,6 +4005,16 @@ function wireEvents() {
   els.composerInput.addEventListener('input', () => {
     if (state.selectedSessionId) state.drafts.set(state.selectedSessionId, els.composerInput.value);
     syncComposerHeight();
+    updateComposerSuggest();
+  });
+  els.composerInput.addEventListener('click', () => updateComposerSuggest());
+  els.btnComposerAdd?.addEventListener('click', () => openComposerAddSheet(els.btnComposerAdd));
+  els.btnComposerModel?.addEventListener('click', () => openEngineModelSheet(els.btnComposerModel));
+  els.btnComposerAt?.addEventListener('click', () => triggerMentionInsert('@'));
+  els.btnComposerSlash?.addEventListener('click', () => triggerMentionInsert('/'));
+  els.composerFileInput?.addEventListener('change', async () => {
+    await handleComposerFilesSelected(els.composerFileInput.files);
+    els.composerFileInput.value = '';
   });
   els.timeline.addEventListener('scroll', updateScrollBottomBtn);
   els.btnScrollBottom.addEventListener('click', () => {
@@ -3209,6 +4023,30 @@ function wireEvents() {
     els.btnScrollBottom.hidden = true;
   });
   els.composerInput.addEventListener('keydown', e => {
+    if (state.suggestState.open && state.suggestState.items.length > 0) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        state.suggestState.activeIdx = (state.suggestState.activeIdx + 1) % state.suggestState.items.length;
+        renderComposerSuggest();
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        state.suggestState.activeIdx = (state.suggestState.activeIdx - 1 + state.suggestState.items.length) % state.suggestState.items.length;
+        renderComposerSuggest();
+        return;
+      }
+      if (e.key === 'Enter' || e.key === 'Tab') {
+        e.preventDefault();
+        applySuggestItem(state.suggestState.items[state.suggestState.activeIdx]);
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        hideComposerSuggest();
+        return;
+      }
+    }
     if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
       e.preventDefault();
       handleSendPrompt();
@@ -3231,12 +4069,24 @@ function wireEvents() {
     const raw = els.previewUrl.value.trim();
     if (!raw) return;
     state.previewUrl = raw;
+    state.previewActive = true;
     safeStorageSet('rokbot.orca.previewUrl', raw);
     els.previewFrame.src = raw;
     els.btnPreviewExternal.href = raw;
+    renderPreviewPanel();
+  });
+  els.btnPreviewStart?.addEventListener('click', () => {
+    const raw = els.previewUrl.value.trim() || state.previewUrl;
+    if (!raw) return;
+    state.previewUrl = raw;
+    state.previewActive = true;
+    els.previewFrame.src = raw;
+    renderPreviewPanel();
   });
   els.btnPreviewReload.addEventListener('click', () => {
+    state.previewActive = true;
     els.previewFrame.src = state.previewUrl;
+    renderPreviewPanel();
   });
   els.previewViewportSwitcher.addEventListener('click', e => {
     const btn = e.target.closest('.orca-seg-btn');
@@ -3250,7 +4100,7 @@ function wireEvents() {
     state.dirBrowserOpen = !state.dirBrowserOpen;
     renderDirBrowser();
     if (state.dirBrowserOpen && !state.dirBrowserData) {
-      const mid = els.modalMachine.value || state.selectedMachineId;
+      const mid = state.modalMachineId || state.selectedMachineId;
       void loadDirBrowser(mid, '');
     }
   });
@@ -3262,7 +4112,7 @@ function wireEvents() {
   els.modalCwd.addEventListener('input', updateSelectedDirCard);
   els.btnDirUp.addEventListener('click', () => {
     const parent = state.dirBrowserData?.parentDir;
-    const mid = els.modalMachine.value || state.selectedMachineId;
+    const mid = state.modalMachineId || state.selectedMachineId;
     if (parent && mid) {
       state.dirBrowserFilter = '';
       els.dirBrowserFilter.value = '';
@@ -3282,11 +4132,50 @@ function wireEvents() {
   els.modalWorktree.addEventListener('change', () => {
     els.modalBranch.hidden = !els.modalWorktree.checked;
   });
-  els.modalMachine.addEventListener('change', () => {
-    const mid = els.modalMachine.value;
-    const engines = getEngines(mid).map(normalizeEngine);
-    renderModalEngineCards(engines);
-    if (state.dirBrowserOpen && mid) void loadDirBrowser(mid, '');
+  els.modalMachine.addEventListener('click', () => {
+    const eligible = state.machines.filter(hasCodingAgentsPlugin);
+    const list = eligible.length > 0 ? eligible : state.machines;
+    if (list.length === 0) return;
+    openCustomPicker({
+      title: t('modalMachine'),
+      value: state.modalMachineId,
+      anchorEl: els.modalMachine,
+      options: list.map(m => ({ value: m.machineId, label: m.label || m.machineId, sub: m.platform || '' })),
+      onSelect: mid => {
+        state.modalMachineId = mid;
+        syncModalPickerLabels();
+        const engines = getEngines(mid).map(normalizeEngine);
+        renderModalEngineCards(engines);
+        if (state.dirBrowserOpen && mid) void loadDirBrowser(mid, '');
+      },
+    });
+  });
+  els.modalModel?.addEventListener('click', () => {
+    const catalog = MODEL_CATALOG[state.modalEngine] || MODEL_CATALOG.antigravity;
+    const zh = state.lang === 'zh';
+    openCustomPicker({
+      title: zh ? '选择模型' : 'Choose Model',
+      value: state.modalModel,
+      anchorEl: els.modalModel,
+      options: catalog.map(m => ({ value: m.id, label: zh ? m.zh : m.en, sub: zh ? m.descZh : m.descEn })),
+      onSelect: modelId => {
+        state.modalModel = modelId;
+        syncModalPickerLabels();
+      },
+    });
+  });
+  els.modalMode.addEventListener('click', () => {
+    const zh = state.lang === 'zh';
+    openCustomPicker({
+      title: t('modalMode'),
+      value: state.modalMode,
+      anchorEl: els.modalMode,
+      options: PERMISSION_MODES.map(pm => ({ value: pm.value, label: zh ? pm.zh : pm.en })),
+      onSelect: mode => {
+        state.modalMode = mode;
+        syncModalPickerLabels();
+      },
+    });
   });
   els.btnModalClose.addEventListener('click', () => { els.newSessionModal.hidden = true; });
   els.btnModalCancel.addEventListener('click', () => { els.newSessionModal.hidden = true; });
@@ -3358,7 +4247,9 @@ function wireEvents() {
       e.preventDefault();
       setLayout(layouts[Number(e.key) - 1]);
     } else if (e.key === 'Escape') {
-      if (state.paletteOpen) closePalette();
+      if (els.pickerRoot && !els.pickerRoot.hidden) closeCustomPicker();
+      else if (state.suggestState.open) hideComposerSuggest();
+      else if (state.paletteOpen) closePalette();
       else if (!els.importHistoryModal.hidden) els.importHistoryModal.hidden = true;
       else if (!els.newSessionModal.hidden) els.newSessionModal.hidden = true;
     }
@@ -3372,7 +4263,15 @@ function wireEvents() {
     if (typeof mq.addEventListener === 'function') mq.addEventListener('change', onSystemScheme);
   }
 
-  window.addEventListener('resize', () => renderAll());
+  // Only re-render when horizontal width changes so mobile IME height changes never dismiss focus.
+  let lastResizeWidth = window.innerWidth;
+  window.addEventListener('resize', () => {
+    const nextW = window.innerWidth;
+    if (Math.abs(nextW - lastResizeWidth) >= 2) {
+      lastResizeWidth = nextW;
+      renderAll();
+    }
+  });
   wireResizers();
 }
 

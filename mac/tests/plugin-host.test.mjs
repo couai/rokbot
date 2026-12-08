@@ -616,3 +616,65 @@ test('startNativeProvider falls back cleanly when an older Host rejects plugins 
   assert.deepEqual(attempts[2].tools.map(x => x.name), ['computer_screenshot']);
   assert.equal(attempts[2].tools[0].hints, undefined);
 });
+
+
+test('createPluginHost installs, discovers, namespaces (plg_*), serves UI assets, and uninstalls third-party plugins', async t => {
+  const profile = await mkdtemp(path.join(tmpdir(), 'rokbot-ph-3p-'));
+  t.after(() => rm(profile, { recursive: true, force: true }));
+
+  const host = createPluginHost({
+    profile,
+    factories: [],
+    onEvents: () => {},
+  });
+  await host.reload();
+  t.after(() => host.close());
+
+  const installed = await host.installPlugin({
+    manifest: {
+      id: 'quick-note',
+      apiVersion: 1,
+      version: '1.0.0',
+      name: { zh: '随手记', en: 'Quick Note' },
+      description: 'Store notes',
+      entry: 'index.mjs',
+      category: 'productivity',
+      ui: { entry: 'ui/index.html' },
+    },
+    files: [
+      {
+        path: 'index.mjs',
+        encoding: 'utf8',
+        content: `
+          export default {
+            tools: [{ name: 'add_note', description: 'Add note', inputSchema: { type: 'object', properties: {} } }],
+            async call(req) { return { status: 'done', outputJson: JSON.stringify({ output: 'noted:' + req.toolId }) }; },
+          };
+        `,
+      },
+      { path: 'ui/index.html', encoding: 'utf8', content: '<div>Quick Note</div>' },
+    ],
+  });
+  assert.equal(installed.ok, true);
+  assert.ok(host.computer.tools.some(tool => tool.name === 'plg_quick_note_add_note'));
+
+  const asset = await host.handlePluginCommand('__host__', 'plugin.ui.asset', {
+    pluginId: 'quick-note',
+    assetPath: '/',
+  });
+  assert.equal(Buffer.from(asset.contentBase64, 'base64').toString('utf8'), '<div>Quick Note</div>');
+
+  const toolResult = await host.computer.call({ toolId: 'plg_quick_note_add_note', argsJson: '{}' });
+  assert.ok(JSON.stringify(toolResult).includes('noted:add_note'));
+
+  // Re-boot a second host on the same profile to verify persisted dynamic discovery
+  const host2 = createPluginHost({ profile, factories: [], onEvents: () => {} });
+  await host2.reload();
+  t.after(() => host2.close());
+  assert.ok(host2.getSnapshot().plugins.some(p => p.id === 'quick-note' && p.thirdParty === true));
+  assert.ok(host2.computer.tools.some(tool => tool.name === 'plg_quick_note_add_note'));
+
+  const uninstalled = await host2.handlePluginCommand('__host__', 'plugin.uninstall', { pluginId: 'quick-note' });
+  assert.equal(uninstalled.ok, true);
+  assert.equal(host2.computer.tools.some(tool => tool.name === 'plg_quick_note_add_note'), false);
+});
