@@ -1,0 +1,162 @@
+# Experimental runtime patch mode (linux/amd64). Only the patch image is distributed by RokBot.
+# The original runtime is pulled directly from the pinned upstream registry.
+name: rokbot
+
+x-proxy-environment: &proxy-environment
+  HTTP_PROXY: ${HTTP_PROXY:-${http_proxy:-}}
+  HTTPS_PROXY: ${HTTPS_PROXY:-${https_proxy:-}}
+  NO_PROXY: ${NO_PROXY:-${no_proxy:-}}
+  http_proxy: ${http_proxy:-${HTTP_PROXY:-}}
+  https_proxy: ${https_proxy:-${HTTPS_PROXY:-}}
+  no_proxy: ${no_proxy:-${NO_PROXY:-}}
+
+services:
+  prepare:
+    image: ${ROKBOT_PATCH_IMAGE:?set immutable patch image digest}
+    platform: linux/amd64
+    init: true
+    restart: 'no'
+    user: '0:0'
+    entrypoint: ['python3', '/opt/rokbot/release/runtime-prepare.py']
+    environment:
+      <<: *proxy-environment
+      ROKBOT_PATCH_IMAGE: ${ROKBOT_PATCH_IMAGE:?set immutable patch image digest}
+      ROKBOT_PATCH_IMAGE_ID: ${ROKBOT_PATCH_IMAGE_ID:-}
+    volumes:
+      - type: volume
+        source: prepared
+        target: /prepared
+        volume:
+          nocopy: true
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - rokbot
+  host:
+    image: public.ecr.aws/k0i0n2g5/cursorenvironments/universal@sha256:6019a43f534e19032b9ad813aae33498fc29ecb11b78b64fe31c4ae82d35c793
+    platform: linux/amd64
+    working_dir: /opt/rokbot/app
+    entrypoint: ["/exec-daemon/node", "/opt/rokbot/app/deploy/supervisor.mjs"]
+    init: true
+    restart: unless-stopped
+    labels:
+      # prepare re-keys or re-patches the volume itself; this label recreates Host for a new release.
+      dev.rokbot.runtime-patch-revision: ${ROKBOT_PATCH_REVISION:-latest}
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    # Direct Docker socket management is not supported in runtime patch mode.
+    # Omit `user:` so the image's default user initializes the `/data` named volume without EACCES.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "${ROKBOT_LISTEN_ADDRESS:-${ROKBOT_BIND:-127.0.0.1}}:${ROKBOT_PUBLIC_PORT:-${ROKBOT_PORT:-18080}}:8000"
+      - "${ROKBOT_LISTEN_ADDRESS:-${ROKBOT_BIND:-127.0.0.1}}:${ROKBOT_WEB_PUBLIC_PORT:-${ROKBOT_WEB_PORT:-18081}}:8001"
+    environment:
+      <<: *proxy-environment
+      NODE_PATH: /opt/sand/deps:/opt/rokbot/app/artifacts/host-7891cb0/sand-host/node_modules:/opt/sand/sand-host/node_modules:/exec-daemon/node_modules
+      ROKBOT_DATA_DIR: /data
+      ROKBOT_STATE_DIR: /data/runtime
+      ROKBOT_MODEL_ENV: /data/model.env
+      ROKBOT_HOST_DATA_DIR: /data/runtime/host-data
+      ROKBOT_HOST_BIND: 127.0.0.1
+      ROKBOT_HOST_PORT: '1340'
+      ROKBOT_INTERNAL_HOST_URL: http://127.0.0.1:1340
+      ROKBOT_INTERNAL_HOST_TOKEN_FILE: /data/internal-host-token
+      ROKBOT_ORIGINAL_HOST: /opt/rokbot/app/artifacts/host-7891cb0/sand-host
+      ROKBOT_RUNTIME_DIR: /opt/rokbot/app/runtime
+      ROKBOT_RECOVERED_CORE: '1'
+      ROKBOT_TAILCAT_BINARY: /opt/rokbot/app/bin/rokbot-tailcat
+      ROKBOT_NOTIFICATION_URL: http://127.0.0.1:8000/internal/notifications
+      ROKBOT_PORT: "8000"
+      ROKBOT_WEB_PORT: "8001"
+      ROKBOT_BIND: "0.0.0.0"
+      ROKBOT_PUBLIC_URL: ${ROKBOT_PUBLIC_URL:-}
+      ROKBOT_PUBLIC_PORT: ${ROKBOT_PUBLIC_PORT:-${ROKBOT_PORT:-18080}}
+      ROKBOT_WEB_PUBLIC_URL: ${ROKBOT_WEB_PUBLIC_URL:-}
+      ROKBOT_WEB_PUBLIC_PORT: ${ROKBOT_WEB_PUBLIC_PORT:-${ROKBOT_WEB_PORT:-18081}}
+      ROKBOT_BOX_HOST: box
+      ROKBOT_BOX_IMAGE: public.ecr.aws/k0i0n2g5/cursorenvironments/universal@sha256:6019a43f534e19032b9ad813aae33498fc29ecb11b78b64fe31c4ae82d35c793
+      ROKBOT_BOX_TOKEN: ${ROKBOT_BOX_TOKEN:-local}
+      # Both viewer slots use the box's token noVNC (6081), which selects a display by ?token=N.
+      # 6080 is the image's own noVNC: fixed to :1, no token plugin, ?token=N ignored (issue #61).
+      ROKBOT_VNC_URL: ${ROKBOT_VNC_URL:-http://box:6081}
+      ROKBOT_FORK_VNC_URL: ${ROKBOT_FORK_VNC_URL:-http://box:6081}
+      # This Host runs beside the box it forwards to, so a built-in box resolves the session display
+      # itself (issue #92): it asks the shared noVNC which token it accepts. Unset for a Host that
+      # only proxies a foreign noVNC, where the tokens are not the Host's to guess.
+      ROKBOT_BOX_BUILTIN: "1"
+      ROKBOT_BOX_MANAGER_URL: ${ROKBOT_BOX_MANAGER_URL:-}
+      ROKBOT_BOX_MANAGER_TOKEN: ${ROKBOT_BOX_MANAGER_TOKEN:-}
+      ROKBOT_DEFAULT_MACHINE_ID: ${ROKBOT_DEFAULT_MACHINE_ID:-}
+      ROKBOT_ALLOW_DEVICE_MODEL_CONFIG: ${ROKBOT_ALLOW_DEVICE_MODEL_CONFIG:-1}
+      ROKBOT_TTS_ENDPOINT: ${ROKBOT_TTS_ENDPOINT:-}
+      ROKBOT_TTS_API_KEY: ${ROKBOT_TTS_API_KEY:-}
+      ROKBOT_TTS_MODEL: ${ROKBOT_TTS_MODEL:-}
+      ROKBOT_TTS_VOICE: ${ROKBOT_TTS_VOICE:-}
+      ROKBOT_TTS_FORMAT: ${ROKBOT_TTS_FORMAT:-}
+      ROKBOT_UPDATE_DIR: ${ROKBOT_UPDATE_DIR:-/data/updates}
+      ROKBOT_UPDATE_UPSTREAM_ORIGIN: ${ROKBOT_UPDATE_UPSTREAM_ORIGIN:-}
+      SAND_BOX_MAX_WINDOWS: ${SAND_BOX_MAX_WINDOWS:-100}
+      TZ: ${TZ:-Asia/Singapore}
+    volumes:
+      - host-data:/data
+      - type: volume
+        source: prepared
+        target: /opt/rokbot
+        read_only: true
+        volume:
+          nocopy: true
+    networks:
+      - rokbot
+    depends_on:
+      prepare:
+        condition: service_completed_successfully
+      box:
+        condition: service_started
+    stop_grace_period: 25s
+    healthcheck:
+      test: ["CMD", "/exec-daemon/node", "deploy/healthcheck.mjs"]
+      interval: 15s
+      timeout: 15s
+      start_period: 90s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  box:
+    image: public.ecr.aws/k0i0n2g5/cursorenvironments/universal@sha256:6019a43f534e19032b9ad813aae33498fc29ecb11b78b64fe31c4ae82d35c793
+    platform: linux/amd64
+    restart: unless-stopped
+    # /usr/local/bin/start-sand-box requires default container privileges to start X11/VNC/box user services.
+    shm_size: ${ROKBOT_BOX_SHM_SIZE:-1gb}
+    mem_limit: ${ROKBOT_BOX_MEM_LIMIT:-0}
+    environment:
+      <<: *proxy-environment
+    volumes:
+      - box-home:/home/box
+      - box-workspace:/workspace
+    networks:
+      - rokbot
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  prepared:
+    # One volume per project: prepare switches `app` atomically and keeps the previous generation
+    # for rollback, so the release is not part of the volume name.
+    name: ${COMPOSE_PROJECT_NAME:-rokbot}_prepared
+  host-data:
+  box-home:
+  box-workspace:
+
+networks:
+  rokbot:
+    driver: bridge

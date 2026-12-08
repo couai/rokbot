@@ -66,6 +66,7 @@ export function createOverview({ api, status: current }) {
   const values = new Map(), crew = createCrew($('#bot-crew'), $('#hero-host'));
   // One card per navigation group (admin-routes.js); each row opens a page or tab.
   const groups = new Map();
+  const sections = [];
   for (const page of pages.filter(page => page.id !== 'overview')) {
     const key = page.group || page.label;
     if (!groups.has(key)) groups.set(key, []);
@@ -91,8 +92,21 @@ export function createOverview({ api, status: current }) {
         control.append(chevron); row.append(copyNode, control); card.append(row);
       }
     }
-    section.append(head, card); $('#overview-groups').append(section);
+    section.append(head, card);
+    sections.push(section);
   }
+  const groupList = $('#overview-groups');
+  const narrow = matchMedia('(max-width: 900px)');
+  function layoutGroups() {
+    const focused = groupList.contains(document.activeElement) ? document.activeElement : null;
+    const columns = [node('div', 'overview-column')];
+    if (!narrow.matches) columns.push(node('div', 'overview-column'));
+    sections.forEach((section, index) => columns[index % columns.length].append(section));
+    groupList.replaceChildren(...columns);
+    focused?.focus({ preventScroll: true });
+  }
+  layoutGroups();
+  narrow.addEventListener('change', layoutGroups);
   const adminSummaryViews = new Set(['apps', 'network', 'execution', 'federation', 'sharing']);
   function syncOverviewVisibility(isMember) {
     for (const section of $('#overview-groups').querySelectorAll('[data-overview-group]')) {

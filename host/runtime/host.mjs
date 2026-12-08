@@ -53,17 +53,25 @@ if (executionNode?.enabled) {
   process.env.ROKBOT_BOX_TOKEN = executionNode.token;
   if (executionNode.edgeCookie) process.env.ROKBOT_EXECUTION_COOKIE = executionNode.edgeCookie;
   else delete process.env.ROKBOT_EXECUTION_COOKIE;
+} else if (/^(1|true|yes|on)$/i.test(String(process.env.ROKBOT_BOX_BUILTIN ?? ''))) {
+  // An image deployment runs beside its own box (`ROKBOT_BOX_BUILTIN=1`), so a registered default box
+  // must never take over the process-wide execution target: doing so re-identifies the built-in box as
+  // `env-execution-node` and any Bot bound to `env-local-box` resolves as unavailable and loses every
+  // box tool (issue #268). Per-Bot bindings still route each Bot to its own box.
+  delete process.env.ROKBOT_EXECUTION_URL;
 } else {
   const defaultResolved = boxRegistry.resolveConnectionForBot(null);
   if (defaultResolved.mode === 'box' && defaultResolved.connection) {
     const conn = defaultResolved.connection;
-    if (conn.executionUrl) {
+    // A built-in/synthetic entry has no execution URL of its own: promoting its host into the
+    // process-wide env would be meaningless here and is what shadowed the built-in box.
+    if (conn.executionUrl && !conn.builtin) {
       process.env.ROKBOT_EXECUTION_URL = conn.executionUrl;
       process.env.ROKBOT_BOX_HOST = conn.host;
       if (conn.token) process.env.ROKBOT_BOX_TOKEN = conn.token;
       if (conn.edgeCookie) process.env.ROKBOT_EXECUTION_COOKIE = conn.edgeCookie;
       else delete process.env.ROKBOT_EXECUTION_COOKIE;
-    } else if (conn.host) {
+    } else if (conn.host && !conn.executionUrl) {
       process.env.ROKBOT_BOX_HOST = conn.host;
       if (conn.execPort) process.env.ROKBOT_BOX_EXEC_PORT = String(conn.execPort);
       if (conn.token) process.env.ROKBOT_BOX_TOKEN = conn.token;

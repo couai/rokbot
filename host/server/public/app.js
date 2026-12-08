@@ -1,7 +1,7 @@
 import { t, localize } from './i18n.js';
 import { $, all, busy, copyText, node } from './ui.js';
 import { icon } from './icons.js';
-import { renderNavigation, markNavigation, renderPageHead, pageTitle } from './navigation.js';
+import { renderNavigation, markNavigation, renderPageHead, pageTitle, attachScrollIndicator } from './navigation.js';
 import { modules, resolve, viewsOf } from './admin-routes.js';
 import { setupPrivacy } from './privacy.js';
 import { createLoginStage } from './login.js';
@@ -80,6 +80,9 @@ async function copy(value) {
 
 const context = { api, toast, busy, act, copy, refresh: () => refresh(), navigate: target => navigate(target), status: () => state };
 renderNavigation($('#nav'));
+const navScroll = $('.nav-scroll');
+attachScrollIndicator(navScroll, navScroll, $('#nav'));
+attachScrollIndicator($('#main'), document.scrollingElement, $('#page'));
 // Every module gets its own panel inside the page body; a route shows the panels its tab lists.
 const views = {}, loading = {};
 const panelFor = id => {

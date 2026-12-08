@@ -155,6 +155,27 @@ class AdminUI(unittest.TestCase):
             (ARTIFACTS / (name + '.json')).write_text(json.dumps({**data, 'requests': self.requests},
                 ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
 
+    def test_overview_scrollbars_overlay_only_the_hovered_pane(self):
+        page = self.start()
+        sidebar_thumb = page.locator('.sidebar .scroll-thumb')
+        main_thumb = page.locator('.main .scroll-thumb')
+        for pane, thumb, other, scroller in [
+            ('#sidebar', sidebar_thumb, main_thumb, '.nav-scroll'),
+            ('#main', main_thumb, sidebar_thumb, 'html'),
+        ]:
+            page.locator(pane).hover(position={'x': 20, 'y': 20})
+            expect(thumb).to_have_css('opacity', '1')
+            expect(other).to_have_css('opacity', '0')
+            self.assertTrue(page.locator('.nav-scroll').evaluate('e => e.clientWidth === e.offsetWidth'))
+            self.assertTrue(page.evaluate('document.documentElement.clientWidth === innerWidth'))
+            bounds = thumb.bounding_box()
+            x, y = bounds['x'] + bounds['width'] / 2, bounds['y'] + bounds['height'] / 2
+            page.mouse.move(x, y)
+            page.mouse.down()
+            page.mouse.move(x, y + 60, steps=3)
+            page.mouse.up()
+            self.assertGreater(page.locator(scroller).evaluate('e => e.scrollTop'), 0)
+
     def test_split_wait_points_to_the_real_execution_editor(self):
         page = self.start(mobile=True, initial='split-wait')
         expect(page.locator('#header-health')).to_have_text('Execution node required')

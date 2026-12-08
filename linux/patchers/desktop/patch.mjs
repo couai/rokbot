@@ -3,6 +3,7 @@
 // own official Grok Bot Linux .deb (verified against pinned SHA-256 hashes).
 import { chmod, cp, mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
@@ -167,6 +168,12 @@ async function main() {
     });
     await writeFile(path.join(unpacked, 'local-client/notification-policy.mjs'), notificationPolicy);
     await cp(path.join(clientsRoot, 'shared'), path.join(unpacked, 'shared'), { recursive: true });
+    for (const sub of ['sdk', 'registry', 'examples']) {
+      const srcSub = path.join(repoRoot, 'plugins', sub);
+      if (existsSync(srcSub)) {
+        await cp(srcSub, path.join(unpacked, 'plugins', sub), { recursive: true });
+      }
+    }
     await applyRokBotLinuxAsarIcons(unpacked, repoRoot);
 
     const outputRoot = path.resolve(arg('--output') ?? path.join(linuxRoot, 'output'));

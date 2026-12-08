@@ -9,7 +9,7 @@ import { readFile, writeFile, mkdir, mkdtemp, rm, stat, lstat, cp, rmdir } from 
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
-import { createReadStream } from 'node:fs';
+import { createReadStream, existsSync } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { applyReleaseRecipes } from '../../../mac/patchers/desktop/release-recipes.mjs';
@@ -135,6 +135,12 @@ async function build() {
   await writeFile(path.join(unpacked, 'local-client/notification-policy.mjs'),
     notificationPolicy ?? await readFile(path.join(clients, 'desktop/notification-decider.mjs')));
   await cp(path.join(clients, 'shared'), path.join(unpacked, 'shared'), { recursive: true });
+  for (const sub of ['sdk', 'registry', 'examples']) {
+    const srcSub = path.join(repo, 'plugins', sub);
+    if (existsSync(srcSub)) {
+      await cp(srcSub, path.join(unpacked, 'plugins', sub), { recursive: true });
+    }
+  }
   const { icoPath, iconPngPath, rendererIconPngPath } = resolveRokBotWindowsLogoPaths(repo);
   await stageLocalClientWindowsIcons({ unpackedDir: unpacked, icoPath, iconPngPath, rendererIconPngPath });
 

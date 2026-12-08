@@ -31,6 +31,53 @@ export function markNavigation(root, page) {
   }
 }
 
+// Keep the browser in charge of scrolling. The thumb adds a mouse drag handle over the content.
+export function attachScrollIndicator(container, scroller, content) {
+  const indicator = node('div', 'scroll-indicator');
+  const thumb = node('div', 'scroll-thumb');
+  indicator.setAttribute('aria-hidden', 'true');
+  indicator.append(thumb);
+  container.prepend(indicator);
+
+  let scrollRange = 0, thumbTravel = 0;
+  function position() {
+    const offset = scrollRange > 0 ? scroller.scrollTop / scrollRange * thumbTravel : 0;
+    thumb.style.transform = `translateY(${offset}px)`;
+  }
+  function measure() {
+    const height = scroller.clientHeight;
+    scrollRange = scroller.scrollHeight - height;
+    thumb.hidden = height === 0 || scrollRange <= 0;
+    if (thumb.hidden) return;
+    const size = Math.min(height, Math.max(28, height * height / scroller.scrollHeight));
+    thumbTravel = height - size;
+    thumb.style.height = `${size}px`;
+    position();
+  }
+  const sizes = new ResizeObserver(measure);
+  sizes.observe(content);
+  sizes.observe(scroller);
+  const scrollEvents = scroller === document.scrollingElement ? document : scroller;
+  scrollEvents.addEventListener('scroll', position, { passive: true });
+  window.addEventListener('resize', measure);
+
+  let startY, startScroll;
+  thumb.addEventListener('pointerdown', event => {
+    if (event.button !== 0 || !event.isPrimary) return;
+    event.preventDefault();
+    startY = event.clientY;
+    startScroll = scroller.scrollTop;
+    thumb.setPointerCapture(event.pointerId);
+    thumb.classList.add('dragging');
+  });
+  thumb.addEventListener('pointermove', event => {
+    if (thumb.hasPointerCapture(event.pointerId) && thumbTravel > 0) {
+      scroller.scrollTop = startScroll + (event.clientY - startY) * scrollRange / thumbTravel;
+    }
+  });
+  thumb.addEventListener('lostpointercapture', () => thumb.classList.remove('dragging'));
+}
+
 /** Fills the page head: title, description and (for pages with more than one) the tab bar. */
 export function renderPageHead(root, page, tab) {
   const head = node('header', 'route-head'), copy = node('div', 'route-copy');

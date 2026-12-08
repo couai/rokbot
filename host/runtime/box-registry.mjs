@@ -41,6 +41,10 @@ export const BOX_REGISTRY_STATUSES = Object.freeze([
   'unknown',
 ]);
 const UNAVAILABLE_STATUSES = new Set(['disabled', 'stopped', 'unavailable']);
+// `unknown` means no health check has ever succeeded. A normal deployment keeps trusting it (a box may be
+// registered before it is up), but an image deployment that runs beside its own box must not let an
+// unprobed remote box take over the process-wide target and shadow the built-in box (issue #268).
+const UNPROBED_STATUSES = new Set(['unknown']);
 const SECRET_KEYS = new Set([
   'token',
   'authToken',
@@ -312,6 +316,85 @@ function tcpProbe(host, port, timeoutMs = 1500) {
   });
 }
 
+/**
+ * Synchronous probe, the blocking twin of `test()`.
+ *
+ * The default-box resolver is synchronous and `getRemoteBoxAvailable()` must stay synchronous, so an
+ * unverified default cannot be checked with `await`. A worker thread is not usable here (a blocked main
+ * thread also stalls worker startup), so the probe runs in a short-lived child process. This only ever
+ * runs while a default box still has status `unknown`, i.e. between registration and the first
+ * successful health check, and it is hard-bounded by `timeoutMs`.
+ */
+function probeEntrySync(entry, timeoutMs = 4000) {
+  const endpoint = entry?.endpoint ?? {};
+  const target = entry?.kind === 'local' && !endpoint.url
+    ? { kind: 'tcp', host: endpoint.host || '127.0.0.1', port: endpoint.execPort ?? 1337 }
+    : endpoint.url
+      ? {
+        kind: 'http',
+        url: `${String(endpoint.url).replace(/\/+$/, '')}/health`,
+        headers: {
+          ...(endpoint.token ? { authorization: `Bearer ${endpoint.token}` } : {}),
+          ...(endpoint.edgeCookie ? { cookie: endpoint.edgeCookie } : {}),
+        },
+      }
+      : null;
+  if (!target) return { ok: false, status: 'unavailable', error: 'Default box has no endpoint to probe' };
+  const script = `
+    const { kind, url, headers, host, port, timeoutMs } = JSON.parse(process.argv[1]);
+    const reply = payload => process.stdout.write(JSON.stringify(payload));
+    if (kind === 'tcp') {
+      const net = require('node:net');
+      const socket = net.connect({ host, port });
+      const done = ok => { socket.destroy(); reply(ok
+        ? { ok: true, status: 'running' }
+        : { ok: false, status: 'unavailable', error: 'Unable to connect to ' + host + ':' + port }); };
+      socket.once('connect', () => done(true));
+      socket.once('error', () => done(false));
+      socket.setTimeout(timeoutMs, () => done(false));
+    } else {
+      const client = url.startsWith('https:') ? require('node:https') : require('node:http');
+      const request = client.get(url, { headers, signal: AbortSignal.timeout(timeoutMs) }, response => {
+        let body = '';
+        response.setEncoding('utf8');
+        response.on('data', chunk => { body += chunk; });
+        response.on('end', () => {
+          let parsed = null;
+          try { parsed = JSON.parse(body); } catch { parsed = null; }
+          if (response.statusCode < 200 || response.statusCode >= 300) {
+            return reply({ ok: false, status: 'unavailable', error: 'HTTP ' + response.statusCode });
+          }
+          if (parsed?.protocol !== 'rokbot-execution/v1') {
+            return reply({ ok: false, status: 'unavailable', error: 'Unexpected box protocol' });
+          }
+          if (parsed?.ready !== true) return reply({ ok: false, status: 'starting' });
+          reply({ ok: true, status: 'running' });
+        });
+      });
+      request.on('error', error => reply({ ok: false, status: 'unavailable', error: String(error?.message ?? error) }));
+    }
+  `;
+  try {
+    const { execFileSync } = process.getBuiltinModule('node:child_process');
+    const output = execFileSync(process.execPath, ['-e', script, JSON.stringify({ ...target, timeoutMs })], {
+      timeout: timeoutMs + 2000,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    const parsed = JSON.parse(output || '{}');
+    return { ok: parsed.ok === true, status: parsed.status ?? 'unavailable', error: parsed.error ?? null };
+  } catch (error) {
+    const timedOut = error?.code === 'ETIMEDOUT' || /timed? ?out/i.test(error?.message ?? '');
+    return {
+      ok: false,
+      status: 'unavailable',
+      error: redactBoxSecrets(timedOut
+        ? `Box health check timed out after ${timeoutMs}ms`
+        : String(error?.message ?? 'Box health check failed')),
+    };
+  }
+}
+
 export class BoxRegistry {
   constructor(dataDir, { agentsRootDir = null, env = process.env, fetchImpl = globalThis.fetch, network = null } = {}) {
     this.dataDir = dataDir;
@@ -496,7 +579,9 @@ export class BoxRegistry {
       enabled,
       isDefault: shouldBeDefault,
       hasDesktop,
-      status: normalizeStatus(input.status, enabled),
+      status: enabled && this._builtinDeployment()
+        ? await this._initialStatus({ id, kind, enabled, endpoint }, input.status)
+        : normalizeStatus(input.status, enabled),
       endpoint,
       providerConfig,
       createdAt: now,
@@ -516,6 +601,24 @@ export class BoxRegistry {
     }
 
     return this.get(id);
+  }
+
+  /**
+   * The status a newly registered box starts with.
+   *
+   * A fresh entry used to be written as `unknown`, which means "no health check has ever succeeded".
+   * Registering a default box and leaving it `unknown` is what let a box nobody had ever reached become
+   * the process-wide default and shadow the built-in box (issue #268), so the first observation is taken
+   * right here: `running` when the endpoint answers, `unavailable` when it does not. An explicit status
+   * from the caller still wins, and a box that is simply not up yet still ends up `unknown` after a real
+   * attempt, so a later health check can promote it.
+   */
+  async _initialStatus(entry, requested) {
+    if (requested !== undefined && requested !== null && requested !== '') {
+      return normalizeStatus(requested, entry.enabled !== false);
+    }
+    const probe = this._probeEntrySync({ ...entry, status: 'unknown' });
+    return probe.ok ? 'running' : (probe.status === 'starting' ? 'starting' : 'unavailable');
   }
 
   /** Update an existing box entry (preserves existing secrets unless cleared or URL changed). */
@@ -635,7 +738,9 @@ export class BoxRegistry {
       kind,
       enabled: config.enabled !== false,
       isDefault,
-      status: config.enabled !== false ? 'unknown' : 'disabled',
+      status: config.enabled !== false && this._builtinDeployment()
+        ? await this._initialStatus({ id, kind, enabled: true, endpoint: { url: config.url, privateNetwork: Boolean(config.privateNetwork), token: config.token || '', edgeCookie: config.edgeCookie || '' } }, undefined)
+        : (config.enabled !== false ? 'unknown' : 'disabled'),
       endpoint: {
         url: config.url,
         privateNetwork: Boolean(config.privateNetwork),
@@ -740,8 +845,19 @@ export class BoxRegistry {
     return { ...(this.store.value.botBindings ?? {}) };
   }
 
+  /** True when this Host runs beside its own box (`ROKBOT_BOX_BUILTIN=1`, set by both image compose files). */
+  _builtinDeployment() {
+    return /^(1|true|yes|on)$/i.test(String(this.env?.ROKBOT_BOX_BUILTIN ?? ''));
+  }
+
   _builtinBox() {
-    const execUrl = String(this.env?.ROKBOT_EXECUTION_URL ?? this.env?.GROKBOT_EXECUTION_URL ?? '').trim().replace(/\/+$/, '');
+    // An image deployment (`ROKBOT_BOX_BUILTIN=1`) always runs beside its own local box. A leftover
+    // `ROKBOT_EXECUTION_URL` in the environment must not re-identify that box as `env-execution-node`:
+    // that made every Bot explicitly bound to `env-local-box` resolve as unavailable and lose all box
+    // tools (issue #268). The URL is honoured only for a Host that is not a built-in-box deployment.
+    const execUrl = this._builtinDeployment()
+      ? ''
+      : String(this.env?.ROKBOT_EXECUTION_URL ?? this.env?.GROKBOT_EXECUTION_URL ?? '').trim().replace(/\/+$/, '');
     const boxHost = String(this.env?.ROKBOT_BOX_HOST ?? this.env?.GROKBOT_BOX_HOST ?? '').trim();
     if (!execUrl && !boxHost) return null;
     const token = String(this.env?.ROKBOT_BOX_TOKEN ?? this.env?.GROKBOT_BOX_TOKEN ?? (execUrl ? '' : 'local')).trim();
@@ -827,16 +943,29 @@ export class BoxRegistry {
     // 3. Default resolution: check explicitly flagged default box first.
     const defaultEntry = this.store.value.boxes.find(item => item.isDefault === true) ?? null;
     if (defaultEntry) {
-      if (defaultEntry.enabled === false || UNAVAILABLE_STATUSES.has(defaultEntry.status)) {
-        const effectiveStatus = defaultEntry.enabled === false ? 'disabled' : defaultEntry.status;
+      // `starting` is a real observation (the endpoint answered but was not ready yet), so it is trusted
+      // the way it always was. `unknown` is not: it means no health check has ever succeeded, so it must
+      // not be handed to every Bot as the process-wide execution target. It is probed first — and only
+      // then judged — because an unprobed default that is actually healthy must keep working.
+      const probe = defaultEntry.enabled !== false && this._builtinDeployment() && UNPROBED_STATUSES.has(defaultEntry.status)
+        ? this._probeEntrySync(defaultEntry)
+        : null;
+      if (probe) this._recordProbeResult(defaultEntry.id, probe).catch(() => {});
+      const effective = probe?.entry ?? defaultEntry;
+      const unavailable = effective.enabled === false || UNAVAILABLE_STATUSES.has(effective.status)
+        || (probe !== null && !probe.ok);
+      if (unavailable) {
+        const effectiveStatus = effective.enabled === false ? 'disabled' : effective.status;
         return {
           mode: 'unavailable',
           botId: cleanBotId,
           binding: 'default',
-          entry: defaultEntry,
+          entry: effective,
           available: false,
           code: BOX_PROVIDER_CODES.BOX_UNAVAILABLE,
-          reason: `Default box "${defaultEntry.name}" (${defaultEntry.id}) is unavailable (status: ${effectiveStatus}).`,
+          reason: probe
+            ? `Default box "${effective.name}" (${effective.id}) is unreachable (status: ${effectiveStatus}${probe.error ? `: ${probe.error}` : ''}).`
+            : `Default box "${effective.name}" (${effective.id}) is unavailable (status: ${effectiveStatus}).`,
         };
       }
       return {
@@ -909,6 +1038,35 @@ export class BoxRegistry {
       code: BOX_PROVIDER_CODES.NO_BOX,
       reason: 'No execution box is registered or configured.',
     };
+  }
+
+  /**
+   * Verify a default box whose stored status is `unknown` (no health check has ever succeeded) before it
+   * is trusted. Deliberately synchronous: every caller of `resolveForBot()` / `resolveConnectionForBot()`
+   * is synchronous, and `getRemoteBoxAvailable()` must stay so. The probe is bounded and only issued when
+   * the status says "nobody has ever checked", so a steady state costs nothing.
+   */
+  _probeEntrySync(entry) {
+    const result = probeEntrySync(entry);
+    return {
+      ok: result.ok,
+      error: result.error ?? null,
+      entry: { ...entry, status: result.ok ? 'running' : result.status, ...(result.error ? { lastError: result.error } : {}) },
+    };
+  }
+
+  /** Persist a synchronous probe result the way `test()` does, without making the resolver async. */
+  async _recordProbeResult(id, probe) {
+    try {
+      await this.store.mutate(state => {
+        const target = state.boxes.find(item => item.id === id);
+        if (!target) return;
+        target.status = target.enabled === false ? 'disabled' : probe.entry.status;
+        target.lastCheckedAt = new Date().toISOString();
+        if (probe.error) target.lastError = probe.error;
+        else delete target.lastError;
+      });
+    } catch { /* the resolution result stands even if the refresh could not be written back */ }
   }
 
   /**

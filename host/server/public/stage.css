@@ -165,38 +165,50 @@ label.composer { padding-right: 22px; }
 .send-btn svg { width: 18px; height: 18px; }
 @keyframes bubble-in { from { opacity: 0; transform: translateY(6px) scale(.97); } }
 @keyframes spin { to { transform: rotate(1turn); } }
-.auth-horizon { --face: min(92vmin, 820px); position: relative; height: calc(var(--face) * .34); }
+.auth-horizon { --face: min(92vmin, 820px); position: relative; height: calc(var(--face) * .34); overflow: clip; }
 .login-face { --size: var(--face); position: absolute; top: 0; left: 50%; transform: translateX(-50%); }
 .login-face .face-eyes { top: 12%; left: 33%; width: 34%; height: 15%; }
 @media (max-height: 640px) { .auth-horizon { --face: min(80vmin, 640px); } }
 
 /* Overview header: balanced status card with compact Host illustration on the right. */
-.page.overview { gap: var(--space-6); max-width: 1040px; padding: var(--space-8) var(--space-8) 72px; }
+.page.overview { gap: var(--space-6); padding-block: var(--space-8) 72px; }
 .page.overview .page-body, .page.overview .module { gap: var(--space-6); }
 .hero {
+  --hero-spacing: var(--space-4);
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
-  grid-template-areas: "copy host" "crew crew";
-  gap: var(--space-4) var(--space-6);
+  grid-template-areas: "copy host";
+  gap: var(--hero-spacing);
   align-items: center;
-  padding: var(--space-6);
+  padding: var(--hero-spacing);
   border: var(--hairline) solid var(--sand-border-secondary-translucent);
   border-radius: var(--radius-lg);
   background: var(--sand-bg-elevated);
   box-shadow: var(--shadow-card);
 }
-.hero-copy { display: flex; flex-direction: column; gap: var(--space-2); grid-area: copy; align-self: center; min-width: 0; }
+.hero-copy { display: flex; flex-direction: column; gap: var(--space-1); grid-area: copy; align-self: center; min-width: 0; }
 .hero-title { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: var(--space-1); color: var(--sand-text-primary); font: var(--text-page-title); letter-spacing: -0.012em; overflow-wrap: anywhere; }
 .hero-usage { color: var(--sand-text-secondary); font: var(--text-secondary); font-variant-numeric: tabular-nums; }
 .hero-host { grid-area: host; align-self: center; }
-.hero-host .face { --size: 76px; box-shadow: inset calc(var(--size) * -.05) calc(var(--size) * -.07) calc(var(--size) * .14) var(--sand-face-inner-shadow), 0 calc(var(--size) * .1) calc(var(--size) * .18) calc(var(--size) * -.08) var(--sand-face-drop-shadow); }
-.crew { display: flex; flex-wrap: wrap; align-items: flex-end; gap: var(--space-3) var(--space-4); grid-area: crew; min-width: 0; padding-top: var(--space-3); border-top: var(--hairline) solid var(--sand-border-tertiary-translucent); }
+.hero-host .face { --size: 56px; box-shadow: inset calc(var(--size) * -.05) calc(var(--size) * -.07) calc(var(--size) * .14) var(--sand-face-inner-shadow), 0 calc(var(--size) * .1) calc(var(--size) * .18) calc(var(--size) * -.08) var(--sand-face-drop-shadow); }
+.crew {
+  --crew-face-size: 48px;
+  display: flex;
+  flex-wrap: wrap;
+  grid-column: 1 / -1;
+  align-items: flex-start;
+  gap: var(--hero-spacing) var(--space-4);
+  min-width: 0;
+  padding-top: var(--hero-spacing);
+  border-top: var(--hairline) solid var(--sand-border-tertiary-translucent);
+}
 .crew:empty { display: none; }
 .crew-bot { display: flex; flex-direction: column; align-items: center; gap: var(--space-2); margin: 0; }
-.crew-bot .face { --size: 48px; }
+.crew-bot .face { --size: var(--crew-face-size); }
 .crew-name { max-width: 84px; overflow: hidden; color: var(--sand-text-secondary); font: var(--text-meta); text-overflow: ellipsis; white-space: nowrap; }
-.crew-more { display: grid; place-items: center; min-width: 44px; height: 44px; margin-bottom: var(--space-6); padding: 0 var(--space-3); border-radius: var(--radius-full); background: var(--sand-bg-elevated-hover); color: var(--sand-text-secondary); font: var(--text-secondary); font-weight: var(--weight-medium); }
-.overview-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-6); align-items: start; }
+.crew-more { display: grid; place-items: center; min-width: var(--crew-face-size); height: var(--crew-face-size); padding: 0 var(--space-3); border-radius: var(--radius-full); background: var(--sand-bg-elevated-hover); color: var(--sand-text-secondary); font: var(--text-secondary); font-weight: var(--weight-medium); }
+.overview-grid { display: flex; align-items: flex-start; gap: var(--space-6); }
+.overview-column { display: flex; flex: 1; flex-direction: column; min-width: 0; gap: var(--space-6); }
 .row-icon-title { display: flex; align-items: center; gap: 10px; }
 .row-icon-title svg { flex: none; color: var(--sand-icon-tertiary); }
 .overview .row.link { min-height: 48px; }
@@ -212,18 +224,15 @@ label.composer { padding-right: 22px; }
 .usage .section-head { flex-wrap: wrap; }
 .usage-count { border-radius: 3px; cursor: help; -webkit-touch-callout: none; user-select: none; }
 .usage-count:focus-visible { outline: 2px solid var(--sand-border-focus-primary); outline-offset: 1px; }
-@media (max-width: 900px) { .overview-grid { grid-template-columns: minmax(0, 1fr); } }
 @media (max-width: 640px) {
-  .page.overview { gap: var(--space-6); padding: var(--space-4) var(--space-4) 56px; }
-  .hero { grid-template-areas: "copy host" "crew crew"; gap: var(--space-3); align-items: center; padding: var(--space-4); }
+  .page.overview { padding-block: var(--space-4) 56px; }
+  .hero { --hero-spacing: var(--space-3); }
   .hero-title { font: var(--text-heading3); font-weight: var(--weight-semibold); text-wrap: balance; }
   .hero-usage { font: var(--text-secondary); }
   .hero-host { align-self: center; }
-  .hero-host .face { --size: 56px; }
-  .crew { gap: var(--space-3); }
-  .crew-bot .face { --size: 40px; }
+  .hero-host .face { --size: 44px; }
+  .crew { --crew-face-size: 40px; column-gap: var(--space-3); }
   .crew-name { max-width: 52px; }
-  .crew-more { min-width: 40px; height: 40px; margin-bottom: var(--space-4); }
 }
 @media (prefers-reduced-motion: reduce) { .face-eyes { transition: none; } }
 

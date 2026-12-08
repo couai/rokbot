@@ -1,0 +1,80 @@
+# Build only the patch stage. Never fetch, package or publish the original Host or Box.
+name: Patch-only container
+on:
+  push:
+    tags: ['v20*']
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'host/**'
+      - 'LICENSE'
+      - 'NOTICE'
+      - 'LICENSES/**'
+      - '.github/workflows/patch-container.yml'
+permissions:
+  contents: read
+jobs:
+  patch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Unit tests for runtime preparation
+        run: python3 -m unittest discover -s host/tests -p runtime_prepare_test.py
+      - name: Build patch stage with notices
+        run: bash host/release/build-patch-image.sh
+      - name: Check patch image and preparation script
+        run: |
+          docker run --rm --network none --entrypoint python3 rokbot-patch:local /opt/rokbot/release/runtime-prepare.py --help
+          docker run --rm --network none --entrypoint sh rokbot-patch:local -c 'test ! -e /opt/rokbot/artifacts && test ! -e /opt/rokbot/seed && test -f /opt/rokbot/NOTICE'
+      - name: Check Compose configuration
+        env:
+          ROKBOT_PATCH_IMAGE: ghcr.io/example/rokbot-patch@sha256:0000000000000000000000000000000000000000000000000000000000000000
+          ROKBOT_PATCH_REVISION: ci
+        run: docker compose -f host/release/compose.runtime-patch.yaml config --quiet
+      - name: Save the tested patch image for publishing
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v20') && vars.ROKBOT_PUBLISH_PATCH_IMAGE == '1'
+        run: |
+          set -euo pipefail
+          docker save rokbot-patch:local | gzip > rokbot-patch.tar.gz
+          sha256sum rokbot-patch.tar.gz > rokbot-patch.tar.gz.sha256
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v20') && vars.ROKBOT_PUBLISH_PATCH_IMAGE == '1'
+        with:
+          name: tested-patch-image
+          path: |
+            rokbot-patch.tar.gz
+            rokbot-patch.tar.gz.sha256
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 0
+          retention-days: 1
+  publish:
+    # Explicit maintainer opt-in; fork PRs never receive registry write permissions.
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v20') && vars.ROKBOT_PUBLISH_PATCH_IMAGE == '1'
+    needs: patch
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: tested-patch-image
+      - name: Load the tested patch image
+        run: |
+          sha256sum -c rokbot-patch.tar.gz.sha256
+          docker load --input rokbot-patch.tar.gz
+      - name: Publish patch-only image
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${GITHUB_REPOSITORY,,}-patch"
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io' EXIT
+          docker tag rokbot-patch:local "$image:$GITHUB_REF_NAME"
+          docker push "$image:$GITHUB_REF_NAME"

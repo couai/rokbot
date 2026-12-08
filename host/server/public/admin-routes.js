@@ -57,11 +57,11 @@ export const pages = [
     description: '运行状态、今日用量和需要处理的事项。',
     tabs: [{ id: 'home', label: '概览', blocks: [{ view: 'overview' }] }] },
 
-  { id: 'usage', group: '日常', label: '用量统计', icon: 'chart', layout: 'wide',
+  { id: 'usage', group: '日常', label: '用量统计', icon: 'chart',
     description: '按时间、模型、服务商和 Bot 查看 Token、请求次数与花费，可导出 CSV。',
     tabs: [{ id: 'report', label: '用量统计', blocks: [{ view: 'usage' }] }] },
 
-  { id: 'tasks', group: '日常', label: '任务与互动', icon: 'tasks', layout: 'wide',
+  { id: 'tasks', group: '日常', label: '任务与互动', icon: 'tasks',
     description: '查看各 Bot 的实时任务进度与后台子任务，并按 Bot 人设配置主动互动策略。',
     tabs: [
       { id: 'board', label: '任务进度', blocks: [{ view: 'tasks', only: ['#tasks-board-section'] }] },
@@ -83,7 +83,7 @@ export const pages = [
     description: '管理开源 MCP 预置、已授权的第三方应用与自定义连接器。',
     tabs: [{ id: 'list', label: '应用', summary: 'apps', blocks: [{ view: 'apps' }] }] },
 
-  { id: 'prompts', group: 'Bot', label: '提示词', icon: 'text', layout: 'wide',
+  { id: 'prompts', group: 'Bot', label: '提示词', icon: 'text',
     description: '查看、编辑和对比 Bot 使用的系统提示词与工具说明。',
     tabs: [{ id: 'editor', label: '提示词', blocks: [{ view: 'prompts' }] }] },
 

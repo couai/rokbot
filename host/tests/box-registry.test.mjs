@@ -349,3 +349,82 @@ test('BoxRegistry lists the built-in box of the deployment and lets it be the gl
   assert.equal(withBuiltin.get('env-local-box').builtin, true);
   assert.equal(withBuiltin.get('nope'), null);
 });
+
+test('an unprobed remote default never shadows the built-in box of an image deployment (#268)', async t => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'rokbot-box-268-'));
+  const agentsDir = join(dataDir, 'host-data', 'agents');
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+
+  const env = { ROKBOT_BOX_BUILTIN: '1', ROKBOT_BOX_HOST: 'box', ROKBOT_BOX_TOKEN: TEST_TOKEN_A };
+  let registry = await loadBoxRegistry(dataDir, { agentsRootDir: agentsDir, env });
+  assert.equal(registry.builtinBox()?.id, 'env-local-box');
+
+  // Configuring an execution node registers `default-execution-node` as the default. Nothing ever
+  // answered at that endpoint, so it must not be trusted as the deployment's box.
+  await registry.syncFromExecutionNode(
+    { enabled: true, url: 'http://127.0.0.1:9', token: TEST_TOKEN_B, privateNetwork: true },
+    { id: 'default-execution-node', kind: 'remote', isDefault: true },
+  );
+  await registry.setBotBinding('bot-bound-builtin', 'env-local-box');
+
+  registry = await loadBoxRegistry(dataDir, { agentsRootDir: agentsDir, env });
+  const entry = registry.list().find(box => box.id === 'default-execution-node');
+  assert.equal(entry.isDefault, true);
+  assert.notEqual(entry.status, 'unknown', 'registration records a real observation instead of leaving `unknown`');
+
+  const defaultRes = registry.resolveForBot('bot-default');
+  assert.equal(defaultRes.available, false);
+  assert.equal(defaultRes.code, BOX_PROVIDER_CODES.BOX_UNAVAILABLE);
+  assert.match(defaultRes.reason, /unreachable|unavailable/);
+
+  // The Bot explicitly bound to the built-in box keeps all of its box tools.
+  const boundRes = registry.resolveForBot('bot-bound-builtin');
+  assert.equal(boundRes.mode, 'box');
+  assert.equal(boundRes.box.id, 'env-local-box');
+  assert.equal(boundRes.available, true);
+
+  // A leftover process-wide ROKBOT_EXECUTION_URL must not re-identify the built-in box either.
+  const withLeftoverUrl = await loadBoxRegistry(dataDir, {
+    agentsRootDir: agentsDir,
+    env: { ...env, ROKBOT_EXECUTION_URL: 'https://stale.example.test:18443' },
+  });
+  assert.equal(withLeftoverUrl.builtinBox()?.id, 'env-local-box');
+  assert.equal(withLeftoverUrl.resolveForBot('bot-bound-builtin').mode, 'box');
+
+  // A deployment that is not the image one keeps trusting a registered default, as before.
+  const plain = await loadBoxRegistry(dataDir, { agentsRootDir: agentsDir, env: {} });
+  assert.equal(plain.builtinBox(), null);
+});
+
+test('a healthy remote default still works and keeps its built-in fallback intact (#268 compatibility)', async t => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'rokbot-box-268-ok-'));
+  const agentsDir = join(dataDir, 'host-data', 'agents');
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+
+  // The probe blocks this process synchronously, so the fake box has to live in its own process:
+  // an in-process server could not answer while this thread is waiting for it.
+  const { spawn } = await import('node:child_process');
+  const port = 18931;
+  const box = spawn(process.execPath, ['-e', `
+    require('node:http').createServer((request, response) => {
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ protocol: 'rokbot-execution/v1', ready: true }));
+    }).listen(${port}, '127.0.0.1');
+  `], { stdio: 'ignore' });
+  t.after(() => box.kill());
+  await new Promise(resolveWait => setTimeout(resolveWait, 600));
+
+  const env = { ROKBOT_BOX_BUILTIN: '1', ROKBOT_BOX_HOST: 'box', ROKBOT_BOX_TOKEN: TEST_TOKEN_A };
+  let registry = await loadBoxRegistry(dataDir, { agentsRootDir: agentsDir, env });
+  await registry.syncFromExecutionNode(
+    { enabled: true, url: `http://127.0.0.1:${port}`, token: TEST_TOKEN_B, privateNetwork: true },
+    { id: 'default-execution-node', kind: 'remote', isDefault: true },
+  );
+  await registry.setBotBinding('bot-bound-builtin', 'env-local-box');
+
+  registry = await loadBoxRegistry(dataDir, { agentsRootDir: agentsDir, env });
+  const defaultRes = registry.resolveForBot('bot-default');
+  assert.equal(defaultRes.mode, 'box');
+  assert.equal(defaultRes.box.id, 'default-execution-node');
+  assert.equal(registry.resolveForBot('bot-bound-builtin').box.id, 'env-local-box');
+});
