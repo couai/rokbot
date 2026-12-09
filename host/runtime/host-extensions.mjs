@@ -6,6 +6,7 @@ import { createHarnessModelErrorMapper } from './model-errors.mjs';
 import { observeModelFetch } from './model-observation.mjs';
 import { startLocalNotifications } from './host-notifications.mjs';
 import { startLocalAutoReview } from './host-auto-review.mjs';
+import { startLocalToolPermission } from './host-local-tool-permission.mjs';
 import { createAutoApproveGate, createAutoApproveStore } from './auto-approve-rules.mjs';
 import { localTemplates } from './host-local-profile.mjs';
 import { createModelRouter } from './model-router.mjs';
@@ -211,6 +212,8 @@ export function createExtensionStarter(library, modelConfig, { boxRouter = null 
       gate: {
         blockedReason: id => apis.get('local-tool-permission')?.blockedReason?.(id),
         requiresApproval: id => apis.get('local-tool-permission')?.requiresApproval?.(id) ?? false,
+        authorize: (scope, request) => apis.get('local-tool-permission')?.authorize?.(scope, request),
+        completeScope: scope => apis.get('local-tool-permission')?.completeScope?.(scope),
       },
       logs: context.deps.telemetry?.logs,
       onComputerAttached: () => void context.host.events.emit('local-exec.computer-attached', {}),
@@ -267,6 +270,17 @@ export function createExtensionStarter(library, modelConfig, { boxRouter = null 
       }
       if (extension.id === 'attachments') return services.decorateAttachments(api);
       if (extension.id === 'secrets') return installOwnWriteSecretStatus(api, { log: message => host.log(message) });
+      if (extension.id === 'local-tool-permission') {
+        const sandRoot = (typeof library?.getSandRootDir === 'function' ? library.getSandRootDir() : '')
+          || process.env.SAND_DATA_ROOT
+          || join(extensionDir, 'host-data');
+        return startLocalToolPermission(context, api, {
+          getSettings: () => apis.get('settings'),
+          getAutoReview: () => apis.get('auto-review'),
+          settingsFilePath: sandRoot ? join(sandRoot, 'settings.json') : undefined,
+          log: message => host.log(message),
+        });
+      }
       if (extension.id === 'experiments') {
         context.onStop(() => capabilities.close());
         return capabilities.experiments(api);

@@ -17,6 +17,7 @@ import {
   WAKE_PLAIN_TEXT_NUDGE_PROMPT,
 } from './follow-up-promise.mjs';
 import { AUTO_REVIEW_AWAITING_TAB_ID, autoReviewModesFor, rokbotCardText } from './host-auto-review.mjs';
+import { LOCAL_TOOL_PERMISSION_AWAITING_TAB_ID } from './host-local-tool-permission.mjs';
 import {
   applyLocalBotResourceRemoval,
   createLocalAgentActivityPort,
@@ -570,22 +571,33 @@ function createLocalToolPermissionAdapter(localToolPermissionExt) {
     localToolPermissionExt &&
     typeof localToolPermissionExt.beginTurn === 'function' &&
     typeof localToolPermissionExt.directionEpoch === 'function' &&
-    typeof localToolPermissionExt.completeScope === 'function'
+    typeof localToolPermissionExt.completeScope === 'function' &&
+    typeof localToolPermissionExt.requiresApproval === 'function'
   ) {
     return localToolPermissionExt;
   }
   const epochs = new Map();
   return {
+    ...(localToolPermissionExt && typeof localToolPermissionExt === 'object' ? localToolPermissionExt : {}),
     beginTurn: (agentId) => {
+      if (typeof localToolPermissionExt?.beginTurn === 'function') {
+        return localToolPermissionExt.beginTurn(agentId);
+      }
       const next = (epochs.get(agentId) ?? 0) + 1;
       epochs.set(agentId, next);
       return next;
     },
-    directionEpoch: (agentId) => epochs.get(agentId) ?? 0,
-    completeScope: () => {},
+    directionEpoch: (agentId) => (
+      typeof localToolPermissionExt?.directionEpoch === 'function'
+        ? localToolPermissionExt.directionEpoch(agentId)
+        : (epochs.get(agentId) ?? 0)
+    ),
+    completeScope: (...args) => localToolPermissionExt?.completeScope?.(...args),
     resolveAsk: (...args) => localToolPermissionExt?.resolveAsk?.(...args),
     blockedReason: (...args) => localToolPermissionExt?.blockedReason?.(...args),
     requiresApproval: (...args) => localToolPermissionExt?.requiresApproval?.(...args) ?? false,
+    authorize: (...args) => localToolPermissionExt?.authorize?.(...args),
+    bindAgent: (...args) => localToolPermissionExt?.bindAgent?.(...args),
     awaitDesktopStandingDecision: async (...args) => (
       typeof localToolPermissionExt?.awaitDesktopStandingDecision === 'function'
         ? localToolPermissionExt.awaitDesktopStandingDecision(...args)
@@ -778,15 +790,8 @@ export function createLocalAgentMemoryStore(library, agentDir) {
   };
 }
 
-/**
- * Auto-review for a 2bb5e41 runner: the Auto-review switch (settings autoReviewInstructions)
- * enforces every surface, the Host-configured model classifies, and a BLOCK the model escalates
- * shows an approval card (host-auto-review.mjs createAutoReviewController).
- */
-export function localAutoReviewOptions({ tm, session, autoReviewExt, settingsExt, postCard }) {
+export function createApprovalCardSink({ tm, session, postCard, tabId }) {
   const agentId = session.id;
-  const getAutoReviewInstructions = () => settingsExt?.getAutoReviewInstructions?.();
-  const classifier = autoReviewExt?.createClassifierExecutor?.();
   const settleCard = ({ entryId, requestId, status }) => {
     if (tm.widgetResponses?.settlePendingAutoReviewApprovalsOnSession?.({ agentId, status, requestId })) return;
     let updated = null;
@@ -798,10 +803,23 @@ export function localAutoReviewOptions({ tm, session, autoReviewExt, settingsExt
     if (updated) tm.roster?.emit?.({ type: 'updated', entry: updated }, agentId);
   };
   const setAwaiting = (state) => {
-    void Promise.resolve(tm.sessionStore?.setAwaitingUserResponseForTab?.(agentId, AUTO_REVIEW_AWAITING_TAB_ID, state))
+    void Promise.resolve(tm.sessionStore?.setAwaitingUserResponseForTab?.(agentId, tabId, state))
       .then(() => tm.roster?.emitAgentUpdate?.(agentId)).catch(() => {});
   };
-  const controller = autoReviewExt?.createController?.({ agentId, postCard, settleCard, setAwaiting });
+  return { postCard, settleCard, setAwaiting };
+}
+
+/**
+ * Auto-review for a 2bb5e41 runner: the Auto-review switch (settings autoReviewInstructions)
+ * enforces every surface, the Host-configured model classifies, and a BLOCK the model escalates
+ * shows an approval card (host-auto-review.mjs createAutoReviewController).
+ */
+export function localAutoReviewOptions({ tm, session, autoReviewExt, settingsExt, postCard }) {
+  const agentId = session.id;
+  const getAutoReviewInstructions = () => settingsExt?.getAutoReviewInstructions?.();
+  const classifier = autoReviewExt?.createClassifierExecutor?.();
+  const sink = createApprovalCardSink({ tm, session, postCard, tabId: AUTO_REVIEW_AWAITING_TAB_ID });
+  const controller = autoReviewExt?.createController?.({ agentId, ...sink });
   return {
     getAutoReviewInstructions,
     getAutoReviewModes: () => autoReviewModesFor(getAutoReviewInstructions()),
@@ -1400,9 +1418,20 @@ export function createRunnerForSession(library, tm, session, { extensions, emitG
     effortTool,
     skillStore,
     readManagedSkill,
-    ...localAutoReviewOptions({ tm, session, autoReviewExt, settingsExt,
-      postCard: (message) => transport.onUpdate({ type: 'send-message', message, timestampMs: Date.now() }) }),
-    localToolPermission: createLocalToolPermissionAdapter(localToolPermissionExt),
+    ...(() => {
+      const postCard = (message) => transport.onUpdate({ type: 'send-message', message, timestampMs: Date.now() });
+      const localToolPermission = createLocalToolPermissionAdapter(localToolPermissionExt);
+      localToolPermission.bindAgent?.(agentId, createApprovalCardSink({
+        tm,
+        session,
+        postCard,
+        tabId: LOCAL_TOOL_PERMISSION_AWAITING_TAB_ID,
+      }));
+      return {
+        ...localAutoReviewOptions({ tm, session, autoReviewExt, settingsExt, postCard }),
+        localToolPermission,
+      };
+    })(),
     webSearchService: inferenceExt?.createWebSearch?.(),
     webFetchService: inferenceExt?.createWebFetch?.(),
     generateImageService,
@@ -1480,6 +1509,7 @@ export function createRunnerForSession(library, tm, session, { extensions, emitG
         tm.rokbotTaskProgress?.invalidateAndEmit?.(agentId);
         try {
           // The Bot is told where this run's posts go; otherwise it reaches for PostToGroupChat or its 1:1 chat.
+          if (options?.hidden !== true) localToolPermissionExt?.beginTurn?.(agentId);
           const runPrompt = ownCapture && typeof prompt === 'string' ? roomWorkPrompt(prompt, ownCapture.room.name) : prompt;
           result = await runUnrecorded(runPrompt, options, ...rest);
           return result;

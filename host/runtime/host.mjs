@@ -220,6 +220,10 @@ try {
   } catch (error) {
     console.warn('[local-host] failed to enable multi-machine local-exec routing:', error?.message ?? error);
   }
+  try {
+    const initialSettings = await host.getApi().getHostSettings();
+    host.hostExtensions?.api('local-tool-permission')?.syncSettings?.(initialSettings);
+  } catch {}
   const localExecBridge = host.getLocalExecBridge();
   const defaultMachineId = installDefaultMachineRouting(localExecBridge, process.env.ROKBOT_DEFAULT_MACHINE_ID ?? process.env.GROKBOT_DEFAULT_MACHINE_ID);
   if (defaultMachineId) {
@@ -306,7 +310,16 @@ try {
   if (typeof baseSetHostSettings === 'function') {
     hostApi.setHostSettings = async (args, ...rest) => {
       const result = await baseSetHostSettings(args, ...rest);
-      if (args && (args.localToolPermission !== undefined || args.localToolPermissionByMachineId !== undefined || args.localToolPermissionCeiling !== undefined)) {
+      if (args && (
+        args.localToolPermission !== undefined
+        || args.localToolPermissionMachineId !== undefined
+        || args.localToolPermissionByMachineId !== undefined
+        || args.localToolPermissionCeiling !== undefined
+      )) {
+        try {
+          const updatedSettings = await host.getApi().getHostSettings();
+          host.hostExtensions?.api('local-tool-permission')?.syncSettings?.(updatedSettings);
+        } catch {}
         computers?.refresh?.();
       }
       return result;

@@ -5,6 +5,7 @@ import {
   minByteLimit,
   resolveMaxTransferBytes,
 } from './file-transfer.mjs';
+import { describeLocalExecAction } from './host-local-tool-permission.mjs';
 
 const DEFAULT_SAND_COMPUTER_ID = 'this-computer';
 const SAND_LOCAL_EXEC_HELLO_WINDOW_MS = 30_000;
@@ -83,6 +84,42 @@ export class SandLocalExecError extends Error {
   }
 }
 
+function decorateDesktopApprovalMismatch(errorMessage, approvalId) {
+  const text = String(errorMessage ?? '');
+  if (approvalId && /\bnot approved\b/i.test(text)) {
+    return `${text} (Approved on Host, but the connected desktop client rejected the approval token — rebuild/update the desktop client or switch Settings → Bot → Execution on Local Computer to "Always allow".)`;
+  }
+  return text;
+}
+
+async function authorizeLocalExec(gate, bridge, ctx, frame, computerId, library) {
+  const blocked = gate?.blockedReason?.(computerId);
+  if (blocked) {
+    throw new SandLocalExecError(blocked);
+  }
+  if (!gate?.requiresApproval?.(computerId)) {
+    return undefined;
+  }
+  if (typeof gate?.authorize !== 'function') {
+    throw new SandLocalExecError('Execution on this computer requires approval, but Host approval is unavailable.');
+  }
+  const scope = ctx?.get?.(library?.sandLocalToolScopeKey);
+  const machineLabel = bridge?.routeLabel?.(computerId) ?? computerId;
+  const descriptor = describeLocalExecAction(frame, { machineLabel });
+  const decision = await gate.authorize(scope, {
+    machineId: computerId,
+    machineLabel,
+    ...descriptor,
+    signal: ctx?.signal,
+  });
+  if (!decision?.allowed) {
+    throw new SandLocalExecError(decision?.reason || 'That action was not approved, so nothing ran.');
+  }
+  return typeof decision.approvalId === 'string' && decision.approvalId.length > 0
+    ? decision.approvalId
+    : undefined;
+}
+
 export class GatewayLocalExecManager {
   constructor(bridge, gate, defaultComputerId, getTerminalsFolder, reportFailure, library) {
     this.bridge = bridge;
@@ -103,9 +140,12 @@ export class GatewayLocalExecManager {
       { site: 'exec', agentId: ctx?.get?.(this.library?.sandLocalToolScopeKey)?.agentId },
       false,
     );
+    const serverMessageJson = typeof serverMessage.toJson === 'function' ? serverMessage.toJson() : serverMessage;
+    const execFrame = { kind: 'exec', serverMessage: serverMessageJson };
+    const approvalId = await authorizeLocalExec(this.gate, this.bridge, ctx, execFrame, resolvedComputerId, this.library);
     const frames = this.bridge.request(
       ctx,
-      { kind: 'exec', serverMessage: typeof serverMessage.toJson === 'function' ? serverMessage.toJson() : serverMessage },
+      { ...execFrame, ...(approvalId ? { approvalId } : {}) },
       resolvedComputerId,
       { watchResponse: true, permissionMachineId: resolvedComputerId },
     );
@@ -116,8 +156,9 @@ export class GatewayLocalExecManager {
         const control = this.library.ExecClientControlMessage.fromJson(frame.message, { ignoreUnknownFields: true });
         if (control.message.case === 'throw') {
           const thrown = control.message.value;
-          this.reportFailure?.({ site: 'exec', error: thrown.error });
-          const error = new Error(thrown.error);
+          const message = decorateDesktopApprovalMismatch(thrown.error, approvalId);
+          this.reportFailure?.({ site: 'exec', error: message });
+          const error = new Error(message);
           if (thrown.stackTrace) error.stack = thrown.stackTrace;
           throw error;
         }
@@ -199,14 +240,14 @@ export class GatewayLocalExecSandBox {
     )) {
       if (response.kind === 'client' && response.message?.rokbotFileTransfer === true) {
         if (response.message.error) {
-          const error = new SandLocalExecError(response.message.error);
+          const error = new SandLocalExecError(decorateDesktopApprovalMismatch(response.message.error, frame.approvalId));
           if (typeof response.message.code === 'string') error.code = response.message.code;
           throw error;
         }
         return response.message;
       }
       if (response.kind === 'file-error') {
-        throw new SandLocalExecError(response.error);
+        throw new SandLocalExecError(decorateDesktopApprovalMismatch(response.error, frame.approvalId));
       }
     }
     throw new SandLocalExecError(SAND_NO_LOCAL_MACHINE_MESSAGE);
@@ -234,9 +275,11 @@ export class GatewayLocalExecSandBox {
 
     const step = Math.max(64 * 1024, Math.floor(chunkBytes));
     const transferId = randomUUID();
+    const firstFrame = { kind: 'file-read-chunk', transferId, path: boxPath, offset: 0, length: step };
+    const approvalId = await authorizeLocalExec(this.gate, this.bridge, ctx, firstFrame, computerId, this.library);
     const first = await this.sendFileTransferFrame(
       ctx,
-      { kind: 'file-read-chunk', transferId, path: boxPath, offset: 0, length: step },
+      { ...firstFrame, ...(approvalId ? { approvalId } : {}) },
       'download',
       { computerId, permissionMachineId },
     );
@@ -316,14 +359,16 @@ export class GatewayLocalExecSandBox {
 
     const transferId = randomUUID();
     const step = Math.max(64 * 1024, Math.floor(chunkBytes));
+    const beginFrame = {
+      kind: 'file-write-begin',
+      transferId,
+      path: boxPath,
+      ...(expectedBytes !== undefined ? { totalSize: expectedBytes } : {}),
+    };
+    const approvalId = await authorizeLocalExec(this.gate, this.bridge, ctx, beginFrame, computerId, this.library);
     await this.sendFileTransferFrame(
       ctx,
-      {
-        kind: 'file-write-begin',
-        transferId,
-        path: boxPath,
-        ...(expectedBytes !== undefined ? { totalSize: expectedBytes } : {}),
-      },
+      { ...beginFrame, ...(approvalId ? { approvalId } : {}) },
       'upload',
       { computerId, permissionMachineId },
     );
@@ -402,14 +447,16 @@ export class GatewayLocalExecSandBox {
       await this.uploadFileStream(ctx, _agentId, boxPath, chunks(), { expectedBytes: data.length });
       return;
     }
+    const uploadFrame = { kind: 'upload', path: boxPath, bytesBase64: Buffer.from(data).toString('base64') };
+    const approvalId = await authorizeLocalExec(this.gate, this.bridge, ctx, uploadFrame, computerId, this.library);
     for await (const frame of this.bridge.request(
       ctx,
-      { kind: 'upload', path: boxPath, bytesBase64: Buffer.from(data).toString('base64') },
+      { ...uploadFrame, ...(approvalId ? { approvalId } : {}) },
       computerId,
       { permissionMachineId },
     )) {
       if (frame.kind === 'file') return;
-      if (frame.kind === 'file-error') throw new SandLocalExecError(frame.error);
+      if (frame.kind === 'file-error') throw new SandLocalExecError(decorateDesktopApprovalMismatch(frame.error, approvalId));
     }
     throw new SandLocalExecError(SAND_NO_LOCAL_MACHINE_MESSAGE);
   }
@@ -426,9 +473,11 @@ export class GatewayLocalExecSandBox {
       }
       return new Uint8Array(Buffer.concat(parts, total));
     }
+    const downloadFrame = { kind: 'download', path: boxPath };
+    const approvalId = await authorizeLocalExec(this.gate, this.bridge, ctx, downloadFrame, computerId, this.library);
     for await (const frame of this.bridge.request(
       ctx,
-      { kind: 'download', path: boxPath },
+      { ...downloadFrame, ...(approvalId ? { approvalId } : {}) },
       computerId,
       { permissionMachineId },
     )) {
@@ -440,7 +489,7 @@ export class GatewayLocalExecSandBox {
         }
         return bytes;
       }
-      if (frame.kind === 'file-error') throw new SandLocalExecError(frame.error);
+      if (frame.kind === 'file-error') throw new SandLocalExecError(decorateDesktopApprovalMismatch(frame.error, approvalId));
     }
     throw new SandLocalExecError(SAND_NO_LOCAL_MACHINE_MESSAGE);
   }
