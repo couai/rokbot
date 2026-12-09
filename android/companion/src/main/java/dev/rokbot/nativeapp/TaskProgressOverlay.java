@@ -34,6 +34,7 @@ import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewConfiguration;
 import android.view.ViewGroup;
 import android.view.ViewOutlineProvider;
 import android.view.ViewTreeObserver;
@@ -104,6 +105,8 @@ final class TaskProgressOverlay {
     private static String sLastBotName = "";
     private static boolean sApplyingShrink = false;
     private static PillShrinkState sShrinkState = null;
+    private static volatile boolean sCapsulePressed = false;
+    private static volatile boolean sDeferredRebuild = false;
 
     private static final Runnable SCAN = () -> {
         sScanScheduled = false;
@@ -166,6 +169,8 @@ final class TaskProgressOverlay {
     static void onReactPaused(Activity activity) {
         sResumed = false;
         sPopoverOpen = false;
+        sCapsulePressed = false;
+        sDeferredRebuild = false;
         sRenderedCapsuleKey = "";
         MAIN.removeCallbacks(SCAN);
         MAIN.removeCallbacks(POLL);
@@ -247,7 +252,6 @@ final class TaskProgressOverlay {
                 Log.i(TAG, "fetchSnapshot agent=" + agentId + " ok=" + (snap != null));
                 if (snap != null) CACHE.put(agentId, snap);
                 MAIN.post(() -> {
-                    sRenderedCapsuleKey = "";
                     scheduleScan(0L);
                     Activity cur = sActivity.get();
                     if (sPopoverOpen && cur != null && cur.getWindow() != null) {
@@ -503,7 +507,8 @@ final class TaskProgressOverlay {
                         st.isModalOverlay = true;
                     } else if (!st.hasBotHeader && v.getHeight() > 0 && v.getHeight() <= UiChrome.dp(act, 56)
                             && !"<".equals(text) && !"...".equals(text) && !"•••".equals(text)
-                            && !text.matches("^\\d{1,2}:\\d{2}$")) {
+                            && !text.matches("^\\d{1,2}:\\d{2}$")
+                            && !text.matches("^\\+\\d+$")) {
                         // Locate top-bar Bot name pill: visible text in [headerMinY .. headerMaxY], left of center
                         if (inHeaderBand && vLoc[0] >= UiChrome.dp(act, 48)
                                 && vLoc[0] < screenW * 0.65f) {
@@ -666,10 +671,14 @@ final class TaskProgressOverlay {
 
     private static LinearLayout ensureContainer(Activity act, ViewGroup decor) {
         View existing = decor.findViewWithTag(OVERLAY_TAG);
-        if (existing instanceof LinearLayout) return (LinearLayout) existing;
+        if (existing instanceof LinearLayout) {
+            existing.setTranslationZ(UiChrome.dp(act, 24));
+            return (LinearLayout) existing;
+        }
         LinearLayout box = new LinearLayout(act);
         box.setTag(OVERLAY_TAG);
         box.setOrientation(LinearLayout.VERTICAL);
+        box.setTranslationZ(UiChrome.dp(act, 24));
         decor.addView(box, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
@@ -677,7 +686,40 @@ final class TaskProgressOverlay {
         return box;
     }
 
+    static boolean isPointInOverlay(View decor, float rawX, float rawY) {
+        if (decor == null) return false;
+        View pop = decor.findViewWithTag(POPOVER_TAG);
+        if (pop != null && pop.getVisibility() == View.VISIBLE) {
+            return true;
+        }
+        View box = decor.findViewWithTag(OVERLAY_TAG);
+        if (!(box instanceof ViewGroup) || box.getVisibility() != View.VISIBLE) return false;
+        ViewGroup vg = (ViewGroup) box;
+        int[] loc = new int[2];
+        for (int i = 0; i < vg.getChildCount(); i++) {
+            View child = vg.getChildAt(i);
+            if (child == null || child.getVisibility() != View.VISIBLE) continue;
+            if (child.getWidth() <= 0 || child.getHeight() <= 0) continue;
+            child.getLocationOnScreen(loc);
+            int slop = UiChrome.dp(decor.getContext(), 6);
+            if (rawX >= loc[0] - slop && rawX <= loc[0] + child.getWidth() + slop
+                    && rawY >= loc[1] - slop && rawY <= loc[1] + child.getHeight() + slop) {
+                return true;
+            }
+        }
+        if (box.getWidth() > 0 && box.getHeight() > 0) {
+            box.getLocationOnScreen(loc);
+            if (rawX >= loc[0] && rawX <= loc[0] + box.getWidth()
+                    && rawY >= loc[1] && rawY <= loc[1] + box.getHeight()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static void hideOverlay(View decor) {
+        sCapsulePressed = false;
+        sDeferredRebuild = false;
         restoreShrunkPill();
         if (decor == null) return;
         View existing = decor.findViewWithTag(OVERLAY_TAG);
@@ -1012,7 +1054,6 @@ final class TaskProgressOverlay {
             int w = right - left;
             if (w > 0 && w != st.appliedPillWidth) {
                 st.naturalPillWidth = w;
-                sRenderedCapsuleKey = "";
                 if (sResumed) {
                     MAIN.removeCallbacks(SCAN);
                     sScanScheduled = true;
@@ -1032,7 +1073,6 @@ final class TaskProgressOverlay {
                 if (st == null) return;
                 int w = right - left;
                 if (w > 0 && w != expectedW) {
-                    sRenderedCapsuleKey = "";
                     if (sResumed) {
                         MAIN.removeCallbacks(SCAN);
                         sScanScheduled = true;
@@ -1274,7 +1314,14 @@ final class TaskProgressOverlay {
                 + "|" + headlineText + "|" + stateLabel + "|" + layout.botPillWidth + "|" + pillLeftInDecor
                 + "|" + pillTopInDecor + "|" + pillHeight + "|" + maxAvailW + "|" + p.dark + "|" + sPopoverOpen;
         LinearLayout box = ensureContainer(act, decor);
+        if (!sPopoverOpen && decor.getChildCount() > 0 && decor.getChildAt(decor.getChildCount() - 1) != box) {
+            box.bringToFront();
+        }
         if (renderKey.equals(sRenderedCapsuleKey) && box.getVisibility() == View.VISIBLE) {
+            return;
+        }
+        if (sCapsulePressed) {
+            sDeferredRebuild = true;
             return;
         }
         sRenderedCapsuleKey = renderKey;
@@ -1377,10 +1424,17 @@ final class TaskProgressOverlay {
         capsule.addView(chev, clp);
 
         applyTactilePressPhysics(capsule, () -> {
-            if (sPopoverOpen) {
-                dismissPopover(decor, capsule, chev);
-            } else {
-                showPopover(act, decor, agentId, botName, snap, capsule, chev);
+            try {
+                if (sPopoverOpen) {
+                    dismissPopover(decor, capsule, chev);
+                } else {
+                    TaskProgressModel.AgentProgressSnapshot latestSnap = CACHE.get(agentId);
+                    String resolvedBot = (botName != null && !botName.isEmpty()) ? botName : sLastBotName;
+                    showPopover(act, decor, agentId, resolvedBot,
+                            latestSnap != null ? latestSnap : snap, capsule, chev);
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "capsule click failed: " + t.getClass().getSimpleName(), t);
             }
         });
 
@@ -1402,22 +1456,44 @@ final class TaskProgressOverlay {
         view.setOnTouchListener((v, ev) -> {
             switch (ev.getActionMasked()) {
                 case MotionEvent.ACTION_DOWN:
+                    sCapsulePressed = true;
+                    if (v.getParent() != null) {
+                        v.getParent().requestDisallowInterceptTouchEvent(true);
+                    }
                     v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
                     v.animate().cancel();
                     v.animate().scaleX(0.93f).scaleY(0.93f).setDuration(85L)
                             .setInterpolator(new AccelerateInterpolator(1.2f)).start();
                     break;
-                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_UP: {
+                    sCapsulePressed = false;
                     v.animate().cancel();
                     v.animate().scaleX(1f).scaleY(1f).setDuration(220L)
                             .setInterpolator(new OvershootInterpolator(1.6f)).start();
-                    if (ev.getX() >= 0 && ev.getX() <= v.getWidth() && ev.getY() >= 0 && ev.getY() <= v.getHeight()) {
+                    int slop = Math.max(
+                            UiChrome.dp(v.getContext(), 10),
+                            ViewConfiguration.get(v.getContext()).getScaledTouchSlop());
+                    boolean inBounds = ev.getX() >= -slop && ev.getX() <= v.getWidth() + slop
+                            && ev.getY() >= -slop && ev.getY() <= v.getHeight() + slop;
+                    if (inBounds) {
                         onClick.run();
                     }
+                    if (sDeferredRebuild) {
+                        sDeferredRebuild = false;
+                        sRenderedCapsuleKey = "";
+                        scheduleScan(0L);
+                    }
                     return true;
+                }
                 case MotionEvent.ACTION_CANCEL:
+                    sCapsulePressed = false;
                     v.animate().cancel();
                     v.animate().scaleX(1f).scaleY(1f).setDuration(180L).start();
+                    if (sDeferredRebuild) {
+                        sDeferredRebuild = false;
+                        sRenderedCapsuleKey = "";
+                        scheduleScan(0L);
+                    }
                     break;
             }
             return true;
@@ -1438,11 +1514,12 @@ final class TaskProgressOverlay {
         layer.setTag(POPOVER_TAG);
         layer.setClipChildren(false);
         layer.setClipToPadding(false);
+        layer.setTranslationZ(UiChrome.dp(act, 28));
 
         // Transparent outside-tap catcher (no dimming scrim overlay)
         View scrim = new View(act);
         scrim.setBackgroundColor(Color.TRANSPARENT);
-        scrim.setOnClickListener(v -> dismissPopover(decor, capsule, chev));
+        scrim.setOnClickListener(v -> dismissPopover(decor, decor.findViewWithTag(OVERLAY_TAG), chev));
         layer.addView(scrim, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
@@ -1490,6 +1567,7 @@ final class TaskProgressOverlay {
 
         decor.addView(layer, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        layer.bringToFront();
 
         int pivotX = Math.max(UiChrome.dp(act, 24), Math.min(cardW - UiChrome.dp(act, 24), capCenterX - cardLeft)) + cardShadowPad;
         cardWrap.setPivotX(pivotX);

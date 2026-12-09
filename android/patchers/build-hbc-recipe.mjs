@@ -41,6 +41,7 @@ export const HBC98_OPCODES = {
   Mov: 16,
   TypeOf: 21,
   Add: 30,
+  Sub: 38,
   GetParentEnvironment: 52,
   StoreToEnvironment: 55,
   LoadFromEnvironment: 59,
@@ -58,6 +59,7 @@ export const HBC98_OPCODES = {
   DefineOwnInDenseArray: 90,
   GetByVal: 93,
   GetByIndex: 94,
+  PutByValStrict: 97,
   Call1: 108,
   Call2: 110,
   Call3: 111,
@@ -81,7 +83,10 @@ export const HBC98_OPCODES = {
   JmpTrueLong: 177,
   JmpFalseLong: 179,
   JmpUndefinedLong: 181,
+  JLessLong: 184,
   JNotLessLong: 186,
+  JGreaterLong: 200,
+  JNotGreaterLong: 202,
   JStrictEqual: 211,
   JStrictEqualLong: 212,
   JStrictNotEqualLong: 214,
@@ -719,6 +724,7 @@ class HbcAsm {
   mov(dst, src) { this.u8(HBC98_OPCODES.Mov); this.u8(this.r(dst)); this.u8(this.r(src)); }
   typeOf(dst, src) { this.u8(HBC98_OPCODES.TypeOf); this.u8(this.r(dst)); this.u8(this.r(src)); }
   add(dst, lhs, rhs) { this.u8(HBC98_OPCODES.Add); this.u8(this.r(dst)); this.u8(this.r(lhs)); this.u8(this.r(rhs)); }
+  sub(dst, lhs, rhs) { this.u8(HBC98_OPCODES.Sub); this.u8(this.r(dst)); this.u8(this.r(lhs)); this.u8(this.r(rhs)); }
   getParentEnvironment(dst, depth = 0) { this.u8(HBC98_OPCODES.GetParentEnvironment); this.u8(this.r(dst)); this.u8(depth); }
   storeToEnvironment(envReg, slot, valReg) { this.u8(HBC98_OPCODES.StoreToEnvironment); this.u8(this.r(envReg)); this.u8(slot); this.u8(this.r(valReg)); }
   loadFromEnvironment(dst, envReg, slot) { this.u8(HBC98_OPCODES.LoadFromEnvironment); this.u8(this.r(dst)); this.u8(this.r(envReg)); this.u8(slot); }
@@ -731,6 +737,7 @@ class HbcAsm {
   defineOwnInDenseArray(arr, val, idx) { this.u8(HBC98_OPCODES.DefineOwnInDenseArray); this.u8(this.r(arr)); this.u8(this.r(val)); this.u8(idx); }
   getByVal(dst, obj, keyReg) { this.u8(HBC98_OPCODES.GetByVal); this.u8(this.r(dst)); this.u8(this.r(obj)); this.u8(this.r(keyReg)); }
   getByIndex(dst, arr, idx) { this.u8(HBC98_OPCODES.GetByIndex); this.u8(this.r(dst)); this.u8(this.r(arr)); this.u8(idx); }
+  putByValStrict(obj, keyReg, val) { this.u8(HBC98_OPCODES.PutByValStrict); this.u8(this.r(obj)); this.u8(this.r(keyReg)); this.u8(this.r(val)); }
   call1(dst, fn, a0) { this.u8(HBC98_OPCODES.Call1); this.u8(this.r(dst)); this.u8(this.r(fn)); this.u8(this.r(a0)); }
   call2(dst, fn, a0, a1) { this.u8(HBC98_OPCODES.Call2); this.u8(this.r(dst)); this.u8(this.r(fn)); this.u8(this.r(a0)); this.u8(this.r(a1)); }
   call3(dst, fn, a0, a1, a2) { this.u8(HBC98_OPCODES.Call3); this.u8(this.r(dst)); this.u8(this.r(fn)); this.u8(this.r(a0)); this.u8(this.r(a1)); this.u8(this.r(a2)); }
@@ -752,7 +759,10 @@ class HbcAsm {
   jmpTrueLong(target, reg) { this._emitJump1(HBC98_OPCODES.JmpTrueLong, target, reg); }
   jmpFalseLong(target, reg) { this._emitJump1(HBC98_OPCODES.JmpFalseLong, target, reg); }
   jmpUndefinedLong(target, reg) { this._emitJump1(HBC98_OPCODES.JmpUndefinedLong, target, reg); }
+  jLessLong(target, ra, rb) { this._emitJump2(HBC98_OPCODES.JLessLong, target, ra, rb); }
   jNotLessLong(target, ra, rb) { this._emitJump2(HBC98_OPCODES.JNotLessLong, target, ra, rb); }
+  jGreaterLong(target, ra, rb) { this._emitJump2(HBC98_OPCODES.JGreaterLong, target, ra, rb); }
+  jNotGreaterLong(target, ra, rb) { this._emitJump2(HBC98_OPCODES.JNotGreaterLong, target, ra, rb); }
   jStrictEqualLong(target, ra, rb) { this._emitJump2(HBC98_OPCODES.JStrictEqualLong, target, ra, rb); }
   jStrictNotEqualLong(target, ra, rb) { this._emitJump2(HBC98_OPCODES.JStrictNotEqualLong, target, ra, rb); }
 
@@ -1050,6 +1060,259 @@ export function buildBotProfileCardBodies(hbc, anchors) {
     pssWorkerFn: wrk.finish(),
     pssOnPressFn: onp.finish(),
   };
+}
+
+/**
+ * Rewrites `useRosterLookup` so it invokes `React.useContext(RosterLookupContext)` using the
+ * enclosing module's env slots, caches non-empty roster Maps on `globalThis.roster`, and returns
+ * the roster unmodified.
+ */
+function buildRosterLookupCaptureBody(hbc, anchor) {
+  const a = new HbcAsm(hbc);
+  a.loadConstUndefined(0);
+  a.getParentEnvironment(1, 0);
+  a.loadFromEnvironment(2, 1, anchor.reactEnvSlot);
+  a.getById(3, 2, 'useContext');
+  a.loadFromEnvironment(4, 1, anchor.ctxEnvSlot);
+  a.call2(5, 3, 2, 4);
+  a.jmpFalseLong('done', 5);
+  a.getById(6, 5, 'values');
+  a.typeOf(7, 6);
+  a.loadConstString(8, 'function');
+  a.jStrictNotEqualLong('done', 7, 8);
+  a.getGlobalObject(6);
+  a.getById(7, 5, 'size');
+  a.loadConstNumber(8, 0);
+  a.jGreaterLong('save', 7, 8);
+  a.getById(7, 6, 'roster');
+  a.jmpTrueLong('done', 7);
+  a.label('save');
+  a.putByIdStrict(6, 5, 'roster');
+  a.label('done');
+  a.ret(5);
+  return a.finish();
+}
+
+function emitIsAsciiWord(a, rCode, rCmp, isWordLabel, notWordLabel, includeUnderscore) {
+  a.loadConstNumber(rCmp, 48);
+  a.jLessLong(notWordLabel, rCode, rCmp);
+  a.loadConstNumber(rCmp, 57);
+  a.jNotGreaterLong(isWordLabel, rCode, rCmp);
+  a.loadConstNumber(rCmp, 65);
+  a.jLessLong(notWordLabel, rCode, rCmp);
+  a.loadConstNumber(rCmp, 90);
+  a.jNotGreaterLong(isWordLabel, rCode, rCmp);
+  if (includeUnderscore) {
+    a.loadConstNumber(rCmp, 95);
+    a.jStrictEqualLong(isWordLabel, rCode, rCmp);
+  }
+  a.loadConstNumber(rCmp, 97);
+  a.jLessLong(notWordLabel, rCode, rCmp);
+  a.loadConstNumber(rCmp, 122);
+  a.jNotGreaterLong(isWordLabel, rCode, rCmp);
+  a.jmpLong(notWordLabel);
+}
+
+/**
+ * Replaces `AgentMentions.splitPlain` so `@name` mentions support Unicode/CJK and multi-word
+ * agent names captured on `globalThis.roster` plus `@everyone`/`@all`, while keeping ASCII fallback.
+ */
+function buildAgentMentionsSplitPlainBody(hbc) {
+  const a = new HbcAsm(hbc);
+  // r0=undefined, r1=text, r2=out, r3=textLen, r4=names, r5=textLower,
+  // r6=cursor, r7=atPos, r8=bestLen, r9=matchEnd, r10=candIdx, r11=namesLen, r13=afterAt
+  a.loadConstUndefined(0);
+  a.newArray(2, 0);
+  a.loadParam(1, 1);
+  a.typeOf(12, 1);
+  a.loadConstString(13, 'string');
+  a.jStrictNotEqualLong('retOut', 12, 13);
+  a.getById(3, 1, 'length');
+  a.loadConstNumber(12, 0);
+  a.jStrictEqualLong('retOut', 3, 12);
+
+  a.getById(12, 1, 'indexOf');
+  a.loadConstString(13, '@');
+  a.call2(7, 12, 1, 13);
+  a.loadConstNumber(12, 0);
+  a.jLessLong('pushAllPlain', 7, 12);
+
+  a.newArray(4, 0);
+  a.getById(12, 4, 'push');
+  a.loadConstString(13, 'everyone');
+  a.call2(14, 12, 4, 13);
+  a.getById(12, 4, 'push');
+  a.loadConstString(13, 'all');
+  a.call2(14, 12, 4, 13);
+
+  a.getGlobalObject(12);
+  a.getById(13, 12, 'roster');
+  a.jmpFalseLong('afterRoster', 13);
+  a.getById(14, 13, 'values');
+  a.typeOf(15, 14);
+  a.loadConstString(16, 'function');
+  a.jStrictNotEqualLong('afterRoster', 15, 16);
+  a.call1(14, 14, 13);
+  a.tryGetById(15, 12, 'Array');
+  a.getById(16, 15, 'from');
+  a.call2(15, 16, 15, 14);
+  a.getById(16, 15, 'length');
+  a.loadConstNumber(17, 0);
+
+  a.label('rosterLoop');
+  a.jNotLessLong('afterRoster', 17, 16);
+  a.getByVal(18, 15, 17);
+  a.jmpFalseLong('rosterNext', 18);
+  a.getById(19, 18, 'isGroup');
+  a.jmpTrueLong('rosterNext', 19);
+  a.getById(19, 18, 'name');
+  a.typeOf(20, 19);
+  a.loadConstString(21, 'string');
+  a.jStrictNotEqualLong('rosterNext', 20, 21);
+  a.getById(20, 19, 'trim');
+  a.call1(19, 20, 19);
+  a.getById(20, 19, 'length');
+  a.loadConstNumber(21, 0);
+  a.jNotGreaterLong('rosterNext', 20, 21);
+  a.getById(20, 19, 'toLowerCase');
+  a.call1(19, 20, 19);
+  a.getById(20, 4, 'push');
+  a.call2(21, 20, 4, 19);
+  a.label('rosterNext');
+  a.loadConstNumber(19, 1);
+  a.add(17, 17, 19);
+  a.jmpLong('rosterLoop');
+
+  a.label('afterRoster');
+  a.getById(12, 1, 'toLowerCase');
+  a.call1(5, 12, 1);
+  a.getById(11, 4, 'length');
+  a.loadConstNumber(6, 0);
+
+  a.label('mainLoopCheck');
+  a.loadConstNumber(12, 0);
+  a.jLessLong('afterMainLoop', 7, 12);
+  a.loadConstNumber(12, 1);
+  a.add(13, 7, 12);
+  a.jNotLessLong('afterMainLoop', 13, 3);
+
+  a.loadConstNumber(12, 0);
+  a.jNotGreaterLong('leadOk', 7, 12);
+  a.loadConstNumber(12, 1);
+  a.sub(14, 7, 12);
+  a.getById(15, 1, 'charCodeAt');
+  a.call2(14, 15, 1, 14);
+  emitIsAsciiWord(a, 14, 15, 'advancePastAt', 'leadOk', true);
+
+  a.label('leadOk');
+  a.loadConstNumber(8, 0);
+  a.loadConstNumber(10, 0);
+
+  a.label('candLoop');
+  a.jNotLessLong('afterCandLoop', 10, 11);
+  a.getByVal(14, 4, 10);
+  a.getById(15, 14, 'length');
+  a.jNotGreaterLong('candNext', 15, 8);
+  a.add(16, 13, 15);
+  a.jGreaterLong('candNext', 16, 3);
+  a.jNotLessLong('candCmp', 16, 3);
+  a.getById(17, 1, 'charCodeAt');
+  a.call2(17, 17, 1, 16);
+  emitIsAsciiWord(a, 17, 18, 'candNext', 'candCmp', true);
+
+  a.label('candCmp');
+  a.getById(17, 5, 'slice');
+  a.call3(17, 17, 5, 13, 16);
+  a.jStrictNotEqualLong('candNext', 17, 14);
+  a.mov(8, 15);
+
+  a.label('candNext');
+  a.loadConstNumber(17, 1);
+  a.add(10, 10, 17);
+  a.jmpLong('candLoop');
+
+  a.label('afterCandLoop');
+  a.loadConstNumber(12, 0);
+  a.jGreaterLong('gotNameMatch', 8, 12);
+
+  a.mov(9, 13);
+  a.label('asciiLoop');
+  a.jNotLessLong('afterAsciiLoop', 9, 3);
+  a.getById(14, 1, 'charCodeAt');
+  a.call2(14, 14, 1, 9);
+  emitIsAsciiWord(a, 14, 15, 'asciiNextChar', 'afterAsciiLoop', false);
+  a.label('asciiNextChar');
+  a.loadConstNumber(14, 1);
+  a.add(9, 9, 14);
+  a.jmpLong('asciiLoop');
+
+  a.label('afterAsciiLoop');
+  a.jGreaterLong('gotMatchEnd', 9, 13);
+
+  a.label('advancePastAt');
+  a.loadConstNumber(12, 1);
+  a.add(13, 7, 12);
+  a.getById(14, 1, 'indexOf');
+  a.loadConstString(15, '@');
+  a.call3(7, 14, 1, 15, 13);
+  a.jmpLong('mainLoopCheck');
+
+  a.label('gotNameMatch');
+  a.add(9, 13, 8);
+
+  a.label('gotMatchEnd');
+  a.jNotLessLong('pushMention', 6, 7);
+  a.getById(14, 1, 'slice');
+  a.call3(15, 14, 1, 6, 7);
+  a.newObject(16);
+  a.loadConstString(17, 'plain');
+  a.defineOwnById(16, 17, 'kind');
+  a.defineOwnById(16, 15, 'text');
+  a.getById(17, 2, 'push');
+  a.call2(18, 17, 2, 16);
+
+  a.label('pushMention');
+  a.getById(14, 1, 'slice');
+  a.call3(15, 14, 1, 7, 9);
+  a.getById(14, 1, 'slice');
+  a.call3(16, 14, 1, 13, 9);
+  a.newObject(17);
+  a.loadConstString(18, 'mention');
+  a.defineOwnById(17, 18, 'kind');
+  a.defineOwnById(17, 15, 'text');
+  a.defineOwnById(17, 16, 'label');
+  a.getById(18, 2, 'push');
+  a.call2(19, 18, 2, 17);
+
+  a.mov(6, 9);
+  a.getById(14, 1, 'indexOf');
+  a.loadConstString(15, '@');
+  a.call3(7, 14, 1, 15, 6);
+  a.jmpLong('mainLoopCheck');
+
+  a.label('afterMainLoop');
+  a.jNotLessLong('retOut', 6, 3);
+  a.getById(14, 1, 'slice');
+  a.call2(15, 14, 1, 6);
+  a.newObject(16);
+  a.loadConstString(17, 'plain');
+  a.defineOwnById(16, 17, 'kind');
+  a.defineOwnById(16, 15, 'text');
+  a.getById(17, 2, 'push');
+  a.call2(18, 17, 2, 16);
+  a.jmpLong('retOut');
+
+  a.label('pushAllPlain');
+  a.newObject(16);
+  a.loadConstString(17, 'plain');
+  a.defineOwnById(16, 17, 'kind');
+  a.defineOwnById(16, 1, 'text');
+  a.getById(17, 2, 'push');
+  a.call2(18, 17, 2, 16);
+
+  a.label('retOut');
+  a.ret(2);
+  return a.finish();
 }
 
 function encodeLargeFuncHeader({
@@ -1358,6 +1621,69 @@ export function discoverHbcAnchors(origBuf) {
     }
   }
 
+  const useRosterLookupBase = findUniqueFunction(
+    hbc,
+    'useRosterLookup',
+    fn => functionStrings(hbc, fn).has('useContext'),
+    'useRosterLookup'
+  );
+  const useRosterInsns = decodeFunction(hbc.buf, useRosterLookupBase);
+  const rosterEnvLoads = useRosterInsns.filter(i => i.name === 'LoadFromEnvironment');
+  if (rosterEnvLoads.length < 2) {
+    throw new Error(`Expected >= 2 LoadFromEnvironment in useRosterLookup, got ${rosterEnvLoads.length}`);
+  }
+  const useRosterLookup = {
+    ...useRosterLookupBase,
+    reactEnvSlot: rosterEnvLoads[0].operands[2],
+    ctxEnvSlot: rosterEnvLoads[1].operands[2],
+  };
+
+  const agentMentionsSplitPlain = findUniqueFunction(
+    hbc,
+    'splitPlain',
+    fn => functionStrings(hbc, fn).has('matchAll'),
+    'AgentMentions.splitPlain'
+  );
+
+  const linkifiedTextFn = findUniqueFunction(
+    hbc,
+    'LinkifiedText',
+    fn => functionStrings(hbc, fn).has('AgentMentions'),
+    'LinkifiedText'
+  );
+  const linkifiedInsns = decodeFunction(hbc.buf, linkifiedTextFn);
+  let linkifiedTextMentionGateJump = null;
+  for (let i = 0; i + 2 < linkifiedInsns.length; i++) {
+    const jmpInsn = linkifiedInsns[i];
+    if (jmpInsn.name !== 'JmpFalse' && jmpInsn.name !== 'JmpFalseLong') continue;
+    const windowInsns = linkifiedInsns.slice(i + 1, i + 4);
+    const hasAgentMentions = windowInsns.some(x =>
+      (x.name === 'GetById' || x.name === 'GetByIdLong' || x.name === 'GetByIdShort')
+      && hbc.strings[x.operands[x.operands.length - 1]] === 'AgentMentions'
+    );
+    if (!hasAgentMentions) continue;
+    linkifiedTextMentionGateJump = {
+      index: linkifiedTextFn.index,
+      name: linkifiedTextFn.name,
+      offset: linkifiedTextFn.offset,
+      bytecodeSize: linkifiedTextFn.bytecodeSize,
+      abs: jmpInsn.abs,
+      opcodeName: jmpInsn.name,
+      insnLength: jmpInsn.size,
+    };
+    break;
+  }
+  if (!linkifiedTextMentionGateJump) {
+    throw new Error('Could not find AgentMentions JmpFalse gate in LinkifiedText');
+  }
+
+  const mentionMenu = findUniqueFunction(
+    hbc,
+    'MentionMenu',
+    fn => functionStrings(hbc, fn).has('ComposerMentions'),
+    'MentionMenu'
+  );
+
   const anchors = {
     canRecord: findUniqueFunction(hbc, 'canRecord', fn => functionStrings(hbc, fn).has('identity'), 'canRecord'),
     record: findUniqueFunction(hbc, 'record', fn => {
@@ -1401,6 +1727,10 @@ export function discoverHbcAnchors(origBuf) {
     rnModuleId,
     firstRunPhaseSeen,
     homeGateNoAgentsJump,
+    useRosterLookup,
+    agentMentionsSplitPlain,
+    linkifiedTextMentionGateJump,
+    mentionMenu,
   };
 
   return { hbc, anchors };
@@ -1778,6 +2108,12 @@ export function buildAndroidHbcRecipes(origBuf) {
     }
   }
 
+  const rosterCaptureBody = buildRosterLookupCaptureBody(hbc, anchors.useRosterLookup);
+  const splitPlainBody = buildAgentMentionsSplitPlainBody(hbc);
+  const postLfhBase = lfhCursor;
+  const rosterCaptureOff = postLfhBase;
+  const splitPlainOff = rosterCaptureOff + rosterCaptureBody.bytecode.length;
+
   const gatewayBuf = Buffer.concat([
     origBuf.subarray(0, tailBase),
     labelHelperBody,
@@ -1790,6 +2126,8 @@ export function buildAndroidHbcRecipes(origBuf) {
     cardBodies.pssOnPressFn.bytecode,
     lfhPad,
     ...newLfhs,
+    rosterCaptureBody.bytecode,
+    splitPlainBody.bytecode,
     Buffer.alloc(FOOTER_SIZE),
   ]);
   applyCommonUnpairedEdits(gatewayBuf);
@@ -1882,6 +2220,54 @@ export function buildAndroidHbcRecipes(origBuf) {
       writeOverflowSmallHeader(gatewayBuf, spec.fn.smallOff, spec.lfhOff);
     }
   }
+
+  // Gateway-only group `@bot` mentions & unified native MentionMenu replacement
+  for (const [fn, body, bodyOff] of [
+    [anchors.useRosterLookup, rosterCaptureBody, rosterCaptureOff],
+    [anchors.agentMentionsSplitPlain, splitPlainBody, splitPlainOff],
+  ]) {
+    if (!fn.overflow) {
+      throw new Error(`Expected ${fn.name} fn#${fn.index} to already use a LargeFuncHeader`);
+    }
+    encodeLargeFuncHeader({
+      offset: bodyOff,
+      paramCount: fn.paramCount,
+      loopDepth: 0,
+      bytecodeSize: body.bytecode.length,
+      nameId: fn.nameId,
+      numberRegCount: 0,
+      nonPointerRegCount: 0,
+      frameSize: body.frameSize,
+      readCacheSize: body.readCacheSize,
+      writeCacheSize: body.writeCacheSize,
+      flags: fn.flags || 5,
+    }).subarray(0, 37).copy(gatewayBuf, fn.largeOff);
+  }
+  {
+    const jmp = anchors.linkifiedTextMentionGateJump;
+    if (jmp.opcodeName === 'JmpFalse' && jmp.insnLength === 3) {
+      Buffer.from([HBC98_OPCODES.Mov, 0, 0]).copy(gatewayBuf, jmp.abs);
+    } else if (jmp.opcodeName === 'JmpFalseLong' && jmp.insnLength === 6) {
+      Buffer.from([
+        HBC98_OPCODES.Mov, 0, 0,
+        HBC98_OPCODES.Mov, 0, 0,
+      ]).copy(gatewayBuf, jmp.abs);
+    } else {
+      throw new Error(`Unexpected LinkifiedText gate opcode: ${jmp.opcodeName} (${jmp.insnLength}B)`);
+    }
+  }
+  if (anchors.mentionMenu.bytecodeSize < 4) {
+    throw new Error(`MentionMenu body too small (${anchors.mentionMenu.bytecodeSize}B)`);
+  }
+  if (anchors.mentionMenu.overflow) {
+    gatewayBuf.writeUInt32LE(0, anchors.mentionMenu.largeOff + 20);
+    gatewayBuf.writeUInt32LE(0, anchors.mentionMenu.largeOff + 24);
+  }
+  const mmReg = anchors.mentionMenu.overflow ? 0 : Math.max(0, anchors.mentionMenu.frameSize - 1);
+  Buffer.from([HBC98_OPCODES.LoadConstNull, mmReg, HBC98_OPCODES.Ret, mmReg]).copy(
+    gatewayBuf,
+    anchors.mentionMenu.offset
+  );
 
   writeFooterSha1AndLength(gatewayBuf);
 

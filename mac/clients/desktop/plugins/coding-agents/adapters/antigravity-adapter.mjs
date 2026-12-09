@@ -1,6 +1,7 @@
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { homedir } from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import {
   collectVersionManagerBinDirs,
   createNdjsonParser,
@@ -11,11 +12,75 @@ import {
   usableBinary,
 } from './base.mjs';
 
+const execFileAsync = promisify(execFile);
+
 export const ANTIGRAVITY_APP = Object.freeze({
   id: 'antigravity',
   name: 'Antigravity',
   bundleId: 'com.google.antigravity',
 });
+
+/**
+ * Parse stdout from `agy models` (skipping ANSI/spinner lines) into `{ id, name }[]`.
+ */
+export function parseAntigravityModelsOutput(stdout = '') {
+  const lines = String(stdout ?? '').split(/\r?\n|\r/);
+  const seen = new Set();
+  const out = [];
+  for (const rawLine of lines) {
+    const clean = rawLine.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '').trim();
+    if (!clean || /fetching available models/i.test(clean) || /^usage:/i.test(clean)) continue;
+    const m = /^([a-z0-9][a-z0-9._:-]+)(?:\t|\s{2,})(.+)$/i.exec(clean);
+    if (!m) continue;
+    const id = m[1].trim();
+    const name = m[2].trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    out.push({ id, name: name || id });
+  }
+  return out;
+}
+
+const AGY_MODELS_CACHE_TTL_MS = 60_000;
+const agyModelsCache = new Map();
+
+/**
+ * Discover real models available to the local `agy` binary via `agy models`.
+ */
+export async function discoverAntigravityModels({
+  executable,
+  env = process.env,
+  execFileImpl = execFileAsync,
+  force = false,
+} = {}) {
+  if (!executable) return { models: [], defaultModel: '' };
+  const useCache = execFileImpl === execFileAsync;
+  if (useCache && !force) {
+    const cached = agyModelsCache.get(executable);
+    if (cached && (Date.now() - cached.fetchedAt) < AGY_MODELS_CACHE_TTL_MS) {
+      return cached.value;
+    }
+  }
+  try {
+    const { stdout } = await execFileImpl(executable, ['models'], {
+      env: enrichAdapterEnv(env, executable),
+      timeout: 8000,
+      maxBuffer: 256 * 1024,
+      windowsHide: true,
+    });
+    const models = parseAntigravityModelsOutput(stdout);
+    const value = {
+      models,
+      defaultModel: models[0]?.id ?? '',
+    };
+    if (useCache && models.length > 0) {
+      agyModelsCache.set(executable, { fetchedAt: Date.now(), value });
+    }
+    return value;
+  } catch {
+    return { models: [], defaultModel: '' };
+  }
+}
 
 /**
  * Locate the local `agy` (Antigravity) CLI binary across macOS, Linux, and Windows.
@@ -205,6 +270,19 @@ export function createAntigravitySessionAdapter({
         ? u.entries.map(e => `[${e.status ?? 'pending'}] ${e.content ?? e.title ?? ''}`).join('\n')
         : JSON.stringify(u);
       emit({ type: 'thought', text });
+      return;
+    }
+    if (kind === 'available_commands_update' && Array.isArray(u.availableCommands)) {
+      emit({
+        type: 'commands_discovered',
+        engine: 'antigravity',
+        commands: u.availableCommands
+          .map(c => ({
+            name: String(c?.name ?? '').startsWith('/') ? String(c.name) : `/${String(c?.name ?? '').trim()}`,
+            description: String(c?.description ?? '').trim(),
+          }))
+          .filter(c => c.name.length > 1),
+      });
     }
   }
 
@@ -230,11 +308,19 @@ export function createAntigravitySessionAdapter({
     let outcome = { outcome: 'cancelled' };
     if (typeof onApprovalRequest === 'function') {
       try {
+        const rawInput = toolCall.rawInput && typeof toolCall.rawInput === 'object' ? toolCall.rawInput : {};
+        const command = String(rawInput.CommandLine ?? rawInput.command ?? '').trim();
+        const toolCwd = String(rawInput.Cwd ?? rawInput.cwd ?? '').trim();
+        const filePath = String(rawInput.TargetFile ?? rawInput.AbsolutePath ?? rawInput.file_path ?? rawInput.path ?? '').trim();
         const decision = await onApprovalRequest({
           id: String(msg.id),
           kind: toolCall.kind ?? 'permission',
           title: toolCall.title ?? 'Approve action',
-          detail: JSON.stringify(toolCall.rawInput ?? toolCall),
+          detail: command || filePath || JSON.stringify(toolCall.rawInput ?? toolCall),
+          ...(command ? { command } : {}),
+          ...(toolCwd ? { cwd: toolCwd } : {}),
+          ...(filePath ? { filePath } : {}),
+          rawInput,
           options,
           rawParams: params,
         });
@@ -365,6 +451,16 @@ export function createAntigravitySessionAdapter({
           mcpServers: [],
         });
         sessionId = loaded?.sessionId ?? requestedSessionId;
+        if (Array.isArray(loaded?.models?.availableModels) && loaded.models.availableModels.length > 0) {
+          emit({
+            type: 'models_discovered',
+            engine: 'antigravity',
+            models: loaded.models.availableModels
+              .map(m => ({ id: String(m.modelId ?? m.id ?? '').trim(), name: String(m.name ?? m.modelId ?? m.id ?? '').trim() }))
+              .filter(m => m.id),
+            currentModelId: String(loaded.models.currentModelId ?? ''),
+          });
+        }
         return sessionId;
       } catch {}
     }
@@ -374,6 +470,16 @@ export function createAntigravitySessionAdapter({
     });
     sessionId = created?.sessionId ?? null;
     if (!sessionId) throw new Error('Antigravity did not return a sessionId');
+    if (Array.isArray(created?.models?.availableModels) && created.models.availableModels.length > 0) {
+      emit({
+        type: 'models_discovered',
+        engine: 'antigravity',
+        models: created.models.availableModels
+          .map(m => ({ id: String(m.modelId ?? m.id ?? '').trim(), name: String(m.name ?? m.modelId ?? m.id ?? '').trim() }))
+          .filter(m => m.id),
+        currentModelId: String(created.models.currentModelId ?? ''),
+      });
+    }
     return sessionId;
   }
 

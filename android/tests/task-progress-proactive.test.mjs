@@ -256,3 +256,30 @@ test('Android companion DEX and manifest register TaskProgressActivity and Proac
   assert.ok(proactiveJava.includes('Storage.isTaskCapsuleEnabled') && proactiveJava.includes('Storage.setTaskCapsuleEnabled'));
   assert.ok(proactiveJava.includes('BotProfileCardBridge.invalidateCache()'));
 });
+
+test('TaskProgressOverlay fixes group-chat capsule clickability and RokBotBootstrap hit-guard', () => {
+  const overlayJava = fs.readFileSync(path.join(SRC, 'TaskProgressOverlay.java'), 'utf8');
+  assert.ok(overlayJava.includes('sCapsulePressed'));
+  assert.ok(overlayJava.includes('sDeferredRebuild'));
+  assert.ok(overlayJava.includes('isPointInOverlay'));
+  assert.ok(overlayJava.includes('^\\\\+\\\\d+$'));
+  assert.ok(overlayJava.includes('setTranslationZ'));
+  assert.ok(overlayJava.includes('bringToFront()'));
+  assert.ok(overlayJava.includes('requestDisallowInterceptTouchEvent(true)'));
+  assert.ok(overlayJava.includes('getScaledTouchSlop()'));
+
+  // fetchSnapshot & pill layout guards must not unconditionally clear sRenderedCapsuleKey
+  const fetchBlock = overlayJava.slice(
+    overlayJava.indexOf('MAIN.post(() -> {'),
+    overlayJava.indexOf('refreshOpenPopoverContent')
+  );
+  assert.equal(fetchBlock.includes('sRenderedCapsuleKey = ""'), false, 'fetchSnapshot must not unconditionally clear sRenderedCapsuleKey');
+
+  const guardStart = overlayJava.indexOf('View.OnLayoutChangeListener pillGuard');
+  const guardEnd = overlayJava.indexOf('private static void restoreShrunkPill');
+  const guardBlock = overlayJava.slice(guardStart, guardEnd);
+  assert.equal(guardBlock.includes('sRenderedCapsuleKey = ""'), false, 'pillGuard must not unconditionally clear sRenderedCapsuleKey');
+
+  const bootstrapJava = fs.readFileSync(path.join(SRC, 'RokBotBootstrap.java'), 'utf8');
+  assert.ok(bootstrapJava.includes('!TaskProgressOverlay.isPointInOverlay(decor, ev.getRawX(), ev.getRawY())'));
+});

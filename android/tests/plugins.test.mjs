@@ -107,6 +107,10 @@ public class PluginModelHarness {
       String.valueOf(PluginModel.isCodingLinkCardCandidate("打开编码工作台", "192.168.31.88")),
       String.valueOf(PluginModel.isCodingLinkCardCandidate("Open Coding Workbench", "rokbot.local")),
       String.valueOf(PluginModel.isCodingLinkCardCandidate("Open Example", "example.com")),
+      String.valueOf(PluginModel.isCodingLinkCardCandidate("好，用编码工作台。", "")),
+      String.valueOf(PluginModel.isCodingLinkCardCandidate("用编码工作台做 #271", "")),
+      String.valueOf(PluginModel.isCodingLinkCardCandidate("编码工作台", "普通文本")),
+      String.valueOf(PluginModel.isCodingLinkCardCandidate("用编码工作台起会话，我能看见", "用编码工作台起会话，我能看见")),
       String.valueOf(PluginModel.isAllowedProxyPath("/plugin-ui/coding-agents/", "GET")),
       String.valueOf(PluginModel.isAllowedProxyPath("/plugin-ui/coding-agents/app.js", "GET")),
       String.valueOf(PluginModel.isAllowedProxyPath("/plugin-ui/coding-agents/tokens.css", "HEAD")),
@@ -150,6 +154,10 @@ public class PluginModelHarness {
       'true',
       'true',
       'false',
+      'false',
+      'false',
+      'false',
+      'false',
       'true',
       'true',
       'true',
@@ -170,7 +178,7 @@ public class PluginModelHarness {
 });
 
 
-test('Android companion sources enforce Home guard, WebView IME/file upload, Marketplace, and Composer "+" quick plugins', async () => {
+test('Android companion sources enforce Home guard, WebView IME/file upload, Marketplace, and @ plugin mention popup', async () => {
   const { readFile } = await import('node:fs/promises');
   const path = await import('node:path');
   const { fileURLToPath } = await import('node:url');
@@ -191,18 +199,20 @@ test('Android companion sources enforce Home guard, WebView IME/file upload, Mar
   assert.ok(pluginsActSrc.includes('uninstallMarketplacePlugin'));
   assert.ok(pluginsActSrc.includes('addPluginRegistry'));
 
-  const plusSheetSrc = await readFile(path.join(nativeDir, 'ComposerPlusSheet.java'), 'utf8');
-  assert.ok(plusSheetSrc.includes('composer_plus_photos'));
-  assert.ok(plusSheetSrc.includes('composer_plus_camera'));
-  assert.ok(plusSheetSrc.includes('composer_plus_files'));
-  assert.ok(plusSheetSrc.includes('composer_plus_plugins_heading'));
-  assert.ok(plusSheetSrc.includes('composer_plus_open_marketplace'));
-  assert.ok(plusSheetSrc.includes('composer_plus_plugin_'));
+  const mentionPopupSrc = await readFile(path.join(nativeDir, 'ComposerMentionPopup.java'), 'utf8');
+  assert.ok(mentionPopupSrc.includes('composer_mention_popup'));
+  assert.ok(mentionPopupSrc.includes('composer_mention_plugin_'));
+  assert.ok(mentionPopupSrc.includes('OnGlobalLayoutListener'));
+  assert.ok(mentionPopupSrc.includes('setFocusable(false)'));
+  assert.ok(!mentionPopupSrc.includes('插件市场'));
+  assert.ok(!mentionPopupSrc.includes('composer_plus_open_marketplace'));
 
   const mentionsSrc = await readFile(path.join(nativeDir, 'ComposerPluginMentions.java'), 'utf8');
   assert.ok(mentionsSrc.includes('ForegroundColorSpan'));
   assert.ok(!mentionsSrc.includes('UnderlineSpan'));
+  assert.ok(mentionsSrc.includes('beforeTextChanged'));
   assert.ok(mentionsSrc.includes('findMentionAtPoint'));
+  assert.ok(mentionsSrc.includes('ComposerMentionPopup'));
 
   const detailSheetSrc = await readFile(path.join(nativeDir, 'PluginDetailSheet.java'), 'utf8');
   assert.ok(detailSheetSrc.includes('plugin_detail_sheet'));
@@ -210,9 +220,10 @@ test('Android companion sources enforce Home guard, WebView IME/file upload, Mar
   assert.ok(detailSheetSrc.includes('plugin_detail_remove_mention'));
 
   const bootSrc = await readFile(path.join(nativeDir, 'RokBotBootstrap.java'), 'utf8');
-  assert.ok(bootSrc.includes('ComposerPlusTarget'));
-  assert.ok(bootSrc.includes('ComposerPlusSheet.show'));
+  assert.ok(!bootSrc.includes('ComposerPlusTarget'));
+  assert.ok(!bootSrc.includes('ComposerPlusSheet.show'));
   assert.ok(bootSrc.includes('ComposerPluginMentions'));
+  assert.ok(bootSrc.includes('ComposerMentionPopup'));
   assert.ok(bootSrc.includes('PluginDetailSheet'));
   assert.ok(bootSrc.includes('PluginMentionTarget'));
   assert.ok(!bootSrc.includes("'[@'"));
@@ -221,4 +232,50 @@ test('Android companion sources enforce Home guard, WebView IME/file upload, Mar
   const modelSrc = await readFile(path.join(nativeDir, 'PluginModel.java'), 'utf8');
   assert.ok(modelSrc.includes('&embed=android'));
   assert.ok(modelSrc.includes('buildWorkbenchPath(pluginId, sessionId, machineId, dark, chinese, false)'));
+});
+
+test('Android @ mention picker supports group scoping, @everyone, identity shapes, and multi-EditText screens', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const path = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const __dir = path.dirname(fileURLToPath(import.meta.url));
+  const nativeDir = path.resolve(__dir, '../companion/src/main/java/dev/rokbot/nativeapp');
+
+  const plusSrc = await readFile(path.join(nativeDir, 'ComposerPlusSheet.java'), 'utf8');
+  assert.ok(plusSrc.includes('boolean isEveryone'));
+  assert.ok(plusSrc.includes('everyoneOption()'));
+  assert.ok(plusSrc.includes('parseGroupIds('));
+  assert.ok(plusSrc.includes('parseGroupMembers('));
+  assert.ok(plusSrc.includes('getBotsForAgent('));
+  assert.ok(plusSrc.includes('resolveBotsForAgent('));
+  assert.ok(plusSrc.includes('RokBotAvatarShapes.defaultColorForId'));
+  assert.ok(plusSrc.includes('RokBotAvatarShapes.defaultShapeForId'));
+
+  const popupSrc = await readFile(path.join(nativeDir, 'ComposerMentionPopup.java'), 'utf8');
+  assert.ok(popupSrc.includes('EveryoneIconDrawable'));
+  assert.ok(popupSrc.includes('UiChrome.dp(mActivity, 48)'));
+  assert.ok(popupSrc.includes('UiChrome.dp(mActivity, 28)'));
+  assert.equal(popupSrc.includes('Math.min(bots.size(), 5)'), false, 'must not truncate bot mention list at 5');
+
+  const mentionsSrc = await readFile(path.join(nativeDir, 'ComposerPluginMentions.java'), 'utf8');
+  assert.ok(mentionsSrc.includes('ComposerPlusSheet.getBotsForAgent'));
+  assert.ok(mentionsSrc.includes('ComposerSuggestionsOverlay.getActiveAgentId'));
+  assert.ok(mentionsSrc.includes('extractAskHintName'));
+  assert.ok(mentionsSrc.includes('bot.isEveryone'));
+  assert.equal(mentionsSrc.includes('Zero plugins enabled'), false, 'must still show bot mentions when zero plugins are enabled');
+
+  assert.ok(plusSrc.includes('fetchAvatarDataUrl'));
+  assert.ok(plusSrc.includes('findUniqueConversationIdByName'));
+  assert.ok(popupSrc.includes('suppressRnMentionMenu'));
+
+  const hostApiSrc = await readFile(path.join(nativeDir, 'HostApiClient.java'), 'utf8');
+  assert.ok(hostApiSrc.includes('fetchAvatarDataUrl'));
+
+  const bootstrapSrc = await readFile(path.join(nativeDir, 'RokBotBootstrap.java'), 'utf8');
+  const finderStart = bootstrapSrc.indexOf('private static EditText findSingleChatComposerInput');
+  const finderEnd = bootstrapSrc.indexOf('private static void collectVisibleEditTexts');
+  const finderBody = bootstrapSrc.slice(finderStart, finderEnd);
+  assert.equal(finderBody.includes('allVisible.size() != 1'), false, 'composer finder must tolerate multiple visible EditTexts');
+  assert.ok(finderBody.includes('isFocused()'));
+  assert.ok(bootstrapSrc.includes('addOnGlobalFocusChangeListener'));
 });

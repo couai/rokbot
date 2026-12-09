@@ -458,7 +458,7 @@ if (settingsNavUi && typeof MutationObserver === 'function') {
     const target = m.target;
     if (!target) return false;
     if (target === document.documentElement && m.type === 'attributes' && m.attributeName === 'class') return true;
-    return typeof target.closest === 'function' && Boolean(target.closest('.rokbot-settings-nav-host, [data-rokbot-settings-pane], [data-rokbot-proactive-page], [data-rokbot-proactive-nav], [data-rokbot-about-settings], [data-rokbot-about-page], [data-rokbot-about-nav], [data-rokbot-plugins-page], [data-rokbot-plugins-nav], [data-rokbot-plugin-settings], [data-rokbot-suggestions-page], [data-rokbot-suggestions-nav], [data-rokbot-coding-entry], [data-rokbot-coding-card], [data-rokbot-composer-plus-menu], [data-rokbot-native-plus-plugins], [data-rokbot-composer-mentions], [data-rokbot-plugin-detail-card]'));
+    return typeof target.closest === 'function' && Boolean(target.closest('.rokbot-settings-nav-host, [data-rokbot-settings-pane], [data-rokbot-proactive-page], [data-rokbot-proactive-nav], [data-rokbot-about-settings], [data-rokbot-about-page], [data-rokbot-about-nav], [data-rokbot-plugins-page], [data-rokbot-plugins-nav], [data-rokbot-plugin-settings], [data-rokbot-suggestions-page], [data-rokbot-suggestions-nav], [data-rokbot-coding-entry], [data-rokbot-coding-card], [data-rokbot-mention-menu], [data-rokbot-composer-mentions], [data-rokbot-plugin-detail-card]'));
   };
   let navObserver = null;
   const runNavSync = () => {
@@ -559,6 +559,7 @@ globalThis.RokBotCodingEntry?.installCodingWorkbenchEntry?.({
   },
   openPluginUi: (pluginId, opts) => native.openPluginUi(pluginId, opts),
   getPlugins: () => gateway.request('/local/plugins', null, timeout(10000), 'GET'),
+  listAgents: () => gateway.command('listAgents', {}),
   getSession: async ({ machineId, sessionId }) => {
     const targetMachine = await resolveCodingMachineId(machineId);
     if (!targetMachine || !sessionId) return null;

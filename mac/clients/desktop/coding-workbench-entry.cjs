@@ -14,12 +14,11 @@
   const LINK_ATTR = 'data-rokbot-coding-link';
   const DRAWER_ATTR = 'data-rokbot-coding-drawer';
   const THEME_ATTR = 'data-rokbot-coding-theme';
-  const PLUS_MENU_ATTR = 'data-rokbot-composer-plus-menu';
-  const PLUS_PLUGINS_ATTR = 'data-rokbot-native-plus-plugins';
+  const MENTION_MENU_ATTR = 'data-rokbot-mention-menu';
   const MENTION_STRIP_ATTR = 'data-rokbot-composer-mentions';
   const DETAIL_CARD_ATTR = 'data-rokbot-plugin-detail-card';
   const PLUGIN_MENTION_LINK_ATTR = 'data-rokbot-plugin-mention';
-  const SKIP_CHAT_CONTAINER = '.sand-agents-sidebar, .sand-settings-layout, [role="dialog"], [role="alertdialog"], form, [data-rokbot-coding-cards], [data-rokbot-coding-card], [data-rokbot-coding-drawer], [data-rokbot-composer-plus-menu], [data-rokbot-native-plus-plugins], [data-rokbot-composer-mentions], [data-rokbot-plugin-detail-card], [data-rokbot-about-settings]';
+  const SKIP_CHAT_CONTAINER = '.sand-agents-sidebar, .sand-settings-layout, [role="dialog"], [role="alertdialog"], form, [data-rokbot-coding-cards], [data-rokbot-coding-card], [data-rokbot-coding-drawer], [data-rokbot-mention-menu], [data-rokbot-composer-mentions], [data-rokbot-plugin-detail-card], [data-rokbot-about-settings]';
   const WORKBENCH_PATH_RE = /^\/plugin-ui\/coding-agents(?:\/.*)?$/i;
   const SESSION_CACHE_TTL_MS = 10000;
   const SVG_NS = 'http://www.w3.org/2000/svg';
@@ -249,6 +248,11 @@
     } else if (name === 'arrow-down') {
       add('line', { x1: 8, y1: 3, x2: 8, y2: 12.5 });
       add('polyline', { points: '4 9 8 13 12 9' });
+    } else if (name === 'users') {
+      add('circle', { cx: 6.2, cy: 5.5, r: 2.1 });
+      add('path', { d: 'M2.5 13c.2-2.1 1.7-3.3 3.7-3.3s3.5 1.2 3.7 3.3' });
+      add('circle', { cx: 11.4, cy: 6.2, r: 1.6 });
+      add('path', { d: 'M10.8 10.1c1.5.2 2.6 1.2 2.8 2.9' });
     }
     return svg;
   }
@@ -1457,7 +1461,8 @@
         border-radius: 9px;
         box-sizing: border-box;
       }
-      .rokbot-cplus-menu__row:hover { background: var(--rc-elevated); }
+      .rokbot-cplus-menu__row:hover,
+      .rokbot-cplus-menu__row.is-active { background: var(--rc-elevated); }
       .rokbot-cplus-menu__main {
         appearance: none;
         border: 0;
@@ -1482,6 +1487,12 @@
         align-items: center;
         justify-content: center;
         flex: none;
+      }
+      .rokbot-cplus-menu__dot {
+        width: 11px;
+        height: 11px;
+        border-radius: 999px;
+        display: inline-block;
       }
       .rokbot-cplus-menu__meta {
         display: flex;
@@ -1524,12 +1535,6 @@
         padding: 6px 10px 8px;
         font-size: 12px;
         color: var(--rc-text-dim);
-      }
-      [data-rokbot-native-plus-plugins="1"] {
-        display: flex;
-        flex-direction: column;
-        gap: 2px;
-        margin-top: 2px;
       }
       .rokbot-cmention-strip {
         display: flex;
@@ -1692,6 +1697,7 @@
     openPluginUi = null,
     openPluginsSettings = null,
     getPlugins = null,
+    listAgents = null,
     getSession = null,
     sendCommand = null,
     onPluginsChanged = null,
@@ -1717,12 +1723,21 @@
     let currentTheme = resolveHostTheme(doc, win);
     const isMac = isMacPlatform(win);
     let latestPluginsSnapshot = null;
-    let plusMenuEl = null;
-    let plusMenuAnchor = null;
+    let cachedBots = [];
+    let cachedGroups = new Map(); // id -> { id, name, memberIds }
+    let botsFetchedAt = 0;
+    let botsInFlight = false;
+    let mentionMenuEl = null;
     let detailCardEl = null;
-    let nativePlusTimer = null;
-    let nativePlusAnchor = null;
-    let bypassAttachUntil = 0;
+    const mentionState = {
+      open: false,
+      input: null,
+      trigStart: -1,
+      trigEnd: -1,
+      query: '',
+      items: [],
+      activeIdx: 0,
+    };
     const mentionedPlugins = new Map(); // id -> item
     const wiredComposers = new WeakSet();
 
@@ -1780,8 +1795,8 @@
       if (drawerState.backdropEl) {
         drawerState.backdropEl.setAttribute(THEME_ATTR, currentTheme);
       }
-      if (plusMenuEl) {
-        plusMenuEl.setAttribute(THEME_ATTR, currentTheme);
+      if (mentionMenuEl) {
+        mentionMenuEl.setAttribute(THEME_ATTR, currentTheme);
       }
       if (detailCardEl) {
         detailCardEl.setAttribute(THEME_ATTR, currentTheme);
@@ -1793,14 +1808,7 @@
       sessionCache.clear();
       sync();
       if (drawerState.open) void refreshDrawerData();
-      if (plusMenuEl && plusMenuAnchor) renderPlusMenu();
-      const openNativeMenus = typeof doc.querySelectorAll === 'function'
-        ? Array.from(doc.querySelectorAll(`[${PLUS_PLUGINS_ATTR}="1"]`))
-        : [];
-      for (const sec of openNativeMenus) {
-        const hostMenu = sec.closest?.('[role="menu"]');
-        if (hostMenu) populateNativePlusSection(hostMenu, nativePlusAnchor);
-      }
+      if (mentionState.open && mentionState.input) updateMentionPicker(mentionState.input);
     }
 
     async function refreshPluginsStatus() {
@@ -1809,6 +1817,103 @@
         const next = await getPlugins();
         if (!destroyed && next) applySnapshot(next);
       } catch {}
+    }
+
+    const BOT_HUE_HEX = {
+      black: '#000000',
+      brown: '#936439',
+      red: '#FF263C',
+      orange: '#FF6700',
+      yellow: '#FF9800',
+      green: '#00C972',
+      teal: '#00BCA6',
+      cyan: '#00BCA6',
+      blue: '#1084FE',
+      violet: '#9159FE',
+      purple: '#9159FE',
+      magenta: '#FF309B',
+      pink: '#FF309B',
+      gray: '#777777',
+      grey: '#777777',
+    };
+    const BOT_DEALT_HUES = ['brown', 'red', 'orange', 'yellow', 'green', 'cyan', 'blue', 'violet', 'magenta', 'gray'];
+
+    function deriveBotColorHex(id, rawColor) {
+      const c = typeof rawColor === 'string' ? rawColor.trim().toLowerCase() : '';
+      if (c && BOT_HUE_HEX[c]) return BOT_HUE_HEX[c];
+      if (/^#[0-9a-f]{3,8}$/i.test(c)) return c;
+      if (!id) return '#1084FE';
+      let h = 2166136261;
+      for (let i = 0; i < id.length; i++) {
+        h ^= id.charCodeAt(i);
+        h = Math.imul(h, 16777619);
+      }
+      let a = ((h >>> 0) + 1831565813) | 0;
+      let e = Math.imul(a ^ (a >>> 15), 1 | a);
+      e = (e + Math.imul(e ^ (e >>> 7), 61 | e)) ^ e;
+      const idx = Math.floor((((e ^ (e >>> 14)) >>> 0) / 4294967296) * BOT_DEALT_HUES.length);
+      return BOT_HUE_HEX[BOT_DEALT_HUES[idx]] || '#1084FE';
+    }
+
+    function normalizeAgentRoster(raw) {
+      const list = Array.isArray(raw) ? raw : (Array.isArray(raw?.agents) ? raw.agents : []);
+      const seen = new Set();
+      const out = [];
+      const groups = new Map();
+      for (const a of list) {
+        if (!a || typeof a !== 'object') continue;
+        const id = String(a.id || '').trim();
+        if (!id) continue;
+        if (String(a.kind || '').toLowerCase() === 'group' || a.isGroup) {
+          const rawMembers = Array.isArray(a.memberAgentIds)
+            ? a.memberAgentIds
+            : (Array.isArray(a.memberIds) ? a.memberIds : []);
+          const memberIds = rawMembers
+            .map(m => (typeof m === 'string' ? m.trim() : String(m?.id || m?.agentId || '').trim()))
+            .filter(Boolean);
+          groups.set(id, { id, name: String(a.name || id).trim(), memberIds });
+          continue;
+        }
+        const name = String(a.name || id).trim();
+        if (!name || seen.has(id)) continue;
+        seen.add(id);
+        const avatarDataUrl = typeof a.avatarDataUrl === 'string' && a.avatarDataUrl.startsWith('data:image/')
+          ? a.avatarDataUrl
+          : '';
+        const avatarUrl = typeof a.avatarUrl === 'string' && a.avatarUrl.trim() ? a.avatarUrl.trim() : '';
+        out.push({
+          id,
+          name,
+          avatarColor: deriveBotColorHex(id, a.avatarColor),
+          avatarDataUrl,
+          avatarUrl,
+        });
+      }
+      return { bots: out, groups };
+    }
+
+    function resolveActiveAgentIdFromEnv() {
+      const href = String(win?.location?.pathname || '') + String(win?.location?.hash || '');
+      const m = /\/agents\/([A-Za-z0-9_-]{1,128})/.exec(href);
+      return m ? m[1] : '';
+    }
+
+    async function refreshBotsCache() {
+      if (typeof listAgents !== 'function' || destroyed || botsInFlight) return;
+      if (Date.now() - botsFetchedAt < 15000 && cachedBots.length > 0) return;
+      botsInFlight = true;
+      try {
+        const res = await listAgents();
+        if (!destroyed && res) {
+          const parsed = normalizeAgentRoster(res);
+          cachedBots = parsed.bots;
+          cachedGroups = parsed.groups;
+          botsFetchedAt = Date.now();
+          if (mentionState.open && mentionState.input) updateMentionPicker(mentionState.input);
+        }
+      } catch {} finally {
+        botsInFlight = false;
+      }
     }
 
     function populateCard(card, parsed, sessionData) {
@@ -3495,9 +3600,6 @@
       }
       syncAllComposerMentionStrips();
       syncTranscriptPluginLinks();
-      if (pendingNativePlusAnchor && Date.now() < pendingNativePlusUntil) {
-        injectIntoOpenNativeMenus(pendingNativePlusAnchor);
-      }
     }
 
     function sync() {
@@ -3587,18 +3689,6 @@
       return false;
     }
 
-    function findAttachPlusButton(target) {
-      if (!target || typeof target.closest !== 'function') return null;
-      const btn = target.closest('button');
-      if (!btn || !btn.closest?.('.sand-prompt-form')) return null;
-      if (btn.classList?.contains?.('sand-prompt-attach')) return btn;
-      const label = String(btn.getAttribute?.('aria-label') || btn.getAttribute?.('title') || '').toLowerCase();
-      if (!label) return null;
-      if (/(send|stop|mic|voice|发送|停止|语音|录音)/.test(label)) return null;
-      if (/(attach|add|upload|plus|添加|附件|文件|图片)/.test(label)) return btn;
-      return null;
-    }
-
     function findComposerInput(anchorBtn) {
       const form = anchorBtn?.closest?.('.sand-prompt-form') ?? doc.querySelector?.('.sand-prompt-form') ?? null;
       if (!form) return null;
@@ -3608,9 +3698,6 @@
         ?? null;
     }
 
-    let pendingNativePlusUntil = 0;
-    let pendingNativePlusAnchor = null;
-
     function getComposerText(input) {
       if (!input) return '';
       if (input.tagName === 'TEXTAREA' || input.tagName === 'INPUT') {
@@ -3619,15 +3706,16 @@
       return String(input.textContent ?? '');
     }
 
-    function setComposerText(input, next) {
+    function setComposerText(input, next, caretPos = next.length) {
       if (!input) return;
+      const safeCaret = Math.max(0, Math.min(next.length, Number.isFinite(caretPos) ? caretPos : next.length));
       if (input.tagName === 'TEXTAREA' || input.tagName === 'INPUT') {
         const proto = input.tagName === 'TEXTAREA' ? win?.HTMLTextAreaElement?.prototype : win?.HTMLInputElement?.prototype;
         const setter = proto ? Object.getOwnPropertyDescriptor(proto, 'value')?.set : null;
         if (setter) setter.call(input, next);
         else input.value = next;
         try { input.focus?.(); } catch {}
-        try { input.setSelectionRange?.(next.length, next.length); } catch {}
+        try { input.setSelectionRange?.(safeCaret, safeCaret); } catch {}
       } else {
         input.textContent = next;
       }
@@ -3764,7 +3852,7 @@
 
       card.appendChild(actions);
       (doc.body || doc.documentElement)?.appendChild?.(card);
-      positionPlusMenu(card, anchorEl);
+      positionFloatingAbove(card, anchorEl);
       detailCardEl = card;
     }
 
@@ -3780,7 +3868,67 @@
             changed = true;
           }
         }
-        if (changed) syncComposerMentionStrip(null, input);
+        syncComposerMentionStrip(null, input);
+        if (changed) closePluginDetailCard();
+        updateMentionPicker(input);
+      });
+      input.addEventListener?.('keydown', ev => {
+        if (!ev) return;
+        const key = ev.key;
+        if (mentionState.open && mentionState.input === input && mentionState.items.length > 0) {
+          if (key === 'ArrowDown') {
+            ev.preventDefault?.();
+            mentionState.activeIdx = (mentionState.activeIdx + 1) % mentionState.items.length;
+            renderMentionMenu();
+            return;
+          }
+          if (key === 'ArrowUp') {
+            ev.preventDefault?.();
+            mentionState.activeIdx = (mentionState.activeIdx - 1 + mentionState.items.length) % mentionState.items.length;
+            renderMentionMenu();
+            return;
+          }
+          if (key === 'Enter' || key === 'Tab') {
+            ev.preventDefault?.();
+            ev.stopPropagation?.();
+            const chosen = mentionState.items[mentionState.activeIdx] || mentionState.items[0];
+            if (chosen) selectMentionOption(chosen);
+            return;
+          }
+          if (key === 'Escape') {
+            ev.preventDefault?.();
+            closeMentionMenu();
+            return;
+          }
+        }
+        if ((key === 'Backspace' || key === 'Delete') && (input.tagName === 'TEXTAREA' || input.tagName === 'INPUT')) {
+          const selStart = Number(input.selectionStart);
+          const selEnd = Number(input.selectionEnd);
+          if (!Number.isFinite(selStart) || selStart !== selEnd) return;
+          const txt = getComposerText(input);
+          for (const item of activeMentionItemsForText(txt)) {
+            const token = `@${pluginDisplayTitle(item)}`;
+            let idx = txt.indexOf(token);
+            while (idx >= 0) {
+              const end = idx + token.length;
+              const delEnd = txt[end] === ' ' ? end + 1 : end;
+              const hitBackspace = key === 'Backspace' && selStart > idx && selStart <= delEnd;
+              const hitDelete = key === 'Delete' && selStart >= idx && selStart < delEnd;
+              if (hitBackspace || hitDelete) {
+                ev.preventDefault?.();
+                const before = txt.slice(0, idx);
+                const after = txt.slice(delEnd);
+                const joined = `${before}${after}`;
+                setComposerText(input, joined, before.length);
+                if (!joined.includes(token)) mentionedPlugins.delete(item.id);
+                syncComposerMentionStrip(null, input);
+                closeMentionMenu();
+                return;
+              }
+              idx = txt.indexOf(token, end);
+            }
+          }
+        }
       });
       input.addEventListener?.('click', () => {
         if (input.tagName !== 'TEXTAREA' && input.tagName !== 'INPUT') return;
@@ -3934,64 +4082,78 @@
       }
     }
 
-    function insertPluginReferenceIntoComposer(anchorBtn, item) {
-      const input = findComposerInput(anchorBtn);
-      if (!input) return false;
-      wireComposerInput(input);
-      const token = `@${pluginDisplayTitle(item)} `;
-      mentionedPlugins.set(item.id, item);
-      if (input.tagName === 'TEXTAREA' || input.tagName === 'INPUT') {
-        const prev = String(input.value ?? '');
-        const pad = prev.length > 0 && !/\s$/.test(prev) ? ' ' : '';
-        const next = `${prev}${pad}${token}`;
-        setComposerText(input, next);
-        syncComposerMentionStrip(anchorBtn, input);
-        return true;
+    function closeMentionMenu() {
+      mentionState.open = false;
+      mentionState.input = null;
+      mentionState.trigStart = -1;
+      mentionState.trigEnd = -1;
+      mentionState.query = '';
+      mentionState.items = [];
+      mentionState.activeIdx = 0;
+      if (mentionMenuEl) {
+        mentionMenuEl.remove?.();
+        mentionMenuEl = null;
       }
-      try { input.focus?.(); } catch {}
-      let inserted = false;
-      try {
-        inserted = Boolean(typeof doc.execCommand === 'function' && doc.execCommand('insertText', false, token));
-      } catch {}
-      if (!inserted) {
-        const prevTxt = String(input.textContent ?? '');
-        const pad = prevTxt.length > 0 && !/\s$/.test(prevTxt) ? ' ' : '';
-        setComposerText(input, `${prevTxt}${pad}${token}`);
+    }
+
+    function positionFloatingAbove(menu, anchorEl) {
+      if (!menu?.style) return;
+      const target = anchorEl?.closest?.('.sand-prompt-form') || anchorEl;
+      const rect = typeof target?.getBoundingClientRect === 'function' ? target.getBoundingClientRect() : null;
+      const vv = win?.visualViewport;
+      const vh = Number(vv?.height || win?.innerHeight) || 800;
+      const vw = Number(vv?.width || win?.innerWidth) || 1200;
+      const offTop = Number(vv?.offsetTop) || 0;
+      const offLeft = Number(vv?.offsetLeft) || 0;
+      if (rect && (rect.width > 0 || rect.height > 0)) {
+        const left = Math.max(12, Math.min(vw - 290, Math.round(rect.left + offLeft)));
+        const bottom = Math.max(16, Math.round((offTop + vh) - rect.top + 8));
+        menu.style.left = `${left}px`;
+        menu.style.bottom = `${bottom}px`;
+      } else {
+        menu.style.left = '24px';
+        menu.style.bottom = '84px';
       }
-      syncComposerMentionStrip(anchorBtn, input);
-      return true;
     }
 
-    function hasNativePlusPopup(btn) {
-      if (!btn) return false;
-      if (btn.getAttribute?.('aria-haspopup') === 'menu') return true;
-      const expanded = btn.getAttribute?.('aria-expanded');
-      if (expanded !== null && expanded !== undefined) return true;
-      if (btn.hasAttribute?.('aria-controls')) return true;
-      return false;
+    function repositionFloatingUi() {
+      if (mentionMenuEl && mentionState.input) {
+        positionFloatingAbove(mentionMenuEl, mentionState.input);
+      }
+      if (detailCardEl) {
+        positionFloatingAbove(detailCardEl, findComposerInput(null));
+      }
     }
 
-    function dismissNativePlusMenu(menuEl) {
-      try {
-        const KE = win?.KeyboardEvent || globalThis.KeyboardEvent;
-        if (typeof KE === 'function') {
-          menuEl?.dispatchEvent?.(new KE('keydown', { key: 'Escape', bubbles: true }));
-          doc.dispatchEvent?.(new KE('keydown', { key: 'Escape', bubbles: true }));
-        }
-      } catch {}
-    }
-
-    function makePlusMenuRow({ iconName, title, sub = '', onClick, actionLabel = '', onAction = null }) {
+    function makeMentionMenuRow({ iconName, dotColor = '', avatarDataUrl = '', dataAttr = null, title, sub = '', active = false, onClick, actionLabel = '', onAction = null }) {
       const row = doc.createElement('div');
-      row.className = 'rokbot-cplus-menu__row';
+      row.className = `rokbot-cplus-menu__row${active ? ' is-active' : ''}`;
+      if (dataAttr) row.setAttribute(dataAttr[0], dataAttr[1]);
 
       const main = doc.createElement('button');
       main.type = 'button';
       main.className = 'rokbot-cplus-menu__main';
-      main.setAttribute('role', 'menuitem');
+      main.setAttribute('role', 'option');
       const iconBox = doc.createElement('span');
       iconBox.className = 'rokbot-cplus-menu__icon';
-      iconBox.appendChild(createSvgIcon(doc, iconName === 'paperclip' || iconName === 'terminal' ? iconName : 'puzzle', 14));
+      if (avatarDataUrl && (avatarDataUrl.startsWith('data:image/') || avatarDataUrl.startsWith('/avatars/'))) {
+        const img = doc.createElement('img');
+        img.src = avatarDataUrl.startsWith('/avatars/') ? `${baseOrigin()}${avatarDataUrl}` : avatarDataUrl;
+        img.alt = title || '';
+        img.style.width = '20px';
+        img.style.height = '20px';
+        img.style.borderRadius = '999px';
+        img.style.objectFit = 'cover';
+        iconBox.appendChild(img);
+      } else if (dotColor) {
+        const dot = doc.createElement('span');
+        dot.className = 'rokbot-cplus-menu__dot';
+        dot.style.backgroundColor = dotColor;
+        iconBox.appendChild(dot);
+      } else {
+        const mappedIcon = iconName === 'terminal' ? 'terminal' : (iconName === 'users' ? 'users' : 'puzzle');
+        iconBox.appendChild(createSvgIcon(doc, mappedIcon, 14));
+      }
       const meta = doc.createElement('div');
       meta.className = 'rokbot-cplus-menu__meta';
       const tEl = doc.createElement('span');
@@ -4028,36 +4190,87 @@
       return row;
     }
 
-    function populatePluginMenuSection(container, anchorRef, dismissFn) {
-      container.replaceChildren();
-      const sep1 = doc.createElement('div');
-      sep1.className = 'rokbot-cplus-menu__sep';
-      const sec = doc.createElement('div');
-      sec.className = 'rokbot-cplus-menu__sec';
-      sec.textContent = tr('插件', 'Plugins');
-      container.append(sep1, sec);
+    function selectMentionOption(entry) {
+      const input = mentionState.input;
+      if (!input || !entry) return;
+      const isBot = entry.kind === 'bot';
+      const item = entry.kind === 'plugin' ? entry.plugin : entry;
+      const label = isBot ? String(entry.name || entry.id) : pluginDisplayTitle(item);
+      const token = `@${label} `;
+      if (!isBot && item?.id) {
+        mentionedPlugins.set(item.id, item);
+      }
 
-      const items = normalizePluginItems(latestPluginsSnapshot);
-      if (items.length === 0) {
-        const empty = doc.createElement('div');
-        empty.className = 'rokbot-cplus-menu__empty';
-        empty.textContent = latestPluginsSnapshot === null
-          ? tr('正在加载插件列表…', 'Loading plugins…')
-          : tr('暂无已启用插件，可在设置中安装', 'No enabled plugins yet');
-        container.appendChild(empty);
-      } else {
-        for (const item of items) {
-          container.appendChild(makePlusMenuRow({
+      const txt = getComposerText(input);
+      const sIdx = Math.max(0, Math.min(mentionState.trigStart, txt.length));
+      const eIdx = Math.max(sIdx, Math.min(mentionState.trigEnd, txt.length));
+      const before = txt.slice(0, sIdx);
+      const after = txt.slice(eIdx).replace(/^ /, '');
+      const next = `${before}${token}${after}`;
+      closeMentionMenu();
+      setComposerText(input, next, before.length + token.length);
+      syncComposerMentionStrip(null, input);
+    }
+
+    function renderMentionMenu() {
+      if (!mentionState.open || !mentionState.input || destroyed) {
+        closeMentionMenu();
+        return;
+      }
+      ensureStyle(doc);
+      if (!mentionMenuEl) {
+        mentionMenuEl = doc.createElement('div');
+        mentionMenuEl.className = 'rokbot-cplus-menu';
+        mentionMenuEl.setAttribute(MENTION_MENU_ATTR, '1');
+        mentionMenuEl.setAttribute('role', 'listbox');
+        (doc.body || doc.documentElement)?.appendChild?.(mentionMenuEl);
+      }
+      mentionMenuEl.setAttribute(THEME_ATTR, resolveHostTheme(doc, win));
+      positionFloatingAbove(mentionMenuEl, mentionState.input);
+      mentionMenuEl.replaceChildren();
+
+      const botEntries = [];
+      const pluginEntries = [];
+      mentionState.items.forEach((entry, idx) => {
+        if (entry?.kind === 'bot') botEntries.push({ entry, idx });
+        else pluginEntries.push({ entry, idx });
+      });
+
+      if (botEntries.length > 0) {
+        const secBots = doc.createElement('div');
+        secBots.className = 'rokbot-cplus-menu__sec';
+        secBots.textContent = tr('机器人', 'Bots');
+        mentionMenuEl.appendChild(secBots);
+        for (const { entry, idx } of botEntries) {
+          mentionMenuEl.appendChild(makeMentionMenuRow({
+            iconName: entry.isEveryone ? 'users' : '',
+            dotColor: entry.isEveryone ? '' : (entry.avatarColor || '#1084FE'),
+            avatarDataUrl: entry.avatarDataUrl || entry.avatarUrl || '',
+            dataAttr: ['data-rokbot-mention-bot', entry.id],
+            title: entry.isEveryone ? 'everyone' : entry.name,
+            active: idx === mentionState.activeIdx,
+            onClick: () => selectMentionOption(entry),
+          }));
+        }
+      }
+
+      if (pluginEntries.length > 0) {
+        const sec = doc.createElement('div');
+        sec.className = 'rokbot-cplus-menu__sec';
+        sec.textContent = tr('插件', 'Plugins');
+        mentionMenuEl.appendChild(sec);
+        for (const { entry, idx } of pluginEntries) {
+          const item = entry.kind === 'plugin' ? entry.plugin : entry;
+          mentionMenuEl.appendChild(makeMentionMenuRow({
             iconName: item.id === 'coding-agents' ? 'terminal' : 'puzzle',
+            dataAttr: ['data-rokbot-mention-plugin-opt', item.id],
             title: pluginDisplayTitle(item),
             sub: pluginDisplaySub(item),
-            onClick: () => {
-              insertPluginReferenceIntoComposer(anchorRef, item);
-              dismissFn();
-            },
+            active: idx === mentionState.activeIdx,
+            onClick: () => selectMentionOption(entry),
             actionLabel: item.hasUi ? (item.id === 'coding-agents' ? tr('工作台', 'Workbench') : tr('打开', 'Open')) : '',
             onAction: item.hasUi ? () => {
-              dismissFn();
+              closeMentionMenu();
               if (item.id === 'coding-agents') {
                 if (typeof openWorkbench === 'function') openWorkbench({ machineId: item.machineId || undefined });
                 else openPluginUi?.('coding-agents', { machineId: item.machineId || undefined });
@@ -4068,153 +4281,82 @@
           }));
         }
       }
-
-      const sep2 = doc.createElement('div');
-      sep2.className = 'rokbot-cplus-menu__sep';
-      container.appendChild(sep2);
-      container.appendChild(makePlusMenuRow({
-        iconName: 'puzzle',
-        title: tr('管理插件与市场…', 'Plugins & Marketplace…'),
-        onClick: () => {
-          dismissFn();
-          if (typeof openPluginsSettings === 'function') openPluginsSettings();
-          else doc.querySelector?.('[data-rokbot-plugins-nav="1"]')?.click?.();
-        },
-      }));
     }
 
-    function populateNativePlusSection(menuEl, anchorRef) {
-      if (!menuEl || destroyed) return false;
-      ensureStyle(doc);
-      let section = menuEl.querySelector?.(`[${PLUS_PLUGINS_ATTR}="1"]`) ?? null;
-      if (!section) {
-        section = doc.createElement('div');
-        section.setAttribute(PLUS_PLUGINS_ATTR, '1');
-        menuEl.appendChild(section);
+    function updateMentionPicker(input) {
+      if (!input || destroyed) {
+        closeMentionMenu();
+        return;
       }
-      section.setAttribute(THEME_ATTR, resolveHostTheme(doc, win));
-      populatePluginMenuSection(section, anchorRef, () => dismissNativePlusMenu(menuEl));
-      return true;
-    }
-
-    function injectIntoOpenNativeMenus(anchorRef) {
-      if (destroyed || typeof doc.querySelectorAll !== 'function') return false;
-      const menus = doc.querySelectorAll('[role="menu"]');
-      let found = false;
-      for (const m of menus) {
-        if (m.getAttribute?.(PLUS_MENU_ATTR) === '1' || m.closest?.(`[${PLUS_MENU_ATTR}="1"]`)) continue;
-        // Skip unrelated context menus if they don't look like attachment menus when closed
-        populateNativePlusSection(m, anchorRef);
-        found = true;
+      const txt = getComposerText(input);
+      const pos = (input.tagName === 'TEXTAREA' || input.tagName === 'INPUT') && Number.isFinite(Number(input.selectionStart))
+        ? Number(input.selectionStart)
+        : txt.length;
+      const before = txt.slice(0, pos);
+      const m = /(?:^|\s)[@\uFF20]([^\s@\uFF20]{0,24})$/.exec(before);
+      if (!m) {
+        closeMentionMenu();
+        return;
       }
-      return found;
-    }
-
-    function scheduleNativePlusInjection(anchorBtn) {
-      pendingNativePlusAnchor = anchorBtn;
-      pendingNativePlusUntil = Date.now() + 500;
-      nativePlusAnchor = anchorBtn;
-      if (nativePlusTimer) {
-        clearTimeout(nativePlusTimer);
-        nativePlusTimer = null;
+      const trigStart = before.length - m[1].length - 1;
+      const query = m[1].toLowerCase();
+      if (latestPluginsSnapshot === null) {
+        void refreshPluginsStatus();
       }
-      const attempt = () => {
-        if (destroyed) return;
-        injectIntoOpenNativeMenus(anchorBtn);
-      };
-      Promise.resolve().then(attempt);
-      nativePlusTimer = setTimeout(() => {
-        attempt();
-        nativePlusTimer = setTimeout(attempt, 80);
-      }, 15);
-    }
-
-    function closePlusMenu() {
-      if (plusMenuEl) {
-        plusMenuEl.remove?.();
-        plusMenuEl = null;
+      const allPlugins = normalizePluginItems(latestPluginsSnapshot);
+      // Zero enabled plugins -> let native chat @bot picker handle "@" untouched.
+      if (allPlugins.length === 0) {
+        closeMentionMenu();
+        return;
       }
-      plusMenuAnchor = null;
-    }
-
-    function positionPlusMenu(menu, anchorBtn) {
-      if (!menu?.style) return;
-      const rect = typeof anchorBtn?.getBoundingClientRect === 'function' ? anchorBtn.getBoundingClientRect() : null;
-      const vh = Number(win?.innerHeight) || 800;
-      const vw = Number(win?.innerWidth) || 1200;
-      if (rect && (rect.width > 0 || rect.height > 0)) {
-        const left = Math.max(12, Math.min(vw - 290, Math.round(rect.left)));
-        const bottom = Math.max(16, Math.round(vh - rect.top + 8));
-        menu.style.left = `${left}px`;
-        menu.style.bottom = `${bottom}px`;
-      } else {
-        menu.style.left = '24px';
-        menu.style.bottom = '84px';
+      void refreshBotsCache();
+      const activeId = resolveActiveAgentIdFromEnv();
+      const activeGroup = activeId ? cachedGroups.get(activeId) : null;
+      let scopedBots = cachedBots;
+      if (activeGroup) {
+        const byId = new Map(cachedBots.map(b => [b.id, b]));
+        const members = activeGroup.memberIds.map(id => byId.get(id)).filter(Boolean);
+        scopedBots = [
+          { id: 'everyone', name: 'everyone', isEveryone: true, avatarColor: '' },
+          ...(members.length > 0 ? members : cachedBots),
+        ];
       }
-    }
-
-    function renderPlusMenu() {
-      if (!plusMenuAnchor || destroyed) return;
-      ensureStyle(doc);
-      if (!plusMenuEl) {
-        plusMenuEl = doc.createElement('div');
-        plusMenuEl.className = 'rokbot-cplus-menu';
-        plusMenuEl.setAttribute(PLUS_MENU_ATTR, '1');
-        plusMenuEl.setAttribute('role', 'menu');
-        (doc.body || doc.documentElement)?.appendChild?.(plusMenuEl);
+      const filteredBots = scopedBots
+        .filter(bot => {
+          if (!query) return true;
+          if (bot.isEveryone) return 'everyone'.includes(query) || 'all'.includes(query) || '所有人'.includes(query);
+          return bot.name.toLowerCase().includes(query) || bot.id.toLowerCase().includes(query);
+        })
+        .slice(0, activeGroup ? scopedBots.length : 5)
+        .map(bot => ({ kind: 'bot', ...bot }));
+      const filteredPlugins = allPlugins
+        .filter(item => {
+          if (!query) return true;
+          const title = pluginDisplayTitle(item).toLowerCase();
+          return title.includes(query)
+            || item.id.toLowerCase().includes(query)
+            || pluginDisplaySub(item).toLowerCase().includes(query);
+        })
+        .map(plugin => ({ kind: 'plugin', plugin }));
+      const combined = [...filteredBots, ...filteredPlugins];
+      if (combined.length === 0) {
+        closeMentionMenu();
+        return;
       }
-      plusMenuEl.setAttribute(THEME_ATTR, resolveHostTheme(doc, win));
-      positionPlusMenu(plusMenuEl, plusMenuAnchor);
-      plusMenuEl.replaceChildren();
-
-      // 1. Level-1 Attachment Section (preserve original hierarchy)
-      const anchorRef = plusMenuAnchor;
-      plusMenuEl.appendChild(makePlusMenuRow({
-        iconName: 'paperclip',
-        title: tr('照片或文件', 'Photos & files'),
-        sub: tr('从本地选择图片、代码或文档上传', 'Choose photos or local files to attach'),
-        onClick: () => {
-          closePlusMenu();
-          bypassAttachUntil = Date.now() + 800;
-          anchorRef?.click?.();
-        },
-      }));
-
-      // 2. Append Plugins Section under subheading
-      const pluginHost = doc.createElement('div');
-      pluginHost.setAttribute(PLUS_PLUGINS_ATTR, '1');
-      plusMenuEl.appendChild(pluginHost);
-      populatePluginMenuSection(pluginHost, anchorRef, closePlusMenu);
+      mentionState.open = true;
+      mentionState.input = input;
+      mentionState.trigStart = trigStart;
+      mentionState.trigEnd = pos;
+      mentionState.query = query;
+      mentionState.items = combined;
+      mentionState.activeIdx = 0;
+      renderMentionMenu();
     }
 
     const onDocCaptureClick = ev => {
       if (destroyed) return;
-      const attachBtn = findAttachPlusButton(ev?.target);
-      if (attachBtn) {
-        if (hasNativePlusPopup(attachBtn)) {
-          // Let native Level-1 Radix menu open, then append Plugins subheading section
-          closePlusMenu();
-          closePluginDetailCard();
-          scheduleNativePlusInjection(attachBtn);
-          void refreshPluginsStatus();
-          return;
-        }
-        if (Date.now() < bypassAttachUntil) return;
-        ev.preventDefault?.();
-        ev.stopPropagation?.();
-        ev.stopImmediatePropagation?.();
-        closePluginDetailCard();
-        if (plusMenuEl && plusMenuAnchor === attachBtn) {
-          closePlusMenu();
-          return;
-        }
-        plusMenuAnchor = attachBtn;
-        renderPlusMenu();
-        void refreshPluginsStatus();
-        return;
-      }
-      if (plusMenuEl && !isNodeInside(plusMenuEl, ev?.target)) {
-        closePlusMenu();
+      if (mentionMenuEl && !isNodeInside(mentionMenuEl, ev?.target) && ev?.target !== mentionState.input) {
+        closeMentionMenu();
       }
       if (detailCardEl && !isNodeInside(detailCardEl, ev?.target) && !ev?.target?.closest?.(`[${PLUGIN_MENTION_LINK_ATTR}]`)) {
         closePluginDetailCard();
@@ -4223,15 +4365,21 @@
 
     const onDocKeyDown = ev => {
       if (ev?.key === 'Escape') {
-        if (plusMenuEl) closePlusMenu();
+        if (mentionMenuEl) closeMentionMenu();
         if (detailCardEl) closePluginDetailCard();
       }
     };
 
     doc.addEventListener?.('click', onDocCaptureClick, true);
     doc.addEventListener?.('keydown', onDocKeyDown);
+    win?.addEventListener?.('resize', repositionFloatingUi);
+    win?.visualViewport?.addEventListener?.('resize', repositionFloatingUi);
+    win?.visualViewport?.addEventListener?.('scroll', repositionFloatingUi);
     if (typeof getPlugins === 'function') {
       void refreshPluginsStatus();
+    }
+    if (typeof listAgents === 'function') {
+      void refreshBotsCache();
     }
 
     if (typeof onPluginsChanged === 'function') {
@@ -4245,7 +4393,7 @@
         if (Array.isArray(mutations) && mutations.length > 0 && mutations.every(m => {
           const target = m?.target;
           return target && typeof target.closest === 'function'
-            && (target.closest(`[${TRAY_ATTR}]`) || target.closest(`[${CARD_ATTR}]`) || target.closest(`[${DRAWER_ATTR}]`) || target.closest(`[${PLUS_MENU_ATTR}]`) || target.closest(`[${PLUS_PLUGINS_ATTR}]`) || target.closest(`[${MENTION_STRIP_ATTR}]`) || target.closest(`[${DETAIL_CARD_ATTR}]`));
+            && (target.closest(`[${TRAY_ATTR}]`) || target.closest(`[${CARD_ATTR}]`) || target.closest(`[${DRAWER_ATTR}]`) || target.closest(`[${MENTION_MENU_ATTR}]`) || target.closest(`[${MENTION_STRIP_ATTR}]`) || target.closest(`[${DETAIL_CARD_ATTR}]`));
         })) return;
         scheduleSync();
       });
@@ -4280,15 +4428,14 @@
       closeDrawer,
       destroy() {
         destroyed = true;
-        if (nativePlusTimer) {
-          clearTimeout(nativePlusTimer);
-          nativePlusTimer = null;
-        }
-        closePlusMenu();
+        closeMentionMenu();
         closePluginDetailCard();
         closeDrawer();
         doc.removeEventListener?.('click', onDocCaptureClick, true);
         doc.removeEventListener?.('keydown', onDocKeyDown);
+        win?.removeEventListener?.('resize', repositionFloatingUi);
+        win?.visualViewport?.removeEventListener?.('resize', repositionFloatingUi);
+        win?.visualViewport?.removeEventListener?.('scroll', repositionFloatingUi);
         drawerState.backdropEl?.remove?.();
         drawerState.backdropEl = null;
         drawerState.panelEl = null;
@@ -4301,7 +4448,7 @@
         unsubscribe?.();
         unsubscribe = null;
         if (typeof doc.querySelectorAll === 'function') {
-          for (const el of doc.querySelectorAll(`[${TRAY_ATTR}], [${CARD_ATTR}], [${DRAWER_ATTR}], [${PLUS_MENU_ATTR}], [${PLUS_PLUGINS_ATTR}], [${MENTION_STRIP_ATTR}], [${DETAIL_CARD_ATTR}]`)) el.remove?.();
+          for (const el of doc.querySelectorAll(`[${TRAY_ATTR}], [${CARD_ATTR}], [${DRAWER_ATTR}], [${MENTION_MENU_ATTR}], [${MENTION_STRIP_ATTR}], [${DETAIL_CARD_ATTR}]`)) el.remove?.();
         }
       },
     };

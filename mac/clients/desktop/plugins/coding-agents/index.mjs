@@ -10,18 +10,21 @@ import {
   ANTIGRAVITY_APP,
   createAntigravitySessionAdapter,
   detectAntigravity,
+  discoverAntigravityModels,
   findAntigravity,
 } from './adapters/antigravity-adapter.mjs';
 import {
   CLAUDE_APP,
   createClaudeSessionAdapter,
   detectClaude,
+  discoverClaudeModels,
   findClaude,
 } from './adapters/claude-adapter.mjs';
 import {
   CODEX_APP,
   createCodexSessionAdapter,
   detectCodex,
+  discoverCodexModels,
   findCodex,
 } from './adapters/codex-adapter.mjs';
 import {
@@ -30,6 +33,7 @@ import {
   readAntigravityExternalTimeline,
   readClaudeExternalTimeline,
 } from './external-sessions.mjs';
+import { discoverAllCliTools, discoverCliTools } from './cli-tools.mjs';
 import { createWorktreeTerminalManager } from './terminal.mjs';
 import {
   collectGitDiff,
@@ -66,6 +70,7 @@ const PLUGIN_DESCRIPTOR = Object.freeze({
   icon: 'terminal',
   category: 'development',
   experimental: true,
+  defaultEnabled: false,
   slot: 'coding-agent',
   priority: 100,
   platforms: Object.freeze(['darwin', 'win32', 'linux']),
@@ -426,6 +431,7 @@ export function createCodingAgentsPlugin(options = {}) {
       diffSummary: session.diffSummary ?? null,
       permissionMode: session.permissionMode,
       model: session.model ?? null,
+      effort: session.effort ?? null,
       status: session.status,
       externalSessionId: session.externalSessionId ?? null,
       error: session.error ?? null,
@@ -508,7 +514,7 @@ export function createCodingAgentsPlugin(options = {}) {
     if (cachedEngines && !refresh) return cachedEngines;
 
     const overrides = options.engines ?? {};
-    const [antigravity, claude, codex] = await Promise.all([
+    const [rawAgy, rawClaude, rawCodex] = await Promise.all([
       overrides.antigravity?.executable
         ? Promise.resolve({
             id: 'antigravity',
@@ -537,6 +543,53 @@ export function createCodingAgentsPlugin(options = {}) {
           })
         : detectCodex({ env, home, platform, findExecutable: finders.codex }),
     ]);
+
+    const prev = cachedEngines ?? {};
+    const skipCliProbe = options.discoverModels === false;
+    const [agyModels, claudeModels, codexModels, cliTools] = await Promise.all([
+      Array.isArray(overrides.antigravity?.models)
+        ? Promise.resolve({ models: overrides.antigravity.models, defaultModel: overrides.antigravity.defaultModel || '' })
+        : (skipCliProbe || overrides.antigravity?.executable || !rawAgy.available
+            ? Promise.resolve({ models: prev.antigravity?.models ?? [], defaultModel: prev.antigravity?.defaultModel ?? '' })
+            : discoverAntigravityModels({ executable: rawAgy.executable, env, force: refresh })),
+      Array.isArray(overrides.claude?.models)
+        ? Promise.resolve({ models: overrides.claude.models, defaultModel: overrides.claude.defaultModel || '' })
+        : (skipCliProbe
+            ? Promise.resolve({ models: prev.claude?.models ?? [], defaultModel: prev.claude?.defaultModel ?? '' })
+            : discoverClaudeModels({ home, env })),
+      Array.isArray(overrides.codex?.models)
+        ? Promise.resolve({ models: overrides.codex.models, defaultModel: overrides.codex.defaultModel || '' })
+        : (skipCliProbe
+            ? Promise.resolve({ models: prev.codex?.models ?? [], defaultModel: prev.codex?.defaultModel ?? '' })
+            : discoverCodexModels({ home, env })),
+      skipCliProbe && prev.antigravity?.tools
+        ? Promise.resolve({
+            antigravity: prev.antigravity.tools,
+            claude: prev.claude?.tools,
+            codex: prev.codex?.tools,
+          })
+        : discoverAllCliTools({ home, env }).catch(() => ({})),
+    ]);
+
+    const antigravity = {
+      ...rawAgy,
+      models: agyModels.models,
+      ...(agyModels.defaultModel ? { defaultModel: agyModels.defaultModel } : {}),
+      tools: overrides.antigravity?.tools ?? cliTools.antigravity ?? prev.antigravity?.tools,
+    };
+    const claude = {
+      ...rawClaude,
+      models: claudeModels.models,
+      ...(claudeModels.defaultModel ? { defaultModel: claudeModels.defaultModel } : {}),
+      tools: overrides.claude?.tools ?? cliTools.claude ?? prev.claude?.tools,
+    };
+    const codex = {
+      ...rawCodex,
+      models: codexModels.models,
+      ...(codexModels.defaultModel ? { defaultModel: codexModels.defaultModel } : {}),
+      ...(codexModels.defaultEffort ? { defaultEffort: codexModels.defaultEffort } : {}),
+      tools: overrides.codex?.tools ?? cliTools.codex ?? prev.codex?.tools,
+    };
 
     cachedEngines = { antigravity, claude, codex };
     if (refresh) emitEventFn('engines.updated', cachedEngines);
@@ -731,6 +784,36 @@ export function createCodingAgentsPlugin(options = {}) {
         session.externalSessionId = event.externalSessionId;
       }
 
+      if (event.type === 'models_discovered' && event.engine && cachedEngines?.[event.engine]) {
+        const cur = cachedEngines[event.engine];
+        if (Array.isArray(event.models) && event.models.length > 0) {
+          cur.models = event.models;
+        }
+        if (event.currentModelId) {
+          cur.defaultModel = event.currentModelId;
+        }
+        emitEventFn('engines.updated', cachedEngines);
+        return;
+      }
+
+      if (event.type === 'commands_discovered' && event.engine && cachedEngines?.[event.engine]) {
+        const cur = cachedEngines[event.engine];
+        const prevTools = cur.tools && typeof cur.tools === 'object' ? cur.tools : {};
+        const nextCmds = Array.isArray(event.commands) && event.commands.length > 0
+          ? event.commands
+          : (prevTools.commands ?? []);
+        const nextMcps = Array.isArray(event.mcpServers) && event.mcpServers.length > 0
+          ? event.mcpServers
+          : (prevTools.mcpServers ?? []);
+        cur.tools = {
+          ...prevTools,
+          commands: nextCmds,
+          mcpServers: nextMcps,
+        };
+        emitEventFn('engines.updated', cachedEngines);
+        return;
+      }
+
       if (event.type === 'turn_started') {
         session.status = 'running';
         session.error = null;
@@ -822,6 +905,10 @@ export function createCodingAgentsPlugin(options = {}) {
         kind: req.kind ?? 'permission',
         title: req.title ?? 'Approve action',
         detail: req.detail ?? '',
+        ...(req.command ? { command: req.command } : {}),
+        ...(req.cwd ? { cwd: req.cwd } : {}),
+        ...(req.filePath ? { filePath: req.filePath } : {}),
+        ...(req.rawInput && typeof req.rawInput === 'object' ? { rawInput: req.rawInput } : {}),
         options: req.options ?? null,
       };
       session.status = 'needs_approval';
@@ -832,6 +919,8 @@ export function createCodingAgentsPlugin(options = {}) {
         kind: approval.kind,
         title: approval.title,
         detail: approval.detail,
+        ...(approval.command ? { command: approval.command } : {}),
+        ...(approval.filePath ? { filePath: approval.filePath } : {}),
       });
       notifyImmediate(session, { type: 'approval_requested', approval });
 
@@ -885,6 +974,7 @@ export function createCodingAgentsPlugin(options = {}) {
         cwd: session.cwd,
         permissionMode: session.permissionMode,
         model: session.model,
+        effort: session.effort,
         onEvent: handleAdapterEvent,
         onApprovalRequest: handleApprovalRequest,
         onInputRequest: handleInputRequest,
@@ -897,6 +987,7 @@ export function createCodingAgentsPlugin(options = {}) {
         cwd: session.cwd,
         permissionMode: session.permissionMode,
         model: session.model,
+        effort: session.effort,
         onEvent: handleAdapterEvent,
         onApprovalRequest: handleApprovalRequest,
         spawnImpl: override.spawnImpl,
@@ -973,7 +1064,7 @@ export function createCodingAgentsPlugin(options = {}) {
     });
   }
 
-  async function startTurn(session, promptText, { engine, permissionMode, model } = {}) {
+  async function startTurn(session, promptText, { engine, permissionMode, model, effort } = {}) {
     if (closed || !isPluginEnabled()) throw new Error('Coding agents plugin is disabled');
     if (!text(promptText)) throw new Error('A prompt is required');
     if (ACTIVE_STATES.has(session.status)) {
@@ -1003,6 +1094,9 @@ export function createCodingAgentsPlugin(options = {}) {
     if (model !== undefined) {
       session.model = model || null;
     }
+    if (effort !== undefined) {
+      session.effort = text(effort) ? effort.trim().toLowerCase() : null;
+    }
 
     session.status = 'starting';
     session.error = null;
@@ -1017,6 +1111,7 @@ export function createCodingAgentsPlugin(options = {}) {
           externalSessionId: session.externalSessionId,
           permissionMode: session.permissionMode,
           model: session.model,
+          ...(session.effort ? { effort: session.effort } : {}),
         });
         if (result?.externalSessionId) {
           session.externalSessionId = result.externalSessionId;
@@ -1096,6 +1191,7 @@ export function createCodingAgentsPlugin(options = {}) {
       diffSummary: null,
       permissionMode: normalizePermissionMode(args.permissionMode),
       model: text(args.model) ? args.model.trim() : null,
+      effort: text(args.effort) ? args.effort.trim().toLowerCase() : null,
       status: 'idle',
       externalSessionId: null,
       error: null,
@@ -1112,6 +1208,7 @@ export function createCodingAgentsPlugin(options = {}) {
       await startTurn(session, args.prompt, {
         permissionMode: session.permissionMode,
         model: session.model,
+        effort: session.effort,
       });
     }
 
@@ -1288,6 +1385,33 @@ export function createCodingAgentsPlugin(options = {}) {
         const engines = await detectAllEngines({ refresh: Boolean(args?.refresh) });
         return { engines };
       }
+      if (command === 'models.list') {
+        const engines = await detectAllEngines({ refresh: Boolean(args?.refresh) });
+        const modelsByEngine = {};
+        for (const [k, eng] of Object.entries(engines)) {
+          modelsByEngine[k] = {
+            models: Array.isArray(eng?.models) ? eng.models : [],
+            defaultModel: eng?.defaultModel ?? '',
+            ...(eng?.defaultEffort ? { defaultEffort: eng.defaultEffort } : {}),
+            ...(eng?.tools ? { tools: eng.tools } : {}),
+          };
+        }
+        return { engines, modelsByEngine };
+      }
+      if (command === 'tools.list') {
+        const session = text(args?.sessionId) ? sessions.get(args.sessionId) : null;
+        const targetCwd = text(args?.cwd) ? args.cwd.trim() : (session?.cwd || '');
+        const reqEng = text(args?.engine) ? args.engine.trim().toLowerCase() : (session?.engine || '');
+        if (reqEng && VALID_ENGINES.has(reqEng)) {
+          const tools = await discoverCliTools({ engine: reqEng, home, cwd: targetCwd, env });
+          if (cachedEngines?.[reqEng]) {
+            cachedEngines[reqEng].tools = tools;
+          }
+          return { engine: reqEng, cwd: targetCwd, tools };
+        }
+        const toolsByEngine = await discoverAllCliTools({ home, cwd: targetCwd, env });
+        return { cwd: targetCwd, toolsByEngine };
+      }
       if (command === 'sessions.list') {
         let list = [...sessions.values()];
         if (text(args?.engine)) list = list.filter(s => s.engine === args.engine);
@@ -1311,6 +1435,7 @@ export function createCodingAgentsPlugin(options = {}) {
           engine: args?.engine,
           permissionMode: args?.permissionMode,
           model: args?.model,
+          effort: args?.effort,
         });
         if (args?.waitMs) {
           await waitForSessionChange(session, Math.min(25000, Math.max(0, Number(args.waitMs) || 0)));

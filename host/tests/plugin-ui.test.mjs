@@ -364,7 +364,10 @@ test("coding-agents workbench UI contains zero native <select> elements and uses
   assert.ok(appSrc.includes("params.get('embed')"));
   assert.ok(cssSrc.includes('data-embed="android"'));
   assert.ok(appSrc.includes("files.attach"));
-  assert.ok(appSrc.includes("MODEL_CATALOG"));
+  assert.ok(appSrc.includes("getModelsForEngine"));
+  assert.ok(appSrc.includes("parseApprovalDisplay"));
+  assert.ok(appSrc.includes("appendTimelineGroupedEvents"));
+  assert.equal(appSrc.includes("gemini-3.1-pro"), false, "stale hardcoded model catalog must stay removed");
 });
 
 test("marketplace search, custom registry add/remove, install/uninstall, generic /plugin-ui/, and 2 MB command payload", async (t) => {

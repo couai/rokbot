@@ -24,6 +24,8 @@ export function createCodexPlugin({ createCodex = createCodexBridge } = {}) {
     description: 'Local Codex coding-agent bridge.',
     icon: 'code',
     category: 'development',
+    experimental: true,
+    defaultEnabled: false,
     slot: 'coding-agent-legacy',
     priority: 50,
     platforms: ['darwin', 'win32', 'linux'],

@@ -141,25 +141,71 @@ final class PluginModel {
         return new PluginLink(pluginId, sessionId, machineId);
     }
 
+    private static final Pattern IPV4_HOST_RE = Pattern.compile("^(?:\\d{1,3}\\.){3}\\d{1,3}(?::\\d{1,5})?(?:/.*)?$");
+    private static final Pattern DOMAIN_HOST_RE = Pattern.compile("^[a-z0-9-]+(?:\\.[a-z0-9-]+)+(?::\\d{1,5})?(?:/.*)?$");
+
+    private static boolean hasSentencePunctuation(String s) {
+        if (s == null) return false;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == '。' || c == '！' || c == '？' || c == '，' || c == '；' || c == '：'
+                    || c == ',' || c == '!' || c == '?' || c == ';' || c == ':') {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static boolean looksLikeUrlOrHost(String raw) {
+        if (raw == null) return false;
+        String s = raw.trim();
+        if (s.isEmpty() || s.length() > 120 || s.indexOf('\n') >= 0 || s.indexOf('\r') >= 0) return false;
+        for (int i = 0; i < s.length(); i++) {
+            if (Character.isWhitespace(s.charAt(i))) return false;
+        }
+        String lower = s.toLowerCase(Locale.US);
+        if (lower.startsWith("http://") || lower.startsWith("https://")
+                || lower.startsWith("rokbot-local://") || lower.contains("/plugin-ui/")) {
+            return true;
+        }
+        if (hasSentencePunctuation(s)) {
+            // Allow host:port only (single colon followed by digits, optional /path)
+            if (!(lower.startsWith("localhost:") || IPV4_HOST_RE.matcher(lower).matches() || DOMAIN_HOST_RE.matcher(lower).matches())) {
+                return false;
+            }
+        }
+        return "localhost".equals(lower)
+                || lower.startsWith("localhost:")
+                || IPV4_HOST_RE.matcher(lower).matches()
+                || DOMAIN_HOST_RE.matcher(lower).matches();
+    }
+
     /** Returns true when a clickable RN chat link preview card represents a RokBot coding workbench link. */
     static boolean isCodingLinkCardCandidate(String title, String subtitle) {
         String t = title == null ? "" : title.trim();
         String s = subtitle == null ? "" : subtitle.trim();
         if (t.isEmpty() && s.isEmpty()) return false;
-        String combined = (t + "\n" + s).toLowerCase(Locale.US);
-        if (combined.contains("/plugin-ui/coding-agents") || combined.contains("coding-workbench")) {
+        String tLower = t.toLowerCase(Locale.US);
+        String sLower = s.toLowerCase(Locale.US);
+        if (tLower.contains("/plugin-ui/coding-agents") || sLower.contains("/plugin-ui/coding-agents")
+                || tLower.contains("coding-workbench") || sLower.contains("coding-workbench")) {
             return true;
         }
-        boolean codingTitle = combined.contains("编码工作台")
-                || combined.contains("coding workbench")
-                || combined.contains("本地编码")
-                || combined.contains("coding agent")
-                || combined.contains("orca workbench");
-        if (codingTitle) return true;
-        if (combined.contains("rokbot.local") && (combined.contains("编码") || combined.contains("工作台") || combined.contains("coding") || combined.contains("worktree"))) {
-            return true;
+        if (t.isEmpty() || t.length() > 48 || t.indexOf('\n') >= 0 || hasSentencePunctuation(t)) {
+            return false;
         }
-        return false;
+        boolean explicitLabel = "打开编码工作台".equals(t)
+                || "编码工作台".equals(t)
+                || "打开工作台".equals(t)
+                || "本地编码代理".equals(t)
+                || "open coding workbench".equals(tLower)
+                || "coding workbench".equals(tLower)
+                || "coding agents workbench".equals(tLower)
+                || "orca workbench".equals(tLower)
+                || "open orca workbench".equals(tLower);
+        if (!explicitLabel) return false;
+        if (s.isEmpty() || s.equalsIgnoreCase(t)) return false;
+        return looksLikeUrlOrHost(s);
     }
 
     /** Strict allowlist for PluginWorkbenchActivity's embedded loopback proxy. */

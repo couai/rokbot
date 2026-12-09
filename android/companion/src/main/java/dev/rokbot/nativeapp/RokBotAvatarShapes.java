@@ -167,6 +167,10 @@ final class RokBotAvatarShapes {
             + "L67.03 95.71L65.96 96.15L63.63 96.64L61.06 96.63L58.25 96.12L27.01 87.88L25.66 87.36"
             + "L23.16 86.04L20.91 84.32L19.97 83.4L18.31 81.29L16.75 78.58L3.97 51.78L2.7 49L2.24 47.66"
             + "L1.71 45.1L1.65 43.87Z" },
+        { "pebble",
+            "M50 10C76 10 92 25 90 52C88 78 72 90 48 90C22 90 10 74 10 50C10 24 26 10 50 10Z" },
+        { "squircle",
+            "M50 8C82 8 92 18 92 50C92 82 82 92 50 92C18 92 8 82 8 50C8 18 18 8 50 8Z" },
     };
     // END HARVESTED SHAPES
 
@@ -264,5 +268,49 @@ final class RokBotAvatarShapes {
             }
         }
         return 0xFF1084FE;
+    }
+
+    private static final String[] DEALT_SHAPES = {
+        "blob", "pebble", "squircle", "tablet", "wedge", "hex", "cloud", "teardrop"
+    };
+
+    private static final String[] GROK_BOT_HUES = {
+        "brown", "red", "orange", "yellow", "green", "cyan", "blue", "violet", "magenta", "gray"
+    };
+
+    static long hashKey(String s) {
+        return hashKeyInt(s) & 0xFFFFFFFFL;
+    }
+
+    private static int hashKeyInt(String s) {
+        int h = (int) 2166136261L;
+        if (s != null) {
+            for (int i = 0; i < s.length(); i++) {
+                h = (h ^ s.charAt(i)) * 16777619;
+            }
+        }
+        return h;
+    }
+
+    static String defaultShapeForId(String id) {
+        if (id == null || id.isEmpty()) return DEFAULT_SHAPE;
+        int t = hashKeyInt(id);
+        t = (t ^ (t >>> 16)) * 73244475;
+        t = (t ^ (t >>> 13)) * (int) 3266489909L;
+        long u = (t ^ (t >>> 16)) & 0xFFFFFFFFL;
+        return DEALT_SHAPES[(int) (u % DEALT_SHAPES.length)];
+    }
+
+    static String defaultColorForId(String id) {
+        if (id == null || id.isEmpty()) return DEFAULT_COLOR;
+        int seed = hashKeyInt(id);
+        int a = seed + 1831565813;
+        int e = (a ^ (a >>> 15)) * (1 | a);
+        e = (e + (e ^ (e >>> 7)) * (61 | e)) ^ e;
+        long u = (e ^ (e >>> 14)) & 0xFFFFFFFFL;
+        double rand = u / 4294967296.0;
+        int idx = (int) Math.floor(rand * GROK_BOT_HUES.length);
+        if (idx < 0 || idx >= GROK_BOT_HUES.length) return DEFAULT_COLOR;
+        return GROK_BOT_HUES[idx];
     }
 }

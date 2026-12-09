@@ -57,6 +57,13 @@ function createSvgIcon(name, size = 14, className = '') {
     add('line', { x1: 10.2, y1: 10.2, x2: 13.5, y2: 13.5 });
   } else if (name === 'sparkles') {
     add('path', { d: 'M8 2.2 9.1 5.9 12.8 7 9.1 8.1 8 11.8 6.9 8.1 3.2 7 6.9 5.9z' });
+  } else if (name === 'code') {
+    add('polyline', { points: '5.5 4.5 2 8 5.5 11.5' });
+    add('polyline', { points: '10.5 4.5 14 8 10.5 11.5' });
+  } else if (name === 'layers') {
+    add('polygon', { points: '8 2 14 5.2 8 8.4 2 5.2 8 2' });
+    add('polyline', { points: '2 8.2 8 11.4 14 8.2' });
+    add('polyline', { points: '2 11.2 8 14.4 14 11.2' });
   } else if (name === 'wrench') {
     add('path', { d: 'M10.4 2.6a3.4 3.4 0 0 0-4.2 4.3L2.7 10.4a1.2 1.2 0 1 0 1.7 1.7l3.5-3.5a3.4 3.4 0 0 0 4.3-4.2l-1.9 1.9-1.5-1.5z' });
   } else if (name === 'folder') {
@@ -92,26 +99,15 @@ const ENGINE_META = {
   codex: { id: 'codex', short: 'Codex', name: 'Codex' },
 };
 
-const MODEL_CATALOG = {
-  antigravity: [
-    { id: '', zh: '默认模型 (Auto)', en: 'Default (Auto)', descZh: '跟随 Antigravity 当前默认配置', descEn: 'Use Antigravity default model' },
-    { id: 'gemini-3.1-pro', zh: 'Gemini 3.1 Pro', en: 'Gemini 3.1 Pro', descZh: '深度推理与复杂工程', descEn: 'Deep reasoning & complex coding' },
-    { id: 'gemini-2.5-pro', zh: 'Gemini 2.5 Pro', en: 'Gemini 2.5 Pro', descZh: '均衡高质量编码', descEn: 'Balanced high-quality coding' },
-    { id: 'claude-sonnet-4-6', zh: 'Claude Sonnet 4.6', en: 'Claude Sonnet 4.6', descZh: '快速精准代码编辑', descEn: 'Fast, precise code edits' },
-    { id: 'claude-opus-4-6', zh: 'Claude Opus 4.6', en: 'Claude Opus 4.6', descZh: '架构设计与疑难排障', descEn: 'Architecture & hard debugging' },
-  ],
+// Minimal alias fallback only used when live CLI discovery has not populated `engine.models` yet.
+const ENGINE_DEFAULT_MODELS = {
+  antigravity: [],
   claude: [
-    { id: '', zh: '默认模型 (Auto)', en: 'Default (Auto)', descZh: '跟随 Claude CLI 默认设置', descEn: 'Use Claude CLI default' },
-    { id: 'claude-sonnet-4-6', zh: 'Claude Sonnet 4.6', en: 'Claude Sonnet 4.6', descZh: '日常开发首选', descEn: 'Best everyday coding model' },
-    { id: 'claude-opus-4-6', zh: 'Claude Opus 4.6', en: 'Claude Opus 4.6', descZh: '深度重构与复杂规划', descEn: 'Heavy refactoring & planning' },
-    { id: 'claude-haiku-4-5', zh: 'Claude Haiku 4.5', en: 'Claude Haiku 4.5', descZh: '轻量高速响应', descEn: 'Fast lightweight tasks' },
+    { id: 'sonnet', name: 'Sonnet', descZh: 'Claude 默认均衡别名', descEn: 'Balanced Claude alias' },
+    { id: 'opus', name: 'Opus', descZh: 'Claude 深度推理别名', descEn: 'Deep reasoning Claude alias' },
+    { id: 'haiku', name: 'Haiku', descZh: 'Claude 快速轻量别名', descEn: 'Fast lightweight Claude alias' },
   ],
-  codex: [
-    { id: '', zh: '默认模型 (Auto)', en: 'Default (Auto)', descZh: '跟随 Codex CLI 默认配置', descEn: 'Use Codex CLI default' },
-    { id: 'gpt-5.4', zh: 'GPT-5.4', en: 'GPT-5.4', descZh: '全能旗舰推理模型', descEn: 'Flagship reasoning & code' },
-    { id: 'gpt-5.3-codex', zh: 'GPT-5.3 Codex', en: 'GPT-5.3 Codex', descZh: '代码编辑专项优化', descEn: 'Optimized for code synthesis' },
-    { id: 'o4-mini', zh: 'o4-mini', en: 'o4-mini', descZh: '极速修复与测试', descEn: 'Fast iterative fixes' },
-  ],
+  codex: [],
 };
 
 const PERMISSION_MODES = [
@@ -493,6 +489,7 @@ const state = {
   machines: [],
   selectedMachineId: null,
   enginesByMachine: new Map(),
+  toolsByKey: new Map(),
   reposByMachine: new Map(),
   sessionsByMachine: new Map(),
   openTabIds: [],
@@ -647,15 +644,53 @@ function getEngines(machineId = state.selectedMachineId) {
   return Object.values(ENGINE_META).map(meta => ({ id: meta.id, name: meta.name, available: false }));
 }
 
+function normalizeModelEntry(m) {
+  if (!m) return null;
+  if (typeof m === 'string') {
+    const id = m.trim();
+    return id ? { id, name: id } : null;
+  }
+  if (typeof m === 'object') {
+    const id = String(m.id ?? m.modelId ?? m.slug ?? '').trim();
+    if (!id) return null;
+    const name = String(m.name ?? m.display_name ?? m.label ?? id).trim() || id;
+    return {
+      id,
+      name,
+      ...(m.description ? { description: String(m.description) } : {}),
+      ...(m.descZh ? { descZh: String(m.descZh) } : {}),
+      ...(m.descEn ? { descEn: String(m.descEn) } : {}),
+    };
+  }
+  return null;
+}
+
 function normalizeEngine(item) {
   const id = String(item?.id || item?.engine || '').toLowerCase();
   const meta = ENGINE_META[id] || { id, short: id || 'agent', name: item?.name || id };
+  const rawModels = Array.isArray(item?.models) ? item.models : [];
+  const models = [];
+  const seen = new Set();
+  for (const entry of rawModels) {
+    const norm = normalizeModelEntry(entry);
+    if (norm && !seen.has(norm.id)) {
+      seen.add(norm.id);
+      models.push(norm);
+    }
+  }
+  const defaultModel = typeof item?.defaultModel === 'string' ? item.defaultModel.trim() : '';
+  const defaultEffort = typeof item?.defaultEffort === 'string' ? item.defaultEffort.trim().toLowerCase() : '';
+  const tools = item?.tools && typeof item.tools === 'object' ? item.tools : null;
   return {
     id: meta.id,
     short: meta.short,
     name: item?.name || meta.name,
     available: Boolean(item?.available ?? item?.installed ?? item?.detected),
     version: item?.version || null,
+    models,
+    defaultModel,
+    defaultEffort,
+    tools,
   };
 }
 
@@ -903,12 +938,13 @@ function makeStatusDotClass(status) {
 
 // --- Custom Pickers, Model/Engine Sheet, File Attachments & @ / Tools (Zero Native Selects) ---
 function getComposerConfig(session) {
-  if (!session) return { engine: 'antigravity', model: '', permissionMode: 'acceptEdits' };
+  if (!session) return { engine: 'antigravity', model: '', effort: '', permissionMode: 'acceptEdits' };
   let cfg = state.composerConfigBySession.get(session.id);
   if (!cfg) {
     cfg = {
       engine: String(session.engine || 'claude').toLowerCase(),
       model: session.model || '',
+      effort: session.effort || '',
       permissionMode: session.permissionMode || 'acceptEdits',
     };
     state.composerConfigBySession.set(session.id, cfg);
@@ -918,13 +954,145 @@ function getComposerConfig(session) {
 
 function setComposerConfig(sessionId, patch) {
   if (!sessionId) return;
-  const cur = state.composerConfigBySession.get(sessionId) || { engine: 'claude', model: '', permissionMode: 'acceptEdits' };
+  const cur = state.composerConfigBySession.get(sessionId) || { engine: 'claude', model: '', effort: '', permissionMode: 'acceptEdits' };
   state.composerConfigBySession.set(sessionId, { ...cur, ...patch });
 }
 
-function findModelLabel(engine, modelId) {
-  if (!modelId) return state.lang === 'zh' ? '默认模型' : 'Default';
-  const list = MODEL_CATALOG[engine] || [];
+function parseModelDisplayParts(entry) {
+  const rawName = String(entry?.zh || entry?.en || entry?.name || entry?.id || '').trim();
+  const id = String(entry?.id || '').trim();
+  if (!id) return { family: rawName, variant: '', id: '' };
+  const m = /^(.+?)\s*\(([^)]+)\)\s*$/.exec(rawName);
+  if (m) {
+    return { family: m[1].trim(), variant: m[2].trim(), id };
+  }
+  return { family: rawName, variant: '', id };
+}
+
+function groupModelsByFamily(models = [], defaultModelId = '') {
+  const groups = [];
+  const byFamily = new Map();
+  for (const entry of models) {
+    if (!entry?.id) continue;
+    const parts = parseModelDisplayParts(entry);
+    let grp = byFamily.get(parts.family);
+    if (!grp) {
+      grp = { family: parts.family, variants: [], hasDefault: false };
+      byFamily.set(parts.family, grp);
+      groups.push(grp);
+    }
+    const isDef = Boolean(defaultModelId && entry.id === defaultModelId) || Boolean(entry.isLiveDefault);
+    if (isDef) grp.hasDefault = true;
+    grp.variants.push({
+      id: entry.id,
+      name: entry.zh || entry.name || entry.id,
+      variant: parts.variant || entry.id,
+      isDefault: isDef,
+      desc: entry.descEn || entry.description || entry.id,
+    });
+  }
+  return groups;
+}
+
+const DEFAULT_ENGINE_TOOLS = {
+  antigravity: {
+    commands: [],
+    skills: [],
+    mcpServers: [],
+    capabilities: { groupModelsByFamily: true, supportsEffort: false, effortLevels: [], modes: ['default', 'acceptEdits', 'plan'] },
+  },
+  claude: {
+    commands: [],
+    skills: [],
+    mcpServers: [],
+    capabilities: { groupModelsByFamily: false, supportsEffort: true, effortLevels: ['low', 'medium', 'high', 'max'], modes: ['default', 'acceptEdits', 'plan'] },
+  },
+  codex: {
+    commands: [],
+    skills: [],
+    mcpServers: [],
+    capabilities: { groupModelsByFamily: false, supportsEffort: true, effortLevels: ['low', 'medium', 'high', 'xhigh'], modes: ['default', 'acceptEdits', 'plan'] },
+  },
+};
+
+function getToolsForEngine(engineId, session = getSelectedSession(), machineId = state.selectedMachineId) {
+  const key = String(engineId || 'claude').toLowerCase();
+  const sessKey = `${machineId || ''}:${session?.id || ''}:${key}`;
+  const cached = state.toolsByKey.get(sessKey);
+  if (cached) return cached;
+  const eng = getEngines(machineId).map(normalizeEngine).find(e => e.id === key);
+  if (eng?.tools) return eng.tools;
+  return DEFAULT_ENGINE_TOOLS[key] || DEFAULT_ENGINE_TOOLS.claude;
+}
+
+async function loadEngineTools(machineId, engineId, session) {
+  if (!machineId || !engineId) return null;
+  const key = String(engineId).toLowerCase();
+  const sessKey = `${machineId}:${session?.id || ''}:${key}`;
+  if (state.toolsByKey.has(sessKey)) return state.toolsByKey.get(sessKey);
+  state.toolsByKey.set(sessKey, getToolsForEngine(key, session, machineId));
+  try {
+    const res = await sendCommand(machineId, 'tools.list', {
+      engine: key,
+      ...(session?.id ? { sessionId: session.id } : {}),
+      ...(session?.cwd ? { cwd: session.cwd } : {}),
+    });
+    if (res?.tools) {
+      state.toolsByKey.set(sessKey, res.tools);
+      return res.tools;
+    }
+  } catch {}
+  return state.toolsByKey.get(sessKey);
+}
+
+function getModelsForEngine(engineId, machineId = state.selectedMachineId) {
+  const key = String(engineId || '').toLowerCase();
+  const engineObj = getEngines(machineId).map(normalizeEngine).find(e => e.id === key);
+  const live = Array.isArray(engineObj?.models) ? engineObj.models : [];
+  const defaultModelId = engineObj?.defaultModel || '';
+  const fallback = live.length > 0 ? [] : (ENGINE_DEFAULT_MODELS[key] || []);
+  const items = [];
+  const seen = new Set();
+  for (const m of [...live, ...fallback]) {
+    const norm = normalizeModelEntry(m);
+    if (norm && !seen.has(norm.id)) {
+      seen.add(norm.id);
+      items.push(norm);
+    }
+  }
+  if (defaultModelId && !seen.has(defaultModelId)) {
+    seen.add(defaultModelId);
+    items.unshift({ id: defaultModelId, name: defaultModelId });
+  }
+  const defaultMatch = defaultModelId ? items.find(m => m.id === defaultModelId) : null;
+  const defaultHint = defaultMatch ? (defaultMatch.name || defaultModelId) : (defaultModelId || '');
+  const defaultOpt = {
+    id: '',
+    zh: defaultHint ? `默认 (${defaultHint})` : '默认模型 (CLI)',
+    en: defaultHint ? `Default (${defaultHint})` : 'Default (CLI)',
+    descZh: '跟随本机 CLI 当前配置',
+    descEn: 'Use local CLI default setting',
+    isDefault: true,
+  };
+  return [
+    defaultOpt,
+    ...items.map(m => ({
+      id: m.id,
+      zh: m.name || m.id,
+      en: m.name || m.id,
+      descZh: m.descZh || m.description || (m.name && m.name !== m.id ? m.id : (m.id === defaultModelId ? '本机默认模型' : 'CLI 可用模型')),
+      descEn: m.descEn || m.description || (m.name && m.name !== m.id ? m.id : (m.id === defaultModelId ? 'Local CLI default' : 'Available via local CLI')),
+      isLiveDefault: m.id === defaultModelId,
+    })),
+  ];
+}
+
+function findModelLabel(engine, modelId, machineId = state.selectedMachineId) {
+  const list = getModelsForEngine(engine, machineId);
+  if (!modelId) {
+    const def = list[0];
+    return state.lang === 'zh' ? (def?.zh || '默认') : (def?.en || 'Default');
+  }
   const hit = list.find(m => m.id === modelId);
   if (hit) return state.lang === 'zh' ? hit.zh : hit.en;
   return modelId;
@@ -932,7 +1100,50 @@ function findModelLabel(engine, modelId) {
 
 function formatModelPillLabel(cfg) {
   const engName = ENGINE_META[cfg.engine]?.name || cfg.engine || 'Agent';
-  return `${engName} · ${findModelLabel(cfg.engine, cfg.model)}`;
+  const engineObj = getEngines(state.selectedMachineId).map(normalizeEngine).find(e => e.id === String(cfg.engine || '').toLowerCase());
+  const effTag = cfg.effort ? ` · ${cfg.effort[0].toUpperCase()}${cfg.effort.slice(1)}` : '';
+  if (!cfg.model) {
+    const defId = engineObj?.defaultModel;
+    if (defId) {
+      const defModel = (engineObj.models || []).find(m => m.id === defId);
+      const parts = parseModelDisplayParts({ id: defId, name: defModel?.name || defId });
+      const shortModel = parts.variant ? `${parts.family} · ${parts.variant}` : parts.family;
+      return `${engName} · ${shortModel}${effTag}`;
+    }
+    return `${engName} · ${state.lang === 'zh' ? '默认' : 'Auto'}${effTag}`;
+  }
+  const foundName = findModelLabel(cfg.engine, cfg.model);
+  const parts = parseModelDisplayParts({ id: cfg.model, name: foundName });
+  const shortModel = parts.variant ? `${parts.family} · ${parts.variant}` : parts.family;
+  return `${engName} · ${shortModel}${effTag}`;
+}
+
+async function refreshEngineModels(machineId = state.selectedMachineId) {
+  if (!machineId) return null;
+  try {
+    const res = await sendCommand(machineId, 'models.list', { refresh: true });
+    const byEngine = res?.modelsByEngine || res?.engines;
+    if (byEngine && typeof byEngine === 'object') {
+      const cur = getEngines(machineId).map(normalizeEngine);
+      const merged = ['antigravity', 'claude', 'codex'].map(engId => {
+        const base = cur.find(e => e.id === engId) || { id: engId, name: ENGINE_META[engId]?.name || engId, available: false };
+        const rec = Array.isArray(byEngine) ? byEngine.find(e => e.id === engId) : byEngine[engId];
+        if (!rec || typeof rec !== 'object') return base;
+        return {
+          ...base,
+          ...(typeof rec.available === 'boolean' ? { available: rec.available } : {}),
+          ...(Array.isArray(rec.models) ? { models: rec.models } : {}),
+          ...(typeof rec.defaultModel === 'string' ? { defaultModel: rec.defaultModel } : {}),
+        };
+      });
+      state.enginesByMachine.set(machineId, merged);
+      renderAgentPane();
+    }
+    return res;
+  } catch (err) {
+    showToast(err.message, { error: true });
+    return null;
+  }
 }
 
 function closeCustomPicker() {
@@ -1027,27 +1238,52 @@ function openEngineModelSheet(anchorEl) {
   panel.setAttribute('role', 'dialog');
   positionPickerPanel(panel, anchorEl);
 
+  let modelQuery = '';
+  let refreshingModels = false;
+  let expandedFamily = null;
+  void loadEngineTools(state.selectedMachineId, cfg.engine, session).then(() => {
+    if (!els.pickerRoot.hidden) renderSheet();
+  });
+
   const renderSheet = () => {
     panel.replaceChildren();
+    const handle = document.createElement('div');
+    handle.className = 'orca-sheet-handle';
+    panel.appendChild(handle);
+
     const head = document.createElement('div');
     head.className = 'orca-picker-head';
     const titleEl = document.createElement('span');
-    titleEl.textContent = state.lang === 'zh' ? '选择引擎、模型与权限' : 'Engine, Model & Mode';
+    titleEl.textContent = state.lang === 'zh' ? 'Model' : 'Model';
+    const headActions = document.createElement('div');
+    headActions.className = 'orca-sheet-head-actions';
+    const refreshBtn = document.createElement('button');
+    refreshBtn.type = 'button';
+    refreshBtn.className = 'orca-btn orca-btn-ghost orca-btn-xs';
+    refreshBtn.disabled = refreshingModels;
+    refreshBtn.textContent = refreshingModels
+      ? (state.lang === 'zh' ? '扫描中...' : 'Scanning...')
+      : (state.lang === 'zh' ? '刷新' : 'Refresh');
+    refreshBtn.addEventListener('click', async () => {
+      refreshingModels = true;
+      renderSheet();
+      await refreshEngineModels(state.selectedMachineId);
+      state.toolsByKey.delete(`${state.selectedMachineId || ''}:${session.id}:${cfg.engine}`);
+      await loadEngineTools(state.selectedMachineId, cfg.engine, session);
+      refreshingModels = false;
+      renderSheet();
+    });
     const closeBtn = document.createElement('button');
     closeBtn.type = 'button';
     closeBtn.className = 'orca-icon-btn';
     closeBtn.appendChild(createSvgIcon('close', 13));
     closeBtn.addEventListener('click', closeCustomPicker);
-    head.append(titleEl, closeBtn);
+    headActions.append(refreshBtn, closeBtn);
+    head.append(titleEl, headActions);
     panel.appendChild(head);
 
-    const engLbl = document.createElement('div');
-    engLbl.className = 'orca-sheet-section-lbl';
-    engLbl.textContent = state.lang === 'zh' ? '编码引擎' : 'Engine';
-    panel.appendChild(engLbl);
-
     const engSeg = document.createElement('div');
-    engSeg.className = 'orca-segmented';
+    engSeg.className = 'orca-segmented orca-sheet-eng-seg';
     for (const eng of ['antigravity', 'claude', 'codex']) {
       const b = document.createElement('button');
       b.type = 'button';
@@ -1055,9 +1291,14 @@ function openEngineModelSheet(anchorEl) {
       b.textContent = ENGINE_META[eng]?.name || eng;
       b.addEventListener('click', () => {
         cfg.engine = eng;
-        const catalog = MODEL_CATALOG[eng] || [];
-        if (cfg.model && !catalog.some(m => m.id === cfg.model)) cfg.model = '';
-        setComposerConfig(session.id, { engine: cfg.engine, model: cfg.model });
+        modelQuery = '';
+        expandedFamily = null;
+        const catalog = getModelsForEngine(eng);
+        if (cfg.model && catalog.length > 1 && !catalog.some(m => m.id === cfg.model)) cfg.model = '';
+        setComposerConfig(session.id, { engine: cfg.engine, model: cfg.model, effort: cfg.effort });
+        void loadEngineTools(state.selectedMachineId, eng, session).then(() => {
+          if (!els.pickerRoot.hidden) renderSheet();
+        });
         renderAgentPane();
         renderSheet();
       });
@@ -1065,34 +1306,171 @@ function openEngineModelSheet(anchorEl) {
     }
     panel.appendChild(engSeg);
 
-    const modLbl = document.createElement('div');
-    modLbl.className = 'orca-sheet-section-lbl';
-    modLbl.textContent = state.lang === 'zh' ? '模型选择' : 'Model';
-    panel.appendChild(modLbl);
+    const catalog = getModelsForEngine(cfg.engine);
+    const engineRec = getEngines(state.selectedMachineId).map(normalizeEngine).find(e => e.id === cfg.engine);
+    const cliTools = getToolsForEngine(cfg.engine, session, state.selectedMachineId);
+    const caps = cliTools?.capabilities || DEFAULT_ENGINE_TOOLS[cfg.engine]?.capabilities || {};
+    const useGroupedFamilies = Boolean(caps.groupModelsByFamily) && catalog.length > 1;
 
-    for (const m of MODEL_CATALOG[cfg.engine] || []) {
-      const opt = document.createElement('button');
-      opt.type = 'button';
-      const isSel = cfg.model === m.id;
-      opt.className = `orca-picker-opt${isSel ? ' is-selected' : ''}`;
-      const copy = document.createElement('span');
-      copy.className = 'orca-picker-opt-copy';
-      const title = document.createElement('span');
-      title.className = 'orca-picker-opt-title';
-      title.textContent = state.lang === 'zh' ? m.zh : m.en;
-      const sub = document.createElement('span');
-      sub.className = 'orca-picker-opt-sub';
-      sub.textContent = state.lang === 'zh' ? m.descZh : m.descEn;
-      copy.append(title, sub);
-      opt.appendChild(copy);
-      if (isSel) opt.appendChild(createSvgIcon('check', 14, 'orca-picker-check'));
-      opt.addEventListener('click', () => {
-        cfg.model = m.id;
-        setComposerConfig(session.id, { engine: cfg.engine, model: cfg.model, permissionMode: cfg.permissionMode });
-        closeCustomPicker();
-        renderAgentPane();
+    if (catalog.length > 8) {
+      const searchIn = document.createElement('input');
+      searchIn.type = 'search';
+      searchIn.className = 'orca-input-sm orca-sheet-filter';
+      searchIn.placeholder = state.lang === 'zh' ? '筛选模型...' : 'Filter models...';
+      searchIn.value = modelQuery;
+      searchIn.addEventListener('input', () => {
+        modelQuery = searchIn.value;
+        renderSheet();
+        const nextSearch = panel.querySelector('.orca-sheet-filter');
+        if (nextSearch) {
+          nextSearch.focus();
+          nextSearch.setSelectionRange(modelQuery.length, modelQuery.length);
+        }
       });
-      panel.appendChild(opt);
+      panel.appendChild(searchIn);
+    }
+
+    const needle = modelQuery.trim().toLowerCase();
+    const listWrap = document.createElement('div');
+    listWrap.className = 'orca-sheet-model-list';
+
+    if (useGroupedFamilies && !needle) {
+      const activeModelId = cfg.model || engineRec?.defaultModel || '';
+      const families = groupModelsByFamily(catalog.slice(1), engineRec?.defaultModel || '');
+      for (const fam of families) {
+        const activeVariant = fam.variants.find(v => v.id === activeModelId) || null;
+        const isGroupActive = Boolean(activeVariant);
+        const isExpanded = expandedFamily === fam.family || (expandedFamily === null && isGroupActive && fam.variants.length > 1);
+        const primaryVar = activeVariant || fam.variants[0];
+
+        const row = document.createElement('button');
+        row.type = 'button';
+        row.className = `orca-family-row${isGroupActive ? ' is-selected' : ''}`;
+
+        const copy = document.createElement('span');
+        copy.className = 'orca-family-copy';
+        const famName = document.createElement('span');
+        famName.className = 'orca-family-name';
+        famName.textContent = fam.family;
+        const famTier = document.createElement('span');
+        famTier.className = 'orca-family-tier';
+        famTier.textContent = primaryVar?.variant || '';
+        copy.append(famName, famTier);
+
+        if (fam.hasDefault) {
+          const badge = document.createElement('span');
+          badge.className = 'orca-family-badge';
+          badge.textContent = state.lang === 'zh' ? '默认' : 'Default';
+          copy.appendChild(badge);
+        }
+        row.appendChild(copy);
+
+        const right = document.createElement('span');
+        right.className = 'orca-family-right';
+        if (isGroupActive) right.appendChild(createSvgIcon('check', 15, 'orca-picker-check'));
+        if (fam.variants.length > 1) {
+          right.appendChild(createSvgIcon(isExpanded ? 'chevron-down' : 'chevron-right', 13, 'orca-family-chev'));
+        }
+        row.appendChild(right);
+
+        row.addEventListener('click', () => {
+          if (fam.variants.length <= 1) {
+            cfg.model = primaryVar?.id || '';
+            setComposerConfig(session.id, { engine: cfg.engine, model: cfg.model, effort: cfg.effort, permissionMode: cfg.permissionMode });
+            closeCustomPicker();
+            renderAgentPane();
+            return;
+          }
+          expandedFamily = (expandedFamily === fam.family || (expandedFamily === null && isGroupActive)) ? '' : fam.family;
+          renderSheet();
+        });
+        listWrap.appendChild(row);
+
+        if (isExpanded && fam.variants.length > 1) {
+          const chips = document.createElement('div');
+          chips.className = 'orca-variant-chips';
+          for (const v of fam.variants) {
+            const chip = document.createElement('button');
+            chip.type = 'button';
+            const chipSel = (cfg.model ? cfg.model === v.id : v.isDefault);
+            chip.className = `orca-variant-chip${chipSel ? ' is-active' : ''}`;
+            chip.textContent = v.variant;
+            chip.title = v.id;
+            chip.addEventListener('click', () => {
+              cfg.model = v.id;
+              setComposerConfig(session.id, { engine: cfg.engine, model: cfg.model, effort: cfg.effort, permissionMode: cfg.permissionMode });
+              closeCustomPicker();
+              renderAgentPane();
+            });
+            chips.appendChild(chip);
+          }
+          listWrap.appendChild(chips);
+        }
+      }
+    } else {
+      const visibleModels = needle
+        ? catalog.filter(m => !m.id || m.id.toLowerCase().includes(needle) || String(m.zh || '').toLowerCase().includes(needle) || String(m.en || '').toLowerCase().includes(needle))
+        : catalog;
+      for (const m of visibleModels) {
+        const opt = document.createElement('button');
+        opt.type = 'button';
+        const isSel = cfg.model === m.id;
+        opt.className = `orca-picker-opt${isSel ? ' is-selected' : ''}`;
+        const copy = document.createElement('span');
+        copy.className = 'orca-picker-opt-copy';
+        const title = document.createElement('span');
+        title.className = 'orca-picker-opt-title';
+        title.textContent = state.lang === 'zh' ? m.zh : m.en;
+        const sub = document.createElement('span');
+        sub.className = 'orca-picker-opt-sub mono';
+        sub.textContent = state.lang === 'zh' ? m.descZh : m.descEn;
+        copy.append(title, sub);
+        opt.appendChild(copy);
+        if (isSel) opt.appendChild(createSvgIcon('check', 14, 'orca-picker-check'));
+        opt.addEventListener('click', () => {
+          cfg.model = m.id;
+          setComposerConfig(session.id, { engine: cfg.engine, model: cfg.model, effort: cfg.effort, permissionMode: cfg.permissionMode });
+          closeCustomPicker();
+          renderAgentPane();
+        });
+        listWrap.appendChild(opt);
+      }
+    }
+
+    if (catalog.length <= 1) {
+      const hint = document.createElement('div');
+      hint.className = 'orca-sheet-empty-hint';
+      hint.textContent = state.lang === 'zh'
+        ? '未检测到该 CLI 的模型列表，可点击右上角“刷新”或手动输入模型 ID。'
+        : 'No models discovered from local CLI. Click Refresh or enter a model ID below.';
+      listWrap.appendChild(hint);
+    }
+    panel.appendChild(listWrap);
+
+    if (caps.supportsEffort && Array.isArray(caps.effortLevels) && caps.effortLevels.length > 0) {
+      const effLbl = document.createElement('div');
+      effLbl.className = 'orca-sheet-section-lbl';
+      effLbl.textContent = cfg.engine === 'codex'
+        ? (state.lang === 'zh' ? '推理强度 (Reasoning Effort)' : 'Reasoning Effort')
+        : (state.lang === 'zh' ? '思考深度 (Thinking Effort)' : 'Thinking Effort');
+      panel.appendChild(effLbl);
+
+      const effSeg = document.createElement('div');
+      effSeg.className = 'orca-segmented';
+      for (const lv of ['', ...caps.effortLevels]) {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = `orca-seg-btn${(cfg.effort || '') === lv ? ' is-active' : ''}`;
+        b.textContent = lv ? `${lv[0].toUpperCase()}${lv.slice(1)}` : (state.lang === 'zh' ? '默认' : 'Auto');
+        b.addEventListener('click', () => {
+          cfg.effort = lv;
+          setComposerConfig(session.id, { effort: lv });
+          renderAgentPane();
+          renderSheet();
+        });
+        effSeg.appendChild(b);
+      }
+      panel.appendChild(effSeg);
     }
 
     const customRow = document.createElement('div');
@@ -1108,7 +1486,7 @@ function openEngineModelSheet(anchorEl) {
     customApply.textContent = state.lang === 'zh' ? '应用' : 'Apply';
     customApply.addEventListener('click', () => {
       cfg.model = customIn.value.trim();
-      setComposerConfig(session.id, { engine: cfg.engine, model: cfg.model, permissionMode: cfg.permissionMode });
+      setComposerConfig(session.id, { engine: cfg.engine, model: cfg.model, effort: cfg.effort, permissionMode: cfg.permissionMode });
       closeCustomPicker();
       renderAgentPane();
     });
@@ -1136,6 +1514,31 @@ function openEngineModelSheet(anchorEl) {
       permSeg.appendChild(b);
     }
     panel.appendChild(permSeg);
+
+    const skillCount = Array.isArray(cliTools?.skills) ? cliTools.skills.length : 0;
+    const cmdCount = Array.isArray(cliTools?.commands) ? cliTools.commands.length : 0;
+    const mcpList = Array.isArray(cliTools?.mcpServers) ? cliTools.mcpServers : [];
+    const totalToolsCount = skillCount + cmdCount + mcpList.length;
+    const toolsFooter = document.createElement('button');
+    toolsFooter.type = 'button';
+    toolsFooter.className = 'orca-tools-footer-btn';
+    const tfLeft = document.createElement('span');
+    tfLeft.className = 'orca-tools-footer-left';
+    tfLeft.appendChild(createSvgIcon('code', 14));
+    const tfText = document.createElement('span');
+    const summaryParts = [];
+    if (skillCount > 0) summaryParts.push(state.lang === 'zh' ? `${skillCount} 技能` : `${skillCount} skills`);
+    if (cmdCount > 0) summaryParts.push(state.lang === 'zh' ? `${cmdCount} 命令` : `${cmdCount} commands`);
+    if (mcpList.length > 0) summaryParts.push(`MCP: ${mcpList.slice(0, 3).join(', ')}`);
+    const detailStr = summaryParts.length > 0 ? summaryParts.join(' · ') : (state.lang === 'zh' ? '打开 / 快捷指令与技能' : 'Open / tools & skills');
+    tfText.textContent = `${ENGINE_META[cfg.engine]?.name || cfg.engine} 工具与技能 (${totalToolsCount}) · ${detailStr}`;
+    tfLeft.appendChild(tfText);
+    toolsFooter.append(tfLeft, createSvgIcon('chevron-right', 14, 'orca-family-chev'));
+    toolsFooter.addEventListener('click', () => {
+      closeCustomPicker();
+      triggerMentionInsert('/');
+    });
+    panel.appendChild(toolsFooter);
   };
 
   renderSheet();
@@ -1353,27 +1756,12 @@ function openComposerAddSheet(anchorEl) {
   const session = getSelectedSession();
   if (!session) return;
   const zh = state.lang === 'zh';
-  const machine = state.machines.find(m => m.machineId === (session.machineId || state.selectedMachineId));
-  const extraPlugins = Array.isArray(machine?.plugins)
-    ? machine.plugins.filter(p => p && p.id && p.id !== 'coding-agents' && p.enabled !== false)
-    : [];
   const options = [
     { value: 'upload', label: zh ? '上传图片或本地文件' : 'Upload image or local file', sub: zh ? '支持截图、照片与源码文本附带发送' : 'Attach screenshots or text files' },
-    { value: 'mention-file', label: zh ? '引用工作区文件 (@)' : 'Reference workspace file (@)', sub: zh ? '从当前项目树搜索并插入文件引用' : 'Search & mention repo files' },
+    { value: 'mention-file', label: zh ? '引用工作区文件或插件 (@)' : 'Reference workspace files or plugins (@)', sub: zh ? '键入 @ 选择项目文件或插件 capability' : 'Type @ to pick files, context, or plugins' },
     { value: 'ctx-diff', label: zh ? '附带当前 Git Diff (@diff)' : 'Attach Git Diff (@diff)', sub: zh ? '将未提交变更摘要随本条指令发送' : 'Include uncommitted changes summary' },
     { value: 'ctx-terminal', label: zh ? '附带最近终端输出 (@terminal)' : 'Attach Terminal output (@terminal)', sub: zh ? '将最近命令执行日志作为上下文' : 'Include recent terminal output' },
     { value: 'ctx-git', label: zh ? '附带最近提交历史 (@git)' : 'Attach Git log (@git)', sub: zh ? '将最近 5 次提交附带给代理' : 'Include last 5 commit subjects' },
-    ...extraPlugins.map(p => {
-      const pname = (p.name && typeof p.name === 'object') ? (zh ? (p.name.zh || p.name.en) : (p.name.en || p.name.zh)) : (p.name || p.id);
-      return {
-        value: `plugin:${p.id}`,
-        label: zh ? `引用插件：${pname}` : `Mention plugin: ${pname}`,
-        sub: p.description && typeof p.description === 'object'
-          ? (zh ? (p.description.zh || p.description.en || p.id) : (p.description.en || p.description.zh || p.id))
-          : (p.description || p.id),
-        pluginName: pname,
-      };
-    }),
   ];
   openCustomPicker({
     title: zh ? '添加文件与上下文工具' : 'Add Files & Context Tools',
@@ -1391,18 +1779,6 @@ function openComposerAddSheet(anchorEl) {
         addAttachment(session.id, { kind: 'context', ctxId: 'terminal', dedupeKey: 'ctx:terminal', label: '@terminal' });
       } else if (val === 'ctx-git') {
         addAttachment(session.id, { kind: 'context', ctxId: 'git', dedupeKey: 'ctx:git', label: '@git' });
-      } else if (typeof val === 'string' && val.startsWith('plugin:')) {
-        const pid = val.slice('plugin:'.length);
-        const picked = options.find(o => o.value === val);
-        const label = picked?.pluginName || pid;
-        const meta = extraPlugins.find(p => String(p?.id || '') === pid) || null;
-        addAttachment(session.id, {
-          kind: 'plugin',
-          pluginId: pid,
-          dedupeKey: `plugin:${pid}`,
-          label: `@${label}`,
-          pluginMeta: meta,
-        });
       }
     },
   });
@@ -1414,8 +1790,8 @@ function triggerMentionInsert(char) {
   const pos = ta.selectionStart ?? ta.value.length;
   const before = ta.value.slice(0, pos);
   const after = ta.value.slice(pos);
-  const needSpace = char === '@' && before.length > 0 && !/\s$/.test(before) ? ' ' : '';
-  const inserted = char === '/' ? '/' : `${needSpace}@`;
+  const needSpace = (char === '@' || char === '/') && before.length > 0 && !/\s$/.test(before) ? ' ' : '';
+  const inserted = `${needSpace}${char}`;
   ta.value = `${before}${inserted}${after}`;
   const nextPos = before.length + inserted.length;
   ta.focus();
@@ -1448,15 +1824,16 @@ function renderComposerSuggest() {
     btn.className = `orca-suggest-item${idx === activeIdx ? ' is-active' : ''}`;
     const main = document.createElement('span');
     main.className = 'orca-suggest-main';
-    main.appendChild(createSvgIcon(item.icon || 'file-text', 13));
+    main.appendChild(createSvgIcon(item.icon || 'file-text', 14, 'orca-suggest-icon'));
     const title = document.createElement('span');
-    title.className = 'orca-suggest-title mono';
+    title.className = `orca-suggest-title${item.mode === 'slash' ? '' : ' mono'}`;
     title.textContent = item.title;
     main.appendChild(title);
     const sub = document.createElement('span');
     sub.className = 'orca-suggest-sub';
     sub.textContent = item.sub || '';
-    btn.append(main, sub);
+    main.appendChild(sub);
+    btn.appendChild(main);
     btn.addEventListener('mousedown', e => e.preventDefault());
     btn.addEventListener('click', () => applySuggestItem(item));
     els.composerSuggest.appendChild(btn);
@@ -1472,25 +1849,40 @@ function applySuggestItem(item) {
   const pos = ta.selectionStart ?? ta.value.length;
   if (mode === 'slash') {
     const zh = state.lang === 'zh';
-    ta.value = `${zh ? item.promptZh : item.promptEn} `;
+    const insertion = item.insertText || `${zh ? item.promptZh : item.promptEn} `;
+    const before = startIdx >= 0 ? ta.value.slice(0, startIdx) : '';
+    const after = ta.value.slice(pos).replace(/^\s*/, '');
+    ta.value = `${before}${insertion}${after}`;
+    const nextCursor = before.length + insertion.length;
     hideComposerSuggest();
     state.drafts.set(session.id, ta.value);
+    syncComposerActionButtons(session);
     syncComposerHeight();
     ta.focus();
+    try { ta.setSelectionRange(nextCursor, nextCursor); } catch {}
     return;
   }
   if (item.ctxId) {
     addAttachment(session.id, { kind: 'context', ctxId: item.ctxId, dedupeKey: `ctx:${item.ctxId}`, label: item.title });
+  } else if (item.pluginId) {
+    addAttachment(session.id, {
+      kind: 'plugin',
+      pluginId: item.pluginId,
+      dedupeKey: `plugin:${item.pluginId}`,
+      label: item.title,
+      pluginMeta: item.pluginMeta || null,
+    });
   } else if (item.filePath) {
     addAttachment(session.id, { kind: 'workspace-file', path: item.filePath, dedupeKey: `file:${item.filePath}`, label: `@${item.filePath}` });
   }
-  const replacement = item.ctxId ? `${item.title} ` : `@${item.filePath} `;
+  const replacement = item.pluginId ? '' : (item.ctxId ? `${item.title} ` : `@${item.filePath} `);
   const before = startIdx >= 0 ? ta.value.slice(0, startIdx) : ta.value;
-  const after = ta.value.slice(pos);
-  ta.value = `${before}${replacement}${after}`;
+  const after = ta.value.slice(pos).replace(/^ /, item.pluginId ? '' : '$&');
+  ta.value = `${before}${replacement}${after}`.replace(/^\s+/, '');
   const nextCursor = before.length + replacement.length;
   state.drafts.set(session.id, ta.value);
   hideComposerSuggest();
+  syncComposerActionButtons(session);
   syncComposerHeight();
   ta.focus();
   try { ta.setSelectionRange(nextCursor, nextCursor); } catch {}
@@ -1505,25 +1897,84 @@ function updateComposerSuggest() {
   const ta = els.composerInput;
   const pos = ta.selectionStart ?? ta.value.length;
   const before = ta.value.slice(0, pos);
+  const cfg = getComposerConfig(session);
+  const zh = state.lang === 'zh';
 
-  const slashMatch = /^\/([a-zA-Z0-9_-]*)$/.exec(before.trimStart());
+  const slashMatch = /(^|\s)\/([a-zA-Z0-9_:-]*)$/.exec(before);
   if (slashMatch) {
-    const q = slashMatch[1].toLowerCase();
-    const items = SLASH_COMMANDS
-      .filter(c => !q || c.cmd.slice(1).includes(q))
-      .map(c => ({
+    const q = slashMatch[2].toLowerCase();
+    const startIdx = before.length - slashMatch[2].length - 1;
+    const toolsData = getToolsForEngine(cfg.engine, session, state.selectedMachineId);
+    if (state.selectedMachineId && !state.toolsByKey.has(`${state.selectedMachineId}:${session.id}:${cfg.engine}`)) {
+      void loadEngineTools(state.selectedMachineId, cfg.engine, session).then(() => {
+        if (state.suggestState.open && state.suggestState.mode === 'slash') updateComposerSuggest();
+      });
+    }
+
+    const seen = new Set();
+    const rawItems = [];
+    for (const sk of (toolsData?.skills || [])) {
+      const name = String(sk?.name || sk?.id || '').trim();
+      if (!name || seen.has(`skill:${name}`)) continue;
+      seen.add(`skill:${name}`);
+      rawItems.push({
+        mode: 'slash',
+        icon: 'code',
+        title: name,
+        sub: sk.description || (zh ? `${ENGINE_META[cfg.engine]?.short || ''} 技能` : 'Skill'),
+        insertText: `/${name} `,
+        searchKey: `${name} ${sk.description || ''}`.toLowerCase(),
+      });
+    }
+    for (const cmd of (toolsData?.commands || [])) {
+      const cname = String(cmd?.name || '').trim();
+      if (!cname || seen.has(cname)) continue;
+      seen.add(cname);
+      rawItems.push({
+        mode: 'slash',
+        icon: 'sparkles',
+        title: cname,
+        sub: cmd.description || (zh ? 'CLI 斜杠指令' : 'CLI slash command'),
+        insertText: `${cname} `,
+        searchKey: `${cname} ${cmd.description || ''}`.toLowerCase(),
+      });
+    }
+    for (const mcpName of (toolsData?.mcpServers || [])) {
+      const mname = String(mcpName || '').trim();
+      if (!mname || seen.has(`mcp:${mname}`)) continue;
+      seen.add(`mcp:${mname}`);
+      rawItems.push({
+        mode: 'slash',
+        icon: 'wrench',
+        title: `mcp:${mname}`,
+        sub: zh ? '已配置 MCP 服务工具' : 'Configured MCP server',
+        insertText: zh ? `使用 ${mname} MCP 工具 ` : `Use ${mname} MCP server `,
+        searchKey: `mcp ${mname}`.toLowerCase(),
+      });
+    }
+    for (const c of SLASH_COMMANDS) {
+      if (seen.has(c.cmd)) continue;
+      seen.add(c.cmd);
+      rawItems.push({
+        mode: 'slash',
         icon: 'sparkles',
         title: c.cmd,
-        sub: state.lang === 'zh' ? c.zh : c.en,
+        sub: zh ? c.zh : c.en,
         promptZh: c.promptZh,
         promptEn: c.promptEn,
-      }));
-    state.suggestState = { open: items.length > 0, mode: 'slash', query: q, startIdx: 0, items, activeIdx: 0 };
+        searchKey: `${c.cmd} ${c.zh} ${c.en}`.toLowerCase(),
+      });
+    }
+
+    const items = rawItems
+      .filter(it => !q || it.searchKey.includes(q))
+      .slice(0, 14);
+    state.suggestState = { open: items.length > 0, mode: 'slash', query: q, startIdx, items, activeIdx: 0 };
     renderComposerSuggest();
     return;
   }
 
-  const atMatch = /(^|\s)@([^\s@]*)$/.exec(before);
+  const atMatch = /(^|\s)[@\uFF20]([^\s@\uFF20]*)$/.exec(before);
   if (atMatch) {
     const q = atMatch[2].toLowerCase();
     const startIdx = before.length - atMatch[2].length - 1;
@@ -1540,6 +1991,25 @@ function updateComposerSuggest() {
       { icon: 'git-branch', title: '@git', sub: zh ? '最近提交记录' : 'Recent commits', ctxId: 'git' },
     ].filter(x => !q || x.title.toLowerCase().includes(q));
 
+    const machine = state.machines.find(m => m.machineId === (session.machineId || state.selectedMachineId));
+    const pluginMatches = (Array.isArray(machine?.plugins) ? machine.plugins : [])
+      .filter(p => p && p.id && p.id !== 'coding-agents' && p.enabled !== false)
+      .map(p => {
+        const pname = (p.name && typeof p.name === 'object') ? (zh ? (p.name.zh || p.name.en) : (p.name.en || p.name.zh)) : (p.name || p.id);
+        const desc = p.description && typeof p.description === 'object'
+          ? (zh ? (p.description.zh || p.description.en || p.id) : (p.description.en || p.description.zh || p.id))
+          : (p.description || p.id);
+        return { p, pname, desc };
+      })
+      .filter(({ p, pname }) => !q || pname.toLowerCase().includes(q) || p.id.toLowerCase().includes(q))
+      .map(({ p, pname, desc }) => ({
+        icon: 'terminal',
+        title: `@${pname}`,
+        sub: desc,
+        pluginId: p.id,
+        pluginMeta: p,
+      }));
+
     const fileMatches = (files || [])
       .filter(f => f.type === 'file' && (!q || f.path.toLowerCase().includes(q)))
       .slice(0, 12)
@@ -1549,7 +2019,7 @@ function updateComposerSuggest() {
         sub: zh ? '文件' : 'File',
         filePath: f.path,
       }));
-    const items = [...ctxTools, ...fileMatches].slice(0, 14);
+    const items = [...pluginMatches, ...ctxTools, ...fileMatches].slice(0, 16);
     state.suggestState = { open: items.length > 0, mode: 'at', query: q, startIdx, items, activeIdx: 0 };
     renderComposerSuggest();
     return;
@@ -2000,14 +2470,14 @@ function createTimelineItemNode(ev, idx) {
     });
     const summary = document.createElement('summary');
     const toolLabel = compactToolTitle(ev.toolName || ev.name || 'tool');
-    const lowerTool = toolLabel.toLowerCase();
-    const iconName = /(bash|exec|shell|terminal|command|run)/.test(lowerTool)
-      ? 'terminal'
-      : (/(read|view|cat)/.test(lowerTool)
-        ? 'file-text'
-        : (/(edit|write|patch|replace)/.test(lowerTool)
-          ? 'pencil'
-          : (/(grep|glob|find|search)/.test(lowerTool) ? 'search' : 'wrench')));
+    const lowerTool = `${toolLabel} ${ev.toolName || ''} ${ev.name || ''}`.toLowerCase();
+    const iconName = /(edit|write|patch|replace)/.test(lowerTool)
+      ? 'pencil'
+      : (/(bash|exec|shell|terminal|command|run_command|\brun\b)/.test(lowerTool)
+        ? 'terminal'
+        : (/(read|view|cat|file|open)/.test(lowerTool)
+          ? 'file-text'
+          : (/(grep|glob|find|search|ripgrep|list_dir)/.test(lowerTool) ? 'search' : 'wrench')));
 
     const chev = createSvgIcon('chevron-right', 12, 'orca-acc-chevron');
     const icon = createSvgIcon(iconName, 13, 'orca-acc-icon');
@@ -2023,6 +2493,8 @@ function createTimelineItemNode(ev, idx) {
       desc.className = 'orca-acc-preview mono';
       desc.textContent = descText;
       summary.appendChild(desc);
+    } else {
+      summary.classList.add('has-no-preview');
     }
 
     const statusVal = ev.status || 'completed';
@@ -2097,6 +2569,86 @@ function createTimelineItemNode(ev, idx) {
   return null;
 }
 
+function parseApprovalDisplay(appr) {
+  let obj = null;
+  if (appr?.input && typeof appr.input === 'object') {
+    obj = appr.input;
+  } else if (typeof appr?.input === 'string') {
+    try {
+      const parsed = JSON.parse(appr.input);
+      if (parsed && typeof parsed === 'object') obj = parsed;
+    } catch {}
+  }
+  const detailStr = typeof appr?.detail === 'string' ? appr.detail.trim() : '';
+  if (!obj && detailStr.startsWith('{') && detailStr.endsWith('}')) {
+    try {
+      const parsed = JSON.parse(detailStr);
+      if (parsed && typeof parsed === 'object') obj = parsed;
+    } catch {}
+  }
+
+  const command = String(
+    appr?.command
+    || obj?.CommandLine || obj?.commandLine || obj?.command || obj?.cmd || obj?.script
+    || '',
+  ).trim();
+  const cwd = String(
+    appr?.cwd || obj?.Cwd || obj?.cwd || obj?.workdir || obj?.working_directory || '',
+  ).trim();
+  const filePath = String(
+    appr?.filePath
+    || obj?.TargetFile || obj?.targetFile || obj?.file_path || obj?.filePath || obj?.path || obj?.AbsolutePath
+    || '',
+  ).trim();
+  const rawTitle = String(appr?.title || appr?.toolName || '').trim();
+  const zh = state.lang === 'zh';
+
+  if (command) {
+    return {
+      badge: zh ? '命令执行' : 'Command',
+      tone: 'command',
+      headerTitle: rawTitle && rawTitle !== command && rawTitle.length <= 44 ? rawTitle : t('approvalRequired'),
+      codeText: command,
+      cwd,
+      filePath: '',
+      bodyText: '',
+    };
+  }
+  if (filePath) {
+    const isEdit = /edit|write|replace|patch|create|modify|delete/i.test(`${rawTitle} ${appr?.toolName || ''}`);
+    const contentSnippet = String(obj?.ReplacementContent || obj?.CodeContent || obj?.new_string || obj?.content || '').trim();
+    return {
+      badge: isEdit ? (zh ? '文件修改' : 'File Edit') : (zh ? '文件访问' : 'File Access'),
+      tone: isEdit ? 'edit' : 'file',
+      headerTitle: t('approvalRequired'),
+      codeText: '',
+      cwd,
+      filePath,
+      bodyText: contentSnippet ? contentSnippet.slice(0, 260) : '',
+    };
+  }
+
+  const summaryLines = [];
+  if (obj) {
+    for (const [k, v] of Object.entries(obj)) {
+      if (v === undefined || v === null || v === '' || typeof v === 'object') continue;
+      if (/^(wait|blocking|safe|id|callId)/i.test(k)) continue;
+      summaryLines.push(`${k}: ${String(v)}`);
+      if (summaryLines.length >= 4) break;
+    }
+  }
+  const cleanDetail = detailStr && !(detailStr.startsWith('{') && detailStr.endsWith('}')) ? detailStr : '';
+  return {
+    badge: String(appr?.toolName || (zh ? '工具操作' : 'Tool')),
+    tone: 'tool',
+    headerTitle: rawTitle && rawTitle.length <= 52 ? rawTitle : t('approvalRequired'),
+    codeText: '',
+    cwd,
+    filePath: '',
+    bodyText: cleanDetail || summaryLines.join('\n'),
+  };
+}
+
 function renderPendingBar(detail) {
   const approvals = detail?.pendingApprovals || [];
   const questions = detail?.pendingQuestions || [];
@@ -2106,22 +2658,50 @@ function renderPendingBar(detail) {
     return;
   }
   els.pendingBar.hidden = false;
+  if (els.btnScrollBottom) els.btnScrollBottom.hidden = true;
 
   for (const appr of approvals) {
     const card = document.createElement('div');
     card.className = 'orca-pending-card';
+    const info = parseApprovalDisplay(appr);
 
-    const title = document.createElement('div');
+    const head = document.createElement('div');
+    head.className = 'orca-pending-head';
+    const badge = document.createElement('span');
+    badge.className = `orca-pending-badge is-${info.tone}`;
+    badge.textContent = info.badge;
+    const title = document.createElement('span');
     title.className = 'orca-pending-title';
-    title.textContent = `${t('approvalRequired')}: ${appr.title || appr.toolName || appr.command || appr.id}`;
-    card.appendChild(title);
+    title.textContent = info.headerTitle;
+    head.append(badge, title);
+    card.appendChild(head);
 
-    const detailText = appr.detail || appr.command || formatJsonOrText(appr.input);
-    if (detailText) {
+    if (info.filePath) {
+      const pathRow = document.createElement('div');
+      pathRow.className = 'orca-pending-path mono';
+      pathRow.textContent = compactToolTitle(info.filePath);
+      pathRow.title = info.filePath;
+      card.appendChild(pathRow);
+    }
+
+    if (info.codeText) {
+      const pre = document.createElement('pre');
+      pre.className = 'orca-pending-cmd mono';
+      pre.textContent = `$ ${info.codeText}`;
+      card.appendChild(pre);
+    } else if (info.bodyText) {
       const pre = document.createElement('pre');
       pre.className = 'orca-pending-detail mono';
-      pre.textContent = String(detailText);
+      pre.textContent = info.bodyText;
       card.appendChild(pre);
+    }
+
+    if (info.cwd) {
+      const cwdEl = document.createElement('div');
+      cwdEl.className = 'orca-pending-cwd mono';
+      cwdEl.textContent = compactToolTitle(info.cwd);
+      cwdEl.title = info.cwd;
+      card.appendChild(cwdEl);
     }
 
     const actions = document.createElement('div');
@@ -2200,13 +2780,106 @@ function syncComposerHeight() {
 
 function updateScrollBottomBtn() {
   if (!els.timeline || !els.btnScrollBottom) return;
-  if (els.timeline.hidden) {
+  if (els.timeline.hidden || (els.pendingBar && !els.pendingBar.hidden)) {
     els.btnScrollBottom.hidden = true;
     return;
   }
   const distFromBottom = els.timeline.scrollHeight - els.timeline.scrollTop - els.timeline.clientHeight;
   state.userScrolledUp = distFromBottom > 96;
   els.btnScrollBottom.hidden = !state.userScrolledUp;
+}
+
+function isSessionActiveStatus(status) {
+  return ['starting', 'running', 'needs_approval', 'needs_input'].includes(status);
+}
+
+function syncComposerActionButtons(session) {
+  if (!els.btnStop || !els.btnSend) return;
+  const active = Boolean(session && isSessionActiveStatus(session.status));
+  const hasDraft = Boolean(els.composerInput?.value?.trim());
+  const attachments = session ? (state.attachmentsBySession.get(session.id) || []) : [];
+  const reviewNotes = session ? getReviewNotes(session.id) : [];
+  const hasPayload = hasDraft || attachments.length > 0 || reviewNotes.length > 0;
+  const showStop = active && !hasPayload;
+  els.btnStop.hidden = !showStop;
+  els.btnSend.hidden = showStop;
+}
+
+function isWorkLogCandidate(ev) {
+  const kind = ev?.type || ev?.kind || '';
+  if (kind === 'thought') {
+    return !ev.streaming && Boolean(String(ev.text ?? ev.content ?? '').trim());
+  }
+  if (kind === 'tool_call') {
+    return (ev.status || 'completed') !== 'running' && (ev.status || 'completed') !== 'starting';
+  }
+  return false;
+}
+
+function appendTimelineGroupedEvents(timelineEl, events) {
+  const list = Array.isArray(events) ? events : [];
+  let i = 0;
+  while (i < list.length) {
+    if (isWorkLogCandidate(list[i])) {
+      let j = i;
+      while (j < list.length && isWorkLogCandidate(list[j])) j += 1;
+      const runLen = j - i;
+      if (runLen >= 3) {
+        const worklogKey = `worklog-${list[i]?.id || i}-${runLen}`;
+        const details = document.createElement('details');
+        details.className = 'orca-worklog';
+        details.open = state.expandedDetails.has(worklogKey);
+        details.addEventListener('toggle', () => {
+          if (details.open) state.expandedDetails.add(worklogKey);
+          else state.expandedDetails.delete(worklogKey);
+        });
+        const summary = document.createElement('summary');
+        summary.className = 'orca-worklog-summary';
+        const chev = createSvgIcon('chevron-right', 12, 'orca-acc-chevron');
+        const ico = createSvgIcon('layers', 13, 'orca-acc-icon');
+        let toolCount = 0;
+        let thoughtCount = 0;
+        for (let k = i; k < j; k += 1) {
+          const kind = list[k]?.type || list[k]?.kind;
+          if (kind === 'tool_call') toolCount += 1;
+          else if (kind === 'thought') thoughtCount += 1;
+        }
+        const label = document.createElement('span');
+        label.className = 'orca-worklog-title';
+        const zh = state.lang === 'zh';
+        if (toolCount > 0 && thoughtCount > 0) {
+          label.textContent = zh ? `执行轨迹 · ${toolCount} 项工具, ${thoughtCount} 次思考` : `Work log · ${toolCount} tools, ${thoughtCount} thoughts`;
+        } else if (toolCount > 0) {
+          label.textContent = zh ? `工作轨迹 · ${toolCount} 项工具调用` : `Worked · ${toolCount} tool calls`;
+        } else {
+          label.textContent = zh ? `思考轨迹 · ${thoughtCount} 步` : `Thinking · ${thoughtCount} steps`;
+        }
+        const badge = document.createElement('span');
+        badge.className = 'orca-tool-status';
+        badge.dataset.status = 'completed';
+        const bDot = document.createElement('span');
+        bDot.className = 'orca-tool-status-dot';
+        const bTxt = document.createElement('span');
+        bTxt.textContent = `${runLen}`;
+        badge.append(bDot, bTxt);
+        summary.append(chev, ico, label, badge);
+
+        const body = document.createElement('div');
+        body.className = 'orca-worklog-body';
+        for (let k = i; k < j; k += 1) {
+          const node = createTimelineItemNode(list[k], k);
+          if (node) body.appendChild(node);
+        }
+        details.append(summary, body);
+        timelineEl.appendChild(details);
+        i = j;
+        continue;
+      }
+    }
+    const node = createTimelineItemNode(list[i], i);
+    if (node) timelineEl.appendChild(node);
+    i += 1;
+  }
 }
 
 function renderAgentPane() {
@@ -2251,28 +2924,23 @@ function renderAgentPane() {
     els.sessionBranchBadge.hidden = true;
   }
 
-  const active = ['starting', 'running', 'needs_approval', 'needs_input'].includes(session.status);
+  const active = isSessionActiveStatus(session.status);
   els.btnHeaderStop.hidden = !active;
   els.btnHeaderStop.textContent = t('stop');
   els.btnHeaderDiff.textContent = t('subtabDiff');
-  els.btnStop.hidden = !active;
 
   const detail = getSessionDetail(session.id);
   const timelineEl = els.timeline;
   const wasNearBottom = !state.userScrolledUp && (timelineEl.scrollHeight - timelineEl.scrollTop - timelineEl.clientHeight < 96);
 
   timelineEl.replaceChildren();
-  (detail.events || []).forEach((ev, idx) => {
-    const node = createTimelineItemNode(ev, idx);
-    if (node) timelineEl.appendChild(node);
-  });
+  appendTimelineGroupedEvents(timelineEl, detail.events || []);
 
+  renderPendingBar(detail);
   if (wasNearBottom) {
     timelineEl.scrollTop = timelineEl.scrollHeight;
   }
   updateScrollBottomBtn();
-
-  renderPendingBar(detail);
 
   // Composer Review Notes queue badge
   const reviewNotes = getReviewNotes(session.id);
@@ -2295,6 +2963,7 @@ function renderAgentPane() {
   if (els.composerInput.value !== draft) {
     els.composerInput.value = draft;
   }
+  syncComposerActionButtons(session);
   syncComposerHeight();
 }
 
@@ -2827,6 +3496,7 @@ async function handleSendPrompt(event) {
       engine,
       permissionMode,
       ...(model ? { model } : {}),
+      ...(cfg.effort ? { effort: cfg.effort } : {}),
     });
     await loadSessionDetail(machineId, sessionId);
   } catch (err) {
@@ -3193,7 +3863,8 @@ function syncModalPickerLabels() {
   if (els.modalMachineLabel) {
     els.modalMachineLabel.textContent = machine?.label || state.modalMachineId || (zh ? '选择设备' : 'Select Machine');
   }
-  const catalog = MODEL_CATALOG[state.modalEngine] || MODEL_CATALOG.antigravity;
+  const mid = state.modalMachineId || state.selectedMachineId;
+  const catalog = getModelsForEngine(state.modalEngine, mid);
   const modelEntry = catalog.find(m => m.id === state.modalModel) || catalog[0];
   if (els.modalModelLabel && modelEntry) {
     els.modalModelLabel.textContent = zh ? modelEntry.zh : modelEntry.en;
@@ -3272,8 +3943,8 @@ function openNewSessionModal({ engine = null, cwd = null, worktree = null } = {}
     const firstAvail = engines.find(e => e.available);
     if (firstAvail) state.modalEngine = firstAvail.id;
   }
-  const catalog = MODEL_CATALOG[state.modalEngine] || MODEL_CATALOG.antigravity;
-  if (state.modalModel && !catalog.some(m => m.id === state.modalModel)) state.modalModel = '';
+  const catalog = getModelsForEngine(state.modalEngine, machineId);
+  if (state.modalModel && catalog.length > 1 && !catalog.some(m => m.id === state.modalModel)) state.modalModel = '';
   syncModalPickerLabels();
   renderModalEngineCards(engines);
   els.newSessionModal.hidden = false;
@@ -3293,8 +3964,8 @@ function renderModalEngineCards(engines) {
     btn.className = `orca-modal-engine-btn${state.modalEngine === eng.id ? ' is-selected' : ''}`;
     btn.addEventListener('click', () => {
       state.modalEngine = eng.id;
-      const catalog = MODEL_CATALOG[eng.id] || [];
-      if (state.modalModel && !catalog.some(m => m.id === state.modalModel)) state.modalModel = '';
+      const catalog = getModelsForEngine(eng.id, state.modalMachineId || state.selectedMachineId);
+      if (state.modalModel && catalog.length > 1 && !catalog.some(m => m.id === state.modalModel)) state.modalModel = '';
       syncModalPickerLabels();
       renderModalEngineCards(engines);
     });
@@ -3694,6 +4365,39 @@ function applyPluginEvent(raw) {
 
   const detail = getSessionDetail(sessionId);
 
+  if (type === 'models_discovered' && Array.isArray(ev.models) && machineId) {
+    const targetEng = String(ev.engine || detail.session?.engine || '').toLowerCase();
+    if (targetEng) {
+      const list = getEngines(machineId).map(normalizeEngine);
+      const next = list.map(e => (e.id === targetEng
+        ? {
+            ...e,
+            models: ev.models,
+            ...(typeof ev.defaultModel === 'string' && ev.defaultModel ? { defaultModel: ev.defaultModel } : {}),
+          }
+        : e));
+      state.enginesByMachine.set(machineId, next);
+      if (state.selectedSessionId === sessionId) renderAgentPane();
+    }
+    return;
+  }
+
+  if (type === 'commands_discovered' && machineId) {
+    const targetEng = String(ev.engine || detail.session?.engine || '').toLowerCase();
+    if (targetEng) {
+      const sessKey = `${machineId}:${sessionId}:${targetEng}`;
+      const existing = getToolsForEngine(targetEng, detail.session, machineId);
+      const nextTools = {
+        ...existing,
+        ...(Array.isArray(ev.commands) && ev.commands.length > 0 ? { commands: ev.commands } : {}),
+        ...(Array.isArray(ev.mcpServers) && ev.mcpServers.length > 0 ? { mcpServers: ev.mcpServers } : {}),
+      };
+      state.toolsByKey.set(sessKey, nextTools);
+      if (state.suggestState.open && state.suggestState.mode === 'slash') updateComposerSuggest();
+    }
+    return;
+  }
+
   if (type === 'diff_summary') {
     renderSidebar();
     if (state.selectedSessionId === sessionId) void loadSessionDiff(machineId, sessionId);
@@ -4004,6 +4708,7 @@ function wireEvents() {
   els.composer.addEventListener('submit', handleSendPrompt);
   els.composerInput.addEventListener('input', () => {
     if (state.selectedSessionId) state.drafts.set(state.selectedSessionId, els.composerInput.value);
+    syncComposerActionButtons(getSelectedSession());
     syncComposerHeight();
     updateComposerSuggest();
   });
@@ -4151,7 +4856,8 @@ function wireEvents() {
     });
   });
   els.modalModel?.addEventListener('click', () => {
-    const catalog = MODEL_CATALOG[state.modalEngine] || MODEL_CATALOG.antigravity;
+    const mid = state.modalMachineId || state.selectedMachineId;
+    const catalog = getModelsForEngine(state.modalEngine, mid);
     const zh = state.lang === 'zh';
     openCustomPicker({
       title: zh ? '选择模型' : 'Choose Model',

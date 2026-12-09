@@ -48,6 +48,12 @@ import org.json.JSONObject;
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -105,16 +111,125 @@ final class ComposerPlusSheet {
         }
     }
 
+    static final class BotOption {
+        final String id;
+        final String name;
+        final String avatarColor;
+        final String avatarShape;
+        final String avatarDataUrl;
+        final String avatarUrl;
+        final String avatarVersion;
+        final boolean isEveryone;
+
+        BotOption(String id, String name, String avatarColor) {
+            this(id, name, avatarColor, "", null, "", "", false);
+        }
+
+        BotOption(String id, String name, String avatarColor, String avatarShape, String avatarDataUrl) {
+            this(id, name, avatarColor, avatarShape, avatarDataUrl, "", "", false);
+        }
+
+        BotOption(String id, String name, String avatarColor, String avatarShape, String avatarDataUrl, boolean isEveryone) {
+            this(id, name, avatarColor, avatarShape, avatarDataUrl, "", "", isEveryone);
+        }
+
+        BotOption(String id, String name, String avatarColor, String avatarShape,
+                  String avatarDataUrl, String avatarUrl, String avatarVersion, boolean isEveryone) {
+            this.id = id;
+            this.name = name;
+            this.avatarColor = avatarColor;
+            this.avatarShape = avatarShape != null ? avatarShape : "";
+            this.avatarDataUrl = (avatarDataUrl != null && avatarDataUrl.startsWith("data:image")) ? avatarDataUrl : null;
+            this.avatarUrl = avatarUrl != null ? avatarUrl : "";
+            this.avatarVersion = avatarVersion != null ? avatarVersion : "";
+            this.isEveryone = isEveryone;
+        }
+
+        static BotOption everyoneOption() {
+            return new BotOption("everyone", "everyone", "", "", null, "", "", true);
+        }
+    }
+
     private static final long CACHE_TTL_MS = 15_000L;
     private static volatile List<PluginOption> sCachedOptions = Collections.emptyList();
     private static volatile long sCachedAtMs = 0L;
     private static volatile boolean sPrefetching = false;
+    private static volatile boolean sHasLoadedPluginsOnce = false;
+    private static final List<Runnable> sPrefetchWaiters = new ArrayList<>();
+
+    private static volatile List<BotOption> sCachedBots = Collections.emptyList();
+    private static volatile Set<String> sCachedGroupIds = Collections.emptySet();
+    private static volatile Map<String, List<String>> sCachedGroupMembers = Collections.emptyMap();
+    private static final Map<String, String> sCachedGroupNames = new java.util.concurrent.ConcurrentHashMap<>();
+    private static final Map<String, String> sDownloadedAvatarDataUrls = new java.util.concurrent.ConcurrentHashMap<>();
+    private static final Set<String> sDownloadingAvatarKeys = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private static volatile long sCachedBotsAtMs = 0L;
+    private static volatile boolean sBotsPrefetching = false;
+    private static final List<Runnable> sBotWaiters = new ArrayList<>();
     private static WeakReference<SheetDialog> sActive = new WeakReference<>(null);
 
     private ComposerPlusSheet() {}
 
     static List<PluginOption> getCachedOptions() {
         return sCachedOptions;
+    }
+
+    static boolean hasLoadedPluginsOnce() {
+        return sHasLoadedPluginsOnce;
+    }
+
+    static List<BotOption> getCachedBots() {
+        return sCachedBots;
+    }
+
+    static List<BotOption> getBotsForAgent(String agentId) {
+        return resolveBotsForAgent(agentId, sCachedBots, sCachedGroupIds, sCachedGroupMembers);
+    }
+
+    static List<BotOption> resolveBotsForAgent(String agentId,
+                                               List<BotOption> allBots,
+                                               Set<String> groupIds,
+                                               Map<String, List<String>> groupMembers) {
+        List<BotOption> safeBots = allBots != null ? allBots : Collections.emptyList();
+        if (agentId == null || agentId.isEmpty()) return safeBots;
+        boolean isGroup = (groupIds != null && groupIds.contains(agentId))
+                || (groupMembers != null && groupMembers.containsKey(agentId));
+        if (isGroup) {
+            List<BotOption> out = new ArrayList<>();
+            out.add(BotOption.everyoneOption());
+            List<String> memberIds = groupMembers != null ? groupMembers.get(agentId) : null;
+            if (memberIds != null && !memberIds.isEmpty()) {
+                Map<String, BotOption> byId = new LinkedHashMap<>();
+                for (BotOption b : safeBots) {
+                    if (b != null && b.id != null) byId.put(b.id, b);
+                }
+                for (String mid : memberIds) {
+                    BotOption b = byId.get(mid);
+                    if (b != null) out.add(b);
+                }
+                if (out.size() == 1) {
+                    out.addAll(safeBots);
+                }
+            } else {
+                out.addAll(safeBots);
+            }
+            return Collections.unmodifiableList(out);
+        }
+        // 1:1 chat: place the active bot first if present in the non-group roster.
+        BotOption current = null;
+        for (BotOption b : safeBots) {
+            if (b != null && agentId.equals(b.id)) {
+                current = b;
+                break;
+            }
+        }
+        if (current == null || safeBots.size() <= 1) return safeBots;
+        List<BotOption> out = new ArrayList<>(safeBots.size());
+        out.add(current);
+        for (BotOption b : safeBots) {
+            if (b != current) out.add(b);
+        }
+        return Collections.unmodifiableList(out);
     }
 
     static PluginOption findPluginById(String pluginId) {
@@ -126,10 +241,27 @@ final class ComposerPlusSheet {
     }
 
     static void prefetchAsync(Activity activity) {
+        prefetchAsync(activity, null);
+    }
+
+    static void prefetchAsync(Activity activity, Runnable onReady) {
         if (activity == null || activity.isFinishing() || activity.isDestroyed()) return;
         if (!Storage.isPaired(activity)) return;
         long now = System.currentTimeMillis();
-        if (sPrefetching || (!sCachedOptions.isEmpty() && now - sCachedAtMs < CACHE_TTL_MS)) return;
+        if (!sCachedOptions.isEmpty() && now - sCachedAtMs < CACHE_TTL_MS) {
+            if (onReady != null) activity.runOnUiThread(onReady);
+            return;
+        }
+        if (onReady != null) {
+            synchronized (sPrefetchWaiters) {
+                sPrefetchWaiters.add(() -> {
+                    if (!activity.isFinishing() && !activity.isDestroyed()) {
+                        activity.runOnUiThread(onReady);
+                    }
+                });
+            }
+        }
+        if (sPrefetching) return;
         sPrefetching = true;
         final Context appCtx = activity.getApplicationContext();
         new Thread(() -> {
@@ -138,11 +270,243 @@ final class ComposerPlusSheet {
                 List<PluginOption> parsed = parsePlugins(res);
                 sCachedOptions = parsed;
                 sCachedAtMs = System.currentTimeMillis();
-            } catch (Throwable ignored) {
+                sHasLoadedPluginsOnce = true;
+            } catch (Throwable t) {
+                android.util.Log.w("RokBotMention", "prefetch plugins failed", t);
             } finally {
                 sPrefetching = false;
+                List<Runnable> callbacks;
+                synchronized (sPrefetchWaiters) {
+                    callbacks = new ArrayList<>(sPrefetchWaiters);
+                    sPrefetchWaiters.clear();
+                }
+                for (Runnable cb : callbacks) {
+                    try { cb.run(); } catch (Throwable ignored) {}
+                }
             }
         }, "rokbot-composer-plugins-prefetch").start();
+    }
+
+    static void prefetchBotsAsync(Activity activity, Runnable onReady) {
+        if (activity == null || activity.isFinishing() || activity.isDestroyed()) return;
+        if (!Storage.isPaired(activity)) return;
+        long now = System.currentTimeMillis();
+        if (!sCachedBots.isEmpty() && now - sCachedBotsAtMs < CACHE_TTL_MS) {
+            if (onReady != null) activity.runOnUiThread(onReady);
+            return;
+        }
+        if (onReady != null) {
+            synchronized (sBotWaiters) {
+                sBotWaiters.add(() -> {
+                    if (!activity.isFinishing() && !activity.isDestroyed()) {
+                        activity.runOnUiThread(onReady);
+                    }
+                });
+            }
+        }
+        if (sBotsPrefetching) return;
+        sBotsPrefetching = true;
+        final Context appCtx = activity.getApplicationContext();
+        new Thread(() -> {
+            try {
+                JSONArray list = HostApiClient.listAgents(appCtx);
+                RokBotAvatars.remember(appCtx, list);
+                sCachedGroupIds = parseGroupIds(list);
+                sCachedGroupMembers = parseGroupMembers(list);
+                updateGroupNames(list);
+                List<BotOption> parsed = parseBots(list);
+                sCachedBots = parsed;
+                sCachedBotsAtMs = System.currentTimeMillis();
+                prefetchMissingAvatarsAsync(appCtx, parsed);
+            } catch (Throwable t) {
+                android.util.Log.w("RokBotMention", "prefetch bots failed", t);
+            } finally {
+                sBotsPrefetching = false;
+                List<Runnable> callbacks;
+                synchronized (sBotWaiters) {
+                    callbacks = new ArrayList<>(sBotWaiters);
+                    sBotWaiters.clear();
+                }
+                for (Runnable cb : callbacks) {
+                    try { cb.run(); } catch (Throwable ignored) {}
+                }
+            }
+        }, "rokbot-composer-bots-prefetch").start();
+    }
+
+    static List<BotOption> parseBots(JSONArray arr) {
+        if (arr == null || arr.length() == 0) return Collections.emptyList();
+        List<BotOption> out = new ArrayList<>();
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject item = arr.optJSONObject(i);
+            if (item == null) continue;
+            String kind = item.optString("kind", "");
+            if ("group".equalsIgnoreCase(kind) || item.optBoolean("isGroup", false)) continue;
+            String id = cleanOpt(item, "id");
+            if (id.isEmpty()) continue;
+            String name = cleanOpt(item, "name");
+            if (name.isEmpty()) name = id;
+            String color = cleanOpt(item, "avatarColor");
+            if (color.isEmpty()) color = RokBotAvatarShapes.defaultColorForId(id);
+            String shape = cleanOpt(item, "avatarShape");
+            if (shape.isEmpty()) shape = RokBotAvatarShapes.defaultShapeForId(id);
+            String image = cleanOpt(item, "avatarDataUrl");
+            String avatarUrl = cleanOpt(item, "avatarUrl");
+            String avatarVersion = cleanOpt(item, "avatarVersion");
+            if (!image.startsWith("data:image")) {
+                String cached = sDownloadedAvatarDataUrls.get(avatarCacheKey(id, avatarVersion, avatarUrl));
+                if (cached != null) image = cached;
+            }
+            out.add(new BotOption(id, name, color, shape,
+                    image.startsWith("data:image") ? image : null, avatarUrl, avatarVersion, false));
+        }
+        return Collections.unmodifiableList(out);
+    }
+
+    private static String avatarCacheKey(String id, String version, String url) {
+        return (id != null ? id : "") + "|" + (version != null ? version : "") + "|" + (url != null ? url : "");
+    }
+
+    private static void updateGroupNames(JSONArray arr) {
+        if (arr == null) return;
+        sCachedGroupNames.clear();
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject item = arr.optJSONObject(i);
+            if (item == null) continue;
+            String kind = item.optString("kind", "");
+            if (!"group".equalsIgnoreCase(kind) && !item.optBoolean("isGroup", false)) continue;
+            String id = cleanOpt(item, "id");
+            String name = cleanOpt(item, "name");
+            if (!id.isEmpty() && !name.isEmpty()) {
+                sCachedGroupNames.put(id, name);
+            }
+        }
+    }
+
+    /**
+     * Resolves a unique group or bot id from a visible chat hint name (e.g. "向 X 提问" -> X) when
+     * navigation happened inside a cached React Native chat without an HTTP request. Returns null
+     * if ambiguous or unknown.
+     */
+    static String findUniqueConversationIdByName(String name) {
+        if (name == null) return null;
+        String target = name.trim();
+        if (target.isEmpty()) return null;
+        String matchId = null;
+        int matches = 0;
+        for (Map.Entry<String, String> entry : sCachedGroupNames.entrySet()) {
+            if (target.equals(entry.getValue())) {
+                matchId = entry.getKey();
+                matches++;
+            }
+        }
+        for (BotOption b : sCachedBots) {
+            if (b != null && target.equals(b.name != null ? b.name.trim() : "")) {
+                matchId = b.id;
+                matches++;
+            }
+        }
+        return matches == 1 ? matchId : null;
+    }
+
+    private static void prefetchMissingAvatarsAsync(Context appCtx, List<BotOption> bots) {
+        if (appCtx == null || bots == null || bots.isEmpty()) return;
+        final List<BotOption> targets = new ArrayList<>();
+        for (BotOption b : bots) {
+            if (b == null || b.isEveryone || b.avatarDataUrl != null) continue;
+            if (b.avatarUrl.isEmpty() && (b.avatarVersion.isEmpty() || "0".equals(b.avatarVersion))) continue;
+            String key = avatarCacheKey(b.id, b.avatarVersion, b.avatarUrl);
+            if (!sDownloadedAvatarDataUrls.containsKey(key) && sDownloadingAvatarKeys.add(key)) {
+                targets.add(b);
+            }
+        }
+        if (targets.isEmpty()) return;
+        new Thread(() -> {
+            boolean anyUpdated = false;
+            try {
+                for (BotOption b : targets) {
+                    String key = avatarCacheKey(b.id, b.avatarVersion, b.avatarUrl);
+                    try {
+                        String dataUrl = HostApiClient.fetchAvatarDataUrl(appCtx, b.avatarUrl, b.id, b.avatarVersion);
+                        if (dataUrl != null && dataUrl.startsWith("data:image")) {
+                            sDownloadedAvatarDataUrls.put(key, dataUrl);
+                            RokBotAvatars.rememberAvatarDataUrl(b.id, dataUrl);
+                            anyUpdated = true;
+                        }
+                    } finally {
+                        sDownloadingAvatarKeys.remove(key);
+                    }
+                }
+                if (anyUpdated) {
+                    List<BotOption> current = sCachedBots;
+                    if (current != null && !current.isEmpty()) {
+                        List<BotOption> refreshed = new ArrayList<>(current.size());
+                        for (BotOption b : current) {
+                            if (b != null && b.avatarDataUrl == null && !b.isEveryone) {
+                                String cached = sDownloadedAvatarDataUrls.get(avatarCacheKey(b.id, b.avatarVersion, b.avatarUrl));
+                                if (cached != null) {
+                                    refreshed.add(new BotOption(b.id, b.name, b.avatarColor, b.avatarShape,
+                                            cached, b.avatarUrl, b.avatarVersion, false));
+                                    continue;
+                                }
+                            }
+                            refreshed.add(b);
+                        }
+                        sCachedBots = Collections.unmodifiableList(refreshed);
+                    }
+                    ComposerPluginMentions.refreshActivePopupOnMain();
+                }
+            } catch (Throwable ignored) {}
+        }, "rokbot-composer-avatars-prefetch").start();
+    }
+
+    static Set<String> parseGroupIds(JSONArray arr) {
+        if (arr == null || arr.length() == 0) return Collections.emptySet();
+        Set<String> out = new HashSet<>();
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject item = arr.optJSONObject(i);
+            if (item == null) continue;
+            String kind = item.optString("kind", "");
+            if ("group".equalsIgnoreCase(kind) || item.optBoolean("isGroup", false)) {
+                String id = cleanOpt(item, "id");
+                if (!id.isEmpty()) out.add(id);
+            }
+        }
+        return Collections.unmodifiableSet(out);
+    }
+
+    static Map<String, List<String>> parseGroupMembers(JSONArray arr) {
+        if (arr == null || arr.length() == 0) return Collections.emptyMap();
+        Map<String, List<String>> out = new HashMap<>();
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject item = arr.optJSONObject(i);
+            if (item == null) continue;
+            String kind = item.optString("kind", "");
+            if (!"group".equalsIgnoreCase(kind) && !item.optBoolean("isGroup", false)) continue;
+            String groupId = cleanOpt(item, "id");
+            if (groupId.isEmpty()) continue;
+            JSONArray membersArr = item.optJSONArray("memberAgentIds");
+            if (membersArr == null) membersArr = item.optJSONArray("memberIds");
+            if (membersArr == null) membersArr = item.optJSONArray("members");
+            if (membersArr == null || membersArr.length() == 0) continue;
+            List<String> memberIds = new ArrayList<>();
+            for (int j = 0; j < membersArr.length(); j++) {
+                Object entry = membersArr.opt(j);
+                String mid = "";
+                if (entry instanceof String) {
+                    mid = ((String) entry).trim();
+                } else if (entry instanceof JSONObject) {
+                    JSONObject mo = (JSONObject) entry;
+                    mid = cleanOpt(mo, "id");
+                    if (mid.isEmpty()) mid = cleanOpt(mo, "agentId");
+                }
+                if (!mid.isEmpty()) memberIds.add(mid);
+            }
+            if (!memberIds.isEmpty()) {
+                out.put(groupId, Collections.unmodifiableList(memberIds));
+            }
+        }
+        return Collections.unmodifiableMap(out);
     }
 
     static void show(Activity activity, Listener listener) {

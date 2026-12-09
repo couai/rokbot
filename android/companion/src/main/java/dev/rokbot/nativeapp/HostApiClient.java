@@ -416,6 +416,73 @@ public class HostApiClient {
         throw new ApiException(502, "Unexpected listAgents response");
     }
 
+    /**
+     * Fetches a Bot's custom avatar image when /api/listAgents returned a slim payload (stripped
+     * avatarDataUrl) carrying avatarUrl or avatarVersion. Returns a data:image/*;base64 URL or null.
+     */
+    public static String fetchAvatarDataUrl(Context context, String avatarUrl, String agentId, String avatarVersion) {
+        if (context == null || !Storage.isPaired(context)) return null;
+        String path = resolveAvatarRequestPath(context, avatarUrl, agentId, avatarVersion);
+        if (path == null) return null;
+        try {
+            HttpResult res = authedRequest(context, "GET", path, null, 15000);
+            if (res.code < 200 || res.code >= 300 || res.body == null || res.body.length == 0 || res.body.length > 4 * 1024 * 1024) {
+                return null;
+            }
+            String mime = detectImageMime(res.body);
+            if (mime == null) return null;
+            return "data:" + mime + ";base64," + Base64.encodeToString(res.body, Base64.NO_WRAP);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static String resolveAvatarRequestPath(Context context, String avatarUrl, String agentId, String avatarVersion) {
+        String raw = avatarUrl != null ? avatarUrl.trim() : "";
+        if (!raw.isEmpty()) {
+            if (raw.startsWith("/avatars/")) return raw;
+            try {
+                URI u = URI.create(raw);
+                String p = u.getRawPath();
+                if (p != null && p.startsWith("/avatars/")) {
+                    String server = resolveServer(context);
+                    if (server != null && !server.isEmpty()) {
+                        URI su = URI.create(server);
+                        if (u.getHost() != null && u.getHost().equalsIgnoreCase(su.getHost())) {
+                            return u.getRawQuery() != null ? p + "?" + u.getRawQuery() : p;
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+        String id = agentId != null ? agentId.trim() : "";
+        String ver = avatarVersion != null ? avatarVersion.trim() : "";
+        if (id.isEmpty() || ver.isEmpty() || "0".equals(ver)) return null;
+        try {
+            return "/avatars/" + URLEncoder.encode(id, "UTF-8").replace("+", "%20")
+                    + "?v=" + URLEncoder.encode(ver, "UTF-8").replace("+", "%20");
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static String detectImageMime(byte[] bytes) {
+        if (bytes.length >= 4 && (bytes[0] & 0xFF) == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47) {
+            return "image/png";
+        }
+        if (bytes.length >= 3 && (bytes[0] & 0xFF) == 0xFF && (bytes[1] & 0xFF) == 0xD8 && (bytes[2] & 0xFF) == 0xFF) {
+            return "image/jpeg";
+        }
+        if (bytes.length >= 12 && bytes[0] == 'R' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == 'F'
+                && bytes[8] == 'W' && bytes[9] == 'E' && bytes[10] == 'B' && bytes[11] == 'P') {
+            return "image/webp";
+        }
+        if (bytes.length >= 4 && bytes[0] == 'G' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == '8') {
+            return "image/gif";
+        }
+        return null;
+    }
+
     public static JSONObject getTranscriptTail(Context context, String agentId, Long beforeSeq, int limit) throws Exception {
         JSONObject req = new JSONObject();
         req.put("id", agentId);

@@ -608,7 +608,7 @@ test('coding-workbench-entry drawer uses custom pickers with zero <select> eleme
 });
 
 
-test('coding-workbench-entry injects quick-reference plugin menu on chat composer left "+" button', async () => {
+test('coding-workbench-entry leaves chat composer "+" native and provides @ plugin mention popup with atomic delete', async () => {
   const { makeEl, doc } = makeDom();
   const captureClickListeners = [];
   doc.addEventListener = (type, fn, capture) => {
@@ -621,7 +621,6 @@ test('coding-workbench-entry injects quick-reference plugin menu on chat compose
     }
   };
 
-  // Build minimal .sand-prompt-form with .sand-prompt-attach and textarea
   const form = makeEl('form');
   form.className = 'sand-prompt-form';
   const attachBtn = makeEl('button');
@@ -641,6 +640,12 @@ test('coding-workbench-entry injects quick-reference plugin menu on chat compose
   };
   const composerTa = makeEl('textarea');
   composerTa.value = 'Check ';
+  composerTa.selectionStart = composerTa.value.length;
+  composerTa.selectionEnd = composerTa.value.length;
+  composerTa.setSelectionRange = (s, e) => {
+    composerTa.selectionStart = s;
+    composerTa.selectionEnd = e;
+  };
   form.append(attachBtn, composerTa);
   doc.body.appendChild(form);
 
@@ -684,29 +689,63 @@ test('coding-workbench-entry injects quick-reference plugin menu on chat compose
         ],
       }],
     }),
+    listAgents: async () => [
+      { id: 'bot-1', name: '反重力', avatarColor: '#22c55e' },
+      { id: 'grp-1', name: 'DevGroup', kind: 'group' },
+    ],
   });
   await new Promise(resolve => setImmediate(resolve));
 
   try {
-    // 1. Tapping "+" opens quick-reference plugin menu instead of native picker immediately
+    // 1. Clicking "+" passes straight through to native Sand UI (zero interception / zero injected plus menu)
     attachBtn.click();
-    assert.equal(nativePickerOpens, 0);
-    const menu = doc.body.querySelector('[data-rokbot-composer-plus-menu="1"]');
-    assert.ok(menu, 'Composer "+" menu must open');
-    assert.ok(menu.textContent.includes('照片或文件'));
+    assert.equal(nativePickerOpens, 1);
+    assert.equal(doc.body.querySelector('[data-rokbot-composer-plus-menu="1"]'), null);
+    assert.equal(doc.body.querySelector('[data-rokbot-native-plus-plugins="1"]'), null);
+
+    // 2. Typing "@" opens floating mention picker showing BOTH Bots and Plugins WITHOUT Marketplace/attach rows
+    composerTa.value = 'Check @';
+    composerTa.setSelectionRange(composerTa.value.length, composerTa.value.length);
+    composerTa.dispatchEvent({ type: 'input', bubbles: true });
+    await new Promise(resolve => setImmediate(resolve));
+    const menu = doc.body.querySelector('[data-rokbot-mention-menu="1"]');
+    assert.ok(menu, '@ mention picker must open when typing @');
+    assert.ok(menu.textContent.includes('机器人'));
+    assert.ok(menu.textContent.includes('反重力'));
+    assert.ok(!menu.textContent.includes('DevGroup'), 'Group chats must not appear in @ bot list');
     assert.ok(menu.textContent.includes('插件'));
     assert.ok(menu.textContent.includes('编码工作台'));
     assert.ok(menu.textContent.includes('Hello 示例插件'));
+    assert.ok(!menu.textContent.includes('插件市场'), '@ menu must NOT contain Marketplace');
+    assert.ok(!menu.textContent.includes('照片或文件'), '@ menu must NOT contain attachment items');
 
-    // 2. Clicking a plugin row inserts clean @mention (never raw [@id]) + renders hyperlink strip
-    const helloBtn = findButtons(menu).find(b => b.textContent.includes('Hello 示例插件') && b.getAttribute('role') === 'menuitem');
-    assert.ok(helloBtn);
-    helloBtn.click();
-    assert.ok(composerTa.value.includes('@Hello 示例插件'));
+    // 2a. Filtering "@反重力" narrows to Bot row and inserts plain @反重力 (no plugin pill strip)
+    composerTa.value = 'Ask @反';
+    composerTa.setSelectionRange(composerTa.value.length, composerTa.value.length);
+    composerTa.dispatchEvent({ type: 'input', bubbles: true });
+    const botMenu = doc.body.querySelector('[data-rokbot-mention-menu="1"]');
+    assert.ok(botMenu);
+    const botBtn = findButtons(botMenu).find(b => b.textContent.includes('反重力') && b.getAttribute('role') === 'option');
+    assert.ok(botBtn);
+    botBtn.click();
+    assert.equal(composerTa.value, 'Ask @反重力 ');
+    assert.equal(form.querySelector('[data-rokbot-composer-mentions="1"]'), null);
+
+    // Reset back to "Check " before testing @plugin selection & atomic backspace
+    composerTa.value = 'Check @hello';
+    composerTa.setSelectionRange(composerTa.value.length, composerTa.value.length);
+    composerTa.dispatchEvent({ type: 'input', bubbles: true });
+    const menuFiltered = doc.body.querySelector('[data-rokbot-mention-menu="1"]');
+    assert.ok(menuFiltered);
+    assert.ok(!menuFiltered.textContent.includes('编码工作台'));
+    const helloOpt = findButtons(menuFiltered).find(b => b.textContent.includes('Hello 示例插件') && b.getAttribute('role') === 'option');
+    assert.ok(helloOpt);
+    helloOpt.click();
+    assert.equal(composerTa.value, 'Check @Hello 示例插件 ');
     assert.ok(!composerTa.value.includes('[@'), 'Must never insert raw [@...] code into composer');
-    assert.equal(doc.body.querySelector('[data-rokbot-composer-plus-menu="1"]'), null);
+    assert.equal(doc.body.querySelector('[data-rokbot-mention-menu="1"]'), null);
 
-    // 2b. Clicking the @plugin hyperlink opens plugin detail card with Remove & Settings actions
+    // 3. Clicking the @plugin hyperlink opens plugin detail card
     const mentionStrip = form.querySelector('[data-rokbot-composer-mentions="1"]');
     assert.ok(mentionStrip, 'Must render composer mention strip');
     const mentionPill = mentionStrip.querySelector('[data-rokbot-plugin-mention="hello-world"]');
@@ -715,51 +754,152 @@ test('coding-workbench-entry injects quick-reference plugin menu on chat compose
     const detailCard = doc.body.querySelector('[data-rokbot-plugin-detail-card="1"]');
     assert.ok(detailCard, 'Clicking @plugin hyperlink must open plugin detail card');
     assert.ok(detailCard.textContent.includes('Starter'));
-    const removeBtn = detailCard.querySelector('[data-rokbot-pdetail-remove="1"]');
-    assert.ok(removeBtn);
-    removeBtn.click();
-    assert.ok(!composerTa.value.includes('@Hello 示例插件'));
+    detailCard.querySelector('[data-rokbot-pdetail-close="1"]')?.click();
     assert.equal(doc.body.querySelector('[data-rokbot-plugin-detail-card="1"]'), null);
 
-    // 3. Re-open menu and click "工作台" pill for coding-agents
-    attachBtn.click();
-    const menu2 = doc.body.querySelector('[data-rokbot-composer-plus-menu="1"]');
+    // 4. Single Backspace after "@Hello 示例插件 " atomically removes the entire mention block
+    let bsPrevented = false;
+    composerTa.setSelectionRange(composerTa.value.length, composerTa.value.length);
+    composerTa.dispatchEvent({
+      type: 'keydown',
+      key: 'Backspace',
+      preventDefault() { bsPrevented = true; },
+    });
+    assert.equal(bsPrevented, true, 'Backspace right after @plugin must trigger atomic whole-block deletion');
+    assert.equal(composerTa.value, 'Check ');
+    assert.equal(form.querySelector('[data-rokbot-composer-mentions="1"]'), null);
+
+    // 5. Re-open @ picker and click "工作台" pill for coding-agents
+    composerTa.value = '@';
+    composerTa.setSelectionRange(1, 1);
+    composerTa.dispatchEvent({ type: 'input', bubbles: true });
+    const menu2 = doc.body.querySelector('[data-rokbot-mention-menu="1"]');
     const wbPill = findButtons(menu2).find(b => b.textContent === '工作台');
     assert.ok(wbPill);
     wbPill.click();
     assert.equal(openedUi[0][0], 'workbench');
+  } finally {
+    ui.destroy();
+  }
+});
 
-    // 4. Re-open menu and click "照片或文件" -> bypasses capture handler and triggers native picker
-    attachBtn.click();
-    const menu3 = doc.body.querySelector('[data-rokbot-composer-plus-menu="1"]');
-    const addFileBtn = findButtons(menu3).find(b => b.textContent.includes('照片或文件'));
-    assert.ok(addFileBtn);
-    addFileBtn.click();
-    assert.equal(nativePickerOpens, 1);
+test('coding-workbench-entry leaves native @ picker untouched when zero plugins are enabled', async () => {
+  const { makeEl, doc } = makeDom();
+  const form = makeEl('form');
+  form.className = 'sand-prompt-form';
+  const composerTa = makeEl('textarea');
+  composerTa.value = '@';
+  composerTa.selectionStart = 1;
+  composerTa.selectionEnd = 1;
+  form.append(composerTa);
+  doc.body.appendChild(form);
+  for (const node of [form, composerTa]) {
+    const prevMatches = node.matches.bind(node);
+    node.matches = sel => {
+      for (const s of String(sel).split(',').map(x => x.trim())) {
+        if (s === '.sand-prompt-form' && node.classList.contains('sand-prompt-form')) return true;
+        if (s === 'textarea' && node.tagName === 'TEXTAREA') return true;
+      }
+      return prevMatches(sel);
+    };
+  }
 
-    // 5. Native Radix [role="menu"] attach button preserves Level-1 menu and appends 插件 subheading
-    attachBtn.setAttribute('aria-haspopup', 'menu');
-    attachBtn.setAttribute('aria-expanded', 'false');
-    const nativeMenu = makeEl('div');
-    nativeMenu.setAttribute('role', 'menu');
-    const level1Attach = makeEl('div');
-    level1Attach.setAttribute('role', 'menuitem');
-    level1Attach.textContent = '附加文件';
-    const level1Voice = makeEl('div');
-    level1Voice.setAttribute('role', 'menuitem');
-    level1Voice.textContent = '录制语音消息';
-    nativeMenu.append(level1Attach, level1Voice);
-    doc.body.appendChild(nativeMenu);
-    const prevOpens = nativePickerOpens;
-    attachBtn.click();
-    assert.equal(nativePickerOpens, prevOpens + 1, 'Must NOT block native [role="menu"] trigger');
-    await new Promise(resolve => setTimeout(resolve, 25));
-    const injected = nativeMenu.querySelector('[data-rokbot-native-plus-plugins="1"]');
-    assert.ok(injected, 'Must inject plugin section into native [role="menu"]');
-    assert.ok(nativeMenu.textContent.includes('附加文件'));
-    assert.ok(nativeMenu.textContent.includes('录制语音消息'));
-    assert.ok(injected.textContent.includes('插件'));
-    assert.ok(injected.textContent.includes('编码工作台'));
+  const ui = codingEntry.installCodingWorkbenchEntry({
+    document: doc,
+    window: { location: { origin: 'https://prokbot.cosfoc.com' } },
+    locale: 'zh-CN',
+    openWorkbench: () => {},
+    getPlugins: async () => ({
+      machines: [{
+        machineId: 'mac-plus-1',
+        plugins: [
+          { id: 'coding-agents', name: 'Coding Agents', enabled: false, hasUi: true },
+        ],
+      }],
+    }),
+    listAgents: async () => [{ id: 'bot-1', name: '反重力' }],
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  try {
+    composerTa.dispatchEvent({ type: 'input', bubbles: true });
+    assert.equal(doc.body.querySelector('[data-rokbot-mention-menu="1"]'), null, 'Must stay closed so native @bot picker handles @');
+  } finally {
+    ui.destroy();
+  }
+});
+
+test('coding-workbench-entry scopes group @ mentions with @everyone and derives varied bot colors', async () => {
+  const { makeEl, doc } = makeDom();
+  const form = makeEl('form');
+  form.className = 'sand-prompt-form';
+  const composerTa = makeEl('textarea');
+  composerTa.placeholder = '向群聊提问';
+  composerTa.value = '@';
+  composerTa.selectionStart = 1;
+  composerTa.selectionEnd = 1;
+  composerTa.getBoundingClientRect = () => ({ left: 40, top: 600, right: 500, bottom: 644, width: 460, height: 44 });
+  form.append(composerTa);
+  doc.body.appendChild(form);
+  for (const node of [form, composerTa]) {
+    const prevMatches = node.matches.bind(node);
+    node.matches = sel => {
+      for (const s of String(sel).split(',').map(x => x.trim())) {
+        if (s === '.sand-prompt-form' && node.classList.contains('sand-prompt-form')) return true;
+        if (s === 'textarea' && node.tagName === 'TEXTAREA') return true;
+      }
+      return prevMatches(sel);
+    };
+  }
+
+  const walk = (root, pred) => {
+    const res = [];
+    const visit = n => {
+      if (!n || typeof n !== 'object') return;
+      if (pred(n)) res.push(n);
+      for (const c of n.children || []) visit(c);
+    };
+    visit(root);
+    return res;
+  };
+
+  const ui = codingEntry.installCodingWorkbenchEntry({
+    document: doc,
+    window: { location: { origin: 'https://prokbot.cosfoc.com', pathname: '/agents/grp-1', hash: '' } },
+    locale: 'zh-CN',
+    openWorkbench: () => {},
+    getPlugins: async () => ({
+      machines: [{
+        machineId: 'mac-plus-1',
+        plugins: [
+          { id: 'coding-agents', name: 'Coding Agents', enabled: true, hasUi: true },
+        ],
+      }],
+    }),
+    listAgents: async () => [
+      { id: 'grp-1', name: '赚钱小组', isGroup: true, memberAgentIds: ['bot-a', 'bot-b'] },
+      { id: 'bot-a', name: '赚米', avatarUrl: '/avatars/bot-a?v=2' },
+      { id: 'bot-b', name: '选题雷达' },
+      { id: 'bot-other', name: '无关Bot' },
+    ],
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  try {
+    composerTa.dispatchEvent({ type: 'input', bubbles: true });
+    const menu = doc.body.querySelector('[data-rokbot-mention-menu="1"]');
+    assert.ok(menu, 'group mention menu renders');
+    const rowEveryone = walk(menu, n => n.getAttribute?.('data-rokbot-mention-bot') === 'everyone')[0];
+    const rowA = walk(menu, n => n.getAttribute?.('data-rokbot-mention-bot') === 'bot-a')[0];
+    const rowB = walk(menu, n => n.getAttribute?.('data-rokbot-mention-bot') === 'bot-b')[0];
+    const rowOther = walk(menu, n => n.getAttribute?.('data-rokbot-mention-bot') === 'bot-other')[0];
+    assert.ok(rowEveryone, 'group mention menu includes everyone');
+    assert.ok(rowA, 'includes group member bot-a');
+    assert.ok(rowB, 'includes group member bot-b');
+    assert.equal(rowOther, undefined, 'excludes non-member bot-other');
+    const avatarImg = walk(rowA, n => n.tagName === 'IMG')[0];
+    assert.ok(avatarImg && String(avatarImg.src).endsWith('/avatars/bot-a?v=2'), 'renders slim /avatars/:id image');
+    const dotB = walk(rowB, n => String(n.className || '').includes('rokbot-cplus-menu__dot'))[0];
+    assert.ok(dotB && dotB.style?.backgroundColor && dotB.style.backgroundColor !== '#3b82f6', 'derives RokBot hue instead of flat #3b82f6');
   } finally {
     ui.destroy();
   }

@@ -222,21 +222,26 @@ test('non-exclusive plugins coexist, honor platform/defaultEnabled, and persist 
 
   await host.reload();
 
-  // codex-legacy runs; custom-agent (defaultEnabled: false) and win-only (win32) do not.
-  assert.deepEqual(host.computer.tools.map(tool => tool.name), ['codex_start']);
-  assert.equal(host.computer.tools[0].hints.pluginId, 'codex-legacy');
+  // Experimental coding plugins (codex-legacy & custom-agent) default to disabled; win-only (win32) is unavailable.
+  assert.equal(codexPlugin.defaultEnabled, false);
+  assert.equal(host.getPlugin('codex-legacy').enabled, false);
+  assert.equal(host.getPlugin('codex-legacy').icon, 'code');
   assert.equal(host.getPlugin('custom-agent').enabled, false);
   assert.equal(host.getPlugin('custom-agent').icon, 'spark');
   assert.equal(host.getPlugin('custom-agent').iconDataUrl, 'data:image/png;base64,iVBORw0KGgo=');
   assert.equal(host.getPlugin('custom-agent').category, 'development');
   assert.equal(host.getPlugin('custom-agent').version, '1.2.3');
   assert.equal(host.getPlugin('custom-agent').experimental, true);
-  assert.equal(host.getPlugin('codex-legacy').icon, 'code');
   assert.equal(host.getPlugin('win-only').available, false);
+  assert.deepEqual(host.computer.tools, []);
 
   await assert.rejects(() => host.handlePluginCommand('custom-agent', 'ping', {}), /disabled or inactive/i);
 
-  // Enable custom-agent and update config; both persist in plugins.json.
+  // Enable codex-legacy & custom-agent and update config; both persist in plugins.json.
+  await host.setPluginEnabled('codex-legacy', true);
+  assert.deepEqual(host.computer.tools.map(tool => tool.name), ['codex_start']);
+  assert.equal(host.computer.tools[0].hints.pluginId, 'codex-legacy');
+
   await host.setPluginEnabled('custom-agent', true);
   await host.updatePluginConfig('custom-agent', { model: 'gpt-5' });
 
@@ -252,7 +257,7 @@ test('non-exclusive plugins coexist, honor platform/defaultEnabled, and persist 
   const saved = JSON.parse(await readFile(pluginsFile, 'utf8'));
   assert.deepEqual(saved, {
     version: 1,
-    enabled: { 'custom-agent': true },
+    enabled: { 'codex-legacy': true, 'custom-agent': true },
     config: { 'custom-agent': { model: 'gpt-5' } },
   });
   if (process.platform !== 'win32') {

@@ -323,7 +323,54 @@ async function run() {
     // 1. CodingLinkCardOverlay converts it into a rich native Coding Task Card (hiding raw LAN IP)
     // 2. Tapping it over an active Host/Tailcat tunnel still routes through PluginWorkbenchActivity cleanly!
     const workbenchLink = 'http://192.168.31.88:18443/plugin-ui/coding-agents/?session=sess-e2e-1&machine=mac-studio-e2e';
+    // Seed realistic group + varied-shape bots + slim /avatars/:id custom photo bot
+    const tinyPng = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAK0lEQVR4nGP4n236HwVfTEPFBOQZhoMBJGpAlx8WBgx8LAy8AQMfCwNtAADRBumfzYMjIAAAAABJRU5ErkJggg==',
+      'base64',
+    );
+    host.agentAvatarBytes.set('bot-ikun', tinyPng);
+    host.agents.push(
+      host._makeAgentSummary({ id: 'bot-earn', name: '赚米', avatarShape: '', avatarColor: '' }),
+      host._makeAgentSummary({ id: 'bot-radar', name: '选题雷达', avatarShape: 'tablet', avatarColor: 'cyan' }),
+      host._makeAgentSummary({ id: 'bot-builder', name: '建站工', avatarShape: 'wedge', avatarColor: 'magenta' }),
+      host._makeAgentSummary({
+        id: 'bot-ikun',
+        name: 'ikun 总管',
+        avatarShape: '',
+        avatarColor: '',
+        avatarVersion: 1,
+        avatarUrl: '/avatars/bot-ikun?v=1',
+      }),
+      host._makeAgentSummary({ id: 'bot-content', name: '内容官', avatarShape: '', avatarColor: '' }),
+      host._makeAgentSummary({ id: 'bot-outsider', name: '流量与变现', avatarShape: '', avatarColor: '' }),
+      host._makeAgentSummary({
+        id: 'group-earn',
+        name: '赚米军团',
+        kind: 'group',
+        isGroup: true,
+        memberIds: ['bot-earn', 'bot-radar', 'bot-builder', 'bot-ikun', 'bot-content'],
+        memberAgentIds: ['bot-earn', 'bot-radar', 'bot-builder', 'bot-ikun', 'bot-content'],
+      }),
+    );
+    host._getOrSeedTranscript('group-earn').push({
+      kind: 'send-message',
+      id: 'msg-grp-seed-1',
+      seq: 1,
+      streaming: false,
+      message: { type: 'text', content: '@赚米 准备好了' },
+    });
     const codingTranscript = host._getOrSeedTranscript('agent-coding');
+    codingTranscript.push({
+      kind: 'send-message',
+      id: 'msg-plain-prose-1',
+      seq: codingTranscript.length + 1,
+      streaming: false,
+      message: {
+        type: 'text',
+        content: '好，用编码工作台。先确认那个插件工具在当前环境里能不能调到我这边。',
+      },
+      timestampMs: Date.now() - 1000,
+    });
     codingTranscript.push({
       kind: 'send-message',
       id: 'msg-plugin-link-1',
@@ -504,39 +551,93 @@ async function run() {
     await waitForTopActivity(t => isMainActivity(t) && t.views.some(v => v.visible), 'MainActivity agent-coding chat', 12000);
     await sleep(1600);
 
-    // 5a. Locate RN composer EditText via dumpsys activity top (avoids uiautomator idle stall on live chat animations),
-    // tap left "+" button -> open ComposerPlusSheet -> insert plugin @-reference
+    // 5a. Focus RN composer EditText, type "@" -> open dynamic ComposerMentionPopup (NO Marketplace/attach items),
+    // verify popup tracks keyboard collapse cleanly, insert @编码工作台, inspect PluginDetailSheet,
+    // then test single-backspace atomic whole-block deletion.
     const chatPreTop = await waitForCondition(async () => {
       const top = await dumpTopActivity();
       const et = top.views.find(v => v.visible && /EditText|textinput/i.test(v.className) && v.rect.y1 > 1200 && v.rect.w > 200);
       return et ? { top, et } : null;
     }, 'Chat composer EditText in MainActivity', 12000);
     const compEdit = chatPreTop.et;
-    const plusTapX = Math.max(40, compEdit.rect.x1 - 70);
-    const plusTapY = compEdit.cy;
-    adb('shell', 'input', 'tap', String(plusTapX), String(plusTapY));
+    adb('shell', 'input', 'tap', String(compEdit.cx), String(compEdit.cy));
+    await waitForCondition(() => isImeShown(), 'Chat composer soft keyboard visible for @ trigger', 6000);
+    await sleep(300);
+    adb('shell', 'input', 'text', '@');
 
-    await waitForNode(n => n['content-desc'] === 'composer_plus_sheet', 'ComposerPlusSheet from left + button');
-    await waitForNode(n => n['content-desc'] === 'composer_plus_photos', 'ComposerPlusSheet Level-1 photos row');
-    await waitForNode(n => n['content-desc'] === 'composer_plus_camera', 'ComposerPlusSheet Level-1 camera row');
-    await waitForNode(n => n['content-desc'] === 'composer_plus_files', 'ComposerPlusSheet Level-1 files row');
-    await waitForNode(n => n['content-desc'] === 'composer_plus_plugins_heading', 'ComposerPlusSheet Plugins subheading');
-    await waitForNode(n => n['content-desc'] === 'composer_plus_plugin_coding-agents', 'ComposerPlusSheet quick plugin row');
-    await waitForNode(n => n['content-desc'] === 'composer_plus_open_marketplace', 'ComposerPlusSheet marketplace row');
-    capturePng('android-plugin-zh-composer-plus.png');
+    const getPopupFrame = async () => {
+      const winDump = await adbSafeAsync(['shell', 'dumpsys', 'window', 'windows'], 6000);
+      const blocks = winDump.split(/(?=Window #\d+)/g);
+      for (const blk of blocks) {
+        if (!/PopupWindow:/i.test(blk)) continue;
+        if (!/isReadyForDisplay\(\)=true|mHasSurface=true/i.test(blk)) continue;
+        const fm = /\bm?frame=\[(\d+),(\d+)\]\[(\d+),(\d+)\]/i.exec(blk);
+        if (!fm) continue;
+        const x1 = Number(fm[1]), y1 = Number(fm[2]), x2 = Number(fm[3]), y2 = Number(fm[4]);
+        if (x2 > x1 + 200 && y2 > y1 + 100) return { x1, y1, x2, y2 };
+      }
+      return null;
+    };
 
-    await tapNodeWithScroll(n => n['content-desc'] === 'composer_plus_plugin_coding-agents', 'Insert coding-agents @-reference');
+    const popupUpFrame = await waitForCondition(getPopupFrame, 'ComposerMentionPopup window while keyboard visible', 10000);
+    const xmlUp = await dumpUiXml();
+    if (xmlUp && (xmlUp.includes('插件市场') || xmlUp.includes('composer_plus_open_marketplace') || xmlUp.includes('选择文件'))) {
+      throw new Error('ComposerMentionPopup must NOT show Marketplace or attachment items');
+    }
+    const popupUpBottom = popupUpFrame.y2;
+    capturePng('android-plugin-zh-at-mention-popup.png');
+
+    // Dismiss keyboard while "@" popup is open and verify popup tracks composer down smoothly
+    if (dismissImeIfShown()) await sleep(500);
+    const postImeCollapseTop = await waitForCondition(async () => {
+      const top = await dumpTopActivity();
+      const et = top.views.find(v => v.visible && /EditText|textinput/i.test(v.className) && v.rect.y1 > 1600 && v.rect.w > 200);
+      return et ? { top, et } : null;
+    }, 'Chat composer EditText repositioned after keyboard collapse', 8000);
+    const popupFollowed = await waitForCondition(async () => {
+      const f = await getPopupFrame();
+      if (!f) return null;
+      return f.y2 > popupUpBottom + 200 ? f : null;
+    }, 'ComposerMentionPopup followed keyboard collapse downward', 8000);
+    capturePng('android-plugin-zh-at-mention-followed.png');
+
+    const xmlFollowed = await dumpUiXml();
+    const followedNodes = xmlFollowed ? parseNodes(xmlFollowed) : [];
+    assert.ok(
+      host.requestLogs.some(r => r.pathname === '/api/listAgents'),
+      'Unified @ mention must have fetched Bots via /api/listAgents',
+    );
+    const popupH = popupFollowed.y2 - popupFollowed.y1;
+    assert.ok(
+      popupH >= 450,
+      `Unified @ mention popup height (${popupH}px) must fit both Bots and Plugins sections`,
+    );
+    let codingMentionRow = followedNodes.find(n => n['content-desc'] === 'composer_mention_plugin_coding-agents');
+    if (codingMentionRow) {
+      tap(codingMentionRow);
+    } else {
+      // Narrow via @coding query when many bots fill the scrollable list
+      adb('shell', 'input', 'tap', String(postImeCollapseTop.et.cx), String(postImeCollapseTop.et.cy));
+      await sleep(250);
+      adb('shell', 'input', 'text', 'coding');
+      await sleep(450);
+      const pf = await waitForCondition(async () => {
+        const f = await getPopupFrame();
+        return f && (f.y2 - f.y1) >= 260 && (f.y2 - f.y1) <= 600 ? f : null;
+      }, 'Filtered @coding PopupWindow resized to 1 bot + 1 plugin', 6000);
+      adb('shell', 'input', 'tap', String(Math.round(pf.x1 + 240)), String(Math.round(pf.y2 - 72)));
+    }
+
     const expectedMentionLen = '@编码工作台 '.length;
     await waitForCondition(() => {
       const imeDump = adbSafe('shell', 'dumpsys', 'input_method');
       return /\bmServedView=.*textinput/i.test(imeDump)
         && new RegExp(`\\bmCursorSelEnd=${expectedMentionLen}\\b`).test(imeDump);
-    }, 'Chat composer focused with clean @编码工作台 hyperlink inserted', 8000);
-    await waitForCondition(() => isImeShown(), 'Chat composer soft keyboard visible', 4000).catch(() => {});
+    }, 'Chat composer focused with clean @编码工作台 mention inserted', 8000);
     capturePng('android-plugin-zh-composer-inserted.png');
     if (dismissImeIfShown()) await sleep(450);
 
-    // 5a-2. Tap @编码工作台 hyperlink inside EditText -> opens PluginDetailSheet -> test Remove Mention
+    // 5a-2. Tap @编码工作台 inside EditText -> opens PluginDetailSheet -> dismiss cleanly
     const postImeTop = await waitForCondition(async () => {
       const top = await dumpTopActivity();
       const et = top.views.find(v => v.visible && /EditText|textinput/i.test(v.className) && v.rect.y1 > 1200 && v.rect.w > 200);
@@ -545,13 +646,13 @@ async function run() {
     const editBounds = postImeTop.et;
     adb('shell', 'input', 'tap', String(Math.round(editBounds.rect.x1 + 90)), String(editBounds.cy));
 
-    await waitForNode(n => n['content-desc'] === 'plugin_detail_sheet', 'PluginDetailSheet from @plugin hyperlink');
+    await waitForNode(n => n['content-desc'] === 'plugin_detail_sheet', 'PluginDetailSheet from @plugin mention');
     await waitForNode(n => n['content-desc'] === 'plugin_detail_title', 'PluginDetailSheet title');
     await waitForNode(n => n['content-desc'] === 'plugin_detail_open_ui', 'PluginDetailSheet Open UI button');
     await waitForNode(n => n['content-desc'] === 'plugin_detail_remove_mention', 'PluginDetailSheet Remove Mention button');
     capturePng('android-plugin-zh-plugin-detail.png');
 
-    await tapNodeWithScroll(n => n['content-desc'] === 'plugin_detail_remove_mention', 'Remove @plugin mention');
+    await tapNodeWithScroll(n => n['content-desc'] === 'plugin_detail_scrim', 'Dismiss PluginDetailSheet via scrim');
     await waitForCondition(async () => {
       const top = await dumpTopActivity();
       const hasComposer = top.views.some(v => v.visible && /EditText|textinput/i.test(v.className) && v.rect.y1 > 1200 && v.rect.w > 200);
@@ -559,12 +660,64 @@ async function run() {
       const xml = await dumpUiXml();
       return !xml || !xml.includes('plugin_detail_sheet');
     }, 'PluginDetailSheet dismissed cleanly', 10000);
+
+    // 5a-3. Move cursor cleanly to end of `@编码工作台 ` (avoiding sGhost inline completion overlay)
+    // and send ONE KEYCODE_DEL -> verify whole-block atomic deletion (mCursorSelEnd=0)
+    adb('shell', 'input', 'keyevent', 'KEYCODE_MOVE_END');
+    await waitForCondition(() => {
+      const imeDump = adbSafe('shell', 'dumpsys', 'input_method');
+      return /\bmServedView=.*textinput/i.test(imeDump)
+        && new RegExp(`\\bmCursorSelEnd=${expectedMentionLen}\\b`).test(imeDump);
+    }, 'Composer cursor at end of @编码工作台  before single backspace', 6000);
+    adb('shell', 'input', 'keyevent', 'KEYCODE_DEL');
     await waitForCondition(() => {
       const imeDump = adbSafe('shell', 'dumpsys', 'input_method');
       return /\bmServedView=.*textinput/i.test(imeDump) && /\bmCursorSelEnd=0\b/.test(imeDump);
-    }, 'Composer @plugin mention removed cleanly (cursor at 0)', 4000).catch(() => {});
+    }, 'Single backspace atomically removed entire @编码工作台 block (cursor at 0)', 6000);
     if (dismissImeIfShown()) await sleep(350);
-    console.log('[PluginE2E] 5a. Composer "+" Level-1 hierarchy, clean @plugin hyperlink & PluginDetailSheet verified.');
+    console.log('[PluginE2E] 5a. Dynamic @ mention popup, keyboard tracking, PluginDetailSheet & whole-block backspace verified.');
+
+    // 5a-4. Verify Group Chat `@` mention popup (`@everyone`, exact group members, varied shapes/colors, /avatars/:id photo, zero unrelated bots)
+    console.log('[PluginE2E] 5a-4. Opening group-earn chat to verify group @ mentions & avatar rendering...');
+    adb('shell', 'am', 'start', '-W', '-a', 'android.intent.action.VIEW', '-d', 'rokbot-local://agent/group-earn', TARGET_PKG);
+    await waitForTopActivity(t => isMainActivity(t) && t.views.some(v => v.visible), 'MainActivity group-earn chat', 12000);
+    await sleep(1400);
+    const grpPreTop = await waitForCondition(async () => {
+      const top = await dumpTopActivity();
+      const et = top.views.find(v => v.visible && /EditText|textinput/i.test(v.className) && v.rect.y1 > 1200 && v.rect.w > 200);
+      return et ? { top, et } : null;
+    }, 'Group chat composer EditText', 12000);
+    adb('shell', 'input', 'tap', String(grpPreTop.et.cx), String(grpPreTop.et.cy));
+    await waitForCondition(() => isImeShown(), 'Group chat soft keyboard visible for @ trigger', 6000);
+    await sleep(300);
+    adb('shell', 'input', 'text', '@');
+    const grpPopupFrame = await waitForCondition(getPopupFrame, 'Group ComposerMentionPopup visible', 10000);
+    await waitForCondition(
+      () => host.requestLogs.some(r => r.pathname === '/avatars/bot-ikun'),
+      'Custom /avatars/bot-ikun fetched via authenticated HostApiClient',
+      8000,
+    );
+    await sleep(450);
+    await waitForCondition(
+      () => /trigger len=1 caret=1 atIdx=0 agent=group-earn bots=6\b/.test(adbSafe('logcat', '-d', '-t', '80', '-s', 'RokBotMention:V')),
+      'Group @ menu scoped to group-earn (everyone + 5 members)',
+      6000,
+    );
+    capturePng('android-plugin-zh-group-at-mention.png');
+    adb('shell', 'input', 'tap', String(Math.round(grpPopupFrame.x1 + 220)), String(Math.round(grpPopupFrame.y1 + 78)));
+    await waitForCondition(
+      () => /\bmCursorSelEnd=10\b/.test(adbSafe('shell', 'dumpsys', 'input_method')),
+      'Group @everyone inserted (@everyone  len=10)',
+      6000,
+    );
+    if (dismissImeIfShown()) await sleep(350);
+    for (let i = 0; i < 10; i++) {
+      adb('shell', 'input', 'keyevent', 'KEYCODE_DEL');
+    }
+    await sleep(350);
+    adb('shell', 'am', 'start', '-W', '-a', 'android.intent.action.VIEW', '-d', 'rokbot-local://agent/agent-coding', TARGET_PKG);
+    await waitForTopActivity(t => isMainActivity(t) && t.views.some(v => v.visible), 'Return to agent-coding chat', 12000);
+    await sleep(1200);
 
     const cmdCountBeforeChatLink = host.pluginCommands.length;
     const isLinkCardView = v =>
@@ -636,6 +789,11 @@ async function run() {
       n => n['content-desc'] === 'plugin_workbench_message' && n['visible-to-user'] === 'true' && (n.text || '').trim().length > 0,
     );
     assert.equal(expandedErr, undefined, 'Expanded fullscreen view must have zero WebView errors');
+    assert.equal(
+      expandedNodes.some(n => (n.text || '').includes('{"CommandLine"')),
+      false,
+      'Pending approval card must NOT dump raw CommandLine JSON',
+    );
     await sleep(500);
     capturePng('android-plugin-zh-session.png');
     console.log('[PluginE2E] 6b. Seamless drawer -> fullscreen expansion verified & captured!');
@@ -656,8 +814,18 @@ async function run() {
         'Workbench model selector must NOT open native Android AlertDialog',
       );
       capturePng('android-plugin-zh-model-sheet.png');
-      adb('shell', 'input', 'tap', '540', '420');
-      await sleep(350);
+      const toolsFooterNode = sheetNodes.find(n => ((n.text || '') + ' ' + (n['content-desc'] || '')).includes('工具与技能'));
+      if (toolsFooterNode) {
+        tap(toolsFooterNode);
+        await sleep(600);
+        capturePng('android-plugin-zh-slash-menu.png');
+        if (dismissImeIfShown()) await sleep(250);
+        adb('shell', 'input', 'tap', '540', '420');
+        await sleep(350);
+      } else {
+        adb('shell', 'input', 'tap', '540', '420');
+        await sleep(350);
+      }
     }
 
     // Switch to Terminal tab -> tap command input -> verify IME opens (`mInputShown=true`)

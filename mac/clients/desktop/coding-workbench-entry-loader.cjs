@@ -26,6 +26,7 @@
         machineId: opts?.machineId ?? null,
       }),
       getPlugins: () => ipcRenderer.invoke('rokbot-local:plugins-list'),
+      listAgents: () => ipcRenderer.invoke('rokbot-local:group-list-agents'),
       getSession: ({ machineId, sessionId }) => ipcRenderer.invoke('rokbot-local:plugin-command', {
         machineId: machineId || null,
         pluginId: 'coding-agents',

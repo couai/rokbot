@@ -612,6 +612,10 @@ final class ComposerSuggestionsOverlay {
         return AGENTS.current();
     }
 
+    static String getActiveAgentId() {
+        return AGENTS.current();
+    }
+
     /**
      * Background prefetch for the current Bot (entering the chat, a new reply, or - debounced and
      * rate limited - its transcript being refreshed). One request per key at a time; a key that

@@ -279,9 +279,82 @@ export class MockHostServer {
             running: true,
             hasUi: true,
             engines: {
-              antigravity: { available: true, version: '2.0' },
-              claude: { available: true, version: '1.0' },
-              codex: { available: true, version: '0.9' },
+              antigravity: {
+                available: true,
+                version: '2.0',
+                defaultModel: 'gemini-4-neon-high',
+                models: [
+                  { id: 'gemini-4-neon-high', name: 'Gemini 4 Neon (High)' },
+                  { id: 'gemini-4-neon-medium', name: 'Gemini 4 Neon (Medium)' },
+                  { id: 'gemini-4-neon-low', name: 'Gemini 4 Neon (Low)' },
+                  { id: 'gemini-4-carbon-medium', name: 'Gemini 4 Carbon (Medium)' },
+                  { id: 'gemini-4-carbon-high', name: 'Gemini 4 Carbon (High)' },
+                  { id: 'gemini-4-hydrogen-high', name: 'Gemini 4 Hydrogen (High)' },
+                  { id: 'gemini-4-hydrogen-medium', name: 'Gemini 4 Hydrogen (Medium)' },
+                  { id: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)' },
+                  { id: 'gemini-pro-orchestrator', name: 'Orchestrator (Carbon)' },
+                  { id: 'claude-opus-5-5-high', name: 'Claude Opus 5.5 (High)' },
+                  { id: 'claude-opus-5-5-medium', name: 'Claude Opus 5.5 (Medium)' },
+                  { id: 'claude-sonnet-5-5-medium', name: 'Claude Sonnet 5.5 (Medium)' },
+                ],
+                tools: {
+                  commands: [
+                    { name: '/plan', description: '先进入规划模式讨论设计方案再实施' },
+                    { name: '/compact', description: '压缩当前对话上下文释放窗口空间' },
+                    { name: '/boost', description: '开启深度推理与多视角严格校验' },
+                  ],
+                  skills: [
+                    { name: 'generative_ui', description: 'How to render rich interactive HTML widgets' },
+                    { name: 'mcp-app-development', description: 'Build, package, and debug MCP Apps' },
+                    { name: 'plugin', description: 'How to manage and create plugins' },
+                    { name: 'run-workflow', description: 'How to write and run a dynamic workflow script' },
+                  ],
+                  mcpServers: [],
+                  capabilities: { groupModelsByFamily: true, supportsEffort: false, effortLevels: [], modes: ['default', 'acceptEdits', 'plan'] },
+                },
+              },
+              claude: {
+                available: true,
+                version: '1.0',
+                defaultModel: 'claude-opus-5-5',
+                models: [
+                  { id: 'claude-opus-5-5', name: 'claude-opus-5-5' },
+                  { id: 'sonnet', name: 'Sonnet (alias)' },
+                  { id: 'opus', name: 'Opus (alias)' },
+                ],
+                tools: {
+                  commands: [
+                    { name: '/compact', description: '压缩会话历史并保留关键工作记忆' },
+                    { name: '/review', description: '审查当前仓库或分支的代码变更' },
+                  ],
+                  skills: [
+                    { name: 'frontend-design', description: 'Create distinctive production interfaces' },
+                  ],
+                  mcpServers: ['github', 'sentry'],
+                  capabilities: { groupModelsByFamily: false, supportsEffort: true, effortLevels: ['low', 'medium', 'high', 'max'], modes: ['default', 'acceptEdits', 'plan'] },
+                },
+              },
+              codex: {
+                available: true,
+                version: '0.9',
+                defaultModel: 'gpt-5.3-codex',
+                defaultEffort: 'xhigh',
+                models: [
+                  { id: 'gpt-5.3-codex', name: 'gpt-5.3-codex' },
+                  { id: 'gpt-5.4', name: 'GPT-5.4' },
+                ],
+                tools: {
+                  commands: [
+                    { name: '/review', description: '审查当前工作区 Git 改动与潜在缺陷' },
+                    { name: '/diff', description: '汇总工作区最新变更明细' },
+                  ],
+                  skills: [
+                    { name: 'codex-audit', description: 'Automated security & diff audit skill' },
+                  ],
+                  mcpServers: [],
+                  capabilities: { groupModelsByFamily: false, supportsEffort: true, effortLevels: ['low', 'medium', 'high', 'xhigh'], modes: ['default', 'acceptEdits', 'plan'] },
+                },
+              },
             },
           },
           {
@@ -307,8 +380,8 @@ export class MockHostServer {
         {
           id: 'sess-e2e-1',
           machineId: 'mac-studio-e2e',
-          engine: 'claude',
-          status: 'idle',
+          engine: 'antigravity',
+          status: 'needs_approval',
           repoName: 'rokbot',
           repoDir: '/Users/dev/rokbot',
           branch: 'feat/android-plugins',
@@ -318,13 +391,31 @@ export class MockHostServer {
           updatedAt: now,
           events: [
             { id: 'ev-1', type: 'user_message', text: '验证安卓端 Orca 编码工作台与 Tailcat 远程接入', createdAt: now - 30000 },
-            { id: 'ev-2', type: 'assistant_message', text: '已完成插件路由与回环代理校验，支持行级 Diff 审查与工作区切换。', createdAt: now - 10000 },
+            { id: 'ev-t1', type: 'tool_call', toolName: 'Read', title: 'runtime/local-tool-permission.ts', status: 'completed', input: { file_path: 'runtime/local-tool-permission.ts' }, createdAt: now - 25000 },
+            { id: 'ev-t2', type: 'tool_call', toolName: 'Read', title: 'desktop/local-policy.ts', status: 'completed', input: { file_path: 'desktop/local-policy.ts' }, createdAt: now - 20000 },
+            { id: 'ev-t3', type: 'tool_call', toolName: 'Edit', title: 'runtime/auto-approve.ts', status: 'completed', input: { file_path: 'runtime/auto-approve.ts' }, createdAt: now - 15000 },
+            { id: 'ev-2', type: 'assistant_message', engine: 'antigravity', text: '已完成插件路由与回环代理校验，支持结构化审批与模型自动发现。', createdAt: now - 10000 },
           ],
           timeline: [
             { id: 'ev-1', type: 'user_message', text: '验证安卓端 Orca 编码工作台与 Tailcat 远程接入', createdAt: now - 30000 },
-            { id: 'ev-2', type: 'assistant_message', text: '已完成插件路由与回环代理校验，支持行级 Diff 审查与工作区切换。', createdAt: now - 10000 },
+            { id: 'ev-t1', type: 'tool_call', toolName: 'Read', title: 'runtime/local-tool-permission.ts', status: 'completed', input: { file_path: 'runtime/local-tool-permission.ts' }, createdAt: now - 25000 },
+            { id: 'ev-t2', type: 'tool_call', toolName: 'Read', title: 'desktop/local-policy.ts', status: 'completed', input: { file_path: 'desktop/local-policy.ts' }, createdAt: now - 20000 },
+            { id: 'ev-t3', type: 'tool_call', toolName: 'Edit', title: 'runtime/auto-approve.ts', status: 'completed', input: { file_path: 'runtime/auto-approve.ts' }, createdAt: now - 15000 },
+            { id: 'ev-2', type: 'assistant_message', engine: 'antigravity', text: '已完成插件路由与回环代理校验，支持结构化审批与模型自动发现。', createdAt: now - 10000 },
           ],
-          pendingApprovals: [],
+          pendingApprovals: [
+            {
+              id: 'appr-e2e-1',
+              toolName: 'Run Command',
+              title: 'Run Command',
+              command: 'git grep -n -E "local-tool-permission|requiresApproval" host mac',
+              cwd: '/Users/dev/rokbot',
+              input: {
+                CommandLine: 'git grep -n -E "local-tool-permission|requiresApproval" host mac',
+                Cwd: '/Users/dev/rokbot',
+              },
+            },
+          ],
           pendingQuestions: [],
         },
       ],
@@ -389,14 +480,22 @@ export class MockHostServer {
         size: 128,
       };
     }
-    if (command === 'engines') {
-      return {
-        engines: {
-          antigravity: { available: true, version: '2.0' },
-          claude: { available: true, version: '1.0' },
-          codex: { available: true, version: '0.9' },
-        },
+    if (command === 'engines' || command === 'models.list' || command === 'tools.list') {
+      const m = this.pluginMachines.find(x => x.machineId === machineId) || this.pluginMachines[0];
+      const engines = m?.plugins?.find(p => p.id === 'coding-agents')?.engines || {
+        antigravity: { available: true, version: '2.0', defaultModel: 'gemini-4-neon-high', models: [{ id: 'gemini-4-neon-high', name: 'Gemini 4 Neon (High)' }] },
+        claude: { available: true, version: '1.0', defaultModel: 'claude-opus-5-5', models: [{ id: 'claude-opus-5-5', name: 'claude-opus-5-5' }] },
+        codex: { available: true, version: '0.9', defaultModel: 'gpt-5.3-codex', models: [{ id: 'gpt-5.3-codex', name: 'gpt-5.3-codex' }] },
       };
+      if (command === 'tools.list') {
+        const reqEng = String(args?.engine || 'antigravity').toLowerCase();
+        const tools = engines[reqEng]?.tools || { commands: [], skills: [], mcpServers: [], capabilities: {} };
+        return { engine: reqEng, cwd: args?.cwd || '/Users/dev/rokbot', tools };
+      }
+      if (command === 'models.list') {
+        return { modelsByEngine: engines };
+      }
+      return { engines };
     }
     if (command === 'repos.list') {
       return { repos: this.pluginRepos };

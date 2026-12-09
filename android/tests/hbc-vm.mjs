@@ -175,6 +175,7 @@ export class HbcVm {
         case 23: set(u8(1), get(u8(2)) === get(u8(3))); next = pc + 4; break;   // StrictEq
         case 25: set(u8(1), get(u8(2)) !== get(u8(3))); next = pc + 4; break;   // StrictNeq
         case 30: set(u8(1), get(u8(2)) + get(u8(3))); next = pc + 4; break;     // Add
+        case 38: set(u8(1), get(u8(2)) - get(u8(3))); next = pc + 4; break;     // Sub
         case 61: set(u8(1), this.global); next = pc + 2; break;                 // GetGlobalObject
         case 52: {                                                              // GetParentEnvironment
           let e = env;
@@ -201,6 +202,7 @@ export class HbcVm {
         case 87: writeCache(); get(u8(1))[this.str(u32(4))] = get(u8(2)); next = pc + 8; break;           // DefineOwnByIdLong
         case 93: set(u8(1), prop(get(u8(2)), get(u8(3)))); next = pc + 4; break;          // GetByVal
         case 94: set(u8(1), prop(get(u8(2)), u8(3))); next = pc + 4; break;               // GetByIndex
+        case 97: get(u8(1))[get(u8(2))] = get(u8(3)); next = pc + 4; break;               // PutByValStrict
         case 4: set(u8(1), {}); next = pc + 2; break;                           // NewObject
         case 8: set(u8(1), []); next = pc + 4; break;                           // NewArray
         case 90: get(u8(1))[u8(3)] = get(u8(2)); next = pc + 4; break;          // DefineOwnInDenseArray
@@ -220,8 +222,10 @@ export class HbcVm {
         case 176: jump1(Boolean(get(u8(2))), false); break;  case 177: jump1(Boolean(get(u8(5))), true); break;
         case 178: jump1(!get(u8(2)), false); break;          case 179: jump1(!get(u8(5)), true); break;
         case 180: jump1(get(u8(2)) === undefined, false); break; case 181: jump1(get(u8(5)) === undefined, true); break;
+        case 183: jump2(ra(false) < rb(false), false); break;   case 184: jump2(ra(true) < rb(true), true); break;
         case 185: jump2(!(ra(false) < rb(false)), false); break; case 186: jump2(!(ra(true) < rb(true)), true); break;
         case 199: jump2(ra(false) > rb(false), false); break;   case 200: jump2(ra(true) > rb(true), true); break;
+        case 201: jump2(!(ra(false) > rb(false)), false); break; case 202: jump2(!(ra(true) > rb(true)), true); break;
         case 209: jump2(ra(false) != rb(false), false); break;  case 210: jump2(ra(true) != rb(true), true); break;   // eslint-disable-line eqeqeq
         case 211: jump2(ra(false) === rb(false), false); break; case 212: jump2(ra(true) === rb(true), true); break;
         case 213: jump2(ra(false) !== rb(false), false); break; case 214: jump2(ra(true) !== rb(true), true); break;

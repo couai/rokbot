@@ -42,9 +42,25 @@ final class RokBotAvatars {
 
     static Look lookOf(JSONObject bot) {
         if (bot == null) return new Look(null, null, null, "");
+        String id = UiChrome.jsonStr(bot, "id");
+        String shape = UiChrome.jsonStr(bot, "avatarShape");
+        if (shape.isEmpty() && !id.isEmpty()) shape = RokBotAvatarShapes.defaultShapeForId(id);
+        String color = UiChrome.jsonStr(bot, "avatarColor");
+        if (color.isEmpty() && !id.isEmpty()) color = RokBotAvatarShapes.defaultColorForId(id);
         String image = UiChrome.jsonStr(bot, "avatarDataUrl");
-        return new Look(UiChrome.jsonStr(bot, "avatarShape"), UiChrome.jsonStr(bot, "avatarColor"),
-                image.startsWith("data:image") ? image : null, UiChrome.jsonStr(bot, "name"));
+        if (!image.startsWith("data:image") && !id.isEmpty()) {
+            synchronized (sImages) { image = sImages.get(id); }
+        } else if (!image.startsWith("data:image")) {
+            image = null;
+        }
+        return new Look(shape, color, image, UiChrome.jsonStr(bot, "name"));
+    }
+
+    static void rememberAvatarDataUrl(String agentId, String dataUrl) {
+        if (agentId == null || agentId.isEmpty()) return;
+        if (dataUrl != null && dataUrl.startsWith("data:image")) {
+            synchronized (sImages) { sImages.put(agentId, dataUrl); }
+        }
     }
 
     /** Remembers shape / color of every Bot in a roster (custom images only in memory). */
@@ -58,14 +74,21 @@ final class RokBotAvatars {
                 String id = UiChrome.jsonStr(a, "id");
                 if (id.isEmpty()) continue;
                 JSONObject entry = new JSONObject();
-                entry.put("shape", UiChrome.jsonStr(a, "avatarShape"));
-                entry.put("color", UiChrome.jsonStr(a, "avatarColor"));
+                String shape = UiChrome.jsonStr(a, "avatarShape");
+                if (shape.isEmpty()) shape = RokBotAvatarShapes.defaultShapeForId(id);
+                String color = UiChrome.jsonStr(a, "avatarColor");
+                if (color.isEmpty()) color = RokBotAvatarShapes.defaultColorForId(id);
+                entry.put("shape", shape);
+                entry.put("color", color);
                 entry.put("name", UiChrome.jsonStr(a, "name"));
                 String image = UiChrome.jsonStr(a, "avatarDataUrl");
-                entry.put("image", image.startsWith("data:image"));
+                String avatarUrl = UiChrome.jsonStr(a, "avatarUrl");
+                String avatarVer = UiChrome.jsonStr(a, "avatarVersion");
+                boolean hasCustomRef = !avatarUrl.isEmpty() || (!avatarVer.isEmpty() && !"0".equals(avatarVer));
+                entry.put("image", image.startsWith("data:image") || hasCustomRef);
                 synchronized (sImages) {
                     if (image.startsWith("data:image")) sImages.put(id, image);
-                    else sImages.remove(id);
+                    else if (!hasCustomRef) sImages.remove(id);
                 }
                 stored.put(id, entry);
             }

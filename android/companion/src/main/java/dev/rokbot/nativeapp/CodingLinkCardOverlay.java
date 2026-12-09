@@ -354,12 +354,12 @@ final class CodingLinkCardOverlay {
                 if (parent.getGlobalVisibleRect(visRect)) {
                     int topY = Math.min(visRect.top, visRect.bottom);
                     int botY = Math.max(visRect.top, visRect.bottom);
-                    if (topY >= minHeaderY && botY <= maxComposerY) {
+                    if (topY >= minHeaderY && botY <= maxComposerY && visRect.left <= screenW * 0.25f) {
                         List<String> texts = new ArrayList<>();
                         collectTexts(parent, texts, 0);
-                        if (!texts.isEmpty()) {
+                        if (!texts.isEmpty() && !hasProseBlock(texts)) {
                             String primary = firstReadableText(texts);
-                            String secondary = TextUtils.join(" ", texts);
+                            String secondary = findSecondaryCandidate(texts, primary);
                             if (PluginModel.isCodingLinkCardCandidate(primary, secondary)) {
                                 outViews.add(parent);
                                 outTitles.add(primary);
@@ -379,15 +379,41 @@ final class CodingLinkCardOverlay {
         }
     }
 
+    private static boolean isIconGlyph(String item) {
+        return item != null && item.length() == 1 && item.charAt(0) >= 0xE000 && item.charAt(0) <= 0xF8FF;
+    }
+
+    private static boolean hasProseBlock(List<String> texts) {
+        for (String item : texts) {
+            if (item == null || isIconGlyph(item)) continue;
+            if (item.length() > 64 || item.indexOf('\n') >= 0) return true;
+        }
+        return false;
+    }
+
     private static String firstReadableText(List<String> texts) {
         for (String item : texts) {
-            if (item == null || item.isEmpty()) continue;
-            if (item.length() == 1 && item.charAt(0) >= 0xE000 && item.charAt(0) <= 0xF8FF) {
+            if (item == null || item.isEmpty() || isIconGlyph(item)) {
                 continue;
             }
             return item;
         }
         return texts.get(0);
+    }
+
+    private static String findSecondaryCandidate(List<String> texts, String primary) {
+        for (String item : texts) {
+            if (item == null || item.isEmpty() || isIconGlyph(item)) continue;
+            String lower = item.toLowerCase(Locale.US);
+            if (lower.contains("/plugin-ui/coding-agents") || lower.contains("coding-workbench")) {
+                return item;
+            }
+        }
+        for (String item : texts) {
+            if (item == null || item.isEmpty() || isIconGlyph(item)) continue;
+            if (!item.equals(primary)) return item;
+        }
+        return "";
     }
 
     private static void collectTexts(View view, List<String> out, int depth) {
