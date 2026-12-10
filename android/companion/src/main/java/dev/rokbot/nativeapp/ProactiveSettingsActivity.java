@@ -219,6 +219,18 @@ public class ProactiveSettingsActivity extends Activity {
         }
         mBody.addView(personaCard, cardLp);
 
+        LinearLayout capsuleGroup = UiChrome.makeRowGroup(this, p);
+        Switch perBotCapsuleSw = makeSwitchRow(capsuleGroup,
+                zh ? "显示顶部任务进度胶囊" : "Show Task Progress Capsule",
+                zh ? "默认关闭；开启后在聊天顶栏显示悬浮任务胶囊，关闭后仍可从 Bot 详情查看任务"
+                        : "Off by default; show floating task capsule in chat header; tasks remain accessible in Bot Details",
+                Storage.isTaskCapsuleEnabled(this), p);
+        perBotCapsuleSw.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            Storage.setTaskCapsuleEnabled(this, isChecked);
+            TaskProgressOverlay.onTaskCapsulePreferenceChanged();
+        });
+        mBody.addView(capsuleGroup, cardLp);
+
         LinearLayout cfgCard = UiChrome.makeCard(this, p);
         cfgCard.addView(UiChrome.makeSectionLabel(this, zh ? "互动模式" : "Proactive Mode", p));
         ChoiceField modeField = new ChoiceField(this);
@@ -379,9 +391,13 @@ public class ProactiveSettingsActivity extends Activity {
         switchGroup.addView(UiChrome.makeRowDivider(this, p));
         Switch capsuleSw = makeSwitchRow(switchGroup,
                 zh ? "显示顶部任务进度胶囊" : "Show Task Progress Capsule",
-                zh ? "在聊天顶栏显示悬浮任务胶囊，关闭后仍可从 Bot 详情查看任务" : "Show floating task capsule in chat header; tasks remain accessible in Bot Details",
+                zh ? "默认关闭；开启后在聊天顶栏显示悬浮任务胶囊，关闭后仍可从 Bot 详情查看任务"
+                        : "Off by default; show floating task capsule in chat header; tasks remain accessible in Bot Details",
                 Storage.isTaskCapsuleEnabled(this), p);
-        capsuleSw.setOnCheckedChangeListener((buttonView, isChecked) -> Storage.setTaskCapsuleEnabled(this, isChecked));
+        capsuleSw.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            Storage.setTaskCapsuleEnabled(this, isChecked);
+            TaskProgressOverlay.onTaskCapsulePreferenceChanged();
+        });
         mBody.addView(switchGroup, cardLp);
 
         LinearLayout card = UiChrome.makeCard(this, p);

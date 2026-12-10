@@ -143,6 +143,8 @@ final class SettingsDeepLinkRouter {
                 return PluginWorkbenchActivity.class;
             case "notifications":
                 return PushSettingsActivity.class;
+            case "context":
+                return BotContextActivity.class;
             case "connection":
                 return PairingActivity.class;
             case "account":
@@ -170,6 +172,19 @@ final class SettingsDeepLinkRouter {
         }
         if (dest == PairingActivity.class) {
             intent.putExtra(PairingActivity.EXTRA_FROM_RN_MODAL, true);
+        }
+        if (dest == BotContextActivity.class) {
+            try {
+                URI u = URI.create(rawUrl.trim());
+                String agentId = extractQueryParam(u.getRawQuery(), "agentId");
+                String agentName = extractQueryParam(u.getRawQuery(), "name");
+                intent.putExtra(BotContextActivity.EXTRA_AGENT_ID, agentId != null ? agentId : "main");
+                if (agentName != null && !agentName.isEmpty()) {
+                    intent.putExtra(BotContextActivity.EXTRA_AGENT_NAME, agentName);
+                }
+            } catch (Throwable ignored) {
+                intent.putExtra(BotContextActivity.EXTRA_AGENT_ID, "main");
+            }
         }
         try {
             from.startActivity(intent);

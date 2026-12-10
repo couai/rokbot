@@ -2225,6 +2225,300 @@ html.rokbot-phone .rokbot-bot-profile__proactive-status {
   font-size: 12px;
   color: var(--rokbot-label-2);
 }
+html.rokbot-phone .rokbot-bot-profile__context-view[hidden] {
+  display: none !important;
+}
+html.rokbot-phone .rokbot-bot-profile__context-view {
+  display: flex;
+  flex-direction: column;
+  flex: none;
+}
+html.rokbot-phone .rokbot-bot-profile__context-view > * {
+  flex: none;
+}
+html.rokbot-phone .rokbot-bot-profile__context-card {
+  padding: 12px 14px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+html.rokbot-phone .rokbot-bot-profile__context-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+html.rokbot-phone .rokbot-bot-profile__context-model {
+  font-size: 12px;
+  color: var(--rokbot-label-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+html.rokbot-phone .rokbot-bot-profile__context-health {
+  padding: 2px 8px;
+  border-radius: 9999px;
+  background: var(--rokbot-fill-3);
+  color: var(--rokbot-label);
+  font-size: 11px;
+  font-weight: 600;
+  flex: none;
+}
+html.rokbot-phone .rokbot-bot-profile__context-hero {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+}
+html.rokbot-phone .rokbot-bot-profile__context-hero strong {
+  font-size: 24px;
+  line-height: 28px;
+  font-weight: 700;
+  color: var(--rokbot-label);
+  font-variant-numeric: tabular-nums;
+}
+html.rokbot-phone .rokbot-bot-profile__context-hero span,
+html.rokbot-phone .rokbot-bot-profile__context-sub,
+html.rokbot-phone .rokbot-bot-profile__context-legend,
+html.rokbot-phone .rokbot-bot-profile__context-threshold {
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--rokbot-label-2);
+}
+html.rokbot-phone .rokbot-bot-profile__context-treemap {
+  display: flex;
+  gap: 6px;
+  min-height: 112px;
+  width: 100%;
+}
+html.rokbot-phone .rokbot-bot-profile__context-treemap-left {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+html.rokbot-phone .rokbot-bot-profile__context-tile {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: 10px;
+  border: 1px solid transparent;
+  font-family: inherit;
+  font-size: 11px;
+  text-align: left;
+  min-height: 22px;
+  overflow: hidden;
+}
+html.rokbot-phone .rokbot-bot-profile__context-tile span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+html.rokbot-phone .rokbot-bot-profile__context-tile strong {
+  flex: none;
+  font-variant-numeric: tabular-nums;
+  font-weight: 700;
+}
+html.rokbot-phone .rokbot-bot-profile__context-tile--system { background: rgba(147, 51, 234, 0.14); border-color: rgba(147, 51, 234, 0.4); color: #7e22ce; }
+html.rokbot-phone .rokbot-bot-profile__context-tile--tools { background: rgba(14, 165, 233, 0.14); border-color: rgba(14, 165, 233, 0.4); color: #0369a1; }
+html.rokbot-phone .rokbot-bot-profile__context-tile--tool_results { background: rgba(234, 88, 12, 0.14); border-color: rgba(234, 88, 12, 0.4); color: #c2410c; }
+html.rokbot-phone .rokbot-bot-profile__context-tile--conversation { background: rgba(79, 70, 229, 0.14); border-color: rgba(79, 70, 229, 0.4); color: #4338ca; }
+html.rokbot-phone .rokbot-bot-profile__context-tile--remaining {
+  flex: 1 1 0;
+  flex-direction: column;
+  justify-content: center;
+  align-items: flex-start;
+  border-color: var(--rokbot-border);
+  color: var(--rokbot-label-2);
+  background: repeating-linear-gradient(-45deg, var(--rokbot-fill-3) 0 6px, transparent 6px 12px);
+}
+html.rokbot-phone .rokbot-bot-profile__context-bar-wrap {
+  position: relative;
+  width: 100%;
+  padding-bottom: 16px;
+}
+html.rokbot-phone .rokbot-bot-profile__context-bar {
+  display: flex;
+  width: 100%;
+  height: 8px;
+  border-radius: 9999px;
+  overflow: hidden;
+  background: var(--rokbot-fill-3);
+}
+html.rokbot-phone .rokbot-bot-profile__context-tick {
+  position: absolute;
+  top: -2px;
+  width: 2.5px;
+  height: 12px;
+  border-radius: 2px;
+  background: #dc2626;
+  transform: translateX(-50%);
+  pointer-events: none;
+}
+html.rokbot-phone .rokbot-bot-profile__context-tick::after {
+  content: attr(data-label);
+  position: absolute;
+  top: 14px;
+  right: 0;
+  font-size: 10px;
+  font-weight: 600;
+  color: #dc2626;
+  white-space: nowrap;
+}
+html.rokbot-phone .rokbot-bot-profile__context-seg--system { background: #9333ea; }
+html.rokbot-phone .rokbot-bot-profile__context-seg--tools { background: #0ea5e9; }
+html.rokbot-phone .rokbot-bot-profile__context-seg--results { background: #ea580c; }
+html.rokbot-phone .rokbot-bot-profile__context-seg--conv { background: #4f46e5; }
+html.rokbot-phone .rokbot-bot-profile__context-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+html.rokbot-phone .rokbot-bot-profile__context-tab {
+  border: 0.5px solid var(--rokbot-border);
+  background: var(--rokbot-fill-3);
+  color: var(--rokbot-label);
+  border-radius: 9999px;
+  padding: 4px 10px;
+  font-family: inherit;
+  font-size: 11.5px;
+}
+html.rokbot-phone .rokbot-bot-profile__context-tab[aria-pressed="true"] {
+  background: var(--rokbot-label);
+  color: var(--rokbot-card);
+  border-color: var(--rokbot-label);
+}
+html.rokbot-phone .rokbot-bot-profile__context-items {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 320px;
+  overflow-y: auto;
+}
+html.rokbot-phone .rokbot-bot-profile__context-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 100%;
+  text-align: left;
+  border: 0.5px solid var(--rokbot-border);
+  border-radius: 12px;
+  background: var(--rokbot-fill-3);
+  padding: 9px 11px;
+  font-family: inherit;
+  font-size: 12px;
+  color: var(--rokbot-label);
+}
+html.rokbot-phone .rokbot-bot-profile__context-item-top {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+}
+html.rokbot-phone .rokbot-bot-profile__context-item-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: none;
+}
+html.rokbot-phone .rokbot-bot-profile__context-item-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+html.rokbot-phone .rokbot-bot-profile__context-item-tok {
+  color: var(--rokbot-label-2);
+  flex: none;
+  font-variant-numeric: tabular-nums;
+}
+html.rokbot-phone .rokbot-bot-profile__context-item-preview {
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--rokbot-label-2);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+html.rokbot-phone .rokbot-bot-profile__pill--danger {
+  background: #dc2626;
+  color: #ffffff;
+  border-color: #dc2626;
+  font-weight: 600;
+}
+html.rokbot-phone .rokbot-bot-profile__ctx-sheet-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  background: rgba(0, 0, 0, 0.42);
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+}
+html.rokbot-phone .rokbot-bot-profile__ctx-sheet {
+  width: 100%;
+  max-height: 82vh;
+  background: var(--rokbot-card);
+  color: var(--rokbot-label);
+  border-radius: 22px 22px 0 0;
+  padding: 10px 18px calc(20px + env(safe-area-inset-bottom, 0px));
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+html.rokbot-phone .rokbot-bot-profile__ctx-sheet-handle {
+  width: 36px;
+  height: 4px;
+  border-radius: 9999px;
+  background: var(--rokbot-border);
+  margin: 0 auto 4px;
+}
+html.rokbot-phone .rokbot-bot-profile__ctx-sheet-title {
+  font-size: 16px;
+  font-weight: 700;
+}
+html.rokbot-phone .rokbot-bot-profile__ctx-sheet-meta {
+  font-size: 12px;
+  color: var(--rokbot-label-2);
+}
+html.rokbot-phone .rokbot-bot-profile__ctx-sheet-msg {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.55;
+  color: var(--rokbot-label-2);
+}
+html.rokbot-phone .rokbot-bot-profile__ctx-sheet-body {
+  margin: 0;
+  padding: 12px;
+  border-radius: 12px;
+  background: var(--rokbot-fill-3);
+  border: 0.5px solid var(--rokbot-border);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11.5px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-y: auto;
+  max-height: 45vh;
+}
+html.rokbot-phone .rokbot-bot-profile__ctx-sheet-actions {
+  display: flex;
+  gap: 10px;
+  justify-content: flex-end;
+  padding-top: 4px;
+}
+html.rokbot-phone .rokbot-bot-profile__context-empty {
+  padding: 12px 4px;
+  text-align: center;
+  font-size: 12.5px;
+  color: var(--rokbot-label-2);
+}
 
 /* + Chooser Bottom Sheet (Create Bot / Create Group). */
 html.rokbot-phone .rokbot-chooser-backdrop {

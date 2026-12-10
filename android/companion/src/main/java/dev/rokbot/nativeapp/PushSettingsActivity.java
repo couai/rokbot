@@ -2,10 +2,12 @@ package dev.rokbot.nativeapp;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.res.ColorStateList;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.TypedValue;
+import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.AdapterView;
@@ -15,6 +17,7 @@ import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.Spinner;
+import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -29,6 +32,7 @@ public class PushSettingsActivity extends Activity {
     private EditText mSecondaryInput;
     private TextView mStatusView;
     private TextView mUnifiedPushPickBtn;
+    private Switch mTaskCapsuleSwitch;
     private int mCurrentProviderPos = 0;
     private boolean mSkipNextSpinnerLoad = false;
     private final Handler mMain = new Handler(Looper.getMainLooper());
@@ -42,6 +46,17 @@ public class PushSettingsActivity extends Activity {
         super.onCreate(savedInstanceState);
         buildUi();
         loadState();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (mTaskCapsuleSwitch != null) {
+            boolean enabled = Storage.isTaskCapsuleEnabled(this);
+            if (mTaskCapsuleSwitch.isChecked() != enabled) {
+                mTaskCapsuleSwitch.setChecked(enabled);
+            }
+        }
     }
 
     private void buildUi() {
@@ -137,6 +152,49 @@ public class PushSettingsActivity extends Activity {
         testBtn.setContentDescription("send_test_push_button");
         testBtn.setTextColor(p.success);
         root.addView(testBtn);
+
+        addSpacing(root, 12);
+        LinearLayout capsuleGroup = UiChrome.makeRowGroup(this, p);
+        LinearLayout capsuleRow = new LinearLayout(this);
+        capsuleRow.setOrientation(LinearLayout.HORIZONTAL);
+        capsuleRow.setGravity(Gravity.CENTER_VERTICAL);
+        capsuleRow.setPadding(UiChrome.dp(this, 16), UiChrome.dp(this, 12), UiChrome.dp(this, 14), UiChrome.dp(this, 12));
+
+        LinearLayout capCopy = new LinearLayout(this);
+        capCopy.setOrientation(LinearLayout.VERTICAL);
+        TextView capTitle = new TextView(this);
+        capTitle.setText(Localize.t(this, "显示顶部任务进度胶囊", "Show Task Progress Capsule"));
+        capTitle.setTextColor(p.textPrimary);
+        capTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        capCopy.addView(capTitle);
+
+        TextView capSub = new TextView(this);
+        capSub.setText(Localize.t(this, "默认关闭；开启后在聊天顶栏显示悬浮任务进度胶囊", "Off by default; show floating capsule in chat header"));
+        capSub.setTextColor(p.textSecondary);
+        capSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        capSub.setPadding(0, UiChrome.dp(this, 2), 0, 0);
+        capCopy.addView(capSub);
+        capsuleRow.addView(capCopy, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        mTaskCapsuleSwitch = new Switch(this);
+        mTaskCapsuleSwitch.setChecked(Storage.isTaskCapsuleEnabled(this));
+        int[][] swStates = new int[][] {
+                new int[] { android.R.attr.state_checked },
+                new int[] {}
+        };
+        mTaskCapsuleSwitch.setTrackTintList(new ColorStateList(swStates, new int[] { p.accent, p.border }));
+        mTaskCapsuleSwitch.setThumbTintList(new ColorStateList(swStates, new int[] { p.accentText, p.bgCard }));
+        mTaskCapsuleSwitch.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            Storage.setTaskCapsuleEnabled(this, isChecked);
+            TaskProgressOverlay.onTaskCapsulePreferenceChanged();
+        });
+        LinearLayout.LayoutParams capSwLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        capSwLp.leftMargin = UiChrome.dp(this, 10);
+        capsuleRow.addView(mTaskCapsuleSwitch, capSwLp);
+        capsuleRow.setOnClickListener(v -> mTaskCapsuleSwitch.toggle());
+        capsuleGroup.addView(capsuleRow);
+        root.addView(capsuleGroup);
 
         addSpacing(root, 12);
         TextView tasksBtn = UiChrome.makePillButton(this, Localize.t(this, "Bot 任务进度看板", "Bot Task Progress Board"), false, p,

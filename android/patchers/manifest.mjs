@@ -974,6 +974,11 @@ export function patchManifest(axmlBuffer, options = {}) {
     makeAttrBool('exported', false),
   ]);
 
+  upsertAppChild('activity', 'dev.rokbot.nativeapp.BotContextActivity', [
+    makeAttrStr('name', 'dev.rokbot.nativeapp.BotContextActivity'),
+    makeAttrBool('exported', false),
+  ]);
+
   upsertAppChild('activity', 'dev.rokbot.nativeapp.ProfileActivity', [
     makeAttrStr('name', 'dev.rokbot.nativeapp.ProfileActivity'),
     makeAttrBool('exported', false),

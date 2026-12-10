@@ -127,7 +127,7 @@ final class TaskProgressOverlay {
             if (!sResumed) return;
             Activity act = sActivity.get();
             String id = activeAgentId();
-            boolean capsuleEnabled = act == null || Storage.isTaskCapsuleEnabled(act);
+            boolean capsuleEnabled = act != null && Storage.isTaskCapsuleEnabled(act);
             if (act != null && !id.isEmpty() && Storage.isPaired(act) && capsuleEnabled) {
                 fetchSnapshot(act, id, false);
             }
@@ -160,6 +160,7 @@ final class TaskProgressOverlay {
             HOOKED.put(decor, Boolean.TRUE);
             ViewTreeObserver vto = decor.getViewTreeObserver();
             vto.addOnGlobalLayoutListener(() -> scheduleScan(0L));
+            vto.addOnWindowFocusChangeListener(hasFocus -> scheduleScan(0L));
         }
         scheduleScan(120L);
         MAIN.removeCallbacks(POLL);
@@ -187,16 +188,31 @@ final class TaskProgressOverlay {
         if (sResumed) scheduleScan(0L);
     }
 
+    static void onTaskCapsulePreferenceChanged() {
+        sRenderedCapsuleKey = "";
+        MAIN.post(() -> {
+            Activity act = sActivity.get();
+            if (act == null || act.isFinishing() || act.isDestroyed()) return;
+            if (!Storage.isTaskCapsuleEnabled(act)) {
+                View decor = act.getWindow() != null ? act.getWindow().getDecorView() : null;
+                hideOverlay(decor);
+                removePopoverImmediate(decor);
+            }
+            if (sResumed) scheduleScan(0L);
+        });
+    }
+
     static void onGatewayRequest(String path, String agentId) {
         if (agentId == null || agentId.trim().isEmpty()) return;
         String clean = agentId.trim();
-        if ("/api/openAgentWindowed".equals(path)
+        boolean isNav = "/api/openAgentWindowed".equals(path)
                 || "/api/sendPrompt".equals(path)
-                || "/api/markAgentViewed".equals(path)
-                || "/api/markAgentRead".equals(path)
-                || "/api/getAgentTranscriptTail".equals(path)
+                || "/api/markAgentViewed".equals(path);
+        boolean isTranscript = "/api/getAgentTranscriptTail".equals(path)
                 || "/api/getAgentTranscript".equals(path)
-                || "/api/getAgentTranscriptWindow".equals(path)) {
+                || "/api/getAgentTranscriptWindow".equals(path)
+                || "/api/markAgentRead".equals(path);
+        if (isNav) {
             boolean changed = !clean.equals(sCurrentAgentId);
             sCurrentAgentId = clean;
             Log.i(TAG, "onGatewayRequest path=" + path + " agent=" + clean + " resumed=" + sResumed);
@@ -207,16 +223,26 @@ final class TaskProgressOverlay {
             Activity act = sActivity.get();
             if (act != null && sResumed && Storage.isPaired(act)) {
                 boolean isPrompt = "/api/sendPrompt".equals(path);
-                if (changed || isPrompt || "/api/getAgentTranscriptTail".equals(path)) {
+                if (Storage.isTaskCapsuleEnabled(act)) {
                     fetchSnapshot(act, clean, changed || isPrompt);
+                    if (isPrompt) {
+                        MAIN.postDelayed(() -> {
+                            Activity cur = sActivity.get();
+                            if (cur != null && sResumed && Storage.isPaired(cur)
+                                    && Storage.isTaskCapsuleEnabled(cur)
+                                    && clean.equals(activeAgentId())) {
+                                fetchSnapshot(cur, clean, true);
+                            }
+                        }, 1800L);
+                    }
                 }
-                if (isPrompt) {
-                    MAIN.postDelayed(() -> {
-                        Activity cur = sActivity.get();
-                        if (cur != null && sResumed && Storage.isPaired(cur) && clean.equals(activeAgentId())) {
-                            fetchSnapshot(cur, clean, true);
-                        }
-                    }, 1800L);
+                scheduleScan(80L);
+            }
+        } else if (isTranscript && clean.equals(sCurrentAgentId)) {
+            Activity act = sActivity.get();
+            if (act != null && sResumed && Storage.isPaired(act)) {
+                if (Storage.isTaskCapsuleEnabled(act) && "/api/getAgentTranscriptTail".equals(path)) {
+                    fetchSnapshot(act, clean, false);
                 }
                 scheduleScan(80L);
             }
@@ -227,15 +253,16 @@ final class TaskProgressOverlay {
         if (agentId == null || agentId.trim().isEmpty()) return;
         String clean = agentId.trim();
         Activity act = sActivity.get();
-        if (act != null && sResumed && Storage.isPaired(act) && clean.equals(activeAgentId())) {
+        if (act != null && sResumed && Storage.isPaired(act)
+                && Storage.isTaskCapsuleEnabled(act) && clean.equals(activeAgentId())) {
             fetchSnapshot(act, clean, true);
         }
     }
 
     private static String activeAgentId() {
         if (sCurrentAgentId != null && !sCurrentAgentId.isEmpty()) return sCurrentAgentId;
-        String id = RokBotBootstrap.getLastAgentId();
-        if (id == null || id.isEmpty()) id = RokBotBootstrap.getViewingAgentId();
+        String id = RokBotBootstrap.getViewingAgentId();
+        if (id == null || id.isEmpty()) id = RokBotBootstrap.getLastAgentId();
         return id != null ? id : "";
     }
 
@@ -276,6 +303,11 @@ final class TaskProgressOverlay {
         View decor = act.getWindow() != null ? act.getWindow().getDecorView() : null;
         if (!(decor instanceof ViewGroup)) return;
         if (!Storage.isPaired(act)) {
+            hideOverlay(decor);
+            removePopoverImmediate(decor);
+            return;
+        }
+        if (!act.hasWindowFocus()) {
             hideOverlay(decor);
             removePopoverImmediate(decor);
             return;
@@ -333,14 +365,17 @@ final class TaskProgressOverlay {
                 ensureUnclippedBotTitle(act, screen.botPillView, screen.botTitleView);
                 return;
             }
-            boolean hasVisibleWorker = snap.workers.stream().anyMatch(w -> w != null && !"turn".equals(w.kind));
-            boolean hasVisibleProgress = snap.isRunning
-                    || hasVisibleWorker
-                    || (snap.activeProgress != null && (snap.activeProgress.open > 0 || snap.activeProgress.total > 0))
-                    || !snap.tasks.isEmpty();
-            if (hasVisibleProgress) {
-                renderHeaderCapsule(act, (ViewGroup) decor, agentId, sLastBotName, snap, screen, topInset);
-                return;
+            if (TaskProgressModel.matchesHeaderBotName(screen.botName, snap.name, agentId)) {
+                boolean hasVisibleWorker = snap.workers.stream().anyMatch(w -> w != null && !"turn".equals(w.kind));
+                boolean hasVisibleProgress = snap.isRunning
+                        || hasVisibleWorker
+                        || (snap.activeProgress != null && (snap.activeProgress.open > 0 || snap.activeProgress.total > 0))
+                        || !snap.tasks.isEmpty();
+                if (hasVisibleProgress) {
+                    String titleName = !screen.botName.isEmpty() ? screen.botName : sLastBotName;
+                    renderHeaderCapsule(act, (ViewGroup) decor, agentId, titleName, snap, screen, topInset);
+                    return;
+                }
             }
         }
         hideOverlay(decor);
@@ -352,6 +387,8 @@ final class TaskProgressOverlay {
 
     private static final class ScreenState {
         boolean hasComposer = false;
+        int visibleEditTextCount = 0;
+        boolean hasBottomComposer = false;
         boolean hasBotHeader = false;
         boolean isBotProfile = false;
         boolean isSettingsSheet = false;
@@ -398,14 +435,22 @@ final class TaskProgressOverlay {
         int headerMaxY = topInset + UiChrome.dp(act, 84);
         int[] profileHits = new int[1];
         walkTree(act, root, st, profileHits, screenW, screenH, headerMinY, headerMaxY, 0);
+        st.hasComposer = (st.visibleEditTextCount == 1 && st.hasBottomComposer);
         if (!st.hasBotHeader && st.hasBotPillCandidate) {
-            st.hasBotHeader = true;
-            st.botPillLeft = st.pillLeft;
-            st.botPillTop = st.pillTop;
-            st.botPillRight = st.pillRight;
-            st.botPillBottom = st.pillBottom;
-            st.botPillView = st.pillCandidateView;
-            st.botTitleView = findFirstVisibleTextView(st.pillCandidateView);
+            TextView found = findFirstVisibleTextView(st.pillCandidateView);
+            if (found != null) {
+                String foundText = found.getText() != null ? found.getText().toString().trim() : "";
+                if (!foundText.isEmpty()) {
+                    st.hasBotHeader = true;
+                    st.botName = foundText;
+                    st.botPillLeft = st.pillLeft;
+                    st.botPillTop = st.pillTop;
+                    st.botPillRight = st.pillRight;
+                    st.botPillBottom = st.pillBottom;
+                    st.botPillView = st.pillCandidateView;
+                    st.botTitleView = found;
+                }
+            }
         }
         st.isBotProfile = !st.isSettingsSheet && profileHits[0] >= 2;
         return st;
@@ -485,7 +530,16 @@ final class TaskProgressOverlay {
         }
 
         if (v instanceof EditText) {
-            if (v.getHeight() > 0 && v.getWidth() > 0) st.hasComposer = true;
+            if (v.isShown() && v.getHeight() > 0 && v.getWidth() > 0) {
+                st.visibleEditTextCount++;
+                CharSequence hintCs = ((EditText) v).getHint();
+                String hintStr = hintCs != null ? hintCs.toString() : "";
+                if (TaskProgressModel.isLikelyChatComposer(
+                        v.getWidth(), v.getHeight(), vLoc[1], vLoc[1] + v.getHeight(), screenH, headerMaxY,
+                        UiChrome.dp(act, 120), UiChrome.dp(act, 180), UiChrome.dp(act, 40), hintStr)) {
+                    st.hasBottomComposer = true;
+                }
+            }
         } else if (v instanceof TextView) {
             CharSequence cs = ((TextView) v).getText();
             if (cs != null) {
@@ -495,10 +549,21 @@ final class TaskProgressOverlay {
                             || "Connection & Diagnostics".equalsIgnoreCase(text) || "连接与诊断".equals(text)) {
                         st.isSettingsSheet = true;
                     }
+                    if ("Group info".equalsIgnoreCase(text) || "群聊信息".equals(text) || "群组信息".equals(text)
+                            || "Edit group".equalsIgnoreCase(text) || "编辑群聊".equals(text)
+                            || "Add members".equalsIgnoreCase(text) || "添加成员".equals(text)
+                            || "Group members".equalsIgnoreCase(text) || "群成员".equals(text)) {
+                        st.isModalOverlay = true;
+                    }
                     if ("Library".equalsIgnoreCase(text) || "资料库".equals(text)
                             || "Routines".equalsIgnoreCase(text) || "例行任务".equals(text)
                             || "Instructions".equalsIgnoreCase(text) || "指令".equals(text)
-                            || "Computer".equalsIgnoreCase(text) || "电脑".equals(text)) {
+                            || "Computer".equalsIgnoreCase(text) || "电脑".equals(text)
+                            || "Members".equalsIgnoreCase(text) || "成员".equals(text)
+                            || "Leave group".equalsIgnoreCase(text) || "退出群聊".equals(text)
+                            || "Delete group".equalsIgnoreCase(text) || "删除群聊".equals(text)
+                            || "Mute notifications".equalsIgnoreCase(text) || "静音通知".equals(text)
+                            || "消息免打扰".equals(text)) {
                         profileHits[0]++;
                     }
 
@@ -573,6 +638,10 @@ final class TaskProgressOverlay {
                 walkTree(act, child, st, profileHits, screenW, screenH, headerMinY, headerMaxY, depth + 1);
                 boolean coversScreen = cw >= screenW * 0.85f && ch >= screenH * 0.72f
                         && cLeft <= screenW * 0.15f && cRight >= screenW * 0.85f && cTop <= screenH * 0.20f;
+                if (isDimmedBackdropScrim(child, coversScreen)) {
+                    st.isModalOverlay = true;
+                    break;
+                }
                 boolean activeFullScreenContent = st.isModalOverlay || st.isSettingsSheet || st.isBotProfile;
                 if (isScreenStack
                         || (coversScreen && activeFullScreenContent)
@@ -581,6 +650,22 @@ final class TaskProgressOverlay {
                 }
             }
         }
+    }
+
+    private static boolean isDimmedBackdropScrim(View child, boolean coversScreen) {
+        if (!coversScreen || child == null) return false;
+        Object tag = child.getTag();
+        if (Integer.valueOf(OVERLAY_TAG).equals(tag) || Integer.valueOf(POPOVER_TAG).equals(tag)) return false;
+        String cls = child.getClass().getSimpleName();
+        if (cls.contains("Modal") || cls.contains("Dialog") || cls.contains("BottomSheet")) return true;
+        Drawable bg = child.getBackground();
+        if (bg instanceof ColorDrawable) {
+            int color = ((ColorDrawable) bg).getColor();
+            if (Color.alpha(color) >= 50 && Color.red(color) <= 40 && Color.green(color) <= 40 && Color.blue(color) <= 40) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static boolean isOccludingFullScreenChild(
@@ -1924,15 +2009,26 @@ final class TaskProgressOverlay {
             if (!botName.isEmpty()) i.putExtra(TaskProgressActivity.EXTRA_AGENT_NAME, botName);
             act.startActivity(i);
         });
+        PopoverActionIconButton hideBtn = new PopoverActionIconButton(act, "hide", false, p,
+                zh ? "关闭顶部任务胶囊" : "Hide task capsule", v -> {
+            Storage.setTaskCapsuleEnabled(act, false);
+            dismissPopover(decor, decor.findViewWithTag(OVERLAY_TAG), null);
+            hideOverlay(decor);
+            Toast.makeText(act,
+                    zh ? "已关闭顶部任务胶囊，可在「任务进度」或「主动互动」中重新开启"
+                            : "Task capsule hidden. Re-enable in Tasks or Proactive settings.",
+                    Toast.LENGTH_SHORT).show();
+        });
 
         int iconBtnSz = UiChrome.dp(act, 30);
         LinearLayout.LayoutParams bFirst = new LinearLayout.LayoutParams(iconBtnSz, iconBtnSz);
         LinearLayout.LayoutParams bGap = new LinearLayout.LayoutParams(iconBtnSz, iconBtnSz);
-        bGap.leftMargin = UiChrome.dp(act, 8);
+        bGap.leftMargin = UiChrome.dp(act, 6);
         footer.addView(nudgeBtn, bFirst);
         footer.addView(resumeBtn, bGap);
         footer.addView(proactiveBtn, bGap);
         footer.addView(boardBtn, bGap);
+        footer.addView(hideBtn, bGap);
 
         View spacer = new View(act);
         footer.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1f));
@@ -2519,6 +2615,13 @@ final class TaskProgressOverlay {
                 canvas.drawLine(cx - u * 0.72f, y2, cx + u * 0.72f, y2, fgPaint);
                 canvas.drawCircle(cx + u * 0.28f, y1, u * 0.20f, fillFgPaint);
                 canvas.drawCircle(cx - u * 0.28f, y2, u * 0.20f, fillFgPaint);
+                return;
+            }
+            if ("hide".equals(kind)) {
+                RectF eyeBox = new RectF(cx - u * 0.85f, cy - u * 0.48f, cx + u * 0.85f, cy + u * 0.48f);
+                canvas.drawOval(eyeBox, fgPaint);
+                canvas.drawCircle(cx, cy, u * 0.22f, fillFgPaint);
+                canvas.drawLine(cx - u * 0.72f, cy + u * 0.62f, cx + u * 0.72f, cy - u * 0.62f, fgPaint);
                 return;
             }
             // board: crisp stacked checklist lines

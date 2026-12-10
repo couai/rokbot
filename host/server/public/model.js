@@ -1,5 +1,5 @@
 import { t, html } from './i18n.js';
-import { $, node, item, badge, empty, iconButton, menu, confirmAction, dropdown } from './ui.js';
+import { $, node, item, badge, empty, button, iconButton, menu, confirmAction, copyText, dropdown } from './ui.js';
 import { createRoutingLog } from './routing-log.js';
 import { clientId } from './ids.js';
 
@@ -136,6 +136,10 @@ export function createModelPage({ api, toast, busy, refresh }) {
     routingLog = createRoutingLog({ api });
   const providerEditor = editor(panel, 'model-provider-editor'), profileEditor = editor(panel, 'model-profile-editor');
   const botEditor = editor(panel, 'model-bot-route-editor');
+  const botContextViewer = editor(panel, 'model-bot-context-viewer');
+  botContextViewer.submit.hidden = true;
+  const contextItemModal = editor(panel, 'model-bot-context-item');
+  contextItemModal.submit.hidden = true;
   let config = emptyRouting(), pendingKeys = new Map(), pendingJevApiKey = '', hasJevApiKey = false, clearJevApiKey = false,
     loaded = false, dirty = false, active = false, agents = [], agentSignature = '', legacyRouting = false, legacyAdaptive = false,
     syncSettings = { autoSync: true, codexManifestProbe: false }, routeEffortWarnings = [];
@@ -492,6 +496,9 @@ export function createModelPage({ api, toast, busy, refresh }) {
     }
     for (const bot of bots) {
       const override = config.botRoutes[bot.id], route = override ?? config.defaultRoute;
+      const inspectCtx = iconButton('chart', t('上下文窗口'));
+      inspectCtx.disabled = Boolean(bot.missing || bot.isGroup);
+      inspectCtx.onclick = () => showBotContext(bot);
       const summarize = iconButton('archive', t('压缩上下文'));
       summarize.disabled = Boolean(bot.missing || bot.isRunning || bot.isGroup);
       summarize.onclick = () => busy(summarize, async () => {
@@ -506,7 +513,7 @@ export function createModelPage({ api, toast, busy, refresh }) {
       edit.onclick = () => showBotRoute(bot);
       botsRoot.append(item({ icon: 'share', title: bot.name,
         badges: [badge(override ? t('已覆盖') : t('使用默认'), override ? 'accent' : '')],
-        meta: [routeDescription(route), bot.missing ? t('当前 Host 未报告此 Bot；保存时会保留其路由。') : ''], actions: [summarize, edit] }));
+        meta: [routeDescription(route), bot.missing ? t('当前 Host 未报告此 Bot；保存时会保留其路由。') : ''], actions: [inspectCtx, summarize, edit] }));
     }
   }
   function renderAdaptiveRouting() {
@@ -1053,6 +1060,182 @@ export function createModelPage({ api, toast, busy, refresh }) {
       markDirty(); dialog.close(); renderBots();
     }).catch(error => toast(error.message, true)); };
     dialog.showModal();
+  }
+  function fmtCtxTok(n) {
+    const v = Number(n) || 0;
+    if (v <= 0) return '0';
+    if (v < 1000) return String(Math.round(v));
+    if (v < 1e6) return `${(v / 1000).toFixed(v >= 100000 ? 0 : 1).replace(/\.0$/, '')}K`;
+    return `${(v / 1e6).toFixed(1).replace(/\.0$/, '')}M`;
+  }
+  function openContextItemViewer(it) {
+    const { form: editForm, title, body, dialog } = contextItemModal;
+    body.replaceChildren(); editForm.reset();
+    title.textContent = it.title || it.category || t('上下文内容');
+    const meta = node('p', 'hint', `${it.category || ''} · ${fmtCtxTok(it.tokens)} tokens · ${it.charCount || String(it.content || it.preview || '').length} chars`);
+    const pre = node('pre', 'ctx-item-pre', it.content || it.preview || '');
+    const copyRow = node('div', 'actions');
+    const cpBtn = button(t('复制内容'), { variant: 'primary', size: 'sm', iconName: 'copy', onClick: () => {
+      void copyText(it.content || it.preview || '').then(() => toast(t('已复制内容'))).catch(err => toast(err.message, true));
+    } });
+    copyRow.append(cpBtn);
+    body.append(meta, pre, copyRow);
+    dialog.showModal();
+  }
+  function showBotContext(bot) {
+    const { form: editForm, title, body, dialog } = botContextViewer;
+    body.replaceChildren(); editForm.reset();
+    title.textContent = `${bot.name} · ${t('上下文窗口')}`;
+    let activeCat = 'all', currentSnap = null;
+    const loadingEl = node('p', 'hint', t('正在加载上下文快照…'));
+    body.append(loadingEl);
+    dialog.showModal();
+
+    const healthMap = { healthy: ['健康', 'success'], elevated: ['偏高', 'accent'], near_threshold: ['接近阈值', 'accent'], over_threshold: ['超过阈值', 'danger'], unknown: ['未知', ''] };
+    const srcMap = { model: '模型单独阈值', percent: '全局百分比', absolute: '全局固定阈值', 'default-90%': '默认 90%', disabled: '已关闭' };
+    const catList = [
+      ['all', t('全部')],
+      ['system', t('系统提示词')],
+      ['tools', t('工具')],
+      ['tool_results', t('工具结果')],
+      ['conversation', t('会话内容')],
+    ];
+    const catColors = { system: '#9333ea', tools: '#0ea5e9', tool_results: '#ea580c', conversation: '#4f46e5' };
+
+    const renderSnap = () => {
+      body.replaceChildren();
+      const ctx = currentSnap;
+      if (!ctx || ctx.ok === false) {
+        body.append(empty(t('暂无上下文快照'), t('向此 Bot 发送一条消息后即可在此查看实时上下文构成与压缩策略。')));
+        return;
+      }
+      const head = node('div', 'ctx-head');
+      const modelTxt = node('span', 'hint', [ctx.providerName, ctx.model].filter(Boolean).join(' · ') || bot.id);
+      const [hLbl, hVariant] = healthMap[ctx.health] || healthMap.unknown;
+      head.append(modelTxt, badge(t(hLbl), hVariant));
+
+      const hero = node('div', 'ctx-hero');
+      const usedStrong = node('strong', '', fmtCtxTok(ctx.usedTokens));
+      const capSpan = node('span', '', ctx.contextWindowTokens > 0 ? ` / ${fmtCtxTok(ctx.contextWindowTokens)} tokens (${ctx.usagePercent ?? 0}%)` : ' tokens');
+      hero.append(usedStrong, capSpan);
+
+      const bd = ctx.breakdown || {};
+      const total = Math.max(1, ctx.contextWindowTokens || ((bd.systemTokens || 0) + (bd.toolsTokens || 0) + (bd.toolResultsTokens || 0) + (bd.conversationTokens || 0)));
+      const usedVal = Math.max(0, (bd.systemTokens || 0) + (bd.toolsTokens || 0) + (bd.toolResultsTokens || 0) + (bd.conversationTokens || 0));
+      const remVal = Math.max(0, Number(bd.remainingTokens) || 0);
+
+      const treemap = node('div', 'ctx-treemap');
+      const leftCol = node('div', 'ctx-treemap-left');
+      leftCol.style.flex = usedVal > 0 ? `0 0 ${remVal > 0 ? Math.min(82, Math.max(28, Math.round((usedVal / total) * 100))) : 100}%` : '0 0 0%';
+      for (const [k, lbl, tok] of [
+        ['system', t('系统提示词'), bd.systemTokens],
+        ['tools', t('工具'), bd.toolsTokens],
+        ['tool_results', t('工具结果'), bd.toolResultsTokens],
+        ['conversation', t('会话内容'), bd.conversationTokens],
+      ].filter(([, , v]) => Number(v) > 0)) {
+        const tile = node('button', `ctx-tile ctx-tile--${k}`);
+        tile.type = 'button';
+        if (usedVal > 0) tile.style.flexGrow = String(Math.max(1, Math.round((Number(tok) / usedVal) * 100)));
+        tile.append(node('span', '', lbl), node('strong', '', fmtCtxTok(tok)));
+        tile.onclick = () => { activeCat = activeCat === k ? 'all' : k; renderSnap(); };
+        leftCol.append(tile);
+      }
+      const remTile = node('button', 'ctx-tile ctx-tile--remaining');
+      remTile.type = 'button';
+      remTile.append(node('span', '', t('剩余空间')), node('strong', '', fmtCtxTok(remVal)));
+      remTile.onclick = () => { activeCat = 'all'; renderSnap(); };
+      if (usedVal > 0 && remVal > 0) treemap.append(leftCol, remTile);
+      else if (usedVal > 0) treemap.append(leftCol);
+      else treemap.append(remTile);
+
+      const barWrap = node('div', 'ctx-bar-wrap');
+      const bar = node('div', 'ctx-bar');
+      for (const [cls, tok] of [
+        ['system', bd.systemTokens],
+        ['tools', bd.toolsTokens],
+        ['results', bd.toolResultsTokens],
+        ['conv', bd.conversationTokens],
+      ]) {
+        const seg = node('span', `ctx-seg--${cls}`);
+        seg.style.width = `${Math.max(0, Math.min(100, ((Number(tok) || 0) / total) * 100)).toFixed(2)}%`;
+        bar.append(seg);
+      }
+      barWrap.append(bar);
+      const comp = ctx.compaction || {};
+      if (comp.enabled && comp.thresholdTokens > 0 && total > 0) {
+        const tick = node('span', 'ctx-tick');
+        tick.style.left = `${Math.max(0, Math.min(100, (Number(comp.thresholdTokens) / total) * 100)).toFixed(1)}%`;
+        tick.dataset.label = `${t('阈值')} ${fmtCtxTok(comp.thresholdTokens)}`;
+        barWrap.append(tick);
+      }
+
+      const blocks = [head, hero];
+      const pc = ctx.promptCache || {};
+      if (pc.supported || pc.cacheReadTokens > 0) {
+        blocks.push(node('div', 'hint', `${t('提示词缓存')} ${pc.hitRatePercent ?? 0}% ${t('命中')} · ${t('读取')} ${fmtCtxTok(pc.cacheReadTokens)} · ${t('写入')} ${fmtCtxTok(pc.cacheWriteTokens)}`));
+      }
+      blocks.push(treemap, barWrap);
+
+      const policyRow = node('div', 'ctx-policy-row');
+      const thStr = !comp.enabled
+        ? t('自动压缩已关闭')
+        : `${t('当前后端压缩阈值')}: ${fmtCtxTok(comp.thresholdTokens)} (${t(srcMap[comp.thresholdSource] || comp.thresholdSource || '')})`;
+      const compactBtn = button(t('手动强制压缩上下文'), { variant: 'primary', size: 'sm', iconName: 'archive' });
+      compactBtn.onclick = () => busy(compactBtn, async () => {
+        if (!await confirmAction({
+          title: t('手动强制压缩「{0}」上下文？', bot.name),
+          message: t('将忽略后端自动压缩阈值与空闲等待时间立即压缩；如正在运行任务会先中断。原始对话记录会保留。'),
+          action: t('立即压缩'),
+          danger: true,
+        })) return;
+        const res = await api(`/admin/api/context/${encodeURIComponent(bot.id)}/compact`, { method: 'POST', body: { force: true } });
+        toast(res.message ?? t('上下文已压缩'));
+        if (res.snapshot?.ok) { currentSnap = res.snapshot; renderSnap(); }
+        else { currentSnap = await api(`/admin/api/context/${encodeURIComponent(bot.id)}?includeItems=1`); renderSnap(); }
+        await refresh();
+      }).catch(err => toast(err.message, true));
+      policyRow.append(node('span', 'hint', thStr), compactBtn);
+      blocks.push(policyRow);
+
+      const tabs = node('div', 'ctx-tabs');
+      for (const [k, lbl] of catList) {
+        const tb = node('button', `ctx-tab${activeCat === k ? ' active' : ''}`, lbl);
+        tb.type = 'button';
+        tb.onclick = () => { activeCat = k; renderSnap(); };
+        tabs.append(tb);
+      }
+      blocks.push(tabs);
+
+      const list = node('div', 'ctx-items');
+      const visible = activeCat === 'all' ? (ctx.items || []) : (ctx.items || []).filter(it => it?.category === activeCat);
+      if (!visible.length) {
+        list.append(node('p', 'hint', t('该分类下暂无上下文内容')));
+      } else {
+        for (const it of visible.slice(0, 60)) {
+          const rowBtn = node('button', 'ctx-item');
+          rowBtn.type = 'button';
+          const top = node('div', 'ctx-item-top');
+          const dot = node('span', 'ctx-item-dot');
+          dot.style.background = catColors[it.category] || '#4f46e5';
+          top.append(dot, node('span', 'ctx-item-title', it.title || it.category || ''), node('span', 'ctx-item-tok', `${fmtCtxTok(it.tokens)} tok`));
+          rowBtn.append(top);
+          if (it.preview || it.content) {
+            rowBtn.append(node('div', 'ctx-item-preview', String(it.preview || it.content || '').slice(0, 150)));
+          }
+          rowBtn.onclick = () => openContextItemViewer(it);
+          list.append(rowBtn);
+        }
+      }
+      blocks.push(list);
+      body.replaceChildren(...blocks);
+    };
+
+    void api(`/admin/api/context/${encodeURIComponent(bot.id)}?includeItems=1`).then(snap => {
+      currentSnap = snap;
+      renderSnap();
+    }).catch(err => {
+      body.replaceChildren(node('p', 'error', err.message));
+    });
   }
   function updateAgents(next) {
     const entries = (next ?? []).map(agent => ({ id: agent.id, name: agent.name, isGroup: Boolean(agent.isGroup), isRunning: Boolean(agent.isRunning) }))

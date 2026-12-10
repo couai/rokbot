@@ -2,7 +2,7 @@ import { HttpError } from './security.mjs';
 export function internalHostClient(url, token) {
   return async (method, args, { signal } = {}) => {
     if (!/^[A-Za-z][A-Za-z0-9]+$/.test(method)) throw new Error('Invalid Host method');
-    const manualSummary = method === 'localApplicationRpc' && args?.action === 'rokbot.manual-summary';
+    const manualSummary = method === 'localApplicationRpc' && (args?.action === 'rokbot.manual-summary' || args?.action === 'rokbot.context.compact');
     const response = await fetch(new URL(`/api/${method}`, url), { method: 'POST', redirect: 'error',
       headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) },
       body: JSON.stringify(args), signal: signal ?? AbortSignal.timeout(manualSummary || method.startsWith('importLocalMigration') ? 300000 : method === 'localApplicationRpc' ? 110000 : 30000) });

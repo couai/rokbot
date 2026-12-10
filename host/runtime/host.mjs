@@ -193,6 +193,9 @@ async function stop(signal) {
     host.transcript?.rokbotAutoCompaction?.dispose?.();
   } catch {}
   try {
+    host.transcript?.rokbotContextInspector?.dispose?.();
+  } catch {}
+  try {
     host.transcript?.rokbotProactive?.dispose?.();
   } catch {}
   try {
@@ -239,8 +242,17 @@ try {
       };
     },
   });
-  const localApplicationRpc = args => {
+  const localApplicationRpc = async args => {
     if (args?.action === 'rokbot.manual-summary') return summarizeAgent(host, library, args.agentId);
+    if (args?.action === 'rokbot.context.inspect') {
+      return host.transcript?.rokbotContextInspector?.inspect?.(args.agentId, args) ?? { ok: false, error: 'unavailable' };
+    }
+    if (args?.action === 'rokbot.context.overview') {
+      return { items: (await host.transcript?.rokbotContextInspector?.overview?.(args.agentIds)) ?? [] };
+    }
+    if (args?.action === 'rokbot.context.compact') {
+      return summarizeAgent(host, library, args.agentId, { force: args.force === true });
+    }
     if (args?.action === 'rokbot.auto-compaction-status') {
       return host.transcript?.rokbotAutoCompaction?.getStatus?.() ?? { enabled: false, agents: {} };
     }

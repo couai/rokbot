@@ -406,6 +406,34 @@ public class HostApiClient {
         return requireJsonObject(res);
     }
 
+    public static JSONObject forceReloadModel(Context context, String adminPassword) throws Exception {
+        HttpResult res = authedRequest(
+                context,
+                "POST",
+                "/local/model/reload/force",
+                new JSONObject(),
+                15000,
+                adminStepUpHeaders(adminPassword));
+        return requireJsonObject(res);
+    }
+
+    public static JSONObject getAgentContext(Context context, String agentId, boolean includeItems) throws Exception {
+        String path = "/local/context/" + encodeQuery(agentId != null ? agentId.trim() : "")
+                + "?includeItems=" + (includeItems ? "1" : "0");
+        return requireJsonObject(authedRequest(context, "GET", path, null, 20000));
+    }
+
+    public static JSONObject compactAgentContext(Context context, String agentId, boolean force) throws Exception {
+        JSONObject body = new JSONObject();
+        body.put("force", force);
+        return requireJsonObject(authedRequest(
+                context,
+                "POST",
+                "/local/context/" + encodeQuery(agentId != null ? agentId.trim() : "") + "/compact",
+                body,
+                300000));
+    }
+
     public static JSONArray listAgents(Context context) throws Exception {
         HttpResult res = authedPost(context, "/api/listAgents", new JSONObject());
         if (res.code < 200 || res.code >= 300) throw toException(res);

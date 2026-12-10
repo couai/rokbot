@@ -3,6 +3,7 @@ package dev.rokbot.nativeapp;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Intent;
+import android.content.res.ColorStateList;
 import android.graphics.Typeface;
 import android.os.Bundle;
 import android.os.Handler;
@@ -16,6 +17,7 @@ import android.widget.EditText;
 import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
+import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -138,6 +140,51 @@ public class TaskProgressActivity extends Activity {
         boolean zh = Localize.isChinese(this);
         UiChrome.Palette p = UiChrome.palette(this);
         mBody.removeAllViews();
+
+        LinearLayout capsuleGroup = UiChrome.makeRowGroup(this, p);
+        LinearLayout capsuleRow = new LinearLayout(this);
+        capsuleRow.setOrientation(LinearLayout.HORIZONTAL);
+        capsuleRow.setGravity(Gravity.CENTER_VERTICAL);
+        capsuleRow.setPadding(UiChrome.dp(this, 16), UiChrome.dp(this, 12), UiChrome.dp(this, 14), UiChrome.dp(this, 12));
+
+        LinearLayout capCopy = new LinearLayout(this);
+        capCopy.setOrientation(LinearLayout.VERTICAL);
+        TextView capTitle = new TextView(this);
+        capTitle.setText(zh ? "显示顶部任务进度胶囊" : "Show Task Progress Capsule");
+        capTitle.setTextColor(p.textPrimary);
+        capTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        capCopy.addView(capTitle);
+
+        TextView capSub = new TextView(this);
+        capSub.setText(zh ? "默认关闭；开启后在单聊/群聊顶栏显示悬浮进度胶囊" : "Off by default; show floating capsule in chat header");
+        capSub.setTextColor(p.textSecondary);
+        capSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        capSub.setPadding(0, UiChrome.dp(this, 2), 0, 0);
+        capCopy.addView(capSub);
+        capsuleRow.addView(capCopy, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        Switch capsuleSw = new Switch(this);
+        capsuleSw.setChecked(Storage.isTaskCapsuleEnabled(this));
+        int[][] swStates = new int[][] {
+                new int[] { android.R.attr.state_checked },
+                new int[] {}
+        };
+        capsuleSw.setTrackTintList(new ColorStateList(swStates, new int[] { p.accent, p.border }));
+        capsuleSw.setThumbTintList(new ColorStateList(swStates, new int[] { p.accentText, p.bgCard }));
+        capsuleSw.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            Storage.setTaskCapsuleEnabled(this, isChecked);
+            TaskProgressOverlay.onTaskCapsulePreferenceChanged();
+        });
+        LinearLayout.LayoutParams capSwLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        capSwLp.leftMargin = UiChrome.dp(this, 10);
+        capsuleRow.addView(capsuleSw, capSwLp);
+        capsuleRow.setOnClickListener(v -> capsuleSw.toggle());
+        capsuleGroup.addView(capsuleRow);
+        LinearLayout.LayoutParams capGrpLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        capGrpLp.bottomMargin = UiChrome.dp(this, 12);
+        mBody.addView(capsuleGroup, capGrpLp);
 
         if (!mOverview.isEmpty()) {
             HorizontalScrollView botBarScroll = new HorizontalScrollView(this);

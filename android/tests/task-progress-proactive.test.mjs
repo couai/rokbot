@@ -206,6 +206,22 @@ public class TaskProgressHarness {
     eq(TaskProgressModel.computeUnclippedTitleWidth(110, 200, 0, 5, 17, 118, true), 110, "long genuinely ellipsized title unchanged");
     eq(TaskProgressModel.computeUnclippedTitleWidth(82, 86, 0, 5, 17, 95, true), 91, "short wrongly ellipsized title fits inside pill");
     eq(TaskProgressModel.computeUnclippedTitleWidth(82, 90, 0, 5, 17, 82, false), 82, "tight pill never overflows");
+
+    // Chat composer & header name scoping tests (anti cross-page leak)
+    ok(TaskProgressModel.isLikelyChatComposer(800, 110, 1980, 2090, 2400, 220, 300, 540, 100, "向 研发助手 提问"), "bottom chat composer accepted");
+    ok(TaskProgressModel.isLikelyChatComposer(800, 110, 1020, 1130, 2400, 220, 300, 540, 100, "向 发布协作群 提问"), "keyboard-open mid-screen chat composer accepted");
+    ok(!TaskProgressModel.isLikelyChatComposer(800, 110, 260, 370, 2400, 220, 300, 540, 100, "Search"), "top search bar rejected");
+    ok(!TaskProgressModel.isLikelyChatComposer(800, 110, 900, 1010, 2400, 220, 300, 540, 100, "搜索消息或成员"), "search hint rejected");
+    ok(!TaskProgressModel.isLikelyChatComposer(800, 110, 900, 1010, 2400, 220, 300, 540, 100, "群名称"), "group name hint rejected");
+    ok(!TaskProgressModel.isLikelyChatComposer(200, 110, 1980, 2090, 2400, 220, 300, 540, 100, "Ask"), "narrow input rejected");
+    ok(!TaskProgressModel.isLikelyChatComposer(800, 620, 1600, 2220, 2400, 220, 300, 540, 100, "Description"), "tall multiline field rejected");
+
+    ok(TaskProgressModel.matchesHeaderBotName("发布协作群", "发布协作群", "grp-1"), "exact group name match");
+    ok(TaskProgressModel.matchesHeaderBotName("刘基数...", "刘基数字博物馆项目", "bot-1"), "ellipsized header prefix matches");
+    ok(!TaskProgressModel.matchesHeaderBotName("群聊信息", "发布协作群", "grp-1"), "group info header rejected");
+    ok(!TaskProgressModel.matchesHeaderBotName("研发助手", "发布协作群", "grp-1"), "different bot header rejected");
+    ok(TaskProgressModel.matchesHeaderBotName("发布协作群", "", "grp-1"), "empty snapshot name falls back to non-empty header");
+    ok(!TaskProgressModel.matchesHeaderBotName("", "", "grp-1"), "empty header rejected");
   }
 }`);
 
@@ -232,6 +248,8 @@ test('Android companion DEX and manifest register TaskProgressActivity and Proac
 
   const storageJava = fs.readFileSync(path.join(SRC, 'Storage.java'), 'utf8');
   assert.ok(storageJava.includes('isTaskCapsuleEnabled') && storageJava.includes('setTaskCapsuleEnabled'));
+  assert.ok(storageJava.includes('getBoolean("taskCapsuleEnabled", false)'),
+    'Android task progress capsule must default to OFF');
   const overlayJava = fs.readFileSync(path.join(SRC, 'TaskProgressOverlay.java'), 'utf8');
   assert.ok(overlayJava.includes('Storage.isTaskCapsuleEnabled'));
   assert.ok(!overlayJava.includes('renderProfilePill'), 'TaskProgressOverlay must not render bottom capsule pill on Bot profile');
@@ -247,6 +265,16 @@ test('Android companion DEX and manifest register TaskProgressActivity and Proac
     'TaskProgressOverlay must preserve call-screen and ScreenStack isolation');
   assert.ok(overlayJava.includes('ensureUnclippedBotTitle') && overlayJava.includes('computeUnclippedTitleWidth'),
     'TaskProgressOverlay must prevent CJK right-edge clipping of the top Bot title');
+  assert.ok(overlayJava.includes('hasWindowFocus()') && overlayJava.includes('isLikelyChatComposer') && overlayJava.includes('matchesHeaderBotName'),
+    'TaskProgressOverlay must guard against cross-page and modal capsule leaks');
+  assert.ok(overlayJava.includes('"hide"') && overlayJava.includes('Storage.setTaskCapsuleEnabled(act, false)'),
+    'TaskProgressOverlay popover footer must offer direct hide-capsule action');
+  const gwBlock = overlayJava.slice(
+    overlayJava.indexOf('static void onGatewayRequest'),
+    overlayJava.indexOf('static void onProgressSignal')
+  );
+  assert.ok(gwBlock.includes('boolean isNav =') && gwBlock.includes('else if (isTranscript && clean.equals(sCurrentAgentId))'),
+    'onGatewayRequest must not overwrite sCurrentAgentId on background transcript fetches');
   const resolveMatch = overlayJava.match(/private static int resolveNaturalPillWidth\([^)]*\)\s*\{[\s\S]*?\n    \}/);
   assert.ok(resolveMatch && !resolveMatch[0].includes('sShrinkState = null'),
     'resolveNaturalPillWidth must call restoreShrunkPill instead of dropping sShrinkState');
@@ -254,7 +282,15 @@ test('Android companion DEX and manifest register TaskProgressActivity and Proac
   assert.ok(bridgeJava.includes('TaskProgressActivity.class') && bridgeJava.includes('ProactiveSettingsActivity.class'));
   const proactiveJava = fs.readFileSync(path.join(SRC, 'ProactiveSettingsActivity.java'), 'utf8');
   assert.ok(proactiveJava.includes('Storage.isTaskCapsuleEnabled') && proactiveJava.includes('Storage.setTaskCapsuleEnabled'));
+  assert.ok(proactiveJava.includes('perBotCapsuleSw') && proactiveJava.includes('TaskProgressOverlay.onTaskCapsulePreferenceChanged'),
+    'ProactiveSettingsActivity must expose task capsule switch in both global and per-bot modes');
   assert.ok(proactiveJava.includes('BotProfileCardBridge.invalidateCache()'));
+  const taskActivityJava = fs.readFileSync(path.join(SRC, 'TaskProgressActivity.java'), 'utf8');
+  assert.ok(taskActivityJava.includes('Storage.isTaskCapsuleEnabled') && taskActivityJava.includes('Storage.setTaskCapsuleEnabled(this, isChecked)'),
+    'TaskProgressActivity must expose direct task capsule switch');
+  const pushJava = fs.readFileSync(path.join(SRC, 'PushSettingsActivity.java'), 'utf8');
+  assert.ok(pushJava.includes('Storage.isTaskCapsuleEnabled') && pushJava.includes('Storage.setTaskCapsuleEnabled(this, isChecked)'),
+    'PushSettingsActivity must expose direct task capsule switch');
 });
 
 test('TaskProgressOverlay fixes group-chat capsule clickability and RokBotBootstrap hit-guard', () => {
@@ -269,8 +305,9 @@ test('TaskProgressOverlay fixes group-chat capsule clickability and RokBotBootst
   assert.ok(overlayJava.includes('getScaledTouchSlop()'));
 
   // fetchSnapshot & pill layout guards must not unconditionally clear sRenderedCapsuleKey
+  const fetchStart = overlayJava.indexOf('private static void fetchSnapshot');
   const fetchBlock = overlayJava.slice(
-    overlayJava.indexOf('MAIN.post(() -> {'),
+    overlayJava.indexOf('MAIN.post(() -> {', fetchStart),
     overlayJava.indexOf('refreshOpenPopoverContent')
   );
   assert.equal(fetchBlock.includes('sRenderedCapsuleKey = ""'), false, 'fetchSnapshot must not unconditionally clear sRenderedCapsuleKey');

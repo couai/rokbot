@@ -6,6 +6,7 @@ import org.json.JSONObject;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -753,5 +754,64 @@ public final class TaskProgressModel {
         int capped = Math.min(needed, currentWidth + Math.max(0, maxExtraPx));
         int target = Math.min(maxWidthInPill, capped);
         return Math.max(currentWidth, target);
+    }
+
+    public static boolean isLikelyChatComposer(
+            int widthPx,
+            int heightPx,
+            int topPx,
+            int bottomPx,
+            int screenH,
+            int headerMaxY,
+            int minWidthPx,
+            int maxHeightPx,
+            int minTopGapPx,
+            String hint) {
+        if (screenH <= 0 || widthPx < minWidthPx || heightPx <= 0 || heightPx > maxHeightPx) {
+            return false;
+        }
+        int minTop = Math.max(headerMaxY + minTopGapPx, Math.round(screenH * 0.28f));
+        if (topPx < minTop || bottomPx < Math.round(screenH * 0.35f)) {
+            return false;
+        }
+        if (hint != null) {
+            String h = hint.trim().toLowerCase(Locale.ROOT);
+            if (h.contains("search") || h.contains("搜索") || h.contains("搜尋")
+                    || h.contains("name") || h.contains("名称") || h.contains("名稱")
+                    || h.contains("rename") || h.contains("重命名")
+                    || h.contains("title") || h.contains("标题")
+                    || h.contains("instructions") || h.contains("指令")
+                    || h.contains("description") || h.contains("描述")
+                    || h.contains("filter") || h.contains("筛选")) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    public static boolean matchesHeaderBotName(String headerName, String snapshotName, String agentId) {
+        String h = headerName != null ? headerName.trim() : "";
+        String s = snapshotName != null ? snapshotName.trim() : "";
+        String id = agentId != null ? agentId.trim() : "";
+        if (s.isEmpty() || s.equals(id)) {
+            return !h.isEmpty();
+        }
+        if (h.isEmpty()) {
+            return false;
+        }
+        String cleanHeader = h;
+        while (cleanHeader.endsWith("...") || cleanHeader.endsWith("\u2026")) {
+            if (cleanHeader.endsWith("...")) {
+                cleanHeader = cleanHeader.substring(0, cleanHeader.length() - 3).trim();
+            } else {
+                cleanHeader = cleanHeader.substring(0, cleanHeader.length() - 1).trim();
+            }
+        }
+        if (cleanHeader.isEmpty()) {
+            return false;
+        }
+        String hLow = cleanHeader.toLowerCase(Locale.ROOT);
+        String sLow = s.toLowerCase(Locale.ROOT);
+        return hLow.equals(sLow) || sLow.startsWith(hLow) || hLow.startsWith(sLow);
     }
 }

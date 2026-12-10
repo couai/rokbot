@@ -948,6 +948,21 @@ ipcMain.handle('rokbot-local:proactive-trigger', (event, payload) => {
   if (!agentId) throw new Error('Invalid agentId');
   return gateway.request(`/local/proactive/${encodeURIComponent(agentId)}/trigger`, payload?.payload ?? {}, AbortSignal.timeout(90000), 'POST');
 });
+ipcMain.handle('rokbot-local:context-inspect', (event, payload) => {
+  if (!trusted(event, mainWindow) || !gateway) throw new Error('Unexpected renderer');
+  const agentId = String(payload?.agentId ?? '').trim();
+  if (!agentId) return { ok: false, error: 'missing_agent_id' };
+  const params = new URLSearchParams();
+  params.set('includeItems', payload?.includeItems === false ? '0' : '1');
+  if (payload?.category) params.set('category', String(payload.category));
+  return gateway.request(`/local/context/${encodeURIComponent(agentId)}?${params.toString()}`, null, AbortSignal.timeout(20000), 'GET');
+});
+ipcMain.handle('rokbot-local:context-compact', (event, payload) => {
+  if (!trusted(event, mainWindow) || !gateway) throw new Error('Unexpected renderer');
+  const agentId = String(payload?.agentId ?? '').trim();
+  if (!agentId) throw new Error('Invalid agentId');
+  return gateway.request(`/local/context/${encodeURIComponent(agentId)}/compact`, { force: payload?.force !== false }, AbortSignal.timeout(300000), 'POST');
+});
 // Composer suggestions and inline completion. Each call carries a renderer request id so a newer
 // keystroke (rokbot-local:suggestions-cancel) aborts the Host request it replaces.
 const suggestionCalls = new Map();

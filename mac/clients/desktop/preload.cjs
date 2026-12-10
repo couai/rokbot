@@ -89,6 +89,8 @@ contextBridge.exposeInMainWorld('localBot', {
   proactiveSettingsPut: payload => ipcRenderer.invoke('rokbot-local:proactive-settings-put', payload),
   proactiveHistory: opts => ipcRenderer.invoke('rokbot-local:proactive-history', opts ?? {}),
   proactiveTrigger: (agentId, payload) => ipcRenderer.invoke('rokbot-local:proactive-trigger', { agentId, payload }),
+  contextInspect: (agentId, opts) => ipcRenderer.invoke('rokbot-local:context-inspect', { agentId, ...(opts ?? {}) }),
+  contextCompact: (agentId, payload) => ipcRenderer.invoke('rokbot-local:context-compact', { agentId, ...(payload ?? {}) }),
   onTaskProgress: callback => {
     const listener = (_event, payload) => callback(payload);
     ipcRenderer.on('rokbot-local:task-progress', listener);

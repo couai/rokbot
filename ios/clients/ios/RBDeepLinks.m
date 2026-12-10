@@ -7,6 +7,7 @@
 #import "RBAbout.h"
 #import "RBAvatarStyle.h"
 #import "RBComputers.h"
+#import "RBContext.h"
 #import "RBLocalize.h"
 #import "RBMigrate.h"
 #import "RBModels.h"
@@ -151,6 +152,7 @@ NSString *RBResolveSettingsTargetKey(NSString *anchor) {
       @"local-execution": @"computers",
       @"egress": @"computers",
       @"notifications": @"notifications",
+      @"context": @"context",
       @"connection": @"connection",
       @"account": @"account",
     };
@@ -184,6 +186,15 @@ BOOL RBOpenSettingsURL(NSURL *url) {
       RBShowComputers();
     } else if ([target isEqualToString:@"notifications"]) {
       RBPushShowSettings();
+    } else if ([target isEqualToString:@"context"]) {
+      NSURLComponents *comp = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
+      NSString *agentId = nil;
+      NSString *agentName = nil;
+      for (NSURLQueryItem *q in comp.queryItems) {
+        if ([q.name isEqualToString:@"agentId"] && q.value.length) agentId = q.value;
+        else if ([q.name isEqualToString:@"name"] && q.value.length) agentName = q.value;
+      }
+      RBShowContextForBot(agentId ?: @"main", agentName, RBTopController());
     } else if ([target isEqualToString:@"connection"]) {
       [RBConnection.shared show];
     } else if ([target isEqualToString:@"account"]) {

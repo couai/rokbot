@@ -32,6 +32,8 @@
       getProactiveSettings: () => ipcRenderer.invoke('rokbot-local:proactive-settings-get'),
       saveProactiveSettings: payload => ipcRenderer.invoke('rokbot-local:proactive-settings-put', payload),
       triggerProactive: (id, payload) => ipcRenderer.invoke('rokbot-local:proactive-trigger', { agentId: id, payload }),
+      getContext: (id, opts) => ipcRenderer.invoke('rokbot-local:context-inspect', { agentId: id, ...(opts ?? {}) }),
+      compactContext: (id, payload) => ipcRenderer.invoke('rokbot-local:context-compact', { agentId: id, ...(payload ?? {}) }),
       openTaskDrawer: id => globalThis.__rokbotTasksProactiveController?.openDrawer?.(id),
       onTaskProgress: cb => {
         const listener = (_event, payload) => cb(payload);

@@ -27,6 +27,15 @@ function fixture({ running = false, runResult = {}, runError } = {}) {
     runnerRegistry: { getRunner: value => { calls.push({ type: 'runner', session: value }); return runner; } },
     runLifecycle: lifecycle,
     roster: { emitAgentUpdate: async id => { calls.push({ type: 'update', id }); } },
+    interruptAgentRun: id => {
+      calls.push({ type: 'interrupt', id });
+      if (!runner.stickBusy) lifecycle.inFlightRunCounts.delete(session);
+      return { hadActiveRun: true };
+    },
+    rokbotContextInspector: {
+      getUsedTokens: () => 42_000,
+      noteCompacted: (id, meta) => { calls.push({ type: 'inspector-compacted', id, meta }); },
+    },
   } };
   // The actual Host public library exports neither generated action constructor.
   return { agentId, host, library: {}, runner, original, lifecycle, calls };
@@ -67,4 +76,31 @@ test('an interrupted manual summary does not report completion', async () => {
   await assert.rejects(summarizeAgent(value.host, value.library, value.agentId), error => error.status === 409);
   assert.equal(value.runner.promptGlue.assembleTurnAction, value.original);
   assert.equal(value.lifecycle.inFlightRunCounts.size, 0);
+});
+
+test('forced manual compaction interrupts an active run and notifies context inspector', async () => {
+  const value = fixture({ running: true });
+  const result = await summarizeAgent(value.host, value.library, value.agentId, { force: true, interruptWaitMs: 500 });
+  assert.deepEqual(result, {
+    ok: true,
+    agentId: value.agentId,
+    status: 'completed',
+    forced: true,
+    interruptedActiveRun: true,
+  });
+  assert.ok(value.calls.some(item => item.type === 'interrupt' && item.id === value.agentId));
+  const note = value.calls.find(item => item.type === 'inspector-compacted');
+  assert.ok(note);
+  assert.deepEqual(note.meta, { source: 'manual-force', beforeTokens: 42_000 });
+});
+
+test('forced manual compaction throws 409 if active run refuses to settle within interruptWaitMs', async () => {
+  const value = fixture({ running: true });
+  value.runner.stickBusy = true;
+  await assert.rejects(
+    summarizeAgent(value.host, value.library, value.agentId, { force: true, interruptWaitMs: 120 }),
+    error => error.status === 409,
+  );
+  assert.ok(value.calls.some(item => item.type === 'interrupt'));
+  assert.equal(value.calls.some(item => item.type === 'begin'), false);
 });

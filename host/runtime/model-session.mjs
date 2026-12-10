@@ -12,6 +12,7 @@ import { chatEndpoint, chatTurn, convertChatMessages, convertChatTools } from '.
 import { responsesEndpoint, responsesTurn } from './openai-responses.mjs';
 import { anthropicEndpoint, anthropicTurn } from './anthropic-messages.mjs';
 import { emitActiveVoiceCallDelta } from './local-voice-call.mjs';
+import { buildSessionContextSnapshot } from './context-inspector.mjs';
 
 export const OBSERVED_CEILING_TTL_MS = 6 * 60 * 60 * 1000;
 export const MAX_OBSERVED_CEILINGS = 256;
@@ -296,7 +297,7 @@ function usageValues(raw = {}, contextWindowTokens = 0) {
 export function createModelSession({ baseUrl, apiKey, model, onRequestId, apiFormat = 'openai', policy,
   fetchImpl = globalThis.fetch, headers = {}, requestOptions = {}, contextWindowTokens = 0,
   summaryThresholdTokens = 0, contextMode, effortsMode, mapError = error => error, onUsage = async () => {}, selectRequest,
-  onFallback = async () => {}, idleTimeoutMs = 300_000, profileId, providerId, effort, efforts, imageContext, contextPruning,
+  onFallback = async () => {}, onContextSnapshot = null, idleTimeoutMs = 300_000, profileId, providerId, effort, efforts, imageContext, contextPruning,
   observedCeilings = DEFAULT_OBSERVED_CEILINGS, routeCooldowns = DEFAULT_ROUTE_COOLDOWNS,
   contextCacheTracker = DEFAULT_CONTEXT_CACHE_TRACKER, contextCachePath, voiceStreamEnabled = true } = {}) {
   if (typeof model !== 'string' || !model.trim() || model !== model.trim() || model.length > 256 || /[\r\n\0]/.test(model)) {
@@ -327,6 +328,12 @@ export function createModelSession({ baseUrl, apiKey, model, onRequestId, apiFor
   let selectedContext = { contextWindowTokens, summaryThresholdTokens };
   let earlyCompaction;
   let lastContextObservation;
+  let lastContextSnapshot;
+  let contextSnapshotObserver = typeof onContextSnapshot === 'function' ? onContextSnapshot : null;
+  const emitContextSnapshot = snapshot => {
+    lastContextSnapshot = snapshot;
+    try { contextSnapshotObserver?.(snapshot); } catch { /* Observers do not control model execution. */ }
+  };
 
   class Executor {
     constructor(initialMessages, trackModel) {
@@ -482,6 +489,17 @@ export function createModelSession({ baseUrl, apiKey, model, onRequestId, apiFor
               rebuiltTokens: estimateMessagesSize(freshMessages).tokens,
               appends: 0,
             };
+          }
+          if (trackModel) {
+            emitContextSnapshot(buildSessionContextSnapshot({
+              messages: requestMessages,
+              tools,
+              candidate: primary,
+              requestContext,
+              usage: lastContextSnapshot?.usage ?? null,
+              inFlight: true,
+              observedAt: Date.now(),
+            }));
           }
           let turn;
           let activeIterator;
@@ -645,6 +663,16 @@ export function createModelSession({ baseUrl, apiKey, model, onRequestId, apiFor
               maxTokens: Number.isSafeInteger(options.maxTokens) && options.maxTokens > 0 ? options.maxTokens : undefined,
               observedAt: Date.now(),
             };
+            emitContextSnapshot(buildSessionContextSnapshot({
+              messages: requestMessages,
+              tools,
+              candidate: servedCandidate,
+              reportedModel: typeof turn.model === 'string' ? turn.model : undefined,
+              requestContext,
+              usage: values.extendedUsage,
+              inFlight: false,
+              observedAt: lastContextObservation.observedAt,
+            }));
           }
           slots.response.resolve({ id: responseId, timestamp, modelId: turn.model,
             messages: [{ id: responseId, role: 'assistant', content: turn.content }], ...compaction });
@@ -666,7 +694,12 @@ export function createModelSession({ baseUrl, apiKey, model, onRequestId, apiFor
           throw mapped;
         } finally {
           signal?.removeEventListener('abort', onAbort);
-          if (!settled) fail(abortError());
+          if (!settled) {
+            fail(abortError());
+            if (trackModel && lastContextSnapshot?.inFlight) {
+              emitContextSnapshot({ ...lastContextSnapshot, inFlight: false });
+            }
+          }
           await recordUsage();
         }
       }
@@ -674,7 +707,13 @@ export function createModelSession({ baseUrl, apiKey, model, onRequestId, apiFor
       let closing;
       const cancel = error => {
         signal?.removeEventListener('abort', onAbort);
-        if (!settled) { controller.abort(error); fail(controller.signal.reason); }
+        if (!settled) {
+          controller.abort(error);
+          fail(controller.signal.reason);
+          if (trackModel && lastContextSnapshot?.inFlight) {
+            emitContextSnapshot({ ...lastContextSnapshot, inFlight: false });
+          }
+        }
       };
       const onAbort = () => {
         cancel(abortError(signal.reason));
@@ -706,6 +745,8 @@ export function createModelSession({ baseUrl, apiKey, model, onRequestId, apiFor
     getServedModel: () => servedModel && { ...servedModel },
     getEarlyCompaction: () => earlyCompaction && { ...earlyCompaction },
     getContextObservation: () => lastContextObservation && { ...lastContextObservation },
+    getContextSnapshot: () => lastContextSnapshot,
+    setContextSnapshotObserver: fn => { contextSnapshotObserver = typeof fn === 'function' ? fn : null; },
     getLocalContextPolicy: () => ({ ...selectedContext }),
     getExecutor: state => new Executor(state, true),
     getExecutorWithoutResolvedModelTracking: state => new Executor(state, false),

@@ -76,6 +76,15 @@ test('All 4 OkHttp interceptors route https://rokbot.local/bot/* via BotProfileC
 
   const models = fs.readFileSync(path.join(SRC, 'ModelsActivity.java'), 'utf8');
   assert.ok(models.includes('BotProfileCardBridge.invalidateCache()'), 'ModelsActivity invalidates card cache on save');
+  assert.ok(models.includes('force_reload_model_button'), 'ModelsActivity exposes force_reload_model_button');
+  assert.ok(models.includes('confirmAndForceApplyReload'), 'ModelsActivity confirms force apply reload');
+  assert.ok(models.includes('HostApiClient.forceReloadModel'), 'ModelsActivity calls HostApiClient.forceReloadModel');
+  assert.match(models, /if\s*\(mReloadHintText\s*!=\s*null\)/, 'ModelsActivity.renderData null-checks mReloadHintText');
+  assert.match(models, /if\s*\(mForceApplyBtn\s*!=\s*null\)/, 'ModelsActivity.renderData null-checks mForceApplyBtn');
+
+  assert.ok(dex.includes(Buffer.from('BotContextActivity')), 'classes2.dex contains BotContextActivity');
+  const manifestPatcher = fs.readFileSync(path.join(NATIVE_ROOT, 'patchers/manifest.mjs'), 'utf8');
+  assert.ok(manifestPatcher.includes('dev.rokbot.nativeapp.BotContextActivity'), 'manifest.mjs registers BotContextActivity');
 
   const usage = fs.readFileSync(path.join(SRC, 'UsageActivity.java'), 'utf8');
   assert.ok(usage.includes('EXTRA_AGENT_ID'), 'UsageActivity accepts EXTRA_AGENT_ID');
@@ -605,6 +614,7 @@ public class BotProfileCardHarness {
     eq(BotProfileCardBridge.resolveActionTarget("model"), "ModelsActivity", "route model");
     eq(BotProfileCardBridge.resolveActionTarget("connection"), null, "reject removed connection action");
     eq(BotProfileCardBridge.resolveActionTarget("usage"), "UsageActivity", "route usage");
+    eq(BotProfileCardBridge.resolveActionTarget("context"), "BotContextActivity", "route context");
     eq(BotProfileCardBridge.resolveActionTarget("tasks"), "TaskProgressActivity", "route tasks");
     eq(BotProfileCardBridge.resolveActionTarget("proactive"), "ProactiveSettingsActivity", "route proactive");
     eq(BotProfileCardBridge.resolveActionTarget("unknown"), null, "reject unknown action");
@@ -654,35 +664,91 @@ public class BotProfileCardHarness {
       null, "GET", "/bot/profile", "https://rokbot.local/bot/profile?agentId=", null);
     eq(new JSONObject(emptyRes.jsonBody).optBoolean("ok", true), false, "empty agentId returns ok=false");
 
-    // 7. Payload structure (4 rows: model + usage + tasks + proactive)
-    JSONObject payload = BotProfileCardBridge.buildProfilePayload("m", "u", "t", "p", true);
+    // 7. Payload structure (5 rows: model + usage + context + tasks + proactive)
+    JSONObject payload = BotProfileCardBridge.buildProfilePayload("m", "u", "c", "t", "p", true);
     eq(payload.optString("header"), "模型与状态", "payload header zh");
     JSONArray rows = payload.optJSONArray("rows");
-    eq(rows.length(), 4, "payload has 4 rows");
+    eq(rows.length(), 5, "payload has 5 rows");
     eq(rows.optJSONObject(0).optString("key"), "model", "row 0 key");
     eq(rows.optJSONObject(0).optString("label"), "模型", "row 0 label");
     eq(rows.optJSONObject(0).optString("action"), "model", "row 0 action");
     eq(rows.optJSONObject(1).optString("key"), "usage", "row 1 key");
     eq(rows.optJSONObject(1).optString("label"), "用量", "row 1 label");
     eq(rows.optJSONObject(1).optString("action"), "usage", "row 1 action");
-    eq(rows.optJSONObject(2).optString("key"), "tasks", "row 2 key");
-    eq(rows.optJSONObject(2).optString("label"), "任务进度", "row 2 label");
-    eq(rows.optJSONObject(2).optString("action"), "tasks", "row 2 action");
-    eq(rows.optJSONObject(3).optString("key"), "proactive", "row 3 key");
-    eq(rows.optJSONObject(3).optString("label"), "主动互动", "row 3 label");
-    eq(rows.optJSONObject(3).optString("action"), "proactive", "row 3 action");
+    eq(rows.optJSONObject(2).optString("key"), "context", "row 2 key");
+    eq(rows.optJSONObject(2).optString("label"), "上下文窗口", "row 2 label");
+    eq(rows.optJSONObject(2).optString("action"), "context", "row 2 action");
+    eq(rows.optJSONObject(3).optString("key"), "tasks", "row 3 key");
+    eq(rows.optJSONObject(3).optString("label"), "任务进度", "row 3 label");
+    eq(rows.optJSONObject(3).optString("action"), "tasks", "row 3 action");
+    eq(rows.optJSONObject(4).optString("key"), "proactive", "row 4 key");
+    eq(rows.optJSONObject(4).optString("label"), "主动互动", "row 4 label");
+    eq(rows.optJSONObject(4).optString("action"), "proactive", "row 4 action");
 
-    JSONObject payloadEn = BotProfileCardBridge.buildProfilePayload("m", "u", "t", "p", false);
+    JSONObject payloadEn = BotProfileCardBridge.buildProfilePayload("m", "u", "c", "t", "p", false);
     eq(payloadEn.optString("header"), "Model & Status", "payload header en");
     JSONArray rowsEn = payloadEn.optJSONArray("rows");
-    eq(rowsEn.length(), 4, "en payload has 4 rows");
+    eq(rowsEn.length(), 5, "en payload has 5 rows");
     eq(rowsEn.optJSONObject(0).optString("label"), "Model", "en row 0 label");
     eq(rowsEn.optJSONObject(1).optString("label"), "Usage", "en row 1 label");
-    eq(rowsEn.optJSONObject(2).optString("label"), "Task Progress", "en row 2 label");
-    eq(rowsEn.optJSONObject(3).optString("label"), "Proactive Interaction", "en row 3 label");
+    eq(rowsEn.optJSONObject(2).optString("label"), "Context Window", "en row 2 label");
+    eq(rowsEn.optJSONObject(3).optString("label"), "Task Progress", "en row 3 label");
+    eq(rowsEn.optJSONObject(4).optString("label"), "Proactive Interaction", "en row 4 label");
 
     JSONObject compatPayload = BotProfileCardBridge.buildProfilePayload("m", "u", true);
-    eq(compatPayload.optJSONArray("rows").length(), 4, "3-arg compat overload delegates to 4-row payload");
+    eq(compatPayload.optJSONArray("rows").length(), 5, "3-arg compat overload delegates to 5-row payload");
+    JSONObject compat5 = BotProfileCardBridge.buildProfilePayload("m", "u", "t", "p", true);
+    eq(compat5.optJSONArray("rows").length(), 5, "5-arg compat overload delegates to 5-row payload");
+
+    // 8. BotContextModel parsing, Magpie breakdown, threshold & card formatting
+    JSONObject ctxJson = new JSONObject()
+      .put("ok", true)
+      .put("agentId", "bot-ctx")
+      .put("agentName", "Context Bot")
+      .put("isRunning", false)
+      .put("inFlight", false)
+      .put("source", "live")
+      .put("model", "claude-sonnet-4-6")
+      .put("providerName", "sub2api")
+      .put("usedTokens", 64900)
+      .put("contextWindowTokens", 1000000)
+      .put("usagePercent", 6.5)
+      .put("remainingTokens", 935100)
+      .put("estimatedRemainingRequests", 115)
+      .put("health", "healthy")
+      .put("promptCache", new JSONObject()
+        .put("supported", true)
+        .put("hitRatePercent", 98.0)
+        .put("cacheReadTokens", 63600)
+        .put("cacheWriteTokens", 1300)
+        .put("uncachedInputTokens", 0))
+      .put("compaction", new JSONObject()
+        .put("enabled", true)
+        .put("thresholdTokens", 750000)
+        .put("thresholdPercentOfWindow", 75.0)
+        .put("thresholdSource", "percent")
+        .put("capTokens", 900000)
+        .put("idleMs", 300000))
+      .put("breakdown", new JSONObject()
+        .put("systemTokens", 2900)
+        .put("toolsTokens", 3700)
+        .put("toolResultsTokens", 45100)
+        .put("conversationTokens", 13200)
+        .put("remainingTokens", 935100)
+        .put("systemCount", 1)
+        .put("toolsCount", 4)
+        .put("toolResultsCount", 6)
+        .put("conversationCount", 8))
+      .put("items", new JSONArray()
+        .put(new JSONObject().put("id", "sys-0").put("category", "system").put("title", "系统提示词").put("tokens", 2900).put("preview", "sys").put("content", "sys full"))
+        .put(new JSONObject().put("id", "tr-0").put("category", "tool_results").put("title", "read_file").put("tokens", 45100).put("preview", "ok").put("content", "file text")));
+    BotContextModel.ContextSnapshot ctxSnap = BotContextModel.parseSnapshot(ctxJson);
+    ok(ctxSnap != null && ctxSnap.usedTokens == 64900 && ctxSnap.items.size() == 2, "parsed BotContextModel snapshot");
+    eq(BotContextModel.formatTokens(64900), "64.9K", "formatTokens 64.9K");
+    eq(BotContextModel.formatTokens(1000000), "1M", "formatTokens 1M");
+    ok(BotProfileCardBridge.formatContextDetail(ctxSnap, 0, true).contains("64.9K / 1M"), "context card detail zh");
+    ok(BotContextModel.formatThresholdDetail(ctxSnap.compaction, true).contains("750K"), "threshold detail zh");
+    eq(BotProfileCardBridge.formatContextDetail(null, 404, true), "上下文查看暂不可用（需升级 Host）", "context 404 zh");
 
     System.out.println("BOT_PROFILE_CARD_JVM_OK");
   }

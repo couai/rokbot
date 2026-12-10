@@ -605,7 +605,7 @@ public class Storage {
     }
 
     public static boolean isTaskCapsuleEnabled(Context context) {
-        return context == null || prefs(context).getBoolean("taskCapsuleEnabled", true);
+        return context != null && prefs(context).getBoolean("taskCapsuleEnabled", false);
     }
 
     public static void setTaskCapsuleEnabled(Context context, boolean enabled) {

@@ -51,6 +51,7 @@ import {
   installModelChangeConfirmation, userTypedTextForRun,
 } from './model-change.mjs';
 import { installAutoCompaction } from './auto-compaction.mjs';
+import { installContextInspector } from './context-inspector.mjs';
 import {
   createTaskProgressHub,
   humanizeActivityLabel,
@@ -1364,9 +1365,12 @@ export function createRunnerForSession(library, tm, session, { extensions, emitG
     offeredTools: new Set(lastOfferedTools),
     installedSkillIds: getInstalledSkillIds(),
   });
-  const trackedInference = tm.rokbotAutoCompaction
+  const baseTrackedInference = tm.rokbotAutoCompaction
     ? tm.rokbotAutoCompaction.wrapInference(agentId, servedModels.wrapInference(inferenceExt?.port))
     : servedModels.wrapInference(inferenceExt?.port);
+  const trackedInference = tm.rokbotContextInspector
+    ? tm.rokbotContextInspector.wrapInference(agentId, baseTrackedInference)
+    : baseTrackedInference;
   const wrappedInference = wrapInferenceForSelfHosted(trackedInference, {
     getOfferedTools: () => lastOfferedTools,
     getInstalledSkillIds,
@@ -2788,6 +2792,14 @@ export function decorateHostExtensionsFor2bb5e41(extension, api, { context, libr
     });
     if (autoCompaction) {
       context?.onStop?.(() => autoCompaction.dispose());
+    }
+    const contextInspector = installContextInspector(api, {
+      dataDir: process.env.ROKBOT_DATA_DIR ?? process.env.GROKBOT_DATA_DIR ?? process.env.ROKBOT_STATE_DIR ?? process.env.GROKBOT_STATE_DIR,
+      env: process.env,
+      getModelRouteSummary: (id) => apis.get('inference')?.liveModelRouting?.summary?.(id) ?? null,
+    });
+    if (contextInspector) {
+      context?.onStop?.(() => contextInspector.dispose());
     }
     const runtimeCtx = { extensions: (id) => apis.get(id) };
     const stateDir = process.env.ROKBOT_STATE_DIR ?? process.env.GROKBOT_STATE_DIR ?? '/research/state';

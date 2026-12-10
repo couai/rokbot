@@ -125,6 +125,7 @@ import { routeCanvasApi } from "./canvas-api.mjs";
 import { createSpeedTest } from "./speedtest.mjs";
 import { SuggestionsService, SuggestionsSettings } from "./suggestions.mjs";
 import { createTasksProactiveApi } from "./tasks-proactive-api.mjs";
+import { createContextApi } from "./context-api.mjs";
 
 const publicDir = fileURLToPath(new URL("./public/", import.meta.url));
 const assetTypes = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml" };
@@ -755,6 +756,17 @@ export async function createSelfHostServer(options = {}) {
       const status = await hostStatus({ userId: uid });
       return status.connected ? status.agents.map((item) => item.id) : [];
     },
+    limiter,
+  });
+  const contextApi = createContextApi({
+    hostCall: internalHostClient(hostUrl, internalToken),
+    canAccessAgent,
+    listAccessibleAgentIds: async (uid) => {
+      const status = await hostStatus({ userId: uid });
+      return status.connected ? status.agents.map((item) => item.id) : [];
+    },
+    autoCompactionSettings,
+    models,
     limiter,
   });
   const usageFilterFor = (userId, isAdmin) =>
@@ -1758,6 +1770,19 @@ export async function createSelfHostServer(options = {}) {
       });
       if (handled !== false) return handled;
     }
+    if (path.startsWith('/admin/api/context')) {
+      if (method !== 'GET') requireAdmin(actor);
+      const handled = await contextApi.handleContext({
+        request,
+        response,
+        path,
+        prefix: '/admin/api',
+        userId,
+        rateKey: `admin:${userId}`,
+        url,
+      });
+      if (handled !== false) return handled;
+    }
     if (method === "POST" && path === "/admin/api/pairing-keys") {
       const body = await jsonBody(request, 8192, { allowEmpty: true });
       const targetUserId = typeof body?.userId === "string" && body.userId.trim() ? body.userId.trim() : userId;
@@ -2546,6 +2571,19 @@ export async function createSelfHostServer(options = {}) {
     if (path.startsWith("/local/tasks") || path.startsWith("/local/proactive")) {
       const found = device(request, web);
       const handled = await tasksProactiveApi.handleTasksAndProactive({
+        request,
+        response,
+        path,
+        prefix: "/local",
+        userId: found.userId,
+        rateKey: found.id,
+        url,
+      });
+      if (handled !== false) return handled;
+    }
+    if (path.startsWith("/local/context")) {
+      const found = device(request, web);
+      const handled = await contextApi.handleContext({
         request,
         response,
         path,

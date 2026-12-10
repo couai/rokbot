@@ -20,7 +20,6 @@ import android.view.ViewGroup;
 import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.LinearLayout;
-import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -103,11 +102,15 @@ public class ModelsActivity extends Activity {
     private String mReloadError = "";
     private int mReloadRunningTurns = -1;
     private String mReloadForceRequestedAt = "";
+    private boolean mReloadForceable = false;
+    private boolean mForceApplyBusy = false;
     private String mAdminPassword = "";
     private final Map<String, String> mPendingApiKeys = new HashMap<>();
 
     private TextView mStatusText;
     private TextView mReloadBadge;
+    private TextView mReloadHintText;
+    private TextView mForceApplyBtn;
     private LinearLayout mOnboardingCard;
     private LinearLayout mStepUpCard;
     private ChoiceField mDefaultProfileChoice;
@@ -115,7 +118,7 @@ public class ModelsActivity extends Activity {
     private TextView mTestBtn;
     private TextView mSaveBtn;
     private TextView mContinueBtn;
-    private ProgressBar mActionProgress;
+    private RokBotProgressBar mActionProgress;
     private View mRefreshButton;
     private TextView mActionResultText;
     private LinearLayout mScenariosContainer;
@@ -217,6 +220,32 @@ public class ModelsActivity extends Activity {
         mStatusText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         mStatusText.setPadding(0, UiChrome.dp(this, 6), 0, 0);
         statusCard.addView(mStatusText);
+
+        mReloadHintText = new TextView(this);
+        mReloadHintText.setContentDescription("model_reload_hint_text");
+        mReloadHintText.setTextColor(p.warning);
+        mReloadHintText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        mReloadHintText.setPadding(0, UiChrome.dp(this, 8), 0, 0);
+        mReloadHintText.setVisibility(View.GONE);
+        statusCard.addView(mReloadHintText);
+
+        mForceApplyBtn = UiChrome.makePillButton(this,
+                Localize.t(this, "立即强制应用", "Force apply now"), false, p,
+                v -> confirmAndForceApplyReload());
+        mForceApplyBtn.setContentDescription("force_reload_model_button");
+        mForceApplyBtn.setTextColor(p.danger);
+        mForceApplyBtn.setBackground(UiChrome.roundRect(
+                p.dark ? 0x33F87171 : 0x1ADC2626,
+                UiChrome.dp(this, 18),
+                p.danger,
+                Math.max(1, UiChrome.dp(this, 1))));
+        LinearLayout.LayoutParams forceLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        forceLp.topMargin = UiChrome.dp(this, 10);
+        mForceApplyBtn.setLayoutParams(forceLp);
+        mForceApplyBtn.setVisibility(View.GONE);
+        statusCard.addView(mForceApplyBtn);
+
         root.addView(statusCard);
 
         // Admin step-up card (shown on 403 or canConfigureModel == false)
@@ -305,10 +334,13 @@ public class ModelsActivity extends Activity {
         actionRow.addView(mSaveBtn);
         routeCard.addView(actionRow);
 
-        mActionProgress = new ProgressBar(this);
+        mActionProgress = new RokBotProgressBar(this);
+        mActionProgress.setIndeterminate(true);
         mActionProgress.setVisibility(View.GONE);
-        mActionProgress.setPadding(0, UiChrome.dp(this, 8), 0, 0);
-        routeCard.addView(mActionProgress);
+        LinearLayout.LayoutParams aplp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, UiChrome.dp(this, 6));
+        aplp.topMargin = UiChrome.dp(this, 10);
+        routeCard.addView(mActionProgress, aplp);
 
         mActionResultText = new TextView(this);
         mActionResultText.setTextColor(p.textSecondary);
@@ -428,6 +460,14 @@ public class ModelsActivity extends Activity {
                     applyServerResponse(res, true);
                     renderData();
                     maybeOpenInitialBotDialog();
+                    if ("waiting".equals(mReloadStatus) || "pending".equals(mReloadStatus)) {
+                        UiChrome.Palette p = UiChrome.palette(this);
+                        mActionProgress.setVisibility(View.VISIBLE);
+                        mActionResultText.setVisibility(View.VISIBLE);
+                        mActionResultText.setTextColor(p.warning);
+                        mActionResultText.setText(formatWaitingReloadText());
+                        scheduleReloadPoll(++mReloadPollToken, mReloadRevision, 0);
+                    }
                 });
             } catch (HostApiClient.ApiException ae) {
                 if (mDestroyed) return;
@@ -509,6 +549,8 @@ public class ModelsActivity extends Activity {
             mReloadError = "";
             mReloadRunningTurns = -1;
             mReloadForceRequestedAt = "";
+            mReloadForceable = false;
+            mForceApplyBusy = false;
             return;
         }
         mReloadStatus = UiChrome.jsonStr(reload, "status", "none");
@@ -522,6 +564,10 @@ public class ModelsActivity extends Activity {
                 ? reload.optInt("runningTurns", -1)
                 : -1;
         mReloadForceRequestedAt = UiChrome.jsonStr(reload, "forceRequestedAt");
+        mReloadForceable = reload.optBoolean("forceable", false);
+        if (!"waiting".equals(mReloadStatus) && !"pending".equals(mReloadStatus)) {
+            mForceApplyBusy = false;
+        }
     }
 
     private String formatWaitingReloadText() {
@@ -583,6 +629,24 @@ public class ModelsActivity extends Activity {
                     "Legacy config detected; saving will migrate to multi-provider routing.");
         }
         mStatusText.setText(defaultSummary);
+
+        boolean showWaitHint = "waiting".equals(mReloadStatus) || "pending".equals(mReloadStatus);
+        if (mReloadHintText != null) {
+            mReloadHintText.setVisibility(showWaitHint ? View.VISIBLE : View.GONE);
+            if (showWaitHint) {
+                mReloadHintText.setText(formatWaitingReloadText());
+            }
+        }
+        if (mForceApplyBtn != null) {
+            boolean showForceBtn = "waiting".equals(mReloadStatus) && mReloadForceable;
+            mForceApplyBtn.setVisibility(showForceBtn ? View.VISIBLE : View.GONE);
+            boolean forcing = mForceApplyBusy || !mReloadForceRequestedAt.isEmpty();
+            mForceApplyBtn.setEnabled(!forcing);
+            mForceApplyBtn.setAlpha(forcing ? 0.6f : 1f);
+            mForceApplyBtn.setText(forcing
+                    ? Localize.t(this, "正在强制应用…", "Force applying…")
+                    : Localize.t(this, "立即强制应用", "Force apply now"));
+        }
 
         boolean canContinue = mOnboarding && mConfigured
                 && !"waiting".equals(mReloadStatus)
@@ -1786,6 +1850,99 @@ public class ModelsActivity extends Activity {
                 });
             }
         }, "ModelSave").start();
+    }
+
+    private void confirmAndForceApplyReload() {
+        if (mDestroyed || mForceApplyBusy || !mReloadForceRequestedAt.isEmpty()) return;
+        RokBotSheet.showConfirm(
+                this,
+                Localize.t(this, "立即强制应用模型配置？", "Force apply model configuration?"),
+                Localize.t(this,
+                        "这会中断当前正在运行的任务并重启 Host，被中断的会话会自动恢复。确定立即应用吗？",
+                        "This will interrupt currently running tasks and restart the Host. Interrupted sessions will resume automatically. Apply now?"),
+                Localize.t(this, "立即强制应用", "Force apply now"),
+                true,
+                this::executeForceApplyReload);
+    }
+
+    private void executeForceApplyReload() {
+        if (mDestroyed || mForceApplyBusy) return;
+        UiChrome.Palette p = UiChrome.palette(this);
+        mForceApplyBusy = true;
+        renderData();
+        mActionProgress.setVisibility(View.VISIBLE);
+        mActionResultText.setVisibility(View.VISIBLE);
+        mActionResultText.setTextColor(p.warning);
+        mActionResultText.setText(Localize.t(this, "正在请求强制应用…", "Requesting force apply…"));
+        final int myToken = ++mReloadPollToken;
+
+        new Thread(() -> {
+            try {
+                JSONObject res = HostApiClient.forceReloadModel(this, mAdminPassword);
+                BotProfileCardBridge.invalidateCache();
+                if (mDestroyed) return;
+                mMain.post(() -> {
+                    if (mDestroyed) return;
+                    mForceApplyBusy = false;
+                    JSONObject reload = res != null ? res.optJSONObject("reload") : null;
+                    if (reload != null) {
+                        applyReloadObject(reload);
+                    } else {
+                        mReloadStatus = "waiting";
+                        mReloadForceRequestedAt = String.valueOf(System.currentTimeMillis());
+                    }
+                    renderData();
+                    if ("applied".equals(mReloadStatus)) {
+                        mActionProgress.setVisibility(View.GONE);
+                        mActionResultText.setTextColor(p.success);
+                        mActionResultText.setText(Localize.t(this, "模型配置已强制应用并生效", "Model configuration force-applied"));
+                        if (mOnboarding && mConfigured) mContinueBtn.setVisibility(View.VISIBLE);
+                    } else {
+                        mActionResultText.setTextColor(p.warning);
+                        mActionResultText.setText(formatWaitingReloadText());
+                        scheduleReloadPoll(myToken, mReloadRevision, 0);
+                    }
+                });
+            } catch (HostApiClient.ApiException ae) {
+                if (mDestroyed) return;
+                mMain.post(() -> {
+                    if (mDestroyed) return;
+                    mForceApplyBusy = false;
+                    renderData();
+                    if (ae.statusCode == 403) {
+                        mActionProgress.setVisibility(View.GONE);
+                        mAuthBlocked = true;
+                        mStepUpCard.setVisibility(View.VISIBLE);
+                        mActionResultText.setTextColor(p.danger);
+                        mActionResultText.setText(Localize.t(this, "强制应用需要管理员权限: ", "Admin password required: ") + ae.getMessage());
+                        showAdminStepUpDialog();
+                    } else if (ae.statusCode == 409) {
+                        Toast.makeText(this, ae.getMessage(), Toast.LENGTH_SHORT).show();
+                        mActionResultText.setTextColor(p.warning);
+                        mActionResultText.setText(ae.getMessage());
+                        scheduleReloadPoll(myToken, mReloadRevision, 0);
+                    } else {
+                        mActionProgress.setVisibility(View.GONE);
+                        mActionResultText.setTextColor(p.danger);
+                        String msg = Localize.t(this, "强制应用失败: ", "Force apply failed: ") + ae.getMessage();
+                        mActionResultText.setText(msg);
+                        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show();
+                    }
+                });
+            } catch (Throwable t) {
+                if (mDestroyed) return;
+                mMain.post(() -> {
+                    if (mDestroyed) return;
+                    mForceApplyBusy = false;
+                    renderData();
+                    mActionProgress.setVisibility(View.GONE);
+                    mActionResultText.setTextColor(p.danger);
+                    String msg = Localize.t(this, "强制应用失败: ", "Force apply failed: ") + t.getMessage();
+                    mActionResultText.setText(msg);
+                    Toast.makeText(this, msg, Toast.LENGTH_SHORT).show();
+                });
+            }
+        }, "ModelForceReload").start();
     }
 
     private void scheduleReloadPoll(final int token, final String expectedRevision, final int attempt) {

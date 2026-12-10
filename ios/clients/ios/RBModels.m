@@ -413,6 +413,7 @@ NSString *RBModelsRouteSummary(NSDictionary *route, NSArray<NSDictionary *> *pro
 #import "RBConnection.h"
 #import "RBHTTP.h"
 #import "RBLocalize.h"
+#import "RBContext.h"
 #import "RBNetwork.h"
 #import <CommonCrypto/CommonDigest.h>
 #import <UIKit/UIKit.h>
@@ -680,6 +681,7 @@ void RBCheckModelOnboardingIfNeeded(void) {
 @property(nonatomic, assign) BOOL needsModel;
 @property(nonatomic, assign) BOOL loading;
 @property(nonatomic, assign) BOOL saving;
+@property(nonatomic, assign) BOOL forceApplying;
 @property(nonatomic, copy) NSDictionary *reloadState;
 @property(nonatomic, strong) NSTimer *reloadPollTimer;
 @property(nonatomic, assign) NSUInteger reloadPollCount;
@@ -1495,8 +1497,20 @@ void RBCheckModelOnboardingIfNeeded(void) {
 
 - (void)updateBannerFromReloadState {
   NSString *rStatus = RBModelsAsString(self.reloadState[@"status"]);
+  NSString *forceReq = RBModelsAsString(self.reloadState[@"forceRequestedAt"]);
+  NSInteger runningTurns = MAX(0, RBModelsIntValue(self.reloadState[@"runningTurns"], 0));
   if ([rStatus isEqualToString:@"waiting"] || [rStatus isEqualToString:@"pending"]) {
-    self.statusBannerText = RBL(@"配置已保存，Host 正在热加载生效中…", @"Saved. Waiting for Host reload…");
+    if (forceReq.length) {
+      self.statusBannerText = RBL(@"已请求立即强制应用，Host 正在重启恢复中…",
+                                  @"Force apply requested; Host is restarting and resuming tasks…");
+    } else if (runningTurns > 0) {
+      self.statusBannerText = [NSString stringWithFormat:
+          RBL(@"配置已保存，有 %ld 个运行中任务。等待完成或可点击下方「立即强制应用」。",
+              @"Saved with %ld running task(s). Waiting to finish, or tap Force Apply below."),
+          (long)runningTurns];
+    } else {
+      self.statusBannerText = RBL(@"配置已保存，Host 正在热加载生效中…", @"Saved. Waiting for Host reload…");
+    }
     self.statusBannerIsError = NO;
   } else if ([rStatus isEqualToString:@"applied"]) {
     self.statusBannerText = RBL(@"配置已生效", @"Configuration applied on Host");
@@ -1962,12 +1976,70 @@ void RBCheckModelOnboardingIfNeeded(void) {
 
 #pragma mark - Table View
 
+- (BOOL)shouldShowForceApplyRow {
+  NSString *rStatus = RBModelsAsString(self.reloadState[@"status"]);
+  if (!([rStatus isEqualToString:@"waiting"] || [rStatus isEqualToString:@"pending"])) return NO;
+  if ([RBModelsAsString(self.reloadState[@"forceRequestedAt"]) length] > 0) return NO;
+  BOOL forceable = RBModelsBoolValue(self.reloadState[@"forceable"], NO);
+  NSInteger runningTurns = RBModelsIntValue(self.reloadState[@"runningTurns"], 0);
+  return forceable || runningTurns > 0 || self.forceApplying;
+}
+
+- (void)confirmAndForceApplyReload {
+  if (self.forceApplying) return;
+  __weak typeof(self) weak = self;
+  [RBContextSheetController
+      showConfirmFrom:self
+                title:RBL(@"立即强制应用模型配置？", @"Force Apply Model Configuration?")
+              message:RBL(@"这会中断当前正在运行的任务并重启 Host，被中断的会话会自动恢复。确定立即应用吗？",
+                          @"This will interrupt currently running tasks and restart the Host. Interrupted sessions will resume automatically. Apply now?")
+         confirmTitle:RBL(@"立即强制应用", @"Force Apply Now")
+               danger:YES
+            onConfirm:^{
+              [weak executeForceApplyReload];
+            }];
+}
+
+- (void)executeForceApplyReload {
+  if (self.forceApplying) return;
+  self.forceApplying = YES;
+  [self.tableView reloadData];
+  [self requestPath:@"/local/model/reload/force"
+             method:@"POST"
+               body:@{}
+            timeout:20
+         completion:^(NSInteger status, NSDictionary *json, NSError *error) {
+           self.forceApplying = NO;
+           if (error || status < 200 || status >= 300 || !json) {
+             NSString *msg = RBModelsLocalizedError(json, error, status);
+             self.statusBannerText = msg;
+             self.statusBannerIsError = YES;
+             [self.tableView reloadData];
+             return;
+           }
+           NSDictionary *reload = RBModelsExtractReloadState(json);
+           if (reload.count) self.reloadState = reload;
+           [self updateBannerFromReloadState];
+           [self.tableView reloadData];
+           [self startReloadPollingIfNeeded];
+         }];
+}
+
+- (void)openBotContextTapped:(UIButton *)sender {
+  NSArray<NSDictionary *> *entries = [self botRouteEntries];
+  if (sender.tag < 0 || sender.tag >= (NSInteger)entries.count) return;
+  NSDictionary *entry = entries[(NSUInteger)sender.tag];
+  RBShowContextForBot(RBModelsAsString(entry[@"id"]) ?: @"main", RBModelsAsString(entry[@"name"]), self);
+}
+
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
   return 6;
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-  if (section == 0) return self.statusBannerText.length ? 2 : 1; // Status / Test Default
+  if (section == 0) {
+    return (self.statusBannerText.length ? 1 : 0) + ([self shouldShowForceApplyRow] ? 1 : 0) + 1;
+  }
   if (section == 1) return 3; // Default profile, effort, fallbacks
   if (section == 2) return (NSInteger)RBModelsScenarioKeys().count;
   if (section == 3) return MAX((NSInteger)[self botRouteEntries].count, 1);
@@ -1992,13 +2064,32 @@ void RBCheckModelOnboardingIfNeeded(void) {
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
   if (indexPath.section == 0) {
-    if (self.statusBannerText.length && indexPath.row == 0) {
+    NSInteger row = indexPath.row;
+    if (self.statusBannerText.length && row == 0) {
       UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
       cell.selectionStyle = UITableViewCellSelectionStyleNone;
       cell.textLabel.text = self.statusBannerText;
       cell.textLabel.numberOfLines = 0;
       cell.textLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
-      cell.textLabel.textColor = self.statusBannerIsError ? UIColor.systemRedColor : UIColor.secondaryLabelColor;
+      cell.textLabel.textColor = self.statusBannerIsError ? RBThemeDanger() : RBThemeTextSecondary();
+      NSString *rStatus = RBModelsAsString(self.reloadState[@"status"]);
+      if (self.forceApplying || [rStatus isEqualToString:@"waiting"] || [rStatus isEqualToString:@"pending"]) {
+        RBContextProgressView *prog = [[RBContextProgressView alloc] initWithFrame:CGRectMake(0, 0, 52, 6)];
+        prog.indeterminate = YES;
+        cell.accessoryView = prog;
+      }
+      return cell;
+    }
+    NSInteger forceRow = self.statusBannerText.length ? 1 : 0;
+    if ([self shouldShowForceApplyRow] && row == forceRow) {
+      UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+      cell.textLabel.text = self.forceApplying
+          ? RBL(@"正在强制应用配置…", @"Force applying…")
+          : RBL(@"立即强制应用", @"Force Apply Now");
+      cell.textLabel.textColor = RBThemeDanger();
+      cell.textLabel.font = RBThemeFont(15.0, UIFontWeightSemibold);
+      cell.textLabel.textAlignment = NSTextAlignmentCenter;
+      cell.accessibilityIdentifier = @"rokbot.models.force-apply";
       return cell;
     }
     UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
@@ -2069,6 +2160,16 @@ void RBCheckModelOnboardingIfNeeded(void) {
     UITableViewCell *cell = RBModelsChoiceCell(entry[@"name"], RBModelsRouteSummary(route, self.profiles, RBIsChinese()));
     cell.detailTextLabel.textColor = custom ? RBThemeAccent() : RBThemeTextSecondary();
     cell.accessibilityIdentifier = [@"rokbot.models.bot-route." stringByAppendingString:entry[@"id"]];
+    UIButton *ctxBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    RBThemeStyleButton(ctxBtn, RBL(@"上下文", @"Context"), NO);
+    ctxBtn.titleLabel.font = RBThemeFont(12.0, UIFontWeightSemibold);
+    ctxBtn.tag = indexPath.row;
+    ctxBtn.accessibilityIdentifier = [@"rokbot.models.bot-context." stringByAppendingString:entry[@"id"]];
+    [ctxBtn sizeToFit];
+    CGRect f = ctxBtn.bounds;
+    ctxBtn.frame = CGRectMake(0, 0, MAX(54.0, f.size.width + 18.0), 28.0);
+    [ctxBtn addTarget:self action:@selector(openBotContextTapped:) forControlEvents:UIControlEventTouchUpInside];
+    cell.accessoryView = ctxBtn;
     return cell;
   }
 
@@ -2159,8 +2260,15 @@ void RBCheckModelOnboardingIfNeeded(void) {
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
   [tableView deselectRowAtIndexPath:indexPath animated:YES];
   if (indexPath.section == 0) {
-    BOOL isTestRow = self.statusBannerText.length ? (indexPath.row == 1) : (indexPath.row == 0);
-    if (isTestRow && self.profiles.count) {
+    BOOL hasBanner = self.statusBannerText.length > 0;
+    BOOL hasForce = [self shouldShowForceApplyRow];
+    NSInteger forceRow = hasBanner ? 1 : 0;
+    NSInteger testRow = (hasBanner ? 1 : 0) + (hasForce ? 1 : 0);
+    if (hasForce && indexPath.row == forceRow) {
+      [self confirmAndForceApplyReload];
+      return;
+    }
+    if (indexPath.row == testRow && self.profiles.count) {
       [self runPreflightTestForProfileId:RBModelsAsString(self.defaultRoute[@"profileId"])
                       candidateOverrides:nil
                                     from:self];

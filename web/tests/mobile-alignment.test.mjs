@@ -10,6 +10,7 @@ import {
   classifySwipeGesture,
   computeDoubleTapScale,
   extractAccountDisplay,
+  formatPhoneContextDetail,
   formatPhoneModelDetail,
   formatPhoneProactiveDetail,
   formatPhoneTasksDetail,
@@ -316,6 +317,16 @@ test('phone Bot Details formatting helpers mirror Android BotProfileCardBridge',
 
   assert.equal(formatPhoneProactiveDetail({ defaults: { enabled: true, mode: 'full' }, bots: {} }, { persona: { labelZh: '执行助理' } }, 'bot-1', true), '已开启 · 完整互动 · 执行助理');
   assert.equal(formatPhoneProactiveDetail({ defaults: { enabled: false, mode: 'full' }, bots: {} }, null, 'bot-1', true), '已关闭');
+
+  assert.equal(formatPhoneContextDetail({ ok: true, usedTokens: 64900, contextWindowTokens: 1000000, usagePercent: 6.5, compaction: { enabled: true, thresholdTokens: 750000 } }, true), '65K / 1.0M (6.5%) · 阈值 750K');
+  assert.equal(formatPhoneContextDetail(null, false), 'View context usage & compaction');
+  assert.deepEqual(resolveBotSubpageBackAction({ infoMode: 'context' }), {
+    nextMode: 'profile',
+    nextReturn: null,
+    shouldClickPaneBack: false,
+    doublePaneBack: false,
+    shouldRefreshProfile: true,
+  });
 });
 
 test('android.css and workspace.css enforce non-clipping Bot Details cards, full hero avatar sizing, and non-overlapping chat header', async () => {
@@ -324,6 +335,7 @@ test('android.css and workspace.css enforce non-clipping Bot Details cards, full
     readFile(path.join(REPO, 'mac/clients/desktop/workspace.css'), 'utf8'),
   ]);
   assert.match(androidCss, /\.rokbot-bot-profile__card\s*\{[^}]*flex:\s*none;/);
+  assert.match(androidCss, /\.rokbot-bot-profile__context-view\s*\{[^}]*flex:\s*none;/);
   assert.match(androidCss, /\.rokbot-bot-profile__hub\s*>\s*\*,\s*[\r\n\s]*html\.rokbot-phone \.rokbot-bot-profile__proactive-view\s*>\s*\*\s*\{[^}]*flex:\s*none;/);
   assert.match(androidCss, /\.rokbot-bot-profile__avatar\s*>\s*\*,[\s\S]*?\.sand-agent-avatar[\s\S]*?width:\s*100% !important;/);
   assert.match(androidCss, /\.sand-prompt-shell:not\(#\\#\):not\(#\\#\):not\(#\\#\):not\(#\\#\)\s*\{[^}]*border:\s*0 !important;[^}]*outline:\s*0 !important;/);

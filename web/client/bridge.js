@@ -428,6 +428,13 @@ window.localBot = Object.freeze({
     return gateway.request(`/local/proactive/history${qs ? `?${qs}` : ''}`, null, timeout(15000), 'GET');
   },
   proactiveTrigger: (agentId, payload) => gateway.request(`/local/proactive/${encodeURIComponent(String(agentId ?? ''))}/trigger`, payload ?? {}, timeout(90000), 'POST'),
+  contextInspect: (agentId, opts) => {
+    const params = new URLSearchParams();
+    params.set('includeItems', opts?.includeItems === false ? '0' : '1');
+    if (opts?.category) params.set('category', String(opts.category));
+    return gateway.request(`/local/context/${encodeURIComponent(String(agentId ?? ''))}?${params.toString()}`, null, timeout(20000), 'GET');
+  },
+  contextCompact: (agentId, payload) => gateway.request(`/local/context/${encodeURIComponent(String(agentId ?? ''))}/compact`, { force: payload?.force !== false }, timeout(300000), 'POST'),
   onTaskProgress: callback => gateway.onChannel('task-progress', callback),
   onAutomations: callback => gateway.onChannel('automations', callback),
 });
@@ -597,6 +604,8 @@ globalThis.RokBotBotProfile?.installBotProfile?.({
   getProactiveSettings: () => window.localBot.proactiveSettingsGet(),
   saveProactiveSettings: payload => window.localBot.proactiveSettingsPut(payload),
   triggerProactive: (id, payload) => window.localBot.proactiveTrigger(id, payload),
+  getContext: (id, opts) => window.localBot.contextInspect(id, opts),
+  compactContext: (id, payload) => window.localBot.contextCompact(id, payload),
   openTaskDrawer: id => tasksProactiveController?.openDrawer?.(id),
   onTaskProgress: cb => window.localBot.onTaskProgress(cb),
   onAutomations: cb => window.localBot.onAutomations(cb),

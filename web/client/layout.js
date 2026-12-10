@@ -489,6 +489,32 @@ function profileStrings() {
     statusTitle: '模型与状态',
     model: '模型',
     usage: '用量',
+    context: '上下文窗口',
+    contextTitle: '上下文窗口',
+    contextUsed: '已用上下文',
+    contextPromptCache: '提示词缓存',
+    contextHit: '命中',
+    contextThreshold: '当前压缩阈值',
+    contextAutoOn: '自动压缩已开启',
+    contextAutoOff: '自动压缩已关闭',
+    contextCompactBtn: '强制压缩上下文',
+    contextCompacting: '压缩中…',
+    contextCompactTitle: '手动强制压缩上下文？',
+    contextCompactNow: '立即压缩',
+    cancel: '取消',
+    close: '关闭',
+    copy: '复制内容',
+    copied: '已复制',
+    contextCompactConfirm: '将忽略自动压缩阈值与空闲等待时间，立即强制压缩当前 Bot 的上下文（如正在运行任务会先中断）。原始对话记录会保留，确定继续吗？',
+    contextCompacted: '上下文已压缩',
+    contextEmpty: '暂无上下文内容，发送消息后可在此查看完整上下文分布。',
+    contextUnsupported: '当前 Host 暂不支持上下文查看',
+    contextCatAll: '全部',
+    contextCatSystem: '系统提示词',
+    contextCatTools: '工具',
+    contextCatToolResults: '工具结果',
+    contextCatConv: '会话内容',
+    contextRemaining: '剩余空间',
     tasks: '任务进度',
     proactive: '主动互动',
     proactiveTitle: '主动互动',
@@ -529,6 +555,32 @@ function profileStrings() {
     statusTitle: 'Model & Status',
     model: 'Model',
     usage: 'Usage',
+    context: 'Context Window',
+    contextTitle: 'Context Window',
+    contextUsed: 'Used Context',
+    contextPromptCache: 'Prompt Cache',
+    contextHit: 'hit',
+    contextThreshold: 'Compaction Threshold',
+    contextAutoOn: 'Auto-compact on',
+    contextAutoOff: 'Auto-compact off',
+    contextCompactBtn: 'Force Compact Context',
+    contextCompacting: 'Compacting…',
+    contextCompactTitle: 'Force Compact Context?',
+    contextCompactNow: 'Compact Now',
+    cancel: 'Cancel',
+    close: 'Close',
+    copy: 'Copy',
+    copied: 'Copied',
+    contextCompactConfirm: 'Force compact this Bot\'s context immediately (interrupting an active run if needed)? Original transcript is preserved.',
+    contextCompacted: 'Context compacted',
+    contextEmpty: 'No context captured yet. Send a message to inspect the live context window.',
+    contextUnsupported: 'Context inspector unavailable on this Host',
+    contextCatAll: 'All',
+    contextCatSystem: 'System',
+    contextCatTools: 'Tools',
+    contextCatToolResults: 'Tool Results',
+    contextCatConv: 'Conversation',
+    contextRemaining: 'Remaining',
     tasks: 'Task Progress',
     proactive: 'Proactive Interaction',
     proactiveTitle: 'Proactive Interaction',
@@ -639,6 +691,21 @@ export function formatPhoneUsageDetail(usageRes, zh = true) {
     : `Today ${tokText} tokens · ${requests} ${requests === 1 ? 'request' : 'requests'}`;
 }
 
+/** Formats the Context Window row subtitle for the phone Bot Details hub. */
+export function formatPhoneContextDetail(ctx, zh = true) {
+  if (!ctx || ctx.ok === false) {
+    return zh ? '查看上下文长度与压缩策略' : 'View context usage & compaction';
+  }
+  const used = formatCompactCount(ctx.usedTokens || 0).toUpperCase();
+  const cap = ctx.contextWindowTokens > 0 ? formatCompactCount(ctx.contextWindowTokens).toUpperCase() : '';
+  const pct = ctx.contextWindowTokens > 0 ? `${ctx.usagePercent ?? 0}%` : '';
+  const th = ctx.compaction?.enabled && ctx.compaction?.thresholdTokens > 0
+    ? `${zh ? '阈值' : 'Limit'} ${formatCompactCount(ctx.compaction.thresholdTokens).toUpperCase()}`
+    : '';
+  const main = cap ? `${used} / ${cap}${pct ? ` (${pct})` : ''}` : `${used} tokens`;
+  return th ? `${main} · ${th}` : main;
+}
+
 /** Formats the Task Progress row subtitle for the phone Bot Details hub (matching Android BotProfileCardBridge). */
 export function formatPhoneTasksDetail(snap, zh = true) {
   if (!snap || typeof snap !== 'object') {
@@ -733,6 +800,8 @@ function getAgentProfileEntry(agentId) {
       taskSnap: null,
       modelRes: null,
       usageRes: null,
+      contextRes: null,
+      contextCategory: 'all',
       proactiveAll: null,
       proactiveBot: null,
       loadedFor: '',
@@ -813,9 +882,10 @@ function refreshBotProfileData(agentId) {
     api.getAutomations?.(agentId).catch(() => null),
     api.getModelConfig?.().catch(() => null),
     api.getUsage?.(agentId).catch(() => null),
+    globalThis.window?.localBot?.contextInspect?.(agentId, { includeItems: false }).catch(() => null),
     globalThis.window?.localBot?.tasksGet?.(agentId).catch(() => null),
     globalThis.window?.localBot?.proactiveSettingsGet?.().catch(() => null),
-  ]).then(([agentRes, wfRes, modelRes, usageRes, taskRes, proactiveRes]) => {
+  ]).then(([agentRes, wfRes, modelRes, usageRes, contextRes, taskRes, proactiveRes]) => {
     const agentObj = agentRes?.agent ?? agentRes;
     if (typeof agentObj?.notifyOnUpdatesEnabled === 'boolean') {
       entry.notify = agentObj.notifyOnUpdatesEnabled;
@@ -825,6 +895,7 @@ function refreshBotProfileData(agentId) {
     if (list) entry.activeRoutines = countActiveRoutines(list);
     if (modelRes) entry.modelRes = modelRes;
     if (usageRes) entry.usageRes = usageRes;
+    if (contextRes?.ok) entry.contextRes = contextRes;
     if (taskRes?.snapshot) {
       entry.taskSnap = taskRes.snapshot;
       entry.openTasks = countCurrentTasksSnapshot(taskRes.snapshot);
@@ -911,11 +982,23 @@ function openPhoneSettingsTarget(target, sectionTitle = '') {
 function openInfoSubpage(mode, { focusName = false } = {}) {
   const pane = document.querySelector('.sand-info-pane[data-open="true"]');
   if (!pane) return;
-  if (mode === 'proactive') {
-    phone.infoMode = 'proactive';
+  if (mode === 'proactive' || mode === 'context') {
+    phone.infoMode = mode;
     phone.infoReturn = null;
     document.documentElement.classList.add('rokbot-bot-profile-open');
     syncSubpageClasses();
+    if (mode === 'context') {
+      const agentId = phone.agent || currentAgentId();
+      const fn = globalThis.window?.localBot?.contextInspect;
+      if (agentId && typeof fn === 'function') {
+        void fn(agentId, { includeItems: true }).then(res => {
+          if (res?.ok) {
+            getAgentProfileEntry(agentId).contextRes = res;
+            renderBotProfile();
+          }
+        }).catch(() => {});
+      }
+    }
     renderBotProfile();
     return;
   }
@@ -1017,6 +1100,13 @@ function ensureBotProfile(inner) {
           <span class="rokbot-bot-profile__row-stack">
             <span class="rokbot-bot-profile__row-title" data-profile-label="usage"></span>
             <span class="rokbot-bot-profile__row-sub" data-profile-meta="usage"></span>
+          </span>
+          <span class="rokbot-bot-profile__row-right">${CHEVRON_ICON}</span>
+        </button>
+        <button type="button" class="rokbot-bot-profile__row" data-profile-action="context">
+          <span class="rokbot-bot-profile__row-stack">
+            <span class="rokbot-bot-profile__row-title" data-profile-label="context"></span>
+            <span class="rokbot-bot-profile__row-sub" data-profile-meta="context"></span>
           </span>
           <span class="rokbot-bot-profile__row-right">${CHEVRON_ICON}</span>
         </button>
@@ -1146,10 +1236,54 @@ function ensureBotProfile(inner) {
         </button>
       </div>
     </div>
+    <div class="rokbot-bot-profile__context-view" hidden>
+      <div class="rokbot-bot-profile__topbar">
+        <button type="button" class="rokbot-bot-profile__icon-btn rokbot-bot-profile__context-back">${BACK_ICON}</button>
+        <h2 class="rokbot-bot-profile__proactive-title" data-profile-label="contextTitle"></h2>
+      </div>
+      <div class="rokbot-bot-profile__card rokbot-bot-profile__context-card">
+        <div class="rokbot-bot-profile__context-head">
+          <span class="rokbot-bot-profile__context-model" data-mobile-context="model">—</span>
+          <span class="rokbot-bot-profile__context-health" data-mobile-context="health">—</span>
+        </div>
+        <div class="rokbot-bot-profile__context-hero">
+          <strong data-mobile-context="used">0</strong>
+          <span data-mobile-context="cap"> / —</span>
+        </div>
+        <div class="rokbot-bot-profile__context-sub" data-mobile-context="sub"></div>
+        <div class="rokbot-bot-profile__context-treemap" data-mobile-context="treemap"></div>
+        <div class="rokbot-bot-profile__context-bar-wrap">
+          <div class="rokbot-bot-profile__context-bar" data-mobile-context="bar">
+            <span class="rokbot-bot-profile__context-seg--system" data-mobile-seg="system"></span>
+            <span class="rokbot-bot-profile__context-seg--tools" data-mobile-seg="tools"></span>
+            <span class="rokbot-bot-profile__context-seg--results" data-mobile-seg="tool_results"></span>
+            <span class="rokbot-bot-profile__context-seg--conv" data-mobile-seg="conversation"></span>
+          </div>
+          <span class="rokbot-bot-profile__context-tick" data-mobile-context="tick" hidden></span>
+        </div>
+        <div class="rokbot-bot-profile__context-legend" data-mobile-context="legend"></div>
+        <div class="rokbot-bot-profile__context-threshold" data-mobile-context="threshold"></div>
+        <div class="rokbot-bot-profile__proactive-actions">
+          <button type="button" class="rokbot-bot-profile__pill rokbot-bot-profile__pill--primary" data-mobile-context="compact"></button>
+          <span class="rokbot-bot-profile__proactive-status" data-mobile-context="status"></span>
+        </div>
+      </div>
+      <div class="rokbot-bot-profile__card rokbot-bot-profile__context-card">
+        <div class="rokbot-bot-profile__context-tabs" role="tablist">
+          <button type="button" class="rokbot-bot-profile__context-tab" data-mobile-context-cat="all" aria-pressed="true"></button>
+          <button type="button" class="rokbot-bot-profile__context-tab" data-mobile-context-cat="system" aria-pressed="false"></button>
+          <button type="button" class="rokbot-bot-profile__context-tab" data-mobile-context-cat="tools" aria-pressed="false"></button>
+          <button type="button" class="rokbot-bot-profile__context-tab" data-mobile-context-cat="tool_results" aria-pressed="false"></button>
+          <button type="button" class="rokbot-bot-profile__context-tab" data-mobile-context-cat="conversation" aria-pressed="false"></button>
+        </div>
+        <div class="rokbot-bot-profile__context-items" data-mobile-context="items"></div>
+      </div>
+    </div>
   `;
 
   root.querySelector('.rokbot-bot-profile__back').addEventListener('click', closeInfoPane);
   root.querySelector('.rokbot-bot-profile__proactive-back').addEventListener('click', () => popBotSubpageToHub());
+  root.querySelector('.rokbot-bot-profile__context-back').addEventListener('click', () => popBotSubpageToHub());
   root.querySelector('.rokbot-bot-profile__more').addEventListener('click', () => {
     const controls = [...document.querySelectorAll('.sand-chat-header__controls button:not(.rokbot-chat-more-btn)')];
     if (controls.length >= 2) { triggerClick(controls[1]); return; }
@@ -1240,6 +1374,136 @@ function ensureBotProfile(inner) {
       if (mStatus) mStatus.textContent = String(err?.message || '');
     }).finally(() => { mTest.disabled = false; });
   });
+  const openMobileContextSheet = ({ title, meta = '', body = '', danger = false, confirmLabel = '', onConfirm = null, copyText = '' }) => {
+    if (typeof document.createElement !== 'function') {
+      if (typeof onConfirm === 'function') onConfirm();
+      return;
+    }
+    const host = root || document.body;
+    host.querySelector?.('.rokbot-bot-profile__ctx-sheet-backdrop')?.remove?.();
+    const s = profileStrings();
+    const backdrop = document.createElement('div');
+    backdrop.className = 'rokbot-bot-profile__ctx-sheet-backdrop';
+    const sheet = document.createElement('div');
+    sheet.className = 'rokbot-bot-profile__ctx-sheet';
+    sheet.setAttribute('role', 'dialog');
+    sheet.setAttribute('aria-modal', 'true');
+
+    const handle = document.createElement('div');
+    handle.className = 'rokbot-bot-profile__ctx-sheet-handle';
+    sheet.append(handle);
+
+    const h = document.createElement('div');
+    h.className = 'rokbot-bot-profile__ctx-sheet-title';
+    h.textContent = title || '';
+    sheet.append(h);
+
+    if (meta) {
+      const m = document.createElement('div');
+      m.className = 'rokbot-bot-profile__ctx-sheet-meta';
+      m.textContent = meta;
+      sheet.append(m);
+    }
+
+    const bodyEl = document.createElement(onConfirm ? 'p' : 'pre');
+    bodyEl.className = onConfirm ? 'rokbot-bot-profile__ctx-sheet-msg' : 'rokbot-bot-profile__ctx-sheet-body';
+    bodyEl.textContent = body || '';
+    sheet.append(bodyEl);
+
+    const actions = document.createElement('div');
+    actions.className = 'rokbot-bot-profile__ctx-sheet-actions';
+    const closeSheet = () => backdrop.remove?.();
+
+    if (onConfirm) {
+      const cancelBtn = document.createElement('button');
+      cancelBtn.type = 'button';
+      cancelBtn.className = 'rokbot-bot-profile__pill';
+      cancelBtn.textContent = s.cancel;
+      cancelBtn.addEventListener('click', closeSheet);
+      const okBtn = document.createElement('button');
+      okBtn.type = 'button';
+      okBtn.className = `rokbot-bot-profile__pill ${danger ? 'rokbot-bot-profile__pill--danger' : 'rokbot-bot-profile__pill--primary'}`;
+      okBtn.textContent = confirmLabel || s.contextCompactNow;
+      okBtn.addEventListener('click', () => {
+        closeSheet();
+        onConfirm();
+      });
+      actions.append(cancelBtn, okBtn);
+    } else {
+      const closeBtn = document.createElement('button');
+      closeBtn.type = 'button';
+      closeBtn.className = 'rokbot-bot-profile__pill';
+      closeBtn.textContent = s.close;
+      closeBtn.addEventListener('click', closeSheet);
+      const copyBtn = document.createElement('button');
+      copyBtn.type = 'button';
+      copyBtn.className = 'rokbot-bot-profile__pill rokbot-bot-profile__pill--primary';
+      copyBtn.textContent = s.copy;
+      copyBtn.addEventListener('click', () => {
+        const payload = copyText || body || '';
+        try { globalThis.navigator?.clipboard?.writeText?.(payload); } catch {}
+        copyBtn.textContent = s.copied;
+        setTimeout(() => { copyBtn.textContent = s.copy; }, 1200);
+      });
+      actions.append(closeBtn, copyBtn);
+    }
+
+    sheet.append(actions);
+    backdrop.append(sheet);
+    backdrop.addEventListener('click', ev => { if (ev.target === backdrop) closeSheet(); });
+    host.append(backdrop);
+  };
+
+  const mCompact = root.querySelector('[data-mobile-context="compact"]');
+  const mCompactStatus = root.querySelector('[data-mobile-context="status"]');
+  mCompact?.addEventListener('click', () => {
+    const agentId = phone.agent || currentAgentId();
+    const compactFn = globalThis.window?.localBot?.contextCompact;
+    const inspectFn = globalThis.window?.localBot?.contextInspect;
+    const s = profileStrings();
+    if (!agentId || typeof compactFn !== 'function') {
+      if (mCompactStatus) mCompactStatus.textContent = s.contextUnsupported;
+      return;
+    }
+    if (mCompact.disabled) return;
+    const runCompact = () => {
+      mCompact.disabled = true;
+      if (mCompactStatus) mCompactStatus.textContent = s.contextCompacting;
+      void compactFn(agentId, { force: true }).then(res => {
+        if (mCompactStatus) mCompactStatus.textContent = res?.message || s.contextCompacted;
+        if (res?.snapshot?.ok) {
+          getAgentProfileEntry(agentId).contextRes = res.snapshot;
+          renderBotProfile();
+          return null;
+        }
+        return typeof inspectFn === 'function'
+          ? inspectFn(agentId, { includeItems: true }).then(fresh => {
+              if (fresh?.ok) {
+                getAgentProfileEntry(agentId).contextRes = fresh;
+                renderBotProfile();
+              }
+            })
+          : null;
+      }).catch(err => {
+        if (mCompactStatus) mCompactStatus.textContent = String(err?.message || '');
+      }).finally(() => { mCompact.disabled = false; });
+    };
+    openMobileContextSheet({
+      title: s.contextCompactTitle,
+      body: s.contextCompactConfirm,
+      confirmLabel: s.contextCompactNow,
+      danger: true,
+      onConfirm: runCompact,
+    });
+  });
+  for (const tab of root.querySelectorAll('[data-mobile-context-cat]')) {
+    tab?.addEventListener('click', () => {
+      const agentId = phone.agent || currentAgentId();
+      if (!agentId) return;
+      getAgentProfileEntry(agentId).contextCategory = tab.getAttribute('data-mobile-context-cat') || 'all';
+      renderBotProfile();
+    });
+  }
   const notifySwitch = root.querySelector('[data-profile-toggle="notify"]');
   notifySwitch.addEventListener('click', () => {
     const agentId = phone.agent || currentAgentId();
@@ -1317,6 +1581,7 @@ function renderBotProfile() {
   const root = ensureBotProfile(inner);
   const showHub = phone.infoMode === 'profile'
     || phone.infoMode === 'proactive'
+    || phone.infoMode === 'context'
     || (phone.infoMode === 'library' && phone.libraryDialogSeen);
   document.documentElement.classList.toggle('rokbot-bot-profile-open', showHub);
   syncSubpageClasses();
@@ -1325,21 +1590,27 @@ function renderBotProfile() {
 
   const hubEl = root.querySelector('.rokbot-bot-profile__hub');
   const proactiveEl = root.querySelector('.rokbot-bot-profile__proactive-view');
+  const contextEl = root.querySelector('.rokbot-bot-profile__context-view');
   const showProactiveView = phone.infoMode === 'proactive';
-  if (hubEl) hubEl.hidden = showProactiveView;
+  const showContextView = phone.infoMode === 'context';
+  if (hubEl) hubEl.hidden = showProactiveView || showContextView;
   if (proactiveEl) proactiveEl.hidden = !showProactiveView;
+  if (contextEl) contextEl.hidden = !showContextView;
 
   const s = profileStrings();
   const zh = isZhLocale();
   const title = document.querySelector('.sand-chat-header__title')?.textContent?.trim() || 'Bot';
   setAttr(root.querySelector('.rokbot-bot-profile__back'), 'aria-label', s.back);
   setAttr(root.querySelector('.rokbot-bot-profile__proactive-back'), 'aria-label', s.back);
+  setAttr(root.querySelector('.rokbot-bot-profile__context-back'), 'aria-label', s.back);
   setAttr(root.querySelector('.rokbot-bot-profile__more'), 'aria-label', s.more);
   setText(root.querySelector('.rokbot-bot-profile__name'), title);
   setText(root.querySelector('.rokbot-bot-profile__edit'), s.edit);
   setText(root.querySelector('[data-profile-label="statusTitle"]'), s.statusTitle);
   setText(root.querySelector('[data-profile-label="model"]'), s.model);
   setText(root.querySelector('[data-profile-label="usage"]'), s.usage);
+  setText(root.querySelector('[data-profile-label="context"]'), s.context);
+  setText(root.querySelector('[data-profile-label="contextTitle"]'), s.contextTitle);
   setText(root.querySelector('[data-profile-label="tasks"]'), s.tasks);
   setText(root.querySelector('[data-profile-label="proactive"]'), s.proactive);
   setText(root.querySelector('[data-profile-label="proactiveTitle"]'), s.proactiveTitle);
@@ -1445,6 +1716,11 @@ function renderBotProfile() {
     entry?.usageRes ? formatPhoneUsageDetail(entry.usageRes, zh) : (zh ? '加载中…' : 'Loading…'),
   );
   setText(
+    root.querySelector('[data-profile-meta="context"]'),
+    formatPhoneContextDetail(entry?.contextRes, zh),
+  );
+  renderMobileContextView(root, entry, s, zh);
+  setText(
     root.querySelector('[data-profile-meta="tasks"]'),
     formatPhoneTasksDetail(entry?.taskSnap, zh),
   );
@@ -1485,6 +1761,227 @@ function renderBotProfile() {
   if (mQuietEnd && mQuietEnd.dataset.dirty !== '1') mQuietEnd.value = botCfg.quietHours?.end || defQ.end || '08:00';
   const mQuietTimes = root.querySelector('[data-mobile-proactive="quietTimes"]');
   if (mQuietTimes && mQuietMode) mQuietTimes.hidden = mQuietMode.value !== 'custom';
+}
+
+function renderMobileContextView(root, entry, s, zh) {
+  if (!root) return;
+  const ctx = entry?.contextRes;
+  const fmtTok = n => {
+    const v = Number(n) || 0;
+    if (v <= 0) return '0';
+    if (v < 1000) return String(Math.round(v));
+    if (v < 1e6) return `${(v / 1e3).toFixed(v >= 1e5 ? 0 : 1).replace(/\.0$/, '')}K`;
+    return `${(v / 1e6).toFixed(1).replace(/\.0$/, '')}M`;
+  };
+  const healthMap = zh
+    ? { healthy: '健康', elevated: '偏高', near_threshold: '接近阈值', over_threshold: '超过阈值', unknown: '未知' }
+    : { healthy: 'Healthy', elevated: 'Elevated', near_threshold: 'Near limit', over_threshold: 'Over limit', unknown: 'Unknown' };
+  const thSrcMap = zh
+    ? { model: '模型单独阈值', percent: '全局百分比', absolute: '全局固定阈值', 'default-90%': '默认 90%', disabled: '已关闭' }
+    : { model: 'Model override', percent: 'Global %', absolute: 'Global fixed', 'default-90%': 'Default 90%', disabled: 'Disabled' };
+
+  setText(root.querySelector('[data-mobile-context="compact"]'), s.contextCompactBtn);
+  const catLabels = {
+    all: s.contextCatAll,
+    system: s.contextCatSystem,
+    tools: s.contextCatTools,
+    tool_results: s.contextCatToolResults,
+    conversation: s.contextCatConv,
+  };
+  const activeCat = entry?.contextCategory || 'all';
+  for (const tab of root.querySelectorAll('[data-mobile-context-cat]')) {
+    const k = tab.getAttribute('data-mobile-context-cat') || 'all';
+    setText(tab, catLabels[k] || k);
+    setAttr(tab, 'aria-pressed', String(k === activeCat));
+  }
+
+  if (!ctx || ctx.ok === false) {
+    setText(root.querySelector('[data-mobile-context="model"]'), s.contextEmpty);
+    setText(root.querySelector('[data-mobile-context="health"]'), '—');
+    setText(root.querySelector('[data-mobile-context="used"]'), '—');
+    setText(root.querySelector('[data-mobile-context="cap"]'), '');
+    setText(root.querySelector('[data-mobile-context="sub"]'), '');
+    setText(root.querySelector('[data-mobile-context="legend"]'), '');
+    setText(root.querySelector('[data-mobile-context="threshold"]'), '');
+    const itemsHost = root.querySelector('[data-mobile-context="items"]');
+    if (itemsHost) itemsHost.textContent = '';
+    return;
+  }
+
+  const modelStr = ctx.providerName && ctx.model ? `${ctx.providerName} / ${ctx.model}` : (ctx.model || '—');
+  setText(root.querySelector('[data-mobile-context="model"]'), modelStr);
+  setText(root.querySelector('[data-mobile-context="health"]'), healthMap[ctx.health] || healthMap.unknown);
+  setText(root.querySelector('[data-mobile-context="used"]'), fmtTok(ctx.usedTokens));
+  setText(root.querySelector('[data-mobile-context="cap"]'), ctx.contextWindowTokens > 0 ? ` / ${fmtTok(ctx.contextWindowTokens)} tokens` : ' tokens');
+
+  const subParts = [];
+  if (ctx.contextWindowTokens > 0) subParts.push(`${zh ? '已用' : 'Used'} ${ctx.usagePercent ?? 0}%`);
+  if (ctx.promptCache?.supported || ctx.promptCache?.cacheReadTokens > 0) {
+    subParts.push(`${s.contextPromptCache} ${ctx.promptCache.hitRatePercent ?? 0}% ${s.contextHit}`);
+  }
+  setText(root.querySelector('[data-mobile-context="sub"]'), subParts.join(' · '));
+
+  const bd = ctx.breakdown || {};
+  const total = Math.max(1, ctx.contextWindowTokens || ((bd.systemTokens || 0) + (bd.toolsTokens || 0) + (bd.toolResultsTokens || 0) + (bd.conversationTokens || 0)));
+  for (const [segKey, val] of [
+    ['system', bd.systemTokens],
+    ['tools', bd.toolsTokens],
+    ['tool_results', bd.toolResultsTokens],
+    ['conversation', bd.conversationTokens],
+  ]) {
+    const el = root.querySelector(`[data-mobile-seg="${segKey}"]`);
+    if (el?.style) el.style.width = `${Math.max(0, Math.min(100, ((Number(val) || 0) / total) * 100)).toFixed(2)}%`;
+  }
+  const comp = ctx.compaction || {};
+  const tickEl = root.querySelector('[data-mobile-context="tick"]');
+  if (tickEl?.style) {
+    if (comp.enabled && comp.thresholdTokens > 0 && total > 0) {
+      const pct = Math.max(0, Math.min(100, (Number(comp.thresholdTokens) / total) * 100));
+      tickEl.hidden = false;
+      tickEl.style.left = `${pct.toFixed(1)}%`;
+      tickEl.setAttribute('data-label', `${zh ? '阈值' : 'Limit'} ${fmtTok(comp.thresholdTokens)}`);
+    } else {
+      tickEl.hidden = true;
+    }
+  }
+  const treemapHost = root.querySelector('[data-mobile-context="treemap"]');
+  if (treemapHost && typeof document.createElement === 'function' && typeof treemapHost.replaceChildren === 'function') {
+    const usedVal = Math.max(0, (bd.systemTokens || 0) + (bd.toolsTokens || 0) + (bd.toolResultsTokens || 0) + (bd.conversationTokens || 0));
+    const remVal = Math.max(0, Number(bd.remainingTokens) || 0);
+    const usedPct = total > 0 ? Math.min(100, Math.max(usedVal > 0 ? 30 : 0, Math.round((usedVal / total) * 100))) : 0;
+    const leftCol = document.createElement('div');
+    leftCol.className = 'rokbot-bot-profile__context-treemap-left';
+    leftCol.style.flex = usedVal > 0 ? `0 0 ${remVal > 0 ? Math.min(82, usedPct) : 100}%` : '0 0 0%';
+    for (const [catKey, catLbl, catTok] of [
+      ['system', s.contextCatSystem, bd.systemTokens],
+      ['tools', s.contextCatTools, bd.toolsTokens],
+      ['tool_results', s.contextCatToolResults, bd.toolResultsTokens],
+      ['conversation', s.contextCatConv, bd.conversationTokens],
+    ].filter(([, , v]) => Number(v) > 0)) {
+      const tile = document.createElement('button');
+      tile.type = 'button';
+      tile.className = `rokbot-bot-profile__context-tile rokbot-bot-profile__context-tile--${catKey}`;
+      if (usedVal > 0) tile.style.flexGrow = String(Math.max(1, Math.round((Number(catTok) / usedVal) * 100)));
+      const tl = document.createElement('span');
+      tl.textContent = catLbl;
+      const tv = document.createElement('strong');
+      tv.textContent = fmtTok(catTok);
+      tile.append(tl, tv);
+      tile.addEventListener('click', () => {
+        entry.contextCategory = entry.contextCategory === catKey ? 'all' : catKey;
+        renderBotProfile();
+      });
+      leftCol.append(tile);
+    }
+    const remTile = document.createElement('button');
+    remTile.type = 'button';
+    remTile.className = 'rokbot-bot-profile__context-tile rokbot-bot-profile__context-tile--remaining';
+    const rl = document.createElement('span');
+    rl.textContent = s.contextRemaining;
+    const rv = document.createElement('strong');
+    rv.textContent = fmtTok(remVal);
+    remTile.append(rl, rv);
+    remTile.addEventListener('click', () => {
+      entry.contextCategory = 'all';
+      renderBotProfile();
+    });
+    treemapHost.replaceChildren(...(usedVal > 0 && remVal > 0 ? [leftCol, remTile] : usedVal > 0 ? [leftCol] : [remTile]));
+  }
+  setText(root.querySelector('[data-mobile-context="legend"]'), [
+    `${s.contextCatSystem} ${fmtTok(bd.systemTokens)}`,
+    `${s.contextCatTools} ${fmtTok(bd.toolsTokens)}`,
+    `${s.contextCatToolResults} ${fmtTok(bd.toolResultsTokens)}`,
+    `${s.contextCatConv} ${fmtTok(bd.conversationTokens)}`,
+    `${s.contextRemaining} ${fmtTok(bd.remainingTokens)}`,
+  ].join(' · '));
+
+  const thText = !comp.enabled
+    ? `${s.contextThreshold}: ${s.contextAutoOff}`
+    : comp.thresholdTokens > 0
+      ? `${s.contextThreshold}: ${fmtTok(comp.thresholdTokens)} (${thSrcMap[comp.thresholdSource] || comp.thresholdSource || ''}) · ${s.contextAutoOn}`
+      : `${s.contextThreshold}: —`;
+  setText(root.querySelector('[data-mobile-context="threshold"]'), thText);
+
+  const catColorMap = { system: '#9333ea', tools: '#0ea5e9', tool_results: '#ea580c', conversation: '#4f46e5' };
+  const itemsHost = root.querySelector('[data-mobile-context="items"]');
+  if (itemsHost && typeof document.createElement === 'function') {
+    const allItems = Array.isArray(ctx.items) ? ctx.items : [];
+    const visible = activeCat === 'all' ? allItems : allItems.filter(it => it?.category === activeCat);
+    const nodes = visible.slice(0, 60).map(it => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'rokbot-bot-profile__context-item';
+      const top = document.createElement('div');
+      top.className = 'rokbot-bot-profile__context-item-top';
+      const dot = document.createElement('span');
+      dot.className = 'rokbot-bot-profile__context-item-dot';
+      dot.style.background = catColorMap[it.category] || '#4f46e5';
+      const tSpan = document.createElement('span');
+      tSpan.className = 'rokbot-bot-profile__context-item-title';
+      tSpan.textContent = it.title || it.category || '';
+      const tokSpan = document.createElement('span');
+      tokSpan.className = 'rokbot-bot-profile__context-item-tok';
+      tokSpan.textContent = `${fmtTok(it.tokens)} tok`;
+      top.append(dot, tSpan, tokSpan);
+      btn.append(top);
+      if (it.preview || it.content) {
+        const prev = document.createElement('div');
+        prev.className = 'rokbot-bot-profile__context-item-preview';
+        prev.textContent = String(it.preview || it.content || '').slice(0, 140);
+        btn.append(prev);
+      }
+      btn.addEventListener('click', () => {
+        const host = root || document.body;
+        host.querySelector?.('.rokbot-bot-profile__ctx-sheet-backdrop')?.remove?.();
+        const backdrop = document.createElement('div');
+        backdrop.className = 'rokbot-bot-profile__ctx-sheet-backdrop';
+        const sheet = document.createElement('div');
+        sheet.className = 'rokbot-bot-profile__ctx-sheet';
+        sheet.setAttribute('role', 'dialog');
+        sheet.setAttribute('aria-modal', 'true');
+        const handle = document.createElement('div');
+        handle.className = 'rokbot-bot-profile__ctx-sheet-handle';
+        const h = document.createElement('div');
+        h.className = 'rokbot-bot-profile__ctx-sheet-title';
+        h.textContent = it.title || it.category || s.contextTitle;
+        const m = document.createElement('div');
+        m.className = 'rokbot-bot-profile__ctx-sheet-meta';
+        m.textContent = `${it.category || ''} · ${fmtTok(it.tokens)} tokens`;
+        const pre = document.createElement('pre');
+        pre.className = 'rokbot-bot-profile__ctx-sheet-body';
+        pre.textContent = it.content || it.preview || '';
+        const actions = document.createElement('div');
+        actions.className = 'rokbot-bot-profile__ctx-sheet-actions';
+        const closeBtn = document.createElement('button');
+        closeBtn.type = 'button';
+        closeBtn.className = 'rokbot-bot-profile__pill';
+        closeBtn.textContent = s.close;
+        closeBtn.addEventListener('click', () => backdrop.remove?.());
+        const copyBtn = document.createElement('button');
+        copyBtn.type = 'button';
+        copyBtn.className = 'rokbot-bot-profile__pill rokbot-bot-profile__pill--primary';
+        copyBtn.textContent = s.copy;
+        copyBtn.addEventListener('click', () => {
+          try { globalThis.navigator?.clipboard?.writeText?.(pre.textContent); } catch {}
+          copyBtn.textContent = s.copied;
+          setTimeout(() => { copyBtn.textContent = s.copy; }, 1200);
+        });
+        actions.append(closeBtn, copyBtn);
+        sheet.append(handle, h, m, pre, actions);
+        backdrop.append(sheet);
+        backdrop.addEventListener('click', ev => { if (ev.target === backdrop) backdrop.remove?.(); });
+        host.append(backdrop);
+      });
+      return btn;
+    });
+    if (nodes.length) itemsHost.replaceChildren(...nodes);
+    else {
+      const empty = document.createElement('div');
+      empty.className = 'rokbot-bot-profile__context-empty';
+      empty.textContent = s.contextEmpty;
+      itemsHost.replaceChildren(empty);
+    }
+  }
 }
 
 const SETTINGS_ICONS = {

@@ -31,6 +31,7 @@ public final class BotProfileCardBridge {
 
     static final String ACTION_MODEL = "model";
     static final String ACTION_USAGE = "usage";
+    static final String ACTION_CONTEXT = "context";
     static final String ACTION_TASKS = "tasks";
     static final String ACTION_PROACTIVE = "proactive";
 
@@ -118,11 +119,11 @@ public final class BotProfileCardBridge {
 
         if (!paired) {
             String notPaired = zh ? "未配对" : "Not paired";
-            JSONObject payload = buildProfilePayload(notPaired, notPaired, notPaired, notPaired, zh);
+            JSONObject payload = buildProfilePayload(notPaired, notPaired, notPaired, notPaired, notPaired, zh);
             return new BridgeResponse(200, payload.toString());
         }
 
-        // Fetch model, usage, task progress, and proactive settings in parallel so the card paints promptly.
+        // Fetch model, usage, context, task progress, and proactive settings in parallel so the card paints promptly.
         final JSONObject[] usageHolder = new JSONObject[1];
         final int[] usageErr = new int[1];
         Thread usageThread = new Thread(() -> {
@@ -142,6 +143,20 @@ public final class BotProfileCardBridge {
             }
         }, "RokBotCardUsage");
         usageThread.start();
+
+        final BotContextModel.ContextSnapshot[] contextHolder = new BotContextModel.ContextSnapshot[1];
+        final int[] contextErr = new int[1];
+        Thread contextThread = new Thread(() -> {
+            try {
+                JSONObject res = HostApiClient.getAgentContext(context, agentId, false);
+                contextHolder[0] = BotContextModel.parseSnapshot(res);
+            } catch (HostApiClient.ApiException ae) {
+                contextErr[0] = ae.statusCode;
+            } catch (Throwable t) {
+                contextErr[0] = -1;
+            }
+        }, "RokBotCardContext");
+        contextThread.start();
 
         final TaskProgressModel.AgentProgressSnapshot[] tasksHolder = new TaskProgressModel.AgentProgressSnapshot[1];
         final int[] tasksErr = new int[1];
@@ -182,14 +197,16 @@ public final class BotProfileCardBridge {
 
         long deadlineMs = System.currentTimeMillis() + PARALLEL_FETCH_TIMEOUT_MS;
         joinThreadBounded(usageThread, deadlineMs);
+        joinThreadBounded(contextThread, deadlineMs);
         joinThreadBounded(tasksThread, deadlineMs);
         joinThreadBounded(proactiveThread, deadlineMs);
 
         String modelDetail = formatModelDetail(modelConfig, agentId, modelErr, zh);
         String usageDetail = formatUsageDetail(usageHolder[0], usageErr[0], zh);
+        String contextDetail = formatContextDetail(contextHolder[0], contextErr[0], zh);
         String tasksDetail = formatTasksDetail(tasksHolder[0], tasksErr[0], zh);
         String proactiveDetail = formatProactiveDetail(proactiveHolder[0], agentId, proactiveErr[0], zh);
-        JSONObject payload = buildProfilePayload(modelDetail, usageDetail, tasksDetail, proactiveDetail, zh);
+        JSONObject payload = buildProfilePayload(modelDetail, usageDetail, contextDetail, tasksDetail, proactiveDetail, zh);
         return new BridgeResponse(200, payload.toString());
     }
 
@@ -291,6 +308,10 @@ public final class BotProfileCardBridge {
                     intent = new Intent(launcher, UsageActivity.class);
                     intent.putExtra(UsageActivity.EXTRA_RANGE, "today");
                     if (!req.agentId.isEmpty()) intent.putExtra(UsageActivity.EXTRA_AGENT_ID, req.agentId);
+                } else if (ACTION_CONTEXT.equals(req.action)) {
+                    intent = new Intent(launcher, BotContextActivity.class);
+                    if (!req.agentId.isEmpty()) intent.putExtra(BotContextActivity.EXTRA_AGENT_ID, req.agentId);
+                    if (!req.agentName.isEmpty()) intent.putExtra(BotContextActivity.EXTRA_AGENT_NAME, req.agentName);
                 } else if (ACTION_TASKS.equals(req.action)) {
                     intent = new Intent(launcher, TaskProgressActivity.class);
                     if (!req.agentId.isEmpty()) intent.putExtra(TaskProgressActivity.EXTRA_AGENT_ID, req.agentId);
@@ -360,6 +381,7 @@ public final class BotProfileCardBridge {
     static String resolveActionTarget(String action) {
         if (ACTION_MODEL.equals(action)) return "ModelsActivity";
         if (ACTION_USAGE.equals(action)) return "UsageActivity";
+        if (ACTION_CONTEXT.equals(action)) return "BotContextActivity";
         if (ACTION_TASKS.equals(action)) return "TaskProgressActivity";
         if (ACTION_PROACTIVE.equals(action)) return "ProactiveSettingsActivity";
         return null;
@@ -585,6 +607,10 @@ public final class BotProfileCardBridge {
         return prefix + " · " + modeText + " · " + personaText;
     }
 
+    static String formatContextDetail(BotContextModel.ContextSnapshot snap, int errorStatusCode, boolean zh) {
+        return BotContextModel.formatCardDetail(snap, errorStatusCode, zh);
+    }
+
     static JSONObject buildProfilePayload(
             String modelDetail,
             String usageDetail,
@@ -592,6 +618,7 @@ public final class BotProfileCardBridge {
         return buildProfilePayload(
                 modelDetail,
                 usageDetail,
+                formatContextDetail(null, 0, zh),
                 formatTasksDetail(null, 0, zh),
                 formatProactiveDetail(null, "", 0, zh),
                 zh);
@@ -603,6 +630,22 @@ public final class BotProfileCardBridge {
             String tasksDetail,
             String proactiveDetail,
             boolean zh) {
+        return buildProfilePayload(
+                modelDetail,
+                usageDetail,
+                formatContextDetail(null, 0, zh),
+                tasksDetail,
+                proactiveDetail,
+                zh);
+    }
+
+    static JSONObject buildProfilePayload(
+            String modelDetail,
+            String usageDetail,
+            String contextDetail,
+            String tasksDetail,
+            String proactiveDetail,
+            boolean zh) {
         JSONObject root = new JSONObject();
         try {
             root.put("ok", true);
@@ -610,6 +653,7 @@ public final class BotProfileCardBridge {
             JSONArray rows = new JSONArray();
             rows.put(buildRow(ACTION_MODEL, zh ? "模型" : "Model", modelDetail, ACTION_MODEL));
             rows.put(buildRow(ACTION_USAGE, zh ? "用量" : "Usage", usageDetail, ACTION_USAGE));
+            rows.put(buildRow(ACTION_CONTEXT, zh ? "上下文窗口" : "Context Window", contextDetail, ACTION_CONTEXT));
             rows.put(buildRow(ACTION_TASKS, zh ? "任务进度" : "Task Progress", tasksDetail, ACTION_TASKS));
             rows.put(buildRow(ACTION_PROACTIVE, zh ? "主动互动" : "Proactive Interaction", proactiveDetail, ACTION_PROACTIVE));
             root.put("rows", rows);

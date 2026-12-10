@@ -86,6 +86,32 @@
       quietOff: '不免打扰（全天）',
       quietStart: '开始',
       quietEnd: '结束',
+      contextTitle: '上下文窗口',
+      contextUsed: '已用上下文',
+      contextPromptCache: '提示词缓存',
+      contextHit: '命中',
+      contextThreshold: '当前压缩阈值',
+      contextAutoOn: '自动压缩已启用',
+      contextAutoOff: '自动压缩已关闭',
+      contextCompactBtn: '强制压缩上下文',
+      contextCompacting: '压缩中…',
+      contextCompactTitle: '手动强制压缩上下文？',
+      contextCompactNow: '立即压缩',
+      cancel: '取消',
+      close: '关闭',
+      copy: '复制内容',
+      copied: '已复制',
+      contextCompactConfirm: '将忽略自动压缩阈值与空闲等待时间，立即强制压缩当前 Bot 的上下文（如正在运行任务会先中断）。原始对话记录会保留，确定继续吗？',
+      contextCompacted: '上下文已压缩',
+      contextContentTitle: '上下文内容',
+      contextCatAll: '全部',
+      contextCatSystem: '系统提示词',
+      contextCatTools: '工具',
+      contextCatToolResults: '工具结果',
+      contextCatConv: '会话内容',
+      contextRemaining: '剩余空间',
+      contextEmpty: '暂无上下文内容，发送消息后可在此查看完整上下文分布。',
+      contextUnsupported: '当前 Host 暂不支持上下文查看',
     },
     en: {
       back: 'Back', details: 'Bot details', edit: 'Edit', intro: 'About', model: 'Model',
@@ -130,6 +156,32 @@
       quietOff: 'No quiet hours (24/7)',
       quietStart: 'Start',
       quietEnd: 'End',
+      contextTitle: 'Context window',
+      contextUsed: 'Used context',
+      contextPromptCache: 'Prompt cache',
+      contextHit: 'hit',
+      contextThreshold: 'Compaction threshold',
+      contextAutoOn: 'Auto-compact on',
+      contextAutoOff: 'Auto-compact off',
+      contextCompactBtn: 'Force compact',
+      contextCompacting: 'Compacting…',
+      contextCompactTitle: 'Force Compact Context?',
+      contextCompactNow: 'Compact Now',
+      cancel: 'Cancel',
+      close: 'Close',
+      copy: 'Copy',
+      copied: 'Copied',
+      contextCompactConfirm: 'Force compact this Bot\'s context immediately (interrupting an active run if needed)? The original transcript is preserved.',
+      contextCompacted: 'Context compacted',
+      contextContentTitle: 'Context content',
+      contextCatAll: 'All',
+      contextCatSystem: 'System',
+      contextCatTools: 'Tools',
+      contextCatToolResults: 'Tool results',
+      contextCatConv: 'Conversation',
+      contextRemaining: 'Remaining',
+      contextEmpty: 'No context captured yet. Send a message to inspect the live context window.',
+      contextUnsupported: 'Context inspector unavailable on this Host',
     },
   };
 
@@ -201,6 +253,8 @@
     getProactiveSettings,
     saveProactiveSettings,
     triggerProactive,
+    getContext,
+    compactContext,
     openTaskDrawer,
     onTaskProgress,
     onAutomations,
@@ -385,13 +439,14 @@
     async function load() {
       const id = state?.botId;
       const seq = ++loadSeq;
-      const [agentRes, automationRes, usageRes, modelRes, taskRes, proactiveRes] = await Promise.allSettled([
+      const [agentRes, automationRes, usageRes, modelRes, taskRes, proactiveRes, contextRes] = await Promise.allSettled([
         id ? agentOf(id) : Promise.resolve(null),
         id ? automationsOf(id) : Promise.resolve(null),
         usageOf(),
         modelOf(),
         id && typeof getTaskProgress === 'function' ? getTaskProgress(id) : Promise.resolve(null),
         typeof getProactiveSettings === 'function' ? getProactiveSettings() : Promise.resolve(null),
+        id && typeof getContext === 'function' ? getContext(id, { includeItems: true }) : Promise.resolve(null),
       ]);
       if (!state || seq !== loadSeq || state.botId !== id) return;
       const agent = agentRes.status === 'fulfilled' ? (agentRes.value?.agent ?? agentRes.value) : null;
@@ -422,6 +477,9 @@
       if (proactiveRes.status === 'fulfilled' && proactiveRes.value) {
         state.proactiveAll = proactiveRes.value.settings ?? null;
         state.proactiveBot = (proactiveRes.value.bots ?? []).find(b => b?.agentId === id) ?? null;
+      }
+      if (contextRes.status === 'fulfilled' && contextRes.value?.ok) {
+        state.context = contextRes.value;
       }
       state.loaded = true;
       render();
@@ -723,6 +781,122 @@
           testBtn.disabled = false;
         });
       });
+      const openContextModal = ({ title, meta = '', body = '', danger = false, confirmLabel = '', onConfirm = null, copyText = '' }) => {
+        if (typeof doc.createElement !== 'function') {
+          if (typeof onConfirm === 'function') onConfirm();
+          return;
+        }
+        const hostRoot = root.closest?.('.rokbot-ctx-host') || root || doc.body;
+        hostRoot.querySelector?.(`.${ROOT_CLASS}__ctx-modal-backdrop`)?.remove?.();
+        const s = t();
+        const backdrop = doc.createElement('div');
+        backdrop.className = `${ROOT_CLASS}__ctx-modal-backdrop`;
+        const dialog = doc.createElement('div');
+        dialog.className = `${ROOT_CLASS}__ctx-modal`;
+        dialog.setAttribute('role', 'dialog');
+        dialog.setAttribute('aria-modal', 'true');
+
+        const h = doc.createElement('div');
+        h.className = `${ROOT_CLASS}__ctx-modal-title`;
+        h.textContent = title || '';
+        dialog.appendChild(h);
+
+        if (meta) {
+          const m = doc.createElement('div');
+          m.className = `${ROOT_CLASS}__ctx-modal-meta`;
+          m.textContent = meta;
+          dialog.appendChild(m);
+        }
+
+        const pre = doc.createElement(onConfirm ? 'p' : 'pre');
+        pre.className = onConfirm ? `${ROOT_CLASS}__ctx-modal-msg` : `${ROOT_CLASS}__ctx-modal-body`;
+        pre.textContent = body || '';
+        dialog.appendChild(pre);
+
+        const actions = doc.createElement('div');
+        actions.className = `${ROOT_CLASS}__ctx-modal-actions`;
+        const closeModal = () => backdrop.remove?.();
+
+        if (onConfirm) {
+          const cancelBtn = doc.createElement('button');
+          cancelBtn.type = 'button';
+          cancelBtn.className = `${ROOT_CLASS}__pill-btn`;
+          cancelBtn.textContent = s.cancel;
+          cancelBtn.addEventListener('click', closeModal);
+          const okBtn = doc.createElement('button');
+          okBtn.type = 'button';
+          okBtn.className = `${ROOT_CLASS}__pill-btn ${danger ? `${ROOT_CLASS}__pill-btn--danger` : `${ROOT_CLASS}__pill-btn--primary`}`;
+          okBtn.textContent = confirmLabel || s.contextCompactNow;
+          okBtn.addEventListener('click', () => {
+            closeModal();
+            onConfirm();
+          });
+          actions.append(cancelBtn, okBtn);
+        } else {
+          const closeBtn = doc.createElement('button');
+          closeBtn.type = 'button';
+          closeBtn.className = `${ROOT_CLASS}__pill-btn`;
+          closeBtn.textContent = s.close;
+          closeBtn.addEventListener('click', closeModal);
+          const copyBtn = doc.createElement('button');
+          copyBtn.type = 'button';
+          copyBtn.className = `${ROOT_CLASS}__pill-btn ${ROOT_CLASS}__pill-btn--primary`;
+          copyBtn.textContent = s.copy;
+          copyBtn.addEventListener('click', () => {
+            const payload = copyText || body || '';
+            try { win.navigator?.clipboard?.writeText?.(payload); } catch {}
+            copyBtn.textContent = s.copied;
+            setTimeout(() => { copyBtn.textContent = s.copy; }, 1200);
+          });
+          actions.append(closeBtn, copyBtn);
+        }
+
+        dialog.appendChild(actions);
+        backdrop.appendChild(dialog);
+        backdrop.addEventListener('click', ev => { if (ev.target === backdrop) closeModal(); });
+        (hostRoot || doc.body)?.appendChild?.(backdrop);
+      };
+
+      const compactBtn = root.querySelector('[data-bot-context="compact"]');
+      compactBtn?.addEventListener('click', () => {
+        const s = t();
+        const id = state?.botId || botId();
+        if (!id || typeof compactContext !== 'function') {
+          setText('[data-bot-context="status"]', s.contextUnsupported);
+          return;
+        }
+        if (compactBtn.disabled) return;
+        const runCompact = () => {
+          compactBtn.disabled = true;
+          setText('[data-bot-context="status"]', s.contextCompacting);
+          void Promise.resolve(compactContext(id, { force: true })).then(res => {
+            setText('[data-bot-context="status"]', res?.message || s.contextCompacted);
+            if (res?.snapshot?.ok && state) {
+              state.context = res.snapshot;
+              renderContextSection();
+            }
+            void load();
+          }).catch(err => {
+            setText('[data-bot-context="status"]', s.proactiveFailed(String(err?.message || '')));
+          }).finally(() => {
+            compactBtn.disabled = false;
+          });
+        };
+        openContextModal({
+          title: s.contextCompactTitle,
+          body: s.contextCompactConfirm,
+          confirmLabel: s.contextCompactNow,
+          danger: true,
+          onConfirm: runCompact,
+        });
+      });
+      for (const tab of root.querySelectorAll('[data-bot-context-cat]')) {
+        tab?.addEventListener('click', () => {
+          if (!state) return;
+          state.contextCategory = tab.getAttribute('data-bot-context-cat') || 'all';
+          renderContextSection();
+        });
+      }
       const toggle = root.querySelector('[data-bot-toggle="notify"]');
       toggle?.addEventListener('click', () => {
         const next = toggle.getAttribute('aria-checked') !== 'true';
@@ -779,6 +953,8 @@
         usage: null,
         weekUsage: null,
         routines: null,
+        context: null,
+        contextCategory: 'all',
         notify: true,
         loaded: false,
       };
@@ -840,6 +1016,44 @@
                 <span class="rokbot-bot-details__fact-icon">${ICON.usage}</span>
                 <span class="rokbot-bot-details__fact-body"><span class="rokbot-bot-details__fact-label">${s.usage}</span><span class="rokbot-bot-details__fact-value"></span></span>${ICON.chevron}
               </button>
+            </div>
+          </div>
+          <div class="rokbot-bot-details__section" data-bot-section="context">
+            <h3 class="rokbot-bot-details__heading">${s.contextTitle}</h3>
+            <div class="rokbot-bot-details__card rokbot-bot-details__context-box">
+              <div class="rokbot-bot-details__context-head">
+                <span class="rokbot-bot-details__context-model" data-bot-context="model">—</span>
+                <span class="rokbot-bot-details__proactive-pill" data-bot-context="health">—</span>
+              </div>
+              <div class="rokbot-bot-details__context-hero">
+                <strong data-bot-context="used">0</strong>
+                <span data-bot-context="cap"> / —</span>
+              </div>
+              <div class="rokbot-bot-details__context-sub" data-bot-context="sub"></div>
+              <div class="rokbot-bot-details__context-treemap" data-bot-context="treemap"></div>
+              <div class="rokbot-bot-details__context-bar-wrap">
+                <div class="rokbot-bot-details__context-bar" data-bot-context="bar">
+                  <span class="rokbot-bot-details__context-seg--system" data-bot-seg="system"></span>
+                  <span class="rokbot-bot-details__context-seg--tools" data-bot-seg="tools"></span>
+                  <span class="rokbot-bot-details__context-seg--results" data-bot-seg="tool_results"></span>
+                  <span class="rokbot-bot-details__context-seg--conv" data-bot-seg="conversation"></span>
+                </div>
+                <span class="rokbot-bot-details__context-tick" data-bot-context="tick" hidden></span>
+              </div>
+              <div class="rokbot-bot-details__context-legend" data-bot-context="legend"></div>
+              <div class="rokbot-bot-details__context-threshold" data-bot-context="threshold"></div>
+              <div class="rokbot-bot-details__proactive-actions">
+                <button type="button" class="rokbot-bot-details__pill-btn rokbot-bot-details__pill-btn--primary" data-bot-context="compact">${s.contextCompactBtn}</button>
+                <span class="rokbot-bot-details__proactive-status" data-bot-context="status"></span>
+              </div>
+              <div class="rokbot-bot-details__context-tabs" data-bot-context="tabs">
+                <button type="button" class="rokbot-bot-details__context-tab" data-bot-context-cat="all" aria-pressed="true">${s.contextCatAll}</button>
+                <button type="button" class="rokbot-bot-details__context-tab" data-bot-context-cat="system" aria-pressed="false">${s.contextCatSystem}</button>
+                <button type="button" class="rokbot-bot-details__context-tab" data-bot-context-cat="tools" aria-pressed="false">${s.contextCatTools}</button>
+                <button type="button" class="rokbot-bot-details__context-tab" data-bot-context-cat="tool_results" aria-pressed="false">${s.contextCatToolResults}</button>
+                <button type="button" class="rokbot-bot-details__context-tab" data-bot-context-cat="conversation" aria-pressed="false">${s.contextCatConv}</button>
+              </div>
+              <div class="rokbot-bot-details__context-items" data-bot-context="items"></div>
             </div>
           </div>
           <div class="rokbot-bot-details__section">
@@ -1022,6 +1236,199 @@
       const hintEl = root.querySelector('[data-bot-proactive="hint"]');
       if (hintEl && hintEl.dataset.dirty !== '1') hintEl.value = botCfg.customHint || '';
       root.dataset.botId = state.botId || '';
+      renderContextSection();
+    }
+
+    function renderContextSection() {
+      if (!root || !state) return;
+      const s = t();
+      const ctx = state.context;
+      const isZh = /^zh\b/i.test(String(locale || doc.documentElement?.lang || ''));
+      const fmtTok = n => {
+        const v = Number(n) || 0;
+        if (v <= 0) return '0';
+        if (v < 1000) return String(Math.round(v));
+        if (v < 1e6) return `${(v / 1e3).toFixed(v >= 1e5 ? 0 : 1).replace(/\.0$/, '')}K`;
+        return `${(v / 1e6).toFixed(1).replace(/\.0$/, '')}M`;
+      };
+      const healthMap = isZh
+        ? { healthy: '健康', elevated: '偏高', near_threshold: '接近阈值', over_threshold: '超过阈值', unknown: '未知' }
+        : { healthy: 'Healthy', elevated: 'Elevated', near_threshold: 'Near limit', over_threshold: 'Over limit', unknown: 'Unknown' };
+      const thSrcMap = isZh
+        ? { model: '模型单独阈值', percent: '全局百分比', absolute: '全局固定阈值', 'default-90%': '默认 90%', disabled: '已关闭' }
+        : { model: 'Model override', percent: 'Global %', absolute: 'Global fixed', 'default-90%': 'Default 90%', disabled: 'Disabled' };
+
+      if (!ctx) {
+        setText('[data-bot-context="model"]', state.loaded ? s.contextEmpty : s.loading);
+        setText('[data-bot-context="health"]', '—');
+        setText('[data-bot-context="used"]', '—');
+        setText('[data-bot-context="cap"]', '');
+        setText('[data-bot-context="sub"]', '');
+        setText('[data-bot-context="threshold"]', '');
+        setText('[data-bot-context="legend"]', '');
+        setText('[data-bot-context="items"]', '');
+        return;
+      }
+
+      const modelStr = ctx.providerName && ctx.model ? `${ctx.providerName} / ${ctx.model}` : (ctx.model || '—');
+      setText('[data-bot-context="model"]', modelStr);
+      setText('[data-bot-context="health"]', healthMap[ctx.health] || healthMap.unknown);
+      setText('[data-bot-context="used"]', fmtTok(ctx.usedTokens));
+      setText('[data-bot-context="cap"]', ctx.contextWindowTokens > 0 ? ` / ${fmtTok(ctx.contextWindowTokens)} tokens` : ' tokens');
+
+      const subParts = [];
+      if (ctx.contextWindowTokens > 0) subParts.push(`${isZh ? '已用' : 'Used'} ${ctx.usagePercent ?? 0}%`);
+      if (ctx.promptCache?.supported || ctx.promptCache?.cacheReadTokens > 0) {
+        subParts.push(`${s.contextPromptCache} ${ctx.promptCache.hitRatePercent ?? 0}% ${s.contextHit}`);
+      }
+      setText('[data-bot-context="sub"]', subParts.join(' · '));
+
+      const bd = ctx.breakdown || {};
+      const total = Math.max(1, ctx.contextWindowTokens || (bd.systemTokens + bd.toolsTokens + bd.toolResultsTokens + bd.conversationTokens));
+      const setSeg = (key, val) => {
+        const el = root.querySelector(`[data-bot-seg="${key}"]`);
+        if (el?.style) el.style.width = `${Math.max(0, Math.min(100, ((Number(val) || 0) / total) * 100)).toFixed(2)}%`;
+      };
+      setSeg('system', bd.systemTokens);
+      setSeg('tools', bd.toolsTokens);
+      setSeg('tool_results', bd.toolResultsTokens);
+      setSeg('conversation', bd.conversationTokens);
+
+      const tickEl = root.querySelector('[data-bot-context="tick"]');
+      const comp = ctx.compaction || {};
+      if (tickEl?.style) {
+        if (comp.enabled && comp.thresholdTokens > 0 && total > 0) {
+          const pct = Math.max(0, Math.min(100, (Number(comp.thresholdTokens) / total) * 100));
+          tickEl.hidden = false;
+          tickEl.style.left = `${pct.toFixed(1)}%`;
+          tickEl.setAttribute('data-label', `${isZh ? '阈值' : 'Limit'} ${fmtTok(comp.thresholdTokens)}`);
+        } else {
+          tickEl.hidden = true;
+        }
+      }
+
+      const treemapHost = root.querySelector('[data-bot-context="treemap"]');
+      if (treemapHost && doc.createElement && typeof treemapHost.replaceChildren === 'function') {
+        const usedVal = Math.max(0, (bd.systemTokens || 0) + (bd.toolsTokens || 0) + (bd.toolResultsTokens || 0) + (bd.conversationTokens || 0));
+        const remVal = Math.max(0, Number(bd.remainingTokens) || 0);
+        const usedPct = total > 0 ? Math.min(100, Math.max(usedVal > 0 ? 28 : 0, Math.round((usedVal / total) * 100))) : 0;
+        const leftCol = doc.createElement('div');
+        leftCol.className = `${ROOT_CLASS}__context-treemap-left`;
+        if (leftCol.style) leftCol.style.flex = usedVal > 0 ? `0 0 ${remVal > 0 ? Math.min(82, usedPct) : 100}%` : '0 0 0%';
+        const buckets = [
+          ['system', s.contextCatSystem, bd.systemTokens],
+          ['tools', s.contextCatTools, bd.toolsTokens],
+          ['tool_results', s.contextCatToolResults, bd.toolResultsTokens],
+          ['conversation', s.contextCatConv, bd.conversationTokens],
+        ].filter(([, , v]) => Number(v) > 0);
+        for (const [catKey, catLbl, catTok] of buckets) {
+          const tile = doc.createElement('button');
+          tile.type = 'button';
+          tile.className = `${ROOT_CLASS}__context-tile ${ROOT_CLASS}__context-tile--${catKey}`;
+          if (tile.style && usedVal > 0) tile.style.flexGrow = String(Math.max(1, Math.round((Number(catTok) / usedVal) * 100)));
+          const tl = doc.createElement('span');
+          tl.textContent = catLbl;
+          const tv = doc.createElement('strong');
+          tv.textContent = fmtTok(catTok);
+          tile.append(tl, tv);
+          tile.addEventListener('click', () => {
+            if (!state) return;
+            state.contextCategory = state.contextCategory === catKey ? 'all' : catKey;
+            renderContextSection();
+          });
+          leftCol.appendChild(tile);
+        }
+        const remTile = doc.createElement('button');
+        remTile.type = 'button';
+        remTile.className = `${ROOT_CLASS}__context-tile ${ROOT_CLASS}__context-tile--remaining`;
+        const rl = doc.createElement('span');
+        rl.textContent = s.contextRemaining;
+        const rv = doc.createElement('strong');
+        rv.textContent = fmtTok(remVal);
+        remTile.append(rl, rv);
+        remTile.addEventListener('click', () => {
+          if (!state) return;
+          state.contextCategory = 'all';
+          renderContextSection();
+        });
+        treemapHost.replaceChildren(...(usedVal > 0 && remVal > 0 ? [leftCol, remTile] : usedVal > 0 ? [leftCol] : [remTile]));
+      }
+
+      const legendText = [
+        `${s.contextCatSystem} ${fmtTok(bd.systemTokens)}`,
+        `${s.contextCatTools} ${fmtTok(bd.toolsTokens)}`,
+        `${s.contextCatToolResults} ${fmtTok(bd.toolResultsTokens)}`,
+        `${s.contextCatConv} ${fmtTok(bd.conversationTokens)}`,
+        `${s.contextRemaining} ${fmtTok(bd.remainingTokens)}`,
+      ].join(' · ');
+      setText('[data-bot-context="legend"]', legendText);
+
+      const thText = !comp.enabled
+        ? `${s.contextThreshold}: ${s.contextAutoOff}`
+        : comp.thresholdTokens > 0
+          ? `${s.contextThreshold}: ${fmtTok(comp.thresholdTokens)} (${thSrcMap[comp.thresholdSource] || comp.thresholdSource || ''}) · ${s.contextAutoOn}`
+          : `${s.contextThreshold}: —`;
+      setText('[data-bot-context="threshold"]', thText);
+
+      const activeCat = state.contextCategory || 'all';
+      for (const tab of root.querySelectorAll('[data-bot-context-cat]')) {
+        tab?.setAttribute?.('aria-pressed', String(tab.getAttribute('data-bot-context-cat') === activeCat));
+      }
+
+      const catColorMap = {
+        system: '#9333ea',
+        tools: '#0ea5e9',
+        tool_results: '#ea580c',
+        conversation: '#4f46e5',
+      };
+      const itemsHost = root.querySelector('[data-bot-context="items"]');
+      if (itemsHost && doc.createElement) {
+        const allItems = Array.isArray(ctx.items) ? ctx.items : [];
+        const visible = activeCat === 'all' ? allItems : allItems.filter(it => it?.category === activeCat);
+        const nodes = [];
+        for (const it of visible.slice(0, 60)) {
+          const row = doc.createElement('button');
+          row.type = 'button';
+          row.className = `${ROOT_CLASS}__context-item`;
+          const top = doc.createElement('div');
+          top.className = `${ROOT_CLASS}__context-item-top`;
+          const dot = doc.createElement('span');
+          dot.className = `${ROOT_CLASS}__context-item-dot`;
+          if (dot.style) dot.style.background = catColorMap[it.category] || '#4f46e5';
+          const titleSpan = doc.createElement('span');
+          titleSpan.className = `${ROOT_CLASS}__context-item-title`;
+          titleSpan.textContent = it.title || it.category || '';
+          const tokSpan = doc.createElement('span');
+          tokSpan.className = `${ROOT_CLASS}__context-item-tok`;
+          tokSpan.textContent = `${fmtTok(it.tokens)} tok`;
+          top.append(dot, titleSpan, tokSpan);
+          row.appendChild(top);
+          if (it.preview || it.content) {
+            const prev = doc.createElement('div');
+            prev.className = `${ROOT_CLASS}__context-item-preview`;
+            prev.textContent = String(it.preview || it.content || '').slice(0, 140);
+            row.appendChild(prev);
+          }
+          row.addEventListener('click', () => {
+            openContextModal({
+              title: it.title || it.category || s.contextContentTitle,
+              meta: `${it.category || ''} · ${fmtTok(it.tokens)} tokens`,
+              body: it.content || it.preview || '',
+              copyText: it.content || it.preview || '',
+            });
+          });
+          nodes.push(row);
+        }
+        if (typeof itemsHost.replaceChildren === 'function') {
+          if (nodes.length) itemsHost.replaceChildren(...nodes);
+          else {
+            const empty = doc.createElement('div');
+            empty.className = `${ROOT_CLASS}__context-empty`;
+            empty.textContent = s.contextEmpty;
+            itemsHost.replaceChildren(empty);
+          }
+        }
+      }
     }
 
     function run(action) {
@@ -1405,8 +1812,55 @@ html.dark .${ROOT_CLASS}__select-menu {
 .${ROOT_CLASS}__pill-btn:hover:not(:disabled) { background: var(--sand-bg-secondary-hover, color-mix(in srgb, currentColor 13%, transparent)); }
 .${ROOT_CLASS}__pill-btn--primary { background: var(--sand-bg-primary, #18181b); box-shadow: none; color: var(--sand-text-inverted, #ffffff); font-weight: 500; }
 .${ROOT_CLASS}__pill-btn--primary:hover:not(:disabled) { background: var(--sand-bg-primary-hover, #333336); }
+.${ROOT_CLASS}__pill-btn--danger { background: #dc2626; box-shadow: none; color: #ffffff; font-weight: 600; }
+.${ROOT_CLASS}__pill-btn--danger:hover:not(:disabled) { background: #b91c1c; }
 .${ROOT_CLASS}__pill-btn:disabled { opacity: 0.55; cursor: default; }
 .${ROOT_CLASS}__proactive-status { font-size: 11.5px; opacity: 0.78; flex: 1 1 100%; min-width: 0; line-height: 1.4; white-space: normal; word-break: break-word; }
+.${ROOT_CLASS}__context-box { padding: 12px 14px 14px; gap: 8px; }
+.${ROOT_CLASS}__context-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 12px; opacity: 0.8; }
+.${ROOT_CLASS}__context-model { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.${ROOT_CLASS}__context-hero { display: flex; align-items: baseline; gap: 4px; font-size: 13px; color: var(--sand-text-secondary, inherit); }
+.${ROOT_CLASS}__context-hero strong { font-size: 22px; font-weight: 700; color: var(--sand-text-primary, inherit); }
+.${ROOT_CLASS}__context-sub { font-size: 12px; opacity: 0.72; }
+.${ROOT_CLASS}__context-treemap { display: flex; gap: 6px; min-height: 116px; width: 100%; }
+.${ROOT_CLASS}__context-treemap-left { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.${ROOT_CLASS}__context-tile { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 6px 8px; border-radius: 9px; border: 1px solid transparent; font-family: inherit; font-size: 11px; text-align: left; cursor: pointer; min-height: 22px; overflow: hidden; transition: transform 120ms ease; }
+.${ROOT_CLASS}__context-tile:hover { transform: translateY(-1px); }
+.${ROOT_CLASS}__context-tile span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.${ROOT_CLASS}__context-tile strong { flex: none; font-variant-numeric: tabular-nums; font-weight: 700; }
+.${ROOT_CLASS}__context-tile--system { background: rgba(147, 51, 234, 0.14); border-color: rgba(147, 51, 234, 0.42); color: #7e22ce; }
+.${ROOT_CLASS}__context-tile--tools { background: rgba(14, 165, 233, 0.14); border-color: rgba(14, 165, 233, 0.42); color: #0369a1; }
+.${ROOT_CLASS}__context-tile--tool_results { background: rgba(234, 88, 12, 0.15); border-color: rgba(234, 88, 12, 0.42); color: #c2410c; }
+.${ROOT_CLASS}__context-tile--conversation { background: rgba(79, 70, 229, 0.14); border-color: rgba(79, 70, 229, 0.42); color: #4338ca; }
+.${ROOT_CLASS}__context-tile--remaining { flex: 1 1 0; flex-direction: column; justify-content: center; align-items: flex-start; border-color: color-mix(in srgb, currentColor 16%, transparent); color: var(--sand-text-secondary, inherit); background: repeating-linear-gradient(-45deg, color-mix(in srgb, currentColor 4%, transparent) 0 6px, transparent 6px 12px); }
+.${ROOT_CLASS}__context-bar-wrap { position: relative; width: 100%; padding-bottom: 16px; }
+.${ROOT_CLASS}__context-bar { display: flex; width: 100%; height: 8px; border-radius: 9999px; overflow: hidden; background: color-mix(in srgb, currentColor 10%, transparent); }
+.${ROOT_CLASS}__context-tick { position: absolute; top: -2px; width: 2.5px; height: 12px; border-radius: 2px; background: #dc2626; transform: translateX(-50%); pointer-events: none; }
+.${ROOT_CLASS}__context-tick::after { content: attr(data-label); position: absolute; top: 14px; right: 0; font-size: 10px; font-weight: 600; color: #dc2626; white-space: nowrap; }
+.${ROOT_CLASS}__context-seg--system { background: #9333ea; }
+.${ROOT_CLASS}__context-seg--tools { background: #0ea5e9; }
+.${ROOT_CLASS}__context-seg--results { background: #ea580c; }
+.${ROOT_CLASS}__context-seg--conv { background: #4f46e5; }
+.${ROOT_CLASS}__context-legend, .${ROOT_CLASS}__context-threshold { font-size: 11.5px; opacity: 0.75; line-height: 1.45; }
+.${ROOT_CLASS}__context-tabs { display: flex; flex-wrap: wrap; gap: 6px; padding-top: 2px; }
+.${ROOT_CLASS}__context-tab { border: 0.5px solid color-mix(in srgb, currentColor 18%, transparent); border-radius: 9999px; background: transparent; color: inherit; font-family: inherit; font-size: 11.5px; padding: 3px 9px; cursor: pointer; opacity: 0.75; }
+.${ROOT_CLASS}__context-tab[aria-pressed="true"] { background: var(--sand-bg-primary, #18181b); color: var(--sand-text-inverted, #fff); border-color: transparent; opacity: 1; }
+.${ROOT_CLASS}__context-items { display: flex; flex-direction: column; gap: 6px; max-height: 260px; overflow-y: auto; }
+.${ROOT_CLASS}__context-item { display: flex; flex-direction: column; gap: 4px; width: 100%; text-align: left; border: 0.5px solid color-mix(in srgb, currentColor 12%, transparent); border-radius: 10px; background: color-mix(in srgb, currentColor 4%, transparent); padding: 8px 10px; font-family: inherit; color: inherit; font-size: 12px; cursor: pointer; }
+.${ROOT_CLASS}__context-item:hover { background: color-mix(in srgb, currentColor 7%, transparent); }
+.${ROOT_CLASS}__context-item-top { display: flex; align-items: center; gap: 7px; width: 100%; }
+.${ROOT_CLASS}__context-item-dot { width: 7px; height: 7px; border-radius: 50%; flex: none; }
+.${ROOT_CLASS}__context-item-title { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.${ROOT_CLASS}__context-item-tok { opacity: 0.68; flex: none; font-variant-numeric: tabular-nums; font-size: 11.5px; }
+.${ROOT_CLASS}__context-item-preview { font-size: 11px; opacity: 0.72; line-height: 1.4; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; word-break: break-word; }
+.${ROOT_CLASS}__context-empty { font-size: 12px; opacity: 0.6; padding: 4px 0; }
+.${ROOT_CLASS}__ctx-modal-backdrop { position: fixed; inset: 0; z-index: 9999; background: rgba(20, 20, 19, 0.45); backdrop-filter: blur(2px); display: flex; align-items: center; justify-content: center; padding: 18px; }
+.${ROOT_CLASS}__ctx-modal { width: min(520px, 100%); max-height: 82vh; display: flex; flex-direction: column; gap: 10px; background: var(--sand-bg-elevated, #ffffff); color: var(--sand-text-primary, #141413); border: 1px solid var(--sand-border-quaternary-translucent, rgba(20,20,19,0.12)); border-radius: 18px; padding: 18px; box-shadow: 0 20px 50px rgba(0, 0, 0, 0.22); }
+.${ROOT_CLASS}__ctx-modal-title { font-size: 16px; font-weight: 700; }
+.${ROOT_CLASS}__ctx-modal-meta { font-size: 12px; color: var(--sand-text-secondary, #6b6a65); }
+.${ROOT_CLASS}__ctx-modal-msg { margin: 0; font-size: 13.5px; line-height: 1.55; color: var(--sand-text-secondary, #52514d); }
+.${ROOT_CLASS}__ctx-modal-body { margin: 0; padding: 12px; border-radius: 12px; background: var(--sand-bg-secondary, #f5f4f0); border: 1px solid var(--sand-border-quaternary-translucent, rgba(20,20,19,0.1)); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; line-height: 1.5; white-space: pre-wrap; word-break: break-word; overflow-y: auto; max-height: 48vh; }
+.${ROOT_CLASS}__ctx-modal-actions { display: flex; justify-content: flex-end; gap: 8px; padding-top: 4px; }
 .${ROOT_CLASS} button:focus-visible,
 .${ROOT_CLASS} input:focus-visible { outline: 2px solid var(--sand-border-focus-primary, #1e86fc); outline-offset: 2px; }
 @media (prefers-reduced-motion: reduce) {

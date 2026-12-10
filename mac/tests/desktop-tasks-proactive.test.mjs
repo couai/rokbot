@@ -1331,3 +1331,25 @@ test('tasks-proactive hides turn workers, localizes shell workers, humanizes bar
 
   ctrl.destroy();
 });
+
+test('Context window UI avoids stock confirm/details/AlertController/UIProgressView across Desktop, Web, Admin, and iOS', () => {
+  const desktopSrc = fs.readFileSync(path.join(ROOT, 'mac/clients/desktop/bot-profile.cjs'), 'utf8');
+  assert.doesNotMatch(desktopSrc, /\bwin\.confirm\b|\bwindow\.confirm\b/);
+  assert.doesNotMatch(desktopSrc, /createElement\(['"]details['"]\)/);
+  assert.match(desktopSrc, /rokbot-bot-details__ctx-modal-backdrop|__ctx-modal-backdrop/);
+
+  const webSrc = fs.readFileSync(path.join(ROOT, 'web/client/layout.js'), 'utf8');
+  assert.doesNotMatch(webSrc, /\bwindow\.confirm\b/);
+  assert.doesNotMatch(webSrc, /createElement\(['"]details['"]\)/);
+  assert.match(webSrc, /rokbot-bot-profile__ctx-sheet-backdrop/);
+
+  const adminSrc = fs.readFileSync(path.join(ROOT, 'host/server/public/model.js'), 'utf8');
+  assert.doesNotMatch(adminSrc, /\bwindow\.confirm\b/);
+  assert.match(adminSrc, /showBotContext/);
+
+  const iosContext = fs.readFileSync(path.join(ROOT, 'ios/clients/ios/RBContext.m'), 'utf8');
+  assert.doesNotMatch(iosContext, /\bUIAlertController\b|\bUISegmentedControl\b|\bUIProgressView\b/);
+  assert.match(iosContext, /RBContextChartView/);
+  assert.match(iosContext, /RBContextSheetController/);
+  assert.match(iosContext, /RBContextProgressView/);
+});

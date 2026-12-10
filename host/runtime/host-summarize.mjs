@@ -29,7 +29,7 @@ export async function summarizeAgent(
   host,
   _library,
   agentId,
-  { source = 'manual-summary', prompt = MANUAL_SUMMARY_PROMPT, shouldProceed } = {},
+  { source = 'manual-summary', prompt = MANUAL_SUMMARY_PROMPT, shouldProceed, force = false, interruptWaitMs = 5000 } = {},
 ) {
   check(typeof agentId === 'string' && AGENT_ID.test(agentId), 400, 'Bot ID 无效');
   const transcript = host?.transcript;
@@ -44,7 +44,26 @@ export async function summarizeAgent(
     '当前 Host 版本不支持手动压缩');
   // Resolve without activating the Bot in the currently selected client session.
   const session = await transcript.sessions.resolveBackgroundSession(agentId);
-  check(!isRunning(lifecycle, session, agentId), 409, 'Bot 正在运行，请在任务结束后再压缩');
+  let interruptedActiveRun = false;
+  if (isRunning(lifecycle, session, agentId)) {
+    if (force) {
+      interruptedActiveRun = true;
+      try {
+        const res = transcript.interruptAgentRun?.(agentId);
+        if (!res?.hadActiveRun) {
+          registry.peekRunner?.(agentId)?.interrupt?.('manual-forced-compaction');
+        }
+      } catch {
+        // Fallback to waiting for the run to clear.
+      }
+      const deadline = Date.now() + Math.max(0, interruptWaitMs);
+      while (isRunning(lifecycle, session, agentId) && Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 60));
+      }
+    }
+    check(!isRunning(lifecycle, session, agentId), 409,
+      force ? '正在中断当前任务，请稍后重试强制压缩' : 'Bot 正在运行，请在任务结束后再压缩');
+  }
   if (typeof shouldProceed === 'function' && !shouldProceed()) {
     return { ok: false, agentId, status: 'skipped', reason: 'running' };
   }
@@ -52,6 +71,7 @@ export async function summarizeAgent(
   const promptGlue = runner?.promptGlue;
   unsupported(typeof promptGlue?.assembleTurnAction === 'function' && typeof runner?.run === 'function',
     '当前 Host 版本不支持手动压缩');
+  const beforeTokens = transcript.rokbotContextInspector?.getUsedTokens?.(agentId) ?? null;
 
   let began = false;
   let skipped = false;
@@ -92,9 +112,18 @@ export async function summarizeAgent(
       return { ok: false, agentId, status: 'skipped', reason: 'running' };
     }
     if (source === 'manual-summary') {
-      transcript.rokbotAutoCompaction?.noteCompacted?.(agentId, { source: 'manual' });
+      transcript.rokbotAutoCompaction?.noteCompacted?.(agentId, { source: force ? 'manual-force' : 'manual' });
     }
-    return { ok: true, agentId, status: 'completed' };
+    transcript.rokbotContextInspector?.noteCompacted?.(agentId, {
+      source: force ? 'manual-force' : source === 'auto-compaction' ? 'auto' : 'manual',
+      beforeTokens,
+    });
+    return {
+      ok: true,
+      agentId,
+      status: 'completed',
+      ...(force ? { forced: true, interruptedActiveRun } : {}),
+    };
   } finally {
     if (began) lifecycle.endSessionRun(session);
     await transcript.roster?.emitAgentUpdate?.(agentId);
