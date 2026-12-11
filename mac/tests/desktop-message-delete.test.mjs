@@ -43,4 +43,238 @@ test('Desktop main.mjs, preload.cjs, and message-delete-loader.cjs wire message 
   assert.ok(preloadSrc.includes('deleteMessages:'));
   assert.ok(loaderSrc.includes("require('./message-delete.cjs')"));
   assert.ok(loaderSrc.includes("ipcRenderer.invoke('rokbot-local:delete-messages'"));
+
+  const sharedSrc = fs.readFileSync(path.join(repoRoot, 'mac/clients/desktop/message-delete.cjs'), 'utf8');
+  assert.ok(sharedSrc.includes('[data-component="menu-list"]'), 'must inject items inside official Sand menu-list');
+  assert.ok(sharedSrc.includes('sand-message-hover-actions'), 'must wire hover More actions button');
+  assert.ok(sharedSrc.includes('quick-reaction-row-more'), 'must skip emoji quick-reaction strip');
+  assert.ok(sharedSrc.includes('data-rokbot-msg-injected'), 'must mark injected menu items safely');
+  assert.ok(!/onContextMenu[\s\S]{0,220}preventDefault/.test(sharedSrc), 'onContextMenu must not hijack official Sand menu');
+  assert.ok(sharedSrc.includes('base-alert-dialog-popup'), 'confirm dialog must align with Sand base-alert-dialog-popup');
+  assert.ok(sharedSrc.includes('padding-left: 44px'), 'inline multi-select must indent rows for left-side checkboxes');
+});
+
+test('Desktop/Web DOM installMessageDelete hooks hover More menu, clones Sand menu-row, and confirms via alertdialog', async () => {
+  class MiniNode {
+    constructor(tag) {
+      this.tagName = tag.toUpperCase();
+      this.attributes = new Map();
+      this.children = [];
+      this.parentNode = null;
+      this.dataset = {};
+      this._className = '';
+      this._textContent = '';
+      this._innerHTML = '';
+      this.style = {};
+      this.listeners = new Map();
+      this.disabled = false;
+      this.type = '';
+      const self = this;
+      this.classList = {
+        _set: new Set(),
+        add(...names) { names.filter(Boolean).forEach(n => this._set.add(n)); self._className = [...this._set].join(' '); },
+        remove(...names) { names.forEach(n => this._set.delete(n)); self._className = [...this._set].join(' '); },
+        toggle(n, force) {
+          const on = force !== undefined ? Boolean(force) : !this._set.has(n);
+          if (on) this._set.add(n); else this._set.delete(n);
+          self._className = [...this._set].join(' ');
+          return on;
+        },
+        contains(n) { return this._set.has(n); },
+      };
+    }
+    get className() { return this._className; }
+    set className(v) {
+      this._className = String(v || '');
+      this.classList._set = new Set(this._className.split(/\s+/).filter(Boolean));
+    }
+    get textContent() {
+      if (this.children.length === 0) return this._textContent;
+      return this._textContent + this.children.map(c => c.textContent).join('');
+    }
+    set textContent(v) { this._textContent = String(v ?? ''); this.children = []; }
+    get innerText() { return this.textContent; }
+    set innerHTML(v) { this._innerHTML = String(v ?? ''); }
+    get innerHTML() { return this._innerHTML; }
+    setAttribute(k, v) {
+      this.attributes.set(k, String(v));
+      if (k.startsWith('data-')) {
+        const camel = k.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+        this.dataset[camel] = String(v);
+      }
+    }
+    getAttribute(k) { return this.attributes.has(k) ? this.attributes.get(k) : null; }
+    hasAttribute(k) { return this.attributes.has(k); }
+    removeAttribute(k) { this.attributes.delete(k); }
+    appendChild(child) {
+      if (child.parentNode) child.parentNode.removeChild(child);
+      child.parentNode = this;
+      this.children.push(child);
+      return child;
+    }
+    append(...nodes) { nodes.forEach(n => this.appendChild(n)); }
+    removeChild(child) {
+      const idx = this.children.indexOf(child);
+      if (idx >= 0) { this.children.splice(idx, 1); child.parentNode = null; }
+    }
+    remove() { if (this.parentNode) this.parentNode.removeChild(this); }
+    cloneNode(deep) {
+      const copy = new MiniNode(this.tagName);
+      copy.className = this.className;
+      copy.dataset = { ...this.dataset };
+      this.attributes.forEach((v, k) => copy.attributes.set(k, v));
+      copy._textContent = this._textContent;
+      copy._innerHTML = this._innerHTML;
+      if (deep) this.children.forEach(c => copy.appendChild(c.cloneNode(true)));
+      return copy;
+    }
+    addEventListener(t, fn) {
+      if (!this.listeners.has(t)) this.listeners.set(t, []);
+      this.listeners.get(t).push(fn);
+    }
+    dispatchEvent(ev) {
+      ev.target = ev.target || this;
+      ev.preventDefault = ev.preventDefault || (() => {});
+      ev.stopPropagation = ev.stopPropagation || (() => {});
+      const list = this.listeners.get(ev.type) || [];
+      list.forEach(fn => fn(ev));
+      return true;
+    }
+    matches(sel) {
+      return sel.split(',').map(s => s.trim()).some(part => {
+        if (part.includes(':not(')) {
+          const base = part.split(':not(')[0];
+          return base ? this.matches(base) : true;
+        }
+        const mAttr = part.match(/\[([a-zA-Z0-9_-]+)(?:="([^"]*)")?\]/);
+        if (mAttr) {
+          const has = this.hasAttribute(mAttr[1]) && (mAttr[2] === undefined || this.getAttribute(mAttr[1]) === mAttr[2]);
+          const cls = part.match(/\.([a-zA-Z0-9_-]+)/g);
+          if (!has) return false;
+          if (!cls) return true;
+          return cls.every(c => this.classList.contains(c.slice(1)));
+        }
+        const mCls = part.match(/^\.([a-zA-Z0-9_-]+)(?:\s+([a-zA-Z0-9_-]+))?$/);
+        if (mCls) {
+          if (mCls[2]) return this.tagName === mCls[2].toUpperCase() && this.parentNode?.matches(`.${mCls[1]}`);
+          return this.classList.contains(mCls[1]);
+        }
+        return false;
+      });
+    }
+    closest(sel) {
+      let cur = this;
+      while (cur) {
+        if (cur.matches(sel)) return cur;
+        cur = cur.parentNode;
+      }
+      return null;
+    }
+    querySelectorAll(sel) {
+      const out = [];
+      const walk = n => {
+        for (const c of n.children) {
+          if (c.matches(sel)) out.push(c);
+          walk(c);
+        }
+      };
+      walk(this);
+      return out;
+    }
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+  }
+
+  const docListeners = new Map();
+  const root = new MiniNode('html');
+  const head = new MiniNode('head');
+  const body = new MiniNode('body');
+  root.append(head, body);
+  const doc = {
+    documentElement: root,
+    head,
+    body,
+    createElement: tag => new MiniNode(tag),
+    querySelector: sel => root.querySelector(sel),
+    querySelectorAll: sel => root.querySelectorAll(sel),
+    addEventListener: (t, fn) => {
+      if (!docListeners.has(t)) docListeners.set(t, []);
+      docListeners.get(t).push(fn);
+    },
+    removeEventListener: () => {},
+    dispatchEvent: () => {},
+  };
+  const win = {
+    navigator: { language: 'zh-CN' },
+    requestAnimationFrame: fn => fn(),
+    setTimeout,
+    clearTimeout,
+    KeyboardEvent: class { constructor(type, init) { this.type = type; Object.assign(this, init); } },
+  };
+
+  const transcript = new MiniNode('div');
+  transcript.className = 'sand-virtual-transcript';
+  const row = new MiniNode('div');
+  row.className = 'sand-transcript-row';
+  row.setAttribute('data-row-key', 'message:m1');
+  row.setAttribute('data-role', 'user');
+  const textNode = new MiniNode('div');
+  textNode.textContent = 'Hello Sand Hover Menu';
+  const hoverTray = new MiniNode('div');
+  hoverTray.className = 'sand-message-hover-actions';
+  const moreBtn = new MiniNode('button');
+  moreBtn.className = 'sand-message-hover-actions__button';
+  hoverTray.appendChild(moreBtn);
+  row.append(textNode, hoverTray);
+  transcript.appendChild(row);
+  body.appendChild(transcript);
+
+  const deletedCalls = [];
+  const ctrl = msgDel.installMessageDelete({
+    document: doc,
+    window: win,
+    locale: 'zh-CN',
+    getViewingAgentId: () => 'agent-1',
+    listMessages: async () => [{ id: 'm1', role: 'user', text: 'Hello Sand Hover Menu', timestampMs: 100 }],
+    deleteMessages: async req => { deletedCalls.push(req); return { deletedIds: req.ids }; },
+  });
+
+  // Simulate clicking hover ··· button, then Sand opening emoji strip + More menu-list
+  (docListeners.get('pointerdown') || []).forEach(fn => fn({ target: moreBtn, button: 0, clientX: 10, clientY: 10 }));
+  const emojiList = new MiniNode('div');
+  emojiList.setAttribute('data-component', 'menu-list');
+  const reactionMore = new MiniNode('button');
+  reactionMore.setAttribute('role', 'menuitem');
+  reactionMore.setAttribute('data-component', 'quick-reaction-row-more');
+  emojiList.appendChild(reactionMore);
+
+  const officialList = new MiniNode('div');
+  officialList.setAttribute('data-component', 'menu-list');
+  const copyRow = new MiniNode('div');
+  copyRow.setAttribute('role', 'menuitem');
+  copyRow.className = 'sand-menu-row-sample';
+  const copyLeft = new MiniNode('span');
+  copyLeft.setAttribute('data-component', 'menu-item-left');
+  const copyLabel = new MiniNode('span');
+  copyLabel.setAttribute('data-component', 'menu-item-label');
+  copyLabel.textContent = '复制';
+  copyRow.append(copyLeft, copyLabel);
+  officialList.appendChild(copyRow);
+  body.append(emojiList, officialList);
+
+  (docListeners.get('pointerdown') || []).forEach(fn => fn({ target: moreBtn, button: 0, clientX: 10, clientY: 10 }));
+  assert.equal(emojiList.querySelectorAll('[data-rokbot-msg-injected="1"]').length, 0, 'must not pollute emoji strip');
+  const injected = officialList.querySelectorAll('[data-rokbot-msg-injected="1"]');
+  assert.equal(injected.length, 3, 'must inject separator, Select, and Delete items into cloned menu-list');
+  assert.equal(injected[1].className, 'sand-menu-row-sample', 'Select row must clone native menu-row classes');
+  assert.ok(injected[2].classList.contains('rokbot-msg-menu__item--danger'), 'Delete row must add danger styling');
+
+  // Trigger Delete -> confirm in Sand alertdialog
+  injected[2].dispatchEvent({ type: 'click' });
+  await new Promise(r => setTimeout(r, 20));
+  const dlg = body.querySelector('[data-component="base-alert-dialog-popup"][role="alertdialog"]');
+  assert.ok(dlg, 'must open centered base-alert-dialog-popup');
+  dlg.querySelector('.rokbot-msg-btn--danger').dispatchEvent({ type: 'click' });
+  await new Promise(r => setTimeout(r, 20));
+  assert.deepEqual(deletedCalls, [{ agentId: 'agent-1', ids: ['m1'] }]);
+  ctrl.destroy();
 });

@@ -49,11 +49,51 @@ final class MessageDeleteHelper {
         final View rootDecor;
         final View closeScrimView;
         final int sheetTopPx;
+        final android.widget.ScrollView scrollView;
+        final android.widget.FrameLayout sheetFrame;
+        final ViewGroup contentView;
+        final List<View> emojiViews;
+        final View replyCardView;
+        final View copyCardView;
+        final View reportCardView;
+        final int cardBgColor;
 
-        UpstreamSheetInfo(View rootDecor, View closeScrimView, int sheetTopPx) {
+        UpstreamSheetInfo(View rootDecor, View closeScrimView, int sheetTopPx,
+                          android.widget.ScrollView scrollView,
+                          android.widget.FrameLayout sheetFrame,
+                          ViewGroup contentView,
+                          List<View> emojiViews,
+                          View replyCardView,
+                          View copyCardView,
+                          View reportCardView,
+                          int cardBgColor) {
             this.rootDecor = rootDecor;
             this.closeScrimView = closeScrimView;
             this.sheetTopPx = sheetTopPx;
+            this.scrollView = scrollView;
+            this.sheetFrame = sheetFrame;
+            this.contentView = contentView;
+            this.emojiViews = emojiViews != null ? emojiViews : Collections.emptyList();
+            this.replyCardView = replyCardView;
+            this.copyCardView = copyCardView;
+            this.reportCardView = reportCardView;
+            this.cardBgColor = cardBgColor;
+        }
+    }
+
+    static final class ChatRowHit {
+        final View rowView;
+        final Rect screenRect;
+        final Rect bubbleRect;
+        final String text;
+        final boolean isLeftSide;
+
+        ChatRowHit(View rowView, Rect screenRect, Rect bubbleRect, String text, boolean isLeftSide) {
+            this.rowView = rowView;
+            this.screenRect = screenRect;
+            this.bubbleRect = bubbleRect;
+            this.text = text;
+            this.isLeftSide = isLeftSide;
         }
     }
 
@@ -286,6 +326,11 @@ final class MessageDeleteHelper {
         if (t.isEmpty()) return true;
         if (t.matches("^\\d{1,2}:\\d{2}(\\s?[APap][Mm])?$")) return true;
         if (t.matches("^\\d{1,3}$")) return true;
+        String low = t.toLowerCase(Locale.US);
+        if (low.startsWith("today ") || low.startsWith("yesterday ")
+                || t.startsWith("今天") || t.startsWith("昨天")) {
+            return true;
+        }
         return false;
     }
 
@@ -307,14 +352,16 @@ final class MessageDeleteHelper {
                 continue;
             }
             String desc = root.getContentDescription() != null ? root.getContentDescription().toString() : "";
-            if ("msg_delete_action_dock".equals(desc) || "msg_delete_multi_sheet".equals(desc)) {
+            if ("msg_delete_action_dock".equals(desc)
+                    || "msg_delete_multi_sheet".equals(desc)
+                    || "msg_delete_confirm_sheet".equals(desc)) {
                 continue;
             }
             SheetScanState state = new SheetScanState();
             scanSheetRoot(root, state, 0, new int[1]);
             if (state.isUpstreamMessageMenu()) {
                 int topPx = state.resolveSheetTopPx(root.getHeight(), RokBotBootstrap.resolveDensity(root));
-                return new UpstreamSheetInfo(root, state.closeScrimView, topPx);
+                return state.buildInfo(root, topPx);
             }
         }
         return null;
@@ -327,6 +374,12 @@ final class MessageDeleteHelper {
         boolean hasMarkUnread;
         boolean hasOurDockMarker;
         View closeScrimView;
+        android.widget.ScrollView scrollView;
+        android.widget.FrameLayout sheetFrame;
+        ViewGroup contentView;
+        View replyView;
+        View copyView;
+        View reportView;
         int dragHandleBottom = -1;
         int interopTopPx = Integer.MAX_VALUE;
         int minActionTop = Integer.MAX_VALUE;
@@ -351,6 +404,96 @@ final class MessageDeleteHelper {
             }
             return Math.round(screenH * 0.5f);
         }
+
+        UpstreamSheetInfo buildInfo(View root, int topPx) {
+            ViewGroup cv = contentView;
+            if (cv == null && scrollView != null && scrollView.getChildCount() > 0
+                    && scrollView.getChildAt(0) instanceof ViewGroup) {
+                cv = (ViewGroup) scrollView.getChildAt(0);
+            }
+            android.widget.FrameLayout frame = sheetFrame;
+            if (frame == null && scrollView != null) {
+                android.view.ViewParent p = scrollView.getParent();
+                while (p != null) {
+                    if (p instanceof android.widget.FrameLayout
+                            && !(p instanceof android.widget.ScrollView)) {
+                        frame = (android.widget.FrameLayout) p;
+                        break;
+                    }
+                    if (p == root) break;
+                    p = p.getParent();
+                }
+            }
+            View replyCard = directChildContaining(cv, replyView);
+            View copyCard = directChildContaining(cv, copyView);
+            View reportCard = directChildContaining(cv, reportView);
+            if (reportCard == null && cv != null && copyCard != null) {
+                int copyIdx = cv.indexOfChild(copyCard);
+                if (copyIdx >= 0 && copyIdx + 1 < cv.getChildCount()) {
+                    reportCard = cv.getChildAt(copyIdx + 1);
+                }
+            }
+            List<View> emojiViews = new ArrayList<>();
+            if (cv != null) {
+                int stopIdx = replyCard != null ? cv.indexOfChild(replyCard) : Math.min(12, cv.getChildCount());
+                for (int i = 0; i < stopIdx; i++) {
+                    View ch = cv.getChildAt(i);
+                    if (ch != null) emojiViews.add(ch);
+                }
+            }
+            int bgColor = extractCardBgColor(copyCard != null ? copyCard : replyCard);
+            return new UpstreamSheetInfo(
+                    root, closeScrimView, topPx, scrollView, frame, cv,
+                    emojiViews, replyCard, copyCard, reportCard, bgColor);
+        }
+    }
+
+    private static View directChildContaining(ViewGroup parent, View descendant) {
+        if (parent == null || descendant == null) return null;
+        View cur = descendant;
+        while (cur != null) {
+            android.view.ViewParent p = cur.getParent();
+            if (p == parent) return cur;
+            if (!(p instanceof View)) return null;
+            cur = (View) p;
+        }
+        return null;
+    }
+
+    private static int extractCardBgColor(View card) {
+        if (card == null) return 0;
+        android.graphics.drawable.Drawable bg = card.getBackground();
+        if (bg == null && card instanceof ViewGroup && ((ViewGroup) card).getChildCount() > 0) {
+            bg = ((ViewGroup) card).getChildAt(0).getBackground();
+        }
+        if (bg instanceof android.graphics.drawable.ColorDrawable) {
+            int c = ((android.graphics.drawable.ColorDrawable) bg).getColor();
+            if (android.graphics.Color.alpha(c) >= 200) return c;
+        }
+        if (bg instanceof android.graphics.drawable.GradientDrawable) {
+            try {
+                if (android.os.Build.VERSION.SDK_INT >= 24) {
+                    android.content.res.ColorStateList csl = ((android.graphics.drawable.GradientDrawable) bg).getColor();
+                    if (csl != null) {
+                        int c = csl.getDefaultColor();
+                        if (android.graphics.Color.alpha(c) >= 200) return c;
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+        if (bg != null) {
+            try {
+                android.graphics.Bitmap bmp = android.graphics.Bitmap.createBitmap(4, 4, android.graphics.Bitmap.Config.ARGB_8888);
+                android.graphics.Canvas c = new android.graphics.Canvas(bmp);
+                bg.setBounds(0, 0, Math.max(24, card.getWidth()), Math.max(24, card.getHeight()));
+                c.translate(-Math.max(8, card.getWidth() / 2f), -Math.max(8, card.getHeight() / 2f));
+                bg.draw(c);
+                int px = bmp.getPixel(2, 2);
+                bmp.recycle();
+                if (android.graphics.Color.alpha(px) >= 200) return px;
+            } catch (Throwable ignored) {}
+        }
+        return 0;
     }
 
     private static void scanSheetRoot(View v, SheetScanState state, int depth, int[] visited) {
@@ -365,10 +508,27 @@ final class MessageDeleteHelper {
                 state.interopTopPx = ir.top;
             }
         }
+        if (v instanceof android.widget.ScrollView && state.scrollView == null) {
+            android.widget.ScrollView sv = (android.widget.ScrollView) v;
+            state.scrollView = sv;
+            if (sv.getChildCount() > 0 && sv.getChildAt(0) instanceof ViewGroup) {
+                state.contentView = (ViewGroup) sv.getChildAt(0);
+            }
+            android.view.ViewParent p = sv.getParent();
+            while (p != null) {
+                if (p instanceof android.widget.FrameLayout && !(p instanceof android.widget.ScrollView)) {
+                    state.sheetFrame = (android.widget.FrameLayout) p;
+                    break;
+                }
+                p = p.getParent();
+            }
+        }
         CharSequence cd = v.getContentDescription();
         if (cd != null) {
             String cds = cd.toString().trim();
-            if ("msg_delete_action_dock".equals(cds) || "msg_delete_multi_sheet".equals(cds)) {
+            if ("msg_delete_action_dock".equals(cds)
+                    || "msg_delete_multi_sheet".equals(cds)
+                    || "msg_delete_confirm_sheet".equals(cds)) {
                 state.hasOurDockMarker = true;
                 return;
             }
@@ -388,17 +548,22 @@ final class MessageDeleteHelper {
             String low = txt.trim().toLowerCase(Locale.US);
             if ("reply".equals(low) || "回复".equals(txt.trim()) || "回覆".equals(txt.trim())) {
                 state.hasReply = true;
+                if (state.replyView == null) state.replyView = v;
                 Rect r = getTransformedScreenRect(v);
                 if (r != null && r.top < state.minActionTop) state.minActionTop = r.top;
             } else if ("copy".equals(low) || "复制".equals(txt.trim()) || "複製".equals(txt.trim())) {
                 state.hasCopy = true;
+                if (state.copyView == null) state.copyView = v;
                 Rect r = getTransformedScreenRect(v);
                 if (r != null && r.top < state.minActionTop) state.minActionTop = r.top;
             } else if ("select text".equals(low) || "选择文本".equals(txt.trim()) || "選擇文字".equals(txt.trim())) {
                 state.hasSelectText = true;
+                if (state.copyView == null) state.copyView = v;
             } else if ("mark as unread".equals(low) || "mark unread".equals(low)
                     || "标为未读".equals(txt.trim()) || "標為未讀".equals(txt.trim())) {
                 state.hasMarkUnread = true;
+            } else if ("report".equals(low) || "举报".equals(txt.trim()) || "檢舉".equals(txt.trim())) {
+                if (state.reportView == null) state.reportView = v;
             }
         }
 
@@ -445,6 +610,153 @@ final class MessageDeleteHelper {
             } catch (Throwable ignored) {}
         } catch (Throwable ignored) {}
         return out;
+    }
+
+    static android.widget.ScrollView findChatScrollView(Activity activity, View decor) {
+        if (decor == null) return null;
+        android.widget.EditText composer = activity != null
+                ? RokBotBootstrap.findSingleChatComposerInput(activity, decor)
+                : null;
+        int compTop = decor.getHeight();
+        if (composer != null) {
+            Rect cr = getTransformedScreenRect(composer);
+            if (cr != null) compTop = cr.top;
+        }
+        List<android.widget.ScrollView> list = new ArrayList<>();
+        collectScrollViews(decor, list, 0);
+        android.widget.ScrollView best = null;
+        int bestArea = 0;
+        for (android.widget.ScrollView sv : list) {
+            if (sv.getVisibility() != View.VISIBLE) continue;
+            if ("msg_delete_inline_root".equals(String.valueOf(sv.getTag()))) continue;
+            Rect r = getTransformedScreenRect(sv);
+            if (r == null || r.height() < decor.getHeight() * 0.25f || r.width() < decor.getWidth() * 0.7f) {
+                continue;
+            }
+            if (r.top >= compTop) continue;
+            int area = r.width() * r.height();
+            if (area > bestArea) {
+                bestArea = area;
+                best = sv;
+            }
+        }
+        return best;
+    }
+
+    private static void collectScrollViews(View v, List<android.widget.ScrollView> out, int depth) {
+        if (v == null || depth > 24 || v.getVisibility() != View.VISIBLE) return;
+        if ("msg_delete_inline_root".equals(String.valueOf(v.getTag()))) return;
+        if (v instanceof android.widget.ScrollView) {
+            out.add((android.widget.ScrollView) v);
+        }
+        if (v instanceof ViewGroup) {
+            ViewGroup vg = (ViewGroup) v;
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                collectScrollViews(vg.getChildAt(i), out, depth + 1);
+            }
+        }
+    }
+
+    static List<ChatRowHit> collectVisibleChatRows(android.widget.ScrollView chatScroll, int maxBottomPx, float density) {
+        List<ChatRowHit> out = new ArrayList<>();
+        if (chatScroll == null || chatScroll.getChildCount() == 0) return out;
+        Rect scrollRect = getTransformedScreenRect(chatScroll);
+        if (scrollRect == null) return out;
+        int minTop = Math.max(scrollRect.top, Math.round(52f * density));
+        int limitBottom = Math.min(scrollRect.bottom, maxBottomPx);
+        int scrollLeft = scrollRect.left;
+        int minBubbleH = Math.round(22f * density);
+        int leftThreshold = Math.round(48f * density);
+
+        ViewGroup host = chatScroll.getChildAt(0) instanceof ViewGroup ? (ViewGroup) chatScroll.getChildAt(0) : null;
+        if (host == null) return out;
+        for (int peel = 0; peel < 4; peel++) {
+            if (host.getChildCount() == 1 && host.getChildAt(0) instanceof ViewGroup) {
+                ViewGroup only = (ViewGroup) host.getChildAt(0);
+                if (only.getChildCount() >= 2 && only.getWidth() >= chatScroll.getWidth() * 0.85f) {
+                    host = only;
+                    continue;
+                }
+            }
+            break;
+        }
+        for (int i = 0; i < host.getChildCount(); i++) {
+            View row = host.getChildAt(i);
+            if (row == null || row.getVisibility() != View.VISIBLE || row.getAlpha() <= 0.05f) continue;
+            Rect r = getTransformedScreenRect(row);
+            if (r == null || r.height() < minBubbleH || r.bottom <= minTop || r.top >= limitBottom) continue;
+            List<TextSnippet> snippets = new ArrayList<>();
+            collectTextSnippets(row, snippets, 0, new int[1]);
+            StringBuilder sb = new StringBuilder();
+            int minSnippetLeft = Integer.MAX_VALUE;
+            int minSnippetRight = Integer.MIN_VALUE;
+            int minBodyTop = Integer.MAX_VALUE;
+            int maxBodyBottom = Integer.MIN_VALUE;
+            for (TextSnippet s : snippets) {
+                if (looksLikeTimestampOrCounter(s.text)) continue;
+                if (sb.length() > 0) sb.append(' ');
+                sb.append(s.text);
+                if (s.rect != null) {
+                    if (s.rect.left < minSnippetLeft) minSnippetLeft = s.rect.left;
+                    if (s.rect.right > minSnippetRight) minSnippetRight = s.rect.right;
+                    if (s.rect.top < minBodyTop) minBodyTop = s.rect.top;
+                    if (s.rect.bottom > maxBodyBottom) maxBodyBottom = s.rect.bottom;
+                }
+            }
+            String text = normalizeText(sb.toString());
+            if (text.isEmpty()) continue;
+            int contentLeft = minSnippetLeft < Integer.MAX_VALUE ? minSnippetLeft : r.left;
+            int bubbleTop = minBodyTop < Integer.MAX_VALUE
+                    ? Math.max(r.top, minBodyTop - Math.round(8f * density))
+                    : r.top;
+            int bubbleBottom = maxBodyBottom > Integer.MIN_VALUE
+                    ? Math.min(r.bottom, maxBodyBottom + Math.round(8f * density))
+                    : r.bottom;
+            Rect bubbleRect = new Rect(
+                    contentLeft,
+                    bubbleTop,
+                    minSnippetRight > Integer.MIN_VALUE ? minSnippetRight : r.right,
+                    Math.max(bubbleTop + minBubbleH, bubbleBottom));
+            boolean isLeftSide = (contentLeft - scrollLeft) < leftThreshold;
+            out.add(new ChatRowHit(row, r, bubbleRect, text, isLeftSide));
+        }
+        java.util.Collections.sort(out, (a, b) -> Integer.compare(a.bubbleRect.top, b.bubbleRect.top));
+        return out;
+    }
+
+    static List<MessageEntry> resolveEntriesForVisibleRows(List<MessageEntry> entries, List<ChatRowHit> rows) {
+        List<MessageEntry> resolved = new ArrayList<>(rows.size());
+        Set<String> used = new HashSet<>();
+        for (ChatRowHit hit : rows) {
+            MessageEntry m = matchMessageEntry(entries, hit.text);
+            if (m != null && !used.contains(m.id)) {
+                resolved.add(m);
+                used.add(m.id);
+            } else {
+                resolved.add(null);
+            }
+        }
+        // Bottom-up fallback for duplicate messages (e.g. multiple "OK" bubbles)
+        for (int i = rows.size() - 1; i >= 0; i--) {
+            if (resolved.get(i) != null) continue;
+            String norm = normalizeText(rows.get(i).text);
+            if (norm.isEmpty()) continue;
+            MessageEntry match = null;
+            for (int j = entries.size() - 1; j >= 0; j--) {
+                MessageEntry cand = entries.get(j);
+                if (used.contains(cand.id)) continue;
+                String cn = normalizeText(cand.text);
+                if (cn.equals(norm) || (!cn.isEmpty() && (norm.contains(cn) || cn.contains(norm)))) {
+                    match = cand;
+                    break;
+                }
+            }
+            if (match != null) {
+                resolved.set(i, match);
+                used.add(match.id);
+            }
+        }
+        return resolved;
     }
 
     static Set<String> idSetOf(List<MessageEntry> entries) {

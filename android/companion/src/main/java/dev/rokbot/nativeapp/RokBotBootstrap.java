@@ -1272,6 +1272,18 @@ public class RokBotBootstrap {
             if (ev != null) {
                 try {
                     int action = ev.getActionMasked();
+                    View curDecor = mWindow.getDecorView();
+                    if (MessageDeleteSheet.shouldInterceptChatTap(mActivity, curDecor, ev)) {
+                        MotionEvent cancelEv = MotionEvent.obtain(ev);
+                        cancelEv.setAction(MotionEvent.ACTION_CANCEL);
+                        try {
+                            mOrig.dispatchTouchEvent(cancelEv);
+                        } finally {
+                            cancelEv.recycle();
+                        }
+                        mPendingTap = null;
+                        return true;
+                    }
                     if (action == MotionEvent.ACTION_DOWN) {
                         mPendingTap = null;
                         View decor = mWindow.getDecorView();
@@ -1300,7 +1312,8 @@ public class RokBotBootstrap {
                                 HitResult hit = findNativeTargetAtPoint(mActivity, decor, ev.getRawX(), ev.getRawY());
                                 if (hit != null) {
                                     mPendingTap = new PendingTap(hit.target, hit.hitRect, hit.inScrollable, ev.getRawX(), ev.getRawY());
-                                } else if (Storage.isPaired(mActivity) && isReactActivity(mActivity)) {
+                                } else if (!MessageDeleteSheet.isMultiSelectActive()
+                                        && Storage.isPaired(mActivity) && isReactActivity(mActivity)) {
                                     MessageDeleteHelper.onChatTouchDown(mActivity, decor, ev.getRawX(), ev.getRawY());
                                 }
                             }
@@ -1371,7 +1384,16 @@ public class RokBotBootstrap {
             return mOrig.dispatchTouchEvent(ev);
         }
 
-        @Override public boolean dispatchKeyEvent(KeyEvent event) { return mOrig.dispatchKeyEvent(event); }
+        @Override public boolean dispatchKeyEvent(KeyEvent event) {
+            if (event != null && event.getKeyCode() == KeyEvent.KEYCODE_BACK
+                    && MessageDeleteSheet.isMultiSelectActive()) {
+                if (event.getAction() == KeyEvent.ACTION_UP) {
+                    MessageDeleteSheet.handleBackPressed(mActivity);
+                }
+                return true;
+            }
+            return mOrig.dispatchKeyEvent(event);
+        }
         @Override public boolean dispatchKeyShortcutEvent(KeyEvent event) { return mOrig.dispatchKeyShortcutEvent(event); }
         @Override public boolean dispatchTrackballEvent(MotionEvent event) { return mOrig.dispatchTrackballEvent(event); }
         @Override public boolean dispatchGenericMotionEvent(MotionEvent event) { return mOrig.dispatchGenericMotionEvent(event); }
