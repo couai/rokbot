@@ -17,6 +17,34 @@ const HOST_OWNED_BINDINGS = new Set([
   'SandBoxWindowSeatStaleError',
 ]);
 
+const LEGACY_OFF_BOX_SCREENSHOT_NOTE = /^It is stored off your box; open it with Read\.$/m;
+
+function withOffBoxScreenshotGuidance(factory) {
+  const hasLegacyNote = part => part?.type === 'text' && typeof part.text === 'string' &&
+    LEGACY_OFF_BOX_SCREENSHOT_NOTE.test(part.text);
+  return function createTool(...args) {
+    const tool = factory.apply(this, args);
+    if (typeof tool.render !== 'function') return tool;
+    return {
+      ...tool,
+      async render(...renderArgs) {
+        const result = await tool.render(...renderArgs);
+        if (result?.isError || !Array.isArray(result?.content) || !result.content.some(hasLegacyNote)) return result;
+
+        // The original tool already emits image blocks. The file URL is for sharing the capture,
+        // not for reading via the execution box; do not suggest another filesystem operation.
+        const hasImage = result.content.some(part => part?.type === 'image' && part.data?.length > 0);
+        const guidance = 'The saved file is a Host attachment, not a box file. ' + (hasImage
+          ? 'The image is included inline in this result; inspect it directly without reading the file.'
+          : 'No inline screenshot image was returned; capture a fresh screenshot if you need to inspect it.');
+        return { ...result, content: result.content.map(part => hasLegacyNote(part)
+          ? { ...part, text: part.text.replace(LEGACY_OFF_BOX_SCREENSHOT_NOTE, guidance) }
+          : part) };
+      },
+    };
+  };
+}
+
 function isAgentToolCallType(ToolCall) {
   if (typeof ToolCall !== 'function') return false;
   if (ToolCall.typeName === 'agent.v1.ToolCall') return true;
@@ -84,7 +112,10 @@ export function resolveComputerRecoveryBindings(library, directory) {
 export async function installRecoveredComputer(library, directory) {
   const { original, resolved } = resolveComputerRecoveryBindings(library, directory);
   const constructed = await constructRecoveredModules(library.computerRecoveryPlan,
-    resolved, directory, 'Computer/Box');
+    resolved, directory, 'Computer/Box', { overrides: {
+      createComputerTool: withOffBoxScreenshotGuidance,
+      createScreenshotTool: withOffBoxScreenshotGuidance,
+    } });
   const extraClasses = [library.LoopbackSandBox, original.LoopbackSandBox, constructed.bindings.LoopbackSandBox];
   const deployment = installRemoteBoxAdapter(constructed.bindings, original, process.env, extraClasses);
   const bindings = library.installRecoveredComputer(constructed.bindings);

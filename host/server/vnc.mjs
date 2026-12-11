@@ -132,60 +132,87 @@ export class VncTickets {
   }
   rewrite(value, deviceId, origin, { botId = null } = {}) {
     if (!value || typeof value !== "object") return value;
-    if (Array.isArray(value))
-      return value.map((item) => this.rewrite(item, deviceId, origin, { botId }));
+    if (Array.isArray(value)) {
+      let copy = null;
+      for (let i = 0; i < value.length; i++) {
+        const next = this.rewrite(value[i], deviceId, origin, { botId });
+        if (next !== value[i]) {
+          if (!copy) copy = value.slice();
+          copy[i] = next;
+        }
+      }
+      return copy ?? value;
+    }
     const currentBotId = typeof value.agentId === "string" && value.agentId ? value.agentId : botId;
-    return Object.fromEntries(
-      Object.entries(value).map(([key, item]) => {
-        if ((key !== "vncUrl" && key !== "forkVncUrl") || typeof item !== "string")
-          return [key, this.rewrite(item, deviceId, origin, { botId: currentBotId })];
+    let copy = null;
+    for (const key of Object.keys(value)) {
+      const item = value[key];
+      let next;
+      if ((key !== "vncUrl" && key !== "forkVncUrl") || typeof item !== "string") {
+        next = this.rewrite(item, deviceId, origin, { botId: currentBotId });
+      } else {
         try {
           const original = new URL(item);
-          if (original.protocol !== "http:" && original.protocol !== "https:")
-            return [key, null];
-          let slot = allowedPorts.get(original.port);
-          let path =
-            original.pathname === "/" ? "/vnc.html" : original.pathname;
-          if (!slot) {
-            const matched = vncPath(original.pathname);
-            if (!matched) return [key, null];
-            slot = matched.slot;
-            path = matched.path;
+          if (original.protocol !== "http:" && original.protocol !== "https:") {
+            next = null;
+          } else {
+            let slot = allowedPorts.get(original.port);
+            let path =
+              original.pathname === "/" ? "/vnc.html" : original.pathname;
+            if (!slot) {
+              const matched = vncPath(original.pathname);
+              if (!matched) {
+                next = null;
+              } else {
+                slot = matched.slot;
+                path = matched.path;
+              }
+            }
+            if (next === null || !vncPath(`/vnc/${slot}${path}`)) {
+              next = null;
+            } else {
+              const socket = new URL(
+                original.searchParams.get("path") ?? "websockify",
+                "http://vnc.invalid/",
+              );
+              if (
+                socket.origin !== "http://vnc.invalid" ||
+                (socket.pathname !== "/websockify" && !/^\/vnc\/(desktop|fork)\/websockify$/.test(socket.pathname))
+              ) {
+                next = null;
+              } else {
+                const ticket = this.issue(deviceId, slot, windowToken(socket.searchParams.get("token")), currentBotId);
+                socket.searchParams.delete("gateway_token");
+                socket.searchParams.set("ticket", ticket);
+                const result = new URL(`/vnc/${slot}${path}`, origin);
+                result.search = original.search;
+                for (const name of ["host", "port", "gateway_token"])
+                  result.searchParams.delete(name);
+                result.searchParams.set(
+                  "encrypt",
+                  result.protocol === "https:" ? "1" : "0",
+                );
+                result.searchParams.set(
+                  "path",
+                  `/vnc/${slot}/websockify${socket.search}`,
+                );
+                result.searchParams.set("autoconnect", "true");
+                result.searchParams.set("resize", "scale");
+                result.searchParams.set("ticket", ticket);
+                next = result.href;
+              }
+            }
           }
-          if (!vncPath(`/vnc/${slot}${path}`)) return [key, null];
-          const socket = new URL(
-            original.searchParams.get("path") ?? "websockify",
-            "http://vnc.invalid/",
-          );
-          if (
-            socket.origin !== "http://vnc.invalid" ||
-            (socket.pathname !== "/websockify" && !/^\/vnc\/(desktop|fork)\/websockify$/.test(socket.pathname))
-          )
-            return [key, null];
-          const ticket = this.issue(deviceId, slot, windowToken(socket.searchParams.get("token")), currentBotId);
-          socket.searchParams.delete("gateway_token");
-          socket.searchParams.set("ticket", ticket);
-          const result = new URL(`/vnc/${slot}${path}`, origin);
-          result.search = original.search;
-          for (const name of ["host", "port", "gateway_token"])
-            result.searchParams.delete(name);
-          result.searchParams.set(
-            "encrypt",
-            result.protocol === "https:" ? "1" : "0",
-          );
-          result.searchParams.set(
-            "path",
-            `/vnc/${slot}/websockify${socket.search}`,
-          );
-          result.searchParams.set("autoconnect", "true");
-          result.searchParams.set("resize", "scale");
-          result.searchParams.set("ticket", ticket);
-          return [key, result.href];
         } catch {
-          return [key, null];
+          next = null;
         }
-      }),
-    );
+      }
+      if (next !== item) {
+        if (!copy) copy = { ...value };
+        copy[key] = next;
+      }
+    }
+    return copy ?? value;
   }
 }
 /** A box window token from a vncUrl's socket (`2`..`63`, the X display number), or null. */

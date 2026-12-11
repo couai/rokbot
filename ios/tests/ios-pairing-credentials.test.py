@@ -168,6 +168,8 @@ class PairingCredentialsTests(unittest.TestCase):
         self.assertIn("RBSettingsContextUnknown", bootstrap)
         self.assertIn("RBInvalidateSettingsContextCache", bootstrap)
         self.assertIn("RBNoteSettingsMarkerOnView", bootstrap)
+        self.assertIn("RBSubtreeContainsBotProfileMarker", bootstrap)
+        self.assertNotIn('@"Usage", @"用量"', bootstrap)
         self.assertIn("RBVerifyAppIntentCredentialsAsync", bootstrap)
         self.assertNotIn("if (matched || epoch == RBSettingsContextEpoch)", bootstrap)
         push = (

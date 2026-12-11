@@ -2577,6 +2577,7 @@ function syncSettingsHub() {
 
 /** Handles the full hierarchical mobile back stack across overlays, settings, details, search, and chat. */
 export function mobileBack() {
+  if (globalThis.__rokbotMessageDeleteBack?.()) return 'handled';
   const settingsLayout = document.querySelector('.sand-settings-layout');
   const settingsDialog = settingsLayout?.closest('[role="dialog"], [data-component="base-dialog-popup"]') || null;
   const searchPalette = document.querySelector('.sand-command-palette');
@@ -3112,6 +3113,7 @@ function installMessageSwipeReply() {
 
 function findSwipeableBottomSheet(target) {
   if (!(target instanceof Element)) return null;
+  if (target.closest('[data-rokbot-msg-menu], [data-rokbot-msg-confirm], [data-rokbot-msg-bar]')) return null;
   const chooser = target.closest('.rokbot-chooser-sheet');
   if (chooser) return { el: chooser, kind: 'chooser' };
   const menu = target.closest('[data-component="menu-popup"], [data-component="select-popup"], .ui-menu:not(.ui-menu--virtualized)');
@@ -3195,11 +3197,11 @@ function installLongPressContextMenu() {
   addEventListener('touchstart', event => {
     cancel();
     if (!isPhone() || event.touches.length !== 1 || !(event.target instanceof Element)) return;
-    const row = event.target.closest('.sand-agents-sidebar .sand-agent-item');
-    const msg = !row ? event.target.closest('.sand-virtual-transcript .sand-message-action-anchor') : null;
-    const target = row || msg;
+    const msg = event.target.closest('.sand-virtual-transcript .sand-message-action-anchor');
+    const target = msg;
     if (!target) return;
-    if (msg && event.target.closest('button, a, input, textarea, [contenteditable="true"]')) return;
+    if (msg && event.target.closest('button, a, input, textarea, [contenteditable="true"], .rokbot-msg-select-bar, [data-rokbot-msg-menu], [data-rokbot-msg-confirm]')) return;
+    if (document.querySelector('.rokbot-msg-selecting')) return;
     const touch = event.touches[0];
     const startX = touch.clientX;
     const startY = touch.clientY;

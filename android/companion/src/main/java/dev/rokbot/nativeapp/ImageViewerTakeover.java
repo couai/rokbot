@@ -71,6 +71,7 @@ final class ImageViewerTakeover {
     private static final String EXPO_IMAGE = "expo.modules.image.ExpoImageViewWrapper";
     private static final long MIN_SCAN_INTERVAL_MS = 120L;
     private static final long ACTIVE_OVERLAY_SCAN_INTERVAL_MS = 500L;
+    private static final long IDLE_SCAN_INTERVAL_MS = 400L;
     private static final long TAP_IDENTITY_TTL_MS = 2500L;
     private static final long TAP_SETTLE_GRACE_MS = 320L;
     private static final long OPEN_SETTLE_GRACE_MS = 140L;
@@ -143,8 +144,16 @@ final class ImageViewerTakeover {
     private static void scheduleScan(long delayMs) {
         if (sScanScheduled) return;
         sScanScheduled = true;
-        long minInterval = sOverlay != null ? ACTIVE_OVERLAY_SCAN_INTERVAL_MS : MIN_SCAN_INTERVAL_MS;
-        long since = SystemClock.uptimeMillis() - sLastScanAt;
+        long now = SystemClock.uptimeMillis();
+        long minInterval;
+        if (sOverlay != null) {
+            minInterval = ACTIVE_OVERLAY_SCAN_INTERVAL_MS;
+        } else if (sSessionCover.get() != null || (now - sLastTappedAt) <= 4000L) {
+            minInterval = MIN_SCAN_INTERVAL_MS;
+        } else {
+            minInterval = IDLE_SCAN_INTERVAL_MS;
+        }
+        long since = now - sLastScanAt;
         MAIN.postDelayed(SCAN, Math.max(delayMs, minInterval - since));
     }
 

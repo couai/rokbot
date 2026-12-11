@@ -2170,10 +2170,25 @@
       });
     }
 
+    let domSyncRaf = 0;
+    const scheduleDomSync = () => {
+      if (destroyed) return;
+      const raf = win?.requestAnimationFrame || globalThis.requestAnimationFrame;
+      if (typeof raf !== 'function') {
+        syncDom();
+        return;
+      }
+      if (domSyncRaf) return;
+      domSyncRaf = raf(() => {
+        domSyncRaf = 0;
+        if (!destroyed) syncDom();
+      });
+    };
+
     if (typeof MutationObserver === 'function' && doc.documentElement) {
       observer = new MutationObserver((mutations) => {
         if (mutations.every((m) => isOwnNode(m.target))) return;
-        syncDom();
+        scheduleDomSync();
       });
       observer.observe(doc.documentElement, { childList: true, subtree: true });
     }
@@ -2202,6 +2217,10 @@
       },
       destroy() {
         destroyed = true;
+        if (domSyncRaf) {
+          (win?.cancelAnimationFrame || globalThis.cancelAnimationFrame)?.(domSyncRaf);
+          domSyncRaf = 0;
+        }
         if (pollTimer) clearTimeout(pollTimer);
         if (closeTimer) clearTimeout(closeTimer);
         if (scrollIdleTimer) clearTimeout(scrollIdleTimer);

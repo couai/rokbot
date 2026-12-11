@@ -72,9 +72,10 @@ test('Usage wiring: range switch, report API, Canvas views, filters, export and 
   assert.match(ua, /setOnLongClickListener/, 'long press shows the exact number');
   assert.match(ua, /new HorizontalScrollView\(this\)/, 'filter chips and sort chips scroll sideways');
   assert.match(ua, /mContent\.animate\(\)\.alpha\(1f\)/, 'content fades in after a range change');
-  for (const label of ['"总花费"', '"总 Token"', '"请求次数"', '"平均耗时"', '"失败率"', '"缓存命中率"', '"Token 构成"', '"趋势"', '"维度拆分"',
+  for (const label of ['"总花费"', '"总 Token"', '"请求次数"', '"平均耗时"', '"Token 速度"', '"首次延迟"', '"失败率"', '"缓存命中率"', '"Token 构成"', '"趋势"', '"维度拆分"',
     '"请求明细"', '"上一页"', '"下一页"', '"按模型"', '"按类型"', '"筛选"', '"重试"', '"请求数"', '"输入"', '"输出"', '"模型占比"',
-    '"Total tokens"', '"Requests"', '"Cache hit rate"', '"Share by model"', '"Breakdown"'])
+    '"Total tokens"', '"Requests"', '"Token speed"', '"First-token latency"', '"Cache hit rate"', '"Share by model"', '"Breakdown"',
+    'usage_card_throughput', 'usage_card_ttft', 'UsageReport.SORT_THROUGHPUT', 'UsageReport.SORT_TTFT'])
     assert.ok(ua.includes(label), `label ${label}`);
   for (const name of ['UsageActivity.java', 'UsageReport.java', 'UsageRangeSheet.java', 'UsageChartView.java']) {
     const src = read(name);
@@ -790,5 +791,126 @@ test('Mock host: GET /local/usage/report over the demo ledger, export=csv, 400 a
     assert.equal(legacy.total, 41350);
   } finally {
     await old.stop();
+  }
+});
+
+test('UsageReport JVM: token speed (tok/s) and first-token latency (TTFT) parsing, formatting, tone, and sorting', async () => {
+  const androidJar = [
+    process.env.ANDROID_HOME && path.join(process.env.ANDROID_HOME, 'platforms/android-36/android.jar'),
+    path.join(os.homedir(), 'Library/Android/sdk/platforms/android-36/android.jar'),
+  ].find(p => p && fs.existsSync(p));
+  assert.ok(androidJar, 'android-36 android.jar must exist');
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-usage-ttft-'));
+  try {
+    const jsonDir = path.join(tmp, 'json/org/json');
+    const jsonClasses = path.join(tmp, 'json-classes');
+    const appClasses = path.join(tmp, 'app-classes');
+    const testClasses = path.join(tmp, 'test-classes');
+    fs.mkdirSync(jsonDir, { recursive: true });
+    fs.mkdirSync(jsonClasses, { recursive: true });
+    fs.mkdirSync(appClasses, { recursive: true });
+    fs.mkdirSync(testClasses, { recursive: true });
+
+    // Reuse existing Mini/JSONObject/JSONArray test helper from bot-profile-card.test.mjs pattern.
+    const shimSrc = fs.readFileSync(path.join(NATIVE_ROOT, 'tests/bot-profile-card.test.mjs'), 'utf8');
+    const m = shimSrc.match(/const ORG_JSON_SHIM = \{([\s\S]*?)\n\};/);
+    assert.ok(m, 'ORG_JSON_SHIM found');
+    const entries = new Function(`return {${m[1]}};`)();
+    const shimFiles = [];
+    for (const [rel, code] of Object.entries(entries)) {
+      const target = path.join(tmp, 'json', rel);
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, code);
+      shimFiles.push(target);
+    }
+    cp.execFileSync('javac', ['--release', '17', '-encoding', 'UTF-8', '-d', jsonClasses, ...shimFiles]);
+    cp.execFileSync('javac', [
+      '--release', '17', '-encoding', 'UTF-8',
+      '-cp', jsonClasses,
+      '-d', appClasses,
+      path.join(SRC, 'UsageModel.java'),
+      path.join(SRC, 'UsageReport.java'),
+    ]);
+
+    const harness = path.join(tmp, 'VerifyUsageSpeedTtft.java');
+    fs.writeFileSync(harness, `
+package dev.rokbot.nativeapp;
+import org.json.JSONObject;
+import java.util.List;
+
+public class VerifyUsageSpeedTtft {
+    static void check(boolean cond, String msg) {
+        if (!cond) throw new AssertionError(msg);
+    }
+    static void eq(Object a, Object b, String msg) {
+        if (a == null ? b != null : !a.equals(b)) throw new AssertionError(msg + ": got " + a + " expected " + b);
+    }
+    public static void main(String[] args) throws Exception {
+        String payload = "{"
+            + "\\"version\\":2,"
+            + "\\"range\\":{\\"id\\":\\"today\\",\\"from\\":\\"2026-12-10\\",\\"to\\":\\"2026-12-10\\",\\"days\\":1,\\"unit\\":\\"hour\\"},"
+            + "\\"totals\\":{"
+            + "  \\"requests\\":4,\\"input\\":1000,\\"output\\":400,\\"total\\":1400,\\"cached\\":200,"
+            + "  \\"durationRecorded\\":4,\\"avgDurationMs\\":2000,\\"p50DurationMs\\":1800,\\"p95DurationMs\\":3200,"
+            + "  \\"ttftRecorded\\":3,\\"avgTtftMs\\":620,\\"p50TtftMs\\":590,"
+            + "  \\"outputTokensPerSec\\":74.2,\\"totalTokensPerSec\\":198.4"
+            + "},"
+            + "\\"buckets\\":[{\\"start\\":\\"2026-12-10T02\\",\\"requests\\":2,\\"total\\":700,\\"output\\":200,\\"avgDurationMs\\":1500,\\"avgTtftMs\\":510,\\"outputTokensPerSec\\":68.5}],"
+            + "\\"dimensions\\":{"
+            + "  \\"model\\":["
+            + "    {\\"key\\":\\"m-slow\\",\\"label\\":\\"m-slow\\",\\"requests\\":2,\\"total\\":800,\\"output\\":200,\\"avgDurationMs\\":3000,\\"durationRecorded\\":2,\\"avgTtftMs\\":900,\\"outputTokensPerSec\\":31.5,\\"share\\":0.57},"
+            + "    {\\"key\\":\\"m-fast\\",\\"label\\":\\"m-fast\\",\\"requests\\":2,\\"total\\":600,\\"output\\":200,\\"avgDurationMs\\":1000,\\"durationRecorded\\":2,\\"avgTtftMs\\":420,\\"outputTokensPerSec\\":112.4,\\"share\\":0.43}"
+            + "  ]"
+            + "},"
+            + "\\"requests\\":{"
+            + "  \\"total\\":1,\\"offset\\":0,\\"limit\\":20,"
+            + "  \\"items\\":[{\\"id\\":\\"r1\\",\\"at\\":\\"2026-12-10T02:00:00.000Z\\",\\"input\\":250,\\"output\\":100,\\"total\\":350,\\"durationMs\\":2000,\\"ttftMs\\":620,\\"generationMs\\":1380,\\"outputTokensPerSec\\":72.5,\\"status\\":\\"ok\\"}]"
+            + "}"
+            + "}";
+        UsageReport.Report r = UsageReport.parse(new JSONObject(payload));
+        eq(r.totals.avgTtftMs, 620.0, "totals.avgTtftMs");
+        eq(r.totals.p50TtftMs, 590.0, "totals.p50TtftMs");
+        eq(r.totals.ttftRecorded, 3L, "totals.ttftRecorded");
+        eq(r.totals.outputTokensPerSec, 74.2, "totals.outputTokensPerSec");
+        eq(r.totals.totalTokensPerSec, 198.4, "totals.totalTokensPerSec");
+        eq(UsageReport.formatThroughput(UsageReport.effectiveOutputTps(r.totals), true), "74.2 tok/s", "format throughput < 100");
+        eq(UsageReport.formatThroughput(UsageReport.effectiveTotalTps(r.totals), true), "198 tok/s", "format throughput >= 100");
+        eq(UsageReport.formatThroughput(null, true), "未记录", "format null throughput zh");
+        eq(UsageReport.latencyPercentilesNote(r.totals, true), "P50 1.8 s · P95 3.2 s", "percentiles note");
+
+        eq(UsageReport.changeTone("outputTokensPerSec", 0.2), UsageReport.TONE_GOOD, "speed up is good");
+        eq(UsageReport.changeTone("outputTokensPerSec", -0.2), UsageReport.TONE_WARN, "speed down is warn");
+        eq(UsageReport.changeTone("avgTtftMs", 0.2), UsageReport.TONE_WARN, "ttft up is warn");
+        eq(UsageReport.changeTone("avgTtftMs", -0.2), UsageReport.TONE_GOOD, "ttft down is good");
+
+        eq(r.buckets.get(0).avgTtftMs, 510.0, "bucket.avgTtftMs");
+        eq(r.buckets.get(0).outputTokensPerSec, 68.5, "bucket.outputTokensPerSec");
+
+        UsageReport.Request req = r.items.get(0);
+        eq(req.ttftMs, 620L, "req.ttftMs");
+        eq(req.generationMs, 1380L, "req.generationMs");
+        eq(req.outputTokensPerSec, 72.5, "req.outputTokensPerSec");
+
+        List<UsageReport.Row> bySpeed = UsageReport.sortRows(r.rows("model"), UsageReport.SORT_THROUGHPUT, true, "model", true);
+        eq(bySpeed.get(0).key, "m-fast", "sort by speed desc");
+        List<UsageReport.Row> byTtft = UsageReport.sortRows(r.rows("model"), UsageReport.SORT_TTFT, false, "model", true);
+        eq(byTtft.get(0).key, "m-fast", "sort by ttft asc");
+
+        UsageReport.Totals fallback = new UsageReport.Totals();
+        fallback.output = 300;
+        fallback.durationRecorded = 2;
+        fallback.avgDurationMs = 1500.0;
+        eq(UsageReport.effectiveOutputTps(fallback), 100.0, "fallback tps derivation");
+
+        System.out.println("USAGE_SPEED_TTFT_JVM_OK");
+    }
+}
+`);
+    cp.execFileSync('javac', ['--release', '17', '-encoding', 'UTF-8', '-cp', `${appClasses}:${jsonClasses}`, '-d', testClasses, harness]);
+    const out = cp.execFileSync('java', ['-cp', `${testClasses}:${appClasses}:${jsonClasses}`, 'dev.rokbot.nativeapp.VerifyUsageSpeedTtft'], { encoding: 'utf8' });
+    assert.ok(out.includes('USAGE_SPEED_TTFT_JVM_OK'), out);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

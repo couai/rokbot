@@ -25,6 +25,7 @@ import { createListArrangement, withListArrangement, subscribeWithListArrangemen
 import { subscribeVoiceCallStream, withLocalVoiceCall } from './local-voice-call.mjs';
 import { installLocalOnboarding, withLocalOnboarding } from './local-onboarding.mjs';
 import { withSearchAnswer } from './search-answer.mjs';
+import { listDeletableMessages, deleteTranscriptMessages } from './message-delete.mjs';
 
 const stateDir = process.env.ROKBOT_STATE_DIR ?? process.env.GROKBOT_STATE_DIR ?? '/research/state';
 const originalDir = process.env.ROKBOT_ORIGINAL_HOST ?? process.env.GROKBOT_ORIGINAL_HOST ?? '/research/original-host';
@@ -295,6 +296,12 @@ try {
     if (args?.action === 'rokbot.proactive.reload') {
       host.transcript?.rokbotProactive?.reloadSettings?.();
       return { ok: true };
+    }
+    if (args?.action === 'rokbot.messages.list') {
+      return listDeletableMessages(host, args.agentId, args);
+    }
+    if (args?.action === 'rokbot.messages.delete') {
+      return deleteTranscriptMessages(host, args.agentId, args.ids);
     }
     return host.requireHostExtensions().api('mcp').applicationRpc(args);
   };

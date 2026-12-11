@@ -49,6 +49,19 @@ export const GROUP_COORDINATION_NOTE = 'Coordinate in this room, where the user 
   + 'the work is done, report the result here and address the user. If a message is addressed to another member, or '
   + 'someone else is already handling it, stay silent.';
 
+/**
+ * Appended to every local member prompt: a group turn runs on the member's own runner with its full
+ * toolset. Its browser is reached only through Task (subagent_type computerUse), which a tool search
+ * for "browser" does not find, so members concluded that "the group cannot use the browser" and sent
+ * the user to their 1:1 chat for work they could do in the room (the publisher of the Minecraft
+ * group asked for that every morning after one such search).
+ */
+export const GROUP_TOOLS_NOTE = 'Your turns in this room have your full toolset, the same as in your 1:1 chat. Browser '
+  + 'and desktop work (signed-in websites, uploads, forms) goes to a Task subagent with subagent_type computerUse, '
+  + 'longer work to an executor; their results come back to you here in the room. Do the work from here: never ask the '
+  + 'user to continue it in your 1:1 chat because you are in a group. Only what needs the user themselves (a scan, a '
+  + 'login, a verification code) happens in your 1:1 chat.';
+
 /** How many extra orchestrator runs one user message may chain while members are still addressed. */
 export const MAX_ROOM_RELAY_CONTINUATIONS = 8;
 
@@ -226,7 +239,7 @@ export function createRoomAttachments() {
 function memberPrompt(request) {
   const parts = [request.prompt];
   if (typeof request.hiddenPrompt === 'string' && request.hiddenPrompt.trim()) parts.push(request.hiddenPrompt);
-  parts.push(GROUP_COORDINATION_NOTE, GROUP_APPROVAL_NOTE);
+  parts.push(GROUP_COORDINATION_NOTE, GROUP_TOOLS_NOTE, GROUP_APPROVAL_NOTE);
   return parts.join('\n\n');
 }
 

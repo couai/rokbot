@@ -163,13 +163,19 @@ final class VoiceCallOverlay {
             HOOKED_DECORS.put(decor, Boolean.TRUE);
             ViewTreeObserver vto = decor.getViewTreeObserver();
             vto.addOnGlobalLayoutListener(() -> scheduleScan(40L));
-            vto.addOnScrollChangedListener(() -> scheduleScan(40L));
+            vto.addOnScrollChangedListener(() -> {
+                long now = SystemClock.uptimeMillis();
+                boolean activeCall = sCallScreenVisible || (now - sLastVoiceMintMs <= 10_000L);
+                scheduleScan(activeCall ? 40L : 400L);
+            });
             vto.addOnDrawListener(() -> {
                 if (!sResumed || sScanScheduled) return;
                 long now = SystemClock.uptimeMillis();
-                if (now - sLastDrawScheduleMs >= 100L) {
+                boolean activeCall = sCallScreenVisible || (now - sLastVoiceMintMs <= 10_000L);
+                long minStep = activeCall ? 100L : 400L;
+                if (now - sLastDrawScheduleMs >= minStep) {
                     sLastDrawScheduleMs = now;
-                    scheduleScan(80L);
+                    scheduleScan(activeCall ? 80L : 400L);
                 }
             });
         }

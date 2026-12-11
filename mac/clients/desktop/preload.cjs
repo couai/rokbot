@@ -1,6 +1,7 @@
 require('./workspace-keys.cjs');
 require('./suggestions-composer.cjs');
 require('./group-create-loader.cjs');
+require('./message-delete-loader.cjs');
 require('./settings-nav-loader.cjs');
 require('./bot-profile-loader.cjs');
 require('./tasks-proactive-loader.cjs');
@@ -91,6 +92,8 @@ contextBridge.exposeInMainWorld('localBot', {
   proactiveTrigger: (agentId, payload) => ipcRenderer.invoke('rokbot-local:proactive-trigger', { agentId, payload }),
   contextInspect: (agentId, opts) => ipcRenderer.invoke('rokbot-local:context-inspect', { agentId, ...(opts ?? {}) }),
   contextCompact: (agentId, payload) => ipcRenderer.invoke('rokbot-local:context-compact', { agentId, ...(payload ?? {}) }),
+  listMessages: (agentId, limit) => ipcRenderer.invoke('rokbot-local:list-messages', { agentId, limit }),
+  deleteMessages: (agentId, ids) => ipcRenderer.invoke('rokbot-local:delete-messages', { agentId, ids }),
   onTaskProgress: callback => {
     const listener = (_event, payload) => callback(payload);
     ipcRenderer.on('rokbot-local:task-progress', listener);

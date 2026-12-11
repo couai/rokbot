@@ -38,9 +38,12 @@ export async function deleteAgentsWithLibrary(
   }
   const value = await upstream.json();
   if (upstream.ok) {
-    await library.removeAgents(body.ids);
-    await automationWebhooks?.removeAgents(body.ids);
-    if (onDeleted) await onDeleted(body.ids);
+    const deletedIds = Array.isArray(value?.deletedIds) ? value.deletedIds : body.ids;
+    if (deletedIds.length > 0) {
+      await library.removeAgents(deletedIds);
+      await automationWebhooks?.removeAgents(deletedIds);
+      if (onDeleted) await onDeleted(deletedIds);
+    }
   }
   sendJson(response, upstream.status, value);
 }

@@ -209,8 +209,26 @@ export function createAgentMessageSender({ tm, fromAgentId, federation, canReach
     const roster = tm.roster?.listAgentsSync?.() ?? [];
     // A Bot of another user of this Host is answered exactly like an id nobody has.
     const target = roster.find((agent) => agent.id === targetId && canReach(agent.id));
-    if (!target || target.isGroup || tm.sessions?.isAgentGone?.(targetId)) {
+    if (!target || tm.sessions?.isAgentGone?.(targetId)) {
       return `No teammate with id ${targetId || '(empty)'} on this Host. Use an id from your teammates list.`;
+    }
+    if (target.isGroup) {
+      // SendToAgent posts into a group the sender belongs to (the tool says so). This sender used to
+      // answer a group id with "No teammate", so a member reporting to its group from its 1:1 chat
+      // reported that the group could not be reached.
+      const turn = groupTurn();
+      const body = typeof text === 'string' ? text.trim() : '';
+      if (turn?.room?.id === targetId && typeof turn.onRoomPost === 'function') {
+        if (!body) return 'The message is empty, so nothing was sent.';
+        turn.onRoomPost({ type: 'text', content: body });
+        return `Posted to the group "${target.name}".`;
+      }
+      if (typeof tm.groupChat?.postToGroupWithStatus !== 'function') {
+        return 'Cannot post to this group: group chat is unavailable on this Host.';
+      }
+      const res = await tm.groupChat.postToGroupWithStatus({ fromAgentId, groupId: targetId, text: body, priority: priority === true });
+      const reply = String(res?.reply ?? res?.status ?? 'The group did not answer.');
+      return attached ? `${reply} The images were not posted: a group post carries text only.` : reply;
     }
     if (tm.sessions?.isServerHostedAgent?.(targetId)) {
       return `Cannot message ${target.name}: it is hosted on the server, not on this Host.`;

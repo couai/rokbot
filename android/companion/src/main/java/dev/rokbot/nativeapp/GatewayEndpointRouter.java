@@ -90,6 +90,7 @@ public final class GatewayEndpointRouter {
                 TaskProgressOverlay.onGatewayRequest(path, id);
                 CodingLinkCardOverlay.onGatewayRequest(path, id);
                 VoiceCallOverlay.onGatewayRequest(path, id);
+                MessageDeleteHelper.onGatewayRequest(path, id);
             }
         }
     }
@@ -114,6 +115,7 @@ public final class GatewayEndpointRouter {
             TaskProgressOverlay.onGatewayRequest(path, id);
             CodingLinkCardOverlay.onGatewayRequest(path, id);
             VoiceCallOverlay.onGatewayRequest(path, id);
+            MessageDeleteHelper.onGatewayRequest(path, id);
         }
     }
 

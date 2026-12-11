@@ -44,9 +44,10 @@ final class UsageReport {
 
     static class Totals {
         long requests, input, output, total, cached, cacheWrite, reasoning, failed, cancelled;
-        long statusRecorded, durationRecorded, costRecorded;
+        long statusRecorded, durationRecorded, ttftRecorded, costRecorded;
         /** null = not recorded in the range. */
-        Double avgDurationMs, failureRate, cacheHitRate, cost;
+        Double avgDurationMs, p50DurationMs, p95DurationMs, avgTtftMs, p50TtftMs;
+        Double outputTokensPerSec, totalTokensPerSec, failureRate, cacheHitRate, cost;
 
         void read(JSONObject o) {
             requests = count(o, "requests");
@@ -60,8 +61,15 @@ final class UsageReport {
             cancelled = count(o, "cancelled");
             statusRecorded = count(o, "statusRecorded");
             durationRecorded = count(o, "durationRecorded");
+            ttftRecorded = count(o, "ttftRecorded");
             costRecorded = count(o, "costRecorded");
             avgDurationMs = num(o, "avgDurationMs");
+            p50DurationMs = num(o, "p50DurationMs");
+            p95DurationMs = num(o, "p95DurationMs");
+            avgTtftMs = num(o, "avgTtftMs");
+            p50TtftMs = num(o, "p50TtftMs");
+            outputTokensPerSec = num(o, "outputTokensPerSec");
+            totalTokensPerSec = num(o, "totalTokensPerSec");
             failureRate = num(o, "failureRate");
             cacheHitRate = num(o, "cacheHitRate");
             cost = num(o, "cost");
@@ -94,8 +102,8 @@ final class UsageReport {
     static final class Request {
         String id, at, kind, model, agentId, agent, profileId, profile, providerId, provider, effort, status, error, requestId;
         long input, output, total, cached, cacheWrite, reasoning;
-        Long durationMs;
-        Double cost;
+        Long durationMs, ttftMs, generationMs;
+        Double outputTokensPerSec, totalTokensPerSec, cacheHitRate, cost;
     }
 
     static final class Report {
@@ -273,6 +281,13 @@ final class UsageReport {
             q.reasoning = count(o, "reasoning");
             Double d = num(o, "durationMs");
             q.durationMs = d == null ? null : Math.round(d);
+            Double ttft = num(o, "ttftMs");
+            q.ttftMs = ttft == null ? null : Math.round(ttft);
+            Double gen = num(o, "generationMs");
+            q.generationMs = gen == null ? null : Math.round(gen);
+            q.outputTokensPerSec = num(o, "outputTokensPerSec");
+            q.totalTokensPerSec = num(o, "totalTokensPerSec");
+            q.cacheHitRate = num(o, "cacheHitRate");
             q.status = str(o, "status");
             q.error = str(o, "error");
             q.cost = num(o, "cost");
@@ -418,6 +433,52 @@ final class UsageReport {
         return zh ? minutes + " 分 " + seconds + " 秒" : minutes + "m " + seconds + "s";
     }
 
+    /** Effective output throughput (tok/s): server-reported decode speed, else derived from output / duration. */
+    static Double effectiveOutputTps(Totals t) {
+        if (t == null) return null;
+        if (t.outputTokensPerSec != null && !Double.isNaN(t.outputTokensPerSec) && !Double.isInfinite(t.outputTokensPerSec)) {
+            return t.outputTokensPerSec;
+        }
+        if (t.avgDurationMs != null && t.avgDurationMs > 0 && t.durationRecorded > 0 && t.output > 0) {
+            return Math.round((t.output / ((t.avgDurationMs * t.durationRecorded) / 1000.0)) * 10.0) / 10.0;
+        }
+        return null;
+    }
+
+    /** Effective total throughput (tok/s): server-reported, else derived from total / duration. */
+    static Double effectiveTotalTps(Totals t) {
+        if (t == null) return null;
+        if (t.totalTokensPerSec != null && !Double.isNaN(t.totalTokensPerSec) && !Double.isInfinite(t.totalTokensPerSec)) {
+            return t.totalTokensPerSec;
+        }
+        if (t.avgDurationMs != null && t.avgDurationMs > 0 && t.durationRecorded > 0 && t.total > 0) {
+            return Math.round((t.total / ((t.avgDurationMs * t.durationRecorded) / 1000.0)) * 10.0) / 10.0;
+        }
+        return null;
+    }
+
+    static String formatThroughput(Double tps, boolean zh) {
+        return formatThroughput(tps, missing(zh));
+    }
+
+    static String formatThroughput(Double tps, String none) {
+        if (tps == null || Double.isNaN(tps) || Double.isInfinite(tps) || tps <= 0) return none;
+        double v = tps;
+        if (v >= 100) return UsageModel.formatExact(Math.round(v)) + " tok/s";
+        return round(v, 1) + " tok/s";
+    }
+
+    static String latencyPercentilesNote(Totals t, boolean zh) {
+        if (t == null) return null;
+        StringBuilder sb = new StringBuilder();
+        if (t.p50DurationMs != null) sb.append("P50 ").append(formatDuration(t.p50DurationMs, zh));
+        if (t.p95DurationMs != null) {
+            if (sb.length() > 0) sb.append(" · ");
+            sb.append("P95 ").append(formatDuration(t.p95DurationMs, zh));
+        }
+        return sb.length() > 0 ? sb.toString() : null;
+    }
+
     /** A 0–1 rate as a share: 「3%」「<0.1%」; null = `none`. */
     static String formatRate(Double rate, String none) {
         if (rate == null) return none;
@@ -436,10 +497,15 @@ final class UsageReport {
 
     static final int TONE_NEUTRAL = 0, TONE_WARN = 1, TONE_GOOD = 2;
 
-    /** Durations and failure rates that rise are a warning, falling ones good; everything else neutral. */
+    /** Durations, TTFT and failure rates that rise are a warning, falling ones good; higher hit rate/throughput is good. */
     static int changeTone(String key, Double ratio) {
         if (ratio == null || formatChange(ratio).isEmpty() || "0%".equals(formatChange(ratio))) return TONE_NEUTRAL;
-        if ("avgDurationMs".equals(key) || "failureRate".equals(key)) return ratio > 0 ? TONE_WARN : TONE_GOOD;
+        if ("avgDurationMs".equals(key) || "avgTtftMs".equals(key) || "failureRate".equals(key)) {
+            return ratio > 0 ? TONE_WARN : TONE_GOOD;
+        }
+        if ("cacheHitRate".equals(key) || "outputTokensPerSec".equals(key)) {
+            return ratio > 0 ? TONE_GOOD : TONE_WARN;
+        }
         return TONE_NEUTRAL;
     }
 
@@ -710,12 +776,15 @@ final class UsageReport {
     // ---------------------------------------------------------------- sorting
 
     static final String SORT_TOTAL = "total", SORT_REQUESTS = "requests", SORT_DURATION = "avgDurationMs",
+            SORT_THROUGHPUT = "outputTokensPerSec", SORT_TTFT = "avgTtftMs",
             SORT_FAILURE = "failureRate", SORT_COST = "cost", SORT_NAME = "name";
 
     private static Double sortValue(Row row, String column) {
         switch (column) {
             case SORT_REQUESTS: return (double) row.requests;
             case SORT_DURATION: return row.avgDurationMs;
+            case SORT_THROUGHPUT: return effectiveOutputTps(row);
+            case SORT_TTFT: return row.avgTtftMs;
             case SORT_FAILURE: return row.failureRate;
             case SORT_COST: return row.cost;
             default: return (double) row.total;

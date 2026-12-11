@@ -1103,6 +1103,24 @@ public class HostApiClient {
         return requireJsonObject(res);
     }
 
+    public static JSONArray listMessages(Context context, String agentId, int limit) throws Exception {
+        JSONObject req = new JSONObject();
+        req.put("agentId", agentId != null ? agentId : "");
+        req.put("limit", Math.max(1, Math.min(500, limit)));
+        HttpResult res = authedPost(context, "/local/messages/list", req, 20000);
+        JSONObject obj = requireJsonObject(res);
+        JSONArray arr = obj != null ? obj.optJSONArray("messages") : null;
+        return arr != null ? arr : new JSONArray();
+    }
+
+    public static JSONObject deleteMessages(Context context, String agentId, List<String> ids) throws Exception {
+        JSONObject req = new JSONObject();
+        req.put("agentId", agentId != null ? agentId : "");
+        req.put("ids", ids != null ? new JSONArray(ids) : new JSONArray());
+        HttpResult res = authedPost(context, "/local/messages/delete", req, 30000);
+        return requireJsonObject(res);
+    }
+
     public static JSONObject getHostSettings(Context context) throws Exception {
         HttpResult res = authedPost(context, "/api/getHostSettings", new JSONObject(), 20000);
         return requireJsonObject(res);

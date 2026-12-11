@@ -2698,6 +2698,28 @@ public class VerifyR3Harness {
         check(resolveViewM.invoke(null, reactAct, agentNotifTitle) == null, "NotificationsToggle with subtitle must NOT hijack");
         check(findAtPointM.invoke(null, reactAct, agentProfileGroup, 200f, 470f) == null, "NotificationsToggle point hit with subtitle must stay in RN");
 
+        // Bot Profile single-row "通知" + HostView switch card with caption outside card + Bot Profile rows must NOT hijack to PushSettingsActivity
+        FakeViewGroup botProfileScreen = new FakeViewGroup();
+        botProfileScreen.leftPx = 0; botProfileScreen.topPx = 0; botProfileScreen.wPx = 1080; botProfileScreen.hPx = 2400; botProfileScreen.res = res;
+        FakeTextView bpRoutines = new FakeTextView();
+        bpRoutines.leftPx = 92; bpRoutines.topPx = 1100; bpRoutines.wPx = 400; bpRoutines.hPx = 58; bpRoutines.text = "定时任务";
+        FakeViewGroup bpNotifCard = new FakeViewGroup();
+        bpNotifCard.leftPx = 42; bpNotifCard.topPx = 1800; bpNotifCard.wPx = 996; bpNotifCard.hPx = 160; bpNotifCard.res = res;
+        FakeTextView bpNotifTitle = new FakeTextView();
+        bpNotifTitle.leftPx = 92; bpNotifTitle.topPx = 1850; bpNotifTitle.wPx = 400; bpNotifTitle.hPx = 58; bpNotifTitle.text = "通知";
+        expo.modules.ui.HostView bpNotifSw = new expo.modules.ui.HostView();
+        bpNotifSw.leftPx = 852; bpNotifSw.topPx = 1815; bpNotifSw.wPx = 137; bpNotifSw.hPx = 126; bpNotifSw.desc = "通知";
+        bpNotifCard.addMockChild(bpNotifTitle);
+        bpNotifCard.addMockChild(bpNotifSw);
+        FakeTextView bpCaption = new FakeTextView();
+        bpCaption.leftPx = 92; bpCaption.topPx = 1980; bpCaption.wPx = 700; bpCaption.hPx = 44; bpCaption.text = "Bot完成任务或等你处理时通知你";
+        botProfileScreen.addMockChild(bpRoutines);
+        botProfileScreen.addMockChild(bpNotifCard);
+        botProfileScreen.addMockChild(bpCaption);
+        check(resolveViewM.invoke(null, reactAct, bpNotifTitle) == null, "Bot Profile 通知 row must NOT hijack to PushSettingsActivity");
+        check(findAtPointM.invoke(null, reactAct, botProfileScreen, 200f, 1870f) == null, "Bot Profile 通知 text tap must stay in RN");
+        check(findAtPointM.invoke(null, reactAct, botProfileScreen, 920f, 1870f) == null, "Bot Profile 通知 switch tap must stay in RN");
+
         // 7) "Usage, 12%" + SVG multi-node (<= 32 nodes) -> UsageActivity
         FakeViewGroup usageCard = new FakeViewGroup();
         usageCard.leftPx = 0; usageCard.topPx = 200; usageCard.wPx = 680; usageCard.hPx = 120; usageCard.clickable = true; usageCard.res = res;

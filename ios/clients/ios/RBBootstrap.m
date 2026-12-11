@@ -11,6 +11,7 @@
 #import "RBDiagnostics.h"
 #import "RBGroupCreate.h"
 #import "RBLocalize.h"
+#import "RBMessageDelete.h"
 #import "RBModels.h"
 #import "RBSuggestions.h"
 #import "RBUpdater.h"
@@ -329,11 +330,47 @@ static NSSet<NSString *> *RBSettingsContextLabels(void) {
       @"Auto-review", @"自动审查", @"自動審查",
       @"Appearance", @"外观", @"外觀",
       @"Language", @"语言", @"語言",
-      @"Usage", @"用量",
       @"Bot 电脑", @"Bot Computer"
     ]];
   });
   return set;
+}
+static NSSet<NSString *> *RBBotProfileExclusiveLabels(void) {
+  static NSSet<NSString *> *set;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    set = [NSSet setWithArray:@[
+      @"定时任务", @"定時任務", @"routines",
+      @"指令", @"instructions",
+      @"上下文窗口", @"context window",
+      @"任务进度", @"任務進度", @"task progress"
+    ]];
+  });
+  return set;
+}
+static BOOL RBSubtreeContainsBotProfileMarker(UIView *root, NSUInteger depth) {
+  if (!root || root.hidden || root.alpha < 0.01 || depth > 24) return NO;
+  NSString *raw = nil;
+  if ([root isKindOfClass:UILabel.class]) {
+    raw = ((UILabel *)root).text;
+  } else if (root.bounds.size.height <= 240.0 && root.subviews.count <= 12) {
+    raw = root.accessibilityLabel;
+  }
+  if (raw.length && raw.length <= 160) {
+    NSString *low = RBTrimWhitespaceIfNeeded(raw).lowercaseString;
+    if ([RBBotProfileExclusiveLabels() containsObject:low]) return YES;
+    if ([low containsString:@"bot完成任务"] || [low containsString:@"bot 完成任务"] ||
+        [low containsString:@"等你处理时通知"] || [low containsString:@"需要你处理时通知"] ||
+        [low containsString:@"finishes a task"] || [low containsString:@"when this bot"] ||
+        [low containsString:@"alerts when replies"] || [low containsString:@"notify when this bot"] ||
+        [low containsString:@"get notified when"]) {
+      return YES;
+    }
+  }
+  for (UIView *child in root.subviews) {
+    if (RBSubtreeContainsBotProfileMarker(child, depth + 1)) return YES;
+  }
+  return NO;
 }
 static BOOL RBSubtreeContainsSettingsMarker(UIView *root, NSSet<NSString *> *markers, NSUInteger depth) {
   if (!root || root.hidden || root.alpha < 0.01 || depth > 24) return NO;
@@ -395,7 +432,8 @@ RBSettingsContextState RBGlobalSettingsContextState(UIView *view) {
   if (!controller || !controller.isViewLoaded) return RBSettingsContextNo;
   if (hasCached && cachedEpoch == RBSettingsContextEpoch)
     return cachedMatched ? RBSettingsContextYes : RBSettingsContextNo;
-  BOOL matched = RBSubtreeContainsSettingsMarker(controller.view, RBSettingsContextLabels(), 0);
+  BOOL isBotProfile = RBSubtreeContainsBotProfileMarker(controller.view, 0);
+  BOOL matched = !isBotProfile && RBSubtreeContainsSettingsMarker(controller.view, RBSettingsContextLabels(), 0);
   uint64_t packed = (RBSettingsContextEpoch << 1) | (matched ? 1ULL : 0ULL);
   objc_setAssociatedObject(controller, &RBSettingsContextCacheKey, @(packed), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
   return matched ? RBSettingsContextYes : RBSettingsContextNo;
@@ -421,6 +459,11 @@ static void RBNoteSettingsMarkerOnView(UIView *view) {
   BOOL hasCached = RBSettingsContextCacheLookup(controller, &cachedMatched, &cachedEpoch);
   if (hasCached && cachedMatched && cachedEpoch == RBSettingsContextEpoch)
     return;
+  if (RBSubtreeContainsBotProfileMarker(controller.view, 0)) {
+    uint64_t noPacked = (RBSettingsContextEpoch << 1) | 0ULL;
+    objc_setAssociatedObject(controller, &RBSettingsContextCacheKey, @(noPacked), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return;
+  }
   uint64_t packed = (RBSettingsContextEpoch << 1) | 1ULL;
   objc_setAssociatedObject(controller, &RBSettingsContextCacheKey, @(packed), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
   if (hasCached && !cachedMatched) {
@@ -1011,6 +1054,7 @@ static void RBTouches(id self, SEL selector, NSSet<UITouch *> *touches, UIEvent 
     for (UIView *v = touch.view; v; v = v.superview)
       if (RBIsPluginTag(v.tag))
         return;
+  RBMessageDeleteNoteTouch(touches, event);
   NSSet<NSString *> *touchHostLabels = RBTouchHostLabels();
   BOOL paired = RBConnection.shared.isPaired;
   Class scrollViewClass = RBScrollViewClass();
@@ -1066,6 +1110,7 @@ static id RBTask(id self, SEL selector, NSURLRequest *request, id completion) {
 static void RBInstall(void) {
   RBInstallDeepLinks();
   RBInstallSuggestions();
+  RBInstallMessageDelete();
   if (!RBOriginalLayout) {
     Class cls = NSClassFromString(@"RCTViewComponentView");
     Method method = class_getInstanceMethod(cls, @selector(layoutSubviews));

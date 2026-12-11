@@ -191,7 +191,7 @@ export function totalsOf(rows, prices) {
   return finish(sum, Boolean(prices));
 }
 
-const CHANGE_KEYS = ['requests', 'total', 'input', 'output', 'cached', 'reasoning', 'cost', 'avgDurationMs', 'failureRate', 'cacheHitRate', 'outputTokensPerSec'];
+const CHANGE_KEYS = ['requests', 'total', 'input', 'output', 'cached', 'reasoning', 'cost', 'avgDurationMs', 'avgTtftMs', 'failureRate', 'cacheHitRate', 'outputTokensPerSec'];
 /**
  * The change from `previous` to `current` per key: (current - previous) / previous, or null when
  * either side did not record the value or the previous one was 0.
@@ -468,6 +468,7 @@ export async function usageReport(directory, request = {}) {
       return { start, requests: sum.requests, total: sum.total, input: sum.input, output: sum.output, cached: sum.cached,
         cacheWrite: sum.cacheWrite, reasoning: sum.reasoning, failed: sum.failed, avgDurationMs: sum.avgDurationMs,
         p50DurationMs: sum.p50DurationMs, p95DurationMs: sum.p95DurationMs,
+        avgTtftMs: sum.avgTtftMs, p50TtftMs: sum.p50TtftMs,
         outputTokensPerSec: sum.outputTokensPerSec, totalTokensPerSec: sum.totalTokensPerSec,
         cacheHitRate: sum.cacheHitRate, cost: sum.cost,
         models: [...models].map(([model, total]) => ({ model, total })).sort((a, b) => b.total - a.total) };

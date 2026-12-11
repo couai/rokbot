@@ -28,13 +28,11 @@ import android.util.Log;
 import android.util.LruCache;
 import android.util.TypedValue;
 import android.view.Gravity;
-import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewTreeObserver;
 import android.view.animation.LinearInterpolator;
 import android.view.inputmethod.BaseInputConnection;
-import android.view.inputmethod.EditorInfo;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
@@ -161,6 +159,7 @@ final class ComposerSuggestionsOverlay {
     private static volatile List<String> sQuickPhrases = Collections.emptyList();
     private static volatile long sSettingsSyncedAt = 0L;
     private static final AtomicBoolean sSettingsLoading = new AtomicBoolean(false);
+    private static volatile boolean sSending = false;
 
     private static final Runnable SCAN = () -> {
         sScanScheduled = false;
@@ -188,7 +187,14 @@ final class ComposerSuggestionsOverlay {
             HOOKED.put(decor, Boolean.TRUE);
             ViewTreeObserver vto = decor.getViewTreeObserver();
             vto.addOnGlobalLayoutListener(() -> scheduleScan(0L));
-            vto.addOnDrawListener(() -> scheduleScan(0L));
+            vto.addOnDrawListener(() -> {
+                if ((sBar != null && sBar.getVisibility() == View.VISIBLE)
+                        || (sPill != null && sPill.getVisibility() == View.VISIBLE)
+                        || (sGhost != null && sGhost.getVisibility() == View.VISIBLE)
+                        || activity.getCurrentFocus() instanceof EditText) {
+                    scheduleScan(0L);
+                }
+            });
             vto.addOnGlobalFocusChangeListener((oldFocus, newFocus) -> scheduleScan(0L));
         }
         if (Storage.isPaired(activity)) {
@@ -383,6 +389,11 @@ final class ComposerSuggestionsOverlay {
             clearCompletion();
             return;
         }
+        if (sSending) {
+            hideBar();
+            clearCompletion();
+            return;
+        }
         View decor = act.getWindow() != null ? act.getWindow().getDecorView() : null;
         if (!(decor instanceof ViewGroup)) {
             hideBar();
@@ -403,8 +414,16 @@ final class ComposerSuggestionsOverlay {
             clearCompletion();
             return;
         }
+        View focusedView = act.getCurrentFocus();
+        if (!(focusedView instanceof EditText)) {
+            hideBar();
+            clearCompletion();
+            return;
+        }
 
-        EditText composer = findChatComposerInput(act, decor);
+        EditText composer = (focusedView == sActiveInput.get() && focusedView.isAttachedToWindow())
+                ? (EditText) focusedView
+                : findChatComposerInput(act, decor);
         if (composer == null) {
             hideBar();
             clearCompletion();
@@ -1107,20 +1126,45 @@ final class ComposerSuggestionsOverlay {
     }
 
     /**
-     * Fills the composer with the tapped suggestion and immediately triggers send on the RN composer.
+     * Sends the tapped suggestion directly via Host POST /api/sendPrompt (matching iOS
+     * RBSuggestions.m), never synthesizing clicks on adjacent RN composer buttons (which can
+     * trigger voice recognition / dictation when the composer is empty or still syncing).
+     * Falls back to filling the draft if no active Bot id is known or direct send fails.
      */
     private static void sendSuggestion(Activity act, String text) {
-        EditText target = sActiveInput.get();
-        if (target == null || !target.isAttachedToWindow()) return;
-        try {
-            hideBar();
-            target.requestFocus();
-            target.setText(text);
-            target.setSelection(text.length());
-            triggerSendWithRetry(act, target, 0);
-        } catch (Throwable t) {
-            Log.w(TAG, "sendSuggestion failed: " + t.getClass().getSimpleName());
+        String trimmed = text != null ? text.trim() : "";
+        if (trimmed.isEmpty()) return;
+        if (act == null || act.isFinishing() || act.isDestroyed()) return;
+        String agentId = resolveActiveAgentId();
+        if (agentId.isEmpty() || !Storage.isPaired(act)) {
+            fillDraft(trimmed);
+            return;
         }
+        if (sSending) return;
+        sSending = true;
+        hideBar();
+        clearCompletion();
+        final Context appCtx = act.getApplicationContext();
+        IO.execute(() -> {
+            boolean sent = false;
+            try {
+                HostApiClient.sendPrompt(appCtx, agentId, null, trimmed, null, null);
+                sent = true;
+            } catch (Throwable t) {
+                Log.w(TAG, "sendSuggestion direct sendPrompt failed: " + t.getClass().getSimpleName());
+            }
+            final boolean ok = sent;
+            MAIN.post(() -> {
+                sSending = false;
+                if (ok) {
+                    LOAD_STATE.cancel();
+                    sDismissedKey = "";
+                    onGatewayRequest("/api/sendPrompt", agentId);
+                } else {
+                    fillDraft(trimmed);
+                }
+            });
+        });
     }
 
     /** Replaces the composer text with a local completion; the user still sends it. */
@@ -1134,87 +1178,6 @@ final class ComposerSuggestionsOverlay {
             hideBar();
         } catch (Throwable t) {
             Log.w(TAG, "fillDraft failed: " + t.getClass().getSimpleName());
-        }
-    }
-
-    private static void triggerSendWithRetry(Activity act, EditText target, int attempt) {
-        MAIN.postDelayed(() -> {
-            if (act == null || act.isFinishing() || act.isDestroyed() || !target.isAttachedToWindow()) return;
-            View decor = act.getWindow() != null ? act.getWindow().getDecorView() : null;
-            View sendBtn = decor != null ? findComposerSendButton(act, decor, target) : null;
-            if (sendBtn != null && sendBtn.isEnabled()) {
-                sendBtn.performClick();
-                return;
-            }
-            if (attempt < 4) {
-                triggerSendWithRetry(act, target, attempt + 1);
-                return;
-            }
-            // Fallback: trigger IME send action / Enter key on the EditText.
-            try {
-                target.onEditorAction(EditorInfo.IME_ACTION_SEND);
-            } catch (Throwable ignored) {}
-            try {
-                target.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER));
-                target.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER));
-            } catch (Throwable ignored) {}
-        }, attempt == 0 ? 75L : 90L);
-    }
-
-    /**
-     * Locates the React Native send button adjacent to the composer EditText by accessibility
-     * description first, then falling back to the rightmost clickable button aligned with the composer.
-     */
-    private static View findComposerSendButton(Activity act, View root, EditText composer) {
-        float density = Math.max(1f, act.getResources().getDisplayMetrics().density);
-        int[] cLoc = new int[2];
-        composer.getLocationOnScreen(cLoc);
-        int cTop = cLoc[1] - UiChrome.dp(act, 24);
-        int cBottom = cLoc[1] + composer.getHeight() + UiChrome.dp(act, 24);
-        int cRightMin = cLoc[0] + composer.getWidth() / 2;
-
-        View[] labeledMatch = new View[1];
-        View[] rightMostClickable = new View[1];
-        int[] rightMostX = new int[] { -1 };
-        int maxBtnSize = Math.round(72f * density);
-        int minBtnSize = Math.round(22f * density);
-        int[] vLoc = new int[2];
-
-        scanForSendButton(root, composer, cTop, cBottom, cRightMin, minBtnSize, maxBtnSize, vLoc, labeledMatch, rightMostClickable, rightMostX, 0);
-        return labeledMatch[0] != null ? labeledMatch[0] : rightMostClickable[0];
-    }
-
-    private static void scanForSendButton(View v, EditText composer, int cTop, int cBottom, int cRightMin,
-                                          int minSize, int maxSize, int[] vLoc,
-                                          View[] labeledMatch, View[] rightMostClickable, int[] rightMostX, int depth) {
-        if (v == null || depth > 80 || v.getVisibility() != View.VISIBLE || !v.isShown()) return;
-        if (v == sBar || v == composer || v == sPill || v == sGhost) return;
-
-        int w = v.getWidth(), h = v.getHeight();
-        if (w >= minSize && h >= minSize && w <= maxSize && h <= maxSize && v.isClickable() && v.isEnabled()) {
-            v.getLocationOnScreen(vLoc);
-            int cy = vLoc[1] + h / 2;
-            if (cy >= cTop && cy <= cBottom && vLoc[0] >= cRightMin) {
-                CharSequence cd = v.getContentDescription();
-                String desc = cd != null ? cd.toString().toLowerCase(Locale.US) : "";
-                boolean isNonSend = desc.contains("attach") || desc.contains("plus") || desc.contains("add")
-                        || desc.contains("mic") || desc.contains("voice") || desc.contains("audio")
-                        || desc.contains("stop") || desc.contains("停止") || desc.contains("语音") || desc.contains("附件");
-                boolean isSendDesc = desc.contains("send") || desc.contains("发送") || desc.contains("傳送");
-                if (isSendDesc) {
-                    labeledMatch[0] = v;
-                } else if (!isNonSend && vLoc[0] > rightMostX[0]) {
-                    rightMostX[0] = vLoc[0];
-                    rightMostClickable[0] = v;
-                }
-            }
-        }
-        if (v instanceof ViewGroup) {
-            ViewGroup vg = (ViewGroup) v;
-            for (int i = 0; i < vg.getChildCount(); i++) {
-                scanForSendButton(vg.getChildAt(i), composer, cTop, cBottom, cRightMin,
-                        minSize, maxSize, vLoc, labeledMatch, rightMostClickable, rightMostX, depth + 1);
-            }
         }
     }
 

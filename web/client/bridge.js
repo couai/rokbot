@@ -15,6 +15,7 @@ import { installWebviewFrames } from './webview.js';
 import { installLayoutFixes, computerStageOpen, phoneBack, showConversation } from './layout.js';
 import './desktop/composer-assist.js';
 import './desktop/group-create.js';
+import './desktop/message-delete.js';
 import './desktop/coding-workbench-entry.js';
 import './desktop/settings-nav.js';
 import './desktop/about-settings.js';
@@ -397,6 +398,8 @@ window.localBot = Object.freeze({
   deleteQuickPhrase: id => gateway.request(`/local/suggestions/phrases/${encodeURIComponent(id)}`, null, timeout(10000), 'DELETE'),
   reorderQuickPhrases: ids => gateway.request('/local/suggestions/phrases/reorder', { ids }, timeout(10000), 'PUT'),
   downloadAttachmentsZip: payload => services.call('downloadAttachmentsZip', payload),
+  listMessages: ({ agentId, limit } = {}) => gateway.request('/local/messages/list', { agentId, limit }, timeout(20000), 'POST'),
+  deleteMessages: ({ agentId, ids } = {}) => gateway.request('/local/messages/delete', { agentId, ids }, timeout(30000), 'POST'),
   // Canvases (desktop recipe extensions/canvas.js): the web listener serves private canvas frames
   // to this page's session, so frames load from the page's own origin.
   canvasList: ({ agentId } = {}) => gateway.request(`/local/canvases?agentId=${encodeURIComponent(agentId ?? '')}`, null, timeout(15000), 'GET'),
@@ -618,6 +621,14 @@ globalThis.RokBotGroupCreate?.installGroupCreate?.({
   createGroup: body => gateway.command('createGroup', body),
   openAgent,
 });
+const messageDeleteController = globalThis.RokBotMessageDelete?.installMessageDelete?.({
+  document,
+  window,
+  locale,
+  getViewingAgentId: () => viewingAgentId,
+  listMessages: ({ agentId, limit } = {}) => gateway.request('/local/messages/list', { agentId, limit }, timeout(20000), 'POST'),
+  deleteMessages: ({ agentId, ids } = {}) => gateway.request('/local/messages/delete', { agentId, ids }, timeout(30000), 'POST'),
+});
 if (anchorFallback) log(`[webview] CSS anchor positioning fallback active (${navigator.userAgent.match(/Chrome\/[\d.]+/)?.[0] ?? 'unknown'})`);
 
 // ---- Android shell events and the back gesture --------------------------------------------
@@ -627,6 +638,7 @@ function visible(element) {
   return box.width > 0 && box.height > 0 && getComputedStyle(element).visibility !== 'hidden';
 }
 function back() {
+  if (messageDeleteController?.handleBack?.()) return 'handled';
   const overlay = [...document.querySelectorAll('[role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"], [aria-modal="true"], [data-radix-popper-content-wrapper]')]
     .filter(visible).pop();
   if (overlay) {

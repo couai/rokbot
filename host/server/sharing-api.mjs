@@ -1,11 +1,31 @@
 import { jsonBody, sendJson, check } from './security.mjs';
 
-/** A Host with no fixed public URL resolves its own links against the paired endpoint. */
+/** A Host with no fixed public URL resolves its own links against the paired endpoint (copy-on-write). */
 export function rewriteSharingUrls(value, origin) {
-  if (Array.isArray(value)) return value.map(item => rewriteSharingUrls(item, origin));
   if (!value || typeof value !== 'object') return value;
-  return Object.fromEntries(Object.entries(value).map(([key, item]) => [key,
-    key === 'shareUrl' && item === '/admin?view=sharing' ? `${origin}${item}` : rewriteSharingUrls(item, origin)]));
+  if (Array.isArray(value)) {
+    let copy = null;
+    for (let i = 0; i < value.length; i++) {
+      const next = rewriteSharingUrls(value[i], origin);
+      if (next !== value[i]) {
+        if (!copy) copy = value.slice();
+        copy[i] = next;
+      }
+    }
+    return copy ?? value;
+  }
+  let copy = null;
+  for (const key of Object.keys(value)) {
+    const item = value[key];
+    const next = key === 'shareUrl' && item === '/admin?view=sharing'
+      ? `${origin}${item}`
+      : rewriteSharingUrls(item, origin);
+    if (next !== item) {
+      if (!copy) copy = { ...value };
+      copy[key] = next;
+    }
+  }
+  return copy ?? value;
 }
 
 function archive(input) {

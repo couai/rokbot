@@ -795,7 +795,7 @@
       const isSendLabel = label.includes('send') || label.includes('发送') || label.includes('傳送');
       const isSubmit = btn.type === 'submit' || btn.getAttribute?.('type') === 'submit';
       if (isSendLabel || isSubmit) {
-        if (label.includes('stop') || label.includes('停止') || label.includes('voice') || label.includes('语音') || label.includes('mic')) continue;
+        if (label.includes('stop') || label.includes('停止') || label.includes('voice') || label.includes('语音') || label.includes('mic') || label.includes('dictat') || label.includes('transcrib') || label.includes('record') || label.includes('speech') || label.includes('听写') || label.includes('麦克风') || label.includes('录音')) continue;
         return btn;
       }
     }
@@ -2011,17 +2011,37 @@
     const onWheel = ev => { forwardComposerWheel(doc, ev); };
     doc.addEventListener('wheel', onWheel, { passive: false });
 
-    const observer = new MutationObserver(mutations => {
-      if (mutations.every(m => m.target instanceof Element && (m.target.closest('.rokbot-suggestions') || m.target.closest('.rokbot-ghost') || m.target.closest('[data-rokbot-suggestions-page]') || m.target.closest('[data-rokbot-suggestions-nav]') || m.target.closest('.rokbot-settings-nav-host') || m.target.closest('[data-rokbot-about-settings]') || m.target.closest('[data-rokbot-about-page]') || m.target.closest('[data-rokbot-about-nav]') || m.target.closest('[data-rokbot-plugins-page]') || m.target.closest('[data-rokbot-plugins-nav]') || m.target.closest('[data-rokbot-plugin-settings]') || m.target.closest('[data-rokbot-proactive-page]') || m.target.closest('[data-rokbot-proactive-nav]') || m.target.closest('[data-rokbot-settings-pane]') || m.target.closest('[data-rokbot-coding-entry]') || m.target.closest('[data-rokbot-coding-card]') || m.target.closest('.rokbot-task-capsule') || m.target.closest('.rokbot-task-popover') || m.target.closest('.rokbot-row-progress')))) return;
+    let observerRaf = 0;
+    let observerDisposed = false;
+    const flushObserverSync = () => {
+      if (observerDisposed) return;
       // A page at the bottom keeps its last message in view while the input area changes height.
       // (The strip's own changes are handled in renderBar; this covers the transcript's re-pin.)
       claimTranscriptBottom(doc);
       triggerIfFocused();
+    };
+    const observer = new MutationObserver(mutations => {
+      if (mutations.every(m => m.target instanceof Element && (m.target.closest('.rokbot-suggestions') || m.target.closest('.rokbot-ghost') || m.target.closest('[data-rokbot-suggestions-page]') || m.target.closest('[data-rokbot-suggestions-nav]') || m.target.closest('.rokbot-settings-nav-host') || m.target.closest('[data-rokbot-about-settings]') || m.target.closest('[data-rokbot-about-page]') || m.target.closest('[data-rokbot-about-nav]') || m.target.closest('[data-rokbot-plugins-page]') || m.target.closest('[data-rokbot-plugins-nav]') || m.target.closest('[data-rokbot-plugin-settings]') || m.target.closest('[data-rokbot-proactive-page]') || m.target.closest('[data-rokbot-proactive-nav]') || m.target.closest('[data-rokbot-settings-pane]') || m.target.closest('[data-rokbot-coding-entry]') || m.target.closest('[data-rokbot-coding-card]') || m.target.closest('.rokbot-task-capsule') || m.target.closest('.rokbot-task-popover') || m.target.closest('.rokbot-row-progress')))) return;
+      const raf = win?.requestAnimationFrame || globalThis.requestAnimationFrame;
+      if (typeof raf !== 'function') {
+        flushObserverSync();
+        return;
+      }
+      if (observerRaf) return;
+      observerRaf = raf(() => {
+        observerRaf = 0;
+        flushObserverSync();
+      });
     });
     observer.observe(doc.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['aria-current', 'data-active', 'aria-selected'] });
     triggerIfFocused();
 
     return () => {
+      observerDisposed = true;
+      if (observerRaf) {
+        (win?.cancelAnimationFrame || globalThis.cancelAnimationFrame)?.(observerRaf);
+        observerRaf = 0;
+      }
       clearTimeout(debounceTimer);
       clearTimeout(focusOutTimer);
       clearTimeout(leavingTimer);
@@ -2557,9 +2577,20 @@
     };
     doc.addEventListener('click', onNavClick, true);
 
+    let settingsMountRaf = 0;
+    let settingsMountDisposed = false;
     const observer = new MutationObserver(mutations => {
-      if (mutations.every(m => m.target instanceof Element && (m.target.closest('[data-rokbot-suggestions-page]') || m.target.closest('[data-rokbot-suggestions-nav]') || m.target.closest('.rokbot-settings-nav-host') || m.target.closest('[data-rokbot-about-settings]') || m.target.closest('[data-rokbot-about-page]') || m.target.closest('[data-rokbot-about-nav]') || m.target.closest('[data-rokbot-plugins-page]') || m.target.closest('[data-rokbot-plugins-nav]') || m.target.closest('[data-rokbot-plugin-settings]') || m.target.closest('[data-rokbot-proactive-page]') || m.target.closest('[data-rokbot-proactive-nav]') || m.target.closest('[data-rokbot-settings-pane]') || m.target.closest('[data-rokbot-coding-entry]') || m.target.closest('[data-rokbot-coding-card]') || m.target.closest('.rokbot-task-capsule') || m.target.closest('.rokbot-task-popover') || m.target.closest('.rokbot-row-progress')))) return;
-      ensureMounted();
+      if (mutations.every(m => m.target instanceof Element && (m.target.closest('.sand-transcript') || m.target.closest('.sand-message-list') || m.target.closest('.sand-chat-messages') || m.target.closest('.sand-message') || m.target.closest('[data-rokbot-suggestions-page]') || m.target.closest('[data-rokbot-suggestions-nav]') || m.target.closest('.rokbot-settings-nav-host') || m.target.closest('[data-rokbot-about-settings]') || m.target.closest('[data-rokbot-about-page]') || m.target.closest('[data-rokbot-about-nav]') || m.target.closest('[data-rokbot-plugins-page]') || m.target.closest('[data-rokbot-plugins-nav]') || m.target.closest('[data-rokbot-plugin-settings]') || m.target.closest('[data-rokbot-proactive-page]') || m.target.closest('[data-rokbot-proactive-nav]') || m.target.closest('[data-rokbot-settings-pane]') || m.target.closest('[data-rokbot-coding-entry]') || m.target.closest('[data-rokbot-coding-card]') || m.target.closest('.rokbot-task-capsule') || m.target.closest('.rokbot-task-popover') || m.target.closest('.rokbot-row-progress')))) return;
+      const raf = globalThis.requestAnimationFrame;
+      if (typeof raf !== 'function') {
+        ensureMounted();
+        return;
+      }
+      if (settingsMountRaf) return;
+      settingsMountRaf = raf(() => {
+        settingsMountRaf = 0;
+        if (!settingsMountDisposed) ensureMounted();
+      });
     });
     observer.observe(doc.documentElement, { childList: true, subtree: true });
     ensureMounted();
@@ -2570,6 +2601,11 @@
       close: closePage,
       get isOpen() { return open; },
       destroy() {
+        settingsMountDisposed = true;
+        if (settingsMountRaf) {
+          globalThis.cancelAnimationFrame?.(settingsMountRaf);
+          settingsMountRaf = 0;
+        }
         observer.disconnect();
         doc.removeEventListener('click', onNavClick, true);
         closePage();

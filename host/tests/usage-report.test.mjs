@@ -127,7 +127,7 @@ test('costs come from prices per million tokens; changes are null without a prev
   const items = breakdown([{ model: 'm1', input: 1_000_000, output: 0, total: 1_000_000 }, { model: 'x', input: 5, output: 0, total: 5 }], 'model', { prices });
   assert.deepEqual(items.map(item => [item.key, item.cost, item.costRecorded]), [['m1', 2, 1], ['x', null, 0]]);
   assert.deepEqual(usageChanges({ total: 5, requests: 2, avgDurationMs: null }, { total: 0, requests: 1, avgDurationMs: 10 }),
-    { requests: 1, total: null, input: null, output: null, cached: null, reasoning: null, cost: null, avgDurationMs: null, failureRate: null, cacheHitRate: null, outputTokensPerSec: null });
+    { requests: 1, total: null, input: null, output: null, cached: null, reasoning: null, cost: null, avgDurationMs: null, avgTtftMs: null, failureRate: null, cacheHitRate: null, outputTokensPerSec: null });
   assert.equal(usageChanges({}, null), null);
 });
 

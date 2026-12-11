@@ -319,6 +319,8 @@ test('Composer overlay wires the shimmer, ghost text, Complete pill and completi
   // Existing rules still hold.
   assert.ok(src.includes('composer.hasFocus()'), 'focus only');
   assert.ok(src.includes('sendSuggestion(activity, item.text);'), 'tap sends immediately');
+  assert.ok(src.includes('HostApiClient.sendPrompt('), 'direct sendPrompt instead of synthetic RN button click');
+  assert.ok(!src.includes('findComposerSendButton') && !src.includes('rightMostClickable'), 'never clicks rightmost RN button');
   assert.ok(!src.includes('SettingsSuggestionsOverlay'));
   assert.doesNotMatch(src, /grok/i);
   assert.doesNotMatch(src, /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u, 'no emoji');

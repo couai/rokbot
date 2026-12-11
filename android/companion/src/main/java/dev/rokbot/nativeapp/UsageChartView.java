@@ -374,6 +374,13 @@ final class UsageChartView extends View {
             lines.add(new TipLine(requestColor(false), UsageModel.formatExact(v[0]), mZh ? "成功或未记录状态" : "Succeeded or not recorded"));
             lines.add(new TipLine(requestColor(true), UsageModel.formatExact(v[1]), mZh ? "失败" : "Failed"));
             lines.add(new TipLine(0, UsageReport.formatDuration(b.avgDurationMs, mZh), mZh ? "平均耗时" : "Average duration"));
+            Double outTps = UsageReport.effectiveOutputTps(b);
+            if (outTps != null) {
+                lines.add(new TipLine(0, UsageReport.formatThroughput(outTps, mZh), mZh ? "Token 速度" : "Token speed"));
+            }
+            if (b.avgTtftMs != null) {
+                lines.add(new TipLine(0, UsageReport.formatDuration(b.avgTtftMs, mZh), mZh ? "首次延迟" : "First-token latency"));
+            }
         } else if (UsageReport.MODE_TYPE.equals(mMode)) {
             head = UsageModel.formatExact(b.total);
             headLabel = UsageModel.tipTotalLabel(asLegacy(b), mZh);

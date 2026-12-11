@@ -418,8 +418,12 @@ void RBObserveRequest(NSURLRequest *request) {
           mime:[UTType typeWithFilenameExtension:url.pathExtension].preferredMIMEType];
 }
 @end
-void RBShowLibrary(void) {
+NSString *RBCurrentActiveChatAgentId(void) {
   NSString *agent = RBCurrentAgent.length ? RBCurrentAgent : RBSuggestionsCurrentAgent();
+  return agent.length ? [agent copy] : nil;
+}
+void RBShowLibrary(void) {
+  NSString *agent = RBCurrentActiveChatAgentId();
   if (!agent.length)
     return;
   UIViewController *top = nil;

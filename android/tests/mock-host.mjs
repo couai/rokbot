@@ -2824,7 +2824,107 @@ export class MockHostServer {
         this.transcripts.delete(id);
         this._broadcastEvent('agent-deleted', { id });
       }
+      this._broadcastEvent('agents', {
+        agents: this.agents.map(a => this._serializeAgent(a, false)),
+        activeAgentId: this.agents[0]?.id || '',
+      });
       return this._json(res, 200, { ok: true, deletedIds: Array.from(ids) });
+    }
+
+    // Chat Message Listing & Deletion: POST /local/messages/list, GET /local/messages, POST /local/messages/delete
+    if ((pathname === '/local/messages/list' && method === 'POST') || (pathname === '/local/messages' && method === 'GET')) {
+      let body = {};
+      if (method === 'POST') {
+        const raw = await this._readBody(req);
+        try { body = JSON.parse(raw.toString('utf-8') || '{}'); } catch (_) {
+          return this._json(res, 400, { error: 'Invalid JSON' });
+        }
+      }
+      const agentId = String((method === 'POST' ? body.agentId : url.searchParams.get('agentId')) || 'agent-default').trim();
+      const limit = Number.isFinite(Number(method === 'POST' ? body.limit : url.searchParams.get('limit')))
+        ? Math.min(500, Math.max(1, Math.trunc(Number(method === 'POST' ? body.limit : url.searchParams.get('limit')))))
+        : 200;
+      const entries = this._getOrSeedTranscript(agentId);
+      const messages = [];
+      for (let i = entries.length - 1; i >= 0 && messages.length < limit; i--) {
+        const e = entries[i];
+        if (!e || !e.id) continue;
+        let role = '';
+        let text = '';
+        if (e.kind === 'message' && (e.role === 'user' || e.role === 'assistant')) {
+          role = e.role;
+          text = String(e.content || '').replace(/\s+/g, ' ').trim();
+        } else if (e.kind === 'send-message') {
+          role = 'assistant';
+          text = String(e.message?.content || e.message?.text || e.content || '').replace(/\s+/g, ' ').trim();
+        } else if (e.kind === 'user-attachment') {
+          role = 'user';
+          text = e.file_name ? `[附件] ${e.file_name}` : '[附件]';
+        } else {
+          continue;
+        }
+        messages.push({
+          id: e.id,
+          kind: e.kind,
+          role,
+          text: text || '[消息]',
+          timestampMs: e.timestampMs || 0,
+        });
+      }
+      return this._json(res, 200, { ok: true, agentId, messages });
+    }
+
+    if (pathname === '/local/messages/delete' && method === 'POST') {
+      const raw = await this._readBody(req);
+      let body = {};
+      try { body = JSON.parse(raw.toString('utf-8') || '{}'); } catch (_) {
+        return this._json(res, 400, { error: 'Invalid JSON' });
+      }
+      const agentId = String(body.agentId || '').trim();
+      const rawIds = Array.isArray(body.ids) ? body.ids : [];
+      const idSet = new Set(rawIds.map(x => String(x || '').trim()).filter(Boolean));
+      if (!agentId || idSet.size === 0) {
+        return this._json(res, 400, { error: 'agentId and ids are required' });
+      }
+      const prev = this._getOrSeedTranscript(agentId);
+      const deletedIds = [];
+      const remaining = [];
+      for (const e of prev) {
+        if (e?.id && idSet.has(e.id)) {
+          deletedIds.push(e.id);
+        } else {
+          remaining.push(e);
+        }
+      }
+      this.transcripts.set(agentId, remaining);
+      const lastMsg = [...remaining].reverse().find(e => e?.kind === 'message' || e?.kind === 'send-message' || e?.kind === 'user-attachment');
+      const targetAgent = this.agents.find(a => a.id === agentId);
+      if (targetAgent) {
+        const previewText = lastMsg
+          ? String(lastMsg.content || lastMsg.message?.content || lastMsg.file_name || '').trim()
+          : '';
+        targetAgent.lastMessagePreview = previewText || null;
+        if (previewText) targetAgent.lastEntry = { kind: 'text', text: previewText };
+        targetAgent.updatedAtMs = Date.now();
+        targetAgent.updatedAt = targetAgent.updatedAtMs;
+      }
+      if (deletedIds.length > 0) {
+        this._broadcastEvent('transcript', {
+          type: 'snapshot',
+          activeAgentId: agentId,
+          entries: remaining,
+        });
+        this._broadcastEvent('agents', {
+          agents: this.agents.map(a => this._serializeAgent(a, false)),
+          activeAgentId: agentId,
+        });
+      }
+      return this._json(res, 200, {
+        ok: true,
+        agentId,
+        deletedIds,
+        remainingCount: remaining.length,
+      });
     }
 
     // Host settings: POST /api/getHostSettings, /api/setHostSettings

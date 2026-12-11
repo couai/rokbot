@@ -226,14 +226,39 @@ test('SendToAgent sends peer addresses to federation with the expected argument 
   assert.match(await noFederation(PEER, 'hi'), /no remote Hosts are paired/);
 });
 
-test('SendToAgent rejects unknown, group, and server-hosted targets without touching federation', async () => {
+test('SendToAgent rejects unknown and server-hosted targets without touching federation', async () => {
   const h = agentMessagingHarness();
   const send = createAgentMessageSender({ tm: h.tm, fromAgentId: ROKBOT, federation: h.federation });
   assert.match(await send('00000000-0000-0000-0000-000000000000', 'hi'), /No teammate with id/);
-  assert.match(await send('group-1', 'hi'), /No teammate with id/);
   h.tm.sessions.isServerHostedAgent = id => id === IKUN;
   assert.match(await send(IKUN, 'hi'), /hosted on the server/);
   assert.equal(h.remote.length + h.inbound.length, 0);
+});
+
+test('SendToAgent to a group posts into it as the sender, from the 1:1 chat and during a turn in that room', async () => {
+  const h = agentMessagingHarness();
+  const posted = [];
+  h.tm.groupChat = {
+    postToGroupWithStatus: async (args) => {
+      posted.push(args);
+      return args.fromAgentId === ROKBOT ? { status: 'delivered', reply: 'Posted to room.' }
+        : { status: 'not_member', reply: "You can only post to a group you're a member of." };
+    },
+  };
+  const send = createAgentMessageSender({ tm: h.tm, fromAgentId: ROKBOT, federation: h.federation });
+  assert.equal(await send('group-1', ' B 站已投稿 ', undefined, false), 'Posted to room.');
+  assert.deepEqual(posted, [{ fromAgentId: ROKBOT, groupId: 'group-1', text: 'B 站已投稿', priority: false }]);
+  const outsider = createAgentMessageSender({ tm: h.tm, fromAgentId: IKUN, federation: h.federation });
+  assert.match(await outsider('group-1', 'hi'), /only post to a group you're a member of/);
+  assert.equal(h.inbound.length + h.wakes.length + h.remote.length, 0, 'no private wake for a group');
+
+  // During a turn in that room the post is one of the turn's room posts.
+  const roomPosts = [];
+  const inRoom = createAgentMessageSender({ tm: h.tm, fromAgentId: ROKBOT, federation: h.federation,
+    groupTurn: () => ({ room: { id: 'group-1', members: [] }, onRoomPost: (m) => roomPosts.push(m) }) });
+  assert.match(await inRoom('group-1', '抖音已提交', undefined, false), /Posted to the group "room"/);
+  assert.deepEqual(roomPosts, [{ type: 'text', content: '抖音已提交' }]);
+  assert.equal(posted.length, 2);
 });
 
 test('the runner gets a positional sendToAgent wired to local delivery', async () => {

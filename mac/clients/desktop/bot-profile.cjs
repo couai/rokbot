@@ -1577,21 +1577,36 @@
       : null;
 
     // Keep state in sync if React closes `.sand-info-pane` externally or switches Bots.
+    let observerRaf = 0;
+    let observerDestroyed = false;
+    const syncPaneState = () => {
+      if (observerDestroyed || !state) return;
+      const pane = doc.querySelector('.sand-info-pane[data-open="true"]');
+      if (!pane) { unmount(); return; }
+      const currentId = botId();
+      if (currentId && state.botId && currentId !== state.botId) {
+        state.botId = currentId;
+        state.name = '';
+        state.intro = '';
+        state.loaded = false;
+        render();
+        void load();
+      }
+    };
     if (typeof win.MutationObserver === 'function' || typeof globalThis.MutationObserver === 'function') {
       const MO = win.MutationObserver || globalThis.MutationObserver;
       observer = new MO(() => {
-        if (!state) return;
-        const pane = doc.querySelector('.sand-info-pane[data-open="true"]');
-        if (!pane) { unmount(); return; }
-        const currentId = botId();
-        if (currentId && state.botId && currentId !== state.botId) {
-          state.botId = currentId;
-          state.name = '';
-          state.intro = '';
-          state.loaded = false;
-          render();
-          void load();
+        if (!state || observerDestroyed) return;
+        const raf = win?.requestAnimationFrame || globalThis.requestAnimationFrame;
+        if (typeof raf !== 'function') {
+          syncPaneState();
+          return;
         }
+        if (observerRaf) return;
+        observerRaf = raf(() => {
+          observerRaf = 0;
+          syncPaneState();
+        });
       });
       if (doc.documentElement) {
         try { observer.observe(doc.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-open', 'aria-current'] }); } catch {}
@@ -1614,6 +1629,11 @@
       get isOpen() { return Boolean(state); },
       get botId() { return state?.botId || ''; },
       destroy() {
+        observerDestroyed = true;
+        if (observerRaf) {
+          (win?.cancelAnimationFrame || globalThis.cancelAnimationFrame)?.(observerRaf);
+          observerRaf = 0;
+        }
         observer?.disconnect();
         observer = null;
         doc.removeEventListener('click', onHeaderClick, true);

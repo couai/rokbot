@@ -41,7 +41,7 @@ import java.util.concurrent.Executors;
  * repo · branch metadata, and trailing chevron) without mutating the RN Fabric view tree.
  */
 final class CodingLinkCardOverlay {
-    private static final long MIN_SCAN_INTERVAL_MS = 180L;
+    private static final long MIN_SCAN_INTERVAL_MS = 350L;
     private static final long SESSION_TTL_MS = 12_000L;
 
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
@@ -113,10 +113,7 @@ final class CodingLinkCardOverlay {
             HOOKED.put(decor, Boolean.TRUE);
             ViewTreeObserver vto = decor.getViewTreeObserver();
             vto.addOnGlobalLayoutListener(() -> scheduleScan(0L));
-            vto.addOnPreDrawListener(() -> {
-                scheduleScan(0L);
-                return true;
-            });
+            vto.addOnScrollChangedListener(() -> scheduleScan(120L));
         }
         if (Storage.isPaired(activity)) {
             refreshSessionMetadata(activity, false);
@@ -137,7 +134,7 @@ final class CodingLinkCardOverlay {
         if ("/api/openAgentWindowed".equals(path) || "/api/getAgentTranscriptWindow".equals(path)) {
             Activity act = sActivity.get();
             if (act != null && !act.isFinishing() && !act.isDestroyed() && Storage.isPaired(act)) {
-                refreshSessionMetadata(act, true);
+                refreshSessionMetadata(act, false);
                 scheduleScan(160L);
             }
         }

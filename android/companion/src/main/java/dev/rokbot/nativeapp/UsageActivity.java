@@ -675,7 +675,7 @@ public class UsageActivity extends Activity {
         return tv;
     }
 
-    /** 总花费, 总 Token, 请求次数, 平均耗时, 失败率, 缓存命中率, each with its change. */
+    /** 总花费, 总 Token, 请求次数, 平均耗时, Token 速度, 首次延迟, 失败率, 缓存命中率, each with its change. */
     private View summaryCards(UsageReport.Report r) {
         UsageReport.Totals s = r.totals;
         TextView cost = value(UsageReport.formatCost(s.cost, r.priced, mZh));
@@ -691,8 +691,27 @@ public class UsageActivity extends Activity {
         TextView duration = value(UsageReport.formatDuration(s.avgDurationMs, mZh));
         if (s.avgDurationMs == null) duration.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
         View durationCard = card(t("平均耗时", "Avg. duration"), duration,
-                stack(changeLine(r, "avgDurationMs"), note(UsageReport.recordedNote(s.durationRecorded, s.requests, mZh))));
+                stack(changeLine(r, "avgDurationMs"),
+                        note(UsageReport.latencyPercentilesNote(s, mZh)),
+                        note(UsageReport.recordedNote(s.durationRecorded, s.requests, mZh))));
         durationCard.setContentDescription("usage_card_duration");
+
+        Double outTps = UsageReport.effectiveOutputTps(s);
+        Double totalTps = UsageReport.effectiveTotalTps(s);
+        TextView throughput = value(UsageReport.formatThroughput(outTps, mZh));
+        if (outTps == null) throughput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        View throughputCard = card(t("Token 速度", "Token speed"), throughput,
+                stack(changeLine(r, "outputTokensPerSec"),
+                        totalTps != null ? note(t("总吞吐 ", "Total ") + UsageReport.formatThroughput(totalTps, mZh)) : null));
+        throughputCard.setContentDescription("usage_card_throughput");
+
+        TextView ttft = value(UsageReport.formatDuration(s.avgTtftMs, mZh));
+        if (s.avgTtftMs == null) ttft.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        View ttftCard = card(t("首次延迟", "First-token latency"), ttft,
+                stack(changeLine(r, "avgTtftMs"),
+                        s.p50TtftMs != null ? note("P50 " + UsageReport.formatDuration(s.p50TtftMs, mZh)) : null,
+                        note(UsageReport.recordedNote(s.ttftRecorded, s.requests, mZh))));
+        ttftCard.setContentDescription("usage_card_ttft");
 
         TextView failure = value(UsageReport.formatRate(s.failureRate, UsageReport.missing(mZh)));
         if (s.failureRate == null) failure.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
@@ -706,7 +725,7 @@ public class UsageActivity extends Activity {
         View hitCard = card(t("缓存命中率", "Cache hit rate"), hit,
                 note(t("缓存命中 ", "Cache read ") + UsageModel.formatCount(s.cached, mZh) + " Token"));
         hitCard.setContentDescription("usage_card_cache");
-        return grid(costCard, tokens, requests, durationCard, failureCard, hitCard);
+        return grid(costCard, tokens, requests, durationCard, throughputCard, ttftCard, failureCard, hitCard);
     }
 
     /** Token 构成: uncached input / cache read / output / reasoning as one stacked bar and a legend. */
@@ -895,6 +914,8 @@ public class UsageActivity extends Activity {
         sorts.add(new String[] {UsageReport.SORT_TOTAL, "Token", "Tokens"});
         sorts.add(new String[] {UsageReport.SORT_REQUESTS, "请求", "Requests"});
         sorts.add(new String[] {UsageReport.SORT_DURATION, "耗时", "Duration"});
+        sorts.add(new String[] {UsageReport.SORT_THROUGHPUT, "速度", "Speed"});
+        sorts.add(new String[] {UsageReport.SORT_TTFT, "首次延迟", "TTFT"});
         sorts.add(new String[] {UsageReport.SORT_FAILURE, "失败率", "Failures"});
         if (r.priced) sorts.add(new String[] {UsageReport.SORT_COST, "花费", "Cost"});
         LinearLayout sortRow = new LinearLayout(this);
@@ -976,8 +997,15 @@ public class UsageActivity extends Activity {
         StringBuilder meta = new StringBuilder();
         meta.append(UsageModel.formatCount(row.total, mZh)).append(" Token · ")
             .append(UsageModel.withRequestUnit(UsageModel.formatCount(row.requests, mZh), row.requests, mZh))
-            .append(" · ").append(t("平均 ", "avg ")).append(UsageReport.formatDuration(row.avgDurationMs, mZh))
-            .append(" · ").append(t("失败 ", "failed ")).append(UsageReport.formatRate(row.failureRate, UsageReport.missing(mZh)));
+            .append(" · ").append(t("平均 ", "avg ")).append(UsageReport.formatDuration(row.avgDurationMs, mZh));
+        Double rowTps = UsageReport.effectiveOutputTps(row);
+        if (rowTps != null) {
+            meta.append(" · ").append(t("速度 ", "speed ")).append(UsageReport.formatThroughput(rowTps, mZh));
+        }
+        if (row.avgTtftMs != null) {
+            meta.append(" · ").append(t("首字 ", "TTFT ")).append(UsageReport.formatDuration(row.avgTtftMs, mZh));
+        }
+        meta.append(" · ").append(t("失败 ", "failed ")).append(UsageReport.formatRate(row.failureRate, UsageReport.missing(mZh)));
         if (r.priced) meta.append(" · ").append(t("花费 ", "cost ")).append(UsageReport.formatCost(row.cost, true, mZh));
         TextView metaView = text(mP.textMuted, 11, false);
         metaView.setText(meta.toString());
@@ -1114,6 +1142,24 @@ public class UsageActivity extends Activity {
         duration.setText(UsageReport.formatDuration(q.durationMs == null ? null : (double) q.durationMs, mZh));
         nums.addView(duration);
         card.addView(nums);
+
+        if (q.ttftMs != null || q.outputTokensPerSec != null || q.generationMs != null) {
+            StringBuilder perf = new StringBuilder();
+            if (q.ttftMs != null) {
+                perf.append(t("首次延迟 ", "TTFT ")).append(UsageReport.formatDuration((double) q.ttftMs, mZh));
+            }
+            if (q.outputTokensPerSec != null) {
+                if (perf.length() > 0) perf.append(" · ");
+                perf.append(t("速度 ", "Speed ")).append(UsageReport.formatThroughput(q.outputTokensPerSec, mZh));
+            }
+            if (q.generationMs != null) {
+                if (perf.length() > 0) perf.append(" · ");
+                perf.append(t("生成 ", "Gen ")).append(UsageReport.formatDuration((double) q.generationMs, mZh));
+            }
+            TextView perfView = note(perf.toString());
+            perfView.setPadding(0, dp(3), 0, 0);
+            card.addView(perfView);
+        }
 
         if (r.priced) {
             TextView cost = note(t("花费 ", "Cost ") + UsageReport.formatCost(q.cost, true, mZh));

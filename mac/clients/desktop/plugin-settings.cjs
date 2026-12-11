@@ -1390,11 +1390,26 @@
       );
     };
 
+    let syncRaf = 0;
+    const scheduleSync = () => {
+      if (destroyed) return;
+      const raf = win?.requestAnimationFrame || globalThis.requestAnimationFrame;
+      if (typeof raf !== 'function') {
+        sync();
+        return;
+      }
+      if (syncRaf) return;
+      syncRaf = raf(() => {
+        syncRaf = 0;
+        if (!destroyed) sync();
+      });
+    };
+
     const MO = win?.MutationObserver || globalThis.MutationObserver;
     if (typeof MO === 'function' && doc.documentElement) {
       observer = new MO(mutations => {
         if (mutations.every(isOwnMutation)) return;
-        sync();
+        scheduleSync();
       });
       observer.observe(doc.documentElement, {
         childList: true,
@@ -1421,6 +1436,10 @@
       refresh,
       destroy() {
         destroyed = true;
+        if (syncRaf) {
+          (win?.cancelAnimationFrame || globalThis.cancelAnimationFrame)?.(syncRaf);
+          syncRaf = 0;
+        }
         observer?.disconnect?.();
         doc.removeEventListener?.('click', onNavClick, true);
         unsubscribe?.();

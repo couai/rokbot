@@ -145,9 +145,21 @@
 
     let syncing = false;
     let observer = null;
+    let flushRaf = 0;
+    let disconnected = false;
+    const pendingTargets = new Set();
+
+    const shouldSkipNodeQuick = node => {
+      if (!node || typeof node !== 'object') return true;
+      if (node.nodeType === 3) {
+        const parent = node.parentElement || node.parentNode || null;
+        return Boolean(parent && shouldSkipElement(parent));
+      }
+      return shouldSkipElement(node);
+    };
 
     const sync = targets => {
-      if (syncing) return 0;
+      if (syncing || disconnected) return 0;
       syncing = true;
       let total = 0;
       try {
@@ -175,20 +187,41 @@
       return total;
     };
 
+    const flushPending = () => {
+      flushRaf = 0;
+      if (disconnected || pendingTargets.size === 0) {
+        pendingTargets.clear();
+        return;
+      }
+      const list = [...pendingTargets];
+      pendingTargets.clear();
+      sync(list);
+    };
+
     if (typeof MO === 'function') {
       observer = new MO(mutations => {
-        if (syncing) return;
+        if (syncing || disconnected) return;
         const targets = [];
         for (const m of mutations || []) {
           if (m.type === 'characterData' || m.type === 'attributes') {
-            if (m.target) targets.push(m.target);
+            if (m.target && !shouldSkipNodeQuick(m.target)) targets.push(m.target);
           } else if (m.addedNodes && m.addedNodes.length) {
-            for (let i = 0; i < m.addedNodes.length; i++) targets.push(m.addedNodes[i]);
-          } else if (m.target) {
+            for (let i = 0; i < m.addedNodes.length; i++) {
+              const added = m.addedNodes[i];
+              if (added && !shouldSkipNodeQuick(added)) targets.push(added);
+            }
+          } else if (m.target && !shouldSkipNodeQuick(m.target)) {
             targets.push(m.target);
           }
         }
-        sync(targets.length ? targets : [doc.documentElement]);
+        if (!targets.length) return;
+        const raf = globalThis.requestAnimationFrame;
+        if (typeof raf !== 'function') {
+          sync(targets);
+          return;
+        }
+        for (const t of targets) pendingTargets.add(t);
+        if (!flushRaf) flushRaf = raf(flushPending);
       });
       observer.observe(doc.documentElement, {
         childList: true,
@@ -203,6 +236,12 @@
     return {
       sync,
       disconnect: () => {
+        disconnected = true;
+        if (flushRaf) {
+          globalThis.cancelAnimationFrame?.(flushRaf);
+          flushRaf = 0;
+        }
+        pendingTargets.clear();
         observer?.disconnect?.();
       },
     };

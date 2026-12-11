@@ -171,8 +171,8 @@ final class RokBotAvatarManager {
             // Fabric mounts and moves React views without a layout traversal, so global-layout alone
             // misses most changes; every drawn frame asks for a (throttled) scan instead.
             ViewTreeObserver vto = decor.getViewTreeObserver();
-            vto.addOnGlobalLayoutListener(() -> scheduleScan(40L));
-            vto.addOnScrollChangedListener(() -> scheduleScan(60L));
+            vto.addOnGlobalLayoutListener(() -> { sTreeDirty = true; scheduleScan(40L); });
+            vto.addOnScrollChangedListener(() -> { sTreeDirty = true; scheduleScan(60L); });
             vto.addOnDrawListener(() -> scheduleScan(0L));
             // Before each frame: marks mounted since the last frame are replaced before they are drawn.
             final WeakReference<Activity> owner = new WeakReference<>(activity);
@@ -181,6 +181,7 @@ final class RokBotAvatarManager {
                 return true;
             });
         }
+        sTreeDirty = true;
         scheduleScan(0L);
     }
 
@@ -192,9 +193,13 @@ final class RokBotAvatarManager {
     }
 
     private static final long MIN_SCAN_INTERVAL_MS = 250L;
+    private static final long MIN_STEADY_PREDRAW_MS = 64L;
     private static long sLastScanAt = 0L;
+    private static long sLastPreDrawMs = 0L;
+    private static volatile boolean sTreeDirty = true;
 
     private static void scheduleScan(long delayMs) {
+        sTreeDirty = true;
         if (sScanScheduled) return;
         sScanScheduled = true;
         long sinceLast = SystemClock.uptimeMillis() - sLastScanAt;
@@ -225,15 +230,20 @@ final class RokBotAvatarManager {
      */
     static void applyBeforeFrame(Activity activity) {
         if (activity == null || activity.isFinishing() || activity.isDestroyed() || activity.getWindow() == null) return;
+        long nowMs = SystemClock.uptimeMillis();
+        if (!sTreeDirty && nowMs - sLastPreDrawMs < MIN_STEADY_PREDRAW_MS) return;
+        sTreeDirty = false;
+        sLastPreDrawMs = nowMs;
         try {
             View root = activity.getWindow().getDecorView();
             if (root == null) return;
             long started = System.nanoTime();
             String style = getStyle(activity);
             int gen = sGeneration;
-            scanAppMarks(activity, root, gen, 0, true);
             if (stylesOn(activity, style)) {
-                scanTree(activity, root, style, isDark(activity), gen, 0, true);
+                scanTree(activity, root, style, isDark(activity), gen, 0, true, true);
+            } else {
+                scanAppMarks(activity, root, gen, 0, true);
             }
             sPreDrawNanos += System.nanoTime() - started;
             sPreDrawCount++;
@@ -256,10 +266,12 @@ final class RokBotAvatarManager {
         String style = getStyle(activity);
         boolean on = stylesOn(activity, style);
         int gen = ++sGeneration;
-        int found = scanAppMarks(activity, root, gen, 0, false);
+        int found;
         // App marks become the RokBot logo everywhere; Bot avatar styles only on the paired bundle.
         if (on) {
-            found = scanTree(activity, root, style, isDark(activity), gen, 0, false);
+            found = scanTree(activity, root, style, isDark(activity), gen, 0, false, true);
+        } else {
+            found = scanAppMarks(activity, root, gen, 0, false);
         }
         Iterator<Map.Entry<View, LogoEntry>> lt = LOGOS.entrySet().iterator();
         while (lt.hasNext()) {
@@ -375,8 +387,8 @@ final class RokBotAvatarManager {
         }
     }
 
-    private static int scanTree(Activity act, View v, String style, boolean dark, int gen, int depth, boolean fast) {
-        if (v == null || depth > 96 || v.getVisibility() == View.GONE) return 0;
+    private static int scanTree(Activity act, View v, String style, boolean dark, int gen, int depth, boolean fast, boolean includeAppMarks) {
+        if (v == null || depth > 96 || v.getVisibility() == View.GONE || !(v instanceof ViewGroup)) return 0;
         if (isSvg(v)) {
             // SvgView is a ViewGroup of virtual SVG nodes: never descend into it.
             if (isAnimatedMarkSvg(v)) {
@@ -385,83 +397,87 @@ final class RokBotAvatarManager {
             }
             return 0;
         }
-        if (v instanceof ViewGroup) {
-            ViewGroup g = (ViewGroup) v;
-            CharSequence desc = g.getContentDescription();
-            if (desc != null && desc.toString().endsWith(SHAPE_CELL_SUFFIX)) {
-                View svg = singleSvgChild(g);
-                if (svg != null) {
-                    applyShapeCell(g, svg, desc.toString(), style, dark, gen, fast);
-                    return 1;
-                }
+        ViewGroup g = (ViewGroup) v;
+        if (includeAppMarks) {
+            String appMarkId = testIdOf(act, g);
+            if (appMarkId != null && APP_MARK_TEST_IDS.contains(appMarkId)) {
+                if (applyAppMarkGroup(g, gen, fast) > 0) return 1;
             }
-            int n = g.getChildCount();
-            int found = 0;
-            for (int i = 0; i < n; i++) {
-                View child = g.getChildAt(i);
-                if (TEST_ID_EYES.equals(testIdOf(act, child))) {
-                    View body = findStillBody(act, g, child);
-                    if (body != null) {
-                        applyStill(g, body, child, style, dark, gen, fast);
-                        return found + 1;
-                    }
-                    // testID sitting on the eyes SvgView itself, inside its own wrapper.
-                    if (n == 1 && g.getParent() instanceof ViewGroup) {
-                        ViewGroup container = (ViewGroup) g.getParent();
-                        body = findStillBody(act, container, g);
-                        if (body != null) {
-                            applyStill(container, body, g, style, dark, gen, fast);
-                            return 1;
-                        }
-                    }
-                }
-            }
-            for (int i = 0; i < n; i++) {
-                found += scanTree(act, g.getChildAt(i), style, dark, gen, depth + 1, fast);
-            }
-            return found;
         }
-        return 0;
+        CharSequence desc = g.getContentDescription();
+        if (desc != null && desc.toString().endsWith(SHAPE_CELL_SUFFIX)) {
+            View svg = singleSvgChild(g);
+            if (svg != null) {
+                applyShapeCell(g, svg, desc.toString(), style, dark, gen, fast);
+                return 1;
+            }
+        }
+        int n = g.getChildCount();
+        int found = 0;
+        for (int i = 0; i < n; i++) {
+            View child = g.getChildAt(i);
+            if (TEST_ID_EYES.equals(testIdOf(act, child))) {
+                View body = findStillBody(act, g, child);
+                if (body != null) {
+                    applyStill(g, body, child, style, dark, gen, fast);
+                    return found + 1;
+                }
+                // testID sitting on the eyes SvgView itself, inside its own wrapper.
+                if (n == 1 && g.getParent() instanceof ViewGroup) {
+                    ViewGroup container = (ViewGroup) g.getParent();
+                    body = findStillBody(act, container, g);
+                    if (body != null) {
+                        applyStill(container, body, g, style, dark, gen, fast);
+                        return 1;
+                    }
+                }
+            }
+        }
+        for (int i = 0; i < n; i++) {
+            found += scanTree(act, g.getChildAt(i), style, dark, gen, depth + 1, fast, includeAppMarks);
+        }
+        return found;
+    }
+
+    private static int applyAppMarkGroup(ViewGroup g, int gen, boolean fast) {
+        List<View> svgs = new ArrayList<>();
+        collectSvgs(g, svgs, 0);
+        if (svgs.isEmpty()) return 0;
+        LogoEntry e = LOGOS.get(g);
+        if (fast && e != null) {
+            boolean anyVisible = false;
+            for (View sv : svgs) anyVisible |= isVisible(sv);
+            if (!anyVisible) return 1;
+        }
+        if (e == null) {
+            e = new LogoEntry();
+            e.generation = gen;
+            LOGOS.put(g, e);
+            g.getOverlay().add(e.drawable);
+        }
+        if (!fast) e.generation = gen;
+        View first = svgs.get(0);
+        int[] off = offsetWithin(first, g);
+        e.drawable.setBounds(off[0], off[1], off[0] + first.getWidth(), off[1] + first.getHeight());
+        for (View sv : svgs) {
+            boolean known = false;
+            for (WeakReference<View> ref : e.hidden) if (ref.get() == sv) { known = true; break; }
+            if (!known) e.hidden.add(new WeakReference<>(sv));
+            if (sv.getVisibility() == View.VISIBLE) sv.setVisibility(View.INVISIBLE);
+        }
+        return 1;
     }
 
     /** Official app-logo marks (About footer, launch / signed-out / tour screens) become the RokBot logo. */
     private static int scanAppMarks(Activity act, View v, int gen, int depth, boolean fast) {
-        if (v == null || depth > 96 || v.getVisibility() == View.GONE || isSvg(v)) return 0;
-        String id = testIdOf(act, v);
-        if (id != null && APP_MARK_TEST_IDS.contains(id) && v instanceof ViewGroup) {
-            List<View> svgs = new ArrayList<>();
-            collectSvgs(v, svgs, 0);
-            if (!svgs.isEmpty()) {
-                LogoEntry e = LOGOS.get(v);
-                if (fast && e != null) {
-                    boolean anyVisible = false;
-                    for (View sv : svgs) anyVisible |= isVisible(sv);
-                    if (!anyVisible) return 1;
-                }
-                if (e == null) {
-                    e = new LogoEntry();
-                    e.generation = gen;
-                    LOGOS.put(v, e);
-                    v.getOverlay().add(e.drawable);
-                }
-                if (!fast) e.generation = gen;
-                View first = svgs.get(0);
-                int[] off = offsetWithin(first, v);
-                e.drawable.setBounds(off[0], off[1], off[0] + first.getWidth(), off[1] + first.getHeight());
-                for (View sv : svgs) {
-                    boolean known = false;
-                    for (WeakReference<View> ref : e.hidden) if (ref.get() == sv) { known = true; break; }
-                    if (!known) e.hidden.add(new WeakReference<>(sv));
-                    if (sv.getVisibility() == View.VISIBLE) sv.setVisibility(View.INVISIBLE);
-                }
-                return 1;
-            }
+        if (v == null || depth > 96 || v.getVisibility() == View.GONE || !(v instanceof ViewGroup) || isSvg(v)) return 0;
+        ViewGroup g = (ViewGroup) v;
+        String id = testIdOf(act, g);
+        if (id != null && APP_MARK_TEST_IDS.contains(id)) {
+            if (applyAppMarkGroup(g, gen, fast) > 0) return 1;
         }
         int found = 0;
-        if (v instanceof ViewGroup) {
-            ViewGroup g = (ViewGroup) v;
-            for (int i = 0; i < g.getChildCount(); i++) found += scanAppMarks(act, g.getChildAt(i), gen, depth + 1, fast);
-        }
+        for (int i = 0; i < g.getChildCount(); i++) found += scanAppMarks(act, g.getChildAt(i), gen, depth + 1, fast);
         return found;
     }
 
@@ -529,7 +545,7 @@ final class RokBotAvatarManager {
     }
 
     /** React Native keeps testID in the view tag R.id.react_test_id of the official package. */
-    private static String testIdOf(Context ctx, View v) {
+    static String testIdOf(Context ctx, View v) {
         if (sTestIdKey == -1) {
             int key = 0;
             for (String pkg : new String[] { ctx.getPackageName(), "ai.x.grok.bot", "co.anysphere.sand" }) {

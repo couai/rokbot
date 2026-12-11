@@ -1823,6 +1823,20 @@ html.rokbot-phone .rokbot-group-create__btn--primary {
     }
 
     let observer = null;
+    let syncRaf = 0;
+    const scheduleEntrySync = () => {
+      if (destroyed) return;
+      const raf = win?.requestAnimationFrame || globalThis.requestAnimationFrame;
+      if (typeof raf !== 'function') {
+        syncEntryButtons();
+        return;
+      }
+      if (syncRaf) return;
+      syncRaf = raf(() => {
+        syncRaf = 0;
+        if (!destroyed) syncEntryButtons();
+      });
+    };
     if (typeof win?.MutationObserver === 'function' || typeof globalThis.MutationObserver === 'function') {
       const MO = win?.MutationObserver || globalThis.MutationObserver;
       observer = new MO(mutations => {
@@ -1831,7 +1845,7 @@ html.rokbot-phone .rokbot-group-create__btn--primary {
           return target && typeof target.closest === 'function'
             && (target.closest('.rokbot-group-create__backdrop') || target.closest(`[${BTN_ATTR}]`) || target.closest('[data-rokbot-coding-entry]') || target.closest('[data-rokbot-coding-card]'));
         })) return;
-        syncEntryButtons();
+        scheduleEntrySync();
       });
       if (doc.documentElement) {
         observer.observe(doc.documentElement, { childList: true, subtree: true });
@@ -1841,6 +1855,10 @@ html.rokbot-phone .rokbot-group-create__btn--primary {
 
     function destroy() {
       destroyed = true;
+      if (syncRaf) {
+        (win?.cancelAnimationFrame || globalThis.cancelAnimationFrame)?.(syncRaf);
+        syncRaf = 0;
+      }
       close();
       observer?.disconnect?.();
       observer = null;

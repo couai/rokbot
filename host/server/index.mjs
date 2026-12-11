@@ -75,7 +75,7 @@ import {
   uploadAttachmentViaChunks,
   validateAttachmentFilename,
 } from "./attachments.mjs";
-import { DeviceConnections, proxyHttp, proxyWebSocket } from "./proxy.mjs";
+import { DeviceConnections, proxyHttp, proxyWebSocket, sendMaybeGzipped } from "./proxy.mjs";
 import { LocalExecProxy } from "./local-exec-proxy.mjs";
 import { handleUpdateProxy, normalizeSelfOrigins } from "./update-proxy.mjs";
 import { VncTickets, vncPath, normalizeVncUpgradeUrl, vncUpgradeRejectionLog, NATIVE_APP_VNC_PLATFORMS, BRIDGE_VNC_RETRY, VNC_RETRY_HEADER, VNC_RETRY_ASK, VNC_RETRY_QUERY, windowToken } from "./vnc.mjs";
@@ -748,6 +748,51 @@ export async function createSelfHostServer(options = {}) {
     webhooks,
   });
   const canAccessAgent = (userId, agentId) => tenants.canAccessAgent(userId ?? PRIMARY_USER_ID, agentId);
+  const parseLimitEnv = (name, fallback) => {
+    const raw = process.env[name];
+    if (raw === undefined || raw === "") return fallback;
+    const n = Number.parseInt(raw, 10);
+    return Number.isFinite(n) && n >= 0 ? n : fallback;
+  };
+  const openWindowLimitMobile = parseLimitEnv("ROKBOT_OPEN_WINDOW_LIMIT_MOBILE", 80);
+  const openWindowLimitDesktop = parseLimitEnv("ROKBOT_OPEN_WINDOW_LIMIT_DESKTOP", 120);
+  const OUTLINE_CACHE_TTL_MS = 180_000;
+  const OUTLINE_CACHE_MAX = 32;
+  const outlineCache = new Map();
+  const outlineInFlight = new Map();
+  const OUTLINE_MUTATING_RPCS = new Set([
+    "sendPrompt",
+    "interruptAgentRun",
+    "deleteAgent",
+    "editMessage",
+    "regenerate",
+    "compactAgent",
+    "resetAgent",
+    "clearTranscript",
+    "respondToWidget",
+    "submitUserForm",
+  ]);
+  const hasRewriteMarkers = (buf) =>
+    Buffer.isBuffer(buf) &&
+    (buf.includes('"vncUrl"') || buf.includes('"forkVncUrl"') || buf.includes("/admin?view=sharing"));
+  const invalidateOutlineCache = (botId) => {
+    if (!botId) {
+      outlineCache.clear();
+      return;
+    }
+    const prefix = `${botId}:`;
+    for (const key of outlineCache.keys()) {
+      if (key.startsWith(prefix)) outlineCache.delete(key);
+    }
+  };
+  const setOutlineCache = (key, entry) => {
+    if (outlineCache.has(key)) outlineCache.delete(key);
+    outlineCache.set(key, entry);
+    while (outlineCache.size > OUTLINE_CACHE_MAX) {
+      const oldest = outlineCache.keys().next().value;
+      outlineCache.delete(oldest);
+    }
+  };
   const tasksProactiveApi = createTasksProactiveApi({
     dataDir,
     hostCall: internalHostClient(hostUrl, internalToken),
@@ -2701,6 +2746,51 @@ export async function createSelfHostServer(options = {}) {
       connections.track(found.id, response);
       return userProfilePhoto.serveAvatar(response, { userId: found.userId });
     }
+    if ((request.method === "GET" && path === "/local/messages") || (request.method === "POST" && path === "/local/messages/list")) {
+      const found = device(request, web);
+      connections.track(found.id, response);
+      const body = request.method === "POST" ? await jsonBody(request, 16 * 1024, { allowEmpty: true }) : {};
+      const agentId = typeof (request.method === "POST" ? body?.agentId : url.searchParams.get("agentId")) === "string"
+        ? String(request.method === "POST" ? body.agentId : url.searchParams.get("agentId")).trim()
+        : "";
+      const limitRaw = request.method === "POST" ? body?.limit : url.searchParams.get("limit");
+      check(agentId && /^[A-Za-z0-9_-]{1,128}$/.test(agentId), 400, "Bot ID 无效");
+      check(canAccessAgent(found.userId, agentId), 404, "Bot 不存在");
+      const result = await internalHostClient(hostUrl, internalToken)("localApplicationRpc", {
+        action: "rokbot.messages.list",
+        agentId,
+        ...(limitRaw !== undefined && limitRaw !== null ? { limit: Number(limitRaw) } : {}),
+      });
+      return sendJson(response, 200, result);
+    }
+    if (request.method === "POST" && path === "/local/messages/delete") {
+      const found = device(request, web);
+      limiter.check(`messages-delete:${found.userId}`, 60);
+      connections.track(found.id, response);
+      const body = await jsonBody(request, 128 * 1024);
+      const agentId = typeof body?.agentId === "string" ? body.agentId.trim() : "";
+      check(agentId && /^[A-Za-z0-9_-]{1,128}$/.test(agentId), 400, "Bot ID 无效");
+      check(canAccessAgent(found.userId, agentId), 404, "Bot 不存在");
+      const rawIds = Array.isArray(body?.ids) ? body.ids : [];
+      const seen = new Set();
+      const ids = [];
+      for (const item of rawIds) {
+        if (typeof item !== "string") continue;
+        const clean = item.trim();
+        if (!clean || clean.length > 128 || /[\r\n\0]/.test(clean) || seen.has(clean)) continue;
+        seen.add(clean);
+        ids.push(clean);
+        if (ids.length > 500) break;
+      }
+      check(ids.length >= 1 && ids.length <= 500, 400, "请选择 1 到 500 条消息");
+      const result = await internalHostClient(hostUrl, internalToken)("localApplicationRpc", {
+        action: "rokbot.messages.delete",
+        agentId,
+        ids,
+      });
+      invalidateOutlineCache(agentId);
+      return sendJson(response, 200, result);
+    }
     if (request.method === "GET" && path === "/local/files/content") {
       const found = device(request, web);
       connections.track(found.id, response);
@@ -2829,6 +2919,13 @@ export async function createSelfHostServer(options = {}) {
           rewrite: (value) => {
             if (value?.channel === "forever-box" && userPermissionsFor(found).virtualComputer === false) {
               return null;
+            }
+            if (
+              (value?.channel === "transcript" || value?.channel === "agents") &&
+              typeof value?.agentId === "string" &&
+              value.agentId
+            ) {
+              invalidateOutlineCache(value.agentId);
             }
             const subIsPrimary = (userId ?? PRIMARY_USER_ID) === tenants.primaryUserId;
             const scoped = scopeEventFrame(value, {
@@ -2969,6 +3066,7 @@ export async function createSelfHostServer(options = {}) {
           body: input,
           authorizeAgent: (id) => canAccessAgent(userId, id),
           onDeleted: async (ids) => {
+            for (const id of ids) invalidateOutlineCache(id);
             await canvasStore.removeAgents(ids);
             await webhooks.removeAgents(ids);
             await notifications.removeAgents(ids);
@@ -3074,12 +3172,114 @@ export async function createSelfHostServer(options = {}) {
         ? input.id
         : (typeof input?.agentId === "string" && input.agentId ? input.agentId : null);
 
+      if (rpcBotId && OUTLINE_MUTATING_RPCS.has(rpcMethod)) {
+        invalidateOutlineCache(rpcBotId);
+      }
+
+      if (rpcMethod === "getConversationOutline" && rpcBotId) {
+        const cacheKey = `${rpcBotId}:${typeof input?.sessionId === "string" ? input.sessionId : ""}`;
+        const respondWithOutline = async (entry) => {
+          const baseHeaders = {
+            "content-type": entry.contentType,
+            "referrer-policy": "no-referrer",
+            "x-content-type-options": "nosniff",
+            "cache-control": "no-store",
+          };
+          if (hasRewriteMarkers(entry.buf)) {
+            const rewritten = Buffer.from(
+              JSON.stringify(
+                rewriteSharingUrls(
+                  tickets.rewrite(JSON.parse(entry.buf.toString("utf8")), found.id, vncOrigin, { botId: rpcBotId }),
+                  mainOrigin,
+                ),
+              ),
+              "utf8",
+            );
+            return sendMaybeGzipped(request, response, entry.statusCode, baseHeaders, rewritten, true);
+          }
+          return sendMaybeGzipped(request, response, entry.statusCode, baseHeaders, entry.buf, true);
+        };
+        const existing = outlineCache.get(cacheKey);
+        if (existing && Date.now() - existing.at < OUTLINE_CACHE_TTL_MS) {
+          outlineCache.delete(cacheKey);
+          outlineCache.set(cacheKey, existing);
+          return respondWithOutline(existing);
+        }
+        let pending = outlineInFlight.get(cacheKey);
+        if (!pending) {
+          pending = (async () => {
+            const upstreamRes = await fetch(new URL(`${path}${url.search}`, hostUrl), {
+              method: "POST",
+              headers: {
+                "content-type": "application/json",
+                "accept-encoding": "identity",
+                authorization: `Bearer ${internalToken}`,
+              },
+              body: raw,
+            });
+            const buf = Buffer.from(await upstreamRes.arrayBuffer());
+            const entry = {
+              statusCode: upstreamRes.status,
+              contentType: upstreamRes.headers.get("content-type") || "application/json; charset=utf-8",
+              buf,
+              at: Date.now(),
+            };
+            if (upstreamRes.status >= 200 && upstreamRes.status < 300 && entry.contentType.toLowerCase().includes("application/json")) {
+              setOutlineCache(cacheKey, entry);
+            }
+            return entry;
+          })().finally(() => {
+            if (outlineInFlight.get(cacheKey) === pending) outlineInFlight.delete(cacheKey);
+          });
+          outlineInFlight.set(cacheKey, pending);
+        }
+        try {
+          const entry = await pending;
+          return respondWithOutline(entry);
+        } catch {
+          return sendJson(response, 502, { error: "Host 暂不可用，请稍后重试" });
+        }
+      }
+
+      let forwardedRaw = raw;
+      if (
+        rpcMethod === "openAgentWindowed" &&
+        openWindowLimitMobile > 0 &&
+        input &&
+        input.beforeSeq === undefined &&
+        input.afterSeq === undefined &&
+        typeof input.limit === "number" &&
+        input.limit > openWindowLimitMobile
+      ) {
+        forwardedRaw = Buffer.from(JSON.stringify({ ...input, limit: openWindowLimitMobile }), "utf8");
+      } else if (
+        rpcMethod === "openAgentTail" &&
+        openWindowLimitDesktop > 0 &&
+        input &&
+        input.beforeSeq === undefined &&
+        input.afterSeq === undefined &&
+        input.unreadBoundaryAt === undefined &&
+        typeof input.limit === "number" &&
+        input.limit > openWindowLimitDesktop
+      ) {
+        forwardedRaw = Buffer.from(JSON.stringify({ ...input, limit: openWindowLimitDesktop }), "utf8");
+      }
+
+      const needsScope =
+        rpcMethod === "listAgents" ||
+        rpcMethod === "listAllAutomations" ||
+        rpcMethod === "getHostSettings" ||
+        rpcMethod === "countAgents" ||
+        rpcMethod === "getForeverBoxStatus" ||
+        rpcMethod === "ensureForeverBox";
+
       return proxyHttp(request, response, {
         target: hostUrl,
         path: `${path}${url.search}`,
         token: internalToken,
-        body: raw,
+        body: forwardedRaw,
         rewrite: (value) => rewriteSharingUrls(tickets.rewrite(scopeReply(value), found.id, vncOrigin, { botId: rpcBotId }), mainOrigin),
+        ...(needsScope ? {} : { needsRewriteBuffer: hasRewriteMarkers }),
         // Every listAgents caller renders the picker/notifications from id/name/title only and draws
         // an initial when avatarDataUrl is null (group-create.cjs); the full inline avatars are ~500KB
         // each and time out at 25+ bots. Ask the Host for the slim shape (~90KB) instead; a full image

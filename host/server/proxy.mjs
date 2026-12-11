@@ -2,7 +2,47 @@ import http from "node:http";
 import https from "node:https";
 import { Transform, pipeline } from "node:stream";
 import { StringDecoder } from "node:string_decoder";
+import { promisify } from "node:util";
+import { gzip as gzipCallback } from "node:zlib";
 import { sendJson } from "./security.mjs";
+
+const gzipAsync = promisify(gzipCallback);
+export const GZIP_MIN_BYTES = 2048;
+
+export async function sendMaybeGzipped(request, response, statusCode, headers, bodyBuffer, shouldCompress = true) {
+  if (response.headersSent || response.destroyed) return;
+  const buf = Buffer.isBuffer(bodyBuffer) ? bodyBuffer : Buffer.from(String(bodyBuffer), "utf8");
+  const canGzip =
+    shouldCompress &&
+    request.method !== "HEAD" &&
+    statusCode >= 200 &&
+    statusCode < 300 &&
+    buf.length >= GZIP_MIN_BYTES &&
+    /\bgzip\b/i.test(String(request.headers["accept-encoding"] ?? ""));
+  if (canGzip) {
+    try {
+      const compressed = await gzipAsync(buf, { level: 4 });
+      if (response.headersSent || response.destroyed) return;
+      if (compressed.length < buf.length) {
+        response.writeHead(statusCode, {
+          ...headers,
+          "content-encoding": "gzip",
+          vary: "accept-encoding",
+          "content-length": compressed.length,
+        });
+        response.end(compressed);
+        return;
+      }
+    } catch {
+      if (response.headersSent || response.destroyed) return;
+    }
+  }
+  response.writeHead(statusCode, {
+    ...headers,
+    "content-length": buf.length,
+  });
+  response.end(request.method === "HEAD" ? undefined : buf);
+}
 
 export class DeviceConnections {
   constructor() {
@@ -276,6 +316,8 @@ export function proxyHttp(
     body: bufferedBody = null,
     bodyStream = null,
     rewrite,
+    needsRewriteBuffer = null,
+    compressJson = true,
     observeSseEvent = null,
     ticketCookie,
     transformHtml,
@@ -339,7 +381,16 @@ export function proxyHttp(
       keepaliveDelay <= MAX_TIMEOUT_MS;
     // A small page whose markup changes on the way, such as the web client's computer view.
     const html = transformHtml && incoming.statusCode === 200 && type.includes("text/html");
-    const headers = responseHeaders(incoming.headers, json || sse || keepalive || html);
+    const wantsGzip =
+      compressJson &&
+      !isSse &&
+      !html &&
+      identity &&
+      okStream &&
+      type.includes("application/json") &&
+      request.method !== "HEAD" &&
+      /\bgzip\b/i.test(String(request.headers["accept-encoding"] ?? ""));
+    const headers = responseHeaders(incoming.headers, json || sse || keepalive || html || wantsGzip);
     if (ticketCookie) headers["set-cookie"] = ticketCookie;
     if (isSse) headers["x-accel-buffering"] = "no";
     if (html) {
@@ -359,7 +410,7 @@ export function proxyHttp(
         response.end(body);
       });
       incoming.on("error", () => sendJson(response, 502, { error: "Host 响应中断" }));
-    } else if (json) {
+    } else if (json || wantsGzip) {
       const chunks = [];
       let size = 0;
       incoming.on("data", (chunk) => {
@@ -370,18 +421,19 @@ export function proxyHttp(
         } else chunks.push(chunk);
       });
       incoming.on("end", () => {
-        try {
-          const body = JSON.stringify(
-            rewrite(JSON.parse(Buffer.concat(chunks).toString("utf8"))),
-          );
-          response.writeHead(incoming.statusCode, {
-            ...headers,
-            "content-length": Buffer.byteLength(body),
-          });
-          response.end(body);
-        } catch {
-          sendJson(response, 502, { error: "Host 响应格式错误" });
-        }
+        void (async () => {
+          try {
+            const rawBuf = Buffer.concat(chunks);
+            const skipRewrite =
+              !json || (typeof needsRewriteBuffer === "function" && !needsRewriteBuffer(rawBuf));
+            const outBuf = skipRewrite
+              ? rawBuf
+              : Buffer.from(JSON.stringify(rewrite(JSON.parse(rawBuf.toString("utf8")))), "utf8");
+            await sendMaybeGzipped(request, response, incoming.statusCode, headers, outBuf, compressJson);
+          } catch {
+            sendJson(response, 502, { error: "Host 响应格式错误" });
+          }
+        })();
       });
       incoming.on("error", () =>
         sendJson(response, 502, { error: "Host 响应中断" }),

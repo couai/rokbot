@@ -1036,6 +1036,33 @@ ipcMain.handle('rokbot-local:bot-notify-set', (event, payload) => {
   if (!id || id.length > 128) throw new Error('Invalid Bot id');
   return gateway.command('setAgentNotifyOnUpdates', { id, isEnabled: Boolean(payload?.isEnabled) }, AbortSignal.timeout(15000));
 });
+ipcMain.handle('rokbot-local:list-messages', (event, payload) => {
+  if (!trusted(event, mainWindow) || !gateway) throw new Error('Unexpected renderer');
+  const agentId = typeof payload?.agentId === 'string' ? payload.agentId.trim() : '';
+  if (!agentId || agentId.length > 128) throw new Error('Invalid Bot id');
+  const rawLimit = Number(payload?.limit);
+  const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(200, Math.floor(rawLimit)) : 200;
+  return gateway.request('/local/messages/list', { agentId, limit }, AbortSignal.timeout(20000), 'POST');
+});
+ipcMain.handle('rokbot-local:delete-messages', (event, payload) => {
+  if (!trusted(event, mainWindow) || !gateway) throw new Error('Unexpected renderer');
+  const agentId = typeof payload?.agentId === 'string' ? payload.agentId.trim() : '';
+  if (!agentId || agentId.length > 128) throw new Error('Invalid Bot id');
+  if (!Array.isArray(payload?.ids)) throw new Error('Invalid message ids');
+  const seen = new Set();
+  const ids = [];
+  for (const item of payload.ids) {
+    if (typeof item !== 'string') throw new Error('Invalid message id');
+    const id = item.trim();
+    if (!id || id.length > 256) throw new Error('Invalid message id');
+    if (!seen.has(id)) {
+      seen.add(id);
+      ids.push(id);
+    }
+  }
+  if (ids.length < 1 || ids.length > 200) throw new Error('Select 1 to 200 messages');
+  return gateway.request('/local/messages/delete', { agentId, ids }, AbortSignal.timeout(30000), 'POST');
+});
 ipcMain.handle('rokbot-local:download-attachments-zip', async (event, payload) => {
   if (!trusted(event, mainWindow) || !methodCall) throw new Error('Unexpected renderer');
   return methodCall('downloadAttachmentsZip', payload);
