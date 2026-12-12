@@ -22,17 +22,47 @@ function normalizeText(raw) {
   return typeof raw === 'string' ? raw.replace(/\s+/g, ' ').trim() : '';
 }
 
+function mediaTypeLabel(rawType) {
+  const type = normalizeText(rawType).toLowerCase();
+  if (type === 'image' || type === 'photo') return '[图片]';
+  if (type === 'video') return '[视频]';
+  if (type === 'audio' || type === 'voice') return '[语音]';
+  if (type === 'file' || type === 'attachment') return '[附件]';
+  return type ? `[${type}]` : '';
+}
+
+function extractAttachmentArraySummary(entry) {
+  if (!entry || typeof entry !== 'object') return '';
+  for (const listKey of ['attachments', 'selectedImages', 'images', 'media', 'files']) {
+    const arr = entry[listKey];
+    if (!Array.isArray(arr) || arr.length === 0) continue;
+    const first = arr[0];
+    if (first && typeof first === 'object') {
+      for (const f of ['caption', 'text', 'title', 'fileName', 'filename', 'file_name', 'name']) {
+        const val = normalizeText(first[f]);
+        if (val) {
+          const isImg = listKey === 'selectedImages' || listKey === 'images' || String(first.type || first.mimeType || '').startsWith('image');
+          return isImg ? `[图片] ${val}` : `[附件] ${val}`;
+        }
+      }
+      const typed = mediaTypeLabel(first.type || first.kind || (first.mimeType ? String(first.mimeType).split('/')[0] : ''));
+      if (typed) return typed;
+    }
+    if (listKey === 'selectedImages' || listKey === 'images') return '[图片]';
+    return '[附件]';
+  }
+  return '';
+}
+
 function extractCardOrMediaSummary(msg) {
   if (!msg || typeof msg !== 'object') return '';
   for (const field of ['content', 'text', 'title', 'caption', 'summary', 'description', 'fileName', 'filename']) {
     const val = normalizeText(msg[field]);
     if (val) return val;
   }
-  const type = normalizeText(msg.type).toLowerCase();
-  if (type === 'image') return '[图片]';
-  if (type === 'audio' || type === 'voice') return '[语音]';
-  if (type === 'file' || type === 'attachment') return '[附件]';
-  return type ? `[${type}]` : '';
+  const arrSummary = extractAttachmentArraySummary(msg);
+  if (arrSummary) return arrSummary;
+  return mediaTypeLabel(msg.type);
 }
 
 /**
@@ -53,17 +83,25 @@ export function extractMessageSummary(entry) {
     if (entry.role !== 'user' && entry.role !== 'assistant' && entry.role !== 'system') return null;
     if (entry.role === 'system') return null;
     role = entry.role;
-    text = normalizeText(entry.content) || extractCardOrMediaSummary(entry.message);
+    text = normalizeText(entry.content)
+      || extractCardOrMediaSummary(entry.message)
+      || extractAttachmentArraySummary(entry);
   } else if (kind === 'send-message') {
     role = 'assistant';
-    text = extractCardOrMediaSummary(entry.message) || normalizeText(entry.content);
+    text = extractCardOrMediaSummary(entry.message)
+      || normalizeText(entry.content)
+      || extractAttachmentArraySummary(entry);
   } else if (kind === 'agent-message') {
     role = entry.role === 'user' ? 'user' : 'assistant';
-    text = normalizeText(entry.content) || extractCardOrMediaSummary(entry.message);
+    text = normalizeText(entry.content)
+      || extractCardOrMediaSummary(entry.message)
+      || extractAttachmentArraySummary(entry);
   } else if (kind === 'user-attachment') {
     role = 'user';
     const name = normalizeText(entry.file_name || entry.fileName || entry.filename);
-    text = name ? `[附件] ${name}` : '[附件]';
+    const mime = normalizeText(entry.mimeType || entry.mime_type || entry.type).toLowerCase();
+    const label = mime.startsWith('image') ? '[图片]' : (mime.startsWith('video') ? '[视频]' : (mime.startsWith('audio') ? '[语音]' : '[附件]'));
+    text = name ? `${label} ${name}` : label;
   } else {
     return null;
   }

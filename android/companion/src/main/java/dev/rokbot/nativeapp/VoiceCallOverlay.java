@@ -67,17 +67,33 @@ final class VoiceCallOverlay {
     private static final String DROPDOWN_LAYER_TAG = "rokbot_voice_dropdown_layer";
     private static final String REPLAY_LAYER_TAG = "rokbot_voice_replay_layer";
     private static final long ACTIVE_CALL_WINDOW_MS = 30L * 60L * 1000L;
-    private static final Pattern TIME_ONLY_RE = Pattern.compile("^\\d{1,2}:\\d{2}$");
-    private static final Pattern RECEIPT_HEADER_RE = Pattern.compile(
-            "^(?:语音聊天|Voice\\s*(?:call|chat))(?:\\s*[·•·]\\s*\\d{1,2}:\\d{2})?$",
+    private static final Pattern TIME_ONLY_RE = Pattern.compile("^\\d{1,2}:\\d{2}(?:\\s*[APap][Mm])?$");
+    private static final Pattern CHAT_TIMESTAMP_RE = Pattern.compile(
+            "^(?:Today|Yesterday|今天|昨天)(?:\\s+\\d{1,2}:\\d{2}(?:\\s*[APap][Mm])?)?$",
             Pattern.CASE_INSENSITIVE);
+    private static final Pattern RECEIPT_HEADER_RE = Pattern.compile(
+            "^(?:语音聊天|语音通话|Voice\\s*(?:call|chat))(?:\\s*[·•・|].*)?$",
+            Pattern.CASE_INSENSITIVE);
+    private static final Pattern RECEIPT_SUBTITLE_TIME_RE = Pattern.compile(
+            "^[·•・|]\\s*\\d{1,2}:\\d{2}(?:\\s*[·•・|].*)?$");
     private static final Pattern SPEED_LABEL_RE = Pattern.compile("^\\d+(?:\\.\\d+)?x$", Pattern.CASE_INSENSITIVE);
+
+    private static String normalizeUiText(String raw) {
+        if (raw == null) return "";
+        return raw.replace('\u00a0', ' ')
+                .replace('\u202f', ' ')
+                .replace("\uFFFC", "")
+                .replace("\u200B", "")
+                .replace("\uFEFF", "")
+                .trim();
+    }
 
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static final ExecutorService IO = Executors.newSingleThreadExecutor();
     private static final WeakHashMap<View, Boolean> HOOKED_DECORS = new WeakHashMap<>();
     private static final WeakHashMap<View, Boolean> HIDDEN_SETTINGS_CHILDREN = new WeakHashMap<>();
     private static final WeakHashMap<View, Boolean> HIDDEN_EDIT_VOICE_CHILDREN = new WeakHashMap<>();
+    private static final WeakHashMap<ViewGroup, String> KNOWN_RECEIPT_CONTAINERS = new WeakHashMap<>();
 
     private static int sReactTestIdRes = -1;
     private static boolean sReactTestIdResolved = false;
@@ -132,6 +148,10 @@ final class VoiceCallOverlay {
     private static String sPlayingKey = "";
     private static String sErrorKey = "";
     private static String sLastReplaySig = "";
+    private static String sLastReplayStateSig = "";
+    private static boolean sReplayActive = false;
+    private static long sReplayScrollUntilMs = 0L;
+    private static final Map<String, ReplayButtonView> sReplayButtonPool = new HashMap<>();
 
     private static final Runnable SCAN = new Runnable() {
         @Override
@@ -162,20 +182,26 @@ final class VoiceCallOverlay {
         if (decor != null && !HOOKED_DECORS.containsKey(decor)) {
             HOOKED_DECORS.put(decor, Boolean.TRUE);
             ViewTreeObserver vto = decor.getViewTreeObserver();
-            vto.addOnGlobalLayoutListener(() -> scheduleScan(40L));
+            vto.addOnGlobalLayoutListener(() -> scheduleScan(16L));
             vto.addOnScrollChangedListener(() -> {
                 long now = SystemClock.uptimeMillis();
                 boolean activeCall = sCallScreenVisible || (now - sLastVoiceMintMs <= 10_000L);
-                scheduleScan(activeCall ? 40L : 400L);
+                if (sReplayActive) {
+                    sReplayScrollUntilMs = now + 240L;
+                    scheduleScan(0L);
+                } else {
+                    scheduleScan(activeCall ? 16L : 180L);
+                }
             });
             vto.addOnDrawListener(() -> {
                 if (!sResumed || sScanScheduled) return;
                 long now = SystemClock.uptimeMillis();
                 boolean activeCall = sCallScreenVisible || (now - sLastVoiceMintMs <= 10_000L);
-                long minStep = activeCall ? 100L : 400L;
+                boolean scrollBurst = sReplayActive && now < sReplayScrollUntilMs;
+                long minStep = scrollBurst ? 16L : (activeCall ? 48L : 260L);
                 if (now - sLastDrawScheduleMs >= minStep) {
                     sLastDrawScheduleMs = now;
-                    scheduleScan(activeCall ? 80L : 400L);
+                    scheduleScan(scrollBurst ? 16L : (activeCall ? 48L : 220L));
                 }
             });
         }
@@ -265,6 +291,9 @@ final class VoiceCallOverlay {
         resetSettingsState(decor);
         resetEditVoiceState(decor);
         sLastReplaySig = "";
+        sLastReplayStateSig = "";
+        sReplayActive = false;
+        sReplayButtonPool.clear();
         if (decor instanceof ViewGroup) {
             View layer = decor.findViewWithTag(REPLAY_LAYER_TAG);
             if (layer instanceof ViewGroup) ((ViewGroup) layer).removeAllViews();
@@ -402,6 +431,7 @@ final class VoiceCallOverlay {
         ViewGroup settingsPanel = null;
         final Rect settingsRect = new Rect();
         final List<ViewGroup> transcriptContainers = new ArrayList<>();
+        final List<View> receiptPillViews = new ArrayList<>();
         final List<View> turnViews = new ArrayList<>();
         final List<TextView> receiptHeaders = new ArrayList<>();
         final List<TextView> textNodes = new ArrayList<>();
@@ -411,8 +441,10 @@ final class VoiceCallOverlay {
         if (!(decor instanceof ViewGroup)) return;
         ViewGroup decorGroup = (ViewGroup) decor;
 
-        int screenW = act.getResources().getDisplayMetrics().widthPixels;
-        int screenH = act.getResources().getDisplayMetrics().heightPixels;
+        int dmW = act.getResources().getDisplayMetrics().widthPixels;
+        int dmH = act.getResources().getDisplayMetrics().heightPixels;
+        int screenW = decorGroup.getWidth() > 0 ? Math.max(decorGroup.getWidth(), dmW) : dmW;
+        int screenH = decorGroup.getHeight() > 0 ? Math.max(decorGroup.getHeight(), dmH) : dmH;
         int topInset = topInsetPx(decor, act);
         int bottomInset = bottomInsetPx(decor, act);
         int headerMinY = Math.max(0, topInset - UiChrome.dp(act, 4));
@@ -450,6 +482,7 @@ final class VoiceCallOverlay {
         boolean allowReplay = hasActiveAgent && !isHomeScreen && !isCallScreen && !isBotProfile
                 && !canShowEditVoice
                 && (st.hasVoiceReceipt || !st.transcriptContainers.isEmpty() || !st.turnViews.isEmpty());
+        sReplayActive = allowReplay;
         if (Log.isLoggable(TAG, Log.DEBUG)
                 && (st.hasVoiceReceipt || !st.transcriptContainers.isEmpty() || !st.turnViews.isEmpty())) {
             Log.d(TAG, "scan allowReplay=" + allowReplay + " agent=" + activeAgentId()
@@ -460,29 +493,47 @@ final class VoiceCallOverlay {
         renderReplayButtons(act, decorGroup, st, allowReplay, screenW, screenH, headerMaxY, bottomInset);
     }
 
+    private static Rect safeScreenRect(View v) {
+        if (v == null) return null;
+        Rect tr = MessageDeleteHelper.getTransformedScreenRect(v);
+        if (tr != null) return tr;
+        int w = v.getWidth();
+        int h = v.getHeight();
+        if (w <= 0 || h <= 0) return null;
+        int[] loc = new int[2];
+        v.getLocationOnScreen(loc);
+        return new Rect(loc[0], loc[1], loc[0] + w, loc[1] + h);
+    }
+
     private static void walkTree(
             Activity act, View v, ScanState st,
             int screenW, int screenH, int headerMinY, int headerMaxY, int depth) {
         boolean isTrackedTarget = v != null && (v == sHiddenSettingsTarget.get()
                 || v == sHiddenSettingsSibling.get() || v == sHiddenEditVoiceTarget.get());
-        if (v == null || depth > 40 || v.getVisibility() != View.VISIBLE || (!isTrackedTarget && v.getAlpha() <= 0.05f)) return;
+        if (v == null || depth > 56 || v.getVisibility() != View.VISIBLE || (!isTrackedTarget && v.getAlpha() <= 0.05f)) return;
         Object tag = v.getTag();
         if (SETTINGS_CARD_TAG.equals(tag) || EDIT_VOICE_CARD_TAG.equals(tag)
                 || DROPDOWN_LAYER_TAG.equals(tag) || REPLAY_LAYER_TAG.equals(tag)) return;
 
-        int w = v.getWidth();
-        int h = v.getHeight();
+        Rect bounds = safeScreenRect(v);
+        if (bounds == null) return;
+        int w = bounds.width();
+        int h = bounds.height();
+        int left = bounds.left;
+        int top = bounds.top;
+        int right = bounds.right;
+        int bottom = bounds.bottom;
         if (w <= 0 || h <= 0) return;
-
-        int[] loc = new int[2];
-        v.getLocationOnScreen(loc);
-        int left = loc[0];
-        int top = loc[1];
-        int right = left + w;
-        int bottom = top + h;
         if (right <= 0 || left >= screenW || bottom <= 0 || top >= screenH) return;
-        Rect visibleRect = new Rect();
-        if (!v.getGlobalVisibleRect(visibleRect) || !visibleRect.intersect(0, 0, screenW, screenH)) return;
+        if (v instanceof ViewGroup) {
+            String trackedAgent = KNOWN_RECEIPT_CONTAINERS.get((ViewGroup) v);
+            if (trackedAgent != null && trackedAgent.equals(activeAgentId())) {
+                st.hasVoiceReceipt = true;
+                if (!st.transcriptContainers.contains((ViewGroup) v)) {
+                    st.transcriptContainers.add((ViewGroup) v);
+                }
+            }
+        }
 
         String testId = testIdOf(act, v);
         if ("voice-call-settings".equals(testId) && v instanceof ViewGroup) {
@@ -511,10 +562,23 @@ final class VoiceCallOverlay {
             if (st.toolbarTop < 0 || top < st.toolbarTop) st.toolbarTop = top;
         } else if ("voice-call-transcript".equals(testId) && v instanceof ViewGroup) {
             st.transcriptContainers.add((ViewGroup) v);
+            String curAgent = activeAgentId();
+            if (!curAgent.isEmpty()) KNOWN_RECEIPT_CONTAINERS.put((ViewGroup) v, curAgent);
+        } else if ("voice-call-receipt-transcript".equals(testId) && v instanceof ViewGroup) {
+            st.hasVoiceReceipt = true;
+            st.transcriptContainers.add((ViewGroup) v);
+            String curAgent = activeAgentId();
+            if (!curAgent.isEmpty()) KNOWN_RECEIPT_CONTAINERS.put((ViewGroup) v, curAgent);
+        } else if ("voice-call-receipt".equals(testId) && v instanceof ViewGroup) {
+            st.hasVoiceReceipt = true;
+            st.transcriptContainers.add((ViewGroup) v);
+            String curAgent = activeAgentId();
+            if (!curAgent.isEmpty()) KNOWN_RECEIPT_CONTAINERS.put((ViewGroup) v, curAgent);
         } else if ("voice-call-turn".equals(testId)) {
             st.turnViews.add(v);
         } else if ("voice-call-receipt-pill".equals(testId)) {
             st.hasVoiceReceipt = true;
+            st.receiptPillViews.add(v);
         }
 
         if (v instanceof EditText) {
@@ -583,14 +647,21 @@ final class VoiceCallOverlay {
                         st.hasCenteredCallTimer = true;
                     }
                 }
-                if (RECEIPT_HEADER_RE.matcher(text).matches()) {
+                String normHeader = normalizeUiText(text);
+                if (RECEIPT_HEADER_RE.matcher(normHeader).matches()) {
                     st.hasVoiceReceipt = true;
                     st.receiptHeaders.add((TextView) v);
+                    ViewGroup rc = findReceiptContainer(act, v, screenW, screenH);
+                    if (rc != null && rc.getHeight() >= UiChrome.dp(act, 140)) {
+                        if (!st.transcriptContainers.contains(rc)) st.transcriptContainers.add(rc);
+                        String curAgent = activeAgentId();
+                        if (!curAgent.isEmpty()) KNOWN_RECEIPT_CONTAINERS.put(rc, curAgent);
+                    }
                 }
                 if (isCallStatusLabel(text)) {
                     st.hasCallStatusText = true;
                 }
-                if (bottom > 0 && top < screenH && h < Math.round(screenH * 0.55f)) {
+                if (bottom > 0 && top < screenH && h < Math.round(screenH * 1.5f)) {
                     st.textNodes.add((TextView) v);
                 }
             }
@@ -606,26 +677,30 @@ final class VoiceCallOverlay {
                 boolean isTrackedChild = child != null && (child == sHiddenSettingsTarget.get()
                         || child == sHiddenSettingsSibling.get() || child == sHiddenEditVoiceTarget.get());
                 if (child == null || child.getVisibility() != View.VISIBLE || (!isTrackedChild && child.getAlpha() <= 0.05f)) continue;
-                int cw = child.getWidth();
-                int ch = child.getHeight();
+                Rect cBounds = safeScreenRect(child);
+                if (cBounds == null) continue;
+                int cw = cBounds.width();
+                int ch = cBounds.height();
                 if (cw <= 0 || ch <= 0) continue;
-                int[] cLoc = new int[2];
-                child.getLocationOnScreen(cLoc);
-                int cLeft = cLoc[0];
-                int cTop = cLoc[1];
-                int cRight = cLeft + cw;
-                int cBottom = cTop + ch;
+                int cLeft = cBounds.left;
+                int cTop = cBounds.top;
+                int cRight = cBounds.right;
+                int cBottom = cBounds.bottom;
                 if (cRight <= 0 || cLeft >= screenW || cBottom <= 0 || cTop >= screenH) continue;
+                boolean hadContent = st.hasFullCallChrome || st.hasCenteredCallTimer || st.hasCallStatusText
+                        || st.hasVoiceReceipt || !st.transcriptContainers.isEmpty() || !st.turnViews.isEmpty();
+                int prevTexts = st.textNodes.size();
+                int prevTurns = st.turnViews.size();
                 walkTree(act, child, st, screenW, screenH, headerMinY, headerMaxY, depth + 1);
+                boolean addedMeaningfulContent = st.turnViews.size() > prevTurns
+                        || (st.textNodes.size() - prevTexts) >= 2;
                 boolean coversScreen = cw >= screenW * 0.85f && ch >= screenH * 0.72f
                         && cLeft <= screenW * 0.15f && cRight >= screenW * 0.85f && cTop <= screenH * 0.20f;
-                boolean activeFullScreenContent = st.hasFullCallChrome
-                        || st.hasCenteredCallTimer
-                        || st.hasCallStatusText
-                        || (!st.hasComposer && (st.hasVoiceReceipt || !st.transcriptContainers.isEmpty() || !st.turnViews.isEmpty()));
+                boolean opaqueFullScreen = isOccludingFullScreenChild(child, cw, ch, cLeft, cTop, cRight, screenW, screenH);
+                boolean activeFullCall = st.hasFullCallChrome || st.hasCenteredCallTimer || st.hasCallStatusText;
                 if (isScreenStack
-                        || (coversScreen && activeFullScreenContent)
-                        || isOccludingFullScreenChild(child, cw, ch, cLeft, cTop, cRight, screenW, screenH)) {
+                        || opaqueFullScreen
+                        || (coversScreen && !hadContent && activeFullCall && addedMeaningfulContent)) {
                     break;
                 }
             }
@@ -934,8 +1009,10 @@ final class VoiceCallOverlay {
         layer.setOnClickListener(v -> dismissDropdown(decorGroup));
 
         UiChrome.Palette p = UiChrome.palette(act);
-        int screenW = act.getResources().getDisplayMetrics().widthPixels;
-        int screenH = act.getResources().getDisplayMetrics().heightPixels;
+        int dmW = act.getResources().getDisplayMetrics().widthPixels;
+        int dmH = act.getResources().getDisplayMetrics().heightPixels;
+        int screenW = decorGroup.getWidth() > 0 ? Math.max(decorGroup.getWidth(), dmW) : dmW;
+        int screenH = decorGroup.getHeight() > 0 ? Math.max(decorGroup.getHeight(), dmH) : dmH;
         int headerMaxY = topInsetPx(decorGroup, act) + UiChrome.dp(act, 68);
         int bottomInset = bottomInsetPx(decorGroup, act);
 
@@ -1397,12 +1474,23 @@ final class VoiceCallOverlay {
 
         if (!allowReplay) {
             if (layer.getChildCount() > 0) layer.removeAllViews();
+            sReplayButtonPool.clear();
             sLastReplaySig = "";
+            sLastReplayStateSig = "";
             return;
         }
 
         int minY = headerMaxY + UiChrome.dp(act, 4);
-        int maxY = screenH - bottomInset - UiChrome.dp(act, st.hasComposer ? 84 : 24);
+        if (!st.hasComposer && !st.receiptHeaders.isEmpty()) {
+            for (TextView hdr : st.receiptHeaders) {
+                Rect hr = safeScreenRect(hdr);
+                if (hr != null && hr.bottom > minY && hr.bottom < screenH * 0.28f) {
+                    minY = Math.max(minY, hr.bottom + UiChrome.dp(act, 10));
+                }
+            }
+        }
+        int maxY = screenH - bottomInset - UiChrome.dp(act, st.hasComposer ? 84 : 10);
+        layer.setClipBounds(new Rect(0, Math.max(0, minY), screenW, Math.max(minY + 1, maxY)));
         List<TurnCandidate> turns = new ArrayList<>();
         Set<String> seenCoords = new HashSet<>();
 
@@ -1414,7 +1502,9 @@ final class VoiceCallOverlay {
 
         if (turns.isEmpty()) {
             if (layer.getChildCount() > 0) layer.removeAllViews();
+            sReplayButtonPool.clear();
             sLastReplaySig = "";
+            sLastReplayStateSig = "";
             return;
         }
 
@@ -1425,7 +1515,9 @@ final class VoiceCallOverlay {
         int safeMargin = UiChrome.dp(act, 6);
 
         StringBuilder sigBuilder = new StringBuilder();
-        sigBuilder.append(p.dark ? 'D' : 'L').append('|').append(sLoadingKey).append('|').append(sPlayingKey).append('|').append(sErrorKey);
+        StringBuilder keyStateSigBuilder = new StringBuilder();
+        keyStateSigBuilder.append(p.dark ? 'D' : 'L').append('|').append(sLoadingKey).append('|').append(sPlayingKey).append('|').append(sErrorKey);
+        sigBuilder.append(keyStateSigBuilder);
         List<int[]> placements = new ArrayList<>(turns.size());
         for (TurnCandidate turn : turns) {
             int bx;
@@ -1435,18 +1527,39 @@ final class VoiceCallOverlay {
                 bx = Math.min(turn.containerRight - btnSize - safeMargin, turn.right + bubblePad + gap);
             }
             bx = Math.max(safeMargin, Math.min(bx, screenW - btnSize - safeMargin));
-            int by = Math.max(minY, Math.min((turn.top + turn.bottom - btnSize) / 2, maxY - btnSize));
+            int visTop = Math.max(minY, turn.top);
+            int visBot = Math.min(maxY, turn.bottom);
+            int anchorCy = (visTop + visBot) / 2;
+            int by = Math.max(minY - btnSize / 2, Math.min(anchorCy - btnSize / 2, maxY - btnSize / 2));
             placements.add(new int[] { bx, by });
+            keyStateSigBuilder.append(';').append(turn.key);
             sigBuilder.append(';').append(turn.key).append('@').append(bx).append(',').append(by);
         }
 
         String nextSig = sigBuilder.toString();
+        String nextKeyStateSig = keyStateSigBuilder.toString();
         if (nextSig.equals(sLastReplaySig) && layer.getChildCount() == turns.size()) {
             return;
         }
         sLastReplaySig = nextSig;
 
+        if (nextKeyStateSig.equals(sLastReplayStateSig) && layer.getChildCount() == turns.size()) {
+            // Fast path during scroll: reposition pooled ReplayButtonViews via translation without recreating Views.
+            for (int i = 0; i < turns.size(); i++) {
+                TurnCandidate turn = turns.get(i);
+                int[] pos = placements.get(i);
+                ReplayButtonView btn = sReplayButtonPool.get(turn.key);
+                if (btn != null && btn.getParent() == layer) {
+                    btn.setTranslationX(pos[0]);
+                    btn.setTranslationY(pos[1]);
+                }
+            }
+            return;
+        }
+        sLastReplayStateSig = nextKeyStateSig;
+
         layer.removeAllViews();
+        sReplayButtonPool.clear();
         for (int i = 0; i < turns.size(); i++) {
             final TurnCandidate turn = turns.get(i);
             int[] pos = placements.get(i);
@@ -1461,11 +1574,12 @@ final class VoiceCallOverlay {
             btn.setClickable(true);
             FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(btnSize, btnSize);
             lp.gravity = Gravity.TOP | Gravity.START;
-            lp.leftMargin = pos[0];
-            lp.topMargin = pos[1];
+            btn.setTranslationX(pos[0]);
+            btn.setTranslationY(pos[1]);
             btn.setElevation(UiChrome.dp(act, 6));
             btn.setOnClickListener(v -> onReplayButtonClicked(act, turn));
             layer.addView(btn, lp);
+            sReplayButtonPool.put(turn.key, btn);
         }
         layer.bringToFront();
     }
@@ -1477,16 +1591,12 @@ final class VoiceCallOverlay {
             TextView primary = findBestTurnTextView(act, tvRoot, screenW, screenH);
             if (primary == null) continue;
             String text = primary.getText() != null ? primary.getText().toString().trim() : "";
-            int[] loc = new int[2];
-            primary.getLocationOnScreen(loc);
-            int left = loc[0];
-            int top = loc[1];
-            int right = left + primary.getWidth();
-            int bottom = top + primary.getHeight();
-            if (top < minY || bottom > maxY) continue;
+            Rect r = safeScreenRect(primary);
+            if (r == null) continue;
+            if (r.bottom <= minY || r.top >= maxY) continue;
 
             ViewGroup container = findTranscriptContainer(primary, st.transcriptContainers, tvRoot);
-            addCandidate(act, text, left, top, right, bottom, container, screenW, seenCoords, turns);
+            addCandidate(act, text, r.left, r.top, r.right, r.bottom, container, screenW, seenCoords, turns);
         }
     }
 
@@ -1500,27 +1610,33 @@ final class VoiceCallOverlay {
         if (!isModalTranscriptSheet && containers.isEmpty()) {
             for (TextView header : st.receiptHeaders) {
                 ViewGroup container = findReceiptContainer(act, header, screenW, screenH);
-                if (container != null) containers.add(container);
+                if (container != null && container.getHeight() >= UiChrome.dp(act, 140)) {
+                    containers.add(container);
+                }
             }
         }
         if (!isModalTranscriptSheet && containers.isEmpty()) return;
 
         for (TextView tv : st.textNodes) {
+            boolean insideCollapsedPill = false;
+            for (View pill : st.receiptPillViews) {
+                if (tv == pill || (pill instanceof ViewGroup && isDescendantOf(tv, (ViewGroup) pill))) {
+                    insideCollapsedPill = true;
+                    break;
+                }
+            }
+            if (insideCollapsedPill) continue;
             String text = tv.getText() != null ? tv.getText().toString().trim() : "";
             if (!isEligibleTurnText(act, tv, text, screenW, screenH)) continue;
 
-            int[] loc = new int[2];
-            tv.getLocationOnScreen(loc);
-            int left = loc[0];
-            int top = loc[1];
-            int right = left + tv.getWidth();
-            int bottom = top + tv.getHeight();
-            if (top < minY || bottom > maxY) continue;
+            Rect r = safeScreenRect(tv);
+            if (r == null) continue;
+            if (r.bottom <= minY || r.top >= maxY) continue;
 
             ViewGroup matched = isModalTranscriptSheet ? null : findTranscriptContainer(tv, containers, null);
             if (!isModalTranscriptSheet && matched == null) continue;
 
-            addCandidate(act, text, left, top, right, bottom, matched, screenW, seenCoords, turns);
+            addCandidate(act, text, r.left, r.top, r.right, r.bottom, matched, screenW, seenCoords, turns);
         }
     }
 
@@ -1530,10 +1646,11 @@ final class VoiceCallOverlay {
         int cLeft = 0;
         int cRight = screenW;
         if (container != null && container.getWidth() >= UiChrome.dp(act, 140)) {
-            int[] cLoc = new int[2];
-            container.getLocationOnScreen(cLoc);
-            cLeft = cLoc[0];
-            cRight = cLoc[0] + container.getWidth();
+            Rect cr = safeScreenRect(container);
+            if (cr != null) {
+                cLeft = cr.left;
+                cRight = cr.right;
+            }
         }
         int centerContainer = (cLeft + cRight) / 2;
         int centerBubble = (left + right) / 2;
@@ -1585,13 +1702,33 @@ final class VoiceCallOverlay {
         View cur = leaf;
         ViewGroup best = null;
         int minW = Math.round(screenW * 0.42f);
-        int minH = UiChrome.dp(act, 72);
-        int maxH = Math.round(screenH * 0.62f);
-        for (int i = 0; i < 8; i++) {
+        int minH = UiChrome.dp(act, 64);
+        int maxH = Math.round(screenH * 8.0f);
+        for (int i = 0; i < 12; i++) {
             if (!(cur.getParent() instanceof ViewGroup)) break;
             ViewGroup parent = (ViewGroup) cur.getParent();
+            String tid = testIdOf(act, parent);
+            if ("voice-call-transcript".equals(tid)
+                    || "voice-call-receipt-transcript".equals(tid)
+                    || "voice-call-receipt".equals(tid)) {
+                return parent;
+            }
+            if (parent instanceof ScrollView
+                    || parent.getParent() instanceof ScrollView
+                    || parent.getScaleY() < 0f
+                    || (parent.getParent() instanceof View && ((View) parent.getParent()).getScaleY() < 0f)) {
+                break;
+            }
             String cls = parent.getClass().getSimpleName().toLowerCase(Locale.US);
-            if (cls.contains("scroll") || cls.contains("recycler")) break;
+            String fullCls = parent.getClass().getName().toLowerCase(Locale.US);
+            if (cls.contains("scroll") || cls.contains("recycler")
+                    || fullCls.contains("scroll") || fullCls.contains("recycler")) {
+                break;
+            }
+            // Do not climb into the chat list wrapper container that holds many message rows.
+            if (parent.getChildCount() >= 8 && parent.getWidth() >= Math.round(screenW * 0.90f)) {
+                break;
+            }
             if (parent.getWidth() >= minW && parent.getHeight() >= minH && parent.getHeight() <= maxH) {
                 best = parent;
             }
@@ -1612,23 +1749,26 @@ final class VoiceCallOverlay {
     }
 
     private static boolean isEligibleTurnText(Activity act, TextView tv, String text, int screenW, int screenH) {
-        if (text.length() < 2) return false;
-        if (text.length() > 2400) return false;
-        if (TIME_ONLY_RE.matcher(text).matches()) return false;
-        if (RECEIPT_HEADER_RE.matcher(text).matches()) return false;
-        if (SPEED_LABEL_RE.matcher(text).matches()) return false;
-        if (isCallStatusLabel(text)) return false;
-        if ("正在发送...".equals(text) || "发送".equals(text) || "取消".equals(text)
-                || "确定".equals(text) || "复制".equals(text) || "重新生成".equals(text)
-                || "Couldn't load this call.".equalsIgnoreCase(text) || "Retry".equalsIgnoreCase(text)
-                || "无法加载此通话".equals(text) || "重试".equals(text)
-                || "👍".equals(text) || "👎".equals(text) || "•••".equals(text) || "...".equals(text)
-                || "今天".equals(text) || "昨天".equals(text) || "Today".equals(text) || "Yesterday".equals(text)) {
+        String norm = normalizeUiText(text);
+        if (norm.length() < 2) return false;
+        if (norm.length() > 2400) return false;
+        if (TIME_ONLY_RE.matcher(norm).matches()) return false;
+        if (CHAT_TIMESTAMP_RE.matcher(norm).matches()) return false;
+        if (RECEIPT_HEADER_RE.matcher(norm).matches()) return false;
+        if (RECEIPT_SUBTITLE_TIME_RE.matcher(norm).matches()) return false;
+        if (SPEED_LABEL_RE.matcher(norm).matches()) return false;
+        if (isCallStatusLabel(norm)) return false;
+        if ("正在发送...".equals(norm) || "发送".equals(norm) || "取消".equals(norm)
+                || "确定".equals(norm) || "复制".equals(norm) || "重新生成".equals(norm)
+                || "Couldn't load this call.".equalsIgnoreCase(norm) || "Retry".equalsIgnoreCase(norm)
+                || "无法加载此通话".equals(norm) || "重试".equals(norm)
+                || "👍".equals(norm) || "👎".equals(norm) || "•••".equals(norm) || "...".equals(norm)
+                || "今天".equals(norm) || "昨天".equals(norm) || "Today".equals(norm) || "Yesterday".equals(norm)) {
             return false;
         }
         if (tv.getWidth() < UiChrome.dp(act, 28) || tv.getHeight() < UiChrome.dp(act, 14)) return false;
         if (tv.getWidth() > Math.round(screenW * 0.88f) && tv.getHeight() < UiChrome.dp(act, 30)) return false;
-        return tv.getHeight() <= Math.round(screenH * 0.45f);
+        return tv.getHeight() <= Math.round(screenH * 1.4f);
     }
 
     private static void onReplayButtonClicked(Activity act, TurnCandidate turn) {

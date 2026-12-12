@@ -4,7 +4,7 @@
   "build": "29388",
   "hbcVersion": 98,
   "hbcSha256": "619c8a542355f6ff64695f3c4f2ec7cb4835e8a284040fa423ccda655ffcb08f",
-  "dylibSha256": "7bcedc26f6f92596228a2d553724acac654dc0e64071db369ee49899adaf36a2",
+  "dylibSha256": "60b21262f5d7aa168f0929c510002dd708b15a6d1d72dc10a4e2a331e89a3daf",
   "nativeTextSha256": "075a748454f1f85650411da722cd9e7b8c98f38dd55951d34468b4ed26c45c15",
   "resources": [
     {

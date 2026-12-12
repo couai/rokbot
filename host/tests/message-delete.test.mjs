@@ -72,6 +72,15 @@ test('extractMessageSummary converts user-visible bubbles and ignores internal e
 
   const att = extractMessageSummary({ kind: 'user-attachment', id: 'a1', file_name: 'report.pdf', timestampMs: 300 });
   assert.deepEqual(att, { id: 'a1', kind: 'user-attachment', role: 'user', text: '[附件] report.pdf', timestampMs: 300 });
+
+  const img = extractMessageSummary({ kind: 'user-attachment', id: 'i1', file_name: 'photo.png', mimeType: 'image/png', timestampMs: 310 });
+  assert.deepEqual(img, { id: 'i1', kind: 'user-attachment', role: 'user', text: '[图片] photo.png', timestampMs: 310 });
+
+  const vid = extractMessageSummary({ kind: 'send-message', id: 'v1', message: { type: 'video' }, timestampMs: 320 });
+  assert.deepEqual(vid, { id: 'v1', kind: 'send-message', role: 'assistant', text: '[视频]', timestampMs: 320 });
+
+  const selectedImgs = extractMessageSummary({ kind: 'message', id: 'm3', role: 'user', content: '', selectedImages: [{ path: '/tmp/a.jpg' }], timestampMs: 330 });
+  assert.deepEqual(selectedImgs, { id: 'm3', kind: 'message', role: 'user', text: '[图片]', timestampMs: 330 });
 });
 
 test('listDeletableMessages returns newest-first filtered bubbles respecting limit', async () => {

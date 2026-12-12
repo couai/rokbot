@@ -15,6 +15,8 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
  * Local OkHttp bridge for the RN Bot detail top "Model & Status" card
@@ -35,9 +37,13 @@ public final class BotProfileCardBridge {
     static final String ACTION_TASKS = "tasks";
     static final String ACTION_PROACTIVE = "proactive";
 
-    private static final long MODEL_CACHE_TTL_MS = 10_000L;
-    private static final long PARALLEL_FETCH_TIMEOUT_MS = 8_000L;
+    private static final long MODEL_CACHE_TTL_MS = 30_000L;
+    private static final long PROFILE_FRESH_TTL_MS = 8_000L;
+    private static final long PROFILE_STALE_USABLE_TTL_MS = 90_000L;
+    private static final long PREWARM_DEBOUNCE_MS = 3_000L;
+    private static final long PARALLEL_FETCH_TIMEOUT_MS = 1_500L;
 
+    private static final ExecutorService PREWARM_POOL = Executors.newCachedThreadPool();
     private static final Object CACHE_LOCK = new Object();
     private static String sCachedModelScope;
     private static JSONObject sCachedModelConfig;
@@ -45,6 +51,28 @@ public final class BotProfileCardBridge {
     private static String sCachedProactiveScope;
     private static TaskProgressModel.ProactiveSettingsBundle sCachedProactiveBundle;
     private static long sCachedProactiveAtMs;
+
+    private static final class CachedProfileEntry {
+        final String payloadJson;
+        final long updatedAtMs;
+        final boolean partial;
+
+        CachedProfileEntry(String payloadJson, long updatedAtMs, boolean partial) {
+            this.payloadJson = payloadJson;
+            this.updatedAtMs = updatedAtMs;
+            this.partial = partial;
+        }
+    }
+
+    private static final class InFlightProfile {
+        final Object lock = new Object();
+        boolean done;
+        String payloadJson;
+    }
+
+    private static final Map<String, CachedProfileEntry> sProfileCache = new HashMap<>();
+    private static final Map<String, InFlightProfile> sInFlightByKey = new HashMap<>();
+    private static final Map<String, Long> sLastPrewarmTriggerMs = new HashMap<>();
 
     static final class BridgeResponse {
         final int statusCode;
@@ -84,7 +112,99 @@ public final class BotProfileCardBridge {
             sCachedProactiveScope = null;
             sCachedProactiveBundle = null;
             sCachedProactiveAtMs = 0L;
+            sProfileCache.clear();
+            sLastPrewarmTriggerMs.clear();
         }
+    }
+
+    private static String cacheScopeKey(Context context, String agentId, boolean zh) {
+        String dev = "";
+        try {
+            dev = context != null ? Storage.getDeviceId(context) : "";
+        } catch (Throwable ignored) {}
+        return trimToEmpty(dev) + "|" + trimToEmpty(agentId) + "|" + (zh ? "zh" : "en");
+    }
+
+    /**
+     * Proactively warms the per-Bot "Model & Status" snapshot in the background when a user opens a chat
+     * so Bot Settings renders with zero delay on first paint.
+     */
+    static void prewarmAgentProfile(Context context, String agentId) {
+        if (context == null) return;
+        String cleanAgent = trimToEmpty(agentId);
+        if (cleanAgent.isEmpty()) return;
+        try {
+            if (!Storage.isPaired(context)) return;
+        } catch (Throwable ignored) {
+            return;
+        }
+        final Context appCtx = context.getApplicationContext() != null ? context.getApplicationContext() : context;
+        final boolean zh = Localize.isChinese(appCtx);
+        final String key = cacheScopeKey(appCtx, cleanAgent, zh);
+        final long now = System.currentTimeMillis();
+        synchronized (CACHE_LOCK) {
+            CachedProfileEntry cached = sProfileCache.get(key);
+            if (cached != null && !cached.partial && (now - cached.updatedAtMs) < PROFILE_FRESH_TTL_MS) {
+                return;
+            }
+            Long lastTrig = sLastPrewarmTriggerMs.get(key);
+            if (lastTrig != null && (now - lastTrig) < PREWARM_DEBOUNCE_MS) {
+                return;
+            }
+            sLastPrewarmTriggerMs.put(key, now);
+        }
+        ensureBackgroundFetch(appCtx, cleanAgent, zh, key);
+    }
+
+    private static InFlightProfile ensureBackgroundFetch(Context context, String agentId, boolean zh, String key) {
+        final InFlightProfile flight;
+        synchronized (CACHE_LOCK) {
+            InFlightProfile existing = sInFlightByKey.get(key);
+            if (existing != null) return existing;
+            flight = new InFlightProfile();
+            sInFlightByKey.put(key, flight);
+        }
+        final Context appCtx = context != null && context.getApplicationContext() != null
+                ? context.getApplicationContext()
+                : context;
+        PREWARM_POOL.execute(() -> {
+            String fullJson = null;
+            try {
+                fullJson = fetchFullProfilePayloadJson(appCtx, agentId, zh, PARALLEL_FETCH_TIMEOUT_MS, false);
+                if (fullJson != null) {
+                    synchronized (CACHE_LOCK) {
+                        sProfileCache.put(key, new CachedProfileEntry(fullJson, System.currentTimeMillis(), false));
+                    }
+                }
+            } catch (Throwable ignored) {
+            } finally {
+                synchronized (flight.lock) {
+                    flight.done = true;
+                    flight.payloadJson = fullJson;
+                    flight.lock.notifyAll();
+                }
+                synchronized (CACHE_LOCK) {
+                    if (sInFlightByKey.get(key) == flight) {
+                        sInFlightByKey.remove(key);
+                    }
+                }
+            }
+        });
+        return flight;
+    }
+
+    static void prewarmSharedCaches(Context context) {
+        if (context == null) return;
+        try {
+            if (!Storage.isPaired(context)) return;
+        } catch (Throwable ignored) {
+            return;
+        }
+        final Context appCtx = context.getApplicationContext() != null ? context.getApplicationContext() : context;
+        PREWARM_POOL.execute(() -> {
+            try { fetchModelConfigWithCache(appCtx); } catch (Throwable ignored) {}
+            try { fetchProactiveBundleWithCache(appCtx); } catch (Throwable ignored) {}
+        });
     }
 
     static BridgeResponse handleHttpRequest(Context context, String method, String path, String rawUrl, byte[] bodyBytes) {
@@ -123,9 +243,55 @@ public final class BotProfileCardBridge {
             return new BridgeResponse(200, payload.toString());
         }
 
+        String key = cacheScopeKey(context, agentId, zh);
+        long now = System.currentTimeMillis();
+        CachedProfileEntry cached;
+        synchronized (CACHE_LOCK) {
+            cached = sProfileCache.get(key);
+        }
+        if (cached != null && !cached.partial && (now - cached.updatedAtMs) < PROFILE_FRESH_TTL_MS) {
+            return new BridgeResponse(200, cached.payloadJson);
+        }
+        if (cached != null && (now - cached.updatedAtMs) < PROFILE_STALE_USABLE_TTL_MS) {
+            // Serve instant cached card (< 1ms) with stale-while-revalidate refresh in background
+            ensureBackgroundFetch(context, agentId, zh, key);
+            return new BridgeResponse(200, cached.payloadJson);
+        }
+
+        // Cold open: join the in-flight prewarm/fetch (usually already started on chat open).
+        InFlightProfile flight = ensureBackgroundFetch(context, agentId, zh, key);
+        synchronized (flight.lock) {
+            if (!flight.done) {
+                try {
+                    flight.lock.wait(PARALLEL_FETCH_TIMEOUT_MS + 350L);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            if (flight.done && flight.payloadJson != null) {
+                return new BridgeResponse(200, flight.payloadJson);
+            }
+        }
+        synchronized (CACHE_LOCK) {
+            CachedProfileEntry afterWait = sProfileCache.get(key);
+            if (afterWait != null && afterWait.payloadJson != null) {
+                return new BridgeResponse(200, afterWait.payloadJson);
+            }
+        }
+        String fallback = fetchFullProfilePayloadJson(context, agentId, zh, PARALLEL_FETCH_TIMEOUT_MS, false);
+        return new BridgeResponse(200, fallback);
+    }
+
+    private static String fetchFullProfilePayloadJson(
+            Context context,
+            String agentId,
+            boolean zh,
+            long timeoutMs,
+            boolean allowPartial) {
         // Fetch model, usage, context, task progress, and proactive settings in parallel so the card paints promptly.
         final JSONObject[] usageHolder = new JSONObject[1];
         final int[] usageErr = new int[1];
+        final boolean[] usageDone = new boolean[1];
         Thread usageThread = new Thread(() -> {
             try {
                 usageHolder[0] = HostApiClient.getUsageReport(
@@ -140,12 +306,15 @@ public final class BotProfileCardBridge {
                 usageErr[0] = ae.statusCode;
             } catch (Throwable t) {
                 usageErr[0] = -1;
+            } finally {
+                usageDone[0] = true;
             }
         }, "RokBotCardUsage");
         usageThread.start();
 
         final BotContextModel.ContextSnapshot[] contextHolder = new BotContextModel.ContextSnapshot[1];
         final int[] contextErr = new int[1];
+        final boolean[] contextDone = new boolean[1];
         Thread contextThread = new Thread(() -> {
             try {
                 JSONObject res = HostApiClient.getAgentContext(context, agentId, false);
@@ -154,12 +323,15 @@ public final class BotProfileCardBridge {
                 contextErr[0] = ae.statusCode;
             } catch (Throwable t) {
                 contextErr[0] = -1;
+            } finally {
+                contextDone[0] = true;
             }
         }, "RokBotCardContext");
         contextThread.start();
 
         final TaskProgressModel.AgentProgressSnapshot[] tasksHolder = new TaskProgressModel.AgentProgressSnapshot[1];
         final int[] tasksErr = new int[1];
+        final boolean[] tasksDone = new boolean[1];
         Thread tasksThread = new Thread(() -> {
             try {
                 JSONObject res = HostApiClient.getAgentTaskProgress(context, agentId);
@@ -168,12 +340,15 @@ public final class BotProfileCardBridge {
                 tasksErr[0] = ae.statusCode;
             } catch (Throwable t) {
                 tasksErr[0] = -1;
+            } finally {
+                tasksDone[0] = true;
             }
         }, "RokBotCardTasks");
         tasksThread.start();
 
         final TaskProgressModel.ProactiveSettingsBundle[] proactiveHolder = new TaskProgressModel.ProactiveSettingsBundle[1];
         final int[] proactiveErr = new int[1];
+        final boolean[] proactiveDone = new boolean[1];
         Thread proactiveThread = new Thread(() -> {
             try {
                 proactiveHolder[0] = fetchProactiveBundleWithCache(context);
@@ -181,6 +356,8 @@ public final class BotProfileCardBridge {
                 proactiveErr[0] = ae.statusCode;
             } catch (Throwable t) {
                 proactiveErr[0] = -1;
+            } finally {
+                proactiveDone[0] = true;
             }
         }, "RokBotCardProactive");
         proactiveThread.start();
@@ -195,19 +372,23 @@ public final class BotProfileCardBridge {
             modelErr = -1;
         }
 
-        long deadlineMs = System.currentTimeMillis() + PARALLEL_FETCH_TIMEOUT_MS;
+        long deadlineMs = System.currentTimeMillis() + timeoutMs;
         joinThreadBounded(usageThread, deadlineMs);
         joinThreadBounded(contextThread, deadlineMs);
         joinThreadBounded(tasksThread, deadlineMs);
         joinThreadBounded(proactiveThread, deadlineMs);
 
+        String loading = zh ? "加载中…" : "Loading...";
         String modelDetail = formatModelDetail(modelConfig, agentId, modelErr, zh);
-        String usageDetail = formatUsageDetail(usageHolder[0], usageErr[0], zh);
-        String contextDetail = formatContextDetail(contextHolder[0], contextErr[0], zh);
-        String tasksDetail = formatTasksDetail(tasksHolder[0], tasksErr[0], zh);
-        String proactiveDetail = formatProactiveDetail(proactiveHolder[0], agentId, proactiveErr[0], zh);
+        String usageDetail = (allowPartial && !usageDone[0]) ? loading : formatUsageDetail(usageHolder[0], usageErr[0], zh);
+        String contextDetail = (allowPartial && !contextDone[0]) ? loading : formatContextDetail(contextHolder[0], contextErr[0], zh);
+        String tasksDetail = (allowPartial && !tasksDone[0]) ? loading : formatTasksDetail(tasksHolder[0], tasksErr[0], zh);
+        String proactiveDetail = (allowPartial && !proactiveDone[0]) ? loading : formatProactiveDetail(proactiveHolder[0], agentId, proactiveErr[0], zh);
         JSONObject payload = buildProfilePayload(modelDetail, usageDetail, contextDetail, tasksDetail, proactiveDetail, zh);
-        return new BridgeResponse(200, payload.toString());
+        if (allowPartial && (!usageDone[0] || !contextDone[0] || !tasksDone[0] || !proactiveDone[0])) {
+            try { payload.put("partial", true); } catch (Throwable ignored) {}
+        }
+        return payload.toString();
     }
 
     private static void joinThreadBounded(Thread thread, long deadlineMs) {
@@ -292,7 +473,41 @@ public final class BotProfileCardBridge {
         }
     }
 
+    static void invalidateAgentFreshness(String agentId, String action) {
+        String cleanAgent = trimToEmpty(agentId);
+        synchronized (CACHE_LOCK) {
+            if (ACTION_MODEL.equals(action)) {
+                sCachedModelScope = null;
+                sCachedModelConfig = null;
+                sCachedModelAtMs = 0L;
+            } else if (ACTION_PROACTIVE.equals(action)) {
+                sCachedProactiveScope = null;
+                sCachedProactiveBundle = null;
+                sCachedProactiveAtMs = 0L;
+            }
+            if (!cleanAgent.isEmpty()) {
+                String token = "|" + cleanAgent + "|";
+                java.util.Iterator<String> it = sProfileCache.keySet().iterator();
+                while (it.hasNext()) {
+                    if (it.next().contains(token)) {
+                        it.remove();
+                    }
+                }
+                java.util.Iterator<String> trigIt = sLastPrewarmTriggerMs.keySet().iterator();
+                while (trigIt.hasNext()) {
+                    if (trigIt.next().contains(token)) {
+                        trigIt.remove();
+                    }
+                }
+            } else {
+                sProfileCache.clear();
+                sLastPrewarmTriggerMs.clear();
+            }
+        }
+    }
+
     private static void dispatchAction(Context context, ActionRequest req) {
+        invalidateAgentFreshness(req.agentId, req.action);
         new Handler(Looper.getMainLooper()).post(() -> {
             try {
                 Activity active = RokBotBootstrap.getActiveActivity();

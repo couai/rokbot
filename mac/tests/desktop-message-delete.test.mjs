@@ -22,6 +22,13 @@ test('Desktop message-delete pure helpers resolve row keys, text matches, and bi
   assert.equal(msgDel.resolveMessageIdFromRow({ rowKey: 'send-message:entry-2', text: '' }, normalized)?.id, 'entry-2');
   assert.equal(msgDel.resolveMessageIdFromRow({ rowKey: 'virt-99', text: 'First hello message' }, normalized)?.id, 'entry-1');
 
+  const withMedia = msgDel.normalizeMessages([
+    { id: 'img-1', kind: 'user-attachment', role: 'user', text: '[图片]', timestampMs: 1000 },
+    { id: 'vid-1', kind: 'send-message', role: 'assistant', text: '[视频]', timestampMs: 2000 },
+  ]);
+  assert.equal(msgDel.resolveMessageIdFromRow({ rowKey: '', text: '', role: 'user', hasMedia: true }, withMedia)?.id, 'img-1');
+  assert.equal(msgDel.resolveMessageIdFromRow({ rowKey: '', text: '', role: 'assistant', hasMedia: true }, withMedia)?.id, 'vid-1');
+
   const zhSingle = msgDel.formatDeleteConfirmText({ count: 1, preview: '测试文本', isZh: true });
   assert.equal(zhSingle.title, '删除这条消息？');
   assert.ok(zhSingle.body.includes('测试文本'));

@@ -50,6 +50,27 @@ int main(void) {
     NSDictionary *partial = RBMessageDeleteMatchEntry(parsed, @"Alpha check", @"user");
     assert(partial != nil && [partial[@"id"] isEqualToString:@"e1"]);
 
+    assert(RBMessageDeleteIsMediaSummaryText(@"[图片]"));
+    assert(RBMessageDeleteIsMediaSummaryText(@"[视频 demo.mp4]"));
+    assert(!RBMessageDeleteIsMediaSummaryText(@"plain text"));
+
+    // Newest-first order matching GET/POST /local/messages/list: m5 (bottom) .. m1 (top)
+    NSArray<NSDictionary *> *dupAndMedia = @[
+      @{ @"id": @"m5", @"kind": @"send-message", @"role": @"assistant", @"text": @"OK", @"timestampMs": @500 },
+      @{ @"id": @"m4", @"kind": @"message", @"role": @"user", @"text": @"Question B", @"timestampMs": @400 },
+      @{ @"id": @"m3", @"kind": @"user-attachment", @"role": @"user", @"text": @"[图片]", @"timestampMs": @300 },
+      @{ @"id": @"m2", @"kind": @"send-message", @"role": @"assistant", @"text": @"OK", @"timestampMs": @200 },
+      @{ @"id": @"m1", @"kind": @"message", @"role": @"user", @"text": @"Question A", @"timestampMs": @100 },
+    ];
+    NSDictionary *secondOk = RBMessageDeleteResolveTouchedEntry(dupAndMedia, @"OK", NO, @"assistant", @"Question B", @"");
+    assert(secondOk != nil && [secondOk[@"id"] isEqualToString:@"m5"]);
+    NSDictionary *firstOk = RBMessageDeleteResolveTouchedEntry(dupAndMedia, @"OK", NO, @"assistant", @"Question A", @"[图片]");
+    assert(firstOk != nil && [firstOk[@"id"] isEqualToString:@"m2"]);
+    NSDictionary *mediaHit = RBMessageDeleteResolveTouchedEntry(dupAndMedia, @"", YES, @"user", @"OK", @"Question B");
+    assert(mediaHit != nil && [mediaHit[@"id"] isEqualToString:@"m3"]);
+    NSDictionary *missing = RBMessageDeleteResolveTouchedEntry(dupAndMedia, @"does not exist anywhere", NO, nil, nil, nil);
+    assert(missing == nil);
+
     assert(RBMessageDeleteRequestBody(@"", @[@"e1"]) == nil);
     assert(RBMessageDeleteRequestBody(@"agent-1", @[]) == nil);
     assert(RBMessageDeleteRequestBody(@"agent-1", @[@"null", @"  "]) == nil);
@@ -87,6 +108,10 @@ int main(void) {
         self.assertIn('rb_msg_delete_sheet_card', msg_m)
         self.assertIn('rb_msg_inline_root', msg_m)
         self.assertIn('rb_msg_confirm_sheet', msg_m)
+        self.assertIn('RBPokeSheetBurstPoll', msg_m)
+        self.assertIn('RBViewHasVisibleMedia', msg_m)
+        single_fn = msg_m[msg_m.index('RBStartSingleDelete'):msg_m.index('RBStartMultiSelect')]
+        self.assertNotIn('RBInlineMultiSelectManager', single_fn)
         self.assertNotIn('UIAlertController', msg_m)
         self.assertNotIn('RBMessageDockView', msg_m)
         self.assertNotIn('RBMessageMultiDeleteController', msg_m)

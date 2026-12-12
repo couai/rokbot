@@ -143,6 +143,7 @@ final class MessageDeleteSheet {
 
     private static WeakReference<Activity> sResumedActivity = new WeakReference<>(null);
     private static boolean sWatching = false;
+    private static long sBurstWatchUntilMs = 0L;
     private static SheetAttachment sActiveSheetAttachment = null;
     private static InlineMultiSelectController sInlineMulti = null;
     private static long sSuppressAttachUntilMs = 0L;
@@ -158,7 +159,8 @@ final class MessageDeleteSheet {
                 } catch (Throwable ignored) {}
             }
             if (sWatching) {
-                MAIN.postDelayed(this, POLL_INTERVAL_MS);
+                long delay = SystemClock.uptimeMillis() < sBurstWatchUntilMs ? 16L : POLL_INTERVAL_MS;
+                MAIN.postDelayed(this, delay);
             }
         }
     };
@@ -171,7 +173,19 @@ final class MessageDeleteSheet {
         if (!sWatching) {
             sWatching = true;
             MAIN.removeCallbacks(WATCH_TICK);
-            MAIN.postDelayed(WATCH_TICK, 260L);
+            MAIN.postDelayed(WATCH_TICK, 160L);
+        }
+    }
+
+    /**
+     * Switches watcher to 16ms frame cadence temporarily after chat touch so our Delete/Select card
+     * attaches on the first frame alongside native bottom-sheet options.
+     */
+    static void pokeBurstWatch() {
+        sBurstWatchUntilMs = Math.max(sBurstWatchUntilMs, SystemClock.uptimeMillis() + 1_400L);
+        if (sWatching) {
+            MAIN.removeCallbacks(WATCH_TICK);
+            MAIN.post(WATCH_TICK);
         }
     }
 
@@ -329,7 +343,7 @@ final class MessageDeleteSheet {
                 mInfo.reportCardView.setTranslationY(mOrigReportTy + mCardHeightPx + gapPx);
             }
             int navBottom = resolveNavBarBottomInset(mActivity, mInfo.sheetFrame);
-            int extraScrollPad = Math.max(dpf(28f), navBottom + dpf(16f));
+            int extraScrollPad = Math.max(dpf(20f), navBottom + dpf(12f));
             mDesiredScrollBottomPad = mOrigScrollBottomPad + mCardHeightPx + gapPx + extraScrollPad;
             mInfo.scrollView.setPadding(
                     mInfo.scrollView.getPaddingLeft(),
@@ -341,14 +355,18 @@ final class MessageDeleteSheet {
             syncPositions();
 
             mPreDrawListener = () -> {
-                if (!mDetached) syncPositions();
+                if (!mDetached) {
+                    syncPositions();
+                }
                 return true;
             };
             mInfo.sheetFrame.getViewTreeObserver().addOnPreDrawListener(mPreDrawListener);
-            mInfo.sheetFrame.postDelayed(this::ensureInitialCardVisible, 120L);
-            mInfo.sheetFrame.postDelayed(this::ensureInitialCardVisible, 260L);
-            mInfo.sheetFrame.postDelayed(this::ensureInitialCardVisible, 420L);
-            mInfo.sheetFrame.postDelayed(this::ensureInitialCardVisible, 600L);
+            mInfo.sheetFrame.postOnAnimation(this::ensureInitialCardVisible);
+            mInfo.sheetFrame.postDelayed(this::ensureInitialCardVisible, 80L);
+            mInfo.sheetFrame.postDelayed(this::ensureInitialCardVisible, 180L);
+            mInfo.sheetFrame.postDelayed(this::ensureInitialCardVisible, 300L);
+            mInfo.sheetFrame.postDelayed(this::ensureInitialCardVisible, 450L);
+            mInfo.sheetFrame.postDelayed(this::ensureInitialCardVisible, 620L);
         }
 
         private void ensureInitialCardVisible() {
@@ -371,46 +389,39 @@ final class MessageDeleteSheet {
             int contentH = mInfo.contentView.getHeight();
             int cardTop = cardLoc[1];
             int cardBottom = cardTop + mCardHeightPx;
-            int svBottom = Math.min(svLoc[1] + svH, visibleWindowBottom);
             int navBottom = resolveNavBarBottomInset(mActivity, mInfo.sheetFrame);
-            int safeBottom = svBottom - Math.max(dpf(16f), navBottom + dpf(4f));
-
+            int safeBottom = Math.min(svLoc[1] + svH, visibleWindowBottom) - Math.max(dpf(16f), navBottom + dpf(4f));
             boolean settled = mLastSvTop >= 0
                     && Math.abs(svLoc[1] - mLastSvTop) <= dpf(1f)
-                    && svLoc[1] <= Math.round(visibleWindowBottom * 0.62f);
+                    && svLoc[1] <= Math.round(visibleWindowBottom * 0.74f);
             mLastSvTop = svLoc[1];
-
-            // Wait until bottom sheet slide-up entrance and anchor layout have completely settled.
             if (!settled || svH <= dpf(200f) || cardBottom <= cardTop + dpf(40f)) {
                 return;
             }
-            if (cardBottom > safeBottom) {
-                int overflow = cardBottom - safeBottom;
-                int beforeY = mInfo.scrollView.getScrollY();
-                int targetY = beforeY + overflow;
-                int requiredPad = Math.max(0, svH - contentH) + Math.max(targetY + dpf(24f), mCardHeightPx + dpf(96f));
-                if (requiredPad > mDesiredScrollBottomPad) {
-                    mDesiredScrollBottomPad = requiredPad;
-                }
-                if (mInfo.scrollView.getPaddingBottom() < mDesiredScrollBottomPad) {
-                    mInfo.scrollView.setPadding(
-                            mInfo.scrollView.getPaddingLeft(),
-                            mInfo.scrollView.getPaddingTop(),
-                            mInfo.scrollView.getPaddingRight(),
-                            mDesiredScrollBottomPad);
-                    mInfo.scrollView.requestLayout();
-                }
-                mInfo.scrollView.post(() -> {
-                    if (mDetached || mInfo.scrollView == null) return;
-                    mInfo.scrollView.scrollTo(0, targetY);
-                    syncPositions();
-                    if (mInfo.scrollView.getScrollY() >= targetY - dpf(4f)) {
-                        mAutoScrollDone = true;
-                    }
-                });
-            } else {
+
+            int overflow = cardBottom - safeBottom;
+            if (overflow <= dpf(2f)) {
                 mAutoScrollDone = true;
+                return;
             }
+            int beforeY = mInfo.scrollView.getScrollY();
+            int targetY = beforeY + overflow;
+            int requiredPad = Math.max(0, svH - contentH) + Math.max(targetY + dpf(24f), mCardHeightPx + dpf(96f));
+            mDesiredScrollBottomPad = Math.max(mDesiredScrollBottomPad, requiredPad);
+            if (mInfo.scrollView.getPaddingBottom() < mDesiredScrollBottomPad) {
+                mInfo.scrollView.setPadding(
+                        mInfo.scrollView.getPaddingLeft(),
+                        mInfo.scrollView.getPaddingTop(),
+                        mInfo.scrollView.getPaddingRight(),
+                        mDesiredScrollBottomPad);
+                mInfo.scrollView.requestLayout();
+            }
+            mAutoScrollDone = true;
+            mInfo.scrollView.post(() -> {
+                if (mDetached || mInfo.scrollView == null) return;
+                mInfo.scrollView.scrollTo(0, targetY);
+                syncPositions();
+            });
         }
 
         void syncPositions() {
@@ -589,6 +600,7 @@ final class MessageDeleteSheet {
         private void onDeleteSingleClicked() {
             final String agentId = MessageDeleteHelper.activeAgentId();
             final String capturedText = MessageDeleteHelper.lastTouchedText();
+            final MessageDeleteHelper.TouchTargetSnapshot capturedSnap = MessageDeleteHelper.lastTouchSnapshot();
             final MessageDeleteHelper.UpstreamSheetInfo sheetInfo = mInfo;
             sSuppressAttachUntilMs = SystemClock.uptimeMillis() + 750L;
             detachActiveSheetCard();
@@ -605,11 +617,17 @@ final class MessageDeleteSheet {
                                     Toast.LENGTH_SHORT).show();
                             return;
                         }
-                        MessageDeleteHelper.MessageEntry matched = MessageDeleteHelper.matchMessageEntry(entries, capturedText);
+                        MessageDeleteHelper.MessageEntry matched =
+                                MessageDeleteHelper.resolveSingleTouchedEntry(entries, capturedSnap);
+                        if (matched == null && capturedText != null && !capturedText.isEmpty()) {
+                            matched = MessageDeleteHelper.matchMessageEntry(entries, capturedText);
+                        }
                         if (matched != null) {
                             confirmSingleDelete(mActivity, agentId, matched);
                         } else {
-                            enterInlineMultiSelect(mActivity, agentId, entries, capturedText);
+                            Toast.makeText(mActivity,
+                                    Localize.t(mActivity, "未能精准定位该消息，可使用「多选」选择删除", "Could not locate that message. Use Select instead."),
+                                    Toast.LENGTH_SHORT).show();
                         }
                     }));
         }
@@ -617,6 +635,7 @@ final class MessageDeleteSheet {
         private void onSelectMultiClicked() {
             final String agentId = MessageDeleteHelper.activeAgentId();
             final String capturedText = MessageDeleteHelper.lastTouchedText();
+            final MessageDeleteHelper.TouchTargetSnapshot capturedSnap = MessageDeleteHelper.lastTouchSnapshot();
             final MessageDeleteHelper.UpstreamSheetInfo sheetInfo = mInfo;
             sSuppressAttachUntilMs = SystemClock.uptimeMillis() + 750L;
             detachActiveSheetCard();
@@ -633,7 +652,7 @@ final class MessageDeleteSheet {
                                     Toast.LENGTH_SHORT).show();
                             return;
                         }
-                        enterInlineMultiSelect(mActivity, agentId, entries, capturedText);
+                        enterInlineMultiSelect(mActivity, agentId, entries, capturedText, capturedSnap);
                     }));
         }
 
@@ -865,12 +884,13 @@ final class MessageDeleteSheet {
 
     private static void enterInlineMultiSelect(Activity activity, String agentId,
                                                List<MessageDeleteHelper.MessageEntry> entries,
-                                               String preselectText) {
+                                               String preselectText,
+                                               MessageDeleteHelper.TouchTargetSnapshot preselectSnap) {
         if (sInlineMulti != null) {
             sInlineMulti.exit();
             sInlineMulti = null;
         }
-        InlineMultiSelectController ctrl = new InlineMultiSelectController(activity, agentId, entries, preselectText);
+        InlineMultiSelectController ctrl = new InlineMultiSelectController(activity, agentId, entries, preselectText, preselectSnap);
         if (ctrl.enter()) {
             sInlineMulti = ctrl;
         } else {
@@ -934,6 +954,7 @@ final class MessageDeleteSheet {
         private final Map<View, Float> mOrigTx = new WeakHashMap<>();
         private final Map<View, Float> mSignedShiftPx = new WeakHashMap<>();
         private final Map<View, Boolean> mCurrentlyShifted = new WeakHashMap<>();
+        private final Map<View, CachedRowBinding> mRowBindings = new WeakHashMap<>();
         private final List<VisibleRowSlot> mVisibleSlots = new ArrayList<>();
 
         private ViewGroup mDecor;
@@ -949,14 +970,42 @@ final class MessageDeleteSheet {
         private TextView mCountLabel;
         private TextView mDeleteBtn;
         private ViewTreeObserver.OnPreDrawListener mPreDrawListener;
+        private ViewTreeObserver.OnScrollChangedListener mScrollListener;
         private boolean mAttached = false;
         private boolean mBusy = false;
         private String mLastSlotSignature = "";
+        private int mLastScrollY = Integer.MIN_VALUE;
+        private long mScrollActiveUntilMs = 0L;
+        private final Runnable mRebuildA11yTask = this::rebuildA11yMarkers;
+        private final Runnable mTrailInvalidateTask = new Runnable() {
+            @Override
+            public void run() {
+                if (!isAttached() || mCanvasView == null) return;
+                if (SystemClock.uptimeMillis() < mScrollActiveUntilMs) {
+                    mCanvasView.postInvalidateOnAnimation();
+                    MAIN.postDelayed(this, 16L);
+                }
+            }
+        };
 
         private float mDownX;
         private float mDownY;
         private long mDownAt;
         private boolean mTrackingTap = false;
+
+        private static final class CachedRowBinding {
+            final String textSnapshot;
+            final boolean hasMedia;
+            final boolean isLeftSide;
+            final String entryId;
+
+            CachedRowBinding(String textSnapshot, boolean hasMedia, boolean isLeftSide, String entryId) {
+                this.textSnapshot = textSnapshot != null ? textSnapshot : "";
+                this.hasMedia = hasMedia;
+                this.isLeftSide = isLeftSide;
+                this.entryId = entryId != null ? entryId : "";
+            }
+        }
 
         private static final class VisibleRowSlot {
             final Rect screenRect;
@@ -976,7 +1025,8 @@ final class MessageDeleteSheet {
 
         InlineMultiSelectController(Activity activity, String agentId,
                                     List<MessageDeleteHelper.MessageEntry> entries,
-                                    String preselectText) {
+                                    String preselectText,
+                                    MessageDeleteHelper.TouchTargetSnapshot preselectSnap) {
             mActivity = activity;
             mAgentId = agentId != null ? agentId : "";
             mEntries = entries != null ? new ArrayList<>(entries) : new ArrayList<>();
@@ -984,7 +1034,10 @@ final class MessageDeleteSheet {
             mDensity = activity.getResources().getDisplayMetrics().density;
             mShiftPx = 38f * mDensity;
 
-            MessageDeleteHelper.MessageEntry initial = MessageDeleteHelper.matchMessageEntry(mEntries, preselectText);
+            MessageDeleteHelper.MessageEntry initial = MessageDeleteHelper.resolveSingleTouchedEntry(mEntries, preselectSnap);
+            if (initial == null) {
+                initial = MessageDeleteHelper.matchMessageEntry(mEntries, preselectText);
+            }
             if (initial == null && preselectText != null && !preselectText.trim().isEmpty()) {
                 String norm = MessageDeleteHelper.normalizeText(preselectText);
                 for (int i = mEntries.size() - 1; i >= 0; i--) {
@@ -1053,26 +1106,51 @@ final class MessageDeleteSheet {
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
             mAttached = true;
 
+            mScrollListener = () -> {
+                if (!isAttached() || mCanvasView == null) return;
+                mScrollActiveUntilMs = SystemClock.uptimeMillis() + 260L;
+                mCanvasView.invalidate();
+                MAIN.removeCallbacks(mTrailInvalidateTask);
+                MAIN.postDelayed(mTrailInvalidateTask, 16L);
+            };
+            mChatScroll.getViewTreeObserver().addOnScrollChangedListener(mScrollListener);
+
             mPreDrawListener = () -> {
-                if (mAttached) syncChatRows();
+                if (!mAttached || mChatScroll == null) return true;
+                syncChatRows(false);
+                int sy = mChatScroll.getScrollY();
+                if (sy != mLastScrollY || SystemClock.uptimeMillis() < mScrollActiveUntilMs) {
+                    mLastScrollY = sy;
+                    if (mCanvasView != null) mCanvasView.invalidate();
+                }
                 return true;
             };
             mDecor.getViewTreeObserver().addOnPreDrawListener(mPreDrawListener);
 
             updateBottomBarState();
-            mInlineRoot.post(this::syncChatRows);
+            syncChatRows(false);
+            if (mCanvasView != null) mCanvasView.invalidate();
+            scheduleA11yRebuild(80L);
             return true;
         }
 
         void exit() {
             if (!mAttached) return;
             mAttached = false;
+            MAIN.removeCallbacks(mRebuildA11yTask);
+            MAIN.removeCallbacks(mTrailInvalidateTask);
             try {
                 if (mPreDrawListener != null && mDecor != null) {
                     mDecor.getViewTreeObserver().removeOnPreDrawListener(mPreDrawListener);
                 }
             } catch (Throwable ignored) {}
             mPreDrawListener = null;
+            try {
+                if (mScrollListener != null && mChatScroll != null) {
+                    mChatScroll.getViewTreeObserver().removeOnScrollChangedListener(mScrollListener);
+                }
+            } catch (Throwable ignored) {}
+            mScrollListener = null;
 
             for (Map.Entry<View, Float> e : mOrigTx.entrySet()) {
                 View v = e.getKey();
@@ -1086,6 +1164,7 @@ final class MessageDeleteSheet {
             mOrigTx.clear();
             mSignedShiftPx.clear();
             mCurrentlyShifted.clear();
+            mRowBindings.clear();
             mVisibleSlots.clear();
 
             try {
@@ -1287,40 +1366,95 @@ final class MessageDeleteSheet {
             }
         }
 
-        private void syncChatRows() {
+        private int mClipTopPx = 0;
+        private int mClipBottomPx = Integer.MAX_VALUE;
+
+        private void scheduleA11yRebuild(long delayMs) {
+            MAIN.removeCallbacks(mRebuildA11yTask);
+            MAIN.postDelayed(mRebuildA11yTask, delayMs);
+        }
+
+        private boolean syncRowShiftsOnly() {
+            if (!isAttached() || mChatScroll == null || !mChatScroll.isAttachedToWindow()) return false;
+            int barTopPx = resolveBarClipTop();
+            List<MessageDeleteHelper.ChatRowHit> rows =
+                    MessageDeleteHelper.collectVisibleChatRows(mChatScroll, barTopPx + dp(80), mDensity);
+            for (MessageDeleteHelper.ChatRowHit hit : rows) {
+                if (!mRowBindings.containsKey(hit.rowView)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private int resolveTopClip() {
+            int topClip = dp(64);
+            if (mTopBar != null && mTopBar.getHeight() > 0) {
+                int[] loc = new int[2];
+                mTopBar.getLocationOnScreen(loc);
+                topClip = Math.max(topClip, loc[1] + mTopBar.getHeight() - dp(12));
+            }
+            return topClip;
+        }
+
+        private int resolveBarClipTop() {
+            int barTopPx = mDecor != null ? mDecor.getHeight() : 0;
+            if (mBottomCapsule != null && mBottomCapsule.getHeight() > 0) {
+                int[] loc = new int[2];
+                mBottomCapsule.getLocationOnScreen(loc);
+                if (loc[1] > 0) barTopPx = loc[1] + dp(2);
+            } else if (barTopPx > dp(90)) {
+                barTopPx -= dp(86);
+            }
+            return barTopPx;
+        }
+
+        private void syncChatRows(boolean triggerInvalidate) {
             if (!isAttached()) return;
             if (mChatScroll == null || !mChatScroll.isAttachedToWindow()) {
                 mChatScroll = MessageDeleteHelper.findChatScrollView(mActivity, mDecor);
                 if (mChatScroll == null) return;
             }
-            int topSafePx = dp(64);
-            if (mTopBar != null && mTopBar.getHeight() > 0) {
-                int[] loc = new int[2];
-                mTopBar.getLocationOnScreen(loc);
-                topSafePx = Math.max(topSafePx, loc[1] + mTopBar.getHeight() - dp(4));
-            }
-            int barTopPx = mDecor.getHeight();
-            if (mBottomCapsule != null && mBottomCapsule.getHeight() > 0) {
-                int[] loc = new int[2];
-                mBottomCapsule.getLocationOnScreen(loc);
-                if (loc[1] > 0) barTopPx = loc[1] - dp(6);
-            } else {
-                barTopPx -= dp(86);
-            }
+            int topSafePx = resolveTopClip();
+            int barTopPx = resolveBarClipTop();
+            mClipTopPx = topSafePx;
+            mClipBottomPx = barTopPx;
 
             List<MessageDeleteHelper.ChatRowHit> rows =
-                    MessageDeleteHelper.collectVisibleChatRows(mChatScroll, barTopPx, mDensity);
-            List<MessageDeleteHelper.MessageEntry> resolved =
-                    MessageDeleteHelper.resolveEntriesForVisibleRows(mEntries, rows);
+                    MessageDeleteHelper.collectVisibleChatRows(mChatScroll, mDecor.getHeight(), mDensity);
+
+            boolean needsResolve = false;
+            for (MessageDeleteHelper.ChatRowHit hit : rows) {
+                CachedRowBinding cached = mRowBindings.get(hit.rowView);
+                if (cached == null || !cached.textSnapshot.equals(hit.text) || cached.hasMedia != hit.hasMedia) {
+                    needsResolve = true;
+                    break;
+                }
+            }
+
+            List<MessageDeleteHelper.MessageEntry> freshResolved = needsResolve
+                    ? MessageDeleteHelper.resolveEntriesForVisibleRows(mEntries, rows)
+                    : null;
 
             int cbCx = dp(22);
             int cbR = dp(10.5f);
-            List<VisibleRowSlot> nextSlots = new ArrayList<>();
+            List<VisibleRowSlot> nextSlots = new ArrayList<>(rows.size());
             StringBuilder sig = new StringBuilder();
             for (int i = 0; i < rows.size(); i++) {
                 MessageDeleteHelper.ChatRowHit hit = rows.get(i);
-                MessageDeleteHelper.MessageEntry entry = resolved.get(i);
                 View v = hit.rowView;
+
+                String entryId = "";
+                CachedRowBinding cached = mRowBindings.get(v);
+                if (cached != null && cached.textSnapshot.equals(hit.text) && cached.hasMedia == hit.hasMedia) {
+                    entryId = cached.entryId;
+                } else if (freshResolved != null) {
+                    MessageDeleteHelper.MessageEntry entry = freshResolved.get(i);
+                    entryId = entry != null ? entry.id : "";
+                    if (!entryId.isEmpty()) {
+                        mRowBindings.put(v, new CachedRowBinding(hit.text, hit.hasMedia, hit.isLeftSide, entryId));
+                    }
+                }
 
                 Float orig = mOrigTx.get(v);
                 Float signedShift = mSignedShiftPx.get(v);
@@ -1338,33 +1472,33 @@ final class MessageDeleteSheet {
                 }
                 boolean wasShifted = Boolean.TRUE.equals(mCurrentlyShifted.get(v));
                 int unshiftedLeft = hit.bubbleRect.left - (wasShifted ? Math.round(mShiftPx) : 0);
-                boolean shouldShiftLeft = unshiftedLeft < dp(48);
+                boolean shouldShiftLeft = unshiftedLeft < dp(52);
                 float desiredTx = shouldShiftLeft ? (orig + signedShift) : orig;
                 if (Math.abs(v.getTranslationX() - desiredTx) > 0.5f) {
                     v.setTranslationX(desiredTx);
                 }
                 mCurrentlyShifted.put(v, shouldShiftLeft);
 
-                if (entry == null || entry.id.isEmpty()) continue;
+                if (entryId.isEmpty()) continue;
                 Rect targetRect = hit.bubbleRect;
                 int clampedTop = Math.max(targetRect.top + dp(18), Math.min(targetRect.bottom - dp(18), targetRect.top + dp(24)));
                 int cy = targetRect.height() <= dp(64) ? targetRect.centerY() : clampedTop;
-                if (cy <= topSafePx || cy >= barTopPx - dp(10)) continue;
-                nextSlots.add(new VisibleRowSlot(targetRect, entry.id, cbCx, cy, cbR));
-                sig.append(entry.id).append('@').append(cy / 4)
-                        .append(':').append(mSelected.contains(entry.id) ? '1' : '0').append(';');
+                if (cy + cbR < topSafePx - dp(16) || cy - cbR > barTopPx + dp(16)) continue;
+                nextSlots.add(new VisibleRowSlot(targetRect, entryId, cbCx, cy, cbR));
+                sig.append(entryId).append('@').append(cy / 8)
+                        .append(':').append(mSelected.contains(entryId) ? '1' : '0').append(';');
             }
 
             mVisibleSlots.clear();
             mVisibleSlots.addAll(nextSlots);
-            if (mCanvasView != null) {
+            if (triggerInvalidate && mCanvasView != null) {
                 mCanvasView.invalidate();
             }
 
             String newSig = sig.toString();
             if (!newSig.equals(mLastSlotSignature)) {
                 mLastSlotSignature = newSig;
-                mInlineRoot.post(this::rebuildA11yMarkers);
+                scheduleA11yRebuild(240L);
             }
         }
 
@@ -1434,7 +1568,7 @@ final class MessageDeleteSheet {
                 if (dt > 500L || Math.hypot(rawX - mDownX, rawY - mDownY) > slop) {
                     return false;
                 }
-                syncChatRows();
+                syncChatRows(false);
                 VisibleRowSlot hit = findTappedSlot(rawY);
                 if (hit != null) {
                     if (mSelected.contains(hit.entryId)) mSelected.remove(hit.entryId);
@@ -1447,7 +1581,7 @@ final class MessageDeleteSheet {
                     updateBottomBarState();
                     if (mCanvasView != null) mCanvasView.invalidate();
                     mLastSlotSignature = "";
-                    mInlineRoot.post(this::rebuildA11yMarkers);
+                    scheduleA11yRebuild(40L);
                     return true;
                 }
             }
@@ -1491,7 +1625,7 @@ final class MessageDeleteSheet {
             updateBottomBarState();
             if (mCanvasView != null) mCanvasView.invalidate();
             mLastSlotSignature = "";
-            mInlineRoot.post(this::rebuildA11yMarkers);
+            scheduleA11yRebuild(40L);
         }
 
         private void updateBottomBarState() {
@@ -1584,14 +1718,25 @@ final class MessageDeleteSheet {
             protected void onDraw(Canvas canvas) {
                 super.onDraw(canvas);
                 if (!mAttached) return;
+                // Compute row geometry inside onDraw so checkboxes read exact post-computeScroll coordinates
+                // in the very same frame as the chat bubbles without 1-frame fling lag or edge popping.
+                syncChatRows(false);
+                int clipTop = Math.max(0, mClipTopPx);
+                int clipBottom = Math.min(getHeight(), mClipBottomPx);
+                int[] canvasLoc = new int[2];
+                getLocationOnScreen(canvasLoc);
+                canvas.save();
+                if (clipBottom > clipTop) {
+                    canvas.clipRect(0, clipTop - canvasLoc[1], getWidth(), clipBottom - canvasLoc[1]);
+                }
                 int checkedFill = mPalette.dark ? 0xFFF5F5F7 : 0xFF1C1C1C;
                 int checkStroke = mPalette.dark ? 0xFF1C1C1C : Color.WHITE;
                 int uncheckedFill = mPalette.dark ? 0x3326262A : 0xE6FFFFFF;
                 int uncheckedStroke = mPalette.dark ? 0x80FFFFFF : 0x521C1C1C;
                 for (VisibleRowSlot slot : mVisibleSlots) {
                     boolean checked = mSelected.contains(slot.entryId);
-                    float cx = slot.checkboxCx;
-                    float cy = slot.checkboxCy;
+                    float cx = slot.checkboxCx - canvasLoc[0];
+                    float cy = slot.checkboxCy - canvasLoc[1];
                     float r = slot.checkboxRadius;
                     if (checked) {
                         mPaint.setStyle(Paint.Style.FILL);
@@ -1619,6 +1764,7 @@ final class MessageDeleteSheet {
                         canvas.drawCircle(cx, cy, r, mPaint);
                     }
                 }
+                canvas.restore();
             }
         }
     }

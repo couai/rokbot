@@ -57,7 +57,7 @@ EXPECTED_GATEWAY_SHA256 = (
     '1fe92c5c37f401eaef0ea4c4eb574471c828e1f99b96826919f74f550d178bf2'
 )
 EXPECTED_GATEWAY_SHA256_WITH_AVATAR_MOTION = (
-    'a0f5b60721318c956d9e37c9e566c6de1671ebabffb317298816a6b84631a299'
+    '30ed05ca33614980b7bd91bddb965350d3644dc2dbb356b9524f97ad999a60d9'
 )
 BACKEND_CALL_FUNCTION = 26615
 BACKEND_CALL_PUBLIC_FUNCTION = 26617
@@ -1484,6 +1484,243 @@ def apply_clean_126_fixes(
         require_metadata(req, meta, label=f'1.26 BackendClient fn#{fn_idx}')
         replacements[fn_idx] = replace(existing_edit, body=body, metadata=meta)
 
+    # 20. ProfileIndexRows: render NotificationsToggle for Group Chats alongside
+    #     IndexSections while preserving BotIndexRows for non-group profiles.
+    apply_profile_index_rows_group_notifications(stock, replacements)
+
+
+def _encode_load_const_string_for(opcodes, reg: int, str_id: int) -> bytes:
+    op = 'LoadConstString' if str_id < 65536 else 'LoadConstStringLongIndex'
+    return _encode_ins(opcodes, op, reg, str_id)
+
+
+def _encode_get_by_id_for(opcodes, dst: int, obj: int, cache: int, str_id: int) -> bytes:
+    op = 'GetById' if str_id < 65536 else 'GetByIdLong'
+    return _encode_ins(opcodes, op, dst, obj, cache, str_id)
+
+
+def _encode_define_own_by_id_for(opcodes, obj: int, val: int, cache: int, str_id: int) -> bytes:
+    op = 'DefineOwnById' if str_id < 65536 else 'DefineOwnByIdLong'
+    return _encode_ins(opcodes, op, obj, val, cache, str_id)
+
+
+def _find_named_function_with_strings(
+    file: HBCFile,
+    strs,
+    name: str,
+    required_strings: tuple[str, ...],
+) -> tuple[int, list]:
+    matches: list[tuple[int, list]] = []
+    for fn_idx in range(len(file.function_headers)):
+        eh = effective_header(file, fn_idx)
+        if eh.function_name >= len(strs) or strs[eh.function_name].text != name:
+            continue
+        body = file.data[eh.offset:eh.offset + eh.bytecode_size]
+        insns = file.opcodes.decode(body, 0, len(body))
+        found = {
+            strs[val].text
+            for ins in insns
+            if any(k in ins.name for k in ('String', 'ById'))
+            for val in ins.operands[-1:]
+            if val < len(strs)
+        }
+        if all(req in found for req in required_strings):
+            matches.append((fn_idx, insns))
+    if len(matches) != 1:
+        raise ValueError(
+            f'Expected unique {name} matching {required_strings}, found {[m[0] for m in matches]}'
+        )
+    return matches[0]
+
+
+def _prop_read_name(strs, ins) -> str | None:
+    if ins.name not in ('GetByIdShort', 'GetById', 'GetByIdLong') or not ins.operands:
+        return None
+    sid = ins.operands[-1]
+    return strs[sid].text if sid < len(strs) else None
+
+
+def find_profile_index_rows_anchors(file: HBCFile) -> dict[str, int]:
+    """Locate ProfileIndexRows, BotIndexRows, and their parent environment slots."""
+
+    strs = hbc_strings(file)
+    pir_fn, pir_insns = _find_named_function_with_strings(
+        file, strs, 'ProfileIndexRows', ('group', 'ProfileIndex', 'sections')
+    )
+    bir_fn, bir_insns = _find_named_function_with_strings(
+        file, strs, 'BotIndexRows', ('BotApprovalsGroup', 'NotificationsToggle')
+    )
+    pir_get_env = next((ins for ins in pir_insns if ins.name == 'GetParentEnvironment'), None)
+    if pir_get_env is None:
+        raise ValueError(f'ProfileIndexRows fn#{pir_fn} missing GetParentEnvironment')
+    pir_env_reg = pir_get_env.operands[0]
+
+    jsx_slot = None
+    profile_index_slot = None
+    call3_env_slots: list[int] = []
+    for idx_i, ins in enumerate(pir_insns):
+        if (
+            idx_i + 1 < len(pir_insns)
+            and ins.name == 'LoadFromEnvironment'
+            and ins.operands[1] == pir_env_reg
+        ):
+            prop = _prop_read_name(strs, pir_insns[idx_i + 1])
+            if prop == 'jsx' and pir_insns[idx_i + 1].operands[1] == ins.operands[0]:
+                jsx_slot = ins.operands[2]
+            elif prop == 'ProfileIndex' and pir_insns[idx_i + 1].operands[1] == ins.operands[0]:
+                profile_index_slot = ins.operands[2]
+        if ins.name == 'Call3':
+            comp_reg = ins.operands[3]
+            for prev in reversed(pir_insns[:idx_i]):
+                if prev.operands and prev.operands[0] == comp_reg:
+                    if prev.name == 'LoadFromEnvironment' and prev.operands[1] == pir_env_reg:
+                        call3_env_slots.append(prev.operands[2])
+                    break
+
+    bir_get_env = next((ins for ins in bir_insns if ins.name == 'GetParentEnvironment'), None)
+    if bir_get_env is None:
+        raise ValueError(f'BotIndexRows fn#{bir_fn} missing GetParentEnvironment')
+    bir_env_reg = bir_get_env.operands[0]
+    notifications_toggle_slot = None
+    for idx_i in range(len(bir_insns) - 1):
+        ins = bir_insns[idx_i]
+        if ins.name == 'LoadFromEnvironment' and ins.operands[1] == bir_env_reg:
+            nxt = bir_insns[idx_i + 1]
+            if _prop_read_name(strs, nxt) == 'NotificationsToggle' and nxt.operands[1] == ins.operands[0]:
+                notifications_toggle_slot = ins.operands[2]
+                break
+
+    bot_index_rows_slot = call3_env_slots[0] if len(call3_env_slots) >= 2 else None
+    index_sections_slot = call3_env_slots[-1] if len(call3_env_slots) >= 2 else None
+    slots = {
+        'profileIndexRowsFn': pir_fn,
+        'botIndexRowsFn': bir_fn,
+        'jsxSlot': jsx_slot,
+        'profileIndexSlot': profile_index_slot,
+        'botIndexRowsSlot': bot_index_rows_slot,
+        'indexSectionsSlot': index_sections_slot,
+        'notificationsToggleSlot': notifications_toggle_slot,
+    }
+    missing = [key for key, val in slots.items() if val is None]
+    if missing:
+        raise ValueError(f'Missing ProfileIndexRows anchor fields: {missing} ({slots})')
+    return {key: int(val) for key, val in slots.items() if val is not None}
+
+
+def build_profile_index_rows_body(
+    file: HBCFile,
+    anchors: dict[str, int],
+) -> tuple[bytes, FunctionMetadata]:
+    """Build ProfileIndexRows so group chats also render NotificationsToggle."""
+
+    opcodes = file.opcodes
+    strs = hbc_strings(file)
+    by_text: dict[str, int] = {}
+    for item in strs:
+        by_text.setdefault(item.text, item.index)
+    required = (
+        'agent', 'subject', 'jsx', 'kind', 'group',
+        'ProfileIndex', 'sections', 'NotificationsToggle', 'children',
+    )
+    missing = [text for text in required if text not in by_text]
+    if missing:
+        raise ValueError(f'ProfileIndexRows strings missing from bundle: {missing}')
+
+    pir_fn = anchors['profileIndexRowsFn']
+    eh = effective_header(file, pir_fn)
+    if eh.non_pointer_reg_count > 1:
+        raise ValueError(
+            f'ProfileIndexRows fn#{pir_fn} has non_pointer_reg_count={eh.non_pointer_reg_count}'
+        )
+
+    # r0 holds only undefined when non_pointer_reg_count == 1; all object/string values stay in r1..r15.
+    prologue = (
+        _encode_ins(opcodes, 'LoadConstUndefined', 0)
+        + _encode_ins(opcodes, 'LoadParam', 1, 1)
+        + _encode_get_by_id_for(opcodes, 2, 1, 0, by_text['agent'])
+        + _encode_get_by_id_for(opcodes, 3, 1, 1, by_text['subject'])
+        + _encode_ins(opcodes, 'GetParentEnvironment', 4, 0)
+        + _encode_ins(opcodes, 'LoadFromEnvironment', 5, 4, anchors['jsxSlot'])
+        + _encode_get_by_id_for(opcodes, 6, 5, 2, by_text['jsx'])
+        + _encode_get_by_id_for(opcodes, 7, 3, 3, by_text['kind'])
+        + _encode_load_const_string_for(opcodes, 8, by_text['group'])
+    )
+    not_group = (
+        _encode_ins(opcodes, 'LoadFromEnvironment', 9, 4, anchors['botIndexRowsSlot'])
+        + _encode_ins(opcodes, 'NewObject', 10)
+        + _encode_define_own_by_id_for(opcodes, 10, 2, 0, by_text['agent'])
+        + _encode_define_own_by_id_for(opcodes, 10, 3, 1, by_text['subject'])
+        + _encode_ins(opcodes, 'Call3', 11, 6, 0, 9, 10)
+        + _encode_ins(opcodes, 'Ret', 11)
+    )
+    is_group = (
+        _encode_ins(opcodes, 'LoadFromEnvironment', 9, 4, anchors['profileIndexSlot'])
+        + _encode_get_by_id_for(opcodes, 10, 9, 4, by_text['ProfileIndex'])
+        + _encode_get_by_id_for(opcodes, 11, 10, 5, by_text['sections'])
+        + _encode_ins(opcodes, 'NewObject', 12)
+        + _encode_define_own_by_id_for(opcodes, 12, 3, 2, by_text['subject'])
+        + _encode_ins(opcodes, 'Call2', 12, 11, 10, 12)
+        + _encode_ins(opcodes, 'LoadFromEnvironment', 13, 4, anchors['notificationsToggleSlot'])
+        + _encode_get_by_id_for(opcodes, 14, 13, 6, by_text['NotificationsToggle'])
+        + _encode_ins(opcodes, 'NewObject', 15)
+        + _encode_define_own_by_id_for(opcodes, 15, 2, 3, by_text['agent'])
+        + _encode_ins(opcodes, 'Call3', 15, 6, 0, 14, 15)
+        + _encode_ins(opcodes, 'LoadFromEnvironment', 9, 4, anchors['indexSectionsSlot'])
+        + _encode_ins(opcodes, 'NewObject', 10)
+        + _encode_define_own_by_id_for(opcodes, 10, 12, 4, by_text['sections'])
+        + _encode_define_own_by_id_for(opcodes, 10, 2, 5, by_text['agent'])
+        + _encode_define_own_by_id_for(opcodes, 10, 3, 6, by_text['subject'])
+        + _encode_define_own_by_id_for(opcodes, 10, 15, 7, by_text['children'])
+        + _encode_ins(opcodes, 'Call3', 11, 6, 0, 9, 10)
+        + _encode_ins(opcodes, 'Ret', 11)
+    )
+    jump_rel = 7 + len(not_group)  # JStrictEqualLong is 7 bytes
+    body = prologue + _encode_ins(opcodes, 'JStrictEqualLong', jump_rel, 7, 8) + not_group + is_group
+    opcodes.decode(body, 0, len(body))
+    req = body_requirements(opcodes, body)
+    base_meta = FunctionMetadata.from_header(eh)
+    meta = replace(
+        base_meta,
+        frame_size=max(base_meta.frame_size, req.frame_size),
+        read_cache_size=max(base_meta.read_cache_size, req.read_cache_entries),
+        write_cache_size=max(base_meta.write_cache_size, req.write_cache_entries),
+        private_name_cache_size=max(base_meta.private_name_cache_size, req.private_name_cache_entries),
+        num_cache_new_object=max(base_meta.num_cache_new_object, req.num_cache_new_object),
+    )
+    require_metadata(req, meta, label=f'ProfileIndexRows fn#{pir_fn}')
+    return body, meta
+
+
+def apply_profile_index_rows_group_notifications(
+    file: HBCFile,
+    replacements: dict[int, FunctionEdit],
+) -> int:
+    anchors = find_profile_index_rows_anchors(file)
+    pir_fn = anchors['profileIndexRowsFn']
+    body, meta = build_profile_index_rows_body(file, anchors)
+    replacements[pir_fn] = FunctionEdit(body=body, metadata=meta)
+    return pir_fn
+
+
+def assert_profile_index_rows_notifications(file: HBCFile, label: str) -> None:
+    """Verify ProfileIndexRows renders NotificationsToggle for group chats."""
+
+    strs = hbc_strings(file)
+    pir_fn, insns = _find_named_function_with_strings(
+        file,
+        strs,
+        'ProfileIndexRows',
+        ('group', 'ProfileIndex', 'sections', 'NotificationsToggle', 'children'),
+    )
+    eh = effective_header(file, pir_fn)
+    require_metadata(
+        body_requirements(file.opcodes, file.data[eh.offset:eh.offset + eh.bytecode_size]),
+        FunctionMetadata.from_header(eh),
+        label=f'{label}: ProfileIndexRows fn#{pir_fn}',
+    )
+    if not any(ins.name == 'Call3' for ins in insns):
+        raise AssertionError(f'{label}: ProfileIndexRows fn#{pir_fn} missing JSX Call3')
+
 
 def build_gateway(
     stock: HBCFile,
@@ -1499,6 +1736,7 @@ def build_gateway(
     require_clean(target, 'Generated gateway template')
     assert_chat_avatar_motion(target, 'Generated gateway template')
     assert_native_plugin_entries_hidden(target, 'Generated gateway template')
+    assert_profile_index_rows_notifications(target, 'Generated gateway template')
     structural_audit = audit_hbc(target)
     structural_audit.require_ok('Generated gateway template')
     summary = {
@@ -1524,11 +1762,39 @@ def build_gateway(
     return output, summary
 
 
+def build_incremental_gateway(base_gateway: HBCFile) -> tuple[bytes, dict[str, object]]:
+    """Apply standalone clean fixes onto a decoded 1.26.0 gateway bundle."""
+
+    replacements: dict[int, FunctionEdit] = {}
+    pir_fn = apply_profile_index_rows_group_notifications(base_gateway, replacements)
+    output = base_gateway.write(replacements=replacements)
+    target = HBCFile.parse(output, strict=True)
+    require_clean(target, 'Generated gateway template')
+    assert_chat_avatar_motion(target, 'Generated gateway template')
+    assert_native_plugin_entries_hidden(target, 'Generated gateway template')
+    assert_profile_index_rows_notifications(target, 'Generated gateway template')
+    structural_audit = audit_hbc(target)
+    structural_audit.require_ok('Generated gateway template')
+    return output, {
+        'bytes': len(output),
+        'sha256': sha256(output),
+        'functions': len(target.function_headers),
+        'functionInfos': len(target.function_infos),
+        'bodyStart': target.body_start,
+        'infoStart': target.info_start,
+        'debugInfoOffset': target.header.debug_info_offset,
+        'existingEdits': len(replacements),
+        'profileIndexRowsFunction': pir_fn,
+        'structuralAudit': structural_audit.as_dict(),
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--stock', required=True, type=Path)
-    parser.add_argument('--legacy-template', required=True, type=Path)
-    parser.add_argument('--work-dir', required=True, type=Path)
+    parser.add_argument('--legacy-template', type=Path)
+    parser.add_argument('--work-dir', type=Path)
+    parser.add_argument('--base-gateway-recipe', type=Path)
     parser.add_argument('--output-unpaired', type=Path)
     parser.add_argument('--output-gateway', type=Path)
     parser.add_argument('--output-metadata', type=Path)
@@ -1543,6 +1809,8 @@ def main() -> int:
     output_gateway = args.output_gateway or args.output
     if not any((args.output_unpaired, output_gateway, args.output_metadata, args.recipes_dir)):
         parser.error('Choose at least one output artifact')
+    if not args.base_gateway_recipe and not (args.legacy_template and args.work_dir):
+        parser.error('Provide either --base-gateway-recipe or both --legacy-template and --work-dir')
 
     stock = HBCFile.from_path(args.stock, strict=True)
     if sha256(stock.data) != EXPECTED_STOCK_SHA256:
@@ -1553,14 +1821,18 @@ def main() -> int:
             f'found {len(stock.function_headers)}'
         )
 
-    legacy = HBCFile.from_path(args.legacy_template, strict=False, allow_legacy=True)
-    if len(legacy.function_headers) != OLD_NEW_FUNCTION_START + NEW_FUNCTION_COUNT:
-        raise ValueError('Legacy template function count does not match the recipe')
-    if legacy.validation.errors:
-        raise ValueError('Legacy template has structural errors: ' + '; '.join(legacy.validation.errors))
-
     unpaired, unpaired_summary = build_unpaired(stock)
-    gateway, gateway_summary = build_gateway(stock, legacy, args.work_dir)
+    if args.base_gateway_recipe:
+        base_bytes = bytepatch.apply(stock.data, bytepatch.load(args.base_gateway_recipe))
+        base_gateway = HBCFile.parse(base_bytes, strict=True)
+        gateway, gateway_summary = build_incremental_gateway(base_gateway)
+    else:
+        legacy = HBCFile.from_path(args.legacy_template, strict=False, allow_legacy=True)
+        if len(legacy.function_headers) != OLD_NEW_FUNCTION_START + NEW_FUNCTION_COUNT:
+            raise ValueError('Legacy template function count does not match the recipe')
+        if legacy.validation.errors:
+            raise ValueError('Legacy template has structural errors: ' + '; '.join(legacy.validation.errors))
+        gateway, gateway_summary = build_gateway(stock, legacy, args.work_dir)
     gateway_file = HBCFile.parse(gateway, strict=True)
     metadata, metadata_bytes = build_gateway_metadata(stock, gateway_file, gateway)
     gateway_sha256 = sha256(gateway)

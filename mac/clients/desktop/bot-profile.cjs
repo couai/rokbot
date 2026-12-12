@@ -52,6 +52,18 @@
       notRoutedWith: name => `跟随默认模型（${name}）`, statusTitle: '模型与状态',
       noUsage: '暂无用量记录', loading: '加载中…', activeCount: n => `${n} 已开启`,
       notifyCaption: 'Bot 完成任务或需要你处理时通知你',
+      notifyGroupCaption: '群聊有新回复或需要你处理时通知你',
+      groupDetails: '群聊详情',
+      groupMembers: '群成员',
+      groupAddBot: '添加 Bot',
+      groupRemove: '移除',
+      groupFull: '最多 6 个 Bot',
+      groupSearchPlaceholder: '搜索可添加的 Bot…',
+      groupNoCandidates: '暂无可添加的 Bot',
+      groupEmptyMembers: '暂无群成员',
+      groupUnsupported: '当前 Host 暂不支持编辑群成员',
+      groupUpdating: '正在更新群成员…',
+      groupUpdateFailed: msg => (msg ? `更新失败：${msg}` : '群成员更新失败'),
       tasksProactiveTitle: '任务进度与主动互动',
       viewTasks: '查看任务进度',
       tasksCount: n => (n > 0 ? `${n} 个进行中` : '暂无进行中'),
@@ -114,7 +126,7 @@
       contextUnsupported: '当前 Host 暂不支持上下文查看',
     },
     en: {
-      back: 'Back', details: 'Bot details', edit: 'Edit', intro: 'About', model: 'Model',
+      back: 'Back', details: 'Bot details', groupDetails: 'Group details', edit: 'Edit', intro: 'About', model: 'Model',
       usage: 'Usage', today: 'Today', week: '7 days', month: '30 days', requests: n => `${n} requests`,
       tokens: n => `${formatCount(n)} tokens`, idle: 'Idle', actions: 'Quick actions', routines: 'Routines',
       library: 'Library', computer: 'Computer', notify: 'Notifications', settings: 'Bot settings', share: 'Share Bot',
@@ -122,6 +134,17 @@
       notRoutedWith: name => `Follows default (${name})`, statusTitle: 'Model & status',
       noUsage: 'No usage recorded yet', loading: 'Loading…', activeCount: n => `${n} active`,
       notifyCaption: 'Notify when this Bot finishes a task or needs your input',
+      notifyGroupCaption: 'Notify when this group chat has new replies or needs your input',
+      groupMembers: 'Group members',
+      groupAddBot: 'Add Bot',
+      groupRemove: 'Remove',
+      groupFull: 'Up to 6 Bots',
+      groupSearchPlaceholder: 'Search Bots to add…',
+      groupNoCandidates: 'No eligible Bots available to add',
+      groupEmptyMembers: 'No members in this group yet',
+      groupUnsupported: 'Group editing is unavailable on this Host',
+      groupUpdating: 'Updating group members…',
+      groupUpdateFailed: msg => (msg ? `Update failed: ${msg}` : 'Could not update group members'),
       tasksProactiveTitle: 'Tasks & Proactive',
       viewTasks: 'View task progress',
       tasksCount: n => (n > 0 ? `${n} active` : 'None active'),
@@ -185,6 +208,68 @@
     },
   };
 
+  const MAX_GROUP_BOTS = 6;
+
+  function agentListOf(raw) {
+    return Array.isArray(raw) ? raw : (Array.isArray(raw?.agents) ? raw.agents : []);
+  }
+
+  function eligibleGroupCandidates(rawAgents, memberIds = []) {
+    const existing = new Set(Array.isArray(memberIds) ? memberIds.map(id => String(id || '').trim()).filter(Boolean) : []);
+    const seen = new Set();
+    const out = [];
+    for (const item of agentListOf(rawAgents)) {
+      if (!item || typeof item !== 'object') continue;
+      const id = typeof item.id === 'string' ? item.id.trim() : '';
+      if (!id || seen.has(id) || existing.has(id)) continue;
+      if (item.isGroup || item.isHiddenFromSidebar || item.visibility === 'team') continue;
+      seen.add(id);
+      out.push({
+        id,
+        name: (typeof item.name === 'string' && item.name.trim()) ? item.name.trim() : id,
+        title: typeof item.title === 'string' ? item.title.trim() : '',
+        description: typeof item.description === 'string' ? item.description.trim() : '',
+        avatarColor: typeof item.avatarColor === 'string' ? item.avatarColor : '',
+        avatarDataUrl: typeof item.avatarDataUrl === 'string' ? item.avatarDataUrl : '',
+      });
+    }
+    return out;
+  }
+
+  function filterGroupCandidates(candidates, queryText) {
+    const tokens = String(queryText || '').trim().toLowerCase().split(/\s+/).filter(Boolean);
+    if (!tokens.length) return candidates;
+    return candidates.filter(bot => {
+      const hay = `${bot.name} ${bot.title} ${bot.description} ${bot.id}`.toLowerCase();
+      return tokens.every(tok => hay.includes(tok));
+    });
+  }
+
+  function resolveGroupMembers(rawAgents, memberIds = []) {
+    const byId = new Map();
+    for (const item of agentListOf(rawAgents)) {
+      if (!item || typeof item !== 'object') continue;
+      const id = typeof item.id === 'string' ? item.id.trim() : '';
+      if (id && !byId.has(id)) byId.set(id, item);
+    }
+    const seen = new Set();
+    const members = [];
+    for (const rawId of (Array.isArray(memberIds) ? memberIds : [])) {
+      const id = String(rawId || '').trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      const found = byId.get(id);
+      members.push({
+        id,
+        name: (typeof found?.name === 'string' && found.name.trim()) ? found.name.trim() : id,
+        title: typeof found?.title === 'string' ? found.title.trim() : '',
+        avatarColor: typeof found?.avatarColor === 'string' ? found.avatarColor : '',
+        avatarDataUrl: typeof found?.avatarDataUrl === 'string' ? found.avatarDataUrl : '',
+      });
+    }
+    return members;
+  }
+
   function strings(lang) { return /^zh\b/i.test(String(lang || '')) ? STRINGS.zh : STRINGS.en; }
 
   function formatCount(n) {
@@ -245,6 +330,9 @@
     getViewingAgentId,
     getAgent,
     getAutomations,
+    listAgents,
+    setGroupMembers,
+    openAgent,
     setNotify,
     usage,
     modelConfig,
@@ -286,17 +374,30 @@
     };
     const usageOf = () => (usage || globalThis.RokBotBotProfileDeps?.usage)?.() ?? Promise.resolve(null);
     const modelOf = () => (modelConfig || globalThis.RokBotBotProfileDeps?.modelConfig)?.() ?? Promise.resolve(null);
+    const profileFallback = () => win.__rokbotProfile ?? globalThis.__rokbotProfile;
     const agentOf = id => {
-      const fn = getAgent || (win.__rokbotProfile ?? globalThis.__rokbotProfile)?.getAgent;
+      const fn = getAgent || profileFallback()?.getAgent;
       return fn ? fn(id) : Promise.resolve(null);
     };
     const automationsOf = id => {
-      const fn = getAutomations || (win.__rokbotProfile ?? globalThis.__rokbotProfile)?.getAutomations;
+      const fn = getAutomations || profileFallback()?.getAutomations;
       return fn ? fn(id) : Promise.resolve(null);
     };
+    const agentsListOf = () => {
+      const fn = listAgents || profileFallback()?.listAgents;
+      return typeof fn === 'function' ? fn() : Promise.resolve(null);
+    };
+    const groupMembersSet = (id, memberAgentIds) => {
+      const fn = setGroupMembers || profileFallback()?.setGroupMembers;
+      return typeof fn === 'function' ? fn(id, memberAgentIds) : null;
+    };
     const notifySet = (id, next) => {
-      const fn = setNotify || (win.__rokbotProfile ?? globalThis.__rokbotProfile)?.setNotify;
+      const fn = setNotify || profileFallback()?.setNotify;
       return fn ? fn(id, next) : Promise.resolve(null);
+    };
+    const agentOpen = id => {
+      const fn = openAgent || profileFallback()?.openAgent;
+      if (typeof fn === 'function') fn(id);
     };
 
     let state = null;
@@ -439,7 +540,7 @@
     async function load() {
       const id = state?.botId;
       const seq = ++loadSeq;
-      const [agentRes, automationRes, usageRes, modelRes, taskRes, proactiveRes, contextRes] = await Promise.allSettled([
+      const [agentRes, automationRes, usageRes, modelRes, taskRes, proactiveRes, contextRes, agentsRes] = await Promise.allSettled([
         id ? agentOf(id) : Promise.resolve(null),
         id ? automationsOf(id) : Promise.resolve(null),
         usageOf(),
@@ -447,6 +548,7 @@
         id && typeof getTaskProgress === 'function' ? getTaskProgress(id) : Promise.resolve(null),
         typeof getProactiveSettings === 'function' ? getProactiveSettings() : Promise.resolve(null),
         id && typeof getContext === 'function' ? getContext(id, { includeItems: true }) : Promise.resolve(null),
+        agentsListOf(),
       ]);
       if (!state || seq !== loadSeq || state.botId !== id) return;
       const agent = agentRes.status === 'fulfilled' ? (agentRes.value?.agent ?? agentRes.value) : null;
@@ -457,6 +559,13 @@
         state.intro = desc || title || state.intro;
         if (typeof agent.notifyOnUpdatesEnabled === 'boolean') state.notify = agent.notifyOnUpdatesEnabled;
         if (typeof agent.createdAt === 'string') state.createdAt = agent.createdAt;
+        state.isGroup = agent.isGroup === true;
+        state.memberIds = Array.isArray(agent.memberIds)
+          ? [...new Set(agent.memberIds.map(v => String(v || '').trim()).filter(Boolean))]
+          : [];
+      }
+      if (agentsRes.status === 'fulfilled' && agentsRes.value) {
+        state.allAgents = agentListOf(agentsRes.value);
       }
       const automations = automationRes.status === 'fulfilled' ? automationRes.value : null;
       const list = Array.isArray(automations?.automations) ? automations.automations
@@ -912,6 +1021,218 @@
           });
         }
       });
+
+      const addToggle = root.querySelector('[data-bot-group="add-toggle"]');
+      addToggle?.addEventListener('click', () => {
+        if (!state || state.groupBusy) return;
+        state.groupPickerOpen = !state.groupPickerOpen;
+        state.groupStatus = '';
+        if (state.groupPickerOpen && !state.allAgents.length) {
+          void Promise.resolve(agentsListOf()).then(raw => {
+            if (!state) return;
+            state.allAgents = agentListOf(raw);
+            renderGroupMembersSection(t());
+          }).catch(() => {});
+        }
+        renderGroupMembersSection(t());
+        if (state.groupPickerOpen) root.querySelector('[data-bot-group="search"]')?.focus?.();
+      });
+
+      const searchInput = root.querySelector('[data-bot-group="search"]');
+      searchInput?.addEventListener('input', () => {
+        if (!state) return;
+        state.groupSearch = searchInput.value || '';
+        renderGroupMembersSection(t());
+      });
+    }
+
+    async function applyGroupMembers(nextIds) {
+      const s = t();
+      const id = state?.botId;
+      const uniqueIds = [...new Set((Array.isArray(nextIds) ? nextIds : []).map(v => String(v || '').trim()).filter(Boolean))];
+      if (!id || uniqueIds.length < 1 || uniqueIds.length > MAX_GROUP_BOTS || state?.groupBusy) return;
+      const call = groupMembersSet(id, uniqueIds);
+      if (!call) {
+        if (state) {
+          state.groupStatus = s.groupUnsupported;
+          renderGroupMembersSection(s);
+        }
+        return;
+      }
+      state.groupBusy = true;
+      state.groupStatus = s.groupUpdating;
+      renderGroupMembersSection(s);
+      try {
+        const res = await Promise.resolve(call);
+        if (!state || state.botId !== id) return;
+        const updated = res?.agent ?? res;
+        if (Array.isArray(updated?.memberIds)) {
+          state.memberIds = [...new Set(updated.memberIds.map(v => String(v || '').trim()).filter(Boolean))];
+        } else {
+          state.memberIds = uniqueIds;
+        }
+        state.groupPickerOpen = false;
+        state.groupSearch = '';
+        state.groupStatus = '';
+        if (!state.allAgents.length) {
+          state.allAgents = agentListOf(await agentsListOf().catch(() => null));
+        }
+      } catch (err) {
+        if (state && state.botId === id) {
+          state.groupStatus = s.groupUpdateFailed(String(err?.message || ''));
+        }
+      } finally {
+        if (state && state.botId === id) {
+          state.groupBusy = false;
+          renderGroupMembersSection(t());
+        }
+      }
+    }
+
+    function memberAvatarNode(member) {
+      const el = doc.createElement('span');
+      el.className = `${ROOT_CLASS}__member-avatar`;
+      if (member.avatarDataUrl) {
+        const img = doc.createElement('img');
+        img.src = member.avatarDataUrl;
+        img.alt = member.name || '';
+        el.appendChild(img);
+      } else {
+        el.textContent = String(member.name || 'B').trim().slice(0, 1).toUpperCase() || 'B';
+      }
+      return el;
+    }
+
+    function renderGroupMembersSection(s) {
+      if (!root || !state) return;
+      const sec = root.querySelector('[data-bot-section="members"]');
+      if (!sec) return;
+      const isGroup = state.isGroup === true;
+      sec.hidden = !isGroup;
+      setText('.rokbot-bot-details__topbar-title', isGroup ? s.groupDetails : s.details);
+      for (const name of ['status', 'context', 'tasks-proactive', 'settings']) {
+        const node = root.querySelector(`[data-bot-section="${name}"]`);
+        if (node) node.hidden = isGroup;
+      }
+      for (const action of ['routines', 'computer']) {
+        const btn = root.querySelector(`[data-bot-action="${action}"]`);
+        if (btn) btn.hidden = isGroup;
+      }
+      setText('[data-bot-caption="notify"]', isGroup ? s.notifyGroupCaption : s.notifyCaption);
+      if (!isGroup) return;
+
+      const members = resolveGroupMembers(state.allAgents, state.memberIds);
+      setText('[data-bot-group="count"]', `${members.length}/${MAX_GROUP_BOTS}`);
+
+      const listEl = root.querySelector('[data-bot-group="list"]');
+      if (listEl && listEl.replaceChildren) {
+        if (!members.length) {
+          const empty = doc.createElement('div');
+          empty.className = `${ROOT_CLASS}__member-empty`;
+          empty.textContent = s.groupEmptyMembers;
+          empty.style.padding = '10px 12px';
+          listEl.replaceChildren(empty);
+        } else {
+          const rows = members.map(member => {
+            const row = doc.createElement('div');
+            row.className = `${ROOT_CLASS}__member-row`;
+            const mainBtn = doc.createElement('button');
+            mainBtn.type = 'button';
+            mainBtn.className = `${ROOT_CLASS}__member-main`;
+            mainBtn.disabled = state.groupBusy === true;
+            mainBtn.appendChild(memberAvatarNode(member));
+            const txt = doc.createElement('span');
+            txt.className = `${ROOT_CLASS}__member-text`;
+            const nm = doc.createElement('span');
+            nm.className = `${ROOT_CLASS}__member-name`;
+            nm.textContent = member.name;
+            txt.appendChild(nm);
+            if (member.title) {
+              const sub = doc.createElement('span');
+              sub.className = `${ROOT_CLASS}__member-sub`;
+              sub.textContent = member.title;
+              txt.appendChild(sub);
+            }
+            mainBtn.appendChild(txt);
+            mainBtn.addEventListener('click', () => {
+              agentOpen(member.id);
+              close();
+            });
+            const remBtn = doc.createElement('button');
+            remBtn.type = 'button';
+            remBtn.className = `${ROOT_CLASS}__member-btn`;
+            remBtn.textContent = s.groupRemove;
+            remBtn.setAttribute('data-bot-group-remove', member.id);
+            remBtn.disabled = members.length <= 1 || state.groupBusy === true;
+            remBtn.addEventListener('click', () => {
+              void applyGroupMembers(state.memberIds.filter(m => m !== member.id));
+            });
+            row.append(mainBtn, remBtn);
+            return row;
+          });
+          listEl.replaceChildren(...rows);
+        }
+      }
+
+      const full = members.length >= MAX_GROUP_BOTS;
+      const addBtn = root.querySelector('[data-bot-group="add-toggle"]');
+      if (addBtn) addBtn.disabled = full || state.groupBusy === true;
+      setText('[data-bot-group="add-label"]', `+ ${s.groupAddBot}`);
+      setText('[data-bot-group="add-hint"]', full ? s.groupFull : '');
+
+      const pickerEl = root.querySelector('[data-bot-group="picker"]');
+      if (pickerEl) pickerEl.hidden = full || state.groupPickerOpen !== true;
+      const searchEl = root.querySelector('[data-bot-group="search"]');
+      if (searchEl && searchEl.value !== (state.groupSearch || '')) searchEl.value = state.groupSearch || '';
+
+      if (pickerEl && !pickerEl.hidden) {
+        const candHost = root.querySelector('[data-bot-group="candidates"]');
+        if (candHost && candHost.replaceChildren) {
+          const filtered = filterGroupCandidates(
+            eligibleGroupCandidates(state.allAgents, state.memberIds),
+            state.groupSearch,
+          );
+          if (!filtered.length) {
+            const empty = doc.createElement('div');
+            empty.className = `${ROOT_CLASS}__member-empty`;
+            empty.textContent = s.groupNoCandidates;
+            candHost.replaceChildren(empty);
+          } else {
+            const buttons = filtered.map(cand => {
+              const btn = doc.createElement('button');
+              btn.type = 'button';
+              btn.className = `${ROOT_CLASS}__member-candidate`;
+              btn.setAttribute('data-bot-group-add', cand.id);
+              btn.disabled = state.groupBusy === true;
+              btn.appendChild(memberAvatarNode(cand));
+              const txt = doc.createElement('span');
+              txt.className = `${ROOT_CLASS}__member-text`;
+              const nm = doc.createElement('span');
+              nm.className = `${ROOT_CLASS}__member-name`;
+              nm.textContent = cand.name;
+              txt.appendChild(nm);
+              if (cand.title || cand.description) {
+                const sub = doc.createElement('span');
+                sub.className = `${ROOT_CLASS}__member-sub`;
+                sub.textContent = cand.title || cand.description;
+                txt.appendChild(sub);
+              }
+              btn.appendChild(txt);
+              btn.addEventListener('click', () => {
+                void applyGroupMembers([...state.memberIds, cand.id]);
+              });
+              return btn;
+            });
+            candHost.replaceChildren(...buttons);
+          }
+        }
+      }
+
+      const statusEl = root.querySelector('[data-bot-group="status"]');
+      if (statusEl) {
+        statusEl.textContent = state.groupStatus || '';
+        statusEl.hidden = !state.groupStatus;
+      }
     }
 
     function mount() {
@@ -956,6 +1277,13 @@
         context: null,
         contextCategory: 'all',
         notify: true,
+        isGroup: false,
+        memberIds: [],
+        allAgents: [],
+        groupPickerOpen: false,
+        groupSearch: '',
+        groupBusy: false,
+        groupStatus: '',
         loaded: false,
       };
       const mounted = mount();
@@ -1005,7 +1333,25 @@
             <h3 class="rokbot-bot-details__heading">${s.intro}</h3>
             <p class="rokbot-bot-details__intro"></p>
           </div>
-          <div class="rokbot-bot-details__section">
+          <div class="rokbot-bot-details__section" data-bot-section="members" hidden>
+            <div class="rokbot-bot-details__members-head">
+              <h3 class="rokbot-bot-details__heading" data-bot-group="heading">${s.groupMembers}</h3>
+              <span class="rokbot-bot-details__members-count" data-bot-group="count">0/${MAX_GROUP_BOTS}</span>
+            </div>
+            <div class="rokbot-bot-details__members-card">
+              <div data-bot-group="list"></div>
+              <button type="button" class="rokbot-bot-details__member-add-row" data-bot-group="add-toggle">
+                <span data-bot-group="add-label">+ ${s.groupAddBot}</span>
+                <span class="rokbot-bot-details__members-count" data-bot-group="add-hint"></span>
+              </button>
+              <div class="rokbot-bot-details__member-picker" data-bot-group="picker" hidden>
+                <input type="search" class="rokbot-bot-details__member-search" data-bot-group="search" placeholder="${s.groupSearchPlaceholder}" />
+                <div class="rokbot-bot-details__member-candidates" data-bot-group="candidates"></div>
+              </div>
+            </div>
+            <div class="rokbot-bot-details__member-status" data-bot-group="status" hidden></div>
+          </div>
+          <div class="rokbot-bot-details__section" data-bot-section="status">
             <h3 class="rokbot-bot-details__heading">${s.statusTitle}</h3>
             <div class="rokbot-bot-details__facts">
               <button type="button" class="rokbot-bot-details__fact rokbot-bot-details__fact--interactive" data-bot-fact="model" data-bot-action="model">
@@ -1056,7 +1402,7 @@
               <div class="rokbot-bot-details__context-items" data-bot-context="items"></div>
             </div>
           </div>
-          <div class="rokbot-bot-details__section">
+          <div class="rokbot-bot-details__section" data-bot-section="tasks-proactive">
             <h3 class="rokbot-bot-details__heading">${s.tasksProactiveTitle}</h3>
             <div class="rokbot-bot-details__card">
               <button type="button" class="rokbot-bot-details__row" data-bot-action="tasks">
@@ -1131,8 +1477,8 @@
                 <button type="button" role="switch" aria-checked="true" class="rokbot-bot-details__switch" data-bot-toggle="notify"><span></span></button>
               </div>
             </div>
-            <p class="rokbot-bot-details__caption">${s.notifyCaption}</p>
-            <div class="rokbot-bot-details__card">
+            <p class="rokbot-bot-details__caption" data-bot-caption="notify">${s.notifyCaption}</p>
+            <div class="rokbot-bot-details__card" data-bot-section="settings">
               <button type="button" class="rokbot-bot-details__row" data-bot-action="settings">
                 <span class="rokbot-bot-details__row-icon">${ICON.settings}</span>
                 <span class="rokbot-bot-details__row-label">${s.settings}</span>${ICON.chevron}
@@ -1201,6 +1547,7 @@
       const computerStatus = doc.querySelector('.sand-computer-card__status')?.textContent?.trim() || s.idle;
       setText('[data-bot-meta="computer"]', computerStatus);
       root.querySelector('[data-bot-toggle="notify"]')?.setAttribute('aria-checked', String(state.notify !== false));
+      renderGroupMembersSection(s);
 
       const botCfg = state.proactiveAll?.bots?.[state.botId] ?? {};
       const defQuiet = state.proactiveAll?.defaults?.quietHours ?? { enabled: true, start: '22:30', end: '08:00' };
@@ -1881,6 +2228,32 @@ html.dark .${ROOT_CLASS}__select-menu {
 .${ROOT_CLASS}__ctx-modal-msg { margin: 0; font-size: 13.5px; line-height: 1.55; color: var(--sand-text-secondary, #52514d); }
 .${ROOT_CLASS}__ctx-modal-body { margin: 0; padding: 12px; border-radius: 12px; background: var(--sand-bg-secondary, #f5f4f0); border: 1px solid var(--sand-border-quaternary-translucent, rgba(20,20,19,0.1)); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; line-height: 1.5; white-space: pre-wrap; word-break: break-word; overflow-y: auto; max-height: 48vh; }
 .${ROOT_CLASS}__ctx-modal-actions { display: flex; justify-content: flex-end; gap: 8px; padding-top: 4px; }
+.${ROOT_CLASS}__members-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.${ROOT_CLASS}__members-count { font-size: 11.5px; opacity: 0.65; font-variant-numeric: tabular-nums; }
+.${ROOT_CLASS}__members-card { border-radius: var(--cursor-radius-xl, 12px); background: var(--sand-bg-secondary, color-mix(in srgb, currentColor 4%, transparent)); box-shadow: inset 0 0 0 0.5px var(--sand-border-quaternary-translucent, color-mix(in srgb, currentColor 10%, transparent)); overflow: hidden; display: flex; flex-direction: column; }
+.${ROOT_CLASS}__member-row { display: flex; align-items: center; gap: 10px; padding: 9px 12px; min-width: 0; }
+.${ROOT_CLASS}__member-row + .${ROOT_CLASS}__member-row { border-top: 0.5px solid var(--sand-border-quaternary-translucent, color-mix(in srgb, currentColor 9%, transparent)); }
+.${ROOT_CLASS}__member-main { flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: 10px; border: 0; background: transparent; padding: 0; color: inherit; font-family: inherit; text-align: left; cursor: pointer; }
+.${ROOT_CLASS}__member-main:disabled { cursor: default; }
+.${ROOT_CLASS}__member-avatar { width: 28px; height: 28px; border-radius: 50%; flex: none; display: inline-flex; align-items: center; justify-content: center; overflow: hidden; font-size: 12px; font-weight: 600; background: var(--sand-bg-tertiary, color-mix(in srgb, currentColor 11%, transparent)); color: inherit; }
+.${ROOT_CLASS}__member-avatar img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.${ROOT_CLASS}__member-text { min-width: 0; flex: 1 1 auto; display: flex; flex-direction: column; gap: 1px; }
+.${ROOT_CLASS}__member-name { font-size: 13px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.${ROOT_CLASS}__member-sub { font-size: 11.5px; opacity: 0.65; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.${ROOT_CLASS}__member-btn { flex: none; height: 26px; padding: 0 10px; border-radius: 9999px; border: 0; background: var(--sand-bg-secondary, color-mix(in srgb, currentColor 8%, transparent)); color: inherit; font-family: inherit; font-size: 11.5px; font-weight: 500; cursor: pointer; }
+.${ROOT_CLASS}__member-btn:hover:not(:disabled) { background: var(--sand-bg-hover, color-mix(in srgb, currentColor 13%, transparent)); }
+.${ROOT_CLASS}__member-btn:disabled { opacity: 0.4; cursor: default; }
+.${ROOT_CLASS}__member-add-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; padding: 10px 12px; border: 0; border-top: 0.5px solid var(--sand-border-quaternary-translucent, color-mix(in srgb, currentColor 9%, transparent)); background: transparent; color: var(--sand-text-primary, inherit); font-family: inherit; font-size: 13px; font-weight: 500; text-align: left; cursor: pointer; }
+.${ROOT_CLASS}__member-add-row:hover:not(:disabled) { background: var(--sand-bg-hover, color-mix(in srgb, currentColor 6%, transparent)); }
+.${ROOT_CLASS}__member-add-row:disabled { opacity: 0.55; cursor: default; }
+.${ROOT_CLASS}__member-picker { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border-top: 0.5px solid var(--sand-border-quaternary-translucent, color-mix(in srgb, currentColor 9%, transparent)); background: color-mix(in srgb, currentColor 3%, transparent); }
+.${ROOT_CLASS}__member-picker[hidden] { display: none !important; }
+.${ROOT_CLASS}__member-search { width: 100%; height: 30px; padding: 0 10px; border-radius: 8px; border: 0.5px solid var(--sand-border-secondary-translucent, color-mix(in srgb, currentColor 16%, transparent)); background: var(--sand-bg-elevated, transparent); color: inherit; font-family: inherit; font-size: 12.5px; box-sizing: border-box; }
+.${ROOT_CLASS}__member-candidates { display: flex; flex-direction: column; gap: 4px; max-height: 196px; overflow-y: auto; }
+.${ROOT_CLASS}__member-candidate { display: flex; align-items: center; gap: 10px; width: 100%; padding: 7px 8px; border: 0; border-radius: 8px; background: transparent; color: inherit; font-family: inherit; text-align: left; cursor: pointer; }
+.${ROOT_CLASS}__member-candidate:hover:not(:disabled) { background: var(--sand-bg-hover, color-mix(in srgb, currentColor 8%, transparent)); }
+.${ROOT_CLASS}__member-candidate:disabled { opacity: 0.5; cursor: default; }
+.${ROOT_CLASS}__member-empty, .${ROOT_CLASS}__member-status { font-size: 12px; opacity: 0.7; padding: 4px 2px; line-height: 1.4; }
 .${ROOT_CLASS} button:focus-visible,
 .${ROOT_CLASS} input:focus-visible { outline: 2px solid var(--sand-border-focus-primary, #1e86fc); outline-offset: 2px; }
 @media (prefers-reduced-motion: reduce) {
@@ -1899,6 +2272,10 @@ html.dark .${ROOT_CLASS}__select-menu {
   return {
     STRINGS,
     PHONE_SPLIT_QUERY,
+    MAX_GROUP_BOTS,
+    eligibleGroupCandidates,
+    filterGroupCandidates,
+    resolveGroupMembers,
     modelSummary,
     usageSummary,
     formatCount,

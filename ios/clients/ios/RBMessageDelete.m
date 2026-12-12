@@ -57,6 +57,32 @@ NSArray<NSDictionary *> *RBMessageDeleteParseList(id response) {
   return out;
 }
 
+BOOL RBMessageDeleteIsMediaSummaryText(NSString *text) {
+  NSString *norm = RBNormalizeForMatch(text);
+  if (!norm.length) return NO;
+  NSArray<NSString *> *prefixes = @[
+    @"[图片", @"[视频", @"[音频", @"[语音", @"[文件", @"[附件",
+    @"[image", @"[video", @"[audio", @"[file", @"[attachment",
+  ];
+  for (NSString *prefix in prefixes) {
+    if ([norm hasPrefix:prefix]) return YES;
+  }
+  return NO;
+}
+
+static BOOL RBEntryMatchesLooseText(NSDictionary *entry, NSString *rawText) {
+  NSString *needle = RBNormalizeForMatch(rawText);
+  NSString *hay = RBNormalizeForMatch(entry[@"text"]);
+  if (!needle.length || !hay.length) return NO;
+  if ([hay isEqualToString:needle] || [hay containsString:needle]) return YES;
+  if ([needle containsString:hay] && hay.length >= 6) return YES;
+  if (needle.length >= 6) {
+    NSString *prefix = [needle substringToIndex:MIN((NSUInteger)24, needle.length)];
+    if ([hay containsString:prefix]) return YES;
+  }
+  return NO;
+}
+
 NSDictionary *RBMessageDeleteMatchEntry(NSArray<NSDictionary *> *messages,
                                         NSString *touchedText,
                                         NSString *roleHint) {
@@ -93,6 +119,79 @@ NSDictionary *RBMessageDeleteMatchEntry(NSArray<NSDictionary *> *messages,
   return best;
 }
 
+NSDictionary *RBMessageDeleteResolveTouchedEntry(NSArray<NSDictionary *> *messages,
+                                                 NSString *touchedText,
+                                                 BOOL hasMedia,
+                                                 NSString *roleHint,
+                                                 NSString *aboveText,
+                                                 NSString *belowText) {
+  if (!messages.count) return nil;
+  NSString *needle = RBNormalizeForMatch(touchedText);
+  NSString *role = RBMessageDeleteSafeStr(roleHint);
+  NSString *above = RBMessageDeleteSafeStr(aboveText);
+  NSString *below = RBMessageDeleteSafeStr(belowText);
+  if (!needle.length && !hasMedia) return nil;
+
+  NSDictionary *best = nil;
+  NSInteger bestScore = NSIntegerMin;
+  NSUInteger n = messages.count;
+  for (NSUInteger idx = 0; idx < n; idx++) {
+    NSDictionary *entry = messages[idx];
+    NSString *hay = RBNormalizeForMatch(entry[@"text"]);
+    NSInteger baseScore = 0;
+    if (needle.length) {
+      if (!hay.length) continue;
+      if ([hay isEqualToString:needle]) {
+        baseScore = 1000;
+      } else if ([hay containsString:needle]) {
+        NSInteger diff = (NSInteger)labs((long)hay.length - (long)needle.length);
+        baseScore = 700 - MIN(200, diff);
+      } else if ([needle containsString:hay] && hay.length >= 6) {
+        baseScore = 500 + (NSInteger)MIN((NSUInteger)200, hay.length);
+      } else if (needle.length >= 6) {
+        NSString *prefix = [needle substringToIndex:MIN((NSUInteger)24, needle.length)];
+        if ([hay containsString:prefix]) baseScore = 300;
+      }
+      if (baseScore <= 0) continue;
+    } else {
+      NSString *kind = RBMessageDeleteSafeStr(entry[@"kind"]);
+      if (RBMessageDeleteIsMediaSummaryText(entry[@"text"])) {
+        baseScore = 650;
+      } else if ([kind isEqualToString:@"user-attachment"] || !hay.length) {
+        baseScore = 450;
+      } else {
+        continue;
+      }
+    }
+
+    NSInteger totalScore = baseScore;
+    if (role.length && [role isEqualToString:entry[@"role"]]) {
+      totalScore += 45;
+    }
+    if (above.length) {
+      for (NSUInteger b = idx + 1; b < MIN(n, idx + 5); b++) {
+        if (RBEntryMatchesLooseText(messages[b], above)) {
+          totalScore += 320 - ((NSInteger)b - (NSInteger)idx - 1) * 30;
+          break;
+        }
+      }
+    }
+    if (below.length) {
+      for (NSInteger f = (NSInteger)idx - 1; f >= MAX(0, (NSInteger)idx - 4); f--) {
+        if (RBEntryMatchesLooseText(messages[(NSUInteger)f], below)) {
+          totalScore += 320 - ((NSInteger)idx - 1 - f) * 30;
+          break;
+        }
+      }
+    }
+    if (totalScore > bestScore) {
+      bestScore = totalScore;
+      best = entry;
+    }
+  }
+  return best;
+}
+
 NSDictionary *RBMessageDeleteRequestBody(NSString *agentId, NSArray<NSString *> *ids) {
   NSString *aid = RBMessageDeleteSafeStr(agentId);
   if (!aid.length || aid.length > 128 || ![ids isKindOfClass:NSArray.class]) return nil;
@@ -121,8 +220,32 @@ NSDictionary *RBMessageDeleteRequestBody(NSString *agentId, NSArray<NSString *> 
 
 static NSString *RBLastTouchedText = @"";
 static NSTimeInterval RBLastTouchTimestamp = 0.0;
+static NSDictionary *RBLastTouchSnapshot = nil;
 static NSTimer *RBSheetPollTimer = nil;
+static NSTimer *RBBurstPollTimer = nil;
+static int RBBurstTicksRemaining = 0;
 static NSTimeInterval RBSuppressAttachUntil = 0.0;
+
+static void RBPollUpstreamSheet(void);
+
+static void RBPokeSheetBurstPoll(void) {
+  RBBurstTicksRemaining = 70; // ~1.4s at 20ms cadence so delete options track Frame-1 sheet presentation
+  dispatch_async(dispatch_get_main_queue(), ^{
+    RBPollUpstreamSheet();
+    if (RBBurstPollTimer) return;
+    RBBurstPollTimer = [NSTimer scheduledTimerWithTimeInterval:0.02
+                                                       repeats:YES
+                                                         block:^(NSTimer *t) {
+      RBPollUpstreamSheet();
+      RBBurstTicksRemaining--;
+      if (RBBurstTicksRemaining <= 0) {
+        [t invalidate];
+        if (RBBurstPollTimer == t) RBBurstPollTimer = nil;
+      }
+    }];
+    [[NSRunLoop mainRunLoop] addTimer:RBBurstPollTimer forMode:NSRunLoopCommonModes];
+  });
+}
 
 @class RBInlineMultiSelectManager;
 @class RBSheetAttachment;
@@ -162,6 +285,25 @@ static BOOL RBLooksLikeTimestampOrIcon(NSString *s) {
   return NO;
 }
 
+static BOOL RBViewHasVisibleMedia(UIView *v, int depth, int *visited) {
+  if (!v || depth > 12 || *visited >= 72 || v.hidden || v.alpha <= 0.05) return NO;
+  (*visited)++;
+  if ([v isKindOfClass:UIImageView.class]) {
+    UIImageView *iv = (UIImageView *)v;
+    if ((iv.image != nil || v.bounds.size.width >= 48) && v.bounds.size.width >= 40 && v.bounds.size.height >= 36) {
+      return YES;
+    }
+  }
+  NSString *cls = NSStringFromClass(v.class);
+  if ([cls containsString:@"Video"] || [cls containsString:@"AVPlayer"] || [cls containsString:@"Media"]) {
+    if (v.bounds.size.width >= 40 && v.bounds.size.height >= 36) return YES;
+  }
+  for (UIView *sub in v.subviews) {
+    if (RBViewHasVisibleMedia(sub, depth + 1, visited)) return YES;
+  }
+  return NO;
+}
+
 static void RBCollectVisibleStrings(UIView *v, NSMutableArray<NSString *> *out, int depth, int *visited) {
   if (!v || depth > 10 || *visited >= 64 || v.hidden || v.alpha <= 0.05) return;
   (*visited)++;
@@ -188,6 +330,18 @@ static BOOL RBViewIsOurOverlay(UIView *v) {
   return NO;
 }
 
+static NSString *RBBestVisibleTextInView(UIView *v) {
+  if (!v) return @"";
+  NSMutableArray<NSString *> *found = [NSMutableArray array];
+  int visited = 0;
+  RBCollectVisibleStrings(v, found, 0, &visited);
+  NSString *best = @"";
+  for (NSString *cand in found) {
+    if (cand.length > best.length) best = cand;
+  }
+  return best;
+}
+
 void RBMessageDeleteNoteTouch(id touchesObj, __unused id eventObj) {
   if (![touchesObj isKindOfClass:NSSet.class]) return;
   UITouch *touch = [((NSSet *)touchesObj) anyObject];
@@ -196,13 +350,34 @@ void RBMessageDeleteNoteTouch(id touchesObj, __unused id eventObj) {
   if (!hit || !hit.window) return;
   if (RBViewIsOurOverlay(hit)) return;
 
+  UIWindow *win = hit.window;
+  UIScrollView *enclosingScroll = nil;
+  UIView *scanScroll = hit;
+  while (scanScroll) {
+    if ([scanScroll isKindOfClass:UIScrollView.class]) {
+      CGRect sr = [scanScroll convertRect:scanScroll.bounds toView:win];
+      if (sr.size.height >= win.bounds.size.height * 0.25 && sr.size.width >= win.bounds.size.width * 0.7) {
+        enclosingScroll = (UIScrollView *)scanScroll;
+        break;
+      }
+    }
+    scanScroll = scanScroll.superview;
+  }
+
+  UIView *bubbleView = hit;
   UIView *cursor = hit;
   NSMutableArray<NSString *> *found = [NSMutableArray array];
-  for (int up = 0; up < 5 && cursor; up++) {
+  BOOL hasMedia = NO;
+  for (int up = 0; up < 6 && cursor; up++) {
     int visited = 0;
+    [found removeAllObjects];
     RBCollectVisibleStrings(cursor, found, 0, &visited);
-    if (found.count > 0 && cursor.bounds.size.height < 420) {
-      break;
+    int mVisited = 0;
+    BOOL curMedia = RBViewHasVisibleMedia(cursor, 0, &mVisited);
+    if ((found.count > 0 || curMedia) && cursor.bounds.size.height < 460) {
+      bubbleView = cursor;
+      hasMedia = curMedia;
+      if (found.count > 0) break;
     }
     cursor = cursor.superview;
   }
@@ -210,9 +385,78 @@ void RBMessageDeleteNoteTouch(id touchesObj, __unused id eventObj) {
   for (NSString *cand in found) {
     if (cand.length > best.length) best = cand;
   }
-  if (best.length) {
+
+  NSString *roleHint = @"";
+  NSString *aboveText = @"";
+  NSString *belowText = @"";
+  if (enclosingScroll) {
+    UIView *host = enclosingScroll.subviews.firstObject;
+    for (int peel = 0; peel < 4 && host && host.subviews.count == 1; peel++) {
+      UIView *only = host.subviews.firstObject;
+      if (only.subviews.count >= 2 && only.bounds.size.width >= enclosingScroll.bounds.size.width * 0.85) {
+        host = only;
+      } else {
+        break;
+      }
+    }
+    UIView *touchedRow = bubbleView;
+    while (touchedRow && touchedRow.superview && touchedRow.superview != host) {
+      touchedRow = touchedRow.superview;
+    }
+    if (touchedRow && touchedRow.superview == host) {
+      if (!hasMedia) {
+        int mVis = 0;
+        hasMedia = RBViewHasVisibleMedia(touchedRow, 0, &mVis);
+      }
+      CGRect tr = [touchedRow convertRect:touchedRow.bounds toView:win];
+      roleHint = tr.origin.x < (win.bounds.size.width * 0.25) ? @"assistant" : @"user";
+      NSMutableArray<NSDictionary *> *ordered = [NSMutableArray array];
+      for (UIView *sub in host.subviews) {
+        if (sub.hidden || sub.alpha <= 0.05) continue;
+        CGRect r = [sub convertRect:sub.bounds toView:win];
+        if (r.size.height < 20) continue;
+        NSString *t = RBBestVisibleTextInView(sub);
+        if (!t.length && sub != touchedRow) continue;
+        [ordered addObject:@{ @"view": sub, @"y": @(r.origin.y), @"text": t ?: @"" }];
+      }
+      [ordered sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        return [a[@"y"] compare:b[@"y"]];
+      }];
+      NSInteger idx = NSNotFound;
+      for (NSInteger k = 0; k < (NSInteger)ordered.count; k++) {
+        if (ordered[(NSUInteger)k][@"view"] == touchedRow) { idx = k; break; }
+      }
+      if (idx != NSNotFound) {
+        for (NSInteger u = idx - 1; u >= 0; u--) {
+          NSString *cand = ordered[(NSUInteger)u][@"text"];
+          if (cand.length) { aboveText = cand; break; }
+        }
+        for (NSInteger d = idx + 1; d < (NSInteger)ordered.count; d++) {
+          NSString *cand = ordered[(NSUInteger)d][@"text"];
+          if (cand.length) { belowText = cand; break; }
+        }
+      }
+    }
+  }
+  if (!roleHint.length && bubbleView) {
+    CGRect br = [bubbleView convertRect:bubbleView.bounds toView:win];
+    roleHint = br.origin.x < (win.bounds.size.width * 0.25) ? @"assistant" : @"user";
+  }
+
+  RBPokeSheetBurstPoll();
+
+  if (best.length || hasMedia) {
+    NSTimeInterval now = NSDate.date.timeIntervalSince1970;
     RBLastTouchedText = best;
-    RBLastTouchTimestamp = NSDate.date.timeIntervalSince1970;
+    RBLastTouchTimestamp = now;
+    RBLastTouchSnapshot = @{
+      @"text": best ?: @"",
+      @"hasMedia": @(hasMedia),
+      @"roleHint": roleHint ?: @"",
+      @"aboveText": aboveText ?: @"",
+      @"belowText": belowText ?: @"",
+      @"ts": @(now),
+    };
   }
 }
 
@@ -635,9 +879,9 @@ static UIScrollView *RBFindChatScrollViewInWindow(UIWindow *win) {
   root.backgroundColor = UIColor.clearColor;
   self.inlineRoot = root;
 
-  // Transparent passthrough layer holding visual checkbox circles in the left gutter
+  // Transparent passthrough layer holding visual checkbox circles in the left gutter, clipped cleanly between bars
   UIView *cbLayer = [[UIView alloc] initWithFrame:win.bounds];
-  cbLayer.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+  cbLayer.clipsToBounds = YES;
   cbLayer.userInteractionEnabled = NO;
   self.checkboxLayer = cbLayer;
   [root addSubview:cbLayer];
@@ -855,12 +1099,16 @@ static void RBStyleFloatingSandPill(UIView *v, CGFloat radius) {
       ? CGRectGetMaxY(self.topBar.frame)
       : 64.0;
   CGFloat minTopY = MAX(topBarMax, [sv convertRect:sv.bounds toView:win].origin.y);
+  CGRect clipFrame = CGRectMake(0.0, minTopY, win.bounds.size.width, MAX(0.0, barTopY - minTopY));
+  if (!CGRectEqualToRect(self.checkboxLayer.frame, clipFrame)) {
+    self.checkboxLayer.frame = clipFrame;
+  }
 
   NSMutableArray<UIView *> *nextViews = [NSMutableArray array];
   NSMutableArray<NSString *> *nextIds = [NSMutableArray array];
   NSMutableSet<NSString *> *usedIds = [NSMutableSet set];
 
-  NSMutableArray<NSDictionary *> *rawRows = [NSMutableArray array];
+  NSMutableArray<NSMutableDictionary *> *rawRows = [NSMutableArray array];
   for (UIView *row in host.subviews) {
     if (row.hidden || row.alpha <= 0.05) continue;
     CGRect r = [row convertRect:row.bounds toView:win];
@@ -869,7 +1117,9 @@ static void RBStyleFloatingSandPill(UIView *v, CGFloat radius) {
     int visited = 0;
     RBCollectVisibleStrings(row, parts, 0, &visited);
     NSString *joined = [parts componentsJoinedByString:@" "];
-    if (!joined.length) continue;
+    int mVisited = 0;
+    BOOL hasMedia = RBViewHasVisibleMedia(row, 0, &mVisited);
+    if (!joined.length && !hasMedia) continue;
 
     BOOL isLeft = NO;
     BOOL wasShifted = [[self.shiftedRows objectForKey:row] boolValue];
@@ -887,18 +1137,29 @@ static void RBStyleFloatingSandPill(UIView *v, CGFloat radius) {
     }
 
     CGRect visR = [row convertRect:row.bounds toView:win];
-    NSDictionary *matched = RBMessageDeleteMatchEntry(self.messages, joined, nil);
-    if (matched && ![usedIds containsObject:matched[@"id"]]) {
-      [usedIds addObject:matched[@"id"]];
-    } else {
-      matched = nil;
+    NSDictionary *matched = nil;
+    if (joined.length) {
+      NSDictionary *cand = RBMessageDeleteMatchEntry(self.messages, joined, isLeft ? @"assistant" : @"user");
+      if (cand && ![usedIds containsObject:cand[@"id"]]) {
+        // Defer duplicates to monotonic neighbor pass below; lock unique matches first
+        NSUInteger dupCount = 0;
+        for (NSDictionary *entry in self.messages) {
+          if (RBEntryMatchesLooseText(entry, joined)) dupCount++;
+        }
+        if (dupCount <= 1) {
+          matched = cand;
+          [usedIds addObject:cand[@"id"]];
+        }
+      }
     }
-    [rawRows addObject:@{
+    [rawRows addObject:[@{
       @"view": row,
       @"rect": [NSValue valueWithCGRect:visR],
-      @"text": joined,
+      @"text": joined ?: @"",
+      @"hasMedia": @(hasMedia),
+      @"roleHint": isLeft ? @"assistant" : @"user",
       @"match": matched ?: NSNull.null,
-    }];
+    } mutableCopy]];
   }
 
   [rawRows sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
@@ -909,23 +1170,57 @@ static void RBStyleFloatingSandPill(UIView *v, CGFloat radius) {
     return NSOrderedSame;
   }];
 
-  // Disambiguate duplicate rows bottom-up
+  // Pass 2 & 3: Monotonic bottom-up resolution (self.messages is newest-first: [0]=bottom, [N-1]=top)
+  NSInteger lowerBound = 0;
   for (NSInteger i = (NSInteger)rawRows.count - 1; i >= 0; i--) {
-    NSDictionary *item = rawRows[(NSUInteger)i];
-    if (item[@"match"] != NSNull.null) continue;
-    NSString *norm = RBNormalizeForMatch(item[@"text"]);
-    for (NSInteger j = (NSInteger)self.messages.count - 1; j >= 0; j--) {
+    NSMutableDictionary *item = rawRows[(NSUInteger)i];
+    if (item[@"match"] != NSNull.null) {
+      NSInteger foundIdx = (NSInteger)[self.messages indexOfObjectIdenticalTo:item[@"match"]];
+      if (foundIdx != NSNotFound) lowerBound = foundIdx + 1;
+      continue;
+    }
+    NSInteger upperBound = (NSInteger)self.messages.count - 1;
+    for (NSInteger k = i - 1; k >= 0; k--) {
+      id prevM = rawRows[(NSUInteger)k][@"match"];
+      if (prevM != NSNull.null) {
+        NSInteger pIdx = (NSInteger)[self.messages indexOfObjectIdenticalTo:prevM];
+        if (pIdx != NSNotFound) { upperBound = pIdx - 1; break; }
+      }
+    }
+
+    NSString *rowText = item[@"text"];
+    BOOL hasMedia = [item[@"hasMedia"] boolValue];
+    NSString *roleHint = item[@"roleHint"];
+    NSDictionary *bestCand = nil;
+    NSInteger bestScore = -1;
+    for (NSInteger j = MAX(0, lowerBound); j <= MIN(upperBound, (NSInteger)self.messages.count - 1); j++) {
       NSDictionary *cand = self.messages[(NSUInteger)j];
       NSString *cid = RBMessageDeleteSafeStr(cand[@"id"]);
       if (!cid.length || [usedIds containsObject:cid]) continue;
-      NSString *cn = RBNormalizeForMatch(cand[@"text"]);
-      if (cn.length && ([cn isEqualToString:norm] || [norm containsString:cn] || [cn containsString:norm])) {
-        [usedIds addObject:cid];
-        NSMutableDictionary *mut = [item mutableCopy];
-        mut[@"match"] = cand;
-        rawRows[(NSUInteger)i] = mut;
-        break;
+      NSInteger score = -1;
+      if (rowText.length && RBEntryMatchesLooseText(cand, rowText)) {
+        score = 800;
+      } else if (hasMedia) {
+        NSString *kind = RBMessageDeleteSafeStr(cand[@"kind"]);
+        if (RBMessageDeleteIsMediaSummaryText(cand[@"text"])) {
+          score = 650;
+        } else if ([kind isEqualToString:@"user-attachment"] || !RBMessageDeleteSafeStr(cand[@"text"]).length) {
+          score = 450;
+        }
       }
+      if (score < 0) continue;
+      if ([roleHint isEqualToString:cand[@"role"]]) score += 50;
+      if (score > bestScore) {
+        bestScore = score;
+        bestCand = cand;
+        if (score >= 850) break;
+      }
+    }
+    if (bestCand) {
+      [usedIds addObject:bestCand[@"id"]];
+      item[@"match"] = bestCand;
+      NSInteger chosenIdx = (NSInteger)[self.messages indexOfObjectIdenticalTo:bestCand];
+      if (chosenIdx != NSNotFound) lowerBound = chosenIdx + 1;
     }
   }
 
@@ -937,7 +1232,7 @@ static void RBStyleFloatingSandPill(UIView *v, CGFloat radius) {
     if (!mid.length) continue;
     CGRect r = [item[@"rect"] CGRectValue];
     CGFloat cy = r.size.height <= 64.0 ? CGRectGetMidY(r) : MIN(CGRectGetMaxY(r) - 18.0, r.origin.y + 24.0);
-    if (cy <= minTopY + 8 || cy >= barTopY - 10) continue;
+    CGFloat localCy = cy - minTopY;
 
     [nextViews addObject:item[@"view"]];
     [nextIds addObject:mid];
@@ -953,7 +1248,7 @@ static void RBStyleFloatingSandPill(UIView *v, CGFloat radius) {
       [self.checkboxLayer addSubview:cb];
     }
     cb.hidden = NO;
-    cb.frame = CGRectMake(12.0, cy - 11.0, 22.0, 22.0);
+    cb.frame = CGRectMake(12.0, localCy - 11.0, 22.0, 22.0);
     BOOL checked = [self.selectedIds containsObject:mid];
     if (checked) {
       cb.backgroundColor = RBThemePrimaryButton();
@@ -1105,6 +1400,7 @@ static void RBStyleFloatingSandPill(UIView *v, CGFloat radius) {
 @property(nonatomic, strong) UIView *injectedCard;
 @property(nonatomic, copy) NSString *agentId;
 @property(nonatomic, copy) NSString *touchedText;
+@property(nonatomic, copy) NSDictionary *touchSnapshot;
 @property(nonatomic, assign) UIEdgeInsets origContentInset;
 @property(nonatomic, assign) CGFloat cardHeight;
 @property(nonatomic, strong) CADisplayLink *displayLink;
@@ -1203,7 +1499,7 @@ static void RBDismissUpstreamSheetThen(UIWindow *sheetWin, void (^afterDismiss)(
   }
 }
 
-static void RBStartSingleDelete(NSString *agentId, NSString *touchedText) {
+static void RBStartSingleDelete(NSString *agentId, NSString *touchedText, NSDictionary *snapshot) {
   UIViewController *top = RBTopController();
   if (!top) return;
   RBHostRequest(@"POST", @"/local/messages/list", @{ @"agentId": agentId, @"limit": @200 }, 20.0, ^(NSInteger status, id json, NSError *error) {
@@ -1212,18 +1508,26 @@ static void RBStartSingleDelete(NSString *agentId, NSString *touchedText) {
       return;
     }
     NSArray<NSDictionary *> *msgs = RBMessageDeleteParseList(json);
-    NSDictionary *matched = RBMessageDeleteMatchEntry(msgs, touchedText, nil);
+    BOOL hasMedia = [snapshot[@"hasMedia"] boolValue];
+    NSDictionary *matched = RBMessageDeleteResolveTouchedEntry(
+      msgs,
+      touchedText,
+      hasMedia,
+      RBMessageDeleteSafeStr(snapshot[@"roleHint"]),
+      RBMessageDeleteSafeStr(snapshot[@"aboveText"]),
+      RBMessageDeleteSafeStr(snapshot[@"belowText"])
+    );
     if (!matched) {
-      if (RBActiveInlineManager) {
-        [RBActiveInlineManager exit];
-        RBActiveInlineManager = nil;
-      }
-      RBInlineMultiSelectManager *mgr = [[RBInlineMultiSelectManager alloc] initWithAgentId:agentId messages:msgs preselectId:nil];
-      if ([mgr enter]) RBActiveInlineManager = mgr;
+      // Never silently redirect a direct single-delete tap into multi-select mode.
+      RBShowMessageErrorSheet(
+        RBL(@"未定位到该消息", @"Couldn't locate message"),
+        RBL(@"未能匹配到对应的历史消息，请稍后重试或使用「多选」。", @"Could not match that message in history yet. Please try again or use Multi-select.")
+      );
       return;
     }
     NSString *msgId = matched[@"id"];
     NSString *preview = RBMessageDeleteSafeStr(matched[@"text"]);
+    if (!preview.length && hasMedia) preview = RBL(@"[图片/多媒体]", @"[Media]");
     NSString *clipped = preview.length > 140 ? [[preview substringToIndex:139] stringByAppendingString:@"…"] : preview;
     [RBMessageConfirmSheet presentFrom:RBTopController()
                                  title:RBL(@"删除这条消息？", @"Delete this message?")
@@ -1244,7 +1548,7 @@ static void RBStartSingleDelete(NSString *agentId, NSString *touchedText) {
   });
 }
 
-static void RBStartMultiSelect(NSString *agentId, NSString *touchedText) {
+static void RBStartMultiSelect(NSString *agentId, NSString *touchedText, NSDictionary *snapshot) {
   UIViewController *top = RBTopController();
   if (!top) return;
   RBHostRequest(@"POST", @"/local/messages/list", @{ @"agentId": agentId, @"limit": @200 }, 20.0, ^(NSInteger status, id json, NSError *error) {
@@ -1253,7 +1557,14 @@ static void RBStartMultiSelect(NSString *agentId, NSString *touchedText) {
       return;
     }
     NSArray<NSDictionary *> *msgs = RBMessageDeleteParseList(json);
-    NSDictionary *matched = RBMessageDeleteMatchEntry(msgs, touchedText, nil);
+    NSDictionary *matched = RBMessageDeleteResolveTouchedEntry(
+      msgs,
+      touchedText,
+      [snapshot[@"hasMedia"] boolValue],
+      RBMessageDeleteSafeStr(snapshot[@"roleHint"]),
+      RBMessageDeleteSafeStr(snapshot[@"aboveText"]),
+      RBMessageDeleteSafeStr(snapshot[@"belowText"])
+    );
     if (RBActiveInlineManager) {
       [RBActiveInlineManager exit];
       RBActiveInlineManager = nil;
@@ -1391,24 +1702,26 @@ static void RBStartMultiSelect(NSString *agentId, NSString *touchedText) {
 - (void)multiTapped {
   NSString *aid = self.agentId;
   NSString *txt = self.touchedText;
+  NSDictionary *snap = self.touchSnapshot;
   UIWindow *win = self.sheetWindow;
   RBSuppressAttachUntil = NSDate.date.timeIntervalSince1970 + 0.8;
   [self detach];
   if (RBActiveSheetAttachment == self) RBActiveSheetAttachment = nil;
   RBDismissUpstreamSheetThen(win, ^{
-    RBStartMultiSelect(aid, txt);
+    RBStartMultiSelect(aid, txt, snap);
   });
 }
 
 - (void)singleTapped {
   NSString *aid = self.agentId;
   NSString *txt = self.touchedText;
+  NSDictionary *snap = self.touchSnapshot;
   UIWindow *win = self.sheetWindow;
   RBSuppressAttachUntil = NSDate.date.timeIntervalSince1970 + 0.8;
   [self detach];
   if (RBActiveSheetAttachment == self) RBActiveSheetAttachment = nil;
   RBDismissUpstreamSheetThen(win, ^{
-    RBStartSingleDelete(aid, txt);
+    RBStartSingleDelete(aid, txt, snap);
   });
 }
 
@@ -1447,6 +1760,7 @@ static void RBPollUpstreamSheet(void) {
   if (!agentId.length) return;
   NSTimeInterval age = NSDate.date.timeIntervalSince1970 - RBLastTouchTimestamp;
   NSString *touched = (age <= 12.0) ? RBLastTouchedText : @"";
+  NSDictionary *snap = (age <= 12.0) ? RBLastTouchSnapshot : nil;
 
   RBSheetAttachment *att = [RBSheetAttachment new];
   att.sheetWindow = sheetWin;
@@ -1455,6 +1769,7 @@ static void RBPollUpstreamSheet(void) {
   att.reportCard = reportCard;
   att.agentId = agentId;
   att.touchedText = touched;
+  att.touchSnapshot = snap;
   [att attach];
   RBActiveSheetAttachment = att;
 }
@@ -1462,7 +1777,7 @@ static void RBPollUpstreamSheet(void) {
 void RBInstallMessageDelete(void) {
   dispatch_async(dispatch_get_main_queue(), ^{
     if (RBSheetPollTimer) return;
-    RBSheetPollTimer = [NSTimer scheduledTimerWithTimeInterval:0.18
+    RBSheetPollTimer = [NSTimer scheduledTimerWithTimeInterval:0.12
                                                        repeats:YES
                                                          block:^(__unused NSTimer *t) {
       RBPollUpstreamSheet();

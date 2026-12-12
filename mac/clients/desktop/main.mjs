@@ -988,6 +988,18 @@ ipcMain.handle('rokbot-local:group-list-agents', async event => {
   const reply = await gateway.command('listAgents', {}, AbortSignal.timeout(15000));
   return Array.isArray(reply) ? reply : (Array.isArray(reply?.agents) ? reply.agents : []);
 });
+ipcMain.handle('rokbot-local:group-members-set', (event, payload) => {
+  if (!trusted(event, mainWindow) || !gateway) throw new Error('Unexpected renderer');
+  const id = typeof payload?.id === 'string' ? payload.id.trim() : '';
+  if (!id || id.length > 128) throw new Error('Invalid Bot id');
+  const rawMembers = Array.isArray(payload?.memberAgentIds) ? payload.memberAgentIds : null;
+  if (!rawMembers) throw new Error('Invalid member list');
+  const memberAgentIds = [...new Set(rawMembers.map(item => (typeof item === 'string' ? item.trim() : '')).filter(Boolean))];
+  if (memberAgentIds.length < 1 || memberAgentIds.length > 6 || memberAgentIds.some(m => m.length > 128)) {
+    throw new Error('Invalid member list');
+  }
+  return gateway.command('setGroupMembers', { id, memberAgentIds }, AbortSignal.timeout(20000));
+});
 ipcMain.handle('rokbot-local:group-create', (event, payload) => {
   if (!trusted(event, mainWindow) || !gateway) throw new Error('Unexpected renderer');
   if (payload?.name !== undefined && typeof payload.name !== 'string') throw new Error('Invalid group name');

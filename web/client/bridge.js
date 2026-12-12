@@ -450,12 +450,15 @@ officialPreload(name => {
 installWebviewFrames({ hostOrigin: () => server, vncOrigin: androidBoot.vncOrigin, tailcat: () => connection.tailcat === true, desktopTicket: gateway.desktopTicket });
 globalThis.__rokbotProfile = Object.freeze({
   getAgent: id => gateway.command('getAgent', { id }),
+  listAgents: () => gateway.command('listAgents', {}),
+  setGroupMembers: (id, memberAgentIds) => gateway.command('setGroupMembers', { id, memberAgentIds }),
   setNotify: (id, isEnabled) => gateway.command('setAgentNotifyOnUpdates', { id, isEnabled }),
   // Routines are the Host's automations; `getAgentWorkflows` lists the Bot's skills.
   getAutomations: id => gateway.command('getAgentAutomations', { id }),
   getModelConfig: () => modelBridge.getModelConfig(),
   getUsage: id => modelBridge.getUsage(id ? { report: { range: 'today', agent: id, limit: 0 } } : {}),
   openSettings: () => emit('open-settings', {}),
+  openAgent,
 });
 installLayoutFixes();
 globalThis.RokBotBrandText?.installBrandTextRebrand?.({ document });
@@ -599,6 +602,9 @@ globalThis.RokBotBotProfile?.installBotProfile?.({
   window,
   locale,
   getViewingAgentId: () => viewingAgentId,
+  listAgents: () => gateway.command('listAgents', {}),
+  setGroupMembers: (id, memberAgentIds) => gateway.command('setGroupMembers', { id, memberAgentIds }),
+  openAgent,
   usage: () => modelBridge.getUsage({}),
   modelConfig: () => modelBridge.getModelConfig(),
   connection: () => window.localBot.connectionStatus(),

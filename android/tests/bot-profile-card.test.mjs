@@ -73,6 +73,14 @@ test('All 4 OkHttp interceptors route https://rokbot.local/bot/* via BotProfileC
   assert.ok(!boot.includes('BotProfileModelOverlay.onReactResumed'), 'duplicate bottom BotProfileModelOverlay retired');
   assert.ok(boot.includes('getActiveActivity()'), 'RokBotBootstrap exposes getActiveActivity()');
   assert.ok(boot.includes('hasUsageSubtitleInRow'), 'RokBotBootstrap skips Usage tap hijack when row has subtitle');
+  assert.ok(boot.includes('BotProfileCardBridge.prewarmSharedCaches('), 'RokBotBootstrap prewarms shared Model & Proactive caches');
+  assert.ok(boot.includes('BotProfileCardBridge.prewarmAgentProfile('), 'RokBotBootstrap prewarms active Bot profile');
+
+  const router = fs.readFileSync(path.join(SRC, 'GatewayEndpointRouter.java'), 'utf8');
+  assert.ok(router.includes('BotProfileCardBridge.prewarmAgentProfile('), 'GatewayEndpointRouter prewarms Bot profile on agent chat traffic');
+
+  assert.ok(bridgeSrc.includes('PROFILE_STALE_USABLE_TTL_MS'), 'BotProfileCardBridge supports stale-while-revalidate');
+  assert.ok(bridgeSrc.includes('invalidateAgentFreshness('), 'BotProfileCardBridge invalidates agent cache on settings action');
 
   const models = fs.readFileSync(path.join(SRC, 'ModelsActivity.java'), 'utf8');
   assert.ok(models.includes('BotProfileCardBridge.invalidateCache()'), 'ModelsActivity invalidates card cache on save');

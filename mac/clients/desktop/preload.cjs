@@ -51,6 +51,7 @@ contextBridge.exposeInMainWorld('localBot', {
     return () => ipcRenderer.removeListener('rokbot-local:plugins-changed', listener);
   },
   listAgents: () => ipcRenderer.invoke('rokbot-local:group-list-agents'),
+  setGroupMembers: (id, memberAgentIds) => ipcRenderer.invoke('rokbot-local:group-members-set', { id, memberAgentIds }),
   getModelConfig: () => ipcRenderer.invoke('rokbot-local:model-get'),
   getUsage: payload => ipcRenderer.invoke('rokbot-local:usage', payload),
   updateModelConfig: payload => ipcRenderer.invoke('rokbot-local:model-put', payload),

@@ -1093,6 +1093,59 @@ function buildRosterLookupCaptureBody(hbc, anchor) {
   return a.finish();
 }
 
+/**
+ * Replaces `ProfileIndexRows` so `subject.kind === 'group'` renders `NotificationsToggle`
+ * right under `IndexSections` (matching `BotIndexRows`), while keeping `bot`/`team-bot` unchanged.
+ */
+function buildProfileIndexRowsBody(hbc, anchors) {
+  const a = new HbcAsm(hbc);
+  a.loadConstUndefined(0);
+  a.loadParam(1, 1);
+  a.getById(2, 1, 'agent');
+  a.getById(3, 1, 'subject');
+  a.getParentEnvironment(4, 0);
+  a.loadFromEnvironment(5, 4, anchors.pirJsxEnvSlot);
+  a.getById(6, 5, 'jsx');
+  a.getById(7, 3, 'kind');
+  a.loadConstString(8, 'group');
+  a.jStrictEqualLong('isGroup', 7, 8);
+
+  // Non-group: <BotIndexRows agent={agent} subject={subject} />
+  a.loadFromEnvironment(9, 4, anchors.pirBotIndexRowsEnvSlot);
+  a.newObject(10);
+  a.defineOwnById(10, 2, 'agent');
+  a.defineOwnById(10, 3, 'subject');
+  a.call3(11, 6, 0, 9, 10);
+  a.ret(11);
+
+  // Group: <IndexSections sections={ProfileIndex.sections({ subject })} agent={agent} subject={subject}>
+  //          <NotificationsToggle agent={agent} />
+  //        </IndexSections>
+  a.label('isGroup');
+  a.loadFromEnvironment(9, 4, anchors.pirProfileIndexEnvSlot);
+  a.getById(10, 9, 'ProfileIndex');
+  a.getById(11, 10, 'sections');
+  a.newObject(12);
+  a.defineOwnById(12, 3, 'subject');
+  a.call2(12, 11, 10, 12);
+
+  a.loadFromEnvironment(13, 4, anchors.pirNotificationsToggleEnvSlot);
+  a.getById(14, 13, 'NotificationsToggle');
+  a.newObject(15);
+  a.defineOwnById(15, 2, 'agent');
+  a.call3(15, 6, 0, 14, 15);
+
+  a.loadFromEnvironment(9, 4, anchors.pirIndexSectionsEnvSlot);
+  a.newObject(10);
+  a.defineOwnById(10, 12, 'sections');
+  a.defineOwnById(10, 2, 'agent');
+  a.defineOwnById(10, 3, 'subject');
+  a.defineOwnById(10, 15, 'children');
+  a.call3(11, 6, 0, 9, 10);
+  a.ret(11);
+  return a.finish();
+}
+
 function emitIsAsciiWord(a, rCode, rCmp, isWordLabel, notWordLabel, includeUnderscore) {
   a.loadConstNumber(rCmp, 48);
   a.jLessLong(notWordLabel, rCode, rCmp);
@@ -1684,6 +1737,160 @@ export function discoverHbcAnchors(origBuf) {
     'MentionMenu'
   );
 
+  // Rewrite `?anon_0_setGroupMembers` from identity.setGrokBotRoomMembers({ agentId, memberAgentIds })
+  // to gateway.setGroupMembers(id, memberAgentIds) so adding/removing Bots in a Group Chat routes to Host.
+  const setGroupMembersAnon = findUniqueFunction(
+    hbc,
+    '?anon_0_setGroupMembers',
+    fn => {
+      const s = functionStrings(hbc, fn);
+      return s.has('identity') && s.has('setGrokBotRoomMembers');
+    },
+    '?anon_0_setGroupMembers'
+  );
+  const sgmInsns = decodeFunction(hbc.buf, setGroupMembersAnon);
+  const isPropRead = (ins, prop) =>
+    (ins.name === 'GetById' || ins.name === 'GetByIdLong' || ins.name === 'GetByIdShort')
+    && hbc.strings[ins.operands[ins.operands.length - 1]] === prop;
+  let setGroupMembersPatch = null;
+  for (let i = 0; i + 5 < sgmInsns.length; i++) {
+    const i0 = sgmInsns[i];
+    const i1 = sgmInsns[i + 1];
+    const i2 = sgmInsns[i + 2];
+    const i3 = sgmInsns[i + 3];
+    const i4 = sgmInsns[i + 4];
+    const i5 = sgmInsns[i + 5];
+    if (!isPropRead(i0, 'identity') || !isPropRead(i1, 'setGrokBotRoomMembers')) continue;
+    if (!i2.name.startsWith('NewObjectWithBuffer')) continue;
+    if (i3.name !== 'PutOwnBySlotIdx' || i4.name !== 'PutOwnBySlotIdx' || i5.name !== 'Call2') continue;
+    if (i1.operands[1] !== i0.operands[0] || i3.operands[0] !== i2.operands[0] || i4.operands[0] !== i2.operands[0]) continue;
+    if (i5.operands[1] !== i1.operands[0] || i5.operands[2] !== i0.operands[0] || i5.operands[3] !== i2.operands[0]) continue;
+    const span = (i5.abs + i5.size) - i0.abs;
+    const gatewaySid = requireStringId(hbc, 'gateway');
+    const setGroupSid = requireStringId(hbc, 'setGroupMembers');
+    const encodeIdOp = (dst, obj, cache, sid) => {
+      const b = Buffer.alloc(sid < 65536 ? 6 : 8);
+      b[0] = sid < 65536 ? HBC98_OPCODES.GetById : HBC98_OPCODES.GetByIdLong;
+      b[1] = dst; b[2] = obj; b[3] = cache;
+      if (sid < 65536) b.writeUInt16LE(sid, 4); else b.writeUInt32LE(sid, 4);
+      return b;
+    };
+    const core = Buffer.concat([
+      encodeIdOp(i0.operands[0], i0.operands[1], i0.operands[2], gatewaySid),
+      encodeIdOp(i1.operands[0], i1.operands[1], i1.operands[2], setGroupSid),
+      Buffer.from([
+        HBC98_OPCODES.Call3,
+        i5.operands[0],
+        i1.operands[0],
+        i0.operands[0],
+        i3.operands[1],
+        i4.operands[1],
+      ]),
+    ]);
+    const rem = span - core.length;
+    if (rem < 0 || rem === 1) {
+      throw new Error(`Cannot fit gateway.setGroupMembers call (${core.length}B) into ${span}B`);
+    }
+    const nopReg = Math.max(i0.operands[0], i0.operands[1], i1.operands[0], i3.operands[1], i4.operands[1], i5.operands[0]) + 1;
+    const pads = [];
+    if (rem % 2 === 1) pads.push(Buffer.from([HBC98_OPCODES.Mov, nopReg, nopReg]));
+    const undefPairs = Math.floor((rem - (rem % 2 === 1 ? 3 : 0)) / 2);
+    for (let k = 0; k < undefPairs; k++) pads.push(Buffer.from([HBC98_OPCODES.LoadConstUndefined, nopReg]));
+    const patchBytes = Buffer.concat([core, ...pads]);
+    if (patchBytes.length !== span) throw new Error(`setGroupMembers patch length ${patchBytes.length} !== ${span}`);
+    setGroupMembersPatch = {
+      index: setGroupMembersAnon.index,
+      name: setGroupMembersAnon.name,
+      offset: setGroupMembersAnon.offset,
+      bytecodeSize: setGroupMembersAnon.bytecodeSize,
+      abs: i0.abs,
+      span,
+      bytes: patchBytes,
+    };
+    break;
+  }
+  if (!setGroupMembersPatch) {
+    throw new Error('Could not locate identity.setGrokBotRoomMembers call sequence in ?anon_0_setGroupMembers');
+  }
+
+  // Group Chat notifications toggle in `ProfileIndexRows`
+  const profileIndexRows = findUniqueFunction(
+    hbc,
+    'ProfileIndexRows',
+    fn => {
+      const s = functionStrings(hbc, fn);
+      return ['group', 'ProfileIndex', 'sections'].every(k => s.has(k));
+    },
+    'ProfileIndexRows'
+  );
+  const botIndexRows = findUniqueFunction(
+    hbc,
+    'BotIndexRows',
+    fn => {
+      const s = functionStrings(hbc, fn);
+      return ['BotApprovalsGroup', 'NotificationsToggle'].every(k => s.has(k));
+    },
+    'BotIndexRows'
+  );
+  const pirInsns = decodeFunction(hbc.buf, profileIndexRows);
+  const pirGetParent = pirInsns.find(i => i.name === 'GetParentEnvironment');
+  if (!pirGetParent) throw new Error('Could not find GetParentEnvironment in ProfileIndexRows');
+  const pirEnvReg = pirGetParent.operands[0];
+  let pirJsxEnvSlot = null;
+  let pirProfileIndexEnvSlot = null;
+  let pirBotIndexRowsEnvSlot = null;
+  let pirIndexSectionsEnvSlot = null;
+  for (let i = 0; i + 1 < pirInsns.length; i++) {
+    const ins = pirInsns[i];
+    if (ins.name === 'LoadFromEnvironment' && ins.operands[1] === pirEnvReg) {
+      const next = pirInsns[i + 1];
+      if (isPropRead(next, 'jsx') && next.operands[1] === ins.operands[0]) {
+        pirJsxEnvSlot = ins.operands[2];
+      } else if (isPropRead(next, 'ProfileIndex') && next.operands[1] === ins.operands[0]) {
+        pirProfileIndexEnvSlot = ins.operands[2];
+      }
+    }
+    if (ins.name === 'Call3') {
+      const compReg = ins.operands[3];
+      for (let j = i - 1; j >= 0; j--) {
+        const prev = pirInsns[j];
+        if (prev.operands[0] === compReg) {
+          if (prev.name === 'LoadFromEnvironment' && prev.operands[1] === pirEnvReg) {
+            if (pirBotIndexRowsEnvSlot === null) pirBotIndexRowsEnvSlot = prev.operands[2];
+            else pirIndexSectionsEnvSlot = prev.operands[2];
+          }
+          break;
+        }
+      }
+    }
+  }
+  const birInsns = decodeFunction(hbc.buf, botIndexRows);
+  const birGetParent = birInsns.find(i => i.name === 'GetParentEnvironment');
+  if (!birGetParent) throw new Error('Could not find GetParentEnvironment in BotIndexRows');
+  const birEnvReg = birGetParent.operands[0];
+  let pirNotificationsToggleEnvSlot = null;
+  for (let i = 0; i + 1 < birInsns.length; i++) {
+    const ins = birInsns[i];
+    if (ins.name === 'LoadFromEnvironment' && ins.operands[1] === birEnvReg) {
+      const next = birInsns[i + 1];
+      if (isPropRead(next, 'NotificationsToggle') && next.operands[1] === ins.operands[0]) {
+        pirNotificationsToggleEnvSlot = ins.operands[2];
+        break;
+      }
+    }
+  }
+  if (
+    pirJsxEnvSlot === null || pirProfileIndexEnvSlot === null
+    || pirBotIndexRowsEnvSlot === null || pirIndexSectionsEnvSlot === null
+    || pirNotificationsToggleEnvSlot === null
+  ) {
+    throw new Error(
+      `Missing ProfileIndexRows/BotIndexRows env slots (jsx=${pirJsxEnvSlot}, `
+      + `ProfileIndex=${pirProfileIndexEnvSlot}, BotIndexRows=${pirBotIndexRowsEnvSlot}, `
+      + `IndexSections=${pirIndexSectionsEnvSlot}, NotificationsToggle=${pirNotificationsToggleEnvSlot})`
+    );
+  }
+
   const anchors = {
     canRecord: findUniqueFunction(hbc, 'canRecord', fn => functionStrings(hbc, fn).has('identity'), 'canRecord'),
     record: findUniqueFunction(hbc, 'record', fn => {
@@ -1731,6 +1938,13 @@ export function discoverHbcAnchors(origBuf) {
     agentMentionsSplitPlain,
     linkifiedTextMentionGateJump,
     mentionMenu,
+    setGroupMembersPatch,
+    profileIndexRows,
+    pirJsxEnvSlot,
+    pirProfileIndexEnvSlot,
+    pirBotIndexRowsEnvSlot,
+    pirIndexSectionsEnvSlot,
+    pirNotificationsToggleEnvSlot,
   };
 
   return { hbc, anchors };
@@ -2110,9 +2324,11 @@ export function buildAndroidHbcRecipes(origBuf) {
 
   const rosterCaptureBody = buildRosterLookupCaptureBody(hbc, anchors.useRosterLookup);
   const splitPlainBody = buildAgentMentionsSplitPlainBody(hbc);
+  const profileIndexRowsBody = buildProfileIndexRowsBody(hbc, anchors);
   const postLfhBase = lfhCursor;
   const rosterCaptureOff = postLfhBase;
   const splitPlainOff = rosterCaptureOff + rosterCaptureBody.bytecode.length;
+  const profileIndexRowsOff = splitPlainOff + splitPlainBody.bytecode.length;
 
   const gatewayBuf = Buffer.concat([
     origBuf.subarray(0, tailBase),
@@ -2128,6 +2344,7 @@ export function buildAndroidHbcRecipes(origBuf) {
     ...newLfhs,
     rosterCaptureBody.bytecode,
     splitPlainBody.bytecode,
+    profileIndexRowsBody.bytecode,
     Buffer.alloc(FOOTER_SIZE),
   ]);
   applyCommonUnpairedEdits(gatewayBuf);
@@ -2221,10 +2438,12 @@ export function buildAndroidHbcRecipes(origBuf) {
     }
   }
 
-  // Gateway-only group `@bot` mentions & unified native MentionMenu replacement
+  // Gateway-only group `@bot` mentions, unified native MentionMenu, gateway.setGroupMembers & Group NotificationsToggle
+  anchors.setGroupMembersPatch.bytes.copy(gatewayBuf, anchors.setGroupMembersPatch.abs);
   for (const [fn, body, bodyOff] of [
     [anchors.useRosterLookup, rosterCaptureBody, rosterCaptureOff],
     [anchors.agentMentionsSplitPlain, splitPlainBody, splitPlainOff],
+    [anchors.profileIndexRows, profileIndexRowsBody, profileIndexRowsOff],
   ]) {
     if (!fn.overflow) {
       throw new Error(`Expected ${fn.name} fn#${fn.index} to already use a LargeFuncHeader`);

@@ -126,6 +126,50 @@ public class VerifyMsgDelete {
         MessageDeleteHelper.MessageEntry sub = MessageDeleteHelper.matchMessageEntry(parsed, "Production health checks");
         check(sub != null && "e2".equals(sub.id), "Unique prefix/substring must hit e2");
 
+        // Rich touch-target resolution & pure-media checkbox row assignment (newest-first, like /local/messages/list)
+        JSONArray richArr = new JSONArray();
+        richArr.put(new JSONObject().put("id", "r5").put("kind", "send-message").put("role", "assistant").put("text", "OK").put("timestampMs", 500L));
+        richArr.put(new JSONObject().put("id", "r4").put("kind", "message").put("role", "user").put("text", "Second question").put("timestampMs", 400L));
+        richArr.put(new JSONObject().put("id", "r3").put("kind", "user-attachment").put("role", "user").put("text", "[图片]").put("timestampMs", 300L));
+        richArr.put(new JSONObject().put("id", "r2").put("kind", "send-message").put("role", "assistant").put("text", "OK").put("timestampMs", 200L));
+        richArr.put(new JSONObject().put("id", "r1").put("kind", "message").put("role", "user").put("text", "First question").put("timestampMs", 100L));
+        List<MessageDeleteHelper.MessageEntry> richParsed = MessageDeleteHelper.parseMessages(richArr);
+
+        List<MessageDeleteHelper.ChatRowHit> rows = java.util.Arrays.asList(
+            new MessageDeleteHelper.ChatRowHit(null, null, null, "First question", false, false),
+            new MessageDeleteHelper.ChatRowHit(null, null, null, "OK", true, false),
+            new MessageDeleteHelper.ChatRowHit(null, null, null, "", false, true),
+            new MessageDeleteHelper.ChatRowHit(null, null, null, "Second question", false, false),
+            new MessageDeleteHelper.ChatRowHit(null, null, null, "OK", true, false)
+        );
+        MessageDeleteHelper.TouchTargetSnapshot snapOk2 = new MessageDeleteHelper.TouchTargetSnapshot(
+            "OK", true, false, "Second question", "", rows, 4);
+        MessageDeleteHelper.MessageEntry singleOk2 = MessageDeleteHelper.resolveSingleTouchedEntry(richParsed, snapOk2);
+        check(singleOk2 != null && "r5".equals(singleOk2.id), "Duplicate OK with Second question above must hit r5 directly");
+
+        MessageDeleteHelper.TouchTargetSnapshot snapOk1 = new MessageDeleteHelper.TouchTargetSnapshot(
+            "OK", true, false, "First question", "", rows, 1);
+        MessageDeleteHelper.MessageEntry singleOk1 = MessageDeleteHelper.resolveSingleTouchedEntry(richParsed, snapOk1);
+        check(singleOk1 != null && "r2".equals(singleOk1.id), "Duplicate OK at row 1 must hit r2 directly");
+
+        MessageDeleteHelper.TouchTargetSnapshot snapMedia = new MessageDeleteHelper.TouchTargetSnapshot(
+            "", false, true, "OK", "Second question", rows, 2);
+        MessageDeleteHelper.MessageEntry singleMedia = MessageDeleteHelper.resolveSingleTouchedEntry(richParsed, snapMedia);
+        check(singleMedia != null && "r3".equals(singleMedia.id), "Pure media touch snapshot must hit r3 ([图片]) directly");
+
+        List<MessageDeleteHelper.MessageEntry> resolvedRows = MessageDeleteHelper.resolveEntriesForVisibleRows(richParsed, rows);
+        check(resolvedRows.size() == 5, "Must resolve all 5 visible rows");
+        check("r1".equals(resolvedRows.get(0).id), "Row 0 must resolve r1");
+        check("r2".equals(resolvedRows.get(1).id), "Row 1 duplicate OK must resolve r2");
+        check("r3".equals(resolvedRows.get(2).id), "Row 2 pure media must resolve r3");
+        check("r4".equals(resolvedRows.get(3).id), "Row 3 must resolve r4");
+        check("r5".equals(resolvedRows.get(4).id), "Row 4 duplicate OK must resolve r5");
+
+        MessageDeleteHelper.TouchTargetSnapshot missingSnap = new MessageDeleteHelper.TouchTargetSnapshot(
+            "nonexistent-xyz-999", false, false, "", "", rows, -1);
+        check(MessageDeleteHelper.resolveSingleTouchedEntry(richParsed, missingSnap) == null,
+            "Unmatched single touch must return null instead of guessing wrong row");
+
         System.out.println("MSG_DELETE_JVM_OK");
     }
 }
@@ -152,6 +196,7 @@ test('Android RokBotBootstrap, HostApiClient, and MessageDeleteSheet wire chat m
   const api = fs.readFileSync(path.join(SRC, 'HostApiClient.java'), 'utf8');
   const sheet = fs.readFileSync(path.join(SRC, 'MessageDeleteSheet.java'), 'utf8');
   assert.match(boot, /MessageDeleteSheet\.onReactResumed/);
+  assert.match(boot, /MessageDeleteSheet\.pokeBurstWatch/);
   assert.match(boot, /MessageDeleteHelper\.onChatTouchDown/);
   assert.match(boot, /MessageDeleteSheet\.shouldInterceptChatTap/);
   assert.match(boot, /MessageDeleteSheet\.handleBackPressed/);
@@ -167,6 +212,11 @@ test('Android RokBotBootstrap, HostApiClient, and MessageDeleteSheet wire chat m
   assert.match(sheet, /msg_delete_confirm_dialog/);
   assert.match(sheet, /CursorIcons16-Regular\.ttf/);
   assert.match(sheet, /showSandConfirmModal/);
+  assert.match(sheet, /pokeBurstWatch/);
+  assert.match(sheet, /canvas\.clipRect/);
+  assert.match(sheet, /scheduleA11yRebuild/);
+  const singleMethod = sheet.slice(sheet.indexOf('onDeleteSingleClicked()'), sheet.indexOf('onSelectMultiClicked()'));
+  assert.ok(!singleMethod.includes('enterInlineMultiSelect'), 'Single delete must not fall back into multi-select');
   assert.doesNotMatch(sheet, /AlertDialog/);
   assert.doesNotMatch(sheet, /ActionDockDialog|MultiSelectDialog/);
 });

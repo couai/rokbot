@@ -135,7 +135,13 @@
     return best;
   }
 
-  function resolveMessageIdFromRow({ rowKey = '', text = '', role = '' } = {}, messages = []) {
+  const isMediaTextSummary = s => {
+    const t = safeStr(s);
+    return t === '[图片]' || t === '[视频]' || t === '[语音]' || t === '[附件]' || t === '[消息]'
+      || t.startsWith('[图片] ') || t.startsWith('[附件] ');
+  };
+
+  function resolveMessageIdFromRow({ rowKey = '', text = '', role = '', hasMedia = false } = {}, messages = []) {
     const list = Array.isArray(messages) ? messages : [];
     const byId = new Map();
     for (const m of list) {
@@ -146,6 +152,12 @@
     }
     const matched = matchMessageEntry(list, text, role);
     if (matched) return matched;
+    if (hasMedia) {
+      const cleanRole = safeStr(role);
+      const mediaCand = list.find(m => (!cleanRole || m.role === cleanRole) && isMediaTextSummary(m.text))
+        || list.find(m => isMediaTextSummary(m.text));
+      if (mediaCand) return mediaCand;
+    }
     const rawKey = safeStr(rowKey);
     return rawKey ? { id: rawKey, role: safeStr(role), text: safeStr(text) } : null;
   }
@@ -451,13 +463,16 @@ html[data-theme*="dark"] .rokbot-msg-select-bar,
     };
 
     const extractRowInfo = rowEl => {
-      if (!rowEl) return { rowKey: '', role: '', text: '' };
+      if (!rowEl) return { rowKey: '', role: '', text: '', hasMedia: false };
       const keyHolder = rowEl.hasAttribute?.('data-row-key') ? rowEl : rowEl.querySelector?.('[data-row-key]');
       const rowKey = safeStr(keyHolder?.getAttribute?.('data-row-key') || rowEl.dataset?.rowKey);
       const roleEl = rowEl.hasAttribute?.('data-role') ? rowEl : rowEl.querySelector?.('[data-role]');
       const role = safeStr(roleEl?.getAttribute?.('data-role') || roleEl?.dataset?.role);
       const text = safeStr(rowEl.innerText || rowEl.textContent);
-      return { rowKey, role, text };
+      const hasMedia = Boolean(
+        rowEl.querySelector?.('img, video, audio, [data-component*="image"], [data-component*="media"], [data-component*="attachment"]')
+      );
+      return { rowKey, role, text, hasMedia };
     };
 
     const activeAgent = () => {

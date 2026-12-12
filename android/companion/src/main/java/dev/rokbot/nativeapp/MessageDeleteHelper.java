@@ -17,9 +17,11 @@ import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -87,18 +89,47 @@ final class MessageDeleteHelper {
         final Rect bubbleRect;
         final String text;
         final boolean isLeftSide;
+        final boolean hasMedia;
 
         ChatRowHit(View rowView, Rect screenRect, Rect bubbleRect, String text, boolean isLeftSide) {
+            this(rowView, screenRect, bubbleRect, text, isLeftSide, false);
+        }
+
+        ChatRowHit(View rowView, Rect screenRect, Rect bubbleRect, String text, boolean isLeftSide, boolean hasMedia) {
             this.rowView = rowView;
             this.screenRect = screenRect;
             this.bubbleRect = bubbleRect;
-            this.text = text;
+            this.text = text != null ? text : "";
             this.isLeftSide = isLeftSide;
+            this.hasMedia = hasMedia;
+        }
+    }
+
+    static final class TouchTargetSnapshot {
+        final String text;
+        final boolean isLeftSide;
+        final boolean hasMedia;
+        final String aboveText;
+        final String belowText;
+        final List<ChatRowHit> visibleRows;
+        final int touchedRowIndex;
+
+        TouchTargetSnapshot(String text, boolean isLeftSide, boolean hasMedia,
+                            String aboveText, String belowText,
+                            List<ChatRowHit> visibleRows, int touchedRowIndex) {
+            this.text = text != null ? text : "";
+            this.isLeftSide = isLeftSide;
+            this.hasMedia = hasMedia;
+            this.aboveText = aboveText != null ? aboveText : "";
+            this.belowText = belowText != null ? belowText : "";
+            this.visibleRows = visibleRows != null ? visibleRows : Collections.emptyList();
+            this.touchedRowIndex = touchedRowIndex;
         }
     }
 
     private static volatile String sActiveAgentId = "";
     private static volatile String sLastTouchedText = "";
+    private static volatile TouchTargetSnapshot sLastTouchSnapshot = null;
     private static volatile long sLastTouchAtMs = 0L;
 
     private static final long TOUCH_CAPTURE_TTL_MS = 12_000L;
@@ -132,16 +163,65 @@ final class MessageDeleteHelper {
         return sLastTouchedText != null ? sLastTouchedText : "";
     }
 
+    static TouchTargetSnapshot lastTouchSnapshot() {
+        if (System.currentTimeMillis() - sLastTouchAtMs > TOUCH_CAPTURE_TTL_MS) {
+            return null;
+        }
+        return sLastTouchSnapshot;
+    }
+
     static void clearLastTouchedText() {
         sLastTouchedText = "";
+        sLastTouchSnapshot = null;
         sLastTouchAtMs = 0L;
     }
 
     static void onChatTouchDown(Activity activity, View decor, float rawX, float rawY) {
         if (activity == null || decor == null) return;
         if (RokBotBootstrap.findSingleChatComposerInput(activity, decor) == null) return;
+        MessageDeleteSheet.pokeBurstWatch();
+        float density = RokBotBootstrap.resolveDensity(decor);
+        android.widget.ScrollView chatScroll = findChatScrollView(activity, decor);
         String captured = captureMessageTextAtPoint(decor, rawX, rawY);
+
+        TouchTargetSnapshot snapshot = null;
+        if (chatScroll != null) {
+            List<ChatRowHit> visibleRows = collectVisibleChatRows(chatScroll, decor.getHeight(), density);
+            int touchedIdx = -1;
+            int ry = Math.round(rawY);
+            int rx = Math.round(rawX);
+            for (int i = 0; i < visibleRows.size(); i++) {
+                Rect r = visibleRows.get(i).screenRect;
+                if (r != null && ry >= r.top && ry <= r.bottom && rx >= r.left && rx <= r.right) {
+                    touchedIdx = i;
+                    break;
+                }
+            }
+            if (touchedIdx < 0) {
+                for (int i = 0; i < visibleRows.size(); i++) {
+                    Rect br = visibleRows.get(i).bubbleRect;
+                    if (br != null && ry >= br.top - Math.round(6f * density) && ry <= br.bottom + Math.round(6f * density)) {
+                        touchedIdx = i;
+                        break;
+                    }
+                }
+            }
+            if (touchedIdx >= 0) {
+                ChatRowHit hit = visibleRows.get(touchedIdx);
+                String rowText = !hit.text.isEmpty() ? hit.text : captured;
+                String above = touchedIdx > 0 ? visibleRows.get(touchedIdx - 1).text : "";
+                String below = touchedIdx + 1 < visibleRows.size() ? visibleRows.get(touchedIdx + 1).text : "";
+                if (captured.isEmpty()) captured = rowText;
+                snapshot = new TouchTargetSnapshot(
+                        rowText, hit.isLeftSide, hit.hasMedia, above, below, visibleRows, touchedIdx);
+            }
+        }
+        if (snapshot == null && !captured.isEmpty()) {
+            snapshot = new TouchTargetSnapshot(captured, rawX < decor.getWidth() * 0.5f, false, "", "", null, -1);
+        }
+
         sLastTouchedText = captured;
+        sLastTouchSnapshot = snapshot;
         sLastTouchAtMs = System.currentTimeMillis();
     }
 
@@ -657,14 +737,125 @@ final class MessageDeleteHelper {
         }
     }
 
+    private static boolean isMediaViewCandidate(View v, Rect r, float density) {
+        if (v == null || r == null) return false;
+        float dpW = r.width() / density;
+        float dpH = r.height() / density;
+        if (dpW < 40f || dpH < 36f) return false;
+        if (v instanceof android.widget.ImageView
+                || v instanceof android.view.TextureView
+                || v instanceof android.view.SurfaceView) {
+            // Exclude small square bot avatars (typically 28-36dp) and full-screen backdrops.
+            if (dpW <= 38f && dpH <= 38f) return false;
+            return dpW <= 420f && dpH <= 640f;
+        }
+        String cls = v.getClass().getName().toLowerCase(Locale.US);
+        if (cls.contains("image") || cls.contains("video") || cls.contains("media") || cls.contains("player") || cls.contains("lottie")) {
+            if (dpW <= 38f && dpH <= 38f) return false;
+            return dpW <= 420f && dpH <= 640f;
+        }
+        return false;
+    }
+
+    private static void collectMediaBounds(View v, float density, Rect outUnion, int depth, int[] visited) {
+        if (v == null || depth > 14 || visited[0] >= 80 || v.getVisibility() != View.VISIBLE || v.getAlpha() <= 0.05f) {
+            return;
+        }
+        visited[0]++;
+        Rect r = getTransformedScreenRect(v);
+        if (isMediaViewCandidate(v, r, density)) {
+            if (outUnion.isEmpty()) outUnion.set(r);
+            else outUnion.union(r);
+        }
+        if (v instanceof ViewGroup && depth < 14) {
+            ViewGroup vg = (ViewGroup) v;
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                collectMediaBounds(vg.getChildAt(i), density, outUnion, depth + 1, visited);
+            }
+        }
+    }
+
+    private static boolean isLikelyMediaSummaryText(String text) {
+        if (text == null) return false;
+        String t = text.trim();
+        return "[图片]".equals(t) || "[视频]".equals(t) || "[语音]".equals(t)
+                || "[附件]".equals(t) || "[消息]".equals(t)
+                || t.startsWith("[图片] ") || t.startsWith("[附件] ");
+    }
+
+    static boolean matchesEntryTextLoosely(MessageEntry entry, String target) {
+        if (entry == null) return false;
+        String normTarget = normalizeText(target);
+        String normEntry = normalizeText(entry.text);
+        if (normTarget.isEmpty() || normEntry.isEmpty()) return false;
+        if (normEntry.equalsIgnoreCase(normTarget)) return true;
+        String lt = normTarget.toLowerCase(Locale.US);
+        String le = normEntry.toLowerCase(Locale.US);
+        return (lt.length() >= 4 || le.length() >= 4) && (le.contains(lt) || lt.contains(le));
+    }
+
+    static MessageEntry resolveSingleTouchedEntry(List<MessageEntry> entries, TouchTargetSnapshot snap) {
+        if (entries == null || entries.isEmpty() || snap == null) return null;
+
+        if (snap.visibleRows != null && snap.touchedRowIndex >= 0 && snap.touchedRowIndex < snap.visibleRows.size()) {
+            List<MessageEntry> resolvedRows = resolveEntriesForVisibleRows(entries, snap.visibleRows);
+            MessageEntry byRow = resolvedRows.get(snap.touchedRowIndex);
+            if (byRow != null) {
+                if (snap.text.isEmpty() || snap.hasMedia || matchesEntryTextLoosely(byRow, snap.text)
+                        || isLikelyMediaSummaryText(byRow.text)) {
+                    return byRow;
+                }
+            }
+        }
+
+        if (!snap.text.isEmpty()) {
+            MessageEntry uniq = matchMessageEntry(entries, snap.text);
+            if (uniq != null) return uniq;
+        }
+
+        String expectedRole = snap.isLeftSide ? "assistant" : "user";
+        MessageEntry best = null;
+        int bestScore = Integer.MIN_VALUE;
+        for (int i = 0; i < entries.size(); i++) {
+            MessageEntry m = entries.get(i);
+            int score = 0;
+            if (!snap.text.isEmpty()) {
+                if (normalizeText(m.text).equalsIgnoreCase(normalizeText(snap.text))) score += 1000;
+                else if (matchesEntryTextLoosely(m, snap.text)) score += 600;
+                else continue;
+            } else if (snap.hasMedia) {
+                if (isLikelyMediaSummaryText(m.text) || "user-attachment".equals(m.kind)) score += 450;
+            } else {
+                continue;
+            }
+
+            if (expectedRole.equals(m.role)) score += 120;
+            // entries is newest-first: above on screen is older (i+1), below on screen is newer (i-1).
+            if (!snap.aboveText.isEmpty() && i + 1 < entries.size()
+                    && matchesEntryTextLoosely(entries.get(i + 1), snap.aboveText)) {
+                score += 400;
+            }
+            if (!snap.belowText.isEmpty() && i - 1 >= 0
+                    && matchesEntryTextLoosely(entries.get(i - 1), snap.belowText)) {
+                score += 400;
+            }
+            if (score > bestScore) {
+                bestScore = score;
+                best = m;
+            }
+        }
+        return bestScore > 0 ? best : null;
+    }
+
     static List<ChatRowHit> collectVisibleChatRows(android.widget.ScrollView chatScroll, int maxBottomPx, float density) {
         List<ChatRowHit> out = new ArrayList<>();
         if (chatScroll == null || chatScroll.getChildCount() == 0) return out;
         Rect scrollRect = getTransformedScreenRect(chatScroll);
         if (scrollRect == null) return out;
-        int minTop = Math.max(scrollRect.top, Math.round(52f * density));
-        int limitBottom = Math.min(scrollRect.bottom, maxBottomPx);
+        int minTop = Math.min(scrollRect.top, Math.round(52f * density));
+        int limitBottom = Math.max(scrollRect.bottom, maxBottomPx);
         int scrollLeft = scrollRect.left;
+        int scrollCenterX = scrollRect.centerX();
         int minBubbleH = Math.round(22f * density);
         int leftThreshold = Math.round(48f * density);
 
@@ -687,9 +878,13 @@ final class MessageDeleteHelper {
             if (r == null || r.height() < minBubbleH || r.bottom <= minTop || r.top >= limitBottom) continue;
             List<TextSnippet> snippets = new ArrayList<>();
             collectTextSnippets(row, snippets, 0, new int[1]);
+            Rect mediaBounds = new Rect();
+            collectMediaBounds(row, density, mediaBounds, 0, new int[1]);
+            boolean hasMedia = !mediaBounds.isEmpty();
+
             StringBuilder sb = new StringBuilder();
             int minSnippetLeft = Integer.MAX_VALUE;
-            int minSnippetRight = Integer.MIN_VALUE;
+            int maxSnippetRight = Integer.MIN_VALUE;
             int minBodyTop = Integer.MAX_VALUE;
             int maxBodyBottom = Integer.MIN_VALUE;
             for (TextSnippet s : snippets) {
@@ -698,14 +893,23 @@ final class MessageDeleteHelper {
                 sb.append(s.text);
                 if (s.rect != null) {
                     if (s.rect.left < minSnippetLeft) minSnippetLeft = s.rect.left;
-                    if (s.rect.right > minSnippetRight) minSnippetRight = s.rect.right;
+                    if (s.rect.right > maxSnippetRight) maxSnippetRight = s.rect.right;
                     if (s.rect.top < minBodyTop) minBodyTop = s.rect.top;
                     if (s.rect.bottom > maxBodyBottom) maxBodyBottom = s.rect.bottom;
                 }
             }
             String text = normalizeText(sb.toString());
-            if (text.isEmpty()) continue;
+            if (text.isEmpty() && !hasMedia) continue;
+
+            if (hasMedia) {
+                if (mediaBounds.left < minSnippetLeft) minSnippetLeft = mediaBounds.left;
+                if (mediaBounds.right > maxSnippetRight) maxSnippetRight = mediaBounds.right;
+                if (mediaBounds.top < minBodyTop) minBodyTop = mediaBounds.top;
+                if (mediaBounds.bottom > maxBodyBottom) maxBodyBottom = mediaBounds.bottom;
+            }
+
             int contentLeft = minSnippetLeft < Integer.MAX_VALUE ? minSnippetLeft : r.left;
+            int contentRight = maxSnippetRight > Integer.MIN_VALUE ? maxSnippetRight : r.right;
             int bubbleTop = minBodyTop < Integer.MAX_VALUE
                     ? Math.max(r.top, minBodyTop - Math.round(8f * density))
                     : r.top;
@@ -715,47 +919,167 @@ final class MessageDeleteHelper {
             Rect bubbleRect = new Rect(
                     contentLeft,
                     bubbleTop,
-                    minSnippetRight > Integer.MIN_VALUE ? minSnippetRight : r.right,
+                    Math.max(contentLeft + Math.round(24f * density), contentRight),
                     Math.max(bubbleTop + minBubbleH, bubbleBottom));
-            boolean isLeftSide = (contentLeft - scrollLeft) < leftThreshold;
-            out.add(new ChatRowHit(row, r, bubbleRect, text, isLeftSide));
+            boolean isLeftSide = (contentLeft - scrollLeft) < leftThreshold
+                    || (hasMedia && bubbleRect.centerX() <= scrollCenterX && (contentLeft - scrollLeft) < Math.round(68f * density));
+            out.add(new ChatRowHit(row, r, bubbleRect, text, isLeftSide, hasMedia));
         }
         java.util.Collections.sort(out, (a, b) -> Integer.compare(a.bubbleRect.top, b.bubbleRect.top));
         return out;
     }
 
     static List<MessageEntry> resolveEntriesForVisibleRows(List<MessageEntry> entries, List<ChatRowHit> rows) {
-        List<MessageEntry> resolved = new ArrayList<>(rows.size());
+        if (rows == null || rows.isEmpty()) return Collections.emptyList();
+        int rowCount = rows.size();
+        int entryCount = entries != null ? entries.size() : 0;
+        List<MessageEntry> resolved = new ArrayList<>(rowCount);
+        int[] resolvedIdx = new int[rowCount];
+        for (int i = 0; i < rowCount; i++) {
+            resolved.add(null);
+            resolvedIdx[i] = -1;
+        }
+        if (entryCount == 0) return resolved;
+
+        Map<String, Integer> idToIndex = new HashMap<>();
+        for (int j = 0; j < entryCount; j++) {
+            idToIndex.put(entries.get(j).id, j);
+        }
         Set<String> used = new HashSet<>();
-        for (ChatRowHit hit : rows) {
+
+        // Pass 1: exact unambiguous text anchors
+        for (int i = 0; i < rowCount; i++) {
+            ChatRowHit hit = rows.get(i);
+            if (hit.text.isEmpty()) continue;
             MessageEntry m = matchMessageEntry(entries, hit.text);
             if (m != null && !used.contains(m.id)) {
-                resolved.add(m);
+                Integer idx = idToIndex.get(m.id);
+                resolved.set(i, m);
+                resolvedIdx[i] = idx != null ? idx : -1;
                 used.add(m.id);
-            } else {
-                resolved.add(null);
             }
         }
-        // Bottom-up fallback for duplicate messages (e.g. multiple "OK" bubbles)
-        for (int i = rows.size() - 1; i >= 0; i--) {
+
+        // Pass 2: bottom-up monotonic disambiguation for duplicate text rows (and substring matches)
+        for (int i = rowCount - 1; i >= 0; i--) {
             if (resolved.get(i) != null) continue;
-            String norm = normalizeText(rows.get(i).text);
+            ChatRowHit hit = rows.get(i);
+            String norm = normalizeText(hit.text);
             if (norm.isEmpty()) continue;
-            MessageEntry match = null;
-            for (int j = entries.size() - 1; j >= 0; j--) {
-                MessageEntry cand = entries.get(j);
-                if (used.contains(cand.id)) continue;
-                String cn = normalizeText(cand.text);
-                if (cn.equals(norm) || (!cn.isEmpty() && (norm.contains(cn) || cn.contains(norm)))) {
-                    match = cand;
+
+            int minEntryIdx = 0;
+            for (int d = i + 1; d < rowCount; d++) {
+                if (resolvedIdx[d] >= 0) {
+                    minEntryIdx = resolvedIdx[d] + 1;
                     break;
                 }
             }
-            if (match != null) {
-                resolved.set(i, match);
-                used.add(match.id);
+            int maxEntryIdx = entryCount - 1;
+            for (int u = i - 1; u >= 0; u--) {
+                if (resolvedIdx[u] >= 0) {
+                    maxEntryIdx = resolvedIdx[u] - 1;
+                    break;
+                }
+            }
+
+            String expectedRole = hit.isLeftSide ? "assistant" : "user";
+            MessageEntry best = null;
+            int bestIdx = -1;
+            int bestScore = Integer.MIN_VALUE;
+            for (int j = Math.max(0, minEntryIdx); j <= Math.min(entryCount - 1, maxEntryIdx); j++) {
+                MessageEntry cand = entries.get(j);
+                if (used.contains(cand.id)) continue;
+                if (!matchesEntryTextLoosely(cand, norm)) continue;
+                int score = normalizeText(cand.text).equalsIgnoreCase(norm) ? 100 : 50;
+                if (expectedRole.equals(cand.role)) score += 30;
+                if (score > bestScore) {
+                    bestScore = score;
+                    best = cand;
+                    bestIdx = j;
+                }
+            }
+            if (best == null) {
+                for (int j = entryCount - 1; j >= 0; j--) {
+                    MessageEntry cand = entries.get(j);
+                    if (used.contains(cand.id)) continue;
+                    if (matchesEntryTextLoosely(cand, norm)) {
+                        best = cand;
+                        bestIdx = j;
+                        break;
+                    }
+                }
+            }
+            if (best != null) {
+                resolved.set(i, best);
+                resolvedIdx[i] = bestIdx;
+                used.add(best.id);
             }
         }
+
+        // Pass 3: anchor-interpolated matching for image/media/non-text rows (newest-first entries vs top-to-bottom rows)
+        for (int i = rowCount - 1; i >= 0; i--) {
+            if (resolved.get(i) != null) continue;
+            ChatRowHit hit = rows.get(i);
+            if (!hit.hasMedia && hit.text.isEmpty()) continue;
+
+            int minEntryIdx = 0;
+            for (int d = i + 1; d < rowCount; d++) {
+                if (resolvedIdx[d] >= 0) {
+                    minEntryIdx = resolvedIdx[d] + 1;
+                    break;
+                }
+            }
+            int maxEntryIdx = entryCount - 1;
+            for (int u = i - 1; u >= 0; u--) {
+                if (resolvedIdx[u] >= 0) {
+                    maxEntryIdx = resolvedIdx[u] - 1;
+                    break;
+                }
+            }
+
+            String expectedRole = hit.isLeftSide ? "assistant" : "user";
+            MessageEntry best = null;
+            int bestIdx = -1;
+            int bestScore = Integer.MIN_VALUE;
+            int searchLo = Math.max(0, minEntryIdx);
+            int searchHi = Math.min(entryCount - 1, maxEntryIdx);
+            for (int j = searchLo; j <= searchHi; j++) {
+                MessageEntry cand = entries.get(j);
+                if (used.contains(cand.id)) continue;
+                int score = 10;
+                if (expectedRole.equals(cand.role)) score += 60;
+                if (hit.hasMedia && (isLikelyMediaSummaryText(cand.text) || "user-attachment".equals(cand.kind))) {
+                    score += 80;
+                }
+                if (score > bestScore) {
+                    bestScore = score;
+                    best = cand;
+                    bestIdx = j;
+                }
+            }
+            if (best == null) {
+                for (int j = entryCount - 1; j >= 0; j--) {
+                    MessageEntry cand = entries.get(j);
+                    if (used.contains(cand.id)) continue;
+                    if (!expectedRole.equals(cand.role) && best != null) continue;
+                    int score = expectedRole.equals(cand.role) ? 40 : 5;
+                    if (hit.hasMedia && (isLikelyMediaSummaryText(cand.text) || "user-attachment".equals(cand.kind))) {
+                        score += 50;
+                    }
+                    if (score > bestScore) {
+                        bestScore = score;
+                        best = cand;
+                        bestIdx = j;
+                    }
+                }
+            }
+            if (best != null) {
+                resolved.set(i, best);
+                resolvedIdx[i] = bestIdx;
+                used.add(best.id);
+            }
+        }
+
         return resolved;
     }
 

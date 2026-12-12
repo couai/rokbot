@@ -19,6 +19,7 @@ import {
   normalizeUnreadDividerText,
   resolveBotSubpageBackAction,
   resolveMobileBackTarget,
+  resolvePhoneGroupState,
   shouldDismissBottomSheet,
 } from '../client/layout.js';
 
@@ -344,4 +345,31 @@ test('android.css and workspace.css enforce non-clipping Bot Details cards, full
   assert.match(androidCss, /\.sand-agent-item__avatar[\s\S]*?width:\s*50px !important;[\s\S]*?height:\s*50px !important;/);
   assert.match(workspaceCss, /html\.rokbot-phone \.sand-chat-header__identity-row:has\(> \.rokbot-task-capsule:not\(\[hidden\]\)\) > :not\(\.rokbot-task-capsule\)\s*\{[^}]*max-width:\s*calc\(100% - 110px\) !important;/);
   assert.match(workspaceCss, /html\.rokbot-phone \.sand-chat-header__identity\s*\{[^}]*flex:\s*0 1 auto !important;/);
+});
+
+test('bridge.js, layout.js, and android.css support Mobile Web group members, Add Bot picker, and notifications', async () => {
+  const [bridgeSrc, layoutSrc, cssSrc] = await Promise.all([
+    readFile(path.join(REPO, 'web/client/bridge.js'), 'utf8'),
+    readFile(path.join(REPO, 'web/client/layout.js'), 'utf8'),
+    readFile(path.join(REPO, 'web/client/android.css'), 'utf8'),
+  ]);
+  assert.ok(bridgeSrc.includes("gateway.command('setGroupMembers', { id, memberAgentIds })"));
+  assert.ok(bridgeSrc.includes("gateway.command('listAgents', {})"));
+  assert.ok(layoutSrc.includes('data-profile-card="members"'));
+  assert.ok(layoutSrc.includes('data-profile-group="add-toggle"'));
+  assert.ok(layoutSrc.includes('notifyGroupCaption'));
+  assert.ok(cssSrc.includes('.rokbot-bot-profile__member-picker'));
+
+  const resolved = resolvePhoneGroupState(
+    [
+      { id: 'grp-1', name: 'Room', isGroup: true },
+      { id: 'hid-1', name: 'Hidden', isHiddenFromSidebar: true },
+      { id: 'team-1', name: 'Team', visibility: 'team' },
+      { id: 'a', name: 'Alpha', title: 'Planner' },
+      { id: 'b', name: 'Beta', description: 'Builder' },
+    ],
+    ['a'],
+  );
+  assert.deepEqual(resolved.members.map(m => m.id), ['a']);
+  assert.deepEqual(resolved.candidates.map(c => c.id), ['b']);
 });

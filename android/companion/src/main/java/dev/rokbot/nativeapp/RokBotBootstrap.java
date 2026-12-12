@@ -55,10 +55,15 @@ public class RokBotBootstrap {
     private static volatile String sLastAgentId = null;
     private static volatile WeakReference<Activity> sCurrentActivity = new WeakReference<>(null);
     private static volatile WeakReference<Activity> sLastMainActivity = new WeakReference<>(null);
+    private static volatile Application sApplication = null;
     private static Handler sMainHandler;
     private static final WeakHashMap<Activity, Boolean> sHookedViews = new WeakHashMap<>();
     private static final Set<Activity> sStartedActivities = Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<>()));
     private static final WeakHashMap<Activity, Boolean> sHookedDeepLinks = new WeakHashMap<>();
+
+    static Context getAppContext() {
+        return sApplication;
+    }
 
     private static synchronized Handler getMainHandler() {
         if (sMainHandler == null) {
@@ -68,6 +73,9 @@ public class RokBotBootstrap {
     }
 
     public static synchronized void init(Application app) {
+        if (sApplication == null && app != null) {
+            sApplication = app;
+        }
         if (sInitialized) return;
         sInitialized = true;
 
@@ -194,6 +202,13 @@ public class RokBotBootstrap {
                     TailcatManager.get().onForegroundActivityResumed(activity);
                     ComposerPlusSheet.prefetchAsync(activity, null);
                     ComposerPlusSheet.prefetchBotsAsync(activity, null);
+                    BotProfileCardBridge.prewarmSharedCaches(activity);
+                    String warmAgentId = getViewingAgentId();
+                    if (warmAgentId == null || warmAgentId.isEmpty()) warmAgentId = getLastAgentId();
+                    if (warmAgentId == null || warmAgentId.isEmpty()) warmAgentId = GatewayEndpointRouter.getLastAgentId();
+                    if (warmAgentId != null && !warmAgentId.isEmpty()) {
+                        BotProfileCardBridge.prewarmAgentProfile(activity, warmAgentId);
+                    }
                 }
             }
 
@@ -758,6 +773,7 @@ public class RokBotBootstrap {
         CodingLinkCardOverlay.onGatewayRequest("/api/openAgentWindowed", agentId);
         VoiceCallOverlay.onGatewayRequest("/api/openAgentWindowed", agentId);
         MessageDeleteHelper.onGatewayRequest("/api/openAgentWindowed", agentId);
+        BotProfileCardBridge.prewarmAgentProfile(getAppContext(), agentId);
     }
 
     private static boolean isBootstrapProxy(Object obj) {
@@ -1405,7 +1421,12 @@ public class RokBotBootstrap {
         @Override public boolean onMenuItemSelected(int featureId, MenuItem item) { return mOrig.onMenuItemSelected(featureId, item); }
         @Override public void onWindowAttributesChanged(WindowManager.LayoutParams attrs) { mOrig.onWindowAttributesChanged(attrs); }
         @Override public void onContentChanged() { mOrig.onContentChanged(); }
-        @Override public void onWindowFocusChanged(boolean hasFocus) { mOrig.onWindowFocusChanged(hasFocus); }
+        @Override public void onWindowFocusChanged(boolean hasFocus) {
+            if (!hasFocus && isReactActivity(mActivity)) {
+                MessageDeleteSheet.pokeBurstWatch();
+            }
+            mOrig.onWindowFocusChanged(hasFocus);
+        }
         @Override public void onAttachedToWindow() { mOrig.onAttachedToWindow(); }
         @Override public void onDetachedFromWindow() { mOrig.onDetachedFromWindow(); }
         @Override public void onPanelClosed(int featureId, Menu menu) { mOrig.onPanelClosed(featureId, menu); }
@@ -2037,7 +2058,8 @@ public class RokBotBootstrap {
             if ("定时任务".equals(low) || "定時任務".equals(low) || "routines".equals(low)
                     || "指令".equals(low) || "instructions".equals(low)
                     || "上下文窗口".equals(low) || "context window".equals(low)
-                    || "任务进度".equals(low) || "任務進度".equals(low) || "task progress".equals(low)) {
+                    || "任务进度".equals(low) || "任務進度".equals(low) || "task progress".equals(low)
+                    || "add bot".equals(low) || "添加 bot".equals(low)) {
                 return true;
             }
             if (low.contains("bot完成任务") || low.contains("bot 完成任务")

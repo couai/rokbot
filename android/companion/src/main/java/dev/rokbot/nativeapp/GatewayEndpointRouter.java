@@ -64,6 +64,8 @@ public final class GatewayEndpointRouter {
                 || "/api/getAgentAutomations".equals(path)
                 || "/api/getAgentWorkflows".equals(path)
                 || "/api/setAgentNotifyOnUpdates".equals(path)
+                || "/api/setGroupMembers".equals(path)
+                || "/api/createGroup".equals(path)
                 || "/api/markAgentRead".equals(path)
                 || "/api/markAgentViewed".equals(path)
                 || "/api/getForeverBoxStatus".equals(path)
@@ -91,6 +93,7 @@ public final class GatewayEndpointRouter {
                 CodingLinkCardOverlay.onGatewayRequest(path, id);
                 VoiceCallOverlay.onGatewayRequest(path, id);
                 MessageDeleteHelper.onGatewayRequest(path, id);
+                BotProfileCardBridge.prewarmAgentProfile(RokBotBootstrap.getAppContext(), id);
             }
         }
     }
@@ -116,6 +119,7 @@ public final class GatewayEndpointRouter {
             CodingLinkCardOverlay.onGatewayRequest(path, id);
             VoiceCallOverlay.onGatewayRequest(path, id);
             MessageDeleteHelper.onGatewayRequest(path, id);
+            BotProfileCardBridge.prewarmAgentProfile(RokBotBootstrap.getAppContext(), id);
         }
     }
 

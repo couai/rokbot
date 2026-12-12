@@ -65,6 +65,18 @@ test('real 7891cb0 library: a finished reply is gated as unfocused and delivered
   // The original preference gate still applies.
   notifier.handleAgentUpsertedEvent({ agent: agent({ lastMessageId: 'm3', notifyOnUpdatesEnabled: false }) });
   assert.equal(calls.length, 2);
+
+  // Group chats use notifyOnUpdatesEnabled through the same gate.
+  const group = overrides => agent({ id: 'group-1', name: 'Launch Room', isGroup: true, memberIds: ['agent-1'], notifyOnUpdatesEnabled: false, lastMessageId: 'gm0', ...overrides });
+  notifier.seedBaseline([agent({ lastMessageId: 'm3' }), group()]);
+  notifier.handleAgentUpsertedEvent({ agent: group({ isRunning: true }) });
+  notifier.handleAgentUpsertedEvent({ agent: group({ lastMessageId: 'gm1', lastMessagePreview: 'group off reply' }) });
+  assert.equal(calls.length, 2, 'group reply with notifications disabled is suppressed');
+  notifier.handleAgentUpsertedEvent({ agent: group({ isRunning: true, notifyOnUpdatesEnabled: true }) });
+  notifier.handleAgentUpsertedEvent({ agent: group({ lastMessageId: 'gm2', lastMessagePreview: 'group on reply', notifyOnUpdatesEnabled: true }) });
+  assert.equal(calls.length, 3, 'group reply with notifications enabled is delivered');
+  assert.equal(calls[2].agentId, 'group-1');
+  assert.equal(calls[2].lastMessageId, 'gm2');
 });
 
 test('real 7891cb0 library: focus is unfocused, the same verdict the old isWindowFocused:false gave', { skip: skipSeed }, async t => {
@@ -211,4 +223,37 @@ test('a notification update failure is logged with its message and full stack', 
   assert.match(line, /TypeError: gate failed for agent-1/);
   assert.match(line, /\n\s+at .*gateTransitions/);
   assert.match(line, /reply-notifier\.mjs:\d+:\d+/);
+});
+
+test('group agent updates map notifyOnUpdatesEnabled into decider notifyEnabled and respect toggle on/off', () => {
+  const seenInputs = [];
+  class GroupGate {
+    accountedMessageId = new Map();
+    seedBaseline(agents) { for (const a of agents) this.accountedMessageId.set(a.id, a.lastMessageId); }
+    gateTransitions(transitions, input) {
+      seenInputs.push(transitions.map(tr => ({ agentId: tr.agentId, notifyEnabled: tr.notifyEnabled, lastMessageId: tr.lastMessageId })));
+      return transitions.map(transition => ({ transition, verdict: transition.notifyEnabled ? 'deliver' : 'suppressed_disabled' }));
+    }
+    forget() {}
+  }
+  const calls = [];
+  const notifier = createReplyNotifier(
+    { SandMobilePushNotifier: class { constructor({ notify }) { this.notify = notify; this.decider = new GroupGate(); } fire(t) { void this.notify(t); } } },
+    async input => { calls.push(input); },
+  );
+  notifier.seedBaseline([agent({ id: 'group-1', name: 'Launch Room', isGroup: true, memberIds: ['a', 'b'], notifyOnUpdatesEnabled: false })]);
+  notifier.handleAgentUpsertedEvent({
+    agent: agent({ id: 'group-1', name: 'Launch Room', isGroup: true, memberIds: ['a', 'b'], notifyOnUpdatesEnabled: false, lastMessageId: 'gm1', lastMessagePreview: 'Bot A: done' }),
+  });
+  assert.equal(calls.length, 0);
+  notifier.handleAgentUpsertedEvent({
+    agent: agent({ id: 'group-1', name: 'Launch Room', isGroup: true, memberIds: ['a', 'b'], notifyOnUpdatesEnabled: true, lastMessageId: 'gm2', lastMessagePreview: 'Bot B: ready' }),
+  });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].agentId, 'group-1');
+  assert.equal(calls[0].lastMessageId, 'gm2');
+  assert.deepEqual(seenInputs, [
+    [{ agentId: 'group-1', notifyEnabled: false, lastMessageId: 'gm1' }],
+    [{ agentId: 'group-1', notifyEnabled: true, lastMessageId: 'gm2' }],
+  ]);
 });

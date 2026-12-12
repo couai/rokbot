@@ -336,6 +336,11 @@ if (configuredSeed) {
         assert.equal(edited.status, 200, edited.text);
         assert.deepEqual([...(await groupOf(api, groupId)).memberIds].sort(), [alpha, gamma].sort());
 
+        // Toggle per-group notifications off and verify persisted state.
+        const notifyOff = await rpc('setAgentNotifyOnUpdates', { id: groupId, isEnabled: false });
+        assert.equal(notifyOff.status, 200, notifyOff.text);
+        assert.equal((await groupOf(api, groupId))?.notifyOnUpdatesEnabled, false);
+
         // A group needs at least one existing Bot; the local kernel's own check answers.
         const empty = await rpc('createGroup', { name: 'empty', memberAgentIds: [] });
         assert.notEqual(empty.status, 200);
@@ -352,10 +357,15 @@ if (configuredSeed) {
     const second = await h.startHost();
     try {
         const api = second.getApi();
+        const rpc2 = await startGateway(t, h.library, second);
         const listed = await groupOf(api, groupId);
         assert.equal(listed?.name, '发布小组');
         assert.equal(listed.isGroup, true);
+        assert.equal(listed.notifyOnUpdatesEnabled, false, 'group notify toggle persists across restart');
         assert.deepEqual([...listed.memberIds].sort(), [alpha, gamma].sort());
+        const notifyOn = await rpc2('setAgentNotifyOnUpdates', { id: groupId, isEnabled: true });
+        assert.equal(notifyOn.status, 200, notifyOn.text);
+        assert.equal((await groupOf(api, groupId))?.notifyOnUpdatesEnabled, true);
         const transcript = JSON.stringify(await api.getAgentTranscript({ id: groupId }));
         assert.ok(transcript.includes('GROUP_HELLO everyone'), 'the user message is kept after restart');
         assert.deepEqual(await memberPosts(api, groupId), [

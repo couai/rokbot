@@ -34,6 +34,8 @@ from ios.tools.build_ios_126_recipe import (  # noqa: E402
     RECIPE_NAMES,
     RET_THIS_STUB,
     STUB_NAMES,
+    apply_profile_index_rows_group_notifications,
+    assert_profile_index_rows_notifications,
     build_gateway_body,
     build_recipes,
     equal_length_cover_body,
@@ -1353,6 +1355,10 @@ def build_gateway(
         require_metadata(req, meta, label=f'added fn#{dst_idx}')
         additions.append(NewFunction(body=body, metadata=meta))
 
+    # 21. ProfileIndexRows: render NotificationsToggle for Group Chats alongside
+    #     IndexSections while preserving BotIndexRows for non-group profiles.
+    apply_profile_index_rows_group_notifications(stock, replacements)
+
     output = stock.write(replacements=replacements, additions=additions)
     target = HBCFile.parse(output, strict=True)
     if len(target.function_headers) != STOCK_127_FUNCTION_COUNT + NEW_FUNCTION_COUNT:
@@ -1362,6 +1368,7 @@ def build_gateway(
     assert_native_plugin_entries_hidden(target, 'Generated 1.27.0 gateway template')
     assert_backend_local_bypass(target, 'Generated 1.27.0 gateway template')
     assert_pinned_feature_gates(target, 'Generated 1.27.0 gateway template')
+    assert_profile_index_rows_notifications(target, 'Generated 1.27.0 gateway template')
     structural_audit = audit_hbc(target)
     structural_audit.require_ok('Generated 1.27.0 gateway template')
 

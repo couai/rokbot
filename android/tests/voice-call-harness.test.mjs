@@ -137,6 +137,10 @@ test('VoiceCallOverlay and TaskProgressOverlay isolate occluded screens, replace
   assert.ok(voiceSrc.includes('"voice-call-turn"') && voiceSrc.includes('"voice-call-transcript"'), 'replay buttons must support voice-call-transcript/voice-call-turn views');
   assert.ok(!voiceSrc.includes('st.hasComposer && st.hasVoiceReceipt'), 'replay buttons must not require st.hasComposer');
   assert.ok(!voiceSrc.includes('allowByCallContext'), 'legacy allowByCallContext must not attach replay pills to live captions');
+  assert.ok(voiceSrc.includes('KNOWN_RECEIPT_CONTAINERS'), 'VoiceCallOverlay must remember scrolled receipt containers');
+  assert.ok(voiceSrc.includes('safeScreenRect'), 'VoiceCallOverlay must compute transformed screen rects');
+  assert.ok(voiceSrc.includes('sReplayButtonPool') && voiceSrc.includes('setTranslationY(') && voiceSrc.includes('setClipBounds('),
+    'VoiceCallOverlay must reuse pooled replay buttons with clip bounds for smooth scrolling');
 
   const taskSrc = fs.readFileSync(path.join(COMPANION_DIR, 'TaskProgressOverlay.java'), 'utf8');
   assert.ok(taskSrc.includes('VoiceCallOverlay.isCallScreenActive()'), 'TaskProgressOverlay must hide when call screen is active');

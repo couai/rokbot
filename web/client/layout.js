@@ -525,6 +525,16 @@ function profileStrings() {
     instructions: '指令',
     notify: '通知',
     notifyCaption: 'Bot完成任务或等你处理时通知你',
+    notifyGroupCaption: '群聊有新回复或等你处理时通知你',
+    groupMembersTitle: '群成员',
+    groupAddBot: '添加 Bot',
+    groupRemove: '移除',
+    groupFull: '最多 6 个 Bot',
+    groupSearchPlaceholder: '搜索可添加的 Bot…',
+    groupNoCandidates: '暂无可添加的 Bot',
+    groupEmptyMembers: '暂无群成员',
+    groupUpdating: '正在更新群成员…',
+    groupUpdateFailed: msg => (msg ? `更新失败：${msg}` : '群成员更新失败'),
     activeCount: n => `${n}已开启`,
     tasksCount: n => (n > 0 ? `${n} 进行中` : ''),
     idle: '空闲',
@@ -591,6 +601,16 @@ function profileStrings() {
     instructions: 'Instructions',
     notify: 'Notifications',
     notifyCaption: 'Notify when this Bot finishes a task or needs your input',
+    notifyGroupCaption: 'Notify when this group chat has new replies or needs your input',
+    groupMembersTitle: 'Group Members',
+    groupAddBot: 'Add Bot',
+    groupRemove: 'Remove',
+    groupFull: 'Up to 6 Bots',
+    groupSearchPlaceholder: 'Search Bots to add…',
+    groupNoCandidates: 'No eligible Bots available to add',
+    groupEmptyMembers: 'No members yet',
+    groupUpdating: 'Updating group members…',
+    groupUpdateFailed: msg => (msg ? `Update failed: ${msg}` : 'Could not update group members'),
     activeCount: n => `${n} active`,
     tasksCount: n => (n > 0 ? `${n} active` : ''),
     idle: 'Idle',
@@ -795,6 +815,13 @@ function getAgentProfileEntry(agentId) {
     } catch {}
     entry = {
       notify,
+      isGroup: false,
+      memberIds: [],
+      allAgents: [],
+      groupPickerOpen: false,
+      groupSearch: '',
+      groupBusy: false,
+      groupStatus: '',
       activeRoutines: null,
       openTasks: null,
       taskSnap: null,
@@ -885,11 +912,22 @@ function refreshBotProfileData(agentId) {
     globalThis.window?.localBot?.contextInspect?.(agentId, { includeItems: false }).catch(() => null),
     globalThis.window?.localBot?.tasksGet?.(agentId).catch(() => null),
     globalThis.window?.localBot?.proactiveSettingsGet?.().catch(() => null),
-  ]).then(([agentRes, wfRes, modelRes, usageRes, contextRes, taskRes, proactiveRes]) => {
+    api.listAgents?.().catch(() => null),
+  ]).then(([agentRes, wfRes, modelRes, usageRes, contextRes, taskRes, proactiveRes, listAgentsRes]) => {
     const agentObj = agentRes?.agent ?? agentRes;
-    if (typeof agentObj?.notifyOnUpdatesEnabled === 'boolean') {
-      entry.notify = agentObj.notifyOnUpdatesEnabled;
+    if (agentObj && typeof agentObj === 'object') {
+      entry.isGroup = agentObj.isGroup === true;
+      entry.memberIds = Array.isArray(agentObj.memberIds)
+        ? [...new Set(agentObj.memberIds.map(v => String(v || '').trim()).filter(Boolean))]
+        : [];
+      if (typeof agentObj.notifyOnUpdatesEnabled === 'boolean') {
+        entry.notify = agentObj.notifyOnUpdatesEnabled;
+        try { localStorage.setItem(`rokbot.notify.${agentId}`, String(entry.notify)); } catch {}
+      }
     }
+    const rawAgents = Array.isArray(listAgentsRes) ? listAgentsRes
+      : (Array.isArray(listAgentsRes?.agents) ? listAgentsRes.agents : null);
+    if (rawAgents) entry.allAgents = rawAgents;
     const list = Array.isArray(wfRes?.automations) ? wfRes.automations
       : Array.isArray(wfRes) ? wfRes : null;
     if (list) entry.activeRoutines = countActiveRoutines(list);
@@ -908,6 +946,200 @@ function refreshBotProfileData(agentId) {
     entry.loading = false;
     renderBotProfile();
   }).catch(() => { entry.loading = false; });
+}
+
+export function resolvePhoneGroupState(rawAgents, memberIds = []) {
+  const shared = globalThis.RokBotBotProfile;
+  if (shared?.resolveGroupMembers && shared?.eligibleGroupCandidates) {
+    return {
+      members: shared.resolveGroupMembers(rawAgents, memberIds),
+      candidates: shared.eligibleGroupCandidates(rawAgents, memberIds),
+    };
+  }
+  const list = Array.isArray(rawAgents) ? rawAgents : (Array.isArray(rawAgents?.agents) ? rawAgents.agents : []);
+  const byId = new Map();
+  for (const item of list) {
+    const id = typeof item?.id === 'string' ? item.id.trim() : '';
+    if (id && !byId.has(id)) byId.set(id, item);
+  }
+  const seenMembers = new Set();
+  const members = [];
+  for (const rawId of (Array.isArray(memberIds) ? memberIds : [])) {
+    const id = String(rawId || '').trim();
+    if (!id || seenMembers.has(id)) continue;
+    seenMembers.add(id);
+    const found = byId.get(id);
+    members.push({
+      id,
+      name: (typeof found?.name === 'string' && found.name.trim()) ? found.name.trim() : id,
+      title: typeof found?.title === 'string' ? found.title.trim() : '',
+      avatarDataUrl: typeof found?.avatarDataUrl === 'string' ? found.avatarDataUrl : '',
+    });
+  }
+  const seenCand = new Set();
+  const candidates = [];
+  for (const item of list) {
+    const id = typeof item?.id === 'string' ? item.id.trim() : '';
+    if (!id || seenCand.has(id) || seenMembers.has(id)) continue;
+    if (item.isGroup || item.isHiddenFromSidebar || item.visibility === 'team') continue;
+    seenCand.add(id);
+    candidates.push({
+      id,
+      name: (typeof item.name === 'string' && item.name.trim()) ? item.name.trim() : id,
+      title: typeof item.title === 'string' ? item.title.trim() : '',
+      description: typeof item.description === 'string' ? item.description.trim() : '',
+      avatarDataUrl: typeof item.avatarDataUrl === 'string' ? item.avatarDataUrl : '',
+    });
+  }
+  return { members, candidates };
+}
+
+function phoneMemberAvatar(item) {
+  const wrap = document.createElement('span');
+  wrap.className = 'rokbot-bot-profile__member-avatar';
+  if (item.avatarDataUrl) {
+    const img = document.createElement('img');
+    img.src = item.avatarDataUrl;
+    img.alt = item.name || '';
+    wrap.appendChild(img);
+  } else {
+    wrap.textContent = String(item.name || 'B').trim().slice(0, 1).toUpperCase() || 'B';
+  }
+  return wrap;
+}
+
+function renderPhoneGroupSection(root, agentId, entry, s) {
+  const isGroup = entry?.isGroup === true;
+  const membersLabel = root.querySelector('[data-profile-group="members-label"]');
+  const membersCard = root.querySelector('[data-profile-card="members"]');
+  const statusLabel = root.querySelector('[data-profile-label="statusTitle"]');
+  const statusCard = root.querySelector('[data-profile-card="status"]');
+  const routinesBtn = root.querySelector('[data-profile-action="routines"]');
+  const computerBtn = root.querySelector('[data-profile-action="computer"]');
+  const instrCard = root.querySelector('[data-profile-card="instructions"]');
+  if (membersLabel) membersLabel.hidden = !isGroup;
+  if (membersCard) membersCard.hidden = !isGroup;
+  if (statusLabel) statusLabel.hidden = isGroup;
+  if (statusCard) statusCard.hidden = isGroup;
+  if (routinesBtn) routinesBtn.hidden = isGroup;
+  if (computerBtn) computerBtn.hidden = isGroup;
+  if (instrCard) instrCard.hidden = isGroup;
+  setText(root.querySelector('.rokbot-bot-profile__caption'), isGroup ? s.notifyGroupCaption : s.notifyCaption);
+  if (!isGroup || !entry) return;
+
+  const { members, candidates } = resolvePhoneGroupState(entry.allAgents, entry.memberIds);
+  setText(membersLabel, `${s.groupMembersTitle} (${members.length}/6)`);
+  const listEl = root.querySelector('[data-profile-group="list"]');
+  if (listEl) {
+    if (!members.length) {
+      const empty = document.createElement('div');
+      empty.className = 'rokbot-bot-profile__member-empty';
+      empty.textContent = s.groupEmptyMembers;
+      listEl.replaceChildren(empty);
+    } else {
+      const rows = members.map(member => {
+        const row = document.createElement('div');
+        row.className = 'rokbot-bot-profile__row rokbot-bot-profile__member-row';
+        const mainBtn = document.createElement('button');
+        mainBtn.type = 'button';
+        mainBtn.className = 'rokbot-bot-profile__member-main';
+        mainBtn.disabled = entry.groupBusy === true;
+        mainBtn.appendChild(phoneMemberAvatar(member));
+        const stack = document.createElement('span');
+        stack.className = 'rokbot-bot-profile__row-stack';
+        const nm = document.createElement('span');
+        nm.className = 'rokbot-bot-profile__row-title';
+        nm.textContent = member.name;
+        stack.appendChild(nm);
+        if (member.title) {
+          const sub = document.createElement('span');
+          sub.className = 'rokbot-bot-profile__row-sub';
+          sub.textContent = member.title;
+          stack.appendChild(sub);
+        }
+        mainBtn.appendChild(stack);
+        mainBtn.addEventListener('click', () => {
+          globalThis.__rokbotProfile?.openAgent?.(member.id);
+          closeInfoPane();
+        });
+        const remBtn = document.createElement('button');
+        remBtn.type = 'button';
+        remBtn.className = 'rokbot-bot-profile__member-btn';
+        remBtn.textContent = s.groupRemove;
+        remBtn.setAttribute('data-profile-group-remove', member.id);
+        remBtn.disabled = members.length <= 1 || entry.groupBusy === true;
+        remBtn.addEventListener('click', () => {
+          void root.__applyPhoneGroupMembers?.(agentId, entry.memberIds.filter(m => m !== member.id));
+        });
+        row.append(mainBtn, remBtn);
+        return row;
+      });
+      listEl.replaceChildren(...rows);
+    }
+  }
+
+  const full = members.length >= 6;
+  const addBtn = root.querySelector('[data-profile-group="add-toggle"]');
+  if (addBtn) addBtn.disabled = full || entry.groupBusy === true;
+  setText(root.querySelector('[data-profile-group="add-label"]'), `+ ${s.groupAddBot}`);
+  setText(root.querySelector('[data-profile-group="add-hint"]'), full ? s.groupFull : '');
+
+  const pickerEl = root.querySelector('[data-profile-group="picker"]');
+  if (pickerEl) pickerEl.hidden = full || entry.groupPickerOpen !== true;
+  const searchEl = root.querySelector('[data-profile-group="search"]');
+  if (searchEl) {
+    searchEl.placeholder = s.groupSearchPlaceholder;
+    if (searchEl.value !== (entry.groupSearch || '')) searchEl.value = entry.groupSearch || '';
+  }
+
+  if (pickerEl && !pickerEl.hidden) {
+    const candHost = root.querySelector('[data-profile-group="candidates"]');
+    if (candHost) {
+      const tokens = String(entry.groupSearch || '').trim().toLowerCase().split(/\s+/).filter(Boolean);
+      const filtered = tokens.length
+        ? candidates.filter(b => tokens.every(tok => `${b.name} ${b.title} ${b.description} ${b.id}`.toLowerCase().includes(tok)))
+        : candidates;
+      if (!filtered.length) {
+        const empty = document.createElement('div');
+        empty.className = 'rokbot-bot-profile__member-empty';
+        empty.textContent = s.groupNoCandidates;
+        candHost.replaceChildren(empty);
+      } else {
+        const items = filtered.map(cand => {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'rokbot-bot-profile__member-candidate';
+          btn.setAttribute('data-profile-group-add', cand.id);
+          btn.disabled = entry.groupBusy === true;
+          btn.appendChild(phoneMemberAvatar(cand));
+          const stack = document.createElement('span');
+          stack.className = 'rokbot-bot-profile__row-stack';
+          const nm = document.createElement('span');
+          nm.className = 'rokbot-bot-profile__row-title';
+          nm.textContent = cand.name;
+          stack.appendChild(nm);
+          if (cand.title || cand.description) {
+            const sub = document.createElement('span');
+            sub.className = 'rokbot-bot-profile__row-sub';
+            sub.textContent = cand.title || cand.description;
+            stack.appendChild(sub);
+          }
+          btn.appendChild(stack);
+          btn.addEventListener('click', () => {
+            void root.__applyPhoneGroupMembers?.(agentId, [...entry.memberIds, cand.id]);
+          });
+          return btn;
+        });
+        candHost.replaceChildren(...items);
+      }
+    }
+  }
+
+  const statusEl = root.querySelector('[data-profile-group="status"]');
+  if (statusEl) {
+    statusEl.textContent = entry.groupStatus || '';
+    statusEl.hidden = !entry.groupStatus;
+  }
 }
 
 function closeInfoPane() {
@@ -1087,6 +1319,21 @@ function ensureBotProfile(inner) {
         <h2 class="rokbot-bot-profile__name"></h2>
         <button type="button" class="rokbot-bot-profile__edit" data-profile-action="edit"></button>
       </div>
+      <div class="rokbot-bot-profile__group-label" data-profile-group="members-label" hidden></div>
+      <div class="rokbot-bot-profile__card" data-profile-card="members" hidden>
+        <div data-profile-group="list"></div>
+        <button type="button" class="rokbot-bot-profile__row" data-profile-group="add-toggle">
+          <span class="rokbot-bot-profile__row-left">
+            <span data-profile-group="add-label"></span>
+          </span>
+          <span class="rokbot-bot-profile__row-right" data-profile-group="add-hint"></span>
+        </button>
+        <div class="rokbot-bot-profile__member-picker" data-profile-group="picker" hidden>
+          <input type="search" class="rokbot-bot-profile__member-search" data-profile-group="search" />
+          <div class="rokbot-bot-profile__member-candidates" data-profile-group="candidates"></div>
+        </div>
+        <div class="rokbot-bot-profile__member-status" data-profile-group="status" hidden></div>
+      </div>
       <div class="rokbot-bot-profile__group-label" data-profile-label="statusTitle"></div>
       <div class="rokbot-bot-profile__card" data-profile-card="status">
         <button type="button" class="rokbot-bot-profile__row" data-profile-action="model">
@@ -1154,7 +1401,7 @@ function ensureBotProfile(inner) {
           </span>
         </button>
       </div>
-      <div class="rokbot-bot-profile__card">
+      <div class="rokbot-bot-profile__card" data-profile-card="instructions">
         <button type="button" class="rokbot-bot-profile__row" data-profile-action="instructions">
           <span class="rokbot-bot-profile__row-left">
             <span class="rokbot-bot-profile__row-icon">${DOC_ICON}</span>
@@ -1524,6 +1771,63 @@ function ensureBotProfile(inner) {
     }
   });
 
+  const applyPhoneGroupMembers = async (agentId, nextIds) => {
+    const entry = getAgentProfileEntry(agentId);
+    const uniqueIds = [...new Set((Array.isArray(nextIds) ? nextIds : []).map(v => String(v || '').trim()).filter(Boolean))];
+    if (!agentId || uniqueIds.length < 1 || uniqueIds.length > 6 || entry.groupBusy) return;
+    const api = globalThis.__rokbotProfile;
+    const s = profileStrings();
+    if (!api?.setGroupMembers) {
+      entry.groupStatus = s.groupUpdateFailed('');
+      renderBotProfile();
+      return;
+    }
+    entry.groupBusy = true;
+    entry.groupStatus = s.groupUpdating;
+    renderBotProfile();
+    try {
+      const res = await api.setGroupMembers(agentId, uniqueIds);
+      const updated = res?.agent ?? res;
+      entry.memberIds = Array.isArray(updated?.memberIds)
+        ? [...new Set(updated.memberIds.map(v => String(v || '').trim()).filter(Boolean))]
+        : uniqueIds;
+      entry.groupPickerOpen = false;
+      entry.groupSearch = '';
+      entry.groupStatus = '';
+    } catch (err) {
+      entry.groupStatus = s.groupUpdateFailed(String(err?.message || ''));
+    } finally {
+      entry.groupBusy = false;
+      renderBotProfile();
+    }
+  };
+  root.__applyPhoneGroupMembers = applyPhoneGroupMembers;
+
+  root.querySelector('[data-profile-group="add-toggle"]')?.addEventListener('click', () => {
+    const agentId = phone.agent || currentAgentId();
+    if (!agentId) return;
+    const entry = getAgentProfileEntry(agentId);
+    if (entry.groupBusy) return;
+    entry.groupPickerOpen = !entry.groupPickerOpen;
+    entry.groupStatus = '';
+    if (entry.groupPickerOpen && !entry.allAgents.length && globalThis.__rokbotProfile?.listAgents) {
+      globalThis.__rokbotProfile.listAgents().then(res => {
+        const list = Array.isArray(res) ? res : (Array.isArray(res?.agents) ? res.agents : []);
+        entry.allAgents = list;
+        renderBotProfile();
+      }).catch(() => {});
+    }
+    renderBotProfile();
+    if (entry.groupPickerOpen) root.querySelector('[data-profile-group="search"]')?.focus?.();
+  });
+
+  root.querySelector('[data-profile-group="search"]')?.addEventListener('input', ev => {
+    const agentId = phone.agent || currentAgentId();
+    if (!agentId) return;
+    getAgentProfileEntry(agentId).groupSearch = ev.target?.value || '';
+    renderBotProfile();
+  });
+
   inner.append(root);
   phone.profileEl = root;
   return root;
@@ -1706,6 +2010,7 @@ function renderBotProfile() {
   setText(root.querySelector('[data-profile-meta="computer"]'), computerText);
 
   setAttr(root.querySelector('[data-profile-toggle="notify"]'), 'aria-checked', String(entry ? entry.notify !== false : true));
+  renderPhoneGroupSection(root, agentId, entry, s);
 
   setText(
     root.querySelector('[data-profile-meta="model"]'),

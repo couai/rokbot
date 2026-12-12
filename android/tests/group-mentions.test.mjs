@@ -11,6 +11,7 @@ import {
   HBC98_OPCODES,
   discoverHbcAnchors,
 } from '../patchers/build-hbc-recipe.mjs';
+import { walkInstructions } from '../patchers/hbc-bundle.mjs';
 import { applyBytepatch } from '../patchers/hermes.mjs';
 import { Env, HbcVm } from './hbc-vm.mjs';
 
@@ -56,7 +57,7 @@ for (const spec of BUNDLES) {
     const patchObj = JSON.parse(zlib.gunzipSync(fs.readFileSync(spec.patch)).toString('utf8'));
     const gatewayBuf = applyBytepatch(origBuf, patchObj);
 
-    const { anchors } = discoverHbcAnchors(origBuf);
+    const { hbc, anchors } = discoverHbcAnchors(origBuf);
     const metaPath = spec.patch.replace(/\.hbc\.gbp\.gz$/, '.json');
     const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
     assert.equal(meta.bodyLengthOffset, spec.expectedBodyLengthOffset);
@@ -156,6 +157,51 @@ for (const spec of BUNDLES) {
       { kind: 'mention', text: '@GrokBot', label: 'GrokBot' },
       { kind: 'plain', text: ' now' },
     ]);
+
+    // 3. ?anon_0_setGroupMembers routes to gateway.setGroupMembers(id, memberAgentIds) instead of identity.setGrokBotRoomMembers
+    const sgm = anchors.setGroupMembersPatch;
+    const sgmOps = [];
+    walkInstructions(gatewayBuf, sgm.offset, sgm.bytecodeSize, (rel, insSpec, ops) => {
+      if (rel >= sgm.abs - sgm.offset && rel < (sgm.abs - sgm.offset) + sgm.span) {
+        sgmOps.push({ name: insSpec.name, ops });
+      }
+    });
+    assert.equal(sgmOps[0].name, 'GetById');
+    assert.equal(hbc.strings[sgmOps[0].ops[3]], 'gateway');
+    assert.equal(sgmOps[1].name, 'GetById');
+    assert.equal(hbc.strings[sgmOps[1].ops[3]], 'setGroupMembers');
+    assert.equal(sgmOps[2].name, 'Call3');
+
+    // 4. ProfileIndexRows renders NotificationsToggle for groups (and delegates bots to BotIndexRows)
+    const pirEnv = new Env(null, Math.max(
+      anchors.pirJsxEnvSlot,
+      anchors.pirProfileIndexEnvSlot,
+      anchors.pirBotIndexRowsEnvSlot,
+      anchors.pirIndexSectionsEnvSlot,
+      anchors.pirNotificationsToggleEnvSlot
+    ) + 1);
+    pirEnv.slots[anchors.pirJsxEnvSlot] = { jsx: (type, props) => ({ type, props }) };
+    pirEnv.slots[anchors.pirProfileIndexEnvSlot] = { ProfileIndex: { sections: ({ subject }) => [`sections:${subject.kind}`] } };
+    pirEnv.slots[anchors.pirBotIndexRowsEnvSlot] = 'BotIndexRowsComponent';
+    pirEnv.slots[anchors.pirIndexSectionsEnvSlot] = 'IndexSectionsComponent';
+    pirEnv.slots[anchors.pirNotificationsToggleEnvSlot] = { NotificationsToggle: 'NotificationsToggleComponent' };
+
+    const groupAgent = { id: 'grp-1', isGroup: true, notifyOnUpdatesEnabled: true };
+    const groupSubject = { kind: 'group', isOwner: true };
+    const groupTree = vm.run(anchors.profileIndexRows.index, pirEnv, undefined, [{ agent: groupAgent, subject: groupSubject }]);
+    assert.equal(groupTree.type, 'IndexSectionsComponent');
+    assert.deepEqual(groupTree.props.sections, ['sections:group']);
+    assert.equal(groupTree.props.agent, groupAgent);
+    assert.equal(groupTree.props.subject, groupSubject);
+    assert.equal(groupTree.props.children.type, 'NotificationsToggleComponent');
+    assert.equal(groupTree.props.children.props.agent, groupAgent);
+
+    const botAgent = { id: 'bot-1', isGroup: false };
+    const botSubject = { kind: 'bot', isOwner: true };
+    const botTree = vm.run(anchors.profileIndexRows.index, pirEnv, undefined, [{ agent: botAgent, subject: botSubject }]);
+    assert.equal(botTree.type, 'BotIndexRowsComponent');
+    assert.equal(botTree.props.agent, botAgent);
+    assert.equal(botTree.props.subject, botSubject);
   });
 }
 
