@@ -250,6 +250,7 @@ const transcriptOf = async (api, id) => {
 const userMessages = (entries) => entries.filter((e) => e?.kind === 'message' && e.role === 'user');
 const widgetCards = (entries) => entries.filter((e) => e?.kind === 'send-message' && e.message?.type === 'widget');
 const sentText = (entries, text) => entries.some((e) => e?.kind === 'send-message' && JSON.stringify(e.message ?? {}).includes(text));
+const hasAnswerNote = (text, id) => text.includes(`[Answering your question ${id}: "`) || text.includes(`[Answering your question ${id} with "`);
 
 /** Ask for a card in a 1:1 chat and return it. */
 async function askCard(host, api, agentId, prompt, nonce) {
@@ -291,7 +292,7 @@ async function answerOrdinaryCard(t, { harnessSettings, expectBubble }) {
   assert.equal(after.find((e) => e.id === card.id)?.respondedValue, 'I pick red', 'the card records the pick');
   const answerTurn = h.requests.slice(before).find((r) => r.text.includes('I pick red'));
   assert.ok(answerTurn, 'the bot received the answer');
-  assert.ok(answerTurn.text.includes(`[Answering your question ${card.id}: "`), 'with the [Answering your question …] prefix');
+  assert.ok(hasAnswerNote(answerTurn.text, card.id), 'with the [Answering your question …] prefix');
   assert.ok(sentText(after, 'GOT_RED'), 'the turn continued and the bot replied');
   assert.ok(spy.seen.begun >= 1, 'the run lifecycle (typing indicator) started for the answer turn');
   const newUsers = userMessages(after).slice(usersBefore);
@@ -395,7 +396,7 @@ if (configuredSeed) {
     const after = await transcriptOf(api, agentId);
     assert.equal(after.find((e) => e.id === card.id)?.respondedValue, merged, 'the card shows the full selection');
     assert.equal(userMessages(after).length, users, 'no bubble');
-    const turn = h.requests.slice(before).find((r) => r.text.includes(`[Answering your question ${card.id}:`));
+    const turn = h.requests.slice(before).find((r) => hasAnswerNote(r.text, card.id));
     assert.ok(turn && turn.text.includes('Rome') && turn.text.includes('June'), 'the bot received every answer');
     // A card answers once: a second tap is refused and changes nothing.
     assert.equal((await api.respondToWidget({ agentId, entryId: card.id, value: 'Paris' }))?.accepted, false);
@@ -435,7 +436,7 @@ if (configuredSeed) {
       after = await transcriptOf(api, agentId);
       assert.equal(skillNames().includes('Keeper'), true, 'Cancel keeps the skill');
       assert.deepEqual(userMessages(after).slice(users).map((e) => e.content), ['Cancel'], 'Cancel keeps its bubble under either setting');
-      assert.ok(h.requests.slice(before).some((r) => r.text.includes(`[Answering your question ${cancelCard.id}:`) && r.text.includes('Cancel')));
+      assert.ok(h.requests.slice(before).some((r) => hasAnswerNote(r.text, cancelCard.id) && r.text.includes('Cancel')));
     });
 
     test(`real 7891cb0 host (showWidgetAnswerBubble=${show}): a card answer can never pass as a client-typed message for ProposeModelChange`, async (t) => {
@@ -456,7 +457,7 @@ if (configuredSeed) {
       assert.equal((await new Models(h.stateDir, { filename: h.modelFile }).current()).routing.defaultRoute.profileId, 'pa');
     });
 
-    test(`real 7891cb0 host (showWidgetAnswerBubble=${show}): a card a group member raises lands in its 1:1 chat and follows the setting there; the room gets no user line`, async (t) => {
+    test(`real 7891cb0 host (showWidgetAnswerBubble=${show}): a card a group member raises lands in its 1:1 chat and resumes in the group room without adding user bubbles`, async (t) => {
       const h = await harness(t, { harnessSettings: { showWidgetAnswerBubble: show } });
       const host = await h.startHost();
       const api = host.getApi();
@@ -467,18 +468,20 @@ if (configuredSeed) {
       await api.sendPrompt({ agentId: groupId, prompt: 'GROUP_ASK_ALPHA', clientNonce: 'g-1' });
       const card = await waitFor(async () => widgetCards(await transcriptOf(api, alpha))[0], { what: 'alpha\'s card in its 1:1 chat' });
       await host.transcript.runLifecycle.drainExclusiveRuns(groupId);
+      assert.equal(card.groupRoomId, groupId, 'group card is tagged with groupRoomId');
       assert.deepEqual(widgetCards(await transcriptOf(api, groupId)), [], 'the kernel never shows the card in the room');
       const roomUsers = userMessages(await transcriptOf(api, groupId)).length;
       const ownUsers = userMessages(await transcriptOf(api, alpha)).length;
       const before = h.requests.length;
       await api.openAgent({ id: alpha });
       assert.equal((await api.respondToWidget({ agentId: alpha, entryId: card.id, value: 'I pick red' }))?.accepted, true);
+      await waitFor(() => h.requests.slice(before).find((r) => r.bot === 'ALPHA' && r.inGroup && r.text.includes('I pick red')),
+        { what: 'alpha receives the group card answer in the room' });
+      await host.transcript.runLifecycle.drainExclusiveRuns(groupId);
       await host.transcript.runLifecycle.drainExclusiveRuns(alpha);
       const own = await transcriptOf(api, alpha);
       assert.equal(own.find((e) => e.id === card.id)?.respondedValue, 'I pick red');
-      assert.deepEqual(userMessages(own).slice(ownUsers).map((e) => e.content), show ? ['I pick red'] : []);
-      assert.ok(h.requests.slice(before).some((r) => r.bot === 'ALPHA' && r.text.includes(`[Answering your question ${card.id}:`) && r.text.includes('I pick red')),
-        'alpha received the full answer');
+      assert.deepEqual(userMessages(own).slice(ownUsers).map((e) => e.content), [], 'no 1:1 user bubble for group card answer');
       assert.equal(userMessages(await transcriptOf(api, groupId)).length, roomUsers, 'no user line in the room either way');
     });
   }

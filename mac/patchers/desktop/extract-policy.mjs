@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
+import vm from 'node:vm';
 
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 
@@ -18,5 +19,14 @@ export async function extractNotificationPolicy(unpacked, directory) {
   // Each build renames the minified class; the 0.71.2 records predate this field.
   const name = policy.exportName ?? 'QR';
   if (!/^[A-Za-z_$][\w$]*$/.test(name)) throw new Error('原通知判定器导出名无效');
+  const bodyText = body.toString('utf8');
+  try {
+    new vm.Script(bodyText, { filename: 'notification-policy.mjs' });
+  } catch (error) {
+    throw new Error(`原通知判定器语法无效：${error.message}`);
+  }
+  if (!new RegExp(`\\b${name}\\b`).test(bodyText)) {
+    throw new Error(`原通知判定器缺少导出符号：${name}`);
+  }
   return Buffer.concat([body, Buffer.from(`\nexport { ${name} as NotificationDecider };\n`)]);
 }

@@ -160,10 +160,40 @@ export const BACKEND_LOCAL_BYPASS_SLASHED_RPCS = [
   '/aiserver.v1.GrokBotService/VoiceCallHarnessTool',
 ];
 
-// Optional voice RPCs present in 1.27.0+ bundles (skipped cleanly on older bundles).
+// Optional voice & upstream 1.31.0 takeover RPCs (skipped cleanly on older bundles).
 export const OPTIONAL_BACKEND_LOCAL_BYPASS_RPCS = [
   'aiserver.v1.GrokBotService/ReportGrokBotClientPresence',
   'aiserver.v1.GrokBotService/SetGrokBotAgentVoice',
+  'aiserver.v1.GrokBotService/SuggestGrokBotReplies',
+  'aiserver.v1.DashboardService/UploadUserProfilePicture',
+  'aiserver.v1.GrokBotService/AcceptGrokBotAutomationSuggestion',
+  'aiserver.v1.GrokBotService/ListGrokBotSkillRevisions',
+  'aiserver.v1.GrokBotService/RevertGrokBotSkill',
+  'aiserver.v1.GrokBotService/ListGrokBotAgentSkills',
+  'aiserver.v1.GrokBotService/ListGrokBotUserSkills',
+  'aiserver.v1.GrokBotService/AddGrokBotAgentSkill',
+  'aiserver.v1.GrokBotService/UpdateGrokBotAgentSkill',
+  'aiserver.v1.GrokBotService/RemoveGrokBotAgentSkill',
+  'aiserver.v1.GrokBotService/RemoveGrokBotAgentReferenceItem',
+  'aiserver.v1.GrokBotService/SearchGrokBotTranscripts',
+  'aiserver.v1.DashboardService/ResolvePageAddress',
+  'aiserver.v1.DashboardService/SetPageAddress',
+  'aiserver.v1.DashboardService/GetCanvasMetadata',
+  'aiserver.v1.DashboardService/GetCanvasPayload',
+  'aiserver.v1.DashboardService/ListUserCanvases',
+  'aiserver.v1.DashboardService/SetCanvasVisibility',
+  'aiserver.v1.DashboardService/RefreshCanvasSources',
+  'aiserver.v1.DashboardService/RunCanvasConnectorAction',
+  'aiserver.v1.GrokBotService/RunGrokBotAgentAutomationFromPage',
+  'aiserver.v1.GrokBotService/ReportGrokBotPageOpened',
+  'aiserver.v1.AppPublishService/PublishApp',
+  'aiserver.v1.AppPublishService/ListApps',
+  'aiserver.v1.AppPublishService/UpdateApp',
+  'aiserver.v1.AppPublishService/GetPublishStatus',
+  'aiserver.v1.AppPublishService/ListPublishProposals',
+  'aiserver.v1.AppPublishService/ConfirmPublishProposal',
+  'aiserver.v1.AppPublishService/DismissPublishProposal',
+  'aiserver.v1.BidiService/BidiAppend',
 ];
 
 const align4 = n => (n + 3) & ~3;
@@ -1507,8 +1537,8 @@ export function discoverHbcAnchors(origBuf) {
 
   const devGatewayMod = findModuleOwnedFunctions(hbc, ['DevGatewayOverride', 'dev-gateway@localhost'], ['read']);
   const readFn = devGatewayMod.children.read[0];
-  if (readFn.bytecodeSize !== 4) {
-    throw new Error(`Expected DevGatewayOverride.read bytecodeSize=4, got ${readFn.bytecodeSize}`);
+  if (readFn.bytecodeSize < 4 || readFn.bytecodeSize > 256) {
+    throw new Error(`Expected DevGatewayOverride.read bytecodeSize in [4..256], got ${readFn.bytecodeSize}`);
   }
 
   const backendClientMod = findModuleOwnedFunctions(
@@ -1698,12 +1728,16 @@ export function discoverHbcAnchors(origBuf) {
     'AgentMentions.splitPlain'
   );
 
-  const linkifiedTextFn = findUniqueFunction(
-    hbc,
-    'LinkifiedText',
-    fn => functionStrings(hbc, fn).has('AgentMentions'),
-    'LinkifiedText'
-  );
+  const linkifiedCandidates = (hbc.functionsByName.get('LinkifiedText') || [])
+    .filter(fn => functionStrings(hbc, fn).has('AgentMentions'));
+  const linkifiedTextFn = linkifiedCandidates.length === 1
+    ? linkifiedCandidates[0]
+    : findUniqueFunction(
+        hbc,
+        'LinkifiedSegments',
+        fn => functionStrings(hbc, fn).has('AgentMentions'),
+        'LinkifiedSegments'
+      );
   const linkifiedInsns = decodeFunction(hbc.buf, linkifiedTextFn);
   let linkifiedTextMentionGateJump = null;
   for (let i = 0; i + 2 < linkifiedInsns.length; i++) {
@@ -1959,15 +1993,44 @@ export function discoverHbcAnchors(origBuf) {
 // already redirected (MintSandVoiceCallSecret -> /local/voice/session, realtime -> /local/voice/realtime).
 export const ENABLED_DEFAULT_FEATURE_GATES = ['sand_voice_call'];
 
+export const OPTIONAL_ENABLED_DEFAULT_FEATURE_GATES = [
+  'sand_mobile_menu_reply_suggestions',
+  'sand_mobile_double_tap_like',
+  'sand_mobile_back_unread_chip',
+  'sand_mobile_expand_composer',
+  'sand_mobile_paste_as_document',
+  'sand_mobile_inline_text_selection',
+  'sand_mobile_find_in_chat_full_history',
+  'sand_mobile_chat_header_call_button',
+  'sand_mobile_voice_call_android_bluetooth_fallback',
+  'sand_mobile_voice_call_hold_through_interruption',
+  'sand_mobile_voice_mic_watchdog',
+  'sand_mobile_unified_lightbox',
+  'sand_mobile_lightbox_thumbnail_scrub',
+  'sand_mobile_lightbox_media_actions',
+  'sand_mobile_lightbox_composer',
+  'sand_mobile_composer_recent_photos',
+  'sand_mobile_composer_live_camera',
+  'sand_mobile_card_reactions',
+  'sand_mobile_card_lift_menu',
+  'sand_mobile_message_lift_menu',
+  'sand_mobile_documents',
+  'sand_mobile_library_search',
+  'sand_mobile_multiplayer_bots_v2',
+  'sand_mobile_link_preview',
+  'sand_mobile_rich_link_cards',
+  'sand_mobile_streaming_dictation',
+  'sand_mobile_open_shared_pages',
+  'sand_mobile_android_home_widgets',
+];
+
 const SERIALIZED_VALUE_WIDTH = { 4: 4, 5: 2, 6: 1 }; // long / short / byte string ids
 
 /**
  * Locates the serialized `default: false` of each `{ name: <gate>, default }` SandFeatureFlags literal.
- * Every site must be the only NewObject/NewArrayWithBuffer that reads its literal bytes, so flipping
- * the one FALSE tag byte cannot change any other object in the bundle.
- * Returns [{ name, functionIndex, literalOffset, tagOffset }] (tagOffset is absolute in `buf`).
+ * Returns `{ mode: 'literal-tag', ... }` when unique, or `{ mode: 'tail-fn', ... }` when shared.
  */
-export function findFeatureGateDefaultSites(buf, gateNames = ENABLED_DEFAULT_FEATURE_GATES) {
+export function findFeatureGateDefaultSites(buf, gateNames = ENABLED_DEFAULT_FEATURE_GATES, { optional = false } = {}) {
   const L = readLayout(buf);
   if (!L) throw new Error('Unable to read HBC layout for feature gate defaults');
   const strings = readAllStrings(buf, L);
@@ -1980,20 +2043,33 @@ export function findFeatureGateDefaultSites(buf, gateNames = ENABLED_DEFAULT_FEA
     const fn = readFunction(buf, L, i);
     const body = fn.overflowed ? fn.fullHeader : fn;
     if (!body || !body.size) continue;
-    walkInstructions(buf, body.offset, body.size, (_rel, spec, ops) => {
+    walkInstructions(buf, body.offset, body.size, (rel, spec, ops) => {
       if (arrOps.has(spec.id)) { refs.push(ops[3]); return; }
       if (!objOps.has(spec.id)) return;
       refs.push(ops[2]);
       const keys = shapeKeys(buf, L, ops[1], strings);
       if (!keys || keys.length !== 2 || keys[0] !== 'name' || keys[1] !== 'default') return;
       const { values } = decodeLiteralValues(buf, L, L.lvOff, ops[2], 2, strings);
-      if (wanted.has(values[0])) found.get(values[0]).push({ functionIndex: i, literalOffset: ops[2], values });
+      if (wanted.has(values[0])) {
+        found.get(values[0]).push({
+          functionIndex: i,
+          fn,
+          body,
+          literalOffset: ops[2],
+          values,
+          objRelAfter: rel + spec.size,
+          objReg: ops[0],
+        });
+      }
     });
   }
-  return gateNames.map(name => {
+  const results = [];
+  for (const name of gateNames) {
     const list = found.get(name);
+    if (list.length === 0 && optional) continue;
     if (list.length !== 1) throw new Error(`Expected exactly 1 SandFeatureFlags literal for ${name}, got ${list.length}`);
-    const [{ functionIndex, literalOffset, values }] = list;
+    const [{ functionIndex, fn, body, literalOffset, values, objRelAfter, objReg }] = list;
+    if (values[1] === true && optional) continue;
     if (values[1] !== false) throw new Error(`${name} default is ${JSON.stringify(values[1])}, expected false`);
     const start = L.lvOff + literalOffset;
     const nameTag = buf[start];
@@ -2002,16 +2078,101 @@ export function findFeatureGateDefaultSites(buf, gateNames = ENABLED_DEFAULT_FEA
     const tagOffset = start + 1 + width;
     if (buf[tagOffset] !== ((TAG_FALSE << 4) | 1)) throw new Error(`${name}: default is not a single FALSE tag`);
     const shared = refs.filter(off => off >= literalOffset && off <= tagOffset - L.lvOff);
-    if (shared.length !== 1) throw new Error(`${name}: literal bytes are read by ${shared.length} sites, expected 1`);
-    return { name, functionIndex, literalOffset, tagOffset };
-  });
+    if (shared.length === 1) {
+      results.push({ mode: 'literal-tag', name, functionIndex, literalOffset, tagOffset });
+      continue;
+    }
+    // Literal bytes are shared with other objects: clone this small gate factory into the tail
+    // and set slot 1 (`default`) = true explicitly right after NewObjectWithBuffer[Long].
+    let hasJumps = false;
+    let maxReg = objReg;
+    walkInstructions(buf, body.offset, body.size, (_rel, spec, ops) => {
+      if (spec.operands.some(t => t === 'Addr8' || t === 'Addr32')) hasJumps = true;
+      for (let k = 0; k < spec.operands.length; k++) {
+        if (spec.operands[k] === 'Reg8' && ops[k] > maxReg) maxReg = ops[k];
+      }
+    });
+    if (hasJumps) throw new Error(`${name}: shared literal in jumping factory fn#${functionIndex}`);
+    results.push({
+      mode: 'tail-fn',
+      name,
+      functionIndex,
+      fn,
+      body,
+      objRelAfter,
+      objReg,
+      tempReg: Math.min(maxReg + 1, 250),
+    });
+  }
+  return results;
 }
 
-/** Rewrites each site's FALSE tag into a TRUE tag (same length, payload-free). */
+/** Rewrites each non-shared site's FALSE tag into a TRUE tag (same length, payload-free). */
 export function enableFeatureGateDefaults(buf, sites) {
   for (const site of sites) {
+    if (site.mode === 'tail-fn') continue;
     if (buf[site.tagOffset] !== ((TAG_FALSE << 4) | 1)) throw new Error(`${site.name}: default tag moved`);
     buf[site.tagOffset] = (TAG_TRUE << 4) | 1;
+  }
+  return buf;
+}
+
+const STREAM_STT_RPC = '/aiserver.v1.AiService/StreamSttSSE';
+
+/**
+ * Locates `StreamSttSSE`'s `if (!validAccessToken) throw SandNetError({ kind: "notAuthenticated" })`
+ * guard so paired Host devices can open `/aiserver.v1.AiService/StreamSttSSE` with their gateway token.
+ */
+export function findStreamSttSseGuardSites(buf) {
+  const L = readLayout(buf);
+  if (!L) throw new Error('Unable to read HBC layout for StreamSttSSE guard');
+  const strings = readAllStrings(buf, L);
+  if (!strings.includes(STREAM_STT_RPC)) return [];
+  const strOps = new Set(['LoadConstString', 'LoadConstStringLongIndex'].map(opcodeIndex));
+  const getOps = new Set(['GetById', 'GetByIdLong', 'GetByIdShort'].map(opcodeIndex));
+  const sites = [];
+
+  for (let i = 0; i < L.functionCount; i++) {
+    const fn = readFunction(buf, L, i);
+    const body = fn.overflowed ? fn.fullHeader : fn;
+    if (!body || !body.size) continue;
+    let hasStt = false;
+    let hasToken = false;
+    const insns = [];
+    walkInstructions(buf, body.offset, body.size, (rel, spec, ops) => {
+      insns.push({ rel, name: spec.name, id: spec.id, size: spec.size, ops });
+      if (strOps.has(spec.id) && strings[ops[1]] === STREAM_STT_RPC) hasStt = true;
+      if (getOps.has(spec.id) && strings[ops[ops.length - 1]] === 'validAccessToken') hasToken = true;
+    });
+    if (!hasStt || !hasToken) continue;
+
+    for (let k = 0; k + 1 < insns.length; k++) {
+      const a = insns[k];
+      const b = insns[k + 1];
+      if (a.name === 'LoadFromEnvironment' && (b.name === 'JStrictEqualLong' || b.name === 'JStrictEqual') && b.ops[1] === a.ops[0] && b.ops[0] > 50) {
+        sites.push({ functionIndex: i, abs: body.offset + b.rel, rel: b.rel, insnLength: b.size, opcodeName: b.name });
+        break;
+      }
+    }
+  }
+  if (sites.length === 0) throw new Error(`Bundle defines ${STREAM_STT_RPC} but no auth guard site was found`);
+  return sites;
+}
+
+export function allowLocalStreamSttSse(buf, sites) {
+  for (const site of sites) {
+    if (site.opcodeName === 'JStrictEqualLong' && site.insnLength === 7) {
+      const jump = Buffer.alloc(7);
+      jump[0] = HBC98_OPCODES.JmpLong;
+      jump.writeInt32LE(7, 1);
+      jump[5] = HBC98_OPCODES.LoadConstUndefined;
+      jump[6] = 0;
+      jump.copy(buf, site.abs);
+    } else if (site.opcodeName === 'JStrictEqual' && site.insnLength === 4) {
+      Buffer.from([opcodeIndex('Jmp'), 4, HBC98_OPCODES.LoadConstUndefined, 0]).copy(buf, site.abs);
+    } else {
+      throw new Error(`Unexpected StreamSttSSE guard opcode: ${site.opcodeName} (${site.insnLength}B)`);
+    }
   }
   return buf;
 }
@@ -2322,6 +2483,34 @@ export function buildAndroidHbcRecipes(origBuf) {
     }
   }
 
+  const featureGateDefaults = [
+    ...findFeatureGateDefaultSites(origBuf, ENABLED_DEFAULT_FEATURE_GATES, { optional: false }),
+    ...findFeatureGateDefaultSites(origBuf, OPTIONAL_ENABLED_DEFAULT_FEATURE_GATES, { optional: true }),
+  ];
+  const tailGateSpecs = [];
+  const putOwnBySlotIdxOp = opcodeIndex('PutOwnBySlotIdx');
+  for (const site of featureGateDefaults) {
+    if (site.mode !== 'tail-fn') continue;
+    const fnMeta = hbc.functions[site.functionIndex];
+    const origBody = origBuf.subarray(site.body.offset, site.body.offset + site.body.size);
+    const patchInsert = Buffer.from([
+      HBC98_OPCODES.LoadConstTrue, site.tempReg,
+      putOwnBySlotIdxOp, site.objReg, site.tempReg, 1,
+    ]);
+    const clonedBody = Buffer.concat([
+      origBody.subarray(0, site.objRelAfter),
+      patchInsert,
+      origBody.subarray(site.objRelAfter),
+    ]);
+    let lfhOff = fnMeta.overflow ? fnMeta.largeOff : 0;
+    if (!fnMeta.overflow) {
+      lfhOff = lfhCursor;
+      lfhCursor += FULL_HDR_SIZE;
+      newLfhs.push(Buffer.alloc(FULL_HDR_SIZE));
+    }
+    tailGateSpecs.push({ site, fnMeta, clonedBody, lfhOff });
+  }
+
   const rosterCaptureBody = buildRosterLookupCaptureBody(hbc, anchors.useRosterLookup);
   const splitPlainBody = buildAgentMentionsSplitPlainBody(hbc);
   const profileIndexRowsBody = buildProfileIndexRowsBody(hbc, anchors);
@@ -2329,6 +2518,11 @@ export function buildAndroidHbcRecipes(origBuf) {
   const rosterCaptureOff = postLfhBase;
   const splitPlainOff = rosterCaptureOff + rosterCaptureBody.bytecode.length;
   const profileIndexRowsOff = splitPlainOff + splitPlainBody.bytecode.length;
+  let extraTailCursor = profileIndexRowsOff + profileIndexRowsBody.bytecode.length;
+  for (const spec of tailGateSpecs) {
+    spec.offset = extraTailCursor;
+    extraTailCursor += spec.clonedBody.length;
+  }
 
   const gatewayBuf = Buffer.concat([
     origBuf.subarray(0, tailBase),
@@ -2345,6 +2539,7 @@ export function buildAndroidHbcRecipes(origBuf) {
     rosterCaptureBody.bytecode,
     splitPlainBody.bytecode,
     profileIndexRowsBody.bytecode,
+    ...tailGateSpecs.map(s => s.clonedBody),
     Buffer.alloc(FOOTER_SIZE),
   ]);
   applyCommonUnpairedEdits(gatewayBuf);
@@ -2369,11 +2564,31 @@ export function buildAndroidHbcRecipes(origBuf) {
     }
   }
 
-  // sand_voice_call default -> true (gateway-template only: the call needs a paired Host)
-  const featureGateDefaults = findFeatureGateDefaultSites(origBuf);
+  // Enabled feature gates -> true (gateway-template only; shared-literal gates get tail-cloned bodies)
   enableFeatureGateDefaults(gatewayBuf, featureGateDefaults);
+  for (const spec of tailGateSpecs) {
+    const { fnMeta, clonedBody, offset: bodyOff, lfhOff, site } = spec;
+    encodeLargeFuncHeader({
+      offset: bodyOff,
+      paramCount: fnMeta.paramCount,
+      loopDepth: fnMeta.loopDepth,
+      bytecodeSize: clonedBody.length,
+      nameId: fnMeta.nameId,
+      numberRegCount: fnMeta.numberRegCount,
+      nonPointerRegCount: fnMeta.nonPointerRegCount,
+      frameSize: Math.max(fnMeta.frameSize, site.tempReg + 1),
+      readCacheSize: fnMeta.readCacheSize,
+      writeCacheSize: fnMeta.writeCacheSize,
+      flags: fnMeta.flags || 5,
+    }).subarray(0, 37).copy(gatewayBuf, lfhOff);
+    if (!fnMeta.overflow) {
+      writeOverflowSmallHeader(gatewayBuf, fnMeta.smallOff, lfhOff);
+    }
+  }
   const realtimeCheckSites = findRealtimeEndpointCheckSites(origBuf);
   allowLocalVoiceRealtimeEndpoint(gatewayBuf, realtimeCheckSites);
+  const streamSttGuardSites = findStreamSttSseGuardSites(origBuf);
+  allowLocalStreamSttSse(gatewayBuf, streamSttGuardSites);
 
   // Point DevGatewayOverride.read SmallFuncHeader to readLfhOff
   writeOverflowSmallHeader(gatewayBuf, anchors.read.smallOff, readLfhOff);

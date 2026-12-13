@@ -143,3 +143,70 @@ test('addFileResourceDensity: no matching resource leaves the table untouched', 
   const grown = addFileResourceDensity(arsc, 'drawable', 'splashscreen_logo').buffer;
   assert.ok(mergeResourcesArsc(grown, []).equals(grown));
 });
+
+function resolveXapk131() {
+  return [
+    path.join(ROOT, 'inputs/android/grok-bot-1.31.0.xapk'),
+    '/Users/hongfaqiu/workspace/rokbot/inputs/android/grok-bot-1.31.0.xapk',
+  ].find(p => fs.existsSync(p)) || null;
+}
+
+test('patchLauncherIcons blanks splash SpaceX wordmarks across light/dark splash & wordmark drawables', async () => {
+  const { patchLauncherIcons } = await import('../release/patch-android.mjs');
+  const { createEntry } = await import('../patchers/signing.mjs');
+  const wordmarkNames = [
+    'res/drawable-mdpi-v4/splashscreen_wordmark_on_light.png',
+    'res/drawable-mdpi-v4/splashscreen_wordmark_on_dark.png',
+    'res/drawable-mdpi-v4/assets_splashwordmark_splashwordmark.png',
+    'res/drawable-mdpi-v4/assets_splashwordmark_splashwordmarkdark.png',
+  ];
+  const entries = [
+    ...wordmarkNames.map(n => createEntry(n, Buffer.from('fake-spacex-wordmark'))),
+    createEntry('res/mipmap-mdpi-v4/ic_launcher.png', Buffer.from('orig-icon')),
+  ];
+  const res = patchLauncherIcons(entries, path.join(ROOT, 'assets/logo/android'));
+  assert.equal(res.splashWordmarksRemoved, 4);
+  const byName = new Map(res.entries.map(e => [e.name, e]));
+  const { inflateSync } = await import('node:zlib');
+  for (const name of wordmarkNames) {
+    const pngBuf = entryBytes(byName.get(name));
+    assert.equal(pngBuf.subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
+    assert.equal(pngBuf.readUInt32BE(16), 1);
+    assert.equal(pngBuf.readUInt32BE(20), 1);
+    assert.equal(pngBuf[25], 6);
+    let idat = null;
+    for (let p = 8; p + 8 <= pngBuf.length;) {
+      const len = pngBuf.readUInt32BE(p);
+      if (pngBuf.toString('ascii', p + 4, p + 8) === 'IDAT') idat = pngBuf.subarray(p + 8, p + 8 + len);
+      p += 12 + len;
+    }
+    assert.deepEqual([...inflateSync(idat)], [0, 0, 0, 0, 0]);
+  }
+});
+
+const XAPK_131 = resolveXapk131();
+test('Patched 1.31.0 XAPK: blanks all 4 splash SpaceX wordmarks', { skip: !XAPK_131 && 'grok-bot-1.31.0.xapk not found' }, async () => {
+  const { patchLauncherIcons } = await import('../release/patch-android.mjs');
+  const { entries } = normalizeApkOrXapk(fs.readFileSync(XAPK_131));
+  const res = patchLauncherIcons(entries, path.join(ROOT, 'assets/logo/android'));
+  assert.equal(res.splashWordmarksRemoved, 4);
+  const { inflateSync } = await import('node:zlib');
+  const byName = new Map(res.entries.map(e => [e.name, e]));
+  for (const name of [
+    'res/drawable-mdpi-v4/splashscreen_wordmark_on_light.png',
+    'res/drawable-mdpi-v4/splashscreen_wordmark_on_dark.png',
+    'res/drawable-mdpi-v4/assets_splashwordmark_splashwordmark.png',
+    'res/drawable-mdpi-v4/assets_splashwordmark_splashwordmarkdark.png',
+  ]) {
+    const pngBuf = entryBytes(byName.get(name));
+    assert.equal(pngBuf.readUInt32BE(16), 1);
+    assert.equal(pngBuf.readUInt32BE(20), 1);
+    let idat = null;
+    for (let p = 8; p + 8 <= pngBuf.length;) {
+      const len = pngBuf.readUInt32BE(p);
+      if (pngBuf.toString('ascii', p + 4, p + 8) === 'IDAT') idat = pngBuf.subarray(p + 8, p + 8 + len);
+      p += 12 + len;
+    }
+    assert.deepEqual([...inflateSync(idat)], [0, 0, 0, 0, 0]);
+  }
+});

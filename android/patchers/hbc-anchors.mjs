@@ -33,7 +33,7 @@ export const hex = n => (n === null || n === undefined ? null : `0x${Number(n).t
 
 // Version labels for the sizes the patchers profile. They are only used in
 // messages; matching is by size, so an unlisted version still gets diagnosed.
-export const SIZE_LABELS = { 4376: '1.26.0', 4364: '1.27.0', 1840: '1.26.0', 1844: '1.27.0' };
+export const SIZE_LABELS = { 4376: '1.26.0', 4364: '1.27.0', 4303: '1.31.0', 1840: '1.26.0', 1844: '1.27.0', 1856: '1.31.0' };
 
 const bySize = (...pairs) => Object.fromEntries(pairs.map(([version, size]) => [String(size), version]));
 
@@ -45,7 +45,7 @@ const bySize = (...pairs) => Object.fromEntries(pairs.map(([version, size]) => [
 export const PATCH_ANCHOR_RULES = [
   {
     id: 'settings-sheet', fn: 'SettingsSheet', unique: true,
-    sizes: bySize(['≈1.26.0', 4376], ['current', 4364]),
+    sizes: bySize(['≈1.26.0', 4376], ['1.27.0', 4364], ['current', 4303]),
     about: 'Settings sheet renderer: link group, feedback group and sheet child #12 are edited here',
     keys: [['label', 'value', 'onPress'], ['label', 'detail', 'onPress']],
     // applySettingsRebrand() rewrites AboutBlock's title and then repoints the
@@ -55,7 +55,7 @@ export const PATCH_ANCHOR_RULES = [
   },
   {
     id: 'about-block', fn: 'AboutBlock', unique: true,
-    sizes: bySize(['≈1.26.0', 1840], ['current', 1844]),
+    sizes: bySize(['≈1.26.0', 1840], ['1.27.0', 1844], ['current', 1856]),
     about: 'About sheet: title literal children and the OTA note branch are rewritten',
     keys: [['size', 'weight', 'color', 'children'], ['id', 'values']],
   },
@@ -64,7 +64,7 @@ export const PATCH_ANCHOR_RULES = [
     about: 'The /settings/feedback tap handler SettingsSheet creates; applyConnectionEntry turns it into a no-op',
     // The 1.27-era body no longer reads the id, so on current builds it is found
     // only through SettingsSheet's CreateClosure sites (not its site manager).
-    anchor: { in: 'SettingsSheet', read: '/settings/feedback' },
+    anchor: { in: 'SettingsSheet', read: ['/settings/feedback', '/settings/debug'] },
   },
   {
     id: 'recency-of', fn: 'recencyOf', sizes: bySize(['≈1.26.0', 174], ['current', 174]), unique: true,
@@ -77,12 +77,12 @@ export const PATCH_ANCHOR_RULES = [
     keys: [['id', 'name', 'agentIds']], sitesEnabled: true,
   },
   {
-    id: 'list-resolve', fn: 'resolve', sizes: bySize(['≈1.26.0', 199], ['current', 199]), unique: true,
+    id: 'list-resolve', fn: 'resolve', sizes: bySize(['≈1.26.0', 199], ['current', 205]), unique: true,
     about: 'List sort: SidebarSectionsView.resolve orders the sections',
     calls: ['map'], sitesEnabled: true,
   },
   {
-    id: 'list-feedback-sheet', fn: 'FeedbackSheet', sizes: bySize(['≈1.26.0', 2698], ['≈1.26.0', 2706]), unique: true,
+    id: 'list-feedback-sheet', fn: 'FeedbackSheet', sizes: bySize(['≈1.26.0', 2698], ['1.27.0', 2706], ['current', 2948]), unique: true,
     about: 'List sort: group title sheet (cache-size header edit)',
   },
   {
@@ -96,7 +96,7 @@ export const PATCH_ANCHOR_RULES = [
     calls: ['useLingui', 'jsx'],
   },
   {
-    id: 'bell-home-screen', fn: 'HomeScreen', sizes: bySize(['≈1.26.0', 11585], ['current', 12357]), unique: true,
+    id: 'bell-home-screen', fn: 'HomeScreen', altFn: 'HomeScreenContent', sizes: bySize(['≈1.26.0', 11585], ['1.27.0', 12357], ['current', 14645]), unique: true,
     about: 'Bot list screen: the bell is inserted into its header',
     calls: ['SearchButton'],
   },
@@ -109,6 +109,7 @@ export function normalizeRule(rule) {
   return {
     id: String(rule.id || rule.fn),
     fn: String(rule.fn),
+    altFn: rule.altFn ? String(rule.altFn) : null,
     unique: rule.unique !== false,
     about: rule.about || '',
     sizes,
@@ -124,7 +125,7 @@ export function normalizeRule(rule) {
 
 /** Candidate records for rule.fn: [{ fn, size, offset, name }] (tier A = small header). */
 function candidatesFor(rule, index) {
-  const ids = index.names.get(rule.fn) || [];
+  const ids = [...(index.names.get(rule.fn) || []), ...(rule.altFn ? (index.names.get(rule.altFn) || []) : [])];
   const byIndex = new Map(index.functions.map(f => [f.index, f]));
   return ids.map(i => byIndex.get(i)).filter(Boolean);
 }
@@ -180,10 +181,16 @@ export function checkRule(rawRule, index) {
   if (scope) {
     const read = rule.anchor.read || null;
     // Members are the functions created inside the scope (the scope's own body
-    // is the 'in' function, already tried above).
-    const hits = [...scope].map(i => index.functions[i]).filter(Boolean).filter(f => (named.length ? named.includes(f) : true))
-      .filter(f => !read || (index.sitesByFn.get(f.index) || []).some(s => (s.kind === 'string' || s.kind === 'id') && s.key === read))
+    // is the 'in' function, already tried above). When `read` is an array of
+    // candidate routes, try them in order and take the first route with hits.
+    const scoped = [...scope].map(i => index.functions[i]).filter(Boolean).filter(f => (named.length ? named.includes(f) : true))
       .filter(f => !expected.length || expected.includes(f.size));
+    const readCandidates = Array.isArray(read) ? read : [read];
+    let hits = [];
+    for (const candidate of readCandidates) {
+      hits = scoped.filter(f => !candidate || (index.sitesByFn.get(f.index) || []).some(s => (s.kind === 'string' || s.kind === 'id') && s.key === candidate));
+      if (hits.length > 0) break;
+    }
     if (hits.length === 1) return resolve(hits[0], 'anchor');
     if (hits.length > 1) { out.status = 'ambiguous'; out.candidates = hits.map(describe); return out; }
   }

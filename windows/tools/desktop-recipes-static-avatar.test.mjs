@@ -17,19 +17,19 @@ import { applyByteRecipe } from '../../mac/patchers/desktop/release-recipes.mjs'
 import { buildRecipe } from './desktop-recipes/build.mjs';
 import { specForTarget, targetMeta } from './desktop-recipes/spec.mjs';
 
-const HOOK = 'function Bv(e){let rokStyledStill=globalThis.__rokUseAvatarStyle?.()!==`official`;Bv.d=1375299093;';
-const BRANCH = 'if(N!=null||v&&!b&&!rokStyledStill){';
+const HOOK = 'function Jg(e){let rokStyledStill=globalThis.__rokUseAvatarStyle?.()!==`official`;Jg.d=1375299093;';
+const BRANCH = 'if(P!=null||v&&!b&&!rokStyledStill){';
 const eagerApp = target => specForTarget(target).find(entry => entry.path === `dist/renderer/assets/${targetMeta(target).chunks.eagerApp}`);
 const eagerPlatform = target => specForTarget(target).find(entry => entry.path === `dist/renderer/assets/${targetMeta(target).chunks.eagerPlatform}`);
 
 for (const target of ['windows', 'mac']) {
-  test(`${target}: Bv reads the avatar style unconditionally and keeps the official still only for "official"`, async () => {
+  test(`${target}: Jg reads the avatar style unconditionally and keeps the official still only for "official"`, async () => {
     const entry = eagerApp(target);
-    const edits = entry.edits.filter(edit => edit.replace?.startsWith('function Bv(') || edit.replace?.startsWith('if(N!=null||v&&!b)'));
+    const edits = entry.edits.filter(edit => edit.replace?.startsWith('function Jg(') || edit.replace?.startsWith('if(P!=null||v&&!b)'));
     assert.deepEqual(edits.map(edit => edit.text), [HOOK, BRANCH]);
-    // XW/ZW replacement and avatar-style.js extension now live in eagerPlatform and export __rokUseAvatarStyle.
+    // PB/FB replacement and avatar-style.js extension now live in eagerPlatform and export __rokUseAvatarStyle.
     const platform = eagerPlatform(target);
-    assert.ok(platform.edits.some(edit => edit.replace === 'function XW(e){XW.d=2307;'));
+    assert.ok(platform.edits.some(edit => edit.replace === 'function PB(e){PB.d=1348371184;'));
     assert.ok(platform.edits.some(edit => edit.append?.includes('function RokUseAvatarStyle()')));
 
     const meta = targetMeta(target);
@@ -43,16 +43,16 @@ for (const target of ['windows', 'mac']) {
   });
 }
 
-// A stand-in with the official Bv's anchors and branch order (picture or static still,
+// A stand-in with the official Jg's anchors and branch order (picture or static still,
 // live mark by agent, GrokBotMark), patched by the real spec edits.
-const STAND_IN = 'function Bv(e){Bv.d=1375299093;let{avatarKey:n,dataUrl:r,shape:s,color:c,isStatic:l,isMorphingShape:f}=e,'
-  + 'v=l===void 0||l,b=f!==void 0&&f,N=r!=null&&r.length>0?r:null;'
-  + 'if(N!=null||v&&!b){return{type:`img`,src:N??X_(n,{shape:s??re(n),color:c??sa(n)})}}'
+const STAND_IN = 'function Jg(e){Jg.d=1375299093;let{avatarKey:n,dataUrl:r,shape:s,color:c,isStatic:l,isMorphingShape:f}=e,'
+  + 'v=l===void 0||l,b=f!==void 0&&f,P=r!=null&&r.length>0?r:null;'
+  + 'if(P!=null||v&&!b){return{type:`img`,src:P??X_(n,{shape:s??re(n),color:c??sa(n)})}}'
   + 'if(!v){return{type:`live`}}'
   + 'return $m({color:c??sa(n),shape:s??re(n),isPaused:!0})}';
 
 function standIn(style) {
-  const entry = { path: 'eo.js', edits: eagerApp('windows').edits.filter(edit => edit.replace?.startsWith('function Bv(') || edit.replace?.startsWith('if(N!=null||v&&!b)')) };
+  const entry = { path: 'eo.js', edits: eagerApp('windows').edits.filter(edit => edit.replace?.startsWith('function Jg(') || edit.replace?.startsWith('if(P!=null||v&&!b)')) };
   const source = Buffer.from(STAND_IN);
   const patched = buildRecipe(entry, source).target.toString('utf8');
   const context = vm.createContext({
@@ -62,8 +62,8 @@ function standIn(style) {
     $m: props => ({ type: 'mark', style, ...props }),
   });
   context.globalThis = context;
-  vm.runInContext(`${patched};globalThis.Bv=Bv;`, context);
-  return context.Bv;
+  vm.runInContext(`${patched};globalThis.Jg=Jg;`, context);
+  return context.Jg;
 }
 
 test('a static Bot avatar without a picture is drawn in the RokBot style with its own shape and color', () => {
@@ -95,7 +95,7 @@ test('the real patched Bv from the official 1.7.0 renderer', { skip: !realSource
   const file = manifest.files.find(item => item.path === eagerApp('windows').path);
   const recipe = JSON.parse(gunzipSync(await readFile(new URL(file.recipe, recipesDir))).toString('utf8'));
   const patched = applyByteRecipe(await readFile(realSource), recipe).toString('utf8');
-  const from = patched.indexOf('function Bv(e){'), to = patched.indexOf('function Vv(e){', from);
+  const from = patched.indexOf('function Jg(e){'), to = patched.indexOf('function Vv(e){', from);
   assert.ok(from >= 0 && to > from);
 
   const run = (style, props) => {
@@ -111,8 +111,8 @@ test('the real patched Bv from the official 1.7.0 renderer', { skip: !realSource
       __rokUseAvatarStyle: () => { calls.push(style); return style; },
     });
     context.globalThis = context;
-    vm.runInContext(`${patched.slice(from, to)};globalThis.Bv=Bv;`, context);
-    return { tree: context.Bv(props), calls };
+    vm.runInContext(`${patched.slice(from, to)};globalThis.Jg=Jg;`, context);
+    return { tree: context.Jg(props), calls };
   };
 
   const styled = run('pixel', { avatarKey: 'b1', shape: 'star', color: 'orange', isStatic: true, size: 'sm' });

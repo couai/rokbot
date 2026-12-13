@@ -12,10 +12,26 @@ node ci/official-channels.mjs --online --phase planning   # 只查通道、不�
 # 下面四段是人工核对：真下载 1.4.0 的四个包，实测 archive / asar / preload 的 SHA-256
 ```
 
-下载时间 2026-12-02（机器时区 UTC+8），`downloads.cursor.com` 直连。
-官方没有发布任何 archive 的 SHA-256（`publishedArchiveSha256 = null`），全部摘要都是本仓库实测。
+## 实测摘要（1.11.1，buildId `67ecf8b…`，2026-12-12）
+
+下载时间 2026-12-12（机器时区 UTC+8），`downloads.cursor.com` 直连。
+桌面四端与 Web 前端已升级支持 `1.11.1`（Windows / macOS 已保留 `1.7.0` 回退配方）。
+
+| 通道 | archive 字节 | archive SHA-256 | app.asar SHA-256 | preload SHA-256 |
+| --- | --- | --- | --- | --- |
+| Windows x64 | 130859272 | `f828e9046dfb9bc29e52d33644f4fd6925d104567a8373722fe3046e3dc4675e` | `8d035deba58475aa7f53840948f7d42457ea474998819197059b64b9bf938731` | `110f214629dfb802a799c42198bf346c0d2033bf7f964eae2127ce1e8e06eee7` |
+| macOS arm64 | 165453578 | `b9f6587275f23a8626d1e55325296aaf1012a72fbaec06e96c36b97e321c8779` | `e586af806d749e131851832ea76639124a7a3e2445aaf7c25507cfbe62c53a14` | 同上 |
+| Linux x64 | 120727012 | `006c9de2975afadd68fefec6a7a108a9304c50566786d327526f60639c8aaf83` | `3bdba267e4fe2c19531f0b6901a133d4efd3e1d3006382565818832811397c3b` | 同上 |
+| Linux arm64 | 116757348 | `12a474242bb3ff56cec3846a98f41d7c803e02b7d363cfc53fd204a224a133e1` | `793789d97e1afe42ef6567605f5050d0e695e6e5cb15fec32c41f296ab14e047` | 同上 |
+
+- Windows 程序包 `app-64.7z`：129934254 字节，`3cdfe392d39920598b32ea69cf7f489fa833241fc641845c56bdf4543b7e7795`。
+- macOS `Electron Framework`：`00bf30058195930313876a5ef1840fd0ce4741df16b559eda0413ca6d066ec48`。
+- `preload-vnc.cjs` SHA-256：`b886a3f2750f9a14696c462fffe319823c48fdc91e912ca674212b305e6bd41e`。
 
 ## 实测摘要（1.4.0，buildId `8ef34a3…`）
+
+下载时间 2026-12-02（机器时区 UTC+8），`downloads.cursor.com` 直连。
+官方没有发布任何 archive 的 SHA-256（`publishedArchiveSha256 = null`），全部摘要都是本仓库实测。
 
 | 通道 | archive 字节 | archive SHA-256 | app.asar SHA-256 | preload SHA-256 |
 | --- | --- | --- | --- | --- |
@@ -53,6 +69,6 @@ App Store 当前为 **1.29.0**（2026-12-01T12:25:42Z，trackId 6794501026），
 
 ## Host / Android
 
-- Host pin `7891cb0`（`c7a582da…78a`），与旧快照的 `97658ad` 不一致是因为旧快照过期；以 pin 为准，已同步。
-  box 镜像 `manifestDigest 6019a43f…c793`、`configDigest 6dc2f2d7…9452`。
-- Android pin `1.27.0`（build 3283），官方没有公开 latest 通道（`not-discovered`），以 pin 为准。
+- Host pin `f998b54`（`0dbf8bbb…bf55`），与官方 `sand-host-bundle` manifest 同步；
+  box 镜像 `manifestDigest 4a791441…f35db`、`configDigest 3b245e26…cfefa`。
+- Android pin `1.31.0`（build `3590`），实测安装包 `inputs/android/grok-bot-1.31.0.xapk`（145,676,737 字节，SHA-256 `f9e445cfe79d789cced9a8e6dc9936cb05b2242d508368c7149ffed3aed82190`）。

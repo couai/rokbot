@@ -43,6 +43,49 @@ public final class GatewayEndpointRouter {
             "ListPublicGrokBotMarketplaceListings"
     )));
 
+    /** Direct RPCs forwarded verbatim (with Bearer token) to Host for 1.31.0 upstream takeover. */
+    private static final Set<String> UPSTREAM_TAKEOVER_RPCS = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
+            "/aiserver.v1.GrokBotService/SuggestGrokBotReplies",
+            "/aiserver.v1.DashboardService/UploadUserProfilePicture",
+            "/aiserver.v1.GrokBotService/AcceptGrokBotAutomationSuggestion",
+            "/aiserver.v1.GrokBotService/ListGrokBotSkillRevisions",
+            "/aiserver.v1.GrokBotService/RevertGrokBotSkill",
+            "/aiserver.v1.GrokBotService/ListGrokBotAgentSkills",
+            "/aiserver.v1.GrokBotService/ListGrokBotUserSkills",
+            "/aiserver.v1.GrokBotService/AddGrokBotAgentSkill",
+            "/aiserver.v1.GrokBotService/UpdateGrokBotAgentSkill",
+            "/aiserver.v1.GrokBotService/RemoveGrokBotAgentSkill",
+            "/aiserver.v1.GrokBotService/RemoveGrokBotAgentReferenceItem",
+            "/aiserver.v1.GrokBotService/SearchGrokBotTranscripts",
+            "/aiserver.v1.DashboardService/ResolvePageAddress",
+            "/aiserver.v1.DashboardService/SetPageAddress",
+            "/aiserver.v1.DashboardService/GetCanvasMetadata",
+            "/aiserver.v1.DashboardService/GetCanvasPayload",
+            "/aiserver.v1.DashboardService/ListUserCanvases",
+            "/aiserver.v1.DashboardService/SetCanvasVisibility",
+            "/aiserver.v1.DashboardService/RefreshCanvasSources",
+            "/aiserver.v1.DashboardService/RunCanvasConnectorAction",
+            "/aiserver.v1.GrokBotService/RunGrokBotAgentAutomationFromPage",
+            "/aiserver.v1.GrokBotService/ReportGrokBotPageOpened",
+            "/aiserver.v1.AppPublishService/PublishApp",
+            "/aiserver.v1.AppPublishService/ListApps",
+            "/aiserver.v1.AppPublishService/UpdateApp",
+            "/aiserver.v1.AppPublishService/GetPublishStatus",
+            "/aiserver.v1.AppPublishService/ListPublishProposals",
+            "/aiserver.v1.AppPublishService/ConfirmPublishProposal",
+            "/aiserver.v1.AppPublishService/DismissPublishProposal",
+            "/aiserver.v1.AiService/StreamSttSSE",
+            "/aiserver.v1.BidiService/BidiAppend"
+    )));
+
+    public static boolean isUpstreamTakeoverRpc(String path) {
+        return path != null && UPSTREAM_TAKEOVER_RPCS.contains(path);
+    }
+
+    public static boolean isConnectStreamingRpc(String path) {
+        return "/aiserver.v1.AiService/StreamSttSSE".equals(path);
+    }
+
     private GatewayEndpointRouter() {}
 
     public static String getLastAgentId() {

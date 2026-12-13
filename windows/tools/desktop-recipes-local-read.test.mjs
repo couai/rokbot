@@ -56,17 +56,17 @@ const addedText = recipe => recipe.ops.filter(op => op[0] === 'add').map(op => B
 // --- spec and committed recipes -------------------------------------------------------------
 
 for (const target of ['windows', 'mac', 'linux-x64', 'linux-arm64']) {
-  test(`${target}: the 1.7.0 daemon entry sends Read, ls and download through rokbotLocalReadPath`, () => {
+  test(`${target}: the 1.11.1 daemon entry sends Read, ls and download through rokbotLocalReadPath`, () => {
     const entry = specForTarget(target).find(item => item.path === DAEMON);
     assert.deepEqual(entry, localExecDaemonEntry(targetMeta(target).version));
     const replaced = entry.edits.filter(edit => 'replace' in edit);
     const reads = replaced.filter(edit => edit.text.includes('rokbotLocalReadPath('));
     assert.equal(reads.length, 3, 'Read, ls and download');
-    for (const edit of reads) assert.ok(edit.replace.includes('await TS({root:'), edit.replace);
+    for (const edit of reads) assert.ok(edit.replace.includes('await a5({root:'), edit.replace);
     // Upload keeps the workspace-limited resolver; only its refusal text changes.
     const refusals = replaced.filter(edit => edit.replace.includes(OLD_MESSAGE));
     assert.equal(refusals.length, 2);
-    for (const edit of refusals) assert.match(edit.text, /^throw new lA\(rokbotLocalWriteRefusal\(t,e(,!0)?\)\)$/);
+    for (const edit of refusals) assert.match(edit.text, /^throw new cb\(rokbotLocalWriteRefusal\(t,e(,!0)?\)\)$/);
   });
 }
 

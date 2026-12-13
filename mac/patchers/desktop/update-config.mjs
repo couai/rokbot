@@ -98,6 +98,11 @@ const UPDATE_SETTINGS_ANCHOR_160 =
 const UPDATE_SETTINGS_REPLACEMENT_160 =
   'function GrokLocalUpdateSettings(){return c().row({loading:(0,x.jsx)(fe,{status:{delivery:"in-app",state:{type:"checking"}}}),empty:(0,x.jsx)(fe,{status:{delivery:"in-app",state:{type:"checking"}}}),unavailable:(0,x.jsx)(fe,{status:{delivery:"in-app",state:{type:"checking"}}}),value:t=>t?.delivery==="in-app"?(0,x.jsx)(fe,{status:t}):(0,x.jsx)(fe,{status:{delivery:"in-app",state:{type:"checking"}}})})}function T(){T.d=3193;let e=(0,v.c)(1);return e[0]===Symbol.for(`react.memo_cache_sentinel`)?(e[0]=(0,x.jsx)(h,{anchorId:`grok-bot-updates`,children:(0,x.jsx)(GrokLocalUpdateSettings,{})}),e[0]):e[0]}function E(e){return(0,x.jsx)(fe,{status:e})}';
 
+const UPDATE_SETTINGS_ANCHOR_1111 =
+  'function fr(){fr.d=1601;let e=(0,X.c)(1),t;return e[0]===Symbol.for(`react.memo_cache_sentinel`)?(t=(0,Q.jsx)(J,{anchorId:`grok-bot-updates`,children:(0,Q.jsx)(GrokLocalVersion,{})}),e[0]=t):t=e[0],t}';
+const UPDATE_SETTINGS_REPLACEMENT_1111 =
+  'function GrokLocalUpdateSettings(){return f().row({loading:(0,Q.jsx)(GrokLocalVersion,{}),empty:(0,Q.jsx)(GrokLocalVersion,{}),unavailable:(0,Q.jsx)(GrokLocalVersion,{}),value:t=>t?.delivery==="in-app"?(0,Q.jsx)(dr,{}):(0,Q.jsx)(GrokLocalVersion,{})})}function fr(){fr.d=1601;return(0,Q.jsx)(J,{anchorId:`grok-bot-updates`,children:(0,Q.jsx)(GrokLocalUpdateSettings,{})})}';
+
 const UPDATE_SETTINGS_ANCHOR_170 =
   'function I(){I.d=1626;let e=(0,C.c)(1),t;return e[0]===Symbol.for(`react.memo_cache_sentinel`)?(t=(0,E.jsx)(a,{children:(0,E.jsx)(GrokLocalVersion,{})}),e[0]=t):t=e[0],t}';
 const UPDATE_SETTINGS_REPLACEMENT_170 =
@@ -110,7 +115,7 @@ const UPDATE_SETTINGS_REPLACEMENT_130 =
 
 export async function patchDesktopUpdateSettingsUi(unpacked) {
   const assetsDir = path.join(unpacked, 'dist/renderer/assets');
-  const entries = (await readdir(assetsDir)).filter(name => /^chunk-view-.*\.js$/.test(name)).sort();
+  const entries = (await readdir(assetsDir)).filter(name => /^chunk-(?:view|general-pane)-.*\.js$/.test(name)).sort();
   const candidates = [];
   for (const name of entries) {
     const filename = path.join(assetsDir, name);
@@ -121,24 +126,30 @@ export async function patchDesktopUpdateSettingsUi(unpacked) {
       // 1.6.0 renders the update status card from the tracked update state (versions 305).
       candidates.push({ kind: '1.6.0', name, filename, content });
     } else if (content.includes('function GrokLocalVersion(')) {
-      const is170 =
+      const is1111 =
+        content.includes('fr.d=1601') ||
+        content.includes('dr.d=1602') ||
+        content.includes('1.11.1 General settings module') ||
+        (content.includes('f()') && content.includes('function dr(') && content.includes('function fr(){') && content.includes('(0,Q.jsx)'));
+      const is170 = !is1111 && (
         content.includes('I.d=1626') ||
         content.includes('P.d=1878') ||
         content.includes('1.7.0 Updates module') ||
-        (content.includes('d()') && content.includes('function P(') && content.includes('function I(){') && content.includes('(0,E.jsx)'));
-      const is130 = !is170 && (
+        (content.includes('d()') && content.includes('function P(') && content.includes('function I(){') && content.includes('(0,E.jsx)'))
+      );
+      const is130 = !is1111 && !is170 && (
         content.includes('D.d=3030') ||
         content.includes('T.d=3269') ||
         content.includes('1.3.0 Updates module') ||
         (content.includes('c()') && content.includes('function T(') && content.includes('function D(){') && content.includes('(0,x.jsx)'))
       );
-      const is123 = !is170 && !is130 && (
+      const is123 = !is1111 && !is170 && !is130 && (
         content.includes('D.d=2788') ||
         content.includes('T.d=3033') ||
         content.includes('1.2.3 Updates module') ||
         (content.includes('u()') && content.includes('function T(') && content.includes('(0,x.jsx)'))
       );
-      candidates.push({ kind: is170 ? '1.7.0' : is130 ? '1.3.0' : is123 ? '1.2.3' : '1.1.0', name, filename, content });
+      candidates.push({ kind: is1111 ? '1.11.1' : is170 ? '1.7.0' : is130 ? '1.3.0' : is123 ? '1.2.3' : '1.1.0', name, filename, content });
     }
   }
   if (candidates.length !== 1) {
@@ -169,6 +180,12 @@ export async function patchDesktopUpdateSettingsUi(unpacked) {
     }
     anchor = UPDATE_SETTINGS_ANCHOR_160;
     replacement = UPDATE_SETTINGS_REPLACEMENT_160;
+  } else if (kind === '1.11.1') {
+    if (!content.includes('f()') || !content.includes('function dr(') || !content.includes('(0,Q.jsx)')) {
+      throw new Error(`更新设置模块缺少必需符号：${name}`);
+    }
+    anchor = UPDATE_SETTINGS_ANCHOR_1111;
+    replacement = UPDATE_SETTINGS_REPLACEMENT_1111;
   } else if (kind === '1.7.0') {
     if (!content.includes('d()') || !content.includes('function P(') || !content.includes('(0,E.jsx)')) {
       throw new Error(`更新设置模块缺少必需符号：${name}`);

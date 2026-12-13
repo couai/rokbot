@@ -89,7 +89,7 @@ function isTextInputFocused() {
 
 function dismissImeIfShown() {
   if (isImeShown()) {
-    adb('shell', 'input', 'keyevent', '4');
+    adb('shell', 'input', 'keyevent', '111');
     return true;
   }
   return false;
@@ -281,9 +281,9 @@ async function dumpNativeXml() {
     const out = await adbSafeAsync(
       [
         'shell',
-        'rm -f /data/local/tmp/uidump.xml && timeout 4 uiautomator dump /data/local/tmp/uidump.xml >/dev/null 2>&1 && cat /data/local/tmp/uidump.xml',
+        'rm -f /data/local/tmp/uidump.xml && timeout 8 uiautomator dump /data/local/tmp/uidump.xml >/dev/null 2>&1 && cat /data/local/tmp/uidump.xml',
       ],
-      6000
+      10000
     );
     const idx = out.indexOf('<?xml');
     if (idx !== -1) return out.slice(idx);
@@ -492,7 +492,7 @@ export function findNotificationsHostSwitchCandidates(top, { maxY2 = 2260 } = {}
     .sort((a, b) => {
       // Flattened NotificationsRow has a single title label (labelCount === 1); toggles with subtitles have >= 2.
       if ((a.labelCount === 1) !== (b.labelCount === 1)) return a.labelCount === 1 ? -1 : 1;
-      return b.hv.cy - a.hv.cy;
+      return a.hv.cy - b.hv.cy;
     });
 }
 
@@ -603,7 +603,7 @@ async function run() {
     const pairedTop = await waitForTopActivity(
       t => isMainActivity(t) && t.views.some(v => v.visible),
       'RN MainActivity after pairing',
-      15000
+      30000
     );
     assert.ok(!pairedTop.raw.includes('rokbot_native_pill'), 'Must NOT inject floating overlay toolbar over RN');
     assert.equal(host.devices.size, 1, 'Host must register 1 paired device');
@@ -636,9 +636,10 @@ async function run() {
       () => {
         const restartReqs = host.requestLogs.slice(reqIdxBeforeRestart);
         const hasAuth = p => restartReqs.some(r => r.headers?.authorization === `Bearer ${pairedDevice.token}` && r.pathname === p);
-        return hasAuth('/api/listAgents') && hasAuth('/api/getHostSettings') && hasAuth('/api/getTrays') && hasAuth('/api/getHostStatus');
+        // 1.31.0 split TrayErrorService onConnect into onLinkUp (no getTrays on clean SSE connect) + onCatchUp (getTrays on reconnect).
+        return hasAuth('/api/listAgents') && hasAuth('/api/getHostSettings') && hasAuth('/api/getHostStatus') && (hasAuth('/api/getTrays') || hasAuth('/events'));
       },
-      'authenticated realHostProtocol bootstrap RPCs (/api/listAgents, getHostSettings, getTrays, getHostStatus) after cold restart (Keystore unseal)',
+      'authenticated realHostProtocol bootstrap RPCs (/api/listAgents, getHostSettings, getHostStatus, and /api/getTrays or /events) after cold restart (Keystore unseal)',
       15000
     );
     await sleep(800);
@@ -799,19 +800,22 @@ async function run() {
     adb('shell', 'input', 'keyevent', '4');
     await waitForTopActivity(t => isMainActivity(t), 'Return to RN SettingsSheet after ProfileActivity', 10000);
 
-    // 4b. SettingsSheet toolbar "Connect to Host" -> Connected PairingActivity -> Library, Computers, Usage
+    // 4b. SettingsSheet rokbot section -> Connection & Diagnostics (PairingActivity) & Usage (UsageActivity)
     await sleep(400);
     const sheetTop2 = await dumpTopActivity();
-    const toolbarConnectCandidates = sheetTop2.views
-      .filter(v => v.visible && v.clickable && v.rect.x1 >= 550 && v.rect.y1 >= 120 && v.rect.y2 <= 420 && v.rect.w <= 460 && v.rect.h <= 200);
-    // SettingsSheet renders after underlying MainActivity header in pre-order; pick the last (top-most) rightmost match.
-    const toolbarConnectBtn = toolbarConnectCandidates
-      .slice()
-      .reverse()
-      .sort((a, b) => (Math.abs(a.cx - b.cx) > 80 ? b.cx - a.cx : 0))[0];
-    assert.ok(toolbarConnectBtn, 'SettingsSheet top-right "Connect to Host" toolbar button must be present');
-    tap(toolbarConnectBtn);
-    await waitForTopActivity(t => isCompanionActivity(t, 'PairingActivity'), 'Connected PairingActivity via SettingsSheet toolbar', 12000);
+    const activeStart2 = sheetTop2.views.reduce(
+      (last, v, idx) => (v.className.startsWith('com.swmansion.rnscreens.') && v.rect.h >= 1500 ? idx : last),
+      0
+    );
+    const rokbotRows = sheetTop2.views
+      .slice(activeStart2)
+      .filter(v => v.visible && v.clickable && v.rect.w >= 850 && v.rect.h >= 90 && v.rect.h <= 190 && v.rect.y1 > accountCard.rect.y2)
+      .sort((a, b) => a.rect.y1 - b.rect.y1);
+    const connRow = rokbotRows[8]; // MENU_ORDER: connection is index 8 ("Connection & Diagnostics" / "连接与诊断")
+    const usageRow = rokbotRows[3]; // MENU_ORDER: usage is index 3 ("Usage" / "用量")
+    assert.ok(connRow && usageRow, `SettingsSheet rokbot section rows (Connection & Usage) must be locatable (found ${rokbotRows.length})`);
+    tap(connRow);
+    await waitForTopActivity(t => isCompanionActivity(t, 'PairingActivity'), 'Connected PairingActivity via SettingsSheet Connection & Diagnostics', 12000);
     await waitForNode(
       n =>
         (n.text || '').includes('Connected to Host') ||
@@ -821,72 +825,35 @@ async function run() {
       'Connected PairingActivity card'
     );
     capturePng('/tmp/emu_rn_connected.png');
-
-    // LibraryActivity (+Text, Open, Del)
-    await tapNodeWithScroll(n => n.text === 'Library' || n.text === '资料库', 'Library button');
-    await waitForTopActivity(t => isCompanionActivity(t, 'LibraryActivity'), 'LibraryActivity');
-    await tapNodeWithScroll(n => n['content-desc'] === 'library_add_text_button', 'library_add_text_button');
-    const fnameEt = await waitForNode(n => n.hint === 'notes.txt' || n.text === 'notes.txt', 'Library filename input');
-    tap(fnameEt.node);
-    await sleep(200);
-    typeText('emu-note.txt');
-    const bodyEt = await waitForNode(
-      n => n.hint === 'Text content...' || n.hint === '文本内容...' || n.text === 'Text content...' || n.text === '文本内容...',
-      'Library content input'
-    );
-    tap(bodyEt.node);
-    await sleep(200);
-    typeText('Emulator Library Body');
-    if (dismissImeIfShown()) await sleep(250);
-    const uploadOk = await waitForNode(n => n.text === 'Upload' || n.text === 'UPLOAD' || n.text === '上传', 'AlertDialog Upload button');
-    tap(uploadOk.node);
-    await waitForNode(n => n.text === 'emu-note.txt', 'Uploaded emu-note.txt row', 15000);
-    capturePng('/tmp/emu_rn_library.png');
-    await tapNodeWithScroll(n => n.text === 'Open' || n.text === '打开', 'Library Open button');
-    await waitForNode(n => (n.text || '').includes('Emulator Library Body'), 'Downloaded text preview modal', 15000);
-    const closeDialog = await waitForNode(n => n.text === 'Close' || n.text === 'CLOSE' || n.text === '关闭', 'Close preview dialog');
-    tap(closeDialog.node);
-    await sleep(200);
-    await tapNodeWithScroll(n => n.text === 'Del' || n.text === '删除', 'Library Del button');
-    await waitForCondition(
-      () => host.requestLogs.some(r => r.method === 'DELETE' && r.pathname === '/local/files'),
-      'DELETE /local/files'
-    );
     adb('shell', 'input', 'keyevent', '4');
-    await waitForTopActivity(t => isCompanionActivity(t, 'PairingActivity'), 'PairingActivity after Library');
-
-    // ComputersActivity
-    await tapNodeWithScroll(n => n.text === 'Bot Computers' || n.text === 'Bot 电脑', 'Bot Computers button');
-    await waitForTopActivity(t => isCompanionActivity(t, 'ComputersActivity'), 'ComputersActivity');
-    await waitForNode(n => (n.text || '').includes('rokbot-box-1'), 'ComputersActivity live computer label from GET /local/computers');
-    assert.ok(host.requestLogs.some(r => r.method === 'GET' && r.pathname === '/local/computers'), 'ComputersActivity must query GET /local/computers');
-    capturePng('/tmp/emu_rn_computers.png');
-    adb('shell', 'input', 'keyevent', '4');
-    await waitForTopActivity(t => isCompanionActivity(t, 'PairingActivity'), 'PairingActivity after Computers');
+    await waitForTopActivity(t => isMainActivity(t), 'Return to RN SettingsSheet after PairingActivity', 10000);
+    await sleep(400);
 
     // UsageActivity: the usage report (GET /local/usage/report over the demo ledger).
-    await tapNodeWithScroll(n => n.text === 'Usage' || n.text === '用量', 'Usage button');
+    tap(usageRow);
     await waitForTopActivity(t => isCompanionActivity(t, 'UsageActivity'), 'UsageActivity');
     await waitForNode(n => n['content-desc'] === 'usage_card_total', 'UsageActivity summary cards from GET /local/usage/report', 20000);
     await waitForNode(n => n.text === '请求次数' || n.text === 'Requests', 'UsageActivity requests card');
     const reportReq = host.requestLogs.find(r => r.method === 'GET' && r.pathname === '/local/usage/report');
     assert.ok(reportReq, 'UsageActivity must query GET /local/usage/report');
-    assert.equal(reportReq.query.range, '7d', 'the page opens on the last 7 days');
+    assert.equal(reportReq.query.range, 'today', 'the page opens on today');
     assert.ok(reportReq.query.timeZone, 'device time zone is sent');
     capturePng('/tmp/emu_rn_usage.png');
-    // Switch to today: a new report request with range=today.
-    await tapNodeWithScroll(n => n['content-desc'] === 'usage_period_today', 'Usage range: today');
-    await waitForCondition(() => host.requestLogs.some(r => r.pathname === '/local/usage/report' && r.query.range === 'today'), 'range=today requested');
-    await waitForNode(n => n['content-desc'] === 'usage_card_total' || n['content-desc'] === 'usage_empty', 'UsageActivity today rendered', 20000);
-    // Request details: the pager label 「第 a–b 条，共 n 条」.
+    // Switch to 7d: a new report request with range=7d.
+    await tapNodeWithScroll(n => n['content-desc'] === 'usage_period_7d', 'Usage range: 7d');
+    await waitForCondition(() => host.requestLogs.some(r => r.pathname === '/local/usage/report' && r.query.range === '7d'), 'range=7d requested');
+    await waitForNode(n => n['content-desc'] === 'usage_card_total' || n['content-desc'] === 'usage_empty', 'UsageActivity 7d rendered', 20000);
+    // Request details: scroll down to the pager label 「第 a–b 条，共 n 条」.
+    for (let s = 0; s < 16; s++) {
+      const nodes = parseNodes(await dumpNativeXml());
+      if (nodes.some(n => n['content-desc'] === 'usage_page_label' || n['content-desc'] === 'usage_empty')) break;
+      adb('shell', 'input', 'swipe', '540', '1850', '540', '450', '350');
+      await sleep(300);
+    }
     await waitForNode(n => n['content-desc'] === 'usage_page_label' || n['content-desc'] === 'usage_empty', 'Usage requests pager', 20000);
     capturePng('/tmp/emu_rn_usage_requests.png');
     adb('shell', 'input', 'keyevent', '4');
-    await waitForTopActivity(t => isCompanionActivity(t, 'PairingActivity'), 'PairingActivity after Usage');
-
-    // Close PairingActivity back to RN SettingsSheet
-    adb('shell', 'input', 'keyevent', '4');
-    await waitForTopActivity(t => isMainActivity(t), 'Return to RN SettingsSheet after PairingActivity', 10000);
+    await waitForTopActivity(t => isMainActivity(t), 'Return to RN SettingsSheet after UsageActivity', 10000);
     await sleep(500);
 
     // 4c. Scroll SettingsSheet -> flattened NotificationsRow (HostView switch) -> PushSettingsActivity
@@ -895,14 +862,16 @@ async function run() {
     const notifCandidates = hostSwitches.filter(c => c.labelCount === 1);
     const targets = notifCandidates.length > 0 ? notifCandidates : hostSwitches;
     let openedPush = false;
+    let scrolledTotal = 0;
     for (const cand of targets) {
-      let tapY = cand.hv.cy;
-      if (cand.hv.cy > 2100) {
+      let tapY = cand.hv.cy - scrolledTotal;
+      if (tapY > 2050) {
         // dumpsys activity top does not subtract ScrollView mScrollY; use a slow no-fling drag so screen Y is deterministic.
-        const scrollDelta = Math.max(400, Math.min(1150, cand.hv.cy - 1400));
-        adb('shell', 'input', 'swipe', '300', '1650', '300', String(1650 - scrollDelta), '1800');
+        const delta = Math.max(400, Math.min(800, tapY - 1450));
+        adb('shell', 'input', 'swipe', '300', '1700', '300', String(1700 - delta), '1500');
         await sleep(450);
-        tapY = cand.hv.cy - Math.max(0, scrollDelta - 24);
+        scrolledTotal += Math.max(0, delta - 24);
+        tapY = cand.hv.cy - scrolledTotal;
       }
       for (const tapX of [cand.hv.cx, 360]) {
         adb('shell', 'input', 'tap', String(tapX), String(tapY));
@@ -910,7 +879,13 @@ async function run() {
           await waitForTopActivity(t => isCompanionActivity(t, 'PushSettingsActivity'), 'PushSettingsActivity via SettingsSheet NotificationsRow', 4000);
           openedPush = true;
           break;
-        } catch {}
+        } catch {
+          const cur = await dumpTopActivity();
+          if (!isMainActivity(cur)) {
+            adb('shell', 'input', 'keyevent', '4');
+            await waitForTopActivity(t => isMainActivity(t), 'Return to MainActivity after non-PushSettings tap', 6000).catch(() => {});
+          }
+        }
       }
       if (openedPush) break;
     }

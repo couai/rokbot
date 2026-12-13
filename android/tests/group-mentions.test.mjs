@@ -26,13 +26,19 @@ const BUNDLES = [
     label: '1.26.0 (3212)',
     xapk: path.join(REPO_ROOT, 'inputs/android/grok-bot-1.26.0.xapk'),
     patch: path.join(RECIPES_DIR, 'gateway-template.hbc.gbp.gz'),
-    expectedBodyLengthOffset: 38330784,
+    expectedBodyLengthOffset: 38331220,
   },
   {
     label: '1.27.0 (3283)',
     xapk: path.join(REPO_ROOT, 'inputs/android/grok-bot-1.27.0.xapk'),
     patch: path.join(RECIPES_DIR, 'gateway-template-3283.hbc.gbp.gz'),
-    expectedBodyLengthOffset: 42023456,
+    expectedBodyLengthOffset: 42023920,
+  },
+  {
+    label: '1.31.0 (3590)',
+    xapk: path.join(REPO_ROOT, 'inputs/android/grok-bot-1.31.0.xapk'),
+    patch: path.join(RECIPES_DIR, 'gateway-template-3590.hbc.gbp.gz'),
+    expectedBodyLengthOffset: 49294128,
   },
 ];
 

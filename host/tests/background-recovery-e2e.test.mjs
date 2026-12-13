@@ -38,6 +38,7 @@ async function realHostHarness(t, { env: extraEnv = {} } = {}) {
   const textOf = (message) => (Array.isArray(message?.content)
     ? message.content.filter((part) => part?.type === 'text').map((part) => part.text).join('\n')
     : String(message?.content ?? ''));
+  const withoutReminders = (text) => text.replace(/<system_reminder>[\s\S]*?<\/system_reminder>/g, '').trim();
   const sse = (res, delta, finish) => res.write(`data: ${JSON.stringify({ id: 'c', choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`);
   const toolCall = (res, name, args, id) => {
     sse(res, { role: 'assistant', tool_calls: [{ index: 0, id, type: 'function', function: { name, arguments: JSON.stringify(args) } }] }, null);
@@ -70,17 +71,21 @@ async function realHostHarness(t, { env: extraEnv = {} } = {}) {
     const messages = Array.isArray(body.messages) ? body.messages : [];
     const system = messages.filter((m) => m?.role === 'system').map(textOf).join('\n');
     const users = messages.filter((m) => m?.role === 'user').map(textOf);
-    const lastUser = [...messages].reverse().find((m) => m?.role === 'user');
-    const answered = messages.slice(messages.lastIndexOf(lastUser) + 1).some((m) => m?.role === 'tool');
+    const lastUser = [...messages].reverse().find((m) => m?.role === 'user' && withoutReminders(textOf(m)));
+    const tail = messages.slice(messages.lastIndexOf(lastUser) + 1);
+    const toolsAfter = tail.filter((m) => m?.role === 'tool').map(textOf);
+    const calledAfter = tail.flatMap((m) => Array.isArray(m?.tool_calls) ? m.tool_calls.map((c) => c?.function?.name) : []);
+    const answered = toolsAfter.length > 0;
     calls++;
     if (system.includes('GROK_BOT_MEMORY_EXTRACTION')) {
       res.writeHead(200, { 'content-type': 'text/event-stream' });
       say(res, 'Done.');
       return;
     }
-    // A subagent conversation starts from the Task prompt; the parent's history always holds DISPATCH_.
-    const isParent = users.some((text) => /DISPATCH_(OK|FAIL|HANG|SLOW)/.test(text));
-    const subTask = isParent ? undefined : users.find((text) => /SUBTASK_(OK|FAIL|HANG|SLOW)/.test(text));
+    // A subagent conversation starts from the Task prompt; f998b54 also quotes <parent_conversation>.
+    const withoutParentContext = (s) => s.replace(/<parent_conversation>[\s\S]*?<\/parent_conversation>/g, '');
+    const isParent = users.some((t) => /DISPATCH_(OK|FAIL|HANG|SLOW)/.test(withoutParentContext(t)));
+    const subTask = isParent ? undefined : users.map(withoutParentContext).find((t) => /SUBTASK_(OK|FAIL|HANG|SLOW)/.test(t));
     if (subTask) {
       subagentPrompts.push(subTask);
       if (subTask.includes('SUBTASK_FAIL')) {
@@ -105,26 +110,33 @@ async function realHostHarness(t, { env: extraEnv = {} } = {}) {
       return;
     }
     res.writeHead(200, { 'content-type': 'text/event-stream' });
-    const text = textOf(lastUser);
-    if (answered) {
-      for (const m of messages.slice(messages.lastIndexOf(lastUser) + 1)) if (m?.role === 'tool') toolResults.push(textOf(m));
-      say(res, 'Done.');
-      return;
-    }
-    parentPrompts.push(text);
+    const text = withoutReminders(textOf(lastUser));
+    if (toolsAfter.length === 0) parentPrompts.push(text);
     const check = text.includes('GROK_BOT_HIDDEN_PROMPT') ? null : text.match(/CHECK_SUBAGENT (sand-subagent-[0-9a-f-]+)/);
-    if (check) {
+    if (check && !answered) {
       toolCall(res, 'CallDynamicTool', { namespace: 'cursor', toolName: 'CheckSubagent', arguments: { id: check[1] } }, `call_${calls}`);
       return;
     }
     // Host wake prompts quote earlier prompts; only a user message dispatches.
     const dispatch = text.includes('GROK_BOT_HIDDEN_PROMPT') ? null : text.match(/DISPATCH_(OK|FAIL|HANG|SLOW)/);
     if (dispatch) {
-      toolCall(res, 'CallDynamicTool', {
-        namespace: 'cursor',
-        toolName: 'Task',
-        arguments: { description: `probe ${dispatch[1].toLowerCase()}`, prompt: `SUBTASK_${dispatch[1]}: compute the answer and report it`, subagent_type: 'executor' },
-      }, `call_${calls}`);
+      if (!calledAfter.includes('CreateTrackedTasks')) {
+        toolCall(res, 'CreateTrackedTasks', { tasks: [{ title: `probe ${dispatch[1].toLowerCase()}`, status: 'in_progress' }] }, `call_${calls}`);
+        return;
+      }
+      if (!calledAfter.includes('CallDynamicTool')) {
+        const key = toolsAfter.join('\n').match(/\b([A-Za-z]+-\d+|[0-9a-f]{8}-[0-9a-f-]{27,})\b/)?.[1];
+        toolCall(res, 'CallDynamicTool', {
+          namespace: 'cursor',
+          toolName: 'Task',
+          arguments: { description: `probe ${dispatch[1].toLowerCase()}`, prompt: `SUBTASK_${dispatch[1]}: compute the answer and report it`, subagent_type: 'executor', task_ids: key ? [key] : [] },
+        }, `call_${calls}`);
+        return;
+      }
+    }
+    if (answered) {
+      for (const m of tail) if (m?.role === 'tool') toolResults.push(textOf(m));
+      say(res, 'Done.');
       return;
     }
     toolCall(res, 'SendToUser', { type: 'text', content: `REPORT:${parentPrompts.length}` }, `call_${calls}`);

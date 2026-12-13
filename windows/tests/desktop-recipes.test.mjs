@@ -36,13 +36,12 @@ test('the committed Windows recipes are the spec entries in path order', async (
   const byPath = new Map(committed.map(item => [item.entry.path, addedBytes(item.recipe).toString('utf8')]));
   const eager = [...byPath.entries()].find(([p]) => p.includes('index.eager-app-'))?.[1] ?? '';
   const general = [...byPath.entries()].find(([p]) => p.includes('chunk-general-pane-'))?.[1] ?? '';
-  const updateView = [...byPath.entries()].find(([p]) => p.includes('chunk-view-CA585xtH'))?.[1] ?? '';
   assert.match(eager, /RokNeedsModelBanner/);
   assert.match(eager, /RokModelConfigHost/);
   assert.match(general, /RokModelSettings/);
   assert.match(general, /RokModelConfigModal/);
-  assert.match(updateView, /GrokLocalVersion/);
-  assert.match(updateView, /'1\.7\.0'/);
+  assert.match(general, /GrokLocalVersion/);
+  assert.match(general, /1\.11\.1/);
 });
 
 test('every extension source is carried verbatim by a recipe', async () => {

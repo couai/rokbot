@@ -35,24 +35,24 @@ function createJsxRuntime() {
 }
 
 function load({ storage = memoryStorage(), window = eventTarget(), extra = {} } = {}) {
-  const G = createJsxRuntime();
+  const Y = createJsxRuntime();
   const context = vm.createContext({
     localStorage: storage,
     window,
     grokText: zh,
-    G,
-    W: {
+    Y,
+    J: {
       useSyncExternalStore: (subscribe, getSnapshot) => getSnapshot(),
       useRef: value => ({ current: value }),
       useEffect: () => {},
       useLayoutEffect: () => {},
     },
-    U: (root, style) => ({ className: root?.className ?? '', style: style ?? {} }),
-    JW: { root: { className: 'sand-root' } },
-    zB: (...parts) => parts.filter(Boolean).join(' '),
-    // The official YW: --grok-bot-ink = ink ?? iC(color), and iC(undefined) is the theme's own
+    G: (root, style) => ({ className: root?.className ?? '', style: style ?? {} }),
+    MB: { root: { className: 'sand-root' } },
+    gF: (...parts) => parts.filter(Boolean).join(' '),
+    // The official NB: --grok-bot-ink = ink ?? iC(color), and iC(undefined) is the theme's own
     // --grok-bot-ink token (the official colour map has no entry for "no colour").
-    YW: (props, color, ink, eyeColor, style) => ({
+    NB: (props, color, ink, eyeColor, style) => ({
       ...style,
       width: props.sizePx ?? '100%',
       height: props.sizePx ?? '100%',
@@ -150,13 +150,16 @@ test('RokGrokBotMark and RokGrokBotMarkMirror preserve mirror DOM structure, sha
   const shapes = [];
   const { context } = load({
     extra: {
-      xbt: (frame, body) => {
+      cFt: (frame, body) => {
         shapes.push([frame, body]);
-        return { body: 'M 10 10 L 90 10 L 50 90 Z' };
+        return 'M 10 10 L 90 10 L 50 90 Z';
       },
-      qr: s => `shape:${s}`,
-      WW: s => `inner:${s}`,
-      va: 0.84,
+      ane: () => ({ frame: () => 'frame' }),
+      jr: (ob, _body, _s) => ({ body: [ob] }),
+      OB: s => `shape:${s}`,
+      EB: () => 1,
+      ar: 0,
+      la: () => 1,
     },
   });
   const markTree = context.RokGrokBotMark({ sizePx: 22, className: 'custom', color: undefined, shape: 'star' });
@@ -174,7 +177,7 @@ test('RokGrokBotMark and RokGrokBotMarkMirror preserve mirror DOM structure, sha
   assert.equal(mirrorTree.props['data-rokbot-avatar-shape'], 'heart');
 
   assert.equal(context.rokResolveShapePathD('star'), 'M 10 10 L 90 10 L 50 90 Z');
-  assert.deepEqual(shapes, [['inner:shape:star', 'shape:star']]);
+  assert.deepEqual(shapes, [['shape:star', 0]]);
 });
 
 test('rokAvatarParse defaults to official on Android/Web (rokbot-android) and chassis on Desktop', () => {
@@ -205,24 +208,24 @@ test('a Bot without its own colour takes the theme ink, as the official GrokBotM
 test('Settings > General renders all 6 avatar style radio options and switches live via shared store', () => {
   const page = load();
   const store = page.context.rokAvatarStyleStore();
-  const $ = createJsxRuntime();
+  const Q = createJsxRuntime();
   const context = vm.createContext({
     __rokAvatarStyle: store,
     __rokAvatarDraw: page.context.__rokAvatarDraw,
     grokText: zh,
     window: {},
-    $: $,
-    Q: {
+    Q,
+    Z: {
       useSyncExternalStore: (subscribe, getSnapshot) => getSnapshot(),
       useRef: value => ({ current: value }),
       useEffect: () => {},
     },
-    qn: 'Section',
-    X: 'Row',
-    q: 'Toggle',
-    J: 'Button',
-    bt: {},
-    vr: {},
+    J: 'Section',
+    Y: 'Row',
+    W: 'Toggle',
+    d: 'Button',
+    g: {},
+    v: 'Select',
   });
   context.globalThis = context;
   vm.runInContext(generalPane, context);
@@ -605,7 +608,7 @@ test('RokAvatarCanvas resolves var(--prop) theme tokens and falls back cleanly w
       extra: {
         document,
         getComputedStyle,
-        W: {
+        J: {
           useSyncExternalStore: (sub, snap) => snap(),
           useRef: init => refs[refIdx++] ?? { current: init },
           useEffect: fn => { effects.push(fn); },
@@ -653,7 +656,7 @@ test('RokAvatarCanvas without --grok-bot-eye never paints eyes in the body ink c
     extra: {
       document,
       getComputedStyle,
-      W: {
+      J: {
         useSyncExternalStore: (sub, snap) => snap(),
         useRef: init => (refIdx < refs.length ? refs[refIdx++] : { current: init }),
         useEffect: fn => { effects.push(fn); },
@@ -701,7 +704,7 @@ test('RokAvatarCanvas inherits size from ancestor container and redraws when a 0
       getComputedStyle,
       ResizeObserver: FakeResizeObserver,
       window: { ...eventTarget(), devicePixelRatio: 2 },
-      W: {
+      J: {
         useSyncExternalStore: (sub, snap) => snap(),
         useRef: init => (refIdx < refs.length ? refs[refIdx++] : { current: init }),
         useEffect: fn => { effects.push(fn); },
@@ -755,7 +758,7 @@ test('RokAvatarCanvas resolves var() prop ink/eyeColor via theme vars and preser
     extra: {
       document,
       getComputedStyle,
-      W: {
+      J: {
         useSyncExternalStore: (sub, snap) => snap(),
         useRef: init => (refIdx < refs.length ? refs[refIdx++] : { current: init }),
         useEffect: fn => { effects.push(fn); },
@@ -794,7 +797,7 @@ test('RokAvatarCanvas mirror syncs immediately when its source registers later (
     extra: {
       document,
       getComputedStyle,
-      W: {
+      J: {
         useSyncExternalStore: (sub, snap) => snap(),
         useRef: init => (refIdx++ === 0 ? { current: activeCanvas } : { current: init }),
         useEffect: fn => { targetList.push(fn); },

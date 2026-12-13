@@ -123,7 +123,11 @@ import { CanvasLinkOrigins, CanvasStore, configuredCanvasOrigin } from "./canvas
 import { routeCanvas } from "./canvas-http.mjs";
 import { routeCanvasApi } from "./canvas-api.mjs";
 import { createSpeedTest } from "./speedtest.mjs";
-import { SuggestionsService, SuggestionsSettings } from "./suggestions.mjs";
+import { SuggestionsService, SuggestionsSettings, REPLY_SUGGESTIONS_RPC_PATH } from "./suggestions.mjs";
+import { StreamingStt, STREAM_STT_SSE_PATH, BIDI_APPEND_PATH } from "./streaming-stt.mjs";
+import { SkillRevisionsStore } from "./skill-revisions-store.mjs";
+import { LocalAppsStore } from "./local-apps-store.mjs";
+import { MobileUpstreamRpcs } from "./mobile-upstream-rpcs.mjs";
 import { createTasksProactiveApi } from "./tasks-proactive-api.mjs";
 import { createContextApi } from "./context-api.mjs";
 
@@ -754,6 +758,23 @@ export async function createSelfHostServer(options = {}) {
     webhooks,
   });
   const canAccessAgent = (userId, agentId) => tenants.canAccessAgent(userId ?? PRIMARY_USER_ID, agentId);
+  const streamingStt = new StreamingStt({ speech });
+  const skillRevisions = new SkillRevisionsStore(dataDir);
+  const localApps = new LocalAppsStore(dataDir);
+  const mobileUpstreamRpcs = new MobileUpstreamRpcs({
+    dataDir,
+    canvasStore,
+    skillRevisions,
+    localApps,
+    hostCall: internalHostClient(hostUrl, internalToken),
+    device: (req, isWeb = false) => device(req, isWeb),
+    connections,
+    limiter,
+    canAccessAgent,
+    userPermissionsFor,
+    origin: (req, isWeb = false) => requestOrigin(req, isWeb),
+    publicOrigin: async (fallbackMainOrigin = '') => configuredCanvasOrigin() ?? fallbackMainOrigin,
+  });
   const parseLimitEnv = (name, fallback) => {
     const raw = process.env[name];
     if (raw === undefined || raw === "") return fallback;
@@ -2825,6 +2846,51 @@ export async function createSelfHostServer(options = {}) {
         userId: found.userId,
       }), requestId });
     }
+    if (request.method === "POST" && path === REPLY_SUGGESTIONS_RPC_PATH) {
+      const found = device(request, web);
+      limiter.check(`reply-suggestions:${found.id}`, 60);
+      connections.track(found.id, response);
+      const body = await jsonBody(request, 64 * 1024, { allowEmpty: true });
+      const rawAgentId = typeof body?.agentId === "string" ? body.agentId.trim() : "";
+      if (rawAgentId) {
+        check(/^[A-Za-z0-9_-]{1,128}$/.test(rawAgentId), 400, "Bot ID 无效");
+        check(canAccessAgent(found.userId, rawAgentId), 404, "Bot 不存在");
+      }
+      const userSuggestionsSettings = await suggestionsSettings.forUser(found.userId);
+      const abort = new AbortController();
+      const cancel = () => { if (!response.writableEnded) abort.abort(new Error("Reply suggestion request cancelled")); };
+      request.once("aborted", cancel);
+      response.once("close", cancel);
+      const reply = await suggestions.suggestForMessage({
+        subject: body?.subject,
+        context: Array.isArray(body?.context) ? body.context : [],
+        locale: request.headers?.["accept-language"] ?? "",
+        settings: userSuggestionsSettings,
+        signal: abort.signal,
+        userId: found.userId,
+        agentId: rawAgentId,
+      });
+      if (abort.signal.aborted || response.destroyed) return;
+      return sendJson(response, 200, reply);
+    }
+    if (request.method === "POST" && path === STREAM_STT_SSE_PATH) {
+      const found = device(request, web);
+      check(userPermissionsFor(found).voice !== false, 403, "管理员已关闭该账号的语音权限");
+      limiter.check(`speech:${found.id}`, 30);
+      connections.track(found.id, response);
+      return streamingStt.handleStream(request, response, { deviceId: found.id, userId: found.userId });
+    }
+    if (request.method === "POST" && path === BIDI_APPEND_PATH) {
+      const found = device(request, web);
+      check(userPermissionsFor(found).voice !== false, 403, "管理员已关闭该账号的语音权限");
+      limiter.check(`speech:${found.id}`, 600);
+      connections.track(found.id, response);
+      return streamingStt.handleAppend(request, response, { deviceId: found.id, userId: found.userId });
+    }
+    if (await mobileUpstreamRpcs.route(request, response, path, { web, mainOrigin })) return;
+    if (await localApps.serveHttp(request, response, path, {
+      authorize: async req => { try { return device(req, web); } catch { return null; } },
+    })) return;
     if (path.startsWith("/local/tasks") || path.startsWith("/local/proactive")) {
       const found = device(request, web);
       const handled = await tasksProactiveApi.handleTasksAndProactive({
@@ -3288,6 +3354,7 @@ export async function createSelfHostServer(options = {}) {
           onDeleted: async (ids) => {
             for (const id of ids) invalidateOutlineCache(id);
             await canvasStore.removeAgents(ids);
+            await skillRevisions.removeAgents(ids);
             await webhooks.removeAgents(ids);
             await notifications.removeAgents(ids);
             await suggestions.removeAgents(ids);
@@ -3649,6 +3716,9 @@ export async function createSelfHostServer(options = {}) {
     webClient,
     suggestions,
     suggestionsSettings,
+    streamingStt,
+    skillRevisions,
+    localApps,
     dataDir,
     async start(
       port = Number(process.env.ROKBOT_PORT ?? process.env.GROKBOT_PORT ?? 8000),
@@ -3687,6 +3757,7 @@ export async function createSelfHostServer(options = {}) {
       await models.close();
       await voice.close(); await synthesis.close(); await voiceConfig.close();
       await speech.close();
+      streamingStt.close();
       notifications.close();
       suggestions.close();
       notificationSettings.close();
@@ -3712,6 +3783,8 @@ export async function createSelfHostServer(options = {}) {
         autoCompactionSettings.store.tail,
         prompts.store.tail,
         skills.store.tail,
+        skillRevisions.tail,
+        localApps.tail,
         executionNode.store.tail,
         executionNode.boxRegistry.store.tail,
         plugins.store.tail, plugins.operations,

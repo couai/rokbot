@@ -132,9 +132,32 @@ final class PairipActivityPorts {
         }
     }
 
-    /** Super.onCreate via the pairip trampoline (onCreate$NNN wraps invoke-super). */
+    /** Super.onCreate via the pairip trampoline (exact name or prefix$* for randomized 1.31.0+ suffixes). */
     private static void superOnCreate(Activity act, Class<?> owner, String trampoline, Bundle saved) throws Exception {
-        findMethod(owner, trampoline, 2).invoke(null, act, saved);
+        callCompatTrampoline(owner, trampoline, act, saved);
+    }
+
+    /** Calls an exact synthetic {@code name$suffix} if present, otherwise resolves {@code name$*} by parameter types. */
+    private static Object callCompatTrampoline(Class<?> owner, String nameAndSuffix, Object... args) throws Exception {
+        for (Class<?> c = owner; c != null; c = c.getSuperclass()) {
+            for (Method m : c.getDeclaredMethods()) {
+                if (m.getName().equals(nameAndSuffix) && m.getParameterTypes().length == args.length) {
+                    m.setAccessible(true);
+                    return m.invoke(null, args);
+                }
+            }
+        }
+        int dollar = nameAndSuffix.indexOf('$');
+        String prefix = dollar >= 0 ? nameAndSuffix.substring(0, dollar) : nameAndSuffix;
+        return callTrampoline(owner, prefix, args);
+    }
+
+    private static Object callFirstTrampoline(Class<?> owner, String[] names, Object... args) throws Exception {
+        for (String name : names) {
+            Method m = findTrampoline(owner, name, args);
+            if (m != null) return m.invoke(null, args);
+        }
+        throw new IllegalStateException("missing trampoline " + String.join("/", names) + "$* on " + owner.getName());
     }
 
     private static void finishQuietly(Activity act, String why, Throwable t) {
@@ -477,7 +500,7 @@ final class PairipActivityPorts {
 
         Object videoPlayer = callTrampoline(fpa, "getVideoPlayer", videoView);
         fieldOfType(fpa, VIDEO_PLAYER_CLS).set(act, videoPlayer);
-        Object exo = videoPlayer != null ? callTrampoline(fpa, "p3", videoPlayer) : null;
+        Object exo = videoPlayer != null ? callFirstTrampoline(fpa, new String[]{"p3", "o3"}, videoPlayer) : null;
         if (exo != null) {
             Object oldPlayerView = callTrampoline(fpa, "getPlayerView", videoView);
             Method switchTarget = null; // PlayerView.switchTargetView(Player, PlayerView, PlayerView)
@@ -491,7 +514,7 @@ final class PairipActivityPorts {
             }
             if (switchTarget == null) throw new IllegalStateException("PlayerView.switchTargetView not found");
             switchTarget.invoke(null, exo, oldPlayerView, playerView);
-            callTrampoline(fpa, "B3", videoPlayer); // hasBeenDisconnectedFromVideoView()
+            callFirstTrampoline(fpa, new String[]{"B3", "A3"}, videoPlayer); // hasBeenDisconnectedFromVideoView()
         }
 
         callTrampoline(fpa, "o", videoManager, videoViewId, act); // registerFullscreenPlayerActivity
@@ -501,7 +524,7 @@ final class PairipActivityPorts {
             Object player = callTrampoline(fpa, "getPlayer", playerView);
             Class<?> pip = player != null ? findPipUtils127(fpa) : null;
             if (pip != null) {
-                Object videoSize = callTrampoline(fpa, "C0", player);
+                Object videoSize = callFirstTrampoline(fpa, new String[]{"C0", "x0"}, player);
                 int w = playerView.getWidth();
                 int h = playerView.getHeight();
                 Object contentFit = callTrampoline(fpa, "getContentFit", videoView);
@@ -562,14 +585,14 @@ final class PairipActivityPorts {
             fpa = ownerClass(act, FULLSCREEN_PLAYER);
             Object videoPlayer = fieldOfType(fpa, VIDEO_PLAYER_CLS).get(act);
             boolean didFinish = (Boolean) booleanField(fpa, 0).get(act);
-            if (videoPlayer != null && !(Boolean) callTrampoline(fpa, "y3", videoPlayer) && !didFinish) {
-                Object exo = callTrampoline(fpa, "p3", videoPlayer);
-                boolean playing = exo != null && (Boolean) callTrampoline(fpa, "l", exo);
+            if (videoPlayer != null && !(Boolean) callFirstTrampoline(fpa, new String[]{"y3", "x3"}, videoPlayer) && !didFinish) {
+                Object exo = callFirstTrampoline(fpa, new String[]{"p3", "o3"}, videoPlayer);
+                boolean playing = exo != null && (Boolean) callFirstTrampoline(fpa, new String[]{"l", "M"}, exo);
                 booleanField(fpa, 1).set(act, playing);
                 if (playing) {
                     Object playerView = fieldOfType(fpa, PLAYER_VIEW_CLS).get(act);
                     if (playerView != null) callTrampoline(fpa, "setUseController", playerView, false);
-                    callTrampoline(fpa, "pause", callTrampoline(fpa, "p3", videoPlayer));
+                    callTrampoline(fpa, "pause", callFirstTrampoline(fpa, new String[]{"p3", "o3"}, videoPlayer));
                 }
             }
             Field hf = helperField(fpa);
@@ -653,12 +676,12 @@ final class PairipActivityPorts {
             // androidx.browser CustomTabsIntent.Builder (R8: androidx.browser.customtabs.d$b).
             Class<?> builderCls = Class.forName("androidx.browser.customtabs.d$b", true, bpa.getClassLoader());
             Object builder = builderCls.getConstructor().newInstance();
-            Object tabsIntent = callStatic(bpa, "a$007", builder);                 // build()
+            Object tabsIntent = callCompatTrampoline(bpa, "a$007", builder);       // build()
             Intent launch = (Intent) getField(tabsIntent, tabsIntent.getClass(), "a"); // CustomTabsIntent.intent
             Bundle extras = tabsData.getExtras();
             if (extras != null) launch.putExtras(extras);
             if (tabsData.getPackage() != null) launch.setPackage(tabsData.getPackage());
-            callStatic(bpa, "a$012", tabsIntent, act, Uri.parse(url));           // launchUrl(this, uri)
+            callCompatTrampoline(bpa, "a$012", tabsIntent, act, Uri.parse(url)); // launchUrl(this, uri)
             // companion `instance = WeakReference(this)`; field a = hasLaunchedCustomTab.
             Field instance = findField(bpa, "d");
             instance.set(null, new java.lang.ref.WeakReference<>(act));
@@ -675,11 +698,16 @@ final class PairipActivityPorts {
         Class<?> cia = ownerClass(act, CROP_IMAGE);
         superOnCreate(act, cia, "onCreate$001", saved);
         try {
-            Class<?> bindingCls = Class.forName(CROP_BINDING, true, cia.getClassLoader());
+            Class<?> bindingCls;
+            try {
+                bindingCls = Class.forName("J7.a", true, cia.getClassLoader());
+            } catch (ClassNotFoundException ignored) {
+                bindingCls = Class.forName(CROP_BINDING, true, cia.getClassLoader());
+            }
             Object binding = findMethod(bindingCls, "c", 1).invoke(null, act.getLayoutInflater());
-            View cropView = (View) callStatic(cia, "b$003", binding);   // binding.cropImageView (also the root)
-            callStatic(cia, "setContentView$004", act, cropView);
-            callStatic(cia, "s0$005", act, cropView);                 // setCropImageView (virtual)
+            View cropView = (View) callCompatTrampoline(cia, "b$003", binding);   // binding.cropImageView (also the root)
+            callCompatTrampoline(cia, "setContentView$004", act, cropView);
+            callCompatTrampoline(cia, "s0$005", act, cropView);                 // setCropImageView (virtual)
             setField(act, cia, "f", binding);
 
             Intent intent = act.getIntent();
@@ -703,36 +731,36 @@ final class PairipActivityPorts {
                     boolean gallery = findField(optCls, "a").getBoolean(options);
                     boolean camera = findField(optCls, "b").getBoolean(options);
                     if (chooser) {
-                        callStatic(cia, "z0$011", act);
+                        callCompatTrampoline(cia, "z0$011", act);
                     } else if (gallery && camera) {
                         Function1<Object, Object> openSource = src -> {
                             try {
                                 if (String.valueOf(src).toUpperCase(java.util.Locale.US).contains("CAMERA")) {
-                                    callStatic(cia, "o0$014", act);
+                                    callCompatTrampoline(cia, "o0$014", act);
                                 } else {
-                                    callStatic(cia, "a$013", getField(act, cia, "h"), "image/*");
+                                    callCompatTrampoline(cia, "a$013", getField(act, cia, "h"), "image/*");
                                 }
                             } catch (Throwable t) {
                                 finishQuietly(act, "crop source launch failed", t);
                             }
                             return null;
                         };
-                        callStatic(cia, "w0$012", act, openSource);
+                        callCompatTrampoline(cia, "w0$012", act, openSource);
                     } else if (gallery) {
-                        callStatic(cia, "a$013", getField(act, cia, "h"), "image/*");
+                        callCompatTrampoline(cia, "a$013", getField(act, cia, "h"), "image/*");
                     } else if (camera) {
-                        callStatic(cia, "o0$014", act);
+                        callCompatTrampoline(cia, "o0$014", act);
                     } else {
                         act.finish();
                     }
                 } else {
-                    callStatic(cia, "setImageUriAsync$010", cropView, source);
+                    callCompatTrampoline(cia, "setImageUriAsync$010", cropView, source);
                 }
             } else {
                 String tmp = saved.getString("bundle_key_tmp_uri");
                 if (tmp != null) setField(act, cia, "g", Uri.parse(tmp));
             }
-            callStatic(cia, "t0$017", act);  // setCustomizations()
+            callCompatTrampoline(cia, "t0$017", act);  // setCustomizations()
             // The upstream back callback only does setResult(CANCELED)+finish(), which is the default.
         } catch (Throwable t) {
             act.setResult(Activity.RESULT_CANCELED);
@@ -795,8 +823,8 @@ final class PairipActivityPorts {
                     WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED);
             try {
                 Class<?> provider = Class.forName("com.braze.d", true, bwa.getClassLoader());
-                Object config = callStatic(bwa, "d$004", provider.getField("a").get(null), act);
-                if ((Boolean) callStatic(bwa, "getShouldUseWindowFlagSecureInActivities$005", config)) {
+                Object config = callCompatTrampoline(bwa, "d$004", provider.getField("a").get(null), act);
+                if ((Boolean) callCompatTrampoline(bwa, "getShouldUseWindowFlagSecureInActivities$005", config)) {
                     window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE);
                 }
             } catch (Throwable ignored) {}
@@ -812,8 +840,8 @@ final class PairipActivityPorts {
             s.setLoadWithOverviewMode(true);
             s.setDisplayZoomControls(false);
             s.setDomStorageEnabled(true);
-            webView.setWebChromeClient((WebChromeClient) callStatic(bwa, "createWebChromeClient$020", act));
-            webView.setWebViewClient((WebViewClient) callStatic(bwa, "createWebViewClient$022", act));
+            webView.setWebChromeClient((WebChromeClient) callCompatTrampoline(bwa, "createWebChromeClient$020", act));
+            webView.setWebViewClient((WebViewClient) callCompatTrampoline(bwa, "createWebViewClient$022", act));
             Intent intent = act.getIntent();
             Bundle extras = intent != null ? intent.getExtras() : null;
             String url = extras != null ? extras.getString("url") : null;

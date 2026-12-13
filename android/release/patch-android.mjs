@@ -61,6 +61,28 @@ const SPLASH_DRAWABLE_RE = /^res\/drawable(?:-(mdpi|hdpi|xhdpi|xxhdpi|xxxhdpi|no
 // configurations (denser screens scale a 1152 px image down) and every splash path ends in .webp.
 const SYSTEM_SPLASH_RE = /^res\/drawable(?:-night)?-(mdpi|hdpi|xhdpi|xxhdpi|xxxhdpi|nodpi)(?:-v\d+)?\/splashscreen_logo\.(?:png|webp)$/i;
 const SPLASH_DENSITY_FILES = { mdpi: 'splashscreen_logo-mdpi.webp', xxxhdpi: 'splashscreen_logo-xxxhdpi.webp' };
+const SPLASH_WORDMARK_RE = /^res\/drawable(?:-[a-z0-9]+)*\/(?:splashscreen_wordmark(?:_on_(?:light|dark))?|assets_splashwordmark_[a-z0-9_]+)\.(?:png|webp)$/i;
+
+function buildTransparent1x1Png() {
+  const chunk = (type, data) => {
+    const typeBuf = Buffer.from(type, 'ascii');
+    const lenBuf = Buffer.alloc(4);
+    lenBuf.writeUInt32BE(data.length, 0);
+    const body = Buffer.concat([typeBuf, data]);
+    const crcBuf = Buffer.alloc(4);
+    crcBuf.writeUInt32BE(zlib.crc32(body) >>> 0, 0);
+    return Buffer.concat([lenBuf, body, crcBuf]);
+  };
+  const sig = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(1, 0);
+  ihdr.writeUInt32BE(1, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 6; // RGBA
+  const idat = zlib.deflateSync(Buffer.from([0, 0, 0, 0, 0]));
+  return Buffer.concat([sig, chunk('IHDR', ihdr), chunk('IDAT', idat), chunk('IEND', Buffer.alloc(0))]);
+}
+const TRANSPARENT_1X1_PNG = buildTransparent1x1Png();
 // React Native's own app icon asset (assets/appIcon/assets/dark.svg), shown in-app (notification prompt).
 const RN_APP_ICON_RE = /^res\/raw\/assets_appicon_[a-z0-9_]+\.svg$/i;
 const LOGO_SVG_PATH = path.resolve(ROOT_DIR, 'assets/logo/rokbot-app-icon.svg');
@@ -98,7 +120,7 @@ function setAdaptiveDrawableAttr(node, type, data) {
 
 export function patchLauncherIcons(entries, logoDir = LOGO_ANDROID_DIR) {
   if (!logoDir || !fs.existsSync(logoDir)) {
-    return { entries, replaced: 0, inserted: 0, adaptiveIconsPatched: 0, brandDrawablesReplaced: 0, iconBackgroundPatched: 0 };
+    return { entries, replaced: 0, inserted: 0, adaptiveIconsPatched: 0, brandDrawablesReplaced: 0, iconBackgroundPatched: 0, splashWordmarksRemoved: 0 };
   }
   const iconMap = new Map();
   for (const density of ICON_DENSITIES) {
@@ -110,7 +132,7 @@ export function patchLauncherIcons(entries, logoDir = LOGO_ANDROID_DIR) {
     }
   }
   if (iconMap.size === 0) {
-    return { entries, replaced: 0, inserted: 0, adaptiveIconsPatched: 0, brandDrawablesReplaced: 0, iconBackgroundPatched: 0 };
+    return { entries, replaced: 0, inserted: 0, adaptiveIconsPatched: 0, brandDrawablesReplaced: 0, iconBackgroundPatched: 0, splashWordmarksRemoved: 0 };
   }
 
   const pickDensityAsset = (rawDensity, preferredKind = 'ic_launcher_foreground') => {
@@ -137,6 +159,7 @@ export function patchLauncherIcons(entries, logoDir = LOGO_ANDROID_DIR) {
   let replaced = 0;
   let adaptiveIconsPatched = 0;
   let brandDrawablesReplaced = 0;
+  let splashWordmarksRemoved = 0;
   const updated = entries.map(entry => {
     if (ADAPTIVE_ICON_XML_RE.test(entry.name)) {
       try {
@@ -183,6 +206,12 @@ export function patchLauncherIcons(entries, logoDir = LOGO_ANDROID_DIR) {
         brandDrawablesReplaced++;
         return createEntry(entry.name, pngBuf, { store: false });
       }
+    }
+
+    if (SPLASH_WORDMARK_RE.test(entry.name)) {
+      splashWordmarksRemoved++;
+      brandDrawablesReplaced++;
+      return createEntry(entry.name, TRANSPARENT_1X1_PNG, { store: false });
     }
 
     if (RN_APP_ICON_RE.test(entry.name) && fs.existsSync(LOGO_SVG_PATH)) {
@@ -251,7 +280,7 @@ export function patchLauncherIcons(entries, logoDir = LOGO_ANDROID_DIR) {
     }
   }
 
-  return { entries: result, replaced, inserted, adaptiveIconsPatched, brandDrawablesReplaced, iconBackgroundPatched, splashDensitiesAdded };
+  return { entries: result, replaced, inserted, adaptiveIconsPatched, brandDrawablesReplaced, iconBackgroundPatched, splashDensitiesAdded, splashWordmarksRemoved };
 }
 
 const PAIRING_CODE_RE = /^[A-HJ-NP-Z2-9]{6}$/i;

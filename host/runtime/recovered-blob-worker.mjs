@@ -313,6 +313,11 @@ export async function describeRecoveredBlobWorker(state) {
   const entryPath = join(state, 'recovered-worker/agent-isolation/agent-store-worker.cjs');
   if (provenance.sourceSha256 !== sourceSha256 || hash(prepared) !== provenance.sha256 ||
       hash(await readFile(entryPath)) !== provenance.entrySha256) throw new Error('Prepared blob worker provenance mismatch');
+  if (provenance.directBundle === true) {
+    return { configured: true, directBundle: true, sourceSha256, preparedSha256: provenance.sha256, entryPath,
+      entrySha256: provenance.entrySha256, moduleBytesSha256: hash('[]'),
+      bindings: provenance.bindings, sharedBindings: provenance.sharedBindings, modules: [] };
+  }
   const directory = join(state, 'recovered-core/stable');
   const manifest = JSON.parse(await readFile(join(directory, 'blob-worker-provenance.json'), 'utf8'));
   if (manifest.sourceSha256 !== sourceSha256) throw new Error('Worker modules source mismatch');
@@ -330,10 +335,11 @@ export async function describeRecoveredBlobWorker(state) {
 export async function loadRecoveredBlobWorker(state) {
   const status = await describeRecoveredBlobWorker(state);
   const library = createRequire(import.meta.url)(join(state, 'blob-worker-library.cjs'));
+  const moduleDirectory = status.directBundle ? state : join(state, 'recovered-core/stable');
   const constructed = await constructRecoveredModules(
     library.blobWorkerRecoveryPlan,
     library.getBlobWorkerRecoveryBindings(),
-    join(state, 'recovered-core/stable'),
+    moduleDirectory,
     'Blob worker',
     {
       overrides: {

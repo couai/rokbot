@@ -111,7 +111,8 @@ test('local MCP extension starts without waiting for an unreachable execution bo
     { label: 'background MCP configuration apply' });
   assert.equal(applied.revision, 1);
   assert.deepEqual(h.calls.loadServers.at(-1), { mcpServers: {} });
-  assert.ok(h.logs.some(line => line.includes('configuration applied: revision=1')));
+  assert.ok(await pollUntil(() => h.logs.some(line => line.includes('configuration applied: revision=1')),
+    { label: 'configuration applied log' }));
 });
 
 test('failed MCP applies are retried with backoff until the box answers', async t => {

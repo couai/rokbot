@@ -2915,9 +2915,14 @@ public class RokBotBootstrap {
                 view.setTag(TAG_OVERRIDDEN_TARGET, null);
                 view.setTag(TAG_IDENTITY_ROLE, null);
             }
+            if (view instanceof TextView && !(view instanceof android.widget.EditText)) {
+                RokBotBrandText.apply(activity, (TextView) view, paired);
+            }
             if (paired && view instanceof TextView && !(view instanceof android.widget.EditText)) {
-                applyIdentityText(activity, (TextView) view, label.trim());
-                applyVersionLine(activity, (TextView) view, label.trim());
+                String refreshed = extractViewText(view);
+                String trimmed = refreshed != null ? refreshed.trim() : label.trim();
+                applyIdentityText(activity, (TextView) view, trimmed);
+                applyVersionLine(activity, (TextView) view, trimmed);
             }
             if (SYNTHETIC_IDENTITY_AVATAR.equalsIgnoreCase(label.trim())) {
                 applyAvatarOverlay(activity, view, paired);

@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { cp, mkdir } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -54,7 +55,9 @@ for (const entry of [
   "recovered-core",
   "recovered-worker",
 ]) {
-  await cp(join(root, "seed", entry), join(state, entry), {
+  const source = join(root, "seed", entry);
+  if (!existsSync(source)) continue;
+  await cp(source, join(state, entry), {
     recursive: true,
     force: true,
   });

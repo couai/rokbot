@@ -59,12 +59,13 @@ function rokResolveShapePathD(rawShape) {
   if (rokShapeDStringCache.has(key)) return rokShapeDStringCache.get(key);
   let d = null;
   try {
-    if (typeof xbt === 'function' && typeof qr === 'function' && typeof WW === 'function') {
-      const body = qr(key);
-      const fillVal = typeof va === 'number' ? va : undefined;
-      const fill = typeof VW === 'function' ? VW(body, fillVal) : fillVal;
-      const built = xbt(WW(body), body, 100, fill);
-      if (typeof built?.body === 'string' && built.body) d = built.body;
+    if (typeof ane === 'function' && typeof jr === 'function' && typeof cFt === 'function' && typeof OB === 'function' && typeof EB === 'function') {
+      const fillVal = typeof ar === 'number' ? ar : undefined;
+      const scale = EB(key, fillVal);
+      const size = 100 * (typeof la === 'function' ? la(scale) : scale);
+      const offset = (size - 100) / 2;
+      const built = jr(OB(key), key, size)?.body?.map(part => cFt(part, offset)).join('');
+      if (typeof built === 'string' && built) d = built;
     }
   } catch {}
   if (!d) d = ROK_FALLBACK_SHAPE_D[key] || ROK_FALLBACK_SHAPE_D.blob;
@@ -1070,12 +1071,12 @@ function rokSubscribeTicker(fn) {
 }
 
 function rokUseIsomorphicLayoutEffect(effect, deps) {
-  return (typeof W.useLayoutEffect === 'function' ? W.useLayoutEffect : W.useEffect)(effect, deps);
+  return (typeof J.useLayoutEffect === 'function' ? J.useLayoutEffect : J.useEffect)(effect, deps);
 }
 
 function RokAvatarCanvas({ styleId, shape, color, ink, eyeColor, state, sourceId, mirrorOf, isPaused, maxFrameRate, isEmphasized, isFollowingPointer, spinSignal, controllerRef }) {
-  const canvasRef = W.useRef(null);
-  const animRef = W.useRef({
+  const canvasRef = J.useRef(null);
+  const animRef = J.useRef({
     gaze: { x: 0, y: 0 },
     manualGaze: null,
     blinkAt: (globalThis.performance?.now?.() ?? 0) / 1000 + 1.1 + Math.random() * 2.4,
@@ -1085,14 +1086,14 @@ function RokAvatarCanvas({ styleId, shape, color, ink, eyeColor, state, sourceId
     resolvedInk: null,
     resolvedEye: null,
   });
-  const propsRef = W.useRef({});
+  const propsRef = J.useRef({});
   propsRef.current = { styleId, shape, color, ink, eyeColor, state, sourceId, mirrorOf, isPaused, maxFrameRate, isEmphasized, isFollowingPointer };
 
   const triggerPoke = () => {
     animRef.current.pokeStart = (globalThis.performance?.now?.() ?? 0) / 1000;
   };
 
-  W.useEffect(() => {
+  J.useEffect(() => {
     const nextSpin = spinSignal ?? 0;
     if (nextSpin !== animRef.current.lastSpin) {
       animRef.current.lastSpin = nextSpin;
@@ -1100,7 +1101,7 @@ function RokAvatarCanvas({ styleId, shape, color, ink, eyeColor, state, sourceId
     }
   }, [spinSignal]);
 
-  W.useEffect(() => {
+  J.useEffect(() => {
     if (!controllerRef) return undefined;
     const handle = {
       poke(kind) { if (!kind || kind === 'spin') triggerPoke(); },
@@ -1111,7 +1112,7 @@ function RokAvatarCanvas({ styleId, shape, color, ink, eyeColor, state, sourceId
             ? { x: Number(vec.x), y: Number(vec.y) }
             : null;
       },
-      // The 1.7.0 mark controller is { gaze, setExpression, poke }: the Bot list calls gaze while the
+      // The 1.11.1 mark controller is { gaze, setExpression, poke }: the Bot list calls gaze while the
       // pointer is over a row, the computer preview sets a resting gaze and expression.
       gaze(vec) { handle.setGaze(vec); },
       setExpression(expression) { animRef.current.expression = typeof expression === 'string' ? expression : null; },
@@ -1124,7 +1125,7 @@ function RokAvatarCanvas({ styleId, shape, color, ink, eyeColor, state, sourceId
     };
   }, [controllerRef]);
 
-  W.useEffect(() => {
+  J.useEffect(() => {
     if (!isFollowingPointer) return undefined;
     rokTrackGlobalPointer(true);
     return () => rokTrackGlobalPointer(false);
@@ -1323,9 +1324,9 @@ function RokAvatarCanvas({ styleId, shape, color, ink, eyeColor, state, sourceId
     };
   }, [styleId, shape, color, ink, eyeColor, state, mirrorOf, isPaused]);
 
-  return G.jsx('span', {
+  return Y.jsx('span', {
     style: { display: 'block', width: '100%', height: '100%', position: 'relative' },
-    children: G.jsx('canvas', {
+    children: Y.jsx('canvas', {
       ref: canvasRef,
       style: { display: 'block', width: '100%', height: '100%' },
     }),
@@ -1334,7 +1335,7 @@ function RokAvatarCanvas({ styleId, shape, color, ink, eyeColor, state, sourceId
 
 function RokUseAvatarStyle() {
   const store = rokAvatarStyleStore();
-  return W.useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot).style;
+  return J.useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot).style;
 }
 
 function RokGrokBotMark(e) {
@@ -1346,15 +1347,13 @@ function RokGrokBotMark(e) {
   const resolvedShape = rokNormalizeShapeName(shape);
   const resolvedState = state === void 0 ? 'idle' : state;
   const pausedFlag = Boolean(isPaused);
-  const rootMeta = U(JW.root, style);
-  const fullClass = zB('sand-grok-bot-mark', rootMeta.className, className);
-  // Official XW_orig: YW(e, color, ink, eyeColor) -> --grok-bot-ink = ink ?? qW(color). Without a
-  // colour the ink is qW(undefined), i.e. the theme's --grok-bot-ink. Forcing 'cyan' drew the
-  // never-coloured Bot in the cyan palette instead of the theme colour.
-  const fullStyle = YW(e, color, ink, eyeColor, rootMeta.style);
+  const rootMeta = G(MB.root, style);
+  const fullClass = gF('sand-grok-bot-mark', rootMeta.className, className);
+  // Official PB_orig: NB(e, color, ink, eyeColor, rootMeta.style) -> --grok-bot-ink = ink ?? jB(color).
+  const fullStyle = NB(e, color, ink, eyeColor, rootMeta.style);
   if (fullStyle && fullStyle.width == null) fullStyle.width = '100%';
   if (fullStyle && fullStyle.height == null) fullStyle.height = '100%';
-  return G.jsxs('span', {
+  return Y.jsxs('span', {
     'aria-hidden': true,
     className: fullClass,
     'data-grok-state': resolvedState,
@@ -1363,7 +1362,7 @@ function RokGrokBotMark(e) {
     'data-rokbot-avatar-shape': resolvedShape,
     style: fullStyle,
     children: [
-      G.jsx(RokAvatarCanvas, {
+      Y.jsx(RokAvatarCanvas, {
         styleId: activeStyle,
         shape: resolvedShape,
         color,
@@ -1392,12 +1391,12 @@ function RokGrokBotMarkMirror(e) {
   const safeColor = color ?? mirrorEntry?.color;
   const safeInk = ink ?? mirrorEntry?.ink;
   const safeEye = eyeColor ?? mirrorEntry?.eyeColor;
-  const rootMeta = U(JW.root, style);
-  const fullClass = zB('sand-grok-bot-mark', 'sand-grok-bot-mark--mirror', rootMeta.className, className);
-  const fullStyle = YW(e, safeColor, safeInk, safeEye, rootMeta.style);
+  const rootMeta = G(MB.root, style);
+  const fullClass = gF('sand-grok-bot-mark', 'sand-grok-bot-mark--mirror', rootMeta.className, className);
+  const fullStyle = NB(e, safeColor, safeInk, safeEye, rootMeta.style);
   if (fullStyle && fullStyle.width == null) fullStyle.width = '100%';
   if (fullStyle && fullStyle.height == null) fullStyle.height = '100%';
-  return G.jsxs('span', {
+  return Y.jsxs('span', {
     'aria-hidden': true,
     className: fullClass,
     'data-grok-state': resolvedState,
@@ -1406,7 +1405,7 @@ function RokGrokBotMarkMirror(e) {
     ref,
     style: fullStyle,
     children: [
-      G.jsx(RokAvatarCanvas, {
+      Y.jsx(RokAvatarCanvas, {
         styleId: activeStyle,
         shape: shape ?? mirrorEntry?.shape,
         color,

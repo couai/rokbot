@@ -132,7 +132,10 @@ export async function installRecoveredComputer(library, directory) {
     const prev = shared.prototype.applyEnvironment;
     shared.prototype.applyEnvironment = async function applyEnvironment(ctx, update) {
       await prev.call(this, ctx, update);
-      const inner = this.inner;
+      let inner = this.inner;
+      while (inner && typeof inner.applyEnvironmentToLiveForkWindows !== 'function' && inner.inner) {
+        inner = inner.inner;
+      }
       if (inner && typeof inner.applyEnvironmentToLiveForkWindows === 'function') {
         await inner.applyEnvironmentToLiveForkWindows(ctx, update);
       }

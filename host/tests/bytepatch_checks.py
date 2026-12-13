@@ -89,15 +89,15 @@ class PinnedPatchTests(unittest.TestCase):
 
     def test_tool_stream_recipe_waits_for_both_error_branches(self):
         recipe = bytepatch.load(Path(__file__).resolve().parents[1] / 'recipes' / 'host' /
-                                'release-reliability__engine-tool-stream-executor.mjs.gbp.gz')
+                                'release-reliability__sand-eval-library-reliable.cjs.gbp.gz')
         additions = b''.join(base64.b64decode(operation[1]) for operation in recipe['ops'] if operation[0] == 'add')
-        self.assertIn(b'1.throw(error63), stream22.close()]', additions)
-        self.assertIn(b'.catch(() =>', additions)
+        self.assertIn(b'await Promise.allSettled([n.throw(i),r.close()])', additions)
+        self.assertIn(b'.catch(()=>', additions)
         source = pinned_host_archive('sand-host/sand-eval-runner.cjs')
         if source is not None:
             applied = bytepatch.apply(source, recipe)
-            self.assertIn(b'await Promise.allSettled([stream1.throw(error63), stream22.close()])', applied)
-            self.assertIn(b'.catch(() => interactionHandler.invocationId)', applied)
+            self.assertIn(b'await Promise.allSettled([n.throw(i),r.close()])', applied)
+            self.assertIn(b'invocationId:_.invocationId.catch(()=>n.invocationId)', applied)
 
     def test_runtime_recipe_replaces_the_middle_and_keeps_every_other_byte(self):
         source = self.raw
@@ -192,7 +192,7 @@ class PinnedPatchTests(unittest.TestCase):
     def test_all_manifest_recipes_use_rokbot_schema_without_legacy_grokbot_shims(self):
         recipes_dir = Path(__file__).resolve().parents[1] / 'recipes' / 'host'
         manifest = json.loads((recipes_dir / 'manifest.json').read_text())
-        self.assertEqual(manifest['archive']['version'], '7891cb0')
+        self.assertEqual(manifest['archive']['version'], 'f998b54')
         disk_recipes = sorted(p.name for p in recipes_dir.glob('*.gbp.gz'))
         # One recipe file can serve two manifest targets when both rebuild to the same bytes (a
         # release-reliability module and its recovered-core twin), so compare the file sets.
@@ -212,10 +212,10 @@ class PinnedPatchTests(unittest.TestCase):
         if source is None:
             self.skipTest('set ROKBOT_TEST_HOST_ARCHIVE to run the pinned Host recipe check')
         expected = {
-            'recovered-core__stable__harness-turn-run-shell.mjs.gbp.gz': (
-                '19516ea995712d511920ab8ed73bb64b12984edc72092d3d3320fc48b62734ca', 1491, ()),
-            'release-reliability__harness-turn-run-shell.mjs.gbp.gz': (
-                'e50f10a16b6f874c4ae438388d0b254ad51b77fb432cc52c95ed6181a4306eac', 1502, (871,)),
+            'sand-eval-library.cjs.gbp.gz': (
+                'be9377e136bf0b9c9c07ce66af3cce2a52c3c8b6c08f8b5c51a7e48c301511e8', 32032, ()),
+            'release-reliability__sand-eval-library-reliable.cjs.gbp.gz': (
+                'a1b0b747028118c527b96df133ba55c9af416e85ca05422a4b0d78487f15cacc', 32032, (31726,)),
         }
         recipes = Path(__file__).resolve().parents[1] / 'recipes' / 'host'
         for name, (digest, lines, positions) in expected.items():
@@ -225,7 +225,7 @@ class PinnedPatchTests(unittest.TestCase):
                 target_lines = target.splitlines()
                 self.assertEqual(len(target_lines), lines)
                 found = tuple(index + 1 for index, line in enumerate(target_lines)
-                              if b'agentId: host.getConversationId()' in line)
+                              if b'agentId:t.getConversationId(),localMediaKind:t.subagentType' in line)
                 self.assertEqual(found, positions)
 
 

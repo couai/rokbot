@@ -189,8 +189,8 @@ test('Settings > General switches the arrangement through the shared store', () 
   const jsx = (type, props) => ({ type, props });
   const context = vm.createContext({
     __rokListArrangement: store, grokText: zh, window: {},
-    $: { jsx, jsxs: jsx }, Q: { useSyncExternalStore: (subscribe, getSnapshot) => getSnapshot() },
-    qn: 'Section', X: 'Row', q: 'Toggle', J: 'Button', bt: {}, vr: {},
+    Q: { jsx, jsxs: jsx }, Z: { useSyncExternalStore: (subscribe, getSnapshot) => getSnapshot() },
+    J: 'Section', Y: 'Row', W: 'Toggle', d: 'Button', g: {}, v: 'Select',
   });
   context.globalThis = context;
   vm.runInContext(generalPane, context);
@@ -214,11 +214,11 @@ test('Settings > General switches the arrangement through the shared store', () 
   assert.equal(render().toggle.props.isDisabled, true, 'no app store: the toggle is shown disabled');
 });
 
-/** The extension with the app module's header parts: tooltip le, round button OT, Z (JSX). */
+/** The extension with the app module's header parts: tooltip Cs, round button ui, $ (JSX). */
 function loadWithHeader(options) {
   const page = load(options);
   const jsx = (type, props, key) => ({ type, props, key });
-  Object.assign(page.context, { Q: { jsx, jsxs: jsx }, Ym: 'Tooltip', Wf: 'HeaderButton', B5: { newButton: { header: true } } });
+  Object.assign(page.context, { $: { jsx, jsxs: jsx }, Cs: 'Tooltip', ui: 'HeaderButton', V8: { newButton: { header: true } } });
   return page;
 }
 const svgParts = glyph => {
@@ -274,8 +274,8 @@ test('the toggle and the Settings switch stay in sync both ways', () => {
   const jsx = (type, props) => ({ type, props });
   const settings = vm.createContext({
     __rokListArrangement: store, grokText: zh, window: {},
-    $: { jsx, jsxs: jsx }, Q: { useSyncExternalStore: (subscribe, getSnapshot) => getSnapshot() },
-    qn: 'Section', X: 'Row', q: 'Toggle', J: 'Button', bt: {}, vr: {},
+    Q: { jsx, jsxs: jsx }, Z: { useSyncExternalStore: (subscribe, getSnapshot) => getSnapshot() },
+    J: 'Section', Y: 'Row', W: 'Toggle', d: 'Button', g: {}, v: 'Select',
   });
   settings.globalThis = settings;
   vm.runInContext(generalPane, settings);

@@ -35,14 +35,56 @@ function isExpectedProvenanceSource(manifest) {
   if (typeof manifest.source === 'string') {
     const expectedSource = manifest.source.endsWith('sand-eval-runner.cjs')
       ? inputs.sourceSha256['sand-eval-runner.cjs']
-      : inputs.sourceSha256['host-main.cjs'];
+      : manifest.source.endsWith('agent-store-worker.cjs')
+        ? inputs.sourceSha256['agent-isolation/agent-store-worker.cjs']
+        : inputs.sourceSha256['host-main.cjs'];
     return manifest.sourceSha256 === expectedSource;
   }
   return Object.values(inputs.sourceSha256).includes(manifest.sourceSha256);
 }
 
+async function readJsonFile(path) {
+  return JSON.parse(await readFile(path, 'utf8'));
+}
+
+async function installRecoveredDomains(library, directory, coreBindings, modules, extra = {}) {
+  const hostFlow = await installRecoveredHostFlow(library, directory);
+  const storage = await installRecoveredStorage(library, directory);
+  const { blobWorker, ...workerPool } = await installRecoveredWorkerPool(library, directory);
+  const toolFramework = await installRecoveredToolFramework(library, directory);
+  const engine = await installRecoveredEngine(library, directory);
+  const computer = await installRecoveredComputer(library, directory);
+  const promptTools = await installRecoveredPromptTools(library, directory);
+  const harness = await installRecoveredHarness(library, directory);
+  const { hostExecution, hostSession, jointFactoryOrder } = await installRecoveredHostExecutionAndSession(library, directory);
+  const hostKernel = await installRecoveredHostKernel(library, directory);
+  return { mode: 'recovered', ...extra, directory,
+    bindings: [...coreBindings, ...hostFlow.bindings, ...storage.bindings, ...workerPool.bindings, ...toolFramework.bindings, ...engine.bindings, ...computer.bindings, ...promptTools.bindings, ...harness.bindings, ...hostExecution.bindings, ...hostSession.bindings, ...hostKernel.bindings],
+    modules: [...modules, ...blobWorker.modules], hostFlow, storage, workerPool, blobWorker, toolFramework, engine, computer, promptTools, harness, hostExecution, hostSession, hostKernel, jointFactoryOrder };
+}
+
 /** Install editable recovery modules before any Host service is constructed. */
 export async function loadRecoveredHostCore(library, directory) {
+  if (library.__rokbotDirectBundle === true) {
+    for (const filename of ['host-library-provenance.json', 'sand-eval-library-provenance.json']) {
+      const manifest = await readJsonFile(join(directory, filename));
+      if (manifest.directBundle !== true || !isExpectedProvenanceSource(manifest)) {
+        throw new Error(`Unexpected direct-bundle provenance: ${filename}`);
+      }
+    }
+    let blobManifest;
+    try {
+      blobManifest = await readJsonFile(join(directory, 'blob-worker-provenance.json'));
+    } catch (error) {
+      if (error?.code !== 'ENOENT') throw error;
+      blobManifest = await readJsonFile(join(directory, 'blob-worker-library-provenance.json'));
+    }
+    if (blobManifest.directBundle !== true || !isExpectedProvenanceSource(blobManifest)) {
+      throw new Error('Unexpected direct-bundle provenance: blob-worker-provenance.json');
+    }
+    const bindings = library.installRecoveredCore(library.getCoreRecoveryBindings());
+    return installRecoveredDomains(library, directory, bindings, [], { directBundle: true });
+  }
   const modules = [];
   const seenFiles = new Set();
   let scanDirectoryModules = false;
@@ -114,16 +156,5 @@ export async function loadRecoveredHostCore(library, directory) {
   });
   const bindings = library.installRecoveredCore({ SandRunScheduler: scheduler.SandRunScheduler,
     PromptAcceptanceLedger: acceptance.PromptAcceptanceLedger, BoxHandoffService: handoff.BoxHandoffService });
-  const hostFlow = await installRecoveredHostFlow(library, directory);
-  const storage = await installRecoveredStorage(library, directory);
-  const { blobWorker, ...workerPool } = await installRecoveredWorkerPool(library, directory);
-  const toolFramework = await installRecoveredToolFramework(library, directory);
-  const engine = await installRecoveredEngine(library, directory);
-  const computer = await installRecoveredComputer(library, directory);
-  const promptTools = await installRecoveredPromptTools(library, directory);
-  const harness = await installRecoveredHarness(library, directory);
-  const { hostExecution, hostSession, jointFactoryOrder } = await installRecoveredHostExecutionAndSession(library, directory);
-  const hostKernel = await installRecoveredHostKernel(library, directory);
-  return { mode: 'recovered', directory, bindings: [...bindings, ...hostFlow.bindings, ...storage.bindings, ...workerPool.bindings, ...toolFramework.bindings, ...engine.bindings, ...computer.bindings, ...promptTools.bindings, ...harness.bindings, ...hostExecution.bindings, ...hostSession.bindings, ...hostKernel.bindings],
-    modules: [...modules, ...blobWorker.modules], hostFlow, storage, workerPool, blobWorker, toolFramework, engine, computer, promptTools, harness, hostExecution, hostSession, hostKernel, jointFactoryOrder };
+  return installRecoveredDomains(library, directory, bindings, modules);
 }

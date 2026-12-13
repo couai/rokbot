@@ -1,10 +1,16 @@
-// Dynamic tail & recovery-bridge generator for host-library.cjs, sand-eval-library.cjs,
-// and blob-worker-library.cjs, derived exclusively from the pinned 7891cb0 ASTs and
-// recovered-core plans (never hardcoded stale symbol lists).
-import { topLevelNames } from './ast.mjs';
+// Dynamic tail & direct-bundle recovery bridge generator for host-library.cjs,
+// sand-eval-library.cjs, and blob-worker-library.cjs (`__rokbotDirectBundle: true`).
+// Every minified identifier is resolved via AST locators in `locators.mjs`, and every
+// lazy esbuild `__esm` initializer thunk is invoked before reading or mutating bindings.
+import { walk } from './ast.mjs';
+import {
+  locateBlobWorkerSymbols,
+  locateHostSymbols,
+  locateSandEvalSymbols,
+} from './locators.mjs';
 
 export const SHARED_OVERLAY_KEYS = [
-  'createContext', 'loggerKey', 'metricsKey', 'ConversationStateStructure',
+  'createContext', 'ConversationStateStructure',
   'RequestContext', 'McpResult', 'McpArgs', 'PrivacyMode', 'ConnectError', 'Code',
   'ActionRequiredError', 'NonRetriableError', 'InputTokenLimitError', 'SandDomainError',
   'errorLogTag', 'ComputerUseArgs', 'ComputerUseAction', 'ScreenshotAction',
@@ -16,300 +22,463 @@ export const SHARED_OVERLAY_KEYS = [
 ];
 
 export const HOST_DIRECT_EXPORTS = [
-  'AnysphereAgent', 'LoopbackSandBox', 'PrivacyMode', 'activateHostLocale', 'createContext',
-  'ConversationStateStructure', 'SandHost', 'hostExtensionRegistry', 'startHostExtensions',
-  'startGatewayServer', 'bootSandHost', 'getSandRootDir', 'createHostMcp', 'createBoxSandMcpExec',
-  'McpResult', 'McpArgs', 'ConnectError', 'Code', 'ActionRequiredError', 'NonRetriableError',
-  'InputTokenLimitError', 'earliestAutomationNextRunAt', 'getSandAgentsRootDir', 'getSandProfilePath',
-  'readSandProfileHarness', 'readSandProfileServerId', 'computerUseExecutorResource', 'ComputerUseArgs',
-  'ComputerUseAction', 'ScreenshotAction', 'reportHostDiagnostic', 'SandMobilePushNotifier',
-  'AutoReviewService', 'SmartModeClassifierResult', 'SAND_AUTO_REVIEW_CLASSIFIER_SYSTEM_PROMPT',
-  'CLASSIFY_SAND_AUTO_REVIEW_ACTION_TOOL', 'CursorRule2', 'CursorRuleType', 'CursorRuleTypeGlobal',
-  'CursorRuleSource', 'readSandHostEnvironment', 'sandTurnDirectionEpochKey',
-  'PROMPT_ACCEPTANCE_STATUSES', 'SAND_DATA_JSON_MAX_BYTES', 'parseAgentId',
-  'readSandDataFileIfPresentSync', 'removeSandDataFileSync', 'reportFallbackUnlessAbsent',
-  'writeSandDataFileSync', 'createCounter', 'brandedHost', 'brandedId', 'assertValidSandAgentId',
-  'userFormDomainMetricTag', 'loggerKey', 'metricsKey', 'decideBoxHandBack', 'ExecClientMessage',
-  'ExecClientControlMessage', 'RemoteResourceAccessor', 'createContextPropagatingClient',
-  'ExecService', 'sandLocalToolScopeKey', 'SandDomainError', 'errorLogTag', 'realClock',
-  'SandAgentDb', 'SandAgentSessionStore', 'PromptAcceptanceLedger', 'RequestContext',
-  'RequestContextEnv', 'RequestContextResult', 'RequestContextSuccess',
+  '__rokbotDirectBundle',
+  'AnysphereAgent', 'LoopbackSandBox', 'SharedDesktopSandBox', 'PrivacyMode', 'activateHostLocale',
+  'createContext', 'ConversationStateStructure', 'SandHost', 'hostExtensionRegistry',
+  'startHostExtensions', 'startGatewayServer', 'bootSandHost', 'getSandRootDir',
+  'createHostMcp', 'createBoxSandMcpExec', 'McpResult', 'McpArgs', 'ConnectError', 'Code',
+  'ActionRequiredError', 'NonRetriableError', 'InputTokenLimitError',
+  'earliestAutomationNextRunAt', 'getSandAgentsRootDir', 'getSandProfilePath',
+  'readSandProfileHarness', 'readSandProfileServerId', 'computerUseExecutorResource',
+  'shellExecutorResource', 'buildHostShellArgs', 'ComputerUseArgs', 'ComputerUseAction',
+  'ScreenshotAction', 'reportHostDiagnostic', 'SandMobilePushNotifier', 'AutoReviewService',
+  'SmartModeClassifierResult', 'SAND_AUTO_REVIEW_CLASSIFIER_SYSTEM_PROMPT',
+  'CLASSIFY_SAND_AUTO_REVIEW_ACTION_TOOL', 'CursorRule2', 'CursorRuleType',
+  'CursorRuleTypeGlobal', 'CursorRuleSource', 'readSandHostEnvironment',
+  'sandTurnDirectionEpochKey', 'PROMPT_ACCEPTANCE_STATUSES', 'SAND_DATA_JSON_MAX_BYTES',
+  'parseAgentId', 'readSandDataFileIfPresentSync', 'removeSandDataFileSync',
+  'reportFallbackUnlessAbsent', 'writeSandDataFileSync', 'createCounter', 'createDeadlinePolicy',
+  'brandedHost', 'brandedId', 'assertValidSandAgentId', 'userFormDomainMetricTag',
+  'loggerKey', 'metricsKey', 'decideBoxHandBack', 'ExecClientMessage',
+  'ExecClientControlMessage', 'RemoteResourceAccessor', 'ExecService',
+  'sandLocalToolScopeKey', 'SandDomainError', 'errorLogTag', 'realClock',
+  'SandAgentDb', 'SandAgentSessionStore', 'PromptAcceptanceLedger', 'SandRunScheduler',
+  'BoxHandoffService', 'BoxFileUnreadableError', 'SandBoxFeatureUnsupportedError',
+  'RequestContext', 'RequestContextEnv', 'RequestContextResult', 'RequestContextSuccess',
 ];
 
-// Lazy getters on host-library.cjs backed by sand-eval-library.cjs (7891cb0 real symbols only).
 export const HOST_LAZY_SAND_EVAL_EXPORTS = [
   'SandAgentRunner', 'BasePromptBuilder', 'BasePromptExecutor',
   'resolveSandStreamTuning', 'buildSubagentRevivalPrompt', 'createTurnSettle',
   'sanitizePromptSessionUsage', 'createSingleUserComputer', 'resolveSandUserComputer',
-  'MemoryFolderView', 'MEMORY_PROFILE_FILENAME', 'MEMORY_LOG_DIRNAME', 'memoryLogFileName',
-  'appendMemoryFactToFile', 'parseMemoryFolder', 'recallMemoryFolder', 'memoryIdFor',
-  'memoryDedupeKey', 'normalizeMemoryContent', 'removeMemoryFactFromFile',
+  'MemoryFolderView', 'MEMORY_DIRNAME', 'MEMORY_PROFILE_FILENAME', 'MEMORY_LOG_DIRNAME',
+  'memoryLogFileName', 'appendMemoryFactToFile', 'parseMemoryFolder', 'recallMemoryFolder',
+  'memoryIdFor', 'memoryDedupeKey', 'normalizeMemoryContent', 'removeMemoryFactFromFile',
+  'OutputTokensLimitExceededError',
 ];
 
 export const SAND_EVAL_DIRECT_EXPORTS = [
+  '__rokbotDirectBundle',
   'SandAgentRunner', 'BasePromptBuilder', 'BasePromptExecutor', 'AnysphereAgent',
   'resolveSandStreamTuning', 'buildSubagentRevivalPrompt', 'createTurnSettle',
   'sanitizePromptSessionUsage', 'createSingleUserComputer', 'resolveSandUserComputer',
   'sandBaseSystemPromptVariant', 'sandAutomationSubagentSystemPromptVariant',
-  'buildSandSubagentSystemPrompt', 'MemoryFolderView', 'MEMORY_PROFILE_FILENAME',
-  'MEMORY_LOG_DIRNAME', 'memoryLogFileName', 'appendMemoryFactToFile', 'parseMemoryFolder',
-  'recallMemoryFolder', 'memoryIdFor', 'memoryDedupeKey', 'normalizeMemoryContent',
-  'removeMemoryFactFromFile',
+  'buildSandSubagentSystemPrompt', 'buildSandBaseSystemPromptSections',
+  'buildSandAutomationSubagentSystemPromptSections', 'spotlightPromptSection',
+  'renderBotFilesPrompt', 'SAND_MODEL_IDENTITY_PROMPT_LINE', 'SAND_SYSTEM_PROMPT_PREAMBLE',
+  'MemoryFolderView', 'MEMORY_DIRNAME', 'MEMORY_PROFILE_FILENAME', 'MEMORY_LOG_DIRNAME',
+  'memoryLogFileName', 'appendMemoryFactToFile', 'parseMemoryFolder', 'recallMemoryFolder',
+  'memoryIdFor', 'memoryDedupeKey', 'normalizeMemoryContent', 'removeMemoryFactFromFile',
+  'OutputTokensLimitExceededError',
 ];
 
-function uniqueSorted(list) {
-  return [...new Set(list)].sort();
-}
-
-function collectFamilySymbols(family, sourceFile, validNames) {
-  const mods = family.modules.filter(m => (m.source ?? family.source.split('/').pop()) === sourceFile);
-  const exports = [];
-  const sharedExports = [];
-  const deps = [];
-  for (const m of mods) {
-    exports.push(...(m.exports ?? []));
-    sharedExports.push(...(m.sharedExports ?? []));
-    deps.push(...(m.originalDependencies ?? []));
+function collectConstNames(source) {
+  const consts = new Set();
+  for (const stmt of source.ast.program.body) {
+    if (stmt.type === 'VariableDeclaration' && stmt.kind === 'const') {
+      for (const d of stmt.declarations) {
+        if (d.id?.type === 'Identifier') consts.add(d.id.name);
+      }
+    }
   }
-  const ownSet = new Set([...exports, ...sharedExports]);
-  const bindingNames = uniqueSorted([...deps, ...exports, ...sharedExports]).filter(n => validNames.has(n));
-  const missing = uniqueSorted([...deps, ...exports, ...sharedExports]).filter(n => !validNames.has(n));
-  return {
-    exports: uniqueSorted(exports),
-    sharedExports: uniqueSorted(sharedExports),
-    ownSet,
-    bindingNames,
-    missing,
-  };
+  return consts;
 }
 
-function renderPlanLiteral(family) {
-  const plan = {
-    source: family.source,
-    sourceSha256: family.sourceSha256,
-    parser: family.parser,
-    factoryLifetime: family.factoryLifetime,
-    bindingPolicy: family.bindingPolicy,
-    modules: family.modules.filter(m => !m.owner).map(m => ({
-      name: m.name,
-      label: m.label,
-      source: m.source,
-      dependencies: m.dependencies,
-      recoveredDependencies: m.recoveredDependencies,
-      originalDependencies: m.originalDependencies,
-      globals: m.globals,
-      exports: m.exports,
-      sharedExports: m.sharedExports,
-      ...(m.splitClass ? { splitClass: m.splitClass } : {}),
-    })),
-  };
-  return JSON.stringify(plan);
+function thunkCallsFor(refs) {
+  const thunks = new Set();
+  for (const r of refs) {
+    if (r?.thunk) thunks.add(r.thunk);
+  }
+  return [...thunks].sort().map(t => `  ${t}();`);
 }
 
-function renderRecoveryFamilyBlock({
+function renderShimHelpers(lines, missingMap) {
+  for (const [canon, code] of Object.entries(missingMap)) {
+    lines.push(code);
+  }
+}
+
+function renderBindingMap(entries) {
+  // entries: Array<[canonName, refOrExpr]> where refOrExpr is either `{ name, thunk }` or `{ expr, isLocal }`
+  const refs = [];
+  const pairs = [];
+  for (const [canon, target] of entries) {
+    if (typeof target === 'string') {
+      pairs.push(`${canon}: ${target}`);
+    } else if (target?.expr) {
+      pairs.push(`${canon}: ${target.expr}`);
+    } else if (target?.name) {
+      refs.push(target);
+      pairs.push(`${canon}: ${target.name}`);
+    } else {
+      throw new Error(`Invalid binding entry for ${canon}`);
+    }
+  }
+  return { thunks: thunkCallsFor(refs), body: `{ ${pairs.join(', ')} }` };
+}
+
+function renderDirectFamilyBlock({
   planVar,
   installedVar,
   getFn,
   installFn,
   label,
-  family,
-  sourceFile,
-  validNames,
-  extraSpread = null,
+  sourcePath,
+  sourceSha256,
+  entries,
+  mutableConsts,
+  extraSpreadExpr = null,
   extraInstallCall = null,
-  includePlan = true,
 }) {
-  const { exports, sharedExports, bindingNames, missing } = collectFamilySymbols(family, sourceFile, validNames);
-  // Any non-host dependency (e.g. SandAgentRunner in host-execution) is supplied via extraSpread / cross-bundle.
-  const unresolved = missing.filter(n => !extraSpread?.includes(n) && n !== 'SandAgentRunner');
-  if (unresolved.length) {
-    throw new Error(`${label} (${sourceFile}): unresolved symbols in bundle: ${unresolved.join(', ')}`);
+  const refs = [];
+  const mutable = [];
+  const pairs = [];
+  for (const [canon, target] of entries) {
+    if (!target) continue;
+    if (typeof target === 'string') {
+      pairs.push(`${canon}: ${target}`);
+    } else if (target.expr) {
+      pairs.push(`${canon}: ${target.expr}`);
+    } else if (target.name) {
+      refs.push(target);
+      pairs.push(`${canon}: ${target.name}`);
+      if (!target.readonly && !mutableConsts.has(target.name)) {
+        mutable.push([canon, target.name]);
+      }
+    }
   }
-  const allRebound = [...exports, ...sharedExports];
-  const spreadExpr = extraSpread ? `...${extraSpread}, ` : '';
-
-  const hasDefineShim = bindingNames.includes('defineShim') && validNames.has('definedShimNames');
-  const shimOverride = hasDefineShim
-    ? ', defineShim: (def) => { definedShimNames.delete(def?.name); return defineShim(def); }'
-    : '';
+  const thunks = thunkCallsFor(refs);
+  const spreadPrefix = extraSpreadExpr ? `...${extraSpreadExpr}, ` : '';
+  const plan = {
+    directBundle: true,
+    source: sourcePath,
+    sourceSha256,
+    factoryLifetime: 'direct-bundle',
+    bindingPolicy: 'live-lexical-mutation',
+    modules: [],
+  };
 
   const lines = [];
-  if (includePlan) {
-    lines.push(`const ${planVar} = ${renderPlanLiteral(family)};`);
-  }
+  lines.push(`const ${planVar} = ${JSON.stringify(plan)};`);
   lines.push(`let ${installedVar} = false;`);
+  lines.push(`const __${getFn}Overrides = Object.create(null);`);
   lines.push(`function ${getFn}() {`);
-  if (extraSpread) {
-    lines.push(`  const se = getSandEvalLib();`);
-    lines.push(`  return { ${spreadExpr}${bindingNames.join(', ')}${shimOverride} };`);
-  } else {
-    lines.push(`  return { ${bindingNames.join(', ')}${shimOverride} };`);
-  }
+  for (const t of thunks) lines.push(t);
+  lines.push(`  return { ${spreadPrefix}${pairs.join(', ')}, ...__${getFn}Overrides };`);
   lines.push(`}`);
   lines.push(`function ${installFn}(core) {`);
   lines.push(`  if (${installedVar}) throw new Error('${label} recovery already installed');`);
-  for (const name of exports) {
-    lines.push(`  if (typeof core[${JSON.stringify(name)}] !== 'function') throw new TypeError('Missing recovered ${label} callable: ${name}');`);
-  }
-  for (const name of sharedExports) {
-    lines.push(`  if (core[${JSON.stringify(name)}] === undefined) throw new TypeError('Missing recovered ${label} shared value: ${name}');`);
-  }
-  for (const name of allRebound) {
-    lines.push(`  ${name} = core[${JSON.stringify(name)}];`);
+  lines.push(`  if (core && typeof core === 'object') {`);
+  for (const t of thunks) lines.push(`  ${t}`);
+  lines.push(`    for (const [k, v] of Object.entries(core)) {`);
+  lines.push(`      if (v !== undefined) __${getFn}Overrides[k] = v;`);
+  lines.push(`    }`);
+  for (const [canon, localVar] of mutable) {
+    lines.push(`    if (Object.hasOwn(core, ${JSON.stringify(canon)}) && core[${JSON.stringify(canon)}] !== undefined) ${localVar} = core[${JSON.stringify(canon)}];`);
   }
   if (extraInstallCall) {
-    lines.push(`  ${extraInstallCall}`);
+    lines.push(`    ${extraInstallCall}`);
   }
-  if (allRebound.length) {
-    lines.push(`  for (const name of ${JSON.stringify(allRebound)}) {`);
-    lines.push(`    if (typeof module !== 'undefined' && module.exports && Object.hasOwn(module.exports, name)) module.exports[name] = core[name];`);
-    lines.push(`  }`);
-  }
+  lines.push(`  }`);
   lines.push(`  ${installedVar} = true;`);
-  const returnedNames = extraInstallCall
-    ? uniqueSorted([...exports, ...(family.modules.filter(m => (m.source ?? family.source.split('/').pop()) !== sourceFile).flatMap(m => m.exports ?? []))])
-    : exports;
-  lines.push(`  return ${JSON.stringify(returnedNames)};`);
+  lines.push(`  return Object.keys(__${getFn}Overrides);`);
   lines.push(`}`);
   return lines.join('\n');
 }
 
-export function buildHostLibraryTail(sourcesByName, families) {
+export function buildHostLibraryTail(sourcesByName, _families = []) {
   const hm = sourcesByName['host-main.cjs'];
-  const se = sourcesByName['sand-eval-runner.cjs'];
-  const hmNames = topLevelNames(hm);
-  const seNames = topLevelNames(se);
+  const ser = sourcesByName['sand-eval-runner.cjs'];
+  const hmLoc = locateHostSymbols(hm);
+  const serLoc = locateSandEvalSymbols(ser);
+  const consts = collectConstNames(hm);
+  consts.delete('__import_meta_url');
 
-  for (const n of HOST_DIRECT_EXPORTS) {
-    if (!hmNames.has(n)) throw new Error(`host-library direct export missing in host-main.cjs: ${n}`);
-  }
-  for (const n of SHARED_OVERLAY_KEYS) {
-    if (!hmNames.has(n) || !seNames.has(n)) {
-      throw new Error(`shared overlay key missing: ${n} (hm=${hmNames.has(n)}, se=${seNames.has(n)})`);
-    }
-  }
-  for (const n of ['SandRunScheduler', 'PromptAcceptanceLedger', 'BoxHandoffService']) {
-    if (!hmNames.has(n)) throw new Error(`core recovery symbol missing in host-main.cjs: ${n}`);
-  }
+  const lines = ['', 'const __rokbotDirectBundle = true;'];
 
-  const byProv = new Map(families.map(f => [f.provenance, f]));
-  const overlayList = SHARED_OVERLAY_KEYS.join(', ');
+  // Shims only for removed upstream helpers still read on library.* by host/runtime
+  lines.push(`function activateHostLocale() {}`);
+  lines.push(`class BoxFileUnreadableError extends Error { constructor(m, o) { super(m, o); this.name = 'BoxFileUnreadableError'; } }`);
+  lines.push(`const PROMPT_ACCEPTANCE_STATUSES = ['accepted', 'rejected', 'pending', 'unknown-durability'];`);
+  lines.push(`function removeSandDataFileSync(p) { try { require('node:fs').unlinkSync(p); } catch (e) { if (e?.code !== 'ENOENT') throw e; } }`);
+  lines.push(`const brandedHost = v => v;`);
+  lines.push(`const brandedId = v => v;`);
+  lines.push(`const loggerKey = { symbol: Symbol.for('sand.logger') };`);
+  lines.push(`const metricsKey = { symbol: Symbol.for('sand.metrics') };`);
+  lines.push(`function userFormDomainMetricTag(d) { return ({ auth: 'auth', checkout: 'payment', profile: 'other', other: 'other' })[d] ?? 'other'; }`);
 
-  const parts = [
-    '',
-    `function getSandEvalLib() {`,
-    `  if (__sandEvalLib) return __sandEvalLib;`,
-    `  __sandEvalLib = require(__sandEvalLibPath());`,
-    `  __sandEvalLib.setSharedCoreBindings({ ${overlayList} });`,
-    `  return __sandEvalLib;`,
-    `}`,
-    `function getSharedCanonicalOverlay() {`,
-    `  return { ${overlayList} };`,
-    `}`,
-    `let recoveredCoreInstalled = false;`,
-    `function installRecoveredCore(core) {`,
-    `  if (recoveredCoreInstalled) throw new Error('Core recovery already installed');`,
-    `  for (const name of ['SandRunScheduler', 'PromptAcceptanceLedger', 'BoxHandoffService']) {`,
-    `    if (typeof core[name] !== 'function') throw new TypeError('Missing recovered Core callable: ' + name);`,
-    `  }`,
-    `  SandRunScheduler = core.SandRunScheduler;`,
-    `  PromptAcceptanceLedger = core.PromptAcceptanceLedger;`,
-    `  BoxHandoffService = core.BoxHandoffService;`,
-    `  recoveredCoreInstalled = true;`,
-    `  return ['SandRunScheduler', 'PromptAcceptanceLedger', 'BoxHandoffService'];`,
-    `}`,
-  ];
+  // Ensure direct bindings that come from lazy __esm thunks are initialized cleanly via getter helpers
+  const hostMap = new Map([
+    ['__rokbotDirectBundle', { expr: 'true' }],
+    ['LoopbackSandBox', hmLoc.LoopbackSandBox],
+    ['SharedDesktopSandBox', hmLoc.SharedDesktopSandBox],
+    ['PrivacyMode', hmLoc.PrivacyMode],
+    ['activateHostLocale', 'activateHostLocale'],
+    ['createContext', hmLoc.createContext],
+    ['ConversationStateStructure', hmLoc.ConversationStateStructure],
+    ['SandHost', hmLoc.SandHost],
+    ['hostExtensionRegistry', hmLoc.hostExtensionRegistry],
+    ['startHostExtensions', hmLoc.startHostExtensions],
+    ['startGatewayServer', hmLoc.startGatewayServer],
+    ['bootSandHost', hmLoc.bootSandHost],
+    ['getSandRootDir', hmLoc.getSandRootDir],
+    ['createHostMcp', hmLoc.createHostMcp],
+    ['createBoxSandMcpExec', hmLoc.createBoxSandMcpExec],
+    ['McpResult', hmLoc.McpResult],
+    ['McpArgs', hmLoc.McpArgs],
+    ['ConnectError', hmLoc.ConnectError],
+    ['Code', hmLoc.Code],
+    ['ActionRequiredError', hmLoc.ActionRequiredError],
+    ['NonRetriableError', hmLoc.NonRetriableError],
+    ['InputTokenLimitError', hmLoc.InputTokenLimitError],
+    ['earliestAutomationNextRunAt', hmLoc.earliestAutomationNextRunAt],
+    ['getSandAgentsRootDir', hmLoc.getSandAgentsRootDir],
+    ['getSandProfilePath', hmLoc.getSandProfilePath],
+    ['readSandProfileHarness', hmLoc.readSandProfileHarness],
+    ['readSandProfileServerId', hmLoc.readSandProfileServerId],
+    ['computerUseExecutorResource', hmLoc.computerUseExecutorResource],
+    ['shellExecutorResource', hmLoc.shellExecutorResource],
+    ['readExecutorResource', hmLoc.readExecutorResource],
+    ['writeExecutorResource', hmLoc.writeExecutorResource],
+    ['buildHostShellArgs', hmLoc.buildHostShellArgs],
+    ['ComputerUseArgs', hmLoc.ComputerUseArgs],
+    ['ComputerUseAction', hmLoc.ComputerUseAction],
+    ['ScreenshotAction', hmLoc.ScreenshotAction],
+    ['reportHostDiagnostic', hmLoc.reportHostDiagnostic],
+    ['SandMobilePushNotifier', hmLoc.SandMobilePushNotifier],
+    ['AutoReviewService', hmLoc.AutoReviewService],
+    ['SmartModeClassifierResult', hmLoc.SmartModeClassifierResult],
+    ['SAND_AUTO_REVIEW_CLASSIFIER_SYSTEM_PROMPT', hmLoc.SAND_AUTO_REVIEW_CLASSIFIER_SYSTEM_PROMPT],
+    ['CLASSIFY_SAND_AUTO_REVIEW_ACTION_TOOL', hmLoc.CLASSIFY_SAND_AUTO_REVIEW_ACTION_TOOL],
+    ['CursorRule2', hmLoc.CursorRule2],
+    ['CursorRuleType', hmLoc.CursorRuleType],
+    ['CursorRuleTypeGlobal', hmLoc.CursorRuleTypeGlobal],
+    ['CursorRuleSource', hmLoc.CursorRuleSource],
+    ['readSandHostEnvironment', hmLoc.readSandHostEnvironment],
+    ['sandTurnDirectionEpochKey', hmLoc.sandTurnDirectionEpochKey],
+    ['PROMPT_ACCEPTANCE_STATUSES', 'PROMPT_ACCEPTANCE_STATUSES'],
+    ['SAND_DATA_JSON_MAX_BYTES', hmLoc.SAND_DATA_JSON_MAX_BYTES],
+    ['parseAgentId', hmLoc.parseAgentId],
+    ['readSandDataFileIfPresentSync', hmLoc.readSandDataFileIfPresentSync],
+    ['removeSandDataFileSync', 'removeSandDataFileSync'],
+    ['reportFallbackUnlessAbsent', hmLoc.reportFallbackUnlessAbsent],
+    ['writeSandDataFileSync', hmLoc.writeSandDataFileSync],
+    ['createCounter', hmLoc.createCounter],
+    ['createDeadlinePolicy', hmLoc.createDeadlinePolicy],
+    ['brandedHost', 'brandedHost'],
+    ['brandedId', 'brandedId'],
+    ['assertValidSandAgentId', hmLoc.assertValidSandAgentId],
+    ['userFormDomainMetricTag', 'userFormDomainMetricTag'],
+    ['loggerKey', 'loggerKey'],
+    ['metricsKey', 'metricsKey'],
+    ['decideBoxHandBack', hmLoc.decideBoxHandBack],
+    ['ExecClientMessage', hmLoc.ExecClientMessage],
+    ['ExecClientControlMessage', hmLoc.ExecClientControlMessage],
+    ['RemoteResourceAccessor', hmLoc.RemoteResourceAccessor],
+    ['ExecService', hmLoc.ExecService],
+    ['sandLocalToolScopeKey', hmLoc.sandLocalToolScopeKey],
+    ['SandDomainError', hmLoc.SandDomainError],
+    ['errorLogTag', hmLoc.errorLogTag],
+    ['realClock', hmLoc.realClock],
+    ['SandAgentDb', hmLoc.SandAgentDb],
+    ['SandAgentSessionStore', hmLoc.SandAgentSessionStore],
+    ['PromptAcceptanceLedger', hmLoc.PromptAcceptanceLedger],
+    ['SandRunScheduler', hmLoc.SandRunScheduler],
+    ['BoxHandoffService', hmLoc.BoxHandoffService],
+    ['BoxFileUnreadableError', 'BoxFileUnreadableError'],
+    ['SandBoxFeatureUnsupportedError', hmLoc.SandBoxFeatureUnsupportedError],
+    ['RequestContext', hmLoc.RequestContext],
+    ['RequestContextEnv', hmLoc.RequestContextEnv],
+    ['RequestContextResult', hmLoc.RequestContextResult],
+    ['RequestContextSuccess', hmLoc.RequestContextSuccess],
+    // Lazy cross-bundle direct exports forwarded from sand-eval-library
+    ['AnysphereAgent', { expr: 'getSandEvalLib().AnysphereAgent' }],
+  ]);
 
-  parts.push(renderRecoveryFamilyBlock({
+  const sharedKeysInHm = SHARED_OVERLAY_KEYS.filter(k => hostMap.has(k));
+  const sharedOverlayRender = renderBindingMap(sharedKeysInHm.map(k => [k, hostMap.get(k)]));
+
+  lines.push(`function getSandEvalLib() {`);
+  lines.push(`  if (__sandEvalLib) return __sandEvalLib;`);
+  lines.push(`  __sandEvalLib = require(__sandEvalLibPath());`);
+  lines.push(`  __sandEvalLib.setSharedCoreBindings(getSharedCanonicalOverlay());`);
+  lines.push(`  return __sandEvalLib;`);
+  lines.push(`}`);
+  lines.push(`function getSharedCanonicalOverlay() {`);
+  for (const t of sharedOverlayRender.thunks) lines.push(t);
+  lines.push(`  return ${sharedOverlayRender.body};`);
+  lines.push(`}`);
+
+  // Core family
+  lines.push(renderDirectFamilyBlock({
+    planVar: 'coreRecoveryPlan',
+    installedVar: 'recoveredCoreInstalled',
+    getFn: 'getCoreRecoveryBindings',
+    installFn: 'installRecoveredCore',
+    label: 'Core',
+    sourcePath: 'sand-host/host-main.cjs',
+    sourceSha256: hm.sha256,
+    mutableConsts: consts,
+    entries: [
+      ['SandRunScheduler', hmLoc.SandRunScheduler],
+      ['PromptAcceptanceLedger', hmLoc.PromptAcceptanceLedger],
+      ['BoxHandoffService', hmLoc.BoxHandoffService],
+    ],
+  }));
+
+  lines.push(renderDirectFamilyBlock({
     planVar: 'storageRecoveryPlan',
     installedVar: 'recoveredStorageInstalled',
     getFn: 'getStorageRecoveryBindings',
     installFn: 'installRecoveredStorage',
     label: 'Storage',
-    family: byProv.get('storage-provenance.json'),
-    sourceFile: 'host-main.cjs',
-    validNames: hmNames,
+    sourcePath: 'sand-host/host-main.cjs',
+    sourceSha256: hm.sha256,
+    mutableConsts: consts,
+    entries: [
+      ['SandAgentDb', hmLoc.SandAgentDb],
+      ['SandAgentSessionStore', hmLoc.SandAgentSessionStore],
+      ['PromptAcceptanceLedger', hmLoc.PromptAcceptanceLedger],
+      ['SandRunScheduler', hmLoc.SandRunScheduler],
+      ['publishTranscriptMutation', hmLoc.publishTranscriptMutation],
+    ],
   }));
 
-  parts.push(renderRecoveryFamilyBlock({
+  lines.push(renderDirectFamilyBlock({
     planVar: 'workerPoolRecoveryPlan',
     installedVar: 'recoveredWorkerPoolInstalled',
     getFn: 'getWorkerPoolRecoveryBindings',
     installFn: 'installRecoveredWorkerPool',
     label: 'Worker pool',
-    family: byProv.get('worker-pool-provenance.json'),
-    sourceFile: 'host-main.cjs',
-    validNames: hmNames,
+    sourcePath: 'sand-host/host-main.cjs',
+    sourceSha256: hm.sha256,
+    mutableConsts: consts,
+    entries: [
+      ['SandAgentDb', hmLoc.SandAgentDb],
+      ['SandAgentSessionStore', hmLoc.SandAgentSessionStore],
+      ['__import_meta_url', { name: '__import_meta_url' }],
+    ],
   }));
 
-  parts.push(renderRecoveryFamilyBlock({
+  lines.push(renderDirectFamilyBlock({
     planVar: 'hostKernelRecoveryPlan',
     installedVar: 'recoveredHostKernelInstalled',
     getFn: 'getHostKernelRecoveryBindings',
     installFn: 'installRecoveredHostKernel',
     label: 'Host kernel',
-    family: byProv.get('host-kernel-provenance.json'),
-    sourceFile: 'host-main.cjs',
-    validNames: hmNames,
+    sourcePath: 'sand-host/host-main.cjs',
+    sourceSha256: hm.sha256,
+    mutableConsts: consts,
+    entries: [
+      ['SandHost', hmLoc.SandHost],
+      ['HostGatewayApi', hmLoc.HostGatewayApi],
+      ['GATEWAY_METHOD_DECLARATIONS', hmLoc.GATEWAY_METHOD_DECLARATIONS],
+      ['AutomationRuntime', hmLoc.AutomationRuntime],
+      ['SandSecretStoreFailedError', hmLoc.SandSecretStoreFailedError],
+      ['startGatewayServer', hmLoc.startGatewayServer],
+      ['startHostExtensions', hmLoc.startHostExtensions],
+      ['classifyGatewayCommandError', hmLoc.classifyGatewayCommandError],
+    ],
   }));
 
-  parts.push(renderRecoveryFamilyBlock({
+  lines.push(renderDirectFamilyBlock({
     planVar: 'hostFlowRecoveryPlan',
     installedVar: 'recoveredHostFlowInstalled',
     getFn: 'getHostFlowRecoveryBindings',
     installFn: 'installRecoveredHostFlow',
     label: 'Host flow',
-    family: byProv.get('host-flow-provenance.json'),
-    sourceFile: 'host-main.cjs',
-    validNames: hmNames,
-    extraSpread: 'se.getTurnSettleRecoveryBindings()',
+    sourcePath: 'sand-host/host-main.cjs',
+    sourceSha256: hm.sha256,
+    mutableConsts: consts,
+    extraSpreadExpr: 'getSandEvalLib().getTurnSettleRecoveryBindings()',
     extraInstallCall: 'getSandEvalLib().installRecoveredTurnSettle(core);',
+    entries: [
+      ['SendPipeline', hmLoc.SendPipeline],
+      ['TurnExecutionRegistry', hmLoc.TurnExecutionRegistry],
+      ['TranscriptManager', hmLoc.TranscriptManager],
+      ['createSendMessageEntry', hmLoc.createSendMessageEntry],
+      ['nextEntryId', hmLoc.nextEntryId],
+      ['PromptAcceptanceLedger', hmLoc.PromptAcceptanceLedger],
+      ['BoxHandoffService', hmLoc.BoxHandoffService],
+    ],
   }));
 
-  parts.push(renderRecoveryFamilyBlock({
+  lines.push(renderDirectFamilyBlock({
     planVar: 'hostExecutionRecoveryPlan',
     installedVar: 'recoveredHostExecutionInstalled',
     getFn: 'getHostExecutionRecoveryBindings',
     installFn: 'installRecoveredHostExecution',
     label: 'Host execution/session',
-    family: byProv.get('host-execution-provenance.json'),
-    sourceFile: 'host-main.cjs',
-    validNames: hmNames,
+    sourcePath: 'sand-host/host-main.cjs',
+    sourceSha256: hm.sha256,
+    mutableConsts: consts,
+    extraSpreadExpr: '{ SandAgentRunner: getSandEvalLib().SandAgentRunner }',
+    entries: [
+      ['TranscriptManager', hmLoc.TranscriptManager],
+      ['SessionRuntime', hmLoc.SessionRuntime],
+      ['RunLifecycle', hmLoc.RunLifecycle],
+      ['AgentLifecycle', hmLoc.AgentLifecycle],
+      ['AgentToAgentMessaging', hmLoc.AgentToAgentMessaging],
+      ['AutomationRuntime', hmLoc.AutomationRuntime],
+      ['BackgroundWakes', hmLoc.BackgroundWakes],
+      ['SandRunScheduler', hmLoc.SandRunScheduler],
+      ['classifyAgentError', hmLoc.classifyAgentError],
+      ['publishTranscriptMutation', hmLoc.publishTranscriptMutation],
+    ],
   }));
 
-  parts.push(
-    `const __origGetHostExecBindings = getHostExecutionRecoveryBindings;`,
-    `getHostExecutionRecoveryBindings = function() {`,
-    `  return { ...__origGetHostExecBindings(), SandAgentRunner: getSandEvalLib().SandAgentRunner };`,
-    `};`,
-  );
-
-  parts.push(renderRecoveryFamilyBlock({
+  lines.push(renderDirectFamilyBlock({
     planVar: 'hostSessionRecoveryPlan',
     installedVar: 'recoveredHostSessionInstalled',
     getFn: 'getHostSessionRecoveryBindings',
     installFn: 'installRecoveredHostSession',
-    label: 'Host execution/session',
-    family: byProv.get('host-session-provenance.json'),
-    sourceFile: 'host-main.cjs',
-    validNames: hmNames,
+    label: 'Host session',
+    sourcePath: 'sand-host/host-main.cjs',
+    sourceSha256: hm.sha256,
+    mutableConsts: consts,
+    entries: [
+      ['SessionRuntime', hmLoc.SessionRuntime],
+      ['SandAgentSessionStore', hmLoc.SandAgentSessionStore],
+      ['AgentLifecycle', hmLoc.AgentLifecycle],
+      ['RunLifecycle', hmLoc.RunLifecycle],
+    ],
   }));
 
-  parts.push(renderRecoveryFamilyBlock({
+  lines.push(renderDirectFamilyBlock({
     planVar: 'computerRecoveryPlan',
     installedVar: 'recoveredComputerInstalled',
     getFn: 'getComputerRecoveryBindings',
     installFn: 'installRecoveredComputer',
     label: 'Computer/Box',
-    family: byProv.get('computer-provenance.json'),
-    sourceFile: 'host-main.cjs',
-    validNames: hmNames,
-    extraSpread: 'se.getComputerRunnerRecoveryBindings()',
+    sourcePath: 'sand-host/host-main.cjs',
+    sourceSha256: hm.sha256,
+    mutableConsts: consts,
+    extraSpreadExpr: 'getSandEvalLib().getComputerRunnerRecoveryBindings()',
     extraInstallCall: 'getSandEvalLib().installRecoveredComputerRunner(core);',
+    entries: [
+      ['LoopbackSandBox', hmLoc.LoopbackSandBox],
+      ['SharedDesktopSandBox', hmLoc.SharedDesktopSandBox],
+      ['createSandBox', hmLoc.createSandBox],
+      ['formatSandBoxStartupSummary', hmLoc.formatSandBoxStartupSummary],
+      ['shellExecutorResource', hmLoc.shellExecutorResource],
+      ['computerUseExecutorResource', hmLoc.computerUseExecutorResource],
+      ['readExecutorResource', hmLoc.readExecutorResource],
+      ['writeExecutorResource', hmLoc.writeExecutorResource],
+      ['buildHostShellArgs', hmLoc.buildHostShellArgs],
+      ['BoxFileUnreadableError', 'BoxFileUnreadableError'],
+      ['SandBoxFeatureUnsupportedError', hmLoc.SandBoxFeatureUnsupportedError],
+      ['SandBoxDaemonUnreachableError', hmLoc.SandBoxDaemonUnreachableError],
+      ['SandBoxNoMonitorAvailableError', hmLoc.SandBoxNoMonitorAvailableError],
+      ['SandBoxStartFailedError', hmLoc.SandBoxStartFailedError],
+      ['SandBoxNotReadyError', hmLoc.SandBoxNotReadyError],
+      ['realClock', hmLoc.realClock],
+      ['reportHostDiagnostic', hmLoc.reportHostDiagnostic],
+    ],
   }));
 
   const bridgeExports = [
-    'installRecoveredCore',
+    'getSandEvalLib', 'getSharedCanonicalOverlay',
+    'coreRecoveryPlan', 'getCoreRecoveryBindings', 'installRecoveredCore',
     'storageRecoveryPlan', 'getStorageRecoveryBindings', 'installRecoveredStorage',
     'workerPoolRecoveryPlan', 'getWorkerPoolRecoveryBindings', 'installRecoveredWorkerPool',
     'hostKernelRecoveryPlan', 'getHostKernelRecoveryBindings', 'installRecoveredHostKernel',
@@ -319,195 +488,379 @@ export function buildHostLibraryTail(sourcesByName, families) {
     'computerRecoveryPlan', 'getComputerRecoveryBindings', 'installRecoveredComputer',
   ];
 
-  const allDirect = [...HOST_DIRECT_EXPORTS, ...bridgeExports];
-  parts.push(`module.exports = { ${allDirect.join(', ')} };`);
+  // Static module.exports object with live getters for mutable/lazy bindings
+  lines.push(`module.exports = {`);
+  for (const name of bridgeExports) {
+    lines.push(`  ${name},`);
+  }
+  lines.push(`};`);
 
-  const lazyProps = [
-    ...HOST_LAZY_SAND_EVAL_EXPORTS.map(n => `  ${n}: { enumerable: true, get: () => getSandEvalLib().${n} },`),
-    `  toolFrameworkRecoveryPlan: { enumerable: true, get: () => getSandEvalLib().toolFrameworkRecoveryPlan },`,
-    `  getToolFrameworkRecoveryBindings: { enumerable: true, value: () => ({ ...getSandEvalLib().getToolFrameworkRecoveryBindings(), ...getSharedCanonicalOverlay() }) },`,
-    `  installRecoveredToolFramework: { enumerable: true, value: (core) => getSandEvalLib().installRecoveredToolFramework(core) },`,
-    `  engineRecoveryPlan: { enumerable: true, get: () => getSandEvalLib().engineRecoveryPlan },`,
-    `  getEngineRecoveryBindings: { enumerable: true, value: () => ({ ...getSandEvalLib().getEngineRecoveryBindings(), ...getSharedCanonicalOverlay() }) },`,
-    `  installRecoveredEngine: { enumerable: true, value: (core) => getSandEvalLib().installRecoveredEngine(core) },`,
-    `  promptToolsRecoveryPlan: { enumerable: true, get: () => getSandEvalLib().promptToolsRecoveryPlan },`,
-    `  getPromptToolsRecoveryBindings: { enumerable: true, value: () => ({ ...getSandEvalLib().getPromptToolsRecoveryBindings(), ...getSharedCanonicalOverlay() }) },`,
-    `  installRecoveredPromptTools: { enumerable: true, value: (core) => getSandEvalLib().installRecoveredPromptTools(core) },`,
-    `  harnessRecoveryPlan: { enumerable: true, get: () => getSandEvalLib().harnessRecoveryPlan },`,
-    `  getHarnessRecoveryBindings: { enumerable: true, value: () => ({ ...getSandEvalLib().getHarnessRecoveryBindings(), ...getSharedCanonicalOverlay(), createTurnSettle: getSandEvalLib().createTurnSettle, sanitizePromptSessionUsage: getSandEvalLib().sanitizePromptSessionUsage }) },`,
-    `  installRecoveredHarness: { enumerable: true, value: (core) => getSandEvalLib().installRecoveredHarness(core) },`,
-  ];
-  parts.push(`Object.defineProperties(module.exports, {\n${lazyProps.join('\n')}\n});`);
-  parts.push('');
+  const allGetterProps = [];
+  for (const name of HOST_DIRECT_EXPORTS) {
+    const target = hostMap.get(name);
+    if (!target) {
+      throw new Error(`HOST_DIRECT_EXPORTS missing mapping for ${name}`);
+    }
+    if (typeof target === 'string') {
+      allGetterProps.push(`  ${name}: { enumerable: true, get: () => ${target} },`);
+    } else if (target.expr) {
+      allGetterProps.push(`  ${name}: { enumerable: true, get: () => ${target.expr} },`);
+    } else {
+      const thunkCall = target.thunk ? `${target.thunk}(), ` : '';
+      allGetterProps.push(`  ${name}: { enumerable: true, get: () => (${thunkCall}${target.name}) },`);
+    }
+  }
+  for (const name of HOST_LAZY_SAND_EVAL_EXPORTS) {
+    allGetterProps.push(`  ${name}: { enumerable: true, get: () => getSandEvalLib().${name} },`);
+  }
+  for (const [planProp, getProp, installProp, fam] of [
+    ['toolFrameworkRecoveryPlan', 'getToolFrameworkRecoveryBindings', 'installRecoveredToolFramework', 'toolFramework'],
+    ['engineRecoveryPlan', 'getEngineRecoveryBindings', 'installRecoveredEngine', 'engine'],
+    ['promptToolsRecoveryPlan', 'getPromptToolsRecoveryBindings', 'installRecoveredPromptTools', 'promptTools'],
+    ['harnessRecoveryPlan', 'getHarnessRecoveryBindings', 'installRecoveredHarness', 'harness'],
+  ]) {
+    allGetterProps.push(`  ${planProp}: { enumerable: true, get: () => getSandEvalLib().${planProp} },`);
+    if (fam === 'harness') {
+      allGetterProps.push(`  ${getProp}: { enumerable: true, value: () => ({ ...getSandEvalLib().${getProp}(), ...getSharedCanonicalOverlay(), createTurnSettle: getSandEvalLib().createTurnSettle, sanitizePromptSessionUsage: getSandEvalLib().sanitizePromptSessionUsage }) },`);
+    } else {
+      allGetterProps.push(`  ${getProp}: { enumerable: true, value: () => ({ ...getSandEvalLib().${getProp}(), ...getSharedCanonicalOverlay() }) },`);
+    }
+    allGetterProps.push(`  ${installProp}: { enumerable: true, value: core => getSandEvalLib().${installProp}(core) },`);
+  }
+
+  lines.push(`Object.defineProperties(module.exports, {\n${allGetterProps.join('\n')}\n});`);
+  lines.push('');
+
   return {
-    tail: parts.join('\n'),
+    tail: lines.join('\n'),
     exported: [
       ...HOST_DIRECT_EXPORTS,
       ...HOST_LAZY_SAND_EVAL_EXPORTS,
-      'installRecoveredCore',
+      ...bridgeExports,
       'harnessRecoveryPlan', 'getHarnessRecoveryBindings', 'installRecoveredHarness',
       'engineRecoveryPlan', 'getEngineRecoveryBindings', 'installRecoveredEngine',
-      'hostFlowRecoveryPlan', 'getHostFlowRecoveryBindings', 'installRecoveredHostFlow',
-      'hostSessionRecoveryPlan', 'getHostSessionRecoveryBindings', 'installRecoveredHostSession',
-      'hostExecutionRecoveryPlan', 'getHostExecutionRecoveryBindings', 'installRecoveredHostExecution',
-      'computerRecoveryPlan', 'getComputerRecoveryBindings', 'installRecoveredComputer',
       'promptToolsRecoveryPlan', 'getPromptToolsRecoveryBindings', 'installRecoveredPromptTools',
-      'storageRecoveryPlan', 'getStorageRecoveryBindings', 'installRecoveredStorage',
-      'workerPoolRecoveryPlan', 'getWorkerPoolRecoveryBindings', 'installRecoveredWorkerPool',
-      'hostKernelRecoveryPlan', 'getHostKernelRecoveryBindings', 'installRecoveredHostKernel',
       'toolFrameworkRecoveryPlan', 'getToolFrameworkRecoveryBindings', 'installRecoveredToolFramework',
     ],
   };
 }
 
-export function buildSandEvalLibraryTail(sourcesByName, families) {
+export function buildSandEvalLibraryTail(sourcesByName, _families = []) {
   const se = sourcesByName['sand-eval-runner.cjs'];
-  const seNames = topLevelNames(se);
-  for (const n of SAND_EVAL_DIRECT_EXPORTS) {
-    if (!seNames.has(n)) throw new Error(`sand-eval-library direct export missing in sand-eval-runner.cjs: ${n}`);
-  }
-  const byProv = new Map(families.map(f => [f.provenance, f]));
+  const serLoc = locateSandEvalSymbols(se);
+  const consts = collectConstNames(se);
 
-  const parts = [''];
-  // Shared overlay setter
-  parts.push(`let __sharedCoreBindings = {};`);
-  parts.push(`function setSharedCoreBindings(shared) {`);
-  parts.push(`  __sharedCoreBindings = { ...shared };`);
-  for (const n of SHARED_OVERLAY_KEYS) {
-    if (!seNames.has(n)) throw new Error(`shared overlay key missing in sand-eval-runner.cjs: ${n}`);
-    parts.push(`  if (shared[${JSON.stringify(n)}] !== undefined) ${n} = shared[${JSON.stringify(n)}];`);
-  }
-  parts.push(`}`);
+  const lines = ['', 'const __rokbotDirectBundle = true;'];
+  lines.push(`function sanitizePromptSessionUsage(u) { return u; }`);
+  lines.push(`function jsonSchemaCompat(schema) { return { jsonSchema: schema }; }`);
+  lines.push(`let __sharedCoreBindings = {};`);
 
-  // Cross-bundle runner-side helpers for host-flow (turn-settle) and computer
-  const turnSettleSyms = collectFamilySymbols(byProv.get('host-flow-provenance.json'), 'sand-eval-runner.cjs', seNames);
-  if (turnSettleSyms.missing.length) {
-    throw new Error(`turn-settle unresolved in sand-eval-runner.cjs: ${turnSettleSyms.missing.join(', ')}`);
-  }
-  parts.push(`function getTurnSettleRecoveryBindings() {`);
-  parts.push(`  return { ${turnSettleSyms.bindingNames.join(', ')} };`);
-  parts.push(`}`);
-  parts.push(`function installRecoveredTurnSettle(core) {`);
-  for (const name of [...turnSettleSyms.exports, ...turnSettleSyms.sharedExports]) {
-    parts.push(`  if (core[${JSON.stringify(name)}] !== undefined) { ${name} = core[${JSON.stringify(name)}]; if (typeof module !== 'undefined' && module.exports && Object.hasOwn(module.exports, ${JSON.stringify(name)})) module.exports[${JSON.stringify(name)}] = core[${JSON.stringify(name)}]; }`);
-  }
-  parts.push(`}`);
+  const serMap = new Map([
+    ['__rokbotDirectBundle', { expr: 'true' }],
+    ['SandAgentRunner', serLoc.SandAgentRunner],
+    ['BasePromptBuilder', serLoc.BasePromptBuilder],
+    ['BasePromptExecutor', serLoc.BasePromptExecutor],
+    ['AnysphereAgent', serLoc.AnysphereAgent],
+    ['resolveSandStreamTuning', serLoc.resolveSandStreamTuning],
+    ['buildSubagentRevivalPrompt', serLoc.buildSubagentRevivalPrompt],
+    ['createTurnSettle', serLoc.createTurnSettle],
+    ['sanitizePromptSessionUsage', 'sanitizePromptSessionUsage'],
+    ['createSingleUserComputer', serLoc.createSingleUserComputer],
+    ['resolveSandUserComputer', serLoc.resolveSandUserComputer],
+    ['sandBaseSystemPromptVariant', serLoc.sandBaseSystemPromptVariant],
+    ['sandAutomationSubagentSystemPromptVariant', serLoc.sandAutomationSubagentSystemPromptVariant],
+    ['buildSandSubagentSystemPrompt', serLoc.buildSandSubagentSystemPrompt],
+    ['buildSandBaseSystemPromptSections', serLoc.buildSandBaseSystemPromptSections],
+    ['buildSandAutomationSubagentSystemPromptSections', serLoc.buildSandAutomationSubagentSystemPromptSections],
+    ['spotlightPromptSection', serLoc.spotlightPromptSection],
+    ['renderBotFilesPrompt', serLoc.renderBotFilesPrompt],
+    ['SAND_MODEL_IDENTITY_PROMPT_LINE', serLoc.SAND_MODEL_IDENTITY_PROMPT_LINE],
+    ['SAND_SYSTEM_PROMPT_PREAMBLE', serLoc.SAND_SYSTEM_PROMPT_PREAMBLE],
+    ['MemoryFolderView', serLoc.MemoryFolderView],
+    ['MEMORY_DIRNAME', serLoc.MEMORY_DIRNAME],
+    ['MEMORY_PROFILE_FILENAME', serLoc.MEMORY_PROFILE_FILENAME],
+    ['MEMORY_LOG_DIRNAME', serLoc.MEMORY_LOG_DIRNAME],
+    ['memoryLogFileName', serLoc.memoryLogFileName],
+    ['appendMemoryFactToFile', serLoc.appendMemoryFactToFile],
+    ['parseMemoryFolder', serLoc.parseMemoryFolder],
+    ['recallMemoryFolder', serLoc.recallMemoryFolder],
+    ['memoryIdFor', serLoc.memoryIdFor],
+    ['memoryDedupeKey', serLoc.memoryDedupeKey],
+    ['normalizeMemoryContent', serLoc.normalizeMemoryContent],
+    ['removeMemoryFactFromFile', serLoc.removeMemoryFactFromFile],
+    ['OutputTokensLimitExceededError', serLoc.OutputTokensLimitExceededError],
+  ]);
 
-  const compRunnerSyms = collectFamilySymbols(byProv.get('computer-provenance.json'), 'sand-eval-runner.cjs', seNames);
-  if (compRunnerSyms.missing.length) {
-    throw new Error(`computer-runner unresolved in sand-eval-runner.cjs: ${compRunnerSyms.missing.join(', ')}`);
-  }
-  parts.push(`function getComputerRunnerRecoveryBindings() {`);
-  parts.push(`  return { ${compRunnerSyms.bindingNames.join(', ')} };`);
-  parts.push(`}`);
-  parts.push(`function installRecoveredComputerRunner(core) {`);
-  for (const name of [...compRunnerSyms.exports, ...compRunnerSyms.sharedExports]) {
-    parts.push(`  if (core[${JSON.stringify(name)}] !== undefined) { ${name} = core[${JSON.stringify(name)}]; if (typeof module !== 'undefined' && module.exports && Object.hasOwn(module.exports, ${JSON.stringify(name)})) module.exports[${JSON.stringify(name)}] = core[${JSON.stringify(name)}]; }`);
-  }
-  parts.push(`}`);
+  // Shared overlay targets that exist directly inside sand-eval-runner.cjs
+  const sharedSerRefs = [
+    ['ConversationStateStructure', serLoc.ConversationStateStructure],
+    ['RequestContext', serLoc.RequestContext],
+    ['McpResult', serLoc.McpResult],
+    ['McpArgs', serLoc.McpArgs],
+    ['PrivacyMode', serLoc.PrivacyMode],
+    ['ConnectError', serLoc.ConnectError],
+    ['Code', serLoc.Code],
+    ['ActionRequiredError', serLoc.ActionRequiredError],
+    ['NonRetriableError', serLoc.NonRetriableError],
+    ['InputTokenLimitError', serLoc.InputTokenLimitError],
+    ['ComputerUseArgs', serLoc.ComputerUseArgs],
+    ['ComputerUseAction', serLoc.ComputerUseAction],
+    ['ScreenshotAction', serLoc.ScreenshotAction],
+    ['CursorRule2', serLoc.CursorRule2],
+    ['CursorRuleType', serLoc.CursorRuleType],
+    ['CursorRuleTypeGlobal', serLoc.CursorRuleTypeGlobal],
+    ['CursorRuleSource', serLoc.CursorRuleSource],
+    ['computerUseExecutorResource', serLoc.computerUseExecutorResource],
+    ['shellExecutorResource', serLoc.shellExecutorResource],
+    ['buildHostShellArgs', serLoc.buildHostShellArgs],
+    ['SandBoxDaemonUnreachableError', serLoc.SandBoxDaemonUnreachableError],
+    ['SandBoxNoMonitorAvailableError', serLoc.SandBoxNoMonitorAvailableError],
+    ['SandBoxStartFailedError', serLoc.SandBoxStartFailedError],
+    ['SandBoxNotReadyError', serLoc.SandBoxNotReadyError],
+    ['SandBoxCallOutcomeUnknownError', serLoc.SandBoxCallOutcomeUnknownError],
+    ['SandBoxLookupUnavailableError', serLoc.SandBoxLookupUnavailableError],
+  ];
 
-  parts.push(renderRecoveryFamilyBlock({
+  const overlayThunks = thunkCallsFor(sharedSerRefs.map(([, ref]) => ref));
+  lines.push(`function setSharedCoreBindings(shared) {`);
+  lines.push(`  __sharedCoreBindings = { ...shared };`);
+  for (const t of overlayThunks) lines.push(t);
+  for (const [canon, ref] of sharedSerRefs) {
+    if (!consts.has(ref.name)) {
+      lines.push(`  if (shared[${JSON.stringify(canon)}] !== undefined) ${ref.name} = shared[${JSON.stringify(canon)}];`);
+    }
+  }
+  lines.push(`}`);
+  lines.push(`function getSharedCanonicalOverlay() { return __sharedCoreBindings || {}; }`);
+
+  lines.push(renderDirectFamilyBlock({
+    planVar: 'turnSettleRecoveryPlan',
+    installedVar: 'recoveredTurnSettleInstalled',
+    getFn: 'getTurnSettleRecoveryBindings',
+    installFn: 'installRecoveredTurnSettle',
+    label: 'Turn settle',
+    sourcePath: 'sand-host/sand-eval-runner.cjs',
+    sourceSha256: se.sha256,
+    mutableConsts: consts,
+    entries: [
+      ['createTurnSettle', serLoc.createTurnSettle],
+      ['runMemoryExtraction', serLoc.runMemoryExtraction],
+      ['turnEndedOnSilentToolCalls', serLoc.turnEndedOnSilentToolCalls],
+    ],
+  }));
+
+  lines.push(renderDirectFamilyBlock({
+    planVar: 'computerRunnerRecoveryPlan',
+    installedVar: 'recoveredComputerRunnerInstalled',
+    getFn: 'getComputerRunnerRecoveryBindings',
+    installFn: 'installRecoveredComputerRunner',
+    label: 'Computer runner',
+    sourcePath: 'sand-host/sand-eval-runner.cjs',
+    sourceSha256: se.sha256,
+    mutableConsts: consts,
+    entries: [
+      ['createComputerTool', serLoc.createComputerTool],
+      ['createScreenshotTool', serLoc.createScreenshotTool],
+      ['ToolCall', serLoc.ToolCall],
+      ['WriteArgs', serLoc.WriteArgs],
+      ['readExecutorResource', serLoc.readExecutorResource],
+      ['writeExecutorResource', serLoc.writeExecutorResource],
+      ['shellExecutorResource', serLoc.shellExecutorResource],
+      ['computerUseExecutorResource', serLoc.computerUseExecutorResource],
+      ['buildHostShellArgs', serLoc.buildHostShellArgs],
+      ['realClock', serLoc.realClock],
+      ['SandBoxCallOutcomeUnknownError', serLoc.SandBoxCallOutcomeUnknownError],
+      ['SandBoxLookupUnavailableError', serLoc.SandBoxLookupUnavailableError],
+      ['SandBoxDaemonUnreachableError', serLoc.SandBoxDaemonUnreachableError],
+      ['SandBoxNoMonitorAvailableError', serLoc.SandBoxNoMonitorAvailableError],
+      ['SandBoxStartFailedError', serLoc.SandBoxStartFailedError],
+      ['SandBoxNotReadyError', serLoc.SandBoxNotReadyError],
+    ],
+  }));
+
+  lines.push(renderDirectFamilyBlock({
     planVar: 'toolFrameworkRecoveryPlan',
     installedVar: 'recoveredToolFrameworkInstalled',
     getFn: 'getToolFrameworkRecoveryBindings',
     installFn: 'installRecoveredToolFramework',
     label: 'Tool framework',
-    family: byProv.get('tool-framework-provenance.json'),
-    sourceFile: 'sand-eval-runner.cjs',
-    validNames: seNames,
+    sourcePath: 'sand-host/sand-eval-runner.cjs',
+    sourceSha256: se.sha256,
+    mutableConsts: consts,
+    entries: [
+      ['McpArgs', serLoc.McpArgs],
+      ['McpResult', serLoc.McpResult],
+      ['McpSuccess', serLoc.McpSuccess],
+      ['McpTextContent', serLoc.McpTextContent],
+      ['McpToolCall', serLoc.McpToolCall],
+      ['McpToolResult', serLoc.McpToolResult],
+      ['McpToolResultContentItem', serLoc.McpToolResultContentItem],
+      ['ToolCall', serLoc.ToolCall],
+      ['WriteArgs', serLoc.WriteArgs],
+      ['createStringResult', serLoc.createStringResult],
+      ['jsonSchema', 'jsonSchemaCompat'],
+      ['readExecutorResource', serLoc.readExecutorResource],
+      ['writeExecutorResource', serLoc.writeExecutorResource],
+    ],
   }));
 
-  parts.push(renderRecoveryFamilyBlock({
+  lines.push(renderDirectFamilyBlock({
     planVar: 'engineRecoveryPlan',
     installedVar: 'recoveredEngineInstalled',
     getFn: 'getEngineRecoveryBindings',
     installFn: 'installRecoveredEngine',
     label: 'Engine',
-    family: byProv.get('engine-provenance.json'),
-    sourceFile: 'sand-eval-runner.cjs',
-    validNames: seNames,
+    sourcePath: 'sand-host/sand-eval-runner.cjs',
+    sourceSha256: se.sha256,
+    mutableConsts: consts,
+    entries: [
+      ['AbstractUserMessageActionHandler', serLoc.AbstractUserMessageActionHandler],
+      ['fromRedactedCoreMessages', serLoc.fromRedactedCoreMessages],
+      ['PrivacyCapability', serLoc.PrivacyCapability],
+      ['hasProjectSendMessageReminderForCurrentRequest', { expr: 'undefined' }],
+      ['projectSendMessageReminderKindForCurrentRequest', serLoc.projectSendMessageReminderKindForCurrentRequest],
+      ['createProjectSendMessageVisibilityReminder', serLoc.createProjectSendMessageVisibilityReminder],
+      ['OutputTokensLimitExceededError', serLoc.OutputTokensLimitExceededError],
+    ],
   }));
 
-  parts.push(renderRecoveryFamilyBlock({
+  lines.push(renderDirectFamilyBlock({
     planVar: 'promptToolsRecoveryPlan',
     installedVar: 'recoveredPromptToolsInstalled',
     getFn: 'getPromptToolsRecoveryBindings',
     installFn: 'installRecoveredPromptTools',
     label: 'Prompt/tools',
-    family: byProv.get('prompt-tools-provenance.json'),
-    sourceFile: 'sand-eval-runner.cjs',
-    validNames: seNames,
+    sourcePath: 'sand-host/sand-eval-runner.cjs',
+    sourceSha256: se.sha256,
+    mutableConsts: consts,
+    entries: [
+      ['RegistryResourceAccessor', serLoc.RegistryResourceAccessor],
+      ['defaultSandRunnerGates', serLoc.defaultSandRunnerGates],
+      ['enabledMemoryTypes', serLoc.enabledMemoryTypes],
+      ['readExecutorResource', serLoc.readExecutorResource],
+      ['spotlightPromptSection', serLoc.spotlightPromptSection],
+      ['renderBotFilesPrompt', serLoc.renderBotFilesPrompt],
+      ['SAND_MODEL_IDENTITY_PROMPT_LINE', serLoc.SAND_MODEL_IDENTITY_PROMPT_LINE],
+      ['SAND_SYSTEM_PROMPT_PREAMBLE', serLoc.SAND_SYSTEM_PROMPT_PREAMBLE],
+      ['SAND_EXECUTOR_LEAN_UNTRUSTED_CONTENT_SECTION', serLoc.SAND_EXECUTOR_LEAN_UNTRUSTED_CONTENT_SECTION],
+      ['sandBaseSystemPromptVariant', serLoc.sandBaseSystemPromptVariant],
+      ['sandAutomationSubagentSystemPromptVariant', serLoc.sandAutomationSubagentSystemPromptVariant],
+      ['buildSandSubagentSystemPrompt', serLoc.buildSandSubagentSystemPrompt],
+      ['buildSandBaseSystemPromptSections', serLoc.buildSandBaseSystemPromptSections],
+      ['buildSandAutomationSubagentSystemPromptSections', serLoc.buildSandAutomationSubagentSystemPromptSections],
+      ['TURN_TOOL_BUILDERS', serLoc.TURN_TOOL_BUILDERS],
+      ['TURN_TOOL_BUILDERS_BY_VOLATILITY', serLoc.TURN_TOOL_BUILDERS_BY_VOLATILITY],
+      ['resolveSandTurnToolDecisions', serLoc.resolveSandTurnToolDecisions],
+      ['sandToolCallExecutionTimeoutMs', serLoc.sandToolCallExecutionTimeoutMs],
+      ['SandBoxDaemonUnreachableError', serLoc.SandBoxDaemonUnreachableError],
+      ['SandBoxNoMonitorAvailableError', serLoc.SandBoxNoMonitorAvailableError],
+      ['SandBoxStartFailedError', serLoc.SandBoxStartFailedError],
+      ['SandBoxNotReadyError', serLoc.SandBoxNotReadyError],
+      ['SandBoxCallOutcomeUnknownError', serLoc.SandBoxCallOutcomeUnknownError],
+      ['SandBoxLookupUnavailableError', serLoc.SandBoxLookupUnavailableError],
+    ],
   }));
 
-  parts.push(renderRecoveryFamilyBlock({
+  lines.push(renderDirectFamilyBlock({
     planVar: 'harnessRecoveryPlan',
     installedVar: 'recoveredHarnessInstalled',
     getFn: 'getHarnessRecoveryBindings',
     installFn: 'installRecoveredHarness',
     label: 'Harness',
-    family: byProv.get('harness-provenance.json'),
-    sourceFile: 'sand-eval-runner.cjs',
-    validNames: seNames,
+    sourcePath: 'sand-host/sand-eval-runner.cjs',
+    sourceSha256: se.sha256,
+    mutableConsts: consts,
+    entries: [
+      ['SandAgentRunner', serLoc.SandAgentRunner],
+      ['AnysphereAgent', serLoc.AnysphereAgent],
+      ['createTurnAgentComposition', serLoc.createTurnAgentComposition],
+      ['createTurnSettle', serLoc.createTurnSettle],
+      ['sanitizePromptSessionUsage', 'sanitizePromptSessionUsage'],
+      ['connectorScopeOfSend', serLoc.connectorScopeOfSend],
+      ['SandBoxDaemonUnreachableError', serLoc.SandBoxDaemonUnreachableError],
+      ['SandBoxNoMonitorAvailableError', serLoc.SandBoxNoMonitorAvailableError],
+      ['SandBoxStartFailedError', serLoc.SandBoxStartFailedError],
+      ['SandBoxNotReadyError', serLoc.SandBoxNotReadyError],
+      ['SandBoxCallOutcomeUnknownError', serLoc.SandBoxCallOutcomeUnknownError],
+      ['SandBoxLookupUnavailableError', serLoc.SandBoxLookupUnavailableError],
+    ],
   }));
 
   const bridgeExports = [
-    'setSharedCoreBindings',
-    'getTurnSettleRecoveryBindings', 'installRecoveredTurnSettle',
-    'getComputerRunnerRecoveryBindings', 'installRecoveredComputerRunner',
+    'setSharedCoreBindings', 'getSharedCanonicalOverlay',
+    'turnSettleRecoveryPlan', 'getTurnSettleRecoveryBindings', 'installRecoveredTurnSettle',
+    'computerRunnerRecoveryPlan', 'getComputerRunnerRecoveryBindings', 'installRecoveredComputerRunner',
     'toolFrameworkRecoveryPlan', 'getToolFrameworkRecoveryBindings', 'installRecoveredToolFramework',
     'engineRecoveryPlan', 'getEngineRecoveryBindings', 'installRecoveredEngine',
     'promptToolsRecoveryPlan', 'getPromptToolsRecoveryBindings', 'installRecoveredPromptTools',
     'harnessRecoveryPlan', 'getHarnessRecoveryBindings', 'installRecoveredHarness',
   ];
 
-  const allExports = [...SAND_EVAL_DIRECT_EXPORTS, ...bridgeExports];
-  parts.push(`module.exports = { ${allExports.join(', ')} };`);
-  parts.push('');
-  return { tail: parts.join('\n'), exported: allExports };
-}
-
-export function buildBlobWorkerLibraryTail(sourcesByName, families) {
-  const bw = sourcesByName['agent-isolation/agent-store-worker.cjs'];
-  const bwNames = topLevelNames(bw);
-  const fam = families.find(f => f.provenance === 'blob-worker-provenance.json');
-  if (!fam) throw new Error('Missing blob-worker-provenance.json');
-  const syms = collectFamilySymbols(fam, 'agent-store-worker.cjs', bwNames);
-  // Note: modules inside blob-worker-provenance use source='agent-isolation/agent-store-worker.cjs'
-  const modSyms = collectFamilySymbols(fam, 'agent-isolation/agent-store-worker.cjs', bwNames);
-  const exports = uniqueSorted([...syms.exports, ...modSyms.exports]);
-  const sharedExports = uniqueSorted([...syms.sharedExports, ...modSyms.sharedExports]);
-  const bindingNames = uniqueSorted([...syms.bindingNames, ...modSyms.bindingNames]);
-  const missing = uniqueSorted([...syms.missing, ...modSyms.missing]);
-  if (missing.length) {
-    throw new Error(`blob-worker unresolved in agent-store-worker.cjs: ${missing.join(', ')}`);
+  lines.push(`module.exports = {`);
+  for (const name of bridgeExports) {
+    lines.push(`  ${name},`);
   }
+  lines.push(`};`);
 
-  const allRebound = [...exports, ...sharedExports];
-  const lines = [
-    '',
-    `// Original automatic worker entry removed; runtime owns lifecycle.`,
-    `const blobWorkerRecoveryPlan = ${renderPlanLiteral(fam)};`,
-    `let recoveredBlobWorkerInstalled = false;`,
-    `function getBlobWorkerRecoveryBindings() {`,
-    `  return { ${bindingNames.join(', ')} };`,
-    `}`,
-    `function installRecoveredBlobWorker(core) {`,
-    `  if (recoveredBlobWorkerInstalled) throw new Error('Blob worker recovery already installed');`,
-    ...exports.map(n => `  if (typeof core[${JSON.stringify(n)}] !== 'function') throw new TypeError('Missing recovered worker callable: ${n}');`),
-    ...sharedExports.map(n => `  if (core[${JSON.stringify(n)}] === undefined) throw new TypeError('Missing recovered worker shared value: ${n}');`),
-    ...allRebound.map(n => `  ${n} = core[${JSON.stringify(n)}];`),
-    `  for (const name of ${JSON.stringify(allRebound)}) {`,
-    `    if (typeof module !== 'undefined' && module.exports && Object.hasOwn(module.exports, name)) module.exports[name] = core[name];`,
-    `  }`,
-    `  recoveredBlobWorkerInstalled = true;`,
-    `  return ${JSON.stringify(exports)};`,
-    `}`,
-    `module.exports = { blobWorkerRecoveryPlan, getBlobWorkerRecoveryBindings, installRecoveredBlobWorker };`,
-    '',
-  ];
+  const serGetterProps = [];
+  for (const name of SAND_EVAL_DIRECT_EXPORTS) {
+    const target = serMap.get(name);
+    if (!target) throw new Error(`SAND_EVAL_DIRECT_EXPORTS missing mapping for ${name}`);
+    if (typeof target === 'string') {
+      serGetterProps.push(`  ${name}: { enumerable: true, get: () => ${target} },`);
+    } else if (target.expr) {
+      serGetterProps.push(`  ${name}: { enumerable: true, get: () => ${target.expr} },`);
+    } else {
+      const thunkCall = target.thunk ? `${target.thunk}(), ` : '';
+      serGetterProps.push(`  ${name}: { enumerable: true, get: () => (${thunkCall}${target.name}) },`);
+    }
+  }
+  lines.push(`Object.defineProperties(module.exports, {\n${serGetterProps.join('\n')}\n});`);
+  lines.push('');
+
   return {
     tail: lines.join('\n'),
-    bindings: exports,
-    sharedBindings: sharedExports,
+    exported: [...SAND_EVAL_DIRECT_EXPORTS, ...bridgeExports],
+  };
+}
+
+export function buildBlobWorkerLibraryTail(sourcesByName, _families = []) {
+  const bw = sourcesByName['agent-isolation/agent-store-worker.cjs'];
+  const bwLoc = locateBlobWorkerSymbols(bw);
+  const consts = collectConstNames(bw);
+
+  const lines = [
+    '',
+    '// Original automatic worker entry removed; runtime owns lifecycle.',
+    'const __rokbotDirectBundle = true;',
+    renderDirectFamilyBlock({
+      planVar: 'blobWorkerRecoveryPlan',
+      installedVar: 'recoveredBlobWorkerInstalled',
+      getFn: 'getBlobWorkerRecoveryBindings',
+      installFn: 'installRecoveredBlobWorker',
+      label: 'Blob worker',
+      sourcePath: 'sand-host/agent-isolation/agent-store-worker.cjs',
+      sourceSha256: bw.sha256,
+      mutableConsts: consts,
+      entries: [
+        ['main', bwLoc.main],
+        ['openConversationBlobDb', bwLoc.openConversationBlobDb],
+        ['openConfiguredConversationBlobDb', bwLoc.openConfiguredConversationBlobDb],
+        ['refuseSandDataDatabaseLinksSync', bwLoc.refuseSandDataDatabaseLinksSync],
+        ['checkSandDataDatabaseSync', bwLoc.checkSandDataDatabaseSync],
+        ['applyStorePragmas', bwLoc.applyStorePragmas],
+        ['findPendingRecovery', bwLoc.findPendingRecovery],
+        ['DISK_RECOVERY', bwLoc.DISK_RECOVERY],
+        ['AgentStoreBlobDb', bwLoc.AgentStoreBlobDb],
+      ],
+    }),
+    `module.exports = { __rokbotDirectBundle, blobWorkerRecoveryPlan, getBlobWorkerRecoveryBindings, installRecoveredBlobWorker };`,
+    '',
+  ];
+
+  return {
+    tail: lines.join('\n'),
+    bindings: ['main', 'openConversationBlobDb', 'openConfiguredConversationBlobDb', 'refuseSandDataDatabaseLinksSync', 'checkSandDataDatabaseSync', 'applyStorePragmas', 'findPendingRecovery', 'AgentStoreBlobDb'],
+    sharedBindings: ['DISK_RECOVERY'],
   };
 }

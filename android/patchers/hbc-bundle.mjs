@@ -18,13 +18,11 @@
 //      function source table, then the body area. The header, string-kind,
 //      identifier-hash and small-string tables are back-to-back; every section
 //      after the small string table starts on the next 4-byte boundary.
-//   3. A small string entry is (length << 24) | (utf16 << 23) | (offset << 1),
-//      a 23-bit byte offset into the string storage; only when length === 255
-//      is (offset, length) read from the overflow table. The existing settings
-//      rebrand writes (length << 24) | (brandOffset << 1) into a plain entry
-//      ('6YgCQb' -> 'rokbot'), so entries whose storage offset crosses 2^23
-//      drop that UTF-16 flag bit (the text is ASCII); readers that accept it
-//      decode such an entry as UTF-16 garbage.
+//   3. A small string entry is (length << 24) | (offset << 1) | utf16, a
+//      23-bit byte offset into the string storage with bit 0 as the UTF-16 flag;
+//      only when length === 255 is (offset, length) read from the overflow table.
+//      The existing settings rebrand writes (length << 24) | (brandOffset << 1)
+//      into a plain entry ('6YgCQb' -> 'rokbot').
 //   4. Function headers: a small header is 12 bytes; when flags bit 5
 //      (overflowed) is set, the (offset, name) fields are a 24-bit pointer
 //      ((nameId << 24) | (w0 & 0xffffff)) to a 40-byte full header. Generic
@@ -273,10 +271,9 @@ export function readHeaderStringCount(buf) {
 export function stringEntry(buf, L, id) {
   if (!Number.isInteger(id) || id < 0 || id >= L.stringCount) throw new RangeError(`string id ${id} out of range (0..${L.stringCount - 1})`);
   const w = buf.readUInt32LE(L.stOff + 4 * id);
-  // (utf16 << 23) | (offset << 1) | length << 24: bit 23 is the UTF-16 flag,
-  // not part of the byte offset (verified against ios/tools/hbc98/strings.py
-  // and every string of both official bundles).
-  const utf16 = ((w >>> 23) & 1) !== 0;
+  // (length << 24) | (offset << 1) | utf16: bit 0 is the UTF-16 flag,
+  // bits 1..23 are the byte offset (matches build-hbc-recipe.mjs and hermes-settings.mjs).
+  const utf16 = (w & 1) !== 0;
   let offset = (w >>> 1) & 0x7fffff;
   let length = w >>> 24;
   const overflow = length === 255; // then (offset, length) live in the overflow table

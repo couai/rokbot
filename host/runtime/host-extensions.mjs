@@ -50,6 +50,7 @@ function localAuth() {
     getUserFullName: () => undefined,
     holdCredentialRenewals: () => () => {},
     setCredentialRenewalTimeoutReader() {},
+    setCredentialRenewalRefusalPolicyReader() {},
     getBoxCredentialMint: () => null,
   };
 }

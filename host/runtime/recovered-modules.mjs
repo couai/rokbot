@@ -3,6 +3,9 @@ import { pathToFileURL } from 'node:url';
 
 /** Recompute cross-family dependencies so factories capture the final callable identities. */
 export function combineRecoveryPlans(plans) {
+  if (plans.length > 0 && plans.every(plan => plan?.directBundle === true)) {
+    return { directBundle: true, modules: [] };
+  }
   const modules = plans.flatMap(plan => plan.modules), owners = new Map();
   for (const module of modules) for (const name of [...module.exports, ...module.sharedExports ?? []]) {
     if (owners.has(name)) throw new Error(`Duplicate recovery owner: ${name}`);
@@ -26,6 +29,13 @@ export function combineRecoveryPlans(plans) {
 /** Construct shared module closures in dependency order before installing bundle bindings. */
 export async function constructRecoveredModules(plan, original, directory, label, options = {}) {
   const overrides = options?.overrides ?? {};
+  if (plan?.directBundle === true) {
+    const bindings = { ...original };
+    for (const [name, wrap] of Object.entries(overrides)) {
+      bindings[name] = wrap(bindings[name], bindings, original);
+    }
+    return { bindings, original, modules: [], originalDependencyCount: Object.keys(original).length };
+  }
   const bindings = {}, modules = [];
   for (const module of plan.modules) {
     const dependencies = {};

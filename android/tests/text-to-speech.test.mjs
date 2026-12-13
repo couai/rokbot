@@ -174,7 +174,7 @@ test('Android HBC recipes and manifest.json hashes/sizes match after regeneratio
     assert.equal(recipe.targetBytes, res.targetBytes, `${res.patch} targetBytes must match manifest`);
   }
 
-  for (const suffix of ['-3283', '']) {
+  for (const suffix of ['-3590', '-3283', '']) {
     const metaPath = path.join(recipesDir, `gateway-template${suffix}.json`);
     const metaRaw = fs.readFileSync(metaPath);
     const meta = loadGatewayTemplateMetadata(metaPath);

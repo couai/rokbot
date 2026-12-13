@@ -274,6 +274,83 @@ const SETTINGS_PROFILES = {
     memoCheckHex: '5e 09 07 66 d5 1d 09 1f 5e 09 07 67 d5 15 09 16 5e 09 07 68 d5 0d 09 03 5e 09 07 69 af 89 00 00 00',
     preRowHex: '94 13 b0 63 13 3b 24 06 29 44 22 24 21 b5 3b 23 06 14 45 21 23 2d 3b 90 02 20 db 0f 00 00 b3 06 01 00 44 25 24 21 b5 45 24 23 33 1c 79',
   },
+  4303: {
+    version: '1.31',
+    parentEnvReg: 32,
+    i18nReg: 21,
+    feedbackKillReg: 22,
+    feedbackGroupReg: 18,
+    showsDebugAt: 451,
+    showsDebugReg: 20,
+    showsDebugDead: 460,
+    showsDebugDeadEnd: 542,
+    aboutSize: 1856,
+    aboutTitleAt: 1023,
+    aboutOtaAt: 1204,
+    aboutOtaLitAt: 1238,
+    aboutOtaDisp: 0x4b,
+    accountArrAt: 1211,
+    accountArrCount: 4,
+    accountRegs: [[23, 0], [35, 1], [34, 2], [33, 3]],
+    accountNewRegs: [[23, 0], [34, 1], [33, 2], [33, 2]],
+    usageMemoAt: 1138,
+    usageMemoSlot: 17,
+    usageMovAt: 1165,
+    usageMovReg: 35,
+    appearanceMemoAt: 1635,
+    appearanceMemoSlot: 34,
+    appearanceMovReg: 18,
+    languageMemoAt: 1837,
+    languageMemoSlot: 42,
+    languageMovReg: 12,
+    prefsArrAt: 2022,
+    prefsRegs: [[35, 0], [23, 1], [18, 2], [12, 3], [34, 4], [33, 5]],
+    prefsNewRegs: [[35, 0], [23, 1], [34, 2], [33, 3], [33, 3], [33, 3]],
+    linkStart: 2904,
+    linkMov: 3597,
+    deadBlock: 2912,
+    deadBlockEnd: 3600,
+    linkMemoReg: 0x49,
+    feedbackMemo: 3600,
+    feedbackMemoSlot: 0x61,
+    feedbackJmp: 3624,
+    feedbackJmpDisp: 0x5c,
+    fbNull: 3622,
+    insetGroupAt: 3640,
+    rcInsetGroup: 46,
+    insetRowEnvAt: 3661,
+    insetRowEnvSlot: 20,
+    insetRowAt: 3665,
+    rcInsetRow: 51,
+    rcInsetNavRow: 68,
+    fbObjAt: 3671,
+    fbNewObj: 3681,
+    fbCall2: 3691,
+    fbBack: 3696,
+    menuTail: 3686,
+    menuTailEnd: 3696,
+    onPressClo: 520,
+    onPressIdxAt: 523,
+    fbCall3At: 3700,
+    menuToRows: 3706,
+    memoStoreAt: 3716,
+    groupMovAt: 3737,
+    jsxsAt: 4069,
+    rcJsxs: 45,
+    jsxsEnvSlot: 44,
+    sheetArrAt: 4135,
+    sheetArrCount: 18,
+    sheetRegs: [[31, 0], [30, 1], [29, 2], [15, 3], [13, 4], [28, 5], [27, 6], [12, 7], [11, 8], [26, 9], [25, 10], [24, 11], [23, 12], [10, 13], [9, 14], [8, 15], [22, 16], [21, 17]],
+    sheetChild12At: 4191,
+    sheetChild12Slot: 13,
+    rcCharCode: 44,
+    rcSlice: 44,
+    rcPush: 44,
+    rcString: 51,
+    rcFromCharCode: 45,
+    memoCheckHex: '5e 09 07 61 d5 12 09 15 5e 09 07 62 d5 0a 09 03 5e 09 07 63 ae 78',
+    preRowHex: '94 12 b0 5c 16 3b 23 20 2c 44 22 23 21 aa 3b 16 20 14 45 21 16 2e 84 5f 02 16 13 13 00 00 46 2b 01 00 44 25 23 21 aa 3b 23 20 15 45 24 23 33 16 27',
+  },
 };
 
 function findShapeByKeys(buf, L, expectedKeys) {
@@ -327,43 +404,49 @@ export function applySettingsRebrand(hbcBuffer) {
   const P = SETTINGS_PROFILES[settings.size];
   if (!P || about.size !== P.aboutSize) return skip('unexpected SettingsSheet/AboutBlock bytecode size');
 
+  const is131 = settings.size === 4303;
   const expectAt = (abs, bytes) => buf.subarray(abs, abs + bytes.length).equals(bytes);
   const S = rel => settings.offset + rel;
   const A = rel => about.offset + rel;
+  const i18nReg = P.i18nReg ?? 31;
+  const fkReg = P.feedbackKillReg ?? 32;
+  const lmb = P.linkMemoReg.toString(16).padStart(2, '0');
+  const fms = P.feedbackMemoSlot.toString(16).padStart(2, '0');
+  const d15 = i18nReg.toString(16).padStart(2, '0');
+  const aboutTitleAt = P.aboutTitleAt ?? 1011;
+  const aboutOtaAt = P.aboutOtaAt ?? 1192;
+  const aboutOtaLitAt = P.aboutOtaLitAt ?? 1226;
 
   // --- SettingsSheet anchors -------------------------------------------------
   const settingsChecks = [
-    [S(73), Buffer.from([0x44, 0x1f, 0x05, 0x05, sid._])],
-    [S(P.linkStart), hex(`5e 09 07 ${P.linkMemoReg.toString(16).padStart(2, '0')} d5 0a 09 1f`)],
+    ...(is131 ? [] : [[S(73), Buffer.from([0x44, 0x1f, 0x05, 0x05, sid._])]]),
+    [S(P.linkStart), hex(`5e 09 07 ${lmb} d5 0a 09 ${d15}`)],
     [S(P.linkMov), hex('10 0a 09')],
-    [S(P.feedbackMemo), hex(`5e 09 07 ${P.feedbackMemoSlot.toString(16).padStart(2, '0')}`)],
-    [S(P.feedbackJmp), Buffer.from([OP.JmpTrue, P.feedbackJmpDisp, 0x20])],
-    [S(P.sheetChild12At), hex('5a 14 0a 0c')],
+    [S(P.feedbackMemo), hex(`5e 09 07 ${fms}`)],
+    [S(P.feedbackJmp), Buffer.from([OP.JmpTrue, P.feedbackJmpDisp, fkReg])],
+    [S(P.sheetChild12At), hex(`5a 14 0a ${(P.sheetChild12Slot ?? 12).toString(16).padStart(2, '0')}`)],
   ];
   for (const [abs, bytes] of settingsChecks) {
     if (!expectAt(abs, bytes)) return skip(`SettingsSheet bytes differ at +${abs - settings.offset}`);
   }
 
   // --- AboutBlock anchors ----------------------------------------------------
-  // +1011 NewObjectWithBufferLong r26, shape, valoff  -> SandText {size,weight,color,children:'Grok Bot'}
-  // +1192 LoadConstNull r27 ; +1194 JStrictEqual +disp, r43, r1 (skip OTA note when r43 === undefined)
-  // +1226 NewObjectWithBufferLong r41, shape, valoff2 -> {id:'vXOMpL', values}
-  if (buf[A(1011)] !== OP.NewObjectWithBufferLong || buf[A(1012)] !== 26) return skip('AboutBlock title literal not found');
-  if (buf[A(1226)] !== OP.NewObjectWithBufferLong || buf[A(1227)] !== 41) return skip('AboutBlock OTA literal not found');
-  if (!expectAt(A(1192), Buffer.from([0x94, 0x1b, 0xd3, P.aboutOtaDisp, 0x2b, 0x01]))) return skip('AboutBlock OTA branch differs');
-  const titleValOff = buf.readUInt32LE(A(1017));
-  const otaValOff = buf.readUInt32LE(A(1232));
+  if (buf[A(aboutTitleAt)] !== OP.NewObjectWithBufferLong || buf[A(aboutTitleAt + 1)] !== 26) return skip('AboutBlock title literal not found');
+  if (buf[A(aboutOtaLitAt)] !== OP.NewObjectWithBufferLong || buf[A(aboutOtaLitAt + 1)] !== 41) return skip('AboutBlock OTA literal not found');
+  if (!expectAt(A(aboutOtaAt), Buffer.from([0x94, 0x1b, 0xd3, P.aboutOtaDisp, 0x2b, 0x01]))) return skip('AboutBlock OTA branch differs');
+  const titleValOff = buf.readUInt32LE(A(aboutTitleAt + 6));
+  const otaValOff = buf.readUInt32LE(A(aboutOtaLitAt + 6));
 
-  const titleOld = Buffer.concat([
-    Buffer.from([0x54]), u16le(sid.title), u16le(sid.regular), u16le(sid.primary), u16le(sid['Grok Bot']),
-  ]);
+  const titleOld = sid['Grok Bot'] < 65536
+    ? Buffer.concat([Buffer.from([0x54]), u16le(sid.title), u16le(sid.regular), u16le(sid.primary), u16le(sid['Grok Bot'])])
+    : Buffer.concat([Buffer.from([0x53]), u16le(sid.title), u16le(sid.regular), u16le(sid.primary), Buffer.from([0x41]), u32le(sid['Grok Bot'])]);
   const otaOldHead = Buffer.concat([Buffer.from([0x41]), u32le(sid.vXOMpL)]);
   if (!expectAt(L.lvOff + titleValOff, titleOld)) return skip('AboutBlock title literal content differs');
   if (!expectAt(L.lvOff + otaValOff, otaOldHead)) return skip('AboutBlock OTA literal content differs');
 
   let titleTargetOff = titleValOff;
   let updateTitleLitPtr = false;
-  if (otaValOff !== titleValOff + 9) {
+  if (titleOld.length < 12 && otaValOff !== titleValOff + titleOld.length) {
     // When the OTA literal is no longer adjacent in the literal value buffer (1.27+),
     // reuse three consecutive dead 5-byte {id: ...} literals (15 bytes >= 12) from the skipped link group.
     const idShape = findShapeByKeys(buf, L, ['id']);
@@ -403,13 +486,13 @@ export function applySettingsRebrand(hbcBuffer) {
   write('settings: skip Help/Privacy/Terms/Grok Bot Terms group and plan footer note', S(P.linkStart), Buffer.concat([
     Buffer.from([OP.LoadConstNull, 10, OP.JmpLong]), i32le(P.feedbackMemo - (P.linkStart + 2)), Buffer.from([OP.AsyncBreakCheck]),
   ]));
-  write('settings: skip Send Feedback group', S(P.feedbackJmp), Buffer.from([OP.JmpTrue, P.feedbackJmpDisp, 31]));
-  write('about: never render Expo OTA update note', A(1194), Buffer.from([OP.JStrictEqual, P.aboutOtaDisp, 43, 43]));
+  write('settings: skip Send Feedback group', S(P.feedbackJmp), Buffer.from([OP.JmpTrue, P.feedbackJmpDisp, i18nReg]));
+  write('about: never render Expo OTA update note', A(aboutOtaAt + 2), Buffer.from([OP.JStrictEqual, P.aboutOtaDisp, 43, 43]));
   write('about: title literal children -> rokbot', L.lvOff + titleTargetOff, Buffer.concat([
     Buffer.from([0x53]), u16le(sid.title), u16le(sid.regular), u16le(sid.primary), Buffer.from([0x41]), u32le(donor),
   ]));
   if (updateTitleLitPtr) {
-    write('about: point title literal at dead link-group literal', A(1017), u32le(titleTargetOff));
+    write('about: point title literal at dead link-group literal', A(aboutTitleAt + 6), u32le(titleTargetOff));
   }
   if (donorOverflow !== null) {
     write('strings: 6YgCQb -> rokbot', L.ovOff + 8 * donorOverflow, Buffer.concat([u32le(brandOffset), u32le(BRAND_NAME.length)]));
@@ -549,8 +632,11 @@ function overflowIndex(buf, L, id) {
 
 /** Locates the anchors shared by applyConnectionEntry and listSortEdits. */
 function connectionAnchors(buf, L, donorText = DONOR_TEXT) {
+  const settings = findUniqueFunction(buf, L, 'SettingsSheet', Object.keys(SETTINGS_PROFILES).map(Number));
+  if (!settings) return { error: 'SettingsSheet not found exactly once' };
+  const feedbackRoute = settings.size === 4303 ? '/settings/debug' : '/settings/feedback';
   const wanted = new Set([
-    'SettingsSheet', 'onPress', '/settings/feedback', donorText, 'lastMessageAtMs', 'exyUec', 'charCodeAt', 'String',
+    'SettingsSheet', 'onPress', feedbackRoute, donorText, 'lastMessageAtMs', 'exyUec', 'charCodeAt', 'String',
     'fromCharCode', ' ', '&', 'Diagnostics', 'localActivityAt', 'lastActivityAt', 'activity', 'push',
   ]);
   const ids = findStringIds(buf, L, wanted);
@@ -560,8 +646,7 @@ function connectionAnchors(buf, L, donorText = DONOR_TEXT) {
     sid[name] = ids.get(name)[0];
   }
   sid.donor = sid[donorText];
-  const settings = findUniqueFunction(buf, L, 'SettingsSheet', Object.keys(SETTINGS_PROFILES).map(Number));
-  if (!settings) return { error: 'SettingsSheet not found exactly once' };
+  sid.feedbackRoute = sid[feedbackRoute];
   const recency = findUniqueFunction(buf, L, 'recencyOf', 174);
   if (!recency) return { error: 'recencyOf not found exactly once' };
   return { sid, settings, recency, profile: SETTINGS_PROFILES[settings.size] };
@@ -580,8 +665,14 @@ export function applyConnectionEntry(hbcBuffer) {
   const anchors = connectionAnchors(buf, L);
   if (anchors.error) return skip(anchors.error);
   const { sid, settings, profile: P } = anchors;
+  const is131 = settings.size === 4303;
   const S = rel => settings.offset + rel;
   const expectAt = (abs, bytes) => buf.subarray(abs, abs + bytes.length).equals(bytes);
+  const i18nReg = P.i18nReg ?? 31;
+  const parentEnvReg = P.parentEnvReg ?? 6;
+  const fbGroupReg = P.feedbackGroupReg ?? 19;
+  const showsDebugReg = P.showsDebugReg ?? 14;
+  const labelDstReg = is131 ? 38 : 39;
 
   const idShape = findShapeByKeys(buf, L, ['id']);
   if (idShape === null) return skip('{id} shape not found');
@@ -589,55 +680,76 @@ export function applyConnectionEntry(hbcBuffer) {
   if (exyLiteral === null) return skip('{id:exyUec} literal not found');
   if (sid.push >= 256) return skip('string "push" needs a long index');
 
+  let rowShape = null;
+  let twoNullLit = null;
+  let insetNavSid = null;
+  if (is131) {
+    const extra = findStringIds(buf, L, new Set(['InsetGroupNavRow']));
+    if (extra.get('InsetGroupNavRow').length !== 1) {
+      return skip('required 1.31 strings not found exactly once');
+    }
+    insetNavSid = extra.get('InsetGroupNavRow')[0];
+    if (insetNavSid >= 65536) return skip('1.31 string ids out of range');
+    rowShape = findShapeByKeys(buf, L, ['label', 'onPress']);
+    if (rowShape === null) return skip('{label,onPress} shape not found');
+    for (let i = 0; i < Math.min(65536, L.literalValueBufferSize); i++) {
+      if (buf[L.lvOff + i] === 0x02) { twoNullLit = i; break; }
+    }
+    if (twoNullLit === null) return skip('two-null literal not found');
+  }
+
   // SettingsSheet anchors (after recipe + rebrand).
   const linkJumpBytes = ins(OPX.JmpLong, i32le(P.feedbackMemo - (P.linkStart + 2)));
+  const sdbg = showsDebugReg.toString(16).padStart(2, '0');
   const checks = [
-    // +447 GetById r5, r14, ..., 'showsDebugTools'; +453 recipe: LoadConstTrue r14 x2; +457 LoadConstUndefined r5; +459 JmpFalse
-    [P.showsDebugAt, hex('95 0e 95 0e 93 05 b2 55 0e')],
-    // rebrand: LoadConstNull r10; JmpLong -> feedbackMemo; AsyncBreakCheck -> dead block
+    [P.showsDebugAt, hex(`95 ${sdbg} 95 ${sdbg} 93 05 b2 55 ${sdbg}`)],
     [P.linkStart, Buffer.concat([Buffer.from([OP.LoadConstNull, 10]), linkJumpBytes, Buffer.from([OP.AsyncBreakCheck])])],
-    // LoadConstNull r19; rebrand JmpTrue +disp, r31
-    [P.fbNull, Buffer.from([OP.LoadConstNull, 19, OP.JmpTrue, P.feedbackJmpDisp, 31])],
-    // NewObjectWithBufferLong r39, idShape, <Send Feedback>; Call2 r39, r31, r1, r39; PutOwnBySlotIdx r35, r39, 0
-    [P.fbNewObj, ins(OPX.NewObjectWithBufferLong, 39, u32le(idShape))],
-    [P.fbCall2, hex('6e 27 1f 01 27 52 23 27 00')],
-    // CreateClosureLongIndex r38, r38, <onPress>
-    [P.onPressClo, hex('85 26 26')],
-    // GetByIdShort r19, r18, rcJsxs, 'jsxs' | GetById r33, r35, rcInsetGroup, 'InsetGroup' | GetById r36, r35, rcInsetRow, 'InsetGroupNavRow'
-    [P.jsxsAt, Buffer.from([0x44, 0x13, 0x12, P.rcJsxs])],
-    [P.insetGroupAt, Buffer.from([0x45, 0x21, 0x23, P.rcInsetGroup])],
+    [P.fbNull, Buffer.from([OP.LoadConstNull, fbGroupReg, OP.JmpTrue, P.feedbackJmpDisp, i18nReg])],
+    [P.fbNewObj, ins(OPX.NewObjectWithBufferLong, labelDstReg, u32le(idShape))],
+    ...(is131
+      ? [
+          [P.fbCall2, hex('6e 26 15 01 26 52 23 26 00')],
+          [P.onPressClo, hex('85 13 13')],
+          [P.insetRowEnvAt, hex('3b 23 20 15 45 24 23 33')],
+        ]
+      : [
+          [P.fbCall2, hex('6e 27 1f 01 27 52 23 27 00')],
+          [P.onPressClo, hex('85 26 26')],
+        ]),
+    [P.jsxsAt, Buffer.from([0x44, 19, is131 ? 6 : 18, P.rcJsxs])],
+    [P.insetGroupAt, Buffer.from([0x45, 0x21, is131 ? 0x16 : 0x23, P.rcInsetGroup])],
     [P.insetRowAt, Buffer.from([0x45, 0x24, 0x23, P.rcInsetRow])],
   ];
   for (const [rel, bytes] of checks) {
     if (!expectAt(S(rel), bytes)) return skip(`SettingsSheet bytes differ at +${rel}`);
   }
-  // The row's onPress closure must be the one pushing '/settings/feedback'.
   const onPressIndex = buf.readUInt32LE(S(P.onPressIdxAt));
   const onPress = functionInfo(buf, L, onPressIndex);
   if (onPress.name !== sid.onPress || onPress.size !== 25) return skip('feedback onPress not found');
-  // GetParentEnvironment r0,0; LoadFromEnvironment r2,r0,0; GetByIdShort r1,r2,0,'push';
-  // LoadConstStringLongIndex r0,'/settings/feedback'; Call2 r0,r1,r2,r0; Ret r0
   const onPressBody = Buffer.concat([
     hex('34 00 00 3b 02 00 00 44 01 02 00'), Buffer.from([sid.push]),
-    ins(OPX.LoadConstStringLongIndex, 0, u32le(sid['/settings/feedback'])),
+    ins(OPX.LoadConstStringLongIndex, 0, u32le(sid.feedbackRoute)),
     hex('6e 00 01 02 00 76 00'),
   ]);
   if (!expectAt(onPress.offset, onPressBody)) return skip('feedback onPress body differs');
-  // Donor: identifier 'feedbackKillSwitch' (overflow entry) -> "lastMessageAt" + its hash.
+  // Donor: identifier 'feedbackKillSwitch' -> "lastMessageAt" + its hash.
   const donorIdx = overflowIndex(buf, L, sid.donor);
-  const hostIdx = overflowIndex(buf, L, sid.lastMessageAtMs);
-  if (donorIdx === null || hostIdx === null) return skip('donor strings are not overflow entries');
   if (stringIsPlain(buf, L, sid.donor)) return skip('donor string is not an identifier');
   const hashOff = identifierHashOffset(buf, L, sid.donor);
   if (hashOff === null || buf.readUInt32LE(hashOff) !== hermesIdentifierHash(DONOR_TEXT)) return skip('donor identifier hash differs');
   if (findStringIds(buf, L, new Set([LIST_SORT_FIELD])).get(LIST_SORT_FIELD).length !== 0) return skip('"lastMessageAt" already exists');
-  const hostOff = buf.readUInt32LE(L.ovOff + 8 * hostIdx);
+  const hostEntry = stringEntry(buf, L, sid.lastMessageAtMs);
+  if (hostEntry.utf16) return skip('lastMessageAtMs is UTF-16');
+  const hostOff = hostEntry.offset;
+  if (donorIdx === null && hostOff >= 0x800000) return skip('donor entry cannot address host offset');
   if (!expectAt(L.ssOff + hostOff, Buffer.from('lastMessageAtMs', 'latin1'))) return skip('lastMessageAtMs bytes not found');
   if ((buf.readUInt32LE(L.stOff + 4 * sid.donor) & 1) !== 0) return skip('donor string is UTF-16');
   for (const name of [' ', '&', 'Diagnostics', 'fromCharCode']) {
     if (sid[name] >= 65536) return skip(`string "${name}" needs a long index`);
   }
   if (sid.charCodeAt >= 256 || sid.String >= 65536) return skip('charCodeAt/String ids out of range');
+  const sh = is131 ? functionHeader(buf, L, settings.index) : null;
+  if (is131 && (!sh || !sh.large || sh.frame < 50)) return skip('SettingsSheet large header required');
 
   // --- label builder placed in the dead link-group block ---------------------
   const D = P.deadBlock;
@@ -646,42 +758,47 @@ export function applyConnectionEntry(hbcBuffer) {
   let pos = D;
   const emit = b => { code.push(b); pos += b.length; };
   const jmpLongTo = target => ins(OPX.JmpLong, i32le(target - pos));
-  // Registers: r39 = label (consumed at fbBack). Scratch only r0 (number register; numbers
-  // only), r9, r19 and r40, all overwritten before their next read after fbBack. Registers
-  // above r40 are SettingsSheet's outgoing-call area: Call* instructions write the callee
-  // frame there, so nothing may be kept in them across a call.
-  emit(ins(OPX.NewObjectWithBufferLong, 39, u32le(idShape), u32le(exyLiteral)));
-  emit(ins(OPX.Call2, 39, 31, 1, 39));                       // r39 = i18n._({id:'exyUec'})
-  emit(ins(OPX.GetByIdShort, 40, 39, P.rcCharCode, sid.charCodeAt));
+  const strObjReg = is131 ? 18 : 19;
+  emit(ins(OPX.NewObjectWithBufferLong, labelDstReg, u32le(idShape), u32le(exyLiteral)));
+  emit(ins(OPX.Call2, labelDstReg, i18nReg, 1, labelDstReg));
+  emit(ins(OPX.GetByIdShort, 40, labelDstReg, P.rcCharCode, sid.charCodeAt));
   emit(ins(OPX.LoadConstZero, 9));
-  emit(ins(OPX.Call2, 0, 40, 39, 9));                         // r0 = r39.charCodeAt(0)
+  emit(ins(OPX.Call2, 0, 40, labelDstReg, 9));
   const zhJumps = [];
   emit(ins(OPX.LoadConstInt, 9, i32le(0x8fde))); // 连
   zhJumps.push(pos); emit(ins(OP.JStrictEqual, 0, 0, 9));
   emit(ins(OPX.LoadConstInt, 9, i32le(0x9023))); // 連
   zhJumps.push(pos); emit(ins(OP.JStrictEqual, 0, 0, 9));
   emit(ins(OPX.LoadConstString, 9, u16le(sid[' '])));
-  emit(ins(OPX.Add, 39, 39, 9));
+  emit(ins(OPX.Add, labelDstReg, labelDstReg, 9));
   emit(ins(OPX.LoadConstString, 40, u16le(sid['&'])));
-  emit(ins(OPX.Add, 39, 39, 40));
-  emit(ins(OPX.Add, 39, 39, 9));
+  emit(ins(OPX.Add, labelDstReg, labelDstReg, 40));
+  emit(ins(OPX.Add, labelDstReg, labelDstReg, 9));
   emit(ins(OPX.LoadConstString, 40, u16le(sid.Diagnostics)));
-  emit(ins(OPX.Add, 39, 39, 40));                            // "<Connection> & Diagnostics"
+  emit(ins(OPX.Add, labelDstReg, labelDstReg, 40));
+  if (is131) {
+    emit(ins(133, 39, parentEnvReg, u32le(onPressIndex)));
+    emit(ins(82, 35, 39, 1));
+  }
   emit(jmpLongTo(BACK));
   const zh = pos;
-  emit(ins(OPX.GetGlobalObject, 19));
-  emit(ins(OPX.TryGetById, 19, 19, P.rcString, u16le(sid.String)));       // r19 = String
-  emit(ins(OPX.GetById, 40, 19, P.rcFromCharCode, u16le(sid.fromCharCode))); // r40 = String.fromCharCode
+  emit(ins(OPX.GetGlobalObject, strObjReg));
+  emit(ins(OPX.TryGetById, strObjReg, strObjReg, P.rcString, u16le(sid.String)));
+  emit(ins(OPX.GetById, 40, strObjReg, P.rcFromCharCode, u16le(sid.fromCharCode)));
   emit(ins(OPX.LoadConstInt, 9, i32le(0x8fde)));  // 连
   emit(ins(OPX.LoadConstInt, 0, i32le(0x63a5)));  // 接
-  emit(ins(OPX.Call3, 39, 40, 19, 9, 0));
+  emit(ins(OPX.Call3, labelDstReg, 40, strObjReg, 9, 0));
   emit(ins(OPX.LoadConstInt, 9, i32le(0x4e0e)));  // 与
   emit(ins(OPX.LoadConstInt, 0, i32le(0x8bca)));  // 诊
-  emit(ins(OPX.Call3, 9, 40, 19, 9, 0));
-  emit(ins(OPX.Add, 39, 39, 9));
+  emit(ins(OPX.Call3, 9, 40, strObjReg, 9, 0));
+  emit(ins(OPX.Add, labelDstReg, labelDstReg, 9));
   emit(ins(OPX.LoadConstInt, 9, i32le(0x65ad)));  // 断
-  emit(ins(OPX.Call2, 9, 40, 19, 9));
-  emit(ins(OPX.Add, 39, 39, 9));                             // "连接与诊断"
+  emit(ins(OPX.Call2, 9, 40, strObjReg, 9));
+  emit(ins(OPX.Add, labelDstReg, labelDstReg, 9));
+  if (is131) {
+    emit(ins(133, 39, parentEnvReg, u32le(onPressIndex)));
+    emit(ins(82, 35, 39, 1));
+  }
   emit(jmpLongTo(BACK));
   const block = Buffer.concat(code);
   for (const at of zhJumps) block[at - D + 1] = zh - at;
@@ -693,8 +810,16 @@ export function applyConnectionEntry(hbcBuffer) {
     bytes.copy(buf, abs);
     edits.push(label);
   };
-  write('settings: no header bug button (showsDebugTools -> false)', S(P.showsDebugAt), hex('96 0e 96 0e'));
-  write('settings: build the former feedback group again', S(P.feedbackJmp), Buffer.from([OP.JmpTrue, P.feedbackJmpDisp, 19]));
+  write('settings: no header bug button (showsDebugTools -> false)', S(P.showsDebugAt), Buffer.from([OPX.LoadConstFalse, showsDebugReg, OPX.LoadConstFalse, showsDebugReg]));
+  write('settings: build the former feedback group again', S(P.feedbackJmp), Buffer.from([OP.JmpTrue, P.feedbackJmpDisp, fbGroupReg]));
+  if (is131) {
+    if (sh.frame < 56) write('settings: raise frameSize (50 -> 56) for r40..r43', sh.frameAt, u32le(56));
+    write('settings: load InsetGroupNavRow instead of InsetGroupLinkRow', S(P.insetRowEnvAt), Buffer.concat([
+      Buffer.from([0x3b, 35, parentEnvReg, P.insetRowEnvSlot, 0x45, 36, 35, P.rcInsetNavRow]),
+      u16le(insetNavSid),
+    ]));
+    write('settings: props {label, onPress} for InsetGroupNavRow', S(P.fbObjAt), ins(OPX.NewObjectWithBufferLong, 35, u32le(rowShape), u32le(twoNullLit)));
+  }
   // Pad the rest of the dead block with 1-byte AsyncBreakCheck so linear disassemblers stay in sync.
   write('settings: label builder in the dead link-group block', S(D), Buffer.concat([block, Buffer.alloc(P.deadBlockEnd - D - block.length, OP.AsyncBreakCheck)]));
   write('settings: feedback label -> jump to the label builder', S(P.fbNewObj), Buffer.concat([
@@ -703,7 +828,11 @@ export function applyConnectionEntry(hbcBuffer) {
   write('onPress: /settings/feedback push -> no-op', onPress.offset, Buffer.concat([
     Buffer.from([OPX.LoadConstUndefined, 0, OPX.Ret, 0]), Buffer.alloc(onPress.size - 4, OP.AsyncBreakCheck),
   ]));
-  write('identifiers: feedbackKillSwitch -> lastMessageAt', L.ovOff + 8 * donorIdx, Buffer.concat([u32le(hostOff), u32le(LIST_SORT_FIELD.length)]));
+  if (donorIdx !== null) {
+    write('identifiers: feedbackKillSwitch -> lastMessageAt', L.ovOff + 8 * donorIdx, Buffer.concat([u32le(hostOff), u32le(LIST_SORT_FIELD.length)]));
+  } else {
+    write('identifiers: feedbackKillSwitch -> lastMessageAt', L.stOff + 4 * sid.donor, u32le(((LIST_SORT_FIELD.length << 24) | (hostOff << 1)) >>> 0));
+  }
   write('identifiers: lastMessageAt hash', hashOff, u32le(hermesIdentifierHash(LIST_SORT_FIELD)));
 
   const sha1 = crypto.createHash('sha1').update(buf.subarray(0, buf.length - 20)).digest();
@@ -820,10 +949,14 @@ function shapeKeys(buf, L, index) {
  * then lands in r40), or 'none'. this = r1 (undefined; fromCharCode ignores it), r32 =
  * fromCharCode. dst must not be r9, r0 or r19.
  */
-function emitLabel(emit, dst, pieces, call4 = 'none') {
+function emitLabel(emit, dst, pieces, call4 = 'none', regs = {}) {
+  const i18nReg = regs.i18nReg ?? 31;
+  const fccReg = regs.fccReg ?? 32;
+  const arg3Reg = regs.arg3Reg ?? 19;
+  const idShape = regs.idShape ?? 347;
   const loadNum = (reg, code) => (code < 256 ? ins(139 /* LoadConstUInt8 */, reg, code) : ins(OPX.LoadConstInt, reg, i32le(code)));
   const loadStr = (reg, id) => (id < 65536 ? ins(OPX.LoadConstString, reg, u16le(id)) : ins(OPX.LoadConstStringLongIndex, reg, u32le(id)));
-  const ARGS = [9, 0, 19];
+  const ARGS = [9, 0, arg3Reg];
   let first = true;
   const put = () => {
     if (first) { first = false; return dst; }
@@ -833,8 +966,8 @@ function emitLabel(emit, dst, pieces, call4 = 'none') {
     if (typeof piece !== 'string') {
       const target = put();
       if (piece.lit !== undefined) {
-        emit(ins(OPX.NewObjectWithBufferLong, target, u32le(347), u32le(piece.lit)));
-        emit(ins(OPX.Call2, target, 31, 1, target));
+        emit(ins(OPX.NewObjectWithBufferLong, target, u32le(idShape), u32le(piece.lit)));
+        emit(ins(OPX.Call2, target, i18nReg, 1, target));
       } else {
         emit(loadStr(target, piece.id));
       }
@@ -847,7 +980,7 @@ function emitLabel(emit, dst, pieces, call4 = 'none') {
       i += chunk.length;
       const target = put();
       [...chunk].forEach((ch, j) => emit(loadNum(ARGS[j], ch.charCodeAt(0))));
-      emit(ins([OPX.Call2, OPX.Call3, OPX.Call4][chunk.length - 1], target, 32, 1, ...ARGS.slice(0, chunk.length)));
+      emit(ins([OPX.Call2, OPX.Call3, OPX.Call4][chunk.length - 1], target, fccReg, 1, ...ARGS.slice(0, chunk.length)));
       if (target !== dst) emit(ins(OPX.Add, dst, dst, 9));
     }
   }
@@ -897,13 +1030,23 @@ export function applySettingsMenu(hbcBuffer) {
   const settings = findUniqueFunction(buf, L, 'SettingsSheet', Object.keys(SETTINGS_PROFILES).map(Number));
   if (!settings) return skip('SettingsSheet not found exactly once');
   const P = SETTINGS_PROFILES[settings.size];
-  const is127 = settings.size === 4364;
+  const is131 = settings.size === 4303;
+  const is127 = settings.size === 4364 || is131;
   const S = rel => settings.offset + rel;
   const expectAt = (abs, bytes) => buf.subarray(abs, abs + bytes.length).equals(bytes);
+  const parentEnvReg = P.parentEnvReg ?? 6;
+  const i18nReg = P.i18nReg ?? 31;
+  const fbGroupReg = P.feedbackGroupReg ?? 19;
+  const showsDebugReg = P.showsDebugReg ?? 14;
+  const labelDstReg = is131 ? 38 : 39;
+  const sdbg = showsDebugReg.toString(16).padStart(2, '0');
+  const fgrHex = fbGroupReg.toString(16).padStart(2, '0');
+  const amrHex = (P.appearanceMovReg ?? 19).toString(16).padStart(2, '0');
+  const lmrHex = (P.languageMovReg ?? 10).toString(16).padStart(2, '0');
 
   const words = ['AboutBlock', 'Icon', 'Style', 'Settings', 'App', 'Grok Bot', 'viewModel', 'ZodInput', 'useUpdates', 'botPlugins', 'customData', MIGRATION_SOURCE, 'slice'];
   const wanted = new Set([BRAND_NAME, 'jsxs', 'charCodeAt', 'String', 'fromCharCode', ' ', '&', 'Diagnostics', 'string',
-    SUGGESTIONS_MESSAGE.id, 'exyUec', ...(is127 ? [] : [DATA_MESSAGE.id]), ...words]);
+    SUGGESTIONS_MESSAGE.id, 'exyUec', ...(is127 ? [] : [DATA_MESSAGE.id]), ...(is131 ? ['InsetGroupNavRow'] : []), ...words]);
   const ids = findStringIds(buf, L, wanted);
   const sid = {};
   for (const name of wanted) {
@@ -926,50 +1069,65 @@ export function applySettingsMenu(hbcBuffer) {
   if (!is127 && !expectAt(L.lvOff + DATA_MESSAGE.literal, Buffer.concat([Buffer.from([0x41]), u32le(sid[DATA_MESSAGE.id])]))) {
     return skip(`{id:${DATA_MESSAGE.id}} literal not found`);
   }
-  const twoNullLit = is127 ? buf.readUInt32LE(S(P.fbNewObj - 4)) : 114747;
-  if (buf[L.lvOff + twoNullLit] !== 0x02) return skip('two-null literal differs');
+  let twoNullLit = null;
+  if (is131) {
+    for (let i = 0; i < Math.min(65536, L.literalValueBufferSize); i++) {
+      if (buf[L.lvOff + i] === 0x02) { twoNullLit = i; break; }
+    }
+    if (twoNullLit === null) return skip('two-null literal not found');
+  } else {
+    twoNullLit = is127 ? buf.readUInt32LE(S(P.fbNewObj - 4)) : 114747;
+    if (buf[L.lvOff + twoNullLit] !== 0x02) return skip('two-null literal differs');
+  }
 
-  const sheetRegs = [[30, 0], [29, 1], [15, 2], [28, 3], [27, 4], [14, 5], [12, 6],
+  const sheetRegs = P.sheetRegs ?? [[30, 0], [29, 1], [15, 2], [28, 3], [27, 4], [14, 5], [12, 6],
     [26, 7], [25, 8], [24, 9], [11, 10], [23, 11], [10, 12], [9, 13], [8, 14], [22, 15], [21, 16]];
+  const prefsRegs = P.prefsRegs ?? [[39, 0], [23, 1], [19, 2], [10, 3], [37, 4], [36, 5]];
+  const prefsNewRegs = P.prefsNewRegs ?? [[39, 0], [23, 1], [37, 2], [36, 3], [36, 3], [36, 3]];
+  const accArrReg = is131 ? 28 : 27;
+  const prefsArrReg = is131 ? 28 : 35;
   const checks = [
-    // rokbot.3 disabled header bug button (leaves showsDebugDead +462..+544 unreachable)
-    [P.showsDebugAt, hex('96 0e 96 0e 93 05 b2 55 0e')],
-    // account group children -> PutOwnBySlotIdx r9, r27, 0
-    [P.accountArrAt, Buffer.concat([ins(8, 27, u16le(P.accountArrCount)), denseWrites(27, P.accountRegs), hex('52 09 1b 00')])],
-    // Usage element (r9) stored in memo slot 19 ; Mov rUsage, r9
+    [P.showsDebugAt, hex(`96 ${sdbg} 96 ${sdbg} 93 05 b2 55 ${sdbg}`)],
+    [P.accountArrAt, Buffer.concat([ins(8, accArrReg, u16le(P.accountArrCount)), denseWrites(accArrReg, P.accountRegs), hex(`52 09 ${is131 ? '1c' : '1b'} 00`)])],
     [P.usageMemoAt, Buffer.from([0x8b, 0x00, P.usageMemoSlot, 0x61, 0x07, 0x00, 0x09])],
     [P.usageMovAt, Buffer.from([0x10, P.usageMovReg, 0x09])],
-    // Appearance row element (r9) -> memo slot ; Mov r19, r9
-    [P.appearanceMemoAt, Buffer.from([0x8b, 0x00, P.appearanceMemoSlot, 0x61, 0x07, 0x00, 0x09, 0x10, 0x13, 0x09])],
-    // Language row element (r9) -> memo slot ; Mov r10, r9
-    [P.languageMemoAt, Buffer.from([0x8b, 0x00, P.languageMemoSlot, 0x61, 0x07, 0x00, 0x09, 0x10, 0x0a, 0x09])],
-    // [Notifications, Sound, Appearance, Language, Haptics, DataSharing] ; PutOwnBySlotIdx r9, r35, 0
-    [P.prefsArrAt, Buffer.concat([ins(8, 35, u16le(6)), denseWrites(35, [[39, 0], [23, 1], [19, 2], [10, 3], [37, 4], [36, 5]]), hex('52 09 23 00')])],
-    // rokbot.3 label builder at deadBlock: r39 = i18n._({id:'exyUec'})
-    [P.deadBlock, Buffer.concat([ins(OPX.NewObjectWithBufferLong, 39, u32le(idShape), u32le(exyLiteral)), ins(OPX.Call2, 39, 31, 1, 39)])],
-    // memo check of the group and pre-row instructions
+    [P.appearanceMemoAt, hex(`8b 00 ${P.appearanceMemoSlot.toString(16).padStart(2, '0')} 61 07 00 09 10 ${amrHex} 09`)],
+    [P.languageMemoAt, hex(`8b 00 ${P.languageMemoSlot.toString(16).padStart(2, '0')} 61 07 00 09 10 ${lmrHex} 09`)],
+    [P.prefsArrAt, Buffer.concat([ins(8, prefsArrReg, u16le(6)), denseWrites(prefsArrReg, prefsRegs), hex(`52 09 ${is131 ? '1c 01' : '23 00'}`)])],
+    [P.deadBlock, Buffer.concat([ins(OPX.NewObjectWithBufferLong, labelDstReg, u32le(idShape), u32le(exyLiteral)), ins(OPX.Call2, labelDstReg, i18nReg, 1, labelDstReg)])],
     [P.feedbackMemo, hex(P.memoCheckHex)],
-    [P.fbNull, hex(P.preRowHex)],
-    // NewObjectWithBufferLong r35, rowShape, twoNullLit ({label, onPress}) ; JmpLong -> deadBlock ; padding
-    [P.fbNewObj - 10, ins(OPX.NewObjectWithBufferLong, 35, u32le(rowShape), u32le(twoNullLit))],
-    [P.fbNewObj, Buffer.concat([ins(OPX.JmpLong, i32le(P.deadBlock - P.fbNewObj)), hex('94 00 94 00 94 00 94 00 94 00')])],
-    // PutOwnBySlotIdx r35, r39, 0 ; CreateClosureLongIndex r38, ...
-    [P.fbBack, hex('52 23 27 00 85 26 26')],
-    // Call3 r35, r37, r1, r36, r35 ; PutOwnBySlotIdx r32, r35, 0 ; Call3 r19, r34, r1, r33, r32
-    [P.fbCall3At, hex('6f 23 25 01 24 23 52 20 23 00 6f 13 22 01 21 20')],
-    // LoadConstUInt8 r0, feedbackMemoSlot (memo store of the group) ; Mov r9, r19
+    [P.fbNull, Buffer.concat([Buffer.from([OP.LoadConstNull, fbGroupReg, OP.JmpTrue, P.feedbackJmpDisp, fbGroupReg]), is131 ? Buffer.alloc(0) : hex(P.preRowHex).subarray(5)])],
+    ...(is131
+      ? [
+          [P.fbObjAt, ins(OPX.NewObjectWithBufferLong, 35, u32le(rowShape), u32le(twoNullLit))],
+          [P.insetRowEnvAt, Buffer.concat([Buffer.from([0x3b, 35, parentEnvReg, P.insetRowEnvSlot, 0x45, 36, 35, P.rcInsetNavRow]), u16le(sid.InsetGroupNavRow)])],
+          [P.fbNewObj, Buffer.concat([ins(OPX.JmpLong, i32le(P.deadBlock - P.fbNewObj)), hex('94 00 94 00 94 00 94 00 94 00')])],
+          [P.fbBack, hex('52 23 26 00')],
+          [P.fbCall3At, hex('6f 23 25 01 24 23 52 16 23 00 6f 12 22 01 21 16')],
+          [P.onPressClo, hex('85 13 13')],
+        ]
+      : [
+          [P.fbNewObj - 10, ins(OPX.NewObjectWithBufferLong, 35, u32le(rowShape), u32le(twoNullLit))],
+          [P.fbNewObj, Buffer.concat([ins(OPX.JmpLong, i32le(P.deadBlock - P.fbNewObj)), hex('94 00 94 00 94 00 94 00 94 00')])],
+          [P.fbBack, hex('52 23 27 00 85 26 26')],
+          [P.fbCall3At, hex('6f 23 25 01 24 23 52 20 23 00 6f 13 22 01 21 20')],
+        ]),
     [P.memoStoreAt, Buffer.from([0x8b, 0x00, P.feedbackMemoSlot])],
-    [P.groupMovAt, hex('10 09 13')],
-    // NewArray r20, 17 ; sheet children
-    [P.sheetArrAt, Buffer.concat([ins(8, 20, u16le(17)), denseWrites(20, sheetRegs)])],
+    [P.groupMovAt, hex(`10 09 ${fgrHex}`)],
+    [P.sheetArrAt, Buffer.concat([ins(8, 20, u16le(P.sheetArrCount ?? 17)), denseWrites(20, sheetRegs)])],
   ];
   for (const [rel, bytes] of checks) {
     if (!expectAt(S(rel), bytes)) return skip(`SettingsSheet bytes differ at +${rel}`);
   }
+  const noopIndex = is131 ? buf.readUInt32LE(S(P.onPressIdxAt)) : null;
+  if (is131) {
+    const sh = functionHeader(buf, L, settings.index);
+    if (!sh || !sh.large || sh.frame < 56) return skip('SettingsSheet frameSize too small for menu registers');
+  }
   // rokbot.3 label builder ends with a JmpLong to fbBack and is followed by free padding.
   let free = P.deadBlockEnd;
   while (free > P.deadBlock && buf[S(free - 1)] === OP.AsyncBreakCheck) free--;
-  if (free > P.deadBlock + 160 || !expectAt(S(free - 5), ins(OPX.JmpLong, i32le(P.fbBack - (free - 5))))) {
+  if (free > P.deadBlock + (is131 ? 190 : 160) || !expectAt(S(free - 5), ins(OPX.JmpLong, i32le(P.fbBack - (free - 5))))) {
     return skip('rokbot.3 label builder not found');
   }
 
@@ -979,59 +1137,68 @@ export function applySettingsMenu(hbcBuffer) {
 
   // --- Pr: prologue over the memo check, falls through to fbNull ----
   const Pr = rangeAsm(P.feedbackMemo);
-  Pr.emit(ins(OPX.NewObjectWithBufferLong, 39, u32le(idShape), u32le(exyLiteral)));
-  Pr.emit(ins(OPX.Call2, 39, 31, 1, 39));                          // r39 = i18n._({id:'exyUec'})
-  Pr.emit(ins(OPX.GetByIdShort, 40, 39, P.rcCharCode, sid.charCodeAt));
-  Pr.emit(ins(OPX.LoadConstZero, 9));
-  Pr.emit(ins(OPX.Call2, 0, 40, 39, 9));                           // r0 = r39.charCodeAt(0)
-  Pr.emit(ins(OPX.LoadConstInt, 9, i32le(0x8fde)));                // r9 = 连 (compared first in A)
+  if (is131) {
+    Pr.emit(ins(OPX.NewObjectWithBufferLong, 39, u32le(idShape), u32le(exyLiteral)));
+    Pr.emit(ins(OPX.Call2, 39, i18nReg, 1, 39));
+    Pr.emit(ins(OPX.GetByIdShort, 40, 39, P.rcCharCode, sid.charCodeAt));
+    Pr.emit(ins(OPX.LoadConstZero, 9));
+  } else {
+    Pr.emit(ins(OPX.NewObjectWithBufferLong, 39, u32le(idShape), u32le(exyLiteral)));
+    Pr.emit(ins(OPX.Call2, 39, 31, 1, 39));                        // r39 = i18n._({id:'exyUec'})
+    Pr.emit(ins(OPX.GetByIdShort, 40, 39, P.rcCharCode, sid.charCodeAt));
+    Pr.emit(ins(OPX.LoadConstZero, 9));
+    Pr.emit(ins(OPX.Call2, 0, 40, 39, 9));                         // r0 = r39.charCodeAt(0)
+    Pr.emit(ins(OPX.LoadConstInt, 9, i32le(0x8fde)));              // r9 = 连 (compared first in A)
+  }
   const prologue = Pr.build({});
   if (P.feedbackMemo + prologue.length > P.fbNull) return skip('menu prologue does not fit');
 
   // --- A + B: the dead block -----------------------------------------------------
+  const fccReg = is131 ? 42 : 32;
+  const strObjReg = is131 ? 18 : 19;
+  const labelRegs = { i18nReg, fccReg, arg3Reg: is131 ? 41 : 19, idShape };
   const A = rangeAsm(P.deadBlock);
-  // A: labels (entered from fbNewObj with r35 = {label, onPress} object; r35 kept).
-  A.emit(ins(OPX.GetGlobalObject, 19));
-  A.emit(ins(OPX.TryGetById, 19, 19, P.rcString, u16le(sid.String)));     // r19 = String
-  A.emit(ins(OPX.GetById, 32, 19, P.rcFromCharCode, u16le(sid.fromCharCode)));  // r32 = String.fromCharCode
+  // A: labels (entered from fbNewObj / showsDebugDead noop setup with r35 = {label, onPress}; r35 kept).
+  A.emit(ins(OPX.GetGlobalObject, strObjReg));
+  A.emit(ins(OPX.TryGetById, strObjReg, strObjReg, P.rcString, u16le(sid.String)));
+  A.emit(ins(OPX.GetById, fccReg, strObjReg, P.rcFromCharCode, u16le(sid.fromCharCode)));
   A.emit(ins(8 /* NewArray */, 34, u16le(MENU_ORDER.length)));     // r34 = spec
-  A.near(OP.JStrictEqual, 'zh', 0, 9);                           // r9 = 连 (Pr)
+  A.near(OP.JStrictEqual, 'zh', 0, 9);                           // r9 = 连 (Pr / Pr3)
   A.emit(ins(OPX.LoadConstInt, 9, i32le(0x9023)));                // 連
   A.far(214 /* JStrictNotEqualLong */, 'en', 0, 9);
   const emitSlice = (dst, strName, start) => {
     A.emit(loadStr(dst, sid[strName]));
     A.emit(ins(139, 0, start));
-    A.emit(ins(OPX.Call2, dst, 32, dst, 0));
+    A.emit(ins(OPX.Call2, dst, fccReg, dst, 0));
   };
   if (!is127) {
     A.here('zh');
-    for (const key of ['avatar', 'models']) {                      // r40 is free: 3-code chunks
-      emitLabel(A.emit, 39, [MENU_LABELS.zh[key]], 'all');
+    for (const key of ['avatar', 'models']) {
+      emitLabel(A.emit, 39, [MENU_LABELS.zh[key]], 'all', labelRegs);
       A.emit(ins(90, 34, 39, POS(key)));
     }
-    emitLabel(A.emit, 39, ['输入'], 'all');
+    emitLabel(A.emit, 39, ['输入'], 'all', labelRegs);
     A.emit(ins(OPX.NewObjectWithBufferLong, 9, u32le(idShape), u32le(suggestionsLiteral)));
     A.emit(ins(OPX.Call2, 9, 31, 1, 9));
     A.emit(ins(OPX.Add, 39, 39, 9));
     A.emit(ins(90, 34, 39, POS('suggestions')));
-    emitLabel(A.emit, 39, [MENU_LABELS.zh.plugins], 'all');
+    emitLabel(A.emit, 39, [MENU_LABELS.zh.plugins], 'all', labelRegs);
     A.emit(ins(90, 34, 39, POS('plugins')));
-    emitLabel(A.emit, 39, [MENU_LABELS.zh.about], 'all');
+    emitLabel(A.emit, 39, [MENU_LABELS.zh.about], 'all', labelRegs);
     A.emit(ins(90, 34, 39, POS('about')));
-    emitLabel(A.emit, 39, ['连接与诊断'], 'all');
-    emitLabel(A.emit, 40, [MENU_LABELS.zh.update], 'first');       // stored by T
-    emitLabel(A.emit, 19, ['迁移'], 'none');                       // r19 = suffix of the migrate label (M)
+    emitLabel(A.emit, 39, ['连接与诊断'], 'all', labelRegs);
+    emitLabel(A.emit, 40, [MENU_LABELS.zh.update], 'first', labelRegs);
+    emitLabel(A.emit, 19, ['迁移'], 'none', labelRegs);
     A.far(OPX.JmpLong, 'migrate');
     A.here('en');
-    A.emit(loadStr(19, sid[' ']));                                 // r19 = ' ' until migrate
+    A.emit(loadStr(19, sid[' ']));
     A.emit(ins(OPX.Add, 39, 39, 19));
     A.emit(loadStr(40, sid['&']));
     A.emit(ins(OPX.Add, 39, 39, 40));
     A.emit(ins(OPX.Add, 39, 39, 19));
     A.emit(loadStr(40, sid.Diagnostics));
-    A.emit(ins(OPX.Add, 39, 39, 40));                             // "<Connection> & Diagnostics"
-    A.emit(ins(OPX.GetByIdShort, 32, 19, P.rcSlice, sid.slice));  // r32 = String.prototype.slice
-    // "Bot Icon Style" = 'Grok Bot'.slice(5) + ' ' + 'Icon' + ' ' + 'Style' (leaves r0 = 5)
+    A.emit(ins(OPX.Add, 39, 39, 40));
+    A.emit(ins(OPX.GetByIdShort, 32, 19, P.rcSlice, sid.slice));
     emitSlice(40, 'Grok Bot', 5);
     A.emit(ins(OPX.Add, 40, 40, 19));
     A.emit(loadStr(9, sid.Icon));
@@ -1040,153 +1207,143 @@ export function applySettingsMenu(hbcBuffer) {
     A.emit(loadStr(9, sid.Style));
     A.emit(ins(OPX.Add, 40, 40, 9));
     A.emit(ins(90, 34, 40, POS('avatar')));
-    // "About" = 'AboutBlock'.slice(0, 5) (reuses r0 = 5)
     A.emit(loadStr(40, sid.AboutBlock));
     A.emit(ins(OPX.LoadConstZero, 9));
     A.emit(ins(OPX.Call3, 40, 32, 40, 9, 0));
     A.emit(ins(90, 34, 40, POS('about')));
-    // "Model Settings" = 'viewModel'.slice(4) + ' ' + 'Settings'
     emitSlice(40, 'viewModel', 4);
     A.emit(ins(OPX.Add, 40, 40, 19));
     A.emit(loadStr(9, sid.Settings));
     A.emit(ins(OPX.Add, 40, 40, 9));
     A.emit(ins(90, 34, 40, POS('models')));
-    // "Input Suggestions" = 'ZodInput'.slice(3) + ' ' + i18n._({id:'8J32PY'}) (leaves r0 = 3)
     emitSlice(40, 'ZodInput', 3);
     A.emit(ins(OPX.Add, 40, 40, 19));
     A.emit(ins(OPX.NewObjectWithBufferLong, 9, u32le(idShape), u32le(suggestionsLiteral)));
     A.emit(ins(OPX.Call2, 9, 31, 1, 9));
     A.emit(ins(OPX.Add, 40, 40, 9));
     A.emit(ins(90, 34, 40, POS('suggestions')));
-    // "Plugins" = 'botPlugins'.slice(3) (reuses r0 = 3)
     A.emit(loadStr(40, sid.botPlugins));
     A.emit(ins(OPX.Call2, 40, 32, 40, 0));
     A.emit(ins(90, 34, 40, POS('plugins')));
-    // "App Updates" = 'App' + ' ' + 'useUpdates'.slice(3) -> r40 (reuses r0 = 3, stored by T)
     A.emit(loadStr(40, sid.App));
     A.emit(ins(OPX.Add, 40, 40, 19));
     A.emit(loadStr(9, sid.useUpdates));
     A.emit(ins(OPX.Call2, 9, 32, 9, 0));
     A.emit(ins(OPX.Add, 40, 40, 9));
-    // r19 = " Migration": ' ' + 'previousSessionMigration'.slice(15)
     emitSlice(9, MIGRATION_SOURCE, MIGRATION_SOURCE.indexOf('Migration'));
     A.emit(ins(OPX.Add, 19, 19, 9));
-    // M (both branches): r9 = i18n._({id:'HKH-W-'}) + r19 ("数据迁移" / "資料迁移" / "Data Migration"),
-    // stored into the spec by T.
     A.here('migrate');
     A.emit(ins(OPX.NewObjectWithBufferLong, 9, u32le(idShape), u32le(DATA_MESSAGE.literal)));
     A.emit(ins(OPX.Call2, 9, 31, 1, 9));
     A.emit(ins(OPX.Add, 9, 9, 19));
     A.far(OPX.JmpLong, 'tail');
   } else {
-    // 1.27.0: HKH-W- is absent; build Chinese labels via fromCharCode + i18n and English labels via bundle slice().
+    // 1.27.0 / 1.31.0: HKH-W- is absent; build Chinese labels via fromCharCode + i18n and English labels via bundle slice().
+    const spReg = strObjReg;
     A.here('zh');
     for (const key of ['avatar', 'models', 'update']) {
-      emitLabel(A.emit, 39, [MENU_LABELS.zh[key]], 'all');
+      emitLabel(A.emit, 39, [MENU_LABELS.zh[key]], 'all', labelRegs);
       A.emit(ins(90, 34, 39, POS(key)));
     }
-    emitLabel(A.emit, 39, ['输入'], 'all');
+    emitLabel(A.emit, 39, ['输入'], 'all', labelRegs);
     A.emit(ins(OPX.NewObjectWithBufferLong, 9, u32le(idShape), u32le(suggestionsLiteral)));
-    A.emit(ins(OPX.Call2, 9, 31, 1, 9));
+    A.emit(ins(OPX.Call2, 9, i18nReg, 1, 9));
     A.emit(ins(OPX.Add, 39, 39, 9));
     A.emit(ins(90, 34, 39, POS('suggestions')));
-    emitLabel(A.emit, 39, [MENU_LABELS.zh.plugins], 'all');
+    emitLabel(A.emit, 39, [MENU_LABELS.zh.plugins], 'all', labelRegs);
     A.emit(ins(90, 34, 39, POS('plugins')));
-    emitLabel(A.emit, 39, ['连接与诊断'], 'all');
-    emitLabel(A.emit, 40, [MENU_LABELS.zh.migrate], 'first');      // stored into r34[POS('migrate')] by T
-    emitLabel(A.emit, 9, [MENU_LABELS.zh.about], 'none');          // stored into r34[POS('about')] by T
+    emitLabel(A.emit, labelDstReg, ['连接与诊断'], 'all', labelRegs);
+    emitLabel(A.emit, 40, [MENU_LABELS.zh.migrate], is131 ? 'all' : 'first', labelRegs);
+    emitLabel(A.emit, 9, [MENU_LABELS.zh.about], 'none', labelRegs);
     A.far(OPX.JmpLong, 'tail');
     A.here('en');
-    A.emit(loadStr(19, sid[' ']));                                 // r19 = ' '
-    A.emit(ins(OPX.Add, 39, 39, 19));
+    A.emit(loadStr(spReg, sid[' ']));
+    A.emit(ins(OPX.Add, labelDstReg, labelDstReg, spReg));
     A.emit(loadStr(40, sid['&']));
-    A.emit(ins(OPX.Add, 39, 39, 40));
-    A.emit(ins(OPX.Add, 39, 39, 19));
+    A.emit(ins(OPX.Add, labelDstReg, labelDstReg, 40));
+    A.emit(ins(OPX.Add, labelDstReg, labelDstReg, spReg));
     A.emit(loadStr(40, sid.Diagnostics));
-    A.emit(ins(OPX.Add, 39, 39, 40));                             // "<Connection> & Diagnostics"
-    A.emit(ins(OPX.GetByIdShort, 32, 19, P.rcSlice, sid.slice));  // r32 = String.prototype.slice
-    // "Model Settings" = 'viewModel'.slice(4) + ' ' + 'Settings'
+    A.emit(ins(OPX.Add, labelDstReg, labelDstReg, 40));
+    A.emit(ins(OPX.GetByIdShort, fccReg, spReg, P.rcSlice, sid.slice));
     emitSlice(40, 'viewModel', 4);
-    A.emit(ins(OPX.Add, 40, 40, 19));
+    A.emit(ins(OPX.Add, 40, 40, spReg));
     A.emit(loadStr(9, sid.Settings));
     A.emit(ins(OPX.Add, 40, 40, 9));
     A.emit(ins(90, 34, 40, POS('models')));
-    // "Input Suggestions" = 'ZodInput'.slice(3) + ' ' + i18n._({id:'8J32PY'}) (leaves r0 = 3)
     emitSlice(40, 'ZodInput', 3);
-    A.emit(ins(OPX.Add, 40, 40, 19));
+    A.emit(ins(OPX.Add, 40, 40, spReg));
     A.emit(ins(OPX.NewObjectWithBufferLong, 9, u32le(idShape), u32le(suggestionsLiteral)));
-    A.emit(ins(OPX.Call2, 9, 31, 1, 9));
+    A.emit(ins(OPX.Call2, 9, i18nReg, 1, 9));
     A.emit(ins(OPX.Add, 40, 40, 9));
     A.emit(ins(90, 34, 40, POS('suggestions')));
-    // "App Updates" = 'App' + ' ' + 'useUpdates'.slice(3) (reuses r0 = 3)
     A.emit(loadStr(40, sid.App));
-    A.emit(ins(OPX.Add, 40, 40, 19));
+    A.emit(ins(OPX.Add, 40, 40, spReg));
     A.emit(loadStr(9, sid.useUpdates));
-    A.emit(ins(OPX.Call2, 9, 32, 9, 0));
+    A.emit(ins(OPX.Call2, 9, fccReg, 9, 0));
     A.emit(ins(OPX.Add, 40, 40, 9));
     A.emit(ins(90, 34, 40, POS('update')));
-    // "Plugins" = 'botPlugins'.slice(3) (reuses r0 = 3)
     A.emit(loadStr(40, sid.botPlugins));
-    A.emit(ins(OPX.Call2, 40, 32, 40, 0));
+    A.emit(ins(OPX.Call2, 40, fccReg, 40, 0));
     A.emit(ins(90, 34, 40, POS('plugins')));
-    // "Bot Icon Style" = 'Grok Bot'.slice(5) + ' ' + 'Icon' + ' ' + 'Style' (leaves r0 = 5)
     emitSlice(40, 'Grok Bot', 5);
-    A.emit(ins(OPX.Add, 40, 40, 19));
+    A.emit(ins(OPX.Add, 40, 40, spReg));
     A.emit(loadStr(9, sid.Icon));
     A.emit(ins(OPX.Add, 40, 40, 9));
-    A.emit(ins(OPX.Add, 40, 40, 19));
+    A.emit(ins(OPX.Add, 40, 40, spReg));
     A.emit(loadStr(9, sid.Style));
     A.emit(ins(OPX.Add, 40, 40, 9));
     A.emit(ins(90, 34, 40, POS('avatar')));
-    // "About" = 'AboutBlock'.slice(0, 5) -> r9 (reuses r0 = 5, stored by T)
     A.emit(loadStr(9, sid.AboutBlock));
     A.emit(ins(OPX.LoadConstZero, 40));
-    A.emit(ins(OPX.Call3, 9, 32, 9, 40, 0));
-    // "Data Migration" = 'customData'.slice(6) + ' ' + 'previousSessionMigration'.slice(15) -> r40 (stored by T)
+    A.emit(ins(OPX.Call3, 9, fccReg, 9, 40, 0));
     emitSlice(40, 'customData', 6);
-    A.emit(ins(OPX.Add, 40, 40, 19));
-    emitSlice(19, MIGRATION_SOURCE, MIGRATION_SOURCE.indexOf('Migration'));
-    A.emit(ins(OPX.Add, 40, 40, 19));
+    A.emit(ins(OPX.Add, 40, 40, spReg));
+    emitSlice(spReg, MIGRATION_SOURCE, MIGRATION_SOURCE.indexOf('Migration'));
+    A.emit(ins(OPX.Add, 40, 40, spReg));
     A.far(OPX.JmpLong, 'tail');
   }
 
-  // B: rows (entered from menuToRows with r34 = spec incl. the connection row, r38 = no-op onPress,
-  // r36 = InsetGroupNavRow, r37 = jsx, r33 = InsetGroup).
+  // B: rows (entered from menuToRows with r34 = spec incl. the connection row).
   const memoSlots = { usage: P.usageMemoSlot, appearance: P.appearanceMemoSlot, language: P.languageMemoSlot };
+  const stepReg = is131 ? 41 : 19;
+  const noopReg = is131 ? 43 : 38;
+  const strTypeReg = fccReg;
   A.here('rows');
-  for (const key of ['appearance', 'language', 'usage']) {
-    A.emit(ins(94 /* GetByIndex */, 9, 7, memoSlots[key]));        // the official element of this render
+  for (const key of (is131 ? ['appearance', 'language'] : ['appearance', 'language', 'usage'])) {
+    A.emit(ins(94 /* GetByIndex */, 9, 7, memoSlots[key]));
     A.emit(ins(90, 34, 9, POS(key)));
   }
   A.emit(ins(8, 40, u16le(0)));                                   // r40 = [] (children)
   A.emit(ins(OPX.LoadConstZero, 0));
-  A.emit(ins(139, 19, 1));
-  A.emit(ins(OPX.LoadConstString, 32, u16le(sid.string)));
+  A.emit(ins(139, stepReg, 1));
+  A.emit(ins(OPX.LoadConstString, strTypeReg, u16le(sid.string)));
   A.here('loop');
   A.emit(ins(93 /* GetByVal */, 39, 34, 0));                      // r39 = spec[r0]
   A.near(180 /* JmpUndefined */, 'done', 39);
   A.emit(ins(21 /* TypeOf */, 9, 39));
-  A.near(213 /* JStrictNotEqual */, 'push', 9, 32);
+  A.near(213 /* JStrictNotEqual */, 'push', 9, strTypeReg);
   A.emit(ins(OPX.NewObjectWithBufferLong, 35, u32le(rowShape), u32le(twoNullLit)));
-  A.emit(ins(82 /* PutOwnBySlotIdx */, 35, 39, 0));               // label
-  A.emit(ins(82, 35, 38, 1));                                     // onPress: rokbot.3 no-op
+  A.emit(ins(82 /* PutOwnBySlotIdx */, 35, 39, 0));
+  A.emit(ins(82, 35, noopReg, 1));
   A.emit(ins(OPX.Call3, 39, 37, 1, 36, 35));                      // jsx(InsetGroupNavRow, props)
   A.here('push');
-  A.emit(ins(97 /* PutByValStrict */, 40, 0, 39));                // r40[r0] = r39
-  A.emit(ins(OPX.Add, 0, 0, 19));
+  A.emit(ins(97 /* PutByValStrict */, 40, 0, 39));
+  A.emit(ins(OPX.Add, 0, 0, stepReg));
   A.near(174 /* Jmp */, 'loop');
   A.here('done');
   A.far(OPX.JmpLong, 'groupTail');
 
-  // D: rokbot group builder tail placed in the unreachable showsDebugTools block (+462..+544).
+  // D: rokbot group builder tail placed in the unreachable showsDebugTools block.
+  const grpReg = is131 ? 35 : 32;
+  const jsxsTmpReg = is131 ? 39 : 34;
   const D = rangeAsm(P.showsDebugDead);
-  D.emit(ins(OPX.NewObjectWithBufferLong, 32, u32le(groupShape), u32le(twoNullLit)));
+  D.emit(ins(OPX.NewObjectWithBufferLong, grpReg, u32le(groupShape), u32le(twoNullLit)));
   D.emit(loadStr(39, sid[BRAND_NAME]));
-  D.emit(ins(82, 32, 39, 0));                                     // header: 'rokbot'
-  D.emit(ins(82, 32, 40, 1));                                     // children
-  D.emit(ins(59 /* LoadFromEnvironment */, 34, 6, P.jsxsEnvSlot));
-  D.emit(ins(OPX.GetByIdShort, 34, 34, P.rcJsxs, sid.jsxs));
-  D.emit(ins(OPX.Call3, 19, 34, 1, 33, 32));                      // r19 = jsxs(InsetGroup, props)
+  D.emit(ins(82, grpReg, 39, 0));
+  D.emit(ins(82, grpReg, 40, 1));
+  D.emit(ins(59 /* LoadFromEnvironment */, jsxsTmpReg, parentEnvReg, P.jsxsEnvSlot));
+  D.emit(ins(OPX.GetByIdShort, jsxsTmpReg, jsxsTmpReg, P.rcJsxs, sid.jsxs));
+  D.emit(ins(OPX.Call3, fbGroupReg, jsxsTmpReg, 1, 33, grpReg));
   D.far(OPX.JmpLong, 'memo');
   let groupTail;
   try {
@@ -1194,8 +1351,32 @@ export function applySettingsMenu(hbcBuffer) {
   } catch (error) {
     return skip(`group tail program: ${error.message}`);
   }
-  if (P.showsDebugDead + groupTail.length > P.showsDebugDeadEnd) {
+  const deadNoopAt = is131 ? P.onPressClo : P.showsDebugDeadEnd;
+  if (P.showsDebugDead + groupTail.length > deadNoopAt) {
     return skip(`group tail does not fit (${groupTail.length} bytes)`);
+  }
+
+  let noopSetupBlock = null;
+  let usageRowsBlock = null;
+  const noopSetupStart = P.showsDebugDead + groupTail.length;
+  const usageRowsStart = P.onPressClo + 7;
+  if (is131) {
+    const N = rangeAsm(noopSetupStart);
+    N.emit(ins(133, noopReg, parentEnvReg, u32le(noopIndex)));
+    N.emit(ins(82, 35, noopReg, 1));
+    N.far(OPX.JmpLong, 'dead');
+    noopSetupBlock = N.build({ dead: P.deadBlock });
+    if (noopSetupStart + noopSetupBlock.length > P.onPressClo) {
+      return skip(`noop setup block does not fit (${noopSetupBlock.length} bytes)`);
+    }
+    const U = rangeAsm(usageRowsStart);
+    U.emit(ins(94, 9, 7, memoSlots.usage));
+    U.emit(ins(90, 34, 9, POS('usage')));
+    U.far(OPX.JmpLong, 'rows');
+    usageRowsBlock = U.build({ rows: A.labels.rows });
+    if (usageRowsStart + usageRowsBlock.length > P.showsDebugDeadEnd) {
+      return skip(`usage rows block does not fit (${usageRowsBlock.length} bytes)`);
+    }
   }
 
   // T: shared tail of both label branches (menuTail, falls into fbBack).
@@ -1208,10 +1389,10 @@ export function applySettingsMenu(hbcBuffer) {
     T.emit(ins(90, 34, 9, POS('about')));
   }
   const tail = T.build({});
-  // menuToRows: the connection row into the spec, then B.
+  // menuToRows: the connection row into the spec, then B (or usageRowsBlock -> B on 1.31).
   const C = rangeAsm(P.menuToRows);
   C.emit(ins(90, 34, 35, POS('connection')));
-  C.far(OPX.JmpLong, 'rows');
+  C.far(OPX.JmpLong, 'rowsTarget');
 
   let block;
   try {
@@ -1220,23 +1401,38 @@ export function applySettingsMenu(hbcBuffer) {
     return skip(`menu program: ${error.message}`);
   }
   if (P.deadBlock + block.length > P.deadBlockEnd) return skip(`menu block does not fit (${block.length} bytes)`);
-  const toRows = C.build({ rows: A.labels.rows });
+  const toRows = C.build({ rowsTarget: is131 ? usageRowsStart : A.labels.rows });
   if (P.menuTail + tail.length > P.menuTailEnd || toRows.length > 10) return skip('menu tail does not fit');
 
   const edits = [];
   const write = (label, abs, bytes) => { bytes.copy(buf, abs); edits.push(label); };
   write('settings: account group without the Usage row', S(P.accountArrAt), Buffer.concat([
-    ins(8, 27, u16le(P.accountArrCount - 1)), denseWrites(27, P.accountNewRegs),
+    ins(8, accArrReg, u16le(P.accountArrCount - 1)), denseWrites(accArrReg, P.accountNewRegs),
   ]));
   write('settings: preferences group without Appearance and Language', S(P.prefsArrAt), Buffer.concat([
-    ins(8, 35, u16le(4)), denseWrites(35, [[39, 0], [23, 1], [37, 2], [36, 3], [36, 3], [36, 3]]),
+    ins(8, prefsArrReg, u16le(4)), denseWrites(prefsArrReg, prefsNewRegs),
   ]));
   write('settings: rokbot section program in the dead link-group block', S(P.deadBlock), Buffer.concat([
     block, Buffer.alloc(P.deadBlockEnd - P.deadBlock - block.length, OP.AsyncBreakCheck),
   ]));
-  write('settings: rokbot group builder tail in the dead debug block', S(P.showsDebugDead), Buffer.concat([
-    groupTail, Buffer.alloc(P.showsDebugDeadEnd - P.showsDebugDead - groupTail.length, OP.AsyncBreakCheck),
-  ]));
+  if (is131) {
+    write('settings: rokbot group builder tail + noop closure in the dead debug block', S(P.showsDebugDead), Buffer.concat([
+      groupTail, noopSetupBlock, Buffer.alloc(P.onPressClo - noopSetupStart - noopSetupBlock.length, OP.AsyncBreakCheck),
+    ]));
+    write('settings: usage row copy after dead debug closure', S(usageRowsStart), Buffer.concat([
+      usageRowsBlock, Buffer.alloc(P.showsDebugDeadEnd - usageRowsStart - usageRowsBlock.length, OP.AsyncBreakCheck),
+    ]));
+    // Split Pr tail into dead pre-row slots (+3631..+3636, +3646..+3656) and redirect fbNewObj -> noopSetupStart
+    write('settings: charCodeAt call in dead r34 load slot', S(3631), ins(OPX.Call2, 0, 40, 39, 9));
+    write('settings: zh sentinel + connection prefix in dead r22 literal slot', S(3646), Buffer.concat([
+      ins(OPX.LoadConstInt, 9, i32le(0x8fde)), ins(OPX.Mov, 38, 39), Buffer.from([OP.AsyncBreakCheck]),
+    ]));
+    write('settings: fbNewObj jump via noop closure setup', S(P.fbNewObj), ins(OPX.JmpLong, i32le(noopSetupStart - P.fbNewObj)));
+  } else {
+    write('settings: rokbot group builder tail in the dead debug block', S(P.showsDebugDead), Buffer.concat([
+      groupTail, Buffer.alloc(P.showsDebugDeadEnd - P.showsDebugDead - groupTail.length, OP.AsyncBreakCheck),
+    ]));
+  }
   write('settings: rokbot section rebuilt on every render (prologue over the memo check)', S(P.feedbackMemo), Buffer.concat([
     prologue, Buffer.alloc(P.fbNull - P.feedbackMemo - prologue.length, OP.AsyncBreakCheck),
   ]));
@@ -1246,9 +1442,11 @@ export function applySettingsMenu(hbcBuffer) {
   write('settings: feedback group -> rokbot section', S(P.menuToRows), Buffer.concat([
     toRows, Buffer.alloc(10 - toRows.length, OP.AsyncBreakCheck),
   ]));
-  write('settings: rokbot section right after the account group', S(P.sheetArrAt + 12), denseWrites(20, [
-    [15, 2], [9, SHEET_CHILD_INDEX], [28, 4], [27, 5], [14, 6], [12, 7], [26, 8], [25, 9], [24, 10], [11, 11], [23, 12], [10, 13],
-  ]));
+  const sheetMenuStartOff = is131 ? P.sheetArrAt + 20 : P.sheetArrAt + 12;
+  const sheetMenuWrites = is131
+    ? [[9, 4], [13, 5], [28, 6], [27, 7], [12, 8], [11, 9], [26, 10], [25, 11], [24, 12], [23, 13], [10, 14]]
+    : [[15, 2], [9, SHEET_CHILD_INDEX], [28, 4], [27, 5], [14, 6], [12, 7], [26, 8], [25, 9], [24, 10], [11, 11], [23, 12], [10, 13]];
+  write('settings: rokbot section right after the account group', S(sheetMenuStartOff), denseWrites(20, sheetMenuWrites));
   const sha1 = crypto.createHash('sha1').update(buf.subarray(0, buf.length - 20)).digest();
   sha1.copy(buf, buf.length - 20);
   return {
@@ -1810,8 +2008,8 @@ export function listSortEdits(hbcBuffer) {
     return findFunctions(buf, L, new Map([[one(name), name]])).get(name)?.filter(f => allowed.has(f.size)) || [];
   };
   const normalizeFns = byName('normalize', [451]);
-  const resolveFns = byName('resolve', [199]);
-  const feedback = byName('FeedbackSheet', [2698, 2706]);
+  const resolveFns = byName('resolve', [199, 205]);
+  const feedback = byName('FeedbackSheet', [2698, 2706, 2948]);
   const toggleFns = byName('toggleSectionCollapsed', [126, 130]);
   if (normalizeFns.length !== 1 || resolveFns.length !== 1 || feedback.length !== 1 || toggleFns.length !== 1) return null;
   const normalize = normalizeFns[0], resolve = resolveFns[0], fs = feedback[0], toggle = toggleFns[0];
@@ -1903,11 +2101,11 @@ function functionHeader(buf, L, index) {
     const u = o => buf.readUInt32LE(large + o);
     // LargeFunctionHeader: one uint32 per field up to FrameSize, then uint8 ReadCacheSize,
     // WriteCacheSize, NumCacheNewObject, PrivateNameCacheSize and the flags.
-    return { params: u(4), size: u(12), numRegs: u(20), nonPtrRegs: u(24), frame: u(28),
+    return { params: u(4), size: u(12), numRegs: u(20), nonPtrRegs: u(24), frame: u(28), frameAt: large + 28,
       readCache: buf[large + 32], writeCache: buf[large + 33], cacheAt: large + 32, large: true };
   }
   // Small header third word: FrameSize:8, ReadCacheSize:8, WriteCacheSize:6 (+2 flag bits), flags.
-  return { params: (w1 >>> 25) & 31, size: w2 & 0x3fff, numRegs: (w2 >>> 22) & 31, nonPtrRegs: (w2 >>> 27) & 31, frame: buf[a + 8],
+  return { params: (w1 >>> 25) & 31, size: w2 & 0x3fff, numRegs: (w2 >>> 22) & 31, nonPtrRegs: (w2 >>> 27) & 31, frame: buf[a + 8], frameAt: a + 8,
     readCache: buf[a + 9], writeCache: buf[a + 10] & 0x3f, cacheAt: a + 9, large: false };
 }
 
@@ -1959,8 +2157,10 @@ const HOME_BELL_TONE = 'primary';
 const HOME_BELL_COLOR_ON = '#C27400';   // copper; CursorIcon's `color` wins over `tone`
 const HOME_BELL_ICON = 'bell';
 
-const BELL_PROFILES = {
-  263: {
+const BELL_PROFILES = [
+  {
+    searchSize: 263,
+    homeName: 'HomeScreen',
     homeSize: 11585,
     homeHeaderRel: 7489,
     homeHeaderEnd: 7525,
@@ -1991,7 +2191,9 @@ const BELL_PROFILES = {
       hex('6f 57 58 04 54 33'),
     ]),
   },
-  267: {
+  {
+    searchSize: 267,
+    homeName: 'HomeScreen',
     homeSize: 12357,
     homeHeaderRel: 7867,
     homeHeaderEnd: 7907,
@@ -2022,7 +2224,40 @@ const BELL_PROFILES = {
       hex('6f 50 5a 04 59 56'),
     ]),
   },
-};
+  {
+    searchSize: 267,
+    homeName: 'HomeScreenContent',
+    homeSize: 14645,
+    homeHeaderRel: 8973,
+    homeHeaderEnd: 9013,
+    homeHeaderOriginal: hex('9456b2265444605e94aa3b5c0d55455f5c9d903d025c39100000462b0100525c52006f5660055f5c'),
+    searchButtonOriginal: hex(
+      '3403003b02030044020200138b000693016e0402010089020144060201c23b02030144020202f66c02020144070203375e020400d50a02075e05' +
+      '0401ae21020236040000d27007006e020701029700610400078b0001610400021005025e0704023d02480902043500440809050a900294136e02' +
+      '080902d30a07025e090402ae2e3b02030444080206aa3b02030344070207120202e82c0000877907006f02080107028b000261040002100902' +
+      '5e020403d51202065e020404d50a02055e020405ae483b07030444080706aa3b03030244070308290203f02e0000cc6407005203050152030602520309' +
+      '036f03080107038b0003610400068b0004610400058b0005610400031002037602'),
+    iconColorShape: 12003,
+    iconColorLit: 253189,
+    searchLabelLit: 487634,
+    searchIconShape: 11496,
+    searchIconLit: 489863,
+    toolbarButtonShape: 12016,
+    toolbarButtonLit: 484556,
+    showSearchShape: 15296,
+    anyTwoValues: 7,
+    anyTwoTag: 0x02,
+    buildHeader: (sid, showSearchShape, anyTwoValues) => Buffer.concat([
+      ins(OPB.GetByIdShort, 96, 94, 148, sid.jsx),
+      hex('3b 5c 0d 55'),
+      ins(OPB.GetById, 95, 92, 157, u16le(sid.SearchButton)),
+      ins(OPB.NewObjectWithBuffer, 92, u16le(showSearchShape), u16le(anyTwoValues)),
+      ins(OPB.PutOwnBySlotIdx, 92, 84, 0),
+      ins(OPB.PutOwnBySlotIdx, 92, 82, 1),
+      hex('6f 56 60 05 5f 5c'),
+    ]),
+  },
+];
 
 const OPB = {
   NewObjectWithBuffer: 1, NewArray: 8, GetParentEnvironment: 52, LoadFromEnvironment: 59, GetByIdShort: 68,
@@ -2031,23 +2266,29 @@ const OPB = {
 };
 
 function homeBellAnchors(buf, L) {
-  const wanted = new Set(['SearchButton', 'HomeScreen', HOME_BELL_ICON, HOME_BELL_LABEL_OFF, HOME_BELL_LABEL_ON,
+  const wanted = new Set(['SearchButton', 'HomeScreen', 'HomeScreenContent', HOME_BELL_ICON, HOME_BELL_LABEL_OFF, HOME_BELL_LABEL_ON,
     HOME_BELL_TONE, HOME_BELL_COLOR_ON, 'isSelected', 'onPress', 'useLingui', '_', 'jsx', 'CursorIcon', 'SandButton']);
   const ids = findStringIds(buf, L, wanted);
   const sid = {};
   for (const name of wanted) {
+    if (name === 'HomeScreenContent') continue;
     if (ids.get(name).length !== 1) return { error: `string "${name}" not found exactly once` };
     sid[name] = ids.get(name)[0];
-    if (sid[name] >= 65536) return { error: `string "${name}" needs a long index` };
+    if (name !== HOME_BELL_COLOR_ON && sid[name] >= 65536) return { error: `string "${name}" needs a long index` };
   }
   for (const name of ['onPress', 'useLingui', '_', 'jsx', 'CursorIcon', 'SandButton']) {
     if (sid[name] >= 256) return { error: `string "${name}" needs GetById` };
   }
-  const search = findUniqueFunction(buf, L, 'SearchButton', Object.keys(BELL_PROFILES).map(Number));
+  const search = findUniqueFunction(buf, L, 'SearchButton', [...new Set(BELL_PROFILES.map(p => p.searchSize))]);
   if (!search) return { error: 'SearchButton not found exactly once' };
-  const P = BELL_PROFILES[search.size];
-  const home = findUniqueFunction(buf, L, 'HomeScreen', P.homeSize);
-  if (!home) return { error: 'HomeScreen not found exactly once' };
+  let P = null;
+  let home = null;
+  for (const candidate of BELL_PROFILES) {
+    if (candidate.searchSize !== search.size) continue;
+    const h = findUniqueFunction(buf, L, candidate.homeName, candidate.homeSize);
+    if (h) { P = candidate; home = h; break; }
+  }
+  if (!P || !home) return { error: 'HomeScreen not found exactly once' };
   const idShape = findShapeByKeys(buf, L, ['id']);
   if (idShape === null) return { error: '{id} shape not found' };
   const bellLayout = {
@@ -2094,8 +2335,10 @@ function searchButtonBody(sid, noopIndex, bellLayout, { label = HOME_BELL_LABEL_
   emit(color ? Buffer.from([OPB.LoadConstUndefined, 4, OP.AsyncBreakCheck, OP.AsyncBreakCheck])
     : ins(OPB.LoadConstString, 4, u16le(sid[HOME_BELL_TONE])), 'tone');
   emit(ins(OPB.PutOwnBySlotIdx, 2, 4, 3));                       // tone: 'primary' (off) / undefined (on: tone wins over color)
-  emit(color ? ins(OPB.LoadConstString, 4, u16le(sid[color]))
-    : Buffer.from([OPB.LoadConstUndefined, 4, OP.AsyncBreakCheck, OP.AsyncBreakCheck]), 'color');
+  const colorLong = sid[HOME_BELL_COLOR_ON] >= 65536;
+  emit(color
+    ? (colorLong ? ins(OPX.LoadConstStringLongIndex, 4, u32le(sid[color])) : ins(OPB.LoadConstString, 4, u16le(sid[color])))
+    : Buffer.from([OPB.LoadConstUndefined, 4, ...Array(colorLong ? 4 : 2).fill(OP.AsyncBreakCheck)]), 'color');
   emit(ins(OPB.PutOwnBySlotIdx, 2, 4, 4));                       // color: undefined (off) / copper (on)
   emit(ins(OPB.Call3, 2, 8, 1, 9, 2));                           // <CursorIcon .../>
   emitNewObjectWithBuffer(emit, 4, bellLayout.toolbarButtonShape, bellLayout.toolbarButtonLit);

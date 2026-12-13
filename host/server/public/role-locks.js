@@ -31,6 +31,7 @@ export const INHERITED_READONLY_PANELS = new Set([
   'diagnostics',
   'backup',
   'users',
+  'tasks',
 ]);
 
 // Mixed panels that combine user-owned sections with Host-wide inherited sections.

@@ -3,6 +3,13 @@ package dev.rokbot.nativeapp;
 import android.app.Activity;
 import android.content.Context;
 import android.content.res.Configuration;
+import android.graphics.Canvas;
+import android.graphics.ColorFilter;
+import android.graphics.Paint;
+import android.graphics.PixelFormat;
+import android.graphics.Rect;
+import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
 import android.os.SystemClock;
 import android.provider.Settings;
 import android.util.Log;
@@ -10,6 +17,7 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewParent;
 import android.view.ViewTreeObserver;
+import android.widget.ImageView;
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -63,6 +71,17 @@ final class RokBotAvatarManager {
     /** Official app marks (the black Grok Bot blob): replaced by the RokBot logo in every style. */
     static final Set<String> APP_MARK_TEST_IDS = new java.util.HashSet<>(java.util.Arrays.asList(
             "about-mark", "launch-mark", "signed-out-cover-mark", "tour-mark", "blocked-mark", "bundle-override-mark"));
+    static final String COVER_MARK_TEST_ID = "signed-out-cover-mark";
+    static final String WORDMARK_TITLE_TEST_ID = "signed-out-cover-title";
+    static final String COVER_COPY_TEST_ID = "signed-out-cover-copy";
+    static final String LAUNCH_WORDMARK_TEST_ID = "launch-wordmark";
+    private static final String[] COVER_COLLAGE_SHAPES = {
+            "blob", "cloud", "star", "heart", "hex", "flower", "sparkle", "clover", "teardrop"
+    };
+    private static final int[] COVER_COLLAGE_COLORS = {
+            0xFF1084FE, 0xFF9159FE, 0xFFFF6700, 0xFFFF309B, 0xFF00C972,
+            0xFF06B6D4, 0xFFFF9800, 0xFF6366F1, 0xFF00BCA6
+    };
     private static final String SVG_VIEW_CLASS = "com.horcrux.svg.SvgView";
 
     private static final int TAG_HOOK_INSTALLED = 0x0e0a7a00;
@@ -75,9 +94,66 @@ final class RokBotAvatarManager {
     private static int sGeneration = 0;
     private static final Map<View, Entry> ENTRIES = new WeakHashMap<>();
     private static final Map<View, LogoEntry> LOGOS = new WeakHashMap<>();
+    private static final Map<View, WordmarkEntry> WORDMARKS = new WeakHashMap<>();
+    private static final Map<View, CoverOrbEntry> COVER_ORBS = new WeakHashMap<>();
 
     private static final class LogoEntry {
         final RokBotLogo.LogoDrawable drawable = new RokBotLogo.LogoDrawable();
+        final List<WeakReference<View>> hidden = new ArrayList<>();
+        int generation;
+        int misses;
+    }
+
+    private static final class CoverOrbEntry {
+        final RokBotAvatarDrawable drawable = new RokBotAvatarDrawable();
+        final List<WeakReference<View>> hidden = new ArrayList<>();
+        int generation;
+        int misses;
+        int slot = -1;
+    }
+
+    private static final class WordmarkDrawable extends Drawable {
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private boolean dark;
+
+        WordmarkDrawable() {
+            paint.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+            paint.setTextAlign(Paint.Align.CENTER);
+        }
+
+        void setDark(boolean dark) {
+            if (this.dark != dark) {
+                this.dark = dark;
+                invalidateSelf();
+            }
+        }
+
+        @Override
+        public void draw(Canvas canvas) {
+            Rect b = getBounds();
+            if (b == null || b.isEmpty()) return;
+            float w = b.width();
+            float h = b.height();
+            float textSize = Math.max(12f, h * 0.88f);
+            paint.setTextSize(textSize);
+            float measured = paint.measureText("RokBot");
+            if (measured > w * 0.96f && measured > 0f) {
+                textSize *= (w * 0.96f) / measured;
+                paint.setTextSize(textSize);
+            }
+            paint.setColor(dark ? 0xFFF5F5F4 : 0xFF0D0D0D);
+            Paint.FontMetrics fm = paint.getFontMetrics();
+            float baseline = (b.top + b.bottom) * 0.5f - (fm.ascent + fm.descent) * 0.5f;
+            canvas.drawText("RokBot", (b.left + b.right) * 0.5f, baseline, paint);
+        }
+
+        @Override public void setAlpha(int alpha) { paint.setAlpha(alpha); }
+        @Override public void setColorFilter(ColorFilter cf) { paint.setColorFilter(cf); }
+        @Override @Deprecated public int getOpacity() { return PixelFormat.TRANSLUCENT; }
+    }
+
+    private static final class WordmarkEntry {
+        final WordmarkDrawable drawable = new WordmarkDrawable();
         final List<WeakReference<View>> hidden = new ArrayList<>();
         int generation;
         int misses;
@@ -240,10 +316,11 @@ final class RokBotAvatarManager {
             long started = System.nanoTime();
             String style = getStyle(activity);
             int gen = sGeneration;
+            boolean dark = isDark(activity);
             if (stylesOn(activity, style)) {
-                scanTree(activity, root, style, isDark(activity), gen, 0, true, true);
+                scanTree(activity, root, style, dark, gen, 0, true, true);
             } else {
-                scanAppMarks(activity, root, gen, 0, true);
+                scanAppMarks(activity, root, dark, gen, 0, true);
             }
             sPreDrawNanos += System.nanoTime() - started;
             sPreDrawCount++;
@@ -266,12 +343,13 @@ final class RokBotAvatarManager {
         String style = getStyle(activity);
         boolean on = stylesOn(activity, style);
         int gen = ++sGeneration;
+        boolean dark = isDark(activity);
         int found;
         // App marks become the RokBot logo everywhere; Bot avatar styles only on the paired bundle.
         if (on) {
-            found = scanTree(activity, root, style, isDark(activity), gen, 0, false, true);
+            found = scanTree(activity, root, style, dark, gen, 0, false, true);
         } else {
-            found = scanAppMarks(activity, root, gen, 0, false);
+            found = scanAppMarks(activity, root, dark, gen, 0, false);
         }
         Iterator<Map.Entry<View, LogoEntry>> lt = LOGOS.entrySet().iterator();
         while (lt.hasNext()) {
@@ -289,6 +367,41 @@ final class RokBotAvatarManager {
                 if (hv != null && hv.getVisibility() == View.INVISIBLE) hv.setVisibility(View.VISIBLE);
             }
             lt.remove();
+        }
+        Iterator<Map.Entry<View, WordmarkEntry>> wt = WORDMARKS.entrySet().iterator();
+        while (wt.hasNext()) {
+            Map.Entry<View, WordmarkEntry> e = wt.next();
+            WordmarkEntry we = e.getValue();
+            if (we.generation == gen) {
+                we.misses = 0;
+                continue;
+            }
+            we.misses++;
+            if (!RokBotAvatarStyle.shouldRelease(false, stillShown(e.getKey(), we.hidden), we.misses)) continue;
+            try { e.getKey().getOverlay().remove(we.drawable); } catch (Throwable ignored) {}
+            for (WeakReference<View> ref : we.hidden) {
+                View hv = ref.get();
+                if (hv != null && hv.getVisibility() == View.INVISIBLE) hv.setVisibility(View.VISIBLE);
+            }
+            wt.remove();
+        }
+        Iterator<Map.Entry<View, CoverOrbEntry>> ct = COVER_ORBS.entrySet().iterator();
+        while (ct.hasNext()) {
+            Map.Entry<View, CoverOrbEntry> e = ct.next();
+            CoverOrbEntry ce = e.getValue();
+            if (ce.generation == gen) {
+                ce.misses = 0;
+                continue;
+            }
+            ce.misses++;
+            if (!RokBotAvatarStyle.shouldRelease(false, stillShown(e.getKey(), ce.hidden), ce.misses)) continue;
+            ce.drawable.detach();
+            try { e.getKey().getOverlay().remove(ce.drawable); } catch (Throwable ignored) {}
+            for (WeakReference<View> ref : ce.hidden) {
+                View hv = ref.get();
+                if (hv != null && hv.getVisibility() == View.INVISIBLE) hv.setVisibility(View.VISIBLE);
+            }
+            ct.remove();
         }
         // Drop overlays whose host no longer shows a Bot mark (recycled rows, closed screens, "official").
         // A mark a scan merely missed keeps its overlay for a few scans: no flash of the official mark.
@@ -387,8 +500,23 @@ final class RokBotAvatarManager {
         }
     }
 
+    private static boolean isGrokWordmarkSvg(View v) {
+        if (!isSvg(v) || v.getHeight() <= 0 || v.getWidth() <= v.getHeight() * 2) return false;
+        CharSequence desc = v.getContentDescription();
+        return desc != null && "grok bot".equalsIgnoreCase(desc.toString().trim());
+    }
+
     private static int scanTree(Activity act, View v, String style, boolean dark, int gen, int depth, boolean fast, boolean includeAppMarks) {
-        if (v == null || depth > 96 || v.getVisibility() == View.GONE || !(v instanceof ViewGroup)) return 0;
+        if (v == null || depth > 96 || v.getVisibility() == View.GONE) return 0;
+        if (includeAppMarks) {
+            String appMarkId = testIdOf(act, v);
+            if (WORDMARK_TITLE_TEST_ID.equals(appMarkId) || COVER_COPY_TEST_ID.equals(appMarkId) || isGrokWordmarkSvg(v)) {
+                applyWordmarkTitle(v, dark, gen, fast);
+            } else if (LAUNCH_WORDMARK_TEST_ID.equals(appMarkId)) {
+                hideLaunchWordmark(v);
+            }
+        }
+        if (!(v instanceof ViewGroup)) return 0;
         if (isSvg(v)) {
             // SvgView is a ViewGroup of virtual SVG nodes: never descend into it.
             if (isAnimatedMarkSvg(v)) {
@@ -400,7 +528,9 @@ final class RokBotAvatarManager {
         ViewGroup g = (ViewGroup) v;
         if (includeAppMarks) {
             String appMarkId = testIdOf(act, g);
-            if (appMarkId != null && APP_MARK_TEST_IDS.contains(appMarkId)) {
+            if (COVER_MARK_TEST_ID.equals(appMarkId)) {
+                if (applyCoverOrbMark(act, g, dark, gen, fast) > 0) return 1;
+            } else if (appMarkId != null && APP_MARK_TEST_IDS.contains(appMarkId)) {
                 if (applyAppMarkGroup(g, gen, fast) > 0) return 1;
             }
         }
@@ -439,15 +569,57 @@ final class RokBotAvatarManager {
         return found;
     }
 
+    private static boolean hasPositiveVisibleChain(View v, View ancestor) {
+        View cur = v;
+        while (cur != null && cur != ancestor) {
+            if (cur.getVisibility() != View.VISIBLE || cur.getWidth() <= 0 || cur.getHeight() <= 0) {
+                return false;
+            }
+            cur = cur.getParent() instanceof View ? (View) cur.getParent() : null;
+        }
+        return cur == ancestor && ancestor.getWidth() > 0 && ancestor.getHeight() > 0;
+    }
+
     private static int applyAppMarkGroup(ViewGroup g, int gen, boolean fast) {
         List<View> svgs = new ArrayList<>();
         collectSvgs(g, svgs, 0);
         if (svgs.isEmpty()) return 0;
         LogoEntry e = LOGOS.get(g);
-        if (fast && e != null) {
+        Rect existingBounds = e != null ? e.drawable.getBounds() : null;
+        boolean hasPositiveBounds = existingBounds != null && existingBounds.width() > 0 && existingBounds.height() > 0;
+        if (fast && e != null && hasPositiveBounds) {
             boolean anyVisible = false;
             for (View sv : svgs) anyVisible |= isVisible(sv);
             if (!anyVisible) return 1;
+        }
+        View sizedSvg = null;
+        for (View sv : svgs) {
+            if (sv != null && sv.getWidth() > 0 && sv.getHeight() > 0 && hasPositiveVisibleChain(sv, g)) {
+                sizedSvg = sv;
+                break;
+            }
+        }
+        int left = 0, top = 0, right = 0, bottom = 0;
+        if (sizedSvg != null) {
+            int[] off = offsetWithin(sizedSvg, g);
+            int sw = sizedSvg.getWidth();
+            int sh = sizedSvg.getHeight();
+            if (off[0] >= -2 && off[1] >= -2 && off[0] + sw <= g.getWidth() + 2 && off[1] + sh <= g.getHeight() + 2) {
+                left = off[0];
+                top = off[1];
+                right = off[0] + sw;
+                bottom = off[1] + sh;
+            }
+        }
+        if (right <= left || bottom <= top) {
+            int gw = g.getWidth();
+            int gh = g.getHeight();
+            if (gw <= 0 || gh <= 0) return 0;
+            int side = Math.min(gw, gh);
+            left = (gw - side) / 2;
+            top = (gh - side) / 2;
+            right = left + side;
+            bottom = top + side;
         }
         if (e == null) {
             e = new LogoEntry();
@@ -456,9 +628,150 @@ final class RokBotAvatarManager {
             g.getOverlay().add(e.drawable);
         }
         if (!fast) e.generation = gen;
-        View first = svgs.get(0);
-        int[] off = offsetWithin(first, g);
-        e.drawable.setBounds(off[0], off[1], off[0] + first.getWidth(), off[1] + first.getHeight());
+        e.drawable.setBounds(left, top, right, bottom);
+        for (View sv : svgs) {
+            boolean known = false;
+            for (WeakReference<View> ref : e.hidden) if (ref.get() == sv) { known = true; break; }
+            if (!known) e.hidden.add(new WeakReference<>(sv));
+            if (sv.getVisibility() == View.VISIBLE) sv.setVisibility(View.INVISIBLE);
+        }
+        return 1;
+    }
+
+    private static int applyWordmarkTitle(View target, boolean dark, int gen, boolean fast) {
+        ViewGroup host;
+        List<View> svgs = new ArrayList<>();
+        boolean strictAspect = false;
+        if (isSvg(target)) {
+            if (!(target.getParent() instanceof ViewGroup)) return 0;
+            host = (ViewGroup) target.getParent();
+            svgs.add(target);
+        } else if (target instanceof ViewGroup) {
+            host = (ViewGroup) target;
+            collectSvgs(host, svgs, 0);
+            if (svgs.isEmpty() && target.getParent() instanceof ViewGroup) {
+                host = (ViewGroup) target.getParent();
+                collectSvgs(host, svgs, 0);
+                strictAspect = true;
+            }
+        } else if (target.getParent() instanceof ViewGroup) {
+            host = (ViewGroup) target.getParent();
+            collectSvgs(host, svgs, 0);
+            strictAspect = true;
+        } else {
+            return 0;
+        }
+        if (svgs.isEmpty()) return 0;
+        View sizedSvg = null;
+        for (View sv : svgs) {
+            if (sv != null && sv.getWidth() > 0 && sv.getHeight() > 0
+                    && (!strictAspect || sv.getWidth() > sv.getHeight() * 2)) {
+                sizedSvg = sv;
+                break;
+            }
+        }
+        if (sizedSvg == null) return 0;
+        svgs.clear();
+        svgs.add(sizedSvg);
+        int[] off = offsetWithin(sizedSvg, host);
+        int w = sizedSvg.getWidth();
+        int h = sizedSvg.getHeight();
+        if (w <= 0 || h <= 0) return 0;
+        WordmarkEntry e = WORDMARKS.get(host);
+        Rect existing = e != null ? e.drawable.getBounds() : null;
+        boolean hasBounds = existing != null && existing.width() > 0 && existing.height() > 0;
+        if (fast && e != null && hasBounds) {
+            boolean anyVisible = false;
+            for (View sv : svgs) anyVisible |= isVisible(sv);
+            if (!anyVisible) {
+                e.drawable.setDark(dark);
+                return 1;
+            }
+        }
+        if (e == null) {
+            e = new WordmarkEntry();
+            e.generation = gen;
+            WORDMARKS.put(host, e);
+            host.getOverlay().add(e.drawable);
+        }
+        if (!fast) e.generation = gen;
+        e.drawable.setDark(dark);
+        e.drawable.setBounds(off[0], off[1], off[0] + w, off[1] + h);
+        for (View sv : svgs) {
+            boolean known = false;
+            for (WeakReference<View> ref : e.hidden) if (ref.get() == sv) { known = true; break; }
+            if (!known) e.hidden.add(new WeakReference<>(sv));
+            if (sv.getVisibility() == View.VISIBLE) sv.setVisibility(View.INVISIBLE);
+        }
+        return 1;
+    }
+
+    private static int hideLaunchWordmark(View v) {
+        if (v == null) return 0;
+        if (isSvg(v) || v instanceof ImageView) {
+            if (v.getVisibility() == View.VISIBLE) v.setVisibility(View.INVISIBLE);
+            return 1;
+        }
+        if (v instanceof ViewGroup) {
+            int count = 0;
+            ViewGroup g = (ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) {
+                count += hideLaunchWordmark(g.getChildAt(i));
+            }
+            return count;
+        }
+        return 0;
+    }
+
+    private static int coverMarkSlot(Activity act, ViewGroup g) {
+        if (!(g.getParent() instanceof ViewGroup)) return 0;
+        ViewGroup parent = (ViewGroup) g.getParent();
+        int slot = 0;
+        for (int i = 0; i < parent.getChildCount(); i++) {
+            View ch = parent.getChildAt(i);
+            if (ch == g) return slot;
+            if (COVER_MARK_TEST_ID.equals(testIdOf(act, ch))) {
+                slot++;
+            }
+        }
+        return 0;
+    }
+
+    private static int applyCoverOrbMark(Activity act, ViewGroup g, boolean dark, int gen, boolean fast) {
+        List<View> svgs = new ArrayList<>();
+        collectSvgs(g, svgs, 0);
+        if (svgs.isEmpty()) return 0;
+        int gw = g.getWidth();
+        int gh = g.getHeight();
+        if (gw <= 0 || gh <= 0) return 0;
+        int side = Math.min(gw, gh);
+        int l = (gw - side) / 2;
+        int t = (gh - side) / 2;
+        CoverOrbEntry e = COVER_ORBS.get(g);
+        Rect existing = e != null ? e.drawable.getBounds() : null;
+        boolean hasPositiveBounds = existing != null && existing.width() > 0 && existing.height() > 0;
+        int slot = (e != null && e.slot >= 0) ? e.slot : coverMarkSlot(act, g);
+        String shapeName = COVER_COLLAGE_SHAPES[slot % COVER_COLLAGE_SHAPES.length];
+        int color = COVER_COLLAGE_COLORS[slot % COVER_COLLAGE_COLORS.length];
+        if (fast && e != null && hasPositiveBounds) {
+            boolean anyVisible = false;
+            for (View sv : svgs) anyVisible |= isVisible(sv);
+            if (!anyVisible) {
+                e.drawable.update(RokBotAvatarRenderer.STYLE_ORB, RokBotAvatarShapes.path(shapeName), color, true, false, 0, dark);
+                return 1;
+            }
+        }
+        if (e == null) {
+            e = new CoverOrbEntry();
+            e.generation = gen;
+            e.slot = slot;
+            COVER_ORBS.put(g, e);
+            g.getOverlay().add(e.drawable);
+        }
+        e.slot = slot;
+        if (!fast) e.generation = gen;
+        e.drawable.setBounds(l, t, l + side, t + side);
+        e.drawable.update(RokBotAvatarRenderer.STYLE_ORB, RokBotAvatarShapes.path(shapeName), color, true, false, 0, dark);
         for (View sv : svgs) {
             boolean known = false;
             for (WeakReference<View> ref : e.hidden) if (ref.get() == sv) { known = true; break; }
@@ -469,15 +782,23 @@ final class RokBotAvatarManager {
     }
 
     /** Official app-logo marks (About footer, launch / signed-out / tour screens) become the RokBot logo. */
-    private static int scanAppMarks(Activity act, View v, int gen, int depth, boolean fast) {
-        if (v == null || depth > 96 || v.getVisibility() == View.GONE || !(v instanceof ViewGroup) || isSvg(v)) return 0;
+    private static int scanAppMarks(Activity act, View v, boolean dark, int gen, int depth, boolean fast) {
+        if (v == null || depth > 96 || v.getVisibility() == View.GONE) return 0;
+        String id = testIdOf(act, v);
+        if (WORDMARK_TITLE_TEST_ID.equals(id) || COVER_COPY_TEST_ID.equals(id) || isGrokWordmarkSvg(v)) {
+            applyWordmarkTitle(v, dark, gen, fast);
+        } else if (LAUNCH_WORDMARK_TEST_ID.equals(id)) {
+            hideLaunchWordmark(v);
+        }
+        if (!(v instanceof ViewGroup) || isSvg(v)) return 0;
         ViewGroup g = (ViewGroup) v;
-        String id = testIdOf(act, g);
-        if (id != null && APP_MARK_TEST_IDS.contains(id)) {
+        if (COVER_MARK_TEST_ID.equals(id)) {
+            if (applyCoverOrbMark(act, g, dark, gen, fast) > 0) return 1;
+        } else if (id != null && APP_MARK_TEST_IDS.contains(id)) {
             if (applyAppMarkGroup(g, gen, fast) > 0) return 1;
         }
         int found = 0;
-        for (int i = 0; i < g.getChildCount(); i++) found += scanAppMarks(act, g.getChildAt(i), gen, depth + 1, fast);
+        for (int i = 0; i < g.getChildCount(); i++) found += scanAppMarks(act, g.getChildAt(i), dark, gen, depth + 1, fast);
         return found;
     }
 

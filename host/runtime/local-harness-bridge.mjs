@@ -96,7 +96,8 @@ export function withSilentWidgetAnswer(entryId, fn) {
 export function takeSilentWidgetAnswer(trimmedPrompt) {
   const pending = silentWidgetAnswer.getStore();
   if (!pending || pending.consumed) return false;
-  if (!trimmedPrompt.startsWith(`[Answering your question ${pending.entryId}:`)) return false;
+  const prefix = `[Answering your question ${pending.entryId}`;
+  if (!trimmedPrompt.startsWith(`${prefix}:`) && !trimmedPrompt.startsWith(`${prefix} with "`)) return false;
   pending.consumed = true;
   return true;
 }
@@ -2899,9 +2900,12 @@ export function decorateHostExtensionsFor2bb5e41(extension, api, { context, libr
               if (!api.widgetResponses.recordWidgetResponse?.(entryId, trimmed)) {
                 return { accepted: false };
               }
+              const itemNames = Array.isArray(removal.items) && removal.items.length > 0
+                ? removal.items.map((item) => `"${item.name}"`).join(', ')
+                : `"${removal.name}"`;
               const summary = removed
-                ? `Removed ${removal.kind} "${removal.name}".`
-                : `Could not remove ${removal.kind} "${removal.name}" (it may have already been removed).`;
+                ? `Removed ${removal.kind} ${itemNames}.`
+                : `Could not remove ${removal.kind} ${itemNames} (it may have already been removed).`;
               await api.sendPrompt(summary, { agentId: targetSession.id });
               return { accepted: true };
             }

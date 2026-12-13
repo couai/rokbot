@@ -110,14 +110,20 @@ export async function run(mode, seed) {
     return exerciseMemory(
       async (memoryStore, session) => {
         const settle = createTurnSettle(
-          { latestPromptMessages: () => [], isRunSuperseded: () => false, memoryTypes: enabledMemoryTypes() },
+          {
+            latestPromptMessages: () => [],
+            isRunSuperseded: () => false,
+            getAwaitingUserInputTurnId: () => undefined,
+            userTimeZone: () => undefined,
+            memoryTypes: enabledMemoryTypes(),
+          },
           { memoryStore },
         );
         settle.collectors.collectText('completed chat reply');
         await settle.settleCompletedTurn({
           session,
           baseCtx: library.createContext(),
-          finalState: { turnTimings: [] },
+          finalState: { turnTimings: [], summaryArchives: [] },
           turnStartedAtMs: Date.now(),
           trimmedPrompt: 'Please remember my preference.',
           skipLabeling: true,

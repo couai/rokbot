@@ -11,12 +11,12 @@ const read = rel => fs.readFileSync(path.join(REPO, rel), 'utf8');
 
 test('web: connection / account dialogs submit on click even after an IME composition, and always show an error', () => {
   assert.match(read('web/patchers/patch.mjs'), /applyReleaseRecipes\(unpacked, recipes\)/, 'web uses the desktop recipes');
-  const pane = read('windows/tools/desktop-recipes/extensions/general-pane.js');
-  assert.doesNotMatch(pane, /if \(composing\.current \|\| submitting\.current/);
-  assert.doesNotMatch(pane, /isComposing \|\| composing\.current/);
-  assert.match(pane, /throw new Error\(result\??\.error \|\| \w+Text\('连接失败/);
-  assert.match(pane, /setError\(failure\?\.message \|\| \w+Text\('操作失败，请重试。'/);
-  assert.match(pane, /onClick: \(\) => setOpen\(false\), variant: 'primary', children: \w+Text\('完成', 'Done'\)/, '完成 closes the dialog');
+  const account = read('windows/tools/desktop-recipes/extensions/account-section.js');
+  assert.doesNotMatch(account, /if \(composing\.current \|\| submitting\.current/);
+  assert.doesNotMatch(account, /isComposing \|\| composing\.current/);
+  assert.match(account, /throw new Error\(result\??\.error \|\| \w+Text\('连接失败/);
+  assert.match(account, /setError\(failure\?\.message \|\| \w+Text\('操作失败，请重试。'/);
+  assert.match(account, /onClick: \(\) => setOpen\(false\), variant: 'primary', children: \w+Text\('完成', 'Done'\)/, '完成 closes the dialog');
 });
 
 test('web: general-pane and bridge expose force-apply pending model reload UI and API', () => {

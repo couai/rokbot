@@ -60,15 +60,14 @@ test('native pages and the React Native Settings footer mark use the RokBot logo
   assert.match(marks, /new RokBotLogo\.LogoDrawable\(\)/);
   assert.match(marks, /getIdentifier\("react_test_id", "id"/);
   assert.match(marks, /com\.horcrux\.svg\.SvgView/);
-  assert.match(marks, /v\.getOverlay\(\)\.add\(e\.drawable\)/);
+  assert.match(marks, /g\.getOverlay\(\)\.add\(e\.drawable\)/);
   assert.match(marks, /setVisibility\(View\.INVISIBLE\)/);
   assert.match(marks, /addOnDrawListener/);
   assert.doesNotMatch(marks, /\.addView\(/, 'never adds children to React Native view groups');
   // App marks are scanned before (and independently of) the paired-only Bot avatar styles.
-  // (Paired = stored credentials, see avatar-style.test.mjs; the per-frame pass keeps the same order.)
-  assert.match(marks, /int found = scanAppMarks\(activity, root, gen, 0, false\);\s*\/\/[^\n]*\n\s*if \(on\)/);
   assert.match(marks, /boolean on = stylesOn\(activity, style\);/);
-  assert.match(marks, /scanAppMarks\(activity, root, gen, 0, true\);\s*if \(stylesOn\(activity, style\)\)/);
+  assert.match(marks, /if \(stylesOn\(activity, style\)\) \{\s*scanTree\(activity, root, style, dark, gen, 0, true, true\);\s*\} else \{\s*scanAppMarks\(activity, root, dark, gen, 0, true\);\s*\}/);
+  assert.match(marks, /if \(on\) \{\s*found = scanTree\(activity, root, style, dark, gen, 0, false, true\);\s*\} else \{\s*found = scanAppMarks\(activity, root, dark, gen, 0, false\);\s*\}/);
 
   const boot = read('RokBotBootstrap.java');
   // Launch / signed-out / tour screens show while unpaired: the scanner resumes on every React screen.

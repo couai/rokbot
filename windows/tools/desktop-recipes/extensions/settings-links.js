@@ -1,7 +1,7 @@
-// Appended to 1.7.0 eagerApp (Windows, macOS, Linux, and Web).
+// Appended to 1.11.1 eagerApp (Windows, macOS, Linux, and Web).
 // Maps RokBot's remapped & custom settings anchors to:
-// 1. Clean chat deep-link pill previews in `jZ` (`rokSettingsLinkPreview`)
-// 2. Accurate tab/section/scroll navigation in `_S` (`rokPrepareSettingsOpen`)
+// 1. Clean chat deep-link pill previews in `h$` (`rokSettingsLinkPreview`)
+// 2. Accurate tab/section/scroll navigation in `oEn` (`rokPrepareSettingsOpen`)
 const ROK_GROUP_LABELS = {
   general: ['通用与外观', 'General & appearance'],
   notifications: ['通知', 'Notifications'],

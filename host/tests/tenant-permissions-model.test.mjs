@@ -366,6 +366,8 @@ test("HTTP gateway enforces fine-grained permissions, VNC ticket revocation, and
   await new Promise((done) => core.listen(0, "127.0.0.1", done));
   const coreUrl = `http://127.0.0.1:${core.address().port}`;
 
+  const prevBoxHost = process.env.ROKBOT_BOX_HOST;
+  process.env.ROKBOT_BOX_HOST = "127.0.0.1";
   const server = await createSelfHostServer({
     dataDir,
     hostDataDir,
@@ -378,6 +380,8 @@ test("HTTP gateway enforces fine-grained permissions, VNC ticket revocation, and
   await server.start(0, "127.0.0.1", 0);
   const origin = `http://127.0.0.1:${server.server.address().port}`;
   t.after(async () => {
+    if (prevBoxHost === undefined) delete process.env.ROKBOT_BOX_HOST;
+    else process.env.ROKBOT_BOX_HOST = prevBoxHost;
     for (const c of sseClients) c.destroy();
     await server.close();
     await new Promise((done) => core.close(done));

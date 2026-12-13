@@ -393,6 +393,13 @@ function patchPairipInDex(dexBuf) {
 
 export const R8_OKHTTP_FACTORIES = [
   {
+    factory: 'LM9/g;',
+    client: 'Lqm/B;',
+    builder: 'Lqm/B$a;',
+    newBuilder: 'F',
+    builderProto: '()Lqm/B$a;',
+  },
+  {
     factory: 'LL9/f;',
     client: 'LXl/B;',
     builder: 'LXl/B$a;',

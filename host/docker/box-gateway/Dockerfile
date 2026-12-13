@@ -8,7 +8,7 @@
 #
 # Build from the repository root so the COPY paths below resolve:
 #   docker build -f host/docker/box-gateway/Dockerfile -t rokbot-box-input:<sha> .
-ARG BOX_BASE=ghcr.io/hongfaqiu/rokbot-box-input:7891cb0
+ARG BOX_BASE=ghcr.io/hongfaqiu/rokbot-box-input:f998b54
 FROM ${BOX_BASE}
 
 COPY host/docker/box-gateway/deploy/ /opt/sand/sand-host/gateway/deploy/

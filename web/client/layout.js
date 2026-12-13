@@ -2799,7 +2799,7 @@ function syncSettingsHub() {
   if (hub.dataset.sig === sig) return;
   hub.dataset.sig = sig;
 
-  const appVersion = globalThis.__rokbotAndroidBoot?.appVersion || '1.7.0';
+  const appVersion = globalThis.__rokbotAndroidBoot?.appVersion || '1.11.1';
   hub.textContent = '';
 
   const topbar = document.createElement('div');

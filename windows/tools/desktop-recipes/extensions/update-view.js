@@ -1,6 +1,6 @@
 
-// Appended to the original 1.7.0 Updates module; E, x, fe, g, oe, b and d are its
-// JSX runtime, section, row, button, text, type styles and update hook.
+// Appended to the original 1.11.1 General settings module; Q, J, Y, d, se and K are its
+// JSX runtime, section, row, button, text and type styles.
 function rokUpdateSummary(status) {
   const state = status?.state ?? {};
   switch (state.type) {
@@ -33,38 +33,38 @@ function GrokLocalUpdateStatus({ status, onCheck, onInstall }) {
   const info = rokUpdateSummary(status);
   if (!info.text && !info.action) return null;
   const button = info.action === 'install'
-    ? (0, E.jsx)(g, { onClick: () => onInstall?.(info.version), size: 'md', style: b.sm, type: 'button', variant: 'primary',
+    ? (0, Q.jsx)(d, { onClick: () => onInstall?.(info.version), size: 'md', style: K.sm, type: 'button', variant: 'primary',
       children: grokText('立即安装并重启', 'Restart to update') })
     : info.action === 'check'
-      ? (0, E.jsx)(g, { onClick: () => onCheck?.(), size: 'md', style: b.sm, type: 'button', variant: 'secondary',
+      ? (0, Q.jsx)(d, { onClick: () => onCheck?.(), size: 'md', style: K.sm, type: 'button', variant: 'secondary',
         children: grokText('检查更新', 'Check for updates') })
       : null;
-  return (0, E.jsxs)(fe, {
+  return (0, Q.jsxs)(Y, {
     anchorId: 'update-status',
     label: grokText('版本更新', 'Software updates'),
-    description: info.text ? (0, E.jsx)(oe, { as: 'span', color: info.error ? 'danger' : 'secondary', level: 'sm', role: 'status', children: info.text }) : null,
+    description: info.text ? (0, Q.jsx)(se, { as: 'span', color: info.error ? 'danger' : 'secondary', level: 'sm', role: 'status', children: info.text }) : null,
     variant: 'card',
     children: button,
   });
 }
 function GrokLocalVersion(props) {
   const inlineStatus = props?.status ?? null;
-  return (0, E.jsxs)(x, { anchorId: 'rokbot-updates', children: [
-    (0, E.jsxs)('div', { style: {
+  return (0, Q.jsxs)(J, { anchorId: 'rokbot-updates', children: [
+    (0, Q.jsxs)('div', { style: {
       display: 'flex', alignItems: 'center', gap: 16, padding: '22px 20px', minWidth: 0,
     }, children: [
-      (0, E.jsx)('img', {
+      (0, Q.jsx)('img', {
         src: new URL('../../../local-client/icon.png', import.meta.url).href,
         alt: '',
         onError: event => { event.currentTarget.style.display = 'none'; },
         style: { width: 48, height: 48, flexShrink: 0 },
       }),
-      (0, E.jsxs)('div', { style: { display: 'grid', gap: 5, flex: 1, minWidth: 0 }, children: [
-        (0, E.jsx)('strong', { style: { fontWeight: 550, fontSize: 16 }, children: 'RokBot' }),
-        (0, E.jsx)('span', { style: { opacity: .55, fontSize: 13 }, children: '1.7.0' }),
+      (0, Q.jsxs)('div', { style: { display: 'grid', gap: 5, flex: 1, minWidth: 0 }, children: [
+        (0, Q.jsx)('strong', { style: { fontWeight: 550, fontSize: 16 }, children: 'RokBot' }),
+        (0, Q.jsx)('span', { style: { opacity: .55, fontSize: 13 }, children: '1.11.1' }),
       ] }),
-      (0, E.jsx)('span', { style: { fontSize: 12, opacity: .55, whiteSpace: 'nowrap' }, children: grokText('本地版', 'Local') }),
+      (0, Q.jsx)('span', { style: { fontSize: 12, opacity: .55, whiteSpace: 'nowrap' }, children: grokText('本地版', 'Local') }),
     ] }),
-    inlineStatus ? (0, E.jsx)(GrokLocalUpdateStatus, { status: inlineStatus, onCheck: props?.onCheck, onInstall: props?.onInstall }) : null,
+    inlineStatus ? (0, Q.jsx)(GrokLocalUpdateStatus, { status: inlineStatus, onCheck: props?.onCheck, onInstall: props?.onInstall }) : null,
   ] });
 }

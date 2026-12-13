@@ -51,6 +51,10 @@ const COMPLETION_MIN_CHARS = 2;
 const COMPLETION_MAX_INPUT_CHARS = 2_000;
 const COMPLETION_PROMPT_CHARS = 600;
 const MAX_COMPLETION_CHARS = 80;
+export const REPLY_SUGGESTIONS_RPC_PATH = '/aiserver.v1.GrokBotService/SuggestGrokBotReplies';
+export const REPLY_SUGGESTIONS_OUTCOME_SUGGESTED = 'GROK_BOT_REPLY_SUGGESTIONS_OUTCOME_SUGGESTED';
+export const REPLY_SUGGESTIONS_OUTCOME_UNAVAILABLE = 'GROK_BOT_REPLY_SUGGESTIONS_OUTCOME_UNAVAILABLE';
+
 // Quotes the next message replies to (the composer's reply pills): context, never the user's words.
 const MAX_QUOTES = 3;
 const MAX_QUOTE_CHARS = 500;
@@ -498,6 +502,46 @@ export function parseSuggestionResponse(rawText) {
     if (result.length >= MAX_MODEL_ITEMS) break;
   }
   return result;
+}
+
+function parseReplySuggestionObjects(rawText) {
+  if (typeof rawText !== 'string' || !rawText.trim()) return [];
+  let text = rawText.trim();
+  const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(text);
+  if (fenced) text = fenced[1].trim();
+  let parsed = null;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    const start = text.indexOf('[');
+    const end = text.lastIndexOf(']');
+    if (start >= 0 && end > start) {
+      try { parsed = JSON.parse(text.slice(start, end + 1)); } catch { parsed = null; }
+    }
+  }
+  if (Array.isArray(parsed) && parsed.some(x => x && typeof x === 'object')) {
+    const out = [];
+    const seen = new Set();
+    for (const item of parsed) {
+      if (typeof item === 'string') {
+        const clean = item.replace(/\s+/g, ' ').trim();
+        if (clean.length >= 2 && clean.length <= MAX_ITEM_CHARS && !isAssistantOfferPhrase(clean) && !seen.has(clean.toLowerCase())) {
+          seen.add(clean.toLowerCase());
+          out.push({ label: clean, prompt: clean });
+        }
+      } else if (item && typeof item === 'object') {
+        const prompt = String(item.prompt ?? item.label ?? '').replace(/\s+/g, ' ').trim();
+        const label = String(item.label ?? prompt).replace(/\s+/g, ' ').trim();
+        if (prompt.length >= 2 && prompt.length <= MAX_ITEM_CHARS && label.length >= 1 && !isAssistantOfferPhrase(prompt) && !seen.has(prompt.toLowerCase())) {
+          seen.add(prompt.toLowerCase());
+          out.push({ label: label.slice(0, 48), prompt });
+        }
+      }
+      if (out.length >= MAX_SUGGESTIONS) break;
+    }
+    if (out.length > 0) return out;
+  }
+  return parseSuggestionResponse(rawText).slice(0, MAX_SUGGESTIONS).map(t => ({ label: t, prompt: t }));
 }
 
 function clipMiddle(text, max) {
@@ -1040,6 +1084,89 @@ export class SuggestionsService {
       return payload({ source: outcome.source, lang: outcome.lang, historyId }, { modelItems: outcome.aiSuggestions });
     } finally {
       if (this.inFlight.get(cacheKey) === task) this.inFlight.delete(cacheKey);
+    }
+  }
+
+  /**
+   * Message long-press quick reply suggestions (GrokBotService/SuggestGrokBotReplies).
+   * Reuses the configured low-latency suggestions model and respects per-user suggestion settings.
+   */
+  async suggestForMessage({ subject, context = [], locale = '', settings: settingsOverride = null, signal, userId = null, agentId = '' } = {}) {
+    const unavailable = () => ({ outcome: REPLY_SUGGESTIONS_OUTCOME_UNAVAILABLE, suggestions: [] });
+    const cfg = (settingsOverride ?? this.settings)?.current?.() ?? { enabled: true, aiEnabled: true };
+    if (!cfg.enabled || !cfg.aiEnabled) return unavailable();
+
+    const subjectText = typeof subject?.text === 'string' ? subject.text.replace(/\s+/g, ' ').trim().slice(0, MAX_MESSAGE_CHARS) : '';
+    const history = [];
+    if (Array.isArray(context)) {
+      for (const item of context.slice(-MAX_CONTEXT_MESSAGES)) {
+        const text = typeof item?.text === 'string' ? item.text.replace(/\s+/g, ' ').trim().slice(0, MAX_MESSAGE_CHARS) : '';
+        if (!text) continue;
+        const rawRole = String(item?.role ?? '');
+        const role = rawRole === 'GROK_BOT_REPLY_CONTEXT_ROLE_USER' || rawRole === 'user' ? 'user' : 'assistant';
+        history.push({ role, text });
+      }
+    }
+    if (subjectText) {
+      const subjectRole = String(subject?.kind ?? '').toLowerCase().includes('user') ? 'user' : 'assistant';
+      const last = history.at(-1);
+      if (!last || last.text !== subjectText) history.push({ role: subjectRole, text: subjectText });
+    }
+    if (history.length === 0) return unavailable();
+
+    const route = await this.#resolveRoute();
+    if (!route) return unavailable();
+
+    const lang = detectSuggestionLanguage(locale, history);
+    const sig = createHash('sha256').update(JSON.stringify({ subjectText, history, lang, m: route.model })).digest('hex').slice(0, 24);
+    const cacheKey = `msg-reply:${sig}:${route.profileId}:${route.effort}`;
+    const hit = this.#getCached(cacheKey, agentId || '');
+    if (hit && hit.aiSuggestions.length > 0) {
+      return {
+        outcome: REPLY_SUGGESTIONS_OUTCOME_SUGGESTED,
+        suggestions: hit.aiSuggestions.slice(0, MAX_SUGGESTIONS).map(text => ({ label: text, prompt: text })),
+      };
+    }
+
+    const isZh = lang === 'zh';
+    const systemPrompt = isZh
+      ? '用户长按了对话中的一条消息，请为他生成 2 到 3 个最合适点击发送的“快捷回复建议”。' +
+        '要求：1) 紧密围绕被长按的消息（Subject）和最近上下文，具体有用；' +
+        '2) 每条都是用户对 Bot 说的话（口吻自然简短，不超过 18 个汉字，避免空泛词如“继续”“好的谢谢”）；' +
+        '3) 只输出 JSON 数组，例如 [{"label":"短标签","prompt":"完整回复文本"}] 或字符串数组；不要输出解释或 Markdown。'
+      : 'The user long-pressed a message in a chat and wants 2 to 3 quick reply suggestions to send next. ' +
+        'Rules: 1) Base suggestions concretely on the targeted Subject message and recent context; ' +
+        '2) Write from the USER speaking to the assistant (concise, natural, <= 8 words, no generic filler like "Continue" or "Thanks"); ' +
+        '3) Output ONLY a JSON array of strings or {"label","prompt"} objects, with no explanation or Markdown.';
+
+    const lines = history.slice(0, -1).map(m => `${m.role === 'user' ? 'User' : 'Assistant'}: ${m.text}`);
+    const userPrompt = isZh
+      ? `${lines.length ? `上下文：\n${lines.join('\n')}\n\n` : ''}被长按的消息：\n${subjectText || history.at(-1).text}`
+      : `${lines.length ? `Context:\n${lines.join('\n')}\n\n` : ''}Target message:\n${subjectText || history.at(-1).text}`;
+
+    try {
+      const output = await this.#streamText(route, [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: userPrompt },
+      ], {
+        timeoutMs: this.timeoutMs,
+        maxTokens: SUGGESTION_MAX_TOKENS,
+        kind: 'suggestions',
+        label: 'reply-suggestions',
+        signal,
+        agentId: agentId || undefined,
+        userId,
+      });
+
+      const items = parseReplySuggestionObjects(output);
+      if (items.length === 0) return unavailable();
+      this.#setCached(cacheKey, { aiSuggestions: items.map(x => x.prompt), source: 'model', lang }, agentId || '');
+      return {
+        outcome: REPLY_SUGGESTIONS_OUTCOME_SUGGESTED,
+        suggestions: items.slice(0, MAX_SUGGESTIONS),
+      };
+    } catch {
+      return unavailable();
     }
   }
 

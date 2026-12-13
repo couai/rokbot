@@ -240,3 +240,17 @@ test('rebrandUiText preserves real installer paths: app bundle and executable na
   assert.equal(rebrandUiText('Open Grok Bot'), 'Open RokBot');
   assert.equal(rebrandUiText('Grok Bot is ready'), 'RokBot is ready');
 });
+
+test('rebrandUiText strips Grok Build, SpaceX/SpaceXSI, and product-brand Cursor while sparing generic CSS/text cursor', () => {
+  assert.equal(rebrandUiText('Linking your Grok Build and SpaceXSI accounts.'), 'Linking your RokBot accounts.');
+  assert.equal(rebrandUiText('Grok Build 和 SpaceXSI 账号已连接'), 'RokBot 账号已连接');
+  assert.equal(rebrandUiText('Upgrade to Grok Build'), 'Upgrade to RokBot');
+  assert.equal(rebrandUiText('SpaceXAI plan ready'), 'RokBot plan ready');
+  assert.equal(rebrandUiText("Cursor's device can't reach anything"), "RokBot's device can't reach anything");
+  assert.equal(rebrandUiText('Cursor needs admin approval'), 'RokBot needs admin approval');
+  assert.equal(rebrandUiText('Cursor 团队已连接此工作区'), 'RokBot 团队已连接此工作区');
+
+  // Negative cases: generic cursor noun/CSS property stays untouched.
+  assert.equal(rebrandUiText('cursor: pointer'), 'cursor: pointer');
+  assert.equal(rebrandUiText('Move cursor to line 10'), 'Move cursor to line 10');
+});

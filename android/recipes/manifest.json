@@ -5,18 +5,18 @@
     "ai.x.grok.bot",
     "co.anysphere.sand"
   ],
-  "version": "1.27.0",
-  "build": "3283",
+  "version": "1.31.0",
+  "build": "3590",
   "architecture": "arm64-v8a",
   "tailcatLibs": [
     "lib/arm64-v8a/libgroktailcat.so",
     "lib/arm64-v8a/libgroktailcatjni.so"
   ],
   "hbcVersion": 98,
-  "hbcSha256": "64e24ecfe7957772290fa9780901639dcbfafa7b7c71951c7dcb7f1dc60d5fb6",
-  "companionDexSha256": "cb151b01cfd3fb489cf450bafe514c7514d034f802bb62d07f0373bcce7c1ef1",
-  "baseApkSha256": "c08f1bc3feb434ce58c683fabe1d6f5190c367f6192700700cb6c50c2724fb98",
-  "bundleSize": 41995776,
+  "hbcSha256": "1500a81ee940106e4e9d75f8e2f46d3e66527acc7aea0d041fde274da7c9daa3",
+  "companionDexSha256": "41e013c7213beedf8a746eb4ce04a8e78d7fcf1d4b7dcf60e2226318b970e17a",
+  "baseApkSha256": "b3b578b9a06788b0bbe85743ace6b577a976844242e8d8a023f6807efcea59f5",
+  "bundleSize": 49265620,
   "compatibility": {
     "minSdk": 28,
     "targetSdk": 36,
@@ -55,24 +55,24 @@
   "resources": [
     {
       "target": "assets/unpaired.hbc",
-      "patch": "unpaired-3283.hbc.gbp.gz",
-      "sourceSha256": "64e24ecfe7957772290fa9780901639dcbfafa7b7c71951c7dcb7f1dc60d5fb6",
-      "targetSha256": "b1805baeba1690d254cf8255b0af6706d04aaf50d7dc64057ed906f1e61920bb",
-      "targetBytes": 41996168
+      "patch": "unpaired-3590.hbc.gbp.gz",
+      "sourceSha256": "1500a81ee940106e4e9d75f8e2f46d3e66527acc7aea0d041fde274da7c9daa3",
+      "targetSha256": "74db7d0b64838beffa6e6158b866c17ef8819d5281eab741894aea1797fa46b2",
+      "targetBytes": 49266012
     },
     {
       "target": "assets/gateway-template.hbc",
-      "patch": "gateway-template-3283.hbc.gbp.gz",
-      "sourceSha256": "64e24ecfe7957772290fa9780901639dcbfafa7b7c71951c7dcb7f1dc60d5fb6",
-      "targetSha256": "bcf7e1f04f6ed3d27d593fc46ac07a0f98061e8e136c3929ad10a95119d6d204",
-      "targetBytes": 42024730
+      "patch": "gateway-template-3590.hbc.gbp.gz",
+      "sourceSha256": "1500a81ee940106e4e9d75f8e2f46d3e66527acc7aea0d041fde274da7c9daa3",
+      "targetSha256": "6132941c6f208e1ad22f50301b8f746a78733ce34b3988736349ae5cd56e6f9a",
+      "targetBytes": 49295572
     },
     {
       "target": "assets/gateway-template.json",
-      "patch": "gateway-template-3283.json.gbp.gz",
-      "sourceSha256": "64e24ecfe7957772290fa9780901639dcbfafa7b7c71951c7dcb7f1dc60d5fb6",
-      "targetSha256": "d9cbc99c3fd9f35a5c6b0f4bd3aa740625f170ad8c2c5016db3c84f72b5c6c44",
-      "targetBytes": 2185
+      "patch": "gateway-template-3590.json.gbp.gz",
+      "sourceSha256": "1500a81ee940106e4e9d75f8e2f46d3e66527acc7aea0d041fde274da7c9daa3",
+      "targetSha256": "1fe045e730284deb1eefbd11b912eec21d424b95bbad7d73c87062a10776a2cf",
+      "targetBytes": 2126
     }
   ]
 }

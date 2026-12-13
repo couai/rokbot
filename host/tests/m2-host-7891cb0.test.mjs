@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
+import { existsSync } from 'node:fs';
 import { cp, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -50,15 +51,15 @@ function closeHttp(server) {
   return new Promise((resolveClose) => server.close(() => resolveClose()));
 }
 
-test('7891cb0 manifest, recipes, runtime shims, and deploy error status are aligned', async () => {
+test('f998b54 manifest, recipes, runtime shims, and deploy error status are aligned', async () => {
   const manifest = JSON.parse(await readFile(join(HOST_DIR, 'recipes/host/manifest.json'), 'utf8'));
-  assert.equal(manifest.archive.version, '7891cb0');
-  assert.equal(manifest.archive.sha256, 'c7a582dadd457da76deba63e39fe8f63529cb28faa6cbdc241ed2733f6fae78a');
-  assert.equal(manifest.sourceSha256['host-main.cjs'], 'd742e0789309e9cf63d06f77d066f1b1751c9c816d4b02f18f32b5557f8cd90d');
-  assert.equal(manifest.sourceSha256['agent-isolation/agent-store-worker.cjs'], '24f2ae76ab704264786632f250a826759c733e9c02d067a31cbd31dfe1623093');
-  assert.equal(manifest.sourceSha256['sand-eval-runner.cjs'], '5fe310993744a8c36fc15040913e7c88e593d47149599fae904d8c2bb0aa73e9');
-  assert.equal(manifest.box.localTag, 'rokbot-box-input:7891cb0');
-  assert.equal(manifest.box.manifestDigest, 'sha256:6019a43f534e19032b9ad813aae33498fc29ecb11b78b64fe31c4ae82d35c793');
+  assert.equal(manifest.archive.version, 'f998b54');
+  assert.equal(manifest.archive.sha256, '0dbf8bbb62558b366315aa8a5f35b86314a5d7dbf621244af3b4df4294a4bf55');
+  assert.equal(manifest.sourceSha256['host-main.cjs'], '552aeefc86122569a3e41a4e6483aed9ffe03dd7e630cc147c9b3ea759e1669c');
+  assert.equal(manifest.sourceSha256['agent-isolation/agent-store-worker.cjs'], 'f8da7df085d5a9ac01f7373a87c15eda168ac82c18eb93f1b4904ecba6b7553f');
+  assert.equal(manifest.sourceSha256['sand-eval-runner.cjs'], 'ea2ebd92a3bfca9c0ba21a40bed2dd7f73a5510f8d6ceba3d68d87aa161a09c3');
+  assert.equal(manifest.box.localTag, 'rokbot-box-input:f998b54');
+  assert.equal(manifest.box.manifestDigest, 'sha256:4a7914410ce7cf1943d4102ebac4fea5277b5b7667ab8639d842c82fc96f35db');
 
   const recipeFiles = (await readdir(join(HOST_DIR, 'recipes/host'))).filter(f => f.endsWith('.gbp.gz')).sort();
   // Two targets can share one recipe file when they rebuild to identical bytes (the
@@ -444,22 +445,29 @@ if (configuredSeed || configuredArchive) {
     await cp(join(workSeed, 'release-reliability/host-library-reliable.cjs'), join(workSeed, 'host-library-reliable.cjs'));
     await cp(join(workSeed, 'release-reliability/sand-eval-library-reliable.cjs'), join(workSeed, 'sand-eval-library-reliable.cjs'));
 
-    // 0. Verify all 6 recovered clock modules run realClock.schedule cleanly without ReferenceError
-    for (const sub of ['release-reliability', 'recovered-core/stable']) {
-      for (const file of ['clock.mjs', 'handoff-clock.mjs', 'acceptance-support.mjs']) {
-        const mod = await import(`${join(workSeed, sub, file)}?v=${Date.now()}`);
-        await new Promise((resolveClock) => mod.realClock.schedule(1, resolveClock));
-        if (file === 'acceptance-support.mjs') {
-          const err = Object.assign(new Error('missing'), { code: 'ENOENT' });
-          assert.equal(mod.errorLogTag(err), 'Error (ENOENT)');
-          let debounced = false;
-          const fn = mod.createDebouncePolicy({ name: 'm2.clock.check', delayMs: 1 }).wrap(() => { debounced = true; });
-          fn();
-          await new Promise((r) => setTimeout(r, 25));
-          assert.equal(debounced, true);
-          fn.dispose();
+    // 0. Verify realClock.schedule & errorLogTag run cleanly without ReferenceError
+    if (existsSync(join(workSeed, 'recovered-core/stable'))) {
+      for (const sub of ['release-reliability', 'recovered-core/stable']) {
+        for (const file of ['clock.mjs', 'handoff-clock.mjs', 'acceptance-support.mjs']) {
+          const mod = await import(`${join(workSeed, sub, file)}?v=${Date.now()}`);
+          await new Promise((resolveClock) => mod.realClock.schedule(1, resolveClock));
+          if (file === 'acceptance-support.mjs') {
+            const err = Object.assign(new Error('missing'), { code: 'ENOENT' });
+            assert.equal(mod.errorLogTag(err), 'Error (ENOENT)');
+            let debounced = false;
+            const fn = mod.createDebouncePolicy({ name: 'm2.clock.check', delayMs: 1 }).wrap(() => { debounced = true; });
+            fn();
+            await new Promise((r) => setTimeout(r, 25));
+            assert.equal(debounced, true);
+            fn.dispose();
+          }
         }
       }
+    } else {
+      const clockLib = createRequire(import.meta.url)(join(workSeed, 'host-library-reliable.cjs'));
+      await new Promise((resolveClock) => clockLib.realClock.schedule(1, resolveClock));
+      const err = Object.assign(new Error('missing'), { code: 'ENOENT' });
+      assert.equal(clockLib.errorLogTag(err), 'Error (ENOENT)');
     }
 
     const tokenFile = join(stateDir, 'internal-host-token');

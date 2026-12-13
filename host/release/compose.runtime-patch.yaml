@@ -55,7 +55,7 @@ services:
       - "${ROKBOT_LISTEN_ADDRESS:-${ROKBOT_BIND:-127.0.0.1}}:${ROKBOT_WEB_PUBLIC_PORT:-${ROKBOT_WEB_PORT:-18081}}:8001"
     environment:
       <<: *proxy-environment
-      NODE_PATH: /opt/sand/deps:/opt/rokbot/app/artifacts/host-7891cb0/sand-host/node_modules:/opt/sand/sand-host/node_modules:/exec-daemon/node_modules
+      NODE_PATH: /opt/sand/deps:/opt/rokbot/app/artifacts/host-f998b54/sand-host/node_modules:/opt/sand/sand-host/node_modules:/exec-daemon/node_modules
       ROKBOT_DATA_DIR: /data
       ROKBOT_STATE_DIR: /data/runtime
       ROKBOT_MODEL_ENV: /data/model.env
@@ -64,7 +64,7 @@ services:
       ROKBOT_HOST_PORT: '1340'
       ROKBOT_INTERNAL_HOST_URL: http://127.0.0.1:1340
       ROKBOT_INTERNAL_HOST_TOKEN_FILE: /data/internal-host-token
-      ROKBOT_ORIGINAL_HOST: /opt/rokbot/app/artifacts/host-7891cb0/sand-host
+      ROKBOT_ORIGINAL_HOST: /opt/rokbot/app/artifacts/host-f998b54/sand-host
       ROKBOT_RUNTIME_DIR: /opt/rokbot/app/runtime
       ROKBOT_RECOVERED_CORE: '1'
       ROKBOT_TAILCAT_BINARY: /opt/rokbot/app/bin/rokbot-tailcat

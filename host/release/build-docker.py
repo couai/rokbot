@@ -113,7 +113,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--host-archive', type=Path)
     parser.add_argument('--box-archive', type=Path, help='Optional original docker-save tar or tar.gz')
-    parser.add_argument('--box-image', help='Local original desktop image (a docker load of sand-box-7891cb0) to use when the Host platform is not the desktop platform')
+    parser.add_argument('--box-image', help='Local original desktop image (a docker load of sand-box-f998b54) to use when the Host platform is not the desktop platform')
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument('--box-only', action='store_true', help='Prepare only the verified desktop')
     modes.add_argument('--host-only', action='store_true', help='Build a Host for a separate execution node')

@@ -60,6 +60,6 @@ test('the voice directive follows memory/task directives and keeps custom parent
   }));
   await runtime.refresh();
   const parent = globalThis.__rokbotPromptPolicy.snapshot()('parent', original);
-  assert.match(parent, /^Custom parent prompt\n\nMemory access is configured for this turn:[^\n]+\n\nTask progress & proactive collaboration:[^\n]+\n\nVoice calls are enabled\./);
+  assert.match(parent, /^Custom parent prompt\n\nMemory access is configured for this turn:[^\n]+\n\nTask progress & proactive collaboration:[^\n]+\n\n## RokBot app UI & settings links[\s\S]+\n\nVoice calls are enabled\./);
   assert.ok(parent.endsWith(VOICE_CALL_DIRECTIVE));
 });

@@ -335,7 +335,7 @@ function rokTrackResolvedMedia(request, promise) {
 }
 
 function RokBatchIconImages({ size = 15 }) {
-  return Q.jsxs('svg', {
+  return $.jsxs('svg', {
     width: size,
     height: size,
     viewBox: '0 0 16 16',
@@ -346,15 +346,15 @@ function RokBatchIconImages({ size = 15 }) {
     strokeLinejoin: 'round',
     'aria-hidden': true,
     children: [
-      Q.jsx('rect', { x: 1.5, y: 2.5, width: 9.5, height: 8, rx: 1.5 }),
-      Q.jsx('path', { d: 'M11 5.5h2a1.5 1.5 0 0 1 1.5 1.5v5a1.5 1.5 0 0 1-1.5 1.5H6.5A1.5 1.5 0 0 1 5 12v-1.5' }),
-      Q.jsx('path', { d: 'M3.5 8.5l2-2 1.8 1.8 1.2-1.2 1 1.4' }),
+      $.jsx('rect', { x: 1.5, y: 2.5, width: 9.5, height: 8, rx: 1.5 }),
+      $.jsx('path', { d: 'M11 5.5h2a1.5 1.5 0 0 1 1.5 1.5v5a1.5 1.5 0 0 1-1.5 1.5H6.5A1.5 1.5 0 0 1 5 12v-1.5' }),
+      $.jsx('path', { d: 'M3.5 8.5l2-2 1.8 1.8 1.2-1.2 1 1.4' }),
     ],
   });
 }
 
 function RokBatchIconDownload({ size = 14 }) {
-  return Q.jsxs('svg', {
+  return $.jsxs('svg', {
     width: size,
     height: size,
     viewBox: '0 0 16 16',
@@ -365,15 +365,15 @@ function RokBatchIconDownload({ size = 14 }) {
     strokeLinejoin: 'round',
     'aria-hidden': true,
     children: [
-      Q.jsx('path', { d: 'M8 2.5v7.5' }),
-      Q.jsx('path', { d: 'M5 7.5L8 10.5l3-3' }),
-      Q.jsx('path', { d: 'M2.5 12.5h11' }),
+      $.jsx('path', { d: 'M8 2.5v7.5' }),
+      $.jsx('path', { d: 'M5 7.5L8 10.5l3-3' }),
+      $.jsx('path', { d: 'M2.5 12.5h11' }),
     ],
   });
 }
 
 function RokBatchIconCheck({ size = 13 }) {
-  return Q.jsx('svg', {
+  return $.jsx('svg', {
     width: size,
     height: size,
     viewBox: '0 0 16 16',
@@ -383,12 +383,12 @@ function RokBatchIconCheck({ size = 13 }) {
     strokeLinecap: 'round',
     strokeLinejoin: 'round',
     'aria-hidden': true,
-    children: Q.jsx('path', { d: 'M3.2 8.4l3.1 3.1 6.5-6.8' }),
+    children: $.jsx('path', { d: 'M3.2 8.4l3.1 3.1 6.5-6.8' }),
   });
 }
 
 function RokBatchIconClose({ size = 15 }) {
-  return Q.jsxs('svg', {
+  return $.jsxs('svg', {
     width: size,
     height: size,
     viewBox: '0 0 16 16',
@@ -398,8 +398,8 @@ function RokBatchIconClose({ size = 15 }) {
     strokeLinecap: 'round',
     'aria-hidden': true,
     children: [
-      Q.jsx('path', { d: 'M4 4l8 8' }),
-      Q.jsx('path', { d: 'M12 4l-8 8' }),
+      $.jsx('path', { d: 'M4 4l8 8' }),
+      $.jsx('path', { d: 'M12 4l-8 8' }),
     ],
   });
 }
@@ -433,7 +433,7 @@ function RokMediaViewerBatchButton({ sources, captions, embedded }) {
 
   if (imageItems.length < 2) return null;
   const count = imageItems.length > 99 ? '99+' : String(imageItems.length);
-  return Q.jsxs('button', {
+  return $.jsxs('button', {
     type: 'button',
     className: embedded ? 'rok-batch-mv-btn rok-batch-mv-btn--embedded' : 'rok-batch-mv-btn',
     'aria-label': grokText(`批量下载图片（${imageItems.length} 张）`, `Batch download images (${imageItems.length})`),
@@ -444,8 +444,8 @@ function RokMediaViewerBatchButton({ sources, captions, embedded }) {
       rokOpenBatchImageModal(imageItems);
     },
     children: [
-      Q.jsx(RokBatchIconImages, { size: embedded ? 15 : 18 }),
-      Q.jsx('span', { className: 'rok-batch-mv-btn-count', children: count }),
+      $.jsx(RokBatchIconImages, { size: embedded ? 15 : 18 }),
+      $.jsx('span', { className: 'rok-batch-mv-btn-count', children: count }),
     ],
   });
 }
@@ -584,7 +584,7 @@ function RokBatchImageModal({ items, onClose }) {
     const src = previews[item.source] || item.src || '';
     const on = selected.has(item.source);
     const label = item.suggestedName || rokBatchBaseName(item.source, '', idx);
-    return Q.jsxs('button', {
+    return $.jsxs('button', {
       type: 'button',
       key: item.source,
       className: `rok-batch-thumb ${on ? 'rok-batch-thumb--on' : 'rok-batch-thumb--off'} ${extraClass || ''}`.trim(),
@@ -595,84 +595,84 @@ function RokBatchImageModal({ items, onClose }) {
       'data-rokbot-batch-item': item.source,
       onClick: event => click(idx, event),
       children: [
-        src ? Q.jsx('img', { src, alt: label, draggable: false, 'data-rokbot-batch-shot': item.source }) : null,
-        Q.jsx('span', { className: 'rok-batch-thumb-check', children: on ? Q.jsx(RokBatchIconCheck, { size: 11 }) : null }),
+        src ? $.jsx('img', { src, alt: label, draggable: false, 'data-rokbot-batch-shot': item.source }) : null,
+        $.jsx('span', { className: 'rok-batch-thumb-check', children: on ? $.jsx(RokBatchIconCheck, { size: 11 }) : null }),
       ],
     });
   };
 
-  return Q.jsxs('div', {
+  return $.jsxs('div', {
     className: 'rok-batch-backdrop',
     'data-rokbot-batch-backdrop': '',
     onClick: e => { if (e.target === e.currentTarget) onClose(); },
     children: [
-      Q.jsx('style', { children: ROK_BATCH_IMG_CSS }),
-      Q.jsxs('div', {
+      $.jsx('style', { children: ROK_BATCH_IMG_CSS }),
+      $.jsxs('div', {
         className: 'rok-batch-dialog rok-batch-dialog--lightbox',
         role: 'dialog',
         'aria-modal': 'true',
         'aria-label': grokText('批量下载图片', 'Batch download images'),
         onClick: e => e.stopPropagation(),
         children: [
-          Q.jsxs('div', {
+          $.jsxs('div', {
             className: 'rok-batch-header',
             children: [
-              Q.jsxs('div', {
+              $.jsxs('div', {
                 className: 'rok-batch-title-group',
                 children: [
-                  Q.jsx(RokBatchIconImages, { size: 17 }),
-                  Q.jsx('h2', { className: 'rok-batch-title', children: grokText('图片', 'Images') }),
-                  Q.jsx('span', { className: 'rok-batch-pos', 'data-rokbot-batch-pos': '', children: `${cursor + 1} / ${items.length}` }),
-                  Q.jsx('span', { className: 'rok-batch-pos', children: grokText(`已选 ${chosen.length}`, `${chosen.length} selected`) }),
+                  $.jsx(RokBatchIconImages, { size: 17 }),
+                  $.jsx('h2', { className: 'rok-batch-title', children: grokText('图片', 'Images') }),
+                  $.jsx('span', { className: 'rok-batch-pos', 'data-rokbot-batch-pos': '', children: `${cursor + 1} / ${items.length}` }),
+                  $.jsx('span', { className: 'rok-batch-pos', children: grokText(`已选 ${chosen.length}`, `${chosen.length} selected`) }),
                 ],
               }),
-              Q.jsxs('div', {
+              $.jsxs('div', {
                 className: 'rok-batch-header-actions',
                 children: [
-                  current && currentSrc && rokBatchDesktopMain() ? Q.jsx('button', {
+                  current && currentSrc && rokBatchDesktopMain() ? $.jsx('button', {
                     type: 'button', className: 'rok-batch-btn rok-batch-btn--icon',
                     'aria-label': grokText('复制图片', 'Copy image'), title: grokText('复制图片', 'Copy image'),
                     onClick: () => void copyCurrent(),
-                    children: Q.jsx(RokBatchIconCopy, { size: 15 }),
+                    children: $.jsx(RokBatchIconCopy, { size: 15 }),
                   }) : null,
-                  Q.jsx('button', {
+                  $.jsx('button', {
                     type: 'button', className: 'rok-batch-btn rok-batch-btn--icon',
                     'aria-label': grokText('关闭', 'Close'), title: grokText('关闭', 'Close'),
                     onClick: onClose,
-                    children: Q.jsx(RokBatchIconClose, { size: 15 }),
+                    children: $.jsx(RokBatchIconClose, { size: 15 }),
                   }),
                 ],
               }),
             ],
           }),
-          Q.jsxs('div', {
+          $.jsxs('div', {
             className: 'rok-batch-stage',
             onClick: e => { if (e.target === e.currentTarget) onClose(); },
             children: [
-              Q.jsx('button', {
+              $.jsx('button', {
                 type: 'button', className: 'rok-batch-nav rok-batch-nav--prev',
                 'aria-label': grokText('上一张', 'Previous'), disabled: cursor <= 0,
                 onClick: () => setCursor(c => Math.max(0, c - 1)),
-                children: Q.jsx(RokBatchIconChevron, { dir: 'left' }),
+                children: $.jsx(RokBatchIconChevron, { dir: 'left' }),
               }),
               currentSrc
-                ? Q.jsx('img', {
+                ? $.jsx('img', {
                   className: 'rok-batch-stage-img',
                   src: currentSrc,
                   alt: current?.suggestedName || '',
                   draggable: false,
                   'data-rokbot-batch-shot': current?.source || '',
                 })
-                : Q.jsx('span', { className: 'rok-batch-stage-empty', children: grokText('正在加载…', 'Loading…') }),
-              Q.jsx('button', {
+                : $.jsx('span', { className: 'rok-batch-stage-empty', children: grokText('正在加载…', 'Loading…') }),
+              $.jsx('button', {
                 type: 'button', className: 'rok-batch-nav rok-batch-nav--next',
                 'aria-label': grokText('下一张', 'Next'), disabled: cursor >= items.length - 1,
                 onClick: () => setCursor(c => Math.min(items.length - 1, c + 1)),
-                children: Q.jsx(RokBatchIconChevron, { dir: 'right' }),
+                children: $.jsx(RokBatchIconChevron, { dir: 'right' }),
               }),
             ],
           }),
-          Q.jsx('div', {
+          $.jsx('div', {
             className: 'rok-batch-strip',
             'data-rokbot-batch-strip': '',
             children: tasks.map((_, idx) => thumb(items[idx], idx, idx === cursor ? 'rok-batch-thumb--active' : '', (i, event) => {
@@ -680,49 +680,49 @@ function RokBatchImageModal({ items, onClose }) {
               if (event?.shiftKey || (event?.metaKey || event?.ctrlKey)) toggleIndex(i, Boolean(event?.shiftKey));
             })),
           }),
-          Q.jsxs('div', {
+          $.jsxs('div', {
             className: 'rok-batch-toolbar',
             children: [
-              Q.jsxs('div', {
+              $.jsxs('div', {
                 className: 'rok-batch-toolbar-btns',
                 children: [
-                  Q.jsx('button', { type: 'button', className: 'rok-batch-btn', disabled: busy, onClick: selectAll, children: grokText('全选', 'Select all') }),
-                  Q.jsx('button', { type: 'button', className: 'rok-batch-btn', disabled: busy, onClick: invertSelection, children: grokText('反选', 'Invert') }),
-                  Q.jsx('button', { type: 'button', className: 'rok-batch-btn', disabled: busy, onClick: clearAll, children: grokText('清空', 'Clear') }),
+                  $.jsx('button', { type: 'button', className: 'rok-batch-btn', disabled: busy, onClick: selectAll, children: grokText('全选', 'Select all') }),
+                  $.jsx('button', { type: 'button', className: 'rok-batch-btn', disabled: busy, onClick: invertSelection, children: grokText('反选', 'Invert') }),
+                  $.jsx('button', { type: 'button', className: 'rok-batch-btn', disabled: busy, onClick: clearAll, children: grokText('清空', 'Clear') }),
                 ],
               }),
-              Q.jsx('span', { className: 'rok-batch-hint', children: grokText('点击缩略图切换，Shift 连选；←/→ 翻页', 'Click a thumbnail to open it, Shift-click to select; ←/→ to page') }),
+              $.jsx('span', { className: 'rok-batch-hint', children: grokText('点击缩略图切换，Shift 连选；←/→ 翻页', 'Click a thumbnail to open it, Shift-click to select; ←/→ to page') }),
             ],
           }),
-          Q.jsxs('div', {
+          $.jsxs('div', {
             className: 'rok-batch-footer',
             children: [
-              Q.jsx('span', {
+              $.jsx('span', {
                 className: status.error ? 'rok-batch-status rok-batch-status--error' : 'rok-batch-status',
                 role: 'status',
                 children: status.text,
               }),
-              Q.jsxs('div', {
+              $.jsxs('div', {
                 className: 'rok-batch-actions',
                 children: [
-                  canSaveZip && Q.jsxs('button', {
+                  canSaveZip && $.jsxs('button', {
                     type: 'button',
                     className: canSaveFolder ? 'rok-batch-btn' : 'rok-batch-btn rok-batch-btn--primary',
                     disabled: busy || chosen.length === 0,
                     onClick: () => void runDownload('zip'),
                     children: [
-                      Q.jsx(RokBatchIconDownload, { size: 14 }),
-                      Q.jsx('span', { children: grokText(`打包为 ZIP (${chosen.length})`, `Download ZIP (${chosen.length})`) }),
+                      $.jsx(RokBatchIconDownload, { size: 14 }),
+                      $.jsx('span', { children: grokText(`打包为 ZIP (${chosen.length})`, `Download ZIP (${chosen.length})`) }),
                     ],
                   }),
-                  canSaveFolder && Q.jsxs('button', {
+                  canSaveFolder && $.jsxs('button', {
                     type: 'button',
                     className: 'rok-batch-btn rok-batch-btn--primary',
                     disabled: busy || chosen.length === 0,
                     onClick: () => void runDownload('folder'),
                     children: [
-                      Q.jsx(RokBatchIconDownload, { size: 14 }),
-                      Q.jsx('span', { children: grokText(`保存到文件夹 (${chosen.length})`, `Save to folder (${chosen.length})`) }),
+                      $.jsx(RokBatchIconDownload, { size: 14 }),
+                      $.jsx('span', { children: grokText(`保存到文件夹 (${chosen.length})`, `Save to folder (${chosen.length})`) }),
                     ],
                   }),
                 ],
@@ -736,7 +736,7 @@ function RokBatchImageModal({ items, onClose }) {
 }
 
 function RokBatchIconChevron({ dir, size = 20 }) {
-  return Q.jsx('svg', {
+  return $.jsx('svg', {
     width: size,
     height: size,
     viewBox: '0 0 16 16',
@@ -746,12 +746,12 @@ function RokBatchIconChevron({ dir, size = 20 }) {
     strokeLinecap: 'round',
     strokeLinejoin: 'round',
     'aria-hidden': true,
-    children: Q.jsx('path', { d: dir === 'left' ? 'M10 3.5L5.5 8l4.5 4.5' : 'M6 3.5L10.5 8 6 12.5' }),
+    children: $.jsx('path', { d: dir === 'left' ? 'M10 3.5L5.5 8l4.5 4.5' : 'M6 3.5L10.5 8 6 12.5' }),
   });
 }
 
 function RokBatchIconCopy({ size = 15 }) {
-  return Q.jsxs('svg', {
+  return $.jsxs('svg', {
     width: size,
     height: size,
     viewBox: '0 0 16 16',
@@ -762,14 +762,14 @@ function RokBatchIconCopy({ size = 15 }) {
     strokeLinejoin: 'round',
     'aria-hidden': true,
     children: [
-      Q.jsx('rect', { x: 5.5, y: 5.5, width: 8, height: 8, rx: 1.5 }),
-      Q.jsx('path', { d: 'M10.5 5.5v-1a1.5 1.5 0 0 0-1.5-1.5H4a1.5 1.5 0 0 0-1.5 1.5v5A1.5 1.5 0 0 0 4 11h1' }),
+      $.jsx('rect', { x: 5.5, y: 5.5, width: 8, height: 8, rx: 1.5 }),
+      $.jsx('path', { d: 'M10.5 5.5v-1a1.5 1.5 0 0 0-1.5-1.5H4a1.5 1.5 0 0 0-1.5 1.5v5A1.5 1.5 0 0 0 4 11h1' }),
     ],
   });
 }
 
 function RokBatchIconSave({ size = 15 }) {
-  return Q.jsxs('svg', {
+  return $.jsxs('svg', {
     width: size,
     height: size,
     viewBox: '0 0 16 16',
@@ -780,9 +780,9 @@ function RokBatchIconSave({ size = 15 }) {
     strokeLinejoin: 'round',
     'aria-hidden': true,
     children: [
-      Q.jsx('path', { d: 'M8 2v7' }),
-      Q.jsx('path', { d: 'M5.2 6.4L8 9.2l2.8-2.8' }),
-      Q.jsx('path', { d: 'M2.5 10.5v1A1.5 1.5 0 0 0 4 13h8a1.5 1.5 0 0 0 1.5-1.5v-1' }),
+      $.jsx('path', { d: 'M8 2v7' }),
+      $.jsx('path', { d: 'M5.2 6.4L8 9.2l2.8-2.8' }),
+      $.jsx('path', { d: 'M2.5 10.5v1A1.5 1.5 0 0 0 4 13h8a1.5 1.5 0 0 0 1.5-1.5v-1' }),
     ],
   });
 }
@@ -966,7 +966,7 @@ function RokBatchImageHost() {
     return () => globalThis.window?.removeEventListener?.('rokbot-local:batch-images-open', onOpen);
   }, []);
 
-  return modalItems ? Q.jsx(RokBatchImageModal, { items: modalItems, onClose: () => setModalItems(null) }) : null;
+  return modalItems ? $.jsx(RokBatchImageModal, { items: modalItems, onClose: () => setModalItems(null) }) : null;
 }
 
 // Chat header entry (next to the official header controls): shown only while the open
@@ -984,16 +984,16 @@ function RokChatHeaderBatchButton({ agentId }) {
   const items = rokBatchHeaderItems(snap, agentId);
   if (items.length < 2) return null;
   const label = grokText(`批量下载图片（${items.length}）`, `Batch download images (${items.length})`);
-  const button = Q.jsx(Wl, {
+  const button = $.jsx(ui, {
     'aria-label': label,
     'data-rokbot-batch-download': 'chat-header',
-    glyph: Q.jsx(RokBatchIconImages, { size: 16 }),
+    glyph: $.jsx(RokBatchIconImages, { size: 16 }),
     iconSize: 'md',
     shape: 'circle',
     type: 'button',
     onClick: () => rokOpenBatchImageModal(items),
   });
-  return Q.jsx(Ym, { content: label, children: button });
+  return $.jsx(Cs, { content: label, children: button });
 }
 
 try { globalThis.__rokTrackResolvedMedia = rokTrackResolvedMedia; globalThis.__rokSetActiveAgentId = rokSetActiveAgentId; } catch {}

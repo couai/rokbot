@@ -11,6 +11,7 @@ import {
   BACKEND_LOCAL_BYPASS_RPCS,
   BACKEND_LOCAL_BYPASS_SLASHED_RPCS,
   ENABLED_DEFAULT_FEATURE_GATES,
+  OPTIONAL_ENABLED_DEFAULT_FEATURE_GATES,
   buildAndroidHbcRecipes,
   buildBackendCallBody,
   discoverHbcAnchors,
@@ -66,17 +67,19 @@ test('committed 3283 unpaired recipe keeps the stock default (copy from source)'
   assert.deepEqual(targetByteAt(unpaired, VOICE_CALL_DEFAULT_TAG_3283), { kind: 'copy', sourceOffset: VOICE_CALL_DEFAULT_TAG_3283 });
 });
 
-test('manifest.json and gateway-template-3283.json pin the regenerated 3283 recipe hashes', () => {
+test('manifest.json and gateway-template-*.json pin the regenerated recipe hashes', () => {
   const manifest = JSON.parse(fs.readFileSync(path.join(RECIPES, 'manifest.json'), 'utf8'));
   const byPatch = Object.fromEntries(manifest.resources.map(r => [r.patch, r]));
-  for (const name of ['unpaired-3283.hbc.gbp.gz', 'gateway-template-3283.hbc.gbp.gz', 'gateway-template-3283.json.gbp.gz']) {
+  for (const name of ['unpaired-3590.hbc.gbp.gz', 'gateway-template-3590.hbc.gbp.gz', 'gateway-template-3590.json.gbp.gz']) {
     const recipe = readRecipe(name);
     assert.equal(byPatch[name].targetSha256, recipe.targetSha256, name);
     assert.equal(byPatch[name].targetBytes, recipe.targetBytes, name);
     assert.equal(byPatch[name].sourceSha256, recipe.sourceSha256, name);
   }
-  const meta = JSON.parse(fs.readFileSync(path.join(RECIPES, 'gateway-template-3283.json'), 'utf8'));
-  assert.equal(meta.templateSha256, readRecipe('gateway-template-3283.hbc.gbp.gz').targetSha256);
+  for (const suffix of ['3283', '3590']) {
+    const meta = JSON.parse(fs.readFileSync(path.join(RECIPES, `gateway-template-${suffix}.json`), 'utf8'));
+    assert.equal(meta.templateSha256, readRecipe(`gateway-template-${suffix}.hbc.gbp.gz`).targetSha256, suffix);
+  }
 });
 
 const XAPK_127 = [
@@ -114,13 +117,19 @@ test('1.27.0 (3283): paired bundle resolves sand_voice_call default true; unpair
   assert.equal(paired.mode, 'bytepatch-hbc-synthesized');
   assert.deepEqual(voiceCallFlag(paired.buffer, site.literalOffset), { name: 'sand_voice_call', default: true });
 
-  // The gateway-template recipe changes nothing else in the literal value buffer (other gates keep
-  // their stock defaults). Settings rebranding later edits literals of its own, so check the template.
+  // The gateway-template recipe changes nothing else in the literal value buffer (unrelated gates
+  // and shared-literal gates keep their stock bytes). Settings rebranding later edits literals of its own.
+  const expectedLiteralTags = [
+    site.tagOffset,
+    ...findFeatureGateDefaultSites(orig, OPTIONAL_ENABLED_DEFAULT_FEATURE_GATES, { optional: true })
+      .filter(s => s.mode === 'literal-tag')
+      .map(s => s.tagOffset),
+  ].sort((a, b) => a - b);
   const template = applyBytepatch(orig, readRecipe('gateway-template-3283.hbc.gbp.gz'));
   const L = readLayout(orig);
   const diffs = [];
   for (let i = L.lvOff; i < L.okOff; i++) if (orig[i] !== template[i]) diffs.push(i);
-  assert.deepEqual(diffs, [site.tagOffset]);
+  assert.deepEqual(diffs, expectedLiteralTags);
 
   const unpaired = applyBytepatch(orig, readRecipe('unpaired-3283.hbc.gbp.gz'));
   assert.deepEqual(voiceCallFlag(unpaired, site.literalOffset), { name: 'sand_voice_call', default: false });

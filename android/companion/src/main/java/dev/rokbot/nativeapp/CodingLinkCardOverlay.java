@@ -357,7 +357,25 @@ final class CodingLinkCardOverlay {
                         if (!texts.isEmpty() && !hasProseBlock(texts)) {
                             String primary = firstReadableText(texts);
                             String secondary = findSecondaryCandidate(texts, primary);
-                            if (PluginModel.isCodingLinkCardCandidate(primary, secondary)) {
+                            boolean matched = PluginModel.isCodingLinkCardCandidate(primary, secondary);
+                            if (!matched) {
+                                outer:
+                                for (int a = 0; a < texts.size(); a++) {
+                                    String ta = texts.get(a);
+                                    if (ta == null || isIconGlyph(ta)) continue;
+                                    for (int b = 0; b < texts.size(); b++) {
+                                        if (a == b) continue;
+                                        String tb = texts.get(b);
+                                        if (tb == null || isIconGlyph(tb)) continue;
+                                        if (PluginModel.isCodingLinkCardCandidate(ta, tb)) {
+                                            primary = ta;
+                                            matched = true;
+                                            break outer;
+                                        }
+                                    }
+                                }
+                            }
+                            if (matched) {
                                 outViews.add(parent);
                                 outTitles.add(primary);
                                 return;
@@ -377,7 +395,13 @@ final class CodingLinkCardOverlay {
     }
 
     private static boolean isIconGlyph(String item) {
-        return item != null && item.length() == 1 && item.charAt(0) >= 0xE000 && item.charAt(0) <= 0xF8FF;
+        if (item == null || item.isEmpty()) return false;
+        if (Character.codePointCount(item, 0, item.length()) == 1) {
+            int cp = item.codePointAt(0);
+            if ((cp >= 0xE000 && cp <= 0xF8FF) || (cp >= 0xF0000 && cp <= 0x10FFFF)) return true;
+            if (!Character.isLetterOrDigit(cp)) return true;
+        }
+        return false;
     }
 
     private static boolean hasProseBlock(List<String> texts) {

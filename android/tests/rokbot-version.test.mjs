@@ -34,10 +34,10 @@ test('Versioning: versionCode = upstream*100 + build, always above the official 
 test('Versioning manifest patch: rewrites versionCode/versionName in place, keeps upstream values otherwise', () => {
   const zip = readZip(fs.readFileSync(FIXTURE_APK));
   const axml = entryBytes(zip.entries.find(e => e.name === 'AndroidManifest.xml'));
-  assert.deepEqual(extractManifestInfo(axml), { packageName: 'ai.x.grok.bot', versionCode: 3283, versionName: '1.27.0' });
+  assert.deepEqual(extractManifestInfo(axml), { packageName: 'ai.x.grok.bot', versionCode: 3590, versionName: '1.31.0' });
 
-  const patched = patchManifest(axml, { packageName: 'dev.rokbot.local', versionCode: 328301, versionName: '1.27.0-rokbot.1' });
-  assert.deepEqual(extractManifestInfo(patched), { packageName: 'dev.rokbot.local', versionCode: 328301, versionName: '1.27.0-rokbot.1' });
+  const patched = patchManifest(axml, { packageName: 'dev.rokbot.local', versionCode: 359001, versionName: '1.31.0-rokbot.1' });
+  assert.deepEqual(extractManifestInfo(patched), { packageName: 'dev.rokbot.local', versionCode: 359001, versionName: '1.31.0-rokbot.1' });
   const root = parseAxml(patched).rootNodes.find(n => n.name === 'manifest');
   const vc = root.attributes.find(a => a.name === 'versionCode');
   assert.equal(vc.type, 0x10, 'versionCode must stay a TYPE_INT_DEC attribute');
@@ -45,7 +45,7 @@ test('Versioning manifest patch: rewrites versionCode/versionName in place, keep
   assert.equal(root.attributes.filter(a => a.name === 'versionName').length, 1);
 
   // Without a version override the upstream numbers are preserved.
-  assert.equal(extractManifestInfo(patchManifest(axml, { packageName: 'dev.rokbot.local' })).versionCode, 3283);
+  assert.equal(extractManifestInfo(patchManifest(axml, { packageName: 'dev.rokbot.local' })).versionCode, 3590);
 });
 
 test('Versioning pipeline: --rokbot-build lands in the APK and patch-report', async () => {
@@ -53,13 +53,13 @@ test('Versioning pipeline: --rokbot-build lands in the APK and patch-report', as
   try {
     const out = path.join(tmp, 'out', 'rokbot.apk');
     const report = await runPatchPipeline({ inputApk: FIXTURE_APK, outputApk: out, keystore: path.join(tmp, 'k.json'), devSigning: true, rokbotBuild: 7, force: true });
-    assert.equal(report.upstreamVersionCode, 3283);
-    assert.equal(report.versionCode, 328307);
-    assert.equal(report.versionName, '1.27.0-rokbot.7');
+    assert.equal(report.upstreamVersionCode, 3590);
+    assert.equal(report.versionCode, 359007);
+    assert.equal(report.versionName, '1.31.0-rokbot.7');
     const axml = entryBytes(readZip(fs.readFileSync(out)).entries.find(e => e.name === 'AndroidManifest.xml'));
-    assert.deepEqual(extractManifestInfo(axml), { packageName: 'dev.rokbot.local', versionCode: 328307, versionName: '1.27.0-rokbot.7' });
+    assert.deepEqual(extractManifestInfo(axml), { packageName: 'dev.rokbot.local', versionCode: 359007, versionName: '1.31.0-rokbot.7' });
     await assert.rejects(runPatchPipeline({ inputApk: FIXTURE_APK, outputApk: out, keystore: path.join(tmp, 'k.json'), devSigning: true, versionCode: 100, force: true }),
-      /lower than the upstream 3283/);
+      /lower than the upstream 3590/);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

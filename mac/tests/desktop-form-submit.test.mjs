@@ -102,7 +102,7 @@ test('connection / account dialogs: 完成 wired, submit never swallowed by a st
   const sources = {
     'mac general-settings-extension.js': await readFile(new URL('general-settings-extension.js', root), 'utf8'),
     'mac account-settings-extension.js': await readFile(new URL('account-settings-extension.js', root), 'utf8'),
-    'recipe general-pane.js (1.3.0 desktop + Web)': await readFile(new URL('general-pane.js', recipes), 'utf8'),
+    'recipe account-section.js (1.11.1 desktop + Web)': await readFile(new URL('account-section.js', recipes), 'utf8'),
   };
   for (const [name, src] of Object.entries(sources)) {
     assert.doesNotMatch(src, /if \(composing\.current \|\| submitting\.current/, `${name}: a stuck composition flag must not turn the submit click into a no-op`);
@@ -110,7 +110,7 @@ test('connection / account dialogs: 完成 wired, submit never swallowed by a st
     assert.doesNotMatch(src, /catch \(failure\) \{ setError\(failure\.message\); \}/, `${name}: a failure without a message still shows an error`);
     assert.doesNotMatch(src, /throw new Error\(result\.error\);/, `${name}: a failed pair without error text still explains itself`);
   }
-  for (const name of ['mac general-settings-extension.js', 'recipe general-pane.js (1.3.0 desktop + Web)']) {
+  for (const name of ['mac general-settings-extension.js', 'recipe account-section.js (1.11.1 desktop + Web)']) {
     assert.match(sources[name], /onClick: \(\) => setOpen\(false\), variant: 'primary', children: \w+\('完成', 'Done'\)/, `${name}: 完成 closes the dialog`);
     assert.match(sources[name], /type: 'submit', disabled: busy[\s\S]{0,120}?pending: busy/, `${name}: submit shows progress and blocks double submits`);
   }

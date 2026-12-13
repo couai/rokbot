@@ -688,22 +688,51 @@ export function createLocalBotResourcesPorts({ agentId, dataDir, session, tm, mc
   };
 
   const botResourceRemoval = {
-    async prepare({ kind, name }) {
-      const target = String(name ?? '').trim().toLowerCase();
+    async prepare({ kind, name, names }) {
+      const requested = (Array.isArray(names) ? names : name != null ? [name] : [])
+        .map((v) => String(v ?? '').trim())
+        .filter(Boolean);
       const botName = tm.roster?.listAgentsSync?.()?.find((a) => a.id === agentId)?.name ?? 'this bot';
+      if (requested.length === 0) return { kind: 'not_found', missing: [], listed: [] };
       if (kind === 'bot-file') {
         const files = await listFiles();
-        const match = files.find((f) => f.name.toLowerCase() === target);
-        if (!match) return { kind: 'not_found', listed: files.map((f) => f.name) };
-        return { kind: 'ready', botName, removal: { kind: 'bot-file', id: match.name, name: match.name } };
+        const matches = [];
+        const missing = [];
+        for (const reqName of requested) {
+          const lower = reqName.toLowerCase();
+          const match = files.find((f) => f.name.toLowerCase() === lower);
+          if (match) matches.push(match);
+          else missing.push(reqName);
+        }
+        if (missing.length > 0 || matches.length === 0) {
+          return { kind: 'not_found', missing, listed: files.map((f) => f.name) };
+        }
+        if (matches.length === 1) {
+          return { kind: 'ready', botName, removal: { kind: 'bot-file', id: matches[0].name, name: matches[0].name } };
+        }
+        return {
+          kind: 'ready',
+          botName,
+          removal: {
+            kind: 'bot-file',
+            id: matches[0].name,
+            name: matches[0].name,
+            items: matches.map((m) => ({
+              id: m.name,
+              name: m.name,
+              ...(m.sizeBytes != null ? { sizeBytes: m.sizeBytes } : {}),
+            })),
+          },
+        };
       }
       if (kind === 'bot-skill') {
         const skills = listSkills();
-        const match = skills.find((s) => s.name.toLowerCase() === target || s.id.toLowerCase() === target);
-        if (!match) return { kind: 'not_found', listed: skills.map((s) => s.name) };
+        const lower = requested[0].toLowerCase();
+        const match = skills.find((s) => s.name.toLowerCase() === lower || s.id.toLowerCase() === lower);
+        if (!match) return { kind: 'not_found', missing: requested, listed: skills.map((s) => s.name) };
         return { kind: 'ready', botName, removal: { kind: 'bot-skill', id: match.id, name: match.name } };
       }
-      return { kind: 'not_found', listed: [] };
+      return { kind: 'not_found', missing: requested, listed: [] };
     },
   };
 
@@ -1723,14 +1752,21 @@ export async function applyLocalBotResourceRemoval({ dataDir, session, tm, remov
     }
     return false;
   }
-  if (removal.kind === 'bot-file' && removal.name && dataDir) {
-    try {
-      const filePath = join(dataDir, 'library', session.id, basename(removal.name));
-      if (existsSync(filePath)) {
-        rmSync(filePath, { force: true });
-        return true;
-      }
-    } catch {}
+  if (removal.kind === 'bot-file' && dataDir) {
+    const targets = Array.isArray(removal.items) && removal.items.length > 0
+      ? removal.items.map((item) => item?.name).filter(Boolean)
+      : (removal.name ? [removal.name] : []);
+    let anyRemoved = false;
+    for (const targetName of targets) {
+      try {
+        const filePath = join(dataDir, 'library', session.id, basename(targetName));
+        if (existsSync(filePath)) {
+          rmSync(filePath, { force: true });
+          anyRemoved = true;
+        }
+      } catch {}
+    }
+    return anyRemoved;
   }
   return false;
 }
@@ -1766,6 +1802,7 @@ export function sanitizeSelfHostedPromptText(text, { offeredTools, installedSkil
   );
   out = out.replace(/, DisconnectChannel/g, '');
   out = out.replace(/, except joining a meeting or saving what to do in one \(JoinMeeting or UpdateMeeting\)/g, '');
+  out = out.replace(/ For joining a meeting or saving what to do in one, use JoinMeeting or UpdateMeeting instead\./g, '');
 
   // 4. Conditional tool copy: only advertise WebSearch / WebFetch / GenerateImage when actually offered.
   if (offeredTools instanceof Set && offeredTools.size > 0) {

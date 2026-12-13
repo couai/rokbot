@@ -219,4 +219,10 @@ test('Android RokBotBootstrap, HostApiClient, and MessageDeleteSheet wire chat m
   assert.ok(!singleMethod.includes('enterInlineMultiSelect'), 'Single delete must not fall back into multi-select');
   assert.doesNotMatch(sheet, /AlertDialog/);
   assert.doesNotMatch(sheet, /ActionDockDialog|MultiSelectDialog/);
+
+  const helper = fs.readFileSync(path.join(SRC, 'MessageDeleteHelper.java'), 'utf8');
+  const maxDepthMatch = helper.match(/MAX_SHEET_SCAN_DEPTH\s*=\s*(\d+)/);
+  assert.ok(maxDepthMatch && Number(maxDepthMatch[1]) >= 48, 'MAX_SHEET_SCAN_DEPTH must be >= 48 for RN 1.31.0 view depth');
+  const collectScrollMatch = helper.match(/collectScrollViews\([^\)]*\)\s*\{\s*if\s*\([^\n]*depth\s*>\s*(\d+)/);
+  assert.ok(collectScrollMatch && Number(collectScrollMatch[1]) >= 48, 'collectScrollViews depth cap must be >= 48 for RN 1.31.0 chat ScrollView');
 });

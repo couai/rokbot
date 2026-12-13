@@ -1,10 +1,11 @@
 #!/usr/bin/env node
-// Generate and verify all 265 recipes in host/recipes/host/ against the pinned 7891cb0 sources.
+// Generate and verify all direct-bundle recipes in host/recipes/host/ against the pinned f998b54 sources.
 //
-//   node --max-old-space-size=8192 pipelines/all-host.mjs \
-//     --source-root /tmp/seed-7891cb0/original \
-//     --out /tmp/gen-all-7891 \
-//     [--report ~/workspace/box7891-logs/gen-all-report.json]
+//   node --max-old-space-size=8192 host/recipes/generator/pipelines/all-host.mjs \
+//     --source-root "$SCRATCH/host/src-f998b54/sand-host" \
+//     --out host/recipes/host \
+//     --target-out "$SCRATCH/host/gen-f998b54/seed" \
+//     --report "$SCRATCH/host/gen-f998b54/report.json"
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -21,11 +22,10 @@ import { createBlobWorkerLibraryRule } from '../lib/blob-worker-library.mjs';
 import { createHostLibraryRule } from '../lib/host-library.mjs';
 import { createSandEvalLibraryRule } from '../lib/sand-eval-library.mjs';
 import { compress, recipeFor } from '../lib/recipe.mjs';
-import { generateRecoveredCore } from '../lib/recovered-core.mjs';
 import {
   buildReleaseReliability,
+  DIRECT_RELIABILITY_SPECS,
   hostReliableExtraEdits,
-  PATCHERS,
   sandEvalReliableExtraEdits,
 } from '../lib/reliability.mjs';
 import { loadSource, sha256 } from '../lib/source.mjs';
@@ -162,7 +162,6 @@ def monotonic_plan_from_ops(ops, source_len):
                     pending.clear()
                 cursor = at + length
                 continue
-            # Out-of-order back-reference copy -> materialize into pending payload at current cursor
             pending.extend(src_bytes[at:at + length])
         else:
             pending.extend(base64.b64decode(op[1]))
@@ -179,7 +178,6 @@ for item in spec['items']:
     target_bytes = Path(item['targetFile']).read_bytes()
     expected_sha = hashlib.sha256(target_bytes).hexdigest()
 
-    # Plan A -> B (create + apply)
     recipe = bytepatch.create(src_bytes, target_bytes, index=src_index)
     patch_path = out_dir / item['patch']
     bytepatch.save(patch_path, recipe)
@@ -188,7 +186,6 @@ for item in spec['items']:
     applied = bytepatch.apply(src_bytes, loaded)
     apply_ok = (hashlib.sha256(applied).hexdigest() == expected_sha) and (applied == target_bytes)
 
-    # Plan replay -> repin matches=True
     plan = monotonic_plan_from_ops(loaded['ops'], len(src_bytes))
     repinned, repin_bytes = bytepatch.from_plan(src_bytes, plan)
     repin_ok = (hashlib.sha256(repin_bytes).hexdigest() == expected_sha) and (repin_bytes == target_bytes)
@@ -220,6 +217,8 @@ print(json.dumps(results))
 export function runAll({ sourceRoot, outRecipesDir, targetOutDir, reportPath }) {
   const started = Date.now();
   const manifest = JSON.parse(readFileSync(join(defaultRecipesDir, 'manifest.json'), 'utf8'));
+  const version = manifest.archive?.version;
+  if (!version) throw new Error('manifest.json missing archive.version');
   const workDir = mkdtempSync(join(tmpdir(), 'rokbot-gen-all-'));
 
   try {
@@ -237,15 +236,12 @@ export function runAll({ sourceRoot, outRecipesDir, targetOutDir, reportPath }) 
       }
     }
 
-    // 1. Extract all 127 recovered-core/stable/* files from 7891cb0 ASTs
-    const { files: recoveredFiles, families } = generateRecoveredCore(sourcesByName);
+    // 1. Build dynamic recovery bridge tails for all 3 direct-bundle libraries
+    const hostTail = buildHostLibraryTail(sourcesByName);
+    const sandEvalTail = buildSandEvalLibraryTail(sourcesByName);
+    const blobWorkerTail = buildBlobWorkerLibraryTail(sourcesByName);
 
-    // 2. Build dynamic recovery bridge tails for all 3 bundles
-    const hostTail = buildHostLibraryTail(sourcesByName, families);
-    const sandEvalTail = buildSandEvalLibraryTail(sourcesByName, families);
-    const blobWorkerTail = buildBlobWorkerLibraryTail(sourcesByName, families);
-
-    // 3. Generate & check the 5 library bundles (A/B/C + bytepatch apply/repin + loadCard)
+    // 2. Generate & check the 5 library bundles (A/B/C + bytepatch apply/repin + loadCard)
     // Generate sand-eval first so host-library loadCard can resolve its lazy sibling if tested.
     const libReports = [];
 
@@ -317,8 +313,13 @@ export function runAll({ sourceRoot, outRecipesDir, targetOutDir, reportPath }) 
       checkLoad: true,
     }));
 
-    // 4. Build remaining target files (260 files)
-    const smallTargets = new Map(recoveredFiles);
+    // 3. Build remaining direct-bundle worker entry, provenances, and release-reliability metadata
+    const smallTargets = new Map();
+    const sourceBySmallTarget = new Map();
+    const setSmall = (target, buf, source) => {
+      smallTargets.set(target, buf);
+      sourceBySmallTarget.set(target, source);
+    };
 
     const workerEntryText = [
       `const { join } = require('node:path');`,
@@ -330,131 +331,102 @@ export function runAll({ sourceRoot, outRecipesDir, targetOutDir, reportPath }) 
       '',
     ].join('\n');
     const workerEntryBuf = Buffer.from(workerEntryText, 'utf8');
-    smallTargets.set('recovered-worker/agent-isolation/agent-store-worker.cjs', workerEntryBuf);
+    setSmall('recovered-worker/agent-isolation/agent-store-worker.cjs', workerEntryBuf, 'agent-isolation/agent-store-worker.cjs');
 
     const libReportByTarget = new Map(libReports.map(r => [r.target, r]));
-    smallTargets.set('host-library-provenance.json', Buffer.from(JSON.stringify({
-      source: '<user-project>/artifacts/host-7891cb0/sand-host/host-main.cjs',
+    const hostProvBuf = Buffer.from(JSON.stringify({
+      schema: 'rokbot-direct-bundle-provenance/v1',
+      directBundle: true,
+      source: `<user-project>/artifacts/host-${version}/sand-host/host-main.cjs`,
       sourceSha256: sourcesByName['host-main.cjs'].sha256,
       destination: '<user-project>/.runtime/host-library.cjs',
       sha256: libReportByTarget.get('host-library.cjs').sha256,
-      patches: ['Remove final bootSandHost(runHostMain) entry; add optional require fallback for out-of-container tests; append recovery bridge'],
+      patches: ['Direct-bundle AST extraction & live lexical binding mutation (__rokbotDirectBundle)'],
       exported: hostTail.exported,
-    }, null, 2) + '\n', 'utf8'));
+    }, null, 2) + '\n', 'utf8');
+    setSmall('host-library-provenance.json', hostProvBuf, 'host-main.cjs');
 
-    smallTargets.set('sand-eval-library-provenance.json', Buffer.from(JSON.stringify({
-      source: '<user-project>/artifacts/host-7891cb0/sand-host/sand-eval-runner.cjs',
+    const sandEvalProvBuf = Buffer.from(JSON.stringify({
+      schema: 'rokbot-direct-bundle-provenance/v1',
+      directBundle: true,
+      source: `<user-project>/artifacts/host-${version}/sand-host/sand-eval-runner.cjs`,
       sourceSha256: sourcesByName['sand-eval-runner.cjs'].sha256,
       destination: '<user-project>/.runtime/sand-eval-library.cjs',
       sha256: libReportByTarget.get('sand-eval-library.cjs').sha256,
-      patches: ['Remove final main().catch(...) entry; add optional require fallback for out-of-container tests; append recovery bridge'],
+      patches: ['Direct-bundle AST extraction & live lexical binding mutation (__rokbotDirectBundle)'],
       exported: sandEvalTail.exported,
-    }, null, 2) + '\n', 'utf8'));
+    }, null, 2) + '\n', 'utf8');
+    setSmall('sand-eval-library-provenance.json', sandEvalProvBuf, 'sand-eval-runner.cjs');
 
-    smallTargets.set('blob-worker-library-provenance.json', Buffer.from(JSON.stringify({
-      source: '<user-project>/artifacts/host-7891cb0/sand-host/agent-isolation/agent-store-worker.cjs',
+    const blobWorkerProvBuf = Buffer.from(JSON.stringify({
+      schema: 'rokbot-direct-bundle-provenance/v1',
+      directBundle: true,
+      source: `<user-project>/artifacts/host-${version}/sand-host/agent-isolation/agent-store-worker.cjs`,
       sourceSha256: sourcesByName['agent-isolation/agent-store-worker.cjs'].sha256,
       sha256: libReportByTarget.get('blob-worker-library.cjs').sha256,
       entry: '<user-project>/.runtime/recovered-worker/agent-isolation/agent-store-worker.cjs',
       entrySha256: sha256(workerEntryBuf),
-      patches: ['Remove final main(); entry; append once-per-worker factory binding bridge'],
+      patches: ['Direct-bundle worker factory bridge (__rokbotDirectBundle)'],
       bindings: blobWorkerTail.bindings,
       sharedBindings: blobWorkerTail.sharedBindings,
-    }, null, 2) + '\n', 'utf8'));
+    }, null, 2) + '\n', 'utf8');
+    setSmall('blob-worker-library-provenance.json', blobWorkerProvBuf, 'agent-isolation/agent-store-worker.cjs');
 
     const relFiles = buildReleaseReliability({
-      recoveredFiles,
-      families,
       hostLibraryReliableBytes: readFileSync(join(targetOutDir, 'release-reliability/host-library-reliable.cjs')),
       sandEvalLibraryReliableBytes: readFileSync(join(targetOutDir, 'release-reliability/sand-eval-library-reliable.cjs')),
+      hostProvenanceBytes: Buffer.from(JSON.stringify({
+        schema: 'rokbot-direct-bundle-provenance/v1',
+        directBundle: true,
+        source: `sand-host/host-main.cjs`,
+        sourceSha256: sourcesByName['host-main.cjs'].sha256,
+        target: 'host-library-reliable.cjs',
+        sha256: libReportByTarget.get('release-reliability/host-library-reliable.cjs').sha256,
+        exported: hostTail.exported,
+      }, null, 2) + '\n', 'utf8'),
+      sandEvalProvenanceBytes: Buffer.from(JSON.stringify({
+        schema: 'rokbot-direct-bundle-provenance/v1',
+        directBundle: true,
+        source: `sand-host/sand-eval-runner.cjs`,
+        sourceSha256: sourcesByName['sand-eval-runner.cjs'].sha256,
+        target: 'sand-eval-library-reliable.cjs',
+        sha256: libReportByTarget.get('release-reliability/sand-eval-library-reliable.cjs').sha256,
+        exported: sandEvalTail.exported,
+      }, null, 2) + '\n', 'utf8'),
+      blobWorkerProvenanceBytes: blobWorkerProvBuf,
+      appliedPatches: [
+        ...DIRECT_RELIABILITY_SPECS.host.map(s => `host:${s.id}`),
+        ...DIRECT_RELIABILITY_SPECS.sandEval.map(s => `sand-eval:${s.id}`),
+      ],
     });
     for (const [k, v] of relFiles.entries()) {
       if (k === 'release-reliability/host-library-reliable.cjs' || k === 'release-reliability/sand-eval-library-reliable.cjs') continue;
-      smallTargets.set(k, v);
+      const src = k.includes('sand-eval')
+        ? 'sand-eval-runner.cjs'
+        : k.includes('blob-worker')
+          ? 'agent-isolation/agent-store-worker.cjs'
+          : 'host-main.cjs';
+      setSmall(k, v, src);
     }
 
-    // Verify every release-reliability/<x>.mjs against its recovered-core/stable/<x>.mjs twin:
-    // never blindly mirror patched bytes onto recovered-core/stable/, and never ignore mismatches.
-    // Unpatched twins must be byte-identical; patched twins must actually differ from their base.
-    for (const [k, relBytes] of smallTargets.entries()) {
-      if (!k.startsWith('release-reliability/') || !k.endsWith('.mjs')) continue;
-      const name = k.slice('release-reliability/'.length);
-      const twinKey = `recovered-core/stable/${name}`;
-      const twinBytes = smallTargets.get(twinKey);
-      if (twinBytes === undefined) {
-        throw new Error(`Release-reliability module has no recovered-core/stable twin: ${k}`);
-      }
-      const identical = relBytes.equals(twinBytes);
-      const hasPatcher = Object.hasOwn(PATCHERS, name);
-      if (!hasPatcher && !identical) {
-        throw new Error(`Twin mismatch without PATCHERS entry: ${k} !== ${twinKey}`);
-      }
-      if (hasPatcher && identical) {
-        throw new Error(`PATCHERS[${name}] produced no change relative to ${twinKey}`);
-      }
-    }
+    // 4. Rebuild manifest.files cleanly for direct-bundle targets
+    const entries = [
+      ...libReports.map(r => ({
+        source: r.source,
+        target: r.target,
+        patch: `${r.target.replaceAll('/', '__')}.gbp.gz`,
+      })),
+      ...[...smallTargets.keys()].map(target => ({
+        source: sourceBySmallTarget.get(target),
+        target,
+        patch: `${target.replaceAll('/', '__')}.gbp.gz`,
+      })),
+    ].sort((a, b) => a.target.localeCompare(b.target));
+    manifest.files = entries;
 
-    // Map each recovered module name to its source bundle so newly added spec modules can be
-    // registered in manifest.json with their exact source and distinct recipe filenames.
-    const sourceByModuleName = new Map();
-    for (const fam of families) {
-      const famSrc = fam.source.replace(/^artifacts\/host-7891cb0\/sand-host\//, '');
-      for (const mod of fam.modules ?? []) {
-        sourceByModuleName.set(mod.name, mod.source ?? famSrc);
-      }
-    }
-
-    const knownTargets = new Set(manifest.files.map(f => f.target));
-    const unpinnedReliability = [...smallTargets.keys()]
-      .filter(t => t.startsWith('release-reliability/') && t.endsWith('.mjs') && !knownTargets.has(t))
-      .sort();
-    for (const target of unpinnedReliability) {
-      const name = target.slice('release-reliability/'.length);
-      const provenanceTarget = `recovered-core/stable/${name}`;
-      if (!smallTargets.has(provenanceTarget)) {
-        throw new Error(`Unpinned target with no recovered-core spec: ${target}`);
-      }
-      const src = sourceByModuleName.get(name);
-      if (!src) {
-        throw new Error(`Cannot determine source bundle for unpinned module: ${name}`);
-      }
-      manifest.files.push({ source: src, target: provenanceTarget, patch: `${provenanceTarget.replaceAll('/', '__')}.gbp.gz` });
-      manifest.files.push({ source: src, target, patch: `${target.replaceAll('/', '__')}.gbp.gz` });
-      knownTargets.add(provenanceTarget);
-      knownTargets.add(target);
-    }
-
-    // If two manifest entries share one recipe file, their target bytes must be strictly identical;
-    // otherwise writing the second target would silently corrupt the first.
-    const bytesByPatch = new Map();
-    for (const entry of manifest.files) {
-      if (libReportByTarget.has(entry.target)) continue;
-      const bytes = smallTargets.get(entry.target);
-      if (bytes === undefined) continue;
-      const prev = bytesByPatch.get(entry.patch);
-      if (prev) {
-        if (!prev.bytes.equals(bytes)) {
-          throw new Error(
-            `Shared recipe ${entry.patch} has differing bytes for ${prev.target} and ${entry.target}; twins may share a recipe only when byte-identical`,
-          );
-        }
-      } else {
-        bytesByPatch.set(entry.patch, { target: entry.target, bytes });
-      }
-    }
-
-    // Verify exact 1-to-1 match with manifest.json
-    const manifestTargets = new Set(manifest.files.map(f => f.target));
-    const producedTargets = new Set([...libReports.map(r => r.target), ...smallTargets.keys()]);
-    const missingTargets = [...manifestTargets].filter(t => !producedTargets.has(t));
-    const extraTargets = [...producedTargets].filter(t => !manifestTargets.has(t));
-    if (missingTargets.length || extraTargets.length) {
-      throw new Error(`Target mismatch with manifest.json: missing=${missingTargets.join(',')} extra=${extraTargets.join(',')}`);
-    }
-
-    // Plan C verify & write all 260 small targets to targetOutDir
+    // 5. Plan C verify & write all small targets to targetOutDir
     const batchItems = [];
-    for (const entry of manifest.files) {
+    for (const entry of entries) {
       if (libReportByTarget.has(entry.target)) continue;
       const bytes = smallTargets.get(entry.target);
       planCVerifySmallFile(entry.target, bytes);
@@ -472,7 +444,9 @@ export function runAll({ sourceRoot, outRecipesDir, targetOutDir, reportPath }) 
     const smallReports = batchPythonRecipes(batchItems, sourceRoot, outRecipesDir, workDir);
 
     const summary = {
-      totalRecipes: manifest.files.length,
+      version,
+      directBundle: true,
+      totalRecipes: entries.length,
       libraryRecipes: libReports.length,
       smallRecipes: smallReports.length,
       allApplyMatched: libReports.every(r => r.applyMatches) && smallReports.every(r => r.applyMatches),
@@ -481,8 +455,6 @@ export function runAll({ sourceRoot, outRecipesDir, targetOutDir, reportPath }) 
       libraries: libReports,
     };
 
-    // Keep the pinned manifest on disk in step with the recipes actually written above, otherwise
-    // tests/m2-host-7891cb0.test.mjs sees a recipe with no manifest entry.
     writeFileSync(
       join(outRecipesDir, 'manifest.json'),
       JSON.stringify(manifest, null, 2) + '\n',
@@ -499,10 +471,13 @@ export function runAll({ sourceRoot, outRecipesDir, targetOutDir, reportPath }) 
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const sourceRoot = arg('--source-root', '/tmp/seed-7891cb0/original');
+  const sourceRoot = arg('--source-root');
   const outRecipesDir = arg('--out', defaultRecipesDir);
-  const targetOutDir = arg('--target-out', '/tmp/gen-all-7891/seed');
-  const reportPath = arg('--report', '/tmp/gen-all-7891/report.json');
+  const targetOutDir = arg('--target-out');
+  const reportPath = arg('--report', null);
+  if (!sourceRoot || !targetOutDir) {
+    throw new Error('Usage: all-host.mjs --source-root <dir> --out <recipes-dir> --target-out <seed-dir> [--report <file>]');
+  }
   const summary = runAll({ sourceRoot, outRecipesDir, targetOutDir, reportPath });
   console.log(JSON.stringify(summary, null, 2));
 }

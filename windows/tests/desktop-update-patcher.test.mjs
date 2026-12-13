@@ -170,30 +170,30 @@ test('Windows 0.71.2 recipe 009 preserves Android pinned target hash while patch
   await assert.rejects(patchDesktopUpdateSettingsUi(dir123), /更新设置模块锚点不唯一/);
 });
 
-test('Windows 1.7.0 pins, notification-policy.json, and desktop local-client bundle contracts are aligned', async () => {
+test('Windows 1.11.1 pins, notification-policy.json, and desktop local-client bundle contracts are aligned', async () => {
   const supported = JSON.parse(await readFile(path.join(winDesktopDir, 'supported.json'), 'utf8'));
-  assert.equal(supported.version, '1.7.0');
+  assert.equal(supported.version, '1.11.1');
   assert.equal(supported.architecture, 'x64');
-  assert.equal(supported.archive.url, 'https://downloads.cursor.com/grokbot/stable/win32-x64/1.7.0/Grok_Bot_1.7.0_Setup.exe');
-  assert.equal(supported.archive.bytes, 129380208);
-  assert.equal(supported.archive.sha256, '731ccbc68698c620ac89db8513d7b1a385a8fe3521978b03092050241e79f314');
+  assert.equal(supported.archive.url, 'https://downloads.cursor.com/grokbot/stable/win32-x64/1.11.1/Grok_Bot_1.11.1_Setup.exe');
+  assert.equal(supported.archive.bytes, 130859272);
+  assert.equal(supported.archive.sha256, 'f828e9046dfb9bc29e52d33644f4fd6925d104567a8373722fe3046e3dc4675e');
   assert.equal(supported.payload.name, 'app-64.7z');
-  assert.equal(supported.payload.bytes, 128455155);
-  assert.equal(supported.payload.sha256, 'e63b1d6e1af4f004f87b613f90fb2182cb581160c4cd663661bc42068a88ee19');
-  assert.equal(supported.exeSha256, 'bd21f1608b89c8c2e1e9e756f20a93debf0aaea512d9da18cb7a5c4991b5fdf0');
-  assert.equal(supported.asarSha256, '9111147c28d47a1bb83672fc2dca22224d9d144f3ee763648aa57a5d240a9f5f');
-  assert.equal(supported.asarHeaderSha256, 'da1bc449a89c94951562bb585a512a2f9aedfaf7ea221f8a0d4eff0874cd60ed');
-  assert.equal(supported.preloadSha256, '05d433e6ef2a9acda36c472c042b1d9594979018a9f762659854962a25077ebf');
-  assert.equal(supported.vncPreloadSha256, '3db9333e60c937c4f81f8526107b1d2e507f69182ecd9894513cc34f0e46a86c');
+  assert.equal(supported.payload.bytes, 129934254);
+  assert.equal(supported.payload.sha256, '3cdfe392d39920598b32ea69cf7f489fa833241fc641845c56bdf4543b7e7795');
+  assert.equal(supported.exeSha256, '6f1bd5f487a6b82d67c1550db03e592b17daef769375826d720358c2403d09bd');
+  assert.equal(supported.asarSha256, '8d035deba58475aa7f53840948f7d42457ea474998819197059b64b9bf938731');
+  assert.equal(supported.asarHeaderSha256, '4c892f52db649fab1e20b3b84c25b6bfa0745a0cd2af12f0342637a0a425bc45');
+  assert.equal(supported.preloadSha256, '110f214629dfb802a799c42198bf346c0d2033bf7f964eae2127ce1e8e06eee7');
+  assert.equal(supported.vncPreloadSha256, 'b886a3f2750f9a14696c462fffe319823c48fdc91e912ca674212b305e6bd41e');
 
   const policy = JSON.parse(await readFile(path.join(winDesktopDir, 'notification-policy.json'), 'utf8'));
   assert.deepEqual(policy, {
     source: 'dist/electron-main/main-app.cjs',
-    sourceSha256: 'e48dd233a5adde839d778a12f093961d925debe3f489f78611885dad25a0da9c',
-    sha256: 'b7bb06e3d9123a96d47f55c4db5558a1aec8869728a415164235b7c914c57831',
-    byteOffset: 3608620,
+    sourceSha256: '4b935ad63ad06b181f0d178d070c2dda3c10eac90a8a3c2100f6d398e1fa63d9',
+    sha256: '3e0652e520025be5cd9e342a4d0e8a67f54457b2bb3faf14304e6cbfadcd6d30',
+    byteOffset: 3863248,
     byteLength: 4522,
-    exportName: 'SL',
+    exportName: 'VU',
   });
 
   for (const rel of [

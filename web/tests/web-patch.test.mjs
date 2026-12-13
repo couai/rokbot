@@ -88,23 +88,23 @@ test('assets/logo RokBot icons match manifest.json and readWebIcons fails closed
   await assert.rejects(() => readWebIcons(badRoot), /Unexpected RokBot icon dimensions/);
 });
 
-test('supported.json pins 1.7.0 and rendererPatches validates 1.7.0 targets fail-closed', async () => {
+test('supported.json pins 1.11.1 and rendererPatches validates 1.11.1 targets fail-closed', async () => {
   const supported = JSON.parse(await readFile(path.join(repo, 'web/patchers/supported.json'), 'utf8'));
   assert.equal(supported.schema, 'rokbot-web-build/v1');
-  assert.equal(supported.desktopVersion, '1.7.0');
-  assert.equal(supported.rendererIndexSha256, '87c3db06180905b162ab7b5ea3feb4ba249ece8d8c37884cd0e5a08a8a6c217f');
-  assert.equal(supported.preloadSha256, '05d433e6ef2a9acda36c472c042b1d9594979018a9f762659854962a25077ebf');
-  assert.equal(supported.vncPreloadSha256, '3db9333e60c937c4f81f8526107b1d2e507f69182ecd9894513cc34f0e46a86c');
-  assert.deepEqual((supported.fallback ?? []).map(item => item.desktopVersion), ['1.3.0', '1.2.3', '0.71.2']);
+  assert.equal(supported.desktopVersion, '1.11.1');
+  assert.equal(supported.rendererIndexSha256, 'ff91cbab046acf628ceb69325c8408ecd3b5e4391dfdf4d4a8af219b84ad7379');
+  assert.equal(supported.preloadSha256, '110f214629dfb802a799c42198bf346c0d2033bf7f964eae2127ce1e8e06eee7');
+  assert.equal(supported.vncPreloadSha256, 'b886a3f2750f9a14696c462fffe319823c48fdc91e912ca674212b305e6bd41e');
+  assert.deepEqual((supported.fallback ?? []).map(item => item.desktopVersion), ['1.7.0', '1.3.0', '1.2.3', '0.71.2']);
 
-  const patches = rendererPatches('1.7.0');
+  const patches = rendererPatches('1.11.1');
   assert.equal(patches.length, 3);
   assert.deepEqual(patches.map(p => p.file), [
-    'assets/index.eager-app-BDcuaw5P.js',
-    'assets/chunk-computer-screen-preview-D8SN34oB.js',
-    'assets/chunk-view-CA585xtH.js',
+    'assets/index.eager-app-C0Zy4N4H.js',
+    'assets/chunk-computer-preview-guests-CjM2i-CF.js',
+    'assets/chunk-general-pane-Q16uu6SR.js',
   ]);
-  assert.ok(RENDERER_PATCHES['1.3.0'] && RENDERER_PATCHES['1.2.3'] && RENDERER_PATCHES['1.1.0'] && RENDERER_PATCHES['0.71.2']);
+  assert.ok(RENDERER_PATCHES['1.7.0'] && RENDERER_PATCHES['1.3.0'] && RENDERER_PATCHES['1.2.3'] && RENDERER_PATCHES['1.1.0'] && RENDERER_PATCHES['0.71.2']);
 
   // applyPinnedRendererPatch fails closed on wrong sha256, missing anchor, duplicate anchor, noop edit, or empty edits.
   const viewPatch = patches[2];
@@ -118,10 +118,10 @@ test('supported.json pins 1.7.0 and rendererPatches validates 1.7.0 targets fail
   assert.throws(() => applyPinnedRendererPatch({ file: viewPatch.file, sha256: sha(valid), edits: [] }, valid), /没有修改/);
   const patched = applyPinnedRendererPatch({ file: viewPatch.file, sha256: sha(valid), edits: viewPatch.edits }, valid);
   assert.match(patched.toString('utf8'), /__rokbotAndroidBoot\?\.updateStatus\?\.delivery==="in-app"/);
-  assert.equal(patchRendererFile('assets/not-patched.js', Buffer.from('x'), '1.7.0'), null);
+  assert.equal(patchRendererFile('assets/not-patched.js', Buffer.from('x'), '1.11.1'), null);
 });
 
-test('1.7.0 and 1.3.0 rendererPatches and supported.json stay aligned with Windows desktop recipe outputs', async t => {
+test('1.11.1 and 1.7.0 rendererPatches and supported.json stay aligned with Windows desktop recipe outputs', async t => {
   const recipesDir = path.join(repo, 'windows/patchers/desktop/recipes');
   const manifestPath = path.join(recipesDir, 'manifest.json');
   if (!existsSync(manifestPath)) {
@@ -151,20 +151,20 @@ test('1.7.0 and 1.3.0 rendererPatches and supported.json stay aligned with Windo
     return byPath;
   };
 
-  const byPath170 = await checkRelease('1.7.0', recipesDir);
+  const byPath1111 = await checkRelease('1.11.1', recipesDir);
   const supported = JSON.parse(await readFile(path.join(repo, 'web/patchers/supported.json'), 'utf8'));
-  const indexEntry = byPath170.get('dist/renderer/index.html');
+  const indexEntry = byPath1111.get('dist/renderer/index.html');
   assert.ok(indexEntry, 'missing Windows recipe for dist/renderer/index.html');
   const indexRecipe = await readRecipe(recipesDir, indexEntry);
   assert.equal(supported.rendererIndexSha256, indexRecipe.targetSha256, 'supported.json rendererIndexSha256 must match index.html recipe targetSha256');
 
-  const fallback130Dir = path.join(repo, 'windows/patchers/desktop/1.3.0/recipes');
-  if (existsSync(path.join(fallback130Dir, 'manifest.json'))) {
-    const byPath130 = await checkRelease('1.3.0', fallback130Dir);
-    const fallback130 = (supported.fallback ?? []).find(item => item.desktopVersion === '1.3.0');
-    assert.ok(fallback130, 'missing 1.3.0 fallback entry in supported.json');
-    const index130 = await readRecipe(fallback130Dir, byPath130.get('dist/renderer/index.html'));
-    assert.equal(fallback130.rendererIndexSha256, index130.targetSha256);
+  const fallback170Dir = path.join(repo, 'windows/patchers/desktop/1.7.0/recipes');
+  if (existsSync(path.join(fallback170Dir, 'manifest.json'))) {
+    const byPath170 = await checkRelease('1.7.0', fallback170Dir);
+    const fallback170 = (supported.fallback ?? []).find(item => item.desktopVersion === '1.7.0');
+    assert.ok(fallback170, 'missing 1.7.0 fallback entry in supported.json');
+    const index170 = await readRecipe(fallback170Dir, byPath170.get('dist/renderer/index.html'));
+    assert.equal(fallback170.rendererIndexSha256, index170.targetSha256);
   }
 });
 
@@ -191,7 +191,7 @@ async function findLocalSource(supported) {
   return null;
 }
 
-test('1.7.0 RENDERER_PATCHES follow manifest.json and recipe-applied outputs', async t => {
+test('1.11.1 RENDERER_PATCHES follow manifest.json and recipe-applied outputs', async t => {
   const windowsDir = path.join(repo, 'windows/patchers/desktop');
   const recipesDir = path.join(windowsDir, 'recipes');
   const manifestPath = path.join(recipesDir, 'manifest.json');
@@ -201,8 +201,8 @@ test('1.7.0 RENDERER_PATCHES follow manifest.json and recipe-applied outputs', a
   const supported = JSON.parse(await readFile(path.join(windowsDir, 'supported.json'), 'utf8'));
   const manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
   const byPath = new Map(manifest.files.map(entry => [entry.path, entry]));
-  const patches = RENDERER_PATCHES['1.7.0'];
-  assert.ok(Array.isArray(patches) && patches.length > 0, 'RENDERER_PATCHES["1.7.0"] must be populated');
+  const patches = RENDERER_PATCHES['1.11.1'];
+  assert.ok(Array.isArray(patches) && patches.length > 0, 'RENDERER_PATCHES["1.11.1"] must be populated');
 
   const localSource = await findLocalSource(supported);
   if (localSource) {

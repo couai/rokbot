@@ -214,3 +214,40 @@ test('installRecoveredComputer falls back to engine ToolCall when sand-eval-libr
   assert.equal(serialized instanceof AgentToolCall, true);
   assert.equal(serialized.tool?.case, 'computerUseToolCall');
 });
+
+test('installRecoveredComputer propagates applyEnvironment through nested SharedDesktop/Seat wrapper layers', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'rokbot-rec-comp-nested-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const applied = [];
+  class InnerRemoteBox {
+    async applyEnvironmentToLiveForkWindows(_ctx, update) {
+      applied.push(['forks', update.env]);
+    }
+  }
+  class SeatRouterWrapper {
+    constructor(inner) { this.inner = inner; }
+  }
+  class SharedDesktopWrapper {
+    constructor(inner) { this.inner = inner; }
+    async applyEnvironment(_ctx, update) {
+      applied.push(['primary', update.env]);
+    }
+  }
+  const bindings = {
+    LoopbackSandBox: InnerRemoteBox,
+    SharedDesktopSandBox: SharedDesktopWrapper,
+    ToolCall: AgentToolCall,
+  };
+  await installRecoveredComputer({
+    directBundle: true,
+    computerRecoveryPlan: { directBundle: true, modules: [] },
+    getComputerRecoveryBindings: () => bindings,
+    installRecoveredComputer: next => next,
+  }, dir);
+  const shared = new SharedDesktopWrapper(new SeatRouterWrapper(new InnerRemoteBox()));
+  await shared.applyEnvironment({}, { env: { FOO: 'bar' } });
+  assert.deepEqual(applied, [
+    ['primary', { FOO: 'bar' }],
+    ['forks', { FOO: 'bar' }],
+  ]);
+});

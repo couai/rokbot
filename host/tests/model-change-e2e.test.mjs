@@ -67,7 +67,7 @@ const textOf = (body) => (body.messages ?? [])
 
 async function bootHost(t, { harnessSettings } = {}) {
   const stateDir = await mkdtemp(join(tmpdir(), 'rokbot-model-change-e2e-'));
-  t.after(() => rm(stateDir, { recursive: true, force: true }));
+  t.after(() => rm(stateDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
   const { workSeed, reliableDir } = await materializeSeed(stateDir);
   if (harnessSettings !== undefined) {
     await writeFile(join(stateDir, 'harness-settings.json'), JSON.stringify({ version: 1, settings: harnessSettings }));

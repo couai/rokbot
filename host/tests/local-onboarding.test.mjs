@@ -499,7 +499,7 @@ const textOfBody = (body) => (body.messages ?? [])
 
 async function bootRealHost(t, handleChat) {
   const stateDir = await realpath(await mkdtemp(join(tmpdir(), 'rokbot-local-onboarding-')));
-  t.after(() => rm(stateDir, { recursive: true, force: true }));
+  t.after(() => rm(stateDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
   const { workSeed, reliableDir } = await materializeSeed(stateDir);
   const tokenFile = join(stateDir, 'internal-host-token');
   await writeFile(tokenFile, '0123456789abcdef0123456789abcdef0123456789abcdef\n', { mode: 0o600 });

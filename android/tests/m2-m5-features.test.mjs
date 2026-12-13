@@ -239,7 +239,7 @@ test('M3-Pipeline: strips legacy v1 META-INF, keeps resources.arsc uncompressed,
     });
 
     assert.equal(report.actualPackageName, 'ai.x.grok.bot');
-    assert.equal(report.actualVersionName, '1.27.0');
+    assert.equal(report.actualVersionName, '1.31.0');
     assert.equal(report.mode, 'rn-official-apk-patch');
     assert.equal(report.bundlePatched, false);
     assert.equal(report.bundlePatchMode, 'companion-runtime-fallback');
@@ -2958,7 +2958,7 @@ function resolveTrackAXapkPath() {
 const TRACK_A_XAPK_PATH = resolveTrackAXapkPath();
 
 test(
-  'Track A-HBC: verifies patched LoadTrue/LoadFalse stubs, stampSender, and tail-patched BackendClient.call/callPublic 22 RPCs',
+  'Track A-HBC: verifies patched LoadTrue/LoadFalse stubs, stampSender, and tail-patched BackendClient.call/callPublic RPCs',
   {
     skip: !TRACK_A_XAPK_PATH &&
       'Official grok-bot-1.26.0.xapk not found; set ROKBOT_ANDROID_TEST_XAPK or place in inputs/android/',
@@ -2970,7 +2970,7 @@ test(
   const realMeta = loadGatewayTemplateMetadata(path.join(NATIVE_ROOT, 'recipes/gateway-template.json'));
   assert.equal(realMeta.bodyOffset, 38303476);
   assert.equal(realMeta.bodyCapacity, 24600);
-  assert.equal(realMeta.bodyLengthOffset, 38330784);
+  assert.equal(realMeta.bodyLengthOffset, 38331220);
 
   const tplJsonRaw = fs.readFileSync(path.join(NATIVE_ROOT, 'recipes/gateway-template.json'));
   const tplJsonGbp = loadBytepatchRecipe(path.join(NATIVE_ROOT, 'recipes/gateway-template.json.gbp.gz'));
@@ -3052,15 +3052,17 @@ test(
     8322, 6128, 8287, 6420, 8309, 8313, 96076, 8314, 75726, 74153,
     87633, 96042, 95969, 89137, 67947, 95958, 95997, 95976, 80996, 90079,
     77443, 95986, 95956, 6442, 75196, 96013, 96069, 76198, 94417, 94421,
-    96080,
+    96080, 8320, 81517, 96028, 96001, 96078, 96054, 96059, 95992, 90654,
+    78818, 95978, 95990, 95981, 83949, 90471, 95948, 95946, 95947, 8292,
   ];
+  const expectedSlashedSids = [2326, 2333];
   for (const fid of [26618, 26620]) {
     const fn = readFnHeader(pairedRes.buffer, fid);
     assert.equal(fn.overflow, true, `fn[${fid}] must use LargeFuncHeader`);
     assert.ok(fn.bcOff >= bodyEnd, `fn[${fid}] bytecode must sit >= 0x248d70c`);
     if (fid === 26618) assert.ok(fn.lo >= bodyEnd, 'LFH[26618] must sit >= 0x248d70c');
     else assert.equal(fn.lo, 0x2253f38);
-    assert.equal(fn.bcSz, 527);
+    assert.equal(fn.bcSz, 746);
     assert.equal(fn.readCache, 2);
     const code = pairedRes.buffer.subarray(fn.bcOff, fn.bcOff + fn.bcSz);
     let pos = 3; // after LoadParam r0, 1
@@ -3076,10 +3078,25 @@ test(
         pos += 6;
       }
       assert.equal(code[pos], 212, `fn[${fid}] RPC check #${i} must use JStrictEqualLong (212)`);
-      assert.equal(pos + code.readInt32LE(pos + 1), 476, `fn[${fid}] JStrictEqualLong must jump to bypass@476`);
+      assert.equal(pos + code.readInt32LE(pos + 1), 695, `fn[${fid}] JStrictEqualLong must jump to bypass@695`);
       pos += 7;
     }
     assert.deepEqual(seenSids, expectedSids);
+    // "/" (sid 13486) + r0, then slashed RPC SID checks
+    assert.equal(code[pos], 144);
+    assert.equal(code.readUInt16LE(pos + 2), 13486);
+    assert.deepEqual([...code.subarray(pos + 4, pos + 8)], [30, 2, 2, 0]); // Add r2, r2, r0
+    pos += 8;
+    const seenSlashed = [];
+    for (let i = 0; i < expectedSlashedSids.length; i++) {
+      assert.equal(code[pos], 144);
+      seenSlashed.push(code.readUInt16LE(pos + 2));
+      pos += 4;
+      assert.equal(code[pos], 212, `fn[${fid}] slashed RPC check #${i} must use JStrictEqualLong (212)`);
+      assert.equal(pos + code.readInt32LE(pos + 1), 695, `fn[${fid}] slashed JStrictEqualLong must jump to bypass@695`);
+      pos += 7;
+    }
+    assert.deepEqual(seenSlashed, expectedSlashedSids);
     assert.equal(code[code.length - 1], 0x00);
     assert.equal(code[code.length - 2], 0x76); // Ret r0 at end of 51B bypass
   }

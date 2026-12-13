@@ -886,6 +886,7 @@ test('pinned 7891cb0 Host core installs turn-continuity wrappers cleanly and han
     const reliableDir = join(workSeed, 'reliable-core', 'v1');
     await cp(join(workSeed, 'release-reliability'), reliableDir, { recursive: true });
     await cp(join(workSeed, 'release-reliability', 'host-library-reliable.cjs'), join(workSeed, 'host-library-reliable.cjs'));
+    await cp(join(workSeed, 'release-reliability', 'sand-eval-library-reliable.cjs'), join(workSeed, 'sand-eval-library-reliable.cjs'));
     const require = createRequire(import.meta.url);
     const library = require(join(workSeed, 'host-library-reliable.cjs'));
     const core = await loadRecoveredHostCore(library, reliableDir);

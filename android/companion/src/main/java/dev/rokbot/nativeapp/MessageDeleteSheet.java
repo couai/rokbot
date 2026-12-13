@@ -291,6 +291,7 @@ final class MessageDeleteSheet {
         private int mCardHeightPx;
         private int mDesiredScrollBottomPad = 0;
         private int mLastSvTop = -1;
+        private int mPopoverRowExtentPx = -1;
         private boolean mAutoScrollDone = false;
         private ViewTreeObserver.OnPreDrawListener mPreDrawListener;
         private boolean mDetached = false;
@@ -319,11 +320,14 @@ final class MessageDeleteSheet {
         }
 
         void attach() {
-            mCard = buildSheetMenuCard();
-            int sideMargin = dp(16);
-            int availW = mInfo.sheetFrame.getWidth() > sideMargin * 2
-                    ? mInfo.sheetFrame.getWidth() - sideMargin * 2
-                    : Math.max(dp(240), mActivity.getResources().getDisplayMetrics().widthPixels - sideMargin * 2);
+            final boolean isPopover = mInfo.isFloatingPopover;
+            mCard = isPopover ? buildPopoverMenuSection() : buildSheetMenuCard();
+            int sideMargin = isPopover ? 0 : dp(16);
+            int availW = isPopover && mInfo.scrollView.getWidth() > dp(100)
+                    ? mInfo.scrollView.getWidth()
+                    : (mInfo.sheetFrame.getWidth() > sideMargin * 2
+                        ? mInfo.sheetFrame.getWidth() - sideMargin * 2
+                        : Math.max(dp(240), mActivity.getResources().getDisplayMetrics().widthPixels - sideMargin * 2));
             FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
                     availW, ViewGroup.LayoutParams.WRAP_CONTENT);
             lp.leftMargin = sideMargin;
@@ -337,14 +341,18 @@ final class MessageDeleteSheet {
             mCardHeightPx = mCard.getMeasuredHeight();
             mCard.layout(sideMargin, 0, sideMargin + availW, mCardHeightPx);
 
-            // Preserve 100% official vertical spacing on Emojis / Reply / Copy (zero row squishing).
-            int gapPx = dpf(12f);
-            if (mInfo.reportCardView != null && mInfo.reportCardView != mInfo.copyCardView) {
-                mInfo.reportCardView.setTranslationY(mOrigReportTy + mCardHeightPx + gapPx);
+            if (isPopover) {
+                mDesiredScrollBottomPad = mOrigScrollBottomPad + mCardHeightPx;
+            } else {
+                // Preserve 100% official vertical spacing on Emojis / Reply / Copy (zero row squishing).
+                int gapPx = dpf(12f);
+                if (mInfo.reportCardView != null && mInfo.reportCardView != mInfo.copyCardView) {
+                    mInfo.reportCardView.setTranslationY(mOrigReportTy + mCardHeightPx + gapPx);
+                }
+                int navBottom = resolveNavBarBottomInset(mActivity, mInfo.sheetFrame);
+                int extraScrollPad = Math.max(dpf(20f), navBottom + dpf(12f));
+                mDesiredScrollBottomPad = mOrigScrollBottomPad + mCardHeightPx + gapPx + extraScrollPad;
             }
-            int navBottom = resolveNavBarBottomInset(mActivity, mInfo.sheetFrame);
-            int extraScrollPad = Math.max(dpf(20f), navBottom + dpf(12f));
-            mDesiredScrollBottomPad = mOrigScrollBottomPad + mCardHeightPx + gapPx + extraScrollPad;
             mInfo.scrollView.setPadding(
                     mInfo.scrollView.getPaddingLeft(),
                     mInfo.scrollView.getPaddingTop(),
@@ -361,12 +369,14 @@ final class MessageDeleteSheet {
                 return true;
             };
             mInfo.sheetFrame.getViewTreeObserver().addOnPreDrawListener(mPreDrawListener);
-            mInfo.sheetFrame.postOnAnimation(this::ensureInitialCardVisible);
-            mInfo.sheetFrame.postDelayed(this::ensureInitialCardVisible, 80L);
-            mInfo.sheetFrame.postDelayed(this::ensureInitialCardVisible, 180L);
-            mInfo.sheetFrame.postDelayed(this::ensureInitialCardVisible, 300L);
-            mInfo.sheetFrame.postDelayed(this::ensureInitialCardVisible, 450L);
-            mInfo.sheetFrame.postDelayed(this::ensureInitialCardVisible, 620L);
+            if (!isPopover) {
+                mInfo.sheetFrame.postOnAnimation(this::ensureInitialCardVisible);
+                mInfo.sheetFrame.postDelayed(this::ensureInitialCardVisible, 80L);
+                mInfo.sheetFrame.postDelayed(this::ensureInitialCardVisible, 180L);
+                mInfo.sheetFrame.postDelayed(this::ensureInitialCardVisible, 300L);
+                mInfo.sheetFrame.postDelayed(this::ensureInitialCardVisible, 450L);
+                mInfo.sheetFrame.postDelayed(this::ensureInitialCardVisible, 620L);
+            }
         }
 
         private void ensureInitialCardVisible() {
@@ -424,6 +434,79 @@ final class MessageDeleteSheet {
             });
         }
 
+        private static boolean isRenderVisible(View v, View stopAncestor) {
+            if (v == null || !v.isShown()) return false;
+            Rect vis = new Rect();
+            if (!v.getGlobalVisibleRect(vis) || vis.isEmpty()) return false;
+            float alpha = 1f;
+            View cur = v;
+            for (int i = 0; cur != null && i < 16; i++) {
+                if (cur.getVisibility() != View.VISIBLE) return false;
+                alpha *= cur.getAlpha();
+                if (alpha <= 0.05f) return false;
+                if (Math.abs(cur.getScaleX()) <= 0.05f || Math.abs(cur.getScaleY()) <= 0.05f) return false;
+                Rect cb = cur.getClipBounds();
+                if (cb != null && cb.isEmpty()) return false;
+                if (cur == stopAncestor) break;
+                android.view.ViewParent p = cur.getParent();
+                cur = p instanceof View ? (View) p : null;
+            }
+            return true;
+        }
+
+        private int findPopoverLastRowScreenBottom(ViewGroup contentView) {
+            if (contentView == null) return 0;
+            int maxBottom = 0;
+            int maxHeightLimit = dpf(96f);
+            int fallbackPad = dpf(10f);
+            java.util.ArrayDeque<View> queue = new java.util.ArrayDeque<>();
+            java.util.ArrayDeque<Integer> depths = new java.util.ArrayDeque<>();
+            queue.add(contentView);
+            depths.add(0);
+            int visited = 0;
+            while (!queue.isEmpty() && visited < 200) {
+                View cur = queue.poll();
+                int depth = depths.poll();
+                visited++;
+                if (cur == null || cur.getHeight() <= 0 || !isRenderVisible(cur, contentView)) {
+                    continue;
+                }
+                if (cur instanceof TextView) {
+                    CharSequence text = ((TextView) cur).getText();
+                    if (text != null && text.length() > 0) {
+                        android.view.ViewParent parent = cur.getParent();
+                        if (parent instanceof View) {
+                            View pv = (View) parent;
+                            if (pv.getHeight() > 0 && pv.getHeight() <= maxHeightLimit
+                                    && isRenderVisible(pv, contentView)) {
+                                Rect pr = MessageDeleteHelper.getTransformedScreenRect(pv);
+                                if (pr != null) {
+                                    maxBottom = Math.max(maxBottom, pr.bottom);
+                                    continue;
+                                }
+                            }
+                        }
+                        Rect tr = MessageDeleteHelper.getTransformedScreenRect(cur);
+                        if (tr != null) {
+                            maxBottom = Math.max(maxBottom, tr.bottom + fallbackPad);
+                        }
+                    }
+                    continue;
+                }
+                if (cur instanceof ViewGroup && depth < 10) {
+                    ViewGroup vg = (ViewGroup) cur;
+                    for (int i = 0; i < vg.getChildCount(); i++) {
+                        View ch = vg.getChildAt(i);
+                        if (ch != null) {
+                            queue.add(ch);
+                            depths.add(depth + 1);
+                        }
+                    }
+                }
+            }
+            return maxBottom;
+        }
+
         void syncPositions() {
             if (mDetached || mCard == null || mCard.getParent() != mInfo.sheetFrame) return;
             if (mDesiredScrollBottomPad > 0 && mInfo.scrollView != null
@@ -433,6 +516,55 @@ final class MessageDeleteSheet {
                         mInfo.scrollView.getPaddingTop(),
                         mInfo.scrollView.getPaddingRight(),
                         mDesiredScrollBottomPad);
+            }
+            if (mInfo.isFloatingPopover) {
+                int svW = mInfo.scrollView != null ? mInfo.scrollView.getWidth() : 0;
+                int svH = mInfo.scrollView != null ? mInfo.scrollView.getHeight() : 0;
+                if (svW <= dp(100) || svH <= dp(60)) {
+                    mCard.setVisibility(View.INVISIBLE);
+                    return;
+                }
+                int[] svLoc = new int[2];
+                int[] sfLoc = new int[2];
+                mInfo.scrollView.getLocationOnScreen(svLoc);
+                mInfo.sheetFrame.getLocationOnScreen(sfLoc);
+                int svLeft = svLoc[0] - sfLoc[0];
+                int svTop = svLoc[1] - sfLoc[1];
+                if (mCard.getWidth() != svW || mCard.getMeasuredHeight() != mCardHeightPx || mCard.getLeft() != svLeft) {
+                    FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) mCard.getLayoutParams();
+                    if (lp != null) {
+                        lp.width = svW;
+                        lp.leftMargin = svLeft;
+                        lp.rightMargin = 0;
+                        mCard.setLayoutParams(lp);
+                    }
+                    mCard.measure(
+                            View.MeasureSpec.makeMeasureSpec(svW, View.MeasureSpec.EXACTLY),
+                            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+                    mCardHeightPx = mCard.getMeasuredHeight();
+                    mCard.layout(svLeft, 0, svLeft + svW, mCardHeightPx);
+                    mDesiredScrollBottomPad = mOrigScrollBottomPad + mCardHeightPx;
+                }
+                int lastRowScreenBottom = findPopoverLastRowScreenBottom(mInfo.contentView);
+                int scrollY = mInfo.scrollView.getScrollY();
+                if (lastRowScreenBottom > 0) {
+                    mPopoverRowExtentPx = (lastRowScreenBottom - svLoc[1]) + scrollY;
+                }
+                float targetY = mPopoverRowExtentPx > 0
+                        ? (svTop + mPopoverRowExtentPx - scrollY)
+                        : (svTop + mInfo.contentView.getHeight() - scrollY);
+                if (Math.abs(mCard.getTranslationY() - targetY) >= 0.5f) {
+                    mCard.setTranslationY(targetY);
+                }
+                int visTop = Math.max(0, Math.round(svTop - targetY));
+                int visBottom = Math.min(mCardHeightPx, Math.round((svTop + svH) - targetY));
+                if (visBottom <= visTop + dp(4)) {
+                    mCard.setVisibility(View.INVISIBLE);
+                } else {
+                    mCard.setVisibility(View.VISIBLE);
+                    mCard.setClipBounds(new Rect(0, visTop, svW, visBottom));
+                }
+                return;
             }
             View anchor = mInfo.copyCardView != null
                     ? mInfo.copyCardView
@@ -501,6 +633,45 @@ final class MessageDeleteSheet {
             mCard = null;
         }
 
+        private LinearLayout buildPopoverMenuSection() {
+            LinearLayout card = new LinearLayout(mActivity);
+            card.setTag(TAG_SHEET_CARD);
+            card.setContentDescription(TAG_SHEET_CARD);
+            card.setOrientation(LinearLayout.VERTICAL);
+            card.setBackgroundColor(Color.TRANSPARENT);
+            card.setClickable(true);
+            card.setPadding(0, dpf(4f), 0, dpf(8f));
+
+            View divider = new View(mActivity);
+            divider.setBackgroundColor(mPalette.dark ? 0x1FFFFFFF : 0x14000000);
+            LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, Math.round(0.75f * mDensity)));
+            dlp.leftMargin = dpf(24f);
+            dlp.rightMargin = dpf(24f);
+            dlp.topMargin = dpf(2f);
+            dlp.bottomMargin = dpf(6f);
+            divider.setLayoutParams(dlp);
+            card.addView(divider);
+
+            card.addView(makeCardRow(
+                    "msg_delete_multi",
+                    ICON_LIST_CHECKS,
+                    GlyphDrawable.MULTI,
+                    Localize.t(mActivity, "多选", "Select"),
+                    mPalette.textPrimary,
+                    () -> onSelectMultiClicked(),
+                    true));
+            card.addView(makeCardRow(
+                    "msg_delete_single",
+                    ICON_TRASH,
+                    GlyphDrawable.TRASH,
+                    Localize.t(mActivity, "删除", "Delete"),
+                    sandDangerColor(mPalette),
+                    () -> onDeleteSingleClicked(),
+                    true));
+            return card;
+        }
+
         private LinearLayout buildSheetMenuCard() {
             int cardColor = mInfo.cardBgColor != 0
                     ? mInfo.cardBgColor
@@ -522,7 +693,8 @@ final class MessageDeleteSheet {
                     GlyphDrawable.MULTI,
                     Localize.t(mActivity, "多选", "Select"),
                     mPalette.textPrimary,
-                    () -> onSelectMultiClicked());
+                    () -> onSelectMultiClicked(),
+                    false);
             card.addView(multiRow);
 
             // Hairline divider inset matching sibling Reply/Copy cards
@@ -541,19 +713,24 @@ final class MessageDeleteSheet {
                     GlyphDrawable.TRASH,
                     Localize.t(mActivity, "删除", "Delete"),
                     sandDangerColor(mPalette),
-                    () -> onDeleteSingleClicked());
+                    () -> onDeleteSingleClicked(),
+                    false);
             card.addView(deleteRow);
 
             return card;
         }
 
-        private LinearLayout makeCardRow(String contentDesc, String fontGlyph, int glyphKind, String label, int tint, Runnable onClick) {
+        private LinearLayout makeCardRow(String contentDesc, String fontGlyph, int glyphKind, String label, int tint, Runnable onClick, boolean compactPopover) {
             LinearLayout row = new LinearLayout(mActivity);
             row.setContentDescription(contentDesc);
             row.setOrientation(LinearLayout.HORIZONTAL);
             row.setGravity(Gravity.CENTER_VERTICAL);
-            row.setMinimumHeight(dpf(52f));
-            row.setPadding(dpf(20.6f), dpf(10f), dpf(20.6f), dpf(10f));
+            row.setMinimumHeight(dpf(compactPopover ? 44f : 52f));
+            if (compactPopover) {
+                row.setPadding(dpf(25f), dpf(8f), dpf(20f), dpf(8f));
+            } else {
+                row.setPadding(dpf(20.6f), dpf(10f), dpf(20.6f), dpf(10f));
+            }
             row.setClickable(true);
             row.setFocusable(true);
             row.setOnTouchListener((v, ev) -> {

@@ -1,5 +1,5 @@
-// RokBot canvases in the desktop and web renderer (appended to the original 1.7.0 app module;
-// Z, Q, fg and ib are its React, JSX runtime, ReactDOM and Bot-details section component).
+// RokBot canvases in the desktop and web renderer (appended to the original 1.11.1 app module;
+// Z, $, yh and BY are its React, JSX runtime, ReactDOM and Bot-details section component).
 //
 // Modeled on the official Pages UI of 1.7.0, which only serves cloud canvases:
 // - a canvas link in chat (`<host>/canvas/app/<id>`, what WriteCanvas hands the model) renders as a
@@ -333,9 +333,9 @@ const ROK_CANVAS_ICONS = {
 
 function RokCanvasIcon({ name, size = 16, strokeWidth = 1.4 }) {
   const dots = name === 'more';
-  return Q.jsx('svg', {
+  return $.jsx('svg', {
     className: 'rok-cv-icon', width: size, height: size, viewBox: '0 0 16 16', fill: 'none', 'aria-hidden': 'true',
-    children: Q.jsx('path', { d: ROK_CANVAS_ICONS[name] ?? ROK_CANVAS_ICONS.page, stroke: 'currentColor', strokeWidth: dots ? 2.4 : strokeWidth,
+    children: $.jsx('path', { d: ROK_CANVAS_ICONS[name] ?? ROK_CANVAS_ICONS.page, stroke: 'currentColor', strokeWidth: dots ? 2.4 : strokeWidth,
       strokeLinecap: 'round', strokeLinejoin: 'round' }),
   });
 }
@@ -346,7 +346,7 @@ function rokCanvasVisibilityLabel(visibility) {
 
 function rokCanvasPortal(node) {
   const container = globalThis.document?.body ?? null;
-  return container && typeof fg?.createPortal === 'function' ? fg.createPortal(node, container) : node;
+  return container && typeof yh?.createPortal === 'function' ? yh.createPortal(node, container) : node;
 }
 
 // --- Chat card -----------------------------------------------------------------------------------
@@ -370,7 +370,7 @@ function RokCanvasLinkCard(props) {
   const sub = deleted
     ? rokCanvasText('画布已删除', 'Canvas deleted')
     : canvas ? `${rokCanvasText('画布', 'Canvas')} · ${rokCanvasVisibilityLabel(canvas.visibility)}` : rokCanvasText('画布', 'Canvas');
-  return Q.jsxs('span', {
+  return $.jsxs('span', {
     className: `rok-cv-card${deleted ? ' rok-cv-card--deleted' : ''}`,
     role: deleted ? undefined : 'button',
     tabIndex: deleted ? undefined : 0,
@@ -379,20 +379,20 @@ function RokCanvasLinkCard(props) {
     onClick: open,
     onKeyDown: event => { if (event.key === 'Enter' || event.key === ' ') open(event); },
     children: [
-      Q.jsx('span', { className: 'rok-cv-card__thumb', 'aria-hidden': 'true', children:
+      $.jsx('span', { className: 'rok-cv-card__thumb', 'aria-hidden': 'true', children:
         canvas && !deleted
-          ? Q.jsxs(Q.Fragment, { children: [
-            Q.jsx('iframe', { src: rokCanvasFrameUrl(id, canvas.version), title: title, tabIndex: -1, loading: 'lazy', sandbox: 'allow-scripts', scrolling: 'no', referrerPolicy: 'no-referrer' }),
-            Q.jsx('span', { className: 'rok-cv-card__shade' }),
+          ? $.jsxs($.Fragment, { children: [
+            $.jsx('iframe', { src: rokCanvasFrameUrl(id, canvas.version), title: title, tabIndex: -1, loading: 'lazy', sandbox: 'allow-scripts', scrolling: 'no', referrerPolicy: 'no-referrer' }),
+            $.jsx('span', { className: 'rok-cv-card__shade' }),
           ] })
-          : Q.jsxs('span', { className: 'rok-cv-skel', 'aria-label': loading ? rokCanvasText('正在加载画布…', 'Loading canvas…') : undefined,
-            children: [Q.jsx('i', {}), Q.jsx('i', {}), Q.jsx('i', {}), Q.jsx('i', {})] }) }),
-      Q.jsxs('span', { className: 'rok-cv-card__foot', children: [
-        Q.jsx('span', { className: 'rok-cv-glyph', children: Q.jsx(RokCanvasIcon, { name: 'page' }) }),
-        Q.jsxs('span', { className: 'rok-cv-card__text', children: [
-          Q.jsx('span', { className: 'rok-cv-card__title', children: title }),
-          Q.jsxs('span', { className: 'rok-cv-card__sub', children: [
-            canvas && !deleted ? Q.jsx(RokCanvasIcon, { name: canvas.visibility === 'public' ? 'globe' : 'lock', size: 12 }) : null,
+          : $.jsxs('span', { className: 'rok-cv-skel', 'aria-label': loading ? rokCanvasText('正在加载画布…', 'Loading canvas…') : undefined,
+            children: [$.jsx('i', {}), $.jsx('i', {}), $.jsx('i', {}), $.jsx('i', {})] }) }),
+      $.jsxs('span', { className: 'rok-cv-card__foot', children: [
+        $.jsx('span', { className: 'rok-cv-glyph', children: $.jsx(RokCanvasIcon, { name: 'page' }) }),
+        $.jsxs('span', { className: 'rok-cv-card__text', children: [
+          $.jsx('span', { className: 'rok-cv-card__title', children: title }),
+          $.jsxs('span', { className: 'rok-cv-card__sub', children: [
+            canvas && !deleted ? $.jsx(RokCanvasIcon, { name: canvas.visibility === 'public' ? 'globe' : 'lock', size: 12 }) : null,
             sub,
           ] }),
         ] }),
@@ -408,7 +408,7 @@ function RokCanvasStageHost() {
   const stage = rokCanvasStage();
   const state = Z.useSyncExternalStore(stage.subscribe, stage.get, stage.get);
   if (!state) return null;
-  return rokCanvasPortal(Q.jsx(RokCanvasStage, { state }, `${state.id}:${state.openedAt}`));
+  return rokCanvasPortal($.jsx(RokCanvasStage, { state }, `${state.id}:${state.openedAt}`));
 }
 
 function RokCanvasStage({ state }) {
@@ -434,38 +434,38 @@ function RokCanvasStage({ state }) {
   const refresh = () => { setReload(n => n + 1); void store.load(state.id, { force: true }); };
   const missing = entry?.status === 'missing';
   const failed = entry?.status === 'failed' && !canvas;
-  return Q.jsxs('div', {
+  return $.jsxs('div', {
     className: 'rok-cv-stage', role: 'dialog', 'aria-modal': 'true', 'aria-label': title, 'data-rok-canvas-stage': state.id,
     children: [
-      Q.jsxs('header', { className: 'rok-cv-stage__bar', children: [
-        Q.jsxs('button', { ref: backButton, type: 'button', className: 'rok-cv-btn', onClick: () => rokCanvasStage().close(),
+      $.jsxs('header', { className: 'rok-cv-stage__bar', children: [
+        $.jsxs('button', { ref: backButton, type: 'button', className: 'rok-cv-btn', onClick: () => rokCanvasStage().close(),
           'aria-label': rokCanvasText('返回聊天', 'Back to chat'),
-          children: [Q.jsx(RokCanvasIcon, { name: 'back' }), Q.jsx('span', { className: 'rok-cv-btn__label', children: rokCanvasText('返回聊天', 'Back to chat') })] }),
-        Q.jsxs('div', { className: 'rok-cv-stage__title', children: [
-          Q.jsx('span', { className: 'rok-cv-glyph', children: Q.jsx(RokCanvasIcon, { name: 'page' }) }),
-          Q.jsx('span', { className: 'rok-cv-stage__name', title, children: title }),
-          canvas ? Q.jsxs('span', { className: `rok-cv-pill${canvas.visibility === 'public' ? ' rok-cv-pill--public' : ''}`, children: [
-            Q.jsx(RokCanvasIcon, { name: canvas.visibility === 'public' ? 'globe' : 'lock', size: 12 }), rokCanvasVisibilityLabel(canvas.visibility)] }) : null,
-          canvas ? Q.jsx('span', { className: 'rok-cv-stage__meta', title: rokCanvasFullTime(canvas.updatedAtMs),
+          children: [$.jsx(RokCanvasIcon, { name: 'back' }), $.jsx('span', { className: 'rok-cv-btn__label', children: rokCanvasText('返回聊天', 'Back to chat') })] }),
+        $.jsxs('div', { className: 'rok-cv-stage__title', children: [
+          $.jsx('span', { className: 'rok-cv-glyph', children: $.jsx(RokCanvasIcon, { name: 'page' }) }),
+          $.jsx('span', { className: 'rok-cv-stage__name', title, children: title }),
+          canvas ? $.jsxs('span', { className: `rok-cv-pill${canvas.visibility === 'public' ? ' rok-cv-pill--public' : ''}`, children: [
+            $.jsx(RokCanvasIcon, { name: canvas.visibility === 'public' ? 'globe' : 'lock', size: 12 }), rokCanvasVisibilityLabel(canvas.visibility)] }) : null,
+          canvas ? $.jsx('span', { className: 'rok-cv-stage__meta', title: rokCanvasFullTime(canvas.updatedAtMs),
             children: rokCanvasText(`第 ${canvas.version} 版 · 更新于 ${rokCanvasTime(canvas.updatedAtMs)}`, `Version ${canvas.version} · Updated ${rokCanvasTime(canvas.updatedAtMs)}`) }) : null,
         ] }),
-        Q.jsx('button', { type: 'button', className: 'rok-cv-btn rok-cv-btn--icon', onClick: refresh, disabled: missing,
-          'aria-label': rokCanvasText('刷新', 'Refresh'), title: rokCanvasText('刷新', 'Refresh'), children: Q.jsx(RokCanvasIcon, { name: 'refresh' }) }),
-        Q.jsxs('button', { ref: shareButton, type: 'button', className: 'rok-cv-btn rok-cv-btn--outline', disabled: !canvas || missing,
+        $.jsx('button', { type: 'button', className: 'rok-cv-btn rok-cv-btn--icon', onClick: refresh, disabled: missing,
+          'aria-label': rokCanvasText('刷新', 'Refresh'), title: rokCanvasText('刷新', 'Refresh'), children: $.jsx(RokCanvasIcon, { name: 'refresh' }) }),
+        $.jsxs('button', { ref: shareButton, type: 'button', className: 'rok-cv-btn rok-cv-btn--outline', disabled: !canvas || missing,
           'aria-haspopup': 'dialog', 'aria-expanded': sharing ? 'true' : 'false', onClick: () => setSharing(open => !open),
           'aria-label': rokCanvasText('分享', 'Share'),
-          children: [Q.jsx(RokCanvasIcon, { name: 'share' }), Q.jsx('span', { className: 'rok-cv-btn__label', children: rokCanvasText('分享', 'Share') })] }),
-        Q.jsx('button', { type: 'button', className: 'rok-cv-btn rok-cv-btn--icon', onClick: () => rokCanvasStage().close(),
-          'aria-label': rokCanvasText('关闭', 'Close'), title: rokCanvasText('关闭', 'Close'), children: Q.jsx(RokCanvasIcon, { name: 'close' }) }),
+          children: [$.jsx(RokCanvasIcon, { name: 'share' }), $.jsx('span', { className: 'rok-cv-btn__label', children: rokCanvasText('分享', 'Share') })] }),
+        $.jsx('button', { type: 'button', className: 'rok-cv-btn rok-cv-btn--icon', onClick: () => rokCanvasStage().close(),
+          'aria-label': rokCanvasText('关闭', 'Close'), title: rokCanvasText('关闭', 'Close'), children: $.jsx(RokCanvasIcon, { name: 'close' }) }),
       ] }),
-      Q.jsx('div', { className: 'rok-cv-stage__body', children:
-        missing ? Q.jsx('div', { className: 'rok-cv-stage__empty', children: rokCanvasText('这个画布已被删除，或者不在当前连接的 Host 上。', 'This canvas was deleted or is not on the connected Host.') })
-        : failed ? Q.jsx('div', { className: 'rok-cv-stage__empty', children: Q.jsxs('div', { children: [
-          Q.jsx('p', { style: { margin: '0 0 12px' }, children: rokCanvasText('无法打开画布。', 'Could not open the canvas.') }),
-          Q.jsx('button', { type: 'button', className: 'rok-cv-btn rok-cv-btn--outline', onClick: refresh, children: rokCanvasText('重试', 'Retry') })] }) })
-        : Q.jsx('iframe', { key: reload, src: rokCanvasFrameUrl(state.id, `${canvas?.version ?? 0}.${reload}`), title,
+      $.jsx('div', { className: 'rok-cv-stage__body', children:
+        missing ? $.jsx('div', { className: 'rok-cv-stage__empty', children: rokCanvasText('这个画布已被删除，或者不在当前连接的 Host 上。', 'This canvas was deleted or is not on the connected Host.') })
+        : failed ? $.jsx('div', { className: 'rok-cv-stage__empty', children: $.jsxs('div', { children: [
+          $.jsx('p', { style: { margin: '0 0 12px' }, children: rokCanvasText('无法打开画布。', 'Could not open the canvas.') }),
+          $.jsx('button', { type: 'button', className: 'rok-cv-btn rok-cv-btn--outline', onClick: refresh, children: rokCanvasText('重试', 'Retry') })] }) })
+        : $.jsx('iframe', { key: reload, src: rokCanvasFrameUrl(state.id, `${canvas?.version ?? 0}.${reload}`), title,
           sandbox: 'allow-scripts allow-modals allow-downloads', referrerPolicy: 'no-referrer', allow: '' }) }),
-      sharing && canvas ? Q.jsx(RokCanvasSharePopover, { canvas, anchor: shareButton, onClose: () => setSharing(false) }) : null,
+      sharing && canvas ? $.jsx(RokCanvasSharePopover, { canvas, anchor: shareButton, onClose: () => setSharing(false) }) : null,
     ],
   });
 }
@@ -545,48 +545,48 @@ function RokCanvasSharePopover({ canvas, anchor, onClose }) {
     setCopied(ok ? 'ok' : 'failed');
     setTimeout(() => setCopied(null), 1800);
   };
-  return Q.jsxs('div', {
+  return $.jsxs('div', {
     ref, className: 'rok-cv-pop', role: 'dialog', 'aria-label': rokCanvasText('分享画布', 'Share canvas'), 'data-rok-canvas-share': canvas.id,
     style: place,
     onKeyDown: event => { if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); onClose(); (anchor?.current ?? anchor)?.focus?.(); } },
     children: [
-      Q.jsx('h2', { className: 'rok-cv-pop__title', title: canvas.title, children: rokCanvasText(`分享“${canvas.title}”`, `Share “${canvas.title}”`) }),
-      Q.jsx('p', { className: 'rok-cv-pop__label', children: rokCanvasText('谁可以访问', 'Who can access') }),
-      Q.jsxs('div', { className: `rok-cv-access${isPublic ? ' rok-cv-access--public' : ''}`, children: [
-        Q.jsx('span', { className: 'rok-cv-access__icon', children: Q.jsx(RokCanvasIcon, { name: isPublic ? 'globe' : 'lock', size: 18 }) }),
-        Q.jsxs('span', { className: 'rok-cv-access__text', children: [
-          Q.jsx('span', { className: 'rok-cv-access__name', id: `rok-cv-access-${canvas.id}`, children: rokCanvasText('公开访问', 'Public access') }),
-          Q.jsx('span', { className: 'rok-cv-access__desc', children: pending === 'visibility'
+      $.jsx('h2', { className: 'rok-cv-pop__title', title: canvas.title, children: rokCanvasText(`分享“${canvas.title}”`, `Share “${canvas.title}”`) }),
+      $.jsx('p', { className: 'rok-cv-pop__label', children: rokCanvasText('谁可以访问', 'Who can access') }),
+      $.jsxs('div', { className: `rok-cv-access${isPublic ? ' rok-cv-access--public' : ''}`, children: [
+        $.jsx('span', { className: 'rok-cv-access__icon', children: $.jsx(RokCanvasIcon, { name: isPublic ? 'globe' : 'lock', size: 18 }) }),
+        $.jsxs('span', { className: 'rok-cv-access__text', children: [
+          $.jsx('span', { className: 'rok-cv-access__name', id: `rok-cv-access-${canvas.id}`, children: rokCanvasText('公开访问', 'Public access') }),
+          $.jsx('span', { className: 'rok-cv-access__desc', children: pending === 'visibility'
             ? rokCanvasText('正在更新…', 'Updating…')
             : isPublic ? rokCanvasText('知道链接的任何人 · 无需登录', 'Anyone with the link · No sign-in needed')
               : rokCanvasText('仅你可见 · 只能在已登录的 RokBot 中打开', 'Private to you · Opens only in signed-in RokBot apps') }),
         ] }),
-        Q.jsx('button', { type: 'button', role: 'switch', className: 'rok-cv-switch', 'aria-checked': isPublic ? 'true' : 'false',
+        $.jsx('button', { type: 'button', role: 'switch', className: 'rok-cv-switch', 'aria-checked': isPublic ? 'true' : 'false',
           'aria-labelledby': `rok-cv-access-${canvas.id}`, disabled: pending !== null, onClick: toggle }),
       ] }),
-      isPublic && canvas.publicUrl ? Q.jsxs(Q.Fragment, { children: [
-        Q.jsxs('div', { className: 'rok-cv-link', title: canvas.publicUrl, children: [Q.jsx(RokCanvasIcon, { name: 'globe', size: 14 }), Q.jsx('span', { children: canvas.publicUrl })] }),
-        Q.jsxs('div', { className: 'rok-cv-pop__actions', children: [
-          Q.jsxs('button', { type: 'button', className: 'rok-cv-btn rok-cv-btn--primary rok-cv-btn--sm', onClick: copy, disabled: pending !== null,
-            children: [Q.jsx(RokCanvasIcon, { name: copied === 'ok' ? 'check' : 'copy', size: 14 }),
+      isPublic && canvas.publicUrl ? $.jsxs($.Fragment, { children: [
+        $.jsxs('div', { className: 'rok-cv-link', title: canvas.publicUrl, children: [$.jsx(RokCanvasIcon, { name: 'globe', size: 14 }), $.jsx('span', { children: canvas.publicUrl })] }),
+        $.jsxs('div', { className: 'rok-cv-pop__actions', children: [
+          $.jsxs('button', { type: 'button', className: 'rok-cv-btn rok-cv-btn--primary rok-cv-btn--sm', onClick: copy, disabled: pending !== null,
+            children: [$.jsx(RokCanvasIcon, { name: copied === 'ok' ? 'check' : 'copy', size: 14 }),
               copied === 'ok' ? rokCanvasText('已复制', 'Copied') : copied === 'failed' ? rokCanvasText('复制失败', 'Failed to copy link') : rokCanvasText('复制链接', 'Copy link')] }),
-          Q.jsxs('button', { type: 'button', className: 'rok-cv-btn rok-cv-btn--outline rok-cv-btn--sm', onClick: () => rokCanvasOpenExternal(canvas.publicUrl), disabled: pending !== null,
-            children: [Q.jsx(RokCanvasIcon, { name: 'external', size: 14 }), rokCanvasText('在浏览器中打开', 'Open in browser')] }),
-          Q.jsxs('button', { type: 'button', className: 'rok-cv-btn rok-cv-btn--outline rok-cv-btn--sm', onClick: () => setConfirmRegenerate(true), disabled: pending !== null || confirmRegenerate,
-            children: [Q.jsx(RokCanvasIcon, { name: 'rotate', size: 14 }), rokCanvasText('重新生成链接', 'Regenerate link')] }),
+          $.jsxs('button', { type: 'button', className: 'rok-cv-btn rok-cv-btn--outline rok-cv-btn--sm', onClick: () => rokCanvasOpenExternal(canvas.publicUrl), disabled: pending !== null,
+            children: [$.jsx(RokCanvasIcon, { name: 'external', size: 14 }), rokCanvasText('在浏览器中打开', 'Open in browser')] }),
+          $.jsxs('button', { type: 'button', className: 'rok-cv-btn rok-cv-btn--outline rok-cv-btn--sm', onClick: () => setConfirmRegenerate(true), disabled: pending !== null || confirmRegenerate,
+            children: [$.jsx(RokCanvasIcon, { name: 'rotate', size: 14 }), rokCanvasText('重新生成链接', 'Regenerate link')] }),
         ] }),
-        confirmRegenerate ? Q.jsxs('div', { className: 'rok-cv-confirm', role: 'alert', children: [
+        confirmRegenerate ? $.jsxs('div', { className: 'rok-cv-confirm', role: 'alert', children: [
           rokCanvasText('生成新链接后，旧链接会立即失效，已经发出去的旧链接将无法再打开。', 'The old link stops working right away; anyone holding it can no longer open the canvas.'),
-          Q.jsxs('div', { children: [
-            Q.jsx('button', { type: 'button', className: 'rok-cv-btn rok-cv-btn--danger rok-cv-btn--sm', onClick: regenerate, disabled: pending !== null,
+          $.jsxs('div', { children: [
+            $.jsx('button', { type: 'button', className: 'rok-cv-btn rok-cv-btn--danger rok-cv-btn--sm', onClick: regenerate, disabled: pending !== null,
               children: pending === 'link' ? rokCanvasText('正在生成…', 'Regenerating…') : rokCanvasText('生成新链接', 'Regenerate') }),
-            Q.jsx('button', { type: 'button', className: 'rok-cv-btn rok-cv-btn--outline rok-cv-btn--sm', onClick: () => setConfirmRegenerate(false), disabled: pending !== null,
+            $.jsx('button', { type: 'button', className: 'rok-cv-btn rok-cv-btn--outline rok-cv-btn--sm', onClick: () => setConfirmRegenerate(false), disabled: pending !== null,
               children: rokCanvasText('取消', 'Cancel') }),
           ] }),
         ] }) : null,
-      ] }) : Q.jsx('p', { className: 'rok-cv-note', children: rokCanvasText('开启后会生成一个公开链接，拿到链接的人无需登录即可查看。关闭后该链接立即失效。',
+      ] }) : $.jsx('p', { className: 'rok-cv-note', children: rokCanvasText('开启后会生成一个公开链接，拿到链接的人无需登录即可查看。关闭后该链接立即失效。',
         'Turning this on creates a public link anyone can open without signing in. Turning it off disables the link right away.') }),
-      error ? Q.jsx('p', { className: 'rok-cv-note rok-cv-note--error', role: 'alert', children: error }) : null,
+      error ? $.jsx('p', { className: 'rok-cv-note rok-cv-note--error', role: 'alert', children: error }) : null,
     ],
   });
 }
@@ -615,55 +615,55 @@ function RokBotCanvasSection({ agentId, headingId }) {
   const list = store.list(agentId);
   const canvases = list?.canvases ?? [];
   const shown = expanded ? canvases : canvases.slice(0, ROK_CANVAS_SECTION_PAGE);
-  const Section = typeof ib === 'function' ? ib : ({ heading, headingId: id, children }) => Q.jsxs('section', { children: [Q.jsx('div', { id, children: heading }), children] });
+  const Section = typeof BY === 'function' ? BY : ({ heading, headingId: id, children }) => $.jsxs('section', { children: [$.jsx('div', { id, children: heading }), children] });
   let body;
-  if (!list || (list.status === 'loading' && canvases.length === 0)) body = Q.jsx('p', { className: 'rok-cv-section__empty', children: rokCanvasText('正在加载…', 'Loading…') });
-  else if (list.status === 'failed' && canvases.length === 0) body = Q.jsxs('p', { className: 'rok-cv-section__empty', children: [rokCanvasText('无法加载画布。', 'Couldn’t load canvases. '),
-    Q.jsx('button', { type: 'button', className: 'rok-cv-btn rok-cv-btn--sm', onClick: () => store.loadList(agentId), children: rokCanvasText('重试', 'Retry') })] });
-  else if (canvases.length === 0) body = Q.jsx('p', { className: 'rok-cv-section__empty', children: rokCanvasText('这个 Bot 创建的画布会显示在这里。', 'Canvases this Bot makes show up here.') });
-  else body = Q.jsxs(Q.Fragment, { children: [
-    Q.jsx('ul', { className: 'rok-cv-section__list', 'aria-labelledby': headingId, children: shown.map(canvas => Q.jsx(RokBotCanvasRow, {
+  if (!list || (list.status === 'loading' && canvases.length === 0)) body = $.jsx('p', { className: 'rok-cv-section__empty', children: rokCanvasText('正在加载…', 'Loading…') });
+  else if (list.status === 'failed' && canvases.length === 0) body = $.jsxs('p', { className: 'rok-cv-section__empty', children: [rokCanvasText('无法加载画布。', 'Couldn’t load canvases. '),
+    $.jsx('button', { type: 'button', className: 'rok-cv-btn rok-cv-btn--sm', onClick: () => store.loadList(agentId), children: rokCanvasText('重试', 'Retry') })] });
+  else if (canvases.length === 0) body = $.jsx('p', { className: 'rok-cv-section__empty', children: rokCanvasText('这个 Bot 创建的画布会显示在这里。', 'Canvases this Bot makes show up here.') });
+  else body = $.jsxs($.Fragment, { children: [
+    $.jsx('ul', { className: 'rok-cv-section__list', 'aria-labelledby': headingId, children: shown.map(canvas => $.jsx(RokBotCanvasRow, {
       canvas, menuOpen: menu?.id === canvas.id,
       onMenu: button => setMenu(current => current?.id === canvas.id ? null : { id: canvas.id, button }),
     }, canvas.id)) }),
-    canvases.length > ROK_CANVAS_SECTION_PAGE ? Q.jsx('button', { type: 'button', className: 'rok-cv-btn rok-cv-btn--sm rok-cv-section__more', onClick: () => setExpanded(v => !v),
+    canvases.length > ROK_CANVAS_SECTION_PAGE ? $.jsx('button', { type: 'button', className: 'rok-cv-btn rok-cv-btn--sm rok-cv-section__more', onClick: () => setExpanded(v => !v),
       children: expanded ? rokCanvasText('收起', 'Show less') : rokCanvasText(`显示全部 ${canvases.length} 个`, `Show all ${canvases.length}`) }) : null,
   ] });
   const menuCanvas = menu ? canvases.find(item => item.id === menu.id) : null;
   const sharingCanvas = sharing ? (store.item(sharing.id)?.canvas ?? canvases.find(item => item.id === sharing.id)) : null;
-  return Q.jsxs(Q.Fragment, { children: [
-    Q.jsx(Section, { heading: rokCanvasText('画布', 'Canvases'), headingId, children: Q.jsx('div', { className: 'rok-cv-section', 'data-rok-bot-canvases': agentId, children: body }) }),
-    menuCanvas ? rokCanvasPortal(Q.jsx(RokCanvasRowMenu, { canvas: menuCanvas, anchor: menu.button, onClose: () => setMenu(null),
+  return $.jsxs($.Fragment, { children: [
+    $.jsx(Section, { heading: rokCanvasText('画布', 'Canvases'), headingId, children: $.jsx('div', { className: 'rok-cv-section', 'data-rok-bot-canvases': agentId, children: body }) }),
+    menuCanvas ? rokCanvasPortal($.jsx(RokCanvasRowMenu, { canvas: menuCanvas, anchor: menu.button, onClose: () => setMenu(null),
       onOpen: () => { setMenu(null); rokCanvasStage().open(menuCanvas.id, { title: menuCanvas.title, returnFocusTo: menu.button }); },
       onShare: () => { setMenu(null); setSharing({ id: menuCanvas.id, button: menu.button }); },
       onDelete: () => { setMenu(null); setDeleting(menuCanvas); } })) : null,
-    sharingCanvas ? rokCanvasPortal(Q.jsx('div', { className: 'rok-cv-section', children: Q.jsx(RokCanvasSharePopover, { canvas: sharingCanvas, anchor: sharing.button, onClose: () => setSharing(null) }) })) : null,
-    deleting ? rokCanvasPortal(Q.jsx(RokCanvasDeleteDialog, { canvas: deleting, onClose: () => setDeleting(null) })) : null,
+    sharingCanvas ? rokCanvasPortal($.jsx('div', { className: 'rok-cv-section', children: $.jsx(RokCanvasSharePopover, { canvas: sharingCanvas, anchor: sharing.button, onClose: () => setSharing(null) }) })) : null,
+    deleting ? rokCanvasPortal($.jsx(RokCanvasDeleteDialog, { canvas: deleting, onClose: () => setDeleting(null) })) : null,
   ] });
 }
 
 function RokBotCanvasRow({ canvas, menuOpen, onMenu }) {
   const open = event => rokCanvasStage().open(canvas.id, { title: canvas.title, returnFocusTo: event.currentTarget });
   const isPublic = canvas.visibility === 'public';
-  return Q.jsxs('li', {
+  return $.jsxs('li', {
     className: 'rok-cv-row', role: 'button', tabIndex: 0, 'data-rok-canvas-row': canvas.id,
     'aria-label': rokCanvasText(`打开画布：${canvas.title}`, `Open canvas: ${canvas.title}`),
     onClick: event => { if (!event.target.closest('[data-rok-canvas-more]')) open(event); },
     onKeyDown: event => { if ((event.key === 'Enter' || event.key === ' ') && event.target === event.currentTarget) { event.preventDefault(); open(event); } },
     children: [
-      Q.jsx('span', { className: 'rok-cv-glyph', children: Q.jsx(RokCanvasIcon, { name: 'page' }) }),
-      Q.jsxs('span', { className: 'rok-cv-row__text', children: [
-        Q.jsx('span', { className: 'rok-cv-row__title', title: canvas.title, children: canvas.title }),
-        Q.jsxs('span', { className: 'rok-cv-row__meta', children: [
-          Q.jsx('span', { title: rokCanvasFullTime(canvas.updatedAtMs), children: rokCanvasTime(canvas.updatedAtMs) }),
-          Q.jsx('span', { 'aria-hidden': 'true', children: '·' }),
-          Q.jsxs('span', { className: `rok-cv-row__mark${isPublic ? ' rok-cv-row__mark--public' : ''}`, 'data-rok-canvas-visibility': canvas.visibility, children: [
-            Q.jsx(RokCanvasIcon, { name: isPublic ? 'globe' : 'lock', size: 12 }), rokCanvasVisibilityLabel(canvas.visibility)] }),
+      $.jsx('span', { className: 'rok-cv-glyph', children: $.jsx(RokCanvasIcon, { name: 'page' }) }),
+      $.jsxs('span', { className: 'rok-cv-row__text', children: [
+        $.jsx('span', { className: 'rok-cv-row__title', title: canvas.title, children: canvas.title }),
+        $.jsxs('span', { className: 'rok-cv-row__meta', children: [
+          $.jsx('span', { title: rokCanvasFullTime(canvas.updatedAtMs), children: rokCanvasTime(canvas.updatedAtMs) }),
+          $.jsx('span', { 'aria-hidden': 'true', children: '·' }),
+          $.jsxs('span', { className: `rok-cv-row__mark${isPublic ? ' rok-cv-row__mark--public' : ''}`, 'data-rok-canvas-visibility': canvas.visibility, children: [
+            $.jsx(RokCanvasIcon, { name: isPublic ? 'globe' : 'lock', size: 12 }), rokCanvasVisibilityLabel(canvas.visibility)] }),
         ] }),
       ] }),
-      Q.jsx('button', { type: 'button', className: 'rok-cv-btn rok-cv-btn--icon', 'data-rok-canvas-more': '', 'aria-haspopup': 'menu', 'aria-expanded': menuOpen ? 'true' : 'false',
+      $.jsx('button', { type: 'button', className: 'rok-cv-btn rok-cv-btn--icon', 'data-rok-canvas-more': '', 'aria-haspopup': 'menu', 'aria-expanded': menuOpen ? 'true' : 'false',
         'aria-label': rokCanvasText(`“${canvas.title}”的更多操作`, `More actions for ${canvas.title}`),
-        onClick: event => { event.stopPropagation(); onMenu(event.currentTarget); }, children: Q.jsx(RokCanvasIcon, { name: 'more' }) }),
+        onClick: event => { event.stopPropagation(); onMenu(event.currentTarget); }, children: $.jsx(RokCanvasIcon, { name: 'more' }) }),
     ],
   });
 }
@@ -679,13 +679,13 @@ function RokCanvasRowMenu({ canvas, anchor, onClose, onOpen, onShare, onDelete }
     globalThis.document.addEventListener('keydown', onKey, true);
     return () => { globalThis.document.removeEventListener('pointerdown', onDown, true); globalThis.document.removeEventListener('keydown', onKey, true); };
   }, [anchor, onClose]);
-  const item = (icon, label, onSelect, danger = false) => Q.jsxs('button', { type: 'button', role: 'menuitem', ...(danger ? { 'data-danger': '' } : {}), onClick: onSelect,
-    children: [Q.jsx(RokCanvasIcon, { name: icon }), label] });
-  return Q.jsxs('div', { ref, className: 'rok-cv-menu', role: 'menu', 'aria-label': rokCanvasText(`“${canvas.title}”的更多操作`, `More actions for ${canvas.title}`), style: place,
+  const item = (icon, label, onSelect, danger = false) => $.jsxs('button', { type: 'button', role: 'menuitem', ...(danger ? { 'data-danger': '' } : {}), onClick: onSelect,
+    children: [$.jsx(RokCanvasIcon, { name: icon }), label] });
+  return $.jsxs('div', { ref, className: 'rok-cv-menu', role: 'menu', 'aria-label': rokCanvasText(`“${canvas.title}”的更多操作`, `More actions for ${canvas.title}`), style: place,
     children: [
       item('open', rokCanvasText('打开', 'Open'), onOpen),
       item('share', rokCanvasText('分享…', 'Share…'), onShare),
-      Q.jsx('hr', {}),
+      $.jsx('hr', {}),
       item('trash', rokCanvasText('删除…', 'Delete…'), onDelete, true),
     ] });
 }
@@ -712,16 +712,16 @@ function RokCanvasDeleteDialog({ canvas, onClose }) {
       setPending(false);
     }
   };
-  return Q.jsx('div', { className: 'rok-cv-scrim', onPointerDown: event => { if (event.target === event.currentTarget && !pending) onClose(); },
-    children: Q.jsxs('div', { className: 'rok-cv-dialog', role: 'alertdialog', 'aria-modal': 'true', 'aria-labelledby': 'rok-cv-delete-title', 'aria-describedby': 'rok-cv-delete-body', 'data-rok-canvas-delete': canvas.id,
+  return $.jsx('div', { className: 'rok-cv-scrim', onPointerDown: event => { if (event.target === event.currentTarget && !pending) onClose(); },
+    children: $.jsxs('div', { className: 'rok-cv-dialog', role: 'alertdialog', 'aria-modal': 'true', 'aria-labelledby': 'rok-cv-delete-title', 'aria-describedby': 'rok-cv-delete-body', 'data-rok-canvas-delete': canvas.id,
       children: [
-        Q.jsx('h2', { id: 'rok-cv-delete-title', children: rokCanvasText(`删除“${canvas.title}”`, `Delete “${canvas.title}”`) }),
-        Q.jsx('p', { id: 'rok-cv-delete-body', children: rokCanvasText('这会永久删除这个画布。它的公开链接会立即失效，聊天里的画布卡片会显示为已删除。此操作无法撤销。',
+        $.jsx('h2', { id: 'rok-cv-delete-title', children: rokCanvasText(`删除“${canvas.title}”`, `Delete “${canvas.title}”`) }),
+        $.jsx('p', { id: 'rok-cv-delete-body', children: rokCanvasText('这会永久删除这个画布。它的公开链接会立即失效，聊天里的画布卡片会显示为已删除。此操作无法撤销。',
           'This permanently deletes the canvas. Its public link stops working and chat cards show it as deleted. This can’t be undone.') }),
-        error ? Q.jsx('p', { className: 'rok-cv-note rok-cv-note--error', role: 'alert', children: error }) : null,
-        Q.jsxs('div', { className: 'rok-cv-dialog__actions', children: [
-          Q.jsx('button', { ref: cancel, type: 'button', className: 'rok-cv-btn rok-cv-btn--outline', onClick: onClose, disabled: pending, children: rokCanvasText('取消', 'Cancel') }),
-          Q.jsx('button', { type: 'button', className: 'rok-cv-btn rok-cv-btn--danger', onClick: remove, disabled: pending,
+        error ? $.jsx('p', { className: 'rok-cv-note rok-cv-note--error', role: 'alert', children: error }) : null,
+        $.jsxs('div', { className: 'rok-cv-dialog__actions', children: [
+          $.jsx('button', { ref: cancel, type: 'button', className: 'rok-cv-btn rok-cv-btn--outline', onClick: onClose, disabled: pending, children: rokCanvasText('取消', 'Cancel') }),
+          $.jsx('button', { type: 'button', className: 'rok-cv-btn rok-cv-btn--danger', onClick: remove, disabled: pending,
             children: pending ? rokCanvasText('正在删除…', 'Deleting…') : rokCanvasText('删除画布', 'Delete canvas') }),
         ] }),
       ] }) });

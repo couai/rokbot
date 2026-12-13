@@ -9,7 +9,10 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const BRAND_RE = /\bGrok\s*Bot\b/g;
+  const COMBINED_BRAND_RE = /\bGrok\s*Build(?:-\s*|\s+)(?:and|&|和|与|ve|et|y|e|und|og|och|en|ja|a|i|in|da|và|va|na)\s+(?:de\s+|da\s+)?SpaceX(?:SI|AI)?\b/giu;
+  const BRAND_RE = /\bGrok\s*(?:Bot|Build)\b/g;
+  const SPACEX_RE = /\bSpaceX(?:SI|AI)?\b/g;
+  const CURSOR_BRAND_RE = /\bCursor(?=(?:'s|’s|\s+(?:account|needs|couldn't|couldn’t|deletes|joined|reached|stops|team|checks|keeps|asked|can no longer|in Slack|to see|first|App|Bot|Pro|Business|Enterprise)\b)|(?:\s*[\u4e00-\u9fff]))/g;
   const PRESERVE_PHRASE_RE = /(?:从\s*Grok\s*Bot\s*迁移|Migrate from Grok\s*Bot|Grok\s*Bot\s*(?:数据目录|聊天记录|账号|云端|数据|Local|data folder|Bots)|让\s*Grok\s*Bot\s*导出|发给\s*Grok\s*Bot|so Grok\s*Bot exports|your Grok\s*Bot|Application Support[\\/]Grok\s*Bot|%APPDATA%[\\/]Grok\s*Bot|\.config[\\/]Grok\s*Bot|Grok\s*Bot\.(?:app|exe))/i;
   const SKIP_TAG_NAMES = new Set([
     'SCRIPT', 'STYLE', 'NOSCRIPT', 'TEXTAREA', 'INPUT', 'SELECT', 'OPTION', 'PRE', 'CODE', 'KBD', 'SAMP', 'SVG',
@@ -36,17 +39,30 @@
   ].join(', ');
   const ATTR_NAMES = ['aria-label', 'title', 'placeholder'];
 
-  function hasBrandText(text) {
-    BRAND_RE.lastIndex = 0;
-    const hit = BRAND_RE.test(text);
-    BRAND_RE.lastIndex = 0;
+  function testRe(re, text) {
+    re.lastIndex = 0;
+    const hit = re.test(text);
+    re.lastIndex = 0;
     return hit;
+  }
+
+  function hasBrandText(text) {
+    return (
+      testRe(COMBINED_BRAND_RE, text) ||
+      testRe(BRAND_RE, text) ||
+      testRe(SPACEX_RE, text) ||
+      testRe(CURSOR_BRAND_RE, text)
+    );
   }
 
   function rebrandUiText(text) {
     if (typeof text !== 'string' || !hasBrandText(text)) return text;
     if (PRESERVE_PHRASE_RE.test(text)) return text;
-    return text.replace(BRAND_RE, 'RokBot');
+    return text
+      .replace(COMBINED_BRAND_RE, 'RokBot')
+      .replace(BRAND_RE, 'RokBot')
+      .replace(SPACEX_RE, 'RokBot')
+      .replace(CURSOR_BRAND_RE, 'RokBot');
   }
 
   function shouldSkipElement(el) {

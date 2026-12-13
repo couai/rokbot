@@ -63,6 +63,10 @@ public final class R8OkHttpHook {
     }
 
     public static void evictConnections() {
+        if (R8OkHttpHook131.isAvailable()) {
+            R8OkHttpHook131.evictConnections();
+            return;
+        }
         if (R8OkHttpHook127.isAvailable()) {
             R8OkHttpHook127.evictConnections();
             return;
@@ -86,6 +90,14 @@ public final class R8OkHttpHook {
 
     private static synchronized void install(Context context, boolean forceRefresh) {
         if (context == null) return;
+        if (R8OkHttpHook131.isAvailable()) {
+            if (forceRefresh) {
+                R8OkHttpHook131.refresh(context);
+            } else {
+                R8OkHttpHook131.install(context);
+            }
+            return;
+        }
         if (R8OkHttpHook127.isAvailable()) {
             if (forceRefresh) {
                 R8OkHttpHook127.refresh(context);
@@ -195,6 +207,10 @@ public final class R8OkHttpHook {
 
     public static synchronized void hookReactContext(Context context, Object reactContext) {
         if (reactContext == null) return;
+        if (R8OkHttpHook131.isAvailable()) {
+            R8OkHttpHook131.hookReactContext(context, reactContext);
+            return;
+        }
         if (R8OkHttpHook127.isAvailable()) {
             R8OkHttpHook127.hookReactContext(context, reactContext);
             return;

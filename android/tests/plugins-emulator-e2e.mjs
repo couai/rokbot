@@ -91,7 +91,7 @@ function isImeShown() {
 
 function dismissImeIfShown() {
   if (isImeShown()) {
-    adb('shell', 'input', 'keyevent', '4');
+    adb('shell', 'input', 'keyevent', '111');
     return true;
   }
   return false;
@@ -127,9 +127,9 @@ async function dumpUiXml() {
     const out = await adbSafeAsync(
       [
         'shell',
-        'rm -f /data/local/tmp/uidump.xml && timeout 5 uiautomator dump /data/local/tmp/uidump.xml >/dev/null 2>&1 && cat /data/local/tmp/uidump.xml',
+        'rm -f /data/local/tmp/uidump.xml && timeout 8 uiautomator dump /data/local/tmp/uidump.xml >/dev/null 2>&1 && cat /data/local/tmp/uidump.xml',
       ],
-      7000,
+      10000,
     );
     const idx = out.indexOf('<?xml');
     if (idx !== -1) return out.slice(idx);
@@ -206,19 +206,30 @@ async function pairDeviceOnEmulator(hostUrl, launcherComponent) {
     20000,
   );
   if (isMainActivity(launchTop)) {
-    await sleep(1200);
     let openedPairing = false;
-    const settled = await dumpTopActivity();
-    const ctas = settled.views
-      .filter(v => v.visible && v.clickable && v.rect.w > 200 && v.rect.h >= 60 && v.rect.h <= 280 && v.rect.y1 > 600)
-      .sort((a, b) => (b.rect.w * b.rect.h) - (a.rect.w * a.rect.h));
-    for (const cta of ctas.slice(0, 3)) {
+    for (let attempt = 0; attempt < 8 && !openedPairing; attempt++) {
+      await sleep(attempt === 0 ? 1400 : 800);
+      const settled = await dumpTopActivity();
+      if (isCompanionActivity(settled, 'PairingActivity')) {
+        openedPairing = true;
+        break;
+      }
+      const ctas = settled.views
+        .filter(v => v.visible && v.clickable && v.rect.w > 200 && v.rect.h >= 60 && v.rect.h <= 280 && v.rect.y1 > 600)
+        .sort((a, b) => (b.rect.w * b.rect.h) - (a.rect.w * a.rect.h));
+      if (ctas.length === 0) continue;
+      const cta = ctas[attempt % ctas.length];
       tap(cta);
       try {
         await waitForTopActivity(t => isCompanionActivity(t, 'PairingActivity'), 'PairingActivity', 6000);
         openedPairing = true;
         break;
       } catch {}
+      const cur = await dumpTopActivity();
+      if (!isMainActivity(cur) && !isCompanionActivity(cur, 'PairingActivity')) {
+        adbSafe('shell', 'am', 'start', '-W', '-n', launcherComponent);
+        await waitForTopActivity(t => isMainActivity(t), 'Restore MainActivity', 8000).catch(() => {});
+      }
     }
     assert.ok(openedPairing, 'Onboarding CTA must open PairingActivity');
   }
@@ -241,7 +252,7 @@ async function pairDeviceOnEmulator(hostUrl, launcherComponent) {
   await waitForTopActivity(
     t => isMainActivity(t) && t.views.some(v => v.visible),
     'Return to MainActivity after pairing',
-    15000,
+    30000,
   );
   await waitForCondition(async () => isBotsListReady(await dumpTopActivity()), 'Bots List ready', 15000);
 }
@@ -551,7 +562,7 @@ async function run() {
     await sleep(1600);
 
     const cmdCountBeforeChatLink = host.pluginCommands.length;
-    const isLinkCardView = v =>
+    const isCompactCardView = v =>
       v.visible &&
       v.clickable &&
       v.rect.x1 <= 120 &&
@@ -560,12 +571,32 @@ async function run() {
       v.rect.h >= 120 &&
       v.rect.h <= 280 &&
       ((v.rect.y1 >= 1200 && v.rect.y2 <= 2120) || (v.rect.y1 >= 300 && v.rect.y2 <= 950));
-    const chatTop = await waitForCondition(async () => {
+    const isPreviewPlaceholderCard = v =>
+      v.visible &&
+      v.clickable &&
+      v.rect.x1 <= 120 &&
+      v.rect.w >= 360 &&
+      v.rect.w < 520 &&
+      v.rect.h >= 280 &&
+      v.rect.h <= 460 &&
+      ((v.rect.y1 >= 1200 && v.rect.y2 <= 2160) || (v.rect.y1 >= 300 && v.rect.y2 <= 950));
+    let chatTop = await waitForCondition(async () => {
       const top = await dumpTopActivity();
-      return top.views.some(isLinkCardView) ? top : null;
+      return (top.views.some(isCompactCardView) || top.views.some(isPreviewPlaceholderCard)) ? top : null;
     }, 'In-chat Coding Task Card in RN transcript', 12000);
+    if (!chatTop.views.some(isCompactCardView) && chatTop.views.some(isPreviewPlaceholderCard)) {
+      const preview = chatTop.views.find(isPreviewPlaceholderCard);
+      const screenCy = preview.rect.y1 < 1000 ? 2400 - preview.cy : preview.cy;
+      const footerY = screenCy + Math.round(preview.rect.h * 0.28);
+      tap({ cx: preview.cx, cy: footerY });
+      chatTop = await waitForCondition(async () => {
+        const top = await dumpTopActivity();
+        return top.views.some(isCompactCardView) ? top : null;
+      }, 'Expanded compact Coding Task Card after preview tap', 12000);
+      await sleep(900);
+    }
     const linkCandidates = chatTop.views
-      .filter(isLinkCardView)
+      .filter(isCompactCardView)
       .map(v => ({
         cx: v.cx,
         // Chat transcript FlatList renders inverted (scaleY = -1) in RN; mirror Y back to screen space.

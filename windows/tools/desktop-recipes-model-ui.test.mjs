@@ -384,6 +384,7 @@ async function loadExtensionsInVm(harness, localBot, dashboard = {}) {
   const moduleUrlLiteral = JSON.stringify(new URL('./desktop-recipes/extensions/module.js', import.meta.url).href);
   const i18nSrc = (await readFile(new URL('grok-local-i18n.js', extDir), 'utf8')).replace(/export /g, '');
   const gpSrc = (await readFile(new URL('general-pane.js', extDir), 'utf8')).replace(/export \{[^}]+\};?/g, '').replaceAll('import.meta.url', moduleUrlLiteral);
+  const asSrc = (await readFile(new URL('account-section.js', extDir), 'utf8')).replace(/export \{[^}]+\};?/g, '').replaceAll('import.meta.url', moduleUrlLiteral);
   const eaSrc = (await readFile(new URL('eager-app.js', extDir), 'utf8')).replaceAll('import.meta.url', moduleUrlLiteral);
   const uvSrc = (await readFile(new URL('update-view.js', extDir), 'utf8')).replaceAll('import.meta.url', moduleUrlLiteral);
   const libSrc = (await readFile(new URL('library.js', extDir), 'utf8')).replace(/export \{[^}]+\};?/g, '');
@@ -450,15 +451,25 @@ async function loadExtensionsInVm(harness, localBot, dashboard = {}) {
   const gpCtx = vm.createContext({
     ...sharedGlobals,
     grokText: i18nCtx.grokText,
-    $: harness.JSX, Q: harness.React, J: Button, q: Toggle, bt: Dialog,
-    vr: { actionWeakBorder: {} }, qn: Section, X: Row, rt: Select,
+    Q: harness.JSX, Z: harness.React, d: Button, W: Toggle, g: Dialog,
+    J: Section, Y: Row, v: Select, se: Text, K: { body2: {}, sm: {} },
     // rok-usage-dashboard.js draws into a real element; here a stub that calls `dashboard.mount`.
     rokMountUsageDashboard: (element, options) => { dashboard.mounted = { element, options }; dashboard.mount?.(options); return { refresh() {}, destroy() { dashboard.destroyed = true; } }; },
     ROK_USAGE_DASHBOARD_CSS: '.rud{display:grid}',
     __out: gpExports,
   });
   gpCtx.globalThis = gpCtx;
-  vm.runInContext(`${usageFormatSrc}\n${usageChartsSrc}\n${gpSrc}\n__out.RokModelConfigModal = RokModelConfigModal;__out.RokModelSettings = RokModelSettings;__out.RokUsageSettings = RokUsageSettings;__out.GrokAccountHost = GrokAccountHost;__out.GrokHostConnection = GrokHostConnection;`, gpCtx);
+  vm.runInContext(`${usageFormatSrc}\n${usageChartsSrc}\n${gpSrc}\n__out.RokModelConfigModal = RokModelConfigModal;__out.RokModelSettings = RokModelSettings;__out.RokUsageSettings = RokUsageSettings;`, gpCtx);
+
+  const acctExports = {};
+  const acctCtx = vm.createContext({
+    ...sharedGlobals,
+    grokText: i18nCtx.grokText,
+    $: harness.JSX, Q: harness.React, l: Button, RokAccountToggle: Toggle, f: Dialog,
+    __out: acctExports,
+  });
+  acctCtx.globalThis = acctCtx;
+  vm.runInContext(`${asSrc}\n__out.GrokAccountHost = GrokAccountHost;__out.GrokHostConnection = GrokHostConnection;`, acctCtx);
 
   const eaExports = {};
   const eaReact = {
@@ -473,8 +484,8 @@ async function loadExtensionsInVm(harness, localBot, dashboard = {}) {
   const eaCtx = vm.createContext({
     ...sharedGlobals,
     grokText: i18nCtx.grokText,
-    Z: eaReact, Q: harness.JSX, fg: harness.ReactDOM, oc: () => doc.body,
-    au: lD, Tu: uD, _Fn: { passThrough: {} }, VWt: () => null, b0: () => null, zp: Dialog,
+    Z: eaReact, $: harness.JSX, yh: harness.ReactDOM, Hf: () => doc.body,
+    wm: lD, Rc: uD, i1n: { passThrough: {} }, HVt: () => null, LY: () => null, ts: Dialog,
     __out: eaExports,
   });
   eaCtx.globalThis = eaCtx;
@@ -484,7 +495,7 @@ async function loadExtensionsInVm(harness, localBot, dashboard = {}) {
   const uvCtx = vm.createContext({
     ...sharedGlobals,
     grokText: i18nCtx.grokText,
-    E: harness.JSX, x: Section, fe: Row, g: Button, oe: Text, b: { body2: {}, sm: {} },
+    Q: harness.JSX, J: Section, Y: Row, d: Button, se: Text, K: { body2: {}, sm: {} },
     __out: uvExports,
   });
   uvCtx.globalThis = uvCtx;
@@ -494,7 +505,7 @@ async function loadExtensionsInVm(harness, localBot, dashboard = {}) {
   const libCtx = vm.createContext({
     ...sharedGlobals,
     grokText: i18nCtx.grokText,
-    O: harness.React, V: harness.JSX, GrokButton: Button, de: () => null,
+    j: harness.React, B: harness.JSX, GrokButton: Button, fe: () => null,
     __out: libExports,
   });
   libCtx.globalThis = libCtx;
@@ -504,13 +515,13 @@ async function loadExtensionsInVm(harness, localBot, dashboard = {}) {
   const compCtx = vm.createContext({
     ...sharedGlobals,
     grokText: i18nCtx.grokText,
-    Q: harness.JSX, Qe: Section, Y: Row, P: Button, W: { body2: {}, sm: {} },
+    h: harness.JSX, d: Section, RokRemoteRow: Row, RokRemoteButton: Button, RokRemoteTypeStyles: { body2: {}, sm: {} },
     __out: compExports,
   });
   compCtx.globalThis = compCtx;
   vm.runInContext(`${compSrc}\n__out.GrokRemoteDesktop = GrokRemoteDesktop;`, compCtx);
 
-  return { ...gpExports, ...eaExports, ...uvExports, ...libExports, ...compExports, lD, uD, Dialog, win };
+  return { ...gpExports, ...acctExports, ...eaExports, ...uvExports, ...libExports, ...compExports, lD, uD, Dialog, win };
 }
 
 test('needsModel banner opens RokModelConfigModal directly without Settings, performs CRUD + catalog + test + key preservation + waiting->applied polling', async t => {
@@ -697,7 +708,7 @@ test('handles reload error polling, timer cleanup on close, canConfigureModel=fa
   assert.equal(Boolean(win.__rokModelModalHostMounted), false);
 });
 
-test('update-view.js renders RokBot 1.7.0 and non-blocking inline update states without alert/confirm', async () => {
+test('update-view.js renders RokBot 1.11.1 and non-blocking inline update states without alert/confirm', async () => {
   const harness = createReactTestHarness();
   let alertCalled = false;
   const origAlert = globalThis.alert;
@@ -726,7 +737,7 @@ test('update-view.js renders RokBot 1.7.0 and non-blocking inline update states 
       }));
       const txt = collectText(harness.getTree());
       assert.match(txt, /RokBot/);
-      assert.match(txt, /1\.7\.0/);
+      assert.match(txt, /1\.11\.1/);
       if (status.state.type === 'downloading') {
         assert.doesNotMatch(txt, /NaN%|Infinity%/);
         if (status.state.progress === 0.5) assert.match(txt, /50%/);
@@ -1363,12 +1374,12 @@ test('RokModelSettings renders Bot names via listAgents, scenarioRoutes round-tr
   void baseGet;
 
   const gpSrc = await readFile(new URL('./desktop-recipes/extensions/general-pane.js', import.meta.url), 'utf8');
-  assert.doesNotMatch(gpSrc, /\$\.jsxs?\('select',/);
+  assert.doesNotMatch(gpSrc, /Q\.jsxs?\('select',/);
   assert.doesNotMatch(gpSrc, /type:\s*'checkbox'/);
   assert.doesNotMatch(gpSrc, /\.rok-model-btn-primary\b/);
   assert.match(gpSrc, /function RokOfficialSelect\(/);
-  assert.match(gpSrc, /\$\.jsx\(rt,\s*\{/);
-  assert.match(gpSrc, /\$\.jsx\(J,\s*\{[^}]*variant:\s*'primary'/);
+  assert.match(gpSrc, /Q\.jsx\(v,\s*\{/);
+  assert.match(gpSrc, /Q\.jsx\(d,\s*\{[^}]*variant:\s*'primary'/);
   assert.match(gpSrc, /\.rok-avatar-settings\{display:grid;gap:12px;padding:8px 16px 12px\}/);
 
   const { RokModelSettings, win } = await loadExtensionsInVm(harness, customBot);

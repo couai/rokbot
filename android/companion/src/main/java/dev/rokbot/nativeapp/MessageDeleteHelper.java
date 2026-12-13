@@ -59,6 +59,7 @@ final class MessageDeleteHelper {
         final View copyCardView;
         final View reportCardView;
         final int cardBgColor;
+        final boolean isFloatingPopover;
 
         UpstreamSheetInfo(View rootDecor, View closeScrimView, int sheetTopPx,
                           android.widget.ScrollView scrollView,
@@ -69,6 +70,20 @@ final class MessageDeleteHelper {
                           View copyCardView,
                           View reportCardView,
                           int cardBgColor) {
+            this(rootDecor, closeScrimView, sheetTopPx, scrollView, sheetFrame, contentView,
+                    emojiViews, replyCardView, copyCardView, reportCardView, cardBgColor, false);
+        }
+
+        UpstreamSheetInfo(View rootDecor, View closeScrimView, int sheetTopPx,
+                          android.widget.ScrollView scrollView,
+                          android.widget.FrameLayout sheetFrame,
+                          ViewGroup contentView,
+                          List<View> emojiViews,
+                          View replyCardView,
+                          View copyCardView,
+                          View reportCardView,
+                          int cardBgColor,
+                          boolean isFloatingPopover) {
             this.rootDecor = rootDecor;
             this.closeScrimView = closeScrimView;
             this.sheetTopPx = sheetTopPx;
@@ -80,6 +95,7 @@ final class MessageDeleteHelper {
             this.copyCardView = copyCardView;
             this.reportCardView = reportCardView;
             this.cardBgColor = cardBgColor;
+            this.isFloatingPopover = isFloatingPopover;
         }
     }
 
@@ -133,8 +149,8 @@ final class MessageDeleteHelper {
     private static volatile long sLastTouchAtMs = 0L;
 
     private static final long TOUCH_CAPTURE_TTL_MS = 12_000L;
-    private static final int MAX_SHEET_SCAN_DEPTH = 32;
-    private static final int MAX_SHEET_SCAN_NODES = 600;
+    private static final int MAX_SHEET_SCAN_DEPTH = 48;
+    private static final int MAX_SHEET_SCAN_NODES = 1200;
 
     private MessageDeleteHelper() {}
 
@@ -378,7 +394,7 @@ final class MessageDeleteHelper {
     }
 
     private static void collectTextSnippets(View v, List<TextSnippet> out, int depth, int[] visited) {
-        if (v == null || depth > 12 || visited[0] >= 64 || v.getVisibility() != View.VISIBLE || v.getAlpha() <= 0.05f) {
+        if (v == null || depth > 18 || visited[0] >= 96 || v.getVisibility() != View.VISIBLE || v.getAlpha() <= 0.05f) {
             return;
         }
         visited[0]++;
@@ -392,7 +408,7 @@ final class MessageDeleteHelper {
                 }
             }
         }
-        if (v instanceof ViewGroup && depth < 12) {
+        if (v instanceof ViewGroup && depth < 18) {
             ViewGroup vg = (ViewGroup) v;
             for (int i = 0; i < vg.getChildCount(); i++) {
                 collectTextSnippets(vg.getChildAt(i), out, depth + 1, visited);
@@ -452,6 +468,7 @@ final class MessageDeleteHelper {
         boolean hasCopy;
         boolean hasSelectText;
         boolean hasMarkUnread;
+        boolean hasMessageLiftChrome;
         boolean hasOurDockMarker;
         View closeScrimView;
         android.widget.ScrollView scrollView;
@@ -522,9 +539,23 @@ final class MessageDeleteHelper {
                 }
             }
             int bgColor = extractCardBgColor(copyCard != null ? copyCard : replyCard);
+            boolean floatingPopover = hasMessageLiftChrome
+                    || (scrollView != null && frame != null
+                        && scrollView.getWidth() > 0 && frame.getWidth() > 0
+                        && scrollView.getWidth() < Math.round(frame.getWidth() * 0.85f));
+            if (floatingPopover && bgColor == 0 && scrollView != null) {
+                android.view.ViewParent p = scrollView.getParent();
+                for (int i = 0; i < 4 && p instanceof View; i++) {
+                    View pv = (View) p;
+                    if (pv.getWidth() > scrollView.getWidth() + 8) break;
+                    bgColor = extractCardBgColor(pv);
+                    if (bgColor != 0) break;
+                    p = pv.getParent();
+                }
+            }
             return new UpstreamSheetInfo(
                     root, closeScrimView, topPx, scrollView, frame, cv,
-                    emojiViews, replyCard, copyCard, reportCard, bgColor);
+                    emojiViews, replyCard, copyCard, reportCard, bgColor, floatingPopover);
         }
     }
 
@@ -612,15 +643,26 @@ final class MessageDeleteHelper {
                 state.hasOurDockMarker = true;
                 return;
             }
-            if ("Close sheet".equalsIgnoreCase(cds) || "关闭".equals(cds)) {
+            if ("Close sheet".equalsIgnoreCase(cds) || "关闭".equals(cds)
+                    || "Dismiss menu".equalsIgnoreCase(cds) || "关闭菜单".equals(cds)) {
+                if ("Dismiss menu".equalsIgnoreCase(cds) || "关闭菜单".equals(cds)) {
+                    state.hasMessageLiftChrome = true;
+                }
                 if (state.closeScrimView == null && v.isClickable()) {
                     state.closeScrimView = v;
                 }
+            }
+            if ("Message preview".equalsIgnoreCase(cds) || "More emoji".equalsIgnoreCase(cds)) {
+                state.hasMessageLiftChrome = true;
             }
             if ("Drag handle".equalsIgnoreCase(cds)) {
                 Rect hr = getTransformedScreenRect(v);
                 if (hr != null) state.dragHandleBottom = hr.bottom;
             }
+        }
+        Object tag = v.getTag();
+        if (tag instanceof String && ((String) tag).startsWith("message-lift-")) {
+            state.hasMessageLiftChrome = true;
         }
 
         String txt = RokBotBootstrap.extractViewText(v);
@@ -724,7 +766,7 @@ final class MessageDeleteHelper {
     }
 
     private static void collectScrollViews(View v, List<android.widget.ScrollView> out, int depth) {
-        if (v == null || depth > 24 || v.getVisibility() != View.VISIBLE) return;
+        if (v == null || depth > 48 || v.getVisibility() != View.VISIBLE) return;
         if ("msg_delete_inline_root".equals(String.valueOf(v.getTag()))) return;
         if (v instanceof android.widget.ScrollView) {
             out.add((android.widget.ScrollView) v);

@@ -130,11 +130,13 @@ public final class PairipVmBridge {
     public static Object dispatch(String vmId, Object[] args) {
         try {
             switch (vmId) {
+                case "RkQquLuvNXKVGKX4": // 1.31.0 (3590) MainApplication.onCreate
                 case "NM8u5cTWJ7VAGf6I":
                 case "WuyOlMkwWcZBkxUp":
                 case "VQUbVTKQTL1qtJlp":
                     handleMainApplicationOnCreate(args);
                     return null;
+                case "ZW0SHSEb8eZbLpQM": // 1.31.0 (3590) MainActivity.onCreate
                 case "r2m6FIoXD7gd9Oo9":
                 case "6IrZUIqGyM6AvaEM":
                 case "wbaeflvl3wYdHcnN":
@@ -145,16 +147,23 @@ public final class PairipVmBridge {
                 case "AiKcMrBaBFTk4NAj":
                     handleExpoNotificationsOnReceive(args);
                     return null;
+                case "PC1WIShjMCJVHnej": // 1.31.0 (3590) Z2.b.query
                 case "9YlQPEbHXo2oXsY4":
                 case "6yVugsjKzNysknoL":
                 case "GBAvda9b6VdXkwk8":
                     return handleFileProviderQuery(args, true);
+                case "MxVFPM9E1CgACLMW": // 1.31.0 (3590) ClipboardFileProvider.query
                 case "LVUAfqFb4XJkgyYU":
                 case "d1VB4OmIOrtlRvlX":
                 case "YwstgKX7qsz4pQAu":
                     return handleFileProviderQuery(args, false);
                 case "gPfXSxLeDsHS85uB":
                     return Integer.valueOf(Service.START_NOT_STICKY);
+                case "5xb7fcRrimXmtaGF":
+                case "uAX9bkt6QwK7ULwO":
+                case "gDtofMk750Gqh7v5":
+                case "ZpcmQzgKxf1iFVvm":
+                case "zWZnCIlI2DTDcLZ8":
                 case "EfkTPvAks16mUb1W":
                 case "JBxJiEKNHR9OvV19":
                 case "jp58srVQp1dH3rak":
@@ -167,19 +176,29 @@ public final class PairipVmBridge {
                 case "RHhGPK9YBacRoUYw":
                 case "M6G0fpsg1qPpAo7T":
                     return null;
-                // 1.26.0 (3212) Activity.onCreate bodies that Pairip virtualized. Calling only
-                // super.onCreate left these Activities half-initialised (expo-video fullscreen
-                // crashed in onPostCreate on lateinit mContentView), so each one gets a port.
-                case "0S9N6t3pFyc7VPPl":
-                    return portedOnCreate(vmId, args, PairipActivityPorts.FULLSCREEN_PLAYER);
+                // 1.31.0 (3590) / 1.26.0 (3212) Activity.onCreate bodies that Pairip virtualized.
+                case "aNfIp2yxNvQYRfb0": // 1.31.0 BrowserProxyActivity.onCreate
                 case "RKuIoSarf15NBRcX":
                     return portedOnCreate(vmId, args, PairipActivityPorts.BROWSER_PROXY);
+                case "Arbb7lH48Plrbl4d": // 1.31.0 CropImageActivity.onCreate
                 case "5q5q5Yxdr81312tm":
                     return portedOnCreate(vmId, args, PairipActivityPorts.CROP_IMAGE);
+                case "HCJoW4mtfD0tSVJ5": // 1.31.0 PlayCoreDialogWrapperActivity.onCreate
                 case "L9rRYkEWpLsSoOnW":
                     return portedOnCreate(vmId, args, PairipActivityPorts.PLAY_CORE_DIALOG);
+                case "l4cvoqlzBwOLTEGg": // 1.31.0 BrazeWebViewActivity.onCreate
                 case "GU0LCjESbvj9UT2P":
                     return portedOnCreate(vmId, args, PairipActivityPorts.BRAZE_WEBVIEW);
+                case "lIAY5acxFU5jNUqj": // 1.31.0 ProxyBillingActivity
+                case "IpcDV2Mt7YBVB5mo": // 1.31.0 ProxyBillingActivityV2
+                case "vwrPzddI1u03KSsz": // 1.31.0 SignInHubActivity
+                    if (args.length > 0 && args[0] instanceof Activity) {
+                        PairipActivityPorts.cancelUnsupportedOnCreate(
+                                (Activity) args[0], PairipActivityPorts.bundleArg(args), "onCreate$");
+                    }
+                    return null;
+                case "0S9N6t3pFyc7VPPl":
+                    return portedOnCreate(vmId, args, PairipActivityPorts.FULLSCREEN_PLAYER);
                 case "DLgXqJqoFAHnL4ib": // 1.27.0 ProxyBillingActivity
                 case "de4UrpERZ10h2Ka5": // 1.27.0 ProxyBillingActivityV2
                 case "C0hBYmOFiowXgVlC": // 1.27.0 SignInHubActivity
@@ -197,10 +216,11 @@ public final class PairipVmBridge {
                                 (Activity) args[0], PairipActivityPorts.bundleArg(args), "onCreate$001");
                     }
                     return null;
-                // 1.27.0 (3283) expo-video FullscreenPlayerActivity lifecycle bodies. These used to fall into
-                // the super-only fallback below, which crashed onPostCreate on lateinit mContentView.
+                // 1.31.0 (3590) / 1.27.0 (3283) expo-video FullscreenPlayerActivity lifecycle bodies.
+                case "hnguB9N6crBGbe8G":
                 case "PskTzHalyTgab4dc":
                     return portedFullscreenOnCreate127(vmId, args);
+                case "aRIG8qs4LbSgtuFC":
                 case "r2XMZAdq0c4jH6il": {
                     Activity act = PairipActivityPorts.activityArg(args, PairipActivityPorts.FULLSCREEN_PLAYER);
                     if (act != null) {
@@ -210,6 +230,7 @@ public final class PairipVmBridge {
                     }
                     return null;
                 }
+                case "DIHoYj26KZnCsw22":
                 case "RT7lhdGIBjgOhHmo": {
                     Activity act = PairipActivityPorts.activityArg(args, PairipActivityPorts.FULLSCREEN_PLAYER);
                     if (act != null) {
@@ -235,6 +256,7 @@ public final class PairipVmBridge {
                 case "yPnWNF0r6C07GQhs":
                     handleGenericActivityOnCreate(args);
                     return null;
+                case "GQBAbD7kNY3EUII6":
                 case "AuZRHwPkyUwEx8KP":
                     callZeroArgSynthetic(args, "onDestroy$", Activity.class);
                     return null;
@@ -305,16 +327,12 @@ public final class PairipVmBridge {
             Log.w(TAG, "MainApplication.onCreate$ synthetic failed", t);
         }
 
-        // 2. Register official XVF, XVF Mono, and system fonts via ReactFontManager (p9.a in 1.26.0/1.27.0, X7.a in 1.16.0)
+        // 2. Register official XVF, XVF Mono, and system fonts via ReactFontManager (r9.a in 1.31.0, p9.a in 1.26.0/1.27.0, X7.a in 1.16.0)
         try {
-            Class<?> fontMgrCls;
-            Class<?> companionCls;
-            try {
-                fontMgrCls = Class.forName("p9.a");
-                companionCls = Class.forName("p9.a$b");
-            } catch (ClassNotFoundException ignored) {
-                fontMgrCls = Class.forName("X7.a");
-                companionCls = Class.forName("X7.a$b");
+            Class<?> fontMgrCls = firstClass("r9.a", "p9.a", "X7.a");
+            Class<?> companionCls = firstClass("r9.a$b", "p9.a$b", "X7.a$b");
+            if (fontMgrCls == null || companionCls == null) {
+                throw new ClassNotFoundException("ReactFontManager");
             }
             Object companion = fontMgrCls.getField("c").get(null);
             Object fontMgr = companionCls.getMethod("c").invoke(companion);
@@ -329,7 +347,7 @@ public final class PairipVmBridge {
             if (xvfMonoId != 0) addFont.invoke(fontMgr, app, "XVF Mono", xvfMonoId);
 
             try {
-                Class<?> bodyFontHelperCls = firstClass("Mi.T0", "Ii.R0", "jg.g");
+                Class<?> bodyFontHelperCls = firstClass("cj.d1", "Mi.T0", "Ii.R0", "jg.g");
                 if (bodyFontHelperCls != null) {
                     Object bodyFontHelper = bodyFontHelperCls.getField("a").get(null);
                     String bodyFont = (String) bodyFontHelperCls.getMethod("a", Resources.class)
@@ -347,7 +365,7 @@ public final class PairipVmBridge {
         // 3. Configure React Native release level (STABLE)
         try {
             Class<?> defaultsCls = Class.forName("com.facebook.react.defaults.a");
-            Class<?> levelCls = firstClass("m9.d", "U7.d");
+            Class<?> levelCls = firstClass("o9.d", "m9.d", "U7.d");
             if (levelCls != null) {
                 Object defaultsInst = defaultsCls.getField("a").get(null);
                 Object stable = levelCls.getField("c").get(null);
@@ -363,9 +381,9 @@ public final class PairipVmBridge {
             Log.e(TAG, "ReactNativeApplicationEntryPoint load failed", t);
         }
 
-        // 5. Notify Expo ApplicationLifecycleDispatcher (af.a.b in 1.27.0, We.a.b in 1.26.0, Fc.a.b in 1.16.0)
+        // 5. Notify Expo ApplicationLifecycleDispatcher (lf.a.b in 1.31.0, af.a.b in 1.27.0, We.a.b in 1.26.0, Fc.a.b in 1.16.0)
         try {
-            Class<?> expoDispCls = firstClass("af.a", "We.a", "Fc.a");
+            Class<?> expoDispCls = firstClass("lf.a", "af.a", "We.a", "Fc.a");
             if (expoDispCls != null) {
                 expoDispCls.getMethod("b", Application.class).invoke(null, app);
             }
@@ -381,20 +399,20 @@ public final class PairipVmBridge {
         Intent intent = activity.getIntent();
 
         try {
-            try {
-                Class<?> linkingCls = Class.forName("p6.a");
+            Class<?> linkingCls = firstClass("r6.a", "p6.a");
+            if (linkingCls != null) {
                 Object linking = linkingCls.getField("a").get(null);
                 linkingCls.getMethod("a", Context.class, Intent.class, Bundle.class)
                         .invoke(linking, activity, intent, savedState);
-            } catch (ClassNotFoundException ignored) {
-                Class<?> linkingCls = Class.forName("X4.a");
-                Object linking = linkingCls.getField("a").get(null);
-                linkingCls.getMethod("a", Intent.class, Bundle.class).invoke(linking, intent, savedState);
+            } else {
+                Class<?> legacyLinkingCls = Class.forName("X4.a");
+                Object linking = legacyLinkingCls.getField("a").get(null);
+                legacyLinkingCls.getMethod("a", Intent.class, Bundle.class).invoke(linking, intent, savedState);
             }
         } catch (Throwable ignored) {}
 
         try {
-            Class<?> splashCls = firstClass("Vi.d", "Ri.d", "rg.d");
+            Class<?> splashCls = firstClass("nj.d", "Vi.d", "Ri.d", "rg.d");
             if (splashCls != null) {
                 Object splash = splashCls.getField("a").get(null);
                 splashCls.getMethod("k", Activity.class).invoke(splash, activity);
@@ -463,7 +481,10 @@ public final class PairipVmBridge {
 
             File file = null;
             if (isQ1c) {
-                Method getStrategy = provider.getClass().getMethod("f$001", provider.getClass());
+                Method getStrategy = findStaticSynthetic(provider.getClass(), "f$", provider.getClass());
+                if (getStrategy == null) {
+                    getStrategy = provider.getClass().getMethod("f$001", provider.getClass());
+                }
                 Object strategy = getStrategy.invoke(null, provider);
                 if (strategy != null) {
                     Method getFile = strategy.getClass().getMethod("b", Uri.class);

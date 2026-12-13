@@ -21,9 +21,11 @@ import { appErrorMessage, requestLanguage } from './app-error.mjs';
 
 export const PROFILE_RPC_PATH = '/aiserver.v1.GrokBotService/GetGrokBotUserProfile';
 export const PROFILE_PHOTO_RPC_PATH = '/aiserver.v1.GrokBotService/SetGrokBotUserProfilePhoto';
-export const PROFILE_RPC_PATHS = [PROFILE_RPC_PATH, PROFILE_PHOTO_RPC_PATH];
+export const UPLOAD_PROFILE_PICTURE_RPC_PATH = '/aiserver.v1.DashboardService/UploadUserProfilePicture';
+export const PROFILE_RPC_PATHS = [PROFILE_RPC_PATH, PROFILE_PHOTO_RPC_PATH, UPLOAD_PROFILE_PICTURE_RPC_PATH];
 export const USER_PROFILE_PHOTO_KIND = 'GROK_BOT_USER_PROFILE_PHOTO_KIND_SELFIE';
 const MAX_PHOTO_BODY = 3 * 1024 * 1024;
+const ALLOWED_UPLOAD_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp']);
 
 const positive = value => {
   const number = Number(value);
@@ -92,7 +94,46 @@ export class UserProfilePhoto {
     return { profile: clientProfile(saved, { origin: this.origin(request) }) };
   }
 
-  /** The two RPC paths; both reply in the RPC JSON shape (HTTP 200). */
+  /** Handles DashboardService/UploadUserProfilePicture ({ contentType, bytes } -> { profilePictureUrl }). */
+  async uploadPicture(input, request, { userId = 'default' } = {}) {
+    const language = requestLanguage(request.headers?.['accept-language']);
+    const contentType = typeof input?.contentType === 'string'
+      ? input.contentType.split(';')[0].trim().toLowerCase()
+      : '';
+    if (!ALLOWED_UPLOAD_TYPES.has(contentType)) {
+      throw new HttpError(400, appErrorMessage('profile-type', language), { appCode: 'profile-type' });
+    }
+    const rawBytes = typeof input?.bytes === 'string'
+      ? input.bytes.replace(/\s+/g, '')
+      : '';
+    if (!rawBytes || !/^[A-Za-z0-9+/=]+$/.test(rawBytes)) {
+      throw new HttpError(400, appErrorMessage('profile-type', language), { appCode: 'profile-type' });
+    }
+    const dataUrl = `data:${contentType};base64,${rawBytes}`;
+    try {
+      validateAvatar(dataUrl);
+    } catch (error) {
+      if (!error?.status) throw error;
+      const code = error.status === 413 ? 'profile-too-large' : 'profile-type';
+      throw Object.assign(new Error(appErrorMessage(code, language)), { status: error.status, appCode: code });
+    }
+    const current = typeof this.profile.currentAsync === 'function'
+      ? await this.profile.currentAsync(userId)
+      : this.profile.current(userId);
+    const nextVersion = (Number.isInteger(current.avatarVersion) && current.avatarVersion >= 0 ? current.avatarVersion : 0) + 1;
+    const saved = dataUrl === (current.avatarDataUrl ?? null)
+      ? current
+      : await this.profile.save({
+        displayName: typeof current.displayName === 'string' && current.displayName.trim() ? current.displayName : '本地工作区',
+        avatarDataUrl: dataUrl,
+      }, { userId, extra: { avatarVersion: nextVersion } });
+    const mapped = clientProfile(saved, { origin: this.origin(request) });
+    const baseUrl = mapped.selfie?.imageUrl || `${this.origin(request)}/local/profile/avatar`;
+    const version = mapped.selfie?.version ?? String(nextVersion);
+    return { profilePictureUrl: `${baseUrl}?v=${encodeURIComponent(version)}` };
+  }
+
+  /** The profile avatar RPC paths; all reply in the RPC JSON shape (HTTP 200). */
   async route(request, response, { userId = request.rokbotUserId ?? 'default' } = {}) {
     const path = request.url.split('?')[0];
     if (path === PROFILE_RPC_PATH) {
@@ -102,6 +143,9 @@ export class UserProfilePhoto {
     }
     check(request.method === 'POST', 405, '不支持的请求方法');
     const input = await jsonBody(request, MAX_PHOTO_BODY, { allowEmpty: true });
+    if (path === UPLOAD_PROFILE_PICTURE_RPC_PATH) {
+      return sendJson(response, 200, await this.uploadPicture(input, request, { userId }));
+    }
     return sendJson(response, 200, await this.save(input, request, { userId }));
   }
 

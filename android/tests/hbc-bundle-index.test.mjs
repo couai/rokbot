@@ -124,7 +124,7 @@ test('anchor rules: every rule resolves on official 1.27.0 (4364-byte SettingsSh
   assert.equal(summary.resolved, summary.total, rules.map(r => describeRule(r)).join('\n'));
   const sheet = rules.find(r => r.id === 'settings-sheet');
   assert.equal(sheet.size, 4364);
-  assert.equal(sheet.version, 'current');
+  assert.equal(sheet.version, '1.27.0');
   // 1.27 has no onPress that reads /settings/feedback as a property; the rule
   // still finds SettingsSheet's tap handler through its CreateClosure sites.
   const feedback = rules.find(r => r.id === 'feedback-onPress');
