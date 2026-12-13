@@ -11,7 +11,7 @@ import { join } from 'node:path';
 import { ledgerKey, ledgerRows, localHours, shiftDate, USAGE_FIELDS } from './usage-ledger.mjs';
 
 export const USAGE_RANGES = Object.freeze(['today', '7d', '30d', 'all', 'custom']);
-export const USAGE_DIMENSIONS = Object.freeze(['model', 'provider', 'profile', 'kind', 'agent']);
+export const USAGE_DIMENSIONS = Object.freeze(['model', 'provider', 'profile', 'kind', 'agent', 'user']);
 /** The breakdown key (and filter value) of rows without the field. */
 export const NONE = '(none)';
 const RANGE_DAYS = { today: 1, '7d': 7, '30d': 30 };
@@ -95,8 +95,10 @@ export async function firstLedgerDate(directory) {
 const counted = value => Number.isSafeInteger(value) && value > 0 ? value : 0;
 const text = value => typeof value === 'string' && value ? value : undefined;
 /** The value of a row for a dimension or filter; NONE when the row did not record it. */
-export function dimensionKey(row, dimension) {
-  const value = { model: row.model, provider: row.providerId, profile: row.profileId, kind: row.kind, agent: row.agentId }[dimension];
+export function dimensionKey(row, dimension, resolveUserId = null) {
+  const value = dimension === 'user'
+    ? (resolveUserId ? resolveUserId(row) : row.userId)
+    : { model: row.model, provider: row.providerId, profile: row.profileId, kind: row.kind, agent: row.agentId }[dimension];
   return text(value) ?? NONE;
 }
 
@@ -230,10 +232,10 @@ function normalizeFilters(filters = {}) {
   }
   return kept;
 }
-function matches(row, filters) {
+function matches(row, filters, resolveUserId = null) {
   for (const [key, value] of Object.entries(filters)) {
     if (key === 'status') { if ((row.status ?? NONE) !== value) return false; }
-    else if (dimensionKey(row, key) !== value) return false;
+    else if (dimensionKey(row, key, resolveUserId) !== value) return false;
   }
   return true;
 }
@@ -247,11 +249,12 @@ function labelsFrom(names = {}) {
     profile: key => name(get(names.profiles, key)) ?? key,
     kind: key => key,
     agent: key => name(get(names.agents, key)) ?? key,
+    user: key => name(get(names.users, key)) ?? key,
   };
 }
 
 /** One request of the details list. Missing fields are null ("not recorded"). */
-function requestItem(row, labels, prices) {
+function requestItem(row, labels, prices, resolveUserId = null) {
   const value = (dimension, key) => key ? labels[dimension](key) : null;
   const counts = Object.fromEntries(USAGE_FIELDS.map(key => [key, counted(row[key])]));
   const durationMs = Number.isFinite(row.durationMs) ? row.durationMs : null;
@@ -259,8 +262,10 @@ function requestItem(row, labels, prices) {
   const generationMs = Number.isFinite(row.generationMs) && row.generationMs > 0 ? row.generationMs : null;
   const eligible = row.status !== 'error' && row.status !== 'cancelled';
   const outDurMs = generationMs ?? durationMs;
+  const uid = text(resolveUserId ? resolveUserId(row) : row.userId) ?? null;
   return { id: row.id, at: new Date(row.atMs).toISOString(), kind: row.kind ?? null, model: text(row.model) ?? null,
     agentId: row.agentId ?? null, agent: value('agent', row.agentId),
+    userId: uid, user: value('user', uid),
     profileId: row.profileId ?? null, profile: value('profile', row.profileId),
     providerId: row.providerId ?? null, provider: value('provider', row.providerId), effort: row.effort ?? null,
     ...counts,
@@ -315,7 +320,7 @@ function itemsOf(entry, start, { zone, from, to, rowFilter }) {
 }
 
 // One row: the options and `recorded` count every row of the range, the rest the filtered ones.
-function addItem(fold, item, { filters, priced, unit }) {
+function addItem(fold, item, { filters, priced, unit, resolveUserId = null }) {
   const { row } = item;
   if (fold.rows) {
     const { recorded } = fold;
@@ -325,20 +330,20 @@ function addItem(fold, item, { filters, priced, unit }) {
     if (row.status) recorded.status++;
     if (row.profileId) recorded.profile++;
     for (const dimension of USAGE_DIMENSIONS) {
-      const options = fold.options[dimension], key = dimensionKey(row, dimension);
+      const options = fold.options[dimension], key = dimensionKey(row, dimension, resolveUserId);
       const option = options.get(key) ?? options.set(key, { requests: 0, total: 0 }).get(key);
       option.requests++;
       option.total += counted(row.total);
     }
     fold.statuses.set(row.status ?? NONE, (fold.statuses.get(row.status ?? NONE) ?? 0) + 1);
   }
-  if (!matches(row, filters)) return;
+  if (!matches(row, filters, resolveUserId)) return;
   const cost = priced ? rowCost(row, priced) : null;
   addRow(fold.totals, row, priced, cost);
   if (!fold.rows) return;
   fold.rows.push(row);
   for (const dimension of USAGE_DIMENSIONS) {
-    const groups = fold.dimensions[dimension], key = dimensionKey(row, dimension);
+    const groups = fold.dimensions[dimension], key = dimensionKey(row, dimension, resolveUserId);
     addRow(groups.get(key) ?? groups.set(key, emptyTotals()).get(key), row, priced, cost);
   }
   const bucket = fold.buckets.get(bucketOf(item, unit));
@@ -400,15 +405,15 @@ function remember(key, fold) {
 
 // The fold of `range` for the query, up to date with the ledger files.
 async function foldRange(directory, query, range, detail) {
-  const { zone, applied, priced, pricesKey, rowFilter = null } = query, { from, to } = range;
+  const { zone, applied, priced, pricesKey, rowFilter = null, resolveUserId = null } = query, { from, to } = range;
   const paths = [];
   // Every UTC day that can hold a row of a local day in [from, to], whatever the offset.
   for (let day = shiftDate(from, -1); day <= shiftDate(to, 1); day = shiftDate(day, 1)) paths.push(join(directory, day + '.jsonl'));
   const versions = await Promise.all(paths.map(ledgerKey));
-  // A per-user `rowFilter` is a closure, so it cannot form a cache key: those reports are folded
-  // once per request and never shared, while the unfiltered ones keep the cached folds.
-  const key = pricesKey === null || rowFilter ? null : JSON.stringify([directory, zone, from, to, detail, applied, pricesKey]);
-  const context = { zone, from, to, filters: applied, priced, unit: range.unit, rowFilter };
+  // A per-user `rowFilter` or `resolveUserId` is a closure, so it cannot form a cache key: those
+  // reports are folded once per request and never shared, while the unfiltered ones keep the cached folds.
+  const key = pricesKey === null || rowFilter || resolveUserId ? null : JSON.stringify([directory, zone, from, to, detail, applied, pricesKey]);
+  const context = { zone, from, to, filters: applied, priced, unit: range.unit, rowFilter, resolveUserId };
   const fold = key === null ? undefined : folds.get(key);
   const first = fold ? versions.findIndex((version, index) => version !== fold.files[index].key) : 0;
   if (fold && first < 0) return remember(key, fold);
@@ -444,19 +449,19 @@ function pricesKey(prices) {
  * `names`: { agents, profiles, providers } as Maps or objects of id → name (or { name }).
  * `prices`: see rowCost(); without prices every cost is null.
  */
-async function prepare(directory, { timeZone = 'UTC', now = new Date(), range: id = '7d', from, to, filters, names, prices, rowFilter = null } = {}) {
+async function prepare(directory, { timeZone = 'UTC', now = new Date(), range: id = '7d', from, to, filters, names, prices, rowFilter = null, resolveUserId = null } = {}) {
   const zone = new Intl.DateTimeFormat('en-CA', { timeZone }).resolvedOptions().timeZone;
   const today = localDate(now, zone);
   const first = id === 'all' ? await firstLedgerDate(directory) : null;
   const range = resolveRange(id, { today, from, to, first });
   const applied = normalizeFilters(filters), labels = labelsFrom(names), priced = prices && Object.keys(prices).length ? prices : null;
-  return { zone, today, range, applied, labels, priced, rowFilter, pricesKey: pricesKey(priced) };
+  return { zone, today, range, applied, labels, priced, rowFilter, resolveUserId, pricesKey: pricesKey(priced) };
 }
 
 export async function usageReport(directory, request = {}) {
   const { now = new Date(), offset = 0, limit = 50 } = request;
   return serial(directory, async () => {
-    const query = await prepare(directory, { ...request, now }), { zone, today, range, applied, labels, priced } = query;
+    const query = await prepare(directory, { ...request, now }), { zone, today, range, applied, labels, priced, resolveUserId } = query;
     const fold = await foldRange(directory, query, range, true);
     const before = range.previous && await foldRange(directory, query, range.previous, false);
     const totals = finish(fold.totals, Boolean(priced)), previousTotals = before ? finish(before.totals, Boolean(priced)) : null;
@@ -484,7 +489,7 @@ export async function usageReport(directory, request = {}) {
     const start = Math.max(0, Number.isSafeInteger(Number(offset)) ? Number(offset) : 0);
     // Newest first: the page is read backwards from the end of the oldest-first rows.
     const items = [];
-    for (let index = fold.rows.length - 1 - start; index >= 0 && items.length < size; index--) items.push(requestItem(fold.rows[index], labels, priced));
+    for (let index = fold.rows.length - 1 - start; index >= 0 && items.length < size; index--) items.push(requestItem(fold.rows[index], labels, priced, resolveUserId));
     return {
       version: 2, timeZone: zone, generatedAt: now.toISOString(), today,
       range: { id: range.id, from: range.from, to: range.to, days: range.days, unit: range.unit },
@@ -517,15 +522,15 @@ const localStamp = (iso, zone) => {
 };
 
 /** The requests as CSV (UTF-8 with BOM for spreadsheets), local times in `zone`. */
-export function usageCsv(items, zone = 'UTC', { priced = false } = {}) {
-  const heads = ['时间', 'Bot', '场景', '模型', '服务商', '配置', '输入 Token', '缓存命中 Token', '缓存写入 Token', '输出 Token', '推理 Token',
+export function usageCsv(items, zone = 'UTC', { priced = false, includeUser = false } = {}) {
+  const heads = ['时间', ...(includeUser ? ['用户'] : []), 'Bot', '场景', '模型', '服务商', '配置', '输入 Token', '缓存命中 Token', '缓存写入 Token', '输出 Token', '推理 Token',
     '合计 Token', '缓存命中率', '输出吞吐（tok/s）', ...(priced ? ['花费'] : []), '耗时（毫秒）', '状态', '错误', '请求 ID'];
   const lines = [heads.map(csvCell).join(',')];
   for (const item of items) {
     const hitRate = typeof item.cacheHitRate === 'number' ? item.cacheHitRate : (item.input > 0 ? item.cached / item.input : null);
     const tps = typeof item.outputTokensPerSec === 'number' ? item.outputTokensPerSec
       : (item.durationMs > 0 && item.output > 0 ? Math.round((item.output / (item.durationMs / 1000)) * 10) / 10 : null);
-    lines.push([localStamp(item.at, zone), item.agent ?? MISSING, item.kind ? KIND_LABELS[item.kind] ?? item.kind : MISSING,
+    lines.push([localStamp(item.at, zone), ...(includeUser ? [item.user ?? MISSING] : []), item.agent ?? MISSING, item.kind ? KIND_LABELS[item.kind] ?? item.kind : MISSING,
       item.model ?? MISSING, item.provider ?? MISSING, item.profile ?? MISSING, item.input, item.cached, item.cacheWrite, item.output,
       item.reasoning, item.total, hitRate === null ? MISSING : `${(hitRate * 100).toFixed(1)}%`, tps === null ? MISSING : tps,
       ...(priced ? [item.cost === null ? MISSING : Number(item.cost.toFixed(6))] : []),
@@ -538,10 +543,10 @@ export function usageCsv(items, zone = 'UTC', { priced = false } = {}) {
 /** Every filtered request of the range (newest first, at most 100,000) as { filename, csv, count }. */
 export async function usageExport(directory, options = {}) {
   return serial(directory, async () => {
-    const query = await prepare(directory, options), { zone, range, labels, priced } = query;
+    const query = await prepare(directory, options), { zone, range, labels, priced, resolveUserId } = query;
     const { rows } = await foldRange(directory, query, range, true);
-    const items = rows.slice(-MAX_EXPORT).reverse().map(row => requestItem(row, labels, priced));
+    const items = rows.slice(-MAX_EXPORT).reverse().map(row => requestItem(row, labels, priced, resolveUserId));
     return { filename: `rokbot-usage-${range.from}${range.from === range.to ? '' : `_${range.to}`}.csv`, count: items.length,
-      csv: usageCsv(items, zone, { priced: Boolean(priced) }) };
+      csv: usageCsv(items, zone, { priced: Boolean(priced), includeUser: Boolean(options.includeUser) }) };
   });
 }

@@ -1127,6 +1127,9 @@ public class View {
   public void setMinimumHeight(int h) {}
   public void setClickable(boolean c) {}
   public void setFocusable(boolean f) {}
+  public void setEnabled(boolean e) {}
+  public boolean isEnabled() { return true; }
+  public void setAlpha(float a) {}
 }`),
       writeOverride('android/view/ViewGroup.java', `package android.view;
 public class ViewGroup extends View {
@@ -1687,6 +1690,31 @@ public class RegressionHarness {
       threwIllegalArg = true;
     }
     check(threwIllegalArg, "Expected IllegalArgumentException for profiles:[null]");
+
+    // 4b. Member scoped model config & role promotion sync
+    JSONObject memberRes = new JSONObject("{"
+        + "\\"ok\\":true,\\"scope\\":\\"member\\",\\"canConfigureModel\\":true,"
+        + "\\"hostDefaultRoute\\":{\\"profileId\\":\\"pa\\",\\"effort\\":\\"low\\"},"
+        + "\\"userModelPolicy\\":{\\"profileId\\":\\"pb\\",\\"effort\\":\\"medium\\",\\"allowedProfileIds\\":[\\"pa\\",\\"pb\\"]},"
+        + "\\"config\\":{\\"version\\":1,\\"providers\\":[{\\"id\\":\\"p1\\",\\"name\\":\\"P1\\"}],\\"profiles\\":[{\\"id\\":\\"pa\\",\\"name\\":\\"Model A\\",\\"providerId\\":\\"p1\\",\\"model\\":\\"m-a\\"},{\\"id\\":\\"pb\\",\\"name\\":\\"Model B\\",\\"providerId\\":\\"p1\\",\\"model\\":\\"m-b\\"}],\\"defaultRoute\\":{\\"profileId\\":\\"pb\\",\\"effort\\":\\"medium\\"},\\"botRoutes\\":{\\"bot-1\\":{\\"profileId\\":\\"pa\\",\\"effort\\":\\"low\\"}}}"
+        + "}");
+    applyServerResponse.invoke(ma, memberRes, true);
+    renderData.invoke(ma);
+    check("member".equals(getField(ma, "mModelScope")), "member scope must be stored");
+    check("pb".equals(getField(ma, "mUserDefaultProfileId")), "mUserDefaultProfileId must initialize from userModelPolicy");
+    JSONObject memberPayload = (JSONObject) buildSavePayload.invoke(ma);
+    check("member".equals(memberPayload.optString("scope", "")), "member save payload must include scope=member");
+    check("pb".equals(memberPayload.getJSONObject("userDefaultRoute").optString("profileId", "")), "member payload includes userDefaultRoute");
+    check(!memberPayload.has("providers"), "member payload must not include host providers");
+    setFieldSuper(ma, "mUserDefaultProfileId", "");
+    JSONObject followHostPayload = (JSONObject) buildSavePayload.invoke(ma);
+    check(followHostPayload.isNull("userDefaultRoute"), "clearing member default emits userDefaultRoute: null");
+
+    Storage.setAccountMeta(app, "u_bob", "bob", "Bob", "member", deviceId);
+    check("member".equals(Storage.getAccountRole(app)), "role starts as member");
+    check(Storage.setAccountRole(app, "admin"), "setAccountRole promotes cached role");
+    check(!Storage.setAccountRole(app, "admin"), "redundant setAccountRole returns false");
+    check("admin".equals(Storage.getAccountRole(app)), "role updated to admin");
 
     // 5. DeltaPatcher signed long overflow check
     File badOverflowDelta = new File(filesDirPath, "overflow.rbdelta");

@@ -115,7 +115,12 @@ export const memberConsoleClosed = () =>
 
 export function isAdminPairedDevice(device) {
   if (device?.role === "member") return false;
-  return device?.pairedWith === "password" || device?.pairedWith === "admin-web";
+  return (
+    device?.pairedWith === "password" ||
+    device?.pairedWith === "user-password" ||
+    device?.pairedWith === "admin-web" ||
+    device?.pairedWith === "user-web"
+  );
 }
 
 const normalizeKey = (value) =>
@@ -736,6 +741,31 @@ export class Auth {
 
   adminSession(token) {
     return this.sessionInfo(token)?.role === "admin";
+  }
+
+  async verifyAdminPassword(password, { userId = null } = {}) {
+    if (!this.initialized || typeof password !== "string" || !password) {
+      return false;
+    }
+    if (userId) {
+      const user = this._rawUser(userId);
+      if (
+        user &&
+        !user.disabled &&
+        user.role === "admin" &&
+        user.passwordHash &&
+        (await verifyPassword(password, user.passwordHash))
+      ) {
+        return true;
+      }
+    }
+    if (
+      this.store.value.admin &&
+      (await verifyPassword(password, this.store.value.admin))
+    ) {
+      return true;
+    }
+    return false;
   }
 
   async logout(token) {

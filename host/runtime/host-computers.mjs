@@ -21,36 +21,37 @@ function patchRawLocalExecBridge(bridge, defaultMachineId) {
     return origResolveProvider(computerId, live);
   };
 
-  bridge.requireProvider = function requireProvider(computerId, gate, allowImplicitSelection = false) {
+  bridge.requireProvider = function requireProvider(computerId, gate, allowImplicitSelection = false, ownerUserId = gate?.ownerUserId) {
     if (computerId === undefined) {
       if (defaultMachineId !== undefined) {
+        const allScoped = bridge.liveProviders(ownerUserId);
         const live = gate?.site === 'messages-op'
-          ? bridge.liveProviders().filter(provider => provider.messagesOp === true)
-          : bridge.liveProviders();
+          ? allScoped.filter(provider => provider.messagesOp === true)
+          : allScoped;
         const preferred = origResolveProvider(defaultMachineId, live);
         if (preferred !== undefined) return preferred;
-        return origRequireProvider(undefined, gate, false);
+        return origRequireProvider(undefined, gate, false, ownerUserId);
       }
-      return origRequireProvider(undefined, gate, false);
+      return origRequireProvider(undefined, gate, false, ownerUserId);
     }
-    return origRequireProvider(computerId, gate, allowImplicitSelection);
+    return origRequireProvider(computerId, gate, allowImplicitSelection, ownerUserId);
   };
 
   if (origRouteLabel) {
-    bridge.routeLabel = function routeLabel(computerId) {
-      if (computerId === undefined && defaultMachineId !== undefined && bridge.hasComputerId?.(defaultMachineId)) {
-        return origRouteLabel(defaultMachineId);
+    bridge.routeLabel = function routeLabel(computerId, ownerUserId) {
+      if (computerId === undefined && defaultMachineId !== undefined && bridge.hasComputerId?.(defaultMachineId, ownerUserId)) {
+        return origRouteLabel(defaultMachineId, ownerUserId);
       }
-      return origRouteLabel(computerId);
+      return origRouteLabel(computerId, ownerUserId);
     };
   }
 
   if (origGetProviderInfo) {
-    bridge.getProviderInfo = function getProviderInfo(computerId) {
-      if (computerId === undefined && defaultMachineId !== undefined && bridge.hasComputerId?.(defaultMachineId)) {
-        return origGetProviderInfo(defaultMachineId);
+    bridge.getProviderInfo = function getProviderInfo(computerId, ownerUserId) {
+      if (computerId === undefined && defaultMachineId !== undefined && bridge.hasComputerId?.(defaultMachineId, ownerUserId)) {
+        return origGetProviderInfo(defaultMachineId, ownerUserId);
       }
-      return origGetProviderInfo(computerId);
+      return origGetProviderInfo(computerId, ownerUserId);
     };
   }
 
@@ -100,6 +101,26 @@ export function installDefaultMachineRouting(localExec, rawDefaultMachineId) {
         if (preferred !== undefined) return preferred;
       }
       return origResolve(id, scope);
+    };
+  }
+
+  if (typeof localExec.userComputersForOwner === 'function') {
+    const origForOwner = localExec.userComputersForOwner.bind(localExec);
+    localExec.userComputersForOwner = function userComputersForOwner(ownerUserId) {
+      const uc = origForOwner(ownerUserId);
+      if (uc && typeof uc.resolve === 'function' && !patchedUserComputers.has(uc)) {
+        patchedUserComputers.add(uc);
+        const origScopedResolve = uc.resolve.bind(uc);
+        uc.resolve = function resolve(id, scope) {
+          ensureRawBridgePatched();
+          if (id === undefined && defaultMachineId !== undefined) {
+            const preferred = origScopedResolve(defaultMachineId, scope);
+            if (preferred !== undefined) return preferred;
+          }
+          return origScopedResolve(id, scope);
+        };
+      }
+      return uc;
     };
   }
 
@@ -169,13 +190,17 @@ export function observeHostComputers(bridge, { send, intervalMs = 5000, getPermi
       const ceiling = VALID_PERMISSIONS.has(perms?.ceiling) ? perms.ceiling : undefined;
       const defaultPermission = VALID_PERMISSIONS.has(perms?.defaultPermission) ? perms.defaultPermission : undefined;
       const byMachine = perms?.byMachineId && typeof perms.byMachineId === 'object' ? perms.byMachineId : null;
-      const computers = bridge.userComputers.list().map(({ id, label, connected }) => {
+      const rawComputers = typeof bridge.listComputers === 'function'
+        ? bridge.listComputers()
+        : bridge.userComputers.list();
+      const computers = rawComputers.map(({ id, label, connected, ownerUserId }) => {
         const rawPerm = VALID_PERMISSIONS.has(byMachine?.[id]) ? byMachine[id] : defaultPermission;
         const localToolPermission = rawPerm !== undefined ? capPermission(rawPerm, ceiling) : undefined;
         return {
           id, label, connected: connected === true,
           platform: id.startsWith('mac-') ? 'darwin' : id.startsWith('win-') ? 'win32' : 'unknown',
           capabilities: ['exec', 'files'],
+          ...(ownerUserId ? { ownerUserId } : {}),
           ...(localToolPermission !== undefined ? { localToolPermission } : {}),
         };
       });

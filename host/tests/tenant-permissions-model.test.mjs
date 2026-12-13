@@ -630,3 +630,194 @@ test("HTTP gateway enforces fine-grained permissions, VNC ticket revocation, and
   assert.equal((await rpc("getForeverBoxStatus", adminToken, { id: AGENT_ADMIN })).status, 200);
   assert.equal((await rpc("createAgent", adminToken, { name: "Admin Extra" })).status, 200);
 });
+
+test("member allowModelSwitch and admin promotion enable scoped and Host model configuration cleanly", async (t) => {
+  const { createSelfHostServer } = await import("../server/index.mjs");
+  const { Models } = await import("../server/models.mjs");
+  const dataDir = await mkdtemp(join(tmpdir(), "rokbot-member-model-"));
+  const hostDataDir = join(dataDir, "host-data");
+  await mkdir(join(hostDataDir, "agents", AGENT_ADMIN), { recursive: true });
+  await mkdir(join(hostDataDir, "agents", AGENT_BOB_1), { recursive: true });
+
+  const modelFile = join(dataDir, "model.env");
+  await new Models(dataDir, { filename: modelFile }).save({
+    version: 1,
+    providers: [{ id: "p1", name: "P1", apiFormat: "openai", baseUrl: "https://p1.example/v1", apiKey: "sk-host-secret-9999" }],
+    profiles: [
+      { id: "pa", name: "Model A", providerId: "p1", model: "model-a", efforts: ["low", "high"], contextWindowTokens: 64_000 },
+      { id: "pb", name: "Model B", providerId: "p1", model: "model-b", efforts: ["medium"], contextWindowTokens: 64_000 },
+      { id: "pc", name: "Model C", providerId: "p1", model: "model-c", efforts: [], contextWindowTokens: 64_000 },
+    ],
+    defaultRoute: { profileId: "pa", effort: "low", fallbacks: [] },
+    botRoutes: {
+      [AGENT_ADMIN]: { profileId: "pc", effort: "default" },
+    },
+  });
+
+  const core = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const urlPath = (req.url || "").split("?")[0];
+    if (req.method === "GET" && urlPath === "/events") {
+      res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+      return res.end(": ok\n\n");
+    }
+    res.writeHead(200, { "content-type": "application/json" });
+    if (urlPath.endsWith("/listAgents")) {
+      return res.end(JSON.stringify([{ id: AGENT_ADMIN, name: "Admin Bot" }, { id: AGENT_BOB_1, name: "Bob Bot 1" }]));
+    }
+    res.end(JSON.stringify({ ok: true }));
+  });
+  await new Promise((done) => core.listen(0, "127.0.0.1", done));
+  const coreUrl = `http://127.0.0.1:${core.address().port}`;
+
+  const server = await createSelfHostServer({
+    dataDir,
+    hostDataDir,
+    modelFile,
+    hostUrl: coreUrl,
+    vncUrl: coreUrl,
+    forkVncUrl: coreUrl,
+    internalToken: "t".repeat(40),
+  });
+  await server.start(0, "127.0.0.1", 0);
+  const origin = `http://127.0.0.1:${server.server.address().port}`;
+  t.after(async () => {
+    await server.close();
+    await new Promise((done) => core.close(done));
+    await rm(dataDir, { recursive: true, force: true });
+  });
+
+  const setup = await fetch(`${origin}/admin/api/setup`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-rokbot-csrf": "1", origin },
+    body: JSON.stringify({ setupKey: server.auth.setupKey, password: "admin-password-123" }),
+  });
+  assert.equal(setup.status, 200);
+  const adminCookie = setup.headers.get("set-cookie").split(";")[0];
+
+  const createBob = await fetch(`${origin}/admin/api/users`, {
+    method: "POST",
+    headers: { cookie: adminCookie, "content-type": "application/json", "x-rokbot-csrf": "1", origin },
+    body: JSON.stringify({
+      username: "bob",
+      password: "bob-password-123",
+      role: "member",
+      policy: {
+        permissions: { allowModelSwitch: true },
+        model: { profileId: "pa", allowedProfileIds: ["pa", "pb"] },
+      },
+    }),
+  });
+  assert.equal(createBob.status, 201);
+  const bobId = (await createBob.json()).user.id;
+  await server.tenants.assignAgentOwner(AGENT_ADMIN, PRIMARY_USER_ID);
+  await server.tenants.assignAgentOwner(AGENT_BOB_1, bobId);
+
+  // Pair Bob via username + password (pairedWith = "user-password")
+  const pairBob = await fetch(`${origin}/connect/pair`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ username: "bob", password: "bob-password-123", deviceName: "Bob Desktop", platform: "desktop" }),
+  });
+  assert.equal(pairBob.status, 201);
+  const bobToken = (await pairBob.json()).token;
+
+  // 1) Member with allowModelSwitch=true sees modelConfigScope="member" and scoped /local/model
+  const bobStatus = await fetch(`${origin}/local/status`, {
+    headers: { authorization: `Bearer ${bobToken}` },
+  }).then((r) => r.json());
+  assert.equal(bobStatus.role, "member");
+  assert.equal(bobStatus.canConfigureModel, true);
+  assert.equal(bobStatus.modelConfigScope, "member");
+
+  const bobModelGet = await fetch(`${origin}/local/model`, {
+    headers: { authorization: `Bearer ${bobToken}` },
+  });
+  assert.equal(bobModelGet.status, 200);
+  const bobModelJson = await bobModelGet.json();
+  assert.equal(bobModelJson.scope, "member");
+  assert.equal(bobModelJson.canConfigureModel, true);
+  assert.deepEqual(bobModelJson.config.providers, [{ id: "p1", name: "P1" }], "member receives only provider id and display name without secrets");
+  assert.equal(bobModelJson.config.providers[0].apiKey, undefined);
+  assert.deepEqual(bobModelJson.config.profiles.map((p) => p.id), ["pa", "pb"]);
+  assert.equal(bobModelJson.config.botRoutes[AGENT_ADMIN], undefined, "member must not see admin bot routes");
+  assert.equal(bobModelJson.userModelPolicy.profileId, "pa");
+
+  // 2) Member can save userDefaultRoute and own Bot route without mutating Host-wide config
+  const bobModelPutOk = await fetch(`${origin}/local/model`, {
+    method: "PUT",
+    headers: { authorization: `Bearer ${bobToken}`, "content-type": "application/json" },
+    body: JSON.stringify({
+      userDefaultRoute: { profileId: "pb", effort: "medium" },
+      botRoutes: { [AGENT_BOB_1]: { profileId: "pa", effort: "high" } },
+    }),
+  });
+  assert.equal(bobModelPutOk.status, 200);
+  const savedUserPolicy = server.tenants.policyForUser(bobId);
+  assert.equal(savedUserPolicy.model.profileId, "pb");
+  assert.equal(savedUserPolicy.model.effort, "medium");
+  const hostAfterMemberPut = await server.models.current();
+  assert.equal(hostAfterMemberPut.routing.defaultRoute.profileId, "pa", "Host defaultRoute must remain unchanged");
+  assert.equal(hostAfterMemberPut.routing.botRoutes[AGENT_ADMIN].profileId, "pc", "Admin bot route must remain unchanged");
+  assert.equal(hostAfterMemberPut.routing.botRoutes[AGENT_BOB_1].profileId, "pa");
+
+  // 3) Member is blocked from disallowed profile or another user's Bot
+  const bobBadProfile = await fetch(`${origin}/local/model`, {
+    method: "PUT",
+    headers: { authorization: `Bearer ${bobToken}`, "content-type": "application/json" },
+    body: JSON.stringify({ userDefaultRoute: { profileId: "pc", effort: "default" }, botRoutes: {} }),
+  });
+  assert.equal(bobBadProfile.status, 403);
+  const bobBadAgent = await fetch(`${origin}/local/model`, {
+    method: "PUT",
+    headers: { authorization: `Bearer ${bobToken}`, "content-type": "application/json" },
+    body: JSON.stringify({ botRoutes: { [AGENT_ADMIN]: { profileId: "pa", effort: "low" } } }),
+  });
+  assert.equal(bobBadAgent.status, 403);
+
+  // 4) Promote Bob to admin: existing user-password device immediately gains host model privileges
+  // and step-up verification accepts Bob's own password
+  const promoteRes = await fetch(`${origin}/admin/api/users/${bobId}`, {
+    method: "PATCH",
+    headers: { cookie: adminCookie, "content-type": "application/json", "x-rokbot-csrf": "1", origin },
+    body: JSON.stringify({ role: "admin" }),
+  });
+  assert.equal(promoteRes.status, 200);
+  const promotedUser = (await promoteRes.json()).user;
+  assert.equal(promotedUser.role, "admin");
+  assert.equal(promotedUser.policy.permissions.allowModelSwitch, true);
+
+  const promotedStatus = await fetch(`${origin}/local/status`, {
+    headers: { authorization: `Bearer ${bobToken}` },
+  }).then((r) => r.json());
+  assert.equal(promotedStatus.role, "admin");
+  assert.equal(promotedStatus.isAdmin, true);
+  assert.equal(promotedStatus.canConfigureModel, true);
+  assert.equal(promotedStatus.modelConfigScope, "host");
+
+  const promotedModelGet = await fetch(`${origin}/local/model`, {
+    headers: { authorization: `Bearer ${bobToken}` },
+  });
+  assert.equal(promotedModelGet.status, 200);
+  const promotedModelJson = await promotedModelGet.json();
+  assert.equal(promotedModelJson.scope, "host");
+  assert.equal(promotedModelJson.config.providers.length, 1);
+
+  // Also test step-up verification for a newly paired pairing-key device belonging to promoted admin
+  const pkRes = await fetch(`${origin}/admin/api/pairing-keys`, {
+    method: "POST",
+    headers: { cookie: adminCookie, "content-type": "application/json", "x-rokbot-csrf": "1", origin },
+    body: JSON.stringify({ userId: bobId }),
+  });
+  const { pairingKey } = await pkRes.json();
+  const pairBobKey = await fetch(`${origin}/connect/pair`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ pairingKey, deviceName: "Bob Key Device", platform: "desktop" }),
+  });
+  const bobKeyToken = (await pairBobKey.json()).token;
+  assert.equal((await fetch(`${origin}/local/model`, {
+    headers: { authorization: `Bearer ${bobKeyToken}`, "x-rokbot-admin-password": "bob-password-123" },
+  })).status, 200);
+});

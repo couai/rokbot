@@ -34,8 +34,8 @@ final class UsageReport {
     /** The breakdown key / filter value of rows without the field. */
     static final String NONE = "(none)";
     static final String[] RANGE_IDS = {"today", "7d", "30d", "all", "custom"};
-    static final String[] DIMENSIONS = {"model", "provider", "profile", "kind", "agent"};
-    static final String[] FILTER_KEYS = {"model", "provider", "profile", "kind", "agent", "status"};
+    static final String[] DIMENSIONS = {"model", "provider", "profile", "kind", "agent", "user"};
+    static final String[] FILTER_KEYS = {"model", "provider", "profile", "kind", "agent", "user", "status"};
     static final int MAX_CUSTOM_DAYS = 400;
     static final int PAGE_SIZE = 20;
     static final String MINUS = "−";
@@ -100,7 +100,7 @@ final class UsageReport {
     }
 
     static final class Request {
-        String id, at, kind, model, agentId, agent, profileId, profile, providerId, provider, effort, status, error, requestId;
+        String id, at, kind, model, agentId, agent, userId, user, profileId, profile, providerId, provider, effort, status, error, requestId;
         long input, output, total, cached, cacheWrite, reasoning;
         Long durationMs, ttftMs, generationMs;
         Double outputTokensPerSec, totalTokensPerSec, cacheHitRate, cost;
@@ -113,6 +113,9 @@ final class UsageReport {
         int days;
         /** null for range=all. */
         String previousFrom, previousTo;
+        String scope = "self";
+        boolean canViewAllUsers, multiUser;
+        String currentUserId;
         Map<String, String> filters = new LinkedHashMap<>();
         boolean priced;
         Totals totals = new Totals();
@@ -131,6 +134,10 @@ final class UsageReport {
         List<Row> rows(String dimension) {
             List<Row> rows = dimensions.get(dimension);
             return rows == null ? Collections.<Row>emptyList() : rows;
+        }
+
+        boolean showUserDimension() {
+            return "all".equals(scope) && (multiUser || rows("user").size() > 1);
         }
 
         boolean empty() { return totals.requests == 0; }
@@ -181,6 +188,11 @@ final class UsageReport {
             }
         }
         r.priced = json.optBoolean("priced", false);
+        String sc = str(json, "scope");
+        r.scope = "all".equals(sc) ? "all" : "self";
+        r.canViewAllUsers = json.optBoolean("canViewAllUsers", false);
+        r.multiUser = json.optBoolean("multiUser", false);
+        r.currentUserId = str(json, "currentUserId");
         String currency = json.optString("currency", "");
         sCurrency = currency.matches("[A-Z]{3}") ? currency : null;
         r.totals.read(json.optJSONObject("totals"));
@@ -268,6 +280,8 @@ final class UsageReport {
             q.model = str(o, "model");
             q.agentId = str(o, "agentId");
             q.agent = str(o, "agent");
+            q.userId = str(o, "userId");
+            q.user = str(o, "user");
             q.profileId = str(o, "profileId");
             q.profile = str(o, "profile");
             q.providerId = str(o, "providerId");
@@ -315,11 +329,19 @@ final class UsageReport {
      */
     static String query(String timeZone, String range, String from, String to, Map<String, String> filters,
                         int offset, int limit, boolean export) {
+        return query(timeZone, range, from, to, filters, offset, limit, export, null);
+    }
+
+    static String query(String timeZone, String range, String from, String to, Map<String, String> filters,
+                        int offset, int limit, boolean export, String scope) {
         StringBuilder b = new StringBuilder("/local/usage/report?timeZone=").append(encode(timeZone));
         String id = range == null || range.trim().isEmpty() ? "7d" : range.trim();
         b.append("&range=").append(encode(id));
         if ("custom".equals(id)) {
             b.append("&from=").append(encode(from)).append("&to=").append(encode(to));
+        }
+        if (scope != null && !scope.trim().isEmpty()) {
+            b.append("&scope=").append(encode(scope.trim()));
         }
         if (filters != null) {
             for (String key : FILTER_KEYS) {
@@ -375,6 +397,7 @@ final class UsageReport {
             case "profile": return zh ? "配置" : "Profile";
             case "kind": return zh ? "场景" : "Scene";
             case "agent": return "Bot";
+            case "user": return zh ? "用户" : "User";
             case "status": return zh ? "状态" : "Status";
             default: return dimension;
         }

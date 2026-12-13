@@ -703,7 +703,13 @@ export async function createSelfHostServer(options = {}) {
     }, modelContextSyncIntervalMs)
     : null;
   modelContextSyncTimer?.unref();
-  const desktopCapabilities = new DesktopCapabilities({ authenticate: device, connections, internalToken, enabled: () => harness.current().macComputer });
+  const desktopCapabilities = new DesktopCapabilities({
+    authenticate: device,
+    connections,
+    internalToken,
+    enabled: () => harness.current().macComputer,
+    ownerOfAgent: (agentId) => tenants.ownerOf(agentId) ?? PRIMARY_USER_ID,
+  });
   const pluginUi = createPluginUi({
     desktopCapabilities,
     dataDir,
@@ -814,23 +820,54 @@ export async function createSelfHostServer(options = {}) {
     models,
     limiter,
   });
-  const usageFilterFor = (userId, isAdmin) =>
-    isAdmin || !userId ? null : (row) => Boolean(row?.agentId && canAccessAgent(userId, row.agentId));
+  const resolveUsageUserId = (row) => {
+    if (typeof row?.userId === "string" && row.userId) return row.userId;
+    if (typeof row?.agentId === "string" && row.agentId) {
+      return tenants.ownerOf(row.agentId) ?? PRIMARY_USER_ID;
+    }
+    return PRIMARY_USER_ID;
+  };
+  const usageFilterFor = (userId, { allUsers = false, filterUser = null } = {}) => {
+    if (filterUser) return (row) => resolveUsageUserId(row) === filterUser;
+    if (allUsers || !userId) return null;
+    return (row) => resolveUsageUserId(row) === userId;
+  };
   // ?timeZone= (default: the Host's) and an optional ?period=today|7d|30d to return one period.
-  const usage = (url, { userId = null, isAdmin = true } = {}) => {
+  const usage = (url, { userId = null, isAdmin = true, defaultAllUsers = false } = {}) => {
     const timeZone = url.searchParams.get('timeZone') || process.env.TZ || 'UTC', period = url.searchParams.get('period') || undefined;
     try { new Intl.DateTimeFormat('en', { timeZone }).format(); }
     catch { throw new HttpError(400, 'Invalid time zone'); }
     if (period && !USAGE_PERIODS.some(item => item.id === period)) throw new HttpError(400, 'Invalid period');
-    return usageSummary(join(dataDir, 'usage'), timeZone, new Date(), { period, rowFilter: usageFilterFor(userId, isAdmin) });
+    const requestedScope = url.searchParams.get('scope');
+    const requestedUser = url.searchParams.get('user') || null;
+    if (requestedUser && !isAdmin && userId && requestedUser !== userId) {
+      throw new HttpError(403, '无权查看其他用户的用量');
+    }
+    const allUsers = isAdmin && (requestedScope === 'all' || (requestedScope !== 'self' && defaultAllUsers));
+    return usageSummary(join(dataDir, 'usage'), timeZone, new Date(), {
+      period,
+      rowFilter: usageFilterFor(userId, { allUsers, filterUser: requestedUser }),
+    });
   };
   // The usage report (host/runtime/usage-report.mjs): ?timeZone=&range=today|7d|30d|all|custom
-  // (&from=&to= local dates), filters ?model=&provider=&profile=&kind=&agent=&status=, a page of
+  // (&from=&to= local dates), filters ?model=&provider=&profile=&kind=&agent=&user=&status=, a page of
   // requests ?offset=&limit=, or ?export=csv for every request as { filename, csv, count }.
   // Bot and model profile names are looked up here; the ledger keeps only their ids.
   const usageHostCall = internalHostClient(hostUrl, internalToken);
   let usageNamesCache = null;
-  const usageNames = async (userId = null, isAdmin = true) => {
+  const userLabelMap = () => {
+    const map = new Map();
+    for (const u of auth.users()) {
+      if (!u?.id) continue;
+      const label = u.displayName && u.displayName !== u.username
+        ? `${u.displayName} (@${u.username})`
+        : (u.username || u.id);
+      map.set(u.id, label);
+    }
+    if (!map.has(PRIMARY_USER_ID)) map.set(PRIMARY_USER_ID, "管理员");
+    return map;
+  };
+  const usageNames = async (userId = null, { allUsers = false } = {}) => {
     if (!usageNamesCache || Date.now() - usageNamesCache.at >= 30000) {
       const [agents, config] = await Promise.all([
         usageHostCall('listAgents', {}, { signal: AbortSignal.timeout(4000) }).catch(() => null),
@@ -844,15 +881,22 @@ export async function createSelfHostServer(options = {}) {
       // A failed bot lookup is retried on the next request instead of caching empty names.
       if (Array.isArray(agents)) usageNamesCache = { at: Date.now(), names };
       if (!Array.isArray(agents) && !usageNamesCache) {
-        if (isAdmin || !userId) return names;
-        return { ...names, agents: new Map() };
+        const users = userLabelMap();
+        if (allUsers || !userId) return { ...names, users };
+        return {
+          ...names,
+          agents: new Map(),
+          users: users.has(userId) ? new Map([[userId, users.get(userId)]]) : new Map(),
+        };
       }
     }
     const cached = usageNamesCache.names;
-    if (isAdmin || !userId) return cached;
+    const users = userLabelMap();
+    if (allUsers || !userId) return { ...cached, users };
     return {
       ...cached,
       agents: new Map([...cached.agents.entries()].filter(([id]) => canAccessAgent(userId, id))),
+      users: users.has(userId) ? new Map([[userId, users.get(userId)]]) : new Map(),
     };
   };
   // Optional prices per model, per million tokens: { "model": { "input": 2, "output": 8, "cached": 0.5 } }.
@@ -862,20 +906,47 @@ export async function createSelfHostServer(options = {}) {
       return value && typeof value === 'object' && !Array.isArray(value) ? value : null;
     } catch { return null; }
   };
-  const usageReportFor = async (url, { userId = null, isAdmin = true } = {}) => {
+  const usageReportFor = async (url, { userId = null, isAdmin = true, defaultAllUsers = false } = {}) => {
     const query = url.searchParams, timeZone = query.get('timeZone') || process.env.TZ || 'UTC';
     try { new Intl.DateTimeFormat('en', { timeZone }).format(); }
     catch { throw new HttpError(400, 'Invalid time zone'); }
-    const filters = Object.fromEntries(['model', 'provider', 'profile', 'kind', 'agent', 'status']
+    const requestedScope = query.get('scope');
+    const allUsers = isAdmin && (requestedScope === 'all' || (requestedScope !== 'self' && defaultAllUsers));
+    const filters = Object.fromEntries(['model', 'provider', 'profile', 'kind', 'agent', 'user', 'status']
       .map(key => [key, query.get(key) || undefined]).filter(([, value]) => value));
-    if (!isAdmin && userId && filters.agent && !canAccessAgent(userId, filters.agent)) {
-      throw new HttpError(404, 'Bot 不存在');
+    if (!allUsers && userId) {
+      if (filters.agent && !canAccessAgent(userId, filters.agent)) {
+        throw new HttpError(404, 'Bot 不存在');
+      }
+      if (filters.user && filters.user !== userId) {
+        throw new HttpError(403, '无权查看其他用户的用量');
+      }
     }
-    const options = { timeZone, range: query.get('range') || '7d', from: query.get('from') || undefined, to: query.get('to') || undefined,
-      filters, offset: Number(query.get('offset') ?? 0), limit: Number(query.get('limit') ?? 50),
-      names: await usageNames(userId, isAdmin), prices: await usagePrices(), rowFilter: usageFilterFor(userId, isAdmin) };
+    const multiUser = auth.users().length > 1;
+    const options = {
+      timeZone,
+      range: query.get('range') || '7d',
+      from: query.get('from') || undefined,
+      to: query.get('to') || undefined,
+      filters,
+      offset: Number(query.get('offset') ?? 0),
+      limit: Number(query.get('limit') ?? 50),
+      names: await usageNames(userId, { allUsers }),
+      prices: await usagePrices(),
+      rowFilter: usageFilterFor(userId, { allUsers }),
+      resolveUserId: resolveUsageUserId,
+      includeUser: allUsers && multiUser,
+    };
     try {
-      return query.get('export') === 'csv' ? await usageExport(join(dataDir, 'usage'), options) : await usageReport(join(dataDir, 'usage'), options);
+      if (query.get('export') === 'csv') return await usageExport(join(dataDir, 'usage'), options);
+      const report = await usageReport(join(dataDir, 'usage'), options);
+      return {
+        ...report,
+        scope: allUsers ? 'all' : 'self',
+        canViewAllUsers: Boolean(isAdmin && multiUser),
+        multiUser,
+        currentUserId: userId ?? null,
+      };
     } catch (error) {
       if (error instanceof UsageReportError) throw new HttpError(400, error.message);
       throw error;
@@ -908,10 +979,19 @@ export async function createSelfHostServer(options = {}) {
     if (typeof manifest?.archive?.version === "string" && manifest.archive.version.trim()) return manifest.archive.version.trim();
     return null;
   }
-  function canDeviceConfigureModel(found) {
+  function canDeviceConfigureHostModel(found) {
     if (found?.role === "member") return false;
     const policy = modelSettings.current();
     return Boolean(policy.envAllowed && policy.allowDeviceModelConfig && (isAdminPairedDevice(found) || policy.allowGuestModelConfig));
+  }
+  function canMemberConfigureOwnModels(found) {
+    if (found?.role !== "member") return false;
+    if (userPermissionsFor(found).allowModelSwitch !== true) return false;
+    const policy = modelSettings.current();
+    return Boolean(policy.envAllowed && policy.allowDeviceModelConfig);
+  }
+  function canDeviceConfigureModel(found) {
+    return canDeviceConfigureHostModel(found) || canMemberConfigureOwnModels(found);
   }
   async function authorizeDeviceModel(request, found) {
     check(found?.role !== "member", 403, "普通用户跟随管理员的模型配置，不可修改");
@@ -922,10 +1002,57 @@ export async function createSelfHostServer(options = {}) {
     if (typeof stepUp === "string" && stepUp.length > 0) {
       limiter.check(`local-model-pw:${request.socket.remoteAddress}`, 5);
       limiter.check(`local-model-pw:device:${found.id}`, 5);
-      check(auth.initialized && await verifyPassword(stepUp, auth.store.value.admin), 403, "管理员密码不正确，无权修改模型配置");
+      check(await auth.verifyAdminPassword(stepUp, { userId: found.userId }), 403, "管理员密码不正确，无权修改模型配置");
       return;
     }
     throw new HttpError(403, "当前设备无权配置模型，请使用管理员密码配对或提供管理密码");
+  }
+  async function buildMemberModelResponse(found) {
+    const current = await models.currentOrEmpty();
+    const configured = isConfiguredModelRouting(current.routing);
+    const userPolicy = tenants.policyForUser(found.userId ?? PRIMARY_USER_ID);
+    const publicCfg = publicModelRouting(current.routing);
+    const allowedIds = Array.isArray(userPolicy.model?.allowedProfileIds) && userPolicy.model.allowedProfileIds.length > 0
+      ? new Set(userPolicy.model.allowedProfileIds)
+      : null;
+    const profiles = (publicCfg.profiles ?? []).filter((p) => !allowedIds || allowedIds.has(p.id));
+    const usedProviderIds = new Set(profiles.map((p) => p.providerId));
+    const providers = (publicCfg.providers ?? [])
+      .filter((p) => usedProviderIds.has(p.id))
+      .map((p) => ({ id: p.id, name: p.name }));
+    const botRoutes = filterModelForUser(publicCfg, found.userId, false).botRoutes ?? {};
+    const hostDefaultRoute = publicCfg.defaultRoute ?? null;
+    const assignedProfile = userPolicy.model?.profileId
+      ? profiles.find((p) => p.id === userPolicy.model.profileId) ?? null
+      : null;
+    const effectiveDefaultRoute = assignedProfile
+      ? {
+          profileId: assignedProfile.id,
+          effort: assignedProfile.efforts?.includes(userPolicy.model?.effort) ? userPolicy.model.effort : "default",
+          fallbacks: (hostDefaultRoute?.fallbacks ?? []).filter(
+            (fb) => (!allowedIds || allowedIds.has(fb.profileId)) && fb.profileId !== assignedProfile.id,
+          ),
+        }
+      : hostDefaultRoute;
+    return {
+      ok: true,
+      scope: "member",
+      config: {
+        version: 1,
+        providers,
+        profiles,
+        defaultRoute: effectiveDefaultRoute,
+        botRoutes,
+      },
+      hostDefaultRoute,
+      userModelPolicy: userPolicy.model,
+      configured,
+      needsModel: !configured,
+      routingMigrated: current.routingMigrated,
+      ...(current.corruptConfig ? { corruptConfig: true } : {}),
+      reload: await models.localReloadStatus({ isAdmin: false }),
+      canConfigureModel: true,
+    };
   }
   // The Host console belongs to administrators. Members use the apps, their paired devices and the
   // web client; signing in here mints them no session (Auth.login), so a member session can only be
@@ -1489,12 +1616,14 @@ export async function createSelfHostServer(options = {}) {
         await notifications.removeAgents(ownedAgentIds);
         await suggestions.removeAgents(ownedAgentIds);
         await models.removeBotRoutes(ownedAgentIds);
-        await removeUsageForAgents(join(dataDir, "usage"), ownedAgentIds);
+        await removeUsageForAgents(join(dataDir, "usage"), ownedAgentIds, { userIds: keepAccount ? [] : [targetId] });
         await removeRoutingForAgents(join(dataDir, "routing"), ownedAgentIds);
         usageNamesCache = null;
         // A Bot without an ownership record is the primary user's. While the core may still list
         // these, their records stay so they are never handed over to the primary account.
         if (coreDeleted) await tenants.removeAgents(ownedAgentIds);
+      } else if (!keepAccount) {
+        await removeUsageForAgents(join(dataDir, "usage"), [], { userIds: [targetId] });
       }
       await library.removeUser(targetId);
       if (keepAccount) {
@@ -1541,6 +1670,10 @@ export async function createSelfHostServer(options = {}) {
           if (savedPolicy.permissions?.virtualComputer === false) {
             revokeUserVncTickets(targetId);
           }
+        } else if (body?.role === "admin") {
+          savedPolicy = await tenants.setPolicyForUser(targetId, {
+            permissions: { ...DEFAULT_USER_PERMISSIONS, allowModelSwitch: true },
+          });
         }
         if (result.user?.disabled || body?.role !== undefined || body?.password) {
           webClient.revokeUserTickets(targetId);
@@ -1731,9 +1864,9 @@ export async function createSelfHostServer(options = {}) {
       return sendJson(response, 200, await modelSettings.save(await jsonBody(request)));
     }
     if (method === "GET" && path === "/admin/api/usage")
-      return sendJson(response, 200, await usage(new URL(request.url, origin), { userId, isAdmin }));
+      return sendJson(response, 200, await usage(new URL(request.url, origin), { userId, isAdmin, defaultAllUsers: true }));
     if (method === "GET" && path === "/admin/api/usage/report")
-      return sendJson(response, 200, await usageReportFor(new URL(request.url, origin), { userId, isAdmin }));
+      return sendJson(response, 200, await usageReportFor(new URL(request.url, origin), { userId, isAdmin, defaultAllUsers: true }));
     if (method === "PUT" && path === "/admin/api/model") {
       requireAdmin(actor);
       return sendJson(
@@ -1777,7 +1910,7 @@ export async function createSelfHostServer(options = {}) {
       return sendJson(
         response,
         200,
-        await models.test(await jsonBody(request)),
+        await models.test(await jsonBody(request), { userId }),
       );
     }
     const summarize = /^\/admin\/api\/agents\/([a-f0-9-]{1,128})\/summarize$/.exec(path);
@@ -2395,7 +2528,7 @@ export async function createSelfHostServer(options = {}) {
       const found = device(request, web);
       const [summary, reload, hostVersion] = await Promise.all([
         models.statusSummary(),
-        models.localReloadStatus({ isAdmin: found.role === "admin" && canDeviceConfigureModel(found) }),
+        models.localReloadStatus({ isAdmin: found.role === "admin" && canDeviceConfigureHostModel(found) }),
         readHostVersion(),
       ]);
       const policy = tenants.policyForUser(found.userId ?? PRIMARY_USER_ID);
@@ -2406,6 +2539,7 @@ export async function createSelfHostServer(options = {}) {
         configured: summary.configured,
         needsModel: summary.needsModel,
         canConfigureModel: canDeviceConfigureModel(found),
+        modelConfigScope: found.role === "admin" ? "host" : (canMemberConfigureOwnModels(found) ? "member" : "readonly"),
         pairedWith: found.pairedWith ?? null,
         userId: found.userId,
         role: found.role,
@@ -2424,11 +2558,18 @@ export async function createSelfHostServer(options = {}) {
     }
     if (request.method === "GET" && path === "/local/model") {
       const found = device(request, web);
+      if (found.role === "member") {
+        check(userPermissionsFor(found).allowModelSwitch === true, 403, "普通用户跟随管理员的模型配置，不可修改");
+        const policy = modelSettings.current();
+        check(policy.envAllowed && policy.allowDeviceModelConfig, 403, "Host 已禁用客户端模型配置");
+        return sendJson(response, 200, await buildMemberModelResponse(found));
+      }
       await authorizeDeviceModel(request, found);
       const current = await models.currentOrEmpty();
       const configured = isConfiguredModelRouting(current.routing);
       return sendJson(response, 200, {
         ok: true,
+        scope: "host",
         config: publicModelRouting(current.routing),
         hasJevApiKey: Boolean(current.jevApiKey),
         configured,
@@ -2441,11 +2582,80 @@ export async function createSelfHostServer(options = {}) {
     }
     if (request.method === "PUT" && path === "/local/model") {
       const found = device(request, web);
+      if (found.role === "member") {
+        check(userPermissionsFor(found).allowModelSwitch === true, 403, "普通用户跟随管理员的模型配置，不可修改");
+        const policy = modelSettings.current();
+        check(policy.envAllowed && policy.allowDeviceModelConfig, 403, "Host 已禁用客户端模型配置");
+        const body = await jsonBody(request);
+        check(body && typeof body === "object" && !Array.isArray(body), 400, "模型配置无效");
+        const current = await models.currentOrEmpty();
+        check(isConfiguredModelRouting(current.routing), 400, "Host 尚未配置模型，请先由管理员配置模型服务");
+        const userPolicy = tenants.policyForUser(found.userId ?? PRIMARY_USER_ID);
+        const profileById = new Map((current.routing?.profiles ?? []).map((p) => [p.id, p]));
+        const allowedIds = Array.isArray(userPolicy.model?.allowedProfileIds) && userPolicy.model.allowedProfileIds.length > 0
+          ? new Set(userPolicy.model.allowedProfileIds)
+          : null;
+        const validateAllowedProfile = (profileId) => {
+          check(typeof profileId === "string" && profileId.trim().length > 0, 400, "模型配置 ID 无效");
+          const trimmed = profileId.trim();
+          const profile = profileById.get(trimmed);
+          check(profile, 400, `未知模型配置：${trimmed}`);
+          check(!allowedIds || allowedIds.has(trimmed), 403, "所选模型不在当前账号允许使用的模型列表中");
+          return profile;
+        };
+        const validateEffort = (profile, effort) => {
+          const val = typeof effort === "string" && effort.trim() ? effort.trim() : "default";
+          check(val === "default" || (profile.efforts ?? []).includes(val), 400, `模型“${profile.name || profile.id}”不支持推理强度：${val}`);
+          return val;
+        };
+        if (body.botRoutes !== undefined) {
+          check(body.botRoutes && typeof body.botRoutes === "object" && !Array.isArray(body.botRoutes), 400, "Bot 路由配置无效");
+          const nextOwnBotRoutes = {};
+          for (const [agentId, route] of Object.entries(body.botRoutes)) {
+            check(canAccessAgent(found.userId, agentId), 403, "无权修改该 Bot 的模型配置");
+            check(route && typeof route === "object" && !Array.isArray(route), 400, "Bot 路由配置无效");
+            const primary = validateAllowedProfile(route.profileId);
+            const effort = validateEffort(primary, route.effort);
+            const rawFallbacks = route.fallbacks ?? [];
+            check(Array.isArray(rawFallbacks) && rawFallbacks.length <= 8, 400, "备用模型配置无效");
+            const seen = new Set([primary.id]);
+            const fallbacks = [];
+            for (const item of rawFallbacks) {
+              check(item && typeof item === "object" && !Array.isArray(item), 400, "备用模型配置无效");
+              const fbProfile = validateAllowedProfile(item.profileId);
+              if (seen.has(fbProfile.id)) continue;
+              seen.add(fbProfile.id);
+              fallbacks.push({ profileId: fbProfile.id, effort: validateEffort(fbProfile, item.effort), order: fallbacks.length });
+            }
+            nextOwnBotRoutes[agentId] = { profileId: primary.id, effort, fallbacks };
+          }
+          await models.saveScopedBotRoutes({
+            allowedAgentCheck: (aid) => canAccessAgent(found.userId, aid),
+            nextOwnBotRoutes,
+          });
+        }
+        if (body.userDefaultRoute !== undefined) {
+          if (body.userDefaultRoute === null || body.userDefaultRoute?.profileId === null || body.userDefaultRoute?.profileId === "") {
+            await tenants.setPolicyForUser(found.userId, {
+              model: { ...userPolicy.model, profileId: null, effort: "default" },
+            });
+          } else {
+            check(body.userDefaultRoute && typeof body.userDefaultRoute === "object" && !Array.isArray(body.userDefaultRoute), 400, "账号默认模型配置无效");
+            const primary = validateAllowedProfile(body.userDefaultRoute.profileId);
+            const effort = validateEffort(primary, body.userDefaultRoute.effort);
+            await tenants.setPolicyForUser(found.userId, {
+              model: { ...userPolicy.model, profileId: primary.id, effort },
+            });
+          }
+        }
+        return sendJson(response, 200, await buildMemberModelResponse(found));
+      }
       await authorizeDeviceModel(request, found);
       const saved = await models.save(await jsonBody(request));
       const current = await models.currentOrEmpty();
       return sendJson(response, 200, {
         ok: true,
+        scope: "host",
         config: publicModelRouting(current.routing),
         hasJevApiKey: saved.hasJevApiKey,
         configured: saved.configured,
@@ -2464,7 +2674,7 @@ export async function createSelfHostServer(options = {}) {
       const found = device(request, web);
       await authorizeDeviceModel(request, found);
       limiter.check(`local-model-test:${found.id}`, 10);
-      return sendJson(response, 200, await models.test(await jsonBody(request)));
+      return sendJson(response, 200, await models.test(await jsonBody(request), { userId: found.userId }));
     }
     if (request.method === "POST" && path === "/local/model/reload/force") {
       const found = device(request, web);
@@ -2577,6 +2787,7 @@ export async function createSelfHostServer(options = {}) {
         recentMessages: Array.isArray(body?.recentMessages) ? body.recentMessages.slice(-8) : undefined,
         signal: abort.signal,
         settings: userSuggestionsSettings,
+        userId: found.userId,
       });
       if (abort.signal.aborted || response.destroyed) return;
       return sendJson(response, 200, result);
@@ -2599,7 +2810,7 @@ export async function createSelfHostServer(options = {}) {
       const userSuggestionsSettings = await suggestionsSettings.forUser(found.userId);
       if (body?.prefetch === true) {
         // Entering a chat: generate in the background; the request on focus hits the cache.
-        const accepted = suggestions.prefetch({ agentId, locale });
+        const accepted = suggestions.prefetch({ agentId, locale, userId: found.userId });
         return sendJson(response, 202, { accepted, agentId, requestId });
       }
       return sendJson(response, 200, { ...await suggestions.generate({
@@ -2611,6 +2822,7 @@ export async function createSelfHostServer(options = {}) {
         quotes: Array.isArray(body?.quotes) ? body.quotes.slice(0, 3) : undefined,
         force: body?.force === true,
         settings: userSuggestionsSettings,
+        userId: found.userId,
       }), requestId });
     }
     if (path.startsWith("/local/tasks") || path.startsWith("/local/proactive")) {
@@ -2702,15 +2914,23 @@ export async function createSelfHostServer(options = {}) {
       return sendJson(response, 200, { ok: true });
     }
     if (request.method === "GET" && path === "/local/computers") {
-      device(request);
-      const status = options.computers?.() ?? { available: false, computers: [] }, computers = new Map(status.computers.map(item => [item.id, item]));
-      for (const item of desktopCapabilities.list()) {
+      const found = device(request, web);
+      const callerUserId = found.userId ?? PRIMARY_USER_ID;
+      const status = options.computers?.() ?? { available: false, computers: [] };
+      const ownedStatusComputers = status.computers
+        .filter((item) => {
+          const owner = item.ownerUserId ?? localExecProxy.ownerOfComputer(item.id) ?? PRIMARY_USER_ID;
+          return owner === callerUserId;
+        })
+        .map(({ ownerUserId: _owner, ...item }) => item);
+      const computers = new Map(ownedStatusComputers.map(item => [item.id, item]));
+      for (const item of desktopCapabilities.list({ userId: callerUserId })) {
         const previous = computers.get(item.machineId);
         computers.set(item.machineId, { ...previous, id: item.machineId, label: item.label, connected: true, platform: item.platform ?? 'darwin',
           capabilities: [...new Set([...(previous?.capabilities ?? []), 'gui'])],
           ...(previous?.localToolPermission ? { localToolPermission: previous.localToolPermission } : {}) });
       }
-      return sendJson(response, 200, { available: status.available || computers.size > 0, computers: [...computers.values()] });
+      return sendJson(response, 200, { available: computers.size > 0, computers: [...computers.values()] });
     }
     if (path.startsWith("/local/speedtest/")) {
       const found = device(request);
@@ -2718,11 +2938,11 @@ export async function createSelfHostServer(options = {}) {
     }
     if (request.method === "GET" && path === "/local/usage") {
       const found = device(request, web);
-      return sendJson(response, 200, await usage(url, { userId: found.userId, isAdmin: found.role === "admin" }));
+      return sendJson(response, 200, await usage(url, { userId: found.userId, isAdmin: found.role === "admin", defaultAllUsers: false }));
     }
     if (request.method === "GET" && path === "/local/usage/report") {
       const found = device(request, web);
-      return sendJson(response, 200, await usageReportFor(url, { userId: found.userId, isAdmin: found.role === "admin" }));
+      return sendJson(response, 200, await usageReportFor(url, { userId: found.userId, isAdmin: found.role === "admin", defaultAllUsers: false }));
     }
     if (["GET", "PUT"].includes(request.method) && path === "/local/profile") {
       const found = device(request, web);

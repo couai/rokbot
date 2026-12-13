@@ -200,8 +200,6 @@ public class RokBotBootstrap {
                     AppUpdater.onReactActivityResumed(activity);
                     ListArrangement.onReactResumed(activity);
                     TailcatManager.get().onForegroundActivityResumed(activity);
-                    ComposerPlusSheet.prefetchAsync(activity, null);
-                    ComposerPlusSheet.prefetchBotsAsync(activity, null);
                     BotProfileCardBridge.prewarmSharedCaches(activity);
                     String warmAgentId = getViewingAgentId();
                     if (warmAgentId == null || warmAgentId.isEmpty()) warmAgentId = getLastAgentId();
@@ -1083,7 +1081,6 @@ public class RokBotBootstrap {
     private static final int TAG_IDENTITY_ROLE = 0x67626f76;
     private static final int TAG_VERSION_LINE = 0x67626f77;
     private static final class NewChatChooserTarget {}
-    private static final class PluginMentionTarget {}
     private static final class SignOutTarget {}
     private static volatile long sBypassNewChatUntilMs = 0L;
 
@@ -1093,18 +1090,12 @@ public class RokBotBootstrap {
         final boolean inScrollable;
         final float downX;
         final float downY;
-        final ComposerPlusSheet.PluginOption mentionOption;
         PendingTap(Class<?> target, Rect hitRect, boolean inScrollable, float downX, float downY) {
-            this(target, hitRect, inScrollable, downX, downY, null);
-        }
-        PendingTap(Class<?> target, Rect hitRect, boolean inScrollable, float downX, float downY,
-                   ComposerPlusSheet.PluginOption mentionOption) {
             this.target = target;
             this.hitRect = hitRect;
             this.inScrollable = inScrollable;
             this.downX = downX;
             this.downY = downY;
-            this.mentionOption = mentionOption;
         }
     }
 
@@ -1261,12 +1252,6 @@ public class RokBotBootstrap {
                         }
                     }
                 });
-                decor.getViewTreeObserver().addOnGlobalFocusChangeListener((oldFocus, newFocus) -> {
-                    if (activity.isFinishing() || activity.isDestroyed()) return;
-                    if (newFocus instanceof EditText && Storage.isPaired(activity)) {
-                        ComposerPluginMentions.attach(activity, (EditText) newFocus);
-                    }
-                });
             } catch (Throwable ignored) {}
         });
     }
@@ -1304,27 +1289,7 @@ public class RokBotBootstrap {
                         mPendingTap = null;
                         View decor = mWindow.getDecorView();
                         if (decor != null) {
-                            if (ComposerMentionPopup.isShowing()
-                                    && !ComposerMentionPopup.isPointInside(ev.getRawX(), ev.getRawY())) {
-                                EditText curComp = findSingleChatComposerInput(mActivity, decor);
-                                Rect compRect = curComp != null ? getScreenRect(curComp) : null;
-                                if (compRect == null || !compRect.contains(Math.round(ev.getRawX()), Math.round(ev.getRawY()))) {
-                                    ComposerMentionPopup.dismiss();
-                                }
-                            }
-                            if (Storage.isPaired(mActivity)) {
-                                EditText composer = findSingleChatComposerInput(mActivity, decor);
-                                if (composer != null) {
-                                    ComposerPluginMentions.attach(mActivity, composer);
-                                    ComposerPlusSheet.PluginOption mention =
-                                            ComposerPluginMentions.findMentionAtPoint(composer, ev.getRawX(), ev.getRawY());
-                                    if (mention != null) {
-                                        mPendingTap = new PendingTap(PluginMentionTarget.class, null, true,
-                                                ev.getRawX(), ev.getRawY(), mention);
-                                    }
-                                }
-                            }
-                            if (mPendingTap == null && !TaskProgressOverlay.isPointInOverlay(decor, ev.getRawX(), ev.getRawY())) {
+                            if (!TaskProgressOverlay.isPointInOverlay(decor, ev.getRawX(), ev.getRawY())) {
                                 HitResult hit = findNativeTargetAtPoint(mActivity, decor, ev.getRawX(), ev.getRawY());
                                 if (hit != null) {
                                     mPendingTap = new PendingTap(hit.target, hit.hitRect, hit.inScrollable, ev.getRawX(), ev.getRawY());
@@ -1381,8 +1346,6 @@ public class RokBotBootstrap {
                                 }
                                 if (tap.target == NewChatChooserTarget.class) {
                                     showNewChatChooser(mActivity, mOrig, tap.downX, tap.downY);
-                                } else if (tap.target == PluginMentionTarget.class) {
-                                    showPluginDetailForMention(mActivity, tap.mentionOption);
                                 } else if (tap.target == SignOutTarget.class) {
                                     confirmSignOutAndOpenPairing(mActivity);
                                 } else {
@@ -2546,60 +2509,6 @@ public class RokBotBootstrap {
         }
     }
 
-    static void openPluginUiFromMention(Activity activity, ComposerPlusSheet.PluginOption option) {
-        if (activity == null || option == null || activity.isFinishing() || activity.isDestroyed()) return;
-        openPluginSheetUi(activity, option.id, option.machineId);
-    }
-
-    private static void openPluginSheetUi(Activity activity, String pluginId, String machineId) {
-        if (activity == null || pluginId == null || pluginId.isEmpty()) return;
-        try {
-            Intent intent = new Intent(activity, PluginWorkbenchSheetActivity.class);
-            intent.putExtra(PluginWorkbenchActivity.EXTRA_PLUGIN_ID, pluginId);
-            if (machineId != null && !machineId.isEmpty()) {
-                intent.putExtra(PluginWorkbenchActivity.EXTRA_MACHINE_ID, machineId);
-            }
-            activity.startActivity(intent);
-        } catch (Throwable t) {
-            android.util.Log.w("RokBotBootstrap", "openPluginSheetUi failed", t);
-        }
-    }
-
-    private static void showPluginDetailForMention(Activity activity, ComposerPlusSheet.PluginOption option) {
-        if (activity == null || option == null || activity.isFinishing() || activity.isDestroyed()) return;
-        try {
-            View focus = activity.getCurrentFocus();
-            if (focus != null) {
-                InputMethodManager imm = (InputMethodManager) activity.getSystemService(Context.INPUT_METHOD_SERVICE);
-                if (imm != null) imm.hideSoftInputFromWindow(focus.getWindowToken(), 0);
-            }
-        } catch (Throwable ignored) {}
-        PluginDetailSheet.show(activity, option, new PluginDetailSheet.Listener() {
-            @Override
-            public void onOpenUi(ComposerPlusSheet.PluginOption opt) {
-                openPluginSheetUi(activity, opt.id, opt.machineId);
-            }
-
-            @Override
-            public void onRemoveMention(ComposerPlusSheet.PluginOption opt) {
-                View decor = activity.getWindow() != null ? activity.getWindow().getDecorView() : null;
-                EditText composer = findSingleChatComposerInput(activity, decor);
-                if (composer != null) {
-                    ComposerPluginMentions.removeMention(composer, opt, activity);
-                }
-            }
-
-            @Override
-            public void onOpenSettings() {
-                try {
-                    activity.startActivity(new Intent(activity, PluginsActivity.class));
-                } catch (Throwable t) {
-                    android.util.Log.w("RokBotBootstrap", "openPluginsSettings failed", t);
-                }
-            }
-        });
-    }
-
     /**
      * Click hooks are only for third-party (RN / expo) surfaces. Our own native pages
      * (dev.rokbot.nativeapp.*) already wire their buttons; rewiring them is what made
@@ -2996,10 +2905,6 @@ public class RokBotBootstrap {
 
     private static void scanAndWireRnViews(Activity activity, View view) {
         if (view == null) return;
-        if (view instanceof EditText && Storage.isPaired(activity)) {
-            ComposerPlusSheet.prefetchAsync(activity);
-            ComposerPluginMentions.attach(activity, (EditText) view);
-        }
         String label = extractViewText(view);
         if (label != null && !label.isEmpty()) {
             Localize.observeAppLanguage(label);

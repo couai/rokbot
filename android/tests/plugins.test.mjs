@@ -72,6 +72,9 @@ test('classes2.dex carries plugin classes and matches manifest companionDexSha25
   for (const cls of ['PluginModel', 'PluginsActivity', 'PluginWorkbenchActivity', 'PluginWorkbenchSheetActivity', 'CodingLinkCardOverlay']) {
     assert.ok(dex.includes(Buffer.from(`Ldev/rokbot/nativeapp/${cls};`)), `${cls} missing from classes2.dex`);
   }
+  for (const removed of ['ComposerMentionPopup', 'ComposerPluginMentions', 'PluginDetailSheet', 'ComposerPlusSheet']) {
+    assert.ok(!dex.includes(Buffer.from(`Ldev/rokbot/nativeapp/${removed};`)), `${removed} must not be in classes2.dex`);
+  }
   const dexSha = crypto.createHash('sha256').update(dex).digest('hex');
   const manifest = JSON.parse(fs.readFileSync(path.join(NATIVE_ROOT, 'recipes/manifest.json'), 'utf8'));
   assert.equal(manifest.companionDexSha256, dexSha);
@@ -178,7 +181,7 @@ public class PluginModelHarness {
 });
 
 
-test('Android companion sources enforce Home guard, WebView IME/file upload, Marketplace, and @ plugin mention popup', async () => {
+test('Android companion sources enforce Home guard, WebView IME/file upload, Marketplace, and clean plugin entrypoints', async () => {
   const { readFile } = await import('node:fs/promises');
   const path = await import('node:path');
   const { fileURLToPath } = await import('node:url');
@@ -199,33 +202,17 @@ test('Android companion sources enforce Home guard, WebView IME/file upload, Mar
   assert.ok(pluginsActSrc.includes('uninstallMarketplacePlugin'));
   assert.ok(pluginsActSrc.includes('addPluginRegistry'));
 
-  const mentionPopupSrc = await readFile(path.join(nativeDir, 'ComposerMentionPopup.java'), 'utf8');
-  assert.ok(mentionPopupSrc.includes('composer_mention_popup'));
-  assert.ok(mentionPopupSrc.includes('composer_mention_plugin_'));
-  assert.ok(mentionPopupSrc.includes('OnGlobalLayoutListener'));
-  assert.ok(mentionPopupSrc.includes('setFocusable(false)'));
-  assert.ok(!mentionPopupSrc.includes('插件市场'));
-  assert.ok(!mentionPopupSrc.includes('composer_plus_open_marketplace'));
-
-  const mentionsSrc = await readFile(path.join(nativeDir, 'ComposerPluginMentions.java'), 'utf8');
-  assert.ok(mentionsSrc.includes('ForegroundColorSpan'));
-  assert.ok(!mentionsSrc.includes('UnderlineSpan'));
-  assert.ok(mentionsSrc.includes('beforeTextChanged'));
-  assert.ok(mentionsSrc.includes('findMentionAtPoint'));
-  assert.ok(mentionsSrc.includes('ComposerMentionPopup'));
-
-  const detailSheetSrc = await readFile(path.join(nativeDir, 'PluginDetailSheet.java'), 'utf8');
-  assert.ok(detailSheetSrc.includes('plugin_detail_sheet'));
-  assert.ok(detailSheetSrc.includes('plugin_detail_open_ui'));
-  assert.ok(detailSheetSrc.includes('plugin_detail_remove_mention'));
+  for (const removed of ['ComposerMentionPopup.java', 'ComposerPluginMentions.java', 'PluginDetailSheet.java', 'ComposerPlusSheet.java']) {
+    assert.equal(fs.existsSync(path.join(nativeDir, removed)), false, `${removed} must be deleted`);
+  }
 
   const bootSrc = await readFile(path.join(nativeDir, 'RokBotBootstrap.java'), 'utf8');
   assert.ok(!bootSrc.includes('ComposerPlusTarget'));
-  assert.ok(!bootSrc.includes('ComposerPlusSheet.show'));
-  assert.ok(bootSrc.includes('ComposerPluginMentions'));
-  assert.ok(bootSrc.includes('ComposerMentionPopup'));
-  assert.ok(bootSrc.includes('PluginDetailSheet'));
-  assert.ok(bootSrc.includes('PluginMentionTarget'));
+  assert.ok(!bootSrc.includes('ComposerPlusSheet'));
+  assert.ok(!bootSrc.includes('ComposerPluginMentions'));
+  assert.ok(!bootSrc.includes('ComposerMentionPopup'));
+  assert.ok(!bootSrc.includes('PluginDetailSheet'));
+  assert.ok(!bootSrc.includes('PluginMentionTarget'));
   assert.ok(!bootSrc.includes("'[@'"));
 
   // PluginModel embed=android overload + 5-arg backwards compatibility (verified via Java source & Host/JVM check)
@@ -234,48 +221,27 @@ test('Android companion sources enforce Home guard, WebView IME/file upload, Mar
   assert.ok(modelSrc.includes('buildWorkbenchPath(pluginId, sessionId, machineId, dark, chinese, false)'));
 });
 
-test('Android @ mention picker supports group scoping, @everyone, identity shapes, and multi-EditText screens', async () => {
+test('Android restores native @ MentionMenu and keeps composer mention/focus untouched', async () => {
   const { readFile } = await import('node:fs/promises');
   const path = await import('node:path');
   const { fileURLToPath } = await import('node:url');
   const __dir = path.dirname(fileURLToPath(import.meta.url));
   const nativeDir = path.resolve(__dir, '../companion/src/main/java/dev/rokbot/nativeapp');
 
-  const plusSrc = await readFile(path.join(nativeDir, 'ComposerPlusSheet.java'), 'utf8');
-  assert.ok(plusSrc.includes('boolean isEveryone'));
-  assert.ok(plusSrc.includes('everyoneOption()'));
-  assert.ok(plusSrc.includes('parseGroupIds('));
-  assert.ok(plusSrc.includes('parseGroupMembers('));
-  assert.ok(plusSrc.includes('getBotsForAgent('));
-  assert.ok(plusSrc.includes('resolveBotsForAgent('));
-  assert.ok(plusSrc.includes('RokBotAvatarShapes.defaultColorForId'));
-  assert.ok(plusSrc.includes('RokBotAvatarShapes.defaultShapeForId'));
-
-  const popupSrc = await readFile(path.join(nativeDir, 'ComposerMentionPopup.java'), 'utf8');
-  assert.ok(popupSrc.includes('EveryoneIconDrawable'));
-  assert.ok(popupSrc.includes('UiChrome.dp(mActivity, 48)'));
-  assert.ok(popupSrc.includes('UiChrome.dp(mActivity, 28)'));
-  assert.equal(popupSrc.includes('Math.min(bots.size(), 5)'), false, 'must not truncate bot mention list at 5');
-
-  const mentionsSrc = await readFile(path.join(nativeDir, 'ComposerPluginMentions.java'), 'utf8');
-  assert.ok(mentionsSrc.includes('ComposerPlusSheet.getBotsForAgent'));
-  assert.ok(mentionsSrc.includes('ComposerSuggestionsOverlay.getActiveAgentId'));
-  assert.ok(mentionsSrc.includes('extractAskHintName'));
-  assert.ok(mentionsSrc.includes('bot.isEveryone'));
-  assert.equal(mentionsSrc.includes('Zero plugins enabled'), false, 'must still show bot mentions when zero plugins are enabled');
-
-  assert.ok(plusSrc.includes('fetchAvatarDataUrl'));
-  assert.ok(plusSrc.includes('findUniqueConversationIdByName'));
-  assert.ok(popupSrc.includes('suppressRnMentionMenu'));
-
-  const hostApiSrc = await readFile(path.join(nativeDir, 'HostApiClient.java'), 'utf8');
-  assert.ok(hostApiSrc.includes('fetchAvatarDataUrl'));
+  for (const removed of ['ComposerMentionPopup.java', 'ComposerPluginMentions.java', 'PluginDetailSheet.java', 'ComposerPlusSheet.java']) {
+    assert.equal(fs.existsSync(path.join(nativeDir, removed)), false, `${removed} must remain deleted`);
+  }
 
   const bootstrapSrc = await readFile(path.join(nativeDir, 'RokBotBootstrap.java'), 'utf8');
-  const finderStart = bootstrapSrc.indexOf('private static EditText findSingleChatComposerInput');
-  const finderEnd = bootstrapSrc.indexOf('private static void collectVisibleEditTexts');
-  const finderBody = bootstrapSrc.slice(finderStart, finderEnd);
-  assert.equal(finderBody.includes('allVisible.size() != 1'), false, 'composer finder must tolerate multiple visible EditTexts');
-  assert.ok(finderBody.includes('isFocused()'));
-  assert.ok(bootstrapSrc.includes('addOnGlobalFocusChangeListener'));
+  assert.ok(bootstrapSrc.includes('findSingleChatComposerInput'), 'MessageDeleteHelper relies on findSingleChatComposerInput');
+  assert.equal(bootstrapSrc.includes('addOnGlobalFocusChangeListener'), false, 'must not attach custom @ mention watcher on focus');
+  assert.equal(bootstrapSrc.includes('PluginMentionTarget'), false, 'must not intercept @plugin taps in composer');
+
+  const hbcRecipeSrc = await readFile(path.resolve(__dir, '../patchers/build-hbc-recipe.mjs'), 'utf8');
+  assert.equal(
+    /anchors\.mentionMenu\.offset/.test(hbcRecipeSrc) && /LoadConstNull.*anchors\.mentionMenu/s.test(hbcRecipeSrc),
+    false,
+    'build-hbc-recipe.mjs must NOT stub native MentionMenu to LoadConstNull',
+  );
+  assert.equal(hbcRecipeSrc.includes('MentionMenu body too small'), false);
 });

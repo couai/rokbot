@@ -413,7 +413,10 @@ async function showWorkspace() {
   const activeConfig = config;
   const reportFocus = () => {
     void gateway.command('setWindowFocused', { isFocused: Boolean(mainWindow?.isFocused()) }).catch(() => {});
-    if (mainWindow?.isFocused()) void accountProfile?.refresh().catch(() => {});
+    if (mainWindow?.isFocused()) {
+      void accountProfile?.refresh().catch(() => {});
+      void modelBridge?.getLocalStatus().catch(() => {});
+    }
   };
   gateway = createGateway(activeConfig, unauthorized, reportFocus, reportConnection, (channel, payload) => {
     if (channel === 'task-progress' && mainWindow && !mainWindow.isDestroyed()) {
@@ -444,6 +447,7 @@ async function showWorkspace() {
   void voiceAvailability.refresh();
   accountProfile = createProfile({ request: gateway.request, window: win, auth, server: activeConfig.server, onChange: reportConnection });
   await accountProfile.refresh().catch(() => {});
+  void modelBridge.getLocalStatus().catch(() => {});
   localExec = await createLocalExec({
     payload, profile, config: activeConfig, command: gateway.command, request: gateway.request, window: win,
     onPluginsChanged: snapshot => {
@@ -671,10 +675,19 @@ async function showWorkspace() {
   }
 }
 
+function syncAccountRoleFromStatus(status) {
+  const nextRole = status?.role === 'admin' || status?.role === 'member' ? status.role : null;
+  if (!nextRole || !config || config.user?.role === nextRole) return;
+  config = { ...config, user: { ...(config.user ?? {}), role: nextRole } };
+  void store.saveAccount(config).catch(() => {});
+  reportConnection();
+}
+
 const modelBridge = createModelBridge({
   getGateway: () => gateway,
   getConnected: () => Boolean(transport && config && gateway),
   text: localText,
+  onLocalStatus: syncAccountRoleFromStatus,
 });
 
 ipcMain.on('rokbot-local:locale', event => { event.returnValue = trusted(event, mainWindow) || trusted(event, connectWindow) ? (clientSettings.language === 'system' ? app.getLocale() : clientSettings.language) : 'en'; });

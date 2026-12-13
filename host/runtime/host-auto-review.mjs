@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto';
+import { join } from 'node:path';
 import { recordUsage } from './usage-ledger.mjs';
+import { readAgentUserPolicySync } from '../server/tenants.mjs';
 import { anthropicEndpoint, anthropicHeaders, anthropicOptions, anthropicUsage } from './anthropic-messages.mjs';
 import { chatEndpoint, chatReasoning, maxTokensParameter } from './openai-chat.mjs';
 import { reasons, responsesEndpoint, responsesUsage } from './openai-responses.mjs';
@@ -63,7 +65,7 @@ function single(calls, name, truncated) {
   catch { throw new ReviewOutputError('Auto-review model returned invalid JSON'); }
 }
 
-async function classifyWithChat(config, library, tool, content, signal, fetchImpl, state, problem) {
+async function classifyWithChat(config, library, tool, content, signal, fetchImpl, state, problem, usageMeta = {}) {
   let forced = !state.autoToolChoice;
   const { http } = await postWithFallback({ fetchImpl, url: chatEndpoint(config.baseUrl), apiKey: config.apiKey, signal, state,
     headers: { 'content-type': 'application/json', authorization: `Bearer ${config.apiKey}` },
@@ -77,12 +79,12 @@ async function classifyWithChat(config, library, tool, content, signal, fetchImp
         tool_choice: forced ? { type: 'function', function: { name: tool.function.name } } : 'auto' };
     } });
   const reply = await http.json();
-  await recordUsage(config.usageDirectory, { raw: reply.usage, model: reply.model ?? config.model, kind: 'review', requestId: reply.id });
+  await recordUsage(config.usageDirectory, { raw: reply.usage, model: reply.model ?? config.model, kind: 'review', requestId: reply.id, ...usageMeta });
   const calls = (reply.choices?.[0]?.message?.tool_calls ?? []).map(call => ({ name: call.function?.name, arguments: call.function?.arguments }));
   return { id: reply.id, decision: single(calls, tool.function.name, reply.choices?.[0]?.finish_reason === 'length') };
 }
 
-async function classifyWithResponses(config, library, tool, content, signal, fetchImpl, state, problem) {
+async function classifyWithResponses(config, library, tool, content, signal, fetchImpl, state, problem, usageMeta = {}) {
   let forced = !state.autoToolChoice;
   const efforts = config.policy?.models?.find(entry => entry.id === config.model)?.efforts, effort = reviewEffort(config);
   const { http } = await postWithFallback({ fetchImpl, url: responsesEndpoint(config.baseUrl), apiKey: config.apiKey, signal, state,
@@ -96,13 +98,13 @@ async function classifyWithResponses(config, library, tool, content, signal, fet
       tools: [{ type: 'function', name: tool.function.name, description: tool.function.description ?? '', parameters: tool.function.parameters, strict: false }],
       parallel_tool_calls: false, tool_choice: forced ? { type: 'function', name: tool.function.name } : 'auto' }) });
   const reply = await http.json();
-  await recordUsage(config.usageDirectory, { raw: responsesUsage(reply.usage), model: reply.model ?? config.model, kind: 'review', requestId: reply.id });
+  await recordUsage(config.usageDirectory, { raw: responsesUsage(reply.usage), model: reply.model ?? config.model, kind: 'review', requestId: reply.id, ...usageMeta });
   const calls = (reply.output ?? []).filter(item => item.type === 'function_call');
   return { id: reply.id, decision: single(calls, tool.function.name, reply.status === 'incomplete') };
 }
 
 /** Messages API classification. Forced tool choice is unavailable on current Claude models. */
-async function classifyWithAnthropic(config, library, tool, content, signal, fetchImpl, state, problem) {
+async function classifyWithAnthropic(config, library, tool, content, signal, fetchImpl, state, problem, usageMeta = {}) {
   const { http } = await postWithFallback({ fetchImpl, url: anthropicEndpoint(config.baseUrl), apiKey: config.apiKey, signal, state,
     headers: body => anthropicHeaders(config.apiKey, { body }), optional: ['fallbacks', 'thinking.display', 'output_config'],
     build: () => ({ model: config.model, ...anthropicOptions(config.model, { effort: reviewEffort(config) ?? 'low', maxTokens: OUTPUT_LIMIT }),
@@ -110,7 +112,7 @@ async function classifyWithAnthropic(config, library, tool, content, signal, fet
       messages: [{ role: 'user', content }], tool_choice: { type: 'auto', disable_parallel_tool_use: true },
       tools: [{ name: tool.function.name, description: tool.function.description ?? '', input_schema: tool.function.parameters }] }) });
   const reply = await http.json();
-  await recordUsage(config.usageDirectory, { raw: anthropicUsage(reply.usage), model: reply.model ?? config.model, kind: 'review', requestId: reply.id });
+  await recordUsage(config.usageDirectory, { raw: anthropicUsage(reply.usage), model: reply.model ?? config.model, kind: 'review', requestId: reply.id, ...usageMeta });
   const calls = (reply.content ?? []).filter(block => block.type === 'tool_use').map(block => ({ name: block.name, arguments: block.input }));
   return { id: reply.id, decision: single(calls, tool.function.name, reply.stop_reason === 'max_tokens') };
 }
@@ -147,6 +149,10 @@ export function createLocalClassifier(config, library, { fetchImpl = globalThis.
       // limit only applies to a caller without a context.
       const signal = ctx?.signal ? AbortSignal.any([ctx.signal, AbortSignal.timeout(45_000)]) : AbortSignal.timeout(45_000);
       const classify = CLASSIFIERS[effective.apiFormat] ?? classifyWithChat;
+      const agentId = typeof args?.agentId === 'string' && args.agentId ? args.agentId : (typeof target?.agentId === 'string' && target.agentId ? target.agentId : undefined);
+      const hostDataDir = effective.hostDataDir || process.env.SAND_DATA_ROOT || (effective.dataDirectory ? join(effective.dataDirectory, 'host-data') : null);
+      const userId = agentId && hostDataDir ? readAgentUserPolicySync(hostDataDir, agentId)?.ownerId : undefined;
+      const usageMeta = { ...(agentId ? { agentId } : {}), ...(userId ? { userId } : {}) };
       let replyId, read, problem;
       // An unusable answer is retried once, telling the model what was wrong with it (the runner's
       // own SMART_MODE_CLASSIFIER_MAX_TOTAL_ATTEMPTS is 2 as well); service errors and
@@ -154,7 +160,7 @@ export function createLocalClassifier(config, library, { fetchImpl = globalThis.
       for (let attempt = 1; ; attempt++) {
         try {
           let decision;
-          ({ id: replyId, decision } = await classify(effective, library, tool, content, signal, fetchImpl, state, problem));
+          ({ id: replyId, decision } = await classify(effective, library, tool, content, signal, fetchImpl, state, problem, usageMeta));
           read = readClassification(decision, schema, target);
           break;
         } catch (error) {

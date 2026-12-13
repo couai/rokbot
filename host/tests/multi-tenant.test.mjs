@@ -1216,3 +1216,405 @@ test("Cross-user 404 consistency, complete user deletion cleanup, and concurrent
   assert.deepEqual(removeAgentsFromSearchIndex(join(dataDir, "nonexistent"), [AGENT_C]), { removed: 0, skipped: false });
   assert.equal(webOrigin.startsWith("http://127.0.0.1:"), true);
 });
+
+test("separated usage statistics: /local/usage and /local/usage/report default to self and support admin scope=all + user dimension", { skip: !HAS_SERVER_DEPS }, async (t) => {
+  const { createSelfHostServer } = await import("../server/index.mjs");
+  const dataDir = await mkdtemp(join(tmpdir(), "rokbot-usage-sep-"));
+  const hostDataDir = join(dataDir, "host-data");
+  await mkdir(join(hostDataDir, "agents", AGENT_A), { recursive: true });
+  await mkdir(join(hostDataDir, "agents", AGENT_B), { recursive: true });
+  await mkdir(join(hostDataDir, "agents", AGENT_C), { recursive: true });
+
+  const core = http.createServer((req, res) => {
+    const urlPath = (req.url || "").split("?")[0];
+    if (req.method === "GET" && urlPath === "/events") {
+      res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+      return res.end(": ok\n\n");
+    }
+    res.writeHead(200, { "content-type": "application/json" });
+    if (urlPath === "/api/listAgents") {
+      return res.end(JSON.stringify([
+        { id: AGENT_A, name: "Alice Bot" },
+        { id: AGENT_B, name: "Bob Bot" },
+        { id: AGENT_C, name: "Dana Bot" },
+      ]));
+    }
+    res.end(JSON.stringify({ ok: true }));
+  });
+  await new Promise((done) => core.listen(0, "127.0.0.1", done));
+  const coreUrl = `http://127.0.0.1:${core.address().port}`;
+
+  const server = await createSelfHostServer({
+    dataDir,
+    hostDataDir,
+    hostUrl: coreUrl,
+    vncUrl: coreUrl,
+    forkVncUrl: coreUrl,
+    internalToken: "t".repeat(40),
+  });
+  await server.start(0, "127.0.0.1", 0);
+  const origin = `http://127.0.0.1:${server.server.address().port}`;
+  t.after(async () => {
+    await server.close();
+    await new Promise((done) => core.close(done));
+    await rm(dataDir, { recursive: true, force: true });
+  });
+
+  const setup = await fetch(`${origin}/admin/api/setup`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-rokbot-csrf": "1", origin },
+    body: JSON.stringify({ setupKey: server.auth.setupKey, password: "admin-password-123" }),
+  });
+  assert.equal(setup.status, 200);
+  const adminCookie = setup.headers.get("set-cookie").split(";")[0];
+
+  const createBob = await fetch(`${origin}/admin/api/users`, {
+    method: "POST",
+    headers: { cookie: adminCookie, "content-type": "application/json", "x-rokbot-csrf": "1", origin },
+    body: JSON.stringify({ username: "bob", displayName: "Bob", password: "bob-password-123", role: "member" }),
+  });
+  const bobId = (await createBob.json()).user.id;
+  const createDana = await fetch(`${origin}/admin/api/users`, {
+    method: "POST",
+    headers: { cookie: adminCookie, "content-type": "application/json", "x-rokbot-csrf": "1", origin },
+    body: JSON.stringify({ username: "dana", displayName: "Dana", password: "dana-password-123", role: "admin" }),
+  });
+  const danaId = (await createDana.json()).user.id;
+
+  await server.tenants.assignAgentOwner(AGENT_A, PRIMARY_USER_ID);
+  await server.tenants.assignAgentOwner(AGENT_B, bobId);
+  await server.tenants.assignAgentOwner(AGENT_C, danaId);
+
+  const pairUser = async (username, password) => {
+    const res = await fetch(`${origin}/connect/pair`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ username, password, deviceName: `${username}-mac`, platform: "desktop" }),
+    });
+    assert.equal(res.status, 201);
+    return (await res.json()).token;
+  };
+  const aliceToken = await pairUser("admin", "admin-password-123");
+  const bobToken = await pairUser("bob", "bob-password-123");
+  const danaToken = await pairUser("dana", "dana-password-123");
+
+  const today = new Date().toISOString().slice(0, 10);
+  const nowIso = new Date().toISOString();
+  await mkdir(join(dataDir, "usage"), { recursive: true });
+  await writeFile(
+    join(dataDir, "usage", `${today}.jsonl`),
+    [
+      { id: "u-a1", at: nowIso, model: "gpt-a", kind: "chat", agentId: AGENT_A, userId: PRIMARY_USER_ID, input: 100, output: 20, total: 120, status: "ok" },
+      { id: "u-b1", at: nowIso, model: "gpt-b", kind: "chat", agentId: AGENT_B, input: 200, output: 50, total: 250, status: "ok" },
+      { id: "u-b2", at: nowIso, model: "gpt-b", kind: "test", userId: bobId, input: 40, output: 10, total: 50, status: "ok" },
+      { id: "u-d1", at: nowIso, model: "gpt-d", kind: "chat", agentId: AGENT_C, userId: danaId, input: 400, output: 100, total: 500, status: "ok" },
+    ].map((row) => JSON.stringify(row)).join("\n") + "\n",
+  );
+
+  // Default /local/usage is scoped to self for BOTH admins and members
+  const aliceUsage = await (await fetch(`${origin}/local/usage`, { headers: { authorization: `Bearer ${aliceToken}` } })).json();
+  const danaUsage = await (await fetch(`${origin}/local/usage`, { headers: { authorization: `Bearer ${danaToken}` } })).json();
+  const bobUsage = await (await fetch(`${origin}/local/usage`, { headers: { authorization: `Bearer ${bobToken}` } })).json();
+  assert.equal(aliceUsage.total, 120);
+  assert.equal(danaUsage.total, 500);
+  assert.equal(bobUsage.total, 300, "Bob sees both his Bot row (250) and his test row (50)");
+
+  // /local/usage/report defaults to scope="self", gives admins canViewAllUsers=true & multiUser=true
+  const danaReportSelf = await (await fetch(`${origin}/local/usage/report?range=today`, { headers: { authorization: `Bearer ${danaToken}` } })).json();
+  assert.equal(danaReportSelf.scope, "self");
+  assert.equal(danaReportSelf.canViewAllUsers, true);
+  assert.equal(danaReportSelf.multiUser, true);
+  assert.equal(danaReportSelf.totals.total, 500);
+
+  // Admin can opt into scope=all, filter by user, and export CSV with '用户' column
+  const danaReportAll = await (await fetch(`${origin}/local/usage/report?range=today&scope=all`, { headers: { authorization: `Bearer ${danaToken}` } })).json();
+  assert.equal(danaReportAll.scope, "all");
+  assert.equal(danaReportAll.totals.total, 920);
+  assert.deepEqual(new Set(danaReportAll.dimensions.user.map((u) => u.key)), new Set([PRIMARY_USER_ID, bobId, danaId]));
+
+  const danaFilterBob = await (await fetch(`${origin}/local/usage/report?range=today&scope=all&user=${bobId}`, { headers: { authorization: `Bearer ${danaToken}` } })).json();
+  assert.equal(danaFilterBob.totals.total, 300);
+
+  const danaCsvAll = await (await fetch(`${origin}/local/usage/report?range=today&scope=all&export=csv`, { headers: { authorization: `Bearer ${danaToken}` } })).json();
+  assert.equal(danaCsvAll.count, 4);
+  assert.match(danaCsvAll.csv, /^\ufeff时间,用户,Bot,场景/);
+
+  // Member ignores scope=all and is forbidden from viewing another user's usage
+  const bobTryAll = await (await fetch(`${origin}/local/usage/report?range=today&scope=all`, { headers: { authorization: `Bearer ${bobToken}` } })).json();
+  assert.equal(bobTryAll.scope, "self");
+  assert.equal(bobTryAll.canViewAllUsers, false);
+  assert.equal(bobTryAll.totals.total, 300);
+
+  const bobFilterAliceUsage = await fetch(`${origin}/local/usage?user=${PRIMARY_USER_ID}`, { headers: { authorization: `Bearer ${bobToken}` } });
+  assert.equal(bobFilterAliceUsage.status, 403);
+  const bobFilterAliceReport = await fetch(`${origin}/local/usage/report?user=${PRIMARY_USER_ID}`, { headers: { authorization: `Bearer ${bobToken}` } });
+  assert.equal(bobFilterAliceReport.status, 403);
+});
+
+test("multi-tenant computer isolation across /local/computers, /local/plugins, DesktopCapabilities, LocalExecProxy, and local-exec-bridge", { skip: !HAS_SERVER_DEPS }, async (t) => {
+  const { createSelfHostServer } = await import("../server/index.mjs");
+  const { createLocalExecBridge } = await import("../runtime/local-exec-bridge.mjs");
+  const { observeHostComputers } = await import("../runtime/host-computers.mjs");
+  const { PassThrough } = await import("node:stream");
+
+  const dataDir = await mkdtemp(join(tmpdir(), "rokbot-comp-iso-"));
+  const hostDataDir = join(dataDir, "host-data");
+  await mkdir(join(hostDataDir, "agents", AGENT_A), { recursive: true });
+  await mkdir(join(hostDataDir, "agents", AGENT_B), { recursive: true });
+
+  const internalToken = "i".repeat(40);
+  const localExecBridge = createLocalExecBridge();
+  let observedComputers = { available: false, computers: [] };
+  const observer = observeHostComputers(localExecBridge, {
+    intervalMs: 60_000,
+    send: (msg) => { observedComputers = { available: msg.available, computers: msg.computers }; },
+  });
+
+  const sseStreams = new Set();
+  const core = http.createServer(async (req, res) => {
+    const urlPath = (req.url || "").split("?")[0];
+    if (req.method === "GET" && urlPath === "/events") {
+      res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+      return res.end(": ok\n\n");
+    }
+    if (req.method === "GET" && urlPath === "/local-exec/requests") {
+      res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+      const unregister = localExecBridge.registerProvider((frame) => {
+        if (!res.destroyed && !res.writableEnded) {
+          res.write(`data: ${JSON.stringify(frame)}\n\n`);
+        }
+      });
+      sseStreams.add(res);
+      req.on("close", () => {
+        sseStreams.delete(res);
+        unregister();
+      });
+      return;
+    }
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}") : {};
+    if (req.method === "POST" && urlPath === "/local-exec/responses") {
+      localExecBridge.submitResponses(body);
+      res.writeHead(200, { "content-type": "application/json" });
+      return res.end(JSON.stringify({ ok: true }));
+    }
+    res.writeHead(200, { "content-type": "application/json" });
+    if (urlPath === "/api/listAgents") {
+      return res.end(JSON.stringify([{ id: AGENT_A, name: "Alice Bot" }, { id: AGENT_B, name: "Bob Bot" }]));
+    }
+    res.end(JSON.stringify({ ok: true }));
+  });
+  await new Promise((done) => core.listen(0, "127.0.0.1", done));
+  const coreUrl = `http://127.0.0.1:${core.address().port}`;
+
+  const server = await createSelfHostServer({
+    dataDir,
+    hostDataDir,
+    hostUrl: coreUrl,
+    vncUrl: coreUrl,
+    forkVncUrl: coreUrl,
+    internalToken,
+    computers: () => observedComputers,
+  });
+  await server.start(0, "127.0.0.1", 0);
+  const origin = `http://127.0.0.1:${server.server.address().port}`;
+  const webOrigin = `http://127.0.0.1:${server.webServer.address().port}`;
+  t.after(async () => {
+    observer.close();
+    for (const s of sseStreams) s.destroy();
+    await server.close();
+    await new Promise((done) => core.close(done));
+    await rm(dataDir, { recursive: true, force: true });
+  });
+
+  const setup = await fetch(`${origin}/admin/api/setup`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-rokbot-csrf": "1", origin },
+    body: JSON.stringify({ setupKey: server.auth.setupKey, password: "admin-password-123" }),
+  });
+  const adminCookie = setup.headers.get("set-cookie").split(";")[0];
+
+  const createBob = await fetch(`${origin}/admin/api/users`, {
+    method: "POST",
+    headers: { cookie: adminCookie, "content-type": "application/json", "x-rokbot-csrf": "1", origin },
+    body: JSON.stringify({ username: "bob", password: "bob-password-123", role: "member" }),
+  });
+  const bobId = (await createBob.json()).user.id;
+  await server.tenants.assignAgentOwner(AGENT_A, PRIMARY_USER_ID);
+  await server.tenants.assignAgentOwner(AGENT_B, bobId);
+
+  const pairDesktop = async (username, password) => {
+    const res = await fetch(`${origin}/connect/pair`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ username, password, deviceName: `${username}-desktop`, platform: "desktop" }),
+    });
+    return await res.json();
+  };
+  const alicePair = await pairDesktop("admin", "admin-password-123");
+  const bobPair = await pairDesktop("bob", "bob-password-123");
+
+  // Also test Web access on /local/computers
+  const bobWebDev = await server.auth.addWebDevice("Bob Web", { userId: bobId });
+  const bobWebCookie = server.webClient.sessionCookie(bobWebDev.token, webOrigin).split(";")[0];
+  server.webClient.index = "<!doctype html>";
+
+  const openSse = async (url, token) => {
+    const controller = new AbortController();
+    const res = await fetch(url, { headers: { authorization: `Bearer ${token}` }, signal: controller.signal });
+    assert.equal(res.status, 200);
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = "";
+    const nextData = async () => {
+      while (true) {
+        const idx = buf.indexOf("\n\n");
+        if (idx >= 0) {
+          const block = buf.slice(0, idx);
+          buf = buf.slice(idx + 2);
+          const line = block.split("\n").find((l) => l.startsWith("data: "));
+          if (line) return JSON.parse(line.slice(6));
+          continue;
+        }
+        const { value, done } = await reader.read();
+        if (done) throw new Error("SSE ended");
+        buf += decoder.decode(value, { stream: true });
+      }
+    };
+    return { controller, nextData };
+  };
+
+  // Connect local-exec providers for Alice and Bob (hello without providerId + spoofed ownerUserId)
+  const aliceExecSse = await openSse(`${origin}/local-exec/requests`, alicePair.token);
+  const bobExecSse = await openSse(`${origin}/local-exec/requests`, bobPair.token);
+  t.after(() => { aliceExecSse.controller.abort(); bobExecSse.controller.abort(); });
+  await aliceExecSse.nextData();
+  await bobExecSse.nextData();
+
+  await fetch(`${origin}/local-exec/responses`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${alicePair.token}`, "content-type": "application/json" },
+    body: JSON.stringify({ ownerUserId: bobId, frames: [{ kind: "hello", computerId: "mac-alice", label: "Alice Mac" }] }),
+  });
+  await fetch(`${origin}/local-exec/responses`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${bobPair.token}`, "content-type": "application/json" },
+    body: JSON.stringify({ ownerUserId: PRIMARY_USER_ID, frames: [{ kind: "hello", computerId: "mac-bob", label: "Bob Mac" }] }),
+  });
+  observer.refresh();
+  await new Promise((r) => setTimeout(r, 30));
+
+  // Connect DesktopCapabilities providers for Alice and Bob (GUI + plugins)
+  const aliceCapSse = await openSse(`${origin}/desktop-capabilities/requests?platform=darwin`, alicePair.token);
+  const bobCapSse = await openSse(`${origin}/desktop-capabilities/requests?platform=darwin`, bobPair.token);
+  t.after(() => { aliceCapSse.controller.abort(); bobCapSse.controller.abort(); });
+  const aliceWelcome = await aliceCapSse.nextData();
+  const bobWelcome = await bobCapSse.nextData();
+
+  const sendCapHello = async (token, welcome, label) => {
+    const res = await fetch(`${origin}/desktop-capabilities/responses`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        providerId: welcome.providerId,
+        frames: [{
+          kind: "hello",
+          label,
+          tools: [{ name: "cua_click", description: "click", inputSchema: { type: "object", properties: {} } }],
+          plugins: [{ id: "coding-agents", name: "Coding Agents", slot: "workbench", enabled: true, available: true, status: { ready: true } }],
+        }],
+      }),
+    });
+    assert.equal(res.status, 200);
+  };
+  await sendCapHello(alicePair.token, aliceWelcome, "Alice Cap");
+  await sendCapHello(bobPair.token, bobWelcome, "Bob Cap");
+
+  // 1) /local/computers isolates both local-exec and DesktopCapabilities machines for desktop & web
+  const aliceComputers = await (await fetch(`${origin}/local/computers`, {
+    headers: { authorization: `Bearer ${alicePair.token}` },
+  })).json();
+  const bobComputers = await (await fetch(`${origin}/local/computers`, {
+    headers: { authorization: `Bearer ${bobPair.token}` },
+  })).json();
+  const bobWebComputersRes = await fetch(`${webOrigin}/local/computers`, {
+    headers: { cookie: bobWebCookie, "x-rokbot-web": "1" },
+  });
+  assert.equal(bobWebComputersRes.status, 200);
+  const bobWebComputers = await bobWebComputersRes.json();
+  assert.deepEqual(new Set(aliceComputers.computers.map((c) => c.id)), new Set(["mac-alice", aliceWelcome.machineId]));
+  assert.deepEqual(new Set(bobComputers.computers.map((c) => c.id)), new Set(["mac-bob", bobWelcome.machineId]));
+  assert.deepEqual(new Set(bobWebComputers.computers.map((c) => c.id)), new Set(["mac-bob", bobWelcome.machineId]));
+  assert.equal(aliceComputers.computers.every((c) => c.ownerUserId === undefined), true, "ownerUserId must not leak on wire");
+
+  // 2) /local/plugins, /local/plugins/.../command, and /local/plugins/events isolate per user
+  const bobPlugins = await (await fetch(`${origin}/local/plugins`, {
+    headers: { authorization: `Bearer ${bobPair.token}` },
+  })).json();
+  assert.deepEqual(bobPlugins.machines.map((m) => m.machineId), [bobWelcome.machineId]);
+
+  const bobCmdAlice = await fetch(`${origin}/local/plugins/${aliceWelcome.machineId}/coding-agents/command`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${bobPair.token}`, "content-type": "application/json" },
+    body: JSON.stringify({ command: "ping" }),
+  });
+  assert.equal(bobCmdAlice.status, 409, "Bob cannot send plugin commands to Alice's machine");
+
+  const bobPluginSse = await openSse(`${origin}/local/plugins/events`, bobPair.token);
+  t.after(() => bobPluginSse.controller.abort());
+  const bobSnap = await bobPluginSse.nextData();
+  assert.deepEqual(bobSnap.machines.map((m) => m.machineId), [bobWelcome.machineId]);
+
+  // Alice emits a plugin_event -> Bob's stream must NOT receive it
+  await fetch(`${origin}/desktop-capabilities/responses`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${alicePair.token}`, "content-type": "application/json" },
+    body: JSON.stringify({
+      providerId: aliceWelcome.providerId,
+      frames: [{ kind: "plugin_event", pluginId: "coding-agents", event: "secret.alice", data: { secret: "alice-only" } }],
+    }),
+  });
+  await fetch(`${origin}/desktop-capabilities/responses`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${bobPair.token}`, "content-type": "application/json" },
+    body: JSON.stringify({
+      providerId: bobWelcome.providerId,
+      frames: [{ kind: "plugin_event", pluginId: "coding-agents", event: "bob.own", data: { ok: true } }],
+    }),
+  });
+  const bobNextEvent = await bobPluginSse.nextData();
+  assert.equal(bobNextEvent.machineId, bobWelcome.machineId);
+  assert.equal(bobNextEvent.event, "bob.own");
+
+  // 3) DesktopCapabilities internal /tools & /call isolate by agentId/conversationId owner
+  const toolsForBobBot = await (await fetch(`${origin}/internal/desktop-capabilities/tools`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${internalToken}`, "content-type": "application/json" },
+    body: JSON.stringify({ agentId: AGENT_B }),
+  })).json();
+  assert.deepEqual(toolsForBobBot.computers.map((c) => c.machineId), [bobWelcome.machineId]);
+
+  const callCrossUser = await fetch(`${origin}/internal/desktop-capabilities/call`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${internalToken}`, "content-type": "application/json" },
+    body: JSON.stringify({ machineId: aliceWelcome.machineId, conversationId: AGENT_B, toolId: "cua_click", arguments: {} }),
+  });
+  assert.equal(callCrossUser.status, 409, "Bob's Bot cannot invoke Alice's desktop capability");
+
+  // 4) Runtime local-exec-bridge userComputersForOwner + boxForOwner enforce owner isolation
+  const aliceUc = localExecBridge.userComputersForOwner(PRIMARY_USER_ID);
+  const bobUc = localExecBridge.userComputersForOwner(bobId);
+  assert.deepEqual(aliceUc.list().map((c) => c.id), ["mac-alice"]);
+  assert.deepEqual(bobUc.list().map((c) => c.id), ["mac-bob"]);
+  assert.equal(bobUc.resolve("mac-alice"), undefined);
+  assert.equal(bobUc.resolve(undefined).id, "mac-bob");
+  const bobBox = localExecBridge.boxForOwner(bobId);
+  assert.equal(bobBox.requireUsableComputer({}, "exec").computerId, "mac-bob");
+  assert.throws(
+    () => localExecBridge.assertComputerAvailable("mac-alice", { site: "exec" }, false, bobId),
+    /No local machine is connected/,
+  );
+  // Suppress unused PassThrough warning if any; kept cleanly typed
+  assert.ok(PassThrough);
+});

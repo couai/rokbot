@@ -285,3 +285,237 @@ test('Desktop/Web DOM installMessageDelete hooks hover More menu, clones Sand me
   assert.deepEqual(deletedCalls, [{ agentId: 'agent-1', ids: ['m1'] }]);
   ctrl.destroy();
 });
+
+test('Desktop right-click Nm menu containing quick-reaction-row-more receives injected Select/Delete inside official menu instead of opening a separate popup', async () => {
+  class MiniNode {
+    constructor(tag) {
+      this.tagName = tag.toUpperCase();
+      this.attributes = new Map();
+      this.children = [];
+      this.parentNode = null;
+      this.dataset = {};
+      this._className = '';
+      this._textContent = '';
+      this._innerHTML = '';
+      this.style = {};
+      this.listeners = new Map();
+      this.disabled = false;
+      this.type = '';
+      const self = this;
+      this.classList = {
+        _set: new Set(),
+        add(...names) { names.filter(Boolean).forEach(n => this._set.add(n)); self._className = [...this._set].join(' '); },
+        remove(...names) { names.forEach(n => this._set.delete(n)); self._className = [...this._set].join(' '); },
+        toggle(n, force) {
+          const on = force !== undefined ? Boolean(force) : !this._set.has(n);
+          if (on) this._set.add(n); else this._set.delete(n);
+          self._className = [...this._set].join(' ');
+          return on;
+        },
+        contains(n) { return this._set.has(n); },
+      };
+    }
+    get className() { return this._className; }
+    set className(v) {
+      this._className = String(v || '');
+      this.classList._set = new Set(this._className.split(/\s+/).filter(Boolean));
+    }
+    get textContent() {
+      if (this.children.length === 0) return this._textContent;
+      return this._textContent + this.children.map(c => c.textContent).join('');
+    }
+    set textContent(v) { this._textContent = String(v ?? ''); this.children = []; }
+    get innerText() { return this.textContent; }
+    set innerHTML(v) { this._innerHTML = String(v ?? ''); }
+    get innerHTML() { return this._innerHTML; }
+    setAttribute(k, v) {
+      this.attributes.set(k, String(v));
+      if (k.startsWith('data-')) {
+        const camel = k.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+        this.dataset[camel] = String(v);
+      }
+    }
+    getAttribute(k) { return this.attributes.has(k) ? this.attributes.get(k) : null; }
+    hasAttribute(k) { return this.attributes.has(k); }
+    removeAttribute(k) { this.attributes.delete(k); }
+    appendChild(child) {
+      if (child.parentNode) child.parentNode.removeChild(child);
+      child.parentNode = this;
+      this.children.push(child);
+      return child;
+    }
+    append(...nodes) { nodes.forEach(n => this.appendChild(n)); }
+    removeChild(child) {
+      const idx = this.children.indexOf(child);
+      if (idx >= 0) { this.children.splice(idx, 1); child.parentNode = null; }
+    }
+    remove() { if (this.parentNode) this.parentNode.removeChild(this); }
+    cloneNode(deep) {
+      const copy = new MiniNode(this.tagName);
+      copy.className = this.className;
+      copy.dataset = { ...this.dataset };
+      this.attributes.forEach((v, k) => copy.attributes.set(k, v));
+      copy._textContent = this._textContent;
+      copy._innerHTML = this._innerHTML;
+      if (deep) this.children.forEach(c => copy.appendChild(c.cloneNode(true)));
+      return copy;
+    }
+    addEventListener(t, fn) {
+      if (!this.listeners.has(t)) this.listeners.set(t, []);
+      this.listeners.get(t).push(fn);
+    }
+    dispatchEvent(ev) {
+      ev.target = ev.target || this;
+      ev.preventDefault = ev.preventDefault || (() => {});
+      ev.stopPropagation = ev.stopPropagation || (() => {});
+      const list = this.listeners.get(ev.type) || [];
+      list.forEach(fn => fn(ev));
+      return true;
+    }
+    matches(sel) {
+      return sel.split(',').map(s => s.trim()).some(part => {
+        if (part.includes(':not(')) {
+          const base = part.split(':not(')[0];
+          return base ? this.matches(base) : true;
+        }
+        const mAttr = part.match(/\[([a-zA-Z0-9_-]+)(?:="([^"]*)")?\]/);
+        if (mAttr) {
+          return this.hasAttribute(mAttr[1]) && (mAttr[2] === undefined || this.getAttribute(mAttr[1]) === mAttr[2]);
+        }
+        const mCls = part.match(/^\.([a-zA-Z0-9_-]+)$/);
+        return mCls ? this.classList.contains(mCls[1]) : false;
+      });
+    }
+    closest(sel) {
+      let cur = this;
+      while (cur) {
+        if (cur.matches(sel)) return cur;
+        cur = cur.parentNode;
+      }
+      return null;
+    }
+    querySelectorAll(sel) {
+      const out = [];
+      const walk = n => {
+        for (const c of n.children) {
+          if (c.matches(sel)) out.push(c);
+          walk(c);
+        }
+      };
+      walk(this);
+      return out;
+    }
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+  }
+
+  const docListeners = new Map();
+  let observerCb = null;
+  const root = new MiniNode('html');
+  const head = new MiniNode('head');
+  const body = new MiniNode('body');
+  root.append(head, body);
+  const doc = {
+    documentElement: root,
+    head,
+    body,
+    createElement: tag => new MiniNode(tag),
+    querySelector: sel => root.querySelector(sel),
+    querySelectorAll: sel => root.querySelectorAll(sel),
+    addEventListener: (t, fn) => {
+      if (!docListeners.has(t)) docListeners.set(t, []);
+      docListeners.get(t).push(fn);
+    },
+    removeEventListener: () => {},
+    dispatchEvent: () => {},
+  };
+  const win = {
+    navigator: { language: 'zh-CN' },
+    requestAnimationFrame: fn => setTimeout(fn, 10),
+    setTimeout,
+    clearTimeout,
+    KeyboardEvent: class { constructor(type, init) { this.type = type; Object.assign(this, init); } },
+    MutationObserver: class {
+      constructor(cb) { observerCb = cb; }
+      observe() {}
+      disconnect() {}
+    },
+  };
+
+  const transcript = new MiniNode('div');
+  transcript.className = 'sand-virtual-transcript';
+  const row = new MiniNode('div');
+  row.className = 'sand-transcript-row';
+  row.setAttribute('data-row-key', 'send-message:m2');
+  row.setAttribute('data-role', 'assistant');
+  const bubble = new MiniNode('div');
+  bubble.textContent = 'Assistant reply with reactions';
+  row.appendChild(bubble);
+  transcript.appendChild(row);
+  body.appendChild(transcript);
+
+  const ctrl = msgDel.installMessageDelete({
+    document: doc,
+    window: win,
+    locale: 'zh-CN',
+    getViewingAgentId: () => 'agent-1',
+    listMessages: async () => [{ id: 'm2', role: 'assistant', text: 'Assistant reply with reactions', timestampMs: 200 }],
+    deleteMessages: async req => ({ deletedIds: req.ids }),
+  });
+
+  // Fire right-click contextmenu inside the message row
+  (docListeners.get('contextmenu') || []).forEach(fn => fn({ target: bubble, clientX: 120, clientY: 220 }));
+
+  // Simulate official Sand <Nm.Content> mounting BOTH quick reactions + action section inside one menu-list
+  const popup = new MiniNode('div');
+  popup.setAttribute('data-component', 'menu-popup');
+  popup.setAttribute('data-open', '');
+  const listEl = new MiniNode('div');
+  listEl.setAttribute('data-component', 'menu-list');
+
+  const reactionSection = new MiniNode('div');
+  reactionSection.setAttribute('data-menu-section', 'true');
+  reactionSection.className = 'sand-menu-section-cls';
+  const moreEmojiBtn = new MiniNode('button');
+  moreEmojiBtn.setAttribute('role', 'menuitem');
+  moreEmojiBtn.setAttribute('data-component', 'quick-reaction-row-more');
+  reactionSection.appendChild(moreEmojiBtn);
+
+  const officialSep = new MiniNode('div');
+  officialSep.setAttribute('role', 'separator');
+  officialSep.setAttribute('data-component', 'menu-separator');
+  officialSep.setAttribute('data-menu-section-divider', 'true');
+  officialSep.className = 'sand-sep-cls';
+
+  const actionSection = new MiniNode('div');
+  actionSection.setAttribute('data-menu-section', 'true');
+  actionSection.className = 'sand-menu-section-cls';
+  const replyRow = new MiniNode('div');
+  replyRow.setAttribute('role', 'menuitem');
+  replyRow.setAttribute('data-component', 'menu-row');
+  replyRow.className = 'sand-menu-row-cls';
+  const replyLeft = new MiniNode('span');
+  replyLeft.setAttribute('data-component', 'menu-item-left');
+  const replyLabel = new MiniNode('span');
+  replyLabel.setAttribute('data-component', 'menu-item-label');
+  replyLabel.textContent = '回复';
+  replyRow.append(replyLeft, replyLabel);
+  actionSection.appendChild(replyRow);
+
+  listEl.append(reactionSection, officialSep, actionSection);
+  popup.appendChild(listEl);
+  body.appendChild(popup);
+  observerCb?.();
+
+  // Wait past the fallback timer to confirm no separate fallback menu is spawned
+  await new Promise(r => setTimeout(r, 230));
+  assert.equal(body.querySelectorAll('[data-rokbot-msg-menu]').length, 0, 'must NOT open separate fallback right-click menu');
+  const injected = listEl.querySelectorAll('[data-rokbot-msg-injected="1"]');
+  assert.equal(injected.length, 3, 'must inject separator, Select, and Delete directly into official Nm menu');
+  assert.equal(injected[0].className, 'sand-sep-cls', 'must clone native menu-separator styling');
+  assert.equal(injected[1].className, 'sand-menu-row-cls', 'must clone native menu-row (NOT quick-reaction-row-more!)');
+  assert.ok(injected[2].classList.contains('rokbot-msg-menu__item--danger'), 'must style Delete item as danger');
+  const injectedSection = listEl.querySelector('[data-rokbot-msg-injected-section="1"]');
+  assert.ok(injectedSection, 'must wrap Select/Delete in a cloned [data-menu-section]');
+  assert.equal(injectedSection.className, 'sand-menu-section-cls');
+  ctrl.destroy();
+});

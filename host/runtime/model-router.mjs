@@ -69,7 +69,7 @@ function adaptiveClassifierPolicy(modelRouting) {
   return { models: [...modelsById.values()], routes };
 }
 
-export function createModelRouter(config, { fetchImpl = fetch, onDecision = () => {}, agentId, userRoute } = {}) {
+export function createModelRouter(config, { fetchImpl = fetch, onDecision = () => {}, agentId, userId, userRoute } = {}) {
   if (config.modelRouting) {
     const route = modelRouteForAgent(config.modelRouting, agentId, { userRoute });
     const select = candidate => ({ ...candidate,
@@ -102,7 +102,7 @@ export function createModelRouter(config, { fetchImpl = fetch, onDecision = () =
           signal,
           fetchImpl,
         });
-        try { await recordUsage(config.usageDirectory, { raw: result.usage, model: result.model, kind: 'classifier', agentId, durationMs: performance.now() - started, status: 'ok' }); }
+        try { await recordUsage(config.usageDirectory, { raw: result.usage, model: result.model, kind: 'classifier', agentId, ...(userId ? { userId } : {}), durationMs: performance.now() - started, status: 'ok' }); }
         catch (error) { console.warn('[usage] Unable to record classifier usage:', error.code ?? error.name); }
       } catch (error) {
         signal?.throwIfAborted();
@@ -168,7 +168,7 @@ export function createModelRouter(config, { fetchImpl = fetch, onDecision = () =
     let result, fallback = false, errorReason;
     try {
       result = await classifyTask({ apiKey: config.jevApiKey, model: policy.classifierModel, policy, state, signal, fetchImpl });
-      try { await recordUsage(config.usageDirectory, { raw: result.usage, model: result.model, kind: 'classifier', agentId, durationMs: performance.now() - started, status: 'ok' }); }
+      try { await recordUsage(config.usageDirectory, { raw: result.usage, model: result.model, kind: 'classifier', agentId, ...(userId ? { userId } : {}), durationMs: performance.now() - started, status: 'ok' }); }
       catch (error) { console.warn('[usage] Unable to record classifier usage:', error.code ?? error.name); }
     } catch (error) {
       signal?.throwIfAborted(); fallback = true;

@@ -903,6 +903,30 @@ public class VerifyUsageSpeedTtft {
         fallback.avgDurationMs = 1500.0;
         eq(UsageReport.effectiveOutputTps(fallback), 100.0, "fallback tps derivation");
 
+        // Multi-user scope & user dimension parsing + query encoding
+        String multiUserPayload = "{"
+            + "\\"version\\":2,\\"scope\\":\\"all\\",\\"canViewAllUsers\\":true,\\"multiUser\\":true,\\"currentUserId\\":\\"default\\","
+            + "\\"range\\":{\\"id\\":\\"today\\",\\"from\\":\\"2026-12-10\\",\\"to\\":\\"2026-12-10\\",\\"days\\":1,\\"unit\\":\\"hour\\"},"
+            + "\\"totals\\":{\\"requests\\":2,\\"input\\":100,\\"output\\":50,\\"total\\":150},"
+            + "\\"buckets\\":[],"
+            + "\\"dimensions\\":{\\"user\\":[{\\"key\\":\\"u1\\",\\"label\\":\\"Alice\\",\\"requests\\":1,\\"total\\":100,\\"share\\":0.67},{\\"key\\":\\"u2\\",\\"label\\":\\"Bob\\",\\"requests\\":1,\\"total\\":50,\\"share\\":0.33}]},"
+            + "\\"options\\":{\\"user\\":[{\\"key\\":\\"u1\\",\\"label\\":\\"Alice\\",\\"requests\\":1}]},"
+            + "\\"requests\\":{\\"total\\":1,\\"offset\\":0,\\"limit\\":20,\\"items\\":[{\\"id\\":\\"r2\\",\\"at\\":\\"2026-12-10T02:00:00.000Z\\",\\"userId\\":\\"u1\\",\\"user\\":\\"Alice\\",\\"input\\":100,\\"output\\":50,\\"total\\":150,\\"status\\":\\"ok\\"}]}"
+            + "}";
+        UsageReport.Report mr = UsageReport.parse(new JSONObject(multiUserPayload));
+        eq(mr.scope, "all", "report.scope");
+        eq(mr.canViewAllUsers, true, "report.canViewAllUsers");
+        eq(mr.multiUser, true, "report.multiUser");
+        eq(mr.currentUserId, "default", "report.currentUserId");
+        eq(mr.showUserDimension(), true, "report.showUserDimension()");
+        eq(mr.rows("user").get(0).label, "Alice", "dimensions.user[0].label");
+        eq(mr.items.get(0).userId, "u1", "item.userId");
+        eq(mr.items.get(0).user, "Alice", "item.user");
+        eq(UsageReport.dimensionTitle("user", true), "用户", "user dim zh");
+        eq(UsageReport.dimensionTitle("user", false), "User", "user dim en");
+        String qScope = UsageReport.query("UTC", "today", null, null, java.util.Collections.singletonMap("user", "u1"), 0, 20, false, "all");
+        check(qScope.contains("&scope=all") && qScope.contains("&user=u1"), "query includes scope=all and user=u1: " + qScope);
+
         System.out.println("USAGE_SPEED_TTFT_JVM_OK");
     }
 }
@@ -913,4 +937,15 @@ public class VerifyUsageSpeedTtft {
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test('UsageActivity & HostApiClient wire scope=self/all switcher and user dimension', () => {
+  const api = read('HostApiClient.java');
+  assert.match(api, /getUsageReport\(Context context, String range, String from, String to,\s*Map<String, String> filters, int offset, int limit, String scope\)/);
+  assert.match(api, /exportUsageCsv\(Context context, String range, String from, String to,\s*Map<String, String> filters, String scope\)/);
+  const ua = read('UsageActivity.java');
+  assert.match(ua, /"usage_scope_"/);
+  assert.match(ua, /"我的用量",\s*"My usage"/);
+  assert.match(ua, /"全部用户",\s*"All users"/);
+  assert.match(ua, /r\.showUserDimension\(\)/);
 });

@@ -51,9 +51,9 @@
       "source": "dist/renderer/assets/chunk-general-pane-BoCikm40.js",
       "newFile": false,
       "recipe": "005.gbp.gz",
-      "sha256": "371b97cb5786e533bfd302c0fdaa19a70e878fae1be5eebd31358f521b37b745",
-      "targetBytes": 284383,
-      "addedBytes": 146742
+      "sha256": "91b83c2267f13a55f09bafdff8b309b573da762356d756a9db8fcfe1280d4e12",
+      "targetBytes": 301799,
+      "addedBytes": 164158
     },
     {
       "path": "dist/renderer/assets/chunk-marketplace-browse-model-Bm1D11ZU.js",
@@ -168,9 +168,9 @@
       "source": null,
       "newFile": true,
       "recipe": "018.gbp.gz",
-      "sha256": "131b92fdb334f60fede194c26bf02c604d07bb8298abfe945d2e045fbe0b1f08",
-      "targetBytes": 113538,
-      "addedBytes": 113538
+      "sha256": "a4da7197ddcca3cbcceee0cb68d80de6f3d213775b489c2494fcec2794b54290",
+      "targetBytes": 116193,
+      "addedBytes": 116193
     },
     {
       "path": "dist/renderer/assets/rok-usage-format.js",

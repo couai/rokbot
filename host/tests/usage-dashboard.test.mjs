@@ -343,3 +343,53 @@ test('usage-dashboard.css defines roomier padding, hero tokens and dark theme se
   assert.match(css, /:root\[data-theme="dark"\][^}]*:root\[data-theme="cursor-dark"\][^}]*\.theme-dark/);
   assert.doesNotMatch(css, /url\(|@import|https?:/);
 });
+
+test('mountUsageDashboard renders admin scope switcher and user dimension only when multi-user admin allows it', async () => {
+  const { root } = fakeEnv(800);
+  const queries = [];
+  const report = {
+    ...sampleReport('today'),
+    scope: 'self',
+    canViewAllUsers: true,
+    multiUser: true,
+    currentUserId: 'default',
+    dimensions: {
+      ...sampleReport('today').dimensions,
+      user: [{ key: 'default', label: 'admin', total: 15000, requests: 42, avgDurationMs: 1200, failureRate: 0, cost: 0.42, share: 1 }],
+    },
+    options: {
+      ...sampleReport('today').options,
+      user: [{ key: 'default', label: 'admin', requests: 42 }],
+    },
+  };
+  const dashboard = mountUsageDashboard(root, {
+    locale: 'zh-CN',
+    load: async query => { queries.push(query); return { ...report, scope: query.scope ?? 'self' }; },
+  });
+  await new Promise(resolve => setImmediate(resolve));
+
+  const scopeGroup = root.querySelector('.rud-scope');
+  assert.ok(scopeGroup, 'admin scope switcher must render when canViewAllUsers=true');
+  assert.equal(scopeGroup.querySelector('[data-scope="self"]').getAttribute('aria-checked'), 'true');
+  assert.equal(scopeGroup.querySelector('[data-scope="all"]').getAttribute('aria-checked'), 'false');
+  assert.equal(root.querySelector('[data-dim="user"]'), null, 'user dimension tab stays hidden while scope=self');
+
+  scopeGroup.querySelector('[data-scope="all"]').click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(queries.at(-1).scope, 'all');
+  assert.equal(root.querySelector('[data-scope="all"]').getAttribute('aria-checked'), 'true');
+  assert.ok(root.querySelector('[data-dim="user"]'), 'user dimension tab renders when scope=all in multi-user mode');
+  dashboard.destroy();
+
+  // Single-user / member view hides scope switcher and user dimension tab
+  const { root: rootSingle } = fakeEnv(800);
+  const singleReport = { ...sampleReport('today'), scope: 'self', canViewAllUsers: false, multiUser: false };
+  const singleDash = mountUsageDashboard(rootSingle, {
+    locale: 'zh-CN',
+    load: async () => singleReport,
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(rootSingle.querySelector('.rud-scope'), null);
+  assert.equal(rootSingle.querySelector('[data-dim="user"]'), null);
+  singleDash.destroy();
+});

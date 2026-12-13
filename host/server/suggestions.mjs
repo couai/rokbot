@@ -881,7 +881,7 @@ export class SuggestionsService {
    * Starts generating in the background (entering a chat, a Bot's new reply) so the next
    * request is answered from the cache. Concurrent prefetches of one Bot share one run.
    */
-  prefetch({ agentId = '', locale = '' } = {}) {
+  prefetch({ agentId = '', locale = '', userId = null } = {}) {
     if (!agentId || !AGENT_ID_RE.test(agentId)) return false;
     const cfg = this.settings?.current?.() ?? { enabled: true, aiEnabled: true };
     if (!cfg.enabled || !cfg.aiEnabled) return false;
@@ -890,7 +890,7 @@ export class SuggestionsService {
     // generate once. Nothing is generated while the turn runs.
     const run = async () => {
       for (let attempt = 0; ; attempt++) {
-        const result = await this.generate({ agentId, locale, foreground: false });
+        const result = await this.generate({ agentId, locale, foreground: false, userId });
         if (result?.source !== 'busy' || attempt >= this.maxBusyRetries) return result;
         await new Promise(resolve => { const timer = setTimeout(resolve, this.busyRetryMs); timer.unref?.(); });
       }
@@ -932,7 +932,7 @@ export class SuggestionsService {
     }
   }
 
-  async generate({ agentId = '', lastEntryId = '', locale = '', recentMessages, quotes: rawQuotes, force = false, foreground = true, settings: settingsOverride = null } = {}) {
+  async generate({ agentId = '', lastEntryId = '', locale = '', recentMessages, quotes: rawQuotes, force = false, foreground = true, settings: settingsOverride = null, userId = null } = {}) {
     const quotes = normalizeQuotes(rawQuotes);
     const activeSettings = settingsOverride ?? this.settings;
     const cfg = activeSettings?.current?.() ?? { enabled: true, aiEnabled: true, quickPhrases: [] };
@@ -1033,7 +1033,7 @@ export class SuggestionsService {
       recentUserTexts,
       quotes,
     };
-    const task = this.#generateFromModel(route, history, lang, cacheKey, agentId, context);
+    const task = this.#generateFromModel(route, history, lang, cacheKey, agentId, { ...context, userId });
     this.inFlight.set(cacheKey, task);
     try {
       const outcome = await task;
@@ -1122,7 +1122,7 @@ export class SuggestionsService {
   }
 
   /** Streams one short model answer; aborts after timeoutMs or when `signal` aborts. */
-  async #streamText(route, messages, { timeoutMs, maxTokens, kind, label, signal, agentId }) {
+  async #streamText(route, messages, { timeoutMs, maxTokens, kind, label, signal, agentId, userId }) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(new Error(`${label} request timed out`)), timeoutMs);
     timer.unref?.();
@@ -1141,7 +1141,7 @@ export class SuggestionsService {
         },
         onUsage: async usage => {
           if (!this.usageDirectory) return;
-          await recordUsage(this.usageDirectory, { ...usage, kind, ...(agentId ? { agentId } : {}) }).catch(() => {});
+          await recordUsage(this.usageDirectory, { ...usage, kind, ...(agentId ? { agentId } : {}), ...(userId ? { userId } : {}) }).catch(() => {});
         },
       });
       const stream = session
@@ -1166,7 +1166,7 @@ export class SuggestionsService {
   async #generateFromModel(route, history, lang, cacheKey, agentId, context = {}) {
     try {
       const output = await this.#streamText(route, buildSuggestionMessages(history, lang, context), {
-        timeoutMs: this.timeoutMs, maxTokens: SUGGESTION_MAX_TOKENS, kind: 'suggestions', label: 'composer-suggestions', agentId,
+        timeoutMs: this.timeoutMs, maxTokens: SUGGESTION_MAX_TOKENS, kind: 'suggestions', label: 'composer-suggestions', agentId, userId: context.userId,
       });
       const parsed = parseSuggestionResponse(output);
       if (parsed.length === 0) {
@@ -1216,7 +1216,7 @@ export class SuggestionsService {
    * or the chat has no history. Failures are silent ({ completion: '' }) and never cached.
    * `signal` cancels the model call (the client went away or sent a newer request).
    */
-  async complete({ agentId = '', lastEntryId = '', locale = '', text = '', recentMessages, signal, settings: settingsOverride = null } = {}) {
+  async complete({ agentId = '', lastEntryId = '', locale = '', text = '', recentMessages, signal, settings: settingsOverride = null, userId = null } = {}) {
     const cfg = (settingsOverride ?? this.settings)?.current?.() ?? { completionEnabled: true };
     const draft = typeof text === 'string' ? text.slice(-COMPLETION_MAX_INPUT_CHARS) : '';
     const result = (completion, source, extra = {}) => ({
@@ -1256,6 +1256,7 @@ export class SuggestionsService {
           label: 'composer-completion',
           signal,
           agentId,
+          userId,
         });
         const parsed = voiceSafeCompletion(draft, parseCompletionResponse(output, draft));
         const completion = parsed && completionFitsDraft(draft, parsed) ? parsed : '';

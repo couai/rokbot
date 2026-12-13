@@ -539,6 +539,22 @@ final class ConnectionHistory {
         noteProfile(context, null, hostName);
     }
 
+    /** Refreshes the stored role ("admin" / "member") for the active connection entry. */
+    static synchronized boolean noteRole(Context context, String role) {
+        if (context == null || role == null || !Storage.isPaired(context)) return false;
+        String normalized = role.trim().toLowerCase(java.util.Locale.US);
+        if (!"admin".equals(normalized) && !"member".equals(normalized)) return false;
+        List<Entry> entries = parse(Storage.getRawPref(context, PREF_KEY));
+        Entry e = null;
+        for (Entry item : entries) {
+            if (isCurrent(context, item)) { e = item; break; }
+        }
+        if (e == null || normalized.equals(e.userRole)) return false;
+        e.userRole = normalized;
+        save(context, entries);
+        return true;
+    }
+
     static synchronized void rename(Context context, String id, String newName) {
         List<Entry> entries = parse(Storage.getRawPref(context, PREF_KEY));
         Entry e = findById(entries, id);

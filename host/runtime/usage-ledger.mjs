@@ -27,14 +27,15 @@ export function usageCounts(raw = {}) {
 export const USAGE_STATUSES = Object.freeze(['ok', 'error', 'cancelled']);
 const shortText = (value, limit = 200) => typeof value === 'string' && value.trim() ? value.trim().slice(0, limit) : undefined;
 export async function recordUsage(directory, { raw, model, kind = 'chat', effort, requestId, profileId, providerId, agentId,
-  durationMs, ttftMs, generationMs, status, error, at = new Date() }) {
+  userId, durationMs, ttftMs, generationMs, status, error, at = new Date() }) {
   const known = USAGE_STATUSES.includes(status) ? status : undefined;
   // A failed or cancelled request is kept without token counts; a finished one needs them.
   if (!directory || ((!raw || !Object.keys(raw).length) && (!known || known === 'ok'))) return;
   const timestamp = at.toISOString();
-  const agent = shortText(agentId), code = known === 'error' ? shortText(error, 80) : undefined;
+  const agent = shortText(agentId), user = shortText(userId, 128), code = known === 'error' ? shortText(error, 80) : undefined;
   const entry = { id: randomUUID(), at: timestamp, model, kind, effort, requestId,
     ...(profileId ? { profileId } : {}), ...(providerId ? { providerId } : {}), ...(agent ? { agentId: agent } : {}),
+    ...(user ? { userId: user } : {}),
     ...(Number.isFinite(durationMs) && durationMs >= 0 ? { durationMs: Math.round(durationMs) } : {}),
     ...(Number.isFinite(ttftMs) && ttftMs >= 0 ? { ttftMs: Math.round(ttftMs) } : {}),
     ...(Number.isFinite(generationMs) && generationMs > 0 ? { generationMs: Math.round(generationMs) } : {}),
@@ -60,7 +61,7 @@ export const ledgerCache = { maxRows: 200000 };
 const files = new Map();
 let parsedRows = 0;
 // Text fields kept per row for the report (usage-report.mjs) besides the counts.
-const DETAIL_FIELDS = ['kind', 'effort', 'requestId', 'profileId', 'providerId', 'agentId', 'status', 'error'];
+const DETAIL_FIELDS = ['kind', 'effort', 'requestId', 'profileId', 'providerId', 'agentId', 'userId', 'status', 'error'];
 const ROW_FIELDS = ['id', 'model', 'atMs', ...USAGE_FIELDS, ...DETAIL_FIELDS, 'durationMs', 'ttftMs', 'generationMs'];
 /** The version of a ledger file, "size:mtimeMs", or null when it does not exist. */
 export async function ledgerKey(path) {
@@ -196,10 +197,11 @@ export async function usageSummary(directory, timeZone = 'UTC', now = new Date()
 /** The original name: today's usage, now with `periods` as well. */
 export const todayUsage = usageSummary;
 
-/** Remove ledger rows belonging to deleted Bots (`agentIds`). Returns number of removed rows. */
-export async function removeUsageForAgents(directory, agentIds) {
+/** Remove ledger rows belonging to deleted Bots (`agentIds`) or deleted users (`userIds`). Returns number of removed rows. */
+export async function removeUsageForAgents(directory, agentIds, { userIds = [] } = {}) {
   const doomed = new Set((agentIds ?? []).filter(id => typeof id === 'string' && id));
-  if (!directory || !doomed.size) return 0;
+  const doomedUsers = new Set((userIds ?? []).filter(id => typeof id === 'string' && id));
+  if (!directory || (!doomed.size && !doomedUsers.size)) return 0;
   const entries = await readdir(directory).catch(error => (error.code === 'ENOENT' ? [] : Promise.reject(error)));
   let removed = 0;
   for (const name of entries) {
@@ -214,7 +216,8 @@ export async function removeUsageForAgents(directory, agentIds) {
       if (!line) continue;
       let parsed = null;
       try { parsed = JSON.parse(line); } catch {}
-      if (parsed && typeof parsed.agentId === 'string' && doomed.has(parsed.agentId)) {
+      if (parsed && ((typeof parsed.agentId === 'string' && doomed.has(parsed.agentId)) ||
+          (typeof parsed.userId === 'string' && doomedUsers.has(parsed.userId)))) {
         fileRemoved++;
         continue;
       }

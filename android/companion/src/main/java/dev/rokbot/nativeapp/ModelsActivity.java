@@ -97,6 +97,11 @@ public class ModelsActivity extends Activity {
     private boolean mConfigured = false;
     private boolean mCanConfigureModel = true;
     private boolean mAuthBlocked = false;
+    private String mModelScope = "host";
+    private JSONObject mHostDefaultRoute = null;
+    private JSONObject mUserModelPolicy = null;
+    private String mUserDefaultProfileId = "";
+    private String mUserDefaultEffort = "default";
     private String mReloadStatus = "none";
     private String mReloadRevision = "";
     private String mReloadError = "";
@@ -113,18 +118,32 @@ public class ModelsActivity extends Activity {
     private TextView mForceApplyBtn;
     private LinearLayout mOnboardingCard;
     private LinearLayout mStepUpCard;
+    private TextView mStepUpMsg;
+    private TextView mStepUpBtn;
+    private TextView mDefaultRouteSectionLabel;
+    private TextView mDefaultProfileLabel;
     private ChoiceField mDefaultProfileChoice;
     private ChoiceField mDefaultEffortChoice;
     private TextView mTestBtn;
+    private View mTestSaveGap;
     private TextView mSaveBtn;
     private TextView mContinueBtn;
     private RokBotProgressBar mActionProgress;
     private View mRefreshButton;
     private TextView mActionResultText;
+    private TextView mScenariosSectionLabel;
     private LinearLayout mScenariosContainer;
+    private TextView mBotRoutesSectionLabel;
     private LinearLayout mBotRoutesContainer;
+    private LinearLayout mProvidersHeader;
     private LinearLayout mProvidersContainer;
+    private TextView mProfilesSectionTitle;
+    private TextView mAddProfileBtn;
     private LinearLayout mProfilesContainer;
+
+    private boolean isMemberScope() {
+        return "member".equals(mModelScope);
+    }
 
     private final List<String> mProfileIdsForChoice = new ArrayList<>();
     private final List<String> mEffortOptionsForChoice = new ArrayList<>();
@@ -261,23 +280,27 @@ public class ModelsActivity extends Activity {
         suMsg.setTextColor(p.warning);
         suMsg.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         suMsg.setPadding(0, 0, 0, UiChrome.dp(this, 10));
+        mStepUpMsg = suMsg;
         mStepUpCard.addView(suMsg);
         TextView suBtn = UiChrome.makePillButton(this,
                 Localize.t(this, "输入管理员密码解锁", "Unlock with Admin Password"), true, p,
                 v -> showAdminStepUpDialog());
         suBtn.setContentDescription("admin_stepup_button");
+        mStepUpBtn = suBtn;
         mStepUpCard.addView(suBtn);
         mStepUpCard.setVisibility(View.GONE);
         root.addView(mStepUpCard);
 
         // Default Route Card
-        root.addView(UiChrome.makeSectionLabel(this, Localize.t(this, "默认对话模型", "Default Model Route"), p));
+        mDefaultRouteSectionLabel = UiChrome.makeSectionLabel(this, Localize.t(this, "默认对话模型", "Default Model Route"), p);
+        root.addView(mDefaultRouteSectionLabel);
         LinearLayout routeCard = UiChrome.makeCard(this, p);
 
         TextView profLbl = new TextView(this);
         profLbl.setText(Localize.t(this, "默认模型档案", "Active Profile"));
         profLbl.setTextColor(p.textSecondary);
         profLbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        mDefaultProfileLabel = profLbl;
         routeCard.addView(profLbl);
 
         mDefaultProfileChoice = new ChoiceField(this);
@@ -286,6 +309,17 @@ public class ModelsActivity extends Activity {
         mDefaultProfileChoice.setOnChoiceListener(pos -> {
             if (mBindingChoices || pos < 0 || pos >= mProfileIdsForChoice.size()) return;
             String chosenId = mProfileIdsForChoice.get(pos);
+            if (isMemberScope()) {
+                mUserDefaultProfileId = chosenId;
+                if (chosenId.isEmpty()) {
+                    mUserDefaultEffort = "default";
+                }
+                refreshEffortChoice(chosenId);
+                if (mDefaultEffortChoice != null) {
+                    mDefaultEffortChoice.setEnabled(!chosenId.isEmpty());
+                }
+                return;
+            }
             ensureDefaultRouteObject();
             try {
                 mDefaultRoute.put("profileId", chosenId);
@@ -307,6 +341,10 @@ public class ModelsActivity extends Activity {
         mDefaultEffortChoice.setTitle(Localize.t(this, "推理强度 (Effort)", "Reasoning Effort"));
         mDefaultEffortChoice.setOnChoiceListener(pos -> {
             if (mBindingChoices || pos < 0 || pos >= mEffortOptionsForChoice.size()) return;
+            if (isMemberScope()) {
+                mUserDefaultEffort = mEffortOptionsForChoice.get(pos);
+                return;
+            }
             ensureDefaultRouteObject();
             try {
                 mDefaultRoute.put("effort", mEffortOptionsForChoice.get(pos));
@@ -325,6 +363,7 @@ public class ModelsActivity extends Activity {
 
         View gap = new View(this);
         gap.setLayoutParams(new LinearLayout.LayoutParams(UiChrome.dp(this, 8), 1));
+        mTestSaveGap = gap;
         actionRow.addView(gap);
 
         mSaveBtn = UiChrome.makePillButton(this, Localize.t(this, "保存并应用", "Save & Apply"), true, p,
@@ -360,13 +399,15 @@ public class ModelsActivity extends Activity {
         root.addView(routeCard);
 
         // Scenario Models Section
-        root.addView(UiChrome.makeSectionLabel(this, Localize.t(this, "场景模型 (Scenario Models)", "Scenario Models"), p));
+        mScenariosSectionLabel = UiChrome.makeSectionLabel(this, Localize.t(this, "场景模型 (Scenario Models)", "Scenario Models"), p);
+        root.addView(mScenariosSectionLabel);
         mScenariosContainer = new LinearLayout(this);
         mScenariosContainer.setOrientation(LinearLayout.VERTICAL);
         root.addView(mScenariosContainer);
 
         // Per-Bot Model Routes Section
-        root.addView(UiChrome.makeSectionLabel(this, Localize.t(this, "Bot 独立模型 (Bot Routes)", "Per-Bot Model Routes"), p));
+        mBotRoutesSectionLabel = UiChrome.makeSectionLabel(this, Localize.t(this, "Bot 独立模型 (Bot Routes)", "Per-Bot Model Routes"), p);
+        root.addView(mBotRoutesSectionLabel);
         mBotRoutesContainer = new LinearLayout(this);
         mBotRoutesContainer.setOrientation(LinearLayout.VERTICAL);
         root.addView(mBotRoutesContainer);
@@ -380,6 +421,7 @@ public class ModelsActivity extends Activity {
         phLp.topMargin = UiChrome.dp(this, 16);
         phLp.bottomMargin = UiChrome.dp(this, 6);
         provHeader.setLayoutParams(phLp);
+        mProvidersHeader = provHeader;
 
         TextView provSecTitle = new TextView(this);
         provSecTitle.setText(Localize.t(this, "模型服务商 (Providers)", "Model Providers"));
@@ -418,6 +460,7 @@ public class ModelsActivity extends Activity {
         profSecTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         profSecTitle.setTypeface(Typeface.DEFAULT_BOLD);
         profSecTitle.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        mProfilesSectionTitle = profSecTitle;
         profHeader.addView(profSecTitle);
 
         TextView addProfBtn = UiChrome.makePillButton(this,
@@ -426,6 +469,7 @@ public class ModelsActivity extends Activity {
         addProfBtn.setContentDescription("add_profile_button");
         addProfBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         addProfBtn.setPadding(UiChrome.dp(this, 12), UiChrome.dp(this, 6), UiChrome.dp(this, 12), UiChrome.dp(this, 6));
+        mAddProfileBtn = addProfBtn;
         profHeader.addView(addProfBtn);
         root.addView(profHeader);
 
@@ -478,11 +522,19 @@ public class ModelsActivity extends Activity {
                     if (ae.statusCode == 403) {
                         mAuthBlocked = true;
                         mCanConfigureModel = false;
+                        boolean memberAccount = "member".equalsIgnoreCase(Storage.getAccountRole(this));
                         mStepUpCard.setVisibility(View.VISIBLE);
-                        mStatusText.setText(ae.getMessage() != null && !ae.getMessage().isEmpty()
-                                ? ae.getMessage()
-                                : Localize.t(this, "需要管理员密码授权", "Admin password required"));
-                        showAdminStepUpDialog();
+                        if (mStepUpBtn != null) mStepUpBtn.setVisibility(memberAccount ? View.GONE : View.VISIBLE);
+                        String fallbackMsg = memberAccount
+                                ? Localize.t(this, "当前账号暂不可修改模型配置，请联系 Host 管理员开启权限。",
+                                        "Model configuration is unavailable for this account. Contact your Host admin.")
+                                : Localize.t(this, "需要管理员密码授权", "Admin password required");
+                        String msg = ae.getMessage() != null && !ae.getMessage().isEmpty() ? ae.getMessage() : fallbackMsg;
+                        if (mStepUpMsg != null) mStepUpMsg.setText(msg);
+                        mStatusText.setText(msg);
+                        if (!memberAccount) {
+                            showAdminStepUpDialog();
+                        }
                     } else {
                         String error = Localize.t(this, "加载模型配置失败：", "Failed to load model config: ") + ae.getMessage();
                         mStatusText.setText(error);
@@ -511,6 +563,20 @@ public class ModelsActivity extends Activity {
     }
 
     private void applyServerResponse(JSONObject res, boolean resetPendingKeys) {
+        String scope = res != null ? UiChrome.jsonStr(res, "scope", "host") : "host";
+        mModelScope = "member".equals(scope) ? "member" : "host";
+        JSONObject hostDef = res != null ? res.optJSONObject("hostDefaultRoute") : null;
+        mHostDefaultRoute = hostDef != null ? copyJsonObject(hostDef) : null;
+        JSONObject userPol = res != null ? res.optJSONObject("userModelPolicy") : null;
+        mUserModelPolicy = userPol != null ? copyJsonObject(userPol) : null;
+        if ("member".equals(mModelScope)) {
+            mUserDefaultProfileId = userPol != null ? UiChrome.jsonStr(userPol, "profileId") : "";
+            String userEff = userPol != null ? UiChrome.jsonStr(userPol, "effort") : "";
+            mUserDefaultEffort = userEff.isEmpty() ? "default" : userEff;
+        } else {
+            mUserDefaultProfileId = "";
+            mUserDefaultEffort = "default";
+        }
         JSONObject cfg = extractConfigObject(res);
         mProviders = copyJsonArray(cfg.optJSONArray("providers"));
         mProfiles = copyJsonArray(cfg.optJSONArray("profiles"));
@@ -586,7 +652,44 @@ public class ModelsActivity extends Activity {
 
     private void renderData() {
         UiChrome.Palette p = UiChrome.palette(this);
+        boolean member = isMemberScope();
+        boolean memberAccount = "member".equalsIgnoreCase(Storage.getAccountRole(this));
         mStepUpCard.setVisibility((mAuthBlocked || !mCanConfigureModel) ? View.VISIBLE : View.GONE);
+        if (mStepUpBtn != null) {
+            mStepUpBtn.setVisibility(memberAccount ? View.GONE : View.VISIBLE);
+        }
+        if (mStepUpMsg != null && !memberAccount) {
+            mStepUpMsg.setText(Localize.t(this,
+                    "当前设备需要管理员密码授权才能查看或修改 Host 模型配置。",
+                    "Host policy requires the admin password to view or modify model settings."));
+        }
+        if (mDefaultRouteSectionLabel != null) {
+            mDefaultRouteSectionLabel.setText(member
+                    ? Localize.t(this, "账号默认模型", "Account Default Model")
+                    : Localize.t(this, "默认对话模型", "Default Model Route"));
+        }
+        if (mDefaultProfileLabel != null) {
+            mDefaultProfileLabel.setText(member
+                    ? Localize.t(this, "账号默认模型", "Account Default Profile")
+                    : Localize.t(this, "默认模型档案", "Active Profile"));
+        }
+        if (mTestBtn != null) mTestBtn.setVisibility(member ? View.GONE : View.VISIBLE);
+        if (mTestSaveGap != null) mTestSaveGap.setVisibility(member ? View.GONE : View.VISIBLE);
+        if (mScenariosSectionLabel != null) mScenariosSectionLabel.setVisibility(member ? View.GONE : View.VISIBLE);
+        if (mScenariosContainer != null) mScenariosContainer.setVisibility(member ? View.GONE : View.VISIBLE);
+        if (mProvidersHeader != null) mProvidersHeader.setVisibility(member ? View.GONE : View.VISIBLE);
+        if (mProvidersContainer != null) mProvidersContainer.setVisibility(member ? View.GONE : View.VISIBLE);
+        if (mAddProfileBtn != null) mAddProfileBtn.setVisibility(member ? View.GONE : View.VISIBLE);
+        if (mProfilesSectionTitle != null) {
+            mProfilesSectionTitle.setText(member
+                    ? Localize.t(this, "可用模型档案", "Available Model Profiles")
+                    : Localize.t(this, "模型档案 (Profiles)", "Model Profiles"));
+        }
+        if (mBotRoutesSectionLabel != null) {
+            mBotRoutesSectionLabel.setText(member
+                    ? Localize.t(this, "Bot 路由覆盖", "Bot Route Overrides")
+                    : Localize.t(this, "Bot 独立模型 (Bot Routes)", "Per-Bot Model Routes"));
+        }
 
         // Reload badge & status text
         String reloadLabel;
@@ -609,18 +712,30 @@ public class ModelsActivity extends Activity {
         mReloadBadge.setText(reloadLabel);
         mReloadBadge.setTextColor(reloadColor);
 
-        String defaultSummary = Localize.t(this, "尚未设置默认对话模型", "No default model configured yet");
-        String defProfileId = getSelectedDefaultProfileId();
-        JSONObject defProfile = findById(mProfiles, defProfileId);
+        String defaultSummary = member
+                ? Localize.t(this, "当前跟随 Host 默认模型", "Following Host default model")
+                : Localize.t(this, "尚未设置默认对话模型", "No default model configured yet");
+        String defProfileId = member ? mUserDefaultProfileId : getSelectedDefaultProfileId();
+        JSONObject defProfile = !defProfileId.isEmpty() ? findById(mProfiles, defProfileId) : null;
         if (defProfile != null) {
             JSONObject prov = findById(mProviders, UiChrome.jsonStr(defProfile, "providerId"));
             String provName = prov != null ? UiChrome.jsonStr(prov, "name") : "";
-            String eff = mDefaultRoute != null ? UiChrome.jsonStr(mDefaultRoute, "effort", "default") : "default";
-            defaultSummary = Localize.t(this, "当前路由: ", "Active route: ")
+            String eff = member
+                    ? (mUserDefaultEffort.isEmpty() ? "default" : mUserDefaultEffort)
+                    : (mDefaultRoute != null ? UiChrome.jsonStr(mDefaultRoute, "effort", "default") : "default");
+            defaultSummary = (member ? Localize.t(this, "账号默认: ", "Account default: ") : Localize.t(this, "当前路由: ", "Active route: "))
                     + UiChrome.jsonStr(defProfile, "name", defProfileId)
                     + " · " + UiChrome.jsonStr(defProfile, "model")
                     + (provName.isEmpty() ? "" : (" (" + provName + ")"))
                     + " · effort=" + eff;
+        } else if (member && mHostDefaultRoute != null) {
+            String hostPid = UiChrome.jsonStr(mHostDefaultRoute, "profileId");
+            JSONObject hostProf = !hostPid.isEmpty() ? findById(mProfiles, hostPid) : null;
+            if (hostProf != null) {
+                defaultSummary = Localize.t(this, "跟随 Host 默认: ", "Following Host default: ")
+                        + UiChrome.jsonStr(hostProf, "name", hostPid)
+                        + " · " + UiChrome.jsonStr(hostProf, "model");
+            }
         }
         if ("error".equals(mReloadStatus) && !mReloadError.isEmpty()) {
             defaultSummary += "\n" + Localize.t(this, "重载错误: ", "Reload error: ") + mReloadError;
@@ -666,6 +781,17 @@ public class ModelsActivity extends Activity {
             mProfileIdsForChoice.clear();
             List<String> labels = new ArrayList<>();
             int selectedIdx = 0;
+            if (member) {
+                mProfileIdsForChoice.add("");
+                String hostPid = mHostDefaultRoute != null ? UiChrome.jsonStr(mHostDefaultRoute, "profileId") : "";
+                JSONObject hostProf = !hostPid.isEmpty() ? findById(mProfiles, hostPid) : null;
+                String followLabel = hostProf != null
+                        ? Localize.t(this,
+                                "跟随 Host 默认（" + UiChrome.jsonStr(hostProf, "name", hostPid) + " · " + UiChrome.jsonStr(hostProf, "model") + "）",
+                                "Follow Host default (" + UiChrome.jsonStr(hostProf, "name", hostPid) + " · " + UiChrome.jsonStr(hostProf, "model") + ")")
+                        : Localize.t(this, "跟随 Host 默认模型", "Follow Host default");
+                labels.add(followLabel);
+            }
             for (int i = 0; i < mProfiles.length(); i++) {
                 JSONObject prof = mProfiles.optJSONObject(i);
                 if (prof == null) continue;
@@ -675,7 +801,8 @@ public class ModelsActivity extends Activity {
                 JSONObject prov = findById(mProviders, profProviderId);
                 String provName = prov != null ? UiChrome.jsonStr(prov, "name", profProviderId) : profProviderId;
                 mProfileIdsForChoice.add(id);
-                labels.add(UiChrome.jsonStr(prof, "name", id) + " · " + UiChrome.jsonStr(prof, "model") + " (" + provName + ")");
+                labels.add(UiChrome.jsonStr(prof, "name", id) + " · " + UiChrome.jsonStr(prof, "model")
+                        + (provName.isEmpty() ? "" : (" (" + provName + ")")));
                 if (id.equals(defProfileId)) {
                     selectedIdx = mProfileIdsForChoice.size() - 1;
                 }
@@ -688,13 +815,17 @@ public class ModelsActivity extends Activity {
                 mDefaultProfileChoice.setSelection(selectedIdx);
             }
             refreshEffortChoice(defProfileId);
+            boolean effEnabled = !member || (defProfileId != null && !defProfileId.isEmpty());
+            mDefaultEffortChoice.setEnabled(effEnabled);
         } finally {
             mBindingChoices = false;
         }
 
-        renderScenarioRoutesList(p);
+        if (!member) {
+            renderScenarioRoutesList(p);
+            renderProvidersList(p);
+        }
         renderBotRoutesList(p);
-        renderProvidersList(p);
         renderProfilesList(p);
     }
 
@@ -1086,6 +1217,13 @@ public class ModelsActivity extends Activity {
         try {
             mEffortOptionsForChoice.clear();
             mEffortOptionsForChoice.add("default");
+            boolean member = isMemberScope();
+            if (member && (profileId == null || profileId.isEmpty())) {
+                mUserDefaultEffort = "default";
+                mDefaultEffortChoice.setOptions(mEffortOptionsForChoice);
+                mDefaultEffortChoice.setSelection(0);
+                return;
+            }
             JSONObject prof = findById(mProfiles, profileId);
             JSONArray efforts = prof != null ? prof.optJSONArray("efforts") : null;
             if (efforts != null) {
@@ -1098,14 +1236,20 @@ public class ModelsActivity extends Activity {
             } else {
                 for (String e : ALL_EFFORTS) mEffortOptionsForChoice.add(e);
             }
-            String currentEffort = mDefaultRoute != null ? UiChrome.jsonStr(mDefaultRoute, "effort", "default") : "default";
+            String currentEffort = member
+                    ? (mUserDefaultEffort.isEmpty() ? "default" : mUserDefaultEffort)
+                    : (mDefaultRoute != null ? UiChrome.jsonStr(mDefaultRoute, "effort", "default") : "default");
             int sel = mEffortOptionsForChoice.indexOf(currentEffort);
             if (sel < 0) {
                 sel = 0;
-                if (mDefaultRoute != null && !mEffortOptionsForChoice.isEmpty()) {
-                    try {
-                        mDefaultRoute.put("effort", mEffortOptionsForChoice.get(0));
-                    } catch (Throwable ignored) {}
+                if (!mEffortOptionsForChoice.isEmpty()) {
+                    if (member) {
+                        mUserDefaultEffort = mEffortOptionsForChoice.get(0);
+                    } else if (mDefaultRoute != null) {
+                        try {
+                            mDefaultRoute.put("effort", mEffortOptionsForChoice.get(0));
+                        } catch (Throwable ignored) {}
+                    }
                 }
             }
             mDefaultEffortChoice.setOptions(mEffortOptionsForChoice);
@@ -1204,18 +1348,26 @@ public class ModelsActivity extends Activity {
 
     private void renderProfilesList(UiChrome.Palette p) {
         mProfilesContainer.removeAllViews();
+        boolean member = isMemberScope();
         if (mProfiles.length() == 0) {
             LinearLayout empty = UiChrome.makeCard(this, p);
             TextView tv = new TextView(this);
-            tv.setText(Localize.t(this, "暂无模型档案，点击右上角「+ 添加档案」创建模型。",
-                    "No model profiles yet. Tap + Add Profile above."));
+            tv.setText(member
+                    ? Localize.t(this, "管理员尚未分配可用模型档案。",
+                            "No model profiles are available for this account yet.")
+                    : Localize.t(this, "暂无模型档案，点击右上角「+ 添加档案」创建模型。",
+                            "No model profiles yet. Tap + Add Profile above."));
             tv.setTextColor(p.textMuted);
             tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
             empty.addView(tv);
             mProfilesContainer.addView(empty);
             return;
         }
-        String defProfileId = getSelectedDefaultProfileId();
+        String defProfileId = member
+                ? (!mUserDefaultProfileId.isEmpty()
+                        ? mUserDefaultProfileId
+                        : (mHostDefaultRoute != null ? UiChrome.jsonStr(mHostDefaultRoute, "profileId") : ""))
+                : getSelectedDefaultProfileId();
         for (int i = 0; i < mProfiles.length(); i++) {
             JSONObject prof = mProfiles.optJSONObject(i);
             if (prof == null) continue;
@@ -1261,8 +1413,26 @@ public class ModelsActivity extends Activity {
                     + (ctxWin > 0 ? (" · ctx " + ctxWin) : ""));
             metaTv.setTextColor(p.textSecondary);
             metaTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-            metaTv.setPadding(0, UiChrome.dp(this, 4), 0, UiChrome.dp(this, 8));
+            metaTv.setPadding(0, UiChrome.dp(this, 4), 0, member && isDefault ? 0 : UiChrome.dp(this, 8));
             card.addView(metaTv);
+
+            if (member) {
+                if (!id.equals(mUserDefaultProfileId)) {
+                    LinearLayout btnRow = new LinearLayout(this);
+                    btnRow.setOrientation(LinearLayout.HORIZONTAL);
+                    TextView useBtn = UiChrome.makePillButton(this, Localize.t(this, "设为账号默认", "Use as account default"), false, p, v -> {
+                        mUserDefaultProfileId = id;
+                        mUserDefaultEffort = "default";
+                        renderData();
+                    });
+                    useBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+                    useBtn.setPadding(UiChrome.dp(this, 10), UiChrome.dp(this, 6), UiChrome.dp(this, 10), UiChrome.dp(this, 6));
+                    btnRow.addView(useBtn);
+                    card.addView(btnRow);
+                }
+                mProfilesContainer.addView(card);
+                continue;
+            }
 
             LinearLayout btnRow = new LinearLayout(this);
             btnRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -1761,8 +1931,19 @@ public class ModelsActivity extends Activity {
                     mActionResultText.setText(Localize.t(this, "测试失败: ", "Test failed: ") + ae.getMessage());
                     if (ae.statusCode == 403) {
                         mAuthBlocked = true;
+                        mCanConfigureModel = false;
+                        boolean memberAccount = "member".equalsIgnoreCase(Storage.getAccountRole(this));
                         mStepUpCard.setVisibility(View.VISIBLE);
-                        showAdminStepUpDialog();
+                        if (mStepUpBtn != null) mStepUpBtn.setVisibility(memberAccount ? View.GONE : View.VISIBLE);
+                        if (mStepUpMsg != null && memberAccount) {
+                            mStepUpMsg.setText(ae.getMessage() != null && !ae.getMessage().isEmpty()
+                                    ? ae.getMessage()
+                                    : Localize.t(this, "当前账号暂不可修改模型配置，请联系 Host 管理员开启权限。",
+                                            "Model configuration is unavailable for this account. Contact your Host admin."));
+                        }
+                        if (!memberAccount) {
+                            showAdminStepUpDialog();
+                        }
                     }
                 });
             } catch (Throwable t) {
@@ -1779,7 +1960,12 @@ public class ModelsActivity extends Activity {
     }
 
     private void saveModelConfig() {
-        if (mProviders.length() == 0 || mProfiles.length() == 0) {
+        if (isMemberScope()) {
+            if (mProfiles.length() == 0) {
+                Toast.makeText(this, Localize.t(this, "暂无可用模型档案", "No model profiles available"), Toast.LENGTH_SHORT).show();
+                return;
+            }
+        } else if (mProviders.length() == 0 || mProfiles.length() == 0) {
             Toast.makeText(this, Localize.t(this, "请至少添加一个服务商和模型档案", "Add at least one provider and profile"), Toast.LENGTH_SHORT).show();
             return;
         }
@@ -1835,8 +2021,19 @@ public class ModelsActivity extends Activity {
                     mActionResultText.setText(Localize.t(this, "保存失败: ", "Save failed: ") + ae.getMessage());
                     if (ae.statusCode == 403) {
                         mAuthBlocked = true;
+                        mCanConfigureModel = false;
+                        boolean memberAccount = "member".equalsIgnoreCase(Storage.getAccountRole(this));
                         mStepUpCard.setVisibility(View.VISIBLE);
-                        showAdminStepUpDialog();
+                        if (mStepUpBtn != null) mStepUpBtn.setVisibility(memberAccount ? View.GONE : View.VISIBLE);
+                        if (mStepUpMsg != null && memberAccount) {
+                            mStepUpMsg.setText(ae.getMessage() != null && !ae.getMessage().isEmpty()
+                                    ? ae.getMessage()
+                                    : Localize.t(this, "当前账号暂不可修改模型配置，请联系 Host 管理员开启权限。",
+                                            "Model configuration is unavailable for this account. Contact your Host admin."));
+                        }
+                        if (!memberAccount) {
+                            showAdminStepUpDialog();
+                        }
                     }
                 });
             } catch (Throwable t) {
@@ -2002,6 +2199,20 @@ public class ModelsActivity extends Activity {
     }
 
     private JSONObject buildSavePayload() throws Exception {
+        if (isMemberScope()) {
+            JSONObject payload = new JSONObject();
+            payload.put("scope", "member");
+            if (mUserDefaultProfileId != null && !mUserDefaultProfileId.isEmpty()) {
+                JSONObject userDef = new JSONObject();
+                userDef.put("profileId", mUserDefaultProfileId);
+                userDef.put("effort", (mUserDefaultEffort == null || mUserDefaultEffort.isEmpty()) ? "default" : mUserDefaultEffort);
+                payload.put("userDefaultRoute", userDef);
+            } else {
+                payload.put("userDefaultRoute", JSONObject.NULL);
+            }
+            payload.put("botRoutes", mBotRoutes != null ? copyJsonObject(mBotRoutes) : new JSONObject());
+            return payload;
+        }
         ensureDefaultRouteObject();
         String profileId = UiChrome.jsonStr(mDefaultRoute, "profileId");
         if (profileId.isEmpty() && mProfiles != null) {

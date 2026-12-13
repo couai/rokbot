@@ -51,7 +51,7 @@ function extractAndroidBundleFromXapk(xapkPath) {
 }
 
 for (const spec of BUNDLES) {
-  test(`group mentions, roster capture, LinkifiedText gate & MentionMenu stub (${spec.label})`, () => {
+  test(`group mentions, roster capture, LinkifiedText gate & native MentionMenu preserved (${spec.label})`, () => {
     assert.ok(fs.existsSync(spec.xapk), `Missing input XAPK: ${spec.xapk}`);
     const origBuf = extractAndroidBundleFromXapk(spec.xapk);
     const patchObj = JSON.parse(zlib.gunzipSync(fs.readFileSync(spec.patch)).toString('utf8'));
@@ -76,13 +76,25 @@ for (const spec of BUNDLES) {
       );
     }
 
-    // 2. Run patched bytecode inside HbcVm
+    // 2. Native MentionMenu bytecode & header are preserved verbatim from origBuf
+    assert.ok(
+      gatewayBuf
+        .subarray(anchors.mentionMenu.offset, anchors.mentionMenu.offset + anchors.mentionMenu.bytecodeSize)
+        .equals(origBuf.subarray(anchors.mentionMenu.offset, anchors.mentionMenu.offset + anchors.mentionMenu.bytecodeSize)),
+      'MentionMenu bytecode must remain unmodified so native @ popup works'
+    );
+    if (anchors.mentionMenu.overflow) {
+      assert.ok(
+        gatewayBuf
+          .subarray(anchors.mentionMenu.largeOff + 20, anchors.mentionMenu.largeOff + 28)
+          .equals(origBuf.subarray(anchors.mentionMenu.largeOff + 20, anchors.mentionMenu.largeOff + 28)),
+        'MentionMenu LargeFuncHeader must remain unmodified'
+      );
+    }
+
+    // 3. Run patched bytecode inside HbcVm
     const vmGlobal = { Array, String };
     const vm = new HbcVm(gatewayBuf, { global: vmGlobal, maxSteps: 200000 });
-
-    // MentionMenu returns null directly
-    const menuRet = vm.run(anchors.mentionMenu.index, null, undefined, [{}]);
-    assert.equal(menuRet, null);
 
     // useRosterLookup captures non-empty roster Map onto globalThis.roster
     const rosterMap = new Map([

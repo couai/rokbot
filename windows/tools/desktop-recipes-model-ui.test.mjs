@@ -1488,3 +1488,96 @@ test('RokModelConfigModal renders runningTurns waiting copy, bilingual Force app
   await harness.flushMicrotasks();
   assert.match(confirmCalls.at(-1), /interrupt currently running tasks and restart the Host/i);
 });
+
+test('RokModelSettings allows member with allowModelSwitch (modelScope=member) to edit userDefaultRoute and own botRoutes', async t => {
+  const harness = createReactTestHarness();
+  t.after(() => harness.unmount());
+  const BOT_ID = '11111111-1111-4111-8111-111111111111';
+  let savedPayload = null;
+  const memberSwitchLocalBot = {
+    locale: 'en-US',
+    onConnectionChanged: () => () => {},
+    listAgents: async () => ({ ok: true, agents: [{ id: BOT_ID, name: 'Bob Helper' }] }),
+    getLocalStatus: async () => ({
+      ok: true,
+      role: 'member',
+      isAdmin: false,
+      hostConfigReadOnly: true,
+      canConfigureModel: true,
+      modelConfigScope: 'member',
+      permissions: { allowModelSwitch: true },
+      needsModel: false,
+    }),
+    getModelConfig: async () => ({
+      ok: true,
+      scope: 'member',
+      canConfigureModel: true,
+      hasProviders: true,
+      providers: [],
+      profiles: [
+        { id: 'pa', name: 'Model A', providerId: 'p1', model: 'model-a', efforts: ['low', 'high'], contextWindowTokens: 64_000 },
+        { id: 'pb', name: 'Model B', providerId: 'p1', model: 'model-b', efforts: ['medium'], contextWindowTokens: 128_000 },
+      ],
+      hostDefaultRoute: { profileId: 'pa', effort: 'low' },
+      userModelPolicy: { profileId: 'pb', effort: 'medium', allowedProfileIds: ['pa', 'pb'] },
+      config: {
+        version: 1,
+        providers: [],
+        profiles: [
+          { id: 'pa', name: 'Model A', providerId: 'p1', model: 'model-a', efforts: ['low', 'high'], contextWindowTokens: 64_000 },
+          { id: 'pb', name: 'Model B', providerId: 'p1', model: 'model-b', efforts: ['medium'], contextWindowTokens: 128_000 },
+        ],
+        defaultRoute: { profileId: 'pa', effort: 'low' },
+        scenarioRoutes: {},
+        botRoutes: { [BOT_ID]: { profileId: 'pa', effort: 'high' } },
+      },
+      reload: { status: 'applied', runningTurns: 0, forceable: false },
+    }),
+    updateModelConfig: async payload => {
+      savedPayload = payload;
+      return {
+        ok: true,
+        scope: 'member',
+        canConfigureModel: true,
+        hasProviders: true,
+        hostDefaultRoute: { profileId: 'pa', effort: 'low' },
+        userModelPolicy: {
+          profileId: payload.userDefaultRoute?.profileId ?? null,
+          effort: payload.userDefaultRoute?.effort ?? 'default',
+          allowedProfileIds: ['pa', 'pb'],
+        },
+        config: {
+          version: 1,
+          providers: [],
+          profiles: [
+            { id: 'pa', name: 'Model A', providerId: 'p1', model: 'model-a', efforts: ['low', 'high'], contextWindowTokens: 64_000 },
+            { id: 'pb', name: 'Model B', providerId: 'p1', model: 'model-b', efforts: ['medium'], contextWindowTokens: 128_000 },
+          ],
+          defaultRoute: { profileId: 'pa', effort: 'low' },
+          scenarioRoutes: {},
+          botRoutes: payload.botRoutes ?? {},
+        },
+        reload: { status: 'applied', runningTurns: 0, forceable: false },
+      };
+    },
+  };
+
+  const { RokModelSettings } = await loadExtensionsInVm(harness, memberSwitchLocalBot);
+  harness.mount(harness.JSX.jsx(RokModelSettings, {}));
+  await harness.waitFor(tree => collectText(tree).includes('Account default model'));
+
+  assert.equal(findNodes(harness.getTree(), n => n.props?.['data-inherited-readonly'] === 'true').length, 0);
+  const text = collectText(harness.getTree());
+  assert.match(text, /Account default model/);
+  assert.match(text, /Available model profiles/);
+  assert.match(text, /Bot route overrides/);
+  assert.match(text, /Bob Helper/);
+  assert.equal(text.includes('Add provider'), false, 'member model view must not expose host provider creation');
+
+  const saveBtn = findNodes(harness.getTree(), n => n.tag === 'button' && /Save configuration/i.test(collectText(n)))[0];
+  assert.ok(saveBtn, `Save button must render in member model settings: ${text}`);
+  saveBtn.props.onClick();
+  await harness.waitFor(() => savedPayload !== null);
+  assert.deepEqual(JSON.parse(JSON.stringify(savedPayload.userDefaultRoute)), { profileId: 'pb', effort: 'medium' });
+  assert.deepEqual(JSON.parse(JSON.stringify(savedPayload.botRoutes)), { [BOT_ID]: { profileId: 'pa', effort: 'high', fallbacks: [] } });
+});

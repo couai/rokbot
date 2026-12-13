@@ -2438,7 +2438,7 @@ export function buildAndroidHbcRecipes(origBuf) {
     }
   }
 
-  // Gateway-only group `@bot` mentions, unified native MentionMenu, gateway.setGroupMembers & Group NotificationsToggle
+  // Gateway-only group `@bot` mentions, gateway.setGroupMembers & Group NotificationsToggle
   anchors.setGroupMembersPatch.bytes.copy(gatewayBuf, anchors.setGroupMembersPatch.abs);
   for (const [fn, body, bodyOff] of [
     [anchors.useRosterLookup, rosterCaptureBody, rosterCaptureOff],
@@ -2475,18 +2475,6 @@ export function buildAndroidHbcRecipes(origBuf) {
       throw new Error(`Unexpected LinkifiedText gate opcode: ${jmp.opcodeName} (${jmp.insnLength}B)`);
     }
   }
-  if (anchors.mentionMenu.bytecodeSize < 4) {
-    throw new Error(`MentionMenu body too small (${anchors.mentionMenu.bytecodeSize}B)`);
-  }
-  if (anchors.mentionMenu.overflow) {
-    gatewayBuf.writeUInt32LE(0, anchors.mentionMenu.largeOff + 20);
-    gatewayBuf.writeUInt32LE(0, anchors.mentionMenu.largeOff + 24);
-  }
-  const mmReg = anchors.mentionMenu.overflow ? 0 : Math.max(0, anchors.mentionMenu.frameSize - 1);
-  Buffer.from([HBC98_OPCODES.LoadConstNull, mmReg, HBC98_OPCODES.Ret, mmReg]).copy(
-    gatewayBuf,
-    anchors.mentionMenu.offset
-  );
 
   writeFooterSha1AndLength(gatewayBuf);
 

@@ -19,7 +19,7 @@ export async function createNativeDesktop({ permission, enabled = () => true, re
     };
   }
   return {
-    list: async () => enabled() ? (await request('tools', {})).computers : [],
+    list: async ({ agentId } = {}) => enabled() ? (await request('tools', agentId ? { agentId } : {})).computers : [],
     async call({ scope, machineId, toolId, arguments: args = {}, signal }) {
       if (!enabled()) throw new Error('Computer control is disabled');
       const grants = typeof permission === 'function' ? permission() : permission;

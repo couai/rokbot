@@ -13,7 +13,7 @@ import { usageTicks } from './usage-charts.js';
 
 export const NONE = '(none)';
 export const USAGE_RANGE_IDS = Object.freeze(['today', '7d', '30d', 'all', 'custom']);
-export const USAGE_DIMENSION_IDS = Object.freeze(['model', 'provider', 'profile', 'kind', 'agent']);
+export const USAGE_DIMENSION_IDS = Object.freeze(['model', 'provider', 'profile', 'kind', 'agent', 'user']);
 const SERIES = 7, PAGE = 20;
 
 const TEXT = {
@@ -22,7 +22,8 @@ const TEXT = {
     rangeLabel: '时间范围', compare: '对比 {0}', noCompare: '全部记录，无对比', zone: '时区 {0}',
     refresh: '刷新', export: '导出 CSV', exporting: '正在导出…', exported: '已导出 {0} 条', exportFailed: '导出失败',
     filter: '筛选', clear: '清除筛选', filterBy: '按{0}筛选', remove: '移除筛选 {0}',
-    dims: { model: '模型', provider: '服务商', profile: '配置', kind: '场景', agent: 'Bot', status: '状态' },
+    dims: { model: '模型', provider: '服务商', profile: '配置', kind: '场景', agent: 'Bot', user: '用户', status: '状态' },
+    scopeLabel: '统计范围', scopeSelf: '我的用量', scopeAll: '全部用户',
     cost: '总花费', costUnset: '未配置单价', costPartial: '{0} / {1} 次请求有单价', total: '总 Token', requests: '请求次数',
     latency: '平均耗时', latencyTitle: '延迟统计', failure: '失败率', hitRate: '缓存命中率', hitShort: '缓存命中',
     throughput: 'Token 吞吐', tps: '吞吐', totalTpsSub: '总吞吐 {0}', ttft: '首字 {0}', p50: 'P50 {0}', p95: 'P95 {0}',
@@ -34,7 +35,7 @@ const TEXT = {
     other: '其他模型', unknownModel: '未记录模型', tipTotal: '合计', okRequests: '成功', failedRequests: '失败',
     breakdown: '用量拆分', share: '占比', avgLatency: '平均耗时', failRate: '失败率', name: '名称', sortBy: '按{0}排序',
     clickToFilter: '点一行即按它筛选', otherItems: '其他 {0} 项',
-    list: '请求明细', time: '时间', scene: '场景', bot: 'Bot', model: '模型', tokens: 'Token', duration: '耗时', state: '状态',
+    list: '请求明细', time: '时间', user: '用户', scene: '场景', bot: 'Bot', model: '模型', tokens: 'Token', duration: '耗时', state: '状态',
     page: '第 {0}–{1} 条，共 {2} 条', prev: '上一页', next: '下一页', emptyList: '没有符合条件的请求',
     status: { ok: '成功', error: '失败', cancelled: '已取消' },
     empty: '这段时间还没有模型请求', emptyFiltered: '没有符合筛选条件的请求', loadFailed: '无法读取用量', retry: '重试',
@@ -47,7 +48,8 @@ const TEXT = {
     rangeLabel: 'Range', compare: 'vs {0}', noCompare: 'All records, no comparison', zone: 'Time zone {0}',
     refresh: 'Refresh', export: 'Export CSV', exporting: 'Exporting…', exported: 'Exported {0} rows', exportFailed: 'Export failed',
     filter: 'Filter', clear: 'Clear filters', filterBy: 'Filter by {0}', remove: 'Remove filter {0}',
-    dims: { model: 'Model', provider: 'Provider', profile: 'Profile', kind: 'Scene', agent: 'Bot', status: 'Status' },
+    dims: { model: 'Model', provider: 'Provider', profile: 'Profile', kind: 'Scene', agent: 'Bot', user: 'User', status: 'Status' },
+    scopeLabel: 'Scope', scopeSelf: 'My usage', scopeAll: 'All users',
     cost: 'Total cost', costUnset: 'No prices set', costPartial: '{0} of {1} requests priced', total: 'Total tokens', requests: 'Requests',
     latency: 'Avg. latency', latencyTitle: 'Latency', failure: 'Failure rate', hitRate: 'Cache hit rate', hitShort: 'Cache hit',
     throughput: 'Throughput', tps: 'Throughput', totalTpsSub: 'Total {0}', ttft: 'TTFT {0}', p50: 'P50 {0}', p95: 'P95 {0}',
@@ -59,7 +61,7 @@ const TEXT = {
     other: 'Other models', unknownModel: 'Model not recorded', tipTotal: 'Total', okRequests: 'Succeeded', failedRequests: 'Failed',
     breakdown: 'Breakdown', share: 'Share', avgLatency: 'Avg. latency', failRate: 'Failure', name: 'Name', sortBy: 'Sort by {0}',
     clickToFilter: 'Click a row to filter by it', otherItems: '{0} more',
-    list: 'Requests', time: 'Time', scene: 'Scene', bot: 'Bot', model: 'Model', tokens: 'Tokens', duration: 'Latency', state: 'Status',
+    list: 'Requests', time: 'Time', user: 'User', scene: 'Scene', bot: 'Bot', model: 'Model', tokens: 'Tokens', duration: 'Latency', state: 'Status',
     page: '{0}–{1} of {2}', prev: 'Previous', next: 'Next', emptyList: 'No matching requests',
     status: { ok: 'OK', error: 'Failed', cancelled: 'Cancelled' },
     empty: 'No model requests in this range', emptyFiltered: 'No requests match the filters', loadFailed: 'Could not load usage', retry: 'Retry',
@@ -202,11 +204,12 @@ export function defaultRangeFor() {
 }
 
 /** The query string of a report request: range, custom dates, filters and the page. */
-export function usageQuery({ timeZone, range = defaultRangeFor(), from, to, filters = {}, offset = 0, limit = PAGE, exportCsv = false } = {}) {
+export function usageQuery({ timeZone, range = defaultRangeFor(), from, to, filters = {}, scope = null, offset = 0, limit = PAGE, exportCsv = false } = {}) {
   const query = new URLSearchParams();
   if (timeZone) query.set('timeZone', timeZone);
   query.set('range', range);
   if (range === 'custom') { query.set('from', from); query.set('to', to); }
+  if (scope === 'self' || scope === 'all') query.set('scope', scope);
   for (const key of [...USAGE_DIMENSION_IDS, 'status']) if (filters[key]) query.set(key, filters[key]);
   if (exportCsv) query.set('export', 'csv');
   else { query.set('offset', String(offset)); query.set('limit', String(limit)); }
@@ -580,17 +583,18 @@ function ringChart(document, rows, total, { size = 148, limit = 6, colorOf, cent
  * called). `exportCsv(query)` returns { filename, csv } or is missing (no export button).
  * Returns { refresh, destroy }.
  */
-export function mountUsageDashboard(root, { load, exportCsv, locale, range = defaultRangeFor(), initialFilters = {}, onUnsupported, now = () => new Date() } = {}) {
+export function mountUsageDashboard(root, { load, exportCsv, locale, range = defaultRangeFor(), scope = null, initialFilters = {}, onUnsupported, now = () => new Date() } = {}) {
   const document = root.ownerDocument, window = document.defaultView, text = textFor(locale);
   const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
-  const state = { range, from: null, to: null, filters: { ...(initialFilters && typeof initialFilters === 'object' ? initialFilters : {}) },
+  const state = { range, scope, from: null, to: null, filters: { ...(initialFilters && typeof initialFilters === 'object' ? initialFilters : {}) },
     offset: 0, trend: 'model', dimension: 'model', sort: { key: 'total', direction: 'desc' },
     report: null, loading: false, error: null, generation: 0, width: 0, exporting: false, notice: null };
   let closeMenu = null, tipNode = null, destroyed = false;
   const view = el(document, 'div', { class: 'rok-usage-view rud', 'data-state': 'loading' });
   root.replaceChildren(view);
 
-  const query = (extra = {}) => ({ timeZone, range: state.range, from: state.from, to: state.to, filters: { ...state.filters }, offset: state.offset, limit: PAGE, ...extra });
+  const showUserDimension = report => Boolean(report?.scope === 'all' && (report.multiUser === true || (report.dimensions?.user?.length ?? 0) > 1));
+  const query = (extra = {}) => ({ timeZone, range: state.range, ...(state.scope ? { scope: state.scope } : {}), from: state.from, to: state.to, filters: { ...state.filters }, offset: state.offset, limit: PAGE, ...extra });
   async function fetchReport({ page = false } = {}) {
     const generation = ++state.generation;
     state.loading = true; state.error = null;
@@ -654,7 +658,27 @@ export function mountUsageDashboard(root, { load, exportCsv, locale, range = def
       closeMenu = null;
       if (!sameOpen) openFilterMenu(filter);
     });
-    const actions = [filter];
+    const actions = [];
+    if (state.report?.canViewAllUsers === true) {
+      const currentScope = state.scope ?? state.report?.scope ?? 'self';
+      const scopeSwitch = el(document, 'div', { class: 'rud-segmented rud-small rud-scope', role: 'radiogroup', 'aria-label': text.scopeLabel },
+        [['self', text.scopeSelf], ['all', text.scopeAll]].map(([id, label]) => el(document, 'button', {
+          type: 'button', role: 'radio', class: 'rud-segment', 'data-scope': id,
+          'aria-checked': currentScope === id ? 'true' : 'false',
+          onclick: () => {
+            if (currentScope === id) return;
+            state.scope = id;
+            if (id === 'self') {
+              delete state.filters.user;
+              if (state.dimension === 'user') state.dimension = 'model';
+            }
+            state.offset = 0;
+            void fetchReport();
+          },
+        }, label)));
+      actions.push(scopeSwitch);
+    }
+    actions.push(filter);
     if (exportCsv) {
       const button = el(document, 'button', { type: 'button', class: 'rud-button', disabled: state.exporting || !state.report?.requests?.total },
         icon(document, 'download'), el(document, 'span', {}, state.exporting ? text.exporting : text.export));
@@ -671,7 +695,9 @@ export function mountUsageDashboard(root, { load, exportCsv, locale, range = def
   function openFilterMenu(anchor) {
     closeMenu?.();
     const options = state.report?.options ?? {};
-    const order = ['agent', 'kind', 'model', 'provider', 'profile', 'status'];
+    const order = showUserDimension(state.report)
+      ? ['user', 'agent', 'kind', 'model', 'provider', 'profile', 'status']
+      : ['agent', 'kind', 'model', 'provider', 'profile', 'status'];
     const items = [];
     for (const dimension of order) {
       const values = options[dimension] ?? [];
@@ -862,9 +888,14 @@ export function mountUsageDashboard(root, { load, exportCsv, locale, range = def
 
   // ---- breakdown
   function breakdown() {
-    const report = state.report, dimension = state.dimension, rows = report.dimensions?.[dimension] ?? [];
+    const report = state.report;
+    const visibleDimensions = showUserDimension(report)
+      ? USAGE_DIMENSION_IDS
+      : USAGE_DIMENSION_IDS.filter(id => id !== 'user');
+    if (!visibleDimensions.includes(state.dimension)) state.dimension = 'model';
+    const dimension = state.dimension, rows = report.dimensions?.[dimension] ?? [];
     const tabs = el(document, 'div', { class: 'rud-tabs', role: 'tablist', 'aria-label': text.breakdown },
-      USAGE_DIMENSION_IDS.map(id => el(document, 'button', { type: 'button', role: 'tab', class: 'rud-tab', 'aria-selected': id === dimension ? 'true' : 'false',
+      visibleDimensions.map(id => el(document, 'button', { type: 'button', role: 'tab', class: 'rud-tab', 'data-dim': id, 'aria-selected': id === dimension ? 'true' : 'false',
         onclick: () => { if (state.dimension !== id) { state.dimension = id; state.sort = { key: 'total', direction: 'desc' }; replace('.rud-breakdown', breakdown()); } } },
       text.dims[id], el(document, 'span', { class: 'rud-tab-count' }, String((report.dimensions?.[id] ?? []).length)))));
     const label = row => dimensionLabel(dimension, row, locale);
@@ -945,7 +976,7 @@ export function mountUsageDashboard(root, { load, exportCsv, locale, range = def
       full: `${day} ${parts.hour}:${parts.minute}:${parts.second}` };
   }
   function list() {
-    const report = state.report, page = report.requests, items = page.items ?? [];
+    const report = state.report, page = report.requests, items = page.items ?? [], hasUserCol = showUserDimension(report);
     const missing = value => el(document, 'span', { class: 'rud-missing' }, text.notRecorded);
     const rows = items.map((item, index) => {
       const time = requestTime(item.at), status = item.status;
@@ -960,6 +991,7 @@ export function mountUsageDashboard(root, { load, exportCsv, locale, range = def
       const durStr = formatDuration(item.durationMs, locale);
       const metaItems = [
         time.short,
+        hasUserCol ? (item.user ?? text.notRecorded) : null,
         item.agent ?? text.notRecorded,
         item.kind ? kindLabel(item.kind, locale) : null,
         `${text.hitShort} ${hitStr ?? text.notRecorded}`,
@@ -968,6 +1000,7 @@ export function mountUsageDashboard(root, { load, exportCsv, locale, range = def
       ].filter(Boolean);
       return el(document, 'div', { class: `rud-req${status === 'error' ? ' rud-req-error' : ''}`, role: 'row', 'data-meta': metaItems.join(' · '), style: { '--rud-i': String(index) } },
         el(document, 'div', { class: 'rud-cell rud-req-time', role: 'cell', title: time.full }, time.short),
+        hasUserCol ? el(document, 'div', { class: 'rud-cell rud-req-user', role: 'cell' }, item.user ? el(document, 'span', { title: item.user }, item.user) : missing()) : null,
         el(document, 'div', { class: 'rud-cell rud-req-bot', role: 'cell' }, item.agent ? el(document, 'span', { title: item.agent }, item.agent) : missing()),
         el(document, 'div', { class: 'rud-cell rud-req-kind', role: 'cell' }, item.kind ? el(document, 'span', { class: 'rud-tag' }, kindLabel(item.kind, locale)) : missing()),
         el(document, 'div', { class: 'rud-cell rud-req-model', role: 'cell' }, item.model ? el(document, 'span', { class: 'rud-mono', title: [item.model, item.profile, item.provider].filter(Boolean).join(' · ') }, item.model) : missing()),
@@ -978,9 +1011,20 @@ export function mountUsageDashboard(root, { load, exportCsv, locale, range = def
         el(document, 'div', { class: 'rud-cell rud-req-status', role: 'cell' }, badge),
         el(document, 'div', { class: 'rud-row-meta' }, metaItems.map(m => el(document, 'span', { class: 'rud-meta-pill' }, m))));
     });
+    const headCols = [
+      [text.time, 'rud-req-time'],
+      ...(hasUserCol ? [[text.user, 'rud-req-user']] : []),
+      [text.bot, 'rud-req-bot'],
+      [text.scene, 'rud-req-kind'],
+      [text.model, 'rud-req-model'],
+      [text.tokens, 'rud-req-total'],
+      [text.hitShort, 'rud-req-hit'],
+      [text.tps, 'rud-req-tps'],
+      [text.duration, 'rud-req-duration'],
+      [text.state, 'rud-req-status'],
+    ];
     const head = el(document, 'div', { class: 'rud-req rud-req-head', role: 'row' },
-      [text.time, text.bot, text.scene, text.model, text.tokens, text.hitShort, text.tps, text.duration, text.state].map((name, index) =>
-        el(document, 'div', { class: `rud-cell ${['rud-req-time', 'rud-req-bot', 'rud-req-kind', 'rud-req-model', 'rud-req-total', 'rud-req-hit', 'rud-req-tps', 'rud-req-duration', 'rud-req-status'][index]}`, role: 'columnheader' }, name)));
+      headCols.map(([name, cls]) => el(document, 'div', { class: `rud-cell ${cls}`, role: 'columnheader' }, name)));
     const first = page.total ? page.offset + 1 : 0, last = Math.min(page.total, page.offset + items.length);
     const pager = el(document, 'div', { class: 'rud-pager' },
       el(document, 'span', { class: 'rud-pager-text' }, fill(text.page, formatExactCount(first, locale), formatExactCount(last, locale), formatExactCount(page.total, locale))),
@@ -989,7 +1033,7 @@ export function mountUsageDashboard(root, { load, exportCsv, locale, range = def
         el(document, 'button', { type: 'button', class: 'rud-button', disabled: last >= page.total, onclick: () => goPage(1) }, el(document, 'span', {}, text.next), icon(document, 'chevronRight'))));
     return el(document, 'section', { class: 'rud-block rud-list' },
       el(document, 'div', { class: 'rud-block-head' }, el(document, 'h4', { class: 'rud-block-title' }, text.list)),
-      items.length ? el(document, 'div', { class: 'rud-req-table', role: 'table', 'aria-label': text.list }, head, rows) : el(document, 'p', { class: 'rud-note' }, text.emptyList),
+      items.length ? el(document, 'div', { class: `rud-req-table${hasUserCol ? ' rud-req-has-user' : ''}`, role: 'table', 'aria-label': text.list }, head, rows) : el(document, 'p', { class: 'rud-note' }, text.emptyList),
       page.total > PAGE || page.offset ? pager : (items.length ? el(document, 'div', { class: 'rud-pager' }, el(document, 'span', { class: 'rud-pager-text' }, fill(text.page, formatExactCount(first, locale), formatExactCount(last, locale), formatExactCount(page.total, locale)))) : null));
   }
   function goPage(delta) {

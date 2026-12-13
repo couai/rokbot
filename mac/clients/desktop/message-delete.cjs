@@ -726,7 +726,15 @@ html[data-theme*="dark"] .rokbot-msg-select-bar,
 
     const dismissOfficialMenus = () => {
       try {
-        doc.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        const popup = doc.querySelector('[data-component="menu-popup"][data-open], [data-component="menu-popup"]:not([data-closed])');
+        if (popup && typeof popup.dispatchEvent === 'function' && typeof win.KeyboardEvent === 'function') {
+          popup.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true, cancelable: true }));
+        }
+        if (typeof win.KeyboardEvent === 'function') {
+          doc.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true, cancelable: true }));
+        }
+        const backdrop = doc.querySelector('[data-component="menu-backdrop"]');
+        if (backdrop && typeof backdrop.click === 'function') backdrop.click();
       } catch {}
     };
 
@@ -802,6 +810,8 @@ html[data-theme*="dark"] .rokbot-msg-select-bar,
       return { multiItem, singleItem };
     };
 
+    const REACTION_STRIP_SELECTOR = '[data-component="quick-reaction-row-more"], [data-component="emoji-picker-cell"], [data-component="quick-reaction-pill"]';
+
     const injectIntoOfficialMenus = () => {
       if (!pendingMenuContext || Date.now() - pendingMenuContext.at > 2500 || !activeAgent()) {
         return false;
@@ -811,29 +821,55 @@ html[data-theme*="dark"] .rokbot-msg-select-bar,
       );
       let injectedAny = false;
       for (const candidate of candidates) {
-        if (!candidate || candidate.closest?.(`[${MENU_ATTR}]`)) continue;
+        if (!candidate || candidate.closest?.(`[${MENU_ATTR}], [data-closed], [data-ending-style]`)) continue;
         const listEl = candidate.matches?.('[data-component="menu-list"]')
           ? candidate
           : (candidate.querySelector?.('[data-component="menu-list"]') || candidate);
-        if (!listEl || listEl.querySelector?.('[data-rokbot-msg-injected="1"]')) {
-          if (listEl?.querySelector?.('[data-rokbot-msg-injected="1"]')) injectedAny = true;
+        if (!listEl || listEl.closest?.('[data-closed], [data-ending-style]')) continue;
+        if (listEl.querySelector?.('[data-rokbot-msg-injected="1"]')) {
+          injectedAny = true;
           continue;
         }
-        // Skip emoji quick-reaction popup strips.
-        if (listEl.querySelector?.('[data-component="quick-reaction-row-more"]')) continue;
-        const siblingItems = listEl.querySelectorAll('[role="menuitem"]');
-        if (!siblingItems || siblingItems.length === 0) continue;
-        const sampleItem = siblingItems[siblingItems.length - 1];
-        const sampleSep = listEl.querySelector('[role="separator"]');
-        const sep = doc.createElement('div');
+        const hasReactionStrip = Boolean(listEl.querySelector?.('[data-component="quick-reaction-row-more"]'));
+        const siblingItems = [...listEl.querySelectorAll('[role="menuitem"], [data-component="menu-row"]')]
+          .filter(el => !el.matches?.(REACTION_STRIP_SELECTOR));
+        // Skip standalone emoji quick-reaction strips (e.g. hover smiley Reactions popup),
+        // while still injecting into right-click Message actions popups that render reactions alongside menu rows.
+        if (hasReactionStrip && siblingItems.length === 0 && pendingMenuContext.source !== 'contextmenu') continue;
+        const sampleItem = siblingItems[siblingItems.length - 1] || null;
+        if (!sampleItem && !hasReactionStrip) continue;
+
+        const sampleSection = sampleItem?.closest?.('[data-menu-section]') || null;
+        const sampleSep = listEl.querySelector('[data-component="menu-separator"], [role="separator"]');
+        const sep = sampleSep && typeof sampleSep.cloneNode === 'function'
+          ? sampleSep.cloneNode(true)
+          : doc.createElement('div');
         sep.setAttribute('role', 'separator');
         sep.setAttribute('data-rokbot-msg-injected', '1');
-        sep.className = sampleSep?.className
-          ? `${sampleSep.className} rokbot-msg-menu__divider`
-          : 'rokbot-msg-menu__divider';
-        const { multiItem, singleItem } = makeMenuItems(pendingMenuContext.rowInfo, sampleItem || null);
-        listEl.append(sep, multiItem, singleItem);
+        if (!sampleSep) {
+          sep.className = 'rokbot-msg-menu__divider';
+        } else if (!sampleSection && sep.hasAttribute?.('data-menu-section-divider')) {
+          sep.removeAttribute('data-menu-section-divider');
+        }
+        const { multiItem, singleItem } = makeMenuItems(pendingMenuContext.rowInfo, sampleItem);
+        if (sampleSection && typeof sampleSection.cloneNode === 'function' && sampleSection.parentNode) {
+          const injectedSection = sampleSection.cloneNode(false);
+          injectedSection.removeAttribute?.('id');
+          injectedSection.setAttribute('data-rokbot-msg-injected-section', '1');
+          injectedSection.append(multiItem, singleItem);
+          sampleSection.parentNode.append(sep, injectedSection);
+        } else {
+          const targetContainer = sampleItem?.parentNode || listEl;
+          targetContainer.append(sep, multiItem, singleItem);
+        }
         injectedAny = true;
+      }
+      if (injectedAny) {
+        closeMenu();
+        if (fallbackMenuTimer) {
+          win.clearTimeout(fallbackMenuTimer);
+          fallbackMenuTimer = null;
+        }
       }
       return injectedAny;
     };
@@ -865,7 +901,7 @@ html[data-theme*="dark"] .rokbot-msg-select-bar,
     };
 
     const triggerContextMenuOrFallback = (startX, startY, row, rowInfo) => {
-      pendingMenuContext = { rowInfo, at: Date.now() };
+      pendingMenuContext = { rowInfo, at: Date.now(), source: 'contextmenu' };
       if (fallbackMenuTimer) {
         win.clearTimeout(fallbackMenuTimer);
         fallbackMenuTimer = null;
@@ -887,7 +923,7 @@ html[data-theme*="dark"] .rokbot-msg-select-bar,
         if (!injectIntoOfficialMenus() && !menuEl) {
           openMenuAt(startX, startY, rowInfo);
         }
-      }, 80);
+      }, 180);
     };
 
     const onContextMenu = event => {
@@ -897,7 +933,7 @@ html[data-theme*="dark"] .rokbot-msg-select-bar,
       const rowInfo = extractRowInfo(row);
       const startX = event.clientX || 24;
       const startY = event.clientY || 24;
-      pendingMenuContext = { rowInfo, at: Date.now() };
+      pendingMenuContext = { rowInfo, at: Date.now(), source: 'contextmenu' };
       if (fallbackMenuTimer) {
         win.clearTimeout(fallbackMenuTimer);
         fallbackMenuTimer = null;
@@ -910,7 +946,7 @@ html[data-theme*="dark"] .rokbot-msg-select-bar,
         if (!injectIntoOfficialMenus() && !menuEl) {
           openMenuAt(startX, startY, rowInfo);
         }
-      }, 90);
+      }, 180);
     };
 
     const maybeArmHoverMenuContext = target => {
@@ -919,7 +955,7 @@ html[data-theme*="dark"] .rokbot-msg-select-bar,
       if (!hoverBtn) return;
       const row = findRow(hoverBtn);
       if (!row) return;
-      pendingMenuContext = { rowInfo: extractRowInfo(row), at: Date.now() };
+      pendingMenuContext = { rowInfo: extractRowInfo(row), at: Date.now(), source: 'hover' };
       (win.requestAnimationFrame || (fn => win.setTimeout(fn, 16)))(() => injectIntoOfficialMenus());
     };
 

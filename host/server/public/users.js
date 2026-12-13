@@ -131,7 +131,7 @@ export function createUsersPage({ api, toast, busy, refresh }) {
         <h3 class="section-title">模型配置</h3>
         <label class="field">默认模型配置<select name="modelProfileId"><option value="">跟随 Host 默认模型</option></select></label>
         <label class="field">推理强度<select name="modelEffort"><option value="default">默认</option></select></label>
-        <label class="check"><input name="allowModelSwitch" type="checkbox" /><span>允许在对话中为自己的 Bot 切换模型</span></label>
+        <label class="check"><input name="allowModelSwitch" type="checkbox" /><span>允许在对话和设置中为自己的 Bot 切换模型</span></label>
         <div class="field">
           <span>可用模型白名单</span>
           <span class="hint">不勾选表示不限制（可使用全部模型）。</span>

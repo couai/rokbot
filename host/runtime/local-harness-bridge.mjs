@@ -891,6 +891,7 @@ export function createRunnerForSession(library, tm, session, { extensions, emitG
   const agentDir = tm.sessionStore?.getAgentDir?.(agentId) ?? '';
   const dataDir = process.env.ROKBOT_DATA_DIR ?? process.env.GROKBOT_DATA_DIR ?? process.env.ROKBOT_STATE_DIR ?? process.env.GROKBOT_STATE_DIR ?? '';
   const sandRoot = library.getSandRootDir?.() ?? (dataDir ? join(dataDir, 'host-data') : '');
+  const agentOwnerId = readAgentOwnerSync(sandRoot, agentId);
   const boxRouter = extApi('box-router') ?? tm.boxRouter;
   const remoteBox = boxRouter
     ? boxRouter.createBotSandBoxProxy(agentId)
@@ -898,11 +899,11 @@ export function createRunnerForSession(library, tm, session, { extensions, emitG
   if (localExecExt && !localExecExt.box) {
     throw new Error('local-exec extension is missing box; refusing to fall back to forever-box');
   }
-  const box = localExecExt?.box ?? remoteBox;
+  const box = (agentOwnerId ? localExecExt?.boxForOwner?.(agentOwnerId) : undefined) ?? localExecExt?.box ?? remoteBox;
+  const scopedUserComputers = (agentOwnerId ? localExecExt?.userComputersForOwner?.(agentOwnerId) : undefined) ?? localExecExt?.userComputers;
   const memoryStore = memoryExt?.createAgentStore
     ? memoryExt.createAgentStore(agentDir)
     : createLocalAgentMemoryStore(library, agentDir);
-  const agentOwnerId = readAgentOwnerSync(sandRoot, agentId);
   const userMemory = agentOwnerId
     ? createLocalUserMemoryStore(library, sandRoot, { userId: agentOwnerId })
     : (memoryExt?.userMemory ?? createLocalUserMemoryStore(library, sandRoot, { agentId }));
@@ -1408,9 +1409,9 @@ export function createRunnerForSession(library, tm, session, { extensions, emitG
     remoteBox,
     ...remoteBoxDesktopOptions(remoteBox),
     isOwnerDirectChat: true,
-    userComputers: localExecExt?.userComputers,
-    rejectUnknownMachineIds: Boolean(localExecExt?.userComputers),
-    mcp: mcpExt?.mcp,
+    userComputers: scopedUserComputers,
+    rejectUnknownMachineIds: Boolean(scopedUserComputers),
+    mcp: mcpExt?.mcp?.forAgent?.(agentId) ?? mcpExt?.mcp,
     attachBoxServers: mcpExt?.attachBoxServers,
     mcpManagement: mcpExt?.management ?? mcpExt?.mcpManagement,
     gates,

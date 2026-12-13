@@ -1488,7 +1488,7 @@ export default {
   "账号：{0} · 角色：{1}": "Account: {0} · Role: {1}",
   "模型配置": "Model configuration",
   "推理强度": "Reasoning effort",
-  "允许在对话中为自己的 Bot 切换模型": "Allow switching models for their own Bots in chat",
+  "允许在对话和设置中为自己的 Bot 切换模型": "Allow switching models for their own Bots in chat and settings",
   "可用模型白名单": "Allowed model profiles",
   "不勾选表示不限制（可使用全部模型）。": "Leave all unchecked to allow every model profile.",
   "功能权限": "Feature permissions",

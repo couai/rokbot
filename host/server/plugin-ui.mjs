@@ -218,8 +218,8 @@ export function createPluginUi({
 
   function handleListPlugins(request, response, web) {
     check(request.method === "GET", 405, "Method not allowed");
-    authenticateUiOrDevice(request, web);
-    const machines = desktopCapabilities?.listPlugins?.() ?? [];
+    const auth = authenticateUiOrDevice(request, web);
+    const machines = desktopCapabilities?.listPlugins?.({ userId: auth.userId }) ?? [];
     sendJson(response, 200, { ok: true, machines });
     return true;
   }
@@ -236,7 +236,7 @@ export function createPluginUi({
     }
     check(MACHINE_ID_RE.test(machineId), 400, "无效的设备 ID");
     check(PLUGIN_ID_RE.test(pluginId), 400, "无效的插件 ID");
-    authenticateUiOrDevice(request, web, { pluginId, csrfCheck: true });
+    const auth = authenticateUiOrDevice(request, web, { pluginId, csrfCheck: true });
 
     const body = await jsonBody(request, 2 * 1024 * 1024);
     const command = typeof body.command === "string" ? body.command.trim() : "";
@@ -259,6 +259,7 @@ export function createPluginUi({
         pluginId,
         command,
         args: body.args ?? {},
+        userId: auth.userId,
       });
     } catch (error) {
       throw mapPluginCommandError(error);
@@ -277,14 +278,15 @@ export function createPluginUi({
     });
     connections?.track?.(auth.deviceId, response);
 
-    const machines = desktopCapabilities?.listPlugins?.() ?? [];
-    const events = desktopCapabilities?.recentPluginEvents?.({ limit: 50 }) ?? [];
+    const machines = desktopCapabilities?.listPlugins?.({ userId: auth.userId }) ?? [];
+    const events = desktopCapabilities?.recentPluginEvents?.({ limit: 50, userId: auth.userId }) ?? [];
     response.write(`event: snapshot\ndata: ${JSON.stringify({ machines, events })}\n\n`);
 
     const unsubscribe = desktopCapabilities?.subscribePluginEvents?.((event) => {
       if (response.destroyed || response.writableEnded) return;
+      if (auth.userId && event?.userId && event.userId !== auth.userId) return;
       response.write(`event: plugin_event\ndata: ${JSON.stringify(event)}\n\n`);
-    });
+    }, { userId: auth.userId });
 
     const heartbeat = setInterval(() => {
       if (response.destroyed || response.writableEnded) return;
@@ -303,8 +305,8 @@ export function createPluginUi({
     return true;
   }
 
-  function resolveTargetMachineId(explicitMachineId) {
-    const machines = desktopCapabilities?.listPlugins?.() ?? [];
+  function resolveTargetMachineId(explicitMachineId, userId = null) {
+    const machines = desktopCapabilities?.listPlugins?.({ userId }) ?? [];
     if (typeof explicitMachineId === "string" && explicitMachineId.trim()) {
       const target = explicitMachineId.trim();
       check(MACHINE_ID_RE.test(target), 400, "无效的设备 ID");
@@ -317,9 +319,9 @@ export function createPluginUi({
 
   async function handleMarketplaceSearch(request, response, url, web) {
     check(request.method === "GET", 405, "Method not allowed");
-    authenticateUiOrDevice(request, web);
+    const auth = authenticateUiOrDevice(request, web);
     const marketplace = await getMarketplace();
-    const machines = desktopCapabilities?.listPlugins?.() ?? [];
+    const machines = desktopCapabilities?.listPlugins?.({ userId: auth.userId }) ?? [];
     const data = await marketplace.search({
       q: url.searchParams.get("q") ?? "",
       category: url.searchParams.get("category") ?? "all",
@@ -366,10 +368,10 @@ export function createPluginUi({
 
   async function handleMarketplaceMutation(request, response, action, web) {
     check(request.method === "POST", 405, "Method not allowed");
-    authenticateUiOrDevice(request, web, { csrfCheck: true });
+    const auth = authenticateUiOrDevice(request, web, { csrfCheck: true });
     check(typeof desktopCapabilities?.sendPluginCommand === "function", 503, "插件命令通道不可用");
     const body = await jsonBody(request, 2 * 1024 * 1024);
-    const machineId = resolveTargetMachineId(body.machineId);
+    const machineId = resolveTargetMachineId(body.machineId, auth.userId);
 
     let command;
     let args;
@@ -406,6 +408,7 @@ export function createPluginUi({
         pluginId: "__host__",
         command,
         args,
+        userId: auth.userId,
       });
     } catch (error) {
       throw mapPluginCommandError(error);
@@ -420,11 +423,6 @@ export function createPluginUi({
     const restPath = match[2] ?? "/";
 
     if (url.searchParams.has("ticket")) {
-      if (pluginId !== "coding-agents") {
-        const machines = desktopCapabilities?.listPlugins?.() ?? [];
-        const existsOnDesktop = machines.some(m => Array.isArray(m.plugins) && m.plugins.some(p => p.id === pluginId && p.ui));
-        check(existsOnDesktop, 404, "插件界面不存在");
-      }
       const ticketToken = url.searchParams.get("ticket") ?? "";
       const now = Date.now();
       const entry = tickets.get(ticketToken);
@@ -434,6 +432,11 @@ export function createPluginUi({
         401,
         "UI 访问票据无效或已过期",
       );
+      if (pluginId !== "coding-agents") {
+        const machines = desktopCapabilities?.listPlugins?.({ userId: entry.userId }) ?? [];
+        const existsOnDesktop = machines.some(m => Array.isArray(m.plugins) && m.plugins.some(p => p.id === pluginId && p.ui));
+        check(existsOnDesktop, 404, "插件界面不存在");
+      }
 
       pruneAndCap(sessions, now);
       const sessionId = secret();
@@ -461,7 +464,7 @@ export function createPluginUi({
       return true;
     }
 
-    authenticateUiOrDevice(request, web);
+    const auth = authenticateUiOrDevice(request, web);
 
     if (pluginId === "coding-agents") {
       authenticateUiOrDevice(request, web, { pluginId });
@@ -481,7 +484,7 @@ export function createPluginUi({
       return true;
     }
 
-    const machines = desktopCapabilities?.listPlugins?.() ?? [];
+    const machines = desktopCapabilities?.listPlugins?.({ userId: auth.userId }) ?? [];
     const hostMachine = machines.find(m => Array.isArray(m.plugins) && m.plugins.some(p => p.id === pluginId && p.ui));
     check(hostMachine, 404, "插件界面不存在");
     authenticateUiOrDevice(request, web, { pluginId });
@@ -505,6 +508,7 @@ export function createPluginUi({
         pluginId: "__host__",
         command: "plugin.ui.asset",
         args: { pluginId, assetPath: restPath === "" ? "/" : restPath },
+        userId: auth.userId,
       });
     } catch (error) {
       throw mapPluginCommandError(error);

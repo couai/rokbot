@@ -208,6 +208,7 @@
 .rud-req-table { display: grid; min-width: 0; overflow-x: auto; }
 .rud-req { display: grid; grid-template-columns: minmax(82px, .85fr) minmax(72px, .9fr) minmax(66px, .75fr) minmax(110px, 1.3fr) minmax(130px, 1.2fr) minmax(60px, .7fr) minmax(78px, .85fr) minmax(58px, .65fr) minmax(88px, .9fr);
   align-items: center; gap: 10px; min-width: 840px; min-height: 44px; padding: 0 10px; border-bottom: 0.5px solid var(--rok-usage-line); animation: rud-fade 260ms var(--rud-ease) both; animation-delay: calc(var(--rud-i, 0) * 12ms); }
+.rud-req-table.rud-req-has-user .rud-req { grid-template-columns: minmax(82px, .85fr) minmax(76px, .9fr) minmax(72px, .9fr) minmax(66px, .75fr) minmax(110px, 1.3fr) minmax(130px, 1.2fr) minmax(60px, .7fr) minmax(78px, .85fr) minmax(58px, .65fr) minmax(88px, .9fr); min-width: 930px; }
 .rud-req:last-child { border-bottom: 0; }
 .rud-req:not(.rud-req-head):hover { background: var(--rud-hover); }
 .rud-req-head { min-height: 30px; color: var(--rok-usage-ink-3); font-size: 12px; font-weight: 500; animation: none; }
@@ -317,11 +318,11 @@
   .rud-table-row .rud-col-requests, .rud-table-row .rud-col-cacheHitRate, .rud-table-row .rud-col-outputTokensPerSec, .rud-table-row .rud-col-avgDurationMs, .rud-table-row .rud-col-failureRate, .rud-table-row .rud-col-cost { display: none; }
   .rud-table-row .rud-row-meta { display: flex; grid-column: 1 / -1; grid-row: 3; }
   .rud-req-head { display: none; }
-  .rud-req { grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "model total" "meta status"; min-width: 0; gap: 6px 10px; padding: 10px 4px; }
+  .rud-req, .rud-req-table.rud-req-has-user .rud-req { grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "model total" "meta status"; min-width: 0; gap: 6px 10px; padding: 10px 4px; }
   .rud-req .rud-req-model { grid-area: model; }
   .rud-req .rud-req-total { grid-area: total; }
   .rud-req .rud-req-status { grid-area: status; text-align: right; align-self: start; }
-  .rud-req .rud-req-time, .rud-req .rud-req-bot, .rud-req .rud-req-kind, .rud-req .rud-req-hit, .rud-req .rud-req-tps, .rud-req .rud-req-duration { display: none; }
+  .rud-req .rud-req-time, .rud-req .rud-req-user, .rud-req .rud-req-bot, .rud-req .rud-req-kind, .rud-req .rud-req-hit, .rud-req .rud-req-tps, .rud-req .rud-req-duration { display: none; }
   .rud-req .rud-row-meta { display: flex; grid-area: meta; }
   .rud-pager { flex-direction: column; align-items: stretch; }
   .rud-pager-buttons .rud-button { flex: 1; }

@@ -442,6 +442,7 @@ public class PairingActivity extends Activity {
     }
 
     private void refreshNeedsModelBanner() {
+        final String roleBefore = Storage.getAccountRole(this);
         new Thread(() -> {
             boolean needsModel = false;
             try {
@@ -449,10 +450,16 @@ public class PairingActivity extends Activity {
                 needsModel = st != null && st.optBoolean("needsModel", false);
             } catch (Throwable ignored) {}
             final boolean show = needsModel;
+            final boolean roleChanged = !roleBefore.equals(Storage.getAccountRole(this));
             if (mDestroyed) return;
             mMainHandler.post(() -> {
-                if (mDestroyed || mNeedsModelBanner == null) return;
-                mNeedsModelBanner.setVisibility(show ? View.VISIBLE : View.GONE);
+                if (mDestroyed) return;
+                if (roleChanged && Storage.isPaired(this) && !mEditingConnection && !mAddingConnection) {
+                    renderScreen();
+                }
+                if (mNeedsModelBanner != null) {
+                    mNeedsModelBanner.setVisibility(show ? View.VISIBLE : View.GONE);
+                }
             });
         }, "RokBotConnectedModelCheck").start();
     }

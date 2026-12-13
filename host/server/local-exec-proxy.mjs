@@ -1,6 +1,7 @@
 import { PassThrough } from "node:stream";
 import { proxyHttp } from "./proxy.mjs";
 import { check } from "./security.mjs";
+import { PRIMARY_USER_ID } from "./tenants.mjs";
 
 const routes = new Map([
   ["/local-exec/requests", "GET"],
@@ -119,6 +120,12 @@ export class LocalExecProxy {
     this.internalToken = internalToken;
     this.welcomeTimeoutMs = welcomeTimeoutMs;
     this.sessions = sessions;
+    this.computerOwners = new Map();
+  }
+
+  ownerOfComputer(computerId) {
+    if (typeof computerId !== "string" || !computerId) return null;
+    return this.computerOwners.get(computerId)?.userId ?? null;
   }
 
   authenticateDesktop(request, path) {
@@ -136,6 +143,11 @@ export class LocalExecProxy {
     const previous = this.sessions.get(device.id);
     if (previous) {
       this.sessions.delete(device.id);
+      for (const cid of previous.computerIds ?? []) {
+        if (this.computerOwners.get(cid)?.session === previous) {
+          this.computerOwners.delete(cid);
+        }
+      }
       previous.resolveProviderId(null);
       try {
         previous.response.destroy();
@@ -149,6 +161,9 @@ export class LocalExecProxy {
     });
     const session = {
       response,
+      userId: device.userId ?? PRIMARY_USER_ID,
+      deviceId: device.id,
+      computerIds: new Set(),
       providerId: null,
       ready,
       resolveProviderId(id) {
@@ -162,6 +177,11 @@ export class LocalExecProxy {
     response.once("close", () => {
       if (this.sessions.get(device.id) === session) {
         this.sessions.delete(device.id);
+      }
+      for (const cid of session.computerIds) {
+        if (this.computerOwners.get(cid)?.session === session) {
+          this.computerOwners.delete(cid);
+        }
       }
       session.resolveProviderId(null);
     });
@@ -221,21 +241,29 @@ export class LocalExecProxy {
     let body = inspected.body;
     try {
       const parsed = JSON.parse(body.toString("utf8"));
-      if (
-        parsed &&
-        typeof parsed === "object" &&
-        !Array.isArray(parsed) &&
-        (typeof parsed.providerId !== "string" || parsed.providerId.length === 0)
-      ) {
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const ownerUserId = device.userId ?? PRIMARY_USER_ID;
         const session = this.sessions.get(device.id);
-        if (session) {
-          const pid = session.providerId ?? (await waitForProviderId(session, request, response, this.welcomeTimeoutMs));
-          if (response.destroyed || request.aborted) return;
-          if (pid) {
-            parsed.providerId = pid;
-            body = Buffer.from(JSON.stringify(parsed), "utf8");
+        if (typeof parsed.providerId !== "string" || parsed.providerId.length === 0) {
+          if (session) {
+            const pid = session.providerId ?? (await waitForProviderId(session, request, response, this.welcomeTimeoutMs));
+            if (response.destroyed || request.aborted) return;
+            if (pid) {
+              parsed.providerId = pid;
+            }
           }
         }
+        parsed.ownerUserId = ownerUserId;
+        if (Array.isArray(parsed.frames)) {
+          for (const frame of parsed.frames) {
+            if (frame?.kind === "hello" && typeof frame.computerId === "string" && frame.computerId.trim()) {
+              const cid = frame.computerId.trim();
+              session?.computerIds?.add(cid);
+              this.computerOwners.set(cid, { userId: ownerUserId, session });
+            }
+          }
+        }
+        body = Buffer.from(JSON.stringify(parsed), "utf8");
       }
     } catch {
       // Forward non-JSON or malformed payloads unchanged so upstream decides the status.

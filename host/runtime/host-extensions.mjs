@@ -138,6 +138,7 @@ export function createInference(config, library, services, { fetchImpl, sessionF
         : (() => {
           const agentId = inferenceAgentId(options);
           const userPolicy = agentId && hostDataDir ? readAgentUserPolicySync(hostDataDir, agentId) : null;
+          const ownerUserId = userPolicy?.ownerId;
           const userRoute = userPolicy?.model?.profileId ? userPolicy.model : undefined;
           const scenario = scenarioForSessionOptions(options);
           const scenarioRoute = explicitScenarioRoute(scenario, agentId, userRoute);
@@ -158,7 +159,7 @@ export function createInference(config, library, services, { fetchImpl, sessionF
                   : config)
                 : (config.policy ? { ...config, policy: { ...config.policy, mode: 'manual' } } : config))
               : config;
-            selectRequest = createModelRouter(routerConfig, { agentId, userRoute, fetchImpl: modelFetch, onDecision: decision => console.info('[model-router]', JSON.stringify(decision)) });
+            selectRequest = createModelRouter(routerConfig, { agentId, userId: ownerUserId, userRoute, fetchImpl: modelFetch, onDecision: decision => console.info('[model-router]', JSON.stringify(decision)) });
           }
           return sessionFactory({ ...sessionConfig, onRequestId,
             voiceStreamEnabled: scenario === null,
@@ -166,7 +167,7 @@ export function createInference(config, library, services, { fetchImpl, sessionF
             selectRequest,
             onFallback: event => recordRouting(config.routingDirectory, { kind: 'model-fallback', status: 'fallback', agentId,
               session: usageKind, ...event }),
-            onUsage: usage => recordUsage(config.usageDirectory, { ...usage, kind: usageKind, agentId }),
+            onUsage: usage => recordUsage(config.usageDirectory, { ...usage, kind: usageKind, agentId, ...(ownerUserId ? { userId: ownerUserId } : {}) }),
             fetchImpl: observeModelFetch(modelFetch, options),
             mapError: createHarnessModelErrorMapper(library) });
         })(),

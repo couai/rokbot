@@ -360,7 +360,22 @@ public class HostApiClient {
 
     public static JSONObject getHostStatus(Context context) throws Exception {
         HttpResult res = authedRequest(context, "GET", "/local/status", null, 8000, null);
-        return requireJsonObject(res);
+        JSONObject out = requireJsonObject(res);
+        try {
+            String role = UiChrome.jsonStr(out, "role").trim();
+            if (role.isEmpty()) {
+                JSONObject u = out.optJSONObject("user");
+                if (u != null) role = UiChrome.jsonStr(u, "role").trim();
+            }
+            if (!role.isEmpty()) {
+                String normalized = role.toLowerCase(java.util.Locale.US);
+                if ("admin".equals(normalized) || "member".equals(normalized)) {
+                    Storage.setAccountRole(context, normalized);
+                    ConnectionHistory.noteRole(context, normalized);
+                }
+            }
+        } catch (Throwable ignored) {}
+        return out;
     }
 
     private static Map<String, String> adminStepUpHeaders(String adminPassword) {
@@ -992,11 +1007,25 @@ public class HostApiClient {
         return requireJsonObject(res);
     }
 
+    public static JSONObject getUsageReport(Context context, String range, String from, String to,
+                                            Map<String, String> filters, int offset, int limit, String scope) throws Exception {
+        String tz = TimeZone.getDefault().getID();
+        HttpResult res = authedGet(context, UsageReport.query(tz, range, from, to, filters, offset, limit, false, scope));
+        return requireJsonObject(res);
+    }
+
     /** The same report as CSV (export=csv): { filename, csv, count }, every filtered request of the range. */
     public static JSONObject exportUsageCsv(Context context, String range, String from, String to,
                                             Map<String, String> filters) throws Exception {
         String tz = TimeZone.getDefault().getID();
         HttpResult res = authedRequest(context, "GET", UsageReport.query(tz, range, from, to, filters, 0, 0, true), null, 60000);
+        return requireJsonObject(res);
+    }
+
+    public static JSONObject exportUsageCsv(Context context, String range, String from, String to,
+                                            Map<String, String> filters, String scope) throws Exception {
+        String tz = TimeZone.getDefault().getID();
+        HttpResult res = authedRequest(context, "GET", UsageReport.query(tz, range, from, to, filters, 0, 0, true, scope), null, 60000);
         return requireJsonObject(res);
     }
 

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { bearer, check, equal, jsonBody, sendJson } from './security.mjs';
 import { sanitizeToolHints } from '../runtime/tool-hints.mjs';
+import { PRIMARY_USER_ID } from './tenants.mjs';
 
 const prefix = '/desktop-capabilities';
 const internalPrefix = '/internal/desktop-capabilities';
@@ -146,8 +147,8 @@ function settlePendingEntry(map, id, error, result) {
 
 /** Outbound device channels. A request is never retried after its provider leaves. */
 export class DesktopCapabilities {
-  constructor({ authenticate, internalToken, connections, enabled = () => true, requestTimeoutMs = 360000 }) {
-    Object.assign(this, { authenticate, internalToken, connections, enabled, requestTimeoutMs });
+  constructor({ authenticate, internalToken, connections, enabled = () => true, requestTimeoutMs = 360000, ownerOfAgent = null }) {
+    Object.assign(this, { authenticate, internalToken, connections, enabled, requestTimeoutMs, ownerOfAgent });
     this.providers = new Map();
     this.pending = new Map();
     this.pluginPending = new Map();
@@ -162,14 +163,18 @@ export class DesktopCapabilities {
     }, 10000);
     this.timer.unref();
   }
-  list() {
+  matchesUser(providerUserId, requestedUserId) {
+    if (!requestedUserId) return true;
+    return (providerUserId ?? PRIMARY_USER_ID) === requestedUserId;
+  }
+  list({ userId = null } = {}) {
     if (!this.enabled()) return [];
-    return [...this.providers.values()].filter(p => p.tools && Date.now() - p.lastSeen <= 35000)
+    return [...this.providers.values()].filter(p => p.tools && Date.now() - p.lastSeen <= 35000 && this.matchesUser(p.userId, userId))
       .map(p => ({ machineId: p.machineId, label: p.label, platform: p.platform, tools: p.tools, plugins: p.plugins ?? [] }));
   }
-  listPlugins() {
+  listPlugins({ userId = null } = {}) {
     if (!this.enabled()) return [];
-    return [...this.providers.values()].filter(p => (p.tools || p.plugins) && Date.now() - p.lastSeen <= 35000)
+    return [...this.providers.values()].filter(p => (p.tools || p.plugins) && Date.now() - p.lastSeen <= 35000 && this.matchesUser(p.userId, userId))
       .map(p => ({ machineId: p.machineId, label: p.label, platform: p.platform, plugins: p.plugins ?? [] }));
   }
   send(provider, value) {
@@ -183,8 +188,10 @@ export class DesktopCapabilities {
     settlePendingEntry(this.pluginPending, id, error, result);
   }
   notifyPluginListeners(entry) {
-    for (const listener of this.eventListeners) {
-      try { listener(entry); } catch {}
+    const { userId: ownerUserId, ...pub } = entry;
+    for (const sub of this.eventListeners) {
+      if (!this.matchesUser(ownerUserId, sub.userId)) continue;
+      try { sub.listener(pub); } catch {}
     }
   }
   recordPluginEvent(entry) {
@@ -203,24 +210,28 @@ export class DesktopCapabilities {
     }
     this.notifyPluginListeners(entry);
   }
-  subscribePluginEvents(listener) {
+  subscribePluginEvents(listener, { userId = null } = {}) {
     if (typeof listener !== 'function') throw new TypeError('Plugin event listener must be a function');
-    this.eventListeners.add(listener);
+    const sub = { listener, userId };
+    this.eventListeners.add(sub);
     return () => {
-      this.eventListeners.delete(listener);
+      this.eventListeners.delete(sub);
     };
   }
-  recentPluginEvents({ machineId, pluginId, limit = 50 } = {}) {
+  recentPluginEvents({ machineId, pluginId, limit = 50, userId = null } = {}) {
     const parsedLimit = Number(limit);
     const max = Number.isFinite(parsedLimit) ? Math.max(0, Math.min(maxEventHistory, Math.floor(parsedLimit))) : 50;
     if (max === 0) return [];
+    let items;
     if (machineId && pluginId) {
-      return (this.eventHistory.get(`${machineId}:${pluginId}`) ?? []).slice(-max);
+      items = (this.eventHistory.get(`${machineId}:${pluginId}`) ?? [])
+        .filter(entry => this.matchesUser(entry.userId, userId));
+    } else {
+      items = this.recentEvents.filter(entry => this.matchesUser(entry.userId, userId));
+      if (machineId) items = items.filter(entry => entry.machineId === machineId);
+      if (pluginId) items = items.filter(entry => entry.pluginId === pluginId);
     }
-    let items = this.recentEvents;
-    if (machineId) items = items.filter(entry => entry.machineId === machineId);
-    if (pluginId) items = items.filter(entry => entry.pluginId === pluginId);
-    return items.slice(-max);
+    return items.slice(-max).map(({ userId: _uid, ...pub }) => pub);
   }
   async call(args, signal) {
     check(this.enabled(), 409, 'Computer control is disabled');
@@ -228,7 +239,12 @@ export class DesktopCapabilities {
     check(object(args.arguments ?? {}) && (!args.approvalId || validId(args.approvalId)) &&
       (!args.authorizedApp || validId(args.authorizedApp)), 400, 'Invalid computer arguments');
     check(Buffer.byteLength(JSON.stringify(args)) <= 512 * 1024, 413, 'Computer arguments too large');
-    const provider = [...this.providers.values()].find(p => p.machineId === args.machineId && p.tools?.some(tool => tool.name === args.toolId));
+    const callerUserId = typeof this.ownerOfAgent === 'function' && typeof args?.conversationId === 'string' && args.conversationId
+      ? this.ownerOfAgent(args.conversationId)
+      : null;
+    const provider = [...this.providers.values()].find(
+      p => p.machineId === args.machineId && p.tools?.some(tool => tool.name === args.toolId) && this.matchesUser(p.userId, callerUserId),
+    );
     check(provider && Date.now() - provider.lastSeen <= 35000, 409, 'Computer disconnected');
     signal?.throwIfAborted();
     const requestId = randomUUID();
@@ -245,7 +261,7 @@ export class DesktopCapabilities {
       catch (error) { this.settle(requestId, error); }
     });
   }
-  async sendPluginCommand({ machineId, pluginId, command, args = {}, timeoutMs = 30000 } = {}, signal) {
+  async sendPluginCommand({ machineId, pluginId, command, args = {}, timeoutMs = 30000, userId = null } = {}, signal) {
     check(this.enabled(), 409, 'Computer control is disabled');
     check(validId(machineId), 400, 'Invalid machineId');
     const isHostControl = pluginId === '__host__';
@@ -256,7 +272,7 @@ export class DesktopCapabilities {
     const maxBytes = isHostControl || pluginId === 'coding-agents' ? 2 * 1024 * 1024 : 512 * 1024;
     check(Buffer.byteLength(JSON.stringify({ pluginId, command, args: commandArgs })) <= maxBytes, 413, 'Plugin command payload too large');
 
-    const provider = [...this.providers.values()].find(p => p.machineId === machineId);
+    const provider = [...this.providers.values()].find(p => p.machineId === machineId && this.matchesUser(p.userId, userId));
     check(provider && Date.now() - provider.lastSeen <= 35000, 409, 'Computer disconnected');
     if (!isHostControl && Array.isArray(provider.plugins)) {
       check(provider.plugins.some(plugin => plugin.id === pluginId), 404, 'Plugin not found');
@@ -297,6 +313,7 @@ export class DesktopCapabilities {
       event: 'machine.disconnected',
       data: {},
       ts: Date.now(),
+      userId: provider.userId ?? PRIMARY_USER_ID,
     });
   }
   async route(request, response, pathname) {
@@ -304,7 +321,14 @@ export class DesktopCapabilities {
       check(request.headers.origin === undefined && this.internalToken && equal(bearer(request), this.internalToken), 401, 'Unauthorized');
       check(request.method === 'POST', 405, 'POST required');
       const args = await jsonBody(request, 512 * 1024);
-      if (pathname === `${internalPrefix}/tools`) sendJson(response, 200, { computers: this.list() });
+      if (pathname === `${internalPrefix}/tools`) {
+        const userId = (typeof args?.userId === 'string' && args.userId)
+          ? args.userId
+          : (typeof this.ownerOfAgent === 'function' && typeof args?.agentId === 'string' && args.agentId
+            ? this.ownerOfAgent(args.agentId)
+            : null);
+        sendJson(response, 200, { computers: this.list({ userId }) });
+      }
       else if (pathname === `${internalPrefix}/call`) {
         const abort = new AbortController();
         response.once('close', () => abort.abort());
@@ -322,7 +346,7 @@ export class DesktopCapabilities {
       if (previous) { this.disconnect(previous); previous.response.destroy(); }
       const requested = new URL(request.url, 'http://local').searchParams.get('platform') ?? 'darwin';
       check(Object.hasOwn(desktopPlatforms, requested), 400, 'Unsupported desktop platform');
-      const provider = { id: randomUUID(), deviceId: device.id, platform: requested,
+      const provider = { id: randomUUID(), deviceId: device.id, userId: device.userId ?? null, platform: requested,
         machineId: `${desktopPlatforms[requested]}-${device.id}`, response, lastSeen: Date.now() };
       this.providers.set(device.id, provider);
       this.connections?.track(device.id, response);
@@ -378,6 +402,7 @@ export class DesktopCapabilities {
             event: frame.event,
             data,
             ts: typeof frame.ts === 'number' ? frame.ts : Date.now(),
+            userId: provider.userId ?? PRIMARY_USER_ID,
           });
         } else if (frame.kind === 'plugin_command_result') {
           check(validId(frame.requestId), 400, 'Invalid plugin command requestId');

@@ -595,6 +595,46 @@ export class Models {
     this.tail = pending.catch(() => {});
     return pending;
   }
+  saveScopedBotRoutes({ allowedAgentCheck, nextOwnBotRoutes = {} } = {}) {
+    const pending = this.tail.then(async () => {
+      const current = await this.currentOrEmpty();
+      check(isConfiguredModelRouting(current.routing), 400, 'Host 尚未配置模型，请先由管理员配置模型服务');
+      const existingRoutes = current.routing.botRoutes && typeof current.routing.botRoutes === 'object'
+        ? current.routing.botRoutes
+        : {};
+      const mergedBotRoutes = {};
+      for (const [aid, route] of Object.entries(existingRoutes)) {
+        if (typeof allowedAgentCheck === 'function' && allowedAgentCheck(aid)) continue;
+        mergedBotRoutes[aid] = route;
+      }
+      for (const [aid, route] of Object.entries(nextOwnBotRoutes ?? {})) {
+        mergedBotRoutes[aid] = route;
+      }
+      let validatedRouting;
+      try {
+        validatedRouting = validateModelRouting(
+          { ...current.routing, botRoutes: mergedBotRoutes },
+          { previous: current.routing },
+        );
+      } catch (error) {
+        check(false, 400, publicError(error));
+      }
+      const nextConfig = {
+        routing: validatedRouting,
+        jevApiKey: current.jevApiKey ?? '',
+        ...(current.legacy ? { legacy: current.legacy } : {}),
+      };
+      await this.write(nextConfig);
+      this.configRevision++;
+      const request = { revision: randomUUID(), requestedAt: new Date().toISOString() };
+      await writePrivate(join(this.dataDir, 'model-reload-request.json'), `${JSON.stringify(request)}\n`);
+      await rm(join(this.dataDir, 'model-reload-force.json'), { force: true }).catch(() => {});
+      if (this.onModelSaved) await this.onModelSaved({ revision: request.revision, requestedAt: request.requestedAt, config: nextConfig });
+      return this.publicConfig();
+    });
+    this.tail = pending.catch(() => {});
+    return pending;
+  }
   async routeFor(input = {}, { profileId, direct = false } = {}) {
     const hasConfig = Array.isArray(input.providers) || own(input, 'defaultRoute') || input.version === 1 || own(input, 'baseUrl') || own(input, 'model') || own(input, 'apiKey');
     const current = hasConfig ? null : await this.currentOrEmpty();
@@ -987,7 +1027,7 @@ export class Models {
     const { requestOptions, apiKey, baseUrl, fallbacks, ...result } = decision;
     return result;
   }
-  async test(input = {}) {
+  async test(input = {}, { userId = null } = {}) {
     const { config, route } = await this.routeFor(input, { profileId: input.profileId, direct: true });
     let usage;
     const session = createModelSession({ ...route, policy: compatibilityPolicy(route),
@@ -1011,7 +1051,7 @@ export class Models {
         : error.status ? `模型服务返回 HTTP ${error.status}：${safeMessage}`
           : `模型请求失败：${safeMessage}`);
     } finally {
-      if (usage) await recordUsage(join(this.dataDir, 'usage'), { ...usage, kind: 'test' }).catch(() => {});
+      if (usage) await recordUsage(join(this.dataDir, 'usage'), { ...usage, kind: 'test', ...(userId ? { userId } : {}) }).catch(() => {});
     }
     check(text.trim(), 502, '模型没有返回文字内容');
     return {

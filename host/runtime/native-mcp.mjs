@@ -69,9 +69,13 @@ function createFallbackExecutor(backend, [persistImage, spillLargeText], library
 export async function decorateNativeMcp(original, { library, permission, enabled, request, base, prepareProvider }) {
   const native = await createNativeDesktop({ permission, enabled, request, base });
   let computers = [];
-  async function discover() {
-    computers = await native.list().catch(() => []);
-    return computers.flatMap(computer => {
+  const computersByAgent = new Map();
+  const listForAgent = agentId => agentId ? (computersByAgent.get(agentId) ?? []) : computers;
+  async function discover(agentId = null) {
+    const found = await native.list(agentId ? { agentId } : {}).catch(() => []);
+    if (agentId) computersByAgent.set(agentId, found);
+    else computers = found;
+    return found.flatMap(computer => {
       const prefix = providerFor(computer.machineId);
       clearToolHintsForPrefix(`${prefix}-`);
       return (computer.tools ?? []).map(tool => {
@@ -88,54 +92,64 @@ export async function decorateNativeMcp(original, { library, permission, enabled
       });
     });
   }
-  return {
-    ...original,
-    getTools: async (...args) => [...await original.getTools(...args), ...await discover()],
-    resolveToolTransport: async identifier => {
-      await prepareProvider?.(identifier);
-      return identifier.startsWith('local_mac_') ? 'http' : original.resolveToolTransport(identifier);
-    },
-    createStateExecutor(...args) {
-      const executor = original.createStateExecutor(...args);
-      return { async execute(...callArgs) {
-        const result = await executor.execute(...callArgs), json = result.toJson();
-        const tools = await discover();
-        if (!json.success) return result;
-        const servers = computers.map(computer => ({ serverIdentifier: providerFor(computer.machineId),
-          serverName: computer.label, status: 'connected', tools: tools.filter(tool => tool.providerIdentifier === providerFor(computer.machineId)) }));
-        json.success.servers = [...(json.success.servers ?? []), ...servers];
-        return result.constructor.fromJson(json);
-      } };
-    },
-    createExecutor(...args) {
-      const executor = original.createExecutor(...args), identity = args[2];
-      const backend = { async executeTool(ctx, call) {
-        const computer = computers.find(value => providerFor(value.machineId) === call.providerIdentifier);
-        const grants = typeof permission === 'function' ? permission() : permission;
-        const epochOf = agentId => (typeof grants?.directionEpoch === 'function' ? grants.directionEpoch(agentId) : 0);
-        const scope = { agentId: identity?.agentId, toolCallId: call.toolCallId,
-          directionEpoch: library.sandTurnDirectionEpochKey
-            ? ctx.get(library.sandTurnDirectionEpochKey) ?? epochOf(identity?.agentId)
-            : epochOf(identity?.agentId) };
-        try {
-          if (!computer || !computer.tools.some(tool => tool.name === call.toolName)) throw new Error('Computer tool is unavailable');
-          return asMcpResult(library, await native.call({ scope, machineId: computer.machineId,
-            toolId: call.toolName, arguments: values(call.args), signal: ctx.signal }));
-        } finally { grants?.completeScope?.(scope); }
-      } };
-      const ExecutorCtor = typeof executor?.constructor === 'function'
-        && executor.constructor !== Object
-        && typeof executor.constructor.prototype?.execute === 'function'
-        ? executor.constructor
-        : null;
-      const nativeExecutor = ExecutorCtor
-        ? new ExecutorCtor(backend, ...args)
-        : createFallbackExecutor(backend, args, library);
-      return { async execute(ctx, call) {
-        await prepareProvider?.(call.providerIdentifier);
-        return call.providerIdentifier.startsWith('local_mac_')
-          ? nativeExecutor.execute(ctx, call) : executor.execute(ctx, call);
-      } };
-    },
-  };
+  function buildFacade(scopedAgentId = null) {
+    return {
+      ...original,
+      forAgent: (agentId) => buildFacade(agentId),
+      getTools: async (...args) => [...await original.getTools(...args), ...await discover(scopedAgentId)],
+      resolveToolTransport: async identifier => {
+        await prepareProvider?.(identifier);
+        return identifier.startsWith('local_mac_') ? 'http' : original.resolveToolTransport(identifier);
+      },
+      createStateExecutor(...args) {
+        const executor = original.createStateExecutor(...args);
+        return { async execute(...callArgs) {
+          const result = await executor.execute(...callArgs), json = result.toJson();
+          const tools = await discover(scopedAgentId);
+          if (!json.success) return result;
+          const servers = listForAgent(scopedAgentId).map(computer => ({ serverIdentifier: providerFor(computer.machineId),
+            serverName: computer.label, status: 'connected', tools: tools.filter(tool => tool.providerIdentifier === providerFor(computer.machineId)) }));
+          json.success.servers = [...(json.success.servers ?? []), ...servers];
+          return result.constructor.fromJson(json);
+        } };
+      },
+      createExecutor(...args) {
+        const executor = original.createExecutor(...args), identity = args[2];
+        const backend = { async executeTool(ctx, call) {
+          const effectiveAgentId = scopedAgentId ?? identity?.agentId ?? null;
+          const computer = listForAgent(scopedAgentId).find(value => providerFor(value.machineId) === call.providerIdentifier);
+          const grants = typeof permission === 'function' ? permission() : permission;
+          const epochOf = id => (typeof grants?.directionEpoch === 'function' ? grants.directionEpoch(id) : 0);
+          const scope = { agentId: identity?.agentId, toolCallId: call.toolCallId,
+            directionEpoch: library.sandTurnDirectionEpochKey
+              ? ctx.get(library.sandTurnDirectionEpochKey) ?? epochOf(identity?.agentId)
+              : epochOf(identity?.agentId) };
+          try {
+            if (!computer || !computer.tools.some(tool => tool.name === call.toolName)) throw new Error('Computer tool is unavailable');
+            return asMcpResult(library, await native.call({
+              scope: effectiveAgentId && !scope.agentId ? { ...scope, agentId: effectiveAgentId } : scope,
+              machineId: computer.machineId,
+              toolId: call.toolName,
+              arguments: values(call.args),
+              signal: ctx.signal,
+            }));
+          } finally { grants?.completeScope?.(scope); }
+        } };
+        const ExecutorCtor = typeof executor?.constructor === 'function'
+          && executor.constructor !== Object
+          && typeof executor.constructor.prototype?.execute === 'function'
+          ? executor.constructor
+          : null;
+        const nativeExecutor = ExecutorCtor
+          ? new ExecutorCtor(backend, ...args)
+          : createFallbackExecutor(backend, args, library);
+        return { async execute(ctx, call) {
+          await prepareProvider?.(call.providerIdentifier);
+          return call.providerIdentifier.startsWith('local_mac_')
+            ? nativeExecutor.execute(ctx, call) : executor.execute(ctx, call);
+        } };
+      },
+    };
+  }
+  return buildFacade(null);
 }

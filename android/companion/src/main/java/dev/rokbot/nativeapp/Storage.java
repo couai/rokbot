@@ -419,6 +419,17 @@ public class Storage {
         return v != null ? v.trim() : "";
     }
 
+    /** Updates the cached active account role when promoted/demoted on Host; returns true if changed. */
+    public static synchronized boolean setAccountRole(Context context, String role) {
+        if (context == null || role == null) return false;
+        String normalized = role.trim().toLowerCase(java.util.Locale.US);
+        if (!"admin".equals(normalized) && !"member".equals(normalized)) return false;
+        String prev = getAccountRole(context);
+        if (normalized.equals(prev)) return false;
+        prefs(context).edit().putString("accountRole", normalized).commit();
+        return true;
+    }
+
     public static String getActiveClientDeviceId(Context context) {
         String active = prefs(context).getString("activeClientDeviceId", "");
         if (active != null && !active.trim().isEmpty()) return active.trim();
