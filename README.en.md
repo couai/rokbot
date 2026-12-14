@@ -1,11 +1,7 @@
 <p align="center">
-  <img src="assets/logo/rokbot-logo.svg" width="112" alt="RokBot" />
-</p>
-
-<h1 align="center">RokBot</h1>
-
-<p align="center">
-  A private AI assistant on your own server: your data stays local, you choose the models, and you can pick up where you left off on web, desktop or phone.
+  <a href="https://rokbot.cosfoc.com">
+    <img src="docs/images/readme/hero-card-en.png" width="100%" alt="RokBot: Your private AI team, on your own server. Local data, any model, every device (macOS, Windows, Linux, iOS, Android, Web)" />
+  </a>
 </p>
 
 <p align="center">
@@ -14,16 +10,6 @@
   <a href="#quick-start"><img src="https://img.shields.io/badge/Deploy-Docker%20Compose-0ea5e9?style=flat-square" alt="Deploy: Docker Compose" /></a>
   <a href="https://github.com/qq124414/RokBot-for-HarmonyOS-NEXT"><img src="https://img.shields.io/badge/HarmonyOS%20NEXT-Community%20Beta-0a59f7?style=flat-square" alt="HarmonyOS NEXT: Community Client (Beta)" /></a>
 </p>
-
-<p align="center">
-  <a href="docs/media/rokbot-promo.mp4">
-    <img src="docs/media/rokbot-promo-teaser.webp" width="800" alt="RokBot promo teaser: streaming voice calls, task progress capsule, multi-user isolation, Instabox cloud desktop, multi-Bot group chat, local Canvas, and 1.7.1 6-platform handoff" />
-  </a>
-  <br />
-  <sub><a href="docs/media/rokbot-promo.mp4">Watch the full promo video (93 seconds, Chinese narration with bilingual ZH/EN subtitles)</a></sub>
-</p>
-
-<!-- 用户可在 GitHub 网页编辑器中把 mp4 拖入此处，生成 user-attachments 链接后即可内嵌播放 -->
 
 <p align="center">
   <a href="README.md">简体中文</a> ·
@@ -38,6 +24,25 @@
   <a href="https://rokbot.cosfoc.com">Website & Live Demos</a> ·
   <a href="https://qun.qq.com/universal-share/share?ac=1&authKey=gORH354lqrMiX3k04g8qfJKAcWpikn%2Bn%2BFC2gFXSgbvjV2QpYHlCqdU%2F%2F7KKCPKi&busi_data=eyJncm91cENvZGUiOiI3NTA2NTYyODgiLCJ0b2tlbiI6IlQrSjYzME85UnM1THFvNDYwUWdqdnRwMUpoNjJiUjJwUkRLcUFzd1dQRlFndWpoNGNyQU9mc2dKb3R1YTZub0kiLCJ1aW4iOiI5NTEwNDI5MDUifQ%3D%3D&data=gfg-oBITsknPF-YGFRgYXqLusdSEzBcz82-x0usZYd87aXQUHN5MlGAuhy5Hknqk59wKpgzCjjygwwZsPLtpQA&svctype=4&tempid=h5_group_info">Community</a>
 </p>
+
+<p align="center">
+  A private AI assistant on your own server: your data stays local, you choose the models, and you can pick up where you left off on web, desktop or phone.
+</p>
+
+<details>
+<summary><strong>Watch the full RokBot promo video (93 seconds, Chinese narration with bilingual ZH/EN subtitles)</strong></summary>
+
+<p align="center">
+  <a href="docs/media/rokbot-promo.mp4">
+    <img src="docs/media/rokbot-promo-teaser.webp" width="800" alt="RokBot promo teaser: streaming voice calls, task progress capsule, multi-user isolation, Instabox cloud desktop, multi-Bot group chat, local Canvas, and 1.7.1 6-platform handoff" />
+  </a>
+  <br />
+  <sub><a href="docs/media/rokbot-promo.mp4">Watch the full promo video (93 seconds, Chinese narration with bilingual ZH/EN subtitles)</a></sub>
+</p>
+
+<!-- 用户可在 GitHub 网页编辑器中把 mp4 拖入此处，生成 user-attachments 链接后即可内嵌播放 -->
+
+</details>
 
 ## Quick Start
 

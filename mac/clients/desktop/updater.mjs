@@ -61,12 +61,12 @@ export function buildWindowsDelayedInstallCommand(
   }
   const argsExpr = `@(${argParts.join(',')})`;
   const errorFallback = profile
-    ? `$errFile = Join-Path '${profile}' 'updates\\install-error.json'; if (-not (Test-Path -LiteralPath $errFile)) { New-Item -ItemType Directory -Force -Path (Split-Path -Parent $errFile) | Out-Null; $payload = (@{version='${escapedVersion}';code=('exit_' + $ec);message=('Installer exited with code ' + $ec);at=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()} | ConvertTo-Json -Compress); [System.IO.File]::WriteAllText($errFile, $payload, [System.Text.UTF8Encoding]::new($false)) }; `
+    ? `$errFile = Join-Path '${profile}' 'updates\\install-error.json'; if (-not (Test-Path -LiteralPath $errFile)) { New-Item -ItemType Directory -Force -Path (Split-Path -Parent $errFile) | Out-Null; $msg = if ($startErr) { $startErr } else { 'Installer exited with code ' + $ec }; $payload = (@{version='${escapedVersion}';code=('exit_' + $ec);message=$msg;at=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()} | ConvertTo-Json -Compress); [System.IO.File]::WriteAllText($errFile, $payload, [System.Text.UTF8Encoding]::new($false)) }; `
     : '';
-  const relaunchOnFail = escapedExecPath
-    ? `if (-not (Get-Process -Name ${namesList} -ErrorAction SilentlyContinue)) { Start-Process -FilePath '${escapedExecPath}' }`
+  const relaunchIfMissing = escapedExecPath
+    ? `if ($p -and $p.ExitCode -eq 0) { Start-Sleep -Milliseconds 1200 }; if (-not (Get-Process -Name ${namesList} -ErrorAction SilentlyContinue)) { if (Test-Path -LiteralPath '${escapedExecPath}') { Start-Process -FilePath '${escapedExecPath}' } }`
     : '';
-  const script = `${env}${wait}${byName}$p = $null; try { $p = Start-Process -FilePath '${escaped}' -ArgumentList ${argsExpr} -Wait -PassThru -WindowStyle Hidden } catch {}; if (-not $p -or $p.ExitCode -ne 0) { $ec = if ($p) { $p.ExitCode } else { -1 }; ${errorFallback}${relaunchOnFail} }`;
+  const script = `${env}${wait}${byName}$p = $null; $startErr = ''; try { $p = Start-Process -FilePath '${escaped}' -ArgumentList ${argsExpr} -Wait -PassThru -WindowStyle Hidden } catch { $startErr = $_.Exception.Message }; if (-not $p -or $p.ExitCode -ne 0) { $ec = if ($p) { $p.ExitCode } else { -1 }; ${errorFallback} }; ${relaunchIfMissing}`;
   return ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-Command', script];
 }
 
@@ -85,17 +85,21 @@ export async function prepareWindowsDelayedInstall(
   await mkdir(scriptDir, { recursive: true });
   const safePid = Number.isFinite(Number(pid)) && Number(pid) > 0 ? Math.trunc(Number(pid)) : process.pid;
   const cmdScript = path.join(scriptDir, `delayed-install-${safePid}.cmd`);
+  const cleanCmdScript = String(cmdScript).replace(/"/g, '');
   const bat = [
     '@echo off',
     'setlocal',
-    `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -EncodedCommand ${encodedCommand}`,
+    'set "PS=%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"',
+    'if not exist "%PS%" set "PS=powershell.exe"',
+    `"%PS%" -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -EncodedCommand ${encodedCommand}`,
     'del /f /q "%~f0" >NUL 2>&1',
   ].join('\r\n');
   await writeFile(cmdScript, bat, 'utf8');
   return {
     cmdScript,
     command: 'cmd.exe',
-    args: ['/d', '/s', '/c', `"${cmdScript}"`],
+    // Double-wrap outer quotes so cmd.exe /s strips only the outer pair and keeps spaces quoted.
+    args: ['/d', '/s', '/c', `""${cleanCmdScript}""`],
     spawnOptions: {
       detached: true,
       stdio: 'ignore',

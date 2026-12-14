@@ -94,19 +94,20 @@ test('a failed Windows install with no recorded reason points at the log, not at
   assert.doesNotMatch(message, /请检查应用安装目录权限/);
 });
 
-test('prepareWindowsDelayedInstall writes a .cmd wrapper and launches cmd.exe /d /s /c detached', async t => {
-  const dir = await mkdtemp(path.join(os.tmpdir(), 'rokbot-win-cmd-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+test('prepareWindowsDelayedInstall writes a .cmd wrapper and double-quotes cmd.exe /d /s /c paths with spaces', async t => {
+  const baseDir = await mkdtemp(path.join(os.tmpdir(), 'rokbot-win-cmd-'));
+  t.after(() => rm(baseDir, { recursive: true, force: true }));
+  const dir = path.join(baseDir, 'RokBot Local');
 
   const prepared = await prepareWindowsDelayedInstall('C:\\Users\\u\\AppData\\RokBot-Setup.exe', 4242, {
     profileDir: dir,
     installDir: 'C:\\Program Files\\RokBot\\',
     execPath: 'C:\\Program Files\\RokBot\\RokBot.exe',
-    version: '1.11.2',
+    version: '1.11.3',
   });
 
   assert.equal(prepared.command, 'cmd.exe');
-  assert.deepEqual(prepared.args, ['/d', '/s', '/c', `"${prepared.cmdScript}"`]);
+  assert.deepEqual(prepared.args, ['/d', '/s', '/c', `""${prepared.cmdScript}""`]);
   assert.deepEqual(prepared.spawnOptions, {
     detached: true,
     stdio: 'ignore',
@@ -118,11 +119,29 @@ test('prepareWindowsDelayedInstall writes a .cmd wrapper and launches cmd.exe /d
 
   const bat = await fs.promises.readFile(prepared.cmdScript, 'utf8');
   assert.match(bat, /^@echo off\r\nsetlocal\r\n/);
-  const match = bat.match(/powershell\.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -EncodedCommand ([A-Za-z0-9+/=]+)/);
+  assert.match(bat, /set "PS=%SystemRoot%\\System32\\WindowsPowerShell\\v1\.0\\powershell\.exe"/);
+  assert.match(bat, /if not exist "%PS%" set "PS=powershell\.exe"/);
+  const match = bat.match(/"%PS%" -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -EncodedCommand ([A-Za-z0-9+/=]+)/);
   assert.ok(match, 'expected -EncodedCommand invocation in .cmd wrapper');
   const decoded = Buffer.from(match[1], 'base64').toString('utf16le');
   assert.match(decoded, /Wait-Process -Id 4242 -Timeout 15/);
-  assert.match(decoded, /Start-Process -FilePath 'C:\\Users\\u\\AppData\\RokBot-Setup\.exe'/);
+  assert.match(decoded, /\$startErr = ''; try \{ \$p = Start-Process -FilePath 'C:\\Users\\u\\AppData\\RokBot-Setup\.exe'/);
+  assert.match(decoded, /catch \{ \$startErr = \$_\.Exception\.Message \}/);
   assert.match(decoded, /updates\\install-error\.json/);
+  assert.match(decoded, /if \(\$p -and \$p\.ExitCode -eq 0\) \{ Start-Sleep -Milliseconds 1200 \}; if \(-not \(Get-Process/);
   assert.match(bat, /del \/f \/q "%~f0" >NUL 2>&1$/);
+});
+
+test('main.mjs and asar-install.mjs double-wrap cmd.exe /d /s /c quotes and avoid timeout under stdio ignore', async () => {
+  const [mainSrc, asarSrc] = await Promise.all([
+    fs.promises.readFile(new URL('../clients/desktop/main.mjs', import.meta.url), 'utf8'),
+    fs.promises.readFile(new URL('../clients/desktop/asar-install.mjs', import.meta.url), 'utf8'),
+  ]);
+  assert.match(mainSrc, /spawn\('cmd\.exe',\s*\['\/d',\s*'\/s',\s*'\/c',\s*`""\$\{cleanFile\}" \/S \/LAUNCH "\/D=\$\{cleanInstallDir\}""`\]/);
+  assert.match(mainSrc, /setTimeout\(\(\)\s*=>\s*app\.exit\(0\),\s*2500\)\.unref\(\)/);
+  assert.match(asarSrc, /const cleanCmdScript = escCmd\(cmdScript\);/);
+  assert.match(asarSrc, /spawn\('cmd\.exe',\s*\['\/d',\s*'\/s',\s*'\/c',\s*`""\$\{cleanCmdScript\}""`\]/);
+  assert.match(asarSrc, /set "PS=%SystemRoot%\\\\System32\\\\WindowsPowerShell\\\\v1\.0\\\\powershell\.exe"/);
+  assert.match(asarSrc, /-File "%~dp0\$\{ps1FileName\}"/);
+  assert.doesNotMatch(asarSrc, /timeout \/t 1/);
 });

@@ -264,7 +264,8 @@ async function invoke(channel, args) {
     const { port1, port2 } = new MessageChannel();
     const dispose = gateway.attach(port1);
     ports.add(dispose);
-    setTimeout(() => emitIpc('sand:coordinator-port', null, [port2]), 0);
+    // Account-scoped renderer commands require the port to match the signed-in workspace.
+    setTimeout(() => emitIpc('sand:coordinator-port', { accountSlot: auth.authId }, [port2]), 0);
     return undefined;
   }
   if (channel.startsWith('dune-rpc:')) return { ok: false, failure: { code: 'edge/unavailable', detail: 'Not available on Android' } };

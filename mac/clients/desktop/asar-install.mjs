@@ -360,30 +360,89 @@ export async function applyAsarUpdateAndRestart(opts = {}) {
       await copyFile(trimmedAsarFile, stagedAsar);
 
       const targetAsar = path.join(resolvedResourcesDir, 'app.asar');
-      const cmdScript = path.join(stageRoot, 'apply-update.cmd');
-      const esc = s => String(s).replace(/"/g, '');
+      const safePid = Number.isFinite(Number(pid)) && Number(pid) > 0 ? Math.trunc(Number(pid)) : process.pid;
+      const ps1FileName = `apply-asar-${safePid}.ps1`;
+      const ps1ScriptPath = path.join(path.dirname(trimmedAsarFile), ps1FileName);
+      const cmdScript = path.join(path.dirname(trimmedAsarFile), `apply-asar-${safePid}.cmd`);
+      const backupAsar = path.join(stageRoot, 'backup-app.asar');
+      const backupExe = path.join(stageRoot, 'backup-exe');
+      const escPs = s => String(s).replace(/'/g, "''");
+      const escCmd = s => String(s).replace(/"/g, '');
+      const trimmedErrFile = typeof errorFile === 'string' ? errorFile.trim() : '';
+      const escapedVersion = escPs(String(version ?? ''));
+
+      const psLines = [
+        "$ErrorActionPreference = 'Stop'",
+        `$stageRoot = '${escPs(stageRoot)}'`,
+        `$stagedAsar = '${escPs(stagedAsar)}'`,
+        `$stagedExe = '${escPs(stagedExe)}'`,
+        `$targetAsar = '${escPs(targetAsar)}'`,
+        `$execPath = '${escPs(resolvedExecPath)}'`,
+        `$backupAsar = '${escPs(backupAsar)}'`,
+        `$backupExe = '${escPs(backupExe)}'`,
+        `$errPath = '${escPs(trimmedErrFile)}'`,
+        ...(waitForPidExit && safePid > 0
+          ? [`try { Wait-Process -Id ${safePid} -Timeout 15 -ErrorAction SilentlyContinue } catch {}`]
+          : []),
+        ...(waitForPidExit
+          ? [
+              'try {',
+              '  $deadline = [DateTime]::UtcNow.AddSeconds(10)',
+              '  while ((Get-Process | Where-Object { $_.Path -and $_.Path.Equals($execPath, [StringComparison]::OrdinalIgnoreCase) }) -and ([DateTime]::UtcNow -lt $deadline)) {',
+              '    Start-Sleep -Milliseconds 200',
+              '  }',
+              '} catch {}',
+            ]
+          : []),
+        'try {',
+        '  if (Test-Path -LiteralPath $targetAsar) { Copy-Item -LiteralPath $targetAsar -Destination $backupAsar -Force -ErrorAction SilentlyContinue }',
+        '  if (Test-Path -LiteralPath $execPath) { Copy-Item -LiteralPath $execPath -Destination $backupExe -Force -ErrorAction SilentlyContinue }',
+        '} catch {}',
+        '$swapped = $false',
+        "$lastErr = 'Failed to replace application files'",
+        'for ($i = 0; $i -lt 20; $i++) {',
+        '  try {',
+        '    Copy-Item -LiteralPath $stagedAsar -Destination $targetAsar -Force -ErrorAction Stop',
+        '    Copy-Item -LiteralPath $stagedExe -Destination $execPath -Force -ErrorAction Stop',
+        '    $swapped = $true',
+        '    break',
+        '  } catch {',
+        '    $lastErr = $_.Exception.Message',
+        '    Start-Sleep -Milliseconds 300',
+        '  }',
+        '}',
+        'if (-not $swapped) {',
+        '  try {',
+        '    if (Test-Path -LiteralPath $backupAsar) { Copy-Item -LiteralPath $backupAsar -Destination $targetAsar -Force -ErrorAction SilentlyContinue }',
+        '    if (Test-Path -LiteralPath $backupExe) { Copy-Item -LiteralPath $backupExe -Destination $execPath -Force -ErrorAction SilentlyContinue }',
+        '  } catch {}',
+        '  if ($errPath) {',
+        '    $errDir = Split-Path -Parent $errPath',
+        '    if ($errDir) { New-Item -ItemType Directory -Force -Path $errDir | Out-Null }',
+        `    $payload = (@{version='${escapedVersion}';code='asar_swap_failed';message=$lastErr;at=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()} | ConvertTo-Json -Compress)`,
+        '    [System.IO.File]::WriteAllText($errPath, $payload, [System.Text.UTF8Encoding]::new($false))',
+        '  }',
+        '}',
+        ...(launchApp !== false
+          ? ['if (Test-Path -LiteralPath $execPath) { Start-Process -FilePath $execPath }']
+          : []),
+        'Remove-Item -LiteralPath $stageRoot -Recurse -Force -ErrorAction SilentlyContinue',
+      ];
+      await writeFile(ps1ScriptPath, `\uFEFF${psLines.join('\r\n')}\r\n`, 'utf8');
+
       const bat = [
         '@echo off',
         'setlocal',
-        `set "PID=${pid}"`,
-        ':waitloop',
-        'tasklist /FI "PID eq %PID%" 2>NUL | findstr /R /C:" %PID% " >NUL',
-        'if not errorlevel 1 (',
-        '  timeout /t 1 /nobreak >NUL',
-        '  goto waitloop',
-        ')',
-        'timeout /t 1 /nobreak >NUL',
-        `for /L %%i in (1,1,10) do (`,
-        `  copy /Y "${esc(stagedAsar)}" "${esc(targetAsar)}" >NUL 2>&1 && copy /Y "${esc(stagedExe)}" "${esc(resolvedExecPath)}" >NUL 2>&1 && goto copied`,
-        '  timeout /t 1 /nobreak >NUL',
-        ')',
-        ':copied',
-        `start "" "${esc(resolvedExecPath)}"`,
-        `rmdir /S /Q "${esc(stageRoot)}"`,
+        'set "PS=%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"',
+        'if not exist "%PS%" set "PS=powershell.exe"',
+        `"%PS%" -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "%~dp0${ps1FileName}"`,
+        `del /f /q "%~dp0${ps1FileName}" >NUL 2>&1`,
+        'del /f /q "%~f0" >NUL 2>&1',
       ].join('\r\n');
       await writeFile(cmdScript, bat, 'utf8');
       if (typeof beforeQuit === 'function') await beforeQuit();
-      const child = spawn('cmd.exe', ['/d', '/s', '/c', `"${cmdScript}"`], {
+      const cleanCmdScript = escCmd(cmdScript);
+      const child = spawn('cmd.exe', ['/d', '/s', '/c', `""${cleanCmdScript}""`], {
         detached: true,
         stdio: 'ignore',
         windowsHide: true,

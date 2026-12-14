@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { cp, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import vm from 'node:vm';
 
 const patchSource = await readFile(new URL('../patchers/patch.mjs', import.meta.url), 'utf8');
 const bridgeSource = await readFile(new URL('../client/bridge.js', import.meta.url), 'utf8');
@@ -47,4 +51,41 @@ test('every sharedAssets .cjs packaged for the web client is loaded via bridge.j
 test('bridge.js imports ./desktop/list-groups.js so RokBotListGroups is initialized before eager scripts', () => {
   const bridgeImports = parseBridgeDesktopImports(bridgeSource);
   assert.ok(bridgeImports.has('list-groups.js'), 'expected bridge.js to import ./desktop/list-groups.js');
+});
+
+test('web coordinator port carries the workspace account reported by services.js', async t => {
+  const branch = /if\s*\(channel\s*===\s*'sand:coordinator-port-request'\)\s*\{[\s\S]*?\n\s*\}/.exec(bridgeSource);
+  assert.ok(branch, 'expected sand:coordinator-port-request branch in web/client/bridge.js');
+
+  const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+  const stage = await mkdtemp(path.join(tmpdir(), 'rokbot-web-coord-port-'));
+  t.after(() => rm(stage, { recursive: true, force: true }));
+  const client = path.join(stage, 'client');
+  await cp(path.join(repo, 'web/client'), client, { recursive: true });
+  await cp(path.join(repo, 'mac/clients/desktop'), path.join(client, 'desktop'), { recursive: true });
+
+  const { auth } = await import(pathToFileURL(path.join(client, 'services.js')).href);
+  const port1 = {};
+  const port2 = {};
+  const ports = new Set();
+  const dispose = () => {};
+  let emitted;
+
+  vm.runInNewContext(
+    `(function(channel) { ${branch[0]} })('sand:coordinator-port-request')`,
+    {
+      MessageChannel: class { port1 = port1; port2 = port2; },
+      gateway: { attach(port) { assert.equal(port, port1); return dispose; } },
+      ports,
+      emitIpc(channel, metadata, transferred) { emitted = { channel, metadata, transferred }; },
+      setTimeout(fn) { fn(); },
+      auth,
+    },
+  );
+
+  assert.equal(ports.has(dispose), true);
+  assert.equal(emitted.channel, 'sand:coordinator-port');
+  assert.equal(emitted.transferred.length, 1);
+  assert.equal(emitted.transferred[0], port2);
+  assert.equal(emitted.metadata?.accountSlot, auth.authId);
 });

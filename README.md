@@ -1,11 +1,7 @@
 <p align="center">
-  <img src="assets/logo/rokbot-logo.svg" width="112" alt="RokBot" />
-</p>
-
-<h1 align="center">RokBot</h1>
-
-<p align="center">
-  部署在你自己服务器上的私有 AI 助手：数据留在本地，模型自己选，网页、桌面和手机随时接力。
+  <a href="https://rokbot.cosfoc.com">
+    <img src="docs/images/readme/hero-card.png" width="100%" alt="RokBot：你的私有 AI 团队，跑在自己服务器上。数据留本地 · 模型自由选 · 六端无缝接力（macOS / Windows / Linux / iOS / Android / Web）" />
+  </a>
 </p>
 
 <p align="center">
@@ -14,16 +10,6 @@
   <a href="#快速开始"><img src="https://img.shields.io/badge/Deploy-Docker%20Compose-0ea5e9?style=flat-square" alt="Deploy: Docker Compose" /></a>
   <a href="https://github.com/qq124414/RokBot-for-HarmonyOS-NEXT"><img src="https://img.shields.io/badge/HarmonyOS%20NEXT-Community%20Beta-0a59f7?style=flat-square" alt="HarmonyOS NEXT: 社区客户端（Beta）" /></a>
 </p>
-
-<p align="center">
-  <a href="docs/media/rokbot-promo.mp4">
-    <img src="docs/media/rokbot-promo-teaser.webp" width="800" alt="RokBot 宣传片预告动图：流式语音通话、任务进度胶囊、多用户隔离、Instabox 云电脑、多 Bot 群聊、本地画布与 1.7.1 六端接力" />
-  </a>
-  <br />
-  <sub><a href="docs/media/rokbot-promo.mp4">观看完整宣传片（93 秒，带配音与中英字幕）</a></sub>
-</p>
-
-<!-- 用户可在 GitHub 网页编辑器中把 mp4 拖入此处，生成 user-attachments 链接后即可内嵌播放 -->
 
 <p align="center">
   <strong>简体中文</strong> ·
@@ -38,6 +24,25 @@
   <a href="https://rokbot.cosfoc.com">官网与在线演示</a> ·
   <a href="https://qun.qq.com/universal-share/share?ac=1&authKey=gORH354lqrMiX3k04g8qfJKAcWpikn%2Bn%2BFC2gFXSgbvjV2QpYHlCqdU%2F%2F7KKCPKi&busi_data=eyJncm91cENvZGUiOiI3NTA2NTYyODgiLCJ0b2tlbiI6IlQrSjYzME85UnM1THFvNDYwUWdqdnRwMUpoNjJiUjJwUkRLcUFzd1dQRlFndWpoNGNyQU9mc2dKb3R1YTZub0kiLCJ1aW4iOiI5NTEwNDI5MDUifQ%3D%3D&data=gfg-oBITsknPF-YGFRgYXqLusdSEzBcz82-x0usZYd87aXQUHN5MlGAuhy5Hknqk59wKpgzCjjygwwZsPLtpQA&svctype=4&tempid=h5_group_info">交流群</a>
 </p>
+
+<p align="center">
+  部署在你自己服务器上的私有 AI 助手：数据留在本地，模型自己选，网页、桌面和手机随时接力。
+</p>
+
+<details>
+<summary><strong>观看 RokBot 完整宣传片（93 秒，带配音与中英字幕）</strong></summary>
+
+<p align="center">
+  <a href="docs/media/rokbot-promo.mp4">
+    <img src="docs/media/rokbot-promo-teaser.webp" width="800" alt="RokBot 宣传片预告动图：流式语音通话、任务进度胶囊、多用户隔离、Instabox 云电脑、多 Bot 群聊、本地画布与 1.7.1 六端接力" />
+  </a>
+  <br />
+  <sub><a href="docs/media/rokbot-promo.mp4">观看完整宣传片（93 秒，带配音与中英字幕）</a></sub>
+</p>
+
+<!-- 用户可在 GitHub 网页编辑器中把 mp4 拖入此处，生成 user-attachments 链接后即可内嵌播放 -->
+
+</details>
 
 ## 快速开始
 

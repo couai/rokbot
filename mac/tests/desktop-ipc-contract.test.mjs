@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { mkdtemp, rmdir } from 'node:fs/promises';
+import { mkdtemp, readFile, rmdir } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import vm from 'node:vm';
 import { createGateway } from '../clients/desktop/gateway.mjs';
 import { createLocalServices, desktopEdges, probeLocalMethod } from '../clients/desktop/local-services.mjs';
 import { subscribe } from '../clients/desktop/streams.mjs';
@@ -275,4 +276,31 @@ test('desktop wireCall returns unimplemented for cursor routes and forwards box 
     await call('wireCall', { route: 'box:', body: {} }),
     { kind: 'rpc', code: 'invalid_argument', message: 'Missing box wireCall method' },
   );
+});
+
+test('the coordinator port carries the workspace account reported to the renderer', async t => {
+  const source = await readFile(new URL('../clients/desktop/main.mjs', import.meta.url), 'utf8');
+  const handler = source.match(/^ipcMain\.handle\('sand:coordinator-port-request',[\s\S]*?^\}\);/m);
+  assert.ok(handler, 'the Electron coordinator IPC handler is registered');
+  const profile = await mkdtemp(path.join(os.tmpdir(), 'desktop-ipc-fixture-'));
+  t.after(() => rmdir(profile));
+  const call = await createLocalServices(profile, {}, {});
+  const currentAccount = await call('getCursorAuthStatus');
+  const port1 = new EventEmitter();
+  const port2 = {};
+  let sendPort;
+  let received;
+  const sender = { postMessage(channel, metadata, ports) { received = { channel, metadata, ports }; } };
+  vm.runInNewContext(handler[0], {
+    ipcMain: { handle(_channel, callback) { sendPort = callback; } },
+    trusted: event => event.sender === sender,
+    mainWindow: {}, config, ports: new Set(),
+    gateway: { attach(port) { assert.equal(port, port1); return () => {}; } },
+    MessageChannelMain: class { port1 = port1; port2 = port2; },
+    auth: currentAccount,
+  });
+  sendPort({ sender });
+  assert.equal(received.channel, 'sand:coordinator-port');
+  assert.equal(received.ports[0], port2);
+  assert.equal(received.metadata?.accountSlot, currentAccount.authId);
 });
