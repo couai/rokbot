@@ -318,6 +318,19 @@ export async function createLocalServices(profile, window, { command, request, a
     openChangelog: () => null,
     relayDesktopEdgeFailure: () => null,
     recordCloudAgentLivePreviewFailure: () => null,
+    wireCall: async ({ route, body } = {}) => {
+      if (typeof route === 'string' && route.startsWith('box:')) {
+        const method = route.slice('box:'.length);
+        if (!method) return { kind: 'rpc', code: 'invalid_argument', message: 'Missing box wireCall method' };
+        try {
+          const value = await command(method, body ?? {});
+          return { kind: 'reply', json: value ?? null };
+        } catch (error) {
+          return { kind: 'rpc', code: 'unknown', message: error?.message ?? String(error) };
+        }
+      }
+      return { kind: 'rpc', code: 'unimplemented', message: 'Local RokBot Host uses box harness' };
+    },
     getHostSettings: () => command("getHostSettings"),
     setHostSettings: (args) => command("setHostSettings", args),
   };

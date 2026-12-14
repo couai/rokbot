@@ -103,6 +103,22 @@ test('3590 gateway-template enables all 29 feature gates without mutating shared
     for (const rpc of [...BACKEND_LOCAL_BYPASS_RPCS, ...OPTIONAL_BACKEND_LOCAL_BYPASS_RPCS]) {
       assert.ok(strings.includes(rpc), `Expected string ${rpc} in 1.31.0 HBC`);
     }
+
+    // 5. Verify servedDynamicConfig is stubbed to return undefined in both unpaired and gateway-template recipes
+    //    so dev.rokbot.local (showsDebugTools=true) does not crash calling missing DynamicConfigOverrideStore.read()
+    const unpairedPatch = JSON.parse(zlib.gunzipSync(fs.readFileSync(path.join(RECIPES_DIR, 'unpaired-3590.hbc.gbp.gz'))).toString('utf8'));
+    const unpairedBuf = applyBytepatch(origBuf, unpairedPatch);
+    const { anchors, unpairedPatch: builtUnpairedPatch, gatewayMeta } = buildAndroidHbcRecipes(origBuf);
+    assert.ok(anchors.servedDynamicConfig, 'Expected servedDynamicConfig anchor in 1.31.0 HBC');
+    const expectedStub = Buffer.from([opcodeIndex('LoadConstUndefined'), 0, opcodeIndex('Ret'), 0]);
+    for (const [label, target] of [['unpaired', unpairedBuf], ['gateway-template', gwBuf]]) {
+      const slice = target.subarray(anchors.servedDynamicConfig.offset, anchors.servedDynamicConfig.offset + 4);
+      assert.deepEqual(slice, expectedStub, `${label} must stub servedDynamicConfig to return undefined`);
+    }
+    const manifest = JSON.parse(fs.readFileSync(path.join(RECIPES_DIR, 'manifest.json'), 'utf8'));
+    const byTarget = new Map(manifest.resources.map(r => [r.target, r]));
+    assert.equal(byTarget.get('assets/unpaired.hbc')?.targetSha256, builtUnpairedPatch.targetSha256);
+    assert.equal(byTarget.get('assets/gateway-template.hbc')?.targetSha256, gatewayMeta.templateSha256);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

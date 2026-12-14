@@ -832,6 +832,19 @@ export function createServices(context) {
     openChangelog: () => null,
     relayDesktopEdgeFailure: () => null,
     recordCloudAgentLivePreviewFailure: () => null,
+    wireCall: async ({ route, body } = {}) => {
+      if (typeof route === 'string' && route.startsWith('box:')) {
+        const method = route.slice('box:'.length);
+        if (!method) return { kind: 'rpc', code: 'invalid_argument', message: 'Missing box wireCall method' };
+        try {
+          const value = await command(method, body ?? {});
+          return { kind: 'reply', json: value ?? null };
+        } catch (error) {
+          return { kind: 'rpc', code: 'unknown', message: error?.message ?? String(error) };
+        }
+      }
+      return { kind: 'rpc', code: 'unimplemented', message: 'Local RokBot Host uses box harness' };
+    },
   };
   const supports = method => typeof method === 'string' && Object.hasOwn(known, method) && typeof known[method] === 'function';
   const missing = new Set();

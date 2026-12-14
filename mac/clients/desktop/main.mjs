@@ -26,9 +26,9 @@ import { CANVAS_SCHEME, canvasAppId, createCanvasBridge } from './canvas-bridge.
 import { auth, boot, theme, language, experiments, createLocalServices, desktopEdges, localFailureFor, probeLocalMethod } from './local-services.mjs';
 import { createModelBridge } from './model-bridge.mjs';
 import {
-  buildWindowsDelayedInstallCommand,
   createDesktopUpdater,
   createTailcatUpdateFetch,
+  prepareWindowsDelayedInstall,
   resolveDesktopUpdateSource,
 } from './updater.mjs';
 import { applyAsarUpdateAndRestart, canApplyAsarUpdate } from './asar-install.mjs';
@@ -529,19 +529,23 @@ async function showWorkspace() {
         const installDir = path.win32.dirname(process.execPath);
         const processName = path.win32.basename(process.execPath, '.exe') || 'RokBot';
         try {
-          spawn('powershell.exe', buildWindowsDelayedInstallCommand(file, process.pid, {
+          const { command, args, spawnOptions } = await prepareWindowsDelayedInstall(file, process.pid, {
             profileDir: profile,
             installDir,
             execPath: process.execPath,
             processName,
             version: version || app.getVersion(),
-          }), {
+          });
+          spawn(command, args, spawnOptions).unref();
+        } catch {
+          const cleanFile = String(file).replace(/"/g, '');
+          const cleanInstallDir = String(installDir).replace(/"/g, '');
+          spawn('cmd.exe', ['/d', '/s', '/c', `"${cleanFile}" /S /LAUNCH "/D=${cleanInstallDir}"`], {
             detached: true,
             stdio: 'ignore',
             windowsHide: true,
+            windowsVerbatimArguments: true,
           }).unref();
-        } catch {
-          spawn(file, ['/S', '/LAUNCH', `/D=${installDir}`], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
         }
         app.quit();
         return;

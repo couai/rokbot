@@ -1941,6 +1941,15 @@ export function discoverHbcAnchors(origBuf) {
       return s.has('baseMetadata') && s.has('flushScheduled');
     }, 'log'),
     isStatsigDisabled: findUniqueFunction(hbc, 'isStatsigDisabled', () => true, 'isStatsigDisabled'),
+    servedDynamicConfig: (() => {
+      const matches = hbc.functions.filter(
+        (fn) => fn.name === 'servedDynamicConfig' && functionStrings(hbc, fn).has('dynamicConfigOverrides'),
+      );
+      if (matches.length > 1) {
+        throw new Error(`Ambiguous servedDynamicConfig (${matches.length} matches)`);
+      }
+      return matches[0] ?? null;
+    })(),
     shouldFetch: findUniqueFunction(hbc, 'shouldFetch', fn => functionStrings(hbc, fn).has('realIdentityOf'), 'shouldFetch'),
     sandStatsigNetworkUrlAllowed: findUniqueFunction(hbc, 'sandStatsigNetworkUrlAllowed', () => true, 'sandStatsigNetworkUrlAllowed'),
     sandSentryInit: findUniqueFunction(hbc, 'init', fn => {
@@ -2320,6 +2329,12 @@ export function buildAndroidHbcRecipes(origBuf) {
     Buffer.from([HBC98_OPCODES.LoadParam, 0, 0, HBC98_OPCODES.Ret, 0]).copy(buf, anchors.appsFlyerStart.offset);
     Buffer.from([HBC98_OPCODES.LoadConstUndefined, 0, HBC98_OPCODES.Ret, 0]).copy(buf, anchors.log.offset);
     Buffer.from([HBC98_OPCODES.LoadConstTrue, 0, HBC98_OPCODES.Ret, 0]).copy(buf, anchors.isStatsigDisabled.offset);
+    if (anchors.servedDynamicConfig) {
+      if (anchors.servedDynamicConfig.bytecodeSize < 4) {
+        throw new Error(`servedDynamicConfig (${anchors.servedDynamicConfig.bytecodeSize}B) too small for 4B stub`);
+      }
+      Buffer.from([HBC98_OPCODES.LoadConstUndefined, 0, HBC98_OPCODES.Ret, 0]).copy(buf, anchors.servedDynamicConfig.offset);
+    }
     Buffer.from([HBC98_OPCODES.LoadConstFalse, 0, HBC98_OPCODES.Ret, 0]).copy(buf, anchors.shouldFetch.offset);
     Buffer.from([HBC98_OPCODES.LoadConstFalse, 0, HBC98_OPCODES.Ret, 0]).copy(buf, anchors.sandStatsigNetworkUrlAllowed.offset);
     Buffer.from([HBC98_OPCODES.LoadParam, 0, 0, HBC98_OPCODES.Ret, 0]).copy(buf, anchors.brazeStart.offset);

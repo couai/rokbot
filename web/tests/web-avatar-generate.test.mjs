@@ -38,3 +38,53 @@ test('Web services answer generateAgentAvatarImage through the Host', async t =>
   assert.equal(calls[0][0], '/local/avatar/generate');
   assert.deepEqual(calls[0][1], { subject: 'a cartoon girl', aspectRatio: '1:1' });
 });
+
+test('Web services implement wireCall with unimplemented for cursor routes and box command forwarding', async t => {
+  const stage = await mkdtemp(path.join(tmpdir(), 'rokbot-web-wirecall-'));
+  t.after(() => rm(stage, { recursive: true, force: true }));
+  const client = path.join(stage, 'client');
+  await cp(path.join(repo, 'web/client'), client, { recursive: true });
+  await cp(path.join(repo, 'mac/clients/desktop'), path.join(client, 'desktop'), { recursive: true });
+  const { createServices } = await import(pathToFileURL(path.join(client, 'services.js')).href);
+  const commands = [];
+  const services = createServices({
+    gateway: {
+      command: async (method, body) => {
+        commands.push({ method, body });
+        if (method === 'failMethod') throw new Error('web-boom');
+        return { ok: true, echoed: body };
+      },
+      request: async () => null,
+    },
+    server: 'http://127.0.0.1:1', emit: () => {}, settings: {}, systemLocale: 'en-US', theme: {}, language: {}, boot: {},
+    experiments: {}, profile: {}, voice: { refresh: () => ({ featureGates: {} }), set: async () => null },
+    persistence: { readClientPersistence: () => null }, attachments: {}, onSettingsChanged: () => {},
+    systemDark: () => false, applyChrome: () => {},
+  });
+  assert.equal(services.has('wireCall'), true);
+  assert.deepEqual(
+    await services.call('wireCall', {
+      agentId: 'a1',
+      route: 'cursor:aiserver.v1.Service/RespondWidget',
+      body: { entryId: 'e1', value: 'opt1' },
+    }),
+    { kind: 'rpc', code: 'unimplemented', message: 'Local RokBot Host uses box harness' },
+  );
+  assert.deepEqual(
+    await services.call('wireCall', {
+      agentId: 'a1',
+      route: 'box:respondToWidget',
+      body: { entryId: 'e1', value: 'opt1', agentId: 'a1' },
+    }),
+    { kind: 'reply', json: { ok: true, echoed: { entryId: 'e1', value: 'opt1', agentId: 'a1' } } },
+  );
+  assert.deepEqual(commands, [{ method: 'respondToWidget', body: { entryId: 'e1', value: 'opt1', agentId: 'a1' } }]);
+  assert.deepEqual(
+    await services.call('wireCall', { route: 'box:failMethod', body: {} }),
+    { kind: 'rpc', code: 'unknown', message: 'web-boom' },
+  );
+  assert.deepEqual(
+    await services.call('wireCall', { route: 'box:', body: {} }),
+    { kind: 'rpc', code: 'invalid_argument', message: 'Missing box wireCall method' },
+  );
+});

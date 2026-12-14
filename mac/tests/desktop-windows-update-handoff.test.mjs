@@ -4,7 +4,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { buildWindowsDelayedInstallCommand, createDesktopUpdater } from '../clients/desktop/updater.mjs';
+import { buildWindowsDelayedInstallCommand, createDesktopUpdater, prepareWindowsDelayedInstall } from '../clients/desktop/updater.mjs';
 
 const script = args => args[args.length - 1];
 
@@ -92,4 +92,37 @@ test('a failed Windows install with no recorded reason points at the log, not at
   assert.match(message, /1\.3\.11 安装失败/);
   assert.match(message, /install-error\.json/);
   assert.doesNotMatch(message, /请检查应用安装目录权限/);
+});
+
+test('prepareWindowsDelayedInstall writes a .cmd wrapper and launches cmd.exe /d /s /c detached', async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'rokbot-win-cmd-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const prepared = await prepareWindowsDelayedInstall('C:\\Users\\u\\AppData\\RokBot-Setup.exe', 4242, {
+    profileDir: dir,
+    installDir: 'C:\\Program Files\\RokBot\\',
+    execPath: 'C:\\Program Files\\RokBot\\RokBot.exe',
+    version: '1.11.2',
+  });
+
+  assert.equal(prepared.command, 'cmd.exe');
+  assert.deepEqual(prepared.args, ['/d', '/s', '/c', `"${prepared.cmdScript}"`]);
+  assert.deepEqual(prepared.spawnOptions, {
+    detached: true,
+    stdio: 'ignore',
+    windowsHide: true,
+    windowsVerbatimArguments: true,
+  });
+  assert.equal(path.dirname(prepared.cmdScript), path.join(dir, 'updates'));
+  assert.match(path.basename(prepared.cmdScript), /^delayed-install-4242\.cmd$/);
+
+  const bat = await fs.promises.readFile(prepared.cmdScript, 'utf8');
+  assert.match(bat, /^@echo off\r\nsetlocal\r\n/);
+  const match = bat.match(/powershell\.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -EncodedCommand ([A-Za-z0-9+/=]+)/);
+  assert.ok(match, 'expected -EncodedCommand invocation in .cmd wrapper');
+  const decoded = Buffer.from(match[1], 'base64').toString('utf16le');
+  assert.match(decoded, /Wait-Process -Id 4242 -Timeout 15/);
+  assert.match(decoded, /Start-Process -FilePath 'C:\\Users\\u\\AppData\\RokBot-Setup\.exe'/);
+  assert.match(decoded, /updates\\install-error\.json/);
+  assert.match(bat, /del \/f \/q "%~f0" >NUL 2>&1$/);
 });

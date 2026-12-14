@@ -70,6 +70,41 @@ export function buildWindowsDelayedInstallCommand(
   return ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-Command', script];
 }
 
+// Write a temporary .cmd wrapper that launches the delayed PowerShell installer via
+// cmd.exe /d /s /c instead of spawning powershell.exe directly with detached: true.
+export async function prepareWindowsDelayedInstall(
+  installerPath,
+  pid = process.pid,
+  options = {},
+) {
+  const psArgs = buildWindowsDelayedInstallCommand(installerPath, pid, options);
+  const psScript = psArgs[psArgs.length - 1];
+  const encodedCommand = Buffer.from(psScript, 'utf16le').toString('base64');
+  const scriptDir = options.scriptDir
+    || (options.profileDir ? path.join(options.profileDir, 'updates') : path.dirname(installerPath));
+  await mkdir(scriptDir, { recursive: true });
+  const safePid = Number.isFinite(Number(pid)) && Number(pid) > 0 ? Math.trunc(Number(pid)) : process.pid;
+  const cmdScript = path.join(scriptDir, `delayed-install-${safePid}.cmd`);
+  const bat = [
+    '@echo off',
+    'setlocal',
+    `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -EncodedCommand ${encodedCommand}`,
+    'del /f /q "%~f0" >NUL 2>&1',
+  ].join('\r\n');
+  await writeFile(cmdScript, bat, 'utf8');
+  return {
+    cmdScript,
+    command: 'cmd.exe',
+    args: ['/d', '/s', '/c', `"${cmdScript}"`],
+    spawnOptions: {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+      windowsVerbatimArguments: true,
+    },
+  };
+}
+
 export function createTailcatUpdateFetch({
   isTunneled = () => false,
   getServerUrl = () => '',

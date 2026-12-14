@@ -57,21 +57,21 @@
       "target": "assets/unpaired.hbc",
       "patch": "unpaired-3590.hbc.gbp.gz",
       "sourceSha256": "1500a81ee940106e4e9d75f8e2f46d3e66527acc7aea0d041fde274da7c9daa3",
-      "targetSha256": "74db7d0b64838beffa6e6158b866c17ef8819d5281eab741894aea1797fa46b2",
+      "targetSha256": "173c669aab5e52da64dc7601068961c2f004376035a0e114dfac9b880556e67c",
       "targetBytes": 49266012
     },
     {
       "target": "assets/gateway-template.hbc",
       "patch": "gateway-template-3590.hbc.gbp.gz",
       "sourceSha256": "1500a81ee940106e4e9d75f8e2f46d3e66527acc7aea0d041fde274da7c9daa3",
-      "targetSha256": "6132941c6f208e1ad22f50301b8f746a78733ce34b3988736349ae5cd56e6f9a",
+      "targetSha256": "1bb935e5566c6eb39d6942608bc60f8eba75ebed73bb17e31d8ecf2cde7d56d4",
       "targetBytes": 49295572
     },
     {
       "target": "assets/gateway-template.json",
       "patch": "gateway-template-3590.json.gbp.gz",
       "sourceSha256": "1500a81ee940106e4e9d75f8e2f46d3e66527acc7aea0d041fde274da7c9daa3",
-      "targetSha256": "1fe045e730284deb1eefbd11b912eec21d424b95bbad7d73c87062a10776a2cf",
+      "targetSha256": "a3a12524dc94b103547c6c5d8c044affed546cb5f013c911b200a1d87a4e2109",
       "targetBytes": 2126
     }
   ]

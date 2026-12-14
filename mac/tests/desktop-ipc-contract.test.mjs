@@ -237,3 +237,42 @@ test('a Host without the device status endpoint gets the original prompt to pair
   assert.notEqual(gw.getState(), 'disconnected');
   assert.equal(port.replies.find(f => f.requestId === 'legacy')?.outcome.failure.httpStatus, 401);
 });
+
+test('desktop wireCall returns unimplemented for cursor routes and forwards box routes via command', async t => {
+  const profile = await mkdtemp(path.join(os.tmpdir(), 'desktop-wirecall-fixture-'));
+  t.after(() => rmdir(profile));
+  const commands = [];
+  const call = await createLocalServices(profile, {}, {
+    command: async (method, body) => {
+      commands.push({ method, body });
+      if (method === 'failMethod') throw new Error('boom');
+      return { ok: true, echoed: body };
+    },
+  });
+  assert.equal(call.supports('wireCall'), true);
+  assert.deepEqual(
+    await call('wireCall', {
+      agentId: 'a1',
+      route: 'cursor:aiserver.v1.GrokBotService/RespondGrokBotWidget',
+      body: { entryId: 'e1', value: 'opt1' },
+    }),
+    { kind: 'rpc', code: 'unimplemented', message: 'Local RokBot Host uses box harness' },
+  );
+  assert.deepEqual(
+    await call('wireCall', {
+      agentId: 'a1',
+      route: 'box:respondToWidget',
+      body: { entryId: 'e1', value: 'opt1', agentId: 'a1' },
+    }),
+    { kind: 'reply', json: { ok: true, echoed: { entryId: 'e1', value: 'opt1', agentId: 'a1' } } },
+  );
+  assert.deepEqual(commands, [{ method: 'respondToWidget', body: { entryId: 'e1', value: 'opt1', agentId: 'a1' } }]);
+  assert.deepEqual(
+    await call('wireCall', { route: 'box:failMethod', body: {} }),
+    { kind: 'rpc', code: 'unknown', message: 'boom' },
+  );
+  assert.deepEqual(
+    await call('wireCall', { route: 'box:', body: {} }),
+    { kind: 'rpc', code: 'invalid_argument', message: 'Missing box wireCall method' },
+  );
+});
