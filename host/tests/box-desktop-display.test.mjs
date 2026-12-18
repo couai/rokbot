@@ -1021,3 +1021,257 @@ test('a web viewer whose ticket is gone asks the bridge once and its retry reach
   const other = await upgrade('/vnc/fork/websockify?token=3&ticket=gone2');
   assert.notEqual(other.status, 101, 'a retry does not authenticate a page that never held one');
 });
+
+// --- Issue #301: per-candidate token probe caching and in-flight deduplication --------------------
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+
+test('targetForWindow deduplicates 87 concurrent probes for the same window token', async () => {
+  const gate = deferred();
+  const seen = [];
+  const resolver = new DesktopDisplayResolver({
+    slot: 'desktop',
+    origin: `http://box:${SHARED_NOVNC_PORT}`,
+    probe: async () => { throw new Error('execution node is not active'); },
+    discover: async () => [5],
+    discoverToken: candidate => { seen.push(candidate); return gate.promise; },
+    fetchImpl: async () => okResponse(),
+    log: silent,
+  });
+
+  // Prime resolve() cache first, matching the static-asset burst when noVNC loads.
+  await resolver.resolve();
+  assert.equal(seen.length, 0);
+
+  const calls = Array.from({ length: 87 }, (_, index) => resolver.targetForWindow(index % 2 === 0 ? 5 : '5'));
+  // Wait a microtask so every call has reached probeToken().
+  await Promise.resolve();
+  assert.equal(seen.length, 1, '87 concurrent calls share one in-flight token probe');
+
+  gate.resolve(101);
+  const results = await Promise.all(calls);
+  assert.equal(results.length, 87);
+  for (const result of results) {
+    assert.equal(result.target, `http://box:${SHARED_NOVNC_PORT}`);
+    assert.equal(result.query, 'token=5');
+    assert.equal(result.state.display, 5);
+    assert.equal(result.state.source, 'ticket');
+    assert.equal(result.state.fallback, false);
+    assert.equal(result.state.reason, null);
+  }
+  assert.equal(await resolver.probeToken('5'), 101);
+  assert.equal(seen.length, 1, 'subsequent check within ttlMs hits the normalized cache');
+});
+
+test('accepted token probes stay cached for ttlMs and re-probe after expiry', async () => {
+  let clock = 1_000;
+  let probes = 0;
+  const resolver = new DesktopDisplayResolver({
+    slot: 'desktop',
+    origin: `http://box:${SHARED_NOVNC_PORT}`,
+    ttlMs: 10_000,
+    now: () => clock,
+    probe: async () => { throw new Error('execution node is not active'); },
+    discover: async () => [5],
+    discoverToken: async () => { probes += 1; return 101; },
+    fetchImpl: async () => okResponse(),
+    log: silent,
+  });
+
+  await resolver.targetForWindow(5);
+  assert.equal(probes, 1);
+
+  clock += 9_999;
+  await resolver.targetForWindow(5);
+  await resolver.targetForWindow('5');
+  assert.equal(probes, 1, 'cached 101 is reused before ttlMs expires');
+
+  clock += 1;
+  await resolver.targetForWindow(5);
+  assert.equal(probes, 2, 're-probes once ttlMs has elapsed');
+});
+
+test('failed token probes cache only for the short backoff (<= 2s) and recover once the token appears', async () => {
+  // 1) 404 refusal clears in-flight, caches up to default tokenRetryMs (2000ms), then recovers (#175).
+  let clock = 5_000;
+  let probes = 0;
+  let answer = 404;
+  const gate = deferred();
+  const resolver404 = new DesktopDisplayResolver({
+    slot: 'fork',
+    origin: `http://box:${SHARED_NOVNC_PORT}`,
+    ttlMs: 10_000,
+    now: () => clock,
+    probe: async () => { throw new Error('execution node is not active'); },
+    discover: async () => [10],
+    discoverToken: () => { probes += 1; return probes === 1 ? gate.promise : Promise.resolve(answer); },
+    fetchImpl: async () => okResponse(),
+    log: silent,
+  });
+  assert.ok(resolver404.tokenRetryMs <= 2_000, 'default failure backoff must stay <= 2s');
+  await resolver404.resolve();
+
+  const firstBatch = Promise.all([resolver404.targetForWindow(5), resolver404.targetForWindow('5')]);
+  await Promise.resolve();
+  assert.equal(probes, 1);
+  gate.resolve(404);
+  const [firstA, firstB] = await firstBatch;
+  assert.equal(firstA.state.source, 'pending');
+  assert.equal(firstA.state.fallback, true);
+  assert.equal(firstA.state.display, null);
+  assert.equal(firstA.state.pendingDisplay, 5);
+  assert.equal(firstB.state.pendingDisplay, 5);
+  assert.equal(resolver404.tokenInFlight.size, 0, 'in-flight entry is cleared after failure');
+
+  clock += 1_999;
+  const withinBackoff = await resolver404.targetForWindow(5);
+  assert.equal(probes, 1, 'refusal is cached within tokenRetryMs');
+  assert.equal(withinBackoff.state.source, 'pending');
+
+  clock += 1;
+  answer = 101;
+  const recovered = await resolver404.targetForWindow(5);
+  assert.equal(probes, 2, 're-probes after short failure backoff');
+  assert.equal(recovered.query, 'token=5');
+  assert.equal(recovered.state.display, 5);
+  assert.equal(recovered.state.source, 'ticket');
+  assert.equal(recovered.state.fallback, false);
+  assert.equal(resolver404.state().pendingDisplay, null);
+
+  // 2) null return respects custom tokenRetryMs.
+  let nullClock = 10_000;
+  let nullProbes = 0;
+  let nullAnswer = null;
+  const resolverNull = new DesktopDisplayResolver({
+    slot: 'fork',
+    origin: `http://box:${SHARED_NOVNC_PORT}`,
+    tokenRetryMs: 1_500,
+    now: () => nullClock,
+    probe: async () => { throw new Error('execution node is not active'); },
+    discover: async () => [],
+    discoverToken: async () => { nullProbes += 1; return nullAnswer; },
+    fetchImpl: async () => okResponse(),
+    log: silent,
+  });
+  const pendingNull = await resolverNull.targetForWindow(6);
+  assert.equal(pendingNull.state.source, 'pending');
+  assert.equal(nullProbes, 1);
+  nullClock += 1_499;
+  await resolverNull.targetForWindow(6);
+  assert.equal(nullProbes, 1);
+  nullClock += 1;
+  nullAnswer = 101;
+  const okNull = await resolverNull.targetForWindow(6);
+  assert.equal(nullProbes, 2);
+  assert.equal(okNull.state.display, 6);
+  assert.equal(okNull.state.source, 'ticket');
+
+  // 3) Rejected promise & synchronous throw do not reject callers, clear in-flight, and retry after backoff.
+  let errClock = 20_000;
+  let errProbes = 0;
+  const resolverErr = new DesktopDisplayResolver({
+    slot: 'fork',
+    origin: `http://box:${SHARED_NOVNC_PORT}`,
+    tokenRetryMs: 2_000,
+    now: () => errClock,
+    probe: async () => { throw new Error('execution node is not active'); },
+    discover: async () => [],
+    discoverToken: () => {
+      errProbes += 1;
+      if (errProbes === 1) return Promise.reject(new Error('ECONNRESET'));
+      if (errProbes === 2) throw new Error('sync transport failure');
+      return Promise.resolve(101);
+    },
+    fetchImpl: async () => okResponse(),
+    log: silent,
+  });
+  const rejectedRes = await resolverErr.targetForWindow(8);
+  assert.equal(rejectedRes.state.source, 'pending');
+  assert.equal(resolverErr.tokenInFlight.size, 0);
+  errClock += 1_999;
+  await resolverErr.targetForWindow(8);
+  assert.equal(errProbes, 1);
+  errClock += 1;
+  const syncErrRes = await resolverErr.targetForWindow(8);
+  assert.equal(errProbes, 2);
+  assert.equal(syncErrRes.state.source, 'pending');
+  assert.equal(resolverErr.tokenInFlight.size, 0);
+  errClock += 2_000;
+  const recoveredErr = await resolverErr.targetForWindow(8);
+  assert.equal(errProbes, 3);
+  assert.equal(recoveredErr.state.display, 8);
+  assert.equal(recoveredErr.state.source, 'ticket');
+  assert.equal(recoveredErr.state.fallback, false);
+});
+
+test('different window candidates are probed and cached independently', async () => {
+  const gates = new Map([[5, deferred()], [7, deferred()]]);
+  const calls = [];
+  const resolver = new DesktopDisplayResolver({
+    slot: 'fork',
+    origin: `http://box:${SHARED_NOVNC_PORT}`,
+    probe: async () => { throw new Error('execution node is not active'); },
+    discover: async () => [],
+    discoverToken: candidate => { calls.push(candidate); return gates.get(candidate).promise; },
+    fetchImpl: async () => okResponse(),
+    log: silent,
+  });
+
+  await resolver.resolve();
+  const p5 = resolver.targetForWindow(5);
+  const p7 = resolver.targetForWindow(7);
+  await Promise.resolve();
+  assert.deepEqual(calls, [5, 7], 'distinct candidates probe concurrently without sharing slots');
+
+  gates.get(5).resolve(404);
+  gates.get(7).resolve(101);
+  const [res5, res7] = await Promise.all([p5, p7]);
+  assert.equal(res5.state.source, 'pending');
+  assert.equal(res5.state.pendingDisplay, 5);
+  assert.equal(res7.state.source, 'ticket');
+  assert.equal(res7.state.display, 7);
+  assert.equal(res7.query, 'token=7');
+  // A cached 101 on 7 does not satisfy 5, and a cached 404 on 5 does not block 7.
+  assert.equal((await resolver.targetForWindow(7)).state.display, 7);
+  assert.equal((await resolver.targetForWindow(5)).state.source, 'pending');
+  assert.equal(calls.length, 2);
+});
+
+test('targetForWindow preserves ticket priority over discovered displays and last-seen fallback', async () => {
+  // Ticket window wins over a newer discovered session display.
+  const ticketWins = new DesktopDisplayResolver({
+    slot: 'fork',
+    origin: `http://box:${SHARED_NOVNC_PORT}`,
+    probe: async () => { throw new Error('execution node is not active'); },
+    discover: async () => [10],
+    discoverToken: async candidate => candidate === 5 ? 101 : 404,
+    fetchImpl: async () => okResponse(),
+    log: silent,
+  });
+  const chosen = await ticketWins.targetForWindow(5);
+  assert.equal(chosen.query, 'token=5');
+  assert.equal(chosen.state.display, 5);
+  assert.equal(chosen.state.source, 'ticket');
+
+  // When no ticket window is named and discovery is empty, an accepted last-seen display is recovered.
+  const lastSeenResolver = new DesktopDisplayResolver({
+    slot: 'fork',
+    origin: `http://box:${SHARED_NOVNC_PORT}`,
+    probe: async () => { throw new Error('execution node is not active'); },
+    discover: async () => [],
+    discoverToken: async candidate => candidate === 4 ? 101 : 404,
+    fetchImpl: async () => okResponse(),
+    lastSeen: { display: 4, at: '2026-12-01T00:00:00.000Z' },
+    log: silent,
+  });
+  // Seed lastSeen into current fallback state via resolve() when probe/discover fail.
+  lastSeenResolver.fallback('no session display', { keepTarget: true });
+  const recoveredLastSeen = await lastSeenResolver.targetForWindow(null);
+  assert.equal(recoveredLastSeen.query, 'token=4');
+  assert.equal(recoveredLastSeen.state.display, 4);
+  assert.equal(recoveredLastSeen.state.source, 'last-seen');
+  assert.equal(recoveredLastSeen.state.fallback, false);
+});

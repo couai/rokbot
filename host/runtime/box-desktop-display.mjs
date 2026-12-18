@@ -306,6 +306,13 @@ function configuredState(origin, reason, checkedAt) {
   return { target: origin, display: null, query: '', novncPort: portOf(origin), source: 'configured', fallback: Boolean(reason), reason: reason ?? null, checkedAt };
 }
 
+/** Normalize a window token candidate so `5` and `'5'` share one cache and in-flight entry. */
+function tokenCacheKey(candidate) {
+  const text = String(candidate ?? '').trim();
+  const number = Number(text);
+  return Number.isInteger(number) && number > 0 ? String(number) : text;
+}
+
 /**
  * Resolve where the desktop viewer should connect (one instance per slot).
  *
@@ -317,7 +324,8 @@ function configuredState(origin, reason, checkedAt) {
  */
 export class DesktopDisplayResolver {
   constructor({ slot, origin, probe, discover, discoverToken, fetchImpl = globalThis.fetch, log = console.warn,
-    ttlMs = 10_000, retryAfterMs = 30_000, noDisplayRetryAfterMs = null, lastSeen = null, now = Date.now } = {}) {
+    ttlMs = 10_000, retryAfterMs = 30_000, noDisplayRetryAfterMs = null, tokenRetryMs = 2_000,
+    lastSeen = null, now = Date.now } = {}) {
     this.slot = slot;
     this.origin = origin;
     this.probe = probe;
@@ -335,6 +343,9 @@ export class DesktopDisplayResolver {
     // held-back button lasts long enough to hide a desktop that appears a few seconds later (issue #175).
     this.noDisplayRetryAfterMs = Number.isFinite(noDisplayRetryAfterMs) && noDisplayRetryAfterMs >= 0
       ? Math.min(noDisplayRetryAfterMs, retryAfterMs) : retryAfterMs;
+    // Short backoff for refused/failed window token probes so delayed fork tokens written after
+    // websockify starts still recover promptly (issue #175, #301).
+    this.tokenRetryMs = Number.isFinite(tokenRetryMs) && tokenRetryMs >= 0 ? tokenRetryMs : 2_000;
     this.now = now;
     // Remembered displays from an older Host carried a port that followed the display; keep the display only.
     this.lastSeen = lastSeen && Number.isInteger(lastSeen.display) ? { display: lastSeen.display, at: lastSeen.at } : null;
@@ -344,6 +355,8 @@ export class DesktopDisplayResolver {
     this.pendingDisplay = null;
     this.cached = null;
     this.inFlight = null;
+    this.tokenCache = new Map();
+    this.tokenInFlight = new Map();
   }
 
   /** Cached state without touching the box; this is what the admin status shows. */
@@ -412,7 +425,7 @@ export class DesktopDisplayResolver {
       candidates.push(resolution.state.display);
     }
     for (const candidate of candidates) {
-      const status = await this.discoverToken(candidate).catch(() => null);
+      const status = await this.probeToken(candidate);
       if (status === 101) {
         this.pendingDisplay = null;
         const target = new URL(resolution.target);
@@ -442,6 +455,40 @@ export class DesktopDisplayResolver {
       source: 'pending', fallback: true, reason, checkedAt: new Date(this.now()).toISOString() };
     this.current = next;
     return this.view();
+  }
+
+  /**
+   * Probe one window token with per-candidate caching and in-flight deduplication (issue #301).
+   * noVNC issues ~87 concurrent static asset requests per load; probing websockify on each
+   * overwhelms single-threaded x11vnc with short-lived TCP upgrades.
+   *
+   * Accepted tokens (101) are cached for `ttlMs`; refusals and errors use the short `tokenRetryMs`
+   * backoff so delayed fork tokens written after websockify starts still recover promptly (#175).
+   */
+  async probeToken(candidate) {
+    const key = tokenCacheKey(candidate);
+    const cached = this.tokenCache.get(key);
+    if (cached && this.now() - cached.at < (cached.ok ? this.ttlMs : this.tokenRetryMs)) {
+      return cached.status;
+    }
+    let pending = this.tokenInFlight.get(key);
+    if (!pending) {
+      pending = (async () => {
+        let status = null;
+        try {
+          status = await this.discoverToken(candidate);
+        } catch {
+          status = null;
+        }
+        const ok = status === 101;
+        this.tokenCache.set(key, { status, ok, at: this.now() });
+        return status;
+      })().finally(() => {
+        if (this.tokenInFlight.get(key) === pending) this.tokenInFlight.delete(key);
+      });
+      this.tokenInFlight.set(key, pending);
+    }
+    return pending;
   }
 
   fallback(reason, { keepTarget = false } = {}) {
