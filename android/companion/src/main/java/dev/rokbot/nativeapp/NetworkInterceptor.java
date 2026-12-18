@@ -28,6 +28,7 @@ public class NetworkInterceptor implements Interceptor {
     private static final long MAX_WEBHOOK_CREDENTIAL_BYTES = 8192L;
     /** Account avatar: a PNG the client rendered (data URL, ~4/3 of the bytes) for user-profile.json. */
     private static final long MAX_PROFILE_PHOTO_BYTES = 3L * 1024L * 1024L;
+    private static final int MAX_TRANSCRIPT_RESPONSE_BYTES = 16 * 1024 * 1024;
 
     private final Context mContext;
 
@@ -314,9 +315,10 @@ public class NetworkInterceptor implements Interceptor {
                     }
                     newReq.header("x-rokbot-client", "android-native/1.26.0");
 
+                    Request builtReq = newReq.build();
                     Response response;
                     try {
-                        response = chain.proceed(newReq.build());
+                        response = chain.proceed(builtReq);
                     } catch (IOException e) {
                         if (isAvatarImage) {
                             Log.w("RokBotAvatar", "RunGenerateImage failed: " + e.getClass().getSimpleName() + ": " + e.getMessage());
@@ -354,7 +356,7 @@ public class NetworkInterceptor implements Interceptor {
                             .body(createBody("application/json", cred.toString().getBytes(StandardCharsets.UTF_8)))
                             .build();
                     }
-                    return response;
+                    return escapeAtBotTranscriptResponse(response, builtReq.url() != null ? builtReq.url().encodedPath() : path);
                 }
             }
             if (isVoiceMint || isTranscribe || isTextToSpeech || isAvatarImage || isAppIntent || isDashboard || isUserProfile || isWebhookCredential || isVoiceRecord) {
@@ -418,7 +420,8 @@ public class NetworkInterceptor implements Interceptor {
                 }
                 Request finalReq = modified ? directReq.build() : request;
                 try {
-                    return chain.proceed(finalReq);
+                    Response finalResponse = chain.proceed(finalReq);
+                    return escapeAtBotTranscriptResponse(finalResponse, path);
                 } catch (IOException e) {
                     if (Storage.isTailcatEnabled(mContext)) {
                         TailcatManager.get().onRequestFailure(mContext);
@@ -609,5 +612,90 @@ public class NetworkInterceptor implements Interceptor {
 
     public static boolean isTargetCloudEndpoint(String host) {
         return GatewayEndpointRouter.isTargetCloudEndpoint(host);
+    }
+
+    private static boolean isAsciiAlphaNum(char c) {
+        return (c >= 'a' && c <= 'z')
+                || (c >= 'A' && c <= 'Z')
+                || (c >= '0' && c <= '9');
+    }
+
+    public static boolean isTranscriptResponsePath(String path) {
+        return "/api/getAgentTranscriptWindow".equals(path)
+                || "/api/getAgentTranscriptTail".equals(path)
+                || "/api/getAgentTranscript".equals(path)
+                || "/api/openAgentWindowed".equals(path);
+    }
+
+    public static String escapeBotMentions(String text) {
+        if (text == null || text.indexOf('@') < 0) return text;
+        int len = text.length();
+        StringBuilder sb = null;
+        int lastCopied = 0;
+        for (int i = 0; i < len; i++) {
+            if (text.charAt(i) != '@') continue;
+            if (i > 0 && isAsciiAlphaNum(text.charAt(i - 1))) continue;
+            if (i + 4 > len) continue;
+            if (!text.regionMatches(true, i + 1, "bot", 0, 3)) continue;
+            if (i + 4 < len && isAsciiAlphaNum(text.charAt(i + 4))) continue;
+            if (sb == null) sb = new StringBuilder(len + 8);
+            sb.append(text, lastCopied, i + 1).append('\u2060');
+            lastCopied = i + 1;
+        }
+        if (sb == null) return text;
+        sb.append(text, lastCopied, len);
+        return sb.toString();
+    }
+
+    public static Response escapeAtBotTranscriptResponse(Response response, String path) {
+        if (response == null || !response.isSuccessful() || response.body() == null) {
+            return response;
+        }
+        if (!isTranscriptResponsePath(path)) {
+            return response;
+        }
+        String contentType = response.header("Content-Type");
+        if (contentType == null || !contentType.toLowerCase(Locale.US).contains("application/json")) {
+            return response;
+        }
+        String contentEncoding = response.header("Content-Encoding");
+        if (contentEncoding != null) {
+            String trimmed = contentEncoding.trim();
+            if (!trimmed.isEmpty() && !"identity".equalsIgnoreCase(trimmed)) {
+                return response;
+            }
+        }
+
+        byte[] raw = readBoundedResponseBytes(response.body(), MAX_TRANSCRIPT_RESPONSE_BYTES);
+        if (raw == null) {
+            return response;
+        }
+        if (raw.length == 0) {
+            closeQuietly(response);
+            return response.newBuilder()
+                    .header("Content-Type", contentType)
+                    .body(createBody(contentType, raw))
+                    .build();
+        }
+
+        String decoded = new String(raw, StandardCharsets.UTF_8);
+        String escaped = escapeBotMentions(decoded);
+        if (escaped.equals(decoded)) {
+            closeQuietly(response);
+            return response.newBuilder()
+                    .header("Content-Type", contentType)
+                    .body(createBody(contentType, raw))
+                    .build();
+        }
+
+        byte[] newBytes = escaped.getBytes(StandardCharsets.UTF_8);
+        closeQuietly(response);
+        Response.Builder builder = response.newBuilder()
+                .header("Content-Type", contentType)
+                .body(createBody("application/json; charset=utf-8", newBytes));
+        if (response.header("Content-Length") != null) {
+            builder.header("Content-Length", Integer.toString(newBytes.length));
+        }
+        return builder.build();
     }
 }

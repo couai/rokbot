@@ -2,17 +2,26 @@ import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
+const PLUGIN_HOST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const SDK_LOADER_CANDIDATES = [
-  path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../../plugins/sdk/loader.mjs'),
-  path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../plugins/sdk/loader.mjs'),
+  path.resolve(PLUGIN_HOST_DIR, '../../plugins/sdk/loader.mjs'),
+  path.resolve(PLUGIN_HOST_DIR, '../../../../plugins/sdk/loader.mjs'),
+  path.resolve(PLUGIN_HOST_DIR, '../../../plugins/sdk/loader.mjs'),
 ];
 let sdkLoaderPromise = null;
 async function getSdkLoader() {
   if (!sdkLoaderPromise) {
     const hit = SDK_LOADER_CANDIDATES.find(p => existsSync(p));
-    sdkLoaderPromise = hit ? import(hit) : Promise.resolve(null);
+    if (!hit) return null;
+    const pending = import(pathToFileURL(hit).href).catch(error => {
+      if (sdkLoaderPromise === pending) {
+        sdkLoaderPromise = null;
+      }
+      throw error;
+    });
+    sdkLoaderPromise = pending;
   }
   return sdkLoaderPromise;
 }

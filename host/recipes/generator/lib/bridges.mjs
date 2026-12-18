@@ -198,7 +198,6 @@ export function buildHostLibraryTail(sourcesByName, _families = []) {
 
   // Shims only for removed upstream helpers still read on library.* by host/runtime
   lines.push(`function activateHostLocale() {}`);
-  lines.push(`class BoxFileUnreadableError extends Error { constructor(m, o) { super(m, o); this.name = 'BoxFileUnreadableError'; } }`);
   lines.push(`const PROMPT_ACCEPTANCE_STATUSES = ['accepted', 'rejected', 'pending', 'unknown-durability'];`);
   lines.push(`function removeSandDataFileSync(p) { try { require('node:fs').unlinkSync(p); } catch (e) { if (e?.code !== 'ENOENT') throw e; } }`);
   lines.push(`const brandedHost = v => v;`);
@@ -285,7 +284,7 @@ export function buildHostLibraryTail(sourcesByName, _families = []) {
     ['PromptAcceptanceLedger', hmLoc.PromptAcceptanceLedger],
     ['SandRunScheduler', hmLoc.SandRunScheduler],
     ['BoxHandoffService', hmLoc.BoxHandoffService],
-    ['BoxFileUnreadableError', 'BoxFileUnreadableError'],
+    ['BoxFileUnreadableError', hmLoc.BoxFileUnreadableError],
     ['SandBoxFeatureUnsupportedError', hmLoc.SandBoxFeatureUnsupportedError],
     ['RequestContext', hmLoc.RequestContext],
     ['RequestContextEnv', hmLoc.RequestContextEnv],
@@ -465,7 +464,7 @@ export function buildHostLibraryTail(sourcesByName, _families = []) {
       ['readExecutorResource', hmLoc.readExecutorResource],
       ['writeExecutorResource', hmLoc.writeExecutorResource],
       ['buildHostShellArgs', hmLoc.buildHostShellArgs],
-      ['BoxFileUnreadableError', 'BoxFileUnreadableError'],
+      ['BoxFileUnreadableError', hmLoc.BoxFileUnreadableError],
       ['SandBoxFeatureUnsupportedError', hmLoc.SandBoxFeatureUnsupportedError],
       ['SandBoxDaemonUnreachableError', hmLoc.SandBoxDaemonUnreachableError],
       ['SandBoxNoMonitorAvailableError', hmLoc.SandBoxNoMonitorAvailableError],

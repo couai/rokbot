@@ -1,10 +1,10 @@
 {
   "schema": "grokbot-native-hermes/v1",
   "originalSha256": "1500a81ee940106e4e9d75f8e2f46d3e66527acc7aea0d041fde274da7c9daa3",
-  "templateSha256": "1bb935e5566c6eb39d6942608bc60f8eba75ebed73bb17e31d8ecf2cde7d56d4",
+  "templateSha256": "64b80fdf522c8ae3eafc8a97fe039f8f619e0ebaae7eda3e74ae20fde7667972",
   "bodyOffset": 49265992,
   "bodyCapacity": 24600,
-  "bodyLengthOffset": 49294128,
+  "bodyLengthOffset": 49294104,
   "strings": {
     "32": 7946,
     "33": 8246,

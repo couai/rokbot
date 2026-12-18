@@ -163,7 +163,6 @@ export const BACKEND_LOCAL_BYPASS_SLASHED_RPCS = [
 // Optional voice & upstream 1.31.0 takeover RPCs (skipped cleanly on older bundles).
 export const OPTIONAL_BACKEND_LOCAL_BYPASS_RPCS = [
   'aiserver.v1.GrokBotService/ReportGrokBotClientPresence',
-  'aiserver.v1.GrokBotService/SetGrokBotAgentVoice',
   'aiserver.v1.GrokBotService/SuggestGrokBotReplies',
   'aiserver.v1.DashboardService/UploadUserProfilePicture',
   'aiserver.v1.GrokBotService/AcceptGrokBotAutomationSuggestion',

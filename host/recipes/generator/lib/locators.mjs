@@ -467,6 +467,28 @@ export function locateHostSymbols(source) {
   const SandDomainError = symRef(index, secretCls.superClass.name);
   const SandBoxNoMonitorAvailableError = classWithMethods(index, 'SandBoxNoMonitorAvailableError', [], ['this.name="SandBoxNoMonitorAvailableError"']);
   const SandBoxResultDroppedError = classExtendingError(index, 'SandBoxResultDroppedError', 'SandBoxResultDroppedError');
+  const assignPathNeedle = '"/home/box/.sand-window-assignments.json"';
+  const assignPathIdx = text.indexOf(assignPathNeedle);
+  if (assignPathIdx === -1 || text.indexOf(assignPathNeedle, assignPathIdx + 1) !== -1) {
+    throw new Error(`${source.name}: locator "BoxFileUnreadableError" expected 1 occurrence of ${assignPathNeedle}`);
+  }
+  const assignWin = text.slice(Math.max(0, assignPathIdx - 8000), Math.min(text.length, assignPathIdx + 8000));
+  const unreadableMatches = [...assignWin.matchAll(
+    /\.downloadFile\([^)]*\)\s*\}\s*catch\(\w+\)\{if\(\w+\s+instanceof\s+([A-Za-z0-9_$]+)\)\s*return null/g,
+  )];
+  const unreadableIds = [...new Set(unreadableMatches.map(m => m[1]))];
+  if (unreadableMatches.length !== 1 || unreadableIds.length !== 1) {
+    throw new Error(
+      `${source.name}: locator "BoxFileUnreadableError" expected 1 downloadFile catch instanceof match near ${assignPathNeedle}, found ${unreadableMatches.length} [${unreadableIds.join(', ')}]`,
+    );
+  }
+  const BoxFileUnreadableError = symRef(index, unreadableIds[0]);
+  const boxFileUnreadableCls = unwrapClassExpression(index.vars.get(BoxFileUnreadableError.name)?.init);
+  if (!boxFileUnreadableCls || boxFileUnreadableCls.superClass?.type !== 'Identifier' || boxFileUnreadableCls.superClass.name !== 'Error') {
+    throw new Error(
+      `${source.name}: locator "BoxFileUnreadableError" resolved "${BoxFileUnreadableError.name}", which is not a top-level var ClassExpression extending Error`,
+    );
+  }
 
   // Error log tag, classifyAgentError, stream tuning
   const errorLogTag = fnContaining(index, 'errorLogTag', ['!(t instanceof Error)', '${t.name} (${'], ({ fn }) => fn.params.length === 1);
@@ -609,6 +631,7 @@ export function locateHostSymbols(source) {
     SandBoxNoMonitorAvailableError,
     SandBoxResultDroppedError,
     SandSecretStoreFailedError,
+    BoxFileUnreadableError,
     errorLogTag,
     classifyAgentError,
     classifyAgentErrorMap,
