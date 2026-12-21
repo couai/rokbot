@@ -319,6 +319,11 @@ export async function createLocalServices(profile, window, { command, request, a
     relayDesktopEdgeFailure: () => null,
     recordCloudAgentLivePreviewFailure: () => null,
     wireCall: async ({ route, body } = {}) => {
+      // The renderer still asks Cursor's team roster over wireCall. A local workspace has no
+      // remote team, so an empty roster is the successful result (not an unimplemented RPC).
+      if (route === 'cursor:aiserver.v1.DashboardService/GetTeams') {
+        return { kind: 'reply', json: { teams: [] } };
+      }
       if (typeof route === 'string' && route.startsWith('box:')) {
         const method = route.slice('box:'.length);
         if (!method) return { kind: 'rpc', code: 'invalid_argument', message: 'Missing box wireCall method' };

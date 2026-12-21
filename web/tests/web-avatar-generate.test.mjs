@@ -39,7 +39,7 @@ test('Web services answer generateAgentAvatarImage through the Host', async t =>
   assert.deepEqual(calls[0][1], { subject: 'a cartoon girl', aspectRatio: '1:1' });
 });
 
-test('Web services implement wireCall with unimplemented for cursor routes and box command forwarding', async t => {
+test('Web services return an empty local team roster and forward box routes', async t => {
   const stage = await mkdtemp(path.join(tmpdir(), 'rokbot-web-wirecall-'));
   t.after(() => rm(stage, { recursive: true, force: true }));
   const client = path.join(stage, 'client');
@@ -62,6 +62,13 @@ test('Web services implement wireCall with unimplemented for cursor routes and b
     systemDark: () => false, applyChrome: () => {},
   });
   assert.equal(services.has('wireCall'), true);
+  assert.deepEqual(
+    await services.call('wireCall', {
+      route: 'cursor:aiserver.v1.DashboardService/GetTeams',
+      body: {},
+    }),
+    { kind: 'reply', json: { teams: [] } },
+  );
   assert.deepEqual(
     await services.call('wireCall', {
       agentId: 'a1',

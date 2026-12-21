@@ -239,7 +239,7 @@ test('a Host without the device status endpoint gets the original prompt to pair
   assert.equal(port.replies.find(f => f.requestId === 'legacy')?.outcome.failure.httpStatus, 401);
 });
 
-test('desktop wireCall returns unimplemented for cursor routes and forwards box routes via command', async t => {
+test('desktop wireCall returns an empty local team roster and forwards box routes via command', async t => {
   const profile = await mkdtemp(path.join(os.tmpdir(), 'desktop-wirecall-fixture-'));
   t.after(() => rmdir(profile));
   const commands = [];
@@ -251,6 +251,13 @@ test('desktop wireCall returns unimplemented for cursor routes and forwards box 
     },
   });
   assert.equal(call.supports('wireCall'), true);
+  assert.deepEqual(
+    await call('wireCall', {
+      route: 'cursor:aiserver.v1.DashboardService/GetTeams',
+      body: {},
+    }),
+    { kind: 'reply', json: { teams: [] } },
+  );
   assert.deepEqual(
     await call('wireCall', {
       agentId: 'a1',
