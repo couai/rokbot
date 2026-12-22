@@ -423,6 +423,33 @@ export function rewriteBoxDesktopForReply(value, requestedAgentId, boxRouter) {
   }
 }
 
+function withDisplayPath(targetUrl, display) {
+  const selected = windowToken(display);
+  try {
+    const url = new URL(targetUrl);
+    url.searchParams.set('path', selected ? `websockify?token=${selected}` : 'websockify');
+    return url.href;
+  } catch {
+    return targetUrl;
+  }
+}
+
+/** Refresh a status URL from this Bot's own Box window mapping, when available. */
+export function rewriteBoxDesktopForReplyWithBotWindow(value, requestedAgentId, boxRouter) {
+  const rewritten = rewriteBoxDesktopForReply(value, requestedAgentId, boxRouter);
+  if (
+    !rewritten ||
+    typeof rewritten !== 'object' ||
+    rewritten.boxState?.resolved !== true ||
+    typeof requestedAgentId !== 'string' ||
+    !requestedAgentId
+  ) return rewritten;
+  const windowIndex = boxRouter?.createBotSandBoxProxy?.(requestedAgentId)?.getAgentWindowIndex?.(requestedAgentId);
+  const selected = windowToken(windowIndex);
+  if (!selected || typeof rewritten.vncUrl !== 'string' || !rewritten.vncUrl) return rewritten;
+  return { ...rewritten, vncUrl: withDisplayPath(rewritten.vncUrl, selected) };
+}
+
 export async function createSelfHostServer(options = {}) {
   // Primary ROKBOT_* env vars with GROKBOT_* fallback for smooth .env migration.
   const dataDir = resolve(
@@ -645,7 +672,7 @@ export async function createSelfHostServer(options = {}) {
    * Bot's box cannot name a better desktop (no box, no desktop, or a local box reached in-process).
    */
   const boxDesktopForReply = (value, requestedAgentId) =>
-    rewriteBoxDesktopForReply(value, requestedAgentId, executionNode.boxRouter);
+    rewriteBoxDesktopForReplyWithBotWindow(value, requestedAgentId, executionNode.boxRouter);
   const profile = await new Profile(dataDir).load();
   const userProfilePhoto = new UserProfilePhoto({ profile, origin: request => requestOrigin(request) });
   // OAuth callbacks always return to the deployment domain, never to an ad-hoc request host.

@@ -1,7 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { rewriteBoxDesktopForReply } from '../server/index.mjs';
+import {
+  rewriteBoxDesktopForReply,
+  rewriteBoxDesktopForReplyWithBotWindow,
+} from '../server/index.mjs';
 import { VncTickets } from '../server/vnc.mjs';
 
 test('available bound box rewrites vncUrl/forkVncUrl and attaches running boxState', () => {
@@ -475,4 +478,50 @@ test('VncTickets.rewrite accepts custom-port gateway /vnc/ URLs and still reject
     const out = tickets.rewrite({ vncUrl: badUrl }, 'dev-1', 'https://host.example');
     assert.equal(out.vncUrl, null, `must reject ${badUrl}`);
   }
+});
+
+test('refreshes a parked desktop token from that Bot’s own Box window index', () => {
+  const boxRouter = {
+    inspectBot() {
+      return {
+        mode: 'box',
+        available: true,
+        box: { id: 'instabox-demo', name: 'Demo Box', status: 'running', enabled: true },
+      };
+    },
+    desktopUrlForBot() {
+      return 'https://18443-demo.instabox.tech/vnc/desktop/vnc.html';
+    },
+    createBotSandBoxProxy(agentId) {
+      return { getAgentWindowIndex: id => ({ 'bot-instabox': 3, 'bot-other': 10 })[id] };
+    },
+  };
+  const value = {
+    agentId: 'bot-instabox',
+    state: 'running',
+    vncUrl: 'http://18443-demo.instabox.tech:6081/vnc.html?path=websockify%3Ftoken%3D2',
+    forkVncUrl: 'http://18443-demo.instabox.tech:6081/vnc.html?path=websockify%3Ftoken%3D2',
+  };
+
+  const refreshed = rewriteBoxDesktopForReplyWithBotWindow(value, 'bot-instabox', boxRouter);
+  const otherBot = rewriteBoxDesktopForReplyWithBotWindow(value, 'bot-other', boxRouter);
+
+  assert.equal(new URL(refreshed.vncUrl).searchParams.get('path'), 'websockify?token=3');
+  assert.equal(new URL(refreshed.forkVncUrl).searchParams.get('path'), 'websockify?token=2', 'the fork selector is untouched');
+  assert.equal(new URL(otherBot.vncUrl).searchParams.get('path'), 'websockify?token=10');
+});
+
+test('keeps the reported token when a Bot-specific window index is unavailable', () => {
+  const boxRouter = {
+    inspectBot: () => ({ mode: 'box', available: true, box: { status: 'running' } }),
+    desktopUrlForBot: () => 'https://box.example/vnc/desktop/vnc.html',
+    createBotSandBoxProxy: () => ({}),
+  };
+  const value = {
+    agentId: 'bot-1',
+    vncUrl: 'https://box.example/vnc/desktop/vnc.html?path=websockify%3Ftoken%3D2',
+  };
+
+  const refreshed = rewriteBoxDesktopForReplyWithBotWindow(value, 'bot-1', boxRouter);
+  assert.equal(new URL(refreshed.vncUrl).searchParams.get('path'), 'websockify?token=2');
 });
