@@ -155,6 +155,7 @@ NSString *RBResolveSettingsTargetKey(NSString *anchor) {
       @"context": @"context",
       @"connection": @"connection",
       @"account": @"account",
+      @"connected-apps": @"connected-apps",
     };
   });
   return mapping[key];
@@ -199,6 +200,8 @@ BOOL RBOpenSettingsURL(NSURL *url) {
       [RBConnection.shared show];
     } else if ([target isEqualToString:@"account"]) {
       RBShowProfile();
+    } else if ([target isEqualToString:@"connected-apps"]) {
+      RBOpenAppRoute(@"settings/plugins");
     }
   };
   if (NSThread.isMainThread) openBlock();

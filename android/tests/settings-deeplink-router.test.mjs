@@ -17,6 +17,7 @@ test('classes2.dex includes SettingsDeepLinkRouter and RokBotBootstrap/CanvasLin
   const boot = fs.readFileSync(path.join(SRC, 'RokBotBootstrap.java'), 'utf8');
   assert.match(boot, /SettingsDeepLinkRouter\.parseAnchor\(data\)/);
   assert.match(boot, /SettingsDeepLinkRouter\.tryOpen\(activity, data\)/);
+  assert.match(boot, /SettingsDeepLinkRouter\.rnRouteUrlForAnchor\(settingsAnchor\)/);
 
   const links = fs.readFileSync(path.join(SRC, 'CanvasLinks.java'), 'utf8');
   assert.match(links, /SettingsDeepLinkRouter\.tryOpen\(activity, url\)/);
@@ -39,7 +40,7 @@ test('SettingsDeepLinkRouter (JVM): parses URLs and resolves RokBot native activ
 
     fs.writeFileSync(path.join(androidDir, 'app/Activity.java'), 'package android.app; public class Activity extends android.content.Context {}');
     fs.writeFileSync(path.join(androidDir, 'content/Context.java'), 'package android.content; public class Context { public void startActivity(Intent i) {} }');
-    fs.writeFileSync(path.join(androidDir, 'content/Intent.java'), 'package android.content; public class Intent { public static final int FLAG_ACTIVITY_SINGLE_TOP = 1; public static final int FLAG_ACTIVITY_NEW_TASK = 2; public Intent(Context c, Class<?> cls) {} public Intent addFlags(int f) { return this; } public Intent putExtra(String k, boolean v) { return this; } }');
+    fs.writeFileSync(path.join(androidDir, 'content/Intent.java'), 'package android.content; public class Intent { public static final int FLAG_ACTIVITY_SINGLE_TOP = 1; public static final int FLAG_ACTIVITY_NEW_TASK = 2; public Intent(Context c, Class<?> cls) {} public Intent addFlags(int f) { return this; } public Intent putExtra(String k, boolean v) { return this; } public Intent putExtra(String k, String v) { return this; } }');
     fs.writeFileSync(path.join(androidDir, 'net/Uri.java'), 'package android.net; public class Uri {}');
     fs.writeFileSync(path.join(androidDir, 'util/Log.java'), 'package android.util; public class Log { public static int w(String t, String m, Throwable e) { return 0; } }');
 
@@ -55,6 +56,7 @@ test('SettingsDeepLinkRouter (JVM): parses URLs and resolves RokBot native activ
       fs.writeFileSync(path.join(pkg, `${act}.java`), `package dev.rokbot.nativeapp; public class ${act} {}`);
     }
     fs.writeFileSync(path.join(pkg, 'PairingActivity.java'), 'package dev.rokbot.nativeapp; public class PairingActivity { public static final String EXTRA_FROM_RN_MODAL = "fromRnModal"; }');
+    fs.writeFileSync(path.join(pkg, 'BotContextActivity.java'), 'package dev.rokbot.nativeapp; public class BotContextActivity { public static final String EXTRA_AGENT_ID = "agentId"; public static final String EXTRA_AGENT_NAME = "name"; }');
 
     fs.writeFileSync(path.join(pkg, 'SettingsDeepLinkHarness.java'), `package dev.rokbot.nativeapp;
 public class SettingsDeepLinkHarness {
@@ -83,8 +85,12 @@ public class SettingsDeepLinkHarness {
       clsName(SettingsDeepLinkRouter.resolveTargetActivity("notifications")),
       clsName(SettingsDeepLinkRouter.resolveTargetActivity("connection")),
       clsName(SettingsDeepLinkRouter.resolveTargetActivity("account")),
+      clsName(SettingsDeepLinkRouter.resolveTargetActivity("context")),
       clsName(SettingsDeepLinkRouter.resolveTargetActivity("theme")),
       clsName(SettingsDeepLinkRouter.resolveTargetActivity("language")),
+      String.valueOf(SettingsDeepLinkRouter.rnRouteForAnchor("connected-apps")),
+      String.valueOf(SettingsDeepLinkRouter.rnRouteUrlForAnchor("Connected-Apps")),
+      String.valueOf(SettingsDeepLinkRouter.rnRouteForAnchor("language")),
     };
     System.out.print(String.join("\\n", out));
   }
@@ -126,7 +132,11 @@ public class SettingsDeepLinkHarness {
       'PushSettingsActivity',
       'PairingActivity',
       'ProfileActivity',
+      'BotContextActivity',
       'null',
+      'null',
+      'settings/plugins',
+      'sand-mobile://settings/plugins',
       'null',
     ]);
   } finally {

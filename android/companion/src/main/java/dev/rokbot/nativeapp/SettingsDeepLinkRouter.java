@@ -83,6 +83,25 @@ final class SettingsDeepLinkRouter {
         return raw == null ? "" : raw.trim().toLowerCase(Locale.US);
     }
 
+    /**
+     * Catalog anchors without a native screen here that the official React Native settings
+     * route table (SETTINGS_ROUTES) also does not know. They still have an Expo Router screen,
+     * so map them there instead of letting the tap fall through with no reaction.
+     */
+    static String rnRouteForAnchor(String anchor) {
+        switch (normalizeAnchor(anchor)) {
+            case "connected-apps":
+                return "settings/plugins";
+            default:
+                return null;
+        }
+    }
+
+    static String rnRouteUrlForAnchor(String anchor) {
+        String route = rnRouteForAnchor(anchor);
+        return route == null ? null : "sand-mobile://" + route;
+    }
+
     static Class<?> resolveTargetActivity(String anchor) {
         String key = normalizeAnchor(anchor);
         if (key.isEmpty()) return null;

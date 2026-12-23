@@ -108,10 +108,13 @@ int main(void) { @autoreleasepool {
   CHECK([RBResolveSettingsTargetKey(@"account") isEqualToString:@"account"]);
   CHECK(RBResolveSettingsTargetKey(@"theme") == nil);
   CHECK(RBResolveSettingsTargetKey(@"language") == nil);
+  CHECK([RBResolveSettingsTargetKey(@"connected-apps") isEqualToString:@"connected-apps"]);
+  CHECK([[RBAppRouteURL(@"settings/plugins") absoluteString] isEqualToString:@"sand-mobile://settings/plugins"]);
 
   CHECK(RBOpenSettingsURL([NSURL URLWithString:@"grokbot://app/v1/settings?id=usage"]));
   CHECK(RBOpenSettingsURL([NSURL URLWithString:@"grokbot://app/v1/settings?id=model"]));
   CHECK(!RBOpenSettingsURL([NSURL URLWithString:@"grokbot://app/v1/settings?id=theme"]));
+  CHECK(RBOpenSettingsURL([NSURL URLWithString:@"grokbot://app/v1/settings?id=connected-apps"]));
 
   __block id settingsResolved = nil;
   RBRCTOpenURL(nil, NULL, [NSURL URLWithString:@"grokbot://app/v1/settings?id=input-suggestions"],
@@ -199,6 +202,8 @@ class PairingCredentialsTests(unittest.TestCase):
         self.assertIn("RBShouldBlockExternalURL", deep_links)
         self.assertIn("openURL:options:completionHandler:", deep_links)
         self.assertIn('@"grok.com"', deep_links)
+        self.assertIn('@"connected-apps": @"connected-apps"', deep_links)
+        self.assertIn('RBOpenAppRoute(@"settings/plugins")', deep_links)
 
     def test_deep_links_external_url_blocking_native(self):
         if sys.platform != 'darwin' or not shutil.which('clang'):

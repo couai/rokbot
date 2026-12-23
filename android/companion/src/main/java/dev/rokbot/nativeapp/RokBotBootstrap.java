@@ -724,6 +724,11 @@ public class RokBotBootstrap {
                     return;
                 }
             }
+            String rnRoute = SettingsDeepLinkRouter.rnRouteUrlForAnchor(settingsAnchor);
+            if (rnRoute != null) {
+                intent.setData(Uri.parse(rnRoute));
+                return;
+            }
             if ("rokbot-local".equalsIgnoreCase(data.getScheme()) || "grokbot-local".equalsIgnoreCase(data.getScheme())) {
                 intent.setData(new Uri.Builder()
                         .scheme("grokbot")
