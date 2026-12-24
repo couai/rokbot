@@ -1,0 +1,146 @@
+/**
+ * Persistent two-tier browser/renderer media cache:
+ * - In-memory LRU map for instant synchronous image hits.
+ * - localStorage-backed image dimension map (`rokbot.media.dims.v1`) to eliminate layout shift after restart.
+ * - Cache API (`rokbot-media-v1`) persistent storage for images and video poster thumbnails.
+ */
+
+const MEDIA_CACHE_NAME = 'rokbot-media-v1';
+const DIMS_STORAGE_KEY = 'rokbot.media.dims.v1';
+const MAX_MEMORY_ENTRIES = 160;
+const MAX_DIMS_ENTRIES = 400;
+
+const memUrlCache = new Map<string, string>();
+let dimsCacheLoaded = false;
+const dimsCache = new Map<string, { w: number; h: number }>();
+
+function safeCacheUrl(key: string): string {
+  return `https://rokbot-media-cache.local/${encodeURIComponent(key)}`;
+}
+
+function loadDimsIfNeeded(): void {
+  if (dimsCacheLoaded) return;
+  dimsCacheLoaded = true;
+  if (typeof localStorage === 'undefined') return;
+  try {
+    const raw = localStorage.getItem(DIMS_STORAGE_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw) as Array<[string, number, number]>;
+    if (!Array.isArray(parsed)) return;
+    for (const item of parsed) {
+      if (Array.isArray(item) && typeof item[0] === 'string' && item[1] > 0 && item[2] > 0) {
+        dimsCache.set(item[0], { w: item[1], h: item[2] });
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+let persistDimsTimer: ReturnType<typeof setTimeout> | null = null;
+
+function schedulePersistDims(): void {
+  if (typeof localStorage === 'undefined') return;
+  if (persistDimsTimer !== null) return;
+  persistDimsTimer = setTimeout(() => {
+    persistDimsTimer = null;
+    try {
+      const entries = Array.from(dimsCache.entries())
+        .slice(-MAX_DIMS_ENTRIES)
+        .map(([k, v]) => [k, v.w, v.h] as [string, number, number]);
+      localStorage.setItem(DIMS_STORAGE_KEY, JSON.stringify(entries));
+    } catch {
+      // ignore quota errors
+    }
+  }, 400);
+}
+
+export function getCachedMediaDims(key: string): { w: number; h: number } | null {
+  if (!key) return null;
+  loadDimsIfNeeded();
+  return dimsCache.get(key) ?? null;
+}
+
+export function setCachedMediaDims(key: string, w: number, h: number): void {
+  if (!key || !(w > 0) || !(h > 0)) return;
+  loadDimsIfNeeded();
+  if (dimsCache.has(key)) dimsCache.delete(key);
+  while (dimsCache.size >= MAX_DIMS_ENTRIES) {
+    const oldest = dimsCache.keys().next().value;
+    if (oldest === undefined) break;
+    dimsCache.delete(oldest);
+  }
+  dimsCache.set(key, { w, h });
+  schedulePersistDims();
+}
+
+export function getMemoryMediaUrl(key: string): string | null {
+  if (!key) return null;
+  return memUrlCache.get(key) ?? null;
+}
+
+export function setMemoryMediaUrl(key: string, url: string): void {
+  if (!key || !url) return;
+  if (memUrlCache.has(key)) memUrlCache.delete(key);
+  while (memUrlCache.size >= MAX_MEMORY_ENTRIES) {
+    const oldest = memUrlCache.keys().next().value;
+    if (oldest === undefined) break;
+    memUrlCache.delete(oldest);
+  }
+  memUrlCache.set(key, url);
+}
+
+function hasCacheApi(): boolean {
+  return typeof caches !== 'undefined' && typeof caches?.open === 'function';
+}
+
+export async function readCachedMediaBlobUrl(key: string): Promise<string | null> {
+  if (!key) return null;
+  const hit = getMemoryMediaUrl(key);
+  if (hit) return hit;
+  if (!hasCacheApi()) return null;
+  try {
+    const cache = await caches.open(MEDIA_CACHE_NAME);
+    const resp = await cache.match(safeCacheUrl(key));
+    if (!resp) return null;
+    const blob = await resp.blob();
+    if (!blob || blob.size === 0) return null;
+    const objectUrl = URL.createObjectURL(blob);
+    setMemoryMediaUrl(key, objectUrl);
+    return objectUrl;
+  } catch {
+    return null;
+  }
+}
+
+export async function writeCachedMediaBlob(key: string, blob: Blob, contentType?: string): Promise<void> {
+  if (!key || !blob || blob.size === 0 || !hasCacheApi()) return;
+  try {
+    const cache = await caches.open(MEDIA_CACHE_NAME);
+    const headers = new Headers({
+      'Content-Type': contentType || blob.type || 'application/octet-stream',
+      'Cache-Control': 'public, max-age=86400',
+    });
+    await cache.put(safeCacheUrl(key), new Response(blob, { status: 200, headers }));
+  } catch {
+    // ignore quota / opaque errors
+  }
+}
+
+export async function writeCachedMediaDataUrl(key: string, dataUrl: string): Promise<void> {
+  if (!key || !dataUrl || !dataUrl.startsWith('data:') || !hasCacheApi()) return;
+  try {
+    const resp = await fetch(dataUrl);
+    if (!resp.ok) return;
+    const blob = await resp.blob();
+    await writeCachedMediaBlob(key, blob, blob.type);
+  } catch {
+    // ignore
+  }
+}
+
+export function clearMemoryMediaCacheForTest(): void {
+  memUrlCache.clear();
+  dimsCache.clear();
+  dimsCacheLoaded = false;
+}

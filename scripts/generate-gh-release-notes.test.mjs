@@ -1,0 +1,73 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import {
+  buildReleaseMarkdown,
+  buildSha256Sums,
+  classifyArtifact,
+  isInstallerFile,
+  scanArtifacts,
+} from './generate-gh-release-notes.mjs';
+
+test('isInstallerFile accepts complete installers and skips metadata', () => {
+  assert.equal(isInstallerFile('RokBot-mac-arm64-v0.1.12-signed.dmg'), true);
+  assert.equal(isInstallerFile('RokBot-win-x64-v0.1.12-setup.exe'), true);
+  assert.equal(isInstallerFile('RokBot-linux-x64-v0.1.12.AppImage'), true);
+  assert.equal(isInstallerFile('RokBot-linux-arm64-v0.1.12.deb'), true);
+  assert.equal(isInstallerFile('RokBot-android-v0.1.53-release-signed.apk'), true);
+  assert.equal(isInstallerFile('RokBot-ios-v0.1.41-devsigned.ipa'), true);
+  assert.equal(isInstallerFile('rokbot-host-v0.1.6.tar.gz'), true);
+  assert.equal(isInstallerFile('RokBot-win-x64-v0.1.12-app.asar.gz'), true);
+  assert.equal(isInstallerFile('SHA256SUMS.txt'), false);
+  assert.equal(isInstallerFile('foo.exe.blockmap'), false);
+  assert.equal(isInstallerFile('foo.apk.idsig'), false);
+  assert.equal(isInstallerFile('README.md'), false);
+});
+
+test('classifyArtifact maps platforms accurately', () => {
+  assert.equal(classifyArtifact('RokBot-mac-arm64-v0.1.12-signed.dmg'), 'macOS');
+  assert.equal(classifyArtifact('RokBot-win-x64-v0.1.12-setup.exe'), 'Windows');
+  assert.equal(classifyArtifact('RokBot-win-x64-v0.1.12-app.asar.gz'), 'Windows');
+  assert.equal(classifyArtifact('RokBot-linux-x64-v0.1.12.AppImage'), 'Linux');
+  assert.equal(classifyArtifact('RokBot-android-v0.1.53-release-signed.apk'), 'Android');
+  assert.equal(classifyArtifact('RokBot-ios-v0.1.41-devsigned.ipa'), 'iOS');
+  assert.equal(classifyArtifact('rokbot-web-v0.1.12.tar.gz'), 'Web & Host');
+  assert.equal(classifyArtifact('rokbot-host-v0.1.6.tar.gz'), 'Web & Host');
+  assert.equal(classifyArtifact('rokbot-box-native-v0.1.6.tar.gz'), 'Web & Host');
+  assert.equal(classifyArtifact('rokbot-box-v0.1.13.tar.gz'), 'Web & Host');
+});
+
+test('scanArtifacts, buildSha256Sums, and buildReleaseMarkdown emit valid outputs', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-relnotes-test-'));
+  try {
+    fs.writeFileSync(path.join(dir, 'RokBot-mac-arm64-v0.1.12-signed.dmg'), 'mac-bytes');
+    fs.writeFileSync(path.join(dir, 'RokBot-android-v0.1.53-release-signed.apk'), 'apk-bytes');
+    fs.writeFileSync(path.join(dir, 'ignored.txt'), 'nope');
+    fs.writeFileSync(path.join(dir, 'RokBot-android-v0.1.53-release-signed.apk.idsig'), 'sig');
+
+    const items = scanArtifacts(dir);
+    assert.equal(items.length, 2);
+    const sums = buildSha256Sums(items);
+    assert.match(sums, /^[a-f0-9]{64}  RokBot-android-v0\.1\.53-release-signed\.apk$/m);
+    assert.match(sums, /^[a-f0-9]{64}  RokBot-mac-arm64-v0\.1\.12-signed\.dmg$/m);
+
+    const md = buildReleaseMarkdown({
+      tag: 'v0.1.12',
+      notes: 'Mobile lightbox fix & pinned bot fix',
+      artifacts: items,
+      repo: 'hongfaqiu/rokbot',
+    });
+    assert.match(md, /# RokBot v0\.1\.12/);
+    assert.match(md, /### macOS/);
+    assert.match(md, /### Android/);
+    assert.match(md, /Mobile lightbox fix & pinned bot fix/);
+    assert.match(md, /https:\/\/rokbot\.cosfoc\.com/);
+    assert.match(md, /https:\/\/updates\.rokbot\.cosfoc\.com\//);
+    assert.match(md, /SHA256SUMS\.txt/);
+    assert.match(md, /AGPL-3\.0-or-later \+ No Claude/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

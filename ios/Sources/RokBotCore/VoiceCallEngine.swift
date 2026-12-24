@@ -1,0 +1,1874 @@
+import AVFoundation
+import Foundation
+
+// MARK: - Voice Call & Audio Engine (API_CONTRACT §8)
+
+public enum VoiceCallState: String, Sendable, Equatable {
+    case idle
+    case connecting
+    case listening
+    case userSpeaking
+    case botSpeaking
+    case ended
+    case error
+}
+
+public enum VoiceOutputRoute: String, Sendable, Equatable {
+    case speaker
+    case bluetooth
+    case earpiece
+}
+
+public enum VoiceCallChimeKind: Sendable, Equatable {
+    case connect
+    case disconnect
+}
+
+/// Pure PCM WAV synthesizer for voice call connect/disconnect chimes (no external asset dependency).
+public enum VoiceCallToneSynthesizer {
+    public static func synthesizeWAV(kind: VoiceCallChimeKind, sampleRate: Double = 24_000) -> Data {
+        let notes: [(freq: Double, durationSec: Double)] = switch kind {
+        case .connect:
+            [(523.25, 0.095), (659.25, 0.145)]
+        case .disconnect:
+            [(587.33, 0.090), (440.00, 0.155)]
+        }
+
+        var pcmSamples: [Int16] = []
+        let totalEstimated = notes.reduce(0) { $0 + Int($1.durationSec * sampleRate) }
+        pcmSamples.reserveCapacity(totalEstimated)
+
+        for (freq, dur) in notes {
+            let count = max(1, Int(dur * sampleRate))
+            let attackCount = max(1, Int(0.012 * sampleRate))
+            let releaseCount = max(1, Int(0.035 * sampleRate))
+            for i in 0..<count {
+                let t = Double(i) / sampleRate
+                let raw = sin(2.0 * .pi * freq * t)
+                let env: Double
+                if i < attackCount {
+                    env = Double(i) / Double(attackCount)
+                } else if i >= count - releaseCount {
+                    env = Double(count - i) / Double(releaseCount)
+                } else {
+                    env = 1.0
+                }
+                let scaled = max(-1.0, min(1.0, raw * env * 0.22))
+                pcmSamples.append(Int16(scaled * Double(Int16.max)))
+            }
+        }
+
+        let dataSize = pcmSamples.count * MemoryLayout<Int16>.size
+        let byteRate = UInt32(sampleRate) * 2
+        var wav = Data(capacity: 44 + dataSize)
+
+        func appendUInt32(_ v: UInt32) {
+            var le = v.littleEndian
+            wav.append(Data(bytes: &le, count: 4))
+        }
+        func appendUInt16(_ v: UInt16) {
+            var le = v.littleEndian
+            wav.append(Data(bytes: &le, count: 2))
+        }
+
+        wav.append(contentsOf: "RIFF".utf8)
+        appendUInt32(UInt32(36 + dataSize))
+        wav.append(contentsOf: "WAVE".utf8)
+        wav.append(contentsOf: "fmt ".utf8)
+        appendUInt32(16)
+        appendUInt16(1) // PCM
+        appendUInt16(1) // mono
+        appendUInt32(UInt32(sampleRate))
+        appendUInt32(byteRate)
+        appendUInt16(2) // block align
+        appendUInt16(16) // bits per sample
+        wav.append(contentsOf: "data".utf8)
+        appendUInt32(UInt32(dataSize))
+        pcmSamples.withUnsafeBytes { raw in
+            wav.append(contentsOf: raw)
+        }
+        return wav
+    }
+}
+
+/// Client-side silence VAD state machine: tracks speech onset, barge-in, and 900ms post-speech silence commit.
+public struct ClientSilenceVADStateMachine: Sendable, Equatable {
+    public enum Action: Sendable, Equatable {
+        case none
+        case speechStarted
+        case commitSilence
+        case bargeIn
+    }
+
+    public var isEnabled: Bool
+    public var speechThreshold: Float
+    public var bargeInThreshold: Float
+    public var bargeInOnsetMs: Double
+    public var silenceDurationMs: Double
+    public private(set) var isSpeechActive: Bool = false
+    public private(set) var hasSpokenInTurn: Bool = false
+    public private(set) var silenceStartMs: Double? = nil
+    private var bargeInStartMs: Double? = nil
+
+    public init(
+        isEnabled: Bool = true,
+        speechThreshold: Float = 0.075,
+        bargeInThreshold: Float = 0.14,
+        silenceDurationMs: Double = 900,
+        bargeInOnsetMs: Double = 0
+    ) {
+        self.isEnabled = isEnabled
+        self.speechThreshold = speechThreshold
+        self.bargeInThreshold = bargeInThreshold
+        self.bargeInOnsetMs = bargeInOnsetMs
+        self.silenceDurationMs = silenceDurationMs
+    }
+
+    public mutating func reset() {
+        isSpeechActive = false
+        hasSpokenInTurn = false
+        silenceStartMs = nil
+        bargeInStartMs = nil
+    }
+
+    public mutating func process(rms: Float, nowMs: Double, isMuted: Bool, isBotSpeaking: Bool) -> Action {
+        if !isEnabled || isMuted {
+            reset()
+            return .none
+        }
+
+        if isBotSpeaking {
+            if rms >= bargeInThreshold {
+                if bargeInOnsetMs <= 0 {
+                    isSpeechActive = true
+                    hasSpokenInTurn = true
+                    silenceStartMs = nil
+                    bargeInStartMs = nil
+                    return .bargeIn
+                }
+                if let start = bargeInStartMs {
+                    if (nowMs - start) >= bargeInOnsetMs {
+                        isSpeechActive = true
+                        hasSpokenInTurn = true
+                        silenceStartMs = nil
+                        bargeInStartMs = nil
+                        return .bargeIn
+                    }
+                } else {
+                    bargeInStartMs = nowMs
+                }
+            } else {
+                bargeInStartMs = nil
+            }
+            return .none
+        }
+        bargeInStartMs = nil
+
+        if rms >= speechThreshold {
+            let wasActive = isSpeechActive
+            isSpeechActive = true
+            hasSpokenInTurn = true
+            silenceStartMs = nil
+            return wasActive ? .none : .speechStarted
+        }
+
+        isSpeechActive = false
+        guard hasSpokenInTurn else { return .none }
+
+        if silenceStartMs == nil {
+            silenceStartMs = nowMs
+            return .none
+        }
+
+        if let start = silenceStartMs, (nowMs - start) >= silenceDurationMs {
+            hasSpokenInTurn = false
+            silenceStartMs = nil
+            return .commitSilence
+        }
+
+        return .none
+    }
+}
+
+private final class AudioPipelineBox: @unchecked Sendable {
+    let engine: AVAudioEngine
+    let player: AVAudioPlayerNode?
+    let speakerMixer: AVAudioMixerNode?
+
+    init(engine: AVAudioEngine, player: AVAudioPlayerNode?, speakerMixer: AVAudioMixerNode? = nil) {
+        self.engine = engine
+        self.player = player
+        self.speakerMixer = speakerMixer
+    }
+
+    func stop() {
+        engine.inputNode.removeTap(onBus: 0)
+        speakerMixer?.removeTap(onBus: 0)
+        player?.stop()
+        engine.stop()
+    }
+}
+
+private final class ObserverBag: @unchecked Sendable {
+    private var tokens: [NSObjectProtocol] = []
+
+    func add(_ token: NSObjectProtocol) {
+        tokens.append(token)
+    }
+
+    func clear() {
+        for token in tokens {
+            NotificationCenter.default.removeObserver(token)
+        }
+        tokens.removeAll()
+    }
+
+    deinit {
+        clear()
+    }
+}
+
+private final class VoiceAudioPlayerDelegateBridge: NSObject, AVAudioPlayerDelegate, @unchecked Sendable {
+    var onFinished: (@Sendable () -> Void)?
+
+    func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        onFinished?()
+    }
+
+    func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: (any Error)?) {
+        onFinished?()
+    }
+}
+
+@MainActor
+@Observable
+public final class VoiceCallEngine {
+    public private(set) var state: VoiceCallState = .idle
+    public private(set) var isMuted: Bool = false
+    public private(set) var isSpeakerOn: Bool = true
+    public private(set) var outputRoute: VoiceOutputRoute = .speaker
+    public private(set) var hasBluetoothAudio: Bool = false
+    public private(set) var rmsHistory: [Float] = Array(repeating: 0, count: 18)
+    public private(set) var hasUncommittedSpeech: Bool = false
+    public private(set) var selectedLanguage: String = "auto"
+    public private(set) var vadEnabled: Bool = true
+    public private(set) var isAudioInterrupted: Bool = false
+    public private(set) var userTranscript: String = ""
+    public private(set) var botTranscript: String = ""
+    public private(set) var inputLevel: Float = 0
+    public private(set) var outputLevel: Float = 0
+    public private(set) var speakerWaveformBins: [Float] = Array(repeating: 0, count: 12)
+    public private(set) var errorMessage: String?
+    public private(set) var durationSeconds: Int = 0
+    public private(set) var voiceOptions: VoiceOptionsResponse = VoiceOptionsResponse()
+    public private(set) var selectedVoiceId: String?
+    public private(set) var selectedSpeed: Double = 1.0
+    public private(set) var activeCallId: String?
+    public private(set) var activeAgentId: String?
+    public private(set) var callStartedAtMs: Double?
+    public private(set) var recordedTurns: [VoiceCallTurn] = []
+    public private(set) var receivedAudioForResponse: Bool = false
+    public private(set) var responseCompletedNonce: Int = 0
+    public private(set) var lastCompletedReceipt: VoiceCallReceipt?
+    public var hasRecordedCurrentBotTranscript: Bool { recordedAssistantTurnForResponse }
+
+    public var isCallActive: Bool {
+        state != .idle && state != .ended
+    }
+
+    public var isReadyForTurns: Bool {
+        state == .listening || state == .userSpeaking || state == .botSpeaking
+    }
+
+    private let http: RokBotHTTPClient
+    private let store: PersistenceStore?
+    private let userDefaults: UserDefaults
+    private var hostId: String = ""
+    private var webSocket: URLSessionWebSocketTask?
+    private var receiveTask: Task<Void, Never>?
+    private var timerTask: Task<Void, Never>?
+    private var simulatorLevelTask: Task<Void, Never>?
+    private var mp3MeterTask: Task<Void, Never>?
+    private var callGeneration: Int = 0
+    private var recordedAssistantTurnForResponse: Bool = false
+    private var audioEngine: AVAudioEngine?
+    private var playerNode: AVAudioPlayerNode?
+    private var speakerMixerNode: AVAudioMixerNode?
+    private var mp3Queue: [Data] = []
+    private var mp3Player: AVAudioPlayer?
+    private var mp3PlayerDelegate: VoiceAudioPlayerDelegateBridge?
+    private var chimePlayer: AVAudioPlayer?
+    private let observerBag = ObserverBag()
+    private let playbackFloatFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 24_000, channels: 1, interleaved: false)!
+
+    // Per-turn audio item & VAD tracking
+    private var vad = ClientSilenceVADStateMachine(
+        isEnabled: true,
+        speechThreshold: 0.075,
+        bargeInThreshold: 0.24,
+        silenceDurationMs: 900,
+        bargeInOnsetMs: 360
+    )
+    private var currentResponseAudioItemId: String?
+    private var currentContentIndex: Int = 0
+    private var scheduledAudioBytesForItem: Int = 0
+    private var playedSampleFramesBase: AVAudioFramePosition = 0
+    private var playbackStartedAt: Date?
+    private var pendingPCMBufferCount: Int = 0
+    private var responseDoneReceivedForItem: Bool = false
+
+    // Test hooks for cleanroom unit tests (internal via @testable import)
+    var onOutboundEventForTesting: (([String: Any]) -> Void)?
+    var onPlaybackStoppedForTesting: (() -> Void)?
+    var simulatedPlayedBytesForTesting: Int?
+    var activeMP3DataForTesting: Data?
+    var mp3PlaybackFactoryForTesting: ((Data) -> Bool)?
+    var pendingMP3QueueCountForTesting: Int { mp3Queue.count }
+
+    public init(http: RokBotHTTPClient, store: PersistenceStore? = nil, userDefaults: UserDefaults = .standard) {
+        self.http = http
+        self.store = store
+        self.userDefaults = userDefaults
+    }
+
+    public func configure(hostId: String) {
+        self.hostId = hostId
+    }
+
+    private func localPrefKey(agentId: String) -> String {
+        let prefix = hostId.isEmpty ? "default" : hostId
+        return "rokbot.voicePref.\(prefix).\(agentId)"
+    }
+
+    public func loadVoiceOptions() async {
+        if let opts = try? await http.fetchVoiceOptions() {
+            voiceOptions = opts
+        }
+    }
+
+    public func loadSavedVoicePreference(agentId: String) async -> VoicePreference? {
+        if let store, !hostId.isEmpty,
+           let saved = await store.loadVoicePreference(hostId: hostId, agentId: agentId) {
+            selectedVoiceId = saved.resolvedId
+            if let s = saved.speed, (0.5...2.0).contains(s) {
+                selectedSpeed = s
+            }
+            return saved
+        }
+        if let data = userDefaults.data(forKey: localPrefKey(agentId: agentId)),
+           let decoded = try? JSONDecoder().decode(VoicePreference.self, from: data) {
+            selectedVoiceId = decoded.resolvedId
+            if let s = decoded.speed, (0.5...2.0).contains(s) {
+                selectedSpeed = s
+            }
+            return decoded
+        }
+        return nil
+    }
+
+    @discardableResult
+    public func saveVoicePreference(agentId: String, voiceId: String?, speed: Double?) async -> VoicePreferenceResponse? {
+        let cleanId = voiceId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveId = (cleanId?.isEmpty == false) ? cleanId : nil
+        let clampedSpeed = speed.map { min(max($0, voiceOptions.speed.min), voiceOptions.speed.max) }
+        selectedVoiceId = effectiveId
+        if let clampedSpeed { selectedSpeed = clampedSpeed }
+
+        let pref = VoicePreference(id: effectiveId, voiceId: effectiveId, speed: clampedSpeed ?? selectedSpeed)
+        if let data = try? JSONEncoder().encode(pref) {
+            userDefaults.set(data, forKey: localPrefKey(agentId: agentId))
+        }
+        if let store, !hostId.isEmpty {
+            try? await store.saveVoicePreference(pref, hostId: hostId, agentId: agentId)
+        }
+        if isCallActive && (activeAgentId == nil || activeAgentId == agentId) {
+            sendSessionUpdate(voiceId: effectiveId, speed: clampedSpeed ?? selectedSpeed, vadEnabled: vadEnabled)
+        }
+        return try? await http.setVoicePreference(agentId: agentId, voiceId: effectiveId, speed: clampedSpeed ?? selectedSpeed)
+    }
+
+    public func setVADEnabled(_ enabled: Bool) {
+        vadEnabled = enabled
+        vad.isEnabled = enabled
+        if !enabled {
+            vad.reset()
+        }
+        if isCallActive {
+            sendSessionUpdate(voiceId: selectedVoiceId, speed: selectedSpeed, vadEnabled: enabled)
+        }
+    }
+
+    public func sendSessionUpdate(voiceId: String? = nil, speed: Double? = nil, vadEnabled: Bool? = nil, language: String? = nil) {
+        var sessionObj: [String: Any] = [:]
+        if let voiceId, !voiceId.isEmpty {
+            sessionObj["voice"] = voiceId
+        }
+        if let speed {
+            sessionObj["speed"] = speed
+        }
+        if let language, !language.isEmpty {
+            sessionObj["language"] = language
+        }
+        if let vadEnabled {
+            if vadEnabled {
+                sessionObj["turn_detection"] = [
+                    "type": "server_vad",
+                    "silence_duration_ms": Int(vad.silenceDurationMs),
+                ]
+            } else {
+                sessionObj["turn_detection"] = NSNull()
+            }
+        }
+        guard !sessionObj.isEmpty else { return }
+        sendJSONPayload([
+            "type": "session.update",
+            "session": sessionObj,
+        ])
+    }
+
+    public func updateLanguage(_ lang: String) {
+        let normalized = lang.trimmingCharacters(in: .whitespacesAndNewlines)
+        selectedLanguage = normalized.isEmpty ? "auto" : normalized
+        if isCallActive {
+            sendSessionUpdate(language: selectedLanguage)
+        }
+    }
+
+    public func commitInputAudio() {
+        hasUncommittedSpeech = false
+        vad.reset()
+        guard isCallActive else { return }
+        sendEvent(["type": "input_audio_buffer.commit"])
+        sendEvent(["type": "response.create"])
+        if state == .userSpeaking {
+            state = .listening
+        }
+    }
+
+    public func startCall(agentId: String, voiceId: String? = nil, speed: Double? = nil, preserveTurns: Bool = false) async {
+        let existingTurns = preserveTurns ? recordedTurns : []
+        stopCall(ending: "restarted", recordReceipt: false, playChimeSound: false)
+        callGeneration += 1
+        let generation = callGeneration
+        state = .connecting
+        errorMessage = nil
+        userTranscript = ""
+        botTranscript = ""
+        durationSeconds = preserveTurns ? durationSeconds : 0
+        activeAgentId = agentId
+        activeCallId = preserveTurns ? (activeCallId ?? "call-\(UUID().uuidString.prefix(12).lowercased())") : "call-\(UUID().uuidString.prefix(12).lowercased())"
+        callStartedAtMs = preserveTurns ? (callStartedAtMs ?? Date().timeIntervalSince1970 * 1000) : Date().timeIntervalSince1970 * 1000
+        recordedTurns = existingTurns
+        recordedAssistantTurnForResponse = false
+        receivedAudioForResponse = false
+        lastCompletedReceipt = nil
+        isAudioInterrupted = false
+        speakerWaveformBins = Array(repeating: 0, count: 12)
+        rmsHistory = Array(repeating: 0, count: 18)
+        hasUncommittedSpeech = false
+        resetAudioTurnTracking()
+        vad.reset()
+        startAudioSessionObservers()
+
+        let micGranted = await Self.ensureMicrophonePermission()
+
+        var effectiveVoiceId = voiceId
+        var effectiveSpeed = speed
+        if effectiveVoiceId == nil && effectiveSpeed == nil {
+            if let saved = await loadSavedVoicePreference(agentId: agentId) {
+                effectiveVoiceId = saved.resolvedId
+                effectiveSpeed = saved.speed
+            }
+        }
+
+        do {
+            let sessionInfo = try await http.createVoiceSession(
+                agentId: agentId,
+                voiceId: effectiveVoiceId,
+                speed: effectiveSpeed
+            )
+            guard generation == callGeneration else { return }
+            guard let secret = sessionInfo["clientSecret"]?.text,
+                  let wsString = sessionInfo["websocketUrl"]?.text,
+                  let wsURL = resolveWebSocketURL(wsString) else {
+                throw RokBotError.invalidResponse("Invalid voice session response")
+            }
+
+            var req = URLRequest(url: wsURL)
+            req.setValue("xai-client-secret.\(secret)", forHTTPHeaderField: "Sec-WebSocket-Protocol")
+            let ws = URLSession.shared.webSocketTask(with: req)
+            self.webSocket = ws
+            ws.resume()
+            sendSessionUpdate(voiceId: effectiveVoiceId, speed: effectiveSpeed, vadEnabled: vadEnabled)
+
+            await startAudioPipeline(generation: generation, enableMicCapture: micGranted)
+            guard generation == callGeneration else { return }
+            state = .listening
+            playChime(.connect)
+
+            timerTask = Task { [weak self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                    guard !Task.isCancelled else { break }
+                    self?.durationSeconds += 1
+                }
+            }
+
+            receiveTask = Task { [weak self] in
+                await self?.receiveLoop()
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+            state = .error
+        }
+    }
+
+    @discardableResult
+    public func stopCall(ending: String = "hung-up", recordReceipt: Bool = false, playChimeSound: Bool = true) -> VoiceCallReceipt? {
+        let wasActive = state != .idle && state != .ended
+        let endedAgentId = activeAgentId
+        let endedCallId = activeCallId
+        let startedAt = callStartedAtMs
+        let capturedTurns = recordedTurns
+        let capturedDurationMs = Double(durationSeconds) * 1000
+
+        callGeneration += 1
+        timerTask?.cancel()
+        timerTask = nil
+        simulatorLevelTask?.cancel()
+        simulatorLevelTask = nil
+        mp3MeterTask?.cancel()
+        mp3MeterTask = nil
+        receiveTask?.cancel()
+        receiveTask = nil
+        stopAudioSessionObservers()
+
+        if let ws = webSocket {
+            Task {
+                try? await ws.send(.string(#"{"type":"session.close"}"#))
+                ws.cancel(with: .normalClosure, reason: nil)
+            }
+        }
+        webSocket = nil
+
+        stopMP3Playback()
+        if let engine = audioEngine {
+            let box = AudioPipelineBox(engine: engine, player: playerNode, speakerMixer: speakerMixerNode)
+            audioEngine = nil
+            playerNode = nil
+            speakerMixerNode = nil
+            Task.detached(priority: .utility) {
+                box.stop()
+            }
+        } else {
+            playerNode?.stop()
+            playerNode = nil
+            speakerMixerNode = nil
+        }
+        inputLevel = 0
+        outputLevel = 0
+        speakerWaveformBins = Array(repeating: 0, count: 12)
+        rmsHistory = Array(repeating: 0, count: 18)
+        hasUncommittedSpeech = false
+        isAudioInterrupted = false
+        vad.reset()
+        resetAudioTurnTracking()
+
+        if state != .idle {
+            state = .ended
+        }
+        if playChimeSound && wasActive {
+            playChime(.disconnect)
+        }
+
+        var completedReceipt: VoiceCallReceipt? = nil
+        if wasActive, let endedCallId, let startedAt, (capturedDurationMs > 0 || !capturedTurns.isEmpty || ending != "restarted") {
+            let endedAt = Date().timeIntervalSince1970 * 1000
+            let effectiveDuration = max(capturedDurationMs, max(0, endedAt - startedAt))
+            let receipt = VoiceCallReceipt(
+                entryId: "local-call-\(endedCallId)",
+                callId: endedCallId,
+                durationMs: effectiveDuration,
+                startedAtMs: startedAt,
+                endedAtMs: endedAt,
+                ending: ending,
+                summary: nil,
+                turns: capturedTurns
+            )
+            lastCompletedReceipt = receipt
+            completedReceipt = receipt
+
+            if recordReceipt, let endedAgentId {
+                let client = http
+                Task {
+                    _ = try? await client.recordVoiceCall(
+                        agentId: endedAgentId,
+                        callId: endedCallId,
+                        startedAtMs: startedAt,
+                        endedAtMs: endedAt,
+                        durationMs: effectiveDuration,
+                        turns: capturedTurns,
+                        summary: nil,
+                        ending: ending
+                    )
+                }
+            }
+        }
+        return completedReceipt
+    }
+
+    public func recordCallReceipt(agentId: String, ending: String? = "hung-up", summary: String? = nil) async -> RecordVoiceCallResponse? {
+        let endedAt = Date().timeIntervalSince1970 * 1000
+        let startedAt = callStartedAtMs ?? (endedAt - Double(durationSeconds) * 1000)
+        let durationMs = max(Double(durationSeconds) * 1000, max(0, endedAt - startedAt))
+        return try? await http.recordVoiceCall(
+            agentId: agentId,
+            callId: activeCallId,
+            startedAtMs: startedAt,
+            endedAtMs: endedAt,
+            durationMs: durationMs,
+            turns: recordedTurns,
+            summary: summary,
+            ending: ending
+        )
+    }
+
+    public func toggleMute() {
+        isMuted.toggle()
+        if isMuted {
+            inputLevel = 0
+            vad.reset()
+        }
+    }
+
+    public func refreshAvailableAudioRoutes() {
+#if os(iOS) && !targetEnvironment(simulator)
+        let inputs = AVAudioSession.sharedInstance().availableInputs ?? []
+        hasBluetoothAudio = inputs.contains { port in
+            port.portType == .bluetoothHFP || port.portType == .bluetoothLE || port.portType == .bluetoothA2DP
+        }
+#else
+        hasBluetoothAudio = false
+#endif
+    }
+
+    public func cycleAudioRoute() {
+        refreshAvailableAudioRoutes()
+        let next: VoiceOutputRoute
+        switch outputRoute {
+        case .speaker:
+            next = hasBluetoothAudio ? .bluetooth : .earpiece
+        case .bluetooth:
+            next = .earpiece
+        case .earpiece:
+            next = .speaker
+        }
+        applyAudioRoute(next)
+    }
+
+    public func applyAudioRoute(_ route: VoiceOutputRoute) {
+        outputRoute = route
+        isSpeakerOn = (route == .speaker)
+        Task.detached(priority: .userInitiated) {
+            try? Self.configureAudioSessionOffMain(route: route)
+        }
+    }
+
+    public func toggleSpeaker() {
+        applyAudioRoute(isSpeakerOn ? .earpiece : .speaker)
+    }
+
+    public func applyOutputRoute(speaker: Bool) {
+        applyAudioRoute(speaker ? .speaker : .earpiece)
+    }
+
+    /// Converts scheduled/played 24kHz PCM16 byte count into milliseconds.
+    public static func audioEndMs(fromPCM16Bytes bytes: Int, sampleRate: Double = 24_000, channels: Int = 1) -> Int {
+        guard bytes > 0, sampleRate > 0, channels > 0 else { return 0 }
+        let bytesPerSample = MemoryLayout<Int16>.size * channels
+        let samples = Double(bytes) / Double(bytesPerSample)
+        return max(0, Int((samples / sampleRate * 1000.0).rounded()))
+    }
+
+    public func currentPlayedAudioEndMs() -> Int {
+        if let simulated = simulatedPlayedBytesForTesting {
+            let simulatedMs = Self.audioEndMs(fromPCM16Bytes: simulated)
+            let maxMs = Self.audioEndMs(fromPCM16Bytes: scheduledAudioBytesForItem)
+            return maxMs > 0 ? min(simulatedMs, maxMs) : simulatedMs
+        }
+        if let mp3Player {
+            return max(0, Int((mp3Player.currentTime * 1000.0).rounded()))
+        }
+        if let player = playerNode,
+           let nodeTime = player.lastRenderTime,
+           let playerTime = player.playerTime(forNodeTime: nodeTime),
+           playerTime.sampleRate > 0 {
+            let playedFrames = max(0, playerTime.sampleTime - playedSampleFramesBase)
+            let playedMs = max(0, Int((Double(playedFrames) / playerTime.sampleRate * 1000.0).rounded()))
+            let maxMs = Self.audioEndMs(fromPCM16Bytes: scheduledAudioBytesForItem)
+            return maxMs > 0 ? min(playedMs, maxMs) : playedMs
+        }
+        if let started = playbackStartedAt {
+            let elapsedMs = max(0, Int((Date().timeIntervalSince(started) * 1000.0).rounded()))
+            let maxMs = Self.audioEndMs(fromPCM16Bytes: scheduledAudioBytesForItem)
+            return maxMs > 0 ? min(elapsedMs, maxMs) : elapsedMs
+        }
+        return 0
+    }
+
+    public func interruptAssistant() {
+        // 1. Capture item metadata & real played audio_end_ms BEFORE stopping playback.
+        let playedMs = currentPlayedAudioEndMs()
+        let itemId = currentResponseAudioItemId
+        let contentIndex = currentContentIndex
+        commitPendingBotTranscriptIfNeeded()
+
+        // 2. Send response.cancel + conversation.item.truncate BEFORE stopping audio playback.
+        sendEvent(["type": "response.cancel"])
+        if let itemId, !itemId.isEmpty {
+            sendJSONPayload([
+                "type": "conversation.item.truncate",
+                "item_id": itemId,
+                "content_index": contentIndex,
+                "audio_end_ms": playedMs,
+            ])
+        }
+
+        // 3. Stop audio playback and reset playback counters.
+        stopPlaybackForBargeIn()
+        state = .listening
+    }
+
+    private func stopPlaybackForBargeIn() {
+        stopMP3Playback()
+        if let player = playerNode {
+            if let nodeTime = player.lastRenderTime,
+               let playerTime = player.playerTime(forNodeTime: nodeTime) {
+                playedSampleFramesBase = playerTime.sampleTime
+            } else {
+                playedSampleFramesBase = 0
+            }
+            player.stop()
+            player.play()
+        }
+        resetAudioTurnTracking()
+        outputLevel = 0
+        speakerWaveformBins = Array(repeating: 0, count: 12)
+        rmsHistory = Array(repeating: 0, count: 18)
+        hasUncommittedSpeech = false
+        onPlaybackStoppedForTesting?()
+    }
+
+    private func resetAudioTurnTracking() {
+        currentResponseAudioItemId = nil
+        currentContentIndex = 0
+        scheduledAudioBytesForItem = 0
+        playbackStartedAt = nil
+        pendingPCMBufferCount = 0
+        responseDoneReceivedForItem = false
+    }
+
+    private func commitPendingBotTranscriptIfNeeded() {
+        guard !recordedAssistantTurnForResponse else { return }
+        let clean = botTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        recordedAssistantTurnForResponse = true
+        if let last = recordedTurns.last,
+           last.speaker.lowercased() == "assistant",
+           last.text.trimmingCharacters(in: .whitespacesAndNewlines) == clean {
+            return
+        }
+        let nowMs = Date().timeIntervalSince1970 * 1000
+        recordedTurns.append(VoiceCallTurn(id: "a-\(recordedTurns.count)", speaker: "assistant", text: clean, atMs: nowMs))
+    }
+
+    private func sendPlaybackDoneIfNeeded() {
+        if let itemId = currentResponseAudioItemId, !itemId.isEmpty {
+            sendJSONPayload([
+                "type": "response.playback.done",
+                "item_id": itemId,
+            ])
+        }
+    }
+
+    /// Sends a live text turn over the active Realtime Voice WebSocket (`conversation.item.create` + `response.create`)
+    /// so messages typed/spoken during the call stream directly into the visible chat conversation.
+    public func sendVoiceTextTurn(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        userTranscript = trimmed
+        botTranscript = ""
+        let nowMs = Date().timeIntervalSince1970 * 1000
+        recordedTurns.append(VoiceCallTurn(id: "u-\(recordedTurns.count)", speaker: "user", text: trimmed, atMs: nowMs))
+        let itemPayload: [String: Any] = [
+            "type": "conversation.item.create",
+            "item": [
+                "type": "message",
+                "role": "user",
+                "content": [
+                    [
+                        "type": "input_text",
+                        "text": trimmed,
+                    ]
+                ],
+            ],
+        ]
+        sendJSONPayload(itemPayload)
+        sendJSONPayload(["type": "response.create"])
+    }
+
+    private static let levelThrottleNs: UInt64 = 50_000_000 // <=20Hz
+    private static let levelEpsilon: Float = 0.015
+    private var lastInputLevelUpdateNs: UInt64 = 0
+    private var lastOutputLevelUpdateNs: UInt64 = 0
+
+    private func pushRMSSample(_ value: Float) {
+        let clamped = max(0, min(1, value))
+        var next = rmsHistory
+        if next.count >= 18 {
+            next.removeFirst(next.count - 17)
+        }
+        next.append(clamped)
+        rmsHistory = next
+    }
+
+    private func setInputLevelThrottled(_ next: Float, force: Bool = false) {
+        let clamped = max(0, min(1, next))
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        if !force {
+            if nowNs &- lastInputLevelUpdateNs < Self.levelThrottleNs { return }
+            if abs(clamped - inputLevel) <= Self.levelEpsilon { return }
+        } else if clamped == inputLevel {
+            return
+        }
+        lastInputLevelUpdateNs = nowNs
+        inputLevel = clamped
+        if state != .botSpeaking {
+            pushRMSSample(clamped)
+        }
+    }
+
+    private func setOutputLevelThrottled(_ next: Float, bins: [Float], force: Bool = false) {
+        let clamped = max(0, min(1, next))
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        if !force {
+            if nowNs &- lastOutputLevelUpdateNs < Self.levelThrottleNs { return }
+            if abs(clamped - outputLevel) <= Self.levelEpsilon { return }
+        } else if clamped == outputLevel && bins == speakerWaveformBins {
+            return
+        }
+        lastOutputLevelUpdateNs = nowNs
+        outputLevel = clamped
+        speakerWaveformBins = bins
+        if state == .botSpeaking || clamped > 0.02 {
+            pushRMSSample(clamped)
+        }
+    }
+
+    /// Testable entry point for feeding mic RMS levels into the client silence VAD state machine.
+    @discardableResult
+    func processInputAudioLevel(_ rms: Float, nowMs: Double = Date().timeIntervalSince1970 * 1000) -> ClientSilenceVADStateMachine.Action {
+        let clampedRms = isMuted ? 0 : rms
+        setInputLevelThrottled(clampedRms, force: clampedRms == 0)
+        let action = vad.process(
+            rms: clampedRms,
+            nowMs: nowMs,
+            isMuted: isMuted,
+            isBotSpeaking: state == .botSpeaking
+        )
+        switch action {
+        case .none:
+            break
+        case .speechStarted:
+            hasUncommittedSpeech = true
+            if state == .listening {
+                state = .userSpeaking
+            }
+        case .bargeIn:
+            hasUncommittedSpeech = true
+            interruptAssistant()
+            state = .userSpeaking
+        case .commitSilence:
+            hasUncommittedSpeech = false
+            sendEvent(["type": "input_audio_buffer.commit"])
+            if state == .userSpeaking {
+                state = .listening
+            }
+        }
+        return action
+    }
+
+    /// Testable entry point for feeding inbound Realtime JSON events.
+    func processServerEventJSON(_ text: String) {
+        handleServerJSON(text)
+    }
+
+    /// Testable entry point for audio session interruption events.
+    func handleAudioInterruption(began: Bool, shouldResume: Bool) {
+        if began {
+            isAudioInterrupted = true
+            playerNode?.pause()
+            mp3Player?.pause()
+        } else {
+            isAudioInterrupted = false
+            guard shouldResume, isCallActive else { return }
+            let speaker = isSpeakerOn
+            Task.detached(priority: .userInitiated) {
+                try? Self.configureAudioSessionOffMain(speaker: speaker)
+            }
+            if let engine = audioEngine, !engine.isRunning {
+                try? engine.start()
+            }
+            playerNode?.play()
+            mp3Player?.play()
+        }
+    }
+
+    /// Testable entry point for audio route change events.
+    func handleAudioRouteChange(outputsContainSpeaker: Bool) {
+        isSpeakerOn = outputsContainSpeaker
+        outputRoute = outputsContainSpeaker ? .speaker : .earpiece
+        if isCallActive, let engine = audioEngine, !engine.isRunning {
+            try? engine.start()
+            playerNode?.play()
+        }
+    }
+
+    // MARK: - Private Audio + WebSocket
+
+    private func resolveWebSocketURL(_ raw: String) -> URL? {
+        if let url = URL(string: raw), url.scheme == "ws" || url.scheme == "wss" {
+            return url
+        }
+        return nil
+    }
+
+    private func playChime(_ kind: VoiceCallChimeKind) {
+        let wav = VoiceCallToneSynthesizer.synthesizeWAV(kind: kind)
+        guard let player = try? AVAudioPlayer(data: wav) else { return }
+        player.volume = 0.65
+        player.prepareToPlay()
+        chimePlayer = player
+        player.play()
+    }
+
+    private func startAudioSessionObservers() {
+        stopAudioSessionObservers()
+#if os(iOS)
+        let center = NotificationCenter.default
+        let intToken = center.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] notification in
+            let typeRaw = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+            let optionsRaw = notification.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+            let began = (typeRaw == AVAudioSession.InterruptionType.began.rawValue)
+            let shouldResume = AVAudioSession.InterruptionOptions(rawValue: optionsRaw).contains(.shouldResume)
+            Task { @MainActor [weak self] in
+                self?.handleAudioInterruption(began: began, shouldResume: shouldResume)
+            }
+        }
+        observerBag.add(intToken)
+
+        let routeToken = center.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
+            let hasSpeaker = outputs.contains { $0.portType == .builtInSpeaker }
+            Task { @MainActor [weak self] in
+                self?.handleAudioRouteChange(outputsContainSpeaker: hasSpeaker)
+            }
+        }
+        observerBag.add(routeToken)
+#endif
+    }
+
+    private func stopAudioSessionObservers() {
+        observerBag.clear()
+    }
+
+    private nonisolated static func ensureMicrophonePermission() async -> Bool {
+#if os(iOS) && !targetEnvironment(simulator)
+        if #available(iOS 17.0, *) {
+            switch AVAudioApplication.shared.recordPermission {
+            case .granted:
+                return true
+            case .denied:
+                return false
+            case .undetermined:
+                return await AVAudioApplication.requestRecordPermission()
+            @unknown default:
+                return false
+            }
+        } else {
+            return await withCheckedContinuation { continuation in
+                AVAudioSession.sharedInstance().requestRecordPermission { granted in
+                    continuation.resume(returning: granted)
+                }
+            }
+        }
+#else
+        return false
+#endif
+    }
+
+    private nonisolated static func configureAudioSessionOffMain(speaker: Bool) throws {
+        try configureAudioSessionOffMain(route: speaker ? .speaker : .earpiece)
+    }
+
+    private nonisolated static func configureAudioSessionOffMain(route: VoiceOutputRoute) throws {
+#if os(iOS) && !targetEnvironment(simulator)
+        let session = AVAudioSession.sharedInstance()
+        var options: AVAudioSession.CategoryOptions = [.allowBluetoothHFP, .allowBluetoothA2DP]
+        if route == .speaker { options.insert(.defaultToSpeaker) }
+        try session.setCategory(.playAndRecord, mode: .voiceChat, options: options)
+        try? session.setPreferredSampleRate(24_000)
+        try session.setActive(true)
+        if route == .bluetooth {
+            if let bt = (session.availableInputs ?? []).first(where: {
+                $0.portType == .bluetoothHFP || $0.portType == .bluetoothLE || $0.portType == .bluetoothA2DP
+            }) {
+                try? session.setPreferredInput(bt)
+            }
+            try? session.overrideOutputAudioPort(.none)
+        } else {
+            try? session.setPreferredInput(nil)
+            try? session.overrideOutputAudioPort(route == .speaker ? .speaker : .none)
+        }
+#endif
+    }
+
+    private func startAudioPipeline(generation: Int, enableMicCapture: Bool = true) async {
+#if targetEnvironment(simulator)
+        // iOS Simulator CoreAudio HAL hangs/SIGABRTs on AURemoteIO/AVAudioEngine initialization.
+        // Keep the realtime WebSocket active and gently animate mic input levels when unmuted.
+        simulatorLevelTask?.cancel()
+        simulatorLevelTask = Task { [weak self] in
+            var phase: Double = 0
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 120_000_000)
+                guard !Task.isCancelled, let self, self.callGeneration == generation else { break }
+                if self.isMuted || self.state == .botSpeaking || self.state == .ended || self.state == .idle {
+                    self.setInputLevelThrottled(0, force: true)
+                } else {
+                    phase += 0.45
+                    let pulse = 0.14 + 0.16 * abs(sin(phase)) + 0.06 * abs(sin(phase * 2.3))
+                    self.setInputLevelThrottled(Float(pulse))
+                }
+            }
+        }
+#else
+        let speaker = isSpeakerOn
+        let onInputBuffer: @Sendable (Float, Data?) -> Void = { [weak self] rms, pcmData in
+            guard let engine = self else { return }
+            Task { @MainActor in
+                guard engine.callGeneration == generation else { return }
+                engine.processInputAudioLevel(rms)
+                if !engine.isMuted, let pcmData, !pcmData.isEmpty {
+                    let b64 = pcmData.base64EncodedString()
+                    engine.sendEvent(["type": "input_audio_buffer.append", "audio": b64])
+                }
+            }
+        }
+        let onSpeakerRMS: @Sendable (Float, [Float]) -> Void = { [weak self] rms, bins in
+            guard let engine = self else { return }
+            Task { @MainActor in
+                guard engine.callGeneration == generation else { return }
+                if engine.state == .botSpeaking || rms > 0.01 {
+                    engine.setOutputLevelThrottled(rms, bins: bins)
+                }
+            }
+        }
+        let pipeline = await Task.detached(priority: .userInitiated) { () -> AudioPipelineBox? in
+            do {
+                try Self.configureAudioSessionOffMain(speaker: speaker)
+                return try Self.buildAndStartAudioPipeline(
+                    enableMicCapture: enableMicCapture,
+                    onInputBuffer: onInputBuffer,
+                    onSpeakerRMS: onSpeakerRMS
+                )
+            } catch {
+                // Retry playback-only graph if voice-chat mic input setup fails on device.
+                return try? Self.buildAndStartAudioPipeline(
+                    enableMicCapture: false,
+                    onInputBuffer: onInputBuffer,
+                    onSpeakerRMS: onSpeakerRMS
+                )
+            }
+        }.value
+
+        guard let pipeline else { return }
+        guard generation == callGeneration else {
+            Task.detached(priority: .utility) {
+                pipeline.stop()
+            }
+            return
+        }
+        self.audioEngine = pipeline.engine
+        self.playerNode = pipeline.player
+        self.speakerMixerNode = pipeline.speakerMixer
+#endif
+    }
+
+    private nonisolated static func buildAndStartAudioPipeline(
+        enableMicCapture: Bool = true,
+        onInputBuffer: @escaping @Sendable (Float, Data?) -> Void,
+        onSpeakerRMS: @escaping @Sendable (Float, [Float]) -> Void
+    ) throws -> AudioPipelineBox {
+        let pcmFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 24_000, channels: 1, interleaved: true)!
+        let playbackFloatFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 24_000, channels: 1, interleaved: false)!
+
+        let engine = AVAudioEngine()
+        let player = AVAudioPlayerNode()
+        let speakerMixer = AVAudioMixerNode()
+        engine.attach(player)
+        engine.attach(speakerMixer)
+        engine.connect(player, to: speakerMixer, format: playbackFloatFormat)
+        // Pass nil so CoreAudio automatically adapts 24kHz float mixer output to hardware rate (e.g. 48kHz).
+        engine.connect(speakerMixer, to: engine.mainMixerNode, format: nil)
+
+        speakerMixer.installTap(onBus: 0, bufferSize: 1024, format: nil) { buffer, _ in
+            let (rms, bins) = Self.floatBufferWaveform(buffer: buffer, binCount: 12)
+            onSpeakerRMS(rms, bins)
+        }
+
+        if enableMicCapture {
+            let inputNode = engine.inputNode
+#if os(iOS) && !targetEnvironment(simulator)
+            try? inputNode.setVoiceProcessingEnabled(true)
+#endif
+            let hwFormat = inputNode.outputFormat(forBus: 0)
+            if hwFormat.sampleRate > 0 && hwFormat.channelCount > 0 {
+                let converter = AVAudioConverter(from: hwFormat, to: pcmFormat)
+                inputNode.installTap(onBus: 0, bufferSize: 2400, format: hwFormat) { buffer, _ in
+                    let rms = Self.rmsLevel(buffer: buffer)
+                    let pcmData = Self.convertToPCM16(buffer: buffer, converter: converter, targetFormat: pcmFormat)
+                    onInputBuffer(rms, pcmData)
+                }
+            }
+        }
+
+        engine.prepare()
+        try engine.start()
+        player.play()
+        return AudioPipelineBox(engine: engine, player: player, speakerMixer: speakerMixer)
+    }
+
+    private func receiveLoop() async {
+        guard let ws = webSocket else { return }
+        while !Task.isCancelled {
+            do {
+                let message = try await ws.receive()
+                switch message {
+                case .string(let text):
+                    handleServerJSON(text)
+                case .data:
+                    errorMessage = L10n.t("收到非法的二进制音频帧", "Received invalid binary frame")
+                    state = .error
+                    return
+                @unknown default:
+                    break
+                }
+            } catch {
+                if !Task.isCancelled && state != .ended {
+                    errorMessage = error.localizedDescription
+                    state = .error
+                }
+                return
+            }
+        }
+    }
+
+    func setCallIdentityForTesting(agentId: String, callId: String, state: VoiceCallState = .listening) {
+        self.activeAgentId = agentId
+        self.activeCallId = callId
+        self.state = state
+    }
+
+    func handleServerJSON(_ text: String) {
+        guard let data = text.data(using: .utf8), let json = try? JSONValue.decode(data) else { return }
+        let type = json["type"]?.string ?? ""
+        switch type {
+        case "input_audio_buffer.speech_started":
+            hasUncommittedSpeech = true
+            if state == .botSpeaking {
+                interruptAssistant()
+            }
+            userTranscript = ""
+            state = .userSpeaking
+        case "input_audio_buffer.speech_stopped":
+            hasUncommittedSpeech = false
+            if state == .userSpeaking {
+                state = .listening
+            }
+        case "input_audio_buffer.committed":
+            hasUncommittedSpeech = false
+        case "voice.transferred":
+            let note = json["message"]?.text ?? json["summary"]?.text ?? json["reason"]?.text
+            if let note, !note.isEmpty {
+                let nowMs = Date().timeIntervalSince1970 * 1000
+                recordedTurns.append(VoiceCallTurn(id: "sys-\(recordedTurns.count)", speaker: "assistant", text: note, atMs: nowMs))
+            }
+        case "conversation.item.input_audio_transcription.delta":
+            if let delta = json["delta"]?.string, !delta.isEmpty {
+                userTranscript += delta
+            }
+        case "conversation.item.input_audio_transcription.completed":
+            if let t = json["transcript"]?.text {
+                userTranscript = t
+                let nowMs = Date().timeIntervalSince1970 * 1000
+                recordedTurns.append(VoiceCallTurn(id: "u-\(recordedTurns.count)", speaker: "user", text: t, atMs: nowMs))
+            }
+        case "response.created":
+            commitPendingBotTranscriptIfNeeded()
+            botTranscript = ""
+            receivedAudioForResponse = false
+            recordedAssistantTurnForResponse = false
+            resetAudioTurnTracking()
+        case "response.output_item.added":
+            if let itemId = json["item"]?["id"]?.text ?? json["item_id"]?.text ?? json["itemId"]?.text {
+                currentResponseAudioItemId = itemId
+            }
+        case "response.content_part.added":
+            if let itemId = json["item_id"]?.text ?? json["itemId"]?.text {
+                currentResponseAudioItemId = itemId
+            }
+            if let idx = json["content_index"]?.int {
+                currentContentIndex = idx
+            }
+        case "response.audio_transcript.delta", "response.output_audio_transcript.delta", "response.text.delta":
+            if let itemId = json["item_id"]?.text ?? json["itemId"]?.text, currentResponseAudioItemId == nil {
+                currentResponseAudioItemId = itemId
+            }
+            if let delta = json["delta"]?.string {
+                botTranscript += delta
+            }
+        case "response.audio_transcript.done", "response.output_audio_transcript.done", "response.text.done":
+            if let t = json["transcript"]?.text ?? json["text"]?.text, !t.isEmpty {
+                botTranscript = t
+            }
+            commitPendingBotTranscriptIfNeeded()
+        case "response.audio.delta", "response.output_audio.delta":
+            if let itemId = json["item_id"]?.text ?? json["itemId"]?.text {
+                currentResponseAudioItemId = itemId
+            }
+            if let idx = json["content_index"]?.int {
+                currentContentIndex = idx
+            }
+            if let b64 = json["delta"]?.string ?? json["audio"]?.string,
+               let pcm = Data(base64Encoded: b64),
+               !pcm.isEmpty {
+                receivedAudioForResponse = true
+                state = .botSpeaking
+                enqueuePCM16Playback(pcm)
+            }
+        case "response.audio.mp3":
+            if let itemId = json["item_id"]?.text ?? json["itemId"]?.text {
+                currentResponseAudioItemId = itemId
+            }
+            if let b64 = json["audio"]?.string ?? json["delta"]?.string ?? json["mp3"]?.string ?? json["data"]?.string,
+               let mp3Data = Data(base64Encoded: b64),
+               !mp3Data.isEmpty {
+                receivedAudioForResponse = true
+                state = .botSpeaking
+                playMP3ResponseAudio(mp3Data)
+            }
+        case "response.done":
+            commitPendingBotTranscriptIfNeeded()
+            responseDoneReceivedForItem = true
+            responseCompletedNonce += 1
+            let audioStillPlaying = !mp3Queue.isEmpty || mp3Player != nil || activeMP3DataForTesting != nil || pendingPCMBufferCount > 0
+            if !audioStillPlaying {
+                outputLevel = 0
+                speakerWaveformBins = Array(repeating: 0, count: 12)
+        rmsHistory = Array(repeating: 0, count: 18)
+        hasUncommittedSpeech = false
+                sendPlaybackDoneIfNeeded()
+                if state != .ended && state != .idle && state != .error {
+                    state = .listening
+                }
+            }
+        case "response.cancelled", "output_audio_buffer.stopped":
+            commitPendingBotTranscriptIfNeeded()
+            outputLevel = 0
+            speakerWaveformBins = Array(repeating: 0, count: 12)
+        rmsHistory = Array(repeating: 0, count: 18)
+        hasUncommittedSpeech = false
+            if state == .botSpeaking {
+                state = .listening
+            }
+        case "error":
+            errorMessage = json["error"]?["message"]?.text ?? L10n.t("语音通话发生错误", "Voice call error")
+            state = .error
+        default:
+            break
+        }
+    }
+
+    private func playMP3ResponseAudio(_ data: Data) {
+        enqueueMP3ResponseAudio(data)
+    }
+
+    private func enqueueMP3ResponseAudio(_ data: Data) {
+        guard !data.isEmpty else { return }
+        mp3Queue.append(data)
+        if mp3Player == nil && activeMP3DataForTesting == nil {
+            playNextMP3FromQueue()
+        }
+    }
+
+    func finishCurrentMP3ChunkForTesting() {
+        handleMP3ChunkDidFinish()
+    }
+
+    private func playNextMP3FromQueue() {
+        guard !mp3Queue.isEmpty else {
+            activeMP3DataForTesting = nil
+            outputLevel = 0
+            speakerWaveformBins = Array(repeating: 0, count: 12)
+        rmsHistory = Array(repeating: 0, count: 18)
+        hasUncommittedSpeech = false
+            if responseDoneReceivedForItem {
+                sendPlaybackDoneIfNeeded()
+            }
+            if state == .botSpeaking {
+                state = .listening
+            }
+            return
+        }
+        let nextData = mp3Queue.removeFirst()
+        if let factory = mp3PlaybackFactoryForTesting {
+            activeMP3DataForTesting = nextData
+            if !factory(nextData) {
+                activeMP3DataForTesting = nil
+                playNextMP3FromQueue()
+            }
+            return
+        }
+        guard let player = try? AVAudioPlayer(data: nextData) else {
+            playNextMP3FromQueue()
+            return
+        }
+        let bridge = VoiceAudioPlayerDelegateBridge()
+        bridge.onFinished = { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.handleMP3ChunkDidFinish()
+            }
+        }
+        player.isMeteringEnabled = true
+        player.delegate = bridge
+        player.prepareToPlay()
+        self.mp3Player = player
+        self.mp3PlayerDelegate = bridge
+        if self.playbackStartedAt == nil {
+            self.playbackStartedAt = Date()
+        }
+        player.play()
+
+        mp3MeterTask?.cancel()
+        mp3MeterTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 60_000_000)
+                guard !Task.isCancelled, let self, let p = self.mp3Player, p.isPlaying else { break }
+                p.updateMeters()
+                let db = p.averagePower(forChannel: 0)
+                let norm = max(0.0, min(1.0, (db + 50.0) / 46.0))
+                self.setOutputLevelThrottled(norm, bins: Self.spreadScalarIntoBins(norm, count: 12, phase: p.currentTime * 9.0))
+            }
+        }
+    }
+
+    private func handleMP3ChunkDidFinish() {
+        mp3MeterTask?.cancel()
+        mp3MeterTask = nil
+        mp3Player?.delegate = nil
+        mp3Player = nil
+        mp3PlayerDelegate = nil
+        activeMP3DataForTesting = nil
+        playNextMP3FromQueue()
+    }
+
+    private func stopMP3Playback() {
+        mp3Queue.removeAll()
+        activeMP3DataForTesting = nil
+        mp3MeterTask?.cancel()
+        mp3MeterTask = nil
+        mp3Player?.delegate = nil
+        mp3Player?.stop()
+        mp3Player = nil
+        mp3PlayerDelegate = nil
+    }
+
+    public func transferCall(toAgentId: String, reason: String? = nil) async -> Bool {
+        guard let fromAgentId = activeAgentId, !fromAgentId.isEmpty,
+              let callId = activeCallId, !callId.isEmpty,
+              !toAgentId.isEmpty else {
+            return false
+        }
+        do {
+            _ = try await http.transferVoiceCall(
+                callId: callId,
+                fromAgentId: fromAgentId,
+                toAgentId: toAgentId,
+                reason: reason,
+                turns: recordedTurns
+            )
+            stopPlaybackForBargeIn()
+            activeAgentId = toAgentId
+            if state == .botSpeaking || state == .userSpeaking {
+                state = .listening
+            }
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    private func enqueuePCM16Playback(_ pcm16Data: Data) {
+        let sampleCount = pcm16Data.count / MemoryLayout<Int16>.size
+        guard sampleCount > 0 else { return }
+        if playbackStartedAt == nil {
+            playbackStartedAt = Date()
+        }
+        scheduledAudioBytesForItem += pcm16Data.count
+
+        let (rms, bins) = Self.pcm16Waveform(data: pcm16Data, binCount: 12)
+
+        guard let player = playerNode,
+              let buffer = AVAudioPCMBuffer(pcmFormat: playbackFloatFormat, frameCapacity: AVAudioFrameCount(sampleCount)),
+              let floatData = buffer.floatChannelData?[0] else {
+            setOutputLevelThrottled(rms, bins: bins)
+            return
+        }
+        buffer.frameLength = AVAudioFrameCount(sampleCount)
+
+        pcm16Data.withUnsafeBytes { raw in
+            let samples = raw.bindMemory(to: Int16.self)
+            for i in 0..<sampleCount {
+                floatData[i] = Float(Int16(littleEndian: samples[i])) / 32768.0
+            }
+        }
+        if let eng = audioEngine, !eng.isRunning {
+            try? eng.start()
+        }
+        if !player.isPlaying {
+            player.play()
+        }
+        if speakerMixerNode == nil {
+            setOutputLevelThrottled(rms, bins: bins)
+        }
+        pendingPCMBufferCount += 1
+        let gen = callGeneration
+        player.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.callGeneration == gen else { return }
+                self.pendingPCMBufferCount = max(0, self.pendingPCMBufferCount - 1)
+                if self.pendingPCMBufferCount == 0 && self.responseDoneReceivedForItem {
+                    self.outputLevel = 0
+                    self.speakerWaveformBins = Array(repeating: 0, count: 12)
+                    self.sendPlaybackDoneIfNeeded()
+                    if self.state == .botSpeaking {
+                        self.state = .listening
+                    }
+                }
+            }
+        }
+    }
+
+    private func sendEvent(_ dict: [String: String]) {
+        sendJSONPayload(dict)
+    }
+
+    private func sendJSONPayload(_ dict: [String: Any]) {
+        onOutboundEventForTesting?(dict)
+        guard let ws = webSocket,
+              let data = try? JSONSerialization.data(withJSONObject: dict),
+              let text = String(data: data, encoding: .utf8) else { return }
+        Task {
+            try? await ws.send(.string(text))
+        }
+    }
+
+    private nonisolated static func pcm16Waveform(data: Data, binCount: Int) -> (Float, [Float]) {
+        let sampleCount = data.count / MemoryLayout<Int16>.size
+        guard sampleCount > 0, binCount > 0 else {
+            return (0, Array(repeating: 0, count: max(1, binCount)))
+        }
+        var sumSquares: Float = 0
+        var bins = Array(repeating: Float(0), count: binCount)
+        let stride = max(1, sampleCount / binCount)
+        data.withUnsafeBytes { raw in
+            let samples = raw.bindMemory(to: Int16.self)
+            for b in 0..<binCount {
+                let start = b * stride
+                let end = (b == binCount - 1) ? sampleCount : min(sampleCount, start + stride)
+                guard start < end else { continue }
+                var binSum: Float = 0
+                for i in start..<end {
+                    let s = Float(Int16(littleEndian: samples[i])) / 32768.0
+                    binSum += s * s
+                    sumSquares += s * s
+                }
+                let binRms = sqrt(binSum / Float(end - start))
+                bins[b] = min(1.0, binRms * 3.5)
+            }
+        }
+        let overall = min(1.0, sqrt(sumSquares / Float(sampleCount)) * 3.5)
+        return (overall, bins)
+    }
+
+    private nonisolated static func floatBufferWaveform(buffer: AVAudioPCMBuffer, binCount: Int) -> (Float, [Float]) {
+        guard let ch = buffer.floatChannelData?[0], buffer.frameLength > 0, binCount > 0 else {
+            return (0, Array(repeating: 0, count: max(1, binCount)))
+        }
+        let count = Int(buffer.frameLength)
+        var totalSum: Float = 0
+        var bins = Array(repeating: Float(0), count: binCount)
+        let stride = max(1, count / binCount)
+        for b in 0..<binCount {
+            let start = b * stride
+            let end = (b == binCount - 1) ? count : min(count, start + stride)
+            guard start < end else { continue }
+            var binSum: Float = 0
+            for i in start..<end {
+                let s = ch[i]
+                binSum += s * s
+                totalSum += s * s
+            }
+            bins[b] = min(1.0, sqrt(binSum / Float(end - start)) * 3.5)
+        }
+        let overall = min(1.0, sqrt(totalSum / Float(count)) * 3.5)
+        return (overall, bins)
+    }
+
+    private nonisolated static func spreadScalarIntoBins(_ level: Float, count: Int, phase: Double) -> [Float] {
+        guard count > 0 else { return [] }
+        return (0..<count).map { idx in
+            let mod = Float(0.65 + 0.35 * abs(sin(phase + Double(idx) * 0.72)))
+            return min(1.0, level * mod)
+        }
+    }
+
+    private nonisolated static func convertToPCM16(buffer: AVAudioPCMBuffer, converter: AVAudioConverter?, targetFormat: AVAudioFormat) -> Data? {
+        guard let converter else { return nil }
+        let ratio = targetFormat.sampleRate / buffer.format.sampleRate
+        let outFrames = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 32
+        guard let outBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outFrames) else { return nil }
+        nonisolated(unsafe) var consumed = false
+        let inputCopy = buffer
+        var err: NSError?
+        converter.convert(to: outBuffer, error: &err) { _, outStatus in
+            if consumed {
+                outStatus.pointee = .noDataNow
+                return nil
+            }
+            consumed = true
+            outStatus.pointee = .haveData
+            return inputCopy
+        }
+        guard err == nil, outBuffer.frameLength > 0, let ptr = outBuffer.int16ChannelData?[0] else { return nil }
+        return Data(bytes: ptr, count: Int(outBuffer.frameLength) * MemoryLayout<Int16>.size)
+    }
+
+    private nonisolated static func rmsLevel(buffer: AVAudioPCMBuffer) -> Float {
+        guard let ch = buffer.floatChannelData?[0], buffer.frameLength > 0 else { return 0 }
+        let count = Int(buffer.frameLength)
+        var sum: Float = 0
+        for i in 0..<count {
+            sum += ch[i] * ch[i]
+        }
+        return min(1.0, sqrt(sum / Float(count)) * 4.0)
+    }
+}
+
+// MARK: - Dictation WAV Recorder & TTS Player
+
+public enum DictationError: LocalizedError, Sendable {
+    case permissionDenied
+    case recorderUnavailable
+
+    public var errorDescription: String? {
+        switch self {
+        case .permissionDenied:
+            return L10n.t("请在系统设置中允许 RokBot 访问麦克风", "Please allow microphone access in Settings")
+        case .recorderUnavailable:
+            return L10n.t("无法启动语音录制", "Unable to start voice recording")
+        }
+    }
+}
+
+private final class TTSPlayerDelegateBridge: NSObject, AVAudioPlayerDelegate, @unchecked Sendable {
+    var onFinished: (@Sendable () -> Void)?
+
+    func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        onFinished?()
+    }
+
+    func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: (any Error)?) {
+        onFinished?()
+    }
+}
+
+@MainActor
+@Observable
+public final class AudioHelper {
+    public private(set) var isRecording: Bool = false
+    public private(set) var isDictationPaused: Bool = false
+    public private(set) var recordingLevel: Float = 0
+    public private(set) var recordingDurationSec: TimeInterval = 0
+    public private(set) var micPermissionDenied: Bool = false
+    public private(set) var isPlayingTTS: Bool = false
+    public private(set) var isTTSPaused: Bool = false
+    public private(set) var ttsLabel: String? = nil
+
+    private var recorder: AVAudioRecorder?
+    private var player: AVAudioPlayer?
+    private var playerDelegate: TTSPlayerDelegateBridge?
+    private var tempFileURL: URL?
+    private var meterTask: Task<Void, Never>?
+    private var recordingStartedAt: Date?
+    private var accumulatedRecordingSec: TimeInterval = 0
+
+    public init() {}
+
+    public func ensureMicrophonePermission() async -> Bool {
+#if os(iOS)
+        if #available(iOS 17.0, *) {
+            switch AVAudioApplication.shared.recordPermission {
+            case .granted:
+                micPermissionDenied = false
+                return true
+            case .denied:
+                micPermissionDenied = true
+                return false
+            case .undetermined:
+                let granted = await AVAudioApplication.requestRecordPermission()
+                micPermissionDenied = !granted
+                return granted
+            @unknown default:
+                return false
+            }
+        } else {
+            return await withCheckedContinuation { cont in
+                AVAudioSession.sharedInstance().requestRecordPermission { granted in
+                    Task { @MainActor in
+                        self.micPermissionDenied = !granted
+                    }
+                    cont.resume(returning: granted)
+                }
+            }
+        }
+#else
+        return true
+#endif
+    }
+
+    public func requestAndStartDictationRecording() async throws {
+        let granted = await ensureMicrophonePermission()
+        guard granted else {
+            throw DictationError.permissionDenied
+        }
+        try startDictationRecording()
+    }
+
+    public func startDictationRecording() throws {
+#if os(iOS)
+        let session = AVAudioSession.sharedInstance()
+        try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker])
+        try session.setActive(true)
+#endif
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("rokbot-dict-\(UUID().uuidString).wav")
+        let settings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVSampleRateKey: 16_000,
+            AVNumberOfChannelsKey: 1,
+            AVLinearPCMBitDepthKey: 16,
+            AVLinearPCMIsFloatKey: false,
+            AVLinearPCMIsBigEndianKey: false,
+        ]
+        let rec = try AVAudioRecorder(url: url, settings: settings)
+        rec.isMeteringEnabled = true
+        guard rec.record() else {
+            throw DictationError.recorderUnavailable
+        }
+        recorder = rec
+        tempFileURL = url
+        recordingStartedAt = Date()
+        accumulatedRecordingSec = 0
+        recordingDurationSec = 0
+        recordingLevel = 0
+        isDictationPaused = false
+        isRecording = true
+
+        startMeterLoop()
+    }
+
+    public func pauseDictationRecording() {
+        guard isRecording, !isDictationPaused, let recorder else { return }
+        if let started = recordingStartedAt {
+            accumulatedRecordingSec += Date().timeIntervalSince(started)
+        }
+        recordingStartedAt = nil
+        recorder.pause()
+        isDictationPaused = true
+        recordingLevel = 0
+        recordingDurationSec = accumulatedRecordingSec
+        meterTask?.cancel()
+        meterTask = nil
+    }
+
+    public func resumeDictationRecording() {
+        guard isRecording, isDictationPaused, let recorder else { return }
+        guard recorder.record() else { return }
+        recordingStartedAt = Date()
+        isDictationPaused = false
+        startMeterLoop()
+    }
+
+    private func startMeterLoop() {
+        meterTask?.cancel()
+        meterTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 60_000_000)
+                guard !Task.isCancelled, let self, let r = self.recorder, r.isRecording else { break }
+                r.updateMeters()
+                let db = r.averagePower(forChannel: 0)
+                let norm = max(0.0, min(1.0, (db + 52.0) / 48.0))
+                self.recordingLevel = norm
+                if let started = self.recordingStartedAt {
+                    self.recordingDurationSec = self.accumulatedRecordingSec + Date().timeIntervalSince(started)
+                }
+            }
+        }
+    }
+
+    public func snapshotDictationWavData() -> Data? {
+        guard isRecording, let url = tempFileURL else { return nil }
+        guard let raw = try? Data(contentsOf: url), raw.count > 44 else { return nil }
+        // Locate "data" chunk marker (0x64 0x61 0x74 0x61) or fall back to byte 44.
+        let dataMarker: [UInt8] = [0x64, 0x61, 0x74, 0x61]
+        var pcmOffset = 44
+        let searchEnd = min(raw.count - 8, 256)
+        if searchEnd > 12 {
+            for idx in 12..<searchEnd {
+                if raw[idx] == dataMarker[0] &&
+                    raw[idx + 1] == dataMarker[1] &&
+                    raw[idx + 2] == dataMarker[2] &&
+                    raw[idx + 3] == dataMarker[3] {
+                    pcmOffset = idx + 8
+                    break
+                }
+            }
+        }
+        guard raw.count > pcmOffset else { return nil }
+        let pcm = raw.subdata(in: pcmOffset..<raw.count)
+        guard pcm.count >= 8_000 else { return nil }
+
+        let sampleRate: UInt32 = 16_000
+        let channels: UInt16 = 1
+        let bitsPerSample: UInt16 = 16
+        let byteRate = sampleRate * UInt32(channels) * UInt32(bitsPerSample / 8)
+        let blockAlign = channels * (bitsPerSample / 8)
+        let dataSize = UInt32(pcm.count)
+        let riffSize = dataSize + 36
+
+        var header = Data(capacity: 44 + pcm.count)
+        header.append(contentsOf: [0x52, 0x49, 0x46, 0x46]) // RIFF
+        withUnsafeBytes(of: riffSize.littleEndian) { header.append(contentsOf: $0) }
+        header.append(contentsOf: [0x57, 0x41, 0x56, 0x45]) // WAVE
+        header.append(contentsOf: [0x66, 0x6D, 0x74, 0x20]) // fmt 
+        withUnsafeBytes(of: UInt32(16).littleEndian) { header.append(contentsOf: $0) }
+        withUnsafeBytes(of: UInt16(1).littleEndian) { header.append(contentsOf: $0) }
+        withUnsafeBytes(of: channels.littleEndian) { header.append(contentsOf: $0) }
+        withUnsafeBytes(of: sampleRate.littleEndian) { header.append(contentsOf: $0) }
+        withUnsafeBytes(of: byteRate.littleEndian) { header.append(contentsOf: $0) }
+        withUnsafeBytes(of: blockAlign.littleEndian) { header.append(contentsOf: $0) }
+        withUnsafeBytes(of: bitsPerSample.littleEndian) { header.append(contentsOf: $0) }
+        header.append(contentsOf: [0x64, 0x61, 0x74, 0x61]) // data
+        withUnsafeBytes(of: dataSize.littleEndian) { header.append(contentsOf: $0) }
+        header.append(pcm)
+        return header
+    }
+
+    public func stopDictationRecording() -> Data? {
+        meterTask?.cancel()
+        meterTask = nil
+        recorder?.stop()
+        recorder = nil
+        isRecording = false
+        isDictationPaused = false
+        recordingLevel = 0
+        recordingDurationSec = 0
+        accumulatedRecordingSec = 0
+        recordingStartedAt = nil
+        guard let url = tempFileURL else { return nil }
+        defer { try? FileManager.default.removeItem(at: url) }
+        tempFileURL = nil
+        return try? Data(contentsOf: url)
+    }
+
+    public func cancelDictationRecording() {
+        meterTask?.cancel()
+        meterTask = nil
+        recorder?.stop()
+        recorder = nil
+        isRecording = false
+        isDictationPaused = false
+        recordingLevel = 0
+        recordingDurationSec = 0
+        accumulatedRecordingSec = 0
+        recordingStartedAt = nil
+        if let url = tempFileURL {
+            try? FileManager.default.removeItem(at: url)
+        }
+        tempFileURL = nil
+    }
+
+    public func playAudioData(_ data: Data, label: String? = nil) throws {
+        player?.stop()
+        let p = try AVAudioPlayer(data: data)
+        let bridge = TTSPlayerDelegateBridge()
+        bridge.onFinished = { [weak self] in
+            Task { @MainActor in
+                self?.isPlayingTTS = false
+                self?.isTTSPaused = false
+                self?.ttsLabel = nil
+            }
+        }
+        p.delegate = bridge
+        p.prepareToPlay()
+        p.play()
+        player = p
+        playerDelegate = bridge
+        ttsLabel = label
+        isTTSPaused = false
+        isPlayingTTS = true
+    }
+
+    public func pauseTTS() {
+        guard let player, player.isPlaying else { return }
+        player.pause()
+        isPlayingTTS = false
+        isTTSPaused = true
+    }
+
+    public func resumeTTS() {
+        guard let player, isTTSPaused else { return }
+        player.play()
+        isPlayingTTS = true
+        isTTSPaused = false
+    }
+
+    public func stopPlayback() {
+        player?.delegate = nil
+        player?.stop()
+        player = nil
+        playerDelegate = nil
+        isPlayingTTS = false
+        isTTSPaused = false
+        ttsLabel = nil
+    }
+}

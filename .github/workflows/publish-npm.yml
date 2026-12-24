@@ -1,0 +1,129 @@
+name: Publish npm (rokbot CLI)
+
+on:
+  push:
+    tags:
+      - 'cli-v*'
+  workflow_dispatch:
+    inputs:
+      dist_tag:
+        description: 'npm dist-tag'
+        required: false
+        type: choice
+        default: latest
+        options:
+          - latest
+          - beta
+          - next
+      version_override:
+        description: 'Optional version override (e.g. 0.2.1-beta.1)'
+        required: false
+        type: string
+      dry_run:
+        description: 'Build, test, pack, and smoke-test without publishing'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish-cli:
+    name: Test, Smoke-Pack & Publish rokbot CLI to npm
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.16.1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Run CLI syntax checks & unit tests
+        run: |
+          set -euo pipefail
+          pnpm --filter ./packages/cli typecheck
+          pnpm --filter ./packages/cli test
+      - name: Prepare package LICENSE & resolve version
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ github.event.inputs.version_override }}
+          INPUT_TAG: ${{ github.event.inputs.dist_tag }}
+        run: |
+          set -euo pipefail
+          cp -f LICENSE packages/cli/LICENSE
+          if [ -n "${INPUT_VERSION:-}" ]; then
+            node -e '
+              const fs = require("node:fs");
+              const p = "packages/cli/package.json";
+              const j = JSON.parse(fs.readFileSync(p, "utf8"));
+              j.version = process.env.INPUT_VERSION;
+              fs.writeFileSync(p, JSON.stringify(j, null, 2) + "\n");
+            '
+          fi
+          VER="$(node -p "require('./packages/cli/package.json').version")"
+          DIST_TAG="${INPUT_TAG:-latest}"
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            TAG_VER="${REF_NAME#cli-v}"
+            TAG_VER="${TAG_VER#v}"
+            if [[ "$TAG_VER" == *"-"* ]]; then
+              DIST_TAG="beta"
+            fi
+          fi
+          ALREADY="false"
+          if npm view "rokbot@${VER}" version --registry https://registry.npmjs.org >/dev/null 2>&1; then
+            ALREADY="true"
+          fi
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "dist_tag=$DIST_TAG" >> "$GITHUB_OUTPUT"
+          echo "already_published=$ALREADY" >> "$GITHUB_OUTPUT"
+          echo "Resolved rokbot@${VER} (tag=${DIST_TAG}, already_published=${ALREADY})"
+      - name: Pack tarball & smoke-test in clean temp prefix
+        shell: bash
+        run: |
+          set -euo pipefail
+          SMOKE_DIR="$(mktemp -d)"
+          trap 'rm -rf "$SMOKE_DIR"' EXIT
+          (cd packages/cli && npm pack --pack-destination "$SMOKE_DIR")
+          TGZ="$(ls "$SMOKE_DIR"/rokbot-*.tgz | head -n 1)"
+          tar -tzf "$TGZ"
+          npm install --prefix "$SMOKE_DIR/install" "$TGZ"
+          "$SMOKE_DIR/install/node_modules/.bin/rokbot" --version
+          "$SMOKE_DIR/install/node_modules/.bin/rokbot" --help >/dev/null
+          "$SMOKE_DIR/install/node_modules/.bin/rokbot" tailcat --help >/dev/null
+          "$SMOKE_DIR/install/node_modules/.bin/rokbot" init --dry-run --yes >/dev/null
+      - name: Publish rokbot to npm
+        if: github.event.inputs.dry_run != 'true' && steps.meta.outputs.already_published != 'true'
+        working-directory: packages/cli
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          DIST_TAG: ${{ steps.meta.outputs.dist_tag }}
+        run: |
+          set -euo pipefail
+          if [ -n "${NODE_AUTH_TOKEN:-}" ]; then
+            TMP_NPMRC="$(mktemp)"
+            trap 'rm -f "$TMP_NPMRC"' EXIT
+            chmod 600 "$TMP_NPMRC"
+            printf '//registry.npmjs.org/:_authToken=%s\n' "$NODE_AUTH_TOKEN" > "$TMP_NPMRC"
+            NPM_CONFIG_USERCONFIG="$TMP_NPMRC" npm publish --access public --tag "$DIST_TAG" --provenance --registry https://registry.npmjs.org
+          else
+            echo "NPM_TOKEN not set; attempting npm OIDC Trusted Publishing with --provenance"
+            NPM_VER="$(npm -v)"
+            if ! node -e '
+              const [maj, min, pat] = process.argv[1].split(".").map((n) => parseInt(n, 10) || 0);
+              const ok = maj > 11 || (maj === 11 && (min > 5 || (min === 5 && pat >= 1)));
+              process.exit(ok ? 0 : 1);
+            ' "$NPM_VER"; then
+              echo "Upgrading npm from ${NPM_VER} for OIDC Trusted Publishing (>= 11.5.1)..."
+              npm install -g npm@latest
+            fi
+            npm publish --access public --tag "$DIST_TAG" --provenance --registry https://registry.npmjs.org
+          fi

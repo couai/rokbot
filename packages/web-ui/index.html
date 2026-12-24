@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <link rel="icon" type="image/svg+xml" href="./favicon.svg" data-rok-favicon="favicon.svg" />
+    <link rel="icon" type="image/png" href="./rokbot-icon-192.png" data-rok-favicon="rokbot-icon-192.png" />
+    <link rel="apple-touch-icon" href="./rokbot-icon-192.png" data-rok-favicon="rokbot-icon-192.png" />
+    <title>RokBot</title>
+    <script>
+      (function () {
+        try {
+          if (window.location.protocol === 'http:' || window.location.protocol === 'https:') {
+            var prefix = window.location.pathname.indexOf('/web') === 0 ? '/web/' : '/';
+            var links = document.querySelectorAll('link[data-rok-favicon]');
+            for (var i = 0; i < links.length; i++) {
+              var file = links[i].getAttribute('data-rok-favicon');
+              if (file) links[i].setAttribute('href', prefix + file);
+            }
+          }
+        } catch (e) {
+          // ignore favicon rewrite errors
+        }
+        try {
+          var mode = localStorage.getItem('rb:global:appearance') || 'auto';
+          var prefersDark =
+            typeof window.matchMedia === 'function' &&
+            window.matchMedia('(prefers-color-scheme: dark)').matches;
+          var effective = mode === 'dark' || (mode !== 'light' && prefersDark) ? 'dark' : 'light';
+          var root = document.documentElement;
+          if (mode === 'light' || mode === 'dark') {
+            root.setAttribute('data-theme', mode);
+          } else {
+            root.removeAttribute('data-theme');
+          }
+          root.classList.toggle('dark', effective === 'dark');
+          root.style.colorScheme = effective;
+          root.style.backgroundColor = effective === 'dark' ? '#141414' : '#FCFCFC';
+        } catch (e) {
+          // ignore storage access errors
+        }
+      })();
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

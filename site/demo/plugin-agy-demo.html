@@ -1,0 +1,247 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Antigravity Remote Workbench</title>
+  <style>
+    :root {
+      --bg: #f8fafc;
+      --card: #ffffff;
+      --muted-bg: #f1f5f9;
+      --ink: #0f172a;
+      --ink-2: #475569;
+      --line: rgba(15, 23, 42, 0.09);
+      --accent: #0a84ff;
+      --green: #10b981;
+      --amber: #f59e0b;
+    }
+    html[data-theme="dark"] {
+      --bg: #111113;
+      --card: #1a1a1f;
+      --muted-bg: #23232a;
+      --ink: #f8fafc;
+      --ink-2: #a1a1aa;
+      --line: rgba(255, 255, 255, 0.09);
+      --accent: #38bdf8;
+      --green: #34d399;
+      --amber: #fbbf24;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: var(--bg);
+      color: var(--ink);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
+      padding: 18px;
+      line-height: 1.5;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: 280px 1fr;
+      gap: 14px;
+      max-width: 1120px;
+      margin: 0 auto;
+    }
+    @media (max-width: 720px) {
+      .grid { grid-template-columns: 1fr; }
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: 14px;
+      padding: 14px;
+    }
+    .head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 10px;
+      gap: 8px;
+    }
+    .title { font-size: 14px; font-weight: 700; }
+    .sub { font-size: 12px; color: var(--ink-2); }
+    .pill {
+      display: inline-flex; align-items: center; gap: 5px;
+      font-size: 11px; font-weight: 600;
+      padding: 3px 9px; border-radius: 999px;
+      color: var(--green);
+      background: color-mix(in srgb, var(--green) 14%, transparent);
+    }
+    .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--green); }
+    .row-btn {
+      width: 100%;
+      text-align: left;
+      padding: 9px 10px;
+      border-radius: 10px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--ink);
+      cursor: pointer;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 6px;
+      font-size: 12.5px;
+    }
+    .row-btn:hover { background: var(--muted-bg); }
+    .row-btn.is-active {
+      background: color-mix(in srgb, var(--accent) 12%, transparent);
+      border-color: color-mix(in srgb, var(--accent) 32%, transparent);
+    }
+    .port-meta { font-family: "SF Mono", ui-monospace, Menlo, monospace; font-size: 11px; color: var(--ink-2); }
+    .toggle-btn {
+      border: 1px solid var(--line);
+      background: var(--muted-bg);
+      color: var(--ink);
+      padding: 6px 11px;
+      border-radius: 999px;
+      font-size: 11.5px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .toggle-btn.is-on {
+      background: var(--ink);
+      color: var(--card);
+    }
+    .log-box {
+      background: var(--muted-bg);
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      padding: 12px;
+      font-family: "SF Mono", ui-monospace, Menlo, monospace;
+      font-size: 11.5px;
+      color: var(--ink);
+      white-space: pre-wrap;
+      margin-top: 10px;
+    }
+    .kpis {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 8px;
+      margin-top: 12px;
+    }
+    .kpi {
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      padding: 9px 10px;
+      background: var(--muted-bg);
+    }
+    .kpi-label { font-size: 10.5px; color: var(--ink-2); }
+    .kpi-val { font-size: 15px; font-weight: 700; margin-top: 2px; }
+  </style>
+</head>
+<body>
+  <div class="grid">
+    <div class="card">
+      <div class="head">
+        <div>
+          <div class="title" id="leftTitle">已发现本地服务与端口</div>
+          <div class="sub">MacBook Pro · Tailcat P2P</div>
+        </div>
+        <span class="pill"><span class="dot"></span>18ms</span>
+      </div>
+      <div id="portsList"></div>
+      <div style="margin-top:12px;display:flex;justify-content:space-between;align-items:center;border-top:1px solid var(--line);padding-top:12px">
+        <span class="sub" id="awakeLabel">Mac 防休眠 (Keep-Awake)</span>
+        <button class="toggle-btn is-on" id="awakeBtn" type="button">ON</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="head">
+        <div>
+          <div class="title" id="sessionTitle">Antigravity IDE · rokbot/main</div>
+          <div class="sub" id="sessionSub">经由 RokBot 安全票据与 Tailcat 隧道自动转发</div>
+        </div>
+        <span class="pill"><span class="dot"></span><span id="liveText">已连接</span></span>
+      </div>
+      <div class="kpis">
+        <div class="kpi"><div class="kpi-label" id="k1">隧道方式</div><div class="kpi-val">Tailcat P2P</div></div>
+        <div class="kpi"><div class="kpi-label" id="k2">监听端口</div><div class="kpi-val" id="kPort">58321</div></div>
+        <div class="kpi"><div class="kpi-label" id="k3">推送联动</div><div class="kpi-val" id="kPush">RokBot Notify</div></div>
+      </div>
+      <div class="log-box" id="logBox"></div>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      var params = new URLSearchParams(window.location.search);
+      var isEn = /^en/i.test(params.get('lang') || '');
+      var theme = params.get('theme') === 'dark' ? 'dark' : 'light';
+      document.documentElement.setAttribute('data-theme', theme);
+
+      window.addEventListener('message', function (e) {
+        if (!e.data || typeof e.data !== 'object') return;
+        if (e.data.theme === 'dark' || e.data.theme === 'light') {
+          document.documentElement.setAttribute('data-theme', e.data.theme);
+        }
+      });
+
+      var items = [
+        {
+          port: 58321,
+          name: isEn ? 'Antigravity IDE (main)' : 'Antigravity IDE（主窗口）',
+          sub: isEn ? 'Auto-discovered · Forwarded via Tailcat' : '自动发现 · Tailcat 隧道托管',
+          log: isEn
+            ? '> Tunnel ready: agy://mbp-m4:58321 -> Tailcat P2P (18ms)\n> Ticket validated: short-lived plugin UI ticket\n> Deep-link push: clicking RokBot notification opens this exact session\n> Status: Streaming tool progress synced across Desktop & Mobile'
+            : '> 隧道就绪: agy://mbp-m4:58321 -> Tailcat P2P (18ms)\n> 票据校验通过: 短期隔离插件 UI Ticket\n> 通知直达: 点击 RokBot 推送消息直接跳转到当前远程会话\n> 状态: 工具调用与进度实时同步至桌面端与移动端'
+        },
+        {
+          port: 5173,
+          name: isEn ? 'Vite Dev Server (web-ui)' : 'Vite 开发预览（web-ui）',
+          sub: isEn ? 'Local HTTP preview forwarded securely' : '本地 HTTP 端口安全预览',
+          log: isEn
+            ? '> Forwarded: http://127.0.0.1:5173 -> /preview/5173/\n> HMR WebSocket passthrough: enabled\n> Access: owner-scoped session cookie required'
+            : '> 已转发: http://127.0.0.1:5173 -> /preview/5173/\n> HMR WebSocket 透传: 已启用\n> 访问控制: 仅当前已登录管理员会话可访问'
+        },
+        {
+          port: 18081,
+          name: isEn ? 'RokBot Host API' : 'RokBot Host 接口',
+          sub: isEn ? 'v0.1.13 · Health OK' : 'v0.1.13 · 健康检查通过',
+          log: isEn
+            ? '> Host: http://127.0.0.1:18081 (v0.1.13)\n> SSE subscribers: 2 (Desktop Demo + Mobile Demo)\n> Active plugins: agy-remote, coding-workbench'
+            : '> Host: http://127.0.0.1:18081 (v0.1.13)\n> SSE 在线订阅: 2（桌面端 + 移动端）\n> 已启用插件: agy-remote, coding-workbench'
+        }
+      ];
+
+      if (isEn) {
+        document.getElementById('leftTitle').textContent = 'Discovered Services & Ports';
+        document.getElementById('awakeLabel').textContent = 'Keep Mac Awake';
+        document.getElementById('sessionSub').textContent = 'Auto-forwarded via short-lived ticket & Tailcat tunnel';
+        document.getElementById('liveText').textContent = 'Connected';
+        document.getElementById('k1').textContent = 'Tunnel';
+        document.getElementById('k2').textContent = 'Port';
+        document.getElementById('k3').textContent = 'Notifications';
+      }
+
+      var listEl = document.getElementById('portsList');
+      var activeIdx = 0;
+      function render() {
+        listEl.innerHTML = '';
+        items.forEach(function (it, idx) {
+          var btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'row-btn' + (idx === activeIdx ? ' is-active' : '');
+          btn.innerHTML = '<span><strong>' + it.name + '</strong></span><span class="port-meta">:' + it.port + '</span>';
+          btn.addEventListener('click', function () { activeIdx = idx; render(); });
+          listEl.appendChild(btn);
+        });
+        var cur = items[activeIdx];
+        document.getElementById('sessionTitle').textContent = cur.name;
+        document.getElementById('kPort').textContent = String(cur.port);
+        document.getElementById('logBox').textContent = cur.log;
+      }
+      render();
+
+      var awakeBtn = document.getElementById('awakeBtn');
+      var awakeOn = true;
+      awakeBtn.addEventListener('click', function () {
+        awakeOn = !awakeOn;
+        awakeBtn.classList.toggle('is-on', awakeOn);
+        awakeBtn.textContent = awakeOn ? 'ON' : 'OFF';
+      });
+    })();
+  </script>
+</body>
+</html>

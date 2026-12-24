@@ -1,0 +1,15 @@
+# Set studio gradient wallpaper before starting the dock so root pixmap is ready.
+feh --no-fehbg --bg-scale /usr/share/rokbot/wallpaper.png || xsetroot -solid "#1e293b"
+
+# Kill only any stale tint2 belonging to this DISPLAY (never kill forked displays' docks).
+D="${DISPLAY:-:1}"
+disp_num="${D#:}"
+disp_num="${disp_num%%.*}"
+for p in /proc/[0-9]*; do
+  if [ "$(cat "$p/comm" 2>/dev/null)" = "tint2" ] && tr '\0' '\n' <"$p/environ" 2>/dev/null | grep -qx "DISPLAY=${D}"; then
+    kill "${p#/proc/}" >/dev/null 2>&1 || true
+  fi
+done
+
+# Launch minimal centered floating bottom dock.
+tint2 -c /etc/xdg/tint2/tint2rc >"/tmp/tint2-${disp_num}.log" 2>&1 &

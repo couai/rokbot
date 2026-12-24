@@ -1,55 +1,62 @@
-// Theme controller: system / light / dark. Executes synchronously in <head> to prevent FOUC.
+// Instant no-FOUC theme engine (auto / light / dark)
 (function () {
   'use strict';
+  var KEY = 'rokbot-site-theme';
   var root = document.documentElement;
-  var KEY = 'rokbot-theme';
   var mq = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
-  var pref = 'system';
-  try {
-    var saved = localStorage.getItem(KEY);
-    if (saved === 'light' || saved === 'dark') pref = saved;
-  } catch (e) {}
 
-  function apply() {
-    var dark = pref === 'dark' || (pref === 'system' && mq && mq.matches);
-    root.dataset.theme = dark ? 'dark' : 'light';
-    root.dataset.themePref = pref;
-    var meta = document.querySelector('meta[name="theme-color"]:not([media])');
-    if (meta) meta.setAttribute('content', dark ? '#0C0C0D' : '#F5F5F4');
-    document.dispatchEvent(new CustomEvent('rokbot:theme', { detail: root.dataset.theme }));
+  function resolve(pref) {
+    if (pref === 'light' || pref === 'dark') return pref;
+    return mq && mq.matches ? 'dark' : 'light';
   }
 
-  apply();
-  if (mq && mq.addEventListener) mq.addEventListener('change', apply);
+  function apply(pref) {
+    var mode = pref === 'light' || pref === 'dark' ? pref : 'auto';
+    var effective = resolve(mode);
+    root.dataset.themePref = mode;
+    root.dataset.theme = effective;
+    root.style.colorScheme = effective;
+    var btns = document.querySelectorAll('[data-theme-toggle]');
+    for (var i = 0; i < btns.length; i++) {
+      btns[i].setAttribute('data-mode', mode);
+      btns[i].setAttribute('aria-label', 'Theme: ' + mode);
+    }
+    try {
+      window.dispatchEvent(
+        new CustomEvent('rokbot-site-theme-change', { detail: { mode: mode, effective: effective } })
+      );
+    } catch (e) {}
+  }
 
-  window.rokbotTheme = {
-    get: function () { return pref; },
-    resolved: function () { return root.dataset.theme || 'light'; },
+  var stored = 'auto';
+  try { stored = localStorage.getItem(KEY) || 'auto'; } catch (e) {}
+  apply(stored);
+
+  if (mq && mq.addEventListener) {
+    mq.addEventListener('change', function () {
+      if ((root.dataset.themePref || 'auto') === 'auto') apply('auto');
+    });
+  }
+
+  window.RokBotTheme = {
+    get: function () { return root.dataset.themePref || 'auto'; },
     set: function (next) {
-      pref = next === 'light' || next === 'dark' ? next : 'system';
-      try {
-        if (pref === 'system') localStorage.removeItem(KEY);
-        else localStorage.setItem(KEY, pref);
-      } catch (e) {}
-      apply();
+      try { localStorage.setItem(KEY, next); } catch (e) {}
+      apply(next);
+    },
+    cycle: function () {
+      var cur = root.dataset.themePref || 'auto';
+      var next = cur === 'auto' ? 'dark' : cur === 'dark' ? 'light' : 'auto';
+      this.set(next);
+      return next;
     }
   };
 
   document.addEventListener('DOMContentLoaded', function () {
-    var seg = document.getElementById('themeSeg');
-    if (!seg) return;
-    var btns = seg.querySelectorAll('button[data-theme-pref]');
-    function paint() {
-      for (var i = 0; i < btns.length; i++) {
-        btns[i].setAttribute('aria-checked', String(btns[i].dataset.themePref === pref));
-      }
+    apply(window.RokBotTheme.get());
+    var btns = document.querySelectorAll('[data-theme-toggle]');
+    for (var i = 0; i < btns.length; i++) {
+      btns[i].addEventListener('click', function () { window.RokBotTheme.cycle(); });
     }
-    paint();
-    seg.addEventListener('click', function (e) {
-      var b = e.target.closest('button[data-theme-pref]');
-      if (!b) return;
-      window.rokbotTheme.set(b.dataset.themePref);
-      paint();
-    });
   });
 })();

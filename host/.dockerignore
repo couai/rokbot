@@ -1,9 +1,0 @@
-**/__pycache__/
-**/.cache/
-**/node_modules/
-**/output/
-**/inputs/
-**/backups/
-**/secrets/
-**/.env*
-tests/

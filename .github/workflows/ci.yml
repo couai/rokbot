@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [main, 'feat/**']
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  node-workspace:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.16.1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @rokbot/protocol build && pnpm --filter @rokbot/protocol test
+      - run: pnpm --filter @rokbot/design-tokens build
+      - run: pnpm --filter @rokbot/host build && pnpm --filter @rokbot/host test
+      - run: pnpm --filter @rokbot/web-ui build && pnpm --filter @rokbot/web-ui test
+      - run: pnpm --filter @rokbot/desktop build && pnpm --filter @rokbot/desktop test
+      - run: pnpm --filter ./packages/cli typecheck && pnpm --filter ./packages/cli test && (cd packages/cli && npm pack --dry-run)
+
+  scripts-and-site-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Test release notes & checksum generator
+        run: node --test scripts/generate-gh-release-notes.test.mjs
+      - name: Verify official website & localized READMEs
+        run: node scripts/verify-site.mjs
+
+  android-unit-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: ${{ github.event_name == 'pull_request' }}
+      - name: Run Android unit tests
+        working-directory: android
+        run: ./gradlew :app:testDebugUnitTest --no-daemon
+
+  ios-swift-tests:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run iOS Swift core tests
+        working-directory: ios
+        run: swift test

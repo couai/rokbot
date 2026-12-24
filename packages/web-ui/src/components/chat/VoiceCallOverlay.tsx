@@ -1,0 +1,2207 @@
+import React, { createContext, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  ArrowLeftRight,
+  ChevronDown,
+  Maximize2,
+  MessageSquareText,
+  Mic,
+  MicOff,
+  Phone,
+  PhoneOff,
+  RefreshCw,
+  Send,
+  Settings,
+  ThumbsDown,
+  ThumbsUp,
+  Volume2,
+  VolumeX,
+  X,
+} from 'lucide-react';
+import { bi } from '@/lib/i18n';
+import {
+  ClientSilenceVad,
+  VOICE_PCM_SAMPLE_RATE,
+  VOICE_WORKLET_PROCESSOR_SOURCE,
+  computePcmRms,
+  float32ToPcm16Base64,
+  isMicPermissionDeniedError,
+  pcm16Base64ToFloat32,
+  playVoiceChime,
+  resampleFloat32To24kHz,
+} from '@/lib/voice-audio';
+import { useChatStore } from '@/stores/chat-store';
+import { useRosterStore } from '@/stores/roster-store';
+import { useSessionStore } from '@/stores/session-store';
+import { getDesktopBridge } from '@/transport/desktop-bridge';
+import { useUiStore, type VoiceCallPhase } from '@/stores/ui-store';
+import { api } from '@/transport';
+import { RokBotLivingAvatar } from '@/components/common/LivingAvatar';
+
+/** Provided as `true` by `WorkspacePage` so `ChatPane` avoids mounting a duplicate overlay. */
+export const VoiceCallHostContext = createContext(false);
+
+type VoiceCallActivity = 'quiet' | 'caller-speaking' | 'agent-thinking' | 'agent-speaking';
+
+interface VoiceTranscriptLine {
+  id: string;
+  role: 'user' | 'assistant';
+  text: string;
+  timestampMs?: number;
+}
+
+interface VoiceOptionPill {
+  id: string;
+  label: string;
+  language?: string;
+}
+
+const SPEED_PRESETS = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0] as const;
+
+const VOICE_LANGUAGES = [
+  { code: 'auto', zh: '自动', en: 'Auto' },
+  { code: 'zh-CN', zh: '中文', en: 'Chinese' },
+  { code: 'en-US', zh: 'English', en: 'English' },
+  { code: 'ja-JP', zh: '日本語', en: 'Japanese' },
+  { code: 'ko-KR', zh: '한국어', en: 'Korean' },
+  { code: 'es-ES', zh: 'Español', en: 'Spanish' },
+  { code: 'fr-FR', zh: 'Français', en: 'French' },
+  { code: 'de-DE', zh: 'Deutsch', en: 'German' },
+] as const;
+
+const CURATED_TTS_VOICES: Array<{ id: string; name: string; language: string }> = [
+  { id: 'zh-CN-XiaoxiaoNeural', name: '晓晓 · 女声', language: 'zh-CN' },
+  { id: 'zh-CN-YunxiNeural', name: '云希 · 男声', language: 'zh-CN' },
+  { id: 'zh-CN-YunjianNeural', name: '云健 · 沉稳', language: 'zh-CN' },
+  { id: 'zh-CN-XiaoyiNeural', name: '晓伊 · 清新', language: 'zh-CN' },
+  { id: 'alloy', name: 'Alloy', language: 'en' },
+  { id: 'nova', name: 'Nova', language: 'en' },
+  { id: 'shimmer', name: 'Shimmer', language: 'en' },
+  { id: 'echo', name: 'Echo', language: 'en' },
+  { id: 'fable', name: 'Fable', language: 'en' },
+  { id: 'onyx', name: 'Onyx', language: 'en' },
+];
+
+export function formatCallDuration(seconds: number): string {
+  const safe = Math.max(0, Math.floor(seconds));
+  const m = Math.floor(safe / 60);
+  const s = safe % 60;
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+function formatSpeedChip(spd: number): string {
+  if (spd === 1) return '1×';
+  if (spd === 2) return '2×';
+  return `${spd}×`;
+}
+
+interface StoredVoicePref {
+  voiceId: string;
+  speed: number;
+  language?: string;
+}
+
+function clampVoiceSpeed(raw: unknown): number {
+  const n = typeof raw === 'number' ? raw : Number(raw);
+  if (!Number.isFinite(n)) return 1.0;
+  return Math.round(Math.min(2.0, Math.max(0.5, n)) * 100) / 100;
+}
+
+function voicePrefStorageKey(hostId: string | null, agentId: string): string {
+  return `rb:${hostId ?? 'default'}:voicePref:${agentId}`;
+}
+
+function readStoredVoicePref(hostId: string | null, agentId: string): StoredVoicePref | null {
+  try {
+    const raw = localStorage.getItem(voicePrefStorageKey(hostId, agentId));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<StoredVoicePref>;
+    return {
+      voiceId: typeof parsed.voiceId === 'string' ? parsed.voiceId : '',
+      speed: clampVoiceSpeed(parsed.speed ?? 1.0),
+      language: typeof parsed.language === 'string' ? parsed.language : 'auto',
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredVoicePref(hostId: string | null, agentId: string, pref: StoredVoicePref): void {
+  try {
+    localStorage.setItem(voicePrefStorageKey(hostId, agentId), JSON.stringify(pref));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function base64ToAudioUrl(b64: string, mimeType: string): { url: string; revoke: boolean } {
+  const clean = b64.replace(/^data:[^;]+;base64,/i, '');
+  if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function' && typeof Blob !== 'undefined') {
+    try {
+      const bin = atob(clean);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+      const blob = new Blob([bytes], { type: mimeType || 'audio/mpeg' });
+      return { url: URL.createObjectURL(blob), revoke: true };
+    } catch {
+      // fall back to data URI
+    }
+  }
+  return { url: `data:${mimeType || 'audio/mpeg'};base64,${clean}`, revoke: false };
+}
+
+function measureAnalyserLevel(analyser: AnalyserNode | null, buf: Uint8Array | null): number | null {
+  if (!analyser || !buf) return null;
+  try {
+    if (typeof analyser.getByteTimeDomainData === 'function') {
+      analyser.getByteTimeDomainData(buf as Uint8Array<ArrayBuffer>);
+      let sumSq = 0;
+      for (let i = 0; i < buf.length; i += 1) {
+        const centered = ((buf[i] ?? 128) - 128) / 128;
+        sumSq += centered * centered;
+      }
+      const rms = Math.sqrt(sumSq / Math.max(1, buf.length));
+      return Math.max(0.06, Math.min(1, rms * 3.5));
+    }
+    if (typeof analyser.getByteFrequencyData === 'function') {
+      analyser.getByteFrequencyData(buf as Uint8Array<ArrayBuffer>);
+      let sum = 0;
+      for (let i = 0; i < buf.length; i += 1) sum += buf[i] ?? 0;
+      const avg = sum / Math.max(1, buf.length) / 255;
+      return Math.max(0.06, Math.min(1, avg * 2.2));
+    }
+  } catch {
+    // ignore analyser errors
+  }
+  return null;
+}
+
+const ThinActivityTrack: React.FC<{
+  phase: VoiceCallPhase;
+  activity: VoiceCallActivity;
+  level: number;
+  muted: boolean;
+}> = ({ phase, activity, level, muted }) => {
+  const activeRatio =
+    phase === 'failed' || (muted && activity !== 'agent-speaking')
+      ? 0.12
+      : activity === 'agent-speaking'
+        ? Math.min(0.96, Math.max(0.24, 0.24 + level * 0.72))
+        : activity === 'caller-speaking'
+          ? Math.min(0.92, Math.max(0.22, level))
+          : activity === 'agent-thinking'
+            ? 0.42
+            : phase === 'live'
+              ? Math.min(0.45, Math.max(0.22, level))
+              : 0.24;
+
+  const barColor =
+    phase === 'failed'
+      ? 'bg-[var(--rok-danger)]'
+      : phase === 'reconnecting'
+        ? 'bg-amber-500'
+        : muted && activity !== 'agent-speaking'
+          ? 'bg-[var(--rok-text-muted)]/45'
+          : activity === 'caller-speaking'
+            ? 'bg-[#10B981]'
+            : 'bg-[#14B8A6]';
+
+  const offsetPct =
+    activity === 'agent-thinking' || phase === 'connecting' || phase === 'reconnecting'
+      ? '28%'
+      : '16%';
+
+  return (
+    <div
+      data-testid="voice-call-level-bar"
+      data-activity={activity}
+      data-muted={muted ? 'true' : 'false'}
+      aria-label="Voice activity waveform"
+      className="relative h-[3px] w-full rounded-full bg-[var(--rok-border-subtle)]/80 overflow-hidden"
+    >
+      <div
+        className={`absolute top-0 bottom-0 rounded-full transition-all duration-100 ${barColor} ${
+          activity === 'agent-thinking' || phase === 'connecting' ? 'animate-pulse' : ''
+        }`}
+        style={{
+          left: offsetPct,
+          width: `${Math.round(activeRatio * 68)}%`,
+        }}
+      />
+    </div>
+  );
+};
+
+const DottedWaveform: React.FC<{
+  phase: VoiceCallPhase;
+  activity: VoiceCallActivity;
+  level: number;
+  muted: boolean;
+  dotCount?: number;
+}> = ({ phase, activity, level, muted, dotCount = 14 }) => {
+  const dotColor =
+    phase === 'failed'
+      ? 'bg-[var(--rok-danger)]'
+      : phase === 'reconnecting'
+        ? 'bg-amber-500'
+        : muted && activity !== 'agent-speaking'
+          ? 'bg-[var(--rok-text-muted)]/45'
+          : activity === 'agent-speaking'
+            ? 'bg-[var(--rok-blue-accent)]'
+            : activity === 'caller-speaking'
+              ? 'bg-[var(--rok-success)]'
+              : activity === 'agent-thinking'
+                ? 'bg-[var(--rok-blue-accent)]/75'
+                : phase === 'live'
+                  ? 'bg-[var(--rok-blue-accent)]/55'
+                  : 'bg-[var(--rok-text-muted)]/50';
+
+  const center = (dotCount - 1) / 2;
+
+  return (
+    <div
+      data-testid="voice-call-level-bar"
+      data-activity={activity}
+      data-muted={muted ? 'true' : 'false'}
+      className="flex items-center gap-[3.5px] h-3.5"
+      aria-label="Voice activity waveform"
+    >
+      {Array.from({ length: dotCount }).map((_, idx) => {
+        const dist = Math.abs(idx - center) / Math.max(1, center);
+        const envelope = Math.max(0.28, 1 - dist * 0.65);
+        let heightPx = 3.5;
+        if (phase === 'failed' || (muted && activity !== 'agent-speaking')) {
+          heightPx = 3.5;
+        } else if (activity === 'agent-speaking') {
+          heightPx = 3.5 + 8.5 * Math.max(0.18, level) * envelope;
+        } else if (activity === 'caller-speaking') {
+          heightPx = 3.5 + 8.0 * Math.max(0.2, level) * envelope;
+        } else if (activity === 'agent-thinking') {
+          heightPx = 3.5 + 4.0 * envelope;
+        } else if (phase === 'connecting' || phase === 'reconnecting') {
+          heightPx = 3.2 + 2.4 * envelope;
+        } else {
+          heightPx = 3.2 + 2.2 * Math.min(1, level * 1.4) * envelope;
+        }
+        return (
+          <span
+            key={idx}
+            className={`w-[3.5px] rounded-full transition-[height] duration-75 ${dotColor} ${
+              activity === 'agent-thinking' || phase === 'connecting' ? 'animate-pulse' : ''
+            }`}
+            style={{
+              height: `${heightPx.toFixed(1)}px`,
+              ...(activity === 'agent-thinking' ? { animationDelay: `${(idx % 5) * 90}ms` } : {}),
+            }}
+          />
+        );
+      })}
+    </div>
+  );
+};
+
+/**
+ * Green pulsing duration pill (`mm:ss`) shown when an active voice call continues
+ * while the user navigates to another bot or back to the mobile list view.
+ */
+export const HiddenCallButton: React.FC<{ className?: string }> = ({ className = '' }) => {
+  const voiceCallAgentId = useUiStore((s) => s.voiceCallAgentId);
+  const voiceCallElapsedSec = useUiStore((s) => s.voiceCallElapsedSec);
+  const voiceCallPhase = useUiStore((s) => s.voiceCallPhase);
+  const setVoiceCallMeta = useUiStore((s) => s.setVoiceCallMeta);
+  const setMobileView = useUiStore((s) => s.setMobileView);
+  const agents = useRosterStore((s) => s.agents);
+  const selectAgent = useRosterStore((s) => s.selectAgent);
+  const lang = useSessionStore((s) => s.lang);
+
+  if (!voiceCallAgentId) return null;
+  const callAgent = agents.find((a) => a.id === voiceCallAgentId);
+  const label = callAgent?.name ?? bi('语音通话', 'Voice call', lang);
+  const callAgentStyle = (callAgent as { avatarStyle?: string } | undefined)?.avatarStyle;
+
+  return (
+    <button
+      type="button"
+      data-testid="hidden-call-button"
+      onClick={() => {
+        selectAgent(voiceCallAgentId);
+        setMobileView('chat');
+        setVoiceCallMeta({ voiceCallMinimized: false });
+        window.dispatchEvent(
+          new CustomEvent('rokbot:voice-call-expand', { detail: { agentId: voiceCallAgentId } }),
+        );
+      }}
+      title={bi(`返回与 ${label} 的语音通话`, `Return to voice call with ${label}`, lang)}
+      style={{ WebkitAppRegion: 'no-drag' } as React.CSSProperties}
+      className={`rok-titlebar-no-drag pointer-events-auto h-8 pl-2 pr-3 rounded-full bg-[#10B981] hover:bg-[#059669] text-white shadow-[0_6px_18px_rgba(16,185,129,0.35)] inline-flex items-center gap-1.5 text-[12px] font-semibold transition cursor-pointer shrink-0 ${className}`}
+    >
+      <span
+        data-testid="hidden-call-pulse-dot"
+        className={`w-2 h-2 rounded-full bg-white ${
+          voiceCallPhase === 'failed' ? 'opacity-60' : 'animate-pulse'
+        }`}
+      />
+      <RokBotLivingAvatar
+        id={callAgent?.id ?? voiceCallAgentId}
+        name={label}
+        avatarShape={callAgent?.avatarShape}
+        avatarColor={callAgent?.avatarColor}
+        avatarStyle={callAgentStyle}
+        avatarUrl={callAgent?.avatarUrl ?? undefined}
+        avatarDataUrl={callAgent?.avatarDataUrl ?? undefined}
+        avatarVersion={(callAgent as { avatarVersion?: string | number | null } | undefined)?.avatarVersion}
+        size={18}
+      />
+      <span className="truncate max-w-[96px]">{label}</span>
+      <span data-testid="hidden-call-duration" className="font-mono tabular-nums">
+        {formatCallDuration(voiceCallElapsedSec)}
+      </span>
+    </button>
+  );
+};
+
+/**
+ * Post-call feedback sheet allowing quick thumbs rating and optional comment submission.
+ */
+export const VoiceCallFeedbackSheet: React.FC = () => null;
+
+export const VoiceCallOverlay: React.FC<{ hiddenByNav?: boolean }> = ({ hiddenByNav = false }) => {
+  const agentId = useUiStore((s) => s.voiceCallAgentId);
+  const setVoiceCallAgentId = useUiStore((s) => s.setVoiceCallAgentId);
+  const setVoiceCallMeta = useUiStore((s) => s.setVoiceCallMeta);
+  const setVoiceCallFeedback = useUiStore((s) => s.setVoiceCallFeedback);
+  const minimized = useUiStore((s) => s.voiceCallMinimized);
+  const pushToast = useUiStore((s) => s.pushToast);
+  const lang = useSessionStore((s) => s.lang);
+  const hostId = useSessionStore((s) => s.hostId);
+  const agents = useRosterStore((s) => s.agents);
+  const selectedAgentId = useRosterStore((s) => s.selectedAgentId);
+  const upsertAgent = useRosterStore((s) => s.upsertAgent);
+
+  const [phase, setPhase] = useState<Exclude<VoiceCallPhase, 'idle'>>('connecting');
+  const [activity, setActivity] = useState<VoiceCallActivity>('quiet');
+  const [reconnectAttempt, setReconnectAttempt] = useState(0);
+  const [elapsedSec, setElapsedSec] = useState(0);
+  const [audioLevel, setAudioLevel] = useState(0.14);
+  const [muted, setMuted] = useState(false);
+  const [speakerMuted, setSpeakerMuted] = useState(false);
+  const [micStatus, setMicStatus] = useState<'idle' | 'active' | 'denied' | 'unavailable'>('idle');
+  const [transcriptLines, setTranscriptLines] = useState<VoiceTranscriptLine[]>([]);
+  const [streamingBotLine, setStreamingBotLine] = useState('');
+  const [liveInput, setLiveInput] = useState('');
+  const [voices, setVoices] = useState<Array<{ id: string; name: string; language?: string }>>([]);
+  const [selectedVoice, setSelectedVoice] = useState('');
+  const [selectedLanguage, setSelectedLanguage] = useState('auto');
+  const [speed, setSpeed] = useState(1.0);
+  const [prefFeedback, setPrefFeedback] = useState<'none' | 'applied' | 'saved'>('none');
+  const [gearOpen, setGearOpen] = useState(false);
+  const [captionsOpen, setCaptionsOpen] = useState(false);
+  const [transferOpen, setTransferOpen] = useState(false);
+  const [transferring, setTransferring] = useState(false);
+
+  const handleTransferCall = async (toAgentId: string) => {
+    if (!agentId || !toAgentId || transferring) return;
+    setTransferring(true);
+    try {
+      const res = await api.transferVoiceCall({
+        callId: callIdRef.current || `vcall-${Date.now()}`,
+        fromAgentId: agentId,
+        toAgentId,
+      });
+      setTransferOpen(false);
+      setVoiceCallAgentId(res.toAgentId || toAgentId);
+      setPhase('live');
+      pushToast(
+        res.handoffGreeting || bi('已转接至目标 Bot', 'Call transferred', lang),
+        'success',
+      );
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Transfer failed', 'danger');
+    } finally {
+      setTransferring(false);
+    }
+  };
+
+  const wsRef = useRef<WebSocket | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const micAnalyserRef = useRef<AnalyserNode | null>(null);
+  const speakerAnalyserRef = useRef<AnalyserNode | null>(null);
+  const micWorkletRef = useRef<AudioWorkletNode | null>(null);
+  const micScriptProcRef = useRef<ScriptProcessorNode | null>(null);
+  const micSilentGainRef = useRef<GainNode | null>(null);
+  const vadRef = useRef<ClientSilenceVad | null>(null);
+  const rafRef = useRef<number | null>(null);
+  const activeAudioRef = useRef<HTMLAudioElement | null>(null);
+  const activeAudioUrlRef = useRef<string | null>(null);
+  const activeMediaSourceRef = useRef<MediaElementAudioSourceNode | null>(null);
+  const activePcmSourcesRef = useRef<Set<AudioBufferSourceNode>>(new Set());
+  const nextPcmPlayTimeRef = useRef<number>(0);
+  const activeOutputItemIdRef = useRef<string | null>(null);
+  const activeOutputStartMsRef = useRef<number>(0);
+  const receivedMp3RespRef = useRef<string | null>(null);
+  const currentRespTextRef = useRef<string>('');
+  const userEndedRef = useRef(false);
+  const mutedRef = useRef(muted);
+  const speakerMutedRef = useRef(speakerMuted);
+  const selectedVoiceRef = useRef(selectedVoice);
+  const activityRef = useRef<VoiceCallActivity>(activity);
+  const callIdRef = useRef<string>('');
+  const callStartedAtMsRef = useRef<number>(0);
+  const wasLiveRef = useRef<boolean>(false);
+  const startMicRef = useRef<(() => Promise<void>) | null>(null);
+  const transcriptScrollRef = useRef<HTMLDivElement>(null);
+  const mp3QueueRef = useRef<Array<{ b64: string; mimeType: string; itemId?: string }>>([]);
+
+  const setMinimized = useCallback(
+    (next: boolean) => {
+      setVoiceCallMeta({ voiceCallMinimized: next });
+    },
+    [setVoiceCallMeta],
+  );
+
+  useEffect(() => {
+    mutedRef.current = muted;
+  }, [muted]);
+
+  useEffect(() => {
+    activityRef.current = activity;
+  }, [activity]);
+
+  const stopActiveAudio = useCallback(() => {
+    mp3QueueRef.current = [];
+    if (activeAudioRef.current) {
+      try {
+        activeAudioRef.current.onended = null;
+        activeAudioRef.current.onerror = null;
+        activeAudioRef.current.pause();
+        activeAudioRef.current.src = '';
+      } catch {
+        // ignore
+      }
+      activeAudioRef.current = null;
+    }
+    if (activeMediaSourceRef.current) {
+      try {
+        activeMediaSourceRef.current.disconnect();
+      } catch {
+        // ignore
+      }
+      activeMediaSourceRef.current = null;
+    }
+    if (activePcmSourcesRef.current.size > 0) {
+      for (const srcNode of activePcmSourcesRef.current) {
+        try {
+          srcNode.onended = null;
+          srcNode.stop();
+          srcNode.disconnect();
+        } catch {
+          // ignore
+        }
+      }
+      activePcmSourcesRef.current.clear();
+    }
+    nextPcmPlayTimeRef.current = 0;
+    if (activeAudioUrlRef.current) {
+      try {
+        URL.revokeObjectURL(activeAudioUrlRef.current);
+      } catch {
+        // ignore
+      }
+      activeAudioUrlRef.current = null;
+    }
+    activeOutputStartMsRef.current = 0;
+    setActivity((prev) => (prev === 'agent-speaking' ? 'quiet' : prev));
+  }, []);
+
+  useEffect(() => {
+    speakerMutedRef.current = speakerMuted;
+    if (speakerMuted) {
+      stopActiveAudio();
+    }
+  }, [speakerMuted, stopActiveAudio]);
+
+  useEffect(() => {
+    selectedVoiceRef.current = selectedVoice;
+  }, [selectedVoice]);
+
+  useEffect(() => {
+    if (agentId) {
+      setVoiceCallMeta({ voiceCallPhase: phase });
+    }
+  }, [agentId, phase, setVoiceCallMeta]);
+
+  useEffect(() => {
+    if (agentId) {
+      setVoiceCallMeta({ voiceCallElapsedSec: elapsedSec });
+    }
+  }, [agentId, elapsedSec, setVoiceCallMeta]);
+
+  useEffect(() => {
+    const onExpand = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ agentId?: string }>).detail;
+      if (!detail?.agentId || detail.agentId === agentId) {
+        setMinimized(false);
+      }
+    };
+    window.addEventListener('rokbot:voice-call-expand', onExpand);
+    return () => window.removeEventListener('rokbot:voice-call-expand', onExpand);
+  }, [agentId, setMinimized]);
+
+  useEffect(() => {
+    if (!captionsOpen) return;
+    const el = transcriptScrollRef.current;
+    if (el) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [captionsOpen, transcriptLines, streamingBotLine]);
+
+  /**
+   * Captures the currently playing assistant item ID and played `audio_end_ms` BEFORE
+   * stopping playback, then emits `response.cancel` + `conversation.item.truncate`.
+   */
+  const triggerBargeIn = useCallback(() => {
+    const hasPlayingOutput =
+      Boolean(activeAudioRef.current) ||
+      activePcmSourcesRef.current.size > 0 ||
+      Boolean(activeOutputItemIdRef.current) ||
+      activityRef.current === 'agent-speaking';
+
+    if (!hasPlayingOutput) return;
+
+    const itemId = activeOutputItemIdRef.current;
+    const audioEl = activeAudioRef.current;
+    let playedMs = 0;
+    if (audioEl && Number.isFinite(audioEl.currentTime) && audioEl.currentTime > 0) {
+      playedMs = Math.round(audioEl.currentTime * 1000);
+    } else if (activeOutputStartMsRef.current > 0) {
+      playedMs = Math.max(0, Date.now() - activeOutputStartMsRef.current);
+    }
+
+    stopActiveAudio();
+    activeOutputItemIdRef.current = null;
+
+    const ws = wsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      try {
+        ws.send(JSON.stringify({ type: 'response.cancel' }));
+        if (itemId) {
+          ws.send(
+            JSON.stringify({
+              type: 'conversation.item.truncate',
+              item_id: itemId,
+              content_index: 0,
+              audio_end_ms: playedMs,
+            }),
+          );
+        }
+      } catch {
+        // ignore send errors
+      }
+    }
+  }, [stopActiveAudio]);
+
+  const ensureAudioContext = useCallback((): AudioContext | null => {
+    if (audioCtxRef.current && audioCtxRef.current.state !== 'closed') {
+      return audioCtxRef.current;
+    }
+    if (typeof window === 'undefined') return null;
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return null;
+    try {
+      const ctx = new AudioCtx();
+      audioCtxRef.current = ctx;
+      return ctx;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const ensureSpeakerAnalyser = useCallback(
+    (ctx: AudioContext): AnalyserNode | null => {
+      if (speakerAnalyserRef.current) return speakerAnalyserRef.current;
+      if (typeof ctx.createAnalyser !== 'function') return null;
+      try {
+        const analyser = ctx.createAnalyser();
+        analyser.fftSize = 256;
+        analyser.connect(ctx.destination);
+        speakerAnalyserRef.current = analyser;
+        return analyser;
+      } catch {
+        return null;
+      }
+    },
+    [],
+  );
+
+  const playAudioPayload = useCallback(
+    async (b64: string, mimeType: string, itemId?: string) => {
+      if (!b64 || speakerMutedRef.current || userEndedRef.current) return;
+      if (activeAudioRef.current) {
+        mp3QueueRef.current.push({ b64, mimeType, itemId });
+        return;
+      }
+
+      const startNext = async (chunk: { b64: string; mimeType: string; itemId?: string }) => {
+        if (!chunk.b64 || speakerMutedRef.current || userEndedRef.current) {
+          mp3QueueRef.current = [];
+          return;
+        }
+        if (chunk.itemId) activeOutputItemIdRef.current = chunk.itemId;
+        activeOutputStartMsRef.current = Date.now();
+        const { url, revoke } = base64ToAudioUrl(chunk.b64, chunk.mimeType);
+        const audio = new Audio(url);
+        activeAudioRef.current = audio;
+        activeAudioUrlRef.current = revoke ? url : null;
+
+        const ctx = ensureAudioContext();
+        if (ctx && typeof ctx.createMediaElementSource === 'function') {
+          try {
+            const speakerAnalyser = ensureSpeakerAnalyser(ctx);
+            if (speakerAnalyser) {
+              const mediaSrc = ctx.createMediaElementSource(audio);
+              mediaSrc.connect(speakerAnalyser);
+              activeMediaSourceRef.current = mediaSrc;
+            }
+          } catch {
+            // Graceful fallback if createMediaElementSource is unsupported
+          }
+        }
+
+        const finishChunk = () => {
+          if (activeAudioRef.current !== audio) return;
+          activeAudioRef.current = null;
+          if (activeMediaSourceRef.current) {
+            try { activeMediaSourceRef.current.disconnect(); } catch { /* ignore */ }
+            activeMediaSourceRef.current = null;
+          }
+          if (activeAudioUrlRef.current) {
+            try { URL.revokeObjectURL(activeAudioUrlRef.current); } catch { /* ignore */ }
+            activeAudioUrlRef.current = null;
+          }
+          const next = mp3QueueRef.current.shift();
+          if (next && !speakerMutedRef.current && !userEndedRef.current) {
+            void startNext(next);
+          } else {
+            activeOutputItemIdRef.current = null;
+            activeOutputStartMsRef.current = 0;
+            setActivity((prev) => (prev === 'agent-speaking' ? 'quiet' : prev));
+          }
+        };
+
+        setActivity('agent-speaking');
+        audio.onended = finishChunk;
+        audio.onerror = finishChunk;
+        try {
+          await audio.play();
+        } catch {
+          finishChunk();
+        }
+      };
+
+      await startNext({ b64, mimeType, itemId });
+    },
+    [ensureAudioContext, ensureSpeakerAnalyser],
+  );
+
+  const playPcm16DeltaChunk = useCallback(
+    (b64Delta: string, itemId?: string) => {
+      if (!b64Delta || speakerMutedRef.current || userEndedRef.current) return;
+      const ctx = ensureAudioContext();
+      if (!ctx || typeof ctx.createBuffer !== 'function' || typeof ctx.createBufferSource !== 'function') {
+        return;
+      }
+      try {
+        const samples = pcm16Base64ToFloat32(b64Delta);
+        if (samples.length === 0) return;
+        if (itemId && !activeOutputItemIdRef.current) {
+          activeOutputItemIdRef.current = itemId;
+        }
+        if (activeOutputStartMsRef.current === 0) {
+          activeOutputStartMsRef.current = Date.now();
+        }
+        const buffer = ctx.createBuffer(1, samples.length, VOICE_PCM_SAMPLE_RATE);
+        buffer.copyToChannel(samples as Float32Array<ArrayBuffer>, 0);
+        const src = ctx.createBufferSource();
+        src.buffer = buffer;
+        const analyser = ensureSpeakerAnalyser(ctx);
+        src.connect(analyser ?? ctx.destination);
+        const now = ctx.currentTime || 0;
+        const startAt = Math.max(now, nextPcmPlayTimeRef.current);
+        nextPcmPlayTimeRef.current = startAt + buffer.duration;
+        activePcmSourcesRef.current.add(src);
+        setActivity('agent-speaking');
+        src.onended = () => {
+          activePcmSourcesRef.current.delete(src);
+          if (activePcmSourcesRef.current.size === 0 && !activeAudioRef.current) {
+            activeOutputItemIdRef.current = null;
+            activeOutputStartMsRef.current = 0;
+            setActivity((prev) => (prev === 'agent-speaking' ? 'quiet' : prev));
+          }
+        };
+        src.start(startAt);
+      } catch {
+        // ignore malformed PCM delta
+      }
+    },
+    [ensureAudioContext, ensureSpeakerAnalyser],
+  );
+
+  const agent = agents.find((a) => a.id === agentId);
+
+  const voicePills = useMemo<VoiceOptionPill[]>(() => {
+    const autoPill: VoiceOptionPill = {
+      id: '',
+      label: bi('自动 (按 Bot 匹配)', 'Auto (match Bot)', lang),
+    };
+    const byId = new Map<string, VoiceOptionPill>();
+    for (const v of voices) {
+      if (!v.id || byId.has(v.id)) continue;
+      byId.set(v.id, { id: v.id, label: v.name || v.id, language: v.language });
+    }
+    for (const v of CURATED_TTS_VOICES) {
+      if (!byId.has(v.id)) {
+        byId.set(v.id, { id: v.id, label: v.name, language: v.language });
+      }
+    }
+    const list = Array.from(byId.values());
+    if (selectedLanguage.startsWith('zh')) {
+      list.sort(
+        (a, b) =>
+          Number(b.language?.startsWith('zh') ?? false) - Number(a.language?.startsWith('zh') ?? false),
+      );
+    } else if (selectedLanguage.startsWith('en')) {
+      list.sort(
+        (a, b) =>
+          Number(b.language?.startsWith('en') ?? false) - Number(a.language?.startsWith('en') ?? false),
+      );
+    }
+    return [autoPill, ...list];
+  }, [voices, lang, selectedLanguage]);
+
+  // Call duration timer while live
+  useEffect(() => {
+    if (!agentId || phase !== 'live') return;
+    const timer = setInterval(() => {
+      setElapsedSec((prev) => prev + 1);
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [agentId, phase]);
+
+  // Baseline audio level when muted or not live (zero Math.random())
+  useEffect(() => {
+    if (!agentId || phase !== 'live') {
+      setAudioLevel(0.14);
+      return;
+    }
+    if (muted && activity !== 'agent-speaking') {
+      setAudioLevel(0.04);
+    }
+  }, [agentId, phase, muted, activity]);
+
+  useEffect(() => {
+    if (!agentId) return;
+    let cancelled = false;
+    userEndedRef.current = false;
+    setPhase(reconnectAttempt > 0 ? 'reconnecting' : 'connecting');
+    setActivity('quiet');
+    if (reconnectAttempt === 0) {
+      setElapsedSec(0);
+      setTranscriptLines([]);
+      setStreamingBotLine('');
+      setLiveInput('');
+      setGearOpen(false);
+      setCaptionsOpen(false);
+      setMicStatus('idle');
+      setPrefFeedback('none');
+      callIdRef.current = `vcall-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      callStartedAtMsRef.current = Date.now();
+      wasLiveRef.current = false;
+    }
+
+    const liveAgent = useRosterStore.getState().agents.find((a) => a.id === agentId);
+    const agentVoice = (
+      liveAgent as { voice?: { id?: string; voiceId?: string; speed?: number; language?: string } } | undefined
+    )?.voice;
+    const stored = readStoredVoicePref(hostId, agentId);
+    const initialVoice = agentVoice?.voiceId ?? agentVoice?.id ?? stored?.voiceId ?? '';
+    const initialSpeed = clampVoiceSpeed(agentVoice?.speed ?? stored?.speed ?? 1.0);
+    const initialLang = agentVoice?.language ?? stored?.language ?? 'auto';
+    setSelectedVoice(initialVoice);
+    setSpeed(initialSpeed);
+    setSelectedLanguage(initialLang);
+
+    void api
+      .getVoiceOptions()
+      .then((res) => {
+        if (cancelled) return;
+        setVoices(res.voices ?? []);
+        if (agentVoice?.speed === undefined && stored === null && res.defaults?.speed !== undefined) {
+          setSpeed(clampVoiceSpeed(res.defaults.speed));
+        }
+      })
+      .catch(() => undefined);
+
+    const sessionVoicePref = {
+      ...(initialVoice ? { id: initialVoice, voiceId: initialVoice } : {}),
+      speed: initialSpeed,
+    };
+
+    const cleanupMicNodes = () => {
+      if (micWorkletRef.current) {
+        try {
+          micWorkletRef.current.port.onmessage = null;
+          micWorkletRef.current.disconnect();
+        } catch {
+          // ignore
+        }
+        micWorkletRef.current = null;
+      }
+      if (micScriptProcRef.current) {
+        try {
+          micScriptProcRef.current.onaudioprocess = null;
+          micScriptProcRef.current.disconnect();
+        } catch {
+          // ignore
+        }
+        micScriptProcRef.current = null;
+      }
+      if (micSilentGainRef.current) {
+        try {
+          micSilentGainRef.current.disconnect();
+        } catch {
+          // ignore
+        }
+        micSilentGainRef.current = null;
+      }
+      micAnalyserRef.current = null;
+      vadRef.current?.reset();
+      vadRef.current = null;
+      streamRef.current?.getTracks().forEach((t) => t.stop());
+      streamRef.current = null;
+    };
+
+    const setupMicCapture = async () => {
+      if (cancelled || userEndedRef.current) return;
+      if (!navigator.mediaDevices?.getUserMedia) {
+        setMicStatus('unavailable');
+        return;
+      }
+
+      cleanupMicNodes();
+      try {
+        let stream: MediaStream;
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({
+            audio: {
+              echoCancellation: true,
+              noiseSuppression: true,
+              autoGainControl: true,
+            },
+          });
+        } catch (constraintErr) {
+          if (isMicPermissionDeniedError(constraintErr)) throw constraintErr;
+          stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        }
+
+        if (cancelled || userEndedRef.current) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        streamRef.current = stream;
+        stream.getAudioTracks().forEach((t) => {
+          t.enabled = !mutedRef.current;
+        });
+        setMicStatus('active');
+
+        const ctx = ensureAudioContext();
+        if (!ctx) return;
+        if (ctx.state === 'suspended' && typeof ctx.resume === 'function') {
+          void ctx.resume().catch(() => undefined);
+        }
+
+        const source = ctx.createMediaStreamSource(stream);
+        const micAnalyser = ctx.createAnalyser();
+        micAnalyser.fftSize = 256;
+        source.connect(micAnalyser);
+        micAnalyserRef.current = micAnalyser;
+
+        const vad = new ClientSilenceVad({
+          onSpeechStart: () => {
+            triggerBargeIn();
+            setActivity('caller-speaking');
+          },
+          onSilenceCommit: () => {
+            const ws = wsRef.current;
+            if (ws && ws.readyState === WebSocket.OPEN) {
+              try {
+                ws.send(JSON.stringify({ type: 'input_audio_buffer.commit' }));
+              } catch {
+                // ignore
+              }
+            }
+            setActivity((prev) => (prev === 'caller-speaking' ? 'agent-thinking' : prev));
+          },
+        });
+        vadRef.current = vad;
+
+        // Accumulate resampled 24kHz chunks to >= 480 samples (20ms) per WS frame
+        let pendingPcm = new Float32Array(0);
+        const flushPcmFrame = (samples24k: Float32Array) => {
+          const ws = wsRef.current;
+          if (!ws || ws.readyState !== WebSocket.OPEN || mutedRef.current || cancelled) return;
+          const b64 = float32ToPcm16Base64(samples24k);
+          try {
+            ws.send(
+              JSON.stringify({
+                type: 'input_audio_buffer.append',
+                audio: b64,
+              }),
+            );
+          } catch {
+            // ignore
+          }
+        };
+
+        const handleMicChunk = (rawChunk: Float32Array, sampleRate: number) => {
+          if (cancelled || userEndedRef.current || mutedRef.current) return;
+          const resampled = resampleFloat32To24kHz(rawChunk, sampleRate, VOICE_PCM_SAMPLE_RATE);
+          const rms = computePcmRms(resampled);
+          vad.processFrame(rms, Date.now());
+
+          const merged = new Float32Array(pendingPcm.length + resampled.length);
+          merged.set(pendingPcm, 0);
+          merged.set(resampled, pendingPcm.length);
+          if (merged.length >= 480) {
+            flushPcmFrame(merged);
+            pendingPcm = new Float32Array(0);
+          } else {
+            pendingPcm = merged;
+          }
+        };
+
+        let workletAttached = false;
+        if (
+          ctx.audioWorklet &&
+          typeof ctx.audioWorklet.addModule === 'function' &&
+          typeof AudioWorkletNode !== 'undefined' &&
+          typeof Blob !== 'undefined' &&
+          typeof URL !== 'undefined' &&
+          typeof URL.createObjectURL === 'function'
+        ) {
+          let blobUrl: string | null = null;
+          try {
+            const blob = new Blob([VOICE_WORKLET_PROCESSOR_SOURCE], {
+              type: 'application/javascript',
+            });
+            blobUrl = URL.createObjectURL(blob);
+            await ctx.audioWorklet.addModule(blobUrl);
+            if (!cancelled && !userEndedRef.current) {
+              const workletNode = new AudioWorkletNode(ctx, 'rokbot-pcm-processor');
+              workletNode.port.onmessage = (ev: MessageEvent) => {
+                if (ev.data instanceof Float32Array) {
+                  handleMicChunk(ev.data, ctx.sampleRate || VOICE_PCM_SAMPLE_RATE);
+                }
+              };
+              const silentGain = ctx.createGain();
+              silentGain.gain.value = 0;
+              source.connect(workletNode);
+              workletNode.connect(silentGain);
+              silentGain.connect(ctx.destination);
+              micWorkletRef.current = workletNode;
+              micSilentGainRef.current = silentGain;
+              workletAttached = true;
+            }
+          } catch {
+            workletAttached = false;
+          } finally {
+            if (blobUrl) {
+              try {
+                URL.revokeObjectURL(blobUrl);
+              } catch {
+                // ignore
+              }
+            }
+          }
+        }
+
+        if (!workletAttached && !cancelled && typeof ctx.createScriptProcessor === 'function') {
+          const proc = ctx.createScriptProcessor(2048, 1, 1);
+          const silentGain = ctx.createGain();
+          silentGain.gain.value = 0;
+          proc.onaudioprocess = (ev: AudioProcessingEvent) => {
+            const ch = ev.inputBuffer.getChannelData(0);
+            handleMicChunk(new Float32Array(ch), ctx.sampleRate || VOICE_PCM_SAMPLE_RATE);
+          };
+          source.connect(proc);
+          proc.connect(silentGain);
+          silentGain.connect(ctx.destination);
+          micScriptProcRef.current = proc;
+          micSilentGainRef.current = silentGain;
+        }
+      } catch (err) {
+        if (cancelled) return;
+        if (isMicPermissionDeniedError(err)) {
+          setMicStatus('denied');
+        } else {
+          setMicStatus('unavailable');
+        }
+      }
+    };
+
+    startMicRef.current = setupMicCapture;
+
+    // Real AnalyserNode RAF metering loop for both speaker and mic graphs
+    const startMeteringLoop = () => {
+      if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+      let micBuf: Uint8Array | null = null;
+      let spkBuf: Uint8Array | null = null;
+      const sample = () => {
+        if (cancelled || userEndedRef.current) return;
+        const spk = speakerAnalyserRef.current;
+        const mic = micAnalyserRef.current;
+        if (activityRef.current === 'agent-speaking' && spk) {
+          if (!spkBuf || spkBuf.length !== spk.frequencyBinCount) {
+            spkBuf = new Uint8Array(spk.frequencyBinCount || 128);
+          }
+          const lvl = measureAnalyserLevel(spk, spkBuf);
+          if (lvl !== null) {
+            setAudioLevel((prev) => prev * 0.45 + lvl * 0.55);
+          }
+        } else if (!mutedRef.current && mic) {
+          if (!micBuf || micBuf.length !== mic.frequencyBinCount) {
+            micBuf = new Uint8Array(mic.frequencyBinCount || 128);
+          }
+          const lvl = measureAnalyserLevel(mic, micBuf);
+          if (lvl !== null) {
+            setAudioLevel((prev) => prev * 0.5 + lvl * 0.5);
+          }
+        }
+        rafRef.current = requestAnimationFrame(sample);
+      };
+      rafRef.current = requestAnimationFrame(sample);
+    };
+
+    const startSession = () => {
+      if (cancelled || userEndedRef.current) return;
+      void api
+        .createVoiceSession(agentId, 'native-aec-v1', sessionVoicePref)
+        .then(async (session) => {
+          if (cancelled || userEndedRef.current) return;
+          if ((session as { callId?: string }).callId) {
+            callIdRef.current = String((session as { callId?: string }).callId);
+          }
+          const protocol = `xai-client-secret.${session.clientSecret}`;
+          const resolveWs = getDesktopBridge()?.host?.resolveVoiceWsUrl;
+          const wsUrl =
+            typeof resolveWs === 'function'
+              ? await resolveWs(session.websocketUrl).catch(() => session.websocketUrl)
+              : session.websocketUrl;
+          if (cancelled || userEndedRef.current) return;
+          const ws = new WebSocket(wsUrl, [protocol]);
+          wsRef.current = ws;
+
+          ws.onopen = async () => {
+            if (cancelled || userEndedRef.current) {
+              ws.close();
+              return;
+            }
+            const isFirstConnect = !wasLiveRef.current;
+            wasLiveRef.current = true;
+            setPhase('live');
+            setActivity('quiet');
+            if (isFirstConnect) {
+              callStartedAtMsRef.current = Date.now();
+              playVoiceChime('connect');
+            }
+            startMeteringLoop();
+            await setupMicCapture();
+          };
+
+          ws.onmessage = (ev) => {
+            if (typeof ev.data !== 'string') return;
+            try {
+              const msg = JSON.parse(ev.data) as {
+                type?: string;
+                delta?: string;
+                audio?: string;
+                mimeType?: string;
+                transcript?: string;
+                response_id?: string;
+                item_id?: string;
+                item?: { id?: string; role?: string };
+                response?: { id?: string };
+                session?: { callId?: string; id?: string };
+              };
+
+              if (msg.type === 'session.created' && msg.session?.callId) {
+                callIdRef.current = msg.session.callId;
+              } else if (msg.type === 'input_audio_buffer.speech_started') {
+                triggerBargeIn();
+                setActivity('caller-speaking');
+              } else if (msg.type === 'input_audio_buffer.speech_stopped') {
+                setActivity('agent-thinking');
+              } else if (msg.type === 'response.created') {
+                receivedMp3RespRef.current = null;
+                currentRespTextRef.current = '';
+                activeOutputItemIdRef.current = null;
+                setStreamingBotLine('');
+                setActivity('agent-thinking');
+              } else if (msg.type === 'response.output_item.added' && msg.item?.id) {
+                activeOutputItemIdRef.current = msg.item.id;
+              } else if (msg.type === 'response.audio_transcript.delta' && msg.delta) {
+                currentRespTextRef.current += msg.delta;
+                setStreamingBotLine(currentRespTextRef.current);
+                setActivity('agent-speaking');
+              } else if (msg.type === 'response.audio.mp3' && msg.audio) {
+                receivedMp3RespRef.current = msg.response_id ?? 'mp3';
+                if (msg.item_id) activeOutputItemIdRef.current = msg.item_id;
+                void playAudioPayload(msg.audio, msg.mimeType || 'audio/mpeg', msg.item_id);
+              } else if (msg.type === 'response.audio.delta' && msg.delta) {
+                if (msg.item_id && !activeOutputItemIdRef.current) {
+                  activeOutputItemIdRef.current = msg.item_id;
+                }
+                // Host emits a silent 480-byte delta alongside response.audio.mp3; skip if MP3 already active
+                if (receivedMp3RespRef.current !== msg.response_id && !activeAudioRef.current) {
+                  playPcm16DeltaChunk(msg.delta, msg.item_id);
+                }
+              } else if (
+                msg.type === 'conversation.item.input_audio_transcription.completed' &&
+                msg.transcript
+              ) {
+                const tr = msg.transcript.trim();
+                if (tr) {
+                  setTranscriptLines((prev) => {
+                    const last = prev[prev.length - 1];
+                    if (last && last.role === 'user' && last.text === tr) return prev;
+                    return [
+                      ...prev.slice(-29),
+                      {
+                        id: msg.item_id ?? `user-${Date.now()}`,
+                        role: 'user',
+                        text: tr,
+                        timestampMs: Date.now(),
+                      },
+                    ];
+                  });
+                }
+                setActivity('agent-thinking');
+              } else if (msg.type === 'response.done') {
+                const respId = msg.response?.id ?? msg.response_id;
+                const finalText = currentRespTextRef.current.trim();
+                setStreamingBotLine('');
+                if (finalText) {
+                  setTranscriptLines((prev) => [
+                    ...prev.slice(-29),
+                    {
+                      id: respId ?? `bot-${Date.now()}`,
+                      role: 'assistant',
+                      text: finalText,
+                      timestampMs: Date.now(),
+                    },
+                  ]);
+                  if (
+                    receivedMp3RespRef.current !== respId &&
+                    !activeAudioRef.current &&
+                    activePcmSourcesRef.current.size === 0 &&
+                    !speakerMutedRef.current
+                  ) {
+                    void api
+                      .synthesizeSpeech(finalText, agentId, selectedVoiceRef.current || undefined)
+                      .then((res) => {
+                        if (!cancelled && !userEndedRef.current && res?.audio) {
+                          void playAudioPayload(res.audio, res.mimeType || 'audio/mpeg', activeOutputItemIdRef.current ?? undefined);
+                        }
+                      })
+                      .catch(() => {
+                        setActivity('quiet');
+                      });
+                  } else if (!activeAudioRef.current && activePcmSourcesRef.current.size === 0) {
+                    setActivity('quiet');
+                  }
+                } else if (!activeAudioRef.current && activePcmSourcesRef.current.size === 0) {
+                  setActivity('quiet');
+                }
+              }
+            } catch {
+              // ignore malformed frame
+            }
+          };
+
+          ws.onerror = () => {
+            if (cancelled || userEndedRef.current) return;
+            setActivity('quiet');
+            if (reconnectAttempt < 2) {
+              setPhase('reconnecting');
+              setReconnectAttempt((n) => n + 1);
+            } else {
+              setPhase('failed');
+            }
+          };
+
+          ws.onclose = (ev) => {
+            if (cancelled || userEndedRef.current) return;
+            setActivity('quiet');
+            if (ev.code !== 1000 && reconnectAttempt < 2) {
+              setPhase('reconnecting');
+              setReconnectAttempt((n) => n + 1);
+            } else if (phase !== 'failed') {
+              setPhase('ending');
+            }
+          };
+        })
+        .catch((err) => {
+          if (cancelled || userEndedRef.current) return;
+          if (reconnectAttempt < 2) {
+            setPhase('reconnecting');
+            setReconnectAttempt((n) => n + 1);
+          } else {
+            setPhase('failed');
+            pushToast(
+              err instanceof Error ? err.message : bi('语音通话不可用', 'Voice call unavailable', lang),
+              'danger',
+            );
+          }
+        });
+    };
+
+    let connectTimer: ReturnType<typeof setTimeout> | null = null;
+    if (reconnectAttempt > 0) {
+      connectTimer = setTimeout(startSession, reconnectAttempt * 900);
+    } else {
+      startSession();
+    }
+
+    return () => {
+      cancelled = true;
+      startMicRef.current = null;
+      if (connectTimer !== null) clearTimeout(connectTimer);
+      if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+      stopActiveAudio();
+      cleanupMicNodes();
+      speakerAnalyserRef.current = null;
+      try {
+        void audioCtxRef.current?.close();
+      } catch {
+        // ignore
+      }
+      audioCtxRef.current = null;
+      try {
+        wsRef.current?.send(JSON.stringify({ type: 'session.close' }));
+      } catch {
+        // ignore
+      }
+      wsRef.current?.close();
+    };
+  }, [
+    agentId,
+    hostId,
+    lang,
+    pushToast,
+    reconnectAttempt,
+    ensureAudioContext,
+    ensureSpeakerAnalyser,
+    playAudioPayload,
+    playPcm16DeltaChunk,
+    stopActiveAudio,
+    triggerBargeIn,
+  ]);
+
+  if (!agentId || !agent) return null;
+
+  const endCall = () => {
+    userEndedRef.current = true;
+    setPhase('ending');
+    setMinimized(false);
+    stopActiveAudio();
+    playVoiceChime('disconnect');
+
+    const endedAtMs = Date.now();
+    const callId = callIdRef.current || `vcall-${endedAtMs}`;
+    const startedAtMs = callStartedAtMsRef.current || endedAtMs;
+    const durationMs = Math.max(elapsedSec * 1000, endedAtMs - startedAtMs);
+
+    if (wasLiveRef.current || elapsedSec > 0 || transcriptLines.length > 0) {
+      useChatStore.getState().upsertOptimisticVoiceReceipt(agent.id, {
+        callId,
+        startedAtMs,
+        endedAtMs,
+        durationMs,
+        turns: transcriptLines.map((l) => ({
+          id: l.id,
+          speaker: l.role,
+          text: l.text,
+          timestampMs: l.timestampMs ?? endedAtMs,
+        })),
+      });
+      // Post-call feedback sheet intentionally disabled per user preference.
+    }
+
+    try {
+      wsRef.current?.send(JSON.stringify({ type: 'session.close' }));
+    } catch {
+      // ignore
+    }
+    wsRef.current?.close(1000, 'User ended call');
+    streamRef.current?.getTracks().forEach((t) => t.stop());
+    void useChatStore.getState().refreshTail(agent.id);
+    setVoiceCallAgentId(null);
+  };
+
+  // When user navigates to another bot (or mobile list view), keep the call alive silently
+  // while HiddenCallButton renders the green pulsing mm:ss duration pill.
+  const isNavigatedAway =
+    hiddenByNav || (selectedAgentId !== null && selectedAgentId !== agentId);
+  if (isNavigatedAway) {
+    return null;
+  }
+
+  const applyVoicePref = (nextVoice: string, rawSpeed: number, nextLanguage = selectedLanguage) => {
+    const nextSpeed = clampVoiceSpeed(rawSpeed);
+    setSelectedVoice(nextVoice);
+    setSpeed(nextSpeed);
+    setSelectedLanguage(nextLanguage);
+    writeStoredVoicePref(hostId, agent.id, {
+      voiceId: nextVoice,
+      speed: nextSpeed,
+      language: nextLanguage,
+    });
+    upsertAgent({
+      ...agent,
+      voice: {
+        ...(nextVoice ? { id: nextVoice, voiceId: nextVoice } : {}),
+        speed: nextSpeed,
+      },
+    } as typeof agent);
+
+    const isLiveConnected = phase === 'live';
+    setPrefFeedback(isLiveConnected ? 'applied' : 'saved');
+
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      try {
+        wsRef.current.send(
+          JSON.stringify({
+            type: 'session.update',
+            session: {
+              ...(nextVoice ? { voice: nextVoice } : {}),
+              speed: nextSpeed,
+              ...(nextLanguage !== 'auto' ? { language: nextLanguage } : {}),
+            },
+          }),
+        );
+      } catch {
+        // ignore
+      }
+    }
+
+    void api
+      .updateVoicePreference(agent.id, {
+        ...(nextVoice ? { id: nextVoice, voiceId: nextVoice } : { voiceId: '' }),
+        speed: nextSpeed,
+      })
+      .then((res) => {
+        if (res && typeof res === 'object' && 'applied' in res) {
+          setPrefFeedback(res.applied ? 'applied' : 'saved');
+        }
+      })
+      .catch(() => undefined);
+  };
+
+  const handleSendVoiceText = (e: React.FormEvent) => {
+    e.preventDefault();
+    const text = liveInput.trim();
+    if (!text) return;
+    setLiveInput('');
+    triggerBargeIn();
+    setTranscriptLines((prev) => [
+      ...prev.slice(-29),
+      { id: `local-user-${Date.now()}`, role: 'user', text, timestampMs: Date.now() },
+    ]);
+    setActivity('agent-thinking');
+
+    const ws = wsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      try {
+        ws.send(
+          JSON.stringify({
+            type: 'conversation.item.create',
+            item: {
+              type: 'message',
+              role: 'user',
+              content: [{ type: 'input_text', text }],
+            },
+          }),
+        );
+        ws.send(JSON.stringify({ type: 'response.create' }));
+        return;
+      } catch {
+        // fall back below
+      }
+    }
+
+    pushToast(bi('语音连接尚未就绪，请稍候重试', 'Voice connection is not ready yet', lang), 'warning');
+  };
+
+  const statusText =
+    phase === 'connecting'
+      ? bi('正在接通…', 'Connecting…', lang)
+      : phase === 'reconnecting'
+        ? bi('网络重连中…', 'Reconnecting…', lang)
+        : phase === 'failed'
+          ? bi('连接失败', 'Connection failed', lang)
+          : phase === 'ending'
+            ? bi('已结束', 'Ended', lang)
+            : activity === 'agent-thinking'
+              ? bi('正在思考…', 'Thinking…', lang)
+              : activity === 'agent-speaking'
+                ? bi('正在回复…', 'Speaking…', lang)
+                : activity === 'caller-speaking'
+                  ? bi('正在倾听…', 'Listening…', lang)
+                  : muted
+                    ? bi('已静音', 'Muted', lang)
+                    : bi('通话中', 'Live', lang);
+
+  const renderMicPermissionBanner = () =>
+    micStatus === 'denied' ? (
+      <div
+        data-testid="voice-mic-permission-banner"
+        className="mx-4 mb-2 px-3 py-2 rounded-[14px] bg-amber-500/12 border border-amber-500/35 flex items-center justify-between gap-2 text-[12px]"
+      >
+        <div className="flex items-center gap-2 min-w-0 text-amber-700 dark:text-amber-300">
+          <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+          <span className="truncate">
+            {bi('麦克风权限被拒绝，请允许访问后重试', 'Microphone permission denied. Allow access and retry.', lang)}
+          </span>
+        </div>
+        <button
+          type="button"
+          data-testid="voice-mic-retry-btn"
+          onClick={() => {
+            setMicStatus('idle');
+            void startMicRef.current?.();
+          }}
+          className="h-6 px-2.5 rounded-full bg-amber-500 text-white text-[11px] font-semibold inline-flex items-center gap-1 shrink-0 cursor-pointer hover:opacity-90"
+        >
+          <RefreshCw className="w-3 h-3" />
+          <span>{bi('重试', 'Retry', lang)}</span>
+        </button>
+      </div>
+    ) : null;
+
+  const renderSettingsBody = (includeSpeakerToggle = false) => (
+    <div data-testid="voice-call-settings-panel" className="space-y-3">
+      <div className="flex items-center justify-between gap-2">
+        <div className="text-[13.5px] font-semibold text-[var(--rok-text-primary)]">
+          {bi('通话设置', 'Call Settings', lang)}
+        </div>
+        {includeSpeakerToggle && (
+          <button
+            type="button"
+            data-testid="voice-call-speaker-btn"
+            aria-pressed={speakerMuted}
+            onClick={() => setSpeakerMuted((s) => !s)}
+            className={`h-7 px-2.5 rounded-full border text-[11.5px] inline-flex items-center gap-1.5 cursor-pointer transition ${
+              speakerMuted
+                ? 'border-[var(--rok-danger)]/50 bg-[var(--rok-danger)]/10 text-[var(--rok-danger)]'
+                : 'border-[var(--rok-border)] bg-[var(--rok-bg-surface-2)] text-[var(--rok-text-primary)]'
+            }`}
+          >
+            {speakerMuted ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
+            {speakerMuted ? bi('扬声器已关', 'Speaker Off', lang) : bi('扬声器已开', 'Speaker On', lang)}
+          </button>
+        )}
+      </div>
+
+      {/* Language selector */}
+      <div className="space-y-1.5">
+        <div className="text-[12px] font-medium text-[var(--rok-text-secondary)]">
+          {bi('语言', 'Language', lang)}
+        </div>
+        <div data-testid="voice-call-language-chips" className="flex flex-wrap gap-1.5">
+          {VOICE_LANGUAGES.map((item) => {
+            const active = selectedLanguage === item.code;
+            return (
+              <button
+                key={item.code}
+                type="button"
+                aria-pressed={active}
+                onClick={() => applyVoicePref(selectedVoice, speed, item.code)}
+                className={`h-7 px-2.5 rounded-full text-[12px] shrink-0 transition cursor-pointer border ${
+                  active
+                    ? 'border-[var(--rok-text-primary)] bg-[var(--rok-bg-surface-2)] font-semibold text-[var(--rok-text-primary)]'
+                    : 'border-[var(--rok-border)] bg-[var(--rok-bg-card)] text-[var(--rok-text-secondary)] hover:bg-[var(--rok-bg-surface-2)]/60'
+                }`}
+              >
+                {bi(item.zh, item.en, lang)}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Voice selector */}
+      <div className="space-y-1.5">
+        <div className="text-[12px] font-medium text-[var(--rok-text-secondary)]">
+          {bi('音色', 'Voice', lang)}
+        </div>
+        <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto">
+          {voicePills.map((vp) => {
+            const active = selectedVoice === vp.id;
+            return (
+              <button
+                key={vp.id || 'auto'}
+                type="button"
+                data-testid={`voice-pill-${vp.id || 'auto'}`}
+                aria-pressed={active}
+                onClick={() => applyVoicePref(vp.id, speed, selectedLanguage)}
+                className={`h-7 px-3 rounded-full text-[12px] transition cursor-pointer border ${
+                  active
+                    ? 'border-[var(--rok-text-primary)] bg-[var(--rok-bg-surface-2)] font-semibold text-[var(--rok-text-primary)]'
+                    : 'border-[var(--rok-border)] bg-[var(--rok-bg-card)] text-[var(--rok-text-secondary)] hover:bg-[var(--rok-bg-surface-2)]/60'
+                }`}
+              >
+                {vp.label}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Speed slider + preset chips (0.5x, 0.75x, 1x, 1.25x, 1.5x, 2x) */}
+      <div className="space-y-2">
+        <div className="flex items-center gap-2.5">
+          <span className="text-[12px] font-medium text-[var(--rok-text-secondary)] shrink-0">
+            {bi('语速', 'Speed', lang)}
+          </span>
+          <input
+            type="range"
+            data-testid="voice-speed-slider"
+            min="0.5"
+            max="2.0"
+            step="0.1"
+            value={speed}
+            onChange={(e) => applyVoicePref(selectedVoice, Number(e.target.value), selectedLanguage)}
+            className="flex-1 accent-[var(--rok-text-primary)] cursor-pointer"
+          />
+          <span
+            data-testid="voice-speed-value"
+            className="text-[12.5px] font-mono tabular-nums font-medium w-10 text-right shrink-0"
+          >
+            {speed.toFixed(1)}×
+          </span>
+          <button
+            type="button"
+            data-testid="voice-speed-reset-btn"
+            onClick={() => applyVoicePref(selectedVoice, 1.0, selectedLanguage)}
+            className="h-7 px-2.5 rounded-full border border-[var(--rok-border)] bg-[var(--rok-bg-card)] hover:bg-[var(--rok-bg-surface-2)] text-[11.5px] text-[var(--rok-text-secondary)] cursor-pointer shrink-0"
+          >
+            {bi('默认', 'Default', lang)}
+          </button>
+        </div>
+        <div className="flex flex-wrap gap-1.5">
+          {SPEED_PRESETS.map((preset) => {
+            const active = Math.abs(speed - preset) < 0.04;
+            return (
+              <button
+                key={preset}
+                type="button"
+                aria-pressed={active}
+                onClick={() => applyVoicePref(selectedVoice, preset, selectedLanguage)}
+                className={`h-7 px-2.5 rounded-full text-[11.5px] font-mono transition cursor-pointer border ${
+                  active
+                    ? 'border-[var(--rok-text-primary)] bg-[var(--rok-bg-surface-2)] font-semibold text-[var(--rok-text-primary)]'
+                    : 'border-[var(--rok-border)] bg-[var(--rok-bg-card)] text-[var(--rok-text-secondary)] hover:bg-[var(--rok-bg-surface-2)]/60'
+                }`}
+              >
+                {formatSpeedChip(preset)}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      <p data-testid="voice-pref-feedback" className="text-[11.5px] text-[var(--rok-text-muted)] m-0">
+        {prefFeedback === 'applied'
+          ? bi('已保存 · 将从下一句回复开始生效', 'Applied from next reply', lang)
+          : prefFeedback === 'saved'
+            ? bi('已保存 · 将在下次通话生效', 'Saved for next call', lang)
+            : bi(
+                '设置按 Bot 保存，通话中更改从下一句回复开始生效。',
+                'Saved per Bot. Changes apply starting from the next reply.',
+                lang,
+              )}
+      </p>
+    </div>
+  );
+
+  const renderReplyForm = () => (
+    <form onSubmit={handleSendVoiceText} className="flex items-center gap-1.5">
+      <input
+        type="text"
+        data-testid="voice-call-send-input"
+        value={liveInput}
+        onChange={(e) => setLiveInput(e.target.value)}
+        placeholder={bi('输入并发送至当前语音通话…', 'Type to speak in live call…', lang)}
+        className="flex-1 h-8 px-3 rounded-full bg-[var(--rok-bg-surface-2)] text-[12.5px] outline-none focus:ring-1 focus:ring-[var(--rok-blue-accent)]"
+      />
+      <button
+        type="submit"
+        data-testid="voice-call-send-btn"
+        disabled={!liveInput.trim()}
+        aria-label={bi('发送', 'Send', lang)}
+        className="w-8 h-8 rounded-full bg-[var(--rok-accent)] text-[var(--rok-accent-text)] flex items-center justify-center disabled:opacity-40 cursor-pointer shrink-0 transition active:scale-95"
+      >
+        <Send className="w-3.5 h-3.5" />
+      </button>
+    </form>
+  );
+
+  const renderTranscriptBody = (includeReplyForm = true) => (
+    <div data-testid="voice-call-transcript-panel" className="space-y-2.5">
+      <div ref={transcriptScrollRef} className="max-h-36 overflow-y-auto space-y-1.5 text-[12.5px]">
+        {transcriptLines.length === 0 && !streamingBotLine ? (
+          <div className="text-[var(--rok-text-muted)] py-3 text-center">
+            {bi('尚未转录到任何语音', 'No speech transcribed yet', lang)}
+          </div>
+        ) : (
+          <>
+            {transcriptLines.map((line) => (
+              <div key={line.id} className={`flex gap-1.5 ${line.role === 'user' ? 'justify-end' : 'justify-start'}`}>
+                <div
+                  className={`px-2.5 py-1.5 rounded-[12px] max-w-[88%] whitespace-pre-wrap break-words ${
+                    line.role === 'user'
+                      ? 'bg-[var(--rok-user-bubble)] text-[var(--rok-user-bubble-text)]'
+                      : 'bg-[var(--rok-bg-surface-2)] text-[var(--rok-text-primary)]'
+                  }`}
+                >
+                  <span className="font-semibold mr-1">
+                    {line.role === 'user' ? bi('你', 'You', lang) : agent.name}:
+                  </span>
+                  {line.text}
+                </div>
+              </div>
+            ))}
+            {streamingBotLine && (
+              <div className="flex gap-1.5 justify-start">
+                <div className="px-2.5 py-1.5 rounded-[12px] max-w-[88%] whitespace-pre-wrap break-words bg-[var(--rok-bg-surface-2)] text-[var(--rok-text-primary)]">
+                  <span className="font-semibold mr-1">{agent.name}:</span>
+                  {streamingBotLine}
+                </div>
+              </div>
+            )}
+          </>
+        )}
+      </div>
+
+      {includeReplyForm && renderReplyForm()}
+    </div>
+  );
+
+  const toggleMicMute = () => {
+    const next = !muted;
+    setMuted(next);
+    if (next) {
+      vadRef.current?.reset();
+    }
+    streamRef.current?.getAudioTracks().forEach((t) => {
+      t.enabled = !next;
+    });
+  };
+
+  const latestCaption = streamingBotLine
+    ? { role: 'assistant' as const, text: streamingBotLine }
+    : transcriptLines.length > 0
+      ? transcriptLines[transcriptLines.length - 1]!
+      : null;
+
+  const isOrbActive =
+    phase === 'live' &&
+    (activity === 'agent-speaking' || activity === 'caller-speaking' || activity === 'agent-thinking');
+  const ringScale = Math.min(1.24, Math.max(0.96, 0.96 + audioLevel * 0.28));
+
+  if (minimized) {
+    return (
+      <div
+        data-testid="voice-call-overlay"
+        className="pointer-events-none absolute top-[10px] left-0 right-0 z-30 flex justify-center px-3 sm:px-5"
+      >
+        <div
+          data-testid="voice-call-island"
+          style={{ WebkitAppRegion: 'no-drag' } as React.CSSProperties}
+          className="rok-titlebar-no-drag pointer-events-auto rok-spring-sheet rok-pop-glass w-full sm:w-auto sm:min-w-[360px] max-w-[460px] rounded-[28px] shadow-[0_14px_38px_rgba(0,0,0,0.14),0_2px_8px_rgba(0,0,0,0.06)] text-[var(--rok-text-primary)] overflow-hidden"
+        >
+          <div data-testid="voice-call-card" className="px-3.5 py-2 flex items-center gap-3">
+            <RokBotLivingAvatar
+              id={agent.id}
+              name={agent.name}
+              avatarStyle={(agent as { avatarStyle?: string }).avatarStyle}
+              avatarShape={(agent as { avatarShape?: string }).avatarShape}
+              avatarColor={(agent as { avatarColor?: string }).avatarColor}
+              avatarUrl={agent.avatarUrl}
+              avatarDataUrl={agent.avatarDataUrl}
+              avatarVersion={(agent as { avatarVersion?: string | number | null }).avatarVersion}
+              size={34}
+              thinking={phase === 'live'}
+            />
+
+            <div className="flex-1 min-w-0 space-y-1">
+              <ThinActivityTrack phase={phase} activity={activity} level={audioLevel} muted={muted} />
+              <div className="flex items-center gap-1.5 text-[11px] text-[var(--rok-text-secondary)]">
+                <span data-testid="voice-call-timer" className="font-mono tabular-nums font-medium">
+                  {formatCallDuration(elapsedSec)}
+                </span>
+                <span className="text-[var(--rok-text-muted)]">·</span>
+                <span className="truncate">{statusText}</span>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-1.5 shrink-0">
+              {agents.filter((a) => !a.isGroup && a.id !== agent.id).length > 0 && (
+                <button
+                  type="button"
+                  data-testid="voice-transfer-btn"
+                  aria-pressed={transferOpen}
+                  onClick={() => {
+                    setTransferOpen((v) => !v);
+                    setGearOpen(false);
+                    setCaptionsOpen(false);
+                  }}
+                  aria-label={bi('转接通话', 'Transfer call', lang)}
+                  title={bi('转接通话 (transfer_the_call)', 'Transfer call', lang)}
+                  className={`w-8 h-8 rounded-full flex items-center justify-center transition cursor-pointer ${
+                    transferOpen
+                      ? 'bg-[var(--rok-text-primary)] text-[var(--rok-bg-card)]'
+                      : 'bg-[var(--rok-bg-surface-2)]/90 border border-[var(--rok-border-subtle)]/70 text-[var(--rok-text-secondary)] hover:text-[var(--rok-text-primary)]'
+                  }`}
+                >
+                  <ArrowLeftRight className="w-3.5 h-3.5" />
+                </button>
+              )}
+              <button
+                type="button"
+                data-testid="voice-call-settings-btn"
+                aria-pressed={gearOpen}
+                onClick={() => {
+                  setGearOpen((g) => !g);
+                  setCaptionsOpen(false);
+                }}
+                aria-label={bi('通话设置', 'Call settings', lang)}
+                title={bi('通话设置', 'Call settings', lang)}
+                className={`w-8 h-8 rounded-full flex items-center justify-center transition cursor-pointer ${
+                  gearOpen
+                    ? 'bg-[var(--rok-text-primary)] text-[var(--rok-bg-card)]'
+                    : 'bg-[var(--rok-bg-surface-2)]/90 border border-[var(--rok-border-subtle)]/70 text-[var(--rok-text-secondary)] hover:text-[var(--rok-text-primary)]'
+                }`}
+              >
+                <Settings className="w-3.5 h-3.5" />
+              </button>
+
+              <button
+                type="button"
+                data-testid="voice-call-transcript-btn"
+                aria-pressed={captionsOpen}
+                onClick={() => {
+                  setCaptionsOpen((c) => !c);
+                  setGearOpen(false);
+                }}
+                aria-label={bi('实时字幕与消息', 'Live transcript & messages', lang)}
+                title={bi('实时字幕与消息', 'Live transcript & messages', lang)}
+                className={`w-8 h-8 rounded-full flex items-center justify-center transition cursor-pointer ${
+                  captionsOpen
+                    ? 'bg-[var(--rok-text-primary)] text-[var(--rok-bg-card)]'
+                    : 'bg-[var(--rok-bg-surface-2)]/90 border border-[var(--rok-border-subtle)]/70 text-[var(--rok-text-secondary)] hover:text-[var(--rok-text-primary)]'
+                }`}
+              >
+                <MessageSquareText className="w-3.5 h-3.5" />
+              </button>
+
+              <button
+                type="button"
+                data-testid="voice-call-mute-btn"
+                aria-pressed={muted}
+                onClick={toggleMicMute}
+                aria-label={muted ? bi('取消静音', 'Unmute', lang) : bi('静音', 'Mute', lang)}
+                title={muted ? bi('取消静音', 'Unmute', lang) : bi('静音', 'Mute', lang)}
+                className={`w-8 h-8 rounded-full flex items-center justify-center transition cursor-pointer ${
+                  muted
+                    ? 'bg-[var(--rok-danger)]/15 border border-[var(--rok-danger)]/30 text-[var(--rok-danger)]'
+                    : 'bg-[var(--rok-bg-surface-2)]/90 border border-[var(--rok-border-subtle)]/70 text-[var(--rok-text-secondary)] hover:text-[var(--rok-text-primary)]'
+                }`}
+              >
+                {muted ? <MicOff className="w-3.5 h-3.5" /> : <Mic className="w-3.5 h-3.5" />}
+              </button>
+
+              <button
+                type="button"
+                data-testid="voice-call-expand-btn"
+                onClick={() => setMinimized(false)}
+                aria-label={bi('展开通话弹窗', 'Expand call modal', lang)}
+                title={bi('展开通话弹窗', 'Expand call modal', lang)}
+                className="w-8 h-8 rounded-full bg-[var(--rok-bg-surface-2)]/90 border border-[var(--rok-border-subtle)]/70 text-[var(--rok-text-secondary)] hover:text-[var(--rok-text-primary)] flex items-center justify-center transition cursor-pointer"
+              >
+                <Maximize2 className="w-3.5 h-3.5" />
+              </button>
+
+              <button
+                type="button"
+                data-testid="voice-call-end-btn"
+                onClick={endCall}
+                aria-label={bi('挂断', 'End call', lang)}
+                title={bi('挂断', 'End call', lang)}
+                className="w-8 h-8 rounded-full bg-[#EF4444] text-white flex items-center justify-center shadow-sm hover:opacity-90 transition cursor-pointer"
+              >
+                <PhoneOff className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+
+          {renderMicPermissionBanner()}
+
+          {transferOpen && (
+            <div
+              data-testid="voice-transfer-popover"
+              className="rok-pop-spring mx-3 mb-2.5 p-2.5 rounded-[14px] border border-[var(--rok-border)] bg-[var(--rok-bg-card)] space-y-1.5"
+            >
+              <div className="text-[11.5px] font-semibold text-[var(--rok-text-muted)]">
+                {bi('转接语音通话至另一位 Bot', 'Transfer call to another Bot', lang)}
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {agents
+                  .filter((a) => !a.isGroup && a.id !== agent.id)
+                  .map((target) => (
+                    <button
+                      key={target.id}
+                      type="button"
+                      data-testid={`voice-transfer-target-${target.id}`}
+                      disabled={transferring}
+                      onClick={() => void handleTransferCall(target.id)}
+                      className="h-7 px-2.5 rounded-full bg-[var(--rok-bg-surface-2)] hover:bg-[var(--rok-border)] text-[11.5px] font-medium cursor-pointer"
+                    >
+                      {target.name}
+                    </button>
+                  ))}
+              </div>
+            </div>
+          )}
+
+          {phase === 'failed' && (
+            <div className="px-4 py-2 border-t border-[var(--rok-border-subtle)] flex items-center justify-between text-[12px]">
+              <span className="text-[var(--rok-danger)] font-medium">
+                {bi('语音连接已断开', 'Voice call disconnected', lang)}
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  setPhase('connecting');
+                  setReconnectAttempt((n) => n + 1);
+                }}
+                className="h-7 px-2.5 rounded-full bg-[var(--rok-blue-accent)] text-white inline-flex items-center gap-1 text-[11.5px] font-medium cursor-pointer"
+              >
+                <RefreshCw className="w-3 h-3" />
+                {bi('重连', 'Reconnect', lang)}
+              </button>
+            </div>
+          )}
+
+          {gearOpen && (
+            <div className="px-4 pt-3 pb-3.5 border-t border-[var(--rok-border-subtle)]">
+              {renderSettingsBody(true)}
+            </div>
+          )}
+
+          {captionsOpen && (
+            <div className="px-4 pt-2.5 pb-3 border-t border-[var(--rok-border-subtle)]">
+              {renderTranscriptBody(true)}
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      data-testid="voice-call-overlay"
+      className="pointer-events-none absolute top-[52px] left-0 right-0 z-[60] flex justify-center px-3 sm:px-5"
+    >
+      <div
+        data-testid="voice-call-popup-modal"
+        role="dialog"
+        aria-label={bi(`${agent.name} 语音通话`, `Voice call with ${agent.name}`, lang)}
+        style={{ WebkitAppRegion: 'no-drag' } as React.CSSProperties}
+        className="rok-titlebar-no-drag pointer-events-auto rok-spring-sheet rok-pop-glass w-full max-w-[368px] rounded-[30px] shadow-[0_22px_60px_rgba(0,0,0,0.22),0_4px_14px_rgba(0,0,0,0.08)] text-[var(--rok-text-primary)] overflow-hidden"
+      >
+        <div data-testid="voice-call-card">
+          {/* Phone Modal Top Bar: [⌄ 收起] ... [● MM:SS · Status] */}
+          <div className="px-4 pt-3.5 pb-1 flex items-center justify-between gap-2">
+            <button
+              type="button"
+              data-testid="voice-call-minimize-btn"
+              onClick={() => setMinimized(true)}
+              aria-label={bi('收起为悬浮条', 'Minimize to floating island', lang)}
+              style={{ WebkitAppRegion: 'no-drag' } as React.CSSProperties}
+              className="rok-titlebar-no-drag h-9 pl-3 pr-3.5 rounded-full bg-[var(--rok-bg-surface-2)]/95 border border-[var(--rok-border-subtle)] text-[12.5px] font-medium text-[var(--rok-text-secondary)] hover:text-[var(--rok-text-primary)] inline-flex items-center gap-1 transition cursor-pointer shrink-0"
+            >
+              <ChevronDown className="w-3.5 h-3.5" />
+              <span>{bi('收起', 'Minimize', lang)}</span>
+            </button>
+
+            <div className="flex items-center gap-1.5">
+              {agents.filter((a) => !a.isGroup && a.id !== agent.id).length > 0 && (
+                <button
+                  type="button"
+                  data-testid="voice-transfer-expanded-btn"
+                  aria-pressed={transferOpen}
+                  onClick={() => {
+                    setTransferOpen((v) => !v);
+                    setGearOpen(false);
+                    setCaptionsOpen(false);
+                  }}
+                  aria-label={bi('转接通话', 'Transfer call', lang)}
+                  title={bi('转接通话', 'Transfer call', lang)}
+                  className={`h-7 px-2.5 rounded-full inline-flex items-center gap-1 text-[11.5px] font-medium transition cursor-pointer ${
+                    transferOpen
+                      ? 'bg-[var(--rok-blue-accent)] text-white'
+                      : 'bg-[var(--rok-bg-surface-2)]/85 border border-[var(--rok-border-subtle)] text-[var(--rok-text-secondary)] hover:text-[var(--rok-text-primary)]'
+                  }`}
+                >
+                  <ArrowLeftRight className="w-3 h-3" />
+                  <span>{bi('转接', 'Transfer', lang)}</span>
+                </button>
+              )}
+              <div className="h-7 px-2.5 rounded-full bg-[var(--rok-bg-surface-2)]/85 border border-[var(--rok-border-subtle)] text-[11.5px] flex items-center gap-1.5">
+                <span
+                  className={`w-2 h-2 rounded-full shrink-0 ${
+                    phase === 'live'
+                      ? 'bg-[var(--rok-success)] animate-pulse'
+                      : phase === 'failed'
+                        ? 'bg-[var(--rok-danger)]'
+                        : 'bg-amber-500 animate-pulse'
+                  }`}
+                />
+                <span data-testid="voice-call-timer" className="font-mono tabular-nums font-semibold">
+                  {formatCallDuration(elapsedSec)}
+                </span>
+                <span className="text-[var(--rok-text-muted)]">·</span>
+                <span className="text-[var(--rok-text-secondary)] truncate max-w-[96px]">{statusText}</span>
+              </div>
+            </div>
+          </div>
+
+          {/* Centered Pulsing Fluid Bot Orb with concentric acoustic rings */}
+          <div className="px-5 pt-3 pb-2.5 flex flex-col items-center text-center">
+            <div className="relative w-32 h-32 flex items-center justify-center">
+              <span
+                aria-hidden="true"
+                className={`absolute inset-0 rounded-full border border-[var(--rok-blue-accent)]/25 transition-transform duration-300 ${
+                  isOrbActive ? 'rok-acoustic-ring' : 'opacity-45'
+                }`}
+                style={{ transform: `scale(${ringScale})` }}
+              />
+              <span
+                aria-hidden="true"
+                className={`absolute inset-2.5 rounded-full border border-[var(--rok-blue-accent)]/35 transition-transform duration-300 ${
+                  isOrbActive ? 'rok-acoustic-ring' : 'opacity-60'
+                }`}
+                style={isOrbActive ? { animationDelay: '0.7s' } : undefined}
+              />
+              <span
+                aria-hidden="true"
+                className="absolute inset-5 rounded-full bg-[var(--rok-blue-accent)]/10 blur-md pointer-events-none"
+              />
+              <RokBotLivingAvatar
+                id={agent.id}
+                name={agent.name}
+                avatarStyle={(agent as { avatarStyle?: string }).avatarStyle}
+                avatarShape={(agent as { avatarShape?: string }).avatarShape}
+                avatarColor={(agent as { avatarColor?: string }).avatarColor}
+                avatarUrl={agent.avatarUrl}
+                avatarDataUrl={agent.avatarDataUrl}
+                avatarVersion={(agent as { avatarVersion?: string | number | null }).avatarVersion}
+                size={84}
+                thinking={phase === 'live'}
+              />
+            </div>
+
+            <div className="mt-1 text-[17.5px] font-bold tracking-tight truncate max-w-full">
+              {agent.name}
+            </div>
+            <div className="mt-1.5 flex items-center justify-center">
+              <DottedWaveform phase={phase} activity={activity} level={audioLevel} muted={muted} dotCount={16} />
+            </div>
+          </div>
+
+          {renderMicPermissionBanner()}
+
+          {transferOpen && (
+            <div
+              data-testid="voice-transfer-popover"
+              className="rok-pop-spring mx-3 mb-2.5 p-2.5 rounded-[14px] border border-[var(--rok-border)] bg-[var(--rok-bg-card)] space-y-1.5"
+            >
+              <div className="text-[11.5px] font-semibold text-[var(--rok-text-muted)]">
+                {bi('转接语音通话至另一位 Bot', 'Transfer call to another Bot', lang)}
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {agents
+                  .filter((a) => !a.isGroup && a.id !== agent.id)
+                  .map((target) => (
+                    <button
+                      key={target.id}
+                      type="button"
+                      data-testid={`voice-transfer-target-${target.id}`}
+                      disabled={transferring}
+                      onClick={() => void handleTransferCall(target.id)}
+                      className="h-7 px-2.5 rounded-full bg-[var(--rok-bg-surface-2)] hover:bg-[var(--rok-border)] text-[11.5px] font-medium cursor-pointer"
+                    >
+                      {target.name}
+                    </button>
+                  ))}
+              </div>
+            </div>
+          )}
+
+          {phase === 'failed' && (
+            <div className="mx-4 mb-2.5 px-3.5 py-2 rounded-[14px] bg-[var(--rok-danger)]/10 border border-[var(--rok-danger)]/25 flex items-center justify-between text-[12px]">
+              <span className="text-[var(--rok-danger)] font-medium">
+                {bi('语音连接已断开', 'Voice call disconnected', lang)}
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  setPhase('connecting');
+                  setReconnectAttempt((n) => n + 1);
+                }}
+                className="h-7 px-2.5 rounded-full bg-[var(--rok-blue-accent)] text-white inline-flex items-center gap-1 text-[11.5px] font-medium cursor-pointer"
+              >
+                <RefreshCw className="w-3 h-3" />
+                {bi('重连', 'Reconnect', lang)}
+              </button>
+            </div>
+          )}
+
+          {/* Rolling Captions Ticker + In-Call Reply Box */}
+          <div className="px-4 pb-3 space-y-2">
+            {captionsOpen ? (
+              <div className="p-2.5 rounded-[16px] bg-[var(--rok-bg-card)]/75 border border-[var(--rok-border-subtle)]">
+                {renderTranscriptBody(false)}
+              </div>
+            ) : (
+              <div
+                data-testid="voice-call-rolling-caption"
+                className="px-3 py-1.5 rounded-[12px] bg-[var(--rok-bg-surface-2)]/70 text-[12px] text-[var(--rok-text-secondary)] text-center truncate min-h-[28px] flex items-center justify-center"
+              >
+                {latestCaption ? (
+                  <span>
+                    <strong className="text-[var(--rok-text-primary)] mr-1">
+                      {latestCaption.role === 'user' ? bi('你', 'You', lang) : agent.name}:
+                    </strong>
+                    {latestCaption.text}
+                  </span>
+                ) : (
+                  <span className="text-[var(--rok-text-muted)]">
+                    {bi('实时语音字幕将显示在这里', 'Live voice captions appear here', lang)}
+                  </span>
+                )}
+              </div>
+            )}
+
+            {renderReplyForm()}
+          </div>
+
+          {gearOpen && (
+            <div className="px-4 py-3 border-t border-[var(--rok-border-subtle)] max-h-[220px] overflow-y-auto bg-[var(--rok-bg-card)]/60">
+              {renderSettingsBody(false)}
+            </div>
+          )}
+
+          {/* Bottom 4-Control Phone Call Dock + Hangup: [🎤] [🔊] [💬] [⚙️] [🔴 📞 挂断] */}
+          <div className="px-4 py-3 border-t border-[var(--rok-border-subtle)] bg-[var(--rok-bg-card)]/55 flex items-center justify-between gap-2">
+            <button
+              type="button"
+              data-testid="voice-call-mute-btn"
+              aria-pressed={muted}
+              onClick={toggleMicMute}
+              aria-label={muted ? bi('取消静音', 'Unmute', lang) : bi('静音', 'Mute', lang)}
+              title={muted ? bi('取消静音', 'Unmute', lang) : bi('静音', 'Mute', lang)}
+              className={`w-10 h-10 rounded-full flex items-center justify-center transition cursor-pointer active:scale-95 ${
+                muted
+                  ? 'bg-[var(--rok-danger)]/15 border border-[var(--rok-danger)]/35 text-[var(--rok-danger)]'
+                  : 'bg-[var(--rok-bg-surface-2)] border border-[var(--rok-border-subtle)] text-[var(--rok-text-primary)] hover:bg-[var(--rok-border)]/60'
+              }`}
+            >
+              {muted ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
+            </button>
+
+            <button
+              type="button"
+              data-testid="voice-call-speaker-btn"
+              aria-pressed={speakerMuted}
+              onClick={() => setSpeakerMuted((s) => !s)}
+              aria-label={speakerMuted ? bi('开启扬声器', 'Unmute speaker', lang) : bi('扬声器', 'Speaker', lang)}
+              title={speakerMuted ? bi('开启扬声器', 'Unmute speaker', lang) : bi('扬声器', 'Speaker', lang)}
+              className={`w-10 h-10 rounded-full flex items-center justify-center transition cursor-pointer active:scale-95 ${
+                speakerMuted
+                  ? 'bg-[var(--rok-danger)]/15 border border-[var(--rok-danger)]/35 text-[var(--rok-danger)]'
+                  : 'bg-[var(--rok-bg-surface-2)] border border-[var(--rok-border-subtle)] text-[var(--rok-text-primary)] hover:bg-[var(--rok-border)]/60'
+              }`}
+            >
+              {speakerMuted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+            </button>
+
+            <button
+              type="button"
+              data-testid="voice-call-transcript-btn"
+              aria-pressed={captionsOpen}
+              onClick={() => {
+                setCaptionsOpen((c) => !c);
+                setGearOpen(false);
+              }}
+              aria-label={bi('实时字幕与消息', 'Live transcript & messages', lang)}
+              title={bi('实时字幕与消息', 'Live transcript & messages', lang)}
+              className={`w-10 h-10 rounded-full flex items-center justify-center transition cursor-pointer active:scale-95 ${
+                captionsOpen
+                  ? 'bg-[var(--rok-text-primary)] text-[var(--rok-bg-card)]'
+                  : 'bg-[var(--rok-bg-surface-2)] border border-[var(--rok-border-subtle)] text-[var(--rok-text-primary)] hover:bg-[var(--rok-border)]/60'
+              }`}
+            >
+              <MessageSquareText className="w-4 h-4" />
+            </button>
+
+            <button
+              type="button"
+              data-testid="voice-call-settings-btn"
+              aria-pressed={gearOpen}
+              onClick={() => {
+                setGearOpen((g) => !g);
+                setCaptionsOpen(false);
+              }}
+              aria-label={bi('通话设置', 'Call settings', lang)}
+              title={bi('通话设置', 'Call settings', lang)}
+              className={`w-10 h-10 rounded-full flex items-center justify-center transition cursor-pointer active:scale-95 ${
+                gearOpen
+                  ? 'bg-[var(--rok-text-primary)] text-[var(--rok-bg-card)]'
+                  : 'bg-[var(--rok-bg-surface-2)] border border-[var(--rok-border-subtle)] text-[var(--rok-text-primary)] hover:bg-[var(--rok-border)]/60'
+              }`}
+            >
+              <Settings className="w-4 h-4" />
+            </button>
+
+            <button
+              type="button"
+              data-testid="voice-call-end-btn"
+              onClick={endCall}
+              aria-label={bi('挂断', 'End call', lang)}
+              title={bi('挂断', 'End call', lang)}
+              className="h-10 px-4 rounded-full bg-[#EF4444] text-white inline-flex items-center justify-center gap-1.5 text-[13px] font-semibold shadow-sm hover:opacity-90 transition cursor-pointer active:scale-95"
+            >
+              <PhoneOff className="w-4 h-4" />
+              <span>{bi('挂断', 'End', lang)}</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};

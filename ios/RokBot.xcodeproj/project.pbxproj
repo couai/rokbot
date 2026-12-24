@@ -1,0 +1,390 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 56;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		222F0DBFFE5EB23DCD3FD16F /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 6C36FFE920F24CEDB7CFDBFC /* Assets.xcassets */; };
+		AA644E6E426CDB10E81F5245 /* RokBotCore in Frameworks */ = {isa = PBXBuildFile; productRef = BFCCA513B162EFF4FD7FCC87 /* RokBotCore */; };
+		E10122191E357587BAFADFC9 /* AccountSwitcherSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5F193642640F2BDA85901109 /* AccountSwitcherSheet.swift */; };
+		6D161A70C13D0774D24B6D09 /* AvatarStyleView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9DCA4A0DB28874768FCD90E7 /* AvatarStyleView.swift */; };
+		74DB855CC26E62D70A9DE5DC /* BotDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 722A9DF475A36721A26FD93A /* BotDetailView.swift */; };
+		69AFC12777F1C97E4BF69138 /* BrandLogoTile.swift in Sources */ = {isa = PBXBuildFile; fileRef = 01E987C4F9FC1F00FAF12FAE /* BrandLogoTile.swift */; };
+		F63A9B21FE5C9CA671FF963A /* ChatGestureBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = E1E613FBD985CD0D8B6A4886 /* ChatGestureBridge.swift */; };
+		D69B95F6DF9FF84046C0CFD5 /* ChatView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3F62EF9046BE969AB3A26E01 /* ChatView.swift */; };
+		E0460A8101BFE0EBB12E074D /* ConnectorsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F4AB29E3B9EBB7C16C92A62B /* ConnectorsView.swift */; };
+		B5BB972371A836F1A2495BE2 /* ContextInspectorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 169E025F1E0CB7C524A76A73 /* ContextInspectorView.swift */; };
+		8F713F7310EDFE1967B81E79 /* FilePreviewSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6EBB5B199E81AB19E40457E9 /* FilePreviewSheet.swift */; };
+		5682A7E1070F8B640640FCC1 /* HomeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9C666FDBDED74B7E3B21DC87 /* HomeView.swift */; };
+		E87FD3BA9291B63F065CD7C9 /* LivingBrandViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = C337F1F52860CDFAC1F0EBA1 /* LivingBrandViews.swift */; };
+		47D34D74753D66CD11D4FA35 /* LocalNotificationManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5FBC4F6F5DD5D39AC5F06E3A /* LocalNotificationManager.swift */; };
+		1F5D3C6A4588A90D7C9018B5 /* MarkdownRenderer.swift in Sources */ = {isa = PBXBuildFile; fileRef = B248673DD5521D922E0666E1 /* MarkdownRenderer.swift */; };
+		332E1BEB31FB6788ED6DC88A /* MessageReactionOverlay.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0AE9956FC16F63037B6412D1 /* MessageReactionOverlay.swift */; };
+		8C0F3B8E0B94CBEFD9C614A2 /* OnboardingOverlay.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8B39CAF9C61CE71247E1FD4A /* OnboardingOverlay.swift */; };
+		03C340B68544B2FA00405172 /* PairingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 500D0669DFE22EFCEDDE8DDF /* PairingView.swift */; };
+		E9C7623AFF62297E6C97B433 /* PluginPlatformViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 32AF0851E3F7E241C11F1F11 /* PluginPlatformViews.swift */; };
+		BE969D70B1BA16FC7DB8CC9B /* ProactiveSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2D41B811D947826C41245EA /* ProactiveSettingsView.swift */; };
+		A9EAE346E6225E64E7E7E751 /* RichCardViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0EBC38D6CF7126D182DBBCFB /* RichCardViews.swift */; };
+		C2A313FF218DC99CA39807B2 /* RokBotApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 73502310076D97A625073B6C /* RokBotApp.swift */; };
+		31876122D4A89B133E8DF8B1 /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E31AAFE485E043C801E4D669 /* SettingsView.swift */; };
+		4F1EC0F44B9CF3B69629D3D3 /* ThemeComponents.swift in Sources */ = {isa = PBXBuildFile; fileRef = 18A11E6D6B636A206255CD72 /* ThemeComponents.swift */; };
+		4F6F327D796B58BB2F4F3A66 /* UsageReportView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8D0BD4EF8E6AF4A182534D01 /* UsageReportView.swift */; };
+		FD66024393E08AA8E0875DCA /* VNCWebView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 41240DA90E55B7A7405F48D1 /* VNCWebView.swift */; };
+		810984ECCC743774A9B46EAB /* VoiceCallView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E6D4E77BEB55BACC60027A5 /* VoiceCallView.swift */; };
+		DBF3A4DF59FED52E95A13AE4 /* WelcomeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A935DDA71215BF3904FDF195 /* WelcomeView.swift */; };
+		F7E710C42A251CADF7382C7A /* ping-1-open-blip.wav in Resources */ = {isa = PBXBuildFile; fileRef = CC5A09BEBF2CD7681357F32A /* ping-1-open-blip.wav */; };
+		015A57A07419470F2626273C /* ping-2-tick.wav in Resources */ = {isa = PBXBuildFile; fileRef = 9534C76B89F0AAADE82533AF /* ping-2-tick.wav */; };
+		C851AC4B430E5FE37F0D2A4A /* ping-3-double-tick.wav in Resources */ = {isa = PBXBuildFile; fileRef = 825FEB774AA8744D47ADC15A /* ping-3-double-tick.wav */; };
+		F18B13C9FE9B06A720DB5CFC /* ping-4-chime-a.wav in Resources */ = {isa = PBXBuildFile; fileRef = A820B10E5B51F9E6213A00D7 /* ping-4-chime-a.wav */; };
+		ADF090108B4FB70B71B20119 /* ping-5-chime-b.wav in Resources */ = {isa = PBXBuildFile; fileRef = 73A64506A922ABDC89B25614 /* ping-5-chime-b.wav */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		5F193642640F2BDA85901109 /* AccountSwitcherSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AccountSwitcherSheet.swift"; sourceTree = "<group>"; };
+		9DCA4A0DB28874768FCD90E7 /* AvatarStyleView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AvatarStyleView.swift"; sourceTree = "<group>"; };
+		722A9DF475A36721A26FD93A /* BotDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "BotDetailView.swift"; sourceTree = "<group>"; };
+		01E987C4F9FC1F00FAF12FAE /* BrandLogoTile.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "BrandLogoTile.swift"; sourceTree = "<group>"; };
+		E1E613FBD985CD0D8B6A4886 /* ChatGestureBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "ChatGestureBridge.swift"; sourceTree = "<group>"; };
+		3F62EF9046BE969AB3A26E01 /* ChatView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "ChatView.swift"; sourceTree = "<group>"; };
+		F4AB29E3B9EBB7C16C92A62B /* ConnectorsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "ConnectorsView.swift"; sourceTree = "<group>"; };
+		169E025F1E0CB7C524A76A73 /* ContextInspectorView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "ContextInspectorView.swift"; sourceTree = "<group>"; };
+		6EBB5B199E81AB19E40457E9 /* FilePreviewSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "FilePreviewSheet.swift"; sourceTree = "<group>"; };
+		9C666FDBDED74B7E3B21DC87 /* HomeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "HomeView.swift"; sourceTree = "<group>"; };
+		C337F1F52860CDFAC1F0EBA1 /* LivingBrandViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "LivingBrandViews.swift"; sourceTree = "<group>"; };
+		5FBC4F6F5DD5D39AC5F06E3A /* LocalNotificationManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "LocalNotificationManager.swift"; sourceTree = "<group>"; };
+		B248673DD5521D922E0666E1 /* MarkdownRenderer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MarkdownRenderer.swift"; sourceTree = "<group>"; };
+		0AE9956FC16F63037B6412D1 /* MessageReactionOverlay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MessageReactionOverlay.swift"; sourceTree = "<group>"; };
+		8B39CAF9C61CE71247E1FD4A /* OnboardingOverlay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "OnboardingOverlay.swift"; sourceTree = "<group>"; };
+		500D0669DFE22EFCEDDE8DDF /* PairingView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "PairingView.swift"; sourceTree = "<group>"; };
+		32AF0851E3F7E241C11F1F11 /* PluginPlatformViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "PluginPlatformViews.swift"; sourceTree = "<group>"; };
+		D2D41B811D947826C41245EA /* ProactiveSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "ProactiveSettingsView.swift"; sourceTree = "<group>"; };
+		0EBC38D6CF7126D182DBBCFB /* RichCardViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "RichCardViews.swift"; sourceTree = "<group>"; };
+		73502310076D97A625073B6C /* RokBotApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "RokBotApp.swift"; sourceTree = "<group>"; };
+		E31AAFE485E043C801E4D669 /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "SettingsView.swift"; sourceTree = "<group>"; };
+		18A11E6D6B636A206255CD72 /* ThemeComponents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "ThemeComponents.swift"; sourceTree = "<group>"; };
+		8D0BD4EF8E6AF4A182534D01 /* UsageReportView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "UsageReportView.swift"; sourceTree = "<group>"; };
+		41240DA90E55B7A7405F48D1 /* VNCWebView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "VNCWebView.swift"; sourceTree = "<group>"; };
+		4E6D4E77BEB55BACC60027A5 /* VoiceCallView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "VoiceCallView.swift"; sourceTree = "<group>"; };
+		A935DDA71215BF3904FDF195 /* WelcomeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "WelcomeView.swift"; sourceTree = "<group>"; };
+		CC5A09BEBF2CD7681357F32A /* ping-1-open-blip.wav */ = {isa = PBXFileReference; lastKnownFileType = audio.wav; path = "ping-1-open-blip.wav"; sourceTree = "<group>"; };
+		9534C76B89F0AAADE82533AF /* ping-2-tick.wav */ = {isa = PBXFileReference; lastKnownFileType = audio.wav; path = "ping-2-tick.wav"; sourceTree = "<group>"; };
+		825FEB774AA8744D47ADC15A /* ping-3-double-tick.wav */ = {isa = PBXFileReference; lastKnownFileType = audio.wav; path = "ping-3-double-tick.wav"; sourceTree = "<group>"; };
+		A820B10E5B51F9E6213A00D7 /* ping-4-chime-a.wav */ = {isa = PBXFileReference; lastKnownFileType = audio.wav; path = "ping-4-chime-a.wav"; sourceTree = "<group>"; };
+		73A64506A922ABDC89B25614 /* ping-5-chime-b.wav */ = {isa = PBXFileReference; lastKnownFileType = audio.wav; path = "ping-5-chime-b.wav"; sourceTree = "<group>"; };
+		6C36FFE920F24CEDB7CFDBFC /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = "App/Assets.xcassets"; sourceTree = "<group>"; };
+		68E77A9D7BC78A97D4F4E27B /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = "App/Info.plist"; sourceTree = "<group>"; };
+		5D73E5B53BA6E86F74BB0890 /* RokBot.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = RokBot.app; sourceTree = BUILT_PRODUCTS_DIR; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		CF5BDB0BEAFE176F9629192A /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				AA644E6E426CDB10E81F5245 /* RokBotCore in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		ADCF10F76EBF2A74473E9DC4 = {
+			isa = PBXGroup;
+			children = (
+				9642F1047C1002A1EE72F0DB /* Sources */,
+				22D02A9EFAC9B3FBBAEBE062 /* Sounds */,
+				6C36FFE920F24CEDB7CFDBFC /* Assets.xcassets */,
+				68E77A9D7BC78A97D4F4E27B /* Info.plist */,
+				00C45FD35CB0F9C5F764F070 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		9642F1047C1002A1EE72F0DB /* Sources */ = {
+			isa = PBXGroup;
+			children = (
+				5F193642640F2BDA85901109 /* AccountSwitcherSheet.swift */,
+				9DCA4A0DB28874768FCD90E7 /* AvatarStyleView.swift */,
+				722A9DF475A36721A26FD93A /* BotDetailView.swift */,
+				01E987C4F9FC1F00FAF12FAE /* BrandLogoTile.swift */,
+				E1E613FBD985CD0D8B6A4886 /* ChatGestureBridge.swift */,
+				3F62EF9046BE969AB3A26E01 /* ChatView.swift */,
+				F4AB29E3B9EBB7C16C92A62B /* ConnectorsView.swift */,
+				169E025F1E0CB7C524A76A73 /* ContextInspectorView.swift */,
+				6EBB5B199E81AB19E40457E9 /* FilePreviewSheet.swift */,
+				9C666FDBDED74B7E3B21DC87 /* HomeView.swift */,
+				C337F1F52860CDFAC1F0EBA1 /* LivingBrandViews.swift */,
+				5FBC4F6F5DD5D39AC5F06E3A /* LocalNotificationManager.swift */,
+				B248673DD5521D922E0666E1 /* MarkdownRenderer.swift */,
+				0AE9956FC16F63037B6412D1 /* MessageReactionOverlay.swift */,
+				8B39CAF9C61CE71247E1FD4A /* OnboardingOverlay.swift */,
+				500D0669DFE22EFCEDDE8DDF /* PairingView.swift */,
+				32AF0851E3F7E241C11F1F11 /* PluginPlatformViews.swift */,
+				D2D41B811D947826C41245EA /* ProactiveSettingsView.swift */,
+				0EBC38D6CF7126D182DBBCFB /* RichCardViews.swift */,
+				73502310076D97A625073B6C /* RokBotApp.swift */,
+				E31AAFE485E043C801E4D669 /* SettingsView.swift */,
+				18A11E6D6B636A206255CD72 /* ThemeComponents.swift */,
+				8D0BD4EF8E6AF4A182534D01 /* UsageReportView.swift */,
+				41240DA90E55B7A7405F48D1 /* VNCWebView.swift */,
+				4E6D4E77BEB55BACC60027A5 /* VoiceCallView.swift */,
+				A935DDA71215BF3904FDF195 /* WelcomeView.swift */,
+			);
+			path = App/Sources;
+			sourceTree = "<group>";
+		};
+		22D02A9EFAC9B3FBBAEBE062 /* Sounds */ = {
+			isa = PBXGroup;
+			children = (
+				CC5A09BEBF2CD7681357F32A /* ping-1-open-blip.wav */,
+				9534C76B89F0AAADE82533AF /* ping-2-tick.wav */,
+				825FEB774AA8744D47ADC15A /* ping-3-double-tick.wav */,
+				A820B10E5B51F9E6213A00D7 /* ping-4-chime-a.wav */,
+				73A64506A922ABDC89B25614 /* ping-5-chime-b.wav */,
+			);
+			path = App/Resources/Sounds;
+			sourceTree = "<group>";
+		};
+		00C45FD35CB0F9C5F764F070 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				5D73E5B53BA6E86F74BB0890 /* RokBot.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		983CCA642598A33CB6640EFF /* RokBot */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 9EA62D25DFD1EFBA21F6DE7B /* Build configuration list for PBXNativeTarget "RokBot" */;
+			buildPhases = (
+				1CDF2F71A52B082132B04DFF /* Sources */,
+				CF5BDB0BEAFE176F9629192A /* Frameworks */,
+				C02F1309AF4906C92F1EAD44 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = RokBot;
+			packageProductDependencies = (
+				BFCCA513B162EFF4FD7FCC87 /* RokBotCore */,
+			);
+			productName = RokBot;
+			productReference = 5D73E5B53BA6E86F74BB0890 /* RokBot.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		98F54143AB4E86B28C3AFEE0 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 2600;
+				LastUpgradeCheck = 2600;
+				TargetAttributes = {
+					983CCA642598A33CB6640EFF = {
+						CreatedOnToolsVersion = 26.0;
+					};
+				};
+			};
+			buildConfigurationList = 247BF104A9AD002C539DA531 /* Build configuration list for PBXProject "RokBot" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				zh-Hans,
+				Base,
+			);
+			mainGroup = ADCF10F76EBF2A74473E9DC4;
+			packageReferences = (
+				4D25E8C490E8EAD3FE4DA03C /* XCLocalSwiftPackageReference "." */,
+			);
+			productRefGroup = 00C45FD35CB0F9C5F764F070 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				983CCA642598A33CB6640EFF /* RokBot */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		C02F1309AF4906C92F1EAD44 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				222F0DBFFE5EB23DCD3FD16F,
+				F7E710C42A251CADF7382C7A,
+				015A57A07419470F2626273C,
+				C851AC4B430E5FE37F0D2A4A,
+				F18B13C9FE9B06A720DB5CFC,
+				ADF090108B4FB70B71B20119,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		1CDF2F71A52B082132B04DFF /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				E10122191E357587BAFADFC9 /* AccountSwitcherSheet.swift in Sources */,
+				6D161A70C13D0774D24B6D09 /* AvatarStyleView.swift in Sources */,
+				74DB855CC26E62D70A9DE5DC /* BotDetailView.swift in Sources */,
+				69AFC12777F1C97E4BF69138 /* BrandLogoTile.swift in Sources */,
+				F63A9B21FE5C9CA671FF963A /* ChatGestureBridge.swift in Sources */,
+				D69B95F6DF9FF84046C0CFD5 /* ChatView.swift in Sources */,
+				E0460A8101BFE0EBB12E074D /* ConnectorsView.swift in Sources */,
+				B5BB972371A836F1A2495BE2 /* ContextInspectorView.swift in Sources */,
+				8F713F7310EDFE1967B81E79 /* FilePreviewSheet.swift in Sources */,
+				5682A7E1070F8B640640FCC1 /* HomeView.swift in Sources */,
+				E87FD3BA9291B63F065CD7C9 /* LivingBrandViews.swift in Sources */,
+				47D34D74753D66CD11D4FA35 /* LocalNotificationManager.swift in Sources */,
+				1F5D3C6A4588A90D7C9018B5 /* MarkdownRenderer.swift in Sources */,
+				332E1BEB31FB6788ED6DC88A /* MessageReactionOverlay.swift in Sources */,
+				8C0F3B8E0B94CBEFD9C614A2 /* OnboardingOverlay.swift in Sources */,
+				03C340B68544B2FA00405172 /* PairingView.swift in Sources */,
+				E9C7623AFF62297E6C97B433 /* PluginPlatformViews.swift in Sources */,
+				BE969D70B1BA16FC7DB8CC9B /* ProactiveSettingsView.swift in Sources */,
+				A9EAE346E6225E64E7E7E751 /* RichCardViews.swift in Sources */,
+				C2A313FF218DC99CA39807B2 /* RokBotApp.swift in Sources */,
+				31876122D4A89B133E8DF8B1 /* SettingsView.swift in Sources */,
+				4F1EC0F44B9CF3B69629D3D3 /* ThemeComponents.swift in Sources */,
+				4F6F327D796B58BB2F4F3A66 /* UsageReportView.swift in Sources */,
+				FD66024393E08AA8E0875DCA /* VNCWebView.swift in Sources */,
+				810984ECCC743774A9B46EAB /* VoiceCallView.swift in Sources */,
+				DBF3A4DF59FED52E95A13AE4 /* WelcomeView.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		73BFC4993D558C2844970A56 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 6.0;
+			};
+			name = Debug;
+		};
+		3C5BC6FE1E438E679FB7F74F /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_VERSION = 6.0;
+			};
+			name = Release;
+		};
+		CC982C4F58FE5F6D2B2680C2 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_STYLE = Automatic;
+				DEVELOPMENT_TEAM = 33R6USA42W;
+				CURRENT_PROJECT_VERSION = 50;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = App/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 0.1.50;
+				PRODUCT_BUNDLE_IDENTIFIER = dev.rokbot.app;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		06B6A15813AE62FDCFE74422 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_STYLE = Automatic;
+				DEVELOPMENT_TEAM = 33R6USA42W;
+				CURRENT_PROJECT_VERSION = 50;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = App/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 0.1.50;
+				PRODUCT_BUNDLE_IDENTIFIER = dev.rokbot.app;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		247BF104A9AD002C539DA531 /* Build configuration list for PBXProject "RokBot" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				73BFC4993D558C2844970A56 /* Debug */,
+				3C5BC6FE1E438E679FB7F74F /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		9EA62D25DFD1EFBA21F6DE7B /* Build configuration list for PBXNativeTarget "RokBot" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				CC982C4F58FE5F6D2B2680C2 /* Debug */,
+				06B6A15813AE62FDCFE74422 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		4D25E8C490E8EAD3FE4DA03C /* XCLocalSwiftPackageReference "." */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = .;
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		BFCCA513B162EFF4FD7FCC87 /* RokBotCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 4D25E8C490E8EAD3FE4DA03C /* XCLocalSwiftPackageReference "." */;
+			productName = RokBotCore;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = 98F54143AB4E86B28C3AFEE0 /* Project object */;
+}

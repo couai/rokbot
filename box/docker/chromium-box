@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export DISPLAY="${DISPLAY:-:1}"
+disp_num="${DISPLAY#:}"
+disp_num="${disp_num%%.*}"
+if ! [[ "${disp_num}" =~ ^[0-9]+$ ]]; then
+  disp_num=1
+fi
+profile_dir="/home/box/.config/chromium-box/disp-${disp_num}"
+cdp_port="${CHROMIUM_CDP_PORT:-$((9221 + disp_num))}"
+
+mkdir -p "${profile_dir}"
+CHROMIUM_FLAGS=(
+  --no-sandbox
+  --disable-dev-shm-usage
+  --disable-gpu
+  --no-first-run
+  --no-default-browser-check
+  "--user-data-dir=${profile_dir}"
+  "--remote-debugging-port=${cdp_port}"
+  --remote-debugging-address=127.0.0.1
+)
+
+if [[ "$(id -u)" -eq 0 ]]; then
+  chown -R box:box /home/box/.config/chromium-box
+  exec runuser -u box -- env DISPLAY="${DISPLAY}" HOME=/home/box USER=box \
+    /usr/bin/chromium "${CHROMIUM_FLAGS[@]}" "$@"
+fi
+
+exec /usr/bin/chromium "${CHROMIUM_FLAGS[@]}" "$@"

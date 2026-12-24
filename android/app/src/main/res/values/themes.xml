@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.RokBot" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/rokbot_window_light</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:colorPrimary">#141414</item>
+        <item name="android:colorAccent">#141414</item>
+        <item name="android:colorControlActivated">#141414</item>
+    </style>
+
+    <style name="Theme.RokBot.Dark" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/rokbot_window_dark</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:colorPrimary">#F5F5F7</item>
+        <item name="android:colorAccent">#F5F5F7</item>
+        <item name="android:colorControlActivated">#F5F5F7</item>
+    </style>
+
+    <style name="Theme.RokBot.NoDisplay" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowNoTitle">true</item>
+    </style>
+
+    <color name="rokbot_window_light">#FCFCFC</color>
+    <color name="rokbot_window_dark">#141414</color>
+</resources>

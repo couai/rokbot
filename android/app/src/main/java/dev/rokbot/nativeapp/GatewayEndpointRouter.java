@@ -1,0 +1,213 @@
+package dev.rokbot.nativeapp;
+
+import android.content.Context;
+import android.media.audiofx.AcousticEchoCanceler;
+import org.json.JSONObject;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.util.Locale;
+
+/**
+ * Pure gateway routing & endpoint classification helpers (zero okhttp3.* imports).
+ */
+public final class GatewayEndpointRouter {
+    private GatewayEndpointRouter() {}
+
+    public static String getLastAgentId() {
+        return AppContextHolder.getLastAgentId();
+    }
+
+    public static void setLastAgentId(String agentId) {
+        AppContextHolder.setLastAgentId(agentId);
+    }
+
+    public static JSONObject parseJsonObject(byte[] data) {
+        if (data == null || data.length == 0) return null;
+        try {
+            return new JSONObject(new String(data, StandardCharsets.UTF_8));
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    public static boolean hasSseAcceptHeader(String acceptHeader) {
+        return acceptHeader != null && acceptHeader.toLowerCase(Locale.US).contains("text/event-stream");
+    }
+
+    public static String resolveGatewayBaseUrl(Context context) {
+        String gatewayUrl = TailcatManager.get().resolveServerUrl(context);
+        if ((gatewayUrl == null || gatewayUrl.isEmpty()) && !Storage.isTailcatEnabled(context)) {
+            gatewayUrl = Storage.getGatewayUrl(context);
+        }
+        return gatewayUrl;
+    }
+
+    public static boolean isLoopbackHost(String host) {
+        String h = normalizeHost(host);
+        return "127.0.0.1".equals(h) || "localhost".equals(h) || "::1".equals(h) || "[::1]".equals(h);
+    }
+
+    public static String resolveDirectServerOriginIfCandidate(Context context, String reqHost) {
+        if (context == null || reqHost == null || reqHost.isEmpty()) return null;
+        if (Storage.isTailcatEnabled(context)) {
+            if (!isLoopbackHost(reqHost)) {
+                return null;
+            }
+            try {
+                return TailcatManager.get().resolveServerUrl(context);
+            } catch (RuntimeException ignored) {
+                return null;
+            }
+        }
+        return Storage.getGatewayUrl(context);
+    }
+
+    public static int effectivePort(URI uri) {
+        if (uri == null) return -1;
+        int port = uri.getPort();
+        if (port > 0) return port;
+        String scheme = uri.getScheme();
+        if ("https".equalsIgnoreCase(scheme) || "wss".equalsIgnoreCase(scheme)) return 443;
+        if ("http".equalsIgnoreCase(scheme) || "ws".equalsIgnoreCase(scheme)) return 80;
+        return -1;
+    }
+
+    private static String stripQueryAndFragment(String raw) {
+        if (raw == null) return "";
+        String s = raw.trim();
+        int q = s.indexOf('?');
+        if (q >= 0) s = s.substring(0, q);
+        int h = s.indexOf('#');
+        if (h >= 0) s = s.substring(0, h);
+        return s;
+    }
+
+    public static boolean matchesServerOrigin(String requestUrl, String serverUrl) {
+        if (requestUrl == null || requestUrl.isEmpty() || serverUrl == null || serverUrl.isEmpty()) {
+            return false;
+        }
+        try {
+            URI req = URI.create(stripQueryAndFragment(requestUrl));
+            URI srv = URI.create(stripQueryAndFragment(serverUrl));
+            String rScheme = req.getScheme();
+            String sScheme = srv.getScheme();
+            String rHost = normalizeHost(req.getHost());
+            String sHost = normalizeHost(srv.getHost());
+            if (rScheme == null || sScheme == null || !rScheme.equalsIgnoreCase(sScheme)) {
+                return false;
+            }
+            if (rHost.isEmpty() || sHost.isEmpty() || !rHost.equals(sHost)) {
+                return false;
+            }
+            int rPort = effectivePort(req);
+            int sPort = effectivePort(srv);
+            return rPort > 0 && rPort == sPort;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    interface PortPredicate {
+        boolean test(int port);
+    }
+
+    public static String rewriteStaleTailcatLoopbackUrl(Context context, String requestUrl, String serverOriginUrl) {
+        if (context == null || !Storage.isTailcatEnabled(context)) {
+            return null;
+        }
+        return rewriteStaleLoopbackUrlWithKnownPorts(requestUrl, serverOriginUrl,
+                TailcatManager.get()::isKnownTailcatPort);
+    }
+
+    static String rewriteStaleLoopbackUrlWithKnownPorts(String requestUrl, String serverOriginUrl, PortPredicate isKnownPort) {
+        if (requestUrl == null || requestUrl.isEmpty()
+                || serverOriginUrl == null || serverOriginUrl.isEmpty()
+                || isKnownPort == null) {
+            return null;
+        }
+        try {
+            String trimmedReq = requestUrl.trim();
+            URI req = URI.create(stripQueryAndFragment(trimmedReq));
+            URI srv = URI.create(stripQueryAndFragment(serverOriginUrl));
+            String rScheme = req.getScheme();
+            String sScheme = srv.getScheme();
+            String rHost = normalizeHost(req.getHost());
+            String sHost = normalizeHost(srv.getHost());
+            if (rScheme == null || sScheme == null || !isLoopbackHost(rHost) || !isLoopbackHost(sHost)) {
+                return null;
+            }
+            String rSchemeLower = rScheme.toLowerCase(Locale.US);
+            boolean isWs = "ws".equals(rSchemeLower) || "wss".equals(rSchemeLower);
+            boolean isHttp = "http".equals(rSchemeLower) || "https".equals(rSchemeLower);
+            if (!isWs && !isHttp) {
+                return null;
+            }
+            int rPort = effectivePort(req);
+            int sPort = effectivePort(srv);
+            if (rPort <= 0 || sPort <= 0 || rPort == sPort) {
+                return null;
+            }
+            if (!isKnownPort.test(rPort)) {
+                return null;
+            }
+            int schemeEnd = trimmedReq.indexOf("://");
+            if (schemeEnd < 0) return null;
+            int authStart = schemeEnd + 3;
+            int suffixStart = trimmedReq.length();
+            for (int i = authStart; i < trimmedReq.length(); i++) {
+                char c = trimmedReq.charAt(i);
+                if (c == '/' || c == '?' || c == '#') {
+                    suffixStart = i;
+                    break;
+                }
+            }
+            String suffix = trimmedReq.substring(suffixStart);
+            String targetScheme = isWs
+                    ? ("https".equalsIgnoreCase(sScheme) ? "wss" : "ws")
+                    : sScheme.toLowerCase(Locale.US);
+            return targetScheme + "://" + sHost + ":" + sPort + suffix;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    public static String resolveAudioProcessingMode() {
+        boolean aecAvail = false;
+        try {
+            aecAvail = AcousticEchoCanceler.isAvailable();
+        } catch (Throwable ignored) {}
+        return aecAvail ? "native-aec3-buffered-v1" : "legacy";
+    }
+
+    public static void rewriteVoiceCredentialUrls(Context context, JSONObject cred) {
+        if (cred == null) return;
+        try {
+            for (String key : new String[]{"websocketUrl", "wsUrl", "url"}) {
+                String wsVal = cred.optString(key, "");
+                if (!wsVal.isEmpty()) {
+                    cred.put(key, HostApiClient.rewriteVoiceWebsocketUrl(context, wsVal));
+                }
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    public static void attachVoicePreference(Context context, JSONObject payload) {
+        if (context == null || payload == null) return;
+        String agentId = payload.optString("agentId", "").trim();
+        JSONObject pref = Storage.getVoicePreferenceObject(context, agentId);
+        if (pref != null) {
+            try {
+                payload.put("voice", pref);
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    public static String normalizeHost(String host) {
+        if (host == null) return "";
+        String h = host.trim().toLowerCase(Locale.US);
+        while (h.endsWith(".")) {
+            h = h.substring(0, h.length() - 1);
+        }
+        return h;
+    }
+}

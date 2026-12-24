@@ -1,0 +1,1233 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  RokBotAppPackageSchema,
+  type AutoApproveAuditEntry,
+  type AutoApproveRule,
+  type BotToolPermissions,
+  type ConnectorAccount,
+  type ConnectorHealthResult,
+  type ConnectorToolDef,
+  type InstalledConnector,
+  type RokBotAppPackage,
+  type ToolPermissionLevel,
+} from '@rokbot/protocol';
+import type { FetchLike } from '../kernel/providers/types.js';
+import type { HostDatabase } from '../storage/db.js';
+import { HttpError } from '../util/http.js';
+import { uuid } from '../util/ids.js';
+import { decryptVaultSecret, encryptVaultSecret, type EncryptedSecretBlob } from '../util/vault-crypto.js';
+import { CONNECTOR_CATALOG, CUA_DRIVER_CATALOG_ITEM, findCatalogItem, type CatalogEntry } from './catalog.js';
+import { executeLocalMcpTool, getLocalMcpTools, isLocalMcpId } from './local-mcp.js';
+
+function safeJson<T>(raw: unknown, fallback: T): T {
+  if (typeof raw !== 'string' || !raw) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function sealSecretObject(dataDir: string, obj: Record<string, unknown>): string {
+  if (Object.keys(obj).length === 0) return '{}';
+  const blob = encryptVaultSecret(dataDir, JSON.stringify(obj));
+  return JSON.stringify({ __sealedVault: blob });
+}
+
+function unsealSecretObject(dataDir: string, raw: unknown): Record<string, unknown> {
+  const parsed = safeJson<Record<string, unknown>>(raw, {});
+  const sealed = parsed.__sealedVault as EncryptedSecretBlob | undefined;
+  if (sealed && typeof sealed.cipherText === 'string' && typeof sealed.iv === 'string' && typeof sealed.authTag === 'string') {
+    try {
+      return safeJson<Record<string, unknown>>(decryptVaultSecret(dataDir, sealed), {});
+    } catch {
+      return {};
+    }
+  }
+  return parsed;
+}
+
+export interface ExtendedInstalledConnector extends InstalledConnector {
+  config: Record<string, unknown>;
+  tools: ConnectorToolDef[];
+  hasAuthCredentials: boolean;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export class ConnectorsManager {
+  private readonly defaultWorkspaceDir: string;
+  private readonly fetchImpl: FetchLike;
+
+  constructor(
+    private readonly db: HostDatabase,
+    opts: { fetchImpl?: FetchLike } = {},
+  ) {
+    this.defaultWorkspaceDir = path.join(this.db.dataDir, 'workspace');
+    fs.mkdirSync(this.defaultWorkspaceDir, { recursive: true });
+    this.fetchImpl = opts.fetchImpl ?? (globalThis.fetch as FetchLike);
+  }
+
+  /* -------------------------------- Catalog -------------------------------- */
+
+  listCatalog(category?: string, query?: string): CatalogEntry[] {
+    const cat = category?.trim().toLowerCase();
+    const q = query?.trim().toLowerCase();
+    return CONNECTOR_CATALOG.filter((item) => {
+      if (cat && cat !== 'all' && item.category !== cat) return false;
+      if (q) {
+        const hay = `${item.id} ${item.name} ${item.description} ${(item.tags ?? []).join(' ')}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }
+
+  getCuaCatalogMetadata(): CatalogEntry {
+    return CUA_DRIVER_CATALOG_ITEM;
+  }
+
+  /* ------------------------------- Accounts ------------------------------- */
+
+  listAccounts(connectorId: string): ConnectorAccount[] {
+    const rows = this.db.db
+      .prepare('SELECT * FROM connector_accounts WHERE connector_id = ? ORDER BY is_default DESC, connected_at_ms ASC')
+      .all(connectorId) as Record<string, unknown>[];
+    return rows.map((r) => this.mapAccount(r));
+  }
+
+  private mapAccount(r: Record<string, unknown>): ConnectorAccount {
+    return {
+      id: String(r.id),
+      connectorId: String(r.connector_id),
+      label: r.label ? String(r.label) : undefined,
+      email: r.email ? String(r.email) : undefined,
+      subject: r.subject ? String(r.subject) : undefined,
+      status: (String(r.status || 'active') as ConnectorAccount['status']),
+      scopes: safeJson<string[]>(r.scopes_json, []),
+      expiresAtMs: r.expires_at_ms !== null && r.expires_at_ms !== undefined ? Number(r.expires_at_ms) : null,
+      connectedAtMs: Number(r.connected_at_ms),
+      lastRefreshedAtMs:
+        r.last_refreshed_at_ms !== null && r.last_refreshed_at_ms !== undefined ? Number(r.last_refreshed_at_ms) : null,
+      isDefault: Boolean(r.is_default),
+    };
+  }
+
+  addAccount(
+    connectorId: string,
+    input: {
+      label?: string;
+      email?: string;
+      subject?: string;
+      accessToken?: string;
+      refreshToken?: string;
+      apiKey?: string;
+      demo?: boolean;
+      scopes?: string[];
+      expiresAtMs?: number | null;
+      setDefault?: boolean;
+      extraCredentials?: Record<string, unknown>;
+    },
+  ): ConnectorAccount {
+    const conn = this.getConnector(connectorId);
+    if (!conn) throw new HttpError(404, `connector not found: ${connectorId}`);
+
+    const now = Date.now();
+    const id = `acct-${uuid().slice(0, 12)}`;
+    const existing = this.listAccounts(connectorId);
+    const isDefault = input.setDefault === true || existing.length === 0;
+    const isDemo = input.demo === true || (!input.accessToken && !input.apiKey);
+    const label =
+      input.label?.trim() ||
+      input.email?.trim() ||
+      input.subject?.trim() ||
+      (isDemo ? `${conn.name} (Demo)` : `${conn.name} Account`);
+    const email = input.email?.trim() || (isDemo ? `demo-${id.slice(-4)}@rokbot.local` : undefined);
+    const subject = input.subject?.trim() || (isDemo ? `demo:${conn.id}:${id.slice(-4)}` : undefined);
+
+    const creds: Record<string, unknown> = {
+      ...(input.extraCredentials ?? {}),
+      demo: isDemo,
+      ...(input.accessToken ? { accessToken: input.accessToken } : {}),
+      ...(input.refreshToken ? { refreshToken: input.refreshToken } : {}),
+      ...(input.apiKey ? { apiKey: input.apiKey } : {}),
+      ...(isDemo && !input.accessToken ? { accessToken: `demo-oauth-${uuid().slice(0, 10)}` } : {}),
+    };
+
+    const tx = this.db.db.transaction(() => {
+      if (isDefault) {
+        this.db.db.prepare('UPDATE connector_accounts SET is_default = 0 WHERE connector_id = ?').run(connectorId);
+      }
+      this.db.db
+        .prepare(
+          `INSERT INTO connector_accounts (
+             id, connector_id, label, email, subject, status, scopes_json, credentials_json,
+             expires_at_ms, connected_at_ms, last_refreshed_at_ms, is_default
+           ) VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          id,
+          connectorId,
+          label,
+          email ?? null,
+          subject ?? null,
+          JSON.stringify(input.scopes ?? []),
+          sealSecretObject(this.db.dataDir, creds),
+          input.expiresAtMs ?? null,
+          now,
+          now,
+          isDefault ? 1 : 0,
+        );
+      this.db.db
+        .prepare("UPDATE connectors SET status = 'connected', last_error = NULL, updated_at_ms = ? WHERE id = ?")
+        .run(now, connectorId);
+    });
+    tx();
+
+    return this.listAccounts(connectorId).find((a) => a.id === id)!;
+  }
+
+  renameAccount(connectorId: string, accountId: string, label: string): ConnectorAccount {
+    const clean = label.trim();
+    if (!clean) throw new HttpError(400, 'account label cannot be empty');
+    const res = this.db.db
+      .prepare('UPDATE connector_accounts SET label = ? WHERE id = ? AND connector_id = ?')
+      .run(clean, accountId, connectorId);
+    if (res.changes === 0) throw new HttpError(404, `account not found: ${accountId}`);
+    return this.listAccounts(connectorId).find((a) => a.id === accountId)!;
+  }
+
+  setActiveAccount(connectorId: string, accountId: string): ConnectorAccount {
+    const acct = this.listAccounts(connectorId).find((a) => a.id === accountId);
+    if (!acct) throw new HttpError(404, `account not found: ${accountId}`);
+    const tx = this.db.db.transaction(() => {
+      this.db.db.prepare('UPDATE connector_accounts SET is_default = 0 WHERE connector_id = ?').run(connectorId);
+      this.db.db.prepare('UPDATE connector_accounts SET is_default = 1 WHERE id = ?').run(accountId);
+    });
+    tx();
+    return this.listAccounts(connectorId).find((a) => a.id === accountId)!;
+  }
+
+  removeAccount(connectorId: string, accountId: string): void {
+    const tx = this.db.db.transaction(() => {
+      const res = this.db.db
+        .prepare('DELETE FROM connector_accounts WHERE id = ? AND connector_id = ?')
+        .run(accountId, connectorId);
+      if (res.changes === 0) throw new HttpError(404, `account not found: ${accountId}`);
+      const remaining = this.listAccounts(connectorId);
+      if (remaining.length > 0 && !remaining.some((a) => a.isDefault)) {
+        this.db.db.prepare('UPDATE connector_accounts SET is_default = 1 WHERE id = ?').run(remaining[0]!.id);
+      }
+      if (remaining.length === 0) {
+        this.db.db
+          .prepare("UPDATE connectors SET status = 'auth-required', updated_at_ms = ? WHERE id = ? AND kind = 'oauth'")
+          .run(Date.now(), connectorId);
+      }
+    });
+    tx();
+  }
+
+  getAccountCredentials(accountId: string): Record<string, unknown> {
+    const r = this.db.db
+      .prepare('SELECT credentials_json FROM connector_accounts WHERE id = ?')
+      .get(accountId) as { credentials_json: string } | undefined;
+    return unsealSecretObject(this.db.dataDir, r?.credentials_json);
+  }
+
+  /* --------------------------- Installed Connectors --------------------------- */
+
+  listInstalled(): ExtendedInstalledConnector[] {
+    const rows = this.db.db
+      .prepare('SELECT * FROM connectors ORDER BY created_at_ms ASC, name ASC')
+      .all() as Record<string, unknown>[];
+    return rows.map((r) => this.mapConnector(r));
+  }
+
+  getConnector(id: string): ExtendedInstalledConnector | null {
+    const r = this.db.db.prepare('SELECT * FROM connectors WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
+    return r ? this.mapConnector(r) : null;
+  }
+
+  private mapConnector(r: Record<string, unknown>): ExtendedInstalledConnector {
+    const id = String(r.id);
+    const catalogId = r.catalog_id ? String(r.catalog_id) : undefined;
+    const cfg = safeJson<Record<string, unknown>>(r.config_json, {});
+    const auth = unsealSecretObject(this.db.dataDir, r.auth_json);
+    const accounts = this.listAccounts(id);
+    const activeAcct = accounts.find((a) => a.isDefault) ?? accounts[0] ?? null;
+    const disabledTools = Array.isArray(cfg.disabledTools) ? cfg.disabledTools.map(String) : [];
+    const tools = safeJson<ConnectorToolDef[]>(r.tools_json, []);
+    const disabledSet = new Set(disabledTools);
+    const mappedTools = tools.map((t) => ({
+      ...t,
+      connectorId: id,
+      enabled: t.enabled !== false && !disabledSet.has(t.name),
+    }));
+
+    return {
+      id,
+      ...(catalogId ? { catalogId } : {}),
+      name: String(r.name),
+      kind: String(r.kind || 'mcp-http'),
+      category: (String(r.category || 'custom') as InstalledConnector['category']),
+      enabled: Boolean(r.enabled),
+      url: r.url ? String(r.url) : undefined,
+      command: typeof cfg.command === 'string' ? cfg.command : undefined,
+      args: Array.isArray(cfg.args) ? cfg.args.map(String) : undefined,
+      customInstructions: typeof cfg.customInstructions === 'string' ? cfg.customInstructions : undefined,
+      disabledTools,
+      accounts,
+      activeAccountId: activeAcct?.id ?? null,
+      status: (String(r.status || 'unknown') as InstalledConnector['status']),
+      lastCheckedAtMs:
+        r.last_checked_at_ms !== null && r.last_checked_at_ms !== undefined ? Number(r.last_checked_at_ms) : null,
+      error: r.last_error ? String(r.last_error) : null,
+      config: cfg,
+      tools: mappedTools,
+      hasAuthCredentials: Boolean(auth.apiKey || auth.bearerToken || auth.token || accounts.length > 0),
+      createdAtMs: Number(r.created_at_ms),
+      updatedAtMs: Number(r.updated_at_ms),
+    };
+  }
+
+  installConnector(input: {
+    id?: string;
+    catalogId?: string;
+    name?: string;
+    kind?: string;
+    category?: string;
+    url?: string;
+    enabled?: boolean;
+    config?: Record<string, unknown>;
+    auth?: Record<string, unknown>;
+    tools?: ConnectorToolDef[];
+    account?: { label?: string; email?: string; accessToken?: string; apiKey?: string; demo?: boolean };
+  }): ExtendedInstalledConnector {
+    const catItem = input.catalogId ? findCatalogItem(input.catalogId) : input.id ? findCatalogItem(input.id) : undefined;
+    const id = (input.id?.trim() || catItem?.id || `conn-${uuid().slice(0, 10)}`).replace(/[^A-Za-z0-9._-]/g, '-');
+    const existing = this.getConnector(id);
+    if (existing) {
+      return this.updateConnector(id, {
+        name: input.name,
+        enabled: input.enabled,
+        url: input.url,
+        config: input.config,
+        auth: input.auth,
+        tools: input.tools,
+      });
+    }
+
+    const now = Date.now();
+    const catalogId = catItem?.id ?? input.catalogId ?? null;
+    const name = input.name?.trim() || catItem?.name || id;
+    const kind = input.kind?.trim() || catItem?.kind || (input.url ? 'mcp-http' : 'custom');
+    const category = input.category?.trim() || catItem?.category || 'custom';
+    const url = input.url?.trim() || catItem?.endpointUrl || '';
+    const enabled = input.enabled !== false;
+    const config: Record<string, unknown> = {
+      ...(catItem?.command ? { command: catItem.command } : {}),
+      ...(catItem?.args ? { args: catItem.args } : {}),
+      ...(input.config ?? {}),
+    };
+    const auth: Record<string, unknown> = { ...(input.auth ?? {}) };
+    const defaultTools: ConnectorToolDef[] =
+      input.tools ??
+      (isLocalMcpId(catalogId ?? id)
+        ? getLocalMcpTools(catalogId ?? id)
+        : catItem?.defaultTools ?? []);
+
+    const initialStatus = isLocalMcpId(catalogId ?? id)
+      ? 'connected'
+      : kind === 'oauth'
+        ? input.account || auth.accessToken || auth.apiKey
+          ? 'connected'
+          : 'auth-required'
+        : 'unknown';
+
+    this.db.db
+      .prepare(
+        `INSERT INTO connectors (
+           id, catalog_id, name, kind, category, url, enabled, config_json, auth_json, tools_json,
+           status, last_checked_at_ms, last_error, created_at_ms, updated_at_ms
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+      )
+      .run(
+        id,
+        catalogId,
+        name,
+        kind,
+        category,
+        url,
+        enabled ? 1 : 0,
+        JSON.stringify(config),
+        sealSecretObject(this.db.dataDir, auth),
+        JSON.stringify(defaultTools),
+        initialStatus,
+        isLocalMcpId(catalogId ?? id) ? now : null,
+        now,
+        now,
+      );
+
+    if (input.account) {
+      this.addAccount(id, input.account);
+    }
+
+    return this.getConnector(id)!;
+  }
+
+  updateConnector(
+    id: string,
+    patch: {
+      name?: string;
+      kind?: string;
+      category?: string;
+      url?: string;
+      enabled?: boolean;
+      config?: Record<string, unknown>;
+      auth?: Record<string, unknown>;
+      tools?: ConnectorToolDef[];
+      customInstructions?: string;
+      disabledTools?: string[];
+    },
+  ): ExtendedInstalledConnector {
+    const cur = this.db.db.prepare('SELECT * FROM connectors WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
+    if (!cur) throw new HttpError(404, `connector not found: ${id}`);
+
+    const curCfg = safeJson<Record<string, unknown>>(cur.config_json, {});
+    const curAuth = unsealSecretObject(this.db.dataDir, cur.auth_json);
+    const nextCfg: Record<string, unknown> = {
+      ...curCfg,
+      ...(patch.config ?? {}),
+      ...(patch.customInstructions !== undefined ? { customInstructions: patch.customInstructions } : {}),
+      ...(patch.disabledTools !== undefined ? { disabledTools: patch.disabledTools } : {}),
+    };
+    const nextAuth: Record<string, unknown> = {
+      ...curAuth,
+      ...(patch.auth ?? {}),
+    };
+    const now = Date.now();
+    this.db.db
+      .prepare(
+        `UPDATE connectors SET
+           name = ?, kind = ?, category = ?, url = ?, enabled = ?,
+           config_json = ?, auth_json = ?, tools_json = ?, updated_at_ms = ?
+         WHERE id = ?`,
+      )
+      .run(
+        patch.name !== undefined ? patch.name : String(cur.name),
+        patch.kind !== undefined ? patch.kind : String(cur.kind),
+        patch.category !== undefined ? patch.category : String(cur.category),
+        patch.url !== undefined ? patch.url : String(cur.url),
+        patch.enabled !== undefined ? (patch.enabled ? 1 : 0) : Number(cur.enabled),
+        JSON.stringify(nextCfg),
+        sealSecretObject(this.db.dataDir, nextAuth),
+        patch.tools !== undefined ? JSON.stringify(patch.tools) : String(cur.tools_json ?? '[]'),
+        now,
+        id,
+      );
+    return this.getConnector(id)!;
+  }
+
+  toggleToolDisabled(connectorId: string, toolName: string, disabled: boolean): ExtendedInstalledConnector {
+    const conn = this.getConnector(connectorId);
+    if (!conn) throw new HttpError(404, `connector not found: ${connectorId}`);
+    const set = new Set(conn.disabledTools);
+    if (disabled) set.add(toolName);
+    else set.delete(toolName);
+    return this.updateConnector(connectorId, { disabledTools: [...set] });
+  }
+
+  deleteConnector(id: string): boolean {
+    const res = this.db.db.prepare('DELETE FROM connectors WHERE id = ?').run(id);
+    return res.changes > 0;
+  }
+
+  /* ---------------------- Remote MCP JSON-RPC & Health ---------------------- */
+
+  private buildConnectorHeaders(connectorId: string): Record<string, string> {
+    const row = this.db.db.prepare('SELECT auth_json, config_json FROM connectors WHERE id = ?').get(connectorId) as
+      | { auth_json: string; config_json: string }
+      | undefined;
+    const auth = unsealSecretObject(this.db.dataDir, row?.auth_json);
+    const cfg = safeJson<Record<string, unknown>>(row?.config_json, {});
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Accept: 'application/json, text/event-stream',
+    };
+    if (cfg.headers && typeof cfg.headers === 'object') {
+      for (const [k, v] of Object.entries(cfg.headers as Record<string, unknown>)) {
+        if (typeof v === 'string') headers[k] = v;
+      }
+    }
+    const token =
+      (typeof auth.bearerToken === 'string' && auth.bearerToken) ||
+      (typeof auth.accessToken === 'string' && auth.accessToken) ||
+      (typeof auth.token === 'string' && auth.token) ||
+      (typeof auth.apiKey === 'string' && auth.apiKey);
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    } else {
+      const accts = this.listAccounts(connectorId);
+      const active = accts.find((a) => a.isDefault) ?? accts[0];
+      if (active) {
+        const creds = this.getAccountCredentials(active.id);
+        const acctTok =
+          (typeof creds.accessToken === 'string' && creds.accessToken) ||
+          (typeof creds.apiKey === 'string' && creds.apiKey);
+        if (acctTok) headers.Authorization = `Bearer ${acctTok}`;
+      }
+    }
+    return headers;
+  }
+
+  private async mcpJsonRpc(
+    connectorId: string,
+    endpointUrl: string,
+    method: string,
+    params: Record<string, unknown> = {},
+  ): Promise<unknown> {
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(endpointUrl);
+    } catch {
+      throw new HttpError(400, `Invalid MCP URL: ${endpointUrl}`);
+    }
+    if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+      throw new HttpError(400, 'MCP endpoint must use http or https');
+    }
+    const host = parsedUrl.hostname.toLowerCase();
+    if (host.startsWith('169.254.') || host === 'metadata.google.internal' || host === '0.0.0.0') {
+      throw new HttpError(403, 'MCP endpoint blocked by SSRF guard');
+    }
+    const headers = this.buildConnectorHeaders(connectorId);
+    const body = JSON.stringify({
+      jsonrpc: '2.0',
+      id: uuid(),
+      method,
+      params,
+    });
+    const resp = await this.fetchImpl(endpointUrl, {
+      method: 'POST',
+      headers,
+      body,
+    });
+    const text = await resp.text();
+    if (!resp.ok) {
+      throw new Error(`HTTP ${resp.status}: ${text.slice(0, 200)}`);
+    }
+    const ct = resp.headers.get('content-type') ?? '';
+    let rpcMsg: Record<string, unknown> | null = null;
+    if (ct.includes('text/event-stream') || text.trimStart().startsWith('data:') || text.trimStart().startsWith('event:')) {
+      // Parse first JSON-RPC payload from SSE frames
+      for (const line of text.split(/\r?\n/)) {
+        if (line.startsWith('data:')) {
+          const raw = line.slice(5).trim();
+          if (!raw || raw === '[DONE]') continue;
+          const parsed = safeJson<Record<string, unknown> | null>(raw, null);
+          if (parsed && ('result' in parsed || 'error' in parsed)) {
+            rpcMsg = parsed;
+            break;
+          }
+        }
+      }
+    } else {
+      rpcMsg = safeJson<Record<string, unknown> | null>(text, null);
+    }
+    if (!rpcMsg) {
+      throw new Error('Invalid MCP JSON-RPC response');
+    }
+    if (rpcMsg.error && typeof rpcMsg.error === 'object') {
+      const errObj = rpcMsg.error as { message?: string; code?: number };
+      throw new Error(errObj.message ?? `MCP error ${errObj.code ?? ''}`);
+    }
+    // Bound remote MCP JSON-RPC responses to 256 KiB
+    const serialized = JSON.stringify(rpcMsg.result ?? null);
+    if (Buffer.byteLength(serialized, 'utf8') > 256 * 1024) {
+      return { truncated: true, preview: serialized.slice(0, 200_000) };
+    }
+    return rpcMsg.result;
+  }
+
+  async testConnector(id: string): Promise<ConnectorHealthResult> {
+    const conn = this.getConnector(id);
+    if (!conn) throw new HttpError(404, `connector not found: ${id}`);
+
+    const start = Date.now();
+    const presetId = conn.catalogId ?? conn.id;
+
+    try {
+      if (isLocalMcpId(presetId)) {
+        const tools = getLocalMcpTools(presetId);
+        // Verify local MCP readiness
+        if (presetId === 'mcp-filesystem') {
+          const dir = typeof conn.config.rootDir === 'string' && conn.config.rootDir ? conn.config.rootDir : this.defaultWorkspaceDir;
+          fs.mkdirSync(dir, { recursive: true });
+        } else if (presetId === 'mcp-sqlite' && typeof conn.config.dbPath === 'string' && conn.config.dbPath) {
+          await executeLocalMcpTool({
+            presetId,
+            toolName: 'sqlite_list_tables',
+            args: {},
+            config: conn.config,
+            defaultWorkspaceDir: this.defaultWorkspaceDir,
+            fetchImpl: this.fetchImpl,
+          });
+        }
+        const now = Date.now();
+        this.db.db
+          .prepare("UPDATE connectors SET tools_json = ?, status = 'connected', last_checked_at_ms = ?, last_error = NULL, updated_at_ms = ? WHERE id = ?")
+          .run(JSON.stringify(tools), now, now, id);
+        return {
+          connectorId: id,
+          ok: true,
+          status: 'healthy',
+          latencyMs: now - start,
+          toolCount: tools.length,
+          checkedAtMs: now,
+          message: `Local MCP (${presetId}) ready with ${tools.length} tools`,
+          error: null,
+        };
+      }
+
+      if (conn.url && (conn.kind === 'mcp-http' || conn.kind === 'mcp-sse' || conn.kind === 'mcp' || conn.kind === 'custom')) {
+        // Remote HTTP/SSE MCP discovery
+        try {
+          await this.mcpJsonRpc(id, conn.url, 'initialize', {
+            protocolVersion: '2024-11-05',
+            capabilities: {},
+            clientInfo: { name: 'rokbot-host', version: '0.1.0' },
+          });
+        } catch {
+          // Some lightweight MCP servers skip initialize and go straight to tools/list
+        }
+        const listResult = (await this.mcpJsonRpc(id, conn.url, 'tools/list', {})) as {
+          tools?: { name: string; description?: string; inputSchema?: Record<string, unknown> }[];
+        };
+        const rawTools = Array.isArray(listResult?.tools) ? listResult.tools : [];
+        const discovered: ConnectorToolDef[] = rawTools.map((t) => ({
+          name: String(t.name),
+          connectorId: id,
+          description: String(t.description ?? ''),
+          inputSchema: t.inputSchema ?? { type: 'object', properties: {} },
+          enabled: !conn.disabledTools.includes(String(t.name)),
+        }));
+        const now = Date.now();
+        this.db.db
+          .prepare("UPDATE connectors SET tools_json = ?, status = 'connected', last_checked_at_ms = ?, last_error = NULL, updated_at_ms = ? WHERE id = ?")
+          .run(JSON.stringify(discovered), now, now, id);
+        return {
+          connectorId: id,
+          ok: true,
+          status: 'healthy',
+          latencyMs: now - start,
+          toolCount: discovered.length,
+          checkedAtMs: now,
+          message: `Discovered ${discovered.length} remote MCP tool(s)`,
+          error: null,
+        };
+      }
+
+      if (conn.kind === 'oauth' || conn.kind === 'app') {
+        const accounts = this.listAccounts(id);
+        const active = accounts.find((a) => a.status === 'active');
+        const hasCred = Boolean(active || conn.hasAuthCredentials);
+        const now = Date.now();
+        if (!hasCred) {
+          this.db.db
+            .prepare("UPDATE connectors SET status = 'auth-required', last_checked_at_ms = ?, last_error = ?, updated_at_ms = ? WHERE id = ?")
+            .run(now, 'No active OAuth account or API credential', now, id);
+          return {
+            connectorId: id,
+            ok: false,
+            status: 'auth-required',
+            latencyMs: now - start,
+            toolCount: conn.tools.length,
+            oauthValid: false,
+            checkedAtMs: now,
+            message: 'Authentication required',
+            error: 'No active OAuth account or API credential',
+          };
+        }
+        this.db.db
+          .prepare("UPDATE connectors SET status = 'connected', last_checked_at_ms = ?, last_error = NULL, updated_at_ms = ? WHERE id = ?")
+          .run(now, now, id);
+        return {
+          connectorId: id,
+          ok: true,
+          status: 'healthy',
+          latencyMs: now - start,
+          toolCount: conn.tools.length,
+          oauthValid: true,
+          checkedAtMs: now,
+          message: `Connected (${active?.label ?? 'credential configured'})`,
+          error: null,
+        };
+      }
+
+      const now = Date.now();
+      this.db.db
+        .prepare("UPDATE connectors SET status = 'connected', last_checked_at_ms = ?, last_error = NULL, updated_at_ms = ? WHERE id = ?")
+        .run(now, now, id);
+      return {
+        connectorId: id,
+        ok: true,
+        status: 'healthy',
+        latencyMs: now - start,
+        toolCount: conn.tools.length,
+        checkedAtMs: now,
+        message: 'Connector ready',
+        error: null,
+      };
+    } catch (err) {
+      const now = Date.now();
+      const errMsg = err instanceof Error ? err.message : String(err);
+      this.db.db
+        .prepare("UPDATE connectors SET status = 'error', last_checked_at_ms = ?, last_error = ?, updated_at_ms = ? WHERE id = ?")
+        .run(now, errMsg, now, id);
+      return {
+        connectorId: id,
+        ok: false,
+        status: 'unreachable',
+        latencyMs: now - start,
+        toolCount: conn.tools.length,
+        checkedAtMs: now,
+        message: errMsg,
+        error: errMsg,
+      };
+    }
+  }
+
+  /* ---------------------------- Tool Resolution ---------------------------- */
+
+  listEnabledConnectorTools(): { connector: ExtendedInstalledConnector; tool: ConnectorToolDef; qualifiedName: string }[] {
+    const out: { connector: ExtendedInstalledConnector; tool: ConnectorToolDef; qualifiedName: string }[] = [];
+    for (const conn of this.listInstalled()) {
+      if (!conn.enabled) continue;
+      for (const tool of conn.tools) {
+        if (tool.enabled === false || conn.disabledTools.includes(tool.name)) continue;
+        out.push({
+          connector: conn,
+          tool,
+          qualifiedName: `conn_${conn.id}__${tool.name}`,
+        });
+      }
+    }
+    return out;
+  }
+
+  findToolOwner(toolName: string): { connector: ExtendedInstalledConnector; tool: ConnectorToolDef } | null {
+    const all = this.listEnabledConnectorTools();
+    const byQualified = all.find((x) => x.qualifiedName === toolName);
+    if (byQualified) return { connector: byQualified.connector, tool: byQualified.tool };
+    const byRaw = all.find((x) => x.tool.name === toolName);
+    if (byRaw) return { connector: byRaw.connector, tool: byRaw.tool };
+    return null;
+  }
+
+  async executeTool(
+    connectorId: string,
+    toolName: string,
+    args: Record<string, unknown>,
+  ): Promise<{ output: unknown; isError?: boolean }> {
+    const conn = this.getConnector(connectorId);
+    if (!conn) return { output: { error: `Connector not found: ${connectorId}` }, isError: true };
+    if (!conn.enabled) return { output: { error: `Connector is disabled: ${connectorId}` }, isError: true };
+    if (conn.disabledTools.includes(toolName)) {
+      return { output: { error: `Tool is disabled on connector ${connectorId}: ${toolName}` }, isError: true };
+    }
+
+    const presetId = conn.catalogId ?? conn.id;
+    if (isLocalMcpId(presetId)) {
+      try {
+        return await executeLocalMcpTool({
+          presetId,
+          toolName,
+          args,
+          config: conn.config,
+          defaultWorkspaceDir: this.defaultWorkspaceDir,
+          fetchImpl: this.fetchImpl,
+        });
+      } catch (err) {
+        return { output: { error: err instanceof Error ? err.message : String(err) }, isError: true };
+      }
+    }
+
+    if (conn.url && (conn.kind === 'mcp-http' || conn.kind === 'mcp-sse' || conn.kind === 'mcp' || conn.kind === 'custom')) {
+      try {
+        const result = await this.mcpJsonRpc(conn.id, conn.url, 'tools/call', {
+          name: toolName,
+          arguments: args,
+        });
+        return { output: result };
+      } catch (err) {
+        return { output: { error: err instanceof Error ? err.message : String(err) }, isError: true };
+      }
+    }
+
+    // OAuth / App connector execution (supports sandboxed demo OAuth + real GitHub PAT when provided)
+    const activeAcct = conn.accounts.find((a) => a.isDefault) ?? conn.accounts[0];
+    if (conn.kind === 'oauth' && !activeAcct && !conn.hasAuthCredentials) {
+      return { output: { error: `Connector ${conn.name} requires an authenticated account` }, isError: true };
+    }
+    const creds = activeAcct ? this.getAccountCredentials(activeAcct.id) : {};
+    const token = typeof creds.accessToken === 'string' ? creds.accessToken : typeof creds.apiKey === 'string' ? creds.apiKey : '';
+    const isDemo = Boolean(creds.demo) || token.startsWith('demo-oauth-');
+
+    if (presetId === 'github' && !isDemo && token && toolName === 'github_list_repos') {
+      const resp = await this.fetchImpl('https://api.github.com/user/repos?per_page=10', {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: 'application/vnd.github+json',
+          'User-Agent': 'rokbot-host-native',
+        },
+      });
+      const json = await resp.json();
+      return { output: json, isError: !resp.ok };
+    }
+
+    return {
+      output: {
+        ok: true,
+        connectorId: conn.id,
+        connectorName: conn.name,
+        tool: toolName,
+        account: activeAcct ? { id: activeAcct.id, label: activeAcct.label, email: activeAcct.email } : null,
+        mode: isDemo ? 'sandbox-demo' : 'connected',
+        args,
+        result: `Executed ${toolName} on ${conn.name}${activeAcct?.label ? ` (${activeAcct.label})` : ''}`,
+      },
+    };
+  }
+
+  /* ----------------------- rokbot-app Import / Export ----------------------- */
+
+  exportPackage(connectorId?: string): RokBotAppPackage & { connectorConfigs?: Record<string, unknown>[] } {
+    const list = connectorId
+      ? [this.getConnector(connectorId)].filter((c): c is ExtendedInstalledConnector => Boolean(c))
+      : this.listInstalled();
+
+    const first = list[0];
+    return {
+      id: first?.id ?? 'rokbot-connectors-bundle',
+      name: first?.name ?? 'RokBot Connectors Export',
+      version: '1.0.0',
+      description: `Exported ${list.length} RokBot connector(s)`,
+      category: first?.category ?? 'custom',
+      connectors: list.map((c) => c.catalogId ?? c.id),
+      skills: [],
+      permissions: [],
+      hasUi: false,
+      installed: true,
+      enabled: true,
+      connectorConfigs: list.map((c) => ({
+        id: c.id,
+        catalogId: c.catalogId,
+        name: c.name,
+        kind: c.kind,
+        category: c.category,
+        url: c.url,
+        enabled: c.enabled,
+        config: c.config,
+        tools: c.tools,
+      })),
+    };
+  }
+
+  importPackage(raw: unknown): { ok: true; imported: ExtendedInstalledConnector[] } {
+    const parsed = RokBotAppPackageSchema.safeParse(raw);
+    if (!parsed.success) {
+      throw new HttpError(400, `Invalid rokbot-app package: ${parsed.error.issues[0]?.message ?? 'schema error'}`);
+    }
+    const pkg = parsed.data as RokBotAppPackage & { connectorConfigs?: Record<string, unknown>[] };
+    const imported: ExtendedInstalledConnector[] = [];
+
+    if (Array.isArray(pkg.connectorConfigs) && pkg.connectorConfigs.length > 0) {
+      for (const item of pkg.connectorConfigs) {
+        imported.push(
+          this.installConnector({
+            id: typeof item.id === 'string' ? item.id : undefined,
+            catalogId: typeof item.catalogId === 'string' ? item.catalogId : undefined,
+            name: typeof item.name === 'string' ? item.name : undefined,
+            kind: typeof item.kind === 'string' ? item.kind : undefined,
+            category: typeof item.category === 'string' ? item.category : undefined,
+            url: typeof item.url === 'string' ? item.url : undefined,
+            enabled: typeof item.enabled === 'boolean' ? item.enabled : true,
+            config: item.config && typeof item.config === 'object' ? (item.config as Record<string, unknown>) : undefined,
+            tools: Array.isArray(item.tools) ? (item.tools as ConnectorToolDef[]) : undefined,
+          }),
+        );
+      }
+    } else if (pkg.connectors.length > 0) {
+      for (const cid of pkg.connectors) {
+        imported.push(this.installConnector({ catalogId: cid, id: cid }));
+      }
+    } else {
+      imported.push(
+        this.installConnector({
+          id: pkg.id,
+          name: pkg.name,
+          kind: pkg.entryUrl ? 'mcp-http' : 'app',
+          category: pkg.category ?? 'custom',
+          url: pkg.entryUrl,
+          enabled: pkg.enabled,
+        }),
+      );
+    }
+
+    return { ok: true, imported };
+  }
+
+  /* ------------------ Per-Bot Permissions & Auto-Approve ------------------ */
+
+  getBotToolPermissions(agentId: string): BotToolPermissions {
+    const r = this.db.db
+      .prepare('SELECT * FROM bot_tool_permissions WHERE agent_id = ?')
+      .get(agentId) as Record<string, unknown> | undefined;
+    if (!r) {
+      return {
+        agentId,
+        defaultLevel: 'ask',
+        tools: {},
+        connectors: {},
+      };
+    }
+    return {
+      agentId,
+      defaultLevel: (String(r.default_level || 'ask') as ToolPermissionLevel),
+      tools: safeJson<Record<string, ToolPermissionLevel>>(r.tools_json, {}),
+      connectors: safeJson<Record<string, ToolPermissionLevel>>(r.connectors_json, {}),
+      updatedAtMs: Number(r.updated_at_ms),
+    };
+  }
+
+  setBotToolPermissions(
+    agentId: string,
+    patch: {
+      defaultLevel?: ToolPermissionLevel;
+      tools?: Record<string, ToolPermissionLevel | '' | 'inherit' | null>;
+      connectors?: Record<string, ToolPermissionLevel | '' | 'inherit' | null>;
+      toolName?: string;
+      serverId?: string;
+      connectorId?: string;
+      permission?: ToolPermissionLevel | '' | 'inherit' | null;
+    },
+  ): BotToolPermissions {
+    const DANGEROUS_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+    const isPlainObj = (val: unknown): val is Record<string, unknown> =>
+      Boolean(val) && typeof val === 'object' && !Array.isArray(val);
+    const isValidLevel = (v: unknown): v is ToolPermissionLevel =>
+      v === 'allow' || v === 'ask' || v === 'deny';
+
+    const cur = this.getBotToolPermissions(agentId);
+    const nextDefault = patch.defaultLevel ?? cur.defaultLevel;
+    if (!isValidLevel(nextDefault)) {
+      throw new HttpError(400, `invalid defaultLevel: ${String(nextDefault)}`);
+    }
+    if (patch.tools !== undefined && !isPlainObj(patch.tools)) {
+      throw new HttpError(400, 'tools must be a plain object');
+    }
+    if (patch.connectors !== undefined && !isPlainObj(patch.connectors)) {
+      throw new HttpError(400, 'connectors must be a plain object');
+    }
+
+    const nextTools: Record<string, ToolPermissionLevel> = {};
+    for (const [k, v] of Object.entries(cur.tools)) {
+      if (!DANGEROUS_KEYS.has(k) && isValidLevel(v)) nextTools[k] = v;
+    }
+    const nextConnectors: Record<string, ToolPermissionLevel> = {};
+    for (const [k, v] of Object.entries(cur.connectors)) {
+      if (!DANGEROUS_KEYS.has(k) && isValidLevel(v)) nextConnectors[k] = v;
+    }
+
+    const applyMapPatch = (
+      target: Record<string, ToolPermissionLevel>,
+      incoming: Record<string, unknown>,
+      label: string,
+    ) => {
+      for (const [rawKey, rawVal] of Object.entries(incoming)) {
+        if (DANGEROUS_KEYS.has(rawKey)) continue;
+        const key = rawKey.trim();
+        if (!key || DANGEROUS_KEYS.has(key)) continue;
+        if (rawVal === null || rawVal === '' || rawVal === 'inherit') {
+          delete target[key];
+        } else if (isValidLevel(rawVal)) {
+          target[key] = rawVal;
+        } else {
+          throw new HttpError(400, `invalid ${label} permission level for ${key}: ${String(rawVal)}`);
+        }
+      }
+    };
+
+    if (patch.tools) applyMapPatch(nextTools, patch.tools, 'tools');
+    if (patch.connectors) applyMapPatch(nextConnectors, patch.connectors, 'connectors');
+
+    if (patch.permission !== undefined) {
+      const perm = patch.permission;
+      if (perm !== null && perm !== '' && perm !== 'inherit' && !isValidLevel(perm)) {
+        throw new HttpError(400, `invalid permission level: ${String(perm)}`);
+      }
+      const rawToolName = typeof patch.toolName === 'string' ? patch.toolName.trim() : '';
+      const cid =
+        typeof patch.connectorId === 'string' && patch.connectorId.trim()
+          ? patch.connectorId.trim()
+          : typeof patch.serverId === 'string' && patch.serverId.trim()
+            ? patch.serverId.trim()
+            : '';
+      if (rawToolName) {
+        const normalizedTool = rawToolName.includes(':') ? rawToolName.replace(/:/g, '__') : rawToolName;
+        if (!DANGEROUS_KEYS.has(normalizedTool)) {
+          if (perm === null || perm === '' || perm === 'inherit') {
+            delete nextTools[normalizedTool];
+          } else {
+            nextTools[normalizedTool] = perm;
+          }
+        }
+      } else if (cid && !DANGEROUS_KEYS.has(cid)) {
+        if (perm === null || perm === '' || perm === 'inherit') {
+          delete nextConnectors[cid];
+        } else {
+          nextConnectors[cid] = perm;
+        }
+      }
+    }
+
+    const now = Date.now();
+    this.db.db
+      .prepare(
+        `INSERT INTO bot_tool_permissions (agent_id, default_level, tools_json, connectors_json, updated_at_ms)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(agent_id) DO UPDATE SET
+           default_level = excluded.default_level,
+           tools_json = excluded.tools_json,
+           connectors_json = excluded.connectors_json,
+           updated_at_ms = excluded.updated_at_ms`,
+      )
+      .run(agentId, nextDefault, JSON.stringify(nextTools), JSON.stringify(nextConnectors), now);
+    return this.getBotToolPermissions(agentId);
+  }
+
+  listAutoApproveRules(): AutoApproveRule[] {
+    const rows = this.db.db
+      .prepare('SELECT * FROM auto_approve_rules ORDER BY priority DESC, created_at_ms ASC')
+      .all() as Record<string, unknown>[];
+    return rows.map((r) => ({
+      id: String(r.id),
+      name: String(r.name),
+      enabled: Boolean(r.enabled),
+      action: String(r.action) as AutoApproveRule['action'],
+      instruction: String(r.instruction),
+      agentIds: r.agent_ids_json ? safeJson<string[]>(r.agent_ids_json, []) : undefined,
+      toolNames: r.tool_names_json ? safeJson<string[]>(r.tool_names_json, []) : undefined,
+      priority: Number(r.priority ?? 0),
+      createdAtMs: Number(r.created_at_ms),
+      updatedAtMs: Number(r.updated_at_ms),
+    }));
+  }
+
+  createAutoApproveRule(input: {
+    name: string;
+    enabled?: boolean;
+    action: 'allow' | 'block' | 'ask';
+    instruction: string;
+    agentIds?: string[];
+    toolNames?: string[];
+    priority?: number;
+  }): AutoApproveRule {
+    const id = `rule-${uuid().slice(0, 10)}`;
+    const now = Date.now();
+    this.db.db
+      .prepare(
+        `INSERT INTO auto_approve_rules (
+           id, name, enabled, action, instruction, agent_ids_json, tool_names_json, priority, created_at_ms, updated_at_ms
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.name.trim() || 'Rule',
+        input.enabled !== false ? 1 : 0,
+        input.action,
+        input.instruction,
+        input.agentIds ? JSON.stringify(input.agentIds) : null,
+        input.toolNames ? JSON.stringify(input.toolNames) : null,
+        input.priority ?? 0,
+        now,
+        now,
+      );
+    return this.listAutoApproveRules().find((r) => r.id === id)!;
+  }
+
+  updateAutoApproveRule(
+    id: string,
+    patch: Partial<{ name: string; enabled: boolean; action: 'allow' | 'block' | 'ask'; instruction: string; agentIds: string[]; toolNames: string[]; priority: number }>,
+  ): AutoApproveRule {
+    const cur = this.listAutoApproveRules().find((r) => r.id === id);
+    if (!cur) throw new HttpError(404, `rule not found: ${id}`);
+    const now = Date.now();
+    this.db.db
+      .prepare(
+        `UPDATE auto_approve_rules
+         SET name = ?, enabled = ?, action = ?, instruction = ?, agent_ids_json = ?, tool_names_json = ?, priority = ?, updated_at_ms = ?
+         WHERE id = ?`,
+      )
+      .run(
+        patch.name ?? cur.name,
+        patch.enabled !== undefined ? (patch.enabled ? 1 : 0) : cur.enabled ? 1 : 0,
+        patch.action ?? cur.action,
+        patch.instruction ?? cur.instruction,
+        (patch.agentIds ?? cur.agentIds) ? JSON.stringify(patch.agentIds ?? cur.agentIds) : null,
+        (patch.toolNames ?? cur.toolNames) ? JSON.stringify(patch.toolNames ?? cur.toolNames) : null,
+        patch.priority ?? cur.priority,
+        now,
+        id,
+      );
+    return this.listAutoApproveRules().find((r) => r.id === id)!;
+  }
+
+  deleteAutoApproveRule(id: string): boolean {
+    const res = this.db.db.prepare('DELETE FROM auto_approve_rules WHERE id = ?').run(id);
+    return res.changes > 0;
+  }
+
+  listAutoApproveAudit(agentId?: string, limit = 100): AutoApproveAuditEntry[] {
+    const capped = Math.max(1, Math.min(500, limit));
+    const rows = agentId
+      ? (this.db.db
+          .prepare('SELECT * FROM auto_approve_audit WHERE agent_id = ? ORDER BY decided_at_ms DESC LIMIT ?')
+          .all(agentId, capped) as Record<string, unknown>[])
+      : (this.db.db
+          .prepare('SELECT * FROM auto_approve_audit ORDER BY decided_at_ms DESC LIMIT ?')
+          .all(capped) as Record<string, unknown>[]);
+    return rows.map((r) => ({
+      id: String(r.id),
+      agentId: String(r.agent_id),
+      requestId: r.request_id ? String(r.request_id) : undefined,
+      ruleId: r.rule_id ? String(r.rule_id) : null,
+      toolName: String(r.tool_name),
+      command: r.command ? String(r.command) : undefined,
+      decision: String(r.decision) as AutoApproveAuditEntry['decision'],
+      reason: r.reason ? String(r.reason) : undefined,
+      decidedAtMs: Number(r.decided_at_ms),
+    }));
+  }
+
+  recordAudit(entry: Omit<AutoApproveAuditEntry, 'id' | 'decidedAtMs'> & { decidedAtMs?: number }): void {
+    this.db.db
+      .prepare(
+        `INSERT INTO auto_approve_audit (id, agent_id, request_id, rule_id, tool_name, command, decision, reason, decided_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        uuid(),
+        entry.agentId,
+        entry.requestId ?? null,
+        entry.ruleId ?? null,
+        entry.toolName,
+        entry.command ?? null,
+        entry.decision,
+        entry.reason ?? null,
+        entry.decidedAtMs ?? Date.now(),
+      );
+  }
+
+  resolveToolPermission(params: {
+    agentId: string;
+    userId: string;
+    toolName: string;
+    connectorId?: string;
+    args?: Record<string, unknown>;
+    requestId?: string;
+  }): { decision: ToolPermissionLevel; ruleId: string | null; reason: string } {
+    const { agentId, userId, toolName, connectorId, args, requestId } = params;
+    const cmdText = args ? JSON.stringify(args) : '';
+    const botPerms = this.getBotToolPermissions(agentId);
+
+    // 1. Explicit per-bot tool override (supports raw, connector-qualified, and conn_-prefixed names)
+    const rawTool = toolName.includes('__') ? toolName.split('__').slice(1).join('__') : toolName;
+    const explicitTool =
+      botPerms.tools[toolName] ??
+      (connectorId ? botPerms.tools[`${connectorId}__${rawTool}`] : undefined) ??
+      (connectorId ? botPerms.tools[`conn_${connectorId}__${rawTool}`] : undefined) ??
+      botPerms.tools[rawTool];
+    if (explicitTool) {
+      const reason = `Bot tool override (${explicitTool})`;
+      this.recordAudit({ agentId, requestId, toolName, command: cmdText, decision: explicitTool, reason });
+      return { decision: explicitTool, ruleId: null, reason };
+    }
+
+    // 2. Explicit per-bot connector override
+    if (connectorId && botPerms.connectors[connectorId]) {
+      const dec = botPerms.connectors[connectorId]!;
+      const reason = `Bot connector override (${connectorId}: ${dec})`;
+      this.recordAudit({ agentId, requestId, toolName, command: cmdText, decision: dec, reason });
+      return { decision: dec, ruleId: null, reason };
+    }
+
+    // 3. Auto-approve rules (sorted by priority DESC)
+    const settings = this.db.getHostSettings(userId);
+    const rules = this.listAutoApproveRules().filter((r) => r.enabled);
+    const searchHaystack = `${toolName} ${rawTool} ${connectorId ?? ''} ${cmdText}`.toLowerCase();
+    for (const rule of rules) {
+      if (rule.agentIds && rule.agentIds.length > 0 && !rule.agentIds.includes(agentId)) continue;
+      if (
+        rule.toolNames &&
+        rule.toolNames.length > 0 &&
+        !rule.toolNames.includes(toolName) &&
+        !rule.toolNames.includes(rawTool)
+      ) {
+        continue;
+      }
+      const instr = rule.instruction.trim().toLowerCase();
+      if (instr === '*' || instr === 'all' || searchHaystack.includes(instr)) {
+        const mapped: ToolPermissionLevel = rule.action === 'block' ? 'deny' : rule.action;
+        const reason = `Matched auto-approve rule "${rule.name}"`;
+        this.recordAudit({
+          agentId,
+          requestId,
+          ruleId: rule.id,
+          toolName,
+          command: cmdText,
+          decision: mapped,
+          reason,
+        });
+        return { decision: mapped, ruleId: rule.id, reason };
+      }
+    }
+
+    // Legacy host_settings autoReviewInstructions support
+    const auto = settings.autoReviewInstructions;
+    if (auto?.isEnabled) {
+      const blockList = Array.isArray(auto.blockInstructions) ? auto.blockInstructions : [];
+      const allowList = Array.isArray(auto.allowInstructions) ? auto.allowInstructions : [];
+      if (blockList.some((b) => searchHaystack.includes(b.toLowerCase()))) {
+        const reason = 'Blocked by autoReviewInstructions';
+        this.recordAudit({ agentId, requestId, toolName, command: cmdText, decision: 'deny', reason });
+        return { decision: 'deny', ruleId: null, reason };
+      }
+      if (allowList.some((a) => searchHaystack.includes(a.toLowerCase()))) {
+        const reason = 'Allowed by autoReviewInstructions';
+        this.recordAudit({ agentId, requestId, toolName, command: cmdText, decision: 'allow', reason });
+        return { decision: 'allow', ruleId: null, reason };
+      }
+    }
+
+    // 4. Bot defaultLevel or host default
+    const hasBotRow = Boolean(
+      this.db.db.prepare('SELECT agent_id FROM bot_tool_permissions WHERE agent_id = ?').get(agentId),
+    );
+    const fallback: ToolPermissionLevel = hasBotRow
+      ? botPerms.defaultLevel
+      : settings.localToolPermission === 'always'
+        ? 'allow'
+        : settings.localToolPermission === 'never'
+          ? 'deny'
+          : 'ask';
+
+    const reason = hasBotRow ? `Bot default permission (${fallback})` : `Host default permission (${fallback})`;
+    this.recordAudit({ agentId, requestId, toolName, command: cmdText, decision: fallback, reason });
+    return { decision: fallback, ruleId: null, reason };
+  }
+}

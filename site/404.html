@@ -1,89 +1,24 @@
 <!doctype html>
-<html lang="zh-CN" data-lang="zh" data-page="404">
+<html lang="zh-CN" data-page="404">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>404 · RokBot</title>
-<meta name="color-scheme" content="light dark">
-<meta name="theme-color" content="#F5F5F4" media="(prefers-color-scheme: light)">
-<meta name="theme-color" content="#0C0C0D" media="(prefers-color-scheme: dark)">
-<meta name="theme-color" content="#F5F5F4">
-<meta name="robots" content="noindex, follow">
-<link rel="icon" href="/favicon.svg" type="image/svg+xml">
-<link rel="icon" href="/favicon.png" type="image/png" sizes="32x32">
-<link rel="apple-touch-icon" href="/apple-touch-icon.png">
-<script src="/theme.js?v=4"></script>
-<link rel="stylesheet" href="/style.css?v=6">
-<script src="/lang.js?v=6" defer></script>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>404 · RokBot</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <script src="/theme.js"></script>
+  <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
-<svg class="svg-sprite" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
-  <symbol id="i-contrast" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 18a6 6 0 0 0 0-12v12z" fill="currentColor" stroke="none"/></symbol>
-  <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></symbol>
-  <symbol id="i-moon" viewBox="0 0 24 24"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></symbol>
-  <symbol id="i-arrow-left" viewBox="0 0 24 24"><path d="m12 19-7-7 7-7"/><path d="M19 12H5"/></symbol>
-  <symbol id="i-github" viewBox="0 0 24 24"><path d="M15 22v-4a4.8 4.8 0 0 0-1-3.5c3 0 6-2 6-5.5.08-1.25-.27-2.48-1-3.5.28-1.15.28-2.35 0-3.5 0 0-1 0-3 1.5-2.64-.5-5.36-.5-8 0C6 2 5 2 5 2c-.3 1.15-.3 2.35 0 3.5A5.403 5.403 0 0 0 4 9c0 3.5 3 5.5 6 5.5-.39.49-.68 1.05-.85 1.65-.17.6-.22 1.23-.15 1.85v4"/><path d="M9 18c-4.51 2-5-2-7-2"/></symbol>
-  <symbol id="i-arrow-up-right" viewBox="0 0 24 24"><path d="M7 7h10v10"/><path d="M7 17 17 7"/></symbol>
-</svg>
-<header class="site-header">
-  <div class="container header-inner">
-    <a class="brand" href="/">
-      <img src="/img/icon.png" width="28" height="28" alt="">
-      <span class="brand-name">RokBot</span>
-    </a>
-    <div class="header-actions">
-      <div class="theme-seg" id="themeSeg" role="radiogroup" aria-label="外观 Appearance">
-        <button type="button" role="radio" data-theme-pref="system" aria-checked="true" title="跟随系统 · System">
-          <svg class="ico ico-15" aria-hidden="true"><use href="#i-contrast"></use></svg>
-        </button>
-        <button type="button" role="radio" data-theme-pref="light" aria-checked="false" title="浅色 · Light">
-          <svg class="ico ico-15" aria-hidden="true"><use href="#i-sun"></use></svg>
-        </button>
-        <button type="button" role="radio" data-theme-pref="dark" aria-checked="false" title="深色 · Dark">
-          <svg class="ico ico-15" aria-hidden="true"><use href="#i-moon"></use></svg>
-        </button>
-      </div>
-      <button class="lang-btn" id="langBtn" type="button" aria-label="Switch language">
-        <span lang="zh">EN</span><span lang="en">中文</span>
-      </button>
-    </div>
-  </div>
-</header>
-<main class="page-404">
-  <div class="container">
-    <div class="code-404" aria-hidden="true">404</div>
-    <div class="card-404">
-      <p class="kicker-pill"><i class="pulse-dot" aria-hidden="true"></i><span class="mono">HTTP 404</span></p>
-      <h1><span lang="zh">找不到这个页面。</span><span lang="en">Page not found.</span></h1>
-      <p class="lead">
-        <span lang="zh">请求的页面不存在，或者链接已变更。</span>
-        <span lang="en">The page you requested does not exist or has moved.</span>
-      </p>
-      <div class="hero-ctas">
-        <a class="btn-primary-panel" href="/">
-          <span class="btn-panel-main btn-inline-ico"><svg class="ico ico-16" aria-hidden="true"><use href="#i-arrow-left"></use></svg><span lang="zh">回到 RokBot 首页</span><span lang="en">Back to RokBot Home</span></span>
-          <i class="btn-led" aria-hidden="true"></i>
-        </a>
-        <a class="btn-outline" href="https://github.com/hongfaqiu/rokbot" rel="noopener"><svg class="ico ico-16" aria-hidden="true"><use href="#i-github"></use></svg>GitHub</a>
+  <main class="section" style="min-height:80vh;display:flex;align-items:center">
+    <div class="container" style="text-align:center;max-width:560px">
+      <img src="/img/icon.png" alt="RokBot" width="64" height="64" style="margin:0 auto 20px;border-radius:16px" />
+      <h1 style="font-size:48px;margin:0;letter-spacing:-0.04em">404</h1>
+      <p style="color:var(--ink-2);margin:12px 0 28px">页面未找到 · Page not found</p>
+      <div style="display:flex;justify-content:center;gap:12px;flex-wrap:wrap">
+        <a class="btn btn-primary" href="/">返回中文首页</a>
+        <a class="btn btn-secondary" href="/en/">English Home</a>
       </div>
     </div>
-  </div>
-</main>
-<footer class="site-footer">
-  <div class="container footer-inner">
-    <div class="footer-brand">
-      <a class="brand" href="/"><img src="/img/icon.png" width="24" height="24" alt="" loading="lazy"><span class="brand-name">RokBot</span></a>
-      <p><span lang="zh">部署在你自己服务器上的私有 Bot 团队。© 2026 RokBot · 非商业许可。</span><span lang="en">A private Bot team on your own server. © 2026 RokBot · Noncommercial license.</span></p>
-    </div>
-    <nav class="footer-links" aria-label="页脚 Footer">
-      <a href="https://github.com/hongfaqiu/rokbot" rel="noopener">GitHub</a>
-      <a href="https://github.com/hongfaqiu/rokbot/blob/main/docs/releases/2026-12-03.md" rel="noopener"><span lang="zh">更新说明</span><span lang="en">Release notes</span></a>
-      <a href="https://github.com/hongfaqiu/rokbot/blob/main/docs/ARCHITECTURE.md" rel="noopener"><span lang="zh">架构文档</span><span lang="en">Architecture</span></a>
-      <a href="https://github.com/hongfaqiu/rokbot/blob/main/docs/AGENT_DEPLOY.md" rel="noopener"><span lang="zh">AI 部署手册</span><span lang="en">Agent Deploy</span></a>
-      <a href="https://github.com/hongfaqiu/rokbot/blob/main/SECURITY.md" rel="noopener"><span lang="zh">安全</span><span lang="en">Security</span></a>
-      <a href="https://github.com/hongfaqiu/rokbot/blob/main/LICENSE" rel="noopener">License</a>
-    </nav>
-  </div>
-</footer>
+  </main>
 </body>
 </html>

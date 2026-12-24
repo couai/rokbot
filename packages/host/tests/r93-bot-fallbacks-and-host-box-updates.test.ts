@@ -1,0 +1,467 @@
+import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import zlib from 'node:zlib';
+import { afterEach, describe, expect, it } from 'vitest';
+import { HostServer } from '../src/server/app.js';
+import { ADMIN_HTML } from '../src/server/admin-ui.js';
+import { HOST_BOOT_ID, HOST_VERSION } from '../src/server/rpc.js';
+import { BoxUpdaterService, fetchUpstreamImageDigest, parseImageRef } from '../src/box/updater.js';
+import { HOST_DIST_ACTIVE_DIRNAME, HOST_DIST_META_FILE } from '../src/server/updates.js';
+
+function createTarGz(files: Array<{ name: string; content: string | Buffer }>): Buffer {
+  const chunks: Buffer[] = [];
+  for (const f of files) {
+    const body = Buffer.isBuffer(f.content) ? f.content : Buffer.from(f.content, 'utf8');
+    const hdr = Buffer.alloc(512, 0);
+    hdr.write(f.name, 0, 'utf8');
+    hdr.write('0000644\0', 100, 'ascii');
+    hdr.write('0000000\0', 108, 'ascii');
+    hdr.write('0000000\0', 116, 'ascii');
+    hdr.write(`${body.length.toString(8).padStart(11, '0')}\0`, 124, 'ascii');
+    hdr.write(`${Math.floor(Date.now() / 1000).toString(8).padStart(11, '0')}\0`, 136, 'ascii');
+    hdr.fill(0x20, 148, 156);
+    hdr.write('0', 156, 'ascii');
+    hdr.write('ustar\0', 257, 'ascii');
+    hdr.write('00', 263, 'ascii');
+    let sum = 0;
+    for (let i = 0; i < 512; i++) sum += hdr[i]!;
+    hdr.write(`${sum.toString(8).padStart(6, '0')}\0 `, 148, 'ascii');
+    chunks.push(hdr, body);
+    const pad = (512 - (body.length % 512)) % 512;
+    if (pad > 0) chunks.push(Buffer.alloc(pad, 0));
+  }
+  chunks.push(Buffer.alloc(1024, 0));
+  return zlib.gzipSync(Buffer.concat(chunks));
+}
+
+const cleanupDirs: string[] = [];
+const cleanupServers: Array<() => Promise<void>> = [];
+
+afterEach(async () => {
+  while (cleanupServers.length > 0) {
+    await cleanupServers.pop()?.().catch(() => {});
+  }
+  while (cleanupDirs.length > 0) {
+    const d = cleanupDirs.pop()!;
+    fs.rmSync(d, { recursive: true, force: true });
+  }
+});
+
+async function startTempHost(opts: ConstructorParameters<typeof HostServer>[0] extends infer O ? Partial<O> : never = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-r93-'));
+  cleanupDirs.push(dir);
+  const server = new HostServer({
+    dataDir: dir,
+    port: 0,
+    host: '127.0.0.1',
+    forceDemoLlm: true,
+    allowPrivateUpdateUpstream: true,
+    ...opts,
+  });
+  await server.start();
+  cleanupServers.push(() => server.stop());
+  server.auth.setupFirstRun({ username: 'admin', displayName: 'Admin', password: 'test-password-123!' });
+  const loginRes = await fetch(`${server.url}/admin/api/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-rokbot-csrf': '1' },
+    body: JSON.stringify({ username: 'admin', password: 'test-password-123!' }),
+  });
+  const cookie = (loginRes.headers.get('set-cookie') || '').split(';')[0]!;
+  return { server, dir, cookie };
+}
+
+describe('r93: per-bot multi-fallbacks, host self-update, and box image updater', () => {
+  it('resolves real HOST_VERSION from package.json and exposes HOST_BOOT_ID', () => {
+    const pkg = JSON.parse(
+      fs.readFileSync(path.resolve(import.meta.dirname, '../package.json'), 'utf8'),
+    ) as { version: string };
+    expect(HOST_VERSION.replace(/-native$/i, '')).toBe(pkg.version);
+    expect(HOST_BOOT_ID.length).toBeGreaterThan(8);
+  });
+
+  it('validates ADMIN_HTML scripts have zero syntax errors and include update/fallback UI hooks', () => {
+    const scripts = Array.from(ADMIN_HTML.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/gi)).map((m) => m[1] || '');
+    expect(scripts.length).toBeGreaterThan(0);
+    for (const src of scripts) {
+      expect(() => new Function(src)).not.toThrow();
+    }
+    expect(ADMIN_HTML).toContain('topLeftUpdateWrap');
+    expect(ADMIN_HTML).toContain('openSystemUpdateModal');
+    expect(ADMIN_HTML).toContain('runHostSeamlessUpdate');
+    expect(ADMIN_HTML).toContain('data-add-bot-fb');
+    expect(ADMIN_HTML).toContain('data-bot-fb-picker');
+    expect(ADMIN_HTML).toContain('execOpenBoxUpdateBtn');
+  });
+
+  it('supports up to 12 ordered fallbacks per Bot and rejects 13', async () => {
+    const { server, cookie } = await startTempHost();
+    const { config } = server.db.getModelConfigRow();
+    const provId = config.providers[0]!.id;
+    const profiles = Array.from({ length: 14 }, (_, i) => ({
+      id: `prof-fb-${i}`,
+      name: `Model ${i}`,
+      providerId: provId,
+      model: `demo-model-${i}`,
+    }));
+    const putCfg = {
+      ...config,
+      profiles: [...config.profiles, ...profiles],
+      defaultRoute: { profileId: profiles[0]!.id, effort: 'default', fallbacks: [] },
+    };
+    const saveRes = await fetch(`${server.url}/admin/api/model`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie, 'x-rokbot-csrf': '1' },
+      body: JSON.stringify(putCfg),
+    });
+    expect(saveRes.status).toBe(200);
+
+    const devLoginRes = await fetch(`${server.url}/connect/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        username: 'admin',
+        password: 'test-password-123!',
+        deviceName: 'r93-cli',
+        platform: 'mac',
+        clientKind: 'cli',
+      }),
+    });
+    expect(devLoginRes.ok).toBe(true);
+    const devLoginJson = (await devLoginRes.json()) as { token?: string; accessToken?: string };
+    const userSess = { token: devLoginJson.token || devLoginJson.accessToken || '' };
+    expect(userSess.token.length).toBeGreaterThan(5);
+    const listRes = await fetch(`${server.url}/admin/api/agents`, {
+      headers: { Cookie: cookie },
+    });
+    expect(listRes.ok).toBe(true);
+    const listJson = (await listRes.json()) as { agents?: Array<{ id: string; isGroup?: boolean }> };
+    const agentId = listJson.agents?.find((a) => !a.isGroup)?.id || '';
+    expect(agentId.length).toBeGreaterThan(0);
+    const tenFallbacks = profiles.slice(1, 11).map((p, idx) => ({
+      profileId: p.id,
+      effort: idx % 2 === 0 ? 'low' : 'high',
+      order: idx,
+    }));
+    const okRes = await fetch(`${server.url}/local/agents/${agentId}/model`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${userSess.token}`,
+      },
+      body: JSON.stringify({ profileId: profiles[0]!.id, effort: 'medium', fallbacks: tenFallbacks }),
+    });
+    expect(okRes.status).toBe(200);
+    const okBody = (await okRes.json()) as { route: { fallbacks: unknown[] } };
+    expect(okBody.route.fallbacks).toHaveLength(10);
+
+    const cands = server.router.resolveCandidates(agentId);
+    expect(cands.map((c) => c.profileId).slice(0, 11)).toEqual(profiles.slice(0, 11).map((p) => p.id));
+
+    const tooMany = profiles.slice(1, 14).map((p, idx) => ({
+      profileId: p.id,
+      effort: 'default',
+      order: idx,
+    }));
+    const badRes = await fetch(`${server.url}/local/agents/${agentId}/model`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${userSess.token}`,
+      },
+      body: JSON.stringify({ profileId: profiles[0]!.id, fallbacks: tooMany }),
+    });
+    expect(badRes.status).toBe(400);
+  });
+
+  it('serves /admin/api/updates/overview and applies Host self-update to persistent host-dist-active with restart hook', async () => {
+    const tarBuf = createTarGz([
+      { name: 'package.json', content: JSON.stringify({ name: '@rokbot/host', version: '9.9.9' }) },
+      { name: 'dist/cli.standalone.mjs', content: 'console.log("updated-v9.9.9");\n' },
+      { name: 'web-dist/index.html', content: '<html><body>web-v9.9.9</body></html>' },
+    ]);
+    const sha256 = createHash('sha256').update(tarBuf).digest('hex');
+
+    const bundleSrv = http.createServer((req, res) => {
+      if (req.url === '/rokbot-host-v9.9.9.tar.gz') {
+        res.writeHead(200, { 'Content-Type': 'application/gzip', 'Content-Length': tarBuf.length });
+        res.end(tarBuf);
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) => bundleSrv.listen(0, '127.0.0.1', resolve));
+    cleanupServers.push(() => new Promise<void>((resolve) => bundleSrv.close(() => resolve())));
+    const bundleAddr = bundleSrv.address() as { port: number };
+    const downloadUrl = `http://127.0.0.1:${bundleAddr.port}/rokbot-host-v9.9.9.tar.gz`;
+
+    let restartInfo: { version: string; activeScriptPath?: string } | null = null;
+    const mockFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.endsWith('/host.json')) {
+        return new Response(
+          JSON.stringify({
+            platform: 'host',
+            version: '9.9.9',
+            downloadUrl,
+            sha256,
+            size: tarBuf.length,
+            releaseNotes: '### 新特性\n- 支持多备用模型\n- 支持无感自动重启',
+            publishedAt: '2026-12-25T00:00:00Z',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const { server, dir, cookie } = await startTempHost({
+      fetchImpl: mockFetch,
+      onHostUpdatedRestart: (info) => {
+        restartInfo = info;
+      },
+    });
+
+    const healthRes = await fetch(`${server.url}/health`);
+    const health = (await healthRes.json()) as { bootId: string; version: string };
+    expect(health.bootId).toBe(HOST_BOOT_ID);
+
+    const ovRes = await fetch(`${server.url}/admin/api/updates/overview?refresh=1`, {
+      headers: { Cookie: cookie },
+    });
+    expect(ovRes.status).toBe(200);
+    const ov = (await ovRes.json()) as {
+      ok: boolean;
+      bootId: string;
+      host: { updateAvailable: boolean; latestVersion: string; releaseNotes: string };
+    };
+    expect(ov.ok).toBe(true);
+    expect(ov.bootId).toBe(HOST_BOOT_ID);
+    expect(ov.host.updateAvailable).toBe(true);
+    expect(ov.host.latestVersion).toBe('9.9.9');
+    expect(ov.host.releaseNotes).toContain('支持无感自动重启');
+
+    const applyRes = await fetch(`${server.url}/admin/api/updates/apply-host`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie, 'x-rokbot-csrf': '1' },
+      body: JSON.stringify({ refresh: true, skipNpmInstall: true }),
+    });
+    expect(applyRes.status).toBe(200);
+    const applyJson = (await applyRes.json()) as {
+      ok: boolean;
+      version: string;
+      webUpdated: boolean;
+      restarting: boolean;
+      activeScriptPath: string;
+    };
+    expect(applyJson.ok).toBe(true);
+    expect(applyJson.version).toBe('9.9.9');
+    expect(applyJson.webUpdated).toBe(true);
+    expect(applyJson.restarting).toBe(true);
+
+    const activeDir = path.join(dir, HOST_DIST_ACTIVE_DIRNAME);
+    expect(fs.existsSync(path.join(activeDir, 'dist', 'cli.standalone.mjs'))).toBe(true);
+    expect(fs.existsSync(path.join(activeDir, HOST_DIST_META_FILE))).toBe(true);
+    const meta = JSON.parse(fs.readFileSync(path.join(activeDir, HOST_DIST_META_FILE), 'utf8')) as {
+      version: string;
+      sha256: string;
+    };
+    expect(meta.version).toBe('9.9.9');
+    expect(meta.sha256).toBe(sha256);
+
+    await new Promise((r) => setTimeout(r, 450));
+    expect(restartInfo?.version).toBe('9.9.9');
+    expect(restartInfo?.activeScriptPath).toBe(applyJson.activeScriptPath);
+  });
+
+  it('detects upstream OCI image digest changes via Registry v2 Bearer auth', async () => {
+    expect(parseImageRef('ghcr.io/rokbot/rokbot-box:latest')).toMatchObject({
+      registryHost: 'ghcr.io',
+      repository: 'rokbot/rokbot-box',
+      tag: 'latest',
+      isLocalOnly: false,
+    });
+    expect(parseImageRef('rokbot/box:local').isLocalOnly).toBe(true);
+
+    const newDigest = 'sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+    let tokenRequested = false;
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.includes('/v2/rokbot/rokbot-box/manifests/latest')) {
+        const auth = new Headers(init?.headers).get('authorization');
+        if (!auth) {
+          return new Response('', {
+            status: 401,
+            headers: {
+              'www-authenticate': 'Bearer realm="https://ghcr.io/token",service="ghcr.io",scope="repository:rokbot/rokbot-box:pull"',
+            },
+          });
+        }
+        return new Response('', {
+          status: 200,
+          headers: {
+            'docker-content-digest': newDigest,
+            'content-type': 'application/vnd.oci.image.index.v1+json',
+          },
+        });
+      }
+      if (url.startsWith('https://ghcr.io/token')) {
+        tokenRequested = true;
+        return new Response(JSON.stringify({ token: 'anon-tok-123' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const res = await fetchUpstreamImageDigest('ghcr.io/rokbot/rokbot-box:latest', mockFetch);
+    expect(tokenRequested).toBe(true);
+    expect(res.digest).toBe(newDigest);
+  });
+
+  it('updates Box container via Docker Engine Unix socket and rolls back on health failure', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-box-sock-'));
+    cleanupDirs.push(tmpDir);
+    const sockPath = path.join(tmpDir, 'docker.sock');
+
+    const oldDigest = 'sha256:1111111111111111111111111111111111111111111111111111111111111111';
+    const newDigest = 'sha256:2222222222222222222222222222222222222222222222222222222222222222';
+    let containerName = 'rokbot-box-native';
+    let containerImage = 'ghcr.io/rokbot/rokbot-box:latest';
+    let containerImageId = 'sha256:oldimg';
+    let backupDeleted = false;
+    let rolledBackStart = false;
+    let createdBody: Record<string, unknown> | null = null;
+    const ops: string[] = [];
+
+    const dockerSrv = http.createServer((req, res) => {
+      const u = new URL(req.url || '/', 'http://localhost');
+      const m = req.method || 'GET';
+      ops.push(`${m} ${u.pathname}`);
+      let body = '';
+      req.on('data', (c) => { body += c.toString('utf8'); });
+      req.on('end', () => {
+        if (u.pathname === '/_ping') {
+          res.writeHead(200);
+          res.end('OK');
+          return;
+        }
+        if (u.pathname === '/containers/json') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify([{ Id: 'ctr-old', Names: [`/${containerName}`], Image: containerImage, ImageID: containerImageId }]));
+          return;
+        }
+        if (u.pathname === '/containers/ctr-old/json') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            Id: 'ctr-old',
+            Name: `/${containerName}`,
+            Image: containerImageId,
+            Config: { Image: containerImage, Env: ['BOXD_TOKEN=secret-abc'] },
+            HostConfig: { Binds: ['rokbot_workspace:/workspace'], ShmSize: 1073741824 },
+            NetworkSettings: { Networks: { rokbot_net: { Aliases: ['box'] } } },
+          }));
+          return;
+        }
+        if (u.pathname === '/containers/ctr-new/json') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ Id: 'ctr-new', Name: `/${containerName}`, Image: 'sha256:newimg' }));
+          return;
+        }
+        if (u.pathname.startsWith('/images/')) {
+          if (m === 'POST' && u.pathname === '/images/create') {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ status: 'Downloaded newer image' }) + '\n');
+            return;
+          }
+          const isNew = u.pathname.includes('newimg');
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            Id: isNew ? 'sha256:newimg' : containerImageId,
+            RepoDigests: [`ghcr.io/rokbot/rokbot-box@${isNew ? newDigest : oldDigest}`],
+          }));
+          return;
+        }
+        if (u.pathname === '/containers/ctr-old/stop') {
+          res.writeHead(204); res.end(); return;
+        }
+        if (u.pathname === '/containers/ctr-old/rename') {
+          containerName = u.searchParams.get('name') || containerName;
+          res.writeHead(204); res.end(); return;
+        }
+        if (u.pathname === '/containers/create') {
+          createdBody = JSON.parse(body);
+          containerName = u.searchParams.get('name') || containerName;
+          res.writeHead(201, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ Id: 'ctr-new' }));
+          return;
+        }
+        if (u.pathname === '/containers/ctr-new/start') {
+          res.writeHead(204); res.end(); return;
+        }
+        if (u.pathname === '/containers/ctr-old/start') {
+          rolledBackStart = true;
+          res.writeHead(204); res.end(); return;
+        }
+        if (u.pathname === '/containers/ctr-old' && m === 'DELETE') {
+          backupDeleted = true;
+          res.writeHead(204); res.end(); return;
+        }
+        if (u.pathname === '/containers/ctr-new' && m === 'DELETE') {
+          res.writeHead(204); res.end(); return;
+        }
+        res.writeHead(404); res.end();
+      });
+    });
+    await new Promise<void>((resolve) => dockerSrv.listen(sockPath, resolve));
+    cleanupServers.push(() => new Promise<void>((resolve) => dockerSrv.close(() => resolve())));
+
+    const mockFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.includes('/v2/rokbot/rokbot-box/manifests/latest')) {
+        return new Response('', { status: 200, headers: { 'docker-content-digest': newDigest } });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const { server } = await startTempHost({ fetchImpl: mockFetch, dockerSocketPath: sockPath });
+
+    // 1. Success path
+    const updaterOk = new BoxUpdaterService(server.db, server.bus, server.boxManager, server.updates, {
+      fetchImpl: mockFetch,
+      dockerSocketPath: sockPath,
+      healthTimeoutMs: 2_000,
+      healthCheckFn: async () => ({ ok: true, version: '0.1.0' }),
+    });
+    const st = await updaterOk.checkForUpdates({ refresh: true });
+    expect(st.updateAvailable).toBe(true);
+    expect(st.updateReason).toBe('upstream_image_digest_changed');
+    expect(st.canAutoApply).toBe(true);
+
+    const updRes = await updaterOk.applyBoxUpdate();
+    expect(updRes.ok).toBe(true);
+    expect(updRes.pulled).toBe(true);
+    expect(updRes.newDigest).toBe(newDigest);
+    expect(backupDeleted).toBe(true);
+    expect((createdBody as { HostConfig?: { Binds?: string[] } } | null)?.HostConfig?.Binds).toEqual(['rokbot_workspace:/workspace']);
+    expect((createdBody as { NetworkingConfig?: { EndpointsConfig?: Record<string, unknown> } } | null)?.NetworkingConfig?.EndpointsConfig?.rokbot_net).toBeTruthy();
+
+    // 2. Rollback path when new container fails health check
+    containerName = 'rokbot-box-native';
+    rolledBackStart = false;
+    const updaterFail = new BoxUpdaterService(server.db, server.bus, server.boxManager, server.updates, {
+      fetchImpl: mockFetch,
+      dockerSocketPath: sockPath,
+      healthTimeoutMs: 600,
+      healthCheckFn: async () => ({ ok: false }),
+    });
+    await expect(updaterFail.applyBoxUpdate()).rejects.toThrow(/自动回滚/);
+    expect(rolledBackStart).toBe(true);
+    expect(containerName).toBe('rokbot-box-native');
+    expect(ops.some((o) => o === 'DELETE /containers/ctr-new')).toBe(true);
+  });
+});

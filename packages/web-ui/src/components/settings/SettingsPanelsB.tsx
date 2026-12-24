@@ -1,0 +1,3347 @@
+import React, { useEffect, useState } from 'react';
+import { RokBotSelect } from '@/components/common/RokBotSelect';
+import { RokBotCheckbox } from '@/components/common/RokBotCheckbox';
+import { RokBotTimePicker } from '@/components/common/RokBotDateTimePickers';
+import {
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  ChevronUp,
+  Cpu,
+  DatabaseBackup,
+  Download,
+  HardDrive,
+  Loader2,
+  Pencil,
+  Plug,
+  Plus,
+  RefreshCw,
+  Sparkles,
+  Trash2,
+  Upload,
+  Wifi,
+  X,
+  Zap,
+} from 'lucide-react';
+import type {
+  LocalToolPermission,
+  QuickPhrase,
+  SuggestionsSettings,
+} from '@rokbot/protocol';
+import { isNewerSemver, WEB_UI_VERSION } from '@/lib/app-version';
+import { bi } from '@/lib/i18n';
+import { isMemberAccount } from '@/lib/permissions';
+import { useSessionStore } from '@/stores/session-store';
+import { useRosterStore } from '@/stores/roster-store';
+import { useUiStore } from '@/stores/ui-store';
+import { api, type AgyMachineInfo, type ComputerNodeInfo } from '@/transport';
+import { isPluginEnabledInRuntime, usePluginRuntime } from '@/components/plugins/PluginSlotRenderer';
+import {
+  getDesktopBridge,
+  openHostAdminUrl,
+  type DesktopTailcatStatus,
+  type DesktopUpdateInfo,
+  type DesktopUpdatePreferences,
+  type DesktopUpdateTrack,
+  type LocalToolStandingGrant,
+  type NetworkDiagnosticsReport,
+} from '@/transport/desktop-bridge';
+import { RokBotLivingLogo } from '@/components/common/LivingLogo';
+import { Modal } from '@/components/common/Modal';
+import { RokBotSwitch } from '@/components/common/RokBotSwitch';
+import { PluginMarketplacePanel } from '@/components/plugins/PluginMarketplacePanel';
+import { VaultSecretsPanel } from './VaultSecretsPanel';
+import { ChangelogList } from './ChangelogModal';
+
+export const AutoReviewSettingsPanel: React.FC = () => {
+  const lang = useSessionStore((s) => s.lang);
+  const activeAccount = useSessionStore((s) => s.activeAccount);
+  const isMember = isMemberAccount(activeAccount);
+  const hostSettings = useSessionStore((s) => s.hostSettings);
+  const updateHostSettings = useSessionStore((s) => s.updateHostSettings);
+  const pushToast = useUiStore((s) => s.pushToast);
+
+  const ar = hostSettings.autoReviewInstructions ?? {
+    isEnabled: false,
+    allowInstructions: [],
+    blockInstructions: [],
+  };
+  const [allowText, setAllowText] = useState(ar.allowInstructions.join('\n'));
+  const [blockText, setBlockText] = useState(ar.blockInstructions.join('\n'));
+  const [standingGrants, setStandingGrants] = useState<LocalToolStandingGrant[]>([]);
+  const bridge = getDesktopBridge();
+
+  useEffect(() => {
+    const loader = bridge?.exec?.listStandingGrants ?? bridge?.listStandingGrants;
+    if (!loader) return;
+    void loader().then((list) => setStandingGrants(Array.isArray(list) ? list : [])).catch(() => undefined);
+  }, [bridge]);
+
+  const handleClearStandingGrants = async () => {
+    const clearer = bridge?.exec?.clearLocalToolApprovals ?? bridge?.clearLocalToolApprovals;
+    if (!clearer) return;
+    await clearer();
+    setStandingGrants([]);
+    pushToast(bi('已清除本地工具常驻授权', 'Cleared local tool standing grants', lang), 'success');
+  };
+
+  const saveRules = async () => {
+    try {
+      await updateHostSettings({
+        autoReviewInstructions: {
+          isEnabled: ar.isEnabled,
+          allowInstructions: allowText
+            .split('\n')
+            .map((s) => s.trim())
+            .filter(Boolean),
+          blockInstructions: blockText
+            .split('\n')
+            .map((s) => s.trim())
+            .filter(Boolean),
+        },
+      });
+      pushToast(bi('审查规则已保存', 'Auto-review rules saved', lang), 'success');
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Save failed', 'danger');
+    }
+  };
+
+  return (
+    <div data-testid="settings-panel-autoreview" className="space-y-4">
+      {!isMember && (
+      <>
+      <div className="p-4 rounded-[18px] bg-[var(--rok-bg-card)] border border-[var(--rok-border)] space-y-3">
+        <div className="flex items-center justify-between">
+          <div>
+            <div className="text-sm font-semibold">{bi('自动审查', 'Auto review', lang)}</div>
+            <div className="text-xs text-[var(--rok-text-muted)]">
+              {bi('由模型自动评估高风险工具与 Shell 调用', 'Model-assisted risk review for sensitive actions', lang)}
+            </div>
+          </div>
+          <RokBotSwitch
+            checked={ar.isEnabled}
+            onChange={(checked) =>
+              void updateHostSettings({
+                autoReviewInstructions: { ...ar, isEnabled: checked },
+              })
+            }
+          />
+        </div>
+
+        <div className="flex items-center justify-between pt-2 border-t border-[var(--rok-border)]">
+          <span className="text-sm font-medium">{bi('本地工具权限', 'Local tool permission', lang)}</span>
+          <RokBotSelect
+            size="sm"
+            value={hostSettings.localToolPermission ?? 'ask'}
+            options={[
+              { value: 'ask', label: bi('每次询问', 'Ask', lang) },
+              { value: 'always', label: bi('始终允许', 'Always', lang) },
+              { value: 'never', label: bi('从不允许', 'Never', lang) },
+            ]}
+            onChange={(val) => {
+              const mode = val as LocalToolPermission;
+              void getDesktopBridge()?.exec?.setLocalToolPermission?.(mode).catch(() => undefined);
+              void updateHostSettings({
+                localToolPermission: mode,
+              });
+            }}
+          />
+        </div>
+      </div>
+
+      <div className="p-4 rounded-[18px] bg-[var(--rok-bg-card)] border border-[var(--rok-border)] space-y-3">
+        <div>
+          <label className="block text-xs font-bold text-[var(--rok-text-secondary)] uppercase mb-1">
+            {bi('自动放行规则（每行一条）', 'Allow rules (one per line)', lang)}
+          </label>
+          <textarea
+            rows={3}
+            value={allowText}
+            onChange={(e) => setAllowText(e.target.value)}
+            placeholder="git status&#10;ls -la"
+            className="w-full p-2.5 rounded-xl bg-[var(--rok-bg-surface-2)] text-xs font-mono outline-none"
+          />
+        </div>
+        <div>
+          <label className="block text-xs font-bold text-[var(--rok-text-secondary)] uppercase mb-1">
+            {bi('自动拦截规则（每行一条）', 'Block rules (one per line)', lang)}
+          </label>
+          <textarea
+            rows={3}
+            value={blockText}
+            onChange={(e) => setBlockText(e.target.value)}
+            placeholder="rm -rf /&#10;git push --force"
+            className="w-full p-2.5 rounded-xl bg-[var(--rok-bg-surface-2)] text-xs font-mono outline-none"
+          />
+        </div>
+        <div className="flex justify-end">
+          <button
+            type="button"
+            onClick={() => void saveRules()}
+            className="h-8 px-4 rounded-full bg-[var(--rok-accent)] text-[var(--rok-accent-text)] text-xs font-semibold cursor-pointer"
+          >
+            {bi('保存规则', 'Save rules', lang)}
+          </button>
+        </div>
+      </div>
+      </>
+      )}
+
+      {/* Local Standing Grants (Desktop Bridge) */}
+      {(bridge?.exec?.listStandingGrants || bridge?.listStandingGrants || standingGrants.length > 0) && (
+        <div
+          data-testid="settings-standing-grants-card"
+          className="p-4 rounded-[18px] bg-[var(--rok-bg-card)] border border-[var(--rok-border)] space-y-2.5"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div>
+              <div className="text-sm font-semibold">
+                {bi('本地工具常驻授权', 'Local Tool Standing Grants', lang)}
+              </div>
+              <div className="text-xs text-[var(--rok-text-muted)]">
+                {bi('当前桌面端已授予的本地命令与工具常驻放行记录', 'Persisted local execution approvals on this desktop', lang)}
+              </div>
+            </div>
+            <button
+              type="button"
+              data-testid="settings-clear-grants-btn"
+              onClick={() => void handleClearStandingGrants()}
+              className="h-7 px-3 rounded-full bg-[var(--rok-danger)]/12 text-[var(--rok-danger)] text-xs font-semibold cursor-pointer"
+            >
+              {bi('全部撤销', 'Clear All', lang)}
+            </button>
+          </div>
+          {standingGrants.length === 0 ? (
+            <div className="text-xs text-[var(--rok-text-muted)]">
+              {bi('暂无常驻授权记录', 'No active standing grants', lang)}
+            </div>
+          ) : (
+            <div className="space-y-1.5">
+              {standingGrants.map((g) => (
+                <div
+                  key={g.id}
+                  data-testid={`standing-grant-row-${g.id}`}
+                  className="px-3 py-2 rounded-[10px] bg-[var(--rok-bg-surface-2)] text-xs flex items-center justify-between gap-2"
+                >
+                  <span className="font-mono font-semibold truncate">{g.tool}</span>
+                  <span className="text-[var(--rok-text-muted)] truncate">
+                    {g.scope || g.appName || 'standing'}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Vault Secrets Panel */}
+      <div className="p-4 rounded-[18px] bg-[var(--rok-bg-card)] border border-[var(--rok-border)]">
+        <VaultSecretsPanel />
+      </div>
+    </div>
+  );
+};
+
+export const ConnectorsSettingsPanel: React.FC = () => {
+  const lang = useSessionStore((s) => s.lang);
+  const openConnectors = useUiStore((s) => s.openConnectors);
+  const closeSettings = useUiStore((s) => s.closeSettings);
+  const cuaStatus = useUiStore((s) => s.cuaStatus);
+  const setCuaStatus = useUiStore((s) => s.setCuaStatus);
+  const [connectors, setConnectors] = useState<unknown[]>([]);
+  const bridge = getDesktopBridge();
+
+  useEffect(() => {
+    void api
+      .listConnectors()
+      .then((c) => setConnectors(Array.isArray(c) ? c : []))
+      .catch(() => setConnectors([]));
+  }, []);
+
+  return (
+    <div data-testid="settings-panel-connectors" className="space-y-4">
+      {/* 1. Unified Plugin Platform + UI Slots + Marketplace + Plugin Studio */}
+      <PluginMarketplacePanel />
+
+      {/* 2. Connected Apps (MCP / OAuth) & Desktop CUA Driver — clearly separated from Plugins */}
+      <div className="p-4 rounded-[18px] bg-[var(--rok-bg-card)] border border-[var(--rok-border)] space-y-3">
+        <div className="flex items-center justify-between gap-2">
+          <div>
+            <div className="text-sm font-bold flex items-center gap-2">
+              <Plug className="w-4 h-4 text-[var(--rok-text-primary)]" />
+              <span>{bi('连接应用与 CUA 桌面操控', 'Connected Apps (MCP / OAuth) & CUA', lang)}</span>
+              {Boolean(bridge?.cua) && (
+                <span className="text-[11px] px-2 py-0.5 rounded-full bg-[var(--rok-success)]/12 text-[var(--rok-success)] font-semibold">
+                  {bi('CUA 默认已开启', 'CUA Default On', lang)}
+                </span>
+              )}
+            </div>
+            <div className="text-xs text-[var(--rok-text-muted)] mt-0.5">
+              {bi(
+                `已配置 ${connectors.length} 个外部连接器 · 支持 MCP、OAuth 应用授权与桌面 GUI 驱动`,
+                `${connectors.length} external connectors configured · MCP, OAuth apps & desktop GUI driver`,
+                lang,
+              )}
+            </div>
+          </div>
+          {Boolean(bridge?.cua) && (
+            <RokBotSwitch
+              checked={cuaStatus ? cuaStatus.enabled : true}
+              onChange={(checked) => {
+                if (bridge?.cua) {
+                  void bridge.cua.setEnabled(checked).then(setCuaStatus);
+                }
+              }}
+            />
+          )}
+        </div>
+        <div className="flex flex-wrap gap-2">
+          <button
+            type="button"
+            data-testid="settings-open-connectors-modal-btn"
+            onClick={() => {
+              closeSettings();
+              openConnectors('catalog');
+            }}
+            className="h-8 px-4 rounded-full bg-[var(--rok-accent)] text-[var(--rok-accent-text)] text-xs font-semibold cursor-pointer"
+          >
+            {bi('打开连接应用中心 (25+ MCP / OAuth / CUA)', 'Open Connectors Center', lang)}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+export const SuggestionsSettingsPanel: React.FC = () => {
+  const lang = useSessionStore((s) => s.lang);
+  const pushToast = useUiStore((s) => s.pushToast);
+  const [settings, setSettings] = useState<SuggestionsSettings | null>(null);
+  const [newPhrase, setNewPhrase] = useState('');
+  const [editingPhraseId, setEditingPhraseId] = useState<string | null>(null);
+  const [editingPhraseText, setEditingPhraseText] = useState('');
+  const [clearingHabits, setClearingHabits] = useState(false);
+  const [clearHabitsConfirmOpen, setClearHabitsConfirmOpen] = useState(false);
+
+  const load = () => {
+    void api.getSuggestionsSettings().then(setSettings).catch(() => setSettings(null));
+  };
+  useEffect(load, []);
+
+  const phrases: QuickPhrase[] = settings?.quickPhrases ?? [];
+
+  const handleSavePhraseEdit = async (phraseId: string) => {
+    const trimmed = editingPhraseText.trim();
+    if (!trimmed) {
+      setEditingPhraseId(null);
+      return;
+    }
+    try {
+      const res = await api.transport.request<{ quickPhrases?: QuickPhrase[] }>({
+        method: 'PUT',
+        path: `/local/suggestions/phrases/${encodeURIComponent(phraseId)}`,
+        body: { text: trimmed },
+      });
+      setEditingPhraseId(null);
+      if (res.data?.quickPhrases && settings) {
+        setSettings({ ...settings, quickPhrases: res.data.quickPhrases });
+      } else {
+        load();
+      }
+      pushToast(bi('常用语已更新', 'Quick phrase updated', lang), 'success');
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : bi('更新失败', 'Update failed', lang), 'danger');
+    }
+  };
+
+  const handleMovePhrase = async (index: number, direction: 'up' | 'down') => {
+    const targetIdx = direction === 'up' ? index - 1 : index + 1;
+    if (targetIdx < 0 || targetIdx >= phrases.length) return;
+    const next = [...phrases];
+    const [moved] = next.splice(index, 1);
+    next.splice(targetIdx, 0, moved!);
+    if (settings) {
+      setSettings({ ...settings, quickPhrases: next });
+    }
+    try {
+      const res = await api.reorderQuickPhrases(next.map((p) => p.id));
+      if (res?.quickPhrases && settings) {
+        setSettings({ ...settings, quickPhrases: res.quickPhrases });
+      }
+    } catch (err) {
+      load();
+      pushToast(err instanceof Error ? err.message : bi('排序失败', 'Reorder failed', lang), 'danger');
+    }
+  };
+
+  const handleClearHabits = async () => {
+    setClearingHabits(true);
+    try {
+      await api.transport.request({
+        method: 'DELETE',
+        path: '/local/suggestions/habits',
+      });
+      pushToast(bi('已清除习惯记录', 'Learned habits cleared', lang), 'success');
+    } catch {
+      try {
+        await api.clearSuggestionHabits();
+        pushToast(bi('已清除习惯记录', 'Learned habits cleared', lang), 'success');
+      } catch (err) {
+        pushToast(err instanceof Error ? err.message : bi('清除失败', 'Clear failed', lang), 'danger');
+      }
+    } finally {
+      setClearingHabits(false);
+    }
+  };
+
+  return (
+    <div data-testid="settings-panel-suggestions" className="space-y-4">
+      {settings && (
+        <>
+          <div className="p-4 rounded-[18px] bg-[var(--rok-bg-card)] border border-[var(--rok-border)] space-y-3">
+            <div className="text-xs font-bold text-[var(--rok-text-secondary)] uppercase">
+              {bi('建议与补全', 'Suggestions & Completion', lang)}
+            </div>
+            {(
+              [
+                {
+                  key: 'enabled' as const,
+                  zh: '输入建议',
+                  en: 'Input suggestions',
+                  descZh: '输入框聚焦时显示常用语与快捷建议，点击直接发送',
+                  descEn: 'Show quick phrases and smart replies on focus; click to send',
+                },
+                {
+                  key: 'aiEnabled' as const,
+                  zh: 'AI 生成建议',
+                  en: 'AI suggestions',
+                  descZh: '根据当前对话上下文由模型自动生成回复建议',
+                  descEn: 'Generate context-aware reply chips using your model',
+                },
+                {
+                  key: 'completionEnabled' as const,
+                  zh: '输入补全',
+                  en: 'Inline completion',
+                  descZh: '打字时以灰色文字预测后半句，按 Tab 或右方向键接受',
+                  descEn: 'Predict inline ghost text as you type (Tab / → to accept)',
+                },
+                {
+                  key: 'localCompletionEnabled' as const,
+                  zh: '本地补全',
+                  en: 'Local completion',
+                  descZh: '输入时优先匹配常用语和你常发的话，零延迟补全',
+                  descEn: 'Instant local matching against quick phrases and recent history',
+                },
+                {
+                  key: 'learningEnabled' as const,
+                  zh: '根据习惯学习',
+                  en: 'Habit learning',
+                  descZh: '参考你常发的话和点选记录，仅保存在你的 Host 上',
+                  descEn: 'Learn from your frequently sent phrases locally on your Host',
+                },
+              ] as const
+            ).map((row) => (
+              <div
+                key={row.key}
+                className="flex items-center justify-between gap-3 py-1 first:pt-0 last:pb-0"
+              >
+                <div className="min-w-0">
+                  <div className="text-sm font-medium">{bi(row.zh, row.en, lang)}</div>
+                  <div className="text-xs text-[var(--rok-text-muted)]">
+                    {bi(row.descZh, row.descEn, lang)}
+                  </div>
+                </div>
+                <RokBotSwitch
+                  testId={`suggestions-switch-${row.key}`}
+                  checked={Boolean(settings[row.key])}
+                  onChange={(checked) =>
+                    void api
+                      .updateSuggestionsSettings({ [row.key]: checked })
+                      .then(setSettings)
+                  }
+                />
+              </div>
+            ))}
+
+            <div className="pt-2 border-t border-[var(--rok-border-subtle)] flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <div className="text-sm font-medium">{bi('清空学习记录', 'Clear learned habits', lang)}</div>
+                <div className="text-xs text-[var(--rok-text-muted)]">
+                  {bi('删除 Host 上学到的常用说法和点选记录，常用语不受影响', 'Clears learned habits on Host without removing quick phrases', lang)}
+                </div>
+              </div>
+              <button
+                type="button"
+                data-testid="suggestions-clear-habits-btn"
+                disabled={clearingHabits}
+                onClick={() => setClearHabitsConfirmOpen(true)}
+                className="h-8 px-3.5 rounded-full bg-[var(--rok-bg-surface-2)] hover:bg-[var(--rok-border)] text-xs font-semibold cursor-pointer shrink-0 disabled:opacity-50"
+              >
+                {clearingHabits ? bi('清空中…', 'Clearing…', lang) : bi('清空', 'Clear', lang)}
+              </button>
+            </div>
+          </div>
+        </>
+      )}
+
+      <div className="p-4 rounded-[18px] bg-[var(--rok-bg-card)] border border-[var(--rok-border)] space-y-3">
+        <div>
+          <div className="text-xs font-bold text-[var(--rok-text-secondary)] uppercase">
+            {bi('自定义常用语', 'Quick Phrases', lang)} ({phrases.length})
+          </div>
+          <p className="text-xs text-[var(--rok-text-muted)] mt-0.5">
+            {bi('常用语显示在 AI 建议之前，在所有设备间同步。', 'Shown before AI suggestions and synced across devices.', lang)}
+          </p>
+        </div>
+
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!newPhrase.trim()) return;
+            void api.addQuickPhrase(newPhrase.trim()).then(() => {
+              setNewPhrase('');
+              load();
+            });
+          }}
+          className="flex gap-2"
+        >
+          <input
+            type="text"
+            data-testid="quick-phrase-add-input"
+            value={newPhrase}
+            onChange={(e) => setNewPhrase(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || e.keyCode === 229) e.preventDefault();
+            }}
+            placeholder={bi('添加常用语，例如：继续、总结一下', 'Add a quick phrase…', lang)}
+            className="flex-1 h-9 px-3 rounded-[10px] bg-[var(--rok-bg-surface-2)] text-sm outline-none"
+          />
+          <button
+            type="submit"
+            data-testid="quick-phrase-add-btn"
+            disabled={!newPhrase.trim()}
+            className="h-9 px-3.5 rounded-full bg-[var(--rok-accent)] text-[var(--rok-accent-text)] text-xs font-semibold flex items-center gap-1 cursor-pointer disabled:opacity-40"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span>{bi('添加', 'Add', lang)}</span>
+          </button>
+        </form>
+
+        <div className="divide-y divide-[var(--rok-border-subtle)]">
+          {phrases.map((p, idx) => {
+            const isEditing = editingPhraseId === p.id;
+            return (
+              <div
+                key={p.id}
+                data-testid={`quick-phrase-row-${p.id}`}
+                className="py-2 flex items-center justify-between gap-2 text-sm"
+              >
+                {isEditing ? (
+                  <form
+                    className="flex-1 flex items-center gap-1.5 min-w-0"
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      void handleSavePhraseEdit(p.id);
+                    }}
+                  >
+                    <input
+                      type="text"
+                      data-testid={`quick-phrase-edit-input-${p.id}`}
+                      value={editingPhraseText}
+                      onChange={(e) => setEditingPhraseText(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                        if (e.key === 'Escape') setEditingPhraseId(null);
+                      }}
+                      autoFocus
+                      className="flex-1 min-w-0 h-8 px-2.5 rounded-lg bg-[var(--rok-bg-surface-2)] border border-[var(--rok-accent)] text-sm outline-none"
+                    />
+                    <button
+                      type="submit"
+                      data-testid={`quick-phrase-save-${p.id}`}
+                      aria-label={bi('保存', 'Save', lang)}
+                      className="w-7 h-7 rounded-full hover:bg-[var(--rok-bg-surface-2)] text-[var(--rok-text-primary)] flex items-center justify-center cursor-pointer"
+                    >
+                      <Check className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setEditingPhraseId(null)}
+                      aria-label={bi('取消', 'Cancel', lang)}
+                      className="w-7 h-7 rounded-full hover:bg-[var(--rok-bg-surface-2)] text-[var(--rok-text-muted)] flex items-center justify-center cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </form>
+                ) : (
+                  <>
+                    <div className="flex items-center gap-2 min-w-0 flex-1">
+                      <Zap className="w-3.5 h-3.5 text-[var(--rok-text-primary)] shrink-0" />
+                      <span className="truncate">{p.text}</span>
+                    </div>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        data-testid={`quick-phrase-up-${p.id}`}
+                        disabled={idx === 0}
+                        onClick={() => void handleMovePhrase(idx, 'up')}
+                        title={bi('上移', 'Move up', lang)}
+                        aria-label={bi('上移', 'Move up', lang)}
+                        className="w-7 h-7 rounded-lg border border-[var(--rok-border-subtle)] hover:bg-[var(--rok-bg-surface-2)] flex items-center justify-center text-[var(--rok-text-secondary)] cursor-pointer disabled:opacity-30 disabled:cursor-default"
+                      >
+                        <ChevronUp className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        data-testid={`quick-phrase-down-${p.id}`}
+                        disabled={idx === phrases.length - 1}
+                        onClick={() => void handleMovePhrase(idx, 'down')}
+                        title={bi('下移', 'Move down', lang)}
+                        aria-label={bi('下移', 'Move down', lang)}
+                        className="w-7 h-7 rounded-lg border border-[var(--rok-border-subtle)] hover:bg-[var(--rok-bg-surface-2)] flex items-center justify-center text-[var(--rok-text-secondary)] cursor-pointer disabled:opacity-30 disabled:cursor-default"
+                      >
+                        <ChevronDown className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        data-testid={`quick-phrase-edit-${p.id}`}
+                        onClick={() => {
+                          setEditingPhraseId(p.id);
+                          setEditingPhraseText(p.text);
+                        }}
+                        title={bi('编辑', 'Edit', lang)}
+                        aria-label={bi('编辑', 'Edit', lang)}
+                        className="w-7 h-7 rounded-lg border border-[var(--rok-border-subtle)] hover:bg-[var(--rok-bg-surface-2)] flex items-center justify-center text-[var(--rok-text-secondary)] cursor-pointer"
+                      >
+                        <Pencil className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        data-testid={`quick-phrase-delete-${p.id}`}
+                        onClick={() => void api.deleteQuickPhrase(p.id).then(load)}
+                        title={bi('删除', 'Delete', lang)}
+                        aria-label={bi('删除', 'Delete', lang)}
+                        className="w-7 h-7 rounded-lg border border-[var(--rok-border-subtle)] hover:bg-[var(--rok-danger)]/10 flex items-center justify-center text-[var(--rok-danger)] cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Clear Learned Habits Confirmation Modal */}
+      <Modal
+        open={clearHabitsConfirmOpen}
+        onClose={() => !clearingHabits && setClearHabitsConfirmOpen(false)}
+        closeDisabled={clearingHabits}
+        title={bi('清空学习记录', 'Clear Learned Habits', lang)}
+        maxWidthClass="max-w-sm"
+        testId="confirm-clear-habits-modal"
+      >
+        <div className="p-4 space-y-4">
+          <p className="text-sm text-[var(--rok-text-secondary)] m-0">
+            {bi(
+              '确定要清空 Host 上学到的常用说法与点选习惯吗？您的自定义常用语不会被删除。',
+              'Clear learned phrases and tap history on your Host? Your custom quick phrases will be kept.',
+              lang,
+            )}
+          </p>
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              data-testid="confirm-clear-habits-cancel-btn"
+              disabled={clearingHabits}
+              onClick={() => setClearHabitsConfirmOpen(false)}
+              className="h-9 px-4 rounded-full bg-[var(--rok-bg-surface-2)] text-xs font-semibold cursor-pointer"
+            >
+              {bi('取消', 'Cancel', lang)}
+            </button>
+            <button
+              type="button"
+              data-testid="confirm-clear-habits-confirm-btn"
+              disabled={clearingHabits}
+              onClick={() => {
+                setClearHabitsConfirmOpen(false);
+                void handleClearHabits();
+              }}
+              className="h-9 px-4 rounded-full bg-[var(--rok-danger)] text-white text-xs font-semibold cursor-pointer"
+            >
+              {bi('确认清空', 'Clear Habits', lang)}
+            </button>
+          </div>
+        </div>
+      </Modal>
+    </div>
+  );
+};
+
+interface ProactiveDefaultsShape {
+  enabled: boolean;
+  mode: 'off' | 'task_only' | 'full';
+  personaAdapt: boolean;
+  quietHours: { enabled: boolean; start: string; end: string };
+  maxDailyPerBot: number;
+  minIntervalMinutes: number;
+}
+
+interface ProactiveBotItem {
+  agentId: string;
+  name: string;
+  persona?: { labelZh?: string; labelEn?: string };
+  effective?: { mode?: string; maxDaily?: number };
+  state?: { dailySentCount?: number; inQuietHours?: boolean; backedOff?: boolean };
+}
+
+const DEFAULT_UI_PROACTIVE: ProactiveDefaultsShape = {
+  enabled: false,
+  mode: 'full',
+  personaAdapt: true,
+  quietHours: { enabled: true, start: '22:30', end: '08:00' },
+  maxDailyPerBot: 3,
+  minIntervalMinutes: 60,
+};
+
+function parseProactiveDefaults(res: Record<string, unknown> | null | undefined): ProactiveDefaultsShape {
+  if (!res || typeof res !== 'object') return { ...DEFAULT_UI_PROACTIVE };
+  const settingsObj =
+    res.settings && typeof res.settings === 'object' ? (res.settings as Record<string, unknown>) : res;
+  const raw =
+    settingsObj.defaults && typeof settingsObj.defaults === 'object'
+      ? (settingsObj.defaults as Record<string, unknown>)
+      : settingsObj;
+  const qh =
+    raw.quietHours && typeof raw.quietHours === 'object'
+      ? (raw.quietHours as Record<string, unknown>)
+      : {};
+  const modeVal = raw.mode === 'off' || raw.mode === 'task_only' || raw.mode === 'full' ? raw.mode : 'full';
+  return {
+    enabled: Boolean(raw.enabled),
+    mode: modeVal,
+    personaAdapt: typeof raw.personaAdapt === 'boolean' ? raw.personaAdapt : true,
+    quietHours: {
+      enabled: typeof qh.enabled === 'boolean' ? qh.enabled : true,
+      start: typeof qh.start === 'string' && qh.start ? qh.start : '22:30',
+      end: typeof qh.end === 'string' && qh.end ? qh.end : '08:00',
+    },
+    maxDailyPerBot: typeof raw.maxDailyPerBot === 'number' ? raw.maxDailyPerBot : 3,
+    minIntervalMinutes: typeof raw.minIntervalMinutes === 'number' ? raw.minIntervalMinutes : 60,
+  };
+}
+
+function formatProactiveTime(ms: unknown): string {
+  const n = Number(ms);
+  if (!Number.isFinite(n) || n <= 0) return '';
+  try {
+    return new Date(n).toLocaleString([], {
+      month: 'numeric',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    });
+  } catch {
+    return '';
+  }
+}
+
+export const ProactiveSettingsPanel: React.FC = () => {
+  const lang = useSessionStore((s) => s.lang);
+  const pushToast = useUiStore((s) => s.pushToast);
+  const [defaults, setDefaults] = useState<ProactiveDefaultsShape>(DEFAULT_UI_PROACTIVE);
+  const [bots, setBots] = useState<ProactiveBotItem[]>([]);
+  const [history, setHistory] = useState<Array<Record<string, unknown>>>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [triggeringId, setTriggeringId] = useState<string | null>(null);
+
+  const loadAll = () => {
+    setLoading(true);
+    setError(null);
+    Promise.all([
+      api.getProactiveSettings(),
+      api.getProactiveHistory(20).catch(() => ({ items: [] })),
+    ])
+      .then(([res, hist]) => {
+        setDefaults(parseProactiveDefaults(res));
+        const rawBots = (res as { bots?: unknown }).bots;
+        setBots(Array.isArray(rawBots) ? (rawBots as ProactiveBotItem[]) : []);
+        setHistory(Array.isArray(hist?.items) ? hist.items : []);
+      })
+      .catch((err) => {
+        setError(err instanceof Error ? err.message : bi('加载主动互动设置失败', 'Failed to load proactive settings', lang));
+      })
+      .finally(() => setLoading(false));
+  };
+
+  useEffect(() => {
+    loadAll();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const patchDefaults = async (patch: Partial<ProactiveDefaultsShape>) => {
+    const prev = defaults;
+    const optimistic: ProactiveDefaultsShape = {
+      ...defaults,
+      ...patch,
+      ...(patch.quietHours ? { quietHours: { ...defaults.quietHours, ...patch.quietHours } } : {}),
+    };
+    setDefaults(optimistic);
+    setSaving(true);
+    try {
+      const res = await api.updateProactiveSettings({ defaults: patch });
+      setDefaults(parseProactiveDefaults(res));
+      const rawBots = (res as { bots?: unknown }).bots;
+      if (Array.isArray(rawBots)) setBots(rawBots as ProactiveBotItem[]);
+    } catch (err) {
+      setDefaults(prev);
+      pushToast(err instanceof Error ? err.message : bi('保存失败', 'Failed to save', lang), 'danger');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleTrigger = async (agentId: string, name: string) => {
+    setTriggeringId(agentId);
+    try {
+      await api.triggerProactive(agentId);
+      pushToast(bi(`已触发 ${name} 主动互动`, `Triggered proactive check-in for ${name}`, lang), 'success');
+      const hist = await api.getProactiveHistory(20).catch(() => ({ items: [] }));
+      if (Array.isArray(hist?.items)) setHistory(hist.items);
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : bi('触发失败', 'Trigger failed', lang), 'danger');
+    } finally {
+      setTriggeringId(null);
+    }
+  };
+
+  if (loading) {
+    return (
+      <div data-testid="settings-panel-proactive" className="py-10 flex items-center justify-center text-xs text-[var(--rok-text-muted)]">
+        {bi('加载主动互动设置…', 'Loading proactive settings…', lang)}
+      </div>
+    );
+  }
+
+  return (
+    <div data-testid="settings-panel-proactive" className="space-y-4">
+      {error && (
+        <div className="p-3 rounded-[14px] bg-[var(--rok-danger)]/10 border border-[var(--rok-danger)]/25 text-xs text-[var(--rok-danger)] flex items-center justify-between gap-2">
+          <span>{error}</span>
+          <button
+            type="button"
+            onClick={loadAll}
+            className="h-7 px-3 rounded-full bg-[var(--rok-bg-card)] text-[var(--rok-text-primary)] font-semibold cursor-pointer"
+          >
+            {bi('重试', 'Retry', lang)}
+          </button>
+        </div>
+      )}
+
+      {/* Master toggle + mode */}
+      <div className="p-4 rounded-[18px] bg-[var(--rok-bg-card)] border border-[var(--rok-border-subtle)] space-y-4">
+        <div className="flex items-center justify-between gap-3">
+          <div className="min-w-0">
+            <div className="flex items-center gap-2 text-sm font-semibold text-[var(--rok-text-primary)]">
+              <Sparkles className="w-4 h-4 text-[var(--rok-text-primary)] shrink-0" />
+              <span>{bi('启用主动互动', 'Enable Proactive Interaction', lang)}</span>
+            </div>
+            <p className="text-xs text-[var(--rok-text-muted)] mt-1">
+              {bi('允许 Bot 在合适时机主动总结进展、跟进任务或发起提醒。', 'Allows Bots to proactively check in, follow up on tasks, or summarize updates.', lang)}
+            </p>
+          </div>
+          <RokBotSwitch
+            testId="proactive-master-switch"
+            checked={defaults.enabled}
+            disabled={saving}
+            onChange={(checked) => void patchDefaults({ enabled: checked })}
+          />
+        </div>
+
+        <div className="pt-3 border-t border-[var(--rok-border-subtle)] space-y-2">
+          <div className="text-xs font-medium text-[var(--rok-text-secondary)]">
+            {bi('默认主动模式', 'Default Mode', lang)}
+          </div>
+          <div className="inline-flex p-1 rounded-[12px] bg-[var(--rok-bg-surface-2)] gap-1">
+            {(
+              [
+                { id: 'full', zh: '全量主动', en: 'Full' },
+                { id: 'task_only', zh: '仅任务汇报', en: 'Tasks only' },
+                { id: 'off', zh: '关闭', en: 'Off' },
+              ] as const
+            ).map((opt) => {
+              const active = defaults.mode === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  data-testid={`proactive-mode-${opt.id}`}
+                  disabled={saving}
+                  onClick={() => void patchDefaults({ mode: opt.id })}
+                  className={`h-7 px-3 rounded-[9px] text-xs font-medium cursor-pointer transition ${
+                    active
+                      ? 'bg-[var(--rok-bg-card)] text-[var(--rok-text-primary)] shadow-xs'
+                      : 'text-[var(--rok-text-muted)] hover:text-[var(--rok-text-primary)]'
+                  }`}
+                >
+                  {bi(opt.zh, opt.en, lang)}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      </div>
+
+      {/* Quiet hours & frequency */}
+      <div className="p-4 rounded-[18px] bg-[var(--rok-bg-card)] border border-[var(--rok-border-subtle)] space-y-3.5">
+        <div className="flex items-center justify-between gap-2">
+          <div>
+            <div className="text-sm font-semibold">{bi('免打扰时段', 'Quiet Hours', lang)}</div>
+            <div className="text-xs text-[var(--rok-text-muted)] mt-0.5">
+              {bi('此时间段内暂停主动消息推送', 'Pause proactive outreach during these hours', lang)}
+            </div>
+          </div>
+          <RokBotSwitch
+            testId="proactive-quiet-hours-switch"
+            checked={defaults.quietHours.enabled}
+            disabled={saving}
+            onChange={(checked) =>
+              void patchDefaults({ quietHours: { ...defaults.quietHours, enabled: checked } })
+            }
+          />
+        </div>
+
+        {defaults.quietHours.enabled && (
+          <div className="flex items-center gap-2 text-xs">
+            <RokBotTimePicker
+              value={defaults.quietHours.start}
+              onChange={(val) =>
+                void patchDefaults({ quietHours: { ...defaults.quietHours, start: val } })
+              }
+            />
+            <span className="text-[var(--rok-text-muted)]">—</span>
+            <RokBotTimePicker
+              value={defaults.quietHours.end}
+              onChange={(val) =>
+                void patchDefaults({ quietHours: { ...defaults.quietHours, end: val } })
+              }
+            />
+          </div>
+        )}
+
+        <div className="pt-3 border-t border-[var(--rok-border-subtle)] grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <label className="space-y-1 text-xs">
+            <span className="text-[var(--rok-text-secondary)] font-medium block">
+              {bi('每个 Bot 每日上限（条）', 'Max daily per Bot', lang)}
+            </span>
+            <input
+              type="number"
+              min={0}
+              max={50}
+              value={defaults.maxDailyPerBot}
+              onChange={(e) =>
+                void patchDefaults({ maxDailyPerBot: Math.max(0, Number(e.target.value) || 0) })
+              }
+              className="w-full h-8 px-2.5 rounded-[10px] bg-[var(--rok-bg-surface-2)] text-[var(--rok-text-primary)] font-mono outline-none"
+            />
+          </label>
+          <label className="space-y-1 text-xs">
+            <span className="text-[var(--rok-text-secondary)] font-medium block">
+              {bi('最小冷却间隔（分钟）', 'Min cooldown (minutes)', lang)}
+            </span>
+            <input
+              type="number"
+              min={1}
+              max={1440}
+              value={defaults.minIntervalMinutes}
+              onChange={(e) =>
+                void patchDefaults({ minIntervalMinutes: Math.max(1, Number(e.target.value) || 1) })
+              }
+              className="w-full h-8 px-2.5 rounded-[10px] bg-[var(--rok-bg-surface-2)] text-[var(--rok-text-primary)] font-mono outline-none"
+            />
+          </label>
+        </div>
+      </div>
+
+      {/* Per-bot proactive status */}
+      {bots.length > 0 && (
+        <div className="p-4 rounded-[18px] bg-[var(--rok-bg-card)] border border-[var(--rok-border-subtle)] space-y-2.5">
+          <div className="text-xs font-semibold text-[var(--rok-text-muted)] uppercase tracking-wide">
+            {bi('各 Bot 状态', 'Bot Status', lang)}
+          </div>
+          <div className="divide-y divide-[var(--rok-border-subtle)]">
+            {bots.map((bot) => (
+              <div key={bot.agentId} className="py-2.5 first:pt-0 last:pb-0 flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2">
+                    <span className="text-[13.5px] font-medium truncate">{bot.name}</span>
+                    {bot.persona?.labelZh && (
+                      <span className="px-2 py-0.5 rounded-full bg-[var(--rok-bg-surface-2)] text-[10.5px] text-[var(--rok-text-secondary)] shrink-0">
+                  {bi(bot.persona.labelZh, bot.persona.labelEn || bot.persona.labelZh, lang)}
+                      </span>
+                    )}
+                  </div>
+                  <div className="text-[11.5px] text-[var(--rok-text-muted)] mt-0.5 tabular-nums">
+                    {bi(
+                      `今日已发 ${bot.state?.dailySentCount ?? 0} / ${bot.effective?.maxDaily ?? defaults.maxDailyPerBot} · 模式：${bot.effective?.mode === 'full' ? '全量' : bot.effective?.mode === 'task_only' ? '仅任务' : '关闭'}`,
+                      `Sent today ${bot.state?.dailySentCount ?? 0} / ${bot.effective?.maxDaily ?? defaults.maxDailyPerBot} · Mode: ${bot.effective?.mode ?? 'off'}`,
+                      lang,
+                    )}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  data-testid={`proactive-trigger-${bot.agentId}`}
+                  disabled={triggeringId === bot.agentId}
+                  onClick={() => void handleTrigger(bot.agentId, bot.name)}
+                  className="h-7 px-3 rounded-full border border-[var(--rok-border)] bg-[var(--rok-bg-surface-2)] hover:bg-[var(--rok-ripple)] text-[11.5px] font-medium cursor-pointer shrink-0 disabled:opacity-50"
+                >
+                  {triggeringId === bot.agentId ? bi('触发中…', 'Running…', lang) : bi('立即测试', 'Test', lang)}
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Structured trigger history (no raw JSON dump) */}
+      <div className="p-4 rounded-[18px] bg-[var(--rok-bg-card)] border border-[var(--rok-border-subtle)] space-y-2.5">
+        <div className="flex items-center justify-between">
+          <div className="text-xs font-semibold text-[var(--rok-text-muted)] uppercase tracking-wide">
+            {bi('最近触发记录', 'Recent History', lang)}
+          </div>
+          <button
+            type="button"
+            onClick={loadAll}
+            className="text-[11.5px] text-[var(--rok-text-secondary)] hover:text-[var(--rok-text-primary)] cursor-pointer"
+          >
+            {bi('刷新', 'Refresh', lang)}
+          </button>
+        </div>
+        {history.length === 0 ? (
+          <div className="text-xs text-[var(--rok-text-muted)] py-2">
+            {bi('暂无记录', 'No proactive triggers yet', lang)}
+          </div>
+        ) : (
+          <div className="divide-y divide-[var(--rok-border-subtle)]">
+            {history.map((item, idx) => {
+              const botName = String(item.botName || item.agentId || 'Bot');
+              const decision = String(item.decision || 'sent');
+              const trigger = String(item.trigger || 'auto');
+              const preview = String(item.preview || item.message || item.summary || '');
+              const ts = formatProactiveTime(item.atMs ?? item.createdAtMs);
+              const sentOk = decision === 'sent';
+              return (
+                <div key={idx} className="py-2.5 first:pt-0 last:pb-0 space-y-1">
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span className="font-semibold text-[var(--rok-text-primary)] truncate">{botName}</span>
+                      <span className="px-1.5 py-0.5 rounded-full bg-[var(--rok-bg-surface-2)] text-[10.5px] text-[var(--rok-text-secondary)] shrink-0">
+                        {trigger === 'manual' ? bi('手动测试', 'Manual', lang) : trigger}
+                      </span>
+                      <span
+                        className={`px-1.5 py-0.5 rounded-full text-[10.5px] font-medium shrink-0 ${
+                          sentOk
+                            ? 'bg-[var(--rok-accent)] text-[var(--rok-accent-text)]'
+                            : 'bg-[var(--rok-bg-surface-2)] text-[var(--rok-text-muted)]'
+                        }`}
+                      >
+                        {sentOk ? bi('已发送', 'Sent', lang) : decision}
+                      </span>
+                    </div>
+                    {ts && <span className="text-[11px] text-[var(--rok-text-muted)] tabular-nums shrink-0">{ts}</span>}
+                  </div>
+                  {preview && (
+                    <div className="text-[12.5px] text-[var(--rok-text-secondary)] leading-snug break-words">
+                      {preview}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};
+
+export const ComputersSettingsPanel: React.FC = () => {
+  const lang = useSessionStore((s) => s.lang);
+  const activeAccount = useSessionStore((s) => s.activeAccount);
+  const isMember = isMemberAccount(activeAccount);
+  const hostSettings = useSessionStore((s) => s.hostSettings);
+  const updateHostSettings = useSessionStore((s) => s.updateHostSettings);
+  const openSettings = useUiStore((s) => s.openSettings);
+  const openConnectors = useUiStore((s) => s.openConnectors);
+  const closeSettings = useUiStore((s) => s.closeSettings);
+  const openWorkbenchTab = useUiStore((s) => s.openWorkbenchTab);
+  const pushToast = useUiStore((s) => s.pushToast);
+  const { runtime: pluginRuntime } = usePluginRuntime();
+  const agyRemoteEnabled = isPluginEnabledInRuntime(pluginRuntime, 'agy-remote');
+  const [computers, setComputers] = useState<ComputerNodeInfo[]>([]);
+  const [agyMachines, setAgyMachines] = useState<AgyMachineInfo[]>([]);
+  const [agyBusyId, setAgyBusyId] = useState<string | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
+  const [otherExpanded, setOtherExpanded] = useState(true);
+  const [codexInfo, setCodexInfo] = useState<{ available: boolean; path?: string; version?: string } | null>(null);
+
+  const loadComputers = () => {
+    setRefreshing(true);
+    void api
+      .getComputers()
+      .then((r) => setComputers(r.computers ?? []))
+      .catch(() => undefined)
+      .finally(() => setRefreshing(false));
+    if (agyRemoteEnabled) {
+      void api
+        .listAgyMachines()
+        .then((list) => setAgyMachines(list))
+        .catch(() => undefined);
+    } else {
+      setAgyMachines([]);
+    }
+  };
+
+  const toggleAgyCaffeinate = async (machine: AgyMachineInfo) => {
+    if (agyBusyId) return;
+    setAgyBusyId(machine.machineId);
+    const next = !(machine.caffeinate?.enabled ?? false);
+    try {
+      const res = await api.executePluginAction('agy-remote', {
+        actionId: 'caffeinate',
+        payload: { enabled: next, machineId: machine.machineId },
+      });
+      const enabled = Boolean((res.data as { enabled?: boolean } | undefined)?.enabled ?? next);
+      setAgyMachines((prev) =>
+        prev.map((m) =>
+          m.machineId === machine.machineId
+            ? { ...m, caffeinate: { ...(m.caffeinate ?? { pid: null, since: null }), enabled } }
+            : m,
+        ),
+      );
+      pushToast(
+        enabled
+          ? bi('已开启防休眠', 'Keep-awake enabled', lang)
+          : bi('已关闭防休眠', 'Keep-awake disabled', lang),
+        'success',
+      );
+    } catch (err) {
+      pushToast(
+        err instanceof Error ? err.message : bi('切换防休眠失败', 'Failed to toggle keep-awake', lang),
+        'danger',
+      );
+    } finally {
+      setAgyBusyId(null);
+    }
+  };
+
+  useEffect(() => {
+    loadComputers();
+    const bridge = getDesktopBridge();
+    if (bridge) {
+      void bridge.codex.status().then(setCodexInfo).catch(() => undefined);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [agyRemoteEnabled]);
+
+  const primaryHost =
+    computers.find((c) => c.connected)?.hostname ||
+    computers.find((c) => c.connected)?.label ||
+    (typeof window !== 'undefined' ? window.location.hostname : 'localhost');
+
+  return (
+    <div data-testid="settings-panel-computers" className="space-y-5">
+      {/* 1. 远程桌面 (Remote Desktop card matching orig-rokbot-desktop-computer-manage.png) */}
+      <section className="space-y-2">
+        <div className="text-[12px] font-medium text-[var(--rok-text-muted)]">
+          {bi('远程桌面', 'Remote Desktop', lang)}
+        </div>
+        <div className="px-4 py-3 rounded-[16px] bg-[var(--rok-bg-paper)] border border-[var(--rok-border-subtle)] flex items-center justify-between gap-3">
+          <span className="text-[13.5px] font-medium text-[var(--rok-text-primary)]">
+            {bi('Bot 的运行环境', 'Bot Runtime Environment', lang)}
+          </span>
+          <button
+            type="button"
+            data-testid="computers-manage-env-btn"
+            onClick={() => {
+              closeSettings();
+              openConnectors('cua');
+            }}
+            className="h-8 px-3.5 rounded-full border border-[var(--rok-border)] bg-[var(--rok-bg-card)] hover:bg-[var(--rok-bg-surface-2)] text-[12.5px] font-medium cursor-pointer transition shrink-0"
+          >
+            {bi('管理', 'Manage', lang)}
+          </button>
+        </div>
+      </section>
+
+      {/* 2. 你的电脑 (Your Computer grouped card matching orig-rokbot-desktop-computer-manage.png) */}
+      <section className="space-y-2">
+        <div className="flex items-center justify-between gap-2 text-[12px] font-medium text-[var(--rok-text-muted)]">
+          <span>{bi('你的电脑', 'Your Computer', lang)}</span>
+          <span className="truncate max-w-[260px] text-[var(--rok-text-secondary)]">{primaryHost}</span>
+        </div>
+        <div className="rounded-[16px] bg-[var(--rok-bg-paper)] border border-[var(--rok-border-subtle)] divide-y divide-[var(--rok-border-subtle)] overflow-hidden">
+          <div className="p-4 flex items-center justify-between gap-4">
+            <div className="min-w-0">
+              <div className="text-[13.5px] font-medium text-[var(--rok-text-primary)]">
+                {bi('在这台电脑上执行', 'Execute on this computer', lang)}
+              </div>
+              <div className="text-[12px] text-[var(--rok-text-muted)] mt-0.5">
+                {bi(
+                  '允许 RokBot 在你的电脑上打开文件并运行任务。自动审核仍会先检查所有操作。',
+                  'Allow RokBot to open files and run tasks on this computer. Auto-review still checks actions first.',
+                  lang,
+                )}
+              </div>
+            </div>
+            <RokBotSelect
+              size="pill"
+              testId="computers-local-tool-perm-select"
+              value={hostSettings.localToolPermission ?? 'ask'}
+              options={[
+                { value: 'ask', label: bi('每次询问', 'Ask', lang) },
+                { value: 'always', label: bi('始终允许', 'Always', lang) },
+                { value: 'never', label: bi('从不允许', 'Never', lang) },
+              ]}
+              onChange={(val) => {
+                const mode = val as LocalToolPermission;
+                void getDesktopBridge()?.exec?.setLocalToolPermission?.(mode).catch(() => undefined);
+                void updateHostSettings({
+                  localToolPermission: mode,
+                })
+                  .then(() => pushToast(bi('本地工具权限已更新', 'Local tool permission updated', lang), 'success'))
+                  .catch(() => undefined);
+              }}
+              className="h-8 px-3 bg-[var(--rok-bg-card)] shrink-0"
+            />
+          </div>
+
+          <div className="px-4 py-3 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <Cpu className="w-4 h-4 text-[var(--rok-text-primary)] shrink-0" />
+              <div className="min-w-0">
+                <div className="text-[13.5px] font-medium text-[var(--rok-text-primary)] truncate">
+                  {codexInfo
+                    ? codexInfo.available
+                      ? bi('本机 Codex 执行环境就绪', 'Local Codex Ready', lang)
+                      : bi('未检测到本机 Codex', 'Local Codex Not Detected', lang)
+                    : bi('已连接电脑与执行节点', 'Execution Nodes & Tailnet', lang)}
+                </div>
+                {codexInfo?.available && (
+                  <div className="text-[11.5px] text-[var(--rok-text-muted)] truncate">
+                    {`${codexInfo.path ?? ''} ${codexInfo.version ?? ''}`.trim()}
+                  </div>
+                )}
+              </div>
+            </div>
+            <button
+              type="button"
+              data-testid="computers-refresh-btn"
+              onClick={loadComputers}
+              className="h-8 px-3.5 rounded-full border border-[var(--rok-border)] bg-[var(--rok-bg-card)] hover:bg-[var(--rok-bg-surface-2)] text-[12.5px] font-medium inline-flex items-center gap-1.5 cursor-pointer transition shrink-0"
+              aria-label={bi('刷新节点', 'Refresh nodes', lang)}
+            >
+              <RefreshCw className={`w-3 h-3 ${refreshing ? 'animate-spin' : ''}`} />
+              <span>{bi('重试', 'Retry', lang)}</span>
+            </button>
+          </div>
+
+          <div>
+            <button
+              type="button"
+              onClick={() => setOtherExpanded((o) => !o)}
+              className="w-full px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-[var(--rok-bg-surface-2)]/40 cursor-pointer transition"
+            >
+              <div className="min-w-0">
+                <div className="text-[13.5px] font-medium text-[var(--rok-text-primary)]">
+                  {bi('其他电脑', 'Other Computers', lang)}
+                </div>
+                <div className="text-[12px] text-[var(--rok-text-muted)] truncate mt-0.5">
+                  {computers.length === 0
+                    ? bi('暂无已注册节点', 'No execution nodes registered', lang)
+                    : computers.map((c) => c.hostname || c.label).join(' · ')}
+                </div>
+              </div>
+              <span className="inline-flex items-center gap-1 text-[12.5px] text-[var(--rok-text-muted)] tabular-nums shrink-0">
+                <span>{computers.length}</span>
+                <ChevronRight className={`w-3.5 h-3.5 transition-transform ${otherExpanded ? 'rotate-90' : ''}`} />
+              </span>
+            </button>
+
+            {otherExpanded && computers.length > 0 && (
+              <div className="px-4 pb-3 divide-y divide-[var(--rok-border-subtle)] border-t border-[var(--rok-border-subtle)] bg-[var(--rok-bg-card)]/50">
+                {computers.map((c) => {
+                  const isBoxd = c.id === 'boxd-primary' || c.id.startsWith('boxd');
+                  return (
+                    <div
+                      key={c.id}
+                      data-testid={`computer-node-${c.id}`}
+                      className="py-2.5 flex items-center justify-between gap-3"
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <HardDrive className="w-4 h-4 text-[var(--rok-text-secondary)] shrink-0" />
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span className="text-[13px] font-medium truncate">{c.label}</span>
+                            {isBoxd && (
+                              <span className="text-[10.5px] px-1.5 py-0.5 rounded-full bg-[var(--rok-bg-surface-2)] text-[var(--rok-text-secondary)] font-semibold">
+                                boxd
+                              </span>
+                            )}
+                            {c.cuaReady || (c.connected && c.capabilities?.includes('gui')) ? (
+                              <span className="text-[10.5px] px-1.5 py-0.5 rounded-full bg-[var(--rok-success)]/12 text-[var(--rok-success)] font-semibold">
+                                {bi('CUA 就绪', 'CUA Ready', lang)}
+                              </span>
+                            ) : c.cuaEnabled ? (
+                              <span className="text-[10.5px] px-1.5 py-0.5 rounded-full bg-[var(--rok-warning)]/15 text-[var(--rok-warning)] font-semibold">
+                                {bi('CUA 已启用', 'CUA Enabled', lang)}
+                              </span>
+                            ) : null}
+                          </div>
+                          <div className="text-[11.5px] text-[var(--rok-text-muted)] truncate">
+                            {[c.platform, c.arch, c.hostname, c.capabilities?.join(' · ')].filter(Boolean).join(' · ')}
+                          </div>
+                        </div>
+                      </div>
+                      <span className={`text-xs font-semibold shrink-0 ${c.connected ? 'text-[var(--rok-success)]' : 'text-[var(--rok-text-muted)]'}`}>
+                        {c.connected ? bi('在线', 'Online', lang) : bi('离线', 'Offline', lang)}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </div>
+      </section>
+
+      {/* 3. Antigravity 远程托管 (AGY Remote L2 Fusion — shown only when plugin is enabled) */}
+      {agyRemoteEnabled && (
+      <section data-testid="computers-agy-remote-section" className="space-y-2">
+        <div className="flex items-center justify-between gap-2 text-[12px] font-medium text-[var(--rok-text-muted)]">
+          <span>{bi('Antigravity 远程托管', 'Antigravity Remote Hosting', lang)}</span>
+          <button
+            type="button"
+            onClick={() => openWorkbenchTab('agy-remote')}
+            className="text-[11.5px] font-semibold text-[var(--rok-blue-accent)] hover:underline cursor-pointer"
+          >
+            {bi('打开工作台', 'Open Workbench', lang)}
+          </button>
+        </div>
+        <div className="rounded-[16px] bg-[var(--rok-bg-paper)] border border-[var(--rok-border-subtle)] divide-y divide-[var(--rok-border-subtle)] overflow-hidden">
+          {agyMachines.length === 0 ? (
+            <div className="p-4 flex items-center justify-between gap-3">
+              <div className="text-[12.5px] text-[var(--rok-text-muted)]">
+                {bi(
+                  '未检测到在线的 Antigravity 托管节点，启动桌面端后将自动通过安全隧道注册。',
+                  'No active Antigravity nodes detected. Open the desktop app to auto-register over the tunnel.',
+                  lang,
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => openWorkbenchTab('agy-remote')}
+                className="h-7 px-3 rounded-full border border-[var(--rok-border)] bg-[var(--rok-bg-card)] hover:bg-[var(--rok-bg-surface-2)] text-[11.5px] font-semibold cursor-pointer shrink-0"
+              >
+                {bi('打开', 'Open', lang)}
+              </button>
+            </div>
+          ) : (
+            agyMachines.map((m) => (
+              <div
+                key={m.machineId}
+                data-testid={`computers-agy-node-${m.machineId}`}
+                className="p-3.5 flex flex-wrap items-center justify-between gap-3"
+              >
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2">
+                    <span
+                      className={`w-2 h-2 rounded-full shrink-0 ${
+                        m.hubOnline ? 'bg-[var(--rok-success)]' : 'bg-[var(--rok-text-muted)]/50'
+                      }`}
+                    />
+                    <span className="text-[13.5px] font-semibold text-[var(--rok-text-primary)] truncate">
+                      {m.label}
+                    </span>
+                    <span className="text-[10.5px] px-1.5 py-0.5 rounded-full bg-[var(--rok-bg-surface-2)] text-[var(--rok-text-secondary)] font-semibold">
+                      {m.source === 'tunnel' ? bi('隧道', 'Tunnel', lang) : bi('本地', 'Local', lang)}
+                    </span>
+                    {typeof m.runningCount === 'number' && m.runningCount > 0 && (
+                      <span className="text-[10.5px] px-1.5 py-0.5 rounded-full bg-[var(--rok-blue-accent)]/12 text-[var(--rok-blue-accent)] font-semibold">
+                        {bi(`${m.runningCount} 运行中`, `${m.runningCount} running`, lang)}
+                      </span>
+                    )}
+                  </div>
+                  <div className="text-[11.5px] text-[var(--rok-text-muted)] mt-0.5 truncate">
+                    {[m.platform, m.machineId].filter(Boolean).join(' · ')}
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    disabled={agyBusyId === m.machineId}
+                    onClick={() => void toggleAgyCaffeinate(m)}
+                    className={`h-7 px-2.5 rounded-full border text-[11.5px] font-medium cursor-pointer transition ${
+                      m.caffeinate?.enabled
+                        ? 'border-amber-500/40 bg-amber-500/12 text-amber-600 dark:text-amber-400'
+                        : 'border-[var(--rok-border)] bg-[var(--rok-bg-card)] text-[var(--rok-text-secondary)] hover:bg-[var(--rok-bg-surface-2)]'
+                    }`}
+                  >
+                    {m.caffeinate?.enabled
+                      ? bi('防休眠开', 'Awake On', lang)
+                      : bi('防休眠关', 'Awake Off', lang)}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => openWorkbenchTab('agy-lan-ports', { machineId: m.machineId })}
+                    className="h-7 px-2.5 rounded-full border border-[var(--rok-border)] bg-[var(--rok-bg-card)] hover:bg-[var(--rok-bg-surface-2)] text-[11.5px] font-medium cursor-pointer"
+                  >
+                    {bi('端口', 'Ports', lang)}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => openWorkbenchTab('agy-remote', { machineId: m.machineId })}
+                    className="h-7 px-3 rounded-full bg-[var(--rok-accent)] text-[var(--rok-accent-text)] text-[11.5px] font-semibold cursor-pointer"
+                  >
+                    {bi('打开', 'Open', lang)}
+                  </button>
+                </div>
+              </div>
+            ))
+          )}
+        </div>
+      </section>
+      )}
+
+      {/* Quick links to Auto Review & Diagnostics */}
+      <div className="flex flex-wrap items-center gap-2 pt-1">
+        <button
+          type="button"
+          onClick={() => openSettings('autoreview')}
+          className="h-8 px-3.5 rounded-full border border-[var(--rok-border)] bg-[var(--rok-bg-card)] hover:bg-[var(--rok-bg-surface-2)] text-xs font-medium cursor-pointer transition"
+        >
+          {bi('自动审查规则', 'Auto Review Rules', lang)}
+        </button>
+        <button
+          type="button"
+          onClick={() => openSettings('diagnostics')}
+          className="h-8 px-3.5 rounded-full border border-[var(--rok-border)] bg-[var(--rok-bg-card)] hover:bg-[var(--rok-bg-surface-2)] text-xs font-medium cursor-pointer transition"
+        >
+          {bi('运行诊断', 'Run Diagnostics', lang)}
+        </button>
+      </div>
+    </div>
+  );
+};
+
+export const MigrateSettingsPanel: React.FC = () => {
+  const lang = useSessionStore((s) => s.lang);
+  const loadAgents = useRosterStore((s) => s.loadAgents);
+  const pushToast = useUiStore((s) => s.pushToast);
+
+  type MigratePackageSummary = {
+    id: string;
+    source?: string;
+    label?: string;
+    createdAt?: number;
+    status?: string;
+    counts?: Record<string, number>;
+    warnings?: string[];
+  };
+  type MigrateTokenSummary = {
+    id: string;
+    label?: string;
+    expiresAt?: number | string;
+    inboxUrl?: string;
+    url?: string;
+    prompt?: string;
+    token?: string;
+  };
+  type MigratePreviewBot = {
+    key?: string;
+    id?: string;
+    name?: string;
+    counts?: Record<string, number>;
+  };
+
+  const [packages, setPackages] = useState<MigratePackageSummary[]>([]);
+  const [tokens, setTokens] = useState<MigrateTokenSummary[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [uploading, setUploading] = useState(false);
+  const [creatingToken, setCreatingToken] = useState(false);
+  const [latestToken, setLatestToken] = useState<MigrateTokenSummary | null>(null);
+  const [previewPkgId, setPreviewPkgId] = useState<string | null>(null);
+  const [previewData, setPreviewData] = useState<{
+    bots?: MigratePreviewBot[];
+    counts?: Record<string, number>;
+    warnings?: string[];
+  } | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [importing, setImporting] = useState(false);
+  const [conflictPolicy, setConflictPolicy] = useState<'skip' | 'overwrite' | 'copy'>('skip');
+  const [importOpts, setImportOpts] = useState({
+    memory: true,
+    skills: true,
+    routines: true,
+    chat: true,
+    avatar: true,
+    userMemory: true,
+  });
+
+  const refreshMigrate = async () => {
+    setLoading(true);
+    try {
+      const data = await api.getMigrateInfo();
+      const pkgs = Array.isArray((data as { packages?: unknown[] })?.packages)
+        ? ((data as { packages: MigratePackageSummary[] }).packages ?? [])
+        : [];
+      const toks = Array.isArray((data as { tokens?: unknown[] })?.tokens)
+        ? ((data as { tokens: MigrateTokenSummary[] }).tokens ?? [])
+        : [];
+      setPackages(pkgs);
+      setTokens(toks);
+    } catch {
+      setPackages([]);
+      setTokens([]);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void refreshMigrate();
+  }, []);
+
+  const copyText = (text: string, label: string) => {
+    void navigator.clipboard
+      ?.writeText(text)
+      .then(() => pushToast(bi(`已复制${label}`, `Copied ${label}`, lang), 'success'))
+      .catch(() => pushToast(bi('复制失败', 'Copy failed', lang), 'danger'));
+  };
+
+  const handleOpenPreview = async (pkgId: string) => {
+    if (previewPkgId === pkgId) {
+      setPreviewPkgId(null);
+      setPreviewData(null);
+      return;
+    }
+    setPreviewPkgId(pkgId);
+    setPreviewLoading(true);
+    try {
+      const data = await api.previewMigratePackage(pkgId);
+      setPreviewData(data as { bots?: MigratePreviewBot[]; counts?: Record<string, number>; warnings?: string[] });
+    } catch (err) {
+      setPreviewData(null);
+      pushToast(err instanceof Error ? err.message : bi('读取迁移包失败', 'Failed to preview package', lang), 'danger');
+    } finally {
+      setPreviewLoading(false);
+    }
+  };
+
+  const handleConfirmImport = async (pkgId: string) => {
+    setImporting(true);
+    try {
+      const botsMap: Record<string, unknown> = {};
+      for (const b of previewData?.bots ?? []) {
+        const key = b.key || b.id;
+        if (key) {
+          botsMap[key] = {
+            include: true,
+            conflict: conflictPolicy,
+            memory: importOpts.memory,
+            skills: importOpts.skills,
+            routines: importOpts.routines,
+            chat: importOpts.chat,
+            avatar: importOpts.avatar,
+          };
+        }
+      }
+      await api.importMigratePackage(pkgId, {
+        conflict: conflictPolicy,
+        userMemory: importOpts.userMemory,
+        skills: [],
+        bots: botsMap,
+      });
+      pushToast(bi('导入完成，Bot 列表已刷新', 'Import complete — Bots refreshed', lang), 'success');
+      setPreviewPkgId(null);
+      setPreviewData(null);
+      void refreshMigrate();
+      void loadAgents();
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : bi('导入失败', 'Import failed', lang), 'danger');
+    } finally {
+      setImporting(false);
+    }
+  };
+
+  const handleUpload = async (file: File) => {
+    setUploading(true);
+    try {
+      await api.uploadMigratePackage(file);
+      pushToast(bi('迁移包已上传，请预览后导入', 'Package uploaded — review and import', lang), 'success');
+      await refreshMigrate();
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : bi('上传失败', 'Upload failed', lang), 'danger');
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const handleCreateToken = async () => {
+    setCreatingToken(true);
+    try {
+      const created = (await api.createMigrateToken({ label: 'Grok Bot 迁移' })) as MigrateTokenSummary;
+      setLatestToken(created);
+      pushToast(bi('迁移口令已生成', 'Migration token created', lang), 'success');
+      void refreshMigrate();
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : bi('创建口令失败', 'Failed to create token', lang), 'danger');
+    } finally {
+      setCreatingToken(false);
+    }
+  };
+
+  const handleRevokeToken = async (id: string) => {
+    try {
+      await api.deleteMigrateToken(id);
+      if (latestToken?.id === id) setLatestToken(null);
+      pushToast(bi('已吊销迁移口令', 'Token revoked', lang), 'success');
+      void refreshMigrate();
+    } catch {
+      pushToast(bi('吊销失败', 'Revoke failed', lang), 'danger');
+    }
+  };
+
+  const countChips = (counts?: Record<string, number>) => {
+    if (!counts) return [];
+    const pairs: Array<[string, number | undefined]> = [
+      [bi('个 Bot', 'Bots', lang), counts.bots],
+      [bi('条消息', 'messages', lang), counts.chatMessages],
+      [bi('个例程', 'routines', lang), counts.detectedRoutines ?? counts.routines],
+      [bi('个群组', 'groups', lang), counts.groups],
+      [bi('个头像', 'avatars', lang), counts.avatars],
+      [bi('条记忆', 'memories', lang), counts.memory],
+      [bi('个技能', 'skills', lang), counts.skills],
+    ];
+    return pairs.filter(([, v]) => typeof v === 'number' && v > 0) as Array<[string, number]>;
+  };
+
+  return (
+    <div data-testid="settings-panel-migrate" className="space-y-4">
+      {/* Section 1: Import from Grok Bot */}
+      <div className="p-4 rounded-[18px] bg-[var(--rok-bg-card)] border border-[var(--rok-border)] space-y-3">
+        <div className="flex items-start justify-between gap-3">
+          <div>
+            <div className="text-[14px] font-semibold flex items-center gap-1.5">
+              <DatabaseBackup className="w-4 h-4" />
+              <span>{bi('从 Grok Bot 导入', 'Import from Grok Bot', lang)}</span>
+            </div>
+            <p className="text-[12px] text-[var(--rok-text-muted)] mt-1">
+              {bi(
+                '直接导入本机检测到的 Grok Bot 数据目录，或上传导出的迁移包 (.zip / .json)。',
+                'Import detected local Grok Bot data or upload an exported package (.zip / .json).',
+                lang,
+              )}
+            </p>
+          </div>
+          <label className="h-8 px-3.5 rounded-full border border-[var(--rok-border)] bg-[var(--rok-bg-surface-2)] hover:opacity-85 text-[12px] font-medium inline-flex items-center gap-1.5 cursor-pointer shrink-0 transition">
+            <Upload className="w-3.5 h-3.5" />
+            <span>{uploading ? bi('上传中…', 'Uploading…', lang) : bi('上传迁移包', 'Upload', lang)}</span>
+            <input
+              type="file"
+              accept=".zip,.json,application/zip,application/json"
+              className="hidden"
+              disabled={uploading}
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                e.target.value = '';
+                if (f) void handleUpload(f);
+              }}
+            />
+          </label>
+        </div>
+
+        {loading ? (
+          <div className="py-5 text-center text-xs text-[var(--rok-text-muted)] inline-flex items-center justify-center gap-2 w-full">
+            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            <span>{bi('正在扫描可用迁移包…', 'Scanning packages…', lang)}</span>
+          </div>
+        ) : packages.length === 0 ? (
+          <div className="p-3.5 rounded-[12px] bg-[var(--rok-bg-surface-2)]/55 text-[12px] text-[var(--rok-text-muted)]">
+            {bi(
+              '暂未检测到待导入的 Grok Bot 迁移包。你可以点击右上角「上传迁移包」，或使用下方一次性口令从 Grok Bot 推送数据。',
+              'No Grok Bot packages detected yet. Upload an export file or generate a one-time token below.',
+              lang,
+            )}
+          </div>
+        ) : (
+          <div className="space-y-2.5">
+            {packages.map((pkg) => {
+              const isImported = pkg.status === 'imported';
+              const isOpen = previewPkgId === pkg.id;
+              const chips = countChips(pkg.counts);
+              return (
+                <div
+                  key={pkg.id}
+                  data-testid={`migrate-pkg-${pkg.id}`}
+                  className="p-3.5 rounded-[14px] bg-[var(--rok-bg-paper)] border border-[var(--rok-border-subtle)] space-y-2.5"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <span className="text-[13.5px] font-semibold truncate">
+                          {pkg.label || bi('Grok Bot 迁移包', 'Grok Bot Package', lang)}
+                        </span>
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[10.5px] font-semibold ${
+                            isImported
+                              ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                              : 'bg-amber-500/12 text-amber-700 dark:text-amber-300'
+                          }`}
+                        >
+                          {isImported ? bi('已导入', 'Imported', lang) : bi('待导入', 'Pending', lang)}
+                        </span>
+                      </div>
+                      {pkg.createdAt && (
+                        <div className="text-[11px] text-[var(--rok-text-muted)] mt-0.5">
+                          {new Date(pkg.createdAt).toLocaleString()}
+                        </div>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {!isImported && (
+                        <button
+                          type="button"
+                          onClick={() => void handleOpenPreview(pkg.id)}
+                          className="h-8 px-3.5 rounded-full bg-[var(--rok-accent)] text-[var(--rok-accent-text)] text-[12px] font-semibold cursor-pointer"
+                        >
+                          {isOpen ? bi('收起', 'Hide', lang) : bi('预览并导入', 'Review & Import', lang)}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void api
+                            .discardMigratePackage(pkg.id)
+                            .then(() => {
+                              pushToast(bi('已移除迁移包', 'Package removed', lang), 'success');
+                              void refreshMigrate();
+                            })
+                            .catch(() => pushToast(bi('移除失败', 'Failed to remove', lang), 'danger'))
+                        }
+                        className="h-8 px-2.5 rounded-full border border-[var(--rok-border)] text-[12px] text-[var(--rok-text-muted)] hover:text-[var(--rok-danger)] cursor-pointer"
+                        title={bi('移除', 'Remove', lang)}
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+
+                  {chips.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {chips.map(([unit, num]) => (
+                        <span
+                          key={unit}
+                          className="px-2 py-0.5 rounded-full bg-[var(--rok-bg-surface-2)] text-[11.5px] font-medium text-[var(--rok-text-secondary)] tabular-nums"
+                        >
+                          {num} {unit}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+
+                  {isOpen && (
+                    <div className="pt-2.5 border-t border-[var(--rok-border-subtle)] space-y-3">
+                      {previewLoading ? (
+                        <div className="text-xs text-[var(--rok-text-muted)] flex items-center gap-1.5">
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          <span>{bi('正在解析内容…', 'Loading preview…', lang)}</span>
+                        </div>
+                      ) : (
+                        <>
+                          <div className="flex flex-wrap items-center gap-2 text-[12px]">
+                            <span className="text-[var(--rok-text-secondary)] font-medium">
+                              {bi('同名冲突处理：', 'On conflict:', lang)}
+                            </span>
+                            {(
+                              [
+                                { id: 'skip', zh: '跳过同名', en: 'Skip' },
+                                { id: 'overwrite', zh: '覆盖更新', en: 'Overwrite' },
+                                { id: 'copy', zh: '保留副本', en: 'Keep both' },
+                              ] as const
+                            ).map((opt) => (
+                              <button
+                                key={opt.id}
+                                type="button"
+                                onClick={() => setConflictPolicy(opt.id)}
+                                className={`h-7 px-3 rounded-full text-[11.5px] font-medium border cursor-pointer transition ${
+                                  conflictPolicy === opt.id
+                                    ? 'bg-[var(--rok-accent)] text-[var(--rok-accent-text)] border-transparent'
+                                    : 'bg-[var(--rok-bg-card)] border-[var(--rok-border)] text-[var(--rok-text-secondary)]'
+                                }`}
+                              >
+                                {bi(opt.zh, opt.en, lang)}
+                              </button>
+                            ))}
+                          </div>
+                          <div className="flex flex-wrap gap-x-4 gap-y-2 text-[12px]">
+                            {(
+                              [
+                                ['chat', '聊天记录', 'Chats'],
+                                ['memory', 'Bot 记忆', 'Memory'],
+                                ['userMemory', '共享记忆', 'Shared Memory'],
+                                ['routines', '例行任务', 'Routines'],
+                                ['skills', '技能', 'Skills'],
+                                ['avatar', '头像', 'Avatars'],
+                              ] as const
+                            ).map(([k, zh, en]) => (
+                              <label key={k} className="inline-flex items-center gap-1.5 cursor-pointer">
+                                <RokBotCheckbox
+                                  checked={importOpts[k]}
+                                  onChange={(checked) =>
+                                    setImportOpts((prev) => ({ ...prev, [k]: checked }))
+                                  }
+                                />
+                                <span>{bi(zh, en, lang)}</span>
+                              </label>
+                            ))}
+                          </div>
+                          <div className="flex justify-end">
+                            <button
+                              type="button"
+                              disabled={importing}
+                              onClick={() => void handleConfirmImport(pkg.id)}
+                              className="h-8.5 px-4 rounded-full bg-[var(--rok-accent)] text-[var(--rok-accent-text)] text-[12.5px] font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                            >
+                              {importing && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                              <span>{importing ? bi('导入中…', 'Importing…', lang) : bi('确认导入到 RokBot', 'Confirm Import', lang)}</span>
+                            </button>
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      {/* Section 2: One-time migration token */}
+      <div className="p-4 rounded-[18px] bg-[var(--rok-bg-card)] border border-[var(--rok-border)] space-y-3">
+        <div className="flex items-center justify-between gap-3">
+          <div>
+            <div className="text-[14px] font-semibold">
+              {bi('跨机迁移口令', 'One-Time Migration Token', lang)}
+            </div>
+            <p className="text-[12px] text-[var(--rok-text-muted)] mt-0.5">
+              {bi(
+                '生成一次性上传口令，发送给其他设备上的 Grok Bot 即可自动推送迁移包。',
+                'Generate a one-time token for Grok Bot on another machine to push a migration package here.',
+                lang,
+              )}
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={creatingToken}
+            onClick={() => void handleCreateToken()}
+            className="h-8 px-4 rounded-full bg-[var(--rok-accent)] text-[var(--rok-accent-text)] text-xs font-semibold cursor-pointer shrink-0 disabled:opacity-50"
+          >
+            {creatingToken ? bi('生成中…', 'Creating…', lang) : bi('创建迁移口令', 'Create token', lang)}
+          </button>
+        </div>
+
+        {latestToken && (
+          <div className="p-3.5 rounded-[14px] bg-[var(--rok-bg-paper)] border border-[var(--rok-border-subtle)] space-y-2.5 text-[12px]">
+            <div className="flex items-center justify-between">
+              <span className="font-semibold text-[var(--rok-text-primary)]">
+                {bi('最新迁移口令已就绪', 'New migration token ready', lang)}
+              </span>
+              {latestToken.id && (
+                <button
+                  type="button"
+                  onClick={() => void handleRevokeToken(latestToken.id)}
+                  className="text-[var(--rok-danger)] text-[11.5px] font-medium cursor-pointer"
+                >
+                  {bi('吊销', 'Revoke', lang)}
+                </button>
+              )}
+            </div>
+            {(latestToken.inboxUrl || latestToken.url) && (
+              <div className="flex items-center justify-between gap-2 p-2 rounded-[10px] bg-[var(--rok-bg-surface-2)]">
+                <span className="font-mono text-[11.5px] truncate">{latestToken.inboxUrl || latestToken.url}</span>
+                <button
+                  type="button"
+                  onClick={() => copyText(latestToken.inboxUrl || latestToken.url || '', bi('上传地址', 'upload URL', lang))}
+                  className="h-6 px-2.5 rounded-full bg-[var(--rok-bg-card)] border border-[var(--rok-border)] text-[11px] font-medium cursor-pointer shrink-0"
+                >
+                  {bi('复制', 'Copy', lang)}
+                </button>
+              </div>
+            )}
+            {latestToken.prompt && (
+              <div className="space-y-1">
+                <div className="flex items-center justify-between text-[11.5px] text-[var(--rok-text-muted)]">
+                  <span>{bi('发送给 Grok Bot 的导出指令', 'Prompt for Grok Bot', lang)}</span>
+                  <button
+                    type="button"
+                    onClick={() => copyText(latestToken.prompt || '', bi('导出指令', 'prompt', lang))}
+                    className="text-[var(--rok-text-primary)] font-medium cursor-pointer"
+                  >
+                    {bi('复制指令', 'Copy prompt', lang)}
+                  </button>
+                </div>
+                <div className="p-2.5 rounded-[10px] bg-[var(--rok-bg-surface-2)] text-[11.5px] leading-relaxed max-h-28 overflow-y-auto whitespace-pre-wrap">
+                  {latestToken.prompt}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {tokens.length > 0 && (
+          <div className="space-y-1.5 pt-1">
+            {tokens.map((tok) => (
+              <div
+                key={tok.id}
+                className="px-3 py-2 rounded-[10px] bg-[var(--rok-bg-paper)] border border-[var(--rok-border-subtle)] flex items-center justify-between gap-2 text-[12px]"
+              >
+                <div className="min-w-0 truncate">
+                  <span className="font-medium">{tok.label || tok.id}</span>
+                  {tok.expiresAt && (
+                    <span className="ml-2 text-[11px] text-[var(--rok-text-muted)]">
+                      {bi('有效期至 ', 'Expires ', lang)}
+                      {new Date(tok.expiresAt).toLocaleString()}
+                    </span>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleRevokeToken(tok.id)}
+                  className="text-[11.5px] text-[var(--rok-danger)] hover:underline cursor-pointer shrink-0"
+                >
+                  {bi('吊销', 'Revoke', lang)}
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};
+
+export const DiagnosticsSettingsPanel: React.FC = () => {
+  const lang = useSessionStore((s) => s.lang);
+  const routeType = useSessionStore((s) => s.routeType);
+  const connectionState = useSessionStore((s) => s.connectionState);
+  const boxDiskPressure = useSessionStore((s) => s.boxDiskPressure);
+  const cache = useSessionStore((s) => s.cache);
+  const pushToast = useUiStore((s) => s.pushToast);
+
+  const [rttMs, setRttMs] = useState<number | null>(null);
+  const [speedResult, setSpeedResult] = useState<{
+    rttMs: number;
+    downloadMbps: number | null;
+    uploadMbps: number | null;
+  } | null>(null);
+  const [speedRunning, setSpeedRunning] = useState(false);
+  const [hostVersion, setHostVersion] = useState<string | null>(null);
+  const [diagReport, setDiagReport] = useState<NetworkDiagnosticsReport | null>(null);
+  const [diagRunning, setDiagRunning] = useState(false);
+  const [tailcatStatus, setTailcatStatus] = useState<DesktopTailcatStatus | null>(null);
+  const [tailcatBusy, setTailcatBusy] = useState(false);
+  const bridge = getDesktopBridge();
+
+  useEffect(() => {
+    void api
+      .getHostStatus()
+      .then((st) => {
+        const stRec = st as Record<string, unknown> | null | undefined;
+        const ver =
+          typeof st?.hostVersion === 'string'
+            ? st.hostVersion
+            : typeof stRec?.version === 'string'
+              ? stRec.version
+              : null;
+        setHostVersion(ver);
+      })
+      .catch(() => undefined);
+    if (bridge?.tailcat?.status) {
+      void bridge.tailcat.status().then(setTailcatStatus).catch(() => undefined);
+    }
+  }, [bridge]);
+
+  const handleToggleTailcat = async (enabled: boolean) => {
+    if (!bridge?.tailcat?.setEnabled || tailcatBusy) return;
+    setTailcatBusy(true);
+    try {
+      const next = await bridge.tailcat.setEnabled(enabled);
+      setTailcatStatus(next);
+      pushToast(
+        enabled
+          ? bi('已开启 Tailcat 加密连接', 'Tailcat enabled', lang)
+          : bi('已关闭 Tailcat 连接', 'Tailcat disabled', lang),
+        'success',
+      );
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : bi('切换 Tailcat 失败', 'Failed to toggle Tailcat', lang), 'danger');
+    } finally {
+      setTailcatBusy(false);
+    }
+  };
+
+  const runPing = async () => {
+    if (speedRunning) return;
+    setSpeedRunning(true);
+    try {
+      const r = await api.speedtestBandwidth();
+      setRttMs(r.rttMs);
+      setSpeedResult({
+        rttMs: r.rttMs,
+        downloadMbps: r.downloadMbps,
+        uploadMbps: r.uploadMbps,
+      });
+    } catch {
+      pushToast(bi('测速失败', 'Speedtest failed', lang), 'danger');
+    } finally {
+      setSpeedRunning(false);
+    }
+  };
+
+  const runFullNetworkDiagnostics = async () => {
+    setDiagRunning(true);
+    try {
+      if (bridge?.host?.runNetworkDiagnostics) {
+        const rep = await bridge.host.runNetworkDiagnostics();
+        setDiagReport(rep);
+        return;
+      }
+      const samples: number[] = [];
+      let lastPing = { ok: false, rttMs: 0 };
+      for (let i = 0; i < 3; i += 1) {
+        lastPing = await api.speedtestPing();
+        samples.push(lastPing.rttMs);
+      }
+      const minMs = Math.min(...samples);
+      const maxMs = Math.max(...samples);
+      const avgMs = Math.round(samples.reduce((a, b) => a + b, 0) / samples.length);
+      const jitterMs = maxMs - minMs;
+      let voiceOk = false;
+      let voiceDetail = bi('未检测到语音服务', 'Voice service unavailable', lang);
+      try {
+        const vs = await api.getVoiceStatus();
+        voiceOk = Boolean(vs?.enabled ?? vs?.configured);
+        voiceDetail = voiceOk ? bi('语音服务可用', 'Voice service available', lang) : bi('语音服务未启用', 'Voice service disabled', lang);
+      } catch {
+        voiceOk = false;
+        voiceDetail = bi('当前 Host 暂不支持语音状态探测', 'Voice status unsupported on this Host', lang);
+      }
+      let downloadMbps: number | null = null;
+      let uploadMbps: number | null = null;
+      try {
+        const bw = await api.speedtestBandwidth({ downloadBytes: 512 * 1024, uploadBytes: 256 * 1024 });
+        downloadMbps = bw.downloadMbps;
+        uploadMbps = bw.uploadMbps;
+      } catch {
+        // Legacy Host may omit bandwidth endpoints
+      }
+      setDiagReport({
+        ok: lastPing.ok,
+        timestampMs: Date.now(),
+        gatewayUrl: null,
+        categories: {
+          api: { ok: lastPing.ok, status: 200, latencyMs: avgMs, detail: 'REST API reachable' },
+          sse: { ok: connectionState === 'open', latencyMs: avgMs, detail: `SSE ${connectionState}` },
+          voiceWs: { ok: voiceOk, latencyMs: avgMs, detail: voiceDetail },
+          latency: {
+            ok: lastPing.ok,
+            latencyMs: avgMs,
+            detail: `Avg ${avgMs} ms · Jitter ${jitterMs} ms`,
+            samplesMs: samples,
+            minMs,
+            avgMs,
+            maxMs,
+            jitterMs,
+            downloadMbps: downloadMbps ?? undefined,
+            uploadMbps: uploadMbps ?? undefined,
+            route: routeType === 'relay' ? 'tailcat' : 'direct',
+          },
+        },
+      });
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Diagnostics failed', 'danger');
+    } finally {
+      setDiagRunning(false);
+    }
+  };
+
+  return (
+    <div data-testid="settings-panel-diagnostics" className="space-y-4">
+      <div className="p-4 rounded-[18px] bg-[var(--rok-bg-card)] border border-[var(--rok-border)] space-y-2.5 text-sm">
+        <div className="flex items-center justify-between">
+          <span className="text-[var(--rok-text-secondary)]">{bi('传输模式', 'Transport', lang)}</span>
+          <span className="font-mono font-semibold">{api.transport.mode}</span>
+        </div>
+        <div className="flex items-center justify-between">
+          <span className="text-[var(--rok-text-secondary)]">{bi('连接路由', 'Route', lang)}</span>
+          <span className="font-semibold flex items-center gap-1">
+            <Wifi className="w-3.5 h-3.5" />
+            {routeType === 'relay' ? 'Relay' : 'Direct'}
+          </span>
+        </div>
+        <div className="flex items-center justify-between">
+          <span className="text-[var(--rok-text-secondary)]">{bi('实时事件流', 'SSE Stream', lang)}</span>
+          <span className="font-mono">{connectionState}</span>
+        </div>
+        <div className="flex items-center justify-between">
+          <span className="text-[var(--rok-text-secondary)]">Last-Event-ID</span>
+          <span className="font-mono text-xs truncate max-w-[180px]">
+            {api.transport.lastEventId ?? '—'}
+          </span>
+        </div>
+        {hostVersion && (
+          <div className="flex items-center justify-between">
+            <span className="text-[var(--rok-text-secondary)]">{bi('Host 版本', 'Host Version', lang)}</span>
+            <span className="font-mono text-xs">{hostVersion}</span>
+          </div>
+        )}
+        {boxDiskPressure && (
+          <div className="flex items-center justify-between text-[var(--rok-warning)]">
+            <span>{bi('Box 磁盘告警', 'Box Disk Pressure', lang)}</span>
+            <span className="font-mono">{boxDiskPressure.level}</span>
+          </div>
+        )}
+        {bridge?.tailcat && (
+          <div className="pt-2.5 mt-2 border-t border-[var(--rok-border-subtle)] flex items-center justify-between gap-3">
+            <div className="min-w-0">
+              <div className="text-[13px] font-medium text-[var(--rok-text-primary)]">
+                {bi('Tailcat 加密连接', 'Tailcat Tunnel', lang)}
+              </div>
+              <div className="text-[11.5px] text-[var(--rok-text-muted)]">
+                {!tailcatStatus?.enabled
+                  ? bi('已关闭', 'Disabled', lang)
+                  : tailcatStatus.state === 'running'
+                    ? bi(`已连接${tailcatStatus.path ? ` · ${tailcatStatus.path}` : ''}`, `Connected${tailcatStatus.path ? ` · ${tailcatStatus.path}` : ''}`, lang)
+                    : tailcatStatus.state === 'starting'
+                      ? bi('正在建立隧道…', 'Connecting tunnel…', lang)
+                      : tailcatStatus.state === 'unavailable'
+                        ? bi('未检测到 tailcat 组件', 'Tailcat binary unavailable', lang)
+                        : tailcatStatus.state === 'error'
+                          ? bi(`连接异常：${tailcatStatus.error || '重试中'}`, `Error: ${tailcatStatus.error || 'retrying'}`, lang)
+                          : bi('已默认开启 · 等待 Host 分配隧道链接（当前直连）', 'Enabled by default · Standby (direct until Host provides link)', lang)}
+              </div>
+            </div>
+            <RokBotSwitch
+              testId="diagnostics-tailcat-switch"
+              checked={tailcatStatus?.enabled ?? true}
+              disabled={tailcatBusy}
+              onChange={(checked) => void handleToggleTailcat(checked)}
+            />
+          </div>
+        )}
+      </div>
+
+      <div className="flex flex-wrap gap-2">
+        <button
+          type="button"
+          data-testid="diagnostics-speedtest-btn"
+          disabled={speedRunning}
+          onClick={() => void runPing()}
+          className="h-9 px-4 rounded-full bg-[var(--rok-bg-card)] border border-[var(--rok-border)] text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+        >
+          <RefreshCw className={`w-3.5 h-3.5 ${speedRunning ? 'animate-spin' : ''}`} />
+          <span>
+            {speedRunning
+              ? bi('测速中…', 'Testing…', lang)
+              : rttMs !== null
+                ? bi(`重新测速 (${rttMs} ms)`, `Retest (${rttMs} ms)`, lang)
+                : bi('延迟与网速测试', 'Speedtest', lang)}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          data-testid="diagnostics-run-4cat-btn"
+          disabled={diagRunning}
+          onClick={() => void runFullNetworkDiagnostics()}
+          className="h-9 px-4 rounded-full bg-[var(--rok-accent)] text-[var(--rok-accent-text)] text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+        >
+          <Zap className="w-3.5 h-3.5" />
+          <span>{diagRunning ? bi('诊断中…', 'Running…', lang) : bi('四维网络诊断', 'Run 4-Category Diagnostics', lang)}</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            cache?.clearAll();
+            pushToast(bi('本地缓存已清除', 'Local cache cleared', lang), 'success');
+          }}
+          className="h-9 px-4 rounded-full bg-[var(--rok-bg-card)] border border-[var(--rok-border)] text-xs font-semibold text-[var(--rok-danger)] cursor-pointer"
+        >
+          {bi('清除本地缓存', 'Clear local cache', lang)}
+        </button>
+      </div>
+
+      {speedResult && (
+        <div
+          data-testid="diagnostics-speedtest-result"
+          className="p-3.5 rounded-[16px] bg-[var(--rok-bg-card)] border border-[var(--rok-border)] grid grid-cols-3 gap-2.5 text-center"
+        >
+          <div className="p-2.5 rounded-[12px] bg-[var(--rok-bg-surface-2)]/65">
+            <div className="text-[11px] text-[var(--rok-text-muted)]">{bi('延迟', 'Ping', lang)}</div>
+            <div className="text-[15px] font-mono font-semibold tabular-nums mt-0.5">{speedResult.rttMs} ms</div>
+          </div>
+          <div className="p-2.5 rounded-[12px] bg-[var(--rok-bg-surface-2)]/65">
+            <div className="text-[11px] text-[var(--rok-text-muted)]">{bi('下载速度', 'Download', lang)}</div>
+            <div className="text-[15px] font-mono font-semibold tabular-nums mt-0.5">
+              {speedResult.downloadMbps !== null ? `${speedResult.downloadMbps} Mbps` : '—'}
+            </div>
+          </div>
+          <div className="p-2.5 rounded-[12px] bg-[var(--rok-bg-surface-2)]/65">
+            <div className="text-[11px] text-[var(--rok-text-muted)]">{bi('上传速度', 'Upload', lang)}</div>
+            <div className="text-[15px] font-mono font-semibold tabular-nums mt-0.5">
+              {speedResult.uploadMbps !== null ? `${speedResult.uploadMbps} Mbps` : '—'}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {diagReport && (
+        <div
+          data-testid="diagnostics-4cat-report"
+          className="p-4 rounded-[16px] bg-[var(--rok-bg-card)] border border-[var(--rok-border)] grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs"
+        >
+          {(
+            [
+              ['API', diagReport.categories.api],
+              ['SSE', diagReport.categories.sse],
+              ['Voice WS', diagReport.categories.voiceWs],
+              ['Latency', diagReport.categories.latency],
+            ] as const
+          ).map(([label, cat]) => (
+            <div
+              key={label}
+              data-testid={`diag-cat-${label.toLowerCase().replace(/\s+/g, '-')}`}
+              className="p-2.5 rounded-[12px] bg-[var(--rok-bg-surface-2)]/70 space-y-1"
+            >
+              <div className="flex items-center justify-between font-semibold">
+                <span>{label}</span>
+                <span className={cat.ok ? 'text-[var(--rok-success)]' : 'text-[var(--rok-danger)]'}>
+                  {cat.ok ? 'OK' : 'FAIL'} · {cat.latencyMs}ms
+                </span>
+              </div>
+              <div className="text-[var(--rok-text-muted)] truncate">{cat.detail}</div>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+};
+
+export const UpdatesAboutSettingsPanel: React.FC = () => {
+  const lang = useSessionStore((s) => s.lang);
+  const hostVersion = useSessionStore((s) => s.hostVersion);
+  const activeAccount = useSessionStore((s) => s.activeAccount);
+  const isMember = isMemberAccount(activeAccount);
+  const closeSettings = useUiStore((s) => s.closeSettings);
+  const setOnboardingOpen = useUiStore((s) => s.setOnboardingOpen);
+  const appUpdateNotice = useUiStore((s) => s.appUpdateNotice);
+  const setAppUpdateNotice = useUiStore((s) => s.setAppUpdateNotice);
+  const updatesRevision = useUiStore((s) => s.updatesRevision);
+  const pushToast = useUiStore((s) => s.pushToast);
+  const bridge = getDesktopBridge();
+  const [desktopVersion, setDesktopVersion] = useState<string | null>(
+    () => bridge?.bootSnapshot?.appVersion ?? null,
+  );
+  const [updateState, setUpdateState] = useState<DesktopUpdateInfo | null>(
+    () => bridge?.bootSnapshot?.updateState ?? null,
+  );
+  const [updatePrefs, setUpdatePrefs] = useState<DesktopUpdatePreferences>(() => ({
+    track: bridge?.bootSnapshot?.preferences?.update?.track ?? 'update',
+    autoUpdateWhenIdle: bridge?.bootSnapshot?.preferences?.update?.autoUpdateWhenIdle ?? true,
+  }));
+  const [updateInfo, setUpdateInfo] = useState<string | null>(null);
+  const [webUpdateAvailable, setWebUpdateAvailable] = useState<{
+    version: string;
+    notes?: string;
+    downloadUrl?: string;
+  } | null>(() =>
+    !bridge &&
+    appUpdateNotice?.platform === 'web' &&
+    isNewerSemver(appUpdateNotice.versionName, WEB_UI_VERSION)
+      ? {
+          version: appUpdateNotice.versionName,
+          notes: appUpdateNotice.releaseNotes,
+          downloadUrl: appUpdateNotice.downloadUrl,
+        }
+      : null,
+  );
+  const [webUpdating, setWebUpdating] = useState(false);
+  const [webUpdateError, setWebUpdateError] = useState<string | null>(null);
+
+  // Host update backend config state (admin-only)
+  const [hostCfgLoading, setHostCfgLoading] = useState(!isMember);
+  const [hostCfgSaving, setHostCfgSaving] = useState(false);
+  const [hostCfgSyncing, setHostCfgSyncing] = useState(false);
+  const [hostCfgNotifying, setHostCfgNotifying] = useState(false);
+  const [canEditHostCfg, setCanEditHostCfg] = useState(false);
+  const [hostCfg, setHostCfg] = useState<import('@/transport/api-client').HostUpdatesConfig | null>(null);
+  const [hostStatus, setHostStatus] = useState<import('@/transport/api-client').HostUpdatesStatus | null>(null);
+  const [upstreamBaseUrl, setUpstreamBaseUrl] = useState('https://updates.rokbot.cosfoc.com');
+  const [androidFeedOverride, setAndroidFeedOverride] = useState('');
+  const [intervalMin, setIntervalMin] = useState('30');
+  const [adminOverview, setAdminOverview] = useState<Awaited<ReturnType<typeof api.getUpdatesOverview>> | null>(null);
+  const [hostUpdating, setHostUpdating] = useState(false);
+  const [hostUpdatingNotice, setHostUpdatingNotice] = useState<string | null>(null);
+  const [remoteWebUpdating, setRemoteWebUpdating] = useState(false);
+  const [remoteComputerBusyId, setRemoteComputerBusyId] = useState<string | null>(null);
+
+  const loadHostUpdatesConfig = async () => {
+    if (isMember) {
+      setHostCfg(null);
+      setHostStatus(null);
+      setAdminOverview(null);
+      setCanEditHostCfg(false);
+      setHostCfgLoading(false);
+      return;
+    }
+    setHostCfgLoading(true);
+    try {
+      const res = await api.getUpdatesConfig();
+      setCanEditHostCfg(Boolean(res.canEdit));
+      setHostCfg(res.config);
+      setHostStatus(res.status);
+      setUpstreamBaseUrl(res.config.upstreamBaseUrl);
+      setAndroidFeedOverride(res.config.platformUrls?.android ?? '');
+      setIntervalMin(String(res.config.autoCheckIntervalMinutes ?? 30));
+      if (res.canEdit) {
+        try {
+          const ov = await api.getUpdatesOverview();
+          setAdminOverview(ov);
+        } catch {
+          setAdminOverview(null);
+        }
+      }
+    } catch {
+      // Older host may not support /local/updates/config
+    } finally {
+      setHostCfgLoading(false);
+    }
+  };
+
+  const refreshAdminOverview = async () => {
+    if (isMember) return;
+    try {
+      const ov = await api.getUpdatesOverview({ refresh: true });
+      setAdminOverview(ov);
+      setHostStatus(ov.status);
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : String(err), 'danger');
+    }
+  };
+
+  const triggerSeamlessHostUpdate = async () => {
+    if (hostUpdating) return;
+    setHostUpdating(true);
+    setHostUpdatingNotice(bi('正在下载并无感更新 Host 服务…', 'Downloading & applying seamless Host update…', lang));
+    try {
+      const res = await api.applyHostUpdate();
+      setHostUpdatingNotice(
+        bi(
+          `Host 已更新至 v${res.version}，正在无感重启恢复连接…`,
+          `Host updated to v${res.version}, restarting seamlessly…`,
+          lang,
+        ),
+      );
+      // Poll until Host is back online
+      const started = Date.now();
+      while (Date.now() - started < 30_000) {
+        await new Promise((r) => setTimeout(r, 1200));
+        try {
+          const st = await api.getHostStatus();
+          if (st?.hostVersion) {
+            useSessionStore.setState({ hostVersion: st.hostVersion });
+            setHostUpdatingNotice(null);
+            pushToast(bi(`Host 无感更新完成：v${res.version}`, `Host updated seamlessly: v${res.version}`, lang), 'success');
+            await loadHostUpdatesConfig();
+            break;
+          }
+        } catch {
+          // still restarting
+        }
+      }
+    } catch (err) {
+      setHostUpdatingNotice(null);
+      pushToast(err instanceof Error ? err.message : String(err), 'danger');
+    } finally {
+      setHostUpdating(false);
+    }
+  };
+
+  const triggerRemoteWebUpdate = async () => {
+    if (remoteWebUpdating) return;
+    setRemoteWebUpdating(true);
+    try {
+      const res = await api.applyWebUpdate();
+      pushToast(bi(`Web UI 已热更新至 v${res.version}`, `Web UI updated to v${res.version}`, lang), 'success');
+      if (!bridge) {
+        window.location.reload();
+      } else {
+        await loadHostUpdatesConfig();
+      }
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : String(err), 'danger');
+    } finally {
+      setRemoteWebUpdating(false);
+    }
+  };
+
+  const triggerRemoteComputerUpdate = async (computerId: string, targetVersion?: string | null) => {
+    setRemoteComputerBusyId(computerId);
+    try {
+      await api.applyComputerUpdate(computerId, {
+        ...(targetVersion ? { targetVersion } : {}),
+        autoRestart: true,
+      });
+      pushToast(bi('已下发桌面端更新并自动重启指令', 'Remote desktop update & auto-restart queued', lang), 'success');
+      await loadHostUpdatesConfig();
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : String(err), 'danger');
+    } finally {
+      setRemoteComputerBusyId(null);
+    }
+  };
+
+  useEffect(() => {
+    void loadHostUpdatesConfig();
+  }, [updatesRevision, isMember]);
+
+  useEffect(() => {
+    if (bridge) return;
+    if (appUpdateNotice?.platform === 'web' && isNewerSemver(appUpdateNotice.versionName, WEB_UI_VERSION)) {
+      setWebUpdateAvailable({
+        version: appUpdateNotice.versionName,
+        notes: appUpdateNotice.releaseNotes,
+        downloadUrl: appUpdateNotice.downloadUrl,
+      });
+    }
+  }, [bridge, appUpdateNotice]);
+
+  const saveHostUpdatesConfig = async () => {
+    if (!hostCfg) return;
+    setHostCfgSaving(true);
+    try {
+      const parsedInterval = Math.max(5, Math.min(1440, Number.parseInt(intervalMin, 10) || 30));
+      const res = await api.updateUpdatesConfig({
+        enabled: hostCfg.enabled,
+        upstreamBaseUrl: upstreamBaseUrl.trim(),
+        track: hostCfg.track,
+        autoCheckEnabled: hostCfg.autoCheckEnabled,
+        autoCheckIntervalMinutes: parsedInterval,
+        autoPushEnabled: hostCfg.autoPushEnabled,
+        allowProxyDownload: hostCfg.allowProxyDownload,
+        platformUrls: {
+          ...hostCfg.platformUrls,
+          android: androidFeedOverride.trim(),
+        },
+      });
+      setHostCfg(res.config);
+      setHostStatus(res.status);
+      setUpstreamBaseUrl(res.config.upstreamBaseUrl);
+      setAndroidFeedOverride(res.config.platformUrls?.android ?? '');
+      setIntervalMin(String(res.config.autoCheckIntervalMinutes));
+      pushToast(bi('更新源配置已保存并热生效', 'Update backend config saved live', lang), 'success');
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : String(err), 'danger');
+    } finally {
+      setHostCfgSaving(false);
+    }
+  };
+
+  const syncHostUpdates = async () => {
+    setHostCfgSyncing(true);
+    try {
+      const res = await api.syncUpdates({ notify: false });
+      setHostStatus(res.status);
+      const androidRes = res.results.find((r) => r.platform === 'android');
+      if (androidRes?.ok && androidRes.versionName) {
+        pushToast(
+          bi(
+            `已同步最新清单：Android v${androidRes.versionName}`,
+            `Synced: Android v${androidRes.versionName}`,
+            lang,
+          ),
+          'success',
+        );
+      } else {
+        pushToast(bi('清单同步完成', 'Manifest sync completed', lang), 'info');
+      }
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : String(err), 'danger');
+    } finally {
+      setHostCfgSyncing(false);
+    }
+  };
+
+  const pushHostUpdateAlert = async () => {
+    setHostCfgNotifying(true);
+    try {
+      const res = await api.notifyUpdates({ platform: 'all', force: true });
+      setHostStatus(res.status);
+      pushToast(
+        bi(
+          `已向 ${res.deliveredUsers} 个账号推送更新提醒`,
+          `Pushed update alert to ${res.deliveredUsers} user(s)`,
+          lang,
+        ),
+        'success',
+      );
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : String(err), 'danger');
+    } finally {
+      setHostCfgNotifying(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!bridge) return;
+    void bridge.app.info().then((i) => setDesktopVersion(i.version)).catch(() => undefined);
+    void bridge.updater?.getState().then(setUpdateState).catch(() => undefined);
+    void bridge.updater?.getPreferences().then(setUpdatePrefs).catch(() => undefined);
+    const unsub =
+      bridge.updater?.onStateChanged(setUpdateState) ??
+      bridge.app.onUpdateStateChanged?.(setUpdateState);
+    return () => unsub?.();
+  }, [bridge]);
+
+  const checkWebManifest = async (opts: { refresh?: boolean; silent?: boolean } = {}) => {
+    const manifest = await api.getUpdatesManifest('web', { refresh: opts.refresh });
+    const remoteVerRaw =
+      manifest && typeof manifest.versionName === 'string'
+        ? manifest.versionName.trim()
+        : manifest && typeof manifest.version === 'string'
+          ? manifest.version.trim()
+          : '';
+    if (remoteVerRaw && isNewerSemver(remoteVerRaw, WEB_UI_VERSION)) {
+      const notes =
+        typeof manifest?.releaseNotes === 'string'
+          ? manifest.releaseNotes
+          : typeof manifest?.notes === 'string'
+            ? manifest.notes
+            : undefined;
+      const downloadUrl =
+        typeof manifest?.downloadUrl === 'string'
+          ? manifest.downloadUrl
+          : typeof manifest?.url === 'string'
+            ? manifest.url
+            : undefined;
+      setWebUpdateAvailable({ version: remoteVerRaw, notes, downloadUrl });
+      setAppUpdateNotice({
+        platform: 'web',
+        versionName: remoteVerRaw,
+        releaseNotes: notes,
+        downloadUrl,
+        source: 'auto-check',
+      });
+      if (!opts.silent) {
+        setUpdateInfo(bi(`发现新版本 v${remoteVerRaw}`, `Update available: v${remoteVerRaw}`, lang));
+      }
+      return;
+    }
+    setWebUpdateAvailable(null);
+    if (appUpdateNotice?.platform === 'web') {
+      setAppUpdateNotice(null);
+    }
+    if (!opts.silent) {
+      setUpdateInfo(
+        bi(
+          `当前为最新 Web 版本 (${WEB_UI_VERSION})`,
+          `Web UI is up to date (${WEB_UI_VERSION})`,
+          lang,
+        ),
+      );
+    }
+  };
+
+  useEffect(() => {
+    if (bridge) return;
+    void checkWebManifest({ silent: true });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [bridge]);
+
+  const applyWebUpdate = async () => {
+    if (bridge || webUpdating) return;
+    if (isMember) {
+      window.location.reload();
+      return;
+    }
+    setWebUpdating(true);
+    setWebUpdateError(null);
+    try {
+      const res = await api.applyWebUpdate();
+      setAppUpdateNotice(null);
+      setWebUpdateAvailable(null);
+      try {
+        if (typeof caches !== 'undefined' && typeof caches.keys === 'function') {
+          const keys = await caches.keys();
+          await Promise.all(keys.map((k) => caches.delete(k)));
+        }
+      } catch {
+        // ignore cache storage errors
+      }
+      pushToast(
+        bi(`Web UI 已更新至 v${res.version}，正在重新加载…`, `Web UI updated to v${res.version}, reloading…`, lang),
+        'success',
+      );
+      window.location.reload();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const isLegacy404 = /\b404\b|not found|unknown/i.test(msg);
+      setWebUpdateError(
+        isLegacy404
+          ? bi(
+              '当前连接的 Host 暂不支持自动热更新 Web UI，请升级 Host 或手动刷新页面。',
+              'This Host does not support in-app Web UI hot updates yet. Upgrade Host or reload manually.',
+              lang,
+            )
+          : bi(`Web UI 更新失败：${msg}`, `Web UI update failed: ${msg}`, lang),
+      );
+    } finally {
+      setWebUpdating(false);
+    }
+  };
+
+  const checkUpdates = async () => {
+    if (bridge) {
+      const res = bridge.updater
+        ? await bridge.updater.check()
+        : await bridge.app.checkForUpdates();
+      setUpdateState(res);
+      setUpdateInfo(
+        res.available
+          ? bi(`发现新版本 ${res.latestVersion}`, `Update available: ${res.latestVersion}`, lang)
+          : bi(`已是最新版本 (${res.currentVersion})`, `Up to date (${res.currentVersion})`, lang),
+      );
+      return;
+    }
+    await checkWebManifest({ refresh: true, silent: false });
+  };
+
+  const downloadUpdate = async () => {
+    if (!bridge) return;
+    if (bridge.updater?.download) {
+      const res = await bridge.updater.download();
+      if (res) setUpdateState(res);
+      return;
+    }
+    if (bridge.updater?.install) {
+      await bridge.updater.install();
+      return;
+    }
+    const res = await bridge.app.downloadUpdate?.();
+    if (res) setUpdateState(res);
+  };
+
+  const installUpdate = async () => {
+    if (!bridge) return;
+    if (bridge.updater) {
+      await bridge.updater.quitAndInstall();
+    } else {
+      await bridge.app.quitAndInstallUpdate?.();
+    }
+  };
+
+  const hasNewerDesktopUpdate = Boolean(
+    bridge &&
+      updateState?.available &&
+      Boolean(updateState.latestVersion) &&
+      updateState.latestVersion !== (desktopVersion ?? updateState.currentVersion),
+  );
+  const isUpdateBusy =
+    updateState?.status === 'downloading' ||
+    updateState?.status === 'verifying' ||
+    updateState?.status === 'installing';
+  const statusPillText = hasNewerDesktopUpdate
+    ? bi(`有新版本 v${updateState?.latestVersion}`, `Update v${updateState?.latestVersion}`, lang)
+    : !bridge && webUpdateAvailable
+      ? bi(`有新版本 v${webUpdateAvailable.version}`, `Update v${webUpdateAvailable.version}`, lang)
+    : updateState?.status === 'installing'
+      ? bi('正在安装并重启…', 'Installing…', lang)
+      : updateState?.status === 'verifying'
+        ? bi('校验中…', 'Verifying…', lang)
+        : updateState?.status === 'downloaded'
+          ? bi('已就绪待安装', 'Ready to install', lang)
+          : updateState?.status === 'downloading'
+            ? bi('下载中…', 'Downloading…', lang)
+            : updateState?.status === 'checking'
+              ? bi('检查中…', 'Checking…', lang)
+              : bi('已是最新', 'Up to date', lang);
+  const updateModeLabel =
+    updateState?.updateKind === 'asar-delta' || updateState?.updateKind === 'zip-delta' || updateState?.usedDelta
+      ? bi('增量更新', 'Delta Update', lang)
+      : updateState?.updateKind === 'asar-full'
+        ? bi('轻量包更新', 'Lite Bundle', lang)
+        : bi('完整更新', 'Full Update', lang);
+  const formatMiB = (bytes?: number) => {
+    if (!bytes || !Number.isFinite(bytes)) return '0 MB';
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  };
+
+  return (
+    <div data-testid="settings-panel-about" className="space-y-4">
+      <div className="p-5 rounded-[16px] bg-[var(--rok-bg-card)] border border-[var(--rok-border)] space-y-4">
+        {/* Clean monochrome header — no side logo, no dark hero banner */}
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+          <div className="min-w-0 space-y-1">
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className="text-[16px] font-semibold text-[var(--rok-text-primary)] tracking-tight">
+                RokBot
+              </span>
+              <span className="h-5 px-2 rounded-full border border-[var(--rok-border)] bg-[var(--rok-bg-surface-2)] text-[11px] font-medium text-[var(--rok-text-secondary)] inline-flex items-center">
+                {statusPillText}
+              </span>
+            </div>
+            <div data-testid="settings-version-line" className="text-[12px] text-[var(--rok-text-muted)] font-mono tabular-nums">
+              Web UI {WEB_UI_VERSION}{desktopVersion ? ` · Desktop ${desktopVersion}` : ''}
+              {hostVersion ? ` · Host ${hostVersion}` : ''}
+            </div>
+            <div className="text-[11.5px] text-[var(--rok-text-muted)]">
+              {bi(
+                '私有部署多端原生工作区 · AGPL-3.0-or-later + No Claude',
+                'Self-hosted multi-platform workspace · AGPL-3.0-or-later + No Claude',
+                lang,
+              )}
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              data-testid="settings-check-updates-btn"
+              onClick={() => void checkUpdates()}
+              className="h-8 px-4 rounded-full bg-[var(--rok-accent)] text-[var(--rok-accent-text)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer hover:opacity-90 transition"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>{bi('检查更新', 'Check for updates', lang)}</span>
+            </button>
+
+            {!bridge && webUpdateAvailable && (
+              <button
+                type="button"
+                data-testid="settings-reload-web-update-btn"
+                disabled={webUpdating}
+                onClick={() => void applyWebUpdate()}
+                className="h-8 px-3.5 rounded-full bg-[var(--rok-accent)] text-[var(--rok-accent-text)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer hover:opacity-90 disabled:opacity-60 disabled:cursor-not-allowed transition"
+              >
+                {webUpdating && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                <span>
+                  {isMember
+                    ? bi('刷新页面', 'Reload Page', lang)
+                    : webUpdating
+                      ? bi('正在更新…', 'Updating…', lang)
+                      : bi('立即更新', 'Update Now', lang)}
+                </span>
+              </button>
+            )}
+
+            {hasNewerDesktopUpdate && updateState?.status !== 'downloaded' && (
+              <button
+                type="button"
+                data-testid="settings-download-update-btn"
+                disabled={isUpdateBusy}
+                onClick={() => void downloadUpdate()}
+                className="h-8 px-3.5 rounded-full bg-[var(--rok-accent)] text-[var(--rok-accent-text)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer hover:opacity-90 disabled:opacity-60 disabled:cursor-not-allowed transition"
+              >
+                {isUpdateBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                <span>
+                  {updateState?.status === 'error'
+                    ? bi('重试更新', 'Retry Update', lang)
+                    : isUpdateBusy
+                      ? bi('更新中…', 'Updating…', lang)
+                      : bi('立即更新', 'Update Now', lang)}
+                </span>
+              </button>
+            )}
+
+            {bridge && updateState?.status === 'downloaded' && (
+              <button
+                type="button"
+                data-testid="settings-install-update-btn"
+                onClick={() => void installUpdate()}
+                className="h-8 px-3.5 rounded-full bg-[var(--rok-accent)] text-[var(--rok-accent-text)] text-xs font-medium cursor-pointer hover:opacity-90 transition"
+              >
+                {bi('重启并安装', 'Restart & Install', lang)}
+              </button>
+            )}
+          </div>
+        </div>
+
+        {isUpdateBusy && (
+          <div
+            data-testid="settings-update-progress"
+            className="p-3 rounded-[12px] bg-[var(--rok-bg-surface-2)] border border-[var(--rok-border-subtle)] space-y-2 text-xs"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--rok-text-primary)] shrink-0" />
+                <span className="font-medium text-[var(--rok-text-primary)] truncate">
+                  {updateState?.status === 'installing'
+                    ? bi('更新完成，正在自动重启…', 'Applying update and restarting…', lang)
+                    : updateState?.status === 'verifying'
+                      ? bi('正在校验更新包完整性…', 'Verifying update integrity…', lang)
+                      : bi(
+                          `正在应用内下载${updateState?.usedDelta ? '增量' : ''}更新…`,
+                          `Downloading ${updateState?.usedDelta ? 'delta ' : ''}update in app…`,
+                          lang,
+                        )}
+                </span>
+              </div>
+              <span className="px-1.5 py-0.5 rounded bg-[var(--rok-bg-card)] border border-[var(--rok-border)] text-[10.5px] font-medium text-[var(--rok-text-secondary)] shrink-0">
+                {updateModeLabel}
+              </span>
+            </div>
+            <div className="h-1.5 w-full rounded-full bg-[var(--rok-bg-card)] overflow-hidden">
+              <div
+                className="h-full rounded-full bg-[var(--rok-accent)] transition-[width] duration-200"
+                style={{ width: `${Math.max(4, Math.min(100, updateState?.progressPercent ?? 0))}%` }}
+              />
+            </div>
+            <div className="flex items-center justify-between text-[11px] text-[var(--rok-text-muted)] tabular-nums">
+              <span>{`${Math.round(updateState?.progressPercent ?? 0)}%`}</span>
+              <span>
+                {updateState?.downloadedBytes
+                  ? `${formatMiB(updateState.downloadedBytes)}${
+                      updateState.totalBytes ? ` / ${formatMiB(updateState.totalBytes)}` : ''
+                    }`
+                  : ''}
+              </span>
+            </div>
+          </div>
+        )}
+
+        {updateState?.status === 'error' && updateState.error && (
+          <div className="text-xs text-[var(--rok-danger)] flex flex-wrap items-center justify-between gap-2">
+            <span>{updateState.error}</span>
+            {updateState.downloadUrl && (
+              <a
+                href={updateState.downloadUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="underline underline-offset-2 text-[var(--rok-text-secondary)] hover:text-[var(--rok-text-primary)]"
+              >
+                {bi('手动下载安装包', 'Download manually', lang)}
+              </a>
+            )}
+          </div>
+        )}
+
+        {!bridge && webUpdateAvailable && isMember && (
+          <div className="text-xs text-[var(--rok-text-secondary)]">
+            {bi(
+              `发现新版本 v${webUpdateAvailable.version}，请联系管理员更新 Host 后刷新页面。`,
+              `Update v${webUpdateAvailable.version} is available. Ask an admin to update the Host, then reload.`,
+              lang,
+            )}
+          </div>
+        )}
+
+        {!bridge && webUpdateError && (
+          <div
+            data-testid="settings-web-update-error"
+            className="text-xs text-[var(--rok-danger)] flex flex-wrap items-center justify-between gap-2"
+          >
+            <span>{webUpdateError}</span>
+            <div className="flex items-center gap-3 shrink-0">
+              <button
+                type="button"
+                onClick={() => window.location.reload()}
+                className="underline underline-offset-2 text-[var(--rok-text-secondary)] hover:text-[var(--rok-text-primary)] cursor-pointer"
+              >
+                {bi('仅刷新页面', 'Reload only', lang)}
+              </button>
+              {webUpdateAvailable?.downloadUrl && (
+                <a
+                  href={webUpdateAvailable.downloadUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="underline underline-offset-2 text-[var(--rok-text-secondary)] hover:text-[var(--rok-text-primary)]"
+                >
+                  {bi('下载更新包', 'Download bundle', lang)}
+                </a>
+              )}
+            </div>
+          </div>
+        )}
+
+        {updateInfo && (
+          <div className="text-xs text-[var(--rok-text-secondary)] flex items-center gap-1.5">
+            <CheckCircle2 className="w-3.5 h-3.5 text-[var(--rok-text-secondary)] shrink-0" />
+            <span>{updateInfo}</span>
+          </div>
+        )}
+
+        {bridge && (
+          <div
+            data-testid="settings-updater-prefs"
+            className="pt-3 border-t border-[var(--rok-border-subtle)] space-y-2.5 text-xs"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-medium text-[var(--rok-text-primary)]">{bi('更新频道', 'Release Channel', lang)}</span>
+              <RokBotSelect
+                size="pill"
+                testId="settings-updater-channel-select"
+                value={updatePrefs.track}
+                options={[
+                  { value: 'update', label: 'Update' },
+                  { value: 'stable', label: 'Stable' },
+                  { value: 'beta', label: 'Beta' },
+                ]}
+                onChange={(val) => {
+                  const track = val as DesktopUpdateTrack;
+                  setUpdatePrefs((p) => ({ ...p, track }));
+                  void (bridge.updater?.setChannel(track) ?? bridge.app.setUpdatePreferences?.({ track }));
+                }}
+                className="rounded-lg"
+              />
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-medium text-[var(--rok-text-primary)]">{bi('空闲时自动更新', 'Auto-check & update when idle', lang)}</span>
+              <RokBotSwitch
+                testId="settings-updater-autocheck-switch"
+                checked={updatePrefs.autoUpdateWhenIdle}
+                onChange={(checked) => {
+                  setUpdatePrefs((p) => ({ ...p, autoUpdateWhenIdle: checked }));
+                  void (bridge.updater?.setAutoCheck(checked) ?? bridge.app.setUpdatePreferences?.({ autoUpdateWhenIdle: checked }));
+                }}
+              />
+            </div>
+          </div>
+        )}
+
+        <div className="pt-3 border-t border-[var(--rok-border-subtle)] flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            data-testid="settings-replay-onboarding-btn"
+            onClick={() => {
+              closeSettings();
+              setOnboardingOpen(true);
+            }}
+            className="h-7 px-3 rounded-full border border-[var(--rok-border)] bg-transparent hover:bg-[var(--rok-bg-surface-2)] text-[var(--rok-text-secondary)] hover:text-[var(--rok-text-primary)] text-[11.5px] font-medium inline-flex items-center gap-1.5 cursor-pointer transition"
+          >
+            <Sparkles className="w-3 h-3" />
+            <span>{bi('重新查看新手引导', 'Replay Onboarding Tour', lang)}</span>
+          </button>
+
+          {!isMember && (
+          <button
+            type="button"
+            data-testid="updates-open-host-admin-btn"
+            onClick={() => void openHostAdminUrl(activeAccount?.gatewayUrl)}
+            className="h-7 px-3 rounded-full border border-[var(--rok-border)] bg-transparent hover:bg-[var(--rok-bg-surface-2)] text-[var(--rok-text-secondary)] hover:text-[var(--rok-text-primary)] text-[11.5px] font-medium cursor-pointer transition"
+          >
+            {bi('Host Admin (/admin/)', 'Host Admin (/admin/)', lang)}
+          </button>
+          )}
+        </div>
+      </div>
+
+      <div
+        data-testid="settings-changelog-card"
+        className="p-5 rounded-[16px] bg-[var(--rok-bg-card)] border border-[var(--rok-border)] space-y-3"
+      >
+        <div className="text-[14px] font-semibold text-[var(--rok-text-primary)]">
+          {bi('更新日志', 'Changelog', lang)}
+        </div>
+        <ChangelogList
+          maxInitial={2}
+          compact
+          latestRemoteVersion={
+            hasNewerDesktopUpdate
+              ? updateState?.latestVersion
+              : !bridge && webUpdateAvailable
+                ? webUpdateAvailable.version
+                : null
+          }
+          latestRemoteNotes={
+            hasNewerDesktopUpdate
+              ? updateState?.notes
+              : !bridge && webUpdateAvailable
+                ? webUpdateAvailable.notes
+                : null
+          }
+        />
+      </div>
+
+      {!isMember && canEditHostCfg && adminOverview && (
+        <div
+          data-testid="admin-remote-update-center"
+          className="p-5 rounded-[18px] bg-[var(--rok-bg-card)] border border-[var(--rok-border)] space-y-4 text-xs"
+        >
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <div className="text-[14px] font-semibold text-[var(--rok-text-primary)]">
+                {bi('管理员远程更新中心', 'Admin Remote Update Center', lang)}
+              </div>
+              <p className="text-[var(--rok-text-muted)] mt-0.5">
+                {bi(
+                  '可在任意端无感更新 Host 服务端、热更新 Web UI，或远程更新已连接的桌面端并自动重启。',
+                  'Seamlessly update Host, hot-update Web UI, or remotely update and restart connected desktop clients.',
+                  lang,
+                )}
+              </p>
+            </div>
+            <button
+              type="button"
+              data-testid="admin-updates-refresh-btn"
+              onClick={() => void refreshAdminOverview()}
+              className="h-7 px-3 rounded-full border border-[var(--rok-border)] hover:bg-[var(--rok-bg-surface-2)] text-[11px] font-medium shrink-0 cursor-pointer"
+            >
+              {bi('刷新', 'Refresh', lang)}
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            <div className="p-3.5 rounded-xl bg-[var(--rok-bg-surface-2)] border border-[var(--rok-border-subtle)] flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <div className="font-semibold text-[var(--rok-text-primary)]">
+                  {bi('Host 服务端', 'Host Server', lang)}
+                </div>
+                <div className="text-[11px] font-mono text-[var(--rok-text-muted)] mt-0.5">
+                  v{adminOverview.host.currentVersion}
+                  {adminOverview.host.latestVersion ? ` → v${adminOverview.host.latestVersion}` : ''}
+                </div>
+                {hostUpdatingNotice && (
+                  <div className="text-[11px] text-[var(--rok-text-secondary)] mt-1">{hostUpdatingNotice}</div>
+                )}
+              </div>
+              <button
+                type="button"
+                data-testid="admin-apply-host-update-btn"
+                disabled={hostUpdating || !adminOverview.host.latestVersion}
+                onClick={() => void triggerSeamlessHostUpdate()}
+                className="h-7 px-3 rounded-full bg-[var(--rok-accent)] text-[var(--rok-accent-text)] text-[11px] font-medium shrink-0 cursor-pointer disabled:opacity-50"
+              >
+                {hostUpdating ? bi('更新中…', 'Updating…', lang) : bi('无感更新 Host', 'Update Host', lang)}
+              </button>
+            </div>
+
+            <div className="p-3.5 rounded-xl bg-[var(--rok-bg-surface-2)] border border-[var(--rok-border-subtle)] flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <div className="font-semibold text-[var(--rok-text-primary)]">Web UI</div>
+                <div className="text-[11px] font-mono text-[var(--rok-text-muted)] mt-0.5">
+                  v{adminOverview.web.currentVersion}
+                  {adminOverview.web.latestVersion ? ` → v${adminOverview.web.latestVersion}` : ''}
+                </div>
+              </div>
+              <button
+                type="button"
+                data-testid="admin-apply-web-update-btn"
+                disabled={remoteWebUpdating || !adminOverview.web.latestVersion}
+                onClick={() => void triggerRemoteWebUpdate()}
+                className="h-7 px-3 rounded-full bg-[var(--rok-accent)] text-[var(--rok-accent-text)] text-[11px] font-medium shrink-0 cursor-pointer disabled:opacity-50"
+              >
+                {remoteWebUpdating ? bi('更新中…', 'Updating…', lang) : bi('热更新 Web UI', 'Update Web UI', lang)}
+              </button>
+            </div>
+          </div>
+
+          <div className="space-y-2">
+            <div className="font-medium text-[var(--rok-text-secondary)]">
+              {bi('已安装桌面端设备', 'Connected Desktop Clients', lang)} ({adminOverview.computers.length})
+            </div>
+            {adminOverview.computers.length === 0 ? (
+              <div className="p-3 rounded-xl bg-[var(--rok-bg-surface-2)] border border-[var(--rok-border-subtle)] text-[var(--rok-text-muted)]">
+                {bi('暂无已注册的桌面端电脑', 'No registered desktop computers yet', lang)}
+              </div>
+            ) : (
+              <div className="space-y-2">
+                {adminOverview.computers.map((pc) => (
+                  <div
+                    key={pc.id}
+                    data-testid={`admin-computer-update-row-${pc.id}`}
+                    className="p-3 rounded-xl bg-[var(--rok-bg-surface-2)] border border-[var(--rok-border-subtle)] flex items-center justify-between gap-3"
+                  >
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span
+                          className={`w-2 h-2 rounded-full shrink-0 ${pc.online ? 'bg-emerald-500' : 'bg-[var(--rok-text-muted)] opacity-40'}`}
+                        />
+                        <span className="font-semibold text-[var(--rok-text-primary)] truncate">{pc.label}</span>
+                        <span className="text-[10.5px] uppercase text-[var(--rok-text-muted)] shrink-0">
+                          {pc.normalizedPlatform}
+                        </span>
+                      </div>
+                      <div className="text-[11px] font-mono text-[var(--rok-text-muted)]">
+                        {pc.appVersion ? `v${pc.appVersion}` : bi('未知版本', 'Unknown', lang)}
+                        {pc.latestVersion ? ` → v${pc.latestVersion}` : ''}
+                        {pc.updateState && pc.updateState !== 'idle' && pc.updateState !== 'up_to_date'
+                          ? ` · ${pc.updateState}${pc.updateProgress > 0 ? ` ${pc.updateProgress}%` : ''}`
+                          : ''}
+                      </div>
+                      {pc.updateError && (
+                        <div className="text-[10.5px] text-[var(--rok-danger)] truncate">{pc.updateError}</div>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      data-testid={`admin-apply-computer-update-${pc.id}`}
+                      disabled={remoteComputerBusyId === pc.id}
+                      onClick={() => void triggerRemoteComputerUpdate(pc.id, pc.latestVersion)}
+                      className="h-7 px-3 rounded-full border border-[var(--rok-border)] bg-[var(--rok-bg-card)] hover:bg-[var(--rok-bg-surface)] text-[11px] font-medium shrink-0 cursor-pointer disabled:opacity-50"
+                    >
+                      {remoteComputerBusyId === pc.id
+                        ? bi('下发中…', 'Sending…', lang)
+                        : bi('更新并重启', 'Update & Restart', lang)}
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {!isMember && !hostCfgLoading && hostCfg && (
+      <div
+        data-testid="host-updates-config-card"
+        className="p-5 rounded-[18px] bg-[var(--rok-bg-card)] border border-[var(--rok-border)] space-y-4 text-xs"
+      >
+        <div className="flex items-start justify-between gap-3">
+          <div>
+            <div className="text-[14px] font-semibold text-[var(--rok-text-primary)]">
+              {bi('Host 更新后端配置', 'Host Update Backend', lang)}
+            </div>
+            <p className="text-[var(--rok-text-muted)] mt-0.5">
+              {bi(
+                '统一配置 Cloudflare 更新域名、增量更新清单同步与实时推送提醒，修改后热生效无需重启 Host。',
+                'Configure Cloudflare update origin, incremental delta sync, and live push alerts with zero Host restart.',
+                lang,
+              )}
+            </p>
+          </div>
+          {canEditHostCfg && (
+            <RokBotSwitch
+              testId="host-updates-enabled-switch"
+              checked={hostCfg.enabled}
+              onChange={(checked) => setHostCfg((prev) => (prev ? { ...prev, enabled: checked } : prev))}
+            />
+          )}
+        </div>
+
+            {/* Live platform status cards */}
+            {hostStatus && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                {(['android', 'ios', 'mac', 'win', 'web'] as const).map((plat) => {
+                  const st = hostStatus.platforms[plat];
+                  const label =
+                    plat === 'android'
+                      ? 'Android'
+                      : plat === 'ios'
+                        ? 'iOS'
+                        : plat === 'mac'
+                          ? 'macOS'
+                          : plat === 'win'
+                            ? 'Windows'
+                            : 'Web';
+                  return (
+                    <div
+                      key={plat}
+                      data-testid={`host-updates-status-${plat}`}
+                      className="p-3 rounded-xl bg-[var(--rok-bg-surface-2)] border border-[var(--rok-border-subtle)] space-y-1"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold text-[var(--rok-text-primary)]">{label}</span>
+                        <span className="text-[11px] font-mono text-[var(--rok-text-secondary)]">
+                          {st?.versionName
+                            ? `v${st.versionName}${st.versionCode ? ` (${st.versionCode})` : ''}`
+                            : '—'}
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-[var(--rok-text-muted)]">
+                        {(st?.deltaCount ?? 0) > 0
+                          ? bi(`${st.deltaCount} 个 RBDELTA1 增量包`, `${st.deltaCount} RBDELTA1 delta(s)`, lang)
+                          : st?.fetchedAt
+                            ? bi(`已同步`, `Synced`, lang)
+                            : bi('待同步', 'Not synced', lang)}
+                      </div>
+                      {st?.downloadUrl && (
+                        <a
+                          href={st.downloadUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-center gap-1 text-[11px] font-medium underline underline-offset-2 text-[var(--rok-text-primary)]"
+                        >
+                          <Download className="w-3 h-3" />
+                          <span>{bi('直链下载', 'Direct Download', lang)}</span>
+                        </a>
+                      )}
+                      {st?.lastError && (
+                        <div className="text-[10px] text-amber-600 truncate" title={st.lastError}>
+                          {st.lastError}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {canEditHostCfg ? (
+              <div className="space-y-3 pt-1">
+                <div className="space-y-1">
+                  <label className="font-medium text-[var(--rok-text-secondary)]">
+                    {bi('上游更新域名 (Cloudflare R2 / 自定义)', 'Upstream Update Base URL', lang)}
+                  </label>
+                  <div className="flex gap-2">
+                    <input
+                      data-testid="host-updates-upstream-input"
+                      type="url"
+                      value={upstreamBaseUrl}
+                      onChange={(e) => setUpstreamBaseUrl(e.target.value)}
+                      placeholder="https://updates.rokbot.cosfoc.com"
+                      className="flex-1 h-9 px-3 rounded-xl bg-[var(--rok-bg-surface-2)] border border-[var(--rok-border-subtle)] outline-none font-mono text-[12px]"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setUpstreamBaseUrl('https://updates.rokbot.cosfoc.com')}
+                      className="h-9 px-3 rounded-xl border border-[var(--rok-border)] hover:bg-[var(--rok-bg-surface-2)] text-[11px] font-medium shrink-0 cursor-pointer"
+                    >
+                      {bi('默认 CF', 'CF Default', lang)}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="space-y-1">
+                  <label className="font-medium text-[var(--rok-text-secondary)]">
+                    {bi('Android 清单自定义 URL（可选覆盖）', 'Android Manifest Override (optional)', lang)}
+                  </label>
+                  <input
+                    data-testid="host-updates-android-url-input"
+                    type="url"
+                    value={androidFeedOverride}
+                    onChange={(e) => setAndroidFeedOverride(e.target.value)}
+                    placeholder={`${upstreamBaseUrl.replace(/\/+$/, '')}/android.json`}
+                    className="w-full h-9 px-3 rounded-xl bg-[var(--rok-bg-surface-2)] border border-[var(--rok-border-subtle)] outline-none font-mono text-[12px]"
+                  />
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-medium">{bi('发布频道', 'Channel', lang)}</span>
+                    <RokBotSelect
+                      size="sm"
+                      testId="host-updates-track-select"
+                      value={hostCfg.track}
+                      options={[
+                        { value: 'stable', label: 'Stable' },
+                        { value: 'beta', label: 'Beta' },
+                      ]}
+                      onChange={(val) =>
+                        setHostCfg((prev) =>
+                          prev ? { ...prev, track: val === 'beta' ? 'beta' : 'stable' } : prev,
+                        )
+                      }
+                    />
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-medium">{bi('轮询间隔 (分钟)', 'Poll Interval (min)', lang)}</span>
+                    <input
+                      data-testid="host-updates-interval-input"
+                      type="number"
+                      min={5}
+                      max={1440}
+                      value={intervalMin}
+                      onChange={(e) => setIntervalMin(e.target.value)}
+                      className="w-20 h-8 px-2.5 rounded-lg bg-[var(--rok-bg-surface-2)] outline-none text-right font-mono"
+                    />
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-medium">{bi('自动检测更新', 'Auto-check Upstream', lang)}</span>
+                    <RokBotSwitch
+                      testId="host-updates-autocheck-switch"
+                      checked={hostCfg.autoCheckEnabled}
+                      onChange={(checked) =>
+                        setHostCfg((prev) => (prev ? { ...prev, autoCheckEnabled: checked } : prev))
+                      }
+                    />
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-medium">{bi('发现新版本自动推送', 'Auto-push Update Alerts', lang)}</span>
+                    <RokBotSwitch
+                      testId="host-updates-autopush-switch"
+                      checked={hostCfg.autoPushEnabled}
+                      onChange={(checked) =>
+                        setHostCfg((prev) => (prev ? { ...prev, autoPushEnabled: checked } : prev))
+                      }
+                    />
+                  </div>
+                  <div className="flex items-center justify-between gap-2 sm:col-span-2">
+                    <span className="font-medium">
+                      {bi('允许 Host/Tailcat 代理下载安装包', 'Allow Host/Tailcat Download Proxy', lang)}
+                    </span>
+                    <RokBotSwitch
+                      testId="host-updates-proxy-switch"
+                      checked={hostCfg.allowProxyDownload}
+                      onChange={(checked) =>
+                        setHostCfg((prev) => (prev ? { ...prev, allowProxyDownload: checked } : prev))
+                      }
+                    />
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-[var(--rok-border-subtle)]">
+                  <button
+                    type="button"
+                    data-testid="host-updates-save-btn"
+                    disabled={hostCfgSaving}
+                    onClick={() => void saveHostUpdatesConfig()}
+                    className="h-8 px-4 rounded-full bg-[var(--rok-accent)] text-[var(--rok-accent-text)] font-semibold cursor-pointer disabled:opacity-60"
+                  >
+                    {hostCfgSaving ? bi('保存中…', 'Saving…', lang) : bi('保存配置', 'Save Config', lang)}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="host-updates-sync-btn"
+                    disabled={hostCfgSyncing}
+                    onClick={() => void syncHostUpdates()}
+                    className="h-8 px-4 rounded-full border border-[var(--rok-border)] hover:bg-[var(--rok-bg-surface-2)] font-semibold cursor-pointer disabled:opacity-60"
+                  >
+                    {hostCfgSyncing ? bi('同步中…', 'Syncing…', lang) : bi('立即检测同步', 'Sync Now', lang)}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="host-updates-notify-btn"
+                    disabled={hostCfgNotifying}
+                    onClick={() => void pushHostUpdateAlert()}
+                    className="h-8 px-4 rounded-full border border-[var(--rok-border)] hover:bg-[var(--rok-bg-surface-2)] font-semibold cursor-pointer disabled:opacity-60"
+                  >
+                    {hostCfgNotifying ? bi('推送中…', 'Pushing…', lang) : bi('推送更新通知', 'Push Alert', lang)}
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="text-[var(--rok-text-muted)]">
+                {bi(
+                  `当前上游源：${hostCfg.upstreamBaseUrl}（仅管理员可修改）`,
+                  `Upstream: ${hostCfg.upstreamBaseUrl} (admin required to edit)`,
+                  lang,
+                )}
+              </div>
+            )}
+      </div>
+      )}
+    </div>
+  );
+};

@@ -1,0 +1,484 @@
+import type { ServerResponse } from 'node:http';
+import type { HostDatabase, UserRole } from '../storage/db.js';
+import { uuid } from '../util/ids.js';
+
+export interface BufferedEvent {
+  id: string;
+  channel: string;
+  payload: unknown;
+  /** Optional owner user id for scoping; admins see all, members see matching userId or undefined. */
+  ownerUserId?: string;
+  /** Optional agentId for per-user agent visibility checks. */
+  agentId?: string;
+  createdAtMs: number;
+}
+
+interface EventSubscriber {
+  id: string;
+  res: ServerResponse;
+  userId: string;
+  deviceId: string | null;
+  role: UserRole;
+  channels: Set<string> | null; // null = all
+  slimAvatars: boolean;
+  timer: NodeJS.Timeout;
+}
+
+interface NotificationSubscriber {
+  id: string;
+  res: ServerResponse;
+  userId: string;
+  deviceId: string | null;
+  foreground: boolean;
+  timer: NodeJS.Timeout;
+}
+
+interface SimpleSseSubscriber {
+  id: string;
+  res: ServerResponse;
+  userId: string;
+  timer: NodeJS.Timeout;
+}
+
+export class EventBus {
+  private readonly buffer: BufferedEvent[] = [];
+  private readonly maxBuffer = 2000;
+  private readonly subscribers = new Set<EventSubscriber>();
+  private readonly notifSubscribers = new Set<NotificationSubscriber>();
+  private readonly pluginSubscribers = new Set<SimpleSseSubscriber>();
+  private readonly notifSettingsSubscribers = new Set<SimpleSseSubscriber>();
+  private readonly keepaliveMs: number;
+
+  constructor(
+    private readonly db: HostDatabase,
+    opts: { keepaliveMs?: number } = {},
+  ) {
+    this.keepaliveMs = opts.keepaliveMs ?? 15_000;
+  }
+
+  closeAll(): void {
+    for (const sub of this.subscribers) {
+      clearInterval(sub.timer);
+      sub.res.end();
+    }
+    this.subscribers.clear();
+    for (const sub of this.notifSubscribers) {
+      clearInterval(sub.timer);
+      sub.res.end();
+    }
+    this.notifSubscribers.clear();
+    for (const sub of this.pluginSubscribers) {
+      clearInterval(sub.timer);
+      sub.res.end();
+    }
+    this.pluginSubscribers.clear();
+    for (const sub of this.notifSettingsSubscribers) {
+      clearInterval(sub.timer);
+      sub.res.end();
+    }
+    this.notifSettingsSubscribers.clear();
+  }
+
+  hasForegroundClient(userId: string): boolean {
+    for (const sub of this.notifSubscribers) {
+      if (sub.userId === userId && sub.foreground) return true;
+    }
+    return false;
+  }
+
+  getOnlineDeviceIds(): Set<string> {
+    const ids = new Set<string>();
+    for (const sub of this.subscribers) {
+      if (sub.deviceId) ids.add(sub.deviceId);
+    }
+    for (const sub of this.notifSubscribers) {
+      if (sub.deviceId) ids.add(sub.deviceId);
+    }
+    return ids;
+  }
+
+  publish(
+    channel: string,
+    payload: unknown,
+    opts: { ownerUserId?: string; agentId?: string } = {},
+  ): string {
+    // API_CONTRACT §7.2: voice-call-stream is never delivered to devices
+    if (channel === 'voice-call-stream') return '';
+
+    const id = uuid();
+    const evt: BufferedEvent = {
+      id,
+      channel,
+      payload,
+      ownerUserId: opts.ownerUserId,
+      agentId: opts.agentId,
+      createdAtMs: Date.now(),
+    };
+    this.buffer.push(evt);
+    if (this.buffer.length > this.maxBuffer) {
+      this.buffer.shift();
+    }
+
+    for (const sub of this.subscribers) {
+      if (!this.canSeeEvent(sub, evt)) continue;
+      const outPayload = this.transformPayloadForSubscriber(sub, channel, payload);
+      this.writeSseFrame(sub.res, id, { channel, payload: outPayload });
+    }
+    return id;
+  }
+
+  publishAgentsSnapshot(forUserId?: string): void {
+    // Emit a fresh agents snapshot, scoped per subscriber
+    const id = uuid();
+    const evt: BufferedEvent = {
+      id,
+      channel: 'agents',
+      payload: { __dynamicAgents: true },
+      ownerUserId: forUserId,
+      createdAtMs: Date.now(),
+    };
+    this.buffer.push(evt);
+    if (this.buffer.length > this.maxBuffer) this.buffer.shift();
+
+    for (const sub of this.subscribers) {
+      if (sub.channels && !sub.channels.has('agents')) continue;
+      if (forUserId && sub.role !== 'admin' && sub.userId !== forUserId) continue;
+      const payload = this.buildAgentsPayloadForUser(sub.userId, sub.role, sub.slimAvatars);
+      this.writeSseFrame(sub.res, id, { channel: 'agents', payload });
+    }
+  }
+
+  publishNotification(
+    userId: string,
+    notification: {
+      id: string;
+      type: string;
+      agentId: string;
+      title: string;
+      body: string;
+      createdAt: string;
+      deepLink: string;
+      [key: string]: unknown;
+    },
+  ): void {
+    const frame =
+      `id: ${notification.id}\n` +
+      `event: notification\n` +
+      `data: ${JSON.stringify(notification)}\n\n`;
+    for (const sub of this.notifSubscribers) {
+      if (sub.userId === userId) {
+        sub.res.write(frame);
+      }
+    }
+  }
+
+  publishPluginEvent(payload: unknown): void {
+    const id = uuid();
+    const frame = `id: ${id}\ndata: ${JSON.stringify(payload)}\n\n`;
+    for (const sub of this.pluginSubscribers) {
+      sub.res.write(frame);
+    }
+  }
+
+  publishNotificationSettingsEvent(userId: string, payload: unknown): void {
+    const id = uuid();
+    const frame = `id: ${id}\ndata: ${JSON.stringify(payload)}\n\n`;
+    for (const sub of this.notifSettingsSubscribers) {
+      if (sub.userId === userId) sub.res.write(frame);
+    }
+  }
+
+  subscribeEvents(params: {
+    res: ServerResponse;
+    userId: string;
+    deviceId?: string | null;
+    role: UserRole;
+    channelsQuery?: string | null;
+    lastEventId?: string | null;
+    slimAvatars: boolean;
+  }): void {
+    const { res, userId, deviceId = null, role, channelsQuery, lastEventId, slimAvatars } = params;
+    const channels =
+      channelsQuery && channelsQuery.trim().length > 0
+        ? new Set(
+            channelsQuery
+              .split(',')
+              .map((c) => c.trim())
+              .filter(Boolean),
+          )
+        : null;
+
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'X-Accel-Buffering': 'no',
+      Connection: 'keep-alive',
+    });
+    res.write('retry: 1000\n\n');
+
+    const timer = setInterval(() => {
+      try {
+        res.write(':ping\n\n');
+      } catch {
+        // handled on close
+      }
+    }, this.keepaliveMs);
+
+    const sub: EventSubscriber = {
+      id: uuid(),
+      res,
+      userId,
+      deviceId,
+      role,
+      channels,
+      slimAvatars,
+      timer,
+    };
+    this.subscribers.add(sub);
+
+    res.on('close', () => {
+      clearInterval(timer);
+      this.subscribers.delete(sub);
+    });
+
+    // Initial box-disk-pressure frame if subscribed (recorded in buffer so Last-Event-ID can anchor to it)
+    const anchorId = uuid();
+    if (!channels || channels.has('box-disk-pressure')) {
+      this.buffer.push({
+        id: anchorId,
+        channel: 'box-disk-pressure',
+        payload: null,
+        ownerUserId: userId,
+        createdAtMs: Date.now(),
+      });
+      if (this.buffer.length > this.maxBuffer) this.buffer.shift();
+      this.writeSseFrame(res, anchorId, { channel: 'box-disk-pressure', payload: null });
+    }
+
+    // Replay missed frames if Last-Event-ID is provided
+    if (lastEventId && lastEventId.trim().length > 0) {
+      const idx = this.buffer.findIndex((e) => e.id === lastEventId.trim());
+      const anchorEvt = idx >= 0 ? this.buffer[idx] : undefined;
+      const anchorVisible =
+        anchorEvt !== undefined && this.canSeeEvent({ ...sub, channels: null }, anchorEvt);
+      if (idx >= 0 && anchorVisible) {
+        for (let i = idx + 1; i < this.buffer.length; i++) {
+          const evt = this.buffer[i]!;
+          if (!this.canSeeEvent(sub, evt)) continue;
+          const outPayload = this.transformPayloadForSubscriber(sub, evt.channel, evt.payload);
+          this.writeSseFrame(res, evt.id, { channel: evt.channel, payload: outPayload });
+        }
+      } else {
+        // Evicted, unknown, or cross-user Last-Event-ID: send fresh snapshots
+        if (!channels || channels.has('agents')) {
+          const payload = this.buildAgentsPayloadForUser(userId, role, slimAvatars);
+          this.writeSseFrame(res, uuid(), { channel: 'agents', payload });
+        }
+        if (!channels || channels.has('tray')) {
+          this.writeSseFrame(res, uuid(), {
+            channel: 'tray',
+            payload: { trays: this.db.listTrays(userId) },
+          });
+        }
+      }
+    }
+  }
+
+  subscribeNotifications(params: {
+    res: ServerResponse;
+    userId: string;
+    deviceId: string | null;
+    foreground: boolean;
+    lastEventId?: string | null;
+  }): void {
+    const { res, userId, deviceId, foreground, lastEventId } = params;
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'X-Accel-Buffering': 'no',
+      Connection: 'keep-alive',
+    });
+    res.write('retry: 1000\n\n');
+
+    const timer = setInterval(() => {
+      try {
+        res.write(': heartbeat\n\n');
+      } catch {
+        // handled on close
+      }
+    }, this.keepaliveMs);
+
+    const sub: NotificationSubscriber = {
+      id: uuid(),
+      res,
+      userId,
+      deviceId,
+      foreground,
+      timer,
+    };
+    this.notifSubscribers.add(sub);
+
+    res.on('close', () => {
+      clearInterval(timer);
+      this.notifSubscribers.delete(sub);
+    });
+
+    if (lastEventId && lastEventId.trim().length > 0) {
+      const target = this.db.db
+        .prepare('SELECT created_at_ms FROM notifications WHERE id = ? AND user_id = ?')
+        .get(lastEventId.trim(), userId) as { created_at_ms: number } | undefined;
+      if (target) {
+        const missed = this.db.db
+          .prepare(
+            'SELECT id, type, agent_id, title, body, created_at_iso, deep_link FROM notifications WHERE user_id = ? AND created_at_ms > ? ORDER BY created_at_ms ASC LIMIT 100',
+          )
+          .all(userId, target.created_at_ms) as Record<string, unknown>[];
+        for (const r of missed) {
+          const notif = {
+            id: String(r.id),
+            type: String(r.type),
+            agentId: String(r.agent_id),
+            title: String(r.title),
+            body: String(r.body),
+            createdAt: String(r.created_at_iso),
+            deepLink: String(r.deep_link),
+          };
+          res.write(`id: ${notif.id}\nevent: notification\ndata: ${JSON.stringify(notif)}\n\n`);
+        }
+      }
+    }
+  }
+
+  subscribeSimpleStream(
+    kind: 'plugins' | 'notification-settings',
+    res: ServerResponse,
+    userId: string,
+    initialPayload?: unknown,
+  ): void {
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'X-Accel-Buffering': 'no',
+      Connection: 'keep-alive',
+    });
+    res.write('retry: 1000\n\n');
+    if (initialPayload !== undefined) {
+      res.write(`id: ${uuid()}\ndata: ${JSON.stringify(initialPayload)}\n\n`);
+    }
+    const timer = setInterval(() => {
+      try {
+        res.write(':ping\n\n');
+      } catch {
+        // ignore
+      }
+    }, this.keepaliveMs);
+    const sub: SimpleSseSubscriber = { id: uuid(), res, userId, timer };
+    const set = kind === 'plugins' ? this.pluginSubscribers : this.notifSettingsSubscribers;
+    set.add(sub);
+    res.on('close', () => {
+      clearInterval(timer);
+      set.delete(sub);
+    });
+  }
+
+  private canSeeEvent(sub: EventSubscriber, evt: BufferedEvent): boolean {
+    if (sub.channels && !sub.channels.has(evt.channel)) return false;
+    if (
+      (evt.channel === 'host-settings' || evt.channel === 'profile' || evt.channel === 'activity-inbox') &&
+      evt.ownerUserId &&
+      evt.ownerUserId !== sub.userId
+    ) {
+      return false;
+    }
+    if (sub.role === 'admin') return true;
+    if (evt.ownerUserId && evt.ownerUserId !== sub.userId) return false;
+    if (evt.agentId) {
+      const rec = this.db.getAgentRecord(evt.agentId);
+      if (rec && rec.ownerUserId !== sub.userId) return false;
+    }
+    return true;
+  }
+
+  private scopePayloadForSubscriber(sub: EventSubscriber, channel: string, payload: unknown): unknown {
+    if (sub.role === 'admin' || !payload || typeof payload !== 'object') return payload;
+    const p = payload as Record<string, unknown>;
+    const allowedIds = new Set(this.db.listAgentRecordsForUser(sub.userId, sub.role).map((a) => a.id));
+
+    if (channel === 'host-settings') {
+      const copy: Record<string, unknown> = { ...p };
+      if (Array.isArray(copy.pinnedAgentIds)) {
+        copy.pinnedAgentIds = copy.pinnedAgentIds.filter((id) => typeof id === 'string' && allowedIds.has(id));
+      }
+      if (Array.isArray(copy.sidebarSections)) {
+        copy.sidebarSections = copy.sidebarSections.map((sec) => {
+          if (!sec || typeof sec !== 'object') return sec;
+          const s = sec as Record<string, unknown>;
+          return Array.isArray(s.agentIds)
+            ? { ...s, agentIds: s.agentIds.filter((id) => typeof id === 'string' && allowedIds.has(id)) }
+            : sec;
+        });
+      }
+      return copy;
+    }
+
+    if (Array.isArray(p.namedBots)) {
+      return {
+        ...p,
+        namedBots: p.namedBots.filter((b) => {
+          if (!b || typeof b !== 'object') return false;
+          const bid = (b as Record<string, unknown>).id;
+          return typeof bid === 'string' && allowedIds.has(bid);
+        }),
+      };
+    }
+    return payload;
+  }
+
+  private buildAgentsPayloadForUser(userId: string, role: UserRole, slimAvatars: boolean) {
+    const records = this.db.listAgentRecordsForUser(userId, role);
+    const agents = records.map((r) => this.db.toAgentSummary(r, slimAvatars));
+    const active = agents.find((a) => a.isActive) ?? agents[0] ?? null;
+    return { agents, activeAgentId: active?.id ?? null };
+  }
+
+  private transformPayloadForSubscriber(sub: EventSubscriber, channel: string, payload: unknown): unknown {
+    const scoped = this.scopePayloadForSubscriber(sub, channel, payload);
+    if (channel === 'agents' && scoped && typeof scoped === 'object') {
+      const p = scoped as Record<string, unknown>;
+      if (p.__dynamicAgents) {
+        return this.buildAgentsPayloadForUser(sub.userId, sub.role, sub.slimAvatars);
+      }
+      if (sub.slimAvatars && Array.isArray(p.agents)) {
+        return {
+          ...p,
+          agents: p.agents.map((a) =>
+            a && typeof a === 'object' ? { ...(a as Record<string, unknown>), avatarDataUrl: null } : a,
+          ),
+        };
+      }
+    }
+    if (channel === 'agent-upserted' && sub.slimAvatars && scoped && typeof scoped === 'object') {
+      const p = scoped as Record<string, unknown>;
+      if (p.agent && typeof p.agent === 'object') {
+        return {
+          ...p,
+          agent: { ...(p.agent as Record<string, unknown>), avatarDataUrl: null },
+        };
+      }
+    }
+    return scoped;
+  }
+
+  private writeSseFrame(res: ServerResponse, id: string, data: unknown): void {
+    try {
+      if (res.writableEnded || res.destroyed) return;
+      if (res.writableLength > 256 * 1024) {
+        res.destroy();
+        return;
+      }
+      res.write(`id: ${id}\ndata: ${JSON.stringify(data)}\n\n`);
+    } catch {
+      // closed socket handled on close listener
+    }
+  }
+}

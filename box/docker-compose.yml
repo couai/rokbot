@@ -1,0 +1,81 @@
+name: rokbot
+
+services:
+  box:
+    image: rokbot/box:local
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    container_name: rokbot-box
+    environment:
+      BOXD_TOKEN: ${BOXD_TOKEN:-rokbot-native-mbp-box-token-2026-0123456789abcdef}
+      BOXD_SCREEN_GEOMETRY: ${BOXD_SCREEN_GEOMETRY:-1280x800}
+      BOXD_FS_ROOTS: /home/box:/workspace:/tmp:/data/agents:/data/user-memory
+      BOXD_FORK_MAX: ${BOXD_FORK_MAX:-8}
+      TZ: ${TZ:-Asia/Shanghai}
+    ports:
+      - "127.0.0.1:${BOXD_EXEC_PORT:-13370}:1337"
+      - "127.0.0.1:${BOXD_WINDOW_PORT:-13390}:1339"
+      - "127.0.0.1:${BOXD_NOVNC_PORT:-16080}:6080"
+      - "127.0.0.1:${BOXD_NOVNC_FORK_PORT:-16081}:6081"
+      - "127.0.0.1:${BOXD_FORK_PORTS:-14001-14008}:14001-14008"
+    volumes:
+      - box-workspace:/workspace
+      - box-home:/home/box
+      - host-data:/data:ro
+    shm_size: "1gb"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:1337/health >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 3s
+      start_period: 10s
+      retries: 3
+    restart: unless-stopped
+
+  host:
+    image: rokbot/host:local
+    build:
+      context: ..
+      dockerfile: packages/host/Dockerfile
+    container_name: rokbot-host
+    depends_on:
+      box:
+        condition: service_healthy
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "${ROKBOT_BIND_IP:-0.0.0.0}:${PORT:-18990}:18990"
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "18990"
+      TZ: ${TZ:-Asia/Shanghai}
+      ROKBOT_DATA_DIR: /data
+      ROKBOT_WEB_DIST: /app/web-dist
+      ROKBOT_PUBLIC_URL: ${ROKBOT_PUBLIC_URL:-http://192.168.31.169:18990}
+      ROKBOT_WEB_PUBLIC_URL: ${ROKBOT_WEB_PUBLIC_URL:-http://192.168.31.169:18990/web/}
+      ROKBOT_DEMO_LLM: ${ROKBOT_DEMO_LLM:-0}
+      ROKBOT_ADMIN_PASSWORD: ${ROKBOT_ADMIN_PASSWORD:-rokbot-mbp-2026}
+      ROKBOT_BOX_MODE: ${ROKBOT_BOX_MODE:-local}
+      ROKBOT_BOX_EXEC_URL: http://box:1337
+      ROKBOT_BOX_WINDOW_URL: http://box:1339
+      ROKBOT_BOX_DESKTOP_VNC_URL: http://box:6080
+      ROKBOT_BOX_VNC_URL: http://box:6081
+      ROKBOT_BOX_TOKEN: ${BOXD_TOKEN:-rokbot-native-mbp-box-token-2026-0123456789abcdef}
+      ROKBOT_TTS_URL: ${ROKBOT_TTS_URL:-http://host.docker.internal:5050/v1/audio/speech}
+      ROKBOT_TTS_API_KEY: ${ROKBOT_TTS_API_KEY:-}
+      ROKBOT_HOST_MEMORY_MOUNTS: "1"
+      ROKBOT_BOX_CONTAINER: ${ROKBOT_BOX_CONTAINER:-rokbot-box}
+      ROKBOT_BOX_UPSTREAM_IMAGE: ${ROKBOT_BOX_UPSTREAM_IMAGE:-}
+      ROKBOT_TAILCAT_EXTERNAL_DIR: ${ROKBOT_TAILCAT_EXTERNAL_DIR:-}
+    volumes:
+      - host-data:/data
+      # Optional: uncomment to enable one-click Box image upgrades from the Admin Console
+      # - /var/run/docker.sock:/var/run/docker.sock
+      # Optional: mount host-managed Tailcat public view (key-free status.json + link)
+      # - ${ROKBOT_TAILCAT_PUBLIC_DIR:-~/rokbot-tailcat/public}:/tailcat-public:ro
+    restart: unless-stopped
+
+volumes:
+  box-workspace:
+  box-home:
+  host-data:

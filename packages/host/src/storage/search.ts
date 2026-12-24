@@ -1,0 +1,399 @@
+import type Database from 'better-sqlite3';
+import type { TolerantTranscriptEntry } from '@rokbot/protocol';
+import { sha256Hex } from '../util/ids.js';
+
+/**
+ * Cleanroom FTS5 Full-Text & Media Search Index for `@rokbot/host-native`.
+ *
+ * Replaces linear transcript scans with persisted indexed tables
+ * (`search_messages`, `search_media`) backed by SQLite FTS5 (`messages_fts`,
+ * `media_fts`) when available, falling back gracefully to normalized multi-token
+ * AND `LIKE` queries when FTS5 is absent.
+ */
+
+export interface SearchMessageHit {
+  kind: 'message';
+  agentId: string;
+  agentName: string;
+  entryId: string;
+  seq: number;
+  role: 'user' | 'assistant';
+  snippet: string;
+  matchStart: number;
+  matchEnd: number;
+  timestamp: number;
+  timestampMs: number;
+}
+
+export interface SearchMediaHit {
+  agentId: string;
+  entryId: string;
+  path: string;
+  fileName: string;
+  mimeType: string;
+  kind: 'image' | 'video' | 'audio' | 'file';
+  timestamp: number;
+  timestampMs: number;
+}
+
+export function stripMarkdownForSearch(raw: string): string {
+  return raw
+    .replace(/```[\s\S]*?```/g, (block) => block.replace(/```[a-zA-Z0-9_-]*\n?/g, ' '))
+    .replace(/`([^`]*)`/g, '$1')
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/^#{1,6}\s+/gm, '')
+    .replace(/^>\s?/gm, '')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/__([^_]+)__/g, '$1')
+    .replace(/~~([^~]+)~~/g, '$1')
+    .replace(/(^|[\s(])\*([^*]+)\*(?=[\s).,!?]|$)/g, '$1$2')
+    .replace(/(^|[\s(])_([^_]+)_(?=[\s).,!?]|$)/g, '$1$2')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function buildSnippet(text: string, tokens: string[]): { snippet: string; matchStart: number; matchEnd: number } {
+  const lower = text.toLowerCase();
+  let firstIdx = -1;
+  let firstLen = 0;
+  for (const tok of tokens) {
+    const idx = lower.indexOf(tok.toLowerCase());
+    if (idx !== -1 && (firstIdx === -1 || idx < firstIdx)) {
+      firstIdx = idx;
+      firstLen = tok.length;
+    }
+  }
+  if (firstIdx < 0) firstIdx = 0;
+  const start = Math.max(0, firstIdx - 48);
+  const end = Math.min(text.length, start + 180);
+  const prefix = start > 0 ? '...' : '';
+  const suffix = end < text.length ? '...' : '';
+  const snippet = `${prefix}${text.slice(start, end)}${suffix}`;
+  const matchStart = prefix.length + (firstIdx - start);
+  return {
+    snippet,
+    matchStart,
+    matchEnd: Math.min(snippet.length, matchStart + Math.max(1, firstLen)),
+  };
+}
+
+function extractEntryIndexData(entry: TolerantTranscriptEntry): {
+  role: 'user' | 'assistant';
+  bodyText: string;
+  mediaItems: Array<{ name: string; path: string; mime: string }>;
+} | null {
+  const e = entry as Record<string, unknown>;
+  const mediaItems: Array<{ name: string; path: string; mime: string }> = [];
+  if (Array.isArray(e.attachments)) {
+    for (const att of e.attachments as Record<string, unknown>[]) {
+      const name = String(att?.name ?? att?.fileName ?? '');
+      const filePath = String(att?.path ?? att?.url ?? '');
+      const mime = String(att?.contentType ?? att?.mimeType ?? 'application/octet-stream');
+      if (name || filePath) mediaItems.push({ name: name || filePath, path: filePath, mime });
+    }
+  }
+  if (entry.kind === 'user-attachment') {
+    const name = String(e.name ?? e.fileName ?? '');
+    const filePath = String(e.path ?? '');
+    const mime = String(e.contentType ?? e.mimeType ?? 'application/octet-stream');
+    if (name || filePath) mediaItems.push({ name: name || filePath, path: filePath, mime });
+    const raw = typeof e.caption === 'string' && e.caption ? e.caption : name;
+    return { role: 'user', bodyText: stripMarkdownForSearch(raw), mediaItems };
+  }
+
+  let rawText = '';
+  let role: 'user' | 'assistant' = e.role === 'user' ? 'user' : 'assistant';
+  if (entry.kind === 'message') {
+    rawText = typeof e.content === 'string' ? e.content : '';
+  } else if (entry.kind === 'send-message' || entry.kind === 'agent-message') {
+    rawText = typeof e.content === 'string' ? e.content : typeof e.message === 'string' ? e.message : '';
+    role = 'assistant';
+  } else if (entry.kind === 'tool-result' && typeof e.summary === 'string') {
+    rawText = e.summary;
+    role = 'assistant';
+  }
+  const clean = stripMarkdownForSearch(rawText);
+  if (!clean && mediaItems.length === 0) return null;
+  return { role, bodyText: clean, mediaItems };
+}
+
+export class SearchIndex {
+  private ftsAvailable = false;
+
+  constructor(private readonly db: Database.Database) {
+    this.initSchema();
+  }
+
+  private initSchema(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS search_messages (
+        row_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        agent_id TEXT NOT NULL,
+        entry_id TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        role TEXT NOT NULL,
+        clean_text TEXT NOT NULL,
+        timestamp_ms INTEGER NOT NULL,
+        content_hash TEXT NOT NULL,
+        UNIQUE(agent_id, entry_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_search_messages_agent_seq ON search_messages(agent_id, seq DESC);
+      CREATE INDEX IF NOT EXISTS idx_search_messages_ts ON search_messages(timestamp_ms DESC);
+
+      CREATE TABLE IF NOT EXISTS search_media (
+        row_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        agent_id TEXT NOT NULL,
+        entry_id TEXT NOT NULL,
+        file_path TEXT NOT NULL,
+        file_name TEXT NOT NULL,
+        mime_type TEXT NOT NULL,
+        media_kind TEXT NOT NULL,
+        timestamp_ms INTEGER NOT NULL,
+        UNIQUE(agent_id, entry_id, file_path)
+      );
+      CREATE INDEX IF NOT EXISTS idx_search_media_agent_ts ON search_media(agent_id, timestamp_ms DESC);
+    `);
+
+    try {
+      this.db.exec(`
+        CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+          clean_text,
+          agent_id UNINDEXED,
+          entry_id UNINDEXED,
+          content='search_messages',
+          content_rowid='row_id',
+          tokenize='unicode61 remove_diacritics 2'
+        );
+        CREATE TRIGGER IF NOT EXISTS trg_search_messages_ai AFTER INSERT ON search_messages BEGIN
+          INSERT INTO messages_fts(rowid, clean_text, agent_id, entry_id)
+          VALUES (new.row_id, new.clean_text, new.agent_id, new.entry_id);
+        END;
+        CREATE TRIGGER IF NOT EXISTS trg_search_messages_ad AFTER DELETE ON search_messages BEGIN
+          INSERT INTO messages_fts(messages_fts, rowid, clean_text, agent_id, entry_id)
+          VALUES('delete', old.row_id, old.clean_text, old.agent_id, old.entry_id);
+        END;
+        CREATE TRIGGER IF NOT EXISTS trg_search_messages_au AFTER UPDATE ON search_messages BEGIN
+          INSERT INTO messages_fts(messages_fts, rowid, clean_text, agent_id, entry_id)
+          VALUES('delete', old.row_id, old.clean_text, old.agent_id, old.entry_id);
+          INSERT INTO messages_fts(rowid, clean_text, agent_id, entry_id)
+          VALUES (new.row_id, new.clean_text, new.agent_id, new.entry_id);
+        END;
+
+        CREATE VIRTUAL TABLE IF NOT EXISTS media_fts USING fts5(
+          file_name,
+          mime_type,
+          content='search_media',
+          content_rowid='row_id',
+          tokenize='unicode61 remove_diacritics 2'
+        );
+        CREATE TRIGGER IF NOT EXISTS trg_search_media_ai AFTER INSERT ON search_media BEGIN
+          INSERT INTO media_fts(rowid, file_name, mime_type)
+          VALUES (new.row_id, new.file_name, new.mime_type);
+        END;
+        CREATE TRIGGER IF NOT EXISTS trg_search_media_ad AFTER DELETE ON search_media BEGIN
+          INSERT INTO media_fts(media_fts, rowid, file_name, mime_type)
+          VALUES('delete', old.row_id, old.file_name, old.mime_type);
+        END;
+      `);
+      this.ftsAvailable = true;
+    } catch {
+      this.ftsAvailable = false;
+    }
+
+    this.backfillIfNeeded();
+  }
+
+  private backfillIfNeeded(): void {
+    const existingCnt = (this.db.prepare('SELECT COUNT(*) AS cnt FROM search_messages').get() as { cnt: number }).cnt;
+    if (existingCnt > 0) return;
+    const rows = this.db
+      .prepare(
+        `SELECT agent_id, id, seq, timestamp_ms, payload_json
+         FROM transcript_entries
+         WHERE branched = 0 AND kind IN ('message', 'send-message', 'agent-message', 'user-attachment')
+         ORDER BY seq ASC`,
+      )
+      .all() as { agent_id: string; id: string; seq: number; timestamp_ms: number; payload_json: string }[];
+    if (rows.length === 0) return;
+    const tx = this.db.transaction(() => {
+      for (const r of rows) {
+        try {
+          const entry = JSON.parse(r.payload_json) as TolerantTranscriptEntry;
+          this.indexTranscriptEntry(r.agent_id, { ...entry, id: r.id, seq: r.seq, timestampMs: r.timestamp_ms });
+        } catch {
+          // skip corrupt row
+        }
+      }
+    });
+    tx();
+  }
+
+  indexTranscriptEntry(agentId: string, entry: TolerantTranscriptEntry): void {
+    if ((entry as { branched?: boolean }).branched) {
+      this.removeTranscriptEntry(agentId, String(entry.id));
+      return;
+    }
+    const extracted = extractEntryIndexData(entry);
+    if (!extracted) return;
+    const entryId = String(entry.id);
+    const seq = Number(entry.seq ?? 0);
+    const ts = Number(entry.timestampMs ?? Date.now());
+    const hash = sha256Hex(Buffer.from(extracted.bodyText, 'utf8'));
+
+    if (extracted.bodyText) {
+      this.db
+        .prepare(
+          `INSERT INTO search_messages (agent_id, entry_id, seq, role, clean_text, timestamp_ms, content_hash)
+           VALUES (?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(agent_id, entry_id) DO UPDATE SET
+             seq = excluded.seq,
+             role = excluded.role,
+             clean_text = excluded.clean_text,
+             timestamp_ms = excluded.timestamp_ms,
+             content_hash = excluded.content_hash`,
+        )
+        .run(agentId, entryId, seq, extracted.role, extracted.bodyText, ts, hash);
+    }
+
+    for (const m of extracted.mediaItems) {
+      const kind = m.mime.startsWith('image/')
+        ? 'image'
+        : m.mime.startsWith('video/')
+          ? 'video'
+          : m.mime.startsWith('audio/')
+            ? 'audio'
+            : 'file';
+      this.db
+        .prepare(
+          `INSERT INTO search_media (agent_id, entry_id, file_path, file_name, mime_type, media_kind, timestamp_ms)
+           VALUES (?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(agent_id, entry_id, file_path) DO UPDATE SET
+             file_name = excluded.file_name,
+             mime_type = excluded.mime_type,
+             media_kind = excluded.media_kind,
+             timestamp_ms = excluded.timestamp_ms`,
+        )
+        .run(agentId, entryId, m.path, m.name, m.mime, kind, ts);
+    }
+  }
+
+  removeTranscriptEntry(agentId: string, entryId: string): void {
+    this.db.prepare('DELETE FROM search_messages WHERE agent_id = ? AND entry_id = ?').run(agentId, entryId);
+    this.db.prepare('DELETE FROM search_media WHERE agent_id = ? AND entry_id = ?').run(agentId, entryId);
+  }
+
+  removeAgent(agentId: string): void {
+    this.db.prepare('DELETE FROM search_messages WHERE agent_id = ?').run(agentId);
+    this.db.prepare('DELETE FROM search_media WHERE agent_id = ?').run(agentId);
+  }
+
+  searchMessages(params: {
+    agentNamesById: Map<string, string>;
+    query: string;
+    limit: number;
+    cursorOffset: number;
+    perBotCap?: number;
+    beforeSeq?: number;
+    singleAgentId?: string;
+  }): { matches: SearchMessageHit[]; nextCursor?: string; scannedUntilMs?: number; isComplete: boolean; nextBeforeSeq?: number } {
+    const allowedIds = [...params.agentNamesById.keys()];
+    const trimmed = params.query.trim();
+    if (!trimmed || allowedIds.length === 0) {
+      return { matches: [], isComplete: true };
+    }
+    const tokens = trimmed
+      .toLowerCase()
+      .split(/\s+/)
+      .map((t) => t.replace(/["'*^(){}[\]]/g, ''))
+      .filter(Boolean);
+    if (tokens.length === 0) return { matches: [], isComplete: true };
+
+    const placeholders = allowedIds.map(() => '?').join(',');
+    const seqFilter = params.beforeSeq !== undefined ? ' AND m.seq < ?' : '';
+    const extraArgs: unknown[] = params.beforeSeq !== undefined ? [...allowedIds, params.beforeSeq] : [...allowedIds];
+
+    let rows: Array<{
+      agent_id: string;
+      entry_id: string;
+      seq: number;
+      role: string;
+      clean_text: string;
+      timestamp_ms: number;
+    }> = [];
+
+    if (this.ftsAvailable) {
+      try {
+        // Multi-token AND prefix match via FTS5, supplemented by LIKE if CJK/substring tokens require it
+        const ftsExpr = tokens.map((t) => `"${t.replace(/"/g, '""')}"*`).join(' AND ');
+        rows = this.db
+          .prepare(
+            `SELECT m.agent_id, m.entry_id, m.seq, m.role, m.clean_text, m.timestamp_ms
+             FROM messages_fts f
+             JOIN search_messages m ON m.row_id = f.rowid
+             WHERE messages_fts MATCH ? AND m.agent_id IN (${placeholders})${seqFilter}
+             ORDER BY bm25(messages_fts), m.timestamp_ms DESC, m.seq DESC
+             LIMIT 1000`,
+          )
+          .all(ftsExpr, ...extraArgs) as typeof rows;
+      } catch {
+        rows = [];
+      }
+    }
+
+    // Substring / CJK multi-token AND fallback when FTS prefix returned empty or FTS is disabled
+    if (rows.length === 0) {
+      const likeClauses = tokens.map(() => 'LOWER(m.clean_text) LIKE ?').join(' AND ');
+      const likeParams = tokens.map((t) => `%${t}%`);
+      rows = this.db
+        .prepare(
+          `SELECT m.agent_id, m.entry_id, m.seq, m.role, m.clean_text, m.timestamp_ms
+           FROM search_messages m
+           WHERE m.agent_id IN (${placeholders})${seqFilter} AND ${likeClauses}
+           ORDER BY m.timestamp_ms DESC, m.seq DESC
+           LIMIT 1000`,
+        )
+        .all(...extraArgs, ...likeParams) as typeof rows;
+    }
+
+    const hits: SearchMessageHit[] = [];
+    const countPerBot = new Map<string, number>();
+    const perBotCap = params.singleAgentId ? Number.POSITIVE_INFINITY : (params.perBotCap ?? 5);
+    let scannedUntilMs: number | undefined;
+
+    for (const r of rows) {
+      scannedUntilMs = scannedUntilMs === undefined ? r.timestamp_ms : Math.min(scannedUntilMs, r.timestamp_ms);
+      const seen = countPerBot.get(r.agent_id) ?? 0;
+      if (seen >= perBotCap) continue;
+      countPerBot.set(r.agent_id, seen + 1);
+      const { snippet, matchStart, matchEnd } = buildSnippet(r.clean_text, tokens);
+      hits.push({
+        kind: 'message',
+        agentId: r.agent_id,
+        agentName: params.agentNamesById.get(r.agent_id) ?? r.agent_id,
+        entryId: r.entry_id,
+        seq: r.seq,
+        role: r.role === 'user' ? 'user' : 'assistant',
+        snippet,
+        matchStart,
+        matchEnd,
+        timestamp: r.timestamp_ms,
+        timestampMs: r.timestamp_ms,
+      });
+    }
+
+    const offset = Math.max(0, params.cursorOffset);
+    const page = hits.slice(offset, offset + params.limit);
+    const hasMore = offset + params.limit < hits.length;
+    const nextCursor = hasMore ? String(offset + params.limit) : undefined;
+    const nextBeforeSeq = hasMore && page.length > 0 ? page[page.length - 1]!.seq : undefined;
+
+    return {
+      matches: page,
+      ...(nextCursor ? { nextCursor } : {}),
+      ...(scannedUntilMs !== undefined ? { scannedUntilMs } : {}),
+      isComplete: !hasMore,
+      ...(nextBeforeSeq !== undefined ? { nextBeforeSeq } : {}),
+    };
+  }
+}

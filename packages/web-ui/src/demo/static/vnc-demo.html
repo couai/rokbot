@@ -1,0 +1,379 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>boxd Cloud Computer Preview</title>
+  <style>
+    :root {
+      --bg-a: #10203a;
+      --bg-b: #1e3a5f;
+      --bg-c: #0b1322;
+      --panel: rgba(15, 23, 42, 0.78);
+      --win: #111827;
+      --win-bar: #1f2937;
+      --win-border: rgba(255, 255, 255, 0.14);
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --green: #34d399;
+      --blue: #38bdf8;
+      --amber: #fbbf24;
+    }
+    html[data-theme="light"] {
+      --bg-a: #cfe4ff;
+      --bg-b: #e2eeff;
+      --bg-c: #b6d3f8;
+      --panel: rgba(255, 255, 255, 0.82);
+      --win: #ffffff;
+      --win-bar: #f1f5f9;
+      --win-border: rgba(15, 23, 42, 0.12);
+      --text: #0f172a;
+      --muted: #475569;
+      --green: #059669;
+      --blue: #0284c7;
+      --amber: #d97706;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%; height: 100%; overflow: hidden;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
+      color: var(--text);
+      background:
+        radial-gradient(circle at 20% 20%, rgba(56, 189, 248, 0.35), transparent 45%),
+        radial-gradient(circle at 80% 75%, rgba(16, 185, 129, 0.25), transparent 45%),
+        linear-gradient(135deg, var(--bg-a), var(--bg-b) 52%, var(--bg-c));
+    }
+    .topbar {
+      height: 28px;
+      padding: 0 12px;
+      background: var(--panel);
+      backdrop-filter: blur(12px);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11px;
+      border-bottom: 1px solid var(--win-border);
+    }
+    .topbar-left, .topbar-right { display: flex; align-items: center; gap: 10px; }
+    .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--green); box-shadow: 0 0 8px var(--green); }
+    .desktop {
+      position: relative;
+      height: calc(100% - 28px - 56px);
+      padding: 18px;
+      display: grid;
+      grid-template-columns: 1.3fr 1fr;
+      gap: 14px;
+      align-items: stretch;
+    }
+    @media (max-width: 640px) {
+      .desktop { grid-template-columns: 1fr; overflow: auto; }
+      .browser-win { display: none; }
+    }
+    .window {
+      background: var(--win);
+      border: 1px solid var(--win-border);
+      border-radius: 12px;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+      box-shadow: 0 18px 44px rgba(0, 0, 0, 0.28);
+      min-height: 0;
+    }
+    .win-bar {
+      height: 32px;
+      padding: 0 10px;
+      background: var(--win-bar);
+      border-bottom: 1px solid var(--win-border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--muted);
+    }
+    .win-dots { display: flex; gap: 6px; }
+    .win-dots span { width: 10px; height: 10px; border-radius: 50%; }
+    .win-dots .r { background: #ef4444; }
+    .win-dots .y { background: #f59e0b; }
+    .win-dots .g { background: #22c55e; }
+    .term-body {
+      flex: 1;
+      padding: 12px;
+      font-family: "SF Mono", ui-monospace, Menlo, Consolas, monospace;
+      font-size: 11.5px;
+      line-height: 1.6;
+      overflow-y: auto;
+      background: #0b1120;
+      color: #e2e8f0;
+    }
+    .prompt { color: #34d399; }
+    .cmd { color: #f8fafc; }
+    .dim { color: #94a3b8; }
+    .ok { color: #4ade80; }
+    .warn { color: #fbbf24; }
+    .term-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      padding: 8px 10px;
+      background: var(--win-bar);
+      border-top: 1px solid var(--win-border);
+    }
+    .term-btn {
+      font: 500 11px -apple-system, BlinkMacSystemFont, sans-serif;
+      padding: 4px 9px;
+      border-radius: 999px;
+      border: 1px solid var(--win-border);
+      background: var(--win);
+      color: var(--text);
+      cursor: pointer;
+    }
+    .term-btn:hover { border-color: var(--blue); color: var(--blue); }
+    .browser-url {
+      flex: 1;
+      margin: 0 10px;
+      padding: 3px 10px;
+      border-radius: 999px;
+      background: var(--win);
+      border: 1px solid var(--win-border);
+      font-size: 10.5px;
+      font-weight: 400;
+      color: var(--muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .browser-body {
+      flex: 1;
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      overflow: auto;
+    }
+    .card {
+      border: 1px solid var(--win-border);
+      border-radius: 10px;
+      padding: 10px 12px;
+      background: color-mix(in srgb, var(--win-bar) 55%, transparent);
+    }
+    .card-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12px;
+      margin-bottom: 4px;
+    }
+    .badge {
+      padding: 2px 7px;
+      border-radius: 999px;
+      font-size: 10px;
+      font-weight: 600;
+      color: var(--green);
+      background: color-mix(in srgb, var(--green) 16%, transparent);
+    }
+    .bar-track { height: 6px; border-radius: 999px; background: var(--win-border); overflow: hidden; margin-top: 6px; }
+    .bar-fill { height: 100%; border-radius: 999px; background: linear-gradient(90deg, var(--blue), var(--green)); }
+    .dock {
+      position: fixed;
+      bottom: 8px;
+      left: 50%;
+      transform: translateX(-50%);
+      height: 40px;
+      padding: 0 12px;
+      border-radius: 14px;
+      background: var(--panel);
+      backdrop-filter: blur(14px);
+      border: 1px solid var(--win-border);
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 18px;
+    }
+    .dock-item {
+      width: 28px; height: 28px;
+      border-radius: 8px;
+      display: grid; place-items: center;
+      font-size: 13px; font-weight: 700;
+      background: color-mix(in srgb, var(--text) 10%, transparent);
+    }
+    .cursor {
+      position: fixed;
+      width: 14px; height: 14px;
+      border-radius: 50% 50% 50% 0;
+      background: #38bdf8;
+      border: 2px solid #fff;
+      transform: rotate(-45deg);
+      pointer-events: none;
+      box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
+      transition: left 1.1s cubic-bezier(0.22, 1, 0.36, 1), top 1.1s cubic-bezier(0.22, 1, 0.36, 1);
+      left: 62%;
+      top: 44%;
+    }
+    .cursor-label {
+      position: fixed;
+      transform: translate(14px, 14px);
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: #0284c7;
+      color: #fff;
+      font-size: 10px;
+      font-weight: 600;
+      pointer-events: none;
+      transition: left 1.1s cubic-bezier(0.22, 1, 0.36, 1), top 1.1s cubic-bezier(0.22, 1, 0.36, 1);
+      left: 62%;
+      top: 44%;
+    }
+  </style>
+</head>
+<body>
+  <div class="topbar">
+    <div class="topbar-left">
+      <span class="dot"></span>
+      <strong id="hostTitle">boxd-ubuntu-24.04 · Atlas Sandbox</strong>
+    </div>
+    <div class="topbar-right">
+      <span>Tailcat P2P 18ms</span>
+      <span id="clock">03:32</span>
+    </div>
+  </div>
+
+  <div class="desktop">
+    <div class="window">
+      <div class="win-bar">
+        <div class="win-dots"><span class="r"></span><span class="y"></span><span class="g"></span></div>
+        <span>atlas@boxd:~/rokbot</span>
+        <span>bash</span>
+      </div>
+      <div class="term-body" id="term"></div>
+      <div class="term-actions">
+        <button class="term-btn" type="button" data-cmd="ps">docker compose ps</button>
+        <button class="term-btn" type="button" data-cmd="smoke">./scripts/smoke-check.sh</button>
+        <button class="term-btn" type="button" data-cmd="mem">free -h &amp;&amp; df -h /</button>
+        <button class="term-btn" type="button" data-cmd="clear">clear</button>
+      </div>
+    </div>
+
+    <div class="window browser-win">
+      <div class="win-bar">
+        <div class="win-dots"><span class="r"></span><span class="y"></span><span class="g"></span></div>
+        <div class="browser-url">http://127.0.0.1:18081/health</div>
+        <span>Chromium</span>
+      </div>
+      <div class="browser-body">
+        <div class="card">
+          <div class="card-row"><strong id="c1Title">Host Health</strong><span class="badge">200 OK</span></div>
+          <div style="font-size:11.5px;color:var(--muted)" id="c1Sub">rokbot-host v0.1.13 · SSE connected · Tailcat ready</div>
+        </div>
+        <div class="card">
+          <div class="card-row"><strong id="c2Title">CPU / Memory</strong><span style="font-size:11px;color:var(--muted)">2 vCPU · 4 GB</span></div>
+          <div class="bar-track"><div class="bar-fill" style="width:34%"></div></div>
+          <div style="font-size:10.5px;color:var(--muted);margin-top:4px" id="c2Sub">Memory 1.3 / 4.0 GB · Disk 6.8 / 40 GB</div>
+        </div>
+        <div class="card">
+          <div class="card-row"><strong id="c3Title">Sandbox Isolation</strong><span class="badge" id="c3Badge">Active</span></div>
+          <div style="font-size:11px;color:var(--muted)" id="c3Sub">Separate filesystem, Chromium profile &amp; approval-gated shell</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="dock" aria-hidden="true">
+    <div class="dock-item" style="background:#2563eb;color:#fff">&gt;_</div>
+    <div class="dock-item" style="background:#10b981;color:#fff">C</div>
+    <div class="dock-item" style="background:#f59e0b;color:#fff">F</div>
+    <div class="dock-item" style="background:#8b5cf6;color:#fff">R</div>
+  </div>
+
+  <div class="cursor" id="cursor"></div>
+  <div class="cursor-label" id="cursorLabel">Atlas</div>
+
+  <script>
+    (function () {
+      var params = new URLSearchParams(window.location.search);
+      var isEn = /^en/i.test(params.get('lang') || '');
+      var theme = params.get('theme') === 'light' ? 'light' : 'dark';
+      document.documentElement.setAttribute('data-theme', theme);
+      if (isEn) {
+        document.documentElement.lang = 'en';
+        document.getElementById('c1Title').textContent = 'Host Health';
+        document.getElementById('c3Title').textContent = 'Sandbox Isolation';
+        document.getElementById('c3Badge').textContent = 'Active';
+        document.getElementById('c3Sub').textContent = 'Isolated filesystem, Chromium profile & approval-gated shell';
+      } else {
+        document.getElementById('c1Title').textContent = 'Host 健康状态';
+        document.getElementById('c2Title').textContent = 'CPU / 内存';
+        document.getElementById('c2Sub').textContent = '内存 1.3 / 4.0 GB · 磁盘 6.8 / 40 GB';
+        document.getElementById('c3Title').textContent = '沙箱安全隔离';
+        document.getElementById('c3Badge').textContent = '已启用';
+        document.getElementById('c3Sub').textContent = '独立文件系统、Chromium 会话与命令审批保护';
+      }
+
+      var term = document.getElementById('term');
+      var outputs = {
+        ps: [
+          '<span class="prompt">atlas@boxd</span>:<span class="dim">~/rokbot</span>$ <span class="cmd">docker compose -f box/docker-compose.yml ps</span>',
+          '<span class="ok">NAME            STATUS                   PORTS</span>',
+          'rokbot-host     Up 4 days (healthy)      127.0.0.1:18081->18081/tcp',
+          'rokbot-boxd     Up 4 days (healthy)      5900/tcp, 6080/tcp',
+          'rokbot-tailcat  Up 4 days (P2P 18ms)     udp/41641'
+        ],
+        smoke: [
+          '<span class="prompt">atlas@boxd</span>:<span class="dim">~/rokbot</span>$ <span class="cmd">./scripts/smoke-check.sh</span>',
+          '<span class="ok">[PASS]</span> /health -> 200 OK (v0.1.13)',
+          '<span class="ok">[PASS]</span> /local/plugins/runtime -> 2 workbench tabs active',
+          '<span class="ok">[PASS]</span> boxd VNC stream -> 60fps H264/WebP ready',
+          '<span class="ok">[PASS]</span> All 4 smoke checks passed in 1.4s'
+        ],
+        mem: [
+          '<span class="prompt">atlas@boxd</span>:<span class="dim">~/rokbot</span>$ <span class="cmd">free -h &amp;&amp; df -h /</span>',
+          '              total   used   free   available',
+          'Mem:          4.0Gi  1.3Gi  1.8Gi   2.7Gi',
+          '/dev/vda1      40G   6.8G    33G    17%  /'
+        ]
+      };
+      function appendLines(lines) {
+        lines.forEach(function (html) {
+          var div = document.createElement('div');
+          div.innerHTML = html;
+          term.appendChild(div);
+        });
+        term.scrollTop = term.scrollHeight;
+      }
+      appendLines(outputs.ps);
+      appendLines(['<span class="dim">' + (isEn ? '# Demo interactive sandbox — click any command below' : '# 拟真沙箱桌面 — 点击下方按钮体验命令输出') + '</span>']);
+
+      document.querySelectorAll('.term-btn').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var cmd = btn.getAttribute('data-cmd');
+          if (cmd === 'clear') { term.innerHTML = ''; return; }
+          if (outputs[cmd]) appendLines(outputs[cmd]);
+        });
+      });
+
+      function tickClock() {
+        var now = new Date();
+        document.getElementById('clock').textContent =
+          String(now.getHours()).padStart(2, '0') + ':' + String(now.getMinutes()).padStart(2, '0');
+      }
+      tickClock();
+      setInterval(tickClock, 15000);
+
+      var points = [
+        [24, 34], [58, 42], [72, 26], [36, 62], [65, 58]
+      ];
+      var idx = 0;
+      var cursor = document.getElementById('cursor');
+      var label = document.getElementById('cursorLabel');
+      setInterval(function () {
+        idx = (idx + 1) % points.length;
+        var p = points[idx];
+        cursor.style.left = p[0] + '%';
+        cursor.style.top = p[1] + '%';
+        label.style.left = p[0] + '%';
+        label.style.top = p[1] + '%';
+      }, 2600);
+    })();
+  </script>
+</body>
+</html>

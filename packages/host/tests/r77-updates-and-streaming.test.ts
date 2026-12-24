@@ -1,0 +1,266 @@
+import http from 'node:http';
+import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import zlib from 'node:zlib';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { HostServer } from '../src/server/app.js';
+
+function makeTarHeader(name: string, size: number, typeFlag = '0'): Buffer {
+  const hdr = Buffer.alloc(512, 0);
+  hdr.write(name, 0, Math.min(name.length, 100), 'utf8');
+  hdr.write('0000755\0', 100, 'ascii');
+  hdr.write('0000000\0', 108, 'ascii');
+  hdr.write('0000000\0', 116, 'ascii');
+  hdr.write(`${size.toString(8).padStart(11, '0')}\0`, 124, 'ascii');
+  hdr.write(`${Math.floor(Date.now() / 1000).toString(8).padStart(11, '0')}\0`, 136, 'ascii');
+  hdr.write('        ', 148, 'ascii');
+  hdr.write(typeFlag, 156, 'ascii');
+  hdr.write('ustar\0', 257, 'ascii');
+  hdr.write('00', 263, 'ascii');
+  let sum = 0;
+  for (let i = 0; i < 512; i++) sum += hdr[i]!;
+  hdr.write(`${sum.toString(8).padStart(6, '0')}\0 `, 148, 'ascii');
+  return hdr;
+}
+
+function buildTarGz(files: Record<string, string>): Buffer {
+  const chunks: Buffer[] = [];
+  for (const [name, content] of Object.entries(files)) {
+    const body = Buffer.from(content, 'utf8');
+    chunks.push(makeTarHeader(name, body.length, '0'));
+    chunks.push(body);
+    const pad = (512 - (body.length % 512)) % 512;
+    if (pad > 0) chunks.push(Buffer.alloc(pad, 0));
+  }
+  chunks.push(Buffer.alloc(1024, 0));
+  return zlib.gzipSync(Buffer.concat(chunks));
+}
+
+const cleanups: Array<() => Promise<void>> = [];
+
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    await cleanups.pop()!();
+  }
+});
+
+describe('R77: streamingReplies default OFF, seamless Host self-update, and remote desktop update center', () => {
+  it('defaults streamingReplies to false and allows users to toggle it on', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-r77-stream-'));
+    const server = new HostServer({ dataDir: dir, port: 0, forceDemoLlm: true });
+    await server.start(false);
+    cleanups.push(async () => {
+      await server.stop();
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+
+    const admin = server.auth.setupFirstRun({ username: 'admin', displayName: 'Admin', password: 'password123' });
+    const initial = server.db.getHostSettings(admin.id);
+    expect(initial.streamingReplies).toBe(false);
+
+    const updated = server.db.setHostSettings(admin.id, 'admin', { streamingReplies: true });
+    expect(updated.settings.streamingReplies).toBe(true);
+    expect(updated.userScopedOnly).toBe(true);
+
+    // Buffered non-streaming path: run a prompt and verify no partial streaming=true assistant entries emitted
+    server.db.setHostSettings(admin.id, 'admin', { streamingReplies: false });
+    const streamedAssistantSnapshots: boolean[] = [];
+    const origPublish = server.bus.publish.bind(server.bus);
+    const spy = vi.spyOn(server.bus, 'publish').mockImplementation((channel, payload, scope) => {
+      if (channel === 'transcript') {
+        const p = payload as { entry?: { kind?: string; streaming?: boolean; isStreaming?: boolean; role?: string } };
+        if (p.entry?.kind === 'send-message' && p.entry.role !== 'user') {
+          streamedAssistantSnapshots.push(Boolean(p.entry.streaming || p.entry.isStreaming));
+        }
+      }
+      return origPublish(channel, payload, scope);
+    });
+    try {
+      server.kernel.sendPrompt({
+        agentId: 'main',
+        userId: admin.id,
+        clientNonce: `r77-${Date.now()}`,
+        prompt: 'hello buffered',
+      });
+      await new Promise<void>((resolve) => {
+        const deadline = Date.now() + 4000;
+        const tick = () => {
+          if (streamedAssistantSnapshots.length > 0 || Date.now() > deadline) {
+            resolve();
+            return;
+          }
+          setTimeout(tick, 40);
+        };
+        tick();
+      });
+      expect(streamedAssistantSnapshots.length).toBeGreaterThan(0);
+      expect(streamedAssistantSnapshots.every((v) => v === false)).toBe(true);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('supports admin-only Host self-update, overview, and remote desktop update command lifecycle', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-r77-upd-'));
+    const installDir = path.join(dir, 'host-install');
+    fs.mkdirSync(path.join(installDir, 'dist'), { recursive: true });
+    fs.writeFileSync(path.join(installDir, 'dist', 'cli.standalone.mjs'), '// old host\n');
+    fs.writeFileSync(path.join(installDir, 'package.json'), JSON.stringify({ name: '@rokbot/host', version: '0.1.0', dependencies: {} }));
+
+    const sentinelDataFile = path.join(dir, 'keep-me.txt');
+    fs.writeFileSync(sentinelDataFile, 'preserve-data');
+
+    const bundle = buildTarGz({
+      'rokbot-host-v9.9.9/dist/cli.standalone.mjs': '// new host 9.9.9\n',
+      'rokbot-host-v9.9.9/package.json': JSON.stringify({ name: '@rokbot/host', version: '9.9.9', dependencies: {} }),
+      'rokbot-host-v9.9.9/web-dist/index.html': '<html><body>web 9.9.9</body></html>',
+    });
+    const bundleSha = createHash('sha256').update(bundle).digest('hex');
+
+    let upstreamBase = '';
+    const upstream = http.createServer((req, res) => {
+      const u = new URL(req.url || '/', 'http://127.0.0.1');
+      if (u.pathname === '/host.json') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          ok: true,
+          version: '9.9.9',
+          versionName: '9.9.9',
+          sha256: bundleSha,
+          downloadUrl: `${upstreamBase}/rokbot-host-v9.9.9.tar.gz`,
+          releaseNotes: 'Seamless Host 9.9.9',
+        }));
+        return;
+      }
+      if (u.pathname === '/rokbot-host-v9.9.9.tar.gz') {
+        res.writeHead(200, { 'Content-Type': 'application/gzip' });
+        res.end(bundle);
+        return;
+      }
+      if (u.pathname === '/win.json') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, version: '2.0.0', versionName: '2.0.0', downloadUrl: `${upstreamBase}/win.exe` }));
+        return;
+      }
+      if (u.pathname === '/web.json') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, version: '9.9.9', versionName: '9.9.9', downloadUrl: `${upstreamBase}/web.tar.gz` }));
+        return;
+      }
+      res.writeHead(404);
+      res.end('not found');
+    });
+    await new Promise<void>((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+    const uAddr = upstream.address() as { port: number };
+    upstreamBase = `http://127.0.0.1:${uAddr.port}`;
+
+    let restartCalledWith: { version: string; previousVersion: string | null; installDir: string } | null = null;
+    process.env.ROKBOT_HOST_INSTALL_DIR = installDir;
+
+    const server = new HostServer({
+      dataDir: dir,
+      port: 0,
+      forceDemoLlm: true,
+      allowPrivateUpdateUpstream: true,
+      onHostUpdatedRestart: (info) => {
+        restartCalledWith = info;
+      },
+    });
+    await server.start(false);
+    cleanups.push(async () => {
+      delete process.env.ROKBOT_HOST_INSTALL_DIR;
+      await server.stop();
+      await new Promise<void>((resolve) => upstream.close(() => resolve()));
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+
+    const adminUser = server.auth.createUser({ username: 'admin', displayName: 'Admin', password: 'password123', role: 'admin' });
+    const memberUser = server.auth.createUser({ username: 'mem', displayName: 'Member', password: 'password123', role: 'member' });
+    const adminLogin = server.auth.login(
+      { deviceName: 'adm', platform: 'web', username: adminUser.username, password: 'password123' },
+      server.url,
+      '127.0.0.1',
+    );
+    const memberLogin = server.auth.login(
+      { deviceName: 'mem', platform: 'web', username: memberUser.username, password: 'password123' },
+      server.url,
+      '127.0.0.1',
+    );
+
+    const req = async (method: string, urlPath: string, token: string, body?: unknown) => {
+      const r = await fetch(`${server.url}${urlPath}`, {
+        method,
+        headers: {
+          Authorization: `Bearer ${token}`,
+          ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+        },
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+      });
+      return { status: r.status, body: (await r.json()) as Record<string, any> };
+    };
+
+    server.updates.updateConfig({ upstreamBaseUrl: upstreamBase });
+
+    // Register a desktop computer
+    const reg = await req('POST', '/local/computers/register', adminLogin.token, {
+      id: 'pc-win-1',
+      label: 'Office PC',
+      platform: 'win32',
+      appVersion: '1.0.0',
+      updateChannel: 'update',
+    });
+    expect(reg.status).toBe(201);
+    expect(reg.body.computer.appVersion).toBe('1.0.0');
+
+    // Member is blocked (403)
+    expect((await req('GET', '/local/updates/overview', memberLogin.token)).status).toBe(403);
+    expect((await req('POST', '/local/updates/apply-host', memberLogin.token)).status).toBe(403);
+    expect((await req('POST', '/local/updates/computers/pc-win-1/apply', memberLogin.token)).status).toBe(403);
+
+    // Admin overview includes host, web, and registered desktop
+    const ov = await req('GET', '/local/updates/overview?refresh=1', adminLogin.token);
+    expect(ov.status).toBe(200);
+    expect(ov.body.host.latestVersion).toBe('9.9.9');
+    expect(ov.body.host.updateAvailable).toBe(true);
+    expect(ov.body.computers.find((c: any) => c.id === 'pc-win-1').latestVersion).toBe('2.0.0');
+    expect(ov.body.computers.find((c: any) => c.id === 'pc-win-1').updateAvailable).toBe(true);
+
+    // Admin triggers remote desktop update -> pending -> status progress -> completed on re-register
+    const trig = await req('POST', '/local/updates/computers/pc-win-1/apply', adminLogin.token, { autoRestart: true });
+    expect(trig.status).toBe(200);
+    expect(trig.body.command.autoRestart).toBe(true);
+
+    const pend = await req('GET', '/local/updates/computers/pc-win-1/pending', adminLogin.token);
+    expect(pend.status).toBe(200);
+    expect(pend.body.command.commandId).toBe(trig.body.command.commandId);
+
+    const stat = await req('POST', '/local/updates/computers/pc-win-1/status', adminLogin.token, {
+      state: 'downloading',
+      progress: 45,
+    });
+    expect(stat.status).toBe(200);
+    expect(stat.body.computer.updateProgress).toBe(45);
+
+    const rereg = await req('POST', '/local/computers/register', adminLogin.token, {
+      id: 'pc-win-1',
+      label: 'Office PC',
+      platform: 'win32',
+      appVersion: '2.0.0',
+    });
+    expect(rereg.body.computer.updateState).toBe('up_to_date');
+
+    // Admin triggers seamless Host self-update
+    const hostUpd = await req('POST', '/local/updates/apply-host', adminLogin.token, {});
+    expect(hostUpd.status).toBe(200);
+    expect(hostUpd.body.version).toBe('9.9.9');
+    expect(hostUpd.body.webUpdated).toBe(true);
+    expect(hostUpd.body.seamless).toBe(true);
+    expect(fs.readFileSync(path.join(installDir, 'dist', 'cli.standalone.mjs'), 'utf8')).toContain('9.9.9');
+    expect(fs.readFileSync(sentinelDataFile, 'utf8')).toBe('preserve-data');
+
+    await new Promise((r) => setTimeout(r, 450));
+    expect(restartCalledWith?.version).toBe('9.9.9');
+  });
+});

@@ -1,152 +1,553 @@
-# 推送 vYYYY.MM.DD(.N) 标签时生成 GitHub Release。
-#
-# 附件只有 RokBot 自己的补丁内容（补丁器与配方源码包、各平台 *.patch.json 清单、SHA256SUMS.txt），
-# 由 scripts/release/gh-release.mjs 生成和上传。CI 会尝试用官方原版重新打补丁，只为得到 *.patch.json；
-# 打完补丁的完整安装包含上游 Grok Bot 闭源二进制，绝不离开 runner，也不会作为附件上传。
-# 某个平台构建失败不影响发布，Release 仍会附上源码包和其余平台的清单。
-#
-# 推送到 main（只在补丁器 / 发布脚本 / 更新说明变动时）或手动 workflow_dispatch 时，跑同样的打补丁与
-# 发布流程做校验，但 Release 步骤只以 --dry-run 演练最近的 v20* 标签，不创建、不修改任何 Release 或附件。
-#
-# 标签触发的 Release 以「标签里的更新说明」为准（带「第N版」的说明在该标签的提交里）。
-# 如需人工整理正文或补齐附件后再发布，可设置仓库变量 ROKBOT_CI_RELEASE=0：CI 仍会校验各平台 patch.json，
-# 但不再创建或修改 Release，由本地 scripts/release/gh-release.mjs 负责发布。CI 用 --app-version（默认
-# ROKBOT_DESKTOP_APP_VERSION）重打补丁生成的清单版本号与该标签实际发布的版本号不一致，直接上传会覆盖
-# 真实清单，所以默认关闭上传。
-#
-# 可选仓库变量 ROKBOT_CI_RELEASE：设为 0 时标签触发的 CI 不碰 Release（默认 1）。
-#
-# 可选仓库变量 ROKBOT_DESKTOP_APP_VERSION：桌面端对外版本号（传给各补丁器的 --app-version）。
-name: Release
+name: Release (Multi-Platform Full Installers)
 
 on:
   push:
     tags:
-      - 'v20*'
-    branches:
-      - main
-    paths:
-      - 'windows/patchers/**'
-      - 'mac/patchers/**'
-      - 'mac/clients/**'
-      - 'linux/patchers/**'
-      - 'scripts/release/**'
-      - 'docs/releases/**'
-      - '.github/workflows/release.yml'
+      - 'v*'
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag (e.g. v0.1.13). Defaults to v<desktop version>.'
+        required: false
+        type: string
+      platforms:
+        description: 'Which platform groups to build'
+        required: false
+        type: choice
+        default: all
+        options:
+          - all
+          - desktop
+          - mobile
+          - web-host
+      prerelease:
+        description: 'Mark GitHub Release as prerelease'
+        required: false
+        type: boolean
+        default: false
+      draft:
+        description: 'Create GitHub Release as draft'
+        required: false
+        type: boolean
+        default: false
+      create_release:
+        description: 'Create/update GitHub Release with all installers attached'
+        required: false
+        type: boolean
+        default: true
+      publish_cf_r2:
+        description: 'Also publish artifacts & delta manifests to Cloudflare R2 (requires secrets)'
+        required: false
+        type: boolean
+        default: false
+      release_notes:
+        description: 'Optional bilingual release notes summary'
+        required: false
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref_name }}
+  group: release-${{ github.event.inputs.release_tag || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
-  manifests:
-    name: patch.json (${{ matrix.name }})
+  prepare:
+    name: Resolve versions & target matrix
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      desktop_version: ${{ steps.meta.outputs.desktop_version }}
+      web_version: ${{ steps.meta.outputs.web_version }}
+      host_version: ${{ steps.meta.outputs.host_version }}
+      android_version: ${{ steps.meta.outputs.android_version }}
+      android_code: ${{ steps.meta.outputs.android_code }}
+      ios_version: ${{ steps.meta.outputs.ios_version }}
+      ios_build: ${{ steps.meta.outputs.ios_build }}
+      build_web_host: ${{ steps.meta.outputs.build_web_host }}
+      build_desktop: ${{ steps.meta.outputs.build_desktop }}
+      build_mobile: ${{ steps.meta.outputs.build_mobile }}
+      create_release: ${{ steps.meta.outputs.create_release }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ github.event.inputs.release_tag }}
+          INPUT_PLATFORMS: ${{ github.event.inputs.platforms }}
+          INPUT_CREATE: ${{ github.event.inputs.create_release }}
+        run: |
+          set -euo pipefail
+          DESKTOP_VER="$(node -p "require('./desktop/package.json').version")"
+          WEB_VER="$(node -p "require('./packages/web-ui/package.json').version")"
+          HOST_VER="$(node -p "require('./packages/host/package.json').version")"
+          ANDROID_VER="$(grep -oE 'versionName\s*=\s*"[^"]+"' android/app/build.gradle.kts | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')"
+          ANDROID_CODE="$(grep -oE 'versionCode\s*=\s*[0-9]+' android/app/build.gradle.kts | head -n 1 | grep -oE '[0-9]+')"
+          IOS_VER="$(python3 -c "import plistlib; print(plistlib.load(open('ios/App/Info.plist','rb'))['CFBundleShortVersionString'])")"
+          IOS_BUILD="$(python3 -c "import plistlib; print(plistlib.load(open('ios/App/Info.plist','rb'))['CFBundleVersion'])")"
+
+          if [ "$EVENT_NAME" = "push" ]; then
+            TAG="$REF_NAME"
+            PLATFORMS="all"
+            CREATE_REL="true"
+          else
+            TAG="${INPUT_TAG:-v${DESKTOP_VER}}"
+            PLATFORMS="${INPUT_PLATFORMS:-all}"
+            CREATE_REL="${INPUT_CREATE:-true}"
+          fi
+
+          BUILD_WEB_HOST="false"
+          BUILD_DESKTOP="false"
+          BUILD_MOBILE="false"
+          case "$PLATFORMS" in
+            all) BUILD_WEB_HOST="true"; BUILD_DESKTOP="true"; BUILD_MOBILE="true" ;;
+            desktop) BUILD_DESKTOP="true" ;;
+            mobile) BUILD_MOBILE="true" ;;
+            web-host) BUILD_WEB_HOST="true" ;;
+          esac
+
+          {
+            echo "tag=$TAG"
+            echo "desktop_version=$DESKTOP_VER"
+            echo "web_version=$WEB_VER"
+            echo "host_version=$HOST_VER"
+            echo "android_version=$ANDROID_VER"
+            echo "android_code=$ANDROID_CODE"
+            echo "ios_version=$IOS_VER"
+            echo "ios_build=$IOS_BUILD"
+            echo "build_web_host=$BUILD_WEB_HOST"
+            echo "build_desktop=$BUILD_DESKTOP"
+            echo "build_mobile=$BUILD_MOBILE"
+            echo "create_release=$CREATE_REL"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Release tag: $TAG (platforms=$PLATFORMS, desktop=$DESKTOP_VER, web=$WEB_VER, host=$HOST_VER, android=$ANDROID_VER/$ANDROID_CODE, ios=$IOS_VER/$IOS_BUILD)"
+
+  web-and-host:
+    name: Web UI, Host & Box bundles
+    needs: prepare
+    if: needs.prepare.outputs.build_web_host == 'true'
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.16.1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Build & test protocol, tokens, host, and web-ui
+        run: |
+          set -euo pipefail
+          pnpm --filter @rokbot/protocol build && pnpm --filter @rokbot/protocol test
+          pnpm --filter @rokbot/design-tokens build
+          pnpm --filter @rokbot/host build && pnpm --filter @rokbot/host test
+          pnpm --filter @rokbot/web-ui build && pnpm --filter @rokbot/web-ui test
+      - name: Package complete Web UI, Host & Box archives
+        env:
+          WEB_VER: ${{ needs.prepare.outputs.web_version }}
+          HOST_VER: ${{ needs.prepare.outputs.host_version }}
+        run: |
+          set -euo pipefail
+          mkdir -p out-artifacts
+          tar -czf "out-artifacts/rokbot-web-v${WEB_VER}.tar.gz" -C packages/web-ui/dist .
+          tar -czf "out-artifacts/rokbot-host-v${HOST_VER}.tar.gz" \
+            --exclude='node_modules' \
+            --exclude='.data' \
+            -C packages/host package.json dist locales README.md
+          tar -czf "out-artifacts/rokbot-box-v${HOST_VER}.tar.gz" \
+            --exclude='node_modules' \
+            -C box .
+          ls -lh out-artifacts/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-web-host
+          path: out-artifacts/*
+          if-no-files-found: error
+          retention-days: 14
+
+  desktop-windows:
+    name: Windows Desktop (x64 NSIS + ZIP)
+    needs: prepare
+    if: needs.prepare.outputs.build_desktop == 'true'
+    runs-on: windows-latest
+    continue-on-error: true
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.16.1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Build protocol, design-tokens, web-ui & desktop main bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm --filter @rokbot/protocol build
+          pnpm --filter @rokbot/design-tokens build
+          pnpm --filter @rokbot/web-ui build
+          cd desktop
+          ROKBOT_BUILD_TARGET=win node scripts/build.mjs --release
+      - name: Package Windows NSIS installer & portable ZIP
+        shell: bash
+        env:
+          CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
+          DESKTOP_VER: ${{ needs.prepare.outputs.desktop_version }}
+        run: |
+          set -euo pipefail
+          cd desktop
+          EXTRA=()
+          if [ -z "${CSC_LINK:-}" ]; then
+            echo "No WIN_CSC_LINK secret configured; packaging unsigned Windows installers with embedded icon."
+            export CSC_IDENTITY_AUTO_DISCOVERY=false
+          fi
+          npx electron-builder --config electron-builder.yml --win nsis zip --x64 "${EXTRA[@]}"
+          mkdir -p ../out-artifacts
+          for f in release/*setup*.exe release/*Setup*.exe; do
+            if [ -f "$f" ]; then
+              cp -f "$f" "../out-artifacts/RokBot-win-x64-v${DESKTOP_VER}-setup.exe"
+              break
+            fi
+          done
+          for f in release/*win*.zip release/*.zip; do
+            if [ -f "$f" ]; then
+              cp -f "$f" "../out-artifacts/RokBot-win-x64-v${DESKTOP_VER}.zip"
+              break
+            fi
+          done
+          if [ -f "release/win-unpacked/resources/app.asar" ]; then
+            gzip -9 -c "release/win-unpacked/resources/app.asar" > "../out-artifacts/RokBot-win-x64-v${DESKTOP_VER}-app.asar.gz"
+          fi
+          ls -lh ../out-artifacts/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-x64
+          path: out-artifacts/*
+          if-no-files-found: error
+          retention-days: 14
+
+  desktop-macos:
+    name: macOS Desktop (${{ matrix.arch }})
+    needs: prepare
+    if: needs.prepare.outputs.build_desktop == 'true'
+    runs-on: macos-15
+    continue-on-error: true
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name: linux-x64
-            os: ubuntu-latest
-            patch: node linux/patchers/desktop/patch.mjs --arch x64 --output "$OUT"
-          - name: linux-arm64
-            os: ubuntu-latest
-            patch: node linux/patchers/desktop/patch.mjs --arch arm64 --output "$OUT"
-          - name: windows
-            os: windows-latest
-            patch: node windows/patchers/desktop/patch.mjs --no-installer --output "$OUT"
-          - name: mac
-            os: macos-latest
-            patch: node mac/patchers/desktop/patch.mjs --output "$OUT/RokBot.app" --backup "$RUNNER_TEMP/backup/RokBot.app"
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
-    continue-on-error: true
+        arch: [arm64, x64]
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
         with:
-          persist-credentials: false
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+          version: 12.16.1
+      - uses: actions/setup-node@v4
         with:
-          node-version: '22'
-          package-manager-cache: false
-      - name: 用官方原版打补丁（仅为生成 patch.json）
-        shell: bash
-        env:
-          APP_VERSION: ${{ vars.ROKBOT_DESKTOP_APP_VERSION }}
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Build protocol, design-tokens & web-ui
         run: |
           set -euo pipefail
-          export OUT="$RUNNER_TEMP/out"
-          mkdir -p "$OUT"
-          extra=()
-          if [ -n "${APP_VERSION:-}" ]; then extra+=(--app-version "$APP_VERSION"); fi
-          ${{ matrix.patch }} ${extra[@]+"${extra[@]}"}
-      - name: 只收集 patch.json
+          pnpm --filter @rokbot/protocol build
+          pnpm --filter @rokbot/design-tokens build
+          pnpm --filter @rokbot/web-ui build
+      - name: Package macOS DMG & ZIP
         shell: bash
+        env:
+          ARCH: ${{ matrix.arch }}
+          DESKTOP_VER: ${{ needs.prepare.outputs.desktop_version }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_API_PRIVATE_KEY: ${{ secrets.APPLE_API_PRIVATE_KEY }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
-          node -e '
-            const fs = require("fs"), path = require("path");
-            const [from, to] = process.argv.slice(1);
-            fs.mkdirSync(to, { recursive: true });
-            const found = fs.readdirSync(from).filter((n) => n.endsWith(".patch.json"));
-            for (const n of found) { fs.copyFileSync(path.join(from, n), path.join(to, n)); console.log(n); }
-            if (!found.length) { console.error("没有生成 patch.json"); process.exit(1); }
-          ' "$RUNNER_TEMP/out" "$RUNNER_TEMP/manifests"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+          set -euo pipefail
+          mkdir -p out-artifacts
+          if [ -n "${APPLE_CERTIFICATE:-}" ] && [ -n "${APPLE_CERTIFICATE_PASSWORD:-}" ]; then
+            ARGS=(--arch "$ARCH" --out-dmg "$PWD/out-artifacts/RokBot-mac-${ARCH}-v${DESKTOP_VER}-signed.dmg")
+            if [ -z "${APPLE_API_PRIVATE_KEY:-}" ]; then
+              ARGS+=(--skip-notarize)
+            fi
+            ROKBOT_MAC_OUT_ZIP="$PWD/out-artifacts/RokBot-mac-${ARCH}-v${DESKTOP_VER}-signed.zip" \
+              bash desktop/scripts/sign-notarize-mac.sh "${ARGS[@]}"
+          else
+            echo "No Apple Developer ID certificate configured; packaging unsigned macOS (${ARCH}) DMG + ZIP."
+            cd desktop
+            ROKBOT_BUILD_TARGET=mac node scripts/build.mjs --release
+            CSC_IDENTITY_AUTO_DISCOVERY=false npx electron-builder --config electron-builder.yml --mac dmg zip --"$ARCH" -c.mac.identity=null
+            FOUND_DMG="$(ls -t release/*.dmg 2>/dev/null | head -n 1 || true)"
+            FOUND_ZIP="$(ls -t release/*.zip 2>/dev/null | head -n 1 || true)"
+            [ -n "$FOUND_DMG" ] && cp -f "$FOUND_DMG" "../out-artifacts/RokBot-mac-${ARCH}-v${DESKTOP_VER}.dmg"
+            [ -n "$FOUND_ZIP" ] && cp -f "$FOUND_ZIP" "../out-artifacts/RokBot-mac-${ARCH}-v${DESKTOP_VER}.zip"
+          fi
+          ls -lh out-artifacts/
+      - uses: actions/upload-artifact@v4
         with:
-          name: patch-json-${{ matrix.name }}
-          path: ${{ runner.temp }}/manifests/*.patch.json
+          name: release-macos-${{ matrix.arch }}
+          path: out-artifacts/*
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 14
 
-  release:
-    needs: manifests
-    if: ${{ always() }}
+  desktop-linux:
+    name: Linux Desktop (${{ matrix.arch }} AppImage + DEB)
+    needs: prepare
+    if: needs.prepare.outputs.build_desktop == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    continue-on-error: true
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, arm64]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.16.1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Build protocol, design-tokens & web-ui
+        run: |
+          set -euo pipefail
+          pnpm --filter @rokbot/protocol build
+          pnpm --filter @rokbot/design-tokens build
+          pnpm --filter @rokbot/web-ui build
+      - name: Build Linux AppImage & DEB
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          bash desktop/scripts/build-linux.sh --arch "$ARCH"
+          mkdir -p out-artifacts
+          cp -f dist/RokBot-linux-"${ARCH}"-v*.AppImage dist/RokBot-linux-"${ARCH}"-v*.deb out-artifacts/ 2>/dev/null || true
+          ls -lh out-artifacts/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-${{ matrix.arch }}
+          path: out-artifacts/*
+          if-no-files-found: error
+          retention-days: 14
+
+  android:
+    name: Android APK
+    needs: prepare
+    if: needs.prepare.outputs.build_mobile == 'true'
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Test & build Android release APK
+        working-directory: android
+        env:
+          ANDROID_SIGNING_JSON: ${{ secrets.ANDROID_SIGNING_JSON }}
+          ANDROID_VER: ${{ needs.prepare.outputs.android_version }}
+        run: |
+          set -euo pipefail
+          ./gradlew :app:testDebugUnitTest :app:assembleRelease --no-daemon
+          mkdir -p ../out-artifacts
+          if [ -n "${ANDROID_SIGNING_JSON:-}" ]; then
+            TMP_KEY="$(mktemp)"
+            trap 'rm -f "$TMP_KEY"' EXIT
+            printf '%s' "$ANDROID_SIGNING_JSON" > "$TMP_KEY"
+            node scripts/sign-release.mjs \
+              --in app/build/outputs/apk/release/app-release-unsigned.apk \
+              --out "../out-artifacts/RokBot-android-v${ANDROID_VER}-release-signed.apk" \
+              --key-file "$TMP_KEY"
+          else
+            echo "No ANDROID_SIGNING_JSON secret configured; uploading unsigned release APK and debug APK."
+            cp -f app/build/outputs/apk/release/app-release-unsigned.apk \
+              "../out-artifacts/RokBot-android-v${ANDROID_VER}-release-unsigned.apk"
+            ./gradlew :app:assembleDebug --no-daemon
+            cp -f app/build/outputs/apk/debug/app-debug.apk \
+              "../out-artifacts/RokBot-android-v${ANDROID_VER}-debug.apk"
+          fi
+          ls -lh ../out-artifacts/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-android
+          path: out-artifacts/*
+          if-no-files-found: error
+          retention-days: 14
+
+  ios:
+    name: iOS IPA
+    needs: prepare
+    if: needs.prepare.outputs.build_mobile == 'true'
+    runs-on: macos-15
+    continue-on-error: true
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run Swift package unit tests
+        working-directory: ios
+        run: swift test
+      - name: Build iOS IPA (signed if Apple API key present, else unsigned)
+        shell: bash
+        env:
+          IOS_VER: ${{ needs.prepare.outputs.ios_version }}
+          APPLE_API_PRIVATE_KEY: ${{ secrets.APPLE_API_PRIVATE_KEY }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          mkdir -p out-artifacts
+          if [ -n "${APPLE_API_PRIVATE_KEY:-}" ]; then
+            ROKBOT_IOS_OUT_IPA="$PWD/out-artifacts/RokBot-ios-v${IOS_VER}-signed.ipa" \
+            ROKBOT_IOS_OUT_DEVSIGNED_IPA="$PWD/out-artifacts/RokBot-ios-v${IOS_VER}-devsigned.ipa" \
+              bash ios/scripts/build-signed-ios.sh
+          else
+            echo "No APPLE_API_PRIVATE_KEY secret configured; building unsigned iphoneos IPA."
+            ARCHIVE="$RUNNER_TEMP/RokBot.xcarchive"
+            PAYLOAD="$RUNNER_TEMP/ipa-stage/Payload"
+            xcodebuild archive \
+              -project ios/RokBot.xcodeproj \
+              -scheme RokBot \
+              -configuration Release \
+              -sdk iphoneos \
+              -destination 'generic/platform=iOS' \
+              -archivePath "$ARCHIVE" \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGN_IDENTITY=""
+            mkdir -p "$PAYLOAD"
+            cp -R "$ARCHIVE/Products/Applications/RokBot.app" "$PAYLOAD/"
+            (cd "$RUNNER_TEMP/ipa-stage" && zip -qry "$GITHUB_WORKSPACE/out-artifacts/RokBot-ios-v${IOS_VER}-unsigned.ipa" Payload)
+          fi
+          ls -lh out-artifacts/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-ios
+          path: out-artifacts/*
+          if-no-files-found: error
+          retention-days: 14
+
+  publish-release:
+    name: Publish complete installers to GitHub Release
+    needs:
+      - prepare
+      - web-and-host
+      - desktop-windows
+      - desktop-macos
+      - desktop-linux
+      - android
+      - ios
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
         with:
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
-        with:
-          node-version: '22'
+          node-version: 24
           package-manager-cache: false
-      - run: node --test scripts/release/gh-release.test.mjs
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@v4
         continue-on-error: true
         with:
-          pattern: patch-json-*
-          path: ${{ runner.temp }}/manifests
+          pattern: release-*
+          path: release-bundle
           merge-multiple: true
-      - name: 创建或更新 Release
-        if: ${{ github.ref_type == 'tag' && vars.ROKBOT_CI_RELEASE != '0' }}
+      - name: Generate SHA256SUMS.txt & bilingual release notes
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          NOTES: ${{ github.event.inputs.release_notes || '' }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-bundle release-meta
+          ls -lh release-bundle/
+          node scripts/generate-gh-release-notes.mjs \
+            --dir release-bundle \
+            --out-dir release-meta \
+            --tag "$TAG" \
+            --notes "$NOTES" \
+            --repo "$REPO"
+          test -s release-meta/SHA256SUMS.txt
+          cat release-meta/RELEASE_NOTES.md
+      - name: Upload complete installers to GitHub Release
+        if: needs.prepare.outputs.create_release == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          PRERELEASE: ${{ github.event.inputs.prerelease || 'false' }}
+          DRAFT: ${{ github.event.inputs.draft || 'false' }}
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/manifests"
-          node scripts/release/gh-release.mjs "$GITHUB_REF_NAME" "$RUNNER_TEMP/manifests" \
-            --manifests-only --repo "$GITHUB_REPOSITORY" --out "$RUNNER_TEMP/release"
-      - name: 演练最近一次 Release（不上传）
-        if: ${{ github.ref_type != 'tag' || vars.ROKBOT_CI_RELEASE == '0' }}
+          cp -f release-meta/SHA256SUMS.txt release-bundle/SHA256SUMS.txt
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Updating existing release $TAG..."
+            gh release edit "$TAG" --title "RokBot $TAG" --notes-file release-meta/RELEASE_NOTES.md
+            gh release upload "$TAG" release-bundle/* --clobber
+          else
+            FLAGS=(--title "RokBot $TAG" --notes-file release-meta/RELEASE_NOTES.md)
+            if [ "$PRERELEASE" = "true" ]; then FLAGS+=(--prerelease); fi
+            if [ "$DRAFT" = "true" ]; then FLAGS+=(--draft); fi
+            gh release create "$TAG" release-bundle/* "${FLAGS[@]}"
+          fi
+      - name: Optionally publish to Cloudflare R2 CDN
+        if: github.event.inputs.publish_cf_r2 == 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          DESKTOP_VER: ${{ needs.prepare.outputs.desktop_version }}
+          IOS_VER: ${{ needs.prepare.outputs.ios_version }}
+          IOS_BUILD: ${{ needs.prepare.outputs.ios_build }}
+          NOTES: ${{ github.event.inputs.release_notes || '' }}
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/manifests"
-          tag="$(git describe --tags --abbrev=0 --match 'v20*')"
-          echo "演练标签：$tag"
-          node scripts/release/gh-release.mjs "$tag" "$RUNNER_TEMP/manifests" \
-            --manifests-only --dry-run --repo "$GITHUB_REPOSITORY" --out "$RUNNER_TEMP/release"
-      - name: 每个平台都要生成 patch.json
-        if: ${{ github.ref_type != 'tag' }}
-        run: |
-          set -euo pipefail
-          n="$(find "$RUNNER_TEMP/manifests" -name '*.patch.json' | wc -l)"
-          echo "patch.json 数量：$n"
-          find "$RUNNER_TEMP/manifests" -name '*.patch.json'
-          test "$n" -ge 4
+          if [ -z "${CLOUDFLARE_API_TOKEN:-}" ] || [ -z "${CLOUDFLARE_ACCOUNT_ID:-}" ]; then
+            echo "Cloudflare secrets not configured; skipping R2 CDN publish."
+            exit 0
+          fi
+          ARGS=()
+          APK="$(ls release-bundle/RokBot-android-*-signed.apk 2>/dev/null | head -n 1 || true)"
+          [ -n "$APK" ] && ARGS+=(--apk "$APK")
+          IPA="$(ls release-bundle/RokBot-ios-*.ipa 2>/dev/null | head -n 1 || true)"
+          [ -n "$IPA" ] && ARGS+=(--ios-ipa "$IPA" --ios-version "$IOS_VER" --ios-build "$IOS_BUILD")
+          WIN_EXE="$(ls release-bundle/RokBot-win-x64-*-setup.exe 2>/dev/null | head -n 1 || true)"
+          WIN_ZIP="$(ls release-bundle/RokBot-win-x64-*.zip 2>/dev/null | head -n 1 || true)"
+          if [ -n "$WIN_EXE" ] && [ -n "$WIN_ZIP" ]; then
+            ARGS+=(--win-exe "$WIN_EXE" --win-zip "$WIN_ZIP" --win-version "$DESKTOP_VER")
+          fi
+          MAC_DMG="$(ls release-bundle/RokBot-mac-arm64-*.dmg 2>/dev/null | head -n 1 || true)"
+          MAC_ZIP="$(ls release-bundle/RokBot-mac-arm64-*.zip 2>/dev/null | head -n 1 || true)"
+          if [ -n "$MAC_DMG" ] && [ -n "$MAC_ZIP" ]; then
+            ARGS+=(--mac-dmg "$MAC_DMG" --mac-zip "$MAC_ZIP" --mac-version "$DESKTOP_VER")
+          fi
+          if [ -n "$NOTES" ]; then ARGS+=(--notes "$NOTES"); fi
+          if [ "${#ARGS[@]}" -eq 0 ]; then
+            echo "No R2-eligible binaries found; skipping."
+            exit 0
+          fi
+          node scripts/publish-cf-release.mjs "${ARGS[@]}"

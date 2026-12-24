@@ -1,9 +1,0 @@
-{
-  "name": "rokbot-host-recipes",
-  "private": true,
-  "description": "Regenerates host/recipes/host/*.gbp.gz against the pinned Host sources",
-  "type": "module",
-  "dependencies": {
-    "@babel/parser": "7.29.15"
-  }
-}

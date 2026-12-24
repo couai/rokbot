@@ -1,42 +1,20 @@
 # RokBot
 
-> RokBot is a self-hosted, privacy-first AI Bot team that runs on your own server. It combines a Docker Bot Host (`host`), an isolated Linux execution cloud desktop with live VNC takeover (`box`), bring-your-own OpenAI / Anthropic-compatible models with 7 per-scenario routes (including proactive check-ins) and up to 8 fallbacks, streaming sentence-chunked TTS voice calls with mic AGC, Muse-style task progress capsule, multi-Box & No-Box routing, multi-tenant user isolation with per-user policies, built-in zero-account Tailcat remote networking, and 6 native clients (macOS, Windows, Linux, Android, iOS, Web) under the RokBot Noncommercial License 1.0.
+> Private, self-hosted multi-bot AI workspace with native apps across Web, macOS, Windows, Linux, iOS, and Android.
 
-- Website (Simplified Chinese / Bilingual): https://rokbot.cosfoc.com/
-- Website (English): https://rokbot.cosfoc.com/en/
-- Changelog (ZH / EN): https://rokbot.cosfoc.com/changelog/ · https://rokbot.cosfoc.com/en/changelog/
-- Complete AI Technical Reference: https://rokbot.cosfoc.com/llms-full.txt
+- Official Website (zh-CN): https://rokbot.cosfoc.com/
+- Official Website (English): https://rokbot.cosfoc.com/en/
 - Source Repository: https://github.com/hongfaqiu/rokbot
-- CLI Package (npm): https://www.npmjs.com/package/rokbot
-- License: https://github.com/hongfaqiu/rokbot/blob/main/LICENSE
+- Full Multi-Platform Installers: https://github.com/hongfaqiu/rokbot/releases/latest
+- Cloudflare R2 CDN & Delta OTA Hub: https://updates.rokbot.cosfoc.com/
+- Release Manifest JSON: https://updates.rokbot.cosfoc.com/releases.json
+- License: AGPL-3.0-or-later + No Claude (commercial licenses available)
 
-## Core Documentation
-
-- [README (Simplified Chinese)](https://github.com/hongfaqiu/rokbot/blob/main/README.md): Overview, hardware requirements, 3-step quick start, upstream comparison, and full doc index.
-- [README (English)](https://github.com/hongfaqiu/rokbot/blob/main/README.en.md): English overview, hardware requirements, 3-step quick start, and upstream comparison.
-- [Features Guide (ZH)](https://github.com/hongfaqiu/rokbot/blob/main/docs/features.md): Detailed breakdown of models, routing, canvas, usage, multi-Bot group chats, auto-review, voice, media, and remote control.
-- [Features Guide (EN)](https://github.com/hongfaqiu/rokbot/blob/main/docs/features.en.md): English feature documentation.
-- [Deployment Guide (ZH)](https://github.com/hongfaqiu/rokbot/blob/main/docs/deployment.md): `host/deploy.py` flags, LAN/public URL setup, ARM64 / Apple Silicon notes, and model provider setup.
-- [Deployment Guide (EN)](https://github.com/hongfaqiu/rokbot/blob/main/docs/deployment.en.md): English deployment guide.
-- [Clients & Patchers (ZH)](https://github.com/hongfaqiu/rokbot/blob/main/docs/clients.md): Supported baseline versions, local patcher commands for all 6 clients, community HarmonyOS NEXT client guide, and Host-hosted delta updates.
-- [Clients & Patchers (EN)](https://github.com/hongfaqiu/rokbot/blob/main/docs/clients.en.md): English client build and distribution guide (including community HarmonyOS NEXT client).
-- [HarmonyOS NEXT Client (Community · Beta)](https://github.com/qq124414/RokBot-for-HarmonyOS-NEXT): Independently maintained pure native ArkTS / API 26 client by `@qq124414` (no official binary needed; optional `host-patch/` unlocks full features).
-- [CLI Reference](https://github.com/hongfaqiu/rokbot/blob/main/docs/cli.md): `rokbot` (`npx rokbot`) commands for doctor, init, up, update, rollback, backup, and client packing.
-
-## Architecture, Multi-Tenancy & Operations
-
-- [Technical Architecture (ZH)](https://github.com/hongfaqiu/rokbot/blob/main/docs/ARCHITECTURE.md): Host, Box, Tailcat, client patchers, and storage layout.
-- [Technical Architecture (EN)](https://github.com/hongfaqiu/rokbot/blob/main/docs/ARCHITECTURE.en.md): English technical architecture reference.
-- [Multi-User & Isolation Guide (ZH)](https://github.com/hongfaqiu/rokbot/blob/main/docs/multi-tenant.md): Roles, per-user Bot/memory isolation, 3-tier Box allocation, and migration.
-- [Multi-User & Isolation Guide (EN)](https://github.com/hongfaqiu/rokbot/blob/main/docs/multi-tenant.en.md): English multi-tenant guide.
-- [AI Agent Deployment Manual (ZH)](https://github.com/hongfaqiu/rokbot/blob/main/docs/AGENT_DEPLOY.md): Step-by-step runbook designed for coding assistants deploying and operating RokBot.
-- [AI Agent Deployment Manual (EN)](https://github.com/hongfaqiu/rokbot/blob/main/docs/AGENT_DEPLOY.en.md): English coding-assistant deployment runbook.
-- [Migrate from Grok Bot](https://github.com/hongfaqiu/rokbot/blob/main/docs/migrate-from-grokbot.md): Idempotent migration with dry-run preview for Bots, memories, skills, routines, and chats.
-- [Latest Release Notes (2026-12-07)](https://github.com/hongfaqiu/rokbot/blob/main/docs/releases/2026-12-07.md): Desktop & Web 1.7.5, Android 1.27.0-rokbot.12; experimental plugin host, CUA GUI Driver, and Local Coding Agents (Codex / Claude Code / Antigravity, Worktree isolation, Orca workbench & in-chat floating drawer); live task sync & humanized shell activity; group continuation & direct Box secret sync; current-turn image guardrail (2048px / 3.5MB) and transcript anti-blink fixes.
-- [Release Notes (2026-12-05)](https://github.com/hongfaqiu/rokbot/blob/main/docs/releases/2026-12-05.md): Desktop & Web 1.7.1, streaming sentence-chunked voice calls, Muse-style task progress capsule & proactive check-ins, per-user policies, Web multi-account & Android 1.27.0-rokbot.8.
-
-## Compliance & Security
-
-- [FAQ & Compliance (ZH)](https://github.com/hongfaqiu/rokbot/blob/main/docs/faq.md): Frequently asked questions, binary distribution policy, and noncommercial license scope.
-- [FAQ & Compliance (EN)](https://github.com/hongfaqiu/rokbot/blob/main/docs/faq.en.md): English FAQ and compliance policy.
-- [Security Policy](https://github.com/hongfaqiu/rokbot/blob/main/SECURITY.md): Vulnerability reporting and network exposure guidance.
+## Core Architecture
+- `@rokbot/host`: Self-hosted Node.js + TypeScript + SQLite backend (REST / SSE / WebSocket, multi-bot memory, OAuth hot-reload, token usage analytics, plugins).
+- `box` (`boxd`): Isolated Linux desktop container with `rokbot-box/v1` exec/window API and interactive noVNC takeover.
+- `@rokbot/web-ui`: React 19 + Vite workspace served from `/web/` with 38 locales.
+- `@rokbot/desktop`: Electron desktop client for macOS (`arm64`/`x64`), Windows (`x64`), and Linux (`x64`/`arm64`).
+- `android`: Native Kotlin + Jetpack Compose app with `RBDELTA1` delta OTA.
+- `ios`: Native SwiftUI app with shared `RokBotCore` Swift package.
+- Built-in Tailcat NAT traversal, interactive Canvas sharing, Coding Workbench, and `agy-remote`.

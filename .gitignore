@@ -1,57 +1,43 @@
-__pycache__/
-*.pyc
+# Dependencies
+node_modules/
+
+# Build outputs & generated artifacts
+dist/
+release-artifacts/
+packages/*/dist/
+*.tsbuildinfo
 .DS_Store
 
-# Downloaded official inputs & generated build outputs
-inputs/
-output/
-*.noindex/
-.cache/
-
-# Official packages, patched artifacts, signing keys & secrets
-*.ipa
+# Packaged binaries & incremental deltas
 *.apk
-*.xapk
-*.apks
-*.aab
-*.app/
+*.ipa
 *.dmg
+*.app/
 *.rbdelta
-*.gbdelta
+
+# Signing keys & secrets
 *.jks
 *.keystore
 *.p8
 *.p12
 *.mobileprovision
 android-signing.json
-!android/bin/rokbot-native-base.apk
-
-# Local environment, keys & private notes
 .env
 .env.*
 !.env.example
-!.env.*.example
-!.env.sample
-!.env.template
-.admin-password
 .rokbot-local/
-.grokbot-local/
 host-data/
 *.pem
 *.key
-model.env
-auth.json
-/接入信息.md
-/接入信息.txt
 
-# Local test dependencies (Docker image installs its own)
-host/server/node_modules/
-android/companion/build/
-android/test-target/build/
-ios/.runtime/
-
-# Web client bundle a local Host image build may place here (never commit it)
-host/web-bundle/
-
-# rokbot pack output
-/dist/
+# Platform build directories
+android/.gradle/
+android/build/
+android/app/build/
+ios/.build/
+desktop/dist/
+desktop/web-dist/
+desktop/release/
+desktop/release-local/
+desktop/assets/bin/
+cloudflare/updates-cdn/.wrangler/

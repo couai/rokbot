@@ -1,0 +1,2442 @@
+import type {
+  EffortLevel,
+  ModelCatalogSyncResult,
+  ModelModality,
+  ModelPricingPerMillion,
+  ModelProfile,
+  ModelProvider,
+  ModelRoutingConfig,
+  ModelRoute,
+  ModelTestResult,
+  ScenarioKey,
+  ScenarioRoute,
+  SyncedModelEntry,
+} from '@rokbot/protocol';
+import {
+  exportUsagePricesFile,
+  getModelsDevCatalogMeta,
+  resolveModelPricing,
+  resolveModelReference,
+  setModelsDevCacheDir,
+  syncModelsDevCatalog,
+} from './model-pricing.js';
+import type { HostDatabase } from '../storage/db.js';
+import { HttpError } from '../util/http.js';
+import {
+  buildCodexOAuthHeaders,
+  classifyModelModality,
+  CODEX_CLIENT_VERSION,
+  countModelsByModality,
+  extractModelFamily,
+  inferModelContextWindow,
+  inferModelDisplayName,
+  isOpenRouterBaseUrl,
+  mergeBuiltinMediaModels,
+  parseCodexModelsPayload,
+  parseOpenRouterModelsPayload,
+} from './model-catalog.js';
+import type { MagpiePluginHost } from './magpie-plugin-host.js';
+import type { ModelOAuthManager } from './oauth-providers.js';
+import { createCursorChatFetch, fetchCursorModels } from './providers/cursor-adapter.js';
+import { DemoLlmProvider } from './providers/demo.js';
+import { createProvider } from './providers/index.js';
+import {
+  isInputTokenLimitError,
+  isQuotaExhaustedError,
+  parseContextLimitDetailsFromError,
+} from './providers/model-errors.js';
+import {
+  clampSupportedEffort,
+  extractProviderContextWindow,
+  extractProviderEfforts,
+  summaryThresholdFor,
+} from './providers/model-policy.js';
+import { joinUrl } from './providers/sse-lines.js';
+import {
+  createProviderAdaptationState,
+  ProviderError,
+  type FetchLike,
+  type LlmProvider,
+  type ProviderAdaptationState,
+  type StreamEvent,
+  type StreamRequest,
+} from './providers/types.js';
+
+export const OBSERVED_CEILING_TTL_MS = 6 * 60 * 60 * 1000;
+export const OBSERVED_PERSIST_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+export const MAX_OBSERVED_CEILINGS = 256;
+export const MAX_ROUTE_COOLDOWN_MS = 5 * 60 * 1000;
+const MAX_ADAPTATIONS = 256;
+const OBSERVED_CEILINGS_SCOPE = 'model_observed_ceilings';
+
+export function maskApiKeyPreview(key?: string): string | undefined {
+  if (!key || typeof key !== 'string') return undefined;
+  const trimmed = key.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.length <= 8) return '****';
+  return `${trimmed.slice(0, 4)}...${trimmed.slice(-4)}`;
+}
+
+export function resolveActiveProviderCredentials(provCfg: ModelProvider): {
+  apiKey?: string;
+  apiFormat: 'openai' | 'openai-responses' | 'anthropic';
+  baseUrl: string;
+  headers?: Record<string, string>;
+  activeKeyId?: string;
+} {
+  const keys = Array.isArray(provCfg.apiKeys) ? provCfg.apiKeys : [];
+  const activeEntry =
+    keys.find((k) => k && k.active !== false && typeof k.apiKey === 'string' && k.apiKey.trim().length > 0) ??
+    keys.find((k) => k && typeof k.apiKey === 'string' && k.apiKey.trim().length > 0);
+  const apiKey = (activeEntry?.apiKey?.trim() || provCfg.apiKey?.trim() || undefined);
+  const isOR = isOpenRouterBaseUrl(provCfg.baseUrl) || isOpenRouterBaseUrl(provCfg.extraEndpoints?.openai);
+  const proto = activeEntry?.protocol && activeEntry.protocol !== 'any' ? activeEntry.protocol : undefined;
+  let apiFormat: 'openai' | 'openai-responses' | 'anthropic' = provCfg.apiFormat;
+  let baseUrl = provCfg.baseUrl;
+  if (proto === 'anthropic') {
+    apiFormat = 'anthropic';
+    baseUrl = provCfg.extraEndpoints?.anthropic || (isOR ? 'https://openrouter.ai/api' : provCfg.baseUrl);
+  } else if (proto === 'openai-responses') {
+    apiFormat = 'openai-responses';
+    baseUrl = provCfg.extraEndpoints?.['openai-responses'] || provCfg.baseUrl;
+  } else if (proto === 'openai') {
+    apiFormat = 'openai';
+    baseUrl = provCfg.extraEndpoints?.openai || provCfg.baseUrl;
+  }
+  const mergedHeaders: Record<string, string> = {};
+  if (isOR || isOpenRouterBaseUrl(baseUrl)) {
+    mergedHeaders['HTTP-Referer'] = 'https://rokbot.dev';
+    mergedHeaders['X-Title'] = 'RokBot';
+  }
+  if (provCfg.headers) {
+    Object.assign(mergedHeaders, provCfg.headers);
+  }
+  return {
+    ...(apiKey ? { apiKey } : {}),
+    apiFormat,
+    baseUrl,
+    ...(Object.keys(mergedHeaders).length > 0 ? { headers: mergedHeaders } : {}),
+    ...(activeEntry?.id ? { activeKeyId: activeEntry.id } : {}),
+  };
+}
+
+interface ObservedCeilingEntry {
+  contextWindowTokens: number;
+  summaryThresholdTokens: number;
+  observedAt: number;
+  confirmCount: number;
+  persisted: boolean;
+}
+
+function candidateAdaptationKey(apiFormat: string, baseUrl: string, model: string): string {
+  return `${apiFormat}\n${baseUrl}\n${model}`;
+}
+
+export interface ResolvedCandidate {
+  providerId: string;
+  profileId: string;
+  model: string;
+  effort: string;
+  efforts?: readonly string[];
+  contextWindowTokens: number;
+  summaryThresholdTokens: number;
+  provider: LlmProvider;
+  providerConfig?: ModelProvider;
+}
+
+export interface TurnRouteSnapshot {
+  agentId: string;
+  scenario?: ScenarioKey;
+  revision: number;
+  orderedItems: { profileId: string; effort: string }[];
+}
+
+export interface RoutingLogEntry {
+  atMs: number;
+  agentId: string;
+  scenario?: string;
+  profileId: string;
+  providerId: string;
+  model: string;
+  attempt: number;
+  ok: boolean;
+  error?: string;
+}
+
+export class ModelRouter {
+  private readonly routingLog: RoutingLogEntry[] = [];
+  private readonly demoProvider = new DemoLlmProvider('prov-demo');
+  private readonly providerCooldownUntil = new Map<string, number>();
+  private readonly routeCooldownUntil = new Map<string, number>();
+  private readonly adaptationStates = new Map<string, ProviderAdaptationState>();
+  private readonly observedCeilings = new Map<string, ObservedCeilingEntry>();
+  private readonly pinnedCandidate = new Map<string, { profileId: string; primaryProfileId: string; expiresAtMs: number }>();
+  private oauthManager?: ModelOAuthManager;
+  private magpiePlugins?: MagpiePluginHost;
+
+  constructor(
+    private readonly db: HostDatabase,
+    private readonly opts: {
+      forceDemo?: boolean;
+      fetchImpl?: FetchLike;
+      oauthManager?: ModelOAuthManager;
+      magpiePlugins?: MagpiePluginHost;
+    } = {},
+  ) {
+    this.oauthManager = opts.oauthManager;
+    this.magpiePlugins = opts.magpiePlugins;
+    if (this.db.dataDir) {
+      setModelsDevCacheDir(this.db.dataDir);
+      if (process.env.ROKBOT_DISABLE_MODELS_DEV_SYNC !== '1' && process.env.NODE_ENV !== 'test') {
+        void syncModelsDevCatalog(this.db.dataDir, { fetchImpl: opts.fetchImpl as typeof fetch | undefined })
+          .then((res) => {
+            if (res.ok) {
+              this.refreshExportedUsagePrices();
+            }
+          })
+          .catch(() => {});
+      }
+      this.refreshExportedUsagePrices();
+    }
+  }
+
+  refreshExportedUsagePrices(): void {
+    try {
+      const { config } = this.db.getModelConfigRow();
+      const rawSynced = this.db.getJsonScope<Record<string, { models?: SyncedModelEntry[] }>>('model_catalog_synced_v2', {});
+      exportUsagePricesFile(this.db.dataDir, config, rawSynced);
+    } catch {
+      // ignore if DB not yet initialized or closed
+    }
+  }
+
+  getPricingForModel(
+    modelId: string,
+    opts: { providerId?: string; profileId?: string } = {},
+  ): ModelPricingPerMillion | undefined {
+    const { config } = this.db.getModelConfigRow();
+    const profile = opts.profileId
+      ? config.profiles.find((p) => p.id === opts.profileId)
+      : config.profiles.find((p) => p.model === modelId && (!opts.providerId || p.providerId === opts.providerId));
+    const provider = config.providers.find((p) => p.id === (opts.providerId ?? profile?.providerId));
+    const rawSynced = this.db.getJsonScope<Record<string, { models?: SyncedModelEntry[] }>>('model_catalog_synced_v2', {});
+    return resolveModelPricing(modelId, {
+      profilePricing: profile?.pricing,
+      dataDir: this.db.dataDir,
+      providerId: provider?.id,
+      provider,
+      syncedCatalogs: rawSynced,
+    });
+  }
+
+  getPricingCatalogMeta() {
+    return getModelsDevCatalogMeta(this.db.dataDir);
+  }
+
+  setOAuthManager(oauthManager: ModelOAuthManager): void {
+    this.oauthManager = oauthManager;
+  }
+
+  setMagpiePlugins(magpiePlugins: MagpiePluginHost): void {
+    this.magpiePlugins = magpiePlugins;
+  }
+
+  isDemoForced(): boolean {
+    if (this.opts.forceDemo) return true;
+    return process.env.ROKBOT_DEMO_LLM === '1';
+  }
+
+  private isOAuthProviderConnected(p: ModelProvider): boolean {
+    if (p.authType !== 'oauth' || !p.oauthAccountId) return false;
+    if (this.oauthManager) {
+      return this.oauthManager.hasConnectedAccount(p.oauthAccountId);
+    }
+    return p.oauthStatus !== 'expired' && p.oauthStatus !== 'error';
+  }
+
+  hasRealConfiguredKey(): boolean {
+    const { config } = this.db.getModelConfigRow();
+    const defProfile = config.defaultRoute
+      ? config.profiles.find((p) => p.id === config.defaultRoute?.profileId)
+      : undefined;
+    const defProvider = defProfile
+      ? config.providers.find((p) => p.id === defProfile.providerId)
+      : undefined;
+    if (defProvider && defProvider.baseUrl !== 'demo://local') {
+      if (defProvider.authType === 'oauth') {
+        if (this.isOAuthProviderConnected(defProvider)) return true;
+      } else {
+        return true;
+      }
+    }
+    return config.providers.some((p) => {
+      if (p.baseUrl === 'demo://local') return false;
+      if (p.authType === 'oauth') return this.isOAuthProviderConnected(p);
+      return typeof p.apiKey === 'string' && p.apiKey.trim().length > 0;
+    });
+  }
+
+  needsModel(): boolean {
+    if (this.isDemoForced()) return false;
+    // Demo provider is ready out of the box when prov-demo is default
+    const { config } = this.db.getModelConfigRow();
+    return !config.defaultRoute || config.profiles.length === 0;
+  }
+
+  getPublicResponse(canConfigureModel: boolean) {
+    const row = this.db.getModelConfigRow();
+    const rawSynced = this.db.getJsonScope<Record<string, { models?: SyncedModelEntry[] }>>('model_catalog_synced_v2', {});
+    const provById = new Map(row.config.providers.map((p) => [p.id, p]));
+    const publicConfig = {
+      version: 1 as const,
+      providers: row.config.providers.map((p) => {
+        const acct = p.oauthAccountId && this.oauthManager ? this.oauthManager.getAccountSummary(p.oauthAccountId) : null;
+        const oauthStatus = acct
+          ? acct.status === 'expiring'
+            ? 'connected'
+            : acct.status
+          : p.oauthStatus;
+        const oauthExpiresAtMs = acct?.expiresAtMs ?? p.oauthExpiresAtMs;
+        const activeCred = resolveActiveProviderCredentials(p);
+        const hasKey =
+          p.baseUrl === 'demo://local'
+            ? true
+            : p.authType === 'oauth'
+              ? this.isOAuthProviderConnected(p)
+              : Boolean(activeCred.apiKey && activeCred.apiKey.length > 0);
+        const redactedApiKeys = Array.isArray(p.apiKeys)
+          ? p.apiKeys.map((k) => ({
+              id: k.id,
+              ...(k.label ? { label: k.label } : {}),
+              hasApiKey: Boolean(k.apiKey && k.apiKey.trim().length > 0),
+              ...(maskApiKeyPreview(k.apiKey) ? { keyPreview: maskApiKeyPreview(k.apiKey) } : {}),
+              protocol: k.protocol ?? 'any',
+              ...(k.concurrencyLimit !== undefined ? { concurrencyLimit: k.concurrencyLimit } : {}),
+              ...(k.spendLimitUsd !== undefined ? { spendLimitUsd: k.spendLimitUsd } : {}),
+              active: k.active !== false,
+            }))
+          : undefined;
+        const keyPreview = p.authType === 'oauth' || p.baseUrl === 'demo://local' ? undefined : maskApiKeyPreview(activeCred.apiKey);
+        return {
+          id: p.id,
+          name: p.name,
+          apiFormat: p.apiFormat,
+          baseUrl: p.baseUrl,
+          hasApiKey: hasKey,
+          ...(keyPreview ? { keyPreview } : {}),
+          ...(redactedApiKeys && redactedApiKeys.length > 0 ? { apiKeys: redactedApiKeys } : {}),
+          ...(p.enabled !== undefined ? { enabled: p.enabled } : {}),
+          ...(p.planType !== undefined ? { planType: p.planType } : {}),
+          ...(p.websiteUrl !== undefined ? { websiteUrl: p.websiteUrl } : {}),
+          ...(p.defaultContextWindowTokens !== undefined ? { defaultContextWindowTokens: p.defaultContextWindowTokens } : {}),
+          ...(p.defaultMaxOutputTokens !== undefined ? { defaultMaxOutputTokens: p.defaultMaxOutputTokens } : {}),
+          ...(p.modelContextWindows !== undefined ? { modelContextWindows: p.modelContextWindows } : {}),
+          ...(p.defaultSummaryThresholdTokens !== undefined ? { defaultSummaryThresholdTokens: p.defaultSummaryThresholdTokens } : {}),
+          ...(p.modelSummaryThresholds !== undefined ? { modelSummaryThresholds: p.modelSummaryThresholds } : {}),
+          ...(p.defaultMaxImagesPerRequest !== undefined ? { defaultMaxImagesPerRequest: p.defaultMaxImagesPerRequest } : {}),
+          ...(p.modelMaxImagesPerRequest !== undefined ? { modelMaxImagesPerRequest: p.modelMaxImagesPerRequest } : {}),
+          ...(p.enabledMediaModels !== undefined ? { enabledMediaModels: p.enabledMediaModels } : {}),
+          ...(p.fetchModelsList !== undefined ? { fetchModelsList: p.fetchModelsList } : {}),
+          ...(p.streamEnabled !== undefined ? { streamEnabled: p.streamEnabled } : {}),
+          ...(p.errorHandling !== undefined ? { errorHandling: p.errorHandling } : {}),
+          ...(p.iconKey !== undefined ? { iconKey: p.iconKey } : {}),
+          ...(p.iconDataUrl !== undefined ? { iconDataUrl: p.iconDataUrl } : {}),
+          ...(p.headers !== undefined ? { headers: p.headers } : {}),
+          ...(p.extraEndpoints !== undefined ? { extraEndpoints: p.extraEndpoints } : {}),
+          ...(p.modelMaxOutputTokens !== undefined ? { modelMaxOutputTokens: p.modelMaxOutputTokens } : {}),
+          ...(p.fallbackProfileId !== undefined ? { fallbackProfileId: p.fallbackProfileId } : {}),
+          ...(p.onlyViaRouting !== undefined ? { onlyViaRouting: p.onlyViaRouting } : {}),
+          ...(p.timeoutMs !== undefined ? { timeoutMs: p.timeoutMs } : {}),
+          ...(p.modelPricing !== undefined ? { modelPricing: p.modelPricing } : {}),
+          ...(p.billingCurrency !== undefined ? { billingCurrency: p.billingCurrency } : {}),
+          ...(p.authType !== undefined ? { authType: p.authType } : {}),
+          ...(p.oauthProviderId !== undefined ? { oauthProviderId: p.oauthProviderId } : {}),
+          ...(p.oauthAccountId !== undefined ? { oauthAccountId: p.oauthAccountId } : {}),
+          ...(acct?.accountLabel !== undefined
+            ? { accountLabel: acct.accountLabel }
+            : p.accountLabel !== undefined
+              ? { accountLabel: p.accountLabel }
+              : {}),
+          ...(oauthStatus !== undefined ? { oauthStatus } : {}),
+          ...(oauthExpiresAtMs !== undefined ? { oauthExpiresAtMs } : {}),
+        };
+      }),
+      profiles: row.config.profiles.map((pr) => {
+        const prov = provById.get(pr.providerId);
+        const resolvedPricing = resolveModelPricing(pr.model, {
+          profilePricing: pr.pricing,
+          dataDir: this.db.dataDir,
+          providerId: pr.providerId,
+          provider: prov,
+          syncedCatalogs: rawSynced,
+        });
+        return {
+          ...pr,
+          ...(resolvedPricing ? { pricing: resolvedPricing } : {}),
+        };
+      }),
+      defaultRoute: row.config.defaultRoute,
+      botRoutes: row.config.botRoutes,
+      scenarioRoutes: row.config.scenarioRoutes,
+    };
+    return {
+      ok: true,
+      config: publicConfig,
+      configured: Boolean(row.config.defaultRoute),
+      needsModel: this.needsModel(),
+      routingMigrated: true,
+      pricingCatalogMeta: getModelsDevCatalogMeta(this.db.dataDir),
+      reload: {
+        revision: String(row.revision),
+        status: row.status === 'ok' ? 'applied' : row.status,
+        error: row.error,
+        updatedAt: row.updatedAt,
+      },
+      canConfigureModel,
+    };
+  }
+
+  updateConfig(incoming: unknown, migrateLegacyRouting = false): ReturnType<ModelRouter['getPublicResponse']> {
+    if (!incoming || typeof incoming !== 'object' || Array.isArray(incoming)) {
+      throw new HttpError(400, 'invalid model config');
+    }
+    const raw = incoming as Record<string, unknown>;
+    if ('legacyRouting' in raw && !migrateLegacyRouting) {
+      throw new HttpError(409, 'legacy routing requires migrateLegacyRouting: true');
+    }
+    if (raw.version !== 1) {
+      throw new HttpError(400, 'model config version must be 1');
+    }
+    if (!Array.isArray(raw.providers) || raw.providers.length === 0) {
+      throw new HttpError(400, 'providers must have at least 1 entry');
+    }
+    if (!Array.isArray(raw.profiles) || raw.profiles.length === 0) {
+      throw new HttpError(400, 'profiles must have at least 1 entry');
+    }
+
+    const existing = this.db.getModelConfigRow().config;
+    const oldProviders = new Map<string, ModelProvider>();
+    for (const p of existing.providers) {
+      oldProviders.set(p.id, p);
+    }
+
+    const providers: ModelProvider[] = raw.providers.map((item) => {
+      const p = item as Record<string, unknown>;
+      const id = String(p.id ?? '').trim();
+      const name = String(p.name ?? id).trim();
+      const rawFmt = String(p.apiFormat ?? 'openai').trim();
+      const apiFormat = (rawFmt === 'openai-chat' ? 'openai' : rawFmt) as 'openai' | 'openai-responses' | 'anthropic';
+      const baseUrl = String(p.baseUrl ?? '').trim();
+      if (!id || !baseUrl || !['openai', 'openai-responses', 'anthropic'].includes(apiFormat)) {
+        throw new HttpError(400, `invalid provider entry: ${id || 'missing id'}`);
+      }
+      const prev = oldProviders.get(id);
+      // Write-only apiKey: preserve existing key if omitted
+      const incomingKey = typeof p.apiKey === 'string' && p.apiKey.length > 0 ? p.apiKey : undefined;
+      const apiKey = incomingKey ?? prev?.apiKey;
+      const authType =
+        p.authType === 'api-key' || p.authType === 'oauth' || p.authType === 'none'
+          ? p.authType
+          : prev?.authType;
+      const oauthProviderId =
+        typeof p.oauthProviderId === 'string' && p.oauthProviderId.trim()
+          ? p.oauthProviderId.trim()
+          : prev?.oauthProviderId;
+      const oauthAccountId =
+        typeof p.oauthAccountId === 'string' && p.oauthAccountId.trim()
+          ? p.oauthAccountId.trim()
+          : prev?.oauthAccountId;
+      const accountLabel =
+        typeof p.accountLabel === 'string' ? p.accountLabel : prev?.accountLabel;
+      const oauthStatus =
+        p.oauthStatus === 'connected' || p.oauthStatus === 'expired' || p.oauthStatus === 'error'
+          ? p.oauthStatus
+          : prev?.oauthStatus;
+      const oauthExpiresAtMs =
+        typeof p.oauthExpiresAtMs === 'number' && Number.isFinite(p.oauthExpiresAtMs)
+          ? p.oauthExpiresAtMs
+          : prev?.oauthExpiresAtMs;
+
+      const enabled = typeof p.enabled === 'boolean' ? p.enabled : prev?.enabled;
+      const planType = typeof p.planType === 'string' && p.planType.trim() ? p.planType.trim() : prev?.planType;
+      const websiteUrl =
+        typeof p.websiteUrl === 'string' && p.websiteUrl.trim() ? p.websiteUrl.trim() : prev?.websiteUrl;
+      const defaultContextWindowTokens =
+        p.defaultContextWindowTokens === null || p.defaultContextWindowTokens === 0
+          ? undefined
+          : typeof p.defaultContextWindowTokens === 'number' && p.defaultContextWindowTokens > 0
+            ? Math.round(p.defaultContextWindowTokens)
+            : prev?.defaultContextWindowTokens;
+      const defaultMaxOutputTokens =
+        p.defaultMaxOutputTokens === null || p.defaultMaxOutputTokens === 0
+          ? undefined
+          : typeof p.defaultMaxOutputTokens === 'number' && p.defaultMaxOutputTokens > 0
+            ? Math.round(p.defaultMaxOutputTokens)
+            : prev?.defaultMaxOutputTokens;
+      const iconKey =
+        p.iconKey === null || p.iconKey === ''
+          ? undefined
+          : typeof p.iconKey === 'string' && p.iconKey.trim()
+            ? p.iconKey.trim().slice(0, 64)
+            : prev?.iconKey;
+      const iconDataUrl =
+        p.iconDataUrl === null || p.iconDataUrl === ''
+          ? undefined
+          : typeof p.iconDataUrl === 'string' && p.iconDataUrl.startsWith('data:image/') && p.iconDataUrl.length <= 65536
+            ? p.iconDataUrl
+            : prev?.iconDataUrl;
+      let headers: Record<string, string> | undefined = prev?.headers;
+      if (p.headers === null) {
+        headers = undefined;
+      } else if (p.headers && typeof p.headers === 'object' && !Array.isArray(p.headers)) {
+        const cleaned: Record<string, string> = {};
+        let count = 0;
+        for (const [hk, hv] of Object.entries(p.headers as Record<string, unknown>)) {
+          if (count >= 24) break;
+          const k = hk.trim();
+          const v = String(hv ?? '').trim();
+          if (k && v && !/[\r\n]/.test(k) && !/[\r\n]/.test(v)) {
+            cleaned[k] = v;
+            count++;
+          }
+        }
+        headers = Object.keys(cleaned).length > 0 ? cleaned : undefined;
+      }
+      let extraEndpoints: Record<string, string> | undefined = prev?.extraEndpoints;
+      if (p.extraEndpoints === null) {
+        extraEndpoints = undefined;
+      } else if (p.extraEndpoints && typeof p.extraEndpoints === 'object' && !Array.isArray(p.extraEndpoints)) {
+        const cleaned: Record<string, string> = {};
+        for (const [ek, ev] of Object.entries(p.extraEndpoints as Record<string, unknown>)) {
+          const k = ek.trim();
+          const v = String(ev ?? '').trim();
+          if (k && /^https?:\/\//i.test(v)) {
+            cleaned[k] = v;
+          }
+        }
+        extraEndpoints = Object.keys(cleaned).length > 0 ? cleaned : undefined;
+      }
+      let modelMaxOutputTokens: Record<string, number> | undefined = prev?.modelMaxOutputTokens;
+      if (p.modelMaxOutputTokens === null) {
+        modelMaxOutputTokens = undefined;
+      } else if (p.modelMaxOutputTokens && typeof p.modelMaxOutputTokens === 'object' && !Array.isArray(p.modelMaxOutputTokens)) {
+        const cleaned: Record<string, number> = {};
+        for (const [mk, mv] of Object.entries(p.modelMaxOutputTokens as Record<string, unknown>)) {
+          const k = mk.trim();
+          const n = Number(mv);
+          if (k && Number.isFinite(n) && n > 0) cleaned[k] = Math.round(n);
+        }
+        modelMaxOutputTokens = Object.keys(cleaned).length > 0 ? cleaned : undefined;
+      }
+      const fallbackProfileId =
+        p.fallbackProfileId === null || p.fallbackProfileId === ''
+          ? undefined
+          : typeof p.fallbackProfileId === 'string' && p.fallbackProfileId.trim()
+            ? p.fallbackProfileId.trim()
+            : prev?.fallbackProfileId;
+      const onlyViaRouting =
+        typeof p.onlyViaRouting === 'boolean' ? p.onlyViaRouting : prev?.onlyViaRouting;
+      const timeoutMs =
+        p.timeoutMs === null || p.timeoutMs === 0
+          ? undefined
+          : typeof p.timeoutMs === 'number' && Number.isFinite(p.timeoutMs) && p.timeoutMs > 0
+            ? Math.max(5_000, Math.min(600_000, Math.round(p.timeoutMs)))
+            : prev?.timeoutMs;
+
+      const parseNumRecord = (
+        incoming: unknown,
+        previous?: Record<string, number>,
+      ): Record<string, number> | undefined => {
+        if (incoming === null) return undefined;
+        if (incoming && typeof incoming === 'object' && !Array.isArray(incoming)) {
+          const cleaned: Record<string, number> = {};
+          for (const [mk, mv] of Object.entries(incoming as Record<string, unknown>)) {
+            const k = mk.trim();
+            const n = Number(mv);
+            if (k && Number.isFinite(n) && n > 0) cleaned[k] = Math.round(n);
+          }
+          return Object.keys(cleaned).length > 0 ? cleaned : undefined;
+        }
+        return previous;
+      };
+
+      const parsePricingRecord = (
+        incoming: unknown,
+        previous?: Record<string, ModelPricingPerMillion>,
+      ): Record<string, ModelPricingPerMillion> | undefined => {
+        if (incoming === null) return undefined;
+        if (incoming && typeof incoming === 'object' && !Array.isArray(incoming)) {
+          const cleaned: Record<string, ModelPricingPerMillion> = {};
+          for (const [mk, mv] of Object.entries(incoming as Record<string, unknown>)) {
+            const k = mk.trim();
+            if (!k || !mv || typeof mv !== 'object' || Array.isArray(mv)) continue;
+            const po = mv as Record<string, unknown>;
+            const input = Number(po.input);
+            const output = Number(po.output);
+            if (!Number.isFinite(input) || input < 0 || !Number.isFinite(output) || output < 0) continue;
+            const cacheRead = typeof po.cacheRead === 'number' && Number.isFinite(po.cacheRead) && po.cacheRead >= 0 ? po.cacheRead : undefined;
+            const cacheWrite = typeof po.cacheWrite === 'number' && Number.isFinite(po.cacheWrite) && po.cacheWrite >= 0 ? po.cacheWrite : undefined;
+            const reasoning = typeof po.reasoning === 'number' && Number.isFinite(po.reasoning) && po.reasoning >= 0 ? po.reasoning : undefined;
+            const currency = po.currency === 'CNY' ? 'CNY' : po.currency === 'USD' ? 'USD' : undefined;
+            const source =
+              po.source === 'custom' || po.source === 'openrouter' || po.source === 'models.dev' || po.source === 'builtin'
+                ? po.source
+                : 'custom';
+            cleaned[k] = {
+              input,
+              output,
+              ...(cacheRead !== undefined ? { cacheRead } : {}),
+              ...(cacheWrite !== undefined ? { cacheWrite } : {}),
+              ...(reasoning !== undefined ? { reasoning } : {}),
+              ...(currency ? { currency } : {}),
+              source,
+            };
+          }
+          return Object.keys(cleaned).length > 0 ? cleaned : undefined;
+        }
+        return previous;
+      };
+      const modelPricing = parsePricingRecord(p.modelPricing, prev?.modelPricing);
+      const billingCurrency =
+        p.billingCurrency === 'CNY' || p.billingCurrency === 'USD' ? p.billingCurrency : prev?.billingCurrency;
+
+      const modelContextWindows = parseNumRecord(p.modelContextWindows, prev?.modelContextWindows);
+      const modelSummaryThresholds = parseNumRecord(p.modelSummaryThresholds, prev?.modelSummaryThresholds);
+      const modelMaxImagesPerRequest = parseNumRecord(p.modelMaxImagesPerRequest, prev?.modelMaxImagesPerRequest);
+      const defaultSummaryThresholdTokens =
+        p.defaultSummaryThresholdTokens === null || p.defaultSummaryThresholdTokens === 0
+          ? undefined
+          : typeof p.defaultSummaryThresholdTokens === 'number' && p.defaultSummaryThresholdTokens > 0
+            ? Math.round(p.defaultSummaryThresholdTokens)
+            : prev?.defaultSummaryThresholdTokens;
+      const defaultMaxImagesPerRequest =
+        p.defaultMaxImagesPerRequest === null || p.defaultMaxImagesPerRequest === 0
+          ? undefined
+          : typeof p.defaultMaxImagesPerRequest === 'number' && p.defaultMaxImagesPerRequest > 0
+            ? Math.round(p.defaultMaxImagesPerRequest)
+            : prev?.defaultMaxImagesPerRequest;
+      const fetchModelsList =
+        typeof p.fetchModelsList === 'boolean' ? p.fetchModelsList : prev?.fetchModelsList;
+      const streamEnabled =
+        typeof p.streamEnabled === 'boolean' ? p.streamEnabled : prev?.streamEnabled;
+      const errorHandling =
+        p.errorHandling === 'host' || p.errorHandling === 'passthrough'
+          ? p.errorHandling
+          : prev?.errorHandling;
+
+      let enabledMediaModels: Record<string, string[]> | undefined = prev?.enabledMediaModels;
+      if (p.enabledMediaModels === null) {
+        enabledMediaModels = undefined;
+      } else if (
+        p.enabledMediaModels &&
+        typeof p.enabledMediaModels === 'object' &&
+        !Array.isArray(p.enabledMediaModels)
+      ) {
+        const cleaned: Record<string, string[]> = {};
+        for (const [mod, arr] of Object.entries(p.enabledMediaModels as Record<string, unknown>)) {
+          if (Array.isArray(arr)) {
+            const ids = Array.from(
+              new Set(arr.map((x) => String(x ?? '').trim()).filter(Boolean)),
+            );
+            if (mod.trim()) cleaned[mod.trim()] = ids;
+          }
+        }
+        enabledMediaModels = Object.keys(cleaned).length > 0 ? cleaned : undefined;
+      }
+
+      let apiKeys: ModelProvider['apiKeys'] = prev?.apiKeys;
+      let syncedTopApiKey = apiKey;
+      if (p.apiKeys === null) {
+        apiKeys = undefined;
+      } else if (Array.isArray(p.apiKeys)) {
+        const prevById = new Map((prev?.apiKeys ?? []).map((k) => [k.id, k]));
+        const nextKeys: NonNullable<ModelProvider['apiKeys']> = [];
+        for (const rawEntry of p.apiKeys) {
+          if (!rawEntry || typeof rawEntry !== 'object') continue;
+          const ke = rawEntry as Record<string, unknown>;
+          const kid = String(ke.id ?? '').trim() || `key-${nextKeys.length + 1}`;
+          const prevEntry = prevById.get(kid);
+          const rawSecret = typeof ke.apiKey === 'string' && ke.apiKey.trim().length > 0 ? ke.apiKey.trim() : undefined;
+          const keptSecret = rawSecret ?? prevEntry?.apiKey ?? (nextKeys.length === 0 && !prev?.apiKeys?.length ? prev?.apiKey : undefined);
+          const protoRaw = String(ke.protocol ?? prevEntry?.protocol ?? 'any');
+          const protocol = (['any', 'openai', 'openai-responses', 'anthropic'].includes(protoRaw)
+            ? protoRaw
+            : 'any') as 'any' | 'openai' | 'openai-responses' | 'anthropic';
+          const concurrencyLimit =
+            ke.concurrencyLimit === null || ke.concurrencyLimit === ''
+              ? undefined
+              : typeof ke.concurrencyLimit === 'number' && Number.isFinite(ke.concurrencyLimit) && ke.concurrencyLimit >= 0
+                ? Math.round(ke.concurrencyLimit)
+                : prevEntry?.concurrencyLimit;
+          const spendLimitUsd =
+            ke.spendLimitUsd === null || ke.spendLimitUsd === ''
+              ? undefined
+              : typeof ke.spendLimitUsd === 'number' && Number.isFinite(ke.spendLimitUsd) && ke.spendLimitUsd >= 0
+                ? ke.spendLimitUsd
+                : prevEntry?.spendLimitUsd;
+          const active = typeof ke.active === 'boolean' ? ke.active : (prevEntry?.active ?? false);
+          const label = typeof ke.label === 'string' && ke.label.trim() ? ke.label.trim() : prevEntry?.label;
+          nextKeys.push({
+            id: kid,
+            ...(label ? { label } : {}),
+            ...(keptSecret ? { apiKey: keptSecret } : {}),
+            protocol,
+            ...(concurrencyLimit !== undefined ? { concurrencyLimit } : {}),
+            ...(spendLimitUsd !== undefined ? { spendLimitUsd } : {}),
+            active,
+          });
+        }
+        if (nextKeys.length > 0) {
+          if (!nextKeys.some((k) => k.active)) {
+            nextKeys[0]!.active = true;
+          }
+          apiKeys = nextKeys;
+          const activeKeyEntry = nextKeys.find((k) => k.active && k.apiKey) ?? nextKeys.find((k) => k.apiKey);
+          if (activeKeyEntry?.apiKey) syncedTopApiKey = activeKeyEntry.apiKey;
+        } else {
+          apiKeys = undefined;
+        }
+      } else if (incomingKey && Array.isArray(prev?.apiKeys) && prev.apiKeys.length > 0) {
+        apiKeys = prev.apiKeys.map((k, idx) =>
+          k.active || idx === 0 ? { ...k, apiKey: incomingKey, active: true } : k,
+        );
+      }
+
+      return {
+        id,
+        name,
+        apiFormat,
+        baseUrl,
+        ...(enabled !== undefined ? { enabled } : {}),
+        ...(planType ? { planType } : {}),
+        ...(websiteUrl ? { websiteUrl } : {}),
+        ...(defaultContextWindowTokens ? { defaultContextWindowTokens } : {}),
+        ...(defaultMaxOutputTokens ? { defaultMaxOutputTokens } : {}),
+        ...(modelContextWindows ? { modelContextWindows } : {}),
+        ...(defaultSummaryThresholdTokens ? { defaultSummaryThresholdTokens } : {}),
+        ...(modelSummaryThresholds ? { modelSummaryThresholds } : {}),
+        ...(defaultMaxImagesPerRequest ? { defaultMaxImagesPerRequest } : {}),
+        ...(modelMaxImagesPerRequest ? { modelMaxImagesPerRequest } : {}),
+        ...(enabledMediaModels ? { enabledMediaModels } : {}),
+        ...(fetchModelsList !== undefined ? { fetchModelsList } : {}),
+        ...(streamEnabled !== undefined ? { streamEnabled } : {}),
+        ...(errorHandling !== undefined ? { errorHandling } : {}),
+        ...(iconKey ? { iconKey } : {}),
+        ...(iconDataUrl ? { iconDataUrl } : {}),
+        ...(headers ? { headers } : {}),
+        ...(extraEndpoints ? { extraEndpoints } : {}),
+        ...(modelMaxOutputTokens ? { modelMaxOutputTokens } : {}),
+        ...(fallbackProfileId ? { fallbackProfileId } : {}),
+        ...(onlyViaRouting !== undefined ? { onlyViaRouting } : {}),
+        ...(timeoutMs ? { timeoutMs } : {}),
+        ...(modelPricing ? { modelPricing } : {}),
+        ...(billingCurrency ? { billingCurrency } : {}),
+        ...(syncedTopApiKey ? { apiKey: syncedTopApiKey } : {}),
+        ...(apiKeys ? { apiKeys } : {}),
+        ...(authType !== undefined ? { authType } : {}),
+        ...(oauthProviderId !== undefined ? { oauthProviderId } : {}),
+        ...(oauthAccountId !== undefined ? { oauthAccountId } : {}),
+        ...(accountLabel !== undefined ? { accountLabel } : {}),
+        ...(oauthStatus !== undefined ? { oauthStatus } : {}),
+        ...(oauthExpiresAtMs !== undefined ? { oauthExpiresAtMs } : {}),
+      };
+    });
+
+    const providerIds = new Set(providers.map((p) => p.id));
+    const oldProfilesById = new Map(existing.profiles.map((pr) => [pr.id, pr]));
+    const parseProfilePricing = (rawP: unknown): ModelPricingPerMillion | undefined => {
+      if (rawP === null || rawP === undefined || typeof rawP !== 'object' || Array.isArray(rawP)) return undefined;
+      const po = rawP as Record<string, unknown>;
+      const input = Number(po.input);
+      const output = Number(po.output);
+      if (!Number.isFinite(input) || input < 0 || !Number.isFinite(output) || output < 0) return undefined;
+      const cacheRead = typeof po.cacheRead === 'number' && Number.isFinite(po.cacheRead) && po.cacheRead >= 0 ? po.cacheRead : undefined;
+      const cacheWrite = typeof po.cacheWrite === 'number' && Number.isFinite(po.cacheWrite) && po.cacheWrite >= 0 ? po.cacheWrite : undefined;
+      const reasoning = typeof po.reasoning === 'number' && Number.isFinite(po.reasoning) && po.reasoning >= 0 ? po.reasoning : undefined;
+      const currency = po.currency === 'CNY' ? 'CNY' : po.currency === 'USD' ? 'USD' : undefined;
+      const source =
+        po.source === 'custom' || po.source === 'openrouter' || po.source === 'models.dev' || po.source === 'builtin'
+          ? po.source
+          : 'custom';
+      return {
+        input,
+        output,
+        ...(cacheRead !== undefined ? { cacheRead } : {}),
+        ...(cacheWrite !== undefined ? { cacheWrite } : {}),
+        ...(reasoning !== undefined ? { reasoning } : {}),
+        ...(currency ? { currency } : {}),
+        source,
+      };
+    };
+    const profiles = raw.profiles.map((item) => {
+      const pr = item as Record<string, unknown>;
+      const id = String(pr.id ?? '').trim();
+      const name = String(pr.name ?? id).trim();
+      const providerId = String(pr.providerId ?? '').trim();
+      const model = String(pr.model ?? '').trim();
+      if (!id || !providerIds.has(providerId) || !model) {
+        throw new HttpError(400, `invalid profile entry: ${id || 'missing id'}`);
+      }
+      const prevPr = oldProfilesById.get(id);
+      const contextMode = pr.contextMode === 'auto' || pr.contextMode === 'manual' ? pr.contextMode : prevPr?.contextMode;
+      const effortsMode = pr.effortsMode === 'auto' || pr.effortsMode === 'manual' ? pr.effortsMode : prevPr?.effortsMode;
+      const pricing = pr.pricing === null ? undefined : (parseProfilePricing(pr.pricing) ?? prevPr?.pricing);
+      return {
+        id,
+        name,
+        providerId,
+        model,
+        ...(Array.isArray(pr.efforts) ? { efforts: pr.efforts.map((e) => String(e) as EffortLevel) } : {}),
+        ...(effortsMode ? { effortsMode } : {}),
+        ...(typeof pr.contextWindowTokens === 'number' ? { contextWindowTokens: pr.contextWindowTokens } : {}),
+        ...(typeof pr.summaryThresholdTokens === 'number' ? { summaryThresholdTokens: pr.summaryThresholdTokens } : {}),
+        ...(contextMode ? { contextMode } : {}),
+        ...(pricing ? { pricing } : {}),
+      };
+    });
+
+    const profileIds = new Set(profiles.map((p) => p.id));
+    const defaultRoute = raw.defaultRoute as ModelRoute | null;
+    if (!defaultRoute || typeof defaultRoute.profileId !== 'string' || !profileIds.has(defaultRoute.profileId)) {
+      throw new HttpError(400, 'defaultRoute.profileId must reference a valid profile');
+    }
+
+    const validateRoute = (r: ModelRoute): ModelRoute => {
+      if (!profileIds.has(r.profileId)) throw new HttpError(400, `unknown profileId: ${r.profileId}`);
+      const fallbacks = Array.isArray(r.fallbacks) ? r.fallbacks.slice(0, 12) : [];
+      for (const fb of fallbacks) {
+        if (!profileIds.has(fb.profileId)) throw new HttpError(400, `unknown fallback profileId: ${fb.profileId}`);
+      }
+      return {
+        profileId: r.profileId,
+        effort: (r.effort || 'default') as EffortLevel,
+        fallbacks: fallbacks.map((fb) => ({
+          profileId: fb.profileId,
+          effort: (fb.effort || 'default') as EffortLevel,
+          ...(fb.order !== undefined ? { order: fb.order } : {}),
+        })),
+      };
+    };
+
+    const botRoutes: Record<string, ModelRoute> = {};
+    if (raw.botRoutes && typeof raw.botRoutes === 'object') {
+      for (const [k, v] of Object.entries(raw.botRoutes as Record<string, ModelRoute>)) {
+        if (v) botRoutes[k] = validateRoute(v);
+      }
+    }
+
+    const scenarioRoutes: Partial<Record<ScenarioKey, ScenarioRoute>> = {};
+    if (raw.scenarioRoutes && typeof raw.scenarioRoutes === 'object') {
+      for (const [k, v] of Object.entries(raw.scenarioRoutes as Record<string, ScenarioRoute>)) {
+        if (v && profileIds.has(v.profileId)) {
+          scenarioRoutes[k as ScenarioKey] = {
+            profileId: v.profileId,
+            effort: (v.effort || 'default') as EffortLevel,
+          };
+        }
+      }
+    }
+
+    const nextConfig: ModelRoutingConfig = {
+      version: 1,
+      providers,
+      profiles,
+      defaultRoute: validateRoute(defaultRoute),
+      botRoutes,
+      scenarioRoutes,
+      ...(raw.adaptiveRouting !== undefined
+        ? { adaptiveRouting: raw.adaptiveRouting as ModelRoutingConfig['adaptiveRouting'] }
+        : existing.adaptiveRouting !== undefined
+          ? { adaptiveRouting: existing.adaptiveRouting }
+          : {}),
+    };
+    this.db.saveModelConfig(nextConfig, 'ok', null);
+    this.providerCooldownUntil.clear();
+    this.routeCooldownUntil.clear();
+    this.adaptationStates.clear();
+    this.pinnedCandidate.clear();
+    this.refreshExportedUsagePrices();
+    return this.getPublicResponse(true);
+  }
+
+  updateProfileQuick(
+    profileId: string,
+    patch: {
+      contextWindowTokens?: number | null;
+      summaryThresholdTokens?: number | null;
+      contextMode?: 'auto' | 'manual';
+      pricing?: ModelPricingPerMillion | null;
+      resetPricing?: boolean;
+      name?: string;
+    },
+  ): { profile: ModelProfile; response: ReturnType<ModelRouter['getPublicResponse']> } {
+    const { config } = this.db.getModelConfigRow();
+    const idx = config.profiles.findIndex((p) => p.id === profileId);
+    if (idx === -1) {
+      throw new HttpError(404, `profile not found: ${profileId}`);
+    }
+    const existing = config.profiles[idx]!;
+    const next: ModelProfile = { ...existing };
+
+    if (typeof patch.name === 'string' && patch.name.trim()) {
+      next.name = patch.name.trim().slice(0, 120);
+    }
+    if (patch.contextWindowTokens === null) {
+      delete next.contextWindowTokens;
+    } else if (typeof patch.contextWindowTokens === 'number' && Number.isFinite(patch.contextWindowTokens)) {
+      const v = Math.round(patch.contextWindowTokens);
+      if (v < 0 || v > 100_000_000) throw new HttpError(400, 'invalid contextWindowTokens');
+      next.contextWindowTokens = v;
+    }
+    if (patch.summaryThresholdTokens === null) {
+      delete next.summaryThresholdTokens;
+    } else if (typeof patch.summaryThresholdTokens === 'number' && Number.isFinite(patch.summaryThresholdTokens)) {
+      const v = Math.round(patch.summaryThresholdTokens);
+      if (v < 0 || v > 100_000_000) throw new HttpError(400, 'invalid summaryThresholdTokens');
+      next.summaryThresholdTokens = v;
+    }
+    // Keep summary threshold strictly below context window when both are positive
+    if (next.contextWindowTokens && next.contextWindowTokens > 0) {
+      if (next.summaryThresholdTokens && next.summaryThresholdTokens >= next.contextWindowTokens) {
+        next.summaryThresholdTokens = Math.max(1_024, Math.floor(next.contextWindowTokens * 0.75));
+      } else if (patch.contextWindowTokens !== undefined && patch.summaryThresholdTokens === undefined && !existing.summaryThresholdTokens) {
+        next.summaryThresholdTokens = Math.max(1_024, Math.floor(next.contextWindowTokens * 0.75));
+      }
+    }
+    if (patch.contextMode === 'auto' || patch.contextMode === 'manual') {
+      next.contextMode = patch.contextMode;
+    }
+    if (patch.resetPricing || patch.pricing === null) {
+      delete next.pricing;
+    } else if (patch.pricing && typeof patch.pricing === 'object') {
+      const input = Number(patch.pricing.input);
+      const output = Number(patch.pricing.output);
+      if (!Number.isFinite(input) || input < 0 || !Number.isFinite(output) || output < 0) {
+        throw new HttpError(400, 'invalid pricing');
+      }
+      const cacheRead =
+        typeof patch.pricing.cacheRead === 'number' && Number.isFinite(patch.pricing.cacheRead) && patch.pricing.cacheRead >= 0
+          ? patch.pricing.cacheRead
+          : undefined;
+      const cacheWrite =
+        typeof patch.pricing.cacheWrite === 'number' && Number.isFinite(patch.pricing.cacheWrite) && patch.pricing.cacheWrite >= 0
+          ? patch.pricing.cacheWrite
+          : undefined;
+      const currency = patch.pricing.currency === 'CNY' ? 'CNY' : 'USD';
+      next.pricing = {
+        input,
+        output,
+        ...(cacheRead !== undefined ? { cacheRead } : {}),
+        ...(cacheWrite !== undefined ? { cacheWrite } : {}),
+        currency,
+        source: 'custom',
+      };
+    }
+
+    const nextProfiles = [...config.profiles];
+    nextProfiles[idx] = next;
+    const nextConfig: ModelRoutingConfig = { ...config, profiles: nextProfiles };
+    this.db.saveModelConfig(nextConfig, 'ok', null);
+    this.providerCooldownUntil.clear();
+    this.routeCooldownUntil.clear();
+    this.pinnedCandidate.clear();
+    this.refreshExportedUsagePrices();
+
+    const response = this.getPublicResponse(true);
+    const enriched = response.config.profiles.find((p) => p.id === profileId) ?? next;
+    return { profile: enriched, response };
+  }
+
+  reloadFromDb(opts?: { agentId?: string }): ReturnType<ModelRouter['getPublicResponse']> {
+    if (opts?.agentId) {
+      const prefix = `${opts.agentId}:`;
+      for (const key of this.pinnedCandidate.keys()) {
+        if (key.startsWith(prefix)) {
+          this.pinnedCandidate.delete(key);
+        }
+      }
+    } else {
+      this.providerCooldownUntil.clear();
+      this.routeCooldownUntil.clear();
+      this.adaptationStates.clear();
+      this.pinnedCandidate.clear();
+    }
+    const row = this.db.getModelConfigRow();
+    if (!opts?.agentId) {
+      this.db.saveModelConfig(row.config, 'ok', null);
+    }
+    return this.getPublicResponse(true);
+  }
+
+  clearObservedContextCeilings(): void {
+    this.observedCeilings.clear();
+    try {
+      this.db.setJsonScope(OBSERVED_CEILINGS_SCOPE, {});
+    } catch {
+      // ignore if DB closed
+    }
+  }
+
+  private getAdaptationState(apiFormat: string, baseUrl: string, model: string): ProviderAdaptationState {
+    const key = candidateAdaptationKey(apiFormat, baseUrl, model);
+    let state = this.adaptationStates.get(key);
+    if (state) {
+      this.adaptationStates.delete(key);
+      this.adaptationStates.set(key, state);
+      return state;
+    }
+    state = createProviderAdaptationState();
+    if (this.adaptationStates.size >= MAX_ADAPTATIONS) {
+      const oldest = this.adaptationStates.keys().next().value;
+      if (oldest !== undefined) this.adaptationStates.delete(oldest);
+    }
+    this.adaptationStates.set(key, state);
+    return state;
+  }
+
+  getObservedContextCeiling(
+    apiFormat: string,
+    baseUrl: string,
+    model: string,
+    now = Date.now(),
+  ): { contextWindowTokens: number; summaryThresholdTokens: number } | undefined {
+    const key = candidateAdaptationKey(apiFormat, baseUrl, model);
+    const mem = this.observedCeilings.get(key);
+    if (mem && now - mem.observedAt < OBSERVED_CEILING_TTL_MS) {
+      return {
+        contextWindowTokens: mem.contextWindowTokens,
+        summaryThresholdTokens: mem.summaryThresholdTokens,
+      };
+    }
+    if (mem) this.observedCeilings.delete(key);
+    try {
+      const persisted = this.db.getJsonScope<Record<string, ObservedCeilingEntry>>(OBSERVED_CEILINGS_SCOPE, {});
+      const entry = persisted[key];
+      if (
+        entry &&
+        Number.isSafeInteger(entry.contextWindowTokens) &&
+        entry.contextWindowTokens >= 1_024 &&
+        now - entry.observedAt < OBSERVED_PERSIST_TTL_MS
+      ) {
+        return {
+          contextWindowTokens: entry.contextWindowTokens,
+          summaryThresholdTokens: entry.summaryThresholdTokens,
+        };
+      }
+    } catch {
+      // ignore read errors
+    }
+    return undefined;
+  }
+
+  recordObservedContextCeiling(
+    cand: Pick<ResolvedCandidate, 'model' | 'contextWindowTokens' | 'providerConfig' | 'provider'>,
+    errorMessage: string,
+    maxTokens?: number,
+    now = Date.now(),
+  ): ObservedCeilingEntry | null {
+    const parsed = parseContextLimitDetailsFromError(errorMessage);
+    const observedLimit = parsed?.limit;
+    if (!observedLimit || !Number.isSafeInteger(observedLimit) || observedLimit < 1_024) return null;
+    const apiFormat = cand.providerConfig?.apiFormat ?? cand.provider.apiFormat;
+    const baseUrl = cand.providerConfig?.baseUrl ?? '';
+    const key = candidateAdaptationKey(apiFormat, baseUrl, cand.model);
+
+    let existing = this.observedCeilings.get(key);
+    if (existing && now - existing.observedAt >= OBSERVED_CEILING_TTL_MS) {
+      this.observedCeilings.delete(key);
+      existing = undefined;
+    }
+
+    const effectiveWindow = existing?.contextWindowTokens ?? cand.contextWindowTokens ?? 0;
+    if (effectiveWindow > 0 && observedLimit > effectiveWindow) return null;
+
+    const observedThreshold = summaryThresholdFor(observedLimit, {
+      apiFormat,
+      model: cand.model,
+      maxTokens,
+      outputReserve: parsed.reserve,
+    });
+    const nextWindow = existing ? Math.min(existing.contextWindowTokens, observedLimit) : observedLimit;
+    const nextThreshold =
+      nextWindow === observedLimit
+        ? observedThreshold
+        : Math.min(existing!.summaryThresholdTokens, observedThreshold);
+    const confirmCount =
+      existing && existing.contextWindowTokens === observedLimit ? existing.confirmCount + 1 : 1;
+    const shouldPersist = Boolean(parsed.isComparison || confirmCount >= 2);
+    const entry: ObservedCeilingEntry = {
+      contextWindowTokens: nextWindow,
+      summaryThresholdTokens: nextThreshold,
+      observedAt: now,
+      confirmCount,
+      persisted: Boolean(existing?.persisted || shouldPersist),
+    };
+
+    if (existing) {
+      this.observedCeilings.delete(key);
+    } else if (this.observedCeilings.size >= MAX_OBSERVED_CEILINGS) {
+      for (const [k, v] of this.observedCeilings) {
+        if (now - v.observedAt >= OBSERVED_CEILING_TTL_MS) this.observedCeilings.delete(k);
+      }
+      while (this.observedCeilings.size >= MAX_OBSERVED_CEILINGS) {
+        const oldest = this.observedCeilings.keys().next().value;
+        if (oldest === undefined) break;
+        this.observedCeilings.delete(oldest);
+      }
+    }
+    this.observedCeilings.set(key, entry);
+
+    if (shouldPersist) {
+      try {
+        const all = this.db.getJsonScope<Record<string, ObservedCeilingEntry>>(OBSERVED_CEILINGS_SCOPE, {});
+        all[key] = entry;
+        this.db.setJsonScope(OBSERVED_CEILINGS_SCOPE, all);
+      } catch {
+        // ignore persistence failure
+      }
+    }
+    return entry;
+  }
+
+  snapshotRoute(agentId: string, scenario?: ScenarioKey): TurnRouteSnapshot {
+    const { config, revision } = this.db.getModelConfigRow();
+    const scRoute = scenario ? config.scenarioRoutes?.[scenario] : undefined;
+    const baseRoute = config.botRoutes?.[agentId] ?? config.defaultRoute;
+    const route = scRoute
+      ? {
+          profileId: scRoute.profileId,
+          effort: scRoute.effort,
+          fallbacks: baseRoute ? [{ profileId: baseRoute.profileId, effort: baseRoute.effort }, ...(baseRoute.fallbacks ?? [])] : [],
+        }
+      : baseRoute;
+
+    const seenProfile = new Set<string>();
+    const orderedItems: { profileId: string; effort: string }[] = [];
+    if (route) {
+      const pushOrdered = (profileId: string, effort: string) => {
+        if (seenProfile.has(profileId)) return;
+        seenProfile.add(profileId);
+        orderedItems.push({ profileId, effort });
+      };
+      pushOrdered(route.profileId, route.effort || 'default');
+      for (const f of route.fallbacks ?? []) {
+        pushOrdered(f.profileId, f.effort || route.effort || 'default');
+      }
+    }
+    return { agentId, scenario, revision, orderedItems };
+  }
+
+  resolveCandidates(agentId: string, scenario?: ScenarioKey, snapshot?: TurnRouteSnapshot): ResolvedCandidate[] {
+    const { config } = this.db.getModelConfigRow();
+    const ordered = snapshot ? snapshot.orderedItems : this.snapshotRoute(agentId, scenario).orderedItems;
+
+    if (ordered.length === 0) {
+      return [
+        {
+          providerId: 'prov-demo',
+          profileId: 'prof-demo',
+          model: 'rokbot-demo-1',
+          effort: 'default',
+          contextWindowTokens: 128_000,
+          summaryThresholdTokens: 96_000,
+          provider: this.demoProvider,
+        },
+      ];
+    }
+
+    const now = Date.now();
+    const healthy: ResolvedCandidate[] = [];
+    const cooled: ResolvedCandidate[] = [];
+    const disabledCands: ResolvedCandidate[] = [];
+    const seenProfileIds = new Set<string>();
+    const queue = [...ordered];
+    for (let qi = 0; qi < queue.length; qi++) {
+      const item = queue[qi]!;
+      if (seenProfileIds.has(item.profileId)) continue;
+      seenProfileIds.add(item.profileId);
+      const profile = config.profiles.find((p) => p.id === item.profileId);
+      if (!profile) continue;
+      const provCfg = config.providers.find((p) => p.id === profile.providerId);
+      if (!provCfg) continue;
+
+      if (provCfg.fallbackProfileId && !seenProfileIds.has(provCfg.fallbackProfileId)) {
+        queue.push({ profileId: provCfg.fallbackProfileId, effort: 'default' });
+      }
+
+      const activeCred = resolveActiveProviderCredentials(provCfg);
+      const useDemo =
+        this.isDemoForced() ||
+        provCfg.baseUrl === 'demo://local' ||
+        (!activeCred.apiKey && provCfg.authType !== 'oauth' && provCfg.id === 'prov-demo');
+
+      const provider = useDemo
+        ? new DemoLlmProvider(provCfg.id)
+        : createProvider(
+            {
+              id: provCfg.id,
+              name: provCfg.name,
+              apiFormat: activeCred.apiFormat,
+              baseUrl: activeCred.baseUrl,
+              apiKey: activeCred.apiKey,
+              authMode: provCfg.authType === 'oauth' ? 'oauth' : 'api-key',
+              ...(activeCred.headers ? { headers: activeCred.headers } : {}),
+            },
+            this.opts.fetchImpl,
+          );
+
+      const baseCtx =
+        provCfg.modelContextWindows?.[profile.model] ??
+        profile.contextWindowTokens ??
+        provCfg.defaultContextWindowTokens ??
+        128_000;
+      const baseSummary =
+        provCfg.modelSummaryThresholds?.[profile.model] ??
+        profile.summaryThresholdTokens ??
+        provCfg.defaultSummaryThresholdTokens ??
+        Math.round(baseCtx * 0.75);
+      const observed = this.getObservedContextCeiling(provCfg.apiFormat, provCfg.baseUrl, profile.model, now);
+      const effectiveCtx = observed ? Math.min(baseCtx, observed.contextWindowTokens) : baseCtx;
+      const effectiveSummary = observed
+        ? Math.min(baseSummary, observed.summaryThresholdTokens, Math.max(1, effectiveCtx - 1))
+        : baseSummary;
+      const clampedEffort = clampSupportedEffort(item.effort, profile.efforts) ?? item.effort;
+
+      const cand: ResolvedCandidate = {
+        providerId: provCfg.id,
+        profileId: profile.id,
+        model: profile.model,
+        effort: clampedEffort,
+        ...(profile.efforts && profile.efforts.length > 0 ? { efforts: profile.efforts } : {}),
+        contextWindowTokens: effectiveCtx,
+        summaryThresholdTokens: effectiveSummary,
+        provider,
+        providerConfig: provCfg,
+      };
+      if (provCfg.enabled === false) {
+        disabledCands.push(cand);
+        continue;
+      }
+      const provCoolUntil = this.providerCooldownUntil.get(provCfg.id) ?? 0;
+      const routeCoolUntil = this.routeCooldownUntil.get(profile.id) ?? 0;
+      if (Math.max(provCoolUntil, routeCoolUntil) > now) {
+        cooled.push(cand);
+      } else {
+        healthy.push(cand);
+      }
+    }
+
+    const out = healthy.length > 0 ? [...healthy, ...cooled] : cooled.length > 0 ? cooled : disabledCands;
+    const pinKey = `${agentId}:${scenario ?? 'chat'}`;
+    const pinned = this.pinnedCandidate.get(pinKey);
+    const primaryProfileId = ordered[0]?.profileId ?? '';
+    if (pinned && pinned.expiresAtMs > now && pinned.primaryProfileId === primaryProfileId) {
+      const idx = out.findIndex((c) => c.profileId === pinned.profileId);
+      if (
+        idx > 0 &&
+        Math.max(
+          this.providerCooldownUntil.get(out[idx]!.providerId) ?? 0,
+          this.routeCooldownUntil.get(out[idx]!.profileId) ?? 0,
+        ) <= now
+      ) {
+        const [chosen] = out.splice(idx, 1);
+        if (chosen) out.unshift(chosen);
+      }
+    }
+
+    if (out.length === 0) {
+      out.push({
+        providerId: 'prov-demo',
+        profileId: 'prof-demo',
+        model: 'rokbot-demo-1',
+        effort: 'default',
+        contextWindowTokens: 128_000,
+        summaryThresholdTokens: 96_000,
+        provider: this.demoProvider,
+      });
+    }
+    return out;
+  }
+
+  private buildOAuthHeaders(
+    oauthProviderId?: string,
+    accessToken?: string,
+    chatgptAccountId?: string | null,
+  ): Record<string, string> | undefined {
+    if (oauthProviderId === 'github-copilot') {
+      return {
+        'Editor-Version': 'vscode/1.99.3',
+        'Editor-Plugin-Version': 'copilot-chat/0.26.7',
+        'User-Agent': 'GitHubCopilotChat/0.26.7',
+        'Copilot-Integration-Id': 'vscode-chat',
+        'Openai-Intent': 'conversation-panel',
+        'X-GitHub-Api-Version': '2025-04-01',
+      };
+    }
+    if (oauthProviderId === 'openai-codex' && accessToken) {
+      return buildCodexOAuthHeaders(accessToken, chatgptAccountId);
+    }
+    if (oauthProviderId === 'anthropic-claude') {
+      return {
+        'anthropic-beta': 'oauth-2025-04-20',
+      };
+    }
+    return undefined;
+  }
+
+  private async buildProviderForCandidate(
+    cand: ResolvedCandidate,
+    forceRefresh = false,
+  ): Promise<LlmProvider> {
+    const provCfg = cand.providerConfig;
+    if (
+      !this.isDemoForced() &&
+      provCfg &&
+      provCfg.baseUrl !== 'demo://local' &&
+      provCfg.authType === 'oauth' &&
+      provCfg.oauthAccountId &&
+      this.oauthManager
+    ) {
+      const meta = await this.oauthManager.resolveAccessTokenWithMeta(provCfg.oauthAccountId, { forceRefresh }).catch((err) => {
+        if (err instanceof ProviderError) throw err;
+        const msg = err instanceof Error ? err.message : String(err);
+        throw new ProviderError(msg, 401, false, provCfg.id);
+      });
+      const oauthHeaders = this.buildOAuthHeaders(provCfg.oauthProviderId, meta.token, meta.chatgptAccountId);
+      if (
+        provCfg.oauthProviderId?.startsWith('magpie:') &&
+        this.magpiePlugins &&
+        provCfg.oauthAccountId
+      ) {
+        const mpId = provCfg.oauthProviderId.slice('magpie:'.length);
+        const rt = await this.magpiePlugins.createRuntimeFetch(mpId, provCfg.oauthAccountId);
+        return createProvider(
+          {
+            id: provCfg.id,
+            name: provCfg.name,
+            apiFormat: provCfg.apiFormat,
+            baseUrl: rt.baseUrl || provCfg.baseUrl,
+            apiKey: rt.apiKey || meta.token,
+            authMode: 'oauth',
+            headers: { ...(oauthHeaders ?? {}), ...(provCfg.headers ?? {}), ...rt.headers },
+          },
+          rt.fetchImpl ?? this.opts.fetchImpl,
+        );
+      }
+      const isCursor =
+        provCfg.oauthProviderId === 'cursor' || provCfg.baseUrl.toLowerCase().includes('api2.cursor.sh');
+      const fetchFn = isCursor
+        ? await createCursorChatFetch(meta.token, { customFetchImpl: this.opts.fetchImpl })
+        : this.opts.fetchImpl;
+      return createProvider(
+        {
+          id: provCfg.id,
+          name: provCfg.name,
+          apiFormat: provCfg.apiFormat,
+          baseUrl: provCfg.baseUrl,
+          apiKey: meta.token,
+          authMode: 'oauth',
+          ...((oauthHeaders || provCfg.headers) ? { headers: { ...(oauthHeaders ?? {}), ...(provCfg.headers ?? {}) } } : {}),
+        },
+        fetchFn,
+      );
+    }
+    return cand.provider;
+  }
+
+  async *streamWithFallback(
+    agentId: string,
+    req: Omit<StreamRequest, 'model' | 'effort'>,
+    scenario?: ScenarioKey,
+    snapshot?: TurnRouteSnapshot,
+  ): AsyncGenerator<{ event: StreamEvent; candidate: ResolvedCandidate }, void, void> {
+    let candidates = this.resolveCandidates(agentId, scenario, snapshot);
+    const pinKey = `${agentId}:${scenario ?? 'chat'}`;
+    let lastError: unknown;
+
+    for (let i = 0; i < candidates.length; i++) {
+      const cand = candidates[i]!;
+      let emittedVisibleOutput = false;
+      let strippedParams = false;
+      let retriedOAuth = false;
+      let activeProvider: LlmProvider | null = null;
+      const adaptation = cand.providerConfig
+        ? this.getAdaptationState(cand.providerConfig.apiFormat, cand.providerConfig.baseUrl, cand.model)
+        : undefined;
+      attemptLoop: while (true) {
+        try {
+          if (!activeProvider) {
+            activeProvider = await this.buildProviderForCandidate(cand, false);
+          }
+          const effectiveMaxOutput =
+            req.maxOutputTokens ??
+            cand.providerConfig?.modelMaxOutputTokens?.[cand.model] ??
+            cand.providerConfig?.defaultMaxOutputTokens;
+          const effectiveIdleTimeout = req.idleTimeoutMs ?? cand.providerConfig?.timeoutMs;
+          const maxImagesLimit =
+            cand.providerConfig?.modelMaxImagesPerRequest?.[cand.model] ??
+            cand.providerConfig?.defaultMaxImagesPerRequest;
+          const effectiveMessages =
+            maxImagesLimit && maxImagesLimit > 0
+              ? req.messages.map((m) =>
+                  m.role === 'user' && m.images && m.images.length > maxImagesLimit
+                    ? { ...m, images: m.images.slice(-maxImagesLimit) }
+                    : m,
+                )
+              : req.messages;
+          for await (const event of activeProvider.stream({
+            ...req,
+            messages: effectiveMessages,
+            model: cand.model,
+            effort: strippedParams ? 'default' : cand.effort,
+            ...(strippedParams ? { temperature: undefined } : {}),
+            ...(cand.efforts ? { efforts: cand.efforts } : {}),
+            ...(adaptation ? { providerAdaptation: adaptation } : {}),
+            ...(effectiveMaxOutput ? { maxOutputTokens: effectiveMaxOutput } : {}),
+            ...(effectiveIdleTimeout ? { idleTimeoutMs: effectiveIdleTimeout } : {}),
+            promptCache: req.promptCache ?? true,
+            statelessReasoning: req.statelessReasoning ?? true,
+          })) {
+            // Hidden reasoning, its signature, and usage events do not escape to the user.
+            // Fallback remains safe until visible text or a tool call is emitted.
+            if (event.type === 'text' || event.type === 'tool-call') {
+              emittedVisibleOutput = true;
+            }
+            yield { event, candidate: cand };
+          }
+          this.providerCooldownUntil.delete(cand.providerId);
+          this.routeCooldownUntil.delete(cand.profileId);
+          this.pinnedCandidate.set(pinKey, {
+            profileId: cand.profileId,
+            primaryProfileId: candidates[0]?.profileId ?? cand.profileId,
+            expiresAtMs: Date.now() + 5 * 60_000,
+          });
+          this.recordLog({
+            atMs: Date.now(),
+            agentId,
+            scenario,
+            profileId: cand.profileId,
+            providerId: cand.providerId,
+            model: cand.model,
+            attempt: i + 1,
+            ok: true,
+          });
+          return;
+        } catch (err) {
+          lastError = err;
+          const errMsg = err instanceof Error ? err.message : String(err);
+          const status = err instanceof ProviderError ? err.status : null;
+          const code = err instanceof ProviderError ? err.code : undefined;
+          const retryAfter = err instanceof ProviderError ? err.retryAfterMs : undefined;
+
+          // Learn observed provider context ceilings from overflow errors.
+          if (
+            isInputTokenLimitError({ status, code, message: errMsg })
+          ) {
+            this.recordObservedContextCeiling(cand, errMsg, req.maxOutputTokens);
+          }
+
+          // OAuth 401 forced refresh + retry once before visible output starts
+          if (
+            activeProvider !== null &&
+            !emittedVisibleOutput &&
+            !retriedOAuth &&
+            status === 401 &&
+            !this.isDemoForced() &&
+            cand.providerConfig?.authType === 'oauth' &&
+            cand.providerConfig?.oauthAccountId &&
+            this.oauthManager
+          ) {
+            retriedOAuth = true;
+            try {
+              activeProvider = await this.buildProviderForCandidate(cand, true);
+              continue attemptLoop;
+            } catch (refreshErr) {
+              lastError = refreshErr;
+            }
+          }
+          // Adaptive unsupported-param drop (e.g. reasoning_effort / temperature unsupported)
+          if (
+            !emittedVisibleOutput &&
+            !strippedParams &&
+            status === 400 &&
+            /(?:unsupported|unknown|invalid).*(?:effort|reasoning|temperature|parameter)/i.test(errMsg)
+          ) {
+            strippedParams = true;
+            continue attemptLoop;
+          }
+
+          const isQuotaErr = isQuotaExhaustedError({ status, code, message: errMsg });
+          const now = Date.now();
+          if (isQuotaErr) {
+            this.providerCooldownUntil.set(cand.providerId, now + MAX_ROUTE_COOLDOWN_MS);
+            // Skip subsequent candidates sharing the exact same exhausted API key.
+            const exhaustedKey = cand.providerConfig?.apiKey;
+            if (exhaustedKey) {
+              const before = candidates.slice(0, i + 1);
+              const later = candidates.slice(i + 1).filter((item) => item.providerConfig?.apiKey !== exhaustedKey);
+              candidates = [...before, ...later];
+            }
+          } else if (
+            status === 429 ||
+            status === 503 ||
+            status === 529 ||
+            code === 'overloaded_error'
+          ) {
+            const waitMs =
+              retryAfter !== undefined && Number.isFinite(retryAfter) && retryAfter > 0
+                ? Math.min(retryAfter, MAX_ROUTE_COOLDOWN_MS)
+                : 15_000;
+            this.routeCooldownUntil.set(cand.profileId, now + waitMs);
+            this.providerCooldownUntil.set(cand.providerId, now + waitMs);
+          } else if (status !== null && status >= 500) {
+            this.routeCooldownUntil.set(cand.profileId, now + 15_000);
+          } else if (status === 401 || status === 402 || status === 403) {
+            this.providerCooldownUntil.set(cand.providerId, now + 60_000);
+          }
+
+          this.recordLog({
+            atMs: now,
+            agentId,
+            scenario,
+            profileId: cand.profileId,
+            providerId: cand.providerId,
+            model: cand.model,
+            attempt: i + 1,
+            ok: false,
+            error: errMsg,
+          });
+          const retryable = err instanceof ProviderError ? err.retryable : false;
+          const canFallback =
+            retryable ||
+            isQuotaErr ||
+            status === 401 ||
+            status === 402 ||
+            status === 403 ||
+            status === 404;
+          if (!emittedVisibleOutput && canFallback && i + 1 < candidates.length && !req.signal?.aborted) {
+            const backoffMs = Math.min(250, 30 * 2 ** i);
+            await new Promise((r) => setTimeout(r, backoffMs));
+            break attemptLoop;
+          }
+          throw lastError;
+        }
+      }
+    }
+
+    if (lastError) throw lastError;
+  }
+
+  private recordLog(entry: RoutingLogEntry): void {
+    this.routingLog.push(entry);
+    if (this.routingLog.length > 200) this.routingLog.shift();
+  }
+
+  getRoutingLog(): RoutingLogEntry[] {
+    return [...this.routingLog];
+  }
+
+  async testProfile(
+    input?:
+      | string
+      | {
+          profileId?: string;
+          providerId?: string;
+          apiFormat?: 'openai' | 'openai-responses' | 'anthropic' | 'demo';
+          baseUrl?: string;
+          apiKey?: string;
+          model?: string;
+        },
+  ): Promise<
+    ModelTestResult & {
+      replyPreview: string;
+      statusCode?: number;
+      message: string;
+    }
+  > {
+    const start = Date.now();
+    const { config } = this.db.getModelConfigRow();
+    const opts = typeof input === 'string' ? { profileId: input } : input ?? {};
+
+    let pid = opts.profileId ?? config.defaultRoute?.profileId ?? config.profiles[0]?.id ?? 'prof-demo';
+    const savedProfile = config.profiles.find((p) => p.id === pid);
+    const savedProvider =
+      (opts.providerId ? config.providers.find((p) => p.id === opts.providerId) : undefined) ??
+      (savedProfile ? config.providers.find((p) => p.id === savedProfile.providerId) : undefined);
+
+    if (!opts.baseUrl && !opts.apiFormat && !savedProfile) {
+      throw new HttpError(404, `unknown profile: ${pid}`);
+    }
+    if (!opts.baseUrl && opts.apiFormat !== 'demo' && !savedProvider) {
+      throw new HttpError(404, `unknown provider: ${savedProfile?.providerId ?? opts.providerId ?? 'unknown'}`);
+    }
+
+    const baseUrl = opts.baseUrl?.trim() || savedProvider?.baseUrl || 'demo://local';
+    const apiFormat = opts.apiFormat || (baseUrl === 'demo://local' ? 'demo' : savedProvider?.apiFormat ?? 'openai');
+    const isOAuth =
+      !opts.apiKey &&
+      savedProvider?.authType === 'oauth' &&
+      Boolean(savedProvider.oauthAccountId) &&
+      Boolean(this.oauthManager);
+    let apiKey = opts.apiKey !== undefined && opts.apiKey !== '' ? opts.apiKey : savedProvider?.apiKey;
+    if (isOAuth && savedProvider?.oauthAccountId && this.oauthManager) {
+      try {
+        apiKey = await this.oauthManager.resolveAccessToken(savedProvider.oauthAccountId);
+      } catch (err) {
+        const latencyMs = Date.now() - start;
+        const msg = err instanceof Error ? err.message : String(err);
+        return {
+          ok: false,
+          profileId: pid,
+          providerId: savedProvider.id,
+          model: opts.model?.trim() || savedProfile?.model || 'rokbot-demo-1',
+          reply: '',
+          replyPreview: '',
+          latencyMs,
+          error: msg,
+          message: msg,
+          testedAtMs: Date.now(),
+        };
+      }
+    }
+    const model = opts.model?.trim() || savedProfile?.model || 'rokbot-demo-1';
+    const providerId = savedProvider?.id || opts.providerId || 'inline-test';
+    if (!opts.profileId && opts.baseUrl) pid = 'inline-profile';
+
+    const useDemo = baseUrl === 'demo://local' || apiFormat === 'demo';
+    const isMagpieTest =
+      isOAuth &&
+      Boolean(savedProvider?.oauthProviderId?.startsWith('magpie:')) &&
+      Boolean(savedProvider?.oauthAccountId) &&
+      Boolean(this.magpiePlugins);
+    const isCursorTest =
+      !isMagpieTest &&
+      isOAuth &&
+      (savedProvider?.oauthProviderId === 'cursor' || baseUrl.toLowerCase().includes('api2.cursor.sh'));
+    const oauthHeaders = isOAuth ? this.buildOAuthHeaders(savedProvider?.oauthProviderId, apiKey) : undefined;
+    const magpieRuntime =
+      isMagpieTest && savedProvider?.oauthProviderId && savedProvider?.oauthAccountId && this.magpiePlugins
+        ? await this.magpiePlugins.createRuntimeFetch(
+            savedProvider.oauthProviderId.slice('magpie:'.length),
+            savedProvider.oauthAccountId,
+          )
+        : null;
+    const cursorFetchFor = async (tok?: string) =>
+      magpieRuntime?.fetchImpl
+        ? magpieRuntime.fetchImpl
+        : isCursorTest && tok
+          ? createCursorChatFetch(tok, { customFetchImpl: this.opts.fetchImpl })
+          : this.opts.fetchImpl;
+    const buildTestProvider = (tok?: string, customFetch?: FetchLike) =>
+      useDemo
+        ? new DemoLlmProvider(providerId, 0)
+        : createProvider(
+            {
+              id: providerId,
+              name: savedProvider?.name ?? 'Inline Test',
+              apiFormat: apiFormat as 'openai' | 'openai-responses' | 'anthropic',
+              baseUrl: magpieRuntime?.baseUrl || baseUrl,
+              ...(magpieRuntime?.apiKey || tok ? { apiKey: magpieRuntime?.apiKey || tok } : {}),
+              ...(isOAuth ? { authMode: 'oauth' as const } : {}),
+              ...(oauthHeaders || magpieRuntime?.headers
+                ? { headers: { ...(oauthHeaders ?? {}), ...(magpieRuntime?.headers ?? {}) } }
+                : {}),
+            },
+            customFetch ?? this.opts.fetchImpl,
+          );
+
+    try {
+      let reply = '';
+      let ttftMs: number | undefined;
+      let provider = buildTestProvider(apiKey, await cursorFetchFor(apiKey));
+      let retriedOAuth = false;
+      while (true) {
+        try {
+          reply = '';
+          ttftMs = undefined;
+          for await (const ev of provider.stream({
+            model,
+            messages: [{ role: 'user', content: 'Reply with a short hello and confirm connectivity.' }],
+            maxOutputTokens: 32,
+          })) {
+            if (ev.type === 'text') {
+              if (ttftMs === undefined) ttftMs = Date.now() - start;
+              reply += ev.delta;
+            }
+          }
+          break;
+        } catch (innerErr) {
+          const st = innerErr instanceof ProviderError ? innerErr.status : null;
+          if (
+            !retriedOAuth &&
+            !reply &&
+            st === 401 &&
+            isOAuth &&
+            savedProvider?.oauthAccountId &&
+            this.oauthManager
+          ) {
+            retriedOAuth = true;
+            const refreshed = await this.oauthManager.resolveAccessToken(savedProvider.oauthAccountId, {
+              forceRefresh: true,
+            });
+            provider = buildTestProvider(refreshed);
+            continue;
+          }
+          throw innerErr;
+        }
+      }
+      const latencyMs = Date.now() - start;
+      return {
+        ok: true,
+        profileId: pid,
+        providerId,
+        model,
+        reply,
+        replyPreview: reply.slice(0, 200),
+        latencyMs,
+        ...(ttftMs !== undefined ? { ttftMs } : {}),
+        statusCode: 200,
+        error: null,
+        message: 'Connection verified',
+        testedAtMs: Date.now(),
+      };
+    } catch (err) {
+      const latencyMs = Date.now() - start;
+      const statusCode = err instanceof ProviderError && err.status !== null ? err.status : undefined;
+      const error = err instanceof Error ? err.message : String(err);
+      return {
+        ok: false,
+        profileId: pid,
+        providerId,
+        model,
+        reply: '',
+        replyPreview: '',
+        latencyMs,
+        ...(statusCode !== undefined ? { statusCode } : {}),
+        error,
+        message: error,
+        testedAtMs: Date.now(),
+      };
+    }
+  }
+
+  getSyncedCatalogV2(): Record<
+    string,
+    {
+      models: SyncedModelEntry[];
+      syncedAtMs: number;
+      clientVersion?: string;
+      source: 'live' | 'fallback';
+      error?: string | null;
+      counts: Record<ModelModality, number>;
+    }
+  > {
+    const raw = this.db.getJsonScope<
+      Record<
+        string,
+        {
+          models?: SyncedModelEntry[];
+          syncedAtMs?: number;
+          clientVersion?: string;
+          source?: 'live' | 'fallback';
+          error?: string | null;
+        }
+      >
+    >('model_catalog_synced_v2', {});
+    const { config } = this.db.getModelConfigRow();
+    const out: Record<
+      string,
+      {
+        models: SyncedModelEntry[];
+        syncedAtMs: number;
+        clientVersion?: string;
+        source: 'live' | 'fallback';
+        error?: string | null;
+        counts: Record<ModelModality, number>;
+      }
+    > = {};
+
+    for (const p of config.providers) {
+      const stored = raw[p.id];
+      const baseModels = Array.isArray(stored?.models) ? stored!.models : [];
+      const merged = mergeBuiltinMediaModels(baseModels, p);
+      out[p.id] = {
+        models: merged,
+        syncedAtMs: typeof stored?.syncedAtMs === 'number' ? stored.syncedAtMs : 0,
+        ...(stored?.clientVersion ? { clientVersion: stored.clientVersion } : {}),
+        source: stored?.source === 'live' ? 'live' : 'fallback',
+        error: stored?.error ?? null,
+        counts: countModelsByModality(merged),
+      };
+    }
+    return out;
+  }
+
+  addCustomCatalogModel(
+    providerId: string,
+    input: {
+      model: string;
+      modality?: ModelModality;
+      displayName?: string;
+      contextWindowTokens?: number;
+      enableProfile?: boolean;
+    },
+  ): { entry: SyncedModelEntry; profileCreated?: ModelProfile } {
+    const modelId = input.model.trim();
+    if (!modelId) throw new HttpError(400, 'model id is required');
+    const { config } = this.db.getModelConfigRow();
+    const provider = config.providers.find((p) => p.id === providerId);
+    if (!provider) throw new HttpError(404, `provider not found: ${providerId}`);
+
+    const modality = input.modality ?? classifyModelModality(modelId);
+    const entry: SyncedModelEntry = {
+      id: modelId,
+      displayName: inferModelDisplayName(modelId, input.displayName),
+      modality,
+      ...(modality === 'chat'
+        ? { contextWindowTokens: inferModelContextWindow(modelId, input.contextWindowTokens) }
+        : input.contextWindowTokens
+          ? { contextWindowTokens: input.contextWindowTokens }
+          : {}),
+      family: extractModelFamily(modelId),
+      source: 'manual',
+    };
+
+    const existingV2 = this.db.getJsonScope<
+      Record<string, { models: SyncedModelEntry[]; syncedAtMs: number; source: 'live' | 'fallback'; error?: string | null }>
+    >('model_catalog_synced_v2', {});
+    const cur = existingV2[providerId] ?? { models: [], syncedAtMs: Date.now(), source: 'fallback' as const };
+    const filtered = (cur.models ?? []).filter((m) => m.id !== modelId);
+    existingV2[providerId] = {
+      ...cur,
+      models: [entry, ...filtered],
+      syncedAtMs: cur.syncedAtMs || Date.now(),
+    };
+    this.db.setJsonScope('model_catalog_synced_v2', existingV2);
+
+    const existingLegacy = this.db.getJsonScope<Record<string, string[]>>('model_catalog_synced', {});
+    const legIds = new Set(existingLegacy[providerId] ?? []);
+    legIds.add(modelId);
+    existingLegacy[providerId] = [...legIds];
+    this.db.setJsonScope('model_catalog_synced', existingLegacy);
+
+    let profileCreated: ModelProfile | undefined;
+    if (input.enableProfile && modality === 'chat') {
+      this.db.mutateModelConfig((cfg) => {
+        const exists = cfg.profiles.find((pr) => pr.providerId === providerId && pr.model === modelId);
+        if (!exists) {
+          const ctx = entry.contextWindowTokens ?? 128_000;
+          const prof: ModelProfile = {
+            id: `prof-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+            name: `${provider.name} · ${entry.displayName}`,
+            providerId,
+            model: modelId,
+            efforts: ['default', 'low', 'medium', 'high'],
+            contextWindowTokens: ctx,
+            summaryThresholdTokens: Math.round(ctx * 0.75),
+          };
+          cfg.profiles.push(prof);
+          profileCreated = prof;
+        }
+        return { config: cfg };
+      });
+    }
+
+    return { entry, ...(profileCreated ? { profileCreated } : {}) };
+  }
+
+  async syncCatalog(
+    input:
+      | string
+      | {
+          providerId?: string;
+          apiFormat?: 'openai' | 'openai-responses' | 'anthropic';
+          baseUrl?: string;
+          apiKey?: string;
+          autoImportChatProfiles?: boolean;
+        },
+  ): Promise<
+    ModelCatalogSyncResult & {
+      models?: SyncedModelEntry[];
+      source?: 'live' | 'fallback';
+      counts?: Record<ModelModality, number>;
+      profilesUpdated?: boolean;
+      clientVersion?: string;
+    }
+  > {
+    const { config } = this.db.getModelConfigRow();
+    const opts = typeof input === 'string' ? { providerId: input } : input ?? {};
+    const provider = opts.providerId
+      ? config.providers.find((p) => p.id === opts.providerId)
+      : config.providers.find((p) => p.baseUrl !== 'demo://local') ?? config.providers[0];
+
+    const providerId = provider?.id ?? opts.providerId ?? 'prov-demo';
+    const baseUrl = opts.baseUrl?.trim() || provider?.baseUrl || 'demo://local';
+    const apiFormat = opts.apiFormat || provider?.apiFormat || 'openai';
+    const oauthProviderId = provider?.oauthProviderId;
+    const isOAuth =
+      !opts.apiKey &&
+      provider?.authType === 'oauth' &&
+      Boolean(provider.oauthAccountId) &&
+      Boolean(this.oauthManager);
+    const isCodexBackend =
+      oauthProviderId === 'openai-codex' || baseUrl.toLowerCase().includes('chatgpt.com/backend-api/codex');
+    const isCursorBackend =
+      oauthProviderId === 'cursor' || baseUrl.toLowerCase().includes('api2.cursor.sh');
+    const isGeminiNative =
+      (oauthProviderId === 'google-gemini' || baseUrl.toLowerCase().includes('generativelanguage.googleapis.com')) &&
+      !baseUrl.toLowerCase().includes('/openai');
+    let apiKey = opts.apiKey || provider?.apiKey;
+    let chatgptAccountId: string | null = null;
+    const syncedAtMs = Date.now();
+
+    if (baseUrl === 'demo://local') {
+      const demoEntries: SyncedModelEntry[] = [
+        {
+          id: 'rokbot-demo-1',
+          displayName: 'RokBot Demo',
+          modality: 'chat',
+          contextWindowTokens: 128_000,
+          family: 'rokbot-demo',
+          source: 'builtin',
+        },
+      ];
+      return {
+        ok: true,
+        providerId,
+        syncedAtMs,
+        addedCount: 0,
+        updatedCount: 0,
+        totalCount: demoEntries.length,
+        modelIds: demoEntries.map((m) => m.id),
+        models: demoEntries,
+        source: 'live',
+        counts: countModelsByModality(demoEntries),
+        error: null,
+      };
+    }
+
+    const persistSyncedEntries = (
+      entries: SyncedModelEntry[],
+      source: 'live' | 'fallback',
+      errMsg: string | null,
+      clientVersion?: string,
+    ) => {
+      // Preserve user-added manual entries across re-syncs
+      const existingV2 = this.db.getJsonScope<
+        Record<
+          string,
+          { models: SyncedModelEntry[]; syncedAtMs: number; clientVersion?: string; source: 'live' | 'fallback'; error?: string | null }
+        >
+      >('model_catalog_synced_v2', {});
+      const prevManual = (existingV2[providerId]?.models ?? []).filter((m) => m.source === 'manual');
+      const seenIds = new Set(entries.map((m) => m.id.toLowerCase()));
+      const combined = [...entries];
+      for (const m of prevManual) {
+        if (!seenIds.has(m.id.toLowerCase())) {
+          seenIds.add(m.id.toLowerCase());
+          combined.push(m);
+        }
+      }
+      const mergedWithBuiltins = mergeBuiltinMediaModels(combined, {
+        oauthProviderId,
+        apiFormat,
+        baseUrl,
+      });
+
+      const existingLegacy = this.db.getJsonScope<Record<string, string[]>>('model_catalog_synced', {});
+      const prevIds = new Set(existingLegacy[providerId] ?? []);
+      const modelIds = mergedWithBuiltins.map((m) => m.id);
+      const addedCount = modelIds.filter((id) => !prevIds.has(id)).length;
+      const updatedCount = modelIds.length - addedCount;
+      existingLegacy[providerId] = modelIds;
+      this.db.setJsonScope('model_catalog_synced', existingLegacy);
+
+      existingV2[providerId] = {
+        models: mergedWithBuiltins,
+        syncedAtMs,
+        ...(clientVersion ? { clientVersion } : {}),
+        source,
+        error: errMsg,
+      };
+      this.db.setJsonScope('model_catalog_synced_v2', existingV2);
+
+      return { mergedWithBuiltins, modelIds, addedCount, updatedCount };
+    };
+
+    const syncProfilesFromLive = (entries: SyncedModelEntry[]): boolean => {
+      if (!opts.autoImportChatProfiles || !provider) return false;
+      const liveChat = entries.filter((m) => m.modality === 'chat' && !m.hidden);
+      if (liveChat.length === 0) return false;
+
+      let changed = false;
+      this.db.mutateModelConfig((cfg) => {
+        const provProfiles = cfg.profiles.filter((p) => p.providerId === providerId);
+        const liveById = new Map(liveChat.map((m) => [m.id, m]));
+
+        // Update context window / efforts on existing profiles that match live metadata
+        for (const p of provProfiles) {
+          const live = liveById.get(p.model);
+          if (live) {
+            if (live.contextWindowTokens && p.contextWindowTokens !== live.contextWindowTokens) {
+              p.contextWindowTokens = live.contextWindowTokens;
+              p.summaryThresholdTokens = Math.round(live.contextWindowTokens * 0.75);
+              changed = true;
+            }
+            if (live.efforts && live.efforts.length > 0 && !p.effortsMode) {
+              p.efforts = ['default', ...live.efforts.filter((e) => e !== 'default')] as EffortLevel[];
+              changed = true;
+            }
+          }
+        }
+
+        // Determine if current profiles are exclusively outdated static fallback guesses
+        const hasAnyMatchingLive = provProfiles.some((p) => liveById.has(p.model));
+        const shouldSeedTopLive = provProfiles.length === 0 || (isOAuth && !hasAnyMatchingLive);
+        if (shouldSeedTopLive) {
+          const usedIds = new Set(cfg.profiles.map((p) => p.id));
+          const isOpenRouterProv = isOpenRouterBaseUrl(baseUrl);
+          const toSeed = isOpenRouterProv
+            ? [
+                ...liveChat.filter((m) => m.id === 'openrouter/free'),
+                ...liveChat.filter((m) => m.id !== 'openrouter/free' && m.isFree).slice(0, 3),
+                ...liveChat.filter((m) => m.id !== 'openrouter/free' && !m.isFree).slice(0, 2),
+              ].slice(0, 6)
+            : liveChat.slice(0, 6);
+          const created: ModelProfile[] = [];
+          for (const entry of toSeed) {
+            const safeSlug = entry.id.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 28) || 'model';
+            const provSlug = (oauthProviderId || providerId)
+              .toLowerCase()
+              .replace(/[^a-z0-9]+/g, '-')
+              .replace(/^-|-$/g, '')
+              .slice(0, 16) || 'prov';
+            let candId = `prof-${provSlug}-${safeSlug}`;
+            let n = 2;
+            while (usedIds.has(candId)) {
+              candId = `prof-${provSlug}-${safeSlug}-${n++}`;
+            }
+            usedIds.add(candId);
+            const ctx = entry.contextWindowTokens ?? 128_000;
+            created.push({
+              id: candId,
+              name: `${provider.name} · ${entry.displayName}`,
+              providerId,
+              model: entry.id,
+              efforts: (entry.efforts && entry.efforts.length > 0
+                ? ['default', ...entry.efforts.filter((e) => e !== 'default')]
+                : ['default', 'low', 'medium', 'high']) as EffortLevel[],
+              contextWindowTokens: ctx,
+              summaryThresholdTokens: Math.round(ctx * 0.75),
+            });
+          }
+
+          if (isOAuth && !hasAnyMatchingLive && provProfiles.length > 0) {
+            const oldIds = new Set(provProfiles.map((p) => p.id));
+            const firstNewId = created[0]!.id;
+            cfg.profiles = cfg.profiles.filter((p) => !oldIds.has(p.id));
+            cfg.profiles.push(...created);
+            if (cfg.defaultRoute && oldIds.has(cfg.defaultRoute.profileId)) {
+              cfg.defaultRoute.profileId = firstNewId;
+            }
+            for (const [bid, br] of Object.entries(cfg.botRoutes)) {
+              if (oldIds.has(br.profileId)) cfg.botRoutes[bid] = { ...br, profileId: firstNewId };
+            }
+            changed = true;
+          } else {
+            for (const prof of created) {
+              if (!cfg.profiles.some((p) => p.providerId === providerId && p.model === prof.model)) {
+                cfg.profiles.push(prof);
+                changed = true;
+              }
+            }
+          }
+        }
+        return { config: cfg };
+      });
+      return changed;
+    };
+
+    try {
+      if (isOAuth && provider?.oauthAccountId && this.oauthManager) {
+        const meta = await this.oauthManager.resolveAccessTokenWithMeta(provider.oauthAccountId);
+        apiKey = meta.token;
+        chatgptAccountId = meta.chatgptAccountId;
+      }
+      if (
+        oauthProviderId?.startsWith('magpie:') &&
+        this.magpiePlugins &&
+        provider?.oauthAccountId
+      ) {
+        const mpId = oauthProviderId.slice('magpie:'.length);
+        const mpEntries = await this.magpiePlugins.fetchModels(mpId, provider.oauthAccountId);
+        const saved = persistSyncedEntries(mpEntries, 'live', null);
+        const profilesUpdated = syncProfilesFromLive(mpEntries);
+        return {
+          ok: true,
+          providerId,
+          syncedAtMs,
+          addedCount: saved.addedCount,
+          updatedCount: saved.updatedCount,
+          totalCount: saved.mergedWithBuiltins.length,
+          modelIds: saved.modelIds,
+          models: saved.mergedWithBuiltins,
+          source: 'live',
+          counts: countModelsByModality(saved.mergedWithBuiltins),
+          profilesUpdated,
+          error: null,
+        };
+      }
+      if (isCursorBackend && apiKey) {
+        const cursorEntries = await fetchCursorModels(apiKey, {
+          refresh: true,
+          fetchImpl: this.opts.fetchImpl,
+        });
+        const saved = persistSyncedEntries(cursorEntries, 'live', null);
+        const profilesUpdated = syncProfilesFromLive(cursorEntries);
+        return {
+          ok: true,
+          providerId,
+          syncedAtMs,
+          addedCount: saved.addedCount,
+          updatedCount: saved.updatedCount,
+          totalCount: saved.mergedWithBuiltins.length,
+          modelIds: saved.modelIds,
+          models: saved.mergedWithBuiltins,
+          source: 'live',
+          counts: countModelsByModality(saved.mergedWithBuiltins),
+          profilesUpdated,
+          error: null,
+        };
+      }
+      const fetchFn = this.opts.fetchImpl ?? (globalThis.fetch as FetchLike);
+      const isOpenRouter = isOpenRouterBaseUrl(baseUrl);
+      if (isOpenRouter) {
+        const cleanOrBase = baseUrl.replace(/\/+$/, '').replace(/\/models.*$/i, '');
+        const orHeaders: Record<string, string> = {
+          Accept: 'application/json',
+          'HTTP-Referer': 'https://rokbot.dev',
+          'X-Title': 'RokBot',
+          ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+          ...(provider?.headers ?? {}),
+        };
+        const ac = new AbortController();
+        const timer = setTimeout(() => ac.abort(), 15_000);
+        timer.unref?.();
+        let allJson: unknown;
+        let videoJson: unknown = null;
+        try {
+          const [allResp, vidResp] = await Promise.all([
+            fetchFn(`${cleanOrBase}/models?output_modalities=all`, {
+              method: 'GET',
+              headers: orHeaders,
+              signal: ac.signal,
+            }),
+            fetchFn(`${cleanOrBase}/videos/models`, {
+              method: 'GET',
+              headers: orHeaders,
+              signal: ac.signal,
+            }).catch(() => null),
+          ]);
+          if (!allResp.ok) {
+            const txt = await allResp.text().catch(() => '');
+            return {
+              ok: false,
+              providerId,
+              syncedAtMs,
+              addedCount: 0,
+              updatedCount: 0,
+              totalCount: 0,
+              modelIds: [],
+              error: `HTTP ${allResp.status}: ${txt.slice(0, 200)}`,
+            };
+          }
+          allJson = await allResp.json();
+          if (vidResp && vidResp.ok) {
+            videoJson = await vidResp.json().catch(() => null);
+          }
+        } finally {
+          clearTimeout(timer);
+        }
+        const orEntries = parseOpenRouterModelsPayload(allJson, videoJson);
+        const saved = persistSyncedEntries(orEntries, 'live', null);
+        const profilesUpdated = syncProfilesFromLive(saved.mergedWithBuiltins);
+        this.refreshExportedUsagePrices();
+        return {
+          ok: true,
+          providerId,
+          syncedAtMs,
+          addedCount: saved.addedCount,
+          updatedCount: saved.updatedCount,
+          totalCount: saved.mergedWithBuiltins.length,
+          modelIds: saved.modelIds,
+          models: saved.mergedWithBuiltins,
+          source: 'live',
+          counts: countModelsByModality(saved.mergedWithBuiltins),
+          profilesUpdated,
+          error: null,
+        };
+      }
+      const url = (() => {
+        const trimmed = baseUrl.replace(/\/+$/, '');
+        if (isCodexBackend) {
+          return `${trimmed}/models?client_version=${encodeURIComponent(CODEX_CLIENT_VERSION)}`;
+        }
+        if (isGeminiNative) {
+          return joinUrl(trimmed, '/models');
+        }
+        if (apiFormat === 'anthropic') {
+          if (trimmed.endsWith('/models')) return trimmed;
+          try {
+            const parsed = new URL(trimmed);
+            if (parsed.pathname === '' || parsed.pathname === '/') {
+              return `${trimmed}/v1/models`;
+            }
+          } catch {
+            // non-URL relative base path
+          }
+        }
+        return joinUrl(trimmed, '/models');
+      })();
+
+      const buildHeaders = (tok?: string): Record<string, string> => {
+        if (isCodexBackend && tok) {
+          return buildCodexOAuthHeaders(tok, chatgptAccountId);
+        }
+        const headers: Record<string, string> = { Accept: 'application/json' };
+        if (apiFormat === 'anthropic') {
+          headers['anthropic-version'] = '2023-06-01';
+          if (isOAuth) {
+            if (tok) headers.Authorization = `Bearer ${tok}`;
+            headers['anthropic-beta'] = 'oauth-2025-04-20';
+          } else if (tok) {
+            headers['x-api-key'] = tok;
+          }
+        } else if (tok) {
+          headers.Authorization = `Bearer ${tok}`;
+        }
+        const oauthHeaders = isOAuth ? this.buildOAuthHeaders(oauthProviderId, tok, chatgptAccountId) : undefined;
+        if (oauthHeaders) {
+          Object.assign(headers, oauthHeaders);
+        }
+        return headers;
+      };
+
+      const ac = new AbortController();
+      const timer = setTimeout(() => ac.abort(), 12_000);
+      timer.unref?.();
+      let resp: Response;
+      try {
+        resp = await fetchFn(url, { method: 'GET', headers: buildHeaders(apiKey), signal: ac.signal });
+        if (resp.status === 401 && isOAuth && provider?.oauthAccountId && this.oauthManager) {
+          const meta = await this.oauthManager.resolveAccessTokenWithMeta(provider.oauthAccountId, {
+            forceRefresh: true,
+          });
+          apiKey = meta.token;
+          chatgptAccountId = meta.chatgptAccountId;
+          resp = await fetchFn(url, { method: 'GET', headers: buildHeaders(apiKey), signal: ac.signal });
+        }
+      } finally {
+        clearTimeout(timer);
+      }
+
+      if (!resp.ok) {
+        const txt = await resp.text();
+        // Anthropic OAuth tokens often receive 403/404 on /v1/models; fall back cleanly to curated models
+        if (isOAuth && oauthProviderId === 'anthropic-claude' && (resp.status === 403 || resp.status === 404)) {
+          const fallbackIds = ['claude-opus-4-6', 'claude-sonnet-4-6', 'claude-haiku-4-5'];
+          const fallbackEntries: SyncedModelEntry[] = fallbackIds.map((id) => ({
+            id,
+            displayName: inferModelDisplayName(id),
+            modality: 'chat',
+            contextWindowTokens: 200_000,
+            family: extractModelFamily(id),
+            source: 'fallback',
+          }));
+          const saved = persistSyncedEntries(fallbackEntries, 'fallback', null);
+          return {
+            ok: true,
+            providerId,
+            syncedAtMs,
+            addedCount: saved.addedCount,
+            updatedCount: saved.updatedCount,
+            totalCount: saved.mergedWithBuiltins.length,
+            modelIds: saved.modelIds,
+            models: saved.mergedWithBuiltins,
+            source: 'fallback',
+            counts: countModelsByModality(saved.mergedWithBuiltins),
+            error: null,
+          };
+        }
+        return {
+          ok: false,
+          providerId,
+          syncedAtMs,
+          addedCount: 0,
+          updatedCount: 0,
+          totalCount: 0,
+          modelIds: [],
+          error: `HTTP ${resp.status}: ${txt.slice(0, 200)}`,
+        };
+      }
+
+      const json = (await resp.json()) as Record<string, unknown>;
+      let entries: SyncedModelEntry[];
+      if (isCodexBackend) {
+        entries = parseCodexModelsPayload(json);
+      } else {
+        const rawList = Array.isArray(json.data)
+          ? (json.data as unknown[])
+          : Array.isArray(json.models)
+            ? (json.models as unknown[])
+            : [];
+        const seen = new Set<string>();
+        entries = [];
+        for (const item of rawList) {
+          if (typeof item === 'string') {
+            const id = item.replace(/^models\//, '').trim();
+            if (!id || seen.has(id)) continue;
+            seen.add(id);
+            entries.push({
+              id,
+              displayName: inferModelDisplayName(id),
+              modality: classifyModelModality(id),
+              contextWindowTokens: inferModelContextWindow(id),
+              family: extractModelFamily(id),
+              source: 'live',
+            });
+            continue;
+          }
+          if (!item || typeof item !== 'object') continue;
+          const obj = item as Record<string, unknown>;
+          if (obj.visibility === 'hide') continue;
+          const rawId =
+            (typeof obj.slug === 'string' && obj.slug.trim()) ||
+            (typeof obj.id === 'string' && obj.id.trim()) ||
+            (typeof obj.name === 'string' && obj.name.trim()) ||
+            '';
+          const id = rawId.replace(/^models\//, '').trim();
+          if (!id || seen.has(id)) continue;
+          seen.add(id);
+
+          const rawDisplay =
+            (typeof obj.display_name === 'string' && obj.display_name) ||
+            (typeof obj.displayName === 'string' && obj.displayName) ||
+            (typeof obj.name === 'string' && !obj.name.startsWith('models/') && obj.name !== id ? obj.name : undefined);
+          const rawCtx = extractProviderContextWindow(obj);
+          const maxOut =
+            (typeof obj.max_output_tokens === 'number' && obj.max_output_tokens > 0 && Math.round(obj.max_output_tokens)) ||
+            (typeof obj.outputTokenLimit === 'number' && obj.outputTokenLimit > 0 && Math.round(obj.outputTokenLimit)) ||
+            undefined;
+          const outputModalities = Array.isArray(obj.output_modalities)
+            ? obj.output_modalities.filter((x): x is string => typeof x === 'string')
+            : undefined;
+          const inputModalities = Array.isArray(obj.input_modalities)
+            ? obj.input_modalities.filter((x): x is string => typeof x === 'string')
+            : undefined;
+          const efforts = extractProviderEfforts(obj);
+          const modality = classifyModelModality(id, {
+            outputModalities,
+            type: typeof obj.type === 'string' ? obj.type : undefined,
+          });
+          const costPerMillion = modality === 'chat' ? resolveModelPricing(id) : undefined;
+          const refMaxOut = maxOut ?? resolveModelReference(id).maxOutputTokens;
+          entries.push({
+            id,
+            displayName: inferModelDisplayName(id, rawDisplay),
+            modality,
+            contextWindowTokens: inferModelContextWindow(id, rawCtx),
+            ...(refMaxOut ? { maxOutputTokens: refMaxOut } : {}),
+            ...(efforts && efforts.length > 0 ? { efforts } : {}),
+            ...(inputModalities && inputModalities.length > 0 ? { inputModalities } : {}),
+            ...(costPerMillion ? { costPerMillion } : {}),
+            family: extractModelFamily(id),
+            source: 'live',
+          });
+        }
+      }
+
+      const saved = persistSyncedEntries(
+        entries,
+        'live',
+        null,
+        isCodexBackend ? CODEX_CLIENT_VERSION : undefined,
+      );
+      const profilesUpdated = syncProfilesFromLive(saved.mergedWithBuiltins);
+      this.refreshExportedUsagePrices();
+
+      return {
+        ok: true,
+        providerId,
+        syncedAtMs,
+        addedCount: saved.addedCount,
+        updatedCount: saved.updatedCount,
+        totalCount: saved.mergedWithBuiltins.length,
+        modelIds: saved.modelIds,
+        models: saved.mergedWithBuiltins,
+        source: 'live',
+        counts: countModelsByModality(saved.mergedWithBuiltins),
+        profilesUpdated,
+        ...(isCodexBackend ? { clientVersion: CODEX_CLIENT_VERSION } : {}),
+        error: null,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        providerId,
+        syncedAtMs,
+        addedCount: 0,
+        updatedCount: 0,
+        totalCount: 0,
+        modelIds: [],
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  listCatalog() {
+    const { config } = this.db.getModelConfigRow();
+    const models: {
+      id: string;
+      efforts: EffortLevel[];
+      source: 'provider' | 'reference';
+      contextWindowTokens: number;
+      summaryThresholdTokens: number;
+    }[] = config.profiles.map((p) => ({
+      id: p.model,
+      efforts: p.efforts ?? (['default', 'low', 'medium', 'high'] as EffortLevel[]),
+      source: 'provider' as const,
+      contextWindowTokens: p.contextWindowTokens ?? 128_000,
+      summaryThresholdTokens: p.summaryThresholdTokens ?? 96_000,
+    }));
+    const syncedMap = this.db.getJsonScope<Record<string, string[]>>('model_catalog_synced', {});
+    for (const ids of Object.values(syncedMap)) {
+      for (const id of ids) {
+        if (!models.some((m) => m.id === id)) {
+          models.push({
+            id,
+            efforts: ['default', 'low', 'medium', 'high'],
+            source: 'provider',
+            contextWindowTokens: 128_000,
+            summaryThresholdTokens: 96_000,
+          });
+        }
+      }
+    }
+    const reference: {
+      id: string;
+      efforts: EffortLevel[];
+      source: 'reference';
+      contextWindowTokens: number;
+      summaryThresholdTokens: number;
+    }[] = [
+      { id: 'rokbot-demo-1', efforts: ['default', 'low', 'medium', 'high'], source: 'reference', contextWindowTokens: 128_000, summaryThresholdTokens: 96_000 },
+      { id: 'gpt-4.1', efforts: ['default', 'low', 'medium', 'high'], source: 'reference', contextWindowTokens: 128_000, summaryThresholdTokens: 96_000 },
+      { id: 'claude-sonnet-4-20250514', efforts: ['default', 'low', 'medium', 'high'], source: 'reference', contextWindowTokens: 200_000, summaryThresholdTokens: 150_000 },
+    ];
+    for (const r of reference) {
+      if (!models.some((m) => m.id === r.id)) models.push(r);
+    }
+    return { ok: true, models };
+  }
+}

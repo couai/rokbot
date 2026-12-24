@@ -1,0 +1,32 @@
+{
+  "name": "@rokbot/design-tokens",
+  "version": "0.1.0",
+  "description": "Cleanroom light/dark design tokens, CSS/Compose/SwiftUI generators, logos, and notification sounds for RokBot",
+  "license": "SEE LICENSE IN LICENSE",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./tokens.json": "./tokens.json",
+    "./tokens.css": "./dist/tokens.css",
+    "./kotlin": "./dist/RokBotTokens.kt",
+    "./swift": "./dist/RokBotTokens.swift"
+  },
+  "files": [
+    "dist",
+    "assets",
+    "tokens.json"
+  ],
+  "scripts": {
+    "build": "python3 scripts/generate-sounds.py && node scripts/build-tokens.mjs && tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node scripts/build-tokens.mjs --check"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.2"
+  }
+}

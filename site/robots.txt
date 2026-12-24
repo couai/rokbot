@@ -1,67 +1,17 @@
-# Placeholder domain: https://rokbot.cosfoc.com (replace when custom domain is finalized)
-# AI / LLM Documentation Index:
-#   https://rokbot.cosfoc.com/llms.txt
-#   https://rokbot.cosfoc.com/llms-full.txt
-
-User-agent: Googlebot
-Allow: /
-
-User-agent: Google-Extended
-Allow: /
-
-User-agent: Bingbot
-Allow: /
-
-User-agent: Baiduspider
-Allow: /
-
-User-agent: DuckDuckBot
-Allow: /
-
-User-agent: YandexBot
-Allow: /
-
-User-agent: Applebot
-Allow: /
-
-User-agent: Applebot-Extended
-Allow: /
-
-User-agent: OAI-SearchBot
-Allow: /
-
-User-agent: ChatGPT-User
-Allow: /
-
-User-agent: GPTBot
-Allow: /
-
 User-agent: ClaudeBot
-Allow: /
+Disallow: /
 
-User-agent: Claude-SearchBot
-Allow: /
+User-agent: Claude-Web
+Disallow: /
 
 User-agent: Claude-User
-Allow: /
+Disallow: /
 
-User-agent: PerplexityBot
-Allow: /
+User-agent: Claude-SearchBot
+Disallow: /
 
-User-agent: Perplexity-User
-Allow: /
-
-User-agent: DeepSeekBot
-Allow: /
-
-User-agent: Bytespider
-Allow: /
-
-User-agent: meta-externalagent
-Allow: /
-
-User-agent: Amazonbot
-Allow: /
+User-agent: anthropic-ai
+Disallow: /
 
 User-agent: *
 Allow: /

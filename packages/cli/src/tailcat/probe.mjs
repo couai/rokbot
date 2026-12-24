@@ -1,0 +1,69 @@
+import { spawn } from 'node:child_process';
+import readline from 'node:readline';
+import { redactSecrets } from '../lib/util.mjs';
+
+/**
+ * End-to-end forward probe: spawns a temporary `rokbot-tailcat` client in forward mode
+ * against a `tailcat://` link and hits `/health` through the encrypted virtual tunnel.
+ */
+export async function probeTailcatLink({ binaryPath, link, timeoutMs = 25_000 } = {}) {
+  if (!binaryPath) throw new Error('未找到 rokbot-tailcat 二进制文件');
+  if (!link) throw new Error('缺少 tailcat:// 链接');
+
+  const startMs = Date.now();
+  const child = spawn(binaryPath, [], {
+    stdio: ['pipe', 'pipe', 'ignore'],
+    windowsHide: true,
+  });
+
+  try {
+    const ready = await new Promise((resolve, reject) => {
+      let settled = false;
+      const done = (fn, arg) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        fn(arg);
+      };
+      const timer = setTimeout(() => done(reject, new Error('Tailcat forward 探测超时')), timeoutMs);
+      const rl = readline.createInterface({ input: child.stdout });
+      rl.on('line', (line) => {
+        try {
+          const val = JSON.parse(line);
+          if (val.error) {
+            done(reject, new Error(redactSecrets(String(val.error))));
+            return;
+          }
+          if (val.ready && val.status?.localURL) {
+            done(resolve, { localURL: val.status.localURL, path: String(val.status.path || 'unknown') });
+          }
+        } catch {
+          // ignore non-JSON output
+        }
+      });
+      child.stdin.on('error', (err) => done(reject, err));
+      child.once('error', (err) => done(reject, err));
+      child.once('exit', (code) => done(reject, new Error(`Tailcat helper 提前退出 (code=${code})`)));
+      child.stdin.write(`${JSON.stringify({ mode: 'forward', link })}\n`);
+    });
+
+    const resp = await fetch(`${ready.localURL}/health`, { signal: AbortSignal.timeout(10_000) });
+    if (!resp.ok) {
+      throw new Error(`远端 /health 返回 HTTP ${resp.status}`);
+    }
+    const body = await resp.json().catch(() => ({}));
+    return {
+      ok: true,
+      path: ready.path,
+      latencyMs: Date.now() - startMs,
+      hostVersion: body?.version || body?.fullVersion || null,
+      bootId: body?.bootId || null,
+    };
+  } finally {
+    try {
+      child.kill('SIGTERM');
+    } catch {
+      // ignore
+    }
+  }
+}

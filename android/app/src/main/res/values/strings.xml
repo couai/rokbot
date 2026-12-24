@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">RokBot</string>
+    <string name="widget_status_description">Live Main Bot &amp; active Bots status with quick chat and voice call launch</string>
+</resources>

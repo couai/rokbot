@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="rokbot-app-tile" x1="220" y1="0" x2="820" y2="1024" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#faf7ef"/>
+      <stop offset="55%" stop-color="#f3eee3"/>
+      <stop offset="100%" stop-color="#e8e1d2"/>
+    </linearGradient>
+    <radialGradient id="rokbot-app-cast" cx="54%" cy="56%" r="50%">
+      <stop offset="0%" stop-color="#171614" stop-opacity="0.34"/>
+      <stop offset="68%" stop-color="#171614" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#171614" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="rokbot-app-chassis" cx="38%" cy="32%" r="68%">
+      <stop offset="0%" stop-color="#4b4e57"/>
+      <stop offset="38%" stop-color="#2c2e34"/>
+      <stop offset="80%" stop-color="#18191d"/>
+      <stop offset="100%" stop-color="#101114"/>
+    </radialGradient>
+    <linearGradient id="rokbot-app-rim" x1="240" y1="200" x2="780" y2="840" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6a6e7a" stop-opacity="0.65"/>
+      <stop offset="50%" stop-color="#2a2c31" stop-opacity="0.35"/>
+      <stop offset="100%" stop-color="#58534a" stop-opacity="0.45"/>
+    </linearGradient>
+    <radialGradient id="rokbot-app-spark" cx="36%" cy="32%" r="68%">
+      <stop offset="0%" stop-color="#8ae2ff"/>
+      <stop offset="40%" stop-color="#1890ff"/>
+      <stop offset="85%" stop-color="#0055c4"/>
+      <stop offset="100%" stop-color="#00398f"/>
+    </radialGradient>
+  </defs>
+  <rect width="1024" height="1024" rx="236" fill="url(#rokbot-app-tile)"/>
+  <rect x="8" y="8" width="1008" height="1008" rx="228" fill="none" stroke="#ffffff" stroke-opacity="0.88" stroke-width="8"/>
+  <g transform="translate(506 512) scale(0.96) translate(-512 -512)">
+    <ellipse cx="536" cy="552" rx="355" ry="355" fill="url(#rokbot-app-cast)"/>
+    <path
+      d="M 512 172 C 740 172 862 294 862 522 C 862 750 740 872 512 872 C 284 872 162 750 162 522 C 162 294 284 172 512 172 Z"
+      fill="url(#rokbot-app-chassis)"
+      stroke="url(#rokbot-app-rim)"
+      stroke-width="14"
+      stroke-linejoin="round"
+    />
+    <rect x="334" y="394" width="116" height="256" rx="58" fill="#fffaf0" transform="rotate(18 392 522)"/>
+    <rect x="574" y="394" width="116" height="256" rx="58" fill="#fffaf0" transform="rotate(18 632 522)"/>
+    <circle cx="840" cy="188" r="50" fill="url(#rokbot-app-spark)"/>
+    <circle cx="823" cy="171" r="14" fill="#ffffff" fill-opacity="0.72"/>
+  </g>
+</svg>

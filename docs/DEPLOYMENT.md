@@ -1,0 +1,112 @@
+# 服务端部署与运维指南 (Deployment)
+
+RokBot 将控制面（`@rokbot/host`）与执行面（`box`）解耦，支持 **4 种弹性部署模式**（`local` / `host` / `remote` / `none`），并支持按 Bot / 按用户混搭路由。
+
+## 1. 四种部署模式资源占用与能力对照
+
+| 部署模式 | `ROKBOT_BOX_MODE` | 架构组成 | 最低资源 | 推荐资源 | Shell / FS | GUI / 浏览器 / noVNC | 隔离级别 | 典型场景 |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **容器 Box**（默认推荐） | `local` | Docker `host` + 隔离 `boxd` 桌面容器 | **2 vCPU / 4 GB RAM** / ~6–10 GB 磁盘 | **4 vCPU / 8 GB RAM** / 20 GB+ 磁盘 | 完整隔离 Linux Shell + 工作区 FS | 完整 Linux GUI + Chromium/Playwright CDP + noVNC + 最多 8 个 Fork 桌面 | 强隔离（独立容器） | 个人自托管、团队生产环境 |
+| **宿主机模式** | `host` | 免 Docker，Host 直跑（`HostLocalBoxClient`），部署机即 Box | **1 vCPU / 512 MB–1 GB RAM** / ~300–500 MB 磁盘 | **2 vCPU / 2 GB+ RAM** | 直连宿主机工具链（Git / Node / Python / Xcode / GPU） | 可选：需图形会话并显式开启 `hostGuiEnabled`；noVNC 需外部 `hostVncUrl` | 进程级约束（无容器隔离） | Mac mini、闲置电脑、免 Docker 环境 |
+| **远程 Box 池** | `remote` | 轻量 Host 常驻 VPS/NAS，调度一台或多台远程 `boxd` | Host：**1C / 512 MB–1 GB**<br/>每台 Box：**2C / 4 GB** | Host：**1C / 1 GB**<br/>每台 Box：**4C / 8 GB+** | 与容器 Box 100% 一致（可接多台） | 与容器 Box 100% 一致（GUI / CDP / noVNC / Fork） | 强隔离（主机级分离） | 低价 VPS Host + 高性能计算节点、多租户隔离 |
+| **No-Box 模式** | `none` | 仅运行 `@rokbot/host`，禁用服务端云电脑 | **1 vCPU / 512 MB RAM** / ~300 MB 磁盘 | **1 vCPU / 1 GB RAM** | 关闭（返回 `E_NO_BOX`） | 关闭 | 最高（零服务端命令执行） | 1C512M–1G VPS、纯 AI 对话/语音/画布、严禁服务端执行命令 |
+
+> **说明**
+> - **内存参考**：`none` 常驻约 100–200 MB；`host` 常驻约 120–250 MB；`local`（`host + box`）空载约 550–900 MB，Chromium/Playwright 并发峰值约 1.5–3 GB（Compose 默认 `shm_size: 1gb`）。内置 Box 配额预设为 `standard: 2C4G`、`high: 4C8G`。
+> - **核心 AI 能力在 4 种模式下全部可用**：多 Bot 团队与群聊、Markdown 记忆、API/OAuth 路由（最多 12 级备用）、用量统计、实时语音通话、HTML/JS Canvas、插件、审批与桌面端本地授权工具均不受 Box 模式影响。
+> - **支持按 Bot / 按用户混搭**：在 `/admin/` 或 `rokbot` TUI 中可为不同 Bot 或用户单独指定 `executionBoxId`（某台 Box ID、`host` 或 `none`），无需重装或重启。
+
+---
+
+## 2. 按模式快速部署
+
+### A. 使用 `npx rokbot`（推荐，免克隆）
+
+```bash
+# 打开全屏交互式 TUI（Node.js >= 20，零运行时依赖）
+npx rokbot
+
+# 或按模式一键初始化并启动：
+npx rokbot init --mode docker --box-mode local --start   # 1) 容器 Box（默认推荐）
+npx rokbot init --mode native --box-mode host --start    # 2) 宿主机模式（免 Docker）
+npx rokbot init --mode native --box-mode none --start    # 3) No-Box 模式（超轻量）
+```
+
+### B. 容器 Box 模式（Docker Compose）
+
+`box/docker-compose.yml` 提供开箱即用的 `host` + `box` 组合：
+
+```bash
+# 1. 先构建 Host 与 Web UI
+pnpm install
+pnpm --filter @rokbot/protocol build
+pnpm --filter @rokbot/design-tokens build
+pnpm --filter @rokbot/web-ui build
+pnpm --filter @rokbot/host build
+
+# 2. 启动容器
+cd box
+docker compose up -d --build
+```
+
+启动完成后访问：
+- Web 客户端：`http://<你的地址>:18990/web/`
+- 管理后台：`http://<你的地址>:18990/admin/`
+
+### C. 宿主机模式（`ROKBOT_BOX_MODE=host`）
+
+安全护栏默认启用：
+- 工作区默认限定在 `ROKBOT_HOST_BOX_WORKSPACE`（未设置时为 `<ROKBOT_DATA_DIR>/host-workspace`）及 `hostAllowedRoots` 白名单目录。
+- 自动从子进程环境中剥离 `ROKBOT_ADMIN_PASSWORD`、`ROKBOT_VAULT_MASTER_KEY`、`ROKBOT_BOX_TOKEN`、`BOXD_TOKEN`。
+- 始终拦截 `/proc`、`/sys`、`/dev`、`/etc/shadow`、`/etc/gshadow`、`/etc/sudoers`、`/run/boxd`。
+- 完整文件系统访问（`hostFullFs`）与宿主机 GUI 控制（`hostGuiEnabled`）默认关闭，需在管理后台显式开启；noVNC 需自备外部 `hostVncUrl`。
+
+### D. 远程 Box 池模式（`ROKBOT_BOX_MODE=remote`）
+
+1. 在算力节点启动 `box` 容器，并配置强随机 `BOXD_TOKEN`（推荐通过内网、Tailcat 或 HTTPS 反代访问）。
+2. 在 Host 节点设置 `ROKBOT_BOX_MODE=remote`，并在管理后台 `/admin/` 注册远程 Box 节点（支持 `local` / `remote` / `instabox` 类型）及对应 `execUrl` / `windowUrl` / `vncUrl` / `token`。
+3. 可为每个 Bot 或每个租户用户单独绑定不同的远程 Box（或设为 `host` / `none`）。
+
+### E. No-Box 模式（`ROKBOT_BOX_MODE=none`）
+
+仅部署 `@rokbot/host` 并设置 `ROKBOT_BOX_MODE=none`（也兼容别名 `disabled` / `off` / `no-box` / `nobox`）。服务端所有云 Shell / 文件 / 云浏览器 / noVNC 调用会返回 `E_NO_BOX`；已配对的 RokBot 桌面端仍可在用户显式授权的本地目录内执行本地工具。
+
+---
+
+## 3. 常用环境变量
+
+| 变量 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `PORT` | `18990` | Host 监听端口 |
+| `ROKBOT_BIND_IP` | `0.0.0.0` | 宿主机绑定 IP |
+| `ROKBOT_DATA_DIR` | `/data` | SQLite、记忆、附件与插件数据目录 |
+| `ROKBOT_PUBLIC_URL` | - | 对外可访问的 Host 基地址（用于分享链接与 OAuth 回调） |
+| `ROKBOT_ADMIN_PASSWORD` | - | 首次初始化管理员密码 |
+| `ROKBOT_BOX_MODE` | `local`（Compose） / `host`（CLI native） | 全局 Box 模式：`local`、`remote`、`host`、`none` |
+| `ROKBOT_HOST_BOX_WORKSPACE` | `<dataDir>/host-workspace` | 宿主机模式默认工作目录 |
+| `ROKBOT_BOX_EXEC_URL` | `http://box:1337` | `boxd` 执行服务地址 |
+| `ROKBOT_BOX_WINDOW_URL` | `http://box:1339` | `boxd` 窗口/GUI 服务地址 |
+| `ROKBOT_BOX_DESKTOP_VNC_URL` | `http://box:6080` | 桌面主屏 noVNC 服务地址 |
+| `ROKBOT_BOX_VNC_URL` | `http://box:6081` | Fork 窗口 noVNC 服务地址 |
+| `ROKBOT_BOX_TOKEN` | - | Host 与 Box 之间的鉴权令牌（生产环境务必修改） |
+| `ROKBOT_TTS_URL` | - | 可选 TTS 语音合成接口 |
+| `ROKBOT_TTS_API_KEY` | - | 可选 TTS API Key |
+| `ROKBOT_AGY_REMOTE_URL` | `auto` | 可选 `agy-remote` 上游代理地址 |
+| `TZ` | `Asia/Shanghai` | 容器时区 |
+
+---
+
+## 4. 模型配置（热生效）
+
+- 在客户端 **设置 → 模型** 或 `/admin/` 中添加服务商（支持 OpenAI / Anthropic 兼容 API Key 及 OAuth 授权接入）。
+- 可为每个 Bot 单独指定专属主模型、推理深度与最多 12 个备用模型；切换即时生效，**无需重启 Host**。
+
+---
+
+## 5. 数据持久化与备份
+
+Docker Compose 默认挂载以下命名卷：
+- `host-data`：数据库、用户记忆（`agents/<id>/memory/`）、上传附件、插件配置
+- `box-workspace` / `box-home`：云电脑工作目录与用户主目录
+
+建议定期备份 `host-data` 卷，并妥善保管 `.env` 与管理员凭证。

@@ -1,0 +1,16 @@
+name = "rokbot-updates-cdn"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+workers_dev = false
+
+routes = [
+  { pattern = "updates.rokbot.cosfoc.com/*", zone_name = "cosfoc.com" }
+]
+
+[cache]
+enabled = true
+cross_version_cache = true
+
+[[r2_buckets]]
+binding = "UPDATES_BUCKET"
+bucket_name = "rokbot-updates"

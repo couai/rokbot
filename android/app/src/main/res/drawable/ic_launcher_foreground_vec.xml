@@ -1,0 +1,73 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- RokBot Option C ("Pebble Spark") centered inside 72dp adaptive safe zone -->
+    <group
+        android:translateX="25.33"
+        android:translateY="25.33"
+        android:scaleX="0.056"
+        android:scaleY="0.056">
+        <!-- Soft contact shadow -->
+        <path
+            android:fillColor="#1A000000"
+            android:pathData="M512,188 C744,188 866,310 866,542 C866,774 744,896 512,896 C280,896 158,774 158,542 C158,310 280,188 512,188 Z" />
+        <!-- Smooth matte obsidian pebble body -->
+        <path
+            android:pathData="M512,172 C740,172 862,294 862,522 C862,750 740,872 512,872 C284,872 162,750 162,522 C162,294 284,172 512,172 Z"
+            android:strokeColor="#FF3D4047"
+            android:strokeWidth="18"
+            android:strokeLineJoin="round">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:type="linear"
+                    android:startX="512"
+                    android:startY="172"
+                    android:endX="512"
+                    android:endY="872">
+                    <item android:offset="0.0" android:color="#FF34363C" />
+                    <item android:offset="1.0" android:color="#FF151619" />
+                </gradient>
+            </aapt:attr>
+        </path>
+        <!-- Left tilted warm-white glowing eye (+18 deg) -->
+        <group
+            android:pivotX="392"
+            android:pivotY="522"
+            android:rotation="18">
+            <path
+                android:fillColor="#FFFFFAF0"
+                android:pathData="M332,450 A60,60 0 1,1 452,450 L452,594 A60,60 0 1,1 332,594 Z" />
+        </group>
+        <!-- Right tilted warm-white glowing eye (+18 deg) -->
+        <group
+            android:pivotX="632"
+            android:pivotY="522"
+            android:rotation="18">
+            <path
+                android:fillColor="#FFFFFAF0"
+                android:pathData="M572,450 A60,60 0 1,1 692,450 L692,594 A60,60 0 1,1 572,594 Z" />
+        </group>
+        <!-- Floating cobalt-blue status spark at upper-right shoulder -->
+        <path
+            android:fillColor="#290A84FF"
+            android:pathData="M852,116 A66,66 0 1,1 852,248 A66,66 0 1,1 852,116 Z" />
+        <path
+            android:pathData="M852,136 A46,46 0 1,1 852,228 A46,46 0 1,1 852,136 Z">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:type="linear"
+                    android:startX="834"
+                    android:startY="138"
+                    android:endX="870"
+                    android:endY="224">
+                    <item android:offset="0.0" android:color="#FF5AC8FA" />
+                    <item android:offset="1.0" android:color="#FF0A84FF" />
+                </gradient>
+            </aapt:attr>
+        </path>
+    </group>
+</vector>

@@ -1,0 +1,537 @@
+export type ChangelogPlatform = 'win' | 'mac' | 'linux' | 'web';
+
+type BulletTag = 'all' | 'desktop' | 'win' | 'mac' | 'linux' | 'web';
+
+interface TaggedHighlight {
+  zh: string;
+  en: string;
+  platforms?: BulletTag[];
+}
+
+export interface ChangelogRelease {
+  version: string;
+  date: string;
+  highlightsZh: string[];
+  highlightsEn: string[];
+  items?: TaggedHighlight[];
+}
+
+export const BUILTIN_CHANGELOG: ChangelogRelease[] = [
+  {
+    version: '0.1.22',
+    date: '2026-12-25',
+    highlightsZh: [
+      '严格插件化改造：Antigravity 远程、编码工作台与本地端口预览仅在安装并启用后显示，隔离多账号插件缓存，修复工作台 404/未启用报错展示与 Windows 标题栏按钮遮挡。',
+      '桌面端内置真实 Plugin SDK（安装、卸载、启用/停用持久化与安全 UI 资源读取），优化旧版 Host 兼容提示。',
+      '恢复原版流体光球星环绕转粒子动效（哑光配色无炫光），桌面端/Web 端切换 Bot 会话秒开无白屏闪烁。',
+      'Android 端 Bot 长按升级为 iOS 同款 Peek & Pop 预览卡片与背景模糊菜单。',
+      '仓库结构精简重构：移除各端 `-native` 后缀，合并备份旧版 `main` 为 `legacy-main`，纯自研版本成为主分支。',
+    ],
+    highlightsEn: [
+      'Strict plugin gating: Antigravity Remote, Coding Workbench, and Local Port Preview only appear when installed & enabled, with per-account plugin cache isolation, friendly workbench error recovery, and Windows titlebar overlay clearance.',
+      'Added full desktop Plugin SDK support (install, uninstall, persisted toggle, and safe UI asset reads) with clearer legacy Host compatibility diagnostics.',
+      'Restored the original matte orbiting satellite particle on the fluid orb avatar, and added instant keep-alive/prefetched Bot switching on Desktop & Web with zero blank-white flash.',
+      'Upgraded Android Bot long-press to iOS-style Peek & Pop preview card with dimmed/blurred action menu.',
+      'Cleaned up repository structure by removing `-native` suffixes, backing up legacy `main` to `legacy-main`, and promoting self-developed RokBot to `main`.',
+    ],
+    items: [
+      {
+        zh: '严格插件化改造：Antigravity 远程、编码工作台与本地端口预览仅在安装并启用后显示，隔离多账号插件缓存并修复工作台 404/未启用报错展示。',
+        en: 'Strict plugin gating: Antigravity Remote, Coding Workbench, and Local Port Preview only appear when installed & enabled, with per-account plugin cache isolation and friendly workbench error recovery.',
+        platforms: ['all'],
+      },
+      {
+        zh: '修复 Windows 标题栏按钮遮挡工作台右上角操作的问题。',
+        en: 'Fixed Windows titlebar window controls overlapping top-right workbench actions.',
+        platforms: ['win'],
+      },
+      {
+        zh: '桌面端内置真实 Plugin SDK（安装、卸载、启用/停用持久化与安全 UI 资源读取），优化旧版 Host 兼容提示。',
+        en: 'Added full desktop Plugin SDK support (install, uninstall, persisted toggle, and safe UI asset reads) with clearer legacy Host compatibility diagnostics.',
+        platforms: ['desktop'],
+      },
+      {
+        zh: '桌面端/Web 端切换 Bot 会话秒开无白屏闪烁，恢复原版流体光球星环绕转粒子动效（哑光配色无炫光）。',
+        en: 'Added instant keep-alive/prefetched Bot switching on Desktop & Web with zero blank-white flash, and restored the original matte orbiting satellite particle on the fluid orb avatar.',
+        platforms: ['desktop', 'web'],
+      },
+      {
+        zh: '仓库结构精简重构：移除各端 `-native` 后缀，纯自研版本成为主分支。',
+        en: 'Cleaned up repository structure by removing `-native` suffixes and promoting self-developed RokBot to `main`.',
+        platforms: ['all'],
+      },
+    ],
+  },
+  {
+    version: '0.1.21',
+    date: '2026-12-25',
+    highlightsZh: [
+      '新版 Host 插件化三层深度集成：常驻保活工作台（Antigravity 远程 / Codex & Claude 编码工作台 / 本地端口预览）、电脑托管状态融合、消息菜单交给工作台、/agy 与 /workbench 命令，以及任务完成通知点击直达对应会话。',
+      '全端支持流式语音转写，说话时实时增量出字且无重复。',
+      '修复桌面端顶部悬浮通话与操作按钮被窗口拖拽拦截的问题，修复反重力 AGY Remote 桌面端黑屏，兼容全局搜索 searchMessages。',
+      '修复群聊 Bot 改名同步、头像置于名称左侧并移除冗余快速 @ 栏。',
+    ],
+    highlightsEn: [
+      'Deep 3-layer plugin integration for New Host: persistent keep-alive workbench hub (Antigravity Remote / Codex & Claude Coding Workbench / Local Port Preview), computer hosting status fusion, message handoff actions, /agy & /workbench slash commands, and task-done notification deep-links.',
+      'Streaming voice dictation across all supported clients with live incremental transcription and deduplication.',
+      'Fixed Electron top floating call/action buttons hijacked by window dragging, fixed AGY Remote black screen on Desktop, and added searchMessages fallback compatibility.',
+      'Synced live Bot renames in group chats, moved speaker avatars to the left of names, and removed the redundant quick @ strip.',
+    ],
+    items: [
+      {
+        zh: '新版 Host 插件化三层深度集成：常驻保活工作台（Antigravity 远程 / Codex & Claude 编码工作台 / 本地端口预览）、电脑托管状态融合、消息菜单交给工作台、/agy 与 /workbench 命令，以及任务完成通知点击直达对应会话。',
+        en: 'Deep 3-layer plugin integration for New Host: persistent keep-alive workbench hub (Antigravity Remote / Codex & Claude Coding Workbench / Local Port Preview), computer hosting status fusion, message handoff actions, /agy & /workbench slash commands, and task-done notification deep-links.',
+        platforms: ['all'],
+      },
+      {
+        zh: '全端支持流式语音转写，说话时实时增量出字且无重复。',
+        en: 'Streaming voice dictation across all supported clients with live incremental transcription and deduplication.',
+        platforms: ['all'],
+      },
+      {
+        zh: '修复桌面端顶部悬浮通话与操作按钮被窗口拖拽拦截的问题，修复反重力 AGY Remote 桌面端黑屏，兼容全局搜索 searchMessages。',
+        en: 'Fixed Electron top floating call/action buttons hijacked by window dragging, fixed AGY Remote black screen on Desktop, and added searchMessages fallback compatibility.',
+        platforms: ['desktop', 'web'],
+      },
+      {
+        zh: '修复群聊 Bot 改名同步、头像置于名称左侧并移除冗余快速 @ 栏。',
+        en: 'Synced live Bot renames in group chats, moved speaker avatars to the left of names, and removed the redundant quick @ strip.',
+        platforms: ['all'],
+      },
+    ],
+  },
+  {
+    version: '0.1.20',
+    date: '2026-12-24',
+    highlightsZh: [
+      '修复桌面端与网页端连接旧版 Host 打开云电脑时无法操作（表现为类似透明遮罩层拦截点击/键盘）的问题：桌面端内嵌注入 VNC 控制桥接并隐藏原生侧栏按钮，网页端无桥接时切换控制权自动切换交互会话。',
+      '优化桌面端自动聚焦体验：新建 Bot、点击 Bot 名称编辑及主要弹窗打开时自动聚焦输入框。',
+    ],
+    highlightsEn: [
+      'Fixed uncontrollable Cloud Computer sessions on Desktop and Web against Legacy Host (appearing like an invisible overlay blocking clicks/keyboard): Desktop now injects the VNC control bridge and hides stock noVNC chrome, and Web automatically reloads into an interactive session when unbridged.',
+      'Improved Desktop auto-focus UX across New Bot, inline Bot name editing, and primary dialogs.',
+    ],
+    items: [
+      {
+        zh: '修复桌面端与网页端连接旧版 Host 打开云电脑时无法操作（表现为类似透明遮罩层拦截点击/键盘）的问题：桌面端内嵌注入 VNC 控制桥接并隐藏原生侧栏按钮，网页端无桥接时切换控制权自动切换交互会话。',
+        en: 'Fixed uncontrollable Cloud Computer sessions on Desktop and Web against Legacy Host (appearing like an invisible overlay blocking clicks/keyboard): Desktop now injects the VNC control bridge and hides stock noVNC chrome, and Web automatically reloads into an interactive session when unbridged.',
+        platforms: ['desktop', 'web'],
+      },
+      {
+        zh: '优化桌面端自动聚焦体验：新建 Bot、点击 Bot 名称编辑及主要弹窗打开时自动聚焦输入框。',
+        en: 'Improved Desktop auto-focus UX across New Bot, inline Bot name editing, and primary dialogs.',
+        platforms: ['desktop'],
+      },
+    ],
+  },
+  {
+    version: '0.1.19',
+    date: '2026-12-24',
+    highlightsZh: [
+      '流体光球去除高光炫光特效，保持柔和纯色呼吸与单星环粒子，新增「Grok Bot 样式」外观选项。',
+      '修复云电脑（VNC）连接与显示异常：禁用不兼容的 WebCodecs VideoDecoder 并保留 websockify 路径前导斜杠。',
+    ],
+    highlightsEn: [
+      'Removed specular glare from the Fluid Orb avatar style for a clean matte finish with a single orbital particle, and added the "Grok Bot Style" appearance option.',
+      'Fixed cloud computer (VNC) rendering and connection reliability by disabling incompatible WebCodecs VideoDecoder before noVNC boots and preserving leading slashes on websockify paths.',
+    ],
+    items: [
+      {
+        zh: '流体光球去除高光炫光特效，保持柔和纯色呼吸与单星环粒子，新增「Grok Bot 样式」外观选项。',
+        en: 'Removed specular glare from the Fluid Orb avatar style for a clean matte finish with a single orbital particle, and added the "Grok Bot Style" appearance option.',
+        platforms: ['all'],
+      },
+      {
+        zh: '修复云电脑（VNC）连接与显示异常：禁用不兼容的 WebCodecs VideoDecoder 并保留 websockify 路径前导斜杠。',
+        en: 'Fixed cloud computer (VNC) rendering and connection reliability by disabling incompatible WebCodecs VideoDecoder before noVNC boots and preserving leading slashes on websockify paths.',
+        platforms: ['all'],
+      },
+    ],
+  },
+  {
+    version: '0.1.18',
+    date: '2026-12-24',
+    highlightsZh: [
+      '修复桌面端与 Web 端交互式画布（Canvas）在旧版 Host 下的白屏渲染问题，自动同步深浅主题，并消除点击卡片或链接弹出双层弹窗的问题。',
+      '优化语音通话回执卡片展开与收起过渡动效，消除收起时的宽度跳变与文字回流。',
+    ],
+    highlightsEn: [
+      'Fixed blank interactive Canvas rendering on Desktop and Web UI against Legacy Host, synced light/dark themes, and eliminated duplicate modal popups when clicking cards or links.',
+      'Smoothed Voice Call receipt card expand/collapse transitions to eliminate width jumps and text reflow on collapse.',
+    ],
+    items: [
+      {
+        zh: '修复桌面端与 Web 端交互式画布（Canvas）在旧版 Host 下的白屏渲染问题，自动同步深浅主题，并消除点击卡片或链接弹出双层弹窗的问题。',
+        en: 'Fixed blank interactive Canvas rendering on Desktop and Web UI against Legacy Host, synced light/dark themes, and eliminated duplicate modal popups when clicking cards or links.',
+        platforms: ['all'],
+      },
+      {
+        zh: '优化语音通话回执卡片展开与收起过渡动效，消除收起时的宽度跳变与文字回流。',
+        en: 'Smoothed Voice Call receipt card expand/collapse transitions to eliminate width jumps and text reflow on collapse.',
+        platforms: ['all'],
+      },
+    ],
+  },
+  {
+    version: '0.1.17',
+    date: '2026-12-24',
+    highlightsZh: [
+      '修复旧版 Host 语音通话记录显示与按需转写拉取；移动端通知提示音对齐桌面客户端（支持 5 种内置音效与自定义音频导入）。',
+      '新增基于 Gear-CDC 与 RBBUNDLE1 的 macOS 真增量更新（补丁缩小至 <1 MB，支持离线签名与公证校验并自动回退）。',
+      '桌面端自动更新重启成功后弹出更新成功提示 Toast。',
+    ],
+    highlightsEn: [
+      'Fixed Legacy Host voice call receipt display and on-demand transcript fetching; unified mobile notification sounds with desktop (5 built-in chimes plus custom audio import).',
+      'Added true macOS incremental updates powered by Gear-CDC and RBBUNDLE1 (<1 MB patches with strict codesign/notarization validation and automatic fallback).',
+      'Desktop app now shows a success toast after relaunching from an automatic update.',
+    ],
+    items: [
+      {
+        zh: '修复旧版 Host 语音通话记录显示与按需转写拉取；移动端通知提示音对齐桌面客户端（支持 5 种内置音效与自定义音频导入）。',
+        en: 'Fixed Legacy Host voice call receipt display and on-demand transcript fetching; unified mobile notification sounds with desktop (5 built-in chimes plus custom audio import).',
+        platforms: ['all'],
+      },
+      {
+        zh: '新增基于 Gear-CDC 与 RBBUNDLE1 的 macOS 真增量更新（补丁缩小至 <1 MB，支持离线签名与公证校验并自动回退）。',
+        en: 'Added true macOS incremental updates powered by Gear-CDC and RBBUNDLE1 (<1 MB patches with strict codesign/notarization validation and automatic fallback).',
+        platforms: ['mac'],
+      },
+      {
+        zh: '桌面端自动更新重启成功后弹出更新成功提示 Toast。',
+        en: 'Desktop app now shows a success toast after relaunching from an automatic update.',
+        platforms: ['desktop'],
+      },
+    ],
+  },
+  {
+    version: '0.1.16',
+    date: '2026-12-24',
+    highlightsZh: [
+      '全端移除原生下拉/日期/复选框组件改用统一自研控件；新增流式回答开关（默认关闭）；管理员远程更新中心支持无感更新 Host、热更新 Web UI 与远程触发桌面端自动更新重启；用量统计默认显示今日用量。',
+      '桌面端更新日志按当前平台过滤显示，不再混入其他平台记录；客户端统一命名为 RokBot。',
+      'Web 端同步统一为 RokBot 品牌命名并补齐自研日期/时间/选择器组件。',
+    ],
+    highlightsEn: [
+      'Replaced native select/date/checkbox controls across all platforms with custom RokBot controls; added streaming replies toggle (off by default); added admin remote update center (seamless Host self-update, Web UI hot-update, remote Desktop update & relaunch); Usage defaults to Today.',
+      'Desktop changelog now filters entries strictly for the current platform; unified app naming to RokBot.',
+      'Web UI aligned with RokBot branding and custom date/time/select controls.',
+    ],
+    items: [
+      {
+        zh: '全端移除原生下拉/日期/复选框组件改用统一自研控件；新增流式回答开关（默认关闭）；管理员远程更新中心支持无感更新 Host、热更新 Web UI 与远程触发桌面端自动更新重启；用量统计默认显示今日用量。',
+        en: 'Replaced native select/date/checkbox controls across all platforms with custom RokBot controls; added streaming replies toggle (off by default); added admin remote update center (seamless Host self-update, Web UI hot-update, remote Desktop update & relaunch); Usage defaults to Today.',
+        platforms: ['all'],
+      },
+      {
+        zh: '桌面端更新日志按当前平台过滤显示，不再混入其他平台记录；客户端统一命名为 RokBot。',
+        en: 'Desktop changelog now filters entries strictly for the current platform; unified app naming to RokBot.',
+        platforms: ['desktop'],
+      },
+      {
+        zh: 'Web 端同步统一为 RokBot 品牌命名并补齐自研日期/时间/选择器组件。',
+        en: 'Web UI aligned with RokBot branding and custom date/time/select controls.',
+        platforms: ['web'],
+      },
+    ],
+  },
+  {
+    version: '0.1.7',
+    date: '2026-12-23',
+    highlightsZh: [
+      'macOS 桌面端对齐修复：修复未聚焦窗口误清未读/Dock 角标、App Translocation 场景自动更新失败、空闲自动更新未安装、透明 Toast 遮挡点击、Cmd+H 唤醒与菜单本地化。',
+      'macOS 窗口交互优化：修复紧凑宽度及顶部横幅与交通灯重叠、弹窗全屏状态动态同步、独立窗口重复按钮与拖拽遮罩。',
+      'Web 浏览器端修复：修复重载丢 Token 与重复账号、CORS 预检拦截二进制上传（迁移包/测速）、HTTPS 下 VNC 混合内容拦截、旧版 Host SSE 通知/PDF/语音/测速/更新检查兼容。',
+    ],
+    highlightsEn: [
+      'macOS desktop parity: fixed unfocused window clearing unread/Dock badges, App Translocation auto-update swap safety, idle auto-update install, click-blocking toast overlay, Cmd+H wake, and localized Dock/app menus.',
+      'macOS window polish: fixed traffic-light clearance in compact mode and top banners, dynamic fullscreen padding, duplicate popout controls, and modal no-drag backdrops.',
+      'Browser Web fixes: fixed reload token loss and duplicate accounts, base64 upload CORS preflight (migrate/speedtest), HTTPS VNC mixed content, and Legacy Host SSE notifications/PDF/audio/diagnostics/update checks.',
+    ],
+    items: [
+      {
+        zh: 'macOS 桌面端对齐修复：修复未聚焦窗口误清未读/Dock 角标、App Translocation 场景自动更新失败、空闲自动更新未安装、透明 Toast 遮挡点击、Cmd+H 唤醒与菜单本地化。',
+        en: 'macOS desktop parity: fixed unfocused window clearing unread/Dock badges, App Translocation auto-update swap safety, idle auto-update install, click-blocking toast overlay, Cmd+H wake, and localized Dock/app menus.',
+        platforms: ['mac'],
+      },
+      {
+        zh: 'macOS 窗口交互优化：修复紧凑宽度及顶部横幅与交通灯重叠、弹窗全屏状态动态同步、独立窗口重复按钮与拖拽遮罩。',
+        en: 'macOS window polish: fixed traffic-light clearance in compact mode and top banners, dynamic fullscreen padding, duplicate popout controls, and modal no-drag backdrops.',
+        platforms: ['mac'],
+      },
+      {
+        zh: 'Web 浏览器端修复：修复重载丢 Token 与重复账号、CORS 预检拦截二进制上传（迁移包/测速）、HTTPS 下 VNC 混合内容拦截、旧版 Host SSE 通知/PDF/语音/测速/更新检查兼容。',
+        en: 'Browser Web fixes: fixed reload token loss and duplicate accounts, base64 upload CORS preflight (migrate/speedtest), HTTPS VNC mixed content, and Legacy Host SSE notifications/PDF/audio/diagnostics/update checks.',
+        platforms: ['web'],
+      },
+    ],
+  },
+  {
+    version: '0.1.6',
+    date: '2026-12-23',
+    highlightsZh: [
+      '秒开冷启动缓存：持久记忆上次选中的 Bot、头像与最近对话尾部，重启客户端无需重新加载。',
+      '桌面端应用内增量更新：Windows 支持 app.asar RBDELTA1 差分补丁，macOS 支持原子替换，实时显示进度并自动重启。',
+      '精简「关于与更新」页面冗余卡片，新增独立更新日志弹窗，并优化进行中状态原始工具名展示。',
+      'Android 修复连接旧版 Host 打开文件/视频附件报错 ENOENT 的问题。',
+    ],
+    highlightsEn: [
+      'Instant cold-start caching: persists last selected Bot, avatar, and recent transcript tails across restarts.',
+      'In-app desktop delta updates: Windows app.asar RBDELTA1 patches and atomic macOS replacement with live progress and auto-relaunch.',
+      'Cleaned up redundant cards in About & Updates, added dedicated Changelog modal, and formatted raw active tool names.',
+      'Android: fixed ENOENT errors when opening remote file/video attachments on legacy Host.',
+    ],
+    items: [
+      {
+        zh: '秒开冷启动缓存：持久记忆上次选中的 Bot、头像与最近对话尾部，重启客户端无需重新加载。',
+        en: 'Instant cold-start caching: persists last selected Bot, avatar, and recent transcript tails across restarts.',
+        platforms: ['all'],
+      },
+      {
+        zh: '应用内增量更新：支持 app.asar RBDELTA1 差分补丁，实时显示进度并自动重启。',
+        en: 'In-app delta updates: supports app.asar RBDELTA1 patches with live progress and auto-relaunch.',
+        platforms: ['win'],
+      },
+      {
+        zh: '应用内增量更新：支持原子替换，实时显示进度并自动重启。',
+        en: 'In-app delta updates: supports atomic app replacement with live progress and auto-relaunch.',
+        platforms: ['mac'],
+      },
+      {
+        zh: '精简「关于与更新」页面冗余卡片，新增独立更新日志弹窗，并优化进行中状态原始工具名展示。',
+        en: 'Cleaned up redundant cards in About & Updates, added dedicated Changelog modal, and formatted raw active tool names.',
+        platforms: ['all'],
+      },
+    ],
+  },
+  {
+    version: '0.1.5',
+    date: '2026-12-22',
+    highlightsZh: [
+      '兼容旧版 Host 实时事件流与列表字段，左侧 Bot 列表预览与运行状态实时同步。',
+      '修复聊天底部左下角 Bot 实时动态效果。',
+      '新消息完整自动弹出，快速滚动到底部不再回弹抖动。',
+      '新增开机自启动设置，修复通知点击跳转与当前会话重复弹窗。',
+    ],
+    highlightsEn: [
+      'Tolerant SSE & roster parsing for legacy Host with live sidebar preview and running-state sync.',
+      'Fixed bottom-left animated Bot living indicator in active chats.',
+      'Auto-revealed incoming messages fully and eliminated jump-to-bottom rebound jitter.',
+      'Added desktop auto-start setting and fixed notification click focus & active-chat suppression.',
+    ],
+    items: [
+      {
+        zh: '兼容旧版 Host 实时事件流与列表字段，左侧 Bot 列表预览与运行状态实时同步。',
+        en: 'Tolerant SSE & roster parsing for legacy Host with live sidebar preview and running-state sync.',
+        platforms: ['all'],
+      },
+      {
+        zh: '修复聊天底部左下角 Bot 实时动态效果。',
+        en: 'Fixed bottom-left animated Bot living indicator in active chats.',
+        platforms: ['all'],
+      },
+      {
+        zh: '新消息完整自动弹出，快速滚动到底部不再回弹抖动。',
+        en: 'Auto-revealed incoming messages fully and eliminated jump-to-bottom rebound jitter.',
+        platforms: ['all'],
+      },
+      {
+        zh: '新增开机自启动设置，修复通知点击跳转与当前会话重复弹窗。',
+        en: 'Added desktop auto-start setting and fixed notification click focus & active-chat suppression.',
+        platforms: ['desktop'],
+      },
+    ],
+  },
+  {
+    version: '0.1.4',
+    date: '2026-12-22',
+    highlightsZh: [
+      '全新桌面端定制安装/卸载引导，默认优先尝试 Tailcat 直连。',
+      '强化图片/视频查看器（拖拽平移、工具栏点击与右键菜单）及链接悬停预览卡片。',
+      '延迟测速新增上下行带宽测试，数据迁移支持从旧版导入。',
+    ],
+    highlightsEn: [
+      'Redesigned desktop setup/uninstall wizard with Tailcat-first direct connection.',
+      'Enhanced image/video lightbox (pan drag, toolbar actions, context menu) and link hover preview cards.',
+      'Added upload/download speed tests to diagnostics and legacy import guidance.',
+    ],
+    items: [
+      {
+        zh: '全新桌面端定制安装/卸载引导，默认优先尝试 Tailcat 直连。',
+        en: 'Redesigned desktop setup/uninstall wizard with Tailcat-first direct connection.',
+        platforms: ['desktop'],
+      },
+      {
+        zh: '强化图片/视频查看器（拖拽平移、工具栏点击与右键菜单）及链接悬停预览卡片。',
+        en: 'Enhanced image/video lightbox (pan drag, toolbar actions, context menu) and link hover preview cards.',
+        platforms: ['all'],
+      },
+      {
+        zh: '延迟测速新增上下行带宽测试，数据迁移支持从旧版导入。',
+        en: 'Added upload/download speed tests to diagnostics and legacy import guidance.',
+        platforms: ['all'],
+      },
+    ],
+  },
+  {
+    version: '0.1.3',
+    date: '2026-12-21',
+    highlightsZh: [
+      '私有部署多端原生工作区与 Cloudflare R2 增量更新通道上线。',
+      '支持多 Bot 对话、语音条展开转写与连续播放、Bot 专属模型配置与云电脑体验优化。',
+    ],
+    highlightsEn: [
+      'Launched self-hosted multi-platform workspace with Cloudflare R2 incremental update feeds.',
+      'Added multi-Bot exchanges, inline voice transcript & continuous playback, per-Bot models, and cloud computer polish.',
+    ],
+    items: [
+      {
+        zh: '私有部署工作区与 Cloudflare R2 增量更新通道上线。',
+        en: 'Launched self-hosted workspace with Cloudflare R2 incremental update feeds.',
+        platforms: ['all'],
+      },
+      {
+        zh: '支持多 Bot 对话、语音条展开转写与连续播放、Bot 专属模型配置与云电脑体验优化。',
+        en: 'Added multi-Bot exchanges, inline voice transcript & continuous playback, per-Bot models, and cloud computer polish.',
+        platforms: ['all'],
+      },
+    ],
+  },
+];
+
+function bulletMatchesPlatform(tags: BulletTag[] | undefined, platform: ChangelogPlatform): boolean {
+  if (!tags || tags.length === 0 || tags.includes('all')) return true;
+  if (tags.includes(platform)) return true;
+  if (tags.includes('desktop') && (platform === 'win' || platform === 'mac' || platform === 'linux')) return true;
+  return false;
+}
+
+const OTHER_PLATFORM_PATTERNS: Record<ChangelogPlatform, RegExp[]> = {
+  win: [/\bandroid\b/i, /\bios\b/i, /\bmacos\b/i, /\bmac\b(?:\s*端|桌面)/i, /\blinux\b/i, /web\s*浏览器端/i, /安卓端|苹果端/i],
+  mac: [/\bandroid\b/i, /\bios\b/i, /\bwindows\b/i, /\bwin32\b/i, /\blinux\b/i, /web\s*浏览器端/i, /安卓端|苹果端/i],
+  linux: [/\bandroid\b/i, /\bios\b/i, /\bmacos\b/i, /\bwindows\b/i, /\bwin32\b/i, /web\s*浏览器端/i, /安卓端|苹果端/i],
+  web: [/\bandroid\b/i, /\bios\b/i, /\bmacos\b/i, /\bwindows\b/i, /\bwin32\b/i, /\blinux\b/i, /安卓端|苹果端/i],
+};
+
+export function filterBulletsForPlatform(lines: string[], platform?: ChangelogPlatform): string[] {
+  if (!platform) return lines;
+  const patterns = OTHER_PLATFORM_PATTERNS[platform] ?? [];
+  return lines.filter((line) => !patterns.some((re) => re.test(line)));
+}
+
+export function filterChangelogForPlatform(
+  releases: ChangelogRelease[],
+  platform?: ChangelogPlatform,
+): ChangelogRelease[] {
+  if (!platform) return releases;
+  const out: ChangelogRelease[] = [];
+  for (const rel of releases) {
+    if (rel.items && rel.items.length > 0) {
+      const matched = rel.items.filter((item) => bulletMatchesPlatform(item.platforms, platform));
+      if (matched.length === 0) continue;
+      out.push({
+        ...rel,
+        highlightsZh: matched.map((m) => m.zh),
+        highlightsEn: matched.map((m) => m.en),
+      });
+      continue;
+    }
+    const zh = filterBulletsForPlatform(rel.highlightsZh, platform);
+    const en = filterBulletsForPlatform(rel.highlightsEn, platform);
+    if (zh.length === 0 && en.length === 0) continue;
+    out.push({
+      ...rel,
+      highlightsZh: zh.length > 0 ? zh : en,
+      highlightsEn: en.length > 0 ? en : zh,
+    });
+  }
+  return out;
+}
+
+function splitNotesToBullets(raw: string): string[] {
+  const cleaned = raw.trim();
+  if (!cleaned) return [];
+  const lines = cleaned
+    .split(/\r?\n|;\s+|；/)
+    .map((line) => line.replace(/^\s*(?:[-*•]|\d+[.)、])\s*/, '').trim())
+    .filter(Boolean);
+  return lines.length > 0 ? lines : [cleaned];
+}
+
+function normalizeVersion(v: string): string {
+  return v.trim().replace(/^v/i, '');
+}
+
+function compareVersionsDesc(a: string, b: string): number {
+  const pa = normalizeVersion(a).split('.').map((n) => Number.parseInt(n, 10) || 0);
+  const pb = normalizeVersion(b).split('.').map((n) => Number.parseInt(n, 10) || 0);
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i++) {
+    const diff = (pb[i] ?? 0) - (pa[i] ?? 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
+export async function fetchRemoteChangelogRelease(
+  baseUrl = 'https://updates.rokbot.cosfoc.com',
+  platform?: ChangelogPlatform,
+): Promise<ChangelogRelease | null> {
+  if (typeof fetch !== 'function') return null;
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), 4000) : null;
+  try {
+    const res = await fetch(`${baseUrl.replace(/\/+$/, '')}/releases.json`, {
+      cache: 'no-store',
+      signal: controller?.signal,
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as {
+      updatedAt?: string;
+      win?: { versionName?: string; version?: string; releaseNotes?: string; notes?: string; publishedAt?: string };
+      mac?: { versionName?: string; version?: string; releaseNotes?: string; notes?: string; publishedAt?: string };
+      linux?: { versionName?: string; version?: string; releaseNotes?: string; notes?: string; publishedAt?: string };
+      web?: { versionName?: string; version?: string; releaseNotes?: string; notes?: string; publishedAt?: string };
+    };
+    const pick = platform
+      ? data?.[platform]
+      : data?.win?.releaseNotes || data?.win?.notes
+        ? data.win
+        : data?.mac;
+    const versionRaw = pick?.versionName || pick?.version;
+    const notesRaw = pick?.releaseNotes || pick?.notes;
+    if (!versionRaw || !notesRaw) return null;
+    const bullets = filterBulletsForPlatform(splitNotesToBullets(notesRaw), platform);
+    if (bullets.length === 0) return null;
+    const dateRaw = pick?.publishedAt || data?.updatedAt || '';
+    const dateMatch = /^\d{4}-\d{2}-\d{2}/.exec(dateRaw);
+    return {
+      version: normalizeVersion(versionRaw),
+      date: dateMatch ? dateMatch[0] : '',
+      highlightsZh: bullets,
+      highlightsEn: bullets,
+    };
+  } catch {
+    return null;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+export function mergeChangelog(
+  remote: ChangelogRelease | null,
+  builtin: ChangelogRelease[] = BUILTIN_CHANGELOG,
+  platform?: ChangelogPlatform,
+): ChangelogRelease[] {
+  const base = filterChangelogForPlatform([...builtin], platform);
+  if (!remote) return base.sort((a, b) => compareVersionsDesc(a.version, b.version));
+  const remoteVer = normalizeVersion(remote.version);
+  const existingIdx = base.findIndex((r) => normalizeVersion(r.version) === remoteVer);
+  if (existingIdx >= 0) {
+    return base.sort((a, b) => compareVersionsDesc(a.version, b.version));
+  }
+  const filteredRemote = filterChangelogForPlatform([{ ...remote, version: remoteVer }], platform);
+  return [
+    ...filteredRemote,
+    ...base,
+  ].sort((a, b) => compareVersionsDesc(a.version, b.version));
+}

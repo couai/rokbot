@@ -1,0 +1,208 @@
+import React from 'react';
+import fs from 'node:fs';
+import path from 'node:path';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import type { AgentSummary, TolerantTranscriptEntry } from '@rokbot/protocol';
+import { AgentExchangeDrawer } from '@/components/chat/AgentExchangeDrawer';
+import { MessagePopover } from '@/components/chat/MessagePopover';
+import { Sidebar } from '@/components/workspace/Sidebar';
+import { api } from '@/transport';
+import { useRosterStore } from '@/stores/roster-store';
+import { useSessionStore } from '@/stores/session-store';
+import { useUiStore } from '@/stores/ui-store';
+
+function makeAgent(id: string, name: string, patch?: Partial<AgentSummary>): AgentSummary {
+  return {
+    id,
+    name,
+    isGroup: false,
+    isRunning: false,
+    isComposingMessage: false,
+    hasUnread: false,
+    unreadCount: 0,
+    lastMessageTimestampMs: 1_700_000_000_000,
+    lastMessagePreview: 'Hi',
+    ...patch,
+  } as AgentSummary;
+}
+
+describe('Round 29: 100% opaque context menus, bell right-click mark-all-read, upstream sand-exchange-sheet', () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    useUiStore.setState({
+      agentExchangeTarget: null,
+      notificationsOpen: false,
+      toasts: [],
+    });
+    useSessionStore.setState({
+      lang: 'zh',
+      unreadNotificationCount: 3,
+      unreadNotificationIds: ['n-1', 'n-2', 'n-3'],
+    });
+    useRosterStore.setState({
+      agents: [
+        makeAgent('bot-self', 'RokBot', { hasUnread: true, unreadCount: 2 }),
+        makeAgent('bot-peer', 'Researcher', { hasUnread: false, unreadCount: 0 }),
+      ],
+      selectedAgentId: 'bot-self',
+      sidebarFilter: '',
+    });
+  });
+
+  it('defines 100% solid opaque .rok-pop-glass and .rok-menu-opaque with zero translucency', () => {
+    const css = fs.readFileSync(
+      path.resolve(__dirname, '../src/styles/app.css'),
+      'utf8',
+    );
+    const blockMatch = css.match(/\.rok-pop-glass,\s*\.rok-menu-opaque\s*\{([^}]+)\}/);
+    expect(blockMatch).not.toBeNull();
+    const block = blockMatch![1]!;
+    expect(block).toContain('backdrop-filter: none');
+    expect(block).toContain('var(--rok-bg-card-opaque, var(--rok-bg-card))');
+    expect(block).not.toContain('color-mix');
+    expect(block).not.toMatch(/rgba\([^)]*,\s*0\.9/);
+
+    expect(css).toContain('@keyframes rok-exchange-sheet-in');
+    expect(css).toContain('@keyframes rok-exchange-sheet-out');
+    expect(css).toContain('@keyframes rok-exchange-footer-in');
+    expect(css).toContain('@keyframes rok-exchange-footer-out');
+  });
+
+  it('renders MessagePopover reaction bar and action menu with .rok-menu-opaque', () => {
+    render(
+      <MessagePopover
+        anchor={{ left: 100, top: 100, right: 220, bottom: 132, width: 120, height: 32 }}
+        activeEmojis={[]}
+        actions={[
+          { id: 'reply', label: '回复', icon: <span />, onSelect: vi.fn() },
+          { id: 'copy', label: '复制', icon: <span />, onSelect: vi.fn() },
+        ]}
+        onReact={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+    expect(screen.getByTestId('reaction-bar').className).toContain('rok-menu-opaque');
+    expect(screen.getByTestId('message-action-menu').className).toContain('rok-menu-opaque');
+  });
+
+  it('removes inline mark-all-read from Sidebar top-left and provides it via opaque bell right-click menu', async () => {
+    const markAllSpy = vi.spyOn(api.transport, 'request').mockResolvedValue({
+      status: 200,
+      headers: {},
+      data: { ok: true, cleared: 1 },
+    });
+
+    render(<Sidebar />);
+
+    // No crowded inline mark-all-read button in top-left header
+    expect(screen.queryByTestId('sidebar-mark-all-read')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('sidebar-bell-context-menu')).not.toBeInTheDocument();
+
+    // Right-click the bell icon opens the opaque context menu with Mark all read + Notifications
+    const bellBtn = screen.getByTestId('sidebar-notifications-btn');
+    fireEvent.contextMenu(bellBtn, { clientX: 120, clientY: 36 });
+
+    const menu = await screen.findByTestId('sidebar-bell-context-menu');
+    expect(menu.className).toContain('rok-menu-opaque');
+    expect(screen.getByTestId('sidebar-bell-open-notifications')).toHaveTextContent('通知中心');
+
+    const markAllItem = screen.getByTestId('sidebar-mark-all-read');
+    expect(markAllItem).toHaveTextContent('全部已读');
+    expect(markAllItem).toHaveTextContent('1');
+
+    fireEvent.click(markAllItem);
+    await waitFor(() => {
+      expect(markAllSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ method: 'POST', path: '/local/agents/read-all' }),
+      );
+    });
+    expect(screen.queryByTestId('sidebar-bell-context-menu')).not.toBeInTheDocument();
+
+    // Right-click again and open Notifications
+    fireEvent.contextMenu(bellBtn, { clientX: 120, clientY: 36 });
+    fireEvent.click(await screen.findByTestId('sidebar-bell-open-notifications'));
+    expect(useUiStore.getState().notificationsOpen).toBe(true);
+  });
+
+  it('renders AgentExchangeDrawer as upstream sand-exchange-sheet with chat bubbles, close pill, empty state, and show-earlier', async () => {
+    const baseMs = 1_700_000_000_000;
+    const entries: TolerantTranscriptEntry[] = [
+      {
+        id: 'ex-1',
+        kind: 'send-message',
+        role: 'assistant',
+        content: '帮我查一下 **杭州** 天气',
+        fromAgent: { id: 'bot-self', name: 'RokBot' },
+        toAgent: { id: 'bot-peer', name: 'Researcher' },
+        timestampMs: baseMs,
+      } as unknown as TolerantTranscriptEntry,
+      {
+        id: 'ex-2',
+        kind: 'agent-message',
+        role: 'user',
+        content: '已查到：小雨转阴',
+        fromAgent: { id: 'bot-peer', name: 'Researcher' },
+        toAgent: { id: 'bot-self', name: 'RokBot' },
+        timestampMs: baseMs + 60_000,
+      } as unknown as TolerantTranscriptEntry,
+    ];
+    vi.spyOn(api, 'getAgentExchange').mockResolvedValue({ entries });
+    const onClose = vi.fn();
+
+    const { rerender } = render(
+      <AgentExchangeDrawer
+        target={{ agentId: 'bot-self', peerAgentId: 'bot-peer', peerName: 'Researcher' }}
+        onClose={onClose}
+      />,
+    );
+
+    const sheet = await screen.findByTestId('agent-exchange-drawer');
+    expect(sheet).toHaveAttribute('role', 'dialog');
+    expect(await screen.findByTestId('agent-exchange-item-ex-1')).toHaveAttribute(
+      'data-exchange-side',
+      'self',
+    );
+    expect(screen.getByTestId('agent-exchange-item-ex-2')).toHaveAttribute(
+      'data-exchange-side',
+      'peer',
+    );
+    expect(screen.getByTestId('agent-exchange-readonly-footer')).toHaveTextContent('关闭聊天');
+    expect(screen.queryByTestId('agent-exchange-show-earlier')).not.toBeInTheDocument();
+
+    // Clicking floating Close chat pill triggers graceful close
+    await userEvent.click(screen.getByTestId('agent-exchange-close'));
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+
+    // Empty state copy matches upstream
+    vi.spyOn(api, 'getAgentExchange').mockResolvedValue({ entries: [] });
+    rerender(
+      <AgentExchangeDrawer
+        target={{ agentId: 'bot-self', peerAgentId: 'bot-empty', peerName: 'EmptyBot' }}
+        onClose={vi.fn()}
+      />,
+    );
+    expect(await screen.findByTestId('agent-exchange-empty')).toHaveTextContent('此智能体暂无消息');
+
+    // Show earlier appears when entries.length >= 50
+    const fifty: TolerantTranscriptEntry[] = Array.from({ length: 50 }, (_, i) => ({
+      id: `m-${i}`,
+      kind: 'agent-message',
+      role: 'user',
+      content: `msg ${i}`,
+      fromAgent: { id: 'bot-peer', name: 'Researcher' },
+      timestampMs: baseMs + i * 1000,
+    })) as unknown as TolerantTranscriptEntry[];
+    vi.spyOn(api, 'getAgentExchange').mockResolvedValue({ entries: fifty });
+    rerender(
+      <AgentExchangeDrawer
+        target={{ agentId: 'bot-self', peerAgentId: 'bot-many', peerName: 'ManyBot' }}
+        onClose={vi.fn()}
+      />,
+    );
+    expect(await screen.findByTestId('agent-exchange-show-earlier')).toHaveTextContent(
+      '显示更早消息',
+    );
+  });
+});

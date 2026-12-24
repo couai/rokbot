@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+tz="${1:-}"
+if [[ -z "${tz}" ]]; then
+  echo "usage: sand-box-timezone <Area/Location>" >&2
+  exit 2
+fi
+if ! [[ "${tz}" =~ ^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*$ ]]; then
+  echo "invalid timezone: ${tz}" >&2
+  exit 2
+fi
+zonefile="/usr/share/zoneinfo/${tz}"
+if [[ ! -f "${zonefile}" ]]; then
+  echo "unknown timezone: ${tz}" >&2
+  exit 2
+fi
+
+if ln -snf "${zonefile}" /etc/localtime 2>/dev/null && printf '%s\n' "${tz}" > /etc/timezone 2>/dev/null; then
+  exit 0
+fi
+
+# Fallback when running non-root inside container
+mkdir -p /run/boxd
+printf '%s\n' "${tz}" > /run/boxd/timezone
+exit 0

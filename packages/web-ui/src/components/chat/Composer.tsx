@@ -1,0 +1,2722 @@
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  ArrowUp,
+  ChevronLeft,
+  ChevronRight,
+  Command,
+  Disc,
+  Image as ImageIcon,
+  Loader2,
+  Lock,
+  Maximize2,
+  Mic,
+  MicOff,
+  Minimize2,
+  Paperclip,
+  Pause,
+  Phone,
+  Play,
+  Plus,
+  RefreshCw,
+  Send,
+  Sparkles,
+  Square,
+  Users,
+  X,
+  Zap,
+} from 'lucide-react';
+import type { AgentSummary, SuggestionsResponse } from '@rokbot/protocol';
+import { bi } from '@/lib/i18n';
+import {
+  COMPOSER_FOCUS_EVENT,
+  focusInputElement,
+  hasBlockingModalOpen,
+  isDesktopFocusEnvironment,
+} from '@/lib/desktop-focus';
+import { EMOJI_CATALOG } from '@/lib/reactions';
+import { generateNonce, useChatStore } from '@/stores/chat-store';
+import { useRosterStore } from '@/stores/roster-store';
+import { useSessionStore } from '@/stores/session-store';
+import { useUiStore } from '@/stores/ui-store';
+import type { AgentDraft } from '@/storage/local-cache';
+import { api } from '@/transport';
+import { getDroppedFilePath } from '@/transport/desktop-bridge';
+import { RokBotLivingAvatar } from '@/components/common/LivingAvatar';
+import { Modal } from '@/components/common/Modal';
+import { PluginSlotRenderer, usePluginRuntime } from '@/components/plugins/PluginSlotRenderer';
+import {
+  DocumentPreviewModal,
+  FileKindIcon,
+  VideoDurationPill,
+  detectDocumentPreviewKind,
+} from './AttachmentPreview';
+
+const CHUNK_SIZE = 512 * 1024; // 512 KiB per API_CONTRACT §2.3
+const MAX_FILE_BYTES = 25 * 1024 * 1024;
+const MAX_VIDEO_BYTES = 200 * 1024 * 1024;
+const MAX_MEDIA_ATTACHMENTS = 6;
+const MAX_TOTAL_ATTACHMENTS = 20;
+const VIDEO_EXT = /\.(mp4|mov|webm|mkv|avi|m4v|mpeg|mpg|ogv)$/i;
+const IMAGE_EXT = /\.(png|jpe?g|webp|gif|svg|heic|ico)$/i;
+
+export interface ComposerEmojiShortcode {
+  code: string;
+  emoji: string;
+  keywords: string;
+}
+
+export const COMPOSER_EMOJI_SHORTCODES: ComposerEmojiShortcode[] = [
+  { code: 'thumbsup', emoji: '👍', keywords: 'thumbsup +1 like yes approve' },
+  { code: 'thumbsdown', emoji: '👎', keywords: 'thumbsdown -1 dislike no' },
+  { code: 'heart', emoji: '❤️', keywords: 'heart love red like' },
+  { code: 'fire', emoji: '🔥', keywords: 'fire hot lit flame' },
+  { code: 'joy', emoji: '😂', keywords: 'joy laugh tears haha lol' },
+  { code: 'smile', emoji: '😄', keywords: 'smile happy grin' },
+  { code: 'rocket', emoji: '🚀', keywords: 'rocket launch ship deploy' },
+  { code: 'tada', emoji: '🎉', keywords: 'tada party celebrate congrats' },
+  { code: 'clap', emoji: '👏', keywords: 'clap applause bravo' },
+  { code: 'pray', emoji: '🙏', keywords: 'pray please thanks' },
+  { code: '100', emoji: '💯', keywords: '100 hundred perfect' },
+  { code: 'thinking', emoji: '🤔', keywords: 'thinking hmm question' },
+  { code: 'eyes', emoji: '👀', keywords: 'eyes look watching' },
+  { code: 'check', emoji: '✅', keywords: 'check white_check_mark done ok' },
+  { code: 'x', emoji: '❌', keywords: 'x cross cancel wrong' },
+  { code: 'star', emoji: '⭐', keywords: 'star favorite' },
+  { code: 'sparkles', emoji: '✨', keywords: 'sparkles magic shine' },
+  { code: 'bulb', emoji: '💡', keywords: 'bulb idea light' },
+  { code: 'wave', emoji: '👋', keywords: 'wave hello hi bye' },
+  { code: 'coffee', emoji: '☕', keywords: 'coffee tea break' },
+  ...EMOJI_CATALOG.map((item) => ({
+    code: item.keywords.split(/\s+/)[0] || item.emoji,
+    emoji: item.emoji,
+    keywords: item.keywords,
+  })),
+].filter((item, idx, arr) => arr.findIndex((x) => x.emoji === item.emoji) === idx);
+
+export type ComposerTrigger =
+  | { kind: 'mention'; query: string; startIndex: number; endIndex: number }
+  | { kind: 'slash'; query: string; startIndex: number; endIndex: number }
+  | { kind: 'emoji'; query: string; startIndex: number; endIndex: number };
+
+/** Caret-aware trigger scanner operating on `text.slice(0, caret)`. */
+export function scanComposerTrigger(text: string, caret: number): ComposerTrigger | null {
+  const safeCaret = Math.max(0, Math.min(caret, text.length));
+  const before = text.slice(0, safeCaret);
+
+  const mentionMatch = /(^|\s)(@[^\s@]*)$/.exec(before);
+  if (mentionMatch) {
+    const token = mentionMatch[2]!;
+    return {
+      kind: 'mention',
+      query: token.slice(1).toLowerCase(),
+      startIndex: safeCaret - token.length,
+      endIndex: safeCaret,
+    };
+  }
+
+  const slashMatch = /(^|\s)(\/[^\s/]*)$/.exec(before);
+  if (slashMatch) {
+    const token = slashMatch[2]!;
+    return {
+      kind: 'slash',
+      query: token.toLowerCase(),
+      startIndex: safeCaret - token.length,
+      endIndex: safeCaret,
+    };
+  }
+
+  const emojiMatch = /(^|\s)(:[a-zA-Z0-9_+-]+)$/.exec(before);
+  if (emojiMatch) {
+    const token = emojiMatch[2]!;
+    return {
+      kind: 'emoji',
+      query: token.slice(1).toLowerCase(),
+      startIndex: safeCaret - token.length,
+      endIndex: safeCaret,
+    };
+  }
+
+  return null;
+}
+
+/** Finds an atomic `@BotName`, `@everyone`, `@所有人`, or `/command` token ending right at `caret` for Backspace deletion. */
+export function findAtomicChipRangeBeforeCaret(
+  text: string,
+  caret: number,
+  validMentionNames: readonly string[],
+  validCommands: readonly string[],
+): { start: number; end: number } | null {
+  if (caret <= 0 || caret > text.length) return null;
+  const before = text.slice(0, caret);
+  const trailingSpace = before.endsWith(' ') ? 1 : 0;
+  const trimmedEnd = before.slice(0, before.length - trailingSpace);
+  if (!trimmedEnd) return null;
+
+  for (const name of ['everyone', '所有人', ...validMentionNames]) {
+    const tok = `@${name}`;
+    if (trimmedEnd.toLowerCase().endsWith(tok.toLowerCase())) {
+      const start = trimmedEnd.length - tok.length;
+      if (start === 0 || /[\s(\[【"'「（]/.test(trimmedEnd[start - 1]!)) {
+        return { start, end: caret };
+      }
+    }
+  }
+
+  for (const cmd of validCommands) {
+    const tok = cmd.startsWith('/') ? cmd : `/${cmd}`;
+    if (trimmedEnd.toLowerCase().endsWith(tok.toLowerCase())) {
+      const start = trimmedEnd.length - tok.length;
+      if (start === 0 || /\s/.test(trimmedEnd[start - 1]!)) {
+        return { start, end: caret };
+      }
+    }
+  }
+
+  return null;
+}
+
+export const COMPLETION_MIN_CHARS = 2;
+export const COMPLETION_DEBOUNCE_MS = 350;
+export const COMPLETION_LRU_MAX = 60;
+const POST_TURN_SETTLE_MS = 1200;
+const MIN_PREFETCH_INTERVAL_MS = 4000;
+const RECENT_SENT_TTL_MS = 10 * 60 * 1000;
+
+/** Bounded 60-entry LRU cache for inline ghost completions. */
+export class CompletionLruCache {
+  private map = new Map<string, string>();
+  constructor(private readonly maxEntries = COMPLETION_LRU_MAX) {}
+
+  get(key: string): string | undefined {
+    const val = this.map.get(key);
+    if (val === undefined) return undefined;
+    this.map.delete(key);
+    this.map.set(key, val);
+    return val;
+  }
+
+  set(key: string, value: string): void {
+    if (this.map.has(key)) this.map.delete(key);
+    this.map.set(key, value);
+    if (this.map.size > this.maxEntries) {
+      const oldest = this.map.keys().next().value;
+      if (oldest !== undefined) this.map.delete(oldest);
+    }
+  }
+
+  get size(): number {
+    return this.map.size;
+  }
+
+  clear(): void {
+    this.map.clear();
+  }
+}
+
+export const inlineCompletionCache = new CompletionLruCache(COMPLETION_LRU_MAX);
+
+export interface SuggestionChipItem {
+  kind: 'phrase' | 'ai' | 'frequent';
+  text: string;
+}
+
+function suggestionsDismissKey(hostId: string | null, agentId: string): string {
+  return `rb:${hostId ?? 'default'}:suggestionsDismissedAt:${agentId}`;
+}
+
+export function readSuggestionsDismissedAt(hostId: string | null, agentId: string): number {
+  try {
+    const raw = localStorage.getItem(suggestionsDismissKey(hostId, agentId));
+    const n = raw ? Number(raw) : 0;
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  } catch {
+    return 0;
+  }
+}
+
+export function writeSuggestionsDismissedAt(
+  hostId: string | null,
+  agentId: string,
+  timestampMs: number,
+): void {
+  try {
+    if (timestampMs > 0) {
+      localStorage.setItem(suggestionsDismissKey(hostId, agentId), String(timestampMs));
+    } else {
+      localStorage.removeItem(suggestionsDismissKey(hostId, agentId));
+    }
+  } catch {
+    // ignore
+  }
+}
+
+function buildSuggestionChips(
+  res: SuggestionsResponse,
+  recentSentTexts: Set<string>,
+): SuggestionChipItem[] {
+  if (!res.enabled) return [];
+  const chips: SuggestionChipItem[] = [];
+  const seen = new Set<string>();
+  const pushChip = (kind: SuggestionChipItem['kind'], raw: string) => {
+    const text = raw.replace(/\s+/g, ' ').trim();
+    if (!text) return;
+    const norm = text.toLowerCase();
+    if (seen.has(norm)) return;
+    if (kind !== 'phrase' && recentSentTexts.has(norm)) return;
+    seen.add(norm);
+    chips.push({ kind, text });
+  };
+
+  for (const p of res.quickPhrases ?? []) pushChip('phrase', p.text);
+  for (const s of (res.aiSuggestions ?? []).slice(0, 3)) pushChip('ai', s);
+  for (const f of res.frequentSuggestions ?? []) pushChip('frequent', f);
+
+  if (chips.length === 0 && Array.isArray(res.items) && res.items.length > 0) {
+    for (const item of res.items) {
+      pushChip(item.type === 'phrase' ? 'phrase' : item.type === 'frequent' ? 'frequent' : 'ai', item.text);
+    }
+  }
+  if (chips.length === 0 && Array.isArray(res.suggestions)) {
+    for (const s of res.suggestions) pushChip('ai', s);
+  }
+  return chips.slice(0, 8);
+}
+
+// Track recently sent phrases per agent to avoid suggesting what the user just sent
+const recentSentByAgent = new Map<string, Array<{ text: string; at: number }>>();
+
+function recordRecentSent(agentId: string, text: string): void {
+  const norm = text.trim().toLowerCase();
+  if (!norm) return;
+  const now = Date.now();
+  const prev = (recentSentByAgent.get(agentId) ?? []).filter(
+    (item) => now - item.at < RECENT_SENT_TTL_MS,
+  );
+  prev.push({ text: norm, at: now });
+  recentSentByAgent.set(agentId, prev.slice(-20));
+}
+
+function getRecentSentSet(agentId: string): Set<string> {
+  const now = Date.now();
+  const active = (recentSentByAgent.get(agentId) ?? []).filter(
+    (item) => now - item.at < RECENT_SENT_TTL_MS,
+  );
+  recentSentByAgent.set(agentId, active);
+  return new Set(active.map((i) => i.text));
+}
+
+function arrayBufferToBase64(buf: ArrayBuffer): string {
+  const bytes = new Uint8Array(buf);
+  let bin = '';
+  const step = 0x8000;
+  for (let i = 0; i < bytes.length; i += step) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + step));
+  }
+  return btoa(bin);
+}
+
+function readBlobAsArrayBuffer(blob: Blob): Promise<ArrayBuffer> {
+  if (typeof blob.arrayBuffer === 'function') {
+    return blob.arrayBuffer();
+  }
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result as ArrayBuffer);
+    reader.onerror = () => reject(reader.error ?? new Error('Failed to read file'));
+    reader.readAsArrayBuffer(blob);
+  });
+}
+
+interface ComposerProps {
+  agent: AgentSummary;
+}
+
+const EMPTY_DRAFT: AgentDraft = { text: '', attachments: [], updatedAt: 0 };
+const EMPTY_ENTRIES: never[] = [];
+const EMPTY_OPTIMISTIC: never[] = [];
+
+export function mergeDictationDraft(base: string, spoken: string): string {
+  const cleanSpoken = spoken.trim();
+  if (!cleanSpoken) return base;
+  return base.trim() ? `${base.trimEnd()} ${cleanSpoken}` : cleanSpoken;
+}
+
+export const Composer: React.FC<ComposerProps> = ({ agent }) => {
+  const lang = useSessionStore((s) => s.lang);
+  const hostId = useSessionStore((s) => s.hostId);
+  const draft = useChatStore((s) => s.draftByAgent[agent.id] ?? EMPTY_DRAFT);
+  const setDraftText = useChatStore((s) => s.setDraftText);
+  const setQuote = useChatStore((s) => s.setQuote);
+  const addDraftAttachment = useChatStore((s) => s.addDraftAttachment);
+  const updateDraftAttachment = useChatStore((s) => s.updateDraftAttachment);
+  const removeDraftAttachment = useChatStore((s) => s.removeDraftAttachment);
+  const reorderDraftAttachments = useChatStore((s) => s.reorderDraftAttachments);
+  const flushDraftSave = useChatStore((s) => s.flushDraftSave);
+  const sendMessage = useChatStore((s) => s.sendMessage);
+  const interruptRun = useChatStore((s) => s.interruptRun);
+  const agents = useRosterStore((s) => s.agents);
+  const entries = useChatStore((s) => s.entriesByAgent[agent.id] ?? EMPTY_ENTRIES);
+  const hasSendingOptimistic = useChatStore((s) =>
+    (s.optimisticByAgent[agent.id] ?? EMPTY_OPTIMISTIC).some((o) => o.status === 'sending'),
+  );
+
+  const setPendingJumpEntryId = useUiStore((s) => s.setPendingJumpEntryId);
+  const setComposerSuggestionsVisible = useUiStore((s) => s.setComposerSuggestionsVisible);
+  const openLightbox = useUiStore((s) => s.openLightbox);
+  const voiceCallAgentId = useUiStore((s) => s.voiceCallAgentId);
+  const setVoiceCallAgentId = useUiStore((s) => s.setVoiceCallAgentId);
+  const setVoiceCallMeta = useUiStore((s) => s.setVoiceCallMeta);
+  const pendingComposerQuote = useUiStore((s) => s.pendingComposerQuote);
+  const setPendingComposerQuote = useUiStore((s) => s.setPendingComposerQuote);
+  const pushToast = useUiStore((s) => s.pushToast);
+
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const fullscreenTextareaRef = useRef<HTMLTextAreaElement>(null);
+  const prevFullscreenOpenRef = useRef<boolean>(false);
+  useEffect(() => {
+    if (!pendingComposerQuote) return;
+    const merged = draft.text ? `${draft.text}\n${pendingComposerQuote}` : pendingComposerQuote;
+    setDraftText(agent.id, merged);
+    setPendingComposerQuote(null);
+    textareaRef.current?.focus({ preventScroll: true });
+  }, [pendingComposerQuote, agent.id, draft.text, setDraftText, setPendingComposerQuote]);
+
+  const prevQuoteEntryIdRef = useRef<string | undefined>(draft.quote?.entryId);
+  useEffect(() => {
+    const nextQuoteId = draft.quote?.entryId;
+    if (nextQuoteId && nextQuoteId !== prevQuoteEntryIdRef.current) {
+      requestAnimationFrame(() => {
+        textareaRef.current?.focus({ preventScroll: true });
+      });
+    }
+    prevQuoteEntryIdRef.current = nextQuoteId;
+  }, [draft.quote?.entryId]);
+  const mirrorOverlayRef = useRef<HTMLDivElement>(null);
+  const ghostOverlayRef = useRef<HTMLDivElement>(null);
+  const lastTextareaHeightRef = useRef<number | null>(null);
+  const attachContainerRef = useRef<HTMLDivElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const imageInputRef = useRef<HTMLInputElement>(null);
+  const completionAbortRef = useRef<AbortController | null>(null);
+  const recorderRef = useRef<MediaRecorder | null>(null);
+  const dictationCancelledRef = useRef(false);
+  const dictationAutoSendRef = useRef(false);
+  const dictationSessionIdRef = useRef(0);
+  const dictationBaseDraftRef = useRef('');
+  const dictationPartialInFlightRef = useRef(false);
+  const dictationLastPartialAtRef = useRef(0);
+  const dictationLastPartialBytesRef = useRef(0);
+  const dictationLastPartialTextRef = useRef('');
+  const dictationPausedRef = useRef(false);
+  const lastDictationBlobRef = useRef<Blob | null>(null);
+  const attachmentFilesRef = useRef<Map<string, File>>(new Map());
+  const holdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pointerHoldRef = useRef<{ startX: number; startY: number; active: boolean } | null>(null);
+  const dragIdxRef = useRef<number | null>(null);
+  const lastPrefetchAtRef = useRef<number>(0);
+  const wasRunningRef = useRef<boolean>(false);
+  const suggestionsScrollRef = useRef<HTMLDivElement>(null);
+  const suggestionsDragRef = useRef<{ startX: number; startScrollLeft: number; active: boolean } | null>(null);
+  const suggestionsDraggedRef = useRef(false);
+  const [suggestionsOverflow, setSuggestionsOverflow] = useState<{ left: boolean; right: boolean }>({
+    left: false,
+    right: false,
+  });
+
+  const [attachOpen, setAttachOpen] = useState(false);
+  const [caretPos, setCaretPos] = useState(draft.text.length);
+  const [activeMenuIndex, setActiveMenuIndex] = useState(0);
+  const [dismissedTriggerKey, setDismissedTriggerKey] = useState<string | null>(null);
+  const [showExpandToggle, setShowExpandToggle] = useState(false);
+  const [fullscreenEditorOpen, setFullscreenEditorOpen] = useState(false);
+  const [stagedDocPreview, setStagedDocPreview] = useState<{
+    name: string;
+    mimeType?: string;
+    path?: string;
+    file?: File;
+  } | null>(null);
+  const [videoMetaMap, setVideoMetaMap] = useState<
+    Record<string, { blobUrl: string; posterUrl?: string; durationSec?: number }>
+  >({});
+
+  // Dismiss `+` attach popover on outside click or Escape
+  useEffect(() => {
+    if (!attachOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (attachContainerRef.current && !attachContainerRef.current.contains(e.target as Node)) {
+        setAttachOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setAttachOpen(false);
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [attachOpen]);
+  const [dictating, setDictating] = useState(false);
+  const [dictationPaused, setDictationPaused] = useState(false);
+  const [dictationLocked, setDictationLocked] = useState(false);
+  const [holdSlideCancel, setHoldSlideCancel] = useState(false);
+  const [dictationElapsedSec, setDictationElapsedSec] = useState(0);
+  const [dictationTranscribing, setDictationTranscribing] = useState(false);
+  const [dictationError, setDictationError] = useState<string | null>(null);
+  const [dictationLevels, setDictationLevels] = useState<number[]>(() =>
+    Array.from({ length: 16 }, () => 0.25),
+  );
+  const [composerFocused, setComposerFocused] = useState(false);
+  const [ghostCompletion, setGhostCompletion] = useState('');
+  const ghostBaseTextRef = useRef('');
+  const draftTextRef = useRef(draft.text);
+  draftTextRef.current = draft.text;
+  const [dismissedGhostForText, setDismissedGhostForText] = useState<string | null>(null);
+  const [isComposing, setIsComposing] = useState(false);
+  const [caretAtEnd, setCaretAtEnd] = useState(true);
+  const [suggestions, setSuggestions] = useState<SuggestionChipItem[]>([]);
+  const [suggestionsLoading, setSuggestionsLoading] = useState(false);
+  const [suggestionsShimmerVisible, setSuggestionsShimmerVisible] = useState(false);
+  const [suggestionsDismissed, setSuggestionsDismissed] = useState(false);
+  const [suggestionsSuppressed, setSuggestionsSuppressed] = useState(false);
+  const suppressNextFocusRestoreRef = useRef(false);
+  const [dragOverComposer, setDragOverComposer] = useState(false);
+  const { runtime: pluginRuntime } = usePluginRuntime(agent.id);
+  const [legacyPluginCommands, setLegacyPluginCommands] = useState<
+    Array<{ cmd: string; desc: string; pluginId?: string; actionId?: string; insertText?: string }>
+  >([]);
+
+  const isRunning = agent.isRunning || agent.isComposingMessage;
+  const hasUploading = draft.attachments.some((a) => a.status === 'uploading');
+  const canSend =
+    !hasUploading &&
+    (draft.text.trim().length > 0 || draft.attachments.some((a) => a.status === 'ready'));
+
+  const handleSend = useCallback(() => {
+    if (!canSend) return;
+    recordRecentSent(agent.id, draft.text);
+    setGhostCompletion('');
+    setDismissedGhostForText(null);
+    void sendMessage(agent.id);
+  }, [canSend, agent.id, draft.text, sendMessage]);
+
+  const acceptGhostCompletion = useCallback(() => {
+    if (!ghostCompletion) return;
+    const merged = draft.text + ghostCompletion;
+    setDraftText(agent.id, merged);
+    setGhostCompletion('');
+    setDismissedGhostForText(null);
+    setCaretAtEnd(true);
+    requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(merged.length, merged.length);
+      }
+    });
+  }, [ghostCompletion, draft.text, agent.id, setDraftText]);
+
+  const syncCaretAtEnd = useCallback(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    const pos = el.selectionStart ?? el.value.length;
+    setCaretPos((prev) => (prev === pos ? prev : pos));
+    const atEnd = pos === el.value.length && el.selectionEnd === el.value.length;
+    setCaretAtEnd((prev) => (prev === atEnd ? prev : atEnd));
+    if (!atEnd) setGhostCompletion((prev) => (prev === '' ? prev : ''));
+  }, []);
+
+  const syncMirrorScrollTop = useCallback(() => {
+    const el = textareaRef.current;
+    const overlay = mirrorOverlayRef.current;
+    const ghostEl = ghostOverlayRef.current;
+    if (el && overlay) {
+      overlay.scrollTop = el.scrollTop;
+    }
+    if (el && ghostEl) {
+      ghostEl.scrollTop = el.scrollTop;
+    }
+  }, []);
+
+  useEffect(() => {
+    lastTextareaHeightRef.current = null;
+  }, [agent.id]);
+
+  // Desktop-only: auto-focus composer when switching Bots or clicking a Bot name,
+  // unless a blocking modal/overlay is currently open.
+  useEffect(() => {
+    if (!isDesktopFocusEnvironment() || hasBlockingModalOpen()) return;
+    const raf = requestAnimationFrame(() => {
+      if (!hasBlockingModalOpen()) {
+        suppressNextFocusRestoreRef.current = true;
+        focusInputElement(textareaRef.current, { moveCaretToEnd: true });
+        queueMicrotask(() => {
+          suppressNextFocusRestoreRef.current = false;
+        });
+      }
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [agent.id]);
+
+  useEffect(() => {
+    const onFocusComposer = () => {
+      if (!isDesktopFocusEnvironment() || hasBlockingModalOpen()) return;
+      requestAnimationFrame(() => {
+        if (!hasBlockingModalOpen()) {
+          suppressNextFocusRestoreRef.current = true;
+          focusInputElement(textareaRef.current, { moveCaretToEnd: true });
+          queueMicrotask(() => {
+            suppressNextFocusRestoreRef.current = false;
+          });
+        }
+      });
+    };
+    window.addEventListener(COMPOSER_FOCUS_EVENT, onFocusComposer);
+    return () => window.removeEventListener(COMPOSER_FOCUS_EVENT, onFocusComposer);
+  }, []);
+
+  useEffect(() => {
+    const wasOpen = prevFullscreenOpenRef.current;
+    prevFullscreenOpenRef.current = fullscreenEditorOpen;
+    if (fullscreenEditorOpen) {
+      const raf = requestAnimationFrame(() => {
+        focusInputElement(fullscreenTextareaRef.current, { moveCaretToEnd: true });
+      });
+      return () => cancelAnimationFrame(raf);
+    }
+    if (wasOpen && isDesktopFocusEnvironment() && !hasBlockingModalOpen()) {
+      const raf = requestAnimationFrame(() => {
+        if (!hasBlockingModalOpen()) {
+          focusInputElement(textareaRef.current, { moveCaretToEnd: true });
+        }
+      });
+      return () => cancelAnimationFrame(raf);
+    }
+  }, [fullscreenEditorOpen]);
+
+  const prevTextMetricsRef = useRef<{ len: number; newlines: number }>({ len: 0, newlines: 0 });
+  // Auto-grow textarea up to 240px without forcing synchronous reflow on every single-line keystroke
+  useLayoutEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    const text = draft.text;
+    const len = text.length;
+    let newlines = 0;
+    for (let i = 0; i < len; i += 1) {
+      if (text.charCodeAt(i) === 10) newlines += 1;
+    }
+    const prevMetrics = prevTextMetricsRef.current;
+    prevTextMetricsRef.current = { len, newlines };
+    const shrank = len < prevMetrics.len || newlines < prevMetrics.newlines;
+    const prevHeight = lastTextareaHeightRef.current;
+
+    if (len === 0) {
+      if (prevHeight !== 24) {
+        el.style.height = 'auto';
+        const nextHeight = Math.min(el.scrollHeight, 240);
+        el.style.height = `${nextHeight}px`;
+        lastTextareaHeightRef.current = nextHeight;
+      }
+      setShowExpandToggle((prev) => (prev ? false : prev));
+      syncMirrorScrollTop();
+      return;
+    }
+
+    if (shrank || prevHeight === null || el.scrollHeight > el.clientHeight) {
+      const prevInline = el.style.height;
+      el.style.height = 'auto';
+      const nextHeight = Math.min(el.scrollHeight, 240);
+      if (prevHeight === nextHeight && prevInline === `${nextHeight}px`) {
+        el.style.height = prevInline;
+      } else {
+        el.style.height = `${nextHeight}px`;
+        lastTextareaHeightRef.current = nextHeight;
+      }
+      const nextExpand = newlines + 1 >= 4 || el.scrollHeight >= 96;
+      setShowExpandToggle((prev) => (prev === nextExpand ? prev : nextExpand));
+    } else if (newlines + 1 >= 4) {
+      setShowExpandToggle((prev) => (prev ? prev : true));
+    }
+    syncMirrorScrollTop();
+  }, [agent.id, draft.text, fullscreenEditorOpen, syncMirrorScrollTop]);
+
+  // 140ms shimmer grace period so fast suggestion responses never flash skeletons
+  useEffect(() => {
+    if (!suggestionsLoading) {
+      setSuggestionsShimmerVisible(false);
+      return;
+    }
+    const timer = setTimeout(() => {
+      setSuggestionsShimmerVisible(true);
+    }, 140);
+    return () => clearTimeout(timer);
+  }, [suggestionsLoading]);
+
+  // Flush draft on unmount / switch
+  useEffect(() => {
+    return () => {
+      flushDraftSave(agent.id);
+    };
+  }, [agent.id, flushDraftSave]);
+
+  // Load suggestions on chat open / new entry, honoring persisted dismiss timestamp per (hostId, agentId)
+  const lastEntry = entries[entries.length - 1];
+  const lastEntryId = lastEntry?.id;
+  const lastEntryTs = lastEntry?.timestampMs ?? 0;
+
+  const fetchSuggestions = useCallback(
+    (prefetch: boolean, cancelledRef: { current: boolean }) => {
+      if (!prefetch) setSuggestionsLoading(true);
+      void api
+        .getSuggestions({
+          agentId: agent.id,
+          ...(lastEntryId ? { lastEntryId } : {}),
+          locale: lang,
+          ...(prefetch ? { prefetch: true } : {}),
+        })
+        .then((res) => {
+          if (cancelledRef.current) return;
+          const chips = buildSuggestionChips(res, getRecentSentSet(agent.id));
+          setSuggestions(chips);
+          if (chips.length > 0) setSuggestionsSuppressed(false);
+        })
+        .catch(() => {
+          if (!cancelledRef.current && !prefetch) setSuggestions([]);
+        })
+        .finally(() => {
+          if (!cancelledRef.current && !prefetch) setSuggestionsLoading(false);
+        });
+    },
+    [agent.id, lastEntryId, lang],
+  );
+
+  useEffect(() => {
+    setSuggestionsSuppressed(false);
+    const dismissedAt = readSuggestionsDismissedAt(hostId, agent.id);
+    // Stay dismissed unless a newer message arrived after dismissal
+    const stillDismissed = dismissedAt > 0 && (lastEntryTs === 0 || lastEntryTs <= dismissedAt);
+    setSuggestionsDismissed(stillDismissed);
+
+    const cancelledRef = { current: false };
+    fetchSuggestions(stillDismissed, cancelledRef);
+    return () => {
+      cancelledRef.current = true;
+    };
+  }, [agent.id, hostId, lastEntryId, lastEntryTs, fetchSuggestions]);
+
+  // Prefetch suggestions 1200ms after a Bot turn finishes (min 4s between prefetches)
+  useEffect(() => {
+    const wasRunning = wasRunningRef.current;
+    wasRunningRef.current = isRunning;
+    if (!wasRunning || isRunning) return;
+
+    const cancelledRef = { current: false };
+    const timer = setTimeout(() => {
+      const now = Date.now();
+      if (now - lastPrefetchAtRef.current < MIN_PREFETCH_INTERVAL_MS) return;
+      lastPrefetchAtRef.current = now;
+      fetchSuggestions(true, cancelledRef);
+    }, POST_TURN_SETTLE_MS);
+
+    return () => {
+      cancelledRef.current = true;
+      clearTimeout(timer);
+    };
+  }, [isRunning, fetchSuggestions]);
+
+  // Load plugin commands for `/` menu
+  useEffect(() => {
+    void api
+      .listPlugins()
+      .then((res) => {
+        const cmds: Array<{ cmd: string; desc: string }> = [
+          { cmd: '/fresh', desc: bi('开始新对话', 'Start fresh conversation', lang) },
+          { cmd: '/compact', desc: bi('压缩上下文', 'Compact context', lang) },
+        ];
+        for (const m of res.machines ?? []) {
+          for (const p of m.plugins ?? []) {
+            if (p.enabled) {
+              cmds.push({ cmd: `/${p.id}`, desc: p.name || p.description });
+            }
+          }
+        }
+        setLegacyPluginCommands(cmds);
+      })
+      .catch(() => {
+        setLegacyPluginCommands([
+          { cmd: '/fresh', desc: bi('开始新对话', 'Start fresh conversation', lang) },
+          { cmd: '/compact', desc: bi('压缩上下文', 'Compact context', lang) },
+        ]);
+      });
+  }, [lang]);
+
+  const pluginCommands = useMemo(() => {
+    const map = new Map<
+      string,
+      { cmd: string; desc: string; pluginId?: string; actionId?: string; insertText?: string }
+    >();
+    for (const c of legacyPluginCommands) {
+      map.set(c.cmd.toLowerCase(), c);
+    }
+    for (const sc of pluginRuntime?.slashCommands ?? []) {
+      const cmd = sc.command.startsWith('/') ? sc.command : `/${sc.command}`;
+      const desc =
+        (bi(sc.description?.zh || sc.title?.zh || '', sc.description?.en || sc.title?.en || '', lang)) ||
+        cmd;
+      map.set(cmd.toLowerCase(), {
+        cmd,
+        desc,
+        pluginId: sc.pluginId,
+        actionId: sc.actionId,
+        insertText: sc.insertText,
+      });
+    }
+    return Array.from(map.values());
+  }, [lang, legacyPluginCommands, pluginRuntime]);
+
+  // Inline ghost completion: >= 2 chars, caret-at-end & !isComposing guards, 60-entry LRU cache
+  useEffect(() => {
+    completionAbortRef.current?.abort();
+    const text = draft.text;
+    if (
+      isComposing ||
+      !caretAtEnd ||
+      text.trim().length < COMPLETION_MIN_CHARS ||
+      text.endsWith('\n') ||
+      dismissedGhostForText === text
+    ) {
+      setGhostCompletion('');
+      return;
+    }
+
+    const cacheKey = `${agent.id}\0${lang}\0${text}`;
+    const cached = inlineCompletionCache.get(cacheKey);
+    if (cached !== undefined) {
+      ghostBaseTextRef.current = text;
+      setGhostCompletion(cached);
+      return;
+    }
+
+    const timer = setTimeout(() => {
+      const ctrl = new AbortController();
+      completionAbortRef.current = ctrl;
+      void api
+        .getInlineCompletion({ agentId: agent.id, text, locale: lang }, ctrl.signal)
+        .then((res) => {
+          if (ctrl.signal.aborted || draftTextRef.current !== text) return;
+          if (res.enabled && res.completion) {
+            inlineCompletionCache.set(cacheKey, res.completion);
+            ghostBaseTextRef.current = text;
+            setGhostCompletion(res.completion);
+          } else {
+            inlineCompletionCache.set(cacheKey, '');
+            setGhostCompletion('');
+          }
+        })
+        .catch(() => {
+          if (!ctrl.signal.aborted) setGhostCompletion('');
+        });
+    }, COMPLETION_DEBOUNCE_MS);
+
+    return () => {
+      clearTimeout(timer);
+      completionAbortRef.current?.abort();
+    };
+  }, [agent.id, draft.text, lang, isComposing, caretAtEnd, dismissedGhostForText]);
+
+  // Caret-aware `@` mention, `/` slash, and `:` emoji triggers
+  const activeTrigger = useMemo(() => {
+    const effectiveCaret = Math.min(caretPos, draft.text.length);
+    const trig = scanComposerTrigger(draft.text, effectiveCaret);
+    if (!trig) return null;
+    const key = `${trig.kind}:${trig.startIndex}:${trig.query}`;
+    if (dismissedTriggerKey === key) return null;
+    return trig;
+  }, [caretPos, draft.text, dismissedTriggerKey]);
+
+  const mentionQuery = activeTrigger?.kind === 'mention' ? activeTrigger.query : null;
+  const slashQuery = activeTrigger?.kind === 'slash' ? activeTrigger.query : null;
+  const emojiQuery = activeTrigger?.kind === 'emoji' ? activeTrigger.query : null;
+
+  const groupMembers = useMemo(() => {
+    if (!agent.isGroup || !agent.memberIds?.length) return [];
+    const byId = new Map(agents.map((a) => [a.id, a]));
+    return agent.memberIds
+      .map((id) => byId.get(id))
+      .filter((a): a is AgentSummary => Boolean(a));
+  }, [agent.isGroup, agent.memberIds, agents]);
+
+  type MentionCandidate =
+    | { kind: 'everyone'; id: string; name: string; label: string }
+    | { kind: 'agent'; id: string; name: string; agent: AgentSummary };
+
+  const mentionCandidates = useMemo<MentionCandidate[]>(() => {
+    if (mentionQuery === null) return [];
+    const matches = (a: AgentSummary) => a.name.toLowerCase().includes(mentionQuery);
+    if (agent.isGroup) {
+      const list: MentionCandidate[] = [];
+      // Prepend @everyone ONLY when group has >= 2 members
+      if (
+        groupMembers.length >= 2 &&
+        (!mentionQuery || 'everyone'.includes(mentionQuery) || '所有人'.includes(mentionQuery))
+      ) {
+        list.push({
+          kind: 'everyone',
+          id: 'everyone',
+          name: 'everyone',
+          label: bi('所有人', 'everyone', lang),
+        });
+      }
+      // Scope group @ candidates strictly to group members
+      for (const m of groupMembers.filter(matches)) {
+        list.push({ kind: 'agent', id: m.id, name: m.name, agent: m });
+      }
+      return list.slice(0, 8);
+    }
+    // DM: exclude current DM agent itself
+    return agents
+      .filter((a) => !a.isGroup && a.id !== agent.id && matches(a))
+      .slice(0, 6)
+      .map((a) => ({ kind: 'agent' as const, id: a.id, name: a.name, agent: a }));
+  }, [mentionQuery, agent.isGroup, agent.id, groupMembers, agents, lang]);
+
+  const slashCandidates = useMemo(() => {
+    if (slashQuery === null) return [];
+    return pluginCommands.filter((c) => c.cmd.toLowerCase().startsWith(slashQuery)).slice(0, 8);
+  }, [slashQuery, pluginCommands]);
+
+  const emojiCandidates = useMemo(() => {
+    if (emojiQuery === null) return [];
+    return COMPOSER_EMOJI_SHORTCODES.filter(
+      (item) =>
+        item.code.toLowerCase().includes(emojiQuery) ||
+        item.keywords.toLowerCase().includes(emojiQuery),
+    ).slice(0, 8);
+  }, [emojiQuery]);
+
+  const activeMenuCount =
+    mentionCandidates.length > 0
+      ? mentionCandidates.length
+      : slashCandidates.length > 0
+        ? slashCandidates.length
+        : emojiCandidates.length;
+
+  useEffect(() => {
+    setActiveMenuIndex(0);
+  }, [activeTrigger?.kind, activeTrigger?.startIndex, activeTrigger?.query]);
+
+  const replaceTriggerRange = useCallback(
+    (replacement: string) => {
+      if (!activeTrigger) return;
+      const before = draft.text.slice(0, activeTrigger.startIndex);
+      const after = draft.text.slice(activeTrigger.endIndex);
+      const nextText = `${before}${replacement}${after}`;
+      const nextCaret = before.length + replacement.length;
+      setDraftText(agent.id, nextText);
+      setCaretPos(nextCaret);
+      setDismissedTriggerKey(null);
+      requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (el) {
+          el.focus();
+          el.setSelectionRange(nextCaret, nextCaret);
+        }
+      });
+    },
+    [activeTrigger, agent.id, draft.text, setDraftText],
+  );
+
+  const selectMentionCandidate = useCallback(
+    (cand: MentionCandidate) => {
+      replaceTriggerRange(`@${cand.name} `);
+    },
+    [replaceTriggerRange],
+  );
+
+  const selectSlashCandidate = useCallback(
+    (c: (typeof pluginCommands)[number]) => {
+      if (c.pluginId && c.actionId) {
+        if (activeTrigger) {
+          const before = draft.text.slice(0, activeTrigger.startIndex);
+          const after = draft.text.slice(activeTrigger.endIndex);
+          setDraftText(agent.id, `${before}${after}`.trim());
+        } else {
+          setDraftText(agent.id, '');
+        }
+        void api
+          .executePluginAction(c.pluginId, {
+            actionId: c.actionId,
+            agentId: agent.id,
+          })
+          .then((res) => {
+            if (res.openWorkbenchTab) {
+              useUiStore.getState().openWorkbenchTab(res.openWorkbenchTab.tabId, {
+                ...(res.openWorkbenchTab.machineId ? { machineId: res.openWorkbenchTab.machineId } : {}),
+                ...(res.openWorkbenchTab.conversationId
+                  ? { conversationId: res.openWorkbenchTab.conversationId }
+                  : {}),
+                ...(res.openWorkbenchTab.prompt ? { prompt: res.openWorkbenchTab.prompt } : {}),
+              });
+            }
+            if (res.insertText) {
+              setDraftText(agent.id, res.insertText);
+              setCaretPos(res.insertText.length);
+            }
+            if (res.toast) {
+              pushToast(
+                bi(res.toast.zh || res.toast.en || '', res.toast.en || res.toast.zh || '', lang),
+                'success',
+              );
+            }
+          })
+          .catch((err) =>
+            pushToast(err instanceof Error ? err.message : 'Action failed', 'danger'),
+          );
+        textareaRef.current?.focus({ preventScroll: true });
+      } else if (c.insertText) {
+        replaceTriggerRange(c.insertText);
+      } else {
+        replaceTriggerRange(`${c.cmd} `);
+      }
+    },
+    [activeTrigger, agent.id, draft.text, lang, pushToast, replaceTriggerRange, setDraftText],
+  );
+
+  const selectEmojiCandidate = useCallback(
+    (item: ComposerEmojiShortcode) => {
+      replaceTriggerRange(`${item.emoji} `);
+    },
+    [replaceTriggerRange],
+  );
+
+  const uploadSingleAttachment = useCallback(
+    async (attId: string, file: File) => {
+      const uploadId = generateNonce();
+      updateDraftAttachment(agent.id, attId, {
+        status: 'uploading',
+        uploadProgress: 0,
+        error: undefined,
+      });
+
+      try {
+        let committedPath: string | undefined;
+        let offset = 0;
+        const totalSize = file.size;
+
+        if (totalSize === 0) {
+          const res = await api.uploadAttachment({
+            agentId: agent.id,
+            filename: file.name,
+            bytesBase64: '',
+          });
+          committedPath = res.path;
+        } else {
+          while (offset < totalSize) {
+            const slice = file.slice(offset, Math.min(totalSize, offset + CHUNK_SIZE));
+            const buf = await readBlobAsArrayBuffer(slice);
+            const res = await api.uploadAttachmentChunk({
+              agentId: agent.id,
+              uploadId,
+              filename: file.name,
+              offset,
+              totalSize,
+              bytesBase64: arrayBufferToBase64(buf),
+            });
+            offset += slice.size;
+            updateDraftAttachment(agent.id, attId, {
+              uploadProgress: Math.round((offset / totalSize) * 100),
+            });
+            if (res.committedPath) committedPath = res.committedPath;
+          }
+        }
+
+        attachmentFilesRef.current.delete(attId);
+        updateDraftAttachment(agent.id, attId, {
+          status: 'ready',
+          uploadProgress: 100,
+          committedPath,
+          error: undefined,
+        });
+      } catch (err) {
+        updateDraftAttachment(agent.id, attId, {
+          status: 'error',
+          error: err instanceof Error ? err.message : 'Upload failed',
+        });
+        pushToast(bi(`上传失败: ${file.name}`, `Upload failed: ${file.name}`, lang), 'danger');
+      }
+    },
+    [agent.id, lang, pushToast, updateDraftAttachment],
+  );
+
+  const handleUploadFilesRef = useRef<(files: FileList | File[] | null) => Promise<void>>(
+    async () => undefined,
+  );
+  const dedupeFiles = (files: File[]): File[] => {
+    const seen = new Set<string>();
+    const out: File[] = [];
+    for (const f of files) {
+      const key = `${f.name}:${f.size}:${f.type}:${f.lastModified}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(f);
+    }
+    return out;
+  };
+
+  const handleUploadFiles = async (files: FileList | File[] | null) => {
+    const fileArr = files ? dedupeFiles(Array.from(files)) : [];
+    if (fileArr.length === 0) return;
+    setAttachOpen(false);
+    const curAtts = useChatStore.getState().draftByAgent[agent.id]?.attachments ?? draft.attachments;
+    let totalCount = curAtts.length;
+    let mediaCount = curAtts.filter(
+      (a) => a.mimeType.startsWith('image/') || a.mimeType.startsWith('video/') || IMAGE_EXT.test(a.name) || VIDEO_EXT.test(a.name),
+    ).length;
+
+    for (const file of fileArr) {
+      if (totalCount >= MAX_TOTAL_ATTACHMENTS) {
+        pushToast(
+          bi(`最多添加 ${MAX_TOTAL_ATTACHMENTS} 个附件`, `Maximum ${MAX_TOTAL_ATTACHMENTS} attachments allowed`, lang),
+          'warning',
+        );
+        break;
+      }
+      const isVideo = file.type.startsWith('video/') || VIDEO_EXT.test(file.name);
+      const isImage = file.type.startsWith('image/') || IMAGE_EXT.test(file.name);
+      if (isVideo || isImage) {
+        if (mediaCount >= MAX_MEDIA_ATTACHMENTS) {
+          pushToast(
+            bi(`最多添加 ${MAX_MEDIA_ATTACHMENTS} 个照片或视频`, `Maximum ${MAX_MEDIA_ATTACHMENTS} photos or videos allowed`, lang),
+            'warning',
+          );
+          continue;
+        }
+        mediaCount += 1;
+      }
+
+      const limit = isVideo ? MAX_VIDEO_BYTES : MAX_FILE_BYTES;
+      if (file.size > limit) {
+        pushToast(
+          bi(`${file.name} 超出大小限制`, `${file.name} exceeds size limit`, lang),
+          'danger',
+        );
+        continue;
+      }
+
+      totalCount += 1;
+      const attId = generateNonce();
+      let previewDataUrl: string | undefined;
+      if (isImage && typeof URL.createObjectURL === 'function') {
+        previewDataUrl = URL.createObjectURL(file);
+      } else if (isVideo && typeof URL.createObjectURL === 'function') {
+        const blobUrl = URL.createObjectURL(file);
+        setVideoMetaMap((prev) => ({ ...prev, [attId]: { blobUrl } }));
+        if (typeof document !== 'undefined') {
+          const vid = document.createElement('video');
+          vid.preload = 'metadata';
+          vid.muted = true;
+          vid.playsInline = true;
+          vid.src = blobUrl;
+          vid.onloadedmetadata = () => {
+            const dur = Number.isFinite(vid.duration) ? vid.duration : undefined;
+            setVideoMetaMap((prev) => ({
+              ...prev,
+              [attId]: { ...(prev[attId] ?? { blobUrl }), durationSec: dur },
+            }));
+            try {
+              vid.currentTime = Math.min(0.2, (dur ?? 1) * 0.1);
+            } catch {
+              // ignore seek errors
+            }
+          };
+          vid.onseeked = () => {
+            try {
+              const canvas = document.createElement('canvas');
+              canvas.width = 176;
+              canvas.height = 176;
+              const ctx = canvas.getContext('2d');
+              if (ctx && vid.videoWidth > 0 && vid.videoHeight > 0) {
+                ctx.drawImage(vid, 0, 0, 176, 176);
+                const posterUrl = canvas.toDataURL('image/jpeg', 0.75);
+                setVideoMetaMap((prev) => ({
+                  ...prev,
+                  [attId]: { ...(prev[attId] ?? { blobUrl }), posterUrl },
+                }));
+              }
+            } catch {
+              // ignore canvas errors
+            }
+          };
+        }
+      }
+
+      const resolvedLocalPath = getDroppedFilePath(file);
+      attachmentFilesRef.current.set(attId, file);
+      addDraftAttachment(agent.id, {
+        id: attId,
+        name: file.name,
+        size: file.size,
+        mimeType: file.type || 'application/octet-stream',
+        ...(resolvedLocalPath ? { committedPath: resolvedLocalPath } : {}),
+        previewDataUrl,
+        uploadProgress: 0,
+        status: 'uploading',
+      });
+
+      await uploadSingleAttachment(attId, file);
+    }
+  };
+  handleUploadFilesRef.current = handleUploadFiles;
+
+  useEffect(() => {
+    const onDroppedFiles = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ agentId?: string; files?: FileList | null }>).detail;
+      if (detail?.agentId === agent.id && detail.files && detail.files.length > 0) {
+        void handleUploadFilesRef.current(detail.files);
+      }
+    };
+    window.addEventListener('rokbot:composer-drop-files', onDroppedFiles);
+    return () => window.removeEventListener('rokbot:composer-drop-files', onDroppedFiles);
+  }, [agent.id]);
+
+  // Dictation timer & live waveform visualizer
+  useEffect(() => {
+    if (!dictating || dictationPaused) return;
+    const secTimer = setInterval(() => {
+      setDictationElapsedSec((s) => s + 1);
+    }, 1000);
+    return () => clearInterval(secTimer);
+  }, [dictating, dictationPaused]);
+
+  const transcribeDictationBlob = async (blob: Blob, autoSend = false) => {
+    setDictationTranscribing(true);
+    setDictationError(null);
+    try {
+      const b64 = arrayBufferToBase64(await readBlobAsArrayBuffer(blob));
+      const res = await api.transcribeAudio(b64, blob.type || 'audio/webm');
+      if (res.text) {
+        const merged = mergeDictationDraft(dictationBaseDraftRef.current, res.text);
+        setDraftText(agent.id, merged);
+        if (autoSend && merged.trim()) {
+          recordRecentSent(agent.id, merged);
+          void sendMessage(agent.id);
+        }
+      }
+      lastDictationBlobRef.current = null;
+    } catch (err) {
+      const msg = err instanceof Error && err.message ? err.message : bi('语音识别失败', 'Transcription failed', lang);
+      setDictationError(msg);
+      pushToast(bi('语音识别失败', 'Transcription failed', lang), 'danger');
+    } finally {
+      setDictationTranscribing(false);
+    }
+  };
+
+  const cancelDictation = () => {
+    dictationCancelledRef.current = true;
+    dictationAutoSendRef.current = false;
+    dictationSessionIdRef.current += 1;
+    dictationPausedRef.current = false;
+    dictationPartialInFlightRef.current = false;
+    setDictating(false);
+    setDictationPaused(false);
+    setDictationLocked(false);
+    setHoldSlideCancel(false);
+    setDictationElapsedSec(0);
+    setDictationError(null);
+    setDraftText(agent.id, dictationBaseDraftRef.current);
+    if (recorderRef.current && recorderRef.current.state !== 'inactive') {
+      recorderRef.current.stop();
+    }
+  };
+
+  const toggleDictationPause = () => {
+    const rec = recorderRef.current as (MediaRecorder & { pause?: () => void; resume?: () => void }) | null;
+    if (!rec) return;
+    if (dictationPaused) {
+      rec.resume?.();
+      dictationPausedRef.current = false;
+      setDictationPaused(false);
+    } else {
+      rec.pause?.();
+      dictationPausedRef.current = true;
+      setDictationPaused(true);
+    }
+  };
+
+  const startDictationRecording = async () => {
+    if (dictating) return;
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+      const msg = bi('浏览器不支持录音', 'Microphone recording unavailable', lang);
+      setDictationError(msg);
+      pushToast(msg, 'warning');
+      return;
+    }
+    setDictationError(null);
+    setDictationElapsedSec(0);
+    setDictationPaused(false);
+    dictationCancelledRef.current = false;
+    dictationPausedRef.current = false;
+    dictationBaseDraftRef.current = draftTextRef.current;
+    const sessionId = ++dictationSessionIdRef.current;
+    dictationPartialInFlightRef.current = false;
+    dictationLastPartialAtRef.current = 0;
+    dictationLastPartialBytesRef.current = 0;
+    dictationLastPartialTextRef.current = '';
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const recorder = new MediaRecorder(stream);
+      const chunks: Blob[] = [];
+
+      let audioCtx: AudioContext | null = null;
+      let rafId = 0;
+      if (typeof AudioContext !== 'undefined') {
+        try {
+          audioCtx = new AudioContext();
+          const source = audioCtx.createMediaStreamSource(stream);
+          const analyser = audioCtx.createAnalyser();
+          analyser.fftSize = 64;
+          source.connect(analyser);
+          const bins = new Uint8Array(analyser.frequencyBinCount);
+          const tick = () => {
+            analyser.getByteFrequencyData(bins);
+            const bars = Array.from({ length: 16 }, (_, i) => {
+              const v = bins[i % bins.length] ?? 0;
+              return Math.max(0.18, Math.min(1, v / 180));
+            });
+            setDictationLevels(bars);
+            rafId = requestAnimationFrame(tick);
+          };
+          rafId = requestAnimationFrame(tick);
+        } catch {
+          // fallback levels
+        }
+      }
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data.size > 0) chunks.push(ev.data);
+        if (
+          sessionId !== dictationSessionIdRef.current ||
+          dictationCancelledRef.current ||
+          dictationPausedRef.current ||
+          dictationPartialInFlightRef.current
+        ) {
+          return;
+        }
+        const totalBytes = chunks.reduce((sum, c) => sum + c.size, 0);
+        if (
+          totalBytes - dictationLastPartialBytesRef.current < 2048 ||
+          Date.now() - dictationLastPartialAtRef.current < 1200
+        ) {
+          return;
+        }
+        dictationPartialInFlightRef.current = true;
+        dictationLastPartialAtRef.current = Date.now();
+        const snap = new Blob(chunks, { type: recorder.mimeType || 'audio/webm' });
+        void (async () => {
+          try {
+            const b64 = arrayBufferToBase64(await readBlobAsArrayBuffer(snap));
+            if (sessionId !== dictationSessionIdRef.current || dictationCancelledRef.current) return;
+            const res = await api.transcribeAudio(b64, snap.type || 'audio/webm');
+            if (
+              sessionId === dictationSessionIdRef.current &&
+              !dictationCancelledRef.current &&
+              res.text?.trim()
+            ) {
+              const clean = res.text.trim();
+              dictationLastPartialBytesRef.current = snap.size;
+              dictationLastPartialTextRef.current = clean;
+              setDraftText(agent.id, mergeDictationDraft(dictationBaseDraftRef.current, clean));
+            }
+          } catch {
+            // Silently ignore mid-stream partial transcription errors
+          } finally {
+            dictationPartialInFlightRef.current = false;
+          }
+        })();
+      };
+      recorder.onstop = async () => {
+        if (rafId) cancelAnimationFrame(rafId);
+        void audioCtx?.close().catch(() => undefined);
+        stream.getTracks().forEach((t) => t.stop());
+        if (dictationCancelledRef.current || sessionId !== dictationSessionIdRef.current) {
+          dictationCancelledRef.current = false;
+          return;
+        }
+        const blob = new Blob(chunks, { type: recorder.mimeType || 'audio/webm' });
+        lastDictationBlobRef.current = blob;
+        const autoSend = dictationAutoSendRef.current;
+        dictationAutoSendRef.current = false;
+        if (
+          blob.size === dictationLastPartialBytesRef.current &&
+          dictationLastPartialTextRef.current
+        ) {
+          const merged = mergeDictationDraft(
+            dictationBaseDraftRef.current,
+            dictationLastPartialTextRef.current,
+          );
+          setDraftText(agent.id, merged);
+          if (autoSend && merged.trim()) {
+            recordRecentSent(agent.id, merged);
+            void sendMessage(agent.id);
+          }
+          lastDictationBlobRef.current = null;
+          return;
+        }
+        await transcribeDictationBlob(blob, autoSend);
+      };
+      recorderRef.current = recorder;
+      try {
+        recorder.start(1000);
+      } catch {
+        recorder.start();
+      }
+      setDictating(true);
+    } catch {
+      const msg = bi('无法访问麦克风', 'Microphone permission denied', lang);
+      setDictationError(msg);
+      pushToast(msg, 'danger');
+    }
+  };
+
+  const stopDictation = (autoSend = false) => {
+    dictationCancelledRef.current = false;
+    dictationAutoSendRef.current = autoSend;
+    setDictating(false);
+    setDictationPaused(false);
+    setDictationLocked(false);
+    setHoldSlideCancel(false);
+    if (recorderRef.current && recorderRef.current.state !== 'inactive') {
+      recorderRef.current.stop();
+    }
+  };
+
+  const toggleDictation = async () => {
+    if (dictating && recorderRef.current) {
+      stopDictation(false);
+      return;
+    }
+    await startDictationRecording();
+  };
+
+  const localMatchedSuggestions = useMemo(() => {
+    const q = draft.text.trim().toLowerCase();
+    if (!q) return suggestions;
+    if (mentionQuery !== null || slashQuery !== null || emojiQuery !== null) return [];
+    return suggestions.filter((c) => {
+      const lower = c.text.toLowerCase();
+      return lower.includes(q) && lower !== q;
+    });
+  }, [draft.text, mentionQuery, slashQuery, emojiQuery, suggestions]);
+
+  const showSuggestionsBar =
+    composerFocused &&
+    !suggestionsDismissed &&
+    !suggestionsSuppressed &&
+    mentionCandidates.length === 0 &&
+    slashCandidates.length === 0 &&
+    emojiCandidates.length === 0 &&
+    ((draft.text.trim().length === 0 && suggestionsShimmerVisible && suggestions.length === 0) ||
+      localMatchedSuggestions.length > 0);
+
+  useEffect(() => {
+    setComposerSuggestionsVisible(showSuggestionsBar);
+  }, [showSuggestionsBar, setComposerSuggestionsVisible]);
+
+  const updateSuggestionsOverflow = useCallback(() => {
+    const el = suggestionsScrollRef.current;
+    if (!el) {
+      setSuggestionsOverflow((prev) => (prev.left || prev.right ? { left: false, right: false } : prev));
+      return;
+    }
+    const maxScroll = el.scrollWidth - el.clientWidth;
+    const next = {
+      left: el.scrollLeft > 4,
+      right: maxScroll > 4 && el.scrollLeft < maxScroll - 4,
+    };
+    setSuggestionsOverflow((prev) =>
+      prev.left === next.left && prev.right === next.right ? prev : next,
+    );
+  }, []);
+
+  useEffect(() => {
+    if (!showSuggestionsBar) {
+      setSuggestionsOverflow((prev) => (prev.left || prev.right ? { left: false, right: false } : prev));
+      return;
+    }
+    const el = suggestionsScrollRef.current;
+    if (!el) return;
+    const rafId = requestAnimationFrame(updateSuggestionsOverflow);
+    el.addEventListener('scroll', updateSuggestionsOverflow, { passive: true });
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(updateSuggestionsOverflow);
+      ro.observe(el);
+    }
+    return () => {
+      cancelAnimationFrame(rafId);
+      el.removeEventListener('scroll', updateSuggestionsOverflow);
+      ro?.disconnect();
+    };
+  }, [showSuggestionsBar, localMatchedSuggestions.length, updateSuggestionsOverflow]);
+
+  useEffect(() => {
+    return () => setComposerSuggestionsVisible(false);
+  }, [setComposerSuggestionsVisible]);
+
+  const validMentionNames = useMemo(() => {
+    const list = agent.isGroup ? groupMembers : agents.filter((a) => !a.isGroup && a.id !== agent.id);
+    return list.map((a) => a.name).filter(Boolean).sort((a, b) => b.length - a.length);
+  }, [agent.isGroup, agent.id, groupMembers, agents]);
+
+  const validCommandNames = useMemo(
+    () => pluginCommands.map((c) => c.cmd).sort((a, b) => b.length - a.length),
+    [pluginCommands],
+  );
+
+  const mirrorHighlightRegexSource = useMemo(() => {
+    const escapedMentions = ['everyone', '所有人', ...validMentionNames].map((n) =>
+      n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'),
+    );
+    const escapedCmds = validCommandNames.map((c) =>
+      (c.startsWith('/') ? c : `/${c}`).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'),
+    );
+    const parts: string[] = [];
+    if (escapedMentions.length > 0) parts.push(`@(?:${escapedMentions.join('|')})`);
+    if (escapedCmds.length > 0) parts.push(`(?:${escapedCmds.join('|')})`);
+    parts.push('\\/[a-zA-Z0-9_-]+');
+    return `(^|[\\s(\\[【"'「（])(${parts.join('|')})(?=$|[\\s,.;:!?，。；：！？)）\\]】'"\`])`;
+  }, [validMentionNames, validCommandNames]);
+
+  // Highlighted mirror tokens for `@BotName` / `@everyone` (`blueAccent`) and `/skill` (`#FF9800`)
+  const highlightedMirrorNodes = useMemo(() => {
+    const txt = draft.text;
+    if (!txt) return null;
+    if (!txt.includes('@') && !txt.includes('/')) return txt;
+    const re = new RegExp(mirrorHighlightRegexSource, 'gi');
+    const nodes: React.ReactNode[] = [];
+    let lastIdx = 0;
+    let m: RegExpExecArray | null;
+    let key = 0;
+    while ((m = re.exec(txt)) !== null) {
+      const prefix = m[1] ?? '';
+      const tok = m[2]!;
+      const tokStart = m.index + prefix.length;
+      if (tokStart > lastIdx) {
+        nodes.push(<React.Fragment key={`n-${key++}`}>{txt.slice(lastIdx, tokStart)}</React.Fragment>);
+      }
+      if (tok.startsWith('@')) {
+        nodes.push(
+          <span key={`m-${key++}`} className="text-[var(--rok-blue-accent)] font-medium">
+            {tok}
+          </span>,
+        );
+      } else {
+        nodes.push(
+          <span key={`s-${key++}`} className="text-[#FF9800] font-medium">
+            {tok}
+          </span>,
+        );
+      }
+      lastIdx = re.lastIndex;
+    }
+    if (lastIdx < txt.length) {
+      nodes.push(<React.Fragment key={`n-${key++}`}>{txt.slice(lastIdx)}</React.Fragment>);
+    }
+    return nodes;
+  }, [draft.text, mirrorHighlightRegexSource]);
+
+  const dictationClock = `${Math.floor(dictationElapsedSec / 60)}:${String(dictationElapsedSec % 60).padStart(2, '0')}`;
+
+  return (
+    <div
+      data-testid="composer-container"
+      onFocusCapture={() => setComposerFocused(true)}
+      onBlurCapture={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+          setComposerFocused(false);
+          setSuggestionsSuppressed(false);
+        }
+      }}
+      onDragOver={(e) => {
+        if (e.dataTransfer?.types?.includes('Files')) {
+          e.preventDefault();
+          e.stopPropagation();
+          setDragOverComposer(true);
+        }
+      }}
+      onDragLeave={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+          setDragOverComposer(false);
+        }
+      }}
+      onDrop={(e) => {
+        if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
+          e.preventDefault();
+          e.stopPropagation();
+          setDragOverComposer(false);
+          void handleUploadFiles(e.dataTransfer.files);
+        }
+      }}
+      className={`mx-auto w-full max-w-[800px] px-4 sm:px-6 pb-3.5 pt-2 relative transition-colors ${
+        dragOverComposer ? 'bg-[var(--rok-blue-accent)]/8 rounded-t-[20px]' : ''
+      }`}
+    >
+      {/* Zero-jitter floating overlays anchored above composer (position: absolute; bottom: 100%) */}
+      {(showSuggestionsBar || mentionCandidates.length > 0 || slashCandidates.length > 0 || emojiCandidates.length > 0) && (
+        <div
+          style={{ position: 'absolute', bottom: '100%' }}
+          className="left-4 right-4 sm:left-6 sm:right-6 pb-2 z-30 flex flex-col gap-2 pointer-events-none"
+        >
+          {/* Suggestions bar (desktop wheel/drag/chevron horizontal scroll + monochrome pills) */}
+          {showSuggestionsBar && (
+            <div
+              data-testid="suggestions-bar"
+              className="rok-composer-overlay pointer-events-auto relative flex items-center gap-1.5 min-h-[28px] bg-gradient-to-t from-[var(--rok-bg-paper)] from-65% via-[var(--rok-bg-paper)]/95 to-transparent pt-2.5 pb-2 -mb-2 -mx-2 px-2"
+            >
+              {suggestionsOverflow.left && (
+                <button
+                  type="button"
+                  data-testid="suggestions-scroll-left"
+                  aria-label={bi('向左滚动建议', 'Scroll suggestions left', lang)}
+                  onClick={() => {
+                    suggestionsScrollRef.current?.scrollBy({ left: -220, behavior: 'smooth' });
+                  }}
+                  className="w-6 h-6 rounded-full bg-[var(--rok-bg-card)]/95 border border-[var(--rok-border)] shadow-xs flex items-center justify-center text-[var(--rok-text-secondary)] hover:text-[var(--rok-text-primary)] shrink-0 cursor-pointer transition-colors"
+                >
+                  <ChevronLeft className="w-3.5 h-3.5" />
+                </button>
+              )}
+              <div
+                ref={suggestionsScrollRef}
+                data-testid="suggestions-scroll-track"
+                onWheel={(e) => {
+                  const el = e.currentTarget;
+                  if (el.scrollWidth <= el.clientWidth + 1) return;
+                  const delta = Math.abs(e.deltaY) > Math.abs(e.deltaX) ? e.deltaY : e.deltaX;
+                  if (delta !== 0) {
+                    el.scrollLeft += delta;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    updateSuggestionsOverflow();
+                  }
+                }}
+                onPointerDown={(e) => {
+                  if (e.button !== 0 || e.pointerType === 'touch') return;
+                  suggestionsDraggedRef.current = false;
+                  suggestionsDragRef.current = {
+                    startX: e.clientX,
+                    startScrollLeft: e.currentTarget.scrollLeft,
+                    active: true,
+                  };
+                }}
+                onPointerMove={(e) => {
+                  const d = suggestionsDragRef.current;
+                  if (!d || !d.active) return;
+                  const dx = e.clientX - d.startX;
+                  if (Math.abs(dx) > 6) {
+                    suggestionsDraggedRef.current = true;
+                    e.currentTarget.scrollLeft = d.startScrollLeft - dx;
+                    updateSuggestionsOverflow();
+                  }
+                }}
+                onPointerUp={() => {
+                  suggestionsDragRef.current = null;
+                  if (suggestionsDraggedRef.current) {
+                    setTimeout(() => {
+                      suggestionsDraggedRef.current = false;
+                    }, 0);
+                  }
+                }}
+                onPointerLeave={() => {
+                  suggestionsDragRef.current = null;
+                }}
+                className="flex-1 min-w-0 flex flex-nowrap items-center gap-1.5 overflow-x-auto rok-no-scrollbar py-0.5 scroll-smooth select-none"
+              >
+                {suggestionsShimmerVisible && suggestions.length === 0 ? (
+                  [1, 2, 3].map((k) => (
+                    <div key={k} className="h-[26px] w-24 rounded-full rok-shimmer shrink-0" />
+                  ))
+                ) : (
+                  localMatchedSuggestions.map((chip, idx) => {
+                    const isPhrase = chip.kind === 'phrase';
+                    return (
+                      <button
+                        key={`${chip.kind}-${chip.text}-${idx}`}
+                        type="button"
+                        data-testid={`suggestion-chip-${idx}`}
+                        data-suggestion-type={isPhrase ? 'phrase' : 'ai'}
+                        title={chip.text}
+                        onClick={(e) => {
+                          if (suggestionsDraggedRef.current) {
+                            e.preventDefault();
+                            return;
+                          }
+                          const shownTexts = suggestions.map((s) => s.text);
+                          void api
+                            .sendSuggestionFeedback({
+                              agentId: agent.id,
+                              action: 'tap',
+                              text: chip.text,
+                              shown: shownTexts,
+                            })
+                            .catch(() => undefined);
+                          if (e.shiftKey || e.altKey || hasUploading) {
+                            setDraftText(agent.id, chip.text);
+                            textareaRef.current?.focus({ preventScroll: true });
+                            return;
+                          }
+                          recordRecentSent(agent.id, chip.text);
+                          setGhostCompletion('');
+                          setDismissedGhostForText(null);
+                          setSuggestions((prev) => prev.filter((s) => s.text !== chip.text));
+                          setSuggestionsSuppressed(true);
+                          suppressNextFocusRestoreRef.current = true;
+                          setDraftText(agent.id, chip.text);
+                          void sendMessage(agent.id);
+                          textareaRef.current?.focus({ preventScroll: true });
+                          queueMicrotask(() => {
+                            suppressNextFocusRestoreRef.current = false;
+                          });
+                        }}
+                        className={`rok-chip-in h-[26px] max-w-[280px] px-2.5 rounded-full border text-[12px] font-medium tracking-normal whitespace-nowrap inline-flex items-center gap-1.5 shrink-0 transition cursor-pointer ${
+                          isPhrase
+                            ? 'bg-[#EBF4FF] border-[#D6E8FF] text-[#1D6CE0] hover:bg-[#DCEBFF] dark:bg-[#1D6CE0]/18 dark:border-[#1D6CE0]/30 dark:text-[#7AB8FF] dark:hover:bg-[#1D6CE0]/26'
+                            : 'bg-[var(--rok-bg-card)] border-[var(--rok-border-subtle)] text-[var(--rok-text-primary)] hover:bg-[var(--rok-bg-surface-2)]'
+                        }`}
+                      >
+                        {isPhrase ? (
+                          <Zap
+                            data-testid="suggestion-icon-bolt"
+                            className="w-3 h-3 shrink-0 text-current"
+                          />
+                        ) : (
+                          <Sparkles
+                            data-testid="suggestion-icon-sparkle"
+                            className="w-3 h-3 shrink-0 text-[var(--rok-text-muted)]"
+                          />
+                        )}
+                        <span className="truncate">{chip.text}</span>
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+              {suggestionsOverflow.right && (
+                <button
+                  type="button"
+                  data-testid="suggestions-scroll-right"
+                  aria-label={bi('向右滚动建议', 'Scroll suggestions right', lang)}
+                  onClick={() => {
+                    suggestionsScrollRef.current?.scrollBy({ left: 220, behavior: 'smooth' });
+                  }}
+                  className="w-6 h-6 rounded-full bg-[var(--rok-bg-card)]/95 border border-[var(--rok-border)] shadow-xs flex items-center justify-center text-[var(--rok-text-secondary)] hover:text-[var(--rok-text-primary)] shrink-0 cursor-pointer transition-colors"
+                >
+                  <ChevronRight className="w-3.5 h-3.5" />
+                </button>
+              )}
+              <button
+                type="button"
+                data-testid="suggestions-dismiss-btn"
+                aria-label={bi('收起建议', 'Dismiss suggestions', lang)}
+                onClick={() => {
+                  setSuggestionsDismissed(true);
+                  writeSuggestionsDismissedAt(hostId, agent.id, Date.now());
+                  void api
+                    .sendSuggestionFeedback({
+                      agentId: agent.id,
+                      action: 'dismiss',
+                      text: '',
+                      shown: suggestions.map((s) => s.text),
+                    })
+                    .catch(() => undefined);
+                }}
+                className="w-6 h-6 rounded-full bg-[var(--rok-bg-card)]/90 border border-[var(--rok-border-subtle)] flex items-center justify-center text-[#8e8e93] hover:text-[var(--rok-text-primary)] shrink-0 cursor-pointer transition-colors"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
+          {/* `@` mention popup */}
+          {mentionCandidates.length > 0 && (
+            <div
+              data-testid="composer-mention-menu"
+              role="listbox"
+              className="rok-composer-overlay pointer-events-auto w-80 max-w-full bg-[var(--rok-bg-card)] border border-[var(--rok-border-subtle)] rounded-[16px] shadow-[0_12px_36px_rgba(0,0,0,0.14)] p-1.5 overflow-hidden"
+            >
+              {mentionCandidates.map((m, idx) => {
+                const isActive = idx === activeMenuIndex;
+                return (
+                  <button
+                    key={m.id}
+                    type="button"
+                    role="option"
+                    aria-selected={isActive}
+                    data-testid={`composer-mention-option-${m.id}`}
+                    onMouseEnter={() => setActiveMenuIndex(idx)}
+                    onClick={() => selectMentionCandidate(m)}
+                    className={`w-full px-2.5 py-1.5 rounded-[10px] text-left text-[13.5px] flex items-center justify-between gap-2 cursor-pointer transition ${
+                      isActive
+                        ? 'bg-[#1c1c1c12] dark:bg-white/14'
+                        : 'hover:bg-[#1c1c1c0d] dark:hover:bg-white/10'
+                    }`}
+                  >
+                    <span className="flex items-center gap-2 font-medium min-w-0">
+                      {m.kind === 'everyone' ? (
+                        <span className="w-[22px] h-[22px] rounded-full bg-[var(--rok-blue-accent)]/15 text-[var(--rok-blue-accent)] flex items-center justify-center shrink-0">
+                          <Users className="w-3.5 h-3.5" />
+                        </span>
+                      ) : (
+                        <RokBotLivingAvatar
+                          id={m.agent.id}
+                          name={m.agent.name}
+                          avatarStyle={(m.agent as { avatarStyle?: string }).avatarStyle}
+                          avatarShape={(m.agent as { avatarShape?: string }).avatarShape}
+                          avatarColor={(m.agent as { avatarColor?: string }).avatarColor}
+                          avatarUrl={m.agent.avatarUrl}
+                          avatarDataUrl={m.agent.avatarDataUrl}
+                          size={22}
+                        />
+                      )}
+                      <span className="truncate text-[var(--rok-text-primary)]">
+                        {m.kind === 'everyone' ? `@everyone · ${m.label}` : m.name}
+                      </span>
+                    </span>
+                    <span className="text-[12px] text-[#8e8e93] shrink-0">
+                      {m.kind === 'everyone' ? bi('全员', 'All', lang) : 'Bot'}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {/* `/` plugin command popup */}
+          {slashCandidates.length > 0 && (
+            <div
+              data-testid="composer-slash-menu"
+              role="listbox"
+              className="rok-composer-overlay pointer-events-auto w-80 max-w-full bg-[var(--rok-bg-card)] border border-[var(--rok-border-subtle)] rounded-[16px] shadow-[0_12px_36px_rgba(0,0,0,0.14)] p-1.5 overflow-hidden"
+            >
+              {slashCandidates.map((c, idx) => {
+                const isActive = idx === activeMenuIndex;
+                return (
+                  <button
+                    key={c.cmd}
+                    type="button"
+                    role="option"
+                    aria-selected={isActive}
+                    data-testid={`composer-slash-option-${c.cmd.replace(/^\//, '')}`}
+                    onMouseEnter={() => setActiveMenuIndex(idx)}
+                    onClick={() => selectSlashCandidate(c)}
+                    className={`w-full px-3 py-2 rounded-[10px] text-left text-[13.5px] flex items-center justify-between gap-3 cursor-pointer transition ${
+                      isActive
+                        ? 'bg-[#1c1c1c12] dark:bg-white/14'
+                        : 'hover:bg-[#1c1c1c0d] dark:hover:bg-white/10'
+                    }`}
+                  >
+                    <span className="flex items-center gap-2 min-w-0">
+                      <Command className="w-3.5 h-3.5 text-[#FF9800] shrink-0" />
+                      <span className="font-medium truncate text-[var(--rok-text-primary)]">
+                        {c.desc || c.cmd}
+                      </span>
+                    </span>
+                    <span className="text-[12px] font-mono text-[#FF9800] shrink-0">
+                      {c.cmd}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {/* `:` emoji shortcode autocomplete popup */}
+          {emojiCandidates.length > 0 && (
+            <div
+              data-testid="composer-emoji-menu"
+              role="listbox"
+              className="rok-composer-overlay pointer-events-auto w-72 max-w-full bg-[var(--rok-bg-card)] border border-[var(--rok-border-subtle)] rounded-[16px] shadow-[0_12px_36px_rgba(0,0,0,0.14)] p-1.5 overflow-hidden"
+            >
+              {emojiCandidates.map((em, idx) => {
+                const isActive = idx === activeMenuIndex;
+                return (
+                  <button
+                    key={em.code}
+                    type="button"
+                    role="option"
+                    aria-selected={isActive}
+                    data-testid={`composer-emoji-option-${em.code}`}
+                    onMouseEnter={() => setActiveMenuIndex(idx)}
+                    onClick={() => selectEmojiCandidate(em)}
+                    className={`w-full px-2.5 py-1.5 rounded-[10px] text-left text-[13.5px] flex items-center justify-between gap-2 cursor-pointer transition ${
+                      isActive
+                        ? 'bg-[#1c1c1c12] dark:bg-white/14'
+                        : 'hover:bg-[#1c1c1c0d] dark:hover:bg-white/10'
+                    }`}
+                  >
+                    <span className="flex items-center gap-2 min-w-0">
+                      <span className="text-[16px] leading-none">{em.emoji}</span>
+                      <span className="font-mono text-[12.5px] text-[var(--rok-text-primary)] truncate">
+                        :{em.code}:
+                      </span>
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Upgraded Dictation bar with waveform visualizer, timer, cancel, and error notice */}
+      {(dictating || dictationTranscribing || dictationError) && (
+        <div
+          data-testid="composer-dictation-bar"
+          className={`mb-2 px-3.5 py-2 rounded-[24px] rok-glass flex items-center justify-between gap-2.5 text-[12.5px] shadow-[var(--rok-shadow-composer)] ${
+            dictationError
+              ? 'bg-[var(--rok-danger)]/10 border border-[var(--rok-danger)]/35 text-[var(--rok-danger)]'
+              : 'border border-[var(--rok-glass-stroke)] text-[var(--rok-text-primary)]'
+          }`}
+        >
+          {dictationError ? (
+            <>
+              <div data-testid="composer-dictation-error" className="flex items-center gap-2 min-w-0">
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+                <span className="truncate font-medium">{dictationError}</span>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {lastDictationBlobRef.current && (
+                  <button
+                    type="button"
+                    data-testid="composer-dictation-retry"
+                    onClick={() =>
+                      lastDictationBlobRef.current &&
+                      void transcribeDictationBlob(lastDictationBlobRef.current)
+                    }
+                    className="h-7 px-2.5 rounded-full bg-[var(--rok-danger)] text-white text-[11.5px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <RefreshCw className="w-3 h-3" />
+                    <span>{bi('重试', 'Retry', lang)}</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  data-testid="composer-dictation-dismiss-error"
+                  onClick={() => setDictationError(null)}
+                  aria-label={bi('关闭', 'Dismiss', lang)}
+                  className="w-6 h-6 rounded-full hover:bg-black/10 dark:hover:bg-white/10 flex items-center justify-center cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </>
+          ) : dictationTranscribing ? (
+            <div className="flex items-center gap-2 text-[var(--rok-text-secondary)]">
+              <Loader2 className="w-4 h-4 animate-spin text-[var(--rok-blue-accent)]" />
+              <span>{bi('正在转写语音…', 'Transcribing voice…', lang)}</span>
+            </div>
+          ) : (
+            <>
+              <div className="flex items-center gap-2 min-w-0 flex-1">
+                <span className="w-2 h-2 rounded-full bg-[var(--rok-danger)] animate-pulse shrink-0" />
+                <div
+                  data-testid="composer-dictation-waveform"
+                  className="flex items-center gap-[3px] h-5 flex-1 max-w-[160px]"
+                >
+                  {dictationLevels.map((lvl, idx) => (
+                    <span
+                      key={idx}
+                      style={{ height: `${Math.round(4 + lvl * 14)}px` }}
+                      className="w-[2.5px] rounded-full bg-[var(--rok-blue-accent)] transition-[height] duration-75"
+                    />
+                  ))}
+                </div>
+                <span
+                  data-testid="composer-dictation-timer"
+                  className="font-mono tabular-nums text-[12px] text-[var(--rok-text-secondary)] shrink-0"
+                >
+                  {dictationClock}
+                </span>
+                {holdSlideCancel && (
+                  <span className="text-[11.5px] text-[var(--rok-danger)] font-medium">
+                    {bi('松开取消', 'Release to cancel', lang)}
+                  </span>
+                )}
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {!dictationLocked && (
+                  <button
+                    type="button"
+                    data-testid="composer-dictation-lock"
+                    onClick={() => setDictationLocked(true)}
+                    aria-label={bi('锁定录音', 'Lock recording', lang)}
+                    className="w-7 h-7 rounded-full bg-[var(--rok-bg-surface-2)] text-[var(--rok-text-secondary)] hover:text-[var(--rok-text-primary)] flex items-center justify-center cursor-pointer"
+                  >
+                    <Lock className="w-3.5 h-3.5" />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  data-testid="composer-dictation-pause"
+                  onClick={toggleDictationPause}
+                  aria-label={dictationPaused ? bi('继续', 'Resume', lang) : bi('暂停', 'Pause', lang)}
+                  className="w-7 h-7 rounded-full bg-[var(--rok-bg-surface-2)] text-[var(--rok-text-primary)] flex items-center justify-center cursor-pointer"
+                >
+                  {dictationPaused ? <Play className="w-3.5 h-3.5" /> : <Pause className="w-3.5 h-3.5" />}
+                </button>
+                <button
+                  type="button"
+                  data-testid="composer-dictation-cancel"
+                  onClick={cancelDictation}
+                  className="h-7 px-2.5 rounded-full bg-[var(--rok-bg-surface-2)] text-[var(--rok-text-secondary)] hover:text-[var(--rok-text-primary)] text-[12px] font-medium cursor-pointer"
+                >
+                  {bi('取消', 'Cancel', lang)}
+                </button>
+                {dictationLocked ? (
+                  <button
+                    type="button"
+                    data-testid="composer-dictation-send"
+                    onClick={() => stopDictation(true)}
+                    className="h-7 px-3 rounded-full bg-[var(--rok-accent)] text-[var(--rok-accent-text)] text-[12px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <Send className="w-3 h-3" />
+                    <span>{bi('发送', 'Send', lang)}</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    data-testid="composer-dictation-stop"
+                    onClick={() => void toggleDictation()}
+                    className="h-7 px-2.5 rounded-full bg-[var(--rok-accent)] text-[var(--rok-accent-text)] text-[12px] font-semibold cursor-pointer"
+                  >
+                    {bi('完成', 'Done', lang)}
+                  </button>
+                )}
+              </div>
+            </>
+          )}
+        </div>
+      )}
+
+      {/* Plugin chat.composer.actions slot */}
+      <PluginSlotRenderer
+        slot="chat.composer.actions"
+        agentId={agent.id}
+        compact
+        onInsertText={(text) => {
+          setDraftText(agent.id, draft.text ? `${draft.text}\n${text}` : text);
+          textareaRef.current?.focus({ preventScroll: true });
+        }}
+        className="mb-1.5"
+      />
+
+      {/* Unified Sand frosted composer glass box (inline quote + staged attachments + input row) */}
+      <div className="relative flex flex-col rounded-[24px] rok-glass bg-[var(--rok-bg-card)]/95 border border-[var(--rok-glass-stroke)] shadow-[var(--rok-shadow-composer)] rok-squircle">
+        {/* Compact borderless inline Quote strip inside composer */}
+        {draft.quote && (
+          <div
+            data-testid="composer-quote-strip"
+            className="mx-2 mt-2 mb-0.5 px-2.5 py-1.5 rounded-[12px] bg-[var(--rok-quaternary-fill)] flex items-center justify-between gap-2"
+          >
+            <button
+              type="button"
+              data-testid="composer-quote-jump-btn"
+              onClick={() => setPendingJumpEntryId(draft.quote!.entryId)}
+              className="min-w-0 flex-1 text-left border-l-2 border-[var(--rok-blue-accent)] pl-2 text-[12px] leading-tight text-[var(--rok-text-secondary)] hover:text-[var(--rok-text-primary)] truncate cursor-pointer transition-colors"
+            >
+              {draft.quote.excerpt}
+            </button>
+            <button
+              type="button"
+              onClick={() => setQuote(agent.id, undefined)}
+              aria-label="Clear quote"
+              className="text-[var(--rok-text-muted)] hover:text-[var(--rok-text-primary)] cursor-pointer shrink-0"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
+        {/* Compact 72×72 staged attachment tray inside composer glass box */}
+        {draft.attachments.length > 0 && (
+          <div
+            data-testid="composer-staged-tray"
+            className="px-2.5 pt-2.5 pb-1 flex items-center gap-2 overflow-x-auto rok-no-scrollbar"
+          >
+            {draft.attachments.map((att, idx) => {
+              const isVideo = att.mimeType.startsWith('video/') || VIDEO_EXT.test(att.name);
+              const isImage = att.mimeType.startsWith('image/') || IMAGE_EXT.test(att.name);
+              const vMeta = videoMetaMap[att.id];
+              const previewKind = detectDocumentPreviewKind(att.name, att.mimeType);
+              const canPreview = isImage || isVideo || Boolean(previewKind);
+
+              const handlePreviewTile = () => {
+                if (isImage && att.previewDataUrl) {
+                  const imgItems = draft.attachments
+                    .filter((a) => (a.mimeType.startsWith('image/') || IMAGE_EXT.test(a.name)) && a.previewDataUrl)
+                    .map((a) => ({ id: a.id, name: a.name, src: a.previewDataUrl! }));
+                  const imgIdx = Math.max(0, imgItems.findIndex((x) => x.id === att.id));
+                  if (imgItems.length > 0) openLightbox(imgItems, imgIdx);
+                } else if (isVideo && vMeta?.blobUrl) {
+                  openLightbox(
+                    [
+                      {
+                        id: att.id,
+                        name: att.name,
+                        src: vMeta.blobUrl,
+                        kind: 'video',
+                        posterUrl: vMeta.posterUrl,
+                      },
+                    ],
+                    0,
+                  );
+                } else if (previewKind) {
+                  setStagedDocPreview({
+                    name: att.name,
+                    mimeType: att.mimeType,
+                    path: att.committedPath,
+                    file: attachmentFilesRef.current.get(att.id),
+                  });
+                }
+              };
+
+              return (
+                <div
+                  key={att.id}
+                  draggable
+                  onDragStart={() => {
+                    dragIdxRef.current = idx;
+                  }}
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                  }}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    if (dragIdxRef.current !== null && dragIdxRef.current !== idx) {
+                      reorderDraftAttachments(agent.id, dragIdxRef.current, idx);
+                    }
+                    dragIdxRef.current = null;
+                  }}
+                  data-testid={`composer-attachment-${att.id}`}
+                  className={`relative w-[72px] h-[72px] rounded-[12px] border bg-[var(--rok-bg-card)] overflow-hidden shrink-0 flex items-center justify-center group/tile ${
+                    att.status === 'error' ? 'border-[var(--rok-danger)]' : 'border-[var(--rok-border-subtle)]'
+                  }`}
+                >
+                <button
+                  type="button"
+                  onClick={canPreview ? handlePreviewTile : undefined}
+                  className={`w-full h-full flex flex-col items-center justify-center p-1.5 ${
+                    canPreview ? 'cursor-pointer' : 'cursor-default'
+                  }`}
+                >
+                  {att.previewDataUrl ? (
+                    <img src={att.previewDataUrl} alt={att.name} className="w-full h-full object-cover rounded-[10px]" />
+                  ) : isVideo ? (
+                    <div className="relative w-full h-full rounded-[10px] bg-black/90 overflow-hidden flex items-center justify-center">
+                      {vMeta?.posterUrl ? (
+                        <img src={vMeta.posterUrl} alt={att.name} className="w-full h-full object-cover" />
+                      ) : (
+                        <FileKindIcon filename={att.name} mimeType={att.mimeType} size="sm" />
+                      )}
+                      <VideoDurationPill
+                        durationSec={vMeta?.durationSec}
+                        className="absolute bottom-1 left-1"
+                      />
+                    </div>
+                  ) : (
+                    <>
+                      <FileKindIcon filename={att.name} mimeType={att.mimeType} size="sm" />
+                      <div className="text-[10px] truncate w-[74px] mt-1 text-center text-[var(--rok-text-secondary)]">
+                        {att.name}
+                      </div>
+                    </>
+                  )}
+                </button>
+
+                {att.status === 'uploading' && (
+                  <div className="absolute inset-0 bg-black/50 text-white flex flex-col items-center justify-center text-[10px] font-mono">
+                    <Loader2 className="w-4 h-4 animate-spin mb-0.5" />
+                    <span>{att.uploadProgress ?? 0}%</span>
+                  </div>
+                )}
+
+                {att.status === 'error' && (
+                  <button
+                    type="button"
+                    data-testid={`composer-attachment-retry-${att.id}`}
+                    title={att.error || bi('点击重试上传', 'Retry upload', lang)}
+                    onClick={() => {
+                      const file = attachmentFilesRef.current.get(att.id);
+                      if (file) {
+                        void uploadSingleAttachment(att.id, file);
+                      } else {
+                        pushToast(att.error || bi('请重新选择文件上传', 'Please re-attach file to retry', lang), 'warning');
+                      }
+                    }}
+                    className="absolute inset-0 bg-[var(--rok-danger)]/80 text-white flex flex-col items-center justify-center text-[10px] font-semibold cursor-pointer hover:bg-[var(--rok-danger)]/90 transition"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5 mb-0.5" />
+                    <span>{bi('重试', 'Retry', lang)}</span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    attachmentFilesRef.current.delete(att.id);
+                    if (vMeta?.blobUrl && typeof URL.revokeObjectURL === 'function') {
+                      URL.revokeObjectURL(vMeta.blobUrl);
+                    }
+                    removeDraftAttachment(agent.id, att.id);
+                  }}
+                  aria-label="Remove attachment"
+                  className="absolute top-1 right-1 w-5 h-5 rounded-full bg-black/70 text-white flex items-center justify-center cursor-pointer z-10 hover:bg-black"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              </div>
+              );
+            })}
+          </div>
+        )}
+
+        {/* Main composer input row */}
+        <div className="min-h-[44px] px-2 py-1 flex items-end gap-1.5">
+          {/* Leading + button */}
+          <div ref={attachContainerRef} className="relative self-end mb-0.5">
+          <button
+            type="button"
+            data-testid="composer-attach-btn"
+            aria-expanded={attachOpen}
+            onClick={() => setAttachOpen((o) => !o)}
+            aria-label={bi('添加附件或语音通话', 'Attach or voice call', lang)}
+            className="w-8 h-8 rounded-full bg-[#1c1c1c0d] hover:bg-[#1c1c1c17] dark:bg-[var(--rok-bg-surface-2)] flex items-center justify-center transition cursor-pointer shrink-0"
+          >
+            <Plus className={`w-4 h-4 transition-transform duration-150 ${attachOpen ? 'rotate-45' : ''}`} />
+          </button>
+
+          {attachOpen && (
+            <div
+              data-testid="composer-attach-popover"
+              className="rok-pop-glass rok-pop-spring absolute bottom-11 left-0 w-52 rounded-[16px] p-1.5 z-30 text-[13.5px] overflow-hidden"
+            >
+              <button
+                type="button"
+                data-testid="composer-attach-media-btn"
+                onClick={() => {
+                  setAttachOpen(false);
+                  imageInputRef.current?.click();
+                }}
+                className="w-full px-2.5 py-2 rounded-[10px] flex items-center gap-2.5 hover:bg-[#1c1c1c0d] dark:hover:bg-white/10 text-left cursor-pointer transition"
+              >
+                <ImageIcon className="w-4 h-4 text-[var(--rok-blue-accent)] shrink-0" />
+                <span className="text-[var(--rok-text-primary)]">{bi('照片或视频', 'Photo or video', lang)}</span>
+              </button>
+              <button
+                type="button"
+                data-testid="composer-attach-file-btn"
+                onClick={() => {
+                  setAttachOpen(false);
+                  fileInputRef.current?.click();
+                }}
+                className="w-full px-2.5 py-2 rounded-[10px] flex items-center gap-2.5 hover:bg-[#1c1c1c0d] dark:hover:bg-white/10 text-left cursor-pointer transition"
+              >
+                <Paperclip className="w-4 h-4 text-[#8e8e93] shrink-0" />
+                <span className="text-[var(--rok-text-primary)]">{bi('选择文件', 'Choose file', lang)}</span>
+              </button>
+              <button
+                type="button"
+                data-testid="composer-teach-task-btn"
+                onClick={() => {
+                  setAttachOpen(false);
+                  const starter = bi('教它做一项任务：', 'Teach it a task: ', lang);
+                  setDraftText(agent.id, draft.text ? `${draft.text}\n${starter}` : starter);
+                  textareaRef.current?.focus({ preventScroll: true });
+                }}
+                className="w-full px-2.5 py-2 rounded-[10px] flex items-center gap-2.5 hover:bg-[#1c1c1c0d] dark:hover:bg-white/10 text-left cursor-pointer transition"
+              >
+                <Disc className="w-4 h-4 text-[#DC2626] shrink-0" />
+                <span className="text-[var(--rok-text-primary)]">{bi('教它做一项任务', 'Teach it a task', lang)}</span>
+              </button>
+              {!agent.isGroup && (
+                <>
+                  <div className="my-1 border-t border-[var(--rok-border-subtle)]" />
+                  <button
+                    type="button"
+                    data-testid="composer-voice-call-btn"
+                    onClick={() => {
+                      setAttachOpen(false);
+                      setVoiceCallAgentId(agent.id);
+                      setVoiceCallMeta({ voiceCallMinimized: false });
+                      window.dispatchEvent(
+                        new CustomEvent('rokbot:voice-call-expand', { detail: { agentId: agent.id } }),
+                      );
+                    }}
+                    className="w-full px-2.5 py-2 rounded-[10px] flex items-center gap-2.5 hover:bg-[#1c1c1c0d] dark:hover:bg-white/10 text-left cursor-pointer transition"
+                  >
+                    <Phone className="w-4 h-4 text-[var(--rok-success)] shrink-0" />
+                    <span className="text-[var(--rok-text-primary)]">
+                      {voiceCallAgentId === agent.id
+                        ? bi('回到语音通话', 'Return to voice call', lang)
+                        : bi('语音通话', 'Voice call', lang)}
+                    </span>
+                  </button>
+                </>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* Hidden file inputs */}
+        <input
+          ref={imageInputRef}
+          type="file"
+          accept="image/*,video/*,audio/*"
+          multiple
+          className="hidden"
+          onChange={(e) => {
+            void handleUploadFiles(e.target.files);
+            e.target.value = '';
+          }}
+        />
+        <input
+          ref={fileInputRef}
+          type="file"
+          multiple
+          className="hidden"
+          onChange={(e) => {
+            void handleUploadFiles(e.target.files);
+            e.target.value = '';
+          }}
+        />
+
+        {/* Textarea + inline highlight mirror (@BotName / /skill / ghost completion) + 4-line expand toggle */}
+        <div className="flex-1 min-w-0 relative py-1.5">
+          {showExpandToggle && (
+            <button
+              type="button"
+              data-testid="composer-expand-btn"
+              onClick={() => setFullscreenEditorOpen(true)}
+              aria-label={bi('全屏编辑', 'Expand editor', lang)}
+              title={bi('全屏编辑', 'Expand editor', lang)}
+              className="absolute top-1 right-0 z-30 w-6 h-6 rounded-full bg-[var(--rok-bg-surface-2)]/90 text-[var(--rok-text-muted)] hover:text-[var(--rok-text-primary)] flex items-center justify-center cursor-pointer transition"
+            >
+              <Maximize2 className="w-3.5 h-3.5" />
+            </button>
+          )}
+          <textarea
+            ref={textareaRef}
+            data-testid="composer-input"
+            rows={1}
+            value={draft.text}
+            onCompositionStart={() => {
+              setIsComposing(true);
+              setGhostCompletion('');
+            }}
+            onCompositionEnd={(e) => {
+              setIsComposing(false);
+              const el = e.currentTarget;
+              const pos = el.selectionStart ?? el.value.length;
+              setCaretPos(pos);
+              setCaretAtEnd(pos === el.value.length && (el.selectionEnd ?? el.value.length) === el.value.length);
+            }}
+            onScroll={syncMirrorScrollTop}
+            onPaste={(e) => {
+              const pastedFiles: File[] = [];
+              if (e.clipboardData?.files && e.clipboardData.files.length > 0) {
+                for (const f of Array.from(e.clipboardData.files)) {
+                  pastedFiles.push(f);
+                }
+              } else if (e.clipboardData?.items) {
+                for (const item of Array.from(e.clipboardData.items)) {
+                  if (item.kind === 'file') {
+                    const f = item.getAsFile();
+                    if (f) pastedFiles.push(f);
+                  }
+                }
+              }
+              if (pastedFiles.length > 0) {
+                if (!e.clipboardData?.getData('text/plain')) {
+                  e.preventDefault();
+                }
+                void handleUploadFiles(dedupeFiles(pastedFiles));
+                return;
+              }
+              const htmlFlavor = e.clipboardData?.getData('text/html');
+              const markdownFlavor = !htmlFlavor ? e.clipboardData?.getData('text/markdown') : '';
+              if (markdownFlavor && markdownFlavor.trim()) {
+                e.preventDefault();
+                const el = e.currentTarget;
+                const start = el.selectionStart ?? draft.text.length;
+                const end = el.selectionEnd ?? start;
+                const next = `${draft.text.slice(0, start)}${markdownFlavor}${draft.text.slice(end)}`;
+                setDraftText(agent.id, next);
+                const nextPos = start + markdownFlavor.length;
+                requestAnimationFrame(() => {
+                  textareaRef.current?.setSelectionRange(nextPos, nextPos);
+                });
+              }
+            }}
+            onSelect={syncCaretAtEnd}
+            onClick={syncCaretAtEnd}
+            onKeyUp={syncCaretAtEnd}
+            onFocus={() => {
+              if (suppressNextFocusRestoreRef.current) {
+                suppressNextFocusRestoreRef.current = false;
+                return;
+              }
+              setSuggestionsSuppressed(false);
+              const wasDismissed = suggestionsDismissed;
+              if (wasDismissed) {
+                setSuggestionsDismissed(false);
+                writeSuggestionsDismissedAt(hostId, agent.id, 0);
+              }
+              if (!isRunning && draft.text.trim().length === 0 && (suggestions.length === 0 || wasDismissed)) {
+                fetchSuggestions(false, { current: false });
+              }
+            }}
+            onChange={(e) => {
+              const next = e.target.value;
+              const nextCaret = e.target.selectionStart ?? next.length;
+              setDraftText(agent.id, next);
+              setCaretPos(nextCaret);
+              setDismissedGhostForText(null);
+              setDismissedTriggerKey(null);
+              const atEnd = nextCaret === next.length && (e.target.selectionEnd ?? next.length) === next.length;
+              setCaretAtEnd(atEnd);
+              if (!atEnd) {
+                setGhostCompletion('');
+              } else if (ghostCompletion) {
+                const base = ghostBaseTextRef.current;
+                if (next.startsWith(base) && next.length >= base.length) {
+                  const typedSuffix = next.slice(base.length);
+                  if (typedSuffix.length > 0) {
+                    if (ghostCompletion.startsWith(typedSuffix)) {
+                      ghostBaseTextRef.current = next;
+                      setGhostCompletion(ghostCompletion.slice(typedSuffix.length));
+                    } else {
+                      setGhostCompletion('');
+                    }
+                  }
+                } else {
+                  setGhostCompletion('');
+                }
+              }
+              syncMirrorScrollTop();
+            }}
+            onKeyDown={(e) => {
+              const composing =
+                isComposing ||
+                e.nativeEvent.isComposing ||
+                e.nativeEvent.keyCode === 229 ||
+                e.key === 'Process';
+
+              // Keyboard navigation in @ / : autocomplete popups
+              if (!composing && activeMenuCount > 0) {
+                if (e.key === 'ArrowDown') {
+                  e.preventDefault();
+                  setActiveMenuIndex((i) => (i + 1) % activeMenuCount);
+                  return;
+                }
+                if (e.key === 'ArrowUp') {
+                  e.preventDefault();
+                  setActiveMenuIndex((i) => (i - 1 + activeMenuCount) % activeMenuCount);
+                  return;
+                }
+                if (e.key === 'Enter' || e.key === 'Tab') {
+                  e.preventDefault();
+                  if (mentionCandidates.length > 0) {
+                    const picked = mentionCandidates[Math.min(activeMenuIndex, mentionCandidates.length - 1)];
+                    if (picked) selectMentionCandidate(picked);
+                  } else if (slashCandidates.length > 0) {
+                    const picked = slashCandidates[Math.min(activeMenuIndex, slashCandidates.length - 1)];
+                    if (picked) selectSlashCandidate(picked);
+                  } else if (emojiCandidates.length > 0) {
+                    const picked = emojiCandidates[Math.min(activeMenuIndex, emojiCandidates.length - 1)];
+                    if (picked) selectEmojiCandidate(picked);
+                  }
+                  return;
+                }
+                if (e.key === 'Escape' && activeTrigger) {
+                  e.preventDefault();
+                  setDismissedTriggerKey(
+                    `${activeTrigger.kind}:${activeTrigger.startIndex}:${activeTrigger.query}`,
+                  );
+                  return;
+                }
+              }
+
+              // Atomic Backspace chip delete
+              if (!composing && e.key === 'Backspace') {
+                const el = e.currentTarget;
+                const selStart = el.selectionStart ?? 0;
+                const selEnd = el.selectionEnd ?? 0;
+                if (selStart === selEnd && selStart > 0) {
+                  const chipRange = findAtomicChipRangeBeforeCaret(
+                    draft.text,
+                    selStart,
+                    validMentionNames,
+                    validCommandNames,
+                  );
+                  if (chipRange) {
+                    e.preventDefault();
+                    const updated =
+                      draft.text.slice(0, chipRange.start) + draft.text.slice(chipRange.end);
+                    setDraftText(agent.id, updated);
+                    setCaretPos(chipRange.start);
+                    requestAnimationFrame(() => {
+                      el.setSelectionRange(chipRange.start, chipRange.start);
+                    });
+                    return;
+                  }
+                }
+              }
+
+              if (e.key === 'Escape' && ghostCompletion) {
+                e.preventDefault();
+                setDismissedGhostForText(draft.text);
+                setGhostCompletion('');
+                return;
+              }
+              if (
+                !composing &&
+                ghostCompletion &&
+                (e.key === 'Tab' || (e.key === 'ArrowRight' && caretAtEnd))
+              ) {
+                e.preventDefault();
+                acceptGhostCompletion();
+                return;
+              }
+              if (e.key === 'Enter' && !e.shiftKey && !composing) {
+                e.preventDefault();
+                if (canSend) handleSend();
+              }
+            }}
+            placeholder={
+              agent.isGroup
+                ? bi(`给 ${agent.name} 发消息 · @ 提及成员`, `Message ${agent.name} · @ to mention`, lang)
+                : bi(`给 ${agent.name} 发消息`, `Message ${agent.name}`, lang)
+            }
+            className={`relative z-10 w-full bg-transparent text-[15px] leading-[1.45] outline-none resize-none max-h-[240px] placeholder:text-[#8e8e93] block ${
+              showExpandToggle ? 'pr-7' : ''
+            } ${draft.text ? 'text-transparent caret-[var(--rok-text-primary)] selection:bg-[var(--rok-blue-accent)]/25' : ''}`}
+          />
+
+          {/* Synchronized highlight mirror (behind textarea) */}
+          {draft.text && (
+            <div
+              ref={mirrorOverlayRef}
+              data-testid="composer-highlight-mirror"
+              aria-hidden="true"
+              className={`pointer-events-none absolute inset-0 py-1.5 z-0 overflow-hidden text-[15px] leading-[1.45] whitespace-pre-wrap break-words text-[var(--rok-text-primary)] ${
+                showExpandToggle ? 'pr-7' : ''
+              }`}
+            >
+              {highlightedMirrorNodes}
+            </div>
+          )}
+
+          {/* Synchronized interactive ghost completion overlay (above textarea, click gray text or Tab to accept) */}
+          {ghostCompletion && !isComposing && caretAtEnd && (
+            <div
+              ref={ghostOverlayRef}
+              data-testid="composer-ghost-overlay"
+              className={`pointer-events-none absolute inset-0 py-1.5 z-20 overflow-hidden text-[15px] leading-[1.45] whitespace-pre-wrap break-words ${
+                showExpandToggle ? 'pr-7' : ''
+              }`}
+            >
+              <span className="text-transparent">{draft.text}</span>
+              <span
+                data-testid="composer-ghost-text"
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  acceptGhostCompletion();
+                }}
+                onClick={acceptGhostCompletion}
+                className="pointer-events-auto cursor-pointer text-[var(--rok-text-muted)]/60"
+              >
+                {ghostCompletion}
+              </span>
+              <button
+                type="button"
+                tabIndex={-1}
+                data-testid="composer-ghost-tab-hint"
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  acceptGhostCompletion();
+                }}
+                onClick={acceptGhostCompletion}
+                aria-label={bi('接受补全', 'Accept completion', lang)}
+                className="pointer-events-auto cursor-pointer ml-1.5 inline-flex items-center px-1.5 py-0 rounded border border-[var(--rok-border)] bg-[var(--rok-bg-surface-2)]/85 text-[10.5px] leading-[1.4] font-mono text-[var(--rok-text-muted)] align-baseline hover:text-[var(--rok-text-primary)]"
+              >
+                Tab
+              </button>
+            </div>
+          )}
+        </div>
+
+        {/* Trailing smart action: keep Stop accessible while typing during isRunning */}
+        <div className="self-end mb-0.5 shrink-0 flex items-center gap-1.5">
+          {isRunning && (
+            <button
+              key="stop"
+              type="button"
+              data-testid="composer-stop-btn"
+              onClick={() => void interruptRun(agent.id)}
+              aria-label={bi('停止生成', 'Stop', lang)}
+              className="w-8 h-8 rounded-full bg-[var(--rok-danger)] text-white flex items-center justify-center hover:opacity-90 active:scale-95 transition cursor-pointer shrink-0"
+            >
+              <Square className="w-3.5 h-3.5 fill-current" />
+            </button>
+          )}
+          {canSend ? (
+            <button
+              key="send"
+              type="button"
+              data-testid="composer-send-btn"
+              onClick={handleSend}
+              aria-label={bi('发送', 'Send', lang)}
+              className="w-8 h-8 rounded-full bg-[#141414] dark:bg-[var(--rok-accent)] text-white dark:text-[var(--rok-accent-text)] flex items-center justify-center hover:opacity-90 active:scale-95 transition cursor-pointer shrink-0"
+            >
+              <ArrowUp className="w-4 h-4" />
+            </button>
+          ) : !isRunning && !hasSendingOptimistic ? (
+            <button
+              key="mic"
+              type="button"
+              data-testid="composer-mic-btn"
+              onPointerDown={(e) => {
+                if (dictating || e.button !== 0) return;
+                pointerHoldRef.current = { startX: e.clientX, startY: e.clientY, active: false };
+                if (holdTimerRef.current) clearTimeout(holdTimerRef.current);
+                holdTimerRef.current = setTimeout(() => {
+                  if (!pointerHoldRef.current) return;
+                  pointerHoldRef.current.active = true;
+                  void startDictationRecording();
+                }, 220);
+              }}
+              onPointerMove={(e) => {
+                const h = pointerHoldRef.current;
+                if (!h || !h.active) return;
+                const dx = e.clientX - h.startX;
+                const dy = e.clientY - h.startY;
+                setHoldSlideCancel(dx < -60);
+                if (dy < -48) {
+                  setDictationLocked(true);
+                  pointerHoldRef.current = null;
+                }
+              }}
+              onPointerUp={() => {
+                if (holdTimerRef.current) {
+                  clearTimeout(holdTimerRef.current);
+                  holdTimerRef.current = null;
+                }
+                const h = pointerHoldRef.current;
+                pointerHoldRef.current = null;
+                if (h?.active) {
+                  if (holdSlideCancel) {
+                    cancelDictation();
+                  } else {
+                    stopDictation(false);
+                  }
+                }
+              }}
+              onPointerCancel={() => {
+                if (holdTimerRef.current) {
+                  clearTimeout(holdTimerRef.current);
+                  holdTimerRef.current = null;
+                }
+                pointerHoldRef.current = null;
+                setHoldSlideCancel(false);
+              }}
+              onClick={() => {
+                if (pointerHoldRef.current?.active) return;
+                void toggleDictation();
+              }}
+              aria-label={bi('语音输入', 'Dictate', lang)}
+              title={bi('点按或长按语音输入', 'Tap or hold to dictate', lang)}
+              className={`w-8 h-8 rounded-full flex items-center justify-center transition cursor-pointer shrink-0 ${
+                dictating
+                  ? 'bg-[var(--rok-danger)] text-white animate-pulse'
+                  : 'text-[#8e8e93] hover:text-[var(--rok-text-primary)] hover:bg-[#1c1c1c0a] dark:hover:bg-white/10'
+              }`}
+            >
+              {dictating ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
+            </button>
+          ) : null}
+        </div>
+        </div>
+      </div>
+
+      {/* Fullscreen Editor Modal (>= 4 lines) */}
+      <Modal
+        open={fullscreenEditorOpen}
+        onClose={() => setFullscreenEditorOpen(false)}
+        title={bi(`编辑发给 ${agent.name} 的消息`, `Compose message to ${agent.name}`, lang)}
+        maxWidthClass="max-w-2xl"
+        testId="composer-fullscreen-modal"
+      >
+        <div className="p-4 space-y-3">
+          <textarea
+            ref={fullscreenTextareaRef}
+            data-testid="composer-fullscreen-input"
+            autoFocus
+            rows={12}
+            value={draft.text}
+            onChange={(e) => setDraftText(agent.id, e.target.value)}
+            placeholder={
+              agent.isGroup
+                ? bi(`给 ${agent.name} 发消息 · @ 提及成员`, `Message ${agent.name} · @ to mention`, lang)
+                : bi(`给 ${agent.name} 发消息`, `Message ${agent.name}`, lang)
+            }
+            className="w-full p-3 rounded-[14px] bg-[var(--rok-bg-surface-2)] text-[15px] leading-[1.5] outline-none resize-y border border-[var(--rok-border-subtle)]"
+          />
+          <div className="flex items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={() => setFullscreenEditorOpen(false)}
+              className="h-9 px-3.5 rounded-full bg-[var(--rok-bg-surface-2)] text-[13px] font-medium inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <Minimize2 className="w-3.5 h-3.5" />
+              <span>{bi('收起', 'Collapse', lang)}</span>
+            </button>
+            <button
+              type="button"
+              data-testid="composer-fullscreen-send-btn"
+              disabled={!canSend}
+              onClick={() => {
+                setFullscreenEditorOpen(false);
+                handleSend();
+              }}
+              className="h-9 px-4 rounded-full bg-[var(--rok-accent)] text-[var(--rok-accent-text)] text-[13px] font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-40"
+            >
+              <ArrowUp className="w-4 h-4" />
+              <span>{bi('发送', 'Send', lang)}</span>
+            </button>
+          </div>
+        </div>
+      </Modal>
+
+      {/* Staged File Preview Modal */}
+      {stagedDocPreview && (
+        <DocumentPreviewModal
+          open
+          onClose={() => setStagedDocPreview(null)}
+          agentId={agent.id}
+          name={stagedDocPreview.name}
+          mimeType={stagedDocPreview.mimeType}
+          path={stagedDocPreview.path}
+          loadBase64={
+            stagedDocPreview.file
+              ? async () => arrayBufferToBase64(await readBlobAsArrayBuffer(stagedDocPreview.file!))
+              : undefined
+          }
+          lang={lang}
+        />
+      )}
+    </div>
+  );
+};

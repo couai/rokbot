@@ -1,0 +1,272 @@
+import { createSign } from 'node:crypto';
+import type { FetchLike } from '../kernel/providers/types.js';
+import type { HostDatabase } from '../storage/db.js';
+import { validateWebhookTargetUrl } from '../kernel/kernel.js';
+
+/**
+ * Cleanroom Push Transport Dispatcher.
+ *
+ * Supports APNs (ES256 JWT), FCM v1, Bark, Pushover, ntfy, and custom Webhook
+ * transports with strict SSRF validation on custom target URLs and clean
+ * dry-run / unconfigured status reporting.
+ */
+
+export type PushProviderKind = 'apns' | 'fcm' | 'unifiedpush' | 'bark' | 'pushover' | 'ntfy' | 'webhook' | 'sse' | 'none';
+
+export interface PushPayload {
+  title: string;
+  body: string;
+  deepLink?: string;
+  agentId?: string;
+  notificationId?: string;
+  type?: string;
+  priority?: 'normal' | 'high';
+  sound?: string;
+  playSound?: boolean;
+}
+
+const DEFAULT_PUSH_SOUND_SLUG = 'ping-1-open-blip';
+const VALID_PUSH_SOUND_SLUGS = new Set([
+  'ping-1-open-blip',
+  'ping-2-tick',
+  'ping-3-double-tick',
+  'ping-4-chime-a',
+  'ping-5-chime-b',
+  'none',
+]);
+
+function normalizePushSoundSlug(raw?: string): string {
+  if (!raw || typeof raw !== 'string') return DEFAULT_PUSH_SOUND_SLUG;
+  const slug = raw.trim().toLowerCase().replace(/_/g, '-');
+  if (VALID_PUSH_SOUND_SLUGS.has(slug)) return slug;
+  return DEFAULT_PUSH_SOUND_SLUG;
+}
+
+export interface PushDispatchResult {
+  provider: PushProviderKind;
+  delivered: boolean;
+  configured: boolean;
+  statusCode?: number;
+  error?: string;
+}
+
+function base64Url(input: Buffer | string): string {
+  return Buffer.from(input).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function buildApnsJwt(keyId: string, teamId: string, privateKeyPem: string): string {
+  const header = base64Url(JSON.stringify({ alg: 'ES256', kid: keyId }));
+  const payload = base64Url(JSON.stringify({ iss: teamId, iat: Math.floor(Date.now() / 1000) }));
+  const signingInput = `${header}.${payload}`;
+  const signer = createSign('SHA256');
+  signer.update(signingInput);
+  const sig = signer.sign({ key: privateKeyPem, dsaEncoding: 'ieee-p1363' });
+  return `${signingInput}.${base64Url(sig)}`;
+}
+
+export class PushDispatcher {
+  constructor(
+    private readonly db: HostDatabase,
+    private readonly fetchImpl: FetchLike = globalThis.fetch as FetchLike,
+  ) {}
+
+  async dispatchToDeviceConfig(
+    pushConfig: Record<string, unknown> | undefined,
+    msg: PushPayload,
+  ): Promise<PushDispatchResult> {
+    const provider = String(pushConfig?.provider ?? 'sse') as PushProviderKind;
+    if (!pushConfig || provider === 'none' || provider === 'sse') {
+      return { provider, delivered: false, configured: provider === 'sse' };
+    }
+
+    if (provider === 'webhook' || provider === 'bark' || provider === 'ntfy') {
+      const targetUrl = String(pushConfig.url ?? pushConfig.serverUrl ?? '').trim();
+      if (!targetUrl) {
+        return { provider, delivered: false, configured: false, error: `missing ${provider} url` };
+      }
+      const urlCheck = validateWebhookTargetUrl(targetUrl);
+      if (!urlCheck.ok) {
+        return { provider, delivered: false, configured: false, error: urlCheck.reason };
+      }
+      try {
+        const resp = await this.fetchImpl(targetUrl, {
+          method: 'POST',
+          headers: {
+            'Content-Type': provider === 'ntfy' ? 'text/plain; charset=utf-8' : 'application/json',
+            ...(provider === 'ntfy' ? { Title: msg.title } : {}),
+          },
+          body:
+            provider === 'ntfy'
+              ? msg.body
+              : JSON.stringify({
+                  title: msg.title,
+                  body: msg.body,
+                  deepLink: msg.deepLink ?? '',
+                  agentId: msg.agentId ?? '',
+                }),
+        });
+        return { provider, delivered: resp.ok, configured: true, statusCode: resp.status };
+      } catch (err) {
+        return {
+          provider,
+          delivered: false,
+          configured: true,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    }
+
+    if (provider === 'pushover') {
+      const userKey = String(pushConfig.userKey ?? '').trim();
+      const apiToken = String(pushConfig.apiToken ?? '').trim();
+      if (!userKey || !apiToken) {
+        return { provider, delivered: false, configured: false, error: 'missing pushover userKey/apiToken' };
+      }
+      try {
+        const resp = await this.fetchImpl('https://api.pushover.net/1/messages.json', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ token: apiToken, user: userKey, title: msg.title, message: msg.body }),
+        });
+        return { provider, delivered: resp.ok, configured: true, statusCode: resp.status };
+      } catch (err) {
+        return { provider, delivered: false, configured: true, error: err instanceof Error ? err.message : String(err) };
+      }
+    }
+
+    if (provider === 'apns') {
+      const deviceToken = String(pushConfig.deviceToken ?? '').trim();
+      const keyId = String(pushConfig.keyId ?? process.env.ROKBOT_APNS_KEY_ID ?? '').trim();
+      const teamId = String(pushConfig.teamId ?? process.env.ROKBOT_APNS_TEAM_ID ?? '').trim();
+      const privateKey = String(pushConfig.privateKey ?? process.env.ROKBOT_APNS_PRIVATE_KEY ?? '').trim();
+      const topic = String(pushConfig.topic ?? process.env.ROKBOT_APNS_BUNDLE_ID ?? 'com.rokbot.app').trim();
+      if (!deviceToken || !keyId || !teamId || !privateKey) {
+        return { provider, delivered: false, configured: false, error: 'APNs credentials not configured' };
+      }
+      try {
+        const jwt = buildApnsJwt(keyId, teamId, privateKey);
+        const host = pushConfig.sandbox ? 'https://api.sandbox.push.apple.com' : 'https://api.push.apple.com';
+        const soundSlug = normalizePushSoundSlug(msg.sound);
+        const muted = msg.playSound === false || soundSlug === 'none';
+        const aps = muted
+          ? { alert: { title: msg.title, body: msg.body } }
+          : { alert: { title: msg.title, body: msg.body }, sound: `${soundSlug}.wav` };
+        const resp = await this.fetchImpl(`${host}/3/device/${encodeURIComponent(deviceToken)}`, {
+          method: 'POST',
+          headers: {
+            authorization: `bearer ${jwt}`,
+            'apns-topic': topic,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ aps }),
+        });
+        return { provider, delivered: resp.ok, configured: true, statusCode: resp.status };
+      } catch (err) {
+        return { provider, delivered: false, configured: true, error: err instanceof Error ? err.message : String(err) };
+      }
+    }
+
+    if (provider === 'fcm') {
+      const deviceToken = String(pushConfig.deviceToken ?? pushConfig.fcmToken ?? '').trim();
+      const projectId = String(pushConfig.projectId ?? process.env.ROKBOT_FCM_PROJECT_ID ?? '').trim();
+      const accessToken = String(pushConfig.accessToken ?? '').trim();
+      if (!deviceToken || !projectId || !accessToken) {
+        return { provider, delivered: false, configured: false, error: 'FCM v1 credentials not configured' };
+      }
+      try {
+        const soundSlug = normalizePushSoundSlug(msg.sound);
+        const muted = msg.playSound === false || soundSlug === 'none';
+        const soundUnderscored = soundSlug.replace(/-/g, '_');
+        const channelId = muted ? 'messages_v2_silent' : `messages_v2_${soundUnderscored}`;
+        const resp = await this.fetchImpl(`https://fcm.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/messages:send`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            message: {
+              token: deviceToken,
+              notification: { title: msg.title, body: msg.body },
+              android: {
+                notification: {
+                  channel_id: channelId,
+                  ...(muted ? {} : { sound: soundUnderscored }),
+                },
+              },
+              data: msg.deepLink ? { deepLink: msg.deepLink } : undefined,
+            },
+          }),
+        });
+        return { provider, delivered: resp.ok, configured: true, statusCode: resp.status };
+      } catch (err) {
+        return { provider, delivered: false, configured: true, error: err instanceof Error ? err.message : String(err) };
+      }
+    }
+
+    if (provider === 'unifiedpush') {
+      const endpoint = String(pushConfig.endpoint ?? pushConfig.webhookUrl ?? pushConfig.url ?? '').trim();
+      if (!endpoint) {
+        return { provider, delivered: false, configured: false, error: 'missing unifiedpush endpoint' };
+      }
+      const urlCheck = validateWebhookTargetUrl(endpoint);
+      if (!urlCheck.ok) {
+        return { provider, delivered: false, configured: false, error: urlCheck.reason };
+      }
+      try {
+        const resp = await this.fetchImpl(endpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            id: msg.notificationId ?? '',
+            notificationId: msg.notificationId ?? '',
+            type: msg.type ?? 'reply',
+            agentId: msg.agentId ?? '',
+            title: msg.title,
+            body: msg.body,
+            deepLink: msg.deepLink ?? '',
+          }),
+        });
+        return { provider, delivered: resp.ok, configured: true, statusCode: resp.status };
+      } catch (err) {
+        return { provider, delivered: false, configured: true, error: err instanceof Error ? err.message : String(err) };
+      }
+    }
+
+    return { provider, delivered: false, configured: false };
+  }
+
+  async dispatchToUserDevices(userId: string, msg: PushPayload): Promise<PushDispatchResult[]> {
+    const devices = this.db.listDevices(userId).filter((dev) => {
+      if (dev.revokedAtMs != null || !dev.pushCapable) return false;
+      const prov = String(dev.pushConfig?.provider ?? 'none');
+      return prov !== 'none' && prov !== 'sse';
+    });
+    if (devices.length === 0) return [];
+    let resolvedMsg = msg;
+    if (msg.sound === undefined || msg.playSound === undefined) {
+      const stored =
+        typeof this.db.getJsonScope === 'function'
+          ? this.db.getJsonScope<Record<string, unknown>>(`notif_settings:${userId}`, {})
+          : {};
+      resolvedMsg = {
+        ...msg,
+        sound: msg.sound ?? (typeof stored.sound === 'string' ? stored.sound : undefined),
+        playSound: msg.playSound ?? (typeof stored.playSound === 'boolean' ? stored.playSound : undefined),
+      };
+    }
+    const settled = await Promise.allSettled(
+      devices.map((dev) => this.dispatchToDeviceConfig(dev.pushConfig as Record<string, unknown>, resolvedMsg)),
+    );
+    return settled.map((res, idx) =>
+      res.status === 'fulfilled'
+        ? res.value
+        : {
+            provider: String(devices[idx]?.pushConfig?.provider ?? 'none') as PushProviderKind,
+            delivered: false,
+            configured: true,
+            error: res.reason instanceof Error ? res.reason.message : String(res.reason),
+          },
+    );
+  }
+}

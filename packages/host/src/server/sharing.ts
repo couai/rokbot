@@ -1,0 +1,195 @@
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import type { AuthContext, AuthService } from '../auth/service.js';
+import type { HostDatabase } from '../storage/db.js';
+import { badRequest, notFound, readBody, readJson, sendJson } from '../util/http.js';
+import { uuid } from '../util/ids.js';
+import { buildZipBuffer, parseZipBuffer, type ZipInputEntry } from '../util/zip.js';
+
+/**
+ * Cleanroom ZIP Bot/Template/Transcript Bundle Sharing Endpoints:
+ * - `POST /local/share/export`: bundles an accessible bot's profile, memory,
+ *   skills, and sanitized transcript into a portable ZIP archive.
+ * - `POST /local/share/import`: validates a ZIP archive (with Zip-Slip guard)
+ *   and imports it as a new bot owned by the authenticated user.
+ */
+
+export async function handleShareRoutes(
+  req: IncomingMessage,
+  res: ServerResponse,
+  url: URL,
+  auth: AuthContext,
+  db: HostDatabase,
+  authService: AuthService,
+): Promise<boolean> {
+  const pathname = url.pathname;
+  const method = (req.method ?? 'GET').toUpperCase();
+
+  if (pathname === '/local/share/export' && method === 'POST') {
+    const body = (await readJson(req, 64 * 1024)) as Record<string, unknown>;
+    const agentId = String(body.agentId ?? body.id ?? '').trim();
+    if (!agentId) throw badRequest('agentId is required');
+    const rec = authService.assertAgentAccess(auth, agentId);
+    const includeTranscript = body.includeTranscript !== false;
+
+    const entries: ZipInputEntry[] = [
+      {
+        name: 'bot.json',
+        data: JSON.stringify(
+          {
+            version: 1,
+            name: rec.name,
+            title: rec.title,
+            description: rec.description,
+            instructions: rec.instructions,
+            avatarShape: rec.avatarShape,
+            avatarColor: rec.avatarColor,
+            avatarStyle: rec.avatarStyle,
+          },
+          null,
+          2,
+        ),
+      },
+      {
+        name: 'memory.md',
+        data: db.getAgentMemory(agentId).content,
+      },
+    ];
+
+    const skills = db.db
+      .prepare('SELECT id, name, description, content FROM skills WHERE agent_id = ?')
+      .all(agentId) as Array<{ id: string; name: string; description: string; content: string }>;
+    for (const sk of skills) {
+      const safeSlug = sk.name.toLowerCase().replace(/[^a-z0-9._-]+/g, '-').slice(0, 48) || sk.id;
+      entries.push({ name: `skills/${safeSlug}.md`, data: sk.content });
+    }
+
+    if (includeTranscript) {
+      const tail = db.getTranscriptTail(agentId, undefined, 500).entries;
+      const lines = tail
+        .filter((e) => e.kind === 'message' || e.kind === 'send-message')
+        .map((e) => {
+          const obj = e as { role?: string; message?: { content?: string }; content?: string; timestampMs?: number };
+          const role = e.kind === 'message' ? (obj.role === 'user' ? 'user' : 'assistant') : 'assistant';
+          const content = e.kind === 'message' ? String(obj.content ?? '') : String(obj.message?.content ?? '');
+          return JSON.stringify({ role, content, timestampMs: obj.timestampMs ?? Date.now() });
+        });
+      entries.push({ name: 'transcript.jsonl', data: lines.join('\n') });
+    }
+
+    const zipBuf = buildZipBuffer(entries);
+    const wantBinary = url.searchParams.get('format') === 'zip' || req.headers.accept === 'application/zip';
+    if (wantBinary) {
+      res.writeHead(200, {
+        'Content-Type': 'application/zip',
+        'Content-Length': zipBuf.length,
+        'Content-Disposition': `attachment; filename="${rec.id}-bundle.zip"`,
+      });
+      res.end(zipBuf);
+      return true;
+    }
+
+    sendJson(res, 200, {
+      ok: true,
+      agentId: rec.id,
+      fileName: `${rec.id}-bundle.zip`,
+      sizeBytes: zipBuf.length,
+      zipBase64: zipBuf.toString('base64'),
+    });
+    return true;
+  }
+
+  if (pathname === '/local/share/import' && method === 'POST') {
+    const ct = String(req.headers['content-type'] ?? '').toLowerCase();
+    let zipBuf: Buffer;
+    if (ct.includes('application/zip') || ct.includes('octet-stream')) {
+      zipBuf = await readBody(req, 32 * 1024 * 1024);
+    } else {
+      const body = (await readJson(req, 42 * 1024 * 1024)) as Record<string, unknown>;
+      const b64 = typeof body.zipBase64 === 'string' ? body.zipBase64 : '';
+      if (!b64) throw badRequest('zipBase64 or application/zip body required');
+      zipBuf = Buffer.from(b64, 'base64');
+    }
+
+    const entries = parseZipBuffer(zipBuf);
+    const metaEntry = entries.find((e) => e.name === 'bot.json');
+    if (!metaEntry) throw notFound('bot.json missing in bundle');
+    const meta = JSON.parse(metaEntry.readBuffer().toString('utf8')) as Record<string, unknown>;
+    const newId = `shr-${uuid().slice(0, 10)}`;
+    const now = Date.now();
+    db.insertAgent({
+      id: newId,
+      ownerUserId: auth.user.id,
+      name: typeof meta.name === 'string' && meta.name.trim() ? meta.name.trim() : 'Shared Bot',
+      title: typeof meta.title === 'string' ? meta.title : '',
+      description: typeof meta.description === 'string' ? meta.description : '',
+      instructions: typeof meta.instructions === 'string' ? meta.instructions : '',
+      role: 'assistant',
+      avatarPath: null,
+      avatarVersion: 1,
+      avatarShape: typeof meta.avatarShape === 'string' ? meta.avatarShape : 'circle',
+      avatarColor: typeof meta.avatarColor === 'string' ? meta.avatarColor : 'blue',
+      avatarStyle: meta.avatarStyle === 'chassis' || meta.avatarStyle === 'antenna' || meta.avatarStyle === 'visor' || meta.avatarStyle === 'pixel' ? meta.avatarStyle : 'orb',
+      isActive: false,
+      isRunning: false,
+      isComposingMessage: false,
+      hasUnread: false,
+      unreadCount: 0,
+      lastViewedAtMs: now,
+      lastActivityAtMs: now,
+      awaitingUserResponse: null,
+      activeProgress: null,
+      notificationsEnabled: true,
+      notifyOnUpdatesEnabled: true,
+      isHiddenFromSidebar: false,
+      origin: 'share-import',
+      isGroup: false,
+      voice: {},
+      createdAtMs: now,
+      updatedAtMs: now,
+    });
+
+    const memEntry = entries.find((e) => e.name === 'memory.md');
+    if (memEntry) {
+      const mem = memEntry.readBuffer().toString('utf8');
+      if (mem.trim()) db.setAgentMemory(newId, mem);
+    }
+
+    let skillsImported = 0;
+    for (const sk of entries.filter((e) => e.name.startsWith('skills/') && e.name.endsWith('.md'))) {
+      db.db
+        .prepare(
+          'INSERT INTO skills (id, agent_id, name, description, content, published, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, 0, ?, ?)',
+        )
+        .run(`sk-${uuid().slice(0, 10)}`, newId, sk.name.slice(7, -3), '', sk.readBuffer().toString('utf8'), now, now);
+      skillsImported += 1;
+    }
+
+    let messagesImported = 0;
+    const txEntry = entries.find((e) => e.name === 'transcript.jsonl');
+    if (txEntry) {
+      for (const line of txEntry.readBuffer().toString('utf8').split('\n')) {
+        if (!line.trim()) continue;
+        try {
+          const row = JSON.parse(line) as { role?: string; content?: string; timestampMs?: number };
+          if (typeof row.content === 'string') {
+            db.appendTranscriptEntry(newId, {
+              id: uuid(),
+              kind: 'message',
+              role: row.role === 'user' ? 'user' : 'assistant',
+              content: row.content,
+              timestampMs: typeof row.timestampMs === 'number' ? row.timestampMs : now,
+            });
+            messagesImported += 1;
+          }
+        } catch {
+          // ignore malformed line
+        }
+      }
+    }
+
+    sendJson(res, 201, { ok: true, agentId: newId, skillsImported, messagesImported });
+    return true;
+  }
+
+  return false;
+}

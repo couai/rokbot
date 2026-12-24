@@ -1,0 +1,570 @@
+import { badRequest } from '../util/http.js';
+
+export interface I18nText {
+  zh: string;
+  en: string;
+}
+
+export type PluginCategory = 'ui' | 'productivity' | 'development' | 'automation' | 'ai';
+
+export const PLUGIN_CATEGORIES: readonly PluginCategory[] = [
+  'ui',
+  'productivity',
+  'development',
+  'automation',
+  'ai',
+] as const;
+
+export type PluginSlotName =
+  | 'home.banner'
+  | 'chat.banner'
+  | 'chat.header.actions'
+  | 'chat.composer.actions'
+  | 'chat.message.actions'
+  | 'botDetail.sections'
+  | 'settings.panel'
+  | 'message.card'
+  | 'workspace.workbench'
+  | 'computer.node.card';
+
+export const PLUGIN_SLOTS: readonly PluginSlotName[] = [
+  'home.banner',
+  'chat.banner',
+  'chat.header.actions',
+  'chat.composer.actions',
+  'chat.message.actions',
+  'botDetail.sections',
+  'settings.panel',
+  'message.card',
+  'workspace.workbench',
+  'computer.node.card',
+] as const;
+
+export interface PluginWorkbenchTabDef {
+  id: string;
+  title: I18nText;
+  icon?: string;
+  renderMode: 'iframe' | 'native-component' | 'ports-grid';
+  componentId?: string;
+  entryUrl?: string;
+  uiPath?: string;
+  keepAlive?: boolean;
+  order?: number;
+}
+
+export interface StatGridWidget {
+  type: 'stat_grid';
+  title?: I18nText;
+  items: {
+    label: I18nText;
+    value: string | number;
+    delta?: string;
+    tone?: 'default' | 'accent' | 'success' | 'warn';
+  }[];
+}
+
+export interface KvListWidget {
+  type: 'kv_list';
+  title?: I18nText;
+  items: {
+    key: I18nText;
+    value: string;
+  }[];
+}
+
+export interface ProgressWidget {
+  type: 'progress';
+  label: I18nText;
+  value: number;
+  max?: number;
+  unit?: string;
+  hint?: I18nText;
+}
+
+export interface TabsWidget {
+  type: 'tabs';
+  activeTabId?: string;
+  tabs: {
+    id: string;
+    label: I18nText;
+    body: PluginWidgetPayload;
+  }[];
+}
+
+export interface MarkdownWidget {
+  type: 'markdown';
+  title?: I18nText;
+  content: string;
+}
+
+export interface FormWidgetField {
+  key: string;
+  label: I18nText;
+  type: 'string' | 'boolean' | 'select' | 'number';
+  placeholder?: string;
+  options?: string[];
+  defaultValue?: unknown;
+  required?: boolean;
+}
+
+export interface FormWidget {
+  type: 'form';
+  title?: I18nText;
+  actionId: string;
+  submitLabel?: I18nText;
+  fields: FormWidgetField[];
+}
+
+export interface ButtonRowWidget {
+  type: 'button_row';
+  title?: I18nText;
+  buttons: {
+    id: string;
+    label: I18nText;
+    actionId: string;
+    payload?: Record<string, unknown>;
+    style?: 'primary' | 'secondary' | 'danger';
+    insertText?: string;
+  }[];
+}
+
+export type PluginWidgetPayload =
+  | StatGridWidget
+  | KvListWidget
+  | ProgressWidget
+  | TabsWidget
+  | MarkdownWidget
+  | FormWidget
+  | ButtonRowWidget;
+
+export const WIDGET_TYPES = new Set<PluginWidgetPayload['type']>([
+  'stat_grid',
+  'kv_list',
+  'progress',
+  'tabs',
+  'markdown',
+  'form',
+  'button_row',
+]);
+
+export interface PluginSlotDef {
+  id: string;
+  slot: PluginSlotName;
+  title: I18nText;
+  kind: 'widget' | 'button' | 'badge';
+  widget?: PluginWidgetPayload;
+  actionId?: string;
+  icon?: string;
+  badgeText?: I18nText;
+}
+
+export interface PluginToolDef {
+  name: string;
+  description: string;
+  parameters: Record<string, unknown>;
+}
+
+export interface PluginSlashCommandDef {
+  command: string;
+  title: I18nText;
+  description: I18nText;
+  actionId?: string;
+  insertText?: string;
+}
+
+export interface PluginConfigField {
+  key: string;
+  label: I18nText;
+  type: 'string' | 'boolean' | 'select';
+  options?: string[];
+  defaultValue?: unknown;
+}
+
+export interface PluginManifest {
+  id: string;
+  name: I18nText;
+  description: I18nText;
+  version: string;
+  author: string;
+  category: PluginCategory;
+  icon: string;
+  permissions: string[];
+  ui?: {
+    themeTokens?: Record<string, string>;
+    slots?: PluginSlotDef[];
+    workbenchTabs?: PluginWorkbenchTabDef[];
+    panelHtml?: string;
+  };
+  tools?: PluginToolDef[];
+  slashCommands?: PluginSlashCommandDef[];
+  configSchema?: PluginConfigField[];
+}
+
+export interface PluginActionResult {
+  ok: boolean;
+  toast?: I18nText;
+  insertText?: string;
+  openPanelUrl?: string;
+  openWorkbenchTab?: {
+    tabId: string;
+    pluginId?: string;
+    machineId?: string;
+    conversationId?: string;
+    prompt?: string;
+  };
+  widget?: PluginWidgetPayload;
+  data?: unknown;
+}
+
+export interface PluginRuntimeSlotItem {
+  pluginId: string;
+  pluginName: I18nText;
+  slotDefId: string;
+  slot: PluginSlotName;
+  title: I18nText;
+  kind: 'widget' | 'button' | 'badge';
+  icon?: string;
+  badgeText?: I18nText;
+  widget?: PluginWidgetPayload;
+  actionId?: string;
+}
+
+export interface PluginRuntimePayload {
+  ok: true;
+  themeTokens: Record<string, string>;
+  slots: Record<PluginSlotName, PluginRuntimeSlotItem[]>;
+  workbenchTabs: Array<PluginWorkbenchTabDef & { pluginId: string; pluginName: I18nText }>;
+  slashCommands: Array<PluginSlashCommandDef & { pluginId: string; pluginName: I18nText }>;
+  tools: Array<PluginToolDef & { pluginId: string }>;
+  plugins: InstalledPluginRecord[];
+}
+
+export interface InstalledPluginRecord {
+  id: string;
+  name: string;
+  nameI18n: I18nText;
+  description: string;
+  descriptionI18n: I18nText;
+  icon: string;
+  category: string;
+  version: string;
+  author: string;
+  experimental: boolean;
+  thirdParty: boolean;
+  removable: boolean;
+  enabled: boolean;
+  available: boolean;
+  running: boolean;
+  hasUi: boolean;
+  source: 'builtin' | 'marketplace' | 'custom';
+  capabilities: string[];
+  permissions: string[];
+  config: Record<string, unknown>;
+  manifest: PluginManifest | null;
+  updatedAtMs: number;
+  createdAtMs: number;
+}
+
+export interface MarketplacePluginItem {
+  id: string;
+  name: I18nText;
+  description: I18nText;
+  version: string;
+  author: string;
+  icon: string;
+  category: string;
+  builtin: boolean;
+  installed: boolean;
+  enabled: boolean;
+  experimental: boolean;
+  permissions: string[];
+  config: Record<string, unknown>;
+  configSchema: PluginConfigField[];
+  hasUi: boolean;
+  tools: PluginToolDef[];
+  slashCommands: PluginSlashCommandDef[];
+  slots: PluginSlotDef[];
+  themeTokens: Record<string, string>;
+}
+
+const RESERVED_KERNEL_TOOL_NAMES = new Set([
+  'demo_calculator',
+  'box_exec',
+  'box_read_file',
+  'box_write_file',
+  'box_list_files',
+  'box_mkdir',
+  'box_screenshot',
+  'box_gui_action',
+  'box_request_takeover',
+  'library_list',
+  'generate_demo_image',
+  'request_approval',
+]);
+
+/**
+ * Strip active script execution vectors and dangerous tags/attributes from plugin HTML panels.
+ */
+export function sanitizePanelHtml(rawHtml: string): string {
+  let out = rawHtml;
+  // Remove <script>...</script> blocks and stray/unclosed <script ...> tags
+  out = out.replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, '');
+  out = out.replace(/<\/?script\b[^>]*>/gi, '');
+  // Remove active embedding / metadata tags
+  out = out.replace(/<(iframe|object|embed|applet|base|meta)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '');
+  out = out.replace(/<\/?(iframe|object|embed|applet|base|meta)\b[^>]*\/?>/gi, '');
+  // Remove inline event handlers (on*=...)
+  out = out.replace(/\s+on[a-z0-9_-]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '');
+  // Neutralize javascript:/vbscript:/data:text/html URIs in attributes
+  out = out.replace(
+    /(\b(?:href|src|xlink:href|action|formaction|poster|data)\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi,
+    (_m, prefix: string, dq?: string, sq?: string, bare?: string) => {
+      const val = (dq ?? sq ?? bare ?? '').trim();
+      const lower = val.replace(/[\u0000-\u0020]+/g, '').toLowerCase();
+      if (lower.startsWith('javascript:') || lower.startsWith('vbscript:') || lower.startsWith('data:text/html')) {
+        return `${prefix}"#"`;
+      }
+      return `${prefix}"${val.replace(/"/g, '&quot;')}"`;
+    },
+  );
+  return out.trim();
+}
+
+function asObject(val: unknown, label: string): Record<string, unknown> {
+  if (!val || typeof val !== 'object' || Array.isArray(val)) {
+    throw badRequest(`${label} must be an object`);
+  }
+  return val as Record<string, unknown>;
+}
+
+function requireNonEmptyString(val: unknown, label: string, maxLen = 200): string {
+  if (typeof val !== 'string') throw badRequest(`${label} must be a string`);
+  const trimmed = val.trim();
+  if (!trimmed || trimmed.length > maxLen) {
+    throw badRequest(`${label} must be a non-empty string (<= ${maxLen} chars)`);
+  }
+  return trimmed;
+}
+
+function parseI18nText(val: unknown, label: string, maxLen = 400): I18nText {
+  if (typeof val === 'string') {
+    const s = requireNonEmptyString(val, label, maxLen);
+    return { zh: s, en: s };
+  }
+  const obj = asObject(val, label);
+  const enRaw = typeof obj.en === 'string' ? obj.en.trim() : '';
+  const zhRaw = typeof obj.zh === 'string' ? obj.zh.trim() : '';
+  const en = enRaw || zhRaw;
+  const zh = zhRaw || enRaw;
+  if (!en || !zh) throw badRequest(`${label} must contain non-empty zh/en text`);
+  if (en.length > maxLen || zh.length > maxLen) {
+    throw badRequest(`${label} exceeds max length ${maxLen}`);
+  }
+  return { zh, en };
+}
+
+function validateWidgetPayload(raw: unknown, label: string): PluginWidgetPayload {
+  const obj = asObject(raw, label);
+  const type = String(obj.type ?? '') as PluginWidgetPayload['type'];
+  if (!WIDGET_TYPES.has(type)) {
+    throw badRequest(`${label}.type is invalid: ${type}`);
+  }
+  if (type === 'tabs' && Array.isArray(obj.tabs)) {
+    for (let i = 0; i < obj.tabs.length; i += 1) {
+      const tab = asObject(obj.tabs[i], `${label}.tabs[${i}]`);
+      validateWidgetPayload(tab.body, `${label}.tabs[${i}].body`);
+    }
+  }
+  return obj as unknown as PluginWidgetPayload;
+}
+
+/**
+ * Validate and normalize a user- or marketplace-supplied PluginManifest, sanitizing panelHtml.
+ */
+export function validatePluginManifest(raw: unknown, opts: { allowBuiltinId?: boolean } = {}): PluginManifest {
+  const obj = asObject(raw, 'manifest');
+  const id = requireNonEmptyString(obj.id, 'manifest.id', 64);
+  if (!/^[a-z0-9][a-z0-9_-]{1,63}$/.test(id)) {
+    throw badRequest('manifest.id must match /^[a-z0-9][a-z0-9_-]{1,63}$/');
+  }
+  if (!opts.allowBuiltinId && id === 'cua-driver') {
+    throw badRequest('manifest.id "cua-driver" is reserved');
+  }
+
+  const name = parseI18nText(obj.name, 'manifest.name', 120);
+  const description =
+    obj.description !== undefined ? parseI18nText(obj.description, 'manifest.description', 500) : { zh: name.zh, en: name.en };
+  const version = obj.version !== undefined ? requireNonEmptyString(obj.version, 'manifest.version', 32) : '1.0.0';
+  const author = obj.author !== undefined ? requireNonEmptyString(obj.author, 'manifest.author', 80) : 'Custom Author';
+  const category = String(obj.category ?? 'productivity') as PluginCategory;
+  if (!PLUGIN_CATEGORIES.includes(category)) {
+    throw badRequest(`manifest.category must be one of: ${PLUGIN_CATEGORIES.join(', ')}`);
+  }
+  const icon = obj.icon !== undefined ? requireNonEmptyString(obj.icon, 'manifest.icon', 40) : 'puzzle';
+
+  const permissions: string[] = [];
+  if (obj.permissions !== undefined) {
+    if (!Array.isArray(obj.permissions)) throw badRequest('manifest.permissions must be an array');
+    for (let i = 0; i < obj.permissions.length; i += 1) {
+      permissions.push(requireNonEmptyString(obj.permissions[i], `manifest.permissions[${i}]`, 80));
+    }
+  }
+
+  let ui: PluginManifest['ui'];
+  if (obj.ui !== undefined) {
+    const uiObj = asObject(obj.ui, 'manifest.ui');
+    ui = {};
+    if (uiObj.themeTokens !== undefined) {
+      const tokensObj = asObject(uiObj.themeTokens, 'manifest.ui.themeTokens');
+      const themeTokens: Record<string, string> = {};
+      for (const [k, v] of Object.entries(tokensObj)) {
+        if (!/^(--[a-zA-Z0-9_-]+|[a-zA-Z][a-zA-Z0-9_-]*)$/.test(k)) {
+          throw badRequest(`Invalid themeToken key: ${k}`);
+        }
+        themeTokens[k] = requireNonEmptyString(v, `manifest.ui.themeTokens.${k}`, 120);
+      }
+      ui.themeTokens = themeTokens;
+    }
+    if (uiObj.slots !== undefined) {
+      if (!Array.isArray(uiObj.slots)) throw badRequest('manifest.ui.slots must be an array');
+      ui.slots = uiObj.slots.map((rawSlot, idx) => {
+        const sObj = asObject(rawSlot, `manifest.ui.slots[${idx}]`);
+        const slotId = requireNonEmptyString(sObj.id, `manifest.ui.slots[${idx}].id`, 64);
+        const slot = String(sObj.slot ?? '') as PluginSlotName;
+        if (!PLUGIN_SLOTS.includes(slot)) {
+          throw badRequest(`manifest.ui.slots[${idx}].slot invalid: ${slot}`);
+        }
+        const kind = String(sObj.kind ?? 'widget') as PluginSlotDef['kind'];
+        if (kind !== 'widget' && kind !== 'button' && kind !== 'badge') {
+          throw badRequest(`manifest.ui.slots[${idx}].kind invalid: ${kind}`);
+        }
+        const title = parseI18nText(sObj.title, `manifest.ui.slots[${idx}].title`, 120);
+        const def: PluginSlotDef = { id: slotId, slot, title, kind };
+        if (sObj.actionId !== undefined) {
+          def.actionId = requireNonEmptyString(sObj.actionId, `manifest.ui.slots[${idx}].actionId`, 80);
+        }
+        if (sObj.icon !== undefined) {
+          def.icon = requireNonEmptyString(sObj.icon, `manifest.ui.slots[${idx}].icon`, 40);
+        }
+        if (sObj.badgeText !== undefined) {
+          def.badgeText = parseI18nText(sObj.badgeText, `manifest.ui.slots[${idx}].badgeText`, 60);
+        }
+        if (sObj.widget !== undefined) {
+          def.widget = validateWidgetPayload(sObj.widget, `manifest.ui.slots[${idx}].widget`);
+        }
+        return def;
+      });
+    }
+    if (uiObj.workbenchTabs !== undefined) {
+      if (!Array.isArray(uiObj.workbenchTabs)) {
+        throw badRequest('manifest.ui.workbenchTabs must be an array');
+      }
+      ui.workbenchTabs = uiObj.workbenchTabs.map((rawTab, idx) => {
+        const tObj = asObject(rawTab, `manifest.ui.workbenchTabs[${idx}]`);
+        const tabId = requireNonEmptyString(tObj.id, `manifest.ui.workbenchTabs[${idx}].id`, 64);
+        const title = parseI18nText(tObj.title, `manifest.ui.workbenchTabs[${idx}].title`, 120);
+        const renderMode = String(tObj.renderMode ?? 'iframe') as PluginWorkbenchTabDef['renderMode'];
+        if (renderMode !== 'iframe' && renderMode !== 'native-component' && renderMode !== 'ports-grid') {
+          throw badRequest(`manifest.ui.workbenchTabs[${idx}].renderMode invalid: ${renderMode}`);
+        }
+        const tab: PluginWorkbenchTabDef = { id: tabId, title, renderMode };
+        if (tObj.icon !== undefined) tab.icon = requireNonEmptyString(tObj.icon, `manifest.ui.workbenchTabs[${idx}].icon`, 40);
+        if (tObj.componentId !== undefined) tab.componentId = requireNonEmptyString(tObj.componentId, `manifest.ui.workbenchTabs[${idx}].componentId`, 80);
+        if (tObj.entryUrl !== undefined) tab.entryUrl = requireNonEmptyString(tObj.entryUrl, `manifest.ui.workbenchTabs[${idx}].entryUrl`, 240);
+        if (typeof tObj.keepAlive === 'boolean') tab.keepAlive = tObj.keepAlive;
+        if (typeof tObj.order === 'number' && Number.isFinite(tObj.order)) tab.order = tObj.order;
+        return tab;
+      });
+    }
+    if (uiObj.panelHtml !== undefined) {
+      if (typeof uiObj.panelHtml !== 'string') {
+        throw badRequest('manifest.ui.panelHtml must be a string');
+      }
+      if (uiObj.panelHtml.length > 256 * 1024) {
+        throw badRequest('manifest.ui.panelHtml exceeds 256 KB');
+      }
+      ui.panelHtml = sanitizePanelHtml(uiObj.panelHtml);
+    }
+  }
+
+  let tools: PluginToolDef[] | undefined;
+  if (obj.tools !== undefined) {
+    if (!Array.isArray(obj.tools)) throw badRequest('manifest.tools must be an array');
+    tools = obj.tools.map((rawTool, idx) => {
+      const tObj = asObject(rawTool, `manifest.tools[${idx}]`);
+      const toolName = requireNonEmptyString(tObj.name, `manifest.tools[${idx}].name`, 80);
+      if (!/^[a-zA-Z0-9_-]+$/.test(toolName)) {
+        throw badRequest(`manifest.tools[${idx}].name must be alphanumeric/underscore/hyphen`);
+      }
+      if (RESERVED_KERNEL_TOOL_NAMES.has(toolName) || toolName.startsWith('plg_cua_driver_')) {
+        throw badRequest(`manifest.tools[${idx}].name "${toolName}" conflicts with reserved kernel tool`);
+      }
+      const desc = requireNonEmptyString(tObj.description, `manifest.tools[${idx}].description`, 400);
+      const parameters =
+        tObj.parameters !== undefined ? asObject(tObj.parameters, `manifest.tools[${idx}].parameters`) : { type: 'object', properties: {} };
+      return { name: toolName, description: desc, parameters };
+    });
+  }
+
+  let slashCommands: PluginSlashCommandDef[] | undefined;
+  if (obj.slashCommands !== undefined) {
+    if (!Array.isArray(obj.slashCommands)) throw badRequest('manifest.slashCommands must be an array');
+    slashCommands = obj.slashCommands.map((rawCmd, idx) => {
+      const cObj = asObject(rawCmd, `manifest.slashCommands[${idx}]`);
+      let cmd = requireNonEmptyString(cObj.command, `manifest.slashCommands[${idx}].command`, 40);
+      if (!cmd.startsWith('/')) cmd = `/${cmd}`;
+      if (!/^\/[a-z0-9_-]{1,32}$/i.test(cmd)) {
+        throw badRequest(`manifest.slashCommands[${idx}].command invalid: ${cmd}`);
+      }
+      const title = parseI18nText(cObj.title, `manifest.slashCommands[${idx}].title`, 80);
+      const cmdDesc =
+        cObj.description !== undefined
+          ? parseI18nText(cObj.description, `manifest.slashCommands[${idx}].description`, 240)
+          : title;
+      const out: PluginSlashCommandDef = { command: cmd, title, description: cmdDesc };
+      if (cObj.actionId !== undefined) {
+        out.actionId = requireNonEmptyString(cObj.actionId, `manifest.slashCommands[${idx}].actionId`, 80);
+      }
+      if (typeof cObj.insertText === 'string') {
+        out.insertText = cObj.insertText;
+      }
+      return out;
+    });
+  }
+
+  let configSchema: PluginConfigField[] | undefined;
+  if (obj.configSchema !== undefined) {
+    if (!Array.isArray(obj.configSchema)) throw badRequest('manifest.configSchema must be an array');
+    configSchema = obj.configSchema.map((rawField, idx) => {
+      const fObj = asObject(rawField, `manifest.configSchema[${idx}]`);
+      const key = requireNonEmptyString(fObj.key, `manifest.configSchema[${idx}].key`, 64);
+      const label = parseI18nText(fObj.label, `manifest.configSchema[${idx}].label`, 120);
+      const type = String(fObj.type ?? 'string') as PluginConfigField['type'];
+      if (type !== 'string' && type !== 'boolean' && type !== 'select') {
+        throw badRequest(`manifest.configSchema[${idx}].type invalid: ${type}`);
+      }
+      const field: PluginConfigField = { key, label, type };
+      if (fObj.options !== undefined) {
+        if (!Array.isArray(fObj.options)) throw badRequest(`manifest.configSchema[${idx}].options must be array`);
+        field.options = fObj.options.map((o, oi) => requireNonEmptyString(o, `manifest.configSchema[${idx}].options[${oi}]`, 80));
+      }
+      if (fObj.defaultValue !== undefined) field.defaultValue = fObj.defaultValue;
+      return field;
+    });
+  }
+
+  return {
+    id,
+    name,
+    description,
+    version,
+    author,
+    category,
+    icon,
+    permissions,
+    ...(ui ? { ui } : {}),
+    ...(tools ? { tools } : {}),
+    ...(slashCommands ? { slashCommands } : {}),
+    ...(configSchema ? { configSchema } : {}),
+  };
+}

@@ -1,4 +1,0 @@
-node_modules/
-# Inputs are user-owned Host artifacts (the pinned archive, the previous release's seed).
-in/
-out/

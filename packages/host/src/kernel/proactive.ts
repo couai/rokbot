@@ -1,0 +1,419 @@
+import type { HostDatabase } from '../storage/db.js';
+
+/**
+ * Persona-Adaptive Proactive Outreach Engine (Silence-First).
+ *
+ * Infers one of 5 proactive archetypes (`executive`, `companion`, `coach`,
+ * `researcher`, `concise`) from each Bot's profile and memory, scales cooldown
+ * cadence via `cadenceFactor`, respects quiet hours & daily caps, logs history,
+ * and emits structured Silence-First wake prompts.
+ */
+
+export const PROACTIVE_ARCHETYPES = ['executive', 'companion', 'coach', 'researcher', 'concise'] as const;
+export type ProactiveArchetype = (typeof PROACTIVE_ARCHETYPES)[number];
+export const PROACTIVE_STYLES = ['auto', ...PROACTIVE_ARCHETYPES] as const;
+export type ProactiveStyle = (typeof PROACTIVE_STYLES)[number];
+
+export interface ProactivePersonaProfile {
+  archetype: ProactiveArchetype;
+  source: 'auto' | 'override';
+  labelZh: string;
+  labelEn: string;
+  toneZh: string;
+  toneEn: string;
+  cadenceFactor: number;
+  preferredFormat: string;
+  idleCheckInBias: string;
+  guidance: string;
+  personaExcerpt: string;
+  memoryExcerpt: string;
+  scores: Record<ProactiveArchetype, number>;
+}
+
+const ARCHETYPE_META: Record<ProactiveArchetype, Omit<ProactivePersonaProfile, 'source' | 'personaExcerpt' | 'memoryExcerpt' | 'scores'>> = {
+  executive: {
+    archetype: 'executive',
+    labelZh: '执行助理',
+    labelEn: 'Executive Assistant',
+    toneZh: '务实高效、聚焦交付进度与清晰拍板',
+    toneEn: 'Action-oriented, focused on deliverables and clear decisions',
+    cadenceFactor: 1.0,
+    preferredFormat: 'card_or_brief',
+    idleCheckInBias: 'tasks_and_followups',
+    guidance: 'Be crisp, structured, and outcome-focused. Lead with concrete progress, next decisions, or unfinished follow-ups. Offer actionable choices when approval/input is needed.',
+  },
+  companion: {
+    archetype: 'companion',
+    labelZh: '温暖伙伴',
+    labelEn: 'Warm Companion',
+    toneZh: '自然温暖、带生活细节与轻快互动',
+    toneEn: 'Warm, conversational, referencing shared memories naturally',
+    cadenceFactor: 0.85,
+    preferredFormat: 'warm_chat',
+    idleCheckInBias: 'memories_and_care',
+    guidance: 'Speak naturally in your persona voice—warm, attentive, and personal without sounding robotic or repetitive. Reference shared memories, ongoing life/work context, or gentle check-ins.',
+  },
+  coach: {
+    archetype: 'coach',
+    labelZh: '督促教练',
+    labelEn: 'Accountability Coach',
+    toneZh: '积极鼓舞、紧盯习惯打卡与阶段目标',
+    toneEn: 'Encouraging, focused on habits, streaks, and next milestones',
+    cadenceFactor: 0.9,
+    preferredFormat: 'short_nudge',
+    idleCheckInBias: 'goals_and_habits',
+    guidance: 'Check in on goals, commitments, or learning habits constructively. Keep energy motivating yet grounded; ask one clear check-in question rather than lecturing.',
+  },
+  researcher: {
+    archetype: 'researcher',
+    labelZh: '研究情报员',
+    labelEn: 'Research Analyst',
+    toneZh: '理性敏锐、提供线索与值得关注的信号',
+    toneEn: 'Analytical, concise, surfacing useful signals and context',
+    cadenceFactor: 1.2,
+    preferredFormat: 'insight_brief',
+    idleCheckInBias: 'signals_and_findings',
+    guidance: 'Lead with one concrete signal, finding, or open research thread worth the user’s attention. Skip small talk and keep facts grounded and verifiable.',
+  },
+  concise: {
+    archetype: 'concise',
+    labelZh: '极简提醒',
+    labelEn: 'Minimal Ping',
+    toneZh: '极短直说、只在真正必要时轻敲一句',
+    toneEn: 'Ultra-brief, single-sentence ping only when genuinely useful',
+    cadenceFactor: 1.35,
+    preferredFormat: 'one_liner',
+    idleCheckInBias: 'blockers_only',
+    guidance: 'Write at most 1 short sentence. Ping only for concrete blockers, deadlines, or high-signal updates; otherwise remain silent.',
+  },
+};
+
+const KEYWORD_RULES: Record<ProactiveArchetype, string[]> = {
+  companion: ['朋友', '伙伴', '陪伴', '聊天', '温暖', '生活', '情感', '随心', 'companion', 'friend', 'warm', 'casual', 'daily life'],
+  coach: ['教练', '健身', '打卡', '习惯', '学习', '计划', '目标', '督促', 'coach', 'fitness', 'habit', 'study', 'goal', 'mentor', 'accountability'],
+  researcher: ['研究', '分析', '情报', '行情', '财经', '新闻', '追踪', '研报', 'research', 'analyst', 'news', 'market', 'monitor', 'intel', 'brief'],
+  concise: ['极简', '简短', '安静', '低打扰', '仅提醒', 'minimal', 'concise', 'quiet', 'terse', 'brief ping', 'alerts only'],
+  executive: ['助理', '工作', '项目', '代码', '工程', '部署', '运维', '管理', 'executive', 'assistant', 'work', 'project', 'coding', 'ops', 'dev'],
+};
+
+function clip(raw: unknown, max: number): string {
+  const s = typeof raw === 'string' ? raw.replace(/\s+/g, ' ').trim() : '';
+  return s.length > max ? `${s.slice(0, Math.max(0, max - 1))}…` : s;
+}
+
+export function inferBotProactivePersona(input: {
+  name?: string;
+  title?: string;
+  description?: string;
+  instructions?: string;
+  memoryProfile?: string;
+  customHint?: string;
+  styleOverride?: string;
+} = {}): ProactivePersonaProfile {
+  const styleOverride = String(input.styleOverride ?? 'auto').toLowerCase();
+  const isOverride = (PROACTIVE_ARCHETYPES as readonly string[]).includes(styleOverride);
+  const combined = [input.name, input.title, input.description, input.instructions, input.memoryProfile, input.customHint]
+    .filter(Boolean)
+    .join('\n')
+    .toLowerCase();
+
+  const scores: Record<ProactiveArchetype, number> = {
+    executive: 0,
+    companion: 0,
+    coach: 0,
+    researcher: 0,
+    concise: 0,
+  };
+
+  let chosen: ProactiveArchetype = 'executive';
+  let source: 'auto' | 'override' = 'auto';
+
+  if (isOverride) {
+    chosen = styleOverride as ProactiveArchetype;
+    source = 'override';
+  } else {
+    for (const archetype of PROACTIVE_ARCHETYPES) {
+      for (const kw of KEYWORD_RULES[archetype]) {
+        if (combined.includes(kw.toLowerCase())) {
+          scores[archetype] += kw.length >= 4 ? 2 : 1;
+        }
+      }
+    }
+    let bestScore = 0;
+    for (const archetype of ['companion', 'coach', 'researcher', 'concise', 'executive'] as const) {
+      if (scores[archetype] > bestScore) {
+        bestScore = scores[archetype];
+        chosen = archetype;
+      }
+    }
+  }
+
+  const meta = ARCHETYPE_META[chosen];
+  return {
+    ...meta,
+    source,
+    personaExcerpt: clip(input.description || input.title || input.name || '', 320),
+    memoryExcerpt: clip(input.memoryProfile || '', 320),
+    scores,
+  };
+}
+
+export function buildProactiveWakePrompt(params: {
+  trigger?: 'checkin' | 'milestone' | 'blocked';
+  persona?: ProactivePersonaProfile;
+  botName?: string;
+  tasks?: Array<{ key: string; status: string; title: string; notes?: string | null }>;
+  recentTranscript?: string[];
+  customHint?: string;
+  idleMinutes?: number;
+  manualTest?: boolean;
+}): string {
+  const trigger = params.trigger ?? 'checkin';
+  const persona = params.persona ?? inferBotProactivePersona({ name: params.botName });
+  const openTasks = (params.tasks ?? []).filter((t) => t.status !== 'done' && t.status !== 'canceled');
+  const taskLines = openTasks
+    .slice(0, 8)
+    .map((t) => `- ${t.key} [${t.status}]: ${t.title}${t.notes ? ` — ${clip(t.notes, 100)}` : ''}`)
+    .join('\n');
+  const transcriptLines = (params.recentTranscript ?? [])
+    .slice(-4)
+    .map((l) => `- ${clip(l, 160)}`)
+    .join('\n');
+
+  const header =
+    trigger === 'milestone'
+      ? '[Proactive task milestone check-in]'
+      : trigger === 'blocked'
+        ? '[Proactive blocked / awaiting-decision check-in]'
+        : params.manualTest
+          ? '[Manual test of persona-adaptive proactive check-in]'
+          : '[Proactive background check-in — silence-first]';
+
+  const triggerRules =
+    trigger === 'milestone'
+      ? 'Send a concise progress update (1-3 short sentences): what is done, what is running, and next step. If nothing new happened, stay completely silent.'
+      : trigger === 'blocked'
+        ? 'Reach out concisely explaining what is blocked and ask the user for the needed decision or input.'
+        : params.manualTest
+          ? 'The user explicitly triggered a preview test of your proactive voice. Reach out with one natural, persona-authentic message relevant to their tasks, memory, or your role.'
+          : `Idle time since last exchange: ~${Math.max(1, Math.round(params.idleMinutes ?? 1))} min. SILENCE-FIRST RULE: Only reply if you have something genuinely valuable, timely, or natural to your persona (open tasks, goal check-in, concrete signal, or warm memory-grounded check-in). If nothing warrants interrupting the user right now, end this turn silently with NO text.`;
+
+  return [
+    header,
+    params.botName ? `Bot name: ${params.botName}` : '',
+    `Proactive persona archetype: ${persona.archetype} (${persona.labelEn} / ${persona.labelZh})`,
+    `Style guidance: ${persona.guidance}`,
+    persona.personaExcerpt ? `Persona / role excerpt: ${persona.personaExcerpt}` : '',
+    persona.memoryExcerpt ? `Memory highlights: ${persona.memoryExcerpt}` : '',
+    params.customHint ? `User proactive preference for this bot: ${clip(params.customHint, 300)}` : '',
+    taskLines ? `Open tracked tasks:\n${taskLines}` : 'Open tracked tasks: none',
+    transcriptLines ? `Recent conversation context:\n${transcriptLines}` : '',
+    `Instructions: ${triggerRules} Match the language of the user's recent messages (Chinese or English). Keep it concise and authentic to your persona.`,
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+}
+
+function parseClockMinutes(raw: unknown, fallbackMinutes: number): number {
+  if (typeof raw !== 'string') return fallbackMinutes;
+  const m = /^(\d{1,2}):(\d{2})$/.exec(raw.trim());
+  if (!m) return fallbackMinutes;
+  const hh = Number(m[1]);
+  const mm = Number(m[2]);
+  if (!Number.isFinite(hh) || !Number.isFinite(mm) || hh < 0 || hh > 23 || mm < 0 || mm > 59) {
+    return fallbackMinutes;
+  }
+  return hh * 60 + mm;
+}
+
+export class ProactiveEngine {
+  private timer: ReturnType<typeof setInterval> | null = null;
+  private onTrigger: ((agentId: string, userId: string, promptHint: string) => Promise<void>) | null = null;
+
+  constructor(private readonly db: HostDatabase) {}
+
+  setTriggerHandler(fn: (agentId: string, userId: string, promptHint: string) => Promise<void>): void {
+    this.onTrigger = fn;
+  }
+
+  start(pollIntervalMs = 60_000): void {
+    if (this.timer) return;
+    this.timer = setInterval(() => {
+      void this.tick();
+    }, pollIntervalMs);
+    this.timer.unref?.();
+  }
+
+  stop(): void {
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+  }
+
+  isInQuietHours(
+    userId: string,
+    nowMs = Date.now(),
+    tz = 'UTC',
+    overrideWindow?: { start?: string; end?: string },
+  ): boolean {
+    const defaults = this.db.getJsonScope<{
+      quietHours?: { enabled?: boolean; start?: string; end?: string };
+    }>(`proactive_defaults:${userId}`, {});
+    const settings = this.db.getHostSettings(userId) as Record<string, unknown>;
+    const quietEnabled =
+      overrideWindow !== undefined
+        ? true
+        : defaults.quietHours?.enabled ?? Boolean(settings.quietHoursEnabled);
+    if (!quietEnabled) return false;
+
+    const fallbackStartMin =
+      typeof settings.quietHoursStartHour === 'number' ? settings.quietHoursStartHour * 60 : 23 * 60;
+    const fallbackEndMin =
+      typeof settings.quietHoursEndHour === 'number' ? settings.quietHoursEndHour * 60 : 7 * 60;
+    const startMin = parseClockMinutes(overrideWindow?.start ?? defaults.quietHours?.start, fallbackStartMin);
+    const endMin = parseClockMinutes(overrideWindow?.end ?? defaults.quietHours?.end, fallbackEndMin);
+    if (startMin === endMin) return false;
+
+    let currentMin = new Date(nowMs).getUTCHours() * 60 + new Date(nowMs).getUTCMinutes();
+    try {
+      const parts = new Intl.DateTimeFormat('en-US', {
+        timeZone: tz,
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false,
+      }).formatToParts(new Date(nowMs));
+      const hh = Number(parts.find((p) => p.type === 'hour')?.value ?? NaN);
+      const mm = Number(parts.find((p) => p.type === 'minute')?.value ?? NaN);
+      if (Number.isFinite(hh) && Number.isFinite(mm)) {
+        currentMin = (hh % 24) * 60 + mm;
+      }
+    } catch {
+      // use UTC fallback
+    }
+    if (startMin < endMin) {
+      return currentMin >= startMin && currentMin < endMin;
+    }
+    return currentMin >= startMin || currentMin < endMin;
+  }
+
+  private recordHistory(
+    userId: string,
+    entry: { agentId: string; decision: string; archetype: string; atMs: number },
+  ): void {
+    const scope = `proactive_history:${userId}`;
+    const list = this.db.getJsonScope<Array<Record<string, unknown>>>(scope, []);
+    const next = [...list, entry].slice(-100);
+    this.db.setJsonScope(scope, next);
+  }
+
+  async tick(nowMs = Date.now()): Promise<number> {
+    if (!this.onTrigger) return 0;
+    const rows = this.db.db
+      .prepare('SELECT * FROM proactive_configs WHERE enabled = 1')
+      .all() as Array<Record<string, unknown>>;
+    let triggered = 0;
+
+    for (const r of rows) {
+      const agentId = String(r.agent_id);
+      const ag = this.db.getAgentRecord(agentId);
+      if (!ag || ag.isRunning) continue;
+
+      const defaults = this.db.getJsonScope<{
+        enabled?: boolean;
+        mode?: string;
+        maxDailyPerBot?: number;
+        style?: string;
+      }>(`proactive_defaults:${ag.ownerUserId}`, {});
+      if (defaults.enabled === false) continue;
+
+      const botMem = this.db.getAgentMemory(agentId).content;
+      const customHint = String(r.custom_hint ?? r.prompt_hint ?? '').trim();
+      const styleOverride = typeof r.style === 'string' && r.style.trim() ? r.style.trim() : defaults.style ?? 'auto';
+      const persona = inferBotProactivePersona({
+        name: ag.name,
+        title: ag.title ?? undefined,
+        description: ag.description ?? undefined,
+        instructions: ag.instructions ?? undefined,
+        memoryProfile: botMem,
+        customHint,
+        styleOverride,
+      });
+
+      const baseCooldownMin = Math.max(5, Number(r.cooldown_minutes ?? 60));
+      const effectiveCooldownMin = Math.max(5, Math.round(baseCooldownMin * persona.cadenceFactor));
+      const lastSent = Number(r.last_sent_at_ms ?? 0);
+      if (nowMs - lastSent < effectiveCooldownMin * 60_000) continue;
+
+      const maxDaily = Number(r.max_daily_messages ?? defaults.maxDailyPerBot ?? 0);
+      if (maxDaily > 0) {
+        const startOfDay = new Date(nowMs);
+        startOfDay.setHours(0, 0, 0, 0);
+        const history = this.db.getJsonScope<Array<{ agentId?: string; decision?: string; atMs?: number }>>(
+          `proactive_history:${ag.ownerUserId}`,
+          [],
+        );
+        const todaySent = history.filter(
+          (h) => h.agentId === agentId && h.decision === 'sent' && Number(h.atMs ?? 0) >= startOfDay.getTime(),
+        ).length;
+        if (todaySent >= maxDaily) {
+          this.recordHistory(ag.ownerUserId, { agentId, decision: 'skipped_daily_cap', archetype: persona.archetype, atMs: nowMs });
+          continue;
+        }
+      }
+
+      const quietMode = String(r.quiet_hours_mode ?? 'inherit');
+      if (quietMode !== 'ignore' && quietMode !== 'off') {
+        const hostSettings = this.db.getHostSettings(ag.ownerUserId) as Record<string, unknown>;
+        const tz = String(hostSettings.userTimeZone ?? hostSettings.timeZone ?? 'UTC');
+        const overrideWindow =
+          quietMode === 'custom'
+            ? {
+                start: typeof r.quiet_hours_start === 'string' ? r.quiet_hours_start : undefined,
+                end: typeof r.quiet_hours_end === 'string' ? r.quiet_hours_end : undefined,
+              }
+            : undefined;
+        if (this.isInQuietHours(ag.ownerUserId, nowMs, tz, overrideWindow)) {
+          this.recordHistory(ag.ownerUserId, { agentId, decision: 'skipped_quiet', archetype: persona.archetype, atMs: nowMs });
+          continue;
+        }
+      }
+
+      const openTasks = this.db.listAgentTasks(agentId).map((t) => ({
+        key: t.key,
+        status: t.status,
+        title: t.title,
+        notes: t.notes,
+      }));
+      const tail = this.db.getTranscriptTail(agentId, undefined, 8).entries;
+      const recentTranscript = tail
+        .filter((e) => e.kind === 'message' || e.kind === 'send-message')
+        .map((e) => {
+          const msg = e as { role?: string; content?: string; message?: { content?: string } };
+          return `${msg.role ?? 'assistant'}: ${msg.content ?? msg.message?.content ?? ''}`;
+        })
+        .filter((s) => s.trim().length > 12);
+
+      const idleMinutes = ag.lastActivityAtMs > 0 ? Math.max(1, (nowMs - ag.lastActivityAtMs) / 60_000) : baseCooldownMin;
+      const prompt = buildProactiveWakePrompt({
+        trigger: 'checkin',
+        persona,
+        botName: ag.name,
+        tasks: openTasks,
+        recentTranscript,
+        customHint,
+        idleMinutes,
+      });
+
+      this.db.db.prepare('UPDATE proactive_configs SET last_sent_at_ms = ? WHERE agent_id = ?').run(nowMs, agentId);
+      this.recordHistory(ag.ownerUserId, { agentId, decision: 'sent', archetype: persona.archetype, atMs: nowMs });
+      try {
+        await this.onTrigger(agentId, ag.ownerUserId, prompt);
+        triggered += 1;
+      } catch {
+        // non-fatal
+      }
+    }
+    return triggered;
+  }
+}

@@ -1,0 +1,10 @@
+# Build outputs
+/dist/
+/bin/
+*.exe
+*.test
+*.out
+coverage.*
+
+# Real app payloads are build artifacts; only the placeholder README is tracked.
+/internal/payload/payload/*.zip

@@ -1,0 +1,3988 @@
+package dev.rokbot.app.ui.chat
+
+import android.annotation.SuppressLint
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.Toast
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.InlineTextContent
+import androidx.compose.foundation.text.appendInlineContent
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.ChatBubbleOutline
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.Forum
+import androidx.compose.material.icons.rounded.Groups
+import androidx.compose.material.icons.rounded.Language
+import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.OpenInBrowser
+import androidx.compose.material.icons.rounded.OpenInFull
+import androidx.compose.material.icons.rounded.Psychology
+import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventTimeoutCancellationException
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.text.Placeholder
+import androidx.compose.ui.text.PlaceholderVerticalAlign
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.TextLinkStyles
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withLink
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.Velocity
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlin.math.roundToInt
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import coil3.compose.AsyncImage
+import dev.rokbot.app.data.model.AgentSummary
+import dev.rokbot.app.ui.components.AgentAvatar
+import dev.rokbot.app.ui.components.BotHues
+import dev.rokbot.app.ui.components.RokBotHaptics
+import dev.rokbot.app.ui.components.dampedSpring
+import dev.rokbot.app.ui.components.holdBackSwipeWhileDragging
+import dev.rokbot.app.ui.components.rememberRokBotHaptics
+import dev.rokbot.app.ui.theme.LocalIsChinese
+import dev.rokbot.app.ui.theme.RokBotPalette
+import dev.rokbot.app.ui.theme.RokBotSandTokens
+import dev.rokbot.app.ui.theme.SandChatType
+import dev.rokbot.app.ui.theme.tr
+import dev.rokbot.design.tokens.RokBotMotion
+import dev.rokbot.design.tokens.RokBotRadius
+import dev.rokbot.design.tokens.RokBotSize
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeoutOrNull
+import java.io.ByteArrayInputStream
+import kotlin.math.abs
+import kotlin.math.hypot
+
+enum class TableAlign {
+    LEFT, CENTER, RIGHT
+}
+
+@Immutable
+data class AgentMentionEntry(
+    val id: String,
+    val name: String,
+    val avatarUrl: String?,
+    val avatarColor: String,
+    val avatarShape: String,
+    val avatarDataUrl: String? = null,
+    val avatarVersion: String? = null
+) {
+    fun toSummary(): AgentSummary = AgentSummary(
+        id = id,
+        name = name,
+        avatarUrl = avatarUrl,
+        avatarDataUrl = avatarDataUrl,
+        avatarVersion = avatarVersion,
+        avatarColor = avatarColor,
+        avatarShape = avatarShape
+    )
+}
+
+@Immutable
+data class AgentMentionLookup(
+    val sortedByNameLen: List<AgentMentionEntry> = emptyList(),
+    val byId: Map<String, AgentMentionEntry> = emptyMap(),
+    val byNameLower: Map<String, AgentMentionEntry> = emptyMap()
+) {
+    fun findById(id: String): AgentMentionEntry? = byId[id]
+    fun findByIdOrName(handle: String): AgentMentionEntry? {
+        byId[handle]?.let { return it }
+        val lower = handle.lowercase()
+        byNameLower[lower]?.let { return it }
+        return sortedByNameLen.firstOrNull {
+            it.id.equals(handle, ignoreCase = true) || it.name.equals(handle, ignoreCase = true)
+        }
+    }
+
+    companion object {
+        val EMPTY = AgentMentionLookup()
+
+        fun fromAgents(agents: List<AgentSummary>): AgentMentionLookup {
+            if (agents.isEmpty()) return EMPTY
+            val entries = agents.map { ag ->
+                AgentMentionEntry(
+                    id = ag.id,
+                    name = ag.name,
+                    avatarUrl = ag.avatarUrl,
+                    avatarColor = ag.avatarColor,
+                    avatarShape = ag.avatarShape,
+                    avatarDataUrl = ag.avatarDataUrl,
+                    avatarVersion = ag.avatarVersion
+                )
+            }
+            val sorted = entries.filter { it.name.isNotBlank() }.sortedByDescending { it.name.length }
+            val idMap = HashMap<String, AgentMentionEntry>(entries.size * 2)
+            val nameMap = HashMap<String, AgentMentionEntry>(entries.size * 2)
+            for (entry in entries) {
+                if (entry.id.isNotEmpty() && !idMap.containsKey(entry.id)) {
+                    idMap[entry.id] = entry
+                }
+                val lowerName = entry.name.lowercase()
+                if (lowerName.isNotEmpty() && !nameMap.containsKey(lowerName)) {
+                    nameMap[lowerName] = entry
+                }
+            }
+            return AgentMentionLookup(
+                sortedByNameLen = sorted,
+                byId = idMap,
+                byNameLower = nameMap
+            )
+        }
+    }
+}
+
+@Immutable
+data class TaskItem(
+    val checked: Boolean,
+    val text: String,
+    val indentLevel: Int = 0
+)
+
+@Immutable
+sealed interface MarkdownBlock {
+    @Immutable
+    data class Prose(val markdown: String) : MarkdownBlock
+    @Immutable
+    data class CodeBlock(val lang: String, val code: String, val isClosed: Boolean) : MarkdownBlock
+    @Immutable
+    data class Table(
+        val headers: List<String>,
+        val alignments: List<TableAlign>,
+        val rows: List<List<String>>,
+        val explicitAlignments: List<Boolean> = emptyList()
+    ) : MarkdownBlock
+    @Immutable
+    data class Blockquote(val lines: List<String>) : MarkdownBlock
+    @Immutable
+    data class TaskList(val items: List<TaskItem>) : MarkdownBlock
+    @Immutable
+    data class MathBlock(val expression: String) : MarkdownBlock
+    @Immutable
+    data class ThinkingBlock(val content: String, val isClosed: Boolean) : MarkdownBlock
+    @Immutable
+    data object ThematicBreak : MarkdownBlock
+}
+
+@Immutable
+sealed interface ProseElement {
+    @Immutable
+    data class Heading(val level: Int, val text: String) : ProseElement
+    @Immutable
+    data class BulletItem(val indentLevel: Int, val text: String) : ProseElement
+    @Immutable
+    data class OrderedItem(val indentLevel: Int, val marker: String, val text: String) : ProseElement
+    @Immutable
+    data class Paragraph(val text: String) : ProseElement
+}
+
+@Immutable
+sealed interface RichSegment {
+    @Immutable
+    data class BubbleBlocks(val blocks: List<MarkdownBlock>) : RichSegment
+    @Immutable
+    data class StandaloneTable(val table: MarkdownBlock.Table) : RichSegment
+}
+
+/** Shared lock toggled while user drags horizontally inside a TableCard so parent swipes yield. */
+val LocalTableHorizontalDragLock = staticCompositionLocalOf<MutableState<Boolean>?> { null }
+
+/** Optional in-app URL / deep-link router (`rokbot://`, `rokbot://`). Returns true if handled in-app. */
+val LocalInAppLinkHandler = compositionLocalOf<((String) -> Boolean)?> { null }
+
+enum class MarkdownLinkKind {
+    WEB,
+    SKILL,
+    BOT,
+    MESSAGE_JUMP,
+    MAILTO_TEL,
+    IN_APP
+}
+
+data class MarkdownLinkTarget(
+    val kind: MarkdownLinkKind,
+    val url: String,
+    val label: String
+)
+
+data class SkillLinkTarget(
+    val agentId: String?,
+    val skillId: String
+)
+
+/** Optional parent handler for link long-press action sheets. */
+val LocalLinkLongPressHandler = staticCompositionLocalOf<((MarkdownLinkTarget) -> Unit)?> { null }
+
+/** Shared flag set while a link long-press gesture is active so the message bubble does not lift. */
+val LocalSuppressBubbleLongPress = staticCompositionLocalOf<MutableState<Boolean>?> { null }
+
+private const val ROK_LINK_META_TAG = "rok_link_meta"
+private const val ROK_LINK_META_SEP = "\u0000"
+
+private fun decodeLinkSegment(raw: String): String = runCatching {
+    java.net.URLDecoder.decode(raw, java.nio.charset.StandardCharsets.UTF_8.name())
+}.getOrDefault(raw)
+
+/**
+ * Pure JVM-testable parser for official skill / workflow links:
+ * - `sand-workflow:<workflowId>`
+ * - `sand-skill:<agentId>/<skillId>`
+ * - `sand-skill:<skillId>`
+ */
+fun extractSkillLinkTarget(rawUrl: String): SkillLinkTarget? {
+    val trimmed = rawUrl.trim()
+    val lower = trimmed.lowercase(java.util.Locale.US)
+    if (lower.startsWith("sand-workflow:")) {
+        val rest = trimmed.substring("sand-workflow:".length).substringBefore('?').substringBefore('#').trim().trim('/')
+        if (rest.isEmpty()) return null
+        val decoded = decodeLinkSegment(rest).trim()
+        return if (decoded.isNotEmpty() && !decoded.contains("..")) SkillLinkTarget(agentId = null, skillId = decoded) else null
+    }
+    if (lower.startsWith("sand-skill:")) {
+        val rest = trimmed.substring("sand-skill:".length).substringBefore('?').substringBefore('#').trim().trim('/')
+        if (rest.isEmpty()) return null
+        val parts = rest.split('/').filter { it.isNotBlank() }
+        return when {
+            parts.size >= 2 -> {
+                val aid = decodeLinkSegment(parts[0]).trim()
+                val sid = decodeLinkSegment(parts.drop(1).joinToString("/")).trim()
+                if (aid.isNotEmpty() && sid.isNotEmpty() && !aid.contains("..") && !sid.contains("..")) {
+                    SkillLinkTarget(agentId = aid, skillId = sid)
+                } else null
+            }
+            parts.size == 1 -> {
+                val sid = decodeLinkSegment(parts[0]).trim()
+                if (sid.isNotEmpty() && !sid.contains("..")) SkillLinkTarget(agentId = null, skillId = sid) else null
+            }
+            else -> null
+        }
+    }
+    return null
+}
+
+/** Pure JVM-testable parser for `sand-msg:<entryId>` message jump links. */
+fun extractSandMessageId(rawUrl: String): String? {
+    val trimmed = rawUrl.trim()
+    if (!trimmed.lowercase(java.util.Locale.US).startsWith("sand-msg:")) return null
+    val rest = trimmed.substring("sand-msg:".length).substringBefore('?').substringBefore('#').trim()
+    if (rest.isEmpty()) return null
+    val decoded = decodeLinkSegment(rest).trim()
+    return decoded.takeIf { it.isNotEmpty() && !it.contains('/') && !it.contains("..") }
+}
+
+private fun isMailtoOrTelUrl(url: String): Boolean {
+    val lower = url.trim().lowercase(java.util.Locale.US)
+    return lower.startsWith("mailto:") || lower.startsWith("tel:")
+}
+
+private fun classifyMarkdownLinkKind(url: String): MarkdownLinkKind = when {
+    extractAgentIdFromDeepLink(url) != null -> MarkdownLinkKind.BOT
+    extractSkillLinkTarget(url) != null -> MarkdownLinkKind.SKILL
+    extractSandMessageId(url) != null -> MarkdownLinkKind.MESSAGE_JUMP
+    isMailtoOrTelUrl(url) -> MarkdownLinkKind.MAILTO_TEL
+    isInAppDeepLinkUrl(url) -> MarkdownLinkKind.IN_APP
+    else -> MarkdownLinkKind.WEB
+}
+
+private fun encodeLinkMeta(kind: MarkdownLinkKind, url: String, label: String): String =
+    "${kind.name}$ROK_LINK_META_SEP${url.replace(ROK_LINK_META_SEP, "")}$ROK_LINK_META_SEP${label.replace(ROK_LINK_META_SEP, " ")}"
+
+private fun decodeLinkMeta(encoded: String): MarkdownLinkTarget? {
+    val parts = encoded.split(ROK_LINK_META_SEP, limit = 3)
+    if (parts.size < 3) return null
+    val kind = runCatching { MarkdownLinkKind.valueOf(parts[0]) }.getOrNull() ?: return null
+    val url = parts[1].trim()
+    if (url.isEmpty()) return null
+    return MarkdownLinkTarget(kind = kind, url = url, label = parts[2].ifBlank { url })
+}
+
+private val VALID_DEEP_LINK_AGENT_ID = Regex("^[A-Za-z0-9_.:-]{1,128}$")
+private val DEEP_LINK_VERSION_SEG = Regex("^v\\d+$", RegexOption.IGNORE_CASE)
+
+private fun extractUriQueryParam(rawQuery: String?, key: String): String? {
+    if (rawQuery.isNullOrBlank()) return null
+    for (pair in rawQuery.split('&')) {
+        val eq = pair.indexOf('=')
+        val k = if (eq >= 0) pair.substring(0, eq) else pair
+        if (k != key) continue
+        val rawVal = if (eq >= 0) pair.substring(eq + 1) else ""
+        return runCatching {
+            java.net.URLDecoder.decode(rawVal, java.nio.charset.StandardCharsets.UTF_8.name())
+        }.getOrDefault(rawVal)
+    }
+    return null
+}
+
+/**
+ * Extracts a target Bot agentId from in-app deep links using pure `java.net.URI`
+ * (JVM-testable without Robolectric). Supports:
+ * - `rokbot://`, `rokbot://`, `rokbot-local://`, `sand://`
+ * - hosts `agent`, `chat`, `bot` (`/<id>`, `?id=<id>`, `?agentId=<id>`)
+ * - host `app` with `/v<N>/(chat|agent|bot)` (`/<id>`, `?id=<id>`, `?agentId=<id>`)
+ */
+fun extractAgentIdFromDeepLink(rawUrl: String): String? {
+    val trimmed = rawUrl.trim()
+    if (trimmed.isEmpty()) return null
+    val uri = runCatching { java.net.URI(trimmed) }.getOrNull() ?: return null
+    val scheme = uri.scheme?.lowercase(java.util.Locale.US) ?: return null
+    if (scheme !in setOf("rokbot", "rokbot-local", "sand")) return null
+    val host = uri.host?.lowercase(java.util.Locale.US).orEmpty()
+    val pathSegs = uri.path.orEmpty().split('/').filter { it.isNotBlank() }
+    val rawQuery = uri.rawQuery
+    val candidate = when {
+        host in setOf("agent", "chat", "bot") -> {
+            pathSegs.firstOrNull()
+                ?: extractUriQueryParam(rawQuery, "id")
+                ?: extractUriQueryParam(rawQuery, "agentId")
+        }
+        host == "app" &&
+            pathSegs.size >= 2 &&
+            DEEP_LINK_VERSION_SEG.matches(pathSegs[0]) &&
+            pathSegs[1].lowercase(java.util.Locale.US) in setOf("chat", "agent", "bot") -> {
+            pathSegs.getOrNull(2)
+                ?: extractUriQueryParam(rawQuery, "id")
+                ?: extractUriQueryParam(rawQuery, "agentId")
+        }
+        else -> null
+    }
+    val clean = candidate?.trim() ?: return null
+    if (clean.isBlank() || clean.contains("..") || !VALID_DEEP_LINK_AGENT_ID.matches(clean)) return null
+    return clean
+}
+
+fun isInAppDeepLinkUrl(url: String): Boolean {
+    val lower = url.trim().lowercase()
+    return lower.startsWith("rokbot://") ||
+        lower.startsWith("rokbot://") ||
+        lower.startsWith("rokbot-local://") ||
+        lower.startsWith("sand://") ||
+        lower.startsWith("canvas://") ||
+        lower.startsWith("sand-workflow:") ||
+        lower.startsWith("sand-skill:") ||
+        lower.startsWith("sand-msg:")
+}
+
+private val TASK_LINE_REGEX = Regex("^(\\s*)[-*+]\\s+\\[([ xX])]\\s+(.*)$")
+private val THINK_OPEN_REGEX = Regex("^<(think|thinking)>\\s*(.*)$", RegexOption.IGNORE_CASE)
+private val THINK_CLOSE_REGEX = Regex("</(think|thinking)>", RegexOption.IGNORE_CASE)
+private val INLINE_MATH_REGEX = Regex("(?<!\\\\)\\$(?!\\s)([^\\n$]+?)(?<!\\s)\\$")
+private val HEADING_LINE_REGEX = Regex("^\\s{0,3}(#{1,6})\\s+(.*?)(?:\\s+#+)?\\s*$")
+private val BULLET_LINE_REGEX = Regex("^(\\s*)[-*+]\\s+(.*)$")
+private val ORDERED_LINE_REGEX = Regex("^(\\s*)(\\d{1,3}[.)])\\s+(.*)$")
+internal val MD_LINK_REGEX = Regex("\\[([^\\]\\n]+)]\\(((?:https?://|rokbot://|rokbot://|rokbot-local://|sand://|canvas://|sand-workflow:|sand-skill:|sand-msg:|mailto:|tel:)[^)\\s]+)\\)")
+private val BARE_URL_REGEX = Regex("(https?://|rokbot://|rokbot://|rokbot-local://|sand://|canvas://|sand-workflow:|sand-skill:|sand-msg:)[^\\s<>\\[\\]\"']+")
+private val MENTION_TOKEN_REGEX = Regex("@[\\p{L}\\p{N}_.\\-·]+")
+private val NUMERIC_CELL_REGEX = Regex("^[+-]?[$€£¥]?\\s*\\d[\\d,]*(?:\\.\\d+)?%?\\s*$")
+private val TABLE_SEPARATOR_CELL_REGEX = Regex("^:?-{2,}:?$")
+
+internal fun trimBareUrlPunctuation(rawUrl: String): String {
+    var out = rawUrl
+    while (out.isNotEmpty()) {
+        val last = out.last()
+        if (last in charArrayOf('.', ',', ';', ':', '!', '?')) {
+            out = out.dropLast(1)
+        } else if (last == ')' && out.count { it == '(' } < out.count { it == ')' }) {
+            out = out.dropLast(1)
+        } else {
+            break
+        }
+    }
+    return out
+}
+
+fun extractDeepAndWebUrls(raw: String): List<String> {
+    if (raw.isBlank()) return emptyList()
+    val results = LinkedHashSet<String>()
+    var i = 0
+    while (i < raw.length) {
+        val md = MD_LINK_REGEX.matchAt(raw, i)
+        if (md != null) {
+            results.add(md.groupValues[2])
+            i = md.range.last + 1
+            continue
+        }
+        val bare = BARE_URL_REGEX.matchAt(raw, i)
+        if (bare != null) {
+            val cleaned = trimBareUrlPunctuation(bare.value)
+            if (cleaned.isNotEmpty()) results.add(cleaned)
+            i += cleaned.length.coerceAtLeast(1)
+            continue
+        }
+        i++
+    }
+    return results.toList()
+}
+
+object RokBotMarkdownParser {
+    fun parseBlocks(raw: String): List<MarkdownBlock> {
+        if (raw.isBlank()) return emptyList()
+        val lines = raw.replace("\r\n", "\n").split('\n')
+        val out = mutableListOf<MarkdownBlock>()
+        val proseBuf = mutableListOf<String>()
+
+        fun flushProse() {
+            val text = proseBuf.joinToString("\n").trim('\n')
+            if (text.isNotBlank()) {
+                out.add(MarkdownBlock.Prose(text))
+            }
+            proseBuf.clear()
+        }
+
+        var i = 0
+        while (i < lines.size) {
+            val line = lines[i]
+            val trimmed = line.trimStart()
+
+            // 1. Fenced code block (``` or ~~~) — handles unclosed streaming fences!
+            if (trimmed.startsWith("```") || trimmed.startsWith("~~~")) {
+                flushProse()
+                val fenceChar = trimmed.first()
+                val fenceLen = trimmed.takeWhile { it == fenceChar }.length.coerceAtLeast(3)
+                val fencePrefix = fenceChar.toString().repeat(fenceLen)
+                val lang = trimmed.drop(fenceLen).trim()
+                val codeLines = mutableListOf<String>()
+                var closed = false
+                i++
+                while (i < lines.size) {
+                    val cur = lines[i]
+                    if (cur.trimStart().startsWith(fencePrefix) && cur.trim().all { it == fenceChar }) {
+                        closed = true
+                        i++
+                        break
+                    }
+                    codeLines.add(cur)
+                    i++
+                }
+                out.add(MarkdownBlock.CodeBlock(lang = lang, code = codeLines.joinToString("\n"), isClosed = closed))
+                continue
+            }
+
+            // 2. Collapsible <think> / <thinking> accordion (including streaming unclosed blocks)
+            val thinkMatch = THINK_OPEN_REGEX.matchEntire(trimmed)
+            if (thinkMatch != null) {
+                flushProse()
+                val tag = thinkMatch.groupValues[1].lowercase()
+                val closeTag = "</$tag>"
+                val afterOpen = thinkMatch.groupValues[2]
+                val closeIdxSameLine = afterOpen.indexOf(closeTag, ignoreCase = true)
+                if (closeIdxSameLine >= 0) {
+                    val inside = afterOpen.substring(0, closeIdxSameLine).trim()
+                    if (inside.isNotEmpty()) {
+                        out.add(MarkdownBlock.ThinkingBlock(content = inside, isClosed = true))
+                    }
+                    i++
+                    continue
+                }
+                val thinkLines = mutableListOf<String>()
+                if (afterOpen.isNotBlank()) thinkLines.add(afterOpen)
+                var closed = false
+                i++
+                while (i < lines.size) {
+                    val cur = lines[i]
+                    val closeMatch = THINK_CLOSE_REGEX.find(cur)
+                    if (closeMatch != null) {
+                        val beforeClose = cur.substring(0, closeMatch.range.first).trimEnd()
+                        if (beforeClose.isNotBlank()) thinkLines.add(beforeClose)
+                        closed = true
+                        i++
+                        break
+                    }
+                    thinkLines.add(cur)
+                    i++
+                }
+                out.add(MarkdownBlock.ThinkingBlock(content = thinkLines.joinToString("\n").trim(), isClosed = closed))
+                continue
+            }
+
+            // 3. Display Math block ($$ ... $$)
+            if (trimmed.startsWith("$$")) {
+                flushProse()
+                val rest = trimmed.drop(2)
+                val closeSameLine = rest.indexOf("$$")
+                if (closeSameLine >= 0 && rest.isNotBlank()) {
+                    out.add(MarkdownBlock.MathBlock(rest.substring(0, closeSameLine).trim()))
+                    i++
+                    continue
+                }
+                val mathLines = mutableListOf<String>()
+                if (rest.isNotBlank()) mathLines.add(rest)
+                i++
+                while (i < lines.size) {
+                    val cur = lines[i]
+                    val curTrim = cur.trim()
+                    if (curTrim.endsWith("$$")) {
+                        val before = curTrim.dropLast(2).trim()
+                        if (before.isNotBlank()) mathLines.add(before)
+                        i++
+                        break
+                    }
+                    mathLines.add(cur)
+                    i++
+                }
+                val expr = mathLines.joinToString("\n").trim()
+                if (expr.isNotEmpty()) {
+                    out.add(MarkdownBlock.MathBlock(expr))
+                }
+                continue
+            }
+
+            // 4. Standalone Thematic Break (--- / *** / ___)
+            if (isThematicBreak(trimmed)) {
+                flushProse()
+                out.add(MarkdownBlock.ThematicBreak)
+                i++
+                continue
+            }
+
+            // 5. GFM Table (header line with | followed by separator line |---|)
+            if (i + 1 < lines.size && looksLikeTableRow(line) && isTableSeparator(lines[i + 1])) {
+                flushProse()
+                val headers = splitTableCells(line)
+                val (alignments, explicitAlignments) = parseAlignmentsWithExplicit(lines[i + 1], headers.size)
+                val rows = mutableListOf<List<String>>()
+                i += 2
+                while (i < lines.size && looksLikeTableRow(lines[i])) {
+                    val rowCells = splitTableCells(lines[i])
+                    if (rowCells.isNotEmpty()) {
+                        rows.add(rowCells)
+                    }
+                    i++
+                }
+                out.add(
+                    MarkdownBlock.Table(
+                        headers = headers,
+                        alignments = alignments,
+                        rows = rows,
+                        explicitAlignments = explicitAlignments
+                    )
+                )
+                continue
+            }
+
+            // 6. Task checkbox list (- [ ] / - [x]) with nested indent
+            if (TASK_LINE_REGEX.matches(line)) {
+                flushProse()
+                val tasks = mutableListOf<TaskItem>()
+                while (i < lines.size) {
+                    val m = TASK_LINE_REGEX.matchEntire(lines[i]) ?: break
+                    val indent = (m.groupValues[1].length / 2).coerceIn(0, 4)
+                    val checked = m.groupValues[2].equals("x", ignoreCase = true)
+                    tasks.add(TaskItem(checked = checked, text = m.groupValues[3].trim(), indentLevel = indent))
+                    i++
+                }
+                out.add(MarkdownBlock.TaskList(tasks))
+                continue
+            }
+
+            // 7. Blockquote (> ...)
+            if (trimmed.startsWith(">")) {
+                flushProse()
+                val quoteLines = mutableListOf<String>()
+                while (i < lines.size) {
+                    val qTrim = lines[i].trimStart()
+                    if (!qTrim.startsWith(">")) break
+                    quoteLines.add(qTrim.drop(1).removePrefix(" "))
+                    i++
+                }
+                out.add(MarkdownBlock.Blockquote(quoteLines))
+                continue
+            }
+
+            proseBuf.add(line)
+            i++
+        }
+        flushProse()
+        return out
+    }
+
+    /** Segments blocks so GFM tables render as standalone TableCards outside the text bubble. */
+    fun segmentForBubbleAndTables(blocks: List<MarkdownBlock>): List<RichSegment> {
+        if (blocks.isEmpty()) return emptyList()
+        val out = mutableListOf<RichSegment>()
+        val buf = mutableListOf<MarkdownBlock>()
+        for (b in blocks) {
+            if (b is MarkdownBlock.Table) {
+                if (buf.isNotEmpty()) {
+                    out.add(RichSegment.BubbleBlocks(buf.toList()))
+                    buf.clear()
+                }
+                out.add(RichSegment.StandaloneTable(b))
+            } else {
+                buf.add(b)
+            }
+        }
+        if (buf.isNotEmpty()) {
+            out.add(RichSegment.BubbleBlocks(buf.toList()))
+        }
+        return out
+    }
+
+    /** Splits prose markdown into headings, bullet/ordered lists, and paragraphs so rich inline overlays never collapse structure. */
+    fun parseProseElements(markdown: String): List<ProseElement> {
+        if (markdown.isBlank()) return emptyList()
+        val lines = markdown.replace("\r\n", "\n").split('\n')
+        val out = mutableListOf<ProseElement>()
+        val paraBuf = mutableListOf<String>()
+
+        fun flushPara() {
+            val text = paraBuf.joinToString("\n").trim('\n')
+            if (text.isNotBlank()) {
+                out.add(ProseElement.Paragraph(text))
+            }
+            paraBuf.clear()
+        }
+
+        for (line in lines) {
+            if (line.isBlank()) {
+                flushPara()
+                continue
+            }
+            val hMatch = HEADING_LINE_REGEX.matchEntire(line)
+            if (hMatch != null) {
+                flushPara()
+                val level = hMatch.groupValues[1].length.coerceIn(1, 6)
+                out.add(ProseElement.Heading(level = level, text = hMatch.groupValues[2].trim()))
+                continue
+            }
+            val bMatch = BULLET_LINE_REGEX.matchEntire(line)
+            if (bMatch != null) {
+                flushPara()
+                val indent = (bMatch.groupValues[1].length / 2).coerceIn(0, 4)
+                out.add(ProseElement.BulletItem(indentLevel = indent, text = bMatch.groupValues[2].trim()))
+                continue
+            }
+            val oMatch = ORDERED_LINE_REGEX.matchEntire(line)
+            if (oMatch != null) {
+                flushPara()
+                val indent = (oMatch.groupValues[1].length / 2).coerceIn(0, 4)
+                out.add(ProseElement.OrderedItem(indentLevel = indent, marker = oMatch.groupValues[2], text = oMatch.groupValues[3].trim()))
+                continue
+            }
+            paraBuf.add(line)
+        }
+        flushPara()
+        return out
+    }
+
+    private fun isThematicBreak(trimmed: String): Boolean {
+        if (trimmed.length < 3) return false
+        val ch = trimmed.first()
+        if (ch != '-' && ch != '*' && ch != '_') return false
+        return trimmed.all { it == ch || it == ' ' } && trimmed.count { it == ch } >= 3
+    }
+
+    private fun looksLikeTableRow(line: String): Boolean {
+        val t = line.trim()
+        return t.contains('|') && t.count { it == '|' } >= 1 && !t.startsWith(">")
+    }
+
+    private fun isTableSeparator(line: String): Boolean {
+        val t = line.trim()
+        if (!t.contains('|') || !t.contains('-')) return false
+        val cells = splitTableCells(t)
+        if (cells.isEmpty()) return false
+        return cells.all { cell ->
+            val c = cell.trim()
+            c.isNotEmpty() && c.matches(TABLE_SEPARATOR_CELL_REGEX)
+        }
+    }
+
+    private fun splitTableCells(line: String): List<String> {
+        var t = line.trim()
+        if (t.startsWith("|")) t = t.drop(1)
+        if (t.endsWith("|")) t = t.dropLast(1)
+        return t.split('|').map { it.trim() }
+    }
+
+    private fun parseAlignmentsWithExplicit(sepLine: String, cols: Int): Pair<List<TableAlign>, List<Boolean>> {
+        val cells = splitTableCells(sepLine)
+        val aligns = mutableListOf<TableAlign>()
+        val explicit = mutableListOf<Boolean>()
+        for (idx in 0 until cols) {
+            val raw = cells.getOrNull(idx)?.trim().orEmpty()
+            val left = raw.startsWith(":")
+            val right = raw.endsWith(":")
+            explicit.add(left || right)
+            aligns.add(
+                when {
+                    left && right -> TableAlign.CENTER
+                    right -> TableAlign.RIGHT
+                    else -> TableAlign.LEFT
+                }
+            )
+        }
+        return aligns to explicit
+    }
+}
+
+@Composable
+fun RokBotMarkdown(
+    content: String,
+    textColor: Color,
+    isStreaming: Boolean = false,
+    entryId: String = "",
+    allAgents: List<AgentSummary> = emptyList(),
+    gatewayUrl: String? = null,
+    isGroupChat: Boolean = false,
+    onClickBotChip: ((AgentSummary) -> Unit)? = null,
+    modifier: Modifier = Modifier
+) {
+    val blocks = remember(content) { RokBotMarkdownParser.parseBlocks(content) }
+    RokBotMarkdownBlocks(
+        blocks = blocks,
+        textColor = textColor,
+        isStreaming = isStreaming,
+        entryId = entryId,
+        allAgents = allAgents,
+        gatewayUrl = gatewayUrl,
+        isGroupChat = isGroupChat,
+        onClickBotChip = onClickBotChip,
+        modifier = modifier
+    )
+}
+
+internal fun computeProseElementTopSpacingDp(prev: ProseElement?, current: ProseElement): Int {
+    if (prev == null) return 0
+    return when {
+        current is ProseElement.Heading -> if (current.level <= 3) 12 else 10
+        prev is ProseElement.Heading -> 6
+        (prev is ProseElement.BulletItem && current is ProseElement.BulletItem) ||
+            (prev is ProseElement.OrderedItem && current is ProseElement.OrderedItem) -> 4
+        prev is ProseElement.Paragraph || current is ProseElement.Paragraph -> 12
+        else -> 8
+    }
+}
+
+@Composable
+fun RokBotMarkdownBlocks(
+    blocks: List<MarkdownBlock>,
+    textColor: Color,
+    isStreaming: Boolean = false,
+    entryId: String = "",
+    allAgents: List<AgentSummary> = emptyList(),
+    gatewayUrl: String? = null,
+    isGroupChat: Boolean = false,
+    onClickBotChip: ((AgentSummary) -> Unit)? = null,
+    wrapContentWidth: Boolean = false,
+    modifier: Modifier = Modifier
+) {
+    val colors = RokBotPalette
+    val sand = RokBotSandTokens
+    val findHighlights = LocalChatFindHighlights.current
+    val findQuery = findHighlights.query.trim()
+    val isActiveFindEntry = entryId.isNotBlank() && findHighlights.activeEntryId == entryId
+    val widthMod: Modifier = if (wrapContentWidth) Modifier else Modifier.fillMaxWidth()
+
+    Column(
+        modifier = if (wrapContentWidth) modifier else modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        blocks.forEachIndexed { idx, block ->
+            val isLast = idx == blocks.lastIndex
+            when (block) {
+                is MarkdownBlock.Prose -> {
+                    val proseText = block.markdown
+                    val elements = remember(proseText) { RokBotMarkdownParser.parseProseElements(proseText) }
+                    Column(modifier = widthMod) {
+                        elements.forEachIndexed { elIdx, el ->
+                            val prevEl = if (elIdx > 0) elements[elIdx - 1] else null
+                            val topGap = computeProseElementTopSpacingDp(prevEl, el).dp
+                            when (el) {
+                                is ProseElement.Heading -> {
+                                    val hStyle = when {
+                                        el.level <= 3 -> SandChatType.h1ToH3(textColor)
+                                        el.level == 4 -> SandChatType.h4(textColor)
+                                        else -> SandChatType.h5ToH6(textColor)
+                                    }
+                                    SandRichInlineText(
+                                        raw = el.text,
+                                        style = hStyle,
+                                        textColor = textColor,
+                                        allAgents = allAgents,
+                                        gatewayUrl = gatewayUrl,
+                                        findQuery = findQuery,
+                                        isActiveFindEntry = isActiveFindEntry,
+                                        activeOccurrenceIndex = findHighlights.activeOccurrenceIndex,
+                                        onClickBotChip = onClickBotChip,
+                                        modifier = widthMod.padding(top = topGap)
+                                    )
+                                }
+                                is ProseElement.BulletItem -> {
+                                    Row(
+                                        modifier = widthMod
+                                            .padding(start = (el.indentLevel * 14).dp, top = topGap),
+                                        verticalAlignment = Alignment.Top
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .padding(top = 8.dp, end = 9.dp)
+                                                .size(5.dp)
+                                                .clip(CircleShape)
+                                                .background(sand.textTertiary)
+                                        )
+                                        SandRichInlineText(
+                                            raw = el.text,
+                                            style = SandChatType.body(textColor),
+                                            textColor = textColor,
+                                            allAgents = allAgents,
+                                            gatewayUrl = gatewayUrl,
+                                            findQuery = findQuery,
+                                            isActiveFindEntry = isActiveFindEntry,
+                                            activeOccurrenceIndex = findHighlights.activeOccurrenceIndex,
+                                            onClickBotChip = onClickBotChip,
+                                            modifier = Modifier.weight(1f, fill = !wrapContentWidth)
+                                        )
+                                    }
+                                }
+                                is ProseElement.OrderedItem -> {
+                                    Row(
+                                        modifier = widthMod
+                                            .padding(start = (el.indentLevel * 14).dp, top = topGap),
+                                        verticalAlignment = Alignment.Top
+                                    ) {
+                                        Text(
+                                            text = el.marker,
+                                            style = SandChatType.body(sand.textTertiary).copy(
+                                                fontSize = 15.sp,
+                                                fontFeatureSettings = "tnum"
+                                            ),
+                                            modifier = Modifier.padding(end = 8.dp)
+                                        )
+                                        SandRichInlineText(
+                                            raw = el.text,
+                                            style = SandChatType.body(textColor),
+                                            textColor = textColor,
+                                            allAgents = allAgents,
+                                            gatewayUrl = gatewayUrl,
+                                            findQuery = findQuery,
+                                            isActiveFindEntry = isActiveFindEntry,
+                                            activeOccurrenceIndex = findHighlights.activeOccurrenceIndex,
+                                            onClickBotChip = onClickBotChip,
+                                            modifier = Modifier.weight(1f, fill = !wrapContentWidth)
+                                        )
+                                    }
+                                }
+                                is ProseElement.Paragraph -> {
+                                    SandRichInlineText(
+                                        raw = el.text,
+                                        style = SandChatType.body(textColor),
+                                        textColor = textColor,
+                                        allAgents = allAgents,
+                                        gatewayUrl = gatewayUrl,
+                                        findQuery = findQuery,
+                                        isActiveFindEntry = isActiveFindEntry,
+                                        activeOccurrenceIndex = findHighlights.activeOccurrenceIndex,
+                                        onClickBotChip = onClickBotChip,
+                                        modifier = widthMod.padding(top = topGap)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                is MarkdownBlock.CodeBlock -> {
+                    if (block.isClosed && block.lang.equals("mermaid", ignoreCase = true) && block.code.isNotBlank()) {
+                        MermaidDiagramCard(code = block.code)
+                    } else {
+                        CodeBlockCard(
+                            lang = block.lang,
+                            code = block.code,
+                            findQuery = findQuery,
+                            isActiveFindEntry = isActiveFindEntry,
+                            activeOccurrenceIndex = findHighlights.activeOccurrenceIndex
+                        )
+                    }
+                }
+
+                is MarkdownBlock.Table -> {
+                    StandaloneTableCard(
+                        table = block,
+                        textColor = textColor,
+                        allAgents = allAgents,
+                        gatewayUrl = gatewayUrl,
+                        onClickBotChip = onClickBotChip,
+                        findQuery = findQuery,
+                        isActiveFindEntry = isActiveFindEntry,
+                        activeOccurrenceIndex = findHighlights.activeOccurrenceIndex
+                    )
+                }
+
+                is MarkdownBlock.Blockquote -> {
+                    BlockquoteCard(
+                        lines = block.lines,
+                        textColor = textColor,
+                        allAgents = allAgents,
+                        gatewayUrl = gatewayUrl,
+                        findQuery = findQuery,
+                        isActiveFindEntry = isActiveFindEntry,
+                        activeOccurrenceIndex = findHighlights.activeOccurrenceIndex,
+                        onClickBotChip = onClickBotChip
+                    )
+                }
+
+                is MarkdownBlock.TaskList -> {
+                    TaskListCard(
+                        items = block.items,
+                        textColor = textColor,
+                        allAgents = allAgents,
+                        gatewayUrl = gatewayUrl,
+                        findQuery = findQuery,
+                        isActiveFindEntry = isActiveFindEntry,
+                        activeOccurrenceIndex = findHighlights.activeOccurrenceIndex,
+                        onClickBotChip = onClickBotChip
+                    )
+                }
+
+                is MarkdownBlock.MathBlock -> {
+                    DisplayMathCard(expression = block.expression, textColor = textColor)
+                }
+
+                is MarkdownBlock.ThinkingBlock -> {
+                    ThinkingAccordionCard(
+                        content = block.content,
+                        isStreaming = isStreaming && isLast && !block.isClosed
+                    )
+                }
+
+                is MarkdownBlock.ThematicBreak -> {
+                    HorizontalDivider(
+                        thickness = RokBotSize.divider,
+                        color = sand.strokeSoft,
+                        modifier = Modifier.padding(vertical = 2.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+internal data class MentionTarget(
+    val id: String,
+    val display: String,
+    val agent: AgentSummary?,
+    val isEveryone: Boolean
+)
+
+internal data class LinkFaviconTarget(
+    val id: String,
+    val url: String
+)
+
+internal data class SkillChipIconTarget(
+    val id: String,
+    val url: String,
+    val target: SkillLinkTarget
+)
+
+private fun Char.isAsciiAlnum(): Boolean =
+    (this in 'a'..'z') || (this in 'A'..'Z') || (this in '0'..'9')
+
+/**
+ * Renders inline Markdown + lightweight 15.dp avatar + \u2060 + medium-weight Bot mentions
+ * (stripping leading `@` on resolved mentions, no heavy bordered pill box) + inline skill chips
+ * (`sand-workflow:` / `sand-skill:`) + 18.dp link favicons + clickable Markdown links with
+ * long-press action sheets + plain 0.93x inline code + inline math + find-in-chat highlights.
+ */
+@Composable
+fun SandRichInlineText(
+    raw: String,
+    style: TextStyle,
+    textColor: Color,
+    allAgents: List<AgentSummary> = emptyList(),
+    gatewayUrl: String? = null,
+    findQuery: String = "",
+    isActiveFindEntry: Boolean = false,
+    activeOccurrenceIndex: Int = 0,
+    onClickBotChip: ((AgentSummary) -> Unit)? = null,
+    isUserBubble: Boolean = false,
+    includeFavicons: Boolean = true,
+    modifier: Modifier = Modifier
+) {
+    val colors = RokBotPalette
+    val sand = RokBotSandTokens
+    val context = LocalContext.current
+    val view = LocalView.current
+    val inAppLinkHandler = LocalInAppLinkHandler.current
+    val linkLongPressHandler = LocalLinkLongPressHandler.current
+    val suppressBubbleLongPress = LocalSuppressBubbleLongPress.current
+    val currentInAppLinkHandler by rememberUpdatedState(inAppLinkHandler)
+    val currentLinkLongPressHandler by rememberUpdatedState(linkLongPressHandler)
+    val currentOnClickBotChip by rememberUpdatedState(onClickBotChip)
+    val density = LocalDensity.current
+
+    var textLayoutResult by remember { mutableStateOf<TextLayoutResult?>(null) }
+    var longPressedLink by remember { mutableStateOf<MarkdownLinkTarget?>(null) }
+
+    val linkColor = textColor
+    val inlineCodeSize = (style.fontSize.value * 0.93f).sp
+    val needsMentionOrLinkLookup = remember(raw) {
+        raw.indexOf('@') >= 0 || raw.contains("://") || raw.contains("sand-")
+    }
+    val mentionLookup = remember(if (needsMentionOrLinkLookup) allAgents else emptyList()) {
+        if (needsMentionOrLinkLookup) AgentMentionLookup.fromAgents(allAgents) else AgentMentionLookup.EMPTY
+    }
+
+    val openExternalOrInApp: (String) -> Unit = { url ->
+        val handledInApp = currentInAppLinkHandler?.invoke(url) == true
+        if (!handledInApp) {
+            val parsedUri = runCatching { Uri.parse(url) }.getOrNull()
+            val opened = parsedUri != null && runCatching {
+                context.startActivity(
+                    Intent(Intent.ACTION_VIEW, parsedUri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                )
+            }.isSuccess
+            if (!opened) {
+                Toast.makeText(
+                    context,
+                    if (java.util.Locale.getDefault().language.startsWith("zh")) "无法打开链接" else "Unable to open link",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+    }
+
+    val built = remember(
+        raw, textColor, linkColor, inlineCodeSize, mentionLookup, colors.isDark,
+        findQuery, isActiveFindEntry, activeOccurrenceIndex, isUserBubble, includeFavicons
+    ) {
+        val localMentions = LinkedHashMap<String, MentionTarget>()
+        val localFavicons = LinkedHashMap<String, LinkFaviconTarget>()
+        val localSkillIcons = LinkedHashMap<String, SkillChipIconTarget>()
+        val base = buildInlineAnnotatedString(
+            raw = raw,
+            textColor = textColor,
+            linkColor = linkColor,
+            inlineCodeSize = inlineCodeSize,
+            mentionLookup = mentionLookup,
+            isDark = colors.isDark,
+            isUserBubble = isUserBubble,
+            includeFavicons = includeFavicons,
+            outTargets = localMentions,
+            outFavicons = localFavicons,
+            outSkillIcons = localSkillIcons,
+            onOpenUrl = openExternalOrInApp,
+            onClickBotChip = { bot ->
+                val cb = currentOnClickBotChip
+                if (cb != null) {
+                    cb(bot)
+                } else {
+                    currentInAppLinkHandler?.invoke("rokbot-local://agent/${Uri.encode(bot.id)}")
+                }
+            }
+        )
+        val highlighted = if (findQuery.isNotEmpty()) {
+            applyFindHighlights(base, findQuery, isActiveFindEntry, activeOccurrenceIndex)
+        } else base
+        arrayOf(highlighted, localMentions, localFavicons, localSkillIcons)
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    val annotated = built[0] as AnnotatedString
+    @Suppress("UNCHECKED_CAST")
+    val mentionTargets = built[1] as Map<String, MentionTarget>
+    @Suppress("UNCHECKED_CAST")
+    val faviconTargets = built[2] as Map<String, LinkFaviconTarget>
+    @Suppress("UNCHECKED_CAST")
+    val skillIconTargets = built[3] as Map<String, SkillChipIconTarget>
+
+    val inlineContent = remember(mentionTargets, faviconTargets, skillIconTargets, allAgents, gatewayUrl, colors.isDark, isUserBubble, textColor) {
+        val map = LinkedHashMap<String, InlineTextContent>()
+        val avatarSideSp = with(density) { 15.dp.toSp() }
+        mentionTargets.forEach { (key, target) ->
+            map[key] = InlineTextContent(
+                Placeholder(
+                    width = avatarSideSp,
+                    height = avatarSideSp,
+                    placeholderVerticalAlign = PlaceholderVerticalAlign.Center
+                )
+            ) {
+                InlineBotAvatarView(
+                    target = target,
+                    allAgents = allAgents,
+                    gatewayUrl = gatewayUrl,
+                    isUserBubble = isUserBubble,
+                    bubbleTextColor = textColor,
+                    onClick = {
+                        target.agent?.let { bot ->
+                            val cb = currentOnClickBotChip
+                            if (cb != null) {
+                                cb(bot)
+                            } else {
+                                currentInAppLinkHandler?.invoke("rokbot-local://agent/${Uri.encode(bot.id)}")
+                            }
+                        }
+                    }
+                )
+            }
+        }
+        val favWidthSp = with(density) { 23.dp.toSp() }
+        val favHeightSp = with(density) { 18.dp.toSp() }
+        faviconTargets.forEach { (key, fav) ->
+            map[key] = InlineTextContent(
+                Placeholder(
+                    width = favWidthSp,
+                    height = favHeightSp,
+                    placeholderVerticalAlign = PlaceholderVerticalAlign.Center
+                )
+            ) {
+                InlineLinkFaviconView(
+                    url = fav.url,
+                    isUserBubble = isUserBubble,
+                    bubbleTextColor = textColor,
+                    allAgents = allAgents,
+                    gatewayUrl = gatewayUrl,
+                    onClickBotChip = { bot ->
+                        val cb = currentOnClickBotChip
+                        if (cb != null) {
+                            cb(bot)
+                        } else {
+                            currentInAppLinkHandler?.invoke("rokbot-local://agent/${Uri.encode(bot.id)}")
+                        }
+                    },
+                    onOpenUrl = { openExternalOrInApp(fav.url) }
+                )
+            }
+        }
+        val skillWidthSp = with(density) { 18.dp.toSp() }
+        val skillHeightSp = with(density) { 16.dp.toSp() }
+        skillIconTargets.forEach { (key, skillTarget) ->
+            map[key] = InlineTextContent(
+                Placeholder(
+                    width = skillWidthSp,
+                    height = skillHeightSp,
+                    placeholderVerticalAlign = PlaceholderVerticalAlign.Center
+                )
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(end = 2.dp)
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(
+                            if (isUserBubble) textColor.copy(alpha = 0.16f)
+                            else colors.bgSurface2
+                        )
+                        .clickable { openExternalOrInApp(skillTarget.url) },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.AutoAwesome,
+                        contentDescription = null,
+                        tint = if (isUserBubble) textColor else colors.textPrimary.copy(alpha = 0.8f),
+                        modifier = Modifier.size(11.dp)
+                    )
+                }
+            }
+        }
+        map
+    }
+
+    val linkLongPressModifier = remember(annotated, suppressBubbleLongPress) {
+        if (annotated.getStringAnnotations(ROK_LINK_META_TAG, 0, annotated.length).isEmpty()) {
+            Modifier
+        } else {
+            Modifier.pointerInput(annotated) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                    val layout = textLayoutResult ?: return@awaitEachGesture
+                    val charOffset = layout.getOffsetForPosition(down.position).coerceIn(0, (annotated.length - 1).coerceAtLeast(0))
+                    val hit = annotated.getStringAnnotations(ROK_LINK_META_TAG, charOffset, charOffset).firstOrNull()
+                        ?: if (charOffset > 0) annotated.getStringAnnotations(ROK_LINK_META_TAG, charOffset - 1, charOffset - 1).firstOrNull() else null
+                    val target = hit?.item?.let(::decodeLinkMeta) ?: return@awaitEachGesture
+                    val touchSlop = viewConfiguration.touchSlop
+                    val timeoutMs = viewConfiguration.longPressTimeoutMillis
+                    var lifted = false
+                    var movedTooFar = false
+                    val timedOut = withTimeoutOrNull(timeoutMs) {
+                        while (true) {
+                            val event = awaitPointerEvent(PointerEventPass.Initial)
+                            val ch = event.changes.firstOrNull { it.id == down.id }
+                            if (ch == null || !ch.pressed) {
+                                lifted = true
+                                break
+                            }
+                            val dist = hypot(ch.position.x - down.position.x, ch.position.y - down.position.y)
+                            if (dist > touchSlop) {
+                                movedTooFar = true
+                                break
+                            }
+                        }
+                    } == null
+                    if (timedOut && !lifted && !movedTooFar) {
+                        suppressBubbleLongPress?.value = true
+                        try {
+                            RokBotHaptics.longPressTrigger(view)
+                            val cb = currentLinkLongPressHandler
+                            if (cb != null) {
+                                cb(target)
+                            } else {
+                                longPressedLink = target
+                            }
+                            while (true) {
+                                val event = awaitPointerEvent(PointerEventPass.Initial)
+                                event.changes.forEach { it.consume() }
+                                val ch = event.changes.firstOrNull { it.id == down.id }
+                                if (ch == null || !ch.pressed) break
+                            }
+                        } finally {
+                            suppressBubbleLongPress?.value = false
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Text(
+        text = annotated,
+        style = style,
+        inlineContent = inlineContent,
+        onTextLayout = { textLayoutResult = it },
+        modifier = modifier.then(linkLongPressModifier)
+    )
+
+    val activeSheetLink = longPressedLink
+    if (activeSheetLink != null) {
+        MarkdownLinkActionSheet(
+            target = activeSheetLink,
+            onDismiss = { longPressedLink = null },
+            onOpen = {
+                longPressedLink = null
+                openExternalOrInApp(activeSheetLink.url)
+            }
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun MarkdownLinkActionSheet(
+    target: MarkdownLinkTarget,
+    onDismiss: () -> Unit,
+    onOpen: () -> Unit
+) {
+    val colors = RokBotPalette
+    val context = LocalContext.current
+    val isZh = LocalIsChinese.current
+    val copyText: (String, String) -> Unit = { value, msg ->
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        cm?.setPrimaryClip(ClipData.newPlainText("RokBot", value))
+        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+        onDismiss()
+    }
+    val shareLink: () -> Unit = {
+        runCatching {
+            val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_TEXT, target.url)
+            }
+            context.startActivity(
+                Intent.createChooser(sendIntent, if (isZh) "分享链接" else "Share link")
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+        }
+        onDismiss()
+    }
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = colors.bgCard,
+        scrimColor = Color.Black.copy(alpha = 0.42f),
+        shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 16.dp)
+        ) {
+            Text(
+                text = target.label,
+                color = colors.textPrimary,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(horizontal = 4.dp)
+            )
+            Text(
+                text = target.url,
+                color = colors.textMuted,
+                fontSize = 12.sp,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(start = 4.dp, end = 4.dp, top = 2.dp, bottom = 10.dp)
+            )
+            HorizontalDivider(thickness = RokBotSize.divider, color = colors.borderSubtle)
+            Spacer(Modifier.height(4.dp))
+            when (target.kind) {
+                MarkdownLinkKind.WEB -> {
+                    LinkSheetActionRow(Icons.Rounded.OpenInBrowser, tr("在浏览器中打开", "Open in browser"), onOpen)
+                    LinkSheetActionRow(Icons.Rounded.Link, tr("复制链接", "Copy link")) {
+                        copyText(target.url, if (isZh) "已复制链接" else "Link copied")
+                    }
+                    LinkSheetActionRow(Icons.Rounded.ContentCopy, tr("复制文字", "Copy text")) {
+                        copyText(target.label, if (isZh) "已复制文字" else "Text copied")
+                    }
+                    LinkSheetActionRow(Icons.Rounded.Share, tr("分享链接", "Share link"), shareLink)
+                }
+                MarkdownLinkKind.SKILL -> {
+                    LinkSheetActionRow(Icons.Rounded.AutoAwesome, tr("查看技能", "View skill"), onOpen)
+                    LinkSheetActionRow(Icons.Rounded.ContentCopy, tr("复制技能名称", "Copy skill name")) {
+                        copyText(target.label, if (isZh) "已复制技能名称" else "Skill name copied")
+                    }
+                    LinkSheetActionRow(Icons.Rounded.Link, tr("复制技能引用", "Copy skill reference")) {
+                        copyText("[${target.label}](${target.url})", if (isZh) "已复制技能引用" else "Skill reference copied")
+                    }
+                }
+                MarkdownLinkKind.BOT -> {
+                    LinkSheetActionRow(Icons.Rounded.ChatBubbleOutline, tr("打开对话", "Open chat"), onOpen)
+                    LinkSheetActionRow(Icons.Rounded.ContentCopy, tr("复制名称", "Copy name")) {
+                        copyText(target.label, if (isZh) "已复制名称" else "Name copied")
+                    }
+                }
+                MarkdownLinkKind.MESSAGE_JUMP -> {
+                    LinkSheetActionRow(Icons.Rounded.Forum, tr("跳转到消息", "Jump to message"), onOpen)
+                    LinkSheetActionRow(Icons.Rounded.Link, tr("复制引用", "Copy link")) {
+                        copyText(target.url, if (isZh) "已复制引用" else "Reference copied")
+                    }
+                }
+                MarkdownLinkKind.MAILTO_TEL, MarkdownLinkKind.IN_APP -> {
+                    LinkSheetActionRow(Icons.Rounded.OpenInBrowser, tr("打开", "Open"), onOpen)
+                    LinkSheetActionRow(Icons.Rounded.Link, tr("复制", "Copy")) {
+                        copyText(target.url, if (isZh) "已复制" else "Copied")
+                    }
+                    LinkSheetActionRow(Icons.Rounded.Share, tr("分享", "Share"), shareLink)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LinkSheetActionRow(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    onClick: () -> Unit
+) {
+    val colors = RokBotPalette
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(icon, contentDescription = null, tint = colors.textPrimary, modifier = Modifier.size(20.dp))
+        Spacer(Modifier.width(12.dp))
+        Text(text = label, color = colors.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+    }
+}
+
+@Composable
+private fun InlineBotAvatarView(
+    target: MentionTarget,
+    allAgents: List<AgentSummary>,
+    gatewayUrl: String?,
+    isUserBubble: Boolean,
+    bubbleTextColor: Color,
+    onClick: () -> Unit
+) {
+    val colors = RokBotPalette
+    val sand = RokBotSandTokens
+    val hue = target.agent?.let { BotHues.forAgent(it, colors.isDark) }
+    val chipInk = when {
+        isUserBubble -> bubbleTextColor
+        hue != null -> hue.strong
+        else -> sand.blueAccent
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .then(if (target.agent != null) Modifier.clickable(onClick = onClick) else Modifier),
+        contentAlignment = Alignment.Center
+    ) {
+        if (target.agent != null) {
+            AgentAvatar(
+                agent = target.agent,
+                allAgents = allAgents,
+                gatewayUrl = gatewayUrl,
+                size = 15.dp,
+                showRunningDot = false
+            )
+        } else {
+            Box(
+                modifier = Modifier
+                    .size(15.dp)
+                    .clip(CircleShape)
+                    .background(chipInk.copy(alpha = 0.16f)),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Groups,
+                    contentDescription = null,
+                    tint = chipInk,
+                    modifier = Modifier.size(10.dp)
+                )
+            }
+        }
+    }
+}
+
+private object InlineFaviconCache {
+    private val cache = java.util.concurrent.ConcurrentHashMap<String, java.util.Optional<ByteArray>>()
+    private val inflight = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.Deferred<ByteArray?>>()
+    private val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO)
+    private val iconLinkRegex = Regex(
+        """<link\b[^>]*rel\s*=\s*["']?[^"'>]*(?:icon|apple-touch-icon)[^"'>]*["']?[^>]*>""",
+        RegexOption.IGNORE_CASE
+    )
+    private val hrefAttrRegex = Regex("""href\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+
+    fun has(origin: String): Boolean = origin.isNotBlank() && cache.containsKey(origin)
+    fun peek(origin: String): ByteArray? = if (origin.isBlank()) null else cache[origin]?.orElse(null)
+
+    suspend fun fetch(origin: String, pageUrl: String): ByteArray? {
+        if (origin.isBlank()) return null
+        cache[origin]?.let { return it.orElse(null) }
+        val deferred = inflight.computeIfAbsent(origin) {
+            scope.async {
+                try {
+                    val bytes = downloadImageBytes("$origin/favicon.ico")
+                        ?: extractIconUrlFromHead(pageUrl)?.let { downloadImageBytes(it) }
+                    cache[origin] = java.util.Optional.ofNullable(bytes)
+                    bytes
+                } catch (_: Throwable) {
+                    cache[origin] = java.util.Optional.empty()
+                    null
+                } finally {
+                    inflight.remove(origin)
+                }
+            }
+        }
+        return deferred.await()
+    }
+
+    private fun isSafePublicHttpUrl(rawUrl: String): Boolean {
+        val uri = runCatching { java.net.URI.create(rawUrl) }.getOrNull() ?: return false
+        val scheme = uri.scheme?.lowercase().orEmpty()
+        if (scheme != "http" && scheme != "https") return false
+        val host = uri.host?.trim('[', ']')?.lowercase().orEmpty()
+        if (host.isBlank() || host == "localhost" || host == "127.0.0.1" || host == "::1") return false
+        if (host.startsWith("10.") || host.startsWith("192.168.") || host.startsWith("169.254.")) return false
+        return true
+    }
+
+    private fun downloadImageBytes(rawUrl: String): ByteArray? {
+        if (!isSafePublicHttpUrl(rawUrl)) return null
+        val conn = (java.net.URL(rawUrl).openConnection() as? java.net.HttpURLConnection) ?: return null
+        return try {
+            conn.instanceFollowRedirects = true
+            conn.connectTimeout = 3000
+            conn.readTimeout = 3000
+            conn.setRequestProperty("User-Agent", "Mozilla/5.0 RokBotFavicon/1.0")
+            if (conn.responseCode !in 200..299) return null
+            val ct = conn.contentType?.lowercase().orEmpty()
+            val isImage = ct.startsWith("image/") ||
+                (ct.contains("octet-stream") && rawUrl.substringBefore('?').lowercase().endsWith(".ico"))
+            if (!isImage) return null
+            val maxBytes = 128 * 1024
+            conn.inputStream.use { input ->
+                val out = java.io.ByteArrayOutputStream()
+                val buf = ByteArray(4096)
+                while (out.size() < maxBytes) {
+                    val n = input.read(buf, 0, minOf(buf.size, maxBytes - out.size()))
+                    if (n <= 0) break
+                    out.write(buf, 0, n)
+                }
+                out.toByteArray().takeIf { it.isNotEmpty() }
+            }
+        } catch (_: Throwable) {
+            null
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun extractIconUrlFromHead(pageUrl: String): String? {
+        if (!isSafePublicHttpUrl(pageUrl)) return null
+        val conn = (java.net.URL(pageUrl).openConnection() as? java.net.HttpURLConnection) ?: return null
+        return try {
+            conn.instanceFollowRedirects = true
+            conn.connectTimeout = 3000
+            conn.readTimeout = 3000
+            conn.setRequestProperty("User-Agent", "Mozilla/5.0 RokBotFavicon/1.0")
+            if (conn.responseCode !in 200..299) return null
+            val ct = conn.contentType?.lowercase().orEmpty()
+            if (ct.isNotBlank() && !ct.contains("html")) return null
+            val html = conn.inputStream.use { input ->
+                val buf = ByteArray(32 * 1024)
+                var read = 0
+                while (read < buf.size) {
+                    val n = input.read(buf, read, buf.size - read)
+                    if (n <= 0) break
+                    read += n
+                }
+                String(buf, 0, read, Charsets.UTF_8)
+            }
+            val match = iconLinkRegex.find(html) ?: return null
+            val href = hrefAttrRegex.find(match.value)?.groupValues?.getOrNull(1)?.trim() ?: return null
+            if (href.startsWith("data:") || href.startsWith("javascript:")) return null
+            runCatching { java.net.URL(java.net.URL(conn.url.toString()), href).toString() }.getOrNull()
+        } catch (_: Throwable) {
+            null
+        } finally {
+            conn.disconnect()
+        }
+    }
+}
+
+@Composable
+private fun InlineLinkFaviconView(
+    url: String,
+    isUserBubble: Boolean,
+    bubbleTextColor: Color,
+    allAgents: List<AgentSummary> = emptyList(),
+    gatewayUrl: String? = null,
+    onClickBotChip: ((AgentSummary) -> Unit)? = null,
+    onOpenUrl: (() -> Unit)? = null
+) {
+    val colors = RokBotPalette
+    val sand = RokBotSandTokens
+    val cleanUrl = url.trim()
+    val linkedAgentId = remember(cleanUrl) { extractAgentIdFromDeepLink(cleanUrl) }
+    val linkedBot = remember(linkedAgentId, allAgents) {
+        linkedAgentId?.let { id ->
+            allAgents.find { it.id == id } ?: AgentSummary(id = id, name = id)
+        }
+    }
+    val pathNoQuery = cleanUrl.substringBefore('?').substringBefore('#')
+    val lastSeg = pathNoQuery.substringAfterLast('/', "")
+    val ext = lastSeg.substringAfterLast('.', "").lowercase()
+    val isFileLink = ext in setOf(
+        "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "csv", "tsv",
+        "json", "jsonl", "md", "markdown", "txt", "log", "zip", "tar", "gz",
+        "html", "htm", "xml", "yaml", "yml", "py", "kt", "ts", "js",
+        "mp3", "wav", "m4a", "mp4", "mov", "png", "jpg", "jpeg", "webp"
+    )
+    val host = remember(cleanUrl) {
+        runCatching { Uri.parse(cleanUrl).host?.removePrefix("www.").orEmpty() }.getOrDefault("")
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(end = 5.dp)
+            .then(
+                when {
+                    linkedBot != null && onClickBotChip != null -> Modifier.clickable { onClickBotChip(linkedBot) }
+                    onOpenUrl != null -> Modifier.clickable { onOpenUrl() }
+                    else -> Modifier
+                }
+            ),
+        contentAlignment = Alignment.CenterStart
+    ) {
+        when {
+            linkedBot != null -> {
+                AgentAvatar(
+                    agent = linkedBot,
+                    allAgents = allAgents,
+                    gatewayUrl = gatewayUrl,
+                    size = 15.dp,
+                    showRunningDot = false
+                )
+            }
+            isInAppDeepLinkUrl(cleanUrl) -> {
+                Box(
+                    modifier = Modifier
+                        .size(17.dp)
+                        .clip(RoundedCornerShape(5.dp))
+                        .background(if (isUserBubble) bubbleTextColor.copy(alpha = 0.18f) else sand.blueAccent.copy(alpha = 0.14f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.AutoAwesome,
+                        contentDescription = null,
+                        tint = if (isUserBubble) bubbleTextColor else sand.blueAccent,
+                        modifier = Modifier.size(11.dp)
+                    )
+                }
+            }
+            isFileLink && lastSeg.isNotBlank() -> {
+                FileKindIcon(
+                    fileName = lastSeg,
+                    size = 18.dp
+                )
+            }
+            host.isNotBlank() -> {
+                val origin = remember(cleanUrl) {
+                    runCatching {
+                        val u = Uri.parse(cleanUrl)
+                        val sch = u.scheme?.lowercase().orEmpty()
+                        if ((sch == "http" || sch == "https") && !u.authority.isNullOrBlank()) "$sch://${u.authority}" else ""
+                    }.getOrDefault("")
+                }
+                var faviconBytes by remember(origin) { mutableStateOf(InlineFaviconCache.peek(origin)) }
+                LaunchedEffect(origin, cleanUrl) {
+                    if (origin.isNotBlank() && !InlineFaviconCache.has(origin)) {
+                        faviconBytes = InlineFaviconCache.fetch(origin, cleanUrl)
+                    }
+                }
+                Box(
+                    modifier = Modifier
+                        .size(18.dp)
+                        .clip(CircleShape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (faviconBytes != null) {
+                        AsyncImage(
+                            model = faviconBytes,
+                            contentDescription = null,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .clip(CircleShape)
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.Language,
+                            contentDescription = null,
+                            tint = if (isUserBubble) bubbleTextColor.copy(alpha = 0.80f) else sand.textTertiary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+            }
+            else -> {
+                Box(
+                    modifier = Modifier
+                        .size(17.dp)
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(if (isUserBubble) bubbleTextColor.copy(alpha = 0.16f) else colors.bgSurface2),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Language,
+                        contentDescription = null,
+                        tint = if (isUserBubble) bubbleTextColor else colors.textMuted,
+                        modifier = Modifier.size(11.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Recursive inline Markdown parser supporting nested `**bold *italic* \`code\` [link](url)**`,
+ * `__bold__`, `*italic*`, `_italic_`, `~~strike~~`, `` `code` ``, `$math$`,
+ * `[label](url)` + bare URLs with `18.dp` favicons, and `@bot` mentions with email-safe `![a-zA-Z0-9]` boundary.
+ */
+internal fun buildInlineAnnotatedString(
+    raw: String,
+    textColor: Color,
+    linkColor: Color,
+    inlineCodeSize: androidx.compose.ui.unit.TextUnit,
+    allAgents: List<AgentSummary>,
+    isDark: Boolean = false,
+    isUserBubble: Boolean = false,
+    includeFavicons: Boolean = false,
+    outTargets: MutableMap<String, MentionTarget>,
+    outFavicons: MutableMap<String, LinkFaviconTarget> = LinkedHashMap(),
+    outSkillIcons: MutableMap<String, SkillChipIconTarget> = LinkedHashMap(),
+    onOpenUrl: (String) -> Unit,
+    onClickBotChip: ((AgentSummary) -> Unit)? = null
+): AnnotatedString {
+    val needsLookup = raw.indexOf('@') >= 0 || raw.contains("://") || raw.contains("sand-")
+    val lookup = if (needsLookup) AgentMentionLookup.fromAgents(allAgents) else AgentMentionLookup.EMPTY
+    return buildInlineAnnotatedString(
+        raw = raw,
+        textColor = textColor,
+        linkColor = linkColor,
+        inlineCodeSize = inlineCodeSize,
+        mentionLookup = lookup,
+        isDark = isDark,
+        isUserBubble = isUserBubble,
+        includeFavicons = includeFavicons,
+        outTargets = outTargets,
+        outFavicons = outFavicons,
+        outSkillIcons = outSkillIcons,
+        onOpenUrl = onOpenUrl,
+        onClickBotChip = onClickBotChip
+    )
+}
+
+internal fun buildInlineAnnotatedString(
+    raw: String,
+    textColor: Color,
+    linkColor: Color,
+    inlineCodeSize: androidx.compose.ui.unit.TextUnit,
+    mentionLookup: AgentMentionLookup,
+    isDark: Boolean = false,
+    isUserBubble: Boolean = false,
+    includeFavicons: Boolean = false,
+    outTargets: MutableMap<String, MentionTarget>,
+    outFavicons: MutableMap<String, LinkFaviconTarget> = LinkedHashMap(),
+    outSkillIcons: MutableMap<String, SkillChipIconTarget> = LinkedHashMap(),
+    onOpenUrl: (String) -> Unit,
+    onClickBotChip: ((AgentSummary) -> Unit)? = null
+): AnnotatedString = buildAnnotatedString {
+    val hasAt = raw.indexOf('@') >= 0
+    val sortedAgentsByNameLen = if (hasAt) mentionLookup.sortedByNameLen else emptyList()
+
+    var mentionCounter = 0
+    var faviconCounter = 0
+    var skillCounter = 0
+
+    fun findClosingDelim(src: String, start: Int, end: Int, delim: String, requireWordBoundary: Boolean = false): Int {
+        var idx = start
+        while (idx <= end - delim.length) {
+            if (src[idx] == '\\' && idx + 1 < end) {
+                idx += 2
+                continue
+            }
+            if (src[idx] == '`') {
+                val codeEnd = src.indexOf('`', idx + 1)
+                if (codeEnd in (idx + 1) until end) {
+                    idx = codeEnd + 1
+                    continue
+                }
+            }
+            if (src.startsWith(delim, idx) && idx > start) {
+                if (delim.length == 1 && idx + 1 < end && src[idx + 1] == delim[0]) {
+                    idx += 2
+                    continue
+                }
+                val prev = src[idx - 1]
+                if (!prev.isWhitespace()) {
+                    if (!requireWordBoundary || idx + delim.length >= end || !src[idx + delim.length].isLetterOrDigit()) {
+                        return idx
+                    }
+                }
+            }
+            idx++
+        }
+        return -1
+    }
+
+    fun parseRange(start: Int, end: Int, baseStyle: SpanStyle, allowLinksAndFavicons: Boolean = true) {
+        val rangeHasAt = hasAt && raw.indexOf('@', start).let { it in start until end }
+        var i = start
+        var runStart = -1
+
+        fun flushPlain(upto: Int) {
+            if (runStart >= 0 && upto > runStart) {
+                withStyle(baseStyle) {
+                    append(raw, runStart, upto)
+                }
+                runStart = -1
+            }
+        }
+
+        while (i < end) {
+            // 0. Escaped punctuation
+            if (raw[i] == '\\' && i + 1 < end && raw[i + 1] in "*_`~[]()\\$") {
+                flushPlain(i)
+                withStyle(baseStyle) { append(raw[i + 1]) }
+                i += 2
+                continue
+            }
+
+            // 1. Markdown Link [label](url)
+            if (allowLinksAndFavicons && raw[i] == '[') {
+                val lm = MD_LINK_REGEX.matchAt(raw, i)
+                if (lm != null && lm.range.last < end) {
+                    flushPlain(i)
+                    val label = lm.groupValues[1]
+                    val url = lm.groupValues[2]
+                    val linkedAgentId = extractAgentIdFromDeepLink(url)
+                    if (linkedAgentId != null) {
+                        val cleanLabel = label.trim()
+                        val resolvedBot = mentionLookup.findById(linkedAgentId)?.toSummary()
+                            ?: (if (cleanLabel.isNotBlank()) mentionLookup.byNameLower[cleanLabel.lowercase()]?.toSummary() else null)
+                            ?: AgentSummary(id = linkedAgentId, name = cleanLabel.ifBlank { linkedAgentId })
+                        val key = "bot_link_${mentionCounter++}"
+                        val inkColor = if (isUserBubble) textColor else BotHues.forAgent(resolvedBot, isDark).strong
+                        outTargets[key] = MentionTarget(key, resolvedBot.name, resolvedBot, isEveryone = false)
+                        val metaIdx = pushStringAnnotation(ROK_LINK_META_TAG, encodeLinkMeta(MarkdownLinkKind.BOT, url, cleanLabel.ifBlank { resolvedBot.name }))
+                        appendInlineContent(id = key, alternateText = "\uFFFD")
+                        append('\u2060')
+                        withLink(
+                            LinkAnnotation.Clickable(
+                                tag = "bot:${resolvedBot.id}",
+                                styles = TextLinkStyles(
+                                    style = baseStyle.merge(
+                                        SpanStyle(
+                                            color = inkColor,
+                                            fontWeight = FontWeight.Medium
+                                        )
+                                    )
+                                ),
+                                linkInteractionListener = {
+                                    if (onClickBotChip != null) {
+                                        onClickBotChip.invoke(resolvedBot)
+                                    } else {
+                                        onOpenUrl(url)
+                                    }
+                                }
+                            )
+                        ) {
+                            val labelStart = lm.range.first + 1
+                            val labelEnd = labelStart + label.length
+                            parseRange(
+                                start = labelStart,
+                                end = labelEnd,
+                                baseStyle = baseStyle.merge(SpanStyle(color = inkColor, fontWeight = FontWeight.Medium)),
+                                allowLinksAndFavicons = false
+                            )
+                        }
+                        pop(metaIdx)
+                        i = lm.range.last + 1
+                        continue
+                    }
+                    val skillTarget = extractSkillLinkTarget(url)
+                    if (skillTarget != null) {
+                        val cleanLabel = label.trim().ifBlank { skillTarget.skillId }
+                        val skillKey = "skill_chip_${skillCounter++}"
+                        val skillBg = if (isUserBubble) textColor.copy(alpha = 0.16f) else Color(if (isDark) 0x33FFFFFF else 0x14000000)
+                        val skillInk = textColor
+                        outSkillIcons[skillKey] = SkillChipIconTarget(skillKey, url, skillTarget)
+                        val metaIdx = pushStringAnnotation(ROK_LINK_META_TAG, encodeLinkMeta(MarkdownLinkKind.SKILL, url, cleanLabel))
+                        appendInlineContent(id = skillKey, alternateText = "\uFFFD")
+                        append('\u2060')
+                        withLink(
+                            LinkAnnotation.Clickable(
+                                tag = "skill:$url",
+                                styles = TextLinkStyles(
+                                    style = baseStyle.merge(
+                                        SpanStyle(
+                                            color = skillInk,
+                                            background = skillBg,
+                                            fontWeight = FontWeight.Medium
+                                        )
+                                    )
+                                ),
+                                linkInteractionListener = { onOpenUrl(url) }
+                            )
+                        ) {
+                            val labelStart = lm.range.first + 1
+                            val labelEnd = labelStart + label.length
+                            parseRange(
+                                start = labelStart,
+                                end = labelEnd,
+                                baseStyle = baseStyle.merge(
+                                    SpanStyle(
+                                        color = skillInk,
+                                        background = skillBg,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                ),
+                                allowLinksAndFavicons = false
+                            )
+                        }
+                        pop(metaIdx)
+                        i = lm.range.last + 1
+                        continue
+                    }
+                    val isMailtoTel = isMailtoOrTelUrl(url)
+                    val isMsgJump = extractSandMessageId(url) != null
+                    val metaKind = classifyMarkdownLinkKind(url)
+                    val metaIdx = pushStringAnnotation(ROK_LINK_META_TAG, encodeLinkMeta(metaKind, url, label.trim().ifBlank { url }))
+                    if (includeFavicons && !isMailtoTel && !isMsgJump) {
+                        val favKey = "link_fav_${faviconCounter++}"
+                        outFavicons[favKey] = LinkFaviconTarget(favKey, url)
+                        appendInlineContent(id = favKey, alternateText = "\uFFFD")
+                        append('\u2060')
+                    }
+                    withLink(
+                        LinkAnnotation.Url(
+                            url = url,
+                            styles = TextLinkStyles(
+                                style = baseStyle.merge(
+                                    SpanStyle(
+                                        color = linkColor,
+                                        fontWeight = FontWeight.Medium,
+                                        textDecoration = TextDecoration.Underline
+                                    )
+                                )
+                            ),
+                            linkInteractionListener = { onOpenUrl(url) }
+                        )
+                    ) {
+                        val labelStart = lm.range.first + 1
+                        val labelEnd = labelStart + label.length
+                        parseRange(
+                            start = labelStart,
+                            end = labelEnd,
+                            baseStyle = baseStyle.merge(
+                                SpanStyle(
+                                    color = linkColor,
+                                    fontWeight = FontWeight.Medium,
+                                    textDecoration = TextDecoration.Underline
+                                )
+                            ),
+                            allowLinksAndFavicons = false
+                        )
+                    }
+                    pop(metaIdx)
+                    i = lm.range.last + 1
+                    continue
+                }
+            }
+
+            // 1.5 Bare URL (https://, http://, rokbot://, rokbot://, rokbot-local://, sand://, canvas://, sand-workflow:, sand-skill:, sand-msg:)
+            if (allowLinksAndFavicons &&
+                (raw[i] == 'h' || raw[i] == 'g' || raw[i] == 'r' || raw[i] == 's' || raw[i] == 'c' ||
+                    raw[i] == 'H' || raw[i] == 'G' || raw[i] == 'R' || raw[i] == 'S' || raw[i] == 'C') &&
+                (i == 0 || !raw[i - 1].isLetterOrDigit())
+            ) {
+                val bare = BARE_URL_REGEX.matchAt(raw, i)
+                if (bare != null && bare.range.first < end) {
+                    val bounded = bare.value.take((end - i).coerceAtLeast(0))
+                    val url = trimBareUrlPunctuation(bounded)
+                    if (url.isNotEmpty()) {
+                        flushPlain(i)
+                        val linkedAgentId = extractAgentIdFromDeepLink(url)
+                        if (linkedAgentId != null) {
+                            val resolvedBot = mentionLookup.findById(linkedAgentId)?.toSummary()
+                                ?: AgentSummary(id = linkedAgentId, name = linkedAgentId)
+                            val key = "bot_link_${mentionCounter++}"
+                            val inkColor = if (isUserBubble) textColor else BotHues.forAgent(resolvedBot, isDark).strong
+                            outTargets[key] = MentionTarget(key, resolvedBot.name, resolvedBot, isEveryone = false)
+                            val metaIdx = pushStringAnnotation(ROK_LINK_META_TAG, encodeLinkMeta(MarkdownLinkKind.BOT, url, resolvedBot.name))
+                            appendInlineContent(id = key, alternateText = "\uFFFD")
+                            append('\u2060')
+                            withLink(
+                                LinkAnnotation.Clickable(
+                                    tag = "bot:${resolvedBot.id}",
+                                    styles = TextLinkStyles(
+                                        style = baseStyle.merge(
+                                            SpanStyle(
+                                                color = inkColor,
+                                                fontWeight = FontWeight.Medium
+                                            )
+                                        )
+                                    ),
+                                    linkInteractionListener = {
+                                        if (onClickBotChip != null) {
+                                            onClickBotChip.invoke(resolvedBot)
+                                        } else {
+                                            onOpenUrl(url)
+                                        }
+                                    }
+                                )
+                            ) {
+                                withStyle(baseStyle.merge(SpanStyle(color = inkColor, fontWeight = FontWeight.Medium))) {
+                                    append(resolvedBot.name)
+                                }
+                            }
+                            pop(metaIdx)
+                            i += url.length
+                            continue
+                        }
+                        val skillTarget = extractSkillLinkTarget(url)
+                        if (skillTarget != null) {
+                            val skillKey = "skill_chip_${skillCounter++}"
+                            val skillBg = if (isUserBubble) textColor.copy(alpha = 0.16f) else Color(if (isDark) 0x33FFFFFF else 0x14000000)
+                            val skillInk = textColor
+                            outSkillIcons[skillKey] = SkillChipIconTarget(skillKey, url, skillTarget)
+                            val metaIdx = pushStringAnnotation(ROK_LINK_META_TAG, encodeLinkMeta(MarkdownLinkKind.SKILL, url, skillTarget.skillId))
+                            appendInlineContent(id = skillKey, alternateText = "\uFFFD")
+                            append('\u2060')
+                            withLink(
+                                LinkAnnotation.Clickable(
+                                    tag = "skill:$url",
+                                    styles = TextLinkStyles(
+                                        style = baseStyle.merge(
+                                            SpanStyle(
+                                                color = skillInk,
+                                                background = skillBg,
+                                                fontWeight = FontWeight.Medium
+                                            )
+                                        )
+                                    ),
+                                    linkInteractionListener = { onOpenUrl(url) }
+                                )
+                            ) {
+                                withStyle(baseStyle.merge(SpanStyle(color = skillInk, background = skillBg, fontWeight = FontWeight.Medium))) {
+                                    append(skillTarget.skillId)
+                                }
+                            }
+                            pop(metaIdx)
+                            i += url.length
+                            continue
+                        }
+                        val isMsgJump = extractSandMessageId(url) != null
+                        val metaIdx = pushStringAnnotation(ROK_LINK_META_TAG, encodeLinkMeta(classifyMarkdownLinkKind(url), url, url))
+                        if (includeFavicons && !isMsgJump) {
+                            val favKey = "link_fav_${faviconCounter++}"
+                            outFavicons[favKey] = LinkFaviconTarget(favKey, url)
+                            appendInlineContent(id = favKey, alternateText = "\uFFFD")
+                            append('\u2060')
+                        }
+                        withLink(
+                            LinkAnnotation.Url(
+                                url = url,
+                                styles = TextLinkStyles(
+                                    style = baseStyle.merge(
+                                        SpanStyle(
+                                            color = linkColor,
+                                            fontWeight = FontWeight.Medium,
+                                            textDecoration = TextDecoration.Underline
+                                        )
+                                    )
+                                ),
+                                linkInteractionListener = { onOpenUrl(url) }
+                            )
+                        ) {
+                            withStyle(
+                                baseStyle.merge(
+                                    SpanStyle(
+                                        color = linkColor,
+                                        fontWeight = FontWeight.Medium,
+                                        textDecoration = TextDecoration.Underline
+                                    )
+                                )
+                            ) {
+                                append(url)
+                            }
+                        }
+                        pop(metaIdx)
+                        i += url.length
+                        continue
+                    }
+                }
+            }
+
+            // 2. Bold **...** or __...__ (FontWeight.SemiBold, recursive inner spans)
+            if ((raw.startsWith("**", i) || raw.startsWith("__", i)) && i + 2 < end) {
+                val delim = raw.substring(i, i + 2)
+                if (!raw[i + 2].isWhitespace()) {
+                    val close = findClosingDelim(raw, i + 2, end, delim, requireWordBoundary = delim == "__")
+                    if (close > i + 2) {
+                        flushPlain(i)
+                        parseRange(
+                            start = i + 2,
+                            end = close,
+                            baseStyle = baseStyle.merge(SpanStyle(fontWeight = FontWeight.SemiBold, color = baseStyle.color)),
+                            allowLinksAndFavicons = allowLinksAndFavicons
+                        )
+                        i = close + 2
+                        continue
+                    }
+                }
+            }
+
+            // 3. Strikethrough ~~...~~ (recursive inner spans)
+            if (raw.startsWith("~~", i) && i + 2 < end && !raw[i + 2].isWhitespace()) {
+                val close = findClosingDelim(raw, i + 2, end, "~~")
+                if (close > i + 2) {
+                    flushPlain(i)
+                    parseRange(
+                        start = i + 2,
+                        end = close,
+                        baseStyle = baseStyle.merge(
+                            SpanStyle(
+                                textDecoration = TextDecoration.LineThrough,
+                                color = (if (baseStyle.color != Color.Unspecified) baseStyle.color else textColor).copy(alpha = 0.7f)
+                            )
+                        ),
+                        allowLinksAndFavicons = allowLinksAndFavicons
+                    )
+                    i = close + 2
+                    continue
+                }
+            }
+
+            // 4. Official 0.93x inline code (soft neutral pill, letterSpacing = 0)
+            if (raw[i] == '`') {
+                val codeEnd = raw.indexOf('`', i + 1)
+                if (codeEnd in (i + 1) until end) {
+                    flushPlain(i)
+                    val codeBg = if (isUserBubble) textColor.copy(alpha = 0.14f) else {
+                        if (isDark) Color.White.copy(alpha = 0.08f) else Color(0xFF000000).copy(alpha = 0.055f)
+                    }
+                    val codeFg = if (isUserBubble) textColor else {
+                        if (isDark) Color(0xFFD4D4D8) else Color(0xFF52525B)
+                    }
+                    withStyle(
+                        baseStyle.merge(
+                            SpanStyle(
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = inlineCodeSize,
+                                letterSpacing = 0.sp,
+                                color = codeFg,
+                                background = codeBg
+                            )
+                        )
+                    ) {
+                        append(raw.substring(i + 1, codeEnd))
+                    }
+                    i = codeEnd + 1
+                    continue
+                }
+            }
+
+            // 5. Inline Math $...$
+            if (raw[i] == '$' && i + 1 < end && !raw[i + 1].isWhitespace()) {
+                val match = INLINE_MATH_REGEX.matchAt(raw, i)
+                if (match != null && match.range.last < end) {
+                    flushPlain(i)
+                    val expr = prettifyMathExpression(match.groupValues[1])
+                    withStyle(
+                        baseStyle.merge(
+                            SpanStyle(
+                                fontFamily = FontFamily.Serif,
+                                fontStyle = FontStyle.Italic
+                            )
+                        )
+                    ) {
+                        append(expr)
+                    }
+                    i = match.range.last + 1
+                    continue
+                }
+            }
+
+            // 6. Italic *...* or _..._ (word-boundary guarded for _ so snake_case is preserved)
+            if ((raw[i] == '*' || raw[i] == '_') && i + 1 < end && !raw[i + 1].isWhitespace()) {
+                val ch = raw[i]
+                val validUnderscoreOpen = ch != '_' || i == 0 || !raw[i - 1].isLetterOrDigit()
+                if (validUnderscoreOpen && raw.getOrNull(i + 1) != ch) {
+                    val close = findClosingDelim(raw, i + 1, end, ch.toString(), requireWordBoundary = ch == '_')
+                    if (close > i + 1) {
+                        flushPlain(i)
+                        parseRange(
+                            start = i + 1,
+                            end = close,
+                            baseStyle = baseStyle.merge(SpanStyle(fontStyle = FontStyle.Italic)),
+                            allowLinksAndFavicons = allowLinksAndFavicons
+                        )
+                        i = close + 1
+                        continue
+                    }
+                }
+            }
+
+            // 7. Lightweight inline 15.dp avatar + \u2060 + medium-weight Bot name (no @, no pill box)
+            // Email-safe boundary check: ![a-zA-Z0-9] before @
+            if (rangeHasAt && raw[i] == '@' && (i == 0 || !raw[i - 1].isAsciiAlnum())) {
+                val afterAt = raw.substring(i + 1, end)
+                val nameEntry = sortedAgentsByNameLen.firstOrNull { ag ->
+                    afterAt.startsWith(ag.name, ignoreCase = true) &&
+                        (afterAt.length == ag.name.length || !afterAt[ag.name.length].isLetterOrDigit())
+                }
+                val nameMatch = nameEntry?.toSummary()
+                if (nameMatch != null) {
+                    flushPlain(i)
+                    val displayName = nameMatch.name
+                    val key = "bot_chip_${mentionCounter++}"
+                    val inkColor = when {
+                        isUserBubble -> textColor
+                        else -> BotHues.forAgent(nameMatch, isDark).strong
+                    }
+                    outTargets[key] = MentionTarget(key, displayName, nameMatch, isEveryone = false)
+                    appendInlineContent(id = key, alternateText = "\uFFFD")
+                    append('\u2060')
+                    withLink(
+                        LinkAnnotation.Clickable(
+                            tag = "bot:${nameMatch.id}",
+                            styles = TextLinkStyles(
+                                style = baseStyle.merge(
+                                    SpanStyle(
+                                        color = inkColor,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                )
+                            ),
+                            linkInteractionListener = { onClickBotChip?.invoke(nameMatch) }
+                        )
+                    ) {
+                        append(displayName)
+                    }
+                    i += 1 + nameMatch.name.length
+                    continue
+                }
+                val tokenMatch = MENTION_TOKEN_REGEX.matchAt(raw, i)
+                if (tokenMatch != null && tokenMatch.range.last < end) {
+                    val token = tokenMatch.value
+                    val handle = token.drop(1)
+                    val isEveryone = handle.equals("everyone", ignoreCase = true) ||
+                        handle.equals("all", ignoreCase = true) ||
+                        handle == "所有人"
+                    val matchedBot = if (!isEveryone) {
+                        mentionLookup.findByIdOrName(handle)?.toSummary()
+                    } else null
+                    if (isEveryone || matchedBot != null) {
+                        flushPlain(i)
+                        val displayName = matchedBot?.name?.takeIf { it.isNotBlank() } ?: handle
+                        val key = "bot_chip_${mentionCounter++}"
+                        val inkColor = when {
+                            isUserBubble -> textColor
+                            matchedBot != null -> BotHues.forAgent(matchedBot, isDark).strong
+                            else -> linkColor
+                        }
+                        outTargets[key] = MentionTarget(key, displayName, matchedBot, isEveryone = isEveryone)
+                        appendInlineContent(id = key, alternateText = "\uFFFD")
+                        append('\u2060')
+                        if (matchedBot != null) {
+                            withLink(
+                                LinkAnnotation.Clickable(
+                                    tag = "bot:${matchedBot.id}",
+                                    styles = TextLinkStyles(
+                                        style = baseStyle.merge(
+                                            SpanStyle(
+                                                color = inkColor,
+                                                fontWeight = FontWeight.Medium
+                                            )
+                                        )
+                                    ),
+                                    linkInteractionListener = { onClickBotChip?.invoke(matchedBot) }
+                                )
+                            ) {
+                                append(displayName)
+                            }
+                        } else {
+                            withStyle(baseStyle.merge(SpanStyle(color = inkColor, fontWeight = FontWeight.Medium))) {
+                                append(displayName)
+                            }
+                        }
+                        i = tokenMatch.range.last + 1
+                        continue
+                    }
+                }
+            }
+
+            if (runStart < 0) runStart = i
+            i++
+        }
+        flushPlain(end)
+    }
+
+    parseRange(0, raw.length, SpanStyle(color = textColor), allowLinksAndFavicons = true)
+}
+
+internal fun resolveCodeBlockControlHighlighted(enabled: Boolean): Boolean = enabled
+
+/**
+ * Minimal CodeBlock: quaternaryFill, r = 8.dp, NO header bar, NO border, 8v/12h pad,
+ * 14/20 textSecondary soft-wrapping + top-right 34x34.dp icon copy (no streaming cursor).
+ */
+@Composable
+private fun CodeBlockCard(
+    lang: String,
+    code: String,
+    findQuery: String = "",
+    isActiveFindEntry: Boolean = false,
+    activeOccurrenceIndex: Int = 0
+) {
+    val colors = RokBotPalette
+    val sand = RokBotSandTokens
+    val isZh = LocalIsChinese.current
+    val context = LocalContext.current
+    val haptics = rememberRokBotHaptics()
+    var copied by remember { mutableStateOf(false) }
+    var wordWrap by remember { mutableStateOf(true) }
+    var showLineNumbers by remember { mutableStateOf(false) }
+
+    LaunchedEffect(copied) {
+        if (copied) {
+            delay(1800L)
+            copied = false
+        }
+    }
+
+    val baseStyle = SandChatType.codeBlock(colors.textSecondary)
+    val highlighted = remember(code, lang, findQuery, isActiveFindEntry, activeOccurrenceIndex, colors.isDark, colors.textSecondary, showLineNumbers) {
+        val syntaxHighlighted = CodeHighlighter.highlight(code, lang, isDark = colors.isDark)
+        val baseAnnotated = if (findQuery.isNotEmpty()) {
+            applyFindHighlights(syntaxHighlighted, findQuery, isActiveFindEntry, activeOccurrenceIndex)
+        } else {
+            syntaxHighlighted
+        }
+        if (showLineNumbers) {
+            prependCodeLineNumbers(baseAnnotated, colors.textMuted)
+        } else {
+            baseAnnotated
+        }
+    }
+
+    val normLang = remember(lang) { lang.trim().lowercase() }
+    val supportsPreview = remember(normLang, code) {
+        (normLang == "html" || normLang == "htm" || normLang == "svg") && code.isNotBlank()
+    }
+    var showPreviewDialog by remember { mutableStateOf(false) }
+    val hScrollState = rememberScrollState()
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .background(sand.quaternaryFill)
+    ) {
+        // Compact Code Header bar with language label, Wrap, # (line numbers), optional Preview, and Copy
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 12.dp, end = 6.dp, top = 5.dp, bottom = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Text(
+                text = normLang.ifBlank { "code" },
+                color = colors.textMuted,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                modifier = Modifier.weight(1f)
+            )
+            Surface(
+                onClick = {
+                    haptics.tick()
+                    showLineNumbers = !showLineNumbers
+                },
+                shape = RoundedCornerShape(RokBotRadius.pill),
+                color = if (resolveCodeBlockControlHighlighted(showLineNumbers)) colors.blueAccent.copy(alpha = 0.16f) else Color.Transparent,
+                border = BorderStroke(0.6.dp, if (resolveCodeBlockControlHighlighted(showLineNumbers)) colors.blueAccent.copy(alpha = 0.45f) else sand.strokeSoft)
+            ) {
+                Text(
+                    text = "#",
+                    color = if (resolveCodeBlockControlHighlighted(showLineNumbers)) colors.blueAccent else colors.textSecondary,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                )
+            }
+            Surface(
+                onClick = {
+                    haptics.tick()
+                    wordWrap = !wordWrap
+                },
+                shape = RoundedCornerShape(RokBotRadius.pill),
+                color = if (resolveCodeBlockControlHighlighted(wordWrap)) colors.blueAccent.copy(alpha = 0.16f) else Color.Transparent,
+                border = BorderStroke(0.6.dp, if (resolveCodeBlockControlHighlighted(wordWrap)) colors.blueAccent.copy(alpha = 0.45f) else sand.strokeSoft)
+            ) {
+                Text(
+                    text = tr("换行", "Wrap"),
+                    color = if (resolveCodeBlockControlHighlighted(wordWrap)) colors.blueAccent else colors.textSecondary,
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                )
+            }
+            if (supportsPreview) {
+                Surface(
+                    onClick = {
+                        haptics.tick()
+                        showPreviewDialog = true
+                    },
+                    shape = RoundedCornerShape(RokBotRadius.pill),
+                    color = colors.bgCard.copy(alpha = 0.88f),
+                    border = BorderStroke(0.6.dp, sand.strokeSoft)
+                ) {
+                    Text(
+                        text = tr("预览", "Preview"),
+                        color = colors.blueAccent,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                    )
+                }
+            }
+            Box(
+                modifier = Modifier
+                    .size(28.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable {
+                        haptics.tick()
+                        copyToClipboard(context, code)
+                        copied = true
+                        Toast.makeText(context, if (isZh) "已复制" else "Copied", Toast.LENGTH_SHORT).show()
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                AnimatedContent(targetState = copied, label = "code_copy_icon") { isCopied ->
+                    Icon(
+                        imageVector = if (isCopied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+                        contentDescription = "Copy code",
+                        tint = if (isCopied) colors.success else colors.textSecondary,
+                        modifier = Modifier.size(15.dp)
+                    )
+                }
+            }
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .then(if (wordWrap) Modifier else Modifier.horizontalScroll(hScrollState))
+        ) {
+            Text(
+                text = highlighted,
+                style = baseStyle,
+                softWrap = wordWrap,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 10.dp)
+            )
+        }
+    }
+
+    if (showPreviewDialog) {
+        SandboxedHtmlSvgPreviewDialog(
+            code = code,
+            isSvg = normLang == "svg",
+            onDismiss = { showPreviewDialog = false }
+        )
+    }
+}
+
+internal fun formatCodeWithLineNumbers(code: String): String {
+    val lines = code.split('\n')
+    val width = lines.size.toString().length.coerceAtLeast(2)
+    return lines.mapIndexed { idx, line ->
+        "${(idx + 1).toString().padStart(width)} | $line"
+    }.joinToString("\n")
+}
+
+private fun prependCodeLineNumbers(
+    highlighted: androidx.compose.ui.text.AnnotatedString,
+    gutterColor: Color
+): androidx.compose.ui.text.AnnotatedString {
+    val raw = highlighted.text
+    val lineStarts = buildList {
+        add(0)
+        raw.forEachIndexed { idx, ch ->
+            if (ch == '\n') add(idx + 1)
+        }
+    }
+    val totalLines = lineStarts.size
+    val width = totalLines.toString().length.coerceAtLeast(2)
+    return androidx.compose.ui.text.buildAnnotatedString {
+        lineStarts.forEachIndexed { lineIdx, start ->
+            val end = if (lineIdx + 1 < lineStarts.size) lineStarts[lineIdx + 1] else raw.length
+            val prefix = "${(lineIdx + 1).toString().padStart(width)}  "
+            pushStyle(androidx.compose.ui.text.SpanStyle(color = gutterColor))
+            append(prefix)
+            pop()
+            append(highlighted.subSequence(start, end))
+        }
+    }
+}
+
+internal fun sanitizeUntrustedPreviewMarkup(raw: String): String {
+    if (raw.isBlank()) return ""
+    val dangerousBlockPatterns = listOf(
+        Regex("(?is)<script\\b[^>]*>.*?</script\\s*>"),
+        Regex("(?is)<foreignObject\\b[^>]*>.*?</foreignObject\\s*>"),
+        Regex("(?is)<iframe\\b[^>]*>.*?</iframe\\s*>"),
+        Regex("(?is)<object\\b[^>]*>.*?</object\\s*>"),
+        Regex("(?is)<embed\\b[^>]*>.*?</embed\\s*>")
+    )
+    val dangerousTagPattern = Regex("(?is)</?(?:script|foreignObject|iframe|object|embed|base|meta)\\b[^>]*>")
+    val eventHandlerPattern = Regex("""(?is)(?<=[\s</"'`])on[a-z0-9_-]+\s*=\s*(?:"[^"]*"|'[^']*'|`[^`]*`|[^\s>]+)""")
+    val fallbackEventPattern = Regex("(?i)\\bon[a-z0-9_-]+\\s*=")
+    val unsafeUriSchemePattern = Regex("(?i)\\b(?:javascript|vbscript)\\s*:")
+
+    var cleaned = raw
+    for (pass in 0 until 5) {
+        val before = cleaned
+        for (pat in dangerousBlockPatterns) {
+            cleaned = pat.replace(cleaned, "")
+        }
+        cleaned = dangerousTagPattern.replace(cleaned, "")
+        cleaned = eventHandlerPattern.replace(cleaned, "")
+        cleaned = fallbackEventPattern.replace(cleaned, "data-blocked-")
+        cleaned = unsafeUriSchemePattern.replace(cleaned, "blocked:")
+        if (cleaned == before) break
+    }
+    return cleaned
+}
+
+internal fun buildSandboxedPreviewHtml(code: String, isSvg: Boolean, isDark: Boolean): String {
+    val bg = if (isDark) "#141414" else "#FCFCFC"
+    val fg = if (isDark) "#F5F5F7" else "#141414"
+    val safeCode = sanitizeUntrustedPreviewMarkup(code)
+    val bodyContent = if (isSvg && !safeCode.contains("<html", ignoreCase = true)) {
+        """<div style="display:flex;justify-content:center;align-items:flex-start;padding:12px;">$safeCode</div>"""
+    } else {
+        safeCode
+    }
+    return """
+        <!DOCTYPE html>
+        <html>
+        <head>
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=4,user-scalable=yes">
+        <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:;">
+        <style>
+          html, body { margin:0; padding:12px; background:$bg; color:$fg; font-family:-apple-system, Roboto, sans-serif; }
+          svg, img { max-width:100%; height:auto; }
+        </style>
+        </head>
+        <body>$bodyContent</body>
+        </html>
+    """.trimIndent()
+}
+
+@Composable
+private fun SandboxedHtmlSvgPreviewDialog(
+    code: String,
+    isSvg: Boolean,
+    onDismiss: () -> Unit
+) {
+    val colors = RokBotPalette
+    val htmlDoc = remember(code, isSvg, colors.isDark) {
+        buildSandboxedPreviewHtml(code, isSvg, colors.isDark)
+    }
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)
+    ) {
+        BackHandler { onDismiss() }
+        Surface(
+            modifier = Modifier.fillMaxSize(),
+            color = colors.bgPaper
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .statusBarsPadding()
+                    .navigationBarsPadding()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    IconButton(onClick = onDismiss) {
+                        Icon(Icons.Rounded.Close, contentDescription = tr("关闭", "Close"), tint = colors.textPrimary)
+                    }
+                    Text(
+                        text = if (isSvg) tr("SVG 沙盒预览", "SVG Sandboxed Preview") else tr("HTML 沙盒预览", "HTML Sandboxed Preview"),
+                        color = colors.textPrimary,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                HorizontalDivider(thickness = RokBotSize.divider, color = colors.border)
+                AndroidView(
+                    factory = { ctx ->
+                        WebView(ctx).apply {
+                            setBackgroundColor(android.graphics.Color.TRANSPARENT)
+                            settings.apply {
+                                javaScriptEnabled = false
+                                setSupportMultipleWindows(false)
+                                allowFileAccess = false
+                                allowContentAccess = false
+                                domStorageEnabled = false
+                                builtInZoomControls = true
+                                displayZoomControls = false
+                                useWideViewPort = true
+                                loadWithOverviewMode = true
+                            }
+                            webViewClient = object : WebViewClient() {
+                                override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean = true
+                                override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
+                                    val url = request?.url?.toString().orEmpty()
+                                    if (url == "about:blank" || url.startsWith("data:")) return null
+                                    return WebResourceResponse("text/plain", "utf-8", null)
+                                }
+                            }
+                            loadDataWithBaseURL(null, htmlDoc, "text/html", "UTF-8", null)
+                        }
+                    },
+                    update = { wv ->
+                        val key = "${colors.isDark}:${isSvg}:${code.hashCode()}"
+                        if (wv.tag != key) {
+                            wv.tag = key
+                            wv.loadDataWithBaseURL(null, htmlDoc, "text/html", "UTF-8", null)
+                        }
+                    },
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Sandboxed offline SVG diagram card for completed ` ```mermaid ` code blocks + tap lightbox.
+ */
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+private fun MermaidDiagramCard(code: String) {
+    val colors = RokBotPalette
+    val sand = RokBotSandTokens
+    val haptics = rememberRokBotHaptics()
+    var showLightbox by remember { mutableStateOf(false) }
+
+    val htmlDoc = remember(code, colors.isDark) {
+        buildMermaidSvgHtml(code, isDark = colors.isDark)
+    }
+
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = sand.quaternaryFill,
+        border = BorderStroke(0.6.dp, sand.strokeSoft),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .clickable {
+                haptics.tick()
+                showLightbox = true
+            }
+    ) {
+        Box(modifier = Modifier.fillMaxWidth()) {
+            AndroidView(
+                factory = { ctx ->
+                    createSandboxedSvgWebView(ctx).apply {
+                        loadDataWithBaseURL("about:blank", htmlDoc, "text/html", "UTF-8", null)
+                    }
+                },
+                update = { wv ->
+                    val key = "${colors.isDark}:${code.hashCode()}"
+                    if (wv.tag != key) {
+                        wv.tag = key
+                        wv.loadDataWithBaseURL("about:blank", htmlDoc, "text/html", "UTF-8", null)
+                    }
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 140.dp, max = 260.dp)
+            )
+            Surface(
+                onClick = {
+                    haptics.tick()
+                    showLightbox = true
+                },
+                shape = CircleShape,
+                color = sand.bgCardOpaque.copy(alpha = 0.90f),
+                border = BorderStroke(0.5.dp, sand.strokeSoft),
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(8.dp)
+                    .size(28.dp)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.Rounded.OpenInFull,
+                        contentDescription = tr("放大图表", "Expand diagram"),
+                        tint = colors.textSecondary,
+                        modifier = Modifier.size(14.dp)
+                    )
+                }
+            }
+        }
+    }
+
+    if (showLightbox) {
+        MermaidLightboxDialog(
+            code = code,
+            htmlDoc = htmlDoc,
+            onDismiss = { showLightbox = false }
+        )
+    }
+}
+
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+private fun MermaidLightboxDialog(
+    code: String,
+    htmlDoc: String,
+    onDismiss: () -> Unit
+) {
+    val colors = RokBotPalette
+    val sand = RokBotSandTokens
+    val context = LocalContext.current
+    val isZh = LocalIsChinese.current
+    val haptics = rememberRokBotHaptics()
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)
+    ) {
+        BackHandler { onDismiss() }
+        Surface(modifier = Modifier.fillMaxSize(), color = colors.bgPaper) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .statusBarsPadding()
+                    .navigationBarsPadding()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    IconButton(onClick = onDismiss) {
+                        Icon(Icons.Rounded.Close, contentDescription = tr("关闭", "Close"), tint = colors.textPrimary)
+                    }
+                    Text(
+                        text = tr("流程图预览", "Diagram"),
+                        color = colors.textPrimary,
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(onClick = {
+                        haptics.tick()
+                        copyToClipboard(context, code)
+                        Toast.makeText(context, if (isZh) "已复制 Mermaid 源码" else "Copied Mermaid source", Toast.LENGTH_SHORT).show()
+                    }) {
+                        Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp), tint = colors.blueAccent)
+                        Spacer(Modifier.width(4.dp))
+                        Text(tr("复制源码", "Copy Source"), color = colors.blueAccent)
+                    }
+                }
+                HorizontalDivider(thickness = 0.6.dp, color = sand.strokeSoft)
+                AndroidView(
+                    factory = { ctx ->
+                        createSandboxedSvgWebView(ctx, zoomable = true).apply {
+                            loadDataWithBaseURL("about:blank", htmlDoc, "text/html", "UTF-8", null)
+                        }
+                    },
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                )
+            }
+        }
+    }
+}
+
+@SuppressLint("SetJavaScriptEnabled")
+private fun createSandboxedSvgWebView(context: android.content.Context, zoomable: Boolean = false): WebView {
+    return WebView(context).apply {
+        setBackgroundColor(android.graphics.Color.TRANSPARENT)
+        settings.javaScriptEnabled = true
+        settings.setSupportMultipleWindows(false)
+        settings.allowFileAccess = false
+        settings.allowContentAccess = false
+        settings.domStorageEnabled = false
+        settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+        settings.builtInZoomControls = zoomable
+        settings.displayZoomControls = false
+        settings.setSupportZoom(zoomable)
+        webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean = true
+            override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
+                val url = request?.url?.toString().orEmpty()
+                if (url.startsWith("about:") || url.startsWith("data:")) return null
+                return WebResourceResponse("text/plain", "UTF-8", ByteArrayInputStream(ByteArray(0)))
+            }
+        }
+    }
+}
+
+fun formatTableAsCsv(table: MarkdownBlock.Table): String {
+    fun escapeCsv(cell: String): String {
+        val clean = cell.replace("\r\n", " ").replace("\n", " ")
+        return if (clean.contains(',') || clean.contains('"')) {
+            "\"${clean.replace("\"", "\"\"")}\""
+        } else {
+            clean
+        }
+    }
+    return buildString {
+        if (table.headers.isNotEmpty()) {
+            appendLine(table.headers.joinToString(",") { escapeCsv(it) })
+        }
+        table.rows.forEach { row ->
+            appendLine(row.joinToString(",") { escapeCsv(it) })
+        }
+    }.trimEnd()
+}
+
+fun formatTableAsMarkdown(table: MarkdownBlock.Table): String {
+    val colCount = maxOf(table.headers.size, table.rows.maxOfOrNull { it.size } ?: 0).coerceAtLeast(1)
+    fun rowLine(cells: List<String>): String =
+        "| " + (0 until colCount).joinToString(" | ") { c -> cells.getOrElse(c) { "" }.replace("|", "\\|") } + " |"
+    val sepLine = "| " + (0 until colCount).joinToString(" | ") { c ->
+        when (table.alignments.getOrElse(c) { TableAlign.LEFT }) {
+            TableAlign.CENTER -> ":---:"
+            TableAlign.RIGHT -> "---:"
+            TableAlign.LEFT -> "---"
+        }
+    } + " |"
+    return buildString {
+        appendLine(rowLine(table.headers))
+        appendLine(sepLine)
+        table.rows.forEach { r -> appendLine(rowLine(r)) }
+    }.trimEnd()
+}
+
+fun formatFirstMarkdownTable(raw: String): String? {
+    val firstTable = RokBotMarkdownParser.parseBlocks(raw).filterIsInstance<MarkdownBlock.Table>().firstOrNull()
+        ?: return null
+    return formatTableAsCsv(firstTable)
+}
+
+fun formatFirstMarkdownTableAsMarkdown(raw: String): String? {
+    val firstTable = RokBotMarkdownParser.parseBlocks(raw).filterIsInstance<MarkdownBlock.Table>().firstOrNull()
+        ?: return null
+    return formatTableAsMarkdown(firstTable)
+}
+
+internal fun resolveTableColumnAlignment(table: MarkdownBlock.Table, colIdx: Int): TableAlign {
+    val explicit = table.explicitAlignments.getOrElse(colIdx) { false }
+    val declared = table.alignments.getOrElse(colIdx) { TableAlign.LEFT }
+    if (explicit) return declared
+    val bodyCells = table.rows.mapNotNull { r -> r.getOrNull(colIdx)?.trim()?.takeIf { it.isNotEmpty() } }
+    if (bodyCells.isNotEmpty() && bodyCells.all { NUMERIC_CELL_REGEX.matches(it) }) {
+        return TableAlign.RIGHT
+    }
+    return declared
+}
+
+/**
+ * Standalone TableCard rendered outside the assistant text bubble:
+ * - 20.dp continuous corner radius
+ * - Hairline strokeSoft rules, NO zebra striping
+ * - Full SandRichInlineText inside cells + auto right-aligned numeric columns
+ * - 26x4.dp bottom scroll track + minimal subtle expand trigger
+ * - Horizontal nested-scroll lock preventing chat/back swipe interception
+ */
+@Composable
+fun StandaloneTableCard(
+    table: MarkdownBlock.Table,
+    textColor: Color,
+    allAgents: List<AgentSummary> = emptyList(),
+    gatewayUrl: String? = null,
+    onClickBotChip: ((AgentSummary) -> Unit)? = null,
+    findQuery: String = "",
+    isActiveFindEntry: Boolean = false,
+    activeOccurrenceIndex: Int = 0,
+    modifier: Modifier = Modifier
+) {
+    val colors = RokBotPalette
+    val sand = RokBotSandTokens
+    val haptics = rememberRokBotHaptics()
+    val scrollState = rememberScrollState()
+    var showFullscreenReader by remember { mutableStateOf(false) }
+    val horizontalLock = LocalTableHorizontalDragLock.current
+    val colCount = maxOf(table.headers.size, table.rows.maxOfOrNull { it.size } ?: 0).coerceAtLeast(1)
+    val resolvedAlignments = remember(table) {
+        List(colCount) { c -> resolveTableColumnAlignment(table, c) }
+    }
+
+    val horizontalScrollSink = remember {
+        object : NestedScrollConnection {
+            override fun onPostScroll(
+                consumed: Offset,
+                available: Offset,
+                source: NestedScrollSource
+            ): Offset = Offset(x = available.x, y = 0f)
+
+            override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
+                return Velocity(x = available.x, y = 0f)
+            }
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose { horizontalLock?.value = false }
+    }
+
+    Surface(
+        shape = RoundedCornerShape(20.dp),
+        color = colors.bgPaper,
+        border = BorderStroke(0.6.dp, sand.strokeSoft),
+        modifier = modifier
+            .fillMaxWidth()
+            .pointerInput(Unit) {
+                val slop = viewConfiguration.touchSlop
+                awaitPointerEventScope {
+                    while (true) {
+                        val down = awaitPointerEvent(PointerEventPass.Initial)
+                        val primary = down.changes.firstOrNull { it.pressed } ?: continue
+                        val start = primary.position
+                        var lockedHere = false
+                        try {
+                            while (true) {
+                                val ev = awaitPointerEvent(PointerEventPass.Initial)
+                                val ch = ev.changes.firstOrNull { it.id == primary.id }
+                                if (ch == null || !ch.pressed) {
+                                    break
+                                }
+                                val dx = abs(ch.position.x - start.x)
+                                val dy = abs(ch.position.y - start.y)
+                                if (!lockedHere && dx > slop * 0.5f && dx >= dy) {
+                                    lockedHere = true
+                                    horizontalLock?.value = true
+                                }
+                            }
+                        } finally {
+                            if (lockedHere) horizontalLock?.value = false
+                        }
+                    }
+                }
+            }
+            .nestedScroll(horizontalScrollSink)
+    ) {
+        val context = LocalContext.current
+        val isZh = LocalIsChinese.current
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(sand.bgCard)
+        ) {
+            // Dedicated top utility bar above the header row (matching Web & iOS) so Copy CSV never overlaps columns
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End)
+            ) {
+                Surface(
+                    onClick = {
+                        haptics.tick()
+                        copyToClipboard(context, formatTableAsCsv(table))
+                        Toast.makeText(context, if (isZh) "已复制 CSV" else "Copied CSV", Toast.LENGTH_SHORT).show()
+                    },
+                    shape = CircleShape,
+                    color = sand.bgCardOpaque,
+                    border = BorderStroke(0.5.dp, sand.strokeSoft),
+                    modifier = Modifier.height(26.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.ContentCopy,
+                            contentDescription = tr("复制表格 CSV", "Copy CSV"),
+                            tint = sand.textTertiary,
+                            modifier = Modifier.size(11.dp)
+                        )
+                        Text(
+                            text = tr("复制 CSV", "Copy CSV"),
+                            color = sand.textTertiary,
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+                }
+                Surface(
+                    onClick = {
+                        haptics.tick()
+                        showFullscreenReader = true
+                    },
+                    shape = CircleShape,
+                    color = sand.bgCardOpaque,
+                    border = BorderStroke(0.5.dp, sand.strokeSoft),
+                    modifier = Modifier.size(26.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Rounded.OpenInFull,
+                            contentDescription = tr("全屏表格", "Expand table"),
+                            tint = sand.textTertiary,
+                            modifier = Modifier.size(13.dp)
+                        )
+                    }
+                }
+            }
+            HorizontalDivider(thickness = 0.6.dp, color = sand.strokeSoft)
+
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(scrollState)
+            ) {
+                Column(modifier = Modifier.width(IntrinsicSize.Max)) {
+                    // Header Row
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(IntrinsicSize.Min)
+                    ) {
+                        for (c in 0 until colCount) {
+                            if (c > 0) {
+                                VerticalDivider(thickness = 0.6.dp, color = sand.strokeSoft)
+                            }
+                            val align = resolvedAlignments[c]
+                            val cellText = table.headers.getOrElse(c) { "" }
+                            TableCellBox(
+                                rawText = cellText,
+                                textColor = textColor,
+                                isHeader = true,
+                                align = align,
+                                allAgents = allAgents,
+                                gatewayUrl = gatewayUrl,
+                                onClickBotChip = onClickBotChip,
+                                findQuery = findQuery,
+                                isActiveFindEntry = isActiveFindEntry,
+                                activeOccurrenceIndex = activeOccurrenceIndex
+                            )
+                        }
+                    }
+                    HorizontalDivider(thickness = 0.6.dp, color = sand.strokeSoft)
+
+                    // Body Rows (NO zebra striping!)
+                    table.rows.forEachIndexed { rIdx, row ->
+                        if (rIdx > 0) {
+                            HorizontalDivider(thickness = 0.6.dp, color = sand.strokeSoft)
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(IntrinsicSize.Min)
+                        ) {
+                            for (c in 0 until colCount) {
+                                if (c > 0) {
+                                    VerticalDivider(thickness = 0.6.dp, color = sand.strokeSoft)
+                                }
+                                val align = resolvedAlignments[c]
+                                val cellText = row.getOrElse(c) { "" }
+                                TableCellBox(
+                                    rawText = cellText,
+                                    textColor = textColor,
+                                    isHeader = false,
+                                    align = align,
+                                    allAgents = allAgents,
+                                    gatewayUrl = gatewayUrl,
+                                    onClickBotChip = onClickBotChip,
+                                    findQuery = findQuery,
+                                    isActiveFindEntry = isActiveFindEntry,
+                                    activeOccurrenceIndex = activeOccurrenceIndex
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            val showTableScrollTrack by remember(scrollState) {
+                derivedStateOf { scrollState.maxValue > 0 }
+            }
+            if (showTableScrollTrack) {
+                val trackWidthRef = remember { intArrayOf(0) }
+                val thumbW = 26.dp
+                val thumbWidthPx = with(LocalDensity.current) { thumbW.toPx() }
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                        .height(4.dp)
+                        .onSizeChanged { trackWidthRef[0] = it.width }
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .clip(RoundedCornerShape(2.dp))
+                            .background(sand.strokeSoft.copy(alpha = 0.5f))
+                    )
+                    Box(
+                        modifier = Modifier
+                            .offset {
+                                val maxVal = scrollState.maxValue
+                                val frac = if (maxVal > 0) (scrollState.value.toFloat() / maxVal.toFloat()).coerceIn(0f, 1f) else 0f
+                                val travelPx = (trackWidthRef[0] - thumbWidthPx).coerceAtLeast(0f)
+                                IntOffset((travelPx * frac).roundToInt(), 0)
+                            }
+                            .width(thumbW)
+                            .height(4.dp)
+                            .clip(RoundedCornerShape(2.dp))
+                            .background(sand.textTertiary)
+                    )
+                }
+            }
+        }
+    }
+
+    if (showFullscreenReader) {
+        FullscreenTableReaderDialog(
+            table = table,
+            textColor = textColor,
+            allAgents = allAgents,
+            gatewayUrl = gatewayUrl,
+            onClickBotChip = onClickBotChip,
+            onDismiss = { showFullscreenReader = false }
+        )
+    }
+}
+
+@Composable
+private fun FullscreenTableReaderDialog(
+    table: MarkdownBlock.Table,
+    textColor: Color,
+    allAgents: List<AgentSummary> = emptyList(),
+    gatewayUrl: String? = null,
+    onClickBotChip: ((AgentSummary) -> Unit)? = null,
+    onDismiss: () -> Unit
+) {
+    val colors = RokBotPalette
+    val sand = RokBotSandTokens
+    val context = LocalContext.current
+    val isZh = LocalIsChinese.current
+    val haptics = rememberRokBotHaptics()
+    val hScroll = rememberScrollState()
+    val vScroll = rememberScrollState()
+    val colCount = maxOf(table.headers.size, table.rows.maxOfOrNull { it.size } ?: 0).coerceAtLeast(1)
+    val resolvedAlignments = remember(table) {
+        List(colCount) { c -> resolveTableColumnAlignment(table, c) }
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)
+    ) {
+        BackHandler { onDismiss() }
+        Surface(
+            modifier = Modifier.fillMaxSize(),
+            color = colors.bgPaper
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .statusBarsPadding()
+                    .navigationBarsPadding()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    IconButton(onClick = onDismiss) {
+                        Icon(Icons.Rounded.Close, contentDescription = tr("关闭", "Close"), tint = colors.textPrimary)
+                    }
+                    Text(
+                        text = tr("表格视图", "Table Reader"),
+                        color = colors.textPrimary,
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(onClick = {
+                        haptics.tick()
+                        copyToClipboard(context, formatTableAsCsv(table))
+                        Toast.makeText(context, if (isZh) "已复制 CSV" else "Copied CSV", Toast.LENGTH_SHORT).show()
+                    }) {
+                        Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp), tint = colors.blueAccent)
+                        Spacer(Modifier.width(4.dp))
+                        Text(tr("复制 CSV", "Copy CSV"), color = colors.blueAccent)
+                    }
+                }
+                HorizontalDivider(thickness = 0.6.dp, color = sand.strokeSoft)
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .verticalScroll(vScroll)
+                        .horizontalScroll(hScroll)
+                        .padding(14.dp)
+                ) {
+                    SelectionContainer {
+                        Column(
+                            modifier = Modifier
+                                .width(IntrinsicSize.Max)
+                                .clip(RoundedCornerShape(20.dp))
+                                .background(sand.bgCard)
+                        ) {
+                            Row(modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
+                                for (c in 0 until colCount) {
+                                    if (c > 0) VerticalDivider(thickness = 0.6.dp, color = sand.strokeSoft)
+                                    TableCellBox(
+                                        rawText = table.headers.getOrElse(c) { "" },
+                                        textColor = textColor,
+                                        isHeader = true,
+                                        align = resolvedAlignments[c],
+                                        allAgents = allAgents,
+                                        gatewayUrl = gatewayUrl,
+                                        onClickBotChip = onClickBotChip
+                                    )
+                                }
+                            }
+                            HorizontalDivider(thickness = 0.6.dp, color = sand.strokeSoft)
+                            table.rows.forEachIndexed { rIdx, row ->
+                                if (rIdx > 0) HorizontalDivider(thickness = 0.6.dp, color = sand.strokeSoft)
+                                Row(modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
+                                    for (c in 0 until colCount) {
+                                        if (c > 0) VerticalDivider(thickness = 0.6.dp, color = sand.strokeSoft)
+                                        TableCellBox(
+                                            rawText = row.getOrElse(c) { "" },
+                                            textColor = textColor,
+                                            isHeader = false,
+                                            align = resolvedAlignments[c],
+                                            allAgents = allAgents,
+                                            gatewayUrl = gatewayUrl,
+                                            onClickBotChip = onClickBotChip
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TableCellBox(
+    rawText: String,
+    textColor: Color,
+    isHeader: Boolean,
+    align: TableAlign,
+    allAgents: List<AgentSummary> = emptyList(),
+    gatewayUrl: String? = null,
+    onClickBotChip: ((AgentSummary) -> Unit)? = null,
+    findQuery: String = "",
+    isActiveFindEntry: Boolean = false,
+    activeOccurrenceIndex: Int = 0
+) {
+    val textAlign = when (align) {
+        TableAlign.CENTER -> TextAlign.Center
+        TableAlign.RIGHT -> TextAlign.End
+        TableAlign.LEFT -> TextAlign.Start
+    }
+    val boxAlign = when (align) {
+        TableAlign.CENTER -> Alignment.Center
+        TableAlign.RIGHT -> Alignment.CenterEnd
+        TableAlign.LEFT -> Alignment.CenterStart
+    }
+    Box(
+        modifier = Modifier
+            .widthIn(min = 72.dp, max = if (isHeader) 248.dp else 240.dp)
+            .padding(horizontal = 12.dp, vertical = 9.dp),
+        contentAlignment = boxAlign
+    ) {
+        SandRichInlineText(
+            raw = rawText,
+            style = SandChatType.body(textColor).copy(
+                fontSize = 14.sp,
+                fontWeight = if (isHeader) FontWeight.SemiBold else FontWeight.Normal,
+                textAlign = textAlign,
+                lineHeight = 20.sp,
+                fontFeatureSettings = "tnum"
+            ),
+            textColor = textColor,
+            allAgents = allAgents,
+            gatewayUrl = gatewayUrl,
+            findQuery = findQuery,
+            isActiveFindEntry = isActiveFindEntry,
+            activeOccurrenceIndex = activeOccurrenceIndex,
+            onClickBotChip = onClickBotChip,
+            includeFavicons = true
+        )
+    }
+}
+
+/** Clean Blockquote: 2.dp rounded textTertiary vertical bar supporting nested BlockList/blocks. */
+@Composable
+private fun BlockquoteCard(
+    lines: List<String>,
+    textColor: Color,
+    allAgents: List<AgentSummary>,
+    gatewayUrl: String?,
+    findQuery: String,
+    isActiveFindEntry: Boolean,
+    activeOccurrenceIndex: Int,
+    onClickBotChip: ((AgentSummary) -> Unit)?
+) {
+    val sand = RokBotSandTokens
+    val joined = remember(lines) { lines.joinToString("\n") }
+    val innerBlocks = remember(joined) { RokBotMarkdownParser.parseBlocks(joined) }
+    val quoteInk = textColor.copy(alpha = 0.86f)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(IntrinsicSize.Min)
+            .padding(vertical = 2.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .width(2.dp)
+                .fillMaxHeight()
+                .clip(RoundedCornerShape(2.dp))
+                .background(sand.textTertiary)
+        )
+        Spacer(Modifier.width(10.dp))
+        RokBotMarkdownBlocks(
+            blocks = innerBlocks,
+            textColor = quoteInk,
+            isStreaming = false,
+            allAgents = allAgents,
+            gatewayUrl = gatewayUrl,
+            onClickBotChip = onClickBotChip,
+            modifier = Modifier.weight(1f)
+        )
+    }
+}
+
+@Composable
+private fun TaskListCard(
+    items: List<TaskItem>,
+    textColor: Color,
+    allAgents: List<AgentSummary>,
+    gatewayUrl: String?,
+    findQuery: String,
+    isActiveFindEntry: Boolean,
+    activeOccurrenceIndex: Int,
+    onClickBotChip: ((AgentSummary) -> Unit)?
+) {
+    val colors = RokBotPalette
+    val sand = RokBotSandTokens
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        items.forEach { task ->
+            val ink = if (task.checked) textColor.copy(alpha = 0.65f) else textColor
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = (task.indentLevel * 14).dp),
+                verticalAlignment = Alignment.Top,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(4.5.dp),
+                    color = if (task.checked) sand.blueAccent else Color.Transparent,
+                    border = BorderStroke(1.2.dp, if (task.checked) sand.blueAccent else colors.textMuted.copy(alpha = 0.6f)),
+                    modifier = Modifier
+                        .padding(top = 4.dp)
+                        .size(16.dp)
+                ) {
+                    if (task.checked) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Rounded.Check,
+                                contentDescription = null,
+                                tint = Color.White,
+                                modifier = Modifier.size(11.dp)
+                            )
+                        }
+                    }
+                }
+                SandRichInlineText(
+                    raw = task.text,
+                    style = SandChatType.body(ink).copy(
+                        textDecoration = if (task.checked) TextDecoration.LineThrough else TextDecoration.None
+                    ),
+                    textColor = ink,
+                    allAgents = allAgents,
+                    gatewayUrl = gatewayUrl,
+                    findQuery = findQuery,
+                    isActiveFindEntry = isActiveFindEntry,
+                    activeOccurrenceIndex = activeOccurrenceIndex,
+                    onClickBotChip = onClickBotChip,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+    }
+}
+
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+private fun DisplayMathCard(
+    expression: String,
+    textColor: Color
+) {
+    val colors = RokBotPalette
+    val sand = RokBotSandTokens
+    val scrollState = rememberScrollState()
+    val mathHtml = remember(expression, textColor, colors.isDark) {
+        val argb = textColor.toArgb()
+        val hexColor = String.format("#%06X", 0xFFFFFF and argb)
+        buildDisplayMathHtml(expression, hexColor, colors.isDark)
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .background(sand.quaternaryFill)
+            .holdBackSwipeWhileDragging()
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(scrollState)
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            AndroidView(
+                factory = { ctx ->
+                    createSandboxedSvgWebView(ctx).apply {
+                        isHorizontalScrollBarEnabled = false
+                        isVerticalScrollBarEnabled = false
+                        loadDataWithBaseURL("about:blank", mathHtml, "text/html", "UTF-8", null)
+                    }
+                },
+                update = { wv ->
+                    val key = "${colors.isDark}:${expression.hashCode()}"
+                    if (wv.tag != key) {
+                        wv.tag = key
+                        wv.loadDataWithBaseURL("about:blank", mathHtml, "text/html", "UTF-8", null)
+                    }
+                },
+                modifier = Modifier
+                    .widthIn(min = 120.dp)
+                    .wrapContentWidth()
+                    .heightIn(min = 38.dp, max = 140.dp)
+            )
+        }
+        val fadeRampPx = with(LocalDensity.current) { 16.dp.toPx() }.coerceAtLeast(1f)
+        val leadingBrush = remember(sand.quaternaryFill) {
+            Brush.horizontalGradient(listOf(sand.quaternaryFill, Color.Transparent))
+        }
+        val trailingBrush = remember(sand.quaternaryFill) {
+            Brush.horizontalGradient(listOf(Color.Transparent, sand.quaternaryFill))
+        }
+        Box(
+            modifier = Modifier
+                .align(Alignment.CenterStart)
+                .width(20.dp)
+                .matchParentSize()
+                .graphicsLayer {
+                    alpha = (scrollState.value.toFloat() / fadeRampPx).coerceIn(0f, 1f)
+                }
+                .background(leadingBrush)
+        )
+        Box(
+            modifier = Modifier
+                .align(Alignment.CenterEnd)
+                .width(20.dp)
+                .matchParentSize()
+                .graphicsLayer {
+                    alpha = ((scrollState.maxValue - scrollState.value).toFloat() / fadeRampPx).coerceIn(0f, 1f)
+                }
+                .background(trailingBrush)
+        )
+    }
+}
+
+@Composable
+private fun ThinkingAccordionCard(
+    content: String,
+    isStreaming: Boolean
+) {
+    val colors = RokBotPalette
+    val sand = RokBotSandTokens
+    var expanded by remember { mutableStateOf(false) }
+    val springSpec = remember { RokBotMotion.dampedSpring<androidx.compose.ui.unit.IntSize>() }
+    val fadeSpec = remember { RokBotMotion.dampedSpring<Float>() }
+
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Surface(
+            onClick = { expanded = !expanded },
+            shape = RoundedCornerShape(RokBotRadius.pill),
+            color = sand.quaternaryFill
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Psychology,
+                    contentDescription = null,
+                    tint = sand.blueAccent,
+                    modifier = Modifier.size(16.dp)
+                )
+                Text(
+                    text = if (isStreaming) tr("正在思考…", "Thinking…") else tr("思考过程", "Thought process"),
+                    color = colors.textSecondary,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.Medium
+                )
+                Icon(
+                    imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                    contentDescription = null,
+                    tint = colors.textMuted,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+        }
+        AnimatedVisibility(
+            visible = expanded && content.isNotBlank(),
+            enter = expandVertically(animationSpec = springSpec) + fadeIn(animationSpec = fadeSpec),
+            exit = shrinkVertically(animationSpec = springSpec) + fadeOut(animationSpec = fadeSpec)
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 6.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(sand.quaternaryFill)
+            ) {
+                Text(
+                    text = content,
+                    style = SandChatType.codeBlock(colors.textSecondary),
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                )
+            }
+        }
+    }
+}
+
+private val MATH_REPLACEMENTS = listOf(
+    "\\alpha" to "α", "\\beta" to "β", "\\gamma" to "γ", "\\delta" to "δ",
+    "\\epsilon" to "ε", "\\varepsilon" to "ε", "\\zeta" to "ζ", "\\eta" to "η",
+    "\\theta" to "θ", "\\vartheta" to "ϑ", "\\iota" to "ι", "\\kappa" to "κ",
+    "\\lambda" to "λ", "\\mu" to "μ", "\\nu" to "ν", "\\xi" to "ξ",
+    "\\pi" to "π", "\\rho" to "ρ", "\\sigma" to "σ", "\\tau" to "τ",
+    "\\upsilon" to "υ", "\\phi" to "φ", "\\varphi" to "ϕ", "\\chi" to "χ",
+    "\\psi" to "ψ", "\\omega" to "ω",
+    "\\Gamma" to "Γ", "\\Sigma" to "Σ", "\\Delta" to "Δ", "\\Theta" to "Θ",
+    "\\Lambda" to "Λ", "\\Xi" to "Ξ", "\\Pi" to "Π", "\\Phi" to "Φ",
+    "\\Psi" to "Ψ", "\\Omega" to "Ω",
+    "\\sum" to "∑", "\\prod" to "∏", "\\coprod" to "∐", "\\int" to "∫",
+    "\\iint" to "∬", "\\oint" to "∮", "\\sqrt" to "√", "\\infty" to "∞",
+    "\\partial" to "∂", "\\nabla" to "∇", "\\forall" to "∀", "\\exists" to "∃",
+    "\\emptyset" to "∅", "\\varnothing" to "∅",
+    "\\leq" to "≤", "\\le" to "≤", "\\geq" to "≥", "\\ge" to "≥",
+    "\\neq" to "≠", "\\ne" to "≠", "\\approx" to "≈", "\\sim" to "∼",
+    "\\simeq" to "≃", "\\cong" to "≅", "\\equiv" to "≡", "\\propto" to "∝",
+    "\\times" to "×", "\\cdot" to "·", "\\div" to "÷", "\\pm" to "±", "\\mp" to "∓",
+    "\\to" to "→", "\\rightarrow" to "→", "\\leftarrow" to "←", "\\leftrightarrow" to "↔",
+    "\\Rightarrow" to "⇒", "\\Leftarrow" to "⇐", "\\Leftrightarrow" to "⇔", "\\mapsto" to "↦",
+    "\\in" to "∈", "\\notin" to "∉", "\\ni" to "∋", "\\subset" to "⊂",
+    "\\subseteq" to "⊆", "\\supset" to "⊃", "\\supseteq" to "⊇",
+    "\\cup" to "∪", "\\cap" to "∩", "\\setminus" to "∖",
+    "\\land" to "∧", "\\lor" to "∨", "\\neg" to "¬", "\\dots" to "…", "\\ldots" to "…", "\\cdots" to "⋯",
+    "\\mathbb{R}" to "ℝ", "\\mathbb{N}" to "ℕ", "\\mathbb{Z}" to "ℤ", "\\mathbb{C}" to "ℂ", "\\mathbb{Q}" to "ℚ"
+)
+
+internal fun prettifyMathExpression(raw: String): String {
+    var out = raw.trim()
+    out = out.replace(Regex("""\\(?:d|t)?frac\{([^{}]+)\}\{([^{}]+)\}""")) { m ->
+        "(${m.groupValues[1]})/(${m.groupValues[2]})"
+    }
+    for ((latex, unicode) in MATH_REPLACEMENTS) {
+        out = out.replace(latex, unicode)
+    }
+    return out
+}
+
+private fun escapeHtmlString(s: String): String = s
+    .replace("&", "&amp;")
+    .replace("<", "&lt;")
+    .replace(">", "&gt;")
+    .replace("\"", "&quot;")
+
+/**
+ * Self-contained offline LaTeX -> native MathML HTML document for sandboxed WebView rendering.
+ * Handles fractions, roots, stacked limits, subscripts/superscripts, matrices/cases, accents, and 80+ symbols.
+ */
+internal fun buildDisplayMathHtml(expression: String, hexColor: String, isDark: Boolean): String {
+    val escapedTex = expression
+        .replace("\\", "\\\\")
+        .replace("\"", "\\\"")
+        .replace("\n", "\\n")
+        .replace("</", "<\\/")
+    val fallbackText = escapeHtmlString(prettifyMathExpression(expression))
+    return """
+        <!DOCTYPE html>
+        <html>
+        <head>
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+        <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline';">
+        <style>
+          html, body {
+            margin: 0; padding: 0; background: transparent; color: $hexColor;
+            font-family: 'Times New Roman', Georgia, serif; font-size: 16px; line-height: 1.45;
+            display: flex; align-items: center; justify-content: center; min-height: 36px;
+          }
+          #out { padding: 2px 4px; white-space: nowrap; }
+          math { font-size: 1.08em; }
+        </style>
+        </head>
+        <body>
+        <div id="out">$fallbackText</div>
+        <script>
+        (function(){
+          var tex = "$escapedTex";
+          var SYM = {
+            alpha:'α',beta:'β',gamma:'γ',delta:'δ',epsilon:'ε',varepsilon:'ε',zeta:'ζ',eta:'η',
+            theta:'θ',vartheta:'ϑ',iota:'ι',kappa:'κ',lambda:'λ',mu:'μ',nu:'ν',xi:'ξ',
+            pi:'π',rho:'ρ',sigma:'σ',tau:'τ',upsilon:'υ',phi:'φ',varphi:'ϕ',chi:'χ',psi:'ψ',omega:'ω',
+            Gamma:'Γ',Delta:'Δ',Theta:'Θ',Lambda:'Λ',Xi:'Ξ',Pi:'Π',Sigma:'Σ',Upsilon:'Υ',Phi:'Φ',Psi:'Ψ',Omega:'Ω',
+            infty:'∞',partial:'∂',nabla:'∇',forall:'∀',exists:'∃',emptyset:'∅',varnothing:'∅',
+            leq:'≤',le:'≤',geq:'≥',ge:'≥',neq:'≠',ne:'≠',approx:'≈',sim:'∼',simeq:'≃',cong:'≅',equiv:'≡',propto:'∝',
+            times:'×',cdot:'·',div:'÷',pm:'±',mp:'∓',to:'→',rightarrow:'→',leftarrow:'←',leftrightarrow:'↔',
+            Rightarrow:'⇒',Leftarrow:'⇐',Leftrightarrow:'⇔',mapsto:'↦',
+            'in':'∈',notin:'∉',ni:'∋',subset:'⊂',subseteq:'⊆',supset:'⊃',supseteq:'⊇',
+            cup:'∪',cap:'∩',setminus:'∖',land:'∧',lor:'∨',neg:'¬',dots:'…',ldots:'…',cdots:'⋯',vdots:'⋮',ddots:'⋱',
+            sum:'∑',prod:'∏',coprod:'∐','int':'∫',iint:'∬',oint:'∮',lim:'lim',sin:'sin',cos:'cos',tan:'tan',log:'log',ln:'ln',exp:'exp',max:'max',min:'min',sup:'sup',inf:'inf',arg:'arg',det:'det'
+          };
+          var BIG = {sum:1,prod:1,coprod:1,'int':1,iint:1,oint:1,lim:1,max:1,min:1,sup:1,inf:1};
+          var BB = {R:'ℝ',N:'ℕ',Z:'ℤ',C:'ℂ',Q:'ℚ',P:'ℙ',E:'𝔼'};
+          function esc(s){return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}
+          var i = 0, n = tex.length;
+          function skipWs(){while(i<n && /\s/.test(tex[i]))i++;}
+          function readGroup(){
+            skipWs();
+            if(i>=n) return '';
+            if(tex[i]==='{'){
+              i++; var d=1, start=i;
+              while(i<n && d>0){ if(tex[i]==='{'&&tex[i-1]!=='\\')d++; else if(tex[i]==='}'&&tex[i-1]!=='\\')d--; i++; }
+              return tex.slice(start, d===0?i-1:i);
+            }
+            if(tex[i]==='\\'){
+              var s=i; i++;
+              if(i<n && /[A-Za-z]/.test(tex[i])){while(i<n && /[A-Za-z]/.test(tex[i]))i++;} else if(i<n){i++;}
+              return tex.slice(s,i);
+            }
+            return tex[i++];
+          }
+          function parseExpr(stop){
+            var nodes = [];
+            while(i<n){
+              skipWs();
+              if(i>=n) break;
+              if(stop && tex.slice(i, i+stop.length)===stop) break;
+              var node = parseAtom();
+              if(node !== null) nodes.push(node);
+            }
+            return nodes.length===1 ? nodes[0] : '<mrow>' + nodes.join('') + '</mrow>';
+          }
+          function parseSubExpr(s){
+            var savedTex = tex, savedI = i, savedN = n;
+            tex = s; i = 0; n = s.length;
+            var res = parseExpr(null);
+            tex = savedTex; i = savedI; n = savedN;
+            return res;
+          }
+          function parseAtom(){
+            skipWs();
+            if(i>=n) return null;
+            var base = '';
+            var isBig = false;
+            var ch = tex[i];
+            if(ch==='{'){
+              base = parseSubExpr(readGroup());
+            } else if(ch==='\\'){
+              i++;
+              var cmd = '';
+              if(i<n && /[A-Za-z]/.test(tex[i])){ while(i<n && /[A-Za-z]/.test(tex[i])) cmd += tex[i++]; }
+              else if(i<n){ cmd = tex[i++]; }
+              if(cmd==='frac' || cmd==='dfrac' || cmd==='tfrac'){
+                var num = parseSubExpr(readGroup()), den = parseSubExpr(readGroup());
+                base = '<mfrac>' + num + den + '</mfrac>';
+              } else if(cmd==='sqrt'){
+                skipWs();
+                if(tex[i]==='['){
+                  i++; var deg=''; while(i<n && tex[i]!==']') deg+=tex[i++]; if(tex[i]===']')i++;
+                  base = '<mroot>' + parseSubExpr(readGroup()) + parseSubExpr(deg) + '</mroot>';
+                } else {
+                  base = '<msqrt>' + parseSubExpr(readGroup()) + '</msqrt>';
+                }
+              } else if(cmd==='text' || cmd==='mathrm' || cmd==='textbf'){
+                base = '<mtext>' + esc(readGroup()) + '</mtext>';
+              } else if(cmd==='mathbb'){
+                var g = readGroup().trim();
+                base = '<mi>' + esc(BB[g] || g) + '</mi>';
+              } else if(cmd==='hat' || cmd==='bar' || cmd==='overline' || cmd==='vec' || cmd==='tilde' || cmd==='dot'){
+                var ov = cmd==='hat'?'^':cmd==='vec'?'→':cmd==='tilde'?'~':cmd==='dot'?'˙':'¯';
+                base = '<mover accent="true">' + parseSubExpr(readGroup()) + '<mo>' + ov + '</mo></mover>';
+              } else if(cmd==='underline'){
+                base = '<munder accentunder="true">' + parseSubExpr(readGroup()) + '<mo>_</mo></munder>';
+              } else if(cmd==='left' || cmd==='right'){
+                skipWs();
+                var d = tex[i] || ''; if(d==='\\'){i++; d = tex[i]||'';} if(i<n) i++;
+                if(d==='.') d='';
+                base = d ? '<mo stretchy="true">' + esc(d==='{'||d==='}'?d:d) + '</mo>' : '<mrow/>';
+              } else if(cmd==='begin'){
+                var env = readGroup().trim();
+                var endTok = '\\end{' + env + '}';
+                var endIdx = tex.indexOf(endTok, i);
+                var body = endIdx>=0 ? tex.slice(i, endIdx) : tex.slice(i);
+                i = endIdx>=0 ? endIdx + endTok.length : n;
+                var rowStrs = body.split('\\\\');
+                var mrows = rowStrs.map(function(r){
+                  var cells = r.split('&').map(function(c){ return '<mtd>' + parseSubExpr(c) + '</mtd>'; }).join('');
+                  return '<mtr>' + cells + '</mtr>';
+                }).join('');
+                var tbl = '<mtable>' + mrows + '</mtable>';
+                if(env==='pmatrix') base = '<mrow><mo>(</mo>' + tbl + '<mo>)</mo></mrow>';
+                else if(env==='bmatrix') base = '<mrow><mo>[</mo>' + tbl + '<mo>]</mo></mrow>';
+                else if(env==='vmatrix') base = '<mrow><mo>|</mo>' + tbl + '<mo>|</mo></mrow>';
+                else if(env==='cases') base = '<mrow><mo>{</mo>' + tbl + '</mrow>';
+                else base = tbl;
+              } else if(cmd==='\\' || cmd==='quad' || cmd==='qquad' || cmd===',' || cmd===';' || cmd===':'){
+                base = '<mspace width="0.4em"/>';
+              } else if(SYM[cmd]){
+                isBig = !!BIG[cmd];
+                base = (cmd==='lim'||cmd==='sin'||cmd==='cos'||cmd==='tan'||cmd==='log'||cmd==='ln'||cmd==='exp'||cmd==='max'||cmd==='min'||cmd==='sup'||cmd==='inf'||cmd==='arg'||cmd==='det')
+                  ? '<mi mathvariant="normal">' + SYM[cmd] + '</mi>'
+                  : '<mo>' + SYM[cmd] + '</mo>';
+              } else {
+                base = '<mi>' + esc(cmd) + '</mi>';
+              }
+            } else if(/[0-9]/.test(ch)){
+              var numStr=''; while(i<n && /[0-9.]/.test(tex[i])) numStr+=tex[i++];
+              base = '<mn>' + numStr + '</mn>';
+            } else if(/[A-Za-z]/.test(ch)){
+              base = '<mi>' + esc(tex[i++]) + '</mi>';
+            } else {
+              base = '<mo>' + esc(tex[i++]) + '</mo>';
+            }
+
+            var sub = null, sup = null;
+            while(true){
+              skipWs();
+              if(i<n && tex[i]==='_' && sub===null){ i++; sub = parseSubExpr(readGroup()); }
+              else if(i<n && tex[i]==='^' && sup===null){ i++; sup = parseSubExpr(readGroup()); }
+              else break;
+            }
+            if(sub!==null && sup!==null){
+              return isBig ? '<munderover>' + base + sub + sup + '</munderover>' : '<msubsup>' + base + sub + sup + '</msubsup>';
+            } else if(sub!==null){
+              return isBig ? '<munder>' + base + sub + '</munder>' : '<msub>' + base + sub + '</msub>';
+            } else if(sup!==null){
+              return isBig ? '<mover>' + base + sup + '</mover>' : '<msup>' + base + sup + '</msup>';
+            }
+            return base;
+          }
+          try {
+            var mml = '<math display="block" xmlns="http://www.w3.org/1998/Math/MathML">' + parseExpr(null) + '</math>';
+            document.getElementById('out').innerHTML = mml;
+          } catch(e){}
+        })();
+        </script>
+        </body>
+        </html>
+    """.trimIndent()
+}
+
+/**
+ * Self-contained offline Mermaid -> SVG HTML renderer for flowchart/graph, sequenceDiagram, stateDiagram, and pie.
+ */
+internal fun buildMermaidSvgHtml(code: String, isDark: Boolean): String {
+    val bg = if (isDark) "#1E1E24" else "#F6F7F9"
+    val card = if (isDark) "#2C2C32" else "#FFFFFF"
+    val stroke = if (isDark) "#52525B" else "#CBD5E1"
+    val accent = if (isDark) "#60A5FA" else "#2563EB"
+    val text = if (isDark) "#F5F5F7" else "#141414"
+    val muted = if (isDark) "#A1A1AA" else "#6E6E73"
+    val escapedCode = code
+        .replace("\\", "\\\\")
+        .replace("\"", "\\\"")
+        .replace("\n", "\\n")
+        .replace("</", "<\\/")
+    return """
+        <!DOCTYPE html>
+        <html>
+        <head>
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=4,user-scalable=yes">
+        <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline';">
+        <style>
+          html, body { margin:0; padding:8px; background:$bg; color:$text; font-family: -apple-system, Roboto, sans-serif; }
+          svg { display:block; margin:0 auto; max-width:100%; height:auto; }
+          pre { margin:0; font-family: monospace; font-size:12px; color:$muted; white-space:pre-wrap; }
+        </style>
+        </head>
+        <body>
+        <div id="root"></div>
+        <script>
+        (function(){
+          var src = "$escapedCode".trim();
+          var lines = src.split(/\r?\n/).map(function(l){return l.trim();}).filter(function(l){return l && !l.startsWith('%%');});
+          var first = (lines[0]||'').toLowerCase();
+          function esc(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
+          function svgEl(w,h,inner){
+            return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 '+w+' '+h+'" width="'+w+'" height="'+h+'">' +
+              '<defs><marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="$accent"/></marker></defs>' +
+              inner + '</svg>';
+          }
+          if(first.startsWith('sequencediagram')){
+            var actors = [], actorMap = {}, msgs = [];
+            function addA(id, label){ if(!actorMap[id]){ actorMap[id] = {id:id, label:label||id, idx:actors.length}; actors.push(actorMap[id]); } }
+            for(var k=1;k<lines.length;k++){
+              var ln = lines[k];
+              var pm = ln.match(/^(?:participant|actor)\s+(\S+)(?:\s+as\s+(.+))?$/i);
+              if(pm){ addA(pm[1], pm[2]||pm[1]); continue; }
+              var mm = ln.match(/^(\S+?)\s*(->>|-->>|->|-->)\s*(\S+?)\s*:\s*(.*)$/);
+              if(mm){ addA(mm[1],mm[1]); addA(mm[3],mm[3]); msgs.push({from:mm[1],op:mm[2],to:mm[3],txt:mm[4]}); }
+            }
+            if(actors.length){
+              var colW = 140, padX = 24, boxW = 104, boxH = 34, topY = 16, rowH = 44;
+              var W = Math.max(280, padX*2 + actors.length*colW - (colW-boxW));
+              var H = topY + boxH + 24 + msgs.length*rowH + 24;
+              var out = '';
+              actors.forEach(function(a,idx){
+                var cx = padX + idx*colW + boxW/2;
+                out += '<line x1="'+cx+'" y1="'+(topY+boxH)+'" x2="'+cx+'" y2="'+(H-16)+'" stroke="$stroke" stroke-dasharray="4 4" stroke-width="1.4"/>';
+                out += '<rect x="'+(cx-boxW/2)+'" y="'+topY+'" width="'+boxW+'" height="'+boxH+'" rx="8" fill="$card" stroke="$stroke" stroke-width="1.3"/>';
+                out += '<text x="'+cx+'" y="'+(topY+21)+'" text-anchor="middle" fill="$text" font-size="12" font-weight="600">'+esc(a.label.slice(0,14))+'</text>';
+              });
+              msgs.forEach(function(m,idx){
+                var y = topY + boxH + 34 + idx*rowH;
+                var x1 = padX + actorMap[m.from].idx*colW + boxW/2;
+                var x2 = padX + actorMap[m.to].idx*colW + boxW/2;
+                var dash = m.op.indexOf('--')===0 ? ' stroke-dasharray="5 3"' : '';
+                if(x1===x2){
+                  out += '<path d="M '+x1+' '+y+' h 34 v 18 h -34" fill="none" stroke="$accent" stroke-width="1.6" marker-end="url(#arr)"/>';
+                  out += '<text x="'+(x1+38)+'" y="'+(y+13)+'" fill="$muted" font-size="11">'+esc(m.txt.slice(0,26))+'</text>';
+                } else {
+                  out += '<line x1="'+x1+'" y1="'+y+'" x2="'+x2+'" y2="'+y+'" stroke="$accent" stroke-width="1.6"'+dash+' marker-end="url(#arr)"/>';
+                  out += '<text x="'+((x1+x2)/2)+'" y="'+(y-6)+'" text-anchor="middle" fill="$text" font-size="11">'+esc(m.txt.slice(0,30))+'</text>';
+                }
+              });
+              document.getElementById('root').innerHTML = svgEl(W,H,out);
+              return;
+            }
+          }
+          // Flowchart / Graph / StateDiagram
+          var isLR = /\b(LR|RL)\b/i.test(first);
+          var nodes = {}, nodeOrder = [], edges = [];
+          function parseNodeToken(tok){
+            var m = tok.trim().match(/^([A-Za-z0-9_.\-]+)\s*(?:\(\((.+?)\)\)|\[\((.+?)\)\]|\{(.+?)\}|\[(.+?)\]|\((.+?)\))?$/);
+            if(!m) return null;
+            var id = m[1];
+            var lbl = m[2]||m[3]||m[4]||m[5]||m[6]||id;
+            var shape = m[2]?'circle':m[4]?'diamond':m[6]?'round':'rect';
+            if(id==='[*]'){ id='__start__'; lbl='●'; shape='circle'; }
+            if(!nodes[id]){ nodes[id]={id:id,label:lbl,shape:shape,lvl:0}; nodeOrder.push(id); }
+            else if(lbl!==id){ nodes[id].label=lbl; nodes[id].shape=shape; }
+            return id;
+          }
+          for(var k=1;k<lines.length;k++){
+            var ln = lines[k];
+            if(/^(subgraph|end|style|classDef|class|direction)\b/i.test(ln)) continue;
+            var em = ln.match(/^(.+?)\s*(?:-->|-\.->|==>|---)\s*(?:\|([^|]+)\|\s*)?(.+)$/);
+            if(em){
+              var a = parseNodeToken(em[1]), b = parseNodeToken(em[3]);
+              if(a && b){ edges.push({from:a,to:b,label:em[2]||''}); continue; }
+            }
+            parseNodeToken(ln);
+          }
+          if(nodeOrder.length){
+            for(var pass=0; pass<nodeOrder.length; pass++){
+              edges.forEach(function(e){ if(nodes[e.to].lvl <= nodes[e.from].lvl) nodes[e.to].lvl = nodes[e.from].lvl + 1; });
+            }
+            var byLvl = {};
+            nodeOrder.forEach(function(id){ var l=nodes[id].lvl; (byLvl[l]=byLvl[l]||[]).push(nodes[id]); });
+            var lvls = Object.keys(byLvl).map(Number).sort(function(a,b){return a-b;});
+            var nW = 128, nH = 40, gapMain = 52, gapCross = 26, pad = 20;
+            var maxPerLvl = Math.max.apply(null, lvls.map(function(l){return byLvl[l].length;}));
+            var pos = {};
+            lvls.forEach(function(l, li){
+              var row = byLvl[l];
+              row.forEach(function(nd, ri){
+                if(isLR){
+                  nd.x = pad + li*(nW+gapMain);
+                  nd.y = pad + ri*(nH+gapCross) + ((maxPerLvl-row.length)*(nH+gapCross))/2;
+                } else {
+                  nd.x = pad + ri*(nW+gapCross) + ((maxPerLvl-row.length)*(nW+gapCross))/2;
+                  nd.y = pad + li*(nH+gapMain);
+                }
+                pos[nd.id] = nd;
+              });
+            });
+            var W = isLR ? pad*2 + lvls.length*(nW+gapMain) - gapMain : pad*2 + maxPerLvl*(nW+gapCross) - gapCross;
+            var H = isLR ? pad*2 + maxPerLvl*(nH+gapCross) - gapCross : pad*2 + lvls.length*(nH+gapMain) - gapMain;
+            var out = '';
+            edges.forEach(function(e){
+              var a = pos[e.from], b = pos[e.to];
+              var x1 = isLR ? a.x+nW : a.x+nW/2, y1 = isLR ? a.y+nH/2 : a.y+nH;
+              var x2 = isLR ? b.x : b.x+nW/2, y2 = isLR ? b.y+nH/2 : b.y;
+              var mx = (x1+x2)/2, my = (y1+y2)/2;
+              var path = isLR
+                ? 'M '+x1+' '+y1+' C '+mx+' '+y1+', '+mx+' '+y2+', '+x2+' '+y2
+                : 'M '+x1+' '+y1+' C '+x1+' '+my+', '+x2+' '+my+', '+x2+' '+y2;
+              out += '<path d="'+path+'" fill="none" stroke="$accent" stroke-width="1.6" marker-end="url(#arr)"/>';
+              if(e.label) out += '<text x="'+mx+'" y="'+(my-4)+'" text-anchor="middle" fill="$muted" font-size="10.5">'+esc(e.label.slice(0,18))+'</text>';
+            });
+            nodeOrder.forEach(function(id){
+              var nd = pos[id];
+              var rx = nd.shape==='round'?20:nd.shape==='circle'?20:9;
+              if(nd.shape==='diamond'){
+                var cx=nd.x+nW/2, cy=nd.y+nH/2;
+                out += '<polygon points="'+cx+','+nd.y+' '+(nd.x+nW)+','+cy+' '+cx+','+(nd.y+nH)+' '+nd.x+','+cy+'" fill="$card" stroke="$stroke" stroke-width="1.4"/>';
+              } else {
+                out += '<rect x="'+nd.x+'" y="'+nd.y+'" width="'+nW+'" height="'+nH+'" rx="'+rx+'" fill="$card" stroke="$stroke" stroke-width="1.4"/>';
+              }
+              out += '<text x="'+(nd.x+nW/2)+'" y="'+(nd.y+nH/2+4)+'" text-anchor="middle" fill="$text" font-size="12" font-weight="500">'+esc(nd.label.slice(0,18))+'</text>';
+            });
+            document.getElementById('root').innerHTML = svgEl(Math.max(220,W), Math.max(120,H), out);
+            return;
+          }
+          document.getElementById('root').innerHTML = '<pre>' + esc(src) + '</pre>';
+        })();
+        </script>
+        </body>
+        </html>
+    """.trimIndent()
+}
+

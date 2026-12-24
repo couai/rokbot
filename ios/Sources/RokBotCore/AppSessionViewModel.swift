@@ -1,0 +1,2283 @@
+import Foundation
+import Network
+import SwiftUI
+
+// MARK: - Deep Link Router (API_CONTRACT §11)
+
+public struct RokBotConnectUriParams: Sendable, Equatable {
+    public var url: String?
+    public var tailcat: String?
+    public var username: String?
+    public var password: String?
+    public var token: String?
+    public var auto: Bool
+    public var tab: String?
+    public var theme: AppAppearance?
+    public var agentId: String?
+
+    public init(
+        url: String? = nil,
+        tailcat: String? = nil,
+        username: String? = nil,
+        password: String? = nil,
+        token: String? = nil,
+        auto: Bool = false,
+        tab: String? = nil,
+        theme: AppAppearance? = nil,
+        agentId: String? = nil
+    ) {
+        self.url = url
+        self.tailcat = tailcat
+        self.username = username
+        self.password = password
+        self.token = token
+        self.auto = auto
+        self.tab = tab
+        self.theme = theme
+        self.agentId = agentId
+    }
+}
+
+public enum RokBotConnectQRParser {
+    public static func parse(_ raw: String) -> RokBotConnectUriParams? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        // 1. rokbot://connect?... or rokbot-local://connect?...
+        if let url = URL(string: trimmed), let params = RokBotDeepLink.parseConnectUri(url) {
+            return params
+        }
+
+        let lower = trimmed.lowercased()
+
+        // 2. Raw Tailcat link or node token
+        if lower.hasPrefix("tailcat://connect/") || isRawTailcatToken(trimmed) {
+            return RokBotConnectUriParams(url: nil, tailcat: trimmed)
+        }
+
+        // 3. Raw HTTP/HTTPS URL -> normalize to origin (strip /admin, /web, query, fragment)
+        if lower.hasPrefix("http://") || lower.hasPrefix("https://"),
+           let normalized = normalizeHttpOrigin(trimmed) {
+            return RokBotConnectUriParams(url: normalized)
+        }
+
+        // 4. JSON payload { url|host|hostUrl, tailcat|tailcatLink, username|user, password, auto }
+        if trimmed.hasPrefix("{"), trimmed.hasSuffix("}"),
+           let data = trimmed.data(using: .utf8),
+           let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+            func str(_ keys: [String]) -> String? {
+                for key in keys {
+                    if let val = obj[key] as? String {
+                        let s = val.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !s.isEmpty { return s }
+                    }
+                }
+                return nil
+            }
+            let rawUrl = str(["url", "host", "hostUrl"])
+            var normalizedUrl: String? = nil
+            var tailcat = str(["tailcat", "tailcatLink"])
+            if let rawUrl {
+                let rl = rawUrl.lowercased()
+                if rl.hasPrefix("http://") || rl.hasPrefix("https://") {
+                    normalizedUrl = normalizeHttpOrigin(rawUrl)
+                } else if rl.hasPrefix("tailcat://connect/") || isRawTailcatToken(rawUrl) {
+                    if tailcat == nil { tailcat = rawUrl }
+                }
+            }
+            guard normalizedUrl != nil || tailcat != nil else { return nil }
+            let username = str(["username", "user"])
+            let password = (obj["password"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            let auto: Bool
+            if let b = obj["auto"] as? Bool {
+                auto = b
+            } else if let n = obj["auto"] as? NSNumber {
+                auto = n.intValue != 0
+            } else if let s = obj["auto"] as? String {
+                let sl = s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                auto = sl == "1" || sl == "true" || sl == "yes"
+            } else {
+                auto = false
+            }
+            let theme: AppAppearance?
+            switch str(["theme"])?.lowercased() {
+            case "light": theme = .light
+            case "dark": theme = .dark
+            default: theme = nil
+            }
+            return RokBotConnectUriParams(
+                url: normalizedUrl,
+                tailcat: tailcat,
+                username: username,
+                password: password,
+                auto: auto,
+                theme: theme
+            )
+        }
+
+        return nil
+    }
+
+    private static func isRawTailcatToken(_ value: String) -> Bool {
+        guard value.hasPrefix("tc"), value.count >= 32 else { return false }
+        return value.unicodeScalars.allSatisfy { scalar in
+            CharacterSet.alphanumerics.contains(scalar) || scalar == "_" || scalar == "-"
+        }
+    }
+
+    private static func normalizeHttpOrigin(_ raw: String) -> String? {
+        guard var components = URLComponents(string: raw),
+              let scheme = components.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              components.host != nil else {
+            return nil
+        }
+        let path = components.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let lowerPath = path.lowercased()
+        if path.isEmpty || lowerPath == "admin" || lowerPath.hasPrefix("admin/") || lowerPath == "web" || lowerPath.hasPrefix("web/") {
+            components.path = ""
+        } else {
+            components.path = "/" + path.replacingOccurrences(of: "/+$", with: "", options: .regularExpression)
+        }
+        components.query = nil
+        components.fragment = nil
+        return components.string?.replacingOccurrences(of: "/+$", with: "", options: .regularExpression)
+    }
+}
+
+public struct PluginPanelLaunchTarget: Identifiable, Sendable, Equatable {
+    public let id: String
+    public let pluginId: String
+    public let conversationId: String?
+    public let machineId: String?
+    public let tabId: String?
+
+    public init(
+        pluginId: String,
+        conversationId: String? = nil,
+        machineId: String? = nil,
+        tabId: String? = nil
+    ) {
+        self.id = "\(pluginId)-\(conversationId ?? "")-\(machineId ?? "")-\(tabId ?? "")"
+        self.pluginId = pluginId
+        self.conversationId = conversationId
+        self.machineId = machineId
+        self.tabId = tabId
+    }
+}
+
+public enum RokBotDeepLink: Sendable, Equatable {
+    case connect(RokBotConnectUriParams)
+    case agent(id: String)
+    case plugin(pluginId: String, conversationId: String?, machineId: String?, tabId: String?)
+    case settings(anchor: String, agentId: String?)
+    case connectors
+    case avatarStyle(agentId: String?)
+    case home
+
+    public static func parseConnectUri(_ url: URL) -> RokBotConnectUriParams? {
+        guard let scheme = url.scheme?.lowercased(),
+              scheme == "rokbot-local" || scheme == "rokbot" else {
+            return nil
+        }
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return nil
+        }
+        let host = components.host?.lowercased() ?? ""
+        let trimmedPath = components.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
+        let isConnectRoute = (host == "connect" && trimmedPath.isEmpty) || (host.isEmpty && trimmedPath == "connect")
+        guard isConnectRoute else { return nil }
+
+        let items = components.queryItems ?? []
+        func queryValue(_ name: String) -> String? {
+            items.first(where: { $0.name.lowercased() == name })?.value?.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        let rawTarget = queryValue("url")
+        if let rawTarget, !rawTarget.isEmpty {
+            let lowerTarget = rawTarget.lowercased()
+            let isTailcatTarget = lowerTarget.hasPrefix("tailcat://connect/")
+                || (rawTarget.hasPrefix("tc") && rawTarget.count > 30)
+            if !isTailcatTarget {
+                guard let targetURL = URL(string: rawTarget),
+                      let targetScheme = targetURL.scheme?.lowercased(),
+                      (targetScheme == "http" || targetScheme == "https"),
+                      targetURL.host != nil else {
+                    return nil
+                }
+            }
+        }
+
+        let tailcat = queryValue("tailcat").flatMap { $0.isEmpty ? nil : $0 }
+        let username = queryValue("username").flatMap { $0.isEmpty ? nil : $0 }
+        let password = queryValue("password").flatMap { $0.isEmpty ? nil : $0 }
+        let token = queryValue("token").flatMap { $0.isEmpty ? nil : $0 }
+
+        var auto = false
+        if let autoItem = items.first(where: { $0.name.lowercased() == "auto" }) {
+            let val = (autoItem.value ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if val.isEmpty || val == "1" || val == "true" || val == "yes" {
+                auto = true
+            }
+        }
+
+        let tab = queryValue("tab").flatMap { $0.isEmpty ? nil : $0.lowercased() }
+        let agentId = queryValue("agentid").flatMap { $0.isEmpty ? nil : $0 }
+
+        let theme: AppAppearance?
+        switch queryValue("theme")?.lowercased() {
+        case "light": theme = .light
+        case "dark": theme = .dark
+        default: theme = nil
+        }
+
+        // Allow tab/theme-only or tailcat-only deep links when url= is omitted,
+        // while still rejecting bare links with no url, tailcat, tab, or theme.
+        let normalizedUrl = (rawTarget?.isEmpty == false) ? rawTarget : nil
+        if normalizedUrl == nil && tailcat == nil && tab == nil && theme == nil {
+            return nil
+        }
+
+        return RokBotConnectUriParams(
+            url: normalizedUrl,
+            tailcat: tailcat,
+            username: username,
+            password: password,
+            token: token,
+            auto: auto,
+            tab: tab,
+            theme: theme,
+            agentId: agentId
+        )
+    }
+
+    public static func parse(_ url: URL) -> RokBotDeepLink? {
+        if let connect = parseConnectUri(url) {
+            return .connect(connect)
+        }
+        guard let scheme = url.scheme?.lowercased(),
+              scheme == "rokbot-local" || scheme == "rokbot" else {
+            return nil
+        }
+        let host = url.host?.lowercased() ?? ""
+        let comps = url.pathComponents.filter { $0 != "/" }
+        let q = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
+
+        if host == "home" || (host.isEmpty && comps.first?.lowercased() == "home") {
+            return .home
+        }
+        if host == "updates" || host == "update" {
+            return .settings(anchor: "updates", agentId: nil)
+        }
+        if host == "connectors" || (host.isEmpty && comps.first?.lowercased() == "connectors") {
+            return .connectors
+        }
+        if host == "avatar" || host == "avatar-style" {
+            let aid = q?.first(where: { $0.name == "agentId" })?.value ?? comps.first
+            return .avatarStyle(agentId: aid)
+        }
+        if host == "plugins" {
+            let pluginId = comps.first?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let pluginId, !pluginId.isEmpty {
+                let convId = q?.first(where: { $0.name == "c" || $0.name == "conversationId" })?.value
+                let machineId = q?.first(where: { $0.name == "machine" })?.value
+                let tabId = q?.first(where: { $0.name == "tab" })?.value
+                return .plugin(pluginId: pluginId, conversationId: convId, machineId: machineId, tabId: tabId)
+            }
+            return .settings(anchor: "plugins", agentId: nil)
+        }
+        if host == "agent", let id = comps.first, !id.isEmpty {
+            return .agent(id: id)
+        }
+        if host == "settings" || comps.last?.lowercased() == "settings" {
+            let rawAnchor = comps.last?.lowercased() == "settings"
+                ? (q?.first(where: { $0.name == "id" })?.value ?? "")
+                : (comps.first ?? "")
+            let anchor = Self.canonicalSettingsAnchor(rawAnchor)
+            let aid = q?.first(where: { $0.name == "agentId" })?.value
+            return .settings(anchor: anchor, agentId: aid)
+        }
+        return nil
+    }
+
+    public static func canonicalSettingsAnchor(_ raw: String) -> String {
+        switch raw.lowercased() {
+        case "usage", "usage-and-billing", "usage-breakdown", "personal-usage", "plan", "billing":
+            return "usage"
+        case "model", "models":
+            return "model"
+        case "input-suggestions", "suggestions":
+            return "input-suggestions"
+        case "proactive-interaction", "proactive":
+            return "proactive-interaction"
+        case "migrate", "import-memory":
+            return "migrate"
+        case "updates", "update-status", "update-channel", "automatic-updates":
+            return "updates"
+        case "about":
+            return "about"
+        case "avatar-style":
+            return "avatar-style"
+        case "computer", "computers", "remote-desktop", "bot-computer", "local-execution", "egress":
+            return "computers"
+        case "plugins", "coding-agents", "cua-driver":
+            return "plugins"
+        case "coding-workbench":
+            return "coding-workbench"
+        case "notifications", "push":
+            return "notifications"
+        case "context":
+            return "context"
+        case "connection", "pairing":
+            return "connection"
+        case "account", "profile":
+            return "account"
+        default:
+            return raw.lowercased()
+        }
+    }
+}
+
+// MARK: - App Session Coordinator
+
+@MainActor
+@Observable
+public final class AppSessionViewModel {
+    public private(set) var hostProfile: HostProfile?
+    public private(set) var isPaired: Bool = false
+    public private(set) var connectionState: SSEConnectionState = .disconnected
+    public private(set) var routeMode: String?
+    public private(set) var needsModel: Bool = false
+    public private(set) var diskPressureWarning: String?
+    public private(set) var profileDisplayName: String?
+    public private(set) var profileAvatarDataUrl: String?
+    public private(set) var notifications: [HostNotification] = []
+    public private(set) var hasUnreadNotification: Bool = false
+    public private(set) var unreadNotificationIds: Set<String> = []
+    public private(set) var isSnapshotStale: Bool = false
+    public private(set) var savedAccounts: [SavedAccount] = []
+    public private(set) var pluginRuntime: PluginRuntimePayload?
+    public private(set) var pluginAccentHex: String?
+    public private(set) var modelSummary: ModelSummaryResponse?
+    public private(set) var modelSummaryRevision: Int = 0
+    public private(set) var activityInbox: [ActivityInboxItem] = []
+    public private(set) var activityInboxRevision: Int = 0
+    public private(set) var activeVoiceCallNudge: VoiceCallNudge?
+    public private(set) var availableAppUpdate: AppUpdateManifest?
+    public var isAppUpdateDismissed: Bool = false
+    public private(set) var isCheckingAppUpdate: Bool = false
+    public private(set) var updatesConfigRevision: Int = 0
+    private var lastUpdateCheckAt: Date?
+    private var sessionEpoch: Int = 0
+    private var transcriptTailCache: [String: [TranscriptEntry]] = [:]
+    private var tailPrefetchTimestamps: [String: Date] = [:]
+    private var tailPrefetchInFlight: Set<String> = []
+    private var deferredRefreshTask: Task<Void, Never>?
+
+    public var appearance: AppAppearance = .system
+    public var language: AppLanguage = .system
+    public var globalAvatarStyle: BotAvatarStyle = .orb
+    public var botColorInChat: Bool = false
+    public var streamingReplies: Bool = false
+    public var hapticsEnabled: Bool = true
+    public private(set) var isForegroundScene: Bool = true
+    public var onIncomingNotification: (@MainActor @Sendable (HostNotification) -> Void)?
+    /// Injected by the iOS app target to wrap background SQLite WAL writes inside `beginBackgroundTask`.
+    public var backgroundTaskRunner: (@MainActor (@escaping @Sendable (@escaping @Sendable () -> Void) -> Void) -> Void)?
+    /// Called after Host notification settings are fetched (when `sound` or `playSound` fields are present).
+    public var onHostNotificationSettingsLoaded: (@MainActor @Sendable (NotificationSettings) -> Void)?
+    public private(set) var shouldShowOfflineUI: Bool = false
+    public static let foregroundOfflineGraceSeconds: TimeInterval = 8.0
+    public var activeChatAgentId: String? {
+        didSet {
+            if let agentId = activeChatAgentId, !agentId.isEmpty {
+                markNotificationsReadForAgent(agentId)
+            }
+        }
+    }
+    public var pendingJumpEntryId: String?
+    public var pendingChatSearchAgentId: String?
+    public var isSettingsPresented: Bool = false
+    public var settingsDeepLinkAnchor: String?
+    public var isAboutOnlyPresented: Bool = false
+    public var isConnectorsPresented: Bool = false
+    public var isPluginsPresented: Bool = false
+    public var pendingPluginPanel: PluginPanelLaunchTarget? = nil
+    public var isAvatarStylePresented: Bool = false
+    public var isAddAccountPresented: Bool = false
+    public var showOnboarding: Bool = false
+    public var avatarStyleTargetAgentId: String?
+    public var pendingConnectParams: RokBotConnectUriParams?
+    public var isAutoPairing: Bool = false
+    public var toastMessage: String?
+
+    // App-wide Voice Call state (persists across Home / Chat / Settings navigation)
+    public var voiceCallAgentId: String?
+    public var isVoiceCallPresented: Bool = false
+    public var isVoiceCallExpanded: Bool = true
+    public var voiceCallFeedbackAgentId: String?
+    public var voiceCallFeedbackReceipt: VoiceCallReceipt?
+    public private(set) var pendingOptimisticVoiceReceiptsByAgent: [String: [VoiceCallReceipt]] = [:]
+    public var onOptimisticVoiceReceiptCreated: (@MainActor (String, VoiceCallReceipt) -> Void)?
+
+    public let http: RokBotHTTPClient
+    public let secrets: any SecretStore
+    public let store: PersistenceStore
+    public let home: HomeViewModel
+    public let voiceCall: VoiceCallEngine
+
+    public static let longBackgroundThresholdSeconds: TimeInterval = 30
+    public static let socketResetBackgroundThresholdSeconds: TimeInterval = 5
+
+    public static func shouldResetSocketsOnResume(backgroundedAt: Date?, now: Date = Date()) -> Bool {
+        guard let backgroundedAt else { return false }
+        return now.timeIntervalSince(backgroundedAt) >= socketResetBackgroundThresholdSeconds
+    }
+
+    private var mainSSE: SSEStreamClient?
+    private var notifSSE: SSEStreamClient?
+    private var pathMonitor: NWPathMonitor?
+    private var lastNetworkSignature: NetworkPathSignature?
+    private var scenePhaseTask: Task<Void, Never>?
+    private var offlineGraceTask: Task<Void, Never>?
+    private var snapshotSaveTask: Task<Void, Never>?
+    private var foregroundRetryTask: Task<Void, Never>?
+    private var backgroundedAt: Date?
+    private var pendingLastEventIds: [String: (hostId: String, id: String)] = [:]
+    private var lastEventIdFlushTask: Task<Void, Never>?
+    private var outboxTask: Task<Void, Never>?
+    private var activeTranscriptListener: (@MainActor (HostSSEEvent) -> Void)?
+    private var activeExtrasListener: (@MainActor (HostSSEEvent) -> Void)?
+    private var notificationWatermark = NotificationReadWatermark()
+
+    public init(http: RokBotHTTPClient? = nil, secrets: (any SecretStore)? = nil, store: PersistenceStore? = nil) {
+        let resolvedHTTP = http ?? RokBotHTTPClient()
+        let resolvedSecrets = secrets ?? KeychainStore()
+        let resolvedStore: PersistenceStore
+        if let store {
+            resolvedStore = store
+        } else {
+            resolvedStore = (try? PersistenceStore(databaseURL: PersistenceStore.defaultDatabaseURL()))
+                ?? (try! PersistenceStore(databaseURL: nil))
+        }
+        self.http = resolvedHTTP
+        self.secrets = resolvedSecrets
+        self.store = resolvedStore
+        self.home = HomeViewModel(http: resolvedHTTP, store: resolvedStore)
+        self.voiceCall = VoiceCallEngine(http: resolvedHTTP, store: resolvedStore)
+
+        Task { [weak self] in
+            await self?.bootstrap()
+        }
+    }
+
+    public func bootstrap() async {
+        appearance = await store.loadAppearance()
+        language = await store.loadLanguage()
+        globalAvatarStyle = await store.loadGlobalAvatarStyle()
+        hapticsEnabled = await store.loadHapticsEnabled()
+        botColorInChat = await store.loadBotColorInChat()
+        streamingReplies = await store.loadStreamingReplies()
+        RokBotHaptics.isEnabled = hapticsEnabled
+        L10n.language = language
+
+        await http.setUnauthorizedHandler { [weak self] in
+            await MainActor.run {
+                self?.handleUnauthorized()
+            }
+        }
+
+        self.savedAccounts = await store.loadSavedAccounts()
+
+        if let savedHost = await store.loadHostProfile(),
+           let token = try? secrets.loadSecret(forAccount: savedHost.hostId),
+           !token.isEmpty,
+           let baseURL = URL(string: savedHost.gatewayUrl) {
+            self.hostProfile = savedHost
+            self.isPaired = true
+            await http.configure(baseURL: baseURL, token: token)
+            voiceCall.configure(hostId: savedHost.hostId)
+            await syncCurrentAccountToStore(token: token)
+            await evaluateOnboardingStatus(for: savedHost)
+            await loadCachedHome(hostId: savedHost.hostId)
+            await startStreams(profile: savedHost, baseURL: baseURL, token: token)
+            await refreshAll()
+            startNetworkMonitor()
+            Task { [weak self] in
+                await self?.checkAppUpdates(force: false)
+            }
+        }
+    }
+
+    public func setAppearance(_ newAppearance: AppAppearance) {
+        appearance = newAppearance
+        Task { try? await store.saveAppearance(newAppearance) }
+    }
+
+    public func setLanguage(_ newLanguage: AppLanguage) {
+        language = newLanguage
+        L10n.language = newLanguage
+        Task { try? await store.saveLanguage(newLanguage) }
+    }
+
+    public func setGlobalAvatarStyle(_ style: BotAvatarStyle) {
+        globalAvatarStyle = style
+        Task {
+            try? await store.saveGlobalAvatarStyle(style)
+            _ = try? await http.setHostSettings(["defaultBotAvatarStyle": .string(style.rawValue)])
+        }
+    }
+
+    public func setHapticsEnabled(_ enabled: Bool) {
+        hapticsEnabled = enabled
+        RokBotHaptics.isEnabled = enabled
+        Task {
+            try? await store.saveHapticsEnabled(enabled)
+            if let updated = try? await http.setHostSettings(["hapticFeedbackEnabled": .bool(enabled)]) {
+                home.updateSettings(updated)
+            }
+        }
+    }
+
+    public func setBotColorInChat(_ enabled: Bool) {
+        botColorInChat = enabled
+        Task {
+            try? await store.saveBotColorInChat(enabled)
+            if let updated = try? await http.setHostSettings(["botColorInChatEnabled": .bool(enabled)]) {
+                home.updateSettings(updated)
+            }
+        }
+    }
+
+    public func setStreamingReplies(_ enabled: Bool) {
+        streamingReplies = enabled
+        Task {
+            try? await store.saveStreamingReplies(enabled)
+            if let updated = try? await http.setHostSettings(["streamingReplies": .bool(enabled)]) {
+                home.updateSettings(updated)
+            }
+        }
+    }
+
+    public func openAgent(_ agentId: String, jumpToEntryId: String? = nil) {
+        pendingJumpEntryId = jumpToEntryId
+        home.pendingJumpEntryId = jumpToEntryId
+        isSettingsPresented = false
+        isConnectorsPresented = false
+        isAvatarStylePresented = false
+        activeChatAgentId = agentId
+    }
+
+    public func consumePendingJumpEntryId() -> String? {
+        let id = pendingJumpEntryId ?? home.consumePendingJumpEntryId()
+        pendingJumpEntryId = nil
+        return id
+    }
+
+    public func updateCachedProfile(displayName: String?, avatarDataUrl: String?) {
+        if let displayName { self.profileDisplayName = displayName }
+        self.profileAvatarDataUrl = avatarDataUrl
+    }
+
+    public func setAgentAvatarStyle(agentId: String, style: BotAvatarStyle) async throws {
+        if let updated = try await http.patchAgentAvatarStyle(id: agentId, style: style) {
+            home.upsertAgent(updated)
+        } else if var local = home.agent(for: agentId) {
+            local.avatarStyle = style
+            local.explicitAvatarStyle = style
+            home.upsertAgent(local)
+        }
+    }
+
+    public func resolvedAvatarStyle(for agent: AgentSummary) -> BotAvatarStyle {
+        agent.explicitAvatarStyle ?? globalAvatarStyle
+    }
+
+    // MARK: - Sign In & Multi-Account
+
+    public static func savedAccountTokenKey(for accountId: String) -> String {
+        "saved-account:\(accountId)"
+    }
+
+    public func isCurrentAccount(_ account: SavedAccount) -> Bool {
+        guard isPaired, let currentUrl = hostProfile?.gatewayUrl else { return false }
+        let currentUser = hostProfile?.user?.username ?? ""
+        return SavedAccount.makeId(hostUrl: currentUrl, username: currentUser) == account.id
+    }
+
+    public nonisolated static func resolveCanonicalOrigin(enteredURL: URL, reportedGatewayURL: String?) -> URL {
+        func isLoopbackHost(_ host: String?) -> Bool {
+            guard let h = host?.lowercased() else { return false }
+            return h == "127.0.0.1" || h == "localhost" || h == "::1" || h == "[::1]"
+        }
+        func strippingTrailingSlash(_ u: URL) -> URL {
+            var s = u.absoluteString
+            while s.hasSuffix("/") {
+                s.removeLast()
+            }
+            return URL(string: s) ?? u
+        }
+
+        let fallback = strippingTrailingSlash(enteredURL)
+        guard let raw = reportedGatewayURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              let reported = URL(string: raw),
+              let scheme = reported.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
+              reported.host != nil else {
+            return fallback
+        }
+        if isLoopbackHost(reported.host) && !isLoopbackHost(enteredURL.host) {
+            return fallback
+        }
+        if enteredURL.scheme?.lowercased() == "https" && scheme == "http" {
+            return fallback
+        }
+        return strippingTrailingSlash(reported)
+    }
+
+    public func login(hostURLString: String, username: String, password: String, preferTailcat: Bool = true) async throws {
+        var trimmed = hostURLString.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isTailcatEntry = trimmed.lowercased().hasPrefix("tailcat://connect/")
+            || (trimmed.hasPrefix("tc") && trimmed.count > 30)
+        if isTailcatEntry {
+            throw RokBotError.invalidURL(
+                L10n.t(
+                    "当前 iOS 版本暂未内置 Tailcat 运行时，请填写 HTTP/HTTPS Host 地址。",
+                    "This iOS build does not bundle the Tailcat runtime yet. Please enter an HTTP(S) Host URL."
+                )
+            )
+        }
+        UserDefaults.standard.set(preferTailcat, forKey: "rokbot.preferTailcat")
+        if !trimmed.contains("://") {
+            trimmed = "http://\(trimmed)"
+        }
+        while trimmed.hasSuffix("/") {
+            trimmed.removeLast()
+        }
+        guard let url = URL(string: trimmed), url.host != nil else {
+            throw RokBotError.invalidURL(L10n.t("请输入有效的 Host 地址", "Enter a valid Host URL"))
+        }
+
+        if isPaired {
+            await syncCurrentAccountToStore()
+        }
+
+        let clientId = getOrCreateInstallId()
+        let deviceName = currentDeviceName()
+        let req = PairRequest(
+            deviceName: deviceName,
+            clientDeviceId: clientId,
+            username: username.isEmpty ? "admin" : username,
+            password: password
+        )
+        let resp = try await http.login(hostURL: url, request: req)
+        let canonicalOrigin = Self.resolveCanonicalOrigin(enteredURL: url, reportedGatewayURL: resp.gatewayUrl)
+        let profile = HostProfile(gatewayUrl: canonicalOrigin.absoluteString, deviceId: resp.deviceId, user: resp.user)
+
+        try secrets.saveSecret(resp.token, forAccount: profile.hostId)
+        try await store.saveHostProfile(profile)
+
+        self.hostProfile = profile
+        self.isPaired = true
+        self.profileDisplayName = resp.user?.displayName ?? resp.user?.username
+        self.profileAvatarDataUrl = nil
+        await http.configure(baseURL: canonicalOrigin, token: resp.token)
+        voiceCall.configure(hostId: profile.hostId)
+        await syncCurrentAccountToStore(token: resp.token)
+        await evaluateOnboardingStatus(for: profile)
+        notificationWatermark = await store.loadNotificationWatermark(hostId: profile.hostId)
+        await home.configure(hostId: profile.hostId)
+        await startStreams(profile: profile, baseURL: canonicalOrigin, token: resp.token)
+        await refreshAll()
+        startNetworkMonitor()
+    }
+
+    @discardableResult
+    public func switchAccount(_ account: SavedAccount) async -> Bool {
+        await syncCurrentAccountToStore()
+
+        let tokenKey = Self.savedAccountTokenKey(for: account.id)
+        guard let token = try? secrets.loadSecret(forAccount: tokenKey),
+              !token.isEmpty,
+              let baseURL = URL(string: account.hostUrl) else {
+            return false
+        }
+
+        sessionEpoch += 1
+        await stopStreams()
+        endVoiceCall(showFeedbackIfTurns: false)
+        activeChatAgentId = nil
+        pendingJumpEntryId = nil
+        isSettingsPresented = false
+        isConnectorsPresented = false
+        isPluginsPresented = false
+        isAvatarStylePresented = false
+        home.reset()
+        await home.configure(hostId: SavedAccount.makeId(hostUrl: account.hostUrl, username: account.username))
+        notifications = []
+        unreadNotificationIds = []
+        hasUnreadNotification = false
+        notificationWatermark = NotificationReadWatermark()
+        needsModel = false
+        diskPressureWarning = nil
+        pluginRuntime = nil
+        pluginAccentHex = nil
+        modelSummary = nil
+        modelSummaryRevision += 1
+        activityInbox = []
+        activityInboxRevision += 1
+        activeVoiceCallNudge = nil
+        transcriptTailCache.removeAll()
+        tailPrefetchTimestamps.removeAll()
+        tailPrefetchInFlight.removeAll()
+        deferredRefreshTask?.cancel()
+
+        let deviceId = account.deviceId.isEmpty ? getOrCreateInstallId() : account.deviceId
+        let user = PairUser(
+            id: nil,
+            username: account.username.isEmpty ? nil : account.username,
+            displayName: account.displayName.isEmpty ? nil : account.displayName,
+            role: account.role.isEmpty ? nil : account.role
+        )
+        let profile = HostProfile(gatewayUrl: baseURL.absoluteString, deviceId: deviceId, user: user)
+        try? secrets.saveSecret(token, forAccount: profile.hostId)
+        try? await store.saveHostProfile(profile)
+
+        self.hostProfile = profile
+        self.isPaired = true
+        self.profileDisplayName = account.displayName.isEmpty ? account.username : account.displayName
+        self.profileAvatarDataUrl = account.avatarDataUrl
+
+        await http.configure(baseURL: baseURL, token: token)
+        voiceCall.configure(hostId: profile.hostId)
+        await loadCachedHome(hostId: profile.hostId)
+        await startStreams(profile: profile, baseURL: baseURL, token: token)
+        await refreshAll()
+        await syncCurrentAccountToStore(token: token)
+        startNetworkMonitor()
+        return true
+    }
+
+    public func syncCurrentAccountToStore(token overrideToken: String? = nil) async {
+        guard let profile = hostProfile else { return }
+        let token: String?
+        if let overrideToken {
+            token = overrideToken
+        } else {
+            token = await http.currentToken()
+        }
+        let user = profile.user?.username ?? ""
+        let disp = profileDisplayName ?? profile.user?.displayName ?? user
+        let role = profile.user?.role ?? ""
+        let accountId = SavedAccount.makeId(hostUrl: profile.gatewayUrl, username: user)
+
+        var list = await store.loadSavedAccounts()
+        let existing = list.first(where: { $0.id == accountId })
+        list.removeAll { $0.id == accountId }
+        let entry = SavedAccount(
+            id: accountId,
+            hostUrl: profile.gatewayUrl,
+            username: user,
+            displayName: disp,
+            customLabel: existing?.customLabel ?? "",
+            role: role,
+            deviceId: profile.deviceId,
+            avatarDataUrl: profileAvatarDataUrl ?? existing?.avatarDataUrl,
+            updatedAtMs: Date().timeIntervalSince1970 * 1000
+        )
+        list.insert(entry, at: 0)
+        self.savedAccounts = list
+        try? await store.saveSavedAccounts(list)
+        if let token, !token.isEmpty {
+            try? secrets.saveSecret(token, forAccount: Self.savedAccountTokenKey(for: accountId))
+        }
+    }
+
+    public func renameSavedAccount(id: String, label: String) async {
+        var list = await store.loadSavedAccounts()
+        if let idx = list.firstIndex(where: { $0.id == id }) {
+            list[idx].customLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.savedAccounts = list
+            try? await store.saveSavedAccounts(list)
+        }
+    }
+
+    public func removeSavedAccount(id: String) async {
+        var list = await store.loadSavedAccounts()
+        list.removeAll { $0.id == id }
+        self.savedAccounts = list
+        try? await store.saveSavedAccounts(list)
+        try? secrets.deleteSecret(forAccount: Self.savedAccountTokenKey(for: id))
+    }
+
+    public func signOut(revokeOnHost: Bool = false) async {
+        if revokeOnHost {
+            try? await http.revokeThisDevice()
+        }
+        await stopStreams()
+        endVoiceCall(showFeedbackIfTurns: false)
+        if let profile = hostProfile {
+            if revokeOnHost {
+                let accountId = SavedAccount.makeId(hostUrl: profile.gatewayUrl, username: profile.user?.username ?? "")
+                await removeSavedAccount(id: accountId)
+            }
+            try? secrets.deleteSecret(forAccount: profile.hostId)
+            await store.purgeHostData(hostId: profile.hostId)
+        }
+        try? await store.saveHostProfile(nil)
+        await http.configure(baseURL: nil, token: nil)
+        hostProfile = nil
+        isPaired = false
+        activeChatAgentId = nil
+        isSettingsPresented = false
+        isConnectorsPresented = false
+        isPluginsPresented = false
+        showOnboarding = false
+        pluginRuntime = nil
+        pluginAccentHex = nil
+        modelSummary = nil
+        modelSummaryRevision += 1
+        activityInbox = []
+        activityInboxRevision += 1
+        activeVoiceCallNudge = nil
+        transcriptTailCache.removeAll()
+        tailPrefetchTimestamps.removeAll()
+        tailPrefetchInFlight.removeAll()
+        deferredRefreshTask?.cancel()
+        home.reset()
+        notifications = []
+        unreadNotificationIds = []
+        hasUnreadNotification = false
+        notificationWatermark = NotificationReadWatermark()
+        needsModel = false
+        diskPressureWarning = nil
+    }
+
+    // MARK: - Onboarding & Plugin Runtime
+
+    private func evaluateOnboardingStatus(for profile: HostProfile) async {
+        // Do not auto-present blocking OnboardingOverlay on launch/login; keep replayable on demand from Settings -> About.
+        _ = profile
+        showOnboarding = false
+    }
+
+    public func completeOnboarding() {
+        showOnboarding = false
+        let key: String
+        if let profile = hostProfile {
+            key = SavedAccount.makeId(hostUrl: profile.gatewayUrl, username: profile.user?.username ?? "")
+        } else {
+            key = "default"
+        }
+        Task {
+            try? await store.setCompletedOnboarding(true, accountKey: key)
+        }
+    }
+
+    public func replayOnboarding() {
+        isSettingsPresented = false
+        isConnectorsPresented = false
+        isPluginsPresented = false
+        showOnboarding = true
+    }
+
+    public func refreshPluginRuntime(agentId: String? = nil) async {
+        guard isPaired else { return }
+        let targetAgent = agentId ?? activeChatAgentId ?? "main"
+        if let runtime = try? await http.getPluginRuntime(agentId: targetAgent) {
+            self.pluginRuntime = runtime
+            self.pluginAccentHex = runtime.resolvedAccentHex
+        }
+    }
+
+    public func executePluginAction(
+        pluginId: String,
+        actionId: String? = nil,
+        slotId: String? = nil,
+        agentId: String? = nil,
+        payload: [String: JSONValue]? = nil
+    ) async throws -> PluginActionResult {
+        let res = try await http.executePluginAction(
+            pluginId: pluginId,
+            actionId: actionId,
+            slotId: slotId,
+            agentId: agentId ?? activeChatAgentId ?? "main",
+            payload: payload
+        )
+        if let toast = res.toast {
+            showToast(toast.localized)
+        }
+        await refreshPluginRuntime(agentId: agentId)
+        return res
+    }
+
+    private func handleUnauthorized() {
+        Task {
+            await signOut(revokeOnHost: false)
+            showToast(L10n.t("登录凭据已失效，请重新登录", "Session expired, please sign in again"))
+        }
+    }
+
+    // MARK: - Refresh & Lifecycle
+
+    public func cachedTranscriptTail(for agentId: String) -> [TranscriptEntry]? {
+        guard let list = transcriptTailCache[agentId], !list.isEmpty else { return nil }
+        return list
+    }
+
+    public func updateTranscriptTailCache(agentId: String, entries: [TranscriptEntry], maxEntries: Int = 80) {
+        let cleaned = entries.filter { !$0.id.hasPrefix("local-") }
+        guard !cleaned.isEmpty else { return }
+        let capped = cleaned.count > maxEntries ? Array(cleaned.suffix(maxEntries)) : cleaned
+        transcriptTailCache[agentId] = capped
+    }
+
+    func mergeTranscriptEventIntoCache(_ event: HostSSEEvent, maxEntries: Int = 80) {
+        let payload = event.payload
+        guard let agentId = payload["agentId"]?.text ?? payload["activeAgentId"]?.text, !agentId.isEmpty else {
+            return
+        }
+        let type = (payload["type"]?.text ?? "").lowercased()
+        let hostId = hostProfile?.hostId ?? ""
+        var updated: [TranscriptEntry]?
+
+        switch type {
+        case "snapshot":
+            if let arr = payload["entries"]?.array {
+                let parsed = arr.compactMap { TranscriptNormaliser.normalise($0) }.filter { !$0.id.hasPrefix("local-") }
+                let capped = parsed.count > maxEntries ? Array(parsed.suffix(maxEntries)) : parsed
+                transcriptTailCache[agentId] = capped
+                updated = capped
+            }
+        case "removed":
+            let ids = Set((payload["entryIds"]?.array ?? payload["ids"]?.array ?? []).compactMap(\.text))
+            if !ids.isEmpty, var existing = transcriptTailCache[agentId] {
+                existing.removeAll { ids.contains($0.id) }
+                transcriptTailCache[agentId] = existing
+                updated = existing
+            }
+        case "appended", "updated":
+            guard let entryJson = payload["entry"],
+                  let entry = TranscriptNormaliser.normalise(entryJson),
+                  !entry.id.hasPrefix("local-") else {
+                return
+            }
+            var list = (transcriptTailCache[agentId] ?? []).filter { !$0.id.hasPrefix("local-") }
+            if let idx = list.firstIndex(where: { $0.id == entry.id }) {
+                list[idx] = entry
+            } else {
+                list.append(entry)
+            }
+            list.sort { lhs, rhs in
+                let ls = lhs.seq ?? .infinity
+                let rs = rhs.seq ?? .infinity
+                if ls != rs { return ls < rs }
+                return lhs.timestampMs < rhs.timestampMs
+            }
+            if list.count > maxEntries {
+                list = Array(list.suffix(maxEntries))
+            }
+            transcriptTailCache[agentId] = list
+            updated = list
+        default:
+            break
+        }
+
+        if let updated, !hostId.isEmpty {
+            let storeRef = store
+            Task.detached(priority: .utility) {
+                try? await storeRef.saveTail(updated, hostId: hostId, agentId: agentId)
+            }
+        }
+    }
+
+    private func prefetchAgentTailReadOnlyIfStale(agent: AgentSummary) {
+        let agentId = agent.id
+        guard !agentId.isEmpty, agentId != activeChatAgentId, isPaired else { return }
+        let cached = transcriptTailCache[agentId] ?? []
+        let lastMsgAt = agent.lastMessageAt ?? 0
+        let newestCachedTs = cached.map(\.timestampMs).max() ?? 0
+        let isStale = agent.hasUnread
+            || agent.unreadCount > 0
+            || (lastMsgAt > 0 && (cached.isEmpty || lastMsgAt > newestCachedTs + 1000))
+        guard isStale else { return }
+        let now = Date()
+        if let prev = tailPrefetchTimestamps[agentId], now.timeIntervalSince(prev) < 4 {
+            return
+        }
+        guard tailPrefetchInFlight.insert(agentId).inserted else { return }
+        tailPrefetchTimestamps[agentId] = now
+        let reqEpoch = sessionEpoch
+        let hostId = hostProfile?.hostId ?? ""
+        Task { [weak self] in
+            guard let self else { return }
+            defer { self.tailPrefetchInFlight.remove(agentId) }
+            guard let page = try? await self.http.getAgentTranscriptWindow(id: agentId, limit: 30),
+                  !page.entries.isEmpty,
+                  self.sessionEpoch == reqEpoch else { return }
+            self.updateTranscriptTailCache(agentId: agentId, entries: page.entries)
+            if !hostId.isEmpty, let merged = self.transcriptTailCache[agentId] {
+                let storeRef = self.store
+                Task.detached(priority: .utility) {
+                    try? await storeRef.saveTail(merged, hostId: hostId, agentId: agentId)
+                }
+            }
+        }
+    }
+
+    public func refreshAll() async {
+        guard isPaired else { return }
+        let reqEpoch = sessionEpoch
+        do {
+            // Phase 1 (critical): fetch roster first; secondary status/settings timeouts must not drop agents.
+            async let agentsTask = http.listAgents()
+            async let statusTask = try? http.getConnectStatus()
+            async let settingsTask = try? http.getHostSettings()
+
+            let agents = try await agentsTask
+            let status = await statusTask
+            let settings = await settingsTask
+            guard reqEpoch == sessionEpoch else { return }
+            foregroundRetryTask?.cancel()
+            foregroundRetryTask = nil
+            if let status {
+                self.needsModel = status.needsModel
+            }
+            self.routeMode = await http.lastRouteHeader ?? self.routeMode
+            self.isSnapshotStale = false
+            self.markConnectionHealthy()
+            if let settings {
+                self.globalAvatarStyle = settings.defaultBotAvatarStyle
+                try? await store.saveGlobalAvatarStyle(settings.defaultBotAvatarStyle)
+                if let hostHaptics = settings.raw["hapticFeedbackEnabled"]?.bool {
+                    self.hapticsEnabled = hostHaptics
+                    RokBotHaptics.isEnabled = hostHaptics
+                    try? await store.saveHapticsEnabled(hostHaptics)
+                }
+                if let hostBotColor = settings.raw["botColorInChatEnabled"]?.bool {
+                    self.botColorInChat = hostBotColor
+                    try? await store.saveBotColorInChat(hostBotColor)
+                }
+                if let hostStreaming = settings.raw["streamingReplies"]?.bool {
+                    self.streamingReplies = hostStreaming
+                    try? await store.saveStreamingReplies(hostStreaming)
+                }
+                let interimMainId = settings.raw["mainAgentId"]?.text
+                await home.applyFreshData(agents: agents, settings: settings, mainAgentId: interimMainId)
+            } else {
+                await home.applyFreshData(agents: agents, settings: home.settings, mainAgentId: home.mainAgentId)
+            }
+            scheduleSnapshotSave()
+
+            if activeChatAgentId == nil {
+                let topUnread = agents
+                    .filter { $0.hasUnread || $0.unreadCount > 0 }
+                    .sorted { ($0.lastMessageAt ?? 0) > ($1.lastMessageAt ?? 0) }
+                    .prefix(2)
+                for ag in topUnread {
+                    prefetchAgentTailReadOnlyIfStale(agent: ag)
+                }
+            }
+
+            // Phase 2 (deferred): secondary metadata loaded asynchronously without blocking chat opening.
+            deferredRefreshTask?.cancel()
+            deferredRefreshTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 180_000_000)
+                guard let self, !Task.isCancelled, self.sessionEpoch == reqEpoch, self.isPaired else { return }
+                async let profileTask = try? self.http.getProfile()
+                async let notifsTask = try? self.http.getNotifications()
+                async let mainAgentTask = try? self.http.getMainAgentId()
+                async let notifSettingsTask = try? self.http.fetchNotificationSettings()
+
+                let (prof, notifs, fetchedMainId, fetchedNotifSettings) = await (profileTask, notifsTask, mainAgentTask, notifSettingsTask)
+                guard !Task.isCancelled, self.sessionEpoch == reqEpoch else { return }
+                if let fetchedNotifSettings {
+                    self.onHostNotificationSettingsLoaded?(fetchedNotifSettings)
+                }
+                if let prof {
+                    let unwrapped = prof["profile"] ?? prof
+                    let resolvedDisplay = unwrapped["displayName"]?.text?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let resolvedUsername = unwrapped["username"]?.text?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let resolvedRole = unwrapped["role"]?.text?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    self.profileDisplayName = (resolvedDisplay?.isEmpty == false ? resolvedDisplay : nil)
+                        ?? self.hostProfile?.user?.displayName
+                    self.profileAvatarDataUrl = unwrapped["avatarDataUrl"]?.text
+                    if var hp = self.hostProfile {
+                        let prevUser = hp.user
+                        hp.user = PairUser(
+                            id: unwrapped["id"]?.text ?? prevUser?.id,
+                            username: (resolvedUsername?.isEmpty == false ? resolvedUsername : nil) ?? prevUser?.username,
+                            displayName: self.profileDisplayName ?? prevUser?.displayName,
+                            role: (resolvedRole?.isEmpty == false ? resolvedRole : nil) ?? prevUser?.role
+                        )
+                        self.hostProfile = hp
+                        try? await self.store.saveHostProfile(hp)
+                    }
+                } else {
+                    self.profileDisplayName = self.hostProfile?.user?.displayName
+                }
+                if let notifs {
+                    self.notifications = notifs
+                    for n in notifs where n.read != true && !self.isNotificationWatermarked(n) {
+                        self.unreadNotificationIds.insert(n.id)
+                    }
+                    self.pruneUnreadAgainstWatermark()
+                }
+                if let fetchedMainId {
+                    await self.home.applyFreshData(agents: self.home.agents, settings: self.home.settings, mainAgentId: fetchedMainId)
+                }
+                await self.syncCurrentAccountToStore()
+                await self.refreshPluginRuntime()
+                await self.loadModelSummary()
+                await self.loadActivityInbox()
+                self.scheduleSnapshotSave()
+                await self.processOutboxQueue()
+            }
+        } catch {
+            // Keep cached snapshot on failure and retry quickly if still foreground.
+            if isForegroundScene {
+                scheduleForegroundRefreshRetry()
+            }
+        }
+    }
+
+    private func scheduleForegroundRefreshRetry(attempt: Int = 0) {
+        let delays: [UInt64] = [700_000_000, 1_500_000_000, 3_000_000_000, 5_000_000_000]
+        guard attempt < delays.count else { return }
+        foregroundRetryTask?.cancel()
+        let delayNs = delays[attempt]
+        let reqEpoch = sessionEpoch
+        foregroundRetryTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: delayNs)
+            guard let self, !Task.isCancelled, self.isForegroundScene, self.isPaired, self.sessionEpoch == reqEpoch else { return }
+            if attempt >= 1 {
+                await self.http.resetConnectionsForForegroundResume()
+                if self.connectionState != .connected {
+                    await self.mainSSE?.resume(resetSession: true)
+                    await self.notifSSE?.resume(resetSession: true)
+                }
+            }
+            await self.refreshAll()
+            if self.isSnapshotStale && attempt + 1 < delays.count {
+                self.scheduleForegroundRefreshRetry(attempt: attempt + 1)
+            }
+        }
+    }
+
+    private struct NetworkPathSignature: Equatable {
+        let status: NWPath.Status
+        let interfaces: [NWInterface.InterfaceType]
+        let isExpensive: Bool
+        let isConstrained: Bool
+
+        init(path: NWPath) {
+            self.status = path.status
+            self.interfaces = path.availableInterfaces.map(\.type)
+            self.isExpensive = path.isExpensive
+            self.isConstrained = path.isConstrained
+        }
+    }
+
+    public func evaluateOfflineGrace(state: SSEConnectionState, isStale: Bool, isForeground: Bool) {
+        guard isForeground else {
+            offlineGraceTask?.cancel()
+            offlineGraceTask = nil
+            shouldShowOfflineUI = false
+            return
+        }
+        if state == .connected || (!isStale && state == .connecting) {
+            offlineGraceTask?.cancel()
+            offlineGraceTask = nil
+            shouldShowOfflineUI = false
+            return
+        }
+        if state == .paused {
+            return
+        }
+        if offlineGraceTask == nil && !shouldShowOfflineUI {
+            let graceNs = UInt64(Self.foregroundOfflineGraceSeconds * 1_000_000_000)
+            offlineGraceTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: graceNs)
+                guard !Task.isCancelled, let self else { return }
+                self.offlineGraceTask = nil
+                if self.isForegroundScene && (self.connectionState != .connected || self.isSnapshotStale) {
+                    self.shouldShowOfflineUI = true
+                }
+            }
+        }
+    }
+
+    func markConnectionHealthy() {
+        offlineGraceTask?.cancel()
+        offlineGraceTask = nil
+        shouldShowOfflineUI = false
+    }
+
+    public func handleScenePhase(_ phase: ScenePhase) {
+        guard isPaired else { return }
+        scenePhaseTask?.cancel()
+        scenePhaseTask = nil
+
+        switch phase {
+        case .active:
+            let shouldResetSockets = Self.shouldResetSocketsOnResume(backgroundedAt: backgroundedAt)
+                || connectionState == .disconnected
+                || connectionState == .paused
+            backgroundedAt = nil
+            isForegroundScene = true
+            evaluateOfflineGrace(state: connectionState, isStale: isSnapshotStale, isForeground: true)
+            scenePhaseTask = Task { [weak self] in
+                guard let self, !Task.isCancelled else { return }
+                if shouldResetSockets {
+                    await self.http.resetConnectionsForForegroundResume()
+                }
+                guard !Task.isCancelled, self.isForegroundScene else { return }
+                async let focusTask: Void = { _ = try? await self.http.setWindowFocused(true) }()
+                async let mainTask: Void = { await self.mainSSE?.resume(resetSession: shouldResetSockets) }()
+                async let notifTask: Void = {
+                    await self.notifSSE?.setExtraHeaders(["x-rokbot-foreground": "1"], reconnect: false)
+                    await self.notifSSE?.resume(resetSession: shouldResetSockets)
+                }()
+                await self.refreshAll()
+                _ = await (focusTask, mainTask, notifTask)
+            }
+        case .background:
+            isForegroundScene = false
+            backgroundedAt = Date()
+            foregroundRetryTask?.cancel()
+            foregroundRetryTask = nil
+            offlineGraceTask?.cancel()
+            offlineGraceTask = nil
+            shouldShowOfflineUI = false
+            flushLastEventIdsNow()
+            scenePhaseTask = Task { [weak self] in
+                guard let self, !Task.isCancelled, !self.isForegroundScene else { return }
+                // Pause main SSE FIRST so a stalled/cancelled setWindowFocused POST can never pause after resume.
+                await self.mainSSE?.pause()
+                guard !Task.isCancelled, !self.isForegroundScene else { return }
+                await self.notifSSE?.setExtraHeaders(["x-rokbot-foreground": "0"], reconnect: true)
+                guard !Task.isCancelled, !self.isForegroundScene else { return }
+                _ = try? await self.http.setWindowFocused(false)
+            }
+        default:
+            break
+        }
+    }
+
+    public func reconnectNow() {
+        scenePhaseTask?.cancel()
+        scenePhaseTask = nil
+        offlineGraceTask?.cancel()
+        offlineGraceTask = nil
+        scenePhaseTask = Task { [weak self] in
+            guard let self else { return }
+            await self.http.resetConnectionsForForegroundResume()
+            await self.mainSSE?.resume(resetSession: true)
+            await self.notifSSE?.resume(resetSession: true)
+            await self.refreshAll()
+        }
+    }
+
+    public func openNotifications() async {
+        if let list = try? await http.getNotifications() {
+            self.notifications = list
+            for n in list where n.read != true && !isNotificationWatermarked(n) {
+                unreadNotificationIds.insert(n.id)
+            }
+            pruneUnreadAgainstWatermark()
+        }
+        markAllNotificationsRead()
+    }
+
+    /// Global notifications switch as last reported by the Host.
+    public var notificationsEnabled: Bool { !home.settings.notificationsMuted }
+
+    public var unreadNotificationCount: Int { unreadNotificationIds.count }
+
+    public func isNotificationUnread(_ id: String) -> Bool { unreadNotificationIds.contains(id) }
+
+    public func markNotificationRead(_ id: String) {
+        unreadNotificationIds.remove(id)
+        hasUnreadNotification = !unreadNotificationIds.isEmpty
+        let ts = notifications.first(where: { $0.id == id })?.createdAtMs
+        recordNotificationReadWatermark(ids: [id], maxTimestampMs: unreadNotificationIds.isEmpty ? max(ts ?? 0, Date().timeIntervalSince1970 * 1000) : ts)
+        Task {
+            try? await http.markNotificationRead(id: id)
+        }
+    }
+
+    public func markAllNotificationsRead() {
+        unreadNotificationIds.removeAll()
+        hasUnreadNotification = false
+        let maxNotifTs = notifications.compactMap(\.createdAtMs).max() ?? 0
+        let nowMs = Date().timeIntervalSince1970 * 1000
+        recordNotificationReadWatermark(ids: notifications.map(\.id), maxTimestampMs: max(maxNotifTs, nowMs))
+        Task {
+            try? await http.markAllNotificationsRead()
+        }
+    }
+
+    public func markNotificationsReadForAgent(_ agentId: String) {
+        let matching = notifications.filter { $0.agentId == agentId }
+        let matchingIds = matching.map(\.id)
+        if !matchingIds.isEmpty {
+            unreadNotificationIds.subtract(matchingIds)
+            hasUnreadNotification = !unreadNotificationIds.isEmpty
+            let maxTs = matching.compactMap(\.createdAtMs).max()
+            recordNotificationReadWatermark(ids: matchingIds, maxTimestampMs: maxTs)
+        }
+    }
+
+    private func isNotificationWatermarked(_ notif: HostNotification) -> Bool {
+        if notificationWatermark.readIds.contains(notif.id) {
+            return true
+        }
+        if notificationWatermark.watermarkMs > 0, let ts = notif.createdAtMs, ts <= notificationWatermark.watermarkMs {
+            return true
+        }
+        return false
+    }
+
+    private func pruneUnreadAgainstWatermark() {
+        unreadNotificationIds = unreadNotificationIds.filter { id in
+            if let notif = notifications.first(where: { $0.id == id }) {
+                return !isNotificationWatermarked(notif)
+            }
+            return !notificationWatermark.readIds.contains(id)
+        }
+        hasUnreadNotification = !unreadNotificationIds.isEmpty
+    }
+
+    private func recordNotificationReadWatermark(ids: [String], maxTimestampMs: Double?) {
+        var next = notificationWatermark
+        if let ts = maxTimestampMs, ts > next.watermarkMs {
+            next.watermarkMs = ts
+        }
+        if !ids.isEmpty {
+            var seen = Set(next.readIds)
+            for id in ids where !id.isEmpty && seen.insert(id).inserted {
+                next.readIds.append(id)
+            }
+            if next.readIds.count > 200 {
+                next.readIds = Array(next.readIds.suffix(200))
+            }
+        }
+        notificationWatermark = next
+        if let hostId = hostProfile?.hostId, !hostId.isEmpty {
+            let snapshot = next
+            Task { try? await store.saveNotificationWatermark(snapshot, hostId: hostId) }
+        }
+    }
+
+    /// Master notifications switch (`HostSettings.notifications.isEnabled`), applied optimistically.
+    public func setNotificationsEnabled(_ enabled: Bool) async {
+        let previous = home.settings
+        var raw = previous.raw.object ?? [:]
+        var notif = raw["notifications"]?.object ?? [:]
+        notif["isEnabled"] = .bool(enabled)
+        raw["notifications"] = .object(notif)
+        home.updateSettings(HostSettings(raw: .object(raw)))
+        do {
+            let updated = try await http.setHostSettings(["notifications": .object(["isEnabled": .bool(enabled)])])
+            home.updateSettings(updated)
+            showToast(enabled ? L10n.t("通知已开启", "Notifications on") : L10n.t("通知已静音", "Notifications muted"))
+        } catch {
+            home.updateSettings(previous)
+            showToast(error.localizedDescription)
+        }
+    }
+
+    public func clearAllNotifications() async {
+        do {
+            try await http.clearNotifications()
+            notifications = []
+            markAllNotificationsRead()
+            showToast(L10n.t("已清空通知", "Notifications cleared"))
+        } catch {
+            showToast(error.localizedDescription)
+        }
+    }
+
+    public func sendTestNotification() async {
+        do {
+            let res = try await http.sendTestPush()
+            if res["delivered"]?.bool == false, let reason = res["reason"]?.text {
+                showToast(reason)
+            } else {
+                showToast(L10n.t("测试通知已发送", "Test notification sent"))
+            }
+            if let list = try? await http.getNotifications() { notifications = list }
+        } catch {
+            showToast(error.localizedDescription)
+        }
+    }
+
+    public static func parseMarkdownDeepLink(_ url: URL) -> RokBotDeepLink? {
+        return RokBotDeepLink.parse(url)
+    }
+
+    public func handleMarkdownDeepLink(_ url: URL) {
+        handleDeepLink(url)
+    }
+
+    public func handleDeepLink(_ url: URL) {
+        guard let target = RokBotDeepLink.parse(url) else { return }
+        switch target {
+        case .connect(let params):
+            if let theme = params.theme {
+                setAppearance(theme)
+            }
+            pendingConnectParams = params
+            if params.auto && (params.password != nil || params.token != nil) && params.url != nil {
+                Task { await performAutoConnect(params) }
+            } else if isPaired {
+                navigateForDeepLinkTab(params.tab, agentId: params.agentId)
+            }
+        case .home:
+            guard isPaired else { return }
+            isSettingsPresented = false
+            isConnectorsPresented = false
+            isAvatarStylePresented = false
+            activeChatAgentId = nil
+        case .connectors:
+            guard isPaired else { return }
+            isSettingsPresented = false
+            isAvatarStylePresented = false
+            isConnectorsPresented = true
+        case .avatarStyle(let agentId):
+            guard isPaired else { return }
+            isSettingsPresented = false
+            isConnectorsPresented = false
+            avatarStyleTargetAgentId = agentId
+            isAvatarStylePresented = true
+        case .plugin(let pluginId, let conversationId, let machineId, let tabId):
+            guard isPaired else { return }
+            isSettingsPresented = false
+            isConnectorsPresented = false
+            isAvatarStylePresented = false
+            pendingPluginPanel = PluginPanelLaunchTarget(
+                pluginId: pluginId,
+                conversationId: conversationId,
+                machineId: machineId,
+                tabId: tabId
+            )
+        case .agent(let id):
+            guard isPaired else { return }
+            isSettingsPresented = false
+            isConnectorsPresented = false
+            isAvatarStylePresented = false
+            if id.lowercased() == "agy-remote" {
+                pendingPluginPanel = PluginPanelLaunchTarget(pluginId: "agy-remote")
+            } else {
+                activeChatAgentId = id
+            }
+        case .settings(let anchor, let agentId):
+            if !isPaired {
+                if anchor == "about" {
+                    isAboutOnlyPresented = true
+                }
+                return
+            }
+            if anchor == "connectors" {
+                isSettingsPresented = false
+                isPluginsPresented = false
+                isConnectorsPresented = true
+                return
+            }
+            if anchor == "plugins" {
+                isSettingsPresented = false
+                isConnectorsPresented = false
+                isPluginsPresented = true
+                return
+            }
+            if anchor == "avatar-style" {
+                isSettingsPresented = false
+                avatarStyleTargetAgentId = agentId
+                isAvatarStylePresented = true
+                return
+            }
+            if anchor == "context", let agentId {
+                activeChatAgentId = agentId
+            }
+            settingsDeepLinkAnchor = anchor
+            isSettingsPresented = true
+        }
+    }
+
+    public func performAutoConnect(_ params: RokBotConnectUriParams) async {
+        isAutoPairing = true
+        defer { isAutoPairing = false }
+        do {
+            guard let targetUrl = params.url ?? hostProfile?.gatewayUrl else { return }
+            if let password = params.password, !password.isEmpty {
+                try await login(
+                    hostURLString: targetUrl,
+                    username: params.username ?? "admin",
+                    password: password
+                )
+            } else if let token = params.token, !token.isEmpty,
+                      let baseURL = URL(string: targetUrl) {
+                let profile = HostProfile(gatewayUrl: baseURL.absoluteString, deviceId: getOrCreateInstallId(), user: nil)
+                try secrets.saveSecret(token, forAccount: profile.hostId)
+                try await store.saveHostProfile(profile)
+                self.hostProfile = profile
+                self.isPaired = true
+                await http.configure(baseURL: baseURL, token: token)
+                await home.configure(hostId: profile.hostId)
+                await syncCurrentAccountToStore(token: token)
+                await evaluateOnboardingStatus(for: profile)
+                await startStreams(profile: profile, baseURL: baseURL, token: token)
+                await refreshAll()
+                startNetworkMonitor()
+            } else {
+                return
+            }
+            navigateForDeepLinkTab(params.tab, agentId: params.agentId)
+            pendingConnectParams = nil
+        } catch {
+            showToast(error.localizedDescription)
+        }
+    }
+
+    private func navigateForDeepLinkTab(_ tab: String?, agentId: String?) {
+        guard isPaired else { return }
+        isSettingsPresented = false
+        isConnectorsPresented = false
+        isAvatarStylePresented = false
+        switch tab?.lowercased() {
+        case "connectors":
+            isConnectorsPresented = true
+        case "avatar", "avatar-style":
+            avatarStyleTargetAgentId = agentId
+            isAvatarStylePresented = true
+        case "settings":
+            isSettingsPresented = true
+        case "chat":
+            if let agentId, !agentId.isEmpty {
+                activeChatAgentId = agentId
+            } else if let first = home.agents.first(where: { !$0.isHiddenFromSidebar }) {
+                activeChatAgentId = first.id
+            }
+        default:
+            activeChatAgentId = nil
+        }
+    }
+
+    public func registerChatListeners(
+        transcript: @escaping @MainActor (HostSSEEvent) -> Void,
+        extras: @escaping @MainActor (HostSSEEvent) -> Void
+    ) {
+        activeTranscriptListener = transcript
+        activeExtrasListener = extras
+    }
+
+    public func clearChatListeners() {
+        activeTranscriptListener = nil
+        activeExtrasListener = nil
+    }
+
+    public func showToast(_ message: String) {
+        toastMessage = message
+        Task {
+            try? await Task.sleep(nanoseconds: 2_800_000_000)
+            if toastMessage == message {
+                toastMessage = nil
+            }
+        }
+    }
+
+    // MARK: - App-Wide Voice Call Controls
+
+    public func startVoiceCall(agentId: String) {
+        if activeVoiceCallNudge?.agentId == agentId {
+            activeVoiceCallNudge = nil
+        }
+        if let hostId = hostProfile?.hostId, !hostId.isEmpty {
+            voiceCall.configure(hostId: hostId)
+        }
+        if isVoiceCallPresented, voiceCallAgentId == agentId {
+            isVoiceCallExpanded = true
+            return
+        }
+        if isVoiceCallPresented, voiceCallAgentId != agentId {
+            endVoiceCall(showFeedbackIfTurns: false)
+        }
+        voiceCallAgentId = agentId
+        isVoiceCallExpanded = true
+        isVoiceCallPresented = true
+    }
+
+    public func minimizeVoiceCall() {
+        isVoiceCallExpanded = false
+    }
+
+    public func expandVoiceCall() {
+        guard isVoiceCallPresented else { return }
+        isVoiceCallExpanded = true
+    }
+
+    public func endVoiceCall(ending: String = "hung-up", showFeedbackIfTurns: Bool = true) {
+        let targetAgentId = voiceCallAgentId ?? voiceCall.activeAgentId
+        let hadTurns = !voiceCall.recordedTurns.isEmpty || !voiceCall.botTranscript.isEmpty || !voiceCall.userTranscript.isEmpty
+        var receipt: VoiceCallReceipt?
+        if voiceCall.isCallActive {
+            receipt = voiceCall.stopCall(ending: ending, recordReceipt: false)
+        } else {
+            receipt = voiceCall.lastCompletedReceipt
+        }
+        isVoiceCallPresented = false
+        isVoiceCallExpanded = true
+        voiceCallAgentId = nil
+
+        if let targetAgentId, let receipt, (receipt.durationMs > 0 || !receipt.turns.isEmpty) {
+            pendingOptimisticVoiceReceiptsByAgent[targetAgentId, default: []].append(receipt)
+            onOptimisticVoiceReceiptCreated?(targetAgentId, receipt)
+        }
+
+        // Post-call feedback sheet intentionally disabled per user preference.
+        if false, showFeedbackIfTurns, hadTurns, let targetAgentId = targetAgentId {
+            voiceCallFeedbackAgentId = targetAgentId
+            voiceCallFeedbackReceipt = receipt
+        }
+    }
+
+    public func consumeOptimisticVoiceReceipts(for agentId: String) -> [VoiceCallReceipt] {
+        pendingOptimisticVoiceReceiptsByAgent.removeValue(forKey: agentId) ?? []
+    }
+
+    public func transferVoiceCall(toAgentId: String, reason: String? = nil, greeting: String? = nil) async -> Bool {
+        let ok = await voiceCall.transferCall(toAgentId: toAgentId, reason: reason)
+        if ok {
+            voiceCallAgentId = toAgentId
+            let targetName = home.agent(for: toAgentId)?.name ?? toAgentId
+            let msg = (greeting?.isEmpty == false)
+                ? greeting!
+                : L10n.t("已转接通话至 \(targetName)", "Transferred call to \(targetName)")
+            showToast(msg)
+        }
+        return ok
+    }
+
+    public func dismissVoiceCallFeedback() {
+        voiceCallFeedbackReceipt = nil
+        voiceCallFeedbackAgentId = nil
+    }
+
+    // MARK: - Outbox Retry Worker (UX_SPEC §9.3)
+
+    public func enqueueOutbox(_ item: OutboxItem) async {
+        guard let hostId = hostProfile?.hostId else { return }
+        var list = await store.loadOutbox(hostId: hostId)
+        list.append(item)
+        try? await store.saveOutbox(list, hostId: hostId)
+    }
+
+    public func retryOutboxItem(id: String) async {
+        guard let hostId = hostProfile?.hostId else { return }
+        var list = await store.loadOutbox(hostId: hostId)
+        if let idx = list.firstIndex(where: { $0.id == id }) {
+            list[idx].isPermanentFailure = false
+            list[idx].nextAttemptAtMs = 0
+            list[idx].attempts = 0
+            try? await store.saveOutbox(list, hostId: hostId)
+        }
+        await processOutboxQueue()
+    }
+
+    public func discardOutboxItem(id: String) async {
+        guard let hostId = hostProfile?.hostId else { return }
+        var list = await store.loadOutbox(hostId: hostId)
+        list.removeAll { $0.id == id }
+        try? await store.saveOutbox(list, hostId: hostId)
+    }
+
+    public func processOutboxQueue() async {
+        guard isPaired, let hostId = hostProfile?.hostId else { return }
+        let queue = await store.loadOutbox(hostId: hostId)
+        guard !queue.isEmpty else { return }
+
+        let now = Date().timeIntervalSince1970 * 1000
+        var blockedAgents: Set<String> = []
+        var updated: [OutboxItem] = []
+
+        for var item in queue {
+            // FIFO per agent (`UX_SPEC` §9.3)
+            if blockedAgents.contains(item.agentId) || item.isPermanentFailure || item.attempts >= 5 || item.nextAttemptAtMs > now {
+                blockedAgents.insert(item.agentId)
+                updated.append(item)
+                continue
+            }
+
+            do {
+                let alreadyAccepted = (try? await http.promptAcceptanceStatus(agentId: item.agentId, clientNonce: item.clientNonce)) ?? false
+                if !alreadyAccepted {
+                    // Finish pending uploads if any
+                    var committedPaths = item.attachmentPaths
+                    var committedNames = item.attachmentNames
+                    for att in item.pendingUploads {
+                        if let path = att.committedPath {
+                            committedPaths.append(path)
+                            committedNames.append(att.name)
+                        } else if let fileData = try? Data(contentsOf: URL(fileURLWithPath: att.localPath)) {
+                            let path = try await http.uploadAttachmentChunked(
+                                agentId: item.agentId,
+                                uploadId: att.uploadId,
+                                filename: att.name,
+                                data: fileData,
+                                startOffset: att.uploadedOffset
+                            )
+                            committedPaths.append(path)
+                            committedNames.append(att.name)
+                        }
+                    }
+                    _ = try await http.sendPrompt(
+                        agentId: item.agentId,
+                        clientNonce: item.clientNonce,
+                        prompt: item.prompt,
+                        attachmentPaths: committedPaths,
+                        attachmentNames: committedNames
+                    )
+                }
+                // Succeeded — drop from outbox!
+            } catch let err as RokBotError {
+                item.lastError = err.localizedDescription
+                item.attempts += 1
+                if err.isPermanentSendFailure {
+                    item.isPermanentFailure = true
+                } else {
+                    let backoffSec = min(60.0, pow(2.0, Double(item.attempts)))
+                    item.nextAttemptAtMs = now + backoffSec * 1000
+                }
+                blockedAgents.insert(item.agentId)
+                updated.append(item)
+            } catch {
+                item.lastError = error.localizedDescription
+                item.attempts += 1
+                let backoffSec = min(60.0, pow(2.0, Double(item.attempts)))
+                item.nextAttemptAtMs = now + backoffSec * 1000
+                blockedAgents.insert(item.agentId)
+                updated.append(item)
+            }
+        }
+
+        try? await store.saveOutbox(updated, hostId: hostId)
+    }
+
+    // MARK: - Private SSE & Cache
+
+    private func loadCachedHome(hostId: String) async {
+        notificationWatermark = await store.loadNotificationWatermark(hostId: hostId)
+        await home.configure(hostId: hostId)
+        if let snap = await store.loadHomeSnapshot(hostId: hostId) {
+            self.isSnapshotStale = snap.isStale()
+            self.profileDisplayName = snap.profileDisplayName ?? hostProfile?.user?.displayName
+            await home.applyCachedSnapshot(snap)
+        }
+    }
+
+    private func startStreams(profile: HostProfile, baseURL: URL, token: String) async {
+        await stopStreams()
+
+        let lastMainId = await store.loadLastEventId(hostId: profile.hostId, stream: "main")
+        // Subscribe to unfiltered /events so all channels (incl. app-update, notifications-read, voice-transfer, skills-review, main-agent) arrive.
+        let main = SSEStreamClient(
+            baseURL: baseURL,
+            token: token,
+            path: "/events",
+            initialLastEventId: lastMainId
+        )
+        await main.setHandlers(
+            onEvent: { [weak self] event in
+                await self?.handleMainSSE(event)
+            },
+            onState: { [weak self] state in
+                await MainActor.run {
+                    guard let self else { return }
+                    self.connectionState = state
+                    if state == .connected {
+                        self.markConnectionHealthy()
+                        Task { await self.processOutboxQueue() }
+                        if self.isSnapshotStale {
+                            Task { await self.refreshAll() }
+                        }
+                    } else {
+                        self.evaluateOfflineGrace(
+                            state: state,
+                            isStale: self.isSnapshotStale,
+                            isForeground: self.isForegroundScene
+                        )
+                    }
+                }
+            },
+            onUnauthorized: { [weak self] in
+                await MainActor.run { self?.handleUnauthorized() }
+            }
+        )
+        self.mainSSE = main
+        await main.start()
+
+        let lastNotifId = await store.loadLastEventId(hostId: profile.hostId, stream: "notifications")
+        let notif = SSEStreamClient(
+            baseURL: baseURL,
+            token: token,
+            path: "/notifications/events",
+            extraHeaders: ["x-rokbot-foreground": "1"],
+            initialLastEventId: lastNotifId
+        )
+        await notif.setHandlers(
+            onEvent: { [weak self] event in
+                await self?.handleNotificationSSE(event)
+            },
+            onState: { _ in },
+            onUnauthorized: { [weak self] in
+                await MainActor.run { self?.handleUnauthorized() }
+            }
+        )
+        self.notifSSE = notif
+        await notif.start()
+    }
+
+    private func stopStreams() async {
+        flushLastEventIdsNow()
+        await mainSSE?.stop()
+        await notifSSE?.stop()
+        mainSSE = nil
+        notifSSE = nil
+        connectionState = .disconnected
+    }
+
+    private func scheduleLastEventIdSave(stream: String, hostId: String, id: String) {
+        pendingLastEventIds[stream] = (hostId: hostId, id: id)
+        guard lastEventIdFlushTask == nil else { return }
+        lastEventIdFlushTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            guard !Task.isCancelled else { return }
+            self?.flushLastEventIdsNow()
+        }
+    }
+
+    private func flushLastEventIdsNow() {
+        lastEventIdFlushTask?.cancel()
+        lastEventIdFlushTask = nil
+        guard !pendingLastEventIds.isEmpty else { return }
+        let batch = pendingLastEventIds
+        pendingLastEventIds.removeAll()
+        let storeRef = store
+        let runWrite: @Sendable (@escaping @Sendable () -> Void) -> Void = { onDone in
+            Task.detached(priority: .utility) {
+                for (stream, entry) in batch {
+                    try? await storeRef.saveLastEventId(entry.id, hostId: entry.hostId, stream: stream)
+                }
+                onDone()
+            }
+        }
+        if let runner = backgroundTaskRunner {
+            runner(runWrite)
+        } else {
+            runWrite {}
+        }
+    }
+
+    public static func parseDiskPressureWarning(_ payload: JSONValue) -> String? {
+        guard !payload.isNull, let obj = payload.object else { return nil }
+        if obj["active"]?.bool == false || obj["isLow"]?.bool == false { return nil }
+        let level = (obj["level"]?.text ?? obj["severity"]?.text ?? obj["state"]?.text ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        guard level == "warn" || level == "warning" || level == "critical" else { return nil }
+        let freeBytes = positiveDiskBytes(obj, keys: ["freeBytes", "availableBytes", "diskFreeBytes"])
+            ?? positiveDiskBytes(obj, keys: ["freeMb", "availableMb"], multiplier: 1024 * 1024)
+            ?? 0
+        let totalBytes = positiveDiskBytes(obj, keys: ["totalBytes", "diskTotalBytes"])
+            ?? positiveDiskBytes(obj, keys: ["totalMb"], multiplier: 1024 * 1024)
+            ?? 0
+        guard freeBytes > 0 || totalBytes > 0 else { return nil }
+        let freeMb = Int64(freeBytes / (1024 * 1024))
+        if level == "critical" {
+            return freeMb > 0
+                ? L10n.t("云端存储空间严重不足（剩余 \(freeMb) MB）", "Box disk space critically low (\(freeMb) MB free)")
+                : L10n.t("云端存储空间严重不足", "Box disk space critically low")
+        }
+        return freeMb > 0
+            ? L10n.t("云端存储空间偏低（剩余 \(freeMb) MB）", "Box disk space low (\(freeMb) MB free)")
+            : L10n.t("云端存储空间偏低", "Box disk space low")
+    }
+
+    private static func positiveDiskBytes(_ obj: [String: JSONValue], keys: [String], multiplier: Double = 1) -> Double? {
+        for key in keys {
+            if let v = obj[key]?.double, v.isFinite, v > 0 {
+                return v * multiplier
+            }
+        }
+        return nil
+    }
+
+    func setPairedForTesting(_ paired: Bool) {
+        isPaired = paired
+    }
+
+    func handleMainSSE(_ event: HostSSEEvent) async {
+        if let id = event.id, let hostId = hostProfile?.hostId {
+            scheduleLastEventIdSave(stream: "main", hostId: hostId, id: id)
+        }
+
+        switch event.channel {
+        case "agents":
+            if let arr = event.payload["agents"]?.array {
+                let list = arr.compactMap(AgentSummary.init(json:))
+                home.replaceRoster(list)
+                scheduleSnapshotSave()
+            }
+
+        case "agent-upserted":
+            if let agentJson = event.payload["agent"] ?? Optional(event.payload),
+               let agent = AgentSummary(json: agentJson) {
+                home.upsertAgent(agent)
+                if agent.id != activeChatAgentId, (agent.hasUnread || agent.unreadCount > 0 || (agent.lastMessageAt ?? 0) > 0) {
+                    prefetchAgentTailReadOnlyIfStale(agent: agent)
+                }
+                scheduleSnapshotSave()
+            }
+
+        case "agent-deleted":
+            if let id = event.payload["id"]?.text {
+                transcriptTailCache.removeValue(forKey: id)
+                home.removeAgent(id: id)
+                if let hostId = hostProfile?.hostId {
+                    await store.purgeAgentData(hostId: hostId, agentId: id)
+                }
+                if activeChatAgentId == id {
+                    activeChatAgentId = nil
+                }
+                scheduleSnapshotSave()
+            }
+
+        case "host-settings":
+            if event.payload["fields"] != nil {
+                if let fields = event.payload["fields"]?.array,
+                   fields.contains(where: { $0.text == "updates" }) {
+                    updatesConfigRevision += 1
+                }
+                if let settings = try? await http.getHostSettings() {
+                    home.updateSettings(settings)
+                    scheduleSnapshotSave()
+                }
+            } else if event.payload["pinnedAgentIds"] != nil {
+                home.updateSettings(HostSettings(raw: event.payload))
+                scheduleSnapshotSave()
+            }
+
+        case "app-update":
+            let targetPlat = (event.payload["platform"]?.text ?? "").lowercased()
+            if targetPlat.isEmpty || targetPlat == "ios" || targetPlat == "all" {
+                if let interim = AppUpdateManifest(json: event.payload, defaultPlatform: "ios") {
+                    let curVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.34"
+                    let curBuild = Int(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "34") ?? 34
+                    if interim.isNewerThan(currentVersion: curVer, currentBuild: curBuild) {
+                        availableAppUpdate = interim
+                        isAppUpdateDismissed = false
+                        showToast(L10n.t("发现新版本 v\(interim.versionName)", "Update v\(interim.versionName) available"))
+                    }
+                }
+                Task { [weak self] in
+                    await self?.checkAppUpdates(force: true)
+                }
+            }
+            updatesConfigRevision += 1
+
+        case "box-disk-pressure":
+            diskPressureWarning = Self.parseDiskPressureWarning(event.payload)
+
+        case "transcript":
+            mergeTranscriptEventIntoCache(event)
+            activeTranscriptListener?(event)
+
+        case "reasoning", "task-progress":
+            activeTranscriptListener?(event)
+
+        case "notifications-read":
+            unreadNotificationIds.removeAll()
+            hasUnreadNotification = false
+
+        case "voice-transfer":
+            if let toAgentId = event.payload["toAgentId"]?.text, !toAgentId.isEmpty, isVoiceCallPresented {
+                voiceCallAgentId = toAgentId
+                let greeting = event.payload["handoffGreeting"]?.text
+                showToast((greeting?.isEmpty == false) ? greeting! : L10n.t("已转接通话", "Call transferred"))
+            }
+
+        case "model-config":
+            Task { [weak self] in
+                await self?.loadModelSummary()
+            }
+
+        case "voice-call-nudge":
+            handleVoiceCallNudge(event.payload)
+
+        case "activity-inbox":
+            Task { [weak self] in
+                await self?.loadActivityInbox()
+            }
+
+        default:
+            activeExtrasListener?(event)
+        }
+    }
+
+    // MARK: - Voice Call Nudge & Activity Inbox (Track D2 / D3)
+
+    public var unreadActivityInboxCount: Int {
+        activityInbox.filter(\.isUnread).count
+    }
+
+    public func handleVoiceCallNudge(_ payload: JSONValue) {
+        guard let nudge = VoiceCallNudge(json: payload) else { return }
+        if voiceCall.isCallActive {
+            if voiceCallAgentId == nudge.agentId || voiceCall.activeAgentId == nudge.agentId {
+                return
+            }
+            if let callId = nudge.callId, !callId.isEmpty, voiceCall.activeCallId == callId {
+                return
+            }
+        }
+        activeVoiceCallNudge = nudge
+    }
+
+    public func dismissVoiceCallNudge() {
+        activeVoiceCallNudge = nil
+    }
+
+    public func joinVoiceCallFromNudge(_ nudge: VoiceCallNudge) {
+        activeVoiceCallNudge = nil
+        startVoiceCall(agentId: nudge.agentId)
+    }
+
+    public func loadActivityInbox(status: String? = nil, agentId: String? = nil, limit: Int = 50) async {
+        guard isPaired else { return }
+        if let items = try? await http.getActivityInbox(status: status, agentId: agentId, limit: limit) {
+            activityInbox = items
+            activityInboxRevision += 1
+        }
+    }
+
+    public func markAllActivityInboxRead() async {
+        do {
+            try await http.markAllActivityInboxRead()
+            let now = Date().timeIntervalSince1970 * 1000
+            activityInbox = activityInbox.map { item in
+                guard item.isUnread else { return item }
+                var copy = item
+                copy.status = "read"
+                copy.readAtMs = now
+                copy.updatedAtMs = now
+                return copy
+            }
+            activityInboxRevision += 1
+        } catch {
+            showToast(error.localizedDescription)
+        }
+    }
+
+    public func setActivityInboxState(id: String, state: String, resolution: String? = nil) async {
+        do {
+            let updated = try await http.setActivityInboxState(id: id, state: state, resolution: resolution)
+            let now = Date().timeIntervalSince1970 * 1000
+            if let idx = activityInbox.firstIndex(where: { $0.id == id }) {
+                if let updated {
+                    activityInbox[idx] = updated
+                } else {
+                    activityInbox[idx].status = state
+                    activityInbox[idx].updatedAtMs = now
+                    if state == "resolved" {
+                        activityInbox[idx].resolvedAtMs = now
+                    }
+                }
+            }
+            activityInboxRevision += 1
+        } catch {
+            showToast(error.localizedDescription)
+        }
+    }
+
+    public func rerunAutomationFromCard(automationId: String, agentId: String? = nil) async {
+        do {
+            _ = try await http.rerunAutomationFromCard(automationId: automationId, agentId: agentId)
+            showToast(L10n.t("已触发重新运行", "Rerun started"))
+            await loadActivityInbox()
+        } catch {
+            showToast(error.localizedDescription)
+        }
+    }
+
+    // MARK: - Model Summary & Quick Routing (R1/R2)
+
+    public func loadModelSummary() async {
+        guard isPaired else { return }
+        if let summary = try? await http.getModelSummary() {
+            applyModelSummary(summary)
+        }
+    }
+
+    public func applyModelSummary(_ summary: ModelSummaryResponse) {
+        if summary.ok || !summary.profiles.isEmpty {
+            modelSummary = summary
+            modelSummaryRevision += 1
+            needsModel = summary.profiles.isEmpty
+        }
+    }
+
+    @discardableResult
+    public func switchBotModelRoute(
+        agentId: String,
+        profileId: String?,
+        effort: String? = nil
+    ) async throws -> SetBotModelRouteResult {
+        let result = try await http.setBotModelRoute(agentId: agentId, profileId: profileId, effort: effort)
+        if var summary = modelSummary {
+            if let route = result.route {
+                summary.botRoutes[agentId] = route
+            } else {
+                summary.botRoutes.removeValue(forKey: agentId)
+            }
+            if !result.revision.isEmpty {
+                summary.revision = result.revision
+            }
+            applyModelSummary(summary)
+        } else {
+            await loadModelSummary()
+        }
+        return result
+    }
+
+    @discardableResult
+    public func switchDefaultModelRoute(
+        profileId: String?,
+        effort: String? = nil
+    ) async throws -> SetDefaultModelRouteResult {
+        let result = try await http.setDefaultModelRoute(profileId: profileId, effort: effort)
+        if var summary = modelSummary {
+            summary.defaultRoute = result.defaultRoute
+            if !result.revision.isEmpty {
+                summary.revision = result.revision
+            }
+            applyModelSummary(summary)
+        } else {
+            await loadModelSummary()
+        }
+        return result
+    }
+
+    private func handleNotificationSSE(_ event: HostSSEEvent) async {
+        if let id = event.id, let hostId = hostProfile?.hostId {
+            scheduleLastEventIdSave(stream: "notifications", hostId: hostId, id: id)
+        }
+        if let notif = HostNotification(json: event.payload) {
+            if notif.type.lowercased() == "update" {
+                Task { [weak self] in
+                    await self?.checkAppUpdates(force: true)
+                }
+            }
+            if !notifications.contains(where: { $0.id == notif.id }) {
+                notifications.insert(notif, at: 0)
+            }
+            if activeChatAgentId == notif.agentId && notif.type != "test" {
+                recordNotificationReadWatermark(ids: [notif.id], maxTimestampMs: notif.createdAtMs)
+            } else if !isNotificationWatermarked(notif) {
+                unreadNotificationIds.insert(notif.id)
+                hasUnreadNotification = true
+            }
+            if notif.type == "test" || activeChatAgentId != notif.agentId || !isForegroundScene {
+                onIncomingNotification?(notif)
+            }
+        }
+    }
+
+    // MARK: - App Updates & Push (R33)
+
+    public func checkAppUpdates(force: Bool = false) async {
+        if isCheckingAppUpdate { return }
+        if !force, let last = lastUpdateCheckAt, Date().timeIntervalSince(last) < 6 * 3600 {
+            return
+        }
+        isCheckingAppUpdate = true
+        lastUpdateCheckAt = Date()
+        defer { isCheckingAppUpdate = false }
+        let curVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.34"
+        let curBuild = Int(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "34") ?? 34
+        if let manifest = try? await http.getUpdatesManifest(platform: "ios", refresh: force) {
+            if manifest.isNewerThan(currentVersion: curVer, currentBuild: curBuild) {
+                availableAppUpdate = manifest
+                if force {
+                    isAppUpdateDismissed = false
+                }
+            } else {
+                availableAppUpdate = nil
+            }
+        }
+    }
+
+    public func dismissAppUpdateBanner() {
+        isAppUpdateDismissed = true
+    }
+
+    private func scheduleSnapshotSave() {
+        snapshotSaveTask?.cancel()
+        snapshotSaveTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            guard !Task.isCancelled, let self, let hostId = self.hostProfile?.hostId else { return }
+            let snap = HomeSnapshot(
+                agents: self.home.agents,
+                pinnedAgentIds: self.home.settings.pinnedAgentIds,
+                sidebarSections: self.home.settings.sidebarSections,
+                profileDisplayName: self.profileDisplayName,
+                profileAvatarUrl: self.profileAvatarDataUrl
+            )
+            try? await self.store.saveHomeSnapshot(snap, hostId: hostId)
+        }
+    }
+
+    private func startNetworkMonitor() {
+        pathMonitor?.cancel()
+        lastNetworkSignature = nil
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            let nextSig = NetworkPathSignature(path: path)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let prevSig = self.lastNetworkSignature
+                self.lastNetworkSignature = nextSig
+                // Ignore the initial startup callback and identical-path churn.
+                guard let prevSig, prevSig != nextSig else { return }
+                guard nextSig.status == .satisfied else { return }
+                let transitionedOnline = prevSig.status != .satisfied
+                let interfaceChanged = prevSig.interfaces != nextSig.interfaces
+                guard transitionedOnline || interfaceChanged else { return }
+                guard self.isForegroundScene, self.isPaired else { return }
+                await self.mainSSE?.reconnectNow()
+                await self.notifSSE?.reconnectNow()
+                await self.processOutboxQueue()
+            }
+        }
+        monitor.start(queue: DispatchQueue(label: "dev.rokbot.network"))
+        pathMonitor = monitor
+    }
+
+    private func getOrCreateInstallId() -> String {
+        let key = "rokbot.install.deviceId"
+        if let existing = UserDefaults.standard.string(forKey: key), !existing.isEmpty {
+            return existing
+        }
+        let created = UUID().uuidString
+        UserDefaults.standard.set(created, forKey: key)
+        return created
+    }
+
+    private func currentDeviceName() -> String {
+#if os(iOS)
+        return ProcessInfo.processInfo.hostName.isEmpty ? "iPhone" : ProcessInfo.processInfo.hostName
+#else
+        return Host.current().localizedName ?? "Apple Device"
+#endif
+    }
+}

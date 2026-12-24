@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>RokBot Desktop</title>
+    <link rel="icon" type="image/svg+xml" href="../assets/logo/rokbot-logo.svg" />
+  </head>
+  <body>
+    <main id="app">
+      <h1>RokBot Desktop Shell</h1>
+      <p id="status">Checking bridge…</p>
+    </main>
+    <script>
+      const statusEl = document.getElementById('status');
+      const ok = Boolean(window.rokbot && window.rokbot.version === 1);
+      if (statusEl) {
+        statusEl.textContent = ok ? 'window.rokbot v1 ready' : 'bridge missing';
+      }
+      window.__ROKBOT_BRIDGE_OK__ = ok;
+    </script>
+  </body>
+</html>

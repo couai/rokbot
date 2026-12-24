@@ -1,0 +1,10 @@
+[Desktop Entry]
+Version=1.0
+Name=Terminal
+Comment=Open a terminal window
+Exec=xterm -fa "Liberation Mono" -fs 11 -bg "#0f172a" -fg "#f1f5f9" +sb
+Terminal=false
+Type=Application
+Icon=utilities-terminal
+Categories=System;TerminalEmulator;
+StartupNotify=true

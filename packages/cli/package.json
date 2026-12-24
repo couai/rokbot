@@ -1,0 +1,44 @@
+{
+  "name": "rokbot",
+  "version": "0.2.0",
+  "description": "RokBot self-hosting CLI, full-screen terminal GUI (TUI), and external Tailcat P2P manager",
+  "license": "SEE LICENSE IN LICENSE",
+  "type": "module",
+  "bin": {
+    "rokbot": "bin/rokbot.mjs"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "keywords": [
+    "rokbot",
+    "cli",
+    "tui",
+    "self-hosted",
+    "tailcat",
+    "ai-assistant"
+  ],
+  "homepage": "https://rokbot.cosfoc.com",
+  "bugs": {
+    "url": "https://github.com/hongfaqiu/rokbot/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/hongfaqiu/rokbot.git",
+    "directory": "packages/cli"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "node --check bin/rokbot.mjs && node --check src/main.mjs",
+    "typecheck": "node --check bin/rokbot.mjs && node --check src/main.mjs",
+    "test": "node --test tests/*.test.mjs"
+  }
+}

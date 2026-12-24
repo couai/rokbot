@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="referrer" content="no-referrer">
+  <title>AGY Remote 控制台</title>
+  <link rel="stylesheet" href="./app.css">
+</head>
+<body>
+  <main class="agy-shell">
+    <header class="agy-header">
+      <div class="agy-title-group">
+        <div class="agy-badge" id="status-dot"></div>
+        <div>
+          <h1>AGY Remote</h1>
+          <p class="agy-sub" id="subtitle">自动发现本机 Antigravity 端口并托管转发</p>
+        </div>
+      </div>
+      <div class="agy-header-actions">
+        <button type="button" class="btn btn-secondary btn-sm" id="btn-refresh">刷新</button>
+        <button type="button" class="btn btn-primary btn-sm" id="btn-open-console" disabled>打开反重力远程</button>
+      </div>
+    </header>
+
+    <div class="agy-banner" id="error-banner" hidden></div>
+
+    <section class="agy-grid">
+      <article class="card">
+        <div class="card-label">托管代理与转发</div>
+        <div class="card-value" id="val-proxy">检测中…</div>
+        <div class="card-meta" id="meta-proxy">—</div>
+      </article>
+      <article class="card">
+        <div class="card-label">Antigravity 桌面 Hub</div>
+        <div class="card-value" id="val-hub">—</div>
+        <div class="card-meta" id="meta-hub">—</div>
+      </article>
+      <article class="card">
+        <div class="card-label">防休眠 (caffeinate)</div>
+        <div class="card-value-row">
+          <span class="card-value" id="val-caff">—</span>
+          <label class="switch" aria-label="切换防休眠">
+            <input type="checkbox" id="toggle-caff" disabled>
+            <span class="slider"></span>
+          </label>
+        </div>
+        <div class="card-meta" id="meta-caff">—</div>
+      </article>
+    </section>
+
+    <section class="card agy-actions-card">
+      <div class="section-head">
+        <h2>连接与转发</h2>
+        <span class="hint">自动托管，无需单独启动 proxy.mjs 或公网域名</span>
+      </div>
+      <div class="actions-row">
+        <button type="button" class="btn btn-primary" id="btn-open-tunnel" disabled>经由 RokBot 通道打开</button>
+        <button type="button" class="btn btn-secondary" id="btn-open-lan" disabled>局域网 / 本机打开</button>
+        <button type="button" class="btn btn-secondary" id="btn-copy-tailcat" disabled>复制 Tailcat 链接</button>
+        <button type="button" class="btn btn-secondary" id="btn-test-push" disabled>发送测试通知</button>
+      </div>
+      <div class="card-meta" id="meta-tailcat" style="margin-top:10px;word-break:break-all" hidden></div>
+      <div class="toast" id="action-toast" hidden></div>
+    </section>
+
+    <section class="card agy-ports-card">
+      <div class="section-head">
+        <h2>本机可转发端口</h2>
+        <button type="button" class="btn btn-ghost btn-sm" id="btn-refresh-ports">重新扫描</button>
+      </div>
+      <div class="ports-list" id="ports-list">
+        <div class="empty-state">加载中…</div>
+      </div>
+    </section>
+  </main>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

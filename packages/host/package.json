@@ -1,0 +1,53 @@
+{
+  "name": "@rokbot/host",
+  "version": "0.1.14",
+  "description": "Cleanroom unified RokBot Host server + Agent kernel (Node.js, TypeScript, SQLite)",
+  "license": "SEE LICENSE IN LICENSE",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "rokbot-host": "./dist/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "locales",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "pnpm --filter @rokbot/protocol build && tsc -p tsconfig.json && node -e \"const fs=require('fs');fs.mkdirSync('dist/kernel/providers/cursor-bridge',{recursive:true});for(const f of ['index.mjs','native-session.mjs'])fs.copyFileSync('src/kernel/providers/cursor-bridge/'+f,'dist/kernel/providers/cursor-bridge/'+f)\" && esbuild src/cli.ts --bundle --platform=node --format=esm --external:better-sqlite3 --external:ws --external:esbuild --external:@napi-rs/canvas --external:@vmprint/engine --external:@vmprint/context-pdf --external:@vmprint/local-fonts --external:@vmprint/markdown-core --external:@vmprint/mkd-academic --external:pdfkit --outfile=dist/cli.standalone.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "start": "node dist/cli.js --port 18990 --data ./.data"
+  },
+  "dependencies": {
+    "@rokbot/protocol": "workspace:*",
+    "@vmprint/context-pdf": "1.0.2",
+    "@vmprint/engine": "1.4.0",
+    "@vmprint/local-fonts": "1.2.1",
+    "@vmprint/markdown-core": "1.0.2",
+    "@vmprint/mkd-academic": "1.0.2",
+    "better-sqlite3": "^13.2.0",
+    "esbuild": "^0.28.2",
+    "ws": "^8.23.2"
+  },
+  "optionalDependencies": {
+    "@napi-rs/canvas": "^1.2.1"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^9.6.0",
+    "@types/node": "^26.6.12",
+    "@types/ws": "^8.18.2",
+    "typescript": "^5.9.3",
+    "vitest": "^3.2.7"
+  }
+}

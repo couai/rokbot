@@ -1,0 +1,194 @@
+package dev.rokbot.app
+
+import dev.rokbot.app.data.model.AgentSummary
+import dev.rokbot.app.data.repo.HomeGroupKey
+import dev.rokbot.app.data.repo.TranscriptNormalizer
+import dev.rokbot.app.data.repo.sanitizeAgentReadState
+import dev.rokbot.app.ui.chat.VoiceCallPhase
+import dev.rokbot.app.ui.chat.VoiceCallSessionController
+import dev.rokbot.app.ui.chat.formatVoiceCallReceiptLabel
+import dev.rokbot.app.ui.chat.humanizeApprovalTitle
+import dev.rokbot.app.ui.chat.shouldShowApprovalExpandLink
+import dev.rokbot.app.ui.home.computeHomeElasticOverscrollPx
+import dev.rokbot.app.ui.home.computeHomeElasticStretchScale
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34])
+class R27UxPolishUnitTest {
+
+    @Test
+    fun sanitizeAgentReadState_clearsActiveAndWatermarkedAgentsAndRespectsExplicitUnread() {
+        val base = AgentSummary(
+            id = "bot-a",
+            name = "Bot A",
+            hasUnread = true,
+            unreadCount = 3,
+            lastMessageAt = 1_000L,
+            lastViewedAt = 500L,
+            lastMessageId = "msg-1"
+        )
+
+        // Active chat is always cleared to read unless explicitly marked unread
+        val activeCleaned = sanitizeAgentReadState(
+            ag = base,
+            activeId = "bot-a",
+            explicitUnread = emptySet(),
+            watermarks = emptyMap(),
+            nowMs = 2_000L
+        )
+        assertFalse(activeCleaned.hasUnread)
+        assertEquals(0, activeCleaned.unreadCount)
+        assertEquals(2_000L, activeCleaned.lastViewedAt)
+        assertEquals(HomeGroupKey.READ, TranscriptNormalizer.classifyGroup(activeCleaned))
+
+        // Closed chat with stale Host snapshot behind watermark stays READ
+        val watermarkedCleaned = sanitizeAgentReadState(
+            ag = base,
+            activeId = null,
+            explicitUnread = emptySet(),
+            watermarks = mapOf("bot-a" to 1_500L),
+            nowMs = 2_000L
+        )
+        assertFalse(watermarkedCleaned.hasUnread)
+        assertEquals(0, watermarkedCleaned.unreadCount)
+        assertEquals(1_500L, watermarkedCleaned.lastViewedAt)
+        assertEquals(HomeGroupKey.READ, TranscriptNormalizer.classifyGroup(watermarkedCleaned))
+
+        // Newer message strictly after watermark IS allowed to mark unread
+        val newerMsg = base.copy(lastMessageAt = 2_500L)
+        val newerResult = sanitizeAgentReadState(
+            ag = newerMsg,
+            activeId = null,
+            explicitUnread = emptySet(),
+            watermarks = mapOf("bot-a" to 1_500L),
+            nowMs = 3_000L
+        )
+        assertTrue(newerResult.hasUnread)
+        assertEquals(3, newerResult.unreadCount)
+        assertEquals(HomeGroupKey.UNREAD, TranscriptNormalizer.classifyGroup(newerResult))
+
+        // Explicit manual unread is preserved even when active
+        val explicitResult = sanitizeAgentReadState(
+            ag = base,
+            activeId = "bot-a",
+            explicitUnread = setOf("bot-a"),
+            watermarks = mapOf("bot-a" to 5_000L),
+            nowMs = 6_000L
+        )
+        assertTrue(explicitResult.hasUnread)
+        assertEquals(3, explicitResult.unreadCount)
+    }
+
+    @Test
+    fun voiceCallController_shouldShowMinimizedButtonTransitions() {
+        val controller = VoiceCallSessionController()
+        val bot = AgentSummary(id = "main", name = "RokBot")
+
+        assertFalse(controller.shouldShowMinimizedButton())
+
+        controller.startOrExpandCall(bot, listOf(bot), "http://127.0.0.1:18990")
+        assertFalse(controller.shouldShowMinimizedButton())
+
+        controller.minimizeSheet()
+        assertTrue(controller.shouldShowMinimizedButton())
+
+        controller.expandSheet()
+        assertFalse(controller.shouldShowMinimizedButton())
+
+        controller.minimizeSheet()
+        controller.phase = VoiceCallPhase.ENDING
+        assertFalse(controller.shouldShowMinimizedButton())
+
+        controller.clearSession()
+        assertFalse(controller.shouldShowMinimizedButton())
+    }
+
+    @Test
+    fun computeHomeElasticOverscrollPx_isSymmetricMonotonicAndBounded() {
+        assertEquals(0f, computeHomeElasticOverscrollPx(0f), 0.001f)
+
+        val p1 = computeHomeElasticOverscrollPx(120f, maxOffsetPx = 320f, resistancePx = 620f)
+        val p2 = computeHomeElasticOverscrollPx(400f, maxOffsetPx = 320f, resistancePx = 620f)
+        val p3 = computeHomeElasticOverscrollPx(4000f, maxOffsetPx = 320f, resistancePx = 620f)
+
+        assertTrue(p1 > 0f && p1 < p2 && p2 < p3)
+        assertTrue(p3 < 320f)
+
+        val n1 = computeHomeElasticOverscrollPx(-120f, maxOffsetPx = 320f, resistancePx = 620f)
+        assertEquals(-p1, n1, 0.001f)
+    }
+
+    @Test
+    fun computeHomeElasticStretchScale_isAnchoredAtOneMonotonicAndCapped() {
+        assertEquals(1f, computeHomeElasticStretchScale(0f, 360f), 0.0001f)
+
+        val s1 = computeHomeElasticStretchScale(60f, 360f)
+        val s2 = computeHomeElasticStretchScale(180f, 360f)
+        val s3 = computeHomeElasticStretchScale(360f, 360f)
+        val sOver = computeHomeElasticStretchScale(900f, 360f)
+
+        assertTrue(s1 > 1f && s1 < s2 && s2 < s3)
+        assertEquals(1.12f, s3, 0.0001f)
+        assertEquals(1.12f, sOver, 0.0001f)
+
+        val sNeg = computeHomeElasticStretchScale(-180f, 360f)
+        assertEquals(s2, sNeg, 0.0001f)
+
+        assertEquals(1f, computeHomeElasticStretchScale(120f, 0f), 0.0001f)
+        assertEquals(1f, computeHomeElasticStretchScale(120f, 360f, maxExtraStretch = 0f), 0.0001f)
+    }
+
+    @Test
+    fun humanizeApprovalTitle_mapsInternalToolNamesAndPreservesReadableTitles() {
+        assertEquals("运行命令", humanizeApprovalTitle("Approve box_exec", "exec", isZh = true))
+        assertEquals("Run command", humanizeApprovalTitle("Approve box_exec", "exec", isZh = false))
+        assertEquals("浏览器操作", humanizeApprovalTitle("Approve box_browser", "browser", isZh = true))
+        assertEquals("Browser action", humanizeApprovalTitle("box_browser", "browser", isZh = false))
+        assertEquals("Read calendar events", humanizeApprovalTitle("Read calendar events", "connector", isZh = false))
+    }
+
+    @Test
+    fun formatVoiceCallReceiptLabel_usesConciseUpstreamLabelAndClockDuration() {
+        val (enLabel, enDur) = formatVoiceCallReceiptLabel(
+            rawSummary = "Discussed quarterly roadmap and deployment plan for 35 seconds",
+            firstTurnText = "Hi there, can you check my calendar?",
+            durationMs = 34_000L,
+            isZh = false
+        )
+        assertEquals("Voice chat", enLabel)
+        assertEquals("00:34", enDur)
+
+        val (zhLabel, zhDur) = formatVoiceCallReceiptLabel(
+            rawSummary = "通话摘要：讨论了版本发布计划 (128s)",
+            firstTurnText = "你好，帮我看一下日程",
+            durationMs = 128_000L,
+            isZh = true
+        )
+        assertEquals("语音通话", zhLabel)
+        assertEquals("02:08", zhDur)
+
+        val (failLabel, failDur) = formatVoiceCallReceiptLabel("Disconnected", null, 0L, isZh = false)
+        assertEquals("Voice chat failed", failLabel)
+        assertEquals("", failDur)
+
+        val (zhFailLabel, zhFailDur) = formatVoiceCallReceiptLabel("Disconnected", null, 0L, isZh = true)
+        assertEquals("语音通话未接通", zhFailLabel)
+        assertEquals("", zhFailDur)
+    }
+
+    @Test
+    fun shouldShowApprovalExpandLink_detectsLongCommands() {
+        assertFalse(shouldShowApprovalExpandLink(""))
+        assertFalse(shouldShowApprovalExpandLink("ls -la /tmp"))
+        assertFalse(shouldShowApprovalExpandLink("line1\nline2\nline3"))
+        assertTrue(shouldShowApprovalExpandLink("line1\nline2\nline3\nline4"))
+        assertTrue(shouldShowApprovalExpandLink("x".repeat(131)))
+    }
+}

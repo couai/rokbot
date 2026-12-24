@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+has_bin() {
+  command -v "$1" >/dev/null 2>&1 && echo "true" || echo "false"
+}
+
+disp="${DISPLAY:-:1}"
+x_ok="false"
+if xdotool getdisplaygeometry >/dev/null 2>&1; then
+  x_ok="true"
+fi
+tz="UTC"
+if [[ -f /run/boxd/timezone ]]; then
+  tz="$(cat /run/boxd/timezone 2>/dev/null || echo UTC)"
+elif [[ -f /etc/timezone ]]; then
+  tz="$(cat /etc/timezone 2>/dev/null || echo UTC)"
+fi
+
+cat <<JSON
+{
+  "ok": ${x_ok},
+  "display": "${disp}",
+  "timezone": "${tz}",
+  "binaries": {
+    "chromium": $(has_bin chromium),
+    "xdotool": $(has_bin xdotool),
+    "xclip": $(has_bin xclip),
+    "ffmpeg": $(has_bin ffmpeg),
+    "scrot": $(has_bin scrot),
+    "openbox": $(has_bin openbox),
+    "websockify": $(has_bin websockify)
+  }
+}
+JSON

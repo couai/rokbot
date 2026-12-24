@@ -1,0 +1,1993 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import type { IncomingMessage } from 'node:http';
+import type { Duplex } from 'node:stream';
+import { WebSocketServer, type WebSocket } from 'ws';
+import type { EventBus } from '../events/bus.js';
+import type { AgentKernel } from '../kernel/kernel.js';
+import type { FetchLike } from '../kernel/providers/types.js';
+import type { HostDatabase } from '../storage/db.js';
+import { HttpError, resolveAllowedCorsOrigin } from '../util/http.js';
+import { newToken, sha256Hex, uuid } from '../util/ids.js';
+import { readSpeechConfig, readVoiceConfig, synthesizeSpeechFromConfig, transcribeAudio } from './external-services.js';
+
+const VOICE_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const VOICE_CACHE_MAX_BYTES = 100 * 1024 * 1024;
+const VOICE_CALL_DEDUPE_WINDOW_MS = 10_000;
+const SAMPLE_RATE = 24_000;
+export const DEFAULT_VAD_SPEECH_THRESHOLD = 0.015;
+export const DEFAULT_VAD_ONSET_MS = 120;
+export const DEFAULT_VAD_SILENCE_MS = 900;
+export const VAD_FRAME_MS = 20;
+export const VAD_FRAME_BYTES = (SAMPLE_RATE * 2 * VAD_FRAME_MS) / 1000; // 960 bytes (480 PCM16 samples)
+
+/** Strip markdown formatting and raw URLs so TTS reads crisp spoken text. */
+export function stripMarkdownForSpeech(text: string): string {
+  return text
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '$1')
+    .replace(/https?:\/\/\S+/g, '')
+    .replace(/(^|\n)\s{0,3}#{1,6}\s+/g, '$1')
+    .replace(/(^|\n)\s*>\s?/g, '$1')
+    .replace(/[*_~`]+/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * Split streaming LLM text into speakable chunks at natural boundaries:
+ * - First chunk splits early on clause punctuation (comma/semicolon/colon >= 10 non-ws chars) for minimal TTFA.
+ * - Subsequent chunks split on sentence-ending punctuation (.!?。！？ or newline >= 4 non-ws chars).
+ * - Unpunctuated runs > 85 chars split cleanly at word/char boundaries.
+ */
+export function extractSpeakableSegments(
+  buffer: string,
+  isFirstChunk: boolean,
+): { ready: string[]; rest: string } {
+  const ready: string[] = [];
+  let rest = buffer;
+  let first = isFirstChunk;
+
+  while (rest.length > 0) {
+    let splitIdx = -1;
+    let firstHardBoundary = -1;
+    let firstClauseBoundary = -1;
+
+    for (let i = 0; i < rest.length; i++) {
+      const ch = rest[i]!;
+      const isNewline = ch === '\n';
+      const isSentencePunct =
+        ch === '。' ||
+        ch === '！' ||
+        ch === '？' ||
+        ch === '!' ||
+        ch === '?' ||
+        (ch === '.' && !(/\d/.test(rest[i - 1] ?? '') && /\d/.test(rest[i + 1] ?? '')));
+
+      if (isNewline || isSentencePunct) {
+        let end = i + 1;
+        while (end < rest.length && /[”’"')\]）】》\s\n.!?\u3002\uff01\uff1f]/.test(rest[end]!)) {
+          end += 1;
+        }
+        const cand = rest.slice(0, end).trim();
+        const nonWs = cand.replace(/\s+/g, '').length;
+        if (nonWs >= 4) {
+          firstHardBoundary = end;
+          break;
+        }
+      }
+
+      if (first && firstClauseBoundary < 0 && (ch === '，' || ch === ',' || ch === '；' || ch === ';' || ch === '：' || ch === ':' || ch === '、')) {
+        const end = i + 1;
+        const cand = rest.slice(0, end).trim();
+        const nonWs = cand.replace(/\s+/g, '').length;
+        if (nonWs >= 10) {
+          firstClauseBoundary = end;
+          break;
+        }
+      }
+    }
+
+    if (firstHardBoundary > 0) {
+      splitIdx = firstHardBoundary;
+    } else if (first && firstClauseBoundary > 0) {
+      splitIdx = firstClauseBoundary;
+    } else if (rest.length > 85) {
+      const slice = rest.slice(0, 85);
+      const lastSpace = Math.max(slice.lastIndexOf(' '), slice.lastIndexOf('　'));
+      splitIdx = lastSpace >= 30 ? lastSpace + 1 : 80;
+    }
+
+    if (splitIdx <= 0) break;
+    const chunk = rest.slice(0, splitIdx).trim();
+    rest = rest.slice(splitIdx).replace(/^\s+/, '');
+    if (chunk.length > 0) {
+      ready.push(chunk);
+      first = false;
+    }
+  }
+
+  return { ready, rest };
+}
+
+export interface VoiceVadConfig {
+  vadEnabled: boolean;
+  speechThreshold: number;
+  onsetMs: number;
+  silenceMs: number;
+}
+
+/** Compute normalized RMS amplitude in [0, 1] for a mono PCM16LE buffer. */
+export function computePcm16Rms(pcm: Buffer): number {
+  const sampleCount = Math.floor(pcm.length / 2);
+  if (sampleCount <= 0) return 0;
+  let sumSq = 0;
+  for (let i = 0; i < sampleCount; i++) {
+    const sample = pcm.readInt16LE(i * 2) / 32768;
+    sumSq += sample * sample;
+  }
+  return Math.sqrt(sumSq / sampleCount);
+}
+
+function normalizeVadThreshold(raw: unknown, fallback: number): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) return fallback;
+  return raw > 1 ? Math.min(1, raw / 32768) : raw;
+}
+
+export function resolveVadConfigUpdate(
+  sessionObj: Record<string, unknown>,
+  current: VoiceVadConfig = {
+    vadEnabled: true,
+    speechThreshold: DEFAULT_VAD_SPEECH_THRESHOLD,
+    onsetMs: DEFAULT_VAD_ONSET_MS,
+    silenceMs: DEFAULT_VAD_SILENCE_MS,
+  },
+): VoiceVadConfig {
+  const next: VoiceVadConfig = { ...current };
+  if (typeof sessionObj.vadEnabled === 'boolean') {
+    next.vadEnabled = sessionObj.vadEnabled;
+  }
+  if (typeof sessionObj.silenceMs === 'number' && Number.isFinite(sessionObj.silenceMs)) {
+    next.silenceMs = Math.max(20, Math.round(sessionObj.silenceMs));
+  }
+  if (typeof sessionObj.onsetMs === 'number' && Number.isFinite(sessionObj.onsetMs)) {
+    next.onsetMs = Math.max(20, Math.round(sessionObj.onsetMs));
+  }
+  if (sessionObj.speechThreshold !== undefined) {
+    next.speechThreshold = normalizeVadThreshold(sessionObj.speechThreshold, next.speechThreshold);
+  }
+  if ('turn_detection' in sessionObj) {
+    const rawTd = sessionObj.turn_detection;
+    if (rawTd === null) {
+      next.vadEnabled = false;
+    } else if (rawTd && typeof rawTd === 'object' && !Array.isArray(rawTd)) {
+      const td = rawTd as Record<string, unknown>;
+      if (td.type === 'none' || td.enabled === false || td.vadEnabled === false) {
+        next.vadEnabled = false;
+      } else if (td.type === 'server_vad' || td.enabled === true || td.vadEnabled === true) {
+        next.vadEnabled = true;
+      }
+      if (td.threshold !== undefined) {
+        next.speechThreshold = normalizeVadThreshold(td.threshold, next.speechThreshold);
+      }
+      if (td.speechThreshold !== undefined) {
+        next.speechThreshold = normalizeVadThreshold(td.speechThreshold, next.speechThreshold);
+      }
+      if (typeof td.silence_duration_ms === 'number' && Number.isFinite(td.silence_duration_ms)) {
+        next.silenceMs = Math.max(20, Math.round(td.silence_duration_ms));
+      }
+      if (typeof td.silenceMs === 'number' && Number.isFinite(td.silenceMs)) {
+        next.silenceMs = Math.max(20, Math.round(td.silenceMs));
+      }
+      if (typeof td.onset_ms === 'number' && Number.isFinite(td.onset_ms)) {
+        next.onsetMs = Math.max(20, Math.round(td.onset_ms));
+      }
+      if (typeof td.onsetMs === 'number' && Number.isFinite(td.onsetMs)) {
+        next.onsetMs = Math.max(20, Math.round(td.onsetMs));
+      }
+    }
+  }
+  return next;
+}
+
+export interface NormalizedVoicePreference {
+  id: string;
+  voiceId: string;
+  speed: number;
+  language?: string;
+}
+
+const LEGACY_VOICE_ALIAS: Record<string, string> = {
+  'gentle-female': 'zh-CN-XiaoxiaoNeural',
+  'calm-narrator': 'zh-CN-YunxiNeural',
+  'crisp-studio': 'nova',
+};
+
+function resolveTtsEndpointUrl(): string | null {
+  const raw = process.env.ROKBOT_TTS_URL?.trim();
+  if (raw !== undefined && raw.length > 0) {
+    const lower = raw.toLowerCase();
+    if (lower === 'off' || lower === 'disabled' || lower === 'none' || lower === '0' || lower === 'false') {
+      return null;
+    }
+    return raw;
+  }
+  if (process.env.VITEST === 'true' || process.env.NODE_ENV === 'test') {
+    return null;
+  }
+  return 'http://host.docker.internal:5050/v1/audio/speech';
+}
+
+function resolveTtsVoiceId(voice: string | undefined, text: string): string {
+  const trimmed = voice?.trim() ?? '';
+  if (!trimmed || trimmed.toLowerCase() === 'auto') {
+    return /[\u4e00-\u9fff]/.test(text) ? 'zh-CN-XiaoxiaoNeural' : 'alloy';
+  }
+  return LEGACY_VOICE_ALIAS[trimmed] ?? trimmed;
+}
+
+export function stripId3v2Header(buf: Buffer): Buffer {
+  if (buf.length >= 10 && buf[0] === 0x49 && buf[1] === 0x44 && buf[2] === 0x33) {
+    const tagSize =
+      ((buf[6]! & 0x7f) << 21) |
+      ((buf[7]! & 0x7f) << 14) |
+      ((buf[8]! & 0x7f) << 7) |
+      (buf[9]! & 0x7f);
+    const hasFooter = (buf[5]! & 0x10) !== 0;
+    const total = 10 + tagSize + (hasFooter ? 10 : 0);
+    if (total > 0 && total < buf.length) {
+      return buf.subarray(total);
+    }
+  }
+  return buf;
+}
+
+export function isValidMp3Buffer(buf: Buffer): boolean {
+  if (buf.length < 4) return false;
+  // ID3v2 header
+  if (buf[0] === 0x49 && buf[1] === 0x44 && buf[2] === 0x33) return true;
+  // MPEG ADTS / layer III frame sync (11 set bits)
+  if (buf[0] === 0xff && (buf[1]! & 0xe0) === 0xe0) return true;
+  return false;
+}
+
+export function estimateMp3DurationMs(buf: Buffer, text: string, speed = 1.0): number {
+  if (buf.length > 0) {
+    // rokbot-tts emits ~48kbps mono MP3 (~6000 bytes/sec)
+    return Math.max(250, Math.round((buf.length / 6000) * 1000));
+  }
+  const cleanLen = Math.max(1, text.trim().length);
+  return Math.max(250, Math.round((cleanLen * 90) / Math.max(0.5, speed)));
+}
+
+/**
+ * Synthesize real speech audio via `rokbot-tts` (POST /v1/audio/speech, MP3).
+ * Falls back to local audible demo WAV only when `ROKBOT_TTS_URL` is disabled or unreachable.
+ */
+export async function synthesizeSpeechAudio(opts: {
+  text: string;
+  voice?: string;
+  speed?: number;
+  signal?: AbortSignal;
+  dataDir?: string;
+  fetchImpl?: FetchLike;
+}): Promise<{ buffer: Buffer; contentType: string; isFallback: boolean }> {
+  const inputText = opts.text.trim() || ' ';
+  const resolvedVoice = resolveTtsVoiceId(opts.voice, inputText);
+  const resolvedSpeed =
+    typeof opts.speed === 'number' && Number.isFinite(opts.speed)
+      ? Math.round(Math.max(0.5, Math.min(2.0, opts.speed)) * 100) / 100
+      : 1.0;
+
+  if (opts.dataDir) {
+    const cfgRes = await synthesizeSpeechFromConfig(opts.dataDir, {
+      text: inputText,
+      voice: opts.voice,
+      speed: resolvedSpeed,
+      signal: opts.signal,
+      fetchImpl: opts.fetchImpl,
+    });
+    if (cfgRes) {
+      return cfgRes;
+    }
+    if (opts.signal?.aborted) {
+      return { buffer: Buffer.alloc(0), contentType: 'audio/wav', isFallback: true };
+    }
+  }
+
+  const ttsUrl = resolveTtsEndpointUrl();
+  if (ttsUrl) {
+    if (opts.signal?.aborted) {
+      return { buffer: Buffer.alloc(0), contentType: 'audio/wav', isFallback: true };
+    }
+    const fetchFn: FetchLike = opts.fetchImpl ?? (globalThis.fetch as unknown as FetchLike);
+    const apiKey = process.env.ROKBOT_TTS_API_KEY?.trim();
+    const timeoutSig = AbortSignal.timeout(12000);
+    const signal = opts.signal ? AbortSignal.any([timeoutSig, opts.signal]) : timeoutSig;
+    try {
+      const resp = await fetchFn(ttsUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+        },
+        body: JSON.stringify({
+          model: 'tts-1',
+          input: inputText,
+          voice: resolvedVoice,
+          speed: resolvedSpeed,
+          response_format: 'mp3',
+        }),
+        signal,
+      });
+      if (resp.ok) {
+        const buf = Buffer.from(await resp.arrayBuffer());
+        const rawCt = (resp.headers.get('content-type') ?? '').toLowerCase();
+        if (buf.length > 0 && !rawCt.includes('application/json') && !rawCt.includes('text/')) {
+          const contentType = rawCt.includes('wav')
+            ? 'audio/wav'
+            : rawCt.includes('audio/')
+              ? rawCt.split(';')[0]!.trim()
+              : 'audio/mpeg';
+          return { buffer: buf, contentType, isFallback: false };
+        }
+      }
+    } catch {
+      if (opts.signal?.aborted) {
+        return { buffer: Buffer.alloc(0), contentType: 'audio/wav', isFallback: true };
+      }
+      // Fall through to deterministic local WAV synthesis when rokbot-tts is unreachable
+    }
+  }
+
+  const { wav } = synthesizeDemoWav(inputText, { voiceId: resolvedVoice, speed: resolvedSpeed });
+  return { buffer: wav, contentType: 'audio/wav', isFallback: true };
+}
+
+export async function fetchTtsVoices(): Promise<Array<{ id: string; name: string; language?: string }>> {
+  const ttsUrl = resolveTtsEndpointUrl();
+  if (!ttsUrl) return [];
+  const voicesUrl = ttsUrl.replace(/\/v1\/audio\/speech\/?$/, '/v1/voices');
+  const apiKey = process.env.ROKBOT_TTS_API_KEY?.trim();
+  try {
+    const resp = await fetch(voicesUrl, {
+      method: 'GET',
+      headers: apiKey ? { Authorization: `Bearer ${apiKey}` } : {},
+      signal: AbortSignal.timeout(3000),
+    });
+    if (!resp.ok) return [];
+    const data = (await resp.json()) as { voices?: Array<{ name?: string; language?: string }> };
+    if (!Array.isArray(data.voices)) return [];
+    return data.voices
+      .filter((v) => typeof v?.name === 'string' && v.name.trim().length > 0)
+      .map((v) => ({
+        id: v.name!.trim(),
+        name: v.name!.trim(),
+        ...(typeof v.language === 'string' && v.language.trim() ? { language: v.language.trim() } : {}),
+      }));
+  } catch {
+    return [];
+  }
+}
+
+export interface VoiceCallTurnRecord {
+  speaker: 'user' | 'assistant';
+  text: string;
+  timestampMs: number;
+  hasCachedAudio: boolean;
+}
+
+export interface VoiceCallRecord {
+  id: string;
+  agentId: string;
+  userId: string;
+  startedAtMs: number;
+  endedAtMs: number | null;
+  durationMs: number;
+  status: 'active' | 'completed' | 'failed';
+  turns: VoiceCallTurnRecord[];
+  summary: string;
+  receiptEntryId: string | null;
+  createdAtMs: number;
+}
+
+interface PendingVoiceSession {
+  secret: string;
+  callId: string;
+  agentId: string;
+  userId: string;
+  deviceId: string | null;
+  audioProcessing: string;
+  voice: NormalizedVoicePreference;
+  expiresAtMs: number;
+}
+
+interface ActiveAgentCall {
+  callId: string;
+  agentId?: string;
+  userId: string;
+  startedAt: number;
+  ws: WebSocket;
+  voice: NormalizedVoicePreference;
+}
+
+export function normalizeVoicePreference(
+  raw: unknown,
+  fallback: Partial<NormalizedVoicePreference> = {},
+): NormalizedVoicePreference {
+  const obj = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
+  const idRaw =
+    (typeof obj.id === 'string' && obj.id.trim()) ||
+    (typeof obj.voiceId === 'string' && obj.voiceId.trim()) ||
+    fallback.voiceId ||
+    fallback.id ||
+    'alloy';
+  const speedRaw = typeof obj.speed === 'number' && Number.isFinite(obj.speed) ? obj.speed : (fallback.speed ?? 1.0);
+  const speed = Math.round(Math.max(0.5, Math.min(2.0, speedRaw)) * 100) / 100;
+  const languageRaw =
+    (typeof obj.language === 'string' && obj.language.trim()) ||
+    (typeof fallback.language === 'string' && fallback.language.trim()) ||
+    undefined;
+  return {
+    id: idRaw,
+    voiceId: idRaw,
+    speed,
+    ...(languageRaw ? { language: languageRaw } : {}),
+  };
+}
+
+export function encodePcm16ToWav(pcm: Buffer, sampleRate = SAMPLE_RATE, channels = 1): Buffer {
+  const bytesPerSample = 2;
+  const blockAlign = channels * bytesPerSample;
+  const byteRate = sampleRate * blockAlign;
+  const wav = Buffer.alloc(44 + pcm.length);
+  wav.write('RIFF', 0, 'ascii');
+  wav.writeUInt32LE(36 + pcm.length, 4);
+  wav.write('WAVE', 8, 'ascii');
+  wav.write('fmt ', 12, 'ascii');
+  wav.writeUInt32LE(16, 16); // PCM fmt chunk size
+  wav.writeUInt16LE(1, 20); // PCM format
+  wav.writeUInt16LE(channels, 22);
+  wav.writeUInt32LE(sampleRate, 24);
+  wav.writeUInt32LE(byteRate, 28);
+  wav.writeUInt16LE(blockAlign, 32);
+  wav.writeUInt16LE(16, 34); // bits per sample
+  wav.write('data', 36, 'ascii');
+  wav.writeUInt32LE(pcm.length, 40);
+  pcm.copy(wav, 44);
+  return wav;
+}
+
+export function isValidWavBuffer(buf: Buffer): boolean {
+  return (
+    buf.length >= 44 &&
+    buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    buf.subarray(8, 12).toString('ascii') === 'WAVE'
+  );
+}
+
+export function estimateWavDurationMs(wav: Buffer): number {
+  if (!isValidWavBuffer(wav)) return 0;
+  const byteRate = wav.readUInt32LE(28);
+  if (byteRate <= 0) return 0;
+  const dataBytes = Math.max(0, wav.length - 44);
+  return Math.max(1, Math.round((dataBytes / byteRate) * 1000));
+}
+
+/**
+ * Cleanroom demo WAV synthesizer: generates an audible, gently enveloped PCM16 RIFF/WAVE
+ * chime sequence whose pitch and duration reflect the voice ID, text, and playback speed.
+ */
+export function synthesizeDemoWav(
+  text: string,
+  voice?: Partial<NormalizedVoicePreference>,
+): { wav: Buffer; pcm: Buffer; durationMs: number } {
+  const pref = normalizeVoicePreference(voice);
+  const voiceBaseFreq: Record<string, number> = {
+    alloy: 330,
+    nova: 440,
+    shimmer: 523.25,
+    echo: 261.63,
+    fable: 392,
+    onyx: 220,
+  };
+  const baseFreq = voiceBaseFreq[pref.voiceId.toLowerCase()] ?? 349.23;
+  const cleanLen = Math.max(1, Math.min(80, text.trim().length));
+  // Short, crisp audible clip (220ms..900ms) scaled inversely by speed
+  const baseDurationMs = Math.min(900, Math.max(220, 180 + cleanLen * 12));
+  const durationMs = Math.max(150, Math.round(baseDurationMs / pref.speed));
+  const totalSamples = Math.max(160, Math.floor((SAMPLE_RATE * durationMs) / 1000));
+  const pcm = Buffer.alloc(totalSamples * 2);
+
+  // Subtle harmonic progression based on text hash so distinct replies sound distinct
+  let hash = 0;
+  for (let i = 0; i < text.length; i++) {
+    hash = (hash * 31 + text.charCodeAt(i)) >>> 0;
+  }
+  const ratios = [1.0, 1.125, 1.25, 1.5];
+
+  for (let i = 0; i < totalSamples; i++) {
+    const t = i / SAMPLE_RATE;
+    const progress = i / totalSamples;
+    const seg = Math.min(3, Math.floor(progress * 4));
+    const ratio = ratios[(seg + (hash % ratios.length)) % ratios.length]!;
+    const freq = baseFreq * ratio;
+    const env = Math.sin(Math.PI * Math.min(1, progress)) * 0.25;
+    const sample = Math.sin(2 * Math.PI * freq * t) * 0.7 + Math.sin(2 * Math.PI * freq * 2 * t) * 0.3;
+    const val = Math.max(-32767, Math.min(32767, Math.round(sample * env * 32767)));
+    pcm.writeInt16LE(val, i * 2);
+  }
+
+  const wav = encodePcm16ToWav(pcm, SAMPLE_RATE, 1);
+  return { wav, pcm, durationMs };
+}
+
+function normalizeCacheText(text: string): string {
+  return text.replace(/\s+/g, ' ').trim().toLowerCase();
+}
+
+function isAutoVoiceSummary(summary: string): boolean {
+  return /^Voice call \(\d+(?: turns?|s)\)$/.test(summary.trim());
+}
+
+function mergeVoiceCallTurns(
+  existing: VoiceCallTurnRecord[],
+  incoming: VoiceCallTurnRecord[],
+): VoiceCallTurnRecord[] {
+  if (incoming.length === 0) return existing.map((t) => ({ ...t }));
+  if (existing.length === 0) return incoming.map((t) => ({ ...t }));
+  const merged = existing.map((t) => ({ ...t }));
+  const matchedIdx = new Set<number>();
+  for (const inc of incoming) {
+    const incNorm = normalizeCacheText(inc.text);
+    if (!incNorm) continue;
+    let match = -1;
+    for (let i = 0; i < merged.length; i++) {
+      if (matchedIdx.has(i)) continue;
+      const ex = merged[i]!;
+      if (ex.speaker === inc.speaker && normalizeCacheText(ex.text) === incNorm) {
+        match = i;
+        break;
+      }
+    }
+    if (match >= 0) {
+      matchedIdx.add(match);
+      const ex = merged[match]!;
+      ex.hasCachedAudio = Boolean(ex.hasCachedAudio || inc.hasCachedAudio);
+    } else {
+      merged.push({ ...inc });
+    }
+  }
+  return merged;
+}
+
+export class VoiceGateway {
+  private readonly wss = new WebSocketServer({ noServer: true, maxPayload: 2 * 1024 * 1024 });
+  private readonly pending = new Map<string, PendingVoiceSession>();
+  private readonly activeCallsByDevice = new Map<string, { callId: string; agentId: string; startedAt: number; ws: WebSocket }>();
+  private readonly activeCallsByAgent = new Map<string, ActiveAgentCall>();
+
+  constructor(
+    private readonly db: HostDatabase,
+    private readonly bus?: EventBus,
+    private readonly kernel?: AgentKernel,
+    private readonly fetchImpl?: FetchLike,
+  ) {}
+
+  createSession(params: {
+    agentId: string;
+    userId: string;
+    deviceId: string | null;
+    audioProcessing?: string;
+    voice?: unknown;
+    origin: string;
+  }) {
+    const now = Date.now();
+    for (const [k, v] of this.pending) {
+      if (v.expiresAtMs <= now) this.pending.delete(k);
+    }
+    if (this.pending.size >= 64) {
+      throw new HttpError(429, 'too many pending voice sessions');
+    }
+    const agent = this.db.getAgentRecord(params.agentId);
+    const persistedVoice = normalizeVoicePreference(agent?.voice);
+    const voice = params.voice ? normalizeVoicePreference(params.voice, persistedVoice) : persistedVoice;
+    if (params.voice && agent) {
+      this.db.updateAgentFields(params.agentId, { voice: { ...voice } });
+    }
+
+    const callId = `vcall-${uuid().slice(0, 12)}`;
+    const clientSecret = newToken(); // 43-char base64url
+    const expiresAtMs = now + 60_000;
+    this.pending.set(clientSecret, {
+      secret: clientSecret,
+      callId,
+      agentId: params.agentId,
+      userId: params.userId,
+      deviceId: params.deviceId,
+      audioProcessing: params.audioProcessing ?? 'native-aec-v1',
+      voice,
+      expiresAtMs,
+    });
+    const wsOrigin = params.origin.replace(/^http/i, 'ws');
+    const transferTargets = this.db
+      .listAgentRecordsForUser(params.userId, 'member')
+      .filter((a) => !a.isGroup && a.id !== params.agentId)
+      .map((a) => ({ agentId: a.id, name: a.name, role: a.role || 'assistant' }));
+    const voiceFileCfg = readVoiceConfig(this.db.dataDir);
+    const modelName =
+      voiceFileCfg?.tts?.model?.trim() ||
+      (this.kernel?.isDemoLlmMode() ? 'rokbot-voice-demo-1' : 'gpt-4o-realtime-preview');
+    return {
+      callId,
+      clientSecret,
+      websocketUrl: `${wsOrigin}/local/voice/realtime`,
+      model: modelName,
+      voice,
+      transferTargets,
+      handoffGreeting: `Hello, this is ${agent?.name ?? 'your assistant'} ready to continue our call.`,
+      expiresAtUnixSeconds: Math.floor(expiresAtMs / 1000),
+    };
+  }
+
+  transferActiveCall(params: {
+    callId: string;
+    userId: string;
+    fromAgentId: string;
+    toAgentId: string;
+    toAgentName?: string;
+    reason?: string;
+    turns?: (VoiceCallTurnRecord | Record<string, unknown>)[];
+  }) {
+    const now = Date.now();
+    const targetAgent = this.db.getAgentRecord(params.toAgentId);
+    const targetName = params.toAgentName || targetAgent?.name || params.toAgentId;
+    const handoffGreeting = `Hi, ${targetName} here — taking over the call${params.reason ? ` (${params.reason})` : ''}.`;
+
+    const existing = this.db.db
+      .prepare('SELECT id FROM voice_calls WHERE id = ?')
+      .get(params.callId) as { id: string } | undefined;
+    if (existing) {
+      this.db.db
+        .prepare(
+          'UPDATE voice_calls SET agent_id = ?, transferred_from_agent_id = ?, transferred_to_agent_id = ?, updated_at_ms = ? WHERE id = ?',
+        )
+        .run(params.toAgentId, params.fromAgentId, params.toAgentId, now, params.callId);
+    } else {
+      const turns = Array.isArray(params.turns) ? params.turns : [];
+      this.db.db
+        .prepare(
+          `INSERT INTO voice_calls (id, agent_id, user_id, started_at_ms, ended_at_ms, duration_ms, status, turns_json, summary, receipt_entry_id, transferred_from_agent_id, transferred_to_agent_id, created_at_ms, updated_at_ms)
+           VALUES (?, ?, ?, ?, NULL, 0, 'active', ?, '', NULL, ?, ?, ?, ?)`,
+        )
+        .run(params.callId, params.toAgentId, params.userId, now, JSON.stringify(turns), params.fromAgentId, params.toAgentId, now, now);
+    }
+
+    const active = this.activeCallsByAgent.get(params.fromAgentId);
+    if (active && active.callId === params.callId) {
+      this.activeCallsByAgent.delete(params.fromAgentId);
+      active.agentId = params.toAgentId;
+      this.activeCallsByAgent.set(params.toAgentId, active);
+      for (const dev of this.activeCallsByDevice.values()) {
+        if (dev.callId === params.callId) dev.agentId = params.toAgentId;
+      }
+      if (active.ws.readyState === active.ws.OPEN) {
+        try {
+          active.ws.send(
+            JSON.stringify({
+              event_id: uuid(),
+              type: 'voice.transferred',
+              callId: params.callId,
+              fromAgentId: params.fromAgentId,
+              toAgentId: params.toAgentId,
+              toAgentName: targetName,
+              handoffGreeting,
+            }),
+          );
+        } catch {
+          // ignore closed socket
+        }
+      }
+    }
+
+    this.bus?.publish(
+      'voice-transfer',
+      {
+        callId: params.callId,
+        fromAgentId: params.fromAgentId,
+        toAgentId: params.toAgentId,
+        toAgentName: targetName,
+        handoffGreeting,
+      },
+      { ownerUserId: params.userId, agentId: params.toAgentId },
+    );
+
+    this.bus?.publish(
+      'voice-call-nudge',
+      {
+        agentId: params.toAgentId,
+        callId: params.callId,
+        reason: 'transfer',
+        label: `Voice transfer to ${targetName}`,
+      },
+      { ownerUserId: params.userId, agentId: params.toAgentId },
+    );
+
+    return {
+      ok: true,
+      callId: params.callId,
+      fromAgentId: params.fromAgentId,
+      toAgentId: params.toAgentId,
+      toAgentName: targetName,
+      handoffGreeting,
+    };
+  }
+
+  getStatus() {
+    const voiceCfg = readVoiceConfig(this.db.dataDir);
+    const speechCfg = readSpeechConfig(this.db.dataDir);
+    const hasRealEndpoint = Boolean(
+      (voiceCfg?.enabled && voiceCfg?.tts?.endpoint?.trim()) ||
+        resolveTtsEndpointUrl() ||
+        (speechCfg?.enabled !== false && speechCfg?.endpoint?.trim()),
+    );
+    const enabled = voiceCfg ? voiceCfg.enabled !== false : true;
+    const configured = hasRealEndpoint || Boolean(this.kernel?.isDemoLlmMode());
+    return {
+      enabled,
+      configured,
+      activeSessions: this.activeCallsByDevice.size,
+    };
+  }
+
+  updateActiveSessionVoice(agentId: string, voice: NormalizedVoicePreference): boolean {
+    const active = this.activeCallsByAgent.get(agentId);
+    if (!active || active.ws.readyState !== active.ws.OPEN) {
+      return false;
+    }
+    active.voice = voice;
+    try {
+      active.ws.send(
+        JSON.stringify({
+          event_id: uuid(),
+          type: 'session.updated',
+          session: {
+            id: active.callId,
+            callId: active.callId,
+            voice: voice.voiceId,
+            speed: voice.speed,
+            ...(voice.language ? { language: voice.language } : {}),
+          },
+        }),
+      );
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  getLatestCallRecord(agentId: string): VoiceCallRecord | null {
+    const r = this.db.db
+      .prepare('SELECT * FROM voice_calls WHERE agent_id = ? ORDER BY started_at_ms DESC LIMIT 1')
+      .get(agentId) as Record<string, unknown> | undefined;
+    if (!r) return null;
+    let turns: VoiceCallTurnRecord[] = [];
+    try {
+      const parsed = JSON.parse(String(r.turns_json ?? '[]'));
+      if (Array.isArray(parsed)) turns = parsed as VoiceCallTurnRecord[];
+    } catch {
+      turns = [];
+    }
+    return {
+      id: String(r.id),
+      agentId: String(r.agent_id),
+      userId: String(r.user_id),
+      startedAtMs: Number(r.started_at_ms),
+      endedAtMs: r.ended_at_ms !== null && r.ended_at_ms !== undefined ? Number(r.ended_at_ms) : null,
+      durationMs: Number(r.duration_ms ?? 0),
+      status: (r.status as VoiceCallRecord['status']) ?? 'completed',
+      turns,
+      summary: String(r.summary ?? ''),
+      receiptEntryId: typeof r.receipt_entry_id === 'string' ? r.receipt_entry_id : null,
+      createdAtMs: Number(r.created_at_ms),
+    };
+  }
+
+  getCallForAgent(agentId: string) {
+    const call = this.activeCallsByAgent.get(agentId);
+    const lastCall = this.getLatestCallRecord(agentId);
+    return call
+      ? { active: true, callId: call.callId, startedAt: call.startedAt, lastCall }
+      : { active: false, lastCall };
+  }
+
+  /* -------------------------- Disk Audio Cache -------------------------- */
+
+  private turnCachePath(agentId: string, speaker: 'user' | 'assistant', text: string, ext: 'mp3' | 'wav' = 'wav'): string {
+    const safeAgent = agentId.replace(/[^A-Za-z0-9_.-]/g, '_');
+    const hash = sha256Hex(`${speaker}\0${normalizeCacheText(text)}`);
+    return path.join(this.db.voiceCacheDir, safeAgent, `${hash}.${ext}`);
+  }
+
+  cacheTurnAudio(
+    agentId: string,
+    speaker: 'user' | 'assistant',
+    text: string,
+    buf: Buffer,
+    mimeType = 'audio/mpeg',
+  ): boolean {
+    if (!text.trim() || buf.length === 0) return false;
+    const isMp3 = mimeType.toLowerCase().includes('mpeg') || mimeType.toLowerCase().includes('mp3');
+    if (isMp3 && isValidMp3Buffer(buf)) {
+      const filePath = this.turnCachePath(agentId, speaker, text, 'mp3');
+      fs.mkdirSync(path.dirname(filePath), { recursive: true });
+      fs.writeFileSync(filePath, buf);
+      this.pruneCacheIfNeeded();
+      return true;
+    }
+    return this.cacheTurnWav(agentId, speaker, text, buf);
+  }
+
+  cacheTurnWav(agentId: string, speaker: 'user' | 'assistant', text: string, wav: Buffer): boolean {
+    if (!text.trim() || !isValidWavBuffer(wav)) return false;
+    const filePath = this.turnCachePath(agentId, speaker, text, 'wav');
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    fs.writeFileSync(filePath, wav);
+    this.pruneCacheIfNeeded();
+    return true;
+  }
+
+  readCachedTurnAudio(
+    agentId: string,
+    speaker: 'user' | 'assistant',
+    text: string,
+  ): { buffer: Buffer; mimeType: 'audio/mpeg' | 'audio/wav' } | null {
+    for (const ext of ['mp3', 'wav'] as const) {
+      const filePath = this.turnCachePath(agentId, speaker, text, ext);
+      if (!fs.existsSync(filePath)) continue;
+      try {
+        const stat = fs.statSync(filePath);
+        if (Date.now() - stat.mtimeMs > VOICE_CACHE_TTL_MS) {
+          fs.unlinkSync(filePath);
+          continue;
+        }
+        const buf = fs.readFileSync(filePath);
+        if (ext === 'mp3' && isValidMp3Buffer(buf)) {
+          return { buffer: buf, mimeType: 'audio/mpeg' };
+        }
+        if (ext === 'wav' && isValidWavBuffer(buf)) {
+          return { buffer: buf, mimeType: 'audio/wav' };
+        }
+      } catch {
+        // try next format
+      }
+    }
+    return null;
+  }
+
+  readCachedTurnWav(agentId: string, speaker: 'user' | 'assistant', text: string): Buffer | null {
+    const filePath = this.turnCachePath(agentId, speaker, text, 'wav');
+    if (!fs.existsSync(filePath)) return null;
+    try {
+      const stat = fs.statSync(filePath);
+      if (Date.now() - stat.mtimeMs > VOICE_CACHE_TTL_MS) {
+        fs.unlinkSync(filePath);
+        return null;
+      }
+      const buf = fs.readFileSync(filePath);
+      return isValidWavBuffer(buf) ? buf : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private pruneCacheIfNeeded(): void {
+    try {
+      if (!fs.existsSync(this.db.voiceCacheDir)) return;
+      const files: { path: string; size: number; mtimeMs: number }[] = [];
+      let totalSize = 0;
+      const now = Date.now();
+      for (const dir of fs.readdirSync(this.db.voiceCacheDir)) {
+        const subDir = path.join(this.db.voiceCacheDir, dir);
+        if (!fs.statSync(subDir).isDirectory()) continue;
+        for (const fn of fs.readdirSync(subDir)) {
+          const full = path.join(subDir, fn);
+          const st = fs.statSync(full);
+          if (now - st.mtimeMs > VOICE_CACHE_TTL_MS) {
+            fs.unlinkSync(full);
+            continue;
+          }
+          totalSize += st.size;
+          files.push({ path: full, size: st.size, mtimeMs: st.mtimeMs });
+        }
+      }
+      if (totalSize > VOICE_CACHE_MAX_BYTES) {
+        files.sort((a, b) => a.mtimeMs - b.mtimeMs);
+        for (const f of files) {
+          if (totalSize <= VOICE_CACHE_MAX_BYTES * 0.8) break;
+          fs.unlinkSync(f.path);
+          totalSize -= f.size;
+        }
+      }
+    } catch {
+      // ignore pruning errors
+    }
+  }
+
+  replayTurn(params: {
+    agentId: string;
+    speaker: 'user' | 'assistant';
+    text: string;
+    voice?: unknown;
+    callId?: string;
+  }): {
+    ok: true;
+    audioBase64: string;
+    audio: string;
+    mimeType: 'audio/mpeg' | 'audio/wav';
+    source: 'cache' | 'tts';
+    durationMs: number;
+  } {
+    const trimmed = params.text.trim();
+    if (!trimmed) {
+      throw new HttpError(400, 'text is required');
+    }
+    const cached = this.readCachedTurnAudio(params.agentId, params.speaker, trimmed);
+    if (cached) {
+      const b64 = cached.buffer.toString('base64');
+      const durationMs =
+        cached.mimeType === 'audio/mpeg'
+          ? estimateMp3DurationMs(cached.buffer, trimmed)
+          : estimateWavDurationMs(cached.buffer);
+      return {
+        ok: true,
+        audioBase64: b64,
+        audio: b64,
+        mimeType: cached.mimeType,
+        source: 'cache',
+        durationMs,
+      };
+    }
+
+    if (params.speaker === 'user') {
+      throw new HttpError(404, 'Audio cache expired', undefined, {
+        ok: false,
+        error: 'Audio cache expired',
+        code: 'cache_expired',
+      });
+    }
+
+    const agent = this.db.getAgentRecord(params.agentId);
+    const resolvedVoice = normalizeVoicePreference(params.voice, normalizeVoicePreference(agent?.voice));
+    const { wav, durationMs } = synthesizeDemoWav(trimmed, resolvedVoice);
+    this.cacheTurnWav(params.agentId, 'assistant', trimmed, wav);
+    const b64 = wav.toString('base64');
+    return {
+      ok: true,
+      audioBase64: b64,
+      audio: b64,
+      mimeType: 'audio/wav',
+      source: 'tts',
+      durationMs,
+    };
+  }
+
+  async replayTurnAsync(params: {
+    agentId: string;
+    speaker: 'user' | 'assistant';
+    text: string;
+    voice?: unknown;
+    callId?: string;
+  }): Promise<{
+    ok: true;
+    audioBase64: string;
+    audio: string;
+    mimeType: 'audio/mpeg' | 'audio/wav';
+    source: 'cache' | 'tts';
+    durationMs: number;
+  }> {
+    const trimmed = params.text.trim();
+    if (!trimmed) {
+      throw new HttpError(400, 'text is required');
+    }
+    const cached = this.readCachedTurnAudio(params.agentId, params.speaker, trimmed);
+    if (cached) {
+      const b64 = cached.buffer.toString('base64');
+      const durationMs =
+        cached.mimeType === 'audio/mpeg'
+          ? estimateMp3DurationMs(cached.buffer, trimmed)
+          : estimateWavDurationMs(cached.buffer);
+      return {
+        ok: true,
+        audioBase64: b64,
+        audio: b64,
+        mimeType: cached.mimeType,
+        source: 'cache',
+        durationMs,
+      };
+    }
+
+    if (params.speaker === 'user') {
+      throw new HttpError(404, 'Audio cache expired', undefined, {
+        ok: false,
+        error: 'Audio cache expired',
+        code: 'cache_expired',
+      });
+    }
+
+    const agent = this.db.getAgentRecord(params.agentId);
+    const resolvedVoice = normalizeVoicePreference(params.voice, normalizeVoicePreference(agent?.voice));
+    const synth = await synthesizeSpeechAudio({
+      text: trimmed,
+      voice: resolvedVoice.voiceId,
+      speed: resolvedVoice.speed,
+      dataDir: this.db.dataDir,
+      fetchImpl: this.fetchImpl,
+    });
+    const mimeType: 'audio/mpeg' | 'audio/wav' =
+      synth.contentType.includes('mpeg') || synth.contentType.includes('mp3') ? 'audio/mpeg' : 'audio/wav';
+    this.cacheTurnAudio(params.agentId, 'assistant', trimmed, synth.buffer, mimeType);
+    const durationMs =
+      mimeType === 'audio/mpeg'
+        ? estimateMp3DurationMs(synth.buffer, trimmed, resolvedVoice.speed)
+        : estimateWavDurationMs(synth.buffer);
+    const b64 = synth.buffer.toString('base64');
+    return {
+      ok: true,
+      audioBase64: b64,
+      audio: b64,
+      mimeType,
+      source: 'tts',
+      durationMs,
+    };
+  }
+
+  /* ----------------------- Call Receipt Persistence ----------------------- */
+
+  recordVoiceCall(params: {
+    agentId: string;
+    userId: string;
+    callId?: string;
+    startedAtMs?: number;
+    endedAtMs?: number;
+    durationMs?: number;
+    turns?: VoiceCallTurnRecord[];
+    summary?: string;
+    ending?: string;
+    audioBase64?: string;
+    dedupeWindowMs?: number;
+  }): { ok: true; callId: string; entryId: string; deduplicated: boolean } {
+    const now = Date.now();
+    const dedupeWindowMs =
+      params.dedupeWindowMs !== undefined && Number.isFinite(params.dedupeWindowMs)
+        ? Math.max(0, params.dedupeWindowMs)
+        : VOICE_CALL_DEDUPE_WINDOW_MS;
+    const requestedCallId = params.callId?.trim() || undefined;
+    const incomingStartedAtMs =
+      params.startedAtMs !== undefined && Number.isFinite(params.startedAtMs) ? params.startedAtMs : undefined;
+    const incomingEndedAtMs =
+      params.endedAtMs !== undefined && Number.isFinite(params.endedAtMs) ? params.endedAtMs : now;
+    const incomingDurationMs =
+      params.durationMs !== undefined && Number.isFinite(params.durationMs)
+        ? Math.max(0, Math.round(params.durationMs))
+        : undefined;
+    const incomingTurns: VoiceCallTurnRecord[] = Array.isArray(params.turns)
+      ? params.turns.map((t) => ({ ...t }))
+      : [];
+    const incomingSummary = params.summary?.trim() || undefined;
+    const incomingEnding = params.ending?.trim() || undefined;
+
+    const tx = this.db.db.transaction(() => {
+      type ExistingVoiceCallRow = {
+        id: string;
+        agent_id: string;
+        user_id: string;
+        started_at_ms: number;
+        ended_at_ms: number | null;
+        duration_ms: number;
+        status: string;
+        turns_json: string;
+        summary: string;
+        receipt_entry_id: string | null;
+        created_at_ms: number;
+      };
+
+      let existing: ExistingVoiceCallRow | undefined;
+
+      // 1. Exact callId match for this agent
+      if (requestedCallId) {
+        const byId = this.db.db
+          .prepare('SELECT * FROM voice_calls WHERE id = ? AND agent_id = ?')
+          .get(requestedCallId, params.agentId) as ExistingVoiceCallRow | undefined;
+        if (byId) existing = byId;
+      }
+
+      // 2. Active WS call match for same (agentId, userId) when recordVoiceCall races ahead of WS close
+      let activeBoundCallId: string | undefined;
+      let activeBoundStartedAt: number | undefined;
+      if (!existing) {
+        const activeCall = this.activeCallsByAgent.get(params.agentId);
+        if (
+          activeCall &&
+          activeCall.userId === params.userId &&
+          Math.abs(incomingEndedAtMs - now) <= dedupeWindowMs
+        ) {
+          activeBoundCallId = activeCall.callId;
+          activeBoundStartedAt = activeCall.startedAt;
+          const byActiveId = this.db.db
+            .prepare('SELECT * FROM voice_calls WHERE id = ? AND agent_id = ?')
+            .get(activeCall.callId, params.agentId) as ExistingVoiceCallRow | undefined;
+          if (byActiveId) existing = byActiveId;
+        }
+      }
+
+      // 3. Same (agentId, userId) ended within dedupeWindowMs (default 10s)
+      if (!existing && dedupeWindowMs > 0) {
+        const recent = this.db.db
+          .prepare(
+            `SELECT * FROM voice_calls
+             WHERE agent_id = ?
+               AND user_id = ?
+               AND ended_at_ms IS NOT NULL
+               AND ABS(ended_at_ms - ?) <= ?
+             ORDER BY ended_at_ms DESC, created_at_ms DESC
+             LIMIT 1`,
+          )
+          .get(params.agentId, params.userId, incomingEndedAtMs, dedupeWindowMs) as ExistingVoiceCallRow | undefined;
+        if (recent) existing = recent;
+      }
+
+      // Resolve canonical callId (guard against cross-agent primary key collisions)
+      let callId = existing?.id ?? activeBoundCallId ?? requestedCallId ?? `vcall-${uuid().slice(0, 12)}`;
+      if (!existing) {
+        const collision = this.db.db
+          .prepare('SELECT agent_id FROM voice_calls WHERE id = ?')
+          .get(callId) as { agent_id: string } | undefined;
+        if (collision && collision.agent_id !== params.agentId) {
+          callId = `vcall-${uuid().slice(0, 12)}`;
+        }
+      }
+
+      let existingTurns: VoiceCallTurnRecord[] = [];
+      if (existing) {
+        try {
+          const parsed = JSON.parse(String(existing.turns_json ?? '[]'));
+          if (Array.isArray(parsed)) existingTurns = parsed as VoiceCallTurnRecord[];
+        } catch {
+          existingTurns = [];
+        }
+      }
+
+      const turns = existing ? mergeVoiceCallTurns(existingTurns, incomingTurns) : incomingTurns;
+
+      // Optionally cache audioBase64 if provided for the last turn
+      if (typeof params.audioBase64 === 'string' && params.audioBase64.trim() && turns.length > 0) {
+        try {
+          const buf = Buffer.from(params.audioBase64.trim(), 'base64');
+          const lastTurn = turns[turns.length - 1]!;
+          if (isValidWavBuffer(buf) && lastTurn.text) {
+            this.cacheTurnWav(params.agentId, lastTurn.speaker, lastTurn.text, buf);
+            lastTurn.hasCachedAudio = true;
+          }
+        } catch {
+          // ignore invalid base64
+        }
+      }
+
+      const startedAtMs = existing
+        ? incomingStartedAtMs !== undefined
+          ? Math.min(existing.started_at_ms, incomingStartedAtMs)
+          : existing.started_at_ms
+        : (incomingStartedAtMs ?? activeBoundStartedAt ?? now);
+
+      const endedAtMs = existing
+        ? existing.ended_at_ms !== null
+          ? params.endedAtMs !== undefined && Number.isFinite(params.endedAtMs)
+            ? Math.max(existing.ended_at_ms, params.endedAtMs)
+            : existing.ended_at_ms
+          : incomingEndedAtMs
+        : incomingEndedAtMs;
+
+      const computedDuration =
+        incomingDurationMs !== undefined
+          ? incomingDurationMs
+          : Math.max(0, endedAtMs - startedAtMs);
+      const durationMs = existing
+        ? Math.max(existing.duration_ms ?? 0, computedDuration)
+        : computedDuration;
+
+      const autoSummary =
+        turns.length > 0
+          ? `Voice call (${turns.length} turn${turns.length === 1 ? '' : 's'})`
+          : `Voice call (${Math.max(1, Math.round(durationMs / 1000))}s)`;
+      const existingSummary = existing?.summary?.trim() || undefined;
+      const summary =
+        incomingSummary ??
+        (existingSummary && !isAutoVoiceSummary(existingSummary) ? existingSummary : autoSummary);
+
+      const existingTranscript = existing?.receipt_entry_id
+        ? this.db.getTranscriptEntry(params.agentId, existing.receipt_entry_id)
+        : null;
+      const existingEndingRaw =
+        existingTranscript && typeof (existingTranscript as Record<string, unknown>).ending === 'string'
+          ? ((existingTranscript as Record<string, unknown>).ending as string)
+          : undefined;
+      const ending = incomingEnding ?? existingEndingRaw;
+
+      const entryId = existingTranscript?.id ?? existing?.receipt_entry_id ?? `vcall-rcpt-${uuid().slice(0, 12)}`;
+      const callPayload: Record<string, unknown> = {
+        callId,
+        startedAtMs,
+        endedAtMs,
+        durationMs,
+        turns,
+        summary,
+        ...(ending ? { ending } : {}),
+      };
+      const baseReceipt = {
+        kind: 'voice-call' as const,
+        id: entryId,
+        callId,
+        startedAtMs,
+        endedAtMs,
+        durationMs,
+        turns,
+        summary,
+        ...(ending ? { ending } : {}),
+        call: callPayload,
+        message: {
+          type: 'voice-call-receipt' as const,
+          ...callPayload,
+        },
+        timestampMs: existingTranscript?.timestampMs ?? endedAtMs,
+      };
+
+      const receiptEntry = existingTranscript
+        ? this.db.updateTranscriptEntry(params.agentId, {
+            ...existingTranscript,
+            ...baseReceipt,
+            seq: existingTranscript.seq,
+          })
+        : this.db.appendTranscriptEntry(params.agentId, baseReceipt);
+      const eventType: 'appended' | 'updated' = existingTranscript ? 'updated' : 'appended';
+
+      this.db.db
+        .prepare(
+          `INSERT INTO voice_calls (id, agent_id, user_id, started_at_ms, ended_at_ms, duration_ms, status, turns_json, summary, receipt_entry_id, created_at_ms)
+           VALUES (?, ?, ?, ?, ?, ?, 'completed', ?, ?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET
+             started_at_ms = excluded.started_at_ms,
+             ended_at_ms = excluded.ended_at_ms,
+             duration_ms = excluded.duration_ms,
+             status = 'completed',
+             turns_json = excluded.turns_json,
+             summary = excluded.summary,
+             receipt_entry_id = excluded.receipt_entry_id`,
+        )
+        .run(
+          callId,
+          params.agentId,
+          existing?.user_id ?? params.userId,
+          startedAtMs,
+          endedAtMs,
+          durationMs,
+          JSON.stringify(turns),
+          summary,
+          entryId,
+          existing?.created_at_ms ?? now,
+        );
+
+      const updated = this.db.updateAgentFields(params.agentId, { lastActivityAtMs: endedAtMs });
+      return {
+        callId,
+        entryId,
+        deduplicated: Boolean(existing),
+        receiptEntry,
+        eventType,
+        updated,
+      };
+    });
+
+    const result = tx();
+    const agent = this.db.getAgentRecord(params.agentId);
+    const ownerUserId = agent?.ownerUserId ?? params.userId;
+
+    this.bus?.publish(
+      'transcript',
+      { type: result.eventType, agentId: params.agentId, entry: result.receiptEntry },
+      { ownerUserId, agentId: params.agentId },
+    );
+    if (result.updated) {
+      this.bus?.publish(
+        'agent-upserted',
+        { activeAgentId: params.agentId, agent: this.db.toAgentSummary(result.updated, false) },
+        { ownerUserId: result.updated.ownerUserId, agentId: params.agentId },
+      );
+    }
+
+    return { ok: true, callId: result.callId, entryId: result.entryId, deduplicated: result.deduplicated };
+  }
+
+  /* --------------------------- Realtime WebSocket --------------------------- */
+
+  handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void {
+    const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+    if (originHeader && originHeader !== 'null' && !resolveAllowedCorsOrigin(req)) {
+      socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    const protoHeader = req.headers['sec-websocket-protocol'] ?? '';
+    const protocols = protoHeader
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const secretProto = protocols.find((p) => p.startsWith('xai-client-secret.'));
+    if (!secretProto) {
+      socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
+    const secret = secretProto.slice('xai-client-secret.'.length);
+    const session = this.pending.get(secret);
+    if (!session || session.expiresAtMs <= Date.now()) {
+      this.pending.delete(secret);
+      socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    this.pending.delete(secret);
+
+    const deviceKey = session.deviceId ?? session.userId;
+    if (this.activeCallsByDevice.has(deviceKey)) {
+      socket.write('HTTP/1.1 409 Conflict\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
+    this.wss.handleUpgrade(req, socket, head, (ws) => {
+      this.onConnected(ws, session, deviceKey, secretProto);
+    });
+  }
+
+  private onConnected(ws: WebSocket, session: PendingVoiceSession, deviceKey: string, _proto: string): void {
+    const callId = session.callId || `vcall-${uuid().slice(0, 12)}`;
+    const startedAt = Date.now();
+    const activeCall: ActiveAgentCall = { callId, agentId: session.agentId, userId: session.userId, startedAt, ws, voice: session.voice };
+    this.activeCallsByDevice.set(deviceKey, { callId, agentId: session.agentId, startedAt, ws });
+    this.activeCallsByAgent.set(session.agentId, activeCall);
+
+    const sendEvent = (type: string, payload: Record<string, unknown> = {}) => {
+      if (ws.readyState === ws.OPEN) {
+        ws.send(JSON.stringify({ event_id: uuid(), type, ...payload }));
+      }
+    };
+
+    let vadConfig: VoiceVadConfig = {
+      vadEnabled: true,
+      speechThreshold: DEFAULT_VAD_SPEECH_THRESHOLD,
+      onsetMs: DEFAULT_VAD_ONSET_MS,
+      silenceMs: DEFAULT_VAD_SILENCE_MS,
+    };
+
+    const formatTurnDetection = () =>
+      vadConfig.vadEnabled
+        ? {
+            type: 'server_vad',
+            threshold: vadConfig.speechThreshold,
+            onset_ms: vadConfig.onsetMs,
+            silence_duration_ms: vadConfig.silenceMs,
+          }
+        : null;
+
+    sendEvent('session.created', {
+      session: {
+        id: callId,
+        callId,
+        voice: activeCall.voice.voiceId,
+        speed: activeCall.voice.speed,
+        ...(activeCall.voice.language ? { language: activeCall.voice.language } : {}),
+        audio: {
+          input: { format: { type: 'audio/pcm', rate: SAMPLE_RATE } },
+          output: { format: { type: 'audio/pcm', rate: SAMPLE_RATE } },
+        },
+        turn_detection: formatTurnDetection(),
+      },
+    });
+    sendEvent('conversation.created', { conversation: { id: `conv-${session.agentId}` } });
+
+    let speechChunks = 0;
+    let userPcmBuffers: Buffer[] = [];
+    let userPcmBytes = 0;
+    const MAX_USER_PCM_BYTES = 2000 * VAD_FRAME_BYTES;
+    let inSpeech = false;
+    let speechAccumMs = 0;
+    let silenceAccumMs = 0;
+    let candidateStartMs = 0;
+    let totalBufferMs = 0;
+    let turnCounter = 1;
+    let currentTurnItemId = `item-${callId}-${turnCounter}`;
+    let pendingAutoCommitDedup = false;
+    let lastAutoCommittedItemId: string | null = null;
+    let activeResponse: {
+      respId: string;
+      outItemId: string;
+      cancelled: boolean;
+      completed: boolean;
+      abortController: AbortController;
+    } | null = null;
+
+    const callTurns: VoiceCallTurnRecord[] = [];
+    let closedHandled = false;
+    let turnQueue: Promise<void> = Promise.resolve();
+
+    const resetTurnAudioState = () => {
+      speechChunks = 0;
+      userPcmBuffers = [];
+      userPcmBytes = 0;
+      inSpeech = false;
+      speechAccumMs = 0;
+      silenceAccumMs = 0;
+      candidateStartMs = 0;
+      totalBufferMs = 0;
+    };
+
+    const cancelActiveResponse = () => {
+      if (activeResponse && !activeResponse.cancelled && !activeResponse.completed) {
+        activeResponse.cancelled = true;
+        activeResponse.abortController.abort();
+        sendEvent('response.cancelled', { response_id: activeResponse.respId });
+        return true;
+      }
+      return false;
+    };
+
+    const enqueueTurn = (itemId: string, userText: string, userPcm: Buffer | null) => {
+      turnQueue = turnQueue.then(() =>
+        this.processVoiceTurn(session, activeCall, sendEvent, itemId, userText, userPcm, callTurns, (next) => {
+          activeResponse = next;
+        }),
+      );
+    };
+
+    ws.on('message', (data, isBinary) => {
+      if (isBinary) {
+        sendEvent('error', { error: { type: 'invalid_request_error', code: 'binary_not_allowed', message: 'Frames must be JSON text only' } });
+        ws.close(1003, 'binary frame rejected');
+        return;
+      }
+      let msg: Record<string, unknown>;
+      try {
+        msg = JSON.parse(data.toString('utf8')) as Record<string, unknown>;
+      } catch {
+        sendEvent('error', { error: { type: 'invalid_request_error', code: 'invalid_json', message: 'Invalid JSON frame' } });
+        return;
+      }
+
+      const type = String(msg.type ?? '');
+      if (type === 'session.update') {
+        const sObj = msg.session && typeof msg.session === 'object' ? (msg.session as Record<string, unknown>) : {};
+        if (sObj.voice !== undefined || sObj.speed !== undefined || sObj.language !== undefined) {
+          activeCall.voice = normalizeVoicePreference(
+            {
+              voiceId: typeof sObj.voice === 'string' ? sObj.voice : undefined,
+              speed: sObj.speed,
+              language: typeof sObj.language === 'string' ? sObj.language : undefined,
+            },
+            activeCall.voice,
+          );
+        }
+        vadConfig = resolveVadConfigUpdate(sObj, vadConfig);
+        if (!vadConfig.vadEnabled) {
+          inSpeech = false;
+          speechAccumMs = 0;
+          silenceAccumMs = 0;
+        }
+        sendEvent('session.updated', {
+          session: {
+            ...sObj,
+            id: callId,
+            callId,
+            voice: activeCall.voice.voiceId,
+            speed: activeCall.voice.speed,
+            ...(activeCall.voice.language ? { language: activeCall.voice.language } : {}),
+            turn_detection: formatTurnDetection(),
+          },
+        });
+      } else if (type === 'input_audio_buffer.append') {
+        let chunk: Buffer | null = null;
+        if (typeof msg.audio === 'string' && msg.audio.length > 0) {
+          try {
+            chunk = Buffer.from(msg.audio, 'base64');
+          } catch {
+            chunk = null;
+          }
+        }
+        if (!chunk || chunk.length < 2) {
+          speechChunks += 1;
+          return;
+        }
+        for (let offset = 0; offset + 2 <= chunk.length; offset += VAD_FRAME_BYTES) {
+          const end = Math.min(chunk.length, offset + VAD_FRAME_BYTES);
+          const alignedEnd = end - ((end - offset) % 2);
+          const frame = chunk.subarray(offset, alignedEnd);
+          const sampleCount = Math.floor(frame.length / 2);
+          if (sampleCount <= 0) continue;
+
+          if (userPcmBytes + frame.length <= MAX_USER_PCM_BYTES) {
+            userPcmBuffers.push(frame);
+            userPcmBytes += frame.length;
+          }
+          const frameMs = (sampleCount / SAMPLE_RATE) * 1000;
+          totalBufferMs += frameMs;
+          speechChunks += 1;
+
+          if (!vadConfig.vadEnabled) continue;
+          if (session.audioProcessing === 'legacy' && activeResponse && !activeResponse.completed && !activeResponse.cancelled) {
+            // Half-duplex speaker echo guard matching legacy Host: ignore mic while Bot reply is active.
+            continue;
+          }
+
+          const rms = computePcm16Rms(frame);
+          if (rms >= vadConfig.speechThreshold) {
+            pendingAutoCommitDedup = false;
+            silenceAccumMs = 0;
+            if (!inSpeech) {
+              if (speechAccumMs === 0) {
+                candidateStartMs = totalBufferMs - frameMs;
+              }
+              speechAccumMs += frameMs;
+              if (speechAccumMs >= vadConfig.onsetMs) {
+                inSpeech = true;
+                cancelActiveResponse();
+                sendEvent('input_audio_buffer.speech_started', {
+                  item_id: currentTurnItemId,
+                  audio_start_ms: Math.round(candidateStartMs),
+                });
+              }
+            }
+          } else {
+            if (!inSpeech) {
+              speechAccumMs = 0;
+            } else {
+              silenceAccumMs += frameMs;
+              if (silenceAccumMs >= vadConfig.silenceMs) {
+                const committedItemId = currentTurnItemId;
+                const audioEndMs = Math.round(totalBufferMs);
+                const userPcm = userPcmBuffers.length > 0 ? Buffer.concat(userPcmBuffers) : null;
+                resetTurnAudioState();
+                turnCounter += 1;
+                currentTurnItemId = `item-${callId}-${turnCounter}`;
+                pendingAutoCommitDedup = true;
+                lastAutoCommittedItemId = committedItemId;
+                sendEvent('input_audio_buffer.speech_stopped', {
+                  item_id: committedItemId,
+                  audio_end_ms: audioEndMs,
+                });
+                const userText = this.extractVoiceText(msg);
+                enqueueTurn(committedItemId, userText, userPcm);
+              }
+            }
+          }
+        }
+      } else if (type === 'input_audio_buffer.commit') {
+        const reqItemId = typeof msg.item_id === 'string' && msg.item_id.trim() ? msg.item_id.trim() : '';
+        if (
+          (reqItemId && reqItemId === lastAutoCommittedItemId) ||
+          (pendingAutoCommitDedup && !inSpeech && speechAccumMs === 0)
+        ) {
+          pendingAutoCommitDedup = false;
+          return;
+        }
+        const itemId = reqItemId || `item-${uuid().slice(0, 8)}`;
+        const audioEndMs = totalBufferMs > 0 ? Math.round(totalBufferMs) : speechChunks * 20;
+        sendEvent('input_audio_buffer.speech_stopped', { item_id: itemId, audio_end_ms: audioEndMs });
+        const userPcm = userPcmBuffers.length > 0 ? Buffer.concat(userPcmBuffers) : null;
+        resetTurnAudioState();
+        pendingAutoCommitDedup = false;
+        turnCounter += 1;
+        currentTurnItemId = `item-${callId}-${turnCounter}`;
+        const userText = this.extractVoiceText(msg);
+        enqueueTurn(itemId, userText, userPcm);
+      } else if (type === 'input_audio_buffer.clear') {
+        resetTurnAudioState();
+        pendingAutoCommitDedup = false;
+        sendEvent('input_audio_buffer.cleared', {});
+      } else if (type === 'conversation.item.create') {
+        const item = msg.item && typeof msg.item === 'object' ? (msg.item as Record<string, unknown>) : null;
+        const role = typeof item?.role === 'string' ? item.role : 'user';
+        if (role !== 'user') return;
+        const itemId = typeof item?.id === 'string' && item.id.trim() ? item.id.trim() : `item-${uuid().slice(0, 8)}`;
+        const userText = this.extractVoiceText(msg) || '语音对话输入';
+        pendingAutoCommitDedup = false;
+        enqueueTurn(itemId, userText, null);
+      } else if (type === 'conversation.item.truncate') {
+        const itemId = typeof msg.item_id === 'string' ? msg.item_id.trim() : '';
+        const contentIndex =
+          typeof msg.content_index === 'number' && Number.isFinite(msg.content_index)
+            ? Math.max(0, Math.trunc(msg.content_index))
+            : 0;
+        const audioEndMs =
+          typeof msg.audio_end_ms === 'number' && Number.isFinite(msg.audio_end_ms)
+            ? Math.max(0, Math.round(msg.audio_end_ms))
+            : 0;
+        if (
+          activeResponse &&
+          !activeResponse.cancelled &&
+          !activeResponse.completed &&
+          (!itemId || activeResponse.outItemId === itemId)
+        ) {
+          activeResponse.cancelled = true;
+          activeResponse.abortController.abort();
+        }
+        sendEvent('conversation.item.truncated', {
+          item_id: itemId || activeResponse?.outItemId || '',
+          content_index: contentIndex,
+          audio_end_ms: audioEndMs,
+        });
+      } else if (type === 'response.playback.done') {
+        // Client confirmed speaker buffer drained; accept cleanly without error.
+      } else if (type === 'response.cancel') {
+        if (!cancelActiveResponse()) {
+          sendEvent('response.cancelled', {});
+        }
+      } else if (type === 'voice.transfer' || type === 'transfer_the_call') {
+        const toAgentId = typeof msg.toAgentId === 'string' ? msg.toAgentId.trim() : '';
+        if (!toAgentId) {
+          sendEvent('error', { error: { type: 'invalid_request_error', code: 'missing_target', message: 'toAgentId required' } });
+          return;
+        }
+        const transferred = this.transferActiveCall({
+          callId,
+          userId: session.userId,
+          fromAgentId: session.agentId,
+          toAgentId,
+          reason: typeof msg.reason === 'string' ? msg.reason : undefined,
+          turns: callTurns,
+        });
+        session.agentId = toAgentId;
+        void transferred;
+      } else if (type === 'session.close') {
+        ws.close(1000, 'session closed');
+      }
+    });
+
+    ws.on('close', () => {
+      if (closedHandled) return;
+      closedHandled = true;
+      if (activeResponse && !activeResponse.completed) {
+        activeResponse.cancelled = true;
+        activeResponse.abortController.abort();
+      }
+      const cur = this.activeCallsByDevice.get(deviceKey);
+      if (cur?.callId === callId) this.activeCallsByDevice.delete(deviceKey);
+      const ag = this.activeCallsByAgent.get(session.agentId);
+      if (ag?.callId === callId) this.activeCallsByAgent.delete(session.agentId);
+
+      const endedAtMs = Date.now();
+      const durationMs = Math.max(0, endedAtMs - startedAt);
+      if (callTurns.length > 0) {
+        try {
+          if (this.db.getAgentRecord(session.agentId)) {
+            this.recordVoiceCall({
+              agentId: session.agentId,
+              userId: session.userId,
+              callId,
+              startedAtMs: startedAt,
+              endedAtMs,
+              durationMs,
+              turns: callTurns,
+            });
+          }
+        } catch {
+          // ignore if DB already closed during shutdown
+        }
+      }
+      void this.kernel;
+    });
+  }
+
+  private extractVoiceText(msg: Record<string, unknown>): string {
+    const item = msg.item && typeof msg.item === 'object' ? (msg.item as Record<string, unknown>) : null;
+    if (item) {
+      if (Array.isArray(item.content)) {
+        const parts: string[] = [];
+        for (const part of item.content) {
+          if (typeof part === 'string' && part.trim()) {
+            parts.push(part.trim());
+          } else if (part && typeof part === 'object') {
+            const p = part as Record<string, unknown>;
+            const txt =
+              typeof p.text === 'string'
+                ? p.text.trim()
+                : typeof p.transcript === 'string'
+                  ? p.transcript.trim()
+                  : '';
+            if (txt) parts.push(txt);
+          }
+        }
+        if (parts.length > 0) return parts.join(' ').trim();
+      }
+      if (typeof item.content === 'string' && item.content.trim()) return item.content.trim();
+      if (typeof item.text === 'string' && item.text.trim()) return item.text.trim();
+      if (typeof item.transcript === 'string' && item.transcript.trim()) return item.transcript.trim();
+    }
+    if (typeof msg.text === 'string' && msg.text.trim()) return msg.text.trim();
+    if (typeof msg.transcript === 'string' && msg.transcript.trim()) return msg.transcript.trim();
+    return '';
+  }
+
+  private buildVoiceReply(botName: string, userText: string): string {
+    const trimmed = userText.trim();
+    const isChinese = /[\u4e00-\u9fff]/.test(trimmed);
+    const lower = trimmed.toLowerCase();
+    if (isChinese) {
+      if (/你好|嗨|在吗|哈喽/.test(trimmed)) {
+        return `你好！我是 ${botName}，语音通话已接通，有什么我可以帮你的？`;
+      }
+      if (/总结|汇总|进度|状态/.test(trimmed)) {
+        return `收到，${botName} 正在为你整理「${trimmed.slice(0, 60)}」的最新进度与要点，稍后也可以在聊天记录里查看完整内容。`;
+      }
+      if (/帮我|请问|怎么|为什么|\?|？/.test(trimmed)) {
+        return `好的，${botName} 已经听到你的问题：「${trimmed.slice(0, 80)}」。我已记录到对话中，马上按这个方向为你处理。`;
+      }
+      return `${botName} 已收到你的语音消息：「${trimmed.slice(0, 80)}」，已同步保存到对话记录中，需要我继续展开吗？`;
+    }
+    if (/\b(hi|hello|hey)\b/.test(lower)) {
+      return `Hi! This is ${botName} on live voice — I heard you clearly. How can I help?`;
+    }
+    if (/\b(status|summary|summarize|progress)\b/.test(lower)) {
+      return `${botName} here — I've noted your request about "${trimmed.slice(0, 80)}" and synced it to our chat transcript.`;
+    }
+    return `${botName} heard you: "${trimmed.slice(0, 80)}". I've logged this turn in our conversation — let me know what you'd like to do next.`;
+  }
+
+  private async processVoiceTurn(
+    session: PendingVoiceSession,
+    activeCall: ActiveAgentCall,
+    sendEvent: (type: string, payload?: Record<string, unknown>) => void,
+    itemId: string,
+    userText: string,
+    userPcm: Buffer | null,
+    callTurns: VoiceCallTurnRecord[],
+    setActiveResponse?: (
+      resp: {
+        respId: string;
+        outItemId: string;
+        cancelled: boolean;
+        completed: boolean;
+        abortController: AbortController;
+      } | null,
+    ) => void,
+  ): Promise<void> {
+    const now = Date.now();
+    const agent = this.db.getAgentRecord(session.agentId);
+    const botName = agent?.name ?? 'RokBot';
+    const ownerUserId = agent?.ownerUserId ?? session.userId;
+
+    let resolvedUserText = userText.trim();
+    let userWav: Buffer | null = null;
+    if (userPcm && userPcm.length > 0) {
+      userWav = encodePcm16ToWav(userPcm, SAMPLE_RATE, 1);
+      if (!resolvedUserText) {
+        const stt = await transcribeAudio(this.db.dataDir, {
+          audio: userWav,
+          mimeType: 'audio/wav',
+          filename: 'voice-turn.wav',
+          language: activeCall.voice.language,
+          fetchImpl: this.fetchImpl,
+        });
+        if (stt?.text) {
+          resolvedUserText = stt.text;
+        }
+      }
+    }
+    if (!resolvedUserText) {
+      // Fail closed when real audio PCM was submitted in non-demo mode and STT produced nothing
+      if (userPcm && userPcm.length > 0 && this.kernel && !this.kernel.isDemoLlmMode()) {
+        sendEvent('error', {
+          code: 'stt_unavailable',
+          message: 'Speech transcription failed or STT provider is unconfigured',
+        });
+        return;
+      }
+      resolvedUserText = '语音对话输入';
+    }
+
+    let userCached = false;
+    if (userWav) {
+      userCached = this.cacheTurnWav(session.agentId, 'user', resolvedUserText, userWav);
+    }
+
+    const respId = `resp-${uuid().slice(0, 8)}`;
+    const outItemId = `out-${respId}`;
+    const respState = {
+      respId,
+      outItemId,
+      cancelled: false,
+      completed: false,
+      abortController: new AbortController(),
+    };
+    setActiveResponse?.(respState);
+
+    if (respState.cancelled || respState.abortController.signal.aborted) {
+      return;
+    }
+
+    // Emit user STT completion + response header immediately so client subtitles stream live from token #1
+    sendEvent('conversation.item.input_audio_transcription.completed', { item_id: itemId, transcript: resolvedUserText });
+    sendEvent('response.created', { response: { id: respId, status: 'in_progress' } });
+    sendEvent('response.output_item.added', { item: { id: outItemId, role: 'assistant' } });
+
+    let pendingBuf = '';
+    let chunkIndex = 0;
+    let emittedAnyAudioChunk = false;
+    let emitChain: Promise<void> = Promise.resolve();
+    const mp3CacheChunks: Buffer[] = [];
+    const pcmCacheChunks: Buffer[] = [];
+
+    const enqueueSentenceTts = (rawSentence: string) => {
+      if (respState.cancelled || respState.abortController.signal.aborted) return;
+      const speakable = stripMarkdownForSpeech(rawSentence);
+      if (!speakable) return;
+      emittedAnyAudioChunk = true;
+      const myIndex = chunkIndex++;
+      // Chain TTS HTTP synthesis (concurrency=1 per turn) so clause 1 starts as soon as streamed
+      // without triggering HTTP 429 burst limits on external relays, while pipelining with LLM & client playback.
+      emitChain = emitChain.then(async () => {
+        if (respState.cancelled || respState.abortController.signal.aborted) return;
+        const synth = await synthesizeSpeechAudio({
+          text: speakable,
+          voice: activeCall.voice.voiceId,
+          speed: activeCall.voice.speed,
+          signal: respState.abortController.signal,
+          dataDir: this.db.dataDir,
+          fetchImpl: this.fetchImpl,
+        });
+        if (respState.cancelled || respState.abortController.signal.aborted || synth.buffer.length === 0) return;
+
+        if (!synth.isFallback && !isValidWavBuffer(synth.buffer)) {
+          if (synth.contentType.includes('mpeg')) {
+            mp3CacheChunks.push(synth.buffer);
+          }
+          sendEvent('response.audio.mp3', {
+            response_id: respId,
+            item_id: outItemId,
+            chunk_index: myIndex,
+            is_chunk: true,
+            audio: synth.buffer.toString('base64'),
+            mimeType: synth.contentType,
+          });
+        } else if (!synth.isFallback || !this.kernel || this.kernel.isDemoLlmMode()) {
+          const botPcm = isValidWavBuffer(synth.buffer)
+            ? synth.buffer.subarray(44)
+            : synthesizeDemoWav(speakable, activeCall.voice).pcm;
+          pcmCacheChunks.push(botPcm);
+          const chunkBytes = 4800; // 100ms at 24kHz mono PCM16
+          for (let off = 0; off < botPcm.length; off += chunkBytes) {
+            if (respState.cancelled || respState.abortController.signal.aborted) return;
+            sendEvent('response.audio.delta', {
+              response_id: respId,
+              item_id: outItemId,
+              delta: botPcm.subarray(off, Math.min(botPcm.length, off + chunkBytes)).toString('base64'),
+            });
+          }
+        } else {
+          sendEvent('error', {
+            code: 'tts_unavailable',
+            message: 'Text-to-speech synthesis failed or TTS provider is unavailable',
+          });
+        }
+      });
+    };
+
+    const feedTextDelta = (delta: string) => {
+      if (!delta || respState.cancelled || respState.abortController.signal.aborted) return;
+      sendEvent('response.audio_transcript.delta', { response_id: respId, item_id: outItemId, delta });
+      pendingBuf += delta;
+      const { ready, rest } = extractSpeakableSegments(pendingBuf, !emittedAnyAudioChunk);
+      pendingBuf = rest;
+      for (const seg of ready) {
+        enqueueSentenceTts(seg);
+      }
+    };
+
+    let replyText = '';
+    if (this.kernel && !this.kernel.isDemoLlmMode()) {
+      const llmRes = await this.kernel.streamVoiceTurn(
+        session.agentId,
+        ownerUserId,
+        resolvedUserText,
+        (delta) => feedTextDelta(delta),
+        respState.abortController.signal,
+        callTurns,
+      );
+      if (llmRes.ok && llmRes.text) {
+        replyText = llmRes.text;
+      }
+    }
+
+    if (respState.cancelled || respState.abortController.signal.aborted) {
+      await emitChain.catch(() => {});
+      return;
+    }
+
+    if (!replyText) {
+      replyText = this.buildVoiceReply(botName, resolvedUserText);
+      feedTextDelta(replyText);
+    }
+
+    const leftover = pendingBuf.trim();
+    pendingBuf = '';
+    if (leftover.length > 0 && !respState.cancelled && !respState.abortController.signal.aborted) {
+      enqueueSentenceTts(leftover);
+    }
+
+    await emitChain;
+
+    if (respState.cancelled || respState.abortController.signal.aborted) {
+      return;
+    }
+
+    const botTurnRecord: VoiceCallTurnRecord = {
+      speaker: 'assistant',
+      text: replyText,
+      timestampMs: now + 5,
+      hasCachedAudio: false,
+    };
+
+    if (mp3CacheChunks.length > 0 && pcmCacheChunks.length === 0) {
+      const normalizedMp3 = Buffer.concat(
+        mp3CacheChunks.map((chunk, idx) => (idx === 0 ? chunk : stripId3v2Header(chunk))),
+      );
+      botTurnRecord.hasCachedAudio = this.cacheTurnAudio(
+        session.agentId,
+        'assistant',
+        replyText,
+        normalizedMp3,
+        'audio/mpeg',
+      );
+    } else if (pcmCacheChunks.length > 0) {
+      const combinedWav = encodePcm16ToWav(Buffer.concat(pcmCacheChunks), SAMPLE_RATE, 1);
+      botTurnRecord.hasCachedAudio = this.cacheTurnWav(session.agentId, 'assistant', replyText, combinedWav);
+    }
+
+    callTurns.push(
+      { speaker: 'user', text: resolvedUserText, timestampMs: now, hasCachedAudio: userCached },
+      botTurnRecord,
+    );
+
+    const updated = this.db.updateAgentFields(session.agentId, {
+      lastActivityAtMs: now + 5,
+    });
+
+    if (updated) {
+      this.bus?.publish(
+        'agent-upserted',
+        { activeAgentId: session.agentId, agent: this.db.toAgentSummary(updated, false) },
+        { ownerUserId: updated.ownerUserId, agentId: session.agentId },
+      );
+    }
+
+    if (respState.cancelled || respState.abortController.signal.aborted) {
+      return;
+    }
+
+    respState.completed = true;
+    sendEvent('response.audio_transcript.done', { response_id: respId, item_id: outItemId, transcript: replyText });
+    sendEvent('response.audio.done', { response_id: respId });
+    sendEvent('response.playback.done', { response_id: respId, item_id: outItemId });
+    sendEvent('response.done', { response: { id: respId, status: 'completed' } });
+    setActiveResponse?.(null);
+  }
+
+  closeAll(): void {
+    for (const c of this.activeCallsByDevice.values()) {
+      c.ws.close(1001, 'server shutting down');
+    }
+    this.activeCallsByDevice.clear();
+    this.activeCallsByAgent.clear();
+    this.wss.close();
+  }
+}

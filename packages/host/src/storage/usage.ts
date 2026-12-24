@@ -1,0 +1,582 @@
+import type { ModelPricingPerMillion } from '@rokbot/protocol';
+import { computeUsageCostUsd, resolveModelPricing } from '../kernel/model-pricing.js';
+import type { HostDatabase, UserRole } from './db.js';
+
+export type UsagePriceResolver = (
+  model: string,
+  providerId?: string,
+  profileId?: string,
+) => ModelPricingPerMillion | null | undefined;
+
+interface UsageRow {
+  id: string;
+  userId: string;
+  agentId: string;
+  providerId: string;
+  profileId: string;
+  model: string;
+  kind: string;
+  status: string;
+  input: number;
+  output: number;
+  cached: number;
+  cacheWrite: number;
+  reasoning: number;
+  latencyMs: number | null;
+  ttftMs: number | null;
+  generationMs: number | null;
+  costUsd: number | null;
+  createdAtMs: number;
+}
+
+function formatInTz(ms: number, tz: string, mode: 'date' | 'hour'): string {
+  try {
+    const fmt = new Intl.DateTimeFormat('en-CA', {
+      timeZone: tz,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      ...(mode === 'hour' ? { hour: '2-digit', hour12: false } : {}),
+    });
+    const parts = fmt.formatToParts(new Date(ms));
+    const map = Object.fromEntries(parts.map((p) => [p.type, p.value]));
+    const date = `${map.year}-${map.month}-${map.day}`;
+    if (mode === 'date') return date;
+    const hr = map.hour === '24' ? '00' : map.hour ?? '00';
+    return `${date}T${hr}`;
+  } catch {
+    const iso = new Date(ms).toISOString();
+    return mode === 'date' ? iso.slice(0, 10) : iso.slice(0, 13);
+  }
+}
+
+function loadRows(
+  db: HostDatabase,
+  userId: string,
+  role: UserRole,
+  sinceMs = 0,
+  resolvePrice?: UsagePriceResolver,
+): UsageRow[] {
+  const eventRows =
+    role === 'admin'
+      ? (db.db
+          .prepare('SELECT * FROM token_usage_events WHERE created_at_ms >= ? ORDER BY created_at_ms DESC')
+          .all(sinceMs) as Record<string, unknown>[])
+      : (db.db
+          .prepare('SELECT * FROM token_usage_events WHERE user_id = ? AND created_at_ms >= ? ORDER BY created_at_ms DESC')
+          .all(userId, sinceMs) as Record<string, unknown>[]);
+
+  const ledgerRows =
+    role === 'admin'
+      ? (db.db
+          .prepare('SELECT * FROM usage_ledger WHERE created_at_ms >= ? ORDER BY created_at_ms DESC')
+          .all(sinceMs) as Record<string, unknown>[])
+      : (db.db
+          .prepare('SELECT * FROM usage_ledger WHERE user_id = ? AND created_at_ms >= ? ORDER BY created_at_ms DESC')
+          .all(userId, sinceMs) as Record<string, unknown>[]);
+
+  const byId = new Map<string, UsageRow>();
+  const priceLookup: UsagePriceResolver =
+    resolvePrice ?? ((model, providerId) => resolveModelPricing(model, { dataDir: db.dataDir, providerId }));
+  const mapRow = (r: Record<string, unknown>): UsageRow => {
+    const input = Number(r.input_tokens ?? 0);
+    const output = Number(r.output_tokens ?? 0);
+    const cached = Number(r.cached_tokens ?? r.cache_read_tokens ?? 0);
+    const cacheWrite = Number(r.cache_write_tokens ?? 0);
+    const model = String(r.model || 'unknown');
+    const providerId = String(r.provider_id);
+    const profileId = String(r.profile_id);
+    const storedCost = r.cost_usd !== null && r.cost_usd !== undefined ? Number(r.cost_usd) : null;
+    const costUsd =
+      storedCost !== null && Number.isFinite(storedCost)
+        ? storedCost
+        : computeUsageCostUsd(
+            { inputTokens: input, outputTokens: output, cachedTokens: cached, cacheWriteTokens: cacheWrite },
+            priceLookup(model, providerId, profileId),
+          );
+    return {
+      id: String(r.id),
+      userId: String(r.user_id),
+      agentId: String(r.agent_id),
+      providerId,
+      profileId,
+      model,
+      kind: String(r.kind || 'chat'),
+      status: String(r.status || 'ok'),
+      input,
+      output,
+      cached,
+      cacheWrite,
+      reasoning: Number(r.reasoning_tokens ?? 0),
+      latencyMs: r.latency_ms !== null && r.latency_ms !== undefined ? Number(r.latency_ms) : null,
+      ttftMs: r.ttft_ms !== null && r.ttft_ms !== undefined ? Number(r.ttft_ms) : null,
+      generationMs: r.generation_ms !== null && r.generation_ms !== undefined ? Number(r.generation_ms) : null,
+      costUsd,
+      createdAtMs: Number(r.created_at_ms),
+    };
+  };
+
+  for (const r of ledgerRows) {
+    const mapped = mapRow(r);
+    byId.set(mapped.id, mapped);
+  }
+  for (const r of eventRows) {
+    const mapped = mapRow(r);
+    const prev = byId.get(mapped.id);
+    byId.set(mapped.id, prev ? { ...prev, ...mapped, costUsd: mapped.costUsd ?? prev.costUsd, ttftMs: mapped.ttftMs ?? prev.ttftMs, generationMs: mapped.generationMs ?? prev.generationMs } : mapped);
+  }
+  return [...byId.values()].sort((a, b) => b.createdAtMs - a.createdAtMs);
+}
+
+function summarizeCounts(rows: UsageRow[]) {
+  let input = 0;
+  let output = 0;
+  let cached = 0;
+  let cacheWrite = 0;
+  let reasoning = 0;
+  let failed = 0;
+  let cancelled = 0;
+  let durationRecorded = 0;
+  let ttftRecorded = 0;
+  let cost = 0;
+  let costRecorded = 0;
+  const durations: number[] = [];
+  const ttfts: number[] = [];
+  let genMsTotal = 0;
+
+  for (const r of rows) {
+    input += r.input;
+    output += r.output;
+    cached += r.cached;
+    cacheWrite += r.cacheWrite;
+    reasoning += r.reasoning;
+    if (r.status === 'error') failed++;
+    if (r.status === 'cancelled') cancelled++;
+    if (r.latencyMs !== null && r.latencyMs >= 0) {
+      durationRecorded++;
+      durations.push(r.latencyMs);
+    }
+    if (r.ttftMs !== null && r.ttftMs >= 0) {
+      ttftRecorded++;
+      ttfts.push(r.ttftMs);
+    }
+    if (r.generationMs !== null && r.generationMs > 0) {
+      genMsTotal += r.generationMs;
+    } else if (r.latencyMs !== null && r.latencyMs > 0) {
+      genMsTotal += r.latencyMs;
+    }
+    if (r.costUsd !== null) {
+      costRecorded++;
+      cost += r.costUsd;
+    }
+  }
+
+  durations.sort((a, b) => a - b);
+  ttfts.sort((a, b) => a - b);
+  const avgDurationMs =
+    durations.length > 0 ? Math.round(durations.reduce((s, d) => s + d, 0) / durations.length) : null;
+  const p50DurationMs = durations.length > 0 ? durations[Math.floor(durations.length * 0.5)]! : null;
+  const p95DurationMs = durations.length > 0 ? durations[Math.min(durations.length - 1, Math.floor(durations.length * 0.95))]! : null;
+  const avgTtftMs = ttfts.length > 0 ? Math.round(ttfts.reduce((s, d) => s + d, 0) / ttfts.length) : null;
+  const p50TtftMs = ttfts.length > 0 ? ttfts[Math.floor(ttfts.length * 0.5)]! : null;
+  const total = input + output;
+  const requests = rows.length;
+  const genSec = genMsTotal > 0 ? genMsTotal / 1000 : 0;
+  const outputTokensPerSec = genSec > 0 && output > 0 ? Math.round((output / genSec) * 10) / 10 : null;
+  const totalTokensPerSec = genSec > 0 && total > 0 ? Math.round((total / genSec) * 10) / 10 : null;
+
+  return {
+    requests,
+    input,
+    output,
+    total,
+    cached,
+    cacheWrite,
+    reasoning,
+    totalTokens: total,
+    inputTokens: input,
+    outputTokens: output,
+    cachedTokens: cached,
+    failed,
+    cancelled,
+    statusRecorded: requests,
+    durationRecorded,
+    ttftRecorded,
+    costRecorded,
+    avgDurationMs,
+    p50DurationMs,
+    p95DurationMs,
+    avgTtftMs,
+    p50TtftMs,
+    outputTokensPerSec,
+    totalTokensPerSec,
+    failureRate: requests > 0 ? failed / requests : null,
+    cacheHitRate: input > 0 ? cached / input : null,
+    cost: costRecorded > 0 ? cost : null,
+  };
+}
+
+function buildModelsList(rows: UsageRow[]) {
+  const byModel = new Map<string, UsageRow[]>();
+  for (const r of rows) {
+    const arr = byModel.get(r.model) ?? [];
+    arr.push(r);
+    byModel.set(r.model, arr);
+  }
+  return [...byModel.entries()]
+    .map(([model, list]) => {
+      const c = summarizeCounts(list);
+      return { model, ...c };
+    })
+    .sort((a, b) => b.total - a.total);
+}
+
+function buildPeriodBlock(id: 'today' | '7d' | '30d', allRows: UsageRow[], tz: string, nowMs: number) {
+  const days = id === 'today' ? 1 : id === '7d' ? 7 : 30;
+  const unit = id === 'today' ? 'hour' : 'day';
+  const todayStr = formatInTz(nowMs, tz, 'date');
+  const fromStr = id === 'today' ? todayStr : formatInTz(nowMs - (days - 1) * 86_400_000, tz, 'date');
+  const sinceMs = id === 'today' ? nowMs - 24 * 3600_000 : nowMs - days * 86_400_000;
+
+  const rows = allRows.filter((r) => {
+    if (r.createdAtMs < sinceMs) return false;
+    if (id === 'today') return formatInTz(r.createdAtMs, tz, 'date') === todayStr;
+    return true;
+  });
+
+  const bucketMap = new Map<string, UsageRow[]>();
+  if (unit === 'hour') {
+    for (let h = 0; h < 24; h++) {
+      bucketMap.set(`${todayStr}T${String(h).padStart(2, '0')}`, []);
+    }
+  } else {
+    for (let d = days - 1; d >= 0; d--) {
+      bucketMap.set(formatInTz(nowMs - d * 86_400_000, tz, 'date'), []);
+    }
+  }
+
+  for (const r of rows) {
+    const key = formatInTz(r.createdAtMs, tz, unit === 'hour' ? 'hour' : 'date');
+    const arr = bucketMap.get(key) ?? [];
+    arr.push(r);
+    bucketMap.set(key, arr);
+  }
+
+  const buckets = [...bucketMap.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([start, list]) => ({
+      start,
+      ...summarizeCounts(list),
+      models: buildModelsList(list),
+    }));
+
+  const totals = summarizeCounts(rows);
+  return {
+    id,
+    days,
+    from: fromStr,
+    to: todayStr,
+    unit,
+    ...totals,
+    models: buildModelsList(rows),
+    buckets,
+  };
+}
+
+export function buildUsageOverview(
+  db: HostDatabase,
+  userId: string,
+  role: UserRole,
+  tz: string,
+  requestedPeriod = '7d',
+  resolvePrice?: UsagePriceResolver,
+) {
+  const nowMs = Date.now();
+  const rows = loadRows(db, userId, role, nowMs - 31 * 86_400_000, resolvePrice);
+  const periods = [
+    buildPeriodBlock('today', rows, tz, nowMs),
+    buildPeriodBlock('7d', rows, tz, nowMs),
+    buildPeriodBlock('30d', rows, tz, nowMs),
+  ];
+  const active = periods.find((p) => p.id === requestedPeriod) ?? periods[1]!;
+
+  return {
+    date: formatInTz(nowMs, tz, 'date'),
+    timeZone: tz,
+    total: active.total,
+    input: active.input,
+    output: active.output,
+    cached: active.cached,
+    cacheRead: active.cached,
+    cacheWrite: active.cacheWrite,
+    reasoning: active.reasoning,
+    requests: active.requests,
+    period: active.id,
+    periods,
+  };
+}
+
+export function buildUsageReport(
+  db: HostDatabase,
+  userId: string,
+  role: UserRole,
+  params: {
+    timeZone: string;
+    range: string;
+    from?: string;
+    to?: string;
+    scope?: string;
+    filters: Record<string, string>;
+    offset: number;
+    limit: number;
+    resolvePrice?: UsagePriceResolver;
+  },
+) {
+  const nowMs = Date.now();
+  const tz = params.timeZone || 'UTC';
+  const todayStr = formatInTz(nowMs, tz, 'date');
+  const rangeId = ['today', '7d', '30d', 'all', 'custom'].includes(params.range) ? params.range : '7d';
+  let days = rangeId === 'today' ? 1 : rangeId === '7d' ? 7 : rangeId === '30d' ? 30 : 365;
+  let sinceMs = rangeId === 'all' ? 0 : nowMs - days * 86_400_000;
+  let untilMs = nowMs + 86_400_000;
+  if (rangeId === 'custom' && params.from) {
+    const parsedFrom = Date.parse(params.from);
+    if (Number.isFinite(parsedFrom)) sinceMs = parsedFrom;
+    if (params.to) {
+      const parsedTo = Date.parse(params.to);
+      if (Number.isFinite(parsedTo)) untilMs = parsedTo + 86_400_000;
+    }
+    days = Math.max(1, Math.ceil((untilMs - sinceMs) / 86_400_000));
+  }
+  const scope = params.scope === 'all' && role === 'admin' ? 'all' : 'self';
+
+  const loadSince = rangeId === 'all' ? 0 : Math.max(0, sinceMs - days * 86_400_000);
+  const allLoadedRows = loadRows(db, userId, scope === 'all' ? 'admin' : role, loadSince, params.resolvePrice);
+  const matchesFilter = (r: UsageRow): boolean => {
+    if (params.filters.model && r.model !== params.filters.model) return false;
+    if (params.filters.provider && r.providerId !== params.filters.provider) return false;
+    if (params.filters.profile && r.profileId !== params.filters.profile) return false;
+    if (params.filters.kind && r.kind !== params.filters.kind) return false;
+    if (params.filters.agent && r.agentId !== params.filters.agent) return false;
+    if (params.filters.user && r.userId !== params.filters.user) return false;
+    if (params.filters.status && r.status !== params.filters.status) return false;
+    return true;
+  };
+  const baseRows = allLoadedRows.filter((r) => {
+    if (r.createdAtMs < sinceMs || r.createdAtMs > untilMs) return false;
+    if (rangeId === 'today' && formatInTz(r.createdAtMs, tz, 'date') !== todayStr) return false;
+    return true;
+  });
+  const filtered = baseRows.filter(matchesFilter);
+  const prevRows =
+    rangeId === 'all'
+      ? []
+      : allLoadedRows.filter((r) => r.createdAtMs >= loadSince && r.createdAtMs < sinceMs && matchesFilter(r));
+  const previousTotals = rangeId === 'all' ? null : summarizeCounts(prevRows);
+
+  const totals = summarizeCounts(filtered);
+  const pctDelta = (cur: number | null, prev: number | null): number | null =>
+    cur !== null && prev !== null && prev > 0 ? Math.round(((cur - prev) / prev) * 1000) / 1000 : null;
+  const changes = previousTotals
+    ? {
+        requests: pctDelta(totals.requests, previousTotals.requests),
+        total: pctDelta(totals.total, previousTotals.total),
+        input: pctDelta(totals.input, previousTotals.input),
+        output: pctDelta(totals.output, previousTotals.output),
+        cached: pctDelta(totals.cached, previousTotals.cached),
+        cacheWrite: pctDelta(totals.cacheWrite, previousTotals.cacheWrite),
+        reasoning: pctDelta(totals.reasoning, previousTotals.reasoning),
+        cacheHitRate: pctDelta(totals.cacheHitRate, previousTotals.cacheHitRate),
+        avgDurationMs: pctDelta(totals.avgDurationMs, previousTotals.avgDurationMs),
+        p50DurationMs: pctDelta(totals.p50DurationMs, previousTotals.p50DurationMs),
+        p95DurationMs: pctDelta(totals.p95DurationMs, previousTotals.p95DurationMs),
+        avgTtftMs: pctDelta(totals.avgTtftMs, previousTotals.avgTtftMs),
+        outputTokensPerSec: pctDelta(totals.outputTokensPerSec, previousTotals.outputTokensPerSec),
+        failureRate: pctDelta(totals.failureRate, previousTotals.failureRate),
+        cost: pctDelta(totals.cost, previousTotals.cost),
+        // Legacy aliases
+        totalTokens: pctDelta(totals.total, previousTotals.total),
+        inputTokens: pctDelta(totals.input, previousTotals.input),
+        outputTokens: pctDelta(totals.output, previousTotals.output),
+      }
+    : null;
+  const unit: 'hour' | 'day' | 'month' =
+    rangeId === 'today' ? 'hour' : rangeId === 'all' || days > 120 ? 'month' : 'day';
+  const periodBlock = buildPeriodBlock(rangeId === 'today' ? 'today' : rangeId === '30d' ? '30d' : '7d', filtered, tz, nowMs);
+  let reportBuckets = periodBlock.buckets;
+  if (unit === 'month') {
+    const mMap = new Map<string, UsageRow[]>();
+    for (const r of filtered) {
+      const mKey = formatInTz(r.createdAtMs, tz, 'date').slice(0, 7);
+      const arr = mMap.get(mKey) ?? [];
+      arr.push(r);
+      mMap.set(mKey, arr);
+    }
+    reportBuckets = [...mMap.entries()]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([start, list]) => ({
+        start,
+        ...summarizeCounts(list),
+        models: buildModelsList(list),
+      }));
+  } else if (rangeId === 'custom' && params.from && params.to) {
+    const dMap = new Map<string, UsageRow[]>();
+    for (let ms = sinceMs; ms < untilMs; ms += 86_400_000) {
+      dMap.set(formatInTz(ms, tz, 'date'), []);
+    }
+    for (const r of filtered) {
+      const dKey = formatInTz(r.createdAtMs, tz, 'date');
+      const arr = dMap.get(dKey) ?? [];
+      arr.push(r);
+      dMap.set(dKey, arr);
+    }
+    reportBuckets = [...dMap.entries()]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([start, list]) => ({
+        start,
+        ...summarizeCounts(list),
+        models: buildModelsList(list),
+      }));
+  }
+  const series = buildModelsList(filtered)
+    .slice(0, 7)
+    .map((m) => m.model);
+
+  const agentNames = new Map<string, string>();
+  for (const ag of db.listAgentRecordsForUser(userId, 'admin')) {
+    agentNames.set(ag.id, ag.name);
+  }
+  const userNames = new Map<string, string>();
+  for (const u of db.listUsers()) {
+    userNames.set(u.id, u.displayName || u.username);
+  }
+
+  const buildDim = (keyFn: (r: UsageRow) => string, labelFn?: (k: string) => string) => {
+    const map = new Map<string, UsageRow[]>();
+    for (const r of filtered) {
+      const k = keyFn(r) || '(none)';
+      const arr = map.get(k) ?? [];
+      arr.push(r);
+      map.set(k, arr);
+    }
+    return [...map.entries()]
+      .map(([key, list]) => {
+        const c = summarizeCounts(list);
+        return {
+          key,
+          label: key === '(none)' ? null : labelFn ? labelFn(key) : key,
+          share: totals.total > 0 ? c.total / totals.total : 0,
+          ...c,
+        };
+      })
+      .sort((a, b) => b.total - a.total);
+  };
+
+  const buildOptions = (keyFn: (r: UsageRow) => string, labelFn?: (k: string) => string) => {
+    const map = new Map<string, number>();
+    for (const r of baseRows) {
+      const k = keyFn(r) || '(none)';
+      map.set(k, (map.get(k) ?? 0) + 1);
+    }
+    return [...map.entries()].map(([key, requests]) => ({
+      key,
+      label: key === '(none)' ? null : labelFn ? labelFn(key) : key,
+      requests,
+    }));
+  };
+
+  const pageItems = filtered.slice(params.offset, params.offset + params.limit).map((r) => ({
+    id: r.id,
+    at: new Date(r.createdAtMs).toISOString(),
+    kind: r.kind,
+    model: r.model,
+    agentId: r.agentId,
+    agent: agentNames.get(r.agentId) ?? r.agentId,
+    userId: r.userId,
+    user: userNames.get(r.userId) ?? r.userId,
+    profileId: r.profileId,
+    profile: r.profileId,
+    providerId: r.providerId,
+    provider: r.providerId,
+    input: r.input,
+    output: r.output,
+    total: r.input + r.output,
+    cached: r.cached,
+    cacheWrite: r.cacheWrite,
+    reasoning: r.reasoning,
+    durationMs: r.latencyMs,
+    status: r.status,
+    cost: r.costUsd,
+    // Legacy flat fields preserved for older tests/clients
+    createdAtMs: r.createdAtMs,
+  }));
+
+  return {
+    ok: true,
+    version: 2,
+    timeZone: tz,
+    today: todayStr,
+    generatedAt: new Date(nowMs).toISOString(),
+    range: {
+      id: rangeId,
+      from: params.from || periodBlock.from,
+      to: params.to || todayStr,
+      days,
+      unit,
+    },
+    previous: previousTotals
+      ? {
+          from: formatInTz(loadSince, tz, 'date'),
+          to: formatInTz(Math.max(loadSince, sinceMs - 1), tz, 'date'),
+        }
+      : null,
+    filters: params.filters,
+    priced: totals.costRecorded > 0,
+    currency: totals.costRecorded > 0 ? 'USD' : null,
+    scope,
+    canViewAllUsers: role === 'admin',
+    multiUser: userNames.size > 1,
+    currentUserId: userId,
+    totals,
+    previousTotals,
+    changes,
+    series,
+    buckets: reportBuckets.map((b) => ({
+      ...b,
+      models: b.models.map((m) => ({ model: m.model, total: m.total })),
+    })),
+    dimensions: {
+      model: buildDim((r) => r.model),
+      provider: buildDim((r) => r.providerId),
+      profile: buildDim((r) => r.profileId),
+      kind: buildDim((r) => r.kind),
+      agent: buildDim((r) => r.agentId, (k) => agentNames.get(k) ?? k),
+      user: buildDim((r) => r.userId, (k) => userNames.get(k) ?? k),
+    },
+    options: {
+      model: buildOptions((r) => r.model),
+      provider: buildOptions((r) => r.providerId),
+      profile: buildOptions((r) => r.profileId),
+      kind: buildOptions((r) => r.kind),
+      agent: buildOptions((r) => r.agentId, (k) => agentNames.get(k) ?? k),
+      user: buildOptions((r) => r.userId, (k) => userNames.get(k) ?? k),
+      status: buildOptions((r) => r.status),
+    },
+    recorded: {
+      rows: filtered.length,
+      agent: filtered.length,
+      duration: totals.durationRecorded,
+      status: totals.statusRecorded,
+      profile: filtered.length,
+    },
+    requests: {
+      total: filtered.length,
+      offset: params.offset,
+      limit: params.limit,
+      items: pageItems,
+    },
+    // Legacy flat fields preserved for older callers
+    total: filtered.length,
+    items: pageItems,
+  };
+}

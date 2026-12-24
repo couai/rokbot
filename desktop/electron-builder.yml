@@ -1,0 +1,123 @@
+appId: com.cosfoc.rokbot.desktop
+productName: RokBot
+copyright: Copyright © 2026 RokBot Contributors
+afterPack: scripts/after-pack-win.mjs
+asar: true
+asarUnpack:
+  - assets/sounds/**
+  - assets/bin/**
+
+directories:
+  output: release
+  buildResources: build
+
+files:
+  - dist/**/*
+  - web-dist/**/*
+  - assets/**/*
+  - package.json
+  - "!**/node_modules/*/{test,__tests__,tests,powered-test,example,examples}"
+  - "!installer-win/**"
+  - "!src/**"
+  - "!test/**"
+
+protocols:
+  - name: RokBot Deep Link
+    schemes:
+      - rokbot-local
+      - rokbot
+
+mac:
+  category: public.app-category.productivity
+  icon: assets/logo/rokbot-icon-mac.icns
+  hardenedRuntime: true
+  gatekeeperAssess: false
+  notarize: false
+  entitlements: build/entitlements.mac.plist
+  entitlementsInherit: build/entitlements.mac.plist
+  signIgnore:
+    - '\.(pak|dat|bin|nib|icns|wav|asar|car|png|jpg|jpeg|webp|gif|ico|svg|ttf|otf|woff|woff2)$'
+  extendInfo:
+    NSMicrophoneUsageDescription: RokBot uses the microphone for live voice calls and voice input.
+    NSCameraUsageDescription: RokBot uses the camera when attaching photos or video.
+    NSAppleEventsUsageDescription: RokBot uses Apple Events to automate macOS desktop apps you approve.
+    NSScreenCaptureUsageDescription: RokBot uses screen capture for remote support and desktop automation you approve.
+  target:
+    - target: dmg
+      arch:
+        - arm64
+        - x64
+
+dmg:
+  title: RokBot
+  icon: assets/logo/rokbot-icon-mac.icns
+  background: build/dmg-background.tiff
+  iconSize: 112
+  window:
+    width: 660
+    height: 420
+  contents:
+    - x: 185
+      y: 224
+    - x: 475
+      y: 224
+      type: link
+      path: /Applications
+
+win:
+  icon: assets/logo/rokbot-icon-win.ico
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: zip
+      arch:
+        - x64
+
+nsis:
+  guid: "8b4e2f19-6c3a-4d7e-a915-2f0c8e7d4b31"
+  oneClick: false
+  perMachine: false
+  allowElevation: false
+  allowToChangeInstallationDirectory: true
+  deleteAppDataOnUninstall: false
+  createDesktopShortcut: always
+  createStartMenuShortcut: true
+  shortcutName: RokBot
+  installerIcon: assets/logo/rokbot-icon-win.ico
+  uninstallerIcon: assets/logo/rokbot-icon-win.ico
+  installerHeaderIcon: assets/logo/rokbot-icon-win.ico
+  installerSidebar: build/installerSidebar.bmp
+  uninstallerSidebar: build/uninstallerSidebar.bmp
+  installerHeader: build/installerHeader.bmp
+  include: build/installer.nsh
+  installerLanguages:
+    - zh_CN
+    - en_US
+  language: "2052"
+  unicode: true
+  artifactName: RokBot-win-${arch}-v${version}-setup.${ext}
+
+linux:
+  executableName: rokbot
+  maintainer: RokBot Contributors <dev@rokbot.dev>
+  category: Utility
+  icon: assets/logo/rokbot-icon-512.png
+  desktop:
+    entry:
+      Name: RokBot
+      MimeType: x-scheme-handler/rokbot-local
+  target:
+    - target: AppImage
+      arch:
+        - x64
+        - arm64
+    - target: deb
+      arch:
+        - x64
+        - arm64
+
+deb:
+  packageName: rokbot
+  compression: gz
+  artifactName: RokBot-linux-${arch}-v${version}.${ext}

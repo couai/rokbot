@@ -1,0 +1,533 @@
+import { spawn, type ChildProcess } from 'node:child_process';
+import fs from 'node:fs/promises';
+import fsSync from 'node:fs';
+import path from 'node:path';
+import readline from 'node:readline';
+
+export type TailcatState =
+  | 'disabled'
+  | 'unavailable'
+  | 'standby'
+  | 'starting'
+  | 'running'
+  | 'error';
+
+export interface TailcatStatus {
+  enabled: boolean;
+  available: boolean;
+  state: TailcatState;
+  binaryPath?: string;
+  pid?: number;
+  localUrl?: string | null;
+  path?: string | null;
+  link?: string | null;
+  error?: string;
+}
+
+export interface TailcatOptions {
+  binaryPath?: string;
+  stateDir: string;
+  enabled?: boolean;
+  extraCandidatePaths?: string[];
+  onStatusChange?: (status: TailcatStatus) => void;
+  onReady?: (localUrl: string) => void;
+}
+
+export function looksLikeTailcatInput(value: string | null | undefined): boolean {
+  return isTailcatAddress(value);
+}
+
+export function isTailcatAddress(value: string | null | undefined): boolean {
+  const input = String(value ?? '').trim();
+  return /^tailcat:\/\/connect\//i.test(input) || /^tc[A-Za-z0-9_-]{30,16384}$/.test(input);
+}
+
+export function normalizeTailcatLink(value: string): string {
+  const input = String(value ?? '').trim();
+  if (/^tc[A-Za-z0-9_-]{30,16384}$/.test(input)) {
+    return `tailcat://connect/${input}?port=8000`;
+  }
+  const url = new URL(input);
+  if (
+    url.protocol !== 'tailcat:' ||
+    url.hostname !== 'connect' ||
+    url.username ||
+    url.password ||
+    url.hash ||
+    !/^\/tc[A-Za-z0-9_-]{30,16384}$/.test(url.pathname)
+  ) {
+    throw new Error('Invalid Tailcat link');
+  }
+  const port = url.searchParams.get('port');
+  if (!port || !/^[1-9][0-9]{0,4}$/.test(port) || Number(port) > 65535) {
+    throw new Error('Invalid Tailcat link port');
+  }
+  return url.href;
+}
+
+function resolveUnpackedBinaryPath(candidate: string): string {
+  return candidate.replace(/([\\/])app\.asar([\\/]|$)/i, '$1app.asar.unpacked$2');
+}
+
+function isExecutableFile(candidate: string): boolean {
+  // OS spawn() cannot execute a binary located inside an Electron .asar archive.
+  if (/[\\/]app\.asar[\\/]/i.test(candidate)) return false;
+  try {
+    const st = fsSync.statSync(candidate);
+    if (!st.isFile() || st.size === 0) return false;
+    const mode = process.platform === 'win32' ? fsSync.constants.R_OK : fsSync.constants.X_OK;
+    fsSync.accessSync(candidate, mode);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function getTailcatBinaryName(platform: NodeJS.Platform = process.platform): string {
+  return platform === 'win32' ? 'rokbot-tailcat.exe' : 'rokbot-tailcat';
+}
+
+/**
+ * Tailcat sidecar manager implementing the real `rokbot-tailcat` stdin/stdout JSON forward protocol.
+ *
+ * Uses an ephemeral local loopback port (`localURL` emitted by the binary) and its own isolated
+ * `stateDir/identity.json`, so it safely coexists alongside any other RokBot installation.
+ * Enabled by default: enters `standby` when no `tailcatLink` is configured for the active Host,
+ * and immediately launches the forward tunnel when a valid `tailcatLink` is present.
+ */
+export class TailcatManager {
+  private readonly explicitBinaryPath?: string;
+  private readonly extraCandidatePaths: string[];
+  private readonly stateDir: string;
+  private readonly onStatusChange?: (status: TailcatStatus) => void;
+  private onReady?: (localUrl: string) => void;
+  private readonly readyWaiters = new Set<(localUrl: string | null) => void>();
+
+  private enabled: boolean;
+  private resolvedBinaryPath?: string;
+  private available = false;
+  private state: TailcatState = 'standby';
+  private proc: ChildProcess | null = null;
+  private activeLink: string | null = null;
+  private localUrl: string | null = null;
+  private tunnelPath: string | null = null;
+  private lastError: string | undefined;
+  private identity: unknown = undefined;
+  private restartTimer: NodeJS.Timeout | null = null;
+  private restartFailures = 0;
+
+  constructor(options: TailcatOptions) {
+    this.explicitBinaryPath = options.binaryPath?.trim() || undefined;
+    this.extraCandidatePaths = options.extraCandidatePaths ?? [];
+    this.stateDir = options.stateDir;
+    this.enabled = options.enabled ?? true;
+    this.onStatusChange = options.onStatusChange;
+    this.onReady = options.onReady;
+    this.resolvedBinaryPath = this.locateBinary();
+    this.available = Boolean(this.resolvedBinaryPath);
+    if (!this.enabled) {
+      this.state = 'disabled';
+    } else if (!this.available) {
+      this.state = 'unavailable';
+    } else {
+      this.state = 'standby';
+    }
+  }
+
+  private locateBinary(): string | undefined {
+    // If an explicit binary path was provided, honor it strictly so missing explicit paths report unavailable.
+    if (this.explicitBinaryPath) {
+      const resolved = path.resolve(resolveUnpackedBinaryPath(this.explicitBinaryPath));
+      return isExecutableFile(resolved) ? resolved : undefined;
+    }
+    const candidates: string[] = [];
+    if (process.env.ROKBOT_TAILCAT_BIN?.trim()) {
+      candidates.push(process.env.ROKBOT_TAILCAT_BIN.trim());
+    }
+    if (process.env.ROKBOT_TAILCAT_BINARY?.trim()) {
+      candidates.push(process.env.ROKBOT_TAILCAT_BINARY.trim());
+    }
+    const binName = getTailcatBinaryName();
+    if (typeof process.resourcesPath === 'string' && process.resourcesPath) {
+      candidates.push(
+        path.join(process.resourcesPath, 'app.asar.unpacked', 'assets', 'bin', binName),
+        path.join(process.resourcesPath, binName),
+      );
+    }
+    for (const c of this.extraCandidatePaths) {
+      if (c && c.trim()) candidates.push(resolveUnpackedBinaryPath(c.trim()));
+    }
+    candidates.push(
+      path.resolve(process.cwd(), 'assets', 'bin', binName),
+    );
+    if (process.platform === 'darwin') {
+      candidates.push('/Applications/RokBot.app/Contents/Resources/rokbot-tailcat');
+    }
+    for (const candidate of candidates) {
+      const resolved = path.resolve(resolveUnpackedBinaryPath(candidate));
+      if (isExecutableFile(resolved)) {
+        return resolved;
+      }
+    }
+    return undefined;
+  }
+
+  private emitStatus(): void {
+    this.onStatusChange?.(this.getStatus());
+  }
+
+  getStatus(): TailcatStatus {
+    return {
+      enabled: this.enabled,
+      available: this.available,
+      state: this.state,
+      ...(this.resolvedBinaryPath ? { binaryPath: this.resolvedBinaryPath } : {}),
+      ...(this.proc?.pid ? { pid: this.proc.pid } : {}),
+      localUrl: this.localUrl,
+      path: this.tunnelPath,
+      link: this.activeLink,
+      ...(this.lastError ? { error: this.lastError } : {}),
+    };
+  }
+
+  getLocalBaseUrl(): string | null {
+    if (!this.enabled || this.state !== 'running' || !this.localUrl) return null;
+    return this.localUrl.replace(/\/+$/, '');
+  }
+
+  private get identityFilePath(): string {
+    return path.join(this.stateDir, 'identity.json');
+  }
+
+  private async loadIdentity(): Promise<unknown> {
+    if (this.identity !== undefined) return this.identity;
+    try {
+      const raw = await fs.readFile(this.identityFilePath, 'utf8');
+      this.identity = JSON.parse(raw);
+    } catch {
+      this.identity = undefined;
+    }
+    return this.identity;
+  }
+
+  private async saveIdentity(next: unknown): Promise<void> {
+    if (next === undefined || next === null) return;
+    this.identity = next;
+    await fs.mkdir(this.stateDir, { recursive: true, mode: 0o700 });
+    await fs.writeFile(this.identityFilePath, JSON.stringify(next), { encoding: 'utf8', mode: 0o600 });
+  }
+
+  async start(): Promise<TailcatState> {
+    this.resolvedBinaryPath = this.locateBinary();
+    this.available = Boolean(this.resolvedBinaryPath);
+    if (!this.enabled) {
+      await this.stopProcessOnly();
+      this.state = 'disabled';
+      this.emitStatus();
+      return this.state;
+    }
+    if (!this.available) {
+      await this.stopProcessOnly();
+      this.state = 'unavailable';
+      this.emitStatus();
+      return this.state;
+    }
+    await fs.mkdir(this.stateDir, { recursive: true, mode: 0o700 });
+    if (this.activeLink) {
+      await this.startForward(this.activeLink);
+    } else {
+      this.state = 'standby';
+      this.lastError = undefined;
+      this.emitStatus();
+    }
+    return this.state;
+  }
+
+  async setEnabled(enabled: boolean): Promise<TailcatStatus> {
+    this.enabled = Boolean(enabled);
+    if (!this.enabled) {
+      if (this.restartTimer) {
+        clearTimeout(this.restartTimer);
+        this.restartTimer = null;
+      }
+      await this.stopProcessOnly();
+      this.state = 'disabled';
+      this.lastError = undefined;
+      this.emitStatus();
+      return this.getStatus();
+    }
+    await this.start();
+    return this.getStatus();
+  }
+
+  async syncAccount(account: { tailcatLink?: string | null; preferTailcat?: boolean } | null): Promise<TailcatStatus> {
+    const rawLink = account?.tailcatLink?.trim() || '';
+    const wantsTailcat = Boolean(account && account.preferTailcat !== false && isTailcatAddress(rawLink));
+    if (!wantsTailcat) {
+      this.activeLink = null;
+      if (this.restartTimer) {
+        clearTimeout(this.restartTimer);
+        this.restartTimer = null;
+      }
+      await this.stopProcessOnly();
+      this.lastError = undefined;
+      this.state = !this.enabled ? 'disabled' : !this.available ? 'unavailable' : 'standby';
+      this.emitStatus();
+      return this.getStatus();
+    }
+
+    let normalized: string;
+    try {
+      normalized = normalizeTailcatLink(rawLink);
+    } catch (err) {
+      this.lastError = err instanceof Error ? err.message : 'Invalid Tailcat link';
+      this.state = 'error';
+      this.emitStatus();
+      return this.getStatus();
+    }
+
+    if (this.activeLink === normalized && this.proc && this.state === 'running') {
+      return this.getStatus();
+    }
+    this.activeLink = normalized;
+    if (!this.enabled) {
+      this.state = 'disabled';
+      this.emitStatus();
+      return this.getStatus();
+    }
+    if (!this.available) {
+      this.resolvedBinaryPath = this.locateBinary();
+      this.available = Boolean(this.resolvedBinaryPath);
+    }
+    if (!this.available) {
+      this.state = 'unavailable';
+      this.emitStatus();
+      return this.getStatus();
+    }
+    await this.startForward(normalized);
+    return this.getStatus();
+  }
+
+  setOnReady(cb: ((localUrl: string) => void) | undefined): void {
+    this.onReady = cb;
+  }
+
+  private resolveReadyWaiters(localUrl: string | null): void {
+    if (this.readyWaiters.size === 0) return;
+    const waiters = Array.from(this.readyWaiters);
+    this.readyWaiters.clear();
+    for (const w of waiters) {
+      try {
+        w(localUrl);
+      } catch {
+        // ignore waiter callback failure
+      }
+    }
+  }
+
+  async startForward(link: string, waitForReadyMs = 12_000): Promise<string | null> {
+    const normalized = normalizeTailcatLink(link);
+    this.activeLink = normalized;
+    if (this.restartTimer) {
+      clearTimeout(this.restartTimer);
+      this.restartTimer = null;
+    }
+    this.resolveReadyWaiters(null);
+    await this.stopProcessOnly();
+
+    const binary = this.resolvedBinaryPath ?? this.locateBinary();
+    if (!binary) {
+      this.available = false;
+      this.state = 'unavailable';
+      this.emitStatus();
+      return null;
+    }
+    this.resolvedBinaryPath = binary;
+    this.available = true;
+    await fs.mkdir(this.stateDir, { recursive: true, mode: 0o700 });
+    const identity = await this.loadIdentity();
+
+    this.state = 'starting';
+    this.lastError = undefined;
+    this.tunnelPath = null;
+    this.localUrl = null;
+    this.emitStatus();
+
+    const child = spawn(binary, [], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    this.proc = child;
+
+    const rl = readline.createInterface({ input: child.stdout });
+    let stderrBuf = '';
+    child.stderr?.on('data', (chunk: Buffer) => {
+      stderrBuf = (stderrBuf + chunk.toString('utf8')).slice(-512);
+    });
+
+    const configPayload: Record<string, unknown> = {
+      mode: 'forward',
+      link: normalized,
+      ...(identity !== undefined ? { identity } : {}),
+    };
+    child.stdin.on('error', (err) => {
+      if (this.proc === child) {
+        this.lastError = err.message;
+        this.state = 'error';
+        this.emitStatus();
+        this.resolveReadyWaiters(null);
+      }
+    });
+    child.stdin.write(`${JSON.stringify(configPayload)}\n`);
+
+    const readyPromise = waitForReadyMs > 0
+      ? new Promise<string | null>((resolve) => {
+          const timer = setTimeout(() => {
+            this.readyWaiters.delete(onDone);
+            resolve(this.localUrl);
+          }, waitForReadyMs);
+          timer.unref?.();
+          const onDone = (url: string | null) => {
+            clearTimeout(timer);
+            resolve(url);
+          };
+          this.readyWaiters.add(onDone);
+        })
+      : Promise.resolve(this.localUrl);
+
+    rl.on('line', (line) => {
+      if (this.proc !== child) return;
+      if (line.length > 65536) return;
+      try {
+        const msg = JSON.parse(line) as {
+          ready?: boolean;
+          identity?: unknown;
+          error?: string;
+          status?: { state?: string; path?: string; localURL?: string; error?: string };
+        };
+        if (msg.error) {
+          this.lastError = String(msg.error);
+          this.state = 'error';
+          this.emitStatus();
+          this.resolveReadyWaiters(null);
+          return;
+        }
+        if (msg.ready) {
+          this.restartFailures = 0;
+          if (msg.identity !== undefined) {
+            void this.saveIdentity(msg.identity).catch(() => undefined);
+          }
+          if (msg.status?.localURL) {
+            this.localUrl = msg.status.localURL;
+          }
+          if (msg.status?.path) {
+            this.tunnelPath = msg.status.path;
+          }
+          this.state = 'running';
+          this.lastError = undefined;
+          this.emitStatus();
+          if (this.localUrl) {
+            this.resolveReadyWaiters(this.localUrl);
+            try {
+              this.onReady?.(this.localUrl);
+            } catch {
+              // ignore callback errors
+            }
+          }
+        } else if (msg.status) {
+          if (msg.status.localURL) this.localUrl = msg.status.localURL;
+          if (msg.status.path) this.tunnelPath = msg.status.path;
+          if (msg.status.error) this.lastError = msg.status.error;
+          this.emitStatus();
+        }
+      } catch {
+        // ignore non-JSON debug line
+      }
+    });
+
+    child.once('error', (err) => {
+      rl.close();
+      if (this.proc === child) {
+        this.proc = null;
+        this.localUrl = null;
+        this.lastError = err.message;
+        this.state = 'error';
+        this.emitStatus();
+        this.resolveReadyWaiters(null);
+      }
+    });
+
+    child.once('exit', (code) => {
+      rl.close();
+      if (this.proc !== child) return;
+      this.proc = null;
+      this.localUrl = null;
+      this.resolveReadyWaiters(null);
+      if (!this.enabled || !this.activeLink) {
+        this.state = this.enabled ? 'standby' : 'disabled';
+        this.emitStatus();
+        return;
+      }
+      this.lastError = stderrBuf.trim() || (code ? `Tailcat exited (${code})` : undefined);
+      this.state = 'error';
+      this.emitStatus();
+      const delayMs = Math.min(30_000, 1000 * 2 ** Math.min(5, this.restartFailures++));
+      this.restartTimer = setTimeout(() => {
+        this.restartTimer = null;
+        if (this.enabled && this.activeLink) {
+          void this.startForward(this.activeLink).catch(() => undefined);
+        }
+      }, delayMs);
+      this.restartTimer.unref?.();
+    });
+
+    return await readyPromise;
+  }
+
+  private async stopProcessOnly(): Promise<void> {
+    const child = this.proc;
+    this.proc = null;
+    this.localUrl = null;
+    this.tunnelPath = null;
+    if (!child) return;
+
+    await new Promise<void>((resolve) => {
+      const killTimer = setTimeout(() => {
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
+        resolve();
+      }, 2000);
+      killTimer.unref?.();
+
+      child.once('exit', () => {
+        clearTimeout(killTimer);
+        resolve();
+      });
+
+      try {
+        if (process.platform === 'win32') {
+          child.kill();
+        } else {
+          child.kill('SIGTERM');
+        }
+      } catch {
+        clearTimeout(killTimer);
+        resolve();
+      }
+    });
+  }
+
+  async stop(): Promise<void> {
+    if (this.restartTimer) {
+      clearTimeout(this.restartTimer);
+      this.restartTimer = null;
+    }
+    this.activeLink = null;
+    await this.stopProcessOnly();
+    this.state = this.enabled ? (this.available ? 'standby' : 'unavailable') : 'disabled';
+    this.emitStatus();
+  }
+}

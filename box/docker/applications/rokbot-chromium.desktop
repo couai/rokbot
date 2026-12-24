@@ -1,0 +1,10 @@
+[Desktop Entry]
+Version=1.0
+Name=Chromium
+Comment=Browse the Web
+Exec=/usr/local/bin/chromium-box %U
+Terminal=false
+Type=Application
+Icon=chromium
+Categories=Network;WebBrowser;
+StartupNotify=true

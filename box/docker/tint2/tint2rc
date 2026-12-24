@@ -1,0 +1,90 @@
+#-------------------------------------
+# RokBot Box-Native Minimal Floating Dock (tint2)
+#-------------------------------------
+
+# Backgrounds
+# Background 1: Translucent dark pill (#18181bcc -> #18181b @ 80% opacity)
+rounded = 14
+border_width = 1
+border_sides = TBLR
+border_content_tint_weight = 0
+background_content_tint_weight = 0
+background_color = #18181b 80
+border_color = #ffffff 16
+background_color_hover = #18181b 85
+border_color_hover = #ffffff 22
+background_color_pressed = #18181b 90
+border_color_pressed = #ffffff 25
+
+# Background 2: Active / hover icon pill
+rounded = 8
+border_width = 0
+border_sides = TBLR
+background_color = #ffffff 16
+border_color = #ffffff 0
+background_color_hover = #ffffff 24
+background_color_pressed = #ffffff 30
+
+#-------------------------------------
+# Panel
+panel_items = L:C
+panel_size = 0 48
+panel_shrink = 1
+panel_margin = 0 12
+panel_padding = 12 6 12
+panel_background_id = 1
+wm_menu = 1
+panel_dock = 0
+panel_position = bottom center horizontal
+panel_layer = top
+panel_monitor = all
+panel_window_name = rokbot-dock
+disable_transparency = 0
+mouse_effects = 1
+font_shadow = 0
+strut_policy = none
+
+#-------------------------------------
+# Separator (subtle vertical divider between launcher icons and clock)
+separator = new
+separator_background_id = 0
+separator_color = #ffffff 22
+separator_style = line
+separator_size = 1
+separator_padding = 6 10
+
+#-------------------------------------
+# Launcher
+launcher_padding = 2 2 10
+launcher_background_id = 0
+launcher_icon_background_id = 0
+launcher_icon_size = 32
+launcher_icon_asb = 100 0 0
+launcher_icon_theme = Adwaita
+launcher_icon_theme_override = 1
+launcher_tooltip = 1
+startup_notifications = 0
+launcher_item_app = /usr/share/applications/rokbot-chromium.desktop
+launcher_item_app = /usr/share/applications/rokbot-terminal.desktop
+launcher_item_app = /usr/share/applications/pcmanfm.desktop
+
+#-------------------------------------
+# Clock
+time1_format = %H:%M
+time1_timezone =
+time1_font = Liberation Sans Bold 10
+clock_font_color = #f8fafc 95
+clock_padding = 6 2
+clock_background_id = 0
+clock_tooltip = %a %b %d, %Y
+clock_lclick_command =
+clock_rclick_command =
+
+#-------------------------------------
+# Tooltip
+tooltip_show_timeout = 0.5
+tooltip_hide_timeout = 0.1
+tooltip_padding = 6 4
+tooltip_background_id = 1
+tooltip_font_color = #f8fafc 95
+tooltip_font = Liberation Sans 9

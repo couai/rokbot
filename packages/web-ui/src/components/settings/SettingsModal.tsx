@@ -1,0 +1,390 @@
+import React from 'react';
+import {
+  Activity,
+  BarChart3,
+  Bell,
+  Blocks,
+  Cpu,
+  DatabaseBackup,
+  Info,
+  Monitor,
+  Radio,
+  ShieldCheck,
+  Sparkles,
+  Terminal,
+  UserCog,
+  X,
+} from 'lucide-react';
+import { bi } from '@/lib/i18n';
+import { isMemberAccount } from '@/lib/permissions';
+import { getDesktopBridge } from '@/transport';
+import { useSessionStore } from '@/stores/session-store';
+import { useUiStore, type SettingsAnchor } from '@/stores/ui-store';
+import {
+  AccountSettingsPanel,
+  AppearanceSettingsPanel,
+  ModelsSettingsPanel,
+  UsageSettingsPanel,
+} from './SettingsPanelsA';
+import {
+  AutoReviewSettingsPanel,
+  ComputersSettingsPanel,
+  ConnectorsSettingsPanel,
+  DiagnosticsSettingsPanel,
+  MigrateSettingsPanel,
+  ProactiveSettingsPanel,
+  SuggestionsSettingsPanel,
+  UpdatesAboutSettingsPanel,
+} from './SettingsPanelsB';
+import { CodingWorkbenchView } from '@/components/coding-workbench';
+import { isPluginEnabledInRuntime, usePluginRuntime } from '@/components/plugins/PluginSlotRenderer';
+
+interface NavGroupItem {
+  id: SettingsAnchor;
+  zh: string;
+  en: string;
+  subZh: string;
+  subEn: string;
+  icon: React.ComponentType<{ className?: string }>;
+}
+
+interface NavGroup {
+  key: string;
+  zh: string;
+  en: string;
+  items: NavGroupItem[];
+}
+
+const NAV_GROUPS: NavGroup[] = [
+  {
+    key: 'preferences',
+    zh: '偏好设置',
+    en: 'Preferences',
+    items: [
+      {
+        id: 'account',
+        zh: '账户与外观',
+        en: 'Account & Appearance',
+        subZh: '管理个人资料、Host 连接、Bot 动态图标风格与主题语言',
+        subEn: 'Manage profile, Host connections, Bot living icon styles, and theme',
+        icon: UserCog,
+      },
+      {
+        id: 'suggestions',
+        zh: '输入建议',
+        en: 'Input Suggestions',
+        subZh: '配置自定义常用语、AI 回复建议与行内补全偏好',
+        subEn: 'Configure quick phrases, AI reply chips, and inline completion',
+        icon: Sparkles,
+      },
+      {
+        id: 'appearance',
+        zh: '通知与音效',
+        en: 'Notifications & Sound',
+        subZh: '控制消息提醒频率、浏览器通知权限与提示音效',
+        subEn: 'Control notification frequency, browser alerts, and sound effects',
+        icon: Bell,
+      },
+      {
+        id: 'proactive',
+        zh: '主动互动',
+        en: 'Proactive',
+        subZh: '管理 Bot 在合适时机主动总结进展与提醒的开关',
+        subEn: 'Allow Bots to proactively check in and summarize updates',
+        icon: Radio,
+      },
+    ],
+  },
+  {
+    key: 'models-safety',
+    zh: '模型与安全',
+    en: 'Models & Safety',
+    items: [
+      {
+        id: 'models',
+        zh: '默认模型',
+        en: 'Default Model',
+        subZh: '查看当前默认模型状态并选择已配置的模型路由档案',
+        subEn: 'Inspect default model status and switch configured model profile routes',
+        icon: Cpu,
+      },
+      {
+        id: 'usage',
+        zh: '用量统计',
+        en: 'Usage',
+        subZh: '按日期范围与模型维度查看 Token 消耗和缓存命中率',
+        subEn: 'Review token usage trends and breakdowns by model',
+        icon: BarChart3,
+      },
+      {
+        id: 'autoreview',
+        zh: '自动审查',
+        en: 'Auto Review',
+        subZh: '设置本地工具执行权限与高风险命令的自动放行/拦截规则',
+        subEn: 'Configure local tool permissions and automatic allow/block rules',
+        icon: ShieldCheck,
+      },
+    ],
+  },
+  {
+    key: 'extensions',
+    zh: '扩展与能力',
+    en: 'Extensions',
+    items: [
+      {
+        id: 'connectors',
+        zh: '插件与连接器',
+        en: 'Plugins & Connectors',
+        subZh: '管理插件市场、已安装扩展与 MCP / CUA 桌面操控能力',
+        subEn: 'Manage marketplace plugins, connected apps, and CUA driver',
+        icon: Blocks,
+      },
+      {
+        id: 'coding-workbench',
+        zh: '编码工作台',
+        en: 'Coding Workbench',
+        subZh: '在本机并行驱动 Codex / Claude Code 会话、审批与 Git Diff',
+        subEn: 'Run local Codex / Claude Code sessions with approvals and Git diff review',
+        icon: Terminal,
+      },
+      {
+        id: 'computers',
+        zh: '云电脑',
+        en: 'Cloud Computers',
+        subZh: '管理本机执行权限、Codex 运行环境与远程执行节点',
+        subEn: 'Manage local execution permissions, Codex runtime, and remote nodes',
+        icon: Monitor,
+      },
+    ],
+  },
+  {
+    key: 'system',
+    zh: '系统与数据',
+    en: 'System',
+    items: [
+      {
+        id: 'migrate',
+        zh: '数据与迁移',
+        en: 'Data & Migration',
+        subZh: '生成一次性跨机迁移口令并查看可导出工作区快照',
+        subEn: 'Generate one-time migration tokens and inspect workspace snapshots',
+        icon: DatabaseBackup,
+      },
+      {
+        id: 'diagnostics',
+        zh: '运行诊断',
+        en: 'Diagnostics',
+        subZh: '检查连接路由、实时事件流状态、延迟测速与本地缓存',
+        subEn: 'Inspect connection route, SSE stream, ping latency, and cache',
+        icon: Activity,
+      },
+      {
+        id: 'updates',
+        zh: '关于与更新',
+        en: 'About & Updates',
+        subZh: '查看应用与 Host 版本信息、检查更新及重温新手引导',
+        subEn: 'Check app and Host versions, updates, and replay onboarding',
+        icon: Info,
+      },
+    ],
+  },
+];
+
+function resolveNavItem(active: SettingsAnchor): NavGroupItem {
+  const normalized: SettingsAnchor = active === 'about' ? 'updates' : active;
+  for (const g of NAV_GROUPS) {
+    const found = g.items.find((it) => it.id === normalized);
+    if (found) return found;
+  }
+  return NAV_GROUPS[0]!.items[0]!;
+}
+
+const MEMBER_HIDDEN_ALWAYS = new Set<SettingsAnchor>(['models', 'autoreview', 'migrate', 'diagnostics']);
+const MEMBER_HIDDEN_WEB_ONLY = new Set<SettingsAnchor>(['connectors', 'coding-workbench', 'computers']);
+
+function getVisibleNavGroups(
+  isMember: boolean,
+  isDesktop: boolean,
+  codingWorkbenchEnabled: boolean,
+): NavGroup[] {
+  return NAV_GROUPS.map((g) => ({
+    ...g,
+    items: g.items.filter((it) => {
+      if (it.id === 'coding-workbench' && !codingWorkbenchEnabled) return false;
+      if (!isMember) return true;
+      return (
+        !MEMBER_HIDDEN_ALWAYS.has(it.id) &&
+        (isDesktop || !MEMBER_HIDDEN_WEB_ONLY.has(it.id))
+      );
+    }),
+  })).filter((g) => g.items.length > 0);
+}
+
+export const SettingsModal: React.FC = () => {
+  const open = useUiStore((s) => s.settingsOpen);
+  const active = useUiStore((s) => s.settingsSection);
+  const openSettings = useUiStore((s) => s.openSettings);
+  const closeSettings = useUiStore((s) => s.closeSettings);
+  const openWorkbenchTab = useUiStore((s) => s.openWorkbenchTab);
+  const lang = useSessionStore((s) => s.lang);
+  const activeAccount = useSessionStore((s) => s.activeAccount);
+  const isDesktop = Boolean(getDesktopBridge());
+  const isMember = isMemberAccount(activeAccount);
+  const { runtime: pluginRuntime } = usePluginRuntime();
+  const codingWorkbenchEnabled = isPluginEnabledInRuntime(pluginRuntime, 'coding-workbench');
+  const visibleGroups = React.useMemo(
+    () => getVisibleNavGroups(isMember, isDesktop, codingWorkbenchEnabled),
+    [isMember, isDesktop, codingWorkbenchEnabled],
+  );
+  const isActiveVisible = React.useMemo(() => {
+    const normalized: SettingsAnchor = active === 'about' ? 'updates' : active;
+    return visibleGroups.some((g) => g.items.some((it) => it.id === normalized));
+  }, [active, visibleGroups]);
+
+  React.useEffect(() => {
+    if (!open || isActiveVisible) return;
+    openSettings('account');
+  }, [open, isActiveVisible, openSettings]);
+
+  React.useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        closeSettings();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, closeSettings]);
+
+  if (!open) return null;
+
+  const effectiveActive: SettingsAnchor = isActiveVisible ? active : 'account';
+  const currentItem = resolveNavItem(effectiveActive);
+  const activeTitle = bi(currentItem.zh, currentItem.en, lang);
+  const activeSubtitle =
+    currentItem.id === 'appearance' && isDesktop
+      ? bi('控制消息提醒频率、系统通知与提示音效', 'Control alert cadence, OS notifications & sound effects', lang)
+      : bi(currentItem.subZh, currentItem.subEn, lang);
+
+  return (
+    <div
+      data-testid="settings-modal"
+      className="rok-modal-backdrop rok-titlebar-no-drag fixed inset-0 z-50 bg-black/32 flex items-end sm:items-center justify-center sm:p-4"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) closeSettings();
+      }}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        className={`rok-modal-pop w-full ${active === 'coding-workbench' ? 'sm:w-[1180px] sm:h-[780px]' : 'sm:w-[860px] sm:h-[660px]'} max-w-[96vw] h-[90vh] max-h-[90vh] bg-[var(--rok-bg-card)] border border-[var(--rok-border-subtle)] rounded-t-[24px] sm:rounded-[22px] shadow-2xl flex flex-col sm:flex-row overflow-hidden`}
+      >
+        {/* Left Sidebar — 232px 4-group navigation */}
+        <nav
+          aria-label={bi('设置导航', 'Settings navigation', lang)}
+          className="w-full sm:w-[232px] bg-[var(--rok-bg-sidebar)] border-b sm:border-b-0 sm:border-r border-[var(--rok-border-subtle)] px-3 py-3 sm:py-4 flex sm:flex-col gap-3 sm:gap-4 overflow-x-auto sm:overflow-y-auto shrink-0"
+        >
+          {visibleGroups.map((group) => (
+            <div
+              key={group.key}
+              data-testid={`settings-group-${group.key}`}
+              className="flex sm:flex-col gap-1 shrink-0"
+            >
+              <div className="hidden sm:block px-2.5 pb-1 text-[11px] font-semibold tracking-wider uppercase text-[var(--rok-text-muted)]/85 select-none">
+                {bi(group.zh, group.en, lang)}
+              </div>
+
+              {group.items.map((item) => {
+                const Icon = item.icon;
+                const isSelected =
+                  effectiveActive === item.id || (item.id === 'updates' && effectiveActive === 'about');
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    data-testid={`settings-nav-${item.id}`}
+                    aria-current={isSelected ? 'page' : undefined}
+                    onClick={() => openSettings(item.id)}
+                    className={`h-8.5 px-2.5 rounded-[10px] text-[13px] flex items-center gap-2.5 text-left whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                      isSelected
+                        ? 'bg-[var(--rok-ripple)] text-[var(--rok-text-primary)] font-semibold shadow-[inset_0_0_0_1px_var(--rok-border-subtle)]'
+                        : 'text-[var(--rok-text-secondary)] hover:text-[var(--rok-text-primary)] hover:bg-[var(--rok-bg-surface-2)]/65 font-medium'
+                    }`}
+                  >
+                    <Icon
+                      className={`w-4 h-4 shrink-0 ${
+                        isSelected
+                          ? 'text-[var(--rok-text-primary)]'
+                          : 'text-[var(--rok-text-muted)]'
+                      }`}
+                    />
+                    <span className="truncate">{bi(item.zh, item.en, lang)}</span>
+                  </button>
+                );
+              })}
+            </div>
+          ))}
+        </nav>
+
+        {/* Right Content Pane — title + concise subtitle + subtle divider + smooth transition */}
+        <div className="flex-1 min-w-0 min-h-0 bg-[var(--rok-bg-card)] flex flex-col overflow-hidden">
+          <div className="px-5 sm:px-7 py-4 border-b border-[var(--rok-border-subtle)] flex items-start justify-between gap-4 shrink-0">
+            <div className="min-w-0">
+              <h2 className="text-[17px] font-bold text-[var(--rok-text-primary)] truncate leading-snug">
+                {activeTitle}
+              </h2>
+              <p
+                data-testid="settings-pane-subtitle"
+                className="text-[12px] text-[var(--rok-text-muted)] truncate mt-0.5"
+              >
+                {activeSubtitle}
+              </p>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              {effectiveActive === 'coding-workbench' && (
+                <button
+                  type="button"
+                  data-testid="settings-popout-workbench-btn"
+                  onClick={() => openWorkbenchTab('coding-workbench')}
+                  className="h-8 px-3 rounded-full border border-[var(--rok-border)] bg-[var(--rok-bg-paper)] hover:bg-[var(--rok-bg-surface-2)] text-[12px] font-semibold inline-flex items-center gap-1.5 text-[var(--rok-text-primary)] cursor-pointer transition shrink-0"
+                >
+                  <Terminal className="w-3.5 h-3.5" />
+                  <span>{bi('在工作区打开', 'Open in Workspace', lang)}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                data-testid="settings-close-btn"
+                onClick={closeSettings}
+                aria-label={bi('关闭设置', 'Close settings', lang)}
+                className="w-8 h-8 rounded-full flex items-center justify-center text-[var(--rok-text-muted)] hover:text-[var(--rok-text-primary)] hover:bg-[var(--rok-bg-surface-2)] cursor-pointer transition shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+
+          <div className="flex-1 overflow-y-auto px-5 sm:px-7 py-5">
+            <div key={effectiveActive} className="rok-settings-pane-in">
+              {effectiveActive === 'account' && <AccountSettingsPanel />}
+              {effectiveActive === 'models' && <ModelsSettingsPanel />}
+              {effectiveActive === 'usage' && <UsageSettingsPanel />}
+              {effectiveActive === 'appearance' && <AppearanceSettingsPanel />}
+              {effectiveActive === 'autoreview' && <AutoReviewSettingsPanel />}
+              {effectiveActive === 'connectors' && <ConnectorsSettingsPanel />}
+              {effectiveActive === 'coding-workbench' && <CodingWorkbenchView />}
+              {effectiveActive === 'suggestions' && <SuggestionsSettingsPanel />}
+              {effectiveActive === 'proactive' && <ProactiveSettingsPanel />}
+              {effectiveActive === 'computers' && <ComputersSettingsPanel />}
+              {effectiveActive === 'migrate' && <MigrateSettingsPanel />}
+              {effectiveActive === 'diagnostics' && <DiagnosticsSettingsPanel />}
+              {(effectiveActive === 'updates' || effectiveActive === 'about') && <UpdatesAboutSettingsPanel />}
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};
