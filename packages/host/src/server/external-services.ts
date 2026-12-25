@@ -76,6 +76,7 @@ export interface VoiceFileConfig {
   version?: number;
   enabled?: boolean;
   tts?: {
+    enabled?: boolean;
     provider?: string;
     endpoint?: string;
     model?: string;
@@ -118,6 +119,70 @@ export function readVoiceConfig(dataDir: string): VoiceFileConfig | null {
 
 export function isVoiceCallsEnabled(dataDir: string): boolean {
   return readVoiceConfig(dataDir)?.enabled === true;
+}
+
+export function isTtsConfigured(dataDir: string): boolean {
+  const cfg = readVoiceConfig(dataDir);
+  if (cfg?.tts?.endpoint?.trim() && cfg.tts.enabled !== false) {
+    return true;
+  }
+  const envUrl = process.env.ROKBOT_TTS_URL?.trim();
+  if (envUrl && !['0', 'off', 'false'].includes(envUrl.toLowerCase())) {
+    return true;
+  }
+  return false;
+}
+
+export function isSttConfigured(dataDir: string): boolean {
+  const cfg = readSpeechConfig(dataDir);
+  return Boolean(cfg && cfg.enabled !== false && cfg.endpoint?.trim());
+}
+
+export function isImageGenConfigured(dataDir: string): boolean {
+  const cfg = readMediaConfig(dataDir);
+  if (!cfg || !Array.isArray(cfg.providers) || !Array.isArray(cfg.models)) {
+    return false;
+  }
+  const providerIds = new Set<string>();
+  for (const p of cfg.providers) {
+    if (!p || typeof p.id !== 'string' || p.enabled === false) continue;
+    if (
+      p.adapter !== 'openai-images' &&
+      p.adapter !== 'chatgpt-codex-images' &&
+      p.adapter !== 'openrouter-images'
+    ) continue;
+    if (!p.baseUrl || isUnreachableLocalSidecarUrl(p.baseUrl)) continue;
+    providerIds.add(p.id);
+  }
+  return cfg.models.some((m) => m && m.enabled !== false && m.kind === 'image' && providerIds.has(m.providerId));
+}
+
+export function isVideoGenConfigured(dataDir: string): boolean {
+  const cfg = readMediaConfig(dataDir);
+  if (!cfg || !Array.isArray(cfg.providers) || !Array.isArray(cfg.models)) {
+    return false;
+  }
+  const providerIds = new Set<string>();
+  for (const p of cfg.providers) {
+    if (!p || typeof p.id !== 'string' || p.enabled === false) continue;
+    if (!p.baseUrl || isUnreachableLocalSidecarUrl(p.baseUrl)) continue;
+    providerIds.add(p.id);
+  }
+  return cfg.models.some((m) => m && m.enabled !== false && m.kind === 'video' && providerIds.has(m.providerId));
+}
+
+export function getConfiguredMediaCapabilities(dataDir: string): {
+  tts: boolean;
+  stt: boolean;
+  image: boolean;
+  video: boolean;
+} {
+  return {
+    tts: isTtsConfigured(dataDir),
+    stt: isSttConfigured(dataDir),
+    image: isImageGenConfigured(dataDir),
+    video: isVideoGenConfigured(dataDir),
+  };
 }
 
 export function getVoiceOptions(dataDir: string): {
@@ -356,7 +421,29 @@ export async function synthesizeSpeechDirect(
       });
 
   try {
-    const resp = await fetchFn(endpoint, { method: 'POST', headers, body, signal });
+    let resp: Response;
+    try {
+      resp = await fetchFn(endpoint, { method: 'POST', headers, body, signal });
+    } catch (firstErr) {
+      const errName = firstErr instanceof Error ? firstErr.name : '';
+      if (opts.signal?.aborted || signal.aborted || errName === 'AbortError' || errName === 'TimeoutError') {
+        throw firstErr;
+      }
+      await new Promise<void>((resolve) => {
+        const onAbort = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(() => {
+          signal.removeEventListener('abort', onAbort);
+          resolve();
+        }, 350);
+        timer.unref?.();
+        signal.addEventListener('abort', onAbort, { once: true });
+      });
+      if (opts.signal?.aborted || signal.aborted) throw firstErr;
+      resp = await fetchFn(endpoint, { method: 'POST', headers, body, signal });
+    }
     if (!resp.ok) {
       const detail = await readErrorSnippet(resp);
       return {
@@ -424,7 +511,13 @@ export async function synthesizeSpeechFromConfig(
   },
 ): Promise<{ buffer: Buffer; contentType: string; isFallback: false } | null> {
   const cfg = readVoiceConfig(dataDir);
-  if (!cfg || !cfg.tts?.endpoint?.trim() || cfg.enabled === false) {
+  if (!cfg || !cfg.tts?.endpoint?.trim()) {
+    return null;
+  }
+  if (cfg.tts.enabled === false) {
+    return null;
+  }
+  if (cfg.tts.enabled !== true && cfg.enabled === false) {
     return null;
   }
   const result = await synthesizeSpeechDirect(cfg, { ...opts, dataDir });
@@ -979,7 +1072,7 @@ export async function generateMediaImageDirect(opts: {
   }
 }
 
-export async function generateMediaImage(
+export async function generateMediaImageWithResult(
   dataDir: string,
   opts: {
     prompt: string;
@@ -988,10 +1081,13 @@ export async function generateMediaImage(
     fetchImpl?: FetchLike;
     resolveOAuthToken?: ExternalOAuthResolver;
   },
-): Promise<{ buffer: Buffer; mimeType: string; model: string; providerId: string } | null> {
+): Promise<
+  | { ok: true; buffer: Buffer; mimeType: string; model: string; providerId: string }
+  | { ok: false; configured: boolean; error: string }
+> {
   const cfg = readMediaConfig(dataDir);
   if (!cfg || !Array.isArray(cfg.providers) || !Array.isArray(cfg.models)) {
-    return null;
+    return { ok: false, configured: false, error: 'No image generation model is configured in Voice & Media (/admin/#/media).' };
   }
   const providersById = new Map<string, MediaProviderConfig>();
   for (const p of cfg.providers) {
@@ -1005,12 +1101,16 @@ export async function generateMediaImage(
     if (!p.baseUrl || isUnreachableLocalSidecarUrl(p.baseUrl)) continue;
     providersById.set(p.id, p);
   }
-  if (providersById.size === 0) return null;
+  if (providersById.size === 0) {
+    return { ok: false, configured: false, error: 'No image generation model is configured in Voice & Media (/admin/#/media).' };
+  }
 
   const eligibleModels = cfg.models.filter(
     (m) => m && m.enabled !== false && m.kind === 'image' && providersById.has(m.providerId),
   );
-  if (eligibleModels.length === 0) return null;
+  if (eligibleModels.length === 0) {
+    return { ok: false, configured: false, error: 'No image generation model is configured in Voice & Media (/admin/#/media).' };
+  }
 
   const defaultId = cfg.defaults?.image?.trim();
   const ordered = defaultId
@@ -1020,6 +1120,7 @@ export async function generateMediaImage(
       ]
     : eligibleModels;
 
+  let lastError = 'Image generation failed';
   for (const model of ordered) {
     const provider = providersById.get(model.providerId);
     if (!provider) continue;
@@ -1036,10 +1137,26 @@ export async function generateMediaImage(
       dataDir,
     });
     if (res.ok) {
-      return { buffer: res.buffer, mimeType: res.mimeType, model: res.model, providerId: res.providerId };
+      return { ok: true, buffer: res.buffer, mimeType: res.mimeType, model: res.model, providerId: res.providerId };
     }
+    lastError = res.error;
   }
-  return null;
+  return { ok: false, configured: true, error: lastError };
+}
+
+export async function generateMediaImage(
+  dataDir: string,
+  opts: {
+    prompt: string;
+    size?: string;
+    signal?: AbortSignal;
+    fetchImpl?: FetchLike;
+    resolveOAuthToken?: ExternalOAuthResolver;
+  },
+): Promise<{ buffer: Buffer; mimeType: string; model: string; providerId: string } | null> {
+  const res = await generateMediaImageWithResult(dataDir, opts);
+  if (!res.ok) return null;
+  return { buffer: res.buffer, mimeType: res.mimeType, model: res.model, providerId: res.providerId };
 }
 
 function detectImageMime(buf: Buffer): string {
@@ -1250,6 +1367,75 @@ export async function generateMediaVideoDirect(opts: {
   }
 }
 
+export async function generateMediaVideoWithResult(
+  dataDir: string,
+  opts: {
+    prompt: string;
+    duration?: number;
+    resolution?: string;
+    aspectRatio?: string;
+    generateAudio?: boolean;
+    waitForCompletion?: boolean;
+    signal?: AbortSignal;
+    fetchImpl?: FetchLike;
+    resolveOAuthToken?: ExternalOAuthResolver;
+  },
+): Promise<
+  | {
+      ok: true;
+      jobId?: string;
+      status: string;
+      videoUrl?: string;
+      pollingUrl?: string;
+      model: string;
+      providerId: string;
+    }
+  | { ok: false; configured: boolean; error: string }
+> {
+  const cfg = readMediaConfig(dataDir);
+  if (!cfg || !Array.isArray(cfg.providers) || !Array.isArray(cfg.models)) {
+    return { ok: false, configured: false, error: 'No video generation model is configured in Voice & Media (/admin/#/media).' };
+  }
+  const providersById = new Map<string, MediaProviderConfig>();
+  for (const p of cfg.providers) {
+    if (!p || typeof p.id !== 'string' || p.enabled === false) continue;
+    if (!p.baseUrl || isUnreachableLocalSidecarUrl(p.baseUrl)) continue;
+    providersById.set(p.id, p);
+  }
+  const eligibleModels = cfg.models.filter(
+    (m) => m && m.enabled !== false && m.kind === 'video' && providersById.has(m.providerId),
+  );
+  if (eligibleModels.length === 0) {
+    return { ok: false, configured: false, error: 'No video generation model is configured in Voice & Media (/admin/#/media).' };
+  }
+  const defaultId = cfg.defaults?.video?.trim();
+  const ordered = defaultId
+    ? [...eligibleModels.filter((m) => m.id === defaultId), ...eligibleModels.filter((m) => m.id !== defaultId)]
+    : eligibleModels;
+  let lastError = 'Video generation failed';
+  for (const model of ordered) {
+    const provider = providersById.get(model.providerId);
+    if (!provider) continue;
+    const res = await generateMediaVideoDirect({
+      provider,
+      model: model.model,
+      prompt: opts.prompt,
+      duration: opts.duration,
+      resolution: opts.resolution,
+      aspectRatio: opts.aspectRatio,
+      generateAudio: opts.generateAudio,
+      waitForCompletion: opts.waitForCompletion,
+      signal: opts.signal,
+      fetchImpl: opts.fetchImpl,
+      resolveOAuthToken: opts.resolveOAuthToken,
+      dataDir,
+    });
+    if (res.ok) return res;
+    lastError = res.error;
+  }
+  return { ok: false, configured: true, error: lastError };
+}
+
 export async function generateMediaVideo(
   dataDir: string,
   opts: {
@@ -1272,44 +1458,8 @@ export async function generateMediaVideo(
   model: string;
   providerId: string;
 } | null> {
-  const cfg = readMediaConfig(dataDir);
-  if (!cfg || !Array.isArray(cfg.providers) || !Array.isArray(cfg.models)) {
-    return null;
-  }
-  const providersById = new Map<string, MediaProviderConfig>();
-  for (const p of cfg.providers) {
-    if (!p || typeof p.id !== 'string' || p.enabled === false) continue;
-    if (!p.baseUrl || isUnreachableLocalSidecarUrl(p.baseUrl)) continue;
-    providersById.set(p.id, p);
-  }
-  const eligibleModels = cfg.models.filter(
-    (m) => m && m.enabled !== false && m.kind === 'video' && providersById.has(m.providerId),
-  );
-  if (eligibleModels.length === 0) return null;
-  const defaultId = cfg.defaults?.video?.trim();
-  const ordered = defaultId
-    ? [...eligibleModels.filter((m) => m.id === defaultId), ...eligibleModels.filter((m) => m.id !== defaultId)]
-    : eligibleModels;
-  for (const model of ordered) {
-    const provider = providersById.get(model.providerId);
-    if (!provider) continue;
-    const res = await generateMediaVideoDirect({
-      provider,
-      model: model.model,
-      prompt: opts.prompt,
-      duration: opts.duration,
-      resolution: opts.resolution,
-      aspectRatio: opts.aspectRatio,
-      generateAudio: opts.generateAudio,
-      waitForCompletion: opts.waitForCompletion,
-      signal: opts.signal,
-      fetchImpl: opts.fetchImpl,
-      resolveOAuthToken: opts.resolveOAuthToken,
-      dataDir,
-    });
-    if (res.ok) return res;
-  }
-  return null;
+  const res = await generateMediaVideoWithResult(dataDir, opts);
+  return res.ok ? res : null;
 }
 
 /* -------------------------------------------------------------------------- */

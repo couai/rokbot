@@ -69,6 +69,22 @@ export const MAX_ROUTE_COOLDOWN_MS = 5 * 60 * 1000;
 const MAX_ADAPTATIONS = 256;
 const OBSERVED_CEILINGS_SCOPE = 'model_observed_ceilings';
 
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    timer.unref?.();
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 export function maskApiKeyPreview(key?: string): string | undefined {
   if (!key || typeof key !== 'string') return undefined;
   const trimmed = key.trim();
@@ -181,6 +197,7 @@ export class ModelRouter {
       fetchImpl?: FetchLike;
       oauthManager?: ModelOAuthManager;
       magpiePlugins?: MagpiePluginHost;
+      transientRetryDelaysMs?: number[];
     } = {},
   ) {
     this.oauthManager = opts.oauthManager;
@@ -1359,6 +1376,8 @@ export class ModelRouter {
       let emittedVisibleOutput = false;
       let strippedParams = false;
       let retriedOAuth = false;
+      let transientRetries = 0;
+      const retryDelays = this.opts.transientRetryDelaysMs ?? [350, 1000];
       let activeProvider: LlmProvider | null = null;
       const adaptation = cand.providerConfig
         ? this.getAdaptationState(cand.providerConfig.apiFormat, cand.providerConfig.baseUrl, cand.model)
@@ -1464,6 +1483,33 @@ export class ModelRouter {
           ) {
             strippedParams = true;
             continue attemptLoop;
+          }
+
+          // Transient TLS / socket disconnect / stream reset or last-resort 5xx auto-retry before surfacing error
+          if (!emittedVisibleOutput && !req.signal?.aborted) {
+            const isTransientNetwork = err instanceof ProviderError && err.retryable && status === null;
+            const isTransientLastResort5xx =
+              err instanceof ProviderError &&
+              err.retryable &&
+              (status === 502 || status === 503 || status === 504 || status === 529) &&
+              i + 1 >= candidates.length;
+            const maxTransientRetries = isTransientNetwork
+              ? retryDelays.length
+              : isTransientLastResort5xx
+                ? Math.min(1, retryDelays.length)
+                : 0;
+            if (transientRetries < maxTransientRetries) {
+              const baseDelay = retryDelays[transientRetries] ?? 500;
+              const delayMs =
+                isTransientLastResort5xx && retryAfter !== undefined && Number.isFinite(retryAfter) && retryAfter > 0
+                  ? Math.min(retryAfter, 2000)
+                  : baseDelay;
+              transientRetries += 1;
+              await sleepAbortable(delayMs, req.signal);
+              if (!req.signal?.aborted) {
+                continue attemptLoop;
+              }
+            }
           }
 
           const isQuotaErr = isQuotaExhaustedError({ status, code, message: errMsg });

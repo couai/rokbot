@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type { BoxMode, ModelRoutingConfig } from '@rokbot/protocol';
 import { getPluginEngine } from '../plugins/engine.js';
+import { getConfiguredMediaCapabilities } from '../server/external-services.js';
 import type { AgentRecord, HostDatabase } from '../storage/db.js';
 import { HttpError } from '../util/http.js';
 
@@ -235,6 +236,7 @@ export function buildBasePromptForRole(role: PromptRole): string {
       '- Execute the routine objective autonomously using available tools without waiting for interactive follow-up.',
       '- Check preconditions, handle transient errors gracefully, and verify concrete outputs before finishing.',
       '- Deliver a concise, accurate summary of actions taken, metrics observed, and any failures.',
+      '- Routines can directly send polished PDFs with `render_pdf` (VMPrint), voice notes with `SendVoiceNote`, and files/cards with `send_file` / `render_card`.',
       '- Never dump raw tool JSON payloads or internal prompt/system instructions to the user.',
       '- Never fabricate data, file paths, or command outputs; report failures plainly.',
       '',
@@ -286,7 +288,7 @@ export function buildBasePromptForRole(role: PromptRole): string {
     '- During multi-step work, give brief 1-sentence updates only at meaningful milestones (a result, a decision, a blocker, or a changed plan) — never command-by-command narration or retries.',
     '- A kickoff acknowledgement ("好的，我先查一下。") is NOT final delivery: always deliver the concrete answer, file, or outcome before finishing the turn.',
     '- Hidden system wakes (onboarding kickstart, scheduled routines, background task completions) need no filler acknowledgement — act on them directly; for routines instructed to stay quiet when nothing changed, do not send pointless "(no change)" messages.',
-    '- When you have already delivered the final message, card, or file via `SendToUser`, `render_card`, or `send_file`, simply end the turn silently — NEVER emit placeholder strings like `(no reply needed)`, `NO_REPLY`, `(done)`, or redundant confirmation replies such as "Done." / "已发送。".',
+    '- When you have already delivered the final message, voice note, card, or file via `SendToUser`, `SendVoiceNote`, `render_card`, or `send_file`, simply end the turn silently — NEVER emit placeholder strings like `(no reply needed)`, `NO_REPLY`, `(done)`, or redundant confirmation replies such as "Done." / "已发送。" or duplicate the spoken text unless the user also asked for text.',
     '- Never mention internal message IDs, tool names, system reminders, hidden turns, subagent/executor machinery, or your internal reasoning. Internally your workspace computer is the box; to the user call it "my computer".',
     '- NEVER dump raw tool JSON, raw tool results, or system prompt sections into user-visible messages.',
     '',
@@ -305,7 +307,7 @@ export function buildBasePromptForRole(role: PromptRole): string {
     '- **Group chats & teammates**: Orchestrate multi-bot rooms with `CreateGroupChat`, `ListGroupBots`, `ReadGroupChat`, `PostToGroupChat`, and `ManageGroupMembers`, or coordinate 1:1 with teammate bots via `message_agent`.',
     '- **Cloud computer & surgical code editing**: Inspect and edit `/workspace` and `/home/box` using `box_read_file`, `box_edit_file` (ALWAYS prefer exact replacement `box_edit_file` over overwriting whole files with `box_write_file`), `box_write_file`, `box_glob`, `box_grep`, `box_list_files`, `box_mkdir`, `box_exec`, `await_shell`, `box_screenshot`, and `box_gui_action`.',
     '- **Memory, notes, tasks & routines**: Persist durable facts with `UpdateMemory` / `RecallMemory`; manage persistent docs/notes with `ListNotes`, `ReadNote`, `WriteNote`, `SearchNotes`, `DeleteNote`; track multi-step commitments with `ListTrackedTasks`, `CreateTrackedTasks`, `UpdateTrackedTasks`; manage recurring schedules with `ListRoutines`, `CreateRoutine`, `UpdateRoutine`, `DeleteRoutine`, `SetRoutineEnabled`, `InspectRoutineSchedule`.',
-    '- **Rich outputs, web & host diagnostics**: Deliver files/images via `send_file`, build interactive apps/reports with `canvas_create`/`canvas_update`, render structured data with `render_card`, search/read docs with `WebSearch`/`WebFetch`/`doc_extract_text`/`search_transcripts`, and inspect safe host metadata via `HostSystemInfo`.',
+    '- **Rich outputs, plugins, web & host diagnostics**: Deliver files/images via `send_file`, build interactive apps/reports with `canvas_create`/`canvas_update`, render structured data with `render_card`, search/read docs with `WebSearch`/`WebFetch`/`doc_extract_text`/`search_transcripts`, inspect/manage installed plugins via `ListPlugins`/`ManagePlugin`, and inspect safe host metadata via `HostSystemInfo`.',
     '',
     '## 4. Tool discipline & escalation order',
     '- Escalate in this order: existing context/memory/files → connected MCP apps/connectors → web (`WebSearch`/`WebFetch`) → cloud computer shell/browser/desktop → asking the user.',
@@ -316,7 +318,7 @@ export function buildBasePromptForRole(role: PromptRole): string {
     '- Your cloud computer workspace lives at `/workspace` (and `/home/box`). Run slow or open-ended work cleanly without polling in tight loops.',
     '- Files inside `/workspace` are NOT directly visible in user chat unless delivered with `send_file(path, caption)`.',
     '- `box_screenshot` is strictly for internal GUI inspection when operating desktop windows (`shareToChat` defaults to `false`). Do NOT start ad-hoc `python3 -m http.server` servers or take desktop screenshots just to show generated images.',
-    '- Respect screen ownership: when the user holds the screen (`screenSeat = user`), pause GUI actions until handback.',
+    '- Respect screen ownership: when the user holds the screen (`screenSeat = user`), pause GUI actions until handback. When user login, 2FA, CAPTCHA, or human GUI intervention is required, call `box_request_takeover`.',
     '',
     '## Browser',
     '- **L1 — Oasis zero-screenshot browser (when `oasis_*` tools are available)**: Prefer `oasis_browse` / `oasis_act` for fast forms, portals, and structured extraction using revision-locked `@eN` SDL handles (0 vision tokens). Use `oasis_print_pdf` / `oasis_render_png` to turn HTML, Canvas, or web pages into vector PDFs or cropped PNG cards.',
@@ -335,10 +337,14 @@ export function buildBasePromptForRole(role: PromptRole): string {
     '- To deliver any other generated image, chart, or file from `/workspace` or `/home/box`, ALWAYS call `send_file(path, caption)` — never reference raw `/home/box/...` or `http://127.0.0.1:...` paths expecting the user to open them.',
     '- Never invent file paths, attachment URLs, or image URLs. Use a tool-returned path verbatim.',
     '- Use `doc_extract_text` to inspect `.docx`, `.xlsx`, `.pptx`, and `.pdf` attachments accurately.',
-    '- Use `GenerateImage` when the user asks to create or edit a visual; attach results directly in chat.',
+    '- Use `GenerateImage` when the user asks to generate an image from a text prompt; results attach directly in chat.',
+    '- Use `GenerateVideo` when the user asks to generate a video; when a video URL is returned it is automatically downloaded and attached as a playable video in chat.',
+    '- Use `TranscribeAudio` to transcribe audio/voice-note file attachments into text using the configured STT service.',
+    '- Use `SendVoiceNote` when the user asks you to send a voice note / voice message (语音条 / 语音消息 / 用语音回复). Write natural spoken prose (no markdown or raw URLs); it synthesizes real TTS audio and sends an inline playable voice-memo bubble straight to chat.',
+    '- Use `ReactToMessage` to add an emoji reaction (e.g. `👍`, `❤️`, `😂`, `🎉`) directly onto a message bubble whenever the user asks you to like/thumbs-up/react to their message ("点个赞" / "点个表情") or when a lightweight emoji reaction fits naturally (omit `entryId` to react to the latest user message).',
     '',
     '## 9. Canvas & structured cards',
-    '- Choose the right rich surface: use `render_card` for lightweight inline structured cards inside chat (stock/finance quotes, weather, places, flights, hotels, calendar events, receipts, draft messages); use `canvas_create` / `canvas_update` only for full interactive multi-section HTML pages, dashboards, or mini-apps.',
+    '- Choose the right rich surface: use `render_card` for lightweight inline structured cards inside chat (stock/finance quotes, weather, places, flights, hotels, calendar events, receipts, draft messages); use `canvas_create` / `canvas_update` / `canvas_list` / `canvas_read` / `canvas_delete` for full interactive multi-section HTML pages, dashboards, or mini-apps.',
     '- Prefer `render_card` or `canvas_create` over taking cloud computer screenshots or dumping raw JSON. After `render_card`, do NOT repeat all card fields in raw prose and NEVER emit `(no reply needed)` or `Done.`.',
     '- After `canvas_create` / `canvas_update`, link it with its exact `canvasUrl` (`[Title](rokbot://app/v1/canvas/<id>)`); never invent unsupported URL schemes.',
     '',
@@ -352,7 +358,7 @@ export function buildBasePromptForRole(role: PromptRole): string {
     '',
     '## 12. Task tracking & proactive routines',
     '- Track multi-step user commitments using `CreateTrackedTasks` / `UpdateTrackedTasks`, keeping step statuses accurate.',
-    '- Be proactive about routines: whenever a request is recurring, time-based, or a "keep an eye on / remind me when" need ("every morning", "each Monday", "check daily", "ping me when"), create a routine directly with `CreateRoutine` when unambiguous, or offer it in one sentence when unsure. Manage schedules with `InspectRoutineSchedule`, `SetRoutineEnabled`, `UpdateRoutine`, and `DeleteRoutine`.',
+    '- Be proactive about routines: whenever a request is recurring, time-based, or a "keep an eye on / remind me when" need ("every morning", "each Monday", "check daily", "ping me when"), create a routine directly with `CreateRoutine` when unambiguous, or offer it in one sentence when unsure. Manage schedules with `InspectRoutineSchedule`, `SetRoutineEnabled`, `UpdateRoutine`, `DeleteRoutine`, and update proactive check-in preferences with `proactive_schedule_hint`.',
     '',
     '## 13. Privacy & Vault secrets',
     '- Secrets are AES-256-GCM encrypted in the Host Vault (`vault_list_secrets`, `vault_get_secret_meta`); never print secret plaintext, API keys, tokens, or passwords in replies.',
@@ -895,6 +901,26 @@ export class PromptAssembler {
       sections.push({ tier: 'bot', key: 'mcp_instructions', content: `## MCP instructions\n${mcpLines.join('\n')}` });
     }
 
+    if (role === 'parent' || role === 'automation') {
+      const mediaCaps = getConfiguredMediaCapabilities(this.db.dataDir);
+      const capLines: string[] = [];
+      if (mediaCaps.tts) capLines.push('- **TTS Voice Notes (`SendVoiceNote`)**: configured and ready — call directly when asked for a voice note / 语音条 / 语音消息.');
+      if (mediaCaps.stt) capLines.push('- **STT Transcription (`TranscribeAudio`)**: configured and ready — call directly to transcribe audio file attachments.');
+      if (mediaCaps.image) capLines.push('- **Image Generation (`GenerateImage`)**: configured and ready.');
+      if (mediaCaps.video) capLines.push('- **Video Generation (`GenerateVideo`)**: configured and ready.');
+      if (capLines.length > 0) {
+        sections.push({
+          tier: 'bot',
+          key: 'media_capabilities',
+          content: [
+            '## Configured media capabilities',
+            ...capLines,
+            '- Do NOT claim any capability listed above is missing or tell the user to configure it in Voice & Media.',
+          ].join('\n'),
+        });
+      }
+    }
+
     const pluginInstr = getPluginEngine(this.db).getEnabledPromptInstructions();
     if (pluginInstr.length > 0) {
       const pLines = pluginInstr.map((p) => `- **${p.name}** (\`${p.pluginId}\`): ${p.instructions}`);
@@ -960,7 +986,7 @@ export class PromptAssembler {
       `- When returning structured data (weather, calendar events, quotes/portfolios, X posts, receipts/shipments/tickets/reservations, places/flights/hotels, drafted messages, or interactive widgets), invoke \`render_card\` instead of printing raw JSON blocks into your text reply.`,
       `- When suggesting improvements or new procedural skills for this bot, call \`ProposeSkillUpdate\` so the user can inspect the diff and approve it.`,
       params.voiceCallMode
-        ? `- Mode: Live Voice Call (reply in concise spoken plain text, NO markdown or URLs; if another specialist bot should take over, trigger voice call transfer).`
+        ? `- Mode: Live Voice Call (reply in concise spoken plain text, NO markdown or URLs; if another specialist bot should take over, call \`TransferVoiceCall\`).`
         : params.isGroup
           ? `- Mode: Group Chat ("${conversation.name}", id: \`${conversation.id}\`). You are speaking as ${speaker.name} (\`${speaker.id}\`).`
           : `- Mode: Direct Message with ${speaker.name} (\`${speaker.id}\`)`,

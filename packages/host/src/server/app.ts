@@ -336,6 +336,9 @@ export class HostServer {
       return undefined;
     });
     this.voice = new VoiceGateway(this.db, this.bus, this.kernel, opts.fetchImpl);
+    this.kernel.tools.setHooks({
+      transferVoiceCallFn: (p) => this.voice.transferCallForAgent(p),
+    });
     this.vnc = new VncProxy(this.boxManager);
     this.teach = new TeachRecordingService(this.db, this.bus, this.boxManager);
     this.localExec = new LocalExecBridge();

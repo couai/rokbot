@@ -40,9 +40,9 @@
 
 <div align="center">
   <a href="docs/assets/rokbot-intro-zh.mp4">
-    <img src="docs/assets/intro-poster-zh.png" alt="观看 RokBot 中文 1080p 实录宣传片（2:14 · 桌面端 + 安卓实机 + 中文字幕）" width="90%" />
+    <img src="docs/assets/intro-poster-zh.png" alt="观看 RokBot 中文 1080p 旗舰发布片（2:16 · 配音、BGM、SFX 与中文字幕）" width="90%" />
   </a>
-  <p><sub>点击封面观看 <strong>1080p HD 中文实录宣传片《这个周末，陪妈妈看西湖》</strong>（2:14 · 真实 Electron 桌面端 + 安卓实机录制 · 中文字幕 · 陪聊与主动关怀、群聊协作、图片/视频生成、实时语音、24h 任务监听、本机审批与云电脑操控、插件市场、编码工作台、AGY Remote 与多模型私有部署）— <a href="docs/assets/rokbot-intro-zh.mp4">中文版 (rokbot-intro-zh.mp4, 2:14)</a> · <a href="docs/assets/rokbot-intro.mp4">English Version (rokbot-intro.mp4, 1:42)</a></sub></p>
+  <p><sub>点击封面观看 <strong>1080p HD 科技发布会中文宣传片《RokBot · 你的私有全能 AI 团队》</strong>（2:16 · 真实 Electron 桌面端 + 安卓实机录制 · 中文配音、BGM、UI 音效与中文字幕 · 四幕 + Bento Grid 总览：双端同步与 Tailcat、Markdown 记忆与上下文压缩、群聊协作、交互表单与 Canvas、VMPrint 矢量 PDF、Oasis/boxd/CUA 三级操控、手机审批与 Vault、Plugin Platform v2、编码工作台与 AGY Remote、OAuth 多模型路由及 <code>npx rokbot</code> 一行部署）— <a href="docs/assets/rokbot-intro-zh.mp4">中文版 (rokbot-intro-zh.mp4, 2:16)</a> · <a href="docs/assets/rokbot-intro.mp4">English Version (rokbot-intro.mp4, 1:42)</a></sub></p>
 </div>
 
 ## 实机动态演示

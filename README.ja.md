@@ -42,7 +42,7 @@
   <a href="docs/assets/rokbot-intro.mp4">
     <img src="docs/assets/intro-poster.png" alt="RokBot 1080p 製品紹介動画を見る (1:42 · ナレーション・SFX・BGM)" width="90%" />
   </a>
-  <p><sub>サムネイルをクリックして <strong>1080p HD 9 幕ローンチフィルム</strong>（1:42 · ナレーション・カスタム SFX &amp; BGM · インタラクティブ Canvas、グループチャット、<code>boxd</code> クラウド PC &amp; 承認、音声通話履歴 &amp; ルーティング、使用量分析、コンテキスト内訳、プロアクティブ通知、プラグインワークベンチ）を視聴 — <a href="docs/assets/rokbot-intro.mp4">English (rokbot-intro.mp4)</a> · <a href="docs/assets/rokbot-intro-zh.mp4">中国語実録版 (rokbot-intro-zh.mp4, 2:14)</a></sub></p>
+  <p><sub>サムネイルをクリックして <strong>1080p HD 9 幕ローンチフィルム</strong>（1:42 · ナレーション・カスタム SFX &amp; BGM · インタラクティブ Canvas、グループチャット、<code>boxd</code> クラウド PC &amp; 承認、音声通話履歴 &amp; ルーティング、使用量分析、コンテキスト内訳、プロアクティブ通知、プラグインワークベンチ）を視聴 — <a href="docs/assets/rokbot-intro.mp4">English (rokbot-intro.mp4)</a> · <a href="docs/assets/rokbot-intro-zh.mp4">中国語キーノート版 (rokbot-intro-zh.mp4, 2:16 · 音声・BGM・SFX・字幕)</a></sub></p>
 </div>
 
 ## ライブ製品デモ

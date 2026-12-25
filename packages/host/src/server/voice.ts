@@ -409,6 +409,7 @@ interface ActiveAgentCall {
   startedAt: number;
   ws: WebSocket;
   voice: NormalizedVoicePreference;
+  onTransferred?: (toAgentId: string) => void;
 }
 
 export function normalizeVoicePreference(
@@ -667,6 +668,7 @@ export class VoiceGateway {
     if (active && active.callId === params.callId) {
       this.activeCallsByAgent.delete(params.fromAgentId);
       active.agentId = params.toAgentId;
+      active.onTransferred?.(params.toAgentId);
       this.activeCallsByAgent.set(params.toAgentId, active);
       for (const dev of this.activeCallsByDevice.values()) {
         if (dev.callId === params.callId) dev.agentId = params.toAgentId;
@@ -1354,7 +1356,17 @@ export class VoiceGateway {
   private onConnected(ws: WebSocket, session: PendingVoiceSession, deviceKey: string, _proto: string): void {
     const callId = session.callId || `vcall-${uuid().slice(0, 12)}`;
     const startedAt = Date.now();
-    const activeCall: ActiveAgentCall = { callId, agentId: session.agentId, userId: session.userId, startedAt, ws, voice: session.voice };
+    const activeCall: ActiveAgentCall = {
+      callId,
+      agentId: session.agentId,
+      userId: session.userId,
+      startedAt,
+      ws,
+      voice: session.voice,
+      onTransferred: (nextId) => {
+        session.agentId = nextId;
+      },
+    };
     this.activeCallsByDevice.set(deviceKey, { callId, agentId: session.agentId, startedAt, ws });
     this.activeCallsByAgent.set(session.agentId, activeCall);
 
@@ -1686,6 +1698,59 @@ export class VoiceGateway {
       }
       void this.kernel;
     });
+  }
+
+  transferCallForAgent(params: {
+    fromAgentId: string;
+    userId: string;
+    toAgentId?: string;
+    toAgentName?: string;
+    reason?: string;
+  }): {
+    ok: boolean;
+    error?: string;
+    callId?: string;
+    fromAgentId?: string;
+    toAgentId?: string;
+    toAgentName?: string;
+    handoffGreeting?: string;
+  } {
+    const active = this.activeCallsByAgent.get(params.fromAgentId);
+    if (!active) {
+      return { ok: false, error: 'No active voice call for this bot' };
+    }
+    const candidates = this.db
+      .listAgentRecordsForUser(params.userId, 'member')
+      .filter((a) => !a.isGroup);
+    const idNeedle = typeof params.toAgentId === 'string' ? params.toAgentId.trim() : '';
+    const nameNeedle = typeof params.toAgentName === 'string' ? params.toAgentName.trim().toLowerCase() : '';
+    const target = idNeedle
+      ? candidates.find((a) => a.id === idNeedle)
+      : nameNeedle
+        ? candidates.find((a) => a.name.toLowerCase() === nameNeedle)
+        : undefined;
+    if (!target) {
+      return { ok: false, error: `Target bot not found: ${idNeedle || params.toAgentName || '(empty)'}` };
+    }
+    if (target.id === params.fromAgentId) {
+      return { ok: false, error: 'Cannot transfer a voice call to the same bot' };
+    }
+    const out = this.transferActiveCall({
+      callId: active.callId,
+      userId: params.userId,
+      fromAgentId: params.fromAgentId,
+      toAgentId: target.id,
+      toAgentName: target.name,
+      reason: params.reason,
+    });
+    return {
+      ok: true,
+      callId: active.callId,
+      fromAgentId: params.fromAgentId,
+      toAgentId: target.id,
+      toAgentName: target.name,
+      handoffGreeting: out.handoffGreeting,
+    };
   }
 
   private extractVoiceText(msg: Record<string, unknown>): string {

@@ -601,6 +601,7 @@ function syncMediaFilesFromAdminConfig(dataDir: string, next: Record<string, unk
       if (rtCfg && typeof rtCfg.enabled === 'boolean') obj.enabled = rtCfg.enabled;
       const ttsObj = obj.tts && typeof obj.tts === 'object' ? (obj.tts as Record<string, unknown>) : {};
       if (ttsCfg) {
+        if (typeof ttsCfg.enabled === 'boolean') ttsObj.enabled = ttsCfg.enabled;
         if (typeof ttsCfg.provider === 'string') ttsObj.provider = ttsCfg.provider;
         if (typeof ttsCfg.providerId === 'string' && ttsCfg.providerId.trim()) ttsObj.providerId = ttsCfg.providerId;
         if (typeof ttsCfg.oauthAccountId === 'string' && ttsCfg.oauthAccountId.trim()) {

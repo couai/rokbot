@@ -6,7 +6,18 @@ import { BoxdClient, type BoxClientLike, type BoxManager } from '../box/client.j
 import { CUA_DRIVER_TOOLS } from '../connectors/catalog.js';
 import type { ConnectorsManager } from '../connectors/manager.js';
 import { getPluginEngine } from '../plugins/engine.js';
-import { generateMediaImage, generateMediaVideo, runWebFetch, runWebSearch } from '../server/external-services.js';
+import {
+  generateMediaImageWithResult,
+  generateMediaVideoWithResult,
+  isTtsConfigured,
+  readSpeechConfig,
+  readVoiceConfig,
+  runWebFetch,
+  runWebSearch,
+  synthesizeSpeechDirect,
+  transcribeAudioDirect,
+} from '../server/external-services.js';
+import { estimateMp3DurationMs, stripMarkdownForSpeech, synthesizeSpeechAudio } from '../server/voice.js';
 import type { HostDatabase } from '../storage/db.js';
 import { getDecryptedEnvForAgent } from '../server/r24-routes.js';
 import { mimeForFilename, readImageDimensions } from '../server/attachments.js';
@@ -564,6 +575,46 @@ export const KERNEL_TOOL_SPECS: ToolSpec[] = [
     },
   },
   {
+    name: 'SendVoiceNote',
+    description:
+      'Synthesize spoken audio using the configured TTS service and send an inline playable voice note (语音条 / voice memo) directly into the current chat. Keep text natural and conversational (plain speech, no markdown).',
+    parameters: {
+      type: 'object',
+      properties: {
+        text: { type: 'string', description: 'Spoken text to synthesize into the voice note (plain conversational speech, max 4000 chars).' },
+        voice: { type: 'string', description: 'Optional TTS voice ID / reference ID override. Omit to use the bot default or global TTS voice.' },
+        speed: { type: 'number', description: 'Optional playback speed multiplier (0.5 to 2.0).' },
+      },
+      required: ['text'],
+    },
+  },
+  {
+    name: 'TranscribeAudio',
+    description:
+      'Transcribe an audio or voice-note file inside agent storage into text using the configured STT (speech-to-text) provider in Voice & Media (/admin/#/media).',
+    parameters: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'Absolute path to the audio file inside current agent storage.' },
+        language: { type: 'string', description: 'Optional BCP-47 / ISO-639-1 language hint (e.g. "zh", "en").' },
+      },
+      required: ['path'],
+    },
+  },
+  {
+    name: 'TransferVoiceCall',
+    description:
+      'Transfer the active live voice call from this bot to another teammate bot when a specialist should take over.',
+    parameters: {
+      type: 'object',
+      properties: {
+        toAgentId: { type: 'string', description: 'Target teammate bot ID.' },
+        toAgentName: { type: 'string', description: 'Target teammate bot name (used when toAgentId is omitted).' },
+        reason: { type: 'string', description: 'Short handoff reason.' },
+      },
+    },
+  },
+  {
     name: 'SendToUser',
     description: 'Send a formatted message or visual card directly to the user in the current conversation.',
     parameters: {
@@ -573,6 +624,20 @@ export const KERNEL_TOOL_SPECS: ToolSpec[] = [
         message: { type: 'string' },
       },
       required: ['content'],
+    },
+  },
+  {
+    name: 'ReactToMessage',
+    description:
+      'Add, remove, or toggle an emoji reaction (e.g. "👍", "❤️", "😂", "🔥", "🎉", "👏") on a message bubble in the current conversation. Omit entryId to react to the latest user message.',
+    parameters: {
+      type: 'object',
+      properties: {
+        emoji: { type: 'string', description: 'Emoji reaction (e.g. "👍", "❤️", "😂", "🔥", "🎉").' },
+        entryId: { type: 'string', description: 'Optional target transcript entry ID. Omit to react to the latest user message.' },
+        action: { type: 'string', enum: ['add', 'remove', 'toggle'], description: 'Reaction action (default "add").' },
+      },
+      required: ['emoji'],
     },
   },
   {
@@ -718,13 +783,49 @@ export const KERNEL_TOOL_SPECS: ToolSpec[] = [
     parameters: { type: 'object', properties: {} },
   },
   {
+    name: 'canvas_delete',
+    description: 'Delete a Canvas artifact belonging to the current bot.',
+    parameters: {
+      type: 'object',
+      properties: {
+        canvasId: { type: 'string', description: 'Canvas ID to delete.' },
+      },
+      required: ['canvasId'],
+    },
+  },
+  {
+    name: 'ListPlugins',
+    description: 'List installed RokBot plugins (and optionally browse marketplace plugins).',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'Optional search query for marketplace lookup.' },
+        includeMarketplace: { type: 'boolean', description: 'Include available marketplace plugins (default false).' },
+      },
+    },
+  },
+  {
+    name: 'ManagePlugin',
+    description:
+      'Enable, disable, reload, install, or uninstall a RokBot plugin (admin role required). Optionally updates plugin config.',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['enable', 'disable', 'reload', 'install', 'uninstall'] },
+        pluginId: { type: 'string', description: 'Target plugin ID (e.g. "agy-remote").' },
+        config: { type: 'object', description: 'Optional plugin config patch to apply.' },
+      },
+      required: ['action', 'pluginId'],
+    },
+  },
+  {
     name: 'notes_list',
-    description: 'List saved Library documents/notes for the current bot.',
+    description: 'Legacy alias of ListNotes: list saved Library documents/notes for the current bot.',
     parameters: { type: 'object', properties: {} },
   },
   {
     name: 'notes_save',
-    description: 'Create or update a persistent Library document/note for the current bot.',
+    description: 'Legacy alias of WriteNote: create or update a persistent Library document/note for the current bot.',
     parameters: {
       type: 'object',
       properties: {
@@ -1486,6 +1587,21 @@ export interface ToolExecutionResult {
     sizeBytes: number;
     caption?: string;
   };
+  voiceAttachment?: {
+    path: string;
+    fileName: string;
+    mimeType: string;
+    sizeBytes: number;
+    durationMs: number;
+    transcript: string;
+  };
+  videoAttachment?: {
+    path: string;
+    fileName: string;
+    mimeType: string;
+    sizeBytes: number;
+    caption?: string;
+  };
   handoffCard?: {
     boxId: string;
     vncUrl: string;
@@ -1546,6 +1662,23 @@ export type SpawnBackgroundSubagentFn = (params: {
 export interface ToolRunnerHooks {
   scheduler?: AutomationScheduler;
   sendToUserFn?: SendToUserFn;
+  onTranscriptUpdated?: (agentId: string, ownerUserId: string, entry: unknown) => void;
+  isDemoLlmMode?: () => boolean;
+  transferVoiceCallFn?: (params: {
+    fromAgentId: string;
+    userId: string;
+    toAgentId?: string;
+    toAgentName?: string;
+    reason?: string;
+  }) => {
+    ok: boolean;
+    error?: string;
+    callId?: string;
+    fromAgentId?: string;
+    toAgentId?: string;
+    toAgentName?: string;
+    handoffGreeting?: string;
+  };
   runSubagentFn?: RunSubagentFn;
   spawnBackgroundSubagentFn?: SpawnBackgroundSubagentFn;
   awaitSubagentFn?: (subagentId: string, timeoutMs?: number) => Promise<unknown>;
@@ -2815,33 +2948,65 @@ export class ToolRunner {
       const prompt = String(args.prompt ?? '').trim();
       if (!prompt) return { output: { error: 'prompt is required' }, isError: true };
       const size = typeof args.size === 'string' && args.size.trim() ? args.size.trim() : undefined;
-      const generated = await generateMediaImage(this.db.dataDir, {
+      const genRes = await generateMediaImageWithResult(this.db.dataDir, {
         prompt,
         size,
         fetchImpl: this.hooks.fetchImpl,
       });
-      const buf = generated ? generated.buffer : generateArtisticAvatarPng(prompt, 256);
-      const mimeType = generated ? generated.mimeType : 'image/png';
+      if (!genRes.ok) {
+        const allowDemoFallback = this.hooks.isDemoLlmMode?.() === true && !genRes.configured;
+        if (!allowDemoFallback) {
+          return { output: { ok: false, error: genRes.error }, isError: true };
+        }
+        const buf = generateArtisticAvatarPng(prompt, 256);
+        const rawName = String(args.fileName ?? `generated-${Date.now()}.png`).replace(/[^A-Za-z0-9._-]/g, '_');
+        const fileName = rawName.includes('.') ? rawName : `${rawName}.png`;
+        const att = this.saveImageAttachment(
+          convId,
+          userId,
+          fileName,
+          buf,
+          'image/png',
+          256,
+          256,
+          typeof args.caption === 'string' ? args.caption : prompt.slice(0, 120),
+        );
+        return {
+          output: {
+            ok: true,
+            path: att.path,
+            fileName: att.fileName,
+            mimeType: 'image/png',
+            sizeBytes: buf.length,
+            source: 'fallback-procedural',
+          },
+          imageAttachment: att,
+        };
+      }
+      const buf = genRes.buffer;
+      const mimeType = genRes.mimeType;
       const ext = mimeType === 'image/jpeg' ? 'jpg' : mimeType === 'image/webp' ? 'webp' : 'png';
       const rawName = String(args.fileName ?? `generated-${Date.now()}.${ext}`).replace(/[^A-Za-z0-9._-]/g, '_');
       const fileName = rawName.includes('.') ? rawName : `${rawName}.${ext}`;
+      const dims = readImageDimensions(buf) ?? { width: 1024, height: 1024 };
       const att = this.saveImageAttachment(
         convId,
         userId,
         fileName,
         buf,
         mimeType,
-        generated ? 1024 : 256,
-        generated ? 1024 : 256,
+        dims.width,
+        dims.height,
         typeof args.caption === 'string' ? args.caption : prompt.slice(0, 120),
       );
       return {
         output: {
+          ok: true,
           path: att.path,
           fileName: att.fileName,
           mimeType,
           sizeBytes: buf.length,
-          source: generated ? `media:${generated.model}` : 'fallback-procedural',
+          source: `media:${genRes.model}`,
         },
         imageAttachment: att,
       };
@@ -2850,7 +3015,7 @@ export class ToolRunner {
     if (toolName === 'GenerateVideo') {
       const prompt = String(args.prompt ?? '').trim();
       if (!prompt) return { output: { error: 'prompt is required' }, isError: true };
-      const generated = await generateMediaVideo(this.db.dataDir, {
+      const genRes = await generateMediaVideoWithResult(this.db.dataDir, {
         prompt,
         duration: typeof args.duration === 'number' && args.duration > 0 ? Math.round(args.duration) : undefined,
         resolution: typeof args.resolution === 'string' && args.resolution.trim() ? args.resolution.trim() : undefined,
@@ -2858,13 +3023,435 @@ export class ToolRunner {
         generateAudio: typeof args.generateAudio === 'boolean' ? args.generateAudio : undefined,
         fetchImpl: this.hooks.fetchImpl,
       });
-      if (!generated) {
+      if (!genRes.ok) {
         return {
-          output: { error: 'No video generation model is configured in Voice & Media.' },
+          output: { ok: false, error: genRes.error },
           isError: true,
         };
       }
-      return { output: generated };
+      const sendToChat = args.sendToChat !== false;
+      const caption = typeof args.caption === 'string' && args.caption.trim() ? args.caption.trim() : undefined;
+      if (genRes.videoUrl && sendToChat) {
+        try {
+          const safeUrl = validateBrowserUrl(genRes.videoUrl);
+          const fetchFn = this.hooks.fetchImpl ?? (globalThis.fetch as unknown as FetchLike);
+          const vidResp = await fetchFn(safeUrl, {
+            method: 'GET',
+            signal: AbortSignal.timeout(90_000),
+          });
+          if (!vidResp.ok) {
+            return {
+              output: {
+                ...genRes,
+                sentToChat: false,
+                downloadWarning: `Failed to download video URL (HTTP ${vidResp.status})`,
+              },
+            };
+          }
+          const maxVideoBytes = 100 * 1024 * 1024;
+          const declaredLen = Number(vidResp.headers.get('content-length') ?? 0);
+          if (Number.isFinite(declaredLen) && declaredLen > maxVideoBytes) {
+            return {
+              output: {
+                ...genRes,
+                sentToChat: false,
+                downloadWarning: `Video too large (${declaredLen} bytes > 100MB)`,
+              },
+            };
+          }
+          const vidBuf = Buffer.from(await vidResp.arrayBuffer());
+          if (vidBuf.length === 0) {
+            return {
+              output: { ...genRes, sentToChat: false, downloadWarning: 'Downloaded video is empty' },
+            };
+          }
+          if (vidBuf.length > maxVideoBytes) {
+            return {
+              output: {
+                ...genRes,
+                sentToChat: false,
+                downloadWarning: `Video too large (${vidBuf.length} bytes > 100MB)`,
+              },
+            };
+          }
+          const rawCt = (vidResp.headers.get('content-type') ?? '').toLowerCase();
+          const mimeType = rawCt.includes('webm')
+            ? 'video/webm'
+            : rawCt.includes('quicktime')
+              ? 'video/quicktime'
+              : 'video/mp4';
+          const ext = mimeType === 'video/webm' ? 'webm' : mimeType === 'video/quicktime' ? 'mov' : 'mp4';
+          const rawName = String(args.fileName ?? `generated-video-${Date.now()}.${ext}`).replace(/[^A-Za-z0-9._-]/g, '_');
+          const fileName = rawName.toLowerCase().endsWith(`.${ext}`) ? rawName : `${rawName}.${ext}`;
+          const attDir = path.join(this.db.agentsDir, convId, 'attachments');
+          fs.mkdirSync(attDir, { recursive: true });
+          const absPath = path.join(attDir, `${Date.now()}-${uuid().slice(0, 8)}-${fileName}`);
+          fs.writeFileSync(absPath, vidBuf);
+          this.db.db
+            .prepare(
+              `INSERT INTO attachments (id, agent_id, user_id, file_name, file_path, mime_type, size_bytes, sha256, created_at_ms)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            )
+            .run(uuid(), convId, userId, fileName, absPath, mimeType, vidBuf.length, sha256Hex(vidBuf), Date.now());
+          return {
+            output: {
+              ...genRes,
+              path: absPath,
+              fileName,
+              mimeType,
+              sizeBytes: vidBuf.length,
+              sentToChat: true,
+            },
+            videoAttachment: {
+              path: absPath,
+              fileName,
+              mimeType,
+              sizeBytes: vidBuf.length,
+              ...(caption ? { caption } : {}),
+            },
+          };
+        } catch (err) {
+          return {
+            output: {
+              ...genRes,
+              sentToChat: false,
+              downloadWarning: err instanceof Error ? err.message : String(err),
+            },
+          };
+        }
+      }
+      return { output: genRes };
+    }
+
+    if (toolName === 'SendVoiceNote' || toolName === 'send_voice_note') {
+      const spokenText = stripMarkdownForSpeech(String(args.text ?? ''));
+      if (!spokenText) {
+        return { output: { ok: false, error: 'text is required' }, isError: true };
+      }
+      if (spokenText.length > 4000) {
+        return {
+          output: { ok: false, error: 'Voice note text is too long (max 4000 characters); keep it concise.' },
+          isError: true,
+        };
+      }
+      const agentRec = this.db.getAgentRecord(agentId);
+      const botVoice =
+        (typeof agentRec?.voice?.voiceId === 'string' && agentRec.voice.voiceId.trim()) ||
+        (typeof agentRec?.voice?.id === 'string' && agentRec.voice.id.trim()) ||
+        undefined;
+      const requestedVoice =
+        (typeof args.voice === 'string' && args.voice.trim()) || botVoice || undefined;
+      const speed =
+        typeof args.speed === 'number' && Number.isFinite(args.speed)
+          ? Math.round(Math.max(0.5, Math.min(2.0, args.speed)) * 100) / 100
+          : undefined;
+
+      const cfg = readVoiceConfig(this.db.dataDir);
+      let audioBuf: Buffer;
+      let contentType: string;
+      let resolvedVoice = requestedVoice ?? '';
+      let resolvedModel = '';
+
+      if (cfg?.tts?.endpoint?.trim() && cfg.tts.enabled !== false) {
+        const res = await synthesizeSpeechDirect(cfg, {
+          text: spokenText,
+          voice: requestedVoice,
+          speed,
+          dataDir: this.db.dataDir,
+          fetchImpl: this.hooks.fetchImpl,
+        });
+        if (!res.ok) {
+          return { output: { ok: false, error: res.error }, isError: true };
+        }
+        audioBuf = res.buffer;
+        contentType = res.contentType;
+        resolvedVoice = res.voice;
+        resolvedModel = res.model;
+      } else if (isTtsConfigured(this.db.dataDir)) {
+        const res = await synthesizeSpeechAudio({
+          text: spokenText,
+          voice: requestedVoice,
+          speed,
+          fetchImpl: this.hooks.fetchImpl,
+        });
+        if (res.isFallback || res.buffer.length === 0) {
+          return { output: { ok: false, error: 'TTS service (ROKBOT_TTS_URL) is unreachable.' }, isError: true };
+        }
+        audioBuf = res.buffer;
+        contentType = res.contentType;
+        resolvedModel = 'rokbot-tts';
+      } else {
+        return {
+          output: { ok: false, error: 'No TTS provider is configured in Voice & Media (/admin/#/media).' },
+          isError: true,
+        };
+      }
+
+      const ctLower = contentType.toLowerCase();
+      const ext = ctLower.includes('wav')
+        ? 'wav'
+        : ctLower.includes('ogg')
+          ? 'ogg'
+          : ctLower.includes('mp4') || ctLower.includes('m4a')
+            ? 'm4a'
+            : 'mp3';
+
+      let durationMs = 0;
+      if (ext === 'wav' && audioBuf.length >= 44 && audioBuf.toString('ascii', 0, 4) === 'RIFF' && audioBuf.toString('ascii', 8, 12) === 'WAVE') {
+        const byteRate = audioBuf.readUInt32LE(28);
+        if (byteRate > 0) {
+          let offset = 12;
+          let dataBytes = 0;
+          while (offset + 8 <= audioBuf.length) {
+            const chunkId = audioBuf.toString('ascii', offset, offset + 4);
+            const chunkSize = audioBuf.readUInt32LE(offset + 4);
+            if (chunkId === 'data') {
+              dataBytes = Math.min(chunkSize, Math.max(0, audioBuf.length - offset - 8));
+              break;
+            }
+            offset += 8 + chunkSize + (chunkSize % 2);
+          }
+          if (dataBytes > 0) {
+            durationMs = Math.max(250, Math.round((dataBytes / byteRate) * 1000));
+          }
+        }
+      }
+      if (durationMs <= 0) {
+        durationMs = estimateMp3DurationMs(audioBuf, spokenText, speed ?? 1.0);
+      }
+
+      const attDir = path.join(this.db.agentsDir, convId, 'attachments');
+      fs.mkdirSync(attDir, { recursive: true });
+      const fileName = `${Date.now()}-${uuid().slice(0, 8)}-voice_note.${ext}`;
+      const absPath = path.join(attDir, fileName);
+      fs.writeFileSync(absPath, audioBuf);
+
+      this.db.db
+        .prepare(
+          `INSERT INTO attachments (id, agent_id, user_id, file_name, file_path, mime_type, size_bytes, sha256, created_at_ms)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(uuid(), convId, userId, fileName, absPath, contentType, audioBuf.length, sha256Hex(audioBuf), Date.now());
+
+      return {
+        output: {
+          ok: true,
+          path: absPath,
+          fileName,
+          mimeType: contentType,
+          sizeBytes: audioBuf.length,
+          durationMs,
+          voice: resolvedVoice,
+          model: resolvedModel,
+          transcript: spokenText,
+          sentToChat: true,
+        },
+        voiceAttachment: {
+          path: absPath,
+          fileName,
+          mimeType: contentType,
+          sizeBytes: audioBuf.length,
+          durationMs,
+          transcript: spokenText,
+        },
+      };
+    }
+
+    if (toolName === 'TranscribeAudio' || toolName === 'transcribe_audio') {
+      const rawPath = String(args.path ?? '').trim();
+      if (!rawPath) return { output: { ok: false, error: 'path is required' }, isError: true };
+      const resolved = path.resolve(rawPath);
+      const agentRoot = path.resolve(this.db.agentsDir, convId);
+      const realRoot = fs.existsSync(agentRoot) ? fs.realpathSync(agentRoot) : agentRoot;
+      if (!fs.existsSync(resolved)) {
+        return { output: { ok: false, error: 'file not found' }, isError: true };
+      }
+      const lst = fs.lstatSync(resolved);
+      if (lst.isSymbolicLink() || !lst.isFile()) {
+        return { output: { ok: false, error: 'symlinks and non-regular files are forbidden' }, isError: true };
+      }
+      const realPath = fs.realpathSync(resolved);
+      if (!realPath.startsWith(realRoot + path.sep)) {
+        return { output: { ok: false, error: 'path outside agent storage' }, isError: true };
+      }
+      const stat = fs.statSync(realPath);
+      if (stat.size > 25 * 1024 * 1024) {
+        return { output: { ok: false, error: `audio file too large (${stat.size} bytes > 25MB)` }, isError: true };
+      }
+      const speechCfg = readSpeechConfig(this.db.dataDir);
+      if (!speechCfg || speechCfg.enabled === false || !speechCfg.endpoint?.trim()) {
+        return {
+          output: {
+            ok: false,
+            error: 'No STT (speech-to-text) provider is configured in Voice & Media (/admin/#/media).',
+          },
+          isError: true,
+        };
+      }
+      const audioBuf = fs.readFileSync(realPath);
+      const mimeType = mimeForFilename(realPath);
+      const res = await transcribeAudioDirect(speechCfg, {
+        audio: audioBuf,
+        mimeType,
+        filename: path.basename(realPath),
+        language: typeof args.language === 'string' && args.language.trim() ? args.language.trim() : undefined,
+        dataDir: this.db.dataDir,
+        fetchImpl: this.hooks.fetchImpl,
+      });
+      if (!res.ok) {
+        return { output: { ok: false, error: res.error }, isError: true };
+      }
+      return {
+        output: {
+          ok: true,
+          path: rawPath,
+          text: res.text,
+          ...(res.language ? { language: res.language } : {}),
+          provider: res.provider,
+        },
+      };
+    }
+
+    if (toolName === 'TransferVoiceCall' || toolName === 'transfer_voice_call' || toolName === 'transfer_the_call') {
+      if (!this.hooks.transferVoiceCallFn) {
+        return { output: { ok: false, error: 'Voice call transfer is unavailable' }, isError: true };
+      }
+      const out = this.hooks.transferVoiceCallFn({
+        fromAgentId: agentId,
+        userId,
+        toAgentId: typeof args.toAgentId === 'string' ? args.toAgentId.trim() : undefined,
+        toAgentName: typeof args.toAgentName === 'string' ? args.toAgentName.trim() : undefined,
+        reason: typeof args.reason === 'string' ? args.reason.trim() : undefined,
+      });
+      return { output: out, isError: !out.ok };
+    }
+
+    if (toolName === 'ListPlugins') {
+      const engine = getPluginEngine(this.db);
+      const installed = engine.listInstalled();
+      const includeMarketplace = args.includeMarketplace === true;
+      const query = typeof args.query === 'string' ? args.query.trim() : '';
+      return {
+        output: {
+          ok: true,
+          installed,
+          ...(includeMarketplace ? { marketplace: engine.listMarketplace(query) } : {}),
+        },
+      };
+    }
+
+    if (toolName === 'ManagePlugin') {
+      const user = this.db.getUserById(userId);
+      if (user?.role !== 'admin') {
+        return { output: { ok: false, error: 'Admin role required to manage plugins' }, isError: true };
+      }
+      const action = String(args.action ?? '').trim().toLowerCase();
+      const pluginId = String(args.pluginId ?? '').trim();
+      if (!pluginId) {
+        return { output: { ok: false, error: 'pluginId is required' }, isError: true };
+      }
+      const engine = getPluginEngine(this.db);
+      try {
+        if (args.config && typeof args.config === 'object' && !Array.isArray(args.config) && action !== 'install') {
+          engine.updateConfig(pluginId, args.config as Record<string, unknown>);
+        }
+        if (action === 'enable') {
+          const plugin = engine.togglePlugin(pluginId, true);
+          return { output: { ok: true, action, pluginId, plugin } };
+        }
+        if (action === 'disable') {
+          const plugin = engine.togglePlugin(pluginId, false);
+          return { output: { ok: true, action, pluginId, plugin } };
+        }
+        if (action === 'reload') {
+          const reloaded = await engine.reloadPlugin(pluginId);
+          return { output: { ...reloaded, action } };
+        }
+        if (action === 'install') {
+          const cfg = args.config && typeof args.config === 'object' && !Array.isArray(args.config)
+            ? (args.config as Record<string, unknown>)
+            : undefined;
+          const plugin = engine.installPlugin({ pluginId, config: cfg });
+          return { output: { ok: true, action, pluginId, plugin } };
+        }
+        if (action === 'uninstall') {
+          const out = engine.uninstallPlugin(pluginId);
+          return { output: { ok: true, action, pluginId, ...out } };
+        }
+        return { output: { ok: false, error: `Unsupported plugin action: ${action}` }, isError: true };
+      } catch (err) {
+        return { output: { ok: false, error: err instanceof Error ? err.message : String(err) }, isError: true };
+      }
+    }
+
+    if (toolName === 'ReactToMessage' || toolName === 'react_to_message' || toolName === 'add_reaction') {
+      const emoji = String(args.emoji ?? args.reaction ?? '').trim();
+      if (emoji.length < 1 || emoji.length > 32) {
+        return { output: { ok: false, error: 'emoji must be 1..32 characters' }, isError: true };
+      }
+      const actionRaw = typeof args.action === 'string' && args.action.trim() ? args.action.trim().toLowerCase() : 'add';
+      if (!['add', 'remove', 'toggle'].includes(actionRaw)) {
+        return { output: { ok: false, error: 'action must be add|remove|toggle' }, isError: true };
+      }
+      const requestedId =
+        (typeof args.entryId === 'string' && args.entryId.trim()) ||
+        (typeof args.messageId === 'string' && args.messageId.trim()) ||
+        '';
+      let entry = requestedId ? this.db.getTranscriptEntry(convId, requestedId) : null;
+      if (!entry && !requestedId) {
+        const tail = this.db.getTranscriptTail(convId, undefined, 40).entries;
+        for (let i = tail.length - 1; i >= 0; i--) {
+          const e = tail[i]!;
+          if (
+            (e.kind === 'message' && (e as { role?: string }).role === 'user') ||
+            e.kind === 'user-attachment'
+          ) {
+            entry = e;
+            break;
+          }
+        }
+        if (!entry) {
+          for (let i = tail.length - 1; i >= 0; i--) {
+            const e = tail[i]!;
+            if (e.kind === 'message' || e.kind === 'send-message') {
+              entry = e;
+              break;
+            }
+          }
+        }
+      }
+      if (!entry || !entry.id) {
+        return { output: { ok: false, error: 'Target message not found' }, isError: true };
+      }
+      const reactorId = `agent:${agentId}`;
+      const reactions: Record<string, string[]> = {};
+      const prev = (entry as { reactions?: unknown }).reactions;
+      if (prev && typeof prev === 'object') {
+        for (const [k, v] of Object.entries(prev as Record<string, unknown>)) {
+          if (Array.isArray(v)) reactions[k] = [...new Set(v.filter((x): x is string => typeof x === 'string'))];
+        }
+      }
+      const users = reactions[emoji] ?? [];
+      const has = users.includes(reactorId);
+      const reacted = actionRaw === 'toggle' ? !has : actionRaw === 'add';
+      const next = users.filter((u) => u !== reactorId);
+      if (reacted) next.push(reactorId);
+      if (next.length > 0) reactions[emoji] = next;
+      else delete reactions[emoji];
+
+      const updated = this.db.updateTranscriptEntry(convId, { ...entry, reactions });
+      const convOwnerUserId = this.db.getAgentRecord(convId)?.ownerUserId ?? userId;
+      this.hooks.onTranscriptUpdated?.(convId, convOwnerUserId, updated);
+      return {
+        output: {
+          ok: true,
+          agentId: convId,
+          entryId: entry.id,
+          emoji,
+          reacted,
+          reactions: (updated as { reactions?: Record<string, string[]> }).reactions ?? {},
+        },
+      };
     }
 
     if (toolName === 'SendToUser') {
@@ -3371,6 +3958,16 @@ export class ToolRunner {
       };
     }
 
+    if (toolName === 'canvas_delete') {
+      const canvasId = String(args.canvasId ?? '').trim();
+      if (!canvasId) return { output: { ok: false, error: 'canvasId is required' }, isError: true };
+      const res = this.db.db.prepare('DELETE FROM canvases WHERE id = ? AND agent_id = ?').run(canvasId, convId);
+      if (res.changes === 0) {
+        return { output: { ok: false, error: `canvas not found: ${canvasId}` }, isError: true };
+      }
+      return { output: { ok: true, deleted: true, canvasId } };
+    }
+
     if (toolName === 'notes_list') {
       return { output: { docs: this.db.listLibraryDocs(convId) } };
     }
@@ -3398,6 +3995,16 @@ export class ToolRunner {
         return { output: { error: 'path outside agent storage' }, isError: true };
       }
       if (!fs.existsSync(realPath)) return { output: { error: 'file not found' }, isError: true };
+      const extLower = path.extname(realPath).toLowerCase();
+      if (['.mp3', '.wav', '.m4a', '.ogg', '.opus', '.webm', '.aac', '.flac'].includes(extLower)) {
+        return {
+          output: {
+            ok: false,
+            error: 'Binary audio file detected; call TranscribeAudio to transcribe audio attachments.',
+          },
+          isError: true,
+        };
+      }
       const buf = fs.readFileSync(realPath);
       const extracted = extractDocumentText(buf, realPath);
       const maxChars = typeof args.maxChars === 'number' ? Math.max(200, Math.min(200_000, args.maxChars)) : 32_768;

@@ -1029,7 +1029,13 @@ export class HostDatabase {
           const kinds = [...counts.entries()].map(([kind, count]) => ({ kind, count }));
           const total = kinds.reduce((acc, k) => acc + k.count, 0);
           lastEntry = { kind: 'attachment', count: total, kinds };
-          lastMessagePreview = String(msg.content ?? msg.caption ?? `[${kinds[0]?.kind ?? 'attachment'}]`);
+          const nonEmptyStr = (v: unknown): string => (typeof v === 'string' && v.trim().length > 0 ? v.trim() : '');
+          const previewText =
+            nonEmptyStr(msg.content) ||
+            nonEmptyStr(msg.caption) ||
+            nonEmptyStr(atts[0]?.transcript) ||
+            `[${kinds[0]?.kind ?? 'attachment'}]`;
+          lastMessagePreview = previewText.slice(0, 200);
         } else {
           const text = String(msg.content ?? msg.text ?? msg.title ?? '');
           lastEntry = { kind: 'text', text };
@@ -1059,6 +1065,7 @@ export class HostDatabase {
           ...(latest.author ? { author: latest.author as { id: string; name: string; kind?: string } } : {}),
           ...(typeof latest.replyTo === 'string' ? { replyTo: latest.replyTo } : {}),
           ...(typeof latest.batchId === 'string' ? { batchId: latest.batchId } : {}),
+          ...(latest.voice_memo ? { voice_memo: true } : {}),
           timestampMs: Number(latest.timestampMs),
         },
       };

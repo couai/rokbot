@@ -855,6 +855,14 @@ export class AgentKernel {
           const c = this.router.resolveCandidates(agentId)[0];
           return c ? `${c.providerId}/${c.model}` : 'default';
         },
+        isDemoLlmMode: () => this.isDemoLlmMode(),
+        onTranscriptUpdated: (agentId, ownerUserId, entry) => {
+          this.bus.publish(
+            'transcript',
+            { type: 'updated', agentId, activeAgentId: agentId, entry },
+            { ownerUserId, agentId },
+          );
+        },
       },
     );
     this.db.onTaskCompleted = (agentId, task) => {
@@ -3081,10 +3089,21 @@ export class AgentKernel {
           if (
             !execRes.isError &&
             (tc.name === 'SendToUser' ||
+              tc.name === 'SendVoiceNote' ||
+              tc.name === 'send_voice_note' ||
+              tc.name === 'GenerateImage' ||
+              tc.name === 'GenerateVideo' ||
+              tc.name === 'render_pdf' ||
               tc.name === 'render_card' ||
               tc.name === 'send_file' ||
               tc.name === 'box_send_file' ||
-              Boolean(execRes.renderedCard))
+              tc.name === 'ReactToMessage' ||
+              tc.name === 'react_to_message' ||
+              tc.name === 'add_reaction' ||
+              Boolean(execRes.renderedCard) ||
+              Boolean(execRes.voiceAttachment) ||
+              Boolean(execRes.imageAttachment) ||
+              Boolean(execRes.videoAttachment))
           ) {
             sentViaToolInTurn += 1;
             deliveredUserVisibleInTurn = true;
@@ -3616,6 +3635,60 @@ export class AgentKernel {
         timestampMs: Date.now(),
       });
       this.bus.publish('transcript', { type: 'appended', agentId, entry: fileEntry }, { ownerUserId, agentId });
+    }
+
+    if (execRes.voiceAttachment) {
+      const voiceEntry = this.db.appendTranscriptEntry(agentId, {
+        kind: 'send-message',
+        id: `voice-${uuid().slice(0, 12)}`,
+        streaming: false,
+        requestId,
+        voice_memo: true,
+        ...(author ? { author } : {}),
+        message: {
+          type: 'voice',
+          voice_memo: true,
+          content: '',
+          attachments: [
+            {
+              kind: 'audio',
+              path: execRes.voiceAttachment.path,
+              fileName: execRes.voiceAttachment.fileName,
+              mimeType: execRes.voiceAttachment.mimeType,
+              sizeBytes: execRes.voiceAttachment.sizeBytes,
+              durationMs: execRes.voiceAttachment.durationMs,
+              transcript: execRes.voiceAttachment.transcript,
+            },
+          ],
+        },
+        timestampMs: Date.now(),
+      });
+      this.bus.publish('transcript', { type: 'appended', agentId, entry: voiceEntry }, { ownerUserId, agentId });
+    }
+
+    if (execRes.videoAttachment) {
+      const videoEntry = this.db.appendTranscriptEntry(agentId, {
+        kind: 'send-message',
+        id: `vid-${uuid().slice(0, 12)}`,
+        streaming: false,
+        requestId,
+        ...(author ? { author } : {}),
+        message: {
+          type: 'video',
+          content: execRes.videoAttachment.caption ?? '',
+          attachments: [
+            {
+              kind: 'video',
+              path: execRes.videoAttachment.path,
+              fileName: execRes.videoAttachment.fileName,
+              mimeType: execRes.videoAttachment.mimeType,
+              sizeBytes: execRes.videoAttachment.sizeBytes,
+            },
+          ],
+        },
+        timestampMs: Date.now(),
+      });
+      this.bus.publish('transcript', { type: 'appended', agentId, entry: videoEntry }, { ownerUserId, agentId });
     }
 
     if (execRes.handoffCard) {

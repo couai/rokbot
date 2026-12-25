@@ -3214,7 +3214,7 @@ const TranscriptEntryCardInner: React.FC<EntryCardProps> = ({
                     </div>
                   </div>
                 </div>
-              ) : loneLinkMsg ? null : markdownSegments && markdownSegments.length > 0 ? (
+              ) : loneLinkMsg || (!isUser && isVoiceMemo && otherAtts.some((a) => a.kind !== 'video')) ? null : markdownSegments && markdownSegments.length > 0 ? (
                 <StreamingHeightBubble streaming={isStreaming} className="max-w-full min-w-0 space-y-1.5">
                   {markdownSegments.map((seg, segIdx) =>
                     seg.type === 'table' ? (
