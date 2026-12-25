@@ -104,10 +104,35 @@ function extractEntryIndexData(entry: TolerantTranscriptEntry): {
 
   let rawText = '';
   let role: 'user' | 'assistant' = e.role === 'user' ? 'user' : 'assistant';
+  const readRichText = (val: unknown): string => {
+    if (typeof val === 'string') return val;
+    if (Array.isArray(val)) {
+      return val
+        .map((part) => {
+          if (typeof part === 'string') return part;
+          if (part && typeof part === 'object') {
+            const p = part as Record<string, unknown>;
+            if (typeof p.text === 'string') return p.text;
+            if (typeof p.content === 'string') return p.content;
+          }
+          return '';
+        })
+        .filter(Boolean)
+        .join(' ');
+    }
+    if (val && typeof val === 'object') {
+      const obj = val as Record<string, unknown>;
+      if (typeof obj.content === 'string') return obj.content;
+      if (Array.isArray(obj.content)) return readRichText(obj.content);
+      if (typeof obj.text === 'string') return obj.text;
+      if (typeof obj.caption === 'string') return obj.caption;
+    }
+    return '';
+  };
   if (entry.kind === 'message') {
-    rawText = typeof e.content === 'string' ? e.content : '';
+    rawText = readRichText(e.content);
   } else if (entry.kind === 'send-message' || entry.kind === 'agent-message') {
-    rawText = typeof e.content === 'string' ? e.content : typeof e.message === 'string' ? e.message : '';
+    rawText = readRichText(e.content) || readRichText(e.message) || readRichText(e.text);
     role = 'assistant';
   } else if (entry.kind === 'tool-result' && typeof e.summary === 'string') {
     rawText = e.summary;

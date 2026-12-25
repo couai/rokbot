@@ -2,6 +2,7 @@ import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { HostDatabase } from '../storage/db.js';
 import type { EventBus } from '../events/bus.js';
 import { badRequest } from '../util/http.js';
+import { fetchWithTransientRetry } from '../util/fetch-retry.js';
 import { uuid } from '../util/ids.js';
 
 const MAX_WEBHOOK_PAYLOAD_BYTES = 16 * 1024;
@@ -752,14 +753,20 @@ export class AutomationScheduler {
     const body = JSON.stringify({ event: eventName, payload, timestampMs: Date.now() });
     const sig = signWebhookHmac(String(row.secret), body);
     try {
-      const res = await fetch(String(row.target_url), {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-rokbot-signature-256': `sha256=${sig}`,
+      const res = await fetchWithTransientRetry(
+        globalThis.fetch,
+        String(row.target_url),
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-rokbot-signature-256': `sha256=${sig}`,
+          },
+          body,
+          signal: AbortSignal.timeout(15_000),
         },
-        body,
-      });
+        { delaysMs: [350] },
+      );
       this.db.db
         .prepare('UPDATE webhooks SET last_delivery_at_ms = ?, last_status = ? WHERE id = ?')
         .run(Date.now(), res.status, webhookId);

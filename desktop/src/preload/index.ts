@@ -49,6 +49,7 @@ const streamListeners: Record<StreamKind, Set<(e: HostEvent) => void>> = {
   notifications: new Set(),
 };
 const connListeners = new Set<(s: HostConnectionState) => void>();
+const lastConnectionState: Partial<Record<StreamKind, HostConnectionState>> = {};
 const authInvalidListeners = new Set<(accountId: string) => void>();
 const focusListeners = new Set<(focused: boolean) => void>();
 const windowStateListeners = new Set<(state: WindowStateSnapshot) => void>();
@@ -111,6 +112,7 @@ ipcRenderer.on(IPC.HOST_STREAM_EVENT, (_event, payload: { stream: StreamKind; ev
 });
 
 ipcRenderer.on(IPC.HOST_CONNECTION_STATE, (_event, state: HostConnectionState) => {
+  lastConnectionState[state.stream] = state;
   for (const cb of connListeners) cb(state);
 });
 
@@ -267,7 +269,17 @@ const bridge: RokBotDesktopBridge = {
         }
       };
     },
-    onConnection: (cb) => addListener(connListeners, cb),
+    onConnection: (cb) => {
+      const unsub = addListener(connListeners, cb);
+      if (lastConnectionState.events) {
+        try {
+          cb(lastConnectionState.events);
+        } catch {
+          // ignore listener error during replay
+        }
+      }
+      return unsub;
+    },
     assetUrl: (rawPath) => {
       const accountHost = cachedActiveAccountId || 'active';
       const cleaned = rawPath.startsWith('/') ? rawPath : `/${rawPath}`;

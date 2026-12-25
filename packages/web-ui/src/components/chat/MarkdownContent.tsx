@@ -872,12 +872,14 @@ function mapAnchorToSettingsSection(anchor?: string): SettingsAnchor {
   if (a.includes('usage') || a === 'billing' || a === 'plan') return 'usage';
   if (a.includes('model')) return 'models';
   if (a.includes('coding-workbench') || a.includes('workbench')) return 'coding-workbench';
-  if (a.includes('suggestion')) return 'suggestions';
+  if (a.includes('streaming') || a.includes('suggestion')) return 'suggestions';
   if (a.includes('proactive')) return 'proactive';
   if (a.includes('migrate') || a.includes('import-memory') || a.includes('data-sharing')) return 'migrate';
   if (a.includes('computer') || a.includes('remote-desktop') || a.includes('local-execution')) return 'computers';
   if (a.includes('connector') || a.includes('connected-apps') || a.includes('plugin')) return 'connectors';
   if (a.includes('review') || a.includes('permission')) return 'autoreview';
+  if (a.includes('notification') || a.includes('sound')) return 'notifications';
+  if (a.includes('timezone')) return 'account';
   if (
     a.includes('appearance') ||
     a.includes('theme') ||
@@ -885,10 +887,7 @@ function mapAnchorToSettingsSection(anchor?: string): SettingsAnchor {
     a.includes('avatar') ||
     a.includes('list-arrangement') ||
     a.includes('language') ||
-    a.includes('timezone') ||
-    a.includes('voice') ||
-    a.includes('notification') ||
-    a.includes('sound')
+    a.includes('voice')
   ) {
     return 'appearance';
   }

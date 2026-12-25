@@ -29,6 +29,7 @@ export interface TailcatOptions {
   stateDir: string;
   enabled?: boolean;
   extraCandidatePaths?: string[];
+  fetchImpl?: typeof fetch;
   onStatusChange?: (status: TailcatStatus) => void;
   onReady?: (localUrl: string) => void;
 }
@@ -99,6 +100,7 @@ export class TailcatManager {
   private readonly explicitBinaryPath?: string;
   private readonly extraCandidatePaths: string[];
   private readonly stateDir: string;
+  private readonly fetchImpl: typeof fetch;
   private readonly onStatusChange?: (status: TailcatStatus) => void;
   private onReady?: (localUrl: string) => void;
   private readonly readyWaiters = new Set<(localUrl: string | null) => void>();
@@ -115,11 +117,13 @@ export class TailcatManager {
   private identity: unknown = undefined;
   private restartTimer: NodeJS.Timeout | null = null;
   private restartFailures = 0;
+  private wakeProbeInFlight: Promise<boolean> | null = null;
 
   constructor(options: TailcatOptions) {
     this.explicitBinaryPath = options.binaryPath?.trim() || undefined;
     this.extraCandidatePaths = options.extraCandidatePaths ?? [];
     this.stateDir = options.stateDir;
+    this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
     this.enabled = options.enabled ?? true;
     this.onStatusChange = options.onStatusChange;
     this.onReady = options.onReady;
@@ -310,6 +314,44 @@ export class TailcatManager {
 
   setOnReady(cb: ((localUrl: string) => void) | undefined): void {
     this.onReady = cb;
+  }
+
+  async ensureHealthyOnWake(probeTimeoutMs = 3_000): Promise<boolean> {
+    if (!this.enabled || !this.activeLink) return false;
+    if (this.wakeProbeInFlight) {
+      return await this.wakeProbeInFlight;
+    }
+    const task = (async (): Promise<boolean> => {
+      if (this.state === 'running' && this.localUrl && this.proc) {
+        const probeUrl = `${this.localUrl.replace(/\/+$/, '')}/health`;
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), Math.max(200, probeTimeoutMs));
+        timer.unref?.();
+        try {
+          const res = await this.fetchImpl(probeUrl, {
+            method: 'GET',
+            headers: { Connection: 'close' },
+            signal: ctrl.signal,
+          });
+          if (res.ok) return true;
+        } catch {
+          // Fall through to restart forward tunnel below.
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+      if (!this.enabled || !this.activeLink) return false;
+      const nextUrl = await this.startForward(this.activeLink, 8_000).catch(() => null);
+      return Boolean(nextUrl);
+    })();
+    this.wakeProbeInFlight = task;
+    try {
+      return await task;
+    } finally {
+      if (this.wakeProbeInFlight === task) {
+        this.wakeProbeInFlight = null;
+      }
+    }
   }
 
   private resolveReadyWaiters(localUrl: string | null): void {

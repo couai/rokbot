@@ -33,6 +33,18 @@ rokbot tailcat [status|init|install|start|stop|restart|link|qr|probe|nat|config|
 rokbot doctor [--json]
 ```
 
+## Migrating from Legacy Host
+
+For upgrading from a legacy Docker Host or offline backup archive (zero-downtime parallel cutover, preserving API keys, devices, transcripts, attachments, and usage history), use `@rokbot/host`'s `migrate-legacy` subcommand:
+
+```bash
+rokbot-host migrate-legacy --from <legacy-data-dir> --data <target-data-dir> \
+  --conflict overwrite --include-usage --preserve-primary-password \
+  --include-devices --rewrite-docker-host
+```
+
+See `docs/MIGRATION.md` for the full checklist, `--dry-run` preview, Docker cache exclusions, and macOS `launchd` notes.
+
 ## Security
 
 Passwords, API keys, and Tailcat private keys are never accepted as plaintext CLI flags or logged; all credential files are written atomically with mode `0600` inside `0700` directories.

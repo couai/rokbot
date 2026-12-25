@@ -5391,6 +5391,7 @@ export async function handleAdminApi(
           machineId: typeof body.machineId === 'string' ? body.machineId.trim() : undefined,
           snapshotId: typeof body.snapshotId === 'string' ? body.snapshotId.trim() : undefined,
           templateId: typeof body.templateId === 'string' ? body.templateId.trim() : undefined,
+          boxImage: typeof body.boxImage === 'string' && body.boxImage.trim() ? body.boxImage.trim() : undefined,
           spec: specRaw
             ? {
                 ...(specRaw.vcpus !== undefined ? { vcpus: Number(specRaw.vcpus) } : {}),
@@ -6038,6 +6039,8 @@ export async function handleAdminApi(
           ? (b.apiKeyOverrides as Record<string, string>)
           : undefined,
       pauseImportedAutomations: b.pauseImportedAutomations !== false,
+      includeDevices: Boolean(b.includeDevices),
+      rewriteDockerInternalHost: Boolean(b.rewriteDockerInternalHost),
     });
 
     if (sub === '/migrate/legacy/remote/preview') {

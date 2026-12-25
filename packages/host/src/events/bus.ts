@@ -2,6 +2,10 @@ import type { ServerResponse } from 'node:http';
 import type { HostDatabase, UserRole } from '../storage/db.js';
 import { uuid } from '../util/ids.js';
 
+const MAX_SSE_BACKPRESSURE_BYTES = 4 * 1024 * 1024;
+const MAX_REPLAY_EVENTS = 150;
+const MAX_REPLAY_BYTES = 512 * 1024;
+
 export interface BufferedEvent {
   id: string;
   channel: string;
@@ -208,6 +212,10 @@ export class EventBus {
           )
         : null;
 
+    res.setTimeout?.(0);
+    res.socket?.setTimeout?.(0);
+    res.socket?.setNoDelay?.(true);
+    res.socket?.setKeepAlive?.(true, this.keepaliveMs);
     res.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8',
       'Cache-Control': 'no-store',
@@ -241,6 +249,8 @@ export class EventBus {
       this.subscribers.delete(sub);
     });
 
+    const replayEnd = this.buffer.length;
+
     // Initial box-disk-pressure frame if subscribed (recorded in buffer so Last-Event-ID can anchor to it)
     const anchorId = uuid();
     if (!channels || channels.has('box-disk-pressure')) {
@@ -255,31 +265,71 @@ export class EventBus {
       this.writeSseFrame(res, anchorId, { channel: 'box-disk-pressure', payload: null });
     }
 
+    const sendFreshSnapshots = () => {
+      if (!channels || channels.has('agents')) {
+        const payload = this.buildAgentsPayloadForUser(userId, role, slimAvatars);
+        this.writeSseFrame(res, uuid(), { channel: 'agents', payload });
+      }
+      if (!channels || channels.has('tray')) {
+        this.writeSseFrame(res, uuid(), {
+          channel: 'tray',
+          payload: { trays: this.db.listTrays(userId) },
+        });
+      }
+    };
+
     // Replay missed frames if Last-Event-ID is provided
     if (lastEventId && lastEventId.trim().length > 0) {
-      const idx = this.buffer.findIndex((e) => e.id === lastEventId.trim());
+      const trimmedId = lastEventId.trim();
+      const shifted = this.buffer.length < replayEnd + (channels && !channels.has('box-disk-pressure') ? 0 : 1) ? 1 : 0;
+      const effectiveReplayEnd = Math.max(0, replayEnd - shifted);
+      let idx = -1;
+      for (let i = 0; i < effectiveReplayEnd; i++) {
+        if (this.buffer[i]!.id === trimmedId) {
+          idx = i;
+          break;
+        }
+      }
       const anchorEvt = idx >= 0 ? this.buffer[idx] : undefined;
       const anchorVisible =
         anchorEvt !== undefined && this.canSeeEvent({ ...sub, channels: null }, anchorEvt);
       if (idx >= 0 && anchorVisible) {
-        for (let i = idx + 1; i < this.buffer.length; i++) {
+        const frames: string[] = [];
+        let count = 0;
+        let totalBytes = 0;
+        let overflowed = false;
+        for (let i = idx + 1; i < effectiveReplayEnd; i++) {
           const evt = this.buffer[i]!;
           if (!this.canSeeEvent(sub, evt)) continue;
           const outPayload = this.transformPayloadForSubscriber(sub, evt.channel, evt.payload);
-          this.writeSseFrame(res, evt.id, { channel: evt.channel, payload: outPayload });
+          const chunk = `id: ${evt.id}\ndata: ${JSON.stringify({ channel: evt.channel, payload: outPayload })}\n\n`;
+          count += 1;
+          totalBytes += Buffer.byteLength(chunk, 'utf8');
+          if (count > MAX_REPLAY_EVENTS || totalBytes > MAX_REPLAY_BYTES) {
+            overflowed = true;
+            break;
+          }
+          frames.push(chunk);
+        }
+        if (overflowed) {
+          sendFreshSnapshots();
+        } else {
+          for (const frame of frames) {
+            try {
+              if (res.writableEnded || res.destroyed) return;
+              if (res.writableLength > MAX_SSE_BACKPRESSURE_BYTES) {
+                res.destroy();
+                return;
+              }
+              res.write(frame);
+            } catch {
+              return;
+            }
+          }
         }
       } else {
         // Evicted, unknown, or cross-user Last-Event-ID: send fresh snapshots
-        if (!channels || channels.has('agents')) {
-          const payload = this.buildAgentsPayloadForUser(userId, role, slimAvatars);
-          this.writeSseFrame(res, uuid(), { channel: 'agents', payload });
-        }
-        if (!channels || channels.has('tray')) {
-          this.writeSseFrame(res, uuid(), {
-            channel: 'tray',
-            payload: { trays: this.db.listTrays(userId) },
-          });
-        }
+        sendFreshSnapshots();
       }
     }
   }
@@ -292,6 +342,10 @@ export class EventBus {
     lastEventId?: string | null;
   }): void {
     const { res, userId, deviceId, foreground, lastEventId } = params;
+    res.setTimeout?.(0);
+    res.socket?.setTimeout?.(0);
+    res.socket?.setNoDelay?.(true);
+    res.socket?.setKeepAlive?.(true, this.keepaliveMs);
     res.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8',
       'Cache-Control': 'no-store',
@@ -355,6 +409,10 @@ export class EventBus {
     userId: string,
     initialPayload?: unknown,
   ): void {
+    res.setTimeout?.(0);
+    res.socket?.setTimeout?.(0);
+    res.socket?.setNoDelay?.(true);
+    res.socket?.setKeepAlive?.(true, this.keepaliveMs);
     res.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8',
       'Cache-Control': 'no-store',
@@ -472,7 +530,7 @@ export class EventBus {
   private writeSseFrame(res: ServerResponse, id: string, data: unknown): void {
     try {
       if (res.writableEnded || res.destroyed) return;
-      if (res.writableLength > 256 * 1024) {
+      if (res.writableLength > MAX_SSE_BACKPRESSURE_BYTES) {
         res.destroy();
         return;
       }

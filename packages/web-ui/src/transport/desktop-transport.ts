@@ -177,6 +177,10 @@ export class DesktopTransport implements RokBotTransport {
     },
     opts?: { channels?: string[] },
   ): Unsub {
+    const unsubConn = this.bridge.host.onConnection((s) => {
+      handlers.onConnection?.(s);
+    });
+
     const unsubEvents = this.bridge.host.events(
       'events',
       (e) => {
@@ -198,10 +202,6 @@ export class DesktopTransport implements RokBotTransport {
       if (parsed) {
         handlers.onNotification(parsed, e.id);
       }
-    });
-
-    const unsubConn = this.bridge.host.onConnection((s) => {
-      handlers.onConnection?.(s);
     });
 
     const unsubAuth =

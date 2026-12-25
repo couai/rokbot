@@ -88,16 +88,20 @@ def generate_pbxproj() -> None:
     id_assets_ref = oid("file:Assets.xcassets")
     id_assets_build = oid("build:Assets.xcassets")
     id_info_plist_ref = oid("file:Info.plist")
+    id_privacy_ref = oid("file:PrivacyInfo.xcprivacy")
+    id_privacy_build = oid("build:PrivacyInfo.xcprivacy")
+    id_entitlements_ref = oid("file:RokBot.entitlements")
 
     file_refs = []
     build_files = [
         f"\t\t{id_assets_build} /* Assets.xcassets in Resources */ = {{isa = PBXBuildFile; fileRef = {id_assets_ref} /* Assets.xcassets */; }};",
+        f"\t\t{id_privacy_build} /* PrivacyInfo.xcprivacy in Resources */ = {{isa = PBXBuildFile; fileRef = {id_privacy_ref} /* PrivacyInfo.xcprivacy */; }};",
         f"\t\t{id_pkg_build} /* RokBotCore in Frameworks */ = {{isa = PBXBuildFile; productRef = {id_pkg_prod} /* RokBotCore */; }};",
     ]
     source_build_ids = []
     source_file_refs = []
-    resource_build_ids = [id_assets_build]
-    resource_file_refs = [id_assets_ref]
+    resource_build_ids = [id_assets_build, id_privacy_build]
+    resource_file_refs = [id_assets_ref, id_privacy_ref]
 
     for name in swift_files:
         fref = oid(f"file:src:{name}")
@@ -117,6 +121,8 @@ def generate_pbxproj() -> None:
 
     file_refs.append(f'\t\t{id_assets_ref} /* Assets.xcassets */ = {{isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = "App/Assets.xcassets"; sourceTree = "<group>"; }};')
     file_refs.append(f'\t\t{id_info_plist_ref} /* Info.plist */ = {{isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = "App/Info.plist"; sourceTree = "<group>"; }};')
+    file_refs.append(f'\t\t{id_privacy_ref} /* PrivacyInfo.xcprivacy */ = {{isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = "App/PrivacyInfo.xcprivacy"; sourceTree = "<group>"; }};')
+    file_refs.append(f'\t\t{id_entitlements_ref} /* RokBot.entitlements */ = {{isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = "App/RokBot.entitlements"; sourceTree = "<group>"; }};')
     file_refs.append(f'\t\t{id_app_product} /* RokBot.app */ = {{isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = RokBot.app; sourceTree = BUILT_PRODUCTS_DIR; }};')
 
     src_group_children = "\n".join(f"\t\t\t\t{fref} /* {name} */," for fref, name in source_file_refs)
@@ -161,6 +167,8 @@ def generate_pbxproj() -> None:
 \t\t\t\t{id_resources_group} /* Sounds */,
 \t\t\t\t{id_assets_ref} /* Assets.xcassets */,
 \t\t\t\t{id_info_plist_ref} /* Info.plist */,
+\t\t\t\t{id_privacy_ref} /* PrivacyInfo.xcprivacy */,
+\t\t\t\t{id_entitlements_ref} /* RokBot.entitlements */,
 \t\t\t\t{id_products_group} /* Products */,
 \t\t\t);
 \t\t\tsourceTree = "<group>";
@@ -310,6 +318,7 @@ def generate_pbxproj() -> None:
 \t\t\tisa = XCBuildConfiguration;
 \t\t\tbuildSettings = {{
 \t\t\t\tASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+\t\t\t\tCODE_SIGN_ENTITLEMENTS = App/RokBot.entitlements;
 \t\t\t\tCODE_SIGN_STYLE = Automatic;
 \t\t\t\tDEVELOPMENT_TEAM = 33R6USA42W;
 \t\t\t\tCURRENT_PROJECT_VERSION = {build_number};
@@ -333,6 +342,7 @@ def generate_pbxproj() -> None:
 \t\t\tisa = XCBuildConfiguration;
 \t\t\tbuildSettings = {{
 \t\t\t\tASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+\t\t\t\tCODE_SIGN_ENTITLEMENTS = App/RokBot.entitlements;
 \t\t\t\tCODE_SIGN_STYLE = Automatic;
 \t\t\t\tDEVELOPMENT_TEAM = 33R6USA42W;
 \t\t\t\tCURRENT_PROJECT_VERSION = {build_number};

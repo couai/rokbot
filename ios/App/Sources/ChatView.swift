@@ -5819,7 +5819,6 @@ private struct TranscriptRowView: View, Equatable {
                                 .padding(.vertical, 10)
                                 .background(userBg)
                                 .clipShape(userBubbleShape)
-                                .opacity(entry.localSendStatus == .sending ? 0.6 : 1.0)
                         }
                     }
 
@@ -5835,22 +5834,7 @@ private struct TranscriptRowView: View, Equatable {
                             .foregroundStyle(p.textMuted)
                     }
                     linkPreviewsSection(for: text)
-                    if entry.localSendStatus == .sending {
-                        HStack(spacing: 8) {
-                            Image(systemName: "clock")
-                                .font(.system(size: 11))
-                                .foregroundStyle(p.textMuted)
-                            Button {
-                                RokBotHaptics.tick()
-                                onCancelSending()
-                            } label: {
-                                Text(L10n.t("取消发送", "Cancel send"))
-                                    .font(.system(size: 11.5, weight: .medium))
-                                    .foregroundStyle(p.textSecondary)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    } else if entry.localSendStatus == .failed {
+                    if entry.localSendStatus == .failed {
                         Button(action: onRetryFailed) {
                             HStack(spacing: 4) {
                                 Image(systemName: "exclamationmark.triangle.fill")

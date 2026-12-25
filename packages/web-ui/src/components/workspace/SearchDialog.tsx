@@ -79,8 +79,11 @@ function highlightText(text: string, rawQuery: string): React.ReactNode {
  * `TranscriptList` paginates up to 12 older pages, scrolls centered, and pulses the entry.
  */
 export function jumpToTranscriptEntry(agentId: string, entryId?: string): void {
+  const ui = useUiStore.getState();
+  ui.closeWorkbench();
+  ui.closeAgentExchange();
   useRosterStore.getState().selectAgent(agentId);
-  useUiStore.getState().setPendingJumpEntryId(entryId ?? null);
+  ui.setPendingJumpEntryId(entryId ?? null);
 }
 
 function normalizeMessageHits(raw: {

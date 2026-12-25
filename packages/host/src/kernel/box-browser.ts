@@ -53,9 +53,56 @@ import time
 import urllib.parse
 import urllib.request
 
-CDP_HTTP = "http://127.0.0.1:9222"
-PROFILE_DIR = "/home/box/.config/chromium-box/disp-1"
-ACTIVE_TAB_FILE = "/tmp/rokbot-browser-active-tab"
+def _parse_display_num():
+    raw = str(os.environ.get("DISPLAY") or ":1").strip()
+    if raw.startswith(":"):
+        raw = raw[1:]
+    raw = raw.split(".", 1)[0]
+    try:
+        n = int(raw)
+        return n if n >= 0 else 1
+    except Exception:
+        return 1
+
+DISP_NUM = _parse_display_num()
+CDP_PORT = int(os.environ.get("CHROMIUM_CDP_PORT") or (9221 + DISP_NUM))
+CDP_HTTP = f"http://127.0.0.1:{CDP_PORT}"
+PROFILE_DIR = f"/home/box/.config/chromium-box/disp-{DISP_NUM}"
+ACTIVE_TAB_FILE = f"/tmp/rokbot-browser-active-tab-{DISP_NUM}"
+STEALTH_STATE_PATH = "/run/boxd/stealth-state.json"
+
+def apply_stealth_state(ws):
+    try:
+        with open(STEALTH_STATE_PATH, "r", encoding="utf-8") as f:
+            st = json.load(f)
+    except Exception:
+        return
+    if not isinstance(st, dict) or st.get("enabled") is False:
+        return
+    ua = st.get("userAgentOverride")
+    if isinstance(ua, dict) and ua.get("userAgent"):
+        try:
+            ws.call("Emulation.setUserAgentOverride", ua, timeout=4.0)
+        except Exception:
+            pass
+    tz = st.get("timezone")
+    if isinstance(tz, str) and tz:
+        try:
+            ws.call("Emulation.setTimezoneOverride", {"timezoneId": tz}, timeout=4.0)
+        except Exception:
+            pass
+    loc = st.get("locale")
+    if isinstance(loc, str) and loc:
+        try:
+            ws.call("Emulation.setLocaleOverride", {"locale": loc}, timeout=4.0)
+        except Exception:
+            pass
+    hc = st.get("hardwareConcurrency")
+    if isinstance(hc, int) and hc >= 2:
+        try:
+            ws.call("Emulation.setHardwareConcurrencyOverride", {"hardwareConcurrency": hc}, timeout=4.0)
+        except Exception:
+            pass
 
 def http_json(path, method="GET", timeout=3.0):
     req = urllib.request.Request(CDP_HTTP + path, method=method)
@@ -81,10 +128,10 @@ def ensure_browser():
         except Exception:
             pass
     env = os.environ.copy()
-    env.setdefault("DISPLAY", ":1")
-    env["CHROMIUM_CDP_PORT"] = "9222"
+    env.setdefault("DISPLAY", f":{DISP_NUM}")
+    env["CHROMIUM_CDP_PORT"] = str(CDP_PORT)
     os.makedirs(PROFILE_DIR, exist_ok=True)
-    log_f = open("/tmp/chromium-cdp.log", "ab")
+    log_f = open(f"/tmp/chromium-cdp-{DISP_NUM}.log", "ab")
     subprocess.Popen(
         ["/usr/local/bin/chromium-box", "about:blank"],
         env=env,
@@ -98,7 +145,7 @@ def ensure_browser():
         if cdp_ready():
             return
         time.sleep(0.25)
-    raise RuntimeError("Chromium CDP did not start on 127.0.0.1:9222 within 10s")
+    raise RuntimeError(f"Chromium CDP did not start on 127.0.0.1:{CDP_PORT} within 10s")
 
 def read_active_tab_id():
     try:
@@ -421,9 +468,9 @@ def main():
     ws = MiniWS(ws_url, timeout=25.0)
     try:
         ws.call("Page.enable")
-        ws.call("Runtime.enable")
 
         if op == "console":
+            ws.call("Runtime.enable")
             ws.call("Log.enable")
             ws.call("Network.enable")
             if args.get("reload"):
@@ -465,6 +512,7 @@ def main():
             return
 
         if op == "navigate":
+            apply_stealth_state(ws)
             nav_action = (args.get("action") or "goto").lower()
             wait_ms = int(args.get("waitMs") or 600)
             if nav_action == "goto":
@@ -569,39 +617,91 @@ def main():
                 res = ws.eval_js(f"""(() => {{
                   const el = document.querySelector({sel_js});
                   if (!el) return {{ found: false }};
-                  el.scrollIntoView({{ block: 'center', behavior: 'instant' }});
-                  el.click();
-                  return {{ found: true, tag: el.tagName.toLowerCase(), text: (el.innerText || '').trim().slice(0, 80) }};
+                  el.scrollIntoView({{ block: 'center', inline: 'center', behavior: 'instant' }});
+                  const r = el.getBoundingClientRect();
+                  const cx = Math.round(r.left + r.width / 2);
+                  const cy = Math.round(r.top + r.height / 2);
+                  const visible = r.width > 0 && r.height > 0 && cx >= 0 && cy >= 0 && cx <= window.innerWidth && cy <= window.innerHeight;
+                  return {{
+                    found: true,
+                    visible,
+                    cx,
+                    cy,
+                    tag: el.tagName.toLowerCase(),
+                    text: (el.innerText || '').trim().slice(0, 80)
+                  }};
                 }})()""")
                 if not res.get("found"):
                     raise RuntimeError(f"Element not found for {selector}")
+                used_trusted = False
+                if res.get("visible"):
+                    cx, cy = res.get("cx"), res.get("cy")
+                    try:
+                        ws.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": cx, "y": cy})
+                        ws.call("Input.dispatchMouseEvent", {"type": "mousePressed", "x": cx, "y": cy, "button": "left", "clickCount": 1})
+                        ws.call("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": cx, "y": cy, "button": "left", "clickCount": 1})
+                        used_trusted = True
+                    except Exception:
+                        used_trusted = False
+                if not used_trusted:
+                    ws.eval_js(f"document.querySelector({sel_js})?.click()")
                 time.sleep(min(int(args.get("waitMs") or 400), 5000) / 1000.0)
                 info = ws.eval_js("({url: location.href, title: document.title || ''})")
-                print(json.dumps({"ok": True, "action": act, "detail": f"clicked {res.get('tag')} {res.get('text', '')}".strip(), **info}, ensure_ascii=False))
+                print(json.dumps({"ok": True, "action": act, "trusted": used_trusted, "detail": f"clicked {res.get('tag')} {res.get('text', '')}".strip(), **info}, ensure_ascii=False))
                 return
             if act == "type":
-                text_js = json.dumps(str(args.get("text") or ""))
-                clear_js = "true" if args.get("clear", True) else "false"
+                raw_text = str(args.get("text") or "")
+                text_js = json.dumps(raw_text)
+                clear_val = bool(args.get("clear", True))
+                clear_js = "true" if clear_val else "false"
                 res = ws.eval_js(f"""(() => {{
                   const el = document.querySelector({sel_js});
                   if (!el) return {{ found: false }};
                   el.scrollIntoView({{ block: 'center', behavior: 'instant' }});
                   el.focus();
-                  if (el.isContentEditable) {{
-                    if ({clear_js}) el.innerText = '';
-                    el.innerText += {text_js};
-                  }} else {{
-                    if ({clear_js}) el.value = '';
-                    el.value += {text_js};
+                  if ({clear_js}) {{
+                    if (el.isContentEditable) {{
+                      const sel = window.getSelection();
+                      if (sel) {{
+                        sel.selectAllChildren(el);
+                        sel.deleteFromDocument();
+                      }}
+                    }} else if (typeof el.select === 'function') {{
+                      el.select();
+                    }} else if ('value' in el) {{
+                      el.value = '';
+                    }}
                   }}
-                  el.dispatchEvent(new Event('input', {{ bubbles: true }}));
-                  el.dispatchEvent(new Event('change', {{ bubbles: true }}));
-                  return {{ found: true, tag: el.tagName.toLowerCase() }};
+                  return {{ found: true, tag: el.tagName.toLowerCase(), isContentEditable: Boolean(el.isContentEditable) }};
                 }})()""")
                 if not res.get("found"):
                     raise RuntimeError(f"Element not found for {selector}")
+                used_trusted = False
+                try:
+                    if clear_val:
+                        ws.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Backspace", "code": "Backspace", "windowsVirtualKeyCode": 8})
+                        ws.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Backspace", "code": "Backspace", "windowsVirtualKeyCode": 8})
+                    if raw_text:
+                        ws.call("Input.insertText", {"text": raw_text})
+                    used_trusted = True
+                except Exception:
+                    used_trusted = False
+                if not used_trusted:
+                    ws.eval_js(f"""(() => {{
+                      const el = document.querySelector({sel_js});
+                      if (!el) return;
+                      if (el.isContentEditable) {{
+                        if ({clear_js}) el.innerText = '';
+                        el.innerText += {text_js};
+                      }} else {{
+                        if ({clear_js}) el.value = '';
+                        el.value += {text_js};
+                      }}
+                      el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                      el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                    }})()""")
                 info = ws.eval_js("({url: location.href, title: document.title || ''})")
-                print(json.dumps({"ok": True, "action": act, "detail": f"typed into {res.get('tag')}", **info}, ensure_ascii=False))
+                print(json.dumps({"ok": True, "action": act, "trusted": used_trusted, "detail": f"typed into {res.get('tag')}", **info}, ensure_ascii=False))
                 return
             if act == "select":
                 val_js = json.dumps(str(args.get("value") if args.get("value") is not None else args.get("text") or ""))

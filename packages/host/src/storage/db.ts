@@ -429,6 +429,16 @@ export class HostDatabase {
   readonly snapshotEpoch: number = Date.now();
   private snapshotSeqCounter = 0;
   onTaskCompleted?: (agentId: string, task: { id: string; title: string; status: string }) => void;
+  getLiveWorkersForAgent?: (agentId: string) => Array<{
+    kind: string;
+    workId: string;
+    title: string;
+    status: string;
+    elapsedMs: number;
+    toolCallCount: number;
+    lastActivity: string;
+    stalled: boolean;
+  }>;
 
   constructor(dataDir: string) {
     this.dataDir = path.resolve(dataDir);
@@ -996,7 +1006,21 @@ export class HostDatabase {
   toAgentSummary(rec: AgentRecord, slimAvatar = false): AgentSummary {
     const tail = this.getTranscriptTail(rec.id, undefined, 48).entries;
     const chatEntries = tail.filter(isChatEntry);
-    const newestChat = chatEntries.length > 0 ? chatEntries[chatEntries.length - 1]! : null;
+    let newestChat = chatEntries.length > 0 ? chatEntries[chatEntries.length - 1]! : null;
+    if (!newestChat) {
+      const fallbackRow = this.db
+        .prepare(
+          `SELECT payload_json FROM transcript_entries
+           WHERE agent_id = ? AND branched = 0
+             AND kind IN ('message', 'send-message', 'agent-message', 'user-attachment', 'voice-call', 'voice-call-receipt')
+           ORDER BY seq DESC LIMIT 1`,
+        )
+        .get(rec.id) as { payload_json: string } | undefined;
+      if (fallbackRow) {
+        const parsed = safeJsonParse<TolerantTranscriptEntry | null>(fallbackRow.payload_json, null);
+        if (parsed && isChatEntry(parsed)) newestChat = parsed;
+      }
+    }
     const newestAny = tail.length > 0 ? tail[tail.length - 1]! : null;
 
     let lastEntry: LastEntry | null = null;
@@ -1081,6 +1105,38 @@ export class HostDatabase {
     const pendingAction = derivePendingAction(tail, Date.now());
     const memberIds = rec.isGroup ? this.getGroupMemberIds(rec.id) : [];
 
+    let activeProgress = rec.activeProgress;
+    if (activeProgress && typeof activeProgress === 'object') {
+      const ap = activeProgress as Record<string, unknown>;
+      const storedWorkers =
+        typeof ap.runningWorkers === 'number' && Number.isFinite(ap.runningWorkers)
+          ? ap.runningWorkers
+          : 0;
+      const liveWorkers = this.getLiveWorkersForAgent
+        ? this.getLiveWorkersForAgent(rec.id).length
+        : storedWorkers;
+      if (!rec.isRunning && liveWorkers === 0 && (ap.phase === 'working' || storedWorkers > 0)) {
+        const open = Number(ap.open ?? 0);
+        const blocked = Number(ap.blocked ?? 0);
+        const total = Number(ap.total ?? 0);
+        if (total <= 0 && open <= 0 && blocked <= 0) {
+          activeProgress = null;
+        } else {
+          activeProgress = {
+            ...ap,
+            phase: blocked > 0 ? 'blocked' : open > 0 ? 'waiting' : 'idle',
+            runningWorkers: 0,
+          };
+        }
+      } else if (this.getLiveWorkersForAgent && liveWorkers !== storedWorkers) {
+        activeProgress = {
+          ...ap,
+          runningWorkers: liveWorkers,
+          ...(liveWorkers > 0 && ap.phase !== 'blocked' ? { phase: 'working' } : {}),
+        };
+      }
+    }
+
     return {
       id: rec.id,
       name: rec.name,
@@ -1118,7 +1174,7 @@ export class HostDatabase {
       lastActivityAt: rec.lastActivityAtMs || rec.updatedAtMs,
       awaitingUserResponse: rec.awaitingUserResponse,
       pendingAction,
-      activeProgress: rec.activeProgress,
+      activeProgress,
       notificationsEnabled: rec.notificationsEnabled,
       notifyOnUpdatesEnabled: rec.notifyOnUpdatesEnabled,
       isHiddenFromSidebar: rec.isHiddenFromSidebar,
@@ -1359,6 +1415,121 @@ export class HostDatabase {
     sliced.reverse(); // ascending by seq
     const entries = sliced.map((r) => JSON.parse(r.payload_json) as TolerantTranscriptEntry);
     const nextBeforeSeq = hasMore && entries.length > 0 ? entries[0]!.seq : undefined;
+    return nextBeforeSeq !== undefined ? { entries, nextBeforeSeq } : { entries };
+  }
+
+  getTranscriptWindowForDisplay(
+    agentId: string,
+    beforeSeq?: number,
+    limit = 80,
+  ): { entries: TolerantTranscriptEntry[]; nextBeforeSeq?: number } {
+    const capped = Math.max(1, Math.min(500, limit));
+    const hasBefore = beforeSeq !== undefined;
+    const visWhere =
+      "kind NOT IN ('reasoning', 'thinking', 'tool-call', 'tool-result', 'turn-started', 'turn-ended') OR (kind = 'turn-ended' AND payload_json LIKE '%\"status\":\"error\"%')";
+
+    const visibleSeqRows = hasBefore
+      ? (this.db
+          .prepare(
+            `SELECT seq FROM transcript_entries WHERE agent_id = ? AND seq < ? AND (${visWhere}) ORDER BY seq DESC LIMIT ?`,
+          )
+          .all(agentId, beforeSeq, capped + 1) as { seq: number }[])
+      : (this.db
+          .prepare(
+            `SELECT seq FROM transcript_entries WHERE agent_id = ? AND (${visWhere}) ORDER BY seq DESC LIMIT ?`,
+          )
+          .all(agentId, capped + 1) as { seq: number }[]);
+
+    if (visibleSeqRows.length === 0) {
+      return this.getTranscriptTail(agentId, beforeSeq, Math.min(40, capped));
+    }
+
+    const hasMore = visibleSeqRows.length > capped;
+    const keptRows = hasMore ? visibleSeqRows.slice(0, capped) : visibleSeqRows;
+    const minVisibleSeq = keptRows[keptRows.length - 1]!.seq;
+    const nextBeforeSeq = hasMore ? minVisibleSeq : undefined;
+
+    const rangeRows = hasBefore
+      ? (this.db
+          .prepare(
+            "SELECT seq, kind, payload_json FROM transcript_entries WHERE agent_id = ? AND seq >= ? AND seq < ? AND kind NOT IN ('reasoning', 'thinking') ORDER BY seq ASC",
+          )
+          .all(agentId, minVisibleSeq, beforeSeq) as { seq: number; kind: string; payload_json: string }[])
+      : (this.db
+          .prepare(
+            "SELECT seq, kind, payload_json FROM transcript_entries WHERE agent_id = ? AND seq >= ? AND kind NOT IN ('reasoning', 'thinking') ORDER BY seq ASC",
+          )
+          .all(agentId, minVisibleSeq) as { seq: number; kind: string; payload_json: string }[]);
+
+    // Keep latest turn's turn-started / turn-ended when loading newest window so active/error indicators stay accurate.
+    let latestTurnRowSeq: number | null = null;
+    if (!hasBefore) {
+      for (let i = rangeRows.length - 1; i >= 0; i -= 1) {
+        if (rangeRows[i]!.kind === 'turn-started' || rangeRows[i]!.kind === 'turn-ended') {
+          latestTurnRowSeq = rangeRows[i]!.seq;
+          break;
+        }
+      }
+    }
+
+    // Collect screenshot-bearing tool-results (and their paired tool-calls) + up to newest 16 tool rows on initial window.
+    const includeToolSeqs = new Set<number>();
+    const screenshotCallIds = new Set<string>();
+    const toolRows: { seq: number; kind: string; payload_json: string }[] = [];
+    for (const r of rangeRows) {
+      if (r.kind === 'tool-call' || r.kind === 'tool-result') {
+        toolRows.push(r);
+        if (
+          r.kind === 'tool-result' &&
+          (r.payload_json.includes('screenshotUrl') ||
+            r.payload_json.includes('imageUrl') ||
+            r.payload_json.includes('screenshotPath'))
+        ) {
+          includeToolSeqs.add(r.seq);
+          const parsed = safeJsonParse<Record<string, unknown> | null>(r.payload_json, null);
+          const callId =
+            typeof parsed?.toolCallId === 'string'
+              ? parsed.toolCallId
+              : typeof parsed?.callId === 'string'
+                ? parsed.callId
+                : '';
+          if (callId) screenshotCallIds.add(callId);
+        }
+      }
+    }
+    if (screenshotCallIds.size > 0) {
+      for (const r of toolRows) {
+        if (r.kind !== 'tool-call') continue;
+        const parsed = safeJsonParse<Record<string, unknown> | null>(r.payload_json, null);
+        const callId =
+          typeof parsed?.toolCallId === 'string'
+            ? parsed.toolCallId
+            : typeof parsed?.callId === 'string'
+              ? parsed.callId
+              : '';
+        if (callId && screenshotCallIds.has(callId)) includeToolSeqs.add(r.seq);
+      }
+    }
+    if (!hasBefore) {
+      const start = Math.max(0, toolRows.length - 16);
+      for (let i = start; i < toolRows.length; i += 1) {
+        includeToolSeqs.add(toolRows[i]!.seq);
+      }
+    }
+
+    const entries: TolerantTranscriptEntry[] = [];
+    for (const r of rangeRows) {
+      if (r.kind === 'tool-call' || r.kind === 'tool-result') {
+        if (!includeToolSeqs.has(r.seq)) continue;
+      } else if (r.kind === 'turn-started') {
+        if (r.seq !== latestTurnRowSeq) continue;
+      } else if (r.kind === 'turn-ended') {
+        const isErr = r.payload_json.includes('"status":"error"');
+        if (!isErr && r.seq !== latestTurnRowSeq) continue;
+      }
+      entries.push(JSON.parse(r.payload_json) as TolerantTranscriptEntry);
+    }
+
     return nextBeforeSeq !== undefined ? { entries, nextBeforeSeq } : { entries };
   }
 
@@ -1630,17 +1801,20 @@ export class HostDatabase {
     const blocked = tasks.filter((t) => t.status === 'for_review').length;
     const open = tasks.filter((t) => t.status === 'queued' || t.status === 'in_progress' || t.status === 'for_review').length;
     const total = done + open;
-    const runningWorkers = 0;
+    const liveWorkers = this.getLiveWorkersForAgent?.(agentId) ?? [];
+    const runningWorkers = liveWorkers.length;
     const phase: 'idle' | 'waiting' | 'working' | 'blocked' =
       blocked > 0 ? 'blocked' : agent.isRunning || runningWorkers > 0 ? 'working' : open > 0 ? 'waiting' : 'idle';
     const summary =
       total > 0
         ? `${done}/${total} tasks done${blocked > 0 ? ` (${blocked} for review)` : ''}`
-        : agent.isRunning
-          ? 'Working'
-          : 'Idle';
+        : runningWorkers > 0
+          ? `${runningWorkers} background worker${runningWorkers > 1 ? 's' : ''} running`
+          : agent.isRunning
+            ? 'Working'
+            : 'Idle';
     const activeProgress =
-      total > 0 || agent.isRunning
+      total > 0 || agent.isRunning || runningWorkers > 0
         ? { summary, phase, done, total, open, blocked, runningWorkers }
         : null;
     this.updateAgentFields(agentId, { activeProgress });
@@ -1652,6 +1826,7 @@ export class HostDatabase {
     if (!agent) return null;
     const tasks = this.listAgentTasks(agentId);
     const activeProgress = this.recomputeActiveProgress(agentId);
+    const workers = this.getLiveWorkersForAgent?.(agentId) ?? [];
     const activity = tasks.slice(0, 10).map((t) => ({
       kind: 'task',
       label: `${t.title} (${t.status})`,
@@ -1663,16 +1838,7 @@ export class HostDatabase {
       isRunning: agent.isRunning,
       activeProgress,
       tasks,
-      workers: [] as {
-        kind: string;
-        workId: string;
-        title: string;
-        status: string;
-        elapsedMs: number;
-        toolCallCount: number;
-        lastActivity: string;
-        stalled: boolean;
-      }[],
+      workers,
       activity,
     };
   }
@@ -1684,8 +1850,17 @@ export class HostDatabase {
       const tasks = this.listAgentTasks(ag.id);
       const openTaskCount = tasks.filter((t) => t.status === 'queued' || t.status === 'in_progress' || t.status === 'for_review').length;
       const blockedTaskCount = tasks.filter((t) => t.status === 'for_review').length;
-      const activeProgress = tasks.length > 0 || ag.isRunning ? this.recomputeActiveProgress(ag.id) : ag.activeProgress;
-      if (ag.isRunning || tasks.length > 0 || activeProgress) {
+      const runningWorkerCount = (this.getLiveWorkersForAgent?.(ag.id) ?? []).length;
+      const hasStaleWorking = Boolean(
+        ag.activeProgress &&
+          typeof ag.activeProgress === 'object' &&
+          (ag.activeProgress as { phase?: unknown }).phase === 'working',
+      );
+      const activeProgress =
+        tasks.length > 0 || ag.isRunning || runningWorkerCount > 0 || hasStaleWorking
+          ? this.recomputeActiveProgress(ag.id)
+          : ag.activeProgress;
+      if (ag.isRunning || tasks.length > 0 || runningWorkerCount > 0 || activeProgress) {
         items.push({
           agentId: ag.id,
           name: ag.name,
@@ -1693,7 +1868,7 @@ export class HostDatabase {
           isGroup: ag.isGroup,
           openTaskCount,
           blockedTaskCount,
-          runningWorkerCount: 0,
+          runningWorkerCount,
           activeProgress: activeProgress ?? null,
         });
       }
@@ -1718,13 +1893,24 @@ export class HostDatabase {
     const now = Date.now();
     const op = String(payload.op ?? '');
     const findTask = () => {
-      if (payload.id) {
-        const r = this.db.prepare('SELECT * FROM agent_tasks WHERE agent_id = ? AND id = ?').get(agentId, payload.id) as Record<string, unknown> | undefined;
-        if (r) return r;
-      }
-      if (payload.key) {
-        const r = this.db.prepare('SELECT * FROM agent_tasks WHERE agent_id = ? AND (task_key = ? OR id = ?)').get(agentId, payload.key, payload.key) as Record<string, unknown> | undefined;
-        if (r) return r;
+      const candidates: string[] = [];
+      const rawId = typeof payload.id === 'string' ? payload.id.trim() : '';
+      const rawKey = typeof payload.key === 'string' ? payload.key.trim() : '';
+      if (rawId) candidates.push(rawId);
+      if (rawKey && rawKey !== rawId) candidates.push(rawKey);
+      for (const cand of candidates) {
+        const exact = this.db
+          .prepare('SELECT * FROM agent_tasks WHERE agent_id = ? AND (id = ? OR task_key = ?) LIMIT 1')
+          .get(agentId, cand, cand) as Record<string, unknown> | undefined;
+        if (exact) return exact;
+        const prefixed = this.db
+          .prepare('SELECT * FROM agent_tasks WHERE agent_id = ? AND id = ? LIMIT 1')
+          .get(agentId, `${agentId}:${cand}`) as Record<string, unknown> | undefined;
+        if (prefixed) return prefixed;
+        const ciKey = this.db
+          .prepare('SELECT * FROM agent_tasks WHERE agent_id = ? AND LOWER(task_key) = LOWER(?) LIMIT 1')
+          .get(agentId, cand) as Record<string, unknown> | undefined;
+        if (ciKey) return ciKey;
       }
       return undefined;
     };
@@ -2198,6 +2384,8 @@ export class HostDatabase {
   /* ----------------------------- Usage Ledger ---------------------------- */
 
   recordUsage(entry: {
+    id?: string;
+    createdAtMs?: number;
     userId: string;
     agentId: string;
     providerId: string;
@@ -2215,11 +2403,14 @@ export class HostDatabase {
     generationMs?: number;
     costUsd?: number;
   }): void {
-    const id = uuid();
-    const now = Date.now();
+    const id = entry.id || uuid();
+    const createdAtMs =
+      typeof entry.createdAtMs === 'number' && Number.isFinite(entry.createdAtMs)
+        ? Math.floor(entry.createdAtMs)
+        : Date.now();
     this.db
       .prepare(
-        `INSERT INTO usage_ledger
+        `INSERT OR IGNORE INTO usage_ledger
          (id, user_id, agent_id, provider_id, profile_id, model, kind, status, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, ttft_ms, generation_ms, created_at_ms)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
@@ -2239,12 +2430,12 @@ export class HostDatabase {
         entry.reasoning ?? 0,
         entry.ttftMs ?? null,
         entry.generationMs ?? null,
-        now,
+        createdAtMs,
       );
 
     this.db
       .prepare(
-        `INSERT INTO token_usage_events
+        `INSERT OR IGNORE INTO token_usage_events
          (id, user_id, agent_id, provider_id, profile_id, model, kind, status, input_tokens, output_tokens, cached_tokens, reasoning_tokens, latency_ms, ttft_ms, generation_ms, cost_usd, created_at_ms)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
@@ -2265,7 +2456,7 @@ export class HostDatabase {
         entry.ttftMs ?? null,
         entry.generationMs ?? null,
         entry.costUsd ?? null,
-        now,
+        createdAtMs,
       );
   }
 

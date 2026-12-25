@@ -46,11 +46,11 @@
       },
       {
         "@type": "VideoObject",
-        "name": "RokBot 1080p 旗舰发布片（中文版 · 《RokBot · 你的私有全能 AI 团队》）",
-        "description": "2 分 16 秒 Apple / Linear 发布会风格实录宣传片（中文配音、BGM、UI 音效与中文字幕），完整覆盖双端同步、Tailcat 扫码、Markdown 记忆与上下文压缩、群聊协作抽屉、交互式表单与 Canvas、VMPrint 矢量 PDF、Oasis/boxd/CUA 三级操控、手机远程审批、Vault 保险箱、Plugin Platform v2、编码工作台与 AGY Remote、OAuth 多模型路由、Bento Grid 全景总览与 npx rokbot 一行部署。",
-        "thumbnailUrl": "https://rokbot.cosfoc.com/img/intro-poster-zh.png?v=0.1.25-keynote2",
-        "contentUrl": "https://rokbot.cosfoc.com/media/rokbot-intro-zh.mp4?v=0.1.25-keynote2",
-        "duration": "PT2M16S",
+        "name": "RokBot 产品宣传片（中文版）",
+        "description": "91 秒亮色发布会风格产品宣传片，以一次新版本发布为主线，展示 RokBot 在电脑和手机上的完整协作体验。",
+        "thumbnailUrl": "https://rokbot.cosfoc.com/img/intro-poster-zh.png?v=0.1.25-studio2",
+        "contentUrl": "https://rokbot.cosfoc.com/media/rokbot-intro-zh.mp4?v=0.1.25-studio2",
+        "duration": "PT1M31S",
         "inLanguage": "zh-CN"
       }
     ]
@@ -278,18 +278,18 @@
       <div class="container">
         <div class="section-head reveal">
           <h2>1080p 产品宣传片</h2>
-          <p>2 分 16 秒科技产品发布会风格中文宣传片（《RokBot · 你的私有全能 AI 团队》· 配音、BGM、UI 音效与中文字幕），真实 Electron 桌面端与安卓实机录制，四幕 + Bento Grid 完整展示跨端协作、Canvas、VMPrint、Oasis/boxd/CUA、安全审批、插件与 AGY Remote、OAuth 多模型路由和一行命令部署。</p>
+          <p>用一次真实的新版本发布日，直观体验 RokBot 如何陪你在电脑和手机上协同完成工作。</p>
         </div>
         <div class="video-box reveal" id="videoBox">
-          <img src="/img/intro-poster-zh.png?v=0.1.25-keynote2" alt="RokBot 中文 1080p 旗舰发布片封面" />
+          <img src="/img/intro-poster-zh.png?v=0.1.25-studio2" alt="RokBot 中文产品宣传片封面" />
           <button class="video-play-btn" id="videoPlayBtn" type="button"
-            data-video-src="/media/rokbot-intro-zh.mp4?v=0.1.25-keynote2"
-            data-video-poster="/img/intro-poster-zh.png?v=0.1.25-keynote2"
+            data-video-src="/media/rokbot-intro-zh.mp4?v=0.1.25-studio2"
+            data-video-poster="/img/intro-poster-zh.png?v=0.1.25-studio2"
             aria-label="播放宣传片">
             <span class="play-circle">
               <svg width="26" height="26" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>
             </span>
-            <span class="play-label">播放 1080p 中文旗舰发布片 (2:16)</span>
+            <span class="play-label">播放产品宣传片 (1:31)</span>
           </button>
         </div>
       </div>
@@ -364,11 +364,11 @@
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="7" y="2" width="10" height="20" rx="2.5"/><path d="M11 18h2"/></svg>
               <div><h3>iOS</h3><div class="dl-ver" data-dl-ver="ios">v0.1.49 · 9.1 MB</div></div>
             </div>
-            <span class="dl-status-pill is-testflight">TestFlight 即将开启</span>
-            <p class="dl-desc">原生 SwiftUI 客户端（<code>dev.rokbot.app</code>）。iOS TestFlight 公测即将开启，敬请期待；现阶段已提供签名 IPA 安装包，可通过 AltStore、Sideloadly 或开发者证书安装。</p>
+            <span class="dl-status-pill is-online">TestFlight 公测已开启</span>
+            <p class="dl-desc">原生 SwiftUI 客户端（<code>dev.rokbot.app</code>）。支持通过官方 <strong>TestFlight</strong> 一键加入公测并自动获取更新；也提供签名 IPA 安装包，可通过 AltStore、Sideloadly 或开发者证书安装。</p>
             <div class="dl-actions">
-              <a class="btn btn-primary btn-sm" data-dl-link="ios" href="https://updates.rokbot.cosfoc.com/releases/ios/v0.1.49/RokBot-ios-v0.1.49-signed.ipa">下载签名 IPA</a>
-              <span class="btn btn-sm btn-pill-disabled">TestFlight 即将开启</span>
+              <a class="btn btn-primary btn-sm" href="https://testflight.apple.com/join/fkxkCeAz" target="_blank" rel="noopener">加入 TestFlight 公测</a>
+              <a class="btn btn-secondary btn-sm" data-dl-link="ios" href="https://updates.rokbot.cosfoc.com/releases/ios/v0.1.49/RokBot-ios-v0.1.49-signed.ipa">下载签名 IPA</a>
             </div>
           </article>
 
@@ -515,8 +515,8 @@ pnpm --filter @rokbot/desktop build</code></pre>
             <p>桌面端、Android 与 iOS 均已内置 Tailcat 远程连接能力。登录时默认启用 Tailcat 连接尝试，无需端口映射或自建复杂 VPN 即可加密直连私有 Host。</p>
           </details>
           <details class="faq-item">
-            <summary>iOS TestFlight 什么时候开启？</summary>
-            <p>iOS 原生 SwiftUI 客户端（<code>dev.rokbot.app</code>）正在准备开启 <strong>TestFlight 公测</strong>，很快会在这里和 GitHub Releases 公布邀请链接。目前你可以先下载上方提供的签名 IPA 安装包试用。</p>
+            <summary>如何加入 iOS TestFlight 公测？</summary>
+            <p>点击 <a href="https://testflight.apple.com/join/fkxkCeAz" target="_blank" rel="noopener">TestFlight 公测邀请链接</a>（<code>dev.rokbot.app</code>）即可在 iPhone / iPad 上直接安装并接收自动更新；如偏好离线安装，也可下载上方提供的签名 IPA 安装包通过 AltStore、Sideloadly 或个人开发者证书侧载。</p>
           </details>
           <details class="faq-item">
             <summary>支持哪些开源许可与商用方式？</summary>

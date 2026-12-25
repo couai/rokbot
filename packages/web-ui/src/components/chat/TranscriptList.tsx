@@ -87,6 +87,86 @@ export function computeVirtuosoItemKey(index: number, item: VirtuosoRowItem): st
   return item.id;
 }
 
+export function findJumpTargetInTranscript(
+  renderItems: ReadonlyArray<VirtuosoRowItem>,
+  entries: ReadonlyArray<TolerantTranscriptEntry>,
+  targetId: string,
+): { index: number; highlightId: string } | null {
+  if (!targetId) return null;
+
+  for (let i = 0; i < renderItems.length; i += 1) {
+    const r = renderItems[i]!;
+    if (r.kind === 'entry' && r.entry.id === targetId) {
+      return { index: i, highlightId: targetId };
+    }
+    if (r.kind === 'tool-media' && r.id === targetId) {
+      return { index: i, highlightId: targetId };
+    }
+    if (r.kind === 'agent-comm-group' && (r.id === targetId || r.entries.some((e) => e.id === targetId))) {
+      return { index: i, highlightId: targetId };
+    }
+    if (r.kind === 'approval-stack' && r.approvals.some((a) => a.id === targetId)) {
+      return { index: i, highlightId: targetId };
+    }
+  }
+
+  const rawIdx = entries.findIndex((e) => e.id === targetId);
+  if (rawIdx < 0) return null;
+
+  const rawEntry = entries[rawIdx] as {
+    kind?: string;
+    toolCallId?: string;
+    callId?: string;
+  };
+  if (rawEntry.kind === 'tool-result') {
+    const tcKey = rawEntry.toolCallId ?? rawEntry.callId;
+    if (tcKey) {
+      const mediaIdx = renderItems.findIndex(
+        (r) =>
+          (r.kind === 'tool-media' && r.id === tcKey) ||
+          (r.kind === 'entry' && r.entry.id === tcKey),
+      );
+      if (mediaIdx >= 0) {
+        const matched = renderItems[mediaIdx]!;
+        const hid = matched.kind === 'entry' ? (matched.entry.id ?? tcKey) : matched.id;
+        return { index: mediaIdx, highlightId: hid };
+      }
+    }
+  }
+
+  const entryIdToRender = new Map<string, { index: number; highlightId: string }>();
+  for (let i = 0; i < renderItems.length; i += 1) {
+    const r = renderItems[i]!;
+    if (r.kind === 'entry' && r.entry.id) {
+      entryIdToRender.set(r.entry.id, { index: i, highlightId: r.entry.id });
+    } else if (r.kind === 'tool-media') {
+      entryIdToRender.set(r.id, { index: i, highlightId: r.id });
+    } else if (r.kind === 'agent-comm-group') {
+      entryIdToRender.set(r.id, { index: i, highlightId: r.id });
+      for (const sub of r.entries) {
+        if (sub.id) entryIdToRender.set(sub.id, { index: i, highlightId: sub.id });
+      }
+    } else if (r.kind === 'approval-stack') {
+      for (const app of r.approvals) {
+        if (app.id) entryIdToRender.set(app.id, { index: i, highlightId: app.id });
+      }
+    }
+  }
+
+  for (let offset = 1; offset < entries.length; offset += 1) {
+    const forward = entries[rawIdx + offset];
+    if (forward?.id && entryIdToRender.has(forward.id)) {
+      return entryIdToRender.get(forward.id)!;
+    }
+    const backward = entries[rawIdx - offset];
+    if (backward?.id && entryIdToRender.has(backward.id)) {
+      return entryIdToRender.get(backward.id)!;
+    }
+  }
+
+  return null;
+}
+
 /**
  * Inserts a `"queued"` divider row immediately before the first queued optimistic message.
  */
@@ -241,9 +321,13 @@ export const TranscriptList: React.FC<TranscriptListProps> = ({
   const hasEntriesBucket = useChatStore((s) =>
     Object.prototype.hasOwnProperty.call(s.entriesByAgent, agentId),
   );
+  const hasNextBeforeKey = useChatStore((s) =>
+    Object.prototype.hasOwnProperty.call(s.nextBeforeSeqByAgent, agentId),
+  );
   const entries = useChatStore((s) => s.entriesByAgent[agentId] ?? EMPTY_ENTRIES);
   const nextBeforeSeq = useChatStore((s) => s.nextBeforeSeqByAgent[agentId] ?? null);
   const loadingInitial = useChatStore((s) => s.loadingInitialByAgent[agentId] ?? false);
+  const openingWindow = useChatStore((s) => s.openingWindowByAgent[agentId] ?? false);
   const loadingOlder = useChatStore((s) => s.loadingOlderByAgent[agentId] ?? false);
   const unreadDividerEntryId = useChatStore((s) => s.unreadDividerEntryIdByAgent[agentId] ?? null);
   const optimistic = useChatStore((s) => s.optimisticByAgent[agentId] ?? EMPTY_OPTIMISTIC);
@@ -255,6 +339,7 @@ export const TranscriptList: React.FC<TranscriptListProps> = ({
   const retryOutbox = useOutboxStore((s) => s.retryItem);
   const discardOutbox = useOutboxStore((s) => s.discardItem);
   const pendingJumpEntryId = useUiStore((s) => s.pendingJumpEntryId);
+  const pendingJumpSeq = useUiStore((s) => s.pendingJumpSeq);
   const setPendingJumpEntryId = useUiStore((s) => s.setPendingJumpEntryId);
   const composerSuggestionsVisible = useUiStore((s) => s.composerSuggestionsVisible);
 
@@ -269,6 +354,8 @@ export const TranscriptList: React.FC<TranscriptListProps> = ({
   const lastUserWheelAtRef = useRef(0);
   const suppressResizePinUntilRef = useRef(0);
   const forcePinUntilRef = useRef(0);
+  const jumpProtectUntilRef = useRef(0);
+  const jumpSettleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pointerDownOnScrollbarRef = useRef(false);
   const pointerDownInScrollerRef = useRef(false);
   const pinSettleRafRef = useRef(0);
@@ -492,6 +579,22 @@ export const TranscriptList: React.FC<TranscriptListProps> = ({
   }, [agentId, transcriptRows]);
 
   const firstItemIndex = Math.max(0, BASE_FIRST_INDEX - prependedCount);
+  const virtuosoEpochRef = useRef<{ agentId: string; prevFirstIdx: number; epoch: number }>({
+    agentId,
+    prevFirstIdx: firstItemIndex,
+    epoch: 0,
+  });
+  let firstItemIndexIncreased = false;
+  if (virtuosoEpochRef.current.agentId !== agentId) {
+    virtuosoEpochRef.current = { agentId, prevFirstIdx: firstItemIndex, epoch: 0 };
+  } else if (firstItemIndex > virtuosoEpochRef.current.prevFirstIdx) {
+    virtuosoEpochRef.current.epoch += 1;
+    virtuosoEpochRef.current.prevFirstIdx = firstItemIndex;
+    firstItemIndexIncreased = true;
+  } else {
+    virtuosoEpochRef.current.prevFirstIdx = firstItemIndex;
+  }
+  const virtuosoEpoch = virtuosoEpochRef.current.epoch;
 
   const hasFailedSend =
     agentOutbox.length > 0 || optimistic.some((o) => o.status === 'failed');
@@ -599,15 +702,21 @@ export const TranscriptList: React.FC<TranscriptListProps> = ({
 
   const initialTopMostRef = useRef<{
     agentId: string;
-    value: { index: number; align: 'end' };
+    value: { index: number; align: 'end' | 'center' };
   } | null>(null);
   if (
     renderItems.length > 0 &&
-    (!initialTopMostRef.current || initialTopMostRef.current.agentId !== agentId)
+    (firstItemIndexIncreased || !initialTopMostRef.current || initialTopMostRef.current.agentId !== agentId)
   ) {
+    const initialJumpTarget =
+      isActive && pendingJumpEntryId
+        ? findJumpTargetInTranscript(renderItems, entries, pendingJumpEntryId)
+        : null;
     initialTopMostRef.current = {
       agentId,
-      value: { index: Math.max(0, renderItems.length - 1), align: 'end' },
+      value: initialJumpTarget
+        ? { index: initialJumpTarget.index, align: 'center' }
+        : { index: Math.max(0, renderItems.length - 1), align: 'end' },
     };
   }
 
@@ -705,13 +814,24 @@ export const TranscriptList: React.FC<TranscriptListProps> = ({
     lastKnownDistFromBottomRef.current = 0;
     initialSettledAgentRef.current = null;
     prevTailContentSigRef.current = null;
-    forcePinUntilRef.current = Date.now() + 700;
+    const hasPendingJump = Boolean(useUiStore.getState().pendingJumpEntryId);
     if (pinSettleRafRef.current) {
       cancelAnimationFrame(pinSettleRafRef.current);
       pinSettleRafRef.current = 0;
     }
+    if (jumpSettleTimerRef.current) {
+      clearTimeout(jumpSettleTimerRef.current);
+      jumpSettleTimerRef.current = null;
+    }
     handlePeekSwipeChange(0);
-    updateScrollMode('pinned-bottom');
+    if (hasPendingJump) {
+      forcePinUntilRef.current = 0;
+      jumpProtectUntilRef.current = Date.now() + 2000;
+      updateScrollMode('free');
+    } else {
+      forcePinUntilRef.current = Date.now() + 700;
+      updateScrollMode('pinned-bottom');
+    }
     visibleRangeRef.current = null;
     setShowJumpToUnread(false);
     setUnviewedArrivalIds([]);
@@ -824,12 +944,20 @@ export const TranscriptList: React.FC<TranscriptListProps> = ({
     }
   }, []);
 
+  const cancelJumpSettle = useCallback(() => {
+    if (jumpSettleTimerRef.current) {
+      clearTimeout(jumpSettleTimerRef.current);
+      jumpSettleTimerRef.current = null;
+    }
+  }, []);
+
   const applyMonotonicBottomPin = useCallback(
     (el: HTMLElement, force = false): boolean => {
       const now = Date.now();
       if (!force) {
         if (
           now < suppressResizePinUntilRef.current ||
+          now < jumpProtectUntilRef.current ||
           (now - lastUserWheelAtRef.current < 180 && now > forcePinUntilRef.current) ||
           now - lastUserUpIntentAtRef.current < 450 ||
           pointerDownOnScrollbarRef.current ||
@@ -893,18 +1021,64 @@ export const TranscriptList: React.FC<TranscriptListProps> = ({
     [applyMonotonicBottomPin, cancelBottomSettle, hasActiveTextSelection],
   );
 
-  useEffect(() => cancelBottomSettle, [cancelBottomSettle]);
+  useEffect(() => {
+    return () => {
+      cancelBottomSettle();
+      cancelJumpSettle();
+    };
+  }, [cancelBottomSettle, cancelJumpSettle]);
 
   // Initial bottom settle once the chat finishes loading (zero tug-of-war with Footer height)
   useLayoutEffect(() => {
     if (loadingInitial || renderItems.length === 0) return;
     if (initialSettledAgentRef.current === agentId) return;
     initialSettledAgentRef.current = agentId;
+    if (pendingJumpEntryId || Date.now() < jumpProtectUntilRef.current) return;
     if (scrollModeRef.current === 'pinned-bottom') {
       forcePinUntilRef.current = Date.now() + 500;
       pinToBottom({ settleMs: 450 });
     }
-  }, [agentId, loadingInitial, renderItems.length, pinToBottom]);
+  }, [agentId, loadingInitial, pendingJumpEntryId, renderItems.length, pinToBottom]);
+
+  const prevIsActiveRef = useRef(isActive);
+  useLayoutEffect(() => {
+    const becameActive = isActive && !prevIsActiveRef.current;
+    prevIsActiveRef.current = isActive;
+    if (!becameActive || renderItems.length === 0) return;
+    if (pendingJumpEntryId || Date.now() < jumpProtectUntilRef.current) return;
+    const el = scrollerElRef.current;
+    if (!el) return;
+    const maxScrollTop = Math.max(0, el.scrollHeight - el.clientHeight);
+    if (scrollModeRef.current === 'pinned-bottom') {
+      if (el.scrollTop > maxScrollTop + 8 || maxScrollTop - el.scrollTop > 48) {
+        scrollToBottom('auto');
+      }
+      pinToBottom({ settleMs: 250 });
+    } else if (el.scrollTop > maxScrollTop + 8) {
+      el.scrollTop = maxScrollTop;
+      lastScrollTopRef.current = el.scrollTop;
+    }
+  }, [isActive, pendingJumpEntryId, renderItems.length, pinToBottom, scrollToBottom]);
+
+  const autoBackfillRef = useRef<{ agentId: string; count: number }>({ agentId, count: 0 });
+  if (autoBackfillRef.current.agentId !== agentId) {
+    autoBackfillRef.current = { agentId, count: 0 };
+  } else if (transcriptRows.length > 0 && autoBackfillRef.current.count !== 0) {
+    autoBackfillRef.current.count = 0;
+  }
+  useEffect(() => {
+    if (
+      isActive &&
+      entries.length > 0 &&
+      transcriptRows.length === 0 &&
+      nextBeforeSeq !== null &&
+      !loadingOlder &&
+      autoBackfillRef.current.count < 6
+    ) {
+      autoBackfillRef.current.count += 1;
+      void loadOlder(agentId);
+    }
+  }, [isActive, agentId, entries.length, transcriptRows.length, nextBeforeSeq, loadingOlder, loadOlder]);
 
   // Force-scroll immediately on user send even if scrolled up, clean monotonic settle (zero double-bounce)
   useLayoutEffect(() => {
@@ -914,6 +1088,8 @@ export const TranscriptList: React.FC<TranscriptListProps> = ({
       lastHandledSentNonceRef.current = latestNonce;
     }
     lastUserUpIntentAtRef.current = 0;
+    jumpProtectUntilRef.current = 0;
+    cancelJumpSettle();
     forcePinUntilRef.current = Date.now() + 800;
     updateScrollMode('pinned-bottom');
     setUnviewedArrivalIds([]);
@@ -922,7 +1098,7 @@ export const TranscriptList: React.FC<TranscriptListProps> = ({
       scrollToBottom('auto');
     }
     pinToBottom({ settleMs: 700, force: true });
-  }, [userSentSeq, updateScrollMode, scrollToBottom, pinToBottom]);
+  }, [userSentSeq, updateScrollMode, scrollToBottom, pinToBottom, cancelJumpSettle]);
 
   // Full new-message reveal when near bottom or pinned, including growing streaming/multiline/media tail rows
   const tailItem = renderItems.length > 0 ? renderItems[renderItems.length - 1]! : null;
@@ -963,6 +1139,8 @@ export const TranscriptList: React.FC<TranscriptListProps> = ({
     if (
       (grew || tailSwapped || tailContentGrew || suggestionsOpened) &&
       nearBottomBefore &&
+      !pendingJumpEntryId &&
+      Date.now() >= jumpProtectUntilRef.current &&
       !hasUpIntent &&
       !pointerDownInScrollerRef.current &&
       !pointerDownOnScrollbarRef.current &&
@@ -976,6 +1154,7 @@ export const TranscriptList: React.FC<TranscriptListProps> = ({
     tailRowId,
     tailContentSig,
     composerSuggestionsVisible,
+    pendingJumpEntryId,
     updateScrollMode,
     pinToBottom,
     hasActiveTextSelection,
@@ -990,6 +1169,8 @@ export const TranscriptList: React.FC<TranscriptListProps> = ({
         lastHandledSentNonceRef.current = detail.clientNonce;
       }
       lastUserUpIntentAtRef.current = 0;
+      jumpProtectUntilRef.current = 0;
+      cancelJumpSettle();
       forcePinUntilRef.current = Date.now() + 800;
       updateScrollMode('pinned-bottom');
       setUnviewedArrivalIds([]);
@@ -1003,7 +1184,7 @@ export const TranscriptList: React.FC<TranscriptListProps> = ({
     return () => {
       window.removeEventListener('rokbot:user-sent', onUserSent);
     };
-  }, [agentId, updateScrollMode, scrollToBottom, pinToBottom]);
+  }, [agentId, updateScrollMode, scrollToBottom, pinToBottom, cancelJumpSettle]);
 
   // Attach user-scroll detection & ResizeObserver re-pinning to Virtuoso scroller
   const attachScroller = useCallback(
@@ -1028,12 +1209,14 @@ export const TranscriptList: React.FC<TranscriptListProps> = ({
       lastUserWheelAtRef.current = Date.now();
       if (e.deltaY < -1) {
         cancelBottomSettle();
+        cancelJumpSettle();
         lastUserUpIntentAtRef.current = Date.now();
         forcePinUntilRef.current = 0;
         if (scrollModeRef.current !== 'free') {
           updateScrollMode('free');
         }
       } else if (e.deltaY > 1) {
+        cancelJumpSettle();
         const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
         if (distFromBottom <= 32) {
           lastUserUpIntentAtRef.current = 0;
@@ -1048,6 +1231,7 @@ export const TranscriptList: React.FC<TranscriptListProps> = ({
       // Dragging finger downward scrolls up toward older messages
       if (typeof y === 'number' && y - touchStartYRef.current > 4) {
         cancelBottomSettle();
+        cancelJumpSettle();
         lastUserUpIntentAtRef.current = Date.now();
         forcePinUntilRef.current = 0;
         if (scrollModeRef.current !== 'free') {
@@ -1058,6 +1242,7 @@ export const TranscriptList: React.FC<TranscriptListProps> = ({
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'PageUp' || e.key === 'Home' || e.key === 'ArrowUp') {
         cancelBottomSettle();
+        cancelJumpSettle();
         lastUserUpIntentAtRef.current = Date.now();
         forcePinUntilRef.current = 0;
         if (scrollModeRef.current !== 'free') {
@@ -1070,6 +1255,7 @@ export const TranscriptList: React.FC<TranscriptListProps> = ({
       const rect = el.getBoundingClientRect();
       if (el.clientWidth - (e.clientX - rect.left) < 20) {
         pointerDownOnScrollbarRef.current = true;
+        cancelJumpSettle();
       }
     };
     const onPointerUp = () => {
@@ -1098,7 +1284,12 @@ export const TranscriptList: React.FC<TranscriptListProps> = ({
       const isFarFromBottom = distFromBottom >= 340;
       setScrolledFarFromBottom((prev) => (prev === isFarFromBottom ? prev : isFarFromBottom));
 
-      if (distFromBottom <= 16 && !scrolledUp && now - lastUserUpIntentAtRef.current > 400) {
+      if (
+        distFromBottom <= 16 &&
+        !scrolledUp &&
+        now > jumpProtectUntilRef.current &&
+        now - lastUserUpIntentAtRef.current > 400
+      ) {
         if (scrollModeRef.current !== 'pinned-bottom') {
           updateScrollMode('pinned-bottom');
         }
@@ -1217,7 +1408,7 @@ export const TranscriptList: React.FC<TranscriptListProps> = ({
       ro?.disconnect();
       viewportRo?.disconnect();
     };
-  }, [scrollerEl, updateScrollMode, hasActiveTextSelection, applyMonotonicBottomPin, cancelBottomSettle]);
+  }, [scrollerEl, updateScrollMode, hasActiveTextSelection, applyMonotonicBottomPin, cancelBottomSettle, cancelJumpSettle]);
 
   // Trigger a 1.5s highlight pulse on a jumped entry
   const triggerHighlight = useCallback((entryId: string) => {
@@ -1227,6 +1418,65 @@ export const TranscriptList: React.FC<TranscriptListProps> = ({
       setHighlightedEntryId((cur) => (cur === entryId ? null : cur));
     }, 1500);
   }, []);
+
+  const executeJumpToRow = useCallback(
+    (targetIdx: number, highlightId: string) => {
+      cancelJumpSettle();
+      cancelBottomSettle();
+      forcePinUntilRef.current = 0;
+      lastUserUpIntentAtRef.current = Date.now();
+      jumpProtectUntilRef.current = Date.now() + 2000;
+      updateScrollMode('free');
+      virtuosoRef.current?.scrollToIndex({
+        index: targetIdx,
+        align: 'center',
+        behavior: 'smooth',
+      });
+      triggerHighlight(highlightId);
+
+      jumpSettleTimerRef.current = setTimeout(() => {
+        jumpSettleTimerRef.current = null;
+        const scroller = scrollerElRef.current;
+        if (!scroller) return;
+        const scrollerRect = scroller.getBoundingClientRect();
+        if (scrollerRect.height <= 0) return;
+        const esc =
+          typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+            ? CSS.escape(highlightId)
+            : highlightId.replace(/["\\]/g, '\\$&');
+        const targetEl =
+          scroller.querySelector(`[data-testid="transcript-entry-${esc}"]`) ??
+          scroller.querySelector(`[data-entry-id="${esc}"]`);
+        let isVisible = false;
+        if (targetEl) {
+          const elRect = targetEl.getBoundingClientRect();
+          isVisible =
+            elRect.bottom > scrollerRect.top + 24 && elRect.top < scrollerRect.bottom - 24;
+        }
+        if (!isVisible) {
+          const latestIdx = renderItemsRef.current.findIndex((r) =>
+            r.kind === 'entry'
+              ? r.entry.id === highlightId
+              : r.kind === 'tool-media'
+                ? r.id === highlightId
+                : r.kind === 'agent-comm-group'
+                  ? r.id === highlightId || r.entries.some((e) => e.id === highlightId)
+                  : r.kind === 'approval-stack'
+                    ? r.approvals.some((a) => a.id === highlightId)
+                    : false,
+          );
+          if (latestIdx >= 0) {
+            virtuosoRef.current?.scrollToIndex({
+              index: latestIdx,
+              align: 'center',
+              behavior: 'auto',
+            });
+          }
+        }
+      }, 260);
+    },
+    [cancelBottomSettle, cancelJumpSettle, triggerHighlight, updateScrollMode],
+  );
 
   useEffect(() => {
     return () => {
@@ -1238,41 +1488,38 @@ export const TranscriptList: React.FC<TranscriptListProps> = ({
   useEffect(() => {
     if (!isActive || !pendingJumpEntryId || loadingInitial) return;
 
-    const targetIdx = renderItems.findIndex((r) =>
-      r.kind === 'entry'
-        ? r.entry.id === pendingJumpEntryId
-        : r.kind === 'tool-media'
-          ? r.id === pendingJumpEntryId
-          : r.kind === 'agent-comm-group'
-            ? r.id === pendingJumpEntryId || r.entries.some((e) => e.id === pendingJumpEntryId)
-            : false,
-    );
-
-    if (targetIdx >= 0) {
-      updateScrollMode('free');
-      virtuosoRef.current?.scrollToIndex({
-        index: targetIdx,
-        align: 'center',
-        behavior: 'smooth',
-      });
-      triggerHighlight(pendingJumpEntryId);
+    const matched = findJumpTargetInTranscript(renderItems, entries, pendingJumpEntryId);
+    if (matched) {
+      executeJumpToRow(matched.index, matched.highlightId);
       jumpLoadAttemptsRef.current = { targetId: null, count: 0 };
       setPendingJumpEntryId(null);
       return;
     }
 
-    // When switching agents from SearchDialog, ChatPane's openChat effect runs after child effects.
-    // Avoid clearing pendingJumpEntryId before openChat populates entriesByAgent[agentId].
-    if (!hasEntriesBucket) {
+    // Disarm bottom pinning immediately while paginating toward the jump target
+    cancelBottomSettle();
+    forcePinUntilRef.current = 0;
+    jumpProtectUntilRef.current = Date.now() + 2500;
+    updateScrollMode('free');
+
+    // When switching agents from SearchDialog, primeFromCache may populate entriesByAgent before
+    // openChat returns nextBeforeSeq. Avoid clearing pendingJumpEntryId until window metadata lands.
+    if (!hasEntriesBucket || (!hasNextBeforeKey && nextBeforeSeq === null) || openingWindow) {
+      if (openingWindow) return;
       const fallbackTimer = setTimeout(() => {
         const state = useChatStore.getState();
-        const loaded = Object.prototype.hasOwnProperty.call(state.entriesByAgent, agentId);
-        const loading = state.loadingInitialByAgent[agentId] ?? false;
-        if (!loaded && !loading) {
-          jumpLoadAttemptsRef.current = { targetId: null, count: 0 };
-          useUiStore.getState().setPendingJumpEntryId(null);
+        const isLoading = state.loadingInitialByAgent[agentId] ?? false;
+        const isOpening = state.openingWindowByAgent[agentId] ?? false;
+        const hasKey = Object.prototype.hasOwnProperty.call(state.nextBeforeSeqByAgent, agentId);
+        const curNext = state.nextBeforeSeqByAgent[agentId] ?? null;
+        if (!isLoading && !isOpening && (!hasKey || curNext === null)) {
+          const curEntries = state.entriesByAgent[agentId] ?? [];
+          if (!findJumpTargetInTranscript(renderItemsRef.current, curEntries, pendingJumpEntryId)) {
+            jumpLoadAttemptsRef.current = { targetId: null, count: 0 };
+            useUiStore.getState().setPendingJumpEntryId(null);
+          }
         }
-      }, 250);
+      }, 600);
       return () => clearTimeout(fallbackTimer);
     }
 
@@ -1280,7 +1527,7 @@ export const TranscriptList: React.FC<TranscriptListProps> = ({
       if (jumpLoadAttemptsRef.current.targetId !== pendingJumpEntryId) {
         jumpLoadAttemptsRef.current = { targetId: pendingJumpEntryId, count: 0 };
       }
-      if (jumpLoadAttemptsRef.current.count < 12) {
+      if (jumpLoadAttemptsRef.current.count < 30) {
         jumpLoadAttemptsRef.current.count += 1;
         void loadOlder(agentId);
       } else {
@@ -1294,36 +1541,33 @@ export const TranscriptList: React.FC<TranscriptListProps> = ({
   }, [
     isActive,
     pendingJumpEntryId,
+    pendingJumpSeq,
     renderItems,
+    entries,
     hasEntriesBucket,
+    hasNextBeforeKey,
     loadingInitial,
+    openingWindow,
     loadingOlder,
     nextBeforeSeq,
     loadOlder,
     agentId,
     setPendingJumpEntryId,
-    triggerHighlight,
+    executeJumpToRow,
+    cancelBottomSettle,
     updateScrollMode,
   ]);
 
   const handleJumpToEntry = useCallback(
     (targetId: string) => {
-      const targetIdx = renderItemsRef.current.findIndex(
-        (r) => r.kind === 'entry' && r.entry.id === targetId,
-      );
-      if (targetIdx >= 0) {
-        updateScrollMode('free');
-        virtuosoRef.current?.scrollToIndex({
-          index: targetIdx,
-          align: 'center',
-          behavior: 'smooth',
-        });
-        triggerHighlight(targetId);
+      const matched = findJumpTargetInTranscript(renderItemsRef.current, entries, targetId);
+      if (matched) {
+        executeJumpToRow(matched.index, matched.highlightId);
       } else {
         setPendingJumpEntryId(targetId);
       }
     },
-    [setPendingJumpEntryId, triggerHighlight, updateScrollMode],
+    [entries, executeJumpToRow, setPendingJumpEntryId],
   );
 
   const virtuosoContext = useMemo<TranscriptVirtuosoContext>(
@@ -1335,7 +1579,9 @@ export const TranscriptList: React.FC<TranscriptListProps> = ({
 
   const showInitialSkeleton =
     renderItems.length === 0 &&
-    (loadingInitial || (!hasEntriesBucket && Boolean(agentPreviewText?.trim())));
+    (loadingInitial ||
+      (!hasEntriesBucket && Boolean(agentPreviewText?.trim())) ||
+      (entries.length > 0 && nextBeforeSeq !== null && autoBackfillRef.current.count < 4));
 
   if (showInitialSkeleton) {
     const trimmedPreview = agentPreviewText?.trim() ?? '';
@@ -1380,7 +1626,7 @@ export const TranscriptList: React.FC<TranscriptListProps> = ({
         </div>
       ) : (
         <Virtuoso
-          key={agentId}
+          key={`${agentId}:${virtuosoEpoch}`}
           ref={virtuosoRef}
           scrollerRef={attachScroller}
           className="flex-1 rok-transcript-scroller overflow-x-hidden"
@@ -1410,7 +1656,10 @@ export const TranscriptList: React.FC<TranscriptListProps> = ({
           }}
           atBottomStateChange={(bottom) => {
             if (bottom) {
-              if (Date.now() - lastUserUpIntentAtRef.current > 200) {
+              if (
+                Date.now() > jumpProtectUntilRef.current &&
+                Date.now() - lastUserUpIntentAtRef.current > 200
+              ) {
                 updateScrollMode('pinned-bottom');
                 setUnviewedArrivalIds([]);
               }

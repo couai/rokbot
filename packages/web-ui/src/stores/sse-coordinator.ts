@@ -277,6 +277,10 @@ export function startRealtimeSync(): Unsub {
     },
 
     onEvent: (env) => {
+      if (useSessionStore.getState().connectionState !== 'open') {
+        useSessionStore.getState().setConnectionState('open');
+        useSessionStore.getState().markSessionActive();
+      }
       switch (env.channel) {
         case 'agents': {
           const incoming = env.payload.agents;
@@ -585,27 +589,39 @@ export function startRealtimeSync(): Unsub {
   }
 
   let wasHiddenOrBlurred = false;
+  let hiddenOrBlurredAtMs = 0;
   let lastResumeRefreshAt = 0;
-  const triggerResumeTailRefresh = (selectedId: string) => {
+  const triggerResumeTailRefresh = (selectedId: string | null, awayMs: number) => {
     const now = Date.now();
     if (now - lastResumeRefreshAt < 1500) return;
     lastResumeRefreshAt = now;
-    void useChatStore.getState().refreshTail(selectedId);
+    if (selectedId) {
+      void useChatStore.getState().refreshTail(selectedId);
+    }
+    if (awayMs >= 5_000 || useSessionStore.getState().connectionState !== 'open') {
+      void useRosterStore.getState().loadAgents();
+      void useOutboxStore.getState().retryAllOnReconnect();
+    }
   };
   const clearViewedOnActivate = (ev?: Event) => {
     if (ev?.type === 'visibilitychange' && document.visibilityState !== 'visible') {
+      if (!wasHiddenOrBlurred) {
+        hiddenOrBlurredAtMs = Date.now();
+      }
       wasHiddenOrBlurred = true;
       return;
     }
     const returningFromHidden = wasHiddenOrBlurred || ev?.type === 'focus';
+    const awayMs = hiddenOrBlurredAtMs > 0 ? Date.now() - hiddenOrBlurredAtMs : 0;
     if (document.visibilityState === 'visible') {
       wasHiddenOrBlurred = false;
+      hiddenOrBlurredAtMs = 0;
     }
     const selectedId = useRosterStore.getState().selectedAgentId;
-    if (!selectedId || !isAgentActivelyViewed(selectedId)) return;
     if (returningFromHidden) {
-      triggerResumeTailRefresh(selectedId);
+      triggerResumeTailRefresh(selectedId && isAgentActivelyViewed(selectedId) ? selectedId : null, awayMs);
     }
+    if (!selectedId || !isAgentActivelyViewed(selectedId)) return;
     const cur = useRosterStore.getState().agents.find((a) => a.id === selectedId);
     if (cur) {
       useRosterStore.getState().upsertAgent({

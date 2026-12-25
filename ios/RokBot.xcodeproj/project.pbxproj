@@ -8,6 +8,7 @@
 
 /* Begin PBXBuildFile section */
 		222F0DBFFE5EB23DCD3FD16F /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 6C36FFE920F24CEDB7CFDBFC /* Assets.xcassets */; };
+		ECEEA0346EA710E5EAA22643 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 0BDFC2392C4F9A401DB5348F /* PrivacyInfo.xcprivacy */; };
 		AA644E6E426CDB10E81F5245 /* RokBotCore in Frameworks */ = {isa = PBXBuildFile; productRef = BFCCA513B162EFF4FD7FCC87 /* RokBotCore */; };
 		E10122191E357587BAFADFC9 /* AccountSwitcherSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5F193642640F2BDA85901109 /* AccountSwitcherSheet.swift */; };
 		6D161A70C13D0774D24B6D09 /* AvatarStyleView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9DCA4A0DB28874768FCD90E7 /* AvatarStyleView.swift */; };
@@ -76,6 +77,8 @@
 		73A64506A922ABDC89B25614 /* ping-5-chime-b.wav */ = {isa = PBXFileReference; lastKnownFileType = audio.wav; path = "ping-5-chime-b.wav"; sourceTree = "<group>"; };
 		6C36FFE920F24CEDB7CFDBFC /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = "App/Assets.xcassets"; sourceTree = "<group>"; };
 		68E77A9D7BC78A97D4F4E27B /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = "App/Info.plist"; sourceTree = "<group>"; };
+		0BDFC2392C4F9A401DB5348F /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = "App/PrivacyInfo.xcprivacy"; sourceTree = "<group>"; };
+		81FA5F019B08A56660F4C490 /* RokBot.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = "App/RokBot.entitlements"; sourceTree = "<group>"; };
 		5D73E5B53BA6E86F74BB0890 /* RokBot.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = RokBot.app; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
@@ -98,6 +101,8 @@
 				22D02A9EFAC9B3FBBAEBE062 /* Sounds */,
 				6C36FFE920F24CEDB7CFDBFC /* Assets.xcassets */,
 				68E77A9D7BC78A97D4F4E27B /* Info.plist */,
+				0BDFC2392C4F9A401DB5348F /* PrivacyInfo.xcprivacy */,
+				81FA5F019B08A56660F4C490 /* RokBot.entitlements */,
 				00C45FD35CB0F9C5F764F070 /* Products */,
 			);
 			sourceTree = "<group>";
@@ -221,6 +226,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				222F0DBFFE5EB23DCD3FD16F,
+				ECEEA0346EA710E5EAA22643,
 				F7E710C42A251CADF7382C7A,
 				015A57A07419470F2626273C,
 				C851AC4B430E5FE37F0D2A4A,
@@ -306,9 +312,10 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = App/RokBot.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				DEVELOPMENT_TEAM = 33R6USA42W;
-				CURRENT_PROJECT_VERSION = 50;
+				CURRENT_PROJECT_VERSION = 52;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = App/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
@@ -316,7 +323,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.1.50;
+				MARKETING_VERSION = 0.1.52;
 				PRODUCT_BUNDLE_IDENTIFIER = dev.rokbot.app;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -329,9 +336,10 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = App/RokBot.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				DEVELOPMENT_TEAM = 33R6USA42W;
-				CURRENT_PROJECT_VERSION = 50;
+				CURRENT_PROJECT_VERSION = 52;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = App/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
@@ -339,7 +347,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.1.50;
+				MARKETING_VERSION = 0.1.52;
 				PRODUCT_BUNDLE_IDENTIFIER = dev.rokbot.app;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;

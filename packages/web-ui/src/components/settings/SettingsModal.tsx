@@ -8,6 +8,7 @@ import {
   DatabaseBackup,
   Info,
   Monitor,
+  Palette,
   Radio,
   ShieldCheck,
   Sparkles,
@@ -24,6 +25,7 @@ import {
   AccountSettingsPanel,
   AppearanceSettingsPanel,
   ModelsSettingsPanel,
+  NotificationsSettingsPanel,
   UsageSettingsPanel,
 } from './SettingsPanelsA';
 import {
@@ -63,27 +65,27 @@ const NAV_GROUPS: NavGroup[] = [
     items: [
       {
         id: 'account',
-        zh: '账户与外观',
-        en: 'Account & Appearance',
-        subZh: '管理个人资料、Host 连接、Bot 动态图标风格与主题语言',
-        subEn: 'Manage profile, Host connections, Bot living icon styles, and theme',
+        zh: '账户与常规',
+        en: 'Account & General',
+        subZh: '管理个人资料、Host 连接、时区、主要 Bot 与桌面启动',
+        subEn: 'Manage profile, Host connections, timezone, Main Bot & desktop startup',
         icon: UserCog,
       },
       {
-        id: 'suggestions',
-        zh: '输入建议',
-        en: 'Input Suggestions',
-        subZh: '配置自定义常用语、AI 回复建议与行内补全偏好',
-        subEn: 'Configure quick phrases, AI reply chips, and inline completion',
-        icon: Sparkles,
+        id: 'appearance',
+        zh: '外观与交互',
+        en: 'Appearance & Interaction',
+        subZh: '设置浅色/深色主题、界面语言、Bot 动态图标与聊天视觉',
+        subEn: 'Configure theme, language, Bot living icons & chat appearance',
+        icon: Palette,
       },
       {
-        id: 'appearance',
-        zh: '通知与音效',
-        en: 'Notifications & Sound',
-        subZh: '控制消息提醒频率、浏览器通知权限与提示音效',
-        subEn: 'Control notification frequency, browser alerts, and sound effects',
-        icon: Bell,
+        id: 'suggestions',
+        zh: '对话与流式',
+        en: 'Chat & Streaming',
+        subZh: '配置流式回答、输入建议、行内补全与自定义常用语',
+        subEn: 'Configure streaming replies, input suggestions, inline completion & quick phrases',
+        icon: Sparkles,
       },
       {
         id: 'proactive',
@@ -92,6 +94,14 @@ const NAV_GROUPS: NavGroup[] = [
         subZh: '管理 Bot 在合适时机主动总结进展与提醒的开关',
         subEn: 'Allow Bots to proactively check in and summarize updates',
         icon: Radio,
+      },
+      {
+        id: 'notifications',
+        zh: '通知与音效',
+        en: 'Notifications & Sound',
+        subZh: '控制消息提醒频率、通知权限与提示音效',
+        subEn: 'Control alert frequency, notification permissions & sound effects',
+        icon: Bell,
       },
     ],
   },
@@ -264,7 +274,7 @@ export const SettingsModal: React.FC = () => {
   const currentItem = resolveNavItem(effectiveActive);
   const activeTitle = bi(currentItem.zh, currentItem.en, lang);
   const activeSubtitle =
-    currentItem.id === 'appearance' && isDesktop
+    currentItem.id === 'notifications' && isDesktop
       ? bi('控制消息提醒频率、系统通知与提示音效', 'Control alert cadence, OS notifications & sound effects', lang)
       : bi(currentItem.subZh, currentItem.subEn, lang);
 
@@ -372,6 +382,7 @@ export const SettingsModal: React.FC = () => {
               {effectiveActive === 'models' && <ModelsSettingsPanel />}
               {effectiveActive === 'usage' && <UsageSettingsPanel />}
               {effectiveActive === 'appearance' && <AppearanceSettingsPanel />}
+              {effectiveActive === 'notifications' && <NotificationsSettingsPanel />}
               {effectiveActive === 'autoreview' && <AutoReviewSettingsPanel />}
               {effectiveActive === 'connectors' && <ConnectorsSettingsPanel />}
               {effectiveActive === 'coding-workbench' && <CodingWorkbenchView />}

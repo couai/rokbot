@@ -13,6 +13,7 @@ import type { FetchLike } from '../kernel/providers/types.js';
 import type { PushDispatcher } from '../notifications/push.js';
 import type { HostDatabase } from '../storage/db.js';
 import { badRequest, forbidden, HttpError } from '../util/http.js';
+import { fetchWithTransientRetry } from '../util/fetch-retry.js';
 import { uuid } from '../util/ids.js';
 import { isBlockedIp, type DnsLookupFn } from './link-preview.js';
 
@@ -741,11 +742,16 @@ export class HostUpdatesService {
       const timer = setTimeout(() => ctrl.abort(), MANIFEST_FETCH_TIMEOUT_MS);
       let resp: Response;
       try {
-        resp = await this.fetchImpl(upstreamUrl, {
-          method: 'GET',
-          headers: { Accept: 'application/json' },
-          signal: ctrl.signal,
-        });
+        resp = await fetchWithTransientRetry(
+          this.fetchImpl,
+          upstreamUrl,
+          {
+            method: 'GET',
+            headers: { Accept: 'application/json' },
+            signal: ctrl.signal,
+          },
+          { delaysMs: [350, 1000], signal: ctrl.signal, retryOn5xx: true },
+        );
       } finally {
         clearTimeout(timer);
       }

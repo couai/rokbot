@@ -151,4 +151,103 @@ describe('SseStreamClient', () => {
     expect(attempt).toBe(2);
     expect(errors.length).toBeGreaterThanOrEqual(1);
   });
+
+  it('wakes an active backoff sleep immediately on triggerReconnect without emitting onError', async () => {
+    const errors: unknown[] = [];
+    let attempt = 0;
+    let signalSleepStarted!: () => void;
+    const sleepStarted = new Promise<void>((resolve) => {
+      signalSleepStarted = resolve;
+    });
+
+    const fetchImpl: typeof fetch = async () => {
+      attempt += 1;
+      if (attempt === 1) {
+        throw new Error('temporary failure');
+      }
+      return new Response(
+        streamFromChunks([`id: ev-woken\ndata: ${JSON.stringify(GOLDEN_SSE_EVENTS[0])}\n\n`]),
+        { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+      );
+    };
+
+    const client = new SseStreamClient({
+      url: 'http://127.0.0.1:18080/events',
+      initialRetryMs: 30_000,
+      maxRetryMs: 30_000,
+      jitterRatio: 0,
+      fetchImpl,
+      sleepFn: async (ms, signal) => {
+        signalSleepStarted();
+        await new Promise<void>((resolve) => {
+          const t = setTimeout(resolve, ms);
+          signal.addEventListener(
+            'abort',
+            () => {
+              clearTimeout(t);
+              resolve();
+            },
+            { once: true },
+          );
+        });
+      },
+      onError: (err) => errors.push(err),
+      onEvent: () => {
+        client.stop();
+      },
+    });
+
+    const startedAt = Date.now();
+    const runPromise = client.start();
+    await sleepStarted;
+    client.triggerReconnect();
+    await runPromise;
+
+    expect(Date.now() - startedAt).toBeLessThan(1_000);
+    expect(attempt).toBe(2);
+    // Only the initial real failure should have emitted onError, never the manual wake.
+    expect(errors).toHaveLength(1);
+  });
+
+  it('aborts stalled fetch headers on headerTimeoutMs and updates headers via setHeaders()', async () => {
+    const seenForeground: Array<string | null> = [];
+    let attempt = 0;
+
+    const fetchImpl: typeof fetch = async (_input, init) => {
+      attempt += 1;
+      const hdrs = new Headers(init?.headers);
+      seenForeground.push(hdrs.get('x-rokbot-foreground'));
+      if (attempt === 1) {
+        return await new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener(
+            'abort',
+            () => reject(new DOMException('Aborted', 'AbortError')),
+            { once: true },
+          );
+        });
+      }
+      return new Response(
+        streamFromChunks([`id: ev-hdr\ndata: ${JSON.stringify(GOLDEN_SSE_EVENTS[0])}\n\n`]),
+        { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+      );
+    };
+
+    const client = new SseStreamClient({
+      url: 'http://127.0.0.1:18080/events',
+      headers: { 'x-rokbot-foreground': '0' },
+      headerTimeoutMs: 40,
+      initialRetryMs: 5,
+      jitterRatio: 0,
+      fetchImpl,
+      onEvent: () => {
+        client.stop();
+      },
+    });
+
+    client.setHeaders({ 'x-rokbot-foreground': '1' });
+    await client.start();
+
+    expect(attempt).toBe(2);
+    expect(seenForeground).toEqual(['1', '1']);
+  });
 });

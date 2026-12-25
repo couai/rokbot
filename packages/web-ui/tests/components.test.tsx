@@ -337,8 +337,23 @@ describe('UI components', () => {
     useUiStore.setState({ settingsOpen: true, settingsSection: 'account' });
 
     render(<SettingsModal />);
+    const prefGroup = screen.getByTestId('settings-group-preferences');
+    const prefButtons = Array.from(prefGroup.querySelectorAll('button[data-testid^="settings-nav-"]'));
+    expect(prefButtons.map((b) => b.getAttribute('data-testid'))).toEqual([
+      'settings-nav-account',
+      'settings-nav-appearance',
+      'settings-nav-suggestions',
+      'settings-nav-proactive',
+      'settings-nav-notifications',
+    ]);
+
+    await userEvent.click(screen.getByTestId('settings-nav-appearance'));
     expect(screen.getByTestId('general-bot-style-grid')).toBeInTheDocument();
     expect(screen.getByTestId('settings-list-arrangement-switch')).toBeInTheDocument();
+    expect(screen.getByTestId('appearance-preview-card-light')).toBeInTheDocument();
+
+    await userEvent.click(screen.getByTestId('settings-nav-suggestions'));
+    expect(screen.getByTestId('settings-streaming-replies-switch')).toBeInTheDocument();
 
     await userEvent.click(screen.getByTestId('settings-nav-models'));
     await waitFor(() => expect(screen.getByTestId('models-scenario-routes')).toBeInTheDocument());
@@ -352,7 +367,7 @@ describe('UI components', () => {
     await userEvent.click(screen.getByTestId('settings-nav-usage'));
     await waitFor(() => expect(screen.getByTestId('usage-svg-chart')).toBeInTheDocument());
 
-    await userEvent.click(screen.getByTestId('settings-nav-appearance'));
+    await userEvent.click(screen.getByTestId('settings-nav-notifications'));
     expect(screen.getByTestId('settings-sounds-list')).toBeInTheDocument();
     expect(screen.getByTestId('sound-preview-ping-1-open-blip')).toBeInTheDocument();
     expect(screen.getByTestId('sound-preview-ping-5-chime-b')).toBeInTheDocument();

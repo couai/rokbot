@@ -141,6 +141,53 @@ describe('Wave 1 Cleanroom Parity', () => {
     useRosterStore.setState({ agents: [bgRunning], selectedAgentId: 'bot-run' });
     rerender(<ChatPane />);
     expect(screen.getByTestId('chat-task-capsule')).toBeInTheDocument();
+
+    // Idle bot with leftover open checklist tasks (waiting OR stale working) must NOT show spinning capsule
+    const idleWaiting = makeAgent('bot-run', 'StreamBot', {
+      isRunning: false,
+      isComposingMessage: false,
+      activeProgress: { phase: 'waiting', summary: '34/37 tasks done', done: 34, total: 37, open: 3, blocked: 0, runningWorkers: 0 },
+    });
+    useRosterStore.setState({ agents: [idleWaiting], selectedAgentId: 'bot-run' });
+    rerender(<ChatPane />);
+    expect(screen.queryByTestId('chat-task-capsule')).not.toBeInTheDocument();
+
+    const idleStaleWorking = makeAgent('bot-run', 'StreamBot', {
+      isRunning: false,
+      isComposingMessage: false,
+      activeProgress: { phase: 'working', summary: '34/37 tasks done', done: 34, total: 37, open: 3, blocked: 0, runningWorkers: 0 },
+    });
+    useRosterStore.setState({ agents: [idleStaleWorking], selectedAgentId: 'bot-run' });
+    rerender(<ChatPane />);
+    expect(screen.queryByTestId('chat-task-capsule')).not.toBeInTheDocument();
+
+    // Idle bot with a real running background worker DOES show capsule
+    const idleWithWorker = makeAgent('bot-run', 'StreamBot', {
+      isRunning: false,
+      isComposingMessage: false,
+      activeProgress: { phase: 'working', summary: '34/37 tasks done', done: 34, total: 37, open: 3, blocked: 0, runningWorkers: 1 },
+    });
+    useRosterStore.setState({ agents: [idleWithWorker], selectedAgentId: 'bot-run' });
+    rerender(<ChatPane />);
+    expect(screen.getByTestId('chat-task-capsule')).toBeInTheDocument();
+
+    // Running bot with open tracked tasks shows capsule while running, hides once idle
+    const runningOpenTasks = makeAgent('bot-run', 'StreamBot', {
+      isRunning: true,
+      activeProgress: { phase: 'working', summary: '1/3 tasks done', done: 1, total: 3, open: 2, blocked: 0, runningWorkers: 0 },
+    });
+    useRosterStore.setState({ agents: [runningOpenTasks], selectedAgentId: 'bot-run' });
+    rerender(<ChatPane />);
+    expect(screen.getByTestId('chat-task-capsule')).toBeInTheDocument();
+
+    const backToIdle = makeAgent('bot-run', 'StreamBot', {
+      isRunning: false,
+      isComposingMessage: false,
+      activeProgress: { phase: 'waiting', summary: '1/3 tasks done', done: 1, total: 3, open: 2, blocked: 0, runningWorkers: 0 },
+    });
+    useRosterStore.setState({ agents: [backToIdle], selectedAgentId: 'bot-run' });
+    rerender(<ChatPane />);
+    expect(screen.queryByTestId('chat-task-capsule')).not.toBeInTheDocument();
   });
 
   it('2b. BotActivityRow hides immediately on isStreaming===true, suppresses on failed send, and maps 25+ semantic tools', () => {

@@ -952,4 +952,28 @@ describe('Phase E: Original Host Parity, Prompt Assembler, Silent Tool Approval 
     });
     expect(permRes.decision).toBe('ask');
   });
+
+  it('resolves UpdateTrackedTasks by task_key when passed as id and turns missing tasks into isError tool results instead of throwing', async () => {
+    const { server, userId } = await bootServer({ forceDemoLlm: true });
+    // Simulate legacy migrated row: id = "<agentId>:T-53", task_key = "T-53"
+    server.db.db
+      .prepare(
+        `INSERT INTO agent_tasks (id, agent_id, task_key, title, status, notes, done, read, pinned, kind, created_at_ms, updated_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?, 0, 1, 0, 'task', ?, ?)`,
+      )
+      .run('main:T-53', 'main', 'T-53', 'Kaggle MOSS Edit', 'in_progress', 'initial', Date.now(), Date.now());
+
+    const okRes = await server.kernel.tools.execute('main', userId, 'UpdateTrackedTasks', {
+      updates: [{ id: 'T-53', notes: 'updated by task_key via id field' }],
+    });
+    expect(okRes.isError).toBeFalsy();
+    const after = server.db.listAgentTasks('main').find((t) => t.key === 'T-53');
+    expect(after?.notes).toBe('updated by task_key via id field');
+
+    const missRes = await server.kernel.tools.execute('main', userId, 'UpdateTrackedTasks', {
+      updates: [{ id: 'T-NONEXISTENT', notes: 'should not throw' }],
+    });
+    expect(missRes.isError).toBe(true);
+    expect(String((missRes.output as { error?: string }).error ?? '')).toContain('task not found');
+  });
 });

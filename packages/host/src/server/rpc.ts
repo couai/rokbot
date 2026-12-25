@@ -967,7 +967,7 @@ export class RpcRouter {
             );
           }
         }
-        const res = this.deps.db.getTranscriptTail(id, beforeSeq, limit);
+        const res = this.deps.db.getTranscriptWindowForDisplay(id, beforeSeq, limit);
         const threadCounts: Record<string, number> = {};
         for (const e of res.entries) {
           if (typeof e.replyTo === 'string' && e.replyTo.length > 0) {

@@ -315,99 +315,46 @@ fun SettingsHomeScreen(
                 )
             }
 
-            // 2. Connect apps, Plugins Marketplace & Coding Workbench
-            SectionLabel(if (isMember) tr("工具与权限", "Tools & Access") else tr("应用与插件", "Integrations"))
-            InsetGroup(highlighted = highlightedSection == "plugins" || highlightedSection == "connectors") {
-                if (!isMember) {
-                    InsetNavRow(
-                        title = tr("连接应用", "Connect apps"),
-                        subtitle = tr("MCP、CUA 桌面操控与 OAuth 连接器", "MCP, Desktop CUA & OAuth connectors"),
-                        leadingIcon = Icons.Rounded.Hub,
-                        onClick = onOpenConnectors
-                    )
-                    InsetDivider()
-                    InsetNavRow(
-                        title = tr("插件市场与扩展", "Plugin Marketplace"),
-                        subtitle = tr("UI 扩展、主题、斜杠命令与自定义清单", "UI extensions, themes, slash commands & manifests"),
-                        leadingIcon = Icons.Rounded.Extension,
-                        onClick = { showPluginMarketplace = true }
-                    )
-                    InsetDivider()
-                    InsetNavRow(
-                        title = tr("编程工作台", "Coding workbench"),
-                        leadingIcon = Icons.Rounded.Code,
-                        onClick = { NativeActivityLauncher.launchPluginWorkbench(context) }
-                    )
-                    InsetDivider()
-                }
+            // 2. Appearance & Interaction
+            SectionLabel(tr("外观与交互", "Appearance & Interaction"))
+            InsetGroup(highlighted = highlightedSection == "appearance" || highlightedSection == "avatar-style") {
                 InsetNavRow(
-                    title = tr("密钥保险库", "Vault Secrets"),
-                    subtitle = tr("加密环境变量与全局 / Bot 密钥", "Encrypted env vars & global/Bot secrets"),
-                    leadingIcon = Icons.Rounded.Key,
-                    onClick = onOpenVault
+                    title = tr("外观", "Appearance"),
+                    trailingText = when (state.appearance) {
+                        "light" -> tr("浅色", "Light")
+                        "dark" -> tr("深色", "Dark")
+                        else -> tr("跟随系统", "System")
+                    },
+                    leadingIcon = Icons.Rounded.Contrast,
+                    onClick = { onOpenSubpage(SettingsSubpageRoute.APPEARANCE) }
+                )
+                InsetDivider()
+                val curAvatarStyle = BotAvatarStyle.fromId(state.avatarStyle)
+                InsetNavRow(
+                    title = tr("Bot 图标样式", "Bot Icon Style"),
+                    trailingText = if (isZh) curAvatarStyle.nameZh else curAvatarStyle.nameEn,
+                    leadingIcon = Icons.Rounded.Style,
+                    onClick = onOpenAvatarStyle
+                )
+                InsetDivider()
+                val effLang = readEffectiveLanguageKey(context, state.language)
+                InsetNavRow(
+                    title = tr("语言", "Language"),
+                    trailingText = friendlyLanguageLabel(effLang, isZh),
+                    leadingIcon = Icons.Rounded.Translate,
+                    onClick = { onOpenSubpage(SettingsSubpageRoute.LANGUAGE) }
                 )
                 InsetDivider()
                 InsetNavRow(
-                    title = tr("设备工具与权限", "Device Tools"),
-                    subtitle = tr("日历、通讯录、定位、闹钟与通知权限", "Calendar, contacts, location, alarms & notifications"),
-                    leadingIcon = Icons.Rounded.PermDeviceInformation,
-                    onClick = onOpenDeviceTools
+                    title = tr("触感反馈", "Haptics"),
+                    trailingText = if (state.hapticsEnabled) tr("开", "On") else tr("关", "Off"),
+                    leadingIcon = Icons.Rounded.Vibration,
+                    onClick = { onOpenSubpage(SettingsSubpageRoute.HAPTICS) }
                 )
             }
 
-            // 3. Bot
-            SectionLabel("Bot")
-            InsetGroup(highlighted = highlightedSection == "computers" || highlightedSection == "migrate") {
-                InsetToggleRow(
-                    title = tr("自动设置时区", "Set time zone automatically"),
-                    subtitle = tr("Bot 的电脑跟随本设备时区", "Your Bot's computer follows this device's time zone"),
-                    checked = !state.hostSettings.userTimeZoneOverride,
-                    leadingIcon = Icons.Rounded.Schedule,
-                    enabled = !savingTz,
-                    onCheckedChange = { auto ->
-                        val tz = ZoneId.systemDefault().id
-                        savingTz = true
-                        scope.launch {
-                            runCatching {
-                                repository.updateHostSettingsPatch(buildJsonObject {
-                                    put("userTimeZoneOverride", !auto)
-                                    if (auto) put("userTimeZone", tz)
-                                })
-                            }.onSuccess {
-                                haptics.confirm()
-                            }.onFailure { err ->
-                                toastMutationError("更新时区失败", "Failed to update time zone", err)
-                            }
-                            savingTz = false
-                        }
-                    }
-                )
-                InsetDivider()
-                InsetNavRow(
-                    title = tr("时区", "Time zone"),
-                    trailingText = state.hostSettings.userTimeZone.ifBlank { ZoneId.systemDefault().id },
-                    leadingIcon = Icons.Rounded.Public,
-                    enabled = state.hostSettings.userTimeZoneOverride,
-                    onClick = { onOpenSubpage(SettingsSubpageRoute.TIMEZONE) }
-                )
-                InsetDivider()
-                InsetNavRow(
-                    title = tr("Bot 的电脑", "Bot computer"),
-                    leadingIcon = Icons.Rounded.Computer,
-                    onClick = onOpenComputers
-                )
-                if (!isMember) {
-                    InsetDivider()
-                    InsetNavRow(
-                        title = tr("导入记忆", "Import memory"),
-                        leadingIcon = Icons.Rounded.MoveToInbox,
-                        onClick = { NativeActivityLauncher.launchMigrate(context) }
-                    )
-                }
-            }
-
-            // 4. AI
-            SectionLabel("AI")
+            // 3. Chat & AI
+            SectionLabel(tr("对话与 AI", "Chat & AI"))
             val activeDefaultModelLabel = remember(state.modelSummary) {
                 val summary = state.modelSummary
                 val defaultProfileId = summary?.defaultRoute?.profileId.orEmpty()
@@ -415,8 +362,19 @@ fun SettingsHomeScreen(
                     prof.name.ifBlank { prof.model }
                 }
             }
-            InsetGroup(highlighted = highlightedSection == "model") {
+            InsetGroup(highlighted = highlightedSection == "model" || highlightedSection == "streaming") {
+                InsetToggleRow(
+                    title = tr("流式回答", "Streaming replies"),
+                    subtitle = tr("开启后边生成边显示，关闭则完成后一次性展示（默认关闭）", "Stream replies live as they generate (default off)"),
+                    checked = state.streamingReplies,
+                    leadingIcon = Icons.Rounded.GraphicEq,
+                    onCheckedChange = { enabled ->
+                        haptics.tick()
+                        repository.setStreamingReplies(enabled)
+                    }
+                )
                 if (!isMember) {
+                    InsetDivider()
                     InsetNavRow(
                         title = tr("模型", "Model"),
                         subtitle = activeDefaultModelLabel ?: tr("默认模型路由与档案切换", "Default model route & profiles"),
@@ -424,8 +382,8 @@ fun SettingsHomeScreen(
                         trailingIcon = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
                         onClick = { onOpenSubpage(SettingsSubpageRoute.MODELS) }
                     )
-                    InsetDivider()
                 }
+                InsetDivider()
                 InsetNavRow(
                     title = tr("输入建议", "Input suggestions"),
                     leadingIcon = Icons.Rounded.TipsAndUpdates,
@@ -477,7 +435,7 @@ fun SettingsHomeScreen(
                 }
             }
 
-            // 5. Notifications
+            // 4. Notifications
             SectionLabel(tr("通知", "Notifications"))
             InsetGroup(highlighted = highlightedSection == "notifications") {
                 InsetToggleRow(
@@ -603,45 +561,61 @@ fun SettingsHomeScreen(
                 }
             }
 
-            // 6. Appearance & Personalization
-            SectionLabel(tr("外观与交互", "Appearance"))
-            InsetGroup {
+            // 5. Extensions & Tools
+            SectionLabel(tr("扩展与工具", "Extensions & Tools"))
+            InsetGroup(highlighted = highlightedSection == "plugins" || highlightedSection == "connectors" || highlightedSection == "computers" || highlightedSection == "migrate") {
+                if (!isMember) {
+                    InsetNavRow(
+                        title = tr("连接应用", "Connect apps"),
+                        subtitle = tr("MCP、CUA 桌面操控与 OAuth 连接器", "MCP, Desktop CUA & OAuth connectors"),
+                        leadingIcon = Icons.Rounded.Hub,
+                        onClick = onOpenConnectors
+                    )
+                    InsetDivider()
+                    InsetNavRow(
+                        title = tr("插件市场与扩展", "Plugin Marketplace"),
+                        subtitle = tr("UI 扩展、主题、斜杠命令与自定义清单", "UI extensions, themes, slash commands & manifests"),
+                        leadingIcon = Icons.Rounded.Extension,
+                        onClick = { showPluginMarketplace = true }
+                    )
+                    InsetDivider()
+                    InsetNavRow(
+                        title = tr("编程工作台", "Coding workbench"),
+                        leadingIcon = Icons.Rounded.Code,
+                        onClick = { NativeActivityLauncher.launchPluginWorkbench(context) }
+                    )
+                    InsetDivider()
+                }
                 InsetNavRow(
-                    title = tr("外观", "Appearance"),
-                    trailingText = when (state.appearance) {
-                        "light" -> tr("浅色", "Light")
-                        "dark" -> tr("深色", "Dark")
-                        else -> tr("跟随系统", "System")
-                    },
-                    leadingIcon = Icons.Rounded.Contrast,
-                    onClick = { onOpenSubpage(SettingsSubpageRoute.APPEARANCE) }
+                    title = tr("Bot 的电脑", "Bot computer"),
+                    leadingIcon = Icons.Rounded.Computer,
+                    onClick = onOpenComputers
                 )
                 InsetDivider()
-                val effLang = readEffectiveLanguageKey(context, state.language)
                 InsetNavRow(
-                    title = tr("语言", "Language"),
-                    trailingText = friendlyLanguageLabel(effLang, isZh),
-                    leadingIcon = Icons.Rounded.Translate,
-                    onClick = { onOpenSubpage(SettingsSubpageRoute.LANGUAGE) }
+                    title = tr("密钥保险库", "Vault Secrets"),
+                    subtitle = tr("加密环境变量与全局 / Bot 密钥", "Encrypted env vars & global/Bot secrets"),
+                    leadingIcon = Icons.Rounded.Key,
+                    onClick = onOpenVault
                 )
                 InsetDivider()
                 InsetNavRow(
-                    title = tr("触感反馈", "Haptics"),
-                    trailingText = if (state.hapticsEnabled) tr("开", "On") else tr("关", "Off"),
-                    leadingIcon = Icons.Rounded.Vibration,
-                    onClick = { onOpenSubpage(SettingsSubpageRoute.HAPTICS) }
+                    title = tr("设备工具与权限", "Device Tools"),
+                    subtitle = tr("日历、通讯录、定位、闹钟与通知权限", "Calendar, contacts, location, alarms & notifications"),
+                    leadingIcon = Icons.Rounded.PermDeviceInformation,
+                    onClick = onOpenDeviceTools
                 )
-                InsetDivider()
-                val curAvatarStyle = BotAvatarStyle.fromId(state.avatarStyle)
-                InsetNavRow(
-                    title = tr("Bot 图标样式", "Bot Icon Style"),
-                    trailingText = if (isZh) curAvatarStyle.nameZh else curAvatarStyle.nameEn,
-                    leadingIcon = Icons.Rounded.Style,
-                    onClick = onOpenAvatarStyle
-                )
+                if (!isMember) {
+                    InsetDivider()
+                    InsetNavRow(
+                        title = tr("导入记忆", "Import memory"),
+                        leadingIcon = Icons.Rounded.MoveToInbox,
+                        onClick = { NativeActivityLauncher.launchMigrate(context) }
+                    )
+                }
             }
 
-            // 7. System (Updates, About & Sign Out; connection & device controls consolidated under Account & Connection)
+            // 6. System (Timezone, Updates, About & Sign Out)
             SectionLabel(tr("系统", "System"))
             var updaterState by remember { mutableIntStateOf(AppUpdater.state()) }
             var updaterInfo by remember { mutableStateOf(AppUpdater.info()) }
@@ -666,7 +640,40 @@ fun SettingsHomeScreen(
                 AppUpdater.STATE_DOWNLOADING -> tr("下载中…", "Downloading…")
                 else -> "v$installedVerName"
             }
-            InsetGroup(highlighted = highlightedSection == "connection" || highlightedSection == "updates" || highlightedSection == "about") {
+            InsetGroup(highlighted = highlightedSection == "connection" || highlightedSection == "updates" || highlightedSection == "about" || highlightedSection == "timezone") {
+                InsetToggleRow(
+                    title = tr("自动设置时区", "Set time zone automatically"),
+                    subtitle = tr("Bot 的电脑跟随本设备时区", "Your Bot's computer follows this device's time zone"),
+                    checked = !state.hostSettings.userTimeZoneOverride,
+                    leadingIcon = Icons.Rounded.Schedule,
+                    enabled = !savingTz,
+                    onCheckedChange = { auto ->
+                        val tz = ZoneId.systemDefault().id
+                        savingTz = true
+                        scope.launch {
+                            runCatching {
+                                repository.updateHostSettingsPatch(buildJsonObject {
+                                    put("userTimeZoneOverride", !auto)
+                                    if (auto) put("userTimeZone", tz)
+                                })
+                            }.onSuccess {
+                                haptics.confirm()
+                            }.onFailure { err ->
+                                toastMutationError("更新时区失败", "Failed to update time zone", err)
+                            }
+                            savingTz = false
+                        }
+                    }
+                )
+                InsetDivider()
+                InsetNavRow(
+                    title = tr("时区", "Time zone"),
+                    trailingText = state.hostSettings.userTimeZone.ifBlank { ZoneId.systemDefault().id },
+                    leadingIcon = Icons.Rounded.Public,
+                    enabled = state.hostSettings.userTimeZoneOverride,
+                    onClick = { onOpenSubpage(SettingsSubpageRoute.TIMEZONE) }
+                )
+                InsetDivider()
                 InsetNavRow(
                     title = tr("软件更新", "Software Update"),
                     trailingText = updateTrailing,

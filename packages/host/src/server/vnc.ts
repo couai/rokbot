@@ -2341,6 +2341,17 @@ export function injectVncEmbedBridge(html: string): string {
   return `${payload}\n${html}`;
 }
 
+/**
+ * noVNC 1.3 builds its websocket URL as `ws://host/` + `path`, so a `path` that already
+ * carries a leading slash yields `//vnc/<slot>/websockify?...`. Browsers resolve that
+ * against the page origin and send it as a protocol-relative URL (`GET //vnc/...`), which
+ * Node's `new URL()` would otherwise parse as hostname=`vnc`. Fold only the known upgrade
+ * path back to a single slash; never rewrite arbitrary protocol-relative URLs.
+ */
+export function normalizeVncUpgradeUrl(rawUrl: string | undefined | null): string {
+  return rawUrl ? rawUrl.replace(/^\/\/(?=vnc\/(?:desktop|fork)\/websockify(?:\?|$))/, '/') : '/';
+}
+
 export function parseVncPath(rawPathname: string): { slot: 'desktop' | 'fork'; asset: string; isWs: boolean } | null {
   // Normalize legacy double-slash //vnc/...
   const pathname = rawPathname.replace(/^\/+/, '/');

@@ -24,10 +24,12 @@ import { mimeForFilename, readImageDimensions } from '../server/attachments.js';
 import { compileCanvasTsx } from '../server/canvas-compiler.js';
 import { extractDocumentText } from '../util/doc-extract.js';
 import { sha256Hex, uuid } from '../util/ids.js';
+import { fetchWithTransientRetry } from '../util/fetch-retry.js';
 import { scrubSecrets } from '../util/vault-crypto.js';
 import { generateArtisticAvatarPng, makeDemoPng } from '../util/png.js';
 import type { CuaRelay } from './cua-relay.js';
 import { runBoxBrowserAction, validateBrowserUrl, validateUploadPaths } from './box-browser.js';
+import { DeferredInteractionPauseError } from './engine/tool-framework.js';
 import { isOasisAvailable, runOasisAction } from './oasis-browser.js';
 import { compileVmprintPdf, type VmprintMargins, type VmprintPageSize, type VmprintPreset } from './vmprint-doc.js';
 import { registerToolHints } from './engine/tool-hints.js';
@@ -250,6 +252,22 @@ export const KERNEL_TOOL_SPECS: ToolSpec[] = [
     name: 'library_list',
     description: 'List files stored in the agent library.',
     parameters: { type: 'object', properties: {} },
+  },
+  {
+    name: 'ListAttachments',
+    description:
+      'List recent uploaded or generated file/audio/image/video attachments in this conversation along with their exact paths, MIME types, sizes, and timestamps. Use this to recover file paths for TranscribeAudio, doc_extract_text, CopyToBox, or UpdateAvatar across turns.',
+    parameters: {
+      type: 'object',
+      properties: {
+        limit: { type: 'number', description: 'Max attachments to return (default 20, max 50).' },
+        kind: {
+          type: 'string',
+          enum: ['all', 'audio', 'image', 'video', 'document'],
+          description: 'Filter attachments by media kind (default "all").',
+        },
+      },
+    },
   },
   {
     name: 'generate_demo_image',
@@ -622,6 +640,7 @@ export const KERNEL_TOOL_SPECS: ToolSpec[] = [
       properties: {
         content: { type: 'string' },
         message: { type: 'string' },
+        replyTo: { type: 'string', description: 'Optional transcript entry ID to quote-reply to.' },
       },
       required: ['content'],
     },
@@ -992,7 +1011,7 @@ export const KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'UpdateAgent',
-    description: 'Update another accessible bot profile (name, title, description, instructions, avatar shape/color/style).',
+    description: 'Update another accessible bot profile (name, title, description, instructions, avatar shape/color/style, voice).',
     parameters: {
       type: 'object',
       properties: {
@@ -1004,6 +1023,9 @@ export const KERNEL_TOOL_SPECS: ToolSpec[] = [
         avatarShape: { type: 'string' },
         avatarColor: { type: 'string' },
         avatarStyle: { type: 'string' },
+        voiceId: { type: 'string', description: 'Default TTS voice ID or reference ID for this bot.' },
+        voiceSpeed: { type: 'number', description: 'Default TTS speech speed (0.5 to 2.0).' },
+        voiceLanguage: { type: 'string', description: 'Default voice language code (e.g. "zh-CN", "en-US").' },
       },
       required: ['agentId'],
     },
@@ -1022,7 +1044,7 @@ export const KERNEL_TOOL_SPECS: ToolSpec[] = [
   // Bot self-management tools
   {
     name: 'UpdateProfile',
-    description: 'Update this bot own profile (name, title, description, instructions, avatar shape/color/style, notification/sidebar settings).',
+    description: 'Update this bot own profile (name, title, description, instructions, avatar shape/color/style, voice, notification/sidebar settings).',
     parameters: {
       type: 'object',
       properties: {
@@ -1033,6 +1055,9 @@ export const KERNEL_TOOL_SPECS: ToolSpec[] = [
         avatarShape: { type: 'string' },
         avatarColor: { type: 'string' },
         avatarStyle: { type: 'string' },
+        voiceId: { type: 'string', description: 'Default TTS voice ID or reference ID for this bot.' },
+        voiceSpeed: { type: 'number', description: 'Default TTS speech speed (0.5 to 2.0).' },
+        voiceLanguage: { type: 'string', description: 'Default voice language code (e.g. "zh-CN", "en-US").' },
         notifyOnUpdatesEnabled: { type: 'boolean' },
         isHiddenFromSidebar: { type: 'boolean' },
       },
@@ -1121,6 +1146,7 @@ export const KERNEL_TOOL_SPECS: ToolSpec[] = [
       properties: {
         groupId: { type: 'string', description: 'Group chat ID.' },
         message: { type: 'string', description: 'Message content to post.' },
+        replyTo: { type: 'string', description: 'Optional transcript entry ID in the group chat to quote-reply to.' },
         triggerReplies: { type: 'boolean', description: 'Whether to wake group member bots to respond.' },
       },
       required: ['groupId', 'message'],
@@ -1639,6 +1665,7 @@ export type SendToUserFn = (params: {
   content: string;
   requestId?: string;
   author?: { id: string; name: string; kind: 'agent' };
+  replyTo?: string;
 }) => { ok: boolean; entryId?: string };
 
 export type RunSubagentFn = (params: {
@@ -1717,6 +1744,9 @@ export interface ToolRunnerHooks {
     avatarShape?: string;
     avatarColor?: string;
     avatarStyle?: string;
+    voiceId?: string;
+    voiceSpeed?: number;
+    voiceLanguage?: string;
     notifyOnUpdatesEnabled?: boolean;
     isHiddenFromSidebar?: boolean;
   }) => { ok: boolean; agent?: Record<string, unknown>; error?: string };
@@ -1747,6 +1777,7 @@ export interface ToolRunnerHooks {
     userId: string;
     groupId: string;
     message: string;
+    replyTo?: string;
     triggerReplies?: boolean;
   }) => { ok: boolean; entryId?: string; error?: string };
   onSkillsChanged?: (agentId: string, ownerUserId: string) => void;
@@ -2338,6 +2369,36 @@ export class ToolRunner {
       author?: { id: string; name: string; kind: 'agent' };
     },
   ): Promise<ToolExecutionResult> {
+    try {
+      return await this.executeInner(agentId, userId, toolName, args, opts);
+    } catch (err) {
+      if (
+        (err instanceof Error && err.name === 'AbortError') ||
+        err instanceof DeferredInteractionPauseError
+      ) {
+        throw err;
+      }
+      return {
+        output: {
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        },
+        isError: true,
+      };
+    }
+  }
+
+  private async executeInner(
+    agentId: string,
+    userId: string,
+    toolName: string,
+    args: Record<string, unknown>,
+    opts?: {
+      conversationAgentId?: string;
+      requestId?: string;
+      author?: { id: string; name: string; kind: 'agent' };
+    },
+  ): Promise<ToolExecutionResult> {
     const convId = opts?.conversationAgentId ?? agentId;
 
     if (toolName === 'demo_calculator') {
@@ -2401,17 +2462,39 @@ export class ToolRunner {
         return { output: { error: 'tasks array or title is required' }, isError: true };
       }
       let snapshot = null;
+      let succeeded = 0;
+      const failed: Array<{ title?: string; key?: string; error: string }> = [];
       for (const item of rawList) {
-        snapshot = this.db.mutateAgentTask(agentId, {
-          op: 'create',
-          key: typeof item.key === 'string' ? item.key : undefined,
-          title: String(item.title ?? ''),
-          status: typeof item.status === 'string' ? item.status : undefined,
-          notes: typeof item.notes === 'string' ? item.notes : undefined,
-          pinned: Boolean(item.pinned),
-        });
+        try {
+          snapshot = this.db.mutateAgentTask(agentId, {
+            op: 'create',
+            key: typeof item.key === 'string' ? item.key : undefined,
+            title: String(item.title ?? ''),
+            status: typeof item.status === 'string' ? item.status : undefined,
+            notes: typeof item.notes === 'string' ? item.notes : undefined,
+            pinned: Boolean(item.pinned),
+          });
+          succeeded += 1;
+        } catch (err) {
+          failed.push({
+            ...(typeof item.title === 'string' ? { title: item.title } : {}),
+            ...(typeof item.key === 'string' ? { key: item.key } : {}),
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
       }
-      this.hooks.onTasksChanged?.(agentId);
+      if (succeeded > 0) this.hooks.onTasksChanged?.(agentId);
+      if (failed.length > 0) {
+        return {
+          output: {
+            ok: false,
+            error: failed.map((f) => f.error).join('; '),
+            failed,
+            ...(snapshot ? { snapshot } : {}),
+          },
+          isError: true,
+        };
+      }
       return { output: { ok: true, snapshot } };
     }
 
@@ -2425,19 +2508,41 @@ export class ToolRunner {
         return { output: { error: 'updates array or id/key is required' }, isError: true };
       }
       let snapshot = null;
+      let succeeded = 0;
+      const failed: Array<{ id?: string; key?: string; error: string }> = [];
       for (const item of rawUpdates) {
-        snapshot = this.db.mutateAgentTask(agentId, {
-          op: 'update',
-          id: typeof item.id === 'string' ? item.id : undefined,
-          key: typeof item.key === 'string' ? item.key : undefined,
-          title: typeof item.title === 'string' ? item.title : undefined,
-          status: typeof item.status === 'string' ? item.status : undefined,
-          notes: typeof item.notes === 'string' ? item.notes : undefined,
-          done: typeof item.done === 'boolean' ? item.done : undefined,
-          pinned: typeof item.pinned === 'boolean' ? item.pinned : undefined,
-        });
+        try {
+          snapshot = this.db.mutateAgentTask(agentId, {
+            op: 'update',
+            id: typeof item.id === 'string' ? item.id : undefined,
+            key: typeof item.key === 'string' ? item.key : undefined,
+            title: typeof item.title === 'string' ? item.title : undefined,
+            status: typeof item.status === 'string' ? item.status : undefined,
+            notes: typeof item.notes === 'string' ? item.notes : undefined,
+            done: typeof item.done === 'boolean' ? item.done : undefined,
+            pinned: typeof item.pinned === 'boolean' ? item.pinned : undefined,
+          });
+          succeeded += 1;
+        } catch (err) {
+          failed.push({
+            ...(typeof item.id === 'string' ? { id: item.id } : {}),
+            ...(typeof item.key === 'string' ? { key: item.key } : {}),
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
       }
-      this.hooks.onTasksChanged?.(agentId);
+      if (succeeded > 0) this.hooks.onTasksChanged?.(agentId);
+      if (failed.length > 0) {
+        return {
+          output: {
+            ok: false,
+            error: failed.map((f) => f.error).join('; '),
+            failed,
+            ...(snapshot ? { snapshot } : {}),
+          },
+          isError: true,
+        };
+      }
       return { output: { ok: true, snapshot } };
     }
 
@@ -2502,6 +2607,9 @@ export class ToolRunner {
         ...(typeof args.avatarShape === 'string' ? { avatarShape: args.avatarShape.trim() } : {}),
         ...(typeof args.avatarColor === 'string' ? { avatarColor: args.avatarColor.trim() } : {}),
         ...(typeof args.avatarStyle === 'string' ? { avatarStyle: args.avatarStyle.trim() } : {}),
+        ...(typeof args.voiceId === 'string' ? { voiceId: args.voiceId.trim() } : {}),
+        ...(typeof args.voiceSpeed === 'number' ? { voiceSpeed: args.voiceSpeed } : {}),
+        ...(typeof args.voiceLanguage === 'string' ? { voiceLanguage: args.voiceLanguage.trim() } : {}),
       });
       return { output: res, isError: !res.ok };
     }
@@ -2533,6 +2641,9 @@ export class ToolRunner {
         ...(typeof args.avatarShape === 'string' ? { avatarShape: args.avatarShape.trim() } : {}),
         ...(typeof args.avatarColor === 'string' ? { avatarColor: args.avatarColor.trim() } : {}),
         ...(typeof args.avatarStyle === 'string' ? { avatarStyle: args.avatarStyle.trim() } : {}),
+        ...(typeof args.voiceId === 'string' ? { voiceId: args.voiceId.trim() } : {}),
+        ...(typeof args.voiceSpeed === 'number' ? { voiceSpeed: args.voiceSpeed } : {}),
+        ...(typeof args.voiceLanguage === 'string' ? { voiceLanguage: args.voiceLanguage.trim() } : {}),
         ...(typeof args.notifyOnUpdatesEnabled === 'boolean'
           ? { notifyOnUpdatesEnabled: args.notifyOnUpdatesEnabled }
           : {}),
@@ -2715,6 +2826,7 @@ export class ToolRunner {
         userId,
         groupId,
         message,
+        ...(typeof args.replyTo === 'string' && args.replyTo.trim() ? { replyTo: args.replyTo.trim() } : {}),
         triggerReplies: args.triggerReplies === true,
       });
       return { output: res, isError: !res.ok };
@@ -3035,10 +3147,16 @@ export class ToolRunner {
         try {
           const safeUrl = validateBrowserUrl(genRes.videoUrl);
           const fetchFn = this.hooks.fetchImpl ?? (globalThis.fetch as unknown as FetchLike);
-          const vidResp = await fetchFn(safeUrl, {
-            method: 'GET',
-            signal: AbortSignal.timeout(90_000),
-          });
+          const vidSignal = AbortSignal.timeout(90_000);
+          const vidResp = await fetchWithTransientRetry(
+            fetchFn,
+            safeUrl,
+            {
+              method: 'GET',
+              signal: vidSignal,
+            },
+            { delaysMs: [400, 1000], signal: vidSignal, retryOn5xx: true },
+          );
           if (!vidResp.ok) {
             return {
               output: {
@@ -3139,12 +3257,16 @@ export class ToolRunner {
         (typeof agentRec?.voice?.voiceId === 'string' && agentRec.voice.voiceId.trim()) ||
         (typeof agentRec?.voice?.id === 'string' && agentRec.voice.id.trim()) ||
         undefined;
+      const botSpeed =
+        typeof agentRec?.voice?.speed === 'number' && Number.isFinite(agentRec.voice.speed)
+          ? Math.round(Math.max(0.5, Math.min(2.0, agentRec.voice.speed)) * 100) / 100
+          : undefined;
       const requestedVoice =
         (typeof args.voice === 'string' && args.voice.trim()) || botVoice || undefined;
       const speed =
         typeof args.speed === 'number' && Number.isFinite(args.speed)
           ? Math.round(Math.max(0.5, Math.min(2.0, args.speed)) * 100) / 100
-          : undefined;
+          : botSpeed;
 
       const cfg = readVoiceConfig(this.db.dataDir);
       let audioBuf: Buffer;
@@ -3245,6 +3367,7 @@ export class ToolRunner {
           model: resolvedModel,
           transcript: spokenText,
           sentToChat: true,
+          note: 'Voice note already delivered to chat. End the turn silently without sending a redundant confirmation message or repeating the spoken text unless the user also asked for text.',
         },
         voiceAttachment: {
           path: absPath,
@@ -3464,6 +3587,7 @@ export class ToolRunner {
           content,
           requestId: opts?.requestId,
           author: opts?.author,
+          ...(typeof args.replyTo === 'string' && args.replyTo.trim() ? { replyTo: args.replyTo.trim() } : {}),
         });
         return { output: res, isError: !res.ok };
       }
@@ -3733,6 +3857,57 @@ export class ToolRunner {
         .prepare('SELECT name, size_bytes, content_type, updated_at_ms FROM library_files WHERE agent_id = ? ORDER BY name ASC')
         .all(agentId);
       return { output: { files: rows } };
+    }
+
+    if (toolName === 'ListAttachments' || toolName === 'list_attachments') {
+      const limit = typeof args.limit === 'number' && Number.isFinite(args.limit)
+        ? Math.max(1, Math.min(50, Math.round(args.limit)))
+        : 20;
+      const kindFilter = typeof args.kind === 'string' && args.kind.trim() ? args.kind.trim().toLowerCase() : 'all';
+      const fetchLimit = kindFilter === 'all' ? limit : 200;
+      const rows = this.db.db
+        .prepare(
+          'SELECT id, file_name, file_path, mime_type, size_bytes, created_at_ms FROM attachments WHERE agent_id = ? ORDER BY created_at_ms DESC LIMIT ?',
+        )
+        .all(convId, fetchLimit) as Array<{
+        id: string;
+        file_name: string;
+        file_path: string;
+        mime_type: string;
+        size_bytes: number;
+        created_at_ms: number;
+      }>;
+      const classifyKind = (fileName: string, mimeType: string): 'audio' | 'image' | 'video' | 'document' => {
+        const m = mimeType.toLowerCase();
+        const ext = path.extname(fileName).toLowerCase();
+        if (m.startsWith('audio/') || ['.mp3', '.wav', '.m4a', '.ogg', '.opus', '.webm', '.aac', '.flac'].includes(ext)) {
+          return 'audio';
+        }
+        if (m.startsWith('image/') || ['.png', '.jpg', '.jpeg', '.webp', '.gif', '.heic', '.avif'].includes(ext)) {
+          return 'image';
+        }
+        if (m.startsWith('video/') || ['.mp4', '.mov', '.mkv', '.avi'].includes(ext)) {
+          return 'video';
+        }
+        return 'document';
+      };
+      const items = rows
+        .map((r) => {
+          const itemKind = classifyKind(r.file_name, r.mime_type);
+          return {
+            id: r.id,
+            fileName: r.file_name,
+            path: r.file_path,
+            mimeType: r.mime_type,
+            kind: itemKind,
+            sizeBytes: r.size_bytes,
+            createdAtMs: r.created_at_ms,
+            exists: fs.existsSync(r.file_path),
+          };
+        })
+        .filter((it) => kindFilter === 'all' || it.kind === kindFilter)
+        .slice(0, limit);
+      return { output: { ok: true, attachments: items } };
     }
 
     if (toolName === 'generate_demo_image') {

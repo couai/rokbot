@@ -140,14 +140,20 @@ class ManagedSseStream {
   private readonly maxRetryMs = 30_000;
   private readonly silenceTimeoutMs = 45_000;
   private readonly healthyResetMs = 60_000;
+  private readonly headerTimeoutMs: number;
   private controller: AbortController | null = null;
   private attemptController: AbortController | null = null;
+  private sleepController: AbortController | null = null;
+  private restartRequested = false;
+  private open = false;
+  private lastActivityAt = 0;
   private running = false;
 
   constructor(opts: {
     stream: 'events' | 'notifications';
     extraHeaders?: Record<string, string>;
     getHeaders?: () => Record<string, string>;
+    headerTimeoutMs?: number;
     getTarget: () => Promise<{ url: string; fallbackUrl?: string; token: string; accountId: string } | null>;
     fetchImpl: typeof fetch;
     sleepFn: (ms: number, signal: AbortSignal) => Promise<void>;
@@ -158,6 +164,7 @@ class ManagedSseStream {
     this.stream = opts.stream;
     this.extraHeaders = opts.extraHeaders ?? {};
     this.getHeaders = opts.getHeaders ?? (() => ({}));
+    this.headerTimeoutMs = opts.headerTimeoutMs ?? 8_000;
     this.getTarget = opts.getTarget;
     this.fetchImpl = opts.fetchImpl;
     this.sleepFn = opts.sleepFn;
@@ -172,6 +179,14 @@ class ManagedSseStream {
     return this.running;
   }
 
+  isOpen(): boolean {
+    return this.open;
+  }
+
+  isStale(maxIdleMs = 20_000): boolean {
+    return !this.open || this.lastActivityAt === 0 || Date.now() - this.lastActivityAt >= maxIdleMs;
+  }
+
   start(): void {
     if (this.running) return;
     this.running = true;
@@ -184,16 +199,71 @@ class ManagedSseStream {
       this.start();
       return;
     }
+    this.restartRequested = true;
     this.attemptController?.abort();
+    this.sleepController?.abort();
   }
 
   stop(): void {
     this.running = false;
+    this.restartRequested = false;
+    this.open = false;
     this.attemptController?.abort();
+    this.sleepController?.abort();
     this.controller?.abort();
     this.controller = null;
     this.attemptController = null;
+    this.sleepController = null;
     this.onState({ stream: this.stream, state: 'closed' });
+  }
+
+  private async fetchWithHeaderTimeout(
+    url: string,
+    headers: Record<string, string>,
+    attemptSignal: AbortSignal,
+    timeoutMs: number,
+  ): Promise<{ res: Response; cleanup: () => void }> {
+    if (timeoutMs <= 0 || !Number.isFinite(timeoutMs)) {
+      const res = await this.fetchImpl(url, {
+        method: 'GET',
+        headers,
+        signal: attemptSignal,
+      });
+      return { res, cleanup: () => {} };
+    }
+    const fetchCtrl = new AbortController();
+    let timedOut = false;
+    const onAttemptAbort = () => fetchCtrl.abort();
+    if (attemptSignal.aborted) {
+      fetchCtrl.abort();
+    } else {
+      attemptSignal.addEventListener('abort', onAttemptAbort, { once: true });
+    }
+    const timer = setTimeout(() => {
+      timedOut = true;
+      fetchCtrl.abort();
+    }, timeoutMs);
+    timer.unref?.();
+    const cleanup = () => {
+      clearTimeout(timer);
+      attemptSignal.removeEventListener('abort', onAttemptAbort);
+    };
+    try {
+      const res = await this.fetchImpl(url, {
+        method: 'GET',
+        headers,
+        signal: fetchCtrl.signal,
+      });
+      // Header received: stop the header timeout, but keep attemptSignal linked so restart()/stop() aborts the body stream!
+      clearTimeout(timer);
+      return { res, cleanup };
+    } catch (err) {
+      cleanup();
+      if (timedOut && !attemptSignal.aborted) {
+        throw new Error(`SSE header timeout after ${timeoutMs}ms`);
+      }
+      throw err;
+    }
   }
 
   private async loop(outerSignal: AbortSignal): Promise<void> {
@@ -218,6 +288,7 @@ class ManagedSseStream {
 
       const openedAt = Date.now();
       let silenceTimer: ReturnType<typeof setTimeout> | null = null;
+      let fetchCleanup: (() => void) | null = null;
       const resetSilenceTimer = () => {
         if (silenceTimer) clearTimeout(silenceTimer);
         silenceTimer = setTimeout(() => {
@@ -239,19 +310,18 @@ class ManagedSseStream {
         }
 
         let res: Response;
+        const primaryTimeoutMs = target.fallbackUrl
+          ? Math.min(this.headerTimeoutMs, 5_000)
+          : this.headerTimeoutMs;
         try {
-          res = await this.fetchImpl(target.url, {
-            method: 'GET',
-            headers,
-            signal: attemptSignal,
-          });
+          const opened = await this.fetchWithHeaderTimeout(target.url, headers, attemptSignal, primaryTimeoutMs);
+          res = opened.res;
+          fetchCleanup = opened.cleanup;
         } catch (primaryErr) {
           if (target.fallbackUrl && !attemptSignal.aborted) {
-            res = await this.fetchImpl(target.fallbackUrl, {
-              method: 'GET',
-              headers,
-              signal: attemptSignal,
-            });
+            const opened = await this.fetchWithHeaderTimeout(target.fallbackUrl, headers, attemptSignal, this.headerTimeoutMs);
+            res = opened.res;
+            fetchCleanup = opened.cleanup;
           } else {
             throw primaryErr;
           }
@@ -266,6 +336,8 @@ class ManagedSseStream {
           throw new Error(`SSE HTTP ${res.status}`);
         }
 
+        this.open = true;
+        this.lastActivityAt = Date.now();
         this.onState({ stream: this.stream, state: 'open' });
         resetSilenceTimer();
 
@@ -312,6 +384,7 @@ class ManagedSseStream {
         while (!attemptSignal.aborted) {
           const { value, done } = await reader.read();
           if (done) break;
+          this.lastActivityAt = Date.now();
           resetSilenceTimer();
           if (Date.now() - openedAt >= this.healthyResetMs) {
             attempt = 0;
@@ -352,11 +425,19 @@ class ManagedSseStream {
         // Reconnect below unless aborted by stop().
       } finally {
         if (silenceTimer) clearTimeout(silenceTimer);
+        fetchCleanup?.();
+        fetchCleanup = null;
+        this.open = false;
         outerSignal.removeEventListener('abort', onOuterAbort);
         this.attemptController = null;
       }
 
       if (outerSignal.aborted) break;
+      if (this.restartRequested) {
+        this.restartRequested = false;
+        attempt = 0;
+        continue;
+      }
 
       if (Date.now() - openedAt >= this.healthyResetMs) {
         attempt = 0;
@@ -365,7 +446,22 @@ class ManagedSseStream {
       const delayMs = Math.max(100, Math.floor(Math.random() * cap));
       attempt += 1;
       this.onState({ stream: this.stream, state: 'connecting', retryInMs: delayMs });
-      await this.sleepFn(delayMs, outerSignal);
+      const sleepCtrl = new AbortController();
+      this.sleepController = sleepCtrl;
+      const onOuterSleepAbort = () => sleepCtrl.abort();
+      outerSignal.addEventListener('abort', onOuterSleepAbort, { once: true });
+      try {
+        await this.sleepFn(delayMs, sleepCtrl.signal);
+      } finally {
+        outerSignal.removeEventListener('abort', onOuterSleepAbort);
+        if (this.sleepController === sleepCtrl) {
+          this.sleepController = null;
+        }
+      }
+      if (this.restartRequested && !outerSignal.aborted) {
+        this.restartRequested = false;
+        attempt = 0;
+      }
     }
     } finally {
       this.running = false;
@@ -398,6 +494,7 @@ export class HostBridge {
   private readonly vncTicketCache = new Map<string, string>();
   private subscribedChannels = new Set<string>();
   private foreground = true;
+  private backgroundedAtMs = 0;
   private verifyingAuthAccountId: string | null = null;
 
   constructor(options: HostBridgeOptions) {
@@ -471,12 +568,29 @@ export class HostBridge {
     return this.fetchImpl;
   }
 
+  isEventsStreamHealthy(maxIdleMs = 20_000): boolean {
+    const events = this.streams.get('events');
+    return Boolean(events && events.isOpen() && !events.isStale(maxIdleMs));
+  }
+
   setForeground(focused: boolean): void {
     const next = Boolean(focused);
     const changed = this.foreground !== next;
     this.foreground = next;
+    if (!next) {
+      if (changed) {
+        this.backgroundedAtMs = Date.now();
+        this.streams.get('notifications')?.restart();
+      }
+      return;
+    }
+    this.backgroundedAtMs = 0;
     if (changed) {
       this.streams.get('notifications')?.restart();
+    }
+    const events = this.streams.get('events');
+    if (events && events.isStale(20_000)) {
+      events.restart();
     }
   }
 
@@ -1106,6 +1220,11 @@ export class HostBridge {
       existing.start();
     } else if (stream === 'events' && Array.isArray(channels) && channels.length > 0) {
       existing.restart();
+    } else if (!existing.isOpen()) {
+      existing.restart();
+    } else {
+      const cached = this.streamStates.get(stream);
+      if (cached) this.onConnectionChange?.(cached);
     }
   }
 

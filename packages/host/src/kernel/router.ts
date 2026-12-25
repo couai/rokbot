@@ -36,7 +36,8 @@ import {
   parseOpenRouterModelsPayload,
 } from './model-catalog.js';
 import type { MagpiePluginHost } from './magpie-plugin-host.js';
-import type { ModelOAuthManager } from './oauth-providers.js';
+import { OAuthTransientError, type ModelOAuthManager } from './oauth-providers.js';
+import { isTransientNetworkError } from '../util/fetch-retry.js';
 import { createCursorChatFetch, fetchCursorModels } from './providers/cursor-adapter.js';
 import { DemoLlmProvider } from './providers/demo.js';
 import { createProvider } from './providers/index.js';
@@ -1317,6 +1318,9 @@ export class ModelRouter {
       const meta = await this.oauthManager.resolveAccessTokenWithMeta(provCfg.oauthAccountId, { forceRefresh }).catch((err) => {
         if (err instanceof ProviderError) throw err;
         const msg = err instanceof Error ? err.message : String(err);
+        if (err instanceof OAuthTransientError || isTransientNetworkError(err)) {
+          throw new ProviderError(`OAuth token refresh network error: ${msg}`, null, true, provCfg.id);
+        }
         throw new ProviderError(msg, 401, false, provCfg.id);
       });
       const oauthHeaders = this.buildOAuthHeaders(provCfg.oauthProviderId, meta.token, meta.chatgptAccountId);

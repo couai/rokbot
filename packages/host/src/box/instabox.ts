@@ -4,13 +4,33 @@ import { redactBoxSecrets } from './registry.js';
 export const INSTABOX_DEFAULT_BASE_URL = 'https://api.instabox.sh';
 export const INSTABOX_HOST_DIRECT_GATEWAY_PORT = 18443;
 export const INSTABOX_HOST_DIRECT_DESKTOP_PORT = 6080;
+export const INSTABOX_DOCKER_EXEC_PORT = 13370;
+export const INSTABOX_DOCKER_WINDOW_PORT = 13390;
+export const INSTABOX_DOCKER_DESKTOP_VNC_PORT = 16080;
+export const INSTABOX_DOCKER_FORK_VNC_PORT = 16081;
 export const INSTABOX_EDGE_COOKIE_NAME = '__Host-instabox_port_auth';
 export const INSTABOX_DEFAULT_TEMPLATE_ID = 'agent-browser';
+export const INSTABOX_DEFAULT_BOX_IMAGE = 'ghcr.io/hongfaqiu/rokbot-box:latest';
 export const INSTABOX_PREFERRED_SNAPSHOTS = [
+  'rokbot-box-native-v2',
   'box-native-root-v2-slim',
   'box-native-root-v1',
-  'box-7891cb0',
 ] as const;
+
+const OCI_IMAGE_REF_RE = /^[A-Za-z0-9][A-Za-z0-9._/:@-]{1,255}$/;
+
+export function validateInstaboxBoxImage(raw?: string): string {
+  const candidate = String(raw ?? process.env.ROKBOT_INSTABOX_BOX_IMAGE ?? INSTABOX_DEFAULT_BOX_IMAGE).trim();
+  if (!candidate) return INSTABOX_DEFAULT_BOX_IMAGE;
+  if (!OCI_IMAGE_REF_RE.test(candidate) || candidate.includes('..') || candidate.startsWith('-')) {
+    throw new InstaboxError(
+      INSTABOX_ERROR_CODES.BAD_RESPONSE,
+      `Invalid Box OCI image reference: ${candidate}`,
+      { status: 400 },
+    );
+  }
+  return candidate;
+}
 
 export const INSTABOX_DEFAULT_SPEC = {
   vcpus: 4,
@@ -102,6 +122,7 @@ export interface InstaboxOnboardOptions {
   machineId?: string;
   snapshotId?: string;
   templateId?: string;
+  boxImage?: string;
   spec?: InstaboxSpec;
   gatewayPort?: number;
   desktopPort?: number;
@@ -644,16 +665,21 @@ export class InstaboxClient {
 }
 
 /**
- * Generates an idempotent bootstrap shell script that installs a single-port, zero-dependency
- * RokBot `boxd`-compatible gateway on the Instabox machine (loopback-bound, nftables-guarded,
- * keeping TCP port 22 open). ROKBOT_NODE_TOKEN is read strictly from env, never interpolated.
+ * Generates an idempotent bootstrap shell script that deploys the native `rokbot-box`
+ * Docker container (default `ghcr.io/hongfaqiu/rokbot-box:latest`, including Office &
+ * anti-bot stealth suites) on loopback ports 13370/13390/16080/16081 (avoiding collision
+ * with Instabox VM's own 1337/1338/1339 agent) and fronts it with a single-port,
+ * zero-dependency `rokbot-box/v1` gateway on `127.0.0.1:<gatewayPort>`, guarded by
+ * nftables (keeping TCP port 22 open). ROKBOT_NODE_TOKEN is read strictly from env.
  */
 export function renderNativeInstaboxBootstrapScript(opts: {
   gatewayPort?: number;
   desktopPort?: number;
+  boxImage?: string;
 } = {}): string {
   const gatewayPort = Math.trunc(opts.gatewayPort ?? INSTABOX_HOST_DIRECT_GATEWAY_PORT);
   const desktopPort = Math.trunc(opts.desktopPort ?? INSTABOX_HOST_DIRECT_DESKTOP_PORT);
+  const boxImage = validateInstaboxBoxImage(opts.boxImage);
   if (!Number.isInteger(gatewayPort) || gatewayPort < 1024 || gatewayPort > 65535 || gatewayPort === 22) {
     throw new InstaboxError(INSTABOX_ERROR_CODES.BAD_RESPONSE, 'Invalid gateway port', { status: 400 });
   }
@@ -666,6 +692,41 @@ export function renderNativeInstaboxBootstrapScript(opts: {
     'export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
     'if [ -z "${ROKBOT_NODE_TOKEN:-}" ]; then echo "ROKBOT_NODE_TOKEN env var is required" >&2; exit 2; fi',
     'NODE_BIN="$(command -v node || echo /usr/local/bin/node)"',
+    `ROKBOT_BOX_IMAGE='${boxImage}'`,
+    `BOX_EXEC_PORT=${INSTABOX_DOCKER_EXEC_PORT}`,
+    `BOX_WINDOW_PORT=${INSTABOX_DOCKER_WINDOW_PORT}`,
+    `BOX_DESKTOP_VNC_PORT=${INSTABOX_DOCKER_DESKTOP_VNC_PORT}`,
+    `BOX_FORK_VNC_PORT=${INSTABOX_DOCKER_FORK_VNC_PORT}`,
+    'DATA_ROOT="/srv/rokbot-box"',
+    'if [ -d /data ] && [ -w /data ]; then DATA_ROOT="/data/rokbot-box"; fi',
+    'is_native_boxd() {',
+    '  curl -fsS --max-time 1 "$1/health" 2>/dev/null | grep -q \'"protocol"[[:space:]]*:[[:space:]]*"rokbot-box/v1"\'',
+    '}',
+    'if ! is_native_boxd "http://127.0.0.1:1337" && command -v docker >/dev/null 2>&1; then',
+    '  sudo mkdir -p "${DATA_ROOT}/home" "${DATA_ROOT}/workspace"',
+    '  DOCKER_CMD="docker"',
+    '  if ! docker info >/dev/null 2>&1 && sudo docker info >/dev/null 2>&1; then DOCKER_CMD="sudo docker"; fi',
+    '  $DOCKER_CMD pull "${ROKBOT_BOX_IMAGE}"',
+    '  CUR_IMG="$($DOCKER_CMD inspect -f "{{.Config.Image}}" rokbot-box 2>/dev/null || true)"',
+    '  CUR_RUN="$($DOCKER_CMD inspect -f "{{.State.Running}}" rokbot-box 2>/dev/null || true)"',
+    '  if [ "${CUR_IMG}" != "${ROKBOT_BOX_IMAGE}" ] || [ "${CUR_RUN}" != "true" ]; then',
+    '    $DOCKER_CMD rm -f rokbot-box >/dev/null 2>&1 || true',
+    '    $DOCKER_CMD run -d --name rokbot-box --restart unless-stopped --shm-size=1g \\',
+    '      -p "127.0.0.1:${BOX_EXEC_PORT}:1337" \\',
+    '      -p "127.0.0.1:${BOX_WINDOW_PORT}:1339" \\',
+    '      -p "127.0.0.1:${BOX_DESKTOP_VNC_PORT}:6080" \\',
+    '      -p "127.0.0.1:${BOX_FORK_VNC_PORT}:6081" \\',
+    '      -v "${DATA_ROOT}/home:/home/box" \\',
+    '      -v "${DATA_ROOT}/workspace:/workspace" \\',
+    '      -e "BOXD_TOKEN=${ROKBOT_NODE_TOKEN}" \\',
+    '      -e "TZ=${TZ:-Asia/Shanghai}" \\',
+    '      "${ROKBOT_BOX_IMAGE}" >/dev/null',
+    '  fi',
+    '  for _ in $(seq 1 90); do',
+    '    if is_native_boxd "http://127.0.0.1:${BOX_EXEC_PORT}"; then break; fi',
+    '    sleep 0.5',
+    '  done',
+    'fi',
     'sudo mkdir -p /srv/rokbot-native-gateway /workspace',
     '(',
     '  umask 077',
@@ -675,6 +736,11 @@ export function renderNativeInstaboxBootstrapScript(opts: {
     'ROKBOT_NODE_TOKEN=${ROKBOT_NODE_TOKEN}',
     `ROKBOT_NODE_PORT=${gatewayPort}`,
     `ROKBOT_DESKTOP_PORT=${desktopPort}`,
+    `ROKBOT_BOX_IMAGE=${boxImage}`,
+    `ROKBOT_BOXD_EXEC_PORT=${INSTABOX_DOCKER_EXEC_PORT}`,
+    `ROKBOT_BOXD_WINDOW_PORT=${INSTABOX_DOCKER_WINDOW_PORT}`,
+    `ROKBOT_BOXD_DESKTOP_VNC_PORT=${INSTABOX_DOCKER_DESKTOP_VNC_PORT}`,
+    `ROKBOT_BOXD_FORK_VNC_PORT=${INSTABOX_DOCKER_FORK_VNC_PORT}`,
     'ROKBOT_WORKSPACE=/workspace',
     'EOF_ROKBOT_ENV',
     '  sudo chown root:root "$tmp_env"',
@@ -689,11 +755,14 @@ export function renderNativeInstaboxBootstrapScript(opts: {
     "import crypto from 'node:crypto';",
     "import { spawn } from 'node:child_process';",
     "const PORT = Number(process.env.ROKBOT_NODE_PORT || 18443);",
-    "const DESKTOP_PORT = Number(process.env.ROKBOT_DESKTOP_PORT || 6080);",
+    "const FALLBACK_DESKTOP_PORT = Number(process.env.ROKBOT_DESKTOP_PORT || 6080);",
+    "const DOCKER_EXEC_PORT = Number(process.env.ROKBOT_BOXD_EXEC_PORT || 13370);",
+    "const DOCKER_WIN_PORT = Number(process.env.ROKBOT_BOXD_WINDOW_PORT || 13390);",
+    "const DOCKER_DESKTOP_VNC_PORT = Number(process.env.ROKBOT_BOXD_DESKTOP_VNC_PORT || 16080);",
+    "const DOCKER_FORK_VNC_PORT = Number(process.env.ROKBOT_BOXD_FORK_VNC_PORT || 16081);",
+    "const BOX_IMAGE = String(process.env.ROKBOT_BOX_IMAGE || 'ghcr.io/hongfaqiu/rokbot-box:latest');",
     "const TOKEN = String(process.env.ROKBOT_NODE_TOKEN || '');",
     "const WORKSPACE = process.env.ROKBOT_WORKSPACE || '/workspace';",
-    "const BOXD_EXEC = process.env.ROKBOT_BOXD_EXEC_URL || 'http://127.0.0.1:1337';",
-    "const BOXD_WIN = process.env.ROKBOT_BOXD_WINDOW_URL || 'http://127.0.0.1:1339';",
     "function authOk(req) {",
     "  if (!TOKEN) return false;",
     "  const h = String(req.headers.authorization || '');",
@@ -719,23 +788,40 @@ export function renderNativeInstaboxBootstrapScript(opts: {
     "    req.pipe(upstream);",
     "  } catch { sendJson(res, 502, { error: { code: 'upstream', message: 'upstream error' } }); }",
     "}",
-    "async function hasBoxd() {",
-    "  try { const r = await fetch(BOXD_EXEC + '/health', { signal: AbortSignal.timeout(700) }); return r.ok; } catch { return false; }",
+    "async function probeBoxd(port) {",
+    "  try {",
+    "    const r = await fetch('http://127.0.0.1:' + port + '/health', { signal: AbortSignal.timeout(800) });",
+    "    if (!r.ok) return false;",
+    "    const j = await r.json().catch(() => null);",
+    "    return Boolean(j && j.protocol === 'rokbot-box/v1');",
+    "  } catch { return false; }",
+    "}",
+    "async function resolveBoxd() {",
+    "  if (await probeBoxd(DOCKER_EXEC_PORT)) {",
+    "    return { exec: 'http://127.0.0.1:' + DOCKER_EXEC_PORT, win: 'http://127.0.0.1:' + DOCKER_WIN_PORT, desktopVnc: DOCKER_DESKTOP_VNC_PORT, forkVnc: DOCKER_FORK_VNC_PORT, protocol: 'rokbot-box/v1', source: 'docker' };",
+    "  }",
+    "  if (await probeBoxd(1337)) {",
+    "    return { exec: 'http://127.0.0.1:1337', win: 'http://127.0.0.1:1339', desktopVnc: FALLBACK_DESKTOP_PORT, forkVnc: 6081, protocol: 'rokbot-box/v1', source: 'native' };",
+    "  }",
+    "  return null;",
+    "}",
+    "function isWindowRoute(pathname) {",
+    "  return pathname.startsWith('/v1/screen') || pathname.startsWith('/v1/screenshot') || pathname.startsWith('/v1/cursor') || pathname.startsWith('/v1/mouse/') || pathname.startsWith('/v1/keyboard/') || pathname.startsWith('/v1/windows') || pathname.startsWith('/v1/clipboard');",
     "}",
     "const server = http.createServer(async (req, res) => {",
     "  const u = new URL(req.url || '/', 'http://127.0.0.1');",
+    "  const boxd = await resolveBoxd();",
     "  if (u.pathname === '/health') {",
-    "    const boxdUp = await hasBoxd();",
+    "    const vncPort = boxd ? boxd.desktopVnc : FALLBACK_DESKTOP_PORT;",
     "    let vncUp = false;",
-    "    try { const vr = await fetch('http://127.0.0.1:' + DESKTOP_PORT + '/', { signal: AbortSignal.timeout(700) }); vncUp = vr.status > 0; } catch {}",
-    "    return sendJson(res, 200, { ok: true, ready: true, protocol: 'rokbot-execution/v1', hostname: os.hostname(), os: process.platform, arch: process.arch, services: { boxd: boxdUp, desktop: vncUp, window: { available: boxdUp || vncUp } } });",
+    "    try { const vr = await fetch('http://127.0.0.1:' + vncPort + '/', { signal: AbortSignal.timeout(700) }); vncUp = vr.status > 0; } catch {}",
+    "    return sendJson(res, 200, { ok: true, ready: true, protocol: 'rokbot-execution/v1', boxdProtocol: boxd ? boxd.protocol : null, boxdSource: boxd ? boxd.source : null, boxImage: BOX_IMAGE, hostname: os.hostname(), os: process.platform, arch: process.arch, services: { boxd: Boolean(boxd), desktop: vncUp, window: { available: Boolean(boxd) || vncUp } } });",
     "  }",
-    "  if (u.pathname.startsWith('/vnc/desktop/')) return proxyTo('http://127.0.0.1:' + DESKTOP_PORT, req, res, u.pathname.slice('/vnc/desktop'.length) + u.search);",
-    "  if (u.pathname.startsWith('/vnc/fork/')) return proxyTo('http://127.0.0.1:' + DESKTOP_PORT, req, res, u.pathname.slice('/vnc/fork'.length) + u.search);",
+    "  if (u.pathname.startsWith('/vnc/desktop/')) return proxyTo('http://127.0.0.1:' + (boxd ? boxd.desktopVnc : FALLBACK_DESKTOP_PORT), req, res, u.pathname.slice('/vnc/desktop'.length) + u.search);",
+    "  if (u.pathname.startsWith('/vnc/fork/')) return proxyTo('http://127.0.0.1:' + (boxd ? boxd.forkVnc : 6081), req, res, u.pathname.slice('/vnc/fork'.length) + u.search);",
     "  if (!authOk(req)) return sendJson(res, 401, { error: { code: 'unauthorized', message: 'invalid token' } });",
-    "  const boxdUp = await hasBoxd();",
-    "  if (boxdUp && (u.pathname.startsWith('/v1/screen') || u.pathname.startsWith('/v1/windows') || u.pathname.startsWith('/v1/clipboard'))) return proxyTo(BOXD_WIN, req, res, u.pathname + u.search);",
-    "  if (boxdUp && u.pathname.startsWith('/v1/')) return proxyTo(BOXD_EXEC, req, res, u.pathname + u.search);",
+    "  if (boxd && isWindowRoute(u.pathname)) return proxyTo(boxd.win, req, res, u.pathname + u.search);",
+    "  if (boxd && u.pathname.startsWith('/v1/')) return proxyTo(boxd.exec, req, res, u.pathname + u.search);",
     "  if (u.pathname === '/v1/doctor') return sendJson(res, 200, { ok: true, hostname: os.hostname(), os: process.platform, arch: process.arch, workspaceRoot: WORKSPACE });",
     "  if (u.pathname === '/v1/exec' && req.method === 'POST') {",
     "    const body = await readBody(req);",
@@ -778,11 +864,15 @@ export function renderNativeInstaboxBootstrapScript(opts: {
     "  }",
     "  sendJson(res, 404, { error: { code: 'not_found', message: 'not found' } });",
     "});",
-    "server.on('upgrade', (req, socket, head) => {",
+    "server.on('upgrade', async (req, socket, head) => {",
     "  const u = new URL(req.url || '/', 'http://127.0.0.1');",
-    "  const sub = u.pathname.startsWith('/vnc/desktop/') ? u.pathname.slice('/vnc/desktop'.length) : u.pathname.startsWith('/vnc/fork/') ? u.pathname.slice('/vnc/fork'.length) : '';",
-    "  if (!sub) { socket.destroy(); return; }",
-    "  const up = http.request({ host: '127.0.0.1', port: DESKTOP_PORT, path: sub + u.search, method: 'GET', headers: { ...req.headers, host: '127.0.0.1:' + DESKTOP_PORT } });",
+    "  const boxd = await resolveBoxd();",
+    "  const isFork = u.pathname.startsWith('/vnc/fork/');",
+    "  const isDesk = u.pathname.startsWith('/vnc/desktop/');",
+    "  if (!isDesk && !isFork) { socket.destroy(); return; }",
+    "  const sub = isDesk ? u.pathname.slice('/vnc/desktop'.length) : u.pathname.slice('/vnc/fork'.length);",
+    "  const targetPort = isFork ? (boxd ? boxd.forkVnc : 6081) : (boxd ? boxd.desktopVnc : FALLBACK_DESKTOP_PORT);",
+    "  const up = http.request({ host: '127.0.0.1', port: targetPort, path: sub + u.search, method: 'GET', headers: { ...req.headers, host: '127.0.0.1:' + targetPort } });",
     "  up.on('upgrade', (ur, us, uh) => {",
     "    socket.write('HTTP/1.1 101 Switching Protocols\\r\\n' + Object.entries(ur.headers).map(([k,v]) => k + ': ' + (Array.isArray(v) ? v.join(', ') : v)).join('\\r\\n') + '\\r\\n\\r\\n');",
     "    if (uh.length) socket.write(uh); if (head.length) us.write(head); us.pipe(socket); socket.pipe(us);",
@@ -799,7 +889,7 @@ export function renderNativeInstaboxBootstrapScript(opts: {
     '  chain input {',
     '    type filter hook input priority filter; policy accept;',
     '    iif lo accept',
-    `    tcp dport { 1337, 1339, 5900, ${desktopPort}, 6081, ${gatewayPort} } drop`,
+    `    tcp dport { 1337, 1339, 5900, ${desktopPort}, 6081, ${INSTABOX_DOCKER_EXEC_PORT}, ${INSTABOX_DOCKER_WINDOW_PORT}, ${INSTABOX_DOCKER_DESKTOP_VNC_PORT}, ${INSTABOX_DOCKER_FORK_VNC_PORT}, ${gatewayPort} } drop`,
     '  }',
     '}',
     'EOF_ROKBOT_NFT',
@@ -900,7 +990,11 @@ export async function onboardInstabox(
       };
     }
 
-    const script = renderNativeInstaboxBootstrapScript({ gatewayPort, desktopPort });
+    const script = renderNativeInstaboxBootstrapScript({
+      gatewayPort,
+      desktopPort,
+      boxImage: opts.boxImage,
+    });
     const execRes = await client.exec(machine.id, script, {
       envs: { ROKBOT_NODE_TOKEN: nodeToken },
       timeoutSeconds: 300,

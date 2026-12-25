@@ -316,8 +316,17 @@ export const ConnectorsSettingsPanel: React.FC = () => {
 
 export const SuggestionsSettingsPanel: React.FC = () => {
   const lang = useSessionStore((s) => s.lang);
+  const hostSettings = useSessionStore((s) => s.hostSettings);
+  const updateHostSettings = useSessionStore((s) => s.updateHostSettings);
+  const uiStreamingReplies = useUiStore((s) => s.streamingReplies);
+  const setUiStreamingReplies = useUiStore((s) => s.setStreamingReplies);
   const pushToast = useUiStore((s) => s.pushToast);
   const [settings, setSettings] = useState<SuggestionsSettings | null>(null);
+  const streamingEnabled = Boolean(
+    hostSettings.streamingReplies !== undefined
+      ? hostSettings.streamingReplies
+      : uiStreamingReplies,
+  );
   const [newPhrase, setNewPhrase] = useState('');
   const [editingPhraseId, setEditingPhraseId] = useState<string | null>(null);
   const [editingPhraseText, setEditingPhraseText] = useState('');
@@ -397,6 +406,46 @@ export const SuggestionsSettingsPanel: React.FC = () => {
 
   return (
     <div data-testid="settings-panel-suggestions" className="space-y-4">
+      <div
+        data-testid="settings-streaming-replies-card"
+        className="p-4 rounded-[18px] bg-[var(--rok-bg-card)] border border-[var(--rok-border)] space-y-2.5"
+      >
+        <div className="flex items-center justify-between gap-2">
+          <div className="text-xs font-bold text-[var(--rok-text-secondary)] uppercase">
+            {bi('流式回答', 'Streaming Replies', lang)}
+          </div>
+          <span
+            className={`text-[11px] px-2 py-0.5 rounded-full font-medium ${
+              streamingEnabled
+                ? 'bg-[var(--rok-success)]/12 text-[var(--rok-success)]'
+                : 'bg-[var(--rok-bg-surface-2)] text-[var(--rok-text-muted)]'
+            }`}
+          >
+            {streamingEnabled ? bi('实时流式输出', 'Live streaming', lang) : bi('完成后显示', 'Show when complete', lang)}
+          </span>
+        </div>
+        <div className="flex items-center justify-between gap-4">
+          <div className="min-w-0">
+            <div className="text-sm font-medium">{bi('开启流式回答', 'Streaming replies', lang)}</div>
+            <div className="text-xs text-[var(--rok-text-muted)] mt-0.5">
+              {bi(
+                '开启后边生成边实时显示回复；关闭则等生成完成后一次性展示（默认关闭）',
+                'Stream replies token-by-token as they generate; when off, show replies once complete (default off)',
+                lang,
+              )}
+            </div>
+          </div>
+          <RokBotSwitch
+            testId="settings-streaming-replies-switch"
+            checked={streamingEnabled}
+            onChange={(checked) => {
+              setUiStreamingReplies(checked);
+              void updateHostSettings({ streamingReplies: checked });
+            }}
+          />
+        </div>
+      </div>
+
       {settings && (
         <>
           <div className="p-4 rounded-[18px] bg-[var(--rok-bg-card)] border border-[var(--rok-border)] space-y-3">

@@ -25,6 +25,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -328,30 +329,15 @@ fun BotDetailScreen(
                     fontSize = 24.sp,
                     fontWeight = FontWeight.Bold
                 )
-                if (agent.title.isNotBlank() || agent.isRunning) {
+                if (agent.title.isNotBlank()) {
                     Spacer(Modifier.height(4.dp))
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        if (agent.isRunning) {
-                            RunningStatusDot()
-                            Spacer(Modifier.width(6.dp))
-                            Text(
-                                text = tr("运行中", "Running"),
-                                color = colors.success,
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Medium
-                            )
-                            if (agent.title.isNotBlank()) {
-                                Text(" · ", color = colors.textMuted, fontSize = 15.sp)
-                            }
-                        }
-                        if (agent.title.isNotBlank()) {
-                            Text(
-                                text = agent.title,
-                                color = colors.textSecondary,
-                                fontSize = 15.sp
-                            )
-                        }
-                    }
+                    Text(
+                        text = agent.title,
+                        color = colors.textSecondary,
+                        fontSize = 15.sp,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.padding(horizontal = 16.dp)
+                    )
                 }
                 Spacer(Modifier.height(12.dp))
                 Surface(

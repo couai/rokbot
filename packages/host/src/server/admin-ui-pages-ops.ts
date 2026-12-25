@@ -16,7 +16,8 @@ export const ADMIN_UI_PAGES_OPS_JS = `
         includeCredentials: true,
         includeTranscripts: true,
         includeAttachments: true,
-        pauseImportedAutomations: true
+        pauseImportedAutomations: true,
+        rewriteDockerInternalHost: false
       };
     }
     if (!state.legacyMigrateArchiveDraft) {
@@ -24,7 +25,10 @@ export const ADMIN_UI_PAGES_OPS_JS = `
         localPath: '',
         includeTranscripts: true,
         includeAttachments: true,
-        pauseImportedAutomations: true
+        pauseImportedAutomations: true,
+        includeUsage: false,
+        includeDevices: false,
+        rewriteDockerInternalHost: false
       };
     }
     if (typeof state.pushTestFeedback === 'undefined') state.pushTestFeedback = null;
@@ -938,7 +942,7 @@ export const ADMIN_UI_PAGES_OPS_JS = `
       '<div class="card" id="instaboxCard" style="margin-bottom:18px">' +
       '<div class="row" style="justify-content:space-between;align-items:center;margin-bottom:12px;flex-wrap:wrap;gap:8px">' +
       '<div><div style="font-size:15px;font-weight:600">' + t('一键接入 Instabox 云电脑', 'Connect Instabox Cloud Desktop') + '</div>' +
-      '<div style="font-size:12.5px;color:var(--text-secondary)">' + t('自动完成云电脑准备、安全网关部署、私有 18443 端口发布与边缘 Cookie 写入', 'One-click provisioning, loopback gateway install, private port publishing & edge cookie setup') + '</div></div>' +
+      '<div style="font-size:12.5px;color:var(--text-secondary)">' + t('自动部署新版 rokbot-box 容器（内置 Office 与反爬伪装）、回环安全网关、私有 18443 端口发布与边缘 Cookie；闲置时自动休眠不保活', 'Deploys native rokbot-box (with Office & anti-bot stealth), loopback gateway, private port & edge cookie; skips idle pings so VMs auto-suspend') + '</div></div>' +
       '<span class="badge badge-info">' + t('API Key 仅内存使用', 'API Key Memory-Only') + '</span>' +
       '</div>' +
       '<form id="instaboxOnboardForm">' +
@@ -962,6 +966,7 @@ export const ADMIN_UI_PAGES_OPS_JS = `
           '<div class="field-group"><label class="field-label">' + t('内存 (MiB)', 'Memory (MiB)') + '</label><input class="input" id="instaboxMem" type="number" min="1024" max="65536" value="8192" /></div>' +
           '<div class="field-group"><label class="field-label">' + t('网关端口', 'Gateway Port') + '</label><input class="input" id="instaboxPort" type="number" min="1024" max="65535" value="18443" /></div>' +
           '</div>' +
+          '<div class="field-group"><label class="field-label">' + t('Box 镜像（默认最新自研镜像）', 'Box Image (defaults to latest native image)') + '</label><input class="input mono" id="instaboxBoxImage" spellcheck="false" placeholder="ghcr.io/hongfaqiu/rokbot-box:latest" /></div>' +
           '<div class="grid-2">' +
           '<div class="field-group"><label class="field-label">' + t('接入后绑定到指定 Bot', 'Assign to Bot') + '</label><select class="select" id="instaboxAssignBot">' + ibBotOpts + '</select></div>' +
           '<div class="field-group"><label class="field-label">' + t('接入后分配给指定用户', 'Assign to User') + '</label><select class="select" id="instaboxAssignUser">' + ibUserOpts + '</select></div>' +
@@ -1289,6 +1294,8 @@ export const ADMIN_UI_PAGES_OPS_JS = `
         var gp = Number((document.getElementById('instaboxPort') && document.getElementById('instaboxPort').value) || 18443);
         payload.spec = { vcpus: vc, memMiB: mm };
         payload.gatewayPort = gp;
+        var bi = document.getElementById('instaboxBoxImage') && document.getElementById('instaboxBoxImage').value.trim();
+        if (bi) payload.boxImage = bi;
         payload.setAsDefault = Boolean(document.getElementById('instaboxSetDefault') && document.getElementById('instaboxSetDefault').checked);
         var ab = document.getElementById('instaboxAssignBot') && document.getElementById('instaboxAssignBot').value;
         if (ab) payload.assignBotId = ab;
@@ -2746,12 +2753,16 @@ export const ADMIN_UI_PAGES_OPS_JS = `
     el = document.getElementById('lmIncludeTranscripts'); if (el) r.includeTranscripts = Boolean(el.checked);
     el = document.getElementById('lmIncludeAttachments'); if (el) r.includeAttachments = Boolean(el.checked);
     el = document.getElementById('lmPauseAutos'); if (el) r.pauseImportedAutomations = Boolean(el.checked);
+    el = document.getElementById('lmRemoteRewriteDocker'); if (el) r.rewriteDockerInternalHost = Boolean(el.checked);
 
     var a = state.legacyMigrateArchiveDraft;
     el = document.getElementById('lmLocalPath'); if (el) a.localPath = el.value;
     el = document.getElementById('lmArchTranscripts'); if (el) a.includeTranscripts = Boolean(el.checked);
     el = document.getElementById('lmArchAttachments'); if (el) a.includeAttachments = Boolean(el.checked);
     el = document.getElementById('lmArchPauseAutos'); if (el) a.pauseImportedAutomations = Boolean(el.checked);
+    el = document.getElementById('lmArchUsage'); if (el) a.includeUsage = Boolean(el.checked);
+    el = document.getElementById('lmArchDevices'); if (el) a.includeDevices = Boolean(el.checked);
+    el = document.getElementById('lmArchRewriteDocker'); if (el) a.rewriteDockerInternalHost = Boolean(el.checked);
   }
 
   function renderDiagnosticsPage() {
@@ -2856,10 +2867,19 @@ export const ADMIN_UI_PAGES_OPS_JS = `
           '<div style="font-weight:600;font-size:15px">' + t('从旧版 Host 一键迁移', 'One-Click Migrate from Legacy Host') + '</div>' +
           '<div style="font-size:12.5px;color:var(--text-secondary);margin-top:2px">' + t('支持在线拉取（含 API Key、Bot、历史消息、附件与配置）及离线导入旧版 rokbot_host-data.tgz / ZIP / 数据目录。', 'Pull online (including API keys, bots, transcripts & attachments) or import an offline rokbot_host-data.tgz / ZIP / data directory.') + '</div>' +
           '</div>' +
+          '<div style="row-gap:4px">' +
           '<div class="row" style="gap:6px">' +
           '<button type="button" class="btn btn-sm' + (tab === 'remote' ? '' : ' btn-secondary') + '" id="legacyMigTabRemote">' + t('在线一键迁移', 'Online Pull') + '</button>' +
           '<button type="button" class="btn btn-sm' + (tab === 'archive' ? '' : ' btn-secondary') + '" id="legacyMigTabArchive">' + t('离线备份包 / 目录', 'Offline Archive / Dir') + '</button>' +
           '</div>' +
+          '</div>' +
+          '</div>' +
+          '<div id="legacyMigrateGuide" style="margin-bottom:14px;padding:10px 12px;border-radius:10px;background:var(--surface-secondary,rgba(128,128,128,0.08));border:1px solid var(--border);font-size:12.5px;line-height:1.55">' +
+          '<div style="font-weight:600;margin-bottom:4px">' + t('迁移方式建议与注意事项', 'Migration Guide & Tips') + '</div>' +
+          '<div>• ' + t('小型实例（≤500 MB）：可直接使用下方「在线一键迁移」或上传 .tgz / .zip 备份包。', 'Small instances (<=500 MB): use Online Pull or upload a .tgz / .zip archive below.') + '</div>' +
+          '<div>• ' + t('大型生产实例 / Docker 迁宿主机 / 需保留原管理员密码与已配对设备：推荐使用「服务端本地路径」或 CLI：', 'Large production instances / Docker-to-host / preserve primary password & devices: use Server Local Path or CLI:') + '</div>' +
+          '<div class="mono" style="margin:4px 0 4px 12px;font-size:11.5px;color:var(--text-secondary);word-break:break-all">rokbot-host migrate-legacy --from &lt;dir&gt; --data &lt;data&gt; --conflict overwrite --include-usage --preserve-primary-password --include-devices --rewrite-docker-host</div>' +
+          '<div>• ' + t('快照旧版 Docker 数据时请排除 tool-execution-journal、conversation-blobs.db* 等大体积缓存；定时任务导入后默认暂停防双跑（建议先 --dry-run 预检）。完整步骤见 docs/MIGRATION.md。', 'Exclude tool-execution-journal and conversation-blobs.db* when snapshotting legacy Docker volumes; imported automations are paused by default to prevent duplicate runs (preview with --dry-run first). See docs/MIGRATION.md.') + '</div>' +
           '</div>';
 
         if (tab === 'remote') {
@@ -2873,6 +2893,7 @@ export const ADMIN_UI_PAGES_OPS_JS = `
             checkboxHtml('lmIncludeTranscripts', rd.includeTranscripts !== false, t('导入聊天记录', 'Include transcripts')) +
             checkboxHtml('lmIncludeAttachments', rd.includeAttachments !== false, t('导入附件与头像', 'Include attachments & avatars')) +
             checkboxHtml('lmPauseAutos', rd.pauseImportedAutomations !== false, t('定时任务默认暂停', 'Pause imported automations')) +
+            checkboxHtml('lmRemoteRewriteDocker', Boolean(rd.rewriteDockerInternalHost), t('将 host.docker.internal 改写为 127.0.0.1', 'Rewrite host.docker.internal -> 127.0.0.1')) +
             '</div>' +
             '<div class="row" style="gap:8px">' +
             '<button type="button" class="btn btn-secondary btn-sm" id="lmRemotePreviewBtn"' + (busy ? ' disabled' : '') + '>' + t('连接并预览', 'Connect & Preview') + '</button>' +
@@ -2886,6 +2907,9 @@ export const ADMIN_UI_PAGES_OPS_JS = `
             '<div class="row" style="flex-wrap:wrap;gap:14px;margin-bottom:12px">' +
             checkboxHtml('lmArchTranscripts', ad.includeTranscripts !== false, t('导入聊天记录', 'Include transcripts')) +
             checkboxHtml('lmArchAttachments', ad.includeAttachments !== false, t('导入附件与头像', 'Include attachments & avatars')) +
+            checkboxHtml('lmArchUsage', Boolean(ad.includeUsage), t('导入历史用量', 'Include usage history')) +
+            checkboxHtml('lmArchDevices', Boolean(ad.includeDevices), t('保留活跃已配对设备', 'Include active paired devices')) +
+            checkboxHtml('lmArchRewriteDocker', Boolean(ad.rewriteDockerInternalHost), t('宿主机部署：将 host.docker.internal 改写为 127.0.0.1', 'Rewrite host.docker.internal -> 127.0.0.1')) +
             checkboxHtml('lmArchPauseAutos', ad.pauseImportedAutomations !== false, t('定时任务默认暂停', 'Pause imported automations')) +
             '</div>' +
             '<div class="row" style="gap:8px">' +
@@ -2954,6 +2978,13 @@ export const ADMIN_UI_PAGES_OPS_JS = `
 
         if (res && res.restored) {
           var rr = res.restored;
+          var extraParts = [];
+          if (rr.assets) extraParts.push('assets=' + rr.assets);
+          if (rr.tasks) extraParts.push('tasks=' + rr.tasks);
+          if (rr.voiceCalls) extraParts.push('voiceCalls=' + rr.voiceCalls);
+          if (rr.devices) extraParts.push('devices=' + rr.devices);
+          if (rr.suggestionHabits) extraParts.push('habits=' + rr.suggestionHabits);
+          if (rr.usage) extraParts.push('usage=' + rr.usage);
           html += '<div style="margin-top:12px;padding:10px 12px;border-radius:10px;background:var(--success-bg);border:1px solid rgba(22,163,74,0.3);font-size:12.5px">' +
             '<div style="font-weight:600;color:var(--success);margin-bottom:4px">' + t('迁移完成', 'Migration Complete') + ' (' + esc(res.sourceKind || '') + ')</div>' +
             '<div>models=' + (rr.modelRouting || 0) + ' (keys=' + (rr.modelProvidersWithKeys || 0) + ')' +
@@ -2963,8 +2994,16 @@ export const ADMIN_UI_PAGES_OPS_JS = `
             ', skills=' + (rr.skills || 0) + ', autos=' + (rr.automations || 0) +
             ', conns=' + (rr.connectors || 0) + ', rules=' + (rr.autoApproveRules || 0) +
             ', hooks=' + (rr.webhooks || 0) + ', canvases=' + (rr.canvases || 0) +
-            ', extSvc=' + (rr.externalServices || 0) + '</div>' +
-            '</div>';
+            ', extSvc=' + (rr.externalServices || 0) +
+            (extraParts.length ? (', ' + extraParts.join(', ')) : '') + '</div>';
+          if (res.warnings && res.warnings.length > 0) {
+            html += '<div style="margin-top:8px;padding-top:6px;border-top:1px solid rgba(217,119,6,0.25);color:var(--warning);font-size:12px">';
+            for (var rwi = 0; rwi < res.warnings.length; rwi++) {
+              html += '<div>• ' + esc(res.warnings[rwi]) + '</div>';
+            }
+            html += '</div>';
+          }
+          html += '</div>';
         }
 
         html += '</div>';
@@ -3106,8 +3145,8 @@ export const ADMIN_UI_PAGES_OPS_JS = `
 
     var migIds = [
       'lmRemoteUrl', 'lmRemoteUser', 'lmRemotePass', 'lmLocalPath',
-      'lmIncludeCreds', 'lmIncludeTranscripts', 'lmIncludeAttachments', 'lmPauseAutos',
-      'lmArchTranscripts', 'lmArchAttachments', 'lmArchPauseAutos'
+      'lmIncludeCreds', 'lmIncludeTranscripts', 'lmIncludeAttachments', 'lmPauseAutos', 'lmRemoteRewriteDocker',
+      'lmArchTranscripts', 'lmArchAttachments', 'lmArchPauseAutos', 'lmArchUsage', 'lmArchDevices', 'lmArchRewriteDocker'
     ];
     for (var mi = 0; mi < migIds.length; mi++) {
       var mel = document.getElementById(migIds[mi]);
@@ -3176,6 +3215,8 @@ export const ADMIN_UI_PAGES_OPS_JS = `
       var includeTranscripts = incTransEl ? Boolean(incTransEl.checked) : false;
       var includeAttachments = incAttachEl ? Boolean(incAttachEl.checked) : false;
       var pauseImportedAutomations = pauseAutosEl ? Boolean(pauseAutosEl.checked) : false;
+      var remoteRewriteEl = document.getElementById('lmRemoteRewriteDocker');
+      var rewriteDockerInternalHost = remoteRewriteEl ? Boolean(remoteRewriteEl.checked) : false;
 
       var summaryText =
         t('将从 ', 'Pull from ') + esc(baseUrl.trim()) + t(' 直接执行在线迁移（冲突策略：merge）。', ' and merge into this Host.') +
@@ -3200,6 +3241,7 @@ export const ADMIN_UI_PAGES_OPS_JS = `
                 includeTranscripts: includeTranscripts,
                 includeAttachments: includeAttachments,
                 pauseImportedAutomations: pauseImportedAutomations,
+                rewriteDockerInternalHost: rewriteDockerInternalHost,
                 conflictStrategy: 'merge'
               })
             });
@@ -3227,15 +3269,17 @@ export const ADMIN_UI_PAGES_OPS_JS = `
       if (!file && !localPath) return toast(t('请选择备份文件或填写服务端路径', 'Select an archive file or enter a local path'), 'danger');
       var incTEl = document.getElementById('lmArchTranscripts');
       var incAEl = document.getElementById('lmArchAttachments');
+      var incUEl = document.getElementById('lmArchUsage');
       var incT = incTEl ? Boolean(incTEl.checked) : true;
       var incA = incAEl ? Boolean(incAEl.checked) : true;
+      var incU = incUEl ? Boolean(incUEl.checked) : false;
       state.legacyMigrateBusy = true;
       state.legacyMigrateResult = null;
       renderPartial();
       try {
         var r;
         if (file) {
-          var q = '?filename=' + encodeURIComponent(file.name) + '&includeTranscripts=' + (incT ? '1' : '0') + '&includeAttachments=' + (incA ? '1' : '0');
+          var q = '?filename=' + encodeURIComponent(file.name) + '&includeTranscripts=' + (incT ? '1' : '0') + '&includeAttachments=' + (incA ? '1' : '0') + '&includeUsage=' + (incU ? '1' : '0');
           var resp = await fetch('/admin/api/migrate/legacy/archive/preview' + q, {
             method: 'POST',
             credentials: 'same-origin',
@@ -3247,7 +3291,7 @@ export const ADMIN_UI_PAGES_OPS_JS = `
         } else {
           r = await api('/migrate/legacy/archive/preview', {
             method: 'POST',
-            body: JSON.stringify({ localPath: localPath, includeTranscripts: incT, includeAttachments: incA })
+            body: JSON.stringify({ localPath: localPath, includeTranscripts: incT, includeAttachments: incA, includeUsage: incU })
           });
         }
         state.legacyMigratePreview = r.preview;
@@ -3287,6 +3331,12 @@ export const ADMIN_UI_PAGES_OPS_JS = `
       var pauseAutos = pauseEl
         ? Boolean(pauseEl.checked)
         : (isRemote ? Boolean(state.legacyMigrateRemoteDraft.pauseImportedAutomations) : Boolean(state.legacyMigrateArchiveDraft.pauseImportedAutomations));
+      var devEl = isRemote ? null : document.getElementById('lmArchDevices');
+      var includeDevices = devEl ? Boolean(devEl.checked) : (!isRemote && Boolean(state.legacyMigrateArchiveDraft.includeDevices));
+      var rwEl = isRemote ? document.getElementById('lmRemoteRewriteDocker') : document.getElementById('lmArchRewriteDocker');
+      var rewriteDockerInternalHost = rwEl
+        ? Boolean(rwEl.checked)
+        : (isRemote ? Boolean(state.legacyMigrateRemoteDraft.rewriteDockerInternalHost) : Boolean(state.legacyMigrateArchiveDraft.rewriteDockerInternalHost));
       var endpoint = isRemote ? '/migrate/legacy/remote/execute' : '/migrate/legacy/archive/execute';
 
       var msg =
@@ -3310,7 +3360,9 @@ export const ADMIN_UI_PAGES_OPS_JS = `
                 selectedSections: selectedSections,
                 conflictStrategy: conflictStrategy,
                 apiKeyOverrides: state.legacyMigrateOverrides || {},
-                pauseImportedAutomations: pauseAutos
+                pauseImportedAutomations: pauseAutos,
+                includeDevices: includeDevices,
+                rewriteDockerInternalHost: rewriteDockerInternalHost
               })
             });
             state.legacyMigrateResult = r;

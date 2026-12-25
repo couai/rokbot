@@ -337,9 +337,10 @@ final class TailcatReconnectStateMachine {
             if (mForegroundWatchdog == null) {
                 scheduleForegroundWatchdogLocked();
             }
-            shouldProbe = mState != State.HEALTHY
+            shouldProbe = !mProbing
+                    && (mState != State.HEALTHY
                     || mLastProbeSuccessMs < 0L
-                    || (now - mLastProbeSuccessMs) >= FOREGROUND_RESUME_THROTTLE_MS;
+                    || (now - mLastProbeSuccessMs) >= FOREGROUND_RESUME_THROTTLE_MS);
             if (shouldProbe && mState == State.BACKOFF_WAIT) {
                 mBackoffAttempt = 0;
             }

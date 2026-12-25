@@ -233,26 +233,12 @@ struct BotDetailView: View {
                             .foregroundStyle(p.textPrimary)
                             .multilineTextAlignment(.center)
 
-                        if !agent.title.isEmpty || agent.isRunning {
-                            HStack(spacing: 6) {
-                                if agent.isRunning {
-                                    Circle()
-                                        .fill(p.success)
-                                        .frame(width: 8, height: 8)
-                                    Text(L10n.t("运行中", "Running"))
-                                        .font(.system(size: 13, weight: .medium))
-                                        .foregroundStyle(p.success)
-                                    if !agent.title.isEmpty {
-                                        Text("·")
-                                            .foregroundStyle(p.textMuted)
-                                    }
-                                }
-                                if !agent.title.isEmpty {
-                                    Text(agent.title)
-                                        .font(.system(size: 15))
-                                        .foregroundStyle(p.textSecondary)
-                                }
-                            }
+                        if !agent.title.isEmpty {
+                            Text(agent.title)
+                                .font(.system(size: 15))
+                                .foregroundStyle(p.textSecondary)
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 16)
                         }
 
                         Button {

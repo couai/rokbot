@@ -1,0 +1,278 @@
+#!/usr/bin/env python3
+"""rokbot-office — Cleanroom headless Office conversion, preview & inspection helper."""
+
+import argparse
+import glob
+import importlib.util
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+
+def out_json(obj, code=0):
+    print(json.dumps(obj, ensure_ascii=False, indent=2))
+    sys.exit(code)
+
+
+def run_soffice_convert(input_path, fmt, outdir, timeout_s=120):
+    abs_in = os.path.abspath(input_path)
+    if not os.path.isfile(abs_in):
+        raise FileNotFoundError(f"input file not found: {abs_in}")
+    abs_out = os.path.abspath(outdir)
+    os.makedirs(abs_out, exist_ok=True)
+    profile_dir = tempfile.mkdtemp(prefix="lo-profile-")
+    try:
+        cmd = [
+            "soffice",
+            "--headless",
+            "--nologo",
+            "--nodefault",
+            "--norestore",
+            "--nolockcheck",
+            f"-env:UserInstallation=file://{profile_dir}",
+            "--convert-to",
+            fmt,
+            "--outdir",
+            abs_out,
+            abs_in,
+        ]
+        env = os.environ.copy()
+        env.setdefault("HOME", "/tmp")
+        proc = subprocess.run(
+            cmd,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=timeout_s,
+        )
+        stem = os.path.splitext(os.path.basename(abs_in))[0]
+        target_ext = fmt.split(":", 1)[0].lower()
+        expected = os.path.join(abs_out, f"{stem}.{target_ext}")
+        if not os.path.isfile(expected):
+            matches = sorted(glob.glob(os.path.join(abs_out, f"{glob.escape(stem)}.*")))
+            matches = [m for m in matches if os.path.splitext(m)[1].lower().lstrip(".") == target_ext]
+            if matches:
+                expected = matches[0]
+        if proc.returncode != 0 or not os.path.isfile(expected):
+            msg = (proc.stderr or proc.stdout or f"soffice exited {proc.returncode}").strip()
+            raise RuntimeError(f"LibreOffice conversion failed: {msg}")
+        return expected
+    finally:
+        shutil.rmtree(profile_dir, ignore_errors=True)
+
+
+def get_pdf_page_count(pdf_path):
+    if shutil.which("pdfinfo"):
+        proc = subprocess.run(
+            ["pdfinfo", pdf_path],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=20,
+        )
+        if proc.returncode == 0:
+            m = re.search(r"^Pages:\s+(\d+)", proc.stdout, re.MULTILINE)
+            if m:
+                return int(m.group(1))
+    try:
+        from pypdf import PdfReader
+
+        return len(PdfReader(pdf_path).pages)
+    except Exception:
+        return None
+
+
+def cmd_convert(args):
+    try:
+        output = run_soffice_convert(args.input, args.to, args.outdir or os.path.dirname(os.path.abspath(args.input)))
+        out_json({
+            "ok": True,
+            "input": os.path.abspath(args.input),
+            "output": output,
+            "format": args.to,
+            "sizeBytes": os.path.getsize(output),
+        })
+    except Exception as exc:
+        out_json({"ok": False, "error": str(exc)}, code=1)
+
+
+def cmd_preview(args):
+    try:
+        abs_in = os.path.abspath(args.input)
+        if not os.path.isfile(abs_in):
+            raise FileNotFoundError(f"input file not found: {abs_in}")
+        outdir = os.path.abspath(args.outdir or tempfile.mkdtemp(prefix="rokbot-office-preview-"))
+        os.makedirs(outdir, exist_ok=True)
+        ext = os.path.splitext(abs_in)[1].lower()
+        if ext == ".pdf":
+            pdf_path = abs_in
+        else:
+            pdf_path = run_soffice_convert(abs_in, "pdf", outdir)
+        dpi = max(72, min(300, int(args.dpi)))
+        max_pages = max(1, min(100, int(args.max_pages)))
+        stem = os.path.splitext(os.path.basename(abs_in))[0]
+        prefix = os.path.join(outdir, f"{stem}-page")
+        for old in glob.glob(f"{glob.escape(prefix)}-*.png"):
+            try:
+                os.remove(old)
+            except OSError:
+                pass
+        proc = subprocess.run(
+            ["pdftoppm", "-png", "-r", str(dpi), "-l", str(max_pages), pdf_path, prefix],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=120,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"pdftoppm failed: {(proc.stderr or proc.stdout).strip()}")
+        images = sorted(glob.glob(f"{glob.escape(prefix)}-*.png"))
+        page_count = get_pdf_page_count(pdf_path) or len(images)
+        out_json({
+            "ok": True,
+            "input": abs_in,
+            "pdfPath": pdf_path,
+            "dpi": dpi,
+            "pageCount": page_count,
+            "renderedCount": len(images),
+            "images": images,
+        })
+    except Exception as exc:
+        out_json({"ok": False, "error": str(exc)}, code=1)
+
+
+def cmd_info(args):
+    try:
+        abs_in = os.path.abspath(args.input)
+        if not os.path.isfile(abs_in):
+            raise FileNotFoundError(f"input file not found: {abs_in}")
+        ext = os.path.splitext(abs_in)[1].lower()
+        info = {
+            "ok": True,
+            "input": abs_in,
+            "ext": ext,
+            "sizeBytes": os.path.getsize(abs_in),
+        }
+        if ext == ".docx":
+            from docx import Document
+
+            doc = Document(abs_in)
+            paras = [p.text.strip() for p in doc.paragraphs if p.text.strip()]
+            info["paragraphs"] = len(paras)
+            info["tables"] = len(doc.tables)
+            info["preview"] = "\n".join(paras[:12])[:2000]
+        elif ext == ".xlsx":
+            import openpyxl
+
+            wb = openpyxl.load_workbook(abs_in, read_only=True, data_only=True)
+            sheets = []
+            for name in wb.sheetnames:
+                ws = wb[name]
+                sample = []
+                for row in ws.iter_rows(max_row=5, values_only=True):
+                    if any(v is not None for v in row):
+                        sample.append(["" if v is None else str(v) for v in row])
+                sheets.append({
+                    "name": name,
+                    "rows": ws.max_row,
+                    "cols": ws.max_column,
+                    "sample": sample,
+                })
+            wb.close()
+            info["sheetCount"] = len(sheets)
+            info["sheets"] = sheets
+        elif ext == ".pptx":
+            from pptx import Presentation
+
+            prs = Presentation(abs_in)
+            slides = []
+            for idx, slide in enumerate(prs.slides, start=1):
+                texts = []
+                for shape in slide.shapes:
+                    if hasattr(shape, "text") and shape.text.strip():
+                        texts.append(shape.text.strip())
+                slides.append({"index": idx, "text": " | ".join(texts)[:400]})
+            info["slideCount"] = len(slides)
+            info["widthInches"] = round(prs.slide_width.inches, 2)
+            info["heightInches"] = round(prs.slide_height.inches, 2)
+            info["slides"] = slides[:20]
+        elif ext == ".pdf":
+            from pypdf import PdfReader
+
+            reader = PdfReader(abs_in)
+            info["pageCount"] = len(reader.pages)
+            info["metadata"] = {k: str(v) for k, v in (reader.metadata or {}).items()}
+            first_text = (reader.pages[0].extract_text() or "").strip() if reader.pages else ""
+            info["preview"] = first_text[:2000]
+        else:
+            raise ValueError(f"unsupported extension: {ext} (supported: .docx, .xlsx, .pptx, .pdf)")
+        out_json(info)
+    except Exception as exc:
+        out_json({"ok": False, "error": str(exc)}, code=1)
+
+
+def fc_match_family(query):
+    if not shutil.which("fc-match"):
+        return None
+    proc = subprocess.run(
+        ["fc-match", "-f", "%{family[0]}", query],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=5,
+    )
+    return proc.stdout.strip() if proc.returncode == 0 else None
+
+
+def cmd_check(_args):
+    bins = {
+        name: shutil.which(name) is not None
+        for name in ("soffice", "pdftoppm", "pdftotext", "pdfinfo", "fc-match")
+    }
+    py_mods = {
+        mod: importlib.util.find_spec(mod) is not None
+        for mod in ("docx", "openpyxl", "pptx", "pypdf", "pdfplumber", "PIL")
+    }
+    fonts = {
+        fam: fc_match_family(fam)
+        for fam in ("Calibri", "Cambria", "Arial", "Times New Roman", "Microsoft YaHei", "SimSun")
+    }
+    ok = all(bins.values()) and all(py_mods.values())
+    out_json({"ok": ok, "binaries": bins, "pythonModules": py_mods, "fonts": fonts}, code=0 if ok else 1)
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="rokbot-office")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_conv = sub.add_parser("convert", help="Convert Office/PDF file via headless LibreOffice")
+    p_conv.add_argument("input")
+    p_conv.add_argument("--to", required=True, choices=["pdf", "docx", "xlsx", "pptx", "html"])
+    p_conv.add_argument("--outdir", default=None)
+    p_conv.set_defaults(func=cmd_convert)
+
+    p_prev = sub.add_parser("preview", help="Render Office/PDF pages to PNG images")
+    p_prev.add_argument("input")
+    p_prev.add_argument("--outdir", default=None)
+    p_prev.add_argument("--dpi", type=int, default=150)
+    p_prev.add_argument("--max-pages", type=int, default=12)
+    p_prev.set_defaults(func=cmd_preview)
+
+    p_info = sub.add_parser("info", help="Inspect Office/PDF metadata and text preview")
+    p_info.add_argument("input")
+    p_info.set_defaults(func=cmd_info)
+
+    p_chk = sub.add_parser("check", help="Check installed Office tools, Python libraries and fonts")
+    p_chk.set_defaults(func=cmd_check)
+
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,18 +1,31 @@
 import React from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { ChatPane } from '@/components/chat/ChatPane';
 import { mergeDictationDraft } from '@/components/chat/Composer';
 import { HiddenCallButton } from '@/components/chat/VoiceCallOverlay';
 import { PluginWorkbenchHub } from '@/components/plugins/PluginWorkbenchHub';
 import { clearPluginRuntimeCacheForTesting } from '@/components/plugins/PluginSlotRenderer';
 import { openPluginDeepLink, parsePluginDeepLink } from '@/lib/plugin-deeplink';
+import { useChatStore } from '@/stores/chat-store';
+import { useRosterStore } from '@/stores/roster-store';
 import { useSessionStore } from '@/stores/session-store';
 import { useUiStore } from '@/stores/ui-store';
-import { api } from '@/transport';
+import { api, DESKTOP_BRIDGE_VERSION } from '@/transport';
+
+const originalDesktop = typeof window !== 'undefined' ? window.rokbotDesktop : undefined;
+const originalWebSocket = globalThis.WebSocket;
+const originalOpenChat = useChatStore.getState().openChat;
 
 afterEach(() => {
   cleanup();
   clearPluginRuntimeCacheForTesting();
+  if (typeof window !== 'undefined') {
+    window.rokbotDesktop = originalDesktop;
+  }
+  globalThis.WebSocket = originalWebSocket;
+  useRosterStore.setState({ agents: [], selectedAgentId: null });
+  useChatStore.setState({ entriesByAgent: {}, openChat: originalOpenChat });
   useUiStore.setState({
     workspaceMode: 'chat',
     activeWorkbenchTabId: null,
@@ -22,6 +35,8 @@ afterEach(() => {
     voiceCallPhase: 'idle',
     voiceCallElapsedSec: 0,
     voiceCallMinimized: false,
+    rightPanelOpen: false,
+    mobileView: 'chat',
   });
   useSessionStore.setState({ appearance: 'light', lang: 'zh', authenticated: true });
   vi.restoreAllMocks();
@@ -155,5 +170,171 @@ describe('r74 workbench, deep-link, drag guard & streaming dictation', () => {
     } finally {
       api.transport.resolvePluginUiUrl = origResolve;
     }
+  });
+});
+
+describe('ChatPane header drag & minimized voice call compatibility', () => {
+  const setupChatPaneMocks = () => {
+    useRosterStore.setState({
+      selectedAgentId: 'bot-current',
+      agents: [
+        { id: 'bot-current', name: 'CurrentBot', isGroup: false } as never,
+        { id: 'bot-other', name: 'OtherBot', isGroup: false } as never,
+      ],
+    });
+    useChatStore.setState({
+      entriesByAgent: { 'bot-current': [], 'bot-other': [] },
+      openChat: vi.fn().mockResolvedValue(undefined),
+    });
+    vi.spyOn(api, 'getSuggestions').mockResolvedValue({
+      enabled: false,
+      aiEnabled: false,
+      quickPhrases: [],
+      aiSuggestions: [],
+      frequentSuggestions: [],
+      suggestions: [],
+      items: [],
+      source: 'disabled',
+      cached: false,
+      lang: 'zh',
+      agentId: 'bot-current',
+      requestId: 'r1',
+      historyId: 'h1',
+    });
+    vi.spyOn(api, 'listPlugins').mockResolvedValue({ ok: true, machines: [] });
+    vi.spyOn(api, 'getPluginRuntime').mockResolvedValue({
+      ok: true,
+      themeTokens: {},
+      slots: {
+        'home.banner': [],
+        'chat.banner': [],
+        'chat.header.actions': [],
+        'chat.composer.actions': [],
+        'chat.message.actions': [],
+        'botDetail.sections': [],
+        'computer.node.card': [],
+        'settings.panel': [],
+        'workspace.workbench': [],
+        'message.card': [],
+      },
+      workbenchTabs: [],
+      slashCommands: [],
+      tools: [],
+      plugins: [],
+    });
+    vi.spyOn(api, 'getVoiceOptions').mockResolvedValue({
+      voices: [],
+      defaults: { voiceId: '', speed: 1 },
+    });
+    vi.spyOn(api, 'createVoiceSession').mockResolvedValue({
+      websocketUrl: 'ws://127.0.0.1/voice',
+      clientSecret: 'sec',
+      model: 'realtime',
+      expiresAtUnixSeconds: Math.floor(Date.now() / 1000) + 60,
+    });
+    class FakeWs {
+      static OPEN = 1;
+      readyState = 1;
+      onopen: (() => void) | null = null;
+      constructor() {
+        setTimeout(() => this.onopen?.(), 0);
+      }
+      send() {}
+      close() {}
+    }
+    (globalThis as unknown as { WebSocket: unknown }).WebSocket = FakeWs;
+  };
+
+  const mockWindowsDesktop = () => {
+    window.rokbotDesktop = {
+      version: DESKTOP_BRIDGE_VERSION,
+      platform: 'win32',
+      bootSnapshot: {
+        platform: 'win32',
+        windowState: { isFullscreen: false },
+      },
+    } as never;
+  };
+
+  it('makes empty Windows desktop header draggable and shrink-wraps right actions container', () => {
+    mockWindowsDesktop();
+    setupChatPaneMocks();
+
+    render(<ChatPane />);
+
+    const header = screen.getByTestId('chat-header');
+    expect(header.className).toContain('rok-titlebar-drag');
+    expect(header.className).toContain('pointer-events-auto');
+    expect(header.className).not.toContain('pointer-events-none');
+    expect(header.className).toContain('pr-[148px]');
+
+    const actions = screen.getByTestId('chat-header-actions');
+    expect(actions.className).toContain('rok-titlebar-no-drag');
+    expect(actions.className).toContain('justify-self-end');
+    expect(actions.className).toContain('pointer-events-auto');
+
+    const centerPillWrapper = screen.getByTestId('chat-agent-pill').parentElement!;
+    expect(centerPillWrapper.className).toContain('rok-titlebar-no-drag');
+  });
+
+  it('keeps HiddenCallButton clickable inside shrink-wrapped header actions when another bot call is active', () => {
+    mockWindowsDesktop();
+    setupChatPaneMocks();
+    useUiStore.setState({
+      voiceCallAgentId: 'bot-other',
+      voiceCallPhase: 'live',
+      voiceCallElapsedSec: 18,
+      voiceCallMinimized: true,
+    });
+
+    render(<ChatPane />);
+
+    const actions = screen.getByTestId('chat-header-actions');
+    const hiddenCallBtn = screen.getByTestId('hidden-call-button');
+    expect(actions.contains(hiddenCallBtn)).toBe(true);
+    expect(hiddenCallBtn.className).toContain('rok-titlebar-no-drag');
+    expect(hiddenCallBtn.className).toContain('pointer-events-auto');
+
+    fireEvent.click(hiddenCallBtn);
+    expect(useRosterStore.getState().selectedAgentId).toBe('bot-other');
+    expect(useUiStore.getState().voiceCallMinimized).toBe(false);
+  });
+
+  it('places minimized VoiceCallOverlay after chat header and drops no-drag on hidden center pills', () => {
+    mockWindowsDesktop();
+    setupChatPaneMocks();
+    useUiStore.setState({
+      voiceCallAgentId: 'bot-current',
+      voiceCallPhase: 'live',
+      voiceCallElapsedSec: 42,
+      voiceCallMinimized: true,
+    });
+
+    render(<ChatPane />);
+
+    const header = screen.getByTestId('chat-header');
+    const centerPillWrapper = screen.getByTestId('chat-agent-pill').parentElement!;
+    expect(centerPillWrapper).toHaveAttribute('aria-hidden', 'true');
+    expect(centerPillWrapper.className).not.toContain('rok-titlebar-no-drag');
+
+    const overlay = screen.getByTestId('voice-call-overlay');
+    const island = screen.getByTestId('voice-call-island');
+    expect(
+      Boolean(header.compareDocumentPosition(overlay) & Node.DOCUMENT_POSITION_FOLLOWING),
+    ).toBe(true);
+    expect(overlay.className).not.toContain('rok-titlebar-no-drag');
+    expect(island.className).toContain('rok-titlebar-no-drag');
+    expect(island.className).toContain('pointer-events-auto');
+  });
+
+  it('keeps chat header pointer-events-none and non-draggable in Web mode', () => {
+    window.rokbotDesktop = undefined;
+    setupChatPaneMocks();
+
+    render(<ChatPane />);
+
+    const header = screen.getByTestId('chat-header');
+    expect(header.className).toContain('pointer-events-none');
+    expect(header.className).not.toContain('rok-titlebar-drag');
   });
 });

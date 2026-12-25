@@ -64,6 +64,15 @@ func TestDoctorTimezoneClipboardAndEnvScrub(t *testing.T) {
 	if st != http.StatusOK || doc["ok"] != true || doc["guiBackend"] != "fake" {
 		t.Fatalf("doctor failed: %d %v", st, doc)
 	}
+	if _, ok := doc["machineIdValid"].(bool); !ok {
+		t.Fatalf("doctor missing machineIdValid bool: %v", doc)
+	}
+	bins, _ := doc["binaries"].(map[string]any)
+	for _, key := range []string{"soffice", "pdftoppm", "pdftotext", "rokbot-office", "rokbot-stealth"} {
+		if _, exists := bins[key]; !exists {
+			t.Fatalf("doctor binaries missing %q: %v", key, bins)
+		}
+	}
 
 	// 2. /v1/system/timezone (valid + invalid)
 	st, _ = doReq(http.MethodPost, "/v1/system/timezone", map[string]any{"timezone": "../etc/passwd"})

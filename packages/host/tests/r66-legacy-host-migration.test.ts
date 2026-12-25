@@ -210,6 +210,11 @@ describe('Round 66 — Legacy Host One-Click Migration', () => {
   it('validates ADMIN_SCRIPTS parses cleanly as JS', () => {
     expect(() => new vm.Script(ADMIN_SCRIPTS)).not.toThrow();
     expect(ADMIN_SCRIPTS).toContain('legacyMigrateCard');
+    expect(ADMIN_SCRIPTS).toContain('legacyMigrateGuide');
+    expect(ADMIN_SCRIPTS).toContain('lmArchUsage');
+    expect(ADMIN_SCRIPTS).toContain('lmArchDevices');
+    expect(ADMIN_SCRIPTS).toContain('lmArchRewriteDocker');
+    expect(ADMIN_SCRIPTS).toContain('lmRemoteRewriteDocker');
     expect(ADMIN_SCRIPTS).toContain('/migrate/legacy/remote/preview');
     expect(ADMIN_SCRIPTS).toContain('/migrate/legacy/archive/preview');
   });
@@ -304,6 +309,17 @@ describe('Round 66 — Legacy Host One-Click Migration', () => {
     expect(String((tr as Record<string, unknown>)?.content ?? '')).not.toContain('/data/runtime/host-data/');
 
     // Re-run via localPath to verify idempotency (no duplicate transcript / attachment / automation)
+    // and ensure includeDevices & rewriteDockerInternalHost flags are forwarded via admin API
+    const authJsonPath = path.join(legacyDir, 'auth.json');
+    const origAuth = JSON.parse(fs.readFileSync(authJsonPath, 'utf8')) as Record<string, unknown>;
+    origAuth.devices = [
+      { id: 'dev-api-fwd-1', name: 'Fwd Device', platform: 'web', hash: 'c'.repeat(64), createdAt: '2026-11-20T10:00:00.000Z', revokedAt: null },
+    ];
+    fs.writeFileSync(authJsonPath, JSON.stringify(origAuth));
+    fs.writeFileSync(
+      path.join(legacyDir, 'media.json'),
+      JSON.stringify({ version: 1, providers: [{ id: 'm-fwd', baseUrl: 'http://host.docker.internal:18765/v1' }], models: [] }),
+    );
     const pv2 = await fetch(`${baseUrl}/admin/api/migrate/legacy/archive/preview`, {
       method: 'POST',
       headers: { ...hdrs, 'Content-Type': 'application/json' },
@@ -313,13 +329,20 @@ describe('Round 66 — Legacy Host One-Click Migration', () => {
     const exec2 = await fetch(`${baseUrl}/admin/api/migrate/legacy/archive/execute`, {
       method: 'POST',
       headers: { ...hdrs, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ previewId: pv2Json.preview.previewId, conflictStrategy: 'merge' }),
+      body: JSON.stringify({
+        previewId: pv2Json.preview.previewId,
+        conflictStrategy: 'merge',
+        includeDevices: true,
+        rewriteDockerInternalHost: true,
+      }),
     });
     const exec2Json = (await exec2.json()) as { skipped: Record<string, number>; restored: Record<string, number> };
     expect(exec2Json.restored.transcripts).toBe(0);
     expect(exec2Json.skipped.transcripts).toBe(1);
     expect(exec2Json.skipped.attachments).toBe(1);
     expect(exec2Json.skipped.automations).toBe(1);
+    expect(exec2Json.restored.devices).toBe(1);
+    expect(fs.readFileSync(path.join(server.db.dataDir, 'media.json'), 'utf8')).toContain('http://127.0.0.1:18765/v1');
   });
 
   it('Option 1: pulls full bundle including API keys from upgraded legacy Host AND falls back cleanly on 404', async () => {
@@ -480,5 +503,306 @@ describe('Round 66 — Legacy Host One-Click Migration', () => {
     } finally {
       await new Promise<void>((resolve) => mockOldHost.close(() => resolve()));
     }
+  });
+
+  it('imports complete legacy layout: botOwners, group.json FK order, nested cron/webhook automations, workflows, send-message subtypes, assets, canvases, tasks, voice calls, devices, settings & historical usage', async () => {
+    const srcRoot = mkTemp('rokbot-r66-full-src-');
+    const dataDir = path.join(srcRoot, 'legacy-data');
+    const hostDataDir = path.join(dataDir, 'runtime', 'host-data');
+    // Group ID intentionally sorts BEFORE member ID to verify two-pass FK binding
+    const groupId = '0000-group-chat';
+    const memberId = 'zzzz-member-bot';
+    const blankAgentId = '1111-blank-new-agent';
+    const blankBotId = '2222-blank-new-bot';
+    const emptyNamedId = '3333-empty-hacker-news';
+    const groupDir = path.join(hostDataDir, 'agents', groupId);
+    const memberDir = path.join(hostDataDir, 'agents', memberId);
+    const blankAgentDir = path.join(hostDataDir, 'agents', blankAgentId);
+    const blankBotDir = path.join(hostDataDir, 'agents', blankBotId);
+    const emptyNamedDir = path.join(hostDataDir, 'agents', emptyNamedId);
+
+    fs.mkdirSync(path.join(groupDir), { recursive: true });
+    fs.mkdirSync(blankAgentDir, { recursive: true });
+    fs.mkdirSync(blankBotDir, { recursive: true });
+    fs.mkdirSync(emptyNamedDir, { recursive: true });
+    fs.mkdirSync(path.join(memberDir, 'assets'), { recursive: true });
+    fs.mkdirSync(path.join(memberDir, 'attachments'), { recursive: true });
+    fs.mkdirSync(path.join(memberDir, 'automations', 'daily-cron'), { recursive: true });
+    fs.mkdirSync(path.join(memberDir, 'automations', 'qq-hook'), { recursive: true });
+    fs.mkdirSync(path.join(memberDir, 'voice-calls'), { recursive: true });
+    fs.mkdirSync(path.join(hostDataDir, 'tenants'), { recursive: true });
+    fs.mkdirSync(path.join(hostDataDir, 'workflows', 'wf-demo'), { recursive: true });
+    fs.mkdirSync(path.join(dataDir, 'canvases', 'cv-1'), { recursive: true });
+    fs.mkdirSync(path.join(dataDir, 'usage'), { recursive: true });
+
+    const routing = {
+      version: 1,
+      providers: [
+        {
+          id: 'prov-local',
+          name: 'Local Splash',
+          apiFormat: 'openai',
+          baseUrl: 'http://host.docker.internal:18000/v1',
+          apiKey: 'sk-local-test',
+        },
+      ],
+      profiles: [{ id: 'prof-local', name: 'Local', providerId: 'prov-local', model: 'qwen', efforts: ['default'] }],
+      defaultRoute: { profileId: 'prof-local', effort: 'default', fallbacks: [] },
+      botRoutes: {},
+    };
+    fs.writeFileSync(path.join(dataDir, 'model.env'), `ROKBOT_MODEL_ROUTING=${JSON.stringify(routing)}\n`);
+    fs.writeFileSync(
+      path.join(dataDir, 'media.json'),
+      JSON.stringify({ version: 1, providers: [{ id: 'm1', baseUrl: 'http://host.docker.internal:18765/v1' }], models: [] }),
+    );
+    const adminHash = makeLegacyScrypt('LegacyAdmin!999');
+    const huiHash = makeLegacyScrypt('HuiPass!123');
+    fs.writeFileSync(
+      path.join(dataDir, 'auth.json'),
+      JSON.stringify({
+        version: 1,
+        admin: adminHash,
+        users: [
+          { id: 'default', username: 'admin', displayName: '管理员', role: 'admin', isPrimary: true, passwordHash: adminHash },
+          { id: 'u_hui', username: 'huihui', displayName: '会会', role: 'admin', isPrimary: false, passwordHash: huiHash },
+        ],
+        devices: [
+          { id: 'dev-active-1', name: 'Mac Mini', platform: 'desktop', hash: 'a'.repeat(64), createdAt: '2026-11-15T10:00:00.000Z', revokedAt: null, lastSeenAt: '2026-12-01T10:00:00.000Z' },
+          { id: 'dev-revoked-1', name: 'Old', platform: 'android', hash: 'b'.repeat(64), createdAt: '2026-11-15T10:00:00.000Z', revokedAt: '2026-11-16T10:00:00.000Z', lastSeenAt: '2026-11-15T10:00:00.000Z' },
+        ],
+      }),
+    );
+    fs.writeFileSync(
+      path.join(dataDir, 'user-profile.json'),
+      JSON.stringify({ version: 1, displayName: 'IKUN', avatarDataUrl: 'data:image/png;base64,iVBORw0KGgo=' }),
+    );
+    fs.writeFileSync(
+      path.join(hostDataDir, 'tenants', 'bot-owners.json'),
+      JSON.stringify({ version: 1, botOwners: { [memberId]: { ownerId: 'u_hui', tenantId: 'u_hui' } } }),
+    );
+    fs.writeFileSync(
+      path.join(dataDir, 'tenants.json'),
+      JSON.stringify({ version: 1, userSettings: { u_hui: { userTimeZone: 'Asia/Shanghai' } } }),
+    );
+    fs.writeFileSync(
+      path.join(hostDataDir, 'settings.json'),
+      JSON.stringify({
+        userTimeZone: 'Asia/Shanghai',
+        pinnedAgentIds: [memberId],
+        sidebarSections: [
+          { id: 'sec-1', name: '核心项目', agentIds: [memberId], isCollapsed: true },
+          { id: '__agents__', name: 'Unassigned', agentIds: [], isCollapsed: false },
+        ],
+        localToolPermission: 'always',
+        botColorInChatEnabled: true,
+      }),
+    );
+    fs.writeFileSync(
+      path.join(dataDir, 'suggestions-settings.json'),
+      JSON.stringify({
+        version: 1,
+        enabled: true,
+        aiEnabled: true,
+        completionEnabled: true,
+        learningEnabled: true,
+        localCompletionEnabled: true,
+        quickPhrases: [{ id: 'p_abc123', text: '进展如何' }],
+        updatedAt: '2026-12-02T19:24:14.275Z',
+      }),
+    );
+    fs.writeFileSync(
+      path.join(dataDir, 'suggestions-habits.json'),
+      JSON.stringify({ version: 1, agents: { [memberId]: { profile: { frequent: [{ key: '在吗', text: '在吗', count: 3, at: 1796000000000 }] } } } }),
+    );
+    fs.writeFileSync(path.join(hostDataDir, 'workflows', 'wf-demo', 'SKILL.md'), '# Workflow Demo\nStep 1');
+    fs.writeFileSync(path.join(dataDir, 'canvases', 'cv-1', 'meta.json'), JSON.stringify({ id: 'cv-1', agentId: memberId, title: 'Demo Canvas', visibility: 'private' }));
+    fs.writeFileSync(path.join(dataDir, 'canvases', 'cv-1', 'source.canvas.tsx'), 'export default function App() { return <div>Hi</div>; }');
+    fs.writeFileSync(path.join(dataDir, 'canvases', 'cv-1', 'bundle.js'), 'console.log("legacy-bundle-ok");');
+    fs.writeFileSync(
+      path.join(dataDir, 'usage', '2026-11-20.jsonl'),
+      JSON.stringify({ id: 'u-hist-1', at: '2026-11-20T08:00:00.000Z', model: 'qwen', kind: 'chat', status: 'ok', input: 100, output: 50, agentId: memberId, userId: 'default', durationMs: 1200, ttftMs: 200, generationMs: 1000 }) + '\n',
+    );
+
+    // Group + Member
+    fs.writeFileSync(path.join(groupDir, 'profile.json'), JSON.stringify({ name: 'Team Group' }));
+    fs.writeFileSync(path.join(groupDir, 'group.json'), JSON.stringify({ version: 1, memberIds: [memberId] }));
+    fs.writeFileSync(path.join(memberDir, 'profile.json'), JSON.stringify({ name: 'Member Bot', avatarShape: 'tablet', avatarColor: 'cyan' }));
+    fs.writeFileSync(path.join(memberDir, 'settings.json'), JSON.stringify({ voiceId: 'castor' }));
+    fs.writeFileSync(path.join(memberDir, 'attachments', 'pic.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+    fs.writeFileSync(path.join(memberDir, 'assets', 'gen-1.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+    fs.writeFileSync(
+      path.join(memberDir, 'automations', 'daily-cron', 'automation.json'),
+      JSON.stringify({ name: 'Daily Check', prompt: 'Check status', schedule: '0 9 * * *', enabled: true }),
+    );
+    fs.mkdirSync(path.join(memberDir, 'automations', 'every-30m'), { recursive: true });
+    fs.writeFileSync(
+      path.join(memberDir, 'automations', 'every-30m', 'automation.json'),
+      JSON.stringify({ name: 'Every 30m', prompt: 'Poll', schedule: '@every 30m', enabled: true }),
+    );
+    fs.writeFileSync(
+      path.join(memberDir, 'automations', 'qq-hook', 'automation.json'),
+      JSON.stringify({ name: 'QQ Hook', prompt: 'Handle msg', trigger: { type: 'webhook' }, enabled: true }),
+    );
+    fs.writeFileSync(
+      path.join(memberDir, 'tracked-tasks.json'),
+      JSON.stringify({ tasks: [{ key: 'T-1', title: 'Ship v2', status: 'done', notes: 'all green' }] }),
+    );
+    fs.writeFileSync(
+      path.join(memberDir, 'voice-calls', 'vc-1.json'),
+      JSON.stringify({ callId: 'vc-1', startedAtMs: 1796000000000, endedAtMs: 1796000010000, durationMs: 10000, ending: 'disconnected', turns: [{ id: 't1', speaker: 'user', text: 'hello' }] }),
+    );
+
+    const oldDb = new Database(path.join(memberDir, 'store.db'));
+    oldDb.exec('CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;');
+    oldDb.exec('CREATE TABLE transcript_entries (seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, entry TEXT NOT NULL) STRICT;');
+    oldDb.prepare('INSERT INTO transcript_entries (seq, id, entry) VALUES (?, ?, ?)').run(
+      1, 'e-text',
+      JSON.stringify({ kind: 'send-message', id: 'e-text', message: { type: 'text', content: 'plain text' }, timestampMs: 1795000000000 }),
+    );
+    oldDb.prepare('INSERT INTO transcript_entries (seq, id, entry) VALUES (?, ?, ?)').run(
+      2, 'e-att',
+      JSON.stringify({
+        kind: 'send-message', id: 'e-att',
+        message: { type: 'attachment', url: `file:///data/runtime/host-data/agents/${memberId}/attachments/pic.png`, source_path: `/data/runtime/host-data/agents/${memberId}/assets/gen-1.png`, file_name: 'pic.png' },
+        timestampMs: 1795000005000,
+      }),
+    );
+    oldDb.prepare('INSERT INTO transcript_entries (seq, id, entry) VALUES (?, ?, ?)').run(
+      3, 'e-widget',
+      JSON.stringify({ kind: 'send-message', id: 'e-widget', message: { type: 'widget', widget: { prompt: 'Choose', options: [{ label: 'A', value: 'a' }] } }, timestampMs: 1795000010000 }),
+    );
+    oldDb.close();
+
+    // Blank draft New Agent (hex-encoded kv.metadata, numeric createdAt, empty profile) -> should be skipped
+    fs.writeFileSync(path.join(blankAgentDir, 'profile.json'), JSON.stringify({ name: 'New Agent', description: '', title: '' }));
+    const blankDb = new Database(path.join(blankAgentDir, 'store.db'));
+    blankDb.exec('CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;');
+    blankDb.exec('CREATE TABLE transcript_entries (seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, entry TEXT NOT NULL) STRICT;');
+    blankDb.prepare('INSERT INTO kv (key, value) VALUES (?, ?)').run(
+      'metadata',
+      Buffer.from(JSON.stringify({ agentId: blankAgentId, name: 'New Agent', createdAt: 1795092967136 }), 'utf8').toString('hex'),
+    );
+    blankDb.close();
+
+    // Blank draft New Bot (namedBy: app, 0 messages) -> should be skipped
+    fs.writeFileSync(path.join(blankBotDir, 'profile.json'), JSON.stringify({ name: 'New Bot', description: '', title: '', namedBy: 'app' }));
+    const blankBotDb = new Database(path.join(blankBotDir, 'store.db'));
+    blankBotDb.exec('CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;');
+    blankBotDb.exec('CREATE TABLE transcript_entries (seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, entry TEXT NOT NULL) STRICT;');
+    blankBotDb.prepare('INSERT INTO kv (key, value) VALUES (?, ?)').run(
+      'metadata',
+      Buffer.from(JSON.stringify({ agentId: blankBotId, name: 'New Agent', createdAt: 1794761396424 }), 'utf8').toString('hex'),
+    );
+    blankBotDb.close();
+
+    // Legitimate empty user-named bot (hex-encoded kv.metadata, numeric createdAt) -> MUST be kept with historical ts
+    fs.writeFileSync(path.join(emptyNamedDir, 'profile.json'), JSON.stringify({ name: 'Hacker News', description: 'HN helper', title: 'HN', namedBy: 'user' }));
+    const emptyNamedDb = new Database(path.join(emptyNamedDir, 'store.db'));
+    emptyNamedDb.exec('CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;');
+    emptyNamedDb.exec('CREATE TABLE transcript_entries (seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, entry TEXT NOT NULL) STRICT;');
+    emptyNamedDb.prepare('INSERT INTO kv (key, value) VALUES (?, ?)').run(
+      'metadata',
+      Buffer.from(JSON.stringify({ agentId: emptyNamedId, name: 'New Agent', createdAt: 1794762628178 }), 'utf8').toString('hex'),
+    );
+    emptyNamedDb.close();
+
+    const { server, baseUrl } = await startTargetHost();
+    const admin = server.db.getFirstAdminUser()!;
+    const { parseLegacyDataDirectory, importLegacyHostBundle } = await import('../src/server/legacy-migrate.js');
+    const bundle = await parseLegacyDataDirectory(dataDir, { includeTranscripts: true, includeAttachments: true, includeUsage: true });
+    const deps = {
+      db: server.db, auth: server.auth, bus: server.bus, router: server.router, kernel: server.kernel,
+      modelOAuth: server.modelOAuth, boxManager: server.boxManager, scheduler: server.scheduler,
+      connectors: server.connectors, cuaRelay: server.cuaRelay, attachments: server.attachments,
+    };
+    const res = importLegacyHostBundle(deps, admin.id, bundle, {
+      conflictStrategy: 'overwrite',
+      pauseImportedAutomations: true,
+      preservePrimaryPassword: true,
+      includeDevices: true,
+      rewriteDockerInternalHost: true,
+    });
+
+    expect(res.ok).toBe(true);
+    expect(res.restored.agents).toBe(3);
+    expect(server.db.getAgentRecord(blankAgentId)).toBeNull();
+    expect(server.db.getAgentRecord(blankBotId)).toBeNull();
+    expect(server.db.getAgentRecord(emptyNamedId)?.name).toBe('Hacker News');
+    expect(server.db.getAgentRecord(emptyNamedId)?.createdAtMs).toBe(1794762628178);
+    expect(server.db.getAgentRecord(emptyNamedId)?.lastActivityAtMs).toBe(1794762628178);
+    expect(res.warnings.some((w) => w.includes('已跳过 2 个旧版空白草稿'))).toBe(true);
+    expect(res.restored.assets).toBe(1);
+    expect(res.restored.tasks).toBe(1);
+    expect(res.restored.voiceCalls).toBe(1);
+    expect(res.restored.devices).toBe(1);
+    expect(res.restored.suggestionHabits).toBe(1);
+    expect(res.restored.automations).toBe(3);
+    expect(res.restored.skills).toBe(1);
+    expect(res.restored.canvases).toBe(1);
+    expect(res.restored.usage).toBe(1);
+
+    // Owner mapping from bot-owners.json
+    expect(server.db.getAgentRecord(memberId)?.ownerUserId).toBe('u_hui');
+    expect(server.db.getAgentRecord(memberId)?.lastActivityAtMs).toBe(1795000010000);
+    // Group members bound cleanly in second pass
+    const groupMembers = server.db.db.prepare('SELECT member_agent_id FROM group_members WHERE group_id = ?').all(groupId) as Array<{ member_agent_id: string }>;
+    expect(groupMembers.map((m) => m.member_agent_id)).toEqual([memberId]);
+    // send-message subtypes preserved while plain text flattened
+    expect((server.db.getTranscriptEntry(memberId, 'e-text') as Record<string, unknown>)?.kind).toBe('message');
+    const attEntry = server.db.getTranscriptEntry(memberId, 'e-att') as Record<string, unknown>;
+    expect(attEntry?.kind).toBe('send-message');
+    const attMsg = attEntry?.message as Record<string, string>;
+    expect(attMsg.url).toContain(server.db.agentsDir);
+    expect(attMsg.source_path).toContain(`${path.join(server.db.agentsDir, memberId, 'assets', 'gen-1.png')}`);
+    expect((server.db.getTranscriptEntry(memberId, 'e-widget') as Record<string, unknown>)?.kind).toBe('send-message');
+    // Automations: 2 cron (incl. @every 30m -> */30 * * * *) + 1 webhook, all paused
+    const autos = server.scheduler.listForAgent(memberId) as Array<{ name: string; triggerType: string; cron: string; enabled: boolean }>;
+    expect(autos.map((a) => a.triggerType).sort()).toEqual(['cron', 'cron', 'webhook']);
+    expect(autos.find((a) => a.name === 'Every 30m')?.cron).toBe('*/30 * * * *');
+    expect(autos.every((a) => a.enabled === false)).toBe(true);
+    // Canvas TSX preserved and bundle.js HTML wrapper generated
+    const cvRow = server.db.db.prepare('SELECT source_tsx, html FROM canvases WHERE id = ?').get('cv-1') as { source_tsx: string; html: string };
+    expect(cvRow.source_tsx).toContain('App');
+    expect(cvRow.html).toContain('legacy-bundle-ok');
+    expect(cvRow.html).toContain('<div id="root"></div>');
+    // Primary password preserved & user profile updated
+    const legacyLogin = server.auth.login({ username: 'admin', password: 'LegacyAdmin!999', deviceName: 'Verify', platform: 'web' }, 'http://127.0.0.1');
+    expect(legacyLogin.user.displayName).toBe('IKUN');
+    // Custom quick phrases migrated to both global 'suggestions' and per-user 'suggestions:<uid>' scopes
+    const globalSugg = JSON.parse((server.db.db.prepare('SELECT settings_json FROM host_settings WHERE scope = ?').get('suggestions') as { settings_json: string }).settings_json) as { quickPhrases: Array<{ id: string; text: string }> };
+    expect(globalSugg.quickPhrases).toEqual([{ id: 'p_abc123', text: '进展如何' }]);
+    const userSuggRow = server.db.db.prepare('SELECT settings_json FROM host_settings WHERE scope = ?').get(`suggestions:${admin.id}`) as { settings_json: string };
+    expect((JSON.parse(userSuggRow.settings_json) as { quickPhrases: Array<{ id: string; text: string }> }).quickPhrases).toEqual([{ id: 'p_abc123', text: '进展如何' }]);
+    const suggSettingsRes = await fetch(`${baseUrl}/local/suggestions/settings`, {
+      headers: { Authorization: `Bearer ${legacyLogin.token}` },
+    });
+    expect(suggSettingsRes.status).toBe(200);
+    const suggSettingsBody = (await suggSettingsRes.json()) as { quickPhrases: Array<{ id: string; text: string }> };
+    expect(suggSettingsBody.quickPhrases).toEqual([{ id: 'p_abc123', text: '进展如何' }]);
+    const suggPhrasesRes = await fetch(`${baseUrl}/local/suggestions/phrases`, {
+      headers: { Authorization: `Bearer ${legacyLogin.token}` },
+    });
+    expect(suggPhrasesRes.status).toBe(200);
+    const suggPhrasesBody = (await suggPhrasesRes.json()) as { quickPhrases: Array<{ id: string; text: string }> };
+    expect(suggPhrasesBody.quickPhrases).toEqual([{ id: 'p_abc123', text: '进展如何' }]);
+    // Docker internal URLs rewritten
+    expect(server.db.getModelConfigRow().config.providers[0]?.baseUrl).toBe('http://127.0.0.1:18000/v1');
+    expect(fs.readFileSync(path.join(server.db.dataDir, 'media.json'), 'utf8')).toContain('http://127.0.0.1:18765/v1');
+    // Settings pinnedAgentIds & sidebarSections preserved
+    const settings = server.db.getHostSettings(admin.id);
+    expect(settings.pinnedAgentIds).toEqual([memberId]);
+    expect(settings.sidebarSections.map((s) => s.id)).toEqual(['sec-1']);
+    expect(settings.sidebarSections[0]?.collapsed).toBe(true);
+    // Historical usage timestamp preserved + idempotent re-run
+    const usageRow = server.db.db.prepare('SELECT created_at_ms FROM usage_ledger WHERE id = ?').get('u-hist-1') as { created_at_ms: number };
+    expect(usageRow.created_at_ms).toBe(Date.parse('2026-11-20T08:00:00.000Z'));
+    importLegacyHostBundle(deps, admin.id, bundle, { conflictStrategy: 'merge', pauseImportedAutomations: true });
+    expect((server.db.db.prepare('SELECT COUNT(*) as c FROM usage_ledger WHERE id = ?').get('u-hist-1') as { c: number }).c).toBe(1);
+    expect((server.db.db.prepare('SELECT COUNT(*) as c FROM devices WHERE id = ?').get('dev-active-1') as { c: number }).c).toBe(1);
+    expect((server.db.db.prepare('SELECT COUNT(*) as c FROM devices WHERE id = ?').get('dev-revoked-1') as { c: number }).c).toBe(0);
+    // Re-run with merge is idempotent on usage ledger & devices
+    importLegacyHostBundle(deps, admin.id, bundle, { conflictStrategy: 'merge', pauseImportedAutomations: true });
+    expect((server.db.db.prepare('SELECT COUNT(*) as c FROM usage_ledger WHERE id = ?').get('u-hist-1') as { c: number }).c).toBe(1);
+    expect((server.db.db.prepare('SELECT COUNT(*) as c FROM devices WHERE id = ?').get('dev-active-1') as { c: number }).c).toBe(1);
   });
 });

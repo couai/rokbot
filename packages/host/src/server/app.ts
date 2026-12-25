@@ -22,7 +22,7 @@ import type { FetchLike } from '../kernel/providers/types.js';
 import { ModelRouter } from '../kernel/router.js';
 import { AutomationScheduler, verifyWebhookBearer, verifyWebhookHmac } from '../kernel/scheduler.js';
 import { TeachRecordingService } from '../kernel/teach.js';
-import { recoverInterruptedRuns } from '../kernel/turn-continuity.js';
+import { DEFAULT_MAX_RESUME_ATTEMPTS, recoverInterruptedRuns } from '../kernel/turn-continuity.js';
 import { HostDatabase } from '../storage/db.js';
 import { runCheckpointAndVacuum, runIntegrityCheck } from '../storage/maintenance.js';
 import {
@@ -74,7 +74,7 @@ import { handlePublicMigrationInbox } from './migrate.js';
 import { HOST_BOOT_ID, HOST_VERSION, RpcRouter } from './rpc.js';
 import { HostUpdatesService } from './updates.js';
 import { TailcatNetworkService } from './tailcat.js';
-import { VncProxy } from './vnc.js';
+import { normalizeVncUpgradeUrl, VncProxy } from './vnc.js';
 import { VoiceGateway } from './voice.js';
 
 const PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
@@ -133,6 +133,7 @@ export interface HostServerOptions {
   forceDemoLlm?: boolean;
   webDistDir?: string;
   keepaliveMs?: number;
+  recoveryResumeDelayMs?: number;
   maxDevices?: number;
   pairRateLimit?: number;
   fetchImpl?: FetchLike;
@@ -222,11 +223,14 @@ export class HostServer {
   private readonly fetchImpl?: FetchLike;
   private readonly rateLimiter = new RateLimiter();
   private maintenanceTimer: ReturnType<typeof setInterval> | null = null;
+  private recoveryTimers = new Set<ReturnType<typeof setTimeout>>();
+  private readonly recoveryResumeDelayMs: number;
   private actualPort = 0;
 
   constructor(opts: HostServerOptions) {
     this.host = opts.host ?? '127.0.0.1';
     this.requestedPort = opts.port ?? 18990;
+    this.recoveryResumeDelayMs = opts.recoveryResumeDelayMs ?? 1500;
     this.fetchImpl = opts.fetchImpl;
     this.webDistDir = path.resolve(
       opts.webDistDir ?? process.env.ROKBOT_WEB_DIST ?? path.join(PACKAGE_ROOT, '../web-ui/dist'),
@@ -438,7 +442,7 @@ export class HostServer {
     });
 
     this.httpServer.on('upgrade', (req, socket, head) => {
-      const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+      const url = new URL(normalizeVncUpgradeUrl(req.url), `http://${req.headers.host || 'localhost'}`);
       const normPath = url.pathname.replace(/^\/+/, '/');
       if (normPath === '/local/voice/realtime') {
         this.voice.handleUpgrade(req, socket, head);
@@ -564,7 +568,28 @@ export class HostServer {
     }
     if (lastBindErr) throw lastBindErr;
     if (startScheduler) {
-      recoverInterruptedRuns(this.db, this.bus, { ledger: this.kernel.pendingWorkLedger });
+      recoverInterruptedRuns(this.db, this.bus, {
+        ledger: this.kernel.pendingWorkLedger,
+        resumeAgent: ({ agentId, userId, prompt, role, resumeAttempts }) => {
+          const trigger = () => {
+            if (!this.db.db.open || this.kernel.pendingWorkLedger.shuttingDown) return;
+            console.log(
+              `[rokbot-host] Resuming interrupted work for agent ${agentId} (attempt ${resumeAttempts}/${DEFAULT_MAX_RESUME_ATTEMPTS})`,
+            );
+            void this.kernel.runHiddenTurn(agentId, userId, prompt, { role, resumeAttempts });
+          };
+          if (this.recoveryResumeDelayMs <= 0) {
+            trigger();
+            return;
+          }
+          const t = setTimeout(() => {
+            this.recoveryTimers.delete(t);
+            trigger();
+          }, this.recoveryResumeDelayMs);
+          t.unref?.();
+          this.recoveryTimers.add(t);
+        },
+      });
       this.kernel.setAutoOnboardingEnabled(true);
       this.kernel.backgroundWatchdog.start();
       this.scheduler.start();
@@ -586,6 +611,10 @@ export class HostServer {
   }
 
   async stop(): Promise<void> {
+    for (const t of this.recoveryTimers) {
+      clearTimeout(t);
+    }
+    this.recoveryTimers.clear();
     if (this.maintenanceTimer) {
       clearInterval(this.maintenanceTimer);
       this.maintenanceTimer = null;

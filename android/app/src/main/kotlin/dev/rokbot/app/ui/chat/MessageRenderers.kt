@@ -317,7 +317,7 @@ fun MessageBubbleView(
             ?: item.author?.name?.takeIf { it.isNotBlank() }
     }
 
-    val sendingAlpha = if (item.localStatus == "sending" || item.localStatus == "queued") 0.65f else 1f
+    val sendingAlpha = if (item.localStatus == "queued") 0.65f else 1f
     val bubbleShape = remember(item.isUser, isSameRunAsPrev, isSameRunAsNext) {
         computeBubbleShape(item.isUser, isSameRunAsPrev, isSameRunAsNext)
     }
@@ -746,21 +746,6 @@ fun MessageBubbleView(
                         }
 
                         when (item.localStatus) {
-                            "sending" -> {
-                                Row(
-                                    modifier = Modifier.padding(top = 3.dp, end = 4.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Schedule,
-                                        contentDescription = null,
-                                        tint = colors.textMuted,
-                                        modifier = Modifier.size(12.dp)
-                                    )
-                                    Spacer(Modifier.width(4.dp))
-                                    Text(tr("发送中…", "Sending…"), color = colors.textMuted, fontSize = 11.sp)
-                                }
-                            }
                             "queued" -> {
                                 Row(
                                     modifier = Modifier.padding(top = 3.dp, end = 4.dp),

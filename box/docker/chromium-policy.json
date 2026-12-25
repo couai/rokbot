@@ -9,5 +9,6 @@
   "MetricsReportingEnabled": false,
   "TranslateEnabled": false,
   "BackgroundModeEnabled": false,
-  "DeveloperToolsAvailability": 1
+  "DeveloperToolsAvailability": 1,
+  "WebRtcIPHandling": "disable_non_proxied_udp"
 }

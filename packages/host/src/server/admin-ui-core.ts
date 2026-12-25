@@ -2405,7 +2405,7 @@ export const ADMIN_UI_CORE_JS = `
       '<button type="button" class="btn btn-ghost btn-sm" id="updModalCloseBtn">' + esc(t('关闭', 'Close')) + '</button>' +
       '</div>';
 
-    openModal(t('系统更新与更新日志', 'System Updates & Changelog'), hostCard + boxCard + webCard + footerHtml, function () {
+    openModal(t('系统更新与更新日志', 'System Updates & Changelog'), hostCard + boxCard + webCard + footerHtml, function (closeModal) {
       var closeBtn = document.getElementById('updModalCloseBtn');
       if (closeBtn) closeBtn.onclick = closeModal;
       var refAllBtn = document.getElementById('updModalRefreshAllBtn');

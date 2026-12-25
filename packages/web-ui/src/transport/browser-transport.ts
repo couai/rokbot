@@ -535,6 +535,7 @@ export class BrowserTransport implements RokBotTransport {
       },
     });
 
+    let hiddenAtMs = lastForeground ? 0 : Date.now();
     const onOnline = () => {
       eventsClient.triggerReconnect();
       notifClient.triggerReconnect();
@@ -544,14 +545,44 @@ export class BrowserTransport implements RokBotTransport {
       if (nextFg === lastForeground) return;
       lastForeground = nextFg;
       // Update foreground header on reconnect
-      (notifClient as unknown as { headers?: Record<string, string> }).headers = {
+      notifClient.setHeaders({
         ...commonHeaders,
         'x-rokbot-foreground': nextFg ? '1' : '0',
-      };
+      });
       notifClient.triggerReconnect();
+      if (!nextFg) {
+        hiddenAtMs = Date.now();
+        return;
+      }
+      const hiddenDuration = hiddenAtMs > 0 ? Date.now() - hiddenAtMs : 0;
+      hiddenAtMs = 0;
+      if (
+        !eventsClient.isConnected ||
+        hiddenDuration >= 5_000 ||
+        eventsClient.lastActivityAt === 0 ||
+        Date.now() - eventsClient.lastActivityAt >= 20_000
+      ) {
+        eventsClient.triggerReconnect();
+      }
+    };
+    const onPageShow = (ev: Event) => {
+      const persisted = Boolean((ev as PageTransitionEvent).persisted);
+      if (persisted) {
+        eventsClient.triggerReconnect();
+        notifClient.triggerReconnect();
+        return;
+      }
+      eventsClient.triggerReconnectIfStale(20_000);
+      notifClient.triggerReconnectIfStale(20_000);
+    };
+    const onWindowFocus = () => {
+      eventsClient.triggerReconnectIfStale(20_000);
+      notifClient.triggerReconnectIfStale(20_000);
     };
     if (typeof window !== 'undefined') {
       window.addEventListener('online', onOnline);
+      window.addEventListener('pageshow', onPageShow);
+      window.addEventListener('focus', onWindowFocus);
     }
     if (typeof document !== 'undefined') {
       document.addEventListener('visibilitychange', onVisibilityChange);
@@ -563,6 +594,8 @@ export class BrowserTransport implements RokBotTransport {
     return () => {
       if (typeof window !== 'undefined') {
         window.removeEventListener('online', onOnline);
+        window.removeEventListener('pageshow', onPageShow);
+        window.removeEventListener('focus', onWindowFocus);
       }
       if (typeof document !== 'undefined') {
         document.removeEventListener('visibilitychange', onVisibilityChange);

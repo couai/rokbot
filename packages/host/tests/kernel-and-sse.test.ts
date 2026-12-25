@@ -232,4 +232,48 @@ describe('Kernel, Demo LLM, Groups, Approvals, Forms, SSE + Last-Event-ID', () =
     expect(cmpRes.status).toBe(200);
     expect(((await cmpRes.json()) as { ok: boolean }).ok).toBe(true);
   });
+
+  it('openAgentWindowed counts visible chat messages rather than trailing tool-call/tool-result rows', async () => {
+    const baseTs = Date.now() - 100_000;
+    for (let i = 1; i <= 25; i += 1) {
+      server.db.appendTranscriptEntry('main', {
+        kind: i % 2 === 1 ? 'message' : 'send-message',
+        id: `vis-${i}`,
+        ...(i % 2 === 1
+          ? { role: 'user', content: `user msg ${i}` }
+          : { message: { type: 'text', content: `bot msg ${i}` } }),
+        timestampMs: baseTs + i * 1000,
+      });
+    }
+    for (let i = 1; i <= 45; i += 1) {
+      server.db.appendTranscriptEntry('main', {
+        kind: 'tool-call',
+        id: `tc-heavy-${i}`,
+        toolCallId: `call-heavy-${i}`,
+        name: 'box_exec',
+        input: { command: `echo ${i}` },
+        status: 'done',
+        timestampMs: baseTs + 30_000 + i * 100,
+      });
+      server.db.appendTranscriptEntry('main', {
+        kind: 'tool-result',
+        id: `tr-heavy-${i}`,
+        toolCallId: `call-heavy-${i}`,
+        output: { stdout: `ok ${i}` },
+        isError: false,
+        timestampMs: baseTs + 30_050 + i * 100,
+      });
+    }
+
+    const win = await client.openAgentWindowed({ id: 'main', limit: 20 });
+    const visible = win.entries.filter((e) => e.kind === 'message' || e.kind === 'send-message');
+    const tools = win.entries.filter((e) => e.kind === 'tool-call' || e.kind === 'tool-result');
+    expect(visible).toHaveLength(20);
+    expect(tools.length).toBeLessThanOrEqual(16);
+    expect(win.nextBeforeSeq).toBeTypeOf('number');
+    // Verify sidebar preview fallback also preserves the latest visible message across heavy tool turns
+    const rec = server.db.getAgentRecord('main')!;
+    const summary = server.db.toAgentSummary(rec, true);
+    expect(summary.lastMessagePreview).toBe('user msg 25');
+  });
 });

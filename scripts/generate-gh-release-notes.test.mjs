@@ -71,6 +71,7 @@ test('scanArtifacts, buildSha256Sums, and buildReleaseMarkdown emit valid output
     assert.match(md, /Mobile lightbox fix & pinned bot fix/);
     assert.match(md, /https:\/\/rokbot\.cosfoc\.com\/en\//);
     assert.match(md, /https:\/\/rokbot\.cosfoc\.com\//);
+    assert.match(md, /https:\/\/testflight\.apple\.com\/join\/fkxkCeAz/);
     assert.match(md, /https:\/\/updates\.rokbot\.cosfoc\.com\//);
     assert.match(md, /SHA256SUMS\.txt/);
     assert.match(md, /AGPL-3\.0-or-later \+ No Claude/);

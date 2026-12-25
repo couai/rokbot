@@ -263,4 +263,119 @@ describe('R77: streamingReplies default OFF, seamless Host self-update, and remo
     await new Promise((r) => setTimeout(r, 450));
     expect(restartCalledWith?.version).toBe('9.9.9');
   });
+
+  it('buffers whitespace-only streaming deltas so reasoning models never emit blank bubbles or replay whitespace into history', async () => {
+    const calls: Array<{ messages: Array<{ role: string; content: unknown; tool_calls?: unknown }> }> = [];
+    let callIdx = 0;
+    const mockServer = http.createServer(async (req, res) => {
+      if (req.url !== '/v1/chat/completions' || req.method !== 'POST') {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      const chunks: Buffer[] = [];
+      for await (const ch of req) chunks.push(ch as Buffer);
+      calls.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+      callIdx += 1;
+
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream',
+        'Cache-Control': 'no-cache',
+        Connection: 'keep-alive',
+      });
+      if (callIdx === 1) {
+        res.write(
+          `data: ${JSON.stringify({ choices: [{ index: 0, delta: { reasoning_content: 'Let me check...' }, finish_reason: null }] })}\n\n`,
+        );
+        res.write(
+          `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: '\n\n' }, finish_reason: null }] })}\n\n`,
+        );
+        res.write(
+          `data: ${JSON.stringify({
+            choices: [
+              {
+                index: 0,
+                delta: {
+                  tool_calls: [
+                    { index: 0, id: 'call_ws_1', type: 'function', function: { name: 'list_subagents', arguments: '{}' } },
+                  ],
+                },
+                finish_reason: null,
+              },
+            ],
+          })}\n\n`,
+        );
+        res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] })}\n\n`);
+      } else {
+        res.write(
+          `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: '\n\n' }, finish_reason: null }] })}\n\n`,
+        );
+        res.write(
+          `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: 'Real answer' }, finish_reason: null }] })}\n\n`,
+        );
+        res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })}\n\n`);
+      }
+      res.write(`data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 100, completion_tokens: 20 } })}\n\n`);
+      res.write('data: [DONE]\n\n');
+      res.end();
+    });
+    await new Promise<void>((resolve) => mockServer.listen(0, '127.0.0.1', resolve));
+    const addr = mockServer.address() as { port: number };
+    const baseUrl = `http://127.0.0.1:${addr.port}/v1`;
+
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-r77-ws-'));
+    const server = new HostServer({ dataDir: dir, port: 0, forceDemoLlm: false });
+    const admin = server.auth.setupFirstRun({ username: 'admin', displayName: 'Admin', password: 'password123' });
+    server.db.setHostSettings(admin.id, 'admin', { streamingReplies: true });
+    server.db.saveModelConfig(
+      {
+        version: 1,
+        providers: [{ id: 'p-mock', name: 'MockProvider', apiFormat: 'openai', baseUrl, apiKey: 'sk-mock-key-1234' }],
+        profiles: [
+          {
+            id: 'prof-mock',
+            name: 'MockM',
+            providerId: 'p-mock',
+            model: 'mock-deepseek',
+            contextWindowTokens: 128_000,
+            summaryThresholdTokens: 96_000,
+          },
+        ],
+        defaultRoute: { profileId: 'prof-mock', effort: 'default', fallbacks: [] },
+        botRoutes: {},
+        scenarioRoutes: {},
+      },
+      'ok',
+      null,
+    );
+    await server.start(false);
+    cleanups.push(async () => {
+      await server.stop();
+      await new Promise<void>((resolve) => mockServer.close(() => resolve()));
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+
+    const agentId = 'main';
+    server.kernel.sendPrompt({
+      agentId,
+      userId: admin.id,
+      clientNonce: `ws-test-${Date.now()}`,
+      prompt: '进展如何',
+    });
+    await server.kernel.drainAgent(agentId);
+
+    const rows = server.db.db
+      .prepare("SELECT payload_json FROM transcript_entries WHERE agent_id = ? AND kind = 'send-message' ORDER BY seq ASC")
+      .all(agentId) as Array<{ payload_json: string }>;
+    const assistantTexts = rows
+      .map((r) => JSON.parse(r.payload_json) as { message?: { type?: string; content?: string } })
+      .filter((p) => p.message?.type === 'text')
+      .map((p) => String(p.message?.content ?? ''));
+
+    expect(assistantTexts).toEqual(['Real answer']);
+    expect(calls.length).toBeGreaterThanOrEqual(2);
+    const replayedAssistant = calls[1]!.messages.find((m) => m.role === 'assistant' && Array.isArray(m.tool_calls));
+    expect(replayedAssistant).toBeDefined();
+    expect(replayedAssistant?.content ?? '').toBe('');
+  });
 });

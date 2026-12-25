@@ -251,17 +251,6 @@ fun AppearanceSubpage(
             SectionLabel(tr("聊天个性化", "Chat Personalization"))
             InsetGroup {
                 InsetToggleRow(
-                    title = tr("开启流式回答", "Streaming Replies"),
-                    subtitle = tr("开启后边生成边显示内容；关闭则等完整生成后一次显示（默认关闭）", "Stream assistant text token-by-token. When off, replies appear once complete (default off)."),
-                    checked = state.streamingReplies,
-                    leadingIcon = Icons.Rounded.GraphicEq,
-                    onCheckedChange = { enabled ->
-                        haptics.tick()
-                        repository.setStreamingReplies(enabled)
-                    }
-                )
-                InsetDivider()
-                InsetToggleRow(
                     title = tr("聊天中使用 Bot 主题色", "Bot Color in Chat"),
                     subtitle = tr("使用每个 Bot 的主题色柔和点缀聊天界面", "Tint chat accents subtly with each Bot's color"),
                     checked = state.botColorInChat,

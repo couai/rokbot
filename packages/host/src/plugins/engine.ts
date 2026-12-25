@@ -7,6 +7,7 @@ import type { ToolExecutionResult } from '../kernel/tools.js';
 import type { FetchLike } from '../kernel/providers/types.js';
 import type { HostDatabase } from '../storage/db.js';
 import { badRequest, forbidden, notFound } from '../util/http.js';
+import { fetchWithTransientRetry } from '../util/fetch-retry.js';
 import { newToken, uuid } from '../util/ids.js';
 import {
   BUILTIN_PLUGIN_CATALOG,
@@ -1330,11 +1331,17 @@ export class PluginEngine {
       }
 
       const started = Date.now();
-      const resp = await this.fetchImpl(parsed.toString(), {
-        method: 'POST',
-        headers,
-        body: bodyStr,
-      });
+      const resp = await fetchWithTransientRetry(
+        this.fetchImpl,
+        parsed.toString(),
+        {
+          method: 'POST',
+          headers,
+          body: bodyStr,
+          signal: AbortSignal.timeout(15_000),
+        },
+        { delaysMs: [350] },
+      );
       const text = await resp.text();
       const latencyMs = Date.now() - started;
 

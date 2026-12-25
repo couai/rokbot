@@ -34,6 +34,7 @@ export interface SseStreamClientOptions {
   maxRetryMs?: number;
   backoffFactor?: number;
   jitterRatio?: number;
+  headerTimeoutMs?: number;
   silenceTimeoutMs?: number;
   healthyResetMs?: number;
   stopOnAuthError?: boolean;
@@ -73,6 +74,10 @@ export class SseStreamClient {
   private baseRetryMs: number;
   private controller: AbortController | null = null;
   private attemptController: AbortController | null = null;
+  private sleepController: AbortController | null = null;
+  private reconnectRequested = false;
+  private connected = false;
+  private _lastActivityAt = 0;
   private loopPromise: Promise<void> | null = null;
 
   constructor(options: SseStreamClientOptions) {
@@ -91,22 +96,48 @@ export class SseStreamClient {
     return this.controller !== null && !this.controller.signal.aborted;
   }
 
+  get isConnected(): boolean {
+    return this.connected;
+  }
+
+  get lastActivityAt(): number {
+    return this._lastActivityAt;
+  }
+
+  setHeaders(headers: Record<string, string>): void {
+    this.options.headers = { ...headers };
+  }
+
   start(): Promise<void> {
     if (this.loopPromise) return this.loopPromise;
     this.controller = new AbortController();
     this.loopPromise = this.runLoop(this.controller.signal).finally(() => {
+      this.connected = false;
       this.options.onClose?.();
     });
     return this.loopPromise;
   }
 
   stop(): void {
+    this.reconnectRequested = false;
+    this.connected = false;
     this.controller?.abort();
     this.attemptController?.abort();
+    this.sleepController?.abort();
   }
 
   triggerReconnect(): void {
+    this.reconnectRequested = true;
     this.attemptController?.abort();
+    this.sleepController?.abort();
+  }
+
+  triggerReconnectIfStale(maxIdleMs = 20_000): boolean {
+    if (!this.connected || this._lastActivityAt === 0 || Date.now() - this._lastActivityAt >= maxIdleMs) {
+      this.triggerReconnect();
+      return true;
+    }
+    return false;
   }
 
   private buildRequestUrl(): string {
@@ -131,9 +162,27 @@ export class SseStreamClient {
   private async runLoop(signal: AbortSignal): Promise<void> {
     let attempt = 0;
     const healthyResetMs = this.options.healthyResetMs ?? 60_000;
+    const headerTimeoutMs = this.options.headerTimeoutMs ?? 10_000;
+
+    const awaitSleep = async (ms: number): Promise<void> => {
+      const sleepCtrl = new AbortController();
+      this.sleepController = sleepCtrl;
+      const onOuterAbort = () => sleepCtrl.abort();
+      signal.addEventListener('abort', onOuterAbort, { once: true });
+      try {
+        await this.sleepFn(ms, sleepCtrl.signal);
+      } finally {
+        signal.removeEventListener('abort', onOuterAbort);
+        if (this.sleepController === sleepCtrl) {
+          this.sleepController = null;
+        }
+      }
+    };
 
     while (!signal.aborted) {
       let openedAt = 0;
+      let headerTimer: ReturnType<typeof setTimeout> | null = null;
+      let headerTimedOut = false;
       const attemptCtrl = new AbortController();
       this.attemptController = attemptCtrl;
       const onStop = () => attemptCtrl.abort();
@@ -152,11 +201,31 @@ export class SseStreamClient {
           headers['Last-Event-ID'] = this.lastEventId;
         }
 
-        const res = await this.fetchImpl(this.buildRequestUrl(), {
-          method: 'GET',
-          headers,
-          signal: attemptCtrl.signal,
-        });
+        if (headerTimeoutMs > 0 && Number.isFinite(headerTimeoutMs)) {
+          headerTimer = setTimeout(() => {
+            headerTimedOut = true;
+            attemptCtrl.abort();
+          }, headerTimeoutMs);
+        }
+
+        let res: Response;
+        try {
+          res = await this.fetchImpl(this.buildRequestUrl(), {
+            method: 'GET',
+            headers,
+            signal: attemptCtrl.signal,
+          });
+        } catch (fetchErr) {
+          if (headerTimedOut && !signal.aborted && !this.reconnectRequested) {
+            throw new Error(`SSE header timeout after ${headerTimeoutMs}ms`);
+          }
+          throw fetchErr;
+        } finally {
+          if (headerTimer) {
+            clearTimeout(headerTimer);
+            headerTimer = null;
+          }
+        }
 
         if (!res.ok) {
           throw new SseHttpError(res.status, `SSE request failed with HTTP ${res.status}`);
@@ -166,6 +235,8 @@ export class SseStreamClient {
         }
 
         openedAt = Date.now();
+        this.connected = true;
+        this._lastActivityAt = openedAt;
         this.options.onOpen?.();
         await this.consumeStream(res.body, attemptCtrl.signal);
         if (Date.now() - openedAt >= healthyResetMs) {
@@ -173,6 +244,11 @@ export class SseStreamClient {
         }
       } catch (err) {
         if (signal.aborted) break;
+        if (this.reconnectRequested) {
+          this.reconnectRequested = false;
+          attempt = 0;
+          continue;
+        }
         if (
           err instanceof SseHttpError &&
           (err.status === 401 || err.status === 403) &&
@@ -187,9 +263,18 @@ export class SseStreamClient {
         attempt += 1;
         const delayMs = this.computeBackoffMs(attempt);
         this.options.onError?.(err, attempt, delayMs);
-        await this.sleepFn(delayMs, signal);
+        await awaitSleep(delayMs);
+        if (this.reconnectRequested && !signal.aborted) {
+          this.reconnectRequested = false;
+          attempt = 0;
+        }
         continue;
       } finally {
+        if (headerTimer) {
+          clearTimeout(headerTimer);
+          headerTimer = null;
+        }
+        this.connected = false;
         signal.removeEventListener('abort', onStop);
         if (this.attemptController === attemptCtrl) {
           this.attemptController = null;
@@ -197,9 +282,18 @@ export class SseStreamClient {
       }
 
       if (signal.aborted) break;
+      if (this.reconnectRequested) {
+        this.reconnectRequested = false;
+        attempt = 0;
+        continue;
+      }
       attempt += 1;
       const delayMs = this.computeBackoffMs(attempt);
-      await this.sleepFn(delayMs, signal);
+      await awaitSleep(delayMs);
+      if (this.reconnectRequested && !signal.aborted) {
+        this.reconnectRequested = false;
+        attempt = 0;
+      }
     }
   }
 
@@ -271,6 +365,7 @@ export class SseStreamClient {
           break;
         }
         resetSilenceTimer();
+        this._lastActivityAt = Date.now();
         buffer += decoder.decode(value, { stream: true });
 
         let newlineIdx: number;

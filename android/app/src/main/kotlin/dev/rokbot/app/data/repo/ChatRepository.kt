@@ -48,6 +48,11 @@ internal fun isLongBackgroundResume(backgroundedAtMs: Long, nowMs: Long): Boolea
 internal fun isStaleSocketResume(backgroundedAtMs: Long, nowMs: Long): Boolean =
     backgroundedAtMs > 0L && (nowMs - backgroundedAtMs) >= SOCKET_STALE_BACKGROUND_THRESHOLD_MS
 
+internal fun computeOptimisticLocalStatus(
+    isOffline: Boolean,
+    streamState: StreamConnectionState
+): String = if (isOffline || streamState == StreamConnectionState.DISCONNECTED) "queued" else "sending"
+
 internal fun computeEffectiveOfflineState(
     streamState: StreamConnectionState,
     nowMs: Long,
@@ -1241,8 +1246,10 @@ class ChatRepository(
         lastResumeWasLongBackground = false
         val staleSocket = lastResumeWasStaleSocket
         lastResumeWasStaleSocket = false
+        val streamState = eventStream.connectionState.value
+        val streamStale = eventStream.isEventsStreamStale(20_000L)
         val needTransportCheck = longBg || staleSocket || _homeState.value.isOffline ||
-            eventStream.connectionState.value != StreamConnectionState.CONNECTED
+            streamState != StreamConnectionState.CONNECTED || streamStale
         if (needTransportCheck) {
             val freshGateway = api.prepareTransportForForegroundResume(
                 longBackground = longBg,
@@ -1252,8 +1259,12 @@ class ChatRepository(
             if (!freshGateway.isNullOrBlank()) {
                 lastKnownGatewayUrl = freshGateway
             }
-            if (gatewayChanged || eventStream.connectionState.value != StreamConnectionState.CONNECTED) {
-                eventStream.triggerReconnect(forceRefresh = true)
+            val curState = eventStream.connectionState.value
+            val shouldReconnectStream = gatewayChanged ||
+                (curState == StreamConnectionState.CONNECTED && (longBg || staleSocket || eventStream.isEventsStreamStale(20_000L))) ||
+                (curState != StreamConnectionState.CONNECTED && eventStream.isConnectAttemptStale(2_500L))
+            if (shouldReconnectStream) {
+                eventStream.triggerReconnect(forceRefresh = false)
                 lastEventStreamWakeAtMs = System.currentTimeMillis()
             }
         }
@@ -1264,6 +1275,7 @@ class ChatRepository(
                 launch { runCatching { refreshActiveChat(curActiveId, force = longBg || staleSocket) } }
             }
         }
+        scheduleOutboxRetrySweep(100L, ignoreBackoff = true)
     }
 
     fun onAppForeground() {
@@ -1328,11 +1340,12 @@ class ChatRepository(
             if (!recovered || gatewayChanged) {
                 api.cancelInFlightInteractiveCalls()
             }
-            if (!recovered || gatewayChanged || eventStream.connectionState.value != StreamConnectionState.CONNECTED) {
-                eventStream.triggerReconnect(forceRefresh = true)
+            if (!recovered || gatewayChanged || eventStream.connectionState.value != StreamConnectionState.CONNECTED || eventStream.isEventsStreamStale(15_000L)) {
+                eventStream.triggerReconnect(forceRefresh = false)
                 lastEventStreamWakeAtMs = System.currentTimeMillis()
             }
             if (recovered && AppContextHolder.isForeground() && Storage.isPaired(context)) {
+                scheduleOutboxRetrySweep(100L, ignoreBackoff = true)
                 val curActiveId = activeAgentId
                 lastForegroundResumeAtMs = System.currentTimeMillis()
                 coroutineScope {
@@ -3034,7 +3047,7 @@ class ChatRepository(
     private suspend fun mergeOutboxEntries(agentId: String, hostEntries: List<TranscriptEntry>): List<TranscriptEntry> {
         val outbox = db.outboxDao().getOutboxForAgent(currentHostId, agentId)
         if (outbox.isEmpty()) return hostEntries
-        val isOfflineNow = _homeState.value.isOffline || eventStream.connectionState.value != StreamConnectionState.CONNECTED
+        val initialLocalStatus = computeOptimisticLocalStatus(_homeState.value.isOffline, eventStream.connectionState.value)
         val hostNonces = hostEntries.mapNotNull { it.clientNonce }.toSet()
         val extra = mutableListOf<TranscriptEntry>()
         for (item in outbox) {
@@ -3054,7 +3067,7 @@ class ChatRepository(
                     content = item.prompt,
                     attachments = atts,
                     localStatus = when {
-                        item.attempts == 0 && !item.permanentFailure -> if (isOfflineNow) "queued" else "sending"
+                        item.attempts == 0 && !item.permanentFailure -> initialLocalStatus
                         else -> "failed"
                     },
                     localError = item.lastError
@@ -3205,7 +3218,7 @@ class ChatRepository(
                 height = att.height
             )
         }.takeIf { it.isNotEmpty() }
-        val isOfflineNow = _homeState.value.isOffline || eventStream.connectionState.value != StreamConnectionState.CONNECTED
+        val initialLocalStatus = computeOptimisticLocalStatus(_homeState.value.isOffline, eventStream.connectionState.value)
 
         val optimistic = TranscriptEntry(
             kind = "message",
@@ -3217,7 +3230,7 @@ class ChatRepository(
             content = promptText,
             replyTo = replyTo,
             attachments = optimisticAttachments,
-            localStatus = if (isOfflineNow) "queued" else "sending"
+            localStatus = initialLocalStatus
         )
         upsertLocalEntry(optimistic)
         onOptimisticInserted?.invoke()
@@ -3305,6 +3318,7 @@ class ChatRepository(
                 )
                 db.outboxDao().deleteItem(outboxId)
                 clearDraft(agentId)
+                onPromptAcceptedWhileMaybeDisconnected(agentId, outboxId, optimistic)
             } catch (e: Throwable) {
                 val isPerm = (e as? HostHttpException)?.isPermanentClientError == true
                 val failedItem = item.copy(
@@ -3337,6 +3351,7 @@ class ChatRepository(
                 )
                 db.outboxDao().deleteItem(outboxId)
                 clearDraft(agentId)
+                onPromptAcceptedWhileMaybeDisconnected(agentId, outboxId, optimistic)
             } catch (e: Throwable) {
                 val isPerm = (e as? HostHttpException)?.isPermanentClientError == true
                 val failedItem = item.copy(
@@ -3396,24 +3411,52 @@ class ChatRepository(
         return existing
     }
 
-    private fun scheduleOutboxRetrySweep(delayMs: Long = 500L) {
-        scheduleTextLaneSweep(delayMs)
-        scheduleUploadLaneSweep(delayMs)
+    private fun onPromptAcceptedWhileMaybeDisconnected(
+        agentId: String,
+        outboxId: String,
+        optimistic: TranscriptEntry
+    ) {
+        _homeState.update { if (it.isOffline) it.copy(isOffline = false) else it }
+        val localKey = "local-$outboxId"
+        val cur = synchronized(pendingEntriesLock) { pendingTranscriptMap[localKey] }
+        if (cur != null && cur.localStatus == "queued") {
+            upsertLocalEntry(cur.copy(localStatus = "sending", localError = null))
+        } else if (optimistic.localStatus == "queued") {
+            upsertLocalEntry(optimistic.copy(localStatus = "sending", localError = null))
+        }
+        if (eventStream.connectionState.value != StreamConnectionState.CONNECTED) {
+            if (eventStream.isConnectAttemptStale(2_500L)) {
+                eventStream.triggerReconnect(forceRefresh = false)
+                lastEventStreamWakeAtMs = System.currentTimeMillis()
+            }
+            scope.launch(Dispatchers.IO) {
+                delay(350L)
+                val stillLocal = synchronized(pendingEntriesLock) { pendingTranscriptMap.containsKey(localKey) }
+                if (activeAgentId == agentId && stillLocal) {
+                    runCatching { refreshActiveChat(agentId, force = true) }
+                }
+            }
+        }
     }
 
-    private fun scheduleTextLaneSweep(delayMs: Long = 500L) {
+    private fun scheduleOutboxRetrySweep(delayMs: Long = 500L, ignoreBackoff: Boolean = false) {
+        scheduleTextLaneSweep(delayMs, ignoreBackoff)
+        scheduleUploadLaneSweep(delayMs, ignoreBackoff)
+    }
+
+    private fun scheduleTextLaneSweep(delayMs: Long = 500L, ignoreBackoff: Boolean = false) {
         textLaneRetryJob?.cancel()
         textLaneRetryJob = scope.launch {
             delay(delayMs)
             _outboxLanesState.update { it.copy(textLaneBusy = true) }
             try {
                 val all = db.outboxDao().getOutbox(currentHostId)
-                    .filter { classifyOutboxLane(it) == OutboxLane.TEXT }
+                    .filter { classifyOutboxItemLane(it) == OutboxLane.TEXT }
                 val byAgent = all.groupBy { it.agentId }
                 for ((_, queue) in byAgent) {
                     val head = queue.firstOrNull() ?: continue
                     if (head.permanentFailure || head.attempts >= 5) continue
-                    if (head.nextAttemptAt > System.currentTimeMillis()) continue
+                    if (!ignoreBackoff && head.nextAttemptAt > System.currentTimeMillis()) continue
                     processOutboxItem(head)
                 }
             } finally {
@@ -3422,19 +3465,19 @@ class ChatRepository(
         }
     }
 
-    private fun scheduleUploadLaneSweep(delayMs: Long = 500L) {
+    private fun scheduleUploadLaneSweep(delayMs: Long = 500L, ignoreBackoff: Boolean = false) {
         uploadLaneRetryJob?.cancel()
         uploadLaneRetryJob = scope.launch {
             delay(delayMs)
             _outboxLanesState.update { it.copy(uploadLaneBusy = true) }
             try {
                 val all = db.outboxDao().getOutbox(currentHostId)
-                    .filter { classifyOutboxLane(it) == OutboxLane.UPLOAD }
+                    .filter { classifyOutboxItemLane(it) == OutboxLane.UPLOAD }
                 val byAgent = all.groupBy { it.agentId }
                 for ((_, queue) in byAgent) {
                     val head = queue.firstOrNull() ?: continue
                     if (head.permanentFailure || head.attempts >= 5) continue
-                    if (head.nextAttemptAt > System.currentTimeMillis()) continue
+                    if (!ignoreBackoff && head.nextAttemptAt > System.currentTimeMillis()) continue
                     processOutboxItem(head)
                 }
             } finally {
@@ -4236,9 +4279,9 @@ class ChatRepository(
                             launch { runCatching { refreshHomeFromHost() } }
                             launch { runCatching { refreshActiveChat() } }
                         }
-                        scheduleOutboxRetrySweep(100L)
+                        scheduleOutboxRetrySweep(100L, ignoreBackoff = true)
                     } else if (wasOffline) {
-                        scheduleOutboxRetrySweep(100L)
+                        scheduleOutboxRetrySweep(100L, ignoreBackoff = true)
                     }
                     hadConnectedOnce = true
                 } else if ((st == StreamConnectionState.RECONNECTING || st == StreamConnectionState.DISCONNECTED) && !offlineNow) {

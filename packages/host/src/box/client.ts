@@ -3,6 +3,7 @@ import path from 'node:path';
 import type { BoxMode } from '@rokbot/protocol';
 import type { HostDatabase } from '../storage/db.js';
 import { HttpError } from '../util/http.js';
+import { fetchWithTransientRetry } from '../util/fetch-retry.js';
 import { newToken, sha256Hex, uuid } from '../util/ids.js';
 import { HostLocalBoxClient, type BoxClientLike } from './host-local-box.js';
 import {
@@ -116,6 +117,7 @@ export interface ForeverBoxStatus {
   hostname?: string;
   guiAvailable?: boolean;
   vncAvailable?: boolean;
+  idleProbeSkipped?: boolean;
   reason?: string;
   vncUrl: string;
   windows: { windowIndex: number; vncUrl: string; width?: number; height?: number }[];
@@ -177,13 +179,22 @@ export class BoxdClient implements BoxClientLike {
 
   private async requestJson<T>(base: string, path: string, init: RequestInit = {}): Promise<T> {
     const url = `${base.replace(/\/+$/, '')}${path}`;
-    const res = await this.fetchImpl(url, {
-      ...init,
-      headers: {
-        ...this.authHeaders(init.body ? { 'Content-Type': 'application/json' } : {}),
-        ...(init.headers as Record<string, string> | undefined),
+    const isReadMethod = !init.method || init.method.toUpperCase() === 'GET';
+    const res = await fetchWithTransientRetry(
+      this.fetchImpl,
+      url,
+      {
+        ...init,
+        headers: {
+          ...this.authHeaders(init.body ? { 'Content-Type': 'application/json' } : {}),
+          ...(init.headers as Record<string, string> | undefined),
+        },
       },
-    });
+      {
+        delaysMs: isReadMethod ? [250, 750] : [250],
+        signal: init.signal ?? undefined,
+      },
+    );
     const text = await res.text();
     let parsed: unknown = null;
     if (text) {
@@ -225,9 +236,11 @@ export class BoxdClient implements BoxClientLike {
   }
 
   async exec(req: BoxdExecRequest): Promise<BoxdExecResult> {
+    const httpTimeoutMs = Math.max(30_000, (req.timeoutMs ?? 120_000) + 30_000);
     return this.requestJson<BoxdExecResult>(this.endpoint.execBaseUrl, '/v1/exec', {
       method: 'POST',
       body: JSON.stringify(req),
+      signal: AbortSignal.timeout(httpTimeoutMs),
     });
   }
 
@@ -320,7 +333,12 @@ export class BoxdClient implements BoxClientLike {
       scale: String(scale),
     });
     const url = `${this.endpoint.windowBaseUrl.replace(/\/+$/, '')}/v1/screenshot?${qs}`;
-    const res = await this.fetchImpl(url, { headers: this.authHeaders() });
+    const res = await fetchWithTransientRetry(
+      this.fetchImpl,
+      url,
+      { headers: this.authHeaders() },
+      { delaysMs: [250, 750] },
+    );
     if (!res.ok) throw new BoxdError(res.status, 'unavailable', `screenshot HTTP ${res.status}`);
     const bytes = Buffer.from(await res.arrayBuffer());
     return {
@@ -444,6 +462,27 @@ export interface VncViewerRecord {
 }
 
 export type ScreenSeatMode = 'agent' | 'user' | 'shared';
+
+/**
+ * Identify Instabox cloud machines by explicit provider kind (including custom gateways)
+ * or by the `.instabox.tech` published port hostname suffix (matching PR #324).
+ */
+export function isInstaboxBoxTarget(
+  boxKind: RegisteredBoxKind | 'host' | 'none' | undefined,
+  endpoint?: { execBaseUrl?: string; windowBaseUrl?: string } | null,
+): boolean {
+  if (boxKind === 'instabox') return true;
+  for (const rawUrl of [endpoint?.execBaseUrl, endpoint?.windowBaseUrl]) {
+    if (!rawUrl) continue;
+    try {
+      const host = new URL(rawUrl).hostname.toLowerCase();
+      if (host.endsWith('.instabox.tech')) return true;
+    } catch {
+      // ignore malformed URL
+    }
+  }
+  return false;
+}
 
 export class BoxManager {
   private readonly vncTickets = new Map<string, VncTicketEntry>();
@@ -1594,9 +1633,26 @@ export class BoxManager {
     const ticket = this.issueVncTicket(agentId, slot, vncToken, { ...binding, ...(resolved.boxId ? { boxId: resolved.boxId } : {}) });
     const vncUrl = this.buildVncUrl(ticket, slot, slot === 'fork' ? vncToken : undefined);
 
-    const client = this.getClientForAgent(agentId, binding?.userId);
+    const isInstabox = isInstaboxBoxTarget(resolved.boxKind, resolved.endpoint);
+    const client = isInstabox ? null : this.getClientForAgent(agentId, binding?.userId);
     let state: ForeverBoxStatus['state'] = (row?.state as ForeverBoxStatus['state']) ?? 'stopped';
-    if (client) {
+    if (isInstabox) {
+      // Never send background/passive health pings to Instabox so idle machines can auto-suspend.
+      const regBox = resolved.boxId
+        ? this.getEffectiveRegistryState().boxes.find((b) => b.id === resolved.boxId)
+        : undefined;
+      if (regBox?.status === 'running') {
+        state = 'running';
+      } else if (regBox?.status === 'starting') {
+        state = 'starting';
+      } else if (regBox?.status === 'suspended' || regBox?.status === 'stopped') {
+        state = 'stopped';
+      } else if (row?.state === 'running' || row?.state === 'starting') {
+        state = row.state as ForeverBoxStatus['state'];
+      } else {
+        state = 'stopped';
+      }
+    } else if (client) {
       try {
         const h = await client.health(Boolean(resolved.endpoint?.token), 2500);
         state = h.ready ? 'running' : 'starting';
@@ -1635,6 +1691,7 @@ export class BoxManager {
       boxName: resolved.boxName ?? null,
       boxKind: resolved.boxKind,
       vncAvailable: Boolean(vncOrigin),
+      ...(isInstabox ? { idleProbeSkipped: true } : {}),
       vncUrl,
       windows: [{ windowIndex: 1, vncUrl, width: 1280, height: 800 }],
       imageUpdateAvailable: false,

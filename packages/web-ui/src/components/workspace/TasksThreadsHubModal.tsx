@@ -76,14 +76,28 @@ export const TasksThreadsHubModal: React.FC = () => {
     return Array.isArray(list) ? list : [];
   }, [overview]);
 
+  const resolveHubTaskStatus = (item: Record<string, unknown>): string => {
+    const explicit = item.status ?? item.state;
+    if (typeof explicit === 'string' && explicit.trim()) return explicit.trim().toLowerCase();
+    const prog =
+      item.activeProgress && typeof item.activeProgress === 'object'
+        ? (item.activeProgress as Record<string, unknown>)
+        : null;
+    if (typeof prog?.phase === 'string' && prog.phase.trim()) return prog.phase.trim().toLowerCase();
+    if (item.isRunning || Number(item.runningWorkerCount ?? prog?.runningWorkers ?? 0) > 0) return 'working';
+    if (Number(item.blockedTaskCount ?? prog?.blocked ?? 0) > 0) return 'blocked';
+    if (Number(item.openTaskCount ?? prog?.open ?? 0) > 0) return 'waiting';
+    return 'idle';
+  };
+
   const filteredTasks = useMemo(() => {
     return rawItems.filter((item) => {
-      const statusStr = String(item.status ?? item.state ?? 'active').toLowerCase();
+      const statusStr = resolveHubTaskStatus(item);
       if (agentFilter !== 'all' && String(item.agentId ?? '') !== agentFilter) return false;
       if (filter === 'all') return true;
-      if (filter === 'active') return statusStr === 'active' || statusStr === 'running' || statusStr === 'in_progress';
-      if (filter === 'waiting') return statusStr === 'waiting' || statusStr === 'pending';
-      if (filter === 'completed') return statusStr === 'completed' || statusStr === 'done';
+      if (filter === 'active') return ['active', 'running', 'in_progress', 'working'].includes(statusStr);
+      if (filter === 'waiting') return ['waiting', 'pending', 'blocked'].includes(statusStr);
+      if (filter === 'completed') return ['completed', 'done', 'idle'].includes(statusStr);
       return true;
     });
   }, [rawItems, filter, agentFilter]);
@@ -230,7 +244,7 @@ export const TasksThreadsHubModal: React.FC = () => {
                     String(t.title ?? t.summary ?? t.task ?? '') ||
                     progSummary ||
                     `${agentName} (${openCount} open${reviewCount > 0 ? `, ${reviewCount} review` : ''})`;
-                  const status = String(t.status ?? t.state ?? prog?.phase ?? (t.isRunning ? 'working' : 'active'));
+                  const status = resolveHubTaskStatus(t);
                   return (
                     <div
                       key={String(t.id ?? `${agentId}-${idx}`)}

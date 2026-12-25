@@ -20,6 +20,7 @@ const WEB_DIST = path.join(REPO, 'packages/web-ui/dist');
 const LOGO_PNG = path.join(REPO, 'packages/design-tokens/assets/logo/rokbot-icon-512.png');
 const OUT_ROOT = path.join(REPO, 'docs/assets/screenshots');
 const SITE_OG_PATH = path.join(REPO, 'site/og.png');
+const SOCIAL_PREVIEW_PATH = path.join(REPO, 'docs/assets/social-preview.png');
 const DEMO_MOBILE_WEBP = path.join(REPO, 'docs/assets/demo-mobile.webp');
 const PKG = 'dev.rokbot.app';
 const PW = 'ShotPass2026!';
@@ -756,6 +757,148 @@ function renderOgImage() {
   console.log('Generated site/og.png');
 }
 
+function renderSocialPreview() {
+  const toDataUri = (p, mime) => `data:${mime};base64,${fs.readFileSync(p).toString('base64')}`;
+  const logoUri = toDataUri(LOGO_PNG, 'image/png');
+  const enDesktop = toDataUri(path.join(OUT_ROOT, 'en/desktop-chat.webp'), 'image/webp');
+  const enMobile = toDataUri(path.join(OUT_ROOT, 'en/mobile-chat.webp'), 'image/webp');
+  const html = `<!doctype html><html><head><meta charset="utf-8" /><style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 1280px; height: 640px; overflow: hidden;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", sans-serif;
+      -webkit-font-smoothing: antialiased;
+      background:
+        radial-gradient(ellipse 68% 95% at 78% 50%, rgba(10,132,255,0.16) 0%, rgba(10,132,255,0.03) 50%, transparent 74%),
+        radial-gradient(ellipse 46% 72% at 14% 22%, rgba(232,225,210,0.68) 0%, transparent 70%),
+        linear-gradient(135deg, #fbfaf6 0%, #f5f3ee 52%, #eef3fb 100%);
+      color: #0f172a;
+    }
+    .canvas { position: relative; width: 1280px; height: 640px; overflow: hidden; display: flex; align-items: center; }
+    .grid {
+      position: absolute; inset: 0;
+      background-image:
+        linear-gradient(to right, rgba(15,23,42,0.04) 1px, transparent 1px),
+        linear-gradient(to bottom, rgba(15,23,42,0.04) 1px, transparent 1px);
+      background-size: 44px 44px;
+      mask-image: radial-gradient(ellipse 92% 96% at 50% 50%, black 40%, transparent 100%);
+      -webkit-mask-image: radial-gradient(ellipse 92% 96% at 50% 50%, black 40%, transparent 100%);
+    }
+    .left {
+      position: relative; z-index: 2;
+      margin-left: 64px; width: 520px;
+      display: flex; flex-direction: column; gap: 22px;
+    }
+    .brand-row { display: flex; align-items: center; gap: 22px; }
+    .logo-wrap {
+      width: 112px; height: 112px; border-radius: 28px; overflow: hidden; flex-shrink: 0;
+      box-shadow: 0 18px 40px rgba(15,23,42,0.16), 0 4px 12px rgba(15,23,42,0.08);
+    }
+    .logo-wrap img { width: 100%; height: 100%; display: block; }
+    .title-block { display: flex; flex-direction: column; gap: 8px; }
+    .eyebrow {
+      display: inline-flex; align-items: center; gap: 8px; width: fit-content;
+      padding: 6px 13px; border-radius: 999px;
+      background: rgba(10,132,255,0.10); border: 1px solid rgba(10,132,255,0.24);
+      color: #0369a1; font-size: 13px; font-weight: 700; letter-spacing: 0.05em;
+    }
+    .eyebrow .dot { width: 7px; height: 7px; border-radius: 999px; background: #0a84ff; }
+    h1 { font-size: 76px; font-weight: 800; letter-spacing: -0.045em; line-height: 0.96; color: #0f172a; }
+    .tagline { font-size: 29px; font-weight: 700; letter-spacing: -0.025em; line-height: 1.2; color: #0f172a; }
+    .desc { font-size: 17.5px; line-height: 1.56; color: #475569; max-width: 500px; }
+    .pills { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 2px; max-width: 510px; }
+    .pill {
+      display: inline-flex; align-items: center; gap: 7px;
+      padding: 8px 14px; border-radius: 999px;
+      background: rgba(255,255,255,0.88); border: 1px solid rgba(15,23,42,0.10);
+      box-shadow: 0 2px 8px rgba(15,23,42,0.04);
+      color: #1e293b; font-size: 13.5px; font-weight: 600;
+    }
+    .pill i { width: 6px; height: 6px; border-radius: 999px; background: #0a84ff; display: inline-block; }
+    .desk {
+      position: absolute; right: -46px; top: 42px; width: 640px;
+      border-radius: 18px; overflow: hidden;
+      border: 1px solid rgba(15,23,42,0.13);
+      box-shadow: 0 34px 74px rgba(15,23,42,0.18), 0 8px 20px rgba(15,23,42,0.08);
+      transform: perspective(1400px) rotateY(-7deg) rotateX(1.5deg);
+      background: #f1f5f9; z-index: 2;
+    }
+    .chrome-bar {
+      height: 28px; background: #f1f5f9;
+      display: flex; align-items: center; gap: 7px; padding: 0 13px;
+      border-bottom: 1px solid rgba(15,23,42,0.10);
+    }
+    .chrome-dot { width: 9px; height: 9px; border-radius: 999px; }
+    .desk img { width: 100%; height: 528px; object-fit: cover; object-position: top center; display: block; }
+    .mob {
+      position: absolute; right: 432px; bottom: -28px; width: 224px;
+      border-radius: 34px; padding: 8px; background: #18181b;
+      border: 1px solid rgba(255,255,255,0.14);
+      box-shadow: 0 28px 60px rgba(15,23,42,0.28), 0 8px 20px rgba(15,23,42,0.16);
+      transform: perspective(1200px) rotateY(7deg) rotate(-2.5deg);
+      z-index: 4;
+    }
+    .mob img { width: 100%; height: 468px; object-fit: cover; object-position: top center; border-radius: 26px; display: block; }
+  </style></head><body>
+    <div class="canvas">
+      <div class="grid"></div>
+      <div class="left">
+        <div class="brand-row">
+          <div class="logo-wrap"><img src="${logoUri}" alt="RokBot" /></div>
+          <div class="title-block">
+            <div class="eyebrow"><span class="dot"></span>MULTI-BOT AI WORKSPACE</div>
+            <h1>RokBot</h1>
+          </div>
+        </div>
+        <div class="tagline">Your Private Multi-Bot AI Workspace</div>
+        <div class="desc">Run specialized AI teammates with sandboxed computers, realtime voice, interactive Canvas, and native apps across desktop, web, iOS, and Android.</div>
+        <div class="pills">
+          <span class="pill"><i></i>Self-Hosted</span>
+          <span class="pill"><i></i>Multi-Bot Teams</span>
+          <span class="pill"><i></i>Bot Computers</span>
+          <span class="pill"><i></i>Native Cross-Platform</span>
+          <span class="pill"><i></i>Tailcat Remote</span>
+          <span class="pill"><i></i>Realtime Voice</span>
+        </div>
+      </div>
+      <div class="desk">
+        <div class="chrome-bar">
+          <span class="chrome-dot" style="background:#ff5f57"></span>
+          <span class="chrome-dot" style="background:#febc2e"></span>
+          <span class="chrome-dot" style="background:#28c840"></span>
+        </div>
+        <img src="${enDesktop}" alt="Desktop" />
+      </div>
+      <div class="mob"><img src="${enMobile}" alt="Mobile" /></div>
+    </div>
+  </body></html>`;
+  fs.mkdirSync(path.dirname(SOCIAL_PREVIEW_PATH), { recursive: true });
+  const tmpHtml = `${SOCIAL_PREVIEW_PATH}.html`;
+  fs.writeFileSync(tmpHtml, html);
+  execFileSync(CHROME, [
+    '--headless=new',
+    '--disable-gpu',
+    '--hide-scrollbars',
+    '--no-first-run',
+    '--force-device-scale-factor=1',
+    '--window-size=1280,640',
+    '--default-background-color=00000000',
+    `--screenshot=${SOCIAL_PREVIEW_PATH}`,
+    `file://${tmpHtml}`,
+  ], { stdio: 'ignore' });
+  fs.rmSync(tmpHtml, { force: true });
+  if (fs.statSync(SOCIAL_PREVIEW_PATH).size >= 950 * 1024) {
+    const py = `
+from PIL import Image
+p = ${JSON.stringify(SOCIAL_PREVIEW_PATH)}
+im = Image.open(p).convert("RGB")
+im.save(p, format="PNG", optimize=True, compress_level=9)
+`;
+    execFileSync('python3', ['-c', py], { stdio: 'inherit' });
+  }
+  console.log('Generated docs/assets/social-preview.png');
+}
+
 function renderPoster(tag) {
   const isZh = tag === 'zh';
   const deskPath = path.join(DEFAULT_VIDEO_FRAMES, tag, '01_open.png');
@@ -1260,6 +1403,7 @@ function regenerateDerived() {
     fs.copyFileSync(path.join(OUT_ROOT, 'en/banner-light.png'), path.join(REPO, 'docs/assets/banner-light.png'));
     fs.copyFileSync(path.join(OUT_ROOT, 'en/banner-dark.png'), path.join(REPO, 'docs/assets/banner-dark.png'));
     renderOgImage();
+    renderSocialPreview();
   }
   for (const [srcLocale, siteSub] of [['zh-CN', 'zh'], ['en', 'en']]) {
     for (const name of ['mobile-chat.webp', 'mobile-workspace.webp']) {

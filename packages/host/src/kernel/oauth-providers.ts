@@ -15,6 +15,7 @@ import { badRequest, conflict, notFound } from '../util/http.js';
 import { newToken, uuid } from '../util/ids.js';
 import { decryptVaultSecret, encryptVaultSecret, type EncryptedSecretBlob } from '../util/vault-crypto.js';
 import { generatePkcePair } from '../connectors/oauth.js';
+import { fetchWithTransientRetry, isTransientNetworkError } from '../util/fetch-retry.js';
 import {
   extractChatGptAccountIdFromToken,
   extractChatGptPlanFromToken,
@@ -26,6 +27,17 @@ import {
   fetchCursorAccountIdentity,
 } from './providers/cursor-adapter.js';
 import type { FetchLike } from './providers/types.js';
+
+export class OAuthTransientError extends Error {
+  readonly retryable = true;
+  constructor(
+    message: string,
+    readonly status: number | null = null,
+  ) {
+    super(message);
+    this.name = 'OAuthTransientError';
+  }
+}
 
 export interface OAuthProviderTemplate extends OAuthProviderCatalogItem {
   authUrl: string;
@@ -1556,19 +1568,30 @@ button{border:0;background:#141414;color:#FFF;padding:9px 18px;border-radius:999
     exchangeUrl: string,
     githubAccessToken: string,
   ): Promise<{ token: string; expiresAtMs: number; apiBaseUrl?: string }> {
-    const resp = await this.fetchImpl(exchangeUrl, {
-      method: 'GET',
-      headers: {
-        Authorization: `token ${githubAccessToken}`,
-        Accept: 'application/json',
-        'Editor-Version': 'vscode/1.99.3',
-        'Editor-Plugin-Version': 'copilot-chat/0.26.7',
-        'User-Agent': 'GitHubCopilotChat/0.26.7',
-        'X-GitHub-Api-Version': '2025-04-01',
+    const resp = await fetchWithTransientRetry(
+      this.fetchImpl,
+      exchangeUrl,
+      {
+        method: 'GET',
+        headers: {
+          Authorization: `token ${githubAccessToken}`,
+          Accept: 'application/json',
+          'Editor-Version': 'vscode/1.99.3',
+          'Editor-Plugin-Version': 'copilot-chat/0.26.7',
+          'User-Agent': 'GitHubCopilotChat/0.26.7',
+          'X-GitHub-Api-Version': '2025-04-01',
+        },
       },
-    });
+      { delaysMs: [350, 1000], retryOn5xx: true },
+    );
     if (!resp.ok) {
       const txt = await resp.text();
+      if (resp.status >= 500 || resp.status === 429) {
+        throw new OAuthTransientError(
+          `GitHub Copilot token exchange failed (${resp.status}): ${txt.slice(0, 200)}`,
+          resp.status,
+        );
+      }
       throw badRequest(`GitHub Copilot token exchange failed (${resp.status}): ${txt.slice(0, 200)}`);
     }
     const json = (await resp.json()) as {
@@ -1978,15 +2001,20 @@ button{border:0;background:#141414;color:#FFF;padding:9px 18px;border-radius:999
           ...(clientId ? { client_id: clientId } : {}),
           ...(clientSecret ? { client_secret: clientSecret } : {}),
         };
-        resp = await this.fetchImpl(tokenUrl, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Accept: 'application/json',
-            ...(oauthProviderId === 'anthropic-claude' ? { 'anthropic-beta': 'oauth-2025-04-20' } : {}),
+        resp = await fetchWithTransientRetry(
+          this.fetchImpl,
+          tokenUrl,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Accept: 'application/json',
+              ...(oauthProviderId === 'anthropic-claude' ? { 'anthropic-beta': 'oauth-2025-04-20' } : {}),
+            },
+            body: JSON.stringify(jsonBody),
           },
-          body: JSON.stringify(jsonBody),
-        });
+          { delaysMs: [350, 1000], retryOn5xx: true },
+        );
       } else {
         const form = new URLSearchParams({
           grant_type: 'refresh_token',
@@ -1994,18 +2022,29 @@ button{border:0;background:#141414;color:#FFF;padding:9px 18px;border-radius:999
         });
         if (clientId) form.set('client_id', clientId);
         if (clientSecret) form.set('client_secret', clientSecret);
-        resp = await this.fetchImpl(tokenUrl, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/x-www-form-urlencoded',
-            Accept: 'application/json',
+        resp = await fetchWithTransientRetry(
+          this.fetchImpl,
+          tokenUrl,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/x-www-form-urlencoded',
+              Accept: 'application/json',
+            },
+            body: form.toString(),
           },
-          body: form.toString(),
-        });
+          { delaysMs: [350, 1000], retryOn5xx: true },
+        );
       }
 
       if (!resp.ok) {
         const errTxt = await resp.text();
+        if (resp.status >= 500 || resp.status === 429) {
+          throw new OAuthTransientError(
+            `OAuth token refresh temporary failure (${resp.status}): ${errTxt.slice(0, 200)}`,
+            resp.status,
+          );
+        }
         throw badRequest(`OAuth token refresh failed (${resp.status}): ${errTxt.slice(0, 200)}`);
       }
       const tokJson = await parseTokenResponse(resp);
@@ -2032,6 +2071,10 @@ button{border:0;background:#141414;color:#FFF;padding:9px 18px;border-radius:999
       return nextAccess;
     } catch (err) {
       const msg = sanitizeOAuthErrorMessage(err);
+      const isTransient = err instanceof OAuthTransientError || isTransientNetworkError(err);
+      if (isTransient) {
+        throw err instanceof OAuthTransientError ? err : new OAuthTransientError(msg, null);
+      }
       this.markAccountStatus(accountId, 'expired', msg);
       throw err;
     }

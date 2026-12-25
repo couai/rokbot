@@ -42,9 +42,14 @@ interface GluedScanState {
 
 export async function* parseSse(
   body: ReadableStream<Uint8Array>,
-  opts: { maxEventChars?: number } = {},
+  opts: { maxEventChars?: number; signal?: AbortSignal; onActivity?: () => void } = {},
 ): AsyncGenerator<SseEvent> {
   const maxEventChars = opts.maxEventChars ?? MAX_SSE_EVENT_CHARS;
+  const signal = opts.signal;
+  const onActivity = opts.onActivity;
+  if (signal?.aborted) {
+    throw signal.reason ?? new DOMException('Aborted', 'AbortError');
+  }
   const reader = body.getReader();
   const decoder = new TextDecoder('utf-8');
   let buf = '';
@@ -53,6 +58,19 @@ export async function* parseSse(
   let bufferedChars = 0;
   let eventName: string | undefined;
   let lastId: string | undefined;
+
+  let abortReject: ((reason?: unknown) => void) | null = null;
+  const abortPromise = signal
+    ? new Promise<never>((_resolve, reject) => {
+        abortReject = reject;
+      })
+    : null;
+  abortPromise?.catch(() => undefined);
+  const onAbort = () => {
+    void reader.cancel().catch(() => undefined);
+    abortReject?.(signal?.reason ?? new DOMException('Aborted', 'AbortError'));
+  };
+  signal?.addEventListener('abort', onAbort, { once: true });
 
   const takeEvent = (): SseEvent | undefined => {
     const ev: SseEvent | undefined = hasData ? { data: dataLines.join('\n') } : undefined;
@@ -163,12 +181,15 @@ export async function* parseSse(
         }
         dataLines.push(value);
         hasData = true;
+        onActivity?.();
         break;
       case 'event':
         eventName = value;
+        onActivity?.();
         break;
       case 'id':
         if (!value.includes('\0')) lastId = value;
+        onActivity?.();
         break;
       default:
         break;
@@ -179,7 +200,12 @@ export async function* parseSse(
   let finishedCleanly = false;
   try {
     for (;;) {
-      const { value, done } = await reader.read();
+      if (signal?.aborted) {
+        throw signal.reason ?? new DOMException('Aborted', 'AbortError');
+      }
+      const { value, done } = abortPromise
+        ? await Promise.race([reader.read(), abortPromise])
+        : await reader.read();
       buf += done ? decoder.decode() : decoder.decode(value, { stream: true });
       let start = 0;
       for (let i = 0; i < buf.length; i++) {
@@ -194,6 +220,11 @@ export async function* parseSse(
         for (const ev of evs) yield ev;
       }
       buf = buf.slice(start);
+      // Only treat partial non-comment bytes (e.g. a large JSON data: frame split across chunks) as activity;
+      // keepalive comments (": ping") must never reset the idle timer.
+      if (buf.length > 0 && (hasData || !buf.trimStart().startsWith(':'))) {
+        onActivity?.();
+      }
       if (buf.length > maxEventChars) {
         throw new ProviderError('Model SSE event exceeds size limit', 413, false);
       }
@@ -210,6 +241,7 @@ export async function* parseSse(
       }
     }
   } finally {
+    signal?.removeEventListener('abort', onAbort);
     if (finishedCleanly) {
       reader.releaseLock();
     } else {
@@ -395,147 +427,187 @@ export async function* driveSseStream(opts: DriveOptions, decoder: StreamDecoder
   const optionalParams = opts.optionalParams ?? [];
   const adaptation = opts.adaptation;
   const usedFallbacks = new Set<number>();
+  const idleTimeoutMs = opts.idleTimeoutMs ?? 90_000;
 
   let res: Response | undefined;
-  for (let attempt = 0; ; attempt++) {
+  let activeAttemptController: AbortController | null = null;
+  let activeIdleTimer: ReturnType<typeof setTimeout> | null = null;
+  let activeOnCallerAbort: (() => void) | null = null;
+  let idleTimedOut = false;
+
+  const clearAttemptGuards = () => {
+    if (activeIdleTimer) {
+      clearTimeout(activeIdleTimer);
+      activeIdleTimer = null;
+    }
+    if (activeOnCallerAbort) {
+      signal?.removeEventListener('abort', activeOnCallerAbort);
+      activeOnCallerAbort = null;
+    }
+  };
+
+  const armAttemptGuards = () => {
+    clearAttemptGuards();
+    idleTimedOut = false;
+    const ctrl = new AbortController();
+    activeAttemptController = ctrl;
+    const onCallerAbort = () => ctrl.abort(signal?.reason);
+    activeOnCallerAbort = onCallerAbort;
+    signal?.addEventListener('abort', onCallerAbort, { once: true });
+    const resetIdleTimer = () => {
+      if (activeIdleTimer) clearTimeout(activeIdleTimer);
+      if (idleTimeoutMs > 0) {
+        activeIdleTimer = setTimeout(() => {
+          idleTimedOut = true;
+          ctrl.abort(new DOMException('Stream idle timeout', 'AbortError'));
+        }, idleTimeoutMs);
+        activeIdleTimer.unref?.();
+      }
+    };
+    resetIdleTimer();
+    return { attemptController: ctrl, resetIdleTimer };
+  };
+
+  try {
+    let streamController: AbortController | null = null;
+    let streamResetIdleTimer: (() => void) | null = null;
+
+    for (let attempt = 0; ; attempt++) {
+      if (signal?.aborted) {
+        yield cancelled;
+        return;
+      }
+      const rawBody = opts.buildPayload ? opts.buildPayload() : { ...(opts.payload ?? {}) };
+      if (adaptation) {
+        for (const dropped of adaptation.dropped) {
+          deleteJsonPath(rawBody, dropped);
+        }
+      }
+      const resolvedHeaders = typeof opts.headers === 'function' ? opts.headers(rawBody) : opts.headers;
+      const { attemptController, resetIdleTimer } = armAttemptGuards();
+      try {
+        res = await opts.fetchImpl(opts.url, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', accept: 'text/event-stream', ...resolvedHeaders },
+          body: JSON.stringify(rawBody),
+          signal: attemptController.signal,
+        });
+      } catch (e) {
+        clearAttemptGuards();
+        if (idleTimedOut && !signal?.aborted) {
+          throw new ProviderError(`Stream idle timeout after ${idleTimeoutMs}ms`, 504, true, providerId);
+        }
+        if (isAbortError(e, signal)) {
+          yield cancelled;
+          return;
+        }
+        throw new ProviderError(`Network error: ${describe(e)}`, null, true, providerId);
+      }
+
+      if (res.ok) {
+        streamController = attemptController;
+        streamResetIdleTimer = resetIdleTimer;
+        break;
+      }
+
+      clearAttemptGuards();
+      let errBodyText = '';
+      try {
+        const bounded = await readBoundedErrorBody(res);
+        errBodyText = bounded.truncated
+          ? `Model request failed (HTTP ${res.status}); error body exceeds 64 KiB`
+          : bounded.text;
+      } catch (e) {
+        if (isAbortError(e, signal)) {
+          yield cancelled;
+          return;
+        }
+      }
+      const { message, details } = extractErrorEnvelope(errBodyText, res.status, res.headers, opts.apiKey);
+      const providerErr = new ProviderError(
+        message,
+        res.status,
+        isRetryableStatus(res.status, details.code),
+        providerId,
+        details,
+      );
+
+      if (attempt < MAX_PRE_STREAM_FALLBACKS && !signal?.aborted) {
+        // 1) Drop a named, rejected optional parameter before touching conversation history.
+        if (adaptation && optionalParams.length > 0) {
+          const candidates = optionalParams.filter(
+            (name) => !adaptation.dropped.has(name) && hasDotPath(rawBody, name),
+          );
+          const rejected = rejectedOptionalParam(
+            { status: res.status, message: providerErr.message, param: providerErr.param },
+            candidates,
+          );
+          if (rejected) {
+            adaptation.dropped.add(rejected);
+            continue;
+          }
+        }
+        // 2) Try adapter fallbacks (e.g. max_tokens -> max_completion_tokens, strip replayed reasoning).
+        if (opts.fallbacks && opts.fallbacks.length > 0) {
+          const fbIdx = opts.fallbacks.findIndex(
+            (fb, idx) => !usedFallbacks.has(idx) && fb.applies(providerErr, rawBody),
+          );
+          if (fbIdx >= 0) {
+            usedFallbacks.add(fbIdx);
+            opts.fallbacks[fbIdx]!.apply();
+            continue;
+          }
+        }
+      }
+
+      throw providerErr;
+    }
+
+    if (!res || !streamController || !streamResetIdleTimer) {
+      throw new ProviderError('Model request produced no response', null, true, providerId);
+    }
+
+    const ct = (res.headers?.get?.('content-type') ?? '').toLowerCase();
+    if (ct.includes('text/html')) {
+      throw new ProviderError('Upstream returned HTML instead of an API stream', 502, true, providerId);
+    }
+    if (!res.body) {
+      throw new ProviderError('Upstream returned an empty body', res.status, true, providerId);
+    }
+
+    // Re-arm idle timer on header receipt so body reading gets a full idleTimeoutMs window.
+    streamResetIdleTimer();
+    try {
+      for await (const ev of parseSse(res.body, {
+        signal: streamController.signal,
+        onActivity: streamResetIdleTimer,
+      })) {
+        if (streamController.signal.aborted) break;
+        for (const out of decoder.push(ev)) yield out;
+        if (decoder.finished) break;
+      }
+    } catch (e) {
+      if (e instanceof ProviderError) throw e;
+      if (idleTimedOut && !signal?.aborted) {
+        throw new ProviderError(`Stream idle timeout after ${idleTimeoutMs}ms`, 504, true, providerId);
+      }
+      if (isAbortError(e, signal)) {
+        yield cancelled;
+        return;
+      }
+      throw new ProviderError(`Stream error: ${describe(e)}`, null, true, providerId);
+    }
+
+    if (idleTimedOut && !signal?.aborted) {
+      throw new ProviderError(`Stream idle timeout after ${idleTimeoutMs}ms`, 504, true, providerId);
+    }
     if (signal?.aborted) {
       yield cancelled;
       return;
     }
-    const rawBody = opts.buildPayload ? opts.buildPayload() : { ...(opts.payload ?? {}) };
-    if (adaptation) {
-      for (const dropped of adaptation.dropped) {
-        deleteJsonPath(rawBody, dropped);
-      }
-    }
-    const resolvedHeaders = typeof opts.headers === 'function' ? opts.headers(rawBody) : opts.headers;
-    try {
-      res = await opts.fetchImpl(opts.url, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', accept: 'text/event-stream', ...resolvedHeaders },
-        body: JSON.stringify(rawBody),
-        signal,
-      });
-    } catch (e) {
-      if (isAbortError(e, signal)) {
-        yield cancelled;
-        return;
-      }
-      throw new ProviderError(`Network error: ${describe(e)}`, null, true, providerId);
-    }
-
-    if (res.ok) break;
-
-    let errBodyText = '';
-    try {
-      const bounded = await readBoundedErrorBody(res);
-      errBodyText = bounded.truncated
-        ? `Model request failed (HTTP ${res.status}); error body exceeds 64 KiB`
-        : bounded.text;
-    } catch (e) {
-      if (isAbortError(e, signal)) {
-        yield cancelled;
-        return;
-      }
-    }
-    const { message, details } = extractErrorEnvelope(errBodyText, res.status, res.headers, opts.apiKey);
-    const providerErr = new ProviderError(
-      message,
-      res.status,
-      isRetryableStatus(res.status, details.code),
-      providerId,
-      details,
-    );
-
-    if (attempt < MAX_PRE_STREAM_FALLBACKS && !signal?.aborted) {
-      // 1) Drop a named, rejected optional parameter before touching conversation history.
-      if (adaptation && optionalParams.length > 0) {
-        const candidates = optionalParams.filter(
-          (name) => !adaptation.dropped.has(name) && hasDotPath(rawBody, name),
-        );
-        const rejected = rejectedOptionalParam(
-          { status: res.status, message: providerErr.message, param: providerErr.param },
-          candidates,
-        );
-        if (rejected) {
-          adaptation.dropped.add(rejected);
-          continue;
-        }
-      }
-      // 2) Try adapter fallbacks (e.g. max_tokens -> max_completion_tokens, strip replayed reasoning).
-      if (opts.fallbacks && opts.fallbacks.length > 0) {
-        const fbIdx = opts.fallbacks.findIndex(
-          (fb, idx) => !usedFallbacks.has(idx) && fb.applies(providerErr, rawBody),
-        );
-        if (fbIdx >= 0) {
-          usedFallbacks.add(fbIdx);
-          opts.fallbacks[fbIdx]!.apply();
-          continue;
-        }
-      }
-    }
-
-    throw providerErr;
-  }
-
-  if (!res) {
-    throw new ProviderError('Model request produced no response', null, true, providerId);
-  }
-
-  const ct = (res.headers?.get?.('content-type') ?? '').toLowerCase();
-  if (ct.includes('text/html')) {
-    throw new ProviderError('Upstream returned HTML instead of an API stream', 502, true, providerId);
-  }
-  if (!res.body) {
-    throw new ProviderError('Upstream returned an empty body', res.status, true, providerId);
-  }
-
-  const idleTimeoutMs = opts.idleTimeoutMs ?? 90_000;
-  let idleTimedOut = false;
-  const combinedController = new AbortController();
-  const onCallerAbort = () => combinedController.abort();
-  signal?.addEventListener('abort', onCallerAbort, { once: true });
-
-  let idleTimer: ReturnType<typeof setTimeout> | null = null;
-  const resetIdleTimer = () => {
-    if (idleTimer) clearTimeout(idleTimer);
-    if (idleTimeoutMs > 0) {
-      idleTimer = setTimeout(() => {
-        idleTimedOut = true;
-        combinedController.abort();
-      }, idleTimeoutMs);
-    }
-  };
-  resetIdleTimer();
-
-  try {
-    for await (const ev of parseSse(res.body)) {
-      resetIdleTimer();
-      if (combinedController.signal.aborted) break;
-      for (const out of decoder.push(ev)) yield out;
-      if (decoder.finished) break;
-    }
-  } catch (e) {
-    if (e instanceof ProviderError) throw e;
-    if (idleTimedOut && !signal?.aborted) {
-      throw new ProviderError(`Stream idle timeout after ${idleTimeoutMs}ms`, 504, true, providerId);
-    }
-    if (isAbortError(e, signal)) {
-      yield cancelled;
-      return;
-    }
-    throw new ProviderError(`Stream error: ${describe(e)}`, null, true, providerId);
   } finally {
-    if (idleTimer) clearTimeout(idleTimer);
-    signal?.removeEventListener('abort', onCallerAbort);
-  }
-
-  if (idleTimedOut && !signal?.aborted) {
-    throw new ProviderError(`Stream idle timeout after ${idleTimeoutMs}ms`, 504, true, providerId);
-  }
-  if (signal?.aborted) {
-    yield cancelled;
-    return;
+    clearAttemptGuards();
+    activeAttemptController = null;
   }
   const { events, stopReason } = decoder.finish();
   for (const ev of events) yield ev;

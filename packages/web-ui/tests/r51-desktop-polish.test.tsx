@@ -2,7 +2,7 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { clampLightboxInteractivePan, LightboxModal } from '@/components/chat/LightboxModal';
 import { BotDetailPanel } from '@/components/detail/BotDetailPanel';
-import { AccountSettingsPanel, AppearanceSettingsPanel } from '@/components/settings/SettingsPanelsA';
+import { AccountSettingsPanel, NotificationsSettingsPanel } from '@/components/settings/SettingsPanelsA';
 import { computeUnreadBadgeCount } from '@/stores/sse-coordinator';
 import { useRosterStore } from '@/stores/roster-store';
 import { useSessionStore } from '@/stores/session-store';
@@ -147,7 +147,7 @@ describe('R51 Desktop Polish: Notifications, Context Bar, and Lightbox Drag/Clic
     vi.spyOn(api, 'testPush').mockRejectedValue(Object.assign(new Error('页面不存在'), { status: 404 }));
     vi.spyOn(api, 'sendTestNotification').mockRejectedValue(Object.assign(new Error('页面不存在'), { status: 404 }));
 
-    render(<AppearanceSettingsPanel />);
+    render(<NotificationsSettingsPanel />);
 
     expect(screen.queryByText('触感反馈')).not.toBeInTheDocument();
     expect(screen.queryByText(/浏览器通知权限/)).not.toBeInTheDocument();

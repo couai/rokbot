@@ -29,7 +29,7 @@ import { SkillsPanel } from '@/components/detail/SkillsPanel';
 import { ComputerSubTab, LibrarySubTab, RoutinesSubTab } from '@/components/detail/BotDetailSubTabs';
 import {
   AccountSettingsPanel,
-  AppearanceSettingsPanel,
+  NotificationsSettingsPanel,
 } from '@/components/settings/SettingsPanelsA';
 import {
   AutoReviewSettingsPanel,
@@ -328,8 +328,8 @@ describe('Wave 3 Deep Parity & Redlines', () => {
     expect(bridge.openHostAdmin).toHaveBeenCalled();
     unmountAccount();
 
-    // 2. AppearanceSettingsPanel: Native notification permission & preferences sync
-    const { unmount: unmountApp } = render(<AppearanceSettingsPanel />);
+    // 2. NotificationsSettingsPanel: Native notification permission & preferences sync
+    const { unmount: unmountApp } = render(<NotificationsSettingsPanel />);
     await waitFor(() => expect(screen.getByTestId('settings-native-notif-perm-btn')).toBeInTheDocument());
     await userEvent.click(screen.getByTestId('settings-native-notif-perm-btn'));
     expect(bridge.notify.requestPermission).toHaveBeenCalled();

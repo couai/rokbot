@@ -62,6 +62,39 @@ import {
 const EMPTY_ENTRIES: never[] = [];
 const MAX_KEEP_ALIVE_CHATS = 6;
 
+export function computeActiveBackgroundTaskCount(agent: {
+  isRunning?: boolean;
+  isComposingMessage?: boolean;
+  activeBackgroundTasks?: unknown;
+  activeProgress?: unknown;
+}): number {
+  const isRunning = Boolean(agent.isRunning || agent.isComposingMessage);
+  const ap =
+    agent.activeProgress && typeof agent.activeProgress === 'object'
+      ? (agent.activeProgress as Record<string, unknown>)
+      : null;
+  const toCount = (v: unknown): number =>
+    typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.floor(v) : 0;
+  const explicitRunning = Math.max(
+    toCount(agent.activeBackgroundTasks),
+    toCount(ap?.activeBackgroundTasks),
+    toCount(ap?.runningWorkers),
+  );
+  const open = toCount(ap?.open);
+  const blocked = toCount(ap?.blocked);
+  const total = toCount(ap?.total);
+  const done = toCount(ap?.done);
+  const openTracked = Math.max(open + blocked, total > done ? total - done : 0);
+
+  if (explicitRunning > 0) {
+    return Math.max(explicitRunning, isRunning ? openTracked : 0);
+  }
+  if (isRunning && openTracked > 0) {
+    return openTracked;
+  }
+  return 0;
+}
+
 export const ChatPane: React.FC<{ isCompact?: boolean }> = ({ isCompact = false }) => {
   const lang = useSessionStore((s) => s.lang);
   const connectionState = useSessionStore((s) => s.connectionState);
@@ -79,6 +112,8 @@ export const ChatPane: React.FC<{ isCompact?: boolean }> = ({ isCompact = false 
   const entries = useChatStore((s) =>
     selectedAgentId ? (s.entriesByAgent[selectedAgentId] ?? EMPTY_ENTRIES) : EMPTY_ENTRIES,
   );
+  const entriesRef = useRef(entries);
+  entriesRef.current = entries;
   const multiSelectMode = useChatStore((s) => s.multiSelectMode);
   const selectedEntryIds = useChatStore((s) => s.selectedEntryIds);
   const enterMultiSelect = useChatStore((s) => s.enterMultiSelect);
@@ -321,8 +356,9 @@ export const ChatPane: React.FC<{ isCompact?: boolean }> = ({ isCompact = false 
   }, [agent, openFindBar]);
 
   // Debounced server searchConversation(agentId, query) with local fallback if offline
+  const activeSearchAgentId = agent?.id ?? null;
   useEffect(() => {
-    if (!findOpen || !agent) return;
+    if (!findOpen || !activeSearchAgentId) return;
     const trimmed = findQuery.trim();
     if (!trimmed) {
       setFindHits([]);
@@ -337,7 +373,7 @@ export const ChatPane: React.FC<{ isCompact?: boolean }> = ({ isCompact = false 
     setFindError(null);
     const timer = setTimeout(() => {
       void api
-        .searchConversation(agent.id, trimmed)
+        .searchConversation(activeSearchAgentId, trimmed)
         .then((res) => {
           if (cancelled) return;
           const items = Array.isArray(res?.items) ? res.items : [];
@@ -353,7 +389,7 @@ export const ChatPane: React.FC<{ isCompact?: boolean }> = ({ isCompact = false 
           // Local fallback across loaded entries if host RPC is unreachable
           const lower = trimmed.toLowerCase();
           const localHits: SearchConversationItem[] = [];
-          for (const e of entries) {
+          for (const e of entriesRef.current) {
             if (!e.id) continue;
             const raw = e as {
               content?: string;
@@ -385,7 +421,7 @@ export const ChatPane: React.FC<{ isCompact?: boolean }> = ({ isCompact = false 
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [findOpen, findQuery, agent, entries, lang, setPendingJumpEntryId]);
+  }, [findOpen, findQuery, activeSearchAgentId, lang, setPendingJumpEntryId]);
 
   useEffect(() => {
     if (!findOpen || !findQuery.trim()) {
@@ -548,12 +584,26 @@ export const ChatPane: React.FC<{ isCompact?: boolean }> = ({ isCompact = false 
     [agent, openComputerModal, openDetailTab],
   );
 
+  const activeBackgroundTasks = agent ? computeActiveBackgroundTaskCount(agent) : 0;
+
+  useEffect(() => {
+    if (activeBackgroundTasks === 0 && capsuleOpen) {
+      setCapsuleOpen(false);
+    }
+  }, [activeBackgroundTasks, capsuleOpen]);
+
   if (!agent) {
     return (
       <div
         data-testid="chat-empty-pane"
-        className="flex-1 flex flex-col items-center justify-center text-center p-8 bg-[var(--rok-bg-paper)] text-[var(--rok-text-muted)]"
+        className="relative flex-1 flex flex-col items-center justify-center text-center p-8 bg-[var(--rok-bg-paper)] text-[var(--rok-text-muted)]"
       >
+        {getDesktopBridge() && (
+          <div
+            data-testid="chat-empty-titlebar-drag"
+            className="rok-titlebar-drag pointer-events-auto absolute top-0 inset-x-0 h-[48px]"
+          />
+        )}
         <p className="text-[16px] font-medium">
           {bi('从左侧选择一个 Bot 开始对话', 'Select a Bot from the sidebar to start chatting', lang)}
         </p>
@@ -562,21 +612,8 @@ export const ChatPane: React.FC<{ isCompact?: boolean }> = ({ isCompact = false 
   }
 
   const isRunning = agent.isRunning || agent.isComposingMessage;
-  const ap = agent.activeProgress as Record<string, unknown> | null | undefined;
-  const rawActiveBg = (agent as unknown as { activeBackgroundTasks?: unknown }).activeBackgroundTasks;
-  const activeBackgroundTasks =
-    (typeof rawActiveBg === 'number' ? rawActiveBg : 0) ||
-    (ap && typeof ap.activeBackgroundTasks === 'number' ? ap.activeBackgroundTasks : 0) ||
-    (ap
-      ? Math.max(
-          0,
-          Number(ap.open ?? 0) + Number(ap.runningWorkers ?? 0) + Number(ap.blocked ?? 0),
-          Number(ap.total ?? 0) > Number(ap.done ?? 0)
-            ? Number(ap.total ?? 0) - Number(ap.done ?? 0)
-            : 0,
-        )
-      : 0);
   const hasActiveVoiceCall = voiceCallAgentId === agent.id;
+  const isDesktop = Boolean(getDesktopBridge());
   const members = agent.isGroup
     ? agents.filter((a) => (agent.memberIds ?? []).includes(a.id))
     : [];
@@ -626,11 +663,6 @@ export const ChatPane: React.FC<{ isCompact?: boolean }> = ({ isCompact = false 
           </div>
         </div>
       )}
-      {hostedInWorkspace ? (
-        <VoiceCallOverlay hiddenByNav={isCompact && mobileView !== 'chat'} />
-      ) : (
-        <VoiceCallOverlay />
-      )}
       {/* Top header */}
       {multiSelectMode ? (
         <div
@@ -676,13 +708,14 @@ export const ChatPane: React.FC<{ isCompact?: boolean }> = ({ isCompact = false 
         </div>
       ) : (
         <header
+          data-testid="chat-header"
           className={`group/header absolute top-0 inset-x-0 h-[48px] ${
             isCompact && isMacDesktopFrameless() ? 'pl-[78px]' : 'pl-3.5'
-          } grid grid-cols-[1fr_auto_1fr] items-center gap-2 pointer-events-none z-[28] ${
-            getDesktopBridge() ? 'rok-titlebar-drag' : ''
+          } grid grid-cols-[1fr_auto_1fr] items-center gap-2 z-[28] ${
+            isDesktop ? 'rok-titlebar-drag pointer-events-auto' : 'pointer-events-none'
           } ${isWindowsDesktopOverlay() && !rightPanelOpen ? 'pr-[148px]' : 'pr-3.5'}`}
         >
-          <div className="flex items-center gap-2 min-w-0">
+          <div className="justify-self-start flex items-center gap-2 min-w-0">
             {isCompact && (
               <button
                 type="button"
@@ -698,10 +731,10 @@ export const ChatPane: React.FC<{ isCompact?: boolean }> = ({ isCompact = false 
 
           <div
             aria-hidden={hasActiveVoiceCall || undefined}
-            className={`rok-titlebar-no-drag flex items-center justify-center gap-2 min-w-0 transition-all duration-200 ease-[var(--rok-ease-spring)] ${
+            className={`flex items-center justify-center gap-2 min-w-0 transition-all duration-200 ease-[var(--rok-ease-spring)] ${
               hasActiveVoiceCall
                 ? 'opacity-0 scale-95 pointer-events-none invisible'
-                : 'opacity-100 scale-100 pointer-events-auto'
+                : 'rok-titlebar-no-drag opacity-100 scale-100 pointer-events-auto'
             }`}
           >
             {activeExchange ? (
@@ -886,7 +919,11 @@ export const ChatPane: React.FC<{ isCompact?: boolean }> = ({ isCompact = false 
             )}
           </div>
 
-          <div ref={menuContainerRef} className="rok-titlebar-no-drag flex items-center justify-end gap-1 shrink-0 relative pointer-events-auto">
+          <div
+            ref={menuContainerRef}
+            data-testid="chat-header-actions"
+            className="rok-titlebar-no-drag justify-self-end flex items-center justify-end gap-1 shrink-0 relative pointer-events-auto"
+          >
             {voiceCallAgentId && voiceCallAgentId !== agent.id && (
               <HiddenCallButton className="mr-1" />
             )}
@@ -1128,6 +1165,12 @@ export const ChatPane: React.FC<{ isCompact?: boolean }> = ({ isCompact = false 
             )}
           </div>
         </header>
+      )}
+
+      {hostedInWorkspace ? (
+        <VoiceCallOverlay hiddenByNav={isCompact && mobileView !== 'chat'} />
+      ) : (
+        <VoiceCallOverlay />
       )}
 
       {/* Inline docked in-chat Find Bar */}

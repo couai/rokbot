@@ -11,20 +11,100 @@ profile_dir="/home/box/.config/chromium-box/disp-${disp_num}"
 cdp_port="${CHROMIUM_CDP_PORT:-$((9221 + disp_num))}"
 
 mkdir -p "${profile_dir}"
+rm -f \
+  "${profile_dir}/SingletonLock" \
+  "${profile_dir}/SingletonSocket" \
+  "${profile_dir}/SingletonCookie" \
+  2>/dev/null || true
+
+# Read coherent timezone & locale from stealth-state.json when available.
+stealth_enabled="${ROKBOT_BROWSER_STEALTH:-1}"
+gpu_mode="${ROKBOT_BROWSER_GPU_MODE:-swiftshader}"
+browser_locale="${ROKBOT_BROWSER_LANG:-}"
+browser_tz="${TZ:-}"
+
+if [[ -f /run/boxd/stealth-state.json ]] && command -v jq >/dev/null 2>&1; then
+  if [[ -z "${browser_locale}" ]]; then
+    browser_locale="$(jq -r '.locale // empty' /run/boxd/stealth-state.json 2>/dev/null || true)"
+  fi
+  if [[ -z "${browser_tz}" ]]; then
+    browser_tz="$(jq -r '.timezone // empty' /run/boxd/stealth-state.json 2>/dev/null || true)"
+  fi
+  state_gpu="$(jq -r '.gpuMode // empty' /run/boxd/stealth-state.json 2>/dev/null || true)"
+  if [[ -z "${ROKBOT_BROWSER_GPU_MODE:-}" && -n "${state_gpu}" ]]; then
+    gpu_mode="${state_gpu}"
+  fi
+fi
+
+if [[ -z "${browser_tz}" && -f /run/boxd/timezone ]]; then
+  browser_tz="$(tr -d '\n' < /run/boxd/timezone 2>/dev/null || true)"
+fi
+if [[ -z "${browser_locale}" ]]; then
+  case "${browser_tz}" in
+    Asia/Shanghai|Asia/Chongqing|Asia/Beijing|Asia/Harbin|Asia/Urumqi) browser_locale="zh-CN" ;;
+    Asia/Taipei) browser_locale="zh-TW" ;;
+    Asia/Hong_Kong) browser_locale="zh-HK" ;;
+    Asia/Tokyo) browser_locale="ja-JP" ;;
+    Asia/Seoul) browser_locale="ko-KR" ;;
+    *) browser_locale="en-US" ;;
+  esac
+fi
+
+export TZ="${browser_tz:-UTC}"
+export LANGUAGE="${browser_locale}"
+
 CHROMIUM_FLAGS=(
   --no-sandbox
   --disable-dev-shm-usage
-  --disable-gpu
   --no-first-run
   --no-default-browser-check
+  "--lang=${browser_locale}"
   "--user-data-dir=${profile_dir}"
   "--remote-debugging-port=${cdp_port}"
   --remote-debugging-address=127.0.0.1
 )
 
+if [[ "${stealth_enabled}" != "0" ]]; then
+  CHROMIUM_FLAGS+=(
+    --disable-blink-features=AutomationControlled
+    --webrtc-ip-handling-policy=disable_non_proxied_udp
+    --hide-crash-restore-bubble
+    --password-store=basic
+    --disable-infobars
+    --disable-background-networking
+    --disable-component-update
+    --no-pings
+  )
+fi
+
+case "${gpu_mode}" in
+  disable|off|none)
+    CHROMIUM_FLAGS+=(--disable-gpu)
+    ;;
+  angle-gl)
+    CHROMIUM_FLAGS+=(--use-gl=angle --use-angle=gl --ignore-gpu-blocklist --disable-gpu-sandbox)
+    ;;
+  *)
+    CHROMIUM_FLAGS+=(
+      --use-gl=angle
+      --use-angle=swiftshader
+      --enable-unsafe-swiftshader
+      --ignore-gpu-blocklist
+      --disable-gpu-sandbox
+    )
+    ;;
+esac
+
+if [[ "${ROKBOT_BROWSER_DISABLE_QUIC:-0}" == "1" ]]; then
+  CHROMIUM_FLAGS+=(--disable-quic)
+fi
+if [[ -n "${ROKBOT_BROWSER_PROXY:-}" ]]; then
+  CHROMIUM_FLAGS+=("--proxy-server=${ROKBOT_BROWSER_PROXY}")
+fi
+
 if [[ "$(id -u)" -eq 0 ]]; then
   chown -R box:box /home/box/.config/chromium-box
-  exec runuser -u box -- env DISPLAY="${DISPLAY}" HOME=/home/box USER=box \
+  exec runuser -u box -- env DISPLAY="${DISPLAY}" HOME=/home/box USER=box TZ="${TZ}" LANGUAGE="${LANGUAGE}" \
     /usr/bin/chromium "${CHROMIUM_FLAGS[@]}" "$@"
 fi
 

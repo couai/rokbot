@@ -16,12 +16,10 @@
   <p>
     <a href="https://rokbot.cosfoc.com"><img src="https://img.shields.io/badge/Website-rokbot.cosfoc.com-0A84FF?style=flat-square" alt="Official Website" /></a>
     <a href="https://github.com/hongfaqiu/rokbot/releases/latest"><img src="https://img.shields.io/badge/Releases-Full%20Installers-111111?style=flat-square" alt="GitHub Releases" /></a>
+    <a href="https://testflight.apple.com/join/fkxkCeAz"><img src="https://img.shields.io/badge/TestFlight-iOS%20Public%20Beta-0A84FF?style=flat-square" alt="iOS TestFlight" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0--or--later%20%2B%20No%20Claude-111111?style=flat-square" alt="License" /></a>
     <a href="LICENSE#no-claude-exclusion-rider"><img src="https://img.shields.io/badge/Rider-No%20Claude-DC2626?style=flat-square" alt="No Claude Rider" /></a>
-    <img src="https://img.shields.io/badge/Node-%3E%3D24.22.1-339933?style=flat-square" alt="Node.js" />
-    <img src="https://img.shields.io/badge/pnpm-%3E%3D12.16.1-F69220?style=flat-square" alt="pnpm" />
     <img src="https://img.shields.io/badge/Platforms-Web%20%7C%20macOS%20%7C%20Windows%20%7C%20Linux%20%7C%20iOS%20%7C%20Android-0A84FF?style=flat-square" alt="Platforms" />
-    <img src="https://img.shields.io/badge/Updates-RBDELTA1%20OTA-6366F1?style=flat-square" alt="Delta OTA" />
   </p>
 </div>
 
@@ -30,106 +28,29 @@
 **RokBot** isn't another thin chat wrapper. It's a cleanroom, self-hosted **multi-bot AI operating system** built from the ground up. Give every bot its own persona, persistent Markdown memory, dedicated model route (**API keys + OAuth hot-reload + up to 12 fallbacks**), and an optional sandboxed Linux computer — then collaborate across **Web, macOS, Windows, Linux, native iOS (SwiftUI), and native Android (Jetpack Compose)** with **Grok Bot–caliber polish**, realtime voice, live screen takeover, and zero vendor lock-in.
 
 > **3 Ways to Try Right Now**
-> - 🌐 **Live Interactive Demo (zero install)**: Explore the real `@rokbot/web-ui` desktop & mobile workspace at [rokbot.cosfoc.com](https://rokbot.cosfoc.com)
-> - ⚡ **Zero-Clone Full-Screen TUI**: Run `npx rokbot` (zero dependencies — wizard for setup, models, bots, box modes, and Tailcat)
-> - 🐳 **One-Command Docker Compose**: `cd box && docker compose up -d --build` (Host + full Linux desktop sandbox)
+> - 🌐 **Live Interactive Demo**: Zero-install preview at [rokbot.cosfoc.com](https://rokbot.cosfoc.com)
+> - ⚡ **Zero-Clone Full-Screen TUI**: `npx rokbot` (zero deps — setup, models, bots, box modes & Tailcat)
+> - 🐳 **One-Command Docker Compose**: `cd box && docker compose up -d --build` (Host + Linux sandbox)
 
 ---
 
-## Product Intro Video
+## Product Showcase
 
 <div align="center">
-  <a href="docs/assets/rokbot-intro.mp4">
-    <img src="docs/assets/intro-poster.png" alt="Watch the RokBot Launch Film (1:42 · 1080p HD · Voice, SFX & BGM)" width="90%" />
+  <a href="https://rokbot.cosfoc.com/media/rokbot-intro.mp4?v=0.1.25-studio2">
+    <img src="docs/assets/intro-poster.png" alt="Watch the RokBot Launch Film (1080p, 1:32)" width="90%" />
   </a>
-  <p><sub>Click the poster to watch the <strong>1080p HD 9-act launch film</strong> (1:42 · natural voiceover, custom SFX &amp; BGM · Interactive Canvas, Group Chat, <code>boxd</code> Cloud Computer &amp; Approvals, Realtime Voice Receipt &amp; Routing, Usage Analytics, Context Window Breakdown, Proactive Check-ins &amp; Plugin Workbench) — <a href="docs/assets/rokbot-intro.mp4">English (rokbot-intro.mp4)</a> · <a href="docs/assets/rokbot-intro-zh.mp4">中文发布会版 (rokbot-intro-zh.mp4, 2:16 · Voice, BGM, SFX &amp; Subtitles)</a></sub></p>
+  <p><strong>▶ Click the cover to play 1080p HD video</strong> — <a href="https://rokbot.cosfoc.com/media/rokbot-intro.mp4?v=0.1.25-studio2">English (1:32)</a> · <a href="https://rokbot.cosfoc.com/media/rokbot-intro-zh.mp4?v=0.1.25-studio2">中文版 (1:31)</a> · <a href="https://rokbot.cosfoc.com/en/#video">Watch on Website</a></p>
 </div>
-
-## Live Product Demos
 
 | Desktop Workspace | Mobile App Experience |
 | :---: | :---: |
-| <img src="docs/assets/demo.webp" alt="RokBot desktop demo — multi-bot sidebar, interactive cards, syntax-highlighted code, OAuth model routing, and plugin marketplace" width="540" /> | <img src="docs/assets/demo-mobile.webp" alt="RokBot mobile demo — organic bot roster, interactive deployment form card, Bot Detail, and OAuth model settings" width="215" /> |
+| <img src="docs/assets/demo.webp" alt="RokBot desktop demo" width="540" /> | <img src="docs/assets/demo-mobile.webp" alt="RokBot mobile demo" width="215" /> |
 
-*Recorded from the live workspace: specialized bots (`Nova`, `Atlas`, `Pixel`, `Scout`), interactive deployment forms, syntax-highlighted code blocks, live OAuth/API model routing, and the unified plugin marketplace across both desktop and mobile.*
+*Live capture: specialized bots (`Nova`, `Atlas`, `Pixel`, `Scout`), interactive cards, code highlighting, OAuth routing, and the plugin marketplace.*
 
----
-
-## Why Builders Love RokBot
-
-- **🤖 Autonomous Multi-Bot Teams & Durable Memory**: Living organic avatars, distinct personas, group rooms with `@mention` delegation and collaboration drawer, human-readable **Markdown memory (`profile.md` + `log/*.md`)**, sub-agents, scheduled routines, proactive check-ins, long-task kickoff, and **lossless context compaction with visual window breakdown**.
-- **🖥️ Hands, Eyes & Real Sandboxed Computers (`boxd`)**: Isolated Debian Linux desktop containers (Xvfb + Openbox + TigerVNC/noVNC, Chromium + Playwright MCP + CDP browser tools, Node.js, Python 3, CJK fonts) with up to **8 concurrent Fork desktops** and touch-friendly **live noVNC takeover** on every device — protected by approval cards, secret vault isolation, and model-assisted Auto-Review.
-- **📄 In-Process VMPrint Vector PDF & Oasis Zero-Screenshot Browser**: Built-in Apache-2.0 **VMPrint** engine (`render_pdf`) compiles Markdown, Canvas, or structured JSON into publication-grade CJK/English vector PDFs directly in-process — **works out of the box even in No-Box mode**. Enable optional **Oasis** (`ROKBOT_OASIS_URL` / `ROKBOT_OASIS_LOCAL=1`) for **L1 zero-screenshot spatial browsing** (`oasis_browse` / `oasis_act` with revision-locked `@eN` handles, 0 vision tokens) plus webpage/HTML vector PDF & PNG rendering, escalating automatically from `WebSearch/WebFetch` → **Oasis (L1)** → Cloud Chromium (`L2`) → Desktop GUI (`L3`).
-- **🔀 Any Model, OAuth Hot-Reload & Up to 12 Fallbacks**: Mix API keys and direct **OAuth login** (OpenAI, Claude, Gemini, GitHub Copilot, Qwen, or custom OpenAI/Anthropic endpoints). Bind a primary model plus **up to 12 ordered fallbacks per bot**, switch live **without restarting the Host**, and track tokens & costs in real time.
-- **📱 Six True Native Platforms — Not Web Wrappers**: **Web** (React 19 + Vite), **Desktop** (Electron), **native iOS (SwiftUI)**, and **native Android (Kotlin + Jetpack Compose)** share one typed protocol and design-token system — complete with **38 locales**, haptics, fluid gestures, swipeable media lightbox, **`RBDELTA1` binary delta OTA** via Cloudflare R2 CDN, Host cloud self-update, and one-click Box image upgrades.
-- **🎙️ Realtime Voice, Live Canvas & Coding Workbench**: Low-latency VAD voice calls, streaming dictation, inline voice-note transcription & continuous playback; live HTML/JS **Interactive Canvas** with controlled share links; and built-in **Coding Workbench** (Codex / Claude Code sessions + Git diff).
-- **🧩 Hot-Plug Plugin Platform v2 & Deep `agy-remote` Integration**: Full **API v2 hot-plug architecture** with third-party HTTPS registries, live reload & semver upgrades, **hot-overriding built-in plugins (with one-click revert)**, dynamic system-prompt injection, generic `/plugins/<id>/*` HTTP/WS proxy routing, **cross-plugin event triggers that automatically wake any Bot**, and **Desktop Plugin SDK v2** (`fs.watch` hot-reload + scoped permissions). Powered by flagship plugin **`agy-remote` v1.2** — auto-discovering local Antigravity Desktop over LAN/Tailcat so Bots can list projects & conversations, start/continue/cancel tasks, approve interactions via Connect RPC right inside chat, and auto-wake Bots when tasks finish or await input.
-- **🔐 Built-in Tailcat P2P + `npx rokbot` Full-Screen TUI**: Encrypted remote access with QR pairing (no public IP or port forwarding needed), paired with a zero-dependency terminal UI to manage deployments, models, bots, box modes, external Tailcat, and diagnostics from anywhere.
-
----
-
-## Featured Highlights
-
-### VMPrint Vector PDF & Oasis Zero-Screenshot Browser
-
-| Capability | Enablement | Auto-Trigger Scenarios |
-| :--- | :--- | :--- |
-| **VMPrint** (`render_pdf`) | **Default ON** *(works in `No-Box` mode)* | Formal & multi-page CJK/English PDFs (reports, contracts, resumes, manuals, academic papers), structured JSON layouts, and Canvas-to-PDF export — sent straight into chat |
-| **Oasis** (`oasis_*`) | Opt-in via `ROKBOT_OASIS_URL` or `ROKBOT_OASIS_LOCAL=1` | L1 zero-screenshot browsing, forms, clicks, and structured extraction (`@eN` SDL handles, 0 vision tokens) plus webpage/HTML/Canvas vector PDF & PNG rendering |
-| **Auto-Escalation** | Built-in router | `WebSearch / WebFetch` → **Oasis (L1)** → Cloud Chromium `box_browser_*` (**L2**, complex SPAs / auth debugging) → Desktop GUI (**L3**, native OS dialogs) |
-
-### Hot-Plug Plugin Platform v2 & `agy-remote` v1.2
-
-- **True Hot-Plug Lifecycle**: Third-party HTTPS registries, live reload, semver upgrades, **hot-override of built-in plugins (one-click revert)**, dynamic `promptInstructions` injection scoped to enabled plugins, generic `/plugins/<id>/*` HTTP/WS proxy dispatch, and **Desktop Plugin SDK v2** (`fs.watch` hot-reload + scoped permissions).
-- **Cross-Plugin Event Triggers**: Subscribe to any plugin event (`*` wildcard, cooldown dedupe, one-shot rules, multi-tenant isolation) to emit notifications or **automatically wake any target Bot**.
-- **`agy-remote` v1.2 Deep Chat Control**: Bridges local Antigravity Desktop over LAN/Tailcat with 16 chat tools (`projects`, `conversations`, `read_conversation`, `start_task`, `send_message`, `cancel_task`, `respond_interaction`, `update_conversation`, `watch`, `triggers`, etc.) — control Antigravity straight from RokBot chat and receive automatic Bot alerts on `task_done` or `waiting_for_user`.
-
----
-
-## Deployment Modes: Resource Footprint & Capabilities
-
-RokBot cleanly separates its control plane (`@rokbot/host`) from its execution backend (`box`), giving you **4 flexible deployment modes** — from a tiny 1C/512MB VPS up to multi-machine compute pools. **All core AI workspace features (multi-bot rooms, Markdown memory, OAuth routing, voice, Canvas, in-process VMPrint vector PDF publishing, hot-plug plugins & Bot-wake triggers, approvals, and paired-desktop local execution) remain 100% available in every mode.**
-
-| Mode | `ROKBOT_BOX_MODE` | Architecture | Min Resources | Recommended | Shell & Filesystem | GUI / Browser / noVNC | Isolation | Best For |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Container Box** *(default)* | `local` | Docker Compose running `host` + isolated `boxd` desktop container | **2 vCPU / 4 GB RAM**<br/>~6–10 GB disk | **4 vCPU / 8 GB RAM**<br/>20 GB+ disk | Full isolated Linux Shell & workspace FS | Full Linux GUI + Chromium/Playwright CDP + live noVNC + up to 8 Fork desktops | **Strong** (container sandbox) | Most personal self-hosting & team deployments needing full power + safety |
-| **Host Machine** | `host` | No Docker — Host runs directly (`HostLocalBoxClient`); deployment machine is the Box | **1 vCPU / 512 MB–1 GB RAM**<br/>~300–500 MB disk | **2 vCPU / 2 GB+ RAM** | Direct access to host toolchains (Git, Node, Python, Xcode, GPU) | Optional: requires host graphical session & `hostGuiEnabled`; noVNC needs external `hostVncUrl` | Process-scoped (no container isolation) | Mac mini, spare laptops, Docker-free setups, or direct local dev collaboration |
-| **Remote Box Pool** | `remote` | Lightweight VPS/NAS Host connects over LAN / HTTPS / Tailcat to 1+ remote `boxd` servers | Host: **1C / 512 MB–1 GB**<br/>Per Box: **2C / 4 GB** | Host: **1C / 1 GB**<br/>Per Box: **4C / 8 GB+** | 100% parity with Container Box (across multiple boxes) | 100% parity with Container Box (GUI, CDP, noVNC, Fork desktops) | **Strong** (separate host/VM) | Always-on low-cost VPS Host + beefy home/workstation compute, or **multi-tenant isolation** |
-| **No-Box** | `none` | `@rokbot/host` only; server-side cloud computers disabled | **1 vCPU / 512 MB RAM**<br/>~300 MB disk | **1 vCPU / 1 GB RAM** | Server-side cloud Shell/FS disabled (`E_NO_BOX`) | Server-side cloud browser & noVNC disabled | Highest (no server-side exec) | Ultra-low-budget 1C512M–1G VPS, pure AI chat/memory/voice/Canvas, or locked-down servers |
-
-> **Resource & Security Notes**
-> - **Typical memory usage**: `none` idles around **100–200 MB**; `host` idles around **120–250 MB** (tool runs use host memory directly); `local` (`host + box`) idles around **550–900 MB**, with Chromium/Playwright peaking at **~1.5–3 GB** (`docker-compose.yml` sets `shm_size: 1gb`). Built-in quota presets are `standard: 2C4G` and `high: 4C8G`.
-> - **Host-mode guardrails**: `host` mode defaults to a workspace allowlist (`hostWorkspaceDir` + `hostAllowedRoots`), automatically scrubs sensitive Host env vars (`ROKBOT_ADMIN_PASSWORD`, `ROKBOT_VAULT_MASTER_KEY`, `ROKBOT_BOX_TOKEN`), and blocks sensitive system paths (`/proc`, `/sys`, `/etc/shadow`, etc.). Both `hostFullFs` and `hostGuiEnabled` are opt-in.
-> - **Local desktop power even in No-Box mode**: Disabling server-side boxes still lets bots work with **explicitly granted folders and tools on your paired RokBot Desktop app**.
-> - **Mix & Match per Bot or User**: Combine all 4 modes live in `/admin/` or the `rokbot` TUI without reinstalling — e.g. Coding Bot → `4C8G` Remote Box, Ops Bot → Host mode, Everyday Assistant → No-Box.
-
----
-
-## Product Comparison
-
-How does RokBot compare with leading AI agent workspaces? Below is an objective comparison based on publicly available documentation and product positioning as of December 2026.
-
-| Feature | **RokBot** | **Grok Bot** | **Rakazo** | **OpenBot** *(CopilotKit)* | **OpenClaw** |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| **Hosting & Data Control** | Self-hosted (**4 flexible deployment modes**) | Hosted SaaS (cloud only) | Self-hosted (Docker) or Cloud | Local / Docker / K8s or Cloud | Self-hosted (local / VPS) |
-| **Multi-Bot Teams & Memory** | Yes — dedicated roles, rooms & Markdown memory | Yes — parallel bots & delegation | Yes — role templates & shared learning | Yes — structured teams & channels | Session routing & Markdown workflows |
-| **Sandboxed Bot Computers** | Yes — `boxd` + GUI + **noVNC** + **8 Fork desktops** | Yes — persistent cloud VMs | Yes — Docker / E2B / Daytona | Yes — sandboxed browser & shell | Host / container shell (user-managed) |
-| **UX Polish & Fluidity** | **Grok Bot–caliber polish** — living avatars, smooth motion, zero-jank scrolling | Consumer-grade flagship reference UX | Functional, developer-oriented UI | Structured dashboard / enterprise UI | CLI & chat-app native |
-| **Mobile App Maturity** | **Mature native SwiftUI & Compose** — full parity, haptics, gestures, media lightbox | Polished native mobile apps | Early/rough companion experience | Early/rough companion experience | Relies on 3rd-party chat apps |
-| **Native Clients** | Web, macOS, Win, Linux, **iOS & Android** | Web, Desktop, Mobile, Slack/Teams/X | Web, Desktop, iOS & Android | Web, Desktop, iOS & Android | Chat apps (WhatsApp/Telegram/Discord/etc.) + Web/CLI |
-| **Realtime Voice & Notes** | Yes — calls + inline transcript & auto-play | Yes — native speech-to-speech | Yes — pluggable TTS/STT providers | Multimodal voice support | Via chat channels / plugins |
-| **Model Flexibility & OAuth** | API keys + **OAuth hot-reload + up to 12 fallbacks** | Closed (xAI models only) | BYOM (API keys + Ollama / LM Studio) | BYOM + existing AI subscriptions + AG-UI | BYOM (API keys + Ollama) |
-| **Interactive Canvas / GenUI** | Yes — live HTML/JS Canvas + share links | Limited | Artifacts / Markdown routines | Yes — Generative UI widgets | Primarily text / chat attachments |
-| **Vector PDF & Zero-Screenshot Browser** | **Yes — in-process VMPrint PDF (works in No-Box) + optional Oasis L1 (`@eN` SDL → L2 Chromium)** | Cloud sandbox export / vision browser | Markdown export / sandbox browser | Standard browser / chat attachments | Via external scripts / browser skills |
-| **Built-in NAT Traversal** | **Yes — integrated Tailcat + QR pairing** | N/A (cloud-hosted) | User-configured / Cloud | User-configured / Cloud | User-configured / VPS |
-| **Hot-Plug Plugins & Event Triggers** | **Plugin Platform v2 — hot-reload, built-in override, Bot-wake triggers, UI slots & deep `agy-remote` RPC** | Proprietary integrations | MCP & app connectors | MCP, Composio & AG-UI | 20+ messaging channels & skills |
-| **Delta OTA Updates** | **Yes — `RBDELTA1` + Cloudflare CDN** | Managed by vendor | Standard releases | Standard releases | Manual / container pull |
-| **Pricing** | Free self-hosting (AGPLv3) / Commercial license | Paid subscription | Free self-host / Cloud `$15–$199+/mo` | Free core / Cloud from `~$5/mo` + Enterprise | Free self-host (pay LLM/VPS only) |
-| **License** | `AGPL-3.0-or-later + No Claude` (commercial available) | Proprietary | Apache-2.0 | MIT (core template) | Open source |
-
----
-
-## Screenshots
+<details>
+<summary>More Screenshots (Desktop, Mobile, Canvas, Analytics &amp; Plugins)</summary>
 
 | Desktop Workspace | Mobile Chat | Mobile Bot Roster |
 | :---: | :---: | :---: |
@@ -139,106 +60,85 @@ How does RokBot compare with leading AI agent workspaces? Below is an objective 
 | :---: | :---: | :---: |
 | <img src="docs/assets/screenshots/en/canvas-share.webp" width="260" alt="Interactive Canvas (English)" /> | <img src="docs/assets/screenshots/en/usage-analytics.webp" width="260" alt="Usage Analytics (English)" /> | <img src="docs/assets/screenshots/en/plugins-marketplace.webp" width="260" alt="Plugin Marketplace (English)" /> |
 
+</details>
+
 ---
 
-## Architecture
+## Why Builders Love RokBot
 
-```mermaid
-flowchart LR
-  subgraph Clients["Native Clients"]
-    Web["Web UI (React 19)"]
-    Desktop["Desktop (Electron)"]
-    Android["Android (Compose)"]
-    iOS["iOS (SwiftUI)"]
-  end
+- **🤖 Autonomous Multi-Bot Teams & Durable Memory**: Living organic avatars, group rooms with `@mention` delegation, human-readable Markdown memory (`profile.md` + `log/*.md`), proactive check-ins, and lossless context compaction.
+- **🖥️ Hands, Eyes & Real Sandboxed Computers (`boxd`)**: Isolated Debian Linux desktops with Chromium/Playwright, up to **8 concurrent Fork desktops**, and touch-friendly **live noVNC takeover** — guarded by approval cards, secret vault isolation, and Auto-Review.
+- **📄 In-Process Vector PDF & Zero-Screenshot Browser**: Built-in **VMPrint** generates publication-grade CJK/English vector PDFs in-process (even in **No-Box** mode); optional **Oasis** adds L1 zero-screenshot browsing (0 vision tokens) with automatic `Web → Oasis → Cloud Chromium → Desktop GUI` escalation.
+- **🔀 Any Model, OAuth Hot-Reload & 12 Fallbacks**: Mix API keys and direct **OAuth login** (OpenAI, Claude, Gemini, GitHub Copilot, Qwen, custom endpoints). Switch per bot **without restarting the Host**, backed by realtime token & cost analytics.
+- **📱 Six True Native Platforms — Not Web Wrappers**: **Web**, **Electron Desktop**, **native SwiftUI iOS**, and **native Jetpack Compose Android** share one typed protocol and design-token system — with **38 locales**, haptics, gestures, and **`RBDELTA1` binary delta OTA** via Cloudflare R2 CDN.
+- **🎙️ Realtime Voice, Live Canvas & Coding Workbench**: Low-latency VAD voice calls with inline voice-note transcription, shareable HTML/JS **Interactive Canvas**, and built-in **Coding Workbench** (Codex / Claude Code + Git diff).
+- **🧩 Hot-Plug Plugin Platform v2 & `agy-remote`**: Third-party HTTPS registries, live reload, **built-in override with one-click revert**, and **cross-plugin event triggers that auto-wake Bots** — plus flagship **`agy-remote`** bridging local Antigravity Desktop right into chat.
+- **🔐 Built-in Tailcat P2P + `npx rokbot` TUI**: Encrypted remote access with QR pairing (no public IP or port forwarding) alongside a zero-dependency full-screen terminal UI to manage deployments, models, bots, and diagnostics.
 
-  subgraph Core["Self-Hosted Control Plane"]
-    Host["@rokbot/host<br/>(HTTP / SSE / WS / SQLite)"]
-  end
+---
 
-  subgraph Exec["Execution Backends (Mix & Match per Bot)"]
-    LocalBox["local: Container boxd<br/>(GUI / CDP / noVNC / 8 Forks)"]
-    HostMode["host: Host Machine<br/>(No Docker / Allowlist)"]
-    RemoteBox["remote: Remote Box Pool<br/>(Decoupled / Multi-Tenant)"]
-    NoBox["none: No-Box<br/>(Ultra-Light / AI Core)"]
-  end
+## Deployment Modes
 
-  CDN["Cloudflare R2 + CDN<br/>(RBDELTA1 Delta OTA)"]
+RokBot cleanly separates its control plane (`@rokbot/host`) from its execution backend (`box`), scaling from a tiny 1C/512MB VPS to multi-machine compute pools. **All core AI capabilities stay 100% available in every mode**, and you can mix and match modes live per bot.
 
-  Web & Desktop & Android & iOS <-->|"REST / SSE / WebSocket / Tailcat"| Host
-  Host <-->|"rokbot-box/v1"| LocalBox
-  Host <-->|"HostLocalBoxClient"| HostMode
-  Host <-->|"HTTPS / Tailcat"| RemoteBox
-  Host -.->|"cloud exec disabled"| NoBox
-  Desktop & Android & iOS -.->|"Update Check / Delta Patch"| CDN
-```
+| Mode (`ROKBOT_BOX_MODE`) | Min / Recommended | Execution Capabilities | Best For |
+| :--- | :--- | :--- | :--- |
+| **Container Box** (`local`, default) | `2C/4G` · rec `4C/8G+` | Isolated Linux Shell, GUI, Chromium/Playwright, noVNC, up to 8 Fork desktops | Most personal & team deployments |
+| **Host Machine** (`host`) | `1C/512M–1G` · rec `2C/2G+` | Direct host toolchains (no Docker; workspace allowlist & env scrubbing) | Mac mini / spare laptops / Docker-free setups |
+| **Remote Box Pool** (`remote`) | Host `1C/512M` + Box `2C/4G+` | Full Container Box parity across 1+ remote `boxd` nodes over LAN / Tailcat | Low-cost VPS Host + beefy workstation / multi-tenant |
+| **No-Box** (`none`) | `1C/512M` · rec `1C/1G` | Server-side cloud exec disabled; paired RokBot Desktop still runs authorized local tools | Ultra-light VPS / pure AI chat, voice & Canvas |
+
+See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for memory benchmarks, security guardrails, environment variables, and remote Box registration.
+
+---
+
+## Product Comparison
+
+Objective comparison based on public documentation and product positioning (as of December 2026):
+
+| Feature | **RokBot** | **Grok Bot** | **Rakazo** | **OpenBot** *(CopilotKit)* | **OpenClaw** |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **Hosting & Data Control** | Self-hosted (**4 flexible modes**) | Hosted SaaS only | Self-hosted (Docker) / Cloud | Local / Docker / K8s / Cloud | Self-hosted (local / VPS) |
+| **Multi-Bot & Memory** | Roles, rooms & Markdown memory | Parallel bots & delegation | Role templates & shared learning | Structured teams & channels | Session routing & Markdown |
+| **Sandboxed Computers** | `boxd` Linux GUI + **noVNC** + **8 Forks** | Persistent cloud VMs | Docker / E2B / Daytona | Sandboxed browser & shell | Host / container shell |
+| **Native Clients & UX Polish** | **6 true native apps** · **Grok Bot–caliber polish** · **mature SwiftUI & Compose** | Flagship consumer apps & Slack/Teams/X | Rough mobile companion | Rough mobile companion | Relies on 3rd-party chat apps + Web/CLI |
+| **Model Routing & OAuth** | API keys + **OAuth hot-reload + 12 fallbacks** | Closed (xAI only) | BYOM (API keys + Ollama) | BYOM + subscriptions + AG-UI | BYOM (API keys + Ollama) |
+| **Voice, Canvas & Vector PDF** | Realtime voice, live Canvas, **in-process VMPrint PDF** & optional **Oasis** zero-screenshot | Native voice, limited Canvas, cloud export | Pluggable TTS/STT, Artifacts, MD export | Multimodal voice, GenUI, standard browser | Via chat channels / plugins / scripts |
+| **Plugins & Event Triggers** | **Plugin Platform v2** — hot-reload, built-in override, Bot-wake triggers & `agy-remote` RPC | Proprietary integrations | MCP & app connectors | MCP, Composio & AG-UI | 20+ messaging channels & skills |
+| **Remote Access & OTA** | **Tailcat + QR pairing** & **`RBDELTA1` delta OTA** (Cloudflare CDN) | Vendor-hosted & managed | User-configured / standard releases | User-configured / standard releases | User-configured / manual pull |
+| **Pricing & License** | Free self-host (`AGPL-3.0-or-later + No Claude`) / Commercial available | Paid subscription (Proprietary) | Free self-host / Cloud `$15–$199+/mo` (Apache-2.0) | Free core / Cloud `~$5/mo+` (MIT) | Free self-host (Open source) |
 
 ---
 
 ## Quick Start
 
-> **Prebuilt Installers & Downloads**
-> - **Official Website & Live Demo**: [https://rokbot.cosfoc.com](https://rokbot.cosfoc.com)
-> - **Full Multi-Platform Installers (GitHub Releases)**: [https://github.com/hongfaqiu/rokbot/releases/latest](https://github.com/hongfaqiu/rokbot/releases/latest)
-> - **Cloudflare R2 CDN & Delta OTA Hub**: [https://updates.rokbot.cosfoc.com/](https://updates.rokbot.cosfoc.com/)
+**Downloads**: [Official Website & Live Demo](https://rokbot.cosfoc.com) · [GitHub Releases](https://github.com/hongfaqiu/rokbot/releases/latest) · [iOS TestFlight](https://testflight.apple.com/join/fkxkCeAz) · [Cloudflare R2 OTA CDN](https://updates.rokbot.cosfoc.com/)
 
-### Option 1: Zero-Clone `npx rokbot` Full-Screen TUI (Easiest)
+### Option 1: Zero-Clone `npx rokbot` TUI (Recommended)
 
 ```bash
-# Open the interactive terminal GUI (Node.js >= 20, zero runtime deps)
-npx rokbot
-
-# Or initialize & start a specific mode in one command:
-# 1) Host Machine mode (no Docker — great for Mac mini / workstations)
-npx rokbot init --mode native --box-mode host --start
-
-# 2) Ultra-light No-Box mode (great for 1C512M–1G VPS)
-npx rokbot init --mode native --box-mode none --start
-
-# 3) Full Container Box mode via Docker (recommended for 2C4G+ servers)
-npx rokbot init --mode docker --box-mode local --start
+npx rokbot                                               # Interactive full-screen TUI
+npx rokbot init --mode native --box-mode host --start    # Host Machine (no Docker)
+npx rokbot init --mode native --box-mode none --start    # Ultra-light No-Box (1C/512M–1G)
+npx rokbot init --mode docker --box-mode local --start   # Full Container Box via Docker
 ```
 
 ### Option 2: Docker Compose (Host + Box)
 
 ```bash
-cd box
-docker compose up -d --build
+cd box && docker compose up -d --build
 ```
 
-Default endpoints:
-- **Host Web UI & API**: `http://127.0.0.1:18990` (Workspace `/web/`, Admin Console `/admin/`)
-- **Box Exec / Window**: `127.0.0.1:13370` / `127.0.0.1:13390`
-- **Box noVNC**: `127.0.0.1:16080` / `127.0.0.1:16081`
+Default Web UI & Admin Console: `http://127.0.0.1:18990` (`/web/`, `/admin/`). Upgrading from a legacy Docker Host or archive? See [docs/MIGRATION.md](docs/MIGRATION.md).
 
-See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for environment variables, remote Box registration, Tailcat remote access, and backups.
-
-### Option 3: Local Source Development & Mobile Builds
-
-Requirements: **Node.js ≥ 24.22.1**, **pnpm ≥ 12.16.1**
-
-```bash
-pnpm install
-pnpm --filter @rokbot/protocol build && pnpm --filter @rokbot/protocol test
-pnpm --filter @rokbot/design-tokens build
-pnpm --filter @rokbot/host build && pnpm --filter @rokbot/host test
-pnpm --filter @rokbot/web-ui build && pnpm --filter @rokbot/web-ui test
-pnpm --filter @rokbot/desktop build && pnpm --filter @rokbot/desktop test
-```
-
-- **Android**: `cd android && ./gradlew :app:testDebugUnitTest` (release APK: `:app:assembleRelease`)
-- **iOS**: Open `ios/` with Xcode or run `swift test`
-
-Full packaging and code-signing instructions live in [docs/CLIENTS.md](docs/CLIENTS.md).
+For ports, env vars, Tailcat, and remote Box setup see [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md); for building from source and client signing see [docs/CLIENTS.md](docs/CLIENTS.md).
 
 ---
 
 ## Documentation
 
-- [Architecture Overview](docs/ARCHITECTURE.md)
-- [Deployment & Operations Guide (4 Modes)](docs/DEPLOYMENT.md)
-- [Cross-Platform Client Builds & Signing](docs/CLIENTS.md)
-- [Plugin System & Developer Guide](docs/PLUGINS.md)
+- [Architecture Overview](docs/ARCHITECTURE.md) · [Deployment & Operations (4 Modes)](docs/DEPLOYMENT.md) · [Legacy Migration Guide](docs/MIGRATION.md)
+- [Client Builds & Signing](docs/CLIENTS.md) · [Plugin System & Developer Guide](docs/PLUGINS.md)
 - [API Contract](spec/API_CONTRACT.md) · [UX Specification](spec/UX_SPEC.md)
 - [Security Policy](SECURITY.md) · [Contributing](CONTRIBUTING.md)
 
@@ -248,6 +148,12 @@ Full packaging and code-signing instructions live in [docs/CLIENTS.md](docs/CLIE
 
 Copyright © 2026 RokBot contributors.
 
-Licensed under the **[GNU AGPL-3.0-or-later + No Claude Exclusion Rider](LICENSE)** (`LicenseRef-AGPL-3.0-or-later-NoClaude`, [GNU AGPLv3](https://www.gnu.org/licenses/agpl-3.0.en.html)). You are free to use, self-host, modify, and share RokBot (including internal team and business self-hosting); distributed or network-hosted modifications must disclose source code under the same terms, including the No Claude Exclusion Rider. Alternative commercial licenses (without AGPL copyleft obligations, e.g. for closed-source integration or white-label distribution) are available separately — contact the copyright holder via the repository page.
+Licensed under **[GNU AGPL-3.0-or-later + No Claude Exclusion Rider](LICENSE)** (`LicenseRef-AGPL-3.0-or-later-NoClaude`, [GNU AGPLv3](https://www.gnu.org/licenses/agpl-3.0.en.html)). Free to use, self-host (including team and business internal use), modify, and share; distributed or network-hosted modifications must disclose source under the same terms, including the No Claude Exclusion Rider. Commercial licenses without AGPL copyleft obligations are available separately via the repository page.
 
-> **Branch note:** The current `main` branch code is 100% self-developed and licensed as above. The archived `legacy-main` branch retains its original historical license.
+> **Branch note:** `main` is 100% self-developed under the license above. The archived `legacy-main` branch retains its original historical license.
+
+---
+
+## Friends & Community
+
+- [**LINUX DO**](https://linux.do) — A vibrant developer & open-source tech community

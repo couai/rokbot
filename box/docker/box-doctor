@@ -17,11 +17,27 @@ elif [[ -f /etc/timezone ]]; then
   tz="$(cat /etc/timezone 2>/dev/null || echo UTC)"
 fi
 
+mid_valid="false"
+if [[ -f /etc/machine-id ]]; then
+  etc_mid="$(tr -d ' \r\n' < /etc/machine-id 2>/dev/null || true)"
+  if [[ "${etc_mid}" =~ ^[0-9a-f]{32}$ ]]; then
+    if [[ -f /var/lib/dbus/machine-id ]]; then
+      dbus_mid="$(tr -d ' \r\n' < /var/lib/dbus/machine-id 2>/dev/null || true)"
+      if [[ "${dbus_mid}" == "${etc_mid}" ]]; then
+        mid_valid="true"
+      fi
+    else
+      mid_valid="true"
+    fi
+  fi
+fi
+
 cat <<JSON
 {
   "ok": ${x_ok},
   "display": "${disp}",
   "timezone": "${tz}",
+  "machineIdValid": ${mid_valid},
   "binaries": {
     "chromium": $(has_bin chromium),
     "xdotool": $(has_bin xdotool),
@@ -29,7 +45,12 @@ cat <<JSON
     "ffmpeg": $(has_bin ffmpeg),
     "scrot": $(has_bin scrot),
     "openbox": $(has_bin openbox),
-    "websockify": $(has_bin websockify)
+    "websockify": $(has_bin websockify),
+    "soffice": $(has_bin soffice),
+    "pdftoppm": $(has_bin pdftoppm),
+    "pdftotext": $(has_bin pdftotext),
+    "rokbot-office": $(has_bin rokbot-office),
+    "rokbot-stealth": $(has_bin rokbot-stealth)
   }
 }
 JSON

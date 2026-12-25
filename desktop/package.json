@@ -1,7 +1,7 @@
 {
   "name": "@rokbot/desktop",
   "productName": "RokBot",
-  "version": "0.1.25",
+  "version": "0.1.29",
   "private": true,
   "description": "Cleanroom RokBot desktop app (Electron) for macOS, Windows and Linux",
   "license": "SEE LICENSE IN LICENSE",

@@ -9,6 +9,7 @@ import { badRequest, HttpError } from '../util/http.js';
 import { sha256Hex, uuid } from '../util/ids.js';
 import { extractTarFileToDir } from '../util/tar.js';
 import { parseZipBuffer } from '../util/zip.js';
+import { normalizeTaskStatus } from '../storage/db.js';
 import type { AdminDeps } from './admin-routes.js';
 import { mimeForFilename, validateFilename } from './attachments.js';
 import { clearExternalServiceConfigCache } from './external-services.js';
@@ -85,6 +86,11 @@ export interface LegacyAgentEntry {
   transcriptEntries?: LegacyTranscriptEntry[];
   automations?: Array<Record<string, unknown>>;
   attachments?: LegacyAttachmentItem[];
+  assets?: LegacyAttachmentItem[];
+  tasks?: Array<Record<string, unknown>>;
+  voiceCalls?: Array<Record<string, unknown>>;
+  createdAtMs?: number;
+  lastActivityAtMs?: number;
 }
 
 export interface LegacyUserEntry {
@@ -119,6 +125,9 @@ export interface LegacyHostMigrationBundle {
   proactive: Record<string, Record<string, unknown>>;
   settings: Record<string, unknown>;
   usage: Array<Record<string, unknown>>;
+  devices?: Array<Record<string, unknown>>;
+  userProfiles?: Record<string, Record<string, unknown>>;
+  suggestionHabits?: Record<string, unknown>;
   warnings: string[];
 }
 
@@ -179,6 +188,9 @@ export interface LegacyMigrationImportOptions {
   apiKeyOverrides?: Record<string, string>;
   pauseImportedAutomations?: boolean;
   selectedBotIds?: string[];
+  preservePrimaryPassword?: boolean;
+  includeDevices?: boolean;
+  rewriteDockerInternalHost?: boolean;
 }
 
 export interface LegacyMigrationImportResult {
@@ -194,9 +206,14 @@ export interface LegacyMigrationImportResult {
     transcripts: number;
     memories: number;
     attachments: number;
+    assets: number;
     avatars: number;
     skills: number;
     automations: number;
+    tasks: number;
+    voiceCalls: number;
+    devices: number;
+    suggestionHabits: number;
     connectors: number;
     autoApproveRules: number;
     webhooks: number;
@@ -494,6 +511,102 @@ function readMemoryDir(memoryDir: string): string {
   return parts.join('\n\n').trim();
 }
 
+function parseLegacyKvValue(raw: string): unknown {
+  try {
+    return JSON.parse(raw);
+  } catch {
+    if (/^[0-9a-f]+$/i.test(raw) && raw.length >= 2 && raw.length % 2 === 0) {
+      try {
+        return JSON.parse(Buffer.from(raw, 'hex').toString('utf8'));
+      } catch {
+        // fall through to raw string
+      }
+    }
+    return raw;
+  }
+}
+
+function isLegacyBlankDraftAgent(input: {
+  agentId: string;
+  isGroup: boolean;
+  transcriptCount: number;
+  automationsCount: number;
+  attachmentsCount: number;
+  assetsCount: number;
+  tasksCount: number;
+  voiceCallsCount: number;
+  memory: string;
+  instructions: string;
+  hasAvatar: boolean;
+  referencedAgentIds: Set<string>;
+  profile: Record<string, unknown>;
+  kvMeta: Record<string, unknown>;
+}): boolean {
+  if (input.isGroup) return false;
+  if (
+    input.transcriptCount > 0 ||
+    input.automationsCount > 0 ||
+    input.attachmentsCount > 0 ||
+    input.assetsCount > 0 ||
+    input.tasksCount > 0 ||
+    input.voiceCallsCount > 0
+  ) {
+    return false;
+  }
+  if (input.memory.trim() || input.instructions.trim() || input.hasAvatar) return false;
+  if (input.referencedAgentIds.has(input.agentId)) return false;
+  const description = typeof input.profile.description === 'string' ? input.profile.description.trim() : '';
+  const title = typeof input.profile.title === 'string' ? input.profile.title.trim() : '';
+  if (description || title) return false;
+  const namedBy = typeof input.profile.namedBy === 'string' ? input.profile.namedBy : '';
+  if (namedBy === 'user') return false;
+  const rawName =
+    typeof input.profile.name === 'string'
+      ? input.profile.name
+      : typeof input.kvMeta.name === 'string'
+        ? input.kvMeta.name
+        : '';
+  const name = rawName.trim();
+  return name === '' || name === 'New Agent' || name === 'New Bot';
+}
+
+function normalizeLegacySuggestionsSettings(raw: Record<string, unknown>): {
+  enabled: boolean;
+  aiEnabled: boolean;
+  completionEnabled: boolean;
+  learningEnabled: boolean;
+  localCompletionEnabled: boolean;
+  quickPhrases: Array<{ id: string; text: string }>;
+  updatedAt: string;
+} {
+  const seen = new Set<string>();
+  const quickPhrases: Array<{ id: string; text: string }> = [];
+  if (Array.isArray(raw.quickPhrases)) {
+    for (const item of raw.quickPhrases) {
+      const rawText = typeof item === 'string' ? item : isPlainObject(item) ? item.text : undefined;
+      if (typeof rawText !== 'string') continue;
+      const text = rawText.replace(/\s+/g, ' ').trim();
+      if (!text || text.length > 200) continue;
+      const key = text.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const rawId = isPlainObject(item) && typeof item.id === 'string' ? item.id.trim() : '';
+      const id = rawId && /^[A-Za-z0-9_-]{1,64}$/.test(rawId) ? rawId : `p_${uuid().slice(0, 12)}`;
+      quickPhrases.push({ id, text });
+      if (quickPhrases.length >= 50) break;
+    }
+  }
+  return {
+    enabled: raw.enabled !== false,
+    aiEnabled: raw.aiEnabled !== false,
+    completionEnabled: raw.completionEnabled !== false,
+    learningEnabled: raw.learningEnabled !== false,
+    localCompletionEnabled: raw.localCompletionEnabled !== false,
+    quickPhrases,
+    updatedAt: typeof raw.updatedAt === 'string' && raw.updatedAt.trim() ? raw.updatedAt.trim() : new Date().toISOString(),
+  };
+}
+
 function readLegacyAgentStoreDb(
   agentDir: string,
   warnings: string[],
@@ -517,11 +630,7 @@ function readLegacyAgentStoreDb(
       const rows = db.prepare('SELECT key, value FROM kv').all() as Array<{ key: string; value: string }>;
       for (const row of rows) {
         if (!wanted.has(row.key)) continue;
-        try {
-          kv[row.key] = JSON.parse(row.value);
-        } catch {
-          kv[row.key] = row.value;
-        }
+        kv[row.key] = parseLegacyKvValue(row.value);
       }
     } catch {
       // kv table absent
@@ -607,8 +716,28 @@ function emptyBundle(sourceKind: LegacyMigrationSourceKind): LegacyHostMigration
     proactive: {},
     settings: {},
     usage: [],
+    devices: [],
+    userProfiles: {},
+    suggestionHabits: {},
     warnings: [],
   };
+}
+
+function rewriteDockerInternalUrls<T>(value: T): T {
+  if (typeof value === 'string') {
+    return value.replace(/^(https?:\/\/)host\.docker\.internal:/i, '$1127.0.0.1:') as unknown as T;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => rewriteDockerInternalUrls(item)) as unknown as T;
+  }
+  if (isPlainObject(value)) {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value)) {
+      out[k] = rewriteDockerInternalUrls(v);
+    }
+    return out as T;
+  }
+  return value;
 }
 
 /**
@@ -728,23 +857,62 @@ export async function parseLegacyDataDirectory(
       });
       bundle.includesCredentials = true;
     }
+    const rawDevices = Array.isArray(authObj.devices) ? authObj.devices : [];
+    const devices: Array<Record<string, unknown>> = [];
+    for (const d of rawDevices) {
+      if (!isPlainObject(d)) continue;
+      if (d.revokedAt) continue;
+      if (typeof d.hash !== 'string' || !d.hash.trim()) continue;
+      devices.push(d);
+    }
+    bundle.devices = devices;
   }
 
-  // 4. tenants.json for agent ownership
-  const ownerByAgent = new Map<string, string>();
-  const tenantsObj =
-    safeReadJson(path.join(hostDataDir, 'tenants.json')) ??
-    safeReadJson(path.join(dataDir, 'tenants.json'));
-  if (isPlainObject(tenantsObj)) {
-    for (const key of ['agentOwners', 'owners', 'agents']) {
-      const m = tenantsObj[key];
-      if (!isPlainObject(m)) continue;
-      for (const [aid, owner] of Object.entries(m)) {
-        if (typeof owner === 'string' && owner.trim()) ownerByAgent.set(aid, owner.trim());
-        else if (isPlainObject(owner) && typeof owner.userId === 'string') ownerByAgent.set(aid, owner.userId);
-      }
+  // 3b. User profiles (user-profile.json + tenants/<uid>/profile.json)
+  const userProfiles: Record<string, Record<string, unknown>> = {};
+  const rootUserProfile = safeReadJson(path.join(dataDir, 'user-profile.json'));
+  if (isPlainObject(rootUserProfile)) {
+    userProfiles.default = rootUserProfile;
+  }
+  const tenantsProfileRoot = path.join(dataDir, 'tenants');
+  if (fs.existsSync(tenantsProfileRoot) && fs.statSync(tenantsProfileRoot).isDirectory()) {
+    for (const tenantName of fs.readdirSync(tenantsProfileRoot)) {
+      const tp = safeReadJson(path.join(tenantsProfileRoot, tenantName, 'profile.json'));
+      if (isPlainObject(tp)) userProfiles[tenantName] = tp;
     }
   }
+  bundle.userProfiles = userProfiles;
+
+  // 4. tenants.json & tenants/bot-owners.json for agent ownership
+  const ownerByAgent = new Map<string, string>();
+  const applyOwnerMap = (obj: unknown) => {
+    if (!isPlainObject(obj)) return;
+    for (const key of ['botOwners', 'agentOwners', 'owners', 'agents']) {
+      const m = obj[key];
+      if (!isPlainObject(m)) continue;
+      for (const [aid, owner] of Object.entries(m)) {
+        if (typeof owner === 'string' && owner.trim()) {
+          ownerByAgent.set(aid, owner.trim());
+        } else if (isPlainObject(owner)) {
+          const oid =
+            typeof owner.ownerId === 'string' && owner.ownerId.trim()
+              ? owner.ownerId.trim()
+              : typeof owner.userId === 'string' && owner.userId.trim()
+                ? owner.userId.trim()
+                : '';
+          if (oid) ownerByAgent.set(aid, oid);
+        }
+      }
+    }
+  };
+  const tenantsObj =
+    safeReadJson(path.join(dataDir, 'tenants.json')) ??
+    safeReadJson(path.join(hostDataDir, 'tenants.json'));
+  applyOwnerMap(tenantsObj);
+  const tenantsObjAlt = safeReadJson(path.join(hostDataDir, 'tenants.json'));
+  if (tenantsObjAlt && tenantsObjAlt !== tenantsObj) applyOwnerMap(tenantsObjAlt);
+  const botOwnersObj = safeReadJson(path.join(hostDataDir, 'tenants', 'bot-owners.json'));
+  applyOwnerMap(botOwnersObj);
 
   // 5. user-memory
   const primaryMem = [
@@ -763,7 +931,27 @@ export async function parseLegacyDataDirectory(
     }
   }
 
+  // Pre-load host-data/settings.json so blank-draft filtering never skips pinned/sectioned agents.
+  const hostDataSettings = safeReadJson(path.join(hostDataDir, 'settings.json'));
+  const referencedAgentIds = new Set<string>();
+  if (isPlainObject(hostDataSettings)) {
+    if (Array.isArray(hostDataSettings.pinnedAgentIds)) {
+      for (const id of hostDataSettings.pinnedAgentIds) {
+        if (typeof id === 'string' && id.trim()) referencedAgentIds.add(id.trim());
+      }
+    }
+    if (Array.isArray(hostDataSettings.sidebarSections)) {
+      for (const sec of hostDataSettings.sidebarSections) {
+        if (!isPlainObject(sec) || !Array.isArray(sec.agentIds)) continue;
+        for (const id of sec.agentIds) {
+          if (typeof id === 'string' && id.trim()) referencedAgentIds.add(id.trim());
+        }
+      }
+    }
+  }
+
   // 6. agents/*
+  let skippedBlankDrafts = 0;
   const agentsRoot = path.join(hostDataDir, 'agents');
   if (fs.existsSync(agentsRoot) && fs.statSync(agentsRoot).isDirectory()) {
     for (const agentId of fs.readdirSync(agentsRoot).sort()) {
@@ -793,13 +981,31 @@ export async function parseLegacyDataDirectory(
       const automations: Array<Record<string, unknown>> = [];
       const autoDir = path.join(agentDir, 'automations');
       if (fs.existsSync(autoDir) && fs.statSync(autoDir).isDirectory()) {
-        for (const f of fs.readdirSync(autoDir).filter((n) => n.endsWith('.json')).sort()) {
-          const parsed = safeReadJson(path.join(autoDir, f));
-          if (isPlainObject(parsed)) automations.push(parsed);
+        for (const entryName of fs.readdirSync(autoDir).sort()) {
+          const entryPath = path.join(autoDir, entryName);
+          let entryStat: fs.Stats;
+          try {
+            entryStat = fs.lstatSync(entryPath);
+          } catch {
+            continue;
+          }
+          if (entryStat.isSymbolicLink()) continue;
+          if (entryStat.isFile() && entryName.endsWith('.json')) {
+            const parsed = safeReadJson(entryPath);
+            if (isPlainObject(parsed)) {
+              automations.push({ slug: entryName.replace(/\.json$/i, ''), ...parsed });
+            }
+          } else if (entryStat.isDirectory()) {
+            const nestedAuto = safeReadJson(path.join(entryPath, 'automation.json'));
+            if (isPlainObject(nestedAuto)) {
+              automations.push({ slug: entryName, ...nestedAuto });
+            }
+          }
         }
       }
 
       const attachments: LegacyAttachmentItem[] = [];
+      const assets: LegacyAttachmentItem[] = [];
       if (includeAttachments) {
         const attDir = path.join(agentDir, 'attachments');
         if (fs.existsSync(attDir) && fs.statSync(attDir).isDirectory()) {
@@ -819,13 +1025,130 @@ export async function parseLegacyDataDirectory(
             }
           }
         }
+        const assetDir = path.join(agentDir, 'assets');
+        if (fs.existsSync(assetDir) && fs.statSync(assetDir).isDirectory()) {
+          for (const fname of fs.readdirSync(assetDir).sort()) {
+            const full = path.join(assetDir, fname);
+            try {
+              const lst = fs.lstatSync(full);
+              if (!lst.isFile() || lst.isSymbolicLink()) continue;
+              assets.push({
+                name: fname,
+                sizeBytes: lst.size,
+                mimeType: mimeForFilename(fname),
+                localPath: full,
+              });
+            } catch {
+              // ignore
+            }
+          }
+        }
+      }
+
+      const groupJson = safeReadJson(path.join(agentDir, 'group.json'));
+      const isGroup = isPlainObject(groupJson) && Array.isArray(groupJson.memberIds);
+      const groupMemberIds = isGroup
+        ? (groupJson.memberIds as unknown[]).map((m) => String(m).trim()).filter(Boolean)
+        : undefined;
+
+      const trackedTasksObj = safeReadJson(path.join(agentDir, 'tracked-tasks.json'));
+      const tasks: Array<Record<string, unknown>> =
+        isPlainObject(trackedTasksObj) && Array.isArray(trackedTasksObj.tasks)
+          ? trackedTasksObj.tasks.filter(isPlainObject)
+          : [];
+
+      const voiceCalls: Array<Record<string, unknown>> = [];
+      const vcDir = path.join(agentDir, 'voice-calls');
+      if (fs.existsSync(vcDir) && fs.statSync(vcDir).isDirectory()) {
+        for (const fname of fs.readdirSync(vcDir).filter((n) => n.endsWith('.json')).sort()) {
+          const parsed = safeReadJson(path.join(vcDir, fname));
+          if (isPlainObject(parsed)) voiceCalls.push(parsed);
+        }
+      }
+
+      let minTs = Number.POSITIVE_INFINITY;
+      let maxTs = 0;
+      for (const te of sqliteData.transcriptEntries) {
+        const inner = isPlainObject(te.entry) ? te.entry : te;
+        const ts =
+          typeof inner.timestampMs === 'number' && Number.isFinite(inner.timestampMs)
+            ? inner.timestampMs
+            : typeof inner.createdAtMs === 'number' && Number.isFinite(inner.createdAtMs)
+              ? inner.createdAtMs
+              : 0;
+        if (ts > 0) {
+          if (ts < minTs) minTs = ts;
+          if (ts > maxTs) maxTs = ts;
+        }
       }
 
       const kvMeta = isPlainObject(sqliteData.kv.metadata) ? sqliteData.kv.metadata : {};
+      const profileObjForCheck = isPlainObject(profileJson) ? profileJson : {};
+      if (
+        isLegacyBlankDraftAgent({
+          agentId,
+          isGroup,
+          transcriptCount: sqliteData.transcriptEntries.length,
+          automationsCount: automations.length,
+          attachmentsCount: attachments.length,
+          assetsCount: assets.length,
+          tasksCount: tasks.length,
+          voiceCallsCount: voiceCalls.length,
+          memory,
+          instructions,
+          hasAvatar: Boolean(avatarImage),
+          referencedAgentIds,
+          profile: profileObjForCheck,
+          kvMeta,
+        })
+      ) {
+        skippedBlankDrafts += 1;
+        continue;
+      }
+
+      const metaCreatedMs =
+        typeof kvMeta.createdAtMs === 'number' && Number.isFinite(kvMeta.createdAtMs) && kvMeta.createdAtMs > 0
+          ? Math.floor(kvMeta.createdAtMs)
+          : typeof kvMeta.createdAt === 'number' && Number.isFinite(kvMeta.createdAt) && kvMeta.createdAt > 0
+            ? Math.floor(kvMeta.createdAt)
+            : typeof kvMeta.createdAt === 'string'
+              ? Date.parse(kvMeta.createdAt) || 0
+              : 0;
+      const unreadObj = isPlainObject(sqliteData.kv.unreadState) ? sqliteData.kv.unreadState : {};
+      const unreadTs =
+        typeof unreadObj.lastActivityAt === 'number' && Number.isFinite(unreadObj.lastActivityAt) && unreadObj.lastActivityAt > 0
+          ? Math.floor(unreadObj.lastActivityAt)
+          : typeof unreadObj.lastViewedAt === 'number' && Number.isFinite(unreadObj.lastViewedAt) && unreadObj.lastViewedAt > 0
+            ? Math.floor(unreadObj.lastViewedAt)
+            : 0;
+      let storeMtimeMs = 0;
+      if (metaCreatedMs <= 0 && unreadTs <= 0) {
+        try {
+          const storePath = path.join(agentDir, 'store.db');
+          if (fs.existsSync(storePath)) {
+            const mt = Math.floor(fs.statSync(storePath).mtimeMs);
+            if (Number.isFinite(mt) && mt > 0) storeMtimeMs = mt;
+          }
+        } catch {
+          // ignore
+        }
+      }
+      const createdAtMs =
+        Number.isFinite(minTs) && minTs > 0
+          ? minTs
+          : metaCreatedMs > 0
+            ? metaCreatedMs
+            : unreadTs > 0
+              ? unreadTs
+              : storeMtimeMs > 0
+                ? storeMtimeMs
+                : undefined;
+      const lastActivityAtMs = maxTs > 0 ? maxTs : createdAtMs;
+
       bundle.agents.push({
         id: agentId,
         ownerUserId: ownerByAgent.get(agentId) ?? 'default',
-        profile: isPlainObject(profileJson) ? profileJson : {},
+        profile: profileObjForCheck,
         settings: isPlainObject(settingsJson) ? settingsJson : {},
         metadata: kvMeta,
         origin: typeof sqliteData.kv.origin === 'string' ? sqliteData.kv.origin : 'user',
@@ -833,10 +1156,19 @@ export async function parseLegacyDataDirectory(
         instructions,
         memory,
         avatarImage,
+        ...(isGroup ? { isGroup: true, groupMemberIds } : {}),
         transcriptEntries: sqliteData.transcriptEntries,
         automations,
         attachments,
+        assets,
+        tasks,
+        voiceCalls,
+        ...(createdAtMs ? { createdAtMs } : {}),
+        ...(lastActivityAtMs ? { lastActivityAtMs } : {}),
       });
+    }
+    if (skippedBlankDrafts > 0) {
+      bundle.warnings.push(`已跳过 ${skippedBlankDrafts} 个旧版空白草稿 Bot（无对话记录且未命名）`);
     }
   }
 
@@ -870,6 +1202,25 @@ export async function parseLegacyDataDirectory(
           content,
           enabled: true,
           source: 'managed',
+        });
+      }
+    }
+  }
+  const workflowsDir = path.join(hostDataDir, 'workflows');
+  if (fs.existsSync(workflowsDir) && fs.statSync(workflowsDir).isDirectory()) {
+    for (const dirName of fs.readdirSync(workflowsDir).sort()) {
+      const skillMd = path.join(workflowsDir, dirName, 'SKILL.md');
+      if (!fs.existsSync(skillMd)) continue;
+      const content = safeReadText(skillMd);
+      if (!content.trim()) continue;
+      if (!bundle.skills.some((s) => s.id === dirName || s.name === dirName)) {
+        bundle.skills.push({
+          id: dirName,
+          name: dirName,
+          description: '',
+          content,
+          enabled: true,
+          source: 'workflow',
         });
       }
     }
@@ -967,10 +1318,12 @@ export async function parseLegacyDataDirectory(
       if (!fs.statSync(cdir).isDirectory()) continue;
       const meta = safeReadJson(path.join(cdir, 'meta.json'));
       if (!isPlainObject(meta)) continue;
+      const bundleJs = safeReadText(path.join(cdir, 'bundle.js'));
       bundle.canvases.push({
         ...meta,
-        sourceTsx: safeReadText(path.join(cdir, 'source.tsx')),
+        sourceTsx: safeReadText(path.join(cdir, 'source.canvas.tsx')) || safeReadText(path.join(cdir, 'source.tsx')),
         html: safeReadText(path.join(cdir, 'index.html')) || safeReadText(path.join(cdir, 'bundle.html')),
+        ...(bundleJs ? { bundleJs } : {}),
       });
     }
   }
@@ -990,7 +1343,9 @@ export async function parseLegacyDataDirectory(
   const settings: Record<string, unknown> = {};
   const profileObj = safeReadJson(path.join(dataDir, 'profile.json'));
   if (profileObj) settings.profile = profileObj;
-  const harnessObj = safeReadJson(path.join(dataDir, 'harness.json'));
+  const harnessObj =
+    safeReadJson(path.join(dataDir, 'harness-settings.json')) ??
+    safeReadJson(path.join(dataDir, 'harness.json'));
   if (harnessObj) settings.harness = harnessObj;
   const notifObj = safeReadJson(path.join(dataDir, 'notification-settings.json'));
   if (notifObj) settings.notificationSettings = notifObj;
@@ -1000,9 +1355,19 @@ export async function parseLegacyDataDirectory(
   if (suggObj) settings.suggestions = suggObj;
   const promptCat = safeReadJson(path.join(dataDir, 'prompt-catalog.json'));
   if (promptCat) settings.prompts = isPlainObject(promptCat) && promptCat.entries ? promptCat.entries : promptCat;
-  const hostDataSettings = safeReadJson(path.join(hostDataDir, 'settings.json'));
   if (hostDataSettings) settings.hostDataSettings = hostDataSettings;
+  const agentSectionsObj = safeReadJson(path.join(dataDir, 'agent-sections.json'));
+  if (agentSectionsObj) settings.agentSections = agentSectionsObj;
+  if (isPlainObject(tenantsObj) && isPlainObject(tenantsObj.userSettings)) {
+    settings.tenantUserSettings = tenantsObj.userSettings;
+  }
   bundle.settings = settings;
+
+  // 13b. suggestions-habits.json
+  const habitsObj = safeReadJson(path.join(dataDir, 'suggestions-habits.json'));
+  if (isPlainObject(habitsObj)) {
+    bundle.suggestionHabits = habitsObj;
+  }
 
   // 14. Optional usage/*.jsonl
   if (includeUsage) {
@@ -1020,7 +1385,7 @@ export async function parseLegacyDataDirectory(
           }
         }
       }
-      if (bundle.usage.length > 50_000) bundle.usage.splice(0, bundle.usage.length - 50_000);
+      if (bundle.usage.length > 300_000) bundle.usage.splice(0, bundle.usage.length - 300_000);
     }
   }
 
@@ -1649,13 +2014,22 @@ function normalizeLegacyTranscriptEntry(raw: LegacyTranscriptEntry, fallbackTs: 
 
   if (kind === 'send-message') {
     const msgObj = isPlainObject(inner.message) ? inner.message : {};
-    const content = typeof msgObj.content === 'string' ? msgObj.content : String(inner.content ?? '');
+    const msgType = typeof msgObj.type === 'string' ? msgObj.type.trim().toLowerCase() : '';
+    if (!msgType || msgType === 'text') {
+      const content = typeof msgObj.content === 'string' ? msgObj.content : String(inner.content ?? '');
+      return {
+        ...inner,
+        id,
+        kind: 'message',
+        role: 'assistant',
+        content,
+        timestampMs,
+      };
+    }
     return {
       ...inner,
       id,
-      kind: 'message',
-      role: 'assistant',
-      content,
+      kind: 'send-message',
       timestampMs,
     };
   }
@@ -1667,13 +2041,21 @@ function normalizeLegacyTranscriptEntry(raw: LegacyTranscriptEntry, fallbackTs: 
   };
 }
 
-function rewriteLegacyAttachmentPaths(entry: Record<string, unknown>, pathMap: Map<string, string>): Record<string, unknown> {
-  if (pathMap.size === 0) return entry;
+function rewriteLegacyAttachmentPaths(
+  entry: Record<string, unknown>,
+  pathMap: Map<string, string>,
+  assetPathMap: Map<string, string> = new Map(),
+): Record<string, unknown> {
+  if (pathMap.size === 0 && assetPathMap.size === 0) return entry;
   let serialized = JSON.stringify(entry);
   for (const [legacyFileName, newAbsPath] of pathMap.entries()) {
-    // Replace typical legacy container paths ending in /attachments/<name>
     const escaped = legacyFileName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const re = new RegExp(`(?:/data/runtime/host-data)?/agents/[^/"'\\\\]+/attachments/${escaped}`, 'g');
+    serialized = serialized.replace(re, newAbsPath.replace(/\\/g, '\\\\'));
+  }
+  for (const [legacyFileName, newAbsPath] of assetPathMap.entries()) {
+    const escaped = legacyFileName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp(`(?:/data/runtime/host-data)?/agents/[^/"'\\\\]+/assets/${escaped}`, 'g');
     serialized = serialized.replace(re, newAbsPath.replace(/\\/g, '\\\\'));
   }
   try {
@@ -1712,9 +2094,14 @@ export function importLegacyHostBundle(
     transcripts: 0,
     memories: 0,
     attachments: 0,
+    assets: 0,
     avatars: 0,
     skills: 0,
     automations: 0,
+    tasks: 0,
+    voiceCalls: 0,
+    devices: 0,
+    suggestionHabits: 0,
     connectors: 0,
     autoApproveRules: 0,
     webhooks: 0,
@@ -1738,14 +2125,16 @@ export function importLegacyHostBundle(
 
       const providers = bundle.modelRouting.providers.map((p) => {
         const overrideKey = overrides[p.id] ?? overrides[p.name] ?? overrides[p.baseUrl] ?? '';
-        const prev = existingProvById.get(p.id) ?? existingProvByUrl.get(p.baseUrl.replace(/\/+$/, ''));
+        const baseUrl = opts.rewriteDockerInternalHost ? rewriteDockerInternalUrls(p.baseUrl) : p.baseUrl;
+        const prev = existingProvById.get(p.id) ?? existingProvByUrl.get(baseUrl.replace(/\/+$/, '')) ?? existingProvByUrl.get(p.baseUrl.replace(/\/+$/, ''));
         const apiKey = overrideKey.trim() || p.apiKey || (conflictStrategy === 'merge' ? prev?.apiKey : undefined);
         if (apiKey) restored.modelProvidersWithKeys += 1;
-        else if (p.baseUrl !== 'demo://local' && p.authType !== 'oauth') {
-          missingApiKeyProviders.push({ id: p.id, name: p.name, baseUrl: p.baseUrl });
+        else if (baseUrl !== 'demo://local' && p.authType !== 'oauth') {
+          missingApiKeyProviders.push({ id: p.id, name: p.name, baseUrl });
         }
         return {
           ...p,
+          baseUrl,
           apiFormat: normalizeApiFormat(p.apiFormat),
           ...(apiKey ? { apiKey } : {}),
         };
@@ -1803,7 +2192,8 @@ export function importLegacyHostBundle(
         bumpSkip('externalServices');
         continue;
       }
-      writePrivateJson(target, val);
+      const nextVal = opts.rewriteDockerInternalHost ? rewriteDockerInternalUrls(val) : val;
+      writePrivateJson(target, nextVal);
       restored.externalServices += 1;
     }
     clearExternalServiceConfigCache();
@@ -1816,6 +2206,12 @@ export function importLegacyHostBundle(
     for (const u of bundle.users) {
       if (u.isPrimary || u.id === 'default') {
         userIdMap.set(u.id, actorUserId);
+        if (opts.preservePrimaryPassword && u.passwordScrypt?.salt && u.passwordScrypt?.hash) {
+          const nextHash = `scrypt$n=32768$${u.passwordScrypt.salt}$${u.passwordScrypt.hash}`;
+          deps.db.db
+            .prepare('UPDATE users SET password_hash = ?, updated_at_ms = ? WHERE id = ?')
+            .run(nextHash, now, actorUserId);
+        }
         continue;
       }
       const existingById = deps.db.getUserById(u.id);
@@ -1848,6 +2244,79 @@ export function importLegacyHostBundle(
     }
   }
 
+  // 3b. User profiles (display_name + avatar_data_url)
+  if (wants('users') && bundle.userProfiles && isPlainObject(bundle.userProfiles)) {
+    for (const [oldUid, prof] of Object.entries(bundle.userProfiles)) {
+      if (!isPlainObject(prof)) continue;
+      const targetUid = userIdMap.get(oldUid) ?? (oldUid === 'default' ? actorUserId : null);
+      if (!targetUid) continue;
+      const curUser = deps.db.getUserById(targetUid);
+      if (!curUser) continue;
+      const displayName =
+        typeof prof.displayName === 'string' && prof.displayName.trim()
+          ? prof.displayName.trim().slice(0, 80)
+          : curUser.displayName;
+      const avatarDataUrl =
+        typeof prof.avatarDataUrl === 'string' && prof.avatarDataUrl.startsWith('data:image/')
+          ? prof.avatarDataUrl
+          : curUser.avatarDataUrl;
+      deps.db.db
+        .prepare('UPDATE users SET display_name = ?, avatar_data_url = ?, updated_at_ms = ? WHERE id = ?')
+        .run(displayName, avatarDataUrl, now, targetUid);
+    }
+  }
+
+  // 3c. Active paired devices (optional)
+  if (opts.includeDevices && Array.isArray(bundle.devices) && bundle.devices.length > 0) {
+    const insertDeviceStmt = deps.db.db.prepare(
+      `INSERT OR IGNORE INTO devices (
+         id, user_id, device_name, platform, client_kind, client_device_id,
+         bundle_id, app_version, token_hash, admin_trusted, push_capable,
+         push_config_json, revoked_at_ms, created_at_ms, last_seen_at_ms
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+    );
+    const txDevices = deps.db.db.transaction(() => {
+      for (const d of bundle.devices ?? []) {
+        if (!isPlainObject(d) || d.revokedAt) continue;
+        const tokenHash = typeof d.hash === 'string' ? d.hash.trim() : '';
+        if (!tokenHash) continue;
+        const id = typeof d.id === 'string' && d.id.trim() ? d.id.trim() : uuid();
+        const ownerId =
+          typeof d.userId === 'string' && userIdMap.has(d.userId)
+            ? userIdMap.get(d.userId)!
+            : actorUserId;
+        const ownerRow = deps.db.getUserById(ownerId);
+        const rawPlat = typeof d.platform === 'string' ? d.platform.toLowerCase() : 'desktop';
+        const platform = ['desktop', 'android', 'ios', 'web'].includes(rawPlat) ? rawPlat : 'desktop';
+        const clientKind = typeof d.clientKind === 'string' && d.clientKind.trim() ? d.clientKind.trim() : platform;
+        const clientDeviceId =
+          typeof d.clientDeviceId === 'string' && d.clientDeviceId.trim() ? d.clientDeviceId.trim() : id;
+        const deviceName =
+          typeof d.name === 'string' && d.name.trim() ? d.name.trim().slice(0, 80) : id;
+        const createdAtMs = typeof d.createdAt === 'string' ? Date.parse(d.createdAt) || now : now;
+        const lastSeenAtMs = typeof d.lastSeenAt === 'string' ? Date.parse(d.lastSeenAt) || createdAtMs : createdAtMs;
+        const res = insertDeviceStmt.run(
+          id,
+          ownerId,
+          deviceName,
+          platform,
+          clientKind,
+          clientDeviceId,
+          typeof d.bundleId === 'string' ? d.bundleId : '',
+          typeof d.appVersion === 'string' ? d.appVersion : '',
+          tokenHash,
+          ownerRow?.role === 'admin' ? 1 : 0,
+          d.pushCapable ? 1 : 0,
+          JSON.stringify(isPlainObject(d.pushConfig) ? d.pushConfig : { provider: 'none' }),
+          createdAtMs,
+          lastSeenAtMs,
+        );
+        if (res.changes > 0) restored.devices += 1;
+      }
+    });
+    txDevices();
+  }
+
   // 4. User memories
   if (wants('memories')) {
     for (const [oldUid, content] of Object.entries(bundle.userMemories)) {
@@ -1871,8 +2340,9 @@ export function importLegacyHostBundle(
     }
   }
 
-  // 5. Agents (+ avatars, memories, attachments, transcripts, automations)
+  // 5. Agents (+ avatars, memories, attachments, assets, transcripts, tasks, voiceCalls, automations)
   const importedAgentIds = new Map<string, string>();
+  const pendingGroupMembers: Array<{ groupId: string; memberIds: string[] }> = [];
   if (wants('agents') || wants('transcripts') || wants('attachments') || wants('memories') || wants('automations')) {
     for (const ag of bundle.agents) {
       if (selectedBots && !selectedBots.has(ag.id)) continue;
@@ -1887,6 +2357,19 @@ export function importLegacyHostBundle(
       const description = String(prof.description ?? meta.description ?? '');
       const instructions = ag.instructions ?? String(meta.instructions ?? '');
       const existing = deps.db.getAgentRecord(agentId);
+      const agentCreatedAtMs =
+        typeof ag.createdAtMs === 'number' && Number.isFinite(ag.createdAtMs) && ag.createdAtMs > 0
+          ? Math.floor(ag.createdAtMs)
+          : now;
+      const agentLastActivityAtMs =
+        typeof ag.lastActivityAtMs === 'number' && Number.isFinite(ag.lastActivityAtMs) && ag.lastActivityAtMs > 0
+          ? Math.floor(ag.lastActivityAtMs)
+          : agentCreatedAtMs;
+      const voiceObj = isPlainObject(sett.voice)
+        ? sett.voice
+        : typeof sett.voiceId === 'string' && sett.voiceId.trim()
+          ? { voiceId: sett.voiceId.trim() }
+          : {};
 
       if (wants('agents')) {
         if (!existing) {
@@ -1901,16 +2384,16 @@ export function importLegacyHostBundle(
               role: 'assistant',
               avatarPath: null,
               avatarVersion: 1,
-              avatarShape: typeof prof.avatarShape === 'string' ? prof.avatarShape : 'circle',
-              avatarColor: typeof prof.avatarColor === 'string' ? prof.avatarColor : 'blue',
+              avatarShape: typeof prof.avatarShape === 'string' && prof.avatarShape ? prof.avatarShape : 'circle',
+              avatarColor: typeof prof.avatarColor === 'string' && prof.avatarColor ? prof.avatarColor : 'blue',
               avatarStyle: parseAvatarStyle(prof.avatarStyle) ?? 'orb',
               isActive: false,
               isRunning: false,
               isComposingMessage: false,
               hasUnread: false,
               unreadCount: 0,
-              lastViewedAtMs: now,
-              lastActivityAtMs: now,
+              lastViewedAtMs: agentLastActivityAtMs,
+              lastActivityAtMs: agentLastActivityAtMs,
               awaitingUserResponse: null,
               activeProgress: null,
               notificationsEnabled: sett.notificationsEnabled !== false,
@@ -1918,11 +2401,11 @@ export function importLegacyHostBundle(
               isHiddenFromSidebar: Boolean(sett.hiddenFromSidebar ?? sett.isHiddenFromSidebar),
               origin: ag.origin || 'migration',
               isGroup: Boolean(ag.isGroup),
-              voice: isPlainObject(sett.voice) ? sett.voice : {},
-              createdAtMs: now,
-              updatedAtMs: now,
+              voice: voiceObj,
+              createdAtMs: agentCreatedAtMs,
+              updatedAtMs: agentLastActivityAtMs,
             },
-            ag.isGroup && Array.isArray(ag.groupMemberIds) ? ag.groupMemberIds : [],
+            [],
           );
           restored.agents += 1;
         } else if (conflictStrategy === 'overwrite' || conflictStrategy === 'merge') {
@@ -1931,15 +2414,18 @@ export function importLegacyHostBundle(
             title: conflictStrategy === 'overwrite' ? title : existing.title || title,
             description: conflictStrategy === 'overwrite' ? description : existing.description || description,
             instructions: conflictStrategy === 'overwrite' ? instructions : existing.instructions || instructions,
-            ...(typeof prof.avatarShape === 'string' ? { avatarShape: prof.avatarShape } : {}),
-            ...(typeof prof.avatarColor === 'string' ? { avatarColor: prof.avatarColor } : {}),
+            ...(typeof prof.avatarShape === 'string' && prof.avatarShape ? { avatarShape: prof.avatarShape } : {}),
+            ...(typeof prof.avatarColor === 'string' && prof.avatarColor ? { avatarColor: prof.avatarColor } : {}),
+            ...(ag.isGroup ? { isGroup: true } : {}),
+            ...(Object.keys(voiceObj).length > 0 ? { voice: voiceObj } : {}),
+            ...(ag.lastActivityAtMs ? { lastActivityAtMs: agentLastActivityAtMs } : {}),
           });
-          if (ag.isGroup && Array.isArray(ag.groupMemberIds)) {
-            deps.db.setGroupMembers(agentId, ag.groupMemberIds);
-          }
           restored.agents += 1;
         } else {
           bumpSkip('agents');
+        }
+        if (ag.isGroup && Array.isArray(ag.groupMemberIds) && ag.groupMemberIds.length > 0) {
+          pendingGroupMembers.push({ groupId: agentId, memberIds: ag.groupMemberIds });
         }
       }
 
@@ -2026,31 +2512,168 @@ export function importLegacyHostBundle(
         }
       }
 
-      // Transcript entries (dedupe by id)
-      if (wants('transcripts') && Array.isArray(ag.transcriptEntries)) {
-        for (const rawEntry of ag.transcriptEntries) {
-          const normalized = normalizeLegacyTranscriptEntry(rawEntry, now);
-          if (!normalized) continue;
-          const entryId = String(normalized.id);
-          if (deps.db.getTranscriptEntry(agentId, entryId)) {
-            bumpSkip('transcripts');
-            continue;
+      // Assets (copy directly without symlinks/hardlinks)
+      const assetPathMap = new Map<string, string>();
+      if (wants('attachments') && Array.isArray(ag.assets) && ag.assets.length > 0) {
+        const assetDir = path.join(deps.db.agentsDir, agentId, 'assets');
+        fs.mkdirSync(assetDir, { recursive: true });
+        for (const asset of ag.assets) {
+          try {
+            const safeName = validateFilename(asset.name);
+            const absPath = path.join(assetDir, safeName);
+            if (asset.inlineBase64) {
+              fs.writeFileSync(absPath, Buffer.from(asset.inlineBase64, 'base64'));
+            } else if (asset.localPath && fs.existsSync(asset.localPath)) {
+              const lst = fs.lstatSync(asset.localPath);
+              if (!lst.isFile() || lst.isSymbolicLink()) continue;
+              if (fs.existsSync(absPath) && conflictStrategy === 'skip') {
+                assetPathMap.set(asset.name, absPath);
+                bumpSkip('assets');
+                continue;
+              }
+              fs.copyFileSync(asset.localPath, absPath);
+            } else {
+              continue;
+            }
+            assetPathMap.set(asset.name, absPath);
+            restored.assets += 1;
+          } catch (err) {
+            warnings.push(`导入资产 ${agentId}/${asset.name} 失败: ${err instanceof Error ? err.message : String(err)}`);
           }
-          const rewritten = rewriteLegacyAttachmentPaths(normalized, attachmentPathMap);
-          deps.db.appendTranscriptEntry(agentId, rewritten as Parameters<typeof deps.db.appendTranscriptEntry>[1]);
-          restored.transcripts += 1;
         }
       }
 
-      // Agent automations
+      // Transcript entries (dedupe by id, batched in transaction)
+      if (wants('transcripts') && Array.isArray(ag.transcriptEntries) && ag.transcriptEntries.length > 0) {
+        const txTranscripts = deps.db.db.transaction(() => {
+          for (const rawEntry of ag.transcriptEntries ?? []) {
+            const normalized = normalizeLegacyTranscriptEntry(rawEntry, agentCreatedAtMs);
+            if (!normalized) continue;
+            const entryId = String(normalized.id);
+            if (deps.db.getTranscriptEntry(agentId, entryId)) {
+              bumpSkip('transcripts');
+              continue;
+            }
+            const rewritten = rewriteLegacyAttachmentPaths(normalized, attachmentPathMap, assetPathMap);
+            deps.db.appendTranscriptEntry(agentId, rewritten as Parameters<typeof deps.db.appendTranscriptEntry>[1]);
+            restored.transcripts += 1;
+          }
+        });
+        txTranscripts();
+      }
+
+      // Agent tracked tasks
+      if (Array.isArray(ag.tasks) && ag.tasks.length > 0) {
+        const insertTaskStmt = deps.db.db.prepare(
+          `INSERT OR IGNORE INTO agent_tasks (
+             id, agent_id, task_key, title, status, notes, done, read, pinned, kind, created_at_ms, updated_at_ms
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        );
+        const txTasks = deps.db.db.transaction(() => {
+          for (const t of ag.tasks ?? []) {
+            if (!isPlainObject(t)) continue;
+            const titleVal = String(t.title ?? '').trim();
+            if (!titleVal) continue;
+            const taskKey = typeof t.key === 'string' && t.key.trim() ? t.key.trim() : null;
+            const id =
+              typeof t.id === 'string' && t.id.trim()
+                ? t.id.trim()
+                : taskKey
+                  ? `${agentId}:${taskKey}`
+                  : uuid();
+            const status = normalizeTaskStatus(t.status, Boolean(t.done));
+            const done = status === 'done' || Boolean(t.done) ? 1 : 0;
+            const createdMs = typeof t.createdAtMs === 'number' ? t.createdAtMs : typeof t.createdAt === 'string' ? Date.parse(t.createdAt) || agentCreatedAtMs : agentCreatedAtMs;
+            const updatedMs = typeof t.updatedAtMs === 'number' ? t.updatedAtMs : typeof t.updatedAt === 'string' ? Date.parse(t.updatedAt) || createdMs : createdMs;
+            const res = insertTaskStmt.run(
+              id,
+              agentId,
+              taskKey,
+              titleVal,
+              status,
+              typeof t.notes === 'string' ? t.notes : '',
+              done,
+              t.read === false ? 0 : 1,
+              t.pinned ? 1 : 0,
+              typeof t.kind === 'string' && t.kind.trim() ? t.kind.trim() : 'task',
+              createdMs,
+              updatedMs,
+            );
+            if (res.changes > 0) restored.tasks += 1;
+          }
+        });
+        txTasks();
+      }
+
+      // Agent voice calls
+      if (Array.isArray(ag.voiceCalls) && ag.voiceCalls.length > 0) {
+        const insertCallStmt = deps.db.db.prepare(
+          `INSERT OR IGNORE INTO voice_calls (
+             id, agent_id, user_id, started_at_ms, ended_at_ms, duration_ms, status, turns_json, summary, receipt_entry_id, created_at_ms
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        );
+        const txCalls = deps.db.db.transaction(() => {
+          for (const vc of ag.voiceCalls ?? []) {
+            if (!isPlainObject(vc)) continue;
+            const id = typeof vc.callId === 'string' && vc.callId.trim() ? vc.callId.trim() : typeof vc.id === 'string' && vc.id.trim() ? vc.id.trim() : uuid();
+            const startedAtMs = typeof vc.startedAtMs === 'number' && Number.isFinite(vc.startedAtMs) ? Math.floor(vc.startedAtMs) : agentCreatedAtMs;
+            const endedAtMs = typeof vc.endedAtMs === 'number' && Number.isFinite(vc.endedAtMs) ? Math.floor(vc.endedAtMs) : null;
+            const durationMs = typeof vc.durationMs === 'number' && Number.isFinite(vc.durationMs) ? Math.floor(vc.durationMs) : 0;
+            const ending = typeof vc.ending === 'string' ? vc.ending.toLowerCase() : '';
+            const status = ending === 'failed' || ending === 'error' ? 'failed' : 'completed';
+            const turnsJson = JSON.stringify(Array.isArray(vc.turns) ? vc.turns : []);
+            const res = insertCallStmt.run(
+              id,
+              agentId,
+              ownerUserId,
+              startedAtMs,
+              endedAtMs,
+              durationMs,
+              status,
+              turnsJson,
+              typeof vc.summary === 'string' ? vc.summary : '',
+              typeof vc.receiptEntryId === 'string' ? vc.receiptEntryId : null,
+              startedAtMs,
+            );
+            if (res.changes > 0) restored.voiceCalls += 1;
+          }
+        });
+        txCalls();
+      }
+
+      // Agent automations (supports cron + webhook + manual)
       if (wants('automations') && Array.isArray(ag.automations)) {
-        const existingAutos = deps.scheduler.listForAgent(agentId) as Array<{ name?: string; cron?: string }>;
+        const existingAutos = deps.scheduler.listForAgent(agentId) as Array<{ name?: string; cron?: string; triggerType?: string }>;
         for (const auto of ag.automations) {
-          const nameVal = String(auto.name ?? auto.title ?? '').trim();
+          const nameVal = String(auto.name ?? auto.title ?? auto.slug ?? '').trim();
           const promptVal = String(auto.prompt ?? '').trim();
-          const cronVal = String(auto.cron ?? (isPlainObject(auto.trigger) ? auto.trigger.schedule : '') ?? '').trim();
+          const isWebhook = isPlainObject(auto.trigger) && String(auto.trigger.type ?? '').toLowerCase() === 'webhook';
+          let cronVal = isWebhook
+            ? ''
+            : String(
+                auto.cron ??
+                  (typeof auto.schedule === 'string' ? auto.schedule : '') ??
+                  (isPlainObject(auto.trigger) ? auto.trigger.schedule : '') ??
+                  '',
+              ).trim();
+          if (cronVal) {
+            const everyMin = /^@every\s+(\d+)m$/i.exec(cronVal);
+            const everyHr = /^@every\s+(\d+)h$/i.exec(cronVal);
+            if (everyMin) {
+              const n = Number(everyMin[1]);
+              if (n >= 1 && n <= 59) cronVal = `*/${n} * * * *`;
+            } else if (everyHr) {
+              const n = Number(everyHr[1]);
+              if (n >= 1 && n <= 23) cronVal = `0 */${n} * * *`;
+            } else if (/^@hourly$/i.test(cronVal)) {
+              cronVal = '0 * * * *';
+            } else if (/^@daily$/i.test(cronVal)) {
+              cronVal = '0 0 * * *';
+            }
+          }
+          const triggerType = isWebhook ? 'webhook' : cronVal ? 'cron' : 'manual';
           if (!nameVal || !promptVal) continue;
-          if (cronVal && !isValidCron(cronVal)) {
+          if (triggerType === 'cron' && !isValidCron(cronVal)) {
             warnings.push(`跳过无效 cron 表达式的定时任务 "${nameVal}": ${cronVal}`);
             continue;
           }
@@ -2060,13 +2683,24 @@ export function importLegacyHostBundle(
           }
           deps.scheduler.createAutomation(agentId, {
             name: nameVal,
-            triggerType: cronVal ? 'cron' : 'manual',
-            cron: cronVal || undefined,
+            triggerType,
+            cron: triggerType === 'cron' ? cronVal : undefined,
+            triggerPresentation:
+              typeof auto.triggerPresentation === 'string' ? auto.triggerPresentation : undefined,
             prompt: promptVal,
             enabled: pauseImportedAutomations ? false : Boolean(auto.enabled ?? auto.isEnabled),
           });
           restored.automations += 1;
         }
+      }
+    }
+
+    // Second pass: bind group members after all agents exist (avoids FK constraint errors)
+    for (const gm of pendingGroupMembers) {
+      if (!deps.db.getAgentRecord(gm.groupId)) continue;
+      const validMembers = gm.memberIds.filter((mid) => Boolean(deps.db.getAgentRecord(mid)));
+      if (validMembers.length > 0) {
+        deps.db.setGroupMembers(gm.groupId, validMembers);
       }
     }
   }
@@ -2229,7 +2863,31 @@ export function importLegacyHostBundle(
         bumpSkip('canvases');
         continue;
       }
-      const html = typeof c.html === 'string' ? c.html : '';
+      const rawTitle = String(c.title ?? 'Canvas');
+      let html = typeof c.html === 'string' ? c.html : '';
+      if (!html.trim() && typeof c.bundleJs === 'string' && c.bundleJs.trim()) {
+        const safeTitle = rawTitle.replace(/[<>&"]/g, (ch) =>
+          ch === '<' ? '&lt;' : ch === '>' ? '&gt;' : ch === '&' ? '&amp;' : '&quot;',
+        );
+        const safeJs = c.bundleJs.replace(/<\/script>/gi, '<\\/script>');
+        html = `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${safeTitle}</title>
+<style>
+  html,body{margin:0;padding:0;min-height:100vh;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Microsoft YaHei',system-ui,sans-serif;}
+  html[data-theme="dark"],html[data-theme="dark"] body{background:#141414;color:#F5F5F7;}
+  html[data-theme="light"],html[data-theme="light"] body{background:#FCFCFC;color:#141414;}
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script>${safeJs}</script>
+</body>
+</html>`;
+      }
       const sourceTsx = typeof c.sourceTsx === 'string' ? c.sourceTsx : null;
       const visibility = c.visibility === 'public' ? 'public' : 'private';
       const publicToken = typeof c.token === 'string' && c.token ? c.token : typeof c.publicToken === 'string' ? c.publicToken : null;
@@ -2243,7 +2901,7 @@ export function importLegacyHostBundle(
           cid,
           targetAgentId,
           actorUserId,
-          String(c.title ?? 'Canvas'),
+          rawTitle,
           html,
           visibility,
           publicToken,
@@ -2288,7 +2946,53 @@ export function importLegacyHostBundle(
   if (wants('settings') && Object.keys(bundle.settings).length > 0) {
     const patch: Record<string, unknown> = {};
     const hds = isPlainObject(bundle.settings.hostDataSettings) ? bundle.settings.hostDataSettings : {};
-    if (typeof hds.userTimeZone === 'string') patch.timeZone = hds.userTimeZone;
+    if (typeof hds.userTimeZone === 'string' && hds.userTimeZone.trim()) {
+      patch.userTimeZone = hds.userTimeZone.trim();
+    }
+    if (Array.isArray(hds.pinnedAgentIds)) {
+      patch.pinnedAgentIds = hds.pinnedAgentIds.filter((x): x is string => typeof x === 'string' && x.trim().length > 0);
+    }
+    if (Array.isArray(hds.sidebarSections)) {
+      const normalizedSections: Array<Record<string, unknown>> = [];
+      for (const sec of hds.sidebarSections) {
+        if (!isPlainObject(sec)) continue;
+        const secId = typeof sec.id === 'string' ? sec.id.trim() : '';
+        const secAgents = Array.isArray(sec.agentIds)
+          ? sec.agentIds.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+          : [];
+        if (!secId) continue;
+        if (secId === '__agents__' && secAgents.length === 0) continue;
+        const rawTitle = typeof sec.title === 'string' ? sec.title : typeof sec.name === 'string' ? sec.name : '';
+        const cleanTitle = rawTitle.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').replace(/\s+/g, ' ').trim();
+        if (!cleanTitle) continue;
+        const title = Array.from(cleanTitle).slice(0, 32).join('').trim();
+        normalizedSections.push({
+          id: secId,
+          title,
+          name: title,
+          agentIds: secAgents,
+          collapsed: Boolean(sec.collapsed ?? sec.isCollapsed),
+        });
+      }
+      if (normalizedSections.length > 0) {
+        patch.sidebarSections = normalizedSections;
+      }
+    }
+    if (hds.localToolPermission === 'ask' || hds.localToolPermission === 'always' || hds.localToolPermission === 'never') {
+      patch.localToolPermission = hds.localToolPermission;
+    }
+    if (isPlainObject(hds.localToolPermissionByMachineId)) {
+      patch.localToolPermissionByMachineId = hds.localToolPermissionByMachineId;
+    }
+    if (typeof hds.botColorInChatEnabled === 'boolean') {
+      patch.botColorInChatEnabled = hds.botColorInChatEnabled;
+    }
+    if (typeof hds.webauthnProxyEnabled === 'boolean') {
+      patch.webauthnProxyEnabled = hds.webauthnProxyEnabled;
+    }
+    if (isPlainObject(hds.autoReviewInstructions)) {
+      patch.autoReviewInstructions = hds.autoReviewInstructions;
+    }
     if (isPlainObject(bundle.settings.notificationSettings)) patch.notifications = bundle.settings.notificationSettings;
     if (isPlainObject(bundle.settings.suggestions)) patch.suggestions = bundle.settings.suggestions;
     if (isPlainObject(bundle.settings.autoCompaction)) patch.autoCompaction = bundle.settings.autoCompaction;
@@ -2298,28 +3002,152 @@ export function importLegacyHostBundle(
       deps.db.setHostSettings(actorUserId, 'admin', patch);
       restored.settings = 1;
     }
+    if (isPlainObject(bundle.settings.suggestions)) {
+      const normalizedSugg = normalizeLegacySuggestionsSettings(bundle.settings.suggestions);
+      const isDefaultSeeded = (rawRow: { settings_json: string } | undefined): boolean => {
+        if (!rawRow) return false;
+        try {
+          const parsed = JSON.parse(rawRow.settings_json) as Record<string, unknown>;
+          const qp = Array.isArray(parsed.quickPhrases) ? (parsed.quickPhrases as Array<{ id?: unknown; text?: unknown }>) : [];
+          return (
+            qp.length === 2 &&
+            qp[0]?.id === 'qp-1' &&
+            qp[0]?.text === 'Summarize our status' &&
+            qp[1]?.id === 'qp-2' &&
+            qp[1]?.text === 'Run checks and report'
+          );
+        } catch {
+          return false;
+        }
+      };
+      const applySuggestionsScope = (scope: string, allowOverwriteSeededGlobal: boolean): void => {
+        const existingRow = deps.db.db
+          .prepare('SELECT settings_json FROM host_settings WHERE scope = ?')
+          .get(scope) as { settings_json: string } | undefined;
+        if (conflictStrategy === 'overwrite' || !existingRow) {
+          deps.db.setJsonScope(scope, normalizedSugg);
+          return;
+        }
+        if (conflictStrategy === 'skip') {
+          if (allowOverwriteSeededGlobal && isDefaultSeeded(existingRow)) {
+            deps.db.setJsonScope(scope, normalizedSugg);
+          }
+          return;
+        }
+        // merge: migrated quickPhrases first + existing non-default custom phrases
+        let existingObj: Record<string, unknown> = {};
+        try {
+          const parsed = JSON.parse(existingRow.settings_json) as unknown;
+          if (isPlainObject(parsed)) existingObj = parsed;
+        } catch {
+          existingObj = {};
+        }
+        const existingParsed = normalizeLegacySuggestionsSettings(existingObj);
+        const existingIsDefault = isDefaultSeeded(existingRow);
+        const seenTexts = new Set<string>();
+        const mergedPhrases: Array<{ id: string; text: string }> = [];
+        const addPhrase = (p: { id: string; text: string }) => {
+          const key = p.text.toLowerCase();
+          if (seenTexts.has(key) || mergedPhrases.length >= 50) return;
+          seenTexts.add(key);
+          mergedPhrases.push(p);
+        };
+        for (const p of normalizedSugg.quickPhrases) addPhrase(p);
+        if (!existingIsDefault) {
+          for (const p of existingParsed.quickPhrases) addPhrase(p);
+        }
+        deps.db.setJsonScope(scope, {
+          ...normalizedSugg,
+          quickPhrases: mergedPhrases,
+        });
+      };
+
+      applySuggestionsScope('suggestions', true);
+      const targetUserIds = new Set<string>([actorUserId]);
+      for (const uid of userIdMap.values()) {
+        if (uid) targetUserIds.add(uid);
+      }
+      for (const uid of targetUserIds) {
+        applySuggestionsScope(`suggestions:${uid}`, false);
+      }
+      restored.settings = 1;
+    }
+    if (isPlainObject(bundle.settings.tenantUserSettings)) {
+      for (const [oldUid, us] of Object.entries(bundle.settings.tenantUserSettings)) {
+        if (!isPlainObject(us)) continue;
+        const targetUid = userIdMap.get(oldUid);
+        if (!targetUid || targetUid === actorUserId) continue;
+        const userPatch: Record<string, unknown> = {};
+        if (typeof us.userTimeZone === 'string' && us.userTimeZone.trim()) userPatch.userTimeZone = us.userTimeZone.trim();
+        if (typeof us.userTimeZoneOverride === 'boolean') userPatch.userTimeZoneOverride = us.userTimeZoneOverride;
+        if (Object.keys(userPatch).length > 0) {
+          deps.db.setHostSettings(targetUid, 'member', userPatch);
+        }
+      }
+    }
   }
 
-  // 13. Optional usage ledger
+  // 12b. Suggestion habits
+  if (bundle.suggestionHabits && isPlainObject(bundle.suggestionHabits.agents)) {
+    const insertHabitStmt = deps.db.db.prepare(
+      `INSERT OR IGNORE INTO suggestion_habits (
+         id, user_id, agent_id, normalized_key, text, tap_count, send_count, dismiss_count, last_used_at_ms
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    const txHabits = deps.db.db.transaction(() => {
+      const agentsObj = bundle.suggestionHabits!.agents as Record<string, unknown>;
+      for (const [aid, entry] of Object.entries(agentsObj)) {
+        if (!isPlainObject(entry) || !isPlainObject(entry.profile)) continue;
+        const frequent = Array.isArray(entry.profile.frequent) ? entry.profile.frequent : [];
+        for (const f of frequent) {
+          if (!isPlainObject(f)) continue;
+          const text = typeof f.text === 'string' ? f.text.trim() : '';
+          const key = typeof f.key === 'string' && f.key.trim() ? f.key.trim() : text.toLowerCase();
+          if (!text || !key) continue;
+          const count = Number(f.count ?? 1);
+          const at = typeof f.at === 'number' && Number.isFinite(f.at) ? Math.floor(f.at) : now;
+          const res = insertHabitStmt.run(uuid(), actorUserId, aid, key, text, 0, Math.max(0, count), 0, at);
+          if (res.changes > 0) restored.suggestionHabits += 1;
+        }
+      }
+    });
+    txHabits();
+  }
+
+  // 13. Optional usage ledger (batched in transaction, preserving original id & timestamp)
   if (wants('usage') && bundle.usage.length > 0) {
-    for (const u of bundle.usage) {
-      const uid = userIdMap.get(String(u.userId ?? 'default')) ?? actorUserId;
-      const aid = String(u.agentId ?? 'main');
-      deps.db.recordUsage({
-        userId: uid,
-        agentId: aid,
-        providerId: String(u.providerId ?? 'legacy'),
-        profileId: String(u.profileId ?? 'legacy'),
-        model: String(u.model ?? 'unknown'),
-        kind: String(u.kind ?? 'chat'),
-        status: String(u.status ?? 'ok'),
-        input: Number(u.inputTokens ?? u.input ?? 0),
-        output: Number(u.outputTokens ?? u.output ?? 0),
-        cacheRead: Number(u.cachedTokens ?? u.cacheRead ?? u.cached ?? 0),
-        reasoning: Number(u.reasoningTokens ?? u.reasoning ?? 0),
-      });
-      restored.usage += 1;
-    }
+    const txUsage = deps.db.db.transaction(() => {
+      for (const u of bundle.usage) {
+        const uid = userIdMap.get(String(u.userId ?? 'default')) ?? actorUserId;
+        const aid = String(u.agentId ?? 'main');
+        const createdAtMs =
+          typeof u.at === 'string'
+            ? Date.parse(u.at) || now
+            : typeof u.createdAtMs === 'number' && Number.isFinite(u.createdAtMs)
+              ? u.createdAtMs
+              : now;
+        deps.db.recordUsage({
+          id: typeof u.id === 'string' && u.id.trim() ? u.id.trim() : undefined,
+          createdAtMs,
+          userId: uid,
+          agentId: aid,
+          providerId: String(u.providerId ?? 'legacy'),
+          profileId: String(u.profileId ?? 'legacy'),
+          model: String(u.model ?? 'unknown'),
+          kind: String(u.kind ?? 'chat'),
+          status: String(u.status ?? 'ok'),
+          input: Number(u.inputTokens ?? u.input ?? 0),
+          output: Number(u.outputTokens ?? u.output ?? 0),
+          cacheRead: Number(u.cachedTokens ?? u.cacheRead ?? u.cached ?? 0),
+          reasoning: Number(u.reasoningTokens ?? u.reasoning ?? 0),
+          latencyMs: typeof u.durationMs === 'number' && Number.isFinite(u.durationMs) ? u.durationMs : undefined,
+          ttftMs: typeof u.ttftMs === 'number' && Number.isFinite(u.ttftMs) ? u.ttftMs : undefined,
+          generationMs: typeof u.generationMs === 'number' && Number.isFinite(u.generationMs) ? u.generationMs : undefined,
+        });
+        restored.usage += 1;
+      }
+    });
+    txUsage();
   }
 
   deps.hotReloadConfig?.('all');

@@ -216,125 +216,103 @@ struct SettingsView: View {
                                 .background(highlightBg("usage", palette: p))
                             }
 
-                            // 2. Integrations (1:1 r7-android-settings.png) — admin only
-                            if (!isMemberRole) {
-                                sectionLabel(L10n.t("应用与插件", "Integrations"), palette: p)
-                                RokBotCardGroup {
-                                    navSubtitleRow(
-                                        title: L10n.t("连接应用", "Connect apps"),
-                                        subtitle: L10n.t("MCP、CUA 桌面操控与 OAuth 连接器", "MCP, Desktop CUA & OAuth connectors"),
-                                        icon: "point.3.connected.trianglepath.dotted",
-                                        palette: p
-                                    ) {
-                                        path.append(.connectors)
-                                    }
-                                    .id("connectors")
-
-                                    RokBotDivider()
-
-                                    navSubtitleRow(
-                                        title: L10n.t("插件市场与扩展", "Plugins & Marketplace"),
-                                        subtitle: L10n.t("UI 主题、扩展槽位与自定义插件工坊", "UI themes, slot extensions & custom studio"),
-                                        icon: "puzzlepiece.extension.fill",
-                                        palette: p
-                                    ) {
-                                        path.append(.plugins)
-                                    }
-                                    .id("plugins")
-                                }
-                            }
-
-                            // 3. Bot
-                            sectionLabel("Bot", palette: p)
+                            // 2. Appearance & Interaction
+                            sectionLabel(L10n.t("外观与交互", "Appearance & Interaction"), palette: p)
                             RokBotCardGroup {
-                                HStack(spacing: 12) {
-                                    Image(systemName: "clock")
-                                        .font(.system(size: 16))
-                                        .foregroundStyle(p.textPrimary)
-                                        .frame(width: 22)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(L10n.t("自动设置时区", "Set time zone automatically"))
-                                            .font(.system(size: RokBotType.navRowSize))
-                                            .foregroundStyle(p.textPrimary)
-                                        Text(L10n.t("Bot 的电脑跟随本设备时区", "Your Bot's computer follows this device's time zone"))
-                                            .font(.system(size: 13))
-                                            .foregroundStyle(p.textSecondary)
-                                    }
-                                    Spacer()
-                                    Toggle("", isOn: Binding(
-                                        get: { autoTimeZone },
-                                        set: { next in Task { await mutateAutoTimeZone(next) } }
-                                    ))
-                                    .labelsHidden()
-                                    .toggleStyle(RokBotMonochromeToggleStyle())
-                                    .disabled(savingTz)
+                                navRow(
+                                    title: L10n.t("外观", "Appearance"),
+                                    icon: "circle.lefthalf.filled",
+                                    trailing: session.appearance.displayName,
+                                    palette: p
+                                ) {
+                                    path.append(.appearance)
                                 }
-                                .padding(.horizontal, 16)
-                                .padding(.vertical, 12)
+                                .id("appearance")
 
                                 RokBotDivider()
 
                                 Button {
-                                    guard !autoTimeZone else { return }
                                     RokBotHaptics.lightClick()
-                                    path.append(.timezone)
+                                    path.append(.avatarStyle)
                                 } label: {
                                     HStack(spacing: 12) {
-                                        Image(systemName: "globe")
-                                            .font(.system(size: 16))
-                                            .foregroundStyle(autoTimeZone ? p.textMuted : p.textPrimary)
-                                            .frame(width: 22)
-                                        Text(L10n.t("时区", "Time zone"))
+                                        RokBotLivingAvatar(
+                                            style: session.globalAvatarStyle,
+                                            seed: "settings-preview",
+                                            name: "RokBot",
+                                            size: 26,
+                                            isActive: false
+                                        )
+                                        Text(L10n.t("Bot 图标样式", "Bot Icon Style"))
                                             .font(.system(size: RokBotType.navRowSize))
-                                            .foregroundStyle(autoTimeZone ? p.textMuted : p.textPrimary)
+                                            .foregroundStyle(p.textPrimary)
                                         Spacer()
-                                        Text(vm.hostSettings.userTimeZone ?? TimeZone.current.identifier)
+                                        Text(L10n.isChinese ? session.globalAvatarStyle.nameZh : session.globalAvatarStyle.nameEn)
                                             .font(.system(size: 14))
-                                            .foregroundStyle(autoTimeZone ? p.textMuted : p.textSecondary)
+                                            .foregroundStyle(p.textSecondary)
                                         ChevronGlyph()
-                                            .opacity(autoTimeZone ? 0.4 : 1.0)
                                     }
                                     .padding(.horizontal, 16)
                                     .frame(minHeight: RokBotSize.rowMin)
                                     .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
-                                .disabled(autoTimeZone)
+                                .id("avatar-style")
 
                                 RokBotDivider()
 
-                                navRow(title: L10n.t("Bot 的电脑", "Bot computer"), icon: "laptopcomputer", palette: p) {
-                                    path.append(.computers)
-                                }
-                                .id("computers")
-
-                                RokBotDivider()
-
-                                navRow(title: L10n.t("资料库", "Library"), icon: "folder", palette: p) {
-                                    path.append(.library)
+                                navRow(
+                                    title: L10n.t("语言", "Language"),
+                                    icon: "globe.badge.chevron.backward",
+                                    trailing: friendlyLanguageLabel(effectiveLanguageKey(for: session.language)),
+                                    palette: p
+                                ) {
+                                    path.append(.language)
                                 }
 
                                 RokBotDivider()
 
-                                navRow(title: L10n.t("上下文总览", "Context"), icon: "square.stack.3d.up", palette: p) {
-                                    path.append(.context)
+                                navRow(
+                                    title: L10n.t("触感反馈", "Haptics"),
+                                    icon: "iphone.radiowaves.left.and.right",
+                                    trailing: session.hapticsEnabled ? L10n.t("开", "On") : L10n.t("关", "Off"),
+                                    palette: p
+                                ) {
+                                    path.append(.haptics)
                                 }
-                                .id("context")
+                            }
+
+                            // 3. Chat & AI
+                            sectionLabel(L10n.t("对话与 AI", "Chat & AI"), palette: p)
+                            RokBotCardGroup {
+                                HStack(spacing: 12) {
+                                    Image(systemName: "text.word.spacing")
+                                        .font(.system(size: 16))
+                                        .foregroundStyle(p.textPrimary)
+                                        .frame(width: 22)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(L10n.t("流式回答", "Streaming replies"))
+                                            .font(.system(size: RokBotType.navRowSize))
+                                            .foregroundStyle(p.textPrimary)
+                                        Text(L10n.t("开启后边生成边显示，关闭则完成后一次性展示（默认关闭）", "Stream replies live as they generate (default off)"))
+                                            .font(.system(size: 13))
+                                            .foregroundStyle(p.textSecondary)
+                                    }
+                                    Spacer()
+                                    Toggle("", isOn: Binding(
+                                        get: { session.streamingReplies },
+                                        set: { enabled in session.setStreamingReplies(enabled) }
+                                    ))
+                                    .labelsHidden()
+                                    .toggleStyle(RokBotMonochromeToggleStyle())
+                                }
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 12)
+                                .id("streaming")
 
                                 if !isMemberRole {
                                     RokBotDivider()
 
-                                    navRow(title: L10n.t("导入记忆", "Import memory"), icon: "square.and.arrow.down", palette: p) {
-                                        path.append(.migrate)
-                                    }
-                                    .id("migrate")
-                                }
-                            }
-
-                            // 4. AI
-                            sectionLabel("AI", palette: p)
-                            RokBotCardGroup {
-                                if !isMemberRole {
                                     navRow(
                                         title: L10n.t("模型", "Model"),
                                         icon: "sparkles",
@@ -344,9 +322,9 @@ struct SettingsView: View {
                                         path.append(.models)
                                     }
                                     .id("model")
-
-                                    RokBotDivider()
                                 }
+
+                                RokBotDivider()
 
                                 navRow(title: L10n.t("输入建议", "Input suggestions"), icon: "lightbulb.min", palette: p) {
                                     path.append(.suggestions)
@@ -421,7 +399,7 @@ struct SettingsView: View {
                                 }
                             }
 
-                            // 5. Notifications & Sounds
+                            // 4. Notifications & Sounds
                             sectionLabel(L10n.t("通知", "Notifications"), palette: p)
                             RokBotCardGroup {
                                 HStack(spacing: 12) {
@@ -483,74 +461,122 @@ struct SettingsView: View {
                                 }
                             }
 
-                            // 6. Appearance, Language, Haptics & Bot Icon Style
-                            sectionLabel(L10n.t("外观与交互", "Appearance"), palette: p)
+                            // 5. Extensions & Tools
+                            sectionLabel(L10n.t("扩展与工具", "Extensions & Tools"), palette: p)
                             RokBotCardGroup {
-                                navRow(
-                                    title: L10n.t("外观", "Appearance"),
-                                    icon: "circle.lefthalf.filled",
-                                    trailing: session.appearance.displayName,
-                                    palette: p
-                                ) {
-                                    path.append(.appearance)
+                                if !isMemberRole {
+                                    navSubtitleRow(
+                                        title: L10n.t("连接应用", "Connect apps"),
+                                        subtitle: L10n.t("MCP、CUA 桌面操控与 OAuth 连接器", "MCP, Desktop CUA & OAuth connectors"),
+                                        icon: "point.3.connected.trianglepath.dotted",
+                                        palette: p
+                                    ) {
+                                        path.append(.connectors)
+                                    }
+                                    .id("connectors")
+
+                                    RokBotDivider()
+
+                                    navSubtitleRow(
+                                        title: L10n.t("插件市场与扩展", "Plugins & Marketplace"),
+                                        subtitle: L10n.t("UI 主题、扩展槽位与自定义插件工坊", "UI themes, slot extensions & custom studio"),
+                                        icon: "puzzlepiece.extension.fill",
+                                        palette: p
+                                    ) {
+                                        path.append(.plugins)
+                                    }
+                                    .id("plugins")
+
+                                    RokBotDivider()
+                                }
+
+                                navRow(title: L10n.t("Bot 的电脑", "Bot computer"), icon: "laptopcomputer", palette: p) {
+                                    path.append(.computers)
+                                }
+                                .id("computers")
+
+                                RokBotDivider()
+
+                                navRow(title: L10n.t("资料库", "Library"), icon: "folder", palette: p) {
+                                    path.append(.library)
                                 }
 
                                 RokBotDivider()
 
-                                navRow(
-                                    title: L10n.t("语言", "Language"),
-                                    icon: "globe.badge.chevron.backward",
-                                    trailing: friendlyLanguageLabel(effectiveLanguageKey(for: session.language)),
-                                    palette: p
-                                ) {
-                                    path.append(.language)
+                                navRow(title: L10n.t("上下文总览", "Context"), icon: "square.stack.3d.up", palette: p) {
+                                    path.append(.context)
                                 }
+                                .id("context")
 
-                                RokBotDivider()
+                                if !isMemberRole {
+                                    RokBotDivider()
 
-                                navRow(
-                                    title: L10n.t("触感反馈", "Haptics"),
-                                    icon: "iphone.radiowaves.left.and.right",
-                                    trailing: session.hapticsEnabled ? L10n.t("开", "On") : L10n.t("关", "Off"),
-                                    palette: p
-                                ) {
-                                    path.append(.haptics)
+                                    navRow(title: L10n.t("导入记忆", "Import memory"), icon: "square.and.arrow.down", palette: p) {
+                                        path.append(.migrate)
+                                    }
+                                    .id("migrate")
                                 }
+                            }
+
+                            // 6. System (Timezone, Updates, About & Sign Out)
+                            sectionLabel(L10n.t("系统", "System"), palette: p)
+                            RokBotCardGroup {
+                                HStack(spacing: 12) {
+                                    Image(systemName: "clock")
+                                        .font(.system(size: 16))
+                                        .foregroundStyle(p.textPrimary)
+                                        .frame(width: 22)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(L10n.t("自动设置时区", "Set time zone automatically"))
+                                            .font(.system(size: RokBotType.navRowSize))
+                                            .foregroundStyle(p.textPrimary)
+                                        Text(L10n.t("Bot 的电脑跟随本设备时区", "Your Bot's computer follows this device's time zone"))
+                                            .font(.system(size: 13))
+                                            .foregroundStyle(p.textSecondary)
+                                    }
+                                    Spacer()
+                                    Toggle("", isOn: Binding(
+                                        get: { autoTimeZone },
+                                        set: { next in Task { await mutateAutoTimeZone(next) } }
+                                    ))
+                                    .labelsHidden()
+                                    .toggleStyle(RokBotMonochromeToggleStyle())
+                                    .disabled(savingTz)
+                                }
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 12)
 
                                 RokBotDivider()
 
                                 Button {
+                                    guard !autoTimeZone else { return }
                                     RokBotHaptics.lightClick()
-                                    path.append(.avatarStyle)
+                                    path.append(.timezone)
                                 } label: {
                                     HStack(spacing: 12) {
-                                        RokBotLivingAvatar(
-                                            style: session.globalAvatarStyle,
-                                            seed: "settings-preview",
-                                            name: "RokBot",
-                                            size: 26,
-                                            isActive: false
-                                        )
-                                        Text(L10n.t("Bot 图标样式", "Bot Icon Style"))
+                                        Image(systemName: "globe")
+                                            .font(.system(size: 16))
+                                            .foregroundStyle(autoTimeZone ? p.textMuted : p.textPrimary)
+                                            .frame(width: 22)
+                                        Text(L10n.t("时区", "Time zone"))
                                             .font(.system(size: RokBotType.navRowSize))
-                                            .foregroundStyle(p.textPrimary)
+                                            .foregroundStyle(autoTimeZone ? p.textMuted : p.textPrimary)
                                         Spacer()
-                                        Text(L10n.isChinese ? session.globalAvatarStyle.nameZh : session.globalAvatarStyle.nameEn)
+                                        Text(vm.hostSettings.userTimeZone ?? TimeZone.current.identifier)
                                             .font(.system(size: 14))
-                                            .foregroundStyle(p.textSecondary)
+                                            .foregroundStyle(autoTimeZone ? p.textMuted : p.textSecondary)
                                         ChevronGlyph()
+                                            .opacity(autoTimeZone ? 0.4 : 1.0)
                                     }
                                     .padding(.horizontal, 16)
                                     .frame(minHeight: RokBotSize.rowMin)
                                     .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
-                                .id("avatar-style")
-                            }
+                                .disabled(autoTimeZone)
 
-                            // 7. System (Updates, About & Sign Out; account/connection consolidated under Account card)
-                            sectionLabel(L10n.t("系统", "System"), palette: p)
-                            RokBotCardGroup {
+                                RokBotDivider()
+
                                 navRow(title: L10n.t("更新", "Updates"), icon: "arrow.down.circle", palette: p) {
                                     path.append(.updates)
                                 }
@@ -2445,32 +2471,6 @@ private struct AppearanceSettingsView: View {
                     .padding(.leading, 6)
 
                 RokBotCardGroup {
-                    HStack(spacing: 12) {
-                        Image(systemName: "text.word.spacing")
-                            .font(.system(size: 16))
-                            .foregroundStyle(p.textPrimary)
-                            .frame(width: 24)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(L10n.t("开启流式回答", "Streaming Replies"))
-                                .font(.system(size: RokBotType.navRowSize))
-                                .foregroundStyle(p.textPrimary)
-                            Text(L10n.t("关闭时等待回复完成后一次性展示完整内容（默认关闭）", "Show replies after generation finishes (default off)"))
-                                .font(.system(size: 13))
-                                .foregroundStyle(p.textSecondary)
-                        }
-                        Spacer()
-                        Toggle("", isOn: Binding(
-                            get: { session.streamingReplies },
-                            set: { enabled in session.setStreamingReplies(enabled) }
-                        ))
-                        .labelsHidden()
-                        .toggleStyle(RokBotMonochromeToggleStyle())
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 12)
-
-                    RokBotDivider()
-
                     HStack(spacing: 12) {
                         Image(systemName: "paintpalette")
                             .font(.system(size: 16))
@@ -5230,49 +5230,59 @@ private struct UpdatesSettingsView: View {
         Int(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "34") ?? 34
     }
 
+    private var isTestFlightBuild: Bool {
+        Bundle.main.appStoreReceiptURL?.lastPathComponent == "sandboxReceipt"
+    }
+
     var body: some View {
         Form {
             Section(L10n.t("iOS 客户端更新", "iOS App Update")) {
                 LabeledContent(L10n.t("当前版本", "Current version"), value: "\(currentVersion) (\(currentBuild))")
                 LabeledContent(L10n.t("Host 版本", "Host version"), value: hostVersion)
-                if let m = latestManifest {
-                    LabeledContent(
-                        L10n.t("最新版本", "Latest version"),
-                        value: "\(m.versionName)\(m.versionCode.map { " (\($0))" } ?? "")"
-                    )
-                    if let notes = m.releaseNotes, !notes.isEmpty {
-                        Text(notes)
+                if isTestFlightBuild {
+                    Text(L10n.t("当前为 TestFlight 公测版，应用更新将通过 TestFlight 自动推送。", "You are running a TestFlight beta build. App updates are delivered via TestFlight."))
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                } else {
+                    if let m = latestManifest {
+                        LabeledContent(
+                            L10n.t("最新版本", "Latest version"),
+                            value: "\(m.versionName)\(m.versionCode.map { " (\($0))" } ?? "")"
+                        )
+                        if let notes = m.releaseNotes, !notes.isEmpty {
+                            Text(notes)
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                        if let targetStr = (m.provisioned ? m.itmsServicesUrl : nil) ?? m.downloadUrl,
+                           let url = URL(string: targetStr) {
+                            Button {
+                                openURL(url)
+                            } label: {
+                                Label(
+                                    m.provisioned
+                                        ? L10n.t("OTA 一键安装", "Install OTA")
+                                        : L10n.t("前往下载页面 / IPA", "Download IPA"),
+                                    systemImage: "arrow.down.circle.fill"
+                                )
+                            }
+                        }
+                    }
+                    Button {
+                        Task { await checkNow() }
+                    } label: {
+                        HStack {
+                            Text(L10n.t("检查更新", "Check for updates"))
+                            Spacer()
+                            if isChecking { ProgressView() }
+                        }
+                    }
+                    .disabled(isChecking)
+                    if let statusText {
+                        Text(statusText)
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
-                    if let targetStr = (m.provisioned ? m.itmsServicesUrl : nil) ?? m.downloadUrl,
-                       let url = URL(string: targetStr) {
-                        Button {
-                            openURL(url)
-                        } label: {
-                            Label(
-                                m.provisioned
-                                    ? L10n.t("OTA 一键安装", "Install OTA")
-                                    : L10n.t("前往下载页面 / IPA", "Download IPA"),
-                                systemImage: "arrow.down.circle.fill"
-                            )
-                        }
-                    }
-                }
-                Button {
-                    Task { await checkNow() }
-                } label: {
-                    HStack {
-                        Text(L10n.t("检查更新", "Check for updates"))
-                        Spacer()
-                        if isChecking { ProgressView() }
-                    }
-                }
-                .disabled(isChecking)
-                if let statusText {
-                    Text(statusText)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
                 }
             }
 

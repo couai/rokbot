@@ -14,7 +14,7 @@ import {
 import { BotDetailPanel, resolveBotVoiceProfile } from '@/components/detail/BotDetailPanel';
 import { ContextSubTab, LibrarySubTab, RoutinesSubTab } from '@/components/detail/BotDetailSubTabs';
 import { PluginMarketplacePanel } from '@/components/plugins/PluginMarketplacePanel';
-import { AccountSettingsPanel, UsageSettingsPanel } from '@/components/settings/SettingsPanelsA';
+import { AccountSettingsPanel, AppearanceSettingsPanel, UsageSettingsPanel } from '@/components/settings/SettingsPanelsA';
 import { SuggestionsSettingsPanel } from '@/components/settings/SettingsPanelsB';
 import { dispatchRokBotOAuthCallbackUrl, parseOAuthCallbackUrl } from '@/lib/oauth-flow';
 import { useRosterStore } from '@/stores/roster-store';
@@ -608,7 +608,7 @@ describe('Phase D Parity (Domain 7 — Bot Detail, Routines, Marketplace, Librar
       });
     const changePwSpy = vi.spyOn(api, 'changePassword').mockResolvedValue({ ok: true, revokedDevicesCount: 2 });
 
-    render(<AccountSettingsPanel />);
+    const { unmount: unmountAppearance } = render(<AppearanceSettingsPanel />);
 
     // 3 visual Light / Dark / System mini-chat preview cards
     expect(screen.getByTestId('appearance-preview-card-light')).toBeInTheDocument();
@@ -626,6 +626,9 @@ describe('Phase D Parity (Domain 7 — Bot Detail, Routines, Marketplace, Librar
       'data-bot-color-enabled',
       'true',
     );
+    unmountAppearance();
+
+    render(<AccountSettingsPanel />);
 
     // Sign Out confirm dialog
     await userEvent.click(screen.getByTestId('settings-logout-btn'));

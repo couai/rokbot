@@ -4,6 +4,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"os"
 	"os/exec"
@@ -288,6 +289,7 @@ func healthHandler(d Deps) httpx.Handler {
 }
 
 var olsonTZPattern = regexp.MustCompile(`^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*$`)
+var hex32Pattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
 func mountSystemRoutes(mux *http.ServeMux, d Deps) {
 	mux.HandleFunc("/v1/system/timezone", httpx.Wrap(func(w http.ResponseWriter, r *http.Request) error {
@@ -313,6 +315,9 @@ func mountSystemRoutes(mux *http.ServeMux, d Deps) {
 			return httpx.BadRequest("unknown timezone %q", tz)
 		}
 		_ = os.Setenv("TZ", tz)
+		if _, err := os.Stat("/usr/local/bin/rokbot-stealth"); err == nil {
+			_ = exec.CommandContext(r.Context(), "/usr/local/bin/rokbot-stealth", "init-state").Run()
+		}
 		httpx.WriteJSON(w, http.StatusOK, map[string]any{"ok": true, "timezone": tz})
 		return nil
 	}))
@@ -343,24 +348,52 @@ func mountSystemRoutes(mux *http.ServeMux, d Deps) {
 				tz = "UTC"
 			}
 		}
-		httpx.WriteJSON(w, http.StatusOK, map[string]any{
-			"ok":           true,
-			"os":           runtime.GOOS,
-			"arch":         runtime.GOARCH,
-			"display":      display,
-			"timezone":     tz,
-			"guiBackend":   backendName,
-			"guiAvailable": winAvail,
+		machineIDValid := false
+		if etcMidBytes, err := os.ReadFile("/etc/machine-id"); err == nil {
+			etcMid := strings.TrimSpace(string(etcMidBytes))
+			if hex32Pattern.MatchString(etcMid) {
+				if dbusMidBytes, derr := os.ReadFile("/var/lib/dbus/machine-id"); derr == nil {
+					machineIDValid = strings.TrimSpace(string(dbusMidBytes)) == etcMid
+				} else {
+					machineIDValid = true
+				}
+			}
+		}
+		var stealthState any
+		if raw, err := os.ReadFile("/run/boxd/stealth-state.json"); err == nil {
+			var parsed map[string]any
+			if json.Unmarshal(raw, &parsed) == nil {
+				stealthState = parsed
+			}
+		}
+		resp := map[string]any{
+			"ok":             true,
+			"os":             runtime.GOOS,
+			"arch":           runtime.GOARCH,
+			"display":        display,
+			"timezone":       tz,
+			"guiBackend":     backendName,
+			"guiAvailable":   winAvail,
+			"machineIdValid": machineIDValid,
 			"binaries": map[string]bool{
-				"chromium":   hasBin("chromium"),
-				"xdotool":    hasBin("xdotool"),
-				"xclip":      hasBin("xclip"),
-				"ffmpeg":     hasBin("ffmpeg"),
-				"scrot":      hasBin("scrot"),
-				"openbox":    hasBin("openbox"),
-				"websockify": hasBin("websockify"),
+				"chromium":       hasBin("chromium"),
+				"xdotool":        hasBin("xdotool"),
+				"xclip":          hasBin("xclip"),
+				"ffmpeg":         hasBin("ffmpeg"),
+				"scrot":          hasBin("scrot"),
+				"openbox":        hasBin("openbox"),
+				"websockify":     hasBin("websockify"),
+				"soffice":        hasBin("soffice"),
+				"pdftoppm":       hasBin("pdftoppm"),
+				"pdftotext":      hasBin("pdftotext"),
+				"rokbot-office":  hasBin("rokbot-office"),
+				"rokbot-stealth": hasBin("rokbot-stealth"),
 			},
-		})
+		}
+		if stealthState != nil {
+			resp["stealth"] = stealthState
+		}
+		httpx.WriteJSON(w, http.StatusOK, resp)
 		return nil
 	}))
 }

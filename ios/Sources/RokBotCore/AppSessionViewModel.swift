@@ -1132,7 +1132,7 @@ public final class AppSessionViewModel {
                 await self.loadModelSummary()
                 await self.loadActivityInbox()
                 self.scheduleSnapshotSave()
-                await self.processOutboxQueue()
+                await self.processOutboxQueue(ignoreBackoff: true)
             }
         } catch {
             // Keep cached snapshot on failure and retry quickly if still foreground.
@@ -1221,23 +1221,34 @@ public final class AppSessionViewModel {
 
         switch phase {
         case .active:
-            let shouldResetSockets = Self.shouldResetSocketsOnResume(backgroundedAt: backgroundedAt)
-                || connectionState == .disconnected
-                || connectionState == .paused
+            let wasBackgrounded = backgroundedAt != nil
+            let shouldResetSockets = wasBackgrounded
+                || Self.shouldResetSocketsOnResume(backgroundedAt: backgroundedAt)
+                || connectionState != .connected
             backgroundedAt = nil
             isForegroundScene = true
             evaluateOfflineGrace(state: connectionState, isStale: isSnapshotStale, isForeground: true)
+            if shouldResetSockets {
+                // Reset synchronously before launching async tasks so ChatView's onChange(scenePhase) uses fresh sockets.
+                http.resetConnectionsSync()
+            }
             scenePhaseTask = Task { [weak self] in
-                guard let self, !Task.isCancelled else { return }
-                if shouldResetSockets {
-                    await self.http.resetConnectionsForForegroundResume()
+                guard let self, !Task.isCancelled, self.isForegroundScene else { return }
+                var resetSSE = shouldResetSockets
+                if !resetSSE {
+                    let mainStale = await self.mainSSE?.isStale(maxIdleSeconds: 20) ?? true
+                    if mainStale {
+                        self.http.resetConnectionsSync()
+                        resetSSE = true
+                    }
                 }
+                let finalResetSSE = resetSSE
                 guard !Task.isCancelled, self.isForegroundScene else { return }
                 async let focusTask: Void = { _ = try? await self.http.setWindowFocused(true) }()
-                async let mainTask: Void = { await self.mainSSE?.resume(resetSession: shouldResetSockets) }()
+                async let mainTask: Void = { await self.mainSSE?.resume(resetSession: finalResetSSE) }()
                 async let notifTask: Void = {
                     await self.notifSSE?.setExtraHeaders(["x-rokbot-foreground": "1"], reconnect: false)
-                    await self.notifSSE?.resume(resetSession: shouldResetSockets)
+                    await self.notifSSE?.resume(resetSession: finalResetSSE)
                 }()
                 await self.refreshAll()
                 _ = await (focusTask, mainTask, notifTask)
@@ -1253,10 +1264,10 @@ public final class AppSessionViewModel {
             flushLastEventIdsNow()
             scenePhaseTask = Task { [weak self] in
                 guard let self, !Task.isCancelled, !self.isForegroundScene else { return }
-                // Pause main SSE FIRST so a stalled/cancelled setWindowFocused POST can never pause after resume.
+                // Pause both SSE streams immediately so iOS doesn't freeze a brand-new half-open socket.
                 await self.mainSSE?.pause()
                 guard !Task.isCancelled, !self.isForegroundScene else { return }
-                await self.notifSSE?.setExtraHeaders(["x-rokbot-foreground": "0"], reconnect: true)
+                await self.notifSSE?.pause()
                 guard !Task.isCancelled, !self.isForegroundScene else { return }
                 _ = try? await self.http.setWindowFocused(false)
             }
@@ -1276,6 +1287,7 @@ public final class AppSessionViewModel {
             await self.mainSSE?.resume(resetSession: true)
             await self.notifSSE?.resume(resetSession: true)
             await self.refreshAll()
+            await self.processOutboxQueue(ignoreBackoff: true)
         }
     }
 
@@ -1692,7 +1704,7 @@ public final class AppSessionViewModel {
         try? await store.saveOutbox(list, hostId: hostId)
     }
 
-    public func processOutboxQueue() async {
+    public func processOutboxQueue(ignoreBackoff: Bool = false) async {
         guard isPaired, let hostId = hostProfile?.hostId else { return }
         let queue = await store.loadOutbox(hostId: hostId)
         guard !queue.isEmpty else { return }
@@ -1703,7 +1715,7 @@ public final class AppSessionViewModel {
 
         for var item in queue {
             // FIFO per agent (`UX_SPEC` §9.3)
-            if blockedAgents.contains(item.agentId) || item.isPermanentFailure || item.attempts >= 5 || item.nextAttemptAtMs > now {
+            if blockedAgents.contains(item.agentId) || item.isPermanentFailure || item.attempts >= 5 || (!ignoreBackoff && item.nextAttemptAtMs > now) {
                 blockedAgents.insert(item.agentId)
                 updated.append(item)
                 continue
@@ -1797,7 +1809,7 @@ public final class AppSessionViewModel {
                     self.connectionState = state
                     if state == .connected {
                         self.markConnectionHealthy()
-                        Task { await self.processOutboxQueue() }
+                        Task { await self.processOutboxQueue(ignoreBackoff: true) }
                         if self.isSnapshotStale {
                             Task { await self.refreshAll() }
                         }

@@ -3,10 +3,12 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import vm from 'node:vm';
 import zlib from 'node:zlib';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { HostServer } from '../src/server/app.js';
 import { ADMIN_HTML } from '../src/server/admin-ui.js';
+import { ADMIN_UI_CORE_JS } from '../src/server/admin-ui-core.js';
 import { HOST_BOOT_ID, HOST_VERSION } from '../src/server/rpc.js';
 import { BoxUpdaterService, fetchUpstreamImageDigest, parseImageRef } from '../src/box/updater.js';
 import { HOST_DIST_ACTIVE_DIRNAME, HOST_DIST_META_FILE } from '../src/server/updates.js';
@@ -94,6 +96,34 @@ describe('r93: per-bot multi-fallbacks, host self-update, and box image updater'
     expect(ADMIN_HTML).toContain('data-add-bot-fb');
     expect(ADMIN_HTML).toContain('data-bot-fb-picker');
     expect(ADMIN_HTML).toContain('execOpenBoxUpdateBtn');
+  });
+
+  it('wires the system update modal actions when the dialog mounts', async () => {
+    const buttons = new Map<string, { onclick?: () => void | Promise<void> }>();
+    const close = vi.fn();
+    const update = vi.fn();
+    const refresh = vi.fn();
+    const context = vm.createContext({
+      window: {},
+      document: { getElementById: (id: string) => buttons.get(id) },
+    });
+    vm.runInContext(ADMIN_UI_CORE_JS, context);
+    context.state.updatesOverview = { host: { updateAvailable: true, latestVersion: '0.1.16' } };
+    context.openModal = (_title: string, html: string, onMount: (close: () => void) => void) => {
+      buttons.clear();
+      for (const [, id] of html.matchAll(/<button [^>]*id="([^"]+)"/g)) buttons.set(id!, {});
+      onMount(close);
+    };
+    context.runHostSeamlessUpdate = update;
+    context.loadSystemUpdatesOverview = refresh;
+
+    await context.openSystemUpdateModal(false);
+    buttons.get('updModalApplyHostBtn')?.onclick?.();
+    expect(update).toHaveBeenCalledWith('0.1.16');
+    await buttons.get('updModalRefreshAllBtn')?.onclick?.();
+    expect(refresh).toHaveBeenCalledWith(true);
+    buttons.get('updModalCloseBtn')?.onclick?.();
+    expect(close).toHaveBeenCalledOnce();
   });
 
   it('supports up to 12 ordered fallbacks per Bot and rejects 13', async () => {

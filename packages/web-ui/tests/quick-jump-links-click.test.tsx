@@ -44,6 +44,8 @@ describe('in-chat quick-jump links real DOM clicks', () => {
     { label: '模型配置', href: 'rokbot://app/v1/settings/models', expectedSection: 'models' },
     { label: '用量', href: 'rokbot://app/v1/settings/usage', expectedSection: 'usage' },
     { label: '外观与通知', href: 'rokbot://app/v1/settings/appearance', expectedSection: 'appearance' },
+    { label: '通知与音效', href: 'rokbot://app/v1/settings/notifications', expectedSection: 'notifications' },
+    { label: '流式回答', href: 'rokbot://app/v1/settings/streaming', expectedSection: 'suggestions' },
     { label: '输入建议', href: 'rokbot://app/v1/settings/suggestions', expectedSection: 'suggestions' },
     { label: '主动互动', href: 'rokbot://app/v1/settings/proactive', expectedSection: 'proactive' },
     { label: '电脑与远程桌面', href: 'rokbot://app/v1/settings/computers', expectedSection: 'computers' },

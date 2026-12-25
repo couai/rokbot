@@ -143,6 +143,10 @@ public actor RokBotHTTPClient {
         return "\(base.scheme ?? "https")://\(host)\(base.port.map { ":\($0)" } ?? "")"
     }
 
+    nonisolated public func resetConnectionsSync() {
+        transport.resetConnections()
+    }
+
     public func resetConnectionsForForegroundResume() {
         transport.resetConnections()
     }

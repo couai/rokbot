@@ -8,6 +8,7 @@ import type { AgentKernel } from '../kernel/kernel.js';
 import type { FetchLike } from '../kernel/providers/types.js';
 import type { HostDatabase } from '../storage/db.js';
 import { HttpError, resolveAllowedCorsOrigin } from '../util/http.js';
+import { fetchWithTransientRetry } from '../util/fetch-retry.js';
 import { newToken, sha256Hex, uuid } from '../util/ids.js';
 import { readSpeechConfig, readVoiceConfig, synthesizeSpeechFromConfig, transcribeAudio } from './external-services.js';
 
@@ -305,21 +306,26 @@ export async function synthesizeSpeechAudio(opts: {
     const timeoutSig = AbortSignal.timeout(12000);
     const signal = opts.signal ? AbortSignal.any([timeoutSig, opts.signal]) : timeoutSig;
     try {
-      const resp = await fetchFn(ttsUrl, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+      const resp = await fetchWithTransientRetry(
+        fetchFn,
+        ttsUrl,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+          },
+          body: JSON.stringify({
+            model: 'tts-1',
+            input: inputText,
+            voice: resolvedVoice,
+            speed: resolvedSpeed,
+            response_format: 'mp3',
+          }),
+          signal,
         },
-        body: JSON.stringify({
-          model: 'tts-1',
-          input: inputText,
-          voice: resolvedVoice,
-          speed: resolvedSpeed,
-          response_format: 'mp3',
-        }),
-        signal,
-      });
+        { delaysMs: [350], signal },
+      );
       if (resp.ok) {
         const buf = Buffer.from(await resp.arrayBuffer());
         const rawCt = (resp.headers.get('content-type') ?? '').toLowerCase();
@@ -1886,11 +1892,28 @@ export class VoiceGateway {
     sendEvent('response.output_item.added', { item: { id: outItemId, role: 'assistant' } });
 
     let pendingBuf = '';
+    let streamedReplySoFar = '';
+    let turnRecorded = false;
     let chunkIndex = 0;
     let emittedAnyAudioChunk = false;
     let emitChain: Promise<void> = Promise.resolve();
     const mp3CacheChunks: Buffer[] = [];
     const pcmCacheChunks: Buffer[] = [];
+
+    const recordInterruptedTurn = () => {
+      if (turnRecorded) return;
+      turnRecorded = true;
+      callTurns.push({ speaker: 'user', text: resolvedUserText, timestampMs: now, hasCachedAudio: userCached });
+      const partial = streamedReplySoFar.trim();
+      if (partial) {
+        callTurns.push({
+          speaker: 'assistant',
+          text: `${partial} [interrupted]`,
+          timestampMs: now + 5,
+          hasCachedAudio: false,
+        });
+      }
+    };
 
     const enqueueSentenceTts = (rawSentence: string) => {
       if (respState.cancelled || respState.abortController.signal.aborted) return;
@@ -1949,6 +1972,7 @@ export class VoiceGateway {
 
     const feedTextDelta = (delta: string) => {
       if (!delta || respState.cancelled || respState.abortController.signal.aborted) return;
+      streamedReplySoFar += delta;
       sendEvent('response.audio_transcript.delta', { response_id: respId, item_id: outItemId, delta });
       pendingBuf += delta;
       const { ready, rest } = extractSpeakableSegments(pendingBuf, !emittedAnyAudioChunk);
@@ -1975,6 +1999,7 @@ export class VoiceGateway {
 
     if (respState.cancelled || respState.abortController.signal.aborted) {
       await emitChain.catch(() => {});
+      recordInterruptedTurn();
       return;
     }
 
@@ -1992,6 +2017,7 @@ export class VoiceGateway {
     await emitChain;
 
     if (respState.cancelled || respState.abortController.signal.aborted) {
+      recordInterruptedTurn();
       return;
     }
 
@@ -2018,10 +2044,13 @@ export class VoiceGateway {
       botTurnRecord.hasCachedAudio = this.cacheTurnWav(session.agentId, 'assistant', replyText, combinedWav);
     }
 
-    callTurns.push(
-      { speaker: 'user', text: resolvedUserText, timestampMs: now, hasCachedAudio: userCached },
-      botTurnRecord,
-    );
+    if (!turnRecorded) {
+      turnRecorded = true;
+      callTurns.push(
+        { speaker: 'user', text: resolvedUserText, timestampMs: now, hasCachedAudio: userCached },
+        botTurnRecord,
+      );
+    }
 
     const updated = this.db.updateAgentFields(session.agentId, {
       lastActivityAtMs: now + 5,

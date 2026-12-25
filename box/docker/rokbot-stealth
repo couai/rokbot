@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT="/usr/local/share/rokbot/stealth/stealth-daemon.mjs"
+cmd="${1:-status}"
+shift || true
+
+case "${cmd}" in
+  init-state)
+    exec /usr/bin/node "${SCRIPT}" --init-state "$@"
+    ;;
+  status)
+    exec /usr/bin/node "${SCRIPT}" --status "$@"
+    ;;
+  check)
+    exec /usr/bin/node "${SCRIPT}" --check "$@"
+    ;;
+  sync-cookies)
+    exec /usr/bin/node "${SCRIPT}" --sync-cookies "$@"
+    ;;
+  *)
+    echo "usage: rokbot-stealth <init-state|status|check [port]|sync-cookies [port]>" >&2
+    exit 2
+    ;;
+esac

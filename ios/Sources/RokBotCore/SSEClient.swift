@@ -140,9 +140,10 @@ public actor SSEStreamClient {
     public typealias StateHandler = @Sendable (SSEConnectionState) async -> Void
     public typealias UnauthorizedHandler = @Sendable () async -> Void
 
+    public static let defaultHeaderTimeoutSeconds: TimeInterval = 8
     private var session: URLSession
     private let ownsSession: Bool
-    private let headerTimeoutSeconds: TimeInterval
+    public nonisolated let headerTimeoutSeconds: TimeInterval
     private var baseURL: URL
     private var token: String
     private let path: String
@@ -151,6 +152,8 @@ public actor SSEStreamClient {
     private var backoff: SSEBackoffPolicy
     private var isPaused: Bool = false
     private var isRunning: Bool = false
+    private var isConnectedNow: Bool = false
+    private var lastActivityDate: Date?
     private var streamGeneration: UInt64 = 0
     private var streamTask: Task<Void, Never>?
     private var onEvent: EventHandler?
@@ -163,9 +166,10 @@ public actor SSEStreamClient {
 
     private static func makeDefaultSession() -> URLSession {
         let cfg = URLSessionConfiguration.default
-        cfg.timeoutIntervalForRequest = 55
+        cfg.timeoutIntervalForRequest = 50
         cfg.timeoutIntervalForResource = 0
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        cfg.waitsForConnectivity = false
         return URLSession(configuration: cfg)
     }
 
@@ -176,7 +180,7 @@ public actor SSEStreamClient {
         extraHeaders: [String: String] = [:],
         initialLastEventId: String? = nil,
         silenceTimeoutSeconds: TimeInterval = 45,
-        headerTimeoutSeconds: TimeInterval = 35,
+        headerTimeoutSeconds: TimeInterval = SSEStreamClient.defaultHeaderTimeoutSeconds,
         session: URLSession? = nil
     ) {
         self.baseURL = baseURL
@@ -234,6 +238,7 @@ public actor SSEStreamClient {
 
     public func stop() {
         isRunning = false
+        isConnectedNow = false
         streamGeneration &+= 1
         let gen = streamGeneration
         streamTask?.cancel()
@@ -247,6 +252,7 @@ public actor SSEStreamClient {
 
     public func pause() {
         isPaused = true
+        isConnectedNow = false
         streamGeneration &+= 1
         let gen = streamGeneration
         streamTask?.cancel()
@@ -256,6 +262,11 @@ public actor SSEStreamClient {
             guard await self?.isCurrentGeneration(gen) == true else { return }
             await handler?(.paused)
         }
+    }
+
+    public func isStale(maxIdleSeconds: TimeInterval = 20, now: Date = Date()) -> Bool {
+        guard isConnectedNow, let lastActivityDate else { return true }
+        return now.timeIntervalSince(lastActivityDate) >= maxIdleSeconds
     }
 
     public func resume(resetSession: Bool = false) {
@@ -315,7 +326,9 @@ public actor SSEStreamClient {
                 await onUnauthorized?()
                 return
             } catch {
-                // Transient drop or timeout; fall through to backoff.
+                // Transient drop or timeout; rebuild session so retries never reuse a zombie socket.
+                isConnectedNow = false
+                rebuildSessionIfOwned()
             }
 
             guard isRunning && !isPaused && !Task.isCancelled && streamGeneration == gen else { return }
@@ -402,6 +415,8 @@ public actor SSEStreamClient {
             throw RokBotError.httpStatus(http.statusCode, "SSE HTTP \(http.statusCode)")
         }
 
+        isConnectedNow = true
+        lastActivityDate = Date()
         await emitState(.connected, for: gen)
 
         let watchdog = SilenceWatchdog(timeout: silenceTimeoutSeconds)
@@ -416,6 +431,7 @@ public actor SSEStreamClient {
         }
 
         defer {
+            isConnectedNow = false
             bytesTask.cancel()
             watchdogTask.cancel()
         }
@@ -432,6 +448,7 @@ public actor SSEStreamClient {
 
             if byte == 0x0A { // '\n'
                 watchdog.touch()
+                lastActivityDate = Date()
                 let line = String(data: lineBuffer, encoding: .utf8) ?? ""
                 lineBuffer.removeAll(keepingCapacity: true)
                 if let frame = parser.feed(line: line) {
@@ -444,6 +461,7 @@ public actor SSEStreamClient {
 
         if !lineBuffer.isEmpty, let tail = String(data: lineBuffer, encoding: .utf8) {
             watchdog.touch()
+            lastActivityDate = Date()
             if let frame = parser.feed(line: tail) {
                 await handleFrame(frame, generation: gen)
             }

@@ -43,7 +43,7 @@ public final class TailcatManager {
     private static final long STALE_SOCKET_BACKGROUND_MS = 5_000L;
     private static final long LONG_BACKGROUND_MS = 30_000L;
     private static final long FRESH_TUNNEL_GRACE_MS = 12_000L;
-    private static final int FRESH_TUNNEL_WAIT_BUDGET_MS = 8_000;
+    private static final int FRESH_TUNNEL_WAIT_BUDGET_MS = 5_000;
     private static final int DEFAULT_PROBE_TIMEOUT_MS = 2_500;
     private static final int POST_RESTART_PROBE_TIMEOUT_MS = 3_500;
     private static final int MAX_KNOWN_LOOPBACK_PORTS = 32;
@@ -104,6 +104,7 @@ public final class TailcatManager {
     private final LinkedHashSet<Integer> knownLoopbackPorts = new LinkedHashSet<>();
     private long activeStartedAtMs = 0L;
     private final AtomicLong backgroundedAtMs = new AtomicLong(0L);
+    private long lastForegroundReturnAtMs = 0L;
     private long lastHealthyProbeAtMs = 0L;
     private ProbeResult lastHealthyProbeResult = null;
     private long unhealthySinceMs = 0L;
@@ -580,8 +581,33 @@ public final class TailcatManager {
         return consumeBackgroundElapsedMs(backgroundedAtMs, SystemClock.elapsedRealtime());
     }
 
+    static boolean canReuseHealthyProbe(
+            boolean hasHealthyResult,
+            long lastHealthyProbeAtMs,
+            long lastForegroundReturnAtMs,
+            long nowMs,
+            boolean longBackground,
+            boolean staleSocket
+    ) {
+        if (!hasHealthyResult || lastHealthyProbeAtMs <= 0L || nowMs < lastHealthyProbeAtMs) {
+            return false;
+        }
+        long ageMs = nowMs - lastHealthyProbeAtMs;
+        if (!longBackground && !staleSocket && ageMs < 1_500L) {
+            return true;
+        }
+        return lastForegroundReturnAtMs > 0L
+                && lastHealthyProbeAtMs >= lastForegroundReturnAtMs
+                && ageMs < 2_500L;
+    }
+
     public ProbeResult ensureReadyForForeground(Context context, boolean longBackground) {
         long bgElapsed = consumeBackgroundElapsedMs();
+        if (bgElapsed > 0L) {
+            synchronized (lock) {
+                lastForegroundReturnAtMs = SystemClock.elapsedRealtime();
+            }
+        }
         boolean treatAsLong = longBackground || bgElapsed >= LONG_BACKGROUND_MS;
         boolean staleSocket = treatAsLong || bgElapsed >= STALE_SOCKET_BACKGROUND_MS;
         int probeTimeout = staleSocket ? 1_200 : DEFAULT_PROBE_TIMEOUT_MS;
@@ -609,9 +635,9 @@ public final class TailcatManager {
             long elapsed = SystemClock.elapsedRealtime() - attemptStart;
             remaining = deadline - SystemClock.elapsedRealtime();
             if (remaining <= 50L) return false;
-            if (elapsed < 200L) {
+            if (elapsed < 100L) {
                 try {
-                    Thread.sleep(Math.min(200L - elapsed, remaining));
+                    Thread.sleep(Math.min(100L - elapsed, remaining));
                 } catch (InterruptedException ie) {
                     Thread.currentThread().interrupt();
                     return false;
@@ -628,10 +654,14 @@ public final class TailcatManager {
             synchronized (lock) {
                 existingHandle = active != null ? active.handle : 0;
                 startedAt = activeStartedAtMs;
-                if (!longBackground && !staleSocket && lastHealthyProbeResult != null
-                        && (nowBefore - lastHealthyProbeAtMs) >= 0L
-                        && (nowBefore - lastHealthyProbeAtMs) < 1_200L
-                        && active != null && active.handle == existingHandle) {
+                if (canReuseHealthyProbe(
+                        lastHealthyProbeResult != null,
+                        lastHealthyProbeAtMs,
+                        lastForegroundReturnAtMs,
+                        nowBefore,
+                        longBackground,
+                        staleSocket
+                ) && active != null && active.handle == existingHandle) {
                     return lastHealthyProbeResult;
                 }
             }
@@ -753,11 +783,7 @@ public final class TailcatManager {
             }
             int newPort = extractLoopbackPort(next);
             boolean portChanged = oldPort > 0 && newPort > 0 && oldPort != newPort;
-            if (notifyOnReset) {
-                ResetListener l = resetListener;
-                if (l != null) l.onTunnelReset();
-            }
-            boolean healthy = !next.isEmpty() && waitForHealthReady(next, FRESH_TUNNEL_WAIT_BUDGET_MS, 1_000);
+            boolean healthy = !next.isEmpty() && waitForHealthReady(next, FRESH_TUNNEL_WAIT_BUDGET_MS, 800);
             ProbeResult result = new ProbeResult(healthy, true, next, portChanged);
             if (healthy) {
                 synchronized (lock) {
@@ -767,6 +793,10 @@ public final class TailcatManager {
                     lastHealthyProbeAtMs = SystemClock.elapsedRealtime();
                     lastHealthyProbeResult = result;
                 }
+            }
+            if (notifyOnReset) {
+                ResetListener l = resetListener;
+                if (l != null) l.onTunnelReset();
             }
             return result;
         }
@@ -816,6 +846,9 @@ public final class TailcatManager {
 
     public void onAppForeground(Context context) {
         if (context == null) return;
+        synchronized (lock) {
+            lastForegroundReturnAtMs = SystemClock.elapsedRealtime();
+        }
         resetResolverBackoff();
         ensureReconnectEngine(context).onAppForeground();
     }
@@ -972,6 +1005,7 @@ public final class TailcatManager {
             conn.setConnectTimeout(timeoutMs);
             conn.setReadTimeout(timeoutMs);
             conn.setUseCaches(false);
+            conn.setRequestProperty("Connection", "close");
             int code = conn.getResponseCode();
             return code >= 200 && code < 300;
         } catch (Exception ignored) {

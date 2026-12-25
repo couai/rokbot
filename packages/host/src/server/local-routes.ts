@@ -144,14 +144,20 @@ function getUserSuggestionsSettings(db: HostDatabase, userId: string): {
   const existing = db.db.prepare('SELECT settings_json FROM host_settings WHERE scope = ?').get(scope) as
     | { settings_json: string }
     | undefined;
-  if (!existing) {
+  const globalExisting = !existing
+    ? (db.db.prepare('SELECT settings_json FROM host_settings WHERE scope = ?').get('suggestions') as
+        | { settings_json: string }
+        | undefined)
+    : undefined;
+  const effectiveScope = existing ? scope : globalExisting ? 'suggestions' : null;
+  if (!effectiveScope) {
     return {
       ...DEFAULT_SUGGESTIONS_SETTINGS,
       quickPhrases: DEFAULT_SUGGESTIONS_SETTINGS.quickPhrases.map((p) => ({ ...p })),
       updatedAt: null,
     };
   }
-  const cur = db.getJsonScope<Record<string, unknown>>(scope, DEFAULT_SUGGESTIONS_SETTINGS);
+  const cur = db.getJsonScope<Record<string, unknown>>(effectiveScope, DEFAULT_SUGGESTIONS_SETTINGS);
   const phrases = Array.isArray(cur.quickPhrases)
     ? (cur.quickPhrases as { id?: unknown; text?: unknown }[])
         .filter((p) => p && typeof p.id === 'string' && typeof p.text === 'string' && p.text.trim())

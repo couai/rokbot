@@ -1122,8 +1122,8 @@ export const Sidebar: React.FC<{ isCompact?: boolean }> = ({ isCompact = false }
       >
         <div
           className={`w-full flex flex-col items-center gap-2 pb-2 shrink-0 ${
-            framelessMac ? 'rok-titlebar-drag pt-[44px]' : 'pt-3'
-          }`}
+            getDesktopBridge() ? 'rok-titlebar-drag' : ''
+          } ${framelessMac ? 'pt-[44px]' : 'pt-3'}`}
         >
           <button
             type="button"
@@ -1248,8 +1248,8 @@ export const Sidebar: React.FC<{ isCompact?: boolean }> = ({ isCompact = false }
       {/* Clean single-row 44px toolbar (shares macOS traffic-light row via pl-[78px]) */}
       <div
         className={`h-11 pr-3 flex items-center justify-between gap-1 shrink-0 relative ${
-          framelessMac ? 'rok-titlebar-drag pl-[78px]' : 'pl-3'
-        }`}
+          getDesktopBridge() ? 'rok-titlebar-drag' : ''
+        } ${framelessMac ? 'pl-[78px]' : 'pl-3'}`}
       >
         <div className="flex items-center gap-1">
           {trays.length > 0 && (
@@ -1282,7 +1282,7 @@ export const Sidebar: React.FC<{ isCompact?: boolean }> = ({ isCompact = false }
               {outboxOpen && (
                 <div
                   data-testid="sidebar-outbox-popover"
-                  className="rok-pop-glass rok-popover-spring absolute left-0 top-9 w-72 rounded-[16px] p-2.5 z-50 bg-[var(--rok-bg-card)] border border-[var(--rok-border-subtle)] shadow-[var(--rok-shadow-popover)] space-y-2"
+                  className="rok-titlebar-no-drag rok-pop-glass rok-popover-spring absolute left-0 top-9 w-72 rounded-[16px] p-2.5 z-50 bg-[var(--rok-bg-card)] border border-[var(--rok-border-subtle)] shadow-[var(--rok-shadow-popover)] space-y-2"
                 >
                   <div className="flex items-center justify-between gap-2 px-1">
                     <span className="text-[11.5px] font-semibold text-[var(--rok-text-primary)]">
@@ -1454,7 +1454,7 @@ export const Sidebar: React.FC<{ isCompact?: boolean }> = ({ isCompact = false }
             <div
               data-testid="sidebar-new-dropdown"
               style={{ '--rok-pop-origin': '100% 0%' } as React.CSSProperties}
-              className="rok-spring-pop origin-top-right absolute right-0 top-10 w-48 bg-[var(--rok-bg-card)] border border-[var(--rok-border-subtle)] rounded-[16px] shadow-[var(--rok-shadow-popover)] py-1.5 z-40 text-[13.5px]"
+              className="rok-titlebar-no-drag rok-spring-pop origin-top-right absolute right-0 top-10 w-48 bg-[var(--rok-bg-card)] border border-[var(--rok-border-subtle)] rounded-[16px] shadow-[var(--rok-shadow-popover)] py-1.5 z-40 text-[13.5px]"
             >
               <button
                 type="button"
