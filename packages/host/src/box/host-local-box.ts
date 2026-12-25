@@ -114,50 +114,59 @@ function commandExists(cmd: string): boolean {
   }
 }
 
+const cachedHostGuiCaps = new Map<string, HostGuiCapability>();
+
 export function detectHostGuiCapabilities(guiEnabled: boolean): HostGuiCapability {
   if (!guiEnabled) {
     return { available: false, backend: 'disabled' };
   }
+  const cacheKey = `${process.platform}:${process.env.DISPLAY?.trim() ?? ''}`;
+  const cached = cachedHostGuiCaps.get(cacheKey);
+  if (cached) return cached;
+
+  let result: HostGuiCapability;
   if (process.platform === 'darwin') {
     const hasScreenCapture = commandExists('screencapture');
     const hasOsa = commandExists('osascript');
-    return {
+    result = {
       available: hasScreenCapture || hasOsa,
       backend: hasScreenCapture || hasOsa ? 'macos' : 'headless',
       display: ':0',
       hasCliclick: commandExists('cliclick'),
     };
-  }
-  if (process.platform === 'linux') {
+  } else if (process.platform === 'linux') {
     const display = process.env.DISPLAY?.trim();
     if (!display) {
-      return { available: false, backend: 'headless' };
+      result = { available: false, backend: 'headless' };
+    } else {
+      const hasImport = commandExists('import');
+      const hasScrot = commandExists('scrot');
+      const hasXdotool = commandExists('xdotool');
+      const hasWmctrl = commandExists('wmctrl');
+      const hasXclip = commandExists('xclip');
+      const hasXsel = commandExists('xsel');
+      result = {
+        available: hasImport || hasScrot || hasXdotool,
+        backend: hasImport || hasScrot || hasXdotool ? 'x11' : 'headless',
+        display,
+        hasImport,
+        hasScrot,
+        hasXdotool,
+        hasWmctrl,
+        hasXclip,
+        hasXsel,
+      };
     }
-    const hasImport = commandExists('import');
-    const hasScrot = commandExists('scrot');
-    const hasXdotool = commandExists('xdotool');
-    const hasWmctrl = commandExists('wmctrl');
-    const hasXclip = commandExists('xclip');
-    const hasXsel = commandExists('xsel');
-    return {
-      available: hasImport || hasScrot || hasXdotool,
-      backend: hasImport || hasScrot || hasXdotool ? 'x11' : 'headless',
-      display,
-      hasImport,
-      hasScrot,
-      hasXdotool,
-      hasWmctrl,
-      hasXclip,
-      hasXsel,
-    };
-  }
-  if (process.platform === 'win32') {
-    return {
+  } else if (process.platform === 'win32') {
+    result = {
       available: false,
       backend: 'windows',
     };
+  } else {
+    result = { available: false, backend: 'headless' };
   }
-  return { available: false, backend: 'headless' };
+  cachedHostGuiCaps.set(cacheKey, result);
+  return result;
 }
 
 function isValidUtf8Buffer(buf: Buffer): boolean {
@@ -260,13 +269,20 @@ export class HostLocalBoxClient implements BoxClientLike {
     this.allowedRoots = [...dedup];
 
     const defaultBlocked = [
+      path.join(this.cfg.hostDataDir, 'host.db'),
+      path.join(this.cfg.hostDataDir, 'host.db-wal'),
+      path.join(this.cfg.hostDataDir, 'host.db-shm'),
       path.join(this.cfg.hostDataDir, 'host.sqlite'),
       path.join(this.cfg.hostDataDir, 'host.sqlite-wal'),
       path.join(this.cfg.hostDataDir, 'host.sqlite-shm'),
       path.join(this.cfg.hostDataDir, '.vault-key'),
       path.join(this.cfg.hostDataDir, 'vault.key'),
     ];
-    this.blockedPaths = [...new Set([...defaultBlocked, ...this.cfg.blockedPaths].map((p) => path.resolve(p)))];
+    this.blockedPaths = [
+      ...new Set(
+        [...defaultBlocked, ...this.cfg.blockedPaths].map((p) => resolveLongestExistingRealPath(path.resolve(p))),
+      ),
+    ];
   }
 
   getWorkspaceRoot(): string {
@@ -301,7 +317,16 @@ export class HostLocalBoxClient implements BoxClientLike {
       }
     }
     const base = path.basename(abs).toLowerCase();
-    if (base === '.vault-key' || base === 'vault.key' || base === 'host.sqlite' || base === 'host.sqlite-wal' || base === 'host.sqlite-shm') {
+    if (
+      base === '.vault-key' ||
+      base === 'vault.key' ||
+      base === 'host.db' ||
+      base === 'host.db-wal' ||
+      base === 'host.db-shm' ||
+      base === 'host.sqlite' ||
+      base === 'host.sqlite-wal' ||
+      base === 'host.sqlite-shm'
+    ) {
       throw new BoxdError(403, 'path_forbidden', `Access denied to protected Host credential/database file: ${base}`);
     }
   }
@@ -1007,8 +1032,11 @@ export class HostLocalBoxClient implements BoxClientLike {
       throw new BoxdError(501, 'unsupported', 'Host GUI is unavailable');
     }
     if (gui.backend === 'macos') {
-      const safeName = id.replace(/"/g, '\\"');
-      execFileSync('osascript', ['-e', `tell application "${safeName}" to activate`], { timeout: 3000 });
+      execFileSync(
+        'osascript',
+        ['-e', 'on run argv\n  tell application (item 1 of argv) to activate\nend run', '--', id],
+        { timeout: 3000 },
+      );
       return { ok: true };
     }
     if (gui.backend === 'x11' && gui.hasWmctrl) {
@@ -1036,15 +1064,40 @@ export class HostLocalBoxClient implements BoxClientLike {
     }
     if (gui.backend === 'macos') {
       if (route === '/v1/keyboard/type') {
-        const text = String(body.text ?? '').replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-        execFileSync('osascript', ['-e', `tell application "System Events" to keystroke "${text}"`], { timeout: 5000 });
+        execFileSync(
+          'osascript',
+          ['-e', 'on run argv\n  tell application "System Events" to keystroke (item 1 of argv)\nend run', '--', String(body.text ?? '')],
+          { timeout: 5000 },
+        );
         return { ok: true };
       }
       if (route === '/v1/keyboard/key') {
+        const MAC_KEY_CODES: Record<string, number> = {
+          return: 36,
+          enter: 36,
+          tab: 48,
+          space: 49,
+          backspace: 51,
+          delete: 51,
+          escape: 53,
+          esc: 53,
+          left: 123,
+          right: 124,
+          down: 125,
+          up: 126,
+        };
         const keys = Array.isArray(body.keys) ? body.keys.map(String) : [String(body.keys ?? '')];
         for (const k of keys) {
-          const safe = k.replace(/"/g, '\\"');
-          execFileSync('osascript', ['-e', `tell application "System Events" to keystroke "${safe}"`], { timeout: 3000 });
+          const code = MAC_KEY_CODES[k.trim().toLowerCase()];
+          if (code !== undefined) {
+            execFileSync('osascript', ['-e', `tell application "System Events" to key code ${code}`], { timeout: 3000 });
+          } else {
+            execFileSync(
+              'osascript',
+              ['-e', 'on run argv\n  tell application "System Events" to keystroke (item 1 of argv)\nend run', '--', k],
+              { timeout: 3000 },
+            );
+          }
         }
         return { ok: true };
       }
@@ -1075,12 +1128,12 @@ export class HostLocalBoxClient implements BoxClientLike {
         return { ok: true };
       }
       if (route === '/v1/keyboard/type') {
-        execFileSync('xdotool', ['type', '--delay', String(Number(body.delayMs ?? 12)), String(body.text ?? '')], { timeout: 5000 });
+        execFileSync('xdotool', ['type', '--delay', String(Number(body.delayMs ?? 12)), '--', String(body.text ?? '')], { timeout: 5000 });
         return { ok: true };
       }
       if (route === '/v1/keyboard/key') {
         const keys = Array.isArray(body.keys) ? body.keys.map(String) : [String(body.keys ?? '')];
-        execFileSync('xdotool', ['key', ...keys], { timeout: 3000 });
+        execFileSync('xdotool', ['key', '--', ...keys], { timeout: 3000 });
         return { ok: true };
       }
     }

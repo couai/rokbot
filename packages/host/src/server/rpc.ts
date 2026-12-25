@@ -2169,10 +2169,17 @@ export class RpcRouter {
         const id = optStr(args, 'agentId', method) ?? str(args, 'id', method, { min: 1 });
         this.deps.auth.assertAgentAccess(auth, id);
         const wfId = optStr(args, 'workflowId', method) ?? str(args, 'wfId', method, { min: 1 });
-        const cur = this.deps.db.db.prepare('SELECT id, name, description, content FROM skills WHERE id = ?').get(wfId) as
+        const cur = this.deps.db.db.prepare('SELECT id, agent_id, name, description, content FROM skills WHERE id = ?').get(wfId) as
           | Record<string, unknown>
           | undefined;
         if (!cur) throw notFound(`workflow not found: ${wfId}`);
+        if (cur.agent_id) {
+          if (String(cur.agent_id) !== id) {
+            this.deps.auth.assertAgentAccess(auth, String(cur.agent_id));
+          }
+        } else if (auth.user.role !== 'admin') {
+          throw forbidden('admin role required to update global workflow');
+        }
         const name = optStr(args, 'name', method) ?? String(cur.name);
         const content = optStr(args, 'content', method) ?? String(cur.content ?? '');
         const description = optStr(args, 'description', method) ?? String(cur.description ?? '');
@@ -2187,7 +2194,18 @@ export class RpcRouter {
         const id = optStr(args, 'agentId', method) ?? str(args, 'id', method, { min: 1 });
         this.deps.auth.assertAgentAccess(auth, id);
         const wfId = optStr(args, 'workflowId', method) ?? str(args, 'wfId', method, { min: 1 });
-        this.deps.db.db.prepare('DELETE FROM skills WHERE id = ? AND (agent_id = ? OR agent_id IS NULL)').run(wfId, id);
+        const cur = this.deps.db.db.prepare('SELECT id, agent_id FROM skills WHERE id = ?').get(wfId) as
+          | { id: string; agent_id: string | null }
+          | undefined;
+        if (!cur) throw notFound(`workflow not found: ${wfId}`);
+        if (cur.agent_id) {
+          if (cur.agent_id !== id) {
+            this.deps.auth.assertAgentAccess(auth, cur.agent_id);
+          }
+        } else if (auth.user.role !== 'admin') {
+          throw forbidden('admin role required to delete global workflow');
+        }
+        this.deps.db.db.prepare('DELETE FROM skills WHERE id = ?').run(wfId);
         this.deps.bus.publish('workflows', { agentId: id }, { ownerUserId: auth.user.id, agentId: id });
         return { ok: true, id: wfId };
       }
@@ -2196,10 +2214,15 @@ export class RpcRouter {
         const id = optStr(args, 'agentId', method) ?? str(args, 'id', method, { min: 1 });
         this.deps.auth.assertAgentAccess(auth, id);
         const wfId = optStr(args, 'workflowId', method) ?? str(args, 'wfId', method, { min: 1 });
-        const wf = this.deps.db.db.prepare('SELECT id, name, content FROM skills WHERE id = ?').get(wfId) as
-          | { id: string; name: string; content: string }
+        const wf = this.deps.db.db.prepare('SELECT id, agent_id, name, content, published FROM skills WHERE id = ?').get(wfId) as
+          | { id: string; agent_id: string | null; name: string; content: string; published: number }
           | undefined;
         if (!wf) throw notFound(`workflow not found: ${wfId}`);
+        if (wf.agent_id && wf.agent_id !== id && !wf.published) {
+          this.deps.auth.assertAgentAccess(auth, wf.agent_id);
+        } else if (!wf.agent_id && !wf.published && auth.user.role !== 'admin') {
+          throw forbidden('access denied to unpublished global workflow');
+        }
         const inputText = optStr(args, 'input', method) ?? '';
         const prompt = `Execute workflow "${wf.name}":\n\n${wf.content}${inputText ? `\n\nInput:\n${inputText}` : ''}`;
         return this.deps.kernel.sendPrompt({
@@ -2704,12 +2727,31 @@ export class RpcRouter {
         }
         if (method === 'publishSkill' || method === 'resyncPublishedSkill' || method === 'unpublishSkill') {
           const wfId = str(args, 'workflowId', method, { min: 1 });
+          const cur = this.deps.db.db.prepare('SELECT id, agent_id FROM skills WHERE id = ?').get(wfId) as
+            | { id: string; agent_id: string | null }
+            | undefined;
+          if (!cur) throw notFound(`skill not found: ${wfId}`);
+          if (cur.agent_id) {
+            this.deps.auth.assertAgentAccess(auth, cur.agent_id);
+          } else if (auth.user.role !== 'admin') {
+            throw forbidden('admin role required to publish/unpublish global skill');
+          }
           const pub = method === 'unpublishSkill' ? 0 : 1;
           this.deps.db.db.prepare('UPDATE skills SET published = ?, updated_at_ms = ? WHERE id = ?').run(pub, Date.now(), wfId);
           return { ok: true };
         }
         if (method === 'skillsCatalog') {
-          const rows = this.deps.db.db.prepare('SELECT id, name, description, published FROM skills').all();
+          const rows =
+            auth.user.role === 'admin'
+              ? this.deps.db.db.prepare('SELECT id, name, description, published FROM skills').all()
+              : this.deps.db.db
+                  .prepare(
+                    `SELECT s.id, s.name, s.description, s.published
+                     FROM skills s
+                     LEFT JOIN agents a ON a.id = s.agent_id
+                     WHERE s.published = 1 OR a.owner_user_id = ?`,
+                  )
+                  .all(auth.user.id);
           return { items: rows };
         }
         if (method === 'getMcpState' || method === 'listBoxMcpServers') {

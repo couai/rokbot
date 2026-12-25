@@ -89,9 +89,12 @@ export async function handleConnectorRoutes(
       throw badRequest('OAuth PKCE manager is unavailable on this host');
     }
     const envPrefix = `ROKBOT_OAUTH_${connector.id.toUpperCase().replace(/[^A-Z0-9]+/g, '_')}`;
-    const authorizeUrl = String(body.authorizeUrl ?? process.env[`${envPrefix}_AUTHORIZE_URL`] ?? '').trim();
-    const clientId = String(body.clientId ?? process.env[`${envPrefix}_CLIENT_ID`] ?? '').trim();
-    const tokenUrlRaw = String(body.tokenUrl ?? process.env[`${envPrefix}_TOKEN_URL`] ?? '').trim();
+    const rawAuthUrl = typeof body.authorizeUrl === 'string' ? body.authorizeUrl.trim() : '';
+    const rawClientId = typeof body.clientId === 'string' ? body.clientId.trim() : '';
+    const rawTokenUrl = typeof body.tokenUrl === 'string' ? body.tokenUrl.trim() : '';
+    const authorizeUrl = rawAuthUrl || (process.env[`${envPrefix}_AUTHORIZE_URL`] ?? '').trim();
+    const clientId = rawClientId || (process.env[`${envPrefix}_CLIENT_ID`] ?? '').trim();
+    const tokenUrlRaw = rawTokenUrl || (process.env[`${envPrefix}_TOKEN_URL`] ?? '').trim();
     const origin = ctx.origin?.replace(/\/+$/, '') || `http://${url.host}`;
     const redirectUri = String(body.redirectUri ?? `${origin}/oauth/callback`).trim();
     const scopes = Array.isArray(body.scopes)
@@ -194,6 +197,15 @@ export async function handleConnectorRoutes(
     const connId = decodeURIComponent(exportOneMatch[1]!);
     if (!connectors.getConnector(connId)) throw notFound(`connector not found: ${connId}`);
     sendJson(res, 200, connectors.exportPackage(connId));
+    return true;
+  }
+
+  // /accounts (aggregate across connectors) — must precede /:id
+  if (subPath === '/accounts' && method === 'GET') {
+    const accounts = connectors.listInstalled().flatMap((conn) =>
+      conn.accounts.map((a) => ({ ...a, connectorId: conn.id, connectorName: conn.name })),
+    );
+    sendJson(res, 200, { ok: true, accounts });
     return true;
   }
 

@@ -7212,7 +7212,7 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
     var tasks = [
       api('/connectors').catch(function () { return localApi('/connectors').catch(function () { return { connectors: [] }; }); }),
       api('/connectors/catalog').catch(function () { return localApi('/connectors/catalog').catch(function () { return { catalog: [] }; }); }),
-      localApi('/computers').catch(function () { return api('/boxes').catch(function () { return { computers: [] }; }); }),
+      api('/computers').catch(function () { return api('/boxes').catch(function () { return { computers: [] }; }); }),
       loadPlugins().catch(function () {}),
       loadSkillsAndAutomations().catch(function () {})
     ];
@@ -7417,7 +7417,7 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
         '<tr>' +
         '<td><strong>' + esc(s.name || s.id) + '</strong><div class="mono" style="font-size:11px;color:var(--text-muted)">' + esc(s.id) + '</div></td>' +
         '<td style="font-size:12.5px;color:var(--text-secondary)">' + esc(s.description || '-') + '</td>' +
-        '<td>' + switchHtml('', s.enabled !== false, 'data-skill-toggle="' + esc(s.id) + '"') + '</td>' +
+        '<td>' + switchHtml('', s.published !== undefined ? Boolean(s.published) : (s.enabled !== false), 'data-skill-toggle="' + esc(s.id) + '"') + '</td>' +
         '<td><button type="button" class="btn btn-danger btn-xs" data-skill-del="' + esc(s.id) + '">' + esc(t('删除', 'Delete')) + '</button></td>' +
         '</tr>'
       );
@@ -7427,7 +7427,7 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
       return (
         '<tr>' +
         '<td><strong>' + esc(a.name || a.title || a.id) + '</strong><div class="mono" style="font-size:11px;color:var(--text-muted)">' + esc(a.agentId || a.agent_id || '-') + '</div></td>' +
-        '<td class="mono" style="font-size:12px">' + esc(a.schedule || a.cron || a.rrule || '-') + '</td>' +
+        '<td class="mono" style="font-size:12px">' + esc((a.schedule && typeof a.schedule === 'object' ? (a.schedule.cron || a.schedule.rrule || a.schedule.kind) : a.schedule) || a.cron || a.rrule || '-') + '</td>' +
         '<td>' + switchHtml('', Boolean(a.enabled !== false && a.status !== 'paused'), 'data-auto-toggle="' + esc(a.id) + '"') + '</td>' +
         '<td style="font-size:12px">' + esc(a.lastRunAtMs ? fmtTime(a.lastRunAtMs) : '-') + '</td>' +
         '<td class="row" style="gap:6px">' +
@@ -7645,7 +7645,7 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
               body: JSON.stringify({
                 name: document.getElementById('skName').value.trim(),
                 description: document.getElementById('skDesc').value.trim(),
-                instructions: document.getElementById('skBody').value
+                content: document.getElementById('skBody').value
               })
             });
             close();
@@ -7662,7 +7662,7 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
       skTogs[i].onchange = async function () {
         var sid = this.getAttribute('data-skill-toggle');
         try {
-          await api('/skills/' + encodeURIComponent(sid), { method: 'PATCH', body: JSON.stringify({ enabled: this.checked }) });
+          await api('/skills/' + encodeURIComponent(sid), { method: 'PATCH', body: JSON.stringify({ published: this.checked }) });
           toast(this.checked ? t('技能已启用', 'Skill enabled') : t('技能已停用', 'Skill disabled'), 'success');
         } catch (err) { toast(err.message, 'danger'); }
       };
@@ -7711,7 +7711,7 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
               body: JSON.stringify({
                 name: document.getElementById('auName').value.trim(),
                 agentId: document.getElementById('auAgent').value.trim(),
-                schedule: document.getElementById('auCron').value.trim(),
+                cron: document.getElementById('auCron').value.trim(),
                 prompt: document.getElementById('auPrompt').value
               })
             });
@@ -8049,7 +8049,7 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
         var url = document.getElementById('cmUrl').value.trim();
         var token = document.getElementById('cmToken').value.trim();
         try {
-          await api('/connectors', { method: 'POST', body: JSON.stringify({ id: 'mcp-' + Date.now().toString(36), name: name, kind: kind, category: 'custom', url: url, enabled: true, config: token ? { token: token } : {} }) });
+          await api('/connectors', { method: 'POST', body: JSON.stringify({ id: 'mcp-' + Date.now().toString(36), name: name, kind: kind, category: 'custom', url: url, enabled: true, auth: token ? { bearerToken: token } : {} }) });
           close();
           toast(t('自定义 MCP 已添加', 'Custom MCP added'), 'success');
           await loadConnectors();
@@ -8079,7 +8079,7 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
         e.preventDefault();
         try {
           var parsed = JSON.parse(document.getElementById('appJsonText').value);
-          await api('/connectors/import-app', { method: 'POST', body: JSON.stringify(parsed) });
+          await api('/connectors/import', { method: 'POST', body: JSON.stringify(parsed) });
           close();
           toast(t('rokbot-app 已导入', 'rokbot-app imported'), 'success');
           await loadConnectors();
@@ -8114,7 +8114,7 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
 
     var rowsHtml = filtered.map(function (w) {
       var aid = w.agent_id || w.agentId || '';
-      var inboundUrl = pubBase + '/hooks/' + encodeURIComponent(w.id);
+      var inboundUrl = w.inboundUrl || (pubBase + '/webhooks/trigger/' + encodeURIComponent(w.id));
       var targetUrl = w.target_url || w.targetUrl || '';
       return (
         '<tr>' +

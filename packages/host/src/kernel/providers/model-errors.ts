@@ -278,9 +278,15 @@ export function rejectedOptionalParam(
       (name) => param === name || param.startsWith(`${name}.`) || param.startsWith(`${name}[`),
     );
   }
-  return candidates.find((name) =>
-    new RegExp(`(^|[^\\w.])${name.replace(/[.[\]]/g, '\\$&')}(?![\\w])`).test(message),
+  const hasRejectionContext = /\b(?:unknown|unsupported|unrecognized|invalid|extra|unexpected|not\s+allowed|not\s+supported|disallowed|forbidden)\b/i.test(
+    message,
   );
+  return candidates.find((name) => {
+    const escaped = name.replace(/[.[\]]/g, '\\$&');
+    // Match explicitly quoted parameter names or parameter names accompanied by a rejection keyword.
+    if (new RegExp(`["'\`]${escaped}["'\`]`).test(message)) return true;
+    return hasRejectionContext && new RegExp(`(^|[^\\w.])${escaped}(?![\\w])`).test(message);
+  });
 }
 
 /** Delete a dot-separated path from a JSON request body, pruning empty parent objects. */

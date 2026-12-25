@@ -11,6 +11,8 @@ export interface ToolCall {
   name: string;
   /** Parsed JSON arguments. */
   arguments: Record<string, unknown>;
+  /** Provider-specific opaque metadata (e.g. Gemini `extra_content.google.thought_signature`). */
+  extraContent?: Record<string, unknown>;
 }
 
 export interface ReasoningOrigin {

@@ -326,15 +326,11 @@ export class BoxUpdaterService {
 
   getConfig(): BoxUpdaterConfig {
     const raw = this.db.getJsonScope<Partial<BoxUpdaterConfig>>('box_updater_config', {});
+    const nonEmpty = (v: unknown): string | undefined =>
+      typeof v === 'string' && v.trim() !== '' ? v.trim() : undefined;
     return {
-      upstreamImage:
-        typeof raw.upstreamImage === 'string'
-          ? raw.upstreamImage.trim()
-          : process.env.ROKBOT_BOX_UPSTREAM_IMAGE?.trim() || '',
-      containerName:
-        typeof raw.containerName === 'string'
-          ? raw.containerName.trim()
-          : process.env.ROKBOT_BOX_CONTAINER?.trim() || '',
+      upstreamImage: nonEmpty(raw.upstreamImage) ?? nonEmpty(process.env.ROKBOT_BOX_UPSTREAM_IMAGE) ?? '',
+      containerName: nonEmpty(raw.containerName) ?? nonEmpty(process.env.ROKBOT_BOX_CONTAINER) ?? '',
       autoCheck: raw.autoCheck !== false,
       updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : new Date(0).toISOString(),
     };
@@ -486,12 +482,15 @@ export class BoxUpdaterService {
     }
     try {
       const cfg = this.boxManager.getConfig();
-      const execUrl = cfg.remoteExecUrl?.trim().replace(/\/+$/, '');
+      const def = this.boxManager.getDefaultEndpoint();
+      const execUrl = (def?.execBaseUrl || cfg.remoteExecUrl || '').trim().replace(/\/+$/, '');
       if (!execUrl || cfg.mode === 'none' || cfg.mode === 'host') {
         return { ok: false };
       }
       const headers: Record<string, string> = {};
-      if (cfg.remoteToken) headers.Authorization = `Bearer ${cfg.remoteToken}`;
+      const token = def?.token || cfg.remoteToken;
+      if (token) headers.Authorization = `Bearer ${token}`;
+      if (def?.edgeCookie) headers.Cookie = def.edgeCookie;
       const ctrl = new AbortController();
       const timer = setTimeout(() => ctrl.abort(), 3_000);
       let resp: Response;
@@ -719,7 +718,7 @@ export class BoxUpdaterService {
       currentImageVersion: boxdHealth.imageVersion ?? persisted.lastAppliedVersion ?? null,
       remoteDigest,
       latestVersion: latestVersionRaw,
-      latestImage: latestImageRaw ?? (remoteDigest ? configuredImage : null),
+      latestImage: cfg.upstreamImage ? configuredImage : (latestImageRaw ?? (remoteDigest ? configuredImage : null)),
       releaseNotes,
       publishedAt,
       updateAvailable,
@@ -799,7 +798,8 @@ export class BoxUpdaterService {
       throw badRequest('No local Box container found to update');
     }
     const socketPath = status.dockerSocketPath;
-    const targetImage = opts.image?.trim() || status.latestImage || status.configuredImage;
+    const updaterCfg = this.getConfig();
+    const targetImage = opts.image?.trim() || updaterCfg.upstreamImage || status.latestImage || status.configuredImage;
     const parsedRef = parseImageRef(targetImage);
     let pulled = false;
 

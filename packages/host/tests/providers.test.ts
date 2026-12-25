@@ -408,7 +408,7 @@ describe('Anthropic Messages provider', () => {
       { type: 'reasoning', delta: 'Hmm' },
       { type: 'text', delta: 'Answer' },
       { type: 'tool-call', call: { id: 'toolu_1', name: 'calc', arguments: { x: 42 } } },
-      { type: 'usage', usage: { input: 50, output: 33, cacheRead: 12, cacheWrite: 5 } },
+      { type: 'usage', usage: { input: 67, output: 33, cacheRead: 12, cacheWrite: 5 } },
       { type: 'done', stopReason: 'tool_calls' },
     ]);
   });

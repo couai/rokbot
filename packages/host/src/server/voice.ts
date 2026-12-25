@@ -1462,11 +1462,21 @@ export class VoiceGateway {
     };
 
     const enqueueTurn = (itemId: string, userText: string, userPcm: Buffer | null) => {
-      turnQueue = turnQueue.then(() =>
-        this.processVoiceTurn(session, activeCall, sendEvent, itemId, userText, userPcm, callTurns, (next) => {
-          activeResponse = next;
-        }),
-      );
+      turnQueue = turnQueue
+        .then(() =>
+          this.processVoiceTurn(session, activeCall, sendEvent, itemId, userText, userPcm, callTurns, (next) => {
+            activeResponse = next;
+          }),
+        )
+        .catch((err) => {
+          sendEvent('error', {
+            error: {
+              type: 'server_error',
+              code: 'voice_turn_failed',
+              message: err instanceof Error ? err.message : String(err),
+            },
+          });
+        });
     };
 
     ws.on('message', (data, isBinary) => {
@@ -1654,6 +1664,12 @@ export class VoiceGateway {
         const toAgentId = typeof msg.toAgentId === 'string' ? msg.toAgentId.trim() : '';
         if (!toAgentId) {
           sendEvent('error', { error: { type: 'invalid_request_error', code: 'missing_target', message: 'toAgentId required' } });
+          return;
+        }
+        const targetAgent = this.db.getAgentRecord(toAgentId);
+        const caller = this.db.getUserById(session.userId);
+        if (!targetAgent || (caller?.role !== 'admin' && targetAgent.ownerUserId !== session.userId)) {
+          sendEvent('error', { error: { type: 'invalid_request_error', code: 'forbidden_target', message: 'access denied to target agent' } });
           return;
         }
         const transferred = this.transferActiveCall({

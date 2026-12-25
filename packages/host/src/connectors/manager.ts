@@ -209,6 +209,49 @@ export class ConnectorsManager {
     return this.listAccounts(connectorId).find((a) => a.id === accountId)!;
   }
 
+  updateAccountCredentials(
+    connectorId: string,
+    accountId: string,
+    patch: {
+      accessToken?: string;
+      refreshToken?: string;
+      expiresAtMs?: number | null;
+      status?: string;
+      extraCredentials?: Record<string, unknown>;
+    },
+  ): ConnectorAccount {
+    const existing = this.db.db
+      .prepare('SELECT id FROM connector_accounts WHERE id = ? AND connector_id = ?')
+      .get(accountId, connectorId) as { id: string } | undefined;
+    if (!existing) throw new HttpError(404, `account not found: ${accountId}`);
+    const prevCreds = this.getAccountCredentials(accountId);
+    const nextCreds: Record<string, unknown> = {
+      ...prevCreds,
+      ...(patch.extraCredentials ?? {}),
+      ...(patch.accessToken !== undefined ? { accessToken: patch.accessToken } : {}),
+      ...(patch.refreshToken !== undefined ? { refreshToken: patch.refreshToken } : {}),
+    };
+    const now = Date.now();
+    this.db.db
+      .prepare(
+        `UPDATE connector_accounts
+         SET credentials_json = ?, expires_at_ms = COALESCE(?, expires_at_ms), status = COALESCE(?, status), last_refreshed_at_ms = ?
+         WHERE id = ? AND connector_id = ?`,
+      )
+      .run(
+        sealSecretObject(this.db.dataDir, nextCreds),
+        patch.expiresAtMs ?? null,
+        patch.status ?? 'active',
+        now,
+        accountId,
+        connectorId,
+      );
+    this.db.db
+      .prepare("UPDATE connectors SET status = 'connected', last_error = NULL, updated_at_ms = ? WHERE id = ?")
+      .run(now, connectorId);
+    return this.listAccounts(connectorId).find((a) => a.id === accountId)!;
+  }
+
   removeAccount(connectorId: string, accountId: string): void {
     const tx = this.db.db.transaction(() => {
       const res = this.db.db
@@ -304,6 +347,7 @@ export class ConnectorsManager {
     config?: Record<string, unknown>;
     auth?: Record<string, unknown>;
     tools?: ConnectorToolDef[];
+    disabledTools?: string[];
     account?: { label?: string; email?: string; accessToken?: string; apiKey?: string; demo?: boolean };
   }): ExtendedInstalledConnector {
     const catItem = input.catalogId ? findCatalogItem(input.catalogId) : input.id ? findCatalogItem(input.id) : undefined;
@@ -317,6 +361,7 @@ export class ConnectorsManager {
         config: input.config,
         auth: input.auth,
         tools: input.tools,
+        ...(input.disabledTools !== undefined ? { disabledTools: input.disabledTools } : {}),
       });
     }
 
@@ -331,6 +376,7 @@ export class ConnectorsManager {
       ...(catItem?.command ? { command: catItem.command } : {}),
       ...(catItem?.args ? { args: catItem.args } : {}),
       ...(input.config ?? {}),
+      ...(input.disabledTools !== undefined ? { disabledTools: input.disabledTools } : {}),
     };
     const auth: Record<string, unknown> = { ...(input.auth ?? {}) };
     const defaultTools: ConnectorToolDef[] =

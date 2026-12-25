@@ -116,6 +116,9 @@ export class CuaRelay {
     const now = Date.now();
     const id = (input.id?.trim() || `desk-${uuid().slice(0, 10)}`).replace(/[^A-Za-z0-9._-]/g, '-');
     const existing = this.getComputer(id);
+    if (existing && userId && existing.userId && existing.userId !== userId) {
+      throw new HttpError(403, `computer ID "${id}" is owned by another user`);
+    }
     const label = input.label?.trim() || input.hostname?.trim() || existing?.label || 'Desktop Computer';
     const platform = input.platform?.trim() || existing?.platform || process.platform;
     const cuaEnabled = input.cuaEnabled !== undefined ? input.cuaEnabled : true;
@@ -218,10 +221,15 @@ export class CuaRelay {
     return this.getComputer(id)!;
   }
 
-  listComputers(): ExtendedDesktopComputer[] {
-    const rows = this.db.db
-      .prepare('SELECT * FROM registered_computers ORDER BY last_seen_at_ms DESC')
-      .all() as Record<string, unknown>[];
+  listComputers(userId?: string, role?: 'admin' | 'member'): ExtendedDesktopComputer[] {
+    const rows =
+      userId && role !== 'admin'
+        ? (this.db.db
+            .prepare('SELECT * FROM registered_computers WHERE user_id = ? ORDER BY last_seen_at_ms DESC')
+            .all(userId) as Record<string, unknown>[])
+        : (this.db.db
+            .prepare('SELECT * FROM registered_computers ORDER BY last_seen_at_ms DESC')
+            .all() as Record<string, unknown>[]);
     return rows.map((r) => this.mapComputer(r));
   }
 
@@ -232,11 +240,14 @@ export class CuaRelay {
     return r ? this.mapComputer(r) : null;
   }
 
-  resolveTargetComputer(preferredId?: string): ExtendedDesktopComputer | null {
+  resolveTargetComputer(preferredId?: string, userId?: string, role?: 'admin' | 'member'): ExtendedDesktopComputer | null {
     if (preferredId && preferredId !== 'local' && preferredId !== 'local-virtual') {
-      return this.getComputer(preferredId);
+      const comp = this.getComputer(preferredId);
+      if (!comp) return null;
+      if (userId && role !== 'admin' && comp.userId && comp.userId !== userId) return null;
+      return comp;
     }
-    const all = this.listComputers();
+    const all = this.listComputers(userId, role);
     return all.find((c) => c.connected && c.cuaEnabled) ?? all[0] ?? null;
   }
 
@@ -245,6 +256,7 @@ export class CuaRelay {
     const connected = Boolean(r.connected);
     return {
       id: String(r.id),
+      ...(r.user_id ? { userId: String(r.user_id) } : {}),
       label: String(r.label),
       hostname: r.hostname ? String(r.hostname) : undefined,
       platform: String(r.platform),
@@ -410,11 +422,12 @@ export class CuaRelay {
     action: string,
     args: Record<string, unknown> = {},
     timeoutMs = 15_000,
+    caller?: { userId?: string; role?: 'admin' | 'member' },
   ): Promise<CuaActionResult> {
     if (!this.isCuaPluginEnabled()) {
       throw new HttpError(403, 'cua-driver plugin is disabled');
     }
-    const target = this.resolveTargetComputer(computerId);
+    const target = this.resolveTargetComputer(computerId, caller?.userId, caller?.role);
     if (!target) {
       if (computerId === 'local' || computerId === 'local-virtual') {
         return Promise.resolve({
@@ -424,6 +437,9 @@ export class CuaRelay {
         });
       }
       throw new HttpError(404, `computer not found: ${computerId}`);
+    }
+    if (caller?.userId && caller.role !== 'admin' && target.userId && target.userId !== caller.userId) {
+      throw new HttpError(403, `Access denied to computer ${target.id}`);
     }
     if (!target.cuaEnabled) {
       throw new HttpError(403, `CUA is disabled on computer ${target.id}`);

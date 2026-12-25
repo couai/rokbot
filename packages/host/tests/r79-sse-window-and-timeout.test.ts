@@ -361,16 +361,56 @@ describe('r79 SSE replay cap, provider idle timeout, and composing reset', () =>
     });
 
     // toAgentSummary must self-heal stale working/runningWorkers when idle with no live workers
+    // and upgrade legacy "34/37 tasks done" summary to the lead open task's short title
     const rawRec = server.db.getAgentRecord('main')!;
     const summary = server.db.toAgentSummary(rawRec, false);
-    expect((summary.activeProgress as { phase?: string; runningWorkers?: number }).phase).toBe('waiting');
-    expect((summary.activeProgress as { runningWorkers?: number }).runningWorkers).toBe(0);
+    const summaryAp = summary.activeProgress as {
+      phase?: string;
+      runningWorkers?: number;
+      title?: string;
+      summary?: string;
+    };
+    expect(summaryAp.phase).toBe('waiting');
+    expect(summaryAp.runningWorkers).toBe(0);
+    expect(summaryAp.title).toBe('Monitor colab v14');
+    expect(summaryAp.summary).toBe('Monitor colab v14');
 
-    // recoverInterruptedRuns must persist the healed phase back to SQLite without appending interruption error
+    // recoverInterruptedRuns must persist the healed phase + short title back to SQLite without appending interruption error
     recoverInterruptedRuns(server.db, server.bus);
     const healedRec = server.db.getAgentRecord('main')!;
-    expect((healedRec.activeProgress as { phase?: string; runningWorkers?: number }).phase).toBe('waiting');
-    expect((healedRec.activeProgress as { runningWorkers?: number }).runningWorkers).toBe(0);
+    const healedAp = healedRec.activeProgress as {
+      phase?: string;
+      runningWorkers?: number;
+      title?: string;
+      summary?: string;
+    };
+    expect(healedAp.phase).toBe('waiting');
+    expect(healedAp.runningWorkers).toBe(0);
+    expect(healedAp.title).toBe('Monitor colab v14');
+    expect(healedAp.summary).toBe('Monitor colab v14');
+
+    // recomputeActiveProgress prefers in_progress over queued and clips long titles cleanly
+    server.db.mutateAgentTask('main', {
+      op: 'create',
+      key: 'queued-later',
+      title: 'Queued lower-priority item',
+      status: 'queued',
+    });
+    const recomputed = server.db.recomputeActiveProgress('main') as { title?: string; summary?: string };
+    expect(recomputed.title).toBe('Monitor colab v14');
+    expect(recomputed.summary).toBe('Monitor colab v14');
+
+    const longTitle = '这是一个非常非常非常非常非常非常非常非常非常非常非常非常非常非常长的任务标题用于测试截断';
+    server.db.mutateAgentTask('main', {
+      op: 'update',
+      key: 'colab-v14',
+      title: longTitle,
+      status: 'in_progress',
+    });
+    const clipped = server.db.recomputeActiveProgress('main') as { title?: string; summary?: string };
+    expect(clipped.title?.endsWith('…')).toBe(true);
+    expect(Array.from(clipped.title ?? '').length).toBeLessThanOrEqual(36);
+    expect(clipped.summary).toBe(clipped.title);
 
     // Run a normal turn on an agent with an open task -> returns to phase=waiting when done
     server.kernel.sendPrompt({
@@ -388,6 +428,29 @@ describe('r79 SSE replay cap, provider idle timeout, and composing reset', () =>
     expect((server.db.getAgentRecord('main')?.activeProgress as { phase?: string }).phase).toBe('working');
     server.kernel.interruptAgentRun('main');
     expect((server.db.getAgentRecord('main')?.activeProgress as { phase?: string }).phase).toBe('waiting');
+
+    // When all tracked tasks are marked done (open=0, blocked=0, runningWorkers=0), activeProgress clears to null
+    server.db.mutateAgentTask('main', { op: 'mark_done', key: 'colab-v14', done: true });
+    server.db.mutateAgentTask('main', { op: 'mark_done', key: 'queued-later', done: true });
+    expect(server.db.recomputeActiveProgress('main')).toBeNull();
+    expect(server.db.getAgentRecord('main')?.activeProgress).toBeNull();
+
+    // Legacy persisted "12/12 tasks done" rows also self-heal to null in toAgentSummary and recoverInterruptedRuns
+    server.db.updateAgentFields('main', {
+      isRunning: false,
+      activeProgress: {
+        summary: '12/12 tasks done',
+        phase: 'idle',
+        done: 12,
+        total: 12,
+        open: 0,
+        blocked: 0,
+        runningWorkers: 0,
+      },
+    });
+    expect(server.db.toAgentSummary(server.db.getAgentRecord('main')!, false).activeProgress).toBeNull();
+    recoverInterruptedRuns(server.db, server.bus);
+    expect(server.db.getAgentRecord('main')?.activeProgress).toBeNull();
   });
 
   it('SearchIndex indexes send-message object payloads and returns exact entryId', () => {

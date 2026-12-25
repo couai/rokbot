@@ -1,4 +1,4 @@
-import { createHash, createHmac, randomBytes } from 'node:crypto';
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import os from 'node:os';
@@ -54,6 +54,7 @@ import {
 import { renderCanvasShellHtml, renderSandboxedCanvasFrame } from './canvas-compiler.js';
 import { handleExtRoutes } from './ext-routes.js';
 import { clearExternalServiceConfigCache } from './external-services.js';
+import { handlePluginRoutes } from '../plugins/routes.js';
 import { getPluginEngine } from '../plugins/engine.js';
 import { PluginProxyRegistry } from '../plugins/proxy-registry.js';
 import { PluginTriggerEngine } from '../plugins/triggers.js';
@@ -67,6 +68,7 @@ import {
   type AgyRuntimeContext,
 } from '../plugins/agy-remote.js';
 import { handlePublicFederationIncoming } from './federation.js';
+import { renderInvitePageHtml, resolveInviteToken, type InviteTokenRecord } from './invite-page.js';
 import { LinkPreviewService, type DnsLookupFn } from './link-preview.js';
 import { LocalExecBridge } from './local-exec.js';
 import { handleLocalRoute } from './local-routes.js';
@@ -148,6 +150,8 @@ export interface HostServerOptions {
   hostBoxFullFs?: boolean;
   hostBoxGuiEnabled?: boolean;
   hostBoxVncUrl?: string;
+  hostBoxVncUsername?: string;
+  hostBoxVncPassword?: string;
   linkPreviewLookupFn?: DnsLookupFn;
   allowPrivateUpdateUpstream?: boolean;
   dockerSocketPath?: string;
@@ -291,6 +295,8 @@ export class HostServer {
       hostFullFs: opts.hostBoxFullFs,
       hostGuiEnabled: opts.hostBoxGuiEnabled,
       hostVncUrl: opts.hostBoxVncUrl,
+      hostVncUsername: opts.hostBoxVncUsername,
+      hostVncPassword: opts.hostBoxVncPassword,
       hostVersion: HOST_VERSION,
       fetchImpl: opts.fetchImpl as typeof fetch | undefined,
     });
@@ -366,8 +372,34 @@ export class HostServer {
       externalDir: opts.tailcatExternalDir,
       binaryPath: opts.tailcatBinaryPath,
     });
+    let cachedRelayCfg: { ts: number; relay: string; derpMapURL: string } | null = null;
     this.agyRuntime = createAgyRuntimeContext({
       tailcatStateDir: path.join(opts.dataDir, 'agy-tailcat'),
+      getTailcatRelayConfig: () => {
+        const now = Date.now();
+        if (cachedRelayCfg && now - cachedRelayCfg.ts < 30_000) {
+          return { relay: cachedRelayCfg.relay, derpMapURL: cachedRelayCfg.derpMapURL };
+        }
+        const cfg = this.tailcat.getConfig();
+        let relay = cfg.relay?.trim() || '';
+        let derpMapURL = cfg.derpMapURL?.trim() || '';
+        if (!relay && !derpMapURL) {
+          relay = process.env.ROKBOT_TAILCAT_RELAY?.trim() || '';
+          derpMapURL = process.env.ROKBOT_TAILCAT_DERP_MAP_URL?.trim() || '';
+        }
+        if (!relay && !derpMapURL) {
+          try {
+            const raw = fs.readFileSync(path.join(os.homedir(), 'rokbot-tailcat', 'state', 'tailcat.json'), 'utf8');
+            const parsed = JSON.parse(raw) as { relay?: unknown; derpMapURL?: unknown };
+            if (typeof parsed.relay === 'string') relay = parsed.relay.trim();
+            if (typeof parsed.derpMapURL === 'string') derpMapURL = parsed.derpMapURL.trim();
+          } catch {
+            // optional external runner state file
+          }
+        }
+        cachedRelayCfg = { ts: now, relay, derpMapURL };
+        return { relay, derpMapURL };
+      },
     });
     this.pluginTriggers = new PluginTriggerEngine(this.db, {
       bus: this.bus,
@@ -438,11 +470,32 @@ export class HostServer {
     });
 
     this.httpServer = http.createServer((req, res) => {
-      void this.handleRequest(req, res);
+      void this.handleRequest(req, res).catch((err) => {
+        if (!res.headersSent) {
+          try {
+            sendJson(res, 500, { error: err instanceof Error ? err.message : 'Internal server error' });
+          } catch {
+            res.end();
+          }
+        } else {
+          try {
+            res.end();
+          } catch {
+            // ignore
+          }
+        }
+      });
     });
 
     this.httpServer.on('upgrade', (req, socket, head) => {
-      const url = new URL(normalizeVncUpgradeUrl(req.url), `http://${req.headers.host || 'localhost'}`);
+      let url: URL;
+      try {
+        url = new URL(normalizeVncUpgradeUrl(req.url), `http://${req.headers.host || 'localhost'}`);
+      } catch {
+        socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+        socket.destroy();
+        return;
+      }
       const normPath = url.pathname.replace(/^\/+/, '/');
       if (normPath === '/local/voice/realtime') {
         this.voice.handleUpgrade(req, socket, head);
@@ -486,6 +539,13 @@ export class HostServer {
             if (!handled) {
               socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
               socket.destroy();
+            }
+          })
+          .catch(() => {
+            try {
+              socket.destroy();
+            } catch {
+              // ignore
             }
           });
         return;
@@ -571,8 +631,18 @@ export class HostServer {
       recoverInterruptedRuns(this.db, this.bus, {
         ledger: this.kernel.pendingWorkLedger,
         resumeAgent: ({ agentId, userId, prompt, role, resumeAttempts }) => {
+          const recoveredAtMs = Date.now();
           const trigger = () => {
             if (!this.db.db.open || this.kernel.pendingWorkLedger.shuttingDown) return;
+            if (this.recoveryResumeDelayMs > 0) {
+              if (this.kernel.isAgentBusy(agentId)) return;
+              const newerUser = this.db.db
+                .prepare(
+                  "SELECT 1 FROM transcript_entries WHERE agent_id = ? AND branched = 0 AND kind = 'message' AND timestamp_ms > ? AND payload_json LIKE '%\"role\":\"user\"%' LIMIT 1",
+                )
+                .get(agentId, recoveredAtMs);
+              if (newerUser) return;
+            }
             console.log(
               `[rokbot-host] Resuming interrupted work for agent ${agentId} (attempt ${resumeAttempts}/${DEFAULT_MAX_RESUME_ATTEMPTS})`,
             );
@@ -647,12 +717,104 @@ export class HostServer {
   }
 
   private getOrigin(req: IncomingMessage): string {
+    const rawXf = req.headers['x-forwarded-proto'];
     const proto =
-      typeof req.headers['x-forwarded-proto'] === 'string'
-        ? req.headers['x-forwarded-proto']
-        : 'http';
+      typeof rawXf === 'string' && rawXf.trim()
+        ? rawXf.split(',')[0]!.trim().toLowerCase()
+        : isHttpsRequest(req)
+          ? 'https'
+          : 'http';
     const host = req.headers.host ?? `127.0.0.1:${this.actualPort}`;
     return `${proto}://${host}`;
+  }
+
+  private async handleInviteRedeem(
+    req: IncomingMessage,
+    res: ServerResponse,
+    token: string,
+    publicOrigin: string,
+  ): Promise<void> {
+    const remoteIp = req.socket.remoteAddress ?? '127.0.0.1';
+    this.rateLimiter.consumeOrThrow(
+      `invite-accept:${remoteIp}`,
+      15,
+      60_000,
+      'too many invite attempts; retry later',
+    );
+    const invites = this.db.getJsonScope<InviteTokenRecord[]>('invite_tokens', []);
+    const resolution = resolveInviteToken(invites, token);
+    if (!resolution.ok) {
+      throw new HttpError(resolution.status, resolution.message, undefined, {
+        error: resolution.message,
+        reason: resolution.reason,
+      });
+    }
+    const body = (await readJson(req, 32 * 1024)) as Record<string, unknown>;
+    const username = typeof body.username === 'string' ? body.username.trim() : '';
+    const password = typeof body.password === 'string' ? body.password : '';
+    const displayName = typeof body.displayName === 'string' ? body.displayName.trim() : username;
+    const autoLogin = body.autoLogin === true;
+    const rawDeviceName = typeof body.deviceName === 'string' ? body.deviceName.trim() : '';
+    const safeDeviceName = (rawDeviceName || 'Web Browser').slice(0, 80);
+
+    const user = this.auth.createUser({
+      username,
+      displayName: displayName || username,
+      password,
+      role: resolution.role,
+    });
+    const latestInvites = this.db.getJsonScope<InviteTokenRecord[]>('invite_tokens', []);
+    this.db.setJsonScope(
+      'invite_tokens',
+      latestInvites.map((i) => (i.id === resolution.invite.id ? { ...i, uses: (i.uses ?? 0) + 1 } : i)),
+    );
+    this.db.recordSecurityAudit({
+      eventType: 'invite_redeemed',
+      actorUserId: user.id,
+      targetId: resolution.invite.id,
+      remoteIp,
+      outcome: 'allowed',
+      detail: { username: user.username, role: user.role },
+    });
+
+    let autoLoginResult: { deviceId: string; token: string } | null = null;
+    const headers: Record<string, string> = {};
+    if (autoLogin) {
+      try {
+        const loginRes = this.auth.login(
+          {
+            username: user.username,
+            password,
+            platform: 'web',
+            clientKind: 'web',
+            deviceName: safeDeviceName,
+          },
+          publicOrigin,
+          remoteIp,
+        );
+        autoLoginResult = { deviceId: loginRes.deviceId, token: loginRes.token };
+        headers['Set-Cookie'] = cookie(WEB_COOKIE_NAME, loginRes.token, {
+          maxAgeSec: 30 * 86400,
+          sameSite: 'Strict',
+          secure: isHttpsRequest(req),
+        });
+      } catch {
+        // User creation already succeeded; client can still sign in manually via /web/login
+      }
+    }
+
+    sendJson(
+      res,
+      201,
+      {
+        ok: true,
+        user: { id: user.id, username: user.username, displayName: user.displayName, role: user.role },
+        webLoginUrl: `${publicOrigin}/web/login`,
+        webAppUrl: `${publicOrigin}/web/`,
+        ...(autoLoginResult ? { autoLoggedIn: true, deviceId: autoLoginResult.deviceId } : {}),
+      },
+      headers,
+    );
   }
 
   private getPublicOrigin(req: IncomingMessage): string {
@@ -691,12 +853,16 @@ export class HostServer {
       return;
     }
 
-    const origin = this.getOrigin(req);
-    const publicOrigin = this.getPublicOrigin(req);
-    const url = new URL(req.url || '/', origin);
-    const pathname = url.pathname;
-
     try {
+      const origin = this.getOrigin(req);
+      const publicOrigin = this.getPublicOrigin(req);
+      let url: URL;
+      try {
+        url = new URL(req.url || '/', origin);
+      } catch {
+        throw badRequest('invalid request URL or Host header');
+      }
+      const pathname = url.pathname;
       /* ---------------------- 1. Health ---------------------- */
       if ((pathname === '/health' || pathname === '/healthz') && method === 'GET') {
         sendJson(res, 200, {
@@ -1109,66 +1275,122 @@ export class HostServer {
         return;
       }
 
-      const inviteMatch = /^\/invite\/([^/]+)$/.exec(pathname);
-      if (inviteMatch && (method === 'GET' || method === 'POST')) {
-        const token = decodeURIComponent(inviteMatch[1]!);
-        const invites = this.db.getJsonScope<Array<{
-          id: string;
-          token: string;
-          label?: string;
-          role?: 'admin' | 'member';
-          maxUses?: number;
-          uses?: number;
-          expiresAtMs?: number | null;
-          revokedAtMs?: number | null;
-          createdAtMs: number;
-        }>>('invite_tokens', []);
-        const inv = invites.find((i) => i.token === token);
-        const now = Date.now();
-        if (
-          !inv ||
-          inv.revokedAtMs ||
-          (inv.expiresAtMs && inv.expiresAtMs <= now) ||
-          (typeof inv.maxUses === 'number' && inv.maxUses > 0 && (inv.uses ?? 0) >= inv.maxUses)
-        ) {
-          throw notFound('invite not found or expired');
+      const publicInviteApiMatch = /^\/api\/public\/invites\/([^/]+)(?:\/(accept))?\/?$/.exec(pathname);
+      if (publicInviteApiMatch) {
+        let token: string;
+        try {
+          token = decodeURIComponent(publicInviteApiMatch[1]!);
+        } catch {
+          throw badRequest('invalid invite token');
         }
-        if (method === 'GET') {
+        const action = publicInviteApiMatch[2] ?? '';
+        if (!action && method === 'GET') {
+          const remoteIp = req.socket.remoteAddress ?? '127.0.0.1';
+          this.rateLimiter.consumeOrThrow(
+            `invite-inspect:${remoteIp}`,
+            60,
+            60_000,
+            'too many invite requests; retry later',
+          );
+          const invites = this.db.getJsonScope<InviteTokenRecord[]>('invite_tokens', []);
+          const resolution = resolveInviteToken(invites, token);
+          if (!resolution.ok) {
+            throw new HttpError(resolution.status, resolution.message, undefined, {
+              error: resolution.message,
+              reason: resolution.reason,
+            });
+          }
           sendJson(res, 200, {
             ok: true,
-            label: inv.label ?? 'Account Invite',
-            role: inv.role === 'admin' ? 'admin' : 'member',
+            label: resolution.label,
+            role: resolution.role,
             authMode: 'account-password',
-            expiresAtMs: inv.expiresAtMs ?? null,
+            expiresAtMs: resolution.invite.expiresAtMs ?? null,
+            maxUses: resolution.maxUses,
+            uses: resolution.uses,
+            remainingUses: resolution.remainingUses,
+            hostName: os.hostname(),
+            webLoginUrl: `${publicOrigin}/web/login`,
           });
           return;
         }
-        const body = (await readJson(req, 32 * 1024)) as Record<string, unknown>;
-        const username = typeof body.username === 'string' ? body.username.trim() : '';
-        const password = typeof body.password === 'string' ? body.password : '';
-        const displayName = typeof body.displayName === 'string' ? body.displayName.trim() : username;
-        const user = this.auth.createUser({
-          username,
-          displayName,
-          password,
-          role: inv.role === 'admin' ? 'admin' : 'member',
-        });
-        this.db.setJsonScope(
-          'invite_tokens',
-          invites.map((i) => (i.id === inv.id ? { ...i, uses: (i.uses ?? 0) + 1 } : i)),
+        if (action === 'accept' && method === 'POST') {
+          await this.handleInviteRedeem(req, res, token, publicOrigin);
+          return;
+        }
+        throw new HttpError(405, 'method not allowed');
+      }
+
+      const inviteMatch = /^\/invite\/([^/]+)\/?$/.exec(pathname);
+      if (inviteMatch && (method === 'GET' || method === 'HEAD' || method === 'POST')) {
+        let token: string;
+        try {
+          token = decodeURIComponent(inviteMatch[1]!);
+        } catch {
+          throw badRequest('invalid invite token');
+        }
+        if (method === 'POST') {
+          await this.handleInviteRedeem(req, res, token, publicOrigin);
+          return;
+        }
+        const remoteIp = req.socket.remoteAddress ?? '127.0.0.1';
+        this.rateLimiter.consumeOrThrow(
+          `invite-inspect:${remoteIp}`,
+          60,
+          60_000,
+          'too many invite requests; retry later',
         );
-        this.db.recordSecurityAudit({
-          eventType: 'invite_redeemed',
-          actorUserId: user.id,
-          targetId: inv.id,
-          remoteIp: req.socket.remoteAddress ?? null,
-          outcome: 'allowed',
-          detail: { username: user.username, role: user.role },
+        const invites = this.db.getJsonScope<InviteTokenRecord[]>('invite_tokens', []);
+        const resolution = resolveInviteToken(invites, token);
+        const acceptHeader = String(req.headers.accept ?? '').toLowerCase();
+        const prefersJson =
+          url.searchParams.get('format') === 'json' ||
+          (acceptHeader.includes('application/json') && !acceptHeader.includes('text/html'));
+        if (prefersJson) {
+          if (!resolution.ok) {
+            throw new HttpError(resolution.status, resolution.message, undefined, {
+              error: resolution.message,
+              reason: resolution.reason,
+            });
+          }
+          if (method === 'HEAD') {
+            res.writeHead(200, {
+              'Content-Type': 'application/json; charset=utf-8',
+              'Cache-Control': 'no-store',
+            });
+            res.end();
+            return;
+          }
+          sendJson(res, 200, {
+            ok: true,
+            label: resolution.label,
+            role: resolution.role,
+            authMode: 'account-password',
+            expiresAtMs: resolution.invite.expiresAtMs ?? null,
+            maxUses: resolution.maxUses,
+            uses: resolution.uses,
+            remainingUses: resolution.remainingUses,
+            hostName: os.hostname(),
+            webLoginUrl: `${publicOrigin}/web/login`,
+          });
+          return;
+        }
+        const webDist = this.resolveWebDistDir();
+        const webClientAvailable = Boolean(webDist && fs.existsSync(path.join(webDist, 'index.html')));
+        const html = renderInvitePageHtml({
+          token,
+          hostName: os.hostname(),
+          publicOrigin,
+          webClientAvailable,
+          resolution,
         });
-        sendJson(res, 201, {
-          ok: true,
-          user: { id: user.id, username: user.username, displayName: user.displayName, role: user.role },
+        res.writeHead(resolution.ok ? 200 : resolution.status, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+          'Referrer-Policy': 'no-referrer',
         });
+        res.end(method === 'HEAD' ? undefined : html);
         return;
       }
 
@@ -1403,6 +1625,24 @@ export class HostServer {
         if (handledProxy) return;
       }
 
+      /* ---------------------- 6a2. Ticketed or Authenticated Plugin UI (/plugin-ui/*) ---------------------- */
+      if (pathname.startsWith('/plugin-ui/')) {
+        let optionalAuth = null;
+        try {
+          optionalAuth = this.auth.authenticateDeviceRequest(req);
+        } catch {
+          optionalAuth = null;
+        }
+        const handledPluginUi = await handlePluginRoutes(req, res, url, optionalAuth, {
+          db: this.db,
+          bus: this.bus,
+          cuaRelay: this.cuaRelay,
+          auth: this.auth,
+          agyRuntime: this.agyRuntime,
+        });
+        if (handledPluginUi) return;
+      }
+
       /* ---------------------- 6b. Public/Cookie Agent Avatars ---------------------- */
       const avatarMatch = /^\/avatars\/([^/]+)$/.exec(pathname);
       if (avatarMatch && (method === 'GET' || method === 'HEAD')) {
@@ -1444,7 +1684,7 @@ export class HostServer {
       /* ---------------------- 6b. Ticketed Media Stream (?ticket=) ---------------------- */
       if (pathname === '/local/attachments/stream' && (method === 'GET' || method === 'HEAD')) {
         const streamTicket = url.searchParams.get('ticket');
-        if (streamTicket && !req.headers.authorization && !req.headers.cookie) {
+        if (streamTicket) {
           const agentId = url.searchParams.get('agentId') ?? '';
           const rawPath = url.searchParams.get('path') ?? '';
           const expStr = url.searchParams.get('exp') ?? '0';
@@ -1456,7 +1696,9 @@ export class HostServer {
           const expected = secret
             ? createHmac('sha256', secret).update(`${agentId}|${rawPath}|${expStr}`).digest('hex')
             : '';
-          if (!expected || expected !== streamTicket) {
+          const gotBuf = Buffer.from(streamTicket, 'utf8');
+          const expBuf = Buffer.from(expected, 'utf8');
+          if (!expected || gotBuf.length !== expBuf.length || !timingSafeEqual(gotBuf, expBuf)) {
             throw forbidden('invalid audio stream ticket');
           }
           const file = this.attachments.resolveAttachmentFile(agentId, rawPath);
@@ -1582,11 +1824,9 @@ export class HostServer {
         if (method !== 'POST') throw new HttpError(405, 'method not allowed');
         const rawRpcMethod = pathname.slice('/api/'.length);
         const rpcMethod = rawRpcMethod.startsWith('box:') ? rawRpcMethod.slice(4) : rawRpcMethod;
-        const body = await readJson(req, 40 * 1024 * 1024);
-        // API_CONTRACT §2.3: sendPrompt body limit 256 KB
-        if (rpcMethod === 'sendPrompt' && Number(req.headers['content-length'] ?? '0') > 256 * 1024) {
-          throw new HttpError(413, 'sendPrompt body exceeds 256 KB');
-        }
+        // API_CONTRACT §2.3: sendPrompt body limit 256 KB (enforced even for chunked bodies)
+        const maxBodyBytes = rpcMethod === 'sendPrompt' ? 256 * 1024 : 40 * 1024 * 1024;
+        const body = await readJson(req, maxBodyBytes);
         const result = await this.rpc.dispatch(rpcMethod, body, auth, req);
         sendJson(res, 200, result);
         return;

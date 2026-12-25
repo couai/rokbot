@@ -343,6 +343,9 @@ export const ADMIN_UI_PAGES_OPS_JS = `
       hostWorkspaceDir: bc.hostWorkspaceDir || '',
       hostAllowedRoots: Array.isArray(bc.hostAllowedRoots) ? bc.hostAllowedRoots.join(':') : (bc.hostAllowedRoots || ''),
       hostVncUrl: bc.hostVncUrl || '',
+      hostVncUsername: bc.hostVncUsername || '',
+      hostVncPassword: '',
+      hasHostVncPassword: Boolean(bc.hasHostVncPassword),
       hostGuiEnabled: bc.hostGuiEnabled !== false,
       hostFullFs: Boolean(bc.hostFullFs),
       remoteExecUrl: bc.remoteExecUrl || '',
@@ -363,6 +366,10 @@ export const ADMIN_UI_PAGES_OPS_JS = `
     if (el) state.execBoxDraft.hostAllowedRoots = el.value;
     el = document.getElementById('boxHostVncUrl');
     if (el) state.execBoxDraft.hostVncUrl = el.value;
+    el = document.getElementById('boxHostVncUsername');
+    if (el) state.execBoxDraft.hostVncUsername = el.value;
+    el = document.getElementById('boxHostVncPassword');
+    if (el) state.execBoxDraft.hostVncPassword = el.value;
     el = document.getElementById('boxHostGuiEnabled');
     if (el) state.execBoxDraft.hostGuiEnabled = Boolean(el.checked);
     el = document.getElementById('boxHostFullFs');
@@ -564,7 +571,7 @@ export const ADMIN_UI_PAGES_OPS_JS = `
       ? state.sessionMeta.webLoginUrl.replace(/\\/login\\/?$/, '')
       : '/web';
     var directUrl = baseWeb + '/?agent=' + encodeURIComponent(safeAgent) + '&view=screen&slot=' + encodeURIComponent(safeSlot);
-    localApi('/agents/' + encodeURIComponent(safeAgent) + '/vnc-ticket', {
+    api('/agents/' + encodeURIComponent(safeAgent) + '/vnc-ticket', {
       method: 'POST',
       body: JSON.stringify({ slot: safeSlot })
     }).then(function (r) {
@@ -737,6 +744,13 @@ export const ADMIN_UI_PAGES_OPS_JS = `
         '<div class="field-group"><label class="field-label">' + t('宿主工作目录', 'Host Workspace Dir') + '</label><input class="input mono" id="boxHostWorkspace" value="' + esc(draft.hostWorkspaceDir || '') + '" placeholder="./.data/host-workspace" /></div>' +
         '<div class="field-group"><label class="field-label">' + t('允许访问的额外目录（冒号分隔）', 'Allowed Extra Roots (colon-separated)') + '</label><input class="input mono" id="boxHostRoots" value="' + esc(draft.hostAllowedRoots || '') + '" placeholder="/path/to/projects:/tmp" /></div>' +
         '<div class="field-group"><label class="field-label">' + t('可选宿主 VNC 地址', 'Optional Host VNC URL') + '</label><input class="input mono" id="boxHostVncUrl" value="' + esc(draft.hostVncUrl || '') + '" placeholder="http://127.0.0.1:6080" /></div>' +
+        '<div class="grid-2">' +
+        '<div class="field-group"><label class="field-label">' + t('VNC 用户名（可选，macOS ARD 需填系统账号）', 'VNC Username (optional, macOS ARD account)') + '</label><input class="input mono" id="boxHostVncUsername" value="' + esc(draft.hostVncUsername || '') + '" placeholder="username" /></div>' +
+        '<div class="field-group"><label class="field-label">' + t('VNC 密码（服务端自动代登免弹窗；留空保持不变）', 'VNC Password (auto-auth, leave blank to keep)') + '</label><input class="input mono" type="password" id="boxHostVncPassword" value="' + esc(draft.hostVncPassword || '') + '" placeholder="' + (draft.hasHostVncPassword ? '••••••••' : '') + '" /></div>' +
+        '</div>' +
+        '<div style="font-size:11.5px;color:var(--text-muted);line-height:1.5;margin:-4px 0 10px;padding:8px 10px;border-radius:10px;background:var(--bg-muted,rgba(128,128,128,0.08))">' +
+        t('建议将 websockify / noVNC 仅绑定本机回环：<code>websockify --web &lt;novnc&gt; 127.0.0.1:6080 127.0.0.1:5900</code>（macOS 屏幕共享 / Linux x11vnc）。填写上方凭据后，Host 服务端会自动完成 ARD / VncAuth 鉴权，客户端打开即直连桌面且密码永不下发到浏览器。', 'Bind websockify / noVNC to loopback only: <code>websockify --web &lt;novnc&gt; 127.0.0.1:6080 127.0.0.1:5900</code> (macOS Screen Sharing / Linux x11vnc). When credentials are set above, the Host authenticates ARD / VncAuth server-side so browsers connect passwordlessly without ever receiving the password.') +
+        '</div>' +
         '<div style="display:flex;flex-direction:column;gap:12px;margin-top:6px;padding-top:12px;border-top:1px solid var(--border-subtle)">' +
         '<div class="row" style="justify-content:space-between;flex-wrap:nowrap"><div><div style="font-size:13px;font-weight:600">' + t('启用宿主桌面 GUI 工具', 'Enable Host GUI Tools') + '</div><div style="font-size:11.5px;color:var(--text-muted)">' + t('允许具备桌面权限的 Bot 操作屏幕与键鼠（若宿主机支持）', 'Allow bots to control host desktop GUI when supported') + '</div></div>' + switchHtml('boxHostGuiEnabled', Boolean(draft.hostGuiEnabled)) + '</div>' +
         '<div class="row" style="justify-content:space-between;flex-wrap:nowrap"><div><div style="font-size:13px;font-weight:600">' + t('允许访问部署机完整文件系统', 'Allow Full Host Filesystem Access') + '</div><div style="font-size:11.5px;color:var(--text-muted)">' + t('解除工作目录与额外目录沙箱限制', 'Bypass workspace & extra-root directory jail') + '</div></div>' + switchHtml('boxHostFullFs', Boolean(draft.hostFullFs)) + '</div>' +
@@ -1077,6 +1091,7 @@ export const ADMIN_UI_PAGES_OPS_JS = `
         hostFullFs: Boolean(draft.hostFullFs),
         hostGuiEnabled: Boolean(draft.hostGuiEnabled),
         hostVncUrl: String(draft.hostVncUrl || '').trim(),
+        hostVncUsername: String(draft.hostVncUsername || '').trim(),
         remoteExecUrl: String(draft.remoteExecUrl || '').trim(),
         remoteWindowUrl: String(draft.remoteWindowUrl || '').trim(),
         remoteVncUrl: String(draft.remoteVncUrl || '').trim(),
@@ -1084,6 +1099,9 @@ export const ADMIN_UI_PAGES_OPS_JS = `
       };
       if (draft.remoteToken && String(draft.remoteToken).trim()) {
         payload.remoteToken = String(draft.remoteToken).trim();
+      }
+      if (draft.hostVncPassword && String(draft.hostVncPassword).trim()) {
+        payload.hostVncPassword = String(draft.hostVncPassword);
       }
       saveBtn.disabled = true;
       try {

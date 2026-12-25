@@ -866,7 +866,17 @@ export const ChatPane: React.FC<{ isCompact?: boolean }> = ({ isCompact = false 
                     </span>
                     <span className="text-[10px] text-[var(--rok-text-muted)] flex items-center gap-1">
                       <span className="w-1.5 h-1.5 rounded-full bg-[var(--rok-success)] inline-block" />
-                      <span>{bi('推进中', 'In progress', lang)}</span>
+                      <span>
+                        {(() => {
+                          const ap = agent.activeProgress as { total?: number; open?: number; done?: number } | null | undefined;
+                          const total = Number(ap?.total ?? 0);
+                          const open = Number(ap?.open ?? 0);
+                          const done = Number(ap?.done ?? 0);
+                          return total > 0 && open > 0
+                            ? bi(`推进中 · ${done}/${total}`, `In progress · ${done}/${total}`, lang)
+                            : bi('推进中', 'In progress', lang);
+                        })()}
+                      </span>
                     </span>
                   </span>
                 </button>
@@ -894,7 +904,8 @@ export const ChatPane: React.FC<{ isCompact?: boolean }> = ({ isCompact = false 
                       </button>
                     </div>
                     <p className="text-[12.5px] text-[var(--rok-text-secondary)] m-0">
-                      {(agent.activeProgress as { summary?: string } | null | undefined)?.summary ||
+                      {(agent.activeProgress as { title?: string; summary?: string } | null | undefined)?.title ||
+                        (agent.activeProgress as { summary?: string } | null | undefined)?.summary ||
                         bi('正在处理当前请求并推进子步骤…', 'Executing active run steps…', lang)}
                     </p>
                   </div>

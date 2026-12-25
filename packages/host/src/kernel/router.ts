@@ -1056,8 +1056,9 @@ export class ModelRouter {
     const parsed = parseContextLimitDetailsFromError(errorMessage);
     const observedLimit = parsed?.limit;
     if (!observedLimit || !Number.isSafeInteger(observedLimit) || observedLimit < 1_024) return null;
-    const apiFormat = cand.providerConfig?.apiFormat ?? cand.provider.apiFormat;
-    const baseUrl = cand.providerConfig?.baseUrl ?? '';
+    const activeCred = cand.providerConfig ? resolveActiveProviderCredentials(cand.providerConfig) : undefined;
+    const apiFormat = activeCred?.apiFormat ?? cand.providerConfig?.apiFormat ?? cand.provider.apiFormat;
+    const baseUrl = activeCred?.baseUrl ?? cand.providerConfig?.baseUrl ?? '';
     const key = candidateAdaptationKey(apiFormat, baseUrl, cand.model);
 
     let existing = this.observedCeilings.get(key);
@@ -1213,7 +1214,7 @@ export class ModelRouter {
         profile.summaryThresholdTokens ??
         provCfg.defaultSummaryThresholdTokens ??
         Math.round(baseCtx * 0.75);
-      const observed = this.getObservedContextCeiling(provCfg.apiFormat, provCfg.baseUrl, profile.model, now);
+      const observed = this.getObservedContextCeiling(activeCred.apiFormat, activeCred.baseUrl, profile.model, now);
       const effectiveCtx = observed ? Math.min(baseCtx, observed.contextWindowTokens) : baseCtx;
       const effectiveSummary = observed
         ? Math.min(baseSummary, observed.summaryThresholdTokens, Math.max(1, effectiveCtx - 1))
@@ -1383,8 +1384,9 @@ export class ModelRouter {
       let transientRetries = 0;
       const retryDelays = this.opts.transientRetryDelaysMs ?? [350, 1000];
       let activeProvider: LlmProvider | null = null;
-      const adaptation = cand.providerConfig
-        ? this.getAdaptationState(cand.providerConfig.apiFormat, cand.providerConfig.baseUrl, cand.model)
+      const activeCred = cand.providerConfig ? resolveActiveProviderCredentials(cand.providerConfig) : undefined;
+      const adaptation = activeCred
+        ? this.getAdaptationState(activeCred.apiFormat, activeCred.baseUrl, cand.model)
         : undefined;
       attemptLoop: while (true) {
         try {
@@ -1399,14 +1401,32 @@ export class ModelRouter {
           const maxImagesLimit =
             cand.providerConfig?.modelMaxImagesPerRequest?.[cand.model] ??
             cand.providerConfig?.defaultMaxImagesPerRequest;
-          const effectiveMessages =
-            maxImagesLimit && maxImagesLimit > 0
-              ? req.messages.map((m) =>
-                  m.role === 'user' && m.images && m.images.length > maxImagesLimit
-                    ? { ...m, images: m.images.slice(-maxImagesLimit) }
-                    : m,
-                )
-              : req.messages;
+          const effectiveMessages = (() => {
+            if (!maxImagesLimit || maxImagesLimit <= 0) return req.messages;
+            let remaining = maxImagesLimit;
+            const out = req.messages.slice();
+            for (let mi = out.length - 1; mi >= 0; mi--) {
+              const m = out[mi]!;
+              if (m.role !== 'user' || !m.images || m.images.length === 0) continue;
+              if (remaining <= 0) {
+                const droppedNote = '[Earlier image omitted due to request image limit]';
+                out[mi] = {
+                  ...m,
+                  images: undefined,
+                  content: m.content ? `${m.content}\n${droppedNote}` : droppedNote,
+                };
+              } else if (m.images.length > remaining) {
+                out[mi] = { ...m, images: m.images.slice(-remaining) };
+                remaining = 0;
+              } else {
+                remaining -= m.images.length;
+              }
+            }
+            return out;
+          })();
+          // Buffer hidden pre-visible events (reasoning, signature, usage) until first text/tool-call/done
+          // so retries/fallbacks never leak duplicate reasoning or double-counted usage downstream.
+          const bufferedEvents: StreamEvent[] = [];
           for await (const event of activeProvider.stream({
             ...req,
             messages: effectiveMessages,
@@ -1420,12 +1440,32 @@ export class ModelRouter {
             promptCache: req.promptCache ?? true,
             statelessReasoning: req.statelessReasoning ?? true,
           })) {
-            // Hidden reasoning, its signature, and usage events do not escape to the user.
-            // Fallback remains safe until visible text or a tool call is emitted.
-            if (event.type === 'text' || event.type === 'tool-call') {
-              emittedVisibleOutput = true;
+            if (!emittedVisibleOutput) {
+              if (event.type === 'text' || event.type === 'tool-call') {
+                emittedVisibleOutput = true;
+                for (const prevEv of bufferedEvents) {
+                  yield { event: prevEv, candidate: cand };
+                }
+                bufferedEvents.length = 0;
+                yield { event, candidate: cand };
+              } else if (event.type === 'done') {
+                for (const prevEv of bufferedEvents) {
+                  yield { event: prevEv, candidate: cand };
+                }
+                bufferedEvents.length = 0;
+                yield { event, candidate: cand };
+              } else {
+                bufferedEvents.push(event);
+              }
+            } else {
+              yield { event, candidate: cand };
             }
-            yield { event, candidate: cand };
+          }
+          if (bufferedEvents.length > 0) {
+            for (const prevEv of bufferedEvents) {
+              yield { event: prevEv, candidate: cand };
+            }
+            bufferedEvents.length = 0;
           }
           this.providerCooldownUntil.delete(cand.providerId);
           this.routeCooldownUntil.delete(cand.profileId);
@@ -1729,7 +1769,7 @@ export class ModelRouter {
             const refreshed = await this.oauthManager.resolveAccessToken(savedProvider.oauthAccountId, {
               forceRefresh: true,
             });
-            provider = buildTestProvider(refreshed);
+            provider = buildTestProvider(refreshed, await cursorFetchFor(refreshed));
             continue;
           }
           throw innerErr;

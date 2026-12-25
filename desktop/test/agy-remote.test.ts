@@ -2,8 +2,11 @@ import fs from 'node:fs/promises';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { afterEach, describe, expect, it } from 'vitest';
-import { DesktopAgyRemoteService } from '../src/main/agy-remote.js';
+import { CredentialStore, type SafeCipher } from '../src/main/credential-store.js';
+import { DesktopAgyEmbeddedProxy, DesktopAgyRemoteService, DesktopAgyTailcatServe } from '../src/main/agy-remote.js';
+import { HostBridge } from '../src/main/host-bridge.js';
 
 const tempDirs: string[] = [];
 const services: DesktopAgyRemoteService[] = [];
@@ -111,5 +114,224 @@ setInterval(() => {}, 1000);
 
     await svc.stop();
     expect(svc.getStatus().running).toBe(false);
+  });
+
+  it('DesktopAgyEmbeddedProxy gzips and caches immutable ?v= assets and injects theme shim into HTML', async () => {
+    const daemonDir = await makeTempDir('desk-agy-gzip-daemon-');
+    const bigJs = `window.__bigBundle = "${'x'.repeat(8192)}";`;
+    const mockHub = http.createServer((req, res) => {
+      if (req.url?.startsWith('/main.js')) {
+        res.writeHead(200, { 'content-type': 'application/javascript; charset=utf-8' });
+        res.end(bigJs);
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end('<!doctype html><html><head><title>AGY</title></head><body><script>{"csrfToken":"OLD"}</script></body></html>');
+    });
+    await new Promise<void>((resolve) => mockHub.listen(0, '127.0.0.1', resolve));
+    servers.push(mockHub);
+    const hubPort = (mockHub.address() as { port: number }).port;
+    await fs.writeFile(
+      path.join(daemonDir, 'hub_gz.json'),
+      JSON.stringify({ pid: process.pid, httpPort: hubPort, csrfToken: 'gz-csrf' }),
+    );
+
+    const proxy = new DesktopAgyEmbeddedProxy({ daemonDir, verifyDesktopProcess: false });
+    const proxyUrl = await proxy.start();
+    try {
+      const html = await (await fetch(`${proxyUrl}/`)).text();
+      expect(html).toContain('"csrfToken":"gz-csrf"');
+      expect(html).toContain('__rokbotAgyLocalThemeShim');
+
+      const jsRes = await new Promise<{ status: number; headers: http.IncomingHttpHeaders; body: Buffer }>((resolve, reject) => {
+        http.get(`${proxyUrl}/main.js?v=abc123`, { headers: { 'Accept-Encoding': 'gzip' } }, (res) => {
+          const chunks: Buffer[] = [];
+          res.on('data', (c: Buffer) => chunks.push(c));
+          res.on('end', () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body: Buffer.concat(chunks) }));
+        }).on('error', reject);
+      });
+      expect(jsRes.status).toBe(200);
+      expect(jsRes.headers['content-encoding']).toBe('gzip');
+      expect(jsRes.headers['cache-control']).toBe('public, max-age=31536000, immutable');
+      expect(zlib.gunzipSync(jsRes.body).toString('utf8')).toBe(bigJs);
+
+      // Second request should be served from in-memory LRU cache even if hub changes
+      const jsRes2 = await new Promise<{ status: number; headers: http.IncomingHttpHeaders; body: Buffer }>((resolve, reject) => {
+        http.get(`${proxyUrl}/main.js?v=abc123`, { headers: { 'Accept-Encoding': 'gzip' } }, (res) => {
+          const chunks: Buffer[] = [];
+          res.on('data', (c: Buffer) => chunks.push(c));
+          res.on('end', () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body: Buffer.concat(chunks) }));
+        }).on('error', reject);
+      });
+      expect(jsRes2.status).toBe(200);
+      expect(jsRes2.headers['content-encoding']).toBe('gzip');
+      expect(zlib.gunzipSync(jsRes2.body).toString('utf8')).toBe(bigJs);
+    } finally {
+      await proxy.stop();
+    }
+  });
+
+  it('DesktopAgyRemoteService.reconnect() ignores stale close events from aborted tunnels', async () => {
+    const daemonDir = await makeTempDir('desk-agy-recon-daemon-');
+    const stateDir = await makeTempDir('desk-agy-recon-state-');
+    let upgradeCount = 0;
+    const cryptoMod = await import('node:crypto');
+    const upgradedSockets = new Set<import('node:stream').Duplex>();
+    const wsServer = http.createServer((_req, res) => {
+      res.writeHead(404);
+      res.end();
+    });
+    wsServer.on('upgrade', (req, sock) => {
+      upgradeCount += 1;
+      upgradedSockets.add(sock);
+      sock.on('close', () => upgradedSockets.delete(sock));
+      const key = String(req.headers['sec-websocket-key'] ?? '');
+      const accept = cryptoMod.createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64');
+      sock.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+      sock.on('error', () => undefined);
+    });
+    await new Promise<void>((resolve) => wsServer.listen(0, '127.0.0.1', resolve));
+    const port = (wsServer.address() as { port: number }).port;
+
+    const svc = new DesktopAgyRemoteService({
+      stateDir,
+      machineId: 'mbp-recon',
+      daemonDir,
+      verifyDesktopProcess: false,
+      tailcatBinaryPath: path.join(stateDir, 'missing-tailcat'),
+      getAccount: async () => ({ id: 'a1', gatewayUrl: `http://127.0.0.1:${port}`, token: 'tok' }),
+    });
+    try {
+      await svc.start();
+      const waitConnected = async () => {
+        const deadline = Date.now() + 3_000;
+        while (Date.now() < deadline && !svc.getStatus().tunnelConnected) {
+          await new Promise((r) => setTimeout(r, 20));
+        }
+      };
+      await waitConnected();
+      expect(svc.getStatus().tunnelConnected).toBe(true);
+
+      svc.reconnect();
+      await waitConnected();
+      await new Promise((r) => setTimeout(r, 150));
+      expect(svc.getStatus().tunnelConnected).toBe(true);
+      expect(upgradeCount).toBe(2);
+    } finally {
+      await svc.stop();
+      for (const s of upgradedSockets) s.destroy();
+      wsServer.closeAllConnections?.();
+      await new Promise<void>((resolve) => wsServer.close(() => resolve()));
+    }
+  });
+
+  it('HostBridge.resolvePluginUiUrl routes local agy-remote directly to loopback when hubOnline', async () => {
+    const tmp = await makeTempDir('desk-hb-agy-');
+    const cipher: SafeCipher = {
+      isEncryptionAvailable: () => true,
+      encryptString: (s) => Buffer.from(s, 'utf8'),
+      decryptString: (b) => b.toString('utf8'),
+    };
+    const store = new CredentialStore({
+      filePath: path.join(tmp, 'accounts.json'),
+      cipher,
+    });
+    await store.upsertAccount({
+      gatewayUrl: 'https://host.example.com',
+      deviceId: 'dev-1',
+      clientDeviceId: 'mbp-self',
+      token: 'tok-123',
+      label: 'Self',
+      makeActive: true,
+    });
+    let hubOnline = true;
+    const bridge = new HostBridge({
+      store,
+      platform: 'darwin',
+      clientDeviceId: 'mbp-self',
+      getLocalAgyProxy: () => ({
+        proxyUrl: 'http://127.0.0.1:50097',
+        machineId: 'mbp-self',
+        hubOnline,
+      }),
+    });
+
+    const selfUrl = await bridge.resolvePluginUiUrl('/plugins/agy-remote/?ticket=t1&theme=dark&lang=zh&machine=mbp-self');
+    expect(selfUrl).toBe('http://127.0.0.1:50097/?theme=dark&lang=zh&hostTheme=dark');
+
+    const defaultSelfUrl = await bridge.resolvePluginUiUrl('/plugins/agy-remote/?ticket=t2&theme=light&lang=zh');
+    expect(defaultSelfUrl).toBe('http://127.0.0.1:50097/?theme=light&lang=zh&hostTheme=light');
+
+    const remoteMachineUrl = await bridge.resolvePluginUiUrl('/plugins/agy-remote/?ticket=t3&machine=other-pc');
+    expect(remoteMachineUrl).toBe('https://host.example.com/plugins/agy-remote/?ticket=t3&machine=other-pc');
+
+    hubOnline = false;
+    const offlineFallbackUrl = await bridge.resolvePluginUiUrl('/plugins/agy-remote/?ticket=t4&machine=mbp-self');
+    expect(offlineFallbackUrl).toBe('https://host.example.com/plugins/agy-remote/?ticket=t4&machine=mbp-self');
+  });
+
+  it('DesktopAgyEmbeddedProxy marks ECONNREFUSED hub port unreachable so health reports hubOnline=false', async () => {
+    const daemonDir = await makeTempDir('desk-agy-dead-hub-');
+    // Allocate and immediately close a port to guarantee ECONNREFUSED
+    const tmpSrv = http.createServer();
+    await new Promise<void>((r) => tmpSrv.listen(0, '127.0.0.1', r));
+    const deadPort = (tmpSrv.address() as { port: number }).port;
+    await new Promise<void>((r) => tmpSrv.close(() => r()));
+
+    await fs.writeFile(
+      path.join(daemonDir, 'hub_dead.json'),
+      JSON.stringify({ pid: process.pid, httpPort: deadPort, csrfToken: 'stale-csrf' }),
+    );
+
+    const proxy = new DesktopAgyEmbeddedProxy({ daemonDir, verifyDesktopProcess: false });
+    const proxyUrl = await proxy.start();
+    try {
+      // Initially sees hub_*.json
+      expect(proxy.getHub()?.httpPort).toBe(deadPort);
+
+      // Request hits dead port -> ECONNREFUSED -> 502 + marks port unreachable
+      const res = await fetch(`${proxyUrl}/`);
+      expect(res.status).toBe(502);
+
+      // Now getHub() and /__agy_health report offline during cooldown
+      expect(proxy.getHub()).toBeNull();
+      const health = (await (await fetch(`${proxyUrl}/__agy_health`)).json()) as { hubOnline: boolean };
+      expect(health.hubOnline).toBe(false);
+    } finally {
+      await proxy.stop();
+    }
+  });
+
+  it('DesktopAgyTailcatServe forwards relay config in mode=serve stdin JSON', async () => {
+    const stateDir = await makeTempDir('desk-agy-relay-');
+    const capturedFile = path.join(stateDir, 'captured-cfg.json');
+    const fakeTailcat = path.join(stateDir, 'fake-tailcat-relay.mjs');
+    const mockLink = `tailcat://connect/tc${'r'.repeat(40)}?port=8000`;
+    await fs.writeFile(
+      fakeTailcat,
+      `#!/usr/bin/env node
+import fs from 'node:fs';
+import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin });
+rl.once('line', (line) => {
+  fs.writeFileSync(${JSON.stringify(capturedFile)}, line, 'utf8');
+  process.stdout.write(JSON.stringify({ ready: true, status: { link: '${mockLink}', state: 'ready' } }) + '\\n');
+});
+setInterval(() => {}, 1000);
+`,
+      { mode: 0o755 },
+    );
+
+    const serve = new DesktopAgyTailcatServe({ stateDir, binaryPath: fakeTailcat });
+    try {
+      const link = await serve.start('http://127.0.0.1:59056', { relay: '118.178.254.45:18080' });
+      expect(link).toBe(mockLink);
+      const cfg = JSON.parse(await fs.readFile(capturedFile, 'utf8')) as Record<string, unknown>;
+      expect(cfg.mode).toBe('serve');
+      expect(cfg.target).toBe('127.0.0.1:59056');
+      expect(cfg.relay).toBe('118.178.254.45:18080');
+    } finally {
+      serve.stop();
+    }
   });
 });

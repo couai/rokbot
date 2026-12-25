@@ -1,9 +1,9 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import type { AuthContext } from '../auth/service.js';
+import type { AuthContext, AuthService } from '../auth/service.js';
 import type { EventBus } from '../events/bus.js';
 import type { CuaRelay } from '../kernel/cua-relay.js';
 import type { HostDatabase } from '../storage/db.js';
-import { badRequest, readJson, sendJson, unauthorized } from '../util/http.js';
+import { badRequest, forbidden, notFound, readJson, sendJson, unauthorized } from '../util/http.js';
 import { getPluginEngine } from './engine.js';
 import {
   AGY_REMOTE_MOUNT_PREFIX,
@@ -20,7 +20,14 @@ export interface PluginRouteDeps {
   db: HostDatabase;
   bus: EventBus;
   cuaRelay: CuaRelay;
+  auth?: AuthService;
   agyRuntime?: AgyRuntimeContext;
+}
+
+function assertAdmin(auth: AuthContext): void {
+  if (auth.user.role !== 'admin') {
+    throw forbidden('admin role required');
+  }
 }
 
 function sendSandboxedHtml(res: ServerResponse, html: string, csp: string): void {
@@ -124,7 +131,7 @@ export async function handlePluginRoutes(
     const plugins = engine.listInstalled();
     const machines = [
       { machineId: 'local', hostname: 'host-native', platform: process.platform, connected: true, plugins },
-      ...deps.cuaRelay.listComputers().map((comp) => ({
+      ...deps.cuaRelay.listComputers(auth.user.id, auth.user.role).map((comp) => ({
         machineId: comp.id,
         hostname: comp.hostname ?? comp.label,
         label: comp.label,
@@ -154,7 +161,7 @@ export async function handlePluginRoutes(
     const health = await fetchAgyHealth(config, deps.agyRuntime, auth.user.id);
     let projects: unknown[] = [];
     if (health.online && health.hubOnline) {
-      const target = await resolveAgyTarget(config, deps.agyRuntime, auth.user.id);
+      const target = await resolveAgyTarget(config, deps.agyRuntime, auth.user.id, undefined, { preferDirectHttp: true });
       if (target?.kind === 'http') {
         projects = await listAgyProjects(target.url, { mountPrefix: AGY_REMOTE_MOUNT_PREFIX }).catch(() => []);
       }
@@ -244,6 +251,7 @@ export async function handlePluginRoutes(
 
   if (pathname === '/local/plugins/marketplace/install' || pathname === '/local/plugins/marketplace/upgrade') {
     if (method !== 'POST') return false;
+    assertAdmin(auth);
     const isUpgrade = pathname.endsWith('/upgrade');
     const body = (await readJson(req, 3 * 1024 * 1024)) as Record<string, unknown>;
     const plugin = await engine.installRemoteOrBundlePlugin({
@@ -265,6 +273,7 @@ export async function handlePluginRoutes(
   }
 
   if (pathname === '/local/plugins/marketplace/reload' && method === 'POST') {
+    assertAdmin(auth);
     const body = (await readJson(req, 16 * 1024)) as Record<string, unknown>;
     const pluginId = typeof body.pluginId === 'string' && body.pluginId.trim() ? body.pluginId.trim() : undefined;
     const resData = await engine.reloadPlugin(pluginId);
@@ -273,6 +282,7 @@ export async function handlePluginRoutes(
   }
 
   if (pathname === '/local/plugins/custom' && method === 'POST') {
+    assertAdmin(auth);
     const body = (await readJson(req, 256 * 1024)) as Record<string, unknown>;
     const rawManifest = body.manifest && typeof body.manifest === 'object' ? body.manifest : body;
     const config =
@@ -286,6 +296,7 @@ export async function handlePluginRoutes(
   }
 
   if (pathname === '/local/plugins/marketplace/uninstall' && method === 'POST') {
+    assertAdmin(auth);
     const body = (await readJson(req, 32 * 1024)) as Record<string, unknown>;
     const pluginId = String(body.pluginId ?? '').trim();
     if (!pluginId) throw badRequest('pluginId required');
@@ -295,6 +306,7 @@ export async function handlePluginRoutes(
   }
 
   if (pathname === '/local/plugins/marketplace/toggle' && method === 'POST') {
+    assertAdmin(auth);
     const body = (await readJson(req, 32 * 1024)) as Record<string, unknown>;
     const pluginId = String(body.pluginId ?? '').trim();
     if (!pluginId) throw badRequest('pluginId required');
@@ -309,6 +321,7 @@ export async function handlePluginRoutes(
       sendJson(res, 200, { ok: true, registries: regs });
       return true;
     }
+    assertAdmin(auth);
     const body = (await readJson(req, 32 * 1024)) as Record<string, unknown>;
     const rawUrl = String(body.url ?? '').trim();
     if (!rawUrl) throw badRequest('registry url required');
@@ -328,6 +341,7 @@ export async function handlePluginRoutes(
   }
 
   if (pathname === '/local/plugins/marketplace/registries/remove' && method === 'POST') {
+    assertAdmin(auth);
     const body = (await readJson(req, 32 * 1024)) as Record<string, unknown>;
     const regs = deps.db.getJsonScope<{ url: string }[]>('plugin_registries', []);
     const next = regs.filter((r) => r.url !== body.url);
@@ -347,6 +361,7 @@ export async function handlePluginRoutes(
   /* ---------------------- /local/plugins/:id/config ---------------------- */
   const configMatch = /^\/local\/plugins\/([^/]+)\/config$/.exec(pathname);
   if (configMatch && (method === 'PATCH' || method === 'PUT')) {
+    assertAdmin(auth);
     const pluginId = decodeURIComponent(configMatch[1]!);
     const body = (await readJson(req, 64 * 1024)) as Record<string, unknown>;
     const patch =
@@ -363,10 +378,21 @@ export async function handlePluginRoutes(
   if (actionMatch && method === 'POST') {
     const pluginId = decodeURIComponent(actionMatch[1]!);
     const body = (await readJson(req, 64 * 1024)) as Record<string, unknown>;
+    const reqAgentId = typeof body.agentId === 'string' && body.agentId.trim() ? body.agentId.trim() : undefined;
+    if (reqAgentId) {
+      if (deps.auth) {
+        deps.auth.assertAgentAccess(auth, reqAgentId);
+      } else {
+        const ag = deps.db.getAgentRecord(reqAgentId);
+        if (!ag || (auth.user.role !== 'admin' && ag.ownerUserId !== auth.user.id)) {
+          throw forbidden('access denied to target agent');
+        }
+      }
+    }
     const result = await engine.executeAction(pluginId, {
       actionId: typeof body.actionId === 'string' ? body.actionId : undefined,
       slotId: typeof body.slotId === 'string' ? body.slotId : undefined,
-      agentId: typeof body.agentId === 'string' ? body.agentId : undefined,
+      agentId: reqAgentId,
       userId: auth.user.id,
       payload:
         body.payload && typeof body.payload === 'object' && !Array.isArray(body.payload)
@@ -411,6 +437,11 @@ export async function handlePluginRoutes(
     const command = String(body.command ?? '');
     if (command.length < 1 || command.length > 160) throw badRequest('command must be 1..160 chars');
     if (pluginId === 'cua-driver') {
+      const comp = deps.cuaRelay.getComputer(machineId);
+      if (!comp) throw notFound(`computer not found: ${machineId}`);
+      if (auth.user.role !== 'admin' && comp.userId && comp.userId !== auth.user.id) {
+        throw forbidden('access denied to computer');
+      }
       const cmdArgs = body.args && typeof body.args === 'object' ? (body.args as Record<string, unknown>) : {};
       const action = command.startsWith('cua_') ? command.slice(4) : command;
       const result = await deps.cuaRelay.dispatchCommand(

@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
+import tls from 'node:tls';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Duplex } from 'node:stream';
 import type { AuthContext } from '../auth/service.js';
@@ -15,6 +16,7 @@ import {
   AgyTailcatForwarder,
   AgyTunnelHub,
   isTailcatLink,
+  type AgyTailcatRelayConfig,
   type AgyTunnelMachineInfo,
   type AgyTunnelSession,
 } from './agy-tunnel.js';
@@ -140,7 +142,12 @@ export function verifyAgySessionCookie(
   if (!cookieHeader) return null;
   const match = cookieHeader.match(/(?:^|;\s*)rokbot_agy_session=([^;\s]+)/);
   if (!match?.[1]) return null;
-  const raw = decodeURIComponent(match[1]);
+  let raw: string;
+  try {
+    raw = decodeURIComponent(match[1]);
+  } catch {
+    return null;
+  }
   const dot = raw.indexOf('.');
   if (dot <= 0) return null;
   const payload = raw.slice(0, dot);
@@ -250,9 +257,18 @@ function httpPostJson(
   });
 }
 
-export function createAgyRuntimeContext(opts?: { tailcatStateDir?: string }): AgyRuntimeContext {
+export function createAgyRuntimeContext(opts?: {
+  tailcatStateDir?: string;
+  getTailcatRelayConfig?: () => AgyTailcatRelayConfig;
+}): AgyRuntimeContext {
   const tunnelHub = new AgyTunnelHub();
-  const tailcatForwarder = new AgyTailcatForwarder({ stateDir: opts?.tailcatStateDir });
+  if (opts?.getTailcatRelayConfig) {
+    tunnelHub.setRelayConfigProvider(opts.getTailcatRelayConfig);
+  }
+  const tailcatForwarder = new AgyTailcatForwarder({
+    stateDir: opts?.tailcatStateDir,
+    getRelayConfig: opts?.getTailcatRelayConfig,
+  });
   const localProxy = new AgyEmbeddedProxy({ host: '127.0.0.1', port: 0 });
   return {
     tunnelHub,
@@ -272,7 +288,6 @@ export async function listAgyMachines(
 ): Promise<AgyDiscoveredMachine[]> {
   if (!runtime) return [];
   const out: AgyDiscoveredMachine[] = [];
-  const tailcatReady = runtime.tailcatForwarder.isAvailable();
   const remote: AgyTunnelMachineInfo[] = runtime.tunnelHub.listMachines(userId);
   for (const m of remote) {
     out.push({
@@ -285,7 +300,7 @@ export async function listAgyMachines(
       runningCount: m.runningCount,
       tailcatLink: m.tailcatLink,
       lanUrl: m.lanUrl,
-      transport: m.tailcatLink && tailcatReady ? 'tailcat' : 'tunnel',
+      transport: 'tunnel',
       caffeinate: m.caffeinate,
     });
   }
@@ -314,6 +329,7 @@ export async function resolveAgyTarget(
   runtime?: AgyRuntimeContext,
   userId?: string,
   preferredMachineId?: string | null,
+  opts?: { allowMachineFallback?: boolean; preferDirectHttp?: boolean },
 ): Promise<AgyResolvedTarget | null> {
   const configuredRaw = typeof config.upstreamUrl === 'string' ? config.upstreamUrl.trim() : '';
   if (configuredRaw && configuredRaw.toLowerCase() !== 'auto') {
@@ -336,10 +352,15 @@ export async function resolveAgyTarget(
         return { kind: 'http', url: localUrl, transport: 'local-hub', machineId: 'host-local', label: 'Host 本机' };
       }
     } else {
-      const session = runtime.tunnelHub.getSession(userId, preferredMachineId);
+      const session = runtime.tunnelHub.getSession(
+        userId,
+        preferredMachineId,
+        Boolean(opts?.allowMachineFallback),
+      );
       if (session) {
-        // Prefer Tailcat P2P forward when available; fall back seamlessly to existing RokBot WS tunnel.
-        if (session.info.tailcatLink && runtime.tailcatForwarder.isAvailable()) {
+        // Default to the already-open RokBot WS tunnel (rides inside the fast main Tailcat relay).
+        // Only spawn a standalone Tailcat forwarder when callers explicitly require a direct HTTP base URL.
+        if (opts?.preferDirectHttp && session.info.tailcatLink && runtime.tailcatForwarder.isAvailable()) {
           const fwdUrl = await runtime.tailcatForwarder.resolve(session.info.tailcatLink, 2_500);
           if (fwdUrl) {
             return {
@@ -437,7 +458,7 @@ export async function fetchAgyHealth(
   try {
     const res =
       target.kind === 'tunnel' && runtime
-        ? await runtime.tunnelHub.fetchJson(target.session, 'GET', '/__agy_health', undefined, 3_000)
+        ? await runtime.tunnelHub.fetchJson(target.session, 'GET', '/__agy_health', undefined, 6_000)
         : await httpGetJson((target as { url: string }).url, '/__agy_health', 2_500);
     if (res.status < 200 || res.status >= 300) {
       throw new Error(`HTTP ${res.status}`);
@@ -477,6 +498,27 @@ export async function fetchAgyHealth(
     return baseHealth;
   } catch (err) {
     invalidateAgyUpstreamCache();
+    if (
+      target.kind === 'tunnel' &&
+      target.session.ws.readyState === target.session.ws.OPEN &&
+      Date.now() - target.session.info.lastHeartbeatMs < 45_000
+    ) {
+      return {
+        online: true,
+        upstreamUrl: `tunnel://${target.machineId}`,
+        transport: 'tunnel',
+        machineId: target.machineId,
+        label: target.label,
+        tailcatLink: target.tailcatLink,
+        hubOnline: target.session.info.hubOnline,
+        hubPid: target.session.info.hubPid,
+        hubPort: target.session.info.hubPort,
+        runningCount: target.session.info.runningCount,
+        caffeinate: target.session.info.caffeinate,
+        version: null,
+        machines,
+      };
+    }
     return {
       online: false,
       upstreamUrl: target.kind === 'http' ? target.url : `tunnel://${target.machineId}`,
@@ -581,12 +623,38 @@ export async function testAgyPush(
   }
 }
 
+function appendMachineQuery(rawPath: string, machineId?: string | null): string {
+  const m = typeof machineId === 'string' ? machineId.trim() : '';
+  if (!m) return rawPath;
+  const hashIdx = rawPath.indexOf('#');
+  const basePart = hashIdx >= 0 ? rawPath.slice(0, hashIdx) : rawPath;
+  const hashPart = hashIdx >= 0 ? rawPath.slice(hashIdx) : '';
+  if (/[?&]machine=/.test(basePart)) return rawPath;
+  return `${basePart}${basePart.includes('?') ? '&' : '?'}machine=${encodeURIComponent(m)}${hashPart}`;
+}
+
+function getMachineFromReferer(refererHeader: string | string[] | undefined): string | null {
+  const raw = Array.isArray(refererHeader) ? refererHeader[0] : refererHeader;
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  try {
+    const u = new URL(raw);
+    if (u.pathname !== AGY_REMOTE_MOUNT_PREFIX && !u.pathname.startsWith(`${AGY_REMOTE_MOUNT_PREFIX}/`)) {
+      return null;
+    }
+    return u.searchParams.get('machine')?.trim() || null;
+  } catch {
+    return null;
+  }
+}
+
 export function buildAgyMountShimScript(
   mountPrefix = AGY_REMOTE_MOUNT_PREFIX,
   defaultLang = 'zh',
+  machineId?: string | null,
 ): string {
   const safePrefix = JSON.stringify(mountPrefix);
   const safeLang = JSON.stringify(defaultLang === 'en' ? 'en' : 'zh');
+  const safeMachine = JSON.stringify(typeof machineId === 'string' ? machineId.trim() : '');
   return `<script>(function(){
   if (window.__rokbotAgyMountShim) return;
   window.__rokbotAgyMountShim = true;
@@ -594,8 +662,10 @@ export function buildAgyMountShimScript(
   var DEFAULT_LANG = ${safeLang};
 
   // Seed default language cookie and sync RokBot theme/lang query params + live postMessage updates
+  var INIT_MACHINE = ${safeMachine};
   try {
     var initParams = new URL(location.href).searchParams;
+    INIT_MACHINE = initParams.get('machine') || INIT_MACHINE;
     var initTheme = initParams.get('theme');
     if (initTheme === 'dark' || initTheme === 'light') {
       document.documentElement.dataset.theme = initTheme;
@@ -668,18 +738,31 @@ export function buildAgyMountShimScript(
     return BASE + p;
   }
 
+  function appendMachine(p) {
+    if (!INIT_MACHINE || typeof p !== 'string' || !p) return p;
+    var hashIdx = p.indexOf('#');
+    var basePart = hashIdx >= 0 ? p.slice(0, hashIdx) : p;
+    var hashPart = hashIdx >= 0 ? p.slice(hashIdx) : '';
+    if (basePart !== BASE && basePart.indexOf(BASE + '/') !== 0 && basePart.indexOf(BASE + '?') !== 0) {
+      return p;
+    }
+    if (/[?&]machine=/.test(basePart)) return p;
+    return basePart + (basePart.indexOf('?') >= 0 ? '&' : '?') + 'machine=' + encodeURIComponent(INIT_MACHINE) + hashPart;
+  }
+
   function mapUrl(u) {
     try {
       if (typeof u !== 'string' || !u) return null;
       if (/^(?:data:|blob:|mailto:|tel:|javascript:|#)/i.test(u)) return null;
       if (u.charAt(0) === '/' && u.indexOf('//') !== 0) {
-        var np = prefixPath(u);
+        var np = appendMachine(prefixPath(u));
         return np !== u ? np : null;
       }
       var abs = new URL(u, location.href);
       if (abs.origin === location.origin) {
-        var mapped = prefixPath(abs.pathname + abs.search + abs.hash);
-        if (mapped !== abs.pathname + abs.search + abs.hash) {
+        var origRel = abs.pathname + abs.search + abs.hash;
+        var mapped = appendMachine(prefixPath(origRel));
+        if (mapped !== origRel) {
           return location.origin + mapped;
         }
       }
@@ -691,8 +774,9 @@ export function buildAgyMountShimScript(
     try {
       var abs = new URL(String(u), location.href);
       if ((abs.protocol === 'ws:' || abs.protocol === 'wss:') && abs.host === location.host) {
-        var mapped = prefixPath(abs.pathname + abs.search + abs.hash);
-        if (mapped !== abs.pathname + abs.search + abs.hash) {
+        var origRel = abs.pathname + abs.search + abs.hash;
+        var mapped = appendMachine(prefixPath(origRel));
+        if (mapped !== origRel) {
           return abs.protocol + '//' + abs.host + mapped;
         }
       }
@@ -758,6 +842,9 @@ export function buildAgyMountShimScript(
         if (typeof input === 'string') {
           var nf = mapUrl(input);
           if (nf) return origFetch.call(window, nf, init);
+        } else if (typeof URL !== 'undefined' && input instanceof URL) {
+          var nu = mapUrl(input.href);
+          if (nu) return origFetch.call(window, nu, init);
         } else if (typeof Request !== 'undefined' && input instanceof Request) {
           var nr = mapUrl(input.url);
           if (nr) return origFetch.call(window, new Request(nr, input), init);
@@ -892,16 +979,17 @@ export function rewriteAgyHtml(
   html: string,
   mountPrefix = AGY_REMOTE_MOUNT_PREFIX,
   defaultLang = 'zh',
+  machineId?: string | null,
 ): string {
   const escapedPrefix = mountPrefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/^\\\//, '');
   const attrRe = new RegExp(`(\\b(?:src|href|action|poster|data-src)\\s*=\\s*)(["'])\\/(?!\\/|${escapedPrefix}\\/)([^"']*)\\2`, 'gi');
   let out = html.replace(attrRe, (_m, attr: string, quote: string, rest: string) => {
-    return `${attr}${quote}${mountPrefix}/${rest}${quote}`;
+    return `${attr}${quote}${appendMachineQuery(`${mountPrefix}/${rest}`, machineId)}${quote}`;
   });
   out = out.replace(/url\((["']?)\/(?!\/|plugins\/agy-remote\/)([^)"']+)\1\)/gi, (_m, q: string, rest: string) => {
-    return `url(${q}${mountPrefix}/${rest}${q})`;
+    return `url(${q}${appendMachineQuery(`${mountPrefix}/${rest}`, machineId)}${q})`;
   });
-  const shim = buildAgyMountShimScript(mountPrefix, defaultLang);
+  const shim = buildAgyMountShimScript(mountPrefix, defaultLang, machineId);
   const headMatch = /<head[^>]*>/i.exec(out);
   if (headMatch) {
     const idx = headMatch.index + headMatch[0].length;
@@ -912,13 +1000,13 @@ export function rewriteAgyHtml(
   return out;
 }
 
-function rewriteManifestJson(raw: string, mountPrefix = AGY_REMOTE_MOUNT_PREFIX): string {
+function rewriteManifestJson(raw: string, mountPrefix = AGY_REMOTE_MOUNT_PREFIX, machineId?: string | null): string {
   try {
     const obj = JSON.parse(raw) as Record<string, unknown>;
     const fixPath = (val: unknown): unknown => {
       if (typeof val !== 'string' || !val.startsWith('/') || val.startsWith('//')) return val;
-      if (val === mountPrefix || val.startsWith(`${mountPrefix}/`)) return val;
-      return `${mountPrefix}${val}`;
+      if (val === mountPrefix || val.startsWith(`${mountPrefix}/`)) return appendMachineQuery(val, machineId);
+      return appendMachineQuery(`${mountPrefix}${val}`, machineId);
     };
     if (obj.start_url !== undefined) obj.start_url = fixPath(obj.start_url);
     if (obj.scope !== undefined) obj.scope = `${mountPrefix}/`;
@@ -1003,7 +1091,7 @@ function getMachineCookie(cookieHeader: string | undefined): string | null {
   }
 }
 
-function readReqBodyBuffer(req: IncomingMessage, maxBytes = 16 * 1024 * 1024): Promise<Buffer> {
+function readReqBodyBuffer(req: IncomingMessage, maxBytes = 32 * 1024 * 1024): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     if (req.method === 'GET' || req.method === 'HEAD') {
       resolve(Buffer.alloc(0));
@@ -1094,6 +1182,10 @@ export async function handleAgyRemoteHttp(
     return false;
   }
 
+  // Strip global X-Frame-Options: SAMEORIGIN so cross-origin iframes (desktop/web) can mount agy-remote,
+  // including 401/403/502 error responses.
+  res.removeHeader('X-Frame-Options');
+
   const plugin = deps.engine.getInstalled(AGY_REMOTE_PLUGIN_ID);
   if (!plugin || !plugin.enabled) {
     res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
@@ -1126,7 +1218,8 @@ export async function handleAgyRemoteHttp(
       `${AGY_REMOTE_MACHINE_COOKIE}=${encodeURIComponent(queryMachine)}; Path=${AGY_REMOTE_MOUNT_PREFIX}; HttpOnly; SameSite=Lax; Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}`,
     );
   }
-  const preferredMachineId = queryMachine ?? getMachineCookie(req.headers.cookie);
+  const refererMachine = getMachineFromReferer(req.headers.referer);
+  const preferredMachineId = queryMachine ?? refererMachine ?? getMachineCookie(req.headers.cookie);
 
   if (pathname === AGY_REMOTE_MOUNT_PREFIX) {
     const headers: Record<string, string | string[]> = {
@@ -1139,7 +1232,9 @@ export async function handleAgyRemoteHttp(
     return true;
   }
 
-  const target = await resolveAgyTarget(plugin.config, deps.runtime, authCheck.userId, preferredMachineId);
+  const target = await resolveAgyTarget(plugin.config, deps.runtime, authCheck.userId, preferredMachineId, {
+    allowMachineFallback: !queryMachine,
+  });
   if (!target) {
     const wantsHtml = String(req.headers.accept ?? '').includes('text/html');
     const headers: Record<string, string | string[]> = { 'Cache-Control': 'no-store' };
@@ -1157,6 +1252,7 @@ export async function handleAgyRemoteHttp(
   }
 
   const defaultLang = plugin.config.defaultLang === 'en' ? 'en' : 'zh';
+  const effectiveMachineId = target.machineId ?? preferredMachineId ?? null;
   const upstreamPath = stripTicketFromPath(req.url || `${pathname}${url.search}`);
   const isLikelyRewrite =
     req.method === 'GET' &&
@@ -1178,6 +1274,44 @@ export async function handleAgyRemoteHttp(
     delete fwdHeaders['x-forwarded-host'];
     delete fwdHeaders['x-forwarded-proto'];
     const reqBody = await readReqBodyBuffer(req);
+    const sanitizeTunnelHeaders = (hdrs: Record<string, string | string[]>) => {
+      const outHeaders: Record<string, string | string[]> = { ...hdrs };
+      delete outHeaders['content-security-policy'];
+      delete outHeaders['content-security-policy-report-only'];
+      delete outHeaders['x-frame-options'];
+      delete outHeaders['strict-transport-security'];
+      // Strip hop-by-hop headers so streaming works cleanly across HTTP/1.1 Tailcat and HTTP/2 Caddy.
+      delete outHeaders['connection'];
+      delete outHeaders['keep-alive'];
+      delete outHeaders['transfer-encoding'];
+      delete outHeaders['upgrade'];
+      if (typeof outHeaders.location === 'string') {
+        const loc = outHeaders.location;
+        if (loc.startsWith('/') && !loc.startsWith('//') && !loc.startsWith(`${AGY_REMOTE_MOUNT_PREFIX}/`)) {
+          outHeaders.location = `${AGY_REMOTE_MOUNT_PREFIX}${loc}`;
+        }
+      }
+      if (cookiesToSet.length > 0) {
+        const prev = outHeaders['set-cookie'];
+        const prevArr = Array.isArray(prev) ? prev : prev ? [prev] : [];
+        outHeaders['set-cookie'] = [...prevArr, ...cookiesToSet];
+      }
+      return outHeaders;
+    };
+    const isRewritableResponse = (hdrs: Record<string, string | string[]>) => {
+      const ct = String(hdrs['content-type'] ?? '').toLowerCase();
+      const isHtml = ct.includes('text/html') && !hdrs['content-encoding'];
+      const isManifest = upstreamPath.split('?')[0] === '/__agy_manifest.webmanifest' && !hdrs['content-encoding'];
+      return { isHtml, isManifest };
+    };
+    const wantsFriendlyOffline = (status: number, hdrs: Record<string, string | string[]>) => {
+      const ct = String(hdrs['content-type'] ?? '').toLowerCase();
+      return (
+        (status === 502 || status === 503) &&
+        !ct.includes('text/html') &&
+        String(req.headers.accept ?? '').includes('text/html')
+      );
+    };
     try {
       await deps.runtime.tunnelHub.proxyHttp(target.session, {
         method: req.method || 'GET',
@@ -1185,35 +1319,41 @@ export async function handleAgyRemoteHttp(
         headers: fwdHeaders,
         body: reqBody,
         streamTo: res,
-        shouldStream: (_status, hdrs) => {
+        shouldStream: (status, hdrs) => {
+          if (wantsFriendlyOffline(status, hdrs)) return false;
+          const { isHtml, isManifest } = isRewritableResponse(hdrs);
+          return !isHtml && !isManifest;
+        },
+        sanitizeStreamHeaders: (_status, hdrs) => {
+          const outHeaders = sanitizeTunnelHeaders(hdrs);
           const ct = String(hdrs['content-type'] ?? '').toLowerCase();
-          return ct.includes('text/event-stream');
+          if (ct.includes('text/event-stream')) {
+            outHeaders['cache-control'] = 'no-cache, no-transform';
+            outHeaders['x-accel-buffering'] = 'no';
+            delete outHeaders['content-length'];
+          }
+          return outHeaders;
         },
         rewriteResponse: (status, hdrs, rawBody) => {
-          const outHeaders: Record<string, string | string[]> = { ...hdrs };
-          delete outHeaders['content-security-policy'];
-          delete outHeaders['content-security-policy-report-only'];
-          delete outHeaders['x-frame-options'];
-          delete outHeaders['strict-transport-security'];
-          if (typeof outHeaders.location === 'string') {
-            const loc = outHeaders.location;
-            if (loc.startsWith('/') && !loc.startsWith('//') && !loc.startsWith(`${AGY_REMOTE_MOUNT_PREFIX}/`)) {
-              outHeaders.location = `${AGY_REMOTE_MOUNT_PREFIX}${loc}`;
-            }
+          const outHeaders = sanitizeTunnelHeaders(hdrs);
+          if (wantsFriendlyOffline(status, hdrs)) {
+            const errText = rawBody.toString('utf8').trim();
+            const buf = Buffer.from(
+              renderAgyOfflineHtml(errText || '目标电脑上的 Antigravity 桌面端端口未响应'),
+              'utf8',
+            );
+            outHeaders['content-type'] = 'text/html; charset=utf-8';
+            outHeaders['cache-control'] = 'no-store';
+            outHeaders['content-length'] = String(buf.length);
+            delete outHeaders['content-encoding'];
+            return { headers: outHeaders, body: buf };
           }
-          if (cookiesToSet.length > 0) {
-            const prev = outHeaders['set-cookie'];
-            const prevArr = Array.isArray(prev) ? prev : prev ? [prev] : [];
-            outHeaders['set-cookie'] = [...prevArr, ...cookiesToSet];
-          }
-          const ct = String(hdrs['content-type'] ?? '').toLowerCase();
-          const isHtml = ct.includes('text/html') && !hdrs['content-encoding'];
-          const isManifest = upstreamPath.split('?')[0] === '/__agy_manifest.webmanifest' && !hdrs['content-encoding'];
+          const { isHtml, isManifest } = isRewritableResponse(hdrs);
           if (isHtml || isManifest) {
             const text = rawBody.toString('utf8');
             const next = isHtml
-              ? rewriteAgyHtml(text, AGY_REMOTE_MOUNT_PREFIX, defaultLang)
-              : rewriteManifestJson(text, AGY_REMOTE_MOUNT_PREFIX);
+              ? rewriteAgyHtml(text, AGY_REMOTE_MOUNT_PREFIX, defaultLang, effectiveMachineId)
+              : rewriteManifestJson(text, AGY_REMOTE_MOUNT_PREFIX, effectiveMachineId);
             const buf = Buffer.from(next, 'utf8');
             outHeaders['content-length'] = String(buf.length);
             delete outHeaders['transfer-encoding'];
@@ -1291,14 +1431,49 @@ export async function handleAgyRemoteHttp(
           upstreamPath.split('?')[0] === '/__agy_manifest.webmanifest' &&
           !proxyRes.headers['content-encoding'];
 
+        if (
+          (proxyRes.statusCode === 502 || proxyRes.statusCode === 503) &&
+          !ct.includes('text/html') &&
+          String(req.headers.accept ?? '').includes('text/html')
+        ) {
+          const errChunks: Buffer[] = [];
+          let errLen = 0;
+          proxyRes.on('data', (c: Buffer) => {
+            if (errLen < 4096) {
+              const slice = c.subarray(0, 4096 - errLen);
+              errChunks.push(slice);
+              errLen += slice.length;
+            }
+          });
+          proxyRes.on('end', () => {
+            const errText = Buffer.concat(errChunks).toString('utf8').trim();
+            const offlineHeaders: http.OutgoingHttpHeaders = {
+              'Content-Type': 'text/html; charset=utf-8',
+              'Cache-Control': 'no-store',
+            };
+            if (setCookieHeader) offlineHeaders['Set-Cookie'] = setCookieHeader;
+            if (!res.headersSent) {
+              res.writeHead(502, offlineHeaders);
+            }
+            res.end(renderAgyOfflineHtml(errText || '目标电脑上的 Antigravity 桌面端端口未响应'));
+            resolve();
+          });
+          proxyRes.on('error', () => {
+            if (!res.headersSent) res.writeHead(502);
+            res.end();
+            resolve();
+          });
+          return;
+        }
+
         if (isHtml || isManifest) {
           const chunks: Buffer[] = [];
           proxyRes.on('data', (c: Buffer) => chunks.push(c));
           proxyRes.on('end', () => {
             const rawText = Buffer.concat(chunks).toString('utf8');
             const rewritten = isHtml
-              ? rewriteAgyHtml(rawText, AGY_REMOTE_MOUNT_PREFIX, defaultLang)
-              : rewriteManifestJson(rawText, AGY_REMOTE_MOUNT_PREFIX);
+              ? rewriteAgyHtml(rawText, AGY_REMOTE_MOUNT_PREFIX, defaultLang, effectiveMachineId)
+              : rewriteManifestJson(rawText, AGY_REMOTE_MOUNT_PREFIX, effectiveMachineId);
             const buf = Buffer.from(rewritten, 'utf8');
             outHeaders['content-length'] = String(buf.length);
             delete outHeaders['transfer-encoding'];
@@ -1378,8 +1553,12 @@ export async function handleAgyRemoteUpgrade(
     socket.destroy();
     return true;
   }
-  const preferredMachineId = url.searchParams.get('machine')?.trim() || getMachineCookie(req.headers.cookie);
-  const target = await resolveAgyTarget(plugin.config, deps.runtime, authCheck.userId, preferredMachineId);
+  const queryMachine = url.searchParams.get('machine')?.trim() || null;
+  const refererMachine = getMachineFromReferer(req.headers.referer);
+  const preferredMachineId = queryMachine ?? refererMachine ?? getMachineCookie(req.headers.cookie);
+  const target = await resolveAgyTarget(plugin.config, deps.runtime, authCheck.userId, preferredMachineId, {
+    allowMachineFallback: !queryMachine,
+  });
   if (!target) {
     socket.write('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n');
     socket.destroy();
@@ -1397,9 +1576,10 @@ export async function handleAgyRemoteUpgrade(
   }
   const upstreamUrl = target.url;
   const up = new URL(upstreamUrl);
-  const port = Number(up.port || (up.protocol === 'https:' ? 443 : 80));
+  const useTls = up.protocol === 'https:' || up.protocol === 'wss:';
+  const port = Number(up.port || (useTls ? 443 : 80));
 
-  const backend = net.connect(port, up.hostname, () => {
+  const onConnect = () => {
     const headers: Record<string, string | string[] | undefined> = { ...req.headers };
     headers.host = up.host;
     if (typeof req.headers.origin === 'string') {
@@ -1423,7 +1603,10 @@ export async function handleAgyRemoteUpgrade(
     if (head && head.length > 0) backend.write(head);
     backend.pipe(socket);
     socket.pipe(backend);
-  });
+  };
+  const backend = useTls
+    ? tls.connect({ host: up.hostname, port, servername: up.hostname }, onConnect)
+    : net.connect(port, up.hostname, onConnect);
   backend.on('error', () => {
     invalidateAgyUpstreamCache();
     socket.destroy();

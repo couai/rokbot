@@ -734,6 +734,10 @@ async function main(): Promise<void> {
     clientVersion: app.getVersion(),
     getTailcatBaseUrl: () => tailcat.getLocalBaseUrl(),
     getTailcatStatus: () => tailcat.getStatus(),
+    getLocalAgyProxy: () => {
+      const st = agyRemoteServiceRef?.getStatus();
+      return st ? { proxyUrl: st.proxyUrl, machineId: clientDeviceId, hubOnline: st.hubOnline } : null;
+    },
     requiredEventChannels: [
       'agents',
       'agent-upserted',

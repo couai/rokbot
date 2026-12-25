@@ -5,7 +5,15 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import WebSocket, { WebSocketServer } from 'ws';
 import { AgyEmbeddedProxy, discoverAntigravityHub } from '../src/plugins/agy-embedded-proxy.js';
-import { AgyTailcatForwarder } from '../src/plugins/agy-tunnel.js';
+import {
+  buildAgyMountShimScript,
+  createAgyRuntimeContext,
+  fetchAgyHealth,
+  handleAgyRemoteHttp,
+  resolveAgyTarget,
+  rewriteAgyHtml,
+} from '../src/plugins/agy-remote.js';
+import { AgyTailcatForwarder, locateTailcatBinary } from '../src/plugins/agy-tunnel.js';
 import { HostServer } from '../src/server/app.js';
 
 const tempDirs: string[] = [];
@@ -304,5 +312,327 @@ setInterval(() => {}, 1000);
     const link = `tailcat://connect/tc${'a'.repeat(40)}?port=8000`;
     const localUrl = await fwd.resolve(link, 2_000);
     expect(localUrl).toBe('http://127.0.0.1:49999');
+  });
+
+  it('locateTailcatBinary resolves explicit executable and buildAgyMountShimScript propagates ?machine=', async () => {
+    const tmp = await makeTempDir('agy-tc-loc-');
+    const fakeBin = path.join(tmp, 'rokbot-tailcat');
+    await fs.writeFile(fakeBin, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    expect(locateTailcatBinary(fakeBin)).toBe(path.resolve(fakeBin));
+    expect(locateTailcatBinary(path.join(tmp, 'missing-bin'))).toBeUndefined();
+
+    const shim = buildAgyMountShimScript('/plugins/agy-remote', 'zh');
+    expect(shim).toContain("INIT_MACHINE = initParams.get('machine')");
+    expect(shim).toContain('function appendMachine(');
+    expect(shim).toContain('appendMachine(prefixPath(');
+  });
+
+  it('removes X-Frame-Options, streams non-HTML assets, falls back on stale machine cookie, and uses heartbeat fallback in fetchAgyHealth', async () => {
+    const dataDir = await makeTempDir('rokbot-host-agy-stream-');
+    const host = new HostServer({ dataDir, port: 0, host: '127.0.0.1', forceDemoLlm: true });
+    hostServers.push(host);
+    await host.start(false);
+
+    const user = host.auth.createUser({ username: 'alice2', password: 'password-alice-2', role: 'admin', displayName: 'Alice2' });
+    const tok = host.auth.login({ username: 'alice2', password: 'password-alice-2', deviceName: 'MacA', platform: 'desktop' }, 'http://127.0.0.1').token;
+
+    await fetch(`${host.url}/local/plugins/marketplace/install`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${tok}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pluginId: 'agy-remote' }),
+    });
+
+    const wsUrl = `${host.url.replace(/^http:/, 'ws:')}/local/plugins/agy-remote/tunnel?machineId=mbp-live`;
+    const deskWs = new WebSocket(wsUrl, { headers: { Authorization: `Bearer ${tok}` } });
+    try {
+      const largeJs = Buffer.from(`console.log("ok");/*${'a'.repeat(20_000)}*/`, 'utf8');
+      let stallHealth = false;
+      await new Promise<void>((resolve, reject) => {
+        deskWs.once('open', () => {
+          deskWs.send(
+            JSON.stringify({
+              type: 'hello',
+              label: 'Alice Live MBP',
+              platform: 'darwin',
+              hubOnline: true,
+              hubPid: process.pid,
+              hubPort: 55547,
+            }),
+          );
+          resolve();
+        });
+        deskWs.once('error', reject);
+      });
+      deskWs.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString()) as Record<string, unknown>;
+        if (msg.type !== 'http_req') return;
+        const reqId = String(msg.reqId);
+        const reqPath = String(msg.path ?? '/');
+        if (reqPath === '/__agy_health') {
+          if (stallHealth) return; // simulate busy tunnel timing out probe
+          deskWs.send(JSON.stringify({ type: 'http_res_start', reqId, status: 200, headers: { 'content-type': 'application/json' } }));
+          deskWs.send(JSON.stringify({ type: 'http_res_chunk', reqId, data: Buffer.from(JSON.stringify({ ok: true, hubOnline: true, hubPid: process.pid, hubPort: 55547 })).toString('base64') }));
+          deskWs.send(JSON.stringify({ type: 'http_res_end', reqId }));
+          return;
+        }
+        if (reqPath.startsWith('/main.js')) {
+          deskWs.send(
+            JSON.stringify({
+              type: 'http_res_start',
+              reqId,
+              status: 200,
+              headers: {
+                'content-type': 'application/javascript; charset=utf-8',
+                'x-frame-options': 'SAMEORIGIN',
+                'x-test-machine': 'mbp-live',
+                'content-length': String(largeJs.length),
+              },
+            }),
+          );
+          // Send in two chunks to prove streaming path emits headers & body cleanly
+          deskWs.send(JSON.stringify({ type: 'http_res_chunk', reqId, data: largeJs.subarray(0, 8192).toString('base64') }));
+          setTimeout(() => {
+            deskWs.send(JSON.stringify({ type: 'http_res_chunk', reqId, data: largeJs.subarray(8192).toString('base64') }));
+            deskWs.send(JSON.stringify({ type: 'http_res_end', reqId }));
+          }, 25);
+          return;
+        }
+        deskWs.send(JSON.stringify({ type: 'http_res_start', reqId, status: 200, headers: { 'content-type': 'text/html; charset=utf-8' } }));
+        deskWs.send(JSON.stringify({ type: 'http_res_chunk', reqId, data: Buffer.from('<!doctype html><html><head></head><body>ok</body></html>').toString('base64') }));
+        deskWs.send(JSON.stringify({ type: 'http_res_end', reqId }));
+      });
+      await new Promise((r) => setTimeout(r, 50));
+
+      // Stale rokbot_agy_machine cookie should fall back to mbp-live, and X-Frame-Options must be stripped
+      const jsRes = await fetch(`${host.url}/plugins/agy-remote/main.js?v=1`, {
+        headers: { Authorization: `Bearer ${tok}`, Cookie: 'rokbot_agy_machine=stale-offline-id' },
+      });
+      expect(jsRes.status).toBe(200);
+      expect(jsRes.headers.get('x-frame-options')).toBeNull();
+      expect(jsRes.headers.get('x-test-machine')).toBe('mbp-live');
+      const gotJs = Buffer.from(await jsRes.arrayBuffer());
+      expect(gotJs.equals(largeJs)).toBe(true);
+
+      // Explicit ?machine=does-not-exist stays strict in Tier 2 (does NOT match mbp-live)
+      const explicitTarget = await resolveAgyTarget(
+        { upstreamUrl: 'auto' },
+        host.agyRuntime,
+        user.id,
+        'does-not-exist',
+        { allowMachineFallback: false },
+      );
+      expect(explicitTarget?.machineId).not.toBe('mbp-live');
+
+      const explicitMiss = await fetch(`${host.url}/plugins/agy-remote/main.js?machine=does-not-exist`, {
+        headers: { Authorization: `Bearer ${tok}` },
+      });
+      expect(explicitMiss.headers.get('x-test-machine')).toBeNull();
+      expect(explicitMiss.headers.get('x-frame-options')).toBeNull();
+
+      // When /__agy_health probe stalls on an open, fresh tunnel, fetchAgyHealth falls back to heartbeat status
+      stallHealth = true;
+      const liveHealth = await fetchAgyHealth({ upstreamUrl: 'auto' }, host.agyRuntime, user.id, 'mbp-live');
+      expect(liveHealth.online).toBe(true);
+      expect(liveHealth.transport).toBe('tunnel');
+      expect(liveHealth.hubOnline).toBe(true);
+      expect(liveHealth.machineId).toBe('mbp-live');
+    } finally {
+      deskWs.close();
+    }
+  }, 15_000);
+
+  it('rewriteAgyHtml and handleAgyRemoteHttp propagate ?machine= without cookies, support Referer fallback, and render friendly offline HTML on upstream 502', async () => {
+    const html = rewriteAgyHtml(
+      '<!doctype html><html><head><link rel="stylesheet" href="/compiled_tailwind.css?v=b631f49d"><style>body{background:url(/bg.png)}</style></head><body><script src="/main.js?v=ab5ba791"></script></body></html>',
+      '/plugins/agy-remote',
+      'zh',
+      'mbp-live',
+    );
+    expect(html).toContain('src="/plugins/agy-remote/main.js?v=ab5ba791&machine=mbp-live"');
+    expect(html).toContain('href="/plugins/agy-remote/compiled_tailwind.css?v=b631f49d&machine=mbp-live"');
+    expect(html).toContain('url(/plugins/agy-remote/bg.png?machine=mbp-live)');
+    expect(html).toContain('var INIT_MACHINE = "mbp-live";');
+
+    const deadWinSrv = http.createServer((_req, res) => {
+      res.writeHead(502, { 'content-type': 'text/plain' });
+      res.end('connect ECONNREFUSED 127.0.0.1:60874');
+    });
+    await new Promise<void>((r) => deadWinSrv.listen(0, '127.0.0.1', r));
+    servers.push({
+      close: () =>
+        new Promise<void>((r) => {
+          deadWinSrv.closeAllConnections?.();
+          deadWinSrv.close(() => r());
+        }),
+    });
+    const deadWinPort = (deadWinSrv.address() as { port: number }).port;
+
+    const liveMbpSrv = http.createServer((req, res) => {
+      if (req.url === '/') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        res.end('<!doctype html><html><head><link rel="stylesheet" href="/compiled_tailwind.css?v=1"></head><body><script src="/main.js?v=ab5ba791"></script></body></html>');
+        return;
+      }
+      if (req.url?.startsWith('/main.js')) {
+        res.writeHead(200, { 'content-type': 'application/javascript; charset=utf-8' });
+        res.end('console.log("mbp-live");');
+        return;
+      }
+      if (req.url?.startsWith('/font.woff2')) {
+        res.writeHead(200, { 'content-type': 'font/woff2' });
+        res.end('FONT-OK');
+        return;
+      }
+      res.writeHead(404);
+      res.end('nf');
+    });
+    await new Promise<void>((r) => liveMbpSrv.listen(0, '127.0.0.1', r));
+    servers.push({
+      close: () =>
+        new Promise<void>((r) => {
+          liveMbpSrv.closeAllConnections?.();
+          liveMbpSrv.close(() => r());
+        }),
+    });
+    const liveMbpPort = (liveMbpSrv.address() as { port: number }).port;
+
+    const runtime = createAgyRuntimeContext({
+      getTailcatRelayConfig: () => ({ relay: '118.178.254.45:18080' }),
+    });
+    const linkWin = `tailcat://connect/tc${'w'.repeat(40)}`;
+    const linkMbp = `tailcat://connect/tc${'m'.repeat(40)}`;
+    let forwarderCalls = 0;
+    runtime.tailcatForwarder.isAvailable = () => true;
+    runtime.tailcatForwarder.resolve = async (link: string) => {
+      forwarderCalls += 1;
+      if (link === linkWin) return `http://127.0.0.1:${deadWinPort}`;
+      if (link === linkMbp) return `http://127.0.0.1:${liveMbpPort}`;
+      return null;
+    };
+
+    const kv = new Map<string, unknown>();
+    const fakeDb = {
+      getJsonScope: (k: string, def: unknown) => (kv.has(k) ? kv.get(k) : def),
+      setJsonScope: (k: string, v: unknown) => {
+        kv.set(k, v);
+      },
+    };
+    const fakeEngine = {
+      getInstalled: (id: string) =>
+        id === 'agy-remote' ? { id, enabled: true, config: { upstreamUrl: 'auto', defaultLang: 'zh' } } : null,
+      verifyUiTicketDetails: () => null,
+    };
+    const fakeAuth = { user: { id: 'u-multi' } };
+
+    const hostSrv = http.createServer((req, res) => {
+      const url = new URL(req.url || '/', `http://${req.headers.host}`);
+      void handleAgyRemoteHttp(req, res, url, fakeAuth as never, {
+        db: fakeDb as never,
+        engine: fakeEngine as never,
+        bus: {} as never,
+        runtime,
+      });
+    });
+    hostSrv.on('upgrade', (req, socket, head) => {
+      const url = new URL(req.url || '/', `http://${req.headers.host}`);
+      runtime.tunnelHub.handleDesktopUpgrade(req, socket, head, url, fakeAuth as never);
+    });
+    await new Promise<void>((r) => hostSrv.listen(0, '127.0.0.1', r));
+    const hostPort = (hostSrv.address() as { port: number }).port;
+    const hostUrl = `http://127.0.0.1:${hostPort}`;
+
+    const attachHttpProxy = (ws: WebSocket, port: number) => {
+      ws.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString()) as Record<string, unknown>;
+        if (msg.type !== 'http_req') return;
+        const reqId = String(msg.reqId);
+        const pReq = http.request(
+          {
+            host: '127.0.0.1',
+            port,
+            method: String(msg.method ?? 'GET'),
+            path: String(msg.path ?? '/'),
+            headers: { ...((msg.headers ?? {}) as Record<string, string>), host: `127.0.0.1:${port}` },
+          },
+          (pRes) => {
+            ws.send(JSON.stringify({ type: 'http_res_start', reqId, status: pRes.statusCode ?? 200, headers: pRes.headers }));
+            pRes.on('data', (c: Buffer) => ws.send(JSON.stringify({ type: 'http_res_chunk', reqId, data: c.toString('base64') })));
+            pRes.on('end', () => ws.send(JSON.stringify({ type: 'http_res_end', reqId })));
+          },
+        );
+        pReq.end();
+      });
+    };
+
+    const wsMbp = new WebSocket(`ws://127.0.0.1:${hostPort}/tunnel?machineId=mbp-live`);
+    const wsWin = new WebSocket(`ws://127.0.0.1:${hostPort}/tunnel?machineId=win-dead`);
+    const mbpWelcome = new Promise<Record<string, unknown>>((r) => {
+      wsMbp.once('message', (raw) => r(JSON.parse(raw.toString()) as Record<string, unknown>));
+    });
+    attachHttpProxy(wsMbp, liveMbpPort);
+    attachHttpProxy(wsWin, deadWinPort);
+    const mbpOpen = new Promise<void>((r) => wsMbp.once('open', () => r()));
+    const winOpen = new Promise<void>((r) => wsWin.once('open', () => r()));
+    servers.push({
+      close: async () => {
+        wsMbp.close();
+        wsWin.close();
+        runtime.tunnelHub.closeAll();
+        hostSrv.closeAllConnections?.();
+        await new Promise<void>((r) => hostSrv.close(() => r()));
+      },
+    });
+    await Promise.all([mbpOpen, winOpen]);
+    const welcomeMsg = await mbpWelcome;
+    expect(welcomeMsg.type).toBe('welcome');
+    expect(welcomeMsg.tailcatRelay).toBe('118.178.254.45:18080');
+    wsMbp.send(JSON.stringify({ type: 'hello', label: 'MBP', platform: 'darwin', hubOnline: true, tailcatLink: linkMbp }));
+    await new Promise((r) => setTimeout(r, 30));
+    wsWin.send(JSON.stringify({ type: 'hello', label: 'WIN', platform: 'win32', hubOnline: true, tailcatLink: linkWin }));
+    await new Promise((r) => setTimeout(r, 30));
+
+    // Default resolveAgyTarget prefers fast WS tunnel and does NOT spawn tailcatForwarder
+    const defaultTarget = await resolveAgyTarget({ upstreamUrl: 'auto' }, runtime, 'u-multi', 'mbp-live');
+    expect(defaultTarget?.kind).toBe('tunnel');
+    expect(forwarderCalls).toBe(0);
+
+    // Explicit preferDirectHttp uses tailcatForwarder when requested by HTTP-only tools
+    const directTarget = await resolveAgyTarget({ upstreamUrl: 'auto' }, runtime, 'u-multi', 'mbp-live', { preferDirectHttp: true });
+    expect(directTarget?.kind).toBe('http');
+    expect(forwarderCalls).toBe(1);
+
+    // 1. HTML request for mbp-live embeds ?machine=mbp-live into rewritten script/link URLs (over WS tunnel)
+    const htmlRes = await fetch(`${hostUrl}/plugins/agy-remote/?machine=mbp-live`, {
+      headers: { Accept: 'text/html' },
+    });
+    expect(htmlRes.status).toBe(200);
+    expect(htmlRes.headers.get('x-frame-options')).toBeNull();
+    const htmlBody = await htmlRes.text();
+    const srcMatch = /src="([^"]*main\.js[^"]*)"/.exec(htmlBody);
+    expect(srcMatch?.[1]).toBe('/plugins/agy-remote/main.js?v=ab5ba791&machine=mbp-live');
+
+    // 2. Fetching that exact rewritten asset URL with NO cookies routes to mbp-live (not dead win-dead)
+    const jsRes = await fetch(`${hostUrl}${srcMatch![1]}`);
+    expect(jsRes.status).toBe(200);
+    expect(await jsRes.text()).toBe('console.log("mbp-live");');
+
+    // 3. Fetching CSS-referenced asset with NO ?machine= and NO cookies, ONLY Referer, routes to mbp-live
+    const fontRes = await fetch(`${hostUrl}/plugins/agy-remote/font.woff2`, {
+      headers: { Referer: `${hostUrl}/plugins/agy-remote/compiled_tailwind.css?v=1&machine=mbp-live` },
+    });
+    expect(fontRes.status).toBe(200);
+    expect(await fontRes.text()).toBe('FONT-OK');
+
+    // 4. Navigating HTML to win-dead (upstream plain-text 502 ECONNREFUSED) returns friendly offline HTML
+    const deadHtmlRes = await fetch(`${hostUrl}/plugins/agy-remote/?machine=win-dead`, {
+      headers: { Accept: 'text/html' },
+    });
+    expect(deadHtmlRes.status).toBe(502);
+    expect(deadHtmlRes.headers.get('content-type')).toContain('text/html');
+    expect(deadHtmlRes.headers.get('x-frame-options')).toBeNull();
+    const deadHtml = await deadHtmlRes.text();
+    expect(deadHtml).toContain('未检测到在线的反重力托管端');
+    expect(deadHtml).toContain('ECONNREFUSED');
+    expect(forwarderCalls).toBe(1);
   });
 });

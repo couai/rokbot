@@ -743,6 +743,7 @@ export class TailcatNetworkService {
           clearTimeout(timer);
           reject(new Error('Tailcat probe exited before ready'));
         });
+        child.stdin?.on('error', () => {});
         child.stdin?.write(`${JSON.stringify({ mode: 'forward', link })}\n`);
       });
       localURL = ready.localURL;

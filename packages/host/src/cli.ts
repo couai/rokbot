@@ -33,6 +33,8 @@ function parseArgs(argv: string[]) {
     hostBoxFullFs?: boolean;
     hostBoxGuiEnabled?: boolean;
     hostBoxVncUrl?: string;
+    hostBoxVncUsername?: string;
+    hostBoxVncPassword?: string;
   } = {
     port: Number(process.env.PORT ?? '18990'),
     host: process.env.HOST ?? '127.0.0.1',
@@ -69,6 +71,10 @@ function parseArgs(argv: string[]) {
       opts.hostBoxGuiEnabled = g !== 'off' && g !== 'false' && g !== '0';
     } else if (a === '--host-box-vnc-url' && argv[i + 1]) {
       opts.hostBoxVncUrl = argv[++i]!;
+    } else if (a === '--host-box-vnc-username' && argv[i + 1]) {
+      opts.hostBoxVncUsername = argv[++i]!;
+    } else if (a === '--host-box-vnc-password' && argv[i + 1]) {
+      opts.hostBoxVncPassword = argv[++i]!;
     } else if (a === '--auto-init') opts.autoInit = true;
     else if (a === '--no-auto-init') opts.autoInit = false;
     else if (a === '--demo') opts.demo = true;
@@ -352,6 +358,8 @@ async function main() {
     hostBoxFullFs: opts.hostBoxFullFs,
     hostBoxGuiEnabled: opts.hostBoxGuiEnabled,
     hostBoxVncUrl: opts.hostBoxVncUrl,
+    hostBoxVncUsername: opts.hostBoxVncUsername,
+    hostBoxVncPassword: opts.hostBoxVncPassword,
     forceDemoLlm: opts.demo && !process.env.ROKBOT_DEMO_LLM ? undefined : opts.demo,
     onHostUpdatedRestart: (info) => {
       if (restartingForUpdate) return;
@@ -409,7 +417,7 @@ async function main() {
   } else if (boxMode === 'host') {
     const cfg = server.boxManager.getConfig();
     console.log(
-      `[rokbot-host] Box Mode: host (deployment machine) workspace=${cfg.hostWorkspaceDir} fullFs=${cfg.hostFullFs} gui=${cfg.hostGuiEnabled} vnc=${cfg.hostVncUrl || 'disabled'}`,
+      `[rokbot-host] Box Mode: host (deployment machine) workspace=${cfg.hostWorkspaceDir} fullFs=${cfg.hostFullFs} gui=${cfg.hostGuiEnabled} vnc=${cfg.hostVncUrl || 'disabled'}${cfg.hostVncUrl && cfg.hostVncPassword ? ' (auto-auth)' : ''}`,
     );
   } else if (boxMode === 'local') {
     const boxEndpoint = server.boxManager.getDefaultEndpoint();

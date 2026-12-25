@@ -556,4 +556,63 @@ describe('Wave 1 Cleanroom Parity', () => {
     expect(screen.getByTestId('transcript-entry-e-enter')).toHaveAttribute('data-enter', 'after-collapse');
     vi.useRealTimers();
   });
+
+  it('Sidebar running preview hides cryptic "N/M tasks done" counters and falls back to live status or message preview', () => {
+    useSessionStore.setState({ lang: 'zh' });
+    useRosterStore.setState({
+      selectedAgentId: null,
+      agents: [
+        makeAgent('bot-12', '小红书监控', {
+          isRunning: true,
+          lastMessagePreview: '收到，监控继续挂着',
+          activeProgress: { summary: '12/12 tasks done', phase: 'working', done: 12, total: 12, open: 0, blocked: 0, runningWorkers: 0 },
+        }),
+        makeAgent('bot-1', 'OneTask', {
+          isRunning: true,
+          isComposingMessage: true,
+          lastMessagePreview: '',
+          activeProgress: { summary: '1/1 tasks done', phase: 'working', done: 1, total: 1, open: 0, blocked: 0, runningWorkers: 0 },
+        }),
+        makeAgent('bot-34', 'ColabBot', {
+          isRunning: true,
+          lastMessagePreview: '',
+          activeProgress: { summary: '34/37 tasks done', phase: 'working', done: 34, total: 37, open: 3, blocked: 0, runningWorkers: 0 },
+        }),
+        makeAgent('bot-tool', 'SearchBot', {
+          isRunning: true,
+          lastMessagePreview: '',
+          activeProgress: { summary: 'web_search', phase: 'working', done: 0, total: 0, open: 0, blocked: 0, runningWorkers: 0 },
+        }),
+        makeAgent('bot-title', 'QQ', {
+          isRunning: true,
+          lastMessagePreview: '收到，我按 5 步开始修',
+          activeProgress: {
+            title: '实测：验证 QQ 推送',
+            summary: '实测：验证 QQ 推送',
+            phase: 'working',
+            done: 1,
+            total: 5,
+            open: 4,
+            blocked: 0,
+            runningWorkers: 0,
+          },
+        }),
+      ],
+    });
+
+    render(<Sidebar />);
+
+    expect(screen.getByTestId('sidebar-agent-bot-12')).toHaveTextContent('收到，监控继续挂着…');
+    expect(screen.getByTestId('sidebar-agent-bot-12')).not.toHaveTextContent('12/12 tasks done');
+
+    expect(screen.getByTestId('sidebar-agent-bot-1')).toHaveTextContent('正在输入回复…');
+    expect(screen.getByTestId('sidebar-agent-bot-1')).not.toHaveTextContent('1/1 tasks done');
+
+    expect(screen.getByTestId('sidebar-agent-bot-34')).toHaveTextContent('正在处理…');
+    expect(screen.getByTestId('sidebar-agent-bot-34')).not.toHaveTextContent('34/37 tasks done');
+
+    expect(screen.getByTestId('sidebar-agent-bot-tool')).toHaveTextContent('正在搜索网页…');
+
+    expect(screen.getByTestId('sidebar-agent-bot-title')).toHaveTextContent('实测：验证 QQ 推送');
+  });
 });

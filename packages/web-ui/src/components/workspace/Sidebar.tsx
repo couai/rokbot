@@ -165,6 +165,38 @@ const RichPreviewText: React.FC<{ text: string }> = ({ text }) => {
   );
 };
 
+const TASK_COUNTER_SUMMARY_RE =
+  /^\d+\s*\/\s*\d+\s+tasks?\s+done(?:\s*\(\d+\s+for\s+review\))?$/i;
+const GENERIC_PROGRESS_SUMMARY_RE =
+  /^(?:working|idle|waiting|running|blocked|\d+\s+background\s+workers?\s+running)$/i;
+
+export function formatRunningSidebarProgress(
+  agent: Pick<AgentSummary, 'activeProgress' | 'isComposingMessage' | 'lastMessagePreview'>,
+  lang: import('@/lib/i18n').Lang,
+): string {
+  const progress = agent.activeProgress as { summary?: string; title?: string } | null | undefined;
+  const rawCandidate = (progress?.title || progress?.summary || '').trim();
+  const meaningful =
+    rawCandidate &&
+    !TASK_COUNTER_SUMMARY_RE.test(rawCandidate) &&
+    !GENERIC_PROGRESS_SUMMARY_RE.test(rawCandidate)
+      ? rawCandidate
+      : '';
+  if (meaningful) {
+    return /^[A-Za-z][A-Za-z0-9_.:-]*$/.test(meaningful)
+      ? resolveToolActivityLabel(meaningful, lang) || meaningful
+      : meaningful;
+  }
+  if (agent.isComposingMessage) {
+    return bi('正在输入回复…', 'Replying…', lang);
+  }
+  const preview = (agent.lastMessagePreview ?? '').trim();
+  if (preview) {
+    return /(?:…|\.\.\.)$/.test(preview) ? preview : `${preview}…`;
+  }
+  return bi('正在处理…', 'Working…', lang);
+}
+
 function renderPreviewText(
   agent: AgentSummary,
   groupKey: RosterGroupKey,
@@ -188,15 +220,7 @@ function renderPreviewText(
       body = agent.lastMessagePreview || bi('等待你的回复', 'Waiting for your reply', lang);
     }
   } else if (groupKey === 'running') {
-    const progress = agent.activeProgress as { summary?: string; title?: string } | null | undefined;
-    const rawProgress = (progress?.summary || progress?.title || '').trim();
-    const formattedProgress =
-      rawProgress && /^[A-Za-z][A-Za-z0-9_.:-]*$/.test(rawProgress)
-        ? resolveToolActivityLabel(rawProgress, lang) || rawProgress
-        : rawProgress;
-    body =
-      formattedProgress ||
-      (agent.lastMessagePreview ? `${agent.lastMessagePreview}…` : bi('正在处理…', 'Working…', lang));
+    body = formatRunningSidebarProgress(agent, lang);
   } else if (agent.lastEntry) {
     if (agent.lastEntry.kind === 'text') {
       body = agent.lastEntry.text;

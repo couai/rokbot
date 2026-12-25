@@ -21,6 +21,7 @@ import type { ConnectorsManager } from '../connectors/manager.js';
 import type { OAuthPkceManager } from '../connectors/oauth.js';
 import { handleConnectorRoutes } from '../connectors/routes.js';
 import { getPluginEngine } from '../plugins/engine.js';
+import { ProactiveEngine } from '../kernel/proactive.js';
 import type { AgyRuntimeContext } from '../plugins/agy-remote.js';
 import { handlePluginRoutes } from '../plugins/routes.js';
 import type { EventBus } from '../events/bus.js';
@@ -374,12 +375,19 @@ function readProactiveBotRow(db: HostDatabase, agentId: string) {
   const mode = mapCanonicalProactiveMode(row.mode);
   const qhMode =
     row.quiet_hours_mode === 'custom' || row.quiet_hours_mode === 'off' ? row.quiet_hours_mode : 'inherit';
+  const ag = db.getAgentRecord(agentId);
+  const cooldownMinutes = Number(row.cooldown_minutes ?? 60);
+  const hasOpenTasks = db.listAgentTasks(agentId).some((t) => t.status === 'in_progress' || t.status === 'for_review');
+  const degradation = ag
+    ? new ProactiveEngine(db).getBotDegradationState(agentId, ag.ownerUserId, cooldownMinutes, 1, Date.now(), hasOpenTasks)
+    : undefined;
   return {
     agentId,
     enabled: Boolean(row.enabled),
     mode,
     styleOverride: typeof row.style_override === 'string' ? row.style_override : 'auto',
-    cooldownMinutes: Number(row.cooldown_minutes ?? 60),
+    cooldownMinutes,
+    ...(degradation ? { degradation } : {}),
     quietHours: {
       mode: qhMode as 'inherit' | 'custom' | 'off',
       enabled: qhMode !== 'off',
@@ -1830,6 +1838,7 @@ export async function handleLocalRoute(
       db: deps.db,
       bus: deps.bus,
       cuaRelay: deps.cuaRelay,
+      auth: deps.auth,
       agyRuntime: deps.agyRuntime,
     });
     if (handled) return true;
@@ -2109,6 +2118,9 @@ export async function handleLocalRoute(
     const compId = decodeURIComponent(cuaPendingMatch[1]!);
     const comp = deps.cuaRelay.getComputer(compId);
     if (!comp) throw notFound(`computer not found: ${compId}`);
+    if (auth.user.role !== 'admin' && comp.userId && comp.userId !== auth.user.id) {
+      throw forbidden('access denied to computer');
+    }
     const commands = deps.cuaRelay.pullPending(compId);
     sendJson(res, 200, { ok: true, computerId: compId, commands });
     return true;
@@ -2117,6 +2129,11 @@ export async function handleLocalRoute(
   const cuaResultMatch = /^\/local\/computers\/([^/]+)\/cua\/result$/.exec(pathname);
   if (cuaResultMatch && method === 'POST') {
     const compId = decodeURIComponent(cuaResultMatch[1]!);
+    const comp = deps.cuaRelay.getComputer(compId);
+    if (!comp) throw notFound(`computer not found: ${compId}`);
+    if (auth.user.role !== 'admin' && comp.userId && comp.userId !== auth.user.id) {
+      throw forbidden('access denied to computer');
+    }
     const body = (await readJson(req, 16 * 1024 * 1024)) as Record<string, unknown>;
     const requestId = String(body.requestId ?? body.commandId ?? '');
     if (!requestId) throw badRequest('requestId is required');
@@ -2144,6 +2161,11 @@ export async function handleLocalRoute(
   const cuaExecMatch = /^\/local\/computers\/([^/]+)\/cua$/.exec(pathname);
   if (cuaExecMatch && method === 'POST') {
     const compId = decodeURIComponent(cuaExecMatch[1]!);
+    const comp = deps.cuaRelay.getComputer(compId);
+    if (!comp) throw notFound(`computer not found: ${compId}`);
+    if (auth.user.role !== 'admin' && comp.userId && comp.userId !== auth.user.id) {
+      throw forbidden('access denied to computer');
+    }
     const body = (await readJson(req, 64 * 1024)) as Record<string, unknown>;
     const action = String(body.action ?? body.command ?? 'screenshot');
     const timeoutMs = typeof body.timeoutMs === 'number' ? body.timeoutMs : 15_000;
@@ -2155,7 +2177,7 @@ export async function handleLocalRoute(
   if (pathname === '/local/computers' && method === 'GET') {
     const endpoint = deps.boxManager.getDefaultEndpoint();
     const settings = deps.db.getHostSettings(auth.user.id);
-    const registered = deps.cuaRelay.listComputers();
+    const registered = deps.cuaRelay.listComputers(auth.user.id, auth.user.role);
 
     let boxConnected = !endpoint;
     let boxCuaReady = false;
@@ -3584,8 +3606,17 @@ export async function handleLocalRoute(
       const agentId = url.searchParams.get('agentId');
       if (agentId) deps.auth.assertAgentAccess(auth, agentId);
       const rows = agentId
-        ? (deps.db.db.prepare('SELECT * FROM skills WHERE agent_id = ? OR agent_id IS NULL ORDER BY updated_at_ms DESC').all(agentId) as Record<string, unknown>[])
-        : (deps.db.db.prepare('SELECT * FROM skills ORDER BY updated_at_ms DESC').all() as Record<string, unknown>[]);
+        ? (deps.db.db.prepare('SELECT * FROM skills WHERE agent_id = ? OR (agent_id IS NULL AND published = 1) ORDER BY updated_at_ms DESC').all(agentId) as Record<string, unknown>[])
+        : auth.user.role === 'admin'
+          ? (deps.db.db.prepare('SELECT * FROM skills ORDER BY updated_at_ms DESC').all() as Record<string, unknown>[])
+          : (deps.db.db
+              .prepare(
+                `SELECT s.* FROM skills s
+                 LEFT JOIN agents a ON a.id = s.agent_id
+                 WHERE s.published = 1 OR a.owner_user_id = ?
+                 ORDER BY s.updated_at_ms DESC`,
+              )
+              .all(auth.user.id) as Record<string, unknown>[]);
       sendJson(res, 200, {
         ok: true,
         skills: rows.map(mapSkillRow),
@@ -3594,7 +3625,11 @@ export async function handleLocalRoute(
     }
     const body = (await readJson(req, 256 * 1024)) as Record<string, unknown>;
     const agentId = typeof body.agentId === 'string' && body.agentId ? body.agentId : null;
-    if (agentId) deps.auth.assertAgentAccess(auth, agentId);
+    if (agentId) {
+      deps.auth.assertAgentAccess(auth, agentId);
+    } else if (auth.user.role !== 'admin') {
+      throw forbidden('admin role required for global skills');
+    }
     const id = uuid();
     const now = Date.now();
     const name = String(body.name ?? 'Skill').trim() || 'Skill';
@@ -3638,7 +3673,13 @@ export async function handleLocalRoute(
     const sub = skillMatch[2] ?? '';
     const row = deps.db.db.prepare('SELECT * FROM skills WHERE id = ?').get(skillId) as Record<string, unknown> | undefined;
     if (!row) throw notFound(`skill not found: ${skillId}`);
-    if (row.agent_id) deps.auth.assertAgentAccess(auth, String(row.agent_id));
+    if (row.agent_id) {
+      deps.auth.assertAgentAccess(auth, String(row.agent_id));
+    } else if (method !== 'GET' && auth.user.role !== 'admin') {
+      throw forbidden('admin role required to modify global skill');
+    } else if (method === 'GET' && !row.published && auth.user.role !== 'admin') {
+      throw forbidden('access denied to unpublished global skill');
+    }
 
     if (sub === '/revisions' && method === 'GET') {
       const revs = deps.db.db

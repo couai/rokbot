@@ -819,7 +819,7 @@ describe('Phase C: Cloud Computer VNC Bridge Upgrades', () => {
 
     // Simulate WebSocket drop after initial connection
     sb.classSet.delete('noVNC_connected');
-    sb.mutationCallbacks[0]!();
+    for (const cb of sb.mutationCallbacks) cb();
 
     expect(sb.attrs.get('data-rokbot-hold-frame')).toBe('1');
     const holdEl = sb.createdElements.find((el) => el.id === 'rokbot-vnc-hold-frame');
@@ -836,7 +836,7 @@ describe('Phase C: Cloud Computer VNC Bridge Upgrades', () => {
 
     // Reconnect clears holdFrame and emits reconnected + success haptic
     sb.classSet.add('noVNC_connected');
-    sb.mutationCallbacks[0]!();
+    for (const cb of sb.mutationCallbacks) cb();
     expect(sb.attrs.get('data-rokbot-hold-frame')).toBe('0');
     expect((holdEl!.style as Record<string, unknown>).display).toBe('none');
     expect(sb.postedParent.some((m: any) => m?.event === 'reconnected' && m?.holdFrame === false)).toBe(true);
@@ -954,7 +954,7 @@ describe('Phase C: Cloud Computer VNC Bridge Upgrades', () => {
     expect(preSb.voEl.checked).toBe(false);
     const changesBeforeConnect = changeCount;
     preSb.classSet.add('noVNC_connected');
-    preSb.mutationCallbacks[0]!();
+    for (const cb of preSb.mutationCallbacks) cb();
     expect(changeCount).toBeGreaterThan(changesBeforeConnect);
   });
 });

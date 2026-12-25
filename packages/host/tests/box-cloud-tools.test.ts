@@ -1120,6 +1120,7 @@ describe('Cloud Computer box_* Tools, VncProxy WS/Assets, BoxManager Port Mappin
       rokbotVnc: 1,
       phase: 'connected',
       connected: true,
+      credentialsRequired: false,
       width: 1280,
       height: 800,
       viewOnly: true,

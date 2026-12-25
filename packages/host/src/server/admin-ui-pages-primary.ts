@@ -62,7 +62,7 @@ export const ADMIN_UI_PAGES_PRIMARY_JS = `
       api('/agents').catch(function () { return { agents: [] }; }),
       api('/devices').catch(function () { return { devices: [] }; }),
       api('/boxes').catch(function () { return { boxes: [] }; }),
-      localApi('/computers').catch(function () { return { computers: [] }; }),
+      api('/computers').catch(function () { return { computers: [] }; }),
       api('/box/config').catch(function () { return null; }),
       api('/connectors').catch(function () { return { connectors: [] }; })
     ]);
@@ -392,14 +392,14 @@ export const ADMIN_UI_PAGES_PRIMARY_JS = `
       ? (reqCount > 0 ? (Math.round((costRecorded / reqCount) * 100) + '% ' + t('已计价', 'priced')) : t('参考价估算', 'est.'))
       : t('未匹配价格', 'unpriced');
 
-    var facets = rep.facets || {};
+    var facets = rep.facets || rep.filterOptions || rep.options || {};
     var botOpts = (state.bots || []).map(function (b) { return { id: b.id, label: b.name || b.id }; });
     var modelSet = {};
-    (facets.models || []).forEach(function (m) { if (m) modelSet[m] = true; });
+    (facets.models || facets.model || []).forEach(function (m) { var v = typeof m === 'string' ? m : (m && (m.id || m.value || m.label)); if (v) modelSet[v] = true; });
     ((state.modelResp && state.modelResp.config && state.modelResp.config.profiles) || []).forEach(function (p) { if (p && p.model) modelSet[p.model] = true; });
     items.forEach(function (it) { if (it && it.model) modelSet[it.model] = true; });
     var provSet = {};
-    (facets.providers || []).forEach(function (p) { if (p) provSet[p] = true; });
+    (facets.providers || facets.provider || []).forEach(function (p) { var v = typeof p === 'string' ? p : (p && (p.id || p.value)); if (v) provSet[v] = (typeof p === 'object' && p && p.label) ? p.label : v; });
     ((state.modelResp && state.modelResp.config && state.modelResp.config.providers) || []).forEach(function (p) { if (p && p.id) provSet[p.id] = p.name || p.id; });
     items.forEach(function (it) { if (it && it.providerId && !provSet[it.providerId]) provSet[it.providerId] = it.providerId; });
 
@@ -568,13 +568,11 @@ export const ADMIN_UI_PAGES_PRIMARY_JS = `
         api('/proactive/settings').catch(function () { return null; }),
         api('/proactive/history').catch(function () { return { items: [] }; })
       ]);
-      state.proactiveSettings = (pRes[0] && (pRes[0].settings || pRes[0].config || pRes[0])) || {
+      state.proactiveSettings = (pRes[0] && (pRes[0].settings || pRes[0].defaults || pRes[0].config || pRes[0])) || {
         enabled: false,
-        quietHoursStart: '23:00',
-        quietHoursEnd: '08:00',
-        cooldownMinutes: 60,
-        maxPerDay: 5,
-        defaultChannel: 'web'
+        quietHours: { enabled: true, start: '23:00', end: '08:00' },
+        minIntervalMinutes: 60,
+        maxDailyPerBot: 5
       };
       state.proactiveHistory = (pRes[1] && (pRes[1].items || pRes[1].history || pRes[1].entries)) || [];
       return;
@@ -613,10 +611,10 @@ export const ADMIN_UI_PAGES_PRIMARY_JS = `
         '<div class="row" style="gap:10px">' + switchHtml('proactiveEnabled', Boolean(ps.enabled)) + '<button type="submit" class="btn btn-sm">' + esc(t('保存设置', 'Save Settings')) + '</button></div>' +
         '</div>' +
         '<div class="grid-2">' +
-        '<div class="field-group"><label class="field-label">' + esc(t('免打扰开始时间', 'Quiet Hours Start')) + '</label><input class="input mono" id="proQuietStart" value="' + esc(ps.quietHoursStart || '23:00') + '" placeholder="23:00" /></div>' +
-        '<div class="field-group"><label class="field-label">' + esc(t('免打扰结束时间', 'Quiet Hours End')) + '</label><input class="input mono" id="proQuietEnd" value="' + esc(ps.quietHoursEnd || '08:00') + '" placeholder="08:00" /></div>' +
-        '<div class="field-group"><label class="field-label">' + esc(t('冷却间隔 (分钟)', 'Cooldown (Minutes)')) + '</label><input class="input" id="proCooldownMin" type="number" min="5" max="1440" value="' + esc(String(ps.cooldownMinutes != null ? ps.cooldownMinutes : 60)) + '" /></div>' +
-        '<div class="field-group"><label class="field-label">' + esc(t('单日最大主动次数', 'Max Per Day')) + '</label><input class="input" id="proMaxPerDay" type="number" min="0" max="50" value="' + esc(String(ps.maxPerDay != null ? ps.maxPerDay : 5)) + '" /></div>' +
+        '<div class="field-group"><label class="field-label">' + esc(t('免打扰开始时间', 'Quiet Hours Start')) + '</label><input class="input mono" id="proQuietStart" value="' + esc((ps.quietHours && ps.quietHours.start) || ps.quietHoursStart || '23:00') + '" placeholder="23:00" /></div>' +
+        '<div class="field-group"><label class="field-label">' + esc(t('免打扰结束时间', 'Quiet Hours End')) + '</label><input class="input mono" id="proQuietEnd" value="' + esc((ps.quietHours && ps.quietHours.end) || ps.quietHoursEnd || '08:00') + '" placeholder="08:00" /></div>' +
+        '<div class="field-group"><label class="field-label">' + esc(t('冷却间隔 (分钟)', 'Cooldown (Minutes)')) + '</label><input class="input" id="proCooldownMin" type="number" min="1" max="1440" value="' + esc(String(ps.minIntervalMinutes != null ? ps.minIntervalMinutes : (ps.cooldownMinutes != null ? ps.cooldownMinutes : 60))) + '" /></div>' +
+        '<div class="field-group"><label class="field-label">' + esc(t('单日最大主动次数', 'Max Per Day')) + '</label><input class="input" id="proMaxPerDay" type="number" min="0" max="50" value="' + esc(String(ps.maxDailyPerBot != null ? ps.maxDailyPerBot : (ps.maxPerDay != null ? ps.maxPerDay : 5))) + '" /></div>' +
         '</div>' +
         '<div class="field-group" style="margin-bottom:0;max-width:260px"><label class="field-label">' + esc(t('默认投递通道', 'Default Channel')) + '</label>' +
         '<select class="select" id="proDefaultChannel">' +
@@ -635,9 +633,13 @@ export const ADMIN_UI_PAGES_PRIMARY_JS = `
         '</div>';
     } else {
       var board = state.tasksOverview || {};
-      var running = board.runningBots || board.activeRuns || [];
-      var recent = board.recentRuns || board.runs || board.items || [];
-      var sum = board.summary || {};
+      var botsList = Array.isArray(board.bots) ? board.bots : [];
+      var running = board.runningBots || board.activeRuns || botsList.filter(function (b) { return Boolean(b && b.isRunning); });
+      var recent = board.recentRuns || board.runs || board.items || (board.proactive && Array.isArray(board.proactive.history) ? board.proactive.history : []);
+      var sum = board.summary || {
+        runningCount: board.runningCount != null ? board.runningCount : running.length,
+        todayRuns: recent.length
+      };
 
       var runningHtml = running.map(function (b) {
         return (
@@ -718,10 +720,13 @@ export const ADMIN_UI_PAGES_PRIMARY_JS = `
       e.preventDefault();
       var payload = {
         enabled: Boolean(document.getElementById('proactiveEnabled').checked),
-        quietHoursStart: document.getElementById('proQuietStart').value.trim(),
-        quietHoursEnd: document.getElementById('proQuietEnd').value.trim(),
-        cooldownMinutes: Number(document.getElementById('proCooldownMin').value || 60),
-        maxPerDay: Number(document.getElementById('proMaxPerDay').value || 5),
+        quietHours: {
+          enabled: true,
+          start: document.getElementById('proQuietStart').value.trim(),
+          end: document.getElementById('proQuietEnd').value.trim()
+        },
+        minIntervalMinutes: Number(document.getElementById('proCooldownMin').value || 60),
+        maxDailyPerBot: Number(document.getElementById('proMaxPerDay').value || 5),
         defaultChannel: document.getElementById('proDefaultChannel').value
       };
       try {

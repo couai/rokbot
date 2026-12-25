@@ -61,6 +61,20 @@ docker compose up -d --build
 - 始终拦截 `/proc`、`/sys`、`/dev`、`/etc/shadow`、`/etc/gshadow`、`/etc/sudoers`、`/run/boxd`。
 - 完整文件系统访问（`hostFullFs`）与宿主机 GUI 控制（`hostGuiEnabled`）默认关闭，需在管理后台显式开启；noVNC 需自备外部 `hostVncUrl`。
 
+#### 宿主机模式开启实时桌面（noVNC + 服务端免弹窗自动鉴权）
+
+1. **仅在本机回环启动 `websockify` + `noVNC`**（切勿绑定 `0.0.0.0`，让所有外部访问都经过 Host 的 `/vnc/desktop/...` 票据鉴权）：
+   - **macOS**：开启「系统设置 → 通用 → 共享 → 屏幕共享」（监听 `127.0.0.1:5900`），然后运行：
+     ```bash
+     websockify --heartbeat=30 --web /path/to/novnc 127.0.0.1:6080 127.0.0.1:5900
+     ```
+   - **Linux**：启动 `x11vnc -localhost -rfbport 5900`（配合图形会话），再用同一条 `websockify` 命令桥接到 `127.0.0.1:6080`。
+2. **在管理后台 `/admin/` 或环境变量中配置地址与自动代登凭据**：
+   - `ROKBOT_HOST_BOX_VNC_URL=http://127.0.0.1:6080`
+   - `ROKBOT_HOST_BOX_VNC_USERNAME=<系统账号>`（macOS 屏幕共享 ARD 认证必填；传统 VncAuth 可留空）
+   - `ROKBOT_HOST_BOX_VNC_PASSWORD=<VNC 或系统登录密码>`
+3. 配置密码后，RokBot Host 会在 WebSocket 代理握手阶段**于服务端自动完成 Apple ARD（type 30）或 RFC 6143 VncAuth（type 2）鉴权**，密码永不下发到浏览器或客户端，打开云电脑即直连桌面；未配置服务端凭据时，客户端会自动收起遮罩并放行 `#noVNC_credentials_dlg` / `#noVNC_password_dlg` 供手动输入。
+
 ### D. 远程 Box 池模式（`ROKBOT_BOX_MODE=remote`）
 
 1. 在算力节点启动 `box` 容器，并配置强随机 `BOXD_TOKEN`（推荐通过内网、Tailcat 或 HTTPS 反代访问）。

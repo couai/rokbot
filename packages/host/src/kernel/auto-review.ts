@@ -395,7 +395,7 @@ export async function classifyAutoReviewAction(params: {
 
   // 2) Deterministic high-risk command guardrails
   const argsJson = JSON.stringify(params.args ?? {});
-  if (params.toolName === 'box_exec' || params.toolName.endsWith('exec')) {
+  if (params.toolName === 'box_exec' || params.toolName === 'await_shell' || params.toolName.endsWith('exec')) {
     const cmd = String(params.args?.command ?? '');
     for (const pat of HIGH_RISK_SHELL_PATTERNS) {
       if (pat.test(cmd)) {

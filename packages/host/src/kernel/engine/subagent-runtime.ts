@@ -241,7 +241,11 @@ export class SubagentRuntime {
     }
   }
 
-  awaitSubagent(subagentId: string, timeoutMs?: number): Promise<SubagentOutcome | null> {
+  awaitSubagent(subagentId: string, timeoutMs?: number, parentAgentId?: string): Promise<SubagentOutcome | null> {
+    if (parentAgentId) {
+      const rec = this.registry.get(subagentId);
+      if (rec && rec.parentAgentId !== parentAgentId) return Promise.resolve(null);
+    }
     const done = this.finished.get(subagentId);
     if (done !== undefined) return Promise.resolve(done);
     if (!this.runningPromises.has(subagentId)) return Promise.resolve(null);
@@ -278,10 +282,14 @@ export class SubagentRuntime {
   steerSubagent(
     subagentId: string,
     message: string,
+    parentAgentId?: string,
   ): { ok: boolean; queued: boolean; reason?: string } {
     const text = message.trim();
     if (!text) return { ok: false, queued: false, reason: 'Steering message cannot be empty' };
     const rec = this.registry.get(subagentId);
+    if (parentAgentId && rec && rec.parentAgentId !== parentAgentId) {
+      return { ok: false, queued: false, reason: 'forbidden' };
+    }
     if (!rec || rec.status !== 'running' || !this.abortControllers.has(subagentId)) {
       return { ok: false, queued: false, reason: 'not-running' };
     }
@@ -291,10 +299,13 @@ export class SubagentRuntime {
     return { ok: true, queued: true };
   }
 
-  abortSubagent(subagentId: string, reason: string = STOPPED_RESULT): boolean {
+  abortSubagent(subagentId: string, reason: string = STOPPED_RESULT, parentAgentId?: string): boolean {
     const ac = this.abortControllers.get(subagentId);
     const rec = this.registry.get(subagentId);
     if (!ac || !rec || rec.status !== 'running') {
+      return false;
+    }
+    if (parentAgentId && rec.parentAgentId !== parentAgentId) {
       return false;
     }
     this.pendingSteers.delete(subagentId);

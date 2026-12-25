@@ -480,8 +480,26 @@ export const ADMIN_UI_CORE_JS = `
     return { page: page, tab: tab, token: query.token || '', query: query };
   }
 
+  var NAV_ALIASES = {
+    network: ['devices', ''],
+    plugins: ['connectors', 'plugins'],
+    skills: ['connectors', 'skills'],
+    automations: ['tasks', 'automations'],
+    box: ['execution', 'mode'],
+    sandbox: ['execution', 'mode'],
+    migrate: ['diagnostics', 'migrate'],
+    migration: ['diagnostics', 'migrate'],
+    settings: ['diagnostics', 'settings'],
+    invites: ['users', 'invites']
+  };
+
   function navigate(page, tab, opts) {
     opts = opts || {};
+    var resolvedAlias = NAV_ALIASES[page];
+    if (resolvedAlias) {
+      page = resolvedAlias[0];
+      if (!tab && resolvedAlias[1]) tab = resolvedAlias[1];
+    }
     var targetPage = page === 'setup' ? 'setup' : (VALID_PAGES.indexOf(page) !== -1 ? page : 'overview');
     if (targetPage === 'setup') {
       state.setupWizardActive = true;

@@ -23,6 +23,7 @@ import { handleConnectorRoutes } from '../connectors/routes.js';
 import type { EventBus } from '../events/bus.js';
 import type { CuaRelay } from '../kernel/cua-relay.js';
 import { deliverOutboundWebhook, type AgentKernel } from '../kernel/kernel.js';
+import { ProactiveEngine } from '../kernel/proactive.js';
 import { FREE_MODEL_PRESETS, quickConnectPreset, type QuickConnectBody } from '../kernel/model-presets.js';
 import {
   getModelsDevCatalogMeta,
@@ -234,12 +235,19 @@ function readProactiveBotRow(db: HostDatabase, agentId: string) {
   const mode = mapCanonicalProactiveMode(row.mode);
   const qhMode =
     row.quiet_hours_mode === 'custom' || row.quiet_hours_mode === 'off' ? row.quiet_hours_mode : 'inherit';
+  const ag = db.getAgentRecord(agentId);
+  const cooldownMinutes = Number(row.cooldown_minutes ?? 60);
+  const hasOpenTasks = db.listAgentTasks(agentId).some((t) => t.status === 'in_progress' || t.status === 'for_review');
+  const degradation = ag
+    ? new ProactiveEngine(db).getBotDegradationState(agentId, ag.ownerUserId, cooldownMinutes, 1, Date.now(), hasOpenTasks)
+    : undefined;
   return {
     agentId,
     enabled: Boolean(row.enabled),
     mode,
     styleOverride: typeof row.style_override === 'string' ? row.style_override : 'auto',
-    cooldownMinutes: Number(row.cooldown_minutes ?? 60),
+    cooldownMinutes,
+    ...(degradation ? { degradation } : {}),
     quietHours: {
       mode: qhMode as 'inherit' | 'custom' | 'off',
       enabled: qhMode !== 'off',
@@ -1943,6 +1951,19 @@ export async function handleAdminApi(
       ]) {
         if (incomingRaw[k] !== undefined) flatPatch[k] = incomingRaw[k];
       }
+      if (flatPatch.quietHours === undefined && (incomingRaw.quietHoursStart !== undefined || incomingRaw.quietHoursEnd !== undefined)) {
+        flatPatch.quietHours = {
+          enabled: true,
+          start: typeof incomingRaw.quietHoursStart === 'string' ? incomingRaw.quietHoursStart : defaults.quietHours.start,
+          end: typeof incomingRaw.quietHoursEnd === 'string' ? incomingRaw.quietHoursEnd : defaults.quietHours.end,
+        };
+      }
+      if (flatPatch.minIntervalMinutes === undefined && typeof incomingRaw.cooldownMinutes === 'number') {
+        flatPatch.minIntervalMinutes = incomingRaw.cooldownMinutes;
+      }
+      if (flatPatch.maxDailyPerBot === undefined && typeof incomingRaw.maxPerDay === 'number') {
+        flatPatch.maxDailyPerBot = incomingRaw.maxPerDay;
+      }
       const dPatch =
         incomingRaw.defaults && typeof incomingRaw.defaults === 'object'
           ? { ...flatPatch, ...(incomingRaw.defaults as Record<string, unknown>) }
@@ -2051,8 +2072,8 @@ export async function handleAdminApi(
     const now = Date.now();
     const name = String(body.name ?? 'Skill').trim() || 'Skill';
     const description = String(body.description ?? '');
-    const content = String(body.content ?? '');
-    const published = body.published ? 1 : 0;
+    const content = String(body.content ?? body.instructions ?? '');
+    const published = body.published !== undefined ? (body.published ? 1 : 0) : (body.enabled !== undefined ? (body.enabled ? 1 : 0) : 0);
     const authorType = typeof body.authorType === 'string' ? body.authorType : 'admin';
     const turnId = typeof body.turnId === 'string' ? body.turnId : null;
     deps.db.db
@@ -2103,8 +2124,18 @@ export async function handleAdminApi(
       if (nextAgentId && !deps.db.getAgentRecord(nextAgentId)) throw notFound(`agent not found: ${nextAgentId}`);
       const nextName = typeof body.name === 'string' ? body.name.trim() || String(row.name) : String(row.name);
       const nextDesc = typeof body.description === 'string' ? body.description : String(row.description ?? '');
-      const nextContent = typeof body.content === 'string' ? body.content : String(row.content ?? '');
-      const nextPublished = body.published !== undefined ? (body.published ? 1 : 0) : Number(row.published ?? 0);
+      const nextContent =
+        typeof body.content === 'string'
+          ? body.content
+          : typeof body.instructions === 'string'
+            ? body.instructions
+            : String(row.content ?? '');
+      const nextPublished =
+        body.published !== undefined
+          ? (body.published ? 1 : 0)
+          : body.enabled !== undefined
+            ? (body.enabled ? 1 : 0)
+            : Number(row.published ?? 0);
       deps.db.db
         .prepare(
           'UPDATE skills SET agent_id = ?, name = ?, description = ?, content = ?, published = ?, version = ?, updated_at_ms = ? WHERE id = ?',
@@ -2172,7 +2203,14 @@ export async function handleAdminApi(
         : typeof rawSchedule?.timeZone === 'string'
           ? rawSchedule.timeZone
           : undefined;
-    const cron = triggerType !== 'cron' ? '' : String(body.cron ?? rawSchedule?.cron ?? '').trim();
+    const cron =
+      triggerType !== 'cron'
+        ? ''
+        : String(
+            body.cron ??
+              rawSchedule?.cron ??
+              (typeof body.schedule === 'string' ? body.schedule : ''),
+          ).trim();
     const prompt = String(body.prompt ?? '').trim();
     if (triggerType === 'cron' && (!cron || !isValidCron(cron))) throw badRequest('invalid cron expression');
     if (!prompt) throw badRequest('prompt is required');
@@ -5758,6 +5796,39 @@ export async function handleAdminApi(
     return true;
   }
 
+  const adminVncTicketMatch = /^\/agents\/([^/]+)\/vnc-ticket$/.exec(sub);
+  if (adminVncTicketMatch && method === 'POST') {
+    const agentId = decodeURIComponent(adminVncTicketMatch[1]!);
+    const ag = deps.db.getAgentRecord(agentId);
+    if (!ag) throw notFound(`agent not found: ${agentId}`);
+    const body = (await readJson(req, 16 * 1024).catch(() => ({}))) as Record<string, unknown>;
+    const slot: 'desktop' | 'fork' = body.slot === 'fork' ? 'fork' : 'desktop';
+    const boxRow = deps.db.db.prepare('SELECT vnc_token FROM boxes WHERE agent_id = ?').get(agentId) as
+      | { vnc_token?: string | null }
+      | undefined;
+    const vncToken = boxRow?.vnc_token ? String(boxRow.vnc_token) : '1';
+    const resolved = deps.boxManager.resolveBoxForAgent(agentId, ag.ownerUserId);
+    const ticket = deps.boxManager.issueVncTicket(agentId, slot, vncToken, {
+      userId: auth.user.id,
+      ...(resolved.boxId ? { boxId: resolved.boxId } : {}),
+    });
+    const wsPath =
+      slot === 'fork' && vncToken
+        ? `vnc/${slot}/websockify?ticket=${encodeURIComponent(ticket)}&token=${encodeURIComponent(vncToken)}`
+        : `vnc/${slot}/websockify?ticket=${encodeURIComponent(ticket)}`;
+    const vncUrl = `/vnc/${slot}/vnc.html?path=${encodeURIComponent(wsPath)}&autoconnect=true&resize=scale`;
+    sendJson(res, 200, {
+      ok: true,
+      agentId,
+      slot,
+      ticket,
+      vncUrl,
+      viewerUrl: vncUrl,
+      url: vncUrl,
+    });
+    return true;
+  }
+
   if (sub === '/vnc/viewer' && method === 'GET') {
     sendJson(res, 200, { ok: true, viewers: deps.boxManager.listVncViewers() });
     return true;
@@ -5804,7 +5875,7 @@ export async function handleAdminApi(
       outcome: 'allowed',
       detail: { role: item.role, maxUses: item.maxUses },
     });
-    const publicBase = deps.origin ?? `${url.protocol}//${url.host}`;
+    const publicBase = (deps.origin ?? `${url.protocol}//${url.host}`).replace(/\/+$/, '');
     sendJson(res, 201, { ok: true, invite: item, inviteUrl: `${publicBase}/invite/${token}` });
     return true;
   }
@@ -5911,7 +5982,7 @@ export async function handleAdminApi(
     }
     const overview = deps.updates.getAdminOverview({
       hostVersion: HOST_VERSION,
-      computers: [],
+      computers: deps.cuaRelay.listComputers(),
     });
     const box = deps.boxUpdater ? await deps.boxUpdater.getStatus({ refresh: false }).catch(() => null) : null;
     sendJson(res, 200, {

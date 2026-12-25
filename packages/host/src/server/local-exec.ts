@@ -31,6 +31,10 @@ interface PendingExecRequest {
   timer: ReturnType<typeof setTimeout>;
 }
 
+function nodeKey(userId: string, nodeId: string): string {
+  return `${userId}::${nodeId}`;
+}
+
 export class LocalExecBridge {
   private readonly streams = new Map<string, { nodeId: string; userId: string; res: ServerResponse; heartbeat: ReturnType<typeof setInterval> }>();
   private readonly nodes = new Map<string, DesktopCapabilityNode>();
@@ -42,6 +46,7 @@ export class LocalExecBridge {
     input: { nodeId?: string; label?: string; platform?: string; capabilities?: string[]; cwd?: string },
   ): DesktopCapabilityNode {
     const nodeId = input.nodeId?.trim() || deviceId || `node-${uuid().slice(0, 8)}`;
+    const key = nodeKey(userId, nodeId);
     const node: DesktopCapabilityNode = {
       nodeId,
       userId,
@@ -50,31 +55,32 @@ export class LocalExecBridge {
       platform: input.platform?.trim() || 'desktop',
       capabilities: Array.isArray(input.capabilities) ? input.capabilities.map(String) : ['shell', 'fs'],
       ...(input.cwd ? { cwd: input.cwd } : {}),
-      connected: this.streams.has(nodeId),
+      connected: this.streams.has(key),
       lastHeartbeatMs: Date.now(),
     };
-    this.nodes.set(nodeId, node);
+    this.nodes.set(key, node);
     return node;
   }
 
   listNodes(userId: string): DesktopCapabilityNode[] {
     return [...this.nodes.values()]
       .filter((n) => n.userId === userId)
-      .map((n) => ({ ...n, connected: this.streams.has(n.nodeId) }));
+      .map((n) => ({ ...n, connected: this.streams.has(nodeKey(userId, n.nodeId)) }));
   }
 
   subscribeStream(res: ServerResponse, userId: string, nodeId: string): void {
+    const key = nodeKey(userId, nodeId);
     res.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8',
       'Cache-Control': 'no-cache, no-transform',
       Connection: 'keep-alive',
     });
-    const existing = this.streams.get(nodeId);
+    const existing = this.streams.get(key);
     if (existing) {
       clearInterval(existing.heartbeat);
       existing.res.end();
     }
-    const existingNode = this.nodes.get(nodeId);
+    const existingNode = this.nodes.get(key);
     if (existingNode) {
       existingNode.connected = true;
       existingNode.lastHeartbeatMs = Date.now();
@@ -85,20 +91,20 @@ export class LocalExecBridge {
     const heartbeat = setInterval(() => {
       try {
         res.write(`: keepalive ${Date.now()}\n\n`);
-        const nd = this.nodes.get(nodeId);
+        const nd = this.nodes.get(key);
         if (nd) nd.lastHeartbeatMs = Date.now();
       } catch {
         clearInterval(heartbeat);
       }
     }, 20_000);
     heartbeat.unref?.();
-    this.streams.set(nodeId, { nodeId, userId, res, heartbeat });
+    this.streams.set(key, { nodeId, userId, res, heartbeat });
     res.on('close', () => {
-      const cur = this.streams.get(nodeId);
+      const cur = this.streams.get(key);
       if (cur?.res === res) {
         clearInterval(cur.heartbeat);
-        this.streams.delete(nodeId);
-        const nd = this.nodes.get(nodeId);
+        this.streams.delete(key);
+        const nd = this.nodes.get(key);
         if (nd) nd.connected = false;
       }
     });
@@ -117,7 +123,7 @@ export class LocalExecBridge {
     if (!targetNodeId) {
       throw notFound('no connected local-exec desktop node for user');
     }
-    const stream = this.streams.get(targetNodeId);
+    const stream = this.streams.get(nodeKey(params.userId, targetNodeId));
     if (!stream || stream.userId !== params.userId) {
       throw notFound(`local-exec node offline: ${targetNodeId}`);
     }

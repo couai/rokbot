@@ -154,9 +154,12 @@ export async function* parseSse(
       const gluedFrames = splitGluedDataLine(line);
       if (gluedFrames) {
         gluedLinePending = true;
+        onActivity?.();
+        const evName = eventName !== undefined && eventName !== '' ? eventName : undefined;
+        eventName = undefined;
         return gluedFrames.map((data) => ({
           data,
-          ...(eventName !== undefined && eventName !== '' ? { event: eventName } : {}),
+          ...(evName ? { event: evName } : {}),
           ...(lastId !== undefined ? { id: lastId } : {}),
         }));
       }
@@ -510,7 +513,6 @@ export async function* driveSseStream(opts: DriveOptions, decoder: StreamDecoder
         break;
       }
 
-      clearAttemptGuards();
       let errBodyText = '';
       try {
         const bounded = await readBoundedErrorBody(res);
@@ -518,10 +520,15 @@ export async function* driveSseStream(opts: DriveOptions, decoder: StreamDecoder
           ? `Model request failed (HTTP ${res.status}); error body exceeds 64 KiB`
           : bounded.text;
       } catch (e) {
+        if (idleTimedOut && !signal?.aborted) {
+          throw new ProviderError(`Stream idle timeout after ${idleTimeoutMs}ms`, 504, true, providerId);
+        }
         if (isAbortError(e, signal)) {
           yield cancelled;
           return;
         }
+      } finally {
+        clearAttemptGuards();
       }
       const { message, details } = extractErrorEnvelope(errBodyText, res.status, res.headers, opts.apiKey);
       const providerErr = new ProviderError(

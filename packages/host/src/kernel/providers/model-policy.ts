@@ -33,8 +33,8 @@ export interface ClaudeTraits {
  */
 export function claudeTraits(model: string): ClaudeTraits {
   const id = String(model).toLowerCase();
-  const modern = /claude-(opus|sonnet|haiku|fable|mythos)-(\d+)(?:-(\d{1,2}))?(?![\d.])/.exec(id);
-  const old = /claude-(\d)-(\d)-(opus|sonnet|haiku)/.exec(id);
+  const modern = /claude-(opus|sonnet|haiku|fable|mythos)-(\d+)(?:[.-](\d{1,2}))?(?![\d.])/.exec(id);
+  const old = /claude-(\d)[.-](\d)-(opus|sonnet|haiku)/.exec(id);
   const family = modern?.[1] ?? old?.[3];
   const version = modern
     ? Number(modern[2]) + Number(modern[3] ?? 0) / 10

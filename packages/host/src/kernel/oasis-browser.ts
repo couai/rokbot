@@ -13,18 +13,20 @@ export interface OasisClientConfig {
  * or explicitly enabled for local in-process mode (`ROKBOT_OASIS_LOCAL=1`).
  */
 export function isOasisAvailable(cfg?: OasisClientConfig): boolean {
-  const url = (cfg?.bridgeUrl ?? process.env.ROKBOT_OASIS_URL ?? '').trim();
+  const url = resolveBridgeUrl(cfg);
   if (url.length > 0) return true;
   if (process.env.ROKBOT_OASIS_LOCAL === '1') return true;
   return false;
 }
 
 function resolveBridgeUrl(cfg?: OasisClientConfig): string {
-  return (cfg?.bridgeUrl ?? process.env.ROKBOT_OASIS_URL ?? '').trim().replace(/\/+$/, '');
+  const explicit = (cfg?.bridgeUrl ?? '').trim();
+  return (explicit || (process.env.ROKBOT_OASIS_URL ?? '').trim()).replace(/\/+$/, '');
 }
 
 function resolveBridgeToken(cfg?: OasisClientConfig): string {
-  return (cfg?.bridgeToken ?? process.env.ROKBOT_OASIS_TOKEN ?? '').trim();
+  const explicit = (cfg?.bridgeToken ?? '').trim();
+  return explicit || (process.env.ROKBOT_OASIS_TOKEN ?? '').trim();
 }
 
 export async function runOasisAction(

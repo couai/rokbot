@@ -10,6 +10,11 @@ import type { Duplex } from 'node:stream';
 import { WebSocketServer, type WebSocket } from 'ws';
 import type { AuthContext } from '../auth/service.js';
 
+export interface AgyTailcatRelayConfig {
+  relay?: string;
+  derpMapURL?: string;
+}
+
 export interface AgyTunnelMachineInfo {
   machineId: string;
   userId: string;
@@ -39,6 +44,7 @@ interface PendingHttpEntry {
   streaming: boolean;
   res?: ServerResponse;
   onResponseStart?: (status: number, headers: Record<string, string | string[]>) => void;
+  resetTimer?: () => void;
   resolve: () => void;
   reject: (err: Error) => void;
   timer: ReturnType<typeof setTimeout>;
@@ -65,6 +71,7 @@ export interface AgyTunnelHttpOptions {
   body?: Buffer;
   timeoutMs?: number;
   streamTo?: ServerResponse;
+  sanitizeStreamHeaders?: (status: number, headers: Record<string, string | string[]>) => Record<string, string | string[]>;
   rewriteResponse?: (status: number, headers: Record<string, string | string[]>, body: Buffer) => {
     headers: Record<string, string | string[]>;
     body: Buffer;
@@ -88,9 +95,14 @@ export function isTailcatLink(raw: string | null | undefined): boolean {
 }
 
 export class AgyTunnelHub {
-  private readonly wss = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 * 1024 });
+  private readonly wss = new WebSocketServer({ noServer: true, maxPayload: 32 * 1024 * 1024 });
   private readonly sessions = new Map<string, AgyTunnelSession>();
   private onTaskDoneCallback?: (userId: string, machineId: string, info: { id?: string; title?: string; elapsedSec?: number }) => void;
+  private getRelayConfig?: () => AgyTailcatRelayConfig;
+
+  setRelayConfigProvider(fn: () => AgyTailcatRelayConfig): void {
+    this.getRelayConfig = fn;
+  }
 
   setTaskDoneHandler(
     cb: (userId: string, machineId: string, info: { id?: string; title?: string; elapsedSec?: number }) => void,
@@ -194,7 +206,16 @@ export class AgyTunnelHub {
       }
     });
 
-    sendJsonFrame(ws, { type: 'welcome', machineId, connectedAtMs: now });
+    const relayCfg = this.getRelayConfig?.() ?? {};
+    const tailcatRelay = typeof relayCfg.relay === 'string' ? relayCfg.relay.trim() : '';
+    const tailcatDerpMapUrl = typeof relayCfg.derpMapURL === 'string' ? relayCfg.derpMapURL.trim() : '';
+    sendJsonFrame(ws, {
+      type: 'welcome',
+      machineId,
+      connectedAtMs: now,
+      ...(tailcatRelay ? { tailcatRelay } : {}),
+      ...(tailcatDerpMapUrl ? { tailcatDerpMapUrl } : {}),
+    });
   }
 
   private teardownSession(key: string, session: AgyTunnelSession): void {
@@ -254,6 +275,7 @@ export class AgyTunnelHub {
       const reqId = String(msg.reqId ?? '');
       const entry = session.pendingHttp.get(reqId);
       if (!entry) return;
+      entry.resetTimer?.();
       entry.status = typeof msg.status === 'number' ? msg.status : 200;
       entry.headers = (msg.headers && typeof msg.headers === 'object' ? msg.headers : {}) as Record<string, string | string[]>;
       entry.onResponseStart?.(entry.status, entry.headers);
@@ -264,6 +286,7 @@ export class AgyTunnelHub {
       const reqId = String(msg.reqId ?? '');
       const entry = session.pendingHttp.get(reqId);
       if (!entry) return;
+      entry.resetTimer?.();
       const chunk = typeof msg.data === 'string' ? Buffer.from(msg.data, 'base64') : Buffer.alloc(0);
       if (chunk.length === 0) return;
       if (entry.streaming && entry.res && !entry.res.destroyed) {
@@ -347,12 +370,12 @@ export class AgyTunnelHub {
     return out.sort((a, b) => Number(b.hubOnline) - Number(a.hubOnline) || b.lastHeartbeatMs - a.lastHeartbeatMs);
   }
 
-  getSession(userId: string | undefined, preferredMachineId?: string | null): AgyTunnelSession | null {
+  getSession(userId: string | undefined, preferredMachineId?: string | null, allowFallback = false): AgyTunnelSession | null {
     if (!userId) return null;
     if (preferredMachineId) {
       const exact = this.sessions.get(this.sessionKey(userId, preferredMachineId));
       if (exact && exact.ws.readyState === exact.ws.OPEN) return exact;
-      return null;
+      if (!allowFallback) return null;
     }
     const candidates = [...this.sessions.values()].filter(
       (s) => s.info.userId === userId && s.ws.readyState === s.ws.OPEN,
@@ -390,7 +413,7 @@ export class AgyTunnelHub {
     }
     const reqId = `hr-${crypto.randomUUID().slice(0, 12)}`;
     const isSse = opts.path.split('?')[0] === '/__agy_events';
-    const timeoutMs = isSse ? 12 * 60 * 60 * 1000 : (opts.timeoutMs ?? 20_000);
+    const timeoutMs = isSse ? 12 * 60 * 60 * 1000 : (opts.timeoutMs ?? 30_000);
 
     let capturedStatus = 200;
     let capturedHeaders: Record<string, string | string[]> = {};
@@ -398,26 +421,38 @@ export class AgyTunnelHub {
     let streamed = false;
 
     await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        session.pendingHttp.delete(reqId);
-        sendJsonFrame(session.ws, { type: 'http_abort', reqId });
-        reject(new Error(`AGY tunnel HTTP timeout after ${timeoutMs}ms`));
-      }, timeoutMs);
-      timer.unref?.();
+      let entry!: PendingHttpEntry;
+      const armTimer = () => {
+        if (entry?.timer) clearTimeout(entry.timer);
+        const t = setTimeout(() => {
+          session.pendingHttp.delete(reqId);
+          sendJsonFrame(session.ws, { type: 'http_abort', reqId });
+          reject(new Error(`AGY tunnel HTTP timeout after ${timeoutMs}ms`));
+        }, timeoutMs);
+        t.unref?.();
+        if (entry) entry.timer = t;
+        return t;
+      };
+      const initialTimer = armTimer();
 
-      const entry: PendingHttpEntry = {
+      entry = {
         status: 200,
         headers: {},
         chunks: buffered,
         streaming: false,
         res: opts.streamTo,
+        resetTimer: () => {
+          armTimer();
+        },
         onResponseStart: (status, headers) => {
           capturedStatus = status;
           capturedHeaders = headers;
           if (opts.streamTo && opts.shouldStream?.(status, headers)) {
             entry.streaming = true;
             streamed = true;
-            const outHeaders: Record<string, string | string[]> = { ...headers };
+            const outHeaders = opts.sanitizeStreamHeaders
+              ? opts.sanitizeStreamHeaders(status, headers)
+              : { ...headers };
             if (!opts.streamTo.headersSent) {
               opts.streamTo.writeHead(status, outHeaders);
             }
@@ -425,7 +460,7 @@ export class AgyTunnelHub {
         },
         resolve,
         reject,
-        timer,
+        timer: initialTimer,
       };
       session.pendingHttp.set(reqId, entry);
 
@@ -442,7 +477,7 @@ export class AgyTunnelHub {
         ...(opts.body && opts.body.length > 0 ? { body: opts.body.toString('base64') } : {}),
       });
       if (!sent) {
-        clearTimeout(timer);
+        clearTimeout(entry.timer);
         session.pendingHttp.delete(reqId);
         reject(new Error('Failed to send request over AGY desktop tunnel'));
         return;
@@ -451,7 +486,7 @@ export class AgyTunnelHub {
       if (opts.streamTo) {
         opts.streamTo.once('close', () => {
           if (session.pendingHttp.has(reqId)) {
-            clearTimeout(timer);
+            clearTimeout(entry.timer);
             session.pendingHttp.delete(reqId);
             sendJsonFrame(session.ws, { type: 'http_abort', reqId });
             resolve();
@@ -574,7 +609,9 @@ export function locateTailcatBinary(explicitPath?: string): string | undefined {
   const candidates = [
     process.env.ROKBOT_TAILCAT_BIN?.trim(),
     process.env.ROKBOT_TAILCAT_BINARY?.trim(),
+    '/Applications/RokBot.app/Contents/Resources/app.asar.unpacked/assets/bin/rokbot-tailcat',
     '/Applications/RokBot.app/Contents/Resources/rokbot-tailcat',
+    path.resolve(os.homedir(), 'rokbot-tailcat', 'bin', binName),
     path.resolve(process.cwd(), 'assets', 'bin', binName),
     path.resolve(process.cwd(), 'desktop', 'assets', 'bin', binName),
     path.resolve(os.homedir(), '.rokbot-local', 'bin', binName),
@@ -590,6 +627,7 @@ interface ActiveForwardEntry {
   link: string;
   proc: ChildProcess;
   localUrl: string | null;
+  path: string | null;
   ready: boolean;
   readyPromise: Promise<string | null>;
   lastUsedMs: number;
@@ -598,11 +636,13 @@ interface ActiveForwardEntry {
 export class AgyTailcatForwarder {
   private readonly stateDir: string;
   private readonly explicitBinaryPath?: string;
+  private readonly getRelayConfig?: () => AgyTailcatRelayConfig;
   private readonly entries = new Map<string, ActiveForwardEntry>();
 
-  constructor(opts: { stateDir?: string; binaryPath?: string } = {}) {
+  constructor(opts: { stateDir?: string; binaryPath?: string; getRelayConfig?: () => AgyTailcatRelayConfig } = {}) {
     this.stateDir = opts.stateDir ?? path.join(os.tmpdir(), 'rokbot-agy-tailcat-fwd');
     this.explicitBinaryPath = opts.binaryPath;
+    this.getRelayConfig = opts.getRelayConfig;
   }
 
   isAvailable(): boolean {
@@ -653,16 +693,22 @@ export class AgyTailcatForwarder {
       link: normalized,
       proc,
       localUrl: null,
+      path: null,
       ready: false,
       readyPromise,
       lastUsedMs: Date.now(),
     };
     this.entries.set(normalized, entry);
 
+    const relayCfg = this.getRelayConfig?.() ?? {};
+    const relay = typeof relayCfg.relay === 'string' ? relayCfg.relay.trim() : '';
+    const derpMapURL = typeof relayCfg.derpMapURL === 'string' ? relayCfg.derpMapURL.trim() : '';
     const cfg: Record<string, unknown> = {
       mode: 'forward',
       link: normalized,
       ...(identity !== undefined ? { identity } : {}),
+      ...(relay ? { relay } : {}),
+      ...(derpMapURL ? { derpMapURL } : {}),
     };
     proc.stdin.on('error', () => settle(null));
     proc.stdin.write(`${JSON.stringify(cfg)}\n`);
@@ -674,11 +720,14 @@ export class AgyTailcatForwarder {
           ready?: boolean;
           identity?: unknown;
           error?: string;
-          status?: { localURL?: string; listening?: boolean };
+          status?: { localURL?: string; listening?: boolean; path?: string };
         };
         if (msg.error) {
           settle(null);
           return;
+        }
+        if (typeof msg.status?.path === 'string' && msg.status.path.trim()) {
+          entry.path = msg.status.path.trim();
         }
         if (msg.ready) {
           if (msg.identity !== undefined) {

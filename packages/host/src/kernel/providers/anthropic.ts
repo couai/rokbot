@@ -98,7 +98,13 @@ function isAnthropicThinkingBlock(tb: ThinkingBlock, providerId: string): boolea
 }
 
 function isEligibleCacheBlock(block: Record<string, unknown>): boolean {
-  return block.type === 'text' || block.type === 'tool_result';
+  if (block.type === 'text') {
+    return typeof block.text === 'string' && block.text.length > 0;
+  }
+  if (block.type === 'tool_result') {
+    return typeof block.content === 'string' ? block.content.length > 0 : Boolean(block.content);
+  }
+  return false;
 }
 
 function isInjectedSystemBlock(block: Record<string, unknown>): boolean {
@@ -224,6 +230,33 @@ function buildMessagesAndSystem(
 
   const systemParts: string[] = [];
   const mapped: Array<{ role: string; content: unknown }> = [];
+  const toBlocks = (c: unknown): Record<string, unknown>[] => {
+    if (Array.isArray(c)) return c as Record<string, unknown>[];
+    if (typeof c === 'string' && c.length > 0) return [{ type: 'text', text: c }];
+    return [];
+  };
+  const pushMerged = (role: 'user' | 'assistant', content: string | Record<string, unknown>[]) => {
+    const blocks = Array.isArray(content) ? content : content.length > 0 ? [{ type: 'text', text: content }] : [];
+    if (blocks.length === 0) return;
+    const prev = mapped[mapped.length - 1];
+    if (prev && prev.role === role) {
+      const merged = [...toBlocks(prev.content), ...blocks];
+      // Anthropic requires thinking/redacted_thinking blocks to stay first in an assistant message
+      if (role === 'assistant') {
+        const thinking = merged.filter((b) => b.type === 'thinking' || b.type === 'redacted_thinking');
+        const rest = merged.filter((b) => b.type !== 'thinking' && b.type !== 'redacted_thinking');
+        prev.content = [...thinking, ...rest];
+      } else {
+        prev.content = merged;
+      }
+      return;
+    }
+    if (!Array.isArray(content) && !opts.cacheControl) {
+      mapped.push({ role, content });
+    } else {
+      mapped.push({ role, content: blocks });
+    }
+  };
 
   for (const m of messages) {
     switch (m.role) {
@@ -232,11 +265,7 @@ function buildMessagesAndSystem(
         break;
       case 'user': {
         if (!m.images || m.images.length === 0) {
-          if (opts.cacheControl) {
-            mapped.push({ role: 'user', content: [{ type: 'text', text: m.content }] });
-          } else {
-            mapped.push({ role: 'user', content: m.content });
-          }
+          pushMerged('user', m.content || '');
         } else {
           const blocks: Record<string, unknown>[] = m.images.map((img) => ({
             type: 'image',
@@ -249,7 +278,7 @@ function buildMessagesAndSystem(
           if (m.content !== '') {
             blocks.push({ type: 'text', text: m.content });
           }
-          mapped.push({ role: 'user', content: blocks });
+          pushMerged('user', blocks);
         }
         break;
       }
@@ -259,10 +288,8 @@ function buildMessagesAndSystem(
           Boolean(m.thinkingBlocks?.some((tb) => isAnthropicThinkingBlock(tb, opts.providerId)));
         const hasToolCalls = Boolean(m.toolCalls && m.toolCalls.length > 0);
         if (!hasToolCalls && !hasReplayableThinking) {
-          if (opts.cacheControl) {
-            mapped.push({ role: 'assistant', content: [{ type: 'text', text: m.content }] });
-          } else {
-            mapped.push({ role: 'assistant', content: m.content });
+          if (m.content.length > 0) {
+            pushMerged('assistant', m.content);
           }
         } else {
           const blocks: Record<string, unknown>[] = [];
@@ -295,7 +322,7 @@ function buildMessagesAndSystem(
               input: opts.cacheControl ? canonicalizeJson(tc.arguments) : tc.arguments,
             });
           }
-          mapped.push({ role: 'assistant', content: blocks });
+          pushMerged('assistant', blocks);
         }
         break;
       }
@@ -306,21 +333,18 @@ function buildMessagesAndSystem(
           content: m.content,
         };
         if (m.isError) block.is_error = true;
-
-        const prev = mapped[mapped.length - 1];
-        if (
-          prev &&
-          prev.role === 'user' &&
-          Array.isArray(prev.content) &&
-          (prev.content as Record<string, unknown>[]).every((b) => b.type === 'tool_result')
-        ) {
-          (prev.content as Record<string, unknown>[]).push(block);
-        } else {
-          mapped.push({ role: 'user', content: [block] });
-        }
+        pushMerged('user', [block]);
         break;
       }
     }
+  }
+
+  // Anthropic Messages API requires the first message to use the "user" role.
+  if (mapped.length > 0 && mapped[0]!.role === 'assistant') {
+    mapped.unshift({
+      role: 'user',
+      content: opts.cacheControl ? [{ type: 'text', text: '[Conversation started]' }] : '[Conversation started]',
+    });
   }
 
   let system: string | Array<Record<string, unknown>> | undefined;
@@ -382,6 +406,7 @@ class AnthropicDecoder implements StreamDecoder {
   private sawToolUse = false;
   private stopReason: unknown;
   private usage: Usage | undefined;
+  private rawUncachedInput = 0;
   private usageEmitted = false;
   private responseModel: string;
 
@@ -394,10 +419,9 @@ class AnthropicDecoder implements StreamDecoder {
 
   private mergeUsage(raw: Record<string, unknown>): void {
     const prev = this.usage ?? { input: 0, output: 0 };
-    const next: Usage = {
-      input: typeof raw.input_tokens === 'number' ? raw.input_tokens : prev.input,
-      output: typeof raw.output_tokens === 'number' ? raw.output_tokens : prev.output,
-    };
+    if (typeof raw.input_tokens === 'number' && Number.isFinite(raw.input_tokens)) {
+      this.rawUncachedInput = raw.input_tokens;
+    }
     const cacheRead =
       typeof raw.cache_read_input_tokens === 'number'
         ? raw.cache_read_input_tokens
@@ -414,6 +438,10 @@ class AnthropicDecoder implements StreamDecoder {
       rawCacheWrite !== undefined || breakdownSum > 0
         ? Math.max(rawCacheWrite ?? 0, breakdownSum)
         : prev.cacheWrite;
+    const next: Usage = {
+      input: this.rawUncachedInput + (cacheRead ?? 0) + (cacheWrite ?? 0),
+      output: typeof raw.output_tokens === 'number' ? raw.output_tokens : prev.output,
+    };
     if (cacheRead !== undefined) next.cacheRead = cacheRead;
     if (cacheWrite !== undefined) next.cacheWrite = cacheWrite;
     this.usage = next;
@@ -705,8 +733,19 @@ export function createAnthropicProvider(
 
         let maxTokens: number;
         const thinkingOpts: Record<string, unknown> = {};
+        const hasStrippedToolUse =
+          adaptation.stripReasoning &&
+          mapped.some(
+            (m) =>
+              m.role === 'assistant' &&
+              Array.isArray(m.content) &&
+              (m.content as Record<string, unknown>[]).some((b) => b.type === 'tool_use') &&
+              !(m.content as Record<string, unknown>[]).some(
+                (b) => b.type === 'thinking' || b.type === 'redacted_thinking',
+              ),
+          );
 
-        if (!level) {
+        if (!level || hasStrippedToolUse) {
           maxTokens = req.maxOutputTokens ?? DEFAULT_MAX_TOKENS;
         } else if (level === 'none' && traits.disable !== 'never') {
           maxTokens = req.maxOutputTokens ?? DEFAULT_MAX_TOKENS;
@@ -723,20 +762,30 @@ export function createAnthropicProvider(
           if (supEffort) {
             thinkingOpts.output_config = { effort: supEffort };
           }
-        } else {
+        } else if (traits.budget) {
           const budget = THINKING_BUDGETS[level] ?? 2048;
-          maxTokens =
-            req.maxOutputTokens !== undefined
-              ? req.maxOutputTokens
-              : Math.max(DEFAULT_MAX_TOKENS, Math.min(traits.maxOutput, budget + 4096));
-          thinkingOpts.thinking = {
-            type: 'enabled',
-            budget_tokens: Math.max(1024, Math.min(budget, Math.max(1024, maxTokens - 2048))),
-          };
-          const supEffort = supportedClaudeEffort(level, traits.efforts);
-          if (supEffort) {
-            thinkingOpts.output_config = { effort: supEffort };
+          if (req.maxOutputTokens !== undefined && req.maxOutputTokens <= 1024) {
+            maxTokens = req.maxOutputTokens;
+          } else {
+            maxTokens =
+              req.maxOutputTokens !== undefined
+                ? req.maxOutputTokens
+                : Math.max(DEFAULT_MAX_TOKENS, Math.min(traits.maxOutput, budget + 4096));
+            const clampedBudget = Math.max(1024, Math.min(budget, Math.max(1024, maxTokens - 2048)));
+            if (maxTokens <= clampedBudget) {
+              maxTokens = clampedBudget + 1;
+            }
+            thinkingOpts.thinking = {
+              type: 'enabled',
+              budget_tokens: clampedBudget,
+            };
+            const supEffort = supportedClaudeEffort(level, traits.efforts);
+            if (supEffort) {
+              thinkingOpts.output_config = { effort: supEffort };
+            }
           }
+        } else {
+          maxTokens = req.maxOutputTokens ?? DEFAULT_MAX_TOKENS;
         }
 
         const payload: Record<string, unknown> = {
@@ -778,11 +827,19 @@ export function createAnthropicProvider(
         if (req.promptCache && thinking?.type === 'enabled') {
           betas.push(INTERLEAVED_BETA);
         }
+        if (cfg.headers) {
+          for (const [hk, hv] of Object.entries(cfg.headers)) {
+            if (hk.toLowerCase() === 'anthropic-beta') {
+              for (const tok of String(hv).split(',').map((s) => s.trim()).filter(Boolean)) {
+                if (!betas.includes(tok)) betas.push(tok);
+              }
+            } else {
+              headers[hk] = hv;
+            }
+          }
+        }
         if (betas.length > 0) {
           headers['anthropic-beta'] = betas.join(',');
-        }
-        if (cfg.headers) {
-          Object.assign(headers, cfg.headers);
         }
         return headers;
       };

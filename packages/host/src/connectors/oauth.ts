@@ -31,6 +31,27 @@ export function generatePkcePair(): { codeVerifier: string; codeChallenge: strin
   return { codeVerifier, codeChallenge };
 }
 
+function validateOAuthEndpointUrl(raw: string, label: string): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw badRequest(`invalid ${label}`);
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw badRequest(`${label} must use http or https scheme`);
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (
+    host === '169.254.169.254' ||
+    host === 'metadata.google.internal' ||
+    host.endsWith('.internal')
+  ) {
+    throw badRequest(`${label} targets a forbidden metadata host`);
+  }
+  return parsed;
+}
+
 export class OAuthPkceManager {
   private readonly states = new Map<string, PendingOAuthState>();
 
@@ -50,6 +71,10 @@ export class OAuthPkceManager {
     scopes?: string[];
   }): { state: string; codeChallenge: string; codeChallengeMethod: 'S256'; authorizeUrl: string } {
     this.pruneExpired();
+    const authUrl = validateOAuthEndpointUrl(params.authorizeUrl, 'authorizeUrl');
+    if (params.tokenUrl) {
+      validateOAuthEndpointUrl(params.tokenUrl, 'tokenUrl');
+    }
     const { codeVerifier, codeChallenge } = generatePkcePair();
     const state = newToken();
     const now = Date.now();
@@ -67,7 +92,6 @@ export class OAuthPkceManager {
       expiresAtMs: now + OAUTH_STATE_TTL_MS,
     });
 
-    const authUrl = new URL(params.authorizeUrl);
     authUrl.searchParams.set('response_type', 'code');
     authUrl.searchParams.set('client_id', params.clientId);
     authUrl.searchParams.set('redirect_uri', params.redirectUri);
@@ -201,15 +225,11 @@ export class OAuthPkceManager {
       if (typeof json.expires_in === 'number') nextExp = Date.now() + json.expires_in * 1000;
     }
 
-    const conn = this.connectors.getConnector(params.connectorId);
-    const existingAcct = conn?.accounts.find((a) => a.id === params.accountId);
-    this.connectors.addAccount(params.connectorId, {
-      label: existingAcct?.label ?? 'OAuth 2.1 Account',
-      email: existingAcct?.email,
+    this.connectors.updateAccountCredentials(params.connectorId, params.accountId, {
       accessToken: nextAccess,
       refreshToken: nextRefresh,
       expiresAtMs: nextExp,
-      setDefault: existingAcct?.isDefault ?? true,
+      status: 'active',
       extraCredentials: { ...creds },
     });
     void params.userId;

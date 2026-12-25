@@ -425,7 +425,17 @@ export function recoverInterruptedRuns(
     if (!ag.isRunning && !ag.isComposingMessage && !items) {
       if (ag.activeProgress && typeof ag.activeProgress === 'object') {
         const ap = ag.activeProgress as Record<string, unknown>;
-        if (ap.phase === 'working' || Number(ap.runningWorkers ?? 0) > 0) {
+        const noOpenTasks = Number(ap.open ?? 0) <= 0 && Number(ap.blocked ?? 0) <= 0;
+        const legacyCounterSummary =
+          typeof ap.summary === 'string' && /^\d+\s*\/\s*\d+\s+tasks?\s+done/i.test(ap.summary);
+        const missingTitle = typeof ap.title !== 'string' || !ap.title.trim();
+        if (
+          ap.phase === 'working' ||
+          Number(ap.runningWorkers ?? 0) > 0 ||
+          noOpenTasks ||
+          legacyCounterSummary ||
+          missingTitle
+        ) {
           db.recomputeActiveProgress(ag.id);
         }
       }
@@ -433,7 +443,9 @@ export function recoverInterruptedRuns(
     }
 
     // 1. Repair dangling tool-call entries left in running status or without a matching tool-result
-    const tailEntries = db.getTranscriptTail(ag.id, undefined, 40).entries;
+    const tailEntries = db.getTranscriptTail(ag.id, undefined, 40).entries.filter(
+      (e) => !(e as { branched?: boolean }).branched,
+    );
     let sliceStart = 0;
     for (let i = tailEntries.length - 1; i >= 0; i -= 1) {
       if (tailEntries[i]!.kind === 'turn-started') {
@@ -515,7 +527,7 @@ export function recoverInterruptedRuns(
 
     const latestLifecycleRow = db.db
       .prepare(
-        "SELECT kind FROM transcript_entries WHERE agent_id = ? AND kind IN ('turn-started', 'turn-ended') ORDER BY seq DESC LIMIT 1",
+        "SELECT kind FROM transcript_entries WHERE agent_id = ? AND branched = 0 AND kind IN ('turn-started', 'turn-ended') ORDER BY seq DESC LIMIT 1",
       )
       .get(ag.id) as { kind: string } | undefined;
     const needsTurnEnded = !latestLifecycleRow || latestLifecycleRow.kind !== 'turn-ended';
@@ -563,7 +575,9 @@ export function recoverInterruptedRuns(
         }
       } else if (!items) {
         // Fallback when process crashed with is_running=1 before ledger flush
-        const recentTail = db.getTranscriptTail(ag.id, undefined, 10).entries;
+        const recentTail = db.getTranscriptTail(ag.id, undefined, 100).entries.filter(
+          (e) => !(e as { branched?: boolean }).branched,
+        );
         const lastUserMsg = [...recentTail]
           .reverse()
           .find((e) => e.kind === 'message' && (e as { role?: string }).role === 'user') as

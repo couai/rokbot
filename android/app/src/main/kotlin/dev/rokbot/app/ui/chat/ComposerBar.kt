@@ -35,11 +35,13 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
@@ -82,7 +84,6 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
@@ -424,11 +425,251 @@ internal class ComposerSyntaxVisualTransformation(
     }
 }
 
-private enum class ComposerRightAction {
+internal enum class ComposerRightAction {
     EDIT,
     SEND,
-    STOP,
-    DICTATE
+    STOP
+}
+
+internal data class ComposerTrailingControlsState(
+    val showVoiceInput: Boolean,
+    val showSecondaryStop: Boolean,
+    val primaryAction: ComposerRightAction?
+)
+
+/**
+ * Resolves composer trailing controls so the voice-input (microphone) button stays permanently
+ * visible alongside Send / Stop / Edit actions without being hidden or swapped out.
+ */
+internal fun resolveComposerTrailingControls(
+    isEditing: Boolean,
+    hasContent: Boolean,
+    isRunning: Boolean
+): ComposerTrailingControlsState {
+    val primaryAction = when {
+        isEditing -> ComposerRightAction.EDIT
+        hasContent -> ComposerRightAction.SEND
+        isRunning -> ComposerRightAction.STOP
+        else -> null
+    }
+    return ComposerTrailingControlsState(
+        showVoiceInput = true,
+        showSecondaryStop = !isEditing && isRunning && hasContent,
+        primaryAction = primaryAction
+    )
+}
+
+private fun isAsciiWordChar(ch: Char): Boolean =
+    (ch in 'a'..'z') || (ch in 'A'..'Z') || (ch in '0'..'9')
+
+/**
+ * Appends transcribed speech onto [baseText] without overwriting any existing draft.
+ * Inserts a single space only when joining two adjacent ASCII word characters so
+ * CJK drafts join naturally and existing trailing spaces/newlines are preserved verbatim.
+ */
+internal fun mergeDictationDraft(baseText: String, spoken: String): String {
+    val cleanSpoken = spoken.trim()
+    if (cleanSpoken.isEmpty()) return baseText
+    if (baseText.isEmpty()) return cleanSpoken
+    val lastChar = baseText.last()
+    val firstChar = cleanSpoken.first()
+    val needsSpace = !lastChar.isWhitespace() &&
+        !firstChar.isWhitespace() &&
+        isAsciiWordChar(lastChar) &&
+        isAsciiWordChar(firstChar)
+    return if (needsSpace) "$baseText $cleanSpoken" else "$baseText$cleanSpoken"
+}
+
+internal data class InlineDictationMergeState(
+    val effectiveBase: String,
+    val lastAppliedText: String? = null,
+    val lastInsertedSegment: String = "",
+    val lastFullSpoken: String = "",
+    val consumedSpokenPrefix: String = ""
+)
+
+internal data class InlineDictationMergeResult(
+    val updatedText: String,
+    val nextState: InlineDictationMergeState,
+    val changed: Boolean
+)
+
+/**
+ * Applies a cumulative streaming or final transcription [newSpoken] directly to the live
+ * composer text [currentText] without covering the composer or overwriting existing draft content.
+ */
+internal fun applyInlineDictationTranscript(
+    currentText: String,
+    state: InlineDictationMergeState,
+    newSpoken: String
+): InlineDictationMergeResult {
+    val cleanSpoken = newSpoken.trim()
+    if (cleanSpoken.isEmpty()) {
+        return InlineDictationMergeResult(currentText, state, changed = false)
+    }
+
+    // 1. First transcript update in this recording session: append onto the live draft text.
+    if (state.lastAppliedText == null) {
+        val merged = mergeDictationDraft(currentText, cleanSpoken)
+        return InlineDictationMergeResult(
+            updatedText = merged,
+            nextState = InlineDictationMergeState(
+                effectiveBase = currentText,
+                lastAppliedText = merged,
+                lastInsertedSegment = cleanSpoken,
+                lastFullSpoken = cleanSpoken,
+                consumedSpokenPrefix = ""
+            ),
+            changed = merged != currentText
+        )
+    }
+
+    val activeSpoken = if (state.consumedSpokenPrefix.isNotEmpty()) {
+        when {
+            cleanSpoken.startsWith(state.consumedSpokenPrefix) ->
+                cleanSpoken.removePrefix(state.consumedSpokenPrefix).trim()
+            state.effectiveBase.contains(cleanSpoken) -> ""
+            else -> cleanSpoken
+        }
+    } else {
+        cleanSpoken
+    }
+
+    // 2. Normal streaming progression (no manual edits since previous applied update).
+    if (currentText == state.lastAppliedText) {
+        if (activeSpoken.isEmpty()) {
+            return InlineDictationMergeResult(
+                updatedText = currentText,
+                nextState = state.copy(lastFullSpoken = cleanSpoken),
+                changed = false
+            )
+        }
+        val merged = mergeDictationDraft(state.effectiveBase, activeSpoken)
+        return InlineDictationMergeResult(
+            updatedText = merged,
+            nextState = state.copy(
+                lastAppliedText = merged,
+                lastInsertedSegment = activeSpoken,
+                lastFullSpoken = cleanSpoken
+            ),
+            changed = merged != currentText
+        )
+    }
+
+    // 3. User cleared the draft mid-dictation: re-anchor cleanly on empty draft.
+    if (currentText.isEmpty()) {
+        val segment = if (
+            state.lastFullSpoken.isNotEmpty() &&
+            cleanSpoken.startsWith(state.lastFullSpoken)
+        ) {
+            cleanSpoken.removePrefix(state.lastFullSpoken).trim()
+        } else {
+            cleanSpoken
+        }
+        if (segment.isEmpty()) {
+            return InlineDictationMergeResult(
+                updatedText = "",
+                nextState = InlineDictationMergeState(
+                    effectiveBase = "",
+                    lastAppliedText = "",
+                    lastInsertedSegment = "",
+                    lastFullSpoken = cleanSpoken,
+                    consumedSpokenPrefix = cleanSpoken
+                ),
+                changed = false
+            )
+        }
+        val prefix = if (segment != cleanSpoken) state.lastFullSpoken else ""
+        return InlineDictationMergeResult(
+            updatedText = segment,
+            nextState = InlineDictationMergeState(
+                effectiveBase = "",
+                lastAppliedText = segment,
+                lastInsertedSegment = segment,
+                lastFullSpoken = cleanSpoken,
+                consumedSpokenPrefix = prefix
+            ),
+            changed = true
+        )
+    }
+
+    // 4. User edited the prefix before the dictated tail while leaving the dictated tail intact.
+    if (state.lastInsertedSegment.isNotEmpty() && currentText.endsWith(state.lastInsertedSegment)) {
+        val rawBase = currentText.removeSuffix(state.lastInsertedSegment)
+        val normalizedBase = if (
+            rawBase.endsWith(" ") &&
+            state.lastAppliedText == "${state.effectiveBase} ${state.lastInsertedSegment}"
+        ) {
+            rawBase.dropLast(1)
+        } else {
+            rawBase
+        }
+        val segment = activeSpoken.ifEmpty { cleanSpoken }
+        val merged = mergeDictationDraft(normalizedBase, segment)
+        return InlineDictationMergeResult(
+            updatedText = merged,
+            nextState = state.copy(
+                effectiveBase = normalizedBase,
+                lastAppliedText = merged,
+                lastInsertedSegment = segment,
+                lastFullSpoken = cleanSpoken
+            ),
+            changed = merged != currentText
+        )
+    }
+
+    // 5. User typed extra characters after the last partial transcript: append only the new spoken delta.
+    if (state.lastFullSpoken.isNotEmpty() && cleanSpoken.startsWith(state.lastFullSpoken)) {
+        val delta = cleanSpoken.removePrefix(state.lastFullSpoken).trim()
+        if (delta.isEmpty()) {
+            return InlineDictationMergeResult(currentText, state, changed = false)
+        }
+        val merged = mergeDictationDraft(currentText, delta)
+        return InlineDictationMergeResult(
+            updatedText = merged,
+            nextState = InlineDictationMergeState(
+                effectiveBase = currentText,
+                lastAppliedText = merged,
+                lastInsertedSegment = delta,
+                lastFullSpoken = cleanSpoken,
+                consumedSpokenPrefix = state.lastFullSpoken
+            ),
+            changed = merged != currentText
+        )
+    }
+
+    // 6. General manual edit fallback: if previous dictated segment still appears, update it in place;
+    // otherwise append without overwriting the user's draft.
+    if (state.lastInsertedSegment.isNotEmpty()) {
+        val idx = currentText.lastIndexOf(state.lastInsertedSegment)
+        if (idx >= 0) {
+            val segment = activeSpoken.ifEmpty { cleanSpoken }
+            val updated = currentText.substring(0, idx) + segment + currentText.substring(idx + state.lastInsertedSegment.length)
+            return InlineDictationMergeResult(
+                updatedText = updated,
+                nextState = state.copy(
+                    lastAppliedText = updated,
+                    lastInsertedSegment = segment,
+                    lastFullSpoken = cleanSpoken
+                ),
+                changed = updated != currentText
+            )
+        }
+    }
+
+    val segment = activeSpoken.ifEmpty { cleanSpoken }
+    val merged = mergeDictationDraft(currentText, segment)
+    return InlineDictationMergeResult(
+        updatedText = merged,
+        nextState = InlineDictationMergeState(
+            effectiveBase = currentText,
+            lastAppliedText = merged,
+            lastInsertedSegment = segment,
+            lastFullSpoken = cleanSpoken,
+            consumedSpokenPrefix = state.consumedSpokenPrefix
+        ),
+        changed = merged != currentText
+    )
 }
 
 /** Critically damped shrink spring for composer pill (`dampingRatio = 1.0f, stiffness = 1004.89f`). */
@@ -894,25 +1135,15 @@ fun ComposerBar(
         agentSkills = runCatching { repository.api.listAgentSkills(agent.id) }.getOrDefault(emptyList())
     }
 
-    // Dictation state (Tap-to-Dictate, Hold >= 200ms, Slide <= -50dp Left Cancel, Slide <= -50dp Up Lock)
+    // Inline dictation state (tap Mic to start/stop; recognized text streams directly into the composer)
     var isDictating by remember { mutableStateOf(false) }
-    var isHoldDictating by remember { mutableStateOf(false) }
-    var isDictationLocked by remember { mutableStateOf(false) }
-    var isDictationPaused by remember { mutableStateOf(false) }
     var isTranscribing by remember { mutableStateOf(false) }
-    var dictationElapsedSec by remember { mutableIntStateOf(0) }
-    var dictationRmsLevel by remember { mutableFloatStateOf(0f) }
-    var dictationCancelMix by remember { mutableFloatStateOf(0f) }
-    var dictationLockMix by remember { mutableFloatStateOf(0f) }
-    val dictationRmsHistory = remember { mutableStateListOf<Float>() }
-    var dictationSendImmediately by remember { mutableStateOf(false) }
-    var dictationCancelled by remember { mutableStateOf(false) }
+    var dictationAborted by remember { mutableStateOf(false) }
     var dictationJob by remember { mutableStateOf<Job?>(null) }
     var pendingStartDictationAfterPerm by remember { mutableStateOf(false) }
 
     val latestTextValue by rememberUpdatedState(textValue)
     val latestOnTextChange by rememberUpdatedState(onTextChange)
-    val latestOnDirectSend by rememberUpdatedState(onDirectSendText)
     val latestOnAddAttachment by rememberUpdatedState(onAddAttachment)
 
     val photoPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia()) { uris ->
@@ -939,13 +1170,7 @@ fun ComposerBar(
         if (granted && pendingStartDictationAfterPerm) {
             pendingStartDictationAfterPerm = false
             showMicPermissionDeniedBanner = false
-            dictationCancelled = false
-            dictationSendImmediately = false
-            isDictationLocked = false
-            isDictationPaused = false
-            dictationLockMix = 0f
-            dictationCancelMix = 0f
-            dictationRmsHistory.clear()
+            dictationAborted = false
             isDictating = true
         } else {
             pendingStartDictationAfterPerm = false
@@ -956,7 +1181,7 @@ fun ComposerBar(
         }
     }
 
-    fun startDictation(holdMode: Boolean) {
+    fun startDictation() {
         val ok = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         if (!ok) {
             pendingStartDictationAfterPerm = true
@@ -964,72 +1189,30 @@ fun ComposerBar(
             return
         }
         showMicPermissionDeniedBanner = false
-        dictationCancelled = false
-        dictationSendImmediately = false
-        dictationCancelMix = 0f
-        dictationLockMix = 0f
-        dictationElapsedSec = 0
-        dictationRmsLevel = 0f
-        dictationRmsHistory.clear()
-        isHoldDictating = holdMode
-        isDictationLocked = !holdMode
-        isDictationPaused = false
+        dictationAborted = false
         isDictating = true
     }
 
-    fun cancelDictation() {
-        dictationCancelled = true
-        dictationSendImmediately = false
+    fun stopDictation() {
+        dictationAborted = false
         isDictating = false
-        isHoldDictating = false
-        isDictationLocked = false
-        isDictationPaused = false
-        dictationJob?.cancel()
-        dictationJob = null
-        isTranscribing = false
-        dictationCancelMix = 0f
-        dictationLockMix = 0f
-        dictationRmsLevel = 0f
-        dictationRmsHistory.clear()
     }
 
-    fun stopDictation(sendDirect: Boolean) {
-        dictationCancelled = false
-        dictationSendImmediately = sendDirect
-        dictationLockMix = 0f
-        dictationCancelMix = 0f
-        isHoldDictating = false
-        isDictationLocked = false
-        isDictationPaused = false
+    fun abortDictationKeepDraft() {
+        dictationAborted = true
         isDictating = false
+        isTranscribing = false
+        dictationJob?.cancel()
+        dictationJob = null
     }
 
     DisposableEffect(agent.id) {
         onDispose {
+            dictationAborted = true
+            isDictating = false
+            isTranscribing = false
             dictationJob?.cancel()
             dictationJob = null
-        }
-    }
-
-    LaunchedEffect(isDictating, isDictationPaused) {
-        if (isDictating && !isDictationPaused) {
-            while (isActive && isDictating && !isDictationPaused) {
-                delay(1000L)
-                dictationElapsedSec++
-            }
-        }
-    }
-
-    LaunchedEffect(isDictating, isDictationPaused) {
-        if (isDictating) {
-            while (isActive && isDictating) {
-                val sample = if (isDictationPaused) 0.05f else dictationRmsLevel.coerceIn(0.05f, 1f)
-                dictationRmsHistory.add(sample)
-                if (dictationRmsHistory.size > 28) {
-                    dictationRmsHistory.removeAt(0)
-                }
-                delay(65L)
-            }
         }
     }
 
@@ -1037,42 +1220,51 @@ fun ComposerBar(
         if (isDictating) {
             dictationJob?.cancel()
             dictationJob = scope.launch(Dispatchers.IO) {
-                var hitSizeCap = false
-                val dictationBaseText = latestTextValue.text
                 val lang = if (isZh) "zh" else null
                 var partialJob: kotlinx.coroutines.Job? = null
                 val lastPartialBytes = java.util.concurrent.atomic.AtomicInteger(0)
                 val lastPartialText = java.util.concurrent.atomic.AtomicReference("")
+                var mergeState = InlineDictationMergeState(effectiveBase = latestTextValue.text)
+
+                suspend fun applyTranscriptOnMain(transcript: String, isFinal: Boolean): Boolean =
+                    withContext(Dispatchers.Main) {
+                        if (dictationAborted) return@withContext false
+                        if (!isFinal && !isDictating) return@withContext false
+                        val current = latestTextValue.text
+                        val result = applyInlineDictationTranscript(current, mergeState, transcript)
+                        mergeState = result.nextState
+                        if (result.changed) {
+                            latestOnTextChange(
+                                TextFieldValue(result.updatedText, TextRange(result.updatedText.length))
+                            )
+                        }
+                        result.nextState.lastAppliedText != null
+                    }
+
                 val pcmBytes = try {
                     recordDictationPcm16(
                         sampleRate = 16_000,
-                        keepRecording = { isDictating && !dictationCancelled },
-                        isPaused = { isDictationPaused },
-                        onLevel = { lvl -> dictationRmsLevel = lvl },
+                        keepRecording = { isDictating && !dictationAborted },
+                        onLevel = {},
                         onSnapshot = { snap ->
-                            if (partialJob?.isActive != true && isDictating && !dictationCancelled) {
+                            if (partialJob?.isActive != true && isDictating && !dictationAborted) {
                                 partialJob = scope.launch(Dispatchers.IO) {
                                     runCatching {
                                         repository.api.transcribeAudio(wrapWavHeader(snap, 16_000), "audio/wav", lang)
                                     }.onSuccess { res ->
                                         val t = res.text.trim()
-                                        if (t.isNotBlank() && isDictating && !dictationCancelled) {
+                                        if (t.isNotBlank() && isDictating && !dictationAborted) {
                                             lastPartialBytes.set(snap.size)
                                             lastPartialText.set(t)
-                                            val combined = if (dictationBaseText.isBlank()) t else "${dictationBaseText.trimEnd()} $t"
-                                            withContext(Dispatchers.Main) {
-                                                latestOnTextChange(TextFieldValue(combined, TextRange(combined.length)))
-                                            }
+                                            applyTranscriptOnMain(t, isFinal = false)
                                         }
                                     }
                                 }
                             }
                         },
                         onSizeLimitReached = {
-                            hitSizeCap = true
                             scope.launch(Dispatchers.Main) {
                                 isDictating = false
-                                isHoldDictating = false
                                 Toast.makeText(
                                     context,
                                     if (isZh) "录音太长，请分段输入。" else "Recording too long. Dictate in shorter parts.",
@@ -1088,7 +1280,6 @@ fun ComposerBar(
                     partialJob?.cancel()
                     withContext(Dispatchers.Main) {
                         isDictating = false
-                        isHoldDictating = false
                         haptics.reject()
                         Toast.makeText(
                             context,
@@ -1100,33 +1291,27 @@ fun ComposerBar(
                 }
 
                 partialJob?.cancel()
-                if (dictationCancelled) {
-                    withContext(Dispatchers.Main) {
-                        latestOnTextChange(TextFieldValue(dictationBaseText, TextRange(dictationBaseText.length)))
-                    }
+                if (dictationAborted) {
                     return@launch
                 }
                 if (pcmBytes.size < 1600) {
                     withContext(Dispatchers.Main) {
-                        haptics.reject()
-                        Toast.makeText(
-                            context,
-                            if (isZh) "未检测到语音输入" else "No speech captured",
-                            Toast.LENGTH_SHORT
-                        ).show()
+                        if (mergeState.lastAppliedText == null) {
+                            haptics.reject()
+                            Toast.makeText(
+                                context,
+                                if (isZh) "未检测到语音输入" else "No speech captured",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
                     }
                     return@launch
                 }
 
-                val sendNow = dictationSendImmediately && !hitSizeCap
                 val cachedPartialText = lastPartialText.get()
                 if (pcmBytes.size == lastPartialBytes.get() && cachedPartialText.isNotBlank()) {
-                    withContext(Dispatchers.Main) {
-                        haptics.confirm()
-                        val combined = if (dictationBaseText.isBlank()) cachedPartialText else "${dictationBaseText.trimEnd()} $cachedPartialText"
-                        if (sendNow) latestOnDirectSend(combined)
-                        else latestOnTextChange(TextFieldValue(combined, TextRange(combined.length)))
-                    }
+                    applyTranscriptOnMain(cachedPartialText, isFinal = true)
+                    withContext(Dispatchers.Main) { haptics.confirm() }
                     return@launch
                 }
 
@@ -1134,32 +1319,22 @@ fun ComposerBar(
                 val wav = wrapWavHeader(pcmBytes, 16_000)
                 runCatching { repository.api.transcribeAudio(wav, "audio/wav", lang) }
                     .onSuccess { res ->
+                        val transcribed = res.text.trim()
+                        if (transcribed.isNotBlank()) {
+                            applyTranscriptOnMain(transcribed, isFinal = true)
+                        }
                         withContext(Dispatchers.Main) {
                             isTranscribing = false
-                            val transcribed = res.text.trim()
-                            if (transcribed.isBlank()) {
+                            if (dictationAborted) return@withContext
+                            if (transcribed.isBlank() && mergeState.lastAppliedText == null) {
                                 haptics.reject()
                                 Toast.makeText(
                                     context,
                                     if (isZh) "未能识别语音内容" else "Could not transcribe audio",
                                     Toast.LENGTH_SHORT
                                 ).show()
-                            } else if (sendNow) {
+                            } else if (transcribed.isNotBlank()) {
                                 haptics.confirm()
-                                val combined = if (dictationBaseText.isBlank()) {
-                                    transcribed
-                                } else {
-                                    "${dictationBaseText.trimEnd()} $transcribed"
-                                }
-                                latestOnDirectSend(combined)
-                            } else {
-                                haptics.confirm()
-                                val combined = if (dictationBaseText.isBlank()) {
-                                    transcribed
-                                } else {
-                                    "${dictationBaseText.trimEnd()} $transcribed"
-                                }
-                                latestOnTextChange(TextFieldValue(combined, TextRange(combined.length)))
                             }
                         }
                     }
@@ -1167,12 +1342,15 @@ fun ComposerBar(
                         if (err is CancellationException) return@onFailure
                         withContext(Dispatchers.Main) {
                             isTranscribing = false
-                            haptics.reject()
-                            Toast.makeText(
-                                context,
-                                err.message ?: if (isZh) "语音转写失败" else "Transcription failed",
-                                Toast.LENGTH_SHORT
-                            ).show()
+                            if (dictationAborted) return@withContext
+                            if (mergeState.lastAppliedText == null) {
+                                haptics.reject()
+                                Toast.makeText(
+                                    context,
+                                    err.message ?: if (isZh) "语音转写失败" else "Transcription failed",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
                         }
                     }
             }
@@ -1611,15 +1789,18 @@ fun ComposerBar(
             }
         }
 
-        // Permanent parent Box wrapping normal composer & DictationPillBar overlay
-        // so the mic pointerInput gesture host NEVER unmounts on startDictation(holdMode = true)!
+        // Composer surface stays permanently visible and interactive (including during inline dictation)
         val hasContent = textValue.text.isNotBlank() || attachments.isNotEmpty()
         val canSend = if (editingState != null) {
             textValue.text.isNotBlank()
         } else {
             hasContent && attachments.all { it.error == null }
         }
-        val showSendButton = editingState != null || hasContent
+        val trailingControls = resolveComposerTrailingControls(
+            isEditing = editingState != null,
+            hasContent = hasContent,
+            isRunning = isRunning
+        )
         val textLayoutResultRef = remember { arrayOfNulls<TextLayoutResult>(1) }
         var showExpandEditorButton by remember { mutableStateOf(false) }
         var fieldContainerWidthPx by remember { mutableIntStateOf(0) }
@@ -1661,19 +1842,21 @@ fun ComposerBar(
                 }
             }
         }
-        val showDictationOverlay = isDictating || isTranscribing
+        val composerBorderColor by animateColorAsState(
+            targetValue = if (isDictating) colors.danger.copy(alpha = 0.55f) else colors.glassStroke,
+            label = "composer_border_color"
+        )
 
         Box(modifier = Modifier.fillMaxWidth()) {
             Surface(
                 shape = RoundedCornerShape(23.dp),
                 color = colors.glassSurface,
-                border = BorderStroke(1.dp, colors.glassStroke),
+                border = BorderStroke(1.dp, composerBorderColor),
                 shadowElevation = 0.dp,
                 tonalElevation = 0.dp,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .graphicsLayer { alpha = if (showDictationOverlay) 0f else 1f }
-                    .then(if (showDictationOverlay) Modifier else Modifier.rokBotSoftShadow(shapeRadiusDp = 23.dp))
+                    .rokBotSoftShadow(shapeRadiusDp = 23.dp)
             ) {
                 Column(modifier = Modifier.fillMaxWidth()) {
                     AnimatedVisibility(
@@ -1755,6 +1938,7 @@ fun ComposerBar(
                     ) {
                     Row(
                         modifier = Modifier
+                            .fillMaxWidth()
                             .defaultMinSize(minHeight = 46.dp)
                             .padding(horizontal = 8.dp, vertical = 5.dp),
                         verticalAlignment = Alignment.Bottom
@@ -1921,12 +2105,22 @@ fun ComposerBar(
                                     ) {
                                         if (textValue.text.isEmpty()) {
                                             Text(
-                                                text = formatComposerPlaceholder(
-                                                    agentName = agent.name,
-                                                    isGroupChat = agent.isGroup,
-                                                    isZh = isZh
+                                                text = if (isDictating) {
+                                                    tr("正在聆听…", "Listening…")
+                                                } else {
+                                                    formatComposerPlaceholder(
+                                                        agentName = agent.name,
+                                                        isGroupChat = agent.isGroup,
+                                                        isZh = isZh
+                                                    )
+                                                },
+                                                style = inputTextStyle.copy(
+                                                    color = if (isDictating) {
+                                                        colors.danger.copy(alpha = 0.8f)
+                                                    } else {
+                                                        colors.textMuted
+                                                    }
                                                 ),
-                                                style = inputTextStyle.copy(color = colors.textMuted),
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis
                                             )
@@ -2040,226 +2234,226 @@ fun ComposerBar(
 
                         Spacer(Modifier.width(8.dp))
 
-                        // When running with typed content, keep dedicated Stop (■) visible alongside Send/Queue (↑)
-                        if (isRunning && hasContent && editingState == null) {
-                            val stopInteraction = remember { MutableInteractionSource() }
+                        val actionMorphSpring = remember { spring<Float>(dampingRatio = 0.80f, stiffness = 500f) }
+                        val actionRevealSpec = remember { spring<androidx.compose.ui.unit.IntSize>(dampingRatio = 1.0f, stiffness = 520f) }
+
+                        // Permanent Voice Input (Mic) button — always visible to the left of Send/Stop/Edit.
+                        // Tap to toggle inline recording; recognized speech appends directly into the input box.
+                        if (trailingControls.showVoiceInput) {
+                            val micInteraction = remember { MutableInteractionSource() }
+                            val micBgColor by animateColorAsState(
+                                targetValue = if (isDictating) colors.danger else colors.bgSurface2,
+                                label = "composer_mic_bg"
+                            )
+                            val micPulseAlpha = if (isDictating) {
+                                val pulseTransition = rememberInfiniteTransition(label = "composer_mic_pulse")
+                                val animatedAlpha by pulseTransition.animateFloat(
+                                    initialValue = 1f,
+                                    targetValue = 0.68f,
+                                    animationSpec = infiniteRepeatable(tween(620), RepeatMode.Reverse),
+                                    label = "composer_mic_pulse_alpha"
+                                )
+                                animatedAlpha
+                            } else {
+                                1f
+                            }
                             Box(modifier = Modifier.size(36.dp)) {
                                 Surface(
                                     onClick = {
-                                        haptics.tick()
-                                        onStopRun()
+                                        when {
+                                            isDictating -> {
+                                                haptics.tick()
+                                                stopDictation()
+                                            }
+                                            isTranscribing -> Unit
+                                            else -> {
+                                                haptics.tick()
+                                                startDictation()
+                                            }
+                                        }
                                     },
-                                    interactionSource = stopInteraction,
+                                    interactionSource = micInteraction,
                                     shape = CircleShape,
-                                    color = colors.bgSurface2,
+                                    color = micBgColor.copy(alpha = micPulseAlpha),
                                     modifier = Modifier
                                         .size(36.dp)
-                                        .rokBotPressScale(pressedScale = 0.92f, interactionSource = stopInteraction)
+                                        .rokBotPressScale(
+                                            enabled = !isTranscribing,
+                                            pressedScale = 0.92f,
+                                            interactionSource = micInteraction
+                                        )
                                 ) {
                                     Box(contentAlignment = Alignment.Center) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.Stop,
-                                            contentDescription = tr("停止", "Stop"),
-                                            tint = colors.textPrimary,
-                                            modifier = Modifier.size(18.dp)
-                                        )
+                                        if (isTranscribing && !isDictating) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(16.dp),
+                                                strokeWidth = 2.dp,
+                                                color = primaryAccent
+                                            )
+                                        } else {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Mic,
+                                                contentDescription = if (isDictating) {
+                                                    tr("停止语音输入", "Stop dictation")
+                                                } else {
+                                                    tr("语音输入", "Dictate")
+                                                },
+                                                tint = if (isDictating) Color.White else colors.textPrimary,
+                                                modifier = Modifier.size(19.dp)
+                                            )
+                                        }
                                     }
                                 }
                             }
-                            Spacer(Modifier.width(6.dp))
                         }
 
-                        // Trailing control locked in fixed 36.dp container (opacity/scale swap only, zero SizeTransform)
-                        val rightAction = when {
-                            editingState != null -> ComposerRightAction.EDIT
-                            showSendButton -> ComposerRightAction.SEND
-                            isRunning -> ComposerRightAction.STOP
-                            else -> ComposerRightAction.DICTATE
+                        // When running with typed content, keep dedicated Stop (■) visible alongside Mic and Send/Queue (↑)
+                        AnimatedVisibility(
+                            visible = trailingControls.showSecondaryStop,
+                            enter = fadeIn(actionMorphSpring) + expandHorizontally(
+                                animationSpec = actionRevealSpec,
+                                expandFrom = Alignment.End
+                            ),
+                            exit = fadeOut(actionMorphSpring) + shrinkHorizontally(
+                                animationSpec = actionRevealSpec,
+                                shrinkTowards = Alignment.End
+                            )
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Spacer(Modifier.width(6.dp))
+                                val stopInteraction = remember { MutableInteractionSource() }
+                                Box(modifier = Modifier.size(36.dp)) {
+                                    Surface(
+                                        onClick = {
+                                            haptics.tick()
+                                            onStopRun()
+                                        },
+                                        interactionSource = stopInteraction,
+                                        shape = CircleShape,
+                                        color = colors.bgSurface2,
+                                        modifier = Modifier
+                                            .size(36.dp)
+                                            .rokBotPressScale(pressedScale = 0.92f, interactionSource = stopInteraction)
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Stop,
+                                                contentDescription = tr("停止", "Stop"),
+                                                tint = colors.textPrimary,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                         }
-                        val actionMorphSpring = remember { spring<Float>(dampingRatio = 0.80f, stiffness = 500f) }
-                        Box(modifier = Modifier.size(36.dp)) {
-                            AnimatedContent(
-                                targetState = rightAction,
-                                transitionSpec = {
-                                    (scaleIn(initialScale = 0.82f, animationSpec = actionMorphSpring) + fadeIn(actionMorphSpring))
-                                        .togetherWith(scaleOut(targetScale = 0.82f, animationSpec = actionMorphSpring) + fadeOut(actionMorphSpring))
-                                },
-                                label = "composer_right_action"
-                            ) { action ->
-                                when (action) {
-                                    ComposerRightAction.EDIT -> {
-                                        val editInteraction = remember { MutableInteractionSource() }
-                                        Surface(
-                                            onClick = {
-                                                if (canSend) {
-                                                    haptics.confirm()
-                                                    onConfirmEdit()
-                                                }
-                                            },
-                                            interactionSource = editInteraction,
-                                            shape = CircleShape,
-                                            color = if (canSend) primaryAccent else colors.bgSurface2,
-                                            modifier = Modifier
-                                                .size(36.dp)
-                                                .rokBotPressScale(enabled = canSend, pressedScale = 0.92f, interactionSource = editInteraction)
-                                        ) {
-                                            Box(contentAlignment = Alignment.Center) {
-                                                Icon(
-                                                    imageVector = Icons.Rounded.Check,
-                                                    contentDescription = tr("保存编辑", "Save edit"),
-                                                    tint = if (canSend) primaryAccentInk else colors.textMuted,
-                                                    modifier = Modifier.size(20.dp)
-                                                )
-                                            }
-                                        }
-                                    }
-                                    ComposerRightAction.SEND -> {
-                                        val sendInteraction = remember { MutableInteractionSource() }
-                                        Surface(
-                                            onClick = {
-                                                if (canSend) {
-                                                    haptics.tick()
-                                                    onSend()
-                                                }
-                                            },
-                                            interactionSource = sendInteraction,
-                                            shape = CircleShape,
-                                            color = if (canSend) primaryAccent else colors.bgSurface2,
-                                            modifier = Modifier
-                                                .size(36.dp)
-                                                .rokBotPressScale(enabled = canSend, pressedScale = 0.92f, interactionSource = sendInteraction)
-                                        ) {
-                                            Box(contentAlignment = Alignment.Center) {
-                                                Icon(
-                                                    imageVector = Icons.Rounded.ArrowUpward,
-                                                    contentDescription = tr("发送", "Send"),
-                                                    tint = if (canSend) primaryAccentInk else colors.textMuted,
-                                                    modifier = Modifier.size(20.dp)
-                                                )
-                                            }
-                                        }
-                                    }
-                                    ComposerRightAction.STOP -> {
-                                        val stopInteraction = remember { MutableInteractionSource() }
-                                        Surface(
-                                            onClick = {
-                                                haptics.tick()
-                                                onStopRun()
-                                            },
-                                            interactionSource = stopInteraction,
-                                            shape = CircleShape,
-                                            color = primaryAccent,
-                                            modifier = Modifier
-                                                .size(36.dp)
-                                                .rokBotPressScale(pressedScale = 0.92f, interactionSource = stopInteraction)
-                                        ) {
-                                            Box(contentAlignment = Alignment.Center) {
-                                                Icon(
-                                                    imageVector = Icons.Rounded.Stop,
-                                                    contentDescription = tr("停止", "Stop"),
-                                                    tint = primaryAccentInk,
-                                                    modifier = Modifier.size(18.dp)
-                                                )
-                                            }
-                                        }
-                                    }
-                                    ComposerRightAction.DICTATE -> {
-                                        val cancelThresholdPx = with(density) { 50.dp.toPx() }
-                                        val lockThresholdPx = with(density) { 50.dp.toPx() }
-                                        Surface(
-                                            shape = CircleShape,
-                                            color = colors.bgSurface2,
-                                            modifier = Modifier
-                                                .size(36.dp)
-                                                .rokBotPressScale(pressedScale = 0.92f)
-                                                .clip(CircleShape)
-                                                .pointerInput(Unit) {
-                                                    awaitEachGesture {
-                                                        val down = awaitFirstDown(requireUnconsumed = false)
-                                                        var holdStarted = false
-                                                        var cancelled = false
-                                                        var locked = false
-                                                        var tickedCancel = false
-                                                        var totalDragX = 0f
-                                                        var totalDragY = 0f
 
-                                                        val holdTimer = scope.launch {
-                                                            delay(200L)
-                                                            holdStarted = true
-                                                            haptics.tick()
-                                                            startDictation(holdMode = true)
+                        // Trailing Send / Stop / Edit control shown to the right of Mic when active
+                        var lastPrimaryAction by remember { mutableStateOf<ComposerRightAction?>(null) }
+                        if (trailingControls.primaryAction != null) {
+                            lastPrimaryAction = trailingControls.primaryAction
+                        }
+                        AnimatedVisibility(
+                            visible = trailingControls.primaryAction != null,
+                            enter = fadeIn(actionMorphSpring) + expandHorizontally(
+                                animationSpec = actionRevealSpec,
+                                expandFrom = Alignment.End
+                            ),
+                            exit = fadeOut(actionMorphSpring) + shrinkHorizontally(
+                                animationSpec = actionRevealSpec,
+                                shrinkTowards = Alignment.End
+                            )
+                        ) {
+                            val activePrimary = trailingControls.primaryAction ?: lastPrimaryAction ?: ComposerRightAction.SEND
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Spacer(Modifier.width(6.dp))
+                                Box(modifier = Modifier.size(36.dp)) {
+                                    AnimatedContent(
+                                        targetState = activePrimary,
+                                        transitionSpec = {
+                                            (scaleIn(initialScale = 0.82f, animationSpec = actionMorphSpring) + fadeIn(actionMorphSpring))
+                                                .togetherWith(scaleOut(targetScale = 0.82f, animationSpec = actionMorphSpring) + fadeOut(actionMorphSpring))
+                                        },
+                                        label = "composer_right_action"
+                                    ) { action ->
+                                        when (action) {
+                                            ComposerRightAction.EDIT -> {
+                                                val editInteraction = remember { MutableInteractionSource() }
+                                                Surface(
+                                                    onClick = {
+                                                        if (canSend) {
+                                                            if (isDictating || isTranscribing) abortDictationKeepDraft()
+                                                            haptics.confirm()
+                                                            onConfirmEdit()
                                                         }
-
-                                                        try {
-                                                            while (true) {
-                                                                val event = awaitPointerEvent()
-                                                                val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                                                                if (!change.pressed) {
-                                                                    break
-                                                                }
-                                                                if (holdStarted && !locked) {
-                                                                    val dx = change.position.x - change.previousPosition.x
-                                                                    val dy = change.position.y - change.previousPosition.y
-                                                                    totalDragX += dx
-                                                                    totalDragY += dy
-                                                                    val absX = abs(totalDragX)
-                                                                    val absY = abs(totalDragY)
-                                                                    if (totalDragY <= -lockThresholdPx && absY > absX) {
-                                                                        locked = true
-                                                                        isDictationLocked = true
-                                                                        isHoldDictating = false
-                                                                        dictationCancelMix = 0f
-                                                                        dictationLockMix = 1f
-                                                                        haptics.confirm()
-                                                                        break
-                                                                    }
-                                                                    val cMix = if (totalDragX < 0f && absX >= absY) {
-                                                                        ((-totalDragX) / cancelThresholdPx).coerceIn(0f, 1f)
-                                                                    } else {
-                                                                        0f
-                                                                    }
-                                                                    val lMix = if (totalDragY < 0f && absY > absX) {
-                                                                        ((-totalDragY) / lockThresholdPx).coerceIn(0f, 1f)
-                                                                    } else {
-                                                                        0f
-                                                                    }
-                                                                    dictationCancelMix = cMix
-                                                                    dictationLockMix = lMix
-                                                                    if (cMix >= 1f && !tickedCancel) {
-                                                                        tickedCancel = true
-                                                                        cancelled = true
-                                                                        haptics.heavyClick()
-                                                                    } else if (cMix < 0.72f) {
-                                                                        tickedCancel = false
-                                                                        cancelled = false
-                                                                    }
-                                                                }
-                                                            }
-                                                        } finally {
-                                                            holdTimer.cancel()
-                                                        }
-
-                                                        if (!locked) {
-                                                            if (holdStarted) {
-                                                                when {
-                                                                    cancelled || dictationCancelMix >= 0.9f -> cancelDictation()
-                                                                    else -> stopDictation(sendDirect = false)
-                                                                }
-                                                            } else {
-                                                                haptics.tick()
-                                                                startDictation(holdMode = false)
-                                                            }
-                                                        }
+                                                    },
+                                                    interactionSource = editInteraction,
+                                                    shape = CircleShape,
+                                                    color = if (canSend) primaryAccent else colors.bgSurface2,
+                                                    modifier = Modifier
+                                                        .size(36.dp)
+                                                        .rokBotPressScale(enabled = canSend, pressedScale = 0.92f, interactionSource = editInteraction)
+                                                ) {
+                                                    Box(contentAlignment = Alignment.Center) {
+                                                        Icon(
+                                                            imageVector = Icons.Rounded.Check,
+                                                            contentDescription = tr("保存编辑", "Save edit"),
+                                                            tint = if (canSend) primaryAccentInk else colors.textMuted,
+                                                            modifier = Modifier.size(20.dp)
+                                                        )
                                                     }
                                                 }
-                                        ) {
-                                            Box(contentAlignment = Alignment.Center) {
-                                                Icon(
-                                                    imageVector = Icons.Rounded.Mic,
-                                                    contentDescription = tr("语音输入", "Dictate"),
-                                                    tint = colors.textPrimary,
-                                                    modifier = Modifier.size(19.dp)
-                                                )
+                                            }
+                                            ComposerRightAction.SEND -> {
+                                                val sendInteraction = remember { MutableInteractionSource() }
+                                                Surface(
+                                                    onClick = {
+                                                        if (canSend) {
+                                                            if (isDictating || isTranscribing) abortDictationKeepDraft()
+                                                            haptics.tick()
+                                                            onSend()
+                                                        }
+                                                    },
+                                                    interactionSource = sendInteraction,
+                                                    shape = CircleShape,
+                                                    color = if (canSend) primaryAccent else colors.bgSurface2,
+                                                    modifier = Modifier
+                                                        .size(36.dp)
+                                                        .rokBotPressScale(enabled = canSend, pressedScale = 0.92f, interactionSource = sendInteraction)
+                                                ) {
+                                                    Box(contentAlignment = Alignment.Center) {
+                                                        Icon(
+                                                            imageVector = Icons.Rounded.ArrowUpward,
+                                                            contentDescription = tr("发送", "Send"),
+                                                            tint = if (canSend) primaryAccentInk else colors.textMuted,
+                                                            modifier = Modifier.size(20.dp)
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                            ComposerRightAction.STOP -> {
+                                                val stopInteraction = remember { MutableInteractionSource() }
+                                                Surface(
+                                                    onClick = {
+                                                        haptics.tick()
+                                                        onStopRun()
+                                                    },
+                                                    interactionSource = stopInteraction,
+                                                    shape = CircleShape,
+                                                    color = primaryAccent,
+                                                    modifier = Modifier
+                                                        .size(36.dp)
+                                                        .rokBotPressScale(pressedScale = 0.92f, interactionSource = stopInteraction)
+                                                ) {
+                                                    Box(contentAlignment = Alignment.Center) {
+                                                        Icon(
+                                                            imageVector = Icons.Rounded.Stop,
+                                                            contentDescription = tr("停止", "Stop"),
+                                                            tint = primaryAccentInk,
+                                                            modifier = Modifier.size(18.dp)
+                                                        )
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -2269,47 +2463,6 @@ fun ComposerBar(
                     }
                     }
                 }
-            }
-
-            // Overlay DictationPillBar inside the SAME parent Box so normal composer & mic pointerInput never unmount
-            androidx.compose.animation.AnimatedVisibility(
-                visible = showDictationOverlay,
-                enter = fadeIn(tween(150)),
-                exit = fadeOut(tween(150)),
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth()
-            ) {
-                DictationPillBar(
-                    isRecording = isDictating,
-                    isTranscribing = isTranscribing,
-                    isLocked = isDictationLocked,
-                    isPaused = isDictationPaused,
-                    elapsedSec = dictationElapsedSec,
-                    rmsLevel = dictationRmsLevel,
-                    rmsHistory = dictationRmsHistory,
-                    cancelMix = dictationCancelMix,
-                    lockMix = dictationLockMix,
-                    isHoldMode = isHoldDictating,
-                    primaryAccent = primaryAccent,
-                    primaryAccentInk = primaryAccentInk,
-                    onTogglePause = {
-                        haptics.tick()
-                        isDictationPaused = !isDictationPaused
-                    },
-                    onCancel = {
-                        haptics.tick()
-                        cancelDictation()
-                    },
-                    onStopInsert = {
-                        haptics.tick()
-                        stopDictation(sendDirect = false)
-                    },
-                    onStopSend = {
-                        haptics.tick()
-                        stopDictation(sendDirect = true)
-                    }
-                )
             }
         }
 
@@ -2328,6 +2481,7 @@ fun ComposerBar(
                 cursorColor = cursorColor,
                 onDismiss = { showExpandedEditor = false },
                 onSend = {
+                    if (isDictating || isTranscribing) abortDictationKeepDraft()
                     showExpandedEditor = false
                     onSend()
                 }
@@ -3172,254 +3326,6 @@ private fun RemoveAttachmentBadge(onClick: () -> Unit, modifier: Modifier = Modi
     }
 }
 
-@Composable
-private fun DictationPillBar(
-    isRecording: Boolean,
-    isTranscribing: Boolean,
-    isLocked: Boolean,
-    isPaused: Boolean,
-    elapsedSec: Int,
-    rmsLevel: Float,
-    rmsHistory: List<Float>,
-    cancelMix: Float,
-    lockMix: Float,
-    isHoldMode: Boolean,
-    primaryAccent: Color,
-    primaryAccentInk: Color,
-    onTogglePause: () -> Unit,
-    onCancel: () -> Unit,
-    onStopInsert: () -> Unit,
-    onStopSend: () -> Unit
-) {
-    val colors = RokBotPalette
-    val pulseTransition = rememberInfiniteTransition(label = "dictation_dot_pulse")
-    val pulseAlpha by pulseTransition.animateFloat(
-        initialValue = 1f,
-        targetValue = 0.32f,
-        animationSpec = infiniteRepeatable(tween(620), RepeatMode.Reverse),
-        label = "dot_alpha"
-    )
-    val cancelTint by animateColorAsState(
-        targetValue = if (cancelMix > 0.25f) colors.danger else colors.bgSurface2,
-        label = "dictation_cancel_bg"
-    )
-    val surfaceBg = if (cancelMix > 0f) {
-        lerp(colors.glassSurface, colors.danger.copy(alpha = 0.22f), cancelMix.coerceIn(0f, 1f))
-    } else {
-        colors.glassSurface
-    }
-    val pillBorderColor by animateColorAsState(
-        targetValue = if (cancelMix > 0.35f) {
-            colors.danger.copy(alpha = 0.65f)
-        } else {
-            colors.glassStroke
-        },
-        label = "dictation_border"
-    )
-
-    Surface(
-        shape = RoundedCornerShape(23.dp),
-        color = surfaceBg,
-        border = BorderStroke(1.dp, pillBorderColor),
-        shadowElevation = 0.dp,
-        tonalElevation = 0.dp,
-        modifier = Modifier
-            .fillMaxWidth()
-            .rokBotSoftShadow(shapeRadiusDp = 23.dp)
-    ) {
-        Row(
-            modifier = Modifier
-                .defaultMinSize(minHeight = 46.dp)
-                .padding(horizontal = 8.dp, vertical = 5.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            // Left Delete / Cancel button
-            val cancelInteraction = remember { MutableInteractionSource() }
-            Surface(
-                onClick = onCancel,
-                interactionSource = cancelInteraction,
-                shape = CircleShape,
-                color = cancelTint,
-                modifier = Modifier
-                    .size(36.dp)
-                    .rokBotPressScale(pressedScale = 0.92f, interactionSource = cancelInteraction)
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(
-                        imageVector = if (isLocked) Icons.Rounded.DeleteOutline else Icons.Rounded.Close,
-                        contentDescription = tr("取消录音", "Cancel dictation"),
-                        tint = if (cancelMix > 0.25f) Color.White else colors.textPrimary,
-                        modifier = Modifier.size(19.dp)
-                    )
-                }
-            }
-
-            Spacer(Modifier.width(10.dp))
-
-            // Center pulsing red dot + M:SS timer + rolling waveform
-            Row(
-                modifier = Modifier.weight(1f),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                if (isTranscribing) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(16.dp),
-                        strokeWidth = 2.dp,
-                        color = primaryAccent
-                    )
-                    Text(
-                        text = tr("正在识别语音…", "Transcribing…"),
-                        color = colors.textSecondary,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Medium
-                    )
-                } else {
-                    Box(
-                        modifier = Modifier
-                            .size(6.dp)
-                            .clip(CircleShape)
-                            .background(
-                                if (isPaused) colors.textMuted else colors.danger.copy(alpha = pulseAlpha)
-                            )
-                    )
-                    Text(
-                        text = "%d:%02d".format(elapsedSec / 60, elapsedSec % 60),
-                        color = colors.textSecondary,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Medium,
-                        style = TextStyle(fontFeatureSettings = "tnum")
-                    )
-                    DictationWaveformBars(
-                        level = if (isPaused) 0f else rmsLevel,
-                        history = rmsHistory,
-                        accent = when {
-                            cancelMix > 0.45f -> colors.danger
-                            isPaused -> colors.textMuted
-                            else -> colors.textPrimary.copy(alpha = 0.72f)
-                        }
-                    )
-                    if (isHoldMode && !isLocked) {
-                        val hintText = when {
-                            cancelMix > 0.65f -> tr("松开取消", "Release to cancel")
-                            lockMix > 0.3f -> tr("↑ 上滑锁定", "↑ Lock hands-free")
-                            else -> tr("← 取消 · ↑ 锁定", "← Cancel · ↑ Lock")
-                        }
-                        val hintColor = when {
-                            cancelMix > 0.65f -> colors.danger
-                            lockMix > 0.3f -> primaryAccent
-                            else -> colors.textMuted
-                        }
-                        Text(
-                            text = hintText,
-                            color = hintColor,
-                            fontSize = 11.5.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                }
-            }
-
-            if (isRecording && !isTranscribing) {
-                if (isLocked || !isHoldMode) {
-                    Spacer(Modifier.width(6.dp))
-                    // Pause / Resume toggle
-                    val pauseInteraction = remember { MutableInteractionSource() }
-                    Surface(
-                        onClick = onTogglePause,
-                        interactionSource = pauseInteraction,
-                        shape = CircleShape,
-                        color = colors.bgSurface2,
-                        modifier = Modifier
-                            .size(36.dp)
-                            .rokBotPressScale(pressedScale = 0.92f, interactionSource = pauseInteraction)
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = if (isPaused) Icons.Rounded.Mic else Icons.Rounded.Pause,
-                                contentDescription = if (isPaused) tr("继续", "Resume") else tr("暂停", "Pause"),
-                                tint = if (isPaused) primaryAccent else colors.textPrimary,
-                                modifier = Modifier.size(19.dp)
-                            )
-                        }
-                    }
-                }
-                Spacer(Modifier.width(6.dp))
-                // Stop & Insert into input
-                val insertInteraction = remember { MutableInteractionSource() }
-                Surface(
-                    onClick = onStopInsert,
-                    interactionSource = insertInteraction,
-                    shape = CircleShape,
-                    color = colors.bgSurface2,
-                    modifier = Modifier
-                        .size(36.dp)
-                        .rokBotPressScale(pressedScale = 0.92f, interactionSource = insertInteraction)
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            imageVector = Icons.Rounded.Check,
-                            contentDescription = tr("转为文字", "Insert text"),
-                            tint = colors.textPrimary,
-                            modifier = Modifier.size(19.dp)
-                        )
-                    }
-                }
-                Spacer(Modifier.width(6.dp))
-                // Stop & Send immediately
-                val stopSendInteraction = remember { MutableInteractionSource() }
-                Surface(
-                    onClick = onStopSend,
-                    interactionSource = stopSendInteraction,
-                    shape = CircleShape,
-                    color = primaryAccent,
-                    modifier = Modifier
-                        .size(36.dp)
-                        .rokBotPressScale(pressedScale = 0.92f, interactionSource = stopSendInteraction)
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            imageVector = Icons.Rounded.ArrowUpward,
-                            contentDescription = tr("转写并发送", "Transcribe and send"),
-                            tint = primaryAccentInk,
-                            modifier = Modifier.size(19.dp)
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun DictationWaveformBars(
-    level: Float,
-    history: List<Float>,
-    accent: Color
-) {
-    val barCount = 14
-    Row(
-        horizontalArrangement = Arrangement.spacedBy(2.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        modifier = Modifier.height(20.dp)
-    ) {
-        for (idx in 0 until barCount) {
-            val histIdx = history.size - barCount + idx
-            val sample = if (histIdx >= 0 && histIdx < history.size) history[histIdx] else (level * 0.35f)
-            val targetH = (3.5f + 15.5f * sample.coerceIn(0.05f, 1f)).coerceIn(3.5f, 19f)
-            val animH by animateFloatAsState(targetValue = targetH, animationSpec = tween(70), label = "dict_bar_$idx")
-            Box(
-                modifier = Modifier
-                    .width(2.dp)
-                    .height(animH.dp)
-                    .clip(RoundedCornerShape(1.5.dp))
-                    .background(accent)
-            )
-        }
-    }
-}
-
 /**
  * Focus-gated Suggestions Strip (`32.dp` bar, `26.dp` chip, `13.dp` radius, `12.sp`, `maxWidth = 200.dp`,
  * `140ms` skeleton grace delay, and zero fade-blink on local-match keystrokes).
@@ -3883,7 +3789,7 @@ private suspend fun recordDictationPcm16(
                 onLevel((peak / 32768f).coerceIn(0f, 1f))
                 if (onSnapshot != null) {
                     val now = System.currentTimeMillis()
-                    if (out.size() - lastSnapBytes >= 16_000 && now - lastSnapMs >= 1200L) {
+                    if (out.size() - lastSnapBytes >= 16_000 && now - lastSnapMs >= 900L) {
                         lastSnapBytes = out.size()
                         lastSnapMs = now
                         onSnapshot(out.toByteArray())

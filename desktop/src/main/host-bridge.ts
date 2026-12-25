@@ -50,6 +50,8 @@ export interface HostBridgeOptions {
   getTailcatStatus?: () => { enabled: boolean; state: string; localUrl?: string | null; path?: string | null };
   /** Starts a Tailcat forward tunnel before pairing a Tailcat-only Host; resolves ready local loopback URL. */
   startTailcatForward?: (link: string) => Promise<string | null>;
+  /** Returns local Desktop embedded AGY proxy status for loopback fast-path routing. */
+  getLocalAgyProxy?: () => { proxyUrl: string | null; machineId: string; hubOnline: boolean } | null;
 }
 
 function isLoopbackOrigin(rawUrl: string): boolean {
@@ -488,6 +490,7 @@ export class HostBridge {
   private readonly getTailcatBaseUrl?: () => string | null;
   private readonly getTailcatStatus?: () => { enabled: boolean; state: string; localUrl?: string | null; path?: string | null };
   private readonly startTailcatForward?: (link: string) => Promise<string | null>;
+  private readonly getLocalAgyProxy?: () => { proxyUrl: string | null; machineId: string; hubOnline: boolean } | null;
   private readonly streams = new Map<'events' | 'notifications', ManagedSseStream>();
   private readonly streamStates = new Map<'events' | 'notifications', HostConnectionState>();
   private readonly inflightRequests = new Map<string, AbortController>();
@@ -514,6 +517,7 @@ export class HostBridge {
     this.getTailcatBaseUrl = options.getTailcatBaseUrl;
     this.getTailcatStatus = options.getTailcatStatus;
     this.startTailcatForward = options.startTailcatForward;
+    this.getLocalAgyProxy = options.getLocalAgyProxy;
   }
 
   private async confirmAuthInvalid(accountId: string, baseUrl: string, token: string): Promise<void> {
@@ -1589,6 +1593,38 @@ export class HostBridge {
     if (resolved.origin !== gatewayOrigin) {
       throw buildRpcError(400, { error: 'Invalid plugin UI path' }, 'Invalid plugin UI path');
     }
+
+    if (
+      parsedCandidate.pathname === '/plugins/agy-remote' ||
+      parsedCandidate.pathname.startsWith('/plugins/agy-remote/')
+    ) {
+      const localAgy = this.getLocalAgyProxy?.();
+      const reqMachine = parsedCandidate.searchParams.get('machine')?.trim() || '';
+      if (
+        localAgy &&
+        localAgy.proxyUrl &&
+        localAgy.hubOnline &&
+        (!reqMachine || reqMachine === localAgy.machineId)
+      ) {
+        let localPath = parsedCandidate.pathname;
+        if (localPath === '/plugins/agy-remote') {
+          localPath = '/';
+        } else if (localPath.startsWith('/plugins/agy-remote/')) {
+          localPath = localPath.slice('/plugins/agy-remote'.length);
+        }
+        if (!localPath.startsWith('/')) localPath = `/${localPath}`;
+        const localParams = new URLSearchParams(parsedCandidate.searchParams);
+        localParams.delete('ticket');
+        localParams.delete('machine');
+        const theme = localParams.get('theme');
+        if ((theme === 'dark' || theme === 'light') && !localParams.has('hostTheme')) {
+          localParams.set('hostTheme', theme);
+        }
+        const qs = localParams.toString();
+        return `${localAgy.proxyUrl.replace(/\/+$/, '')}${localPath}${qs ? `?${qs}` : ''}`;
+      }
+    }
+
     const effective = this.resolveEffectiveBaseUrl(creds.account);
     const finalUrl = effective.viaTailcat
       ? new URL(`${effective.url}${resolved.pathname}${resolved.search}`)

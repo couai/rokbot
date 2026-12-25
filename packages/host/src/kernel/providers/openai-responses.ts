@@ -74,7 +74,14 @@ function replayableReasoningItem(
 ): Record<string, unknown> | null {
   const origin = tb.origin;
   if (!origin || origin.apiFormat !== 'openai-responses') return null;
-  if (origin.model !== model) return null;
+  if (
+    origin.model &&
+    origin.model !== model &&
+    !origin.model.startsWith(`${model}-`) &&
+    !model.startsWith(`${origin.model}-`)
+  ) {
+    return null;
+  }
   if (origin.providerId && origin.providerId !== providerId) return null;
   const encrypted = tb.signature ?? tb.redactedData;
   if (!encrypted) return null;
@@ -604,6 +611,9 @@ export function createOpenAiResponsesProvider(
         },
       ];
 
+      const optionalParams = isCodexOAuth
+        ? OPTIONAL_PARAMS.filter((p) => p !== 'store')
+        : OPTIONAL_PARAMS;
       return driveSseStream(
         {
           providerId: cfg.id,
@@ -612,7 +622,7 @@ export function createOpenAiResponsesProvider(
           headers,
           buildPayload,
           apiKey: cfg.apiKey,
-          optionalParams: OPTIONAL_PARAMS,
+          optionalParams,
           adaptation,
           fallbacks,
           signal: req.signal,

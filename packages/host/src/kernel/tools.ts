@@ -2,7 +2,13 @@ import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { BoxdClient, type BoxClientLike, type BoxManager } from '../box/client.js';
+import {
+  BoxdClient,
+  type BoxClientLike,
+  type BoxManager,
+  type ResolvedExecutionCapabilities,
+} from '../box/client.js';
+import { HostLocalBoxClient } from '../box/host-local-box.js';
 import { CUA_DRIVER_TOOLS } from '../connectors/catalog.js';
 import type { ConnectorsManager } from '../connectors/manager.js';
 import { getPluginEngine } from '../plugins/engine.js';
@@ -43,6 +49,16 @@ export const APPROVAL_CARD_TTL_MS = 30 * 60 * 1000;
 const BOX_UNCONFIGURED_MSG = 'Cloud computer (boxd) is not configured — set ROKBOT_BOX_EXEC_URL';
 const BOX_DISABLED_MSG =
   'Cloud Box is disabled on this Host (boxMode=none). Switch to host or remote mode in Admin Console or ROKBOT_BOX_MODE.';
+const BOX_BROWSER_TOOLS = new Set([
+  'box_browser_navigate',
+  'box_browser_snapshot',
+  'box_browser_act',
+  'box_browser_eval',
+  'box_browser_tabs',
+  'box_browser_console',
+]);
+const BOX_GUI_TOOLS = new Set(['box_screenshot', 'box_gui_action']);
+const BOX_VNC_TOOLS = new Set(['box_request_takeover']);
 const BOX_DISABLED_TOOLS = new Set([
   'box_exec',
   'await_shell',
@@ -66,7 +82,116 @@ const BOX_DISABLED_TOOLS = new Set([
   'CopyToBox',
   'CopyFromBox',
 ]);
-const BOX_MUTATING_TOOLS = new Set(['box_exec', 'box_write_file', 'box_edit_file', 'box_mkdir']);
+
+function adaptToolSpecForExecutionEnv(spec: ToolSpec, caps: ResolvedExecutionCapabilities): ToolSpec {
+  if (caps.hasContainerBox) return spec;
+
+  const cloneWithPathDesc = (description: string, pathDesc?: string): ToolSpec => {
+    if (!pathDesc || !spec.parameters || typeof spec.parameters !== 'object') {
+      return { ...spec, description };
+    }
+    const params = spec.parameters as { properties?: Record<string, Record<string, unknown>> };
+    const props = params.properties;
+    if (!props || !props.path) {
+      return { ...spec, description };
+    }
+    return {
+      ...spec,
+      description,
+      parameters: {
+        ...params,
+        properties: {
+          ...props,
+          path: { ...props.path, description: pathDesc },
+        },
+      },
+    };
+  };
+
+  if (caps.boxMode === 'none') {
+    if (spec.name === 'send_file') {
+      return cloneWithPathDesc(
+        'Deliver a file from current agent attachment storage directly into the user chat (cloud Box is disabled in boxMode=none; use render_pdf, canvas_create, or render_card for new outputs).',
+        'Absolute file path inside current agent attachment storage.',
+      );
+    }
+    return spec;
+  }
+
+  // boxMode === 'host'
+  const platformLabel = `${caps.platform ?? process.platform}/${caps.arch ?? process.arch}`;
+  const wsRoot = caps.workspaceRoot ?? '<host-workspace>';
+  const wsHint = `on the deployment Host workspace (${wsRoot}, alias /workspace)`;
+
+  switch (spec.name) {
+    case 'box_exec':
+      return {
+        ...spec,
+        description: `Execute a shell command directly on the deployment Host machine (${platformLabel}; workspace: ${wsRoot}, alias /workspace). Not an isolated container.`,
+      };
+    case 'await_shell':
+      return {
+        ...spec,
+        description: `Execute or wait for completion of a shell command directly on the deployment Host machine (${platformLabel}) with extended polling budget.`,
+      };
+    case 'box_read_file':
+      return { ...spec, description: `Read UTF-8 text content from a file ${wsHint}.` };
+    case 'box_write_file':
+      return { ...spec, description: `Write UTF-8 text content to a file ${wsHint}.` };
+    case 'box_edit_file':
+      return {
+        ...spec,
+        description: `Perform a surgical exact-string replacement inside an existing UTF-8 file ${wsHint}. Prefer this over box_write_file when editing existing files.`,
+      };
+    case 'box_glob':
+      return { ...spec, description: `Find files matching a glob pattern under a directory ${wsHint} (e.g. "**/*.ts").` };
+    case 'box_grep':
+      return { ...spec, description: `Search file contents ${wsHint} using an extended regular expression.` };
+    case 'box_list_files':
+      return { ...spec, description: `List files and directories ${wsHint}.` };
+    case 'box_mkdir':
+      return { ...spec, description: `Create a directory ${wsHint}.` };
+    case 'send_file':
+      return cloneWithPathDesc(
+        'Deliver an image, chart, PDF, document, or file from the Host workspace (/workspace or allowed Host path) or agent storage directly into the user chat.',
+        'File path inside the Host workspace (/workspace/...) or current agent attachment storage.',
+      );
+    case 'box_send_file':
+      return {
+        ...spec,
+        description: 'Alias of send_file: deliver a generated image or file from the Host workspace (/workspace) directly into the user chat.',
+      };
+    case 'CopyToBox':
+      return {
+        ...spec,
+        description: 'Copy an agent attachment or memory file from Host storage into the Host workspace directory (/workspace).',
+      };
+    case 'CopyFromBox':
+      return {
+        ...spec,
+        description: 'Copy a file from the Host workspace (/workspace) into the agent Host attachments.',
+      };
+    case 'box_screenshot':
+      return {
+        ...spec,
+        description:
+          'Capture a screenshot from the deployment Host machine display for internal inspection. Set shareToChat=true ONLY if the user explicitly asked to see the desktop screenshot.',
+      };
+    case 'box_gui_action':
+      return {
+        ...spec,
+        description: 'Perform GUI/window/mouse/keyboard/browser actions directly on the deployment Host machine display.',
+      };
+    case 'box_request_takeover':
+      return {
+        ...spec,
+        description: 'Request the user to take over the deployment Host desktop via configured VNC (e.g. for login, 2FA, or CAPTCHA).',
+      };
+    default:
+      return spec;
+  }
+}
+const BOX_MUTATING_TOOLS = new Set(['box_exec', 'await_shell', 'box_write_file', 'box_edit_file', 'box_mkdir']);
 const BOX_READ_ONLY_TOOLS = new Set([
   'box_list_files',
   'box_read_file',
@@ -510,13 +635,15 @@ export const KERNEL_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'CreateRoutine',
-    description: 'Create a scheduled cron or webhook routine for this agent.',
+    description:
+      'Create a scheduled cron or webhook routine for this agent. Cron schedules default to the user configured timeZone unless timeZone is specified.',
     parameters: {
       type: 'object',
       properties: {
         name: { type: 'string' },
         triggerType: { type: 'string', enum: ['cron', 'webhook'] },
         cron: { type: 'string' },
+        timeZone: { type: 'string', description: 'Optional IANA time zone (e.g. Asia/Shanghai, UTC).' },
         prompt: { type: 'string' },
         enabled: { type: 'boolean' },
       },
@@ -533,6 +660,7 @@ export const KERNEL_TOOL_SPECS: ToolSpec[] = [
         name: { type: 'string' },
         triggerType: { type: 'string', enum: ['cron', 'webhook'] },
         cron: { type: 'string' },
+        timeZone: { type: 'string', description: 'Optional IANA time zone (e.g. Asia/Shanghai, UTC).' },
         prompt: { type: 'string' },
         enabled: { type: 'boolean' },
       },
@@ -1708,9 +1836,9 @@ export interface ToolRunnerHooks {
   };
   runSubagentFn?: RunSubagentFn;
   spawnBackgroundSubagentFn?: SpawnBackgroundSubagentFn;
-  awaitSubagentFn?: (subagentId: string, timeoutMs?: number) => Promise<unknown>;
-  steerSubagentFn?: (subagentId: string, message: string) => { ok: boolean; queued: boolean; reason?: string };
-  stopSubagentFn?: (subagentId: string, reason?: string) => boolean;
+  awaitSubagentFn?: (subagentId: string, timeoutMs?: number, parentAgentId?: string) => Promise<unknown>;
+  steerSubagentFn?: (subagentId: string, message: string, parentAgentId?: string) => { ok: boolean; queued: boolean; reason?: string };
+  stopSubagentFn?: (subagentId: string, reason?: string, parentAgentId?: string) => boolean;
   listSubagentsFn?: (parentAgentId: string) => unknown[];
   onTasksChanged?: (agentId: string) => void;
   onSkillReview?: (agentId: string, reviewId: string) => void;
@@ -1806,8 +1934,8 @@ export function buildActionSignature(toolName: string, args: Record<string, unkn
       path: args.path,
     });
   }
-  if (toolName === 'box_exec') {
-    return `box_exec:${extractCommandBinary(String(args.command ?? ''))}`;
+  if (toolName === 'box_exec' || toolName === 'await_shell') {
+    return `${toolName}:${extractCommandBinary(String(args.command ?? ''))}`;
   }
   if (toolName === 'box_gui_action') {
     return `box_gui_action:${String(args.action ?? 'default')}`;
@@ -1853,9 +1981,12 @@ export class ToolRunner {
     this.hooks = { ...this.hooks, ...hooks };
   }
 
-  getToolsForAgent(agentId: string): ToolSpec[] {
-    const excludeDemo = process.env.ROKBOT_DEMO_LLM === '0';
-    const boxDisabled = this.boxManager.isBoxDisabledForAgent(agentId);
+  getToolsForAgent(agentId: string, opts?: { conversationAgentId?: string; userId?: string }): ToolSpec[] {
+    const excludeDemo = process.env.ROKBOT_DEMO_LLM === '0' || this.hooks.isDemoLlmMode?.() === false;
+    const caps = this.boxManager.resolveExecutionCapabilitiesForAgent(
+      opts?.conversationAgentId ?? agentId,
+      opts?.userId,
+    );
     const botPerms = this.connectors?.getBotToolPermissions(agentId);
     const oasisEnabled = isOasisAvailable();
     const OASIS_TOOL_NAMES = new Set(['oasis_browse', 'oasis_act', 'oasis_print_pdf', 'oasis_render_png']);
@@ -1864,12 +1995,16 @@ export class ToolRunner {
         ? KERNEL_TOOL_SPECS.filter((s) => !DEMO_ONLY_TOOL_NAMES.has(s.name))
         : [...KERNEL_TOOL_SPECS]
     )
-      .filter((s) => !(boxDisabled && BOX_DISABLED_TOOLS.has(s.name)))
+      .filter((s) => !(caps.boxMode === 'none' && BOX_DISABLED_TOOLS.has(s.name)))
+      .filter((s) => !(!caps.hasBoxBrowser && BOX_BROWSER_TOOLS.has(s.name)))
+      .filter((s) => !(!caps.hasGui && BOX_GUI_TOOLS.has(s.name)))
+      .filter((s) => !(!caps.hasVnc && BOX_VNC_TOOLS.has(s.name)))
       .filter((s) => oasisEnabled || !OASIS_TOOL_NAMES.has(s.name))
-      .filter((s) => botPerms?.tools[s.name] !== 'deny');
+      .filter((s) => botPerms?.tools[s.name] !== 'deny')
+      .map((s) => adaptToolSpecForExecutionEnv(s, caps));
     const seen = new Set(specs.map((s) => s.name));
 
-    if (!this.cuaRelay || this.cuaRelay.isCuaPluginEnabled()) {
+    if (this.cuaRelay && this.cuaRelay.isCuaPluginEnabled()) {
       for (const spec of CUA_KERNEL_TOOL_SPECS) {
         if (botPerms?.tools[spec.name] === 'deny') continue;
         if (!seen.has(spec.name)) {
@@ -2087,7 +2222,10 @@ export class ToolRunner {
         };
       }
       const auto = settings.autoReviewInstructions;
-      const cmdStr = toolName === 'box_exec' ? String(args.command ?? '') : `${toolName} ${JSON.stringify(args)}`;
+      const cmdStr =
+        toolName === 'box_exec' || toolName === 'await_shell'
+          ? String(args.command ?? '')
+          : `${toolName} ${JSON.stringify(args)}`;
       if (auto?.isEnabled) {
         const blockList = Array.isArray(auto.blockInstructions) ? auto.blockInstructions : [];
         const allowList = Array.isArray(auto.allowInstructions) ? auto.allowInstructions : [];
@@ -2199,7 +2337,12 @@ export class ToolRunner {
   ): NonNullable<ToolExecutionResult['imageAttachment']> {
     const attDir = path.join(this.db.agentsDir, agentId, 'attachments');
     fs.mkdirSync(attDir, { recursive: true });
-    const storedName = `${Date.now()}-${uuid().slice(0, 8)}-${fileName}`;
+    const safeName =
+      path
+        .basename(fileName)
+        .replace(/[^A-Za-z0-9._\-\u4e00-\u9fff]+/g, '_')
+        .slice(0, 80) || 'image.png';
+    const storedName = `${Date.now()}-${uuid().slice(0, 8)}-${safeName}`;
     const absPath = path.join(attDir, storedName);
     fs.writeFileSync(absPath, buf);
 
@@ -2664,12 +2807,15 @@ export class ToolRunner {
       let bytes: Buffer | null = null;
       const agentRoot = path.resolve(this.db.agentsDir, convId);
       const resolvedLocal = path.resolve(rawPath);
-      if (
-        fs.existsSync(resolvedLocal) &&
-        resolvedLocal.startsWith((fs.existsSync(agentRoot) ? fs.realpathSync(agentRoot) : agentRoot) + path.sep)
-      ) {
-        bytes = fs.readFileSync(fs.realpathSync(resolvedLocal));
-      } else {
+      if (fs.existsSync(resolvedLocal)) {
+        const lst = fs.lstatSync(resolvedLocal);
+        const realRoot = fs.existsSync(agentRoot) ? fs.realpathSync(agentRoot) : agentRoot;
+        const realLocal = !lst.isSymbolicLink() && lst.isFile() ? fs.realpathSync(resolvedLocal) : '';
+        if (realLocal && realLocal.startsWith(realRoot + path.sep)) {
+          bytes = fs.readFileSync(realLocal);
+        }
+      }
+      if (!bytes) {
         const readAvatar = await this.withBoxClientRetry(convId, userId, (client) =>
           client.readFileChunk(rawPath, 0, MAX_AVATAR_BYTES + 1),
         );
@@ -2727,7 +2873,7 @@ export class ToolRunner {
     }
 
     if (toolName === 'DeleteSkill') {
-      const skillId = String(args.id ?? '').trim();
+      const skillId = String(args.id ?? args.skillId ?? '').trim();
       if (!skillId) return { output: { error: 'id is required' }, isError: true };
       const info = this.db.db
         .prepare('DELETE FROM skills WHERE id = ? AND agent_id = ?')
@@ -2923,7 +3069,7 @@ export class ToolRunner {
       if (!this.hooks.scheduler) {
         return { output: { error: 'Scheduler not configured' }, isError: true };
       }
-      const deleted = this.hooks.scheduler.deleteAutomation(convId, id);
+      const deleted = this.hooks.scheduler.deleteAutomation(agentId, id);
       return { output: { ok: deleted, deleted, id }, isError: !deleted };
     }
 
@@ -2933,15 +3079,15 @@ export class ToolRunner {
       if (!this.hooks.scheduler) {
         return { output: { error: 'Scheduler not configured' }, isError: true };
       }
-      const updated = this.hooks.scheduler.updateAutomation(convId, id, { enabled: Boolean(args.enabled) });
+      const updated = this.hooks.scheduler.updateAutomation(agentId, id, { enabled: Boolean(args.enabled) });
       return { output: { ok: true, routine: updated } };
     }
 
     if (toolName === 'InspectRoutineSchedule') {
       const targetId = typeof args.id === 'string' && args.id.trim() ? args.id.trim() : '';
       const list = this.hooks.scheduler
-        ? this.hooks.scheduler.listForAgent(convId)
-        : (this.db.db.prepare('SELECT * FROM automations WHERE agent_id = ?').all(convId) as Array<Record<string, unknown>>);
+        ? this.hooks.scheduler.listForAgent(agentId)
+        : (this.db.db.prepare('SELECT * FROM automations WHERE agent_id = ?').all(agentId) as Array<Record<string, unknown>>);
       const filtered = targetId
         ? list.filter((r) => String((r as { id?: unknown }).id ?? '') === targetId)
         : list;
@@ -2990,9 +3136,9 @@ export class ToolRunner {
 
     if (toolName === 'ListRoutines' || toolName === 'list_routines') {
       if (this.hooks.scheduler) {
-        return { output: { routines: this.hooks.scheduler.listForAgent(convId) } };
+        return { output: { routines: this.hooks.scheduler.listForAgent(agentId) } };
       }
-      const rows = this.db.db.prepare('SELECT * FROM automations WHERE agent_id = ?').all(convId);
+      const rows = this.db.db.prepare('SELECT * FROM automations WHERE agent_id = ?').all(agentId);
       return { output: { routines: rows } };
     }
 
@@ -3001,6 +3147,13 @@ export class ToolRunner {
       const triggerType = args.triggerType === 'webhook' ? 'webhook' : 'cron';
       const cron = triggerType === 'webhook' ? '' : String(args.cron ?? '').trim();
       const prompt = String(args.prompt ?? '').trim();
+      const explicitTimeZone =
+        typeof args.timeZone === 'string' && args.timeZone.trim() ? args.timeZone.trim() : undefined;
+      const defaultTimeZone =
+        this.db.getHostSettings(userId).userTimeZone?.trim() ||
+        Intl.DateTimeFormat().resolvedOptions().timeZone ||
+        undefined;
+      const timeZone = triggerType === 'cron' ? (explicitTimeZone ?? defaultTimeZone) : explicitTimeZone;
       if (triggerType === 'cron' && (!cron || !isValidCron(cron))) {
         return { output: { error: 'invalid cron expression' }, isError: true };
       }
@@ -3012,6 +3165,7 @@ export class ToolRunner {
           name,
           triggerType,
           cron,
+          timeZone,
           prompt,
           enabled: args.enabled !== false,
         });
@@ -3029,6 +3183,8 @@ export class ToolRunner {
       const triggerType =
         args.triggerType === 'webhook' || args.triggerType === 'cron' ? args.triggerType : undefined;
       const cron = typeof args.cron === 'string' ? args.cron : undefined;
+      const timeZone =
+        typeof args.timeZone === 'string' && args.timeZone.trim() ? args.timeZone.trim() : undefined;
       if (triggerType !== 'webhook' && cron && !isValidCron(cron)) {
         return { output: { error: 'invalid cron expression' }, isError: true };
       }
@@ -3036,6 +3192,7 @@ export class ToolRunner {
         name: typeof args.name === 'string' ? args.name : undefined,
         triggerType,
         cron,
+        timeZone,
         prompt: typeof args.prompt === 'string' ? args.prompt : undefined,
         enabled: typeof args.enabled === 'boolean' ? args.enabled : undefined,
       });
@@ -3634,7 +3791,7 @@ export class ToolRunner {
       const allowedRoots = [
         fs.existsSync(agentRoot) ? fs.realpathSync(agentRoot) : agentRoot,
         fs.existsSync(userMemRoot) ? fs.realpathSync(userMemRoot) : userMemRoot,
-        path.resolve(this.db.userMemoryDir),
+        fs.existsSync(this.db.userMemoryDir) ? fs.realpathSync(this.db.userMemoryDir) : path.resolve(this.db.userMemoryDir),
       ];
       if (!fs.existsSync(resolved)) {
         return { output: { error: 'host file not found' }, isError: true };
@@ -3647,22 +3804,38 @@ export class ToolRunner {
       if (!allowedRoots.some((root) => realResolved.startsWith(root + path.sep) || realResolved === root)) {
         return { output: { error: 'hostPath outside allowed agent/memory directories' }, isError: true };
       }
-      const buf = fs.readFileSync(resolved);
+      const buf = fs.readFileSync(realResolved);
       const base = path.basename(resolved);
       const boxPath =
         typeof args.boxPath === 'string' && args.boxPath.trim()
           ? args.boxPath.trim()
           : `/workspace/${base}`;
-      const writeRes = await this.withBoxClientRetry(convId, userId, (client) =>
-        client.writeFileChunk({
-          path: boxPath,
-          offset: 0,
-          data: buf.toString('base64'),
-          truncate: true,
-          mkdirs: true,
-          final: true,
-        }),
-      );
+      const CHUNK_SIZE = 4 * 1024 * 1024;
+      const writeRes = await this.withBoxClientRetry(convId, userId, async (client) => {
+        let last: unknown = null;
+        if (buf.length === 0) {
+          return client.writeFileChunk({
+            path: boxPath,
+            offset: 0,
+            data: '',
+            truncate: true,
+            mkdirs: true,
+            final: true,
+          });
+        }
+        for (let offset = 0; offset < buf.length; offset += CHUNK_SIZE) {
+          const end = Math.min(buf.length, offset + CHUNK_SIZE);
+          last = await client.writeFileChunk({
+            path: boxPath,
+            offset,
+            data: buf.subarray(offset, end).toString('base64'),
+            truncate: offset === 0,
+            mkdirs: offset === 0,
+            final: end >= buf.length,
+          });
+        }
+        return last;
+      });
       if (writeRes.missing) {
         return { output: { error: 'Cloud computer box is unavailable' }, isError: true };
       }
@@ -3826,8 +3999,12 @@ export class ToolRunner {
       }
       const explicitSkillId = typeof args.skillId === 'string' && args.skillId.trim() ? args.skillId.trim() : null;
       const existing = explicitSkillId
-        ? (this.db.db.prepare('SELECT id, description, content FROM skills WHERE id = ?').get(explicitSkillId) as Record<string, unknown> | undefined)
-        : (this.db.db.prepare('SELECT id, description, content FROM skills WHERE agent_id = ? AND name = ?').get(convId, skillName) as Record<string, unknown> | undefined);
+        ? (this.db.db
+            .prepare('SELECT id, description, content FROM skills WHERE id = ? AND agent_id = ?')
+            .get(explicitSkillId, agentId) as Record<string, unknown> | undefined)
+        : (this.db.db
+            .prepare('SELECT id, description, content FROM skills WHERE agent_id = ? AND name = ?')
+            .get(agentId, skillName) as Record<string, unknown> | undefined);
       const reviewId = `srev-${uuid().slice(0, 12)}`;
       const now = Date.now();
       this.db.db
@@ -3838,7 +4015,7 @@ export class ToolRunner {
         .run(
           reviewId,
           existing ? String(existing.id) : null,
-          convId,
+          agentId,
           skillName,
           typeof args.description === 'string' ? args.description : existing ? String(existing.description ?? '') : '',
           proposedContent,
@@ -3846,7 +4023,7 @@ export class ToolRunner {
           typeof args.reason === 'string' ? args.reason : '',
           now,
         );
-      this.hooks.onSkillReview?.(convId, reviewId);
+      this.hooks.onSkillReview?.(agentId, reviewId);
       return {
         output: { ok: true, queued: true, reviewId, skillName, status: 'pending' },
       };
@@ -3931,13 +4108,35 @@ export class ToolRunner {
     }
 
     if (toolName === 'load_skill') {
-      const skillId = typeof args.skillId === 'string' ? args.skillId.trim() : '';
+      const skillId = typeof (args.skillId ?? args.id) === 'string' ? String(args.skillId ?? args.id).trim() : '';
       const name = typeof args.name === 'string' ? args.name.trim() : '';
-      const row = (
-        skillId
-          ? this.db.db.prepare('SELECT id, name, description, content FROM skills WHERE id = ?').get(skillId)
-          : this.db.db.prepare('SELECT id, name, description, content FROM skills WHERE LOWER(name) = LOWER(?)').get(name)
-      ) as { id: string; name: string; description: string; content: string } | undefined;
+      if (!skillId && !name) return { output: { error: 'skillId or name is required' }, isError: true };
+      type SkillRow = { id: string; name: string; description: string; content: string };
+      let row: SkillRow | undefined;
+      if (skillId) {
+        row = this.db.db
+          .prepare(
+            `SELECT id, name, description, content FROM skills
+             WHERE (agent_id = ? OR (agent_id IS NULL AND published = 1))
+               AND (id = ? OR LOWER(name) = LOWER(?))
+             ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END,
+                      CASE WHEN agent_id = ? THEN 0 ELSE 1 END
+             LIMIT 1`,
+          )
+          .get(agentId, skillId, skillId, skillId, agentId) as SkillRow | undefined;
+      }
+      if (!row && name) {
+        row = this.db.db
+          .prepare(
+            `SELECT id, name, description, content FROM skills
+             WHERE (agent_id = ? OR (agent_id IS NULL AND published = 1))
+               AND (LOWER(name) = LOWER(?) OR id = ?)
+             ORDER BY CASE WHEN LOWER(name) = LOWER(?) THEN 0 ELSE 1 END,
+                      CASE WHEN agent_id = ? THEN 0 ELSE 1 END
+             LIMIT 1`,
+          )
+          .get(agentId, name, name, name, agentId) as SkillRow | undefined;
+      }
       if (!row) return { output: { error: 'skill not found' }, isError: true };
       return { output: { ok: true, id: row.id, name: row.name, description: row.description, content: row.content } };
     }
@@ -4152,10 +4351,12 @@ export class ToolRunner {
       const content = String(args.content ?? '');
       const docId = typeof args.docId === 'string' && args.docId.trim() ? args.docId.trim() : undefined;
       const format = typeof args.format === 'string' ? args.format : 'markdown';
-      const saved = docId
-        ? this.db.updateLibraryDoc(docId, { title, content, format }) ??
-          this.db.createLibraryDoc({ agentId: convId, userId, title, content, format })
-        : this.db.createLibraryDoc({ agentId: convId, userId, title, content, format });
+      const existing = docId ? this.db.getLibraryDoc(docId) : null;
+      const saved =
+        existing && existing.agentId === convId
+          ? this.db.updateLibraryDoc(existing.id, { title, content, format }) ??
+            this.db.createLibraryDoc({ agentId: convId, userId, title, content, format })
+          : this.db.createLibraryDoc({ agentId: convId, userId, title, content, format });
       return { output: { ok: true, doc: saved } };
     }
 
@@ -4200,9 +4401,17 @@ export class ToolRunner {
     if (toolName === 'search_transcripts') {
       const query = String(args.query ?? '').trim();
       const targetAgentId = typeof args.agentId === 'string' && args.agentId ? args.agentId : undefined;
-      const agents = targetAgentId
-        ? [this.db.getAgentRecord(targetAgentId)].filter((a): a is NonNullable<typeof a> => Boolean(a))
-        : this.db.listAgentRecordsForUser(userId, 'member');
+      const userRole = this.db.getUserById(userId)?.role ?? 'member';
+      let agents: NonNullable<ReturnType<typeof this.db.getAgentRecord>>[];
+      if (targetAgentId) {
+        if (!this.db.canUserAccessAgent(userId, userRole, targetAgentId)) {
+          return { output: { error: 'agent not found or inaccessible' }, isError: true };
+        }
+        const rec = this.db.getAgentRecord(targetAgentId);
+        agents = rec ? [rec] : [];
+      } else {
+        agents = this.db.listAgentRecordsForUser(userId, userRole);
+      }
       const res = this.db.searchTranscriptEntries({
         agents,
         query,
@@ -4251,7 +4460,7 @@ export class ToolRunner {
       if (!subagentId) return { output: { error: 'subagentId required' }, isError: true };
       if (!this.hooks.awaitSubagentFn) return { output: { error: 'Subagent runtime unavailable' }, isError: true };
       const timeoutMs = typeof args.timeoutMs === 'number' && Number.isFinite(args.timeoutMs) ? args.timeoutMs : undefined;
-      const outcome = await this.hooks.awaitSubagentFn(subagentId, timeoutMs);
+      const outcome = await this.hooks.awaitSubagentFn(subagentId, timeoutMs, agentId);
       if (outcome === null) {
         return { output: { ok: false, subagentId, status: 'unknown_or_timeout' }, isError: false };
       }
@@ -4263,7 +4472,7 @@ export class ToolRunner {
       const message = String(args.message ?? '').trim();
       if (!subagentId || !message) return { output: { error: 'subagentId and message required' }, isError: true };
       if (!this.hooks.steerSubagentFn) return { output: { error: 'Subagent runtime unavailable' }, isError: true };
-      const res = this.hooks.steerSubagentFn(subagentId, message);
+      const res = this.hooks.steerSubagentFn(subagentId, message, agentId);
       return { output: res, isError: !res.ok };
     }
 
@@ -4272,7 +4481,7 @@ export class ToolRunner {
       if (!subagentId) return { output: { error: 'subagentId required' }, isError: true };
       if (!this.hooks.stopSubagentFn) return { output: { error: 'Subagent runtime unavailable' }, isError: true };
       const reason = typeof args.reason === 'string' && args.reason.trim() ? args.reason.trim() : undefined;
-      const stopped = this.hooks.stopSubagentFn(subagentId, reason);
+      const stopped = this.hooks.stopSubagentFn(subagentId, reason, agentId);
       return { output: { ok: stopped, subagentId, status: stopped ? 'aborted' : 'not-running' } };
     }
 
@@ -4314,11 +4523,11 @@ export class ToolRunner {
       const now = Date.now();
       this.db.db
         .prepare(
-          `INSERT INTO proactive_configs (agent_id, enabled, cooldown_minutes, prompt_hint, updated_at_ms)
+          `INSERT INTO proactive_configs (agent_id, enabled, cooldown_minutes, custom_hint, updated_at_ms)
            VALUES (?, ?, 60, ?, ?)
            ON CONFLICT(agent_id) DO UPDATE SET
              enabled = excluded.enabled,
-             prompt_hint = excluded.prompt_hint,
+             custom_hint = excluded.custom_hint,
              updated_at_ms = excluded.updated_at_ms`,
         )
         .run(convId, enabled ? 1 : 0, promptHint, now);
@@ -4542,6 +4751,12 @@ export class ToolRunner {
               return { output: { error: 'path and non-empty oldString are required' }, isError: true };
             }
             const readRes = await client.readFileChunk(filePath, 0, 4 * 1024 * 1024);
+            if (!readRes.eof) {
+              return {
+                output: { error: `File exceeds 4 MiB edit limit (${readRes.size ?? 'unknown'} bytes): ${filePath}` },
+                isError: true,
+              };
+            }
             const original = Buffer.from(readRes.data, 'base64').toString('utf8');
             const occurrences = original.split(oldString).length - 1;
             if (occurrences === 0) {
@@ -4575,7 +4790,9 @@ export class ToolRunner {
 
           if (toolName === 'box_glob') {
             const pattern = String(args.pattern ?? '').trim();
-            const basePath = String(args.path ?? '/workspace').trim() || '/workspace';
+            const rawBasePath = String(args.path ?? '/workspace').trim() || '/workspace';
+            const basePath =
+              client instanceof HostLocalBoxClient ? client.resolvePath(rawBasePath) : rawBasePath;
             const maxResults =
               typeof args.maxResults === 'number' ? Math.max(1, Math.min(500, Math.floor(args.maxResults))) : 100;
             if (!pattern) return { output: { error: 'pattern is required' }, isError: true };
@@ -4600,7 +4817,9 @@ export class ToolRunner {
 
           if (toolName === 'box_grep') {
             const pattern = String(args.pattern ?? '');
-            const searchPath = String(args.path ?? '/workspace').trim() || '/workspace';
+            const rawSearchPath = String(args.path ?? '/workspace').trim() || '/workspace';
+            const searchPath =
+              client instanceof HostLocalBoxClient ? client.resolvePath(rawSearchPath) : rawSearchPath;
             const glob = typeof args.glob === 'string' && args.glob.trim() ? args.glob.trim() : '';
             const caseInsensitive = args.caseInsensitive === true;
             const maxResults =
@@ -4714,7 +4933,8 @@ export class ToolRunner {
       const action = this.normalizeCuaAction(toolName);
       const computerId = typeof args.computerId === 'string' && args.computerId ? args.computerId : 'local';
       const timeoutMs = typeof args.timeoutMs === 'number' ? args.timeoutMs : 15_000;
-      const result = await this.cuaRelay.dispatchCommand(computerId, action, args, timeoutMs);
+      const userRole = this.db.getUserById(userId)?.role ?? 'member';
+      const result = await this.cuaRelay.dispatchCommand(computerId, action, args, timeoutMs, { userId, role: userRole });
 
       if (result.screenshotBase64) {
         const buf = Buffer.from(result.screenshotBase64, 'base64');
@@ -4757,12 +4977,20 @@ export class ToolRunner {
               : undefined;
         if (!md && !docJson && typeof args.canvasId === 'string' && args.canvasId.trim()) {
           const cRow = this.db.db
-            .prepare('SELECT title, content FROM canvases WHERE id = ?')
-            .get(args.canvasId.trim()) as { title?: string; content?: string } | undefined;
+            .prepare('SELECT title, html, source_tsx FROM canvases WHERE id = ? AND agent_id = ?')
+            .get(args.canvasId.trim(), convId) as { title?: string; html?: string; source_tsx?: string } | undefined;
           if (!cRow) {
             return { output: { ok: false, error: `Canvas not found: ${args.canvasId}` }, isError: true };
           }
-          md = `# ${cRow.title ?? 'Document'}\n\n${cRow.content ?? ''}`;
+          const bodyText = cRow.html
+            ? cRow.html
+                .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+                .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+                .replace(/<[^>]+>/g, ' ')
+                .replace(/\s+/g, ' ')
+                .trim()
+            : String(cRow.source_tsx ?? '');
+          md = `# ${cRow.title ?? 'Document'}\n\n${bodyText}`;
         }
         const title = typeof args.title === 'string' && args.title.trim() ? args.title.trim() : undefined;
         const preset =
@@ -4779,9 +5007,10 @@ export class ToolRunner {
             : undefined;
         const rawName =
           typeof args.fileName === 'string' && args.fileName.trim()
-            ? args.fileName.trim()
+            ? path.basename(args.fileName.trim()).replace(/[^A-Za-z0-9._\-\u4e00-\u9fff]+/g, '_').slice(0, 80)
             : `${(title || 'document').replace(/[^A-Za-z0-9._\-\u4e00-\u9fff]+/g, '_').slice(0, 60)}.pdf`;
-        const safeName = rawName.toLowerCase().endsWith('.pdf') ? rawName : `${rawName}.pdf`;
+        const safeBase = rawName || 'document.pdf';
+        const safeName = safeBase.toLowerCase().endsWith('.pdf') ? safeBase : `${safeBase}.pdf`;
         const attDir = path.join(this.db.agentsDir, convId, 'attachments');
         const absPath = path.join(attDir, `${Date.now()}-${uuid().slice(0, 8)}-${safeName}`);
 
@@ -4846,12 +5075,12 @@ export class ToolRunner {
         const nextArgs: Record<string, unknown> = { ...args };
         if (typeof nextArgs.canvasId === 'string' && nextArgs.canvasId.trim() && !nextArgs.html && !nextArgs.url) {
           const cRow = this.db.db
-            .prepare('SELECT title, content, compiled_html FROM canvases WHERE id = ?')
-            .get(nextArgs.canvasId.trim()) as { title?: string; content?: string; compiled_html?: string } | undefined;
+            .prepare('SELECT title, html, source_tsx FROM canvases WHERE id = ? AND agent_id = ?')
+            .get(nextArgs.canvasId.trim(), convId) as { title?: string; html?: string; source_tsx?: string } | undefined;
           if (!cRow) {
             return { output: { ok: false, error: `Canvas not found: ${nextArgs.canvasId}` }, isError: true };
           }
-          nextArgs.html = cRow.compiled_html || cRow.content || '';
+          nextArgs.html = cRow.html || '';
           if (!nextArgs.title && cRow.title) nextArgs.title = cRow.title;
         }
         const fetchImpl = this.hooks.fetchImpl;
@@ -4871,9 +5100,10 @@ export class ToolRunner {
           const pdfBuf = Buffer.from(res.output.pdfBase64, 'base64');
           const rawName =
             typeof args.fileName === 'string' && args.fileName.trim()
-              ? args.fileName.trim()
+              ? path.basename(args.fileName.trim()).replace(/[^A-Za-z0-9._\-\u4e00-\u9fff]+/g, '_').slice(0, 80)
               : `${String(res.output.title || args.title || 'oasis-page').replace(/[^A-Za-z0-9._\-\u4e00-\u9fff]+/g, '_').slice(0, 60)}.pdf`;
-          const safeName = rawName.toLowerCase().endsWith('.pdf') ? rawName : `${rawName}.pdf`;
+          const safeBase = rawName || 'oasis-page.pdf';
+          const safeName = safeBase.toLowerCase().endsWith('.pdf') ? safeBase : `${safeBase}.pdf`;
           const attDir = path.join(this.db.agentsDir, convId, 'attachments');
           fs.mkdirSync(attDir, { recursive: true });
           const absPath = path.join(attDir, `${Date.now()}-${uuid().slice(0, 8)}-${safeName}`);
@@ -4897,9 +5127,10 @@ export class ToolRunner {
         const pngBuf = Buffer.from(res.output.pngBase64, 'base64');
         const rawName =
           typeof args.fileName === 'string' && args.fileName.trim()
-            ? args.fileName.trim()
+            ? path.basename(args.fileName.trim()).replace(/[^A-Za-z0-9._\-\u4e00-\u9fff]+/g, '_').slice(0, 80)
             : `oasis-render-${Date.now()}.png`;
-        const safeName = rawName.toLowerCase().endsWith('.png') ? rawName : `${rawName}.png`;
+        const safeBase = rawName || `oasis-render-${Date.now()}.png`;
+        const safeName = safeBase.toLowerCase().endsWith('.png') ? safeBase : `${safeBase}.png`;
         const dims = readImageDimensions(pngBuf);
         const caption = typeof args.caption === 'string' && args.caption.trim() ? args.caption.trim() : undefined;
         const att = this.saveImageAttachment(convId, userId, safeName, pngBuf, 'image/png', dims?.width ?? 0, dims?.height ?? 0, caption);
@@ -4921,6 +5152,17 @@ export class ToolRunner {
       toolName === 'box_browser_tabs' ||
       toolName === 'box_browser_console'
     ) {
+      const resolvedBrowserBox = this.boxManager.resolveBoxForAgent(convId, userId);
+      if (resolvedBrowserBox.kind === 'host') {
+        return {
+          output: {
+            error:
+              'E_NO_BOX_BROWSER: box_browser_* requires a container Box with built-in Chromium CDP (unavailable in boxMode=host). Use WebSearch, WebFetch, Oasis, or paired Desktop CUA instead.',
+            code: 'E_NO_BOX_BROWSER',
+          },
+          isError: true,
+        };
+      }
       if (toolName === 'box_browser_navigate' && String(args.action ?? 'goto').toLowerCase() === 'goto') {
         try {
           validateBrowserUrl(String(args.url ?? ''));
@@ -4966,7 +5208,65 @@ export class ToolRunner {
 
     const pluginEngine = getPluginEngine(this.db);
     if (pluginEngine.findEnabledTool(toolName)) {
-      return await pluginEngine.executeTool(agentId, userId, toolName, args);
+      return await pluginEngine.executeTool(agentId, userId, toolName, args, {
+        conversationAgentId: convId,
+        readBoxFile: async (boxPath: string, maxBytes: number) => {
+          const resolvedBox = this.boxManager.resolveBoxForAgent(convId, userId);
+          if (resolvedBox.kind === 'none') {
+            return { ok: false, error: BOX_DISABLED_MSG };
+          }
+          if (resolvedBox.kind === 'unavailable') {
+            return {
+              ok: false,
+              error: resolvedBox.reason ?? 'Bound box is unavailable',
+              code: resolvedBox.errorCode,
+            };
+          }
+          try {
+            const readRes = await this.withBoxClientRetry(convId, userId, async (client) => {
+              const chunks: Buffer[] = [];
+              let offset = 0;
+              let totalRead = 0;
+              const maxPages = Math.ceil((maxBytes + 1) / 1048576) + 2;
+              for (let page = 0; page < maxPages; page++) {
+                const res = await client.readFileChunk(boxPath, offset, 1048576);
+                const chunk = Buffer.from(res.data ?? '', 'base64');
+                if (chunk.length > 0) {
+                  totalRead += chunk.length;
+                  if (totalRead > maxBytes) {
+                    return { tooLarge: true as const, totalRead };
+                  }
+                  chunks.push(chunk);
+                  offset += chunk.length;
+                }
+                if (res.eof || chunk.length === 0 || (res.size > 0 && offset >= res.size)) {
+                  break;
+                }
+              }
+              return { tooLarge: false as const, buf: Buffer.concat(chunks) };
+            });
+            if (readRes.missing) {
+              return { ok: false, error: BOX_UNCONFIGURED_MSG };
+            }
+            if (readRes.value.tooLarge) {
+              return {
+                ok: false,
+                error: `file exceeds ${Math.round(maxBytes / (1024 * 1024))} MiB limit (${(readRes.value.totalRead / (1024 * 1024)).toFixed(2)} MiB)`,
+              };
+            }
+            return {
+              ok: true,
+              bytes: readRes.value.buf,
+              fileName: path.posix.basename(boxPath.replace(/\\/g, '/')) || 'image',
+            };
+          } catch (err) {
+            return {
+              ok: false,
+              error: err instanceof Error ? err.message : String(err),
+            };
+          }
+        },
+      });
     }
 
     return { output: { error: `Unknown tool: ${toolName}` }, isError: true };

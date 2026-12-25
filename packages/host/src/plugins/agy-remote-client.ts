@@ -2,9 +2,124 @@ import http from 'node:http';
 import https from 'node:https';
 
 export const DEFAULT_AGY_MOUNT_PREFIX = '/plugins/agy-remote';
+export const AGY_MAX_IMAGES_PER_MESSAGE = 8;
+export const AGY_MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+export const AGY_MAX_TOTAL_IMAGE_BYTES = 20 * 1024 * 1024;
+export const AGY_SUPPORTED_IMAGE_MIMES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif',
+  'image/svg+xml',
+]);
+
 const PROBE_TIMEOUT_MS = 1_500;
 const RPC_TIMEOUT_MS = 8_000;
+const MEDIA_RPC_TIMEOUT_MS = 30_000;
 const SYSTEM_PROJECT_IDS = new Set(['default-cli-project', 'outside-of-project']);
+
+export interface AgyImageMediaInput {
+  mimeType: string;
+  dataBase64: string;
+  fileName?: string;
+  sizeBytes?: number;
+}
+
+export function sniffAgyImageMime(buf: Buffer): string | null {
+  if (!buf || buf.length < 4) return null;
+  if (
+    buf.length >= 8 &&
+    buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47 &&
+    buf[4] === 0x0d && buf[5] === 0x0a && buf[6] === 0x1a && buf[7] === 0x0a
+  ) {
+    return 'image/png';
+  }
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return 'image/jpeg';
+  }
+  if (
+    buf.length >= 6 &&
+    buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x38 &&
+    (buf[4] === 0x37 || buf[4] === 0x39) && buf[5] === 0x61
+  ) {
+    return 'image/gif';
+  }
+  if (
+    buf.length >= 12 &&
+    buf.toString('ascii', 0, 4) === 'RIFF' &&
+    buf.toString('ascii', 8, 12) === 'WEBP'
+  ) {
+    return 'image/webp';
+  }
+  const head = buf.subarray(0, Math.min(buf.length, 512)).toString('utf8').trimStart().toLowerCase();
+  if (head.startsWith('<svg') || (head.startsWith('<?xml') && head.includes('<svg'))) {
+    return 'image/svg+xml';
+  }
+  return null;
+}
+
+export function detectAgyImageMime(buf: Buffer, fileNameOrPath?: string): { ok: true; mimeType: string } | { ok: false; error: string } {
+  const sniffed = sniffAgyImageMime(buf);
+  if (sniffed && AGY_SUPPORTED_IMAGE_MIMES.has(sniffed)) {
+    return { ok: true, mimeType: sniffed };
+  }
+  const label = fileNameOrPath ? `"${fileNameOrPath}"` : 'image';
+  const extMatch = typeof fileNameOrPath === 'string' ? /\.([a-z0-9]+)$/i.exec(fileNameOrPath.trim()) : null;
+  const extNote = extMatch?.[1] ? ` (extension .${extMatch[1].toLowerCase()})` : '';
+  return {
+    ok: false,
+    error: `Unsupported or invalid image file ${label}${extNote}: supported formats are PNG, JPEG, WebP, GIF, and SVG`,
+  };
+}
+
+export function buildAgyMediaPayload(
+  images: AgyImageMediaInput[] | undefined,
+): Array<{ mimeType: string; inlineData: string; description?: string }> {
+  if (!images || images.length === 0) return [];
+  if (images.length > AGY_MAX_IMAGES_PER_MESSAGE) {
+    throw new Error(
+      `Too many images (${images.length} > max ${AGY_MAX_IMAGES_PER_MESSAGE} per message)`,
+    );
+  }
+  let totalBytes = 0;
+  return images.map((img, idx) => {
+    const rawMime = String(img?.mimeType ?? '').split(';')[0]?.trim().toLowerCase() ?? '';
+    const mimeType = rawMime === 'image/jpg' ? 'image/jpeg' : rawMime;
+    if (!AGY_SUPPORTED_IMAGE_MIMES.has(mimeType)) {
+      throw new Error(
+        `images[${idx}] has unsupported MIME type "${rawMime || 'unknown'}" (supported: PNG, JPEG, WebP, GIF, SVG)`,
+      );
+    }
+    const cleanB64 = String(img?.dataBase64 ?? '').replace(/\s+/g, '');
+    if (!cleanB64) {
+      throw new Error(`images[${idx}] has empty base64 image data`);
+    }
+    const approxBytes =
+      typeof img.sizeBytes === 'number' && Number.isFinite(img.sizeBytes) && img.sizeBytes > 0
+        ? img.sizeBytes
+        : Buffer.from(cleanB64, 'base64').length;
+    if (approxBytes <= 0) {
+      throw new Error(`images[${idx}] decoded to empty image data`);
+    }
+    if (approxBytes > AGY_MAX_IMAGE_BYTES) {
+      throw new Error(
+        `images[${idx}]${img.fileName ? ` (${img.fileName})` : ''} exceeds ${Math.round(AGY_MAX_IMAGE_BYTES / (1024 * 1024))} MiB per-image limit (${(approxBytes / (1024 * 1024)).toFixed(2)} MiB)`,
+      );
+    }
+    totalBytes += approxBytes;
+    if (totalBytes > AGY_MAX_TOTAL_IMAGE_BYTES) {
+      throw new Error(
+        `Total image size exceeds ${Math.round(AGY_MAX_TOTAL_IMAGE_BYTES / (1024 * 1024))} MiB limit (${(totalBytes / (1024 * 1024)).toFixed(2)} MiB)`,
+      );
+    }
+    const desc = typeof img.fileName === 'string' && img.fileName.trim() ? img.fileName.trim().slice(0, 200) : '';
+    return {
+      mimeType,
+      inlineData: cleanB64,
+      ...(desc ? { description: desc } : {}),
+    };
+  });
+}
 
 const ALLOWED_LAN_HOST_RE =
   /^(?:127\.0\.0\.1|localhost|::1|\[::1\]|host\.docker\.internal|10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}|[a-z0-9][a-z0-9.-]*\.(?:local|lan))$/i;
@@ -95,6 +210,7 @@ export interface AgyConversationMessage {
   stepIndex: number;
   createdAt: string | null;
   text?: string;
+  imageCount?: number;
   tool?: string;
   status?: string;
   summary?: string;
@@ -755,13 +871,24 @@ export async function getAgyConversationDetail(
     if (type === 'CORTEX_STEP_TYPE_USER_INPUT') {
       const ui = step.userInput as Record<string, unknown> | undefined;
       const items = Array.isArray(ui?.items) ? (ui.items as Array<Record<string, unknown>>) : [];
+      const media = Array.isArray(ui?.media) ? (ui.media as Array<Record<string, unknown>>) : [];
       const text = items
         .map((it) => (typeof it?.text === 'string' ? it.text : ''))
         .filter(Boolean)
         .join('\n')
         .trim();
-      if (text) {
-        extracted.push({ role: 'user', stepIndex: i, createdAt, text: clipText(text, safeMaxChars) });
+      const imageLabels = media
+        .map((m) => String(m?.description || m?.displayName || m?.mimeType || 'image').trim())
+        .filter(Boolean);
+      const displayText = text || (imageLabels.length > 0 ? imageLabels.map((l) => `[image: ${l}]`).join(' ') : '');
+      if (displayText) {
+        extracted.push({
+          role: 'user',
+          stepIndex: i,
+          createdAt,
+          text: clipText(displayText, safeMaxChars),
+          ...(media.length > 0 ? { imageCount: media.length } : {}),
+        });
       }
       continue;
     }
@@ -803,6 +930,7 @@ export async function createAgyTask(
   baseUrl: string,
   opts: {
     prompt?: string;
+    images?: AgyImageMediaInput[];
     projectId?: string;
     projectName?: string;
     defaultProjectId?: string;
@@ -819,15 +947,21 @@ export async function createAgyTask(
   projectId: string | null;
   projectName: string | null;
   runState: string;
+  imageCount?: number;
   url: string;
 }> {
   const mountPrefix = opts.mountPrefix ?? DEFAULT_AGY_MOUNT_PREFIX;
   const cleanPrompt = typeof opts.prompt === 'string' ? opts.prompt.trim() : '';
+  const mediaPayload = buildAgyMediaPayload(opts.images);
+  const hasImages = mediaPayload.length > 0;
   const resolvedProjectId = await resolveAgyProjectId(baseUrl, {
     projectId: opts.projectId,
     projectName: opts.projectName,
     defaultProjectId: opts.defaultProjectId,
   });
+  // Antigravity's CreateConversation currently returns 501 for inline media prompt parts.
+  // When images are attached, create the conversation without prompt first, then dispatch
+  // text + inline media via LanguageServerService/SendUserCascadeMessage.
   const body: Record<string, unknown> = {
     ...(resolvedProjectId ? { projectId: resolvedProjectId } : {}),
     ...(typeof opts.environmentId === 'string' && opts.environmentId.trim()
@@ -838,7 +972,7 @@ export async function createAgyTask(
     ...(Array.isArray(opts.tags) && opts.tags.length > 0
       ? { tags: opts.tags.filter((t) => typeof t === 'string' && t.trim()).map((t) => t.trim().slice(0, 32)).slice(0, 16) }
       : {}),
-    ...(cleanPrompt ? { prompt: [{ text: cleanPrompt }] } : {}),
+    ...(!hasImages && cleanPrompt ? { prompt: [{ text: cleanPrompt }] } : {}),
   };
 
   const res = await callConnectRpc(baseUrl, '/product.v1.ConversationService/CreateConversation', body, 15_000);
@@ -847,6 +981,26 @@ export async function createAgyTask(
     : res) as Record<string, unknown>;
   const id = String(conv?.id || '').trim();
   if (!id) throw new Error('Antigravity CreateConversation returned no conversation id');
+
+  if (hasImages) {
+    try {
+      await callConnectRpc(
+        baseUrl,
+        '/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage',
+        {
+          cascadeId: id,
+          items: cleanPrompt ? [{ text: cleanPrompt }] : [],
+          media: mediaPayload,
+        },
+        MEDIA_RPC_TIMEOUT_MS,
+      );
+    } catch (err) {
+      await callConnectRpc(baseUrl, '/product.v1.ConversationService/DeleteConversation', { conversationId: id }, 5_000).catch(
+        () => undefined,
+      );
+      throw err;
+    }
+  }
 
   let projName: string | null = null;
   if (resolvedProjectId) {
@@ -865,7 +1019,8 @@ export async function createAgyTask(
     title: compactSummary(ann.title || opts.title || st.summary || cleanPrompt || '新任务', 100),
     projectId: (typeof meta.projectId === 'string' && meta.projectId) || resolvedProjectId || null,
     projectName: projName,
-    runState: String(st.runState || (cleanPrompt ? 'RUN_STATE_RUNNING' : 'RUN_STATE_IDLE')),
+    runState: hasImages ? 'RUN_STATE_RUNNING' : String(st.runState || (cleanPrompt ? 'RUN_STATE_RUNNING' : 'RUN_STATE_IDLE')),
+    ...(hasImages ? { imageCount: mediaPayload.length } : {}),
     url: `${mountPrefix}/c/${encodeURIComponent(id)}`,
   };
 }
@@ -874,26 +1029,35 @@ export async function sendAgyMessage(
   baseUrl: string,
   opts: {
     conversationId: string;
-    prompt: string;
+    prompt?: string;
+    images?: AgyImageMediaInput[];
     cascadeConfig?: Record<string, unknown>;
     mountPrefix?: string;
   },
-): Promise<{ ok: true; conversationId: string; url: string }> {
+): Promise<{ ok: true; conversationId: string; imageCount?: number; url: string }> {
   const mountPrefix = opts.mountPrefix ?? DEFAULT_AGY_MOUNT_PREFIX;
   const cleanId = String(opts.conversationId || '').trim();
   const cleanPrompt = typeof opts.prompt === 'string' ? opts.prompt.trim() : '';
+  const mediaPayload = buildAgyMediaPayload(opts.images);
   if (!cleanId) throw new Error('conversationId is required');
-  if (!cleanPrompt) throw new Error('prompt is required');
+  if (!cleanPrompt && mediaPayload.length === 0) throw new Error('prompt or images is required');
 
   const body: Record<string, unknown> = {
     cascadeId: cleanId,
-    items: [{ text: cleanPrompt }],
+    items: cleanPrompt ? [{ text: cleanPrompt }] : [],
+    ...(mediaPayload.length > 0 ? { media: mediaPayload } : {}),
     ...(opts.cascadeConfig && typeof opts.cascadeConfig === 'object' ? { cascadeConfig: opts.cascadeConfig } : {}),
   };
-  await callConnectRpc(baseUrl, '/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage', body, 15_000);
+  await callConnectRpc(
+    baseUrl,
+    '/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage',
+    body,
+    mediaPayload.length > 0 ? MEDIA_RPC_TIMEOUT_MS : 15_000,
+  );
   return {
     ok: true,
     conversationId: cleanId,
+    ...(mediaPayload.length > 0 ? { imageCount: mediaPayload.length } : {}),
     url: `${mountPrefix}/c/${encodeURIComponent(cleanId)}`,
   };
 }

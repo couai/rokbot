@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import type { EventBus } from '../events/bus.js';
 import type { ToolExecutionResult } from '../kernel/tools.js';
 import type { HostDatabase } from '../storage/db.js';
-import { badRequest, notFound } from '../util/http.js';
+import { badRequest, forbidden, notFound } from '../util/http.js';
 
 const SCOPE_KEY = 'plugin_triggers';
 const MAX_TRIGGERS = 200;
@@ -296,7 +296,10 @@ export class PluginTriggerEngine {
     if (explicitId) {
       if (!AGENT_ID_RE.test(explicitId)) throw badRequest(`Invalid agentId: ${explicitId}`);
       const match = bots.find((b) => b.id === explicitId);
-      return { agentId: explicitId, agentName: match?.name || clampString(opts.agentName, 128) || explicitId };
+      if (!match) {
+        throw forbidden(`Access denied to target bot: ${explicitId}`);
+      }
+      return { agentId: explicitId, agentName: match.name || clampString(opts.agentName, 128) || explicitId };
     }
     const explicitName = clampString(opts.agentName, 128);
     if (explicitName) {

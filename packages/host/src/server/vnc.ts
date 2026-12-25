@@ -4,6 +4,7 @@ import net from 'node:net';
 import type { Duplex } from 'node:stream';
 import type { BoxManager } from '../box/client.js';
 import { cookie, parseCookies, resolveAllowedCorsOrigin } from '../util/http.js';
+import { bridgeWebSocketRfbAuth } from './rfb-ws-auth.js';
 
 const VNC_SAFE_CHARS_RE = /^[a-zA-Z0-9_.@/-]+$/;
 const VNC_STATIC_EXT_RE =
@@ -158,6 +159,16 @@ html, body, #noVNC_container, #noVNC_screen {
   pointer-events: none !important;
   overflow: hidden !important;
 }
+#noVNC_credentials_dlg.noVNC_open,
+#noVNC_password_dlg.noVNC_open,
+#noVNC_credentials_dlg.noVNC_open *,
+#noVNC_password_dlg.noVNC_open * {
+  pointer-events: auto !important;
+}
+#noVNC_credentials_dlg.noVNC_open,
+#noVNC_password_dlg.noVNC_open {
+  z-index: 10000 !important;
+}
 </style>`;
 
 const VNC_EMBED_SCRIPT = `<script id="rokbot-vnc-embed-bridge">
@@ -279,6 +290,22 @@ const VNC_EMBED_SCRIPT = `<script id="rokbot-vnc-embed-bridge">
 
   function isConnected() {
     return docEl.classList.contains('noVNC_connected');
+  }
+  function getCredentialsDialogs() {
+    var out = [];
+    var a = document.getElementById('noVNC_credentials_dlg');
+    var b = document.getElementById('noVNC_password_dlg');
+    if (a) out.push(a);
+    if (b) out.push(b);
+    return out;
+  }
+  function isCredentialsOpen() {
+    if (isConnected()) return false;
+    var dlgs = getCredentialsDialogs();
+    for (var i = 0; i < dlgs.length; i++) {
+      if (dlgs[i].classList && dlgs[i].classList.contains('noVNC_open')) return true;
+    }
+    return false;
   }
   function getViewOnly() {
     if (desiredViewOnly !== null && !controlsSyncedOnce) return desiredViewOnly;
@@ -550,6 +577,83 @@ const VNC_EMBED_SCRIPT = `<script id="rokbot-vnc-embed-bridge">
     return { active: false };
   }
 
+  var fixingCursor = false;
+  var cursorProbeCache = {};
+  var cursorProbeKeys = [];
+  var cursorProbeCanvas = null;
+  function rememberCursorProbe(key, isTransparent) {
+    if (!(key in cursorProbeCache)) {
+      cursorProbeKeys.push(key);
+      if (cursorProbeKeys.length > 64) {
+        var oldest = cursorProbeKeys.shift();
+        delete cursorProbeCache[oldest];
+      }
+    }
+    cursorProbeCache[key] = isTransparent;
+  }
+  function ensureVisibleCanvasCursor(canvas) {
+    if (fixingCursor || !canvas || !canvas.style || pointerMode === 'trackpad' || getViewOnly() || !isConnected()) return;
+    var cur = canvas.style && canvas.style.cursor ? String(canvas.style.cursor).trim() : '';
+    if (!cur || cur === 'none') {
+      fixingCursor = true;
+      try { canvas.style.cursor = 'default'; } finally { fixingCursor = false; }
+      return;
+    }
+    var dataIdx = cur.indexOf('data:image/');
+    if (dataIdx === -1) return;
+    var endIdx = cur.indexOf(')', dataIdx);
+    if (endIdx === -1) return;
+    var dataUrl = cur.slice(dataIdx, endIdx).trim();
+    while (
+      dataUrl.length > 0 &&
+      (dataUrl.charAt(dataUrl.length - 1) === '"' || dataUrl.charAt(dataUrl.length - 1) === "'")
+    ) {
+      dataUrl = dataUrl.slice(0, -1).trim();
+    }
+    if (!dataUrl) return;
+    if (dataUrl in cursorProbeCache) {
+      if (cursorProbeCache[dataUrl]) {
+        fixingCursor = true;
+        try { canvas.style.cursor = 'default'; } finally { fixingCursor = false; }
+      }
+      return;
+    }
+    try {
+      var img = new Image();
+      img.onload = function () {
+        var transparent = true;
+        try {
+          var w = img.naturalWidth || img.width || 0;
+          var h = img.naturalHeight || img.height || 0;
+          if (w > 0 && h > 0) {
+            if (!cursorProbeCanvas) cursorProbeCanvas = document.createElement('canvas');
+            cursorProbeCanvas.width = w;
+            cursorProbeCanvas.height = h;
+            var ctx = cursorProbeCanvas.getContext('2d');
+            if (ctx) {
+              ctx.clearRect(0, 0, w, h);
+              ctx.drawImage(img, 0, 0);
+              var px = ctx.getImageData(0, 0, w, h).data;
+              for (var i = 3; i < px.length; i += 4) {
+                if (px[i] > 16) { transparent = false; break; }
+              }
+            }
+          }
+        } catch (_e) {
+          transparent = false;
+        }
+        rememberCursorProbe(dataUrl, transparent);
+        if (transparent && canvas.style && String(canvas.style.cursor).trim() === cur) {
+          ensureVisibleCanvasCursor(canvas);
+        }
+      };
+      img.onerror = function () {
+        rememberCursorProbe(dataUrl, false);
+      };
+      img.src = dataUrl;
+    } catch (_e) {}
+  }
+
   function renderCursorOverlay() {
     var el = ensureCursorEl();
     if (!el || !el.style) return;
@@ -763,6 +867,7 @@ const VNC_EMBED_SCRIPT = `<script id="rokbot-vnc-embed-bridge">
       ensureCursorInitialized(m);
     }
     applyViewportTransform();
+    ensureVisibleCanvasCursor(getCanvas());
     emitHaptic('detent');
     emitState();
     return pointerMode;
@@ -789,6 +894,7 @@ const VNC_EMBED_SCRIPT = `<script id="rokbot-vnc-embed-bridge">
       rokbotVnc: 1,
       phase: currentPhase,
       connected: isConnected(),
+      credentialsRequired: isCredentialsOpen(),
       width: width,
       height: height,
       viewOnly: getViewOnly(),
@@ -973,6 +1079,7 @@ const VNC_EMBED_SCRIPT = `<script id="rokbot-vnc-embed-bridge">
     }
     applyFitAttr(desiredResizeMode);
     applyViewportTransform();
+    ensureVisibleCanvasCursor(getCanvas());
   }
 
   var KEYSYM_MAP = {
@@ -1443,6 +1550,7 @@ const VNC_EMBED_SCRIPT = `<script id="rokbot-vnc-embed-bridge">
       setTimeout(focusCanvas, 32);
     }
     renderCursorOverlay();
+    ensureVisibleCanvasCursor(getCanvas());
     emitHaptic('detent');
     return emitState();
   }
@@ -1556,6 +1664,13 @@ const VNC_EMBED_SCRIPT = `<script id="rokbot-vnc-embed-bridge">
       if (controlBar && typeof controlBar.contains === 'function' && controlBar.contains(target)) {
         return false;
       }
+      var credDlgs = getCredentialsDialogs();
+      for (var ci = 0; ci < credDlgs.length; ci++) {
+        if (credDlgs[ci] && typeof credDlgs[ci].contains === 'function' && credDlgs[ci].contains(target)) {
+          return false;
+        }
+      }
+      if (isCredentialsOpen()) return false;
       var container = document.getElementById('noVNC_container') || document.getElementById('noVNC_screen');
       if (container && typeof container.contains === 'function' && container.contains(target)) {
         return true;
@@ -1977,7 +2092,12 @@ const VNC_EMBED_SCRIPT = `<script id="rokbot-vnc-embed-bridge">
     }, { capture: true });
 
     document.addEventListener('mousemove', function (e) {
-      if (!mousePanState) return;
+      if (!mousePanState) {
+        if (!getViewOnly() && isConnected() && pointerMode !== 'trackpad') {
+          ensureVisibleCanvasCursor(getCanvas());
+        }
+        return;
+      }
       var next = clampPan(
         mousePanState.startPanX + (e.clientX - mousePanState.startX),
         mousePanState.startPanY + (e.clientY - mousePanState.startY),
@@ -2190,6 +2310,7 @@ const VNC_EMBED_SCRIPT = `<script id="rokbot-vnc-embed-bridge">
         try { window.dispatchEvent(new Event('resize')); } catch (_e) {}
         focusCanvas();
         applyViewportTransform();
+        ensureVisibleCanvasCursor(getCanvas());
         emitState();
       }, delays[i]);
     }
@@ -2245,11 +2366,26 @@ const VNC_EMBED_SCRIPT = `<script id="rokbot-vnc-embed-bridge">
     window.addEventListener('resize', scheduleStageResizeSync);
   }
 
+  var cursorStyleObserver = typeof MutationObserver !== 'undefined'
+    ? new MutationObserver(function () {
+        ensureVisibleCanvasCursor(seenCanvas || getCanvas());
+      })
+    : null;
+
   function ensureCanvasObserved() {
     var canvas = getCanvas();
     if (canvas && canvas !== seenCanvas) {
       seenCanvas = canvas;
+      if (cursorStyleObserver) {
+        try {
+          cursorStyleObserver.disconnect();
+          cursorStyleObserver.observe(canvas, { attributes: true, attributeFilter: ['style'] });
+        } catch (_e) {}
+      }
+      ensureVisibleCanvasCursor(canvas);
       scheduleStageResizeSync();
+    } else if (canvas) {
+      ensureVisibleCanvasCursor(canvas);
     }
   }
 
@@ -2286,6 +2422,47 @@ const VNC_EMBED_SCRIPT = `<script id="rokbot-vnc-embed-bridge">
     }
   });
   classObserver.observe(docEl, { attributes: true, attributeFilter: ['class'] });
+
+  var lastCredentialsOpen = false;
+  function syncCredentialsState() {
+    var open = isCredentialsOpen();
+    if (open === lastCredentialsOpen) return;
+    lastCredentialsOpen = open;
+    if (open) {
+      currentPhase = 'credentials';
+      postBridgeEvent({
+        rokbotVnc: 1,
+        event: 'credentials',
+        phase: 'credentials',
+        credentialsRequired: true,
+        connected: false,
+      });
+      emitState();
+    } else if (!isConnected() && currentPhase === 'credentials') {
+      currentPhase = hasConnectedOnce ? 'reconnecting' : 'connecting';
+      emitState();
+    }
+  }
+  var credObserver = new MutationObserver(syncCredentialsState);
+  var observedCredDlgs = [];
+  function ensureCredDialogsObserved() {
+    var dlgs = getCredentialsDialogs();
+    for (var di = 0; di < dlgs.length; di++) {
+      if (observedCredDlgs.indexOf(dlgs[di]) === -1) {
+        observedCredDlgs.push(dlgs[di]);
+        credObserver.observe(dlgs[di], { attributes: true, attributeFilter: ['class', 'style'] });
+      }
+    }
+    syncCredentialsState();
+  }
+  ensureCredDialogsObserved();
+  var credPollTimer = typeof setInterval === 'function' ? setInterval(function () {
+    if (isConnected()) {
+      if (typeof clearInterval === 'function') clearInterval(credPollTimer);
+      return;
+    }
+    ensureCredDialogsObserved();
+  }, 400) : null;
 
   if (typeof document.addEventListener === 'function') {
     document.addEventListener('visibilitychange', function () {
@@ -2530,7 +2707,16 @@ code{background:#0f1217;padding:2px 6px;border-radius:6px}</style></head>
     }
 
     const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
-    if (originHeader && originHeader !== 'null' && !resolveAllowedCorsOrigin(req)) {
+    const extraCors = (() => {
+      try {
+        const db = (this.boxManager as unknown as { db?: { getJsonScope?: <T>(k: string, d: T) => T } }).db;
+        const g = db?.getJsonScope?.<Record<string, unknown>>('global', {}) ?? {};
+        return Array.isArray(g.corsAllowedOrigins) ? g.corsAllowedOrigins.map(String) : [];
+      } catch {
+        return [];
+      }
+    })();
+    if (originHeader && originHeader !== 'null' && !resolveAllowedCorsOrigin(req, extraCors)) {
       socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
       socket.destroy();
       return;
@@ -2543,7 +2729,14 @@ code{background:#0f1217;padding:2px 6px;border-radius:6px}</style></head>
       return;
     }
 
-    const targetUrl = new URL(vncTarget.origin);
+    let targetUrl: URL;
+    try {
+      targetUrl = new URL(vncTarget.origin);
+    } catch {
+      socket.write('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
     const port = Number(targetUrl.port || (targetUrl.protocol === 'https:' ? 443 : 80));
     const tokenParam = valid.token;
     const basePath = targetUrl.pathname.replace(/\/+$/, '');
@@ -2581,8 +2774,6 @@ code{background:#0f1217;padding:2px 6px;border-radius:6px}</style></head>
         '',
       ].join('\r\n');
       socket.write(headers);
-      if (upstreamHead.length > 0) socket.write(upstreamHead);
-      if (head.length > 0) upstreamSocket.write(head);
       const viewerId = `${valid.agentId}:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`;
       this.boxManager.registerVncViewer({
         id: viewerId,
@@ -2596,8 +2787,6 @@ code{background:#0f1217;padding:2px 6px;border-radius:6px}</style></head>
       const cleanupViewer = (): void => {
         this.boxManager.unregisterVncViewer(viewerId);
       };
-      upstreamSocket.pipe(socket);
-      socket.pipe(upstreamSocket);
       socket.on('close', cleanupViewer);
       upstreamSocket.on('close', cleanupViewer);
       socket.on('error', () => {
@@ -2608,6 +2797,24 @@ code{background:#0f1217;padding:2px 6px;border-radius:6px}</style></head>
         cleanupViewer();
         socket.destroy();
       });
+      if (vncTarget.isHost && vncTarget.vncPassword) {
+        void bridgeWebSocketRfbAuth({
+          clientSocket: socket,
+          clientHead: head,
+          upstreamSocket,
+          upstreamHead,
+          username: vncTarget.vncUsername,
+          password: vncTarget.vncPassword,
+          onError: (msg) => {
+            console.warn(`[rokbot-vnc] Host auto-auth failed: ${msg}`);
+          },
+        });
+      } else {
+        if (upstreamHead.length > 0) socket.write(upstreamHead);
+        if (head.length > 0) upstreamSocket.write(head);
+        upstreamSocket.pipe(socket);
+        socket.pipe(upstreamSocket);
+      }
     });
 
     upstreamReq.on('response', (upstreamRes) => {

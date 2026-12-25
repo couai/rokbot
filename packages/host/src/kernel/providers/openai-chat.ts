@@ -20,6 +20,7 @@ import {
   type SseEvent,
   type StreamDecoder,
 } from './sse-lines.js';
+import { LeadingThinkTagSplitter } from './think-tag-filter.js';
 import {
   createProviderAdaptationState,
   ProviderError,
@@ -45,6 +46,7 @@ interface PendingToolCall {
   id: string;
   name: string;
   args: string;
+  extraContent?: Record<string, unknown>;
 }
 
 function shouldReplayChatReasoning(
@@ -74,6 +76,7 @@ function mapMessages(
   }
 
   const skippedToolCalls = new Set<string>();
+  const emittedToolCalls = new Set<string>();
   const out: Record<string, unknown>[] = [];
 
   for (let msgIndex = 0; msgIndex < messages.length; msgIndex++) {
@@ -125,13 +128,17 @@ function mapMessages(
               name: tc.name,
               arguments: JSON.stringify(tc.arguments),
             },
+            ...(tc.extraContent ? { extra_content: tc.extraContent } : {}),
           }));
+        }
+        for (const tc of validCalls) {
+          if (tc.id) emittedToolCalls.add(tc.id);
         }
         out.push(rec);
         break;
       }
       case 'tool':
-        if (skippedToolCalls.has(m.toolCallId)) break;
+        if (skippedToolCalls.has(m.toolCallId) || !emittedToolCalls.has(m.toolCallId)) break;
         out.push({
           role: 'tool',
           tool_call_id: m.toolCallId,
@@ -198,6 +205,7 @@ function parseUsage(raw: Record<string, unknown>): Usage {
 class OpenAiChatDecoder implements StreamDecoder {
   finished = false;
   private readonly pendingCalls = new Map<number, PendingToolCall>();
+  private readonly thinkSplitter = new LeadingThinkTagSplitter();
   private finishReason: unknown;
 
   constructor(private readonly providerId: string) {}
@@ -236,9 +244,14 @@ class OpenAiChatDecoder implements StreamDecoder {
         }
 
         if (typeof delta.content === 'string' && delta.content.length > 0) {
-          out.push({ type: 'text', delta: delta.content });
+          for (const part of this.thinkSplitter.push(delta.content)) {
+            out.push(part);
+          }
         }
         if (typeof delta.refusal === 'string' && delta.refusal.length > 0) {
+          for (const part of this.thinkSplitter.finish()) {
+            out.push(part);
+          }
           out.push({ type: 'text', delta: delta.refusal });
         }
 
@@ -246,13 +259,27 @@ class OpenAiChatDecoder implements StreamDecoder {
           for (const item of delta.tool_calls) {
             if (!item || typeof item !== 'object') continue;
             const tc = item as Record<string, unknown>;
-            const idx = typeof tc.index === 'number' ? tc.index : 0;
+            const incomingId = typeof tc.id === 'string' && tc.id ? tc.id : '';
+            let idx = typeof tc.index === 'number' ? tc.index : -1;
+            if (idx < 0) {
+              // When index is omitted (e.g., Gemini OpenAI-compat), match by id or allocate a new slot.
+              const byId = incomingId ? [...this.pendingCalls.values()].find((p) => p.id === incomingId) : undefined;
+              idx = byId ? byId.index : this.pendingCalls.size;
+            } else {
+              const existing = this.pendingCalls.get(idx);
+              if (existing && incomingId && existing.id && existing.id !== incomingId) {
+                idx = this.pendingCalls.size;
+              }
+            }
             let acc = this.pendingCalls.get(idx);
             if (!acc) {
               acc = { index: idx, id: '', name: '', args: '' };
               this.pendingCalls.set(idx, acc);
             }
-            if (typeof tc.id === 'string' && tc.id) acc.id = tc.id;
+            if (incomingId) acc.id = incomingId;
+            if (tc.extra_content && typeof tc.extra_content === 'object' && !Array.isArray(tc.extra_content)) {
+              acc.extraContent = tc.extra_content as Record<string, unknown>;
+            }
             const fn = tc.function as Record<string, unknown> | undefined;
             if (fn) {
               if (typeof fn.name === 'string' && fn.name) acc.name += fn.name;
@@ -276,7 +303,7 @@ class OpenAiChatDecoder implements StreamDecoder {
 
   finish(): { events: StreamEvent[]; stopReason: DoneReason } {
     const sorted = [...this.pendingCalls.values()].sort((a, b) => a.index - b.index);
-    const events: StreamEvent[] = [];
+    const events: StreamEvent[] = [...this.thinkSplitter.finish()];
     for (const tc of sorted) {
       if (!isValidFunctionName(tc.name)) {
         throw new ProviderError('Model response included an invalid function name', 502, false, this.providerId);
@@ -287,6 +314,7 @@ class OpenAiChatDecoder implements StreamDecoder {
           id: tc.id || makeCallId(),
           name: tc.name,
           arguments: parseToolArgs(tc.args),
+          ...(tc.extraContent ? { extraContent: tc.extraContent } : {}),
         },
       });
     }

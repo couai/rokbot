@@ -219,12 +219,12 @@ describe('Phase 4 P1 parity vs Cursor original Host', () => {
           send('content_block_start', {
             type: 'content_block_start',
             index: 0,
-            content_block: { type: 'tool_use', id: 'tc-0', name: 'demo_calculator', input: {} },
+            content_block: { type: 'tool_use', id: 'tc-0', name: 'ListNotes', input: {} },
           });
           send('content_block_delta', {
             type: 'content_block_delta',
             index: 0,
-            delta: { type: 'input_json_delta', partial_json: JSON.stringify({ expression: '2+2' }) },
+            delta: { type: 'input_json_delta', partial_json: JSON.stringify({ limit: 5 }) },
           });
           send('content_block_stop', { type: 'content_block_stop', index: 0 });
           timeline.push('streamed-tc0');
@@ -239,12 +239,12 @@ describe('Phase 4 P1 parity vs Cursor original Host', () => {
           send('content_block_start', {
             type: 'content_block_start',
             index: 1,
-            content_block: { type: 'tool_use', id: 'tc-1', name: 'demo_calculator', input: {} },
+            content_block: { type: 'tool_use', id: 'tc-1', name: 'ListNotes', input: {} },
           });
           send('content_block_delta', {
             type: 'content_block_delta',
             index: 1,
-            delta: { type: 'input_json_delta', partial_json: JSON.stringify({ expression: '3+3' }) },
+            delta: { type: 'input_json_delta', partial_json: JSON.stringify({ limit: 10 }) },
           });
           send('content_block_stop', { type: 'content_block_stop', index: 1 });
           send('content_block_start', {
@@ -289,7 +289,7 @@ describe('Phase 4 P1 parity vs Cursor original Host', () => {
     const origExec = server.kernel.tools.execute.bind(server.kernel.tools);
     const spy = vi.spyOn(server.kernel.tools, 'execute').mockImplementation(async (agentId, userId, name, args, ctx) => {
       timeline.push(`exec-${name}`);
-      if (name === 'demo_calculator' && args.expression === '2+2') {
+      if (name === 'ListNotes' && args.limit === 5) {
         releaseTool2Stream();
       }
       if (name === 'box_exec') {
@@ -306,7 +306,7 @@ describe('Phase 4 P1 parity vs Cursor original Host', () => {
     spy.mockRestore();
 
     // tc-0 MUST have started executing BEFORE tc-1 finished streaming!
-    const execIdx = timeline.indexOf('exec-demo_calculator');
+    const execIdx = timeline.indexOf('exec-ListNotes');
     const tc1Idx = timeline.indexOf('streaming-tc1');
     expect(execIdx).toBeGreaterThan(-1);
     expect(tc1Idx).toBeGreaterThan(-1);

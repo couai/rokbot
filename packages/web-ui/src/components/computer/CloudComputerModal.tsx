@@ -183,7 +183,7 @@ export const CloudComputerModal: React.FC = () => {
   const [interactive, setInteractive] = useState(false);
   const [activeWindowIndex, setActiveWindowIndex] = useState<number | undefined>(undefined);
   const [vncPhase, setVncPhase] = useState<
-    'connecting' | 'connected' | 'reconnecting' | 'reconnected' | 'disconnected' | 'error'
+    'connecting' | 'credentials' | 'connected' | 'reconnecting' | 'reconnected' | 'disconnected' | 'error'
   >('connecting');
   const [holdFrameUrl, setHoldFrameUrl] = useState<string | null>(null);
   const [latencyMs, setLatencyMs] = useState<number | null>(null);
@@ -556,7 +556,13 @@ export const CloudComputerModal: React.FC = () => {
       }
 
       const rawPhase = data.phase ?? data.status ?? data.state ?? data.event;
-      if (
+      if (rawPhase === 'credentials' || data.credentialsRequired === true) {
+        if (initialConnectTimerRef.current) {
+          clearTimeout(initialConnectTimerRef.current);
+          initialConnectTimerRef.current = null;
+        }
+        setVncPhase('credentials');
+      } else if (
         rawPhase === 'connecting' ||
         rawPhase === 'connected' ||
         rawPhase === 'reconnecting' ||
@@ -1182,7 +1188,7 @@ export const CloudComputerModal: React.FC = () => {
                   className="w-full h-full border-0 overflow-hidden"
                   allow="clipboard-read; clipboard-write"
                 />
-                {!interactive && !showHoldFrameOverlay && (
+                {!interactive && !showHoldFrameOverlay && vncPhase !== 'credentials' && (
                   <div
                     data-testid="computer-watch-overlay"
                     onPointerDown={triggerWatchHalo}

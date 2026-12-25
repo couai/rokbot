@@ -169,9 +169,13 @@ export class EventBus {
       `id: ${notification.id}\n` +
       `event: notification\n` +
       `data: ${JSON.stringify(notification)}\n\n`;
-    for (const sub of this.notifSubscribers) {
+    for (const sub of [...this.notifSubscribers]) {
       if (sub.userId === userId) {
-        sub.res.write(frame);
+        try {
+          sub.res.write(frame);
+        } catch {
+          this.notifSubscribers.delete(sub);
+        }
       }
     }
   }
@@ -179,16 +183,26 @@ export class EventBus {
   publishPluginEvent(payload: unknown): void {
     const id = uuid();
     const frame = `id: ${id}\ndata: ${JSON.stringify(payload)}\n\n`;
-    for (const sub of this.pluginSubscribers) {
-      sub.res.write(frame);
+    for (const sub of [...this.pluginSubscribers]) {
+      try {
+        sub.res.write(frame);
+      } catch {
+        this.pluginSubscribers.delete(sub);
+      }
     }
   }
 
   publishNotificationSettingsEvent(userId: string, payload: unknown): void {
     const id = uuid();
     const frame = `id: ${id}\ndata: ${JSON.stringify(payload)}\n\n`;
-    for (const sub of this.notifSettingsSubscribers) {
-      if (sub.userId === userId) sub.res.write(frame);
+    for (const sub of [...this.notifSettingsSubscribers]) {
+      if (sub.userId === userId) {
+        try {
+          sub.res.write(frame);
+        } catch {
+          this.notifSettingsSubscribers.delete(sub);
+        }
+      }
     }
   }
 

@@ -347,6 +347,7 @@ export const PluginWorkbenchHub: React.FC = () => {
   const { runtime, loading: runtimeLoading } = usePluginRuntime();
   const [machines, setMachines] = useState<AgyMachineInfo[]>([]);
   const [selectedMachineId, setSelectedMachineId] = useState<string>('');
+  const lastParamMachineRef = useRef<string | undefined>(undefined);
   const [reloadCounter, setReloadCounter] = useState<Record<string, number>>({});
   const [caffeinateBusy, setCaffeinateBusy] = useState(false);
 
@@ -385,26 +386,30 @@ export const PluginWorkbenchHub: React.FC = () => {
     void api.listAgyMachines().then((list) => {
       setMachines(list);
       const paramMachine = workbenchParams[effectiveActiveTabId]?.machineId;
-      if (paramMachine) {
+      if (paramMachine && paramMachine !== lastParamMachineRef.current) {
+        lastParamMachineRef.current = paramMachine;
         setSelectedMachineId(paramMachine);
-      } else if (!selectedMachineId && list.length > 0) {
-        setSelectedMachineId(list[0]!.machineId);
+      } else {
+        setSelectedMachineId((prev) => prev || paramMachine || list[0]?.machineId || '');
       }
     });
-  }, [effectiveActiveTabId, hasAgyTab, selectedMachineId, workbenchParams, workspaceMode]);
+  }, [effectiveActiveTabId, hasAgyTab, workbenchParams, workspaceMode]);
 
   const activeMachine = useMemo(
     () => machines.find((m) => m.machineId === selectedMachineId) ?? machines[0] ?? null,
     [machines, selectedMachineId],
   );
 
-  // Sync deep-link / handoff machineId when it changes
+  // Sync deep-link / handoff machineId only when it actually changes
   useEffect(() => {
     const pm = workbenchParams[effectiveActiveTabId]?.machineId;
-    if (pm && pm !== selectedMachineId) {
+    if (pm && pm !== lastParamMachineRef.current) {
+      lastParamMachineRef.current = pm;
       setSelectedMachineId(pm);
+    } else if (!pm) {
+      lastParamMachineRef.current = undefined;
     }
-  }, [effectiveActiveTabId, selectedMachineId, workbenchParams]);
+  }, [effectiveActiveTabId, workbenchParams]);
 
   const handleToggleCaffeinate = async () => {
     if (caffeinateBusy) return;

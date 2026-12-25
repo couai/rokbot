@@ -27,8 +27,8 @@
   },
   "events": ["task_done", "waiting_for_user"],
   "promptInstructions": {
-    "zh": "当用户询问本机 Antigravity 任务状态或项目进展时，优先调用 plugin_agy_remote_status / plugin_agy_remote_conversations；需要完成后提醒某个 Bot 时，传入 notifyOnDone: true。",
-    "en": "Prefer plugin_agy_remote_status / plugin_agy_remote_conversations to inspect live Antigravity tasks, and pass notifyOnDone: true to trigger Bot reminders on completion."
+    "zh": "当用户询问本机 Antigravity 任务状态或项目进展时，优先调用 plugin_agy_remote_status / plugin_agy_remote_conversations；需要把图片交给反重力看时，可在 plugin_agy_remote_start_task / plugin_agy_remote_send_message 中传入 images: string[]（如 /workspace/attachments/... 或 ListAttachments 附件路径）；需要完成后提醒某个 Bot 时，传入 notifyOnDone: true。",
+    "en": "Prefer plugin_agy_remote_status / plugin_agy_remote_conversations to inspect live Antigravity tasks, pass images: string[] (e.g. /workspace/attachments/... or attachment paths from ListAttachments) to plugin_agy_remote_start_task / plugin_agy_remote_send_message to send images, and pass notifyOnDone: true to trigger Bot reminders on completion."
   },
   "settingsSchema": [
     {

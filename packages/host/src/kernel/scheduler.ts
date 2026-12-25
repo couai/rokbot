@@ -478,7 +478,10 @@ export class AutomationScheduler {
     const webhookId = triggerType === 'webhook' ? uuid() : null;
     const secret = triggerType === 'webhook' ? randomBytes(32).toString('hex') : '';
     const cron = triggerType === 'cron' ? String(input.cron ?? input.schedule?.cron ?? '').trim() : '';
-    const timeZone = input.timeZone ?? input.schedule?.timeZone ?? null;
+    const explicitTimeZone = (input.timeZone ?? input.schedule?.timeZone)?.trim();
+    const ownerUserId = this.db.getAgentRecord(agentId)?.ownerUserId;
+    const ownerTimeZone = ownerUserId ? this.db.getHostSettings(ownerUserId).userTimeZone?.trim() : undefined;
+    const timeZone = triggerType === 'cron' ? (explicitTimeZone || ownerTimeZone || null) : (explicitTimeZone || null);
     if (triggerType === 'cron' && (!cron || !isValidCron(cron))) {
       throw badRequest('invalid cron expression');
     }
@@ -555,7 +558,14 @@ export class AutomationScheduler {
       rawKind === 'webhook' || rawKind === 'event' || rawKind === 'manual' || rawKind === 'cron'
         ? rawKind
         : cur.triggerType;
-    const nextTimeZone = patch.timeZone ?? patch.schedule?.timeZone ?? cur.timeZone ?? null;
+    const explicitTimeZone = (patch.timeZone ?? patch.schedule?.timeZone)?.trim();
+    const existingTimeZone = cur.timeZone?.trim();
+    const ownerUserId =
+      nextTriggerType === 'cron' && !explicitTimeZone && !existingTimeZone
+        ? this.db.getAgentRecord(agentId)?.ownerUserId
+        : undefined;
+    const ownerTimeZone = ownerUserId ? this.db.getHostSettings(ownerUserId).userTimeZone?.trim() : undefined;
+    const nextTimeZone = explicitTimeZone || existingTimeZone || ownerTimeZone || null;
     const nextEnabled = patch.enabled !== undefined ? patch.enabled : cur.enabled;
     let nextCron = '';
     let nextRunAtMs: number | null = null;

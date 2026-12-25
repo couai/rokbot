@@ -20,6 +20,24 @@ export interface CompactionCheckResult {
   summaryEntryId?: string;
 }
 
+function alignArchiveSplit(tail: TolerantTranscriptEntry[], rawSplit: number): number {
+  let split = Math.max(0, Math.min(tail.length, rawSplit));
+  while (split > 0 && split < tail.length) {
+    const cur = tail[split]!;
+    if (cur.kind === 'tool-result') {
+      split -= 1;
+      continue;
+    }
+    const prev = tail[split - 1]!;
+    if (prev.kind === 'tool-call') {
+      split -= 1;
+      continue;
+    }
+    break;
+  }
+  return split;
+}
+
 export class AutoCompactionController {
   private readonly lastCompactAtMs = new Map<string, number>();
 
@@ -53,7 +71,15 @@ export class AutoCompactionController {
       return { compacted: false, entryCountBefore: tail.length, entryCountRetained: tail.length };
     }
 
-    const toArchive = tail.slice(0, tail.length - keepRecent);
+    const splitIdx = alignArchiveSplit(tail, tail.length - keepRecent);
+    if (splitIdx <= 0) {
+      return { compacted: false, entryCountBefore: tail.length, entryCountRetained: tail.length };
+    }
+    const toArchive = tail.slice(0, splitIdx);
+    const compactedThroughSeq = toArchive.reduce(
+      (maxSeq, item) => (typeof item.seq === 'number' && item.seq > maxSeq ? item.seq : maxSeq),
+      0,
+    );
     const cachedSummary = this.summarizer
       ? this.summarizer.takeValidBackgroundSummary(
           params.agentId,
@@ -88,8 +114,23 @@ export class AutoCompactionController {
     const summaryId = `cmp-${uuid().slice(0, 10)}`;
     const now = Date.now();
     const tx = this.db.db.transaction(() => {
+      const upd = this.db.db.prepare(
+        'UPDATE transcript_entries SET branched = 1, payload_json = ? WHERE agent_id = ? AND id = ?',
+      );
+      const sel = this.db.db.prepare('SELECT payload_json FROM transcript_entries WHERE agent_id = ? AND id = ?');
       for (const old of toArchive) {
         if (old.id) {
+          const row = sel.get(params.agentId, old.id) as { payload_json?: string } | undefined;
+          if (row?.payload_json) {
+            try {
+              const obj = JSON.parse(row.payload_json) as Record<string, unknown>;
+              obj.branched = true;
+              upd.run(JSON.stringify(obj), params.agentId, old.id);
+              continue;
+            } catch {
+              // fall through to flag-only update
+            }
+          }
           this.db.db
             .prepare('UPDATE transcript_entries SET branched = 1 WHERE agent_id = ? AND id = ?')
             .run(params.agentId, old.id);
@@ -101,12 +142,22 @@ export class AutoCompactionController {
         summary: summaryText,
         isSummary: true,
         compactedCount: toArchive.length,
+        ...(compactedThroughSeq > 0 ? { compactedThroughSeq } : {}),
         timestampMs: now,
       } as unknown as TolerantTranscriptEntry);
       return entry;
     });
 
     const entry = tx();
+    for (const old of toArchive) {
+      if (old.id) {
+        try {
+          this.db.search.removeTranscriptEntry(params.agentId, old.id);
+        } catch {
+          // non-fatal
+        }
+      }
+    }
     this.lastCompactAtMs.set(params.agentId, now);
     this.bus.publish(
       'transcript',
@@ -117,7 +168,7 @@ export class AutoCompactionController {
     return {
       compacted: true,
       entryCountBefore: tail.length,
-      entryCountRetained: keepRecent,
+      entryCountRetained: tail.length - toArchive.length,
       summaryEntryId: summaryId,
     };
   }
@@ -147,7 +198,15 @@ export class AutoCompactionController {
       return { compacted: false, entryCountBefore: tail.length, entryCountRetained: tail.length };
     }
 
-    const toArchive = tail.slice(0, tail.length - keepRecent);
+    const splitIdx = alignArchiveSplit(tail, tail.length - keepRecent);
+    if (splitIdx <= 0) {
+      return { compacted: false, entryCountBefore: tail.length, entryCountRetained: tail.length };
+    }
+    const toArchive = tail.slice(0, splitIdx);
+    const compactedThroughSeq = toArchive.reduce(
+      (maxSeq, item) => (typeof item.seq === 'number' && item.seq > maxSeq ? item.seq : maxSeq),
+      0,
+    );
     let summaryText: string;
     if (this.summarizer) {
       const res = await this.summarizer.summarizeNow({
@@ -181,8 +240,23 @@ export class AutoCompactionController {
     const summaryId = `cmp-${uuid().slice(0, 10)}`;
     const now = Date.now();
     const tx = this.db.db.transaction(() => {
+      const upd = this.db.db.prepare(
+        'UPDATE transcript_entries SET branched = 1, payload_json = ? WHERE agent_id = ? AND id = ?',
+      );
+      const sel = this.db.db.prepare('SELECT payload_json FROM transcript_entries WHERE agent_id = ? AND id = ?');
       for (const old of toArchive) {
         if (old.id) {
+          const row = sel.get(params.agentId, old.id) as { payload_json?: string } | undefined;
+          if (row?.payload_json) {
+            try {
+              const obj = JSON.parse(row.payload_json) as Record<string, unknown>;
+              obj.branched = true;
+              upd.run(JSON.stringify(obj), params.agentId, old.id);
+              continue;
+            } catch {
+              // fall through to flag-only update
+            }
+          }
           this.db.db
             .prepare('UPDATE transcript_entries SET branched = 1 WHERE agent_id = ? AND id = ?')
             .run(params.agentId, old.id);
@@ -194,11 +268,21 @@ export class AutoCompactionController {
         summary: summaryText,
         isSummary: true,
         compactedCount: toArchive.length,
+        ...(compactedThroughSeq > 0 ? { compactedThroughSeq } : {}),
         timestampMs: now,
       } as unknown as TolerantTranscriptEntry);
     });
 
     const entry = tx();
+    for (const old of toArchive) {
+      if (old.id) {
+        try {
+          this.db.search.removeTranscriptEntry(params.agentId, old.id);
+        } catch {
+          // non-fatal
+        }
+      }
+    }
     this.lastCompactAtMs.set(params.agentId, now);
     this.bus.publish(
       'transcript',
@@ -209,7 +293,7 @@ export class AutoCompactionController {
     return {
       compacted: true,
       entryCountBefore: tail.length,
-      entryCountRetained: keepRecent,
+      entryCountRetained: tail.length - toArchive.length,
       summaryEntryId: summaryId,
     };
   }
@@ -256,7 +340,7 @@ export async function compactMessagesInPlaceForOverflow(params: {
   const nonSystem = messages.slice(sysEnd);
 
   if (nonSystem.length <= 1) {
-    if (attempt >= 2 && nonSystem.length === 1 && nonSystem[0]!.content.length > OVERFLOW_HARD_CAP_CHARS) {
+    if (nonSystem.length === 1 && nonSystem[0]!.content.length > OVERFLOW_HARD_CAP_CHARS) {
       return {
         messages: [...systemMsgs, hardCapMessageContent(nonSystem[0]!)],
         summary: 'Truncated oversized message content to recover from context overflow.',

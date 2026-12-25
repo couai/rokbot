@@ -220,6 +220,12 @@ export class SearchIndex {
           INSERT INTO media_fts(media_fts, rowid, file_name, mime_type)
           VALUES('delete', old.row_id, old.file_name, old.mime_type);
         END;
+        CREATE TRIGGER IF NOT EXISTS trg_search_media_au AFTER UPDATE ON search_media BEGIN
+          INSERT INTO media_fts(media_fts, rowid, file_name, mime_type)
+          VALUES('delete', old.row_id, old.file_name, old.mime_type);
+          INSERT INTO media_fts(rowid, file_name, mime_type)
+          VALUES (new.row_id, new.file_name, new.mime_type);
+        END;
       `);
       this.ftsAvailable = true;
     } catch {
@@ -347,30 +353,37 @@ export class SearchIndex {
       timestamp_ms: number;
     }> = [];
 
+    let usedFtsOrder = false;
     if (this.ftsAvailable) {
       try {
-        // Multi-token AND prefix match via FTS5, supplemented by LIKE if CJK/substring tokens require it
+        // Multi-token AND prefix match via FTS5, supplemented by LIKE if CJK/substring tokens require it.
+        // Single-agent conversation search orders strictly by seq DESC so beforeSeq pagination stays monotonic.
         const ftsExpr = tokens.map((t) => `"${t.replace(/"/g, '""')}"*`).join(' AND ');
+        const orderClause = params.singleAgentId
+          ? 'ORDER BY m.seq DESC'
+          : 'ORDER BY bm25(messages_fts), m.timestamp_ms DESC, m.seq DESC';
         rows = this.db
           .prepare(
             `SELECT m.agent_id, m.entry_id, m.seq, m.role, m.clean_text, m.timestamp_ms
              FROM messages_fts f
              JOIN search_messages m ON m.row_id = f.rowid
              WHERE messages_fts MATCH ? AND m.agent_id IN (${placeholders})${seqFilter}
-             ORDER BY bm25(messages_fts), m.timestamp_ms DESC, m.seq DESC
+             ${orderClause}
              LIMIT 1000`,
           )
           .all(ftsExpr, ...extraArgs) as typeof rows;
+        if (rows.length > 0 && !params.singleAgentId) usedFtsOrder = true;
       } catch {
         rows = [];
       }
     }
 
-    // Substring / CJK multi-token AND fallback when FTS prefix returned empty or FTS is disabled
-    if (rows.length === 0) {
+    const hasCjkToken = tokens.some((t) => /[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]/.test(t));
+    // Substring / CJK multi-token AND fallback when FTS returned empty, is disabled, or query contains CJK chars
+    if (rows.length === 0 || hasCjkToken) {
       const likeClauses = tokens.map(() => 'LOWER(m.clean_text) LIKE ?').join(' AND ');
       const likeParams = tokens.map((t) => `%${t}%`);
-      rows = this.db
+      const likeRows = this.db
         .prepare(
           `SELECT m.agent_id, m.entry_id, m.seq, m.role, m.clean_text, m.timestamp_ms
            FROM search_messages m
@@ -379,6 +392,19 @@ export class SearchIndex {
            LIMIT 1000`,
         )
         .all(...extraArgs, ...likeParams) as typeof rows;
+      if (rows.length === 0) {
+        rows = likeRows;
+        usedFtsOrder = false;
+      } else {
+        const seenKeys = new Set(rows.map((r) => `${r.agent_id}\0${r.entry_id}`));
+        for (const lr of likeRows) {
+          const k = `${lr.agent_id}\0${lr.entry_id}`;
+          if (!seenKeys.has(k)) {
+            seenKeys.add(k);
+            rows.push(lr);
+          }
+        }
+      }
     }
 
     const hits: SearchMessageHit[] = [];
@@ -411,7 +437,10 @@ export class SearchIndex {
     const page = hits.slice(offset, offset + params.limit);
     const hasMore = offset + params.limit < hits.length;
     const nextCursor = hasMore ? String(offset + params.limit) : undefined;
-    const nextBeforeSeq = hasMore && page.length > 0 ? page[page.length - 1]!.seq : undefined;
+    const nextBeforeSeq =
+      hasMore && page.length > 0 && params.singleAgentId && !usedFtsOrder
+        ? page[page.length - 1]!.seq
+        : undefined;
 
     return {
       matches: page,

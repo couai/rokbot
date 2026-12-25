@@ -19,31 +19,38 @@ export interface ChangelogRelease {
 export const BUILTIN_CHANGELOG: ChangelogRelease[] = [
   {
     version: '0.1.29',
-    date: '2026-12-25',
+    date: '2026-12-26',
     highlightsZh: [
+      'Host v0.1.22 全面稳定性与安全加固：修复 Gemini/Anthropic/OpenAI 多模型协议与上下文压缩边界、Box/Instabox/CUA/插件/技能权限隔离、异常 Host 请求头 DoS 防护、媒体流与插件 UI Ticket 鉴权、OAuth 原地刷新及管理后台多项表单对齐。',
+      '主动关怀自动降级与休眠：多次未回复或长期无交互的 Bot 会自动渐进拉长间隔并进入休眠（避免频繁唤醒闲置 Bot），用户重新回复后自动恢复。',
       '修复桌面端与 Web 端切换 Bot 会话时的 keep-alive 列表空白问题（Virtuoso epoch 重建与激活滚动恢复、工具尾部自动回填），并在切换后保留已加载的历史消息。',
-      'Host v0.1.21 支持重启后自动恢复中断与排队中的任务并修复悬挂工具调用；新增按可见消息计数的转录窗口、task_key 兼容匹配与工具异常隔离。',
-      'Host v0.1.21 缓冲纯空白流式分片以消除空气泡，迁移时跳过旧版空白草稿 Bot，并完整保留全局与用户级自定义常用语。',
+      'Host v0.1.21 支持重启后自动恢复中断与排队中的任务并修复悬挂工具调用；新增按可见消息计数的转录窗口、task_key 兼容匹配与工具异常隔离，缓冲纯空白流式分片以消除空气泡。',
     ],
     highlightsEn: [
+      'Host v0.1.22 comprehensive stability & security hardening: fixed Gemini/Anthropic/OpenAI provider & compaction edge cases, Box/Instabox/CUA/plugin/skill permission boundaries, malformed-Host/upgrade DoS protections, ticketed media/plugin-UI auth, in-place OAuth token refresh, and Admin Console parity.',
+      'Automatic proactive care degradation & dormancy: inactive Bots with repeated unanswered outreach progressively back off and enter dormant mode to avoid unnecessary wake-ups, resetting automatically once the user replies.',
       'Fixed keep-alive <Virtuoso> blank screens when switching Bots (epoch remount guard, activation scroll recovery, auto-backfill for tool-only tails) and preserved loaded older history across chat switches.',
-      'Host v0.1.21 auto-resumes interrupted and queued turns on restart with dangling tool-call repair; added display-aware transcript windowing, task_key matching for tracked tasks, and safe tool error containment.',
-      'Host v0.1.21 buffers blank streaming chunks to eliminate empty bubbles, skips legacy blank draft bots during migration, and preserves custom quick phrases across global and per-user scopes.',
+      'Host v0.1.21 auto-resumes interrupted and queued turns on restart with dangling tool-call repair; added display-aware transcript windowing, task_key matching for tracked tasks, safe tool error containment, and blank streaming chunk buffering.',
     ],
     items: [
+      {
+        zh: 'Host v0.1.22 全面稳定性与安全加固：修复 Gemini/Anthropic/OpenAI 多模型协议与上下文压缩边界、Box/Instabox/CUA/插件/技能权限隔离、异常 Host 请求头 DoS 防护、媒体流与插件 UI Ticket 鉴权、OAuth 原地刷新及管理后台多项表单对齐。',
+        en: 'Host v0.1.22 comprehensive stability & security hardening: fixed Gemini/Anthropic/OpenAI provider & compaction edge cases, Box/Instabox/CUA/plugin/skill permission boundaries, malformed-Host/upgrade DoS protections, ticketed media/plugin-UI auth, in-place OAuth token refresh, and Admin Console parity.',
+        platforms: ['all'],
+      },
+      {
+        zh: '主动关怀自动降级与休眠：多次未回复或长期无交互的 Bot 会自动渐进拉长间隔并进入休眠（避免频繁唤醒闲置 Bot），用户重新回复后自动恢复。',
+        en: 'Automatic proactive care degradation & dormancy: inactive Bots with repeated unanswered outreach progressively back off and enter dormant mode to avoid unnecessary wake-ups, resetting automatically once the user replies.',
+        platforms: ['all'],
+      },
       {
         zh: '修复桌面端与 Web 端切换 Bot 会话时的 keep-alive 列表空白问题（Virtuoso epoch 重建与激活滚动恢复、工具尾部自动回填），并在切换后保留已加载的历史消息。',
         en: 'Fixed keep-alive <Virtuoso> blank screens when switching Bots (epoch remount guard, activation scroll recovery, auto-backfill for tool-only tails) and preserved loaded older history across chat switches.',
         platforms: ['desktop', 'web'],
       },
       {
-        zh: 'Host v0.1.21 支持重启后自动恢复中断与排队中的任务并修复悬挂工具调用；新增按可见消息计数的转录窗口、task_key 兼容匹配与工具异常隔离。',
-        en: 'Host v0.1.21 auto-resumes interrupted and queued turns on restart with dangling tool-call repair; added display-aware transcript windowing, task_key matching for tracked tasks, and safe tool error containment.',
-        platforms: ['all'],
-      },
-      {
-        zh: 'Host v0.1.21 缓冲纯空白流式分片以消除空气泡，迁移时跳过旧版空白草稿 Bot，并完整保留全局与用户级自定义常用语。',
-        en: 'Host v0.1.21 buffers blank streaming chunks to eliminate empty bubbles, skips legacy blank draft bots during migration, and preserves custom quick phrases across global and per-user scopes.',
+        zh: 'Host v0.1.21 支持重启后自动恢复中断与排队中的任务并修复悬挂工具调用；新增按可见消息计数的转录窗口、task_key 兼容匹配与工具异常隔离，缓冲纯空白流式分片以消除空气泡。',
+        en: 'Host v0.1.21 auto-resumes interrupted and queued turns on restart with dangling tool-call repair; added display-aware transcript windowing, task_key matching for tracked tasks, safe tool error containment, and blank streaming chunk buffering.',
         platforms: ['all'],
       },
     ],

@@ -14,6 +14,15 @@ export type ProactiveArchetype = (typeof PROACTIVE_ARCHETYPES)[number];
 export const PROACTIVE_STYLES = ['auto', ...PROACTIVE_ARCHETYPES] as const;
 export type ProactiveStyle = (typeof PROACTIVE_STYLES)[number];
 
+export interface ProactiveDegradationState {
+  tier: 'active' | 'backed_off' | 'dormant';
+  unansweredCount: number;
+  backoffMultiplier: number;
+  effectiveCooldownMin: number;
+  lastUserInteractionAtMs: number;
+  daysSinceUserInteraction: number;
+}
+
 export interface ProactivePersonaProfile {
   archetype: ProactiveArchetype;
   source: 'auto' | 'override';
@@ -166,6 +175,7 @@ export function buildProactiveWakePrompt(params: {
   recentTranscript?: string[];
   customHint?: string;
   idleMinutes?: number;
+  unansweredCount?: number;
   manualTest?: boolean;
 }): string {
   const trigger = params.trigger ?? 'checkin';
@@ -198,6 +208,11 @@ export function buildProactiveWakePrompt(params: {
           ? 'The user explicitly triggered a preview test of your proactive voice. Reach out with one natural, persona-authentic message relevant to their tasks, memory, or your role.'
           : `Idle time since last exchange: ~${Math.max(1, Math.round(params.idleMinutes ?? 1))} min. SILENCE-FIRST RULE: Only reply if you have something genuinely valuable, timely, or natural to your persona (open tasks, goal check-in, concrete signal, or warm memory-grounded check-in). If nothing warrants interrupting the user right now, end this turn silently with NO text.`;
 
+  const unansweredNote =
+    !params.manualTest && (params.unansweredCount ?? 0) >= 1
+      ? `IMPORTANT (ANTI-SPAM BACKOFF): Your previous ${params.unansweredCount} proactive check-in(s) received NO reply from the user. Stay COMPLETELY SILENT with NO text unless there is an urgent, concrete blocker or time-critical update.`
+      : '';
+
   return [
     header,
     params.botName ? `Bot name: ${params.botName}` : '',
@@ -208,6 +223,7 @@ export function buildProactiveWakePrompt(params: {
     params.customHint ? `User proactive preference for this bot: ${clip(params.customHint, 300)}` : '',
     taskLines ? `Open tracked tasks:\n${taskLines}` : 'Open tracked tasks: none',
     transcriptLines ? `Recent conversation context:\n${transcriptLines}` : '',
+    unansweredNote,
     `Instructions: ${triggerRules} Match the language of the user's recent messages (Chinese or English). Keep it concise and authentic to your persona.`,
   ]
     .filter(Boolean)
@@ -299,12 +315,99 @@ export class ProactiveEngine {
 
   private recordHistory(
     userId: string,
-    entry: { agentId: string; decision: string; archetype: string; atMs: number },
+    entry: { agentId: string; decision: string; archetype: string; atMs: number; unansweredCount?: number },
   ): void {
     const scope = `proactive_history:${userId}`;
     const list = this.db.getJsonScope<Array<Record<string, unknown>>>(scope, []);
     const next = [...list, entry].slice(-100);
     this.db.setJsonScope(scope, next);
+  }
+
+  getLastUserInteractionAtMs(agentId: string): number {
+    const row = this.db.db
+      .prepare(
+        `SELECT MAX(timestamp_ms) AS ts FROM transcript_entries
+         WHERE agent_id = ? AND branched = 0
+           AND (
+             (kind = 'message' AND payload_json LIKE '%"role":"user"%')
+             OR kind = 'user-attachment'
+             OR kind = 'voice-call'
+           )`,
+      )
+      .get(agentId) as { ts?: number | null } | undefined;
+    return typeof row?.ts === 'number' && Number.isFinite(row.ts) ? row.ts : 0;
+  }
+
+  getBotDegradationState(
+    agentId: string,
+    ownerUserId: string,
+    baseCooldownMin: number,
+    cadenceFactor = 1,
+    nowMs = Date.now(),
+    hasOpenTasks = false,
+  ): ProactiveDegradationState {
+    const lastUserInteractionAtMs = this.getLastUserInteractionAtMs(agentId);
+    const history = this.db.getJsonScope<Array<{ agentId?: string; decision?: string; atMs?: number }>>(
+      `proactive_history:${ownerUserId}`,
+      [],
+    );
+    const unansweredCount = history.filter(
+      (h) => h.agentId === agentId && h.decision === 'sent' && Number(h.atMs ?? 0) > lastUserInteractionAtMs,
+    ).length;
+
+    const ag = this.db.getAgentRecord(agentId);
+    const cfgRow = this.db.db
+      .prepare('SELECT updated_at_ms FROM proactive_configs WHERE agent_id = ?')
+      .get(agentId) as { updated_at_ms?: number } | undefined;
+    const referenceTs =
+      lastUserInteractionAtMs > 0
+        ? lastUserInteractionAtMs
+        : Math.max(ag?.createdAtMs ?? nowMs, Number(cfgRow?.updated_at_ms ?? 0));
+    const daysSinceUserInteraction = Math.max(0, (nowMs - referenceTs) / 86_400_000);
+    const baseEffective = Math.max(5, Math.round(baseCooldownMin * cadenceFactor));
+
+    if (
+      unansweredCount >= 3 ||
+      (daysSinceUserInteraction >= 7 && unansweredCount >= 1) ||
+      (daysSinceUserInteraction >= 14 && !hasOpenTasks)
+    ) {
+      return {
+        tier: 'dormant',
+        unansweredCount,
+        backoffMultiplier: 0,
+        effectiveCooldownMin: baseEffective,
+        lastUserInteractionAtMs,
+        daysSinceUserInteraction,
+      };
+    }
+    if (unansweredCount === 2) {
+      return {
+        tier: 'backed_off',
+        unansweredCount,
+        backoffMultiplier: 8,
+        effectiveCooldownMin: Math.max(baseEffective * 8, 24 * 60),
+        lastUserInteractionAtMs,
+        daysSinceUserInteraction,
+      };
+    }
+    if (unansweredCount === 1) {
+      return {
+        tier: 'backed_off',
+        unansweredCount,
+        backoffMultiplier: 3,
+        effectiveCooldownMin: Math.max(baseEffective * 3, 4 * 60),
+        lastUserInteractionAtMs,
+        daysSinceUserInteraction,
+      };
+    }
+    return {
+      tier: 'active',
+      unansweredCount: 0,
+      backoffMultiplier: 1,
+      effectiveCooldownMin: baseEffective,
+      lastUserInteractionAtMs,
+      daysSinceUserInteraction,
+    };
   }
 
   async tick(nowMs = Date.now()): Promise<number> {
@@ -324,12 +427,18 @@ export class ProactiveEngine {
         mode?: string;
         maxDailyPerBot?: number;
         style?: string;
+        inactivityDegrade?: boolean;
       }>(`proactive_defaults:${ag.ownerUserId}`, {});
       if (defaults.enabled === false) continue;
 
       const botMem = this.db.getAgentMemory(agentId).content;
       const customHint = String(r.custom_hint ?? r.prompt_hint ?? '').trim();
-      const styleOverride = typeof r.style === 'string' && r.style.trim() ? r.style.trim() : defaults.style ?? 'auto';
+      const styleOverride =
+        typeof r.style_override === 'string' && r.style_override.trim()
+          ? r.style_override.trim()
+          : typeof r.style === 'string' && r.style.trim()
+            ? r.style.trim()
+            : defaults.style ?? 'auto';
       const persona = inferBotProactivePersona({
         name: ag.name,
         title: ag.title ?? undefined,
@@ -340,10 +449,57 @@ export class ProactiveEngine {
         styleOverride,
       });
 
+      const openTasks = this.db.listAgentTasks(agentId).map((t) => ({
+        key: t.key,
+        status: t.status,
+        title: t.title,
+        notes: t.notes,
+      }));
+      const hasOpenTasks = openTasks.some((t) => t.status === 'in_progress' || t.status === 'for_review');
+
       const baseCooldownMin = Math.max(5, Number(r.cooldown_minutes ?? 60));
-      const effectiveCooldownMin = Math.max(5, Math.round(baseCooldownMin * persona.cadenceFactor));
+      const baseEffectiveCooldownMin = Math.max(5, Math.round(baseCooldownMin * persona.cadenceFactor));
+      const degradation =
+        defaults.inactivityDegrade === false
+          ? {
+              tier: 'active' as const,
+              unansweredCount: 0,
+              backoffMultiplier: 1,
+              effectiveCooldownMin: baseEffectiveCooldownMin,
+              lastUserInteractionAtMs: this.getLastUserInteractionAtMs(agentId),
+              daysSinceUserInteraction: 0,
+            }
+          : this.getBotDegradationState(
+              agentId,
+              ag.ownerUserId,
+              baseCooldownMin,
+              persona.cadenceFactor,
+              nowMs,
+              hasOpenTasks,
+            );
+
+      if (degradation.tier === 'dormant') {
+        const history = this.db.getJsonScope<Array<{ agentId?: string; decision?: string; atMs?: number }>>(
+          `proactive_history:${ag.ownerUserId}`,
+          [],
+        );
+        const recentDormant = [...history]
+          .reverse()
+          .find((h) => h.agentId === agentId && h.decision === 'skipped_dormant');
+        if (!recentDormant || nowMs - Number(recentDormant.atMs ?? 0) >= 24 * 60 * 60_000) {
+          this.recordHistory(ag.ownerUserId, {
+            agentId,
+            decision: 'skipped_dormant',
+            archetype: persona.archetype,
+            atMs: nowMs,
+            unansweredCount: degradation.unansweredCount,
+          });
+        }
+        continue;
+      }
+
       const lastSent = Number(r.last_sent_at_ms ?? 0);
-      if (nowMs - lastSent < effectiveCooldownMin * 60_000) continue;
+      if (nowMs - lastSent < degradation.effectiveCooldownMin * 60_000) continue;
 
       const maxDaily = Number(r.max_daily_messages ?? defaults.maxDailyPerBot ?? 0);
       if (maxDaily > 0) {
@@ -379,12 +535,6 @@ export class ProactiveEngine {
         }
       }
 
-      const openTasks = this.db.listAgentTasks(agentId).map((t) => ({
-        key: t.key,
-        status: t.status,
-        title: t.title,
-        notes: t.notes,
-      }));
       const tail = this.db.getTranscriptTail(agentId, undefined, 8).entries;
       const recentTranscript = tail
         .filter((e) => e.kind === 'message' || e.kind === 'send-message')
@@ -403,6 +553,7 @@ export class ProactiveEngine {
         recentTranscript,
         customHint,
         idleMinutes,
+        unansweredCount: degradation.unansweredCount,
       });
 
       this.db.db.prepare('UPDATE proactive_configs SET last_sent_at_ms = ? WHERE agent_id = ?').run(nowMs, agentId);

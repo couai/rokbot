@@ -1052,7 +1052,13 @@ export class HostUpdatesService {
           const loc = upRes.headers.location;
           if ([301, 302, 303, 307, 308].includes(status) && loc && redirectsLeft > 0) {
             upRes.resume();
-            const nextUrl = new URL(loc, targetUrl);
+            let nextUrl: URL;
+            try {
+              nextUrl = new URL(loc, targetUrl);
+            } catch {
+              reject(badRequest('invalid redirect location'));
+              return;
+            }
             this.ensureSafeTargetUrl(nextUrl.toString(), true)
               .then((safeNext) => this.openUpstreamStream(safeNext, method, headers, redirectsLeft - 1))
               .then(resolve, reject);
@@ -1076,6 +1082,33 @@ export class HostUpdatesService {
       throw badRequest('missing url parameter');
     }
     const safeUrl = await this.ensureSafeTargetUrl(rawUrl.trim(), true);
+    if (!this.allowPrivateUpstream) {
+      const allowedOrigins = new Set<string>([
+        'https://github.com',
+        'https://objects.githubusercontent.com',
+        'https://release-assets.githubusercontent.com',
+      ]);
+      for (const u of [cfg.upstreamBaseUrl, ...Object.values(cfg.platformUrls)]) {
+        if (!u) continue;
+        try {
+          allowedOrigins.add(new URL(u).origin);
+        } catch {
+          // ignore
+        }
+      }
+      const normalizedRaw = safeUrl.toString();
+      let inCachedManifest = false;
+      for (const entry of this.memCache.values()) {
+        const serialized = JSON.stringify(entry.manifest);
+        if (serialized.includes(normalizedRaw) || serialized.includes(rawUrl.trim())) {
+          inCachedManifest = true;
+          break;
+        }
+      }
+      if (!allowedOrigins.has(safeUrl.origin) && !inCachedManifest) {
+        throw forbidden('update download URL origin is not allowed');
+      }
+    }
     const method = (req.method ?? 'GET').toUpperCase() === 'HEAD' ? 'HEAD' : 'GET';
     const upstreamHeaders: Record<string, string> = {};
     if (typeof req.headers.range === 'string' && req.headers.range.trim()) {
