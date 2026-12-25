@@ -1,6 +1,6 @@
 {
   "name": "rokbot",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "RokBot self-hosting CLI, full-screen terminal GUI (TUI), and external Tailcat P2P manager",
   "license": "SEE LICENSE IN LICENSE",
   "type": "module",

@@ -1918,7 +1918,7 @@ export class RpcRouter {
       case 'listBoxWindows': {
         const id = optStr(args, 'agentId', method) ?? str(args, 'id', method, { min: 1 });
         this.deps.auth.assertAgentAccess(auth, id);
-        const client = this.deps.boxManager.getClientForAgent(id);
+        const client = await this.deps.boxManager.ensureClientForAgent(id, auth.user.id);
         if (client) {
           try {
             const winRes = await client.listWindows();
@@ -1937,7 +1937,7 @@ export class RpcRouter {
         const id = optStr(args, 'agentId', method) ?? str(args, 'id', method, { min: 1 });
         this.deps.auth.assertAgentAccess(auth, id);
         const windowId = optStr(args, 'windowId', method) ?? String(optNum(args, 'windowIndex', method) ?? 1);
-        const client = this.deps.boxManager.getClientForAgent(id);
+        const client = await this.deps.boxManager.ensureClientForAgent(id, auth.user.id);
         let focused = false;
         if (client) {
           try {
@@ -1955,7 +1955,7 @@ export class RpcRouter {
         this.deps.auth.assertAgentAccess(auth, id);
         const width = Math.max(320, Math.min(3840, optNum(args, 'width', method) ?? 1280));
         const height = Math.max(240, Math.min(2160, optNum(args, 'height', method) ?? 800));
-        const client = this.deps.boxManager.getClientForAgent(id);
+        const client = await this.deps.boxManager.ensureClientForAgent(id, auth.user.id);
         let applied = false;
         if (client) {
           try {

@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "registryName": "RokBot Extensions Registry",
-  "updatedAt": "2026-12-24T20:16:45.247Z",
+  "updatedAt": "2026-12-24T22:53:17.217Z",
   "plugins": [
     {
       "id": "agy-remote",
@@ -10,10 +10,10 @@
         "en": "AGY Remote"
       },
       "description": {
-        "zh": "自动发现本机 Antigravity 桌面端端口并自动托管代理，优先通过 Tailcat P2P 或现有 RokBot 连接转发，无需手动运行 proxy.mjs 或配置公网域名。",
-        "en": "Automatically discovers Antigravity Desktop on this machine, hosts an embedded proxy, and forwards traffic via Tailcat P2P or the existing RokBot connection."
+        "zh": "自动发现本机 Antigravity 桌面端端口并自动托管代理，优先通过 Tailcat P2P 或现有 RokBot 连接转发；支持对话内控制任务与完成触发 Bot 提醒。",
+        "en": "Automatically discovers Antigravity Desktop, hosts an embedded proxy via Tailcat P2P or RokBot tunnel, supports deep chat control, and triggers Bot reminders on completion."
       },
-      "version": "1.1.0",
+      "version": "1.2.0",
       "author": "RokBot",
       "category": "development",
       "tags": [
@@ -21,6 +21,7 @@
         "remote",
         "tailcat",
         "auto-discovery",
+        "bot-trigger",
         "ports"
       ],
       "icon": "terminal",
@@ -32,20 +33,20 @@
         "win32",
         "linux"
       ],
-      "bundleUrl": "https://updates.rokbot.cosfoc.com/plugins/bundles/agy-remote-1.1.0.json",
-      "sha256": "54ae06cecb6800e6550e79007e4f116d1d5923a28eb5ca9ee1a83e7c22a82e91",
+      "bundleUrl": "https://updates.rokbot.cosfoc.com/plugins/bundles/agy-remote-1.2.0.json",
+      "sha256": "de6fba7d162fd7b3cf2244a20eea3f2a6980e4bb1f1990e603ba332bff48661e",
       "bundle": {
         "manifest": {
           "id": "agy-remote",
-          "apiVersion": 1,
-          "version": "1.1.0",
+          "apiVersion": 2,
+          "version": "1.2.0",
           "name": {
             "zh": "反重力远程 (AGY Remote)",
             "en": "AGY Remote"
           },
           "description": {
-            "zh": "自动发现本机 Antigravity 桌面端端口并自动托管代理，优先通过 Tailcat P2P 或现有 RokBot 连接转发，无需手动运行 proxy.mjs 或配置公网域名。",
-            "en": "Automatically discovers Antigravity Desktop on this machine, hosts an embedded proxy, and forwards traffic via Tailcat P2P or the existing RokBot connection."
+            "zh": "自动发现本机 Antigravity 桌面端端口并自动托管代理，优先通过 Tailcat P2P 或现有 RokBot 连接转发；支持对话内控制任务与完成触发 Bot 提醒。",
+            "en": "Automatically discovers Antigravity Desktop, hosts an embedded proxy via Tailcat P2P or RokBot tunnel, supports deep chat control, and triggers Bot reminders on completion."
           },
           "author": "RokBot",
           "license": "LicenseRef-AGPL-3.0-or-later-NoClaude",
@@ -55,6 +56,7 @@
             "remote",
             "tailcat",
             "auto-discovery",
+            "bot-trigger",
             "ports"
           ],
           "icon": "terminal",
@@ -68,11 +70,43 @@
           "permissions": {
             "network": [
               "local",
+              "lan",
               "tailcat"
             ],
             "filesystem": "read-daemon",
-            "shell": false
+            "shell": false,
+            "botWake": true,
+            "notifications": true
           },
+          "events": [
+            "task_done",
+            "waiting_for_user"
+          ],
+          "promptInstructions": {
+            "zh": "当用户询问本机 Antigravity 任务状态或项目进展时，优先调用 plugin_agy_remote_status / plugin_agy_remote_conversations；需要完成后提醒某个 Bot 时，传入 notifyOnDone: true。",
+            "en": "Prefer plugin_agy_remote_status / plugin_agy_remote_conversations to inspect live Antigravity tasks, and pass notifyOnDone: true to trigger Bot reminders on completion."
+          },
+          "settingsSchema": [
+            {
+              "key": "upstreamUrl",
+              "type": "url",
+              "label": {
+                "zh": "上游地址",
+                "en": "Upstream URL"
+              },
+              "placeholder": "auto",
+              "default": "auto"
+            },
+            {
+              "key": "defaultProjectId",
+              "type": "string",
+              "label": {
+                "zh": "默认项目 ID",
+                "en": "Default Project ID"
+              },
+              "default": ""
+            }
+          ],
           "ui": {
             "entry": "ui/index.html",
             "title": {
@@ -90,7 +124,7 @@
           {
             "path": "rokbot-plugin.json",
             "encoding": "utf8",
-            "content": "{\n  \"id\": \"agy-remote\",\n  \"apiVersion\": 1,\n  \"version\": \"1.1.0\",\n  \"name\": {\n    \"zh\": \"反重力远程 (AGY Remote)\",\n    \"en\": \"AGY Remote\"\n  },\n  \"description\": {\n    \"zh\": \"自动发现本机 Antigravity 桌面端端口并自动托管代理，优先通过 Tailcat P2P 或现有 RokBot 连接转发，无需手动运行 proxy.mjs 或配置公网域名。\",\n    \"en\": \"Automatically discovers Antigravity Desktop on this machine, hosts an embedded proxy, and forwards traffic via Tailcat P2P or the existing RokBot connection.\"\n  },\n  \"author\": \"RokBot\",\n  \"license\": \"LicenseRef-AGPL-3.0-or-later-NoClaude\",\n  \"category\": \"development\",\n  \"tags\": [\"antigravity\", \"remote\", \"tailcat\", \"auto-discovery\", \"ports\"],\n  \"icon\": \"terminal\",\n  \"experimental\": false,\n  \"platforms\": [\"darwin\", \"win32\", \"linux\"],\n  \"entry\": \"index.mjs\",\n  \"permissions\": {\n    \"network\": [\"local\", \"tailcat\"],\n    \"filesystem\": \"read-daemon\",\n    \"shell\": false\n  },\n  \"ui\": {\n    \"entry\": \"ui/index.html\",\n    \"title\": {\n      \"zh\": \"AGY Remote 控制台\",\n      \"en\": \"AGY Remote Console\"\n    }\n  }\n}\n"
+            "content": "{\n  \"id\": \"agy-remote\",\n  \"apiVersion\": 2,\n  \"version\": \"1.2.0\",\n  \"name\": {\n    \"zh\": \"反重力远程 (AGY Remote)\",\n    \"en\": \"AGY Remote\"\n  },\n  \"description\": {\n    \"zh\": \"自动发现本机 Antigravity 桌面端端口并自动托管代理，优先通过 Tailcat P2P 或现有 RokBot 连接转发；支持对话内控制任务与完成触发 Bot 提醒。\",\n    \"en\": \"Automatically discovers Antigravity Desktop, hosts an embedded proxy via Tailcat P2P or RokBot tunnel, supports deep chat control, and triggers Bot reminders on completion.\"\n  },\n  \"author\": \"RokBot\",\n  \"license\": \"LicenseRef-AGPL-3.0-or-later-NoClaude\",\n  \"category\": \"development\",\n  \"tags\": [\"antigravity\", \"remote\", \"tailcat\", \"auto-discovery\", \"bot-trigger\", \"ports\"],\n  \"icon\": \"terminal\",\n  \"experimental\": false,\n  \"platforms\": [\"darwin\", \"win32\", \"linux\"],\n  \"entry\": \"index.mjs\",\n  \"permissions\": {\n    \"network\": [\"local\", \"lan\", \"tailcat\"],\n    \"filesystem\": \"read-daemon\",\n    \"shell\": false,\n    \"botWake\": true,\n    \"notifications\": true\n  },\n  \"events\": [\"task_done\", \"waiting_for_user\"],\n  \"promptInstructions\": {\n    \"zh\": \"当用户询问本机 Antigravity 任务状态或项目进展时，优先调用 plugin_agy_remote_status / plugin_agy_remote_conversations；需要完成后提醒某个 Bot 时，传入 notifyOnDone: true。\",\n    \"en\": \"Prefer plugin_agy_remote_status / plugin_agy_remote_conversations to inspect live Antigravity tasks, and pass notifyOnDone: true to trigger Bot reminders on completion.\"\n  },\n  \"settingsSchema\": [\n    {\n      \"key\": \"upstreamUrl\",\n      \"type\": \"url\",\n      \"label\": { \"zh\": \"上游地址\", \"en\": \"Upstream URL\" },\n      \"placeholder\": \"auto\",\n      \"default\": \"auto\"\n    },\n    {\n      \"key\": \"defaultProjectId\",\n      \"type\": \"string\",\n      \"label\": { \"zh\": \"默认项目 ID\", \"en\": \"Default Project ID\" },\n      \"default\": \"\"\n    }\n  ],\n  \"ui\": {\n    \"entry\": \"ui/index.html\",\n    \"title\": {\n      \"zh\": \"AGY Remote 控制台\",\n      \"en\": \"AGY Remote Console\"\n    }\n  }\n}\n"
           },
           {
             "path": "ui/app.css",

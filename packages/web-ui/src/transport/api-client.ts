@@ -425,9 +425,11 @@ export type PluginWidgetPayload =
 export interface PluginConfigField {
   key: string;
   label: I18nText;
-  type: 'string' | 'boolean' | 'select';
+  type: 'string' | 'url' | 'number' | 'boolean' | 'select';
   options?: string[];
   defaultValue?: unknown;
+  placeholder?: string;
+  description?: I18nText | string;
 }
 
 export interface PluginSlashCommandDef {
@@ -469,6 +471,9 @@ export interface InstalledPluginRecord {
   running: boolean;
   hasUi: boolean;
   source: 'builtin' | 'marketplace' | 'custom';
+  overridingBuiltin?: boolean;
+  events?: string[];
+  promptInstructions?: I18nText | string;
   capabilities: string[];
   permissions: string[];
   config: Record<string, unknown>;
@@ -497,6 +502,11 @@ export interface MarketplacePluginItem {
   category: string;
   builtin?: boolean;
   installed?: boolean;
+  installedVersion?: string | null;
+  updateAvailable?: boolean;
+  overridingBuiltin?: boolean;
+  canOverrideBuiltin?: boolean;
+  registryUrl?: string;
   enabled?: boolean;
   experimental?: boolean;
   permissions?: string[];
@@ -2428,6 +2438,79 @@ export class RokBotApi {
       method: 'POST',
       path: `/local/plugins/${encodeURIComponent(pluginId)}/action`,
       body,
+    });
+    return r.data;
+  }
+
+  async reloadPlugin(pluginId?: string): Promise<{ ok: boolean; pluginId: string | null; plugins: InstalledPluginRecord[] }> {
+    const r = await this.transport.request<{ ok: boolean; pluginId: string | null; plugins: InstalledPluginRecord[] }>({
+      method: 'POST',
+      path: '/local/plugins/marketplace/reload',
+      body: pluginId ? { pluginId } : {},
+    });
+    return r.data;
+  }
+
+  async upgradePlugin(body: {
+    pluginId: string;
+    registryUrl?: string;
+    bundle?: Record<string, unknown>;
+  }): Promise<{ ok: boolean; id: string; plugin: InstalledPluginRecord }> {
+    const r = await this.transport.request<{ ok: boolean; id: string; plugin: InstalledPluginRecord }>({
+      method: 'POST',
+      path: '/local/plugins/marketplace/upgrade',
+      body,
+    });
+    return r.data;
+  }
+
+  async listPluginTriggers(pluginId?: string): Promise<{
+    ok: boolean;
+    triggers: Array<Record<string, unknown>>;
+    history: Array<Record<string, unknown>>;
+    bots: Array<{ id: string; name: string; title: string; isGroup: boolean }>;
+  }> {
+    const qs = pluginId ? `?pluginId=${encodeURIComponent(pluginId)}` : '';
+    const r = await this.transport.request<{
+      ok: boolean;
+      triggers: Array<Record<string, unknown>>;
+      history: Array<Record<string, unknown>>;
+      bots: Array<{ id: string; name: string; title: string; isGroup: boolean }>;
+    }>({ method: 'GET', path: `/local/plugins/triggers${qs}` });
+    return r.data;
+  }
+
+  async createPluginTrigger(body: Record<string, unknown>): Promise<{ ok: boolean; trigger: Record<string, unknown> }> {
+    const r = await this.transport.request<{ ok: boolean; trigger: Record<string, unknown> }>({
+      method: 'POST',
+      path: '/local/plugins/triggers',
+      body,
+    });
+    return r.data;
+  }
+
+  async updatePluginTrigger(id: string, patch: Record<string, unknown>): Promise<{ ok: boolean; trigger: Record<string, unknown> }> {
+    const r = await this.transport.request<{ ok: boolean; trigger: Record<string, unknown> }>({
+      method: 'PATCH',
+      path: `/local/plugins/triggers/${encodeURIComponent(id)}`,
+      body: patch,
+    });
+    return r.data;
+  }
+
+  async deletePluginTrigger(id: string): Promise<{ ok: boolean; deleted: boolean; id: string }> {
+    const r = await this.transport.request<{ ok: boolean; deleted: boolean; id: string }>({
+      method: 'DELETE',
+      path: `/local/plugins/triggers/${encodeURIComponent(id)}`,
+    });
+    return r.data;
+  }
+
+  async testPluginTrigger(id: string): Promise<{ ok: boolean; triggerId: string; results: Record<string, unknown> }> {
+    const r = await this.transport.request<{ ok: boolean; triggerId: string; results: Record<string, unknown> }>({
+      method: 'POST',
+      path: `/local/plugins/triggers/${encodeURIComponent(id)}/test`,
+      body: {},
     });
     return r.data;
   }

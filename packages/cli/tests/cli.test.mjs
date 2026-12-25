@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { main, cliVersion } from '../src/main.mjs';
+import { renderDockerCompose } from '../src/lib/state.mjs';
 import { renderTerminalQr } from '../src/lib/qr.mjs';
 import { displayWidth, truncateWidth } from '../src/tui/engine.mjs';
 import { createTuiState, renderFrame, TUI_PANELS } from '../src/tui/app.mjs';
@@ -139,4 +140,12 @@ rl.once('line', (line) => {
     await new Promise((r) => mockSrv.close(r));
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
+});
+
+test('renderDockerCompose defaults to public GHCR images and healthy box dependency', () => {
+  const compose = renderDockerCompose({ port: 18990 });
+  assert.match(compose, /image:\s*ghcr\.io\/hongfaqiu\/rokbot-box:latest/);
+  assert.match(compose, /image:\s*ghcr\.io\/hongfaqiu\/rokbot-host:latest/);
+  assert.match(compose, /ROKBOT_BOX_UPSTREAM_IMAGE:\s*ghcr\.io\/hongfaqiu\/rokbot-box:latest/);
+  assert.match(compose, /condition:\s*service_healthy/);
 });

@@ -8,9 +8,12 @@ import { getPluginEngine } from './engine.js';
 import {
   AGY_REMOTE_MOUNT_PREFIX,
   AGY_REMOTE_PLUGIN_ID,
+  fetchAgyHealth,
   listAgyMachines,
+  resolveAgyTarget,
   type AgyRuntimeContext,
 } from './agy-remote.js';
+import { listAgyProjects } from './agy-remote-client.js';
 import { readInstalledPluginStaticAsset, validateRegistryUrl, type RemotePluginBundle } from './hot-plug.js';
 
 export interface PluginRouteDeps {
@@ -145,6 +148,86 @@ export async function handlePluginRoutes(
     return true;
   }
 
+  if (pathname === '/local/plugins/agy-remote/overview' && method === 'GET') {
+    const plugin = engine.getInstalled(AGY_REMOTE_PLUGIN_ID);
+    const config = plugin?.config ?? {};
+    const health = await fetchAgyHealth(config, deps.agyRuntime, auth.user.id);
+    let projects: unknown[] = [];
+    if (health.online && health.hubOnline) {
+      const target = await resolveAgyTarget(config, deps.agyRuntime, auth.user.id);
+      if (target?.kind === 'http') {
+        projects = await listAgyProjects(target.url, { mountPrefix: AGY_REMOTE_MOUNT_PREFIX }).catch(() => []);
+      }
+    }
+    const trig = engine.getTriggerEngine();
+    sendJson(res, 200, {
+      ok: true,
+      enabled: plugin?.enabled ?? false,
+      config,
+      health,
+      projects,
+      triggers: trig ? trig.listTriggers({ pluginId: AGY_REMOTE_PLUGIN_ID, userId: auth.user.id, role: auth.user.role }) : [],
+      history: trig ? trig.getHistory({ pluginId: AGY_REMOTE_PLUGIN_ID, userId: auth.user.id, role: auth.user.role, limit: 20 }) : [],
+      bots: trig ? trig.listAvailableBots(auth.user.id, auth.user.role) : [],
+    });
+    return true;
+  }
+
+  /* ---------------------- Generic /local/plugins/triggers ---------------------- */
+  if (pathname === '/local/plugins/triggers' || pathname === '/local/plugins/agy-remote/triggers') {
+    const trig = engine.getTriggerEngine();
+    if (!trig) throw badRequest('plugin trigger engine unavailable');
+    const scopedPlugin = pathname.includes('/agy-remote/') ? AGY_REMOTE_PLUGIN_ID : (url.searchParams.get('pluginId') || undefined);
+    if (method === 'GET') {
+      sendJson(res, 200, {
+        ok: true,
+        triggers: trig.listTriggers({ pluginId: scopedPlugin, userId: auth.user.id, role: auth.user.role }),
+        history: trig.getHistory({ pluginId: scopedPlugin, userId: auth.user.id, role: auth.user.role, limit: 50 }),
+        bots: trig.listAvailableBots(auth.user.id, auth.user.role),
+      });
+      return true;
+    }
+    if (method === 'POST') {
+      const body = (await readJson(req, 64 * 1024)) as Record<string, unknown>;
+      const trigger = trig.createTrigger(
+        {
+          ...body,
+          ...(pathname.includes('/agy-remote/') ? { pluginId: AGY_REMOTE_PLUGIN_ID } : {}),
+        },
+        { userId: auth.user.id, role: auth.user.role },
+      );
+      sendJson(res, 201, { ok: true, trigger });
+      return true;
+    }
+  }
+
+  const trgTestMatch = /^\/local\/plugins\/(?:agy-remote\/)?triggers\/([A-Za-z0-9_-]{1,128})\/test$/.exec(pathname);
+  if (trgTestMatch && method === 'POST') {
+    const trig = engine.getTriggerEngine();
+    if (!trig) throw badRequest('plugin trigger engine unavailable');
+    const out = await trig.testTrigger(trgTestMatch[1]!, { userId: auth.user.id, role: auth.user.role });
+    sendJson(res, 200, out);
+    return true;
+  }
+
+  const trgItemMatch = /^\/local\/plugins\/(?:agy-remote\/)?triggers\/([A-Za-z0-9_-]{1,128})$/.exec(pathname);
+  if (trgItemMatch) {
+    const trig = engine.getTriggerEngine();
+    if (!trig) throw badRequest('plugin trigger engine unavailable');
+    const id = trgItemMatch[1]!;
+    if (method === 'PATCH' || method === 'PUT') {
+      const body = (await readJson(req, 64 * 1024)) as Record<string, unknown>;
+      const trigger = trig.updateTrigger(id, body, { userId: auth.user.id, role: auth.user.role });
+      sendJson(res, 200, { ok: true, trigger });
+      return true;
+    }
+    if (method === 'DELETE') {
+      const out = trig.deleteTrigger(id, { userId: auth.user.id, role: auth.user.role });
+      sendJson(res, 200, out);
+      return true;
+    }
+  }
+
   if (pathname === '/local/plugins/runtime' && method === 'GET') {
     const agentId = url.searchParams.get('agentId')?.trim() || 'main';
     sendJson(res, 200, engine.buildRuntime(agentId));
@@ -159,7 +242,9 @@ export async function handlePluginRoutes(
     return true;
   }
 
-  if (pathname === '/local/plugins/marketplace/install' && method === 'POST') {
+  if (pathname === '/local/plugins/marketplace/install' || pathname === '/local/plugins/marketplace/upgrade') {
+    if (method !== 'POST') return false;
+    const isUpgrade = pathname.endsWith('/upgrade');
     const body = (await readJson(req, 3 * 1024 * 1024)) as Record<string, unknown>;
     const plugin = await engine.installRemoteOrBundlePlugin({
       pluginId: typeof body.pluginId === 'string' ? body.pluginId : undefined,
@@ -173,8 +258,17 @@ export async function handlePluginRoutes(
         ? (body.config as Record<string, unknown>)
         : undefined,
       machineId: typeof body.machineId === 'string' ? body.machineId : undefined,
+      allowBuiltinOverride: isUpgrade ? true : body.allowBuiltinOverride !== false,
     });
     sendJson(res, 200, { ok: true, id: plugin.id, plugin });
+    return true;
+  }
+
+  if (pathname === '/local/plugins/marketplace/reload' && method === 'POST') {
+    const body = (await readJson(req, 16 * 1024)) as Record<string, unknown>;
+    const pluginId = typeof body.pluginId === 'string' && body.pluginId.trim() ? body.pluginId.trim() : undefined;
+    const resData = await engine.reloadPlugin(pluginId);
+    sendJson(res, 200, resData);
     return true;
   }
 
@@ -195,8 +289,8 @@ export async function handlePluginRoutes(
     const body = (await readJson(req, 32 * 1024)) as Record<string, unknown>;
     const pluginId = String(body.pluginId ?? '').trim();
     if (!pluginId) throw badRequest('pluginId required');
-    engine.uninstallPlugin(pluginId);
-    sendJson(res, 200, { ok: true, id: pluginId });
+    const out = engine.uninstallPlugin(pluginId);
+    sendJson(res, 200, { ok: true, id: pluginId, ...out });
     return true;
   }
 

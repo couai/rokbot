@@ -852,4 +852,109 @@ describe('Phase C: Cloud Computer VNC Bridge Upgrades', () => {
     sb.exec({ rokbotVncCmd: 'resetZoom' });
     expect(sb.postedParent.some((m: any) => m?.event === 'haptic' && m?.haptic === 'detent')).toBe(true);
   });
+
+  it('maps zoomed touch coordinates accurately in unscaled canvas space, avoids capture overlay deadlock, resyncs viewOnly on connect, and allows 360ms trackpad taps', () => {
+    // 1. Zoom 2.0x coordinate mapping (both direct and trackpad modes)
+    const sb = createBridgeSandbox({ query: '?autoconnect=true&resize=scale&pointer_mode=direct&view_only=false' });
+    const stageW = 1000;
+    const stageH = 700;
+    const baseScale = Math.min(stageW / 1280, stageH / 800); // 0.78125
+    const unscaledW = Math.round(1280 * baseScale); // 1000
+    const unscaledH = Math.round(800 * baseScale); // 625
+    let currentZoom = 1;
+    sb.canvasEl.style = { width: `${unscaledW}px`, height: `${unscaledH}px`, transform: '', transformOrigin: '' };
+    sb.canvasEl.getBoundingClientRect = () => {
+      const w = unscaledW * currentZoom;
+      const h = unscaledH * currentZoom;
+      return { left: (stageW - w) / 2, top: (stageH - h) / 2, width: w, height: h };
+    };
+
+    const windowListeners: Record<string, Array<(e: Record<string, unknown>) => void>> = {};
+    const origWinAdd = (sb as unknown as { documentObj: unknown }).documentObj;
+    void origWinAdd;
+
+    // Set zoom to 2.0x
+    sb.exec({ rokbotVncCmd: 'setZoom', scale: 2.0 });
+    currentZoom = 2.0;
+
+    // Tap framebuffer (640, 400) — exact center, and (560, 764) — bottom dock
+    const rect2 = (sb.canvasEl.getBoundingClientRect as () => { left: number; top: number; width: number; height: number })();
+    const tapX = rect2.left + (560 / 1280) * rect2.width;
+    const tapY = rect2.top + (764 / 800) * rect2.height;
+
+    const touchEvt = (target: unknown, touches: Array<{ clientX: number; clientY: number }>) => ({
+      target,
+      touches,
+      preventDefault: () => {},
+      stopImmediatePropagation: () => {},
+    });
+
+    sb.dispatchedCanvasEvents.length = 0;
+    sb.setNow(1000);
+    sb.docListeners.touchstart![0]!(touchEvt(sb.canvasEl, [{ clientX: tapX, clientY: tapY }]));
+    sb.setNow(1060);
+    sb.docListeners.touchend![0]!(touchEvt(sb.canvasEl, []));
+
+    const md = sb.dispatchedCanvasEvents.find((e) => e.type === 'mousedown')!;
+    expect(md).toBeTruthy();
+    // Simulate noVNC's clientToElement + Display.absX/Y (divides by unscaled display._scale = unscaledW / 1280)
+    const novncScale = unscaledW / 1280;
+    const mappedFbX = (Number(md.clientX) - rect2.left) / novncScale;
+    const mappedFbY = (Number(md.clientY) - rect2.top) / novncScale;
+    expect(mappedFbX).toBeCloseTo(560, 0);
+    expect(mappedFbY).toBeCloseTo(764, 0);
+
+    // 2. Trackpad mode allows 360ms single-tap (< LONG_PRESS_MS = 480ms)
+    sb.exec({ rokbotVncCmd: 'setPointerMode', mode: 'trackpad' });
+    sb.dispatchedCanvasEvents.length = 0;
+    sb.setNow(2000);
+    sb.docListeners.touchstart![0]!(touchEvt(sb.canvasEl, [{ clientX: 500, clientY: 350 }]));
+    sb.setNow(2360);
+    sb.docListeners.touchend![0]!(touchEvt(sb.canvasEl, []));
+    expect(sb.dispatchedCanvasEvents.filter((e) => e.type === 'mousedown')).toHaveLength(1);
+    expect(sb.dispatchedCanvasEvents.filter((e) => e.type === 'mouseup')).toHaveLength(1);
+
+    // 3. #noVNC_mouse_capture_elem is treated as a stage event and cleared on mousedown/mouseup
+    const captureElem = { id: 'noVNC_mouse_capture_elem', style: { display: '' } };
+    (sb.documentObj as { getElementById: (id: string) => unknown }).getElementById = ((orig) => (id: string) =>
+      id === 'noVNC_mouse_capture_elem' ? captureElem : orig(id))(
+      (sb.documentObj as { getElementById: (id: string) => unknown }).getElementById,
+    );
+    let prevented = false;
+    sb.docListeners.touchstart![0]!({
+      target: captureElem,
+      touches: [{ clientX: 500, clientY: 350 }],
+      preventDefault: () => {
+        prevented = true;
+      },
+      stopImmediatePropagation: () => {},
+    });
+    expect(prevented).toBe(true);
+    sb.setNow(2400);
+    sb.docListeners.touchend![0]!({
+      target: captureElem,
+      touches: [],
+      preventDefault: () => {},
+      stopImmediatePropagation: () => {},
+    });
+    expect(captureElem.style.display).toBe('none');
+    void windowListeners;
+
+    // 4. Pre-connect setViewOnly(false) re-dispatches change once noVNC_connected becomes true
+    const preSb = createBridgeSandbox({
+      initialConnected: false,
+      query: '?autoconnect=true&resize=scale&pointer_mode=trackpad&view_only=true',
+    });
+    let changeCount = 0;
+    preSb.voEl.dispatchEvent = () => {
+      changeCount += 1;
+      return true;
+    };
+    preSb.exec({ rokbotVncCmd: 'setViewOnly', value: false });
+    expect(preSb.voEl.checked).toBe(false);
+    const changesBeforeConnect = changeCount;
+    preSb.classSet.add('noVNC_connected');
+    preSb.mutationCallbacks[0]!();
+    expect(changeCount).toBeGreaterThan(changesBeforeConnect);
+  });
 });

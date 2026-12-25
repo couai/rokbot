@@ -1,4 +1,6 @@
 import { createHmac } from 'node:crypto';
+import fs from 'node:fs/promises';
+import path from 'node:path';
 import { assertSafeFetchUrl } from '../connectors/local-mcp.js';
 import type { EventBus } from '../events/bus.js';
 import type { ToolExecutionResult } from '../kernel/tools.js';
@@ -11,9 +13,11 @@ import {
   BUILTIN_PLUGIN_MAP,
 } from './catalog.js';
 import {
+  compareSemver,
   fetchAndVerifyRemoteBundle,
   fetchRemoteRegistryItems,
   installBundleToDisk,
+  pluginInstallDir,
   removePluginFromDisk,
   type RemotePluginBundle,
   type RemoteRegistryEntry,
@@ -24,10 +28,23 @@ import {
   discoverAgyLanPorts,
   fetchAgyHealth,
   invalidateAgyUpstreamCache,
+  resolveAgyTarget,
   testAgyPush,
   toggleAgyCaffeinate,
   type AgyRuntimeContext,
 } from './agy-remote.js';
+import {
+  cancelAgyTask,
+  createAgyTask,
+  getAgyConversationDetail,
+  listAgyConversations,
+  listAgyProjects,
+  normalizeAgyUpstreamInput,
+  respondAgyInteraction,
+  sendAgyMessage,
+  updateAgyConversation,
+} from './agy-remote-client.js';
+import type { PluginTriggerEngine } from './triggers.js';
 import {
   PLUGIN_CATEGORIES,
   PLUGIN_SLOTS,
@@ -92,6 +109,7 @@ export class PluginEngine {
   private readonly tickets = new Map<string, UiTicketEntry>();
   private bus?: EventBus;
   private agyRuntime?: AgyRuntimeContext;
+  private triggers?: PluginTriggerEngine;
   private fetchImpl: FetchLike;
 
   constructor(
@@ -118,6 +136,18 @@ export class PluginEngine {
 
   attachAgyRuntime(runtime: AgyRuntimeContext): void {
     this.agyRuntime = runtime;
+  }
+
+  attachTriggerEngine(triggers: PluginTriggerEngine): void {
+    this.triggers = triggers;
+  }
+
+  getTriggerEngine(): PluginTriggerEngine | undefined {
+    return this.triggers;
+  }
+
+  getAgyRuntime(): AgyRuntimeContext | undefined {
+    return this.agyRuntime;
   }
 
   setFetchImpl(fetchImpl: FetchLike): void {
@@ -179,6 +209,9 @@ export class PluginEngine {
       running: Boolean(row.running ?? row.enabled),
       hasUi,
       source,
+      overridingBuiltin: Boolean(manifest && BUILTIN_PLUGIN_MAP.has(id) && source !== 'builtin' && row.third_party),
+      ...(manifest?.events ? { events: manifest.events } : {}),
+      ...(manifest?.promptInstructions ? { promptInstructions: manifest.promptInstructions } : {}),
       capabilities,
       permissions,
       config,
@@ -302,9 +335,42 @@ export class PluginEngine {
       allowLocalHttp: opts.allowLocalHttp,
     });
 
-    const byId = new Map<string, MarketplacePluginItem>(base.items.map((i) => [i.id, i]));
+    const byId = new Map<string, MarketplacePluginItem>(
+      base.items.map((i) => {
+        const inst = installedMap.get(i.id);
+        return [
+          i.id,
+          {
+            ...i,
+            installedVersion: inst?.version ?? null,
+            updateAvailable: Boolean(inst && compareSemver(i.version, inst.version) > 0),
+            overridingBuiltin: Boolean(inst?.overridingBuiltin),
+            canOverrideBuiltin: false,
+          },
+        ];
+      }),
+    );
     for (const remote of remoteItems) {
-      if (byId.has(remote.id)) continue;
+      const existing = byId.get(remote.id);
+      if (existing) {
+        const remoteHasBundle = Boolean(remote.bundle || remote.bundleUrl);
+        const remoteNewer = compareSemver(remote.version, existing.version) > 0;
+        if (remoteHasBundle || remoteNewer) {
+          const inst = installedMap.get(remote.id);
+          byId.set(remote.id, {
+            ...existing,
+            version: remoteNewer ? remote.version : existing.version,
+            installedVersion: inst?.version ?? existing.installedVersion ?? null,
+            updateAvailable: Boolean(inst && compareSemver(remoteNewer ? remote.version : existing.version, inst.version) > 0),
+            overridingBuiltin: Boolean(inst?.overridingBuiltin),
+            canOverrideBuiltin: remoteHasBundle,
+            ...(remote.registryUrl ? { registryUrl: remote.registryUrl } : {}),
+            ...(remote.bundleUrl ? { bundleUrl: remote.bundleUrl } : {}),
+            ...(remote.sha256 ? { sha256: remote.sha256 } : {}),
+          } as MarketplacePluginItem);
+        }
+        continue;
+      }
       if (cat && cat !== 'all' && remote.category.toLowerCase() !== cat) continue;
       if (q) {
         const hay = `${remote.id} ${remote.name.en} ${remote.name.zh} ${remote.description.en} ${remote.description.zh} ${remote.category}`.toLowerCase();
@@ -314,6 +380,8 @@ export class PluginEngine {
       const copy: MarketplacePluginItem & { source?: string; registryUrl?: string; bundleUrl?: string; sha256?: string } = {
         ...remote,
         installed: Boolean(installed),
+        installedVersion: installed?.version ?? null,
+        updateAvailable: Boolean(installed && compareSemver(remote.version, installed.version) > 0),
         enabled: installed?.enabled ?? false,
         builtin: false,
       };
@@ -337,14 +405,19 @@ export class PluginEngine {
       machineId?: string;
       bundle?: RemotePluginBundle;
       registryUrl?: string;
+      allowBuiltinOverride?: boolean;
     },
     opts: { allowLocalHttp?: boolean } = {},
   ): Promise<InstalledPluginRecord> {
+    const allowOverride = input.allowBuiltinOverride !== false;
     if (input.bundle && input.bundle.manifest && Array.isArray(input.bundle.files)) {
       const normalized = validatePluginManifest({
         ...input.bundle.manifest,
         category: input.bundle.manifest.category ?? 'productivity',
-      });
+      }, { allowBuiltinId: allowOverride });
+      if (!allowOverride && (normalized.id === 'cua-driver' || BUILTIN_PLUGIN_MAP.has(normalized.id))) {
+        throw forbidden(`Built-in plugin "${normalized.id}" override is disabled`);
+      }
       await installBundleToDisk({
         dataDir: this.db.dataDir,
         pluginId: normalized.id,
@@ -352,15 +425,20 @@ export class PluginEngine {
         files: input.bundle.files,
         registryUrl: input.registryUrl ?? null,
       });
-      return this.upsertManifestPlugin(normalized, {
+      const rec = this.upsertManifestPlugin(normalized, {
         source: 'custom',
         config: input.config,
         machineId: input.machineId,
       });
+      if (normalized.id === AGY_REMOTE_PLUGIN_ID) invalidateAgyUpstreamCache();
+      return rec;
     }
 
     const pluginId = String(input.pluginId ?? '').trim().toLowerCase();
-    if (!pluginId || input.manifest !== undefined || pluginId === 'cua-driver' || BUILTIN_PLUGIN_MAP.has(pluginId)) {
+    if (!pluginId || input.manifest !== undefined) {
+      return this.installPlugin(input);
+    }
+    if (pluginId === 'cua-driver' && !allowOverride) {
       return this.installPlugin(input);
     }
 
@@ -371,7 +449,13 @@ export class PluginEngine {
     });
     const match = remoteItems.find((i) => i.id === pluginId);
     if (!match) {
+      if (BUILTIN_PLUGIN_MAP.has(pluginId) || pluginId === 'cua-driver') {
+        return this.installPlugin(input);
+      }
       throw notFound(`unknown marketplace plugin: ${pluginId}`);
+    }
+    if (!allowOverride && BUILTIN_PLUGIN_MAP.has(pluginId)) {
+      return this.installPlugin(input);
     }
     const bundle =
       match.bundle?.manifest && Array.isArray(match.bundle.files)
@@ -559,6 +643,10 @@ export class PluginEngine {
           throw badRequest(`config.${k} must be one of: ${field.options.join(', ')}`);
         }
         out[k] = s;
+      } else if (field.type === 'number') {
+        const num = Number(v);
+        if (!Number.isFinite(num)) throw badRequest(`config.${k} must be a number`);
+        out[k] = num;
       } else {
         if (typeof v !== 'string' && typeof v !== 'number') {
           throw badRequest(`config.${k} must be a string`);
@@ -572,9 +660,20 @@ export class PluginEngine {
   updateConfig(pluginId: string, patch: Record<string, unknown>): InstalledPluginRecord {
     const existing = this.getInstalled(pluginId);
     if (!existing) throw notFound(`plugin not found: ${pluginId}`);
+    let normalizedPatch = patch;
+    if (pluginId === AGY_REMOTE_PLUGIN_ID && typeof patch.upstreamUrl === 'string') {
+      const parsed = normalizeAgyUpstreamInput(patch.upstreamUrl);
+      if (parsed) {
+        normalizedPatch = {
+          ...patch,
+          upstreamUrl: parsed.origin,
+          ...(patch.defaultProjectId === undefined && parsed.projectId ? { defaultProjectId: parsed.projectId } : {}),
+        };
+      }
+    }
     const nextConfig = this.validateConfigValues(existing.manifest, {
       ...existing.config,
-      ...patch,
+      ...normalizedPatch,
     });
     const now = Date.now();
     this.db.db
@@ -586,6 +685,45 @@ export class PluginEngine {
     }
     this.emitPluginEvent({ type: 'configured', ok: true, pluginId, config: updated.config });
     return updated;
+  }
+
+  async reloadPlugin(pluginId?: string): Promise<{ ok: true; pluginId: string | null; plugins: InstalledPluginRecord[] }> {
+    const targets = pluginId ? [this.getInstalled(pluginId)].filter((p): p is InstalledPluginRecord => Boolean(p)) : this.listInstalled();
+    if (pluginId && targets.length === 0) throw notFound(`plugin not found: ${pluginId}`);
+    const now = Date.now();
+    for (const p of targets) {
+      let nextManifest = p.manifest;
+      try {
+        const dir = pluginInstallDir(this.db.dataDir, p.id);
+        const raw = await fs.readFile(path.join(dir, 'rokbot-plugin.json'), 'utf8');
+        nextManifest = validatePluginManifest(JSON.parse(raw), { allowBuiltinId: true });
+      } catch {
+        // no disk override
+      }
+      if (nextManifest) {
+        this.db.db
+          .prepare('UPDATE plugins SET version = ?, manifest_json = ?, updated_at_ms = ? WHERE id = ?')
+          .run(nextManifest.version, JSON.stringify(nextManifest), now, p.id);
+      } else {
+        this.db.db.prepare('UPDATE plugins SET updated_at_ms = ? WHERE id = ?').run(now, p.id);
+      }
+      if (p.id === AGY_REMOTE_PLUGIN_ID) invalidateAgyUpstreamCache();
+    }
+    this.emitPluginEvent({ type: 'reloaded', ok: true, pluginId: pluginId ?? null });
+    return { ok: true, pluginId: pluginId ?? null, plugins: this.listInstalled() };
+  }
+
+  getEnabledPromptInstructions(lang: 'zh' | 'en' = 'zh'): Array<{ pluginId: string; name: string; instructions: string }> {
+    const out: Array<{ pluginId: string; name: string; instructions: string }> = [];
+    for (const p of this.listInstalled()) {
+      if (!p.enabled) continue;
+      const raw = p.promptInstructions ?? p.manifest?.promptInstructions;
+      if (!raw) continue;
+      const instructions = typeof raw === 'string' ? raw.trim() : (lang === 'zh' ? raw.zh || raw.en : raw.en || raw.zh).trim();
+      if (!instructions) continue;
+      out.push({ pluginId: p.id, name: p.nameI18n[lang] || p.name, instructions });
+    }
+    return out;
   }
 
   togglePlugin(pluginId: string, enabled: boolean): InstalledPluginRecord {
@@ -600,15 +738,28 @@ export class PluginEngine {
     return updated;
   }
 
-  uninstallPlugin(pluginId: string): void {
+  uninstallPlugin(pluginId: string): { revertedToBuiltin?: boolean } {
     const existing = this.getInstalled(pluginId);
-    if (!existing) return;
+    if (!existing) return {};
+    if (existing.overridingBuiltin && BUILTIN_PLUGIN_MAP.has(pluginId)) {
+      const builtin = BUILTIN_PLUGIN_MAP.get(pluginId)!;
+      void removePluginFromDisk(this.db.dataDir, pluginId);
+      this.upsertManifestPlugin(builtin, {
+        source: 'marketplace',
+        config: existing.config,
+        enabled: existing.enabled,
+      });
+      if (pluginId === AGY_REMOTE_PLUGIN_ID) invalidateAgyUpstreamCache();
+      this.emitPluginEvent({ type: 'reverted', ok: true, pluginId });
+      return { revertedToBuiltin: true };
+    }
     if (!existing.removable || pluginId === 'cua-driver') {
       throw forbidden(`builtin plugin "${pluginId}" cannot be uninstalled; disable it instead`);
     }
     this.db.db.prepare('DELETE FROM plugins WHERE id = ?').run(pluginId);
     void removePluginFromDisk(this.db.dataDir, pluginId);
     this.emitPluginEvent({ type: 'uninstalled', ok: true, pluginId, uninstalled: pluginId });
+    return {};
   }
 
   private hydrateSlotDefs(plugin: InstalledPluginRecord, _agentId: string): PluginSlotDef[] {
@@ -738,22 +889,61 @@ export class PluginEngine {
     });
   }
 
+  private readonly platformTriggersTool: PluginToolDef = {
+    name: 'plugin_platform_triggers',
+    description: 'Manage cross-plugin event-to-Bot triggers (list, create, update, delete, test, history, list_bots). Plugins emitting events can automatically wake any RokBot Bot or send notifications.',
+    parameters: {
+      type: 'object',
+      required: ['action'],
+      properties: {
+        action: { type: 'string', enum: ['list', 'create', 'update', 'delete', 'test', 'history', 'list_bots'] },
+        id: { type: 'string' },
+        triggerId: { type: 'string' },
+        pluginId: { type: 'string', description: 'Plugin ID or "*" for any plugin' },
+        events: { type: 'array', items: { type: 'string' } },
+        event: { type: 'string' },
+        name: { type: 'string' },
+        agentId: { type: 'string' },
+        agentName: { type: 'string' },
+        triggerAction: { type: 'string', enum: ['wake', 'notify', 'both'] },
+        promptTemplate: { type: 'string' },
+        titleTemplate: { type: 'string' },
+        projectId: { type: 'string' },
+        conversationId: { type: 'string' },
+        dataFilter: { type: 'object' },
+        oneShot: { type: 'boolean' },
+        enabled: { type: 'boolean' },
+        cooldownMs: { type: 'number' },
+        limit: { type: 'number' },
+      },
+    },
+  };
+
   listEnabledTools(): Array<{ pluginId: string; tool: PluginToolDef }> {
     const out: Array<{ pluginId: string; tool: PluginToolDef }> = [];
-    for (const plugin of this.listInstalled()) {
-      if (!plugin.enabled || !plugin.manifest?.tools?.length) continue;
+    const enabled = this.listInstalled().filter((p) => p.enabled);
+    for (const plugin of enabled) {
+      if (!plugin.manifest?.tools?.length) continue;
       for (const tool of plugin.manifest.tools) {
         out.push({ pluginId: plugin.id, tool });
       }
+    }
+    if (this.triggers?.hasEventfulPlugins(enabled)) {
+      out.push({ pluginId: 'plugin-platform', tool: this.platformTriggersTool });
     }
     return out;
   }
 
   findEnabledTool(toolName: string): { plugin: InstalledPluginRecord; tool: PluginToolDef } | null {
-    for (const plugin of this.listInstalled()) {
-      if (!plugin.enabled || !plugin.manifest?.tools?.length) continue;
+    const enabled = this.listInstalled().filter((p) => p.enabled);
+    for (const plugin of enabled) {
+      if (!plugin.manifest?.tools?.length) continue;
       const found = plugin.manifest.tools.find((t) => t.name === toolName);
       if (found) return { plugin, tool: found };
+    }
+    if (toolName === 'plugin_platform_triggers' && this.triggers?.hasEventfulPlugins(enabled)) {
+      const dummy: InstalledPluginRecord = enabled[0]!;
+      return { plugin: dummy, tool: this.platformTriggersTool };
     }
     return null;
   }
@@ -764,6 +954,9 @@ export class PluginEngine {
     toolName: string,
     args: Record<string, unknown>,
   ): Promise<ToolExecutionResult> {
+    if (toolName === 'plugin_platform_triggers' && this.triggers) {
+      return this.triggers.executePlatformTool(agentId, _userId, args);
+    }
     const match = this.findEnabledTool(toolName);
     if (!match) {
       return { output: { error: `Plugin tool "${toolName}" is not installed or enabled` }, isError: true };
@@ -847,6 +1040,10 @@ export class PluginEngine {
       };
     }
 
+    if (toolName.startsWith('plugin_agy_remote_')) {
+      return this.executeAgyExtendedTool(match.plugin, agentId, _userId, toolName, args);
+    }
+
     return {
       output: {
         ok: true,
@@ -856,6 +1053,212 @@ export class PluginEngine {
         args,
       },
     };
+  }
+
+  private async executeAgyExtendedTool(
+    plugin: InstalledPluginRecord,
+    agentId: string,
+    userId: string,
+    toolName: string,
+    args: Record<string, unknown>,
+  ): Promise<ToolExecutionResult> {
+    try {
+      const cfg = plugin.config;
+      const defaultProjectId = typeof cfg.defaultProjectId === 'string' && cfg.defaultProjectId.trim()
+        ? cfg.defaultProjectId.trim()
+        : undefined;
+
+      if (toolName === 'plugin_agy_remote_watch') {
+        if (!this.triggers) return { output: { ok: false, error: 'Trigger engine unavailable' }, isError: true };
+        const trigger = this.triggers.createTrigger(
+          {
+            name: typeof args.name === 'string' ? args.name : undefined,
+            pluginId: AGY_REMOTE_PLUGIN_ID,
+            conversationId: typeof args.conversationId === 'string' ? args.conversationId : undefined,
+            projectId: typeof args.projectId === 'string' ? args.projectId : undefined,
+            projectName: typeof args.projectName === 'string' ? args.projectName : undefined,
+            titleContains: typeof args.titleContains === 'string' ? args.titleContains : undefined,
+            agentId: typeof args.agentId === 'string' ? args.agentId : undefined,
+            agentName: typeof args.agentName === 'string' ? args.agentName : undefined,
+            events: Array.isArray(args.events) ? (args.events as string[]) : ['task_done'],
+            oneShot: typeof args.oneShot === 'boolean' ? args.oneShot : Boolean(args.conversationId),
+            action: typeof args.mode === 'string' ? args.mode : 'wake',
+            minElapsedSec: typeof args.minElapsedSec === 'number' ? args.minElapsedSec : undefined,
+            promptTemplate: typeof args.promptTemplate === 'string' ? args.promptTemplate : undefined,
+          },
+          { userId, createdByAgentId: agentId },
+        );
+        return { output: { ok: true, trigger } };
+      }
+
+      if (toolName === 'plugin_agy_remote_triggers') {
+        if (!this.triggers) return { output: { ok: false, error: 'Trigger engine unavailable' }, isError: true };
+        const act = String(args.action ?? '').trim();
+        if (act === 'list') return { output: { ok: true, triggers: this.triggers.listTriggers({ pluginId: AGY_REMOTE_PLUGIN_ID, userId }) } };
+        if (act === 'delete') return { output: this.triggers.deleteTrigger(String(args.triggerId ?? ''), { userId }) };
+        if (act === 'toggle') {
+          const trigger = this.triggers.updateTrigger(String(args.triggerId ?? ''), { enabled: args.enabled === true }, { userId });
+          return { output: { ok: true, trigger } };
+        }
+        if (act === 'test') return { output: await this.triggers.testTrigger(String(args.triggerId ?? ''), { userId }) };
+        if (act === 'history') return { output: { ok: true, history: this.triggers.getHistory({ pluginId: AGY_REMOTE_PLUGIN_ID, userId, limit: Number(args.limit ?? 20) }) } };
+        if (act === 'list_bots') return { output: { ok: true, bots: this.triggers.listAvailableBots(userId) } };
+        return { output: { ok: false, error: `Unknown triggers action: ${act}` }, isError: true };
+      }
+
+      if (toolName === 'plugin_agy_remote_plugin_control') {
+        const act = String(args.action ?? '').trim();
+        if (act === 'caffeinate') {
+          const desired = typeof args.enabled === 'boolean' ? args.enabled : undefined;
+          const res = await toggleAgyCaffeinate(cfg, desired, this.agyRuntime, userId);
+          return { output: res, isError: !res.ok };
+        }
+        if (act === 'get_config') return { output: { ok: true, enabled: plugin.enabled, config: cfg } };
+        if (act === 'update_config') {
+          const patch: Record<string, unknown> = {};
+          for (const k of ['upstreamUrl', 'defaultProjectId', 'defaultLang', 'forwardNotificationsToRokBot', 'defaultTriggerAgentId', 'triggerMinElapsedSec', 'pollWaitingTasks']) {
+            if (args[k] !== undefined) patch[k] = args[k];
+          }
+          const updated = this.updateConfig(AGY_REMOTE_PLUGIN_ID, patch);
+          return { output: { ok: true, config: updated.config } };
+        }
+        if (act === 'test_push') {
+          const res = await testAgyPush(cfg, this.agyRuntime, userId);
+          return { output: res, isError: !res.ok };
+        }
+        return { output: { ok: false, error: `Unknown plugin control action: ${act}` }, isError: true };
+      }
+
+      const target = await resolveAgyTarget(cfg, this.agyRuntime, userId);
+      if (!target || target.kind !== 'http') {
+        return { output: { ok: false, error: 'agy-remote HTTP upstream unreachable' }, isError: true };
+      }
+      const baseUrl = target.url;
+
+      if (toolName === 'plugin_agy_remote_projects') {
+        const projects = await listAgyProjects(baseUrl, { mountPrefix: AGY_REMOTE_MOUNT_PREFIX });
+        return { output: { ok: true, defaultProjectId: defaultProjectId ?? null, projects } };
+      }
+      if (toolName === 'plugin_agy_remote_conversations') {
+        const conversations = await listAgyConversations(baseUrl, {
+          projectId: typeof args.projectId === 'string' ? args.projectId : undefined,
+          projectName: typeof args.projectName === 'string' ? args.projectName : undefined,
+          status: typeof args.status === 'string' ? args.status : 'all',
+          query: typeof args.query === 'string' ? args.query : '',
+          includeArchived: Boolean(args.includeArchived),
+          limit: typeof args.limit === 'number' ? args.limit : 20,
+          mountPrefix: AGY_REMOTE_MOUNT_PREFIX,
+        });
+        return { output: { ok: true, count: conversations.length, conversations } };
+      }
+      if (toolName === 'plugin_agy_remote_read_conversation') {
+        const conversation = await getAgyConversationDetail(baseUrl, String(args.conversationId ?? ''), {
+          maxMessages: typeof args.maxMessages === 'number' ? args.maxMessages : undefined,
+          includeTools: typeof args.includeTools === 'boolean' ? args.includeTools : true,
+          maxCharsPerMessage: typeof args.maxCharsPerMessage === 'number' ? args.maxCharsPerMessage : undefined,
+          mountPrefix: AGY_REMOTE_MOUNT_PREFIX,
+        });
+        return { output: { ok: true, conversation } };
+      }
+      if (toolName === 'plugin_agy_remote_start_task') {
+        const created = await createAgyTask(baseUrl, {
+          prompt: typeof args.prompt === 'string' ? args.prompt : undefined,
+          projectId: typeof args.projectId === 'string' ? args.projectId : undefined,
+          projectName: typeof args.projectName === 'string' ? args.projectName : undefined,
+          defaultProjectId,
+          title: typeof args.title === 'string' ? args.title : undefined,
+          model: typeof args.model === 'string' ? args.model : undefined,
+          tags: Array.isArray(args.tags) ? (args.tags as string[]) : undefined,
+          mountPrefix: AGY_REMOTE_MOUNT_PREFIX,
+        });
+        let trigger = null;
+        if (args.notifyOnDone && this.triggers) {
+          trigger = this.triggers.createTrigger(
+            {
+              name: `完成提醒 · ${created.title.slice(0, 40)}`,
+              pluginId: AGY_REMOTE_PLUGIN_ID,
+              conversationId: created.id,
+              projectId: created.projectId ?? '',
+              projectName: created.projectName ?? '',
+              agentId: typeof args.notifyAgentId === 'string' ? args.notifyAgentId : undefined,
+              agentName: typeof args.notifyAgentName === 'string' ? args.notifyAgentName : undefined,
+              events: Array.isArray(args.notifyEvents) ? (args.notifyEvents as string[]) : ['task_done'],
+              oneShot: true,
+              action: 'wake',
+              minElapsedSec: 0,
+              promptTemplate: typeof args.notifyPrompt === 'string' ? args.notifyPrompt : undefined,
+            },
+            { userId, createdByAgentId: agentId },
+          );
+        }
+        return { output: { ...created, trigger } };
+      }
+      if (toolName === 'plugin_agy_remote_send_message') {
+        const sent = await sendAgyMessage(baseUrl, {
+          conversationId: String(args.conversationId ?? ''),
+          prompt: String(args.prompt ?? ''),
+          mountPrefix: AGY_REMOTE_MOUNT_PREFIX,
+        });
+        let trigger = null;
+        if (args.notifyOnDone && this.triggers) {
+          trigger = this.triggers.createTrigger(
+            {
+              name: `跟进提醒 · ${sent.conversationId.slice(0, 8)}`,
+              pluginId: AGY_REMOTE_PLUGIN_ID,
+              conversationId: sent.conversationId,
+              agentId: typeof args.notifyAgentId === 'string' ? args.notifyAgentId : undefined,
+              agentName: typeof args.notifyAgentName === 'string' ? args.notifyAgentName : undefined,
+              events: Array.isArray(args.notifyEvents) ? (args.notifyEvents as string[]) : ['task_done'],
+              oneShot: true,
+              action: 'wake',
+              minElapsedSec: 0,
+              promptTemplate: typeof args.notifyPrompt === 'string' ? args.notifyPrompt : undefined,
+            },
+            { userId, createdByAgentId: agentId },
+          );
+        }
+        return { output: { ...sent, trigger } };
+      }
+      if (toolName === 'plugin_agy_remote_cancel_task') {
+        return {
+          output: await cancelAgyTask(baseUrl, {
+            conversationId: String(args.conversationId ?? ''),
+            killBackgroundTasks: typeof args.killBackgroundTasks === 'boolean' ? args.killBackgroundTasks : true,
+            force: Boolean(args.force),
+          }),
+        };
+      }
+      if (toolName === 'plugin_agy_remote_respond_interaction') {
+        return {
+          output: await respondAgyInteraction(baseUrl, {
+            conversationId: String(args.conversationId ?? ''),
+            trajectoryId: typeof args.trajectoryId === 'string' ? args.trajectoryId : undefined,
+            stepIndex: typeof args.stepIndex === 'number' ? args.stepIndex : undefined,
+            kind: args.kind === 'ask_question' ? 'ask_question' : 'permission',
+            allow: typeof args.allow === 'boolean' ? args.allow : true,
+            scope: typeof args.scope === 'string' ? args.scope : undefined,
+            denyReason: typeof args.denyReason === 'string' ? args.denyReason : undefined,
+            responses: Array.isArray(args.responses) ? args.responses : undefined,
+            cancelled: Boolean(args.cancelled),
+          }),
+        };
+      }
+      if (toolName === 'plugin_agy_remote_update_conversation') {
+        return {
+          output: await updateAgyConversation(baseUrl, {
+            conversationId: String(args.conversationId ?? ''),
+            title: typeof args.title === 'string' ? args.title : undefined,
+            pinned: typeof args.pinned === 'boolean' ? args.pinned : undefined,
+            starred: typeof args.starred === 'boolean' ? args.starred : undefined,
+            archived: typeof args.archived === 'boolean' ? args.archived : undefined,
+            tags: Array.isArray(args.tags) ? (args.tags as string[]) : undefined,
+          }),
+        };
+      }
+      return { output: { ok: false, error: `Unknown agy-remote tool: ${toolName}` }, isError: true };
+    } catch (err) {
+      return { output: { ok: false, error: err instanceof Error ? err.message : String(err) }, isError: true };
+    }
   }
 
   private async fireWebhook(

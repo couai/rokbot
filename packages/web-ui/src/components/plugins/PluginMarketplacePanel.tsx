@@ -438,6 +438,42 @@ export const PluginMarketplacePanel: React.FC = () => {
     return errors;
   };
 
+  const handleReload = async (pluginId: string) => {
+    if (inFlightRef.current.has(pluginId)) return;
+    inFlightRef.current.add(pluginId);
+    setBusyId(pluginId);
+    try {
+      await api.reloadPlugin(pluginId);
+      bumpPluginRuntimeRevision();
+      load();
+      pushDedupedToast(bi('插件已热重载', 'Plugin reloaded', lang), 'success');
+    } catch (err) {
+      pushDedupedToast(err instanceof Error ? err.message : bi('重载失败', 'Reload failed', lang), 'danger');
+    } finally {
+      inFlightRef.current.delete(pluginId);
+      setBusyId(null);
+    }
+  };
+
+  const handleUpgrade = async (pluginId: string, registryUrl?: string) => {
+    if (inFlightRef.current.has(pluginId)) return;
+    inFlightRef.current.add(pluginId);
+    setBusyId(pluginId);
+    setBusyAction('install');
+    try {
+      await api.upgradePlugin({ pluginId, ...(registryUrl ? { registryUrl } : {}) });
+      bumpPluginRuntimeRevision();
+      load();
+      pushDedupedToast(bi('插件已热升级', 'Plugin updated', lang), 'success');
+    } catch (err) {
+      pushDedupedToast(err instanceof Error ? err.message : bi('升级失败', 'Update failed', lang), 'danger');
+    } finally {
+      inFlightRef.current.delete(pluginId);
+      setBusyId(null);
+      setBusyAction(null);
+    }
+  };
+
   const handleSaveConfig = async (pluginId: string) => {
     const targetPlugin = marketItems.find((m) => m.id === pluginId);
     const schema = targetPlugin?.configSchema ?? [];
@@ -453,7 +489,14 @@ export const PluginMarketplacePanel: React.FC = () => {
     setBusyId(pluginId);
     setBusyAction('config');
     try {
-      await api.updatePluginConfig(pluginId, configDraft);
+      const normalizedDraft: Record<string, unknown> = { ...configDraft };
+      for (const field of schema) {
+        if (field.type === 'number' && normalizedDraft[field.key] !== undefined && normalizedDraft[field.key] !== '') {
+          const n = Number(normalizedDraft[field.key]);
+          if (Number.isFinite(n)) normalizedDraft[field.key] = n;
+        }
+      }
+      await api.updatePluginConfig(pluginId, normalizedDraft);
       bumpPluginRuntimeRevision();
       load();
       setConfigOpenId(null);
@@ -969,6 +1012,14 @@ export const PluginMarketplacePanel: React.FC = () => {
                           <span className="text-[10px] font-mono px-1 py-px rounded bg-[var(--rok-bg-card)] border border-[var(--rok-border-subtle)] text-[var(--rok-text-muted)]">
                             v{item.version}
                           </span>
+                          {(item.overridingBuiltin || installedRec?.overridingBuiltin) && (
+                            <span
+                              data-testid={`plugin-hot-override-${item.id}`}
+                              className="text-[10px] px-1 py-px rounded bg-[var(--rok-bg-surface-2)] text-[var(--rok-text-secondary)] font-medium"
+                            >
+                              {bi('已热覆盖', 'Hot Override', lang)}
+                            </span>
+                          )}
                         </div>
                         <div className="flex items-center gap-1 text-[10px] text-[var(--rok-text-muted)] truncate">
                           <span>{item.category}</span>
@@ -1036,6 +1087,27 @@ export const PluginMarketplacePanel: React.FC = () => {
                         </button>
                       ) : (
                         <>
+                          {item.updateAvailable && (
+                            <button
+                              type="button"
+                              data-testid={`plugin-upgrade-${item.id}`}
+                              disabled={busyId === item.id}
+                              onClick={() => void handleUpgrade(item.id, item.registryUrl)}
+                              className="h-7 px-2.5 rounded-full bg-[var(--rok-accent)] text-[var(--rok-accent-text)] text-[10.5px] font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                            >
+                              <span>{bi(`升级 v${item.version}`, `Update v${item.version}`, lang)}</span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            data-testid={`plugin-reload-${item.id}`}
+                            disabled={busyId === item.id}
+                            onClick={() => void handleReload(item.id)}
+                            className="h-7 px-2 rounded-full bg-[var(--rok-bg-card)] border border-[var(--rok-border)] text-[10.5px] font-medium cursor-pointer disabled:opacity-50"
+                            title={bi('热重载', 'Reload', lang)}
+                          >
+                            {bi('重载', 'Reload', lang)}
+                          </button>
                           {item.hasUi && isEnabled && (
                             <button
                               type="button"
@@ -1080,7 +1152,11 @@ export const PluginMarketplacePanel: React.FC = () => {
                             disabled={busyId === item.id}
                             onClick={() => setUninstallTarget({ id: item.id, title })}
                             className="w-6 h-6 rounded-full hover:bg-[var(--rok-danger)]/10 text-[var(--rok-danger)] flex items-center justify-center cursor-pointer disabled:opacity-50"
-                            title={bi('卸载', 'Uninstall', lang)}
+                            title={
+                              item.overridingBuiltin || installedRec?.overridingBuiltin
+                                ? bi('恢复内置', 'Revert Built-in', lang)
+                                : bi('卸载', 'Uninstall', lang)
+                            }
                           >
                             {busyId === item.id && busyAction === 'uninstall' ? (
                               <Loader2 className="w-3 h-3 animate-spin" />
@@ -1170,8 +1246,9 @@ export const PluginMarketplacePanel: React.FC = () => {
                           />
                         ) : (
                           <input
-                            type="text"
+                            type={field.type === 'url' ? 'url' : field.type === 'number' ? 'number' : 'text'}
                             data-testid={`plugin-config-input-${item.id}-${field.key}`}
+                            placeholder={field.placeholder ?? ''}
                             value={String(configDraft[field.key] ?? field.defaultValue ?? '')}
                             onChange={(e) => {
                               const val = e.target.value;

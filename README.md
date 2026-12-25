@@ -42,7 +42,7 @@
   <a href="docs/assets/rokbot-intro.mp4">
     <img src="docs/assets/intro-poster.png" alt="Watch the RokBot Launch Film (1:42 · 1080p HD · Voice, SFX & BGM)" width="90%" />
   </a>
-  <p><sub>Click the poster to watch the <strong>1080p HD 9-act launch film</strong> (1:42 · natural voiceover, custom SFX &amp; BGM · Interactive Canvas, Group Chat, <code>boxd</code> Cloud Computer &amp; Approvals, Realtime Voice Receipt &amp; Routing, Usage Analytics, Context Window Breakdown, Proactive Check-ins &amp; Plugin Workbench) — <a href="docs/assets/rokbot-intro.mp4">English (rokbot-intro.mp4)</a> · <a href="docs/assets/rokbot-intro-zh.mp4">中文版 (rokbot-intro-zh.mp4, 1:33)</a></sub></p>
+  <p><sub>Click the poster to watch the <strong>1080p HD 9-act launch film</strong> (1:42 · natural voiceover, custom SFX &amp; BGM · Interactive Canvas, Group Chat, <code>boxd</code> Cloud Computer &amp; Approvals, Realtime Voice Receipt &amp; Routing, Usage Analytics, Context Window Breakdown, Proactive Check-ins &amp; Plugin Workbench) — <a href="docs/assets/rokbot-intro.mp4">English (rokbot-intro.mp4)</a> · <a href="docs/assets/rokbot-intro-zh.mp4">中文实录版 (rokbot-intro-zh.mp4, 2:14 · Desktop + Android)</a></sub></p>
 </div>
 
 ## Live Product Demos
@@ -59,16 +59,36 @@
 
 - **🤖 Autonomous Multi-Bot Teams & Durable Memory**: Living organic avatars, distinct personas, group rooms with `@mention` delegation and collaboration drawer, human-readable **Markdown memory (`profile.md` + `log/*.md`)**, sub-agents, scheduled routines, proactive check-ins, long-task kickoff, and **lossless context compaction with visual window breakdown**.
 - **🖥️ Hands, Eyes & Real Sandboxed Computers (`boxd`)**: Isolated Debian Linux desktop containers (Xvfb + Openbox + TigerVNC/noVNC, Chromium + Playwright MCP + CDP browser tools, Node.js, Python 3, CJK fonts) with up to **8 concurrent Fork desktops** and touch-friendly **live noVNC takeover** on every device — protected by approval cards, secret vault isolation, and model-assisted Auto-Review.
+- **📄 In-Process VMPrint Vector PDF & Oasis Zero-Screenshot Browser**: Built-in Apache-2.0 **VMPrint** engine (`render_pdf`) compiles Markdown, Canvas, or structured JSON into publication-grade CJK/English vector PDFs directly in-process — **works out of the box even in No-Box mode**. Enable optional **Oasis** (`ROKBOT_OASIS_URL` / `ROKBOT_OASIS_LOCAL=1`) for **L1 zero-screenshot spatial browsing** (`oasis_browse` / `oasis_act` with revision-locked `@eN` handles, 0 vision tokens) plus webpage/HTML vector PDF & PNG rendering, escalating automatically from `WebSearch/WebFetch` → **Oasis (L1)** → Cloud Chromium (`L2`) → Desktop GUI (`L3`).
 - **🔀 Any Model, OAuth Hot-Reload & Up to 12 Fallbacks**: Mix API keys and direct **OAuth login** (OpenAI, Claude, Gemini, GitHub Copilot, Qwen, or custom OpenAI/Anthropic endpoints). Bind a primary model plus **up to 12 ordered fallbacks per bot**, switch live **without restarting the Host**, and track tokens & costs in real time.
 - **📱 Six True Native Platforms — Not Web Wrappers**: **Web** (React 19 + Vite), **Desktop** (Electron), **native iOS (SwiftUI)**, and **native Android (Kotlin + Jetpack Compose)** share one typed protocol and design-token system — complete with **38 locales**, haptics, fluid gestures, swipeable media lightbox, **`RBDELTA1` binary delta OTA** via Cloudflare R2 CDN, Host cloud self-update, and one-click Box image upgrades.
-- **🎙️ Realtime Voice, Live Canvas & Extensible Workbench**: Low-latency VAD voice calls, streaming dictation, inline voice-note transcription & continuous playback; live HTML/JS **Interactive Canvas** with controlled share links; **Coding Workbench** (Codex / Claude Code sessions + Git diff), **`agy-remote`** (auto-discovers & bridges local Antigravity Desktop over Tailcat), Plugin Marketplace, and Desktop Plugin SDK.
+- **🎙️ Realtime Voice, Live Canvas & Coding Workbench**: Low-latency VAD voice calls, streaming dictation, inline voice-note transcription & continuous playback; live HTML/JS **Interactive Canvas** with controlled share links; and built-in **Coding Workbench** (Codex / Claude Code sessions + Git diff).
+- **🧩 Hot-Plug Plugin Platform v2 & Deep `agy-remote` Integration**: Full **API v2 hot-plug architecture** with third-party HTTPS registries, live reload & semver upgrades, **hot-overriding built-in plugins (with one-click revert)**, dynamic system-prompt injection, generic `/plugins/<id>/*` HTTP/WS proxy routing, **cross-plugin event triggers that automatically wake any Bot**, and **Desktop Plugin SDK v2** (`fs.watch` hot-reload + scoped permissions). Powered by flagship plugin **`agy-remote` v1.2** — auto-discovering local Antigravity Desktop over LAN/Tailcat so Bots can list projects & conversations, start/continue/cancel tasks, approve interactions via Connect RPC right inside chat, and auto-wake Bots when tasks finish or await input.
 - **🔐 Built-in Tailcat P2P + `npx rokbot` Full-Screen TUI**: Encrypted remote access with QR pairing (no public IP or port forwarding needed), paired with a zero-dependency terminal UI to manage deployments, models, bots, box modes, external Tailcat, and diagnostics from anywhere.
+
+---
+
+## Featured Highlights
+
+### VMPrint Vector PDF & Oasis Zero-Screenshot Browser
+
+| Capability | Enablement | Auto-Trigger Scenarios |
+| :--- | :--- | :--- |
+| **VMPrint** (`render_pdf`) | **Default ON** *(works in `No-Box` mode)* | Formal & multi-page CJK/English PDFs (reports, contracts, resumes, manuals, academic papers), structured JSON layouts, and Canvas-to-PDF export — sent straight into chat |
+| **Oasis** (`oasis_*`) | Opt-in via `ROKBOT_OASIS_URL` or `ROKBOT_OASIS_LOCAL=1` | L1 zero-screenshot browsing, forms, clicks, and structured extraction (`@eN` SDL handles, 0 vision tokens) plus webpage/HTML/Canvas vector PDF & PNG rendering |
+| **Auto-Escalation** | Built-in router | `WebSearch / WebFetch` → **Oasis (L1)** → Cloud Chromium `box_browser_*` (**L2**, complex SPAs / auth debugging) → Desktop GUI (**L3**, native OS dialogs) |
+
+### Hot-Plug Plugin Platform v2 & `agy-remote` v1.2
+
+- **True Hot-Plug Lifecycle**: Third-party HTTPS registries, live reload, semver upgrades, **hot-override of built-in plugins (one-click revert)**, dynamic `promptInstructions` injection scoped to enabled plugins, generic `/plugins/<id>/*` HTTP/WS proxy dispatch, and **Desktop Plugin SDK v2** (`fs.watch` hot-reload + scoped permissions).
+- **Cross-Plugin Event Triggers**: Subscribe to any plugin event (`*` wildcard, cooldown dedupe, one-shot rules, multi-tenant isolation) to emit notifications or **automatically wake any target Bot**.
+- **`agy-remote` v1.2 Deep Chat Control**: Bridges local Antigravity Desktop over LAN/Tailcat with 16 chat tools (`projects`, `conversations`, `read_conversation`, `start_task`, `send_message`, `cancel_task`, `respond_interaction`, `update_conversation`, `watch`, `triggers`, etc.) — control Antigravity straight from RokBot chat and receive automatic Bot alerts on `task_done` or `waiting_for_user`.
 
 ---
 
 ## Deployment Modes: Resource Footprint & Capabilities
 
-RokBot cleanly separates its control plane (`@rokbot/host`) from its execution backend (`box`), giving you **4 flexible deployment modes** — from a tiny 1C/512MB VPS up to multi-machine compute pools. **All core AI workspace features (multi-bot rooms, Markdown memory, OAuth routing, voice, Canvas, plugins, approvals, and paired-desktop local execution) remain 100% available in every mode.**
+RokBot cleanly separates its control plane (`@rokbot/host`) from its execution backend (`box`), giving you **4 flexible deployment modes** — from a tiny 1C/512MB VPS up to multi-machine compute pools. **All core AI workspace features (multi-bot rooms, Markdown memory, OAuth routing, voice, Canvas, in-process VMPrint vector PDF publishing, hot-plug plugins & Bot-wake triggers, approvals, and paired-desktop local execution) remain 100% available in every mode.**
 
 | Mode | `ROKBOT_BOX_MODE` | Architecture | Min Resources | Recommended | Shell & Filesystem | GUI / Browser / noVNC | Isolation | Best For |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -100,8 +120,9 @@ How does RokBot compare with leading AI agent workspaces? Below is an objective 
 | **Realtime Voice & Notes** | Yes — calls + inline transcript & auto-play | Yes — native speech-to-speech | Yes — pluggable TTS/STT providers | Multimodal voice support | Via chat channels / plugins |
 | **Model Flexibility & OAuth** | API keys + **OAuth hot-reload + up to 12 fallbacks** | Closed (xAI models only) | BYOM (API keys + Ollama / LM Studio) | BYOM + existing AI subscriptions + AG-UI | BYOM (API keys + Ollama) |
 | **Interactive Canvas / GenUI** | Yes — live HTML/JS Canvas + share links | Limited | Artifacts / Markdown routines | Yes — Generative UI widgets | Primarily text / chat attachments |
+| **Vector PDF & Zero-Screenshot Browser** | **Yes — in-process VMPrint PDF (works in No-Box) + optional Oasis L1 (`@eN` SDL → L2 Chromium)** | Cloud sandbox export / vision browser | Markdown export / sandbox browser | Standard browser / chat attachments | Via external scripts / browser skills |
 | **Built-in NAT Traversal** | **Yes — integrated Tailcat + QR pairing** | N/A (cloud-hosted) | User-configured / Cloud | User-configured / Cloud | User-configured / VPS |
-| **Plugin UI Extensions** | Yes — marketplace + UI slots + `agy-remote` | Proprietary integrations | MCP & app connectors | MCP, Composio & AG-UI | 20+ messaging channels & skills |
+| **Hot-Plug Plugins & Event Triggers** | **Plugin Platform v2 — hot-reload, built-in override, Bot-wake triggers, UI slots & deep `agy-remote` RPC** | Proprietary integrations | MCP & app connectors | MCP, Composio & AG-UI | 20+ messaging channels & skills |
 | **Delta OTA Updates** | **Yes — `RBDELTA1` + Cloudflare CDN** | Managed by vendor | Standard releases | Standard releases | Manual / container pull |
 | **Pricing** | Free self-hosting (AGPLv3) / Commercial license | Paid subscription | Free self-host / Cloud `$15–$199+/mo` | Free core / Cloud from `~$5/mo` + Enterprise | Free self-host (pay LLM/VPS only) |
 | **License** | `AGPL-3.0-or-later + No Claude` (commercial available) | Proprietary | Apache-2.0 | MIT (core template) | Open source |

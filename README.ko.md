@@ -42,7 +42,7 @@
   <a href="docs/assets/rokbot-intro.mp4">
     <img src="docs/assets/intro-poster.png" alt="RokBot 1080p 제품 소개 영상 보기 (1:42 · 내레이션, SFX & BGM)" width="90%" />
   </a>
-  <p><sub>썸네일을 클릭해 <strong>1080p HD 9막 런칭 필름</strong>(1:42 · 자연스러운 내레이션, 커스텀 SFX &amp; BGM · 인터랙티브 Canvas, 그룹 채팅, <code>boxd</code> 클라우드 PC &amp; 승인, 통화 기록 및 라우팅 전환, 사용량 통계, 컨텍스트 분석, 능동 케어, 플러그인 워크벤치)을 재생하세요 — <a href="docs/assets/rokbot-intro.mp4">English (rokbot-intro.mp4)</a> · <a href="docs/assets/rokbot-intro-zh.mp4">중국어 버전 (rokbot-intro-zh.mp4, 1:33)</a></sub></p>
+  <p><sub>썸네일을 클릭해 <strong>1080p HD 9막 런칭 필름</strong>(1:42 · 자연스러운 내레이션, 커스텀 SFX &amp; BGM · 인터랙티브 Canvas, 그룹 채팅, <code>boxd</code> 클라우드 PC &amp; 승인, 통화 기록 및 라우팅 전환, 사용량 통계, 컨텍스트 분석, 능동 케어, 플러그인 워크벤치)을 재생하세요 — <a href="docs/assets/rokbot-intro.mp4">English (rokbot-intro.mp4)</a> · <a href="docs/assets/rokbot-intro-zh.mp4">중국어 실록판 (rokbot-intro-zh.mp4, 2:14)</a></sub></p>
 </div>
 
 ## 라이브 제품 데모
@@ -59,16 +59,36 @@
 
 - **🤖 자율 협업 멀티 Bot 팀 & 영구 메모리**: 유기적 아바타, 사람이 읽을 수 있는 **Markdown 메모리(`profile.md` + `log/*.md`)**, `@mention` 위임 그룹룸, 서브 에이전트, 예약 루틴, 능동 체크인, **무손실 컨텍스트 압축 및 창 점유 분석**.
 - **🖥️ 손과 눈을 가진 샌드박스 클라우드 PC (`boxd`)**: 격리된 Debian Linux 데스크톱 컨테이너(Xvfb + Openbox + TigerVNC/noVNC, Chromium + Playwright MCP + CDP, Node.js, Python 3, CJK 폰트), 최대 **8개 동시 Fork 데스크톱**, 모든 기기에서 터치 친화적 **noVNC 실시간 제어** 및 승인 카드·금고·자동 심사.
+- **📄 프로세스 내 VMPrint 벡터 PDF & Oasis 제로 스크린샷 브라우저**: 내장 Apache-2.0 **VMPrint** 엔진(`render_pdf`)으로 Markdown·Canvas·구조화 JSON을 출판급 다국어 벡터 PDF로 즉시 컴파일해 채팅에 전송하며 **No-Box 모드에서도 기본 작동**합니다. 선택형 **Oasis**(`ROKBOT_OASIS_URL` / `ROKBOT_OASIS_LOCAL=1`)를 켜면 **L1 제로 스크린샷 공간 브라우저**(리비전 잠금 `@eN` 핸들 기반 `oasis_browse` / `oasis_act`, 비전 토큰 0) 및 웹/HTML 벡터 PDF·PNG 렌더링을 지원하며 `WebSearch / WebFetch` → **Oasis (L1)** → 클라우드 Chromium (L2) → 데스크톱 GUI (L3) 순으로 자동 전환됩니다.
 - **🔀 모든 모델 × OAuth 핫 리로드 × 최대 12단계 폴백**: API 키와 **OAuth 직접 로그인**(OpenAI, Claude, Gemini, GitHub Copilot, Qwen, 커스텀 엔드포인트) 혼용. **Host 재시작 없이** Bot별 모델 즉시 전환 및 토큰·비용 분석.
 - **📱 6개 플랫폼 진짜 네이티브 완성도**: **Web**(React 19 + Vite), **Desktop**(Electron), **iOS(SwiftUI)**, **Android(Jetpack Compose)**가 단일 프로토콜과 디자인 토큰 공유. **38개 언어**, 햅틱, 제스처, 미디어 라이트박스, Cloudflare R2 CDN **`RBDELTA1` 증분 OTA** 지원.
-- **🎙️ 실시간 음성·라이브 Canvas·확장 워크벤치**: 저지연 VAD 통화, 스트리밍 받아쓰기, 인라인 전사·연속 재생, 공유 링크 지원 **HTML/JS Canvas**, **Coding Workbench**(Codex / Claude Code + Git diff), **`agy-remote`**, 플러그인 마켓 & Desktop Plugin SDK.
+- **🎙️ 실시간 음성·라이브 Canvas·코딩 워크벤치**: 저지연 VAD 통화, 스트리밍 받아쓰기, 인라인 전사·연속 재생, 공유 링크 지원 **HTML/JS Canvas**, **Coding Workbench**(Codex / Claude Code + Git diff).
+- **🧩 핫플러그 플러그인 플랫폼 v2 & `agy-remote` 심층 채팅 연동**: 서드파티 HTTPS 레지스트리, 무중단 핫 리로드 및 semver 업그레이드, **내장 플러그인 핫 오버라이드(원클릭 복원)**, 활성화 상태별 시스템 프롬프트 동적 주입, 범용 `/plugins/<id>/*` HTTP/WS 프록시, **대상 Bot을 자동 호출하는 크로스 플러그인 이벤트 트리거**, `fs.watch` 핫 리로드 기반 **Desktop Plugin SDK v2**를 지원합니다. 대표 플러그인 **`agy-remote` v1.2**는 LAN/Tailcat으로 로컬 Antigravity Desktop을 자동 탐색해 채팅 안에서 Connect RPC로 프로젝트·대화 조회, 작업 시작/계속/취소, 승인 응답을 수행하고 완료·대기 시 지정 Bot을 자동 호출합니다.
 - **🔐 내장 Tailcat P2P + `npx rokbot` 풀스크린 TUI**: 포트 포워딩 없는 QR 페어링 암호화 원격 접속과 제로 의존성 터미널 UI.
+
+---
+
+## 핵심 특장점
+
+### VMPrint 벡터 PDF & Oasis 제로 스크린샷 브라우저
+
+| 기능 | 활성화 | 자동 트리거 시나리오 |
+| :--- | :--- | :--- |
+| **VMPrint** (`render_pdf`) | **기본 활성** (`No-Box` 모드 지원) | 공식/다중 페이지 PDF(보고서·계약서·이력서·논문), 구조화 JSON 레이아웃, Canvas → PDF 내보내기 후 채팅으로 즉시 전송 |
+| **Oasis** (`oasis_*`) | `ROKBOT_OASIS_URL` 또는 `ROKBOT_OASIS_LOCAL=1` | L1 제로 스크린샷 탐색·폼 입력·클릭·구조화 추출(`@eN` SDL 핸들, 비전 토큰 0), 웹 / HTML / Canvas 벡터 PDF 및 PNG 렌더링 |
+| **자동 라우팅** | 내장 정책 | `WebSearch / WebFetch` → **Oasis (L1)** → 클라우드 Chromium `box_browser_*` (**L2**, 복잡한 SPA·인증 디버깅) → 데스크톱 GUI (**L3**, OS 다이얼로그) |
+
+### 핫플러그 플러그인 플랫폼 v2 & `agy-remote` v1.2
+
+- **완전한 핫플러그 수명주기**: 서드파티 HTTPS 레지스트리, 핫 리로드, semver 업그레이드, **내장 플러그인 핫 오버라이드(원클릭 복원)**, `promptInstructions` 동적 주입, 범용 `/plugins/<id>/*` HTTP/WS 프록시, `fs.watch` 지원 **Desktop Plugin SDK v2**.
+- **크로스 플러그인 이벤트 트리거**: 모든 플러그인 이벤트 구독(`*` 와일드카드, 쿨다운 중복 제거, 원샷, 멀티테넌트 격리)으로 알림 전송 또는 **지정 Bot 자동 호출**.
+- **`agy-remote` v1.2 심층 제어**: LAN / Tailcat으로 로컬 Antigravity Desktop을 연결하고 16개 채팅 도구(`projects`, `conversations`, `read_conversation`, `start_task`, `send_message`, `cancel_task`, `respond_interaction`, `update_conversation`, `watch`, `triggers` 등)로 직접 제어하며 `task_done` / `waiting_for_user` 시 Bot 알림을 자동 실행합니다.
 
 ---
 
 ## 배포 방식 비교: 리소스 사용량 & 기능
 
-제어면(`@rokbot/host`)과 실행면(`box`)이 완전히 분리되어 **4가지 유연한 배포 모드**를 제공합니다. **모든 핵심 AI 기능(멀티 Bot, 메모리, OAuth, 음성, Canvas, 플러그인, 승인, 데스크톱 로컬 도구)은 모든 모드에서 100% 작동합니다.**
+제어면(`@rokbot/host`)과 실행면(`box`)이 완전히 분리되어 **4가지 유연한 배포 모드**를 제공합니다. **모든 핵심 AI 기능(멀티 Bot, 메모리, OAuth, 음성, Canvas, 프로세스 내 VMPrint 벡터 PDF, 핫플러그 플러그인 & Bot 호출 트리거, 승인, 데스크톱 로컬 도구)은 모든 모드에서 100% 작동합니다.**
 
 | 모드 | `ROKBOT_BOX_MODE` | 구성 | 최소 사양 | 권장 사양 | Shell / FS | GUI / 브라우저 / noVNC | 격리 수준 | 추천 용도 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -99,8 +119,9 @@
 | **실시간 음성** | 지원 — 통화 + 인라인 전사·연속 재생 | 지원 — 네이티브 음성 | 지원 — 교체 가능 TTS/STT | 멀티모달 음성 | 채팅 / 플러그인 |
 | **모델 유연성 & OAuth** | API 키 + **OAuth 핫 리로드 + 최대 12 폴백** | 폐쇄형 (xAI 전용) | BYOM (API 키 + Ollama / LM Studio) | BYOM + 구독 연동 + AG-UI | BYOM (API 키 + Ollama) |
 | **인터랙티브 Canvas** | 지원 — HTML/JS Canvas + 공유 링크 | 제한적 | Artifacts / 루틴 | 지원 — Generative UI | 텍스트 / 첨부 위주 |
+| **벡터 PDF & 제로 스샷 브라우저** | **지원 — 프로세스 내 VMPrint(No-Box 지원) + 선택형 Oasis L1(`@eN` SDL → L2 Chromium)** | 클라우드 내보내기 / 비전 브라우저 | Markdown 내보내기 / 브라우저 | 기본 브라우저 / 첨부 | 외부 스크립트 / 스킬 |
 | **내장 NAT 통과** | **지원 — Tailcat + QR 페어링** | 해당 없음 (클라우드) | 사용자 설정 / Cloud | 사용자 설정 / Cloud | 사용자 설정 / VPS |
-| **플러그인 UI 확장** | 지원 — 마켓 + UI 슬롯 + `agy-remote` | 비공개 통합 | MCP·커넥터 | MCP·Composio·AG-UI | 20+ 채널·스킬 |
+| **핫플러그 플러그인 & 트리거** | **플러그인 플랫폼 v2 — 핫 리로드·내장 오버라이드·Bot 자동 호출·UI 슬롯 & `agy-remote` RPC** | 비공개 통합 | MCP·커넥터 | MCP·Composio·AG-UI | 20+ 채널·스킬 |
 | **증분 OTA 업데이트** | **지원 — `RBDELTA1` + Cloudflare CDN** | 벤더 관리 | 일반 릴리스 | 일반 릴리스 | 수동 / 이미지 풀 |
 | **요금제** | 셀프 호스팅 무료 (AGPLv3) / 상업 라이선스 | 유료 구독 | 셀프 호스팅 무료 / Cloud `$15–$199+/월` | 코어 무료 / Cloud `~$5/월~` + Enterprise | 셀프 호스팅 무료 (API/VPS 실비) |
 | **라이선스** | `AGPL-3.0-or-later + No Claude` (상업 라이선스 별도) | 독점 | Apache-2.0 | MIT (코어 템플릿) | 오픈 소스 |

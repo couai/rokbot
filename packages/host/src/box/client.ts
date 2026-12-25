@@ -451,6 +451,31 @@ export class BoxManager {
   private readonly screenSeats = new Map<string, ScreenSeatMode>();
   private readonly bootstrappedForks = new Set<number>();
   private readonly hostClients = new Map<string, HostLocalBoxClient>();
+  private readonly ensuringBoxes = new Map<string, Promise<ForeverBoxStatus>>();
+  private readonly verifiedForks = new Map<string, { execUrl: string; verifiedAtMs: number }>();
+
+  private static readonly FORK_HEALTH_CACHE_TTL_MS = 10_000;
+
+  isTransportError(err: unknown): boolean {
+    if (!err || err instanceof BoxdError) return false;
+    const e = err as { name?: string; message?: string; code?: string; cause?: { code?: string; message?: string } };
+    const code = String(e.code ?? e.cause?.code ?? '').toUpperCase();
+    const transportCodes = new Set([
+      'ECONNREFUSED',
+      'ECONNRESET',
+      'EPIPE',
+      'ETIMEDOUT',
+      'ENOTFOUND',
+      'UND_ERR_CONNECT_TIMEOUT',
+      'UND_ERR_SOCKET',
+      'UND_ERR_HEADERS_TIMEOUT',
+    ]);
+    if (transportCodes.has(code)) return true;
+    const msg = `${e.message ?? ''} ${e.cause?.message ?? ''}`;
+    if (/ECONNREFUSED|ECONNRESET|EPIPE|ETIMEDOUT|fetch failed/i.test(msg)) return true;
+    if (err instanceof TypeError && /fetch failed|network|socket|connect/i.test(msg)) return true;
+    return false;
+  }
 
   private async bootstrapForkDesktop(forkId: number, forkClient: BoxdClient): Promise<void> {
     if (this.bootstrappedForks.has(forkId)) return;
@@ -913,6 +938,7 @@ export class BoxManager {
     }));
     this.writeRegistryState(state);
     // Clear cached runtime box rows for agents inheriting the default box
+    this.verifiedForks.clear();
     this.db.db.prepare("DELETE FROM boxes").run();
     const res = this.getEffectiveRegistryState().boxes.find((b) => b.id === id)!;
     return publicBoxRecord(res);
@@ -971,6 +997,7 @@ export class BoxManager {
   }
 
   private invalidateAgentBoxRow(agentId: string): void {
+    this.verifiedForks.delete(agentId);
     try {
       this.db.db.prepare('DELETE FROM boxes WHERE agent_id = ?').run(agentId);
     } catch {
@@ -1574,9 +1601,27 @@ export class BoxManager {
         const h = await client.health(Boolean(resolved.endpoint?.token), 2500);
         state = h.ready ? 'running' : 'starting';
         if (state === 'running' && row?.fork_id && client instanceof BoxdClient) {
+          this.verifiedForks.set(agentId, { execUrl: String(row.exec_url ?? ''), verifiedAtMs: Date.now() });
           void this.bootstrapForkDesktop(Number(row.fork_id), client);
         }
       } catch {
+        if (
+          row?.fork_id &&
+          resolved.endpoint &&
+          row.exec_url &&
+          String(row.exec_url) !== resolved.endpoint.execBaseUrl
+        ) {
+          try {
+            const primaryClient = new BoxdClient(resolved.endpoint, this.getFetchImpl());
+            const primaryHealth = await primaryClient.health(Boolean(resolved.endpoint.token), 1500);
+            if (primaryHealth.ready !== false) {
+              this.verifiedForks.delete(agentId);
+              return await this.ensureBox(agentId, binding);
+            }
+          } catch {
+            // primary boxd daemon is also unreachable — report error/stopped below
+          }
+        }
         state = row?.state === 'running' ? 'error' : 'stopped';
       }
     }
@@ -1599,7 +1644,53 @@ export class BoxManager {
     };
   }
 
+  async ensureClientForAgent(agentId: string, userId?: string): Promise<BoxClientLike | null> {
+    const existingClient = this.getClientForAgent(agentId, userId);
+    if (!existingClient) return null;
+    const row = this.db.db.prepare('SELECT state, fork_id, exec_url FROM boxes WHERE agent_id = ?').get(agentId) as
+      | { state?: string; fork_id?: number | null; exec_url?: string | null }
+      | undefined;
+    if (!row || row.state !== 'running') {
+      await this.ensureBox(agentId, userId ? { userId } : undefined);
+      return this.getClientForAgent(agentId, userId);
+    }
+    if (existingClient instanceof BoxdClient && row.fork_id && row.exec_url) {
+      const execUrl = String(row.exec_url);
+      const cached = this.verifiedForks.get(agentId);
+      if (!cached || cached.execUrl !== execUrl || Date.now() - cached.verifiedAtMs > BoxManager.FORK_HEALTH_CACHE_TTL_MS) {
+        try {
+          await existingClient.health(false, 1500);
+          this.verifiedForks.set(agentId, { execUrl, verifiedAtMs: Date.now() });
+          return existingClient;
+        } catch {
+          this.verifiedForks.delete(agentId);
+          await this.ensureBox(agentId, userId ? { userId } : undefined);
+          return this.getClientForAgent(agentId, userId);
+        }
+      }
+    }
+    return existingClient;
+  }
+
+  async recoverAgentBoxClient(agentId: string, userId?: string): Promise<BoxClientLike | null> {
+    this.verifiedForks.delete(agentId);
+    await this.ensureBox(agentId, userId ? { userId } : undefined);
+    return this.getClientForAgent(agentId, userId);
+  }
+
   async ensureBox(agentId: string, binding?: { deviceId?: string; userId?: string }): Promise<ForeverBoxStatus> {
+    const inflight = this.ensuringBoxes.get(agentId);
+    if (inflight) return inflight;
+    const task = this.ensureBoxInner(agentId, binding).finally(() => {
+      if (this.ensuringBoxes.get(agentId) === task) {
+        this.ensuringBoxes.delete(agentId);
+      }
+    });
+    this.ensuringBoxes.set(agentId, task);
+    return task;
+  }
+
+  private async ensureBoxInner(agentId: string, binding?: { deviceId?: string; userId?: string }): Promise<ForeverBoxStatus> {
     const resolved = this.resolveBoxForAgent(agentId, binding?.userId);
     const hostVersion = this.opts.hostVersion ?? '0.0.0';
     if (resolved.kind === 'none') {
@@ -1739,6 +1830,38 @@ export class BoxManager {
           }
         }
         if (allowFork && !forkId) {
+          // Try adopting an existing fork with the same agentId before creating a new one
+          try {
+            const listed = await client.listForks();
+            const match = Array.isArray(listed?.forks)
+              ? listed.forks.find((f) => f && f.name === agentId && f.gui && f.port)
+              : undefined;
+            if (match) {
+              const u = new URL(def.execBaseUrl);
+              u.port = String(match.port);
+              const existingExecUrl = u.toString().replace(/\/+$/, '');
+              const existingClient = new BoxdClient(
+                {
+                  execBaseUrl: existingExecUrl,
+                  windowBaseUrl: existingExecUrl,
+                  token: def.token,
+                  ...(def.edgeCookie ? { edgeCookie: def.edgeCookie } : {}),
+                },
+                this.getFetchImpl(),
+              );
+              await existingClient.health(false, 1500);
+              forkId = match.id;
+              forkPort = match.port;
+              vncToken = match.vncToken ?? String(10 + match.id);
+              execUrl = existingExecUrl;
+              guiUrl = existingExecUrl;
+              await this.bootstrapForkDesktop(match.id, existingClient);
+            }
+          } catch {
+            // listForks unavailable or existing fork unhealthy; fall through to createFork
+          }
+        }
+        if (allowFork && !forkId) {
           try {
             const fork = await client.createFork({ name: agentId, gui: true });
             const u = new URL(def.execBaseUrl);
@@ -1776,8 +1899,14 @@ export class BoxManager {
             // Fall back to main box if fork creation fails or limit reached
           }
         }
+        if (forkId) {
+          this.verifiedForks.set(agentId, { execUrl, verifiedAtMs: Date.now() });
+        } else {
+          this.verifiedForks.delete(agentId);
+        }
         state = 'running';
       } catch {
+        this.verifiedForks.delete(agentId);
         state = 'error';
       }
     } else {

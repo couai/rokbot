@@ -18,7 +18,14 @@ import {
   type AgyTunnelMachineInfo,
   type AgyTunnelSession,
 } from './agy-tunnel.js';
+import {
+  getAllCascadeTrajectories,
+  getAgyEnrichedStatus,
+  isAllowedUpstreamUrl as isAllowedUpstreamUrlImpl,
+  type AgyCompactTask,
+} from './agy-remote-client.js';
 import type { PluginEngine } from './engine.js';
+import type { PluginTriggerEngine } from './triggers.js';
 
 export const AGY_REMOTE_PLUGIN_ID = 'agy-remote';
 export const AGY_REMOTE_MOUNT_PREFIX = '/plugins/agy-remote';
@@ -83,6 +90,10 @@ export interface AgyRemoteHealth {
   hubPid: number | null;
   hubPort?: number | null;
   runningCount: number;
+  waitingCount?: number;
+  runningTasks?: AgyCompactTask[];
+  waitingTasks?: AgyCompactTask[];
+  recentTasks?: AgyCompactTask[];
   caffeinate: { enabled: boolean; pid: number | null; since: number | null };
   version: string | null;
   machines?: AgyDiscoveredMachine[];
@@ -157,26 +168,7 @@ export function verifyAgySessionCookie(
 }
 
 function isAllowedUpstreamUrl(raw: string): string | null {
-  const trimmed = raw.trim().replace(/\/+$/, '');
-  if (!trimmed || trimmed.toLowerCase() === 'auto') return null;
-  try {
-    const u = new URL(trimmed);
-    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
-    const host = u.hostname.toLowerCase();
-    const allowed =
-      host === '127.0.0.1' ||
-      host === 'localhost' ||
-      host === '::1' ||
-      host === 'host.docker.internal' ||
-      /^10\./.test(host) ||
-      /^192\.168\./.test(host) ||
-      /^172\.(?:1[6-9]|2\d|3[01])\./.test(host) ||
-      /\.(?:local|lan)$/i.test(host);
-    if (!allowed) return null;
-    return `${u.protocol}//${u.host}`;
-  } catch {
-    return null;
-  }
+  return isAllowedUpstreamUrlImpl(raw);
 }
 
 function httpGetJson(baseUrl: string, reqPath: string, timeoutMs = PROBE_TIMEOUT_MS): Promise<{ status: number; data: Record<string, unknown> }> {
@@ -451,7 +443,7 @@ export async function fetchAgyHealth(
       throw new Error(`HTTP ${res.status}`);
     }
     const caff = (res.data.caffeinate ?? {}) as Record<string, unknown>;
-    return {
+    const baseHealth: AgyRemoteHealth = {
       online: true,
       upstreamUrl: target.kind === 'http' ? target.url : `tunnel://${target.machineId}`,
       transport: target.transport,
@@ -470,6 +462,19 @@ export async function fetchAgyHealth(
       version: typeof res.data.version === 'string' ? res.data.version : null,
       machines,
     };
+    if (target.kind === 'http' && baseHealth.hubOnline) {
+      try {
+        const enriched = await getAgyEnrichedStatus(target.url, { mountPrefix: AGY_REMOTE_MOUNT_PREFIX });
+        baseHealth.runningCount = Math.max(baseHealth.runningCount, enriched.runningCount);
+        baseHealth.waitingCount = enriched.waitingCount ?? 0;
+        baseHealth.runningTasks = enriched.runningTasks;
+        baseHealth.waitingTasks = enriched.waitingTasks;
+        baseHealth.recentTasks = enriched.recentTasks;
+      } catch {
+        // enrichment is best-effort
+      }
+    }
+    return baseHealth;
   } catch (err) {
     invalidateAgyUpstreamCache();
     return {
@@ -1435,6 +1440,10 @@ export class AgyRemoteEventBridge {
   private stopped = true;
   private req: http.ClientRequest | null = null;
   private retryTimer: NodeJS.Timeout | null = null;
+  private pollTimer: NodeJS.Timeout | null = null;
+  private pollBusy = false;
+  private pollInitialized = false;
+  private readonly trajStates = new Map<string, { status: string; runningSince: number; title: string }>();
   private backoffMs = 3_000;
 
   constructor(
@@ -1442,18 +1451,41 @@ export class AgyRemoteEventBridge {
     private readonly bus: EventBus,
     private readonly engine: PluginEngine,
     private readonly runtime?: AgyRuntimeContext,
+    private readonly triggers?: PluginTriggerEngine,
   ) {
     if (this.runtime) {
-      this.runtime.tunnelHub.setTaskDoneHandler((_userId, machineId, info) => {
+      this.runtime.tunnelHub.setTaskDoneHandler((userId, machineId, info) => {
         this.broadcastTaskDone(info, machineId);
+        void this.emitToTriggers('task_done', info, userId);
       });
     }
+  }
+
+  private emitToTriggers(
+    eventName: 'task_done' | 'waiting_for_user',
+    info: Record<string, unknown>,
+    ownerUserId?: string,
+  ): Promise<unknown> | void {
+    if (!this.triggers) return;
+    return this.triggers
+      .handleEvent({
+        pluginId: AGY_REMOTE_PLUGIN_ID,
+        event: eventName,
+        ownerUserId,
+        data: {
+          ...info,
+          conversationId: String(info.conversationId ?? info.id ?? ''),
+        },
+      })
+      .catch(() => {});
   }
 
   start(): void {
     if (!this.stopped) return;
     this.stopped = false;
     void this.connect();
+    this.pollTimer = setInterval(() => void this.pollTrajectories(), 5_000);
+    this.pollTimer.unref?.();
   }
 
   stop(): void {
@@ -1462,6 +1494,10 @@ export class AgyRemoteEventBridge {
       clearTimeout(this.retryTimer);
       this.retryTimer = null;
     }
+    if (this.pollTimer) {
+      clearInterval(this.pollTimer);
+      this.pollTimer = null;
+    }
     if (this.req) {
       try {
         this.req.destroy();
@@ -1469,6 +1505,56 @@ export class AgyRemoteEventBridge {
         // ignore
       }
       this.req = null;
+    }
+  }
+
+  private async pollTrajectories(): Promise<void> {
+    if (this.stopped || this.pollBusy || !this.triggers) return;
+    const plugin = this.engine.getInstalled(AGY_REMOTE_PLUGIN_ID);
+    if (!plugin || !plugin.enabled || plugin.config.pollWaitingTasks === false) return;
+    const target = await resolveAgyTarget(plugin.config, this.runtime);
+    if (!target || target.kind !== 'http' || this.stopped) return;
+    this.pollBusy = true;
+    try {
+      const trajMap = await getAllCascadeTrajectories(target.url, 4_000);
+      const now = Date.now();
+      for (const [id, info] of Object.entries(trajMap)) {
+        if (!id || !info || typeof info !== 'object') continue;
+        const status = String(info.status ?? 'CASCADE_RUN_STATUS_IDLE');
+        const title = String(info.summary ?? '').trim().slice(0, 100);
+        const prev = this.trajStates.get(id);
+        if (!prev) {
+          this.trajStates.set(id, {
+            status,
+            runningSince: status === 'CASCADE_RUN_STATUS_RUNNING' ? now : 0,
+            title,
+          });
+          continue;
+        }
+        if (this.pollInitialized) {
+          if (status === 'CASCADE_RUN_STATUS_WAITING_FOR_USER' && prev.status !== 'CASCADE_RUN_STATUS_WAITING_FOR_USER') {
+            void this.emitToTriggers('waiting_for_user', { id, conversationId: id, title: title || prev.title });
+          } else if (prev.status === 'CASCADE_RUN_STATUS_RUNNING' && status === 'CASCADE_RUN_STATUS_IDLE') {
+            const elapsedSec = prev.runningSince ? Math.round((now - prev.runningSince) / 1000) : undefined;
+            void this.emitToTriggers('task_done', { id, conversationId: id, title: title || prev.title, elapsedSec });
+          }
+        }
+        this.trajStates.set(id, {
+          status,
+          runningSince:
+            status === 'CASCADE_RUN_STATUS_RUNNING'
+              ? prev.status === 'CASCADE_RUN_STATUS_RUNNING'
+                ? prev.runningSince
+                : now
+              : 0,
+          title: title || prev.title,
+        });
+      }
+      this.pollInitialized = true;
+    } catch {
+      // transient offline
+    } finally {
+      this.pollBusy = false;
     }
   }
 
@@ -1528,10 +1614,13 @@ export class AgyRemoteEventBridge {
             }
             if (line.startsWith('event:')) {
               eventName = line.slice(6).trim();
-            } else if (line.startsWith('data:') && eventName === 'task_done') {
+            } else if (line.startsWith('data:') && (eventName === 'task_done' || eventName === 'waiting_for_user')) {
               try {
-                const parsed = JSON.parse(line.slice(5).trim()) as { id?: string; title?: string; elapsedSec?: number };
-                this.broadcastTaskDone(parsed);
+                const parsed = JSON.parse(line.slice(5).trim()) as Record<string, unknown>;
+                if (eventName === 'task_done') {
+                  this.broadcastTaskDone(parsed as { id?: string; title?: string; elapsedSec?: number });
+                }
+                void this.emitToTriggers(eventName, parsed);
               } catch {
                 // ignore malformed SSE JSON
               }

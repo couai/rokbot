@@ -40,9 +40,9 @@
 
 <div align="center">
   <a href="docs/assets/rokbot-intro-zh.mp4">
-    <img src="docs/assets/intro-poster-zh.png" alt="觀看 RokBot 中文 1080p 產品宣傳片（1:33 · 旁白、音效與配樂）" width="90%" />
+    <img src="docs/assets/intro-poster-zh.png" alt="觀看 RokBot 中文 1080p 實錄宣傳片（2:14 · 桌面端 + 安卓實機 + 中文字幕）" width="90%" />
   </a>
-  <p><sub>點擊封面觀看 <strong>1080p HD 九幕中文宣傳片</strong>（1:33 · 自然人聲旁白、客製音效與配樂 · 互動畫布/卡片、群聊、<code>boxd</code> 雲端電腦與審批、語音通話紀錄與路由熱切換、用量統計、上下文統計、主動關懷與外掛工作台）— <a href="docs/assets/rokbot-intro-zh.mp4">中文版 (rokbot-intro-zh.mp4)</a> · <a href="docs/assets/rokbot-intro.mp4">English Version (rokbot-intro.mp4, 1:42)</a></sub></p>
+  <p><sub>點擊封面觀看 <strong>1080p HD 中文實錄宣傳片《這個週末，陪媽媽看西湖》</strong>（2:14 · 真實 Electron 桌面端 + 安卓實機錄製 · 中文字幕 · 陪聊與主動關懷、群聊協作、圖片/影片生成、即時語音、24h 任務監聽、本機審批與雲端電腦操控、外掛市場、編碼工作台、AGY Remote 與多模型私有部署）— <a href="docs/assets/rokbot-intro-zh.mp4">中文版 (rokbot-intro-zh.mp4, 2:14)</a> · <a href="docs/assets/rokbot-intro.mp4">English Version (rokbot-intro.mp4, 1:42)</a></sub></p>
 </div>
 
 ## 實機動態展示
@@ -59,16 +59,36 @@
 
 - **🤖 真正會協作的多 Bot 團隊與持久記憶**：有機輪廓動態頭像、獨立角色與人類可讀的 **Markdown 記憶（`profile.md` + `log/*.md`）**；支援群聊 `@mention` 委派與協作紀錄抽屜、子 Agent、排程例程、主動關懷提醒、長任務接力，以及 **無損上下文壓縮與視窗佔比分析**。
 - **🖥️ 有手有眼，真能做事的沙盒雲端電腦（`boxd`）**：隔離的 Debian Linux 桌面容器（Xvfb + Openbox + TigerVNC/noVNC、Chromium + Playwright MCP + CDP 瀏覽器工具、Node.js、Python 3、中文字型），支援最多 **8 個並行 Fork 桌面**與全端觸控友善 **noVNC 即時接管**；敏感操作內建 **審批卡片、保險箱金鑰隔離與模型輔助自動審查**。
+- **📄 行程內 VMPrint 向量排版 & Oasis 零截圖瀏覽器**：內建 Apache-2.0 **VMPrint** 引擎（`render_pdf`），直接於行程內將 Markdown、Canvas 或結構化 JSON 編譯為出版級中英文向量 PDF 並直傳聊天，**無需雲端電腦（No-Box 模式同樣開箱即用）**；設定可選 **Oasis**（`ROKBOT_OASIS_URL` / `ROKBOT_OASIS_LOCAL=1`）即可解鎖 **L1 零截圖空間瀏覽器**（版本鎖定 `@eN` 控制代碼的 `oasis_browse` / `oasis_act`，0 視覺 Token）與網頁/HTML 向量 PDF/PNG 輸出，依「搜尋 → **Oasis (L1)** → 雲端 Chromium (L2) → 桌面 GUI (L3)」自動分級排程。
 - **🔀 任意模型，OAuth 免重啟熱切換 + 12 級備援**：同時支援 API Key 與 **OAuth 直接登入**（OpenAI、Claude、Gemini、GitHub Copilot、Qwen 及自訂 OpenAI/Anthropic 端點）。可依 Bot 綁定主模型與 **最多 12 個備援模型**，切換即時生效**無需重啟 Host**，並提供完整 Token 與費用統計。
 - **📱 六端真正原生打磨**：**Web**（React 19 + Vite）、**Desktop**（Electron）、**原生 iOS（SwiftUI）** 與 **原生 Android（Kotlin + Jetpack Compose）** 共用型別協議與設計權杖，內建 **38 種語言**、細膩震動回饋、流暢手勢、滑動看圖燈箱，以及基於 Cloudflare R2 CDN 的 **`RBDELTA1` 增量 OTA 更新**（Host 與 Box 也支援一鍵雲端升級）。
-- **🎙️ 即時語音、互動畫布與擴充工作台**：低延遲 VAD 語音通話、串流聽寫、氣泡內展開轉寫與連續播放；對話內即時渲染可分享的 **HTML/JS 互動畫布（Canvas）**；內建 **Coding Workbench**（Codex / Claude Code 工作階段與 Git Diff）、**`agy-remote`**（自動探索並穿透橋接本機 Antigravity 桌面端）以及統一外掛市集與 Desktop Plugin SDK。
+- **🎙️ 即時語音、互動畫布與程式碼工作台**：低延遲 VAD 語音通話、串流聽寫、氣泡內展開轉寫與連續播放；對話內即時渲染可分享的 **HTML/JS 互動畫布（Canvas）**；內建 **Coding Workbench**（Codex / Claude Code 工作階段與 Git Diff）。
+- **🧩 熱插拔外掛平台 v2 & `agy-remote` 深度對話整合**：完整 **API v2 熱插拔架構**，支援第三方 HTTPS 登錄檔、免重啟熱重載與版本升級、**熱覆蓋內建外掛（一鍵還原內建）**、依啟用狀態動態注入系統提示詞、通用 `/plugins/<id>/*` HTTP/WS 代理分發、**跨外掛事件觸發器（自動喚醒指定 Bot）**，以及含 `fs.watch` 熱重載與細粒度權限的 **Desktop Plugin SDK v2**。官方標竿外掛 **`agy-remote` v1.2** 可自動探索並透過區域網路 / Tailcat 橋接本機 Antigravity 桌面端，讓 Bot 直接於對話內透過 Connect RPC 查詢專案與工作階段、啟動/繼續/取消任務、審批互動，並在任務完成或等待確認時自動喚醒 Bot 提醒。
 - **🔐 零公網暴露 Tailcat 穿透 + 全螢幕終端管理**：內建加密 **Tailcat P2P 內網穿透**（掃碼配對，免公網 IP 或連接埠轉發），搭配零依賴 `npx rokbot` 全螢幕 TUI，一站管理部署、模型、Bot、Box 模式切換、外部 Tailcat 與診斷。
+
+---
+
+## 核心特色亮點
+
+### VMPrint 向量排版 & Oasis 零截圖瀏覽器
+
+| 能力 | 啟用方式 | 自動觸發場景 |
+| :--- | :--- | :--- |
+| **VMPrint**（`render_pdf`） | **預設開啟**（`No-Box` 模式同樣可用） | 正式/多頁中英文 PDF（報告、合約、履歷、手冊、學術論文）、結構化 JSON 排版與 Canvas 匯出 PDF，直傳聊天 |
+| **Oasis**（`oasis_*`） | 設定 `ROKBOT_OASIS_URL` 或 `ROKBOT_OASIS_LOCAL=1` | L1 零截圖瀏覽、填表、點擊與結構化擷取（`@eN` SDL 控制代碼，0 視覺 Token），以及網頁 / HTML / Canvas 向量 PDF 與 PNG 輸出 |
+| **自動分級排程** | 內建路由策略 | `WebSearch / WebFetch` → **Oasis (L1)** → 雲端 Chromium `box_browser_*`（**L2**，複雜 SPA / 登入除錯）→ 桌面 GUI（**L3**，原生對話框） |
+
+### 熱插拔外掛平台 v2 & `agy-remote` v1.2
+
+- **完整熱插拔生命週期**：支援第三方 HTTPS 登錄檔、免重啟熱重載與 semver 升級、**熱覆蓋內建外掛（一鍵還原內建）**、動態 `promptInstructions` 注入、通用 `/plugins/<id>/*` HTTP/WS 代理分發，以及含 `fs.watch` 熱重載與細粒度權限的 **Desktop Plugin SDK v2**。
+- **跨外掛事件觸發器**：訂閱任意外掛事件（支援 `*` 萬用字元、冷卻去重、`oneShot` 與多租戶隔離），自動發送通知或**喚醒指定 Bot 處理**。
+- **`agy-remote` v1.2 深度對話整合**：透過區域網路 / Tailcat 橋接本機 Antigravity 桌面端，提供 16 個對話工具（`projects`、`conversations`、`read_conversation`、`start_task`、`send_message`、`cancel_task`、`respond_interaction`、`update_conversation`、`watch`、`triggers` 等），在聊天內直接操控 Antigravity，並於 `task_done` / `waiting_for_user` 時自動喚醒 Bot 提醒。
 
 ---
 
 ## 部署方式比較：資源佔用與能力說明
 
-RokBot 將控制面（`@rokbot/host`）與執行面（`box`）完全解耦，提供 **4 種彈性部署模式**。**所有核心 AI 能力（多 Bot 群聊、記憶、OAuth 路由、語音、畫布、外掛、審批、桌面端本地工具授權）在 4 種模式下皆 100% 可用。**
+RokBot 將控制面（`@rokbot/host`）與執行面（`box`）完全解耦，提供 **4 種彈性部署模式**。**所有核心 AI 能力（多 Bot 群聊、記憶、OAuth 路由、語音、畫布、行程內 VMPrint 向量 PDF 排版、熱插拔外掛與 Bot 喚醒觸發器、審批、桌面端本地工具授權）在 4 種模式下皆 100% 可用。**
 
 | 部署模式 | `ROKBOT_BOX_MODE` | 架構組成 | 最低資源 | 推薦資源 | Shell 與檔案系統 | 桌面 GUI / 瀏覽器 / noVNC | 隔離級別 | 適用場景 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -100,8 +120,9 @@ RokBot 將控制面（`@rokbot/host`）與執行面（`box`）完全解耦，提
 | **即時語音與轉寫** | 支援 — 通話 + 氣泡內轉寫與連播 | 支援 — 原生端對端語音 | 支援 — 可插拔 TTS/STT | 多模態語音支援 | 依賴聊天通路 / 外掛 |
 | **模型彈性與 OAuth** | API Key + **OAuth 熱重載 + 最多 12 級備援** | 封閉（僅限 xAI 模型） | BYOM（API Key + Ollama / LM Studio） | BYOM + 現有 AI 訂閱 + AG-UI | BYOM（API Key + Ollama） |
 | **互動畫布 / GenUI** | 支援 — 即時 HTML/JS 畫布 + 分享連結 | 有限 | Artifacts / Markdown 例程 | 支援 — 生成式 UI 元件 | 以文字 / 附件為主 |
+| **向量 PDF 排版 & 零截圖瀏覽器** | **支援 — 行程內 VMPrint（No-Box 可用）+ 可選 Oasis L1 零截圖瀏覽器（`@eN` SDL → L2 Chromium）** | 雲端沙盒匯出 / 視覺瀏覽器 | Markdown 匯出 / 沙盒瀏覽器 | 一般瀏覽器 / 聊天附件 | 依賴外部腳本 / 瀏覽器技能 |
 | **內建內網穿透** | **支援 — 整合 Tailcat + 掃碼配對** | 不適用（雲端託管） | 使用者自配 / 官方雲 | 使用者自配 / 官方雲 | 使用者自配 / VPS |
-| **外掛 UI 擴充** | 支援 — 市集 + 宣告式 UI 插槽 + `agy-remote` | 閉源整合 | MCP 與應用連接器 | MCP、Composio 與 AG-UI | 20+ 訊息通路與技能 |
+| **熱插拔外掛與事件觸發** | **外掛平台 v2 — 熱重載、熱覆蓋內建、喚醒 Bot 觸發器、UI 插槽與 `agy-remote` 深度 RPC 操控** | 閉源整合 | MCP 與應用連接器 | MCP、Composio 與 AG-UI | 20+ 訊息通路與技能 |
 | **增量 OTA 更新** | **支援 — `RBDELTA1` + Cloudflare CDN** | 廠商託管更新 | 一般發版 | 一般發版 | 手動 / 映像檔拉取 |
 | **定價模式** | 免費自託管（AGPLv3）/ 商業授權 | 付費訂閱 | 自託管免費 / 雲端 `$15–$199+/月` | 核心免費 / 雲端 `~$5/月` 起 + 企業版 | 自託管免費（僅付模型/伺服器費用） |
 | **授權條款** | `AGPL-3.0-or-later + No Claude`（提供商業授權） | 閉源專有 | Apache-2.0 | MIT（核心範本） | 開源 |

@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { hashPassword, verifyPassword } from '../auth/passwords.js';
-import { AuthService, WEB_COOKIE_NAME } from '../auth/service.js';
+import { AuthService, WEB_COOKIE_NAME, type AuthContext } from '../auth/service.js';
 import { BoxManager, type BoxMode } from '../box/client.js';
 import { BoxUpdaterService } from '../box/updater.js';
 import { ConnectorsManager } from '../connectors/manager.js';
@@ -55,8 +55,11 @@ import { renderCanvasShellHtml, renderSandboxedCanvasFrame } from './canvas-comp
 import { handleExtRoutes } from './ext-routes.js';
 import { clearExternalServiceConfigCache } from './external-services.js';
 import { getPluginEngine } from '../plugins/engine.js';
+import { PluginProxyRegistry } from '../plugins/proxy-registry.js';
+import { PluginTriggerEngine } from '../plugins/triggers.js';
 import {
   AGY_REMOTE_MOUNT_PREFIX,
+  AGY_REMOTE_PLUGIN_ID,
   AgyRemoteEventBridge,
   createAgyRuntimeContext,
   handleAgyRemoteHttp,
@@ -200,6 +203,15 @@ export class HostServer {
   readonly boxUpdater: BoxUpdaterService;
   readonly tailcat: TailcatNetworkService;
   readonly agyRuntime: AgyRuntimeContext;
+  readonly pluginTriggers: PluginTriggerEngine;
+  readonly pluginProxyRegistry: PluginProxyRegistry<{
+    db: HostDatabase;
+    engine: ReturnType<typeof getPluginEngine>;
+    bus: EventBus;
+    runtime: AgyRuntimeContext;
+    optionalAuth?: AuthContext | null;
+    authenticate?: (r: http.IncomingMessage) => AuthContext | null;
+  }>;
   private readonly agyBridge: AgyRemoteEventBridge;
   readonly rpc: RpcRouter;
   readonly httpServer: http.Server;
@@ -350,9 +362,58 @@ export class HostServer {
     this.agyRuntime = createAgyRuntimeContext({
       tailcatStateDir: path.join(opts.dataDir, 'agy-tailcat'),
     });
+    this.pluginTriggers = new PluginTriggerEngine(this.db, {
+      bus: this.bus,
+      wakeBot: async (agentId, ownerUserId, prompt) => {
+        try {
+          await this.kernel.runHiddenTurn(agentId, ownerUserId, prompt, { role: 'parent' });
+          return { ok: true };
+        } catch (err) {
+          return { ok: false, reason: err instanceof Error ? err.message : String(err) };
+        }
+      },
+    });
+    this.pluginTriggers.registerPluginMeta(AGY_REMOTE_PLUGIN_ID, {
+      builtin: true,
+      name: 'Antigravity Remote',
+      events: ['task_done', 'waiting_for_user'],
+      permissions: { botWake: true, notifications: true },
+    });
+    this.pluginTriggers.registerEnricher(AGY_REMOTE_PLUGIN_ID, ({ event, data }) => {
+      const convId = String(data.conversationId ?? data.id ?? '').trim();
+      const title = String(data.title ?? '').trim() || (convId ? `对话 ${convId.slice(0, 8)}` : 'Antigravity 任务');
+      const link = convId ? `${AGY_REMOTE_MOUNT_PREFIX}/c/${encodeURIComponent(convId)}` : `${AGY_REMOTE_MOUNT_PREFIX}/`;
+      const label = event === 'waiting_for_user' ? '等待操作' : '已完成';
+      return {
+        title: `[AGY Remote · ${label}] ${title}`,
+        summary: typeof data.latestReply === 'string' && data.latestReply ? data.latestReply.slice(0, 300) : `${title} (${label})`,
+        promptContext: `任务: ${title}\n对话 ID: ${convId || 'N/A'}\n链接: ${link}`,
+        projectId: typeof data.projectId === 'string' ? data.projectId : '',
+        conversationId: convId,
+      };
+    });
     const pluginEngine = getPluginEngine(this.db, { bus: this.bus });
     pluginEngine.attachAgyRuntime(this.agyRuntime);
-    this.agyBridge = new AgyRemoteEventBridge(this.db, this.bus, pluginEngine, this.agyRuntime);
+    pluginEngine.attachTriggerEngine(this.pluginTriggers);
+    this.pluginProxyRegistry = new PluginProxyRegistry();
+    this.pluginProxyRegistry.register(AGY_REMOTE_PLUGIN_ID, {
+      handleHttp: (req, res, url, ctx) =>
+        handleAgyRemoteHttp(req, res, url, ctx.optionalAuth ?? null, {
+          db: ctx.db,
+          engine: ctx.engine,
+          bus: ctx.bus,
+          runtime: ctx.runtime,
+        }),
+      handleUpgrade: (req, socket, head, url, ctx) =>
+        handleAgyRemoteUpgrade(req, socket, head, url, {
+          db: ctx.db,
+          engine: ctx.engine,
+          bus: ctx.bus,
+          runtime: ctx.runtime,
+          authenticate: ctx.authenticate ?? (() => null),
+        }),
+    });
+    this.agyBridge = new AgyRemoteEventBridge(this.db, this.bus, pluginEngine, this.agyRuntime, this.pluginTriggers);
     this.rpc = new RpcRouter({
       db: this.db,
       auth: this.auth,
@@ -399,20 +460,27 @@ export class HostServer {
         this.agyRuntime.tunnelHub.handleDesktopUpgrade(req, socket, head, url, authCtx);
         return;
       }
-      if (normPath.startsWith(`${AGY_REMOTE_MOUNT_PREFIX}/`)) {
-        void handleAgyRemoteUpgrade(req, socket, head, url, {
-          db: this.db,
-          engine: getPluginEngine(this.db, { bus: this.bus }),
-          bus: this.bus,
-          runtime: this.agyRuntime,
-          authenticate: (r) => {
-            try {
-              return this.auth.authenticateDeviceRequest(r);
-            } catch {
-              return null;
+      if (normPath.startsWith('/plugins/')) {
+        void this.pluginProxyRegistry
+          .handleUpgrade(req, socket, head, url, {
+            db: this.db,
+            engine: getPluginEngine(this.db, { bus: this.bus }),
+            bus: this.bus,
+            runtime: this.agyRuntime,
+            authenticate: (r) => {
+              try {
+                return this.auth.authenticateDeviceRequest(r);
+              } catch {
+                return null;
+              }
+            },
+          })
+          .then((handled) => {
+            if (!handled) {
+              socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+              socket.destroy();
             }
-          },
-        });
+          });
         return;
       }
       socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
@@ -1285,21 +1353,22 @@ export class HostServer {
         return;
       }
 
-      /* ---------------------- 6a. Built-in Antigravity Remote Proxy ---------------------- */
-      if (pathname === AGY_REMOTE_MOUNT_PREFIX || pathname.startsWith(`${AGY_REMOTE_MOUNT_PREFIX}/`)) {
+      /* ---------------------- 6a. Generic Plugin Reverse Proxies (/plugins/<id>/*) ---------------------- */
+      if (pathname.startsWith('/plugins/')) {
         let optionalAuth = null;
         try {
           optionalAuth = this.auth.authenticateDeviceRequest(req);
         } catch {
           optionalAuth = null;
         }
-        const handledAgy = await handleAgyRemoteHttp(req, res, url, optionalAuth, {
+        const handledProxy = await this.pluginProxyRegistry.handleHttp(req, res, url, {
           db: this.db,
           engine: getPluginEngine(this.db, { bus: this.bus }),
           bus: this.bus,
           runtime: this.agyRuntime,
+          optionalAuth,
         });
-        if (handledAgy) return;
+        if (handledProxy) return;
       }
 
       /* ---------------------- 6b. Public/Cookie Agent Avatars ---------------------- */

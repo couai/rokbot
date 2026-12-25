@@ -16,6 +16,8 @@ import {
 } from './lib/host-runtime.mjs';
 import { renderTerminalQr } from './lib/qr.mjs';
 import {
+  DEFAULT_BOX_IMAGE,
+  DEFAULT_HOST_IMAGE,
   DEFAULT_NATIVE_PORT,
   DEFAULT_TZ,
   discoverLiveOrigin,
@@ -218,8 +220,8 @@ async function cmdInit(argv) {
       port,
       publicUrl,
       tz,
-      hostImage: values['host-image'] || 'rokbot/host:local',
-      boxImage: values['box-image'] || 'rokbot/box:local',
+      hostImage: values['host-image'] || DEFAULT_HOST_IMAGE,
+      boxImage: values['box-image'] || DEFAULT_BOX_IMAGE,
       withDockerSock: !values['no-docker-sock'],
       tailcatPublicDir: values['tailcat-public'] || '',
     });

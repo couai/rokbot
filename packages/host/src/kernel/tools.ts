@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { BoxClientLike, BoxManager } from '../box/client.js';
+import { BoxdClient, type BoxClientLike, type BoxManager } from '../box/client.js';
 import { CUA_DRIVER_TOOLS } from '../connectors/catalog.js';
 import type { ConnectorsManager } from '../connectors/manager.js';
 import { getPluginEngine } from '../plugins/engine.js';
@@ -2058,16 +2058,27 @@ export class ToolRunner {
   }
 
   private async ensureBoxClient(agentId: string, userId?: string): Promise<BoxClientLike | null> {
-    const existingClient = this.boxManager.getClientForAgent(agentId, userId);
-    if (!existingClient) return null;
-    const row = this.db.db.prepare('SELECT state FROM boxes WHERE agent_id = ?').get(agentId) as
-      | { state?: string }
-      | undefined;
-    if (!row || row.state !== 'running') {
-      await this.boxManager.ensureBox(agentId, userId ? { userId } : undefined);
-      return this.boxManager.getClientForAgent(agentId, userId);
+    return this.boxManager.ensureClientForAgent(agentId, userId);
+  }
+
+  private async withBoxClientRetry<T>(
+    agentId: string,
+    userId: string | undefined,
+    fn: (client: BoxClientLike) => Promise<T>,
+  ): Promise<{ missing: true } | { missing: false; value: T }> {
+    const client = await this.ensureBoxClient(agentId, userId);
+    if (!client) return { missing: true };
+    try {
+      return { missing: false, value: await fn(client) };
+    } catch (err) {
+      if (client instanceof BoxdClient && this.boxManager.isTransportError(err)) {
+        const recovered = await this.boxManager.recoverAgentBoxClient(agentId, userId);
+        if (recovered) {
+          return { missing: false, value: await fn(recovered) };
+        }
+      }
+      throw err;
     }
-    return existingClient;
   }
 
   private async executeBoxGuiAction(client: BoxClientLike, args: Record<string, unknown>, convId?: string): Promise<ToolExecutionResult> {
@@ -2415,12 +2426,13 @@ export class ToolRunner {
       ) {
         bytes = fs.readFileSync(fs.realpathSync(resolvedLocal));
       } else {
-        const client = await this.ensureBoxClient(convId, userId);
-        if (!client) {
+        const readAvatar = await this.withBoxClientRetry(convId, userId, (client) =>
+          client.readFileChunk(rawPath, 0, MAX_AVATAR_BYTES + 1),
+        );
+        if (readAvatar.missing) {
           return { output: { error: 'File not found in agent storage and box is unavailable' }, isError: true };
         }
-        const chunk = await client.readFileChunk(rawPath, 0, MAX_AVATAR_BYTES + 1);
-        bytes = Buffer.from(chunk.data, 'base64');
+        bytes = Buffer.from(readAvatar.value.data, 'base64');
       }
       if (!bytes || bytes.length === 0 || bytes.length > MAX_AVATAR_BYTES) {
         return { output: { error: `Avatar image must be between 1 and ${MAX_AVATAR_BYTES} bytes` }, isError: true };
@@ -2924,44 +2936,47 @@ export class ToolRunner {
       if (!allowedRoots.some((root) => realResolved.startsWith(root + path.sep) || realResolved === root)) {
         return { output: { error: 'hostPath outside allowed agent/memory directories' }, isError: true };
       }
-      const client = await this.ensureBoxClient(convId, userId);
-      if (!client) {
-        return { output: { error: 'Cloud computer box is unavailable' }, isError: true };
-      }
       const buf = fs.readFileSync(resolved);
       const base = path.basename(resolved);
       const boxPath =
         typeof args.boxPath === 'string' && args.boxPath.trim()
           ? args.boxPath.trim()
           : `/workspace/${base}`;
-      const res = await client.writeFileChunk({
-        path: boxPath,
-        offset: 0,
-        data: buf.toString('base64'),
-        truncate: true,
-        mkdirs: true,
-        final: true,
-      });
-      return { output: { ok: true, hostPath: resolved, boxPath, sizeBytes: buf.length, boxResult: res } };
+      const writeRes = await this.withBoxClientRetry(convId, userId, (client) =>
+        client.writeFileChunk({
+          path: boxPath,
+          offset: 0,
+          data: buf.toString('base64'),
+          truncate: true,
+          mkdirs: true,
+          final: true,
+        }),
+      );
+      if (writeRes.missing) {
+        return { output: { error: 'Cloud computer box is unavailable' }, isError: true };
+      }
+      return { output: { ok: true, hostPath: resolved, boxPath, sizeBytes: buf.length, boxResult: writeRes.value } };
     }
 
     if (toolName === 'CopyFromBox') {
       const boxPath = String(args.boxPath ?? '').trim();
       if (!boxPath) return { output: { error: 'boxPath is required' }, isError: true };
-      const client = await this.ensureBoxClient(convId);
-      if (!client) {
+      const copyFromRes = await this.withBoxClientRetry(convId, userId, async (client) => {
+        const chunks: Buffer[] = [];
+        let offset = 0;
+        while (true) {
+          const res = await client.readFileChunk(boxPath, offset, 1048576);
+          const chunkBuf = Buffer.from(res.data, 'base64');
+          chunks.push(chunkBuf);
+          offset += chunkBuf.length;
+          if (res.eof || chunkBuf.length === 0 || offset >= 32 * 1024 * 1024) break;
+        }
+        return Buffer.concat(chunks);
+      });
+      if (copyFromRes.missing) {
         return { output: { error: 'Cloud computer box is unavailable' }, isError: true };
       }
-      const chunks: Buffer[] = [];
-      let offset = 0;
-      while (true) {
-        const res = await client.readFileChunk(boxPath, offset, 1048576);
-        const chunkBuf = Buffer.from(res.data, 'base64');
-        chunks.push(chunkBuf);
-        offset += chunkBuf.length;
-        if (res.eof || chunkBuf.length === 0 || offset >= 32 * 1024 * 1024) break;
-      }
-      const assembled = Buffer.concat(chunks);
+      const assembled = copyFromRes.value;
       const rawName = String(args.fileName ?? path.posix.basename(boxPath) ?? 'file.bin').replace(/[^A-Za-z0-9._-]/g, '_');
       const attDir = path.join(this.db.agentsDir, convId, 'attachments');
       fs.mkdirSync(attDir, { recursive: true });
@@ -3530,18 +3545,20 @@ export class ToolRunner {
 
     if (toolName === 'box_exec' || toolName === 'await_shell') {
       const cmd = String(args.command ?? 'echo ok');
-      const client = await this.ensureBoxClient(convId);
-      if (!client) {
-        return { output: { error: 'Cloud computer box is unavailable' }, isError: true };
-      }
       const { env, plaintexts } = getDecryptedEnvForAgent(this.db, userId, convId);
       try {
-        const res = await client.exec({
-          cmd,
-          cwd: typeof args.cwd === 'string' ? args.cwd : undefined,
-          timeoutMs: typeof args.timeoutMs === 'number' ? args.timeoutMs : undefined,
-          ...(Object.keys(env).length > 0 ? { env } : {}),
-        });
+        const execOutcome = await this.withBoxClientRetry(convId, userId, (client) =>
+          client.exec({
+            cmd,
+            cwd: typeof args.cwd === 'string' ? args.cwd : undefined,
+            timeoutMs: typeof args.timeoutMs === 'number' ? args.timeoutMs : undefined,
+            ...(Object.keys(env).length > 0 ? { env } : {}),
+          }),
+        );
+        if (execOutcome.missing) {
+          return { output: { error: 'Cloud computer box is unavailable' }, isError: true };
+        }
+        const res = execOutcome.value;
         const rawStdout = res.stdoutBase64 ? Buffer.from(res.stdout, 'base64').toString('utf8') : res.stdout;
         const rawStderr = res.stderrBase64 ? Buffer.from(res.stderr, 'base64').toString('utf8') : res.stderr;
         const stdout = scrubSecrets(rawStdout, plaintexts);
@@ -3595,29 +3612,34 @@ export class ToolRunner {
           if (resolvedForSend.kind === 'unavailable' && resolvedForSend.errorCode === 'E_BOX_UNAVAILABLE') {
             return { output: { error: `${resolvedForSend.errorCode}: ${resolvedForSend.reason ?? 'Bound box is unavailable'}`, code: resolvedForSend.errorCode }, isError: true };
           }
-          const client = await this.ensureBoxClient(convId, userId);
-          if (!client) {
+          const readForSend = await this.withBoxClientRetry(convId, userId, async (client) => {
+            const chunks: Buffer[] = [];
+            let offset = 0;
+            let totalRead = 0;
+            for (let page = 0; page < 32; page++) {
+              const res = await client.readFileChunk(rawPath, offset, 1048576);
+              const chunk = Buffer.from(res.data ?? '', 'base64');
+              if (chunk.length > 0) {
+                totalRead += chunk.length;
+                if (totalRead > maxBytes) {
+                  return { tooLarge: true as const, totalRead };
+                }
+                chunks.push(chunk);
+                offset += chunk.length;
+              }
+              if (res.eof || chunk.length === 0 || (res.size > 0 && offset >= res.size)) {
+                break;
+              }
+            }
+            return { tooLarge: false as const, buf: Buffer.concat(chunks) };
+          });
+          if (readForSend.missing) {
             return { output: { error: BOX_UNCONFIGURED_MSG }, isError: true };
           }
-          const chunks: Buffer[] = [];
-          let offset = 0;
-          let totalRead = 0;
-          for (let page = 0; page < 32; page++) {
-            const res = await client.readFileChunk(rawPath, offset, 1048576);
-            const chunk = Buffer.from(res.data ?? '', 'base64');
-            if (chunk.length > 0) {
-              totalRead += chunk.length;
-              if (totalRead > maxBytes) {
-                return { output: { error: `file exceeds 25MB limit (${totalRead} bytes)` }, isError: true };
-              }
-              chunks.push(chunk);
-              offset += chunk.length;
-            }
-            if (res.eof || chunk.length === 0 || (res.size > 0 && offset >= res.size)) {
-              break;
-            }
+          if (readForSend.value.tooLarge) {
+            return { output: { error: `file exceeds 25MB limit (${readForSend.value.totalRead} bytes)` }, isError: true };
           }
-          fileBuf = Buffer.concat(chunks);
+          fileBuf = readForSend.value.buf;
         }
 
         const mime = mimeForFilename(safeName);
@@ -3693,210 +3715,211 @@ export class ToolRunner {
           isError: true,
         };
       }
-      const client = await this.ensureBoxClient(convId, userId);
-      if (!client) {
-        return { output: { error: BOX_UNCONFIGURED_MSG }, isError: true };
-      }
-
       try {
-        if (toolName === 'box_read_file') {
-          const filePath = String(args.path ?? '');
-          const offset = typeof args.offset === 'number' ? Math.max(0, Math.floor(args.offset)) : 0;
-          const length = typeof args.length === 'number' ? Math.max(1, Math.floor(args.length)) : 1048576;
-          const res = await client.readFileChunk(filePath, offset, length);
-          const content = Buffer.from(res.data, 'base64').toString('utf8');
-          return {
-            output: {
-              path: res.path,
-              content,
-              offset: res.offset,
-              length: res.length,
-              size: res.size,
-              eof: res.eof,
-              sha256: res.sha256,
-            },
-          };
-        }
-
-        if (toolName === 'box_write_file') {
-          const filePath = String(args.path ?? '');
-          const content = String(args.content ?? '');
-          const mkdirs = args.mkdirs !== false;
-          const res = await client.writeFileChunk({
-            path: filePath,
-            offset: 0,
-            data: Buffer.from(content, 'utf8').toString('base64'),
-            truncate: true,
-            mkdirs,
-            final: true,
-          });
-          return { output: res };
-        }
-
-        if (toolName === 'box_edit_file') {
-          const filePath = String(args.path ?? '').trim();
-          const oldString = String(args.oldString ?? '');
-          const newString = String(args.newString ?? '');
-          const replaceAll = args.replaceAll === true;
-          if (!filePath || !oldString) {
-            return { output: { error: 'path and non-empty oldString are required' }, isError: true };
-          }
-          const readRes = await client.readFileChunk(filePath, 0, 4 * 1024 * 1024);
-          const original = Buffer.from(readRes.data, 'base64').toString('utf8');
-          const occurrences = original.split(oldString).length - 1;
-          if (occurrences === 0) {
-            return { output: { error: `oldString not found in ${filePath}` }, isError: true };
-          }
-          if (!replaceAll && occurrences > 1) {
+        const outcome = await this.withBoxClientRetry(convId, userId, async (client): Promise<ToolExecutionResult> => {
+          if (toolName === 'box_read_file') {
+            const filePath = String(args.path ?? '');
+            const offset = typeof args.offset === 'number' ? Math.max(0, Math.floor(args.offset)) : 0;
+            const length = typeof args.length === 'number' ? Math.max(1, Math.floor(args.length)) : 1048576;
+            const res = await client.readFileChunk(filePath, offset, length);
+            const content = Buffer.from(res.data, 'base64').toString('utf8');
             return {
-              output: { error: `oldString matched ${occurrences} times in ${filePath}; provide more context or set replaceAll=true` },
+              output: {
+                path: res.path,
+                content,
+                offset: res.offset,
+                length: res.length,
+                size: res.size,
+                eof: res.eof,
+                sha256: res.sha256,
+              },
+            };
+          }
+
+          if (toolName === 'box_write_file') {
+            const filePath = String(args.path ?? '');
+            const content = String(args.content ?? '');
+            const mkdirs = args.mkdirs !== false;
+            const res = await client.writeFileChunk({
+              path: filePath,
+              offset: 0,
+              data: Buffer.from(content, 'utf8').toString('base64'),
+              truncate: true,
+              mkdirs,
+              final: true,
+            });
+            return { output: res };
+          }
+
+          if (toolName === 'box_edit_file') {
+            const filePath = String(args.path ?? '').trim();
+            const oldString = String(args.oldString ?? '');
+            const newString = String(args.newString ?? '');
+            const replaceAll = args.replaceAll === true;
+            if (!filePath || !oldString) {
+              return { output: { error: 'path and non-empty oldString are required' }, isError: true };
+            }
+            const readRes = await client.readFileChunk(filePath, 0, 4 * 1024 * 1024);
+            const original = Buffer.from(readRes.data, 'base64').toString('utf8');
+            const occurrences = original.split(oldString).length - 1;
+            if (occurrences === 0) {
+              return { output: { error: `oldString not found in ${filePath}` }, isError: true };
+            }
+            if (!replaceAll && occurrences > 1) {
+              return {
+                output: { error: `oldString matched ${occurrences} times in ${filePath}; provide more context or set replaceAll=true` },
+                isError: true,
+              };
+            }
+            const updated = replaceAll
+              ? original.split(oldString).join(newString)
+              : original.replace(oldString, () => newString);
+            await client.writeFileChunk({
+              path: filePath,
+              offset: 0,
+              data: Buffer.from(updated, 'utf8').toString('base64'),
+              truncate: true,
+              mkdirs: false,
+              final: true,
+            });
+            return {
+              output: {
+                ok: true,
+                path: filePath,
+                replacements: replaceAll ? occurrences : 1,
+              },
+            };
+          }
+
+          if (toolName === 'box_glob') {
+            const pattern = String(args.pattern ?? '').trim();
+            const basePath = String(args.path ?? '/workspace').trim() || '/workspace';
+            const maxResults =
+              typeof args.maxResults === 'number' ? Math.max(1, Math.min(500, Math.floor(args.maxResults))) : 100;
+            if (!pattern) return { output: { error: 'pattern is required' }, isError: true };
+            const py =
+              'import sys, pathlib, json; r = pathlib.Path(sys.argv[1]); pat = sys.argv[2]; lim = int(sys.argv[3]); ' +
+              'print(json.dumps(sorted(str(p) for p in r.glob(pat))[:lim]))';
+            const res = await client.exec({
+              cmd: ['python3', '-c', py, basePath, pattern, String(maxResults)],
+              timeoutMs: 15_000,
+            });
+            if (res.exitCode !== 0) {
+              return { output: { error: res.stderr || res.stdout || 'box_glob failed' }, isError: true };
+            }
+            let matches: string[] = [];
+            try {
+              matches = JSON.parse(res.stdout.trim()) as string[];
+            } catch {
+              matches = res.stdout.split('\n').filter(Boolean).slice(0, maxResults);
+            }
+            return { output: { ok: true, path: basePath, pattern, matches, truncated: matches.length >= maxResults } };
+          }
+
+          if (toolName === 'box_grep') {
+            const pattern = String(args.pattern ?? '');
+            const searchPath = String(args.path ?? '/workspace').trim() || '/workspace';
+            const glob = typeof args.glob === 'string' && args.glob.trim() ? args.glob.trim() : '';
+            const caseInsensitive = args.caseInsensitive === true;
+            const maxResults =
+              typeof args.maxResults === 'number' ? Math.max(1, Math.min(300, Math.floor(args.maxResults))) : 100;
+            if (!pattern) return { output: { error: 'pattern is required' }, isError: true };
+            const cmd = ['grep', '-rnE'];
+            if (caseInsensitive) cmd.push('-i');
+            if (glob) cmd.push(`--include=${glob}`);
+            cmd.push('--', pattern, searchPath);
+            const res = await client.exec({ cmd, timeoutMs: 15_000 });
+            if (res.exitCode !== 0 && res.exitCode !== 1) {
+              return { output: { error: res.stderr || res.stdout || 'box_grep failed' }, isError: true };
+            }
+            const lines = res.stdout ? res.stdout.split('\n').filter(Boolean) : [];
+            return {
+              output: {
+                ok: true,
+                pattern,
+                path: searchPath,
+                matches: lines.slice(0, maxResults),
+                truncated: lines.length > maxResults,
+              },
+            };
+          }
+
+          if (toolName === 'box_list_files') {
+            const dirPath = String(args.path ?? '/workspace');
+            const hidden = Boolean(args.hidden);
+            return { output: await client.listFiles(dirPath, hidden) };
+          }
+
+          if (toolName === 'box_mkdir') {
+            const dirPath = String(args.path ?? '');
+            return { output: await client.mkdir(dirPath) };
+          }
+
+          if (toolName === 'box_screenshot') {
+            const format = args.format === 'jpeg' ? 'jpeg' : 'png';
+            const scale = typeof args.scale === 'number' && args.scale > 0 && args.scale <= 1 ? args.scale : 1;
+            const shareToChat = args.shareToChat === true;
+            const shot = await client.screenshot(format, 80, scale);
+            const att = this.saveImageAttachment(
+              convId,
+              userId,
+              `box-screenshot.${format === 'jpeg' ? 'jpg' : 'png'}`,
+              shot.bytes,
+              shot.contentType,
+              shot.width,
+              shot.height,
+              shareToChat ? 'Cloud computer screenshot' : undefined,
+            );
+            return {
+              output: {
+                path: att.path,
+                fileName: att.fileName,
+                mimeType: att.mimeType,
+                width: shot.width,
+                height: shot.height,
+                sizeBytes: shot.bytes.length,
+                sharedToChat: shareToChat,
+              },
+              ...(shareToChat ? { imageAttachment: att } : {}),
+            };
+          }
+
+          if (toolName === 'box_gui_action') {
+            return await this.executeBoxGuiAction(client, args, convId);
+          }
+
+          // box_request_takeover
+          const status = await this.boxManager.ensureBox(convId);
+          if (status.mode === 'host' && !status.vncAvailable) {
+            return {
+              output: {
+                ok: false,
+                mode: 'host',
+                vncAvailable: false,
+                error:
+                  'Host Box mode is active without a VNC stream; configure ROKBOT_HOST_BOX_VNC_URL for interactive desktop takeover.',
+              },
               isError: true,
             };
           }
-          const updated = replaceAll
-            ? original.split(oldString).join(newString)
-            : original.replace(oldString, () => newString);
-          await client.writeFileChunk({
-            path: filePath,
-            offset: 0,
-            data: Buffer.from(updated, 'utf8').toString('base64'),
-            truncate: true,
-            mkdirs: false,
-            final: true,
+          const reason = String(args.reason ?? 'User takeover requested');
+          const boxId = `box-${convId}`;
+          this.boxManager.setHandoff(convId, {
+            boxId,
+            reason,
+            vncUrl: status.vncUrl,
+            requestedAtMs: Date.now(),
+            active: true,
           });
           return {
-            output: {
-              ok: true,
-              path: filePath,
-              replacements: replaceAll ? occurrences : 1,
-            },
+            output: { ok: true, boxId, state: status.state, vncUrl: status.vncUrl, reason },
+            handoffCard: { boxId, vncUrl: status.vncUrl, reason },
           };
-        }
-
-        if (toolName === 'box_glob') {
-          const pattern = String(args.pattern ?? '').trim();
-          const basePath = String(args.path ?? '/workspace').trim() || '/workspace';
-          const maxResults =
-            typeof args.maxResults === 'number' ? Math.max(1, Math.min(500, Math.floor(args.maxResults))) : 100;
-          if (!pattern) return { output: { error: 'pattern is required' }, isError: true };
-          const py =
-            'import sys, pathlib, json; r = pathlib.Path(sys.argv[1]); pat = sys.argv[2]; lim = int(sys.argv[3]); ' +
-            'print(json.dumps(sorted(str(p) for p in r.glob(pat))[:lim]))';
-          const res = await client.exec({
-            cmd: ['python3', '-c', py, basePath, pattern, String(maxResults)],
-            timeoutMs: 15_000,
-          });
-          if (res.exitCode !== 0) {
-            return { output: { error: res.stderr || res.stdout || 'box_glob failed' }, isError: true };
-          }
-          let matches: string[] = [];
-          try {
-            matches = JSON.parse(res.stdout.trim()) as string[];
-          } catch {
-            matches = res.stdout.split('\n').filter(Boolean).slice(0, maxResults);
-          }
-          return { output: { ok: true, path: basePath, pattern, matches, truncated: matches.length >= maxResults } };
-        }
-
-        if (toolName === 'box_grep') {
-          const pattern = String(args.pattern ?? '');
-          const searchPath = String(args.path ?? '/workspace').trim() || '/workspace';
-          const glob = typeof args.glob === 'string' && args.glob.trim() ? args.glob.trim() : '';
-          const caseInsensitive = args.caseInsensitive === true;
-          const maxResults =
-            typeof args.maxResults === 'number' ? Math.max(1, Math.min(300, Math.floor(args.maxResults))) : 100;
-          if (!pattern) return { output: { error: 'pattern is required' }, isError: true };
-          const cmd = ['grep', '-rnE'];
-          if (caseInsensitive) cmd.push('-i');
-          if (glob) cmd.push(`--include=${glob}`);
-          cmd.push('--', pattern, searchPath);
-          const res = await client.exec({ cmd, timeoutMs: 15_000 });
-          if (res.exitCode !== 0 && res.exitCode !== 1) {
-            return { output: { error: res.stderr || res.stdout || 'box_grep failed' }, isError: true };
-          }
-          const lines = res.stdout ? res.stdout.split('\n').filter(Boolean) : [];
-          return {
-            output: {
-              ok: true,
-              pattern,
-              path: searchPath,
-              matches: lines.slice(0, maxResults),
-              truncated: lines.length > maxResults,
-            },
-          };
-        }
-
-        if (toolName === 'box_list_files') {
-          const dirPath = String(args.path ?? '/workspace');
-          const hidden = Boolean(args.hidden);
-          return { output: await client.listFiles(dirPath, hidden) };
-        }
-
-        if (toolName === 'box_mkdir') {
-          const dirPath = String(args.path ?? '');
-          return { output: await client.mkdir(dirPath) };
-        }
-
-        if (toolName === 'box_screenshot') {
-          const format = args.format === 'jpeg' ? 'jpeg' : 'png';
-          const scale = typeof args.scale === 'number' && args.scale > 0 && args.scale <= 1 ? args.scale : 1;
-          const shareToChat = args.shareToChat === true;
-          const shot = await client.screenshot(format, 80, scale);
-          const att = this.saveImageAttachment(
-            convId,
-            userId,
-            `box-screenshot.${format === 'jpeg' ? 'jpg' : 'png'}`,
-            shot.bytes,
-            shot.contentType,
-            shot.width,
-            shot.height,
-            shareToChat ? 'Cloud computer screenshot' : undefined,
-          );
-          return {
-            output: {
-              path: att.path,
-              fileName: att.fileName,
-              mimeType: att.mimeType,
-              width: shot.width,
-              height: shot.height,
-              sizeBytes: shot.bytes.length,
-              sharedToChat: shareToChat,
-            },
-            ...(shareToChat ? { imageAttachment: att } : {}),
-          };
-        }
-
-        if (toolName === 'box_gui_action') {
-          return await this.executeBoxGuiAction(client, args, convId);
-        }
-
-        // box_request_takeover
-        const status = await this.boxManager.ensureBox(convId);
-        if (status.mode === 'host' && !status.vncAvailable) {
-          return {
-            output: {
-              ok: false,
-              mode: 'host',
-              vncAvailable: false,
-              error:
-                'Host Box mode is active without a VNC stream; configure ROKBOT_HOST_BOX_VNC_URL for interactive desktop takeover.',
-            },
-            isError: true,
-          };
-        }
-        const reason = String(args.reason ?? 'User takeover requested');
-        const boxId = `box-${convId}`;
-        this.boxManager.setHandoff(convId, {
-          boxId,
-          reason,
-          vncUrl: status.vncUrl,
-          requestedAtMs: Date.now(),
-          active: true,
         });
-        return {
-          output: { ok: true, boxId, state: status.state, vncUrl: status.vncUrl, reason },
-          handoffCard: { boxId, vncUrl: status.vncUrl, reason },
-        };
+        if (outcome.missing) {
+          return { output: { error: BOX_UNCONFIGURED_MSG }, isError: true };
+        }
+        return outcome.value;
       } catch (err) {
         return { output: { error: err instanceof Error ? err.message : String(err) }, isError: true };
       }
@@ -4137,11 +4160,13 @@ export class ToolRunner {
           return { output: { ok: false, error: err instanceof Error ? err.message : String(err) }, isError: true };
         }
       }
-      const boxClient = this.boxManager.getClientForAgent(convId, userId);
-      if (!boxClient) return { output: { error: BOX_UNCONFIGURED_MSG }, isError: true };
       const op = toolName.replace('box_browser_', '') as 'navigate' | 'snapshot' | 'act' | 'eval' | 'tabs' | 'console';
       try {
-        return await runBoxBrowserAction(boxClient, op, args);
+        const outcome = await this.withBoxClientRetry(convId, userId, (boxClient) =>
+          runBoxBrowserAction(boxClient, op, args),
+        );
+        if (outcome.missing) return { output: { error: BOX_UNCONFIGURED_MSG }, isError: true };
+        return outcome.value;
       } catch (err) {
         return {
           output: { ok: false, error: err instanceof Error ? err.message : String(err) },

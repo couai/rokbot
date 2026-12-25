@@ -1361,4 +1361,176 @@ describe('Cloud Computer box_* Tools, VncProxy WS/Assets, BoxManager Port Mappin
     const vncApi = windowObj.__rokbotVnc as { getState: () => { zoom: number } };
     expect(vncApi.getState().zoom).toBeCloseTo(1.5, 2);
   });
+
+  it('auto-heals stale persisted fork rows across box_exec, getStatus, and coalesces concurrent ensureBox calls', async () => {
+    const token = 'heal-token-123';
+    let forkSeq = 0;
+    let createForkCalls = 0;
+    const forks = new Map<number, { id: number; name: string; port: number; server: http.Server }>();
+
+    const spawnFork = async (name: string) => {
+      forkSeq += 1;
+      const id = forkSeq;
+      let port = 0;
+      const srv = http.createServer((req, res) => {
+        if (req.url === '/health') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ protocol: 'rokbot-box/v1', ready: true, fork: { id, port } }));
+          return;
+        }
+        if (req.url === '/v1/exec' && req.method === 'POST') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              id: `exec-${id}`,
+              stdout: `recovered-fork-${id}\n`,
+              stderr: '',
+              stdoutBase64: false,
+              stderrBase64: false,
+              exitCode: 0,
+              signal: null,
+              timedOut: false,
+              cancelled: false,
+              truncated: false,
+              durationMs: 1,
+            }),
+          );
+          return;
+        }
+        res.writeHead(404).end();
+      });
+      await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
+      port = (srv.address() as { port: number }).port;
+      forks.set(id, { id, name, port, server: srv });
+      return {
+        id,
+        name,
+        port,
+        display: `:${10 + id}`,
+        vncToken: String(10 + id),
+        cwd: `/home/box/forks/${id}`,
+        gui: true,
+        createdAtMs: Date.now(),
+      };
+    };
+
+    const primary = http.createServer((req, res) => {
+      const u = new URL(req.url || '/', 'http://127.0.0.1');
+      if (u.pathname === '/health') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ protocol: 'rokbot-box/v1', ready: true, os: 'linux', arch: 'arm64' }));
+        return;
+      }
+      if (req.headers.authorization !== `Bearer ${token}`) {
+        res.writeHead(401).end();
+        return;
+      }
+      if (u.pathname === '/v1/forks' && req.method === 'GET') {
+        const list = [...forks.values()].map((f) => ({
+          id: f.id,
+          name: f.name,
+          port: f.port,
+          display: `:${10 + f.id}`,
+          vncToken: String(10 + f.id),
+          cwd: `/home/box/forks/${f.id}`,
+          gui: true,
+          createdAtMs: Date.now(),
+        }));
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ forks: list }));
+        return;
+      }
+      if (u.pathname === '/v1/forks' && req.method === 'POST') {
+        createForkCalls += 1;
+        const chunks: Buffer[] = [];
+        req.on('data', (c) => chunks.push(c));
+        req.on('end', () => {
+          const body = chunks.length ? (JSON.parse(Buffer.concat(chunks).toString('utf8')) as { name?: string }) : {};
+          void spawnFork(body.name || `fork-${forkSeq + 1}`).then((f) => {
+            res.writeHead(201, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify(f));
+          });
+        });
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    await new Promise<void>((r) => primary.listen(0, '127.0.0.1', r));
+    const primaryPort = (primary.address() as { port: number }).port;
+    const primaryUrl = `http://127.0.0.1:${primaryPort}`;
+    cleanups.push(async () => {
+      for (const f of forks.values()) {
+        await new Promise<void>((r) => f.server.close(() => r()));
+      }
+      await new Promise<void>((r) => primary.close(() => r()));
+    });
+
+    const { host, adminUserId } = await createTestHost({
+      boxExecUrl: primaryUrl,
+      boxWindowUrl: primaryUrl,
+      boxVncUrl: 'http://127.0.0.1:16081',
+      boxToken: token,
+    });
+    host.db.insertAgent({
+      id: 'bot-heal',
+      ownerUserId: adminUserId,
+      name: 'HealBot',
+      title: 'HealBot',
+      description: '',
+      role: 'assistant',
+      avatarPath: null,
+      avatarVersion: 0,
+      avatarShape: 'circle',
+      avatarColor: '#141414',
+      avatarStyle: 'orb',
+      isActive: true,
+      isRunning: false,
+      isComposingMessage: false,
+      hasUnread: false,
+      unreadCount: 0,
+      lastViewedAtMs: 0,
+      lastActivityAtMs: 0,
+      awaitingUserResponse: null,
+      activeProgress: null,
+      notificationsEnabled: true,
+      notifyOnUpdatesEnabled: true,
+      isHiddenFromSidebar: false,
+      origin: 'user',
+      isGroup: false,
+      voice: {},
+      createdAtMs: Date.now(),
+      updatedAtMs: Date.now(),
+    });
+
+    // 1. Concurrent ensureBox calls coalesce into a single createFork call
+    const [st1, st2] = await Promise.all([
+      host.boxManager.ensureBox('bot-heal'),
+      host.boxManager.ensureBox('bot-heal'),
+    ]);
+    expect(st1.state).toBe('running');
+    expect(st2.state).toBe('running');
+    expect(createForkCalls).toBe(1);
+
+    // 2. Simulate boxd restart wiping fork 1 while boxes row still says running/fork_id=1
+    const fork1 = forks.get(1)!;
+    forks.delete(1);
+    await new Promise<void>((r) => fork1.server.close(() => r()));
+
+    // box_exec MUST transparently recover on transport error (EVEN with warm verifiedForks cache!)
+    const execRes = await host.kernel.tools.execute('bot-heal', adminUserId, 'box_exec', { command: 'echo recovered' });
+    expect(execRes.isError).toBe(false);
+    expect((execRes.output as { stdout: string }).stdout).toContain('recovered-fork-2');
+    expect(createForkCalls).toBe(2);
+
+    // 3. Simulate another boxd restart wiping fork 2; getStatus() MUST self-heal when primary boxd is healthy
+    const fork2 = forks.get(2)!;
+    forks.delete(2);
+    await new Promise<void>((r) => fork2.server.close(() => r()));
+
+    const healedStatus = await host.boxManager.getStatus('bot-heal');
+    expect(healedStatus.state).toBe('running');
+    expect(healedStatus.vncUrl).toContain('/vnc/fork/vnc.html');
+    expect(decodeURIComponent(healedStatus.vncUrl)).toContain('&token=13');
+    expect(createForkCalls).toBe(3);
+  });
 });

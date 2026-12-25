@@ -3459,6 +3459,7 @@ async function main() {
       win: ['win.json', 'local/updates/win.json', 'updates/win.json'],
       host: ['host.json', 'local/updates/host.json', 'updates/host.json'],
       linux: ['linux.json', 'local/updates/linux.json', 'updates/linux.json'],
+      box: ['box.json', 'local/updates/box.json', 'updates/box.json'],
     };
     for (const plat of platformsToWrite) {
       const m = manifests[plat];
@@ -3480,6 +3481,7 @@ async function main() {
       host: manifests.host,
       linux: manifests.linux,
       web: manifests.web,
+      ...(manifests.box ? { box: manifests.box } : {}),
     };
     queueManifestPut(
       'releases.json',

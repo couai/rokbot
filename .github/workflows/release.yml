@@ -41,7 +41,15 @@ on:
         type: boolean
         default: false
       release_notes:
-        description: 'Optional bilingual release notes summary'
+        description: 'Optional bilingual release notes summary (fallback when language-specific notes are omitted)'
+        required: false
+        type: string
+      release_notes_en:
+        description: 'Optional English release notes (Markdown)'
+        required: false
+        type: string
+      release_notes_zh:
+        description: 'Optional Simplified Chinese release notes (Markdown)'
         required: false
         type: string
 
@@ -482,6 +490,8 @@ jobs:
         env:
           TAG: ${{ needs.prepare.outputs.tag }}
           NOTES: ${{ github.event.inputs.release_notes || '' }}
+          NOTES_EN: ${{ github.event.inputs.release_notes_en || '' }}
+          NOTES_ZH: ${{ github.event.inputs.release_notes_zh || '' }}
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
@@ -492,6 +502,8 @@ jobs:
             --out-dir release-meta \
             --tag "$TAG" \
             --notes "$NOTES" \
+            --notes-en "$NOTES_EN" \
+            --notes-zh "$NOTES_ZH" \
             --repo "$REPO"
           test -s release-meta/SHA256SUMS.txt
           cat release-meta/RELEASE_NOTES.md

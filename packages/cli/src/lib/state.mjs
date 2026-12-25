@@ -133,12 +133,15 @@ export function renderNativeEnv({
   return `${lines.join('\n')}\n`;
 }
 
+export const DEFAULT_HOST_IMAGE = 'ghcr.io/hongfaqiu/rokbot-host:latest';
+export const DEFAULT_BOX_IMAGE = 'ghcr.io/hongfaqiu/rokbot-box:latest';
+
 export function renderDockerCompose({
   port = DEFAULT_NATIVE_PORT,
   publicUrl = '',
   tz = DEFAULT_TZ,
-  hostImage = 'rokbot/host:local',
-  boxImage = 'rokbot/box:local',
+  hostImage = DEFAULT_HOST_IMAGE,
+  boxImage = DEFAULT_BOX_IMAGE,
   withDockerSock = true,
   tailcatPublicDir = '',
   boxContainer = 'rokbot-box',
@@ -173,13 +176,20 @@ services:
       - box-home:/home/box
       - host-data:/data:ro
     shm_size: "1gb"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:1337/health >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 3s
+      start_period: 10s
+      retries: 3
     restart: unless-stopped
 
   host:
     image: ${hostImage}
     container_name: rokbot-host
     depends_on:
-      - box
+      box:
+        condition: service_healthy
     extra_hosts:
       - "host.docker.internal:host-gateway"
     ports:
@@ -194,6 +204,7 @@ services:
       ROKBOT_WEB_PUBLIC_URL: ${resolvedPublic}/web/
       ROKBOT_BOX_MODE: local
       ROKBOT_BOX_CONTAINER: ${boxContainer}
+      ROKBOT_BOX_UPSTREAM_IMAGE: ${boxImage}
       ROKBOT_BOX_EXEC_URL: http://box:1337
       ROKBOT_BOX_WINDOW_URL: http://box:1339
       ROKBOT_BOX_DESKTOP_VNC_URL: http://box:6080

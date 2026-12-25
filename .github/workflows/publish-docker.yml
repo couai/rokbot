@@ -1,0 +1,211 @@
+name: Publish Docker Images (GHCR)
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'box/daemon/**'
+      - 'box/docker/**'
+      - 'packages/host/Dockerfile'
+      - 'packages/host/start-container.mjs'
+      - '.github/workflows/publish-docker.yml'
+  workflow_dispatch:
+    inputs:
+      targets:
+        description: 'Which images to build and publish'
+        required: false
+        type: choice
+        default: all
+        options:
+          - all
+          - box
+          - host
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: publish-docker-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-box:
+    name: Build rokbot-box (${{ matrix.arch }})
+    if: github.event.inputs.targets != 'host'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-latest
+            arch: amd64
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+            arch: arm64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        name: Resolve version
+        run: |
+          echo "version=$(node -p "require('./packages/host/package.json').version")" >> "$GITHUB_OUTPUT"
+      - id: build
+        name: Build & push rokbot-box digest (${{ matrix.platform }})
+        uses: docker/build-push-action@v6
+        with:
+          context: ./box
+          file: ./box/docker/Dockerfile
+          platforms: ${{ matrix.platform }}
+          build-args: |
+            BOX_IMAGE_VERSION=${{ steps.meta.outputs.version }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/hongfaqiu/rokbot
+            org.opencontainers.image.description=RokBot sandboxed Linux cloud computer (rokbot-box/v1)
+            org.opencontainers.image.licenses=AGPL-3.0-or-later
+          outputs: type=image,name=ghcr.io/hongfaqiu/rokbot-box,push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=rokbot-box-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=rokbot-box-${{ matrix.arch }}
+      - name: Export digest
+        run: |
+          mkdir -p /tmp/digests
+          echo "${{ steps.build.outputs.digest }}" > "/tmp/digests/box-${{ matrix.arch }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: box-digest-${{ matrix.arch }}
+          path: /tmp/digests/box-${{ matrix.arch }}
+          retention-days: 1
+
+  merge-box:
+    name: Merge rokbot-box multi-arch manifest
+    needs: build-box
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: box-digest-*
+          path: /tmp/digests
+          merge-multiple: true
+      - name: Create & push multi-arch tags
+        run: |
+          set -euo pipefail
+          HOST_VER="$(node -p "require('./packages/host/package.json').version")"
+          SHORT_SHA="${GITHUB_SHA::7}"
+          REFS="$(printf 'ghcr.io/hongfaqiu/rokbot-box@%s ' $(cat /tmp/digests/box-*))"
+          echo "Merging: $REFS"
+          docker buildx imagetools create \
+            -t ghcr.io/hongfaqiu/rokbot-box:latest \
+            -t "ghcr.io/hongfaqiu/rokbot-box:v${HOST_VER}" \
+            -t "ghcr.io/hongfaqiu/rokbot-box:sha-${SHORT_SHA}" \
+            $REFS
+          docker buildx imagetools inspect ghcr.io/hongfaqiu/rokbot-box:latest
+
+  build-host:
+    name: Build rokbot-host (${{ matrix.arch }})
+    if: github.event.inputs.targets != 'box'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-latest
+            arch: amd64
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+            arch: arm64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.16.1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Build Host & Web UI bundles
+        run: |
+          set -euo pipefail
+          pnpm --filter @rokbot/protocol build
+          pnpm --filter @rokbot/design-tokens build
+          pnpm --filter @rokbot/host build
+          pnpm --filter @rokbot/web-ui build
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: build
+        name: Build & push rokbot-host digest (${{ matrix.platform }})
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./packages/host/Dockerfile
+          platforms: ${{ matrix.platform }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/hongfaqiu/rokbot
+            org.opencontainers.image.description=RokBot self-hosted server and Agent kernel
+            org.opencontainers.image.licenses=AGPL-3.0-or-later
+          outputs: type=image,name=ghcr.io/hongfaqiu/rokbot-host,push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=rokbot-host-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=rokbot-host-${{ matrix.arch }}
+      - name: Export digest
+        run: |
+          mkdir -p /tmp/digests
+          echo "${{ steps.build.outputs.digest }}" > "/tmp/digests/host-${{ matrix.arch }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: host-digest-${{ matrix.arch }}
+          path: /tmp/digests/host-${{ matrix.arch }}
+          retention-days: 1
+
+  merge-host:
+    name: Merge rokbot-host multi-arch manifest
+    needs: build-host
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: host-digest-*
+          path: /tmp/digests
+          merge-multiple: true
+      - name: Create & push multi-arch tags
+        run: |
+          set -euo pipefail
+          HOST_VER="$(node -p "require('./packages/host/package.json').version")"
+          SHORT_SHA="${GITHUB_SHA::7}"
+          REFS="$(printf 'ghcr.io/hongfaqiu/rokbot-host@%s ' $(cat /tmp/digests/host-*))"
+          echo "Merging: $REFS"
+          docker buildx imagetools create \
+            -t ghcr.io/hongfaqiu/rokbot-host:latest \
+            -t "ghcr.io/hongfaqiu/rokbot-host:v${HOST_VER}" \
+            -t "ghcr.io/hongfaqiu/rokbot-host:sha-${SHORT_SHA}" \
+            $REFS
+          docker buildx imagetools inspect ghcr.io/hongfaqiu/rokbot-host:latest

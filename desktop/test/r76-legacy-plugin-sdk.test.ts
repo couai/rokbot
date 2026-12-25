@@ -8,7 +8,7 @@ import {
   buildLegacyPluginDescriptors,
   LegacyHostComputerBridge,
 } from '../src/main/legacy-host-computer.js';
-import { PluginHost } from '../src/main/plugin-sdk.js';
+import { compareSemver, PluginHost, validatePluginManifest } from '../src/main/plugin-sdk.js';
 
 const tempDirs: string[] = [];
 
@@ -200,5 +200,80 @@ describe('r76 desktop PluginHost SDK & LegacyHostComputerBridge integration', ()
     expect(listAfterUninstall.plugins.some((p) => p.id === 'demo-ext')).toBe(false);
 
     await pluginHost.closeAll();
+  });
+
+  it('supports SDK v2 manifest fields, compareSemver, reloadPlugin cache-bust, and watchPluginDir cleanup', async () => {
+    expect(compareSemver('2.0.0', '1.9.9')).toBe(1);
+    expect(compareSemver('1.2.0-beta.1', '1.2.0')).toBe(-1);
+
+    const v2 = validatePluginManifest({
+      id: 'agy-v2',
+      apiVersion: 2,
+      version: '1.2.0',
+      name: { zh: 'AGY', en: 'AGY' },
+      entry: 'index.mjs',
+      permissions: {
+        network: ['local', 'lan', 'tailcat', 'http://127.0.0.1:55999/health', 'https://api.example.com/v1'],
+        filesystem: 'read-daemon',
+        shell: false,
+        botWake: true,
+        notifications: true,
+      },
+      events: ['task_done', 'waiting_for_user'],
+      promptInstructions: { zh: '先查状态', en: 'Check status first' },
+    });
+    expect(v2.apiVersion).toBe(2);
+    expect(v2.permissions.network).toEqual([
+      'local',
+      'lan',
+      'tailcat',
+      'http://127.0.0.1:55999',
+      'https://api.example.com',
+    ]);
+    expect(v2.permissions.filesystem).toBe('read-daemon');
+    expect(v2.permissions.botWake).toBe(true);
+    expect(v2.permissions.notifications).toBe(true);
+    expect(v2.events).toEqual(['task_done', 'waiting_for_user']);
+
+    expect(() =>
+      validatePluginManifest({
+        id: 'bad-http',
+        apiVersion: 2,
+        version: '1.0.0',
+        name: 'Bad',
+        entry: 'index.mjs',
+        permissions: { network: ['http://public.example.com'] },
+      }),
+    ).toThrow(/https:/i);
+
+    const pluginsDir = await makeTempDir('rokbot-plugins-v2-');
+    const host = new PluginHost(pluginsDir);
+    await host.installBundle({
+      manifest: {
+        id: 'reload-demo',
+        apiVersion: 2,
+        version: '1.0.0',
+        name: 'Reload Demo',
+        entry: 'index.mjs',
+      },
+      files: [
+        { path: 'index.mjs', content: 'export default { tools: [{ name: "v", description: "v", run: () => "v1" }] };' },
+      ],
+    });
+    expect(await host.callTool('reload-demo', 'v', {})).toBe('v1');
+
+    // Overwrite entry file without bumping version and call reloadPlugin
+    const pluginDir = path.join(pluginsDir, 'reload-demo');
+    await fs.writeFile(
+      path.join(pluginDir, 'index.mjs'),
+      'export default { tools: [{ name: "v", description: "v", run: () => "v2" }] };',
+    );
+    await host.reloadPlugin('reload-demo');
+    expect(await host.callTool('reload-demo', 'v', {})).toBe('v2');
+
+    const w = await host.watchPluginDir(pluginDir);
+    expect(w.ok).toBe(true);
+    expect(host.unwatchPluginDir('reload-demo')).toBe(true);
+    await host.closeAll();
   });
 });

@@ -175,13 +175,30 @@ export interface PluginSlashCommandDef {
 export interface PluginConfigField {
   key: string;
   label: I18nText;
-  type: 'string' | 'boolean' | 'select';
+  type: 'string' | 'url' | 'number' | 'boolean' | 'select';
   options?: string[];
   defaultValue?: unknown;
+  placeholder?: string;
+  description?: I18nText | string;
+}
+
+export interface PluginChatCardDef {
+  urlPattern?: string;
+  title?: I18nText | string;
+  badge?: I18nText | string;
+  actions?: unknown[];
+}
+
+export interface PluginProxyDef {
+  mount?: string;
+  upstreamConfigKey?: string;
+  defaultUpstream?: string;
+  ws?: boolean;
 }
 
 export interface PluginManifest {
   id: string;
+  apiVersion?: 1 | 2;
   name: I18nText;
   description: I18nText;
   version: string;
@@ -189,6 +206,10 @@ export interface PluginManifest {
   category: PluginCategory;
   icon: string;
   permissions: string[];
+  events?: string[];
+  promptInstructions?: I18nText | string;
+  chatCard?: PluginChatCardDef;
+  proxy?: PluginProxyDef;
   ui?: {
     themeTokens?: Record<string, string>;
     slots?: PluginSlotDef[];
@@ -257,6 +278,9 @@ export interface InstalledPluginRecord {
   running: boolean;
   hasUi: boolean;
   source: 'builtin' | 'marketplace' | 'custom';
+  overridingBuiltin?: boolean;
+  events?: string[];
+  promptInstructions?: I18nText | string;
   capabilities: string[];
   permissions: string[];
   config: Record<string, unknown>;
@@ -275,6 +299,10 @@ export interface MarketplacePluginItem {
   category: string;
   builtin: boolean;
   installed: boolean;
+  installedVersion?: string | null;
+  updateAvailable?: boolean;
+  overridingBuiltin?: boolean;
+  canOverrideBuiltin?: boolean;
   enabled: boolean;
   experimental: boolean;
   permissions: string[];
@@ -540,7 +568,7 @@ export function validatePluginManifest(raw: unknown, opts: { allowBuiltinId?: bo
       const key = requireNonEmptyString(fObj.key, `manifest.configSchema[${idx}].key`, 64);
       const label = parseI18nText(fObj.label, `manifest.configSchema[${idx}].label`, 120);
       const type = String(fObj.type ?? 'string') as PluginConfigField['type'];
-      if (type !== 'string' && type !== 'boolean' && type !== 'select') {
+      if (type !== 'string' && type !== 'url' && type !== 'number' && type !== 'boolean' && type !== 'select') {
         throw badRequest(`manifest.configSchema[${idx}].type invalid: ${type}`);
       }
       const field: PluginConfigField = { key, label, type };
@@ -549,12 +577,74 @@ export function validatePluginManifest(raw: unknown, opts: { allowBuiltinId?: bo
         field.options = fObj.options.map((o, oi) => requireNonEmptyString(o, `manifest.configSchema[${idx}].options[${oi}]`, 80));
       }
       if (fObj.defaultValue !== undefined) field.defaultValue = fObj.defaultValue;
+      if (typeof fObj.placeholder === 'string') field.placeholder = fObj.placeholder.slice(0, 200);
+      if (fObj.description !== undefined) {
+        field.description = typeof fObj.description === 'string'
+          ? fObj.description.slice(0, 400)
+          : parseI18nText(fObj.description, `manifest.configSchema[${idx}].description`, 400);
+      }
       return field;
     });
   }
 
+  let apiVersion: 1 | 2 | undefined;
+  if (obj.apiVersion !== undefined) {
+    const n = Number(obj.apiVersion);
+    if (n !== 1 && n !== 2) throw badRequest(`manifest.apiVersion must be 1 or 2`);
+    apiVersion = n;
+  }
+
+  let events: string[] | undefined;
+  if (Array.isArray(obj.events)) {
+    const eventRe = /^[a-z0-9][a-z0-9._:-]{0,63}$/i;
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const rawEv of obj.events) {
+      if (typeof rawEv !== 'string') continue;
+      const clean = rawEv.trim();
+      if (!eventRe.test(clean)) continue;
+      const low = clean.toLowerCase();
+      if (seen.has(low)) continue;
+      seen.add(low);
+      out.push(clean);
+      if (out.length >= 32) break;
+    }
+    if (out.length > 0) events = out;
+  }
+
+  let promptInstructions: I18nText | string | undefined;
+  if (obj.promptInstructions !== undefined) {
+    promptInstructions =
+      typeof obj.promptInstructions === 'string'
+        ? obj.promptInstructions.trim().slice(0, 4000)
+        : parseI18nText(obj.promptInstructions, 'manifest.promptInstructions', 4000);
+  }
+
+  let chatCard: PluginChatCardDef | undefined;
+  if (obj.chatCard && typeof obj.chatCard === 'object' && !Array.isArray(obj.chatCard)) {
+    const cc = obj.chatCard as Record<string, unknown>;
+    chatCard = {
+      ...(typeof cc.urlPattern === 'string' ? { urlPattern: cc.urlPattern.trim().slice(0, 512) } : {}),
+      ...(cc.title !== undefined ? { title: typeof cc.title === 'string' ? cc.title.slice(0, 120) : parseI18nText(cc.title, 'manifest.chatCard.title', 120) } : {}),
+      ...(cc.badge !== undefined ? { badge: typeof cc.badge === 'string' ? cc.badge.slice(0, 64) : parseI18nText(cc.badge, 'manifest.chatCard.badge', 64) } : {}),
+      ...(Array.isArray(cc.actions) ? { actions: cc.actions.slice(0, 8) } : {}),
+    };
+  }
+
+  let proxy: PluginProxyDef | undefined;
+  if (obj.proxy && typeof obj.proxy === 'object' && !Array.isArray(obj.proxy)) {
+    const px = obj.proxy as Record<string, unknown>;
+    proxy = {
+      ...(typeof px.mount === 'string' ? { mount: px.mount.trim().slice(0, 128) } : {}),
+      ...(typeof px.upstreamConfigKey === 'string' ? { upstreamConfigKey: px.upstreamConfigKey.trim().slice(0, 64) } : {}),
+      ...(typeof px.defaultUpstream === 'string' ? { defaultUpstream: px.defaultUpstream.trim().slice(0, 256) } : {}),
+      ...(typeof px.ws === 'boolean' ? { ws: px.ws } : {}),
+    };
+  }
+
   return {
     id,
+    ...(apiVersion !== undefined ? { apiVersion } : {}),
     name,
     description,
     version,
@@ -562,6 +652,10 @@ export function validatePluginManifest(raw: unknown, opts: { allowBuiltinId?: bo
     category,
     icon,
     permissions,
+    ...(events ? { events } : {}),
+    ...(promptInstructions ? { promptInstructions } : {}),
+    ...(chatCard ? { chatCard } : {}),
+    ...(proxy ? { proxy } : {}),
     ...(ui ? { ui } : {}),
     ...(tools ? { tools } : {}),
     ...(slashCommands ? { slashCommands } : {}),

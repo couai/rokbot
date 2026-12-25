@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { BoxMode, ModelRoutingConfig } from '@rokbot/protocol';
+import { getPluginEngine } from '../plugins/engine.js';
 import type { AgentRecord, HostDatabase } from '../storage/db.js';
 import { HttpError } from '../util/http.js';
 
@@ -892,6 +893,12 @@ export class PromptAssembler {
     }
     if (mcpLines.length > 0) {
       sections.push({ tier: 'bot', key: 'mcp_instructions', content: `## MCP instructions\n${mcpLines.join('\n')}` });
+    }
+
+    const pluginInstr = getPluginEngine(this.db).getEnabledPromptInstructions();
+    if (pluginInstr.length > 0) {
+      const pLines = pluginInstr.map((p) => `- **${p.name}** (\`${p.pluginId}\`): ${p.instructions}`);
+      sections.push({ tier: 'bot', key: 'plugin_instructions', content: `## Plugin instructions\n${pLines.join('\n')}` });
     }
 
     const attDir = path.join(this.db.agentsDir, conversation.id, 'attachments');

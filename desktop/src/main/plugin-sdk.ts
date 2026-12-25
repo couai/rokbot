@@ -1,17 +1,58 @@
+import fsSync, { type FSWatcher } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 export const PLUGIN_API_VERSION = 1;
+export const SUPPORTED_PLUGIN_API_VERSIONS = new Set([1, 2]);
 export const TOOL_NAMESPACE_PREFIX = 'plg_';
 export const RESERVED_PLUGIN_IDS = new Set(['__host__', 'system', 'core', 'marketplace']);
 
 const PLUGIN_ID_RE = /^[a-z0-9][a-z0-9_-]{1,63}$/;
 const SEMVER_RE = /^\d+\.\d+\.\d+(?:-[\w.-]+)?$/;
+const EVENT_NAME_RE = /^[a-z0-9][a-z0-9._:-]{0,63}$/i;
+const NETWORK_SCOPE_SET = new Set(['local', 'loopback', 'lan', 'tailcat']);
 const RAW_TOOL_RE = /^[a-zA-Z][a-zA-Z0-9_]{0,63}$/;
 const NAMESPACED_TOOL_RE = /^plg_[a-z][a-z0-9_]{1,63}$/;
 const PLATFORM_SET = new Set(['darwin', 'win32', 'linux']);
 const CATEGORY_SET = new Set(['development', 'automation', 'productivity', 'utilities', 'ai', 'other']);
+
+export function compareSemver(a: string, b: string): -1 | 0 | 1 {
+  const parse = (raw: string) => {
+    const clean = String(raw ?? '').trim().replace(/^v/i, '');
+    const m = /^(\d+)\.(\d+)\.(\d+)(?:-([\w.-]+))?/.exec(clean);
+    if (!m) return null;
+    return { major: Number(m[1]), minor: Number(m[2]), patch: Number(m[3]), pre: m[4] ? m[4].split('.') : [] };
+  };
+  const pa = parse(a);
+  const pb = parse(b);
+  if (!pa && !pb) return 0;
+  if (!pa) return -1;
+  if (!pb) return 1;
+  for (const key of ['major', 'minor', 'patch'] as const) {
+    if (pa[key] !== pb[key]) return pa[key] > pb[key] ? 1 : -1;
+  }
+  if (pa.pre.length === 0 && pb.pre.length === 0) return 0;
+  if (pa.pre.length === 0) return 1;
+  if (pb.pre.length === 0) return -1;
+  const maxLen = Math.max(pa.pre.length, pb.pre.length);
+  for (let i = 0; i < maxLen; i += 1) {
+    const la = pa.pre[i];
+    const lb = pb.pre[i];
+    if (la === undefined) return -1;
+    if (lb === undefined) return 1;
+    const na = /^\d+$/.test(la);
+    const nb = /^\d+$/.test(lb);
+    if (na && nb) {
+      const va = Number(la);
+      const vb = Number(lb);
+      if (va !== vb) return va > vb ? 1 : -1;
+    } else if (la !== lb) {
+      return la > lb ? 1 : -1;
+    }
+  }
+  return 0;
+}
 
 export interface PluginActionDef {
   id: string;
@@ -22,7 +63,7 @@ export interface PluginActionDef {
 
 export interface PluginManifestV1 {
   id: string;
-  apiVersion: 1;
+  apiVersion: 1 | 2;
   version: string;
   name: string | Record<string, string>;
   description: string | Record<string, string>;
@@ -38,13 +79,21 @@ export interface PluginManifestV1 {
   slot: string;
   permissions: {
     network: string[];
-    filesystem: 'none' | 'workspace' | 'profile';
+    filesystem: 'none' | 'workspace' | 'profile' | 'read-daemon';
     shell: boolean;
+    botWake?: boolean;
+    notifications?: boolean;
   };
+  events?: string[];
+  promptInstructions?: string | Record<string, string>;
+  chatCard?: Record<string, unknown>;
+  proxy?: Record<string, unknown>;
   ui?: { entry: string; title?: string | Record<string, string> };
   actions?: PluginActionDef[];
   settingsSchema?: unknown;
 }
+
+export type PluginManifest = PluginManifestV1;
 
 export interface PluginToolDef {
   name: string;
@@ -61,6 +110,7 @@ export interface LoadedPluginRecord {
   tools: PluginToolDef[];
   callTool(name: string, input: unknown): Promise<unknown>;
   runAction(actionId: string, payload?: unknown): Promise<unknown>;
+  updateConfig?(nextConfig: Record<string, unknown>): Promise<unknown>;
   close(): Promise<void>;
 }
 
@@ -130,7 +180,7 @@ export function validatePluginManifest(raw: unknown): PluginManifestV1 {
   if (!id) throw new Error(`Invalid or reserved plugin id: ${String(r.id)}`);
 
   const apiVersion = r.apiVersion === undefined ? PLUGIN_API_VERSION : Number(r.apiVersion);
-  if (apiVersion !== PLUGIN_API_VERSION) {
+  if (!SUPPORTED_PLUGIN_API_VERSIONS.has(apiVersion)) {
     throw new Error(`Unsupported plugin apiVersion: ${String(r.apiVersion)}`);
   }
 
@@ -157,13 +207,66 @@ export function validatePluginManifest(raw: unknown): PluginManifestV1 {
   if (Array.isArray(rawPerms.network)) {
     for (const item of rawPerms.network.slice(0, 30)) {
       if (typeof item !== 'string' || !item.trim()) continue;
-      const u = new URL(item.trim());
-      if (u.protocol !== 'https:') throw new Error('Plugin network permission must use https:');
+      const trimmed = item.trim();
+      const lower = trimmed.toLowerCase();
+      if (NETWORK_SCOPE_SET.has(lower)) {
+        if (!network.includes(lower)) network.push(lower);
+        continue;
+      }
+      const u = new URL(trimmed);
+      const isLoopbackHttp =
+        u.protocol === 'http:' && (u.hostname === '127.0.0.1' || u.hostname === 'localhost' || u.hostname === '[::1]');
+      if (u.protocol !== 'https:' && !isLoopbackHttp) {
+        throw new Error('Plugin network permission must use https:, loopback http:, or scope (local/loopback/lan/tailcat)');
+      }
       if (!network.includes(u.origin)) network.push(u.origin);
     }
   }
-  const fsPerm =
-    rawPerms.filesystem === 'workspace' || rawPerms.filesystem === 'profile' ? rawPerms.filesystem : 'none';
+  const fsPerm: PluginManifestV1['permissions']['filesystem'] =
+    rawPerms.filesystem === 'workspace' || rawPerms.filesystem === 'profile' || rawPerms.filesystem === 'read-daemon'
+      ? rawPerms.filesystem
+      : 'none';
+  const permissions: PluginManifestV1['permissions'] = {
+    network,
+    filesystem: fsPerm,
+    shell: rawPerms.shell === true,
+    ...(rawPerms.botWake === true ? { botWake: true } : {}),
+    ...(rawPerms.notifications === true ? { notifications: true } : {}),
+  };
+
+  let events: string[] | undefined;
+  if (Array.isArray(r.events)) {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const e of r.events) {
+      if (typeof e !== 'string') continue;
+      const clean = e.trim();
+      if (!EVENT_NAME_RE.test(clean)) continue;
+      const low = clean.toLowerCase();
+      if (seen.has(low)) continue;
+      seen.add(low);
+      out.push(clean);
+      if (out.length >= 32) break;
+    }
+    if (out.length > 0) events = out;
+  }
+
+  let promptInstructions: string | Record<string, string> | undefined;
+  if (r.promptInstructions !== undefined) {
+    const normalized = normalizeLocalizedText(r.promptInstructions, 4000, 'manifest.promptInstructions', false);
+    if (typeof normalized === 'string' ? normalized.length > 0 : Object.keys(normalized).length > 0) {
+      promptInstructions = normalized;
+    }
+  }
+
+  const chatCard =
+    r.chatCard && typeof r.chatCard === 'object' && !Array.isArray(r.chatCard)
+      ? (r.chatCard as Record<string, unknown>)
+      : undefined;
+  const proxy =
+    r.proxy && typeof r.proxy === 'object' && !Array.isArray(r.proxy)
+      ? (r.proxy as Record<string, unknown>)
+      : undefined;
 
   let ui: PluginManifestV1['ui'];
   if (r.ui && typeof r.ui === 'object' && !Array.isArray(r.ui)) {
@@ -176,7 +279,7 @@ export function validatePluginManifest(raw: unknown): PluginManifestV1 {
 
   return {
     id,
-    apiVersion: 1,
+    apiVersion: apiVersion as 1 | 2,
     version,
     name,
     description,
@@ -194,7 +297,11 @@ export function validatePluginManifest(raw: unknown): PluginManifestV1 {
     experimental: r.experimental === true,
     platforms,
     slot: typeof r.slot === 'string' && /^[a-z0-9][a-z0-9_-]{0,63}$/.test(r.slot.trim()) ? r.slot.trim() : 'extension',
-    permissions: { network, filesystem: fsPerm, shell: rawPerms.shell === true },
+    permissions,
+    ...(events ? { events } : {}),
+    ...(promptInstructions !== undefined ? { promptInstructions } : {}),
+    ...(chatCard ? { chatCard } : {}),
+    ...(proxy ? { proxy } : {}),
     ...(ui ? { ui } : {}),
     ...(Array.isArray(r.actions) ? { actions: r.actions.slice(0, 16) as PluginActionDef[] } : {}),
     ...(r.settingsSchema !== undefined ? { settingsSchema: r.settingsSchema } : {}),
@@ -257,6 +364,8 @@ export class PluginHost {
   private readonly loaded = new Map<string, LoadedPluginRecord>();
   private readonly installedManifests = new Map<string, PluginManifestV1>();
   private readonly disabledIds = new Set<string>();
+  private readonly watchers = new Map<string, { watcher: FSWatcher; timer: NodeJS.Timeout | null }>();
+  private importSeq = 0;
   private stateLoaded = false;
 
   constructor(pluginsDir: string) {
@@ -323,7 +432,8 @@ export class PluginHost {
           continue;
         }
 
-        const mod = (await import(`${pathToFileURL(realEntry).href}?t=${Date.now()}`)) as Record<string, unknown>;
+        this.importSeq += 1;
+        const mod = (await import(`${pathToFileURL(realEntry).href}?t=${Date.now()}-${this.importSeq}`)) as Record<string, unknown>;
         const exported = mod.default ?? mod.plugin ?? mod.createPlugin;
         const ctx = { pluginId: manifest.id, dir: realDir, manifest };
         const instance = (typeof exported === 'function' ? await (exported as (c: unknown) => Promise<unknown>)(ctx) : exported) as Record<
@@ -384,6 +494,13 @@ export class PluginHost {
             }
             return (instance.runAction as (a: string, p: unknown, c: unknown) => Promise<unknown>)(actionId, payload, ctx);
           },
+          ...(typeof instance.updateConfig === 'function'
+            ? {
+                async updateConfig(nextConfig: Record<string, unknown>): Promise<unknown> {
+                  return (instance.updateConfig as (c: Record<string, unknown>) => Promise<unknown>)(nextConfig);
+                },
+              }
+            : {}),
           async close(): Promise<void> {
             if (typeof instance.stop === 'function') {
               await (instance.stop as () => Promise<void> | void)();
@@ -527,9 +644,62 @@ export class PluginHost {
     return { ok: true, id: manifest.id, plugin };
   }
 
+  async reloadPlugin(_pluginId?: string): Promise<LoadedPluginRecord[]> {
+    return this.reload();
+  }
+
+  unwatchPluginDir(pluginId: string): boolean {
+    const entry = this.watchers.get(pluginId);
+    if (!entry) return false;
+    this.watchers.delete(pluginId);
+    if (entry.timer) clearTimeout(entry.timer);
+    try {
+      entry.watcher.close();
+    } catch {
+      // ignore
+    }
+    return true;
+  }
+
+  async watchPluginDir(sourceDir: string, pluginIdHint?: string): Promise<{ ok: true; pluginId: string; sourceDir: string }> {
+    const resolvedDir = await fs.realpath(sourceDir);
+    let pluginId = pluginIdHint?.trim() ?? '';
+    if (!pluginId) {
+      const raw = JSON.parse(await fs.readFile(path.join(resolvedDir, 'rokbot-plugin.json'), 'utf8')) as { id?: string };
+      pluginId = normalizePluginId(raw?.id);
+    }
+    if (!pluginId) throw new Error('Unable to determine plugin id for watch directory');
+    this.unwatchPluginDir(pluginId);
+
+    const state: { watcher: FSWatcher | null; timer: NodeJS.Timeout | null } = { watcher: null, timer: null };
+    const onChange = (_eventType: string, filename: string | Buffer | null) => {
+      const name = String(filename ?? '');
+      if (name === '.install-meta.json' || name.startsWith('.git') || name.includes('node_modules')) return;
+      if (state.timer) clearTimeout(state.timer);
+      state.timer = setTimeout(() => {
+        state.timer = null;
+        if (!this.watchers.has(pluginId)) return;
+        void this.reloadPlugin(pluginId).catch(() => {});
+      }, 300);
+      state.timer.unref?.();
+    };
+    let watcher: FSWatcher;
+    try {
+      watcher = fsSync.watch(resolvedDir, { recursive: true }, onChange);
+    } catch {
+      watcher = fsSync.watch(resolvedDir, onChange);
+    }
+    watcher.unref?.();
+    watcher.on?.('error', () => {});
+    state.watcher = watcher;
+    this.watchers.set(pluginId, state as { watcher: FSWatcher; timer: NodeJS.Timeout | null });
+    return { ok: true, pluginId, sourceDir: resolvedDir };
+  }
+
   async uninstallPlugin(rawPluginId: string): Promise<{ ok: true; id: string }> {
     const id = normalizePluginId(rawPluginId);
     if (!id) throw new Error(`Invalid plugin id: ${rawPluginId}`);
+    this.unwatchPluginDir(id);
     if (!this.stateLoaded) await this.loadState();
     this.disabledIds.delete(id);
     await this.saveState();
@@ -622,6 +792,9 @@ export class PluginHost {
   }
 
   async closeAll(): Promise<void> {
+    for (const id of Array.from(this.watchers.keys())) {
+      this.unwatchPluginDir(id);
+    }
     for (const rec of this.loaded.values()) {
       await rec.close().catch(() => {});
     }

@@ -11,6 +11,43 @@ const MAX_BUNDLE_BYTES = 2 * 1024 * 1024;
 const REGISTRY_CACHE_TTL_MS = 60_000;
 const REGISTRY_TIMEOUT_MS = 8_000;
 
+export function compareSemver(a: string, b: string): -1 | 0 | 1 {
+  const parse = (raw: string) => {
+    const clean = String(raw ?? '').trim().replace(/^v/i, '');
+    const m = /^(\d+)\.(\d+)\.(\d+)(?:-([\w.-]+))?/.exec(clean);
+    if (!m) return null;
+    return { major: Number(m[1]), minor: Number(m[2]), patch: Number(m[3]), pre: m[4] ? m[4].split('.') : [] };
+  };
+  const pa = parse(a);
+  const pb = parse(b);
+  if (!pa && !pb) return 0;
+  if (!pa) return -1;
+  if (!pb) return 1;
+  for (const key of ['major', 'minor', 'patch'] as const) {
+    if (pa[key] !== pb[key]) return pa[key] > pb[key] ? 1 : -1;
+  }
+  if (pa.pre.length === 0 && pb.pre.length === 0) return 0;
+  if (pa.pre.length === 0) return 1;
+  if (pb.pre.length === 0) return -1;
+  const maxLen = Math.max(pa.pre.length, pb.pre.length);
+  for (let i = 0; i < maxLen; i += 1) {
+    const la = pa.pre[i];
+    const lb = pb.pre[i];
+    if (la === undefined) return -1;
+    if (lb === undefined) return 1;
+    const na = /^\d+$/.test(la);
+    const nb = /^\d+$/.test(lb);
+    if (na && nb) {
+      const va = Number(la);
+      const vb = Number(lb);
+      if (va !== vb) return va > vb ? 1 : -1;
+    } else if (la !== lb) {
+      return la > lb ? 1 : -1;
+    }
+  }
+  return 0;
+}
+
 const MIME_BY_EXT: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
   '.htm': 'text/html; charset=utf-8',

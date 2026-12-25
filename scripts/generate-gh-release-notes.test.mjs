@@ -60,13 +60,37 @@ test('scanArtifacts, buildSha256Sums, and buildReleaseMarkdown emit valid output
       repo: 'hongfaqiu/rokbot',
     });
     assert.match(md, /# RokBot v0\.1\.12/);
+    assert.match(md, /\[English\]\(#english\) · \[简体中文\]\(#简体中文\)/);
+    assert.match(md, /## English/);
+    assert.match(md, /### Quick Installation/);
+    assert.match(md, /## 简体中文/);
+    assert.match(md, /### 快速安装/);
+    assert.match(md, /## Downloads \/ 下载清单/);
     assert.match(md, /### macOS/);
     assert.match(md, /### Android/);
     assert.match(md, /Mobile lightbox fix & pinned bot fix/);
-    assert.match(md, /https:\/\/rokbot\.cosfoc\.com/);
+    assert.match(md, /https:\/\/rokbot\.cosfoc\.com\/en\//);
+    assert.match(md, /https:\/\/rokbot\.cosfoc\.com\//);
     assert.match(md, /https:\/\/updates\.rokbot\.cosfoc\.com\//);
     assert.match(md, /SHA256SUMS\.txt/);
     assert.match(md, /AGPL-3\.0-or-later \+ No Claude/);
+
+    const splitMd = buildReleaseMarkdown({
+      tag: 'v0.1.24',
+      notesEn: 'English-only highlight line',
+      notesZh: '仅中文更新说明行',
+      artifacts: items,
+      repo: 'hongfaqiu/rokbot',
+    });
+    const zhIndex = splitMd.indexOf('## 简体中文');
+    const enIndex = splitMd.indexOf('## English');
+    const enNotesIndex = splitMd.indexOf('English-only highlight line');
+    const zhNotesIndex = splitMd.indexOf('仅中文更新说明行');
+    const dlIndex = splitMd.indexOf('## Downloads / 下载清单');
+    assert.ok(enIndex < enNotesIndex && enNotesIndex < zhIndex, 'notesEn should be inside English section');
+    assert.ok(zhIndex < zhNotesIndex && zhNotesIndex < dlIndex, 'notesZh should be inside Chinese section');
+    assert.equal(splitMd.indexOf('仅中文更新说明行', enIndex), zhNotesIndex);
+    assert.equal(splitMd.lastIndexOf('English-only highlight line'), enNotesIndex);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
