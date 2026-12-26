@@ -1363,10 +1363,20 @@ private fun RokBotNavHost(
                 }
             ) {
                 when (route) {
-                    SettingsSubpageRoute.APPEARANCE.route -> AppearanceSubpage(repository, buttonOrSystemBack)
+                    SettingsSubpageRoute.APPEARANCE.route -> AppearanceSubpage(
+                        repository = repository,
+                        onBack = buttonOrSystemBack,
+                        onOpenAvatarStyle = { navController.navigate("avatar-style?agentId=") },
+                        onOpenLanguage = { navController.navigate("settings/sub/${SettingsSubpageRoute.LANGUAGE.route}") },
+                        onOpenHaptics = { navController.navigate("settings/sub/${SettingsSubpageRoute.HAPTICS.route}") }
+                    )
                     SettingsSubpageRoute.LANGUAGE.route -> LanguageSubpage(repository, buttonOrSystemBack)
                     SettingsSubpageRoute.TIMEZONE.route -> TimezoneSubpage(repository, buttonOrSystemBack)
-                    SettingsSubpageRoute.SOUND_PREVIEW.route -> SoundPreviewSubpage(repository, buttonOrSystemBack)
+                    SettingsSubpageRoute.SOUND_PREVIEW.route -> SoundPreviewSubpage(
+                        repository = repository,
+                        onBack = buttonOrSystemBack,
+                        onOpenPushSettings = { navController.navigate("push-settings") }
+                    )
                     SettingsSubpageRoute.HAPTICS.route -> HapticsSubpage(repository, buttonOrSystemBack)
                     SettingsSubpageRoute.AUTO_REVIEW.route -> AutoReviewRulesSubpage(repository, buttonOrSystemBack)
                     SettingsSubpageRoute.CONNECTORS.route -> ConnectorsSubpage(repository, buttonOrSystemBack)
@@ -1740,10 +1750,10 @@ private fun UnderlyingRoutePreview(
         routePattern.startsWith("settings/sub/") -> {
             val subRoute = previousEntry?.arguments?.getString("route").orEmpty()
             when (subRoute) {
-                SettingsSubpageRoute.APPEARANCE.route -> AppearanceSubpage(repository) {}
+                SettingsSubpageRoute.APPEARANCE.route -> AppearanceSubpage(repository = repository, onBack = {})
                 SettingsSubpageRoute.LANGUAGE.route -> LanguageSubpage(repository) {}
                 SettingsSubpageRoute.TIMEZONE.route -> TimezoneSubpage(repository) {}
-                SettingsSubpageRoute.SOUND_PREVIEW.route -> SoundPreviewSubpage(repository) {}
+                SettingsSubpageRoute.SOUND_PREVIEW.route -> SoundPreviewSubpage(repository = repository, onBack = {})
                 SettingsSubpageRoute.HAPTICS.route -> HapticsSubpage(repository) {}
                 SettingsSubpageRoute.AUTO_REVIEW.route -> AutoReviewRulesSubpage(repository) {}
                 SettingsSubpageRoute.CONNECTORS.route -> ConnectorsSubpage(repository) {}

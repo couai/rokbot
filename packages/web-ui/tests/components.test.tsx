@@ -965,10 +965,15 @@ describe('UI components', () => {
     expect(screen.getByTestId('settings-nav-account')).toBeInTheDocument();
     expect(screen.getByTestId('settings-nav-models')).toBeInTheDocument();
     expect(screen.getByTestId('settings-nav-autoreview')).toBeInTheDocument();
+    expect(screen.getByTestId('settings-group-models-safety').querySelector('[data-testid="settings-nav-vault"]')).toBeInTheDocument();
     expect(screen.getByTestId('settings-nav-connectors')).toBeInTheDocument();
     expect(screen.getByTestId('settings-nav-diagnostics')).toBeInTheDocument();
     expect(screen.getByTestId('settings-nav-updates')).toBeInTheDocument();
     expect(screen.getByTestId('settings-pane-subtitle')).toBeInTheDocument();
+
+    await userEvent.click(screen.getByTestId('settings-nav-vault'));
+    expect(screen.getByTestId('settings-panel-vault')).toBeInTheDocument();
+    expect(screen.getByTestId('vault-secrets-panel')).toBeInTheDocument();
 
     await userEvent.click(screen.getByTestId('settings-nav-models'));
     await waitFor(() => expect(screen.getByTestId('models-default-route-select')).toBeInTheDocument());
@@ -1003,6 +1008,7 @@ describe('UI components', () => {
     const { unmount: unmountMemberModal } = render(<SettingsModal />);
     expect(screen.queryByTestId('settings-nav-models')).not.toBeInTheDocument();
     expect(screen.queryByTestId('settings-nav-autoreview')).not.toBeInTheDocument();
+    expect(screen.getByTestId('settings-group-models-safety').querySelector('[data-testid="settings-nav-vault"]')).toBeInTheDocument();
     expect(screen.queryByTestId('settings-nav-diagnostics')).not.toBeInTheDocument();
     expect(screen.queryByTestId('settings-nav-migrate')).not.toBeInTheDocument();
     expect(screen.queryByTestId('settings-open-host-admin-btn')).not.toBeInTheDocument();

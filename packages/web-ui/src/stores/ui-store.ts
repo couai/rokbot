@@ -60,6 +60,7 @@ export type SettingsAnchor =
   | 'appearance'
   | 'notifications'
   | 'autoreview'
+  | 'vault'
   | 'connectors'
   | 'coding-workbench'
   | 'suggestions'

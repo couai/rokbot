@@ -51,7 +51,6 @@ import { RokBotLivingLogo } from '@/components/common/LivingLogo';
 import { Modal } from '@/components/common/Modal';
 import { RokBotSwitch } from '@/components/common/RokBotSwitch';
 import { PluginMarketplacePanel } from '@/components/plugins/PluginMarketplacePanel';
-import { VaultSecretsPanel } from './VaultSecretsPanel';
 import { ChangelogList } from './ChangelogModal';
 
 export const AutoReviewSettingsPanel: React.FC = () => {
@@ -263,11 +262,6 @@ export const AutoReviewSettingsPanel: React.FC = () => {
           )}
         </div>
       )}
-
-      {/* Vault Secrets Panel */}
-      <div className="p-4 rounded-[18px] bg-[var(--rok-bg-card)] border border-[var(--rok-border)]">
-        <VaultSecretsPanel />
-      </div>
     </div>
   );
 };

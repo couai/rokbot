@@ -1,14 +1,7 @@
 package dev.rokbot.app.ui.settings
 
-import android.Manifest
-import android.content.pm.PackageManager
-import android.os.Build
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
-import androidx.core.content.ContextCompat
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -19,7 +12,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.Logout
-import androidx.compose.material.icons.automirrored.rounded.Rule
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -43,9 +35,7 @@ import dev.rokbot.app.ui.plugins.PluginMarketplaceScreen
 import dev.rokbot.app.ui.theme.LocalIsChinese
 import dev.rokbot.app.ui.theme.RokBotPalette
 import dev.rokbot.app.ui.theme.tr
-import dev.rokbot.design.tokens.BotAvatarStyle
 import dev.rokbot.design.tokens.RokBotRadius
-import dev.rokbot.design.tokens.RokBotSize
 import dev.rokbot.app.ui.components.RokBotBackSwipeContainer
 import dev.rokbot.nativeapp.AppContextHolder
 import dev.rokbot.nativeapp.AppUpdater
@@ -106,35 +96,17 @@ fun SettingsHomeScreen(
     val scope = rememberCoroutineScope()
 
     var notifFreq by remember { mutableStateOf(repository.getCachedNotifFrequency()) }
-    var showNotifFreqSheet by remember { mutableStateOf(false) }
     var showRevokeConfirm by remember { mutableStateOf(false) }
     var revokeFailureMessage by remember { mutableStateOf<String?>(null) }
     var revokingDevice by remember { mutableStateOf(false) }
     var showSignOutConfirm by remember { mutableStateOf(false) }
     var highlightedSection by remember(initialAnchor) { mutableStateOf(initialAnchor?.lowercase()) }
 
-    var savingTz by remember { mutableStateOf(false) }
-    val notificationPermLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission()
-    ) { /* Result is reflected via OS notification settings / NotificationService. */ }
-    var savingAutoReview by remember { mutableStateOf(false) }
-    var savingNotif by remember { mutableStateOf(false) }
-    var savingFreq by remember { mutableStateOf(false) }
-    var sendingTestPush by remember { mutableStateOf(false) }
-    var testPushPill by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
-
     var showAccountSwitcher by remember { mutableStateOf(false) }
     var showAddAccountLogin by remember { mutableStateOf(false) }
     var showPluginMarketplace by remember { mutableStateOf(false) }
     var showAboutSheet by remember { mutableStateOf(false) }
     var showOnboardingReplay by remember { mutableStateOf(false) }
-
-    fun toastMutationError(zhPrefix: String, enPrefix: String, err: Throwable) {
-        haptics.reject()
-        val prefix = if (isZh) zhPrefix else enPrefix
-        val detail = err.message?.takeIf { it.isNotBlank() }
-        Toast.makeText(context, if (detail != null) "$prefix: $detail" else prefix, Toast.LENGTH_LONG).show()
-    }
 
     fun clearLocalSessionAndSignOut() {
         ConnectionHistory.forgetCurrent(context)
@@ -307,91 +279,45 @@ fun SettingsHomeScreen(
                     leadingIcon = Icons.Rounded.SwitchAccount,
                     onClick = { showAccountSwitcher = true }
                 )
-                InsetDivider()
-                InsetNavRow(
-                    title = tr("用量", "Usage"),
-                    leadingIcon = Icons.Rounded.BarChart,
-                    onClick = onOpenUsage
-                )
             }
 
-            // 2. Appearance & Interaction
-            SectionLabel(tr("外观与交互", "Appearance & Interaction"))
-            InsetGroup(highlighted = highlightedSection == "appearance" || highlightedSection == "avatar-style") {
+            // 1. Preferences
+            val appearanceLabel = when (state.appearance) {
+                "light" -> tr("浅色", "Light")
+                "dark" -> tr("深色", "Dark")
+                else -> tr("跟随系统", "System")
+            }
+            val langLabel = friendlyLanguageLabel(readEffectiveLanguageKey(context, state.language), isZh)
+            val freqLabel = when (notifFreq) {
+                "task-complete" -> tr("仅任务完成", "Task complete")
+                "attention-only", "action-needed" -> tr("仅需处理", "Needs attention")
+                else -> tr("每条回复", "Every reply")
+            }
+            SectionLabel(tr("偏好设置", "Preferences"))
+            InsetGroup(
+                highlighted = highlightedSection in setOf(
+                    "appearance", "theme", "avatar-style", "language", "haptics",
+                    "streaming", "suggestions", "input-suggestions",
+                    "proactive", "proactive-interaction", "tasks", "task-progress",
+                    "notifications", "notification-sound", "sound", "push", "push-settings"
+                )
+            ) {
                 InsetNavRow(
-                    title = tr("外观", "Appearance"),
-                    trailingText = when (state.appearance) {
-                        "light" -> tr("浅色", "Light")
-                        "dark" -> tr("深色", "Dark")
-                        else -> tr("跟随系统", "System")
-                    },
-                    leadingIcon = Icons.Rounded.Contrast,
+                    title = tr("外观与交互", "Appearance & Interaction"),
+                    trailingText = "$appearanceLabel · $langLabel",
+                    leadingIcon = Icons.Rounded.Palette,
                     onClick = { onOpenSubpage(SettingsSubpageRoute.APPEARANCE) }
                 )
                 InsetDivider()
-                val curAvatarStyle = BotAvatarStyle.fromId(state.avatarStyle)
                 InsetNavRow(
-                    title = tr("Bot 图标样式", "Bot Icon Style"),
-                    trailingText = if (isZh) curAvatarStyle.nameZh else curAvatarStyle.nameEn,
-                    leadingIcon = Icons.Rounded.Style,
-                    onClick = onOpenAvatarStyle
-                )
-                InsetDivider()
-                val effLang = readEffectiveLanguageKey(context, state.language)
-                InsetNavRow(
-                    title = tr("语言", "Language"),
-                    trailingText = friendlyLanguageLabel(effLang, isZh),
-                    leadingIcon = Icons.Rounded.Translate,
-                    onClick = { onOpenSubpage(SettingsSubpageRoute.LANGUAGE) }
-                )
-                InsetDivider()
-                InsetNavRow(
-                    title = tr("触感反馈", "Haptics"),
-                    trailingText = if (state.hapticsEnabled) tr("开", "On") else tr("关", "Off"),
-                    leadingIcon = Icons.Rounded.Vibration,
-                    onClick = { onOpenSubpage(SettingsSubpageRoute.HAPTICS) }
-                )
-            }
-
-            // 3. Chat & AI
-            SectionLabel(tr("对话与 AI", "Chat & AI"))
-            val activeDefaultModelLabel = remember(state.modelSummary) {
-                val summary = state.modelSummary
-                val defaultProfileId = summary?.defaultRoute?.profileId.orEmpty()
-                summary?.profiles?.firstOrNull { it.id == defaultProfileId }?.let { prof ->
-                    prof.name.ifBlank { prof.model }
-                }
-            }
-            InsetGroup(highlighted = highlightedSection == "model" || highlightedSection == "streaming") {
-                InsetToggleRow(
-                    title = tr("流式回答", "Streaming replies"),
-                    subtitle = tr("开启后边生成边显示，关闭则完成后一次性展示（默认关闭）", "Stream replies live as they generate (default off)"),
-                    checked = state.streamingReplies,
-                    leadingIcon = Icons.Rounded.GraphicEq,
-                    onCheckedChange = { enabled ->
-                        haptics.tick()
-                        repository.setStreamingReplies(enabled)
-                    }
-                )
-                if (!isMember) {
-                    InsetDivider()
-                    InsetNavRow(
-                        title = tr("模型", "Model"),
-                        subtitle = activeDefaultModelLabel ?: tr("默认模型路由与档案切换", "Default model route & profiles"),
-                        leadingIcon = Icons.Rounded.AutoAwesome,
-                        trailingIcon = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
-                        onClick = { onOpenSubpage(SettingsSubpageRoute.MODELS) }
-                    )
-                }
-                InsetDivider()
-                InsetNavRow(
-                    title = tr("输入建议", "Input suggestions"),
-                    leadingIcon = Icons.Rounded.TipsAndUpdates,
+                    title = tr("对话与流式", "Chat & Streaming"),
+                    trailingText = if (state.streamingReplies) tr("流式开", "Streaming on") else tr("流式关", "Streaming off"),
+                    leadingIcon = Icons.Rounded.AutoAwesome,
                     onClick = { onOpenSubpage(SettingsSubpageRoute.INPUT_SUGGESTIONS) }
                 )
                 InsetDivider()
                 InsetNavRow(
-                    title = tr("主动互动", "Proactive interaction"),
+                    title = tr("主动互动", "Proactive"),
                     leadingIcon = Icons.Rounded.Bolt,
                     onClick = { NativeActivityLauncher.launchProactiveSettings(context) }
                 )
@@ -402,176 +328,79 @@ fun SettingsHomeScreen(
                     leadingIcon = Icons.Rounded.Checklist,
                     onClick = { NativeActivityLauncher.launchTaskProgress(context) }
                 )
+                InsetDivider()
+                InsetNavRow(
+                    title = tr("通知与音效", "Notifications & Sound"),
+                    trailingText = if (!state.hostSettings.notifications.isEnabled) tr("已关闭", "Off") else freqLabel,
+                    leadingIcon = Icons.Rounded.NotificationsNone,
+                    onClick = { onOpenSubpage(SettingsSubpageRoute.SOUND_PREVIEW) }
+                )
+            }
+
+            // 2. Models & Safety
+            SectionLabel(tr("模型与安全", "Models & Safety"))
+            val activeDefaultModelLabel = remember(state.modelSummary) {
+                val summary = state.modelSummary
+                val defaultProfileId = summary?.defaultRoute?.profileId.orEmpty()
+                summary?.profiles?.firstOrNull { it.id == defaultProfileId }?.let { prof ->
+                    prof.name.ifBlank { prof.model }
+                }
+            }
+            val toolPermLabel = when (state.hostSettings.localToolPermission) {
+                "always" -> tr("始终允许", "Always")
+                "never" -> tr("禁止", "Never")
+                else -> tr("每次询问", "Ask")
+            }
+            InsetGroup(
+                highlighted = highlightedSection in setOf(
+                    "model", "models", "usage", "auto-review", "autoreview", "vault"
+                )
+            ) {
                 if (!isMember) {
-                    InsetDivider()
-                    InsetToggleRow(
-                        title = tr("自动审查", "Auto review"),
-                        checked = state.hostSettings.autoReviewInstructions.isEnabled,
-                        leadingIcon = Icons.Rounded.VerifiedUser,
-                        enabled = !savingAutoReview,
-                        onCheckedChange = { enabled ->
-                            savingAutoReview = true
-                            scope.launch {
-                                runCatching {
-                                    repository.updateHostSettingsPatch(
-                                        buildAutoReviewSettingsPatch(enabled, state.hostSettings.autoReviewInstructions)
-                                    )
-                                }.onSuccess {
-                                    haptics.confirm()
-                                }.onFailure { err ->
-                                    toastMutationError("更新自动审查失败", "Failed to update auto review", err)
-                                }
-                                savingAutoReview = false
-                            }
-                        }
+                    InsetNavRow(
+                        title = tr("默认模型", "Default Model"),
+                        subtitle = activeDefaultModelLabel ?: tr("默认模型路由与档案切换", "Default model route & profiles"),
+                        leadingIcon = Icons.Rounded.Memory,
+                        trailingIcon = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                        onClick = { onOpenSubpage(SettingsSubpageRoute.MODELS) }
                     )
                     InsetDivider()
+                }
+                InsetNavRow(
+                    title = tr("用量统计", "Usage"),
+                    leadingIcon = Icons.Rounded.BarChart,
+                    onClick = onOpenUsage
+                )
+                if (!isMember) {
+                    InsetDivider()
                     InsetNavRow(
-                        title = tr("自动审查规则与权限", "Auto-review rules & permissions"),
-                        trailingText = state.hostSettings.localToolPermission,
-                        leadingIcon = Icons.AutoMirrored.Rounded.Rule,
+                        title = tr("自动审查", "Auto Review"),
+                        trailingText = if (state.hostSettings.autoReviewInstructions.isEnabled) {
+                            "${tr("开", "On")} · $toolPermLabel"
+                        } else {
+                            tr("关", "Off")
+                        },
+                        leadingIcon = Icons.Rounded.VerifiedUser,
                         onClick = { onOpenSubpage(SettingsSubpageRoute.AUTO_REVIEW) }
                     )
                 }
+                InsetDivider()
+                InsetNavRow(
+                    title = tr("密钥保险库", "Vault Secrets"),
+                    subtitle = tr("加密环境变量与全局 / Bot 密钥", "Encrypted env vars & global/Bot secrets"),
+                    leadingIcon = Icons.Rounded.Key,
+                    onClick = onOpenVault
+                )
             }
 
-            // 4. Notifications
-            SectionLabel(tr("通知", "Notifications"))
-            InsetGroup(highlighted = highlightedSection == "notifications") {
-                InsetToggleRow(
-                    title = tr("通知", "Notifications"),
-                    checked = state.hostSettings.notifications.isEnabled,
-                    leadingIcon = Icons.Rounded.NotificationsNone,
-                    enabled = !savingNotif,
-                    onCheckedChange = { enabled ->
-                        if (enabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-                        ) {
-                            notificationPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                        }
-                        savingNotif = true
-                        scope.launch {
-                            runCatching {
-                                repository.setGlobalNotificationsEnabled(enabled)
-                            }.onSuccess {
-                                haptics.confirm()
-                            }.onFailure { err ->
-                                toastMutationError("更新通知开关失败", "Failed to update notifications", err)
-                            }
-                            savingNotif = false
-                        }
-                    }
+            // 3. Extensions
+            SectionLabel(tr("扩展与能力", "Extensions"))
+            InsetGroup(
+                highlighted = highlightedSection in setOf(
+                    "plugins", "connectors", "coding-workbench", "computers", "device-tools"
                 )
-                InsetDivider()
-                InsetNavRow(
-                    title = tr("通知频率", "Frequency"),
-                    trailingText = when (notifFreq) {
-                        "task-complete" -> tr("仅任务完成", "Task complete only")
-                        "attention-only", "action-needed" -> tr("仅需处理", "Needs attention only")
-                        else -> tr("每条回复", "Every reply")
-                    },
-                    leadingIcon = Icons.Rounded.FilterList,
-                    enabled = !savingFreq,
-                    onClick = { showNotifFreqSheet = true }
-                )
-                InsetDivider()
-                InsetNavRow(
-                    title = tr("通知提示音", "Notification sound"),
-                    trailingText = if (state.playNotificationSound) {
-                        friendlySoundLabel(state.selectedSoundResName, isZh)
-                    } else {
-                        tr("静音", "Off")
-                    },
-                    leadingIcon = Icons.Rounded.MusicNote,
-                    onClick = { onOpenSubpage(SettingsSubpageRoute.SOUND_PREVIEW) }
-                )
-                InsetDivider()
-                InsetNavRow(
-                    title = tr("推送方式", "Push provider"),
-                    leadingIcon = Icons.Rounded.NotificationsActive,
-                    onClick = onOpenPushSettings
-                )
-                InsetDivider()
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable(enabled = !sendingTestPush) {
-                            haptics.tick()
-                            sendingTestPush = true
-                            testPushPill = null
-                            scope.launch {
-                                runCatching { repository.api.sendTestPush() }
-                                    .onSuccess {
-                                        haptics.confirm()
-                                        testPushPill = true to (if (isZh) "已发送 ✓" else "Sent ✓")
-                                    }
-                                    .onFailure { err ->
-                                        haptics.reject()
-                                        testPushPill = false to humanizePushError(err.message.orEmpty(), isZh)
-                                    }
-                                sendingTestPush = false
-                            }
-                        }
-                        .padding(horizontal = 16.dp, vertical = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Send,
-                        contentDescription = null,
-                        tint = colors.textSecondary,
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Spacer(Modifier.width(12.dp))
-                    Text(
-                        text = tr("发送测试推送", "Send test push"),
-                        color = colors.textPrimary,
-                        fontSize = 15.sp,
-                        modifier = Modifier.weight(1f)
-                    )
-                    if (sendingTestPush) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(16.dp),
-                            color = colors.accent,
-                            strokeWidth = 2.dp
-                        )
-                    } else if (testPushPill != null) {
-                        val (ok, msg) = testPushPill!!
-                        Surface(
-                            shape = RoundedCornerShape(RokBotRadius.pill),
-                            color = (if (ok) colors.success else colors.danger).copy(alpha = 0.14f)
-                        ) {
-                            Text(
-                                text = msg,
-                                color = if (ok) colors.success else colors.danger,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                            )
-                        }
-                    } else {
-                        Icon(
-                            imageVector = Icons.Rounded.ChevronRight,
-                            contentDescription = null,
-                            tint = colors.textMuted,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
-                }
-            }
-
-            // 5. Extensions & Tools
-            SectionLabel(tr("扩展与工具", "Extensions & Tools"))
-            InsetGroup(highlighted = highlightedSection == "plugins" || highlightedSection == "connectors" || highlightedSection == "computers" || highlightedSection == "migrate") {
+            ) {
                 if (!isMember) {
-                    InsetNavRow(
-                        title = tr("连接应用", "Connect apps"),
-                        subtitle = tr("MCP、CUA 桌面操控与 OAuth 连接器", "MCP, Desktop CUA & OAuth connectors"),
-                        leadingIcon = Icons.Rounded.Hub,
-                        onClick = onOpenConnectors
-                    )
-                    InsetDivider()
                     InsetNavRow(
                         title = tr("插件市场与扩展", "Plugin Marketplace"),
                         subtitle = tr("UI 扩展、主题、斜杠命令与自定义清单", "UI extensions, themes, slash commands & manifests"),
@@ -580,8 +409,15 @@ fun SettingsHomeScreen(
                     )
                     InsetDivider()
                     InsetNavRow(
-                        title = tr("编程工作台", "Coding workbench"),
-                        leadingIcon = Icons.Rounded.Code,
+                        title = tr("连接应用", "Connect apps"),
+                        subtitle = tr("MCP、CUA 桌面操控与 OAuth 连接器", "MCP, Desktop CUA & OAuth connectors"),
+                        leadingIcon = Icons.Rounded.Hub,
+                        onClick = onOpenConnectors
+                    )
+                    InsetDivider()
+                    InsetNavRow(
+                        title = tr("编码工作台", "Coding Workbench"),
+                        leadingIcon = Icons.Rounded.Terminal,
                         onClick = { NativeActivityLauncher.launchPluginWorkbench(context) }
                     )
                     InsetDivider()
@@ -593,30 +429,15 @@ fun SettingsHomeScreen(
                 )
                 InsetDivider()
                 InsetNavRow(
-                    title = tr("密钥保险库", "Vault Secrets"),
-                    subtitle = tr("加密环境变量与全局 / Bot 密钥", "Encrypted env vars & global/Bot secrets"),
-                    leadingIcon = Icons.Rounded.Key,
-                    onClick = onOpenVault
-                )
-                InsetDivider()
-                InsetNavRow(
                     title = tr("设备工具与权限", "Device Tools"),
                     subtitle = tr("日历、通讯录、定位、闹钟与通知权限", "Calendar, contacts, location, alarms & notifications"),
                     leadingIcon = Icons.Rounded.PermDeviceInformation,
                     onClick = onOpenDeviceTools
                 )
-                if (!isMember) {
-                    InsetDivider()
-                    InsetNavRow(
-                        title = tr("导入记忆", "Import memory"),
-                        leadingIcon = Icons.Rounded.MoveToInbox,
-                        onClick = { NativeActivityLauncher.launchMigrate(context) }
-                    )
-                }
             }
 
-            // 6. System (Timezone, Updates, About & Sign Out)
-            SectionLabel(tr("系统", "System"))
+            // 4. System & Data
+            SectionLabel(tr("系统与数据", "System & Data"))
             var updaterState by remember { mutableIntStateOf(AppUpdater.state()) }
             var updaterInfo by remember { mutableStateOf(AppUpdater.info()) }
             DisposableEffect(Unit) {
@@ -640,37 +461,27 @@ fun SettingsHomeScreen(
                 AppUpdater.STATE_DOWNLOADING -> tr("下载中…", "Downloading…")
                 else -> "v$installedVerName"
             }
-            InsetGroup(highlighted = highlightedSection == "connection" || highlightedSection == "updates" || highlightedSection == "about" || highlightedSection == "timezone") {
-                InsetToggleRow(
-                    title = tr("自动设置时区", "Set time zone automatically"),
-                    subtitle = tr("Bot 的电脑跟随本设备时区", "Your Bot's computer follows this device's time zone"),
-                    checked = !state.hostSettings.userTimeZoneOverride,
-                    leadingIcon = Icons.Rounded.Schedule,
-                    enabled = !savingTz,
-                    onCheckedChange = { auto ->
-                        val tz = ZoneId.systemDefault().id
-                        savingTz = true
-                        scope.launch {
-                            runCatching {
-                                repository.updateHostSettingsPatch(buildJsonObject {
-                                    put("userTimeZoneOverride", !auto)
-                                    if (auto) put("userTimeZone", tz)
-                                })
-                            }.onSuccess {
-                                haptics.confirm()
-                            }.onFailure { err ->
-                                toastMutationError("更新时区失败", "Failed to update time zone", err)
-                            }
-                            savingTz = false
-                        }
-                    }
+            InsetGroup(
+                highlighted = highlightedSection in setOf(
+                    "migrate", "timezone", "connection", "updates", "about"
                 )
-                InsetDivider()
+            ) {
+                if (!isMember) {
+                    InsetNavRow(
+                        title = tr("数据与迁移", "Data & Migration"),
+                        leadingIcon = Icons.Rounded.MoveToInbox,
+                        onClick = { NativeActivityLauncher.launchMigrate(context) }
+                    )
+                    InsetDivider()
+                }
                 InsetNavRow(
                     title = tr("时区", "Time zone"),
-                    trailingText = state.hostSettings.userTimeZone.ifBlank { ZoneId.systemDefault().id },
+                    trailingText = if (!state.hostSettings.userTimeZoneOverride) {
+                        tr("自动", "Auto")
+                    } else {
+                        state.hostSettings.userTimeZone.ifBlank { ZoneId.systemDefault().id }
+                    },
                     leadingIcon = Icons.Rounded.Public,
-                    enabled = state.hostSettings.userTimeZoneOverride,
                     onClick = { onOpenSubpage(SettingsSubpageRoute.TIMEZONE) }
                 )
                 InsetDivider()
@@ -690,7 +501,10 @@ fun SettingsHomeScreen(
                     leadingIcon = Icons.Rounded.Info,
                     onClick = { showAboutSheet = true }
                 )
-                InsetDivider()
+            }
+
+            Spacer(Modifier.height(14.dp))
+            InsetGroup {
                 InsetNavRow(
                     title = tr("退出登录", "Sign out"),
                     leadingIcon = Icons.AutoMirrored.Rounded.Logout,
@@ -736,60 +550,6 @@ fun SettingsHomeScreen(
                         fontWeight = FontWeight.Bold
                     )
                 }
-            }
-        }
-    }
-
-    if (showNotifFreqSheet) {
-        ModalBottomSheet(
-            onDismissRequest = { showNotifFreqSheet = false },
-            containerColor = colors.bgHeader,
-            shape = RoundedCornerShape(topStart = RokBotRadius.sheet, topEnd = RokBotRadius.sheet)
-        ) {
-            Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
-                Text(
-                    text = tr("通知频率", "Notification Frequency"),
-                    color = colors.textPrimary,
-                    fontSize = 18.sp,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier.padding(bottom = 12.dp)
-                )
-                InsetGroup {
-                    val options = listOf(
-                        Triple("every-reply", tr("每条回复", "Every reply"), tr("Bot 每次回复都提醒", "Notify on every Bot reply")),
-                        Triple("task-complete", tr("仅任务完成", "Task complete only"), tr("仅在长任务或回合完成时提醒", "Notify only when a task completes")),
-                        Triple("attention-only", tr("仅需处理", "Needs attention only"), tr("仅在需要你审批或回答时提醒", "Notify only for approvals or questions"))
-                    )
-                    options.forEachIndexed { idx, (key, label, sub) ->
-                        if (idx > 0) InsetDivider()
-                        val selected = notifFreq == key || (key == "attention-only" && notifFreq == "action-needed")
-                        InsetNavRow(
-                            title = label,
-                            subtitle = sub,
-                            trailingIcon = if (selected) Icons.Rounded.Check else null,
-                            onClick = {
-                                haptics.tick()
-                                showNotifFreqSheet = false
-                                val previous = notifFreq
-                                notifFreq = key
-                                savingFreq = true
-                                scope.launch {
-                                    runCatching { repository.api.updateNotificationSettings(frequency = key) }
-                                        .onSuccess {
-                                            notifFreq = it.frequency
-                                            haptics.confirm()
-                                        }
-                                        .onFailure { err ->
-                                            notifFreq = previous
-                                            toastMutationError("更新通知频率失败", "Failed to update notification frequency", err)
-                                        }
-                                    savingFreq = false
-                                }
-                            }
-                        )
-                    }
-                }
-                Spacer(Modifier.height(24.dp))
             }
         }
     }

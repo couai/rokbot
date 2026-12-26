@@ -7,6 +7,7 @@ import {
   Cpu,
   DatabaseBackup,
   Info,
+  KeyRound,
   Monitor,
   Palette,
   Radio,
@@ -38,6 +39,7 @@ import {
   SuggestionsSettingsPanel,
   UpdatesAboutSettingsPanel,
 } from './SettingsPanelsB';
+import { VaultSecretsPanel } from './VaultSecretsPanel';
 import { CodingWorkbenchView } from '@/components/coding-workbench';
 import { isPluginEnabledInRuntime, usePluginRuntime } from '@/components/plugins/PluginSlotRenderer';
 
@@ -133,6 +135,14 @@ const NAV_GROUPS: NavGroup[] = [
         subZh: '设置本地工具执行权限与高风险命令的自动放行/拦截规则',
         subEn: 'Configure local tool permissions and automatic allow/block rules',
         icon: ShieldCheck,
+      },
+      {
+        id: 'vault',
+        zh: '密钥保险库',
+        en: 'Vault Secrets',
+        subZh: '加密存储环境变量与全局 / 指定 Bot 密钥',
+        subEn: 'Store encrypted environment variables and global or per-Bot secrets',
+        icon: KeyRound,
       },
     ],
   },
@@ -384,6 +394,14 @@ export const SettingsModal: React.FC = () => {
               {effectiveActive === 'appearance' && <AppearanceSettingsPanel />}
               {effectiveActive === 'notifications' && <NotificationsSettingsPanel />}
               {effectiveActive === 'autoreview' && <AutoReviewSettingsPanel />}
+              {effectiveActive === 'vault' && (
+                <div
+                  data-testid="settings-panel-vault"
+                  className="p-4 rounded-[18px] bg-[var(--rok-bg-card)] border border-[var(--rok-border)]"
+                >
+                  <VaultSecretsPanel />
+                </div>
+              )}
               {effectiveActive === 'connectors' && <ConnectorsSettingsPanel />}
               {effectiveActive === 'coding-workbench' && <CodingWorkbenchView />}
               {effectiveActive === 'suggestions' && <SuggestionsSettingsPanel />}

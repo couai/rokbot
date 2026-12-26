@@ -51,6 +51,7 @@ describe('in-chat quick-jump links real DOM clicks', () => {
     { label: '电脑与远程桌面', href: 'rokbot://app/v1/settings/computers', expectedSection: 'computers' },
     { label: '已连接应用', href: 'rokbot://app/v1/settings/connectors', expectedSection: 'connectors' },
     { label: '自动审查', href: 'rokbot://app/v1/settings/autoreview', expectedSection: 'autoreview' },
+    { label: '密钥保险库', href: 'rokbot://app/v1/settings/vault', expectedSection: 'vault' },
     { label: '诊断', href: 'rokbot://app/v1/settings/diagnostics', expectedSection: 'diagnostics' },
     { label: '应用更新', href: 'rokbot://app/v1/settings/updates', expectedSection: 'updates' },
     { label: '关于', href: 'rokbot://app/v1/settings/about', expectedSection: 'about' },

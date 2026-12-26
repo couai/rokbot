@@ -36,6 +36,7 @@ import {
   DiagnosticsSettingsPanel,
   UpdatesAboutSettingsPanel,
 } from '@/components/settings/SettingsPanelsB';
+import { VaultSecretsPanel } from '@/components/settings/VaultSecretsPanel';
 import { ConnectorsModal } from '@/components/workspace/ConnectorsModal';
 import { VoiceCallOverlay } from '@/components/chat/VoiceCallOverlay';
 import { RichDomainCard } from '@/components/chat/cards/RichDomainCard';
@@ -335,12 +336,16 @@ describe('Wave 3 Deep Parity & Redlines', () => {
     expect(bridge.notify.requestPermission).toHaveBeenCalled();
     unmountApp();
 
-    // 3. AutoReviewSettingsPanel: Local Standing Grants + Vault Secrets CRUD & Reveal
+    // 3. AutoReviewSettingsPanel: Local Standing Grants (Vault Secrets moved to top-level nav)
     const { unmount: unmountAuto } = render(<AutoReviewSettingsPanel />);
     await waitFor(() => expect(screen.getByTestId('standing-grant-row-grant-1')).toBeInTheDocument());
     await userEvent.click(screen.getByTestId('settings-clear-grants-btn'));
     expect(bridge.exec.clearLocalToolApprovals).toHaveBeenCalled();
+    expect(screen.queryByTestId('vault-secrets-panel')).toBeNull();
+    unmountAuto();
 
+    // 3b. VaultSecretsPanel: CRUD & Reveal
+    const { unmount: unmountVault } = render(<VaultSecretsPanel />);
     await userEvent.click(screen.getByTestId('vault-new-btn'));
     await userEvent.type(screen.getByTestId('vault-name-input'), 'GH_TOKEN');
     await userEvent.type(screen.getByTestId('vault-env-input'), 'GITHUB_TOKEN');
@@ -353,7 +358,7 @@ describe('Wave 3 Deep Parity & Redlines', () => {
     await waitFor(() => expect(screen.getByTestId('vault-reveal-sec-1')).toBeInTheDocument());
     await userEvent.click(screen.getByTestId('vault-reveal-sec-1'));
     await waitFor(() => expect(screen.getByTestId('vault-reveal-modal')).toHaveTextContent('ghp_supersecret123'));
-    unmountAuto();
+    unmountVault();
 
     // 4. DiagnosticsSettingsPanel: 4-category Network Diagnostics
     const { unmount: unmountDiag } = render(<DiagnosticsSettingsPanel />);
