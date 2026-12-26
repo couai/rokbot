@@ -2136,11 +2136,22 @@ export class ToolRunner {
 
     if (this.isCuaToolName(toolName)) {
       if (this.connectors) {
+        const rawComputerId = typeof args.computerId === 'string' ? args.computerId.trim() : '';
+        const isImplicitDefault = !rawComputerId || rawComputerId === 'local' || rawComputerId === 'local-virtual';
+        let resolvedComputerId = isImplicitDefault ? undefined : rawComputerId;
+        if (!resolvedComputerId && this.cuaRelay) {
+          const callerRole: 'admin' | 'member' = this.db.getUserById(userId)?.role === 'admin' ? 'admin' : 'member';
+          const onlineCua = this.cuaRelay.listComputers(userId, callerRole).filter((c) => c.online && c.cuaEnabled);
+          if (onlineCua.length <= 1) {
+            resolvedComputerId = this.cuaRelay.resolveTargetComputer(undefined, userId, callerRole)?.id;
+          }
+        }
         const res = this.connectors.resolveToolPermission({
           agentId,
           userId,
           toolName,
           connectorId: 'cua-driver',
+          computerId: resolvedComputerId,
           args,
           requestId,
         });

@@ -32,7 +32,7 @@ import { stripThinkTagBlocks } from '../kernel/providers/think-tag-filter.js';
 import type { FetchLike } from '../kernel/providers/types.js';
 import type { ModelRouter } from '../kernel/router.js';
 import { isValidCron, type AutomationScheduler } from '../kernel/scheduler.js';
-import { normalizeAvatarStyle, type AgentRecord, type HostDatabase } from '../storage/db.js';
+import { normalizeAvatarStyle, resolveLocalToolPermission, type AgentRecord, type HostDatabase } from '../storage/db.js';
 import { buildUsageOverview, buildUsageReport } from '../storage/usage.js';
 import { badRequest, conflict, forbidden, HttpError, notFound, parseCookies, readBody, readJson, sendJson } from '../util/http.js';
 import { newToken, sha256Hex, uuid } from '../util/ids.js';
@@ -2273,7 +2273,10 @@ export async function handleLocalRoute(
       available: true,
       cuaPluginEnabled: deps.cuaRelay.isCuaPluginEnabled(),
       computers: [
-        ...registered,
+        ...registered.map((c) => ({
+          ...c,
+          localToolPermission: resolveLocalToolPermission(settings, c.id),
+        })),
         {
           id: endpoint ? 'boxd-primary' : 'local-virtual',
           label: endpoint ? 'BoxD Execution Computer' : 'Local Host Computer',

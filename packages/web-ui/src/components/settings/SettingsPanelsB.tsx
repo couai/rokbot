@@ -142,7 +142,6 @@ export const AutoReviewSettingsPanel: React.FC = () => {
             ]}
             onChange={(val) => {
               const mode = val as LocalToolPermission;
-              void getDesktopBridge()?.exec?.setLocalToolPermission?.(mode).catch(() => undefined);
               void updateHostSettings({
                 localToolPermission: mode,
               });
@@ -1171,6 +1170,7 @@ export const ComputersSettingsPanel: React.FC = () => {
   const [refreshing, setRefreshing] = useState(false);
   const [otherExpanded, setOtherExpanded] = useState(true);
   const [codexInfo, setCodexInfo] = useState<{ available: boolean; path?: string; version?: string } | null>(null);
+  const [desktopLocalPerm, setDesktopLocalPerm] = useState<LocalToolPermission | null>(null);
 
   const loadComputers = () => {
     setRefreshing(true);
@@ -1231,6 +1231,26 @@ export const ComputersSettingsPanel: React.FC = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [agyRemoteEnabled]);
 
+  useEffect(() => {
+    const bridge = getDesktopBridge();
+    const getter = bridge?.exec?.getLocalToolPermission ?? bridge?.getLocalToolPermission;
+    if (!getter) {
+      setDesktopLocalPerm(null);
+      return;
+    }
+    let cancelled = false;
+    void getter()
+      .then((mode) => {
+        if (!cancelled && (mode === 'ask' || mode === 'always' || mode === 'never')) {
+          setDesktopLocalPerm(mode);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [hostSettings.localToolPermission, hostSettings.localToolPermissionByMachineId]);
+
   const primaryHost =
     computers.find((c) => c.connected)?.hostname ||
     computers.find((c) => c.connected)?.label ||
@@ -1284,7 +1304,8 @@ export const ComputersSettingsPanel: React.FC = () => {
             <RokBotSelect
               size="pill"
               testId="computers-local-tool-perm-select"
-              value={hostSettings.localToolPermission ?? 'ask'}
+              value={desktopLocalPerm ?? hostSettings.localToolPermission ?? 'ask'}
+              disabled={isMember && !(getDesktopBridge()?.exec?.setLocalToolPermission ?? getDesktopBridge()?.setLocalToolPermission)}
               options={[
                 { value: 'ask', label: bi('每次询问', 'Ask', lang) },
                 { value: 'always', label: bi('始终允许', 'Always', lang) },
@@ -1292,12 +1313,36 @@ export const ComputersSettingsPanel: React.FC = () => {
               ]}
               onChange={(val) => {
                 const mode = val as LocalToolPermission;
-                void getDesktopBridge()?.exec?.setLocalToolPermission?.(mode).catch(() => undefined);
+                const bridge = getDesktopBridge();
+                const desktopSetter = bridge?.exec?.setLocalToolPermission ?? bridge?.setLocalToolPermission;
+                if (desktopSetter) {
+                  void desktopSetter(mode)
+                    .then((next) => {
+                      setDesktopLocalPerm(next);
+                      void api
+                        .getHostSettings()
+                        .then((s) => useSessionStore.getState().setHostSettingsLocal(s))
+                        .catch(() => undefined);
+                      pushToast(bi('本地工具权限已更新', 'Local tool permission updated', lang), 'success');
+                    })
+                    .catch((err) => {
+                      pushToast(
+                        err instanceof Error ? err.message : bi('更新本地工具权限失败', 'Failed to update local tool permission', lang),
+                        'danger',
+                      );
+                    });
+                  return;
+                }
                 void updateHostSettings({
                   localToolPermission: mode,
                 })
                   .then(() => pushToast(bi('本地工具权限已更新', 'Local tool permission updated', lang), 'success'))
-                  .catch(() => undefined);
+                  .catch((err) => {
+                    pushToast(
+                      err instanceof Error ? err.message : bi('更新本地工具权限失败', 'Failed to update local tool permission', lang),
+                      'danger',
+                    );
+                  });
               }}
               className="h-8 px-3 bg-[var(--rok-bg-card)] shrink-0"
             />

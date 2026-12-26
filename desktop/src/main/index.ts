@@ -47,6 +47,9 @@ import {
   createElectronPlatformAdapter,
   CuaDriver,
   CuaHostRelay,
+  resolveDesktopLocalToolPermission,
+  shouldSyncLocalToolPermissionFromSse,
+  type HostLocalToolPermissionSettings,
 } from './cua-driver.js';
 import { findDeepLinkInArgv, parseDeepLink } from './deep-link.js';
 import {
@@ -730,6 +733,8 @@ async function main(): Promise<void> {
     applyBadgeCount(0);
   };
 
+  let hostSettingsPermSyncSeq = 0;
+
   const hostBridge = new HostBridge({
     store: credentialStore,
     platform: desktopPlatform(),
@@ -751,6 +756,7 @@ async function main(): Promise<void> {
       'app-update',
       'desktop-update-command',
       'host-updating',
+      'host-settings',
     ],
     onConnectionChange: (state) => {
       if (state.stream === 'events') {
@@ -829,28 +835,32 @@ async function main(): Promise<void> {
         // Seamless Host self-update restart window (~15s); let SSE reconnect cleanly without noisy error toast.
         syncTrayStatus();
       }
-      if (stream === 'events' && event.channel === 'host-settings' && event.payload && typeof event.payload === 'object') {
-        const payload = event.payload as { localToolPermission?: unknown; fields?: unknown };
-        const applyPermissionMode = (mode: unknown) => {
-          if (mode === 'ask' || mode === 'always' || mode === 'never') {
-            void localPermissions
-              .setPermission(mode)
-              .then(async () => {
-                if (await credentialStore.getActiveAccount()) {
-                  void cuaRelayRef?.registerNow().catch(() => undefined);
-                  cuaRelayRef?.refreshLegacyCatalog();
-                  cuaRelayRef?.start();
-                }
-              })
-              .catch(() => undefined);
+      if (stream === 'events' && event.channel === 'host-settings' && shouldSyncLocalToolPermissionFromSse(event.payload)) {
+        const seq = ++hostSettingsPermSyncSeq;
+        const payload = event.payload as HostLocalToolPermissionSettings & { fields?: unknown };
+        const applyResolvedSettings = async (settings: HostLocalToolPermissionSettings | null | undefined) => {
+          if (seq !== hostSettingsPermSyncSeq) return;
+          const activeAccount = await credentialStore.getActiveAccount();
+          const candidateIds = cuaRelayRef?.getCandidateMachineIds(activeAccount) ?? [clientDeviceId];
+          const mode = resolveDesktopLocalToolPermission(settings, candidateIds);
+          if (!mode || seq !== hostSettingsPermSyncSeq) return;
+          const prev = await localPermissions.getPermission();
+          if (seq !== hostSettingsPermSyncSeq || mode === prev) return;
+          await localPermissions.setPermission(mode);
+          if (activeAccount) {
+            void cuaRelayRef?.registerNow().catch(() => undefined);
+            cuaRelayRef?.refreshLegacyCatalog();
+            cuaRelayRef?.start();
           }
         };
-        if (payload.localToolPermission !== undefined) {
-          applyPermissionMode(payload.localToolPermission);
-        } else if ('fields' in payload) {
+        const hasFullPermissionPayload =
+          payload.localToolPermission !== undefined && payload.localToolPermissionByMachineId !== undefined;
+        if (hasFullPermissionPayload) {
+          void applyResolvedSettings(payload).catch(() => undefined);
+        } else {
           void hostBridge
-            .rpc<{ localToolPermission?: unknown }>('getHostSettings', {})
-            .then((s) => applyPermissionMode(s?.localToolPermission))
+            .rpc<HostLocalToolPermissionSettings>('getHostSettings', {})
+            .then((s) => applyResolvedSettings(s))
             .catch(() => undefined);
         }
       }
@@ -2375,19 +2385,25 @@ async function main(): Promise<void> {
     IPC.LOCAL_TOOL_SET_PERMISSION,
     IPC_ARG_SCHEMAS[IPC.LOCAL_TOOL_SET_PERMISSION],
     async (_event, mode) => {
-      const next = await localPermissions.setPermission(mode);
+      const prev = await localPermissions.getPermission();
       const activeAccount = await credentialStore.getActiveAccount();
+      hostSettingsPermSyncSeq += 1;
+      cuaRelay.markPermissionSyncedForAccount(activeAccount?.id);
+      const next = await localPermissions.setPermission(mode);
       if (activeAccount) {
+        try {
+          await hostBridge.rpc('setHostSettings', {
+            localToolPermission: next,
+            localToolPermissionMachineId: cuaRelay.getEffectiveMachineId(activeAccount),
+          });
+        } catch (err) {
+          await localPermissions.setPermission(prev).catch(() => undefined);
+          throw err;
+        }
         void cuaRelay.registerNow().catch(() => undefined);
         cuaRelay.refreshLegacyCatalog();
         cuaRelay.start();
       }
-      void hostBridge
-        .rpc('setHostSettings', {
-          localToolPermission: next,
-          localToolPermissionMachineId: cuaRelay.getEffectiveMachineId(activeAccount),
-        })
-        .catch(() => undefined);
       return next;
     },
   );

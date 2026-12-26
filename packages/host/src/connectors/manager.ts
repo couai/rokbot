@@ -13,7 +13,7 @@ import {
   type ToolPermissionLevel,
 } from '@rokbot/protocol';
 import type { FetchLike } from '../kernel/providers/types.js';
-import type { HostDatabase } from '../storage/db.js';
+import { resolveLocalToolPermission, type HostDatabase } from '../storage/db.js';
 import { assertSafeFetchUrl } from '../util/ssrf.js';
 import { HttpError } from '../util/http.js';
 import { uuid } from '../util/ids.js';
@@ -1375,10 +1375,11 @@ export class ConnectorsManager {
     userId: string;
     toolName: string;
     connectorId?: string;
+    computerId?: string;
     args?: Record<string, unknown>;
     requestId?: string;
   }): { decision: ToolPermissionLevel; ruleId: string | null; reason: string } {
-    const { agentId, userId, toolName, connectorId, args, requestId } = params;
+    const { agentId, userId, toolName, connectorId, computerId, args, requestId } = params;
     const cmdText = args ? JSON.stringify(args) : '';
     const botPerms = this.getBotToolPermissions(agentId);
     const rawTool = toolName.includes('__') ? toolName.split('__').slice(1).join('__') : toolName;
@@ -1478,11 +1479,12 @@ export class ConnectorsManager {
     const hasBotRow = Boolean(
       this.db.db.prepare('SELECT agent_id FROM bot_tool_permissions WHERE agent_id = ?').get(agentId),
     );
+    const effectiveLocalPerm = resolveLocalToolPermission(settings, computerId);
     const fallback: ToolPermissionLevel = hasBotRow
       ? botPerms.defaultLevel
-      : settings.localToolPermission === 'always'
+      : effectiveLocalPerm === 'always'
         ? 'allow'
-        : settings.localToolPermission === 'never'
+        : effectiveLocalPerm === 'never'
           ? 'deny'
           : 'ask';
 
