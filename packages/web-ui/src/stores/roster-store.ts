@@ -2,17 +2,8 @@ import { create } from 'zustand';
 import type { AgentSummary, SidebarSection } from '@rokbot/protocol';
 import type { SectionCollapseState } from '@/storage/local-cache';
 import { api } from '@/transport';
-import { isAdminAccount } from '@/lib/permissions';
 import { useSessionStore } from './session-store';
 import { useUiStore } from './ui-store';
-
-export interface AdminTenantInfo {
-  id: string;
-  username: string;
-  displayName: string;
-  role: string;
-  botCount: number;
-}
 
 export type RosterGroupKey = 'pending' | 'running' | 'unread' | 'read';
 export type ListArrangement = 'lastMessage' | 'official';
@@ -277,13 +268,9 @@ interface RosterState {
   snapshotStale: boolean;
   sidebarFilter: string;
   listArrangement: ListArrangement;
-  viewAsUserId: string | null;
-  adminTenants: AdminTenantInfo[];
 
   hydrateFromCache: () => void;
   loadAgents: () => Promise<void>;
-  loadAdminTenants: () => Promise<void>;
-  setViewAsUserId: (userId: string | null) => Promise<void>;
   replaceAgents: (agents: AgentSummary[]) => void;
   upsertAgent: (agent: AgentSummary) => void;
   removeAgent: (id: string) => void;
@@ -417,8 +404,6 @@ export const useRosterStore = create<RosterState>((set, get) => ({
   snapshotStale: false,
   sidebarFilter: '',
   listArrangement: readStoredListArrangement(),
-  viewAsUserId: null,
-  adminTenants: [],
 
   hydrateFromCache: () => {
     const cache = useSessionStore.getState().cache;
@@ -464,14 +449,12 @@ export const useRosterStore = create<RosterState>((set, get) => ({
   },
 
   loadAgents: async () => {
-    const viewAsUserId = get().viewAsUserId;
     if (get().agents.length === 0) {
       set({ loading: true });
     }
     try {
-      const agents = await api.listAgents(viewAsUserId ? { viewAsUserId } : undefined);
-      if (get().viewAsUserId !== viewAsUserId) return;
-      const cache = viewAsUserId ? null : useSessionStore.getState().cache;
+      const agents = await api.listAgents();
+      const cache = useSessionStore.getState().cache;
       const readCount = agents.filter((a) => classifyAgentGroup(a) === 'read').length;
       const collapsedSections = cache
         ? cache.readSections(readCount)
@@ -491,70 +474,30 @@ export const useRosterStore = create<RosterState>((set, get) => ({
         if (nextSelected && cache) {
           cache.writeLastSelectedAgentId(nextSelected);
         }
-        const sanitized = viewAsUserId
-          ? agents
-          : agents.map((a) =>
-              sanitizeViewedAgent(
-                a,
-                isAgentActivelyViewed(a.id, { selectedAgentId: nextSelected, manualUnreadAgentIds: s.manualUnreadAgentIds }),
-              ),
-            );
-        if (!viewAsUserId) {
-          scheduleSnapshotWrite(sanitized);
-        }
+        const sanitized = agents.map((a) =>
+          sanitizeViewedAgent(
+            a,
+            isAgentActivelyViewed(a.id, { selectedAgentId: nextSelected, manualUnreadAgentIds: s.manualUnreadAgentIds }),
+          ),
+        );
+        scheduleSnapshotWrite(sanitized);
         return {
           agents: sanitized,
           loading: false,
           offline: false,
           snapshotStale: false,
           collapsedSections,
-          draftPreviews: cache ? cache.listDraftPreviews() : viewAsUserId ? {} : s.draftPreviews,
+          draftPreviews: cache ? cache.listDraftPreviews() : s.draftPreviews,
           selectedAgentId: nextSelected,
         };
       });
-      if (!viewAsUserId) {
-        flushHomeSnapshotNow();
-      }
+      flushHomeSnapshotNow();
     } catch {
       set({ loading: false, offline: true });
     }
   },
 
-  loadAdminTenants: async () => {
-    const activeAccount = useSessionStore.getState().activeAccount;
-    if (!isAdminAccount(activeAccount)) {
-      set({ adminTenants: [] });
-      return;
-    }
-    try {
-      const res = await api.listAdminTenants();
-      set({ adminTenants: Array.isArray(res?.tenants) ? res.tenants : [] });
-    } catch {
-      // ignore non-admin or offline errors
-    }
-  },
-
-  setViewAsUserId: async (userId) => {
-    const normalized = userId && userId.trim() ? userId.trim() : null;
-    const prev = get().viewAsUserId;
-    if (prev === normalized) return;
-    const activeAccount = useSessionStore.getState().activeAccount;
-    if (normalized && !isAdminAccount(activeAccount)) return;
-    set({
-      viewAsUserId: normalized,
-      selectedAgentId: null,
-      agents: [],
-      draftPreviews: {},
-      loading: true,
-    });
-    if (!normalized) {
-      get().hydrateFromCache();
-    }
-    await get().loadAgents();
-  },
-
   replaceAgents: (agents) => {
-    if (get().viewAsUserId) return;
     const cache = useSessionStore.getState().cache;
     set((s) => {
       const rememberedId = cache?.readLastSelectedAgentId() ?? null;
@@ -583,7 +526,6 @@ export const useRosterStore = create<RosterState>((set, get) => ({
   },
 
   upsertAgent: (agent) => {
-    if (get().viewAsUserId) return;
     set((s) => {
       const cleanAgent = sanitizeViewedAgent(
         agent,

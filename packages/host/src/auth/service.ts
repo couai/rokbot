@@ -566,18 +566,11 @@ export class AuthService {
     this.db.db.prepare('DELETE FROM admin_sessions WHERE id = ?').run(sha256Hex(sessionId));
   }
 
-  assertAgentAccess(
-    auth: AuthContext,
-    agentId: string,
-    opts?: { allowAdminCrossTenant?: boolean; viewAsUserId?: string },
-  ) {
+  assertAgentAccess(auth: AuthContext, agentId: string) {
     if (!AGENT_ID_RE.test(agentId)) {
       throw new HttpError(400, `invalid agent id: ${agentId}`);
     }
-    const rec = this.db.canUserAccessAgent(auth.user.id, auth.user.role, agentId, {
-      includeAllForAdmin: opts?.allowAdminCrossTenant,
-      viewAsUserId: opts?.viewAsUserId,
-    });
+    const rec = this.db.canUserAccessAgent(auth.user.id, auth.user.role, agentId);
     if (!rec) {
       throw new HttpError(404, 'agent not found');
     }

@@ -662,25 +662,6 @@ export async function handleLocalRoute(
     return true;
   }
 
-  /* ---------------------- Admin Tenant Directory (Read-Only Switcher) ---------------------- */
-  if (pathname === '/local/admin/tenants' && method === 'GET') {
-    if (auth.user.role !== 'admin') throw forbidden('admin role required');
-    const counts = new Map<string, number>();
-    const countRows = deps.db.db
-      .prepare('SELECT owner_user_id, COUNT(*) AS cnt FROM agents GROUP BY owner_user_id')
-      .all() as Array<{ owner_user_id: string; cnt: number }>;
-    for (const r of countRows) counts.set(r.owner_user_id, Number(r.cnt));
-    const tenants = deps.db.listUsers().map((u) => ({
-      id: u.id,
-      username: u.username,
-      displayName: u.displayName,
-      role: u.role,
-      botCount: counts.get(u.id) ?? 0,
-    }));
-    sendJson(res, 200, { ok: true, tenants });
-    return true;
-  }
-
   /* ---------------------------- 2-6. Model ---------------------------- */
   if (pathname === '/local/model/summary' && method === 'GET') {
     const canEditDefaultRoute = auth.user.role === 'admin' || auth.hasAdminStepUp;
@@ -3885,7 +3866,7 @@ export async function handleLocalRoute(
         deps.auth.assertAgentAccess(auth, agentId);
         sendJson(res, 200, { ok: true, automations: deps.scheduler.listForAgent(agentId) });
       } else {
-        sendJson(res, 200, { ok: true, automations: deps.scheduler.listAll(auth.user.role === 'admin' ? undefined : auth.user.id) });
+        sendJson(res, 200, { ok: true, automations: deps.scheduler.listAll(auth.user.id) });
       }
       return true;
     }

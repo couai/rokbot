@@ -1137,33 +1137,15 @@ export class HostDatabase {
     return rows.map((r) => this.mapAgentRecord(r));
   }
 
-  listAgentRecordsForUser(
-    userId: string,
-    role: UserRole,
-    opts?: { includeAllForAdmin?: boolean; viewAsUserId?: string },
-  ): AgentRecord[] {
-    if (role === 'admin' && opts?.viewAsUserId) {
-      return this.listOwnedAgentRecords(opts.viewAsUserId);
-    }
-    if (role === 'admin' && opts?.includeAllForAdmin) {
-      return this.listAllAgentRecords();
-    }
-    // Data-plane default: BOTH admin and member see ONLY their own Bots.
+  listAgentRecordsForUser(userId: string, _role: UserRole): AgentRecord[] {
+    // Strictly owner-scoped: even admins cannot read other users' Bots.
     return this.listOwnedAgentRecords(userId);
   }
 
-  canUserAccessAgent(
-    userId: string,
-    role: UserRole,
-    agentId: string,
-    opts?: { includeAllForAdmin?: boolean; viewAsUserId?: string },
-  ): AgentRecord | null {
+  canUserAccessAgent(userId: string, _role: UserRole, agentId: string): AgentRecord | null {
     const rec = this.getAgentRecord(agentId);
     if (!rec) return null;
-    if (rec.ownerUserId === userId) return rec;
-    if (role === 'admin' && opts?.viewAsUserId && rec.ownerUserId === opts.viewAsUserId) return rec;
-    if (role === 'admin' && opts?.includeAllForAdmin) return rec;
-    return null;
+    return rec.ownerUserId === userId ? rec : null;
   }
 
   insertAgent(rec: AgentRecord, memberIds: string[] = []): void {

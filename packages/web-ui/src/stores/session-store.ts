@@ -426,8 +426,6 @@ export function resetWorkspaceForAccountSwitch(opts?: {
     selectedAgentId: null,
     draftPreviews: {},
     sidebarFilter: '',
-    viewAsUserId: null,
-    adminTenants: [],
   });
 
   useChatStore.setState({

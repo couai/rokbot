@@ -105,15 +105,6 @@ export const ChatPane: React.FC<{ isCompact?: boolean }> = ({ isCompact = false 
   const selectedAgentId = useRosterStore((s) => s.selectedAgentId);
   const selectAgent = useRosterStore((s) => s.selectAgent);
   const loadAgents = useRosterStore((s) => s.loadAgents);
-  const viewAsUserId = useRosterStore((s) => s.viewAsUserId);
-  const adminTenants = useRosterStore((s) => s.adminTenants);
-  const setViewAsUserId = useRosterStore((s) => s.setViewAsUserId);
-  const isReadOnlyTenant = Boolean(viewAsUserId);
-  const inspectedTenantLabel = useMemo(() => {
-    if (!viewAsUserId) return '';
-    const t = adminTenants.find((x) => x.id === viewAsUserId);
-    return t ? `${t.displayName || t.username} (@${t.username})` : viewAsUserId;
-  }, [viewAsUserId, adminTenants]);
 
   const openChat = useChatStore((s) => s.openChat);
   const refreshTail = useChatStore((s) => s.refreshTail);
@@ -1282,30 +1273,6 @@ export const ChatPane: React.FC<{ isCompact?: boolean }> = ({ isCompact = false 
         </div>
       )}
 
-      {/* Admin Read-Only Tenant Inspection Banner */}
-      {isReadOnlyTenant && (
-        <div
-          data-testid="chat-readonly-tenant-banner"
-          className="mt-[56px] mx-auto w-[calc(100%-32px)] sm:w-[calc(100%-48px)] max-w-[752px] px-3.5 py-2 rounded-[14px] bg-amber-500/12 border border-amber-500/35 flex items-center justify-between gap-2.5 text-[12.5px] shrink-0 z-10"
-        >
-          <span className="truncate font-medium text-amber-800 dark:text-amber-200">
-            {bi(
-              `正在只读查看 ${inspectedTenantLabel} 的 Bot · 不可发送消息或修改`,
-              `Read-only inspection of ${inspectedTenantLabel}'s Bot · mutations disabled`,
-              lang,
-            )}
-          </span>
-          <button
-            type="button"
-            data-testid="chat-readonly-exit-btn"
-            onClick={() => void setViewAsUserId(null)}
-            className="h-7 px-2.5 rounded-full bg-[var(--rok-bg-card)] border border-[var(--rok-border)] text-[11.5px] font-semibold cursor-pointer shrink-0"
-          >
-            {bi('返回我的 Bot', 'Back to my Bots', lang)}
-          </button>
-        </div>
-      )}
-
       {/* Join Voice Call nudge banner (deduplicated against active call) */}
       {voiceCallNudge &&
         !(voiceCallAgentId === voiceCallNudge.agentId && voiceCallPhase !== 'idle') && (
@@ -1452,13 +1419,6 @@ export const ChatPane: React.FC<{ isCompact?: boolean }> = ({ isCompact = false 
               <span>{bi('删除', 'Delete', lang)}</span>
             </button>
           </div>
-        </div>
-      ) : isReadOnlyTenant ? (
-        <div
-          data-testid="chat-readonly-composer-notice"
-          className="px-4 py-3 text-center text-[12.5px] text-[var(--rok-text-muted)] border-t border-[var(--rok-border-subtle)] bg-[var(--rok-bg-paper)]"
-        >
-          {bi('只读查看模式下已禁用发送与修改操作', 'Sending and edits are disabled in read-only inspection mode', lang)}
         </div>
       ) : (
         <Composer agent={agent} />

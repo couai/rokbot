@@ -1815,7 +1815,7 @@ export async function handleAdminApi(
 
   if (sub === '/overview' && method === 'GET') {
     const tz = url.searchParams.get('timeZone') || 'UTC';
-    const agents = deps.db.listAllAgentRecords().map((r) => deps.db.toAgentSummary(r, true));
+    const agents = deps.db.listOwnedAgentRecords(auth.user.id).map((r) => deps.db.toAgentSummary(r, true));
     const usage = buildUsageOverview(
       deps.db,
       auth.user.id,
@@ -1864,7 +1864,7 @@ export async function handleAdminApi(
       deps.db.db.prepare('SELECT COUNT(*) AS c FROM security_audit_logs').get() as { c: number } | undefined
     )?.c ?? 0;
     const skillsCount = (deps.db.db.prepare('SELECT COUNT(*) AS c FROM skills').get() as { c: number } | undefined)?.c ?? 0;
-    const automationsCount = deps.scheduler.listAll().length;
+    const automationsCount = deps.scheduler.listAll(auth.user.id).length;
     const hostSettings = deps.db.getHostSettings(auth.user.id);
     const webhooksCount = (
       deps.db.db.prepare('SELECT COUNT(*) AS c FROM webhooks').get() as { c: number } | undefined
@@ -2025,7 +2025,7 @@ export async function handleAdminApi(
       .getJsonScope<Record<string, unknown>[]>(`proactive_history:${auth.user.id}`, [])
       .slice(0, 50);
     const botConfigs: Record<string, unknown> = {};
-    for (const ag of deps.db.listAllAgentRecords()) {
+    for (const ag of deps.db.listOwnedAgentRecords(auth.user.id)) {
       const cfg = readProactiveBotRow(deps.db, ag.id);
       if (cfg) botConfigs[ag.id] = cfg;
     }
@@ -2116,12 +2116,13 @@ export async function handleAdminApi(
       if (incomingRaw.bots && typeof incomingRaw.bots === 'object') {
         for (const [botId, botCfg] of Object.entries(incomingRaw.bots as Record<string, unknown>)) {
           if (!botCfg || typeof botCfg !== 'object') continue;
-          if (!deps.db.getAgentRecord(botId)) continue;
+          const ag = deps.db.getAgentRecord(botId);
+          if (!ag || ag.ownerUserId !== auth.user.id) continue;
           upsertProactiveBotRow(deps.db, botId, botCfg as Record<string, unknown>);
         }
       }
     }
-    const agents = deps.db.listAllAgentRecords();
+    const agents = deps.db.listOwnedAgentRecords(auth.user.id);
     const botsMap: Record<string, Record<string, unknown>> = {};
     for (const ag of agents) {
       const cfg = readProactiveBotRow(deps.db, ag.id);
@@ -2171,17 +2172,24 @@ export async function handleAdminApi(
   if (sub === '/skills' && (method === 'GET' || method === 'POST')) {
     if (method === 'GET') {
       const agentId = url.searchParams.get('agentId');
-      const rows = agentId
-        ? (deps.db.db
-            .prepare('SELECT * FROM skills WHERE agent_id = ? OR agent_id IS NULL ORDER BY updated_at_ms DESC')
-            .all(agentId) as Record<string, unknown>[])
-        : (deps.db.db.prepare('SELECT * FROM skills ORDER BY updated_at_ms DESC').all() as Record<string, unknown>[]);
+      if (agentId) {
+        deps.auth.assertAgentAccess(auth, agentId);
+        const rows = deps.db.db
+          .prepare('SELECT * FROM skills WHERE agent_id = ? OR agent_id IS NULL ORDER BY updated_at_ms DESC')
+          .all(agentId) as Record<string, unknown>[];
+        sendJson(res, 200, { ok: true, skills: rows.map(mapAdminSkillRow) });
+        return true;
+      }
+      const ownedAgentIds = new Set(deps.db.listOwnedAgentRecords(auth.user.id).map((a) => a.id));
+      const rows = (
+        deps.db.db.prepare('SELECT * FROM skills ORDER BY updated_at_ms DESC').all() as Record<string, unknown>[]
+      ).filter((r) => r.agent_id == null || ownedAgentIds.has(String(r.agent_id)));
       sendJson(res, 200, { ok: true, skills: rows.map(mapAdminSkillRow) });
       return true;
     }
     const body = (await readJson(req, 256 * 1024)) as Record<string, unknown>;
     const agentId = typeof body.agentId === 'string' && body.agentId.trim() ? body.agentId.trim() : null;
-    if (agentId && !deps.db.getAgentRecord(agentId)) throw notFound(`agent not found: ${agentId}`);
+    if (agentId) deps.auth.assertAgentAccess(auth, agentId);
     const id = uuid();
     const now = Date.now();
     const name = String(body.name ?? 'Skill').trim() || 'Skill';
@@ -2247,6 +2255,7 @@ export async function handleAdminApi(
     const skillId = decodeURIComponent(skillItemMatch[1]!);
     const row = deps.db.db.prepare('SELECT * FROM skills WHERE id = ?').get(skillId) as Record<string, unknown> | undefined;
     if (!row) throw notFound(`skill not found: ${skillId}`);
+    if (row.agent_id != null) deps.auth.assertAgentAccess(auth, String(row.agent_id));
     if (method === 'GET') {
       sendJson(res, 200, { ok: true, skill: mapAdminSkillRow(row) });
       return true;
@@ -2272,7 +2281,7 @@ export async function handleAdminApi(
             : row.agent_id
               ? String(row.agent_id)
               : null;
-      if (nextAgentId && !deps.db.getAgentRecord(nextAgentId)) throw notFound(`agent not found: ${nextAgentId}`);
+      if (nextAgentId) deps.auth.assertAgentAccess(auth, nextAgentId);
       const nextName = typeof body.name === 'string' ? body.name.trim() || String(row.name) : String(row.name);
       const nextDesc = typeof body.description === 'string' ? body.description : String(row.description ?? '');
       const nextContent =
@@ -2320,13 +2329,17 @@ export async function handleAdminApi(
   if (sub === '/automations' && (method === 'GET' || method === 'POST')) {
     if (method === 'GET') {
       const agentId = url.searchParams.get('agentId');
-      const automations = agentId ? deps.scheduler.listForAgent(agentId) : deps.scheduler.listAll();
-      sendJson(res, 200, { ok: true, automations });
+      if (agentId) {
+        deps.auth.assertAgentAccess(auth, agentId);
+        sendJson(res, 200, { ok: true, automations: deps.scheduler.listForAgent(agentId) });
+        return true;
+      }
+      sendJson(res, 200, { ok: true, automations: deps.scheduler.listAll(auth.user.id) });
       return true;
     }
     const body = (await readJson(req, 64 * 1024)) as Record<string, unknown>;
     const agentId = String(body.agentId ?? 'main').trim() || 'main';
-    if (!deps.db.getAgentRecord(agentId)) throw notFound(`agent not found: ${agentId}`);
+    deps.auth.assertAgentAccess(auth, agentId);
     const name = String(body.name ?? '').trim() || 'Routine';
     const rawSchedule =
       body.schedule && typeof body.schedule === 'object' && !Array.isArray(body.schedule)
@@ -2390,6 +2403,7 @@ export async function handleAdminApi(
       | { agent_id: string }
       | undefined;
     if (!autoRow) throw notFound(`automation not found: ${autoId}`);
+    deps.auth.assertAgentAccess(auth, autoRow.agent_id);
     if (autoSub === '/runs' && method === 'GET') {
       sendJson(
         res,
@@ -4077,7 +4091,7 @@ export async function handleAdminApi(
   const agentPermMatch = /^\/agents\/([^/]+)\/tool-permissions$/.exec(sub);
   if (agentPermMatch) {
     const agentId = decodeURIComponent(agentPermMatch[1]!);
-    if (!deps.db.getAgentRecord(agentId)) throw notFound(`agent not found: ${agentId}`);
+    deps.auth.assertAgentAccess(auth, agentId);
     if (method === 'GET') {
       sendJson(res, 200, deps.connectors.getBotToolPermissions(agentId));
       return true;
@@ -5713,6 +5727,7 @@ export async function handleAdminApi(
   const botBoxMatch = /^\/(?:bots|agents)\/([^/]+)\/box$/.exec(sub);
   if (botBoxMatch) {
     const botId = decodeURIComponent(botBoxMatch[1]!);
+    deps.auth.assertAgentAccess(auth, botId);
     if (method === 'GET') {
       sendJson(res, 200, {
         ok: true,
@@ -5799,9 +5814,12 @@ export async function handleAdminApi(
   }
 
   if (sub === '/webhooks' && method === 'GET') {
-    const rows = deps.db.db
-      .prepare('SELECT id, agent_id, automation_id, name, direction, target_url, events_json, enabled, last_delivery_at_ms, last_status, created_at_ms FROM webhooks ORDER BY created_at_ms DESC')
-      .all();
+    const ownedAgentIds = new Set(deps.db.listOwnedAgentRecords(auth.user.id).map((a) => a.id));
+    const rows = (
+      deps.db.db
+        .prepare('SELECT id, agent_id, automation_id, name, direction, target_url, events_json, enabled, last_delivery_at_ms, last_status, created_at_ms FROM webhooks ORDER BY created_at_ms DESC')
+        .all() as Record<string, unknown>[]
+    ).filter((w) => w.agent_id == null || ownedAgentIds.has(String(w.agent_id)));
     sendJson(res, 200, { ok: true, webhooks: rows });
     return true;
   }
@@ -5813,6 +5831,7 @@ export async function handleAdminApi(
     const name = String(body.name ?? 'Webhook');
     const targetUrl = String(body.targetUrl ?? '');
     const agentId = typeof body.agentId === 'string' && body.agentId ? body.agentId : null;
+    if (agentId) deps.auth.assertAgentAccess(auth, agentId);
     const direction =
       body.direction === 'outbound' || body.direction === 'inbound' || body.direction === 'both'
         ? body.direction
@@ -5832,8 +5851,11 @@ export async function handleAdminApi(
   const webhookLogsMatch = /^\/webhooks\/([^/]+)\/logs$/.exec(sub);
   if (webhookLogsMatch && method === 'GET') {
     const webhookId = decodeURIComponent(webhookLogsMatch[1]!);
-    const hook = deps.db.db.prepare('SELECT id FROM webhooks WHERE id = ?').get(webhookId);
+    const hook = deps.db.db.prepare('SELECT id, agent_id FROM webhooks WHERE id = ?').get(webhookId) as
+      | { id: string; agent_id?: string | null }
+      | undefined;
     if (!hook) throw notFound(`webhook not found: ${webhookId}`);
+    if (hook.agent_id != null) deps.auth.assertAgentAccess(auth, String(hook.agent_id));
     const rows = deps.db.db
       .prepare('SELECT * FROM webhook_deliveries WHERE webhook_id = ? ORDER BY received_at_ms DESC LIMIT 100')
       .all(webhookId) as Record<string, unknown>[];
@@ -5862,6 +5884,7 @@ export async function handleAdminApi(
       | Record<string, unknown>
       | undefined;
     if (!hook) throw notFound(`webhook not found: ${webhookId}`);
+    if (hook.agent_id != null) deps.auth.assertAgentAccess(auth, String(hook.agent_id));
     if (hook.target_url) {
       const hookOwnerId = hook.owner_user_id
         ? String(hook.owner_user_id)
@@ -5907,6 +5930,7 @@ export async function handleAdminApi(
       const body = (await readJson(req, 32 * 1024)) as Record<string, unknown>;
       const cur = deps.db.db.prepare('SELECT * FROM webhooks WHERE id = ?').get(webhookId) as Record<string, unknown> | undefined;
       if (!cur) throw notFound(`webhook not found: ${webhookId}`);
+      if (cur.agent_id != null) deps.auth.assertAgentAccess(auth, String(cur.agent_id));
       deps.db.db
         .prepare('UPDATE webhooks SET name = ?, target_url = ?, enabled = ? WHERE id = ?')
         .run(
@@ -5919,8 +5943,12 @@ export async function handleAdminApi(
       return true;
     }
     if (method === 'DELETE') {
-      const resDel = deps.db.db.prepare('DELETE FROM webhooks WHERE id = ?').run(webhookId);
-      if (resDel.changes === 0) throw notFound(`webhook not found: ${webhookId}`);
+      const cur = deps.db.db.prepare('SELECT id, agent_id FROM webhooks WHERE id = ?').get(webhookId) as
+        | { id: string; agent_id?: string | null }
+        | undefined;
+      if (!cur) throw notFound(`webhook not found: ${webhookId}`);
+      if (cur.agent_id != null) deps.auth.assertAgentAccess(auth, String(cur.agent_id));
+      deps.db.db.prepare('DELETE FROM webhooks WHERE id = ?').run(webhookId);
       sendJson(res, 200, { ok: true, id: webhookId });
       return true;
     }
@@ -6061,7 +6089,7 @@ export async function handleAdminApi(
   }
 
   if (sub === '/agents' && method === 'GET') {
-    const recs = deps.db.listAllAgentRecords();
+    const recs = deps.db.listOwnedAgentRecords(auth.user.id);
     sendJson(res, 200, { ok: true, agents: recs.map((r) => deps.db.toAgentSummary(r, true)) });
     return true;
   }
@@ -6069,8 +6097,7 @@ export async function handleAdminApi(
   const adminVncTicketMatch = /^\/agents\/([^/]+)\/vnc-ticket$/.exec(sub);
   if (adminVncTicketMatch && method === 'POST') {
     const agentId = decodeURIComponent(adminVncTicketMatch[1]!);
-    const ag = deps.db.getAgentRecord(agentId);
-    if (!ag) throw notFound(`agent not found: ${agentId}`);
+    const ag = deps.auth.assertAgentAccess(auth, agentId);
     const body = (await readJson(req, 16 * 1024).catch(() => ({}))) as Record<string, unknown>;
     const slot: 'desktop' | 'fork' = body.slot === 'fork' ? 'fork' : 'desktop';
     const boxRow = deps.db.db.prepare('SELECT vnc_token FROM boxes WHERE agent_id = ?').get(agentId) as

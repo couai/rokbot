@@ -284,22 +284,7 @@ export const Sidebar: React.FC<{ isCompact?: boolean }> = ({ isCompact = false }
   const togglePin = useRosterStore((s) => s.togglePin);
   const loadAgents = useRosterStore((s) => s.loadAgents);
   const deleteAgents = useRosterStore((s) => s.deleteAgents);
-  const viewAsUserId = useRosterStore((s) => s.viewAsUserId);
-  const adminTenants = useRosterStore((s) => s.adminTenants);
-  const loadAdminTenants = useRosterStore((s) => s.loadAdminTenants);
-  const setViewAsUserId = useRosterStore((s) => s.setViewAsUserId);
   const isAdmin = isAdminAccount(activeAccount);
-  const isReadOnlyTenant = Boolean(viewAsUserId);
-  const inspectedTenant = useMemo(
-    () => (viewAsUserId ? adminTenants.find((t) => t.id === viewAsUserId) ?? null : null),
-    [viewAsUserId, adminTenants],
-  );
-
-  useEffect(() => {
-    if (isAdmin) {
-      void loadAdminTenants();
-    }
-  }, [isAdmin, activeAccount?.id, loadAdminTenants]);
 
   const openSettings = useUiStore((s) => s.openSettings);
   const setChangelogOpen = useUiStore((s) => s.setChangelogOpen);
@@ -1125,11 +1110,6 @@ export const Sidebar: React.FC<{ isCompact?: boolean }> = ({ isCompact = false }
             <span className="text-[13.5px] font-normal truncate text-[#141416] dark:text-[#F3F4F6]">
               {agent.name}
             </span>
-            {isReadOnlyTenant && (agent.ownerDisplayName || agent.ownerUsername) && (
-              <span className="px-1.5 py-0.2 rounded-full bg-[var(--rok-bg-surface-2)] text-[9.5px] font-medium text-[var(--rok-text-muted)] shrink-0 max-w-[76px] truncate">
-                {agent.ownerDisplayName || agent.ownerUsername}
-              </span>
-            )}
           </div>
           <p className="text-[12px] text-[#5A5E66] dark:text-[#A4A8B2] truncate mt-0.5">
             {preview.prefix && (
@@ -1587,49 +1567,6 @@ export const Sidebar: React.FC<{ isCompact?: boolean }> = ({ isCompact = false }
         </div>
       )}
 
-      {/* Admin Read-Only Tenant Switcher */}
-      {isAdmin && adminTenants.length > 1 && (
-        <div className="mx-3 mb-2 space-y-1.5">
-          <select
-            data-testid="admin-tenant-switcher"
-            aria-label={bi('切换查看租户 Bot', 'Inspect tenant bots', lang)}
-            value={viewAsUserId ?? ''}
-            onChange={(e) => void setViewAsUserId(e.target.value || null)}
-            className="w-full h-8 px-2.5 rounded-[10px] bg-[var(--rok-bg-surface-2)] border border-[var(--rok-border-subtle)] text-[12px] font-medium text-[var(--rok-text-primary)] outline-none cursor-pointer"
-          >
-            <option value="">{bi('我的 Bot', 'My Bots', lang)}</option>
-            {adminTenants
-              .filter((t) => t.id !== activeAccount?.user?.id)
-              .map((t) => (
-                <option key={t.id} value={t.id}>
-                  {`${t.displayName || t.username} (@${t.username}) · ${t.botCount}`}
-                </option>
-              ))}
-          </select>
-          {isReadOnlyTenant && (
-            <div
-              data-testid="readonly-tenant-banner"
-              className="px-2.5 py-1.5 rounded-[10px] bg-amber-500/12 border border-amber-500/30 text-[11px] flex items-center justify-between gap-2"
-            >
-              <span className="truncate font-medium text-amber-700 dark:text-amber-300">
-                {bi(
-                  `只读查看：${inspectedTenant?.displayName || inspectedTenant?.username || viewAsUserId}`,
-                  `Read-only: ${inspectedTenant?.displayName || inspectedTenant?.username || viewAsUserId}`,
-                  lang,
-                )}
-              </span>
-              <button
-                type="button"
-                onClick={() => void setViewAsUserId(null)}
-                className="font-semibold underline shrink-0 cursor-pointer text-[var(--rok-text-primary)]"
-              >
-                {bi('返回', 'Back', lang)}
-              </button>
-            </div>
-          )}
-        </div>
-      )}
-
       {/* Offline / needsModel banners */}
       {(offline || snapshotStale) && (
         <div
@@ -1680,7 +1617,7 @@ export const Sidebar: React.FC<{ isCompact?: boolean }> = ({ isCompact = false }
                 ? bi('没有匹配的会话', 'No matching chats', lang)
                 : bi('还没有 Bot', 'No Bots yet', lang)}
             </p>
-            {!sidebarFilter && !isReadOnlyTenant && (
+            {!sidebarFilter && (
               <button
                 type="button"
                 onClick={() => setNewBotOpen(true)}

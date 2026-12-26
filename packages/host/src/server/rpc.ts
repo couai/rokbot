@@ -331,41 +331,26 @@ export class RpcRouter {
     switch (method) {
       /* ---------------------- Roster & Agents ---------------------- */
       case 'listAgents': {
-        const viewAsUserId = optStr(args, 'viewAsUserId', method)?.trim() || undefined;
-        if (viewAsUserId && auth.user.role !== 'admin') {
-          throw forbidden(`${method}: viewAsUserId requires admin role`);
+        if (optStr(args, 'viewAsUserId', method)?.trim()) {
+          throw forbidden(`${method}: cross-tenant bot inspection is disabled to protect user privacy`);
         }
-        const recs = this.deps.db.listAgentRecordsForUser(
-          auth.user.id,
-          auth.user.role,
-          viewAsUserId ? { viewAsUserId } : undefined,
-        );
+        const recs = this.deps.db.listAgentRecordsForUser(auth.user.id, auth.user.role);
         return recs.map((r) => this.deps.db.toAgentSummary(r, slim));
       }
 
       case 'countAgents': {
-        const viewAsUserId = optStr(args, 'viewAsUserId', method)?.trim() || undefined;
-        if (viewAsUserId && auth.user.role !== 'admin') {
-          throw forbidden(`${method}: viewAsUserId requires admin role`);
+        if (optStr(args, 'viewAsUserId', method)?.trim()) {
+          throw forbidden(`${method}: cross-tenant bot inspection is disabled to protect user privacy`);
         }
-        return this.deps.db.listAgentRecordsForUser(
-          auth.user.id,
-          auth.user.role,
-          viewAsUserId ? { viewAsUserId } : undefined,
-        ).length;
+        return this.deps.db.listAgentRecordsForUser(auth.user.id, auth.user.role).length;
       }
 
       case 'getAgent': {
         const id = str(args, 'id', method, { min: 1 });
-        const viewAsUserId = optStr(args, 'viewAsUserId', method)?.trim() || undefined;
-        if (viewAsUserId && auth.user.role !== 'admin') {
-          throw forbidden(`${method}: viewAsUserId requires admin role`);
+        if (optStr(args, 'viewAsUserId', method)?.trim()) {
+          throw forbidden(`${method}: cross-tenant bot inspection is disabled to protect user privacy`);
         }
-        const rec = this.deps.auth.assertAgentAccess(
-          auth,
-          id,
-          viewAsUserId ? { viewAsUserId } : undefined,
-        );
+        const rec = this.deps.auth.assertAgentAccess(auth, id);
         return this.deps.db.toAgentSummary(rec, slim);
       }
 
@@ -940,16 +925,10 @@ export class RpcRouter {
       case 'getAgentTranscriptPage':
       case 'openAgentTail': {
         const id = str(args, 'id', method, { min: 1 });
-        const viewAsUserId =
-          method !== 'openAgentTail' ? (optStr(args, 'viewAsUserId', method)?.trim() || undefined) : undefined;
-        if (viewAsUserId && auth.user.role !== 'admin') {
-          throw forbidden(`${method}: viewAsUserId requires admin role`);
+        if (optStr(args, 'viewAsUserId', method)?.trim()) {
+          throw forbidden(`${method}: cross-tenant bot inspection is disabled to protect user privacy`);
         }
-        const rec = this.deps.auth.assertAgentAccess(
-          auth,
-          id,
-          viewAsUserId ? { viewAsUserId } : undefined,
-        );
+        const rec = this.deps.auth.assertAgentAccess(auth, id);
         const beforeSeq = optNum(args, 'beforeSeq', method);
         const limit = optNum(args, 'limit', method) ?? 500;
         if (method === 'openAgentTail') {
@@ -982,18 +961,10 @@ export class RpcRouter {
       case 'openAgentWindowed':
       case 'getAgentTranscriptWindow': {
         const id = str(args, 'id', method, { min: 1 });
-        const viewAsUserId =
-          method === 'getAgentTranscriptWindow'
-            ? (optStr(args, 'viewAsUserId', method)?.trim() || undefined)
-            : undefined;
-        if (viewAsUserId && auth.user.role !== 'admin') {
-          throw forbidden(`${method}: viewAsUserId requires admin role`);
+        if (optStr(args, 'viewAsUserId', method)?.trim()) {
+          throw forbidden(`${method}: cross-tenant bot inspection is disabled to protect user privacy`);
         }
-        this.deps.auth.assertAgentAccess(
-          auth,
-          id,
-          viewAsUserId ? { viewAsUserId } : undefined,
-        );
+        this.deps.auth.assertAgentAccess(auth, id);
         const beforeSeq = optNum(args, 'beforeSeq', method);
         const cap = isMobileClient(req, auth) ? 80 : 120;
         const reqLimit = optNum(args, 'limit', method);
@@ -2049,7 +2020,7 @@ export class RpcRouter {
       }
 
       case 'listAllAutomations': {
-        return this.deps.scheduler.listAll(auth.user.role === 'admin' ? undefined : auth.user.id);
+        return this.deps.scheduler.listAll(auth.user.id);
       }
 
       case 'createAgentAutomation': {
@@ -2963,14 +2934,12 @@ export class RpcRouter {
       };
     }
 
-    const viewAsUserId = optStr(args, 'viewAsUserId', method)?.trim() || undefined;
-    if (viewAsUserId && auth.user.role !== 'admin') {
-      throw forbidden(`${method}: viewAsUserId requires admin role`);
+    if (optStr(args, 'viewAsUserId', method)?.trim()) {
+      throw forbidden(`${method}: cross-tenant bot inspection is disabled to protect user privacy`);
     }
-    const readScope = viewAsUserId ? { viewAsUserId } : undefined;
     const agents = agentId
-      ? [this.deps.auth.assertAgentAccess(auth, agentId, readScope)]
-      : this.deps.db.listAgentRecordsForUser(auth.user.id, auth.user.role, readScope);
+      ? [this.deps.auth.assertAgentAccess(auth, agentId)]
+      : this.deps.db.listAgentRecordsForUser(auth.user.id, auth.user.role);
 
     const lowerQ = query.toLowerCase();
     const bots = includeBots
