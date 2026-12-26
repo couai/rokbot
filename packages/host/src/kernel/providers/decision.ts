@@ -1,14 +1,15 @@
 /**
  * Unified DecisionProvider abstraction for dedicated decision, guardrail,
- * moderation, and fast classifier models (Google `:createDecision`,
- * OpenAI `/v1/moderations`, and generic single-label chat classifier fallback).
+ * moderation, rerank, and fast classifier models (Google `:createDecision`,
+ * OpenAI `/v1/moderations`, Cohere/Jina/SiliconFlow `/rerank`, and generic
+ * single-label chat classifier fallback).
  */
 
 import { classifyModelModality } from '../model-catalog.js';
 import { joinUrl } from './sse-lines.js';
 import { ProviderError, type FetchLike, type LlmProvider } from './types.js';
 
-export type DecisionProviderKind = 'google-decision' | 'openai-moderation' | 'chat-classifier';
+export type DecisionProviderKind = 'google-decision' | 'openai-moderation' | 'rerank' | 'chat-classifier';
 
 export interface DecisionRequest {
   instruction?: string;
@@ -100,7 +101,14 @@ export function matchDecisionLabel(rawText: string, candidates?: readonly string
  * Normalizes a Google Gemini API base URL (including OpenAI-compat `/v1beta/openai`)
  * to the native `:createDecision` endpoint.
  */
-export function resolveGoogleDecisionUrl(baseUrl: string, model: string): string {
+export function resolveGoogleDecisionUrl(baseUrl: string, model: string, endpointUrl?: string): string {
+  const override = endpointUrl?.trim();
+  if (override && !/\/(?:rerank|moderations)(?:$|\?)/i.test(override)) {
+    if (override.toLowerCase().includes(':createdecision')) {
+      return override;
+    }
+    baseUrl = override;
+  }
   let norm = baseUrl.trim().replace(/\/+$/, '');
   norm = norm.replace(/\/chat\/completions$/i, '').replace(/\/responses$/i, '');
   norm = norm.replace(/\/openai$/i, '').replace(/\/+$/, '');
@@ -111,24 +119,64 @@ export function resolveGoogleDecisionUrl(baseUrl: string, model: string): string
   return `${norm}/models/${encodeURIComponent(cleanModel)}:createDecision`;
 }
 
+/**
+ * Normalizes a base URL or explicit endpoint override to a `/rerank` endpoint
+ * (Cohere v2, Jina AI, SiliconFlow, vLLM, or compatible rerank servers).
+ */
+export function resolveRerankUrl(baseUrl: string, endpointUrl?: string): string {
+  const override = endpointUrl?.trim();
+  if (override && !/\/moderations(?:$|\?)|:createdecision/i.test(override)) return override;
+  const normBase = baseUrl
+    .trim()
+    .replace(/\/+$/, '')
+    .replace(/\/chat\/completions$/i, '')
+    .replace(/\/responses$/i, '');
+  if (/\/rerank$/i.test(normBase)) return normBase;
+  return joinUrl(normBase, '/rerank');
+}
+
 export function detectDecisionProviderKind(
-  cfg: { apiFormat?: string; baseUrl?: string; oauthProviderId?: string },
+  cfg: {
+    apiFormat?: string;
+    baseUrl?: string;
+    oauthProviderId?: string;
+    extraEndpoints?: Record<string, string>;
+  },
   modelId: string,
   hints?: { supportedGenerationMethods?: string[] },
 ): DecisionProviderKind {
+  // 1) Explicit model-ID / capability matches win over provider-level URL hints.
   if (/(?:^|\/)(?:omni-moderation|text-moderation)/i.test(modelId)) {
     return 'openai-moderation';
   }
   const hasCreateDecision = (hints?.supportedGenerationMethods ?? []).some(
     (m) => m.trim().toLowerCase() === 'createdecision',
   );
+  if (/(?:^|\/)gemini-decision/i.test(modelId) || hasCreateDecision) {
+    return 'google-decision';
+  }
+  if (/(?:^|\/|-)rerank/i.test(modelId)) {
+    return 'rerank';
+  }
+
+  // 2) Provider-level extraEndpoints.decision / baseUrl heuristics for generic model IDs.
+  const customDecisionEp = (cfg.extraEndpoints?.decision ?? '').toLowerCase();
   if (
-    /(?:^|\/)gemini-decision/i.test(modelId) ||
-    hasCreateDecision ||
+    customDecisionEp.includes('/rerank') ||
+    (classifyModelModality(modelId) === 'decision' &&
+      /api\.cohere\.com|api\.jina\.ai/i.test(cfg.baseUrl ?? ''))
+  ) {
+    return 'rerank';
+  }
+  if (
+    customDecisionEp.includes(':createdecision') ||
     ((cfg.baseUrl ?? '').toLowerCase().includes('generativelanguage.googleapis.com') &&
       classifyModelModality(modelId) === 'decision')
   ) {
     return 'google-decision';
+  }
+  if (customDecisionEp.includes('/moderations')) {
+    return 'openai-moderation';
   }
   return 'chat-classifier';
 }
@@ -247,11 +295,12 @@ export function createGoogleDecisionProvider(
     apiKey?: string;
     authMode?: 'api-key' | 'oauth';
     headers?: Record<string, string>;
+    endpointUrl?: string;
   },
   fetchImpl?: FetchLike,
 ): DecisionProvider {
   const fetchFn = fetchImpl ?? (globalThis.fetch as FetchLike);
-  const url = resolveGoogleDecisionUrl(cfg.baseUrl, cfg.model);
+  const url = resolveGoogleDecisionUrl(cfg.baseUrl, cfg.model, cfg.endpointUrl);
 
   return {
     id: cfg.id,
@@ -321,6 +370,7 @@ export function createOpenAiModerationProvider(
     baseUrl: string;
     apiKey?: string;
     headers?: Record<string, string>;
+    endpointUrl?: string;
   },
   fetchImpl?: FetchLike,
 ): DecisionProvider {
@@ -330,7 +380,11 @@ export function createOpenAiModerationProvider(
     .replace(/\/+$/, '')
     .replace(/\/chat\/completions$/i, '')
     .replace(/\/responses$/i, '');
-  const url = joinUrl(normBase, '/moderations');
+  const modOverride = cfg.endpointUrl?.trim();
+  const url =
+    modOverride && !/\/rerank(?:$|\?)|:createdecision/i.test(modOverride)
+      ? modOverride
+      : joinUrl(normBase, '/moderations');
 
   return {
     id: cfg.id,
@@ -390,6 +444,108 @@ export function createOpenAiModerationProvider(
           ...(maxScore !== undefined ? { score: maxScore } : {}),
           flagged,
           providerKind: 'openai-moderation',
+          model: cfg.model,
+          latencyMs: Date.now() - startMs,
+          raw: json,
+        };
+      } finally {
+        cleanup();
+      }
+    },
+  };
+}
+
+export function createRerankDecisionProvider(
+  cfg: {
+    id: string;
+    model: string;
+    baseUrl: string;
+    apiKey?: string;
+    headers?: Record<string, string>;
+    endpointUrl?: string;
+    minScore?: number;
+  },
+  fetchImpl?: FetchLike,
+): DecisionProvider {
+  const fetchFn = fetchImpl ?? (globalThis.fetch as FetchLike);
+  const url = resolveRerankUrl(cfg.baseUrl, cfg.endpointUrl);
+  const minScore = typeof cfg.minScore === 'number' && Number.isFinite(cfg.minScore) ? cfg.minScore : 0;
+
+  return {
+    id: cfg.id,
+    kind: 'rerank',
+    model: cfg.model,
+    async decide(req: DecisionRequest): Promise<DecisionResult> {
+      const startMs = Date.now();
+      const candidates = req.candidates ?? [];
+      if (candidates.length === 0) {
+        return {
+          label: null,
+          providerKind: 'rerank',
+          model: cfg.model,
+          latencyMs: 0,
+        };
+      }
+      const { signal, cleanup } = createTimedSignal(req.timeoutMs, req.signal);
+      try {
+        const headers: Record<string, string> = {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          ...(cfg.headers ?? {}),
+        };
+        if (cfg.apiKey) {
+          headers.Authorization = `Bearer ${cfg.apiKey}`;
+        }
+        const query = [req.instruction?.trim(), req.input].filter(Boolean).join('\n\n');
+        const resp = await fetchFn(url, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            model: cfg.model,
+            query,
+            documents: [...candidates],
+            top_n: candidates.length,
+          }),
+          signal,
+        });
+        if (!resp.ok) {
+          const errText = await resp.text().catch(() => '');
+          throw new ProviderError(
+            `Rerank decision failed (HTTP ${resp.status}): ${errText.slice(0, 300)}`,
+            resp.status,
+            resp.status >= 500 || resp.status === 429,
+            cfg.id,
+          );
+        }
+        const json = (await resp.json()) as {
+          results?: Array<{ index?: unknown; relevance_score?: unknown; score?: unknown }>;
+        };
+        const results = Array.isArray(json?.results) ? json.results : [];
+        let bestIdx = -1;
+        let bestScore = Number.NEGATIVE_INFINITY;
+        for (const item of results) {
+          if (!item || typeof item !== 'object') continue;
+          const idx = typeof item.index === 'number' && Number.isInteger(item.index) ? item.index : -1;
+          if (idx < 0 || idx >= candidates.length) continue;
+          const sc =
+            typeof item.relevance_score === 'number' && Number.isFinite(item.relevance_score)
+              ? item.relevance_score
+              : typeof item.score === 'number' && Number.isFinite(item.score)
+                ? item.score
+                : Number.NaN;
+          if (!Number.isFinite(sc)) continue;
+          if (sc > bestScore) {
+            bestScore = sc;
+            bestIdx = idx;
+          }
+        }
+        const picked = bestIdx >= 0 ? candidates[bestIdx]! : null;
+        const label = picked !== null && bestScore >= minScore ? picked : null;
+        return {
+          label,
+          ...(picked !== null ? { rawLabel: picked } : {}),
+          ...(bestIdx >= 0 ? { score: bestScore } : {}),
+          providerKind: 'rerank',
           model: cfg.model,
           latencyMs: Date.now() - startMs,
           raw: json,

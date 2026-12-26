@@ -1,4 +1,5 @@
 import type { AgentRecord, HostDatabase } from '../storage/db.js';
+import type { DecisionProvider } from './providers/decision.js';
 
 /**
  * Multi-Bot Group Chat Orchestrator with:
@@ -148,20 +149,27 @@ export class GroupOrchestrator {
     return this.members(group).filter((m) => memberIds.includes(m.id));
   }
 
-  selectInitialSpeakers(group: AgentRecord, promptText: string): AgentRecord[] {
+  selectInitialSpeakersWithMeta(
+    group: AgentRecord,
+    promptText: string,
+  ): { speakers: AgentRecord[]; members: AgentRecord[]; explicit: boolean } {
     const members = this.members(group);
-    if (members.length === 0) return [];
+    if (members.length === 0) return { speakers: [], members: [], explicit: false };
 
     const mentioned = findMentionedMembers(promptText, members);
     if (EVERYONE_MENTION_RE.test(promptText)) {
       const mentionedIds = new Set(mentioned.map((m) => m.id));
       const ordered = [...mentioned, ...members.filter((m) => !mentionedIds.has(m.id))];
-      return ordered.slice(0, MAX_GROUP_INITIAL_SPEAKERS);
+      return { speakers: ordered.slice(0, MAX_GROUP_INITIAL_SPEAKERS), members, explicit: true };
     }
-    if (mentioned.length > 0) return mentioned;
+    if (mentioned.length > 0) return { speakers: mentioned, members, explicit: true };
     const named = findNamedMembers(promptText, members);
-    if (named.length > 0) return named;
-    return members.slice(0, Math.min(3, members.length));
+    if (named.length > 0) return { speakers: named, members, explicit: true };
+    return { speakers: members.slice(0, Math.min(3, members.length)), members, explicit: false };
+  }
+
+  selectInitialSpeakers(group: AgentRecord, promptText: string): AgentRecord[] {
+    return this.selectInitialSpeakersWithMeta(group, promptText).speakers;
   }
 
   /** Members to answer a post that asks for replies: those it mentions, else the first few others. */
@@ -186,5 +194,77 @@ export class GroupOrchestrator {
     if (currentHop >= this.maxHops || !replyText.trim() || isSilentGroupReply(replyText)) return [];
     // Match against every member, so a mention of the speaker's own name is not read as another's.
     return findMentionedMembers(replyText, this.members(group)).filter((m) => m.id !== fromSpeakerId);
+  }
+}
+
+export interface GroupSpeakerArbitrationResult {
+  action: 'speak' | 'silent' | 'fallback';
+  speakers: AgentRecord[];
+  label: string | null;
+  latencyMs?: number;
+}
+
+/**
+ * Uses a fast decision model to choose which group member(s) should respond to an
+ * unmentioned user message (or stay `SILENT`). Always fails safe to the default
+ * first-3 speakers on error, timeout, ambiguous output, or moderation-only models.
+ */
+export async function arbitrateUnmentionedGroupSpeakers(
+  provider: DecisionProvider,
+  params: {
+    members: AgentRecord[];
+    promptText: string;
+    recentContext?: string;
+    maxSpeakers?: number;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+  },
+): Promise<GroupSpeakerArbitrationResult> {
+  const maxSpeakers = Math.max(1, params.maxSpeakers ?? 3);
+  const fallbackSpeakers = params.members.slice(0, Math.min(maxSpeakers, params.members.length));
+  if (params.members.length === 0 || provider.kind === 'openai-moderation') {
+    return { action: 'fallback', speakers: fallbackSpeakers, label: null };
+  }
+
+  const candidates = [...params.members.map((m) => m.id), 'ALL', 'SILENT'];
+  const roster = params.members
+    .map((m) => {
+      const desc = [m.title, m.description].filter(Boolean).join(' — ').slice(0, 120);
+      return `- ${m.id}: ${m.name}${desc ? ` (${desc})` : ''}`;
+    })
+    .join('\n');
+  const input = [
+    `Members:\n${roster}`,
+    params.recentContext?.trim() ? `Recent messages:\n${params.recentContext.slice(0, 1200)}` : '',
+    `User message:\n${params.promptText.slice(0, 1200)}`,
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+
+  try {
+    const res = await provider.decide({
+      instruction:
+        'Pick who should reply to the latest unmentioned user message in this multi-bot group chat. Return one member ID if a specific bot is best suited, ALL if multiple bots should weigh in, or SILENT if no bot needs to reply (e.g. simple acknowledgment/closing). Reply with exactly one candidate.',
+      input,
+      candidates,
+      timeoutMs: params.timeoutMs ?? 2500,
+      signal: params.signal,
+    });
+    const label = res.label;
+    if (label === 'SILENT') {
+      return { action: 'silent', speakers: [], label: 'SILENT', latencyMs: res.latencyMs };
+    }
+    if (label === 'ALL') {
+      return { action: 'speak', speakers: fallbackSpeakers, label: 'ALL', latencyMs: res.latencyMs };
+    }
+    if (label) {
+      const matched = params.members.find((m) => m.id === label);
+      if (matched) {
+        return { action: 'speak', speakers: [matched], label: matched.id, latencyMs: res.latencyMs };
+      }
+    }
+    return { action: 'fallback', speakers: fallbackSpeakers, label: null, latencyMs: res.latencyMs };
+  } catch {
+    return { action: 'fallback', speakers: fallbackSpeakers, label: null };
   }
 }

@@ -1,4 +1,5 @@
 import type { HostDatabase } from '../storage/db.js';
+import type { DecisionProvider } from './providers/decision.js';
 
 /**
  * Persona-Adaptive Proactive Outreach Engine (Silence-First).
@@ -242,14 +243,72 @@ function parseClockMinutes(raw: unknown, fallbackMinutes: number): number {
   return hh * 60 + mm;
 }
 
+export interface ProactiveDecisionGateContext {
+  agentId: string;
+  userId: string;
+  botName: string;
+  archetype: ProactiveArchetype;
+  recentTranscript: string[];
+  openTasks: Array<{ key: string; status: string; title: string }>;
+  unansweredCount: number;
+  idleMinutes: number;
+}
+
+export type ProactiveDecisionGate = (
+  ctx: ProactiveDecisionGateContext,
+) => Promise<'NOTIFY' | 'SILENT' | null>;
+
+/**
+ * Fail-safe proactive outreach pre-gate: decides whether waking a full LLM check-in turn
+ * is worth disturbing the user (`NOTIFY`) or should stay quiet (`SILENT`).
+ * Moderation-only models are skipped and errors fail open (`null`).
+ */
+export async function evaluateProactiveDecisionGate(
+  provider: DecisionProvider,
+  ctx: ProactiveDecisionGateContext,
+  opts?: { timeoutMs?: number; signal?: AbortSignal },
+): Promise<{ decision: 'NOTIFY' | 'SILENT' | null; latencyMs?: number }> {
+  if (provider.kind === 'openai-moderation') {
+    return { decision: null };
+  }
+  const tasksText = ctx.openTasks.length
+    ? ctx.openTasks
+        .slice(0, 6)
+        .map((t) => `- [${t.status}] ${t.title}`)
+        .join('\n')
+    : 'none';
+  const transcriptText = ctx.recentTranscript.length
+    ? ctx.recentTranscript.slice(-6).join('\n').slice(0, 1200)
+    : 'none';
+  try {
+    const res = await provider.decide({
+      instruction:
+        'Decide whether this bot should proactively check in with the user right now (NOTIFY) or stay silent (SILENT). Choose SILENT if there are no meaningful open tasks, unanswered count is high, or checking in would feel spammy. Choose NOTIFY only when a timely check-in adds real value. Reply with exactly one label.',
+      input: `Bot: ${ctx.botName} (${ctx.archetype})\nIdle minutes: ${Math.round(ctx.idleMinutes)}\nUnanswered proactive count: ${ctx.unansweredCount}\nOpen tasks:\n${tasksText}\nRecent transcript:\n${transcriptText}`,
+      candidates: ['NOTIFY', 'SILENT'],
+      timeoutMs: opts?.timeoutMs ?? 2500,
+      signal: opts?.signal,
+    });
+    const decision = res.label === 'NOTIFY' || res.label === 'SILENT' ? res.label : null;
+    return { decision, latencyMs: res.latencyMs };
+  } catch {
+    return { decision: null };
+  }
+}
+
 export class ProactiveEngine {
   private timer: ReturnType<typeof setInterval> | null = null;
   private onTrigger: ((agentId: string, userId: string, promptHint: string) => Promise<void>) | null = null;
+  private decisionGate?: ProactiveDecisionGate;
 
   constructor(private readonly db: HostDatabase) {}
 
   setTriggerHandler(fn: (agentId: string, userId: string, promptHint: string) => Promise<void>): void {
     this.onTrigger = fn;
+  }
+
+  setDecisionGate(fn?: ProactiveDecisionGate): void {
+    this.decisionGate = fn;
   }
 
   start(pollIntervalMs = 60_000): void {
@@ -598,6 +657,34 @@ export class ProactiveEngine {
         idleMinutes,
         unansweredCount: degradation.unansweredCount,
       });
+
+      if (this.decisionGate) {
+        let gateDecision: 'NOTIFY' | 'SILENT' | null = null;
+        try {
+          gateDecision = await this.decisionGate({
+            agentId,
+            userId: ag.ownerUserId,
+            botName: ag.name,
+            archetype: persona.archetype,
+            recentTranscript,
+            openTasks: openTasks.map((t) => ({ key: t.key, status: t.status, title: t.title })),
+            unansweredCount: degradation.unansweredCount,
+            idleMinutes,
+          });
+        } catch {
+          gateDecision = null;
+        }
+        if (gateDecision === 'SILENT') {
+          this.recordHistory(ag.ownerUserId, {
+            agentId,
+            decision: 'skipped_decision_gate',
+            archetype: persona.archetype,
+            atMs: nowMs,
+            unansweredCount: degradation.unansweredCount,
+          });
+          continue;
+        }
+      }
 
       this.db.db.prepare('UPDATE proactive_configs SET last_sent_at_ms = ? WHERE agent_id = ?').run(nowMs, agentId);
       recordOwnerHistory(ag.ownerUserId, { agentId, decision: 'sent', archetype: persona.archetype, atMs: nowMs });

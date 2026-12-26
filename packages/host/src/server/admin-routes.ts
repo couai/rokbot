@@ -38,8 +38,15 @@ import { ProviderPluginManager } from '../kernel/provider-plugins.js';
 import { sanitizeOAuthErrorMessage, type ModelOAuthManager } from '../kernel/oauth-providers.js';
 import type { OAuthQuotaService, QuotaHistoryRange } from '../kernel/oauth-quota.js';
 import type { ModelModality } from '@rokbot/protocol';
+import { classifyModelModality } from '../kernel/model-catalog.js';
+import {
+  createGoogleDecisionProvider,
+  createOpenAiModerationProvider,
+  createRerankDecisionProvider,
+  detectDecisionProviderKind,
+} from '../kernel/providers/index.js';
 import type { ModelRouter } from '../kernel/router.js';
-import type { FetchLike } from '../kernel/providers/types.js';
+import { ProviderError, type FetchLike } from '../kernel/providers/types.js';
 import { isValidCron, type AutomationScheduler } from '../kernel/scheduler.js';
 import type { HostDatabase, UserRole } from '../storage/db.js';
 import { buildUsageOverview, buildUsageReport } from '../storage/usage.js';
@@ -2857,12 +2864,82 @@ export async function handleAdminApi(
         if (k && v && !/[\r\n]/.test(k) && !/[\r\n]/.test(v)) extraHeaders[k] = v;
       }
     }
+    const mergedExtraEndpoints: Record<string, string> = { ...(storedProv?.extraEndpoints ?? {}) };
+    if (body.extraEndpoints && typeof body.extraEndpoints === 'object' && !Array.isArray(body.extraEndpoints)) {
+      for (const [ek, ev] of Object.entries(body.extraEndpoints as Record<string, unknown>)) {
+        const v = typeof ev === 'string' ? ev.trim() : '';
+        if (v) mergedExtraEndpoints[ek] = v;
+      }
+    }
     const rawModels = Array.isArray(body.models) ? body.models.map((m) => String(m ?? '').trim()).filter(Boolean) : [];
     const models = Array.from(new Set(rawModels)).slice(0, 20);
     if (models.length === 0) throw badRequest('models must contain at least 1 model id');
 
     const testOne = async (model: string) => {
       const t0 = Date.now();
+      const decisionKind = detectDecisionProviderKind(
+        {
+          apiFormat,
+          baseUrl: cleanBase,
+          oauthProviderId: storedProv?.oauthProviderId,
+          extraEndpoints: mergedExtraEndpoints,
+        },
+        model,
+      );
+      if (decisionKind !== 'chat-classifier' || classifyModelModality(model) === 'decision') {
+        if (decisionKind === 'google-decision' || decisionKind === 'openai-moderation' || decisionKind === 'rerank') {
+          const epOverride = mergedExtraEndpoints.decision;
+          const decisionProv =
+            decisionKind === 'google-decision'
+              ? createGoogleDecisionProvider(
+                  {
+                    id: providerId || 'inline-test',
+                    model,
+                    baseUrl: cleanBase,
+                    ...(apiKey ? { apiKey } : {}),
+                    ...(Object.keys(extraHeaders).length > 0 ? { headers: extraHeaders } : {}),
+                    ...(epOverride ? { endpointUrl: epOverride } : {}),
+                  },
+                  fetchFn,
+                )
+              : decisionKind === 'openai-moderation'
+                ? createOpenAiModerationProvider(
+                    {
+                      id: providerId || 'inline-test',
+                      model,
+                      baseUrl: cleanBase,
+                      ...(apiKey ? { apiKey } : {}),
+                      ...(Object.keys(extraHeaders).length > 0 ? { headers: extraHeaders } : {}),
+                      ...(epOverride ? { endpointUrl: epOverride } : {}),
+                    },
+                    fetchFn,
+                  )
+                : createRerankDecisionProvider(
+                    {
+                      id: providerId || 'inline-test',
+                      model,
+                      baseUrl: cleanBase,
+                      ...(apiKey ? { apiKey } : {}),
+                      ...(Object.keys(extraHeaders).length > 0 ? { headers: extraHeaders } : {}),
+                      ...(epOverride ? { endpointUrl: epOverride } : {}),
+                    },
+                    fetchFn,
+                  );
+          try {
+            await decisionProv.decide({
+              instruction: 'Connectivity check. Reply OK.',
+              input: 'Health check ping',
+              candidates: ['OK', 'FAIL'],
+              timeoutMs: 12_000,
+            });
+            return { model, ok: true, status: 200, latencyMs: Date.now() - t0 };
+          } catch (err) {
+            const st = err instanceof ProviderError && err.status !== null ? err.status : 0;
+            const msg = (err instanceof Error ? err.message : String(err)).replace(/\s+/g, ' ').trim().slice(0, 140);
+            return { model, ok: false, status: st, latencyMs: Date.now() - t0, error: msg || 'Decision check failed' };
+          }
+        }
+      }
       let targetUrl = `${cleanBase}/chat/completions`;
       let headers: Record<string, string> = { 'Content-Type': 'application/json', ...extraHeaders };
       let payload: unknown = { model, messages: [{ role: 'user', content: 'hi' }], max_tokens: 1, stream: false };
@@ -3073,11 +3150,11 @@ export async function handleAdminApi(
   if (provApplyDefaultMatch && method === 'POST') {
     const providerId = decodeURIComponent(provApplyDefaultMatch[1]!);
     const body = (await readJson(req, 64 * 1024)) as Record<string, unknown>;
-    const target = String(body.target ?? '').trim() as 'chat' | 'image' | 'video' | 'stt' | 'tts' | 'realtime';
+    const target = String(body.target ?? '').trim() as 'chat' | 'decision' | 'image' | 'video' | 'stt' | 'tts' | 'realtime';
     const model = String(body.model ?? '').trim();
     const displayName = typeof body.displayName === 'string' && body.displayName.trim() ? body.displayName.trim() : model;
     const voice = typeof body.voice === 'string' && body.voice.trim() ? body.voice.trim() : undefined;
-    if (!['chat', 'image', 'video', 'stt', 'tts', 'realtime'].includes(target)) {
+    if (!['chat', 'decision', 'image', 'video', 'stt', 'tts', 'realtime'].includes(target)) {
       throw badRequest(`invalid target: ${target}`);
     }
     if (!model) throw badRequest('model is required');
@@ -3124,6 +3201,56 @@ export async function handleAdminApi(
         model,
         profileId,
         config: modelResp.config,
+        pid: reloaded?.pid ?? process.pid,
+      });
+      return true;
+    }
+
+    if (target === 'decision') {
+      let profileId = '';
+      const synced = deps.router.getSyncedCatalogV2()[providerId]?.models ?? [];
+      const meta = synced.find((m) => m.id === model);
+      deps.router.addCustomCatalogModel(providerId, {
+        model,
+        modality: 'decision',
+        displayName: meta?.displayName || displayName,
+        enableProfile: false,
+      });
+      deps.db.mutateModelConfig((cfg) => {
+        let prof = cfg.profiles.find((pr) => pr.providerId === providerId && pr.model === model);
+        if (!prof) {
+          const ctx = meta?.contextWindowTokens ?? 128_000;
+          prof = {
+            id: `prof-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+            name: `${provider.name} · ${meta?.displayName || displayName}`,
+            providerId,
+            model,
+            efforts: ['default', 'low', 'medium', 'high'],
+            contextWindowTokens: ctx,
+            summaryThresholdTokens: Math.round(ctx * 0.75),
+          };
+          cfg.profiles.push(prof);
+        }
+        profileId = prof.id;
+        cfg.scenarioRoutes = {
+          ...(cfg.scenarioRoutes ?? {}),
+          decisionGate: {
+            profileId: prof.id,
+            effort: cfg.scenarioRoutes?.decisionGate?.effort ?? 'default',
+          },
+        };
+        return { config: cfg };
+      });
+      const reloaded = deps.hotReloadConfig?.('models');
+      const modelResp = deps.router.getPublicResponse(true);
+      sendJson(res, 200, {
+        ok: true,
+        target: 'decision',
+        providerId,
+        model,
+        profileId,
+        config: modelResp.config,
+        syncedCatalogs: deps.router.getSyncedCatalogV2(),
         pid: reloaded?.pid ?? process.pid,
       });
       return true;

@@ -150,11 +150,29 @@ const SCENARIOS: Array<{ key: ScenarioKey; zh: string; en: string }> = [
   { key: 'summarization', zh: '上下文压缩', en: 'Context summarization' },
   { key: 'memoryExtraction', zh: '记忆提取', en: 'Memory extraction' },
   { key: 'autoReview', zh: '自动审核', en: 'Auto review' },
+  { key: 'decisionGate', zh: '快速决策门控', en: 'Decision gate' },
   { key: 'subagent', zh: '子 Agent 执行', en: 'Subagent execution' },
   { key: 'automation', zh: '定时任务', en: 'Automations' },
   { key: 'proactive', zh: '主动互动', en: 'Proactive check-ins' },
   { key: 'voiceCall', zh: '语音通话', en: 'Voice call' },
 ];
+
+function isDecisionModelId(id: string): boolean {
+  const bare = id.trim().toLowerCase().replace(/^[^/]+\//, '');
+  return (
+    bare.startsWith('gemini-decision') ||
+    bare.includes('-decision-') ||
+    bare.endsWith('-decision') ||
+    bare.startsWith('omni-moderation') ||
+    bare.startsWith('text-moderation') ||
+    bare.includes('-moderation') ||
+    bare === 'jev-latest' ||
+    bare.startsWith('jev-') ||
+    bare.includes('llama-guard') ||
+    bare.includes('shieldgemma') ||
+    bare.includes('rerank')
+  );
+}
 
 const TIMEZONES = [
   'Asia/Shanghai',
@@ -1947,7 +1965,13 @@ export const ModelsSettingsPanel: React.FC = () => {
                 </div>
                 <div className="divide-y divide-[var(--rok-border-subtle)]">
                   {prov.profiles.map((prof) => {
-                    const isActive = prof.id === effectiveDefaultRoute?.profileId;
+                    const isDecisionProf = isDecisionModelId(prof.model);
+                    const isGateActive = Boolean(
+                      isDecisionProf && config?.scenarioRoutes?.decisionGate?.profileId === prof.id,
+                    );
+                    const isActive = isDecisionProf
+                      ? isGateActive
+                      : prof.id === effectiveDefaultRoute?.profileId;
                     const lat = profileLatency[prof.id];
                     const isTestingThis = testingProfileId === prof.id;
                     const ctxLabel = formatShortContext(prof.contextWindowTokens);
@@ -1969,7 +1993,17 @@ export const ModelsSettingsPanel: React.FC = () => {
                         <button
                           type="button"
                           disabled={!canEditDefault || savingDefault}
-                          onClick={() => selectDefaultProfile(prof.id)}
+                          onClick={() => {
+                            if (isDecisionProf && config) {
+                              const nextSc = {
+                                ...(config.scenarioRoutes ?? {}),
+                                decisionGate: { profileId: prof.id, effort: 'default' as const },
+                              };
+                              void saveConfig({ ...config, scenarioRoutes: nextSc });
+                              return;
+                            }
+                            selectDefaultProfile(prof.id);
+                          }}
                           className={`flex items-center gap-2.5 min-w-0 flex-1 text-left ${
                             canEditDefault ? 'cursor-pointer' : 'cursor-default'
                           }`}
@@ -1980,9 +2014,15 @@ export const ModelsSettingsPanel: React.FC = () => {
                               <span className="text-[13px] font-semibold text-[var(--rok-text-primary)] truncate">
                                 {dispName}
                               </span>
-                              <span className="text-[10.5px] px-1.5 py-[1px] rounded-[6px] font-medium bg-[#4F46E5]/10 text-[#4F46E5] dark:bg-[#818CF8]/22 dark:text-[#C7D2FE]">
-                                {isActive ? bi('默认', 'Default', lang) : ctxLabel ?? '128K'}
-                              </span>
+                              {isDecisionProf ? (
+                                <span className="text-[10.5px] px-1.5 py-[1px] rounded-[6px] font-medium bg-[#0EA5E9]/12 text-[#0284C7] dark:bg-[#38BDF8]/20 dark:text-[#7DD3FC]">
+                                  {isGateActive ? bi('决策门控', 'Gate', lang) : 'DECISION'}
+                                </span>
+                              ) : (
+                                <span className="text-[10.5px] px-1.5 py-[1px] rounded-[6px] font-medium bg-[#4F46E5]/10 text-[#4F46E5] dark:bg-[#818CF8]/22 dark:text-[#C7D2FE]">
+                                  {isActive ? bi('默认', 'Default', lang) : ctxLabel ?? '128K'}
+                                </span>
+                              )}
                               <span className="text-[11px] font-mono text-[var(--rok-text-muted)] truncate">
                                 {prof.model}
                               </span>
@@ -2125,6 +2165,7 @@ export const ModelsSettingsPanel: React.FC = () => {
                         allowInherit
                         inheritLabel={bi('沿用默认路由', 'Follow default route', lang)}
                         catalogModelsByProvider={catalogByProvider}
+                        allowedModalities={sc.key === 'decisionGate' ? ['decision', 'chat'] : undefined}
                         size="sm"
                         testId={`scenario-route-${sc.key}`}
                         title={bi(`选择「${sc.zh}」模型`, `Model for ${sc.en}`, lang)}

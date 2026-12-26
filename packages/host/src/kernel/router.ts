@@ -46,6 +46,7 @@ import {
   createGoogleDecisionProvider,
   createOpenAiModerationProvider,
   createProvider,
+  createRerankDecisionProvider,
   detectDecisionProviderKind,
   type DecisionProvider,
 } from './providers/index.js';
@@ -185,6 +186,8 @@ export interface RoutingLogEntry {
   model: string;
   attempt: number;
   ok: boolean;
+  label?: string | null;
+  latencyMs?: number;
   error?: string;
 }
 
@@ -1273,6 +1276,13 @@ export class ModelRouter {
           provCfg = enabledReal.find(
             (p) => p.id.includes('openai') || p.baseUrl.toLowerCase().includes('api.openai.com'),
           );
+        } else if (/(?:^|\/|-)rerank/i.test(rawModel)) {
+          provCfg = enabledReal.find(
+            (p) =>
+              /cohere|jina|siliconflow/i.test(p.id) ||
+              /api\.cohere\.com|api\.jina\.ai|api\.siliconflow\.cn/i.test(p.baseUrl) ||
+              Boolean(p.extraEndpoints?.decision),
+          );
         }
         if (!provCfg) {
           const defProf = config.defaultRoute
@@ -1319,13 +1329,31 @@ export class ModelRouter {
       if (!isLocalUrl) return null;
     }
 
-    const kind = detectDecisionProviderKind(provCfg, modelId, { supportedGenerationMethods });
+    const endpointUrl = provCfg.extraEndpoints?.decision?.trim() || undefined;
+    const kind = detectDecisionProviderKind(
+      {
+        apiFormat: activeCred.apiFormat,
+        baseUrl,
+        oauthProviderId: provCfg.oauthProviderId,
+        extraEndpoints: provCfg.extraEndpoints,
+      },
+      modelId,
+      { supportedGenerationMethods },
+    );
     if (kind === 'google-decision') {
       return {
         providerId: provCfg.id,
         model: modelId,
         provider: createGoogleDecisionProvider(
-          { id: provCfg.id, model: modelId, baseUrl, apiKey, authMode, ...(headers ? { headers } : {}) },
+          {
+            id: provCfg.id,
+            model: modelId,
+            baseUrl,
+            apiKey,
+            authMode,
+            ...(headers ? { headers } : {}),
+            ...(endpointUrl ? { endpointUrl } : {}),
+          },
           this.opts.fetchImpl,
         ),
       };
@@ -1335,7 +1363,31 @@ export class ModelRouter {
         providerId: provCfg.id,
         model: modelId,
         provider: createOpenAiModerationProvider(
-          { id: provCfg.id, model: modelId, baseUrl, apiKey, ...(headers ? { headers } : {}) },
+          {
+            id: provCfg.id,
+            model: modelId,
+            baseUrl,
+            apiKey,
+            ...(headers ? { headers } : {}),
+            ...(endpointUrl ? { endpointUrl } : {}),
+          },
+          this.opts.fetchImpl,
+        ),
+      };
+    }
+    if (kind === 'rerank') {
+      return {
+        providerId: provCfg.id,
+        model: modelId,
+        provider: createRerankDecisionProvider(
+          {
+            id: provCfg.id,
+            model: modelId,
+            baseUrl,
+            apiKey,
+            ...(headers ? { headers } : {}),
+            ...(endpointUrl ? { endpointUrl } : {}),
+          },
           this.opts.fetchImpl,
         ),
       };
@@ -1379,8 +1431,9 @@ export class ModelRouter {
     });
     if (!hasValidTier) return base;
 
+    let gate: { provider: DecisionProvider; providerId: string; model: string } | null = null;
     try {
-      const gate = await this.resolveDecisionProvider({
+      gate = await this.resolveDecisionProvider({
         providerId: ar.classifierProviderId,
         modelId: ar.classifierModel,
       });
@@ -1394,6 +1447,15 @@ export class ModelRouter {
         signal: opts?.signal,
       });
       const label = res.label;
+      this.recordDecisionLog({
+        agentId,
+        scenario: 'adaptiveRouting',
+        providerId: gate.providerId,
+        model: gate.model,
+        ok: Boolean(label),
+        label,
+        latencyMs: res.latencyMs,
+      });
       if (label === 'simple' || label === 'medium' || label === 'complex') {
         const tierCfg = ar.tiers[label];
         if (tierCfg?.profileId && config.profiles.some((p) => p.id === tierCfg.profileId)) {
@@ -1404,7 +1466,17 @@ export class ModelRouter {
           return { ...base, orderedItems, adaptiveTier: label };
         }
       }
-    } catch {
+    } catch (err) {
+      if (gate) {
+        this.recordDecisionLog({
+          agentId,
+          scenario: 'adaptiveRouting',
+          providerId: gate.providerId,
+          model: gate.model,
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
       // Fail-safe: adaptive classification errors/timeouts always fall back to base route.
     }
     return base;
@@ -1973,6 +2045,31 @@ export class ModelRouter {
     if (this.routingLog.length > 200) this.routingLog.shift();
   }
 
+  recordDecisionLog(entry: {
+    agentId: string;
+    scenario: string;
+    providerId: string;
+    model: string;
+    ok: boolean;
+    label?: string | null;
+    latencyMs?: number;
+    error?: string;
+  }): void {
+    this.recordLog({
+      atMs: Date.now(),
+      agentId: entry.agentId,
+      scenario: entry.scenario,
+      profileId: `${entry.providerId}/${entry.model}`,
+      providerId: entry.providerId,
+      model: entry.model,
+      attempt: 1,
+      ok: entry.ok,
+      ...(entry.label !== undefined ? { label: entry.label } : {}),
+      ...(entry.latencyMs !== undefined ? { latencyMs: entry.latencyMs } : {}),
+      ...(entry.error ? { error: entry.error } : {}),
+    });
+  }
+
   getRoutingLog(): RoutingLogEntry[] {
     return [...this.routingLog];
   }
@@ -2086,7 +2183,134 @@ export class ModelRouter {
             customFetch ?? this.opts.fetchImpl,
           );
 
+    const decisionKind = !useDemo
+      ? detectDecisionProviderKind(
+          {
+            apiFormat,
+            baseUrl: magpieRuntime?.baseUrl || baseUrl,
+            oauthProviderId: savedProvider?.oauthProviderId,
+            extraEndpoints: savedProvider?.extraEndpoints,
+          },
+          model,
+        )
+      : 'chat-classifier';
+    const isDecisionTest =
+      !useDemo && (classifyModelModality(model) === 'decision' || decisionKind !== 'chat-classifier');
+
     try {
+      if (isDecisionTest) {
+        const epOverride = savedProvider?.extraEndpoints?.decision?.trim() || undefined;
+        const mergedHeaders =
+          oauthHeaders || magpieRuntime?.headers || savedProvider?.headers
+            ? { ...(savedProvider?.headers ?? {}), ...(oauthHeaders ?? {}), ...(magpieRuntime?.headers ?? {}) }
+            : undefined;
+        const buildDecisionTestProvider = (tok?: string, customFetch?: FetchLike): DecisionProvider => {
+          const effBase = magpieRuntime?.baseUrl || baseUrl;
+          const effKey = magpieRuntime?.apiKey || tok;
+          if (decisionKind === 'google-decision') {
+            return createGoogleDecisionProvider(
+              {
+                id: providerId,
+                model,
+                baseUrl: effBase,
+                ...(effKey ? { apiKey: effKey } : {}),
+                ...(isOAuth ? { authMode: 'oauth' as const } : {}),
+                ...(mergedHeaders ? { headers: mergedHeaders } : {}),
+                ...(epOverride ? { endpointUrl: epOverride } : {}),
+              },
+              customFetch ?? this.opts.fetchImpl,
+            );
+          }
+          if (decisionKind === 'openai-moderation') {
+            return createOpenAiModerationProvider(
+              {
+                id: providerId,
+                model,
+                baseUrl: effBase,
+                ...(effKey ? { apiKey: effKey } : {}),
+                ...(mergedHeaders ? { headers: mergedHeaders } : {}),
+                ...(epOverride ? { endpointUrl: epOverride } : {}),
+              },
+              customFetch ?? this.opts.fetchImpl,
+            );
+          }
+          if (decisionKind === 'rerank') {
+            return createRerankDecisionProvider(
+              {
+                id: providerId,
+                model,
+                baseUrl: effBase,
+                ...(effKey ? { apiKey: effKey } : {}),
+                ...(mergedHeaders ? { headers: mergedHeaders } : {}),
+                ...(epOverride ? { endpointUrl: epOverride } : {}),
+              },
+              customFetch ?? this.opts.fetchImpl,
+            );
+          }
+          return createChatClassifierDecisionProvider({
+            id: providerId,
+            model,
+            provider: buildTestProvider(tok, customFetch),
+          });
+        };
+
+        let retriedDecisionOAuth = false;
+        let decProvider = buildDecisionTestProvider(apiKey, await cursorFetchFor(apiKey));
+        let decRes;
+        while (true) {
+          try {
+            decRes = await decProvider.decide({
+              instruction: 'Connectivity check. Reply OK.',
+              input: 'Health check ping',
+              candidates: ['OK', 'FAIL'],
+              timeoutMs: 12_000,
+            });
+            break;
+          } catch (innerErr) {
+            const st = innerErr instanceof ProviderError ? innerErr.status : null;
+            if (
+              !retriedDecisionOAuth &&
+              st === 401 &&
+              isOAuth &&
+              savedProvider?.oauthAccountId &&
+              this.oauthManager
+            ) {
+              retriedDecisionOAuth = true;
+              const refreshed = await this.oauthManager.resolveAccessToken(savedProvider.oauthAccountId, {
+                forceRefresh: true,
+              });
+              decProvider = buildDecisionTestProvider(refreshed, await cursorFetchFor(refreshed));
+              continue;
+            }
+            throw innerErr;
+          }
+        }
+        const reply =
+          decisionKind === 'openai-moderation'
+            ? decRes.flagged
+              ? 'Moderation OK (flagged)'
+              : 'Moderation OK (unflagged)'
+            : decisionKind === 'rerank'
+              ? decRes.label
+                ? `Rerank OK: ${decRes.label}`
+                : 'Rerank OK'
+              : decRes.label || decRes.rawLabel || 'Decision OK';
+        const latencyMs = Date.now() - start;
+        return {
+          ok: true,
+          profileId: pid,
+          providerId,
+          model,
+          reply,
+          replyPreview: reply.slice(0, 200),
+          latencyMs,
+          statusCode: 200,
+          error: null,
+          message: 'Decision endpoint verified',
+          testedAtMs: Date.now(),
+        };
+      }
+
       let reply = '';
       let ttftMs: number | undefined;
       let provider = buildTestProvider(apiKey, await cursorFetchFor(apiKey));

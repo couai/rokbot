@@ -191,22 +191,27 @@ export function classifyModelModality(
   },
 ): ModelModality {
   const t = hints?.type?.trim().toLowerCase();
-  if (t === 'decision' || t === 'moderation' || t === 'guardrail' || t === 'classifier') return 'decision';
+  if (t === 'decision' || t === 'moderation' || t === 'guardrail' || t === 'classifier' || t === 'rerank') return 'decision';
   if (t === 'image' || t === 'image_generation') return 'image';
   if (t === 'transcription' || t === 'stt' || t === 'asr') return 'stt';
   if (t === 'speech' || t === 'tts') return 'tts';
   if (t === 'realtime') return 'realtime';
-  if (t === 'embedding' || t === 'rerank') return 'embedding';
+  if (t === 'embedding') return 'embedding';
   if (t === 'video') return 'video';
 
   const outputs = (hints?.outputModalities ?? []).map((x) => x.toLowerCase());
-  if (outputs.includes('decision') || outputs.includes('decisions') || outputs.includes('moderation')) {
+  if (
+    outputs.includes('decision') ||
+    outputs.includes('decisions') ||
+    outputs.includes('moderation') ||
+    outputs.includes('rerank')
+  ) {
     return 'decision';
   }
   if (outputs.includes('video')) return 'video';
   if (outputs.includes('speech')) return 'tts';
   if (outputs.includes('transcription')) return 'stt';
-  if (outputs.includes('embeddings') || outputs.includes('embedding') || outputs.includes('rerank')) {
+  if (outputs.includes('embeddings') || outputs.includes('embedding')) {
     return 'embedding';
   }
   if (outputs.includes('image')) return 'image';
@@ -238,8 +243,11 @@ export function classifyModelModality(
     return 'realtime';
   }
 
+  if (bare.includes('rerank')) {
+    return 'decision';
+  }
+
   if (
-    bare.includes('rerank') ||
     bare.includes('embed') ||
     bare.startsWith('bge-') ||
     bare.startsWith('voyage-') ||
@@ -433,6 +441,8 @@ export function builtinMediaModelsForProvider(provider: {
       { id: 'imagen-3.0-generate-002', displayName: 'Imagen 3', modality: 'image', family: 'imagen', source: 'builtin' },
       { id: 'gemini-2.5-flash-image', displayName: 'Gemini 2.5 Flash Image', modality: 'image', family: 'gemini-image', source: 'builtin' },
       { id: 'gemini-2.5-flash-preview-tts', displayName: 'Gemini 2.5 Flash TTS', modality: 'tts', family: 'gemini-tts', source: 'builtin' },
+      { id: 'gemini-decision-1', displayName: 'Gemini Decision 1', modality: 'decision', family: 'gemini-decision', source: 'builtin' },
+      { id: 'gemini-decision-2', displayName: 'Gemini Decision 2', modality: 'decision', family: 'gemini-decision', source: 'builtin' },
     ];
   }
 

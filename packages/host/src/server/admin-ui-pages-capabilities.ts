@@ -647,6 +647,21 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
     return [];
   }
 
+  function isUiDecisionModelId(id) {
+    var bare = String(id || '').trim().toLowerCase().replace(/^[^/]+\\//, '');
+    return bare.indexOf('gemini-decision') === 0 ||
+      bare.indexOf('-decision-') !== -1 ||
+      /-decision$/.test(bare) ||
+      bare.indexOf('omni-moderation') === 0 ||
+      bare.indexOf('text-moderation') === 0 ||
+      bare.indexOf('-moderation') !== -1 ||
+      bare === 'jev-latest' ||
+      bare.indexOf('jev-') === 0 ||
+      bare.indexOf('llama-guard') !== -1 ||
+      bare.indexOf('shieldgemma') !== -1 ||
+      bare.indexOf('rerank') !== -1;
+  }
+
   function getProviderCatalogByModality(pid, cfg) {
     var providers = (cfg && cfg.providers) || [];
     var profiles = (cfg && cfg.profiles) || [];
@@ -660,10 +675,58 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
     allCatModels.forEach(function (m) {
       if (m && m.modality && m.modality !== 'chat') nonChatCatIds[m.id] = true;
     });
-    var chatModels = allCatModels.filter(function (m) { return !m.modality || m.modality === 'chat'; });
+    var chatModels = allCatModels.filter(function (m) { return (!m.modality || m.modality === 'chat') && !isUiDecisionModelId(m.id); });
     var seenChat = {};
     chatModels.forEach(function (m) { seenChat[m.id] = true; });
+    var decisionModels = allCatModels.filter(function (m) { return m.modality === 'decision'; });
+    var seenDecision = {};
+    decisionModels.forEach(function (m) { seenDecision[m.id] = true; });
+
+    if (prov && Array.isArray(state.providerCatalog)) {
+      var provBaseLow = String(prov.baseUrl || '').replace(/\\/+$/, '').toLowerCase();
+      var provHost = '';
+      try { provHost = new URL(prov.baseUrl || '').hostname.toLowerCase(); } catch (e) {}
+      var matchedPreset = state.providerCatalog.find(function (item) {
+        if (!item) return false;
+        if (prov.id === ('prov-' + item.id) || prov.id === item.id) return true;
+        if (item.baseUrl && provBaseLow && item.baseUrl.replace(/\\/+$/, '').toLowerCase() === provBaseLow) return true;
+        if (provHost && item.baseUrl) {
+          try {
+            var ih = new URL(item.baseUrl).hostname.toLowerCase();
+            if (ih && ih !== 'your-relay.example.com' && ih !== 'your_resource.openai.azure.com' && ih === provHost) return true;
+          } catch (e2) {}
+        }
+        return false;
+      });
+      if (matchedPreset && Array.isArray(matchedPreset.mediaModels)) {
+        matchedPreset.mediaModels.forEach(function (mm) {
+          if (mm && mm.modality === 'decision' && mm.id && !seenDecision[mm.id]) {
+            seenDecision[mm.id] = true;
+            decisionModels.push({
+              id: mm.id,
+              displayName: mm.displayName || mm.id,
+              modality: 'decision',
+              source: 'builtin'
+            });
+          }
+        });
+      }
+    }
+
     provProfiles.forEach(function (pr) {
+      if (isUiDecisionModelId(pr.model)) {
+        if (!seenDecision[pr.model]) {
+          seenDecision[pr.model] = true;
+          decisionModels.push({
+            id: pr.model,
+            displayName: pr.model,
+            modality: 'decision',
+            family: pr.model.replace(/-\\d{8}$/, ''),
+            source: 'manual'
+          });
+        }
+        return;
+      }
       if (!seenChat[pr.model] && !nonChatCatIds[pr.model]) {
         seenChat[pr.model] = true;
         chatModels.push({
@@ -684,7 +747,7 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
       provProfiles: provProfiles,
       catEntry: catEntry,
       chat: chatModels,
-      decision: allCatModels.filter(function (m) { return m.modality === 'decision'; }),
+      decision: decisionModels,
       image: allCatModels.filter(function (m) { return m.modality === 'image'; }),
       video: allCatModels.filter(function (m) { return m.modality === 'video'; }),
       tts: allCatModels.filter(function (m) { return m.modality === 'tts'; }),
@@ -694,7 +757,7 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
   }
 
   function modalitySearchAliases(mod) {
-    if (mod === 'decision') return 'decision guardrail moderation classifier 决策 审核 路由';
+    if (mod === 'decision') return 'decision guardrail moderation classifier rerank 决策 审核 路由 重排';
     if (mod === 'image') return 'image img 图像 图片 生图';
     if (mod === 'video') return 'video vid 视频 生成视频';
     if (mod === 'tts') return 'tts speech audio voice 语音 合成 朗读';
@@ -1164,6 +1227,7 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
     var epVideo = extraEps.video || (isOR ? 'https://openrouter.ai/api/v1/videos' : '');
     var epTts = extraEps.tts || (isOR ? 'https://openrouter.ai/api/v1/audio/speech' : '');
     var epStt = extraEps.stt || (isOR ? 'https://openrouter.ai/api/v1/audio/transcriptions' : '');
+    var epDecision = extraEps.decision || '';
 
     return (
       '<div class="magpie-prov-card" style="margin-bottom:0;border:0" data-provider-card="' + esc(p.id) + '">' +
@@ -1230,16 +1294,19 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
           isSelectedFn: function (m) { return Boolean(profileByModel[m.id]); }
         });
         if (decisionModels.length === 0 || (isFilterActive && filteredDecision.length === 0)) return '';
+        var gateProfId = (cfg && cfg.scenarioRoutes && cfg.scenarioRoutes.decisionGate) ? cfg.scenarioRoutes.decisionGate.profileId : '';
         var dChips = filteredDecision.map(function (m) {
           var pr = profileByModel[m.id];
           var isSel = Boolean(pr);
+          var isGate = Boolean(pr && gateProfId && pr.id === gateProfId);
           var disp = m.displayName || m.id;
-          var cls = 'mq-model-chip' + (isSel ? ' selected' : '');
+          var cls = 'mq-model-chip' + (isSel ? ' selected' : '') + (isGate ? ' default-active' : '');
           return (
             '<span class="' + cls + '" style="height:auto;min-height:27px;padding:3px 9px;gap:5px" title="' + esc(m.id) + '" data-toggle-model-chip="' + esc(p.id) + '" data-model-id="' + esc(m.id) + '" data-model-name="' + esc(disp) + '" data-model-ctx="' + esc(String(m.contextWindowTokens || 128000)) + '">' +
             (isSel ? '&#10003;' : '') +
             '<span>' + esc(disp) + '</span>' +
             '<span class="badge badge-info" style="font-size:9.5px;padding:1px 5px">DECISION</span>' +
+            '<button type="button" class="mq-chip-star" data-apply-default="' + esc(p.id) + '" data-apply-target="decision" data-apply-model="' + esc(m.id) + '" data-apply-name="' + esc(disp) + '" title="' + esc(isGate ? t('当前快速决策门控', 'Current Decision Gate') : t('设为快速决策门控 (decisionGate)', 'Set as Decision Gate')) + '">' + (isGate ? '&#9733;' : '&#9734;') + '</button>' +
             '</span>'
           );
         }).join('');
@@ -1268,6 +1335,7 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
       '<div class="mq-endpoint-grid">' +
       '<span class="mq-endpoint-label">OpenAI</span><span class="mq-endpoint-url">' + esc(epOpenAi) + '</span>' +
       (epAnthropic ? '<span class="mq-endpoint-label">Anthropic</span><span class="mq-endpoint-url">' + esc(epAnthropic) + '</span>' : '') +
+      (epDecision ? '<span class="mq-endpoint-label">Decision</span><span class="mq-endpoint-url">' + esc(epDecision) + '</span>' : '') +
       (epVideo ? '<span class="mq-endpoint-label">Video</span><span class="mq-endpoint-url">' + esc(epVideo) + '</span>' : '') +
       (epTts ? '<span class="mq-endpoint-label">TTS</span><span class="mq-endpoint-url">' + esc(epTts) + '</span>' : '') +
       (epStt ? '<span class="mq-endpoint-label">STT</span><span class="mq-endpoint-url">' + esc(epStt) + '</span>' : '') +
@@ -1291,6 +1359,7 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
           '<input class="input mono" id="pdmEpOpenai" style="height:30px;font-size:11.5px" placeholder="OpenAI Chat URL" value="' + esc(extraEps.openai || '') + '" />' +
           '<input class="input mono" id="pdmEpResponses" style="height:30px;font-size:11.5px" placeholder="Responses URL" value="' + esc(extraEps['openai-responses'] || '') + '" />' +
           '<input class="input mono" id="pdmEpAnthropic" style="height:30px;font-size:11.5px" placeholder="Anthropic URL" value="' + esc(extraEps.anthropic || '') + '" />' +
+          '<input class="input mono" id="pdmEpDecision" style="height:30px;font-size:11.5px" placeholder="Decision / Rerank URL" value="' + esc(extraEps.decision || '') + '" />' +
           '<input class="input mono" id="pdmEpImage" style="height:30px;font-size:11.5px" placeholder="Image URL" value="' + esc(extraEps.image || '') + '" />' +
           '<input class="input mono" id="pdmEpVideo" style="height:30px;font-size:11.5px" placeholder="Video URL" value="' + esc(extraEps.video || '') + '" />' +
           '<input class="input mono" id="pdmEpStt" style="height:30px;font-size:11.5px" placeholder="STT URL" value="' + esc(extraEps.stt || '') + '" />' +
@@ -1633,6 +1702,7 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
           openai: 'pdmEpOpenai',
           'openai-responses': 'pdmEpResponses',
           anthropic: 'pdmEpAnthropic',
+          decision: 'pdmEpDecision',
           image: 'pdmEpImage',
           video: 'pdmEpVideo',
           stt: 'pdmEpStt',
@@ -2020,6 +2090,9 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
       var filteredCatalog = combinedCatalog.filter(function (item) {
         if (curCat === 'free_local') {
           if (item.category !== 'local' && !item.freeTier && item.requiresKey !== false) return false;
+        } else if (curCat === 'decision') {
+          var hasDec = item.category === 'decision' || (Array.isArray(item.mediaModels) && item.mediaModels.some(function (mm) { return mm && mm.modality === 'decision'; }));
+          if (!hasDec) return false;
         } else if (curCat !== 'all' && item.category !== curCat) {
           return false;
         }
@@ -2033,6 +2106,7 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
       var catTabsHtml = [
         ['all', t('全部', 'All')],
         ['media', t('语音与媒体', 'Voice & Media')],
+        ['decision', t('决策 / 审核', 'Decision & Guardrail')],
         ['free_local', t('免费 / 本地', 'Free & Local')],
         ['global', t('国际常用', 'Global')],
         ['cn', t('国内直连', 'China')],
@@ -2223,7 +2297,14 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
         '</div>';
 
       var logRows = (state.routingLog || []).map(function (e) {
-        return '<tr><td>' + esc(fmtTime(e.atMs)) + '</td><td class="mono">' + esc(e.agentId) + '</td><td>' + esc(e.scenario || 'chat') + '</td><td class="mono">' + esc(e.model) + '</td><td>' + esc(String(e.attempt || 1)) + '</td><td>' + (e.ok ? '<span class="badge badge-success">OK</span>' : '<span class="badge badge-danger">' + esc(e.error || 'ERR') + '</span>') + '</td></tr>';
+        var okText = 'OK';
+        if (e.label !== undefined || e.latencyMs !== undefined) {
+          var metaParts = [];
+          if (e.label !== undefined) metaParts.push(e.label === null ? 'null' : String(e.label));
+          if (e.latencyMs !== undefined) metaParts.push(String(e.latencyMs) + 'ms');
+          if (metaParts.length > 0) okText = 'OK · ' + metaParts.join(' ');
+        }
+        return '<tr><td>' + esc(fmtTime(e.atMs)) + '</td><td class="mono">' + esc(e.agentId) + '</td><td>' + esc(e.scenario || 'chat') + '</td><td class="mono">' + esc(e.model) + '</td><td>' + esc(String(e.attempt || 1)) + '</td><td>' + (e.ok ? '<span class="badge badge-success">' + esc(okText) + '</span>' : '<span class="badge badge-danger">' + esc(e.error || 'ERR') + '</span>') + '</td></tr>';
       }).join('');
 
       bodyHtml =
@@ -3013,6 +3094,7 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
           if (res.mediaConfig) state.mediaConfig = res.mediaConfig;
           var labelMap = {
             chat: t('默认对话模型', 'default Chat model'),
+            decision: t('快速决策门控 (decisionGate)', 'Decision Gate'),
             image: t('默认生图模型', 'default Image model'),
             video: t('默认视频模型', 'default Video model'),
             stt: t('默认语音识别 (STT)', 'default STT model'),
@@ -4875,11 +4957,18 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
   function openQuickConnectModal(preset) {
     var modelsList = preset.models || preset.defaultModels || [];
     var mediaModelsList = Array.isArray(preset.mediaModels) ? preset.mediaModels : [];
-    var isMediaOnly = modelsList.length === 0 && mediaModelsList.length > 0;
+    var decisionModelsList = mediaModelsList.filter(function (mm) { return mm && mm.modality === 'decision'; });
+    var nonDecisionMediaList = mediaModelsList.filter(function (mm) { return mm && mm.modality !== 'decision'; });
+    var isDecisionOnly = modelsList.length === 0 && decisionModelsList.length > 0 && nonDecisionMediaList.length === 0;
+    var isMediaOnly = modelsList.length === 0 && nonDecisionMediaList.length > 0 && !isDecisionOnly;
     var modelOpts = modelsList.map(function (m) {
       return '<option value="' + esc(m) + '">' + esc(m) + '</option>';
     }).join('');
-    var primaryMedia = mediaModelsList[0] || null;
+    var decisionOpts = decisionModelsList.map(function (mm) {
+      return '<option value="' + esc(mm.id) + '">' + esc((mm.displayName || mm.id) + ' (' + mm.id + ')') + '</option>';
+    }).join('');
+    var primaryMedia = nonDecisionMediaList[0] || null;
+    var primaryDecision = decisionModelsList[0] || null;
     var providers = (state.modelResp && state.modelResp.config && state.modelResp.config.providers) || [];
     var existingProv = providers.find(function (p) { return p.id === ('prov-' + preset.id) || p.id === preset.id; });
     var keyPlaceholder = preset.requiresKey !== false
@@ -4891,10 +4980,22 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
 
     var mediaPillsHtml = isMediaOnly
       ? '<div class="field-group"><label class="field-label">' + esc(t('内置语音 / 媒体模型', 'Built-in Voice / Media Models')) + '</label>' +
-        '<div class="media-model-chips">' + mediaModelsList.map(function (mm) {
+        '<div class="media-model-chips">' + nonDecisionMediaList.map(function (mm) {
           return '<span class="media-model-chip active" style="cursor:default">' + esc(mm.modality.toUpperCase() + ' · ' + mm.id) + '</span>';
         }).join('') + '</div></div>'
       : '';
+
+    var decisionSectionHtml = isDecisionOnly
+      ? ('<div class="field-group"><label class="field-label">' + esc(t('决策 / 重排模型 (Decision Model)', 'Decision / Rerank Model')) + '</label>' +
+        '<select class="select mono" id="qcDecisionModel">' + decisionOpts + '</select></div>' +
+        '<div class="field-group"><label class="row" style="gap:10px;font-size:12.5px">' + switchHtml('qcApplyDecisionGate', true) + '<span>' + esc(t('接入后立即设为快速决策门控 (decisionGate)', 'Set as Decision Gate (decisionGate) after connect')) + '</span></label></div>')
+      : ((!isMediaOnly && decisionModelsList.length > 0)
+          ? ('<div class="field-group" style="padding:10px 12px;border-radius:10px;background:var(--bg-subtle);border:1px solid var(--border-subtle)">' +
+            '<label class="field-label" style="margin-bottom:6px">' + esc(t('内置决策 / 审核模型（可选）', 'Built-in Decision / Guardrail Model (optional)')) + '</label>' +
+            '<select class="select mono" id="qcDecisionModel" style="margin-bottom:8px">' + decisionOpts + '</select>' +
+            '<label class="row" style="gap:10px;font-size:12px">' + switchHtml('qcApplyDecisionGate', false) + '<span>' + esc(t('同时接入内置决策模型并设为快速决策门控 (decisionGate)', 'Also connect and bind as Decision Gate (decisionGate)')) + '</span></label>' +
+            '</div>')
+          : '');
 
     var body =
       '<div class="row" style="gap:10px;align-items:center;margin-bottom:12px">' +
@@ -4908,14 +5009,19 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
       '<div class="field-group"><label class="field-label">Base URL</label><input class="input mono" id="qcBaseUrl" value="' + esc(preset.baseUrl || '') + '" required /></div>' +
       (isMediaOnly
         ? mediaPillsHtml
-        : ('<div class="field-group"><label class="field-label">' + esc(t('初始模型 (Model)', 'Starter Model')) + '</label>' +
-          (modelOpts ? '<select class="select mono" id="qcModel">' + modelOpts + '</select>' : '<input class="input mono" id="qcModel" placeholder="model-id" required />') +
-          '</div>')) +
+        : isDecisionOnly
+          ? ''
+          : ('<div class="field-group"><label class="field-label">' + esc(t('初始模型 (Model)', 'Starter Model')) + '</label>' +
+            (modelOpts ? '<select class="select mono" id="qcModel">' + modelOpts + '</select>' : '<input class="input mono" id="qcModel" placeholder="model-id" required />') +
+            '</div>')) +
       '<div class="field-group"><label class="field-label">API Key</label><input class="input" id="qcApiKey" type="password" placeholder="' + esc(keyPlaceholder) + '"' + (keyRequired ? ' required' : '') + ' /></div>' +
       (isMediaOnly
         ? '<div class="field-group"><label class="row" style="gap:10px;font-size:12.5px">' + switchHtml('qcApplyMediaDefault', true) + '<span>' + esc(t('接入后立即设为默认 ' + (primaryMedia ? primaryMedia.modality.toUpperCase() : '媒体') + ' 服务', 'Set as default ' + (primaryMedia ? primaryMedia.modality.toUpperCase() : 'media') + ' provider')) + '</span></label></div>'
-        : ('<div class="field-group"><label class="row" style="gap:10px;font-size:12.5px">' + switchHtml('qcAutoSync', true) + '<span>' + esc(t('接入后自动同步最新模型列表', 'Auto-sync model list after connect')) + '</span></label></div>' +
-          '<div class="field-group"><label class="row" style="gap:10px;font-size:12.5px">' + switchHtml('qcSetAsDefault', false) + '<span>' + esc(t('设为当前默认主模型 (不勾选则保留现有默认路由)', 'Set as default primary model (preserves existing defaultRoute if off)')) + '</span></label></div>')) +
+        : isDecisionOnly
+          ? decisionSectionHtml
+          : ('<div class="field-group"><label class="row" style="gap:10px;font-size:12.5px">' + switchHtml('qcAutoSync', true) + '<span>' + esc(t('接入后自动同步最新模型列表', 'Auto-sync model list after connect')) + '</span></label></div>' +
+            '<div class="field-group"><label class="row" style="gap:10px;font-size:12.5px">' + switchHtml('qcSetAsDefault', false) + '<span>' + esc(t('设为当前默认主模型 (不勾选则保留现有默认路由)', 'Set as default primary model (preserves existing defaultRoute if off)')) + '</span></label></div>' +
+            decisionSectionHtml)) +
       '<div class="row" style="justify-content:flex-end;margin-top:14px"><button type="submit" class="btn btn-sm">' + esc(t('立即接入', 'Connect Now')) + '</button></div>' +
       '</form>';
 
@@ -4924,23 +5030,37 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
         e.preventDefault();
         var modelEl = document.getElementById('qcModel');
         var model = modelEl ? modelEl.value : '';
+        var decModelEl = document.getElementById('qcDecisionModel');
+        var decModel = decModelEl ? decModelEl.value : (primaryDecision ? primaryDecision.id : '');
         var baseUrl = (document.getElementById('qcBaseUrl') && document.getElementById('qcBaseUrl').value.trim()) || preset.baseUrl;
         var apiKey = document.getElementById('qcApiKey').value.trim();
         var autoSync = Boolean(document.getElementById('qcAutoSync') && document.getElementById('qcAutoSync').checked);
         var setAsDefault = Boolean(document.getElementById('qcSetAsDefault') && document.getElementById('qcSetAsDefault').checked);
         var applyMediaDef = Boolean(document.getElementById('qcApplyMediaDefault') && document.getElementById('qcApplyMediaDefault').checked);
+        var applyDecisionGate = Boolean(document.getElementById('qcApplyDecisionGate') && document.getElementById('qcApplyDecisionGate').checked);
         try {
+          var payload = {
+            presetId: preset.id,
+            baseUrl: baseUrl || undefined,
+            apiKey: apiKey || undefined,
+            setAsDefault: (isMediaOnly || isDecisionOnly) ? false : setAsDefault,
+            autoSync: (isMediaOnly || isDecisionOnly) ? false : autoSync
+          };
+          if (isMediaOnly || isDecisionOnly) {
+            payload.models = [];
+          } else {
+            payload.model = model;
+          }
+          if (isDecisionOnly) {
+            payload.decisionModel = decModel || undefined;
+            payload.setAsDecisionGate = applyDecisionGate;
+          } else if (applyDecisionGate && decModel) {
+            payload.decisionModel = decModel;
+            payload.setAsDecisionGate = true;
+          }
           var res = await api('/models/quick-connect', {
             method: 'POST',
-            body: JSON.stringify({
-              presetId: preset.id,
-              baseUrl: baseUrl || undefined,
-              models: isMediaOnly ? [] : undefined,
-              model: isMediaOnly ? undefined : model,
-              apiKey: apiKey || undefined,
-              setAsDefault: isMediaOnly ? false : setAsDefault,
-              autoSync: isMediaOnly ? false : autoSync
-            })
+            body: JSON.stringify(payload)
           });
           if (isMediaOnly && applyMediaDef && primaryMedia && res.providerId) {
             await api('/model/providers/' + encodeURIComponent(res.providerId) + '/set-media-default', {
@@ -4957,7 +5077,7 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
           };
           if (res.syncedCatalogs) state.syncedCatalogs = res.syncedCatalogs;
           close();
-          toast(t('服务商接入成功: ', 'Connected: ') + titleLabel + (model ? (' (' + model + ')') : (primaryMedia ? (' · ' + primaryMedia.id) : '')) + (res.syncedModelsCount ? (' · ' + res.syncedModelsCount + t(' 个模型', ' models')) : ''), 'success');
+          toast(t('服务商接入成功: ', 'Connected: ') + titleLabel + (model ? (' (' + model + ')') : (decModel && isDecisionOnly ? (' · ' + decModel) : (primaryMedia ? (' · ' + primaryMedia.id) : ''))) + (res.decisionGateChanged ? (' · ' + t('已设为决策门控', 'Decision Gate set')) : '') + (res.syncedModelsCount ? (' · ' + res.syncedModelsCount + t(' 个模型', ' models')) : ''), 'success');
           await loadModels();
           render();
           if (res.providerId && (preset.id === 'openrouter-free' || preset.id === 'openrouter' || String(preset.baseUrl || '').indexOf('openrouter.ai') !== -1)) {
@@ -5124,9 +5244,10 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
       '<div class="mq-form-row-label">' + esc(t('模型', 'Models')) + '</div>' +
       '<div class="mq-form-row-body">' +
       '<div class="row" style="gap:8px;flex-wrap:nowrap">' +
-      '<input class="input mono" id="pmModelsInput" style="flex:1" value="' + esc(initModelsStr) + '" placeholder="' + esc(t('模型 ID，逗号分隔 · 例如 gpt-5.4, claude-sonnet-4-5', 'Model IDs, comma-separated')) + '" />' +
+      '<input class="input mono" id="pmModelsInput" style="flex:1" value="' + esc(initModelsStr) + '" placeholder="' + esc(t('模型 ID，逗号分隔 · 例如 gpt-5.4, gemini-decision-1, rerank-v3.5', 'Model IDs, comma-separated (supports chat, decision, rerank)')) + '" />' +
       '<button type="button" class="btn btn-secondary btn-xs" id="pmFetchModelsBtn" style="flex-shrink:0;height:34px">' + esc(t('获取模型', 'Fetch Models')) + '</button>' +
       '</div>' +
+      '<label class="row" style="gap:6px;font-size:11.5px;color:var(--text-secondary);cursor:pointer;margin-top:4px;width:fit-content"><input type="checkbox" id="pmBindDecisionGate" /><span>' + esc(t('如包含决策 / 审核 / 重排模型，保存后自动设为快速决策门控 (decisionGate)', 'If decision/moderation/rerank model included, bind as Decision Gate on save')) + '</span></label>' +
       '<div id="pmFetchedModelsSlot" style="display:flex;flex-wrap:wrap;gap:5px;max-height:140px;overflow-y:auto"></div>' +
       '</div>' +
       '</div>' +
@@ -5172,6 +5293,7 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
       '<div class="field-group" style="margin:0"><label class="field-label">OpenAI Chat URL</label><input class="input mono" id="pmEpOpenai" placeholder="https://.../v1" value="' + esc(curExtraEps.openai || '') + '" /></div>' +
       '<div class="field-group" style="margin:0"><label class="field-label">OpenAI Responses URL</label><input class="input mono" id="pmEpResponses" placeholder="https://.../v1" value="' + esc(curExtraEps['openai-responses'] || '') + '" /></div>' +
       '<div class="field-group" style="margin:0"><label class="field-label">Anthropic URL</label><input class="input mono" id="pmEpAnthropic" placeholder="https://..." value="' + esc(curExtraEps.anthropic || '') + '" /></div>' +
+      '<div class="field-group" style="margin:0"><label class="field-label">Decision / Rerank URL</label><input class="input mono" id="pmEpDecision" placeholder="https://.../rerank" value="' + esc(curExtraEps.decision || '') + '" /></div>' +
       '<div class="field-group" style="margin:0"><label class="field-label">Image URL</label><input class="input mono" id="pmEpImage" placeholder="https://.../v1/images/generations" value="' + esc(curExtraEps.image || '') + '" /></div>' +
       '<div class="field-group" style="margin:0"><label class="field-label">STT URL</label><input class="input mono" id="pmEpStt" placeholder="https://.../v1/audio/transcriptions" value="' + esc(curExtraEps.stt || '') + '" /></div>' +
       '<div class="field-group" style="margin:0"><label class="field-label">TTS URL</label><input class="input mono" id="pmEpTts" placeholder="https://.../v1/audio/speech" value="' + esc(curExtraEps.tts || '') + '" /></div>' +
@@ -5429,6 +5551,11 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
           var slot = document.getElementById('pmDetectResultSlot');
           if (slot) slot.innerHTML = '<span class="mq-probe-chip">' + esc(t('正在检测 ' + list.length + ' 个模型...', 'Testing ' + list.length + ' models...')) + '</span>';
           testModelsBtn.disabled = true;
+          var inlineEps = {};
+          [['openai', 'pmEpOpenai'], ['openai-responses', 'pmEpResponses'], ['anthropic', 'pmEpAnthropic'], ['decision', 'pmEpDecision'], ['image', 'pmEpImage'], ['stt', 'pmEpStt'], ['tts', 'pmEpTts']].forEach(function (pair) {
+            var ev = document.getElementById(pair[1]) ? document.getElementById(pair[1]).value.trim() : '';
+            if (ev) inlineEps[pair[0]] = ev;
+          });
           try {
             var res = await api('/model/providers/test-models', {
               method: 'POST',
@@ -5438,7 +5565,8 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
                 apiKey: document.getElementById('pmApiKey').value.trim() || undefined,
                 providerId: existing ? existing.id : undefined,
                 models: list,
-                headers: parseProviderHeadersText(document.getElementById('pmAdvHeaders').value)
+                headers: parseProviderHeadersText(document.getElementById('pmAdvHeaders').value),
+                extraEndpoints: Object.keys(inlineEps).length > 0 ? inlineEps : undefined
               })
             });
             if (slot) {
@@ -5467,7 +5595,7 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
         var hdrs = parseProviderHeadersText(document.getElementById('pmAdvHeaders').value);
         var tSec = Number(document.getElementById('pmAdvTimeoutSec').value || 0);
         var nextEps = {};
-        [['openai', 'pmEpOpenai'], ['openai-responses', 'pmEpResponses'], ['anthropic', 'pmEpAnthropic'], ['image', 'pmEpImage'], ['stt', 'pmEpStt'], ['tts', 'pmEpTts']].forEach(function (pair) {
+        [['openai', 'pmEpOpenai'], ['openai-responses', 'pmEpResponses'], ['anthropic', 'pmEpAnthropic'], ['decision', 'pmEpDecision'], ['image', 'pmEpImage'], ['stt', 'pmEpStt'], ['tts', 'pmEpTts']].forEach(function (pair) {
           var v = document.getElementById(pair[1]) ? document.getElementById(pair[1]).value.trim() : '';
           if (v) nextEps[pair[0]] = v;
         });
@@ -5516,6 +5644,17 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
             });
           }
         });
+
+        var bindDecEl = document.getElementById('pmBindDecisionGate');
+        if (bindDecEl && bindDecEl.checked) {
+          var decMid = modelIds.find(function (mid) { return isUiDecisionModelId(mid); });
+          var matchedProf = decMid ? cfg.profiles.find(function (pr) { return pr.providerId === provId && pr.model === decMid; }) : null;
+          if (matchedProf) {
+            cfg.scenarioRoutes = Object.assign({}, cfg.scenarioRoutes || {}, {
+              decisionGate: { profileId: matchedProf.id, effort: 'default' }
+            });
+          }
+        }
 
         try {
           state.modelResp = await api('/model', { method: 'PUT', body: JSON.stringify(cfg) });

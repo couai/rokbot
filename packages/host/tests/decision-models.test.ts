@@ -128,10 +128,12 @@ describe('Phase 0: decision modality classification and catalog isolation', () =
     const router = new ModelRouter(db, { forceDemo: false, fetchImpl: mockFetch });
     const res = await router.syncCatalog({ providerId: 'prov-google', autoImportChatProfiles: true });
     expect(res.ok).toBe(true);
-    expect(res.counts?.decision).toBe(1);
+    // Live gemini-decision-1 + built-in gemini-decision-2 from gemini-free provider catalog
+    expect(res.counts?.decision).toBe(2);
     expect(res.counts?.chat).toBe(1);
     const updatedCfg = db.getModelConfigRow().config;
     expect(updatedCfg.profiles.some((p) => p.model === 'gemini-decision-1')).toBe(false);
+    expect(updatedCfg.profiles.some((p) => p.model === 'gemini-decision-2')).toBe(false);
     expect(updatedCfg.profiles.some((p) => p.model === 'gemini-2.5-flash')).toBe(true);
   });
 });

@@ -27,6 +27,8 @@ import {
   createStepBudgetWarningReminder,
   createSubagentMaxStepsFallbackText,
   createUnofferedToolCallsReminder,
+  decideMidTurnSteerIntent,
+  decideSemanticLoopProgress,
   DeferredInteractionPauseError,
   drainPendingWrites,
   EMPTY_RESPONSE_NUDGE_PROMPT,
@@ -62,9 +64,15 @@ import {
   type SummarizableEntry,
   type TurnSteerHandle,
 } from './engine/index.js';
-import { GroupOrchestrator, isSilentGroupReply, planWaveBatches, runOrderedWave } from './group-orchestrator.js';
+import {
+  arbitrateUnmentionedGroupSpeakers,
+  GroupOrchestrator,
+  isSilentGroupReply,
+  planWaveBatches,
+  runOrderedWave,
+} from './group-orchestrator.js';
 import { isOasisAvailable } from './oasis-browser.js';
-import { ProactiveEngine } from './proactive.js';
+import { evaluateProactiveDecisionGate, ProactiveEngine } from './proactive.js';
 import { PromptAssembler, type PromptRole } from './prompt-assembler.js';
 import { isInputTokenLimitError, ProviderError } from './providers/index.js';
 import { stripThinkTagBlocks, ThinkTagSplitter } from './providers/think-tag-filter.js';
@@ -632,6 +640,22 @@ export class AgentKernel {
     this.proactive.setTriggerHandler(async (agentId, userId, promptHint) => {
       await this.runHiddenTurn(agentId, userId, promptHint, { role: 'parent' });
       await this.drainAgent(agentId);
+    });
+    this.proactive.setDecisionGate(async (ctx) => {
+      if (this.isDemoLlmMode()) return null;
+      const gate = await this.router.resolveDecisionProvider({ scenario: 'decisionGate' }).catch(() => null);
+      if (!gate || gate.provider.kind === 'openai-moderation') return null;
+      const res = await evaluateProactiveDecisionGate(gate.provider, ctx);
+      this.router.recordDecisionLog({
+        agentId: ctx.agentId,
+        scenario: 'proactiveGate',
+        providerId: gate.providerId,
+        model: gate.model,
+        ok: res.decision !== null,
+        label: res.decision,
+        ...(res.latencyMs !== undefined ? { latencyMs: res.latencyMs } : {}),
+      });
+      return res.decision;
     });
     this.tools = new ToolRunner(
       db,
@@ -1914,24 +1938,64 @@ export class AgentKernel {
   }
 
   /** The members a group turn starts with. Empty when the ones it was meant for are gone or done. */
-  private firstGroupWave(
+  private async resolveFirstGroupWave(
     group: AgentRecord,
     promptText: string,
+    signal: AbortSignal,
     turnOpts?: TurnOptions,
-  ): Array<{ speaker: AgentRecord; hop: number; addressedBy: string[] }> {
+  ): Promise<{ wave: Array<{ speaker: AgentRecord; hop: number; addressedBy: string[] }>; silentSkip: boolean }> {
     const relay = turnOpts?.groupRelay;
     if (relay) {
       const postedSince = new Set(this.db.listBotPostsAfterSeq(group.id, relay.afterSeq).map((post) => post.authorId));
-      return relay.wave.flatMap(({ speakerId, hop, addressedBy }) =>
+      const wave = relay.wave.flatMap(({ speakerId, hop, addressedBy }) =>
         postedSince.has(speakerId)
           ? []
           : this.groupOrchestrator.selectMembers(group, [speakerId]).map((speaker) => ({ speaker, hop, addressedBy })),
       );
+      return { wave, silentSkip: false };
     }
-    const speakers = turnOpts?.groupSpeakerIds
-      ? this.groupOrchestrator.selectMembers(group, turnOpts.groupSpeakerIds)
-      : this.groupOrchestrator.selectInitialSpeakers(group, promptText);
-    return speakers.map((speaker) => ({ speaker, hop: 1, addressedBy: [] }));
+    if (turnOpts?.groupSpeakerIds) {
+      const speakers = this.groupOrchestrator.selectMembers(group, turnOpts.groupSpeakerIds);
+      return { wave: speakers.map((speaker) => ({ speaker, hop: 1, addressedBy: [] })), silentSkip: false };
+    }
+    const meta = this.groupOrchestrator.selectInitialSpeakersWithMeta(group, promptText);
+    let chosenSpeakers = meta.speakers;
+    if (!meta.explicit && meta.members.length > 0 && !this.isDemoLlmMode()) {
+      const gate = await this.router.resolveDecisionProvider({ scenario: 'decisionGate' }).catch(() => null);
+      if (gate && gate.provider.kind !== 'openai-moderation') {
+        const recentEntries = this.db.getTranscriptTail(group.id, undefined, 6).entries;
+        const recentContext = recentEntries
+          .filter((e) => e.kind === 'message' || e.kind === 'send-message')
+          .map((e) => {
+            const msg = e as { role?: string; content?: string; message?: { content?: string }; author?: { name?: string } };
+            const who = msg.author?.name || msg.role || 'member';
+            return `${who}: ${(msg.content ?? msg.message?.content ?? '').slice(0, 200)}`;
+          })
+          .join('\n');
+        const arb = await arbitrateUnmentionedGroupSpeakers(gate.provider, {
+          members: meta.members,
+          promptText,
+          recentContext,
+          signal,
+        });
+        this.router.recordDecisionLog({
+          agentId: group.id,
+          scenario: 'groupArbitration',
+          providerId: gate.providerId,
+          model: gate.model,
+          ok: arb.action !== 'fallback',
+          label: arb.label,
+          ...(arb.latencyMs !== undefined ? { latencyMs: arb.latencyMs } : {}),
+        });
+        if (arb.action === 'silent') {
+          return { wave: [], silentSkip: true };
+        }
+        if (arb.action === 'speak' && arb.speakers.length > 0) {
+          chosenSpeakers = arb.speakers;
+        }
+      }
+    }
+    return { wave: chosenSpeakers.map((speaker) => ({ speaker, hop: 1, addressedBy: [] })), silentSkip: false };
   }
 
   private async runGroupSpeakers(
@@ -1943,8 +2007,12 @@ export class AgentKernel {
     regeneratedFromEntryId?: string,
     turnOpts?: TurnOptions,
   ): Promise<Usage> {
-    let currentWave = this.firstGroupWave(group, promptText, turnOpts);
+    const first = await this.resolveFirstGroupWave(group, promptText, signal, turnOpts);
+    let currentWave = first.wave;
     const agg: Usage = { input: 0, output: 0, cacheRead: 0, reasoning: 0 };
+    if (first.silentSkip) {
+      return agg;
+    }
     if (currentWave.length === 0) {
       if (turnOpts?.groupRelay || turnOpts?.groupSpeakerIds) return agg;
       return this.runBotLoop(group, group, userId, requestId, signal, true, regeneratedFromEntryId, turnOpts);
@@ -2769,10 +2837,50 @@ export class AgentKernel {
         if (steerHandle) {
           const steers = this.turnSteer.drain(convId, steerHandle);
           if (steers.length > 0) {
+            const steerGate = !this.isDemoLlmMode()
+              ? await this.router.resolveDecisionProvider({ scenario: 'decisionGate' }).catch(() => null)
+              : null;
+            const activeTurnSummary =
+              steerGate && steerGate.provider.kind !== 'openai-moderation'
+                ? ([...messages].reverse().find((m) => m.role === 'user')?.content ?? '')
+                : '';
+            let steeredAny = false;
             for (const s of steers) {
+              if (steerGate && steerGate.provider.kind !== 'openai-moderation' && activeTurnSummary) {
+                const intent = await decideMidTurnSteerIntent(steerGate.provider, {
+                  activeTurnSummary,
+                  incomingMessage: s.text,
+                  signal,
+                });
+                this.router.recordDecisionLog({
+                  agentId: convId,
+                  scenario: 'steerIntent',
+                  providerId: steerGate.providerId,
+                  model: steerGate.model,
+                  ok: intent.decision !== null,
+                  label: intent.decision,
+                  ...(intent.latencyMs !== undefined ? { latencyMs: intent.latencyMs } : {}),
+                });
+                if (intent.decision === 'QUEUE_NEXT_TURN') {
+                  const queuedWorkKey = this.pendingWorkLedger.beginTurn(
+                    convId,
+                    `queued-${uuid().slice(0, 12)}`,
+                    s.text,
+                    Date.now(),
+                    { userId, role: 'parent', resumeAttempts: 0 },
+                  );
+                  this.enqueueTurn(convId, () =>
+                    this.executeTurn(convId, userId, s.text, undefined, { pendingWorkKey: queuedWorkKey }),
+                  );
+                  continue;
+                }
+              }
               messages.push({ role: 'user', content: s.text });
+              steeredAny = true;
             }
-            unbackedPromiseNudged = false;
+            if (steeredAny) {
+              unbackedPromiseNudged = false;
+            }
           }
         }
 
@@ -4206,13 +4314,45 @@ export class AgentKernel {
         minRepetitions: 3,
         shouldOnlyCheckToolArgs: true,
       });
-      if (loopCheck.loopDetected) {
+      let semanticLoopTriggered = false;
+      if (
+        !loopCheck.loopDetected &&
+        turnState.stepIndex >= 6 &&
+        turnState.stepIndex % 3 === 0 &&
+        !this.isDemoLlmMode()
+      ) {
+        const loopGate = await this.router.resolveDecisionProvider({ scenario: 'decisionGate' }).catch(() => null);
+        if (loopGate && loopGate.provider.kind !== 'openai-moderation') {
+          const recentSteps = messages
+            .filter((m) => m.role === 'assistant' || m.role === 'tool')
+            .slice(-6)
+            .map((m) => {
+              if (m.role === 'tool') {
+                return `tool(${m.name || 'result'}): ${String(m.content ?? '').slice(0, 300)}`;
+              }
+              const tc = (m.toolCalls ?? []).map((c) => `${c.name}(${JSON.stringify(c.arguments ?? {}).slice(0, 120)})`).join(', ');
+              return `assistant: ${String(m.content ?? '').slice(0, 180)}${tc ? ` [calls: ${tc}]` : ''}`;
+            });
+          const sem = await decideSemanticLoopProgress(loopGate.provider, { recentSteps, signal });
+          this.router.recordDecisionLog({
+            agentId: convId,
+            scenario: 'semanticLoop',
+            providerId: loopGate.providerId,
+            model: loopGate.model,
+            ok: sem.decision !== null,
+            label: sem.decision,
+            ...(sem.latencyMs !== undefined ? { latencyMs: sem.latencyMs } : {}),
+          });
+          semanticLoopTriggered = sem.decision === 'STUCK_LOOP';
+        }
+      }
+      if (loopCheck.loopDetected || semanticLoopTriggered) {
         const action = turnState.onMultiMessageLoopDetected();
         if (action === 'nudge') {
           messages.push(
             createLoopReminderMessage({
-              kind: loopCheck.loopKind,
-              evidenceFingerprint: loopCheck.evidenceFingerprint,
+              kind: loopCheck.loopDetected ? loopCheck.loopKind : 'multi_message',
+              evidenceFingerprint: loopCheck.loopDetected ? loopCheck.evidenceFingerprint : undefined,
             }),
           );
         } else {

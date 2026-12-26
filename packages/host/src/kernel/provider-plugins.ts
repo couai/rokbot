@@ -22,7 +22,7 @@ export type ProviderPluginCategory =
 export interface ProviderPluginMediaModel {
   id: string;
   displayName: string;
-  modality: 'image' | 'stt' | 'tts' | 'realtime';
+  modality: 'image' | 'video' | 'stt' | 'tts' | 'realtime' | 'decision';
 }
 
 export interface ProviderPluginOAuthConfig {
@@ -374,7 +374,7 @@ export function validateAndNormalizeManifest(raw: unknown): ProviderPluginManife
 
   let mediaModels: ProviderPluginMediaModel[] | undefined;
   if (Array.isArray(obj.mediaModels)) {
-    const validMods = new Set(['image', 'stt', 'tts', 'realtime']);
+    const validMods = new Set(['image', 'video', 'stt', 'tts', 'realtime', 'decision']);
     const list: ProviderPluginMediaModel[] = [];
     for (const item of obj.mediaModels) {
       if (!item || typeof item !== 'object') continue;

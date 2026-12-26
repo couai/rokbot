@@ -3,12 +3,12 @@
  * with authentic icon keys, default models, and built-in media model metadata.
  */
 
-export type ProviderCategory = 'global' | 'cn' | 'aggregator' | 'local' | 'media';
+export type ProviderCategory = 'global' | 'cn' | 'aggregator' | 'local' | 'media' | 'decision';
 
 export interface ProviderCatalogMediaModel {
   id: string;
   displayName: string;
-  modality: 'image' | 'video' | 'stt' | 'tts' | 'realtime';
+  modality: 'image' | 'video' | 'stt' | 'tts' | 'realtime' | 'decision';
 }
 
 export interface CommonProviderPreset {
@@ -52,6 +52,7 @@ export const COMMON_PROVIDER_CATALOG: readonly CommonProviderPreset[] = [
       { id: 'gpt-4o-mini-tts', displayName: 'GPT-4o Mini TTS', modality: 'tts' },
       { id: 'tts-1', displayName: 'TTS 1', modality: 'tts' },
       { id: 'gpt-4o-realtime-preview', displayName: 'GPT-4o Realtime', modality: 'realtime' },
+      { id: 'omni-moderation-latest', displayName: 'Omni Moderation', modality: 'decision' },
     ],
     badge: 'Official',
     description: 'Official OpenAI API for GPT, o-series, Image, STT, TTS & Realtime.',
@@ -90,6 +91,8 @@ export const COMMON_PROVIDER_CATALOG: readonly CommonProviderPreset[] = [
       { id: 'imagen-3.0-generate-002', displayName: 'Imagen 3', modality: 'image' },
       { id: 'gemini-2.5-flash-image', displayName: 'Gemini 2.5 Flash Image', modality: 'image' },
       { id: 'gemini-2.5-flash-preview-tts', displayName: 'Gemini 2.5 Flash TTS', modality: 'tts' },
+      { id: 'gemini-decision-1', displayName: 'Gemini Decision 1', modality: 'decision' },
+      { id: 'gemini-decision-2', displayName: 'Gemini Decision 2', modality: 'decision' },
     ],
     badge: 'AI Studio',
     description: 'Google AI Studio OpenAI-compatible API for Gemini 2.5, Imagen & TTS.',
@@ -128,6 +131,7 @@ export const COMMON_PROVIDER_CATALOG: readonly CommonProviderPreset[] = [
     mediaModels: [
       { id: 'whisper-large-v3-turbo', displayName: 'Whisper Large v3 Turbo', modality: 'stt' },
       { id: 'whisper-large-v3', displayName: 'Whisper Large v3', modality: 'stt' },
+      { id: 'meta-llama/llama-guard-4-12b', displayName: 'Llama Guard 4 12B', modality: 'decision' },
     ],
     badge: 'Ultra Fast',
     description: 'High-speed LPU inference for Llama, Qwen & Whisper Large v3.',
@@ -359,6 +363,7 @@ export const COMMON_PROVIDER_CATALOG: readonly CommonProviderPreset[] = [
       { id: 'black-forest-labs/FLUX.1-schnell', displayName: 'FLUX.1 Schnell', modality: 'image' },
       { id: 'FunAudioLLM/SenseVoiceSmall', displayName: 'SenseVoice Small', modality: 'stt' },
       { id: 'FunAudioLLM/CosyVoice2-0.5B', displayName: 'CosyVoice2 0.5B', modality: 'tts' },
+      { id: 'BAAI/bge-reranker-v2-m3', displayName: 'BGE Reranker v2 M3', modality: 'decision' },
     ],
     badge: '国内直连',
     description: 'SiliconFlow multi-modal cloud for DeepSeek, Qwen, FLUX, SenseVoice & CosyVoice.',
@@ -747,6 +752,54 @@ export const COMMON_PROVIDER_CATALOG: readonly CommonProviderPreset[] = [
     descriptionZh: 'Fal.ai 高速 Serverless FLUX 图像生成接口。',
     websiteUrl: 'https://fal.ai',
     docsUrl: 'https://fal.ai/dashboard/keys',
+  },
+
+  /* ----------------------------- Decision & Guardrail ----------------------------- */
+  {
+    id: 'cohere-decision',
+    name: 'Cohere Rerank',
+    nameZh: 'Cohere 决策 / 重排',
+    category: 'decision',
+    iconKey: 'cohere',
+    apiFormat: 'openai',
+    baseUrl: 'https://api.cohere.com/v2',
+    extraEndpoints: {
+      decision: 'https://api.cohere.com/v2/rerank',
+    },
+    requiresKey: true,
+    models: [],
+    mediaModels: [
+      { id: 'rerank-v3.5', displayName: 'Cohere Rerank v3.5', modality: 'decision' },
+      { id: 'rerank-multilingual-v3.0', displayName: 'Cohere Rerank Multilingual v3.0', modality: 'decision' },
+    ],
+    badge: 'Rerank / Decision',
+    description: 'Cohere Rerank v2 API for fast semantic candidate ranking and decision gating.',
+    descriptionZh: 'Cohere Rerank v2 重排接口，可用于候选排序、路由分类与快速决策门控。',
+    websiteUrl: 'https://cohere.com',
+    docsUrl: 'https://dashboard.cohere.com/api-keys',
+  },
+  {
+    id: 'jina-rerank',
+    name: 'Jina AI Reranker',
+    nameZh: 'Jina AI 决策 / 重排',
+    category: 'decision',
+    iconKey: 'jina',
+    apiFormat: 'openai',
+    baseUrl: 'https://api.jina.ai/v1',
+    extraEndpoints: {
+      decision: 'https://api.jina.ai/v1/rerank',
+    },
+    requiresKey: true,
+    freeTier: true,
+    models: [],
+    mediaModels: [
+      { id: 'jina-reranker-v2-base-multilingual', displayName: 'Jina Reranker v2 Multilingual', modality: 'decision' },
+    ],
+    badge: 'Rerank / Decision',
+    description: 'Jina AI multilingual reranker API with free tier for fast decision routing.',
+    descriptionZh: 'Jina AI 多语种重排接口（含免费额度），适合轻量路由与决策门控。',
+    websiteUrl: 'https://jina.ai',
+    docsUrl: 'https://jina.ai/reranker/',
   },
 ];
 

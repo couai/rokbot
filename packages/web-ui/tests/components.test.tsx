@@ -369,6 +369,7 @@ describe('UI components', () => {
     expect(screen.getByTestId('scenario-route-summarization')).toBeInTheDocument();
     expect(screen.getByTestId('scenario-route-memoryExtraction')).toBeInTheDocument();
     expect(screen.getByTestId('scenario-route-autoReview')).toBeInTheDocument();
+    expect(screen.getByTestId('scenario-route-decisionGate')).toBeInTheDocument();
     expect(screen.getByTestId('scenario-route-subagent')).toBeInTheDocument();
     expect(screen.getByTestId('scenario-route-automation')).toBeInTheDocument();
     expect(screen.getByTestId('scenario-route-voiceCall')).toBeInTheDocument();

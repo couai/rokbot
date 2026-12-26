@@ -1,7 +1,7 @@
 import type { ModelProfile, ModelProvider, ModelRoutingConfig, SyncedModelEntry } from '@rokbot/protocol';
 import type { HostDatabase } from '../storage/db.js';
 import { badRequest, notFound } from '../util/http.js';
-import { extractModelFamily } from './model-catalog.js';
+import { classifyModelModality, extractModelFamily } from './model-catalog.js';
 import { findCommonProviderById } from './provider-catalog.js';
 import { ProviderPluginManager } from './provider-plugins.js';
 
@@ -144,10 +144,12 @@ export interface QuickConnectBody {
   apiKey?: string;
   model?: string;
   models?: string[];
+  decisionModel?: string;
   baseUrl?: string;
   name?: string;
   providerId?: string;
   setAsDefault?: boolean;
+  setAsDecisionGate?: boolean;
 }
 
 export interface SanitizedModelConfigSummary {
@@ -169,6 +171,7 @@ export interface SanitizedModelConfigSummary {
   defaultRoute: ModelRoutingConfig['defaultRoute'];
   botRoutes: ModelRoutingConfig['botRoutes'];
   scenarioRoutes: ModelRoutingConfig['scenarioRoutes'];
+  adaptiveRouting?: ModelRoutingConfig['adaptiveRouting'];
 }
 
 export interface QuickConnectResult {
@@ -178,6 +181,8 @@ export interface QuickConnectResult {
   profileId: string;
   profileIds: string[];
   defaultRouteChanged: boolean;
+  decisionProfileId?: string;
+  decisionGateChanged?: boolean;
   config: SanitizedModelConfigSummary;
   configured: boolean;
   reload: {
@@ -240,6 +245,7 @@ export function sanitizeModelConfig(config: ModelRoutingConfig): SanitizedModelC
     defaultRoute: config.defaultRoute,
     botRoutes: config.botRoutes ?? {},
     scenarioRoutes: config.scenarioRoutes ?? {},
+    ...(config.adaptiveRouting ? { adaptiveRouting: config.adaptiveRouting } : {}),
   };
 }
 
@@ -257,7 +263,7 @@ interface ResolvedPreset {
   requiresKey: boolean;
   models: string[];
   websiteUrl?: string;
-  mediaModels?: Array<{ id: string; displayName: string; modality: 'image' | 'video' | 'stt' | 'tts' | 'realtime' }>;
+  mediaModels?: Array<{ id: string; displayName: string; modality: 'image' | 'video' | 'stt' | 'tts' | 'realtime' | 'decision' }>;
 }
 
 function resolveAnyPreset(db: HostDatabase, presetId: string): ResolvedPreset | undefined {
@@ -306,7 +312,9 @@ function resolveAnyPreset(db: HostDatabase, presetId: string): ResolvedPreset | 
 
 /**
  * Connect a curated free/local/common provider preset or installed plugin into `model_config`.
- * Preserves existing `defaultRoute` unless `body.setAsDefault === true`.
+ * Preserves existing `defaultRoute` unless `body.setAsDefault === true` and a non-decision model is connected.
+ * Decision/guardrail/rerank models are classified as `modality: 'decision'`, never hijack `defaultRoute`,
+ * and can bind `scenarioRoutes.decisionGate` via `body.setAsDecisionGate === true`.
  */
 export function quickConnectPreset(db: HostDatabase, body: QuickConnectBody): QuickConnectResult {
   const rawPresetId =
@@ -363,15 +371,30 @@ export function quickConnectPreset(db: HostDatabase, body: QuickConnectBody): Qu
   if (requestedModels.length === 0 && typeof body.model === 'string' && body.model.trim()) {
     requestedModels = [body.model.trim()];
   }
-  if (requestedModels.length === 0) {
+  if (requestedModels.length === 0 && !Array.isArray(body.models)) {
     requestedModels = [...preset.models];
+  }
+
+  const explicitDecisionModel =
+    typeof body.decisionModel === 'string' && body.decisionModel.trim() ? body.decisionModel.trim() : '';
+  const decisionRequestedModels = requestedModels.filter((m) => classifyModelModality(m) === 'decision');
+  const presetFirstDecisionModel = preset.mediaModels?.find((mm) => mm.modality === 'decision')?.id ?? '';
+  const setAsDecisionGate = body.setAsDecisionGate === true;
+  const targetDecisionModel =
+    explicitDecisionModel || decisionRequestedModels[0] || (setAsDecisionGate ? presetFirstDecisionModel : '');
+
+  const modelsToConnect = [...requestedModels];
+  if (targetDecisionModel && !modelsToConnect.includes(targetDecisionModel)) {
+    modelsToConnect.push(targetDecisionModel);
   }
 
   const setAsDefault = body.setAsDefault === true;
   const normalizedBaseUrl = parsedUrl.toString().replace(/\/+$/, '');
 
   const mutated = db.mutateModelConfig<{
-    primaryProfileId: string;
+    primaryChatProfileId: string;
+    decisionProfileId: string;
+    decisionGateChanged: boolean;
     connectedProfileIds: string[];
   }>((cur) => {
     const existingProvider = cur.providers.find((p) => p.id === providerId);
@@ -418,11 +441,13 @@ export function quickConnectPreset(db: HostDatabase, body: QuickConnectBody): Qu
     const profiles: ModelProfile[] = [...cur.profiles];
     const existingProfileIds = new Set(profiles.map((p) => p.id));
     const connectedProfileIds: string[] = [];
+    const profileIdByModel = new Map<string, string>();
 
-    for (const modelName of requestedModels) {
+    for (const modelName of modelsToConnect) {
       const existing = profiles.find((p) => p.providerId === providerId && p.model === modelName);
       if (existing) {
         connectedProfileIds.push(existing.id);
+        profileIdByModel.set(modelName, existing.id);
         continue;
       }
       const id = makeUniqueProfileId(preset.id, modelName, existingProfileIds);
@@ -436,17 +461,31 @@ export function quickConnectPreset(db: HostDatabase, body: QuickConnectBody): Qu
         summaryThresholdTokens: 96_000,
       });
       connectedProfileIds.push(id);
+      profileIdByModel.set(modelName, id);
     }
 
-    const primaryProfileId = connectedProfileIds[0] ?? '';
+    const firstChatModel = requestedModels.find((m) => classifyModelModality(m) !== 'decision');
+    const primaryChatProfileId = firstChatModel ? profileIdByModel.get(firstChatModel) ?? '' : '';
+    const decisionProfileId = targetDecisionModel ? profileIdByModel.get(targetDecisionModel) ?? '' : '';
+
     const nextDefaultRoute =
-      setAsDefault && primaryProfileId
+      setAsDefault && primaryChatProfileId
         ? {
-            profileId: primaryProfileId,
+            profileId: primaryChatProfileId,
             effort: cur.defaultRoute?.effort ?? ('default' as const),
             fallbacks: cur.defaultRoute?.fallbacks ?? [],
           }
         : cur.defaultRoute;
+
+    const nextScenarioRoutes = { ...(cur.scenarioRoutes ?? {}) };
+    let decisionGateChanged = false;
+    if (setAsDecisionGate && decisionProfileId) {
+      nextScenarioRoutes.decisionGate = {
+        profileId: decisionProfileId,
+        effort: cur.scenarioRoutes?.decisionGate?.effort ?? 'default',
+      };
+      decisionGateChanged = true;
+    }
 
     return {
       config: {
@@ -455,16 +494,16 @@ export function quickConnectPreset(db: HostDatabase, body: QuickConnectBody): Qu
         profiles,
         defaultRoute: nextDefaultRoute,
         botRoutes: cur.botRoutes ?? {},
-        scenarioRoutes: cur.scenarioRoutes ?? {},
+        scenarioRoutes: nextScenarioRoutes,
         ...(cur.adaptiveRouting ? { adaptiveRouting: cur.adaptiveRouting } : {}),
       },
-      result: { primaryProfileId, connectedProfileIds },
+      result: { primaryChatProfileId, decisionProfileId, decisionGateChanged, connectedProfileIds },
     };
   });
 
-  const { primaryProfileId, connectedProfileIds } = mutated.result;
+  const { primaryChatProfileId, decisionProfileId, decisionGateChanged, connectedProfileIds } = mutated.result;
 
-  // Seed preset chat + media models into model_catalog_synced_v2 so 1-click chips appear right away
+  // Seed preset chat + decision + media models into model_catalog_synced_v2 so 1-click chips appear right away
   try {
     const existingV2 = db.getJsonScope<
       Record<string, { models: SyncedModelEntry[]; syncedAtMs: number; source: 'live' | 'fallback'; error?: string | null }>
@@ -475,11 +514,12 @@ export function quickConnectPreset(db: HostDatabase, body: QuickConnectBody): Qu
     for (const mid of requestedModels) {
       if (!seen.has(mid.toLowerCase())) {
         seen.add(mid.toLowerCase());
+        const modality = classifyModelModality(mid);
         merged.push({
           id: mid,
           displayName: mid,
-          modality: 'chat',
-          contextWindowTokens: 128_000,
+          modality,
+          ...(modality === 'chat' ? { contextWindowTokens: 128_000 } : {}),
           family: extractModelFamily(mid),
           source: 'builtin',
         });
@@ -499,6 +539,16 @@ export function quickConnectPreset(db: HostDatabase, body: QuickConnectBody): Qu
         }
       }
     }
+    if (targetDecisionModel && !seen.has(targetDecisionModel.toLowerCase())) {
+      seen.add(targetDecisionModel.toLowerCase());
+      merged.push({
+        id: targetDecisionModel,
+        displayName: targetDecisionModel,
+        modality: 'decision',
+        family: extractModelFamily(targetDecisionModel),
+        source: 'builtin',
+      });
+    }
     existingV2[providerId] = {
       models: merged,
       syncedAtMs: existingV2[providerId]?.syncedAtMs ?? Date.now(),
@@ -513,9 +563,11 @@ export function quickConnectPreset(db: HostDatabase, body: QuickConnectBody): Qu
     ok: true,
     presetId: preset.id,
     providerId,
-    profileId: primaryProfileId,
+    profileId: primaryChatProfileId || decisionProfileId || '',
     profileIds: connectedProfileIds,
-    defaultRouteChanged: setAsDefault && Boolean(primaryProfileId),
+    defaultRouteChanged: setAsDefault && Boolean(primaryChatProfileId),
+    ...(decisionProfileId ? { decisionProfileId } : {}),
+    ...(decisionGateChanged ? { decisionGateChanged: true } : {}),
     config: sanitizeModelConfig(mutated.config),
     configured: Boolean(mutated.config.defaultRoute),
     reload: {

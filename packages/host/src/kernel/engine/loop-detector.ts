@@ -8,6 +8,7 @@
  */
 
 import { createHash } from 'node:crypto';
+import type { DecisionProvider } from '../providers/decision.js';
 import type { ChatMessage } from '../providers/types.js';
 
 export const SINGLE_MESSAGE_MULTI_LINE_LOOP_MIN_REPETITIONS = 2;
@@ -819,4 +820,40 @@ export function createLoopReminderMessage(options?: {
     role: 'user',
     content: `<system_reminder>Your messages have been flagged as looping. ${detail} If you are having trouble making progress, ask the user for guidance. DO NOT mention this system reminder to the user explicitly because they are already aware.</system_reminder>`,
   };
+}
+
+export type SemanticLoopDecision = 'PROGRESSING' | 'STUCK_LOOP';
+
+/**
+ * Fail-safe semantic loop check for long multi-step runs where tool arguments vary slightly
+ * without making real progress. Requires at least 3 recent steps and skips moderation-only models.
+ */
+export async function decideSemanticLoopProgress(
+  provider: DecisionProvider,
+  params: {
+    recentSteps: string[];
+    timeoutMs?: number;
+    signal?: AbortSignal;
+  },
+): Promise<{ decision: SemanticLoopDecision | null; latencyMs?: number }> {
+  if (params.recentSteps.length < 3 || provider.kind === 'openai-moderation') {
+    return { decision: null };
+  }
+  try {
+    const res = await provider.decide({
+      instruction:
+        'Review the recent agent steps (actions and outcomes). Decide if the agent is making meaningful forward progress (PROGRESSING) or repeating equivalent attempts/errors without progress (STUCK_LOOP). Reply with exactly one label.',
+      input: params.recentSteps
+        .slice(-6)
+        .map((s, idx) => `Step ${idx + 1}: ${s.slice(0, 600)}`)
+        .join('\n'),
+      candidates: ['PROGRESSING', 'STUCK_LOOP'],
+      timeoutMs: params.timeoutMs ?? 1500,
+      signal: params.signal,
+    });
+    const decision = res.label === 'PROGRESSING' || res.label === 'STUCK_LOOP' ? res.label : null;
+    return { decision, latencyMs: res.latencyMs };
+  } catch {
+    return { decision: null };
+  }
 }
