@@ -48,6 +48,7 @@ import {
 import {
   cutoverFromDockerContainer,
   defaultTailcatDir,
+  ensureTailcatBinary,
   getExternalTailcatStatus,
   installExternalTailcat,
   probeStunNat,
@@ -112,8 +113,8 @@ export const TAILCAT_HELP = `用法：rokbot tailcat <子命令> [选项]
 
 子命令：
   status [--json]           查看外部 Tailcat 状态、托管方式、endpoints 与心跳
-  install [--binary <路径>] [--target 127.0.0.1:18990] [--port 8000] [--service]
-                            安装 runner.mjs 与配置（--service 生成 launchd/systemd 自启）
+  install [--binary <路径>] [--target 127.0.0.1:18990] [--port 8000] [--service] [--no-download] [--config-only] [--release-tag <tag>]
+                            安装 runner.mjs、配置与 rokbot-tailcat 二进制（缺失时自动从 GitHub Release 下载并校验；--service 生成 launchd/systemd 自启）
   start                     启动外部 Tailcat 节点
   stop [--disable]          停止外部 Tailcat 节点
   restart                   重启外部 Tailcat 节点
@@ -297,6 +298,9 @@ async function cmdTailcat(argv) {
     port: { type: 'string' },
     relay: { type: 'string' },
     'derp-map': { type: 'string' },
+    'no-download': { type: 'boolean' },
+    'config-only': { type: 'boolean' },
+    'release-tag': { type: 'string' },
     service: { type: 'boolean' },
     disable: { type: 'boolean' },
     purge: { type: 'boolean' },
@@ -321,22 +325,57 @@ async function cmdTailcat(argv) {
         `心跳时间:    ${st.updatedAt || '-'} (${st.fresh ? 'fresh' : 'stale'})`,
         ...(st.endpoints.length ? [`Endpoints:   ${st.endpoints.slice(0, 6).join(', ')}`] : []),
         ...(st.error ? [`错误:        ${st.error}`] : []),
+        ...(!st.binaryAvailable
+          ? [
+              '提示:        未检测到 rokbot-tailcat 二进制，请运行 `rokbot tailcat install` 自动下载，或通过 `--binary <路径>` 指定。',
+            ]
+          : []),
       );
     }
     return 0;
   }
   if (sub === 'init' || sub === 'install') {
-    const res = installExternalTailcat({
+    const shouldDownload = !values['no-download'] && !values['config-only'] && !values.binary;
+    const ensured = await ensureTailcatBinary({
       dir,
       binaryPath: values.binary,
-      target: values.target,
-      port: values.port ? Number(values.port) : undefined,
-      relay: values.relay,
-      derpMapURL: values['derp-map'],
-      installService: Boolean(values.service),
+      download: shouldDownload,
+      releaseTag: values['release-tag'],
+      onProgress: values.json ? undefined : (m) => out(`[tailcat] ${m}`),
     });
-    if (values.json) out(JSON.stringify(res, null, 2));
-    else out(`[tailcat] 已安装到 ${res.dir}${res.serviceInstalled ? ` (service=${res.serviceInstalled})` : ''}`, `[tailcat] Docker 挂载只读目录：${res.publicDir}:/tailcat-public:ro`);
+    const res = {
+      ...installExternalTailcat({
+        dir,
+        binaryPath: ensured.binaryPath || values.binary,
+        target: values.target,
+        port: values.port ? Number(values.port) : undefined,
+        relay: values.relay,
+        derpMapURL: values['derp-map'],
+        installService: Boolean(values.service),
+      }),
+      downloaded: ensured.downloaded,
+      downloadError: ensured.downloadError,
+    };
+    if (values.json) {
+      out(JSON.stringify(res, null, 2));
+      return res.ok || values['config-only'] ? 0 : 1;
+    }
+    if (!res.ok) {
+      err(`[tailcat] ${res.warning}`);
+      if (res.downloadError) err(`[tailcat] 自动下载未成功：${res.downloadError}`);
+      if (res.serviceSkippedReason === 'missing-binary') {
+        err('[tailcat] 已跳过注册 launchd/systemd 自启服务（避免引用不存在的二进制路径）。');
+      }
+      for (const step of res.nextSteps || []) {
+        err(`  - ${step}`);
+      }
+      return values['config-only'] ? 0 : 1;
+    }
+    out(
+      `[tailcat] 已安装到 ${res.dir}${res.serviceInstalled ? ` (service=${res.serviceInstalled})` : ''}`,
+      `[tailcat] 二进制: ${res.binaryPath}${res.downloaded ? ' (已自动下载并校验)' : ''}`,
+      `[tailcat] Docker 挂载只读目录：${res.publicDir}:/tailcat-public:ro`,
+    );
     return 0;
   }
   if (sub === 'start') {

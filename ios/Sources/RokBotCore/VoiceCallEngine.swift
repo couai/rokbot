@@ -228,21 +228,19 @@ private final class ObserverBag: @unchecked Sendable {
     }
 }
 
-private final class VoiceAudioPlayerDelegateBridge: NSObject, AVAudioPlayerDelegate, @unchecked Sendable {
-    var onFinished: (@Sendable () -> Void)?
+private final class PCMBufferBox: @unchecked Sendable {
+    let buffer: AVAudioPCMBuffer
 
-    func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
-        onFinished?()
-    }
-
-    func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: (any Error)?) {
-        onFinished?()
+    init(_ buffer: AVAudioPCMBuffer) {
+        self.buffer = buffer
     }
 }
 
 @MainActor
 @Observable
 public final class VoiceCallEngine {
+    static let speakerphoneEchoTailMs: Double = 250
+
     public private(set) var state: VoiceCallState = .idle
     public private(set) var isMuted: Bool = false
     public private(set) var isSpeakerOn: Bool = true
@@ -288,15 +286,15 @@ public final class VoiceCallEngine {
     private var receiveTask: Task<Void, Never>?
     private var timerTask: Task<Void, Never>?
     private var simulatorLevelTask: Task<Void, Never>?
-    private var mp3MeterTask: Task<Void, Never>?
     private var callGeneration: Int = 0
+    private var mp3PlaybackGeneration: Int = 0
+    private var isDecodingMP3: Bool = false
+    private var lastBotPlaybackEndedAtMs: Double = 0
     private var recordedAssistantTurnForResponse: Bool = false
     private var audioEngine: AVAudioEngine?
     private var playerNode: AVAudioPlayerNode?
     private var speakerMixerNode: AVAudioMixerNode?
     private var mp3Queue: [Data] = []
-    private var mp3Player: AVAudioPlayer?
-    private var mp3PlayerDelegate: VoiceAudioPlayerDelegateBridge?
     private var chimePlayer: AVAudioPlayer?
     private let observerBag = ObserverBag()
     private let playbackFloatFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 24_000, channels: 1, interleaved: false)!
@@ -323,7 +321,10 @@ public final class VoiceCallEngine {
     var simulatedPlayedBytesForTesting: Int?
     var activeMP3DataForTesting: Data?
     var mp3PlaybackFactoryForTesting: ((Data) -> Bool)?
+    var mp3DecoderForTesting: ((Data) -> AVAudioPCMBuffer?)?
+    var scheduledMP3PCMBufferCountForTesting: Int = 0
     var pendingMP3QueueCountForTesting: Int { mp3Queue.count }
+    var scheduledAudioBytesForTesting: Int { scheduledAudioBytesForItem }
 
     public init(http: RokBotHTTPClient, store: PersistenceStore? = nil, userDefaults: UserDefaults = .standard) {
         self.http = http
@@ -537,8 +538,6 @@ public final class VoiceCallEngine {
         timerTask = nil
         simulatorLevelTask?.cancel()
         simulatorLevelTask = nil
-        mp3MeterTask?.cancel()
-        mp3MeterTask = nil
         receiveTask?.cancel()
         receiveTask = nil
         stopAudioSessionObservers()
@@ -571,6 +570,7 @@ public final class VoiceCallEngine {
         rmsHistory = Array(repeating: 0, count: 18)
         hasUncommittedSpeech = false
         isAudioInterrupted = false
+        lastBotPlaybackEndedAtMs = 0
         vad.reset()
         resetAudioTurnTracking()
 
@@ -696,9 +696,6 @@ public final class VoiceCallEngine {
             let maxMs = Self.audioEndMs(fromPCM16Bytes: scheduledAudioBytesForItem)
             return maxMs > 0 ? min(simulatedMs, maxMs) : simulatedMs
         }
-        if let mp3Player {
-            return max(0, Int((mp3Player.currentTime * 1000.0).rounded()))
-        }
         if let player = playerNode,
            let nodeTime = player.lastRenderTime,
            let playerTime = player.playerTime(forNodeTime: nodeTime),
@@ -751,6 +748,7 @@ public final class VoiceCallEngine {
             player.stop()
             player.play()
         }
+        lastBotPlaybackEndedAtMs = 0
         resetAudioTurnTracking()
         outputLevel = 0
         speakerWaveformBins = Array(repeating: 0, count: 12)
@@ -898,6 +896,41 @@ public final class VoiceCallEngine {
         return action
     }
 
+    func shouldSuppressMicUpload(
+        wasBotSpeaking: Bool,
+        vadAction: ClientSilenceVADStateMachine.Action,
+        nowMs: Double
+    ) -> Bool {
+        guard isSpeakerOn else { return false }
+        if vadAction == .bargeIn {
+            return false
+        }
+        if wasBotSpeaking {
+            return true
+        }
+        if lastBotPlaybackEndedAtMs > 0, (nowMs - lastBotPlaybackEndedAtMs) < Self.speakerphoneEchoTailMs {
+            return true
+        }
+        return false
+    }
+
+    @discardableResult
+    func handleCapturedMicAudio(
+        rms: Float,
+        pcmData: Data?,
+        nowMs: Double = Date().timeIntervalSince1970 * 1000
+    ) -> Bool {
+        let wasBotSpeaking = state == .botSpeaking
+        let action = processInputAudioLevel(rms, nowMs: nowMs)
+        guard !isMuted, let pcmData, !pcmData.isEmpty else { return false }
+        if shouldSuppressMicUpload(wasBotSpeaking: wasBotSpeaking, vadAction: action, nowMs: nowMs) {
+            return false
+        }
+        let b64 = pcmData.base64EncodedString()
+        sendEvent(["type": "input_audio_buffer.append", "audio": b64])
+        return true
+    }
+
     /// Testable entry point for feeding inbound Realtime JSON events.
     func processServerEventJSON(_ text: String) {
         handleServerJSON(text)
@@ -908,7 +941,6 @@ public final class VoiceCallEngine {
         if began {
             isAudioInterrupted = true
             playerNode?.pause()
-            mp3Player?.pause()
         } else {
             isAudioInterrupted = false
             guard shouldResume, isCallActive else { return }
@@ -920,7 +952,6 @@ public final class VoiceCallEngine {
                 try? engine.start()
             }
             playerNode?.play()
-            mp3Player?.play()
         }
     }
 
@@ -1071,11 +1102,7 @@ public final class VoiceCallEngine {
             guard let engine = self else { return }
             Task { @MainActor in
                 guard engine.callGeneration == generation else { return }
-                engine.processInputAudioLevel(rms)
-                if !engine.isMuted, let pcmData, !pcmData.isEmpty {
-                    let b64 = pcmData.base64EncodedString()
-                    engine.sendEvent(["type": "input_audio_buffer.append", "audio": b64])
-                }
+                engine.handleCapturedMicAudio(rms: rms, pcmData: pcmData)
             }
         }
         let onSpeakerRMS: @Sendable (Float, [Float]) -> Void = { [weak self] rms, bins in
@@ -1285,23 +1312,16 @@ public final class VoiceCallEngine {
             commitPendingBotTranscriptIfNeeded()
             responseDoneReceivedForItem = true
             responseCompletedNonce += 1
-            let audioStillPlaying = !mp3Queue.isEmpty || mp3Player != nil || activeMP3DataForTesting != nil || pendingPCMBufferCount > 0
+            let audioStillPlaying = !mp3Queue.isEmpty || isDecodingMP3 || activeMP3DataForTesting != nil || pendingPCMBufferCount > 0
             if !audioStillPlaying {
-                outputLevel = 0
-                speakerWaveformBins = Array(repeating: 0, count: 12)
-        rmsHistory = Array(repeating: 0, count: 18)
-        hasUncommittedSpeech = false
-                sendPlaybackDoneIfNeeded()
-                if state != .ended && state != .idle && state != .error {
-                    state = .listening
-                }
+                completeBotPlaybackIfIdle()
             }
         case "response.cancelled", "output_audio_buffer.stopped":
             commitPendingBotTranscriptIfNeeded()
             outputLevel = 0
             speakerWaveformBins = Array(repeating: 0, count: 12)
-        rmsHistory = Array(repeating: 0, count: 18)
-        hasUncommittedSpeech = false
+            rmsHistory = Array(repeating: 0, count: 18)
+            hasUncommittedSpeech = false
             if state == .botSpeaking {
                 state = .listening
             }
@@ -1313,6 +1333,20 @@ public final class VoiceCallEngine {
         }
     }
 
+    private func completeBotPlaybackIfIdle() {
+        lastBotPlaybackEndedAtMs = Date().timeIntervalSince1970 * 1000
+        outputLevel = 0
+        speakerWaveformBins = Array(repeating: 0, count: 12)
+        rmsHistory = Array(repeating: 0, count: 18)
+        hasUncommittedSpeech = false
+        if responseDoneReceivedForItem {
+            sendPlaybackDoneIfNeeded()
+        }
+        if state == .botSpeaking {
+            state = .listening
+        }
+    }
+
     private func playMP3ResponseAudio(_ data: Data) {
         enqueueMP3ResponseAudio(data)
     }
@@ -1320,7 +1354,7 @@ public final class VoiceCallEngine {
     private func enqueueMP3ResponseAudio(_ data: Data) {
         guard !data.isEmpty else { return }
         mp3Queue.append(data)
-        if mp3Player == nil && activeMP3DataForTesting == nil {
+        if !isDecodingMP3 && activeMP3DataForTesting == nil {
             playNextMP3FromQueue()
         }
     }
@@ -1331,16 +1365,10 @@ public final class VoiceCallEngine {
 
     private func playNextMP3FromQueue() {
         guard !mp3Queue.isEmpty else {
+            isDecodingMP3 = false
             activeMP3DataForTesting = nil
-            outputLevel = 0
-            speakerWaveformBins = Array(repeating: 0, count: 12)
-        rmsHistory = Array(repeating: 0, count: 18)
-        hasUncommittedSpeech = false
-            if responseDoneReceivedForItem {
-                sendPlaybackDoneIfNeeded()
-            }
-            if state == .botSpeaking {
-                state = .listening
+            if pendingPCMBufferCount == 0 {
+                completeBotPlaybackIfIdle()
             }
             return
         }
@@ -1353,58 +1381,43 @@ public final class VoiceCallEngine {
             }
             return
         }
-        guard let player = try? AVAudioPlayer(data: nextData) else {
+        if let decoder = mp3DecoderForTesting {
+            if let pcmBuffer = decoder(nextData), pcmBuffer.frameLength > 0 {
+                scheduledMP3PCMBufferCountForTesting += 1
+                let (rms, bins) = Self.floatBufferWaveform(buffer: pcmBuffer, binCount: 12)
+                schedulePCMFloatBufferPlayback(pcmBuffer, fallbackRMS: rms, fallbackBins: bins)
+            }
             playNextMP3FromQueue()
             return
         }
-        let bridge = VoiceAudioPlayerDelegateBridge()
-        bridge.onFinished = { [weak self] in
-            Task { @MainActor [weak self] in
-                self?.handleMP3ChunkDidFinish()
-            }
-        }
-        player.isMeteringEnabled = true
-        player.delegate = bridge
-        player.prepareToPlay()
-        self.mp3Player = player
-        self.mp3PlayerDelegate = bridge
-        if self.playbackStartedAt == nil {
-            self.playbackStartedAt = Date()
-        }
-        player.play()
 
-        mp3MeterTask?.cancel()
-        mp3MeterTask = Task { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 60_000_000)
-                guard !Task.isCancelled, let self, let p = self.mp3Player, p.isPlaying else { break }
-                p.updateMeters()
-                let db = p.averagePower(forChannel: 0)
-                let norm = max(0.0, min(1.0, (db + 50.0) / 46.0))
-                self.setOutputLevelThrottled(norm, bins: Self.spreadScalarIntoBins(norm, count: 12, phase: p.currentTime * 9.0))
+        isDecodingMP3 = true
+        let gen = callGeneration
+        let mp3Gen = mp3PlaybackGeneration
+        let targetSampleRate = playbackFloatFormat.sampleRate
+        Task { @MainActor [weak self] in
+            let decodedBox = await Task.detached(priority: .userInitiated) {
+                Self.decodeMP3DataToPCMBuffer(nextData, targetSampleRate: targetSampleRate)
+            }.value
+            guard let self, self.callGeneration == gen, self.mp3PlaybackGeneration == mp3Gen else { return }
+            if let decodedBox, decodedBox.buffer.frameLength > 0 {
+                let (rms, bins) = Self.floatBufferWaveform(buffer: decodedBox.buffer, binCount: 12)
+                self.schedulePCMFloatBufferPlayback(decodedBox.buffer, fallbackRMS: rms, fallbackBins: bins)
             }
+            self.playNextMP3FromQueue()
         }
     }
 
     private func handleMP3ChunkDidFinish() {
-        mp3MeterTask?.cancel()
-        mp3MeterTask = nil
-        mp3Player?.delegate = nil
-        mp3Player = nil
-        mp3PlayerDelegate = nil
         activeMP3DataForTesting = nil
         playNextMP3FromQueue()
     }
 
     private func stopMP3Playback() {
         mp3Queue.removeAll()
+        mp3PlaybackGeneration += 1
+        isDecodingMP3 = false
         activeMP3DataForTesting = nil
-        mp3MeterTask?.cancel()
-        mp3MeterTask = nil
-        mp3Player?.delegate = nil
-        mp3Player?.stop()
-        mp3Player = nil
-        mp3PlayerDelegate = nil
     }
 
     public func transferCall(toAgentId: String, reason: String? = nil) async -> Bool {
@@ -1435,16 +1448,14 @@ public final class VoiceCallEngine {
     private func enqueuePCM16Playback(_ pcm16Data: Data) {
         let sampleCount = pcm16Data.count / MemoryLayout<Int16>.size
         guard sampleCount > 0 else { return }
-        if playbackStartedAt == nil {
-            playbackStartedAt = Date()
-        }
-        scheduledAudioBytesForItem += pcm16Data.count
-
         let (rms, bins) = Self.pcm16Waveform(data: pcm16Data, binCount: 12)
 
-        guard let player = playerNode,
-              let buffer = AVAudioPCMBuffer(pcmFormat: playbackFloatFormat, frameCapacity: AVAudioFrameCount(sampleCount)),
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: playbackFloatFormat, frameCapacity: AVAudioFrameCount(sampleCount)),
               let floatData = buffer.floatChannelData?[0] else {
+            if playbackStartedAt == nil {
+                playbackStartedAt = Date()
+            }
+            scheduledAudioBytesForItem += pcm16Data.count
             setOutputLevelThrottled(rms, bins: bins)
             return
         }
@@ -1456,6 +1467,24 @@ public final class VoiceCallEngine {
                 floatData[i] = Float(Int16(littleEndian: samples[i])) / 32768.0
             }
         }
+        schedulePCMFloatBufferPlayback(buffer, fallbackRMS: rms, fallbackBins: bins)
+    }
+
+    private func schedulePCMFloatBufferPlayback(
+        _ buffer: AVAudioPCMBuffer,
+        fallbackRMS: Float,
+        fallbackBins: [Float]
+    ) {
+        guard buffer.frameLength > 0 else { return }
+        if playbackStartedAt == nil {
+            playbackStartedAt = Date()
+        }
+        scheduledAudioBytesForItem += Int(buffer.frameLength) * MemoryLayout<Int16>.size
+
+        guard let player = playerNode else {
+            setOutputLevelThrottled(fallbackRMS, bins: fallbackBins)
+            return
+        }
         if let eng = audioEngine, !eng.isRunning {
             try? eng.start()
         }
@@ -1463,7 +1492,7 @@ public final class VoiceCallEngine {
             player.play()
         }
         if speakerMixerNode == nil {
-            setOutputLevelThrottled(rms, bins: bins)
+            setOutputLevelThrottled(fallbackRMS, bins: fallbackBins)
         }
         pendingPCMBufferCount += 1
         let gen = callGeneration
@@ -1471,16 +1500,80 @@ public final class VoiceCallEngine {
             Task { @MainActor [weak self] in
                 guard let self, self.callGeneration == gen else { return }
                 self.pendingPCMBufferCount = max(0, self.pendingPCMBufferCount - 1)
-                if self.pendingPCMBufferCount == 0 && self.responseDoneReceivedForItem {
-                    self.outputLevel = 0
-                    self.speakerWaveformBins = Array(repeating: 0, count: 12)
-                    self.sendPlaybackDoneIfNeeded()
-                    if self.state == .botSpeaking {
-                        self.state = .listening
-                    }
+                let noPendingMP3 = self.mp3Queue.isEmpty && !self.isDecodingMP3 && self.activeMP3DataForTesting == nil
+                if self.pendingPCMBufferCount == 0 && noPendingMP3 && self.responseDoneReceivedForItem {
+                    self.completeBotPlaybackIfIdle()
                 }
             }
         }
+    }
+
+    private nonisolated static func decodeMP3DataToPCMBuffer(_ data: Data, targetSampleRate: Double) -> PCMBufferBox? {
+        guard !data.isEmpty else { return nil }
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("rokbot-tts-\(UUID().uuidString).mp3")
+        do {
+            try data.write(to: tempURL, options: .atomic)
+        } catch {
+            return nil
+        }
+        defer {
+            try? FileManager.default.removeItem(at: tempURL)
+        }
+
+        guard let audioFile = try? AVAudioFile(forReading: tempURL),
+              audioFile.length > 0,
+              let targetFormat = AVAudioFormat(
+                  commonFormat: .pcmFormatFloat32,
+                  sampleRate: targetSampleRate,
+                  channels: 1,
+                  interleaved: false
+              ) else {
+            return nil
+        }
+
+        let sourceFormat = audioFile.processingFormat
+        let sourceFrameCount = AVAudioFrameCount(min(audioFile.length, Int64(UInt32.max)))
+        guard sourceFrameCount > 0,
+              let sourceBuffer = AVAudioPCMBuffer(pcmFormat: sourceFormat, frameCapacity: sourceFrameCount) else {
+            return nil
+        }
+        do {
+            try audioFile.read(into: sourceBuffer)
+        } catch {
+            return nil
+        }
+        guard sourceBuffer.frameLength > 0 else { return nil }
+
+        if sourceFormat == targetFormat {
+            return PCMBufferBox(sourceBuffer)
+        }
+        guard let converter = AVAudioConverter(from: sourceFormat, to: targetFormat) else {
+            return nil
+        }
+        let ratio = targetFormat.sampleRate / max(1.0, sourceFormat.sampleRate)
+        let outCapacity = max(1, AVAudioFrameCount(ceil(Double(sourceBuffer.frameLength) * ratio)) + 64)
+        guard let outputBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outCapacity) else {
+            return nil
+        }
+
+        nonisolated(unsafe) var provided = false
+        var conversionError: NSError?
+        let status = converter.convert(to: outputBuffer, error: &conversionError) { _, outStatus in
+            if provided {
+                outStatus.pointee = .endOfStream
+                return nil
+            }
+            provided = true
+            outStatus.pointee = .haveData
+            return sourceBuffer
+        }
+        guard conversionError == nil,
+              status != .error,
+              outputBuffer.frameLength > 0 else {
+            return nil
+        }
+        return PCMBufferBox(outputBuffer)
     }
 
     private func sendEvent(_ dict: [String: String]) {

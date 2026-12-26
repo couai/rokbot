@@ -78,12 +78,6 @@ struct SettingsView: View {
     @State private var notificationSound: String = LocalNotificationManager.shared.selectedSound
     @State private var playNotificationSound: Bool = LocalNotificationManager.shared.playSound
 
-    @State private var savingTz = false
-    @State private var savingAutoReview = false
-    @State private var savingToolPerm = false
-    @State private var savingHighRiskApproval = false
-    @State private var savingNotif = false
-    @State private var savingFreq = false
     @State private var mutationError: String? = nil
 
     @State private var showSignOutConfirm = false
@@ -96,7 +90,7 @@ struct SettingsView: View {
     }
 
     enum SettingsPage: String, Hashable {
-        case account, usage, plugins, connectors, avatarStyle, computers, timezone, migrate, models, suggestions, proactive, taskProgress, notifications, appearance, language, haptics, context, library, connection, updates, about
+        case account, usage, autoReview, plugins, connectors, avatarStyle, computers, timezone, migrate, models, suggestions, proactive, taskProgress, notifications, appearance, language, haptics, context, library, connection, updates, about
     }
 
     private var accountDisplayName: String {
@@ -143,6 +137,7 @@ struct SettingsView: View {
     }
 
     var body: some View {
+        let _ = session.language
         let p = RokBotPalette.forScheme(scheme)
         NavigationStack(path: $path) {
             ZStack(alignment: .top) {
@@ -212,137 +207,49 @@ struct SettingsView: View {
                                 ) {
                                     showAccountSwitcher = true
                                 }
-
-                                RokBotDivider()
-
-                                navRow(title: L10n.t("用量", "Usage"), icon: "chart.bar.fill", palette: p) {
-                                    path.append(.usage)
-                                }
-                                .id("usage")
-                                .background(highlightBg("usage", palette: p))
                             }
 
-                            // 2. Appearance & Interaction
-                            sectionLabel(L10n.t("外观与交互", "Appearance & Interaction"), palette: p)
+                            // 1. Preferences
+                            let freqLabel: String = {
+                                switch notificationFrequency {
+                                case "task-complete": return L10n.t("仅任务完成", "Task complete")
+                                case "attention-only", "action-needed": return L10n.t("仅需处理", "Needs attention")
+                                default: return L10n.t("每条回复", "Every reply")
+                                }
+                            }()
+                            sectionLabel(L10n.t("偏好设置", "Preferences"), palette: p)
                             RokBotCardGroup {
                                 navRow(
-                                    title: L10n.t("外观", "Appearance"),
-                                    icon: "circle.lefthalf.filled",
-                                    trailing: session.appearance.displayName,
+                                    title: L10n.t("外观与交互", "Appearance & Interaction"),
+                                    icon: "paintpalette",
+                                    trailing: "\(session.appearance.displayName) · \(friendlyLanguageLabel(effectiveLanguageKey(for: session.language)))",
                                     palette: p
                                 ) {
                                     path.append(.appearance)
                                 }
                                 .id("appearance")
-
-                                RokBotDivider()
-
-                                Button {
-                                    RokBotHaptics.lightClick()
-                                    path.append(.avatarStyle)
-                                } label: {
-                                    HStack(spacing: 12) {
-                                        RokBotLivingAvatar(
-                                            style: session.globalAvatarStyle,
-                                            seed: "settings-preview",
-                                            name: "RokBot",
-                                            size: 26,
-                                            isActive: false
-                                        )
-                                        Text(L10n.t("Bot 图标样式", "Bot Icon Style"))
-                                            .font(.system(size: RokBotType.navRowSize))
-                                            .foregroundStyle(p.textPrimary)
-                                        Spacer()
-                                        Text(L10n.isChinese ? session.globalAvatarStyle.nameZh : session.globalAvatarStyle.nameEn)
-                                            .font(.system(size: 14))
-                                            .foregroundStyle(p.textSecondary)
-                                        ChevronGlyph()
-                                    }
-                                    .padding(.horizontal, 16)
-                                    .frame(minHeight: RokBotSize.rowMin)
-                                    .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .id("avatar-style")
+                                .background(highlightBg("appearance", palette: p))
 
                                 RokBotDivider()
 
                                 navRow(
-                                    title: L10n.t("语言", "Language"),
-                                    icon: "globe.badge.chevron.backward",
-                                    trailing: friendlyLanguageLabel(effectiveLanguageKey(for: session.language)),
+                                    title: L10n.t("对话与流式", "Chat & Streaming"),
+                                    icon: "sparkles",
+                                    trailing: session.streamingReplies ? L10n.t("流式开", "Streaming on") : L10n.t("流式关", "Streaming off"),
                                     palette: p
                                 ) {
-                                    path.append(.language)
-                                }
-
-                                RokBotDivider()
-
-                                navRow(
-                                    title: L10n.t("触感反馈", "Haptics"),
-                                    icon: "iphone.radiowaves.left.and.right",
-                                    trailing: session.hapticsEnabled ? L10n.t("开", "On") : L10n.t("关", "Off"),
-                                    palette: p
-                                ) {
-                                    path.append(.haptics)
-                                }
-                            }
-
-                            // 3. Chat & AI
-                            sectionLabel(L10n.t("对话与 AI", "Chat & AI"), palette: p)
-                            RokBotCardGroup {
-                                HStack(spacing: 12) {
-                                    Image(systemName: "text.word.spacing")
-                                        .font(.system(size: 16))
-                                        .foregroundStyle(p.textPrimary)
-                                        .frame(width: 22)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(L10n.t("流式回答", "Streaming replies"))
-                                            .font(.system(size: RokBotType.navRowSize))
-                                            .foregroundStyle(p.textPrimary)
-                                        Text(L10n.t("开启后边生成边显示，关闭则完成后一次性展示（默认关闭）", "Stream replies live as they generate (default off)"))
-                                            .font(.system(size: 13))
-                                            .foregroundStyle(p.textSecondary)
-                                    }
-                                    Spacer()
-                                    Toggle("", isOn: Binding(
-                                        get: { session.streamingReplies },
-                                        set: { enabled in session.setStreamingReplies(enabled) }
-                                    ))
-                                    .labelsHidden()
-                                    .toggleStyle(RokBotMonochromeToggleStyle())
-                                }
-                                .padding(.horizontal, 16)
-                                .padding(.vertical, 12)
-                                .id("streaming")
-
-                                if isAdminRole {
-                                    RokBotDivider()
-
-                                    navRow(
-                                        title: L10n.t("模型", "Model"),
-                                        icon: "sparkles",
-                                        trailingIcon: nil,
-                                        palette: p
-                                    ) {
-                                        path.append(.models)
-                                    }
-                                    .id("model")
-                                }
-
-                                RokBotDivider()
-
-                                navRow(title: L10n.t("输入建议", "Input suggestions"), icon: "lightbulb.min", palette: p) {
                                     path.append(.suggestions)
                                 }
                                 .id("input-suggestions")
+                                .background(highlightBg("input-suggestions", palette: p))
 
                                 RokBotDivider()
 
-                                navRow(title: L10n.t("主动互动", "Proactive interaction"), icon: "bolt.fill", palette: p) {
+                                navRow(title: L10n.t("主动互动", "Proactive"), icon: "bolt.fill", palette: p) {
                                     path.append(.proactive)
                                 }
                                 .id("proactive-interaction")
+                                .background(highlightBg("proactive-interaction", palette: p))
 
                                 RokBotDivider()
 
@@ -355,164 +262,72 @@ struct SettingsView: View {
                                     path.append(.taskProgress)
                                 }
                                 .id("task-progress")
-
-                                if isAdminRole {
-                                    RokBotDivider()
-
-                                    HStack(spacing: 12) {
-                                        Image(systemName: "checkmark.shield")
-                                            .font(.system(size: 16))
-                                            .foregroundStyle(p.textPrimary)
-                                            .frame(width: 22)
-                                        Text(L10n.t("自动审查", "Auto review"))
-                                            .font(.system(size: RokBotType.navRowSize))
-                                            .foregroundStyle(p.textPrimary)
-                                        Spacer()
-                                        Toggle("", isOn: Binding(
-                                            get: { autoReviewEnabled },
-                                            set: { next in Task { await mutateAutoReview(next) } }
-                                        ))
-                                        .labelsHidden()
-                                        .toggleStyle(RokBotMonochromeToggleStyle())
-                                        .disabled(savingAutoReview)
-                                    }
-                                    .padding(.horizontal, 16)
-                                    .frame(minHeight: RokBotSize.rowMin)
-
-                                    RokBotDivider()
-
-                                    HStack(spacing: 12) {
-                                        Image(systemName: "slider.horizontal.3")
-                                            .font(.system(size: 16))
-                                            .foregroundStyle(p.textPrimary)
-                                            .frame(width: 22)
-                                        RokBotDropdownSelect(
-                                            title: L10n.t("本地工具权限", "Local tool permission"),
-                                            selection: Binding(
-                                                get: { localToolPermission },
-                                                set: { next in Task { await mutateToolPermission(next) } }
-                                            ),
-                                            options: [
-                                                RokBotDropdownOption(value: "ask", label: L10n.t("始终询问", "Ask")),
-                                                RokBotDropdownOption(value: "always", label: L10n.t("始终允许", "Always")),
-                                                RokBotDropdownOption(value: "never", label: L10n.t("从不", "Never")),
-                                            ]
-                                        )
-                                        .disabled(savingToolPerm)
-                                    }
-                                    .padding(.horizontal, 16)
-                                    .frame(minHeight: RokBotSize.rowMin)
-
-                                    if isAdminRole {
-                                        RokBotDivider()
-
-                                        HStack(spacing: 12) {
-                                            Image(systemName: "exclamationmark.shield")
-                                                .font(.system(size: 16))
-                                                .foregroundStyle(p.textPrimary)
-                                                .frame(width: 22)
-                                            VStack(alignment: .leading, spacing: 2) {
-                                                Text(L10n.t("高危命令二次审批", "High-risk command approval"))
-                                                    .font(.system(size: RokBotType.navRowSize))
-                                                    .foregroundStyle(p.textPrimary)
-                                                Text(L10n.t("仅管理员 · 拦截 rm -rf、sudo 等高危命令", "Admin only · Confirm rm -rf, sudo & high-risk shells"))
-                                                    .font(.system(size: 11.5))
-                                                    .foregroundStyle(p.textMuted)
-                                            }
-                                            Spacer()
-                                            Toggle("", isOn: Binding(
-                                                get: { highRiskCommandApprovalEnabled },
-                                                set: { next in Task { await mutateHighRiskCommandApproval(next) } }
-                                            ))
-                                            .labelsHidden()
-                                            .toggleStyle(RokBotMonochromeToggleStyle())
-                                            .disabled(savingHighRiskApproval)
-                                        }
-                                        .padding(.horizontal, 16)
-                                        .padding(.vertical, 8)
-                                        .frame(minHeight: RokBotSize.rowMin)
-                                    }
-                                }
-                            }
-
-                            // 4. Notifications & Sounds
-                            sectionLabel(L10n.t("通知", "Notifications"), palette: p)
-                            RokBotCardGroup {
-                                HStack(spacing: 12) {
-                                    Image(systemName: "bell")
-                                        .font(.system(size: 16))
-                                        .foregroundStyle(p.textPrimary)
-                                        .frame(width: 22)
-                                    Text(L10n.t("通知", "Notifications"))
-                                        .font(.system(size: RokBotType.navRowSize))
-                                        .foregroundStyle(p.textPrimary)
-                                    Spacer()
-                                    Toggle("", isOn: Binding(
-                                        get: { notificationsEnabled },
-                                        set: { next in Task { await mutateNotifications(next) } }
-                                    ))
-                                    .labelsHidden()
-                                    .toggleStyle(RokBotMonochromeToggleStyle())
-                                    .disabled(savingNotif)
-                                }
-                                .padding(.horizontal, 16)
-                                .frame(minHeight: RokBotSize.rowMin)
-                                .id("notifications")
-
-                                RokBotDivider()
-
-                                HStack(spacing: 12) {
-                                    Image(systemName: "line.3.horizontal.decrease")
-                                        .font(.system(size: 16))
-                                        .foregroundStyle(p.textPrimary)
-                                        .frame(width: 22)
-                                    RokBotDropdownSelect(
-                                        title: L10n.t("通知频率", "Frequency"),
-                                        selection: Binding(
-                                            get: { notificationFrequency },
-                                            set: { next in Task { await mutateNotificationFrequency(next) } }
-                                        ),
-                                        options: [
-                                            RokBotDropdownOption(value: "every-reply", label: L10n.t("每条回复", "Every reply")),
-                                            RokBotDropdownOption(value: "task-complete", label: L10n.t("仅任务完成", "Task complete only")),
-                                            RokBotDropdownOption(value: "attention-only", label: L10n.t("仅需处理", "Needs attention only")),
-                                        ]
-                                    )
-                                    .disabled(savingFreq)
-                                }
-                                .padding(.horizontal, 16)
-                                .frame(minHeight: RokBotSize.rowMin)
+                                .background(highlightBg("task-progress", palette: p))
 
                                 RokBotDivider()
 
                                 navRow(
-                                    title: L10n.t("通知提示音", "Notification sound"),
-                                    icon: "music.note",
-                                    trailing: playNotificationSound
-                                        ? friendlySoundLabel(notificationSound)
-                                        : L10n.t("静音", "Off"),
+                                    title: L10n.t("通知与音效", "Notifications & Sound"),
+                                    icon: "bell",
+                                    trailing: notificationsEnabled ? freqLabel : L10n.t("已关闭", "Off"),
                                     palette: p
                                 ) {
                                     path.append(.notifications)
                                 }
+                                .id("notifications")
+                                .background(highlightBg("notifications", palette: p))
                             }
 
-                            // 5. Extensions & Tools
-                            sectionLabel(L10n.t("扩展与工具", "Extensions & Tools"), palette: p)
+                            // 2. Models & Safety
+                            let toolPermLabel: String = {
+                                switch localToolPermission {
+                                case "always": return L10n.t("始终允许", "Always")
+                                case "never": return L10n.t("禁止", "Never")
+                                default: return L10n.t("每次询问", "Ask")
+                                }
+                            }()
+                            sectionLabel(L10n.t("模型与安全", "Models & Safety"), palette: p)
                             RokBotCardGroup {
                                 if isAdminRole {
-                                    navSubtitleRow(
-                                        title: L10n.t("连接应用", "Connect apps"),
-                                        subtitle: L10n.t("MCP、CUA 桌面操控与 OAuth 连接器", "MCP, Desktop CUA & OAuth connectors"),
-                                        icon: "point.3.connected.trianglepath.dotted",
+                                    navRow(
+                                        title: L10n.t("默认模型", "Default Model"),
+                                        icon: "cpu",
                                         palette: p
                                     ) {
-                                        path.append(.connectors)
+                                        path.append(.models)
                                     }
-                                    .id("connectors")
+                                    .id("model")
+                                    .background(highlightBg("model", palette: p))
 
                                     RokBotDivider()
+                                }
 
+                                navRow(title: L10n.t("用量统计", "Usage"), icon: "chart.bar.fill", palette: p) {
+                                    path.append(.usage)
+                                }
+                                .id("usage")
+                                .background(highlightBg("usage", palette: p))
+
+                                if isAdminRole {
+                                    RokBotDivider()
+
+                                    navRow(
+                                        title: L10n.t("自动审查", "Auto Review"),
+                                        icon: "checkmark.shield",
+                                        trailing: autoReviewEnabled ? "\(L10n.t("开", "On")) · \(toolPermLabel)" : L10n.t("关", "Off"),
+                                        palette: p
+                                    ) {
+                                        path.append(.autoReview)
+                                    }
+                                    .id("auto-review")
+                                    .background(highlightBg("auto-review", palette: p))
+                                }
+                            }
+
+                            // 3. Extensions
+                            sectionLabel(L10n.t("扩展与能力", "Extensions"), palette: p)
+                            RokBotCardGroup {
+                                if isAdminRole {
                                     navSubtitleRow(
                                         title: L10n.t("插件市场与扩展", "Plugins & Marketplace"),
                                         subtitle: L10n.t("UI 主题、扩展槽位与自定义插件工坊", "UI themes, slot extensions & custom studio"),
@@ -522,6 +337,20 @@ struct SettingsView: View {
                                         path.append(.plugins)
                                     }
                                     .id("plugins")
+                                    .background(highlightBg("plugins", palette: p))
+
+                                    RokBotDivider()
+
+                                    navSubtitleRow(
+                                        title: L10n.t("连接应用", "Connect apps"),
+                                        subtitle: L10n.t("MCP、CUA 桌面操控与 OAuth 连接器", "MCP, Desktop CUA & OAuth connectors"),
+                                        icon: "point.3.connected.trianglepath.dotted",
+                                        palette: p
+                                    ) {
+                                        path.append(.connectors)
+                                    }
+                                    .id("connectors")
+                                    .background(highlightBg("connectors", palette: p))
 
                                     RokBotDivider()
                                 }
@@ -530,12 +359,27 @@ struct SettingsView: View {
                                     path.append(.computers)
                                 }
                                 .id("computers")
+                                .background(highlightBg("computers", palette: p))
+                            }
 
-                                RokBotDivider()
+                            // 4. System & Data
+                            sectionLabel(L10n.t("系统与数据", "System & Data"), palette: p)
+                            RokBotCardGroup {
+                                if isAdminRole {
+                                    navRow(title: L10n.t("数据与迁移", "Data & Migration"), icon: "square.and.arrow.down", palette: p) {
+                                        path.append(.migrate)
+                                    }
+                                    .id("migrate")
+                                    .background(highlightBg("migrate", palette: p))
+
+                                    RokBotDivider()
+                                }
 
                                 navRow(title: L10n.t("资料库", "Library"), icon: "folder", palette: p) {
                                     path.append(.library)
                                 }
+                                .id("library")
+                                .background(highlightBg("library", palette: p))
 
                                 RokBotDivider()
 
@@ -543,73 +387,20 @@ struct SettingsView: View {
                                     path.append(.context)
                                 }
                                 .id("context")
-
-                                if isAdminRole {
-                                    RokBotDivider()
-
-                                    navRow(title: L10n.t("导入记忆", "Import memory"), icon: "square.and.arrow.down", palette: p) {
-                                        path.append(.migrate)
-                                    }
-                                    .id("migrate")
-                                }
-                            }
-
-                            // 6. System (Timezone, Updates, About & Sign Out)
-                            sectionLabel(L10n.t("系统", "System"), palette: p)
-                            RokBotCardGroup {
-                                HStack(spacing: 12) {
-                                    Image(systemName: "clock")
-                                        .font(.system(size: 16))
-                                        .foregroundStyle(p.textPrimary)
-                                        .frame(width: 22)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(L10n.t("自动设置时区", "Set time zone automatically"))
-                                            .font(.system(size: RokBotType.navRowSize))
-                                            .foregroundStyle(p.textPrimary)
-                                        Text(L10n.t("Bot 的电脑跟随本设备时区", "Your Bot's computer follows this device's time zone"))
-                                            .font(.system(size: 13))
-                                            .foregroundStyle(p.textSecondary)
-                                    }
-                                    Spacer()
-                                    Toggle("", isOn: Binding(
-                                        get: { autoTimeZone },
-                                        set: { next in Task { await mutateAutoTimeZone(next) } }
-                                    ))
-                                    .labelsHidden()
-                                    .toggleStyle(RokBotMonochromeToggleStyle())
-                                    .disabled(savingTz)
-                                }
-                                .padding(.horizontal, 16)
-                                .padding(.vertical, 12)
+                                .background(highlightBg("context", palette: p))
 
                                 RokBotDivider()
 
-                                Button {
-                                    guard !autoTimeZone else { return }
-                                    RokBotHaptics.lightClick()
+                                navRow(
+                                    title: L10n.t("时区", "Time zone"),
+                                    icon: "globe",
+                                    trailing: autoTimeZone ? L10n.t("自动", "Auto") : (vm.hostSettings.userTimeZone ?? TimeZone.current.identifier),
+                                    palette: p
+                                ) {
                                     path.append(.timezone)
-                                } label: {
-                                    HStack(spacing: 12) {
-                                        Image(systemName: "globe")
-                                            .font(.system(size: 16))
-                                            .foregroundStyle(autoTimeZone ? p.textMuted : p.textPrimary)
-                                            .frame(width: 22)
-                                        Text(L10n.t("时区", "Time zone"))
-                                            .font(.system(size: RokBotType.navRowSize))
-                                            .foregroundStyle(autoTimeZone ? p.textMuted : p.textPrimary)
-                                        Spacer()
-                                        Text(vm.hostSettings.userTimeZone ?? TimeZone.current.identifier)
-                                            .font(.system(size: 14))
-                                            .foregroundStyle(autoTimeZone ? p.textMuted : p.textSecondary)
-                                        ChevronGlyph()
-                                            .opacity(autoTimeZone ? 0.4 : 1.0)
-                                    }
-                                    .padding(.horizontal, 16)
-                                    .frame(minHeight: RokBotSize.rowMin)
-                                    .contentShape(Rectangle())
                                 }
-                                .buttonStyle(.plain)
-                                .disabled(autoTimeZone)
+                                .id("timezone")
+                                .background(highlightBg("timezone", palette: p))
 
                                 RokBotDivider()
 
@@ -617,6 +408,7 @@ struct SettingsView: View {
                                     path.append(.updates)
                                 }
                                 .id("updates")
+                                .background(highlightBg("updates", palette: p))
 
                                 RokBotDivider()
 
@@ -624,9 +416,10 @@ struct SettingsView: View {
                                     path.append(.about)
                                 }
                                 .id("about")
+                                .background(highlightBg("about", palette: p))
+                            }
 
-                                RokBotDivider()
-
+                            RokBotCardGroup {
                                 Button {
                                     showSignOutConfirm = true
                                 } label: {
@@ -651,7 +444,19 @@ struct SettingsView: View {
                         .padding(.bottom, 32)
                     }
                     .onAppear {
-                        if let anchor = session.settingsDeepLinkAnchor {
+                        let rawDest = session.settingsDeepLinkDestination
+                        session.settingsDeepLinkDestination = nil
+                        if let rawDest {
+                            if rawDest == "accountSwitcher" {
+                                showAccountSwitcher = true
+                            } else if rawDest == "signOut" {
+                                showSignOutConfirm = true
+                            } else if let targetPage = SettingsPage(rawValue: rawDest), path.last != targetPage {
+                                path.append(targetPage)
+                            }
+                        }
+                        if let rawAnchor = session.settingsDeepLinkAnchor {
+                            let anchor = Self.resolveScrollAnchor(rawAnchor)
                             highlightedAnchor = anchor
                             withAnimation { proxy.scrollTo(anchor, anchor: .center) }
                             Task {
@@ -762,130 +567,16 @@ struct SettingsView: View {
         playNotificationSound = LocalNotificationManager.shared.playSound
     }
 
-    // MARK: - Mutations with Explicit Error Banner & State Rollback
-
-    private func mutateAutoTimeZone(_ auto: Bool) async {
-        let prev = autoTimeZone
-        autoTimeZone = auto
-        savingTz = true
-        mutationError = nil
-        defer { savingTz = false }
-        let tz = TimeZone.current.identifier
-        do {
-            let updated = try await session.http.setHostSettings([
-                "userTimeZoneOverride": .bool(!auto),
-                "userTimeZone": .string(tz),
-            ])
-            session.home.updateSettings(updated)
-            autoTimeZone = !updated.userTimeZoneOverride
-            RokBotHaptics.confirm()
-        } catch {
-            autoTimeZone = prev
-            RokBotHaptics.reject()
-            let msg = L10n.t("更新时区失败：\(error.localizedDescription)", "Failed to update time zone: \(error.localizedDescription)")
-            mutationError = msg
-            session.showToast(msg)
-        }
-    }
-
-    private func mutateAutoReview(_ enabled: Bool) async {
-        let prev = autoReviewEnabled
-        autoReviewEnabled = enabled
-        savingAutoReview = true
-        mutationError = nil
-        defer { savingAutoReview = false }
-        do {
-            var autoObj = vm.hostSettings.raw["autoReviewInstructions"]?.object ?? [:]
-            autoObj["isEnabled"] = .bool(enabled)
-            let updated = try await session.http.setHostSettings(["autoReviewInstructions": .object(autoObj)])
-            session.home.updateSettings(updated)
-            autoReviewEnabled = updated.autoReviewEnabled
-            RokBotHaptics.confirm()
-        } catch {
-            autoReviewEnabled = prev
-            RokBotHaptics.reject()
-            let msg = L10n.t("更新自动审查失败：\(error.localizedDescription)", "Failed to update auto review: \(error.localizedDescription)")
-            mutationError = msg
-            session.showToast(msg)
-        }
-    }
-
-    private func mutateToolPermission(_ mode: String) async {
-        let prev = localToolPermission
-        localToolPermission = mode
-        savingToolPerm = true
-        mutationError = nil
-        defer { savingToolPerm = false }
-        do {
-            let updated = try await session.http.setHostSettings(["localToolPermission": .string(mode)])
-            session.home.updateSettings(updated)
-            localToolPermission = updated.localToolPermission
-            RokBotHaptics.confirm()
-        } catch {
-            localToolPermission = prev
-            RokBotHaptics.reject()
-            let msg = L10n.t("更新权限失败：\(error.localizedDescription)", "Failed to update tool permission: \(error.localizedDescription)")
-            mutationError = msg
-            session.showToast(msg)
-        }
-    }
-
-    private func mutateHighRiskCommandApproval(_ enabled: Bool) async {
-        let prev = highRiskCommandApprovalEnabled
-        highRiskCommandApprovalEnabled = enabled
-        savingHighRiskApproval = true
-        mutationError = nil
-        defer { savingHighRiskApproval = false }
-        do {
-            let updated = try await session.http.setHostSettings(["highRiskCommandApprovalEnabled": .bool(enabled)])
-            session.home.updateSettings(updated)
-            highRiskCommandApprovalEnabled = updated.highRiskCommandApprovalEnabled
-            RokBotHaptics.confirm()
-        } catch {
-            highRiskCommandApprovalEnabled = prev
-            RokBotHaptics.reject()
-            let msg = L10n.t("更新高危命令审批失败：\(error.localizedDescription)", "Failed to update high-risk command approval: \(error.localizedDescription)")
-            mutationError = msg
-            session.showToast(msg)
-        }
-    }
-
-    private func mutateNotifications(_ enabled: Bool) async {
-        let prev = notificationsEnabled
-        notificationsEnabled = enabled
-        savingNotif = true
-        mutationError = nil
-        defer { savingNotif = false }
-        do {
-            let updated = try await session.http.setHostSettings(["notifications": .object(["isEnabled": .bool(enabled)])])
-            session.home.updateSettings(updated)
-            notificationsEnabled = updated.notificationsEnabled
-            RokBotHaptics.confirm()
-        } catch {
-            notificationsEnabled = prev
-            RokBotHaptics.reject()
-            let msg = L10n.t("更新通知开关失败：\(error.localizedDescription)", "Failed to update notifications: \(error.localizedDescription)")
-            mutationError = msg
-            session.showToast(msg)
-        }
-    }
-
-    private func mutateNotificationFrequency(_ freq: String) async {
-        let prev = notificationFrequency
-        notificationFrequency = freq
-        savingFreq = true
-        mutationError = nil
-        defer { savingFreq = false }
-        do {
-            let updated = try await session.http.updateNotificationSettings(frequency: freq)
-            notificationFrequency = updated.frequency
-            RokBotHaptics.confirm()
-        } catch {
-            notificationFrequency = prev
-            RokBotHaptics.reject()
-            let msg = L10n.t("更新通知频率失败：\(error.localizedDescription)", "Failed to update frequency: \(error.localizedDescription)")
-            mutationError = msg
-            session.showToast(msg)
+    private static func resolveScrollAnchor(_ raw: String) -> String {
+        switch raw.lowercased() {
+        case "streaming", "suggestions": return "input-suggestions"
+        case "avatar-style", "language", "haptics", "theme": return "appearance"
+        case "autoreview", "auto-review": return "auto-review"
+        case "models": return "model"
+        case "proactive": return "proactive-interaction"
+        case "tasks": return "task-progress"
+        case "notification-sound", "sound", "push": return "notifications"
+        default: return raw.lowercased()
         }
     }
 
@@ -906,11 +597,20 @@ struct SettingsView: View {
                 if !path.isEmpty { path.removeLast() }
             }
             .navigationBarBackButtonHidden(true)
+        case .autoReview:
+            AutoReviewSettingsView(
+                vm: vm,
+                session: session,
+                autoReviewEnabled: $autoReviewEnabled,
+                localToolPermission: $localToolPermission,
+                highRiskCommandApprovalEnabled: $highRiskCommandApprovalEnabled,
+                isAdminRole: isAdminRole
+            )
         case .plugins: PluginMarketplaceView(session: session, embeddedInNavigation: true)
         case .connectors: ConnectorsView(session: session, embeddedInNavigation: true)
         case .avatarStyle: AvatarStyleView(session: session)
         case .computers: ComputersSettingsView(vm: vm, session: session)
-        case .timezone: TimezoneSettingsView(session: session) { await loadAllMain() }
+        case .timezone: TimezoneSettingsView(session: session, autoTimeZone: $autoTimeZone) { await loadAllMain() }
         case .library: GlobalLibrarySettingsView(session: session)
         case .context: GlobalContextSettingsView(vm: vm, session: session)
         case .migrate: MigrateSettingsView(session: session)
@@ -925,10 +625,18 @@ struct SettingsView: View {
         case .notifications:
             NotificationSoundsView(
                 session: session,
+                notificationsEnabled: $notificationsEnabled,
+                notificationFrequency: $notificationFrequency,
                 selectedSound: $notificationSound,
                 playSound: $playNotificationSound
             )
-        case .appearance: AppearanceSettingsView(session: session)
+        case .appearance:
+            AppearanceSettingsView(
+                session: session,
+                onOpenAvatarStyle: { path.append(.avatarStyle) },
+                onOpenLanguage: { path.append(.language) },
+                onOpenHaptics: { path.append(.haptics) }
+            )
         case .language: LanguageSettingsView(session: session)
         case .haptics: HapticsSettingsView(session: session)
         case .connection: ConnectionSettingsView(session: session) { dismiss() }
@@ -1091,7 +799,7 @@ private struct InputSuggestionsView: View {
                 CircleIconButton(systemName: "chevron.left", accessibilityLabel: L10n.t("返回", "Back")) {
                     dismiss()
                 }
-                Text(L10n.t("输入建议", "Input Suggestions"))
+                Text(L10n.t("对话与流式", "Chat & Streaming"))
                     .font(.system(size: RokBotType.headerTitleSize, weight: RokBotType.headerTitleWeight))
                     .foregroundStyle(p.textPrimary)
                 Spacer()
@@ -1167,6 +875,34 @@ private struct InputSuggestionsView: View {
                         .padding(12)
                         .background(p.danger.opacity(scheme == .dark ? 0.16 : 0.08))
                         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+
+                    // Section 0: Chat Replies (Streaming)
+                    sectionTitle(L10n.t("对话回复", "Chat Replies"), palette: p)
+                    RokBotCardGroup {
+                        HStack(spacing: 12) {
+                            Image(systemName: "text.word.spacing")
+                                .font(.system(size: 16))
+                                .foregroundStyle(p.textPrimary)
+                                .frame(width: 22)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(L10n.t("流式回答", "Streaming replies"))
+                                    .font(.system(size: RokBotType.navRowSize))
+                                    .foregroundStyle(p.textPrimary)
+                                Text(L10n.t("开启后边生成边显示，关闭则完成后一次性展示（默认关闭）", "Stream replies live as they generate (default off)"))
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(p.textSecondary)
+                            }
+                            Spacer()
+                            Toggle("", isOn: Binding(
+                                get: { session.streamingReplies },
+                                set: { enabled in session.setStreamingReplies(enabled) }
+                            ))
+                            .labelsHidden()
+                            .toggleStyle(RokBotMonochromeToggleStyle())
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 12)
                     }
 
                     // Section 1: Switches (1:1 r7-android-input-suggestions.png)
@@ -2504,6 +2240,9 @@ struct ChangePasswordSheet: View {
 
 private struct AppearanceSettingsView: View {
     @Bindable var session: AppSessionViewModel
+    var onOpenAvatarStyle: () -> Void = {}
+    var onOpenLanguage: () -> Void = {}
+    var onOpenHaptics: () -> Void = {}
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
@@ -2557,11 +2296,97 @@ private struct AppearanceSettingsView: View {
                     // Live Bot Color Preview
                     liveBotColorPreview(enabled: session.botColorInChat, palette: p)
                 }
+
+                Text(L10n.t("图标、语言与触感", "Icon, Language & Haptics"))
+                    .font(.system(size: RokBotType.sectionLabelSize, weight: RokBotType.sectionLabelWeight))
+                    .foregroundStyle(p.textSecondary)
+                    .padding(.leading, 6)
+
+                RokBotCardGroup {
+                    Button {
+                        RokBotHaptics.lightClick()
+                        onOpenAvatarStyle()
+                    } label: {
+                        HStack(spacing: 12) {
+                            RokBotLivingAvatar(
+                                style: session.globalAvatarStyle,
+                                seed: "settings-preview",
+                                name: "RokBot",
+                                size: 26,
+                                isActive: false
+                            )
+                            Text(L10n.t("Bot 图标样式", "Bot Icon Style"))
+                                .font(.system(size: RokBotType.navRowSize))
+                                .foregroundStyle(p.textPrimary)
+                            Spacer()
+                            Text(L10n.t(session.globalAvatarStyle.nameZh, session.globalAvatarStyle.nameEn))
+                                .font(.system(size: 14))
+                                .foregroundStyle(p.textSecondary)
+                            ChevronGlyph()
+                        }
+                        .padding(.horizontal, 16)
+                        .frame(minHeight: RokBotSize.rowMin)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    RokBotDivider()
+
+                    Button {
+                        RokBotHaptics.lightClick()
+                        onOpenLanguage()
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "globe.badge.chevron.backward")
+                                .font(.system(size: 16))
+                                .foregroundStyle(p.textPrimary)
+                                .frame(width: 24)
+                            Text(L10n.t("语言", "Language"))
+                                .font(.system(size: RokBotType.navRowSize))
+                                .foregroundStyle(p.textPrimary)
+                            Spacer()
+                            Text(friendlyLanguageLabel(effectiveLanguageKey(for: session.language)))
+                                .font(.system(size: 14))
+                                .foregroundStyle(p.textSecondary)
+                            ChevronGlyph()
+                        }
+                        .padding(.horizontal, 16)
+                        .frame(minHeight: RokBotSize.rowMin)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    RokBotDivider()
+
+                    Button {
+                        RokBotHaptics.lightClick()
+                        onOpenHaptics()
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "iphone.radiowaves.left.and.right")
+                                .font(.system(size: 16))
+                                .foregroundStyle(p.textPrimary)
+                                .frame(width: 24)
+                            Text(L10n.t("触感反馈", "Haptics"))
+                                .font(.system(size: RokBotType.navRowSize))
+                                .foregroundStyle(p.textPrimary)
+                            Spacer()
+                            Text(session.hapticsEnabled ? L10n.t("开", "On") : L10n.t("关", "Off"))
+                                .font(.system(size: 14))
+                                .foregroundStyle(p.textSecondary)
+                            ChevronGlyph()
+                        }
+                        .padding(.horizontal, 16)
+                        .frame(minHeight: RokBotSize.rowMin)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
             }
             .padding(16)
         }
         .background(p.bgPaper.ignoresSafeArea())
-        .navigationTitle(L10n.t("外观", "Appearance"))
+        .navigationTitle(L10n.t("外观与交互", "Appearance & Interaction"))
         .navigationBarTitleDisplayMode(.inline)
     }
 
@@ -2718,7 +2543,6 @@ private struct AppearanceSettingsView: View {
 private struct LanguageSettingsView: View {
     @Bindable var session: AppSessionViewModel
     @Environment(\.colorScheme) private var scheme
-    @State private var selectedKey: String = "system"
     @State private var searchText: String = ""
 
     private var filteredLanguages: [AppLanguage] {
@@ -2732,6 +2556,7 @@ private struct LanguageSettingsView: View {
     }
 
     var body: some View {
+        let selectedKey = effectiveLanguageKey(for: session.language)
         let p = RokBotPalette.forScheme(scheme)
         ScrollView {
             VStack(spacing: 12) {
@@ -2749,7 +2574,13 @@ private struct LanguageSettingsView: View {
 
                 RokBotCardGroup {
                     if searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        languageRow(key: "system", title: L10n.t("跟随系统", "System"), subtitle: nil, palette: p) {
+                        languageRow(
+                            key: "system",
+                            selectedKey: selectedKey,
+                            title: L10n.t("跟随系统", "System"),
+                            subtitle: nil,
+                            palette: p
+                        ) {
                             UserDefaults.standard.set("", forKey: languageVariantDefaultsKey)
                             session.setLanguage(.system)
                         }
@@ -2760,6 +2591,7 @@ private struct LanguageSettingsView: View {
                         }
                         languageRow(
                             key: lang.rawValue,
+                            selectedKey: selectedKey,
                             title: lang.nativeName,
                             subtitle: lang.nativeName == lang.englishName ? nil : lang.englishName,
                             palette: p
@@ -2776,13 +2608,11 @@ private struct LanguageSettingsView: View {
         .background(p.bgPaper.ignoresSafeArea())
         .navigationTitle(L10n.t("语言", "Language"))
         .navigationBarTitleDisplayMode(.inline)
-        .onAppear {
-            selectedKey = effectiveLanguageKey(for: session.language)
-        }
     }
 
     private func languageRow(
         key: String,
+        selectedKey: String,
         title: String,
         subtitle: String?,
         palette p: RokBotPalette,
@@ -2790,7 +2620,6 @@ private struct LanguageSettingsView: View {
     ) -> some View {
         Button {
             RokBotHaptics.tick()
-            selectedKey = key
             action()
         } label: {
             HStack {
@@ -2904,6 +2733,7 @@ private struct HapticsSettingsView: View {
 
 private struct TimezoneSettingsView: View {
     let session: AppSessionViewModel
+    @Binding var autoTimeZone: Bool
     let onChanged: () async -> Void
 
     @Environment(\.dismiss) private var dismiss
@@ -2931,43 +2761,85 @@ private struct TimezoneSettingsView: View {
             if let errorMessage {
                 Text(errorMessage).foregroundStyle(p.danger).font(.caption)
             }
-            ForEach(filteredZones, id: \.self) { zone in
-                Button {
-                    guard !saving else { return }
-                    saving = true
-                    errorMessage = nil
-                    Task {
-                        defer { saving = false }
-                        do {
-                            let updated = try await session.http.setHostSettings([
-                                "userTimeZoneOverride": .bool(true),
-                                "userTimeZone": .string(zone),
-                            ])
-                            session.home.updateSettings(updated)
-                            RokBotHaptics.confirm()
-                            session.showToast(L10n.t("已设置时区：\(zone)", "Time zone set to \(zone)"))
-                            await onChanged()
-                            dismiss()
-                        } catch {
-                            RokBotHaptics.reject()
-                            errorMessage = error.localizedDescription
-                        }
-                    }
-                } label: {
-                    HStack {
-                        Text(zone).foregroundStyle(p.textPrimary)
-                        Spacer()
-                        if currentZone == zone {
-                            Image(systemName: "checkmark").foregroundStyle(p.accent)
-                        }
+            Section {
+                Toggle(isOn: Binding(
+                    get: { autoTimeZone },
+                    set: { next in Task { await mutateAutoTimeZone(next) } }
+                )) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(L10n.t("自动设置时区", "Set time zone automatically"))
+                            .foregroundStyle(p.textPrimary)
+                        Text(L10n.t("Bot 的电脑跟随本设备时区", "Your Bot's computer follows this device's time zone"))
+                            .font(.caption)
+                            .foregroundStyle(p.textSecondary)
                     }
                 }
+                .toggleStyle(RokBotMonochromeToggleStyle())
                 .disabled(saving)
             }
+            Section(L10n.t("手动选择时区", "Manual Time Zone")) {
+                ForEach(filteredZones, id: \.self) { zone in
+                    Button {
+                        guard !saving, !autoTimeZone else { return }
+                        saving = true
+                        errorMessage = nil
+                        Task {
+                            defer { saving = false }
+                            do {
+                                let updated = try await session.http.setHostSettings([
+                                    "userTimeZoneOverride": .bool(true),
+                                    "userTimeZone": .string(zone),
+                                ])
+                                session.home.updateSettings(updated)
+                                RokBotHaptics.confirm()
+                                session.showToast(L10n.t("已设置时区：\(zone)", "Time zone set to \(zone)"))
+                                await onChanged()
+                                dismiss()
+                            } catch {
+                                RokBotHaptics.reject()
+                                errorMessage = error.localizedDescription
+                            }
+                        }
+                    } label: {
+                        HStack {
+                            Text(zone).foregroundStyle(p.textPrimary)
+                            Spacer()
+                            if currentZone == zone {
+                                Image(systemName: "checkmark").foregroundStyle(p.accent)
+                            }
+                        }
+                    }
+                    .disabled(saving || autoTimeZone)
+                }
+            }
+            .opacity(autoTimeZone ? 0.45 : 1.0)
         }
         .searchable(text: $search, prompt: L10n.t("搜索 IANA 时区…", "Search IANA time zone…"))
         .navigationTitle(L10n.t("时区", "Time zone"))
         .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func mutateAutoTimeZone(_ auto: Bool) async {
+        let prev = autoTimeZone
+        autoTimeZone = auto
+        saving = true
+        errorMessage = nil
+        defer { saving = false }
+        let tz = TimeZone.current.identifier
+        do {
+            let updated = try await session.http.setHostSettings([
+                "userTimeZoneOverride": .bool(!auto),
+                "userTimeZone": .string(tz),
+            ])
+            session.home.updateSettings(updated)
+            autoTimeZone = !updated.userTimeZoneOverride
+            RokBotHaptics.confirm()
+            await onChanged()
+        } catch {
+            autoTimeZone = prev
+            RokBotHaptics.reject()
+            errorMessage = error.localizedDescription
+        }
     }
 }
 
@@ -3042,6 +2914,8 @@ private struct TaskProgressBoardView: View {
 
 private struct NotificationSoundsView: View {
     let session: AppSessionViewModel
+    @Binding var notificationsEnabled: Bool
+    @Binding var notificationFrequency: String
     @Binding var selectedSound: String
     @Binding var playSound: Bool
 
@@ -3050,6 +2924,8 @@ private struct NotificationSoundsView: View {
     @State private var playingSoundKey: String? = nil
     @State private var playIndicatorTask: Task<Void, Never>? = nil
     @State private var saving = false
+    @State private var savingNotif = false
+    @State private var savingFreq = false
     @State private var isSendingTestPush = false
     @State private var testPushStatus: (ok: Bool, message: String)? = nil
     @State private var errorMessage: String? = nil
@@ -3117,6 +2993,58 @@ private struct NotificationSoundsView: View {
                 }
                 .task {
                     await LocalNotificationManager.shared.refreshStatus()
+                }
+
+                // Notification Preferences
+                Text(L10n.t("通知设置", "Notification Preferences"))
+                    .font(.system(size: RokBotType.sectionLabelSize, weight: RokBotType.sectionLabelWeight))
+                    .foregroundStyle(p.textSecondary)
+                    .padding(.leading, 6)
+
+                RokBotCardGroup {
+                    HStack(spacing: 12) {
+                        Image(systemName: "bell")
+                            .font(.system(size: 16))
+                            .foregroundStyle(p.textPrimary)
+                            .frame(width: 22)
+                        Text(L10n.t("启用通知", "Notifications"))
+                            .font(.system(size: RokBotType.navRowSize))
+                            .foregroundStyle(p.textPrimary)
+                        Spacer()
+                        Toggle("", isOn: Binding(
+                            get: { notificationsEnabled },
+                            set: { next in Task { await mutateNotifications(next) } }
+                        ))
+                        .labelsHidden()
+                        .toggleStyle(RokBotMonochromeToggleStyle())
+                        .disabled(savingNotif)
+                    }
+                    .padding(.horizontal, 16)
+                    .frame(minHeight: RokBotSize.rowMin)
+
+                    RokBotDivider()
+
+                    HStack(spacing: 12) {
+                        Image(systemName: "line.3.horizontal.decrease")
+                            .font(.system(size: 16))
+                            .foregroundStyle(p.textPrimary)
+                            .frame(width: 22)
+                        RokBotDropdownSelect(
+                            title: L10n.t("通知频率", "Frequency"),
+                            selection: Binding(
+                                get: { notificationFrequency },
+                                set: { next in Task { await mutateNotificationFrequency(next) } }
+                            ),
+                            options: [
+                                RokBotDropdownOption(value: "every-reply", label: L10n.t("每条回复", "Every reply")),
+                                RokBotDropdownOption(value: "task-complete", label: L10n.t("仅任务完成", "Task complete only")),
+                                RokBotDropdownOption(value: "attention-only", label: L10n.t("仅需处理", "Needs attention only")),
+                            ]
+                        )
+                        .disabled(savingFreq)
+                    }
+                    .padding(.horizontal, 16)
+                    .frame(minHeight: RokBotSize.rowMin)
                 }
 
                 // Play Notification Sound Master Toggle
@@ -3326,7 +3254,7 @@ private struct NotificationSoundsView: View {
             .padding(16)
         }
         .background(p.bgPaper.ignoresSafeArea())
-        .navigationTitle(L10n.t("通知提示音", "Notification sound"))
+        .navigationTitle(L10n.t("通知与音效", "Notifications & Sound"))
         .navigationBarTitleDisplayMode(.inline)
         .fileImporter(
             isPresented: $showCustomSoundImporter,
@@ -3414,6 +3342,43 @@ private struct NotificationSoundsView: View {
         }
     }
 
+    private func mutateNotifications(_ enabled: Bool) async {
+        let prev = notificationsEnabled
+        notificationsEnabled = enabled
+        savingNotif = true
+        errorMessage = nil
+        defer { savingNotif = false }
+        do {
+            let updated = try await session.http.setHostSettings(["notifications": .object(["isEnabled": .bool(enabled)])])
+            session.home.updateSettings(updated)
+            notificationsEnabled = updated.notificationsEnabled
+            RokBotHaptics.confirm()
+        } catch {
+            notificationsEnabled = prev
+            RokBotHaptics.reject()
+            errorMessage = error.localizedDescription
+            session.showToast(L10n.t("更新通知开关失败：\(error.localizedDescription)", "Failed to update notifications: \(error.localizedDescription)"))
+        }
+    }
+
+    private func mutateNotificationFrequency(_ freq: String) async {
+        let prev = notificationFrequency
+        notificationFrequency = freq
+        savingFreq = true
+        errorMessage = nil
+        defer { savingFreq = false }
+        do {
+            let updated = try await session.http.updateNotificationSettings(frequency: freq)
+            notificationFrequency = updated.frequency
+            RokBotHaptics.confirm()
+        } catch {
+            notificationFrequency = prev
+            RokBotHaptics.reject()
+            errorMessage = error.localizedDescription
+            session.showToast(L10n.t("更新通知频率失败：\(error.localizedDescription)", "Failed to update frequency: \(error.localizedDescription)"))
+        }
+    }
+
     private func runTestPush() async {
         guard !isSendingTestPush else { return }
         isSendingTestPush = true
@@ -3437,6 +3402,187 @@ private struct NotificationSoundsView: View {
             RokBotHaptics.reject()
             testPushStatus = (false, L10n.t("发送失败", "Failed"))
             errorMessage = error.localizedDescription
+        }
+    }
+}
+
+// MARK: - Auto Review Settings View
+
+private struct AutoReviewSettingsView: View {
+    @Bindable var vm: SettingsViewModel
+    let session: AppSessionViewModel
+    @Binding var autoReviewEnabled: Bool
+    @Binding var localToolPermission: String
+    @Binding var highRiskCommandApprovalEnabled: Bool
+    let isAdminRole: Bool
+
+    @Environment(\.colorScheme) private var scheme
+    @State private var savingAutoReview = false
+    @State private var savingToolPerm = false
+    @State private var savingHighRiskApproval = false
+    @State private var errorMessage: String? = nil
+
+    var body: some View {
+        let p = RokBotPalette.forScheme(scheme)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                if let errorMessage {
+                    Text(errorMessage)
+                        .font(.system(size: 13))
+                        .foregroundStyle(p.danger)
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(p.danger.opacity(0.1))
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+
+                Text(L10n.t("审查与权限", "Review & Permissions"))
+                    .font(.system(size: RokBotType.sectionLabelSize, weight: RokBotType.sectionLabelWeight))
+                    .foregroundStyle(p.textSecondary)
+                    .padding(.leading, 6)
+
+                RokBotCardGroup {
+                    HStack(spacing: 12) {
+                        Image(systemName: "checkmark.shield")
+                            .font(.system(size: 16))
+                            .foregroundStyle(p.textPrimary)
+                            .frame(width: 22)
+                        Text(L10n.t("自动审查", "Auto review"))
+                            .font(.system(size: RokBotType.navRowSize))
+                            .foregroundStyle(p.textPrimary)
+                        Spacer()
+                        Toggle("", isOn: Binding(
+                            get: { autoReviewEnabled },
+                            set: { next in Task { await mutateAutoReview(next) } }
+                        ))
+                        .labelsHidden()
+                        .toggleStyle(RokBotMonochromeToggleStyle())
+                        .disabled(savingAutoReview)
+                    }
+                    .padding(.horizontal, 16)
+                    .frame(minHeight: RokBotSize.rowMin)
+
+                    RokBotDivider()
+
+                    HStack(spacing: 12) {
+                        Image(systemName: "slider.horizontal.3")
+                            .font(.system(size: 16))
+                            .foregroundStyle(p.textPrimary)
+                            .frame(width: 22)
+                        RokBotDropdownSelect(
+                            title: L10n.t("本地工具权限", "Local tool permission"),
+                            selection: Binding(
+                                get: { localToolPermission },
+                                set: { next in Task { await mutateToolPermission(next) } }
+                            ),
+                            options: [
+                                RokBotDropdownOption(value: "ask", label: L10n.t("始终询问", "Ask")),
+                                RokBotDropdownOption(value: "always", label: L10n.t("始终允许", "Always")),
+                                RokBotDropdownOption(value: "never", label: L10n.t("从不", "Never")),
+                            ]
+                        )
+                        .disabled(savingToolPerm)
+                    }
+                    .padding(.horizontal, 16)
+                    .frame(minHeight: RokBotSize.rowMin)
+
+                    if isAdminRole {
+                        RokBotDivider()
+
+                        HStack(spacing: 12) {
+                            Image(systemName: "exclamationmark.shield")
+                                .font(.system(size: 16))
+                                .foregroundStyle(p.textPrimary)
+                                .frame(width: 22)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(L10n.t("高危命令二次审批", "High-risk command approval"))
+                                    .font(.system(size: RokBotType.navRowSize))
+                                    .foregroundStyle(p.textPrimary)
+                                Text(L10n.t("仅管理员 · 拦截 rm -rf、sudo 等高危命令", "Admin only · Confirm rm -rf, sudo & high-risk shells"))
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(p.textMuted)
+                            }
+                            Spacer()
+                            Toggle("", isOn: Binding(
+                                get: { highRiskCommandApprovalEnabled },
+                                set: { next in Task { await mutateHighRiskCommandApproval(next) } }
+                            ))
+                            .labelsHidden()
+                            .toggleStyle(RokBotMonochromeToggleStyle())
+                            .disabled(savingHighRiskApproval)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
+                        .frame(minHeight: RokBotSize.rowMin)
+                    }
+                }
+            }
+            .padding(16)
+        }
+        .background(p.bgPaper.ignoresSafeArea())
+        .navigationTitle(L10n.t("自动审查", "Auto Review"))
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func mutateAutoReview(_ enabled: Bool) async {
+        let prev = autoReviewEnabled
+        autoReviewEnabled = enabled
+        savingAutoReview = true
+        errorMessage = nil
+        defer { savingAutoReview = false }
+        do {
+            var autoObj = vm.hostSettings.raw["autoReviewInstructions"]?.object ?? [:]
+            autoObj["isEnabled"] = .bool(enabled)
+            let updated = try await session.http.setHostSettings(["autoReviewInstructions": .object(autoObj)])
+            session.home.updateSettings(updated)
+            autoReviewEnabled = updated.autoReviewEnabled
+            RokBotHaptics.confirm()
+        } catch {
+            autoReviewEnabled = prev
+            RokBotHaptics.reject()
+            let msg = L10n.t("更新自动审查失败：\(error.localizedDescription)", "Failed to update auto review: \(error.localizedDescription)")
+            errorMessage = msg
+            session.showToast(msg)
+        }
+    }
+
+    private func mutateToolPermission(_ mode: String) async {
+        let prev = localToolPermission
+        localToolPermission = mode
+        savingToolPerm = true
+        errorMessage = nil
+        defer { savingToolPerm = false }
+        do {
+            let updated = try await session.http.setHostSettings(["localToolPermission": .string(mode)])
+            session.home.updateSettings(updated)
+            localToolPermission = updated.localToolPermission
+            RokBotHaptics.confirm()
+        } catch {
+            localToolPermission = prev
+            RokBotHaptics.reject()
+            let msg = L10n.t("更新权限失败：\(error.localizedDescription)", "Failed to update tool permission: \(error.localizedDescription)")
+            errorMessage = msg
+            session.showToast(msg)
+        }
+    }
+
+    private func mutateHighRiskCommandApproval(_ enabled: Bool) async {
+        let prev = highRiskCommandApprovalEnabled
+        highRiskCommandApprovalEnabled = enabled
+        savingHighRiskApproval = true
+        errorMessage = nil
+        defer { savingHighRiskApproval = false }
+        do {
+            let updated = try await session.http.setHostSettings(["highRiskCommandApprovalEnabled": .bool(enabled)])
+            session.home.updateSettings(updated)
+            highRiskCommandApprovalEnabled = updated.highRiskCommandApprovalEnabled
+            RokBotHaptics.confirm()
+        } catch {
+            highRiskCommandApprovalEnabled = prev
+            RokBotHaptics.reject()
+            let msg = L10n.t("更新高危命令审批失败：\(error.localizedDescription)", "Failed to update high-risk command approval: \(error.localizedDescription)")
+            errorMessage = msg
+            session.showToast(msg)
         }
     }
 }
@@ -5128,13 +5274,8 @@ private struct ModelsSettingsView: View {
 private struct ComputersSettingsView: View {
     @Bindable var vm: SettingsViewModel
     let session: AppSessionViewModel
-    @Environment(\.colorScheme) private var scheme
-    @State private var showVNC = false
-    @State private var vncURL: URL?
-    @State private var vncToken: String?
 
     var body: some View {
-        let palette = RokBotPalette.forScheme(scheme)
         List {
             if vm.computers.isEmpty {
                 ContentUnavailableView(L10n.t("暂无可用电脑", "No computers"), systemImage: "desktopcomputer")
@@ -5156,42 +5297,9 @@ private struct ComputersSettingsView: View {
                     }
                 }
             }
-
-            Section(L10n.t("Bot 远程桌面 (noVNC)", "Bot Remote Desktop (noVNC)")) {
-                ForEach(session.home.agents.filter { !$0.isGroup }) { agent in
-                    Button {
-                        Task {
-                            if let status = try? await session.http.ensureForeverBox(id: agent.id),
-                               let path = status.vncUrl,
-                               let url = await session.http.resolveAbsoluteURL(pathOrUrl: path) {
-                                vncToken = await session.http.currentToken()
-                                vncURL = url
-                                showVNC = true
-                            }
-                        }
-                    } label: {
-                        HStack {
-                            Text(agent.name)
-                            Spacer()
-                            Text(L10n.t("打开桌面", "Open VNC"))
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(palette.textPrimary)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 5)
-                                .background(palette.bgSurface2)
-                                .clipShape(Capsule())
-                        }
-                    }
-                }
-            }
         }
         .navigationTitle(L10n.t("Bot 的电脑", "Computers"))
         .task { await vm.loadComputers() }
-        .sheet(isPresented: $showVNC) {
-            if let vncURL {
-                VNCWebViewSheet(title: "noVNC", vncURL: vncURL, token: vncToken)
-            }
-        }
     }
 }
 

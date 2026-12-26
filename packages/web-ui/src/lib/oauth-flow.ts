@@ -1,9 +1,12 @@
+import { getDesktopBridge } from '@/transport/desktop-bridge';
+
 export interface OAuthCallbackPayload {
   ok: boolean;
   code?: string;
   state?: string;
   error?: string;
   connectorId?: string;
+  accountId?: string;
   status?: string;
   rawUrl?: string;
 }
@@ -43,14 +46,16 @@ export function parseOAuthCallbackUrl(rawUrl: string): OAuthCallbackPayload | nu
     parsed.searchParams.get('connectorId')?.trim() ||
     parsed.searchParams.get('connector')?.trim() ||
     undefined;
+  const accountId = parsed.searchParams.get('accountId')?.trim() || undefined;
 
-  const ok = !error && status !== 'error' && (Boolean(code) || status === 'success' || isRokBotOAuth);
+  const ok = !error && status !== 'error' && (Boolean(code) || Boolean(accountId) || status === 'success' || isRokBotOAuth);
   return {
     ok,
     ...(code ? { code } : {}),
     ...(state ? { state } : {}),
     ...(error ? { error } : {}),
     ...(connectorId ? { connectorId } : {}),
+    ...(accountId ? { accountId } : {}),
     ...(status ? { status } : {}),
     rawUrl: trimmed,
   };
@@ -77,6 +82,10 @@ export function parseOAuthPostMessage(data: unknown): OAuthCallbackPayload | nul
     typeof rec.connectorId === 'string' && rec.connectorId.trim()
       ? rec.connectorId.trim()
       : undefined;
+  const accountId =
+    typeof rec.accountId === 'string' && rec.accountId.trim()
+      ? rec.accountId.trim()
+      : undefined;
   const ok = rec.ok === false ? false : !error && status !== 'error';
   return {
     ok,
@@ -84,6 +93,7 @@ export function parseOAuthPostMessage(data: unknown): OAuthCallbackPayload | nul
     ...(state ? { state } : {}),
     ...(error ? { error } : {}),
     ...(connectorId ? { connectorId } : {}),
+    ...(accountId ? { accountId } : {}),
     ...(status ? { status } : {}),
   };
 }
@@ -157,8 +167,12 @@ export function launchOAuthPopupFlow(
       const detail = event.detail;
       if (typeof detail === 'string') {
         handlePayload(parseOAuthCallbackUrl(detail));
-      } else {
-        handlePayload(detail ?? null);
+      } else if (detail && typeof detail === 'object') {
+        const rec = detail as OAuthCallbackPayload;
+        handlePayload({
+          ...rec,
+          ok: rec.ok !== false && !rec.error && rec.status !== 'error',
+        });
       }
     };
 
@@ -174,6 +188,175 @@ export function launchOAuthPopupFlow(
         // ignore cross-origin window inspection errors
       }
     }, 350);
+
+    timeoutTimer = setTimeout(() => {
+      finish({ status: 'error', error: 'OAuth timed out' });
+    }, timeoutMs);
+  });
+}
+
+export interface ConnectorOAuthStatusPollResult {
+  status: 'pending' | 'completed' | 'error';
+  connectorId?: string;
+  accountId?: string;
+  error?: string;
+}
+
+export async function launchConnectorOAuthFlow(opts: {
+  authUrl: string;
+  expectedState?: string;
+  pollStatus?: (state: string) => Promise<ConnectorOAuthStatusPollResult | null>;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+  pollIntervalMs?: number;
+}): Promise<OAuthPopupResult> {
+  const {
+    authUrl,
+    expectedState,
+    pollStatus,
+    signal,
+    timeoutMs = 180_000,
+    pollIntervalMs = 1500,
+  } = opts;
+
+  if (typeof window === 'undefined') {
+    return { status: 'blocked', error: 'Window unavailable' };
+  }
+
+  const bridge = getDesktopBridge();
+  let popup: Window | null = null;
+  let openedExternal = false;
+
+  if (bridge?.app?.openExternal) {
+    try {
+      await bridge.app.openExternal(authUrl);
+      openedExternal = true;
+    } catch {
+      openedExternal = false;
+    }
+  }
+
+  if (!openedExternal) {
+    if (typeof window.open !== 'function') {
+      return { status: 'blocked', error: 'Popup window unavailable' };
+    }
+    popup = window.open(
+      authUrl,
+      'rokbot-oauth',
+      'width=560,height=720,menubar=no,toolbar=no,status=no,resizable=yes,scrollbars=yes',
+    );
+    if (!popup) {
+      return { status: 'blocked', error: 'Popup blocked by browser' };
+    }
+  }
+
+  return new Promise<OAuthPopupResult>((resolve) => {
+    let settled = false;
+    let closePollTimer: ReturnType<typeof setInterval> | null = null;
+    let statusPollTimer: ReturnType<typeof setInterval> | null = null;
+    let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const finish = (res: OAuthPopupResult) => {
+      if (settled) return;
+      settled = true;
+      window.removeEventListener('message', onMessage);
+      window.removeEventListener('rokbot:oauth-callback', onCustomCallback as EventListener);
+      signal?.removeEventListener('abort', onAbort);
+      if (closePollTimer) clearInterval(closePollTimer);
+      if (statusPollTimer) clearInterval(statusPollTimer);
+      if (timeoutTimer) clearTimeout(timeoutTimer);
+      try {
+        if (popup && !popup.closed) popup.close();
+      } catch {
+        // ignore COOP restrictions
+      }
+      resolve(res);
+    };
+
+    const handlePayload = (payload: OAuthCallbackPayload | null) => {
+      if (!payload) return;
+      if (expectedState && payload.state && payload.state !== expectedState) return;
+      if (!payload.ok) {
+        finish({ status: 'error', payload, error: payload.error || 'OAuth authorization failed' });
+      } else {
+        finish({ status: 'completed', payload });
+      }
+    };
+
+    const onMessage = (event: MessageEvent) => {
+      handlePayload(parseOAuthPostMessage(event.data));
+    };
+
+    const onCustomCallback = (event: CustomEvent<OAuthCallbackPayload | string>) => {
+      const detail = event.detail;
+      if (typeof detail === 'string') {
+        handlePayload(parseOAuthCallbackUrl(detail));
+      } else if (detail && typeof detail === 'object') {
+        const rec = detail as OAuthCallbackPayload;
+        handlePayload({
+          ...rec,
+          ok: rec.ok !== false && !rec.error && rec.status !== 'error',
+        });
+      }
+    };
+
+    const onAbort = () => finish({ status: 'cancelled' });
+
+    if (signal?.aborted) {
+      finish({ status: 'cancelled' });
+      return;
+    }
+
+    window.addEventListener('message', onMessage);
+    window.addEventListener('rokbot:oauth-callback', onCustomCallback as EventListener);
+    signal?.addEventListener('abort', onAbort);
+
+    if (popup) {
+      closePollTimer = setInterval(() => {
+        try {
+          if (popup && popup.closed && !pollStatus) {
+            finish({ status: 'cancelled' });
+          }
+        } catch {
+          // ignore cross-origin inspection errors
+        }
+      }, 400);
+    }
+
+    if (expectedState && pollStatus) {
+      let polling = false;
+      statusPollTimer = setInterval(() => {
+        if (polling || settled) return;
+        polling = true;
+        void pollStatus(expectedState)
+          .then((st) => {
+            if (!st || settled) return;
+            if (st.status === 'completed') {
+              finish({
+                status: 'completed',
+                payload: {
+                  ok: true,
+                  state: expectedState,
+                  ...(st.connectorId ? { connectorId: st.connectorId } : {}),
+                  ...(st.accountId ? { accountId: st.accountId } : {}),
+                  status: 'success',
+                },
+              });
+            } else if (st.status === 'error') {
+              finish({
+                status: 'error',
+                error: st.error || 'OAuth authorization failed',
+              });
+            }
+          })
+          .catch(() => {
+            // transient poll error; keep waiting until timeout or cancel
+          })
+          .finally(() => {
+            polling = false;
+          });
+      }, pollIntervalMs);
+    }
 
     timeoutTimer = setTimeout(() => {
       finish({ status: 'error', error: 'OAuth timed out' });

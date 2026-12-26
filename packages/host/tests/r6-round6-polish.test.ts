@@ -189,7 +189,6 @@ describe('Round 6 Polish (Track A)', () => {
       group,
       'm-1',
       '@everyone @all @所有人 please loop forever',
-      new Set(['m-1']),
       0,
     );
     expect(followUps).toEqual([]);

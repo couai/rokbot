@@ -105,6 +105,7 @@ CREATE TABLE IF NOT EXISTS transcript_entries (
 );
 CREATE INDEX IF NOT EXISTS idx_transcript_agent_seq ON transcript_entries(agent_id, seq);
 CREATE INDEX IF NOT EXISTS idx_transcript_nonce ON transcript_entries(agent_id, client_nonce);
+CREATE INDEX IF NOT EXISTS idx_transcript_agent_branched_kind_seq ON transcript_entries(agent_id, branched, kind, seq DESC);
 
 CREATE TABLE IF NOT EXISTS send_nonces (
   client_nonce TEXT PRIMARY KEY,

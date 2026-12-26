@@ -212,14 +212,13 @@ describe('Challenger R6 Host Probes (A1, A2)', () => {
 
     // extractFollowUpMentions must NOT loop when bot replies with @everyone/@all/@所有人
     expect(
-      orch.extractFollowUpMentions(group, 'm-1', '@everyone @all @所有人 thoughts?', new Set(['m-1']), 0),
+      orch.extractFollowUpMentions(group, 'm-1', '@everyone @all @所有人 thoughts?', 0),
     ).toEqual([]);
     // If bot replies with @everyone AND explicit @Bot2, only Bot2 (not all 8) is returned
     const singleFollowUp = orch.extractFollowUpMentions(
       group,
       'm-1',
       '@everyone hey @Bot2 can you verify?',
-      new Set(['m-1']),
       0,
     );
     expect(singleFollowUp.map((m) => m.name)).toEqual(['Bot2']);

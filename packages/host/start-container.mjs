@@ -34,18 +34,64 @@ function readJsonSafe(file) {
 }
 
 const dataDir = process.env.ROKBOT_DATA_DIR || '/data';
+const appDir = process.env.ROKBOT_APP_DIR || '/app';
 const host = process.env.HOST || '0.0.0.0';
 const port = process.env.PORT || '18990';
-const webDist = process.env.ROKBOT_WEB_DIST || '/app/web-dist';
+const webDist = process.env.ROKBOT_WEB_DIST || path.join(appDir, 'web-dist');
 
-const imageEntry = '/app/dist/cli.standalone.mjs';
-const imagePkg = readJsonSafe('/app/package.json');
+const imageEntry = path.join(appDir, 'dist', 'cli.standalone.mjs');
+const imagePkg = readJsonSafe(path.join(appDir, 'package.json'));
 const imageVer = String(imagePkg?.version || '0.0.0');
+const appNodeModules = path.join(appDir, 'node_modules');
 let imageMtimeMs = 0;
 try {
   imageMtimeMs = fs.statSync(imageEntry).mtimeMs;
 } catch {
   // ignore
+}
+
+function ensureActiveNodeModules(targetDir, sourceNodeModules) {
+  const activeNodeModules = path.join(targetDir, 'node_modules');
+  if (fs.existsSync(activeNodeModules)) return true;
+  try {
+    // Remove dangling symlink left behind by moved/rebuilt container paths.
+    fs.lstatSync(activeNodeModules);
+    fs.unlinkSync(activeNodeModules);
+  } catch {
+    // does not exist
+  }
+  if (!fs.existsSync(sourceNodeModules)) return false;
+  try {
+    fs.symlinkSync(sourceNodeModules, activeNodeModules, 'dir');
+    console.log(`[rokbot-boot] Linked ${activeNodeModules} -> ${sourceNodeModules}`);
+    return true;
+  } catch (err) {
+    console.warn(`[rokbot-boot] Failed to link ${activeNodeModules} -> ${sourceNodeModules}: ${err?.message || err}`);
+    return false;
+  }
+}
+
+function findMissingRuntimeDeps(targetDir, pkg) {
+  const deps = pkg?.dependencies;
+  if (!deps || typeof deps !== 'object' || Array.isArray(deps)) return [];
+  const missing = [];
+  for (const [depName, spec] of Object.entries(deps)) {
+    if (depName === '@rokbot/protocol' || String(spec || '').startsWith('workspace:')) continue;
+    const parts = depName.split('/');
+    let dir = path.resolve(targetDir);
+    let found = false;
+    while (true) {
+      if (fs.existsSync(path.join(dir, 'node_modules', ...parts))) {
+        found = true;
+        break;
+      }
+      const parent = path.dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+    if (!found) missing.push(depName);
+  }
+  return missing;
 }
 
 const activeDir = path.join(dataDir, 'host-dist-active');
@@ -59,12 +105,20 @@ if (fs.existsSync(activeEntry) && activeVer) {
   const cmp = cmpSemver(activeVer, imageVer);
   const metaMs = Number(activeMeta?.appliedAtMs || 0);
   if (cmp > 0 || (cmp === 0 && metaMs > imageMtimeMs)) {
-    chosenEntry = activeEntry;
-    console.log(`[rokbot-boot] Using persisted self-updated Host v${activeVer} (${activeEntry})`);
+    ensureActiveNodeModules(activeDir, appNodeModules);
+    const missing = findMissingRuntimeDeps(activeDir, activePkg);
+    if (missing.length > 0) {
+      console.warn(
+        `[rokbot-boot] Persisted Host v${activeVer} is missing ESM runtime dependencies (${missing.join(', ')}); falling back to baked image Host v${imageVer}`,
+      );
+    } else {
+      chosenEntry = activeEntry;
+      console.log(`[rokbot-boot] Using persisted self-updated Host v${activeVer} (${activeEntry})`);
+    }
   }
 }
 
-const nodePathParts = ['/app/node_modules', path.join(activeDir, 'node_modules')];
+const nodePathParts = [appNodeModules, path.join(activeDir, 'node_modules')];
 if (process.env.NODE_PATH) nodePathParts.push(process.env.NODE_PATH);
 
 const args = [chosenEntry, '--host', host, '--port', port, '--data', dataDir];

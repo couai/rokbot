@@ -52,6 +52,18 @@ describe('deep-link parser', () => {
     });
   });
 
+  it('parses rokbot://oauth/callback including accountId', () => {
+    expect(
+      parseDeepLink('rokbot://oauth/callback?connectorId=notion&accountId=acct-99&state=st-1&status=success'),
+    ).toEqual({
+      kind: 'oauth-callback',
+      connectorId: 'notion',
+      accountId: 'acct-99',
+      state: 'st-1',
+      status: 'success',
+    });
+  });
+
   it('rejects malformed or unsupported deep links', () => {
     expect(parseDeepLink('https://example.com')).toBeNull();
     expect(parseDeepLink('rokbot-local://agent/bad/../../path')).toBeNull();

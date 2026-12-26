@@ -260,9 +260,9 @@ describe('Round 25 Waves 3, 4 & 5: ConnectRPC/Teach/Invites, Kernel Resilience, 
     const orch = new GroupOrchestrator(server.db, 3);
     const initSpeakers = orch.selectInitialSpeakers(grp, 'Hey @Beta check this');
     expect(initSpeakers.map((s) => s.id)).toEqual([botBRes.agent.id]);
-    const followUps = orch.extractFollowUpMentions(grp, botBRes.agent.id, 'Passing to @Alpha now', new Set([botBRes.agent.id]), 1);
+    const followUps = orch.extractFollowUpMentions(grp, botBRes.agent.id, 'Passing to @Alpha now', 1);
     expect(followUps.map((s) => s.id)).toEqual([botARes.agent.id]);
-    expect(orch.extractFollowUpMentions(grp, botBRes.agent.id, 'Passing to @Alpha', new Set([botBRes.agent.id]), 3)).toEqual([]);
+    expect(orch.extractFollowUpMentions(grp, botBRes.agent.id, 'Passing to @Alpha', 3)).toEqual([]);
 
     // ProactiveEngine quiet hours & tick trigger
     const triggered: string[] = [];

@@ -13,13 +13,22 @@ import {
   type ToolPermissionLevel,
 } from '@rokbot/protocol';
 import type { FetchLike } from '../kernel/providers/types.js';
-import type { HostDatabase } from '../storage/db.js';
-import { assertSafeFetchUrl } from '../util/ssrf.js';
+import type { EventBus } from '../events/bus.js';
+import { resolveLocalToolPermission, type HostDatabase } from '../storage/db.js';
+import { assertSafeFetchUrl, type DnsLookupFn } from '../util/ssrf.js';
 import { HttpError } from '../util/http.js';
 import { uuid } from '../util/ids.js';
 import { decryptVaultSecret, encryptVaultSecret, type EncryptedSecretBlob } from '../util/vault-crypto.js';
 import { CONNECTOR_CATALOG, CUA_DRIVER_CATALOG_ITEM, findCatalogItem, type CatalogEntry } from './catalog.js';
+import type { ComposioGatewayManager } from './composio.js';
 import { executeLocalMcpTool, getLocalMcpTools, isLocalMcpId } from './local-mcp.js';
+import {
+  executeDeclarativeHttpAction,
+  executeNativeConnectorTool,
+  testFeishuCredentials,
+} from './native-executors.js';
+import type { OAuthPkceManager } from './oauth.js';
+import { ConnectorPluginRegistry } from './plugin-registry.js';
 
 function safeJson<T>(raw: unknown, fallback: T): T {
   if (typeof raw !== 'string' || !raw) return fallback;
@@ -60,22 +69,91 @@ export interface ExtendedInstalledConnector extends InstalledConnector {
 export class ConnectorsManager {
   private readonly defaultWorkspaceDir: string;
   private readonly fetchImpl: FetchLike;
+  private readonly lookupFn?: DnsLookupFn;
+  private readonly mcpSessions = new Map<string, string>();
+  readonly pluginRegistry: ConnectorPluginRegistry;
+  private bus?: EventBus;
+  private oauth?: OAuthPkceManager;
+  private composio?: ComposioGatewayManager;
 
   constructor(
     private readonly db: HostDatabase,
-    opts: { fetchImpl?: FetchLike } = {},
+    opts: {
+      fetchImpl?: FetchLike;
+      lookupFn?: DnsLookupFn;
+      bus?: EventBus;
+      allowLocalHttpPlugins?: boolean;
+    } = {},
   ) {
     this.defaultWorkspaceDir = path.join(this.db.dataDir, 'workspace');
     fs.mkdirSync(this.defaultWorkspaceDir, { recursive: true });
     this.fetchImpl = opts.fetchImpl ?? (globalThis.fetch as FetchLike);
+    this.lookupFn = opts.lookupFn;
+    this.bus = opts.bus;
+    this.pluginRegistry = new ConnectorPluginRegistry(this.db, {
+      fetchImpl: this.fetchImpl,
+      lookupFn: this.lookupFn,
+      allowLocalHttp: opts.allowLocalHttpPlugins,
+      onChanged: (evt) => {
+        this.emitConnectorsChanged({ type: 'plugins-reloaded', revision: evt.revision, count: evt.count });
+      },
+    });
+  }
+
+  setRuntimeDeps(deps: {
+    bus?: EventBus;
+    oauth?: OAuthPkceManager;
+    composio?: ComposioGatewayManager;
+  }): void {
+    if (deps.bus) this.bus = deps.bus;
+    if (deps.oauth) this.oauth = deps.oauth;
+    if (deps.composio) {
+      this.composio = deps.composio;
+      this.composio.setOnChanged((evt) => {
+        this.emitConnectorsChanged({ type: evt.type, provider: evt.provider });
+      });
+    }
+  }
+
+  private emitConnectorsChanged(payload: Record<string, unknown>): void {
+    try {
+      this.bus?.publishPluginEvent({ type: 'connectors-updated', ...payload });
+      this.bus?.publish('connectors', { ...payload, atMs: Date.now() });
+    } catch {
+      // ignore SSE emit errors
+    }
+  }
+
+  reloadPlugins(): { revision: number; packs: ReturnType<ConnectorPluginRegistry['listPacks']>; count: number } {
+    return this.pluginRegistry.reloadAll(true);
+  }
+
+  startWatching(): void {
+    this.pluginRegistry.startWatcher();
+  }
+
+  stopWatching(): void {
+    this.pluginRegistry.stopWatcher();
   }
 
   /* -------------------------------- Catalog -------------------------------- */
 
+  findCatalogEntry(id: string): CatalogEntry | undefined {
+    const clean = id.trim();
+    return this.pluginRegistry.getEntry(clean) ?? findCatalogItem(clean);
+  }
+
   listCatalog(category?: string, query?: string): CatalogEntry[] {
+    const merged = new Map<string, CatalogEntry>();
+    for (const item of CONNECTOR_CATALOG) {
+      merged.set(item.id, item);
+    }
+    for (const dyn of this.pluginRegistry.listCatalogEntries()) {
+      merged.set(dyn.id, dyn);
+    }
     const cat = category?.trim().toLowerCase();
     const q = query?.trim().toLowerCase();
-    return CONNECTOR_CATALOG.filter((item) => {
+    return [...merged.values()].filter((item) => {
       if (cat && cat !== 'all' && item.category !== cat) return false;
       if (q) {
         const hay = `${item.id} ${item.name} ${item.description} ${(item.tags ?? []).join(' ')}`.toLowerCase();
@@ -99,6 +177,18 @@ export class ConnectorsManager {
   }
 
   private mapAccount(r: Record<string, unknown>): ConnectorAccount {
+    const creds = unsealSecretObject(this.db.dataDir, r.credentials_json);
+    const authProvider =
+      typeof creds.authProvider === 'string' &&
+      ['oauth', 'mcp-oauth', 'composio', 'token', 'app-secret', 'demo'].includes(creds.authProvider)
+        ? (creds.authProvider as ConnectorAccount['authProvider'])
+        : creds.demo === true
+          ? 'demo'
+          : undefined;
+    const externalAccountId =
+      typeof creds.externalAccountId === 'string' && creds.externalAccountId.trim()
+        ? creds.externalAccountId.trim()
+        : undefined;
     return {
       id: String(r.id),
       connectorId: String(r.connector_id),
@@ -106,6 +196,8 @@ export class ConnectorsManager {
       email: r.email ? String(r.email) : undefined,
       subject: r.subject ? String(r.subject) : undefined,
       status: (String(r.status || 'active') as ConnectorAccount['status']),
+      ...(authProvider ? { authProvider } : {}),
+      ...(externalAccountId ? { externalAccountId } : {}),
       scopes: safeJson<string[]>(r.scopes_json, []),
       expiresAtMs: r.expires_at_ms !== null && r.expires_at_ms !== undefined ? Number(r.expires_at_ms) : null,
       connectedAtMs: Number(r.connected_at_ms),
@@ -122,8 +214,20 @@ export class ConnectorsManager {
       email?: string;
       subject?: string;
       accessToken?: string;
+      token?: string;
       refreshToken?: string;
       apiKey?: string;
+      appId?: string;
+      appSecret?: string;
+      appKey?: string;
+      corpId?: string;
+      agentId?: string;
+      corpSecret?: string;
+      webhookUrl?: string;
+      region?: string;
+      connectionString?: string;
+      authProvider?: ConnectorAccount['authProvider'];
+      externalAccountId?: string;
       demo?: boolean;
       scopes?: string[];
       expiresAtMs?: number | null;
@@ -135,11 +239,50 @@ export class ConnectorsManager {
     const conn = this.getConnector(connectorId);
     if (!conn) throw new HttpError(404, `connector not found: ${connectorId}`);
 
+    const effectiveAccessToken =
+      (typeof input.accessToken === 'string' && input.accessToken.trim()) ||
+      (typeof input.token === 'string' && input.token.trim()) ||
+      '';
+    const effectiveApiKey = typeof input.apiKey === 'string' ? input.apiKey.trim() : '';
+    const effectiveAppId = typeof input.appId === 'string' ? input.appId.trim() : '';
+    const effectiveAppSecret = typeof input.appSecret === 'string' ? input.appSecret.trim() : '';
+    const effectiveAppKey = typeof input.appKey === 'string' ? input.appKey.trim() : '';
+    const effectiveCorpId = typeof input.corpId === 'string' ? input.corpId.trim() : '';
+    const effectiveCorpSecret = typeof input.corpSecret === 'string' ? input.corpSecret.trim() : '';
+    const effectiveWebhook = typeof input.webhookUrl === 'string' ? input.webhookUrl.trim() : '';
+    const effectiveConnStr = typeof input.connectionString === 'string' ? input.connectionString.trim() : '';
+    const effectiveExtId = typeof input.externalAccountId === 'string' ? input.externalAccountId.trim() : '';
+
+    const hasRealCred = Boolean(
+      effectiveAccessToken ||
+        effectiveApiKey ||
+        (effectiveAppId && effectiveAppSecret) ||
+        (effectiveAppKey && effectiveAppSecret) ||
+        (effectiveCorpId && effectiveCorpSecret) ||
+        effectiveWebhook ||
+        effectiveConnStr ||
+        effectiveExtId,
+    );
+
+    if (!hasRealCred && input.demo !== true) {
+      throw new HttpError(400, 'accessToken, token, apiKey, or appId/appSecret is required');
+    }
+
     const now = Date.now();
     const id = `acct-${uuid().slice(0, 12)}`;
     const existing = this.listAccounts(connectorId);
     const isDefault = input.setDefault === true || existing.length === 0;
-    const isDemo = input.demo === true || (!input.accessToken && !input.apiKey);
+    const isDemo = input.demo === true && !hasRealCred;
+    const inferredProvider: ConnectorAccount['authProvider'] =
+      input.authProvider ??
+      (isDemo
+        ? 'demo'
+        : effectiveExtId
+          ? 'composio'
+          : (effectiveAppId && effectiveAppSecret) || (effectiveAppKey && effectiveAppSecret) || (effectiveCorpId && effectiveCorpSecret)
+            ? 'app-secret'
+            : 'token');
+
     const label =
       input.label?.trim() ||
       input.email?.trim() ||
@@ -151,10 +294,21 @@ export class ConnectorsManager {
     const creds: Record<string, unknown> = {
       ...(input.extraCredentials ?? {}),
       demo: isDemo,
-      ...(input.accessToken ? { accessToken: input.accessToken } : {}),
+      authProvider: inferredProvider,
+      ...(effectiveExtId ? { externalAccountId: effectiveExtId } : {}),
+      ...(effectiveAccessToken ? { accessToken: effectiveAccessToken } : {}),
       ...(input.refreshToken ? { refreshToken: input.refreshToken } : {}),
-      ...(input.apiKey ? { apiKey: input.apiKey } : {}),
-      ...(isDemo && !input.accessToken ? { accessToken: `demo-oauth-${uuid().slice(0, 10)}` } : {}),
+      ...(effectiveApiKey ? { apiKey: effectiveApiKey } : {}),
+      ...(effectiveAppId ? { appId: effectiveAppId } : {}),
+      ...(effectiveAppSecret ? { appSecret: effectiveAppSecret } : {}),
+      ...(effectiveAppKey ? { appKey: effectiveAppKey } : {}),
+      ...(effectiveCorpId ? { corpId: effectiveCorpId } : {}),
+      ...(input.agentId ? { agentId: String(input.agentId).trim() } : {}),
+      ...(effectiveCorpSecret ? { corpSecret: effectiveCorpSecret } : {}),
+      ...(effectiveWebhook ? { webhookUrl: effectiveWebhook } : {}),
+      ...(input.region ? { region: String(input.region).trim() } : {}),
+      ...(effectiveConnStr ? { connectionString: effectiveConnStr } : {}),
+      ...(isDemo && !effectiveAccessToken ? { accessToken: `demo-oauth-${uuid().slice(0, 10)}` } : {}),
     };
 
     const tx = this.db.db.transaction(() => {
@@ -197,7 +351,9 @@ export class ConnectorsManager {
     });
     tx();
 
-    return this.listAccounts(connectorId).find((a) => a.id === id)!;
+    const created = this.listAccounts(connectorId).find((a) => a.id === id)!;
+    this.emitConnectorsChanged({ type: 'account-connected', connectorId, accountId: id });
+    return created;
   }
 
   renameAccount(connectorId: string, accountId: string, label: string): ConnectorAccount {
@@ -281,6 +437,7 @@ export class ConnectorsManager {
       }
     });
     tx();
+    this.emitConnectorsChanged({ type: 'account-disconnected', connectorId, accountId });
   }
 
   getAccountCredentials(accountId: string): Record<string, unknown> {
@@ -474,7 +631,7 @@ export class ConnectorsManager {
     sharedWithMembers?: boolean;
     account?: { label?: string; email?: string; accessToken?: string; apiKey?: string; demo?: boolean };
   }): ExtendedInstalledConnector {
-    const catItem = input.catalogId ? findCatalogItem(input.catalogId) : input.id ? findCatalogItem(input.id) : undefined;
+    const catItem = input.catalogId ? this.findCatalogEntry(input.catalogId) : input.id ? this.findCatalogEntry(input.id) : undefined;
     const id = (input.id?.trim() || catItem?.id || `conn-${uuid().slice(0, 10)}`).replace(/[^A-Za-z0-9._-]/g, '-');
     const existing = this.getConnector(id);
     if (existing) {
@@ -560,7 +717,9 @@ export class ConnectorsManager {
       this.addAccount(id, { ...input.account, ownerUserId });
     }
 
-    return this.getConnector(id)!;
+    const installed = this.getConnector(id)!;
+    this.emitConnectorsChanged({ type: 'installed', connectorId: id });
+    return installed;
   }
 
   updateConnector(
@@ -632,7 +791,9 @@ export class ConnectorsManager {
         now,
         id,
       );
-    return this.getConnector(id)!;
+    const updated = this.getConnector(id)!;
+    this.emitConnectorsChanged({ type: 'updated', connectorId: id });
+    return updated;
   }
 
   toggleToolDisabled(connectorId: string, toolName: string, disabled: boolean): ExtendedInstalledConnector {
@@ -646,12 +807,16 @@ export class ConnectorsManager {
 
   deleteConnector(id: string): boolean {
     const res = this.db.db.prepare('DELETE FROM connectors WHERE id = ?').run(id);
+    if (res.changes > 0) {
+      this.mcpSessions.delete(id);
+      this.emitConnectorsChanged({ type: 'deleted', connectorId: id });
+    }
     return res.changes > 0;
   }
 
   /* ---------------------- Remote MCP JSON-RPC & Health ---------------------- */
 
-  private buildConnectorHeaders(connectorId: string): Record<string, string> {
+  private buildConnectorHeaders(connectorId: string, overrideToken?: string): Record<string, string> {
     const row = this.db.db.prepare('SELECT auth_json, config_json FROM connectors WHERE id = ?').get(connectorId) as
       | { auth_json: string; config_json: string }
       | undefined;
@@ -661,12 +826,17 @@ export class ConnectorsManager {
       'Content-Type': 'application/json',
       Accept: 'application/json, text/event-stream',
     };
+    const sessionId = this.mcpSessions.get(connectorId);
+    if (sessionId) {
+      headers['Mcp-Session-Id'] = sessionId;
+    }
     if (cfg.headers && typeof cfg.headers === 'object') {
       for (const [k, v] of Object.entries(cfg.headers as Record<string, unknown>)) {
         if (typeof v === 'string') headers[k] = v;
       }
     }
     const token =
+      overrideToken ||
       (typeof auth.bearerToken === 'string' && auth.bearerToken) ||
       (typeof auth.accessToken === 'string' && auth.accessToken) ||
       (typeof auth.token === 'string' && auth.token) ||
@@ -692,17 +862,36 @@ export class ConnectorsManager {
     endpointUrl: string,
     method: string,
     params: Record<string, unknown> = {},
+    opts?: { accountId?: string; userId?: string; overrideToken?: string; retriedAuth?: boolean },
   ): Promise<unknown> {
     const connRow = this.db.db
       .prepare('SELECT owner_user_id FROM connectors WHERE id = ?')
       .get(connectorId) as { owner_user_id?: string | null } | undefined;
-    const isAdminGlobalConnector = !connRow || connRow.owner_user_id == null;
+    const isAdminGlobalConnector = Boolean(connRow && connRow.owner_user_id == null);
     try {
-      await assertSafeFetchUrl(endpointUrl, isAdminGlobalConnector);
+      await assertSafeFetchUrl(endpointUrl, isAdminGlobalConnector, this.lookupFn, isAdminGlobalConnector);
     } catch (err) {
       throw new HttpError(403, err instanceof Error ? err.message : 'MCP endpoint blocked by SSRF guard');
     }
-    const headers = this.buildConnectorHeaders(connectorId);
+
+    let tokenOverride = opts?.overrideToken;
+    if (opts?.accountId && opts?.userId && this.oauth && !opts.retriedAuth) {
+      try {
+        await this.oauth.ensureFreshAccountToken({
+          userId: opts.userId,
+          connectorId,
+          accountId: opts.accountId,
+        });
+        const refreshedCreds = this.getAccountCredentials(opts.accountId);
+        if (typeof refreshedCreds.accessToken === 'string' && refreshedCreds.accessToken) {
+          tokenOverride = refreshedCreds.accessToken;
+        }
+      } catch {
+        // proceed with current token; 401 retry handles hard expiry
+      }
+    }
+
+    const headers = this.buildConnectorHeaders(connectorId, tokenOverride);
     const body = JSON.stringify({
       jsonrpc: '2.0',
       id: uuid(),
@@ -714,9 +903,38 @@ export class ConnectorsManager {
       headers,
       body,
     });
+
+    const respSession = resp.headers.get('mcp-session-id');
+    if (respSession && respSession.trim()) {
+      this.mcpSessions.set(connectorId, respSession.trim());
+    }
+
+    if (resp.status === 401 && opts?.accountId && opts?.userId && this.oauth && !opts.retriedAuth) {
+      try {
+        await this.oauth.refreshAccountToken({
+          userId: opts.userId,
+          connectorId,
+          accountId: opts.accountId,
+        });
+        const nextCreds = this.getAccountCredentials(opts.accountId);
+        const nextTok = typeof nextCreds.accessToken === 'string' ? nextCreds.accessToken : undefined;
+        return await this.mcpJsonRpc(connectorId, endpointUrl, method, params, {
+          ...opts,
+          overrideToken: nextTok,
+          retriedAuth: true,
+        });
+      } catch {
+        const authErr = new Error('Authorization expired (HTTP 401). Please reconnect this app.');
+        (authErr as Error & { code?: string }).code = 'AUTH_REQUIRED';
+        throw authErr;
+      }
+    }
+
     const text = await resp.text();
     if (!resp.ok) {
-      throw new Error(`HTTP ${resp.status}: ${text.slice(0, 200)}`);
+      const err = new Error(`HTTP ${resp.status}: ${text.slice(0, 200)}`);
+      if (resp.status === 401) (err as Error & { code?: string }).code = 'AUTH_REQUIRED';
+      throw err;
     }
     const ct = resp.headers.get('content-type') ?? '';
     let rpcMsg: Record<string, unknown> | null = null;
@@ -791,18 +1009,54 @@ export class ConnectorsManager {
         };
       }
 
-      if (conn.url && (conn.kind === 'mcp-http' || conn.kind === 'mcp-sse' || conn.kind === 'mcp' || conn.kind === 'custom')) {
-        // Remote HTTP/SSE MCP discovery
+      const catEntry = this.findCatalogEntry(presetId);
+      const effectiveMcpUrl = conn.url || catEntry?.mcpEndpointUrl || '';
+      const activeAcctForTest = this.listAccounts(id).find((a) => a.isDefault) ?? this.listAccounts(id)[0];
+      const testCreds = activeAcctForTest ? this.getAccountCredentials(activeAcctForTest.id) : {};
+      const testToken =
+        (typeof testCreds.accessToken === 'string' && testCreds.accessToken) ||
+        (typeof testCreds.apiKey === 'string' && testCreds.apiKey) ||
+        '';
+      const isTestDemo = Boolean(testCreds.demo) || testToken.startsWith('demo-oauth-');
+
+      if (
+        effectiveMcpUrl &&
+        ((conn.kind === 'mcp-http' || conn.kind === 'mcp-sse' || conn.kind === 'mcp' || conn.kind === 'custom') ||
+          (conn.kind === 'oauth' &&
+            testCreds.authProvider !== 'composio' &&
+            Boolean(testToken) &&
+            !isTestDemo &&
+            (Boolean(catEntry?.mcpEndpointUrl) || testCreds.authProvider === 'mcp-oauth')))
+      ) {
+        // Remote HTTP/SSE/Streamable-HTTP MCP discovery
         try {
-          await this.mcpJsonRpc(id, conn.url, 'initialize', {
-            protocolVersion: '2024-11-05',
-            capabilities: {},
-            clientInfo: { name: 'rokbot-host', version: '0.1.0' },
-          });
+          await this.mcpJsonRpc(
+            id,
+            effectiveMcpUrl,
+            'initialize',
+            {
+              protocolVersion: '2024-11-05',
+              capabilities: {},
+              clientInfo: { name: 'rokbot-host', version: '0.1.0' },
+            },
+            {
+              accountId: activeAcctForTest?.id,
+              overrideToken: testToken || undefined,
+            },
+          );
         } catch {
           // Some lightweight MCP servers skip initialize and go straight to tools/list
         }
-        const listResult = (await this.mcpJsonRpc(id, conn.url, 'tools/list', {})) as {
+        const listResult = (await this.mcpJsonRpc(
+          id,
+          effectiveMcpUrl,
+          'tools/list',
+          {},
+          {
+            accountId: activeAcctForTest?.id,
+            overrideToken: testToken || undefined,
+          },
+        )) as {
           tools?: { name: string; description?: string; inputSchema?: Record<string, unknown> }[];
         };
         const rawTools = Array.isArray(listResult?.tools) ? listResult.tools : [];
@@ -823,9 +1077,91 @@ export class ConnectorsManager {
           status: 'healthy',
           latencyMs: now - start,
           toolCount: discovered.length,
+          oauthValid: true,
           checkedAtMs: now,
           message: `Discovered ${discovered.length} remote MCP tool(s)`,
           error: null,
+        };
+      }
+
+      if (conn.kind === 'oauth' && testCreds.authProvider === 'composio' && this.composio) {
+        const extId = typeof testCreds.externalAccountId === 'string' ? testCreds.externalAccountId : '';
+        if (extId) {
+          await this.composio.getConnectedAccount(extId);
+        }
+        let toolCount = conn.tools.length;
+        const toolkitSlug = typeof testCreds.toolkitSlug === 'string' ? testCreds.toolkitSlug : catEntry?.composioToolkit;
+        if (toolkitSlug) {
+          const synced = await this.composio.listToolkitTools(toolkitSlug, 30);
+          if (synced.length > 0) {
+            this.updateConnector(id, { tools: synced });
+            toolCount = synced.length;
+          }
+        }
+        const now = Date.now();
+        this.db.db
+          .prepare("UPDATE connectors SET status = 'connected', last_checked_at_ms = ?, last_error = NULL, updated_at_ms = ? WHERE id = ?")
+          .run(now, now, id);
+        return {
+          connectorId: id,
+          ok: true,
+          status: 'healthy',
+          latencyMs: now - start,
+          toolCount,
+          oauthValid: true,
+          checkedAtMs: now,
+          message: `Composio connected (${toolCount} tools)`,
+          error: null,
+        };
+      }
+
+      if (presetId === 'feishu' && !isTestDemo && activeAcctForTest) {
+        const check = await testFeishuCredentials(testCreds, this.fetchImpl, this.lookupFn);
+        const now = Date.now();
+        this.db.db
+          .prepare("UPDATE connectors SET status = ?, last_checked_at_ms = ?, last_error = ?, updated_at_ms = ? WHERE id = ?")
+          .run(check.ok ? 'connected' : 'error', now, check.ok ? null : check.error ?? check.message, now, id);
+        return {
+          connectorId: id,
+          ok: check.ok,
+          status: check.ok ? 'healthy' : 'error',
+          latencyMs: now - start,
+          toolCount: conn.tools.length,
+          oauthValid: check.ok,
+          checkedAtMs: now,
+          message: check.message,
+          error: check.ok ? null : (check.error ?? check.message),
+        };
+      }
+
+      if (presetId === 'telegram' && !isTestDemo && testToken) {
+        const tgRes = await executeNativeConnectorTool({
+          presetId: 'telegram',
+          toolName: 'telegram_get_me',
+          args: {},
+          creds: testCreds,
+          token: testToken,
+          fetchImpl: this.fetchImpl,
+          lookupFn: this.lookupFn,
+        });
+        const now = Date.now();
+        const ok = Boolean(tgRes && !tgRes.isError);
+        const botName = ok
+          ? String(((tgRes?.output as Record<string, unknown> | null)?.result as Record<string, unknown> | null)?.username ?? 'bot')
+          : '';
+        this.db.db
+          .prepare("UPDATE connectors SET status = ?, last_checked_at_ms = ?, last_error = ?, updated_at_ms = ? WHERE id = ?")
+          .run(ok ? 'connected' : 'error', now, ok ? null : JSON.stringify(tgRes?.output ?? 'Telegram error').slice(0, 200), now, id);
+        return {
+          connectorId: id,
+          ok,
+          status: ok ? 'healthy' : 'error',
+          latencyMs: now - start,
+          toolCount: conn.tools.length,
+          oauthValid: ok,
+          checkedAtMs: now,
+          message: ok ? `Telegram bot @${botName} verified` : 'Telegram token check failed',
+          error: ok ? null : 'Telegram token check failed',
         };
       }
 
@@ -934,7 +1270,11 @@ export class ConnectorsManager {
     toolName: string,
     args: Record<string, unknown>,
     caller?: { userId?: string; role?: 'admin' | 'member' },
-  ): Promise<{ output: unknown; isError?: boolean }> {
+  ): Promise<{
+    output: unknown;
+    isError?: boolean;
+    authRequired?: { connectorId: string; connectorName: string; reason: string };
+  }> {
     const meta = this.getConnectorOwnershipMeta(connectorId);
     if (!meta.exists) return { output: { error: `Connector not found: ${connectorId}` }, isError: true };
     const callerRole: 'admin' | 'member' = caller?.role ?? 'admin';
@@ -956,6 +1296,9 @@ export class ConnectorsManager {
     }
 
     const presetId = conn.catalogId ?? conn.id;
+    const catEntry = this.findCatalogEntry(presetId);
+
+    // 1. Built-in Local MCP
     if (isLocalMcpId(presetId)) {
       try {
         return await executeLocalMcpTool({
@@ -971,6 +1314,7 @@ export class ConnectorsManager {
       }
     }
 
+    // 2. Direct custom/remote HTTP/SSE MCP
     if (conn.url && (conn.kind === 'mcp-http' || conn.kind === 'mcp-sse' || conn.kind === 'mcp' || conn.kind === 'custom')) {
       try {
         const result = await this.mcpJsonRpc(conn.id, conn.url, 'tools/call', {
@@ -979,33 +1323,133 @@ export class ConnectorsManager {
         });
         return { output: result };
       } catch (err) {
-        return { output: { error: err instanceof Error ? err.message : String(err) }, isError: true };
+        const msg = err instanceof Error ? err.message : String(err);
+        const isAuth = (err as { code?: string }).code === 'AUTH_REQUIRED';
+        return {
+          output: { error: msg, ...(isAuth ? { code: 'AUTH_REQUIRED' } : {}) },
+          isError: true,
+          ...(isAuth ? { authRequired: { connectorId: conn.id, connectorName: conn.name, reason: msg } } : {}),
+        };
       }
     }
 
-    // OAuth / App connector execution: scope accounts strictly to caller when provided
+    // Scope accounts strictly to caller when provided
     const scopedAccounts = caller?.userId
       ? this.listAccountsForUser(conn.id, caller.userId, callerRole)
       : conn.accounts;
     const activeAcct = scopedAccounts.find((a) => a.isDefault) ?? scopedAccounts[0];
     const hasGlobalCreds = (!caller?.userId || callerRole === 'admin' || meta.ownerUserId === caller.userId) && conn.hasAuthCredentials;
     if (conn.kind === 'oauth' && !activeAcct && !hasGlobalCreds) {
-      return { output: { error: `Connector ${conn.name} requires a personal authenticated account` }, isError: true };
+      const reason = `Connector ${conn.name} requires a personal authenticated account`;
+      return {
+        output: { error: reason, code: 'AUTH_REQUIRED', connectorId: conn.id, connectorName: conn.name },
+        isError: true,
+        authRequired: { connectorId: conn.id, connectorName: conn.name, reason },
+      };
     }
+
     const creds = activeAcct ? this.getAccountCredentials(activeAcct.id) : {};
-    const token = typeof creds.accessToken === 'string' ? creds.accessToken : typeof creds.apiKey === 'string' ? creds.apiKey : '';
+    const token =
+      typeof creds.accessToken === 'string' && creds.accessToken
+        ? creds.accessToken
+        : typeof creds.apiKey === 'string' && creds.apiKey
+          ? creds.apiKey
+          : '';
     const isDemo = Boolean(creds.demo) || token.startsWith('demo-oauth-');
 
-    if (presetId === 'github' && !isDemo && token && toolName === 'github_list_repos') {
-      const resp = await this.fetchImpl('https://api.github.com/user/repos?per_page=10', {
-        headers: {
-          Authorization: `Bearer ${token}`,
-          Accept: 'application/vnd.github+json',
-          'User-Agent': 'rokbot-host-native',
+    // 3. Composio-backed account execution
+    if (!isDemo && creds.authProvider === 'composio' && this.composio && this.composio.isEnabled()) {
+      try {
+        return await this.composio.executeTool({
+          toolSlug: toolName,
+          userId: caller?.userId ?? 'rokbot-admin',
+          connectedAccountId: typeof creds.externalAccountId === 'string' ? creds.externalAccountId : undefined,
+          args,
+        });
+      } catch (err) {
+        return { output: { error: err instanceof Error ? err.message : String(err) }, isError: true };
+      }
+    }
+
+    // 4. Remote OAuth MCP (Streamable HTTP / SSE) execution with token refresh
+    const effectiveMcpUrl =
+      (typeof creds.mcpEndpointUrl === 'string' && creds.mcpEndpointUrl) ||
+      conn.url ||
+      catEntry?.mcpEndpointUrl ||
+      '';
+    if (!isDemo && token && effectiveMcpUrl && (creds.authProvider === 'mcp-oauth' || Boolean(catEntry?.mcpEndpointUrl))) {
+      // Fall through to native REST executor if user provided a direct PAT/token for a native-supported tool
+      const isNativePat = creds.authProvider !== 'mcp-oauth' && ['github', 'slack', 'notion'].includes(presetId);
+      if (!isNativePat) {
+        try {
+          const result = await this.mcpJsonRpc(
+            conn.id,
+            effectiveMcpUrl,
+            'tools/call',
+            { name: toolName, arguments: args },
+            {
+              accountId: activeAcct?.id,
+              userId: caller?.userId,
+              overrideToken: token,
+            },
+          );
+          return { output: result };
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          const isAuth = (err as { code?: string }).code === 'AUTH_REQUIRED';
+          return {
+            output: { error: msg, ...(isAuth ? { code: 'AUTH_REQUIRED' } : {}) },
+            isError: true,
+            ...(isAuth ? { authRequired: { connectorId: conn.id, connectorName: conn.name, reason: msg } } : {}),
+          };
+        }
+      }
+    }
+
+    // 5. Declarative plugin HTTP actions
+    const httpAction = catEntry?.httpActions?.[toolName];
+    if (!isDemo && httpAction) {
+      try {
+        return await executeDeclarativeHttpAction({
+          action: httpAction,
+          args,
+          config: conn.config,
+          token,
+          fetchImpl: this.fetchImpl,
+          lookupFn: this.lookupFn,
+          allowLocalhost: false,
+        });
+      } catch (err) {
+        return { output: { error: err instanceof Error ? err.message : String(err) }, isError: true };
+      }
+    }
+
+    // 6. Native real API executors (Feishu/Lark, Telegram, GitHub, Slack, Notion)
+    if (!isDemo) {
+      try {
+        const nativeRes = await executeNativeConnectorTool({
+          presetId,
+          toolName,
+          args,
+          creds,
+          token,
+          fetchImpl: this.fetchImpl,
+          lookupFn: this.lookupFn,
+        });
+        if (nativeRes) return nativeRes;
+      } catch (err) {
+        return { output: { error: err instanceof Error ? err.message : String(err) }, isError: true };
+      }
+    }
+
+    if (!isDemo) {
+      return {
+        output: {
+          error: `Tool "${toolName}" on "${conn.name}" has no direct REST executor. Connect via official Remote MCP OAuth or configure the Composio Gateway to run live actions.`,
+          code: 'EXECUTOR_UNAVAILABLE',
         },
-      });
-      const json = await resp.json();
-      return { output: json, isError: !resp.ok };
+        isError: true,
+      };
     }
 
     return {
@@ -1375,10 +1819,11 @@ export class ConnectorsManager {
     userId: string;
     toolName: string;
     connectorId?: string;
+    computerId?: string;
     args?: Record<string, unknown>;
     requestId?: string;
   }): { decision: ToolPermissionLevel; ruleId: string | null; reason: string } {
-    const { agentId, userId, toolName, connectorId, args, requestId } = params;
+    const { agentId, userId, toolName, connectorId, computerId, args, requestId } = params;
     const cmdText = args ? JSON.stringify(args) : '';
     const botPerms = this.getBotToolPermissions(agentId);
     const rawTool = toolName.includes('__') ? toolName.split('__').slice(1).join('__') : toolName;
@@ -1478,11 +1923,12 @@ export class ConnectorsManager {
     const hasBotRow = Boolean(
       this.db.db.prepare('SELECT agent_id FROM bot_tool_permissions WHERE agent_id = ?').get(agentId),
     );
+    const effectiveLocalPerm = resolveLocalToolPermission(settings, computerId);
     const fallback: ToolPermissionLevel = hasBotRow
       ? botPerms.defaultLevel
-      : settings.localToolPermission === 'always'
+      : effectiveLocalPerm === 'always'
         ? 'allow'
-        : settings.localToolPermission === 'never'
+        : effectiveLocalPerm === 'never'
           ? 'deny'
           : 'ask';
 

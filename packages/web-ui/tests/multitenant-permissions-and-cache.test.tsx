@@ -1,6 +1,6 @@
 import React from 'react';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, render, screen } from '@testing-library/react';
+import { beforeEach, describe, expect, it } from 'vitest';
+import { render, screen } from '@testing-library/react';
 import { isAdminAccount, isMemberAccount } from '@/lib/permissions';
 import {
   getActiveDetailCacheScope,
@@ -17,10 +17,10 @@ import {
 } from '@/lib/media-cache';
 import { resetWorkspaceForAccountSwitch, useSessionStore } from '@/stores/session-store';
 import { useRosterStore } from '@/stores/roster-store';
-import { api } from '@/transport';
 import { ChatPane } from '@/components/chat/ChatPane';
+import { Sidebar } from '@/components/workspace/Sidebar';
 
-describe('Multi-Tenant Phase 4: Fail-Closed Permissions, Cache Isolation & Admin Tenant Switcher', () => {
+describe('Multi-Tenant Phase 4: Fail-Closed Permissions, Cache Isolation & Strict Bot Privacy', () => {
   beforeEach(() => {
     clearMemoryMediaCacheForTest();
     setActiveDetailCacheScope('default');
@@ -33,8 +33,6 @@ describe('Multi-Tenant Phase 4: Fail-Closed Permissions, Cache Isolation & Admin
     useRosterStore.setState({
       agents: [],
       selectedAgentId: null,
-      viewAsUserId: null,
-      adminTenants: [],
       sidebarFilter: '',
     });
   });
@@ -70,61 +68,22 @@ describe('Multi-Tenant Phase 4: Fail-Closed Permissions, Cache Isolation & Admin
     expect(getMemoryMediaUrl('img-1')).toBeNull();
   });
 
-  it('3. resetWorkspaceForAccountSwitch clears viewAsUserId, adminTenants, and caches', () => {
+  it('3. resetWorkspaceForAccountSwitch clears roster, selected agent, and caches', () => {
     setActiveDetailCacheScope('host-a');
     setBotDetailCache('agent:a1:context', { secret: true });
     useRosterStore.setState({
       agents: [{ id: 'a1', name: 'Alice Bot', isGroup: false } as never],
       selectedAgentId: 'a1',
-      viewAsUserId: 'u-alice',
-      adminTenants: [{ id: 'u-alice', username: 'alice', displayName: 'Alice', role: 'member', botCount: 1 }],
     });
 
     resetWorkspaceForAccountSwitch({ restartSse: false });
 
-    expect(useRosterStore.getState().viewAsUserId).toBeNull();
-    expect(useRosterStore.getState().adminTenants).toEqual([]);
     expect(useRosterStore.getState().agents).toEqual([]);
+    expect(useRosterStore.getState().selectedAgentId).toBeNull();
     expect(getBotDetailCacheValue('agent:a1:context')).toBeUndefined();
   });
 
-  it('4. blocks member from setViewAsUserId and allows admin read-only tenant inspection', async () => {
-    const listSpy = vi.spyOn(api, 'listAgents').mockResolvedValue([]);
-    useSessionStore.setState({
-      activeAccount: {
-        id: 'acc-m',
-        gatewayUrl: 'http://127.0.0.1:18990',
-        deviceId: 'dev-m',
-        label: 'Member',
-        pairedAt: 1,
-        user: { id: 'u-m', username: 'alice', displayName: 'Alice', role: 'member' },
-      },
-    });
-    await act(async () => {
-      await useRosterStore.getState().setViewAsUserId('u-other');
-    });
-    expect(useRosterStore.getState().viewAsUserId).toBeNull();
-    expect(listSpy).not.toHaveBeenCalled();
-
-    useSessionStore.setState({
-      activeAccount: {
-        id: 'acc-a',
-        gatewayUrl: 'http://127.0.0.1:18990',
-        deviceId: 'dev-a',
-        label: 'Admin',
-        pairedAt: 1,
-        user: { id: 'u-a', username: 'admin', displayName: 'Admin', role: 'admin' },
-      },
-    });
-    await act(async () => {
-      await useRosterStore.getState().setViewAsUserId('u-alice');
-    });
-    expect(useRosterStore.getState().viewAsUserId).toBe('u-alice');
-    expect(listSpy).toHaveBeenCalledWith({ viewAsUserId: 'u-alice' });
-    listSpy.mockRestore();
-  });
-
-  it('5. renders read-only banner and hides Composer when ChatPane is inspecting another tenant', () => {
+  it('4. does not render any tenant switcher or read-only banner for admin in Sidebar', () => {
     useSessionStore.setState({
       activeAccount: {
         id: 'acc-a',
@@ -136,15 +95,34 @@ describe('Multi-Tenant Phase 4: Fail-Closed Permissions, Cache Isolation & Admin
       },
     });
     useRosterStore.setState({
-      agents: [{ id: 'bot-alice', name: 'Alice Bot', isGroup: false, ownerUsername: 'alice' } as never],
-      selectedAgentId: 'bot-alice',
-      viewAsUserId: 'u-alice',
-      adminTenants: [{ id: 'u-alice', username: 'alice', displayName: 'Alice', role: 'member', botCount: 1 }],
+      agents: [{ id: 'bot-admin', name: 'My Bot', isGroup: false, ownerUsername: 'admin' } as never],
+      selectedAgentId: 'bot-admin',
+    });
+
+    render(<Sidebar />);
+    expect(screen.queryByTestId('admin-tenant-switcher')).toBeNull();
+    expect(screen.queryByTestId('readonly-tenant-banner')).toBeNull();
+  });
+
+  it('5. renders Composer directly with no tenant inspection banner in ChatPane for admin', () => {
+    useSessionStore.setState({
+      activeAccount: {
+        id: 'acc-a',
+        gatewayUrl: 'http://127.0.0.1:18990',
+        deviceId: 'dev-a',
+        label: 'Admin',
+        pairedAt: 1,
+        user: { id: 'u-a', username: 'admin', displayName: 'Admin', role: 'admin' },
+      },
+    });
+    useRosterStore.setState({
+      agents: [{ id: 'bot-admin', name: 'My Bot', isGroup: false, ownerUsername: 'admin' } as never],
+      selectedAgentId: 'bot-admin',
     });
 
     render(<ChatPane />);
-    expect(screen.getByTestId('chat-readonly-tenant-banner')).toBeTruthy();
-    expect(screen.getByTestId('chat-readonly-composer-notice')).toBeTruthy();
-    expect(screen.queryByTestId('composer-textarea')).toBeNull();
+    expect(screen.queryByTestId('chat-readonly-tenant-banner')).toBeNull();
+    expect(screen.queryByTestId('chat-readonly-composer-notice')).toBeNull();
+    expect(screen.getByTestId('composer-container')).toBeTruthy();
   });
 });

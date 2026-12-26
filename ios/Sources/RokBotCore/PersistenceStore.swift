@@ -438,8 +438,8 @@ public actor PersistenceStore {
 
     public func loadLanguage() -> AppLanguage {
         guard let raw = getCodable(String.self, forKey: Self.globalKey("language")),
-              let val = AppLanguage(rawValue: raw) else { return .system }
-        return val
+              !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return .system }
+        return AppLanguage.fromCode(raw)
     }
 
     public func saveGlobalAvatarStyle(_ style: BotAvatarStyle) throws {

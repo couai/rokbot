@@ -20,6 +20,7 @@ import dev.rokbot.app.data.remote.HostApiService
 import dev.rokbot.app.data.remote.HostEventStream
 import dev.rokbot.app.data.repo.ChatRepository
 import dev.rokbot.nativeapp.AppContextHolder
+import dev.rokbot.nativeapp.HostApiClient
 import dev.rokbot.nativeapp.Storage
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
@@ -63,6 +64,8 @@ class RokBotApp : Application(), SingletonImageLoader.Factory {
 
         db = LocalCacheDb.getInstance(this)
         apiService = HostApiService(this, okHttpClient)
+        HostApiClient.setSharedOkHttpClient(okHttpClient)
+        HostApiClient.setGatewayCacheInvalidator { apiService.invalidateGatewayCache() }
         eventStream = HostEventStream(this, okHttpClient) { forceRefresh ->
             apiService.resolveGatewayUrl(forceRefresh = forceRefresh)
         }

@@ -8,6 +8,7 @@
  * breakpoints with canonicalized JSON schemas, and optional-param / replay 400 fallback.
  */
 
+import { isOpenRouterBaseUrl } from '../model-catalog.js';
 import { isReplayRejectedError } from './model-errors.js';
 import { claudeTraits, explicitEffort, supportedClaudeEffort } from './model-policy.js';
 import {
@@ -708,7 +709,11 @@ export function buildAnthropicMessagesUrl(baseUrl: string): string {
   if (trimmed.endsWith('/messages')) return trimmed;
   try {
     const parsed = new URL(trimmed);
-    if (parsed.pathname === '' || parsed.pathname === '/') {
+    if (
+      parsed.pathname === '' ||
+      parsed.pathname === '/' ||
+      (isOpenRouterBaseUrl(trimmed) && parsed.pathname === '/api')
+    ) {
       return `${trimmed}/v1/messages`;
     }
   } catch {
@@ -847,6 +852,9 @@ export function createAnthropicProvider(
           betas.push('oauth-2025-04-20');
         } else if (cfg.apiKey) {
           headers['x-api-key'] = cfg.apiKey;
+          if (isOpenRouterBaseUrl(cfg.baseUrl)) {
+            headers.Authorization = `Bearer ${cfg.apiKey}`;
+          }
         }
         if (body.fallbacks) {
           betas.push(FALLBACK_BETA);
@@ -861,6 +869,8 @@ export function createAnthropicProvider(
               for (const tok of String(hv).split(',').map((s) => s.trim()).filter(Boolean)) {
                 if (!betas.includes(tok)) betas.push(tok);
               }
+            } else if (hk.toLowerCase() === 'authorization' && (!String(hv ?? '').trim() || headers.Authorization)) {
+              continue;
             } else {
               headers[hk] = hv;
             }

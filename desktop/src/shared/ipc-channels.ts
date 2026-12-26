@@ -90,6 +90,9 @@ export const IPC = {
 
   FILES_SAVE: 'rokbot:files:save',
   FILES_SAVE_BATCH: 'rokbot:files:save-batch',
+  FILES_DOWNLOAD_EVENT: 'rokbot:files:download-event',
+  FILES_SHOW_IN_FOLDER: 'rokbot:files:show-in-folder',
+  FILES_OPEN_PATH: 'rokbot:files:open-path',
   EXEC_RUN: 'rokbot:exec:run',
 
   LOCAL_TOOL_GET_PERMISSION: 'rokbot:local-tool:get-permission',

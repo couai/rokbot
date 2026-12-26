@@ -8,6 +8,8 @@
  * so the new instruction is picked up immediately instead of waiting for turn end.
  */
 
+import type { DecisionProvider } from '../providers/decision.js';
+
 export interface SteerMessage {
   text: string;
   entryId?: string;
@@ -88,5 +90,41 @@ export class TurnSteerController {
   hasPending(agentId: string): boolean {
     const slot = this.slots.get(agentId);
     return Boolean(slot && slot.queue.length > 0);
+  }
+}
+
+export type MidTurnSteerDecision = 'INTERRUPT_STEER' | 'QUEUE_NEXT_TURN';
+
+/**
+ * Fail-safe mid-turn intent classifier: determines whether an incoming user message
+ * during an active turn should interrupt/steer the running step or queue as the next turn.
+ * Content-safety-only moderation models are skipped and errors return `null`.
+ */
+export async function decideMidTurnSteerIntent(
+  provider: DecisionProvider,
+  params: {
+    activeTurnSummary: string;
+    incomingMessage: string;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+  },
+): Promise<{ decision: MidTurnSteerDecision | null; latencyMs?: number }> {
+  if (provider.kind === 'openai-moderation') {
+    return { decision: null };
+  }
+  try {
+    const res = await provider.decide({
+      instruction:
+        'A bot is currently executing an active turn. Decide whether the incoming user message should steer the active turn immediately (INTERRUPT_STEER: correction, stop, constraint, clarification for the current task) or wait as a separate follow-up turn (QUEUE_NEXT_TURN: unrelated new request). Reply with exactly one label.',
+      input: `Active turn:\n${params.activeTurnSummary.slice(0, 1200)}\n\nIncoming user message:\n${params.incomingMessage.slice(0, 1200)}`,
+      candidates: ['INTERRUPT_STEER', 'QUEUE_NEXT_TURN'],
+      timeoutMs: params.timeoutMs ?? 1500,
+      signal: params.signal,
+    });
+    const decision =
+      res.label === 'INTERRUPT_STEER' || res.label === 'QUEUE_NEXT_TURN' ? res.label : null;
+    return { decision, latencyMs: res.latencyMs };
+  } catch {
+    return { decision: null };
   }
 }

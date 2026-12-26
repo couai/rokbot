@@ -38,4 +38,47 @@ struct R56LocalizationTests {
             #expect(val != "Settings")
         }
     }
+
+    @Test("PersistenceStore round-trips all locales")
+    func persistenceStoreLanguageRoundTrip() async throws {
+        let store = try PersistenceStore(databaseURL: nil)
+        for lang in [AppLanguage.ja, .zhTW, .zhCN, .ar, .ptPT, .system] {
+            try await store.saveLanguage(lang)
+            let loaded = await store.loadLanguage()
+            #expect(loaded == lang)
+        }
+        // Legacy "zh" decodes cleanly via AppLanguage.fromCode
+        #expect(AppLanguage.fromCode("zh") == .zhCN)
+        #expect(AppLanguage.fromCode("zh-HK") == .zhTW)
+    }
+
+    @Test("AppSessionViewModel setLanguage survives bootstrap without reverting to system")
+    @MainActor
+    func setLanguageSurvivesBootstrap() async throws {
+        let prevLang = L10n.language
+        defer { L10n.language = prevLang }
+        let store = try PersistenceStore(databaseURL: nil)
+        let session = AppSessionViewModel(store: store)
+        session.setLanguage(.ja)
+        await session.bootstrap()
+        #expect(session.language == .ja)
+        #expect(session.effectiveLocaleCode == "ja")
+    }
+
+    @Test("Newly distributed mobile Settings keys resolve in ja, zh-TW, ko, and ar")
+    func newlyDistributedMobileKeys() {
+        let pairs: [(String, String)] = [
+            ("偏好设置", "Preferences"),
+            ("外观与交互", "Appearance & Interaction"),
+            ("语言", "Language"),
+            ("设置", "Settings"),
+        ]
+        for target in [AppLanguage.ja, .zhTW, .ko, .ar] {
+            for (zh, en) in pairs {
+                let translated = L10n.t(zh, en, language: target)
+                #expect(!translated.isEmpty)
+                #expect(translated != en)
+            }
+        }
+    }
 }

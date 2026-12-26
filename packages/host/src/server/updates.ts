@@ -1385,6 +1385,35 @@ export class HostUpdatesService {
         webUpdated = true;
       }
 
+      const ensureNodeModulesSymlink = (sourceDir: string, targetDir: string): void => {
+        if (sourceDir === targetDir) return;
+        const srcModules = path.join(sourceDir, 'node_modules');
+        const dstModules = path.join(targetDir, 'node_modules');
+        if (fs.existsSync(dstModules)) return;
+        try {
+          fs.lstatSync(dstModules);
+          fs.unlinkSync(dstModules);
+        } catch {
+          // does not exist
+        }
+        if (!fs.existsSync(srcModules)) return;
+        try {
+          fs.symlinkSync(srcModules, dstModules, 'dir');
+        } catch {
+          // Best-effort (e.g., restricted filesystem or Windows privilege rules).
+        }
+      };
+
+      const runNpmInstall = (cwd: string): Promise<boolean> =>
+        new Promise<boolean>((resolve) => {
+          execFile(
+            'npm',
+            ['install', '--omit=dev', '--no-audit', '--no-fund'],
+            { cwd, timeout: 120_000 },
+            (err) => resolve(!err),
+          );
+        });
+
       const newDepsSig = this.readDepsJson(path.join(activeHostDir, 'package.json'));
       if (
         newDepsSig &&
@@ -1392,18 +1421,24 @@ export class HostUpdatesService {
         !opts.skipNpmInstall &&
         process.env.VITEST !== 'true'
       ) {
-        const npmCwd = installDir !== activeHostDir ? installDir : activeHostDir;
-        await new Promise<void>((resolve, reject) => {
-          execFile(
-            'npm',
-            ['install', '--omit=dev', '--no-audit', '--no-fund'],
-            { cwd: npmCwd, timeout: 120_000 },
-            (err) => (err ? reject(err) : resolve()),
-          );
-        }).catch(() => {
-          // Best-effort when offline or sharing /app/node_modules inside Docker.
-        });
+        let installed = false;
+        if (installDir !== activeHostDir) {
+          installed = await runNpmInstall(installDir);
+        }
+        if (!installed) {
+          const activeModules = path.join(activeHostDir, 'node_modules');
+          try {
+            if (fs.lstatSync(activeModules).isSymbolicLink()) {
+              fs.unlinkSync(activeModules);
+            }
+          } catch {
+            // does not exist
+          }
+          await runNpmInstall(activeHostDir);
+        }
       }
+      // ESM resolution ignores NODE_PATH, so always link installDir/node_modules into host-dist-active.
+      ensureNodeModulesSymlink(installDir, activeHostDir);
 
       const state = this.loadState();
       state.lastHostUpdate = { version, previousVersion, appliedAt };

@@ -6,6 +6,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.MediaPlayer
 import android.net.Uri
+import android.os.Build
 import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -89,6 +90,7 @@ import dev.rokbot.app.ui.connectors.resolveProfileBrandKey
 import dev.rokbot.app.ui.theme.LocalIsChinese
 import dev.rokbot.app.ui.theme.RokBotPalette
 import dev.rokbot.app.ui.theme.tr
+import dev.rokbot.design.tokens.BotAvatarStyle
 import dev.rokbot.design.tokens.RokBotRadius
 import dev.rokbot.design.tokens.RokBotSize
 import dev.rokbot.nativeapp.AppContextHolder
@@ -134,6 +136,20 @@ internal fun friendlySoundLabel(soundKey: String, isZh: Boolean): String {
     }
 }
 
+@Composable
+internal fun friendlySoundLabel(soundKey: String): String {
+    val norm = soundKey.trim().lowercase().replace('-', '_')
+    return when (norm) {
+        "ping_1_open_blip", "1_open_blip" -> tr("轻柔提示音", "Open Blip")
+        "ping_2_tick", "2_tick" -> tr("清脆滴答", "Tick")
+        "ping_3_double_tick", "3_double_tick" -> tr("双响提示", "Double Tick")
+        "ping_4_chime_a", "4_chime_a" -> tr("铃音 A", "Chime A")
+        "ping_5_chime_b", "5_chime_b" -> tr("铃音 B", "Chime B")
+        "custom" -> tr("自定义", "Custom")
+        else -> tr("轻柔提示音", "Open Blip")
+    }
+}
+
 internal fun soundKeyToHostId(soundKey: String): String {
     val norm = soundKey.trim().lowercase().replace('_', '-')
     return when {
@@ -154,6 +170,12 @@ internal fun readEffectiveLanguageKey(context: Context, repoLang: String): Strin
 
 internal fun friendlyLanguageLabel(langKey: String, isZh: Boolean): String {
     if (langKey == "auto") return if (isZh) "跟随系统" else "System"
+    return dev.rokbot.nativeapp.Localize.findEntry(langKey).nativeName
+}
+
+@Composable
+internal fun friendlyLanguageLabel(langKey: String): String {
+    if (langKey == "auto") return tr("跟随系统", "System")
     return dev.rokbot.nativeapp.Localize.findEntry(langKey).nativeName
 }
 
@@ -206,10 +228,15 @@ private fun SubpageScaffold(
 @Composable
 fun AppearanceSubpage(
     repository: ChatRepository,
-    onBack: () -> Unit
+    onBack: () -> Unit,
+    onOpenAvatarStyle: () -> Unit = {},
+    onOpenLanguage: () -> Unit = {},
+    onOpenHaptics: () -> Unit = {}
 ) {
     val state by repository.homeState.collectAsState()
     val colors = RokBotPalette
+    val context = LocalContext.current
+    val isZh = LocalIsChinese.current
     val haptics = rememberRokBotHaptics()
     val options = listOf(
         "auto" to tr("跟随系统", "System"),
@@ -223,7 +250,7 @@ fun AppearanceSubpage(
     }
     val swatches = listOf("#10B981", "#3B82F6", "#8B5CF6", "#F97316", "#EC4899")
 
-    SubpageScaffold(title = tr("外观", "Appearance"), onBack = onBack) {
+    SubpageScaffold(title = tr("外观与交互", "Appearance & Interaction"), onBack = onBack) {
         Column(
             modifier = Modifier
                 .weight(1f)
@@ -347,6 +374,32 @@ fun AppearanceSubpage(
                     }
                 }
             }
+
+            SectionLabel(tr("图标、语言与触感", "Icon, Language & Haptics"))
+            InsetGroup {
+                val curAvatarStyle = BotAvatarStyle.fromId(state.avatarStyle)
+                InsetNavRow(
+                    title = tr("Bot 图标样式", "Bot Icon Style"),
+                    trailingText = tr(curAvatarStyle.nameZh, curAvatarStyle.nameEn),
+                    leadingIcon = Icons.Rounded.Style,
+                    onClick = onOpenAvatarStyle
+                )
+                InsetDivider()
+                val effLang = readEffectiveLanguageKey(context, state.language)
+                InsetNavRow(
+                    title = tr("语言", "Language"),
+                    trailingText = friendlyLanguageLabel(effLang),
+                    leadingIcon = Icons.Rounded.Translate,
+                    onClick = onOpenLanguage
+                )
+                InsetDivider()
+                InsetNavRow(
+                    title = tr("触感反馈", "Haptics"),
+                    trailingText = if (state.hapticsEnabled) tr("开", "On") else tr("关", "Off"),
+                    leadingIcon = Icons.Rounded.Vibration,
+                    onClick = onOpenHaptics
+                )
+            }
             Spacer(Modifier.height(24.dp))
         }
     }
@@ -459,10 +512,9 @@ fun LanguageSubpage(
 ) {
     val state by repository.homeState.collectAsState()
     val context = LocalContext.current
+    val haptics = rememberRokBotHaptics()
     var search by remember { mutableStateOf("") }
-    var selectedKey by remember(state.language) {
-        mutableStateOf(readEffectiveLanguageKey(context, state.language))
-    }
+    val selectedKey = readEffectiveLanguageKey(context, state.language)
     val allOptions = remember {
         dev.rokbot.nativeapp.Localize.SUPPORTED_LOCALES.map { Triple(it.code, it.nativeName, it.englishName) }
     }
@@ -479,38 +531,134 @@ fun LanguageSubpage(
             value = search,
             onValueChange = { search = it },
             singleLine = true,
+            leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+            trailingIcon = {
+                if (search.isNotEmpty()) {
+                    IconButton(onClick = { search = "" }) {
+                        Icon(Icons.Rounded.Close, contentDescription = tr("清除", "Clear"))
+                    }
+                }
+            },
             placeholder = { Text(tr("搜索语言…", "Search languages...")) },
+            shape = RoundedCornerShape(RokBotRadius.pill),
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 4.dp, vertical = 6.dp)
         )
-        InsetGroup {
-            if (search.isBlank()) {
-                InsetNavRow(
-                    title = tr("跟随系统", "System"),
-                    trailingIcon = if (selectedKey == "auto") Icons.Rounded.Check else null,
-                    onClick = {
-                        selectedKey = "auto"
-                        Storage.setStringPref(context, PREF_LANG_VARIANT, "")
-                        repository.setLanguage("auto")
-                    }
-                )
+        Spacer(Modifier.height(6.dp))
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .verticalScroll(rememberScrollState())
+        ) {
+            InsetGroup {
+                if (search.isBlank()) {
+                    InsetNavRow(
+                        title = tr("跟随系统", "System"),
+                        trailingIcon = if (selectedKey == "auto") Icons.Rounded.Check else null,
+                        onClick = {
+                            haptics.tick()
+                            repository.setLanguage("auto")
+                        }
+                    )
+                }
+                filteredOptions.forEachIndexed { idx, (key, nativeName, englishName) ->
+                    if (idx > 0 || search.isBlank()) InsetDivider()
+                    InsetNavRow(
+                        title = nativeName,
+                        subtitle = if (nativeName != englishName) englishName else null,
+                        trailingIcon = if (selectedKey == key) Icons.Rounded.Check else null,
+                        onClick = {
+                            haptics.tick()
+                            repository.setLanguage(key)
+                        }
+                    )
+                }
             }
-            filteredOptions.forEachIndexed { idx, (key, nativeName, englishName) ->
-                if (idx > 0 || search.isBlank()) InsetDivider()
-                InsetNavRow(
-                    title = nativeName,
-                    subtitle = if (nativeName != englishName) englishName else null,
-                    trailingIcon = if (selectedKey == key) Icons.Rounded.Check else null,
-                    onClick = {
-                        selectedKey = key
-                        Storage.setStringPref(context, PREF_LANG_VARIANT, if (key == "zh-TW") "zh-TW" else "")
-                        repository.setLanguage(key)
-                    }
-                )
-            }
+            Spacer(Modifier.height(24.dp))
         }
     }
+}
+
+@Composable
+fun LanguagePickerDialog(
+    currentLangKey: String,
+    onSelect: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val haptics = rememberRokBotHaptics()
+    val colors = RokBotPalette
+    var search by remember { mutableStateOf("") }
+    val allOptions = remember {
+        dev.rokbot.nativeapp.Localize.SUPPORTED_LOCALES.map { Triple(it.code, it.nativeName, it.englishName) }
+    }
+    val filteredOptions = remember(search) {
+        val q = search.trim().lowercase()
+        if (q.isEmpty()) allOptions
+        else allOptions.filter { (code, native, english) ->
+            code.lowercase().contains(q) || native.lowercase().contains(q) || english.lowercase().contains(q)
+        }
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = colors.bgCard,
+        title = { Text(tr("语言", "Language"), color = colors.textPrimary, fontWeight = FontWeight.SemiBold) },
+        text = {
+            Column(modifier = Modifier.fillMaxWidth().heightIn(max = 420.dp)) {
+                OutlinedTextField(
+                    value = search,
+                    onValueChange = { search = it },
+                    singleLine = true,
+                    leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+                    trailingIcon = {
+                        if (search.isNotEmpty()) {
+                            IconButton(onClick = { search = "" }) {
+                                Icon(Icons.Rounded.Close, contentDescription = tr("清除", "Clear"))
+                            }
+                        }
+                    },
+                    placeholder = { Text(tr("搜索语言…", "Search languages...")) },
+                    shape = RoundedCornerShape(RokBotRadius.pill),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(10.dp))
+                LazyColumn(modifier = Modifier.fillMaxWidth().weight(1f, fill = false)) {
+                    if (search.isBlank()) {
+                        item(key = "auto") {
+                            InsetNavRow(
+                                title = tr("跟随系统", "System"),
+                                trailingIcon = if (currentLangKey == "auto") Icons.Rounded.Check else null,
+                                onClick = {
+                                    haptics.tick()
+                                    onSelect("auto")
+                                    onDismiss()
+                                }
+                            )
+                            InsetDivider()
+                        }
+                    }
+                    items(filteredOptions, key = { it.first }) { (key, nativeName, englishName) ->
+                        InsetNavRow(
+                            title = nativeName,
+                            subtitle = if (nativeName != englishName) englishName else null,
+                            trailingIcon = if (currentLangKey == key) Icons.Rounded.Check else null,
+                            onClick = {
+                                haptics.tick()
+                                onSelect(key)
+                                onDismiss()
+                            }
+                        )
+                        InsetDivider()
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text(tr("关闭", "Close"), color = colors.textPrimary)
+            }
+        }
+    )
 }
 
 @Composable
@@ -631,16 +779,28 @@ fun TimezoneSubpage(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SoundPreviewSubpage(
     repository: ChatRepository,
-    onBack: () -> Unit
+    onBack: () -> Unit,
+    onOpenPushSettings: () -> Unit = {}
 ) {
     val state by repository.homeState.collectAsState()
+    val colors = RokBotPalette
     val context = LocalContext.current
     val isZh = LocalIsChinese.current
     val scope = rememberCoroutineScope()
     val haptics = rememberRokBotHaptics()
+    var notifFreq by remember { mutableStateOf(repository.getCachedNotifFrequency()) }
+    var showNotifFreqSheet by remember { mutableStateOf(false) }
+    var savingNotif by remember { mutableStateOf(false) }
+    var savingFreq by remember { mutableStateOf(false) }
+    var sendingTestPush by remember { mutableStateOf(false) }
+    var testPushPill by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
+    val notificationPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { /* Result is reflected via OS notification settings / NotificationService. */ }
     var activePlayer by remember { mutableStateOf<MediaPlayer?>(null) }
     var playingSoundKey by remember { mutableStateOf<String?>(null) }
     var customSoundName by remember {
@@ -650,6 +810,21 @@ fun SoundPreviewSubpage(
     }
     var hasCustomSound by remember {
         mutableStateOf(NotificationService.getCustomSoundFile(context) != null)
+    }
+
+    LaunchedEffect(Unit) {
+        runCatching { repository.api.getNotificationSettings() }
+            .onSuccess {
+                notifFreq = it.frequency
+                repository.syncNotificationSettingsFromHost(it)
+            }
+    }
+
+    fun toastError(zhPrefix: String, enPrefix: String, err: Throwable) {
+        haptics.reject()
+        val prefix = if (isZh) zhPrefix else enPrefix
+        val detail = err.message?.takeIf { it.isNotBlank() }
+        Toast.makeText(context, if (detail != null) "$prefix: $detail" else prefix, Toast.LENGTH_LONG).show()
     }
 
     DisposableEffect(Unit) {
@@ -765,159 +940,333 @@ fun SoundPreviewSubpage(
         }
     }
 
-    val sounds = remember(isZh) {
-        listOf(
-            Triple("ping_1_open_blip", R.raw.ping_1_open_blip, friendlySoundLabel("ping_1_open_blip", isZh)),
-            Triple("ping_2_tick", R.raw.ping_2_tick, friendlySoundLabel("ping_2_tick", isZh)),
-            Triple("ping_3_double_tick", R.raw.ping_3_double_tick, friendlySoundLabel("ping_3_double_tick", isZh)),
-            Triple("ping_4_chime_a", R.raw.ping_4_chime_a, friendlySoundLabel("ping_4_chime_a", isZh)),
-            Triple("ping_5_chime_b", R.raw.ping_5_chime_b, friendlySoundLabel("ping_5_chime_b", isZh))
-        )
-    }
+    val sounds = listOf(
+        Triple("ping_1_open_blip", R.raw.ping_1_open_blip, friendlySoundLabel("ping_1_open_blip")),
+        Triple("ping_2_tick", R.raw.ping_2_tick, friendlySoundLabel("ping_2_tick")),
+        Triple("ping_3_double_tick", R.raw.ping_3_double_tick, friendlySoundLabel("ping_3_double_tick")),
+        Triple("ping_4_chime_a", R.raw.ping_4_chime_a, friendlySoundLabel("ping_4_chime_a")),
+        Triple("ping_5_chime_b", R.raw.ping_5_chime_b, friendlySoundLabel("ping_5_chime_b"))
+    )
 
-    SubpageScaffold(title = tr("通知提示音", "Notification sound"), onBack = onBack) {
-        Spacer(Modifier.height(8.dp))
-        InsetGroup {
-            InsetToggleRow(
-                title = tr("播放通知提示音", "Play Notification Sound"),
-                subtitle = tr("关闭后新消息通知将以静音方式送达", "Deliver notifications silently when turned off"),
-                checked = state.playNotificationSound,
-                leadingIcon = if (state.playNotificationSound) Icons.AutoMirrored.Rounded.VolumeUp else Icons.AutoMirrored.Rounded.VolumeOff,
-                onCheckedChange = { enabled ->
-                    repository.setPlayNotificationSound(enabled)
-                    runCatching { NotificationService.createChannels(context) }
-                    scope.launch {
-                        runCatching {
-                            repository.api.updateNotificationSettings(
-                                frequency = repository.getCachedNotifFrequency(),
-                                playSound = enabled
-                            )
+    SubpageScaffold(title = tr("通知与音效", "Notifications & Sound"), onBack = onBack) {
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .verticalScroll(rememberScrollState())
+        ) {
+            SectionLabel(tr("通知设置", "Notification Preferences"))
+            InsetGroup {
+                InsetToggleRow(
+                    title = tr("通知", "Notifications"),
+                    checked = state.hostSettings.notifications.isEnabled,
+                    leadingIcon = Icons.Rounded.NotificationsNone,
+                    enabled = !savingNotif,
+                    onCheckedChange = { enabled ->
+                        if (enabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                        ) {
+                            notificationPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        }
+                        savingNotif = true
+                        scope.launch {
+                            runCatching {
+                                repository.setGlobalNotificationsEnabled(enabled)
+                            }.onSuccess {
+                                haptics.confirm()
+                            }.onFailure { err ->
+                                toastError("更新通知开关失败", "Failed to update notifications", err)
+                            }
+                            savingNotif = false
                         }
                     }
-                }
-            )
-        }
-        SectionLabel(tr("提示音", "Sound"))
-        InsetGroup {
-            sounds.forEachIndexed { idx, (key, resId, label) ->
-                if (idx > 0) InsetDivider()
-                val selected = state.selectedSoundResName == key
-                val isPlaying = playingSoundKey == key
+                )
+                InsetDivider()
                 InsetNavRow(
-                    title = label,
-                    leadingIcon = if (isPlaying) Icons.AutoMirrored.Rounded.VolumeUp else Icons.Rounded.MusicNote,
-                    trailingText = when {
-                        isPlaying -> tr("播放中…", "Playing…")
-                        selected -> tr("已选", "Selected")
-                        else -> tr("试听", "Play")
+                    title = tr("通知频率", "Frequency"),
+                    trailingText = when (notifFreq) {
+                        "task-complete" -> tr("仅任务完成", "Task complete only")
+                        "attention-only", "action-needed" -> tr("仅需处理", "Needs attention only")
+                        else -> tr("每条回复", "Every reply")
                     },
-                    trailingIcon = when {
-                        isPlaying -> Icons.Rounded.GraphicEq
-                        selected -> Icons.Rounded.Check
-                        else -> Icons.Rounded.PlayArrow
-                    },
-                    enabled = state.playNotificationSound,
-                    onClick = {
-                        haptics.tick()
-                        repository.setSelectedSound(key)
-                        runCatching { NotificationService.createChannels(context) }
-                        runCatching {
-                            activePlayer?.release()
-                            playingSoundKey = key
-                            activePlayer = MediaPlayer.create(context, resId)?.apply {
-                                setOnCompletionListener { mp ->
-                                    mp.release()
-                                    if (activePlayer === mp) activePlayer = null
-                                    if (playingSoundKey == key) playingSoundKey = null
-                                }
-                                start()
+                    leadingIcon = Icons.Rounded.FilterList,
+                    enabled = !savingFreq,
+                    onClick = { showNotifFreqSheet = true }
+                )
+                InsetDivider()
+                InsetNavRow(
+                    title = tr("推送方式", "Push provider"),
+                    leadingIcon = Icons.Rounded.NotificationsActive,
+                    onClick = onOpenPushSettings
+                )
+                InsetDivider()
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable(enabled = !sendingTestPush) {
+                            haptics.tick()
+                            sendingTestPush = true
+                            testPushPill = null
+                            scope.launch {
+                                runCatching { repository.api.sendTestPush() }
+                                    .onSuccess {
+                                        haptics.confirm()
+                                        testPushPill = true to (if (isZh) "已发送 ✓" else "Sent ✓")
+                                    }
+                                    .onFailure { err ->
+                                        haptics.reject()
+                                        testPushPill = false to humanizePushError(err.message.orEmpty(), isZh)
+                                    }
+                                sendingTestPush = false
                             }
-                        }.onFailure {
-                            playingSoundKey = null
                         }
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Send,
+                        contentDescription = null,
+                        tint = colors.textSecondary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Spacer(Modifier.width(12.dp))
+                    Text(
+                        text = tr("发送测试推送", "Send test push"),
+                        color = colors.textPrimary,
+                        fontSize = 15.sp,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (sendingTestPush) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            color = colors.accent,
+                            strokeWidth = 2.dp
+                        )
+                    } else if (testPushPill != null) {
+                        val (ok, msg) = testPushPill!!
+                        Surface(
+                            shape = RoundedCornerShape(RokBotRadius.pill),
+                            color = (if (ok) colors.success else colors.danger).copy(alpha = 0.14f)
+                        ) {
+                            Text(
+                                text = msg,
+                                color = if (ok) colors.success else colors.danger,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                            )
+                        }
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.ChevronRight,
+                            contentDescription = null,
+                            tint = colors.textMuted,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+            }
+
+            SectionLabel(tr("音效", "Sound"))
+            InsetGroup {
+                InsetToggleRow(
+                    title = tr("播放通知提示音", "Play Notification Sound"),
+                    subtitle = tr("关闭后新消息通知将以静音方式送达", "Deliver notifications silently when turned off"),
+                    checked = state.playNotificationSound,
+                    leadingIcon = if (state.playNotificationSound) Icons.AutoMirrored.Rounded.VolumeUp else Icons.AutoMirrored.Rounded.VolumeOff,
+                    onCheckedChange = { enabled ->
+                        repository.setPlayNotificationSound(enabled)
+                        runCatching { NotificationService.createChannels(context) }
                         scope.launch {
                             runCatching {
                                 repository.api.updateNotificationSettings(
                                     frequency = repository.getCachedNotifFrequency(),
-                                    sound = soundKeyToHostId(key)
+                                    playSound = enabled
                                 )
                             }
                         }
                     }
                 )
             }
-        }
-        SectionLabel(tr("自定义提示音", "Custom Sound"))
-        InsetGroup {
-            if (hasCustomSound) {
-                val selected = state.selectedSoundResName == NotificationService.SOUND_KEY_CUSTOM
-                val isPlaying = playingSoundKey == NotificationService.SOUND_KEY_CUSTOM
-                InsetNavRow(
-                    title = customSoundName.ifBlank { tr("自定义提示音", "Custom sound") },
-                    leadingIcon = if (isPlaying) Icons.AutoMirrored.Rounded.VolumeUp else Icons.Rounded.AudioFile,
-                    trailingText = when {
-                        isPlaying -> tr("播放中…", "Playing…")
-                        selected -> tr("已选", "Selected")
-                        else -> tr("试听", "Play")
-                    },
-                    trailingIcon = when {
-                        isPlaying -> Icons.Rounded.GraphicEq
-                        selected -> Icons.Rounded.Check
-                        else -> Icons.Rounded.PlayArrow
-                    },
-                    enabled = state.playNotificationSound,
-                    onClick = {
-                        haptics.tick()
-                        repository.setSelectedSound(NotificationService.SOUND_KEY_CUSTOM)
-                        runCatching { NotificationService.createChannels(context) }
-                        playCustomPreview()
-                    }
-                )
-                InsetDivider()
-            }
-            InsetNavRow(
-                title = if (hasCustomSound) tr("更换自定义音频…", "Replace custom audio…") else tr("选择自定义音频…", "Choose custom audio…"),
-                leadingIcon = Icons.Rounded.UploadFile,
-                enabled = state.playNotificationSound,
-                onClick = {
-                    haptics.lightClick()
-                    customSoundPicker.launch(arrayOf("audio/*"))
-                }
-            )
-            if (hasCustomSound) {
-                InsetDivider()
-                InsetNavRow(
-                    title = tr("清除自定义提示音", "Clear custom sound"),
-                    leadingIcon = Icons.Rounded.DeleteOutline,
-                    titleColor = RokBotPalette.danger,
-                    trailingIcon = null,
-                    onClick = {
-                        haptics.tick()
-                        runCatching {
-                            activePlayer?.release()
-                            activePlayer = null
-                            playingSoundKey = null
-                            val dir = java.io.File(context.filesDir, "notification_sounds")
-                            dir.listFiles()?.forEach { runCatching { it.delete() } }
-                        }
-                        Storage.setStringPref(context, NotificationService.PREF_CUSTOM_SOUND_PATH, "")
-                        Storage.setStringPref(context, NotificationService.PREF_CUSTOM_SOUND_NAME, "")
-                        hasCustomSound = false
-                        customSoundName = ""
-                        if (state.selectedSoundResName == NotificationService.SOUND_KEY_CUSTOM) {
-                            repository.setSelectedSound("ping_1_open_blip")
+            SectionLabel(tr("提示音", "Sound"))
+            InsetGroup {
+                sounds.forEachIndexed { idx, (key, resId, label) ->
+                    if (idx > 0) InsetDivider()
+                    val selected = state.selectedSoundResName == key
+                    val isPlaying = playingSoundKey == key
+                    InsetNavRow(
+                        title = label,
+                        leadingIcon = if (isPlaying) Icons.AutoMirrored.Rounded.VolumeUp else Icons.Rounded.MusicNote,
+                        trailingText = when {
+                            isPlaying -> tr("播放中…", "Playing…")
+                            selected -> tr("已选", "Selected")
+                            else -> tr("试听", "Play")
+                        },
+                        trailingIcon = when {
+                            isPlaying -> Icons.Rounded.GraphicEq
+                            selected -> Icons.Rounded.Check
+                            else -> Icons.Rounded.PlayArrow
+                        },
+                        enabled = state.playNotificationSound,
+                        onClick = {
+                            haptics.tick()
+                            repository.setSelectedSound(key)
                             runCatching { NotificationService.createChannels(context) }
+                            runCatching {
+                                activePlayer?.release()
+                                playingSoundKey = key
+                                activePlayer = MediaPlayer.create(context, resId)?.apply {
+                                    setOnCompletionListener { mp ->
+                                        mp.release()
+                                        if (activePlayer === mp) activePlayer = null
+                                        if (playingSoundKey == key) playingSoundKey = null
+                                    }
+                                    start()
+                                }
+                            }.onFailure {
+                                playingSoundKey = null
+                            }
                             scope.launch {
                                 runCatching {
                                     repository.api.updateNotificationSettings(
                                         frequency = repository.getCachedNotifFrequency(),
-                                        sound = soundKeyToHostId("ping_1_open_blip")
+                                        sound = soundKeyToHostId(key)
                                     )
                                 }
                             }
                         }
+                    )
+                }
+            }
+            SectionLabel(tr("自定义提示音", "Custom Sound"))
+            InsetGroup {
+                if (hasCustomSound) {
+                    val selected = state.selectedSoundResName == NotificationService.SOUND_KEY_CUSTOM
+                    val isPlaying = playingSoundKey == NotificationService.SOUND_KEY_CUSTOM
+                    InsetNavRow(
+                        title = customSoundName.ifBlank { tr("自定义提示音", "Custom sound") },
+                        leadingIcon = if (isPlaying) Icons.AutoMirrored.Rounded.VolumeUp else Icons.Rounded.AudioFile,
+                        trailingText = when {
+                            isPlaying -> tr("播放中…", "Playing…")
+                            selected -> tr("已选", "Selected")
+                            else -> tr("试听", "Play")
+                        },
+                        trailingIcon = when {
+                            isPlaying -> Icons.Rounded.GraphicEq
+                            selected -> Icons.Rounded.Check
+                            else -> Icons.Rounded.PlayArrow
+                        },
+                        enabled = state.playNotificationSound,
+                        onClick = {
+                            haptics.tick()
+                            repository.setSelectedSound(NotificationService.SOUND_KEY_CUSTOM)
+                            runCatching { NotificationService.createChannels(context) }
+                            playCustomPreview()
+                        }
+                    )
+                    InsetDivider()
+                }
+                InsetNavRow(
+                    title = if (hasCustomSound) tr("更换自定义音频…", "Replace custom audio…") else tr("选择自定义音频…", "Choose custom audio…"),
+                    leadingIcon = Icons.Rounded.UploadFile,
+                    enabled = state.playNotificationSound,
+                    onClick = {
+                        haptics.lightClick()
+                        customSoundPicker.launch(arrayOf("audio/*"))
                     }
                 )
+                if (hasCustomSound) {
+                    InsetDivider()
+                    InsetNavRow(
+                        title = tr("清除自定义提示音", "Clear custom sound"),
+                        leadingIcon = Icons.Rounded.DeleteOutline,
+                        titleColor = RokBotPalette.danger,
+                        trailingIcon = null,
+                        onClick = {
+                            haptics.tick()
+                            runCatching {
+                                activePlayer?.release()
+                                activePlayer = null
+                                playingSoundKey = null
+                                val dir = java.io.File(context.filesDir, "notification_sounds")
+                                dir.listFiles()?.forEach { runCatching { it.delete() } }
+                            }
+                            Storage.setStringPref(context, NotificationService.PREF_CUSTOM_SOUND_PATH, "")
+                            Storage.setStringPref(context, NotificationService.PREF_CUSTOM_SOUND_NAME, "")
+                            hasCustomSound = false
+                            customSoundName = ""
+                            if (state.selectedSoundResName == NotificationService.SOUND_KEY_CUSTOM) {
+                                repository.setSelectedSound("ping_1_open_blip")
+                                runCatching { NotificationService.createChannels(context) }
+                                scope.launch {
+                                    runCatching {
+                                        repository.api.updateNotificationSettings(
+                                            frequency = repository.getCachedNotifFrequency(),
+                                            sound = soundKeyToHostId("ping_1_open_blip")
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    )
+                }
+            }
+            Spacer(Modifier.height(24.dp))
+        }
+    }
+
+    if (showNotifFreqSheet) {
+        ModalBottomSheet(
+            onDismissRequest = { showNotifFreqSheet = false },
+            containerColor = colors.bgHeader,
+            shape = RoundedCornerShape(topStart = RokBotRadius.sheet, topEnd = RokBotRadius.sheet)
+        ) {
+            Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
+                Text(
+                    text = tr("通知频率", "Notification Frequency"),
+                    color = colors.textPrimary,
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.padding(bottom = 12.dp)
+                )
+                InsetGroup {
+                    val options = listOf(
+                        Triple("every-reply", tr("每条回复", "Every reply"), tr("Bot 每次回复都提醒", "Notify on every Bot reply")),
+                        Triple("task-complete", tr("仅任务完成", "Task complete only"), tr("仅在长任务或回合完成时提醒", "Notify only when a task completes")),
+                        Triple("attention-only", tr("仅需处理", "Needs attention only"), tr("仅在需要你审批或回答时提醒", "Notify only for approvals or questions"))
+                    )
+                    options.forEachIndexed { idx, (key, label, sub) ->
+                        if (idx > 0) InsetDivider()
+                        val selected = notifFreq == key || (key == "attention-only" && notifFreq == "action-needed")
+                        InsetNavRow(
+                            title = label,
+                            subtitle = sub,
+                            trailingIcon = if (selected) Icons.Rounded.Check else null,
+                            onClick = {
+                                haptics.tick()
+                                showNotifFreqSheet = false
+                                val previous = notifFreq
+                                notifFreq = key
+                                savingFreq = true
+                                scope.launch {
+                                    runCatching { repository.api.updateNotificationSettings(frequency = key) }
+                                        .onSuccess {
+                                            notifFreq = it.frequency
+                                            repository.syncNotificationSettingsFromHost(it)
+                                            haptics.confirm()
+                                        }
+                                        .onFailure { err ->
+                                            notifFreq = previous
+                                            toastError("更新通知频率失败", "Failed to update notification frequency", err)
+                                        }
+                                    savingFreq = false
+                                }
+                            }
+                        )
+                    }
+                }
+                Spacer(Modifier.height(24.dp))
             }
         }
     }
@@ -1027,7 +1376,7 @@ fun AutoReviewRulesSubpage(
         }
     }
 
-    SubpageScaffold(title = tr("自动审查规则", "Auto-review rules"), onBack = onBack) {
+    SubpageScaffold(title = tr("自动审查", "Auto Review"), onBack = onBack) {
         Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
             Spacer(Modifier.height(8.dp))
             InsetGroup {
@@ -1459,7 +1808,7 @@ fun InputSuggestionsSubpage(
 
     Box(modifier = Modifier.fillMaxSize()) {
     SubpageScaffold(
-        title = tr("输入建议", "Input Suggestions"),
+        title = tr("对话与流式", "Chat & Streaming"),
         onBack = onBack,
         trailingAction = {
             if (isSyncing) {
@@ -1537,6 +1886,24 @@ fun InputSuggestionsSubpage(
                         }
                     }
                 }
+            }
+
+            // Section 0: Chat Replies (Streaming)
+            SectionLabel(tr("对话回复", "Chat Replies"))
+            InsetGroup {
+                InsetToggleRow(
+                    title = tr("流式回答", "Streaming replies"),
+                    subtitle = tr(
+                        "开启后边生成边显示，关闭则完成后一次性展示（默认关闭）",
+                        "Stream replies live as they generate (default off)"
+                    ),
+                    checked = state.streamingReplies,
+                    leadingIcon = Icons.Rounded.GraphicEq,
+                    onCheckedChange = { enabled ->
+                        haptics.tick()
+                        repository.setStreamingReplies(enabled)
+                    }
+                )
             }
 
             // Section 1: Switches

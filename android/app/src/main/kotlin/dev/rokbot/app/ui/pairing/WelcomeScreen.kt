@@ -30,6 +30,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.LightMode
+import androidx.compose.material.icons.rounded.Translate
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -38,7 +39,9 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -51,6 +54,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
@@ -58,8 +62,11 @@ import androidx.compose.ui.unit.sp
 import dev.rokbot.app.ui.components.CircleIconButton
 import dev.rokbot.app.ui.components.RokBotLivingAvatar
 import dev.rokbot.app.ui.components.rememberRokBotHaptics
+import dev.rokbot.app.ui.settings.LanguagePickerDialog
+import dev.rokbot.app.ui.settings.friendlyLanguageLabel
 import dev.rokbot.app.ui.theme.LocalReducedMotion
 import dev.rokbot.app.ui.theme.RokBotPalette
+import dev.rokbot.app.ui.theme.tr
 import dev.rokbot.design.tokens.BotAvatarStyle
 import dev.rokbot.design.tokens.RokBotRadius
 import dev.rokbot.design.tokens.RokBotSize
@@ -97,14 +104,16 @@ private val FLOATING_MASCOT_SPECS = listOf(
 fun WelcomeScreen(
     isDark: Boolean,
     isChinese: Boolean,
+    currentLanguageKey: String,
     onGetStarted: () -> Unit,
     onToggleAppearance: () -> Unit,
-    onToggleLanguage: () -> Unit
+    onSelectLanguage: (String) -> Unit
 ) {
     val colors = RokBotPalette
     val haptics = rememberRokBotHaptics()
     val reducedMotion = LocalReducedMotion.current
     val density = LocalDensity.current
+    var showLanguagePicker by remember { mutableStateOf(false) }
 
     val canvasBg = if (isDark) Color(0xFF111114) else Color(0xFFFCFCFC)
     val titleColor = if (isDark) Color(0xFFFAFAFA) else Color(0xFF0F172A)
@@ -268,24 +277,44 @@ fun WelcomeScreen(
                 Surface(
                     onClick = {
                         haptics.tick()
-                        onToggleLanguage()
+                        showLanguagePicker = true
                     },
                     shape = RoundedCornerShape(RokBotRadius.pill),
                     color = colors.bgCard.copy(alpha = 0.92f),
                     border = BorderStroke(RokBotSize.border, colors.border)
                 ) {
-                    Text(
-                        text = if (isChinese) "中 / EN" else "EN / 中",
-                        color = colors.textPrimary,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
                         modifier = Modifier.padding(horizontal = 13.dp, vertical = 8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Translate,
+                            contentDescription = tr("语言", "Language"),
+                            tint = colors.textPrimary,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Text(
+                            text = friendlyLanguageLabel(currentLanguageKey),
+                            color = colors.textPrimary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                if (showLanguagePicker) {
+                    LanguagePickerDialog(
+                        currentLangKey = currentLanguageKey,
+                        onSelect = onSelectLanguage,
+                        onDismiss = { showLanguagePicker = false }
                     )
                 }
                 Spacer(Modifier.width(8.dp))
                 CircleIconButton(
                     icon = if (isDark) Icons.Rounded.DarkMode else Icons.Rounded.LightMode,
-                    contentDescription = if (isChinese) "切换外观" else "Toggle theme",
+                    contentDescription = tr("切换外观", "Toggle theme"),
                     onClick = {
                         haptics.tick()
                         onToggleAppearance()
@@ -314,11 +343,10 @@ fun WelcomeScreen(
                 )
                 Spacer(Modifier.height(10.dp))
                 Text(
-                    text = if (isChinese) {
-                        "你的全天候私有 AI 团队\n真正替你把事情做完"
-                    } else {
+                    text = tr(
+                        "你的全天候私有 AI 团队\n真正替你把事情做完",
                         "Your team of always-on Bots\nthat finish the work"
-                    },
+                    ),
                     color = subtitleColor,
                     fontSize = 16.sp,
                     lineHeight = 23.sp,
@@ -343,7 +371,7 @@ fun WelcomeScreen(
                     .height(52.dp)
             ) {
                 Text(
-                    text = if (isChinese) "开始使用" else "Connect to Host",
+                    text = tr("开始使用", "Connect to Host"),
                     fontSize = 16.sp,
                     fontWeight = FontWeight.SemiBold
                 )
@@ -358,11 +386,10 @@ fun WelcomeScreen(
             Spacer(Modifier.height(12.dp))
 
             Text(
-                text = if (isChinese) {
-                    "私有部署 · 数据与记忆完全掌握在自己手中"
-                } else {
+                text = tr(
+                    "私有部署 · 数据与记忆完全掌握在自己手中",
                     "Self-hosted · Your data & memory stay in your control"
-                },
+                ),
                 color = footerColor,
                 fontSize = 12.sp,
                 lineHeight = 16.sp,

@@ -55,6 +55,44 @@ interface PendingWsEntry {
   clientWs: WebSocket;
   opened: boolean;
   pendingOut: Array<{ data: Buffer; isBinary: boolean }>;
+  heartbeatTimer?: ReturnType<typeof setInterval>;
+}
+
+const LONG_LIVED_STREAM_TIMEOUT_MS = 12 * 60 * 60 * 1000;
+
+function headerValueToString(val: string | string[] | undefined): string {
+  if (Array.isArray(val)) return val.join(', ').toLowerCase();
+  return typeof val === 'string' ? val.toLowerCase() : '';
+}
+
+function isLongLivedStreamRequest(
+  reqPath: string,
+  reqHeaders: Record<string, string | string[] | undefined>,
+): boolean {
+  if (reqPath.split('?')[0] === '/__agy_events') return true;
+  const accept = headerValueToString(reqHeaders['accept'] ?? reqHeaders['Accept']);
+  if (accept.includes('text/event-stream')) return true;
+  const ct = headerValueToString(reqHeaders['content-type'] ?? reqHeaders['Content-Type']);
+  if (ct.includes('application/connect+') || ct.includes('application/grpc')) return true;
+  return false;
+}
+
+function isLongLivedStreamResponse(
+  resHeaders: Record<string, string | string[]>,
+  streaming: boolean,
+): boolean {
+  const ct = headerValueToString(resHeaders['content-type'] ?? resHeaders['Content-Type']);
+  if (
+    ct.includes('text/event-stream') ||
+    ct.includes('application/connect+') ||
+    ct.includes('application/grpc') ||
+    ct.includes('application/x-ndjson')
+  ) {
+    return true;
+  }
+  const cl = resHeaders['content-length'] ?? resHeaders['Content-Length'];
+  if (streaming && cl === undefined) return true;
+  return false;
 }
 
 export interface AgyTunnelSession {
@@ -247,6 +285,10 @@ export class AgyTunnelHub {
     }
     session.pendingHttp.clear();
     for (const entry of session.pendingWs.values()) {
+      if (entry.heartbeatTimer) {
+        clearInterval(entry.heartbeatTimer);
+        entry.heartbeatTimer = undefined;
+      }
       try {
         entry.clientWs.close(1011, 'desktop tunnel closed');
       } catch {
@@ -375,6 +417,10 @@ export class AgyTunnelHub {
       const entry = session.pendingWs.get(wsId);
       if (!entry) return;
       session.pendingWs.delete(wsId);
+      if (entry.heartbeatTimer) {
+        clearInterval(entry.heartbeatTimer);
+        entry.heartbeatTimer = undefined;
+      }
       try {
         entry.clientWs.close(
           typeof msg.code === 'number' && msg.code >= 1000 && msg.code <= 4999 ? msg.code : 1000,
@@ -449,8 +495,9 @@ export class AgyTunnelHub {
       throw new Error('AGY desktop tunnel is offline');
     }
     const reqId = `hr-${crypto.randomUUID().slice(0, 12)}`;
-    const isSse = opts.path.split('?')[0] === '/__agy_events';
-    const timeoutMs = isSse ? 12 * 60 * 60 * 1000 : (opts.timeoutMs ?? 30_000);
+    let activeTimeoutMs = isLongLivedStreamRequest(opts.path, opts.headers)
+      ? LONG_LIVED_STREAM_TIMEOUT_MS
+      : (opts.timeoutMs ?? 30_000);
 
     let capturedStatus = 200;
     let capturedHeaders: Record<string, string | string[]> = {};
@@ -464,8 +511,8 @@ export class AgyTunnelHub {
         const t = setTimeout(() => {
           session.pendingHttp.delete(reqId);
           sendJsonFrame(session.ws, { type: 'http_abort', reqId });
-          reject(new Error(`AGY tunnel HTTP timeout after ${timeoutMs}ms`));
-        }, timeoutMs);
+          reject(new Error(`AGY tunnel HTTP timeout after ${activeTimeoutMs}ms`));
+        }, activeTimeoutMs);
         t.unref?.();
         if (entry) entry.timer = t;
         return t;
@@ -494,7 +541,12 @@ export class AgyTunnelHub {
               : { ...headers };
             if (!opts.streamTo.headersSent) {
               opts.streamTo.writeHead(status, outHeaders);
+              opts.streamTo.flushHeaders?.();
             }
+          }
+          if (isLongLivedStreamResponse(headers, entry.streaming)) {
+            activeTimeoutMs = Math.max(activeTimeoutMs, LONG_LIVED_STREAM_TIMEOUT_MS);
+            entry.resetTimer?.();
           }
         },
         resolve,
@@ -578,8 +630,25 @@ export class AgyTunnelHub {
   ): void {
     this.wss.handleUpgrade(req, socket, head, (clientWs) => {
       const wsId = `ws-${crypto.randomUUID().slice(0, 12)}`;
-      const entry: PendingWsEntry = { clientWs, opened: false, pendingOut: [] };
+      const heartbeatTimer = setInterval(() => {
+        if (clientWs.readyState === clientWs.OPEN) {
+          try {
+            clientWs.ping();
+          } catch {
+            // ignore
+          }
+        }
+      }, 20_000);
+      heartbeatTimer.unref?.();
+      const entry: PendingWsEntry = { clientWs, opened: false, pendingOut: [], heartbeatTimer };
       session.pendingWs.set(wsId, entry);
+
+      const clearEntryHeartbeat = () => {
+        if (entry.heartbeatTimer) {
+          clearInterval(entry.heartbeatTimer);
+          entry.heartbeatTimer = undefined;
+        }
+      };
 
       const cleanHeaders: Record<string, string | string[]> = {};
       for (const [k, v] of Object.entries(req.headers)) {
@@ -611,6 +680,7 @@ export class AgyTunnelHub {
       });
 
       clientWs.on('close', (code, reason) => {
+        clearEntryHeartbeat();
         if (session.pendingWs.delete(wsId)) {
           sendJsonFrame(session.ws, {
             type: 'ws_close',
@@ -622,6 +692,7 @@ export class AgyTunnelHub {
       });
 
       clientWs.on('error', () => {
+        clearEntryHeartbeat();
         if (session.pendingWs.delete(wsId)) {
           sendJsonFrame(session.ws, { type: 'ws_close', wsId, code: 1011, reason: 'client ws error' });
         }
@@ -663,15 +734,25 @@ export function locateTailcatBinary(explicitPath?: string): string | undefined {
     return isExecutableFile(abs) ? abs : undefined;
   }
   const binName = process.platform === 'win32' ? 'rokbot-tailcat.exe' : 'rokbot-tailcat';
+  const pathDirs = (process.env.PATH ?? '')
+    .split(path.delimiter)
+    .map((dir) => dir.trim())
+    .filter(Boolean)
+    .map((dir) => path.join(dir, binName));
   const candidates = [
     process.env.ROKBOT_TAILCAT_BIN?.trim(),
     process.env.ROKBOT_TAILCAT_BINARY?.trim(),
     '/Applications/RokBot.app/Contents/Resources/app.asar.unpacked/assets/bin/rokbot-tailcat',
     '/Applications/RokBot.app/Contents/Resources/rokbot-tailcat',
+    `/usr/local/bin/${binName}`,
+    `/usr/bin/${binName}`,
     path.resolve(os.homedir(), 'rokbot-tailcat', 'bin', binName),
+    path.resolve(process.cwd(), 'bin', binName),
+    path.resolve(process.cwd(), 'tailcat', 'bin', binName),
     path.resolve(process.cwd(), 'assets', 'bin', binName),
     path.resolve(process.cwd(), 'desktop', 'assets', 'bin', binName),
     path.resolve(os.homedir(), '.rokbot-local', 'bin', binName),
+    ...pathDirs,
   ].filter((c): c is string => Boolean(c));
   for (const c of candidates) {
     const abs = path.resolve(c);

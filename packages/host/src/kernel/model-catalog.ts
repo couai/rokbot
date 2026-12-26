@@ -183,25 +183,53 @@ export function cleanOpenRouterDisplayName(id: string, rawName?: string): string
 
 export function classifyModelModality(
   id: string,
-  hints?: { outputModalities?: string[]; type?: string },
+  hints?: {
+    outputModalities?: string[];
+    type?: string;
+    supportedGenerationMethods?: string[];
+    maxOutputTokens?: number;
+  },
 ): ModelModality {
   const t = hints?.type?.trim().toLowerCase();
+  if (t === 'decision' || t === 'moderation' || t === 'guardrail' || t === 'classifier' || t === 'rerank') return 'decision';
   if (t === 'image' || t === 'image_generation') return 'image';
   if (t === 'transcription' || t === 'stt' || t === 'asr') return 'stt';
   if (t === 'speech' || t === 'tts') return 'tts';
   if (t === 'realtime') return 'realtime';
-  if (t === 'embedding' || t === 'rerank') return 'embedding';
+  if (t === 'embedding') return 'embedding';
   if (t === 'video') return 'video';
 
   const outputs = (hints?.outputModalities ?? []).map((x) => x.toLowerCase());
+  if (
+    outputs.includes('decision') ||
+    outputs.includes('decisions') ||
+    outputs.includes('moderation') ||
+    outputs.includes('rerank')
+  ) {
+    return 'decision';
+  }
   if (outputs.includes('video')) return 'video';
   if (outputs.includes('speech')) return 'tts';
   if (outputs.includes('transcription')) return 'stt';
-  if (outputs.includes('embeddings') || outputs.includes('embedding') || outputs.includes('rerank')) {
+  if (outputs.includes('embeddings') || outputs.includes('embedding')) {
     return 'embedding';
   }
   if (outputs.includes('image')) return 'image';
   if (outputs.includes('audio')) return 'realtime';
+
+  const methods = (hints?.supportedGenerationMethods ?? [])
+    .map((x) => x.trim().toLowerCase())
+    .filter(Boolean);
+  if (methods.length > 0) {
+    const hasGenerate = methods.some(
+      (m) => m === 'generatecontent' || m === 'streamgeneratecontent' || m === 'generatemessage' || m === 'chat',
+    );
+    const hasCreateDecision = methods.some(
+      (m) => m === 'createdecision' || m === 'decision' || m === 'moderate' || m === 'moderation',
+    );
+    if (hasCreateDecision && !hasGenerate) return 'decision';
+    if (hints?.maxOutputTokens === 1 && !hasGenerate) return 'decision';
+  }
 
   const bare = bareModelId(id);
 
@@ -215,8 +243,11 @@ export function classifyModelModality(
     return 'realtime';
   }
 
+  if (bare.includes('rerank')) {
+    return 'decision';
+  }
+
   if (
-    bare.includes('rerank') ||
     bare.includes('embed') ||
     bare.startsWith('bge-') ||
     bare.startsWith('voyage-') ||
@@ -296,6 +327,21 @@ export function classifyModelModality(
     (bare.includes('image') && !bare.includes('vision'))
   ) {
     return 'image';
+  }
+
+  if (
+    bare.startsWith('gemini-decision') ||
+    bare.includes('-decision-') ||
+    bare.endsWith('-decision') ||
+    bare.startsWith('omni-moderation') ||
+    bare.startsWith('text-moderation') ||
+    bare.includes('-moderation') ||
+    bare === 'jev-latest' ||
+    bare.startsWith('jev-') ||
+    bare.includes('llama-guard') ||
+    bare.includes('shieldgemma')
+  ) {
+    return 'decision';
   }
 
   return 'chat';
@@ -395,6 +441,8 @@ export function builtinMediaModelsForProvider(provider: {
       { id: 'imagen-3.0-generate-002', displayName: 'Imagen 3', modality: 'image', family: 'imagen', source: 'builtin' },
       { id: 'gemini-2.5-flash-image', displayName: 'Gemini 2.5 Flash Image', modality: 'image', family: 'gemini-image', source: 'builtin' },
       { id: 'gemini-2.5-flash-preview-tts', displayName: 'Gemini 2.5 Flash TTS', modality: 'tts', family: 'gemini-tts', source: 'builtin' },
+      { id: 'gemini-decision-1', displayName: 'Gemini Decision 1', modality: 'decision', family: 'gemini-decision', source: 'builtin' },
+      { id: 'gemini-decision-2', displayName: 'Gemini Decision 2', modality: 'decision', family: 'gemini-decision', source: 'builtin' },
     ];
   }
 
@@ -604,8 +652,6 @@ export function parseOpenRouterModelsPayload(
     const outputModalities =
       extractModalityStrings(arch?.output_modalities) ?? extractModalityStrings(item.output_modalities);
 
-    // Skip non-target modalities like "decisions" / "rerank" if not useful? Keep them classified as embedding/chat safely:
-    const modality = classifyModelModality(id, { outputModalities });
     const rawCtx =
       typeof item.context_length === 'number' && item.context_length > 0 ? item.context_length : undefined;
     const topProv =
@@ -616,6 +662,16 @@ export function parseOpenRouterModelsPayload(
       typeof topProv?.max_completion_tokens === 'number' && topProv.max_completion_tokens > 0
         ? Math.round(topProv.max_completion_tokens)
         : undefined;
+    const supportedGenerationMethods = Array.isArray(item.supported_generation_methods)
+      ? item.supported_generation_methods.filter((x): x is string => typeof x === 'string')
+      : Array.isArray(item.supportedGenerationMethods)
+        ? item.supportedGenerationMethods.filter((x): x is string => typeof x === 'string')
+        : undefined;
+    const modality = classifyModelModality(id, {
+      outputModalities,
+      ...(supportedGenerationMethods && supportedGenerationMethods.length > 0 ? { supportedGenerationMethods } : {}),
+      ...(maxOut !== undefined ? { maxOutputTokens: maxOut } : {}),
+    });
     const supportedParams = Array.isArray(item.supported_parameters)
       ? item.supported_parameters.filter((x): x is string => typeof x === 'string')
       : [];
@@ -727,6 +783,7 @@ export function countModelsByModality(entries: SyncedModelEntry[]): Record<Model
     realtime: 0,
     embedding: 0,
     video: 0,
+    decision: 0,
   };
   for (const e of entries) {
     if (e.hidden) continue;

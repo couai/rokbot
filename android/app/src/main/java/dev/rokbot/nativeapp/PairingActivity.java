@@ -252,12 +252,13 @@ public class PairingActivity extends Activity {
         }
 
         String langPref = Localize.getPreferredLanguage(this);
-        String langLabel = Localize.LANG_ZH.equals(langPref) ? "中文"
-                : (Localize.LANG_EN.equals(langPref) ? "EN" : Localize.t(this, "中/EN", "EN/中"));
+        String langLabel = Localize.LANG_AUTO.equals(langPref)
+                ? Localize.t(this, "跟随系统", "System")
+                : Localize.findEntry(langPref).nativeName;
         TextView langBtn = UiChrome.makePillButton(this, langLabel, false, p, v -> {
             String cur = Localize.getPreferredLanguage(this);
-            String next = Localize.LANG_AUTO.equals(cur) ? Localize.LANG_ZH
-                    : (Localize.LANG_ZH.equals(cur) ? Localize.LANG_EN : Localize.LANG_AUTO);
+            String next = Localize.LANG_AUTO.equals(cur) ? Localize.LANG_ZH_CN
+                    : ((Localize.LANG_ZH.equals(cur) || Localize.LANG_ZH_CN.equals(cur)) ? Localize.LANG_EN : Localize.LANG_AUTO);
             Localize.setPreferredLanguage(this, next);
             renderScreen();
         });

@@ -8,6 +8,7 @@ export const ScenarioKeySchema = z.enum([
   'memoryExtraction',
   'memory',
   'autoReview',
+  'decisionGate',
   'subagent',
   'automation',
   'proactive',
@@ -127,8 +128,9 @@ export type ScenarioRoute = z.infer<typeof ScenarioRouteSchema>;
 export const AdaptiveRoutingSchema = z.object({
   enabled: z.boolean(),
   classifierModel: z.string().min(1),
+  classifierProviderId: z.string().min(1).optional(),
   tiers: z
-    .record(
+    .partialRecord(
       AdaptiveTierSchema,
       z.object({
         profileId: z.string().min(1),
@@ -294,6 +296,7 @@ export const ModelModalitySchema = z.enum([
   'realtime',
   'embedding',
   'video',
+  'decision',
 ]);
 export type ModelModality = z.infer<typeof ModelModalitySchema>;
 

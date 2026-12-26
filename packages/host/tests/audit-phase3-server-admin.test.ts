@@ -263,4 +263,58 @@ describe('Phase 3 audit regressions: server hardening, auth/IDOR, OAuth, and Adm
     expect(flatJson.settings.minIntervalMinutes).toBe(120);
     expect(flatJson.settings.maxDailyPerBot).toBe(2);
   });
+
+  it('passes authenticated admin context and OAuth manager to /admin/api/connectors/*', async () => {
+    const { server, adminCookie } = await bootServer();
+
+    const catalogRes = await fetch(`${server.url}/admin/api/connectors/catalog`, {
+      headers: { Cookie: adminCookie },
+    });
+    expect(catalogRes.status).toBe(200);
+    const catalogJson = (await catalogRes.json()) as { items: Array<{ id: string }> };
+    expect(catalogJson.items.some((item) => item.id === 'mcp-git')).toBe(true);
+    expect(catalogJson.items.some((item) => item.id === 'mcp-filesystem')).toBe(true);
+
+    const installRes = await fetch(`${server.url}/admin/api/connectors`, {
+      method: 'POST',
+      headers: { Cookie: adminCookie, 'Content-Type': 'application/json', 'x-rokbot-csrf': '1' },
+      body: JSON.stringify({
+        id: 'mcp-git',
+        catalogId: 'mcp-git',
+        name: 'Git 仓库 MCP',
+        kind: 'mcp-stdio',
+        category: 'local',
+        enabled: true,
+      }),
+    });
+    expect(installRes.status).toBe(201);
+    const installJson = (await installRes.json()) as { ok: boolean; connector: { id: string; enabled: boolean } };
+    expect(installJson.ok).toBe(true);
+    expect(installJson.connector.id).toBe('mcp-git');
+    expect(installJson.connector.enabled).toBe(true);
+
+    const exportRes = await fetch(`${server.url}/admin/api/connectors/export`, {
+      headers: { Cookie: adminCookie },
+    });
+    expect(exportRes.status).toBe(200);
+
+    const oauthRes = await fetch(`${server.url}/admin/api/connectors/gmail/authorize`, {
+      method: 'POST',
+      headers: { Cookie: adminCookie, 'Content-Type': 'application/json', 'x-rokbot-csrf': '1' },
+      body: JSON.stringify({
+        authorizeUrl: 'https://accounts.google.com/o/oauth2/v2/auth',
+        clientId: 'test-client-id',
+      }),
+    });
+    expect(oauthRes.status).toBe(200);
+    const oauthJson = (await oauthRes.json()) as { ok: boolean; authorizeUrl: string };
+    expect(oauthJson.ok).toBe(true);
+    expect(oauthJson.authorizeUrl).toContain('accounts.google.com');
+
+    const delRes = await fetch(`${server.url}/admin/api/connectors/mcp-git`, {
+      method: 'DELETE',
+      headers: { Cookie: adminCookie, 'x-rokbot-csrf': '1' },
+    });
+    expect(delRes.status).toBe(200);
+  });
 });

@@ -1,9 +1,15 @@
 import type { ModelProfile, ModelProvider, ModelRoutingConfig, SyncedModelEntry } from '@rokbot/protocol';
 import type { HostDatabase } from '../storage/db.js';
 import { badRequest, notFound } from '../util/http.js';
-import { extractModelFamily } from './model-catalog.js';
+import { classifyModelModality, extractModelFamily } from './model-catalog.js';
 import { findCommonProviderById } from './provider-catalog.js';
 import { ProviderPluginManager } from './provider-plugins.js';
+import {
+  maskApiKeyPreview,
+  normalizeApiKeyInput,
+  normalizeOpenRouterBaseUrl,
+  resolveActiveProviderCredentials,
+} from './router.js';
 
 export interface FreeModelPreset {
   id: string;
@@ -144,10 +150,12 @@ export interface QuickConnectBody {
   apiKey?: string;
   model?: string;
   models?: string[];
+  decisionModel?: string;
   baseUrl?: string;
   name?: string;
   providerId?: string;
   setAsDefault?: boolean;
+  setAsDecisionGate?: boolean;
 }
 
 export interface SanitizedModelConfigSummary {
@@ -158,6 +166,17 @@ export interface SanitizedModelConfigSummary {
     apiFormat: string;
     baseUrl: string;
     hasApiKey: boolean;
+    keyPreview?: string;
+    apiKeys?: Array<{
+      id: string;
+      label?: string;
+      hasApiKey: boolean;
+      keyPreview?: string;
+      protocol: 'any' | 'openai' | 'openai-responses' | 'anthropic';
+      concurrencyLimit?: number;
+      spendLimitUsd?: number;
+      active: boolean;
+    }>;
     authType?: ModelProvider['authType'];
     oauthProviderId?: string;
     oauthAccountId?: string;
@@ -169,6 +188,7 @@ export interface SanitizedModelConfigSummary {
   defaultRoute: ModelRoutingConfig['defaultRoute'];
   botRoutes: ModelRoutingConfig['botRoutes'];
   scenarioRoutes: ModelRoutingConfig['scenarioRoutes'];
+  adaptiveRouting?: ModelRoutingConfig['adaptiveRouting'];
 }
 
 export interface QuickConnectResult {
@@ -178,6 +198,8 @@ export interface QuickConnectResult {
   profileId: string;
   profileIds: string[];
   defaultRouteChanged: boolean;
+  decisionProfileId?: string;
+  decisionGateChanged?: boolean;
   config: SanitizedModelConfigSummary;
   configured: boolean;
   reload: {
@@ -212,34 +234,54 @@ function makeUniqueProfileId(presetId: string, model: string, existingIds: Set<s
 export function sanitizeModelConfig(config: ModelRoutingConfig): SanitizedModelConfigSummary {
   return {
     version: 1,
-    providers: config.providers.map((p) => ({
-      id: p.id,
-      name: p.name,
-      apiFormat: p.apiFormat,
-      baseUrl: p.baseUrl,
-      hasApiKey:
-        p.baseUrl === 'demo://local'
-          ? true
-          : p.authType === 'oauth'
-            ? Boolean(p.oauthAccountId && p.oauthStatus !== 'expired')
-            : Boolean(
-                (p.apiKey && p.apiKey.length > 0) ||
-                  (Array.isArray(p.apiKeys) && p.apiKeys.some((k) => Boolean(k?.apiKey && k.apiKey.length > 0))),
-              ),
-      ...(p.keyPreview ? { keyPreview: p.keyPreview } : {}),
-      ...(p.iconKey !== undefined ? { iconKey: p.iconKey } : {}),
-      ...(p.extraEndpoints !== undefined ? { extraEndpoints: p.extraEndpoints } : {}),
-      ...(p.authType !== undefined ? { authType: p.authType } : {}),
-      ...(p.oauthProviderId !== undefined ? { oauthProviderId: p.oauthProviderId } : {}),
-      ...(p.oauthAccountId !== undefined ? { oauthAccountId: p.oauthAccountId } : {}),
-      ...(p.accountLabel !== undefined ? { accountLabel: p.accountLabel } : {}),
-      ...(p.oauthStatus !== undefined ? { oauthStatus: p.oauthStatus } : {}),
-      ...(p.oauthExpiresAtMs !== undefined ? { oauthExpiresAtMs: p.oauthExpiresAtMs } : {}),
-    })),
+    providers: config.providers.map((p) => {
+      const activeCred = resolveActiveProviderCredentials(p);
+      const isSpecial = p.authType === 'oauth' || p.baseUrl === 'demo://local';
+      const keyPreview = isSpecial ? undefined : maskApiKeyPreview(activeCred.apiKey);
+      const redactedApiKeys = Array.isArray(p.apiKeys)
+        ? p.apiKeys.map((k) => {
+            const norm = normalizeApiKeyInput(k.apiKey);
+            const kp = maskApiKeyPreview(norm);
+            return {
+              id: k.id,
+              ...(k.label ? { label: k.label } : {}),
+              hasApiKey: Boolean(norm),
+              ...(kp ? { keyPreview: kp } : {}),
+              protocol: k.protocol ?? 'any',
+              ...(k.concurrencyLimit !== undefined ? { concurrencyLimit: k.concurrencyLimit } : {}),
+              ...(k.spendLimitUsd !== undefined ? { spendLimitUsd: k.spendLimitUsd } : {}),
+              active: k.active !== false,
+            };
+          })
+        : undefined;
+      return {
+        id: p.id,
+        name: p.name,
+        apiFormat: p.apiFormat,
+        baseUrl: p.baseUrl,
+        hasApiKey:
+          p.baseUrl === 'demo://local'
+            ? true
+            : p.authType === 'oauth'
+              ? Boolean(p.oauthAccountId && p.oauthStatus !== 'expired')
+              : Boolean(activeCred.apiKey),
+        ...(keyPreview ? { keyPreview } : {}),
+        ...(redactedApiKeys && redactedApiKeys.length > 0 ? { apiKeys: redactedApiKeys } : {}),
+        ...(p.iconKey !== undefined ? { iconKey: p.iconKey } : {}),
+        ...(p.extraEndpoints !== undefined ? { extraEndpoints: p.extraEndpoints } : {}),
+        ...(p.authType !== undefined ? { authType: p.authType } : {}),
+        ...(p.oauthProviderId !== undefined ? { oauthProviderId: p.oauthProviderId } : {}),
+        ...(p.oauthAccountId !== undefined ? { oauthAccountId: p.oauthAccountId } : {}),
+        ...(p.accountLabel !== undefined ? { accountLabel: p.accountLabel } : {}),
+        ...(p.oauthStatus !== undefined ? { oauthStatus: p.oauthStatus } : {}),
+        ...(p.oauthExpiresAtMs !== undefined ? { oauthExpiresAtMs: p.oauthExpiresAtMs } : {}),
+      };
+    }),
     profiles: config.profiles,
     defaultRoute: config.defaultRoute,
     botRoutes: config.botRoutes ?? {},
     scenarioRoutes: config.scenarioRoutes ?? {},
+    ...(config.adaptiveRouting ? { adaptiveRouting: config.adaptiveRouting } : {}),
   };
 }
 
@@ -257,7 +299,7 @@ interface ResolvedPreset {
   requiresKey: boolean;
   models: string[];
   websiteUrl?: string;
-  mediaModels?: Array<{ id: string; displayName: string; modality: 'image' | 'video' | 'stt' | 'tts' | 'realtime' }>;
+  mediaModels?: Array<{ id: string; displayName: string; modality: 'image' | 'video' | 'stt' | 'tts' | 'realtime' | 'decision' }>;
 }
 
 function resolveAnyPreset(db: HostDatabase, presetId: string): ResolvedPreset | undefined {
@@ -306,7 +348,9 @@ function resolveAnyPreset(db: HostDatabase, presetId: string): ResolvedPreset | 
 
 /**
  * Connect a curated free/local/common provider preset or installed plugin into `model_config`.
- * Preserves existing `defaultRoute` unless `body.setAsDefault === true`.
+ * Preserves existing `defaultRoute` unless `body.setAsDefault === true` and a non-decision model is connected.
+ * Decision/guardrail/rerank models are classified as `modality: 'decision'`, never hijack `defaultRoute`,
+ * and can bind `scenarioRoutes.decisionGate` via `body.setAsDecisionGate === true`.
  */
 export function quickConnectPreset(db: HostDatabase, body: QuickConnectBody): QuickConnectResult {
   const rawPresetId =
@@ -332,8 +376,12 @@ export function quickConnectPreset(db: HostDatabase, body: QuickConnectBody): Qu
       : `prov-${preset.id}`;
 
   const existingProviderPre = curPre.providers.find((p) => p.id === providerId);
-  const incomingKey = typeof body.apiKey === 'string' ? body.apiKey.trim() : '';
-  const effectiveKeyCheck = incomingKey || existingProviderPre?.apiKey || '';
+  const incomingKey = normalizeApiKeyInput(body.apiKey) ?? '';
+  if (incomingKey && /^https?:\/\//i.test(incomingKey)) {
+    throw badRequest('API Key 不能是网址，请粘贴有效的 API 密钥 (例如 sk-...)');
+  }
+  const effectiveKeyCheck =
+    incomingKey || (existingProviderPre ? resolveActiveProviderCredentials(existingProviderPre).apiKey : '') || '';
 
   if (preset.requiresKey && !effectiveKeyCheck) {
     throw badRequest(`apiKey is required for preset: ${preset.id}`);
@@ -363,38 +411,60 @@ export function quickConnectPreset(db: HostDatabase, body: QuickConnectBody): Qu
   if (requestedModels.length === 0 && typeof body.model === 'string' && body.model.trim()) {
     requestedModels = [body.model.trim()];
   }
-  if (requestedModels.length === 0) {
+  if (requestedModels.length === 0 && !Array.isArray(body.models)) {
     requestedModels = [...preset.models];
   }
 
+  const explicitDecisionModel =
+    typeof body.decisionModel === 'string' && body.decisionModel.trim() ? body.decisionModel.trim() : '';
+  const decisionRequestedModels = requestedModels.filter((m) => classifyModelModality(m) === 'decision');
+  const presetFirstDecisionModel = preset.mediaModels?.find((mm) => mm.modality === 'decision')?.id ?? '';
+  const setAsDecisionGate = body.setAsDecisionGate === true;
+  const targetDecisionModel =
+    explicitDecisionModel || decisionRequestedModels[0] || (setAsDecisionGate ? presetFirstDecisionModel : '');
+
+  const modelsToConnect = [...requestedModels];
+  if (targetDecisionModel && !modelsToConnect.includes(targetDecisionModel)) {
+    modelsToConnect.push(targetDecisionModel);
+  }
+
   const setAsDefault = body.setAsDefault === true;
-  const normalizedBaseUrl = parsedUrl.toString().replace(/\/+$/, '');
+  const normalizedBaseUrl = normalizeOpenRouterBaseUrl(parsedUrl.toString().replace(/\/+$/, ''));
 
   const mutated = db.mutateModelConfig<{
-    primaryProfileId: string;
+    primaryChatProfileId: string;
+    decisionProfileId: string;
+    decisionGateChanged: boolean;
     connectedProfileIds: string[];
   }>((cur) => {
     const existingProvider = cur.providers.find((p) => p.id === providerId);
-    const effectiveKey = incomingKey || existingProvider?.apiKey || '';
+    const effectiveKey =
+      incomingKey || (existingProvider ? resolveActiveProviderCredentials(existingProvider).apiKey : '') || '';
     const mergedEndpoints =
       preset.extraEndpoints || existingProvider?.extraEndpoints
         ? { ...(preset.extraEndpoints ?? {}), ...(existingProvider?.extraEndpoints ?? {}) }
         : undefined;
-    const nextApiKeys =
-      existingProvider?.apiKeys && existingProvider.apiKeys.length > 0
-        ? existingProvider.apiKeys.map((k, idx) =>
-            incomingKey && (k.active || idx === 0) ? { ...k, apiKey: incomingKey, active: true } : k,
-          )
-        : effectiveKey
-          ? [
-              {
-                id: 'key-primary',
-                apiKey: effectiveKey,
-                protocol: 'any' as const,
-                active: true,
-              },
-            ]
-          : undefined;
+    let nextApiKeys: ModelProvider['apiKeys'];
+    if (existingProvider?.apiKeys && existingProvider.apiKeys.length > 0) {
+      if (incomingKey) {
+        const actIdx = existingProvider.apiKeys.findIndex((k) => k.active !== false);
+        const targetIdx = actIdx >= 0 ? actIdx : 0;
+        nextApiKeys = existingProvider.apiKeys.map((k, idx) =>
+          idx === targetIdx ? { ...k, apiKey: incomingKey, active: true } : k,
+        );
+      } else {
+        nextApiKeys = existingProvider.apiKeys;
+      }
+    } else if (effectiveKey) {
+      nextApiKeys = [
+        {
+          id: 'key-primary',
+          apiKey: effectiveKey,
+          protocol: 'any' as const,
+          active: true,
+        },
+      ];
+    }
     const nextProvider: ModelProvider = {
       ...(existingProvider ?? {}),
       id: providerId,
@@ -418,11 +488,13 @@ export function quickConnectPreset(db: HostDatabase, body: QuickConnectBody): Qu
     const profiles: ModelProfile[] = [...cur.profiles];
     const existingProfileIds = new Set(profiles.map((p) => p.id));
     const connectedProfileIds: string[] = [];
+    const profileIdByModel = new Map<string, string>();
 
-    for (const modelName of requestedModels) {
+    for (const modelName of modelsToConnect) {
       const existing = profiles.find((p) => p.providerId === providerId && p.model === modelName);
       if (existing) {
         connectedProfileIds.push(existing.id);
+        profileIdByModel.set(modelName, existing.id);
         continue;
       }
       const id = makeUniqueProfileId(preset.id, modelName, existingProfileIds);
@@ -436,17 +508,31 @@ export function quickConnectPreset(db: HostDatabase, body: QuickConnectBody): Qu
         summaryThresholdTokens: 96_000,
       });
       connectedProfileIds.push(id);
+      profileIdByModel.set(modelName, id);
     }
 
-    const primaryProfileId = connectedProfileIds[0] ?? '';
+    const firstChatModel = requestedModels.find((m) => classifyModelModality(m) !== 'decision');
+    const primaryChatProfileId = firstChatModel ? profileIdByModel.get(firstChatModel) ?? '' : '';
+    const decisionProfileId = targetDecisionModel ? profileIdByModel.get(targetDecisionModel) ?? '' : '';
+
     const nextDefaultRoute =
-      setAsDefault && primaryProfileId
+      setAsDefault && primaryChatProfileId
         ? {
-            profileId: primaryProfileId,
+            profileId: primaryChatProfileId,
             effort: cur.defaultRoute?.effort ?? ('default' as const),
             fallbacks: cur.defaultRoute?.fallbacks ?? [],
           }
         : cur.defaultRoute;
+
+    const nextScenarioRoutes = { ...(cur.scenarioRoutes ?? {}) };
+    let decisionGateChanged = false;
+    if (setAsDecisionGate && decisionProfileId) {
+      nextScenarioRoutes.decisionGate = {
+        profileId: decisionProfileId,
+        effort: cur.scenarioRoutes?.decisionGate?.effort ?? 'default',
+      };
+      decisionGateChanged = true;
+    }
 
     return {
       config: {
@@ -455,16 +541,16 @@ export function quickConnectPreset(db: HostDatabase, body: QuickConnectBody): Qu
         profiles,
         defaultRoute: nextDefaultRoute,
         botRoutes: cur.botRoutes ?? {},
-        scenarioRoutes: cur.scenarioRoutes ?? {},
+        scenarioRoutes: nextScenarioRoutes,
         ...(cur.adaptiveRouting ? { adaptiveRouting: cur.adaptiveRouting } : {}),
       },
-      result: { primaryProfileId, connectedProfileIds },
+      result: { primaryChatProfileId, decisionProfileId, decisionGateChanged, connectedProfileIds },
     };
   });
 
-  const { primaryProfileId, connectedProfileIds } = mutated.result;
+  const { primaryChatProfileId, decisionProfileId, decisionGateChanged, connectedProfileIds } = mutated.result;
 
-  // Seed preset chat + media models into model_catalog_synced_v2 so 1-click chips appear right away
+  // Seed preset chat + decision + media models into model_catalog_synced_v2 so 1-click chips appear right away
   try {
     const existingV2 = db.getJsonScope<
       Record<string, { models: SyncedModelEntry[]; syncedAtMs: number; source: 'live' | 'fallback'; error?: string | null }>
@@ -475,11 +561,12 @@ export function quickConnectPreset(db: HostDatabase, body: QuickConnectBody): Qu
     for (const mid of requestedModels) {
       if (!seen.has(mid.toLowerCase())) {
         seen.add(mid.toLowerCase());
+        const modality = classifyModelModality(mid);
         merged.push({
           id: mid,
           displayName: mid,
-          modality: 'chat',
-          contextWindowTokens: 128_000,
+          modality,
+          ...(modality === 'chat' ? { contextWindowTokens: 128_000 } : {}),
           family: extractModelFamily(mid),
           source: 'builtin',
         });
@@ -499,6 +586,16 @@ export function quickConnectPreset(db: HostDatabase, body: QuickConnectBody): Qu
         }
       }
     }
+    if (targetDecisionModel && !seen.has(targetDecisionModel.toLowerCase())) {
+      seen.add(targetDecisionModel.toLowerCase());
+      merged.push({
+        id: targetDecisionModel,
+        displayName: targetDecisionModel,
+        modality: 'decision',
+        family: extractModelFamily(targetDecisionModel),
+        source: 'builtin',
+      });
+    }
     existingV2[providerId] = {
       models: merged,
       syncedAtMs: existingV2[providerId]?.syncedAtMs ?? Date.now(),
@@ -513,9 +610,11 @@ export function quickConnectPreset(db: HostDatabase, body: QuickConnectBody): Qu
     ok: true,
     presetId: preset.id,
     providerId,
-    profileId: primaryProfileId,
+    profileId: primaryChatProfileId || decisionProfileId || '',
     profileIds: connectedProfileIds,
-    defaultRouteChanged: setAsDefault && Boolean(primaryProfileId),
+    defaultRouteChanged: setAsDefault && Boolean(primaryChatProfileId),
+    ...(decisionProfileId ? { decisionProfileId } : {}),
+    ...(decisionGateChanged ? { decisionGateChanged: true } : {}),
     config: sanitizeModelConfig(mutated.config),
     configured: Boolean(mutated.config.defaultRoute),
     reload: {

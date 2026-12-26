@@ -79,12 +79,17 @@ export function isAllowedSubframeNavigation(rawUrl: string): boolean {
     rawUrl === 'about:srcdoc' ||
     rawUrl.startsWith('rokbot-canvas://') ||
     rawUrl.startsWith('rokbot-app://') ||
-    rawUrl.startsWith('rokbot-host://') ||
-    rawUrl.startsWith('blob:rokbot-app://') ||
-    rawUrl.startsWith('blob:http://127.0.0.1') ||
-    rawUrl.startsWith('blob:http://localhost')
+    rawUrl.startsWith('rokbot-host://')
   ) {
     return true;
+  }
+  if (rawUrl.startsWith('blob:')) {
+    try {
+      const inner = new URL(rawUrl.slice('blob:'.length));
+      return inner.protocol === 'https:' || inner.protocol === 'http:' || inner.protocol === 'rokbot-app:';
+    } catch {
+      return false;
+    }
   }
   try {
     const parsed = new URL(rawUrl);
@@ -256,6 +261,8 @@ export const IPC_ARG_SCHEMAS = {
       .min(1)
       .max(200),
   }),
+  [IPC.FILES_SHOW_IN_FOLDER]: z.string().min(1).max(4096),
+  [IPC.FILES_OPEN_PATH]: z.string().min(1).max(4096),
 
   [IPC.EXEC_RUN]: z.object({
     command: z.string().min(1).max(1024),

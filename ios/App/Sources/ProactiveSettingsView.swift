@@ -49,6 +49,7 @@ struct RokBotProactiveSettingsView: View {
     }
 
     var body: some View {
+        let _ = session.language
         let p = RokBotPalette.forScheme(scheme)
         let titleText: String = {
             if let agentId, !agentId.isEmpty {
@@ -511,8 +512,10 @@ struct RokBotProactiveSettingsView: View {
         statusLine = L10n.t("正在读取配置…", "Loading proactive settings…")
         defer { isLoading = false }
         do {
-            let loaded = try await session.http.getProactiveSettings()
-            let logs = (try? await session.http.getProactiveHistory(agentId: agentId, limit: 25)) ?? []
+            async let loadedTask = session.http.getProactiveSettings()
+            async let logsTask = session.http.getProactiveHistory(agentId: agentId, limit: 25)
+            let loaded = try await loadedTask
+            let logs = (try? await logsTask) ?? []
             bundle = loaded
             history = logs
             hydrateDrafts(from: loaded)

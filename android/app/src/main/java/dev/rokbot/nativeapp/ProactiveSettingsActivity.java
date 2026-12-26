@@ -20,8 +20,15 @@ import android.widget.Toast;
 
 import org.json.JSONObject;
 
+import java.io.IOException;
+import java.net.ConnectException;
+import java.net.SocketTimeoutException;
+import java.net.UnknownHostException;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Native Android Persona-Adaptive Proactive Interaction settings screen.
@@ -44,6 +51,8 @@ public class ProactiveSettingsActivity extends Activity {
     private TextView mStatusLine;
     private LinearLayout mBody;
     private boolean mLoading = false;
+    private volatile boolean mDestroyed = false;
+    private int mLoadGen = 0;
     private final Handler mMain = new Handler(Looper.getMainLooper());
 
     private TaskProgressModel.ProactiveSettingsBundle mBundle;
@@ -94,18 +103,80 @@ public class ProactiveSettingsActivity extends Activity {
         UiChrome.applyRootInsets(this, root);
     }
 
+    static String formatLoadError(Throwable err, boolean zh) {
+        if (err instanceof SocketTimeoutException) {
+            return zh
+                    ? "连接超时，请检查网络或 Host 状态后重试"
+                    : "Connection timed out. Check network or Host status and retry.";
+        }
+        if (err instanceof HostApiClient.ApiException) {
+            HostApiClient.ApiException ae = (HostApiClient.ApiException) err;
+            if (ae.statusCode == 401) {
+                return zh
+                        ? "登录凭证已失效，请重新连接 Host"
+                        : "Session expired. Please reconnect to the Host.";
+            }
+            String msg = ae.getMessage();
+            if (msg != null && !msg.trim().isEmpty()) {
+                return (zh ? "加载失败: " : "Load failed: ") + msg.trim();
+            }
+            return (zh ? "加载失败 (HTTP " : "Load failed (HTTP ") + ae.statusCode + ")";
+        }
+        if (err instanceof ConnectException || err instanceof UnknownHostException || err instanceof IOException) {
+            String base = zh ? "连接失败，无法连接到 Host" : "Connection failed. Unable to reach Host";
+            String detail = err.getMessage();
+            if (detail != null) {
+                String trimmed = detail.trim();
+                if (!trimmed.isEmpty() && trimmed.length() <= 120) {
+                    return base + " (" + trimmed + ")";
+                }
+            }
+            return base;
+        }
+        String detail = err != null ? err.getMessage() : null;
+        if (detail != null && !detail.trim().isEmpty()) {
+            return (zh ? "加载失败: " : "Load failed: ") + detail.trim();
+        }
+        return zh ? "连接失败，请稍后重试" : "Connection failed. Please try again.";
+    }
+
     private void reload() {
         if (mLoading) return;
         mLoading = true;
+        final int gen = ++mLoadGen;
         UiChrome.setIconButtonBusy(mRefreshBtn, true);
         mStatusLine.setText(Localize.t(this, "正在读取配置…", "Loading proactive settings…"));
         new Thread(() -> {
+            final CountDownLatch historyLatch = new CountDownLatch(1);
+            @SuppressWarnings("unchecked")
+            final List<TaskProgressModel.ProactiveLogItem>[] historyHolder = new List[1];
+            historyHolder[0] = Collections.emptyList();
+            final String agentIdSnap = mAgentId;
+            Thread historyThread = new Thread(() -> {
+                try {
+                    JSONObject hJson = HostApiClient.getProactiveHistory(this, agentIdSnap, 25);
+                    historyHolder[0] = TaskProgressModel.parseProactiveHistory(hJson);
+                } catch (Throwable ignored) {
+                    historyHolder[0] = Collections.emptyList();
+                } finally {
+                    historyLatch.countDown();
+                }
+            }, "RokBotProactiveHistory");
+            historyThread.setDaemon(true);
+            historyThread.start();
+
             try {
                 JSONObject sJson = HostApiClient.getProactiveSettings(this);
-                JSONObject hJson = HostApiClient.getProactiveHistory(this, mAgentId, 25);
                 TaskProgressModel.ProactiveSettingsBundle bundle = TaskProgressModel.parseProactiveSettings(sJson);
-                List<TaskProgressModel.ProactiveLogItem> history = TaskProgressModel.parseProactiveHistory(hJson);
+                try {
+                    historyLatch.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                }
+                final List<TaskProgressModel.ProactiveLogItem> history =
+                        historyHolder[0] != null ? historyHolder[0] : Collections.emptyList();
                 mMain.post(() -> {
+                    if (mDestroyed || isFinishing() || isDestroyed() || gen != mLoadGen) return;
                     mBundle = bundle;
                     mHistory = history;
                     mLoading = false;
@@ -115,12 +186,26 @@ public class ProactiveSettingsActivity extends Activity {
                 });
             } catch (Throwable err) {
                 mMain.post(() -> {
+                    if (mDestroyed || isFinishing() || isDestroyed() || gen != mLoadGen) return;
                     mLoading = false;
                     UiChrome.setIconButtonBusy(mRefreshBtn, false);
-                    mStatusLine.setText(Localize.t(this, "加载失败: ", "Load failed: ") + err.getMessage());
+                    String msg = formatLoadError(err, Localize.isChinese(this));
+                    mStatusLine.setText(msg);
+                    if (mBundle != null) {
+                        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show();
+                    } else {
+                        mBody.removeAllViews();
+                        UiChrome.Palette p = UiChrome.palette(this);
+                        mBody.addView(UiChrome.makeErrorRetryCard(
+                                this,
+                                msg,
+                                Localize.t(this, "重试", "Retry"),
+                                p,
+                                v -> reload()));
+                    }
                 });
             }
-        }).start();
+        }, "RokBotProactiveLoad").start();
     }
 
     private void render() {
@@ -589,6 +674,13 @@ public class ProactiveSettingsActivity extends Activity {
                 mMain.post(() -> Toast.makeText(this, err.getMessage(), Toast.LENGTH_SHORT).show());
             }
         }).start();
+    }
+
+    @Override
+    protected void onDestroy() {
+        mDestroyed = true;
+        mMain.removeCallbacksAndMessages(null);
+        super.onDestroy();
     }
 
     @Override

@@ -569,6 +569,28 @@ describe('Round 7 Host & Protocol Parity', () => {
     const bundle2 = await adminClient.getProactiveSettings();
     const botAfter = bundle2.bots.find((b: any) => b.agentId === bot.id) as any;
     expect(botAfter.state.dailySentCount).toBe(1);
+
+    // Regression: unansweredCount stays accurate even when >25 tool-result entries follow the last user message
+    const tUser = Date.now() - 60_000;
+    server.db.appendTranscriptEntry(bot.id, {
+      kind: 'message',
+      id: 'u-before-tools',
+      role: 'user',
+      content: 'run tools',
+      timestampMs: tUser,
+    });
+    for (let i = 0; i < 30; i += 1) {
+      server.db.appendTranscriptEntry(bot.id, {
+        kind: 'tool-result',
+        id: `tr-${i}`,
+        toolName: 'shell',
+        output: 'ok',
+        timestampMs: tUser + 1000 + i,
+      } as any);
+    }
+    const bundleAfterTools = await adminClient.getProactiveSettings();
+    const botAfterTools = bundleAfterTools.bots.find((b: any) => b.agentId === bot.id) as any;
+    expect(botAfterTools.state.unansweredCount).toBe(1);
   });
 
   it('8. enforces SSRF/DNS-rebinding blocklist, HTML parsing, CAPTCHA filter & validation on /local/link-preview', async () => {

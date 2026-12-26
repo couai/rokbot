@@ -18,7 +18,9 @@ import {
   validateInstaboxBaseUrl,
 } from '../box/instabox.js';
 import { assertNoPersistedApiKey, redactBoxSecrets } from '../box/registry.js';
+import type { ComposioGatewayManager } from '../connectors/composio.js';
 import type { ConnectorsManager } from '../connectors/manager.js';
+import type { OAuthPkceManager } from '../connectors/oauth.js';
 import { handleConnectorRoutes } from '../connectors/routes.js';
 import type { EventBus } from '../events/bus.js';
 import type { CuaRelay } from '../kernel/cua-relay.js';
@@ -36,8 +38,15 @@ import { ProviderPluginManager } from '../kernel/provider-plugins.js';
 import { sanitizeOAuthErrorMessage, type ModelOAuthManager } from '../kernel/oauth-providers.js';
 import type { OAuthQuotaService, QuotaHistoryRange } from '../kernel/oauth-quota.js';
 import type { ModelModality } from '@rokbot/protocol';
+import { classifyModelModality } from '../kernel/model-catalog.js';
+import {
+  createGoogleDecisionProvider,
+  createOpenAiModerationProvider,
+  createRerankDecisionProvider,
+  detectDecisionProviderKind,
+} from '../kernel/providers/index.js';
 import type { ModelRouter } from '../kernel/router.js';
-import type { FetchLike } from '../kernel/providers/types.js';
+import { ProviderError, type FetchLike } from '../kernel/providers/types.js';
 import { isValidCron, type AutomationScheduler } from '../kernel/scheduler.js';
 import type { HostDatabase, UserRole } from '../storage/db.js';
 import { buildUsageOverview, buildUsageReport } from '../storage/usage.js';
@@ -87,6 +96,7 @@ import { HOST_BOOT_ID, HOST_VERSION } from './rpc.js';
 import type { HostUpdatesService } from './updates.js';
 import type { BoxUpdaterService } from '../box/updater.js';
 import type { TailcatNetworkService } from './tailcat.js';
+import { applySkillReviewDecision, mapSkillReviewRow } from './r24-routes.js';
 
 export interface AdminDeps {
   db: HostDatabase;
@@ -102,6 +112,8 @@ export interface AdminDeps {
   boxManager: BoxManager;
   scheduler: AutomationScheduler;
   connectors: ConnectorsManager;
+  oauth?: OAuthPkceManager;
+  composio?: ComposioGatewayManager;
   cuaRelay: CuaRelay;
   updates?: HostUpdatesService;
   boxUpdater?: BoxUpdaterService;
@@ -227,20 +239,47 @@ function mapCanonicalProactiveMode(raw: unknown): 'inherit' | 'off' | 'task_only
   return 'inherit';
 }
 
-function readProactiveBotRow(db: HostDatabase, agentId: string) {
-  const row = db.db.prepare('SELECT * FROM proactive_configs WHERE agent_id = ?').get(agentId) as
-    | Record<string, unknown>
-    | undefined;
+function readProactiveBotRow(
+  db: HostDatabase,
+  agentId: string,
+  opts?: {
+    row?: Record<string, unknown> | null;
+    agent?: ReturnType<HostDatabase['getAgentRecord']>;
+    includeDegradation?: boolean;
+    history?: Array<{ agentId?: string; decision?: string; atMs?: number }>;
+  },
+) {
+  const row =
+    opts && 'row' in opts
+      ? opts.row ?? undefined
+      : (db.db.prepare('SELECT * FROM proactive_configs WHERE agent_id = ?').get(agentId) as
+          | Record<string, unknown>
+          | undefined);
   if (!row) return null;
   const mode = mapCanonicalProactiveMode(row.mode);
   const qhMode =
     row.quiet_hours_mode === 'custom' || row.quiet_hours_mode === 'off' ? row.quiet_hours_mode : 'inherit';
-  const ag = db.getAgentRecord(agentId);
   const cooldownMinutes = Number(row.cooldown_minutes ?? 60);
-  const hasOpenTasks = db.listAgentTasks(agentId).some((t) => t.status === 'in_progress' || t.status === 'for_review');
-  const degradation = ag
-    ? new ProactiveEngine(db).getBotDegradationState(agentId, ag.ownerUserId, cooldownMinutes, 1, Date.now(), hasOpenTasks)
-    : undefined;
+  let degradation: ReturnType<ProactiveEngine['getBotDegradationState']> | undefined;
+  if (opts?.includeDegradation !== false) {
+    const ag = opts && 'agent' in opts ? opts.agent ?? null : db.getAgentRecord(agentId);
+    if (ag) {
+      const hasOpenTasks = db.listAgentTasks(agentId).some((t) => t.status === 'in_progress' || t.status === 'for_review');
+      degradation = new ProactiveEngine(db).getBotDegradationState(
+        agentId,
+        ag.ownerUserId,
+        cooldownMinutes,
+        1,
+        Date.now(),
+        hasOpenTasks,
+        {
+          ...(opts?.history ? { history: opts.history } : {}),
+          agentCreatedAtMs: ag.createdAtMs,
+          configUpdatedAtMs: Number(row.updated_at_ms ?? 0),
+        },
+      );
+    }
+  }
   return {
     agentId,
     enabled: Boolean(row.enabled),
@@ -1812,7 +1851,7 @@ export async function handleAdminApi(
 
   if (sub === '/overview' && method === 'GET') {
     const tz = url.searchParams.get('timeZone') || 'UTC';
-    const agents = deps.db.listAllAgentRecords().map((r) => deps.db.toAgentSummary(r, true));
+    const agents = deps.db.listOwnedAgentRecords(auth.user.id).map((r) => deps.db.toAgentSummary(r, true));
     const usage = buildUsageOverview(
       deps.db,
       auth.user.id,
@@ -1861,7 +1900,7 @@ export async function handleAdminApi(
       deps.db.db.prepare('SELECT COUNT(*) AS c FROM security_audit_logs').get() as { c: number } | undefined
     )?.c ?? 0;
     const skillsCount = (deps.db.db.prepare('SELECT COUNT(*) AS c FROM skills').get() as { c: number } | undefined)?.c ?? 0;
-    const automationsCount = deps.scheduler.listAll().length;
+    const automationsCount = deps.scheduler.listAll(auth.user.id).length;
     const hostSettings = deps.db.getHostSettings(auth.user.id);
     const webhooksCount = (
       deps.db.db.prepare('SELECT COUNT(*) AS c FROM webhooks').get() as { c: number } | undefined
@@ -2018,12 +2057,24 @@ export async function handleAdminApi(
       ...ADMIN_DEFAULT_PROACTIVE_DEFAULTS,
       ...deps.db.getJsonScope<Partial<typeof ADMIN_DEFAULT_PROACTIVE_DEFAULTS>>(defaultsKey, {}),
     };
-    const history = deps.db
-      .getJsonScope<Record<string, unknown>[]>(`proactive_history:${auth.user.id}`, [])
-      .slice(0, 50);
+    const allHistory = deps.db.getJsonScope<Record<string, unknown>[]>(`proactive_history:${auth.user.id}`, []);
+    const history = allHistory.slice(0, 50);
+    const cfgRows = deps.db.db
+      .prepare(
+        `SELECT p.* FROM proactive_configs p
+         INNER JOIN agents a ON a.id = p.agent_id
+         WHERE a.owner_user_id = ?`,
+      )
+      .all(auth.user.id) as Record<string, unknown>[];
+    const cfgByAgent = new Map<string, Record<string, unknown>>();
+    for (const r of cfgRows) cfgByAgent.set(String(r.agent_id), r);
     const botConfigs: Record<string, unknown> = {};
-    for (const ag of deps.db.listAllAgentRecords()) {
-      const cfg = readProactiveBotRow(deps.db, ag.id);
+    for (const ag of deps.db.listOwnedAgentRecords(auth.user.id)) {
+      const cfg = readProactiveBotRow(deps.db, ag.id, {
+        row: cfgByAgent.get(ag.id) ?? null,
+        agent: ag,
+        history: allHistory as Array<{ agentId?: string; decision?: string; atMs?: number }>,
+      });
       if (cfg) botConfigs[ag.id] = cfg;
     }
     sendJson(res, 200, {
@@ -2113,15 +2164,33 @@ export async function handleAdminApi(
       if (incomingRaw.bots && typeof incomingRaw.bots === 'object') {
         for (const [botId, botCfg] of Object.entries(incomingRaw.bots as Record<string, unknown>)) {
           if (!botCfg || typeof botCfg !== 'object') continue;
-          if (!deps.db.getAgentRecord(botId)) continue;
+          const ag = deps.db.getAgentRecord(botId);
+          if (!ag || ag.ownerUserId !== auth.user.id) continue;
           upsertProactiveBotRow(deps.db, botId, botCfg as Record<string, unknown>);
         }
       }
     }
-    const agents = deps.db.listAllAgentRecords();
+    const agents = deps.db.listOwnedAgentRecords(auth.user.id);
+    const cfgRows = deps.db.db
+      .prepare(
+        `SELECT p.* FROM proactive_configs p
+         INNER JOIN agents a ON a.id = p.agent_id
+         WHERE a.owner_user_id = ?`,
+      )
+      .all(auth.user.id) as Record<string, unknown>[];
+    const cfgByAgent = new Map<string, Record<string, unknown>>();
+    for (const r of cfgRows) cfgByAgent.set(String(r.agent_id), r);
+    const allHistory = deps.db.getJsonScope<Array<{ agentId?: string; decision?: string; atMs?: number }>>(
+      `proactive_history:${auth.user.id}`,
+      [],
+    );
     const botsMap: Record<string, Record<string, unknown>> = {};
     for (const ag of agents) {
-      const cfg = readProactiveBotRow(deps.db, ag.id);
+      const cfg = readProactiveBotRow(deps.db, ag.id, {
+        row: cfgByAgent.get(ag.id) ?? null,
+        agent: ag,
+        history: allHistory,
+      });
       if (cfg) botsMap[ag.id] = cfg;
     }
     sendJson(res, 200, { ok: true, defaults, settings: defaults, bots: botsMap });
@@ -2168,17 +2237,24 @@ export async function handleAdminApi(
   if (sub === '/skills' && (method === 'GET' || method === 'POST')) {
     if (method === 'GET') {
       const agentId = url.searchParams.get('agentId');
-      const rows = agentId
-        ? (deps.db.db
-            .prepare('SELECT * FROM skills WHERE agent_id = ? OR agent_id IS NULL ORDER BY updated_at_ms DESC')
-            .all(agentId) as Record<string, unknown>[])
-        : (deps.db.db.prepare('SELECT * FROM skills ORDER BY updated_at_ms DESC').all() as Record<string, unknown>[]);
+      if (agentId) {
+        deps.auth.assertAgentAccess(auth, agentId);
+        const rows = deps.db.db
+          .prepare('SELECT * FROM skills WHERE agent_id = ? OR agent_id IS NULL ORDER BY updated_at_ms DESC')
+          .all(agentId) as Record<string, unknown>[];
+        sendJson(res, 200, { ok: true, skills: rows.map(mapAdminSkillRow) });
+        return true;
+      }
+      const ownedAgentIds = new Set(deps.db.listOwnedAgentRecords(auth.user.id).map((a) => a.id));
+      const rows = (
+        deps.db.db.prepare('SELECT * FROM skills ORDER BY updated_at_ms DESC').all() as Record<string, unknown>[]
+      ).filter((r) => r.agent_id == null || ownedAgentIds.has(String(r.agent_id)));
       sendJson(res, 200, { ok: true, skills: rows.map(mapAdminSkillRow) });
       return true;
     }
     const body = (await readJson(req, 256 * 1024)) as Record<string, unknown>;
     const agentId = typeof body.agentId === 'string' && body.agentId.trim() ? body.agentId.trim() : null;
-    if (agentId && !deps.db.getAgentRecord(agentId)) throw notFound(`agent not found: ${agentId}`);
+    if (agentId) deps.auth.assertAgentAccess(auth, agentId);
     const id = uuid();
     const now = Date.now();
     const name = String(body.name ?? 'Skill').trim() || 'Skill';
@@ -2202,11 +2278,49 @@ export async function handleAdminApi(
     return true;
   }
 
+  if (sub === '/skills/reviews' && method === 'GET') {
+    const agentId = url.searchParams.get('agentId');
+    const status = url.searchParams.get('status');
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+    if (agentId) {
+      clauses.push('sr.agent_id = ?');
+      params.push(agentId);
+    }
+    if (status) {
+      clauses.push('sr.status = ?');
+      params.push(status);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const rows = deps.db.db
+      .prepare(
+        `SELECT sr.*, CASE WHEN sr.skill_id IS NOT NULL AND s.agent_id IS NULL THEN 1 ELSE 0 END AS is_global_skill, g.name AS agent_name
+         FROM skill_reviews sr
+         LEFT JOIN agents g ON g.id = sr.agent_id
+         LEFT JOIN skills s ON s.id = sr.skill_id
+         ${where}
+         ORDER BY sr.created_at_ms DESC LIMIT 200`,
+      )
+      .all(...params) as Record<string, unknown>[];
+    sendJson(res, 200, { ok: true, reviews: rows.map(mapSkillReviewRow) });
+    return true;
+  }
+
+  const adminSkillReviewActionMatch = /^\/skills\/reviews\/([^/]+)\/(approve|reject)$/.exec(sub);
+  if (adminSkillReviewActionMatch && method === 'POST') {
+    const reviewId = decodeURIComponent(adminSkillReviewActionMatch[1]!);
+    const action = adminSkillReviewActionMatch[2] === 'approve' ? 'approved' : 'rejected';
+    const review = applySkillReviewDecision(deps, reviewId, action, auth.user.id, auth.user.role);
+    sendJson(res, 200, { ok: true, review });
+    return true;
+  }
+
   const skillItemMatch = /^\/skills\/([^/]+)$/.exec(sub);
   if (skillItemMatch) {
     const skillId = decodeURIComponent(skillItemMatch[1]!);
     const row = deps.db.db.prepare('SELECT * FROM skills WHERE id = ?').get(skillId) as Record<string, unknown> | undefined;
     if (!row) throw notFound(`skill not found: ${skillId}`);
+    if (row.agent_id != null) deps.auth.assertAgentAccess(auth, String(row.agent_id));
     if (method === 'GET') {
       sendJson(res, 200, { ok: true, skill: mapAdminSkillRow(row) });
       return true;
@@ -2232,7 +2346,7 @@ export async function handleAdminApi(
             : row.agent_id
               ? String(row.agent_id)
               : null;
-      if (nextAgentId && !deps.db.getAgentRecord(nextAgentId)) throw notFound(`agent not found: ${nextAgentId}`);
+      if (nextAgentId) deps.auth.assertAgentAccess(auth, nextAgentId);
       const nextName = typeof body.name === 'string' ? body.name.trim() || String(row.name) : String(row.name);
       const nextDesc = typeof body.description === 'string' ? body.description : String(row.description ?? '');
       const nextContent =
@@ -2280,13 +2394,17 @@ export async function handleAdminApi(
   if (sub === '/automations' && (method === 'GET' || method === 'POST')) {
     if (method === 'GET') {
       const agentId = url.searchParams.get('agentId');
-      const automations = agentId ? deps.scheduler.listForAgent(agentId) : deps.scheduler.listAll();
-      sendJson(res, 200, { ok: true, automations });
+      if (agentId) {
+        deps.auth.assertAgentAccess(auth, agentId);
+        sendJson(res, 200, { ok: true, automations: deps.scheduler.listForAgent(agentId) });
+        return true;
+      }
+      sendJson(res, 200, { ok: true, automations: deps.scheduler.listAll(auth.user.id) });
       return true;
     }
     const body = (await readJson(req, 64 * 1024)) as Record<string, unknown>;
     const agentId = String(body.agentId ?? 'main').trim() || 'main';
-    if (!deps.db.getAgentRecord(agentId)) throw notFound(`agent not found: ${agentId}`);
+    deps.auth.assertAgentAccess(auth, agentId);
     const name = String(body.name ?? '').trim() || 'Routine';
     const rawSchedule =
       body.schedule && typeof body.schedule === 'object' && !Array.isArray(body.schedule)
@@ -2350,6 +2468,7 @@ export async function handleAdminApi(
       | { agent_id: string }
       | undefined;
     if (!autoRow) throw notFound(`automation not found: ${autoId}`);
+    deps.auth.assertAgentAccess(auth, autoRow.agent_id);
     if (autoSub === '/runs' && method === 'GET') {
       sendJson(
         res,
@@ -2466,9 +2585,10 @@ export async function handleAdminApi(
     const body = (await readJson(req, 512 * 1024)) as Record<string, unknown>;
     const updated = deps.router.updateConfig(body, Boolean(body.migrateLegacyRouting));
     const reloaded = deps.hotReloadConfig?.('models');
+    const omitCatalog = url.searchParams.get('omitCatalog') === '1';
     sendJson(res, 200, {
       ...updated,
-      syncedCatalogs: deps.router.getSyncedCatalogV2(),
+      ...(!omitCatalog ? { syncedCatalogs: deps.router.getSyncedCatalogV2() } : {}),
       pid: reloaded?.pid ?? process.pid,
       uptimeSec: reloaded?.uptimeSec ?? Math.round(process.uptime()),
     });
@@ -2611,10 +2731,14 @@ export async function handleAdminApi(
       ? deps.db.getModelConfigRow().config.providers.find((p) => p.id === providerId)
       : undefined;
     const apiKey =
-      (typeof body.apiKey === 'string' && body.apiKey.trim() ? body.apiKey.trim() : '') ||
-      storedProv?.apiKey ||
+      (typeof body.apiKey === 'string' && body.apiKey.trim() ? body.apiKey.trim().replace(/^bearer\s+/i, '').trim() : '') ||
+      (storedProv ? resolveActiveProviderCredentials(storedProv).apiKey : '') ||
       '';
     const extraHeaders: Record<string, string> = {};
+    if (cleanBase.toLowerCase().includes('openrouter.ai')) {
+      extraHeaders['HTTP-Referer'] = 'https://rokbot.dev';
+      extraHeaders['X-Title'] = 'RokBot';
+    }
     if (body.headers && typeof body.headers === 'object' && !Array.isArray(body.headers)) {
       for (const [hk, hv] of Object.entries(body.headers as Record<string, unknown>)) {
         const k = hk.trim();
@@ -2699,7 +2823,7 @@ export async function handleAdminApi(
         `${baseNoV1}/v1/messages`,
         {
           'anthropic-version': '2023-06-01',
-          ...(apiKey ? { 'x-api-key': apiKey } : {}),
+          ...(apiKey ? { 'x-api-key': apiKey, ...(cleanBase.toLowerCase().includes('openrouter.ai') ? { Authorization: `Bearer ${apiKey}` } : {}) } : {}),
         },
         { model: probeModel, max_tokens: 1, messages: [{ role: 'user', content: 'hi' }] },
       ),
@@ -2734,15 +2858,26 @@ export async function handleAdminApi(
       ? deps.db.getModelConfigRow().config.providers.find((p) => p.id === providerId)
       : undefined;
     const apiKey =
-      (typeof body.apiKey === 'string' && body.apiKey.trim() ? body.apiKey.trim() : '') ||
-      storedProv?.apiKey ||
+      (typeof body.apiKey === 'string' && body.apiKey.trim() ? body.apiKey.trim().replace(/^bearer\s+/i, '').trim() : '') ||
+      (storedProv ? resolveActiveProviderCredentials(storedProv).apiKey : '') ||
       '';
     const extraHeaders: Record<string, string> = {};
+    if (cleanBase.toLowerCase().includes('openrouter.ai')) {
+      extraHeaders['HTTP-Referer'] = 'https://rokbot.dev';
+      extraHeaders['X-Title'] = 'RokBot';
+    }
     if (body.headers && typeof body.headers === 'object' && !Array.isArray(body.headers)) {
       for (const [hk, hv] of Object.entries(body.headers as Record<string, unknown>)) {
         const k = hk.trim();
         const v = String(hv ?? '').trim();
         if (k && v && !/[\r\n]/.test(k) && !/[\r\n]/.test(v)) extraHeaders[k] = v;
+      }
+    }
+    const mergedExtraEndpoints: Record<string, string> = { ...(storedProv?.extraEndpoints ?? {}) };
+    if (body.extraEndpoints && typeof body.extraEndpoints === 'object' && !Array.isArray(body.extraEndpoints)) {
+      for (const [ek, ev] of Object.entries(body.extraEndpoints as Record<string, unknown>)) {
+        const v = typeof ev === 'string' ? ev.trim() : '';
+        if (v) mergedExtraEndpoints[ek] = v;
       }
     }
     const rawModels = Array.isArray(body.models) ? body.models.map((m) => String(m ?? '').trim()).filter(Boolean) : [];
@@ -2751,6 +2886,69 @@ export async function handleAdminApi(
 
     const testOne = async (model: string) => {
       const t0 = Date.now();
+      const decisionKind = detectDecisionProviderKind(
+        {
+          apiFormat,
+          baseUrl: cleanBase,
+          oauthProviderId: storedProv?.oauthProviderId,
+          extraEndpoints: mergedExtraEndpoints,
+        },
+        model,
+      );
+      if (decisionKind !== 'chat-classifier' || classifyModelModality(model) === 'decision') {
+        if (decisionKind === 'google-decision' || decisionKind === 'openai-moderation' || decisionKind === 'rerank') {
+          const epOverride = mergedExtraEndpoints.decision;
+          const decisionProv =
+            decisionKind === 'google-decision'
+              ? createGoogleDecisionProvider(
+                  {
+                    id: providerId || 'inline-test',
+                    model,
+                    baseUrl: cleanBase,
+                    ...(apiKey ? { apiKey } : {}),
+                    ...(Object.keys(extraHeaders).length > 0 ? { headers: extraHeaders } : {}),
+                    ...(epOverride ? { endpointUrl: epOverride } : {}),
+                  },
+                  fetchFn,
+                )
+              : decisionKind === 'openai-moderation'
+                ? createOpenAiModerationProvider(
+                    {
+                      id: providerId || 'inline-test',
+                      model,
+                      baseUrl: cleanBase,
+                      ...(apiKey ? { apiKey } : {}),
+                      ...(Object.keys(extraHeaders).length > 0 ? { headers: extraHeaders } : {}),
+                      ...(epOverride ? { endpointUrl: epOverride } : {}),
+                    },
+                    fetchFn,
+                  )
+                : createRerankDecisionProvider(
+                    {
+                      id: providerId || 'inline-test',
+                      model,
+                      baseUrl: cleanBase,
+                      ...(apiKey ? { apiKey } : {}),
+                      ...(Object.keys(extraHeaders).length > 0 ? { headers: extraHeaders } : {}),
+                      ...(epOverride ? { endpointUrl: epOverride } : {}),
+                    },
+                    fetchFn,
+                  );
+          try {
+            await decisionProv.decide({
+              instruction: 'Connectivity check. Reply OK.',
+              input: 'Health check ping',
+              candidates: ['OK', 'FAIL'],
+              timeoutMs: 12_000,
+            });
+            return { model, ok: true, status: 200, latencyMs: Date.now() - t0 };
+          } catch (err) {
+            const st = err instanceof ProviderError && err.status !== null ? err.status : 0;
+            const msg = (err instanceof Error ? err.message : String(err)).replace(/\s+/g, ' ').trim().slice(0, 140);
+            return { model, ok: false, status: st, latencyMs: Date.now() - t0, error: msg || 'Decision check failed' };
+          }
+        }
+      }
       let targetUrl = `${cleanBase}/chat/completions`;
       let headers: Record<string, string> = { 'Content-Type': 'application/json', ...extraHeaders };
       let payload: unknown = { model, messages: [{ role: 'user', content: 'hi' }], max_tokens: 1, stream: false };
@@ -2761,7 +2959,12 @@ export async function handleAdminApi(
       } else if (apiFormat === 'anthropic') {
         targetUrl = `${baseNoV1}/v1/messages`;
         headers['anthropic-version'] = '2023-06-01';
-        if (apiKey) headers['x-api-key'] = apiKey;
+        if (apiKey) {
+          headers['x-api-key'] = apiKey;
+          if (cleanBase.toLowerCase().includes('openrouter.ai')) {
+            headers.Authorization = `Bearer ${apiKey}`;
+          }
+        }
         payload = { model, max_tokens: 1, messages: [{ role: 'user', content: 'hi' }] };
       } else if (apiKey) {
         headers.Authorization = `Bearer ${apiKey}`;
@@ -2918,6 +3121,10 @@ export async function handleAdminApi(
       sendJson(res, 200, { ok: false, error: '未配置 API Key，无法查询余额' });
       return true;
     }
+    if (/^https?:\/\//i.test(apiKey)) {
+      sendJson(res, 200, { ok: false, error: '当前 API Key 误填为网址，请点击编辑替换为有效密钥 (sk-or-v1-...)' });
+      return true;
+    }
     const cleanBase = provider.baseUrl.replace(/\/+$/, '');
     const creditsUrl = cleanBase.includes('openrouter.ai')
       ? `${getOriginOrCleanBase(cleanBase)}/api/v1/credits`
@@ -2933,8 +3140,22 @@ export async function handleAdminApi(
         signal: AbortSignal.timeout(8_000),
       });
       if (!r.ok) {
-        const txt = (await r.text().catch(() => '')).slice(0, 160);
-        sendJson(res, 200, { ok: false, status: r.status, error: txt || `HTTP ${r.status}` });
+        const rawTxt = await r.text().catch(() => '');
+        let errMsg = '';
+        if (rawTxt) {
+          try {
+            const parsedErr = JSON.parse(rawTxt) as { error?: { message?: unknown } | string; message?: unknown };
+            if (typeof parsedErr?.error === 'string') errMsg = parsedErr.error;
+            else if (parsedErr?.error && typeof parsedErr.error === 'object' && typeof parsedErr.error.message === 'string') {
+              errMsg = parsedErr.error.message;
+            } else if (typeof parsedErr?.message === 'string') {
+              errMsg = parsedErr.message;
+            }
+          } catch {
+            // fallback to plain snippet
+          }
+        }
+        sendJson(res, 200, { ok: false, status: r.status, error: (errMsg || rawTxt.slice(0, 160) || `HTTP ${r.status}`).slice(0, 200) });
         return true;
       }
       const j = (await r.json()) as {
@@ -2961,11 +3182,11 @@ export async function handleAdminApi(
   if (provApplyDefaultMatch && method === 'POST') {
     const providerId = decodeURIComponent(provApplyDefaultMatch[1]!);
     const body = (await readJson(req, 64 * 1024)) as Record<string, unknown>;
-    const target = String(body.target ?? '').trim() as 'chat' | 'image' | 'video' | 'stt' | 'tts' | 'realtime';
+    const target = String(body.target ?? '').trim() as 'chat' | 'decision' | 'image' | 'video' | 'stt' | 'tts' | 'realtime';
     const model = String(body.model ?? '').trim();
     const displayName = typeof body.displayName === 'string' && body.displayName.trim() ? body.displayName.trim() : model;
     const voice = typeof body.voice === 'string' && body.voice.trim() ? body.voice.trim() : undefined;
-    if (!['chat', 'image', 'video', 'stt', 'tts', 'realtime'].includes(target)) {
+    if (!['chat', 'decision', 'image', 'video', 'stt', 'tts', 'realtime'].includes(target)) {
       throw badRequest(`invalid target: ${target}`);
     }
     if (!model) throw badRequest('model is required');
@@ -3012,6 +3233,56 @@ export async function handleAdminApi(
         model,
         profileId,
         config: modelResp.config,
+        pid: reloaded?.pid ?? process.pid,
+      });
+      return true;
+    }
+
+    if (target === 'decision') {
+      let profileId = '';
+      const synced = deps.router.getSyncedCatalogV2()[providerId]?.models ?? [];
+      const meta = synced.find((m) => m.id === model);
+      deps.router.addCustomCatalogModel(providerId, {
+        model,
+        modality: 'decision',
+        displayName: meta?.displayName || displayName,
+        enableProfile: false,
+      });
+      deps.db.mutateModelConfig((cfg) => {
+        let prof = cfg.profiles.find((pr) => pr.providerId === providerId && pr.model === model);
+        if (!prof) {
+          const ctx = meta?.contextWindowTokens ?? 128_000;
+          prof = {
+            id: `prof-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+            name: `${provider.name} · ${meta?.displayName || displayName}`,
+            providerId,
+            model,
+            efforts: ['default', 'low', 'medium', 'high'],
+            contextWindowTokens: ctx,
+            summaryThresholdTokens: Math.round(ctx * 0.75),
+          };
+          cfg.profiles.push(prof);
+        }
+        profileId = prof.id;
+        cfg.scenarioRoutes = {
+          ...(cfg.scenarioRoutes ?? {}),
+          decisionGate: {
+            profileId: prof.id,
+            effort: cfg.scenarioRoutes?.decisionGate?.effort ?? 'default',
+          },
+        };
+        return { config: cfg };
+      });
+      const reloaded = deps.hotReloadConfig?.('models');
+      const modelResp = deps.router.getPublicResponse(true);
+      sendJson(res, 200, {
+        ok: true,
+        target: 'decision',
+        providerId,
+        model,
+        profileId,
+        config: modelResp.config,
+        syncedCatalogs: deps.router.getSyncedCatalogV2(),
         pid: reloaded?.pid ?? process.pid,
       });
       return true;
@@ -3127,7 +3398,8 @@ export async function handleAdminApi(
       body.modality === 'tts' ||
       body.modality === 'realtime' ||
       body.modality === 'embedding' ||
-      body.modality === 'video'
+      body.modality === 'video' ||
+      body.modality === 'decision'
         ? (body.modality as ModelModality)
         : undefined;
     const resAdd = deps.router.addCustomCatalogModel(providerId, {
@@ -4024,14 +4296,21 @@ export async function handleAdminApi(
 
   if (sub === '/connectors' || sub.startsWith('/connectors/')) {
     const connSub = sub.slice('/connectors'.length);
-    const handled = await handleConnectorRoutes(req, res, url, connSub, deps.connectors, deps.cuaRelay);
+    const handled = await handleConnectorRoutes(req, res, url, connSub, deps.connectors, deps.cuaRelay, {
+      oauth: deps.oauth,
+      composio: deps.composio,
+      bus: deps.bus,
+      userId: auth.user.id,
+      role: auth.user.role,
+      origin: deps.origin,
+    });
     if (handled) return true;
   }
 
   const agentPermMatch = /^\/agents\/([^/]+)\/tool-permissions$/.exec(sub);
   if (agentPermMatch) {
     const agentId = decodeURIComponent(agentPermMatch[1]!);
-    if (!deps.db.getAgentRecord(agentId)) throw notFound(`agent not found: ${agentId}`);
+    deps.auth.assertAgentAccess(auth, agentId);
     if (method === 'GET') {
       sendJson(res, 200, deps.connectors.getBotToolPermissions(agentId));
       return true;
@@ -5667,6 +5946,7 @@ export async function handleAdminApi(
   const botBoxMatch = /^\/(?:bots|agents)\/([^/]+)\/box$/.exec(sub);
   if (botBoxMatch) {
     const botId = decodeURIComponent(botBoxMatch[1]!);
+    deps.auth.assertAgentAccess(auth, botId);
     if (method === 'GET') {
       sendJson(res, 200, {
         ok: true,
@@ -5753,9 +6033,12 @@ export async function handleAdminApi(
   }
 
   if (sub === '/webhooks' && method === 'GET') {
-    const rows = deps.db.db
-      .prepare('SELECT id, agent_id, automation_id, name, direction, target_url, events_json, enabled, last_delivery_at_ms, last_status, created_at_ms FROM webhooks ORDER BY created_at_ms DESC')
-      .all();
+    const ownedAgentIds = new Set(deps.db.listOwnedAgentRecords(auth.user.id).map((a) => a.id));
+    const rows = (
+      deps.db.db
+        .prepare('SELECT id, agent_id, automation_id, name, direction, target_url, events_json, enabled, last_delivery_at_ms, last_status, created_at_ms FROM webhooks ORDER BY created_at_ms DESC')
+        .all() as Record<string, unknown>[]
+    ).filter((w) => w.agent_id == null || ownedAgentIds.has(String(w.agent_id)));
     sendJson(res, 200, { ok: true, webhooks: rows });
     return true;
   }
@@ -5767,6 +6050,7 @@ export async function handleAdminApi(
     const name = String(body.name ?? 'Webhook');
     const targetUrl = String(body.targetUrl ?? '');
     const agentId = typeof body.agentId === 'string' && body.agentId ? body.agentId : null;
+    if (agentId) deps.auth.assertAgentAccess(auth, agentId);
     const direction =
       body.direction === 'outbound' || body.direction === 'inbound' || body.direction === 'both'
         ? body.direction
@@ -5786,8 +6070,11 @@ export async function handleAdminApi(
   const webhookLogsMatch = /^\/webhooks\/([^/]+)\/logs$/.exec(sub);
   if (webhookLogsMatch && method === 'GET') {
     const webhookId = decodeURIComponent(webhookLogsMatch[1]!);
-    const hook = deps.db.db.prepare('SELECT id FROM webhooks WHERE id = ?').get(webhookId);
+    const hook = deps.db.db.prepare('SELECT id, agent_id FROM webhooks WHERE id = ?').get(webhookId) as
+      | { id: string; agent_id?: string | null }
+      | undefined;
     if (!hook) throw notFound(`webhook not found: ${webhookId}`);
+    if (hook.agent_id != null) deps.auth.assertAgentAccess(auth, String(hook.agent_id));
     const rows = deps.db.db
       .prepare('SELECT * FROM webhook_deliveries WHERE webhook_id = ? ORDER BY received_at_ms DESC LIMIT 100')
       .all(webhookId) as Record<string, unknown>[];
@@ -5816,6 +6103,7 @@ export async function handleAdminApi(
       | Record<string, unknown>
       | undefined;
     if (!hook) throw notFound(`webhook not found: ${webhookId}`);
+    if (hook.agent_id != null) deps.auth.assertAgentAccess(auth, String(hook.agent_id));
     if (hook.target_url) {
       const hookOwnerId = hook.owner_user_id
         ? String(hook.owner_user_id)
@@ -5861,6 +6149,7 @@ export async function handleAdminApi(
       const body = (await readJson(req, 32 * 1024)) as Record<string, unknown>;
       const cur = deps.db.db.prepare('SELECT * FROM webhooks WHERE id = ?').get(webhookId) as Record<string, unknown> | undefined;
       if (!cur) throw notFound(`webhook not found: ${webhookId}`);
+      if (cur.agent_id != null) deps.auth.assertAgentAccess(auth, String(cur.agent_id));
       deps.db.db
         .prepare('UPDATE webhooks SET name = ?, target_url = ?, enabled = ? WHERE id = ?')
         .run(
@@ -5873,8 +6162,12 @@ export async function handleAdminApi(
       return true;
     }
     if (method === 'DELETE') {
-      const resDel = deps.db.db.prepare('DELETE FROM webhooks WHERE id = ?').run(webhookId);
-      if (resDel.changes === 0) throw notFound(`webhook not found: ${webhookId}`);
+      const cur = deps.db.db.prepare('SELECT id, agent_id FROM webhooks WHERE id = ?').get(webhookId) as
+        | { id: string; agent_id?: string | null }
+        | undefined;
+      if (!cur) throw notFound(`webhook not found: ${webhookId}`);
+      if (cur.agent_id != null) deps.auth.assertAgentAccess(auth, String(cur.agent_id));
+      deps.db.db.prepare('DELETE FROM webhooks WHERE id = ?').run(webhookId);
       sendJson(res, 200, { ok: true, id: webhookId });
       return true;
     }
@@ -6015,7 +6308,7 @@ export async function handleAdminApi(
   }
 
   if (sub === '/agents' && method === 'GET') {
-    const recs = deps.db.listAllAgentRecords();
+    const recs = deps.db.listOwnedAgentRecords(auth.user.id);
     sendJson(res, 200, { ok: true, agents: recs.map((r) => deps.db.toAgentSummary(r, true)) });
     return true;
   }
@@ -6023,8 +6316,7 @@ export async function handleAdminApi(
   const adminVncTicketMatch = /^\/agents\/([^/]+)\/vnc-ticket$/.exec(sub);
   if (adminVncTicketMatch && method === 'POST') {
     const agentId = decodeURIComponent(adminVncTicketMatch[1]!);
-    const ag = deps.db.getAgentRecord(agentId);
-    if (!ag) throw notFound(`agent not found: ${agentId}`);
+    const ag = deps.auth.assertAgentAccess(auth, agentId);
     const body = (await readJson(req, 16 * 1024).catch(() => ({}))) as Record<string, unknown>;
     const slot: 'desktop' | 'fork' = body.slot === 'fork' ? 'fork' : 'desktop';
     const boxRow = deps.db.db.prepare('SELECT vnc_token FROM boxes WHERE agent_id = ?').get(agentId) as

@@ -1,4 +1,5 @@
 import type { HostDatabase } from '../storage/db.js';
+import type { DecisionProvider } from './providers/decision.js';
 
 /**
  * Persona-Adaptive Proactive Outreach Engine (Silence-First).
@@ -242,14 +243,72 @@ function parseClockMinutes(raw: unknown, fallbackMinutes: number): number {
   return hh * 60 + mm;
 }
 
+export interface ProactiveDecisionGateContext {
+  agentId: string;
+  userId: string;
+  botName: string;
+  archetype: ProactiveArchetype;
+  recentTranscript: string[];
+  openTasks: Array<{ key: string; status: string; title: string }>;
+  unansweredCount: number;
+  idleMinutes: number;
+}
+
+export type ProactiveDecisionGate = (
+  ctx: ProactiveDecisionGateContext,
+) => Promise<'NOTIFY' | 'SILENT' | null>;
+
+/**
+ * Fail-safe proactive outreach pre-gate: decides whether waking a full LLM check-in turn
+ * is worth disturbing the user (`NOTIFY`) or should stay quiet (`SILENT`).
+ * Moderation-only models are skipped and errors fail open (`null`).
+ */
+export async function evaluateProactiveDecisionGate(
+  provider: DecisionProvider,
+  ctx: ProactiveDecisionGateContext,
+  opts?: { timeoutMs?: number; signal?: AbortSignal },
+): Promise<{ decision: 'NOTIFY' | 'SILENT' | null; latencyMs?: number }> {
+  if (provider.kind === 'openai-moderation') {
+    return { decision: null };
+  }
+  const tasksText = ctx.openTasks.length
+    ? ctx.openTasks
+        .slice(0, 6)
+        .map((t) => `- [${t.status}] ${t.title}`)
+        .join('\n')
+    : 'none';
+  const transcriptText = ctx.recentTranscript.length
+    ? ctx.recentTranscript.slice(-6).join('\n').slice(0, 1200)
+    : 'none';
+  try {
+    const res = await provider.decide({
+      instruction:
+        'Decide whether this bot should proactively check in with the user right now (NOTIFY) or stay silent (SILENT). Choose SILENT if there are no meaningful open tasks, unanswered count is high, or checking in would feel spammy. Choose NOTIFY only when a timely check-in adds real value. Reply with exactly one label.',
+      input: `Bot: ${ctx.botName} (${ctx.archetype})\nIdle minutes: ${Math.round(ctx.idleMinutes)}\nUnanswered proactive count: ${ctx.unansweredCount}\nOpen tasks:\n${tasksText}\nRecent transcript:\n${transcriptText}`,
+      candidates: ['NOTIFY', 'SILENT'],
+      timeoutMs: opts?.timeoutMs ?? 2500,
+      signal: opts?.signal,
+    });
+    const decision = res.label === 'NOTIFY' || res.label === 'SILENT' ? res.label : null;
+    return { decision, latencyMs: res.latencyMs };
+  } catch {
+    return { decision: null };
+  }
+}
+
 export class ProactiveEngine {
   private timer: ReturnType<typeof setInterval> | null = null;
   private onTrigger: ((agentId: string, userId: string, promptHint: string) => Promise<void>) | null = null;
+  private decisionGate?: ProactiveDecisionGate;
 
   constructor(private readonly db: HostDatabase) {}
 
   setTriggerHandler(fn: (agentId: string, userId: string, promptHint: string) => Promise<void>): void {
     this.onTrigger = fn;
+  }
+
+  setDecisionGate(fn?: ProactiveDecisionGate): void {
+    this.decisionGate = fn;
   }
 
   start(pollIntervalMs = 60_000): void {
@@ -324,18 +383,26 @@ export class ProactiveEngine {
   }
 
   getLastUserInteractionAtMs(agentId: string): number {
-    const row = this.db.db
-      .prepare(
-        `SELECT MAX(timestamp_ms) AS ts FROM transcript_entries
-         WHERE agent_id = ? AND branched = 0
-           AND (
-             (kind = 'message' AND payload_json LIKE '%"role":"user"%')
-             OR kind = 'user-attachment'
-             OR kind = 'voice-call'
-           )`,
-      )
-      .get(agentId) as { ts?: number | null } | undefined;
-    return typeof row?.ts === 'number' && Number.isFinite(row.ts) ? row.ts : 0;
+    const readTs = (sql: string): number => {
+      const row = this.db.db.prepare(sql).get(agentId) as { ts?: number | null } | undefined;
+      return typeof row?.ts === 'number' && Number.isFinite(row.ts) ? row.ts : 0;
+    };
+    const msgTs = readTs(
+      `SELECT timestamp_ms AS ts FROM transcript_entries
+       WHERE agent_id = ? AND branched = 0 AND kind = 'message' AND payload_json LIKE '%"role":"user"%'
+       ORDER BY seq DESC LIMIT 1`,
+    );
+    const attTs = readTs(
+      `SELECT timestamp_ms AS ts FROM transcript_entries
+       WHERE agent_id = ? AND branched = 0 AND kind = 'user-attachment'
+       ORDER BY seq DESC LIMIT 1`,
+    );
+    const voiceTs = readTs(
+      `SELECT timestamp_ms AS ts FROM transcript_entries
+       WHERE agent_id = ? AND branched = 0 AND kind = 'voice-call'
+       ORDER BY seq DESC LIMIT 1`,
+    );
+    return Math.max(msgTs, attTs, voiceTs);
   }
 
   getBotDegradationState(
@@ -345,24 +412,41 @@ export class ProactiveEngine {
     cadenceFactor = 1,
     nowMs = Date.now(),
     hasOpenTasks = false,
+    preloaded?: {
+      history?: Array<{ agentId?: string; decision?: string; atMs?: number }>;
+      agentCreatedAtMs?: number;
+      configUpdatedAtMs?: number;
+    },
   ): ProactiveDegradationState {
     const lastUserInteractionAtMs = this.getLastUserInteractionAtMs(agentId);
-    const history = this.db.getJsonScope<Array<{ agentId?: string; decision?: string; atMs?: number }>>(
-      `proactive_history:${ownerUserId}`,
-      [],
-    );
+    const history =
+      preloaded?.history ??
+      this.db.getJsonScope<Array<{ agentId?: string; decision?: string; atMs?: number }>>(
+        `proactive_history:${ownerUserId}`,
+        [],
+      );
     const unansweredCount = history.filter(
       (h) => h.agentId === agentId && h.decision === 'sent' && Number(h.atMs ?? 0) > lastUserInteractionAtMs,
     ).length;
 
-    const ag = this.db.getAgentRecord(agentId);
-    const cfgRow = this.db.db
-      .prepare('SELECT updated_at_ms FROM proactive_configs WHERE agent_id = ?')
-      .get(agentId) as { updated_at_ms?: number } | undefined;
+    const agentCreatedAtMs =
+      preloaded?.agentCreatedAtMs !== undefined
+        ? preloaded.agentCreatedAtMs
+        : (this.db.getAgentRecord(agentId)?.createdAtMs ?? nowMs);
+    const cfgUpdatedAtMs =
+      preloaded?.configUpdatedAtMs !== undefined
+        ? preloaded.configUpdatedAtMs
+        : Number(
+            (
+              this.db.db
+                .prepare('SELECT updated_at_ms FROM proactive_configs WHERE agent_id = ?')
+                .get(agentId) as { updated_at_ms?: number } | undefined
+            )?.updated_at_ms ?? 0,
+          );
     const referenceTs =
       lastUserInteractionAtMs > 0
         ? lastUserInteractionAtMs
-        : Math.max(ag?.createdAtMs ?? nowMs, Number(cfgRow?.updated_at_ms ?? 0));
+        : Math.max(agentCreatedAtMs, cfgUpdatedAtMs);
     const daysSinceUserInteraction = Math.max(0, (nowMs - referenceTs) / 86_400_000);
     const baseEffective = Math.max(5, Math.round(baseCooldownMin * cadenceFactor));
 
@@ -416,6 +500,26 @@ export class ProactiveEngine {
       .prepare('SELECT * FROM proactive_configs WHERE enabled = 1')
       .all() as Array<Record<string, unknown>>;
     let triggered = 0;
+    const historyByOwner = new Map<string, Array<{ agentId?: string; decision?: string; atMs?: number; [k: string]: unknown }>>();
+    const getOwnerHistory = (ownerUserId: string) => {
+      let cached = historyByOwner.get(ownerUserId);
+      if (!cached) {
+        cached = this.db.getJsonScope<Array<{ agentId?: string; decision?: string; atMs?: number; [k: string]: unknown }>>(
+          `proactive_history:${ownerUserId}`,
+          [],
+        );
+        historyByOwner.set(ownerUserId, cached);
+      }
+      return cached;
+    };
+    const recordOwnerHistory = (
+      ownerUserId: string,
+      entry: { agentId: string; decision: string; archetype: string; atMs: number; unansweredCount?: number },
+    ) => {
+      const next = [...getOwnerHistory(ownerUserId), entry].slice(-100);
+      historyByOwner.set(ownerUserId, next);
+      this.db.setJsonScope(`proactive_history:${ownerUserId}`, next);
+    };
 
     for (const r of rows) {
       const agentId = String(r.agent_id);
@@ -456,6 +560,7 @@ export class ProactiveEngine {
         notes: t.notes,
       }));
       const hasOpenTasks = openTasks.some((t) => t.status === 'in_progress' || t.status === 'for_review');
+      const ownerHistory = getOwnerHistory(ag.ownerUserId);
 
       const baseCooldownMin = Math.max(5, Number(r.cooldown_minutes ?? 60));
       const baseEffectiveCooldownMin = Math.max(5, Math.round(baseCooldownMin * persona.cadenceFactor));
@@ -476,18 +581,19 @@ export class ProactiveEngine {
               persona.cadenceFactor,
               nowMs,
               hasOpenTasks,
+              {
+                history: ownerHistory,
+                agentCreatedAtMs: ag.createdAtMs,
+                configUpdatedAtMs: Number(r.updated_at_ms ?? 0),
+              },
             );
 
       if (degradation.tier === 'dormant') {
-        const history = this.db.getJsonScope<Array<{ agentId?: string; decision?: string; atMs?: number }>>(
-          `proactive_history:${ag.ownerUserId}`,
-          [],
-        );
-        const recentDormant = [...history]
+        const recentDormant = [...ownerHistory]
           .reverse()
           .find((h) => h.agentId === agentId && h.decision === 'skipped_dormant');
         if (!recentDormant || nowMs - Number(recentDormant.atMs ?? 0) >= 24 * 60 * 60_000) {
-          this.recordHistory(ag.ownerUserId, {
+          recordOwnerHistory(ag.ownerUserId, {
             agentId,
             decision: 'skipped_dormant',
             archetype: persona.archetype,
@@ -505,15 +611,11 @@ export class ProactiveEngine {
       if (maxDaily > 0) {
         const startOfDay = new Date(nowMs);
         startOfDay.setHours(0, 0, 0, 0);
-        const history = this.db.getJsonScope<Array<{ agentId?: string; decision?: string; atMs?: number }>>(
-          `proactive_history:${ag.ownerUserId}`,
-          [],
-        );
-        const todaySent = history.filter(
+        const todaySent = ownerHistory.filter(
           (h) => h.agentId === agentId && h.decision === 'sent' && Number(h.atMs ?? 0) >= startOfDay.getTime(),
         ).length;
         if (todaySent >= maxDaily) {
-          this.recordHistory(ag.ownerUserId, { agentId, decision: 'skipped_daily_cap', archetype: persona.archetype, atMs: nowMs });
+          recordOwnerHistory(ag.ownerUserId, { agentId, decision: 'skipped_daily_cap', archetype: persona.archetype, atMs: nowMs });
           continue;
         }
       }
@@ -530,7 +632,7 @@ export class ProactiveEngine {
               }
             : undefined;
         if (this.isInQuietHours(ag.ownerUserId, nowMs, tz, overrideWindow)) {
-          this.recordHistory(ag.ownerUserId, { agentId, decision: 'skipped_quiet', archetype: persona.archetype, atMs: nowMs });
+          recordOwnerHistory(ag.ownerUserId, { agentId, decision: 'skipped_quiet', archetype: persona.archetype, atMs: nowMs });
           continue;
         }
       }
@@ -556,8 +658,36 @@ export class ProactiveEngine {
         unansweredCount: degradation.unansweredCount,
       });
 
+      if (this.decisionGate) {
+        let gateDecision: 'NOTIFY' | 'SILENT' | null = null;
+        try {
+          gateDecision = await this.decisionGate({
+            agentId,
+            userId: ag.ownerUserId,
+            botName: ag.name,
+            archetype: persona.archetype,
+            recentTranscript,
+            openTasks: openTasks.map((t) => ({ key: t.key, status: t.status, title: t.title })),
+            unansweredCount: degradation.unansweredCount,
+            idleMinutes,
+          });
+        } catch {
+          gateDecision = null;
+        }
+        if (gateDecision === 'SILENT') {
+          this.recordHistory(ag.ownerUserId, {
+            agentId,
+            decision: 'skipped_decision_gate',
+            archetype: persona.archetype,
+            atMs: nowMs,
+            unansweredCount: degradation.unansweredCount,
+          });
+          continue;
+        }
+      }
+
       this.db.db.prepare('UPDATE proactive_configs SET last_sent_at_ms = ? WHERE agent_id = ?').run(nowMs, agentId);
-      this.recordHistory(ag.ownerUserId, { agentId, decision: 'sent', archetype: persona.archetype, atMs: nowMs });
+      recordOwnerHistory(ag.ownerUserId, { agentId, decision: 'sent', archetype: persona.archetype, atMs: nowMs });
       try {
         await this.onTrigger(agentId, ag.ownerUserId, prompt);
         triggered += 1;

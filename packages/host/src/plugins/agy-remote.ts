@@ -689,6 +689,34 @@ export function buildAgyMountShimScript(
 
   // Seed default language cookie and sync RokBot theme/lang query params + live postMessage updates
   var INIT_MACHINE = ${safeMachine};
+  var inIframe = false;
+  try { inIframe = window.self !== window.top; } catch (e) { inIframe = true; }
+  var isSecureOrLoopback =
+    location.protocol === 'https:' ||
+    location.hostname === '127.0.0.1' ||
+    location.hostname === 'localhost' ||
+    location.hostname === '[::1]';
+  var upgradeIframeCookie = function (raw) {
+    if (!inIframe || !isSecureOrLoopback || typeof raw !== 'string') return raw;
+    var s = raw.replace(/;\\s*SameSite=[^;]*/gi, '');
+    s += '; SameSite=None';
+    if (!/;\\s*Secure\\b/i.test(s)) s += '; Secure';
+    return s;
+  };
+  var cookieSameSite = (inIframe && isSecureOrLoopback) ? '; SameSite=None; Secure' : '; SameSite=Lax';
+  if (inIframe && isSecureOrLoopback) {
+    try {
+      var cookieDesc = Object.getOwnPropertyDescriptor(Document.prototype, 'cookie');
+      if (cookieDesc && cookieDesc.get && cookieDesc.set && cookieDesc.configurable) {
+        Object.defineProperty(document, 'cookie', {
+          configurable: true,
+          enumerable: true,
+          get: function () { return cookieDesc.get.call(this); },
+          set: function (val) { return cookieDesc.set.call(this, upgradeIframeCookie(String(val))); }
+        });
+      }
+    } catch (e) {}
+  }
   try {
     var initParams = new URL(location.href).searchParams;
     INIT_MACHINE = initParams.get('machine') || INIT_MACHINE;
@@ -700,8 +728,8 @@ export function buildAgyMountShimScript(
     var initLang = initParams.get('lang');
     var effectiveLang = (initLang === 'en' || initLang === 'zh') ? initLang : DEFAULT_LANG;
     if (initLang === 'en' || initLang === 'zh' || !/(?:^|;\\s*)agy_lang=(?:en|zh)\\b/.test(document.cookie || '')) {
-      document.cookie = 'agy_lang=' + effectiveLang + '; Path=' + BASE + '; SameSite=Lax; Max-Age=31536000';
-      document.cookie = 'agy_lang=' + effectiveLang + '; Path=/; SameSite=Lax; Max-Age=31536000';
+      document.cookie = 'agy_lang=' + effectiveLang + '; Path=' + BASE + cookieSameSite + '; Max-Age=31536000';
+      document.cookie = 'agy_lang=' + effectiveLang + '; Path=/' + cookieSameSite + '; Max-Age=31536000';
     }
     window.addEventListener('message', function (ev) {
       var d = ev && ev.data;
@@ -711,8 +739,8 @@ export function buildAgyMountShimScript(
         document.documentElement.classList.toggle('dark', d.theme === 'dark');
       }
       if (d.lang === 'en' || d.lang === 'zh') {
-        document.cookie = 'agy_lang=' + d.lang + '; Path=' + BASE + '; SameSite=Lax; Max-Age=31536000';
-        document.cookie = 'agy_lang=' + d.lang + '; Path=/; SameSite=Lax; Max-Age=31536000';
+        document.cookie = 'agy_lang=' + d.lang + '; Path=' + BASE + cookieSameSite + '; Max-Age=31536000';
+        document.cookie = 'agy_lang=' + d.lang + '; Path=/' + cookieSameSite + '; Max-Age=31536000';
       }
     });
   } catch (e) {}
@@ -983,6 +1011,54 @@ export function buildAgyMountShimScript(
       window.open = function (u, t, f) {
         var mapped = typeof u === 'string' ? mapUrl(u) : null;
         return origWinOpen.call(window, mapped || u, t, f);
+      };
+    }
+  } catch (e) {}
+
+  try {
+    var origAnchorClick = window.HTMLAnchorElement && window.HTMLAnchorElement.prototype && window.HTMLAnchorElement.prototype.click;
+    if (origAnchorClick) {
+      window.HTMLAnchorElement.prototype.click = function () {
+        try {
+          var rawHref = this.getAttribute('href');
+          if (rawHref) {
+            var mappedHref = mapUrl(rawHref);
+            if (mappedHref && mappedHref !== rawHref) {
+              origSetAttr.call(this, 'href', mappedHref);
+            }
+          }
+        } catch (e) {}
+        return origAnchorClick.apply(this, arguments);
+      };
+    }
+    document.addEventListener('click', function (ev) {
+      try {
+        var target = ev.target;
+        var a = target && target.closest ? target.closest('a[href]') : null;
+        if (!a) return;
+        if (a.hasAttribute('download') || a.getAttribute('target') === '_blank') {
+          var rawHref = a.getAttribute('href');
+          if (rawHref) {
+            var mappedHref = mapUrl(rawHref);
+            if (mappedHref && mappedHref !== rawHref) {
+              origSetAttr.call(a, 'href', mappedHref);
+            }
+          }
+        }
+      } catch (e) {}
+    }, true);
+  } catch (e) {}
+
+  try {
+    if (navigator.sendBeacon) {
+      var origSendBeacon = navigator.sendBeacon.bind(navigator);
+      navigator.sendBeacon = function (url, data) {
+        try {
+          var mappedBeacon = typeof url === 'string' ? mapUrl(url) : null;
+          return origSendBeacon(mappedBeacon || url, data);
+        } catch (e) {
+          return origSendBeacon(url, data);
+        }
       };
     }
   } catch (e) {}
@@ -1269,7 +1345,7 @@ export async function handleAgyRemoteHttp(
     allowMachineFallback: !queryMachine,
     userRole: authCheck.userRole,
   });
-  const reqSubPath = stripTicketFromPath(req.url || `${pathname}${url.search}`).slice(AGY_REMOTE_MOUNT_PREFIX.length) || '/';
+  const reqSubPath = stripTicketFromPath(req.url || `${pathname}${url.search}`);
   if (
     target &&
     authCheck.userRole !== 'admin' &&
@@ -1310,6 +1386,12 @@ export async function handleAgyRemoteHttp(
       upstreamPath.startsWith('/__agy_manifest.webmanifest') ||
       String(req.headers.accept ?? '').includes('text/html'));
 
+  const isStreamingContentType = (ct: string): boolean =>
+    ct.includes('text/event-stream') ||
+    ct.includes('application/connect+') ||
+    ct.includes('application/grpc') ||
+    ct.includes('application/x-ndjson');
+
   if (target.kind === 'tunnel') {
     if (!deps.runtime) {
       res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
@@ -1321,7 +1403,17 @@ export async function handleAgyRemoteHttp(
     delete fwdHeaders['authorization'];
     delete fwdHeaders['x-forwarded-host'];
     delete fwdHeaders['x-forwarded-proto'];
+    delete fwdHeaders['connection'];
+    delete fwdHeaders['keep-alive'];
+    delete fwdHeaders['transfer-encoding'];
+    delete fwdHeaders['upgrade'];
+    delete fwdHeaders['proxy-connection'];
     const reqBody = await readReqBodyBuffer(req);
+    if (reqBody.length > 0) {
+      fwdHeaders['content-length'] = String(reqBody.length);
+    } else {
+      delete fwdHeaders['content-length'];
+    }
     const sanitizeTunnelHeaders = (hdrs: Record<string, string | string[]>) => {
       const outHeaders: Record<string, string | string[]> = { ...hdrs };
       delete outHeaders['content-security-policy'];
@@ -1375,10 +1467,11 @@ export async function handleAgyRemoteHttp(
         sanitizeStreamHeaders: (_status, hdrs) => {
           const outHeaders = sanitizeTunnelHeaders(hdrs);
           const ct = String(hdrs['content-type'] ?? '').toLowerCase();
-          if (ct.includes('text/event-stream')) {
+          if (isStreamingContentType(ct)) {
             outHeaders['cache-control'] = 'no-cache, no-transform';
             outHeaders['x-accel-buffering'] = 'no';
             delete outHeaders['content-length'];
+            res.setTimeout?.(0);
           }
           return outHeaders;
         },
@@ -1403,6 +1496,7 @@ export async function handleAgyRemoteHttp(
               ? rewriteAgyHtml(text, AGY_REMOTE_MOUNT_PREFIX, defaultLang, effectiveMachineId)
               : rewriteManifestJson(text, AGY_REMOTE_MOUNT_PREFIX, effectiveMachineId);
             const buf = Buffer.from(next, 'utf8');
+            if (isHtml) outHeaders['cache-control'] = 'no-store';
             outHeaders['content-length'] = String(buf.length);
             delete outHeaders['transfer-encoding'];
             delete outHeaders['content-encoding'];
@@ -1523,6 +1617,7 @@ export async function handleAgyRemoteHttp(
               ? rewriteAgyHtml(rawText, AGY_REMOTE_MOUNT_PREFIX, defaultLang, effectiveMachineId)
               : rewriteManifestJson(rawText, AGY_REMOTE_MOUNT_PREFIX, effectiveMachineId);
             const buf = Buffer.from(rewritten, 'utf8');
+            if (isHtml) outHeaders['cache-control'] = 'no-store';
             outHeaders['content-length'] = String(buf.length);
             delete outHeaders['transfer-encoding'];
             delete outHeaders['content-encoding'];
@@ -1540,16 +1635,19 @@ export async function handleAgyRemoteHttp(
           return;
         }
 
-        if (ct.includes('text/event-stream')) {
+        const isStream = isStreamingContentType(ct);
+        if (isStream) {
           outHeaders['cache-control'] = 'no-cache, no-transform';
           outHeaders['x-accel-buffering'] = 'no';
+          res.setTimeout?.(0);
         }
         delete outHeaders['content-length'];
-        if (proxyRes.headers['content-length'] && !ct.includes('text/event-stream')) {
+        if (proxyRes.headers['content-length'] && !isStream) {
           outHeaders['content-length'] = proxyRes.headers['content-length'];
         }
         if (!res.headersSent) {
           res.writeHead(proxyRes.statusCode ?? 200, outHeaders as http.OutgoingHttpHeaders);
+          if (isStream) res.flushHeaders?.();
         }
         proxyRes.pipe(res);
         proxyRes.on('end', resolve);
@@ -1661,6 +1759,12 @@ export async function handleAgyRemoteUpgrade(
     socket.destroy();
   });
   socket.on('error', () => backend.destroy());
+  backend.on('close', () => {
+    if (!socket.destroyed) socket.end();
+  });
+  socket.on('close', () => {
+    if (!backend.destroyed) backend.end();
+  });
   return true;
 }
 

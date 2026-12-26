@@ -242,14 +242,17 @@ public enum L10n {
         }
     }
 
-    public static var effectiveLocaleCode: String {
-        let lang = language
-        if lang != .system {
-            return lang.rawValue
+    public static func effectiveLocaleCode(for language: AppLanguage) -> String {
+        if language != .system {
+            return language.rawValue
         }
         let preferred = Locale.preferredLanguages.first ?? "en"
         let resolved = AppLanguage.fromCode(preferred)
         return resolved == .system ? "en" : resolved.rawValue
+    }
+
+    public static var effectiveLocaleCode: String {
+        effectiveLocaleCode(for: language)
     }
 
     public static var isRTL: Bool {
@@ -273,19 +276,26 @@ public enum L10n {
         state.lock.unlock()
 
         var loaded: [String: String] = [:]
-        if let url = Bundle.module.url(forResource: code, withExtension: "json", subdirectory: "Resources/Locales"),
-           let data = try? Data(contentsOf: url),
-           let dict = try? JSONDecoder().decode([String: String].self, from: data) {
-            loaded = dict
-        } else if let url = Bundle.module.url(forResource: code, withExtension: "json", subdirectory: "Locales"),
-                  let data = try? Data(contentsOf: url),
-                  let dict = try? JSONDecoder().decode([String: String].self, from: data) {
-            loaded = dict
+        let candidateURLs: [URL?] = [
+            Bundle.module.url(forResource: code, withExtension: "json", subdirectory: "Resources/Locales"),
+            Bundle.module.url(forResource: code, withExtension: "json", subdirectory: "Locales"),
+            Bundle.main.url(forResource: code, withExtension: "json", subdirectory: "Resources/Locales"),
+            Bundle.main.url(forResource: code, withExtension: "json", subdirectory: "Locales"),
+        ]
+        for case let url? in candidateURLs {
+            if let data = try? Data(contentsOf: url),
+               let dict = try? JSONDecoder().decode([String: String].self, from: data),
+               !dict.isEmpty {
+                loaded = dict
+                break
+            }
         }
 
-        state.lock.lock()
-        state.cache[code] = loaded
-        state.lock.unlock()
+        if !loaded.isEmpty {
+            state.lock.lock()
+            state.cache[code] = loaded
+            state.lock.unlock()
+        }
         return loaded
     }
 
@@ -294,14 +304,7 @@ public enum L10n {
     }
 
     public static func t(_ zh: String, _ en: String, language: AppLanguage) -> String {
-        let code: String
-        if language != .system {
-            code = language.rawValue
-        } else {
-            let preferred = Locale.preferredLanguages.first ?? "en"
-            let resolved = AppLanguage.fromCode(preferred)
-            code = resolved == .system ? "en" : resolved.rawValue
-        }
+        let code = effectiveLocaleCode(for: language)
         if code == "zh-CN" { return zh }
         if code == "en" { return en }
         let pack = loadPack(for: code)

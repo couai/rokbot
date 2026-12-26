@@ -330,12 +330,14 @@ export const PluginMarketplacePanel: React.FC = () => {
       if (authUrl) {
         const popupRes = await launchOAuthPopupFlow(authUrl, state);
         if (popupRes.status === 'completed') {
-          await api.connectConnectorAccount(connectorId, {
-            label: `${name} Account`,
-            ...(popupRes.payload?.code ? { code: popupRes.payload.code } : {}),
-            ...(popupRes.payload?.state ? { state: popupRes.payload.state } : {}),
-            ...(popupRes.payload?.rawUrl ? { callbackUrl: popupRes.payload.rawUrl } : {}),
-          });
+          if (!popupRes.payload?.accountId && popupRes.payload?.code) {
+            await api.connectConnectorAccount(connectorId, {
+              label: `${name} Account`,
+              code: popupRes.payload.code,
+              ...(popupRes.payload?.state ? { state: popupRes.payload.state } : {}),
+              ...(popupRes.payload?.rawUrl ? { callbackUrl: popupRes.payload.rawUrl } : {}),
+            });
+          }
           load();
           pushDedupedToast(bi(`已授权连接 ${name}`, `Connected ${name}`, lang), 'success');
           return;
@@ -395,7 +397,9 @@ export const PluginMarketplacePanel: React.FC = () => {
     try {
       await api.connectConnectorAccount(connectorId, {
         label: `${name} Account`,
-        ...(manualOAuthToken.trim() ? { token: manualOAuthToken.trim() } : { mode: 'manual' }),
+        ...(manualOAuthToken.trim()
+          ? { token: manualOAuthToken.trim(), accessToken: manualOAuthToken.trim() }
+          : { mode: 'manual' }),
       });
       setManualOAuthTarget(null);
       setManualOAuthToken('');

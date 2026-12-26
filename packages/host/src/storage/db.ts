@@ -10,6 +10,7 @@ import {
   type BotAvatarStyle,
   type HostSettings,
   type LastEntry,
+  type LocalToolPermission,
   type ModelRoutingConfig,
   type NotificationSound,
   type PushMessageContent,
@@ -19,7 +20,7 @@ import { openSqlite } from './schema.js';
 import { SearchIndex } from './search.js';
 import { newToken } from '../util/ids.js';
 import { stripThinkTagBlocks } from '../kernel/providers/think-tag-filter.js';
-import { badRequest } from '../util/http.js';
+import { badRequest, forbidden } from '../util/http.js';
 import { uuid } from '../util/ids.js';
 
 export type UserRole = 'admin' | 'member';
@@ -125,6 +126,46 @@ export const USER_SCOPED_SETTING_KEYS = new Set<string>([
   'notifications',
   'mainAgentId',
 ]);
+
+const FORBIDDEN_RECORD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+export function isLocalToolPermission(value: unknown): value is LocalToolPermission {
+  return value === 'always' || value === 'ask' || value === 'never';
+}
+
+export function isValidMachinePermissionKey(key: string): boolean {
+  return key.length > 0 && key.length <= 128 && !FORBIDDEN_RECORD_KEYS.has(key);
+}
+
+export function sanitizeLocalToolPermissionMap(raw: unknown): Record<string, LocalToolPermission> {
+  const clean: Record<string, LocalToolPermission> = Object.create(null);
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { ...clean };
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    const trimmed = key.trim();
+    if (isValidMachinePermissionKey(trimmed) && isLocalToolPermission(value)) {
+      clean[trimmed] = value;
+    }
+  }
+  return { ...clean };
+}
+
+export function resolveLocalToolPermission(
+  settings: Pick<HostSettings, 'localToolPermission' | 'localToolPermissionByMachineId'>,
+  machineIds?: string | readonly (string | undefined | null)[],
+): LocalToolPermission {
+  const byMachine = sanitizeLocalToolPermissionMap(settings.localToolPermissionByMachineId);
+  const candidates = Array.isArray(machineIds) ? machineIds : machineIds ? [machineIds] : [];
+  for (const rawId of candidates) {
+    const id = typeof rawId === 'string' ? rawId.trim() : '';
+    if (isValidMachinePermissionKey(id) && Object.prototype.hasOwnProperty.call(byMachine, id)) {
+      const mode = byMachine[id];
+      if (isLocalToolPermission(mode)) {
+        return mode;
+      }
+    }
+  }
+  return isLocalToolPermission(settings.localToolPermission) ? settings.localToolPermission : 'ask';
+}
 
 const OFF_CHAT_PREFIXES = ['voice:', 'meeting:', 'meeting-request:'];
 
@@ -704,6 +745,7 @@ export class HostDatabase {
       'CREATE INDEX IF NOT EXISTS idx_webhooks_agent_enabled ON webhooks(agent_id, enabled)',
       'CREATE INDEX IF NOT EXISTS idx_plugins_enabled ON plugins(enabled)',
       'CREATE INDEX IF NOT EXISTS idx_transcript_agent_ts ON transcript_entries(agent_id, timestamp_ms)',
+      'CREATE INDEX IF NOT EXISTS idx_transcript_agent_branched_kind_seq ON transcript_entries(agent_id, branched, kind, seq DESC)',
     ];
     for (const ddl of indexStatements) {
       try {
@@ -1096,33 +1138,15 @@ export class HostDatabase {
     return rows.map((r) => this.mapAgentRecord(r));
   }
 
-  listAgentRecordsForUser(
-    userId: string,
-    role: UserRole,
-    opts?: { includeAllForAdmin?: boolean; viewAsUserId?: string },
-  ): AgentRecord[] {
-    if (role === 'admin' && opts?.viewAsUserId) {
-      return this.listOwnedAgentRecords(opts.viewAsUserId);
-    }
-    if (role === 'admin' && opts?.includeAllForAdmin) {
-      return this.listAllAgentRecords();
-    }
-    // Data-plane default: BOTH admin and member see ONLY their own Bots.
+  listAgentRecordsForUser(userId: string, _role: UserRole): AgentRecord[] {
+    // Strictly owner-scoped: even admins cannot read other users' Bots.
     return this.listOwnedAgentRecords(userId);
   }
 
-  canUserAccessAgent(
-    userId: string,
-    role: UserRole,
-    agentId: string,
-    opts?: { includeAllForAdmin?: boolean; viewAsUserId?: string },
-  ): AgentRecord | null {
+  canUserAccessAgent(userId: string, _role: UserRole, agentId: string): AgentRecord | null {
     const rec = this.getAgentRecord(agentId);
     if (!rec) return null;
-    if (rec.ownerUserId === userId) return rec;
-    if (role === 'admin' && opts?.viewAsUserId && rec.ownerUserId === opts.viewAsUserId) return rec;
-    if (role === 'admin' && opts?.includeAllForAdmin) return rec;
-    return null;
+    return rec.ownerUserId === userId ? rec : null;
   }
 
   insertAgent(rec: AgentRecord, memberIds: string[] = []): void {
@@ -1666,6 +1690,23 @@ export class HostDatabase {
     return null;
   }
 
+  /** Who posted what (`send-message`) after `afterSeq`, oldest first. `text` is empty for cards and files. */
+  listBotPostsAfterSeq(agentId: string, afterSeq: number): Array<{ authorId: string | null; text: string }> {
+    const rows = this.db
+      .prepare(
+        `SELECT payload_json FROM transcript_entries
+         WHERE agent_id = ? AND seq > ? AND branched = 0 AND kind = 'send-message'
+         ORDER BY seq`,
+      )
+      .all(agentId, afterSeq) as Array<{ payload_json: string }>;
+    return rows.map((row) => {
+      const post = safeJsonParse<{ author?: { id?: unknown }; message?: { content?: unknown } }>(row.payload_json, {});
+      const authorId = post.author?.id;
+      const text = post.message?.content;
+      return { authorId: typeof authorId === 'string' ? authorId : null, text: typeof text === 'string' ? text : '' };
+    });
+  }
+
   appendTranscriptEntry(agentId: string, entry: TolerantTranscriptEntry): TolerantTranscriptEntry {
     const tx = this.db.transaction(() => {
       const seq = typeof entry.seq === 'number' && entry.seq > 0 ? entry.seq : this.nextSeq(agentId);
@@ -2098,6 +2139,26 @@ export class HostDatabase {
     if (!Array.isArray(merged.collapsedSectionIds)) {
       merged.collapsedSectionIds = [];
     }
+    if (merged.localToolPermissionByMachineId !== undefined) {
+      const sanitized = sanitizeLocalToolPermissionMap(merged.localToolPermissionByMachineId);
+      const user = this.getUserById(userId);
+      if (user && user.role !== 'admin') {
+        const ownedRows = this.db
+          .prepare('SELECT id FROM registered_computers WHERE user_id = ?')
+          .all(userId) as Array<{ id: string }>;
+        const ownedIds = new Set(ownedRows.map((r) => r.id));
+        const scoped: Record<string, LocalToolPermission> = {};
+        for (const [mid, mode] of Object.entries(sanitized)) {
+          if (ownedIds.has(mid)) {
+            scoped[mid] = mode;
+          }
+        }
+        merged.localToolPermissionByMachineId = scoped;
+      } else {
+        merged.localToolPermissionByMachineId = sanitized;
+      }
+    }
+    delete (merged as Record<string, unknown>).localToolPermissionMachineId;
     return merged;
   }
 
@@ -2117,9 +2178,17 @@ export class HostDatabase {
 
     let globalDirty = false;
     let userDirty = false;
+    let memberOwnedMachineUpdated = false;
+    const hasMachineIdParam = patch.localToolPermissionMachineId !== undefined;
+    const rawMachineId =
+      typeof patch.localToolPermissionMachineId === 'string' ? patch.localToolPermissionMachineId.trim() : '';
+    if (hasMachineIdParam && (!rawMachineId || !isValidMachinePermissionKey(rawMachineId))) {
+      throw badRequest('localToolPermissionMachineId is invalid');
+    }
+    const targetMachineId = rawMachineId;
 
     for (const [k, v] of Object.entries(patch)) {
-      if (v === undefined) continue;
+      if (v === undefined || k === 'localToolPermissionMachineId') continue;
       if (USER_SCOPED_SETTING_KEYS.has(k)) {
         if (k === 'sidebarSections') {
           userSettings[k] = normalizeSidebarSections(v, { strictLength: true });
@@ -2147,9 +2216,71 @@ export class HostDatabase {
         if (k === 'highRiskCommandApprovalEnabled' && typeof v !== 'boolean') {
           throw badRequest('highRiskCommandApprovalEnabled must be a boolean');
         }
+        if (k === 'localToolPermission') {
+          if (!isLocalToolPermission(v)) {
+            throw badRequest('localToolPermission must be one of: always, ask, never');
+          }
+          delete globalSettings.localToolPermissionMachineId;
+          if (targetMachineId) {
+            globalSettings.localToolPermissionByMachineId = {
+              ...sanitizeLocalToolPermissionMap(globalSettings.localToolPermissionByMachineId),
+              [targetMachineId]: v,
+            };
+            globalDirty = true;
+            fields.push('localToolPermissionByMachineId');
+          } else {
+            globalSettings.localToolPermission = v;
+            globalDirty = true;
+            fields.push('localToolPermission');
+          }
+          continue;
+        }
+        if (k === 'localToolPermissionByMachineId') {
+          if (!v || typeof v !== 'object' || Array.isArray(v)) {
+            throw badRequest('localToolPermissionByMachineId must be an object');
+          }
+          const entries = Object.entries(v as Record<string, unknown>);
+          if (entries.length > 500) {
+            throw badRequest('localToolPermissionByMachineId has too many entries');
+          }
+          const validated: Record<string, LocalToolPermission> = {};
+          for (const [mk, mv] of entries) {
+            const trimmedKey = mk.trim();
+            if (!isValidMachinePermissionKey(trimmedKey)) {
+              throw badRequest(`Invalid machineId in localToolPermissionByMachineId: ${mk}`);
+            }
+            if (!isLocalToolPermission(mv)) {
+              throw badRequest(`Invalid permission for machineId ${trimmedKey}`);
+            }
+            validated[trimmedKey] = mv;
+          }
+          delete globalSettings.localToolPermissionMachineId;
+          globalSettings.localToolPermissionByMachineId = validated;
+          globalDirty = true;
+          fields.push('localToolPermissionByMachineId');
+          continue;
+        }
         globalSettings[k] = v;
         globalDirty = true;
         fields.push(k);
+      } else if (k === 'localToolPermission' && targetMachineId) {
+        if (!isLocalToolPermission(v)) {
+          throw badRequest('localToolPermission must be one of: always, ask, never');
+        }
+        const owned = this.db
+          .prepare('SELECT user_id FROM registered_computers WHERE id = ?')
+          .get(targetMachineId) as { user_id: string | null } | undefined;
+        if (!owned || owned.user_id !== userId) {
+          throw forbidden(`Access denied to computer ${targetMachineId}`);
+        }
+        delete globalSettings.localToolPermissionMachineId;
+        globalSettings.localToolPermissionByMachineId = {
+          ...sanitizeLocalToolPermissionMap(globalSettings.localToolPermissionByMachineId),
+          [targetMachineId]: v,
+        };
+        globalDirty = true;
+        memberOwnedMachineUpdated = true;
+        fields.push('localToolPermissionByMachineId');
       }
     }
 
@@ -2168,7 +2299,11 @@ export class HostDatabase {
         .run(`user:${userId}`, JSON.stringify(userSettings), now);
     }
 
-    return { settings: this.getHostSettings(userId), fields, userScopedOnly: userDirty && !globalDirty };
+    return {
+      settings: this.getHostSettings(userId),
+      fields,
+      userScopedOnly: (userDirty || memberOwnedMachineUpdated) && role !== 'admin' ? true : userDirty && !globalDirty,
+    };
   }
 
   /* ---------------------------- Agent Tasks & Progress ---------------------------- */

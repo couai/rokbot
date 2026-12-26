@@ -34,6 +34,7 @@ export interface HostModelPickerPanelProps {
   searchTestId?: string;
   profileTestIdPrefix?: string;
   catalogModelsByProvider?: Record<string, HostModelCatalogItem[]>;
+  allowedModalities?: readonly string[];
   lang: Lang;
   disabled?: boolean;
   onSelectProfile: (profileId: string, profile: ModelSummaryProfile | null) => void;
@@ -81,7 +82,11 @@ function buildProviderGroups(
   profiles: ModelSummaryProfile[],
   providers?: ModelProvider[],
   catalogModelsByProvider?: Record<string, HostModelCatalogItem[]>,
+  allowedModalities?: readonly string[],
 ): NormalizedProviderGroup[] {
+  const allowedSet = new Set(allowedModalities && allowedModalities.length > 0 ? allowedModalities : ['chat']);
+  const matchModality = (m: HostModelCatalogItem) =>
+    !m.hidden && ((!m.modality && allowedSet.has('chat')) || Boolean(m.modality && allowedSet.has(m.modality)));
   const map = new Map<string, NormalizedProviderGroup>();
   if (providers && providers.length > 0) {
     for (const p of providers) {
@@ -92,9 +97,7 @@ function buildProviderGroups(
         authType: p.authType ?? 'api-key',
         oauthProviderId: (p as { oauthProviderId?: string }).oauthProviderId,
         profiles: [],
-        catalogModels: (catalogModelsByProvider?.[p.id] ?? []).filter(
-          (m) => (!m.modality || m.modality === 'chat') && !m.hidden,
-        ),
+        catalogModels: (catalogModelsByProvider?.[p.id] ?? []).filter(matchModality),
       });
     }
   }
@@ -110,9 +113,7 @@ function buildProviderGroups(
         baseUrl: '',
         authType: prof.authType ?? 'api-key',
         profiles: [prof],
-        catalogModels: (catalogModelsByProvider?.[pid] ?? []).filter(
-          (m) => (!m.modality || m.modality === 'chat') && !m.hidden,
-        ),
+        catalogModels: (catalogModelsByProvider?.[pid] ?? []).filter(matchModality),
       });
     }
   }
@@ -131,6 +132,7 @@ export const HostModelPickerPanel: React.FC<HostModelPickerPanelProps> = ({
   searchTestId,
   profileTestIdPrefix,
   catalogModelsByProvider,
+  allowedModalities,
   lang,
   disabled = false,
   onSelectProfile,
@@ -159,8 +161,8 @@ export const HostModelPickerPanel: React.FC<HostModelPickerPanelProps> = ({
 
   const favSet = useMemo(() => new Set(favorites), [favorites]);
   const allGroups = useMemo(
-    () => buildProviderGroups(profiles, providers, catalogModelsByProvider),
-    [profiles, providers, catalogModelsByProvider],
+    () => buildProviderGroups(profiles, providers, catalogModelsByProvider, allowedModalities),
+    [profiles, providers, catalogModelsByProvider, allowedModalities],
   );
   const railProviders = useMemo(
     () => allGroups.filter((g) => g.profiles.length > 0 || g.catalogModels.length > 0 || (providers && providers.length > 0)),
@@ -581,6 +583,11 @@ export const HostModelPickerPanel: React.FC<HostModelPickerPanelProps> = ({
                         {busyThis && <Loader2 className="w-2.5 h-2.5 animate-spin" />}
                         <span>+ {bi('启用', 'Add', lang)}</span>
                       </span>
+                      {m.modality === 'decision' && (
+                        <span className="text-[9.5px] px-1.5 py-[1px] rounded-[6px] font-semibold whitespace-nowrap shrink-0 bg-[#0EA5E9]/12 text-[#0284C7] dark:bg-[#38BDF8]/20 dark:text-[#7DD3FC]">
+                          DECISION
+                        </span>
+                      )}
                       <span className="text-[11.5px] font-mono text-[var(--rok-text-muted)] truncate flex-1 min-w-0">
                         {m.id}
                       </span>
@@ -681,6 +688,7 @@ export interface HostModelPickerProps {
   size?: 'sm' | 'pill' | 'md';
   className?: string;
   catalogModelsByProvider?: Record<string, HostModelCatalogItem[]>;
+  allowedModalities?: readonly string[];
   lang: Lang;
   canAddCustom?: boolean;
   onChange: (profileId: string, profile: ModelSummaryProfile | null) => void;
@@ -714,6 +722,7 @@ export const HostModelPicker: React.FC<HostModelPickerProps> = ({
   size = 'sm',
   className = '',
   catalogModelsByProvider,
+  allowedModalities,
   lang,
   canAddCustom = false,
   onChange,
@@ -828,6 +837,7 @@ export const HostModelPicker: React.FC<HostModelPickerProps> = ({
       searchTestId={searchTestId}
       profileTestIdPrefix={profileTestIdPrefix}
       catalogModelsByProvider={catalogModelsByProvider}
+      allowedModalities={allowedModalities}
       lang={lang}
       disabled={disabled}
       canAddCustom={canAddCustom}

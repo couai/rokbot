@@ -59,6 +59,7 @@ export interface ExtendedDesktopComputer extends RegisteredDesktopComputer {
 }
 
 const COMPUTER_ONLINE_TTL_MS = 95_000;
+export const HOST_CUA_APPROVAL_PREFIX = 'rokbot-host-approval:';
 
 function compareSemverBasic(a: string, b: string): number {
   const clean = (v: string) =>
@@ -436,7 +437,7 @@ export class CuaRelay {
     action: string,
     args: Record<string, unknown> = {},
     timeoutMs = 15_000,
-    caller?: { userId?: string; role?: 'admin' | 'member' },
+    caller?: { userId?: string; role?: 'admin' | 'member'; hostApproved?: boolean },
   ): Promise<CuaActionResult> {
     if (!this.isCuaPluginEnabled()) {
       throw new HttpError(403, 'cua-driver plugin is disabled');
@@ -485,11 +486,15 @@ export class CuaRelay {
     const requestId = `cua-${uuid().slice(0, 12)}`;
     const now = Date.now();
     const effectiveTimeout = Math.max(50, Math.min(120_000, timeoutMs));
+    const { approvalId: _untrustedApprovalId, ...sanitizedArgs } = args;
+    const dispatchedArgs = caller?.hostApproved
+      ? { ...sanitizedArgs, approvalId: `${HOST_CUA_APPROVAL_PREFIX}${uuid()}` }
+      : sanitizedArgs;
     const cmd: PendingCuaCommand = {
       requestId,
       computerId: target.id,
       action,
-      args,
+      args: dispatchedArgs,
       createdAtMs: now,
       expiresAtMs: now + effectiveTimeout,
     };

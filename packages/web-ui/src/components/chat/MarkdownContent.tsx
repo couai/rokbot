@@ -1059,6 +1059,7 @@ function mapAnchorToSettingsSection(anchor?: string): SettingsAnchor {
   if (a.includes('computer') || a.includes('remote-desktop') || a.includes('local-execution')) return 'computers';
   if (a.includes('connector') || a.includes('connected-apps') || a.includes('plugin')) return 'connectors';
   if (a.includes('review') || a.includes('permission')) return 'autoreview';
+  if (a.includes('vault') || a.includes('secret')) return 'vault';
   if (a.includes('notification') || a.includes('sound')) return 'notifications';
   if (a.includes('timezone')) return 'account';
   if (

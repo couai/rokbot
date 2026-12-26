@@ -41,6 +41,7 @@ struct WelcomeView: View {
     @State private var appeared: Bool = false
 
     var body: some View {
+        let _ = session.language
         let p = RokBotPalette.forScheme(scheme)
         let isDark = scheme == .dark
         let canvasBg = isDark ? Color(rokHex: "#111114") : Color(rokHex: "#FCFCFC")
@@ -120,20 +121,47 @@ struct WelcomeView: View {
                 HStack(spacing: 8) {
                     Spacer()
 
-                    Button {
-                        RokBotHaptics.tick()
-                        session.setLanguage(L10n.isChinese ? .en : .zh)
+                    Menu {
+                        Button {
+                            RokBotHaptics.tick()
+                            session.setLanguage(.system)
+                        } label: {
+                            HStack {
+                                Text(L10n.t("跟随系统", "System"))
+                                if session.language == .system {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                        Divider()
+                        ForEach(AppLanguage.supportedLanguages) { lang in
+                            Button {
+                                RokBotHaptics.tick()
+                                session.setLanguage(lang)
+                            } label: {
+                                HStack {
+                                    Text(lang.nativeName == lang.englishName ? lang.nativeName : "\(lang.nativeName) (\(lang.englishName))")
+                                    if session.language == lang {
+                                        Image(systemName: "checkmark")
+                                    }
+                                }
+                            }
+                        }
                     } label: {
-                        Text(L10n.isChinese ? "中 / EN" : "EN / 中")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(p.textPrimary)
-                            .padding(.horizontal, 12)
-                            .frame(height: 36)
-                            .background(p.bgCard.opacity(0.92))
-                            .clipShape(Capsule())
-                            .overlay(Capsule().stroke(p.border, lineWidth: RokBotSize.border))
+                        HStack(spacing: 5) {
+                            Image(systemName: "globe")
+                                .font(.system(size: 13, weight: .medium))
+                            Text(session.language == .system ? L10n.t("跟随系统", "System") : session.language.nativeName)
+                                .font(.system(size: 13, weight: .semibold))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(p.textPrimary)
+                        .padding(.horizontal, 12)
+                        .frame(height: 36)
+                        .background(p.bgCard.opacity(0.92))
+                        .clipShape(Capsule())
+                        .overlay(Capsule().stroke(p.border, lineWidth: RokBotSize.border))
                     }
-                    .buttonStyle(.plain)
 
                     CircleIconButton(
                         systemName: isDark ? "moon.fill" : "sun.max",

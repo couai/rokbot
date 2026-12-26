@@ -161,6 +161,7 @@ export class PluginEngine {
   private agyRuntime?: AgyRuntimeContext;
   private triggers?: PluginTriggerEngine;
   private fetchImpl: FetchLike;
+  private onConnectorsChanged?: () => void;
 
   constructor(
     private readonly db: HostDatabase,
@@ -169,6 +170,18 @@ export class PluginEngine {
     this.bus = opts.bus;
     this.fetchImpl = opts.fetchImpl ?? fetch;
     this.ensureDefaultSeededPlugins();
+  }
+
+  attachConnectorsReloader(cb: () => void): void {
+    this.onConnectorsChanged = cb;
+  }
+
+  private notifyConnectorsChanged(): void {
+    try {
+      this.onConnectorsChanged?.();
+    } catch {
+      // non-fatal
+    }
   }
 
   private ensureDefaultSeededPlugins(): void {
@@ -620,6 +633,9 @@ export class PluginEngine {
       installed: manifest.id,
       enabled: record.enabled,
     });
+    if (manifest.connectors?.length || existing?.manifest?.connectors?.length) {
+      this.notifyConnectorsChanged();
+    }
     return record;
   }
 
@@ -760,6 +776,7 @@ export class PluginEngine {
       if (p.id === AGY_REMOTE_PLUGIN_ID) invalidateAgyUpstreamCache();
     }
     this.emitPluginEvent({ type: 'reloaded', ok: true, pluginId: pluginId ?? null });
+    this.notifyConnectorsChanged();
     return { ok: true, pluginId: pluginId ?? null, plugins: this.listInstalled() };
   }
 
@@ -785,6 +802,7 @@ export class PluginEngine {
       .run(flag, flag, Date.now(), pluginId);
     const updated = this.getInstalled(pluginId)!;
     this.emitPluginEvent({ type: 'toggled', ok: true, pluginId, toggled: pluginId, enabled: Boolean(enabled) });
+    if (existing.manifest?.connectors?.length) this.notifyConnectorsChanged();
     return updated;
   }
 
@@ -809,6 +827,7 @@ export class PluginEngine {
     this.db.db.prepare('DELETE FROM plugins WHERE id = ?').run(pluginId);
     void removePluginFromDisk(this.db.dataDir, pluginId);
     this.emitPluginEvent({ type: 'uninstalled', ok: true, pluginId, uninstalled: pluginId });
+    if (existing.manifest?.connectors?.length) this.notifyConnectorsChanged();
     return {};
   }
 

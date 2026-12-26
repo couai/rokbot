@@ -1572,14 +1572,67 @@ export const ADMIN_UI_PAGES_OPS_JS = `
         if (!tc) return '';
         var tcLink = state.tailcatLink || '';
         var tcReady = tc.state === 'ready';
-        var tcBadgeCls = tcReady ? 'badge-success' : (tc.state === 'reconnecting' || tc.state === 'error' ? 'badge-danger' : 'badge-warning');
-        var tcStateLabel = tcReady ? t('已就绪', 'Ready') : (tc.state === 'disabled' ? t('已停用', 'Disabled') : (tc.state === 'unavailable' ? t('未安装', 'Unavailable') : (tc.state === 'reconnecting' ? t('重连中 / 心跳超时', 'Reconnecting') : String(tc.state || 'connecting'))));
+        var tcReason = String(tc.reason || '');
+        var tcBadgeCls = 'badge-warning';
+        var tcStateLabel = t('连接中', 'Connecting');
+        if (tcReady) {
+          tcBadgeCls = 'badge-success';
+          tcStateLabel = t('已就绪', 'Ready');
+        } else if (tc.state === 'disabled') {
+          tcBadgeCls = 'badge-warning';
+          tcStateLabel = t('已停用', 'Disabled');
+        } else if (tcReason === 'missing_binary') {
+          tcBadgeCls = 'badge-danger';
+          tcStateLabel = t('缺少 helper 二进制', 'Missing Helper Binary');
+        } else if (tcReason === 'external_dir_missing') {
+          tcBadgeCls = 'badge-danger';
+          tcStateLabel = t('外部状态目录不可用', 'External Dir Missing');
+        } else if (tcReason === 'external_status_missing') {
+          tcBadgeCls = 'badge-warning';
+          tcStateLabel = t('外部节点未启动', 'External Node Not Started');
+        } else if (tcReason === 'external_heartbeat_stale') {
+          tcBadgeCls = 'badge-danger';
+          tcStateLabel = t('外部心跳超时', 'Heartbeat Stale');
+        } else if (tcReason === 'relay_unavailable') {
+          tcBadgeCls = 'badge-danger';
+          tcStateLabel = t('中继连接失败', 'Relay Unavailable');
+        } else if (tcReason === 'helper_error' || tc.state === 'error') {
+          tcBadgeCls = 'badge-danger';
+          tcStateLabel = t('运行异常', 'Helper Error');
+        } else if (tc.state === 'unavailable') {
+          tcBadgeCls = 'badge-danger';
+          tcStateLabel = t('不可用', 'Unavailable');
+        } else if (tc.state === 'reconnecting') {
+          tcBadgeCls = 'badge-danger';
+          tcStateLabel = t('重连中', 'Reconnecting');
+        }
         var tcModeBadge = tc.external
           ? '<span class="badge badge-info">' + t('外部宿主机托管', 'External Node') + '</span>'
           : '<span class="badge">' + t('内嵌模式', 'Embedded') + '</span>';
         var epList = Array.isArray(tc.endpoints) && tc.endpoints.length > 0
           ? '<div style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap">' + tc.endpoints.slice(0, 8).map(function (ep) { return '<span class="badge mono" style="font-size:11px" data-private>' + esc(ep) + '</span>'; }).join('') + '</div>'
           : '';
+        var tcHintHtml = '';
+        if (tcReason === 'missing_binary') {
+          tcHintHtml = '<div style="margin-top:6px;font-size:11.5px;color:var(--text-secondary);line-height:1.5">' +
+            t('内置模式：请将二进制挂载到 ', 'Embedded: mount binary to ') + '<code class="mono">/usr/local/bin/rokbot-tailcat</code>' +
+            t(' 或设置 ', ' or set ') + '<code class="mono">ROKBOT_TAILCAT_BIN</code>' +
+            t('；外置模式：在宿主机执行 ', '; External: run ') + '<code class="mono">npx rokbot tailcat install && npx rokbot tailcat start</code>' +
+            t(' 并挂载 ', ' and mount ') + '<code class="mono">~/rokbot-tailcat/public:/tailcat-public:ro</code>' +
+            '</div>';
+        } else if (tcReason === 'external_dir_missing' || tcReason === 'external_status_missing') {
+          tcHintHtml = '<div style="margin-top:6px;font-size:11.5px;color:var(--text-secondary);line-height:1.5">' +
+            t('目录：', 'Directory: ') + '<code class="mono">' + esc(tc.externalDir || '/tailcat-public') + '</code> · ' +
+            t('请确认 Docker 卷挂载 ', 'Verify Docker mount ') + '<code class="mono">~/rokbot-tailcat/public:/tailcat-public:ro</code>' +
+            t(' 并在宿主机执行 ', ' and run ') + '<code class="mono">rokbot tailcat status</code> / <code class="mono">start</code>' +
+            '</div>';
+        } else if (tcReason === 'relay_unavailable') {
+          tcHintHtml = '<div style="margin-top:6px;font-size:11.5px;color:var(--text-secondary);line-height:1.5">' +
+            t('提示：当前网络若无法连接默认 DERP 中继，可在下方填写可用 Relay（如 ', 'Tip: if the default DERP relay is unreachable, set a custom Relay such as ') +
+            '<code class="mono">tc304a.ipn.dev</code>' +
+            t('）或自定义 HTTPS DERP Map URL。', ' or a custom HTTPS DERP Map URL.') +
+            '</div>';
+        }
         var linkBlock = tcLink
           ? '<div class="grid-2" style="gap:16px;align-items:center;margin-top:12px;padding-top:12px;border-top:1px solid var(--border-subtle)">' +
             '<div>' +
@@ -1593,17 +1646,21 @@ export const ADMIN_UI_PAGES_OPS_JS = `
             epList +
             (tc.netcheck ? '<div class="mono" style="font-size:11px;color:var(--text-muted);margin-top:6px;word-break:break-all">' + esc(tc.netcheck) + '</div>' : '') +
             '</div>' +
-            '<div style="display:flex;flex-direction:column;align-items:center;gap:6px"><div class="qr-box">' + opsRenderQrSafe(tcLink, hostOrigin, 132) + '</div><span style="font-size:11.5px;color:var(--text-secondary)">' + t('扫码通过 Tailcat 直连', 'Scan for Tailcat P2P') + '</span></div>' +
+            '<div style="display:flex;flex-direction:column;align-items:center;gap:6px"><div class="qr-box">' + opsRenderQrSafe(tcLink, '', 168) + '</div><span style="font-size:11.5px;color:var(--text-secondary)">' + t('扫码通过 Tailcat 直连', 'Scan for Tailcat P2P') + '</span></div>' +
             '</div>'
-          : (tc.error ? '<div style="margin-top:10px;padding:9px 11px;border-radius:10px;background:var(--warning-bg);color:var(--warning);font-size:12px">' + esc(tc.error) + '</div>' : '');
+          : (tc.error || tcHintHtml ? '<div style="margin-top:10px;padding:9px 11px;border-radius:10px;background:var(--warning-bg);color:var(--warning);font-size:12px">' + (tc.error ? esc(tc.error) : '') + tcHintHtml + '</div>' : '');
+        var disabledBinNote = (!tc.external && tc.state === 'disabled' && !tc.binaryAvailable)
+          ? '<div style="margin-top:8px;font-size:11.5px;color:var(--text-muted)">' + t('提示：当前未检测到 rokbot-tailcat 二进制文件，启用前请先挂载或安装 helper。', 'Note: no rokbot-tailcat binary detected yet; mount or install the helper before enabling.') + '</div>'
+          : '';
         var ctrlBlock = tc.external
           ? '<div style="margin-top:10px;font-size:12px;color:var(--text-secondary);line-height:1.5">' +
             t('当前为宿主机外部 Tailcat 托管模式（推荐用于 macOS / Docker，获得稳定 EIM UDP 打洞）。请在宿主机终端使用 ', 'Managed externally on the host machine for optimal UDP hole-punching. Use ') +
             '<code class="mono">rokbot tailcat status / probe / config / rotate</code>' +
             t(' 进行管理。', ' to manage relay, identity & diagnostics.') +
             '</div>'
-          : '<div class="grid-2" style="gap:10px;margin-top:12px;padding-top:12px;border-top:1px solid var(--border-subtle)">' +
-            '<div class="field-group" style="margin-bottom:0"><label class="field-label">' + t('自定义 Relay (可选，host[:port])', 'Custom Relay (optional)') + '</label><input class="input mono" id="tailcatRelayInput" value="' + esc(tc.relay || '') + '" placeholder="derp.example.com:443" /></div>' +
+          : disabledBinNote +
+            '<div class="grid-2" style="gap:10px;margin-top:12px;padding-top:12px;border-top:1px solid var(--border-subtle)">' +
+            '<div class="field-group" style="margin-bottom:0"><label class="field-label">' + t('自定义 Relay (可选，host[:port])', 'Custom Relay (optional)') + '</label><input class="input mono" id="tailcatRelayInput" value="' + esc(tc.relay || '') + '" placeholder="tc304a.ipn.dev" /></div>' +
             '<div class="field-group" style="margin-bottom:0"><label class="field-label">' + t('自定义 DERP Map URL (HTTPS，可选)', 'Custom DERP Map URL (HTTPS)') + '</label><input class="input mono" id="tailcatDerpInput" value="' + esc(tc.derpMapURL || '') + '" placeholder="https://..." /></div>' +
             '</div>' +
             '<div class="row" style="justify-content:space-between;align-items:center;margin-top:10px;gap:8px;flex-wrap:wrap">' +

@@ -352,6 +352,7 @@ class MainActivity : ComponentActivity() {
                                         WelcomeScreen(
                                             isDark = isDarkTheme,
                                             isChinese = isChinese,
+                                            currentLanguageKey = dev.rokbot.app.ui.settings.readEffectiveLanguageKey(context, rootConfig.language),
                                             onGetStarted = {
                                                 unpairedNavController.navigate("pairing") {
                                                     launchSingleTop = true
@@ -360,8 +361,8 @@ class MainActivity : ComponentActivity() {
                                             onToggleAppearance = {
                                                 repository.setAppearance(if (isDarkTheme) "light" else "dark")
                                             },
-                                            onToggleLanguage = {
-                                                repository.setLanguage(if (isChinese) "en" else "zh")
+                                            onSelectLanguage = { langKey ->
+                                                repository.setLanguage(langKey)
                                             }
                                         )
                                     }
@@ -875,6 +876,32 @@ private fun RokBotNavHost(
                 onOpenSettings = {
                     navController.navigate("settings?anchor=")
                 },
+                onOpenSettingsTarget = { target ->
+                    when (target) {
+                        is dev.rokbot.app.ui.home.SettingsSearchTarget.Subpage -> {
+                            navController.navigate("settings?anchor=${Uri.encode(target.anchor)}") { launchSingleTop = true }
+                            navController.navigate("settings/sub/${target.route.route}")
+                        }
+                        is dev.rokbot.app.ui.home.SettingsSearchTarget.SettingsHome -> {
+                            navController.navigate("settings?anchor=${Uri.encode(target.anchor)}") { launchSingleTop = true }
+                        }
+                        dev.rokbot.app.ui.home.SettingsSearchTarget.Connectors -> navController.navigate("connectors?agentId=")
+                        dev.rokbot.app.ui.home.SettingsSearchTarget.AvatarStyle -> navController.navigate("avatar-style?agentId=")
+                        dev.rokbot.app.ui.home.SettingsSearchTarget.Computers -> navController.navigate("computers")
+                        dev.rokbot.app.ui.home.SettingsSearchTarget.Vault -> navController.navigate("vault?agentId=")
+                        dev.rokbot.app.ui.home.SettingsSearchTarget.DeviceTools -> navController.navigate("device-tools")
+                        dev.rokbot.app.ui.home.SettingsSearchTarget.PushSettings -> navController.navigate("push-settings")
+                        dev.rokbot.app.ui.home.SettingsSearchTarget.Updates -> {
+                            navController.navigate("updates?startDownload=false&autoInstall=false") { launchSingleTop = true }
+                        }
+                        dev.rokbot.app.ui.home.SettingsSearchTarget.Usage -> NativeActivityLauncher.launchUsage(navController.context)
+                        dev.rokbot.app.ui.home.SettingsSearchTarget.Proactive -> NativeActivityLauncher.launchProactiveSettings(navController.context)
+                        dev.rokbot.app.ui.home.SettingsSearchTarget.TaskProgress -> NativeActivityLauncher.launchTaskProgress(navController.context)
+                        dev.rokbot.app.ui.home.SettingsSearchTarget.CodingWorkbench -> NativeActivityLauncher.launchPluginWorkbench(navController.context)
+                        dev.rokbot.app.ui.home.SettingsSearchTarget.Migrate -> NativeActivityLauncher.launchMigrate(navController.context)
+                        dev.rokbot.app.ui.home.SettingsSearchTarget.About -> NativeActivityLauncher.launchAbout(navController.context)
+                    }
+                },
                 onOpenConnectors = {
                     navController.navigate("connectors?agentId=")
                 },
@@ -1363,10 +1390,20 @@ private fun RokBotNavHost(
                 }
             ) {
                 when (route) {
-                    SettingsSubpageRoute.APPEARANCE.route -> AppearanceSubpage(repository, buttonOrSystemBack)
+                    SettingsSubpageRoute.APPEARANCE.route -> AppearanceSubpage(
+                        repository = repository,
+                        onBack = buttonOrSystemBack,
+                        onOpenAvatarStyle = { navController.navigate("avatar-style?agentId=") },
+                        onOpenLanguage = { navController.navigate("settings/sub/${SettingsSubpageRoute.LANGUAGE.route}") },
+                        onOpenHaptics = { navController.navigate("settings/sub/${SettingsSubpageRoute.HAPTICS.route}") }
+                    )
                     SettingsSubpageRoute.LANGUAGE.route -> LanguageSubpage(repository, buttonOrSystemBack)
                     SettingsSubpageRoute.TIMEZONE.route -> TimezoneSubpage(repository, buttonOrSystemBack)
-                    SettingsSubpageRoute.SOUND_PREVIEW.route -> SoundPreviewSubpage(repository, buttonOrSystemBack)
+                    SettingsSubpageRoute.SOUND_PREVIEW.route -> SoundPreviewSubpage(
+                        repository = repository,
+                        onBack = buttonOrSystemBack,
+                        onOpenPushSettings = { navController.navigate("push-settings") }
+                    )
                     SettingsSubpageRoute.HAPTICS.route -> HapticsSubpage(repository, buttonOrSystemBack)
                     SettingsSubpageRoute.AUTO_REVIEW.route -> AutoReviewRulesSubpage(repository, buttonOrSystemBack)
                     SettingsSubpageRoute.CONNECTORS.route -> ConnectorsSubpage(repository, buttonOrSystemBack)
@@ -1740,10 +1777,10 @@ private fun UnderlyingRoutePreview(
         routePattern.startsWith("settings/sub/") -> {
             val subRoute = previousEntry?.arguments?.getString("route").orEmpty()
             when (subRoute) {
-                SettingsSubpageRoute.APPEARANCE.route -> AppearanceSubpage(repository) {}
+                SettingsSubpageRoute.APPEARANCE.route -> AppearanceSubpage(repository = repository, onBack = {})
                 SettingsSubpageRoute.LANGUAGE.route -> LanguageSubpage(repository) {}
                 SettingsSubpageRoute.TIMEZONE.route -> TimezoneSubpage(repository) {}
-                SettingsSubpageRoute.SOUND_PREVIEW.route -> SoundPreviewSubpage(repository) {}
+                SettingsSubpageRoute.SOUND_PREVIEW.route -> SoundPreviewSubpage(repository = repository, onBack = {})
                 SettingsSubpageRoute.HAPTICS.route -> HapticsSubpage(repository) {}
                 SettingsSubpageRoute.AUTO_REVIEW.route -> AutoReviewRulesSubpage(repository) {}
                 SettingsSubpageRoute.CONNECTORS.route -> ConnectorsSubpage(repository) {}

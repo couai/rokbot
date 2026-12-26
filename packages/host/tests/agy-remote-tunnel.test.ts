@@ -635,4 +635,112 @@ setInterval(() => {}, 1000);
     expect(deadHtml).toContain('ECONNREFUSED');
     expect(forwarderCalls).toBe(1);
   });
+
+  it('keeps tunneled Connect-RPC streaming responses open past short idle timeout and upgrades shim cookies & download clicks', async () => {
+    const shim = buildAgyMountShimScript('/plugins/agy-remote', 'zh');
+    expect(shim).toContain('HTMLAnchorElement.prototype.click');
+    expect(shim).toContain("a.hasAttribute('download')");
+    expect(shim).toContain("Object.getOwnPropertyDescriptor(Document.prototype, 'cookie')");
+    expect(shim).toContain('SameSite=None');
+    expect(shim).toContain('navigator.sendBeacon');
+
+    const runtime = createAgyRuntimeContext();
+    const fakeAuth = { user: { id: 'u-stream', role: 'admin' } };
+    const hostSrv = http.createServer((req, res) => {
+      const url = new URL(req.url || '/', `http://${req.headers.host}`);
+      void handleAgyRemoteHttp(req, res, url, fakeAuth as never, {
+        db: {
+          getJsonScope: () => 's'.repeat(40),
+          setJsonScope: () => undefined,
+        } as never,
+        engine: {
+          getInstalled: (id: string) => (id === 'agy-remote' ? { id, enabled: true, config: { upstreamUrl: 'auto' } } : null),
+          verifyUiTicketDetails: () => null,
+        } as never,
+        bus: {} as never,
+        runtime,
+      });
+    });
+    hostSrv.on('upgrade', (req, socket, head) => {
+      const url = new URL(req.url || '/', `http://${req.headers.host}`);
+      if (url.pathname === '/tunnel') {
+        runtime.tunnelHub.handleDesktopUpgrade(req, socket, head, url, fakeAuth as never);
+      } else {
+        const session = runtime.tunnelHub.getSession('u-stream', 'm-stream');
+        if (session) runtime.tunnelHub.proxyWebSocket(session, req, socket, head, url.pathname);
+        else socket.destroy();
+      }
+    });
+    await new Promise<void>((r) => hostSrv.listen(0, '127.0.0.1', r));
+    const hostPort = (hostSrv.address() as { port: number }).port;
+    const deskWs = new WebSocket(`ws://127.0.0.1:${hostPort}/tunnel?machineId=m-stream`);
+    servers.push({
+      close: async () => {
+        deskWs.close();
+        runtime.tunnelHub.closeAll();
+        hostSrv.closeAllConnections?.();
+        await new Promise<void>((r) => hostSrv.close(() => r()));
+      },
+    });
+    await new Promise<void>((r) => deskWs.once('open', () => r()));
+    deskWs.on('message', (raw) => {
+      const msg = JSON.parse(raw.toString()) as Record<string, unknown>;
+      if (msg.type === 'http_req') {
+        const reqId = String(msg.reqId);
+        deskWs.send(
+          JSON.stringify({
+            type: 'http_res_start',
+            reqId,
+            status: 200,
+            headers: { 'content-type': 'application/connect+json' },
+          }),
+        );
+        setTimeout(() => {
+          deskWs.send(
+            JSON.stringify({
+              type: 'http_res_chunk',
+              reqId,
+              data: Buffer.from('chunk-after-delay').toString('base64'),
+            }),
+          );
+          deskWs.send(JSON.stringify({ type: 'http_res_end', reqId }));
+        }, 160);
+      } else if (msg.type === 'ws_open') {
+        deskWs.send(JSON.stringify({ type: 'ws_open', wsId: String(msg.wsId) }));
+      }
+    });
+    deskWs.send(JSON.stringify({ type: 'hello', label: 'Stream', platform: 'darwin', hubOnline: true }));
+    await new Promise((r) => setTimeout(r, 30));
+
+    const session = runtime.tunnelHub.getSession('u-stream', 'm-stream')!;
+    // Direct proxyHttp test with short opts.timeoutMs (80ms) must stay open for application/connect+json (> 160ms)
+    const streamRes = await runtime.tunnelHub.proxyHttp(session, {
+      method: 'POST',
+      path: '/exa.language_server_pb.LanguageServerService/StreamEvents',
+      headers: { 'content-type': 'application/connect+json' },
+      timeoutMs: 80,
+    });
+    expect(streamRes.status).toBe(200);
+    expect(streamRes.body.toString('utf8')).toBe('chunk-after-delay');
+
+    // HTTP route sets x-accel-buffering: no for streaming Connect-RPC
+    const httpRes = await fetch(`http://127.0.0.1:${hostPort}/plugins/agy-remote/exa.Test/Stream`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/connect+json' },
+    });
+    expect(httpRes.status).toBe(200);
+    expect(httpRes.headers.get('x-accel-buffering')).toBe('no');
+    expect(await httpRes.text()).toBe('chunk-after-delay');
+
+    // proxyWebSocket tracks entry with heartbeatTimer and cleans up on close
+    const ws = new WebSocket(`ws://127.0.0.1:${hostPort}/ws-keepalive`);
+    await new Promise<void>((r) => ws.once('open', () => r()));
+    expect(session.pendingWs.size).toBe(1);
+    const wsEntry = [...session.pendingWs.values()][0]!;
+    expect(wsEntry.heartbeatTimer).toBeDefined();
+    ws.close();
+    await new Promise((r) => setTimeout(r, 40));
+    expect(session.pendingWs.size).toBe(0);
+    expect(wsEntry.heartbeatTimer).toBeUndefined();
+  });
 });

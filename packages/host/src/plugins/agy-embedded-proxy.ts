@@ -1013,8 +1013,25 @@ export class AgyEmbeddedProxy {
           });
           return;
         }
-        res.writeHead(proxyRes.statusCode ?? 200, outHeaders as http.OutgoingHttpHeaders);
+        if (
+          ct.includes('text/event-stream') ||
+          ct.includes('application/connect+') ||
+          ct.includes('application/grpc') ||
+          ct.includes('application/x-ndjson')
+        ) {
+          outHeaders['cache-control'] = 'no-cache, no-transform';
+          outHeaders['x-accel-buffering'] = 'no';
+          delete outHeaders['content-length'];
+          res.setTimeout?.(0);
+          res.writeHead(proxyRes.statusCode ?? 200, outHeaders as http.OutgoingHttpHeaders);
+          res.flushHeaders?.();
+        } else {
+          res.writeHead(proxyRes.statusCode ?? 200, outHeaders as http.OutgoingHttpHeaders);
+        }
         proxyRes.pipe(res);
+        res.on('close', () => {
+          if (!res.writableEnded) proxyReq.destroy();
+        });
       },
     );
     proxyReq.on('error', (err) => {

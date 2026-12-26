@@ -61,6 +61,7 @@ export function mapDeepLinkAnchor(anchor: string): SettingsAnchor {
   if (a.includes('computer') || a.includes('desktop') || a.includes('execution')) return 'computers';
   if (a.includes('plugin') || a.includes('connector')) return 'connectors';
   if (a.includes('review')) return 'autoreview';
+  if (a.includes('vault') || a.includes('secret')) return 'vault';
   if (a.includes('appearance') || a.includes('notification') || a.includes('sound')) return 'appearance';
   if (a.includes('diagnostic')) return 'diagnostics';
   return 'account';

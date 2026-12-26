@@ -24,37 +24,38 @@ class ChatBottomClearanceJitterTest {
         }
         assertEquals(1, extraClearances.toSet().size)
         val extraClearance = extraClearances.first()
-        // Suggestions float out of flow, so extra clearance above dock stays minimal
-        assertTrue(extraClearance in 4f..12f)
+        // Desktop-parity fixed bottom reservation clears the 36.dp floating suggestions strip with breathing room
+        assertEquals(44f, extraClearance)
+        assertTrue("Last message must clear 36.dp floating strip with breathing room", extraClearance in 40f..48f)
 
-        // Bot running/waiting footer slot keeps constant height whether indicator is visible or hidden
+        // Idle bot consumes 0.dp so total idle reservation stays compact (44.dp total)
         val hiddenActivityH = ChatTranscriptLayoutRules.computeActivityFooterSlotHeightDp(
             isMultiSelect = false,
             showActivityIndicator = false
         )
+        assertEquals(0f, hiddenActivityH)
+
+        // Active living Bot row occupies its natural 36.dp flow height above the suggestions clearance
         val visibleActivityH = ChatTranscriptLayoutRules.computeActivityFooterSlotHeightDp(
             isMultiSelect = false,
             showActivityIndicator = true
         )
-        assertEquals(hiddenActivityH, visibleActivityH)
-        // Covers 28.dp LivingBotActivityRow avatar + vertical breathing room
+        assertEquals(ChatTranscriptLayoutRules.ACTIVITY_STATUS_SLOT_HEIGHT_DP, visibleActivityH)
         assertTrue(visibleActivityH in 32f..40f)
 
-        // Multi-select collapses activity slot cleanly
+        // Multi-select collapses activity slot cleanly even if active
         assertEquals(
             0f,
             ChatTranscriptLayoutRules.computeActivityFooterSlotHeightDp(
                 isMultiSelect = true,
-                showActivityIndicator = false
+                showActivityIndicator = true
             )
         )
 
-        // Total reservation above bottom_dock is recalculated for flow-occupying Bot status (compact & natural)
-        // while still keeping the last message cleanly above the 28.dp floating suggestions bar (dockTop + 32.dp)
-        val totalReserved = extraClearance + visibleActivityH
-        assertEquals(ChatTranscriptLayoutRules.TOTAL_BOTTOM_RESERVED_DP, totalReserved)
-        assertTrue("Last message must clear 32.dp floating pill top with breathing room", totalReserved >= 40f)
-        assertTrue("Idle clearance must remain compact when suggestions float", totalReserved <= 48f)
+        // Total idle reservation equals fixed suggestions clearance
+        val totalIdleReserved = extraClearance + hiddenActivityH
+        assertEquals(ChatTranscriptLayoutRules.TOTAL_BOTTOM_RESERVED_DP, totalIdleReserved)
+        assertEquals(44f, totalIdleReserved)
 
         // Jump-to-bottom FAB lifts above floating suggestions when visible
         val fabIdle = ChatTranscriptLayoutRules.computeJumpFabBottomPaddingDp(70f, hasFloatingOverlay = false)

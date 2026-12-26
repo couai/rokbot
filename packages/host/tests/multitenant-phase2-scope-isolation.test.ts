@@ -86,22 +86,23 @@ describe('Multi-Tenant Phase 2: Data Plane vs Control Plane Scope Isolation', ()
     expect(memberBotAfter.unreadCount).toBe(3);
   });
 
-  it('2. allows admin read-only viewAsUserId inspection while blocking mutations and member viewAsUserId', async () => {
+  it('2. blocks cross-tenant bot inspection even for admins across rpc, /local, and /admin APIs', async () => {
     const tenantsRes = await fetch(`${server.url}/local/admin/tenants`, {
       headers: { Authorization: `Bearer ${adminToken}` },
     });
-    expect(tenantsRes.status).toBe(200);
-    const tenantsJson = (await tenantsRes.json()) as { tenants: Array<{ id: string; username: string; botCount: number }> };
-    expect(tenantsJson.tenants.some((t) => t.id === memberUserId && t.username === 'alice' && t.botCount === 1)).toBe(true);
+    expect(tenantsRes.status).toBe(404);
 
-    const viewList = await rpc(adminToken, 'listAgents', { viewAsUserId: memberUserId });
-    expect(viewList.status).toBe(200);
-    const viewed = viewList.body as Array<{ id: string; ownerUserId: string }>;
-    expect(viewed).toHaveLength(1);
-    expect(viewed[0]?.id).toBe(memberAgentId);
-
-    const viewGet = await rpc(adminToken, 'getAgent', { id: memberAgentId, viewAsUserId: memberUserId });
-    expect(viewGet.status).toBe(200);
+    for (const [method, args] of [
+      ['listAgents', { viewAsUserId: memberUserId }],
+      ['getAgent', { id: memberAgentId, viewAsUserId: memberUserId }],
+      ['getAgentTranscriptTail', { id: memberAgentId, viewAsUserId: memberUserId }],
+      ['searchConversation', { agentId: memberAgentId, query: 'hi', viewAsUserId: memberUserId }],
+    ] as const) {
+      const admView = await rpc(adminToken, method, { ...args });
+      expect(admView.status).toBe(403);
+      const memView = await rpc(memberToken, method, { ...args });
+      expect(memView.status).toBe(403);
+    }
 
     // Mutations must still be denied!
     const sendMut = await rpc(adminToken, 'sendPrompt', {
@@ -111,9 +112,40 @@ describe('Multi-Tenant Phase 2: Data Plane vs Control Plane Scope Isolation', ()
     });
     expect(sendMut.status).toBe(404);
 
-    // Member passing viewAsUserId gets 403
-    const memView = await rpc(memberToken, 'listAgents', { viewAsUserId: adminUserId });
-    expect(memView.status).toBe(403);
+    // Admin Console APIs must never expose other users' bots
+    const admAgents = (await (
+      await fetch(`${server.url}/admin/api/agents`, { headers: { Cookie: adminCookie } })
+    ).json()) as { agents: Array<{ id: string }> };
+    expect(admAgents.agents.some((a) => a.id === 'main')).toBe(true);
+    expect(admAgents.agents.some((a) => a.id === memberAgentId)).toBe(false);
+
+    const admOverview = (await (
+      await fetch(`${server.url}/admin/api/overview`, { headers: { Cookie: adminCookie } })
+    ).json()) as { agents: Array<{ id: string }>; bots: Array<{ id: string }> };
+    expect(admOverview.agents.some((a) => a.id === memberAgentId)).toBe(false);
+    expect(admOverview.bots.some((a) => a.id === memberAgentId)).toBe(false);
+
+    const admTasks = (await (
+      await fetch(`${server.url}/admin/api/tasks/overview`, { headers: { Cookie: adminCookie } })
+    ).json()) as { bots: Array<{ agentId: string }> };
+    expect(admTasks.bots.some((b) => b.agentId === memberAgentId)).toBe(false);
+
+    const admProactive = (await (
+      await fetch(`${server.url}/admin/api/proactive/settings`, { headers: { Cookie: adminCookie } })
+    ).json()) as { bots: Record<string, unknown> };
+    expect(Object.prototype.hasOwnProperty.call(admProactive.bots, memberAgentId)).toBe(false);
+
+    for (const [subPath, method] of [
+      [`/admin/api/agents/${memberAgentId}/tool-permissions`, 'GET'],
+      [`/admin/api/agents/${memberAgentId}/box`, 'GET'],
+      [`/admin/api/agents/${memberAgentId}/vnc-ticket`, 'POST'],
+    ] as const) {
+      const r = await fetch(`${server.url}${subPath}`, {
+        method,
+        headers: { Cookie: adminCookie, 'x-rokbot-csrf': '1' },
+      });
+      expect(r.status).toBe(404);
+    }
   });
 
   it('3. prevents admin personal bot tools (ListAgents, search_transcripts, DeleteAgent) from crossing tenants', async () => {
@@ -162,6 +194,7 @@ describe('Multi-Tenant Phase 2: Data Plane vs Control Plane Scope Isolation', ()
     });
     expect(selfReport.totals.total).toBe(150);
 
+    server.db.updateAgentFields(memberAgentId, { name: 'ALICE_PRIVATE_BOT_999' });
     const allReport = buildUsageReport(server.db, adminUserId, 'admin', {
       timeZone: 'UTC',
       range: '7d',
@@ -171,6 +204,12 @@ describe('Multi-Tenant Phase 2: Data Plane vs Control Plane Scope Isolation', ()
       limit: 50,
     });
     expect(allReport.totals.total).toBe(1150);
+    const serializedAllReport = JSON.stringify(allReport);
+    expect(serializedAllReport).not.toContain(memberAgentId);
+    expect(serializedAllReport).not.toContain('ALICE_PRIVATE_BOT_999');
+    expect(allReport.dimensions.agent.some((d) => d.key === '__other_user_bot__' && d.label === 'Other User Bot')).toBe(true);
+    expect(allReport.options.agent.some((d) => d.key === '__other_user_bot__' && d.label === 'Other User Bot')).toBe(true);
+    expect(allReport.dimensions.user.some((d) => d.key === memberUserId)).toBe(true);
 
     const selfOverview = buildUsageOverview(server.db, adminUserId, 'admin', 'UTC', '7d');
     expect(selfOverview.total).toBe(150);

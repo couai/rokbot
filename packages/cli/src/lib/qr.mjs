@@ -1,4 +1,4 @@
-// Cleanroom QR Code generator (Byte mode, EC level L, Versions 1-10) rendering crisp
+// Cleanroom QR Code generator (Byte mode, EC level L, Versions 1-20) rendering crisp
 // Unicode half-block matrices directly in the terminal. Zero external dependencies.
 
 // [version, dataCodewords, ecCodewordsPerBlock, numBlocks]
@@ -14,6 +14,16 @@ const VER_SPECS = [
   [8, 194, 24, 2],
   [9, 232, 30, 2],
   [10, 274, 18, 4],
+  [11, 324, 20, 4],
+  [12, 370, 24, 4],
+  [13, 428, 26, 4],
+  [14, 461, 30, 4],
+  [15, 523, 22, 6],
+  [16, 589, 24, 6],
+  [17, 647, 28, 6],
+  [18, 721, 30, 6],
+  [19, 795, 28, 7],
+  [20, 861, 28, 8],
 ];
 
 const ALIGN_CENTERS = [
@@ -28,6 +38,16 @@ const ALIGN_CENTERS = [
   [6, 24, 42],
   [6, 26, 46],
   [6, 28, 50],
+  [6, 30, 54],
+  [6, 32, 58],
+  [6, 34, 62],
+  [6, 26, 46, 66],
+  [6, 26, 48, 70],
+  [6, 26, 50, 74],
+  [6, 30, 54, 78],
+  [6, 30, 56, 82],
+  [6, 30, 58, 86],
+  [6, 34, 62, 90],
 ];
 
 const GF_EXP = new Uint8Array(512);
@@ -211,14 +231,17 @@ function writeFormatInfo(grid, size, maskPattern = 0) {
   for (let i = 0; i < 10; i++) rem = (rem << 1) ^ ((rem >> 9) * 0x537);
   const bits = ((data << 10) | rem) ^ 0x5412;
 
-  for (let i = 0; i <= 5; i++) grid[8][i] = (bits >> i) & 1;
-  grid[8][7] = (bits >> 6) & 1;
-  grid[8][8] = (bits >> 7) & 1;
-  grid[7][8] = (bits >> 8) & 1;
-  for (let i = 9; i < 15; i++) grid[14 - i][8] = (bits >> i) & 1;
+  // ISO/IEC 18004 Figure 25: fb=0 is LSB -> (0,8) & (8,size-1); fb=14 is MSB -> (8,0) & (size-1,8)
+  for (let fb = 0; fb < 15; fb++) {
+    const fbit = (bits >>> fb) & 1;
+    if (fb < 8) grid[8][size - 1 - fb] = fbit;
+    else if (fb === 8) grid[8][7] = fbit;
+    else grid[8][14 - fb] = fbit;
 
-  for (let i = 0; i < 8; i++) grid[size - 1 - i][8] = (bits >> i) & 1;
-  for (let i = 8; i < 15; i++) grid[8][size - 15 + i] = (bits >> i) & 1;
+    if (fb < 6) grid[fb][8] = fbit;
+    else if (fb < 8) grid[fb + 1][8] = fbit;
+    else grid[size - 15 + fb][8] = fbit;
+  }
   grid[size - 8][8] = 1;
 }
 

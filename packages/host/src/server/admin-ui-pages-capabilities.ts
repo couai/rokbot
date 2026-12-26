@@ -28,6 +28,11 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
       descEn: 'Safety review for tools & outputs',
       svg: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>'
     },
+    decisionGate: {
+      descZh: '自动审核前置快速决策模型（可选，支持 createDecision / Moderation / 快模型）',
+      descEn: 'Optional fast pre-screen gate for Auto-review (createDecision / Moderation / fast classifier)',
+      svg: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>'
+    },
     subagent: {
       descZh: '并行子任务与后台 Agent 执行',
       descEn: 'Parallel subtasks & worker agents',
@@ -84,6 +89,12 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
         if (!sr || !valid[sr.profileId]) delete cfg.scenarioRoutes[sk];
       });
     }
+    if (cfg.adaptiveRouting && cfg.adaptiveRouting.tiers) {
+      Object.keys(cfg.adaptiveRouting.tiers).forEach(function (tk) {
+        var tr = cfg.adaptiveRouting.tiers[tk];
+        if (!tr || !valid[tr.profileId]) delete cfg.adaptiveRouting.tiers[tk];
+      });
+    }
   }
 
   function captureRoutingFormDraft(cfg) {
@@ -123,6 +134,29 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
           delete cfg.scenarioRoutes[sc.key];
         }
       });
+    }
+    var arEnabledEl = document.getElementById('adaptiveRoutingEnabled');
+    var arModelEl = document.getElementById('adaptiveClassifierModel');
+    if (arEnabledEl || arModelEl) {
+      var arEnabled = Boolean(arEnabledEl && arEnabledEl.checked);
+      var arModel = arModelEl ? String(arModelEl.value || '').trim() : '';
+      var arTiers = {};
+      ['simple', 'medium', 'complex'].forEach(function (tierKey) {
+        var tpEl = document.querySelector('[data-adaptive-tier-profile="' + tierKey + '"]');
+        var teEl = document.querySelector('[data-adaptive-tier-effort="' + tierKey + '"]');
+        if (tpEl && tpEl.value) {
+          arTiers[tierKey] = { profileId: tpEl.value, effort: teEl ? teEl.value : 'auto' };
+        }
+      });
+      if (arModel) {
+        cfg.adaptiveRouting = {
+          enabled: arEnabled,
+          classifierModel: arModel,
+          tiers: Object.keys(arTiers).length > 0 ? arTiers : null
+        };
+      } else {
+        cfg.adaptiveRouting = null;
+      }
     }
     var botOverrideEls = document.querySelectorAll('[data-bot-override-profile]');
     if (botOverrideEls && botOverrideEls.length > 0) {
@@ -613,6 +647,29 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
     return [];
   }
 
+  function isUiDecisionModelId(id) {
+    var bare = String(id || '').trim().toLowerCase().replace(/^[^/]+\\//, '');
+    return bare.indexOf('gemini-decision') === 0 ||
+      bare.indexOf('-decision-') !== -1 ||
+      /-decision$/.test(bare) ||
+      bare.indexOf('omni-moderation') === 0 ||
+      bare.indexOf('text-moderation') === 0 ||
+      bare.indexOf('-moderation') !== -1 ||
+      bare === 'jev-latest' ||
+      bare.indexOf('jev-') === 0 ||
+      bare.indexOf('llama-guard') !== -1 ||
+      bare.indexOf('shieldgemma') !== -1 ||
+      bare.indexOf('rerank') !== -1;
+  }
+
+  function cleanApiKeyInput(val) {
+    return String(val || '').trim().replace(/^bearer\\s+/i, '').trim();
+  }
+
+  function isLikelyUrlAsApiKey(val) {
+    return /^https?:\\/\\//i.test(cleanApiKeyInput(val));
+  }
+
   function getProviderCatalogByModality(pid, cfg) {
     var providers = (cfg && cfg.providers) || [];
     var profiles = (cfg && cfg.profiles) || [];
@@ -622,11 +679,79 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
     var catEntry = syncedMap[pid] || { models: [], syncedAtMs: 0, source: 'fallback' };
     var allCatModels = Array.isArray(catEntry.models) ? catEntry.models : [];
 
-    var chatModels = allCatModels.filter(function (m) { return !m.modality || m.modality === 'chat'; });
+    var profKey = provProfiles.map(function (pr) { return pr.id + ':' + pr.model + ':' + (pr.contextWindowTokens || 0); }).join('|');
+    var catLen = Array.isArray(state.providerCatalog) ? state.providerCatalog.length : 0;
+    var provBaseKey = prov ? String(prov.baseUrl || '') : '';
+    state._provCatCache = state._provCatCache || {};
+    var cached = state._provCatCache[pid];
+    if (
+      cached &&
+      cached.modelsRef === catEntry.models &&
+      cached.modelsLen === allCatModels.length &&
+      cached.profKey === profKey &&
+      cached.catLen === catLen &&
+      cached.provBaseKey === provBaseKey
+    ) {
+      return cached.result;
+    }
+
+    var nonChatCatIds = {};
+    allCatModels.forEach(function (m) {
+      if (m && m.modality && m.modality !== 'chat') nonChatCatIds[m.id] = true;
+    });
+    var chatModels = allCatModels.filter(function (m) { return (!m.modality || m.modality === 'chat') && !isUiDecisionModelId(m.id); });
     var seenChat = {};
     chatModels.forEach(function (m) { seenChat[m.id] = true; });
+    var decisionModels = allCatModels.filter(function (m) { return m.modality === 'decision'; });
+    var seenDecision = {};
+    decisionModels.forEach(function (m) { seenDecision[m.id] = true; });
+
+    if (prov && Array.isArray(state.providerCatalog)) {
+      var provBaseLow = String(prov.baseUrl || '').replace(/\\/+$/, '').toLowerCase();
+      var provHost = '';
+      try { provHost = new URL(prov.baseUrl || '').hostname.toLowerCase(); } catch (e) {}
+      var matchedPreset = state.providerCatalog.find(function (item) {
+        if (!item) return false;
+        if (prov.id === ('prov-' + item.id) || prov.id === item.id) return true;
+        if (item.baseUrl && provBaseLow && item.baseUrl.replace(/\\/+$/, '').toLowerCase() === provBaseLow) return true;
+        if (provHost && item.baseUrl) {
+          try {
+            var ih = new URL(item.baseUrl).hostname.toLowerCase();
+            if (ih && ih !== 'your-relay.example.com' && ih !== 'your_resource.openai.azure.com' && ih === provHost) return true;
+          } catch (e2) {}
+        }
+        return false;
+      });
+      if (matchedPreset && Array.isArray(matchedPreset.mediaModels)) {
+        matchedPreset.mediaModels.forEach(function (mm) {
+          if (mm && mm.modality === 'decision' && mm.id && !seenDecision[mm.id]) {
+            seenDecision[mm.id] = true;
+            decisionModels.push({
+              id: mm.id,
+              displayName: mm.displayName || mm.id,
+              modality: 'decision',
+              source: 'builtin'
+            });
+          }
+        });
+      }
+    }
+
     provProfiles.forEach(function (pr) {
-      if (!seenChat[pr.model]) {
+      if (isUiDecisionModelId(pr.model)) {
+        if (!seenDecision[pr.model]) {
+          seenDecision[pr.model] = true;
+          decisionModels.push({
+            id: pr.model,
+            displayName: pr.model,
+            modality: 'decision',
+            family: pr.model.replace(/-\\d{8}$/, ''),
+            source: 'manual'
+          });
+        }
+        return;
+      }
+      if (!seenChat[pr.model] && !nonChatCatIds[pr.model]) {
         seenChat[pr.model] = true;
         chatModels.push({
           id: pr.model,
@@ -641,20 +766,31 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
       }
     });
 
-    return {
+    var result = {
       prov: prov,
       provProfiles: provProfiles,
       catEntry: catEntry,
       chat: chatModels,
+      decision: decisionModels,
       image: allCatModels.filter(function (m) { return m.modality === 'image'; }),
       video: allCatModels.filter(function (m) { return m.modality === 'video'; }),
       tts: allCatModels.filter(function (m) { return m.modality === 'tts'; }),
       stt: allCatModels.filter(function (m) { return m.modality === 'stt'; }),
       realtime: allCatModels.filter(function (m) { return m.modality === 'realtime'; })
     };
+    state._provCatCache[pid] = {
+      modelsRef: catEntry.models,
+      modelsLen: allCatModels.length,
+      profKey: profKey,
+      catLen: catLen,
+      provBaseKey: provBaseKey,
+      result: result
+    };
+    return result;
   }
 
   function modalitySearchAliases(mod) {
+    if (mod === 'decision') return 'decision guardrail moderation classifier rerank 决策 审核 路由 重排';
     if (mod === 'image') return 'image img 图像 图片 生图';
     if (mod === 'video') return 'video vid 视频 生成视频';
     if (mod === 'tts') return 'tts speech audio voice 语音 合成 朗读';
@@ -764,60 +900,45 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
     return parts.join(', ');
   }
 
-  function renderSingleProviderDetailHtml(p, cfg, defRoute) {
-    var providers = (cfg && cfg.providers) || [];
-    var profiles = (cfg && cfg.profiles) || [];
-    var syncedMap = state.syncedCatalogs || (state.modelResp && state.modelResp.syncedCatalogs) || {};
+  function renderProviderProfileRowHtml(pr, profiles, defRoute) {
+    var isDefault = defRoute && defRoute.profileId === pr.id;
+    var testRes = state.profileTestResults[pr.id];
+    var testBadge = '';
+    if (testRes) {
+      testBadge = testRes.ok
+        ? '<span class="badge badge-success">' + esc(String(testRes.latencyMs || 0)) + 'ms</span>'
+        : '<span class="badge badge-danger">' + esc(t('失败', 'Failed')) + '</span>';
+    }
+    var ctxK = fmtShortCtx(pr.contextWindowTokens || 128000);
+    return (
+      '<div class="model-profile-row' + (isDefault ? ' is-default' : '') + '">' +
+      '<div class="row" style="gap:10px;min-width:0;flex:1;cursor:pointer" data-default-profile="' + esc(pr.id) + '">' +
+      '<span class="model-radio' + (isDefault ? ' checked' : '') + '"></span>' +
+      '<div style="min-width:0;flex:1">' +
+      '<div class="row" style="gap:6px"><strong>' + esc(pr.name) + '</strong><span class="badge mono">' + esc(pr.model) + '</span><span class="badge">' + ctxK + '</span>' + testBadge + '</div>' +
+      (testRes && !testRes.ok ? '<div style="font-size:11.5px;color:var(--danger);margin-top:2px">' + esc(testRes.error || 'Error') + '</div>' : '') +
+      '</div>' +
+      '</div>' +
+      '<div class="row" style="gap:6px">' +
+      '<button type="button" class="btn btn-secondary btn-sm" data-test-profile="' + esc(pr.id) + '">' + esc(t('测试', 'Test')) + '</button>' +
+      '<button type="button" class="btn btn-ghost btn-sm" data-edit-profile="' + esc(pr.id) + '">' + esc(t('编辑', 'Edit')) + '</button>' +
+      (profiles.length > 1 ? '<button type="button" class="btn btn-danger btn-sm" data-del-profile="' + esc(pr.id) + '">' + esc(t('删除', 'Delete')) + '</button>' : '') +
+      '</div>' +
+      '</div>'
+    );
+  }
+
+  function renderProviderAccountsInnerHtml(p, cfg) {
     var oauthAccounts = state.oauthAccounts || [];
     var oauthQuotas = state.oauthQuotas || [];
-    var mc = state.mediaConfig || {};
-    var filters = state.providerFilters || {};
-    var advOpenMap = state.providerAdvOpen || {};
-    var profListOpenMap = state.providerProfListOpen || {};
-    var searchMap = state.providerModelSearches || {};
-    var expandMap = state.providerModelExpanded || {};
-    var mediaExpandMap = state.providerMediaExpanded || {};
     var addKeyOpenMap = state.providerAddKeyOpen || {};
+    var editKeyMap = state.providerEditKeyId || {};
     var creditsMap = state.providerCredits || {};
     var isOR = isUiOpenRouterProvider(p);
-
-    var renderProfileRow = function (pr) {
-      var isDefault = defRoute && defRoute.profileId === pr.id;
-      var testRes = state.profileTestResults[pr.id];
-      var testBadge = '';
-      if (testRes) {
-        testBadge = testRes.ok
-          ? '<span class="badge badge-success">' + esc(String(testRes.latencyMs || 0)) + 'ms</span>'
-          : '<span class="badge badge-danger">' + esc(t('失败', 'Failed')) + '</span>';
-      }
-      var ctxK = fmtShortCtx(pr.contextWindowTokens || 128000);
-      return (
-        '<div class="model-profile-row' + (isDefault ? ' is-default' : '') + '">' +
-        '<div class="row" style="gap:10px;min-width:0;flex:1;cursor:pointer" data-default-profile="' + esc(pr.id) + '">' +
-        '<span class="model-radio' + (isDefault ? ' checked' : '') + '"></span>' +
-        '<div style="min-width:0;flex:1">' +
-        '<div class="row" style="gap:6px"><strong>' + esc(pr.name) + '</strong><span class="badge mono">' + esc(pr.model) + '</span><span class="badge">' + ctxK + '</span>' + testBadge + '</div>' +
-        (testRes && !testRes.ok ? '<div style="font-size:11.5px;color:var(--danger);margin-top:2px">' + esc(testRes.error || 'Error') + '</div>' : '') +
-        '</div>' +
-        '</div>' +
-        '<div class="row" style="gap:6px">' +
-        '<button type="button" class="btn btn-secondary btn-sm" data-test-profile="' + esc(pr.id) + '">' + esc(t('测试', 'Test')) + '</button>' +
-        '<button type="button" class="btn btn-ghost btn-sm" data-edit-profile="' + esc(pr.id) + '">' + esc(t('编辑', 'Edit')) + '</button>' +
-        (profiles.length > 1 ? '<button type="button" class="btn btn-danger btn-sm" data-del-profile="' + esc(pr.id) + '">' + esc(t('删除', 'Delete')) + '</button>' : '') +
-        '</div>' +
-        '</div>'
-      );
-    };
-
-    var provProfiles = profiles.filter(function (pr) { return pr.providerId === p.id; });
-    var catEntry = syncedMap[p.id] || { models: [], syncedAtMs: 0, source: 'fallback' };
-    var allCatModels = Array.isArray(catEntry.models) ? catEntry.models : [];
     var isDemo = p.baseUrl === 'demo://local';
     var isOAuth = p.authType === 'oauth';
-
-    // Accounts section: OAuth accounts OR Magpie multi-API-key box
     var linkedAccts = isOAuth ? oauthAccounts.filter(function (a) { return a.providerId === p.id; }) : [];
-    var accountsSectionHtml = '';
+
     if (isOAuth && p.oauthProviderId) {
       var acctRowsHtml = linkedAccts.map(function (acc) {
         var qCard = oauthQuotas.find(function (c) { return c.accountId === acc.id; }) || null;
@@ -863,99 +984,147 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
       }).join('');
 
       var cleanName = cleanOAuthDisplayName(p.name, p.oauthProviderId);
-      accountsSectionHtml =
-        '<div class="mq-section-row">' +
-        '<div class="mq-section-label">' + esc(t('账号', 'Accounts')) + '</div>' +
-        '<div class="mq-section-content">' +
-        '<div class="mq-accounts-box">' +
+      return (
         acctRowsHtml +
         '<button type="button" class="mq-acct-action" data-oauth-start="' + esc(p.oauthProviderId) + '"><span>&#65291;</span><span>' + esc(t('添加另一个 ' + cleanName + ' 账号', 'Add another ' + cleanName + ' account')) + '</span></button>' +
         '<button type="button" class="mq-acct-action" data-oauth-import-for="' + esc(p.id) + '"><span>&#65291;</span><span>' + esc(t('从文件导入账号...', 'Import account from JSON...')) + '</span></button>' +
         '<button type="button" class="mq-acct-action" data-oauth-remote="' + esc(p.oauthProviderId) + '"><span>&#65291;</span><span>' + esc(t('在另一台电脑上登录...', 'Sign in on another computer...')) + '</span></button>' +
-        (linkedAccts[0] ? '<button type="button" class="mq-acct-action" data-oauth-export="' + esc(linkedAccts[0].id) + '"><span>&#8593;</span><span>' + esc(t('导出账号到文件...', 'Export account to JSON...')) + '</span></button>' : '') +
-        '</div>' +
-        '</div>' +
-        '</div>';
-    } else if (!isDemo) {
-      var keyList = (Array.isArray(p.apiKeys) && p.apiKeys.length > 0)
-        ? p.apiKeys
-        : (p.hasApiKey
-            ? [{ id: 'key-primary', keyPreview: p.keyPreview || '****', hasApiKey: true, protocol: 'any', active: true }]
-            : []);
-      var credInfo = creditsMap[p.id] || null;
-      var credPillHtml = credInfo
-        ? (credInfo.loading
-            ? '<span class="badge">' + esc(t('查询中...', 'Checking...')) + '</span>'
-            : (credInfo.ok
-                ? '<span class="mq-credits-pill">' + esc(t('剩余 $', 'Left $') + Number(credInfo.remainingCredits || 0).toFixed(2) + t(' · 已用 $', ' · Used $') + Number(credInfo.totalUsage || 0).toFixed(2)) + '</span>'
-                : '<span class="badge badge-danger" title="' + esc(credInfo.error || '') + '">' + esc(t('查询失败', 'Error')) + '</span>'))
-        : '';
+        (linkedAccts[0] ? '<button type="button" class="mq-acct-action" data-oauth-export="' + esc(linkedAccts[0].id) + '"><span>&#8593;</span><span>' + esc(t('导出账号到文件...', 'Export account to JSON...')) + '</span></button>' : '')
+      );
+    }
 
-      var keyRowsHtml = keyList.map(function (ke, kIdx) {
-        var isActKey = ke.active !== false && (kIdx === 0 || keyList.every(function (x, xi) { return xi >= kIdx || x.active === false; }) || ke.active === true);
-        var concTxt = ke.concurrencyLimit > 0 ? (t('并发 ', 'Conc ') + ke.concurrencyLimit) : t('并发不限', 'Unlimited conc');
-        var spendTxt = ke.spendLimitUsd > 0 ? (t('上限 $', 'Limit $') + ke.spendLimitUsd) : t('无消费上限', 'No spend cap');
-        var protoVal = ke.protocol || 'any';
-        return (
-          '<div class="mq-key-row">' +
-          '<button type="button" class="mq-acct-check' + (isActKey ? ' active' : '') + '" data-key-activate="' + esc(p.id) + '" data-key-id="' + esc(ke.id) + '" title="' + esc(t('设为当前使用密钥', 'Use this key')) + '">&#10003;</button>' +
-          '<strong class="mono" style="font-size:12.5px">' + esc(ke.keyPreview || (ke.hasApiKey ? '****' : t('未设置', 'Unset'))) + '</strong>' +
-          (ke.label ? '<span class="badge">' + esc(ke.label) + '</span>' : '') +
-          '<button type="button" class="mq-icon-btn" style="width:22px;height:22px" data-key-copy="' + esc(ke.keyPreview || '') + '" title="' + esc(t('复制掩码标识', 'Copy mask')) + '">&#128203;</button>' +
-          '<button type="button" class="mq-icon-btn" style="width:22px;height:22px" data-edit-provider="' + esc(p.id) + '" title="' + esc(t('编辑密钥', 'Edit key')) + '">&#9998;</button>' +
-          '<select class="select mq-key-proto-select" data-select-compact="1" data-key-protocol="' + esc(p.id) + '" data-key-id="' + esc(ke.id) + '">' +
-          [['any', t('任意协议', 'Any protocol')], ['openai', 'OpenAI'], ['anthropic', 'Anthropic'], ['openai-responses', 'Responses']].map(function (opt) {
+    if (isDemo) return '';
+
+    var keyList = (Array.isArray(p.apiKeys) && p.apiKeys.length > 0)
+      ? p.apiKeys
+      : (p.hasApiKey
+          ? [{ id: 'key-primary', keyPreview: p.keyPreview || '****', hasApiKey: true, protocol: 'any', active: true }]
+          : []);
+    var activeKeyIdx = keyList.findIndex(function (x) { return x && x.active === true; });
+    if (activeKeyIdx < 0 && keyList.length > 0) activeKeyIdx = 0;
+
+    var credInfo = creditsMap[p.id] || null;
+    var credPillHtml = credInfo
+      ? (credInfo.loading
+          ? '<span class="badge">' + esc(t('查询中...', 'Checking...')) + '</span>'
+          : (credInfo.ok
+              ? '<span class="mq-credits-pill">' + esc(t('剩余 $', 'Left $') + Number(credInfo.remainingCredits || 0).toFixed(2) + t(' · 已用 $', ' · Used $') + Number(credInfo.totalUsage || 0).toFixed(2)) + '</span>'
+              : '<span class="badge badge-danger" title="' + esc(credInfo.error || '') + '">' + esc(t('查询失败', 'Error')) + '</span>'))
+      : '';
+    var editingKeyId = editKeyMap[p.id] || '';
+
+    var keyRowsHtml = keyList.map(function (ke, kIdx) {
+      var isActKey = kIdx === activeKeyIdx;
+      var concTxt = ke.concurrencyLimit > 0 ? (t('并发 ', 'Conc ') + ke.concurrencyLimit) : t('并发不限', 'Unlimited conc');
+      var spendTxt = ke.spendLimitUsd > 0 ? (t('上限 $', 'Limit $') + ke.spendLimitUsd) : t('无消费上限', 'No spend cap');
+      var protoVal = ke.protocol || 'any';
+      var previewText = ke.keyPreview || (ke.hasApiKey ? '****' : t('未设置', 'Unset'));
+      var looksLikeUrl = /^https?(?:\\.\\.\\.|[:\\/])/i.test(previewText);
+      var isEditingThis = editingKeyId === ke.id;
+      var editInputId = 'editApiKeyVal_' + p.id + '_' + ke.id;
+
+      var warnHtml = looksLikeUrl
+        ? '<div class="mq-key-warn-row">' + esc(t('当前存储的值疑似网址而非 API Key，请点击编辑图标替换为有效密钥（例如 sk-or-v1-...）。', 'Stored value looks like a URL instead of an API key. Click edit to replace it.')) + '</div>'
+        : '';
+      var credErrHtml = (isOR && isActKey && credInfo && !credInfo.loading && !credInfo.ok && credInfo.error)
+        ? '<div class="mq-key-err-row">' + esc(t('余额查询失败：', 'Credits check failed: ') + String(credInfo.error).slice(0, 160)) + '</div>'
+        : '';
+      var editFormHtml = isEditingThis
+        ? '<div class="mq-key-inline-form">' +
+          '<div class="row" style="gap:7px;flex-wrap:wrap;align-items:center">' +
+          '<input class="input mono" id="' + esc(editInputId) + '" name="rokbot_edit_key_' + esc(p.id) + '_' + esc(ke.id) + '" type="password" autocomplete="new-password" style="flex:1;min-width:190px;height:30px;font-size:12px" placeholder="' + esc(t('粘贴新 API Key（如 sk-or-v1-...），留空保持原密钥', 'Paste new API key, leave blank to keep')) + '" />' +
+          '<button type="button" class="btn btn-ghost btn-xs" data-toggle-secret-vis="' + esc(editInputId) + '">' + esc(t('显示', 'Show')) + '</button>' +
+          '<input class="input" id="editApiKeyLabel_' + esc(p.id) + '_' + esc(ke.id) + '" style="width:110px;height:30px;font-size:12px" value="' + esc(ke.label || '') + '" placeholder="' + esc(t('备注（可选）', 'Label')) + '" />' +
+          '<select class="select" id="editApiKeyProto_' + esc(p.id) + '_' + esc(ke.id) + '" style="width:112px;height:30px;font-size:11.5px">' +
+          [['any', t('任意协议', 'Any')], ['openai', 'OpenAI'], ['anthropic', 'Anthropic'], ['openai-responses', 'Responses']].map(function (opt) {
             return '<option value="' + opt[0] + '"' + (protoVal === opt[0] ? ' selected' : '') + '>' + esc(opt[1]) + '</option>';
           }).join('') +
           '</select>' +
-          '<span class="mq-key-meta-tag">' + esc(concTxt) + '</span>' +
-          '<span class="mq-key-meta-tag">' + esc(spendTxt) + '</span>' +
-          '<span class="spacer"></span>' +
-          (isOR && isActKey ? credPillHtml : '') +
-          (isOR && isActKey ? '<button type="button" class="btn btn-secondary btn-xs" data-check-or-credits="' + esc(p.id) + '" data-key-id="' + esc(ke.id) + '">' + esc(t('查询余额', 'Credits')) + '</button>' : '') +
-          (isActKey ? '<span class="badge badge-success">' + esc(t('使用中', 'Active')) + '</span>' : '<button type="button" class="btn btn-secondary btn-xs" data-key-activate="' + esc(p.id) + '" data-key-id="' + esc(ke.id) + '">' + esc(t('切换', 'Use')) + '</button>') +
-          (keyList.length > 1 ? '<button type="button" class="btn btn-ghost btn-xs" style="color:var(--danger)" data-key-del="' + esc(p.id) + '" data-key-id="' + esc(ke.id) + '">&times;</button>' : '') +
-          '</div>'
-        );
-      }).join('');
-
-      var isAddKeyOpen = Boolean(addKeyOpenMap[p.id]);
-      var addKeyFormHtml = isAddKeyOpen
-        ? '<div class="mq-key-inline-form">' +
-          '<div class="row" style="gap:7px;flex-wrap:wrap">' +
-          '<input class="input mono" id="newApiKeyVal_' + esc(p.id) + '" type="password" style="flex:1;min-width:180px;height:30px;font-size:12px" placeholder="sk-or-v1-..." />' +
-          '<input class="input" id="newApiKeyLabel_' + esc(p.id) + '" style="width:110px;height:30px;font-size:12px" placeholder="' + esc(t('备注（可选）', 'Label')) + '" />' +
-          '<select class="select" id="newApiKeyProto_' + esc(p.id) + '" style="width:108px;height:30px;font-size:11.5px">' +
-          '<option value="any">' + esc(t('任意协议', 'Any')) + '</option><option value="openai">OpenAI</option><option value="anthropic">Anthropic</option><option value="openai-responses">Responses</option></select>' +
           '</div>' +
           '<div class="row" style="gap:7px;flex-wrap:wrap;justify-content:space-between">' +
           '<div class="row" style="gap:7px">' +
-          '<input class="input" id="newApiKeyConc_' + esc(p.id) + '" type="number" min="0" style="width:110px;height:28px;font-size:11.5px" placeholder="' + esc(t('并发限制(0不限)', 'Conc (0=unlim)')) + '" />' +
-          '<input class="input" id="newApiKeySpend_' + esc(p.id) + '" type="number" min="0" step="0.5" style="width:120px;height:28px;font-size:11.5px" placeholder="' + esc(t('消费上限($)', 'Spend cap ($)')) + '" />' +
+          '<input class="input" id="editApiKeyConc_' + esc(p.id) + '_' + esc(ke.id) + '" type="number" min="0" style="width:115px;height:28px;font-size:11.5px" value="' + esc(ke.concurrencyLimit > 0 ? String(ke.concurrencyLimit) : '') + '" placeholder="' + esc(t('并发限制(0不限)', 'Conc (0=unlim)')) + '" />' +
+          '<input class="input" id="editApiKeySpend_' + esc(p.id) + '_' + esc(ke.id) + '" type="number" min="0" step="0.5" style="width:120px;height:28px;font-size:11.5px" value="' + esc(ke.spendLimitUsd > 0 ? String(ke.spendLimitUsd) : '') + '" placeholder="' + esc(t('消费上限($)', 'Spend cap ($)')) + '" />' +
           '</div>' +
           '<div class="row" style="gap:6px">' +
-          '<button type="button" class="btn btn-secondary btn-xs" data-toggle-add-key="' + esc(p.id) + '">' + esc(t('取消', 'Cancel')) + '</button>' +
-          '<button type="button" class="btn btn-xs" data-submit-add-key="' + esc(p.id) + '">' + esc(t('添加密钥', 'Add Key')) + '</button>' +
+          '<button type="button" class="btn btn-secondary btn-xs" data-cancel-edit-key="' + esc(p.id) + '">' + esc(t('取消', 'Cancel')) + '</button>' +
+          '<button type="button" class="btn btn-xs" data-submit-edit-key="' + esc(p.id) + '" data-key-id="' + esc(ke.id) + '">' + esc(t('保存密钥', 'Save Key')) + '</button>' +
           '</div></div></div>'
         : '';
 
-      accountsSectionHtml =
-        '<div class="mq-section-row">' +
-        '<div class="mq-section-label">' + esc(t('账号', 'Account')) + '</div>' +
-        '<div class="mq-section-content">' +
-        '<div class="mq-accounts-box">' +
-        (keyRowsHtml || '<div class="mq-key-row" style="color:var(--text-muted);font-size:12px">' + esc(t('尚未添加 API 密钥，点击下方添加。', 'No API key added yet. Click below to add one.')) + '</div>') +
-        addKeyFormHtml +
-        '<button type="button" class="mq-acct-action" data-toggle-add-key="' + esc(p.id) + '"><span>&#65291;</span><span>' + esc(t('添加另一个密钥', 'Add another API key')) + '</span></button>' +
+      return (
+        '<div class="mq-key-row">' +
+        '<button type="button" class="mq-acct-check' + (isActKey ? ' active' : '') + '" data-key-activate="' + esc(p.id) + '" data-key-id="' + esc(ke.id) + '" title="' + esc(t('设为当前使用密钥', 'Use this key')) + '">&#10003;</button>' +
+        '<strong class="mono" style="font-size:12.5px' + (looksLikeUrl ? ';color:var(--danger)' : '') + '">' + esc(previewText) + '</strong>' +
+        (looksLikeUrl ? '<span class="badge badge-danger">' + esc(t('疑似误填网址，请点击编辑填入 API Key', 'Looks like URL — edit key')) + '</span>' : '') +
+        (ke.label ? '<span class="badge">' + esc(ke.label) + '</span>' : '') +
+        '<button type="button" class="mq-icon-btn" style="width:22px;height:22px" data-key-copy="' + esc(ke.keyPreview || '') + '" title="' + esc(t('复制掩码标识', 'Copy mask')) + '">&#128203;</button>' +
+        '<button type="button" class="mq-icon-btn" style="width:22px;height:22px" data-edit-key-inline="' + esc(p.id) + '" data-key-id="' + esc(ke.id) + '" title="' + esc(t('编辑密钥', 'Edit key')) + '">&#9998;</button>' +
+        '<select class="select mq-key-proto-select" data-select-compact="1" data-key-protocol="' + esc(p.id) + '" data-key-id="' + esc(ke.id) + '">' +
+        [['any', t('任意协议', 'Any protocol')], ['openai', 'OpenAI'], ['anthropic', 'Anthropic'], ['openai-responses', 'Responses']].map(function (opt) {
+          return '<option value="' + opt[0] + '"' + (protoVal === opt[0] ? ' selected' : '') + '>' + esc(opt[1]) + '</option>';
+        }).join('') +
+        '</select>' +
+        '<span class="mq-key-meta-tag">' + esc(concTxt) + '</span>' +
+        '<span class="mq-key-meta-tag">' + esc(spendTxt) + '</span>' +
+        '<span class="spacer"></span>' +
+        (isOR && isActKey ? credPillHtml : '') +
+        (isOR && isActKey ? '<button type="button" class="btn btn-secondary btn-xs" data-check-or-credits="' + esc(p.id) + '" data-key-id="' + esc(ke.id) + '">' + esc(t('查询余额', 'Credits')) + '</button>' : '') +
+        (isActKey ? '<span class="badge badge-success">' + esc(t('使用中', 'Active')) + '</span>' : '<button type="button" class="btn btn-secondary btn-xs" data-key-activate="' + esc(p.id) + '" data-key-id="' + esc(ke.id) + '">' + esc(t('切换', 'Use')) + '</button>') +
+        (keyList.length > 1 ? '<button type="button" class="btn btn-ghost btn-xs" style="color:var(--danger)" data-key-del="' + esc(p.id) + '" data-key-id="' + esc(ke.id) + '">&times;</button>' : '') +
         '</div>' +
+        warnHtml +
+        credErrHtml +
+        editFormHtml
+      );
+    }).join('');
+
+    var isAddKeyOpen = Boolean(addKeyOpenMap[p.id]);
+    var addKeyInputId = 'newApiKeyVal_' + p.id;
+    var addKeyFormHtml = isAddKeyOpen
+      ? '<div class="mq-key-inline-form">' +
+        '<div class="row" style="gap:7px;flex-wrap:wrap;align-items:center">' +
+        '<input class="input mono" id="' + esc(addKeyInputId) + '" name="rokbot_add_key_' + esc(p.id) + '" type="password" autocomplete="new-password" style="flex:1;min-width:180px;height:30px;font-size:12px" placeholder="sk-or-v1-..." />' +
+        '<button type="button" class="btn btn-ghost btn-xs" data-toggle-secret-vis="' + esc(addKeyInputId) + '">' + esc(t('显示', 'Show')) + '</button>' +
+        '<input class="input" id="newApiKeyLabel_' + esc(p.id) + '" style="width:110px;height:30px;font-size:12px" placeholder="' + esc(t('备注（可选）', 'Label')) + '" />' +
+        '<select class="select" id="newApiKeyProto_' + esc(p.id) + '" style="width:108px;height:30px;font-size:11.5px">' +
+        '<option value="any">' + esc(t('任意协议', 'Any')) + '</option><option value="openai">OpenAI</option><option value="anthropic">Anthropic</option><option value="openai-responses">Responses</option></select>' +
         '</div>' +
-        '</div>';
-    }
+        '<div class="row" style="gap:7px;flex-wrap:wrap;justify-content:space-between">' +
+        '<div class="row" style="gap:7px">' +
+        '<input class="input" id="newApiKeyConc_' + esc(p.id) + '" type="number" min="0" style="width:110px;height:28px;font-size:11.5px" placeholder="' + esc(t('并发限制(0不限)', 'Conc (0=unlim)')) + '" />' +
+        '<input class="input" id="newApiKeySpend_' + esc(p.id) + '" type="number" min="0" step="0.5" style="width:120px;height:28px;font-size:11.5px" placeholder="' + esc(t('消费上限($)', 'Spend cap ($)')) + '" />' +
+        '</div>' +
+        '<div class="row" style="gap:6px">' +
+        '<button type="button" class="btn btn-secondary btn-xs" data-toggle-add-key="' + esc(p.id) + '">' + esc(t('取消', 'Cancel')) + '</button>' +
+        '<button type="button" class="btn btn-xs" data-submit-add-key="' + esc(p.id) + '">' + esc(t('添加密钥', 'Add Key')) + '</button>' +
+        '</div></div></div>'
+      : '';
+
+    return (
+      (keyRowsHtml || '<div class="mq-key-row" style="color:var(--text-muted);font-size:12px">' + esc(t('尚未添加 API 密钥，点击下方添加。', 'No API key added yet. Click below to add one.')) + '</div>') +
+      addKeyFormHtml +
+      '<button type="button" class="mq-acct-action" data-toggle-add-key="' + esc(p.id) + '"><span>&#65291;</span><span>' + esc(t('添加另一个密钥', 'Add another API key')) + '</span></button>'
+    );
+  }
+
+  function renderProviderModelsParts(p, cfg, defRoute) {
+    var profiles = (cfg && cfg.profiles) || [];
+    var mc = state.mediaConfig || {};
+    var filters = state.providerFilters || {};
+    var profListOpenMap = state.providerProfListOpen || {};
+    var searchMap = state.providerModelSearches || {};
+    var modelLimitMap = state.providerModelLimit || {};
+    var mediaLimitMap = state.providerMediaLimit || {};
+    var lastTestMap = state.providerLastTestResult || {};
+    var isOR = isUiOpenRouterProvider(p);
 
     var catByMod = getProviderCatalogByModality(p.id, cfg);
+    var provProfiles = catByMod.provProfiles;
     var profileByModel = {};
     provProfiles.forEach(function (pr) { profileByModel[pr.model] = pr; });
     var chatModels = catByMod.chat;
+    var decisionModels = catByMod.decision || [];
     var imageModels = catByMod.image;
     var videoModels = catByMod.video;
     var ttsModels = catByMod.tts;
@@ -964,7 +1133,7 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
 
     var curFilter = filters[p.id] || 'provider';
     var modelSearchQ = String(searchMap[p.id] || '').trim().toLowerCase();
-    var allModalitiesList = chatModels.concat(imageModels, videoModels, ttsModels, sttModels, rtModels);
+    var allModalitiesList = chatModels.concat(decisionModels, imageModels, videoModels, ttsModels, sttModels, rtModels);
     var totalAllCount = allModalitiesList.length;
     var totalFreeCount = allModalitiesList.filter(isUiModelFree).length;
     var isFilterActive = Boolean(modelSearchQ || curFilter === 'free' || curFilter === 'selected');
@@ -976,10 +1145,11 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
       isSelectedFn: function (m) { return Boolean(profileByModel[m.id]); }
     });
 
-    var isExpanded = Boolean(expandMap[p.id] || modelSearchQ);
-    var defaultLimit = isOR ? 18 : 28;
-    var slicedChatModels = isExpanded ? visibleChatModels : visibleChatModels.slice(0, defaultLimit);
-    var hasMoreChat = visibleChatModels.length > defaultLimit;
+    var baseLimit = modelSearchQ ? 48 : (isOR ? 18 : 28);
+    var customLimit = Number(modelLimitMap[p.id] || 0);
+    var limit = customLimit > baseLimit ? customLimit : baseLimit;
+    var slicedChatModels = visibleChatModels.slice(0, limit);
+    var remainingChat = visibleChatModels.length - slicedChatModels.length;
 
     var renderOneChatChip = function (m) {
       var pr = profileByModel[m.id];
@@ -1019,10 +1189,11 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
         }
         groupMap[g].push(m);
       });
-      var otherIdx = groupOrder.indexOf(t('其他', 'Other'));
+      var otherLabel = t('其他', 'Other');
+      var otherIdx = groupOrder.indexOf(otherLabel);
       if (otherIdx !== -1) {
         groupOrder.splice(otherIdx, 1);
-        groupOrder.push(t('其他', 'Other'));
+        groupOrder.push(otherLabel);
       }
       chatChipsHtml = groupOrder.map(function (gName) {
         return (
@@ -1036,12 +1207,38 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
       chatChipsHtml = '<div class="mq-model-grid">' + slicedChatModels.map(renderOneChatChip).join('') + '</div>';
     }
 
-    var expandChatBtnHtml = hasMoreChat
-      ? '<div class="mq-expand-row"><button type="button" class="mq-expand-btn" data-toggle-model-expand="' + esc(p.id) + '">' +
-        '<span>' + esc(isExpanded ? t('收起列表', 'Collapse list') : t('展开列表（共 ' + visibleChatModels.length + ' 个）', 'Expand list (' + visibleChatModels.length + ')')) + '</span>' +
-        (isExpanded ? CHEV_UP_SVG : CHEV_DOWN_SVG) +
-        '</button></div>'
-      : '';
+    var expandBtns = [];
+    if (remainingChat > 0) {
+      expandBtns.push(
+        '<button type="button" class="mq-expand-btn" data-expand-more-models="' + esc(p.id) + '" data-base-limit="' + baseLimit + '">' +
+        '<span>' + esc(t('展开更多（还有 ' + remainingChat + ' 个）', 'Show more (' + remainingChat + ' left)')) + '</span>' +
+        CHEV_DOWN_SVG +
+        '</button>'
+      );
+      expandBtns.push(
+        '<button type="button" class="mq-expand-btn" data-expand-all-models="' + esc(p.id) + '" data-total-count="' + visibleChatModels.length + '">' +
+        '<span>' + esc(t('显示全部 (' + visibleChatModels.length + ')', 'Show all (' + visibleChatModels.length + ')')) + '</span>' +
+        '</button>'
+      );
+    }
+    if (limit > baseLimit && visibleChatModels.length > baseLimit) {
+      expandBtns.push(
+        '<button type="button" class="mq-expand-btn" data-collapse-models="' + esc(p.id) + '">' +
+        '<span>' + esc(t('收起列表', 'Collapse list')) + '</span>' +
+        CHEV_UP_SVG +
+        '</button>'
+      );
+    }
+    var expandChatBtnHtml = expandBtns.length > 0 ? '<div class="mq-expand-row" style="gap:8px;flex-wrap:wrap">' + expandBtns.join('') + '</div>' : '';
+
+    var firstProvProf = provProfiles[0] || null;
+    var inlineTestRes = lastTestMap[p.id] || (firstProvProf ? state.profileTestResults[firstProvProf.id] : null);
+    var inlineTestBannerHtml = '';
+    if (inlineTestRes) {
+      inlineTestBannerHtml = inlineTestRes.ok
+        ? '<div class="mq-test-inline-banner is-ok"><span class="badge badge-success">' + esc(String(inlineTestRes.latencyMs || 0)) + 'ms</span><span>' + esc((inlineTestRes.model ? (inlineTestRes.model + ' · ') : '') + String(inlineTestRes.replyPreview || inlineTestRes.reply || 'OK').slice(0, 120)) + '</span></div>'
+        : '<div class="mq-test-inline-banner is-err"><span class="badge badge-danger">' + esc(t('测试失败', 'Failed')) + '</span><span>' + esc((inlineTestRes.model ? (inlineTestRes.model + ': ') : '') + String(inlineTestRes.error || inlineTestRes.message || 'Error').slice(0, 220)) + '</span></div>';
+    }
 
     var renderMediaChipsRow = function (label, target, items, curSec, addLabel, forceShow) {
       var allItems = items || [];
@@ -1058,10 +1255,11 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
       if (isFilterActive && filteredItems.length === 0) return '';
 
       var mExpKey = p.id + ':' + target;
-      var mExpanded = Boolean(mediaExpandMap[mExpKey] || modelSearchQ);
-      var mLimit = 18;
-      var visibleItems = mExpanded ? filteredItems : filteredItems.slice(0, mLimit);
-      var hasMoreM = filteredItems.length > mLimit;
+      var mBaseLimit = 18;
+      var mCustomLimit = Number(mediaLimitMap[mExpKey] || 0);
+      var mLimit = mCustomLimit > mBaseLimit ? mCustomLimit : mBaseLimit;
+      var visibleItems = filteredItems.slice(0, mLimit);
+      var mRem = filteredItems.length - visibleItems.length;
       var selectedTotalCount = allItems.filter(function (m) { return Boolean(enabledSet[m.id]); }).length;
 
       var chips = visibleItems.map(function (m) {
@@ -1087,9 +1285,14 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
           '<span style="font-size:11px;color:var(--text-muted)">' + esc(countHint) + '</span>' +
           '</div>'
         : '';
-      var expBtn = hasMoreM
-        ? '<div class="mq-expand-row"><button type="button" class="mq-expand-btn" data-toggle-media-expand="' + esc(mExpKey) + '"><span>' + esc(mExpanded ? t('收起', 'Collapse') : t('展开全部（共 ' + filteredItems.length + ' 个）', 'Expand all (' + filteredItems.length + ')')) + '</span>' + (mExpanded ? CHEV_UP_SVG : CHEV_DOWN_SVG) + '</button></div>'
-        : '';
+      var mExpBtns = [];
+      if (mRem > 0) {
+        mExpBtns.push('<button type="button" class="mq-expand-btn" data-toggle-media-expand="' + esc(mExpKey) + '" data-media-next-limit="' + (mLimit + 48) + '"><span>' + esc(t('展开更多（还有 ' + mRem + ' 个）', 'Show more (' + mRem + ' left)')) + '</span>' + CHEV_DOWN_SVG + '</button>');
+      }
+      if (mLimit > mBaseLimit && filteredItems.length > mBaseLimit) {
+        mExpBtns.push('<button type="button" class="mq-expand-btn" data-toggle-media-expand="' + esc(mExpKey) + '" data-media-next-limit="0"><span>' + esc(t('收起', 'Collapse')) + '</span>' + CHEV_UP_SVG + '</button>');
+      }
+      var expBtn = mExpBtns.length > 0 ? '<div class="mq-expand-row" style="gap:8px">' + mExpBtns.join('') + '</div>' : '';
       return (
         '<div class="mq-section-row">' +
         '<div class="mq-section-label">' + esc(label) + '</div>' +
@@ -1105,10 +1308,163 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
       );
     };
 
+    var decisionHtml = (function () {
+      var filteredDecision = filterProviderModelsList(decisionModels, {
+        filter: curFilter,
+        searchQ: modelSearchQ,
+        modality: 'decision',
+        isSelectedFn: function (m) { return Boolean(profileByModel[m.id]); }
+      });
+      if (decisionModels.length === 0 || (isFilterActive && filteredDecision.length === 0)) return '';
+      var gateProfId = (cfg && cfg.scenarioRoutes && cfg.scenarioRoutes.decisionGate) ? cfg.scenarioRoutes.decisionGate.profileId : '';
+      var dChips = filteredDecision.map(function (m) {
+        var pr = profileByModel[m.id];
+        var isSel = Boolean(pr);
+        var isGate = Boolean(pr && gateProfId && pr.id === gateProfId);
+        var disp = m.displayName || m.id;
+        var cls = 'mq-model-chip' + (isSel ? ' selected' : '') + (isGate ? ' default-active' : '');
+        return (
+          '<span class="' + cls + '" style="height:auto;min-height:27px;padding:3px 9px;gap:5px" title="' + esc(m.id) + '" data-toggle-model-chip="' + esc(p.id) + '" data-model-id="' + esc(m.id) + '" data-model-name="' + esc(disp) + '" data-model-ctx="' + esc(String(m.contextWindowTokens || 128000)) + '">' +
+          (isSel ? '&#10003;' : '') +
+          '<span>' + esc(disp) + '</span>' +
+          '<span class="badge badge-info" style="font-size:9.5px;padding:1px 5px">DECISION</span>' +
+          '<button type="button" class="mq-chip-star" data-apply-default="' + esc(p.id) + '" data-apply-target="decision" data-apply-model="' + esc(m.id) + '" data-apply-name="' + esc(disp) + '" title="' + esc(isGate ? t('当前快速决策门控', 'Current Decision Gate') : t('设为快速决策门控 (decisionGate)', 'Set as Decision Gate')) + '">' + (isGate ? '&#9733;' : '&#9734;') + '</button>' +
+          '</span>'
+        );
+      }).join('');
+      return (
+        '<div class="mq-section-row">' +
+        '<div class="mq-section-label">' + esc(t('决策 / 审核模型', 'Decision / Guardrail')) + '</div>' +
+        '<div class="mq-section-content">' +
+        '<div class="mq-model-grid">' +
+        dChips +
+        '<button type="button" class="mq-model-chip" data-add-custom-modality="' + esc(p.id) + '" data-modality="decision">+ ' + esc(t('添加决策模型', 'Add decision model')) + '</button>' +
+        '</div>' +
+        '</div>' +
+        '</div>'
+      );
+    })();
+
+    var isProfListOpen = Boolean(profListOpenMap[p.id]);
+    var profilesCollapseHtml = isProfListOpen
+      ? '<div class="mq-profiles-collapse">' + provProfiles.map(function (pr) { return renderProviderProfileRowHtml(pr, profiles, defRoute); }).join('') + '</div>'
+      : '';
+
+    var extraModsHtml =
+      decisionHtml +
+      renderMediaChipsRow(t('图像模型', 'Image'), 'image', imageModels, mc.imageGen, t('自定义图像模型', 'Add image model'), true) +
+      renderMediaChipsRow(t('视频模型', 'Video'), 'video', videoModels, mc.videoGen, t('自定义视频模型', 'Add video model'), isOR) +
+      renderMediaChipsRow(t('语音合成', 'TTS'), 'tts', ttsModels, mc.tts, t('自定义 TTS 模型', 'Add TTS model'), isOR) +
+      renderMediaChipsRow(t('语音识别', 'STT'), 'stt', sttModels, mc.stt, t('自定义 STT 模型', 'Add STT model'), isOR) +
+      renderMediaChipsRow(t('实时语音', 'Realtime'), 'realtime', rtModels, mc.realtimeVoice, t('自定义实时模型', 'Add realtime model'), false);
+
+    return {
+      chatSectionHtml: '<div id="provChatModelsArea_' + esc(p.id) + '">' + chatChipsHtml + expandChatBtnHtml + inlineTestBannerHtml + '</div>',
+      profilesCollapseHtml: profilesCollapseHtml,
+      extraModsHtml: extraModsHtml,
+      totalAllCount: totalAllCount,
+      totalFreeCount: totalFreeCount,
+      provProfiles: provProfiles,
+      isProfListOpen: isProfListOpen,
+      curFilter: curFilter
+    };
+  }
+
+  function refreshProviderAccountsSlot(providerId) {
+    var cfg = state.modelResp && state.modelResp.config;
+    if (!cfg || !providerId) return;
+    var p = (cfg.providers || []).find(function (x) { return x.id === providerId; });
+    if (!p) return;
+    var slot = document.getElementById('pdmAccountsSlot_' + providerId);
+    if (!slot) return;
+    slot.innerHTML = renderProviderAccountsInnerHtml(p, cfg);
+    enhanceCustomSelects(slot);
+  }
+
+  function refreshProviderModelsSlot(providerId) {
+    var cfg = state.modelResp && state.modelResp.config;
+    if (!cfg || !providerId) return;
+    var p = (cfg.providers || []).find(function (x) { return x.id === providerId; });
+    if (!p) return;
+    var defRoute = cfg.defaultRoute || { profileId: '', effort: 'default', fallbacks: [] };
+    var parts = renderProviderModelsParts(p, cfg, defRoute);
+    var mSlot = document.getElementById('pdmModelsSlot_' + providerId);
+    if (mSlot) mSlot.innerHTML = parts.chatSectionHtml;
+    var pSlot = document.getElementById('pdmProfilesSlot_' + providerId);
+    if (pSlot) pSlot.innerHTML = parts.profilesCollapseHtml;
+    var eSlot = document.getElementById('pdmExtraModsSlot_' + providerId);
+    if (eSlot) eSlot.innerHTML = parts.extraModsHtml;
+
+    var contentEl = document.getElementById('providerDetailModalContent');
+    if (contentEl) {
+      var filterBtns = contentEl.querySelectorAll('[data-prov-filter="' + providerId + '"]');
+      for (var i = 0; i < filterBtns.length; i++) {
+        var fVal = filterBtns[i].getAttribute('data-filter-val') || 'provider';
+        filterBtns[i].classList.toggle('active', fVal === parts.curFilter);
+        if (fVal === 'free') {
+          filterBtns[i].textContent = t('仅免费', 'Free') + (parts.totalFreeCount > 0 ? (' (' + parts.totalFreeCount + ')') : '');
+        } else if (fVal === 'all') {
+          filterBtns[i].textContent = t('全部', 'All') + ' (' + parts.totalAllCount + ')';
+        }
+      }
+      var toggleProfBtn = document.getElementById('pdmProfListToggle_' + providerId);
+      if (toggleProfBtn) {
+        toggleProfBtn.innerHTML = '<span>' + esc(parts.isProfListOpen ? t('收起设置', 'Hide Profiles') : t('模型设置', 'Model Settings')) + '</span>' + (parts.isProfListOpen ? CHEV_UP_SVG : CHEV_DOWN_SVG);
+      }
+      var firstProvProf = parts.provProfiles[0] || null;
+      var inlineTestBtn = document.getElementById('pdmInlineTestBtn_' + providerId);
+      if (inlineTestBtn) {
+        if (firstProvProf) {
+          inlineTestBtn.setAttribute('data-test-profile', firstProvProf.id);
+          inlineTestBtn.classList.remove('hidden');
+        } else {
+          inlineTestBtn.removeAttribute('data-test-profile');
+          inlineTestBtn.classList.add('hidden');
+        }
+      }
+      var epTestBtn = document.getElementById('pdmEpTestBtn_' + providerId);
+      if (epTestBtn) {
+        if (firstProvProf) {
+          epTestBtn.setAttribute('data-test-profile', firstProvProf.id);
+          epTestBtn.classList.remove('hidden');
+        } else {
+          epTestBtn.removeAttribute('data-test-profile');
+          epTestBtn.classList.add('hidden');
+        }
+      }
+    }
+  }
+
+  function renderSingleProviderDetailHtml(p, cfg, defRoute) {
+    var syncedMap = state.syncedCatalogs || (state.modelResp && state.modelResp.syncedCatalogs) || {};
+    var advOpenMap = state.providerAdvOpen || {};
+    var searchMap = state.providerModelSearches || {};
+    var isOR = isUiOpenRouterProvider(p);
+    var isDemo = p.baseUrl === 'demo://local';
+
+    var accountsInnerHtml = renderProviderAccountsInnerHtml(p, cfg);
+    var accountsSectionHtml = (!isDemo || p.authType === 'oauth')
+      ? '<div class="mq-section-row">' +
+        '<div class="mq-section-label">' + esc(p.authType === 'oauth' ? t('账号', 'Accounts') : t('账号', 'Account')) + '</div>' +
+        '<div class="mq-section-content">' +
+        '<div class="mq-accounts-box" id="pdmAccountsSlot_' + esc(p.id) + '">' +
+        accountsInnerHtml +
+        '</div>' +
+        '</div>' +
+        '</div>'
+      : '';
+
+    var catEntry = syncedMap[p.id] || { models: [], syncedAtMs: 0, source: 'fallback' };
+    var parts = renderProviderModelsParts(p, cfg, defRoute);
+    var curFilter = parts.curFilter;
+    var totalAllCount = parts.totalAllCount;
+    var totalFreeCount = parts.totalFreeCount;
+    var provProfiles = parts.provProfiles;
+    var isProfListOpen = parts.isProfListOpen;
+    var firstProvProf = provProfiles[0] || null;
+
     var syncedTimeStr = catEntry.syncedAtMs ? (t('供应商列表 · ', 'Provider list · ') + fmtRelativeShort(catEntry.syncedAtMs)) : t('尚未同步', 'Not synced yet');
     var isAdvOpen = Boolean(advOpenMap[p.id]);
-    var isProfListOpen = Boolean(profListOpenMap[p.id]);
-    var firstProvProf = provProfiles[0] || null;
     var activeCtx = p.defaultContextWindowTokens || (firstProvProf && firstProvProf.contextWindowTokens) || 128000;
     var allProfs = (cfg && cfg.profiles) || [];
     var extraEps = p.extraEndpoints || {};
@@ -1123,6 +1479,7 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
     var epVideo = extraEps.video || (isOR ? 'https://openrouter.ai/api/v1/videos' : '');
     var epTts = extraEps.tts || (isOR ? 'https://openrouter.ai/api/v1/audio/speech' : '');
     var epStt = extraEps.stt || (isOR ? 'https://openrouter.ai/api/v1/audio/transcriptions' : '');
+    var epDecision = extraEps.decision || '';
 
     return (
       '<div class="magpie-prov-card" style="margin-bottom:0;border:0" data-provider-card="' + esc(p.id) + '">' +
@@ -1158,13 +1515,13 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
       '<button type="button" class="btn btn-secondary btn-xs" data-prov-select-all="' + esc(p.id) + '">' + esc(t('全选', 'Select all')) + '</button>' +
       '<button type="button" class="btn btn-secondary btn-xs" data-prov-clear-all="' + esc(p.id) + '">' + esc(t('全不选', 'Clear')) + '</button>' +
       '</div>' +
-      '<div id="provChatModelsArea_' + esc(p.id) + '">' + chatChipsHtml + expandChatBtnHtml + '</div>' +
+      '<div id="pdmModelsSlot_' + esc(p.id) + '">' + parts.chatSectionHtml + '</div>' +
       '<div class="mq-add-bar">' +
       '<input class="input mono" id="addModelInput_' + esc(p.id) + '" placeholder="' + esc(t('添加模型 ID...', 'Add model ID...')) + '" />' +
       '<button type="button" class="btn btn-secondary btn-xs" data-prov-add-model="' + esc(p.id) + '">' + esc(t('添加模型', 'Add')) + '</button>' +
       '<button type="button" class="btn btn-secondary btn-xs" data-sync-provider-inline="' + esc(p.id) + '">' + esc(t('重新获取模型', 'Refetch models')) + '</button>' +
-      (firstProvProf ? '<button type="button" class="btn btn-secondary btn-xs" data-test-profile="' + esc(firstProvProf.id) + '">' + esc(t('测试模型', 'Test')) + '</button>' : '') +
-      '<button type="button" class="btn btn-ghost btn-xs" style="gap:4px" data-toggle-prof-list="' + esc(p.id) + '"><span>' + esc(isProfListOpen ? t('收起设置', 'Hide Profiles') : t('模型设置', 'Model Settings')) + '</span>' + (isProfListOpen ? CHEV_UP_SVG : CHEV_DOWN_SVG) + '</button>' +
+      '<button type="button" class="btn btn-secondary btn-xs' + (firstProvProf ? '' : ' hidden') + '" id="pdmInlineTestBtn_' + esc(p.id) + '"' + (firstProvProf ? (' data-test-profile="' + esc(firstProvProf.id) + '"') : '') + '>' + esc(t('测试模型', 'Test')) + '</button>' +
+      '<button type="button" class="btn btn-ghost btn-xs" style="gap:4px" id="pdmProfListToggle_' + esc(p.id) + '" data-toggle-prof-list="' + esc(p.id) + '"><span>' + esc(isProfListOpen ? t('收起设置', 'Hide Profiles') : t('模型设置', 'Model Settings')) + '</span>' + (isProfListOpen ? CHEV_UP_SVG : CHEV_DOWN_SVG) + '</button>' +
       '<span class="mq-sync-meta">' + esc(syncedTimeStr) + '</span>' +
       '<button type="button" class="btn btn-ghost btn-xs" data-prov-clear-filter="' + esc(p.id) + '">' + esc(t('清除', 'Reset')) + '</button>' +
       '</div>' +
@@ -1177,15 +1534,11 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
       '<span>' + esc(t('拉取模型列表', 'Fetch model list')) + '</span></label>' +
       '<span style="font-size:11px;color:var(--text-muted)">' + esc(t('Agent 看到的是已勾选的模型。', 'Agents see the checked models.')) + '</span>' +
       '</div>' +
-      (isProfListOpen ? '<div class="mq-profiles-collapse">' + provProfiles.map(renderProfileRow).join('') + '</div>' : '') +
+      '<div id="pdmProfilesSlot_' + esc(p.id) + '">' + parts.profilesCollapseHtml + '</div>' +
       '</div>' +
       '</div>' +
 
-      renderMediaChipsRow(t('图像模型', 'Image'), 'image', imageModels, mc.imageGen, t('自定义图像模型', 'Add image model'), true) +
-      renderMediaChipsRow(t('视频模型', 'Video'), 'video', videoModels, mc.videoGen, t('自定义视频模型', 'Add video model'), isOR) +
-      renderMediaChipsRow(t('语音合成', 'TTS'), 'tts', ttsModels, mc.tts, t('自定义 TTS 模型', 'Add TTS model'), isOR) +
-      renderMediaChipsRow(t('语音识别', 'STT'), 'stt', sttModels, mc.stt, t('自定义 STT 模型', 'Add STT model'), isOR) +
-      renderMediaChipsRow(t('实时语音', 'Realtime'), 'realtime', rtModels, mc.realtimeVoice, t('自定义实时模型', 'Add realtime model'), false) +
+      '<div id="pdmExtraModsSlot_' + esc(p.id) + '">' + parts.extraModsHtml + '</div>' +
 
       '<div class="mq-section-row">' +
       '<div class="mq-section-label">' + esc(t('端点', 'Endpoints')) + '</div>' +
@@ -1193,12 +1546,14 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
       '<div class="mq-endpoint-grid">' +
       '<span class="mq-endpoint-label">OpenAI</span><span class="mq-endpoint-url">' + esc(epOpenAi) + '</span>' +
       (epAnthropic ? '<span class="mq-endpoint-label">Anthropic</span><span class="mq-endpoint-url">' + esc(epAnthropic) + '</span>' : '') +
+      (epDecision ? '<span class="mq-endpoint-label">Decision</span><span class="mq-endpoint-url">' + esc(epDecision) + '</span>' : '') +
       (epVideo ? '<span class="mq-endpoint-label">Video</span><span class="mq-endpoint-url">' + esc(epVideo) + '</span>' : '') +
       (epTts ? '<span class="mq-endpoint-label">TTS</span><span class="mq-endpoint-url">' + esc(epTts) + '</span>' : '') +
       (epStt ? '<span class="mq-endpoint-label">STT</span><span class="mq-endpoint-url">' + esc(epStt) + '</span>' : '') +
       '</div>' +
       '<div class="row" style="gap:8px;flex-wrap:wrap">' +
-      (firstProvProf ? '<button type="button" class="btn btn-secondary btn-xs" data-test-profile="' + esc(firstProvProf.id) + '">' + esc(t('测试', 'Test')) + '</button>' : '') +
+      '<button type="button" class="btn btn-secondary btn-xs' + (firstProvProf ? '' : ' hidden') + '" id="pdmEpTestBtn_' + esc(p.id) + '"' + (firstProvProf ? (' data-test-profile="' + esc(firstProvProf.id) + '"') : '') + '>' + esc(t('测试', 'Test')) + '</button>' +
+      '<button type="button" class="btn btn-secondary btn-xs" data-edit-provider="' + esc(p.id) + '">' + esc(t('编辑服务商配置', 'Edit Provider')) + '</button>' +
       '<button type="button" class="btn btn-ghost btn-xs" style="gap:4px" data-toggle-prov-adv="' + esc(p.id) + '"><span>' + esc(t('高级', 'Advanced')) + '</span>' + (isAdvOpen ? CHEV_UP_SVG : CHEV_DOWN_SVG) + '</button>' +
       '</div>' +
       (isAdvOpen
@@ -1216,6 +1571,7 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
           '<input class="input mono" id="pdmEpOpenai" style="height:30px;font-size:11.5px" placeholder="OpenAI Chat URL" value="' + esc(extraEps.openai || '') + '" />' +
           '<input class="input mono" id="pdmEpResponses" style="height:30px;font-size:11.5px" placeholder="Responses URL" value="' + esc(extraEps['openai-responses'] || '') + '" />' +
           '<input class="input mono" id="pdmEpAnthropic" style="height:30px;font-size:11.5px" placeholder="Anthropic URL" value="' + esc(extraEps.anthropic || '') + '" />' +
+          '<input class="input mono" id="pdmEpDecision" style="height:30px;font-size:11.5px" placeholder="Decision / Rerank URL" value="' + esc(extraEps.decision || '') + '" />' +
           '<input class="input mono" id="pdmEpImage" style="height:30px;font-size:11.5px" placeholder="Image URL" value="' + esc(extraEps.image || '') + '" />' +
           '<input class="input mono" id="pdmEpVideo" style="height:30px;font-size:11.5px" placeholder="Video URL" value="' + esc(extraEps.video || '') + '" />' +
           '<input class="input mono" id="pdmEpStt" style="height:30px;font-size:11.5px" placeholder="STT URL" value="' + esc(extraEps.stt || '') + '" />' +
@@ -1294,6 +1650,7 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
       '<button type="button" class="btn btn-secondary btn-xs" data-add-custom-modality="' + esc(p.id) + '" data-modality="stt">+ STT</button>' +
       '<button type="button" class="btn btn-secondary btn-xs" data-add-custom-modality="' + esc(p.id) + '" data-modality="tts">+ TTS</button>' +
       '<button type="button" class="btn btn-secondary btn-xs" data-add-custom-modality="' + esc(p.id) + '" data-modality="realtime">+ Realtime</button>' +
+      '<button type="button" class="btn btn-secondary btn-xs" data-add-custom-modality="' + esc(p.id) + '" data-modality="decision">+ Decision</button>' +
       '</div>' +
       '</div>' +
       '</div>' +
@@ -1557,6 +1914,7 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
           openai: 'pdmEpOpenai',
           'openai-responses': 'pdmEpResponses',
           anthropic: 'pdmEpAnthropic',
+          decision: 'pdmEpDecision',
           image: 'pdmEpImage',
           video: 'pdmEpVideo',
           stt: 'pdmEpStt',
@@ -1571,7 +1929,11 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
           target.extraEndpoints = Object.keys(nextEps).length > 0 ? nextEps : null;
         }
         try {
-          state.modelResp = await api('/model', { method: 'PUT', body: JSON.stringify(nextCfg) });
+          var prevCatalogs = state.syncedCatalogs;
+          var saveRes = await api('/model?omitCatalog=1', { method: 'PUT', body: JSON.stringify(nextCfg) });
+          if (saveRes && !saveRes.syncedCatalogs && prevCatalogs) saveRes.syncedCatalogs = prevCatalogs;
+          state.modelResp = saveRes;
+          if (saveRes && saveRes.syncedCatalogs) state.syncedCatalogs = saveRes.syncedCatalogs;
           toast(t('服务商设置已保存', 'Provider settings saved'), 'success');
           refreshProviderDetailModal(providerId, saveCfg);
         } catch (err) {
@@ -1606,7 +1968,11 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
           nextCfg.profiles.push(Object.assign({}, pr, { id: 'prof-' + newId + '-' + idx, providerId: newId, name: cloned.name + ' · ' + pr.model }));
         });
         try {
-          state.modelResp = await api('/model', { method: 'PUT', body: JSON.stringify(nextCfg) });
+          var prevCatalogs = state.syncedCatalogs;
+          var dupRes = await api('/model?omitCatalog=1', { method: 'PUT', body: JSON.stringify(nextCfg) });
+          if (dupRes && !dupRes.syncedCatalogs && prevCatalogs) dupRes.syncedCatalogs = prevCatalogs;
+          state.modelResp = dupRes;
+          if (dupRes && dupRes.syncedCatalogs) state.syncedCatalogs = dupRes.syncedCatalogs;
           toast(t('已复制服务商: ', 'Duplicated: ') + cloned.name, 'success');
           openProviderDetailModal(newId);
         } catch (err) { toast((err && err.message) || t('复制失败', 'Duplicate failed'), 'danger'); }
@@ -1625,7 +1991,10 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
             nextCfg.profiles = nextCfg.profiles.filter(function (pr) { return pr.providerId !== providerId; });
             if (nextCfg.profiles.length === 0) return toast(t('至少保留一个模型档案', 'Keep at least one profile'), 'danger');
             pruneRemovedProfilesFromRoutes(nextCfg);
-            state.modelResp = await api('/model', { method: 'PUT', body: JSON.stringify(nextCfg) });
+            var prevCatalogs = state.syncedCatalogs;
+            var delRes = await api('/model?omitCatalog=1', { method: 'PUT', body: JSON.stringify(nextCfg) });
+            if (delRes && !delRes.syncedCatalogs && prevCatalogs) delRes.syncedCatalogs = prevCatalogs;
+            state.modelResp = delRes;
             state.activeProviderDetailId = null;
             toast(t('服务商已删除', 'Provider deleted'), 'info');
             origClose();
@@ -1634,39 +2003,89 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
         });
       };
 
-      var saveCfg = async function (nextCfg, toastMsg) {
-        state.modelResp = await api('/model', { method: 'PUT', body: JSON.stringify(nextCfg) });
-        if (toastMsg !== false) {
-          toast(typeof toastMsg === 'string' && toastMsg ? toastMsg : t('模型与路由配置已应用', 'Model routing applied'), 'success');
-        }
-        refreshProviderDetailModal(providerId, saveCfg);
-      };
       var contentEl = document.getElementById('providerDetailModalContent');
+      var pendingQueueItem = null;
+      var savingInFlight = false;
+      var flushSaveQueue = async function () {
+        if (savingInFlight || !pendingQueueItem) return;
+        savingInFlight = true;
+        var lastRefreshMode = 'full';
+        try {
+          while (pendingQueueItem) {
+            var reqItem = pendingQueueItem;
+            pendingQueueItem = null;
+            lastRefreshMode = reqItem.refreshMode || 'full';
+            try {
+              var prevCatalogs = state.syncedCatalogs;
+              var res = await api('/model?omitCatalog=1', { method: 'PUT', body: JSON.stringify(reqItem.cfg) });
+              if (res && !res.syncedCatalogs && prevCatalogs) res.syncedCatalogs = prevCatalogs;
+              if (!pendingQueueItem) {
+                state.modelResp = res;
+              } else if (res && res.pricingCatalogMeta && state.modelResp) {
+                state.modelResp.pricingCatalogMeta = res.pricingCatalogMeta;
+              }
+              if (res && res.syncedCatalogs) state.syncedCatalogs = res.syncedCatalogs;
+              if (reqItem.toastMsg !== false) {
+                toast(typeof reqItem.toastMsg === 'string' && reqItem.toastMsg ? reqItem.toastMsg : t('模型与路由配置已应用', 'Model routing applied'), 'success');
+              }
+              if (!pendingQueueItem && state.activeProviderDetailId === providerId) {
+                if (reqItem.refreshMode === 'accounts') {
+                  refreshProviderAccountsSlot(providerId);
+                } else if (reqItem.refreshMode === 'models') {
+                  refreshProviderModelsSlot(providerId);
+                } else {
+                  refreshProviderDetailModal(providerId, saveCfg);
+                }
+              }
+            } catch (err) {
+              if (reqItem.rollbackCfg && state.modelResp) {
+                state.modelResp.config = reqItem.rollbackCfg;
+                if (state.activeProviderDetailId === providerId) {
+                  if (reqItem.refreshMode === 'models') refreshProviderModelsSlot(providerId);
+                  else if (reqItem.refreshMode === 'accounts') refreshProviderAccountsSlot(providerId);
+                  else refreshProviderDetailModal(providerId, saveCfg);
+                }
+              }
+              toast((err && err.message) || t('保存失败', 'Save failed'), 'danger');
+            }
+          }
+        } finally {
+          savingInFlight = false;
+        }
+        var bgCfg = state.modelResp && state.modelResp.config;
+        if (bgCfg && (lastRefreshMode === 'models' || lastRefreshMode === 'accounts')) {
+          var bgDef = bgCfg.defaultRoute || { profileId: '', effort: 'default', fallbacks: [] };
+          renderPartial('modelsProviderList', renderModelsProviderListHtml(bgCfg, bgDef), function () {
+            bindConnectedProviderCardEvents(saveCfg);
+          });
+        }
+      };
+
+      var saveCfg = async function (nextCfg, toastMsg, opts) {
+        var o = opts || {};
+        var rollbackCfg = null;
+        if (o.optimistic && state.modelResp && state.modelResp.config) {
+          rollbackCfg = state.modelResp.config;
+          state.modelResp.config = nextCfg;
+          if (o.refreshMode === 'models') refreshProviderModelsSlot(providerId);
+          else if (o.refreshMode === 'accounts') refreshProviderAccountsSlot(providerId);
+        }
+        pendingQueueItem = {
+          cfg: nextCfg,
+          toastMsg: toastMsg,
+          refreshMode: o.refreshMode || 'full',
+          rollbackCfg: rollbackCfg
+        };
+        await flushSaveQueue();
+      };
+
       if (contentEl) {
-        var maxOutPills = contentEl.querySelectorAll('[data-pdm-maxout-pill]');
-        for (var mop = 0; mop < maxOutPills.length; mop++) {
-          maxOutPills[mop].onclick = function () {
-            var v = Number(this.getAttribute('data-pdm-maxout-pill') || 0);
-            var inp = document.getElementById('pdmMaxOutInput');
-            if (inp && v > 0) inp.value = (v >= 1024 ? (Math.round(v / 1024) + 'k') : String(v));
-            for (var j = 0; j < maxOutPills.length; j++) maxOutPills[j].classList.toggle('active', maxOutPills[j] === this);
-          };
-        }
-        var sumPills = contentEl.querySelectorAll('[data-pdm-sum-pill]');
-        for (var smpi = 0; smpi < sumPills.length; smpi++) {
-          sumPills[smpi].onclick = function () {
-            var v = Number(this.getAttribute('data-pdm-sum-pill') || 0);
-            var inp = document.getElementById('pdmSummaryThreshInput');
-            if (inp && v > 0) inp.value = (v >= 1000000 && v % 1000000 === 0 ? ((v / 1000000) + 'm') : (Math.round(v / 1000) + 'k'));
-            for (var j = 0; j < sumPills.length; j++) sumPills[j].classList.toggle('active', sumPills[j] === this);
-          };
-        }
         bindModelsProviderListEvents(saveCfg, contentEl);
       }
     }, { wide: true, titleHtml: titleHtml });
   }
 
-  function refreshProviderDetailModal(providerId, saveCfg) {
+  function refreshProviderDetailModal(providerId, saveCfg, opts) {
     var contentEl = document.getElementById('providerDetailModalContent');
     var cfg = state.modelResp && state.modelResp.config;
     if (!cfg) return;
@@ -1674,34 +2093,18 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
     if (contentEl && providerId) {
       var p = (cfg.providers || []).find(function (x) { return x.id === providerId; });
       if (p) {
-        var modalBodyEl = contentEl.closest ? contentEl.closest('.modal-body') : null;
-        var prevScrollTop = modalBodyEl ? modalBodyEl.scrollTop : 0;
+        var modalCardEl = contentEl.closest ? contentEl.closest('.modal-card') : null;
+        var prevScrollTop = modalCardEl ? modalCardEl.scrollTop : 0;
         contentEl.innerHTML = renderSingleProviderDetailHtml(p, cfg, defRoute);
         enhanceCustomSelects(contentEl);
-        var maxOutPillsR = contentEl.querySelectorAll('[data-pdm-maxout-pill]');
-        for (var mopr = 0; mopr < maxOutPillsR.length; mopr++) {
-          maxOutPillsR[mopr].onclick = function () {
-            var v = Number(this.getAttribute('data-pdm-maxout-pill') || 0);
-            var inp = document.getElementById('pdmMaxOutInput');
-            if (inp && v > 0) inp.value = (v >= 1024 ? (Math.round(v / 1024) + 'k') : String(v));
-            for (var j = 0; j < maxOutPillsR.length; j++) maxOutPillsR[j].classList.toggle('active', maxOutPillsR[j] === this);
-          };
-        }
-        var sumPillsR = contentEl.querySelectorAll('[data-pdm-sum-pill]');
-        for (var spr = 0; spr < sumPillsR.length; spr++) {
-          sumPillsR[spr].onclick = function () {
-            var v = Number(this.getAttribute('data-pdm-sum-pill') || 0);
-            var inp = document.getElementById('pdmSummaryThreshInput');
-            if (inp && v > 0) inp.value = (v >= 1000000 && v % 1000000 === 0 ? ((v / 1000000) + 'm') : (Math.round(v / 1000) + 'k'));
-            for (var j = 0; j < sumPillsR.length; j++) sumPillsR[j].classList.toggle('active', sumPillsR[j] === this);
-          };
-        }
         bindModelsProviderListEvents(saveCfg, contentEl);
-        if (modalBodyEl) modalBodyEl.scrollTop = prevScrollTop;
+        if (modalCardEl) modalCardEl.scrollTop = prevScrollTop;
       }
-      renderPartial('modelsProviderList', renderModelsProviderListHtml(cfg, defRoute), function () {
-        bindConnectedProviderCardEvents(saveCfg);
-      });
+      if (!(opts && opts.syncList === false)) {
+        renderPartial('modelsProviderList', renderModelsProviderListHtml(cfg, defRoute), function () {
+          bindConnectedProviderCardEvents(saveCfg);
+        });
+      }
     } else {
       render();
     }
@@ -1944,6 +2347,9 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
       var filteredCatalog = combinedCatalog.filter(function (item) {
         if (curCat === 'free_local') {
           if (item.category !== 'local' && !item.freeTier && item.requiresKey !== false) return false;
+        } else if (curCat === 'decision') {
+          var hasDec = item.category === 'decision' || (Array.isArray(item.mediaModels) && item.mediaModels.some(function (mm) { return mm && mm.modality === 'decision'; }));
+          if (!hasDec) return false;
         } else if (curCat !== 'all' && item.category !== curCat) {
           return false;
         }
@@ -1957,6 +2363,7 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
       var catTabsHtml = [
         ['all', t('全部', 'All')],
         ['media', t('语音与媒体', 'Voice & Media')],
+        ['decision', t('决策 / 审核', 'Decision & Guardrail')],
         ['free_local', t('免费 / 本地', 'Free & Local')],
         ['global', t('国际常用', 'Global')],
         ['cn', t('国内直连', 'China')],
@@ -1998,7 +2405,10 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
         '<div class="mq-catalog-grid">' + (catalogTilesHtml || '<span style="font-size:12px;color:var(--text-muted);padding:4px">' + esc(t('无匹配提供商', 'No matching providers')) + '</span>') + '</div>' +
         '</div>';
 
-      bodyHtml = oauthPanelHtml + subscriptionPanelHtml + commonCatalogPanelHtml + '<div id="modelsProviderList">' + renderModelsProviderListHtml(cfg, defRoute) + '</div>';
+      var connectedProvidersHtml = '<div id="modelsProviderList">' + renderModelsProviderListHtml(cfg, defRoute) + '</div>';
+      bodyHtml = oauthQuotas.length > 0
+        ? (oauthPanelHtml + connectedProvidersHtml + subscriptionPanelHtml + commonCatalogPanelHtml)
+        : (connectedProvidersHtml + oauthPanelHtml + subscriptionPanelHtml + commonCatalogPanelHtml);
     } else if (state.modelsSubTab === 'routing') {
       var effortOpts = function (selectedEffort) {
         var curEf = selectedEffort || 'default';
@@ -2147,7 +2557,14 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
         '</div>';
 
       var logRows = (state.routingLog || []).map(function (e) {
-        return '<tr><td>' + esc(fmtTime(e.atMs)) + '</td><td class="mono">' + esc(e.agentId) + '</td><td>' + esc(e.scenario || 'chat') + '</td><td class="mono">' + esc(e.model) + '</td><td>' + esc(String(e.attempt || 1)) + '</td><td>' + (e.ok ? '<span class="badge badge-success">OK</span>' : '<span class="badge badge-danger">' + esc(e.error || 'ERR') + '</span>') + '</td></tr>';
+        var okText = 'OK';
+        if (e.label !== undefined || e.latencyMs !== undefined) {
+          var metaParts = [];
+          if (e.label !== undefined) metaParts.push(e.label === null ? 'null' : String(e.label));
+          if (e.latencyMs !== undefined) metaParts.push(String(e.latencyMs) + 'ms');
+          if (metaParts.length > 0) okText = 'OK · ' + metaParts.join(' ');
+        }
+        return '<tr><td>' + esc(fmtTime(e.atMs)) + '</td><td class="mono">' + esc(e.agentId) + '</td><td>' + esc(e.scenario || 'chat') + '</td><td class="mono">' + esc(e.model) + '</td><td>' + esc(String(e.attempt || 1)) + '</td><td>' + (e.ok ? '<span class="badge badge-success">' + esc(okText) + '</span>' : '<span class="badge badge-danger">' + esc(e.error || 'ERR') + '</span>') + '</td></tr>';
       }).join('');
 
       bodyHtml =
@@ -2171,6 +2588,71 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
 
         '<div class="section-head"><span class="section-title">' + esc(t('场景专属路由', 'Scenario Routes')) + '</span></div>' +
         '<div class="scenario-grid" style="margin-bottom:18px">' + scenariosHtml + '</div>' +
+
+        (function () {
+          var ar = cfg.adaptiveRouting || {};
+          var arEnabled = Boolean(ar.enabled);
+          var arModel = ar.classifierModel || '';
+          var arTiers = ar.tiers || {};
+          var allProfs = (cfg && cfg.profiles) || [];
+          var syncedMap = state.syncedCatalogs || (state.modelResp && state.modelResp.syncedCatalogs) || {};
+          var dlSeen = {};
+          var dlOpts = [];
+          Object.keys(syncedMap).forEach(function (pid) {
+            var entry = syncedMap[pid];
+            var models = (entry && Array.isArray(entry.models)) ? entry.models : [];
+            models.forEach(function (m) {
+              if (m && m.modality === 'decision' && !dlSeen[m.id]) {
+                dlSeen[m.id] = true;
+                dlOpts.push('<option value="' + esc(pid + '/' + m.id) + '">' + esc((m.displayName || m.id) + ' (decision)') + '</option>');
+              }
+            });
+          });
+          allProfs.forEach(function (pr) {
+            if (!dlSeen[pr.id]) {
+              dlSeen[pr.id] = true;
+              dlOpts.push('<option value="' + esc(pr.id) + '">' + esc(pr.name + ' (' + pr.model + ')') + '</option>');
+            }
+          });
+          var tierDefs = [
+            { key: 'simple', zh: '简单任务', en: 'Simple' },
+            { key: 'medium', zh: '中等任务', en: 'Medium' },
+            { key: 'complex', zh: '复杂任务', en: 'Complex' }
+          ];
+          var tierRowsHtml = tierDefs.map(function (td) {
+            var curTier = arTiers[td.key] || { profileId: '', effort: 'auto' };
+            var profOpts = '<option value="">' + esc(t('沿用默认路由', 'Inherit default')) + '</option>' +
+              allProfs.map(function (pr) {
+                return '<option value="' + esc(pr.id) + '"' + (curTier.profileId === pr.id ? ' selected' : '') + '>' + esc(pr.name + ' (' + pr.model + ')') + '</option>';
+              }).join('');
+            return (
+              '<div class="row" style="gap:8px;align-items:center;flex-wrap:wrap">' +
+              '<span style="min-width:86px;font-size:12.5px;font-weight:600;color:var(--text-secondary)">' + esc(t(td.zh, td.en)) + '</span>' +
+              '<select class="select" style="flex:1;min-width:180px;height:32px;font-size:12px" data-adaptive-tier-profile="' + esc(td.key) + '">' + profOpts + '</select>' +
+              '<select class="select" data-select-compact="1" style="width:96px;flex-shrink:0" data-adaptive-tier-effort="' + esc(td.key) + '">' + effortOpts(curTier.effort || 'auto') + '</select>' +
+              '</div>'
+            );
+          }).join('');
+          return (
+            '<div class="card-flush" style="margin-bottom:16px" id="adaptiveRoutingCard">' +
+            '<div class="row" style="padding:14px 18px;border-bottom:1px solid var(--border-subtle);justify-content:space-between;gap:12px;flex-wrap:wrap">' +
+            '<div><strong style="font-size:14px">' + esc(t('智能难度路由', 'Adaptive Routing')) + '</strong><div style="font-size:12px;color:var(--text-muted);margin-top:2px">' + esc(t('调用决策模型按任务难度自动分流到不同模型档位（超时或失败自动回退主路由）', 'Classify prompt difficulty via a decision model and route to tier profiles (fail-safe fallback to default route)')) + '</div></div>' +
+            '<div class="row" style="gap:10px;align-items:center">' +
+            '<label class="row" style="gap:7px;font-size:12.5px;cursor:pointer"><input type="checkbox" id="adaptiveRoutingEnabled"' + (arEnabled ? ' checked' : '') + ' /><span>' + esc(t('启用', 'Enabled')) + '</span></label>' +
+            '<button type="button" class="btn btn-secondary btn-sm" id="saveAdaptiveRoutingBtn">' + esc(t('保存', 'Save')) + '</button>' +
+            '</div>' +
+            '</div>' +
+            '<div style="padding:14px 18px;display:flex;flex-direction:column;gap:10px">' +
+            '<div class="row" style="gap:8px;align-items:center;flex-wrap:wrap">' +
+            '<span style="min-width:86px;font-size:12.5px;font-weight:600;color:var(--text-secondary)">' + esc(t('分类模型', 'Classifier')) + '</span>' +
+            '<input class="input mono" id="adaptiveClassifierModel" list="adaptiveClassifierList" style="flex:1;min-width:220px;height:32px;font-size:12px" placeholder="' + esc(t('如 gemini-decision-1 或 profileId / providerId/modelId', 'e.g. gemini-decision-1, profileId, or providerId/modelId')) + '" value="' + esc(arModel) + '" />' +
+            '<datalist id="adaptiveClassifierList">' + dlOpts.join('') + '</datalist>' +
+            '</div>' +
+            tierRowsHtml +
+            '</div>' +
+            '</div>'
+          );
+        })() +
 
         botRoutesCardHtml +
 
@@ -2432,8 +2914,10 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
     var searchModelsEl = document.getElementById('modelsSearchInput');
     if (searchModelsEl) {
       var modelComposing = false;
+      var modelSearchTimer = null;
       var updateModelsList = function () {
         state.modelsSearch = searchModelsEl.value;
+        var pos = searchModelsEl.selectionStart;
         var cfg = state.modelResp && state.modelResp.config;
         if (!cfg) return;
         var defRoute = cfg.defaultRoute || { profileId: '', effort: 'default', fallbacks: [] };
@@ -2443,170 +2927,41 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
         var refocused = document.getElementById('modelsSearchInput');
         if (refocused) {
           refocused.focus();
-          try { refocused.setSelectionRange(refocused.value.length, refocused.value.length); } catch (e) {}
+          try {
+            var pPos = typeof pos === 'number' ? pos : refocused.value.length;
+            refocused.setSelectionRange(pPos, pPos);
+          } catch (e) {}
         }
       };
+      var scheduleModelsList = function () {
+        if (modelSearchTimer) clearTimeout(modelSearchTimer);
+        modelSearchTimer = setTimeout(updateModelsList, 120);
+      };
       searchModelsEl.addEventListener('compositionstart', function () { modelComposing = true; });
-      searchModelsEl.addEventListener('compositionend', function () { modelComposing = false; updateModelsList(); });
+      searchModelsEl.addEventListener('compositionend', function () { modelComposing = false; scheduleModelsList(); });
       searchModelsEl.oninput = function () {
         if (modelComposing) return;
-        updateModelsList();
+        scheduleModelsList();
       };
     }
   }
 
   function bindModelsProviderListEvents(saveCfg, scopeEl) {
     var root = scopeEl || document;
-    var activePid = scopeEl ? (state.activeProviderDetailId || null) : null;
+    root._pdmSaveCfg = saveCfg;
+    if (root._pdmDelegated) return;
+    root._pdmDelegated = true;
+
+    var getSaveCfg = function () { return root._pdmSaveCfg || saveCfg; };
+    var getActivePid = function () { return scopeEl ? (state.activeProviderDetailId || null) : null; };
     var notifyRefresh = function () {
-      if (scopeEl && activePid) {
-        refreshProviderDetailModal(activePid, saveCfg);
+      var ap = getActivePid();
+      if (scopeEl && ap) {
+        refreshProviderDetailModal(ap, getSaveCfg());
       } else {
         render();
       }
     };
-
-    var addProfForBtns = root.querySelectorAll('[data-add-profile-for]');
-    for (var ap = 0; ap < addProfForBtns.length; ap++) {
-      addProfForBtns[ap].onclick = function () {
-        openProfileModal(null, this.getAttribute('data-add-profile-for'));
-      };
-    }
-    var editProfBtns = root.querySelectorAll('[data-edit-profile]');
-    for (var epf = 0; epf < editProfBtns.length; epf++) {
-      editProfBtns[epf].onclick = function () {
-        var prId = this.getAttribute('data-edit-profile');
-        var prof = (state.modelResp.config.profiles || []).find(function (p) { return p.id === prId; });
-        if (prof) openProfileModal(prof, prof.providerId);
-      };
-    }
-    var editProvs = root.querySelectorAll('[data-edit-provider]');
-    for (var ep = 0; ep < editProvs.length; ep++) {
-      editProvs[ep].onclick = function () {
-        var pid = this.getAttribute('data-edit-provider');
-        var prov = state.modelResp.config.providers.find(function (p) { return p.id === pid; });
-        openProviderModal(prov || null);
-      };
-    }
-    var delProvs = root.querySelectorAll('[data-del-provider]');
-    for (var dp = 0; dp < delProvs.length; dp++) {
-      delProvs[dp].onclick = function () {
-        var pid = this.getAttribute('data-del-provider');
-        var prov = (state.modelResp.config.providers || []).find(function (p) { return p.id === pid; });
-        confirmModal({
-          title: t('删除模型服务商', 'Delete Provider'),
-          message: t('确定删除服务商「' + ((prov && prov.name) || pid) + '」及其下所有模型档案吗？', 'Delete provider "' + ((prov && prov.name) || pid) + '" and all of its model profiles?'),
-          confirmLabel: t('删除', 'Delete'),
-          cancelLabel: t('取消', 'Cancel'),
-          danger: true,
-          onConfirm: async function () {
-            var cfg = JSON.parse(JSON.stringify(state.modelResp.config));
-            cfg.providers = cfg.providers.filter(function (p) { return p.id !== pid; });
-            cfg.profiles = cfg.profiles.filter(function (pr) { return pr.providerId !== pid; });
-            if (cfg.profiles.length === 0) return toast(t('至少保留一个模型档案', 'Keep at least one profile'), 'danger');
-            pruneRemovedProfilesFromRoutes(cfg);
-            await saveCfg(cfg);
-          }
-        });
-      };
-    }
-    var syncProvs = root.querySelectorAll('[data-sync-provider], [data-sync-provider-inline]');
-    for (var sp = 0; sp < syncProvs.length; sp++) {
-      syncProvs[sp].onclick = async function () {
-        var pid = this.getAttribute('data-sync-provider') || this.getAttribute('data-sync-provider-inline');
-        var btn = this;
-        btn.disabled = true;
-        try {
-          var res;
-          try {
-            res = await api('/model/sync', { method: 'POST', body: JSON.stringify({ providerId: pid, autoImportChatProfiles: true }) });
-          } catch (err) {
-            res = await api('/model/catalog', { method: 'POST', body: JSON.stringify({ providerId: pid }) });
-          }
-          if (res.syncedCatalog) {
-            state.syncedCatalogs = state.syncedCatalogs || {};
-            state.syncedCatalogs[pid] = res.syncedCatalog;
-          }
-          if (res.config) {
-            state.modelResp.config = res.config;
-          }
-          var ids = res.modelIds || (res.models || []).map(function (m) { return m.id; });
-          toast(t('已同步模型数: ', 'Synced models: ') + ids.length, 'success');
-          if (btn.hasAttribute('data-sync-provider') && !res.syncedCatalog && ids.length > 0) {
-            openSyncedModelsModal(pid, ids);
-          } else {
-            notifyRefresh();
-          }
-        } catch (e) { toast(e.message, 'danger'); }
-        finally { btn.disabled = false; }
-      };
-    }
-
-    var provFilters = root.querySelectorAll('[data-prov-filter]');
-    for (var pf = 0; pf < provFilters.length; pf++) {
-      provFilters[pf].onclick = function () {
-        var pid = this.getAttribute('data-prov-filter');
-        var val = this.getAttribute('data-filter-val') || 'provider';
-        state.providerFilters = state.providerFilters || {};
-        state.providerFilters[pid] = val;
-        notifyRefresh();
-      };
-    }
-
-    var searchInps = root.querySelectorAll('[data-prov-model-search]');
-    for (var pmsi = 0; pmsi < searchInps.length; pmsi++) {
-      (function (inp) {
-        var pid = inp.getAttribute('data-prov-model-search');
-        var composing = false;
-        var doSearch = function () {
-          state.providerModelSearches = state.providerModelSearches || {};
-          state.providerModelSearches[pid] = inp.value;
-          var pos = inp.selectionStart;
-          notifyRefresh();
-          var nextInp = document.querySelector('[data-prov-model-search="' + pid + '"]');
-          if (nextInp) {
-            nextInp.focus();
-            try { if (typeof pos === 'number') nextInp.setSelectionRange(pos, pos); } catch (e) {}
-          }
-        };
-        inp.addEventListener('compositionstart', function () { composing = true; });
-        inp.addEventListener('compositionend', function () { composing = false; doSearch(); });
-        inp.oninput = function () { if (!composing) doSearch(); };
-      })(searchInps[pmsi]);
-    }
-
-    var clearFilterBtns = root.querySelectorAll('[data-prov-clear-filter]');
-    for (var cfi = 0; cfi < clearFilterBtns.length; cfi++) {
-      clearFilterBtns[cfi].onclick = function () {
-        var pid = this.getAttribute('data-prov-clear-filter');
-        state.providerModelSearches = state.providerModelSearches || {};
-        state.providerModelSearches[pid] = '';
-        state.providerFilters = state.providerFilters || {};
-        state.providerFilters[pid] = 'provider';
-        notifyRefresh();
-      };
-    }
-
-    var expandModelBtns = root.querySelectorAll('[data-toggle-model-expand]');
-    for (var emb = 0; emb < expandModelBtns.length; emb++) {
-      expandModelBtns[emb].onclick = function () {
-        var pid = this.getAttribute('data-toggle-model-expand');
-        state.providerModelExpanded = state.providerModelExpanded || {};
-        state.providerModelExpanded[pid] = !state.providerModelExpanded[pid];
-        notifyRefresh();
-      };
-    }
-
-    var expandMediaBtns = root.querySelectorAll('[data-toggle-media-expand]');
-    for (var emeb = 0; emeb < expandMediaBtns.length; emeb++) {
-      expandMediaBtns[emeb].onclick = function () {
-        var key = this.getAttribute('data-toggle-media-expand');
-        state.providerMediaExpanded = state.providerMediaExpanded || {};
-        state.providerMediaExpanded[key] = !state.providerMediaExpanded[key];
-        notifyRefresh();
-      };
-    }
-
     var getMediaSecForMod = function (mod) {
       var mc = state.mediaConfig || {};
       if (mod === 'image') return mc.imageGen;
@@ -2617,126 +2972,288 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
       return null;
     };
 
-    var toggleMediaEnabledChips = root.querySelectorAll('[data-toggle-media-enabled]');
-    for (var tmei = 0; tmei < toggleMediaEnabledChips.length; tmei++) {
-      toggleMediaEnabledChips[tmei].onclick = async function (ev) {
-        if (ev && ev.target && ev.target.closest && ev.target.closest('[data-apply-default]')) return;
-        var pid = this.getAttribute('data-toggle-media-enabled');
-        var mod = this.getAttribute('data-media-mod');
-        var mid = this.getAttribute('data-model-id');
+    var searchComposing = false;
+    var searchTimers = {};
+    var runProvSearch = function (inp) {
+      if (!inp) return;
+      var pid = inp.getAttribute('data-prov-model-search');
+      if (!pid) return;
+      state.providerModelSearches = state.providerModelSearches || {};
+      state.providerModelSearches[pid] = inp.value;
+      state.providerModelLimit = state.providerModelLimit || {};
+      state.providerModelLimit[pid] = 0;
+      refreshProviderModelsSlot(pid);
+    };
+
+    root.addEventListener('compositionstart', function (ev) {
+      var inp = ev.target && ev.target.closest ? ev.target.closest('[data-prov-model-search]') : null;
+      if (inp) searchComposing = true;
+    });
+    root.addEventListener('compositionend', function (ev) {
+      var inp = ev.target && ev.target.closest ? ev.target.closest('[data-prov-model-search]') : null;
+      if (!inp) return;
+      searchComposing = false;
+      var pid = inp.getAttribute('data-prov-model-search');
+      if (searchTimers[pid]) clearTimeout(searchTimers[pid]);
+      runProvSearch(inp);
+    });
+    root.addEventListener('input', function (ev) {
+      var inp = ev.target && ev.target.closest ? ev.target.closest('[data-prov-model-search]') : null;
+      if (!inp || searchComposing) return;
+      var pid = inp.getAttribute('data-prov-model-search');
+      if (searchTimers[pid]) clearTimeout(searchTimers[pid]);
+      searchTimers[pid] = setTimeout(function () { runProvSearch(inp); }, 120);
+    });
+
+    root.addEventListener('change', async function (ev) {
+      var target = ev.target;
+      if (!target || !target.closest) return;
+      var protoSel = target.closest('[data-key-protocol]');
+      if (protoSel) {
+        var pid = protoSel.getAttribute('data-key-protocol');
+        var kid = protoSel.getAttribute('data-key-id');
+        var proto = protoSel.value || 'any';
         var cfg = JSON.parse(JSON.stringify(state.modelResp.config));
         var prov = (cfg.providers || []).find(function (x) { return x.id === pid; });
-        if (!prov) return;
-        var catByMod = getProviderCatalogByModality(pid, cfg);
-        var allModItems = catByMod[mod] || [];
-        var curList = getProviderMediaEnabledIds(prov, mod, allModItems, getMediaSecForMod(mod));
-        var idx = curList.indexOf(mid);
-        if (idx >= 0) curList.splice(idx, 1);
-        else curList.push(mid);
-        prov.enabledMediaModels = prov.enabledMediaModels || {};
-        prov.enabledMediaModels[mod] = curList;
-        await saveCfg(cfg, false);
-      };
-    }
+        if (!prov || !Array.isArray(prov.apiKeys)) return;
+        prov.apiKeys = prov.apiKeys.map(function (k) { return k.id === kid ? Object.assign({}, k, { protocol: proto }) : k; });
+        await getSaveCfg()(cfg, false, { refreshMode: 'accounts' });
+      }
+    });
 
-    var mediaSelAllBtns = root.querySelectorAll('[data-media-select-all]');
-    for (var msai = 0; msai < mediaSelAllBtns.length; msai++) {
-      mediaSelAllBtns[msai].onclick = async function () {
-        var pid = this.getAttribute('data-media-select-all');
-        var mod = this.getAttribute('data-media-mod');
-        var cfg = JSON.parse(JSON.stringify(state.modelResp.config));
-        var prov = (cfg.providers || []).find(function (x) { return x.id === pid; });
-        if (!prov) return;
-        var catByMod = getProviderCatalogByModality(pid, cfg);
-        var allModItems = catByMod[mod] || [];
-        var curList = getProviderMediaEnabledIds(prov, mod, allModItems, getMediaSecForMod(mod));
-        var enabledSet = {};
-        curList.forEach(function (id) { enabledSet[id] = true; });
-        var curFilter = (state.providerFilters && state.providerFilters[pid]) || 'provider';
-        var searchQ = (state.providerModelSearches && state.providerModelSearches[pid]) || '';
-        var visibleItems = filterProviderModelsList(allModItems, {
-          filter: curFilter,
-          searchQ: searchQ,
-          modality: mod,
-          isSelectedFn: function (m) { return Boolean(enabledSet[m.id]); }
-        });
-        var added = 0;
-        visibleItems.forEach(function (m) {
-          if (!enabledSet[m.id]) {
-            enabledSet[m.id] = true;
-            curList.push(m.id);
-            added++;
-          }
-        });
-        prov.enabledMediaModels = prov.enabledMediaModels || {};
-        prov.enabledMediaModels[mod] = curList;
-        if (added === 0) return toast(t('当前列表已全部选中', 'All visible models already selected'), 'info');
-        await saveCfg(cfg, t('已选中 ' + added + ' 个模型', 'Selected ' + added + ' models'));
-      };
-    }
+    root.addEventListener('click', async function (ev) {
+      var tEl = ev.target;
+      if (!tEl || !tEl.closest) return;
+      var el;
 
-    var mediaClrAllBtns = root.querySelectorAll('[data-media-clear-all]');
-    for (var mcai = 0; mcai < mediaClrAllBtns.length; mcai++) {
-      mediaClrAllBtns[mcai].onclick = async function () {
-        var pid = this.getAttribute('data-media-clear-all');
-        var mod = this.getAttribute('data-media-mod');
-        var cfg = JSON.parse(JSON.stringify(state.modelResp.config));
-        var prov = (cfg.providers || []).find(function (x) { return x.id === pid; });
-        if (!prov) return;
-        var catByMod = getProviderCatalogByModality(pid, cfg);
-        var allModItems = catByMod[mod] || [];
-        var curList = getProviderMediaEnabledIds(prov, mod, allModItems, getMediaSecForMod(mod));
-        var enabledSet = {};
-        curList.forEach(function (id) { enabledSet[id] = true; });
-        var curFilter = (state.providerFilters && state.providerFilters[pid]) || 'provider';
-        var searchQ = (state.providerModelSearches && state.providerModelSearches[pid]) || '';
-        var visibleItems = filterProviderModelsList(allModItems, {
-          filter: curFilter,
-          searchQ: searchQ,
-          modality: mod,
-          isSelectedFn: function (m) { return Boolean(enabledSet[m.id]); }
-        });
-        var removeSet = {};
-        visibleItems.forEach(function (m) { removeSet[m.id] = true; });
-        var nextList = curList.filter(function (id) { return !removeSet[id]; });
-        var removed = curList.length - nextList.length;
-        prov.enabledMediaModels = prov.enabledMediaModels || {};
-        prov.enabledMediaModels[mod] = nextList;
-        if (removed === 0 && curList.length === 0) return toast(t('当前没有已选中的模型', 'No models selected'), 'info');
-        await saveCfg(cfg, t('已取消选中 ' + removed + ' 个模型', 'Cleared ' + removed + ' models'));
-      };
-    }
-
-    var toggleAddKeyBtns = root.querySelectorAll('[data-toggle-add-key]');
-    for (var tak = 0; tak < toggleAddKeyBtns.length; tak++) {
-      toggleAddKeyBtns[tak].onclick = function () {
-        var pid = this.getAttribute('data-toggle-add-key');
-        state.providerAddKeyOpen = state.providerAddKeyOpen || {};
-        state.providerAddKeyOpen[pid] = !state.providerAddKeyOpen[pid];
-        notifyRefresh();
-      };
-    }
-
-    var submitAddKeyBtns = root.querySelectorAll('[data-submit-add-key]');
-    for (var sak = 0; sak < submitAddKeyBtns.length; sak++) {
-      submitAddKeyBtns[sak].onclick = async function () {
-        var pid = this.getAttribute('data-submit-add-key');
-        var valEl = document.getElementById('newApiKeyVal_' + pid);
-        var secret = valEl ? valEl.value.trim() : '';
-        if (!secret) return toast(t('请输入 API 密钥', 'Enter an API key'), 'warning');
-        var label = (document.getElementById('newApiKeyLabel_' + pid) || {}).value || '';
-        var proto = (document.getElementById('newApiKeyProto_' + pid) || {}).value || 'any';
-        var conc = Number((document.getElementById('newApiKeyConc_' + pid) || {}).value || 0);
-        var spend = Number((document.getElementById('newApiKeySpend_' + pid) || {}).value || 0);
-        var cfg = JSON.parse(JSON.stringify(state.modelResp.config));
-        var prov = (cfg.providers || []).find(function (x) { return x.id === pid; });
-        if (!prov) return;
-        var list = Array.isArray(prov.apiKeys) ? prov.apiKeys.slice() : [];
-        if (list.length === 0 && prov.hasApiKey) {
-          list.push({ id: 'key-primary', protocol: 'any', active: false });
+      if ((el = tEl.closest('[data-toggle-secret-vis]'))) {
+        var inpId = el.getAttribute('data-toggle-secret-vis');
+        var sInp = inpId ? document.getElementById(inpId) : null;
+        if (sInp) {
+          var show = sInp.type === 'password';
+          sInp.type = show ? 'text' : 'password';
+          el.textContent = show ? t('隐藏', 'Hide') : t('显示', 'Show');
         }
-        list.forEach(function (k) { k.active = false; });
-        list.push({
+        return;
+      }
+
+      if ((el = tEl.closest('[data-apply-default]'))) {
+        if (ev.stopPropagation) ev.stopPropagation();
+        var pidA = el.getAttribute('data-apply-default');
+        var targetMod = el.getAttribute('data-apply-target');
+        var modelId = el.getAttribute('data-apply-model');
+        var dname = el.getAttribute('data-apply-name') || modelId;
+        try {
+          var resA = await api('/model/providers/' + encodeURIComponent(pidA) + '/apply-default', {
+            method: 'POST',
+            body: JSON.stringify({ target: targetMod, model: modelId, displayName: dname })
+          });
+          if (resA.config) state.modelResp.config = resA.config;
+          if (resA.mediaConfig) state.mediaConfig = resA.mediaConfig;
+          var labelMap = {
+            chat: t('默认对话模型', 'default Chat model'),
+            decision: t('快速决策门控 (decisionGate)', 'Decision Gate'),
+            image: t('默认生图模型', 'default Image model'),
+            video: t('默认视频模型', 'default Video model'),
+            stt: t('默认语音识别 (STT)', 'default STT model'),
+            tts: t('默认语音合成 (TTS)', 'default TTS model'),
+            realtime: t('默认实时语音', 'default Realtime model')
+          };
+          toast(t('已设为', 'Set as ') + (labelMap[targetMod] || targetMod) + ': ' + dname, 'success');
+          refreshProviderModelsSlot(pidA);
+        } catch (err) { toast((err && err.message) || t('设置失败', 'Failed'), 'danger'); }
+        return;
+      }
+
+      if ((el = tEl.closest('[data-toggle-model-chip]'))) {
+        var pidC = el.getAttribute('data-toggle-model-chip');
+        var midC = el.getAttribute('data-model-id');
+        var mnameC = el.getAttribute('data-model-name') || midC;
+        var mctxC = Number(el.getAttribute('data-model-ctx')) || 128000;
+        var cfgC = JSON.parse(JSON.stringify(state.modelResp.config));
+        var existingC = cfgC.profiles.find(function (pr) { return pr.providerId === pidC && pr.model === midC; });
+        if (existingC) {
+          if (cfgC.profiles.length <= 1) return toast(t('至少保留一个模型档案', 'Keep at least one profile'), 'warning');
+          cfgC.profiles = cfgC.profiles.filter(function (pr) { return pr.id !== existingC.id; });
+          pruneRemovedProfilesFromRoutes(cfgC);
+        } else {
+          var provC = cfgC.providers.find(function (p) { return p.id === pidC; });
+          cfgC.profiles.push({
+            id: 'prof-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 5),
+            name: ((provC && provC.name) || pidC) + ' · ' + mnameC,
+            providerId: pidC,
+            model: midC,
+            efforts: ['default', 'low', 'medium', 'high'],
+            contextWindowTokens: mctxC,
+            summaryThresholdTokens: Math.round(mctxC * 0.75)
+          });
+        }
+        await getSaveCfg()(cfgC, false, { optimistic: true, refreshMode: 'models' });
+        return;
+      }
+
+      if ((el = tEl.closest('[data-toggle-media-enabled]'))) {
+        var pidM = el.getAttribute('data-toggle-media-enabled');
+        var modM = el.getAttribute('data-media-mod');
+        var midM = el.getAttribute('data-model-id');
+        var cfgM = JSON.parse(JSON.stringify(state.modelResp.config));
+        var provM = (cfgM.providers || []).find(function (x) { return x.id === pidM; });
+        if (!provM) return;
+        var catByModM = getProviderCatalogByModality(pidM, cfgM);
+        var allModItemsM = catByModM[modM] || [];
+        var curListM = getProviderMediaEnabledIds(provM, modM, allModItemsM, getMediaSecForMod(modM));
+        var idxM = curListM.indexOf(midM);
+        if (idxM >= 0) curListM.splice(idxM, 1);
+        else curListM.push(midM);
+        provM.enabledMediaModels = provM.enabledMediaModels || {};
+        provM.enabledMediaModels[modM] = curListM;
+        await getSaveCfg()(cfgM, false, { optimistic: true, refreshMode: 'models' });
+        return;
+      }
+
+      if ((el = tEl.closest('[data-prov-filter]'))) {
+        var pidF = el.getAttribute('data-prov-filter');
+        var valF = el.getAttribute('data-filter-val') || 'provider';
+        state.providerFilters = state.providerFilters || {};
+        state.providerFilters[pidF] = valF;
+        state.providerModelLimit = state.providerModelLimit || {};
+        state.providerModelLimit[pidF] = 0;
+        refreshProviderModelsSlot(pidF);
+        return;
+      }
+
+      if ((el = tEl.closest('[data-expand-more-models]'))) {
+        var pidEM = el.getAttribute('data-expand-more-models');
+        var baseLim = Number(el.getAttribute('data-base-limit') || 18);
+        state.providerModelLimit = state.providerModelLimit || {};
+        var curLim = Number(state.providerModelLimit[pidEM] || 0);
+        state.providerModelLimit[pidEM] = (curLim > baseLim ? curLim : baseLim) + 60;
+        refreshProviderModelsSlot(pidEM);
+        return;
+      }
+
+      if ((el = tEl.closest('[data-expand-all-models]'))) {
+        var pidEA = el.getAttribute('data-expand-all-models');
+        var totalEA = Number(el.getAttribute('data-total-count') || 9999);
+        state.providerModelLimit = state.providerModelLimit || {};
+        state.providerModelLimit[pidEA] = totalEA + 1;
+        refreshProviderModelsSlot(pidEA);
+        return;
+      }
+
+      if ((el = tEl.closest('[data-collapse-models]'))) {
+        var pidCL = el.getAttribute('data-collapse-models');
+        state.providerModelLimit = state.providerModelLimit || {};
+        state.providerModelLimit[pidCL] = 0;
+        refreshProviderModelsSlot(pidCL);
+        return;
+      }
+
+      if ((el = tEl.closest('[data-toggle-model-expand]'))) {
+        var pidEX = el.getAttribute('data-toggle-model-expand');
+        state.providerModelLimit = state.providerModelLimit || {};
+        state.providerModelLimit[pidEX] = Number(state.providerModelLimit[pidEX] || 0) > 0 ? 0 : 9999;
+        refreshProviderModelsSlot(pidEX);
+        return;
+      }
+
+      if ((el = tEl.closest('[data-toggle-media-expand]'))) {
+        var mKey = el.getAttribute('data-toggle-media-expand');
+        var nextLim = Number(el.getAttribute('data-media-next-limit') || 0);
+        state.providerMediaLimit = state.providerMediaLimit || {};
+        state.providerMediaLimit[mKey] = nextLim;
+        refreshProviderModelsSlot(getActivePid() || mKey.split(':')[0]);
+        return;
+      }
+
+      if ((el = tEl.closest('[data-prov-clear-filter]'))) {
+        var pidCF = el.getAttribute('data-prov-clear-filter');
+        state.providerModelSearches = state.providerModelSearches || {};
+        state.providerModelSearches[pidCF] = '';
+        state.providerFilters = state.providerFilters || {};
+        state.providerFilters[pidCF] = 'provider';
+        state.providerModelLimit = state.providerModelLimit || {};
+        state.providerModelLimit[pidCF] = 0;
+        var sInpCF = root.querySelector('[data-prov-model-search="' + pidCF + '"]');
+        if (sInpCF) sInpCF.value = '';
+        refreshProviderModelsSlot(pidCF);
+        return;
+      }
+
+      if ((el = tEl.closest('[data-toggle-prof-list]'))) {
+        var pidPL = el.getAttribute('data-toggle-prof-list');
+        state.providerProfListOpen = state.providerProfListOpen || {};
+        state.providerProfListOpen[pidPL] = !state.providerProfListOpen[pidPL];
+        refreshProviderModelsSlot(pidPL);
+        return;
+      }
+
+      if ((el = tEl.closest('[data-toggle-prov-adv]'))) {
+        var pidAV = el.getAttribute('data-toggle-prov-adv');
+        state.providerAdvOpen = state.providerAdvOpen || {};
+        state.providerAdvOpen[pidAV] = !state.providerAdvOpen[pidAV];
+        refreshProviderDetailModal(getActivePid() || pidAV, getSaveCfg(), { syncList: false });
+        return;
+      }
+
+      if ((el = tEl.closest('[data-apply-ctx]'))) {
+        var ctxVal = Number(el.getAttribute('data-ctx-val')) || 128000;
+        var ctxInp = document.getElementById('pdmCtxInput');
+        if (ctxInp) {
+          ctxInp.value = (ctxVal >= 1000000 && ctxVal % 1000000 === 0 ? ((ctxVal / 1000000) + 'm') : (Math.round(ctxVal / 1000) + 'k'));
+        }
+        var ctxSibs = root.querySelectorAll('[data-apply-ctx]');
+        for (var j1 = 0; j1 < ctxSibs.length; j1++) ctxSibs[j1].classList.toggle('active', ctxSibs[j1] === el);
+        return;
+      }
+
+      if ((el = tEl.closest('[data-pdm-maxout-pill]'))) {
+        var moVal = Number(el.getAttribute('data-pdm-maxout-pill') || 0);
+        var moInp = document.getElementById('pdmMaxOutInput');
+        if (moInp && moVal > 0) moInp.value = (moVal >= 1024 ? (Math.round(moVal / 1024) + 'k') : String(moVal));
+        var moSibs = root.querySelectorAll('[data-pdm-maxout-pill]');
+        for (var j2 = 0; j2 < moSibs.length; j2++) moSibs[j2].classList.toggle('active', moSibs[j2] === el);
+        return;
+      }
+
+      if ((el = tEl.closest('[data-pdm-sum-pill]'))) {
+        var smVal = Number(el.getAttribute('data-pdm-sum-pill') || 0);
+        var smInp = document.getElementById('pdmSummaryThreshInput');
+        if (smInp && smVal > 0) smInp.value = (smVal >= 1000000 && smVal % 1000000 === 0 ? ((smVal / 1000000) + 'm') : (Math.round(smVal / 1000) + 'k'));
+        var smSibs = root.querySelectorAll('[data-pdm-sum-pill]');
+        for (var j3 = 0; j3 < smSibs.length; j3++) smSibs[j3].classList.toggle('active', smSibs[j3] === el);
+        return;
+      }
+
+      if ((el = tEl.closest('[data-toggle-add-key]'))) {
+        var pidAK = el.getAttribute('data-toggle-add-key');
+        state.providerAddKeyOpen = state.providerAddKeyOpen || {};
+        state.providerAddKeyOpen[pidAK] = !state.providerAddKeyOpen[pidAK];
+        state.providerEditKeyId = state.providerEditKeyId || {};
+        state.providerEditKeyId[pidAK] = '';
+        refreshProviderAccountsSlot(pidAK);
+        return;
+      }
+
+      if ((el = tEl.closest('[data-submit-add-key]'))) {
+        var pidSAK = el.getAttribute('data-submit-add-key');
+        var valEl = document.getElementById('newApiKeyVal_' + pidSAK);
+        var secret = cleanApiKeyInput(valEl ? valEl.value : '');
+        if (!secret) return toast(t('请输入 API 密钥', 'Enter an API key'), 'warning');
+        if (isLikelyUrlAsApiKey(secret)) return toast(t('API Key 不能是网址，请粘贴有效的 API 密钥 (例如 sk-or-v1-...)', 'API Key cannot be a URL'), 'warning');
+        var label = (document.getElementById('newApiKeyLabel_' + pidSAK) || {}).value || '';
+        var proto = (document.getElementById('newApiKeyProto_' + pidSAK) || {}).value || 'any';
+        var conc = Number((document.getElementById('newApiKeyConc_' + pidSAK) || {}).value || 0);
+        var spend = Number((document.getElementById('newApiKeySpend_' + pidSAK) || {}).value || 0);
+        var cfgK = JSON.parse(JSON.stringify(state.modelResp.config));
+        var provK = (cfgK.providers || []).find(function (x) { return x.id === pidSAK; });
+        if (!provK) return;
+        var listK = Array.isArray(provK.apiKeys) ? provK.apiKeys.slice() : [];
+        if (listK.length === 0 && provK.hasApiKey) {
+          listK.push({ id: 'key-primary', protocol: 'any', active: false });
+        }
+        listK.forEach(function (k) { k.active = false; });
+        listK.push({
           id: 'key-' + Date.now().toString(36),
           label: label.trim() || undefined,
           apiKey: secret,
@@ -2745,451 +3262,535 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
           spendLimitUsd: spend > 0 ? spend : undefined,
           active: true
         });
-        prov.apiKeys = list;
+        provK.apiKeys = listK;
         state.providerAddKeyOpen = state.providerAddKeyOpen || {};
-        state.providerAddKeyOpen[pid] = false;
-        await saveCfg(cfg);
-      };
-    }
+        state.providerAddKeyOpen[pidSAK] = false;
+        if (state.providerCredits) delete state.providerCredits[pidSAK];
+        if (state.providerLastTestResult) delete state.providerLastTestResult[pidSAK];
+        await getSaveCfg()(cfgK, t('已添加 API 密钥', 'API key added'), { refreshMode: 'accounts' });
+        return;
+      }
 
-    var keyActBtns = root.querySelectorAll('[data-key-activate]');
-    for (var kab = 0; kab < keyActBtns.length; kab++) {
-      keyActBtns[kab].onclick = async function () {
-        var pid = this.getAttribute('data-key-activate');
-        var kid = this.getAttribute('data-key-id');
-        var cfg = JSON.parse(JSON.stringify(state.modelResp.config));
-        var prov = (cfg.providers || []).find(function (x) { return x.id === pid; });
-        if (!prov || !Array.isArray(prov.apiKeys)) return;
-        prov.apiKeys = prov.apiKeys.map(function (k) { return Object.assign({}, k, { active: k.id === kid }); });
-        await saveCfg(cfg);
-      };
-    }
+      if ((el = tEl.closest('[data-edit-key-inline]'))) {
+        var pidEK = el.getAttribute('data-edit-key-inline');
+        var kidEK = el.getAttribute('data-key-id') || '';
+        state.providerEditKeyId = state.providerEditKeyId || {};
+        state.providerEditKeyId[pidEK] = state.providerEditKeyId[pidEK] === kidEK ? '' : kidEK;
+        state.providerAddKeyOpen = state.providerAddKeyOpen || {};
+        state.providerAddKeyOpen[pidEK] = false;
+        refreshProviderAccountsSlot(pidEK);
+        return;
+      }
 
-    var keyProtoSels = root.querySelectorAll('[data-key-protocol]');
-    for (var kps = 0; kps < keyProtoSels.length; kps++) {
-      keyProtoSels[kps].onchange = async function () {
-        var pid = this.getAttribute('data-key-protocol');
-        var kid = this.getAttribute('data-key-id');
-        var proto = this.value || 'any';
-        var cfg = JSON.parse(JSON.stringify(state.modelResp.config));
-        var prov = (cfg.providers || []).find(function (x) { return x.id === pid; });
-        if (!prov || !Array.isArray(prov.apiKeys)) return;
-        prov.apiKeys = prov.apiKeys.map(function (k) { return k.id === kid ? Object.assign({}, k, { protocol: proto }) : k; });
-        await saveCfg(cfg);
-      };
-    }
+      if ((el = tEl.closest('[data-cancel-edit-key]'))) {
+        var pidCK = el.getAttribute('data-cancel-edit-key');
+        state.providerEditKeyId = state.providerEditKeyId || {};
+        state.providerEditKeyId[pidCK] = '';
+        refreshProviderAccountsSlot(pidCK);
+        return;
+      }
 
-    var keyDelBtns = root.querySelectorAll('[data-key-del]');
-    for (var kdb = 0; kdb < keyDelBtns.length; kdb++) {
-      keyDelBtns[kdb].onclick = async function () {
-        var pid = this.getAttribute('data-key-del');
-        var kid = this.getAttribute('data-key-id');
-        var cfg = JSON.parse(JSON.stringify(state.modelResp.config));
-        var prov = (cfg.providers || []).find(function (x) { return x.id === pid; });
-        if (!prov || !Array.isArray(prov.apiKeys)) return;
-        prov.apiKeys = prov.apiKeys.filter(function (k) { return k.id !== kid; });
-        if (prov.apiKeys.length > 0 && !prov.apiKeys.some(function (k) { return k.active; })) {
-          prov.apiKeys[0].active = true;
+      if ((el = tEl.closest('[data-submit-edit-key]'))) {
+        var pidSEK = el.getAttribute('data-submit-edit-key');
+        var kidSEK = el.getAttribute('data-key-id') || '';
+        var eValEl = document.getElementById('editApiKeyVal_' + pidSEK + '_' + kidSEK);
+        var eSecret = cleanApiKeyInput(eValEl ? eValEl.value : '');
+        if (eSecret && isLikelyUrlAsApiKey(eSecret)) {
+          return toast(t('API Key 不能是网址，请粘贴有效的 API 密钥 (例如 sk-or-v1-...)', 'API Key cannot be a URL'), 'warning');
         }
-        await saveCfg(cfg);
-      };
-    }
-
-    var keyCopyBtns = root.querySelectorAll('[data-key-copy]');
-    for (var kcb = 0; kcb < keyCopyBtns.length; kcb++) {
-      keyCopyBtns[kcb].onclick = function () {
-        var val = this.getAttribute('data-key-copy') || '';
-        if (navigator.clipboard && val) navigator.clipboard.writeText(val).catch(function () {});
-        toast(t('已复制密钥掩码标识', 'Copied key mask'), 'info');
-      };
-    }
-
-    var creditBtns = root.querySelectorAll('[data-check-or-credits]');
-    for (var crb = 0; crb < creditBtns.length; crb++) {
-      creditBtns[crb].onclick = async function () {
-        var pid = this.getAttribute('data-check-or-credits');
-        var kid = this.getAttribute('data-key-id') || '';
-        state.providerCredits = state.providerCredits || {};
-        state.providerCredits[pid] = { loading: true };
-        notifyRefresh();
-        try {
-          var res = await api('/model/providers/' + encodeURIComponent(pid) + '/credits', {
-            method: 'POST',
-            body: JSON.stringify({ keyId: kid || undefined })
+        var eLabel = ((document.getElementById('editApiKeyLabel_' + pidSEK + '_' + kidSEK) || {}).value || '').trim();
+        var eProto = (document.getElementById('editApiKeyProto_' + pidSEK + '_' + kidSEK) || {}).value || 'any';
+        var eConcRaw = ((document.getElementById('editApiKeyConc_' + pidSEK + '_' + kidSEK) || {}).value || '').trim();
+        var eSpendRaw = ((document.getElementById('editApiKeySpend_' + pidSEK + '_' + kidSEK) || {}).value || '').trim();
+        var eConc = eConcRaw === '' ? null : Number(eConcRaw);
+        var eSpend = eSpendRaw === '' ? null : Number(eSpendRaw);
+        var cfgEK = JSON.parse(JSON.stringify(state.modelResp.config));
+        var provEK = (cfgEK.providers || []).find(function (x) { return x.id === pidSEK; });
+        if (!provEK) return;
+        var listEK = Array.isArray(provEK.apiKeys) && provEK.apiKeys.length > 0
+          ? provEK.apiKeys.slice()
+          : [{ id: kidSEK || 'key-primary', protocol: eProto, active: true }];
+        var updatedActive = false;
+        listEK = listEK.map(function (k, idx) {
+          if (k.id !== kidSEK && !(kidSEK === 'key-primary' && listEK.length === 1 && idx === 0)) return k;
+          var nextEntry = Object.assign({}, k, {
+            label: eLabel || null,
+            protocol: eProto,
+            concurrencyLimit: eConc === null ? null : (eConc > 0 ? Math.round(eConc) : 0),
+            spendLimitUsd: eSpend === null ? null : (eSpend > 0 ? eSpend : 0)
           });
-          state.providerCredits[pid] = res;
-        } catch (err) {
-          state.providerCredits[pid] = { ok: false, error: (err && err.message) || t('查询失败', 'Failed') };
-        }
-        notifyRefresh();
-      };
-    }
-
-    var toggleChips = root.querySelectorAll('[data-toggle-model-chip]');
-    for (var tc = 0; tc < toggleChips.length; tc++) {
-      toggleChips[tc].onclick = async function (ev) {
-        if (ev && ev.target && ev.target.closest && ev.target.closest('[data-apply-default]')) return;
-        var pid = this.getAttribute('data-toggle-model-chip');
-        var mid = this.getAttribute('data-model-id');
-        var mname = this.getAttribute('data-model-name') || mid;
-        var mctx = Number(this.getAttribute('data-model-ctx')) || 128000;
-        var cfg = JSON.parse(JSON.stringify(state.modelResp.config));
-        var existing = cfg.profiles.find(function (pr) { return pr.providerId === pid && pr.model === mid; });
-        if (existing) {
-          if (cfg.profiles.length <= 1) return toast(t('至少保留一个模型档案', 'Keep at least one profile'), 'warning');
-          cfg.profiles = cfg.profiles.filter(function (pr) { return pr.id !== existing.id; });
-          pruneRemovedProfilesFromRoutes(cfg);
-        } else {
-          var prov = cfg.providers.find(function (p) { return p.id === pid; });
-          cfg.profiles.push({
-            id: 'prof-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 5),
-            name: ((prov && prov.name) || pid) + ' · ' + mname,
-            providerId: pid,
-            model: mid,
-            efforts: ['default', 'low', 'medium', 'high'],
-            contextWindowTokens: mctx,
-            summaryThresholdTokens: Math.round(mctx * 0.75)
-          });
-        }
-        await saveCfg(cfg);
-      };
-    }
-
-    var applyDefBtns = root.querySelectorAll('[data-apply-default]');
-    for (var ad = 0; ad < applyDefBtns.length; ad++) {
-      applyDefBtns[ad].onclick = async function (ev) {
-        if (ev && ev.stopPropagation) ev.stopPropagation();
-        var pid = this.getAttribute('data-apply-default');
-        var target = this.getAttribute('data-apply-target');
-        var model = this.getAttribute('data-apply-model');
-        var dname = this.getAttribute('data-apply-name') || model;
-        try {
-          var res = await api('/model/providers/' + encodeURIComponent(pid) + '/apply-default', {
-            method: 'POST',
-            body: JSON.stringify({ target: target, model: model, displayName: dname })
-          });
-          if (res.config) state.modelResp.config = res.config;
-          if (res.mediaConfig) state.mediaConfig = res.mediaConfig;
-          var labelMap = {
-            chat: t('默认对话模型', 'default Chat model'),
-            image: t('默认生图模型', 'default Image model'),
-            video: t('默认视频模型', 'default Video model'),
-            stt: t('默认语音识别 (STT)', 'default STT model'),
-            tts: t('默认语音合成 (TTS)', 'default TTS model'),
-            realtime: t('默认实时语音', 'default Realtime model')
-          };
-          toast(t('已设为', 'Set as ') + (labelMap[target] || target) + ': ' + dname, 'success');
-          notifyRefresh();
-        } catch (err) { toast(err.message, 'danger'); }
-      };
-    }
-
-    var addModelBtns = root.querySelectorAll('[data-prov-add-model]');
-    for (var am = 0; am < addModelBtns.length; am++) {
-      addModelBtns[am].onclick = async function () {
-        var pid = this.getAttribute('data-prov-add-model');
-        var inp = (scopeEl && scopeEl.querySelector('#addModelInput_' + pid)) || document.getElementById('addModelInput_' + pid);
-        var mid = inp ? inp.value.trim() : '';
-        if (!mid) return toast(t('请输入模型 ID', 'Enter a model ID'), 'warning');
-        try {
-          var res = await api('/model/providers/' + encodeURIComponent(pid) + '/custom-model', {
-            method: 'POST',
-            body: JSON.stringify({ model: mid, enableProfile: true })
-          });
-          if (res.syncedCatalog) {
-            state.syncedCatalogs = state.syncedCatalogs || {};
-            state.syncedCatalogs[pid] = res.syncedCatalog;
+          if (eSecret) {
+            nextEntry.apiKey = eSecret;
+            delete nextEntry.keyPreview;
           }
-          if (res.config) state.modelResp.config = res.config;
-          toast(t('已添加模型: ', 'Added model: ') + mid, 'success');
-          notifyRefresh();
-        } catch (err) { toast(err.message, 'danger'); }
-      };
-    }
+          if (k.active !== false) updatedActive = true;
+          return nextEntry;
+        });
+        provEK.apiKeys = listEK;
+        if (eSecret && (updatedActive || listEK.length === 1)) {
+          provEK.apiKey = eSecret;
+          delete provEK.keyPreview;
+        }
+        state.providerEditKeyId = state.providerEditKeyId || {};
+        state.providerEditKeyId[pidSEK] = '';
+        if (eSecret) {
+          if (state.providerCredits) delete state.providerCredits[pidSEK];
+          if (state.providerLastTestResult) delete state.providerLastTestResult[pidSEK];
+        }
+        await getSaveCfg()(cfgEK, t('密钥已更新', 'API key updated'), { refreshMode: 'accounts' });
+        return;
+      }
 
-    var selAllBtns = root.querySelectorAll('[data-prov-select-all]');
-    for (var sa = 0; sa < selAllBtns.length; sa++) {
-      selAllBtns[sa].onclick = async function () {
-        var pid = this.getAttribute('data-prov-select-all');
-        var cfg = JSON.parse(JSON.stringify(state.modelResp.config));
-        var prov = cfg.providers.find(function (p) { return p.id === pid; });
-        var catByMod = getProviderCatalogByModality(pid, cfg);
-        var profileByModel = {};
-        cfg.profiles.filter(function (pr) { return pr.providerId === pid; }).forEach(function (pr) { profileByModel[pr.model] = pr; });
-        var curFilter = (state.providerFilters && state.providerFilters[pid]) || 'provider';
-        var searchQ = (state.providerModelSearches && state.providerModelSearches[pid]) || '';
-        var visibleChat = filterProviderModelsList(catByMod.chat, {
-          filter: curFilter,
-          searchQ: searchQ,
+      if ((el = tEl.closest('[data-key-activate]'))) {
+        var pidKA = el.getAttribute('data-key-activate');
+        var kidKA = el.getAttribute('data-key-id');
+        var cfgKA = JSON.parse(JSON.stringify(state.modelResp.config));
+        var provKA = (cfgKA.providers || []).find(function (x) { return x.id === pidKA; });
+        if (!provKA || !Array.isArray(provKA.apiKeys)) return;
+        provKA.apiKeys = provKA.apiKeys.map(function (k) { return Object.assign({}, k, { active: k.id === kidKA }); });
+        if (state.providerCredits) delete state.providerCredits[pidKA];
+        if (state.providerLastTestResult) delete state.providerLastTestResult[pidKA];
+        await getSaveCfg()(cfgKA, t('已切换当前使用密钥', 'Switched active key'), { refreshMode: 'accounts' });
+        return;
+      }
+
+      if ((el = tEl.closest('[data-key-del]'))) {
+        var pidKD = el.getAttribute('data-key-del');
+        var kidKD = el.getAttribute('data-key-id');
+        var cfgKD = JSON.parse(JSON.stringify(state.modelResp.config));
+        var provKD = (cfgKD.providers || []).find(function (x) { return x.id === pidKD; });
+        if (!provKD || !Array.isArray(provKD.apiKeys)) return;
+        provKD.apiKeys = provKD.apiKeys.filter(function (k) { return k.id !== kidKD; });
+        if (provKD.apiKeys.length > 0 && !provKD.apiKeys.some(function (k) { return k.active; })) {
+          provKD.apiKeys[0].active = true;
+        }
+        await getSaveCfg()(cfgKD, t('已移除密钥', 'Removed API key'), { refreshMode: 'accounts' });
+        return;
+      }
+
+      if ((el = tEl.closest('[data-key-copy]'))) {
+        var copyVal = el.getAttribute('data-key-copy') || '';
+        if (navigator.clipboard && copyVal) navigator.clipboard.writeText(copyVal).catch(function () {});
+        toast(t('已复制密钥掩码标识', 'Copied key mask'), 'info');
+        return;
+      }
+
+      if ((el = tEl.closest('[data-check-or-credits]'))) {
+        var pidCR = el.getAttribute('data-check-or-credits');
+        var kidCR = el.getAttribute('data-key-id') || '';
+        state.providerCredits = state.providerCredits || {};
+        state.providerCredits[pidCR] = { loading: true };
+        refreshProviderAccountsSlot(pidCR);
+        try {
+          var resCR = await api('/model/providers/' + encodeURIComponent(pidCR) + '/credits', {
+            method: 'POST',
+            body: JSON.stringify({ keyId: kidCR || undefined })
+          });
+          state.providerCredits[pidCR] = resCR;
+        } catch (err) {
+          state.providerCredits[pidCR] = { ok: false, error: (err && err.message) || t('查询失败', 'Failed') };
+        }
+        refreshProviderAccountsSlot(pidCR);
+        return;
+      }
+
+      if ((el = tEl.closest('[data-test-profile]'))) {
+        var prIdT = el.getAttribute('data-test-profile');
+        if (!prIdT) return;
+        var origTxt = el.textContent;
+        el.disabled = true;
+        el.textContent = t('测试中...', 'Testing...');
+        var testRes;
+        try {
+          testRes = await api('/model/test', { method: 'POST', body: JSON.stringify({ profileId: prIdT }) });
+        } catch (e) {
+          testRes = { ok: false, error: (e && e.message) || t('测试失败', 'Test failed') };
+        }
+        state.profileTestResults[prIdT] = testRes;
+        var apT = getActivePid();
+        if (apT) {
+          state.providerLastTestResult = state.providerLastTestResult || {};
+          state.providerLastTestResult[apT] = testRes;
+        }
+        if (testRes && testRes.ok) {
+          toast(t('测试成功 (', 'Test OK (') + String(testRes.latencyMs || 0) + 'ms)' + (testRes.replyPreview ? (': ' + String(testRes.replyPreview).slice(0, 60)) : ''), 'success');
+        } else {
+          toast(t('测试失败：', 'Test failed: ') + String((testRes && (testRes.error || testRes.message)) || 'Error').slice(0, 140), 'danger');
+        }
+        el.disabled = false;
+        el.textContent = origTxt;
+        if (apT) refreshProviderModelsSlot(apT);
+        else notifyRefresh();
+        return;
+      }
+
+      if ((el = tEl.closest('[data-prov-add-model]'))) {
+        var pidAM = el.getAttribute('data-prov-add-model');
+        var inpAM = (scopeEl && scopeEl.querySelector('#addModelInput_' + pidAM)) || document.getElementById('addModelInput_' + pidAM);
+        var midAM = inpAM ? inpAM.value.trim() : '';
+        if (!midAM) return toast(t('请输入模型 ID', 'Enter a model ID'), 'warning');
+        try {
+          var resAM = await api('/model/providers/' + encodeURIComponent(pidAM) + '/custom-model', {
+            method: 'POST',
+            body: JSON.stringify({ model: midAM, enableProfile: true })
+          });
+          if (resAM.syncedCatalog) {
+            state.syncedCatalogs = state.syncedCatalogs || {};
+            state.syncedCatalogs[pidAM] = resAM.syncedCatalog;
+          }
+          if (resAM.config) state.modelResp.config = resAM.config;
+          if (inpAM) inpAM.value = '';
+          toast(t('已添加模型: ', 'Added model: ') + midAM, 'success');
+          refreshProviderModelsSlot(pidAM);
+        } catch (err) { toast((err && err.message) || t('添加失败', 'Add failed'), 'danger'); }
+        return;
+      }
+
+      if ((el = tEl.closest('[data-sync-provider], [data-sync-provider-inline]'))) {
+        var pidSP = el.getAttribute('data-sync-provider') || el.getAttribute('data-sync-provider-inline');
+        el.disabled = true;
+        try {
+          var resSP;
+          try {
+            resSP = await api('/model/sync', { method: 'POST', body: JSON.stringify({ providerId: pidSP, autoImportChatProfiles: true }) });
+          } catch (err) {
+            resSP = await api('/model/catalog', { method: 'POST', body: JSON.stringify({ providerId: pidSP }) });
+          }
+          if (resSP.syncedCatalog) {
+            state.syncedCatalogs = state.syncedCatalogs || {};
+            state.syncedCatalogs[pidSP] = resSP.syncedCatalog;
+          }
+          if (resSP.config) state.modelResp.config = resSP.config;
+          var idsSP = resSP.modelIds || (resSP.models || []).map(function (m) { return m.id; });
+          toast(t('已同步模型数: ', 'Synced models: ') + idsSP.length, 'success');
+          if (el.hasAttribute('data-sync-provider') && !resSP.syncedCatalog && idsSP.length > 0) {
+            openSyncedModelsModal(pidSP, idsSP);
+          } else {
+            notifyRefresh();
+          }
+        } catch (e) { toast((e && e.message) || t('同步失败', 'Sync failed'), 'danger'); }
+        finally { el.disabled = false; }
+        return;
+      }
+
+      if ((el = tEl.closest('[data-prov-select-all]'))) {
+        var pidSA = el.getAttribute('data-prov-select-all');
+        var cfgSA = JSON.parse(JSON.stringify(state.modelResp.config));
+        var provSA = cfgSA.providers.find(function (p) { return p.id === pidSA; });
+        var catByModSA = getProviderCatalogByModality(pidSA, cfgSA);
+        var profileByModelSA = {};
+        cfgSA.profiles.filter(function (pr) { return pr.providerId === pidSA; }).forEach(function (pr) { profileByModelSA[pr.model] = pr; });
+        var curFilterSA = (state.providerFilters && state.providerFilters[pidSA]) || 'provider';
+        var searchQSA = (state.providerModelSearches && state.providerModelSearches[pidSA]) || '';
+        var visibleChatSA = filterProviderModelsList(catByModSA.chat, {
+          filter: curFilterSA,
+          searchQ: searchQSA,
           modality: 'chat',
-          isSelectedFn: function (m) { return Boolean(profileByModel[m.id]); }
+          isSelectedFn: function (m) { return Boolean(profileByModelSA[m.id]); }
         });
         var MAX_BULK_CHAT = 80;
-        var targetList = visibleChat.slice(0, MAX_BULK_CHAT);
-        var added = 0;
-        targetList.forEach(function (m) {
-          if (!cfg.profiles.some(function (pr) { return pr.providerId === pid && pr.model === m.id; })) {
-            var ctx = m.contextWindowTokens || 128000;
-            cfg.profiles.push({
+        var targetListSA = visibleChatSA.slice(0, MAX_BULK_CHAT);
+        var addedSA = 0;
+        targetListSA.forEach(function (m) {
+          if (!cfgSA.profiles.some(function (pr) { return pr.providerId === pidSA && pr.model === m.id; })) {
+            var ctxSA = m.contextWindowTokens || 128000;
+            cfgSA.profiles.push({
               id: 'prof-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6),
-              name: ((prov && prov.name) || pid) + ' · ' + (m.displayName || m.id),
-              providerId: pid,
+              name: ((provSA && provSA.name) || pidSA) + ' · ' + (m.displayName || m.id),
+              providerId: pidSA,
               model: m.id,
               efforts: ['default', 'low', 'medium', 'high'],
-              contextWindowTokens: ctx,
-              summaryThresholdTokens: Math.round(ctx * 0.75)
+              contextWindowTokens: ctxSA,
+              summaryThresholdTokens: Math.round(ctxSA * 0.75)
             });
-            added++;
+            addedSA++;
           }
         });
-        if (added === 0) return toast(t('当前筛选下的对话模型已全部选中', 'All visible chat models already selected'), 'info');
-        var msg = visibleChat.length > MAX_BULK_CHAT
-          ? t('已选中前 ' + added + ' 个对话模型（上限 ' + MAX_BULK_CHAT + '，可先搜索筛选）', 'Selected ' + added + ' chat models (cap ' + MAX_BULK_CHAT + ', filter to narrow)')
-          : t('已选中 ' + added + ' 个对话模型', 'Selected ' + added + ' chat models');
-        await saveCfg(cfg, msg);
-      };
-    }
+        if (addedSA === 0) return toast(t('当前筛选下的对话模型已全部选中', 'All visible chat models already selected'), 'info');
+        var msgSA = visibleChatSA.length > MAX_BULK_CHAT
+          ? t('已选中前 ' + addedSA + ' 个对话模型（上限 ' + MAX_BULK_CHAT + '，可先搜索筛选）', 'Selected ' + addedSA + ' chat models (cap ' + MAX_BULK_CHAT + ', filter to narrow)')
+          : t('已选中 ' + addedSA + ' 个对话模型', 'Selected ' + addedSA + ' chat models');
+        await getSaveCfg()(cfgSA, msgSA, { optimistic: true, refreshMode: 'models' });
+        return;
+      }
 
-    var clearAllBtns = root.querySelectorAll('[data-prov-clear-all]');
-    for (var ca = 0; ca < clearAllBtns.length; ca++) {
-      clearAllBtns[ca].onclick = async function () {
-        var pid = this.getAttribute('data-prov-clear-all');
-        var cfg = JSON.parse(JSON.stringify(state.modelResp.config));
-        var catByMod = getProviderCatalogByModality(pid, cfg);
-        var profileByModel = {};
-        cfg.profiles.filter(function (pr) { return pr.providerId === pid; }).forEach(function (pr) { profileByModel[pr.model] = pr; });
-        var curFilter = (state.providerFilters && state.providerFilters[pid]) || 'provider';
-        var searchQ = (state.providerModelSearches && state.providerModelSearches[pid]) || '';
-        var visibleChat = filterProviderModelsList(catByMod.chat, {
-          filter: curFilter,
-          searchQ: searchQ,
+      if ((el = tEl.closest('[data-prov-clear-all]'))) {
+        var pidCA = el.getAttribute('data-prov-clear-all');
+        var cfgCA = JSON.parse(JSON.stringify(state.modelResp.config));
+        var catByModCA = getProviderCatalogByModality(pidCA, cfgCA);
+        var profileByModelCA = {};
+        cfgCA.profiles.filter(function (pr) { return pr.providerId === pidCA; }).forEach(function (pr) { profileByModelCA[pr.model] = pr; });
+        var curFilterCA = (state.providerFilters && state.providerFilters[pidCA]) || 'provider';
+        var searchQCA = (state.providerModelSearches && state.providerModelSearches[pidCA]) || '';
+        var visibleChatCA = filterProviderModelsList(catByModCA.chat, {
+          filter: curFilterCA,
+          searchQ: searchQCA,
           modality: 'chat',
-          isSelectedFn: function (m) { return Boolean(profileByModel[m.id]); }
+          isSelectedFn: function (m) { return Boolean(profileByModelCA[m.id]); }
         });
-        var targetModelSet = {};
-        visibleChat.forEach(function (m) { targetModelSet[m.id] = true; });
-        var defPid = cfg.defaultRoute && cfg.defaultRoute.profileId;
-        var keptDefaultOnThisProv = false;
-        var removed = 0;
-        var nextProfiles = cfg.profiles.filter(function (pr) {
-          if (pr.providerId !== pid || !targetModelSet[pr.model]) return true;
-          if (pr.id === defPid) {
-            keptDefaultOnThisProv = true;
+        var targetModelSetCA = {};
+        visibleChatCA.forEach(function (m) { targetModelSetCA[m.id] = true; });
+        var defPidCA = cfgCA.defaultRoute && cfgCA.defaultRoute.profileId;
+        var keptDefaultCA = false;
+        var removedCA = 0;
+        var nextProfilesCA = cfgCA.profiles.filter(function (pr) {
+          if (pr.providerId !== pidCA || !targetModelSetCA[pr.model]) return true;
+          if (pr.id === defPidCA) {
+            keptDefaultCA = true;
             return true;
           }
-          removed++;
+          removedCA++;
           return false;
         });
-        if (nextProfiles.length === 0) {
+        if (nextProfilesCA.length === 0) {
           return toast(t('至少保留 1 个系统默认模型档案', 'Keep at least 1 default model profile'), 'warning');
         }
-        if (removed === 0) {
-          return toast(keptDefaultOnThisProv
+        if (removedCA === 0) {
+          return toast(keptDefaultCA
             ? t('默认主模型保留未取消，当前无其他可取消模型', 'Default primary model is kept; no other models to clear')
             : t('当前筛选下无可取消的对话模型', 'No selected chat models in current filter'), 'info');
         }
-        cfg.profiles = nextProfiles;
-        pruneRemovedProfilesFromRoutes(cfg);
-        var msg = keptDefaultOnThisProv
-          ? t('已取消 ' + removed + ' 个对话模型（默认主模型保留未取消）', 'Cleared ' + removed + ' chat models (default kept)')
-          : t('已取消 ' + removed + ' 个对话模型', 'Cleared ' + removed + ' chat models');
-        await saveCfg(cfg, msg);
-      };
-    }
+        cfgCA.profiles = nextProfilesCA;
+        pruneRemovedProfilesFromRoutes(cfgCA);
+        var msgCA = keptDefaultCA
+          ? t('已取消 ' + removedCA + ' 个对话模型（默认主模型保留未取消）', 'Cleared ' + removedCA + ' chat models (default kept)')
+          : t('已取消 ' + removedCA + ' 个对话模型', 'Cleared ' + removedCA + ' chat models');
+        await getSaveCfg()(cfgCA, msgCA, { optimistic: true, refreshMode: 'models' });
+        return;
+      }
 
-    var customModBtns = root.querySelectorAll('[data-add-custom-modality]');
-    for (var cm = 0; cm < customModBtns.length; cm++) {
-      customModBtns[cm].onclick = function () {
-        var pid = this.getAttribute('data-add-custom-modality');
-        var mod = this.getAttribute('data-modality') || 'image';
-        var body =
+      if ((el = tEl.closest('[data-media-select-all]'))) {
+        var pidMS = el.getAttribute('data-media-select-all');
+        var modMS = el.getAttribute('data-media-mod');
+        var cfgMS = JSON.parse(JSON.stringify(state.modelResp.config));
+        var provMS = (cfgMS.providers || []).find(function (x) { return x.id === pidMS; });
+        if (!provMS) return;
+        var catByModMS = getProviderCatalogByModality(pidMS, cfgMS);
+        var allModItemsMS = catByModMS[modMS] || [];
+        var curListMS = getProviderMediaEnabledIds(provMS, modMS, allModItemsMS, getMediaSecForMod(modMS));
+        var enabledSetMS = {};
+        curListMS.forEach(function (id) { enabledSetMS[id] = true; });
+        var curFilterMS = (state.providerFilters && state.providerFilters[pidMS]) || 'provider';
+        var searchQMS = (state.providerModelSearches && state.providerModelSearches[pidMS]) || '';
+        var visibleItemsMS = filterProviderModelsList(allModItemsMS, {
+          filter: curFilterMS,
+          searchQ: searchQMS,
+          modality: modMS,
+          isSelectedFn: function (m) { return Boolean(enabledSetMS[m.id]); }
+        });
+        var addedMS = 0;
+        visibleItemsMS.forEach(function (m) {
+          if (!enabledSetMS[m.id]) {
+            enabledSetMS[m.id] = true;
+            curListMS.push(m.id);
+            addedMS++;
+          }
+        });
+        provMS.enabledMediaModels = provMS.enabledMediaModels || {};
+        provMS.enabledMediaModels[modMS] = curListMS;
+        if (addedMS === 0) return toast(t('当前列表已全部选中', 'All visible models already selected'), 'info');
+        await getSaveCfg()(cfgMS, t('已选中 ' + addedMS + ' 个模型', 'Selected ' + addedMS + ' models'), { optimistic: true, refreshMode: 'models' });
+        return;
+      }
+
+      if ((el = tEl.closest('[data-media-clear-all]'))) {
+        var pidMC = el.getAttribute('data-media-clear-all');
+        var modMC = el.getAttribute('data-media-mod');
+        var cfgMC = JSON.parse(JSON.stringify(state.modelResp.config));
+        var provMC = (cfgMC.providers || []).find(function (x) { return x.id === pidMC; });
+        if (!provMC) return;
+        var catByModMC = getProviderCatalogByModality(pidMC, cfgMC);
+        var allModItemsMC = catByModMC[modMC] || [];
+        var curListMC = getProviderMediaEnabledIds(provMC, modMC, allModItemsMC, getMediaSecForMod(modMC));
+        var enabledSetMC = {};
+        curListMC.forEach(function (id) { enabledSetMC[id] = true; });
+        var curFilterMC = (state.providerFilters && state.providerFilters[pidMC]) || 'provider';
+        var searchQMC = (state.providerModelSearches && state.providerModelSearches[pidMC]) || '';
+        var visibleItemsMC = filterProviderModelsList(allModItemsMC, {
+          filter: curFilterMC,
+          searchQ: searchQMC,
+          modality: modMC,
+          isSelectedFn: function (m) { return Boolean(enabledSetMC[m.id]); }
+        });
+        var removeSetMC = {};
+        visibleItemsMC.forEach(function (m) { removeSetMC[m.id] = true; });
+        var nextListMC = curListMC.filter(function (id) { return !removeSetMC[id]; });
+        var removedMC = curListMC.length - nextListMC.length;
+        provMC.enabledMediaModels = provMC.enabledMediaModels || {};
+        provMC.enabledMediaModels[modMC] = nextListMC;
+        if (removedMC === 0 && curListMC.length === 0) return toast(t('当前没有已选中的模型', 'No models selected'), 'info');
+        await getSaveCfg()(cfgMC, t('已取消选中 ' + removedMC + ' 个模型', 'Cleared ' + removedMC + ' models'), { optimistic: true, refreshMode: 'models' });
+        return;
+      }
+
+      if ((el = tEl.closest('[data-add-profile-for]'))) {
+        openProfileModal(null, el.getAttribute('data-add-profile-for'));
+        return;
+      }
+
+      if ((el = tEl.closest('[data-edit-profile]'))) {
+        var prIdEP = el.getAttribute('data-edit-profile');
+        var profEP = (state.modelResp.config.profiles || []).find(function (p) { return p.id === prIdEP; });
+        if (profEP) openProfileModal(profEP, profEP.providerId);
+        return;
+      }
+
+      if ((el = tEl.closest('[data-edit-provider]'))) {
+        var pidEP = el.getAttribute('data-edit-provider');
+        var provEP = state.modelResp.config.providers.find(function (p) { return p.id === pidEP; });
+        openProviderModal(provEP || null);
+        return;
+      }
+
+      if ((el = tEl.closest('[data-del-provider]'))) {
+        var pidDP = el.getAttribute('data-del-provider');
+        var provDP = (state.modelResp.config.providers || []).find(function (p) { return p.id === pidDP; });
+        confirmModal({
+          title: t('删除模型服务商', 'Delete Provider'),
+          message: t('确定删除服务商「' + ((provDP && provDP.name) || pidDP) + '」及其下所有模型档案吗？', 'Delete provider "' + ((provDP && provDP.name) || pidDP) + '" and all of its model profiles?'),
+          confirmLabel: t('删除', 'Delete'),
+          cancelLabel: t('取消', 'Cancel'),
+          danger: true,
+          onConfirm: async function () {
+            var cfgDP = JSON.parse(JSON.stringify(state.modelResp.config));
+            cfgDP.providers = cfgDP.providers.filter(function (p) { return p.id !== pidDP; });
+            cfgDP.profiles = cfgDP.profiles.filter(function (pr) { return pr.providerId !== pidDP; });
+            if (cfgDP.profiles.length === 0) return toast(t('至少保留一个模型档案', 'Keep at least one profile'), 'danger');
+            pruneRemovedProfilesFromRoutes(cfgDP);
+            await getSaveCfg()(cfgDP);
+          }
+        });
+        return;
+      }
+
+      if ((el = tEl.closest('[data-add-custom-modality]'))) {
+        var pidCM = el.getAttribute('data-add-custom-modality');
+        var modCM = el.getAttribute('data-modality') || 'image';
+        var bodyCM =
           '<form id="customModForm">' +
           '<div class="field-group"><label class="field-label">' + esc(t('模型 ID', 'Model ID')) + '</label><input class="input mono" id="cmModelId" placeholder="gpt-image-1 / whisper-1 / tts-1" required /></div>' +
           '<div class="field-group"><label class="field-label">' + esc(t('显示名称 (可选)', 'Display Name (optional)')) + '</label><input class="input" id="cmDisplayName" /></div>' +
           '<div class="field-group"><label class="row" style="gap:8px;font-size:13px">' + switchHtml('cmApplyNow', true) + '<span>' + esc(t('添加后立即设为默认', 'Apply as default immediately')) + '</span></label></div>' +
           '<div class="row" style="justify-content:flex-end;margin-top:14px"><button type="submit" class="btn btn-sm">' + esc(t('添加', 'Add')) + '</button></div>' +
           '</form>';
-        openModal(t('添加 ', 'Add ') + mod.toUpperCase() + t(' 模型', ' model'), body, function (close) {
+        openModal(t('添加 ', 'Add ') + modCM.toUpperCase() + t(' 模型', ' model'), bodyCM, function (close) {
           document.getElementById('customModForm').onsubmit = async function (e) {
             e.preventDefault();
-            var mid = document.getElementById('cmModelId').value.trim();
-            var dnm = document.getElementById('cmDisplayName').value.trim();
+            var midCM = document.getElementById('cmModelId').value.trim();
+            var dnmCM = document.getElementById('cmDisplayName').value.trim();
             var applyNow = Boolean(document.getElementById('cmApplyNow') && document.getElementById('cmApplyNow').checked);
             try {
-              var res = await api('/model/providers/' + encodeURIComponent(pid) + '/custom-model', {
+              var resCM = await api('/model/providers/' + encodeURIComponent(pidCM) + '/custom-model', {
                 method: 'POST',
-                body: JSON.stringify({ model: mid, modality: mod, displayName: dnm || undefined })
+                body: JSON.stringify({ model: midCM, modality: modCM, displayName: dnmCM || undefined })
               });
-              if (res.syncedCatalog) {
+              if (resCM.syncedCatalog) {
                 state.syncedCatalogs = state.syncedCatalogs || {};
-                state.syncedCatalogs[pid] = res.syncedCatalog;
+                state.syncedCatalogs[pidCM] = resCM.syncedCatalog;
               }
               if (applyNow) {
-                var aRes = await api('/model/providers/' + encodeURIComponent(pid) + '/apply-default', {
+                var aRes = await api('/model/providers/' + encodeURIComponent(pidCM) + '/apply-default', {
                   method: 'POST',
-                  body: JSON.stringify({ target: mod, model: mid, displayName: dnm || mid })
+                  body: JSON.stringify({ target: modCM, model: midCM, displayName: dnmCM || midCM })
                 });
                 if (aRes.mediaConfig) state.mediaConfig = aRes.mediaConfig;
               }
               close();
-              toast(t('已添加并生效: ', 'Added: ') + mid, 'success');
+              toast(t('已添加并生效: ', 'Added: ') + midCM, 'success');
               render();
-            } catch (err) { toast(err.message, 'danger'); }
+            } catch (err) { toast((err && err.message) || t('添加失败', 'Add failed'), 'danger'); }
           };
         });
-      };
-    }
+        return;
+      }
 
-    var toggleAdvBtns = root.querySelectorAll('[data-toggle-prov-adv]');
-    for (var tav = 0; tav < toggleAdvBtns.length; tav++) {
-      toggleAdvBtns[tav].onclick = function () {
-        var pid = this.getAttribute('data-toggle-prov-adv');
-        state.providerAdvOpen = state.providerAdvOpen || {};
-        state.providerAdvOpen[pid] = !state.providerAdvOpen[pid];
-        notifyRefresh();
-      };
-    }
-
-    var toggleProfListBtns = root.querySelectorAll('[data-toggle-prof-list]');
-    for (var tplb = 0; tplb < toggleProfListBtns.length; tplb++) {
-      toggleProfListBtns[tplb].onclick = function () {
-        var pid = this.getAttribute('data-toggle-prof-list');
-        state.providerProfListOpen = state.providerProfListOpen || {};
-        state.providerProfListOpen[pid] = !state.providerProfListOpen[pid];
-        notifyRefresh();
-      };
-    }
-
-    var applyCtxBtns = root.querySelectorAll('[data-apply-ctx]');
-    for (var acb = 0; acb < applyCtxBtns.length; acb++) {
-      applyCtxBtns[acb].onclick = function () {
-        var val = Number(this.getAttribute('data-ctx-val')) || 128000;
-        var inp = document.getElementById('pdmCtxInput');
-        if (inp) {
-          inp.value = (val >= 1000000 && val % 1000000 === 0 ? ((val / 1000000) + 'm') : (Math.round(val / 1000) + 'k'));
-        }
-        for (var j = 0; j < applyCtxBtns.length; j++) {
-          applyCtxBtns[j].classList.toggle('active', applyCtxBtns[j] === this);
-        }
-      };
-    }
-
-    var syncPriceBtns = root.querySelectorAll('[data-sync-pricing-catalog]');
-    for (var spb = 0; spb < syncPriceBtns.length; spb++) {
-      syncPriceBtns[spb].onclick = async function () {
-        var btn = this;
-        btn.disabled = true;
+      if ((el = tEl.closest('[data-sync-pricing-catalog]'))) {
+        el.disabled = true;
         try {
-          var res = await api('/model/pricing/sync', { method: 'POST', body: JSON.stringify({ force: true }) });
-          if (res.config) state.modelResp = Object.assign({}, state.modelResp, { config: res.config, pricingCatalogMeta: res.pricingCatalogMeta || res.meta });
-          if (res.syncedCatalogs) state.syncedCatalogs = res.syncedCatalogs;
-          if (res.ok) {
-            toast(t('已同步 models.dev 价格表: ', 'Synced models.dev prices: ') + (res.meta ? res.meta.modelCount : 0) + t(' 款模型', ' models'), 'success');
+          var resPR = await api('/model/pricing/sync', { method: 'POST', body: JSON.stringify({ force: true }) });
+          if (resPR.config) state.modelResp = Object.assign({}, state.modelResp, { config: resPR.config, pricingCatalogMeta: resPR.pricingCatalogMeta || resPR.meta });
+          if (resPR.syncedCatalogs) state.syncedCatalogs = resPR.syncedCatalogs;
+          if (resPR.ok) {
+            toast(t('已同步 models.dev 价格表: ', 'Synced models.dev prices: ') + (resPR.meta ? resPR.meta.modelCount : 0) + t(' 款模型', ' models'), 'success');
           } else {
-            toast(res.error || t('价格表同步失败', 'Pricing sync failed'), 'danger');
+            toast(resPR.error || t('价格表同步失败', 'Pricing sync failed'), 'danger');
           }
           notifyRefresh();
         } catch (err) {
           toast((err && err.message) || t('价格表同步失败', 'Pricing sync failed'), 'danger');
         } finally {
-          btn.disabled = false;
+          el.disabled = false;
         }
-      };
-    }
+        return;
+      }
 
-    var quickTuneBtns = root.querySelectorAll('[data-quick-tune-profile]');
-    for (var qtb = 0; qtb < quickTuneBtns.length; qtb++) {
-      quickTuneBtns[qtb].onclick = function (ev) {
-        if (ev && ev.stopPropagation) ev.stopPropagation();
-        var prId = this.getAttribute('data-quick-tune-profile');
-        if (prId) openQuickModelTuningModal(prId);
-      };
-    }
-    var testProfs = root.querySelectorAll('[data-test-profile]');
-    for (var tp = 0; tp < testProfs.length; tp++) {
-      testProfs[tp].onclick = async function () {
-        var prId = this.getAttribute('data-test-profile');
-        this.disabled = true;
-        try {
-          var res = await api('/model/test', { method: 'POST', body: JSON.stringify({ profileId: prId }) });
-          state.profileTestResults[prId] = res;
-        } catch (e) {
-          state.profileTestResults[prId] = { ok: false, error: e.message };
-        }
-        notifyRefresh();
-      };
-    }
-    var defProfs = root.querySelectorAll('[data-default-profile]');
-    for (var df = 0; df < defProfs.length; df++) {
-      defProfs[df].onclick = async function () {
-        var prId = this.getAttribute('data-default-profile');
-        var cfg = JSON.parse(JSON.stringify(state.modelResp.config));
-        cfg.defaultRoute = cfg.defaultRoute || { profileId: prId, effort: 'default', fallbacks: [] };
-        cfg.defaultRoute.profileId = prId;
-        await saveCfg(cfg);
-      };
-    }
-    var delProfs = root.querySelectorAll('[data-del-profile]');
-    for (var dlp = 0; dlp < delProfs.length; dlp++) {
-      delProfs[dlp].onclick = function () {
-        var prId = this.getAttribute('data-del-profile');
-        var prof = (state.modelResp.config.profiles || []).find(function (p) { return p.id === prId; });
+      if ((el = tEl.closest('[data-quick-tune-profile]'))) {
+        if (ev.stopPropagation) ev.stopPropagation();
+        var prIdQT = el.getAttribute('data-quick-tune-profile');
+        if (prIdQT) openQuickModelTuningModal(prIdQT);
+        return;
+      }
+
+      if ((el = tEl.closest('[data-default-profile]'))) {
+        var prIdDF = el.getAttribute('data-default-profile');
+        var cfgDF = JSON.parse(JSON.stringify(state.modelResp.config));
+        cfgDF.defaultRoute = cfgDF.defaultRoute || { profileId: prIdDF, effort: 'default', fallbacks: [] };
+        cfgDF.defaultRoute.profileId = prIdDF;
+        await getSaveCfg()(cfgDF);
+        return;
+      }
+
+      if ((el = tEl.closest('[data-del-profile]'))) {
+        var prIdDL = el.getAttribute('data-del-profile');
+        var profDL = (state.modelResp.config.profiles || []).find(function (p) { return p.id === prIdDL; });
         confirmModal({
           title: t('删除模型档案', 'Delete Model Profile'),
-          message: t('确定删除模型档案「' + ((prof && prof.name) || prId) + '」吗？引用它的路由会自动清理。', 'Delete model profile "' + ((prof && prof.name) || prId) + '"? Routes referencing it will be pruned.'),
+          message: t('确定删除模型档案「' + ((profDL && profDL.name) || prIdDL) + '」吗？引用它的路由会自动清理。', 'Delete model profile "' + ((profDL && profDL.name) || prIdDL) + '"? Routes referencing it will be pruned.'),
           confirmLabel: t('删除', 'Delete'),
           cancelLabel: t('取消', 'Cancel'),
           danger: true,
           onConfirm: async function () {
-            var cfg = JSON.parse(JSON.stringify(state.modelResp.config));
-            var nextProfiles = cfg.profiles.filter(function (pr) { return pr.id !== prId; });
-            if (nextProfiles.length === 0) return toast(t('至少保留一个模型档案', 'Keep at least one profile'), 'danger');
-            cfg.profiles = nextProfiles;
-            pruneRemovedProfilesFromRoutes(cfg);
-            await saveCfg(cfg);
+            var cfgDL = JSON.parse(JSON.stringify(state.modelResp.config));
+            var nextProfilesDL = cfgDL.profiles.filter(function (pr) { return pr.id !== prIdDL; });
+            if (nextProfilesDL.length === 0) return toast(t('至少保留一个模型档案', 'Keep at least one profile'), 'danger');
+            cfgDL.profiles = nextProfilesDL;
+            pruneRemovedProfilesFromRoutes(cfgDL);
+            await getSaveCfg()(cfgDL);
           }
         });
-      };
-    }
-
-    if (scopeEl) {
-      var mOauthBtns = scopeEl.querySelectorAll('[data-oauth-start]');
-      for (var mob = 0; mob < mOauthBtns.length; mob++) {
-        mOauthBtns[mob].onclick = function () {
-          var opid = this.getAttribute('data-oauth-start');
-          var tpl = (state.subscriptionCatalog || []).find(function (x) { return x.oauthProviderId === opid; })
-            || (state.oauthCatalog || []).find(function (x) { return x.oauthProviderId === opid; });
-          if (tpl) openOAuthOnboardingModal(tpl);
-        };
+        return;
       }
-      var mActBtns = scopeEl.querySelectorAll('[data-oauth-activate]');
-      for (var mab = 0; mab < mActBtns.length; mab++) {
-        mActBtns[mab].onclick = async function () {
-          var aid = this.getAttribute('data-oauth-activate');
+
+      if (scopeEl) {
+        if ((el = tEl.closest('[data-oauth-start]'))) {
+          var opidS = el.getAttribute('data-oauth-start');
+          var tplS = (state.subscriptionCatalog || []).find(function (x) { return x.oauthProviderId === opidS; })
+            || (state.oauthCatalog || []).find(function (x) { return x.oauthProviderId === opidS; });
+          if (tplS) openOAuthOnboardingModal(tplS);
+          return;
+        }
+        if ((el = tEl.closest('[data-oauth-activate]'))) {
+          var aidA = el.getAttribute('data-oauth-activate');
           try {
-            await api('/model/oauth/accounts/' + encodeURIComponent(aid) + '/activate', { method: 'POST', body: '{}' });
+            await api('/model/oauth/accounts/' + encodeURIComponent(aidA) + '/activate', { method: 'POST', body: '{}' });
             toast(t('已切换当前使用账号', 'Switched active account'), 'success');
             await loadModels();
             notifyRefresh();
-          } catch (err) { toast(err.message, 'danger'); }
-        };
-      }
-      var mRefBtns = scopeEl.querySelectorAll('[data-oauth-refresh]');
-      for (var mrf = 0; mrf < mRefBtns.length; mrf++) {
-        mRefBtns[mrf].onclick = async function () {
-          var aid = this.getAttribute('data-oauth-refresh');
+          } catch (err) { toast((err && err.message) || t('切换失败', 'Failed'), 'danger'); }
+          return;
+        }
+        if ((el = tEl.closest('[data-oauth-refresh]'))) {
+          var aidR = el.getAttribute('data-oauth-refresh');
           try {
-            await api('/model/oauth/accounts/' + encodeURIComponent(aid) + '/refresh', { method: 'POST', body: '{}' });
+            await api('/model/oauth/accounts/' + encodeURIComponent(aidR) + '/refresh', { method: 'POST', body: '{}' });
             toast(t('OAuth 令牌已刷新', 'OAuth token refreshed'), 'success');
             await loadModels();
             notifyRefresh();
-          } catch (err) { toast(err.message, 'danger'); }
-        };
-      }
-      var mDiscBtns = scopeEl.querySelectorAll('[data-oauth-disconnect]');
-      for (var mdc = 0; mdc < mDiscBtns.length; mdc++) {
-        mdc[mdc].onclick = function () {
-          var aid = this.getAttribute('data-oauth-disconnect');
+          } catch (err) { toast((err && err.message) || t('刷新失败', 'Failed'), 'danger'); }
+          return;
+        }
+        if ((el = tEl.closest('[data-oauth-disconnect]'))) {
+          var aidD = el.getAttribute('data-oauth-disconnect');
           confirmModal({
             title: t('断开 OAuth 账号', 'Disconnect OAuth Account'),
             message: t('确定断开该 OAuth 授权账号吗？', 'Disconnect this OAuth account?'),
@@ -3197,33 +3798,27 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
             cancelLabel: t('取消', 'Cancel'),
             danger: true,
             onConfirm: async function () {
-              await api('/model/oauth/accounts/' + encodeURIComponent(aid), { method: 'DELETE' });
+              await api('/model/oauth/accounts/' + encodeURIComponent(aidD), { method: 'DELETE' });
               toast(t('OAuth 账号已断开', 'OAuth account disconnected'), 'info');
               await loadModels();
               notifyRefresh();
             }
           });
-        };
-      }
-      var mExpBtns = scopeEl.querySelectorAll('[data-oauth-export]');
-      for (var mex = 0; mex < mExpBtns.length; mex++) {
-        mExpBtns[mex].onclick = function () {
-          var aid = this.getAttribute('data-oauth-export');
-          window.open('/admin/api/model/oauth/accounts/' + encodeURIComponent(aid) + '/export?download=1', '_blank', 'noopener');
-        };
-      }
-      var mRemBtns = scopeEl.querySelectorAll('[data-oauth-remote]');
-      for (var mrm = 0; mrm < mRemBtns.length; mrm++) {
-        mrm[mrm].onclick = function () {
-          var opid = this.getAttribute('data-oauth-remote');
-          var tpl = (state.subscriptionCatalog || []).find(function (x) { return x.oauthProviderId === opid; })
-            || (state.oauthCatalog || []).find(function (x) { return x.oauthProviderId === opid; });
-          if (tpl) openOAuthOnboardingModal(tpl);
-        };
-      }
-      var mImpBtns = scopeEl.querySelectorAll('[data-oauth-import-for]');
-      for (var mim = 0; mim < mImpBtns.length; mim++) {
-        mImpBtns[mim].onclick = function () {
+          return;
+        }
+        if ((el = tEl.closest('[data-oauth-export]'))) {
+          var aidE = el.getAttribute('data-oauth-export');
+          window.open('/admin/api/model/oauth/accounts/' + encodeURIComponent(aidE) + '/export?download=1', '_blank', 'noopener');
+          return;
+        }
+        if ((el = tEl.closest('[data-oauth-remote]'))) {
+          var opidR = el.getAttribute('data-oauth-remote');
+          var tplR = (state.subscriptionCatalog || []).find(function (x) { return x.oauthProviderId === opidR; })
+            || (state.oauthCatalog || []).find(function (x) { return x.oauthProviderId === opidR; });
+          if (tplR) openOAuthOnboardingModal(tplR);
+          return;
+        }
+        if ((el = tEl.closest('[data-oauth-import-for]'))) {
           var fi = document.createElement('input');
           fi.type = 'file';
           fi.accept = '.json,application/json';
@@ -3232,16 +3827,17 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
             if (!file) return;
             try {
               var parsed = JSON.parse(await file.text());
-              var res = await api('/model/oauth/accounts/import', { method: 'POST', body: JSON.stringify(parsed) });
-              toast(t('账号导入成功，已同步模型数: ', 'Account imported, synced models: ') + (res.syncedModelsCount || 0), 'success');
+              var resI = await api('/model/oauth/accounts/import', { method: 'POST', body: JSON.stringify(parsed) });
+              toast(t('账号导入成功，已同步模型数: ', 'Account imported, synced models: ') + (resI.syncedModelsCount || 0), 'success');
               await loadModels();
               notifyRefresh();
-            } catch (err) { toast(err.message || t('导入失败', 'Import failed'), 'danger'); }
+            } catch (err) { toast((err && err.message) || t('导入失败', 'Import failed'), 'danger'); }
           };
           fi.click();
-        };
+          return;
+        }
       }
-    }
+    });
   }
 
   function bindModelEvents() {
@@ -3709,6 +4305,8 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
     if (saveBtn) saveBtn.onclick = saveRoutingHandler;
     var saveBotRoutesBtn = document.getElementById('saveBotRoutesBtn');
     if (saveBotRoutesBtn) saveBotRoutesBtn.onclick = saveRoutingHandler;
+    var saveAdaptiveRoutingBtn = document.getElementById('saveAdaptiveRoutingBtn');
+    if (saveAdaptiveRoutingBtn) saveAdaptiveRoutingBtn.onclick = saveRoutingHandler;
 
     var addFbBtn = document.getElementById('addFallbackBtn');
     if (addFbBtn) addFbBtn.onclick = function () {
@@ -3790,16 +4388,35 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
     var commonProvSearchEl = document.getElementById('commonProvSearchInput');
     if (commonProvSearchEl) {
       var cpComposing = false;
+      var applyCommonProvSearch = function (el) {
+        if (!el) return;
+        var pos = typeof el.selectionStart === 'number' ? el.selectionStart : null;
+        state.commonProvSearch = el.value;
+        render();
+        var nextEl = document.getElementById('commonProvSearchInput');
+        if (nextEl) {
+          try {
+            nextEl.focus();
+            if (pos !== null) nextEl.setSelectionRange(pos, pos);
+          } catch (e) {}
+        }
+      };
       commonProvSearchEl.addEventListener('compositionstart', function () { cpComposing = true; });
       commonProvSearchEl.addEventListener('compositionend', function () {
         cpComposing = false;
-        state.commonProvSearch = commonProvSearchEl.value;
-        render();
+        if (state._commonProvSearchTimer) {
+          clearTimeout(state._commonProvSearchTimer);
+          state._commonProvSearchTimer = null;
+        }
+        applyCommonProvSearch(commonProvSearchEl);
       });
       commonProvSearchEl.oninput = function () {
         if (cpComposing) return;
-        state.commonProvSearch = commonProvSearchEl.value;
-        render();
+        if (state._commonProvSearchTimer) clearTimeout(state._commonProvSearchTimer);
+        state._commonProvSearchTimer = setTimeout(function () {
+          state._commonProvSearchTimer = null;
+          applyCommonProvSearch(commonProvSearchEl);
+        }, 120);
       };
     }
 
@@ -4732,11 +5349,18 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
   function openQuickConnectModal(preset) {
     var modelsList = preset.models || preset.defaultModels || [];
     var mediaModelsList = Array.isArray(preset.mediaModels) ? preset.mediaModels : [];
-    var isMediaOnly = modelsList.length === 0 && mediaModelsList.length > 0;
+    var decisionModelsList = mediaModelsList.filter(function (mm) { return mm && mm.modality === 'decision'; });
+    var nonDecisionMediaList = mediaModelsList.filter(function (mm) { return mm && mm.modality !== 'decision'; });
+    var isDecisionOnly = modelsList.length === 0 && decisionModelsList.length > 0 && nonDecisionMediaList.length === 0;
+    var isMediaOnly = modelsList.length === 0 && nonDecisionMediaList.length > 0 && !isDecisionOnly;
     var modelOpts = modelsList.map(function (m) {
       return '<option value="' + esc(m) + '">' + esc(m) + '</option>';
     }).join('');
-    var primaryMedia = mediaModelsList[0] || null;
+    var decisionOpts = decisionModelsList.map(function (mm) {
+      return '<option value="' + esc(mm.id) + '">' + esc((mm.displayName || mm.id) + ' (' + mm.id + ')') + '</option>';
+    }).join('');
+    var primaryMedia = nonDecisionMediaList[0] || null;
+    var primaryDecision = decisionModelsList[0] || null;
     var providers = (state.modelResp && state.modelResp.config && state.modelResp.config.providers) || [];
     var existingProv = providers.find(function (p) { return p.id === ('prov-' + preset.id) || p.id === preset.id; });
     var keyPlaceholder = preset.requiresKey !== false
@@ -4748,10 +5372,22 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
 
     var mediaPillsHtml = isMediaOnly
       ? '<div class="field-group"><label class="field-label">' + esc(t('内置语音 / 媒体模型', 'Built-in Voice / Media Models')) + '</label>' +
-        '<div class="media-model-chips">' + mediaModelsList.map(function (mm) {
+        '<div class="media-model-chips">' + nonDecisionMediaList.map(function (mm) {
           return '<span class="media-model-chip active" style="cursor:default">' + esc(mm.modality.toUpperCase() + ' · ' + mm.id) + '</span>';
         }).join('') + '</div></div>'
       : '';
+
+    var decisionSectionHtml = isDecisionOnly
+      ? ('<div class="field-group"><label class="field-label">' + esc(t('决策 / 重排模型 (Decision Model)', 'Decision / Rerank Model')) + '</label>' +
+        '<select class="select mono" id="qcDecisionModel">' + decisionOpts + '</select></div>' +
+        '<div class="field-group"><label class="row" style="gap:10px;font-size:12.5px">' + switchHtml('qcApplyDecisionGate', true) + '<span>' + esc(t('接入后立即设为快速决策门控 (decisionGate)', 'Set as Decision Gate (decisionGate) after connect')) + '</span></label></div>')
+      : ((!isMediaOnly && decisionModelsList.length > 0)
+          ? ('<div class="field-group" style="padding:10px 12px;border-radius:10px;background:var(--bg-subtle);border:1px solid var(--border-subtle)">' +
+            '<label class="field-label" style="margin-bottom:6px">' + esc(t('内置决策 / 审核模型（可选）', 'Built-in Decision / Guardrail Model (optional)')) + '</label>' +
+            '<select class="select mono" id="qcDecisionModel" style="margin-bottom:8px">' + decisionOpts + '</select>' +
+            '<label class="row" style="gap:10px;font-size:12px">' + switchHtml('qcApplyDecisionGate', false) + '<span>' + esc(t('同时接入内置决策模型并设为快速决策门控 (decisionGate)', 'Also connect and bind as Decision Gate (decisionGate)')) + '</span></label>' +
+            '</div>')
+          : '');
 
     var body =
       '<div class="row" style="gap:10px;align-items:center;margin-bottom:12px">' +
@@ -4765,39 +5401,70 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
       '<div class="field-group"><label class="field-label">Base URL</label><input class="input mono" id="qcBaseUrl" value="' + esc(preset.baseUrl || '') + '" required /></div>' +
       (isMediaOnly
         ? mediaPillsHtml
-        : ('<div class="field-group"><label class="field-label">' + esc(t('初始模型 (Model)', 'Starter Model')) + '</label>' +
-          (modelOpts ? '<select class="select mono" id="qcModel">' + modelOpts + '</select>' : '<input class="input mono" id="qcModel" placeholder="model-id" required />') +
-          '</div>')) +
-      '<div class="field-group"><label class="field-label">API Key</label><input class="input" id="qcApiKey" type="password" placeholder="' + esc(keyPlaceholder) + '"' + (keyRequired ? ' required' : '') + ' /></div>' +
+        : isDecisionOnly
+          ? ''
+          : ('<div class="field-group"><label class="field-label">' + esc(t('初始模型 (Model)', 'Starter Model')) + '</label>' +
+            (modelOpts ? '<select class="select mono" id="qcModel">' + modelOpts + '</select>' : '<input class="input mono" id="qcModel" placeholder="model-id" required />') +
+            '</div>')) +
+      '<div class="field-group"><label class="field-label">API Key</label><div class="row" style="gap:8px;flex-wrap:nowrap"><input class="input mono" id="qcApiKey" type="password" autocomplete="new-password" style="flex:1" placeholder="' + esc(keyPlaceholder) + '"' + (keyRequired ? ' required' : '') + ' /><button type="button" class="btn btn-ghost btn-xs" id="qcToggleKeyVisBtn" style="flex-shrink:0">' + esc(t('显示', 'Show')) + '</button></div></div>' +
       (isMediaOnly
         ? '<div class="field-group"><label class="row" style="gap:10px;font-size:12.5px">' + switchHtml('qcApplyMediaDefault', true) + '<span>' + esc(t('接入后立即设为默认 ' + (primaryMedia ? primaryMedia.modality.toUpperCase() : '媒体') + ' 服务', 'Set as default ' + (primaryMedia ? primaryMedia.modality.toUpperCase() : 'media') + ' provider')) + '</span></label></div>'
-        : ('<div class="field-group"><label class="row" style="gap:10px;font-size:12.5px">' + switchHtml('qcAutoSync', true) + '<span>' + esc(t('接入后自动同步最新模型列表', 'Auto-sync model list after connect')) + '</span></label></div>' +
-          '<div class="field-group"><label class="row" style="gap:10px;font-size:12.5px">' + switchHtml('qcSetAsDefault', false) + '<span>' + esc(t('设为当前默认主模型 (不勾选则保留现有默认路由)', 'Set as default primary model (preserves existing defaultRoute if off)')) + '</span></label></div>')) +
+        : isDecisionOnly
+          ? decisionSectionHtml
+          : ('<div class="field-group"><label class="row" style="gap:10px;font-size:12.5px">' + switchHtml('qcAutoSync', true) + '<span>' + esc(t('接入后自动同步最新模型列表', 'Auto-sync model list after connect')) + '</span></label></div>' +
+            '<div class="field-group"><label class="row" style="gap:10px;font-size:12.5px">' + switchHtml('qcSetAsDefault', false) + '<span>' + esc(t('设为当前默认主模型 (不勾选则保留现有默认路由)', 'Set as default primary model (preserves existing defaultRoute if off)')) + '</span></label></div>' +
+            decisionSectionHtml)) +
       '<div class="row" style="justify-content:flex-end;margin-top:14px"><button type="submit" class="btn btn-sm">' + esc(t('立即接入', 'Connect Now')) + '</button></div>' +
       '</form>';
 
     openModal(t('接入: ', 'Connect: ') + titleLabel, body, function (close) {
+      var qcKeyToggle = document.getElementById('qcToggleKeyVisBtn');
+      var qcKeyInp = document.getElementById('qcApiKey');
+      if (qcKeyToggle && qcKeyInp) {
+        qcKeyToggle.onclick = function () {
+          var show = qcKeyInp.type === 'password';
+          qcKeyInp.type = show ? 'text' : 'password';
+          qcKeyToggle.textContent = show ? t('隐藏', 'Hide') : t('显示', 'Show');
+        };
+      }
       document.getElementById('quickConnectForm').onsubmit = async function (e) {
         e.preventDefault();
         var modelEl = document.getElementById('qcModel');
         var model = modelEl ? modelEl.value : '';
+        var decModelEl = document.getElementById('qcDecisionModel');
+        var decModel = decModelEl ? decModelEl.value : (primaryDecision ? primaryDecision.id : '');
         var baseUrl = (document.getElementById('qcBaseUrl') && document.getElementById('qcBaseUrl').value.trim()) || preset.baseUrl;
-        var apiKey = document.getElementById('qcApiKey').value.trim();
+        var apiKey = cleanApiKeyInput(document.getElementById('qcApiKey').value);
+        if (apiKey && isLikelyUrlAsApiKey(apiKey)) {
+          return toast(t('API Key 不能是网址，请粘贴有效的 API 密钥 (例如 sk-or-v1-...)', 'API Key cannot be a URL'), 'warning');
+        }
         var autoSync = Boolean(document.getElementById('qcAutoSync') && document.getElementById('qcAutoSync').checked);
         var setAsDefault = Boolean(document.getElementById('qcSetAsDefault') && document.getElementById('qcSetAsDefault').checked);
         var applyMediaDef = Boolean(document.getElementById('qcApplyMediaDefault') && document.getElementById('qcApplyMediaDefault').checked);
+        var applyDecisionGate = Boolean(document.getElementById('qcApplyDecisionGate') && document.getElementById('qcApplyDecisionGate').checked);
         try {
+          var payload = {
+            presetId: preset.id,
+            baseUrl: baseUrl || undefined,
+            apiKey: apiKey || undefined,
+            setAsDefault: (isMediaOnly || isDecisionOnly) ? false : setAsDefault,
+            autoSync: (isMediaOnly || isDecisionOnly) ? false : autoSync
+          };
+          if (isMediaOnly || isDecisionOnly) {
+            payload.models = [];
+          } else {
+            payload.model = model;
+          }
+          if (isDecisionOnly) {
+            payload.decisionModel = decModel || undefined;
+            payload.setAsDecisionGate = applyDecisionGate;
+          } else if (applyDecisionGate && decModel) {
+            payload.decisionModel = decModel;
+            payload.setAsDecisionGate = true;
+          }
           var res = await api('/models/quick-connect', {
             method: 'POST',
-            body: JSON.stringify({
-              presetId: preset.id,
-              baseUrl: baseUrl || undefined,
-              models: isMediaOnly ? [] : undefined,
-              model: isMediaOnly ? undefined : model,
-              apiKey: apiKey || undefined,
-              setAsDefault: isMediaOnly ? false : setAsDefault,
-              autoSync: isMediaOnly ? false : autoSync
-            })
+            body: JSON.stringify(payload)
           });
           if (isMediaOnly && applyMediaDef && primaryMedia && res.providerId) {
             await api('/model/providers/' + encodeURIComponent(res.providerId) + '/set-media-default', {
@@ -4814,7 +5481,7 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
           };
           if (res.syncedCatalogs) state.syncedCatalogs = res.syncedCatalogs;
           close();
-          toast(t('服务商接入成功: ', 'Connected: ') + titleLabel + (model ? (' (' + model + ')') : (primaryMedia ? (' · ' + primaryMedia.id) : '')) + (res.syncedModelsCount ? (' · ' + res.syncedModelsCount + t(' 个模型', ' models')) : ''), 'success');
+          toast(t('服务商接入成功: ', 'Connected: ') + titleLabel + (model ? (' (' + model + ')') : (decModel && isDecisionOnly ? (' · ' + decModel) : (primaryMedia ? (' · ' + primaryMedia.id) : ''))) + (res.decisionGateChanged ? (' · ' + t('已设为决策门控', 'Decision Gate set')) : '') + (res.syncedModelsCount ? (' · ' + res.syncedModelsCount + t(' 个模型', ' models')) : ''), 'success');
           await loadModels();
           render();
           if (res.providerId && (preset.id === 'openrouter-free' || preset.id === 'openrouter' || String(preset.baseUrl || '').indexOf('openrouter.ai') !== -1)) {
@@ -4894,6 +5561,16 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
   }
 
   function openProviderModal(existing) {
+    var reopenDetailId = existing && state.activeProviderDetailId === existing.id ? existing.id : null;
+    var closedBySave = false;
+    var reopenTimer = null;
+    var scheduleReopen = function () {
+      if (!reopenDetailId || reopenTimer) return;
+      reopenTimer = setTimeout(function () {
+        reopenTimer = null;
+        openProviderDetailModal(reopenDetailId);
+      }, 0);
+    };
     var curFmt = existing ? (existing.apiFormat || 'openai') : 'openai';
     var curIconKey = (existing && existing.iconKey) || (existing ? resolveModelBrandKey(existing.name, existing.baseUrl, existing.oauthProviderId || '') : '');
     var curIconDataUrl = (existing && existing.iconDataUrl) || '';
@@ -4981,9 +5658,10 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
       '<div class="mq-form-row-label">' + esc(t('模型', 'Models')) + '</div>' +
       '<div class="mq-form-row-body">' +
       '<div class="row" style="gap:8px;flex-wrap:nowrap">' +
-      '<input class="input mono" id="pmModelsInput" style="flex:1" value="' + esc(initModelsStr) + '" placeholder="' + esc(t('模型 ID，逗号分隔 · 例如 gpt-5.4, claude-sonnet-4-5', 'Model IDs, comma-separated')) + '" />' +
+      '<input class="input mono" id="pmModelsInput" style="flex:1" value="' + esc(initModelsStr) + '" placeholder="' + esc(t('模型 ID，逗号分隔 · 例如 gpt-5.4, gemini-decision-1, rerank-v3.5', 'Model IDs, comma-separated (supports chat, decision, rerank)')) + '" />' +
       '<button type="button" class="btn btn-secondary btn-xs" id="pmFetchModelsBtn" style="flex-shrink:0;height:34px">' + esc(t('获取模型', 'Fetch Models')) + '</button>' +
       '</div>' +
+      '<label class="row" style="gap:6px;font-size:11.5px;color:var(--text-secondary);cursor:pointer;margin-top:4px;width:fit-content"><input type="checkbox" id="pmBindDecisionGate" /><span>' + esc(t('如包含决策 / 审核 / 重排模型，保存后自动设为快速决策门控 (decisionGate)', 'If decision/moderation/rerank model included, bind as Decision Gate on save')) + '</span></label>' +
       '<div id="pmFetchedModelsSlot" style="display:flex;flex-wrap:wrap;gap:5px;max-height:140px;overflow-y:auto"></div>' +
       '</div>' +
       '</div>' +
@@ -5029,6 +5707,7 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
       '<div class="field-group" style="margin:0"><label class="field-label">OpenAI Chat URL</label><input class="input mono" id="pmEpOpenai" placeholder="https://.../v1" value="' + esc(curExtraEps.openai || '') + '" /></div>' +
       '<div class="field-group" style="margin:0"><label class="field-label">OpenAI Responses URL</label><input class="input mono" id="pmEpResponses" placeholder="https://.../v1" value="' + esc(curExtraEps['openai-responses'] || '') + '" /></div>' +
       '<div class="field-group" style="margin:0"><label class="field-label">Anthropic URL</label><input class="input mono" id="pmEpAnthropic" placeholder="https://..." value="' + esc(curExtraEps.anthropic || '') + '" /></div>' +
+      '<div class="field-group" style="margin:0"><label class="field-label">Decision / Rerank URL</label><input class="input mono" id="pmEpDecision" placeholder="https://.../rerank" value="' + esc(curExtraEps.decision || '') + '" /></div>' +
       '<div class="field-group" style="margin:0"><label class="field-label">Image URL</label><input class="input mono" id="pmEpImage" placeholder="https://.../v1/images/generations" value="' + esc(curExtraEps.image || '') + '" /></div>' +
       '<div class="field-group" style="margin:0"><label class="field-label">STT URL</label><input class="input mono" id="pmEpStt" placeholder="https://.../v1/audio/transcriptions" value="' + esc(curExtraEps.stt || '') + '" /></div>' +
       '<div class="field-group" style="margin:0"><label class="field-label">TTS URL</label><input class="input mono" id="pmEpTts" placeholder="https://.../v1/audio/speech" value="' + esc(curExtraEps.tts || '') + '" /></div>' +
@@ -5286,6 +5965,11 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
           var slot = document.getElementById('pmDetectResultSlot');
           if (slot) slot.innerHTML = '<span class="mq-probe-chip">' + esc(t('正在检测 ' + list.length + ' 个模型...', 'Testing ' + list.length + ' models...')) + '</span>';
           testModelsBtn.disabled = true;
+          var inlineEps = {};
+          [['openai', 'pmEpOpenai'], ['openai-responses', 'pmEpResponses'], ['anthropic', 'pmEpAnthropic'], ['decision', 'pmEpDecision'], ['image', 'pmEpImage'], ['stt', 'pmEpStt'], ['tts', 'pmEpTts']].forEach(function (pair) {
+            var ev = document.getElementById(pair[1]) ? document.getElementById(pair[1]).value.trim() : '';
+            if (ev) inlineEps[pair[0]] = ev;
+          });
           try {
             var res = await api('/model/providers/test-models', {
               method: 'POST',
@@ -5295,7 +5979,8 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
                 apiKey: document.getElementById('pmApiKey').value.trim() || undefined,
                 providerId: existing ? existing.id : undefined,
                 models: list,
-                headers: parseProviderHeadersText(document.getElementById('pmAdvHeaders').value)
+                headers: parseProviderHeadersText(document.getElementById('pmAdvHeaders').value),
+                extraEndpoints: Object.keys(inlineEps).length > 0 ? inlineEps : undefined
               })
             });
             if (slot) {
@@ -5317,14 +6002,17 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
         var name = document.getElementById('pmName').value.trim();
         var apiFormat = document.getElementById('pmFormat').value || 'openai';
         var baseUrl = document.getElementById('pmBaseUrl').value.trim();
-        var apiKey = document.getElementById('pmApiKey').value.trim();
+        var apiKey = cleanApiKeyInput(document.getElementById('pmApiKey').value);
+        if (apiKey && isLikelyUrlAsApiKey(apiKey)) {
+          return toast(t('API Key 不能是网址，请粘贴有效的 API 密钥 (例如 sk-or-v1-...)', 'API Key cannot be a URL'), 'warning');
+        }
         var provId = existing ? existing.id : ('prov-' + Date.now().toString(36));
         var parsedCtx = parseTokenShorthand(document.getElementById('pmAdvCtx').value);
         var moSpec = parseMaxOutputSpec(document.getElementById('pmAdvMaxOut').value);
         var hdrs = parseProviderHeadersText(document.getElementById('pmAdvHeaders').value);
         var tSec = Number(document.getElementById('pmAdvTimeoutSec').value || 0);
         var nextEps = {};
-        [['openai', 'pmEpOpenai'], ['openai-responses', 'pmEpResponses'], ['anthropic', 'pmEpAnthropic'], ['image', 'pmEpImage'], ['stt', 'pmEpStt'], ['tts', 'pmEpTts']].forEach(function (pair) {
+        [['openai', 'pmEpOpenai'], ['openai-responses', 'pmEpResponses'], ['anthropic', 'pmEpAnthropic'], ['decision', 'pmEpDecision'], ['image', 'pmEpImage'], ['stt', 'pmEpStt'], ['tts', 'pmEpTts']].forEach(function (pair) {
           var v = document.getElementById(pair[1]) ? document.getElementById(pair[1]).value.trim() : '';
           if (v) nextEps[pair[0]] = v;
         });
@@ -5347,7 +6035,20 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
           extraEndpoints: Object.keys(nextEps).length > 0 ? nextEps : null,
           timeoutMs: tSec > 0 ? Math.round(tSec * 1000) : 0
         });
-        if (apiKey) nextProv.apiKey = apiKey;
+        if (apiKey) {
+          nextProv.apiKey = apiKey;
+          delete nextProv.keyPreview;
+          if (Array.isArray(nextProv.apiKeys) && nextProv.apiKeys.length > 0) {
+            var actIdx = nextProv.apiKeys.findIndex(function (k) { return k && k.active !== false; });
+            if (actIdx < 0) actIdx = 0;
+            nextProv.apiKeys = nextProv.apiKeys.map(function (k, idx) {
+              if (idx !== actIdx) return k;
+              var updated = Object.assign({}, k, { apiKey: apiKey });
+              delete updated.keyPreview;
+              return updated;
+            });
+          }
+        }
 
         if (existing) {
           cfg.providers = cfg.providers.map(function (p) { return p.id === provId ? nextProv : p; });
@@ -5374,14 +6075,34 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
           }
         });
 
+        var bindDecEl = document.getElementById('pmBindDecisionGate');
+        if (bindDecEl && bindDecEl.checked) {
+          var decMid = modelIds.find(function (mid) { return isUiDecisionModelId(mid); });
+          var matchedProf = decMid ? cfg.profiles.find(function (pr) { return pr.providerId === provId && pr.model === decMid; }) : null;
+          if (matchedProf) {
+            cfg.scenarioRoutes = Object.assign({}, cfg.scenarioRoutes || {}, {
+              decisionGate: { profileId: matchedProf.id, effort: 'default' }
+            });
+          }
+        }
+
         try {
-          state.modelResp = await api('/model', { method: 'PUT', body: JSON.stringify(cfg) });
+          var saveRes = await api('/model', { method: 'PUT', body: JSON.stringify(cfg) });
+          var prevCatalogs = state.syncedCatalogs || (state.modelResp && state.modelResp.syncedCatalogs) || {};
+          if (saveRes && saveRes.syncedCatalogs) state.syncedCatalogs = saveRes.syncedCatalogs;
+          state.modelResp = (saveRes && !saveRes.syncedCatalogs) ? Object.assign({}, saveRes, { syncedCatalogs: prevCatalogs }) : saveRes;
+          if (apiKey) {
+            if (state.providerCredits) delete state.providerCredits[provId];
+            if (state.providerLastTestResult) delete state.providerLastTestResult[provId];
+          }
+          closedBySave = true;
           close();
           toast(existing ? t('供应商已保存', 'Provider saved') : t('已添加自定义供应商', 'Custom provider added'), 'success');
           render();
+          if (reopenDetailId) openProviderDetailModal(reopenDetailId);
         } catch (err) { toast(err.message, 'danger'); }
       };
-    }, { wide: true, titleHtml: titleHtml });
+    }, { wide: true, titleHtml: titleHtml, onClose: function () { if (!closedBySave) scheduleReopen(); } });
   }
 
   function openQuickModelTuningModal(profileId) {
@@ -7245,10 +7966,12 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
   async function loadSkillsAndAutomations() {
     var res = await Promise.all([
       api('/skills').catch(function () { return { skills: [] }; }),
-      api('/automations').catch(function () { return { automations: [] }; })
+      api('/automations').catch(function () { return { automations: [] }; }),
+      api('/skills/reviews?status=pending').catch(function () { return { reviews: [] }; })
     ]);
     state.skills = res[0].skills || res[0].items || [];
     state.automations = res[1].automations || res[1].items || [];
+    state.skillReviews = res[2].reviews || [];
   }
 
   function renderConnectorsGridHtml() {
@@ -7415,15 +8138,43 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
 
   function renderSkillsAndAutomationsHtml() {
     var skills = state.skills || [];
+    var skillReviews = state.skillReviews || [];
     var automations = state.automations || [];
 
     var skillRows = skills.map(function (s) {
+      var scopeBadge = s.agentId
+        ? '<span class="badge">' + esc(s.agentId) + '</span>'
+        : '<span class="badge badge-info">' + esc(t('全局共享', 'Global')) + '</span>';
+      var verBadge = s.version ? '<span class="mono" style="font-size:11px;color:var(--text-muted)">v' + esc(String(s.version)) + '</span>' : '';
       return (
         '<tr>' +
-        '<td><strong>' + esc(s.name || s.id) + '</strong><div class="mono" style="font-size:11px;color:var(--text-muted)">' + esc(s.id) + '</div></td>' +
+        '<td><div class="row" style="gap:6px;align-items:center;flex-wrap:wrap"><strong>' + esc(s.name || s.id) + '</strong>' + scopeBadge + verBadge + '</div><div class="mono" style="font-size:11px;color:var(--text-muted)">' + esc(s.id) + '</div></td>' +
         '<td style="font-size:12.5px;color:var(--text-secondary)">' + esc(s.description || '-') + '</td>' +
         '<td>' + switchHtml('', s.published !== undefined ? Boolean(s.published) : (s.enabled !== false), 'data-skill-toggle="' + esc(s.id) + '"') + '</td>' +
-        '<td><button type="button" class="btn btn-danger btn-xs" data-skill-del="' + esc(s.id) + '">' + esc(t('删除', 'Delete')) + '</button></td>' +
+        '<td class="row" style="gap:6px">' +
+        '<button type="button" class="btn btn-secondary btn-xs" data-skill-edit="' + esc(s.id) + '">' + esc(t('编辑', 'Edit')) + '</button>' +
+        '<button type="button" class="btn btn-danger btn-xs" data-skill-del="' + esc(s.id) + '">' + esc(t('删除', 'Delete')) + '</button>' +
+        '</td>' +
+        '</tr>'
+      );
+    }).join('');
+
+    var reviewRows = skillReviews.map(function (r) {
+      var isGlob = Boolean(r.isGlobal || r.scope === 'global');
+      var rScopeBadge = isGlob
+        ? '<span class="badge badge-warning">' + esc(t('全局共享', 'Global')) + '</span>'
+        : '<span class="badge">' + esc(t('Bot 私有', 'Agent')) + '</span>';
+      var botLabel = r.agentName || r.agentId || '-';
+      return (
+        '<tr>' +
+        '<td><div class="row" style="gap:6px;align-items:center;flex-wrap:wrap"><strong>' + esc(r.skillName || r.skillId || r.id) + '</strong>' + rScopeBadge + '</div><div class="mono" style="font-size:11px;color:var(--text-muted)">' + esc(r.id) + '</div></td>' +
+        '<td style="font-size:12px">' + esc(botLabel) + '</td>' +
+        '<td style="font-size:12.5px;color:var(--text-secondary)">' + esc(r.reason || r.description || '-') + '</td>' +
+        '<td class="row" style="gap:6px">' +
+        '<button type="button" class="btn btn-secondary btn-xs" data-skill-review-diff="' + esc(r.id) + '">' + esc(t('查看差异', 'Diff')) + '</button>' +
+        '<button type="button" class="btn btn-xs" data-skill-review-approve="' + esc(r.id) + '">' + esc(t('批准', 'Approve')) + '</button>' +
+        '<button type="button" class="btn btn-danger btn-xs" data-skill-review-reject="' + esc(r.id) + '">' + esc(t('拒绝', 'Reject')) + '</button>' +
+        '</td>' +
         '</tr>'
       );
     }).join('');
@@ -7449,8 +8200,17 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
       '<strong style="font-size:14px">' + esc(t('技能库 (Skills)', 'Skills')) + ' <span class="badge">' + skills.length + '</span></strong>' +
       '<button type="button" class="btn btn-sm" id="addSkillBtn">+ ' + esc(t('新建技能', 'New Skill')) + '</button>' +
       '</div>' +
-      '<div class="table-wrap"><table><thead><tr><th>' + esc(t('名称', 'Name')) + '</th><th>' + esc(t('描述', 'Description')) + '</th><th>' + esc(t('启用', 'Enabled')) + '</th><th></th></tr></thead><tbody>' +
+      '<div class="table-wrap"><table><thead><tr><th>' + esc(t('名称 / 范围', 'Name / Scope')) + '</th><th>' + esc(t('描述', 'Description')) + '</th><th>' + esc(t('启用', 'Enabled')) + '</th><th></th></tr></thead><tbody>' +
       (skillRows || '<tr><td colspan="4" style="color:var(--text-muted);text-align:center;padding:20px">' + esc(t('暂无自定义技能', 'No skills configured yet')) + '</td></tr>') +
+      '</tbody></table></div>' +
+      '</div>' +
+
+      '<div class="card-flush" style="margin-bottom:16px">' +
+      '<div class="row" style="padding:12px 16px;border-bottom:1px solid var(--border-subtle);justify-content:space-between">' +
+      '<strong style="font-size:14px">' + esc(t('待审技能提案 (Pending Skill Reviews)', 'Pending Skill Reviews')) + ' <span class="badge">' + skillReviews.length + '</span></strong>' +
+      '</div>' +
+      '<div class="table-wrap"><table><thead><tr><th>' + esc(t('技能 / 范围', 'Skill / Scope')) + '</th><th>' + esc(t('提案 Bot', 'Proposing Bot')) + '</th><th>' + esc(t('原因', 'Reason')) + '</th><th></th></tr></thead><tbody>' +
+      (reviewRows || '<tr><td colspan="4" style="color:var(--text-muted);text-align:center;padding:20px">' + esc(t('暂无待审提案', 'No pending skill reviews')) + '</td></tr>') +
       '</tbody></table></div>' +
       '</div>' +
 
@@ -7571,7 +8331,10 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
           toast((enabled ? t('已启用 ', 'Enabled ') : t('已停用 ', 'Disabled ')) + cat.name, 'success');
           await loadConnectors();
           render();
-        } catch (e) { toast(e.message, 'danger'); }
+        } catch (e) {
+          this.checked = !enabled;
+          toast(e.message, 'danger');
+        }
       };
     }
     var tests = document.querySelectorAll('[data-conn-test]');
@@ -7666,10 +8429,113 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
     for (var i = 0; i < skTogs.length; i++) {
       skTogs[i].onchange = async function () {
         var sid = this.getAttribute('data-skill-toggle');
+        var nextChecked = this.checked;
         try {
-          await api('/skills/' + encodeURIComponent(sid), { method: 'PATCH', body: JSON.stringify({ published: this.checked }) });
-          toast(this.checked ? t('技能已启用', 'Skill enabled') : t('技能已停用', 'Skill disabled'), 'success');
-        } catch (err) { toast(err.message, 'danger'); }
+          await api('/skills/' + encodeURIComponent(sid), { method: 'PATCH', body: JSON.stringify({ published: nextChecked }) });
+          toast(nextChecked ? t('技能已启用', 'Skill enabled') : t('技能已停用', 'Skill disabled'), 'success');
+        } catch (err) {
+          this.checked = !nextChecked;
+          toast(err.message, 'danger');
+        }
+      };
+    }
+
+    var skEdits = document.querySelectorAll('[data-skill-edit]');
+    for (var se = 0; se < skEdits.length; se++) {
+      skEdits[se].onclick = function () {
+        var sid = this.getAttribute('data-skill-edit');
+        var sk = (state.skills || []).find(function (x) { return x.id === sid; });
+        if (!sk) return;
+        var scopeLabel = sk.agentId ? sk.agentId : t('全局共享', 'Global');
+        var isPub = sk.published !== undefined ? Boolean(sk.published) : (sk.enabled !== false);
+        var body =
+          '<form id="editSkillForm">' +
+          '<div style="margin-bottom:10px;font-size:12px;color:var(--text-secondary)">' + esc(t('范围：', 'Scope: ')) + '<span class="badge' + (sk.agentId ? '' : ' badge-info') + '">' + esc(scopeLabel) + '</span></div>' +
+          '<div class="field-group"><label class="field-label">' + esc(t('技能名称', 'Skill Name')) + '</label><input class="input" id="eskName" required /></div>' +
+          '<div class="field-group"><label class="field-label">' + esc(t('描述', 'Description')) + '</label><input class="input" id="eskDesc" /></div>' +
+          '<div class="field-group"><label class="field-label">' + esc(t('指令内容 (Markdown)', 'Instructions (Markdown)')) + '</label><textarea class="textarea" id="eskBody" style="min-height:180px" required></textarea></div>' +
+          '<div class="field-group"><label class="row" style="gap:8px;font-size:12.5px"><input type="checkbox" id="eskPub" ' + (isPub ? 'checked' : '') + ' /><span>' + esc(t('已发布 / 启用', 'Published / Enabled')) + '</span></label></div>' +
+          '<div class="row" style="justify-content:flex-end;margin-top:12px"><button type="submit" class="btn">' + esc(t('保存修改', 'Save Changes')) + '</button></div>' +
+          '</form>';
+        openModal(t('编辑技能', 'Edit Skill') + ': ' + (sk.name || sk.id), body, function (close) {
+          document.getElementById('eskName').value = sk.name || '';
+          document.getElementById('eskDesc').value = sk.description || '';
+          document.getElementById('eskBody').value = sk.content || '';
+          document.getElementById('editSkillForm').onsubmit = async function (e) {
+            e.preventDefault();
+            try {
+              await api('/skills/' + encodeURIComponent(sid), {
+                method: 'PATCH',
+                body: JSON.stringify({
+                  name: document.getElementById('eskName').value.trim(),
+                  description: document.getElementById('eskDesc').value.trim(),
+                  content: document.getElementById('eskBody').value,
+                  published: document.getElementById('eskPub').checked
+                })
+              });
+              close();
+              toast(t('技能已更新', 'Skill updated'), 'success');
+              await loadSkillsAndAutomations();
+              render();
+            } catch (err) { toast(err.message, 'danger'); }
+          };
+        });
+      };
+    }
+
+    var handleReviewDecision = async function (rid, action, closeModalFn) {
+      try {
+        await api('/skills/reviews/' + encodeURIComponent(rid) + '/' + action, { method: 'POST', body: '{}' });
+        if (closeModalFn) closeModalFn();
+        toast(action === 'approve' ? t('已批准并应用提案', 'Proposal approved') : t('已拒绝提案', 'Proposal rejected'), 'success');
+        await loadSkillsAndAutomations();
+        render();
+      } catch (err) { toast(err.message, 'danger'); }
+    };
+
+    var srDiffs = document.querySelectorAll('[data-skill-review-diff]');
+    for (var srd = 0; srd < srDiffs.length; srd++) {
+      srDiffs[srd].onclick = function () {
+        var rid = this.getAttribute('data-skill-review-diff');
+        var rev = (state.skillReviews || []).find(function (x) { return x.id === rid; });
+        if (!rev) return;
+        var isGlob = Boolean(rev.isGlobal || rev.scope === 'global');
+        var scopeWarn = isGlob
+          ? '<div style="padding:8px 10px;border-radius:8px;background:rgba(245,158,11,0.12);font-size:12px;margin-bottom:10px">' + esc(t('此提案将直接修改全局共享技能（对所有 Bot 生效），仅管理员可批准。', 'This proposal modifies a global shared skill affecting all bots (admin approval required).')) + '</div>'
+          : '';
+        var body =
+          scopeWarn +
+          '<div style="margin-bottom:8px;font-size:12px;color:var(--text-secondary)">' + esc(t('提案原因：', 'Reason: ')) + esc(rev.reason || '-') + '</div>' +
+          '<div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">' +
+          '<div><div class="field-label">' + esc(t('当前内容', 'Previous Content')) + '</div><pre class="mono" style="white-space:pre-wrap;word-break:break-word;font-size:11.5px;padding:10px;border-radius:8px;border:1px solid var(--border-subtle);max-height:300px;overflow:auto">' + esc(rev.previousContent || '') + '</pre></div>' +
+          '<div><div class="field-label">' + esc(t('提案内容', 'Proposed Content')) + '</div><pre class="mono" style="white-space:pre-wrap;word-break:break-word;font-size:11.5px;padding:10px;border-radius:8px;border:1px solid var(--border-subtle);max-height:300px;overflow:auto">' + esc(rev.proposedContent || '') + '</pre></div>' +
+          '</div>' +
+          '<div class="row" style="justify-content:flex-end;gap:8px;margin-top:14px">' +
+          '<button type="button" class="btn btn-danger btn-sm" id="modalSrRejectBtn">' + esc(t('拒绝', 'Reject')) + '</button>' +
+          '<button type="button" class="btn btn-sm" id="modalSrApproveBtn">' + esc(t('批准并应用', 'Approve & Apply')) + '</button>' +
+          '</div>';
+        openModal(t('技能提案差异', 'Skill Review Diff') + ': ' + (rev.skillName || rev.id), body, function (close) {
+          var rej = document.getElementById('modalSrRejectBtn');
+          if (rej) rej.onclick = function () { handleReviewDecision(rid, 'reject', close); };
+          var app = document.getElementById('modalSrApproveBtn');
+          if (app) app.onclick = function () { handleReviewDecision(rid, 'approve', close); };
+        });
+      };
+    }
+
+    var srApps = document.querySelectorAll('[data-skill-review-approve]');
+    for (var sra = 0; sra < srApps.length; sra++) {
+      srApps[sra].onclick = function () {
+        var rid = this.getAttribute('data-skill-review-approve');
+        handleReviewDecision(rid, 'approve');
+      };
+    }
+
+    var srRejs = document.querySelectorAll('[data-skill-review-reject]');
+    for (var srj = 0; srj < srRejs.length; srj++) {
+      srRejs[srj].onclick = function () {
+        var rid = this.getAttribute('data-skill-review-reject');
+        handleReviewDecision(rid, 'reject');
       };
     }
 

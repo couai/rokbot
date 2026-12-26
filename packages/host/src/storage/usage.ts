@@ -445,12 +445,28 @@ export function buildUsageReport(
 
   const loadSince = rangeId === 'all' ? 0 : Math.max(0, sinceMs - days * 86_400_000);
   const allLoadedRows = loadRows(db, userId, effectiveRole, loadSince, params.resolvePrice);
+  const ownedAgents = db.listOwnedAgentRecords(userId);
+  const ownAgentIds = new Set(ownedAgents.map((a) => a.id));
+  const agentNames = new Map<string, string>();
+  for (const ag of ownedAgents) {
+    agentNames.set(ag.id, ag.name);
+  }
+  const redactAgentId = (r: UsageRow): string =>
+    !r.agentId ? '' : r.userId === userId || ownAgentIds.has(r.agentId) ? r.agentId : '__other_user_bot__';
+  const formatAgentLabel = (k: string): string =>
+    k === '__other_user_bot__' ? 'Other User Bot' : (agentNames.get(k) ?? k);
   const matchesFilter = (r: UsageRow): boolean => {
     if (params.filters.model && r.model !== params.filters.model) return false;
     if (params.filters.provider && r.providerId !== params.filters.provider) return false;
     if (params.filters.profile && r.profileId !== params.filters.profile) return false;
     if (params.filters.kind && r.kind !== params.filters.kind) return false;
-    if (params.filters.agent && r.agentId !== params.filters.agent) return false;
+    if (params.filters.agent) {
+      const targetAgentKey =
+        params.filters.agent === '__other_user_bot__' || ownAgentIds.has(params.filters.agent)
+          ? params.filters.agent
+          : '__blocked__';
+      if (redactAgentId(r) !== targetAgentKey) return false;
+    }
     if (params.filters.user && r.userId !== params.filters.user) return false;
     if (params.filters.status && r.status !== params.filters.status) return false;
     return true;
@@ -562,10 +578,6 @@ export function buildUsageReport(
     reportBuckets = buildReportBucketEntries(bucketMap);
   }
 
-  const agentNames = new Map<string, string>();
-  for (const ag of db.listAgentRecordsForUser(userId, effectiveRole, { includeAllForAdmin: effectiveRole === 'admin' })) {
-    agentNames.set(ag.id, ag.name);
-  }
   const userNames = new Map<string, string>();
   for (const u of db.listUsers()) {
     userNames.set(u.id, u.displayName || u.username);
@@ -608,31 +620,34 @@ export function buildUsageReport(
   const modelDim = buildDim((r) => r.model);
   const series = modelDim.slice(0, 7).map((m) => m.key);
 
-  const pageItems = filtered.slice(params.offset, params.offset + params.limit).map((r) => ({
-    id: r.id,
-    at: new Date(r.createdAtMs).toISOString(),
-    kind: r.kind,
-    model: r.model,
-    agentId: r.agentId,
-    agent: agentNames.get(r.agentId) ?? r.agentId,
-    userId: r.userId,
-    user: userNames.get(r.userId) ?? r.userId,
-    profileId: r.profileId,
-    profile: r.profileId,
-    providerId: r.providerId,
-    provider: r.providerId,
-    input: r.input,
-    output: r.output,
-    total: r.input + r.output,
-    cached: r.cached,
-    cacheWrite: r.cacheWrite,
-    reasoning: r.reasoning,
-    durationMs: r.latencyMs,
-    status: r.status,
-    cost: r.costUsd,
-    // Legacy flat fields preserved for older tests/clients
-    createdAtMs: r.createdAtMs,
-  }));
+  const pageItems = filtered.slice(params.offset, params.offset + params.limit).map((r) => {
+    const safeAgentId = redactAgentId(r);
+    return {
+      id: r.id,
+      at: new Date(r.createdAtMs).toISOString(),
+      kind: r.kind,
+      model: r.model,
+      agentId: safeAgentId,
+      agent: safeAgentId ? formatAgentLabel(safeAgentId) : '',
+      userId: r.userId,
+      user: userNames.get(r.userId) ?? r.userId,
+      profileId: r.profileId,
+      profile: r.profileId,
+      providerId: r.providerId,
+      provider: r.providerId,
+      input: r.input,
+      output: r.output,
+      total: r.input + r.output,
+      cached: r.cached,
+      cacheWrite: r.cacheWrite,
+      reasoning: r.reasoning,
+      durationMs: r.latencyMs,
+      status: r.status,
+      cost: r.costUsd,
+      // Legacy flat fields preserved for older tests/clients
+      createdAtMs: r.createdAtMs,
+    };
+  });
 
   return {
     ok: true,
@@ -670,7 +685,7 @@ export function buildUsageReport(
       provider: buildDim((r) => r.providerId),
       profile: buildDim((r) => r.profileId),
       kind: buildDim((r) => r.kind),
-      agent: buildDim((r) => r.agentId, (k) => agentNames.get(k) ?? k),
+      agent: buildDim(redactAgentId, formatAgentLabel),
       user: buildDim((r) => r.userId, (k) => userNames.get(k) ?? k),
     },
     options: {
@@ -678,7 +693,7 @@ export function buildUsageReport(
       provider: buildOptions((r) => r.providerId),
       profile: buildOptions((r) => r.profileId),
       kind: buildOptions((r) => r.kind),
-      agent: buildOptions((r) => r.agentId, (k) => agentNames.get(k) ?? k),
+      agent: buildOptions(redactAgentId, formatAgentLabel),
       user: buildOptions((r) => r.userId, (k) => userNames.get(k) ?? k),
       status: buildOptions((r) => r.status),
     },

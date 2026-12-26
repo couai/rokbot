@@ -121,7 +121,69 @@ docker compose up -d --build
 
 ---
 
-## 5. 数据持久化与备份
+## 5. Tailcat P2P 远程直连部署（Docker 内置模式 vs 宿主机外置模式）
+
+RokBot 支持通过 Tailcat 实现零公网 IP、免端口映射的端到端加密直连。
+
+### A. Docker 内置模式（Embedded）
+
+新版 `ghcr.io/hongfaqiu/rokbot-host:latest` 镜像已在构建阶段内置静态编译的 `/usr/local/bin/rokbot-tailcat`（含 `ca-certificates`），启用后可直接运行：
+
+1. 在管理后台 **`/admin/` → 设备与连接 → Tailcat P2P 直连网络** 打开开关即可生成 `tailcat://` 链接与二维码。
+2. 如需在**旧版镜像**中使用，或挂载自定义编译的二进制：
+   ```yaml
+   services:
+     host:
+       environment:
+         ROKBOT_TAILCAT_BIN: /usr/local/bin/rokbot-tailcat
+       volumes:
+         - /path/to/rokbot-tailcat:/usr/local/bin/rokbot-tailcat:ro
+   ```
+
+### B. 宿主机外置模式（External Node，推荐 macOS / Docker NAT）
+
+当 Docker NAT 导致 UDP 打洞不稳定时，推荐在宿主机直接运行 `rokbot-tailcat` 节点，仅将**不含私钥**的 `public/` 目录只读挂载给容器：
+
+```bash
+# 1. 自动查找或从 GitHub Release 下载并校验 rokbot-tailcat，同时安装 launchd/systemd 自启服务
+npx rokbot tailcat install --service --target 127.0.0.1:18990
+
+# 2. 启动外部节点并确认 status=ready
+npx rokbot tailcat start
+npx rokbot tailcat status
+```
+
+在 `docker-compose.yml` 的 `host` 服务中添加：
+
+```yaml
+    environment:
+      ROKBOT_TAILCAT_EXTERNAL_DIR: /tailcat-public
+    volumes:
+      - ~/rokbot-tailcat/public:/tailcat-public:ro
+```
+
+> **安全提示**：请务必只挂载 `~/rokbot-tailcat/public`（仅包含 `status.json` 与 `link`），**不要**挂载包含身份私钥的 `state/` 目录。
+
+### C. 中继排障（Custom Relay）
+
+若默认 DERP 中继探测失败并提示 `Tailcat relay unavailable`，可显式指定可达中继（如 `tc304a.ipn.dev`）或自定义 HTTPS DERP Map URL：
+
+- **外置模式**：`npx rokbot tailcat config --relay tc304a.ipn.dev && npx rokbot tailcat restart`
+- **内置模式**：在管理后台 `/admin/` 的 Tailcat 卡片中填写「自定义 Relay」后保存。
+
+### D. 预编译二进制获取与可复现源码构建
+
+- **预编译发布包**：前往 GitHub Releases 下载对应平台的 `rokbot-tailcat-<os>-<arch>.tar.gz` / `.zip` 及 `SHA256SUMS.txt` 校验（`npx rokbot tailcat install` 默认会自动拉取并校验；使用 `--no-download` / `--config-only` 可仅生成配置，使用 `--binary <路径>` 可指定本地文件）。
+- **源码构建**（Go `>= 1.27.1`，详见 `tailcat/README.md`）：
+  ```bash
+  cd tailcat
+  CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o bin/rokbot-tailcat ./cmd/rokbot-tailcat
+  CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o bin/rokbot-tailcat ./cmd/rokbot-tailcat
+  ```
+
+---
+
+## 6. 数据持久化与备份
 
 Docker Compose 默认挂载以下命名卷：
 - `host-data`：数据库、用户记忆（`agents/<id>/memory/`）、上传附件、插件配置
@@ -131,7 +193,7 @@ Docker Compose 默认挂载以下命名卷：
 
 ---
 
-## 6. 从旧版 RokBot Host 迁移
+## 7. 从旧版 RokBot Host 迁移
 
 从旧版 Docker Host（如 `rokbot-live-host-1`）、离线备份包（`.tgz` / `.zip` / `backup.py` 目录）或在线旧实例升级迁移到新版 Host 时，支持保留模型路由与 API Key、多用户与设备、Bot 与群聊、历史对话及非文本卡片、附件/资产、定时与 Webhook 任务（默认暂停防双跑）、Canvas、技能、连接器、记忆、任务、语音记录与历史用量。
 

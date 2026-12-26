@@ -92,7 +92,7 @@ export function renderLivingLogoSvg(size = 44, uid = 'logo', withTile = false): 
  * - livingLogo(size, uid, withTile)
  * - botAvatar(style, accentColor, size, uid) — canonical order: orb (#1 default), chassis, antenna, visor, pixel
  * - icon(name)
- * - qrSvg(text, size) — cleanroom QR Code generator (Byte mode, versions 1-8, EC level L)
+ * - qrSvg(text, size) — cleanroom QR Code generator (Byte mode, versions 1-20, EC level L)
  */
 export const ADMIN_SVG_JS = `
 (function () {
@@ -454,7 +454,7 @@ export const ADMIN_SVG_JS = `
     return res.slice(data.length);
   }
 
-  // [version, totalDataCodewords, ecPerBlock, blocks, alignPositions]
+  // [version, totalDataCodewords, ecPerBlock, blocks, alignPositions] — ISO/IEC 18004 EC level L
   var QR_SPEC_L = [
     null,
     [1, 19, 7, 1, []],
@@ -464,7 +464,19 @@ export const ADMIN_SVG_JS = `
     [5, 108, 26, 1, [6, 30]],
     [6, 136, 18, 2, [6, 34]],
     [7, 156, 20, 2, [6, 22, 38]],
-    [8, 194, 24, 2, [6, 24, 42]]
+    [8, 194, 24, 2, [6, 24, 42]],
+    [9, 232, 30, 2, [6, 26, 46]],
+    [10, 274, 18, 4, [6, 28, 50]],
+    [11, 324, 20, 4, [6, 30, 54]],
+    [12, 370, 24, 4, [6, 32, 58]],
+    [13, 428, 26, 4, [6, 34, 62]],
+    [14, 461, 30, 4, [6, 26, 46, 66]],
+    [15, 523, 22, 6, [6, 26, 48, 70]],
+    [16, 589, 24, 6, [6, 26, 50, 74]],
+    [17, 647, 28, 6, [6, 30, 54, 78]],
+    [18, 721, 30, 6, [6, 30, 56, 82]],
+    [19, 795, 28, 7, [6, 30, 58, 86]],
+    [20, 861, 28, 8, [6, 34, 62, 90]]
   ];
 
   function encodeUtf8(str) {
@@ -472,8 +484,22 @@ export const ADMIN_SVG_JS = `
     var out = [];
     for (var i = 0; i < str.length; i++) {
       var c = str.charCodeAt(i);
-      if (c < 128) out.push(c);
-      else out.push(63);
+      if (c < 0x80) {
+        out.push(c);
+      } else if (c < 0x800) {
+        out.push(0xc0 | (c >> 6), 0x80 | (c & 0x3f));
+      } else if (c >= 0xd800 && c <= 0xdbff && i + 1 < str.length) {
+        var c2 = str.charCodeAt(++i);
+        var cp = 0x10000 + (((c & 0x3ff) << 10) | (c2 & 0x3ff));
+        out.push(
+          0xf0 | (cp >> 18),
+          0x80 | ((cp >> 12) & 0x3f),
+          0x80 | ((cp >> 6) & 0x3f),
+          0x80 | (cp & 0x3f)
+        );
+      } else {
+        out.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 0x3f), 0x80 | (c & 0x3f));
+      }
     }
     return out;
   }
@@ -483,9 +509,10 @@ export const ADMIN_SVG_JS = `
     var bytes = encodeUtf8(String(text || ''));
     var spec = null;
     for (var v = 1; v < QR_SPEC_L.length; v++) {
-      if (bytes.length + 2 <= QR_SPEC_L[v][1]) { spec = QR_SPEC_L[v]; break; }
+      var headerBytes = v <= 9 ? 2 : 3;
+      if (bytes.length + headerBytes <= QR_SPEC_L[v][1]) { spec = QR_SPEC_L[v]; break; }
     }
-    if (!spec) spec = QR_SPEC_L[8];
+    if (!spec) return '';
     var ver = spec[0], dataCap = spec[1], ecLen = spec[2], numBlocks = spec[3], align = spec[4];
     var size = ver * 4 + 17;
 
@@ -494,8 +521,8 @@ export const ADMIN_SVG_JS = `
       for (var i = len - 1; i >= 0; i--) bits.push((val >>> i) & 1);
     }
     pushBits(4, 4); // Byte mode
-    pushBits(bytes.length, 8);
-    for (var b = 0; b < bytes.length && b < dataCap - 2; b++) pushBits(bytes[b], 8);
+    pushBits(bytes.length, ver <= 9 ? 8 : 16);
+    for (var b = 0; b < bytes.length; b++) pushBits(bytes[b], 8);
     var totalBits = dataCap * 8;
     for (var t = 0; t < 4 && bits.length < totalBits; t++) bits.push(0);
     while (bits.length % 8 !== 0) bits.push(0);
@@ -589,6 +616,22 @@ export const ADMIN_SVG_JS = `
     }
     setFunc(size - 8, 8, true);
 
+    // Reserve & write 18-bit BCH(18,6) version information for Version >= 7 (ISO/IEC 18004)
+    if (ver >= 7) {
+      var vRem = ver;
+      for (var vi = 0; vi < 12; vi++) {
+        vRem = (vRem << 1) ^ (((vRem >>> 11) & 1) ? 0x1f25 : 0);
+      }
+      var vInfo = (ver << 12) | (vRem & 0xfff);
+      for (var vbIdx = 0; vbIdx < 18; vbIdx++) {
+        var vBit = ((vInfo >>> vbIdx) & 1) === 1;
+        var vr = size - 11 + (vbIdx % 3);
+        var vc = Math.floor(vbIdx / 3);
+        setFunc(vr, vc, vBit); // bottom-left 3x6
+        setFunc(vc, vr, vBit); // top-right 6x3
+      }
+    }
+
     var bitStream = [];
     for (var m = 0; m < interleaved.length; m++) {
       for (var mb = 7; mb >= 0; mb--) bitStream.push((interleaved[m] >>> mb) & 1);
@@ -635,10 +678,10 @@ export const ADMIN_SVG_JS = `
         }
       }
     }
-    var vb = size + 4;
+    var vb = size + 8;
     return (
-      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="-2 -2 ' + vb + ' ' + vb + '" width="' + pxSize + '" height="' + pxSize + '" shape-rendering="crispEdges" aria-label="QR Code">' +
-      '<rect x="-2" y="-2" width="' + vb + '" height="' + vb + '" fill="#FFFFFF"/>' +
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="-4 -4 ' + vb + ' ' + vb + '" width="' + pxSize + '" height="' + pxSize + '" shape-rendering="crispEdges" aria-label="QR Code">' +
+      '<rect x="-4" y="-4" width="' + vb + '" height="' + vb + '" fill="#FFFFFF"/>' +
       '<g fill="#141414">' + rects + '</g>' +
       '</svg>'
     );

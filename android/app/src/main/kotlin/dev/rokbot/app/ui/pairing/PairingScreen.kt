@@ -51,6 +51,9 @@ import dev.rokbot.app.NativeActivityLauncher
 import dev.rokbot.app.data.repo.ChatRepository
 import dev.rokbot.app.ui.components.*
 import dev.rokbot.app.ui.settings.ChangePasswordDialog
+import dev.rokbot.app.ui.settings.LanguagePickerDialog
+import dev.rokbot.app.ui.settings.friendlyLanguageLabel
+import dev.rokbot.app.ui.settings.readEffectiveLanguageKey
 import dev.rokbot.app.ui.theme.LocalIsChinese
 import dev.rokbot.app.ui.theme.RokBotPalette
 import dev.rokbot.app.ui.theme.tr
@@ -350,30 +353,44 @@ fun PairingScreen(
                         )
                     }
                     Spacer(Modifier.weight(1f))
-                    // Quick language pill
+                    // Quick language picker pill (38 languages + System)
+                    var showLanguagePicker by remember { mutableStateOf(false) }
+                    val currentLangKey = readEffectiveLanguageKey(context, state.language)
                     Surface(
                         onClick = {
-                            val next = when (state.language) {
-                                "auto" -> "zh"
-                                "zh" -> "en"
-                                else -> "auto"
-                            }
-                            repository.setLanguage(next)
+                            haptics.tick()
+                            showLanguagePicker = true
                         },
                         shape = RoundedCornerShape(RokBotRadius.pill),
                         color = colors.bgCard,
                         border = BorderStroke(RokBotSize.border, colors.border)
                     ) {
-                        Text(
-                            text = when (state.language) {
-                                "zh" -> "中文"
-                                "en" -> "EN"
-                                else -> tr("中/EN", "EN/中")
-                            },
-                            color = colors.textPrimary,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Translate,
+                                contentDescription = tr("语言", "Language"),
+                                tint = colors.textPrimary,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Text(
+                                text = friendlyLanguageLabel(currentLangKey),
+                                color = colors.textPrimary,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    if (showLanguagePicker) {
+                        LanguagePickerDialog(
+                            currentLangKey = currentLangKey,
+                            onSelect = { repository.setLanguage(it) },
+                            onDismiss = { showLanguagePicker = false }
                         )
                     }
                     Spacer(Modifier.width(8.dp))

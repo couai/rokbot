@@ -12,20 +12,32 @@ import {
   MessageSquare,
   RefreshCw,
   Search,
+  Settings,
   Sparkles,
   Users,
   X,
 } from 'lucide-react';
-import type { AgentSummary, AutomationSummary } from '@rokbot/protocol';
+import {
+  formatRoutineTriggerSummary,
+  type AgentSummary,
+  type AutomationSummary,
+} from '@rokbot/protocol';
 import { bi, formatListTime, stripMarkdownForPreview } from '@/lib/i18n';
+import { findFuzzyHighlightRanges, fuzzyScoreFields } from '@/lib/fuzzy-search';
+import { isAdminAccount, isMemberAccount } from '@/lib/permissions';
+import {
+  searchSettingsItems,
+  type SettingsSearchHit,
+} from '@/lib/settings-search';
 import { useRosterStore } from '@/stores/roster-store';
 import { useSessionStore } from '@/stores/session-store';
 import { useUiStore } from '@/stores/ui-store';
-import { api, type SearchMediaItem } from '@/transport';
+import { api, getDesktopBridge, type SearchMediaItem } from '@/transport';
 import { openHostAdminUrl } from '@/transport/desktop-bridge';
+import { isPluginEnabledInRuntime, usePluginRuntime } from '@/components/plugins/PluginSlotRenderer';
 import { RokBotLivingAvatar } from '@/components/common/LivingAvatar';
 
-type SearchTab = 'all' | 'bots' | 'groups' | 'messages' | 'files' | 'routines';
+type SearchTab = 'all' | 'bots' | 'groups' | 'messages' | 'files' | 'routines' | 'settings';
 type MediaKindFilter = 'all' | 'image' | 'video' | 'audio' | 'file';
 
 interface MessageHit {
@@ -42,11 +54,12 @@ type RoutineHit = AutomationSummary & {
 
 type NavigableItem =
   | { kind: 'bot'; agent: AgentSummary }
+  | { kind: 'setting'; hit: SettingsSearchHit }
   | { kind: 'message'; hit: MessageHit }
   | { kind: 'media'; item: SearchMediaItem }
   | { kind: 'routine'; routine: RoutineHit };
 
-const TAB_ORDER: readonly SearchTab[] = ['all', 'bots', 'groups', 'messages', 'files', 'routines'];
+const TAB_ORDER: readonly SearchTab[] = ['all', 'bots', 'groups', 'messages', 'files', 'routines', 'settings'];
 
 const MEDIA_FILTERS: ReadonlyArray<{ id: MediaKindFilter; zh: string; en: string }> = [
   { id: 'all', zh: '全部', en: 'All' },
@@ -59,19 +72,26 @@ const MEDIA_FILTERS: ReadonlyArray<{ id: MediaKindFilter; zh: string; en: string
 function highlightText(text: string, rawQuery: string): React.ReactNode {
   const q = rawQuery.trim();
   if (!q || !text) return text;
-  const escaped = q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const regex = new RegExp(`(${escaped})`, 'gi');
-  const parts = text.split(regex);
-  if (parts.length <= 1) return text;
-  return parts.map((part, idx) =>
-    idx % 2 === 1 ? (
-      <span key={idx} className="font-semibold text-[var(--rok-text-primary)]">
-        {part}
-      </span>
-    ) : (
-      <React.Fragment key={idx}>{part}</React.Fragment>
-    ),
-  );
+  const ranges = findFuzzyHighlightRanges(text, q);
+  if (ranges.length === 0) return text;
+  const nodes: React.ReactNode[] = [];
+  let cursor = 0;
+  for (let i = 0; i < ranges.length; i++) {
+    const [start, end] = ranges[i]!;
+    if (start > cursor) {
+      nodes.push(<React.Fragment key={`t-${i}`}>{text.slice(cursor, start)}</React.Fragment>);
+    }
+    nodes.push(
+      <span key={`h-${i}`} className="font-semibold text-[var(--rok-text-primary)]">
+        {text.slice(start, end + 1)}
+      </span>,
+    );
+    cursor = end + 1;
+  }
+  if (cursor < text.length) {
+    nodes.push(<React.Fragment key="t-end">{text.slice(cursor)}</React.Fragment>);
+  }
+  return nodes;
 }
 
 /**
@@ -127,6 +147,15 @@ export const SearchDialog: React.FC = () => {
   const lang = useSessionStore((s) => s.lang);
   const agents = useRosterStore((s) => s.agents);
   const selectAgent = useRosterStore((s) => s.selectAgent);
+  const { runtime: pluginRuntime } = usePluginRuntime();
+  const isDesktop = Boolean(getDesktopBridge());
+  const isMember = isMemberAccount(activeAccount);
+  const isAdmin = isAdminAccount(activeAccount);
+  const codingWorkbenchEnabled = isPluginEnabledInRuntime(pluginRuntime, 'coding-workbench');
+  const settingsCtx = useMemo(
+    () => ({ isMember, isAdmin, isDesktop, codingWorkbenchEnabled }),
+    [isMember, isAdmin, isDesktop, codingWorkbenchEnabled],
+  );
 
   const [tab, setTab] = useState<SearchTab>('all');
   const [mediaKind, setMediaKind] = useState<MediaKindFilter>('all');
@@ -157,10 +186,10 @@ export const SearchDialog: React.FC = () => {
     [agents],
   );
 
-  // Instant local Bots & Groups quick-jump filtering
+  // Instant local Bots & Groups quick-jump filtering (with fuzzy fallback ranking)
   const filterAgentsLocal = useCallback(
     (pool: AgentSummary[], maxEmpty: number, maxQuery: number) => {
-      const q = query.trim().toLowerCase();
+      const q = query.trim();
       if (!q) {
         return [...pool]
           .sort(
@@ -171,13 +200,27 @@ export const SearchDialog: React.FC = () => {
           .slice(0, maxEmpty);
       }
       return pool
-        .filter(
-          (a) =>
-            a.name.toLowerCase().includes(q) ||
-            (a.title ?? '').toLowerCase().includes(q) ||
-            (a.lastMessagePreview ?? '').toLowerCase().includes(q),
-        )
-        .slice(0, maxQuery);
+        .map((a) => ({
+          agent: a,
+          score: fuzzyScoreFields(
+            [
+              { text: a.name, weight: 4 },
+              { text: a.title ?? '', weight: 2 },
+              { text: a.lastMessagePreview ?? '', weight: 1 },
+            ],
+            q,
+          ),
+        }))
+        .filter((x) => x.score > 0)
+        .sort((a, b) => {
+          if (b.score !== a.score) return b.score - a.score;
+          return (
+            (b.agent.lastMessageAt ?? b.agent.updatedAtMs ?? 0) -
+            (a.agent.lastMessageAt ?? a.agent.updatedAtMs ?? 0)
+          );
+        })
+        .slice(0, maxQuery)
+        .map((x) => x.agent);
     },
     [query],
   );
@@ -208,19 +251,34 @@ export const SearchDialog: React.FC = () => {
   );
 
   const matchingRoutines = useMemo(() => {
-    const q = query.trim().toLowerCase();
+    const q = query.trim();
     if (!q) return allRoutines;
-    return allRoutines.filter((r) => {
-      const aName = (r.agentName ?? agentMap.get(r.agentId)?.name ?? '').toLowerCase();
-      const cronStr = (r.schedule?.cron || r.cron || '').toLowerCase();
-      return (
-        r.name.toLowerCase().includes(q) ||
-        r.prompt.toLowerCase().includes(q) ||
-        cronStr.includes(q) ||
-        aName.includes(q)
-      );
-    });
+    return allRoutines
+      .map((r) => {
+        const aName = r.agentName ?? agentMap.get(r.agentId)?.name ?? '';
+        const cronStr = r.schedule?.cron || r.cron || '';
+        return {
+          routine: r,
+          score: fuzzyScoreFields(
+            [
+              { text: r.name, weight: 4 },
+              { text: aName, weight: 2 },
+              { text: cronStr, weight: 2 },
+              { text: r.prompt, weight: 1 },
+            ],
+            q,
+          ),
+        };
+      })
+      .filter((x) => x.score > 0)
+      .sort((a, b) => b.score - a.score)
+      .map((x) => x.routine);
   }, [allRoutines, query, agentMap]);
+
+  const matchingSettings = useMemo(
+    () => searchSettingsItems(query, settingsCtx, lang),
+    [query, settingsCtx, lang],
+  );
 
   // Reset cached routines when dialog closes or retry is triggered
   useEffect(() => {
@@ -262,7 +320,7 @@ export const SearchDialog: React.FC = () => {
     const timer = setTimeout(() => {
       const q = query.trim();
 
-      if (tab === 'bots' || tab === 'groups') {
+      if (tab === 'bots' || tab === 'groups' || tab === 'settings') {
         setLoading(false);
         return;
       }
@@ -474,6 +532,10 @@ export const SearchDialog: React.FC = () => {
     }
   };
 
+  const allTabSettings = useMemo(
+    () => (query.trim().length > 0 ? matchingSettings.slice(0, 6) : []),
+    [matchingSettings, query],
+  );
   const allTabFiles = useMemo(
     () => (query.trim().length > 0 ? fileResults.slice(0, 6) : []),
     [fileResults, query],
@@ -488,6 +550,7 @@ export const SearchDialog: React.FC = () => {
     if (tab === 'all') {
       return [
         ...matchingBotsAll.map((agent): NavigableItem => ({ kind: 'bot', agent })),
+        ...allTabSettings.map((hit): NavigableItem => ({ kind: 'setting', hit })),
         ...msgResults.map((hit): NavigableItem => ({ kind: 'message', hit })),
         ...allTabFiles.map((item): NavigableItem => ({ kind: 'media', item })),
         ...allTabRoutines.map((routine): NavigableItem => ({ kind: 'routine', routine })),
@@ -499,6 +562,9 @@ export const SearchDialog: React.FC = () => {
     if (tab === 'groups') {
       return matchingGroups.map((agent): NavigableItem => ({ kind: 'bot', agent }));
     }
+    if (tab === 'settings') {
+      return matchingSettings.map((hit): NavigableItem => ({ kind: 'setting', hit }));
+    }
     if (tab === 'messages') {
       return msgResults.map((hit): NavigableItem => ({ kind: 'message', hit }));
     }
@@ -509,8 +575,10 @@ export const SearchDialog: React.FC = () => {
   }, [
     tab,
     matchingBotsAll,
+    allTabSettings,
     matchingSingleBots,
     matchingGroups,
+    matchingSettings,
     msgResults,
     allTabFiles,
     allTabRoutines,
@@ -532,6 +600,10 @@ export const SearchDialog: React.FC = () => {
     (entry: NavigableItem) => {
       if (entry.kind === 'bot') {
         selectAgent(entry.agent.id);
+        setOpen(false);
+      } else if (entry.kind === 'setting') {
+        const se = entry.hit.entry;
+        openSettings(se.section, se.kind === 'item' ? se.id : null);
         setOpen(false);
       } else if (entry.kind === 'message') {
         jumpToTranscriptEntry(entry.hit.agentId, entry.hit.entryId);
@@ -573,7 +645,7 @@ export const SearchDialog: React.FC = () => {
         }
       }
     },
-    [fileResults, openLightbox, selectAgent, setOpen],
+    [fileResults, openLightbox, openSettings, selectAgent, setOpen],
   );
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
@@ -737,10 +809,17 @@ export const SearchDialog: React.FC = () => {
   const renderRoutineRow = (routine: RoutineHit) => {
     const rowIdx = runningRowIdx++;
     const isActive = rowIdx === activeIndex;
-    const isWebhook = routine.triggerType === 'webhook' || routine.schedule?.kind === 'webhook';
-    const scheduleText = isWebhook
-      ? 'Webhook'
-      : routine.schedule?.cron || routine.cron || '0 9 * * *';
+    const rawCron = routine.schedule?.cron || routine.cron || '';
+    const scheduleText = formatRoutineTriggerSummary(
+      {
+        triggerType: routine.triggerType,
+        cron: rawCron,
+        schedule: routine.schedule,
+        triggerDescription: routine.triggerDescription,
+        eventTrigger: routine.eventTrigger,
+      },
+      lang,
+    );
     return (
       <button
         key={`${routine.agentId}-${routine.id}`}
@@ -763,7 +842,10 @@ export const SearchDialog: React.FC = () => {
             <span className="text-[13.5px] font-medium truncate text-[var(--rok-text-primary)]">
               {highlightText(routine.name, query)}
             </span>
-            <span className="text-[11px] font-mono text-[#8e8e93] shrink-0">
+            <span
+              className="text-[11px] text-[#8e8e93] shrink-0 truncate max-w-[180px]"
+              title={rawCron || undefined}
+            >
               {scheduleText}
             </span>
           </div>
@@ -771,6 +853,50 @@ export const SearchDialog: React.FC = () => {
             {routine.agentName || agentName(routine.agentId)}
             {routine.prompt ? ` · ` : ''}
             {routine.prompt ? highlightText(routine.prompt, query) : null}
+          </div>
+        </div>
+      </button>
+    );
+  };
+
+  const renderSettingRow = (hit: SettingsSearchHit) => {
+    const rowIdx = runningRowIdx++;
+    const isActive = rowIdx === activeIndex;
+    const se = hit.entry;
+    const title = bi(se.titleZh, se.titleEn, lang);
+    const desc = bi(se.descZh, se.descEn, lang);
+    const breadcrumb =
+      se.kind === 'item'
+        ? `${bi(se.groupZh, se.groupEn, lang)} › ${bi(se.sectionZh, se.sectionEn, lang)}`
+        : bi(se.groupZh, se.groupEn, lang);
+    return (
+      <button
+        key={se.id}
+        type="button"
+        data-testid={`search-setting-hit-${se.id}`}
+        data-active={isActive ? 'true' : 'false'}
+        onMouseEnter={() => setActiveIndex(rowIdx)}
+        onClick={() => activateItem({ kind: 'setting', hit })}
+        className={`w-full py-2 px-2.5 flex items-center gap-2.5 text-left rounded-[10px] cursor-pointer transition ${
+          isActive
+            ? 'bg-[#1c1c1c0d] dark:bg-white/10'
+            : 'hover:bg-[#1c1c1c08] dark:hover:bg-white/6'
+        }`}
+      >
+        <div className="w-7 h-7 rounded-lg bg-[var(--rok-bg-surface-2)] flex items-center justify-center shrink-0">
+          <Settings className="w-3.5 h-3.5 text-[var(--rok-text-secondary)]" />
+        </div>
+        <div className="flex-1 min-w-0">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[13.5px] font-medium truncate text-[var(--rok-text-primary)]">
+              {highlightText(title, query)}
+            </span>
+            <span className="text-[11px] text-[#8e8e93] shrink-0 max-w-[180px] truncate">
+              {breadcrumb}
+            </span>
+          </div>
+          <div className="text-[11.5px] text-[#8e8e93] truncate">
+            {highlightText(desc, query)}
           </div>
         </div>
       </button>
@@ -786,6 +912,7 @@ export const SearchDialog: React.FC = () => {
     { id: 'messages', zh: '消息', en: 'Messages', icon: <MessageSquare className="w-3 h-3" /> },
     { id: 'files', zh: '文件', en: 'Files', icon: <Layers className="w-3 h-3" /> },
     { id: 'routines', zh: '例行任务', en: 'Routines', icon: <Clock className="w-3 h-3" /> },
+    { id: 'settings', zh: '设置', en: 'Settings', icon: <Settings className="w-3 h-3" /> },
   ];
 
   return (
@@ -908,8 +1035,8 @@ export const SearchDialog: React.FC = () => {
           {/* Quick Command Palette Actions */}
           {tab === 'all' && (
             (() => {
-              const qLower = query.trim().toLowerCase();
-              const actions = [
+              const qTrim = query.trim();
+              const rawActions = [
                 {
                   id: 'toggle-rail',
                   label: bi('切换 88px 侧边图标栏 (⌘B)', 'Toggle 88px Sidebar Rail (⌘B)', lang),
@@ -982,7 +1109,23 @@ export const SearchDialog: React.FC = () => {
                     openSettings('account');
                   },
                 },
-              ].filter((a) => !qLower || a.label.toLowerCase().includes(qLower) || a.id.includes(qLower));
+              ];
+              const actions = qTrim
+                ? rawActions
+                    .map((a) => ({
+                      action: a,
+                      score: fuzzyScoreFields(
+                        [
+                          { text: a.label, weight: 4 },
+                          { text: a.id.replace(/-/g, ' '), weight: 2 },
+                        ],
+                        qTrim,
+                      ),
+                    }))
+                    .filter((x) => x.score > 0)
+                    .sort((a, b) => b.score - a.score)
+                    .map((x) => x.action)
+                : rawActions;
               if (actions.length === 0) return null;
               return (
                 <div data-testid="search-command-actions" className="pb-1">
@@ -990,7 +1133,7 @@ export const SearchDialog: React.FC = () => {
                     {bi('快捷指令', 'Commands', lang)}
                   </div>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-1 px-1">
-                    {actions.slice(0, qLower ? 6 : 4).map((act) => (
+                    {actions.slice(0, qTrim ? 6 : 4).map((act) => (
                       <button
                         key={act.id}
                         type="button"
@@ -1015,6 +1158,29 @@ export const SearchDialog: React.FC = () => {
                 </div>
               )}
               {matchingBotsAll.map(renderBotRow)}
+            </div>
+          )}
+
+          {/* Settings section in All tab (when query present and hits exist) */}
+          {tab === 'all' && query.trim().length > 0 && allTabSettings.length > 0 && (
+            <div data-testid="search-all-settings-section" className="space-y-0.5">
+              <div className="px-2.5 pt-2 pb-0.5 text-[11px] font-medium text-[#8e8e93]">
+                {bi('设置', 'Settings', lang)}
+              </div>
+              {allTabSettings.map(renderSettingRow)}
+            </div>
+          )}
+
+          {/* Dedicated Settings tab */}
+          {tab === 'settings' && (
+            <div data-testid="search-settings-section" className="space-y-0.5">
+              {matchingSettings.length === 0 ? (
+                <div className="py-8 text-center text-[13px] text-[#8e8e93]">
+                  {bi('未找到匹配的设置项', 'No matching settings', lang)}
+                </div>
+              ) : (
+                matchingSettings.map(renderSettingRow)
+              )}
             </div>
           )}
 

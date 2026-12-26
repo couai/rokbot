@@ -11,13 +11,15 @@ import type { HostBridge } from './host-bridge.js';
 import { isSensitivePath } from './local-exec.js';
 import { PluginHost, type InstallPluginBundleInput } from './plugin-sdk.js';
 import {
+  HOST_APPROVAL_PREFIX,
+  isHostApprovalToken,
   LocalToolDeniedError,
   MUTATING_CUA_ACTIONS,
+  rememberConsumedApproval,
   type LocalPermissionStore,
 } from './local-permissions.js';
 
-export const HOST_APPROVAL_PREFIX = 'rokbot-host-approval:';
-const MAX_CONSUMED_APPROVALS = 1000;
+export { HOST_APPROVAL_PREFIX, rememberConsumedApproval };
 const MAX_SSE_BUFFER_BYTES = 16 * 1024 * 1024;
 const FIRST_RETRY_MS = 500;
 const MAX_RETRY_MS = 10_000;
@@ -85,17 +87,6 @@ export interface LegacyAuthorizationCheck {
   error?: string;
 }
 
-export function rememberConsumedApproval(set: Set<string>, approvalId: string): boolean {
-  if (set.has(approvalId)) return false;
-  set.add(approvalId);
-  while (set.size > MAX_CONSUMED_APPROVALS) {
-    const oldest = set.values().next().value;
-    if (oldest === undefined) break;
-    set.delete(oldest);
-  }
-  return true;
-}
-
 export async function checkLegacyAuthorization(args: {
   permissionStore?: LocalPermissionStore;
   approvalId?: string;
@@ -120,11 +111,7 @@ export async function checkLegacyAuthorization(args: {
   if (mode === 'always' || !isMutating) {
     return { status: 'allowed' };
   }
-  if (
-    typeof approvalId === 'string' &&
-    approvalId.startsWith(HOST_APPROVAL_PREFIX) &&
-    approvalId.length > HOST_APPROVAL_PREFIX.length
-  ) {
+  if (isHostApprovalToken(approvalId)) {
     if (!rememberConsumedApproval(consumedHostApprovals, approvalId)) {
       return { status: 'denied', error: 'Approval token already used.' };
     }

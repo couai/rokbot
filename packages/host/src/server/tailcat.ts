@@ -14,8 +14,20 @@ export interface TailcatStoredConfig {
   identity: Record<string, unknown> | null;
 }
 
+export type TailcatStatusReason =
+  | 'ok'
+  | 'disabled'
+  | 'missing_binary'
+  | 'external_dir_missing'
+  | 'external_status_missing'
+  | 'external_heartbeat_stale'
+  | 'relay_unavailable'
+  | 'helper_error'
+  | 'connecting';
+
 export interface TailcatRuntimeStatus {
   state: 'disabled' | 'connecting' | 'ready' | 'reconnecting' | 'unavailable' | 'error';
+  reason: TailcatStatusReason;
   listening: boolean;
   path: string;
   publicKey: string;
@@ -37,6 +49,7 @@ export interface TailcatPublicConfig {
   externalDir: string | null;
   binaryAvailable: boolean;
   state: TailcatRuntimeStatus['state'];
+  reason: TailcatStatusReason;
   listening: boolean;
   path: string;
   publicKey: string;
@@ -49,6 +62,11 @@ export interface TailcatPublicConfig {
   error: string;
   updatedAt: string | null;
   hasLink: boolean;
+}
+
+function classifyTailcatErrorReason(message: string): TailcatStatusReason {
+  if (/relay|derp/i.test(message)) return 'relay_unavailable';
+  return 'helper_error';
 }
 
 const DEFAULT_VIRTUAL_PORT = 8000;
@@ -112,6 +130,7 @@ export class ExternalTailcatWatcher {
   private timer: ReturnType<typeof setInterval> | null = null;
   private status: TailcatRuntimeStatus = {
     state: 'connecting',
+    reason: 'connecting',
     listening: false,
     path: 'unknown',
     publicKey: '',
@@ -139,52 +158,129 @@ export class ExternalTailcatWatcher {
   async refresh(): Promise<TailcatRuntimeStatus> {
     const staleMs = this.opts.staleMs ?? EXTERNAL_STALE_MS;
     try {
-      const statusRaw = await fsp.readFile(path.join(this.directory, 'status.json'), 'utf8');
-      const value = JSON.parse(statusRaw) as Record<string, unknown>;
-      const linkRaw = await fsp.readFile(path.join(this.directory, 'link'), 'utf8').catch(() => '');
-      const validLink = safeParseLink(linkRaw);
-      const updatedAt = typeof value.updatedAt === 'string' ? value.updatedAt : null;
-      const age = updatedAt ? Date.now() - Date.parse(updatedAt) : Number.POSITIVE_INFINITY;
-      const fresh = Number.isFinite(age) && age < staleMs;
-      const reportedState = typeof value.state === 'string' ? value.state : 'connecting';
-      const listening = value.listening !== false;
-      const ready = fresh && reportedState === 'ready' && listening && Boolean(validLink);
-
-      this.status = {
-        state: ready
-          ? 'ready'
-          : fresh
-            ? reportedState === 'ready'
-              ? 'connecting'
-              : (reportedState as TailcatRuntimeStatus['state'])
-            : 'reconnecting',
-        listening: fresh ? listening : false,
-        path: typeof value.path === 'string' && value.path ? value.path : 'unknown',
-        publicKey: typeof value.publicKey === 'string' ? value.publicKey : '',
-        link: ready ? validLink : null,
-        endpoints: Array.isArray(value.endpoints)
-          ? value.endpoints.filter((e): e is string => typeof e === 'string' && e.length > 0).slice(0, 32)
-          : [],
-        netcheck: typeof value.netcheck === 'string' ? redactTailcat(value.netcheck).slice(0, 600) : '',
-        target: typeof value.target === 'string' ? value.target : '',
-        virtualPort: Number.isFinite(Number(value.virtualPort)) ? Number(value.virtualPort) : DEFAULT_VIRTUAL_PORT,
-        pid: Number.isInteger(Number(value.pid)) && Number(value.pid) > 0 ? Number(value.pid) : null,
-        accepted: Number.isFinite(Number(value.accepted)) ? Number(value.accepted) : 0,
-        forwarded: Number.isFinite(Number(value.forwarded)) ? Number(value.forwarded) : 0,
-        error: fresh
-          ? redactTailcat(typeof value.error === 'string' ? value.error : '')
-          : '外部 Tailcat 节点未上报心跳（请检查宿主机 rokbot tailcat status）',
-        updatedAt,
-      };
+      const dirStat = await fsp.stat(this.directory);
+      if (!dirStat.isDirectory()) {
+        throw new Error('not a directory');
+      }
     } catch {
       this.status = {
         ...this.status,
-        state: 'reconnecting',
+        state: 'unavailable',
+        reason: 'external_dir_missing',
         listening: false,
         link: null,
-        error: '外部 Tailcat 节点未上报心跳（请检查宿主机 rokbot tailcat status）',
+        error: `外部 Tailcat 状态目录不可用（目录不存在或未挂载：${this.directory}）。请检查 Docker 卷挂载（如 ~/rokbot-tailcat/public:/tailcat-public:ro）与 ROKBOT_TAILCAT_EXTERNAL_DIR 配置。`,
       };
+      return this.getStatus();
     }
+
+    let statusRaw: string;
+    try {
+      statusRaw = await fsp.readFile(path.join(this.directory, 'status.json'), 'utf8');
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (code === 'ENOENT') {
+        this.status = {
+          ...this.status,
+          state: 'unavailable',
+          reason: 'external_status_missing',
+          listening: false,
+          link: null,
+          error: `外部状态目录已挂载但尚无 status.json（${this.directory}）。请在宿主机执行 rokbot tailcat status 检查 rokbot-tailcat 二进制并运行 rokbot tailcat start。`,
+        };
+      } else {
+        this.status = {
+          ...this.status,
+          state: 'error',
+          reason: 'helper_error',
+          listening: false,
+          link: null,
+          error: redactTailcat(`读取外部 Tailcat status.json 失败：${err instanceof Error ? err.message : String(err)}`),
+        };
+      }
+      return this.getStatus();
+    }
+
+    let value: Record<string, unknown>;
+    try {
+      const parsed = JSON.parse(statusRaw);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error('status.json must be a JSON object');
+      }
+      value = parsed as Record<string, unknown>;
+    } catch (err) {
+      this.status = {
+        ...this.status,
+        state: 'error',
+        reason: 'helper_error',
+        listening: false,
+        link: null,
+        error: redactTailcat(`外部 Tailcat status.json 解析失败：${err instanceof Error ? err.message : String(err)}`),
+      };
+      return this.getStatus();
+    }
+
+    const linkRaw = await fsp.readFile(path.join(this.directory, 'link'), 'utf8').catch(() => '');
+    const validLink = safeParseLink(linkRaw);
+    const updatedAt = typeof value.updatedAt === 'string' ? value.updatedAt : null;
+    const age = updatedAt ? Date.now() - Date.parse(updatedAt) : Number.POSITIVE_INFINITY;
+    const fresh = Number.isFinite(age) && age < staleMs;
+    const reportedState = typeof value.state === 'string' ? value.state : 'connecting';
+    const rawErrMsg = typeof value.error === 'string' ? value.error.trim() : '';
+    const listening = value.listening !== false;
+    const ready = fresh && reportedState === 'ready' && listening && Boolean(validLink);
+
+    let state: TailcatRuntimeStatus['state'];
+    let reason: TailcatStatusReason;
+    let errorMsg: string;
+
+    if (!fresh) {
+      state = 'reconnecting';
+      reason = 'external_heartbeat_stale';
+      errorMsg = '外部 Tailcat 节点未上报心跳（请检查宿主机 rokbot tailcat status）';
+    } else if (ready) {
+      state = 'ready';
+      reason = 'ok';
+      errorMsg = '';
+    } else if (reportedState === 'no-binary') {
+      state = 'unavailable';
+      reason = 'missing_binary';
+      errorMsg = rawErrMsg
+        ? redactTailcat(rawErrMsg)
+        : '宿主机外部 Tailcat 缺少 rokbot-tailcat 二进制，请运行 rokbot tailcat install 或通过 --binary 指定。';
+    } else if (reportedState === 'error' || (rawErrMsg && reportedState !== 'disabled')) {
+      state = 'error';
+      reason = classifyTailcatErrorReason(rawErrMsg);
+      errorMsg = rawErrMsg ? redactTailcat(rawErrMsg) : '外部 Tailcat 节点运行异常';
+    } else if (reportedState === 'disabled') {
+      state = 'disabled';
+      reason = 'disabled';
+      errorMsg = '';
+    } else {
+      state = reportedState === 'reconnecting' ? 'reconnecting' : 'connecting';
+      reason = 'connecting';
+      errorMsg = '';
+    }
+
+    this.status = {
+      state,
+      reason,
+      listening: fresh ? listening : false,
+      path: typeof value.path === 'string' && value.path ? value.path : 'unknown',
+      publicKey: typeof value.publicKey === 'string' ? value.publicKey : '',
+      link: ready ? validLink : null,
+      endpoints: Array.isArray(value.endpoints)
+        ? value.endpoints.filter((e): e is string => typeof e === 'string' && e.length > 0).slice(0, 32)
+        : [],
+      netcheck: typeof value.netcheck === 'string' ? redactTailcat(value.netcheck).slice(0, 600) : '',
+      target: typeof value.target === 'string' ? value.target : '',
+      virtualPort: Number.isFinite(Number(value.virtualPort)) ? Number(value.virtualPort) : DEFAULT_VIRTUAL_PORT,
+      pid: Number.isInteger(Number(value.pid)) && Number(value.pid) > 0 ? Number(value.pid) : null,
+      accepted: Number.isFinite(Number(value.accepted)) ? Number(value.accepted) : 0,
+      forwarded: Number.isFinite(Number(value.forwarded)) ? Number(value.forwarded) : 0,
+      error: errorMsg,
+      updatedAt,
+    };
     return this.getStatus();
   }
 
@@ -206,6 +302,7 @@ export class ExternalTailcatWatcher {
     this.status = {
       ...this.status,
       state: 'disabled',
+      reason: 'disabled',
       listening: false,
       link: null,
     };
@@ -221,6 +318,7 @@ class EmbeddedTailcatProcess {
   private netcheck = '';
   private status: TailcatRuntimeStatus = {
     state: 'connecting',
+    reason: 'connecting',
     listening: false,
     path: 'unknown',
     publicKey: '',
@@ -257,8 +355,10 @@ class EmbeddedTailcatProcess {
 
   start(): void {
     if (this.closed || this.child) return;
-    this.status.state = 'connecting';
-    this.status.error = '';
+    if (!this.status.error) {
+      this.status.state = 'connecting';
+      this.status.reason = 'connecting';
+    }
 
     const child = spawn(this.binaryPath, [], {
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -292,6 +392,8 @@ class EmbeddedTailcatProcess {
         if (val.error) {
           this.status.state = 'error';
           this.status.error = redactTailcat(String(val.error));
+          this.status.reason = classifyTailcatErrorReason(this.status.error);
+          this.status.updatedAt = new Date().toISOString();
           return;
         }
         if (val.ready && val.identity && typeof val.identity === 'object') {
@@ -302,8 +404,20 @@ class EmbeddedTailcatProcess {
         if (val.status && typeof val.status === 'object') {
           const st = val.status as Record<string, unknown>;
           const link = safeParseLink(typeof st.link === 'string' ? st.link : null);
+          const nextErr = typeof st.error === 'string' ? redactTailcat(st.error) : '';
+          const nextState: TailcatRuntimeStatus['state'] =
+            st.state === 'ready' ? 'ready' : st.state === 'error' ? 'error' : 'connecting';
+          const nextReason: TailcatStatusReason =
+            nextState === 'ready'
+              ? 'ok'
+              : nextErr
+                ? classifyTailcatErrorReason(nextErr)
+                : nextState === 'error'
+                  ? 'helper_error'
+                  : 'connecting';
           this.status = {
-            state: st.state === 'ready' ? 'ready' : st.state === 'error' ? 'error' : 'connecting',
+            state: nextState,
+            reason: nextReason,
             listening: st.listening !== false,
             path: typeof st.path === 'string' ? st.path : 'unknown',
             publicKey: typeof st.publicKey === 'string' ? st.publicKey : '',
@@ -315,7 +429,7 @@ class EmbeddedTailcatProcess {
             pid: child.pid ?? null,
             accepted: Number.isFinite(Number(st.accepted)) ? Number(st.accepted) : 0,
             forwarded: Number.isFinite(Number(st.forwarded)) ? Number(st.forwarded) : 0,
-            error: typeof st.error === 'string' ? redactTailcat(st.error) : '',
+            error: nextState === 'ready' ? '' : nextErr,
             updatedAt: new Date().toISOString(),
           };
         }
@@ -346,12 +460,18 @@ class EmbeddedTailcatProcess {
       if (child !== this.child || this.closed) return;
       this.status.state = 'error';
       this.status.error = redactTailcat(err.message);
+      this.status.reason = classifyTailcatErrorReason(this.status.error);
     });
 
     child.once('close', () => {
       if (child !== this.child || this.closed) return;
       this.child = null;
-      this.status.state = 'reconnecting';
+      if (!this.status.error) {
+        this.status.state = 'reconnecting';
+        this.status.reason = 'connecting';
+      } else {
+        this.status.state = 'error';
+      }
       this.status.listening = false;
       this.status.pid = null;
       const delay = Math.min(30_000, 1_000 * 2 ** Math.min(this.failures++, 5));
@@ -392,6 +512,7 @@ class EmbeddedTailcatProcess {
       });
     }
     this.status.state = 'disabled';
+    this.status.reason = 'disabled';
     this.status.listening = false;
     this.status.pid = null;
   }
@@ -425,11 +546,12 @@ export class TailcatNetworkService {
   private resolveExternalDir(): string | null {
     if (this.explicitExternalDir) return this.explicitExternalDir;
     const autoDir = '/tailcat-public';
-    if (
-      fs.existsSync(path.join(autoDir, 'status.json')) ||
-      fs.existsSync(path.join(autoDir, 'link'))
-    ) {
-      return autoDir;
+    try {
+      if (fs.statSync(autoDir).isDirectory()) {
+        return autoDir;
+      }
+    } catch {
+      // not mounted
     }
     return null;
   }
@@ -480,6 +602,7 @@ export class TailcatNetworkService {
     if (envLink) {
       return {
         state: 'ready',
+        reason: 'ok',
         listening: true,
         path: 'env',
         publicKey: '',
@@ -495,8 +618,10 @@ export class TailcatNetworkService {
         updatedAt: new Date().toISOString(),
       };
     }
+    const missingBin = this.stored.enabled && !this.isExternal() && !this.getBinaryPath();
     return {
-      state: this.stored.enabled ? (this.getBinaryPath() || this.isExternal() ? 'connecting' : 'unavailable') : 'disabled',
+      state: this.stored.enabled ? (missingBin ? 'unavailable' : 'connecting') : 'disabled',
+      reason: this.stored.enabled ? (missingBin ? 'missing_binary' : 'connecting') : 'disabled',
       listening: false,
       path: 'unknown',
       publicKey: '',
@@ -508,10 +633,9 @@ export class TailcatNetworkService {
       pid: null,
       accepted: 0,
       forwarded: 0,
-      error:
-        this.stored.enabled && !this.isExternal() && !this.getBinaryPath()
-          ? '未检测到 rokbot-tailcat 二进制，请在宿主机运行 rokbot tailcat install 或挂载 /tailcat-public'
-          : '',
+      error: missingBin
+        ? '未检测到 rokbot-tailcat 二进制。内置模式请挂载到 /usr/local/bin/rokbot-tailcat 或设置 ROKBOT_TAILCAT_BIN；外置模式请在宿主机运行 npx rokbot tailcat install && npx rokbot tailcat start 并挂载 ~/rokbot-tailcat/public:/tailcat-public:ro。'
+        : '',
       updatedAt: null,
     };
   }
@@ -525,6 +649,7 @@ export class TailcatNetworkService {
       externalDir: extDir,
       binaryAvailable: Boolean(this.getBinaryPath()),
       state: st.state,
+      reason: st.reason,
       listening: st.listening,
       path: st.path,
       publicKey: st.publicKey,

@@ -28,13 +28,19 @@ import type {
 } from '@rokbot/protocol';
 import { bi, formatListTime } from '@/lib/i18n';
 import { isAdminAccount } from '@/lib/permissions';
-import { launchOAuthPopupFlow } from '@/lib/oauth-flow';
 import { useRosterStore } from '@/stores/roster-store';
 import { useSessionStore } from '@/stores/session-store';
 import { useUiStore } from '@/stores/ui-store';
-import { api, type ComputerNodeInfo } from '@/transport';
+import {
+  api,
+  type ComposioGatewayStatus,
+  type ComposioToolkitItem,
+  type ComputerNodeInfo,
+  type LoadedConnectorPackInfo,
+} from '@/transport';
 import { getDesktopBridge, type CuaActionLogEntry } from '@/transport/desktop-bridge';
 import { RokBotSwitch } from '@/components/common/RokBotSwitch';
+import { ConnectorAuthModal, type ConnectorAuthModalTarget } from './ConnectorAuthModal';
 import { ConnectorIconTile } from './ConnectorIconTile';
 
 const CATEGORIES: Array<{ id: 'all' | ConnectorCategory; zh: string; en: string }> = [
@@ -87,6 +93,7 @@ export const ConnectorsModal: React.FC = () => {
   const openLightbox = useUiStore((s) => s.openLightbox);
   const openSettings = useUiStore((s) => s.openSettings);
   const pushToast = useUiStore((s) => s.pushToast);
+  const pluginRuntimeRevision = useUiStore((s) => s.pluginRuntimeRevision);
 
   const lang = useSessionStore((s) => s.lang);
   const activeAccount = useSessionStore((s) => s.activeAccount);
@@ -128,8 +135,22 @@ export const ConnectorsModal: React.FC = () => {
   const [botPerms, setBotPerms] = useState<BotToolPermissions | null>(null);
   const [busyConnId, setBusyConnId] = useState<string | null>(null);
   const [busyAccountId, setBusyAccountId] = useState<string | null>(null);
-  const [manualOAuth, setManualOAuth] = useState<{ connectorId: string; name: string; reason: string } | null>(null);
-  const [manualToken, setManualToken] = useState('');
+  const [authModalTarget, setAuthModalTarget] = useState<ConnectorAuthModalTarget | null>(null);
+
+  // Gateways & hot-reload connector plugins state
+  const [composioStatus, setComposioStatus] = useState<ComposioGatewayStatus | null>(null);
+  const [composioApiKey, setComposioApiKey] = useState('');
+  const [composioBaseUrl, setComposioBaseUrl] = useState('https://backend.composio.dev/api/v3.1');
+  const [composioBusy, setComposioBusy] = useState(false);
+  const [composioTestMsg, setComposioTestMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [composioSearch, setComposioSearch] = useState('');
+  const [composioToolkits, setComposioToolkits] = useState<ComposioToolkitItem[]>([]);
+  const [pluginPacks, setPluginPacks] = useState<LoadedConnectorPackInfo[]>([]);
+  const [pluginInstallMode, setPluginInstallMode] = useState<'json' | 'url'>('json');
+  const [pluginJsonText, setPluginJsonText] = useState('');
+  const [pluginBundleUrl, setPluginBundleUrl] = useState('');
+  const [pluginSha256, setPluginSha256] = useState('');
+  const [pluginBusy, setPluginBusy] = useState(false);
 
   const bridge = getDesktopBridge();
 
@@ -147,11 +168,13 @@ export const ConnectorsModal: React.FC = () => {
   }, [bridge]);
 
   const loadAll = useCallback(async () => {
-    const [catRes, instRes, accRes, compRes] = await Promise.allSettled([
+    const [catRes, instRes, accRes, compRes, gwRes, plugRes] = await Promise.allSettled([
       api.getConnectorsCatalog(),
       api.listConnectors(),
       api.listConnectorAccounts(),
       api.getComputers(),
+      typeof api.getConnectorGateways === 'function' ? api.getConnectorGateways() : Promise.resolve(null),
+      typeof api.listConnectorPlugins === 'function' ? api.listConnectorPlugins() : Promise.resolve(null),
     ]);
     if (catRes.status === 'fulfilled' && catRes.value.length > 0) {
       setCatalog(catRes.value);
@@ -159,6 +182,13 @@ export const ConnectorsModal: React.FC = () => {
     if (instRes.status === 'fulfilled') setInstalled(instRes.value);
     if (accRes.status === 'fulfilled') setAccounts(accRes.value);
     if (compRes.status === 'fulfilled') setComputers(compRes.value.computers ?? []);
+    if (gwRes.status === 'fulfilled' && gwRes.value?.composio) {
+      setComposioStatus(gwRes.value.composio);
+      if (gwRes.value.composio.baseUrl) setComposioBaseUrl(gwRes.value.composio.baseUrl);
+    }
+    if (plugRes.status === 'fulfilled' && plugRes.value?.packs) {
+      setPluginPacks(plugRes.value.packs);
+    }
     if (bridge?.cua) {
       void bridge.cua.status().then(setCuaStatus).catch(() => undefined);
       void loadCuaActionLog();
@@ -168,6 +198,15 @@ export const ConnectorsModal: React.FC = () => {
   useEffect(() => {
     if (!open) return;
     void loadAll();
+  }, [open, loadAll, pluginRuntimeRevision]);
+
+  useEffect(() => {
+    if (!open || typeof window === 'undefined') return;
+    const onUpdated = () => {
+      void loadAll();
+    };
+    window.addEventListener('rokbot:connectors-updated', onUpdated);
+    return () => window.removeEventListener('rokbot:connectors-updated', onUpdated);
   }, [open, loadAll]);
 
   useEffect(() => {
@@ -299,62 +338,63 @@ export const ConnectorsModal: React.FC = () => {
     }
   };
 
-  const handleConnectOAuthAccount = async (connectorId: string, name: string) => {
-    setBusyConnId(connectorId);
+  const handleConnectOAuthAccount = async (item: ConnectorCatalogItem) => {
+    setBusyConnId(item.id);
     try {
-      let authUrl: string | undefined;
-      let state: string | undefined;
-      try {
-        const beginRes = await api.beginConnectorOAuth(connectorId, {
-          label: `${name} Account`,
-          returnTo: 'client',
+      // Pure token / app-secret apps open the credential modal straight away
+      if (item.connectionMode === 'token' || item.connectionMode === 'app-secret') {
+        setAuthModalTarget({
+          id: item.id,
+          name: item.name,
+          catalogItem: item,
         });
-        authUrl = beginRes?.authorizeUrl || beginRes?.authUrl || beginRes?.url;
-        state = beginRes?.state;
-        if (!authUrl && beginRes?.account) {
-          pushToast(bi(`已授权连接 ${name}`, `Connected ${name}`, lang), 'success');
-          await loadAll();
-          return;
-        }
-      } catch {
-        // fallback below when host does not expose /authorize
-      }
-
-      if (authUrl) {
-        const res = await launchOAuthPopupFlow(authUrl, state);
-        if (res.status === 'completed') {
-          await api.connectConnectorAccount(connectorId, {
-            label: `${name} Account`,
-            ...(res.payload?.code ? { code: res.payload.code } : {}),
-            ...(res.payload?.state ? { state: res.payload.state } : {}),
-            ...(res.payload?.rawUrl ? { callbackUrl: res.payload.rawUrl } : {}),
-          });
-          pushToast(bi(`已授权连接 ${name}`, `Connected ${name}`, lang), 'success');
-          await loadAll();
-          return;
-        }
-        if (res.status === 'blocked') {
-          setManualOAuth({
-            connectorId,
-            name,
-            reason: bi('弹窗被拦截，请手动输入授权码或令牌完成连接。', 'Popup blocked. Enter an authorization code or token manually.', lang),
-          });
-          return;
-        }
-        if (res.status === 'error') {
-          pushToast(res.error || bi('授权失败', 'Authorization failed', lang), 'danger');
-          return;
-        }
         return;
       }
 
-      setManualOAuth({
-        connectorId,
-        name,
-        reason: bi('Host 未返回 OAuth 授权地址，请填写令牌或手动完成连接。', 'Host did not return an OAuth URL. Enter a token to connect manually.', lang),
-      });
-    } catch (err) {
-      pushToast(err instanceof Error ? err.message : 'Connect failed', 'danger');
+      try {
+        const beginRes = await api.beginConnectorOAuth(item.id, {
+          label: `${item.name} Account`,
+          returnTo: 'client',
+        });
+        const authUrl = beginRes?.authorizeUrl || beginRes?.authUrl || beginRes?.url;
+        if (!authUrl && beginRes?.account) {
+          pushToast(bi(`已授权连接 ${item.name}`, `Connected ${item.name}`, lang), 'success');
+          await loadAll();
+          return;
+        }
+        if (authUrl) {
+          setAuthModalTarget({
+            id: item.id,
+            name: item.name,
+            catalogItem: item,
+            setupInfo: beginRes,
+            initialAuthUrl: authUrl,
+            initialState: beginRes.state,
+          });
+          return;
+        }
+        setAuthModalTarget({
+          id: item.id,
+          name: item.name,
+          catalogItem: item,
+          setupInfo: beginRes,
+        });
+      } catch (err) {
+        setAuthModalTarget({
+          id: item.id,
+          name: item.name,
+          catalogItem: item,
+          setupInfo: {
+            reason: err instanceof Error ? err.message : undefined,
+            composioConfigured: Boolean(composioStatus?.enabled),
+            composioToolkit: item.composioToolkit,
+            mcpEndpointUrl: item.mcpEndpointUrl,
+            authFields: item.authFields,
+            tokenGuideUrl: item.tokenGuideUrl,
+            defaults: item.oauthProvider,
+          },
+        });
+      }
     } finally {
       setBusyConnId(null);
     }
@@ -373,23 +413,117 @@ export const ConnectorsModal: React.FC = () => {
     }
   };
 
-  const handleManualOAuthConnect = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!manualOAuth) return;
-    setBusyConnId(manualOAuth.connectorId);
+  const handleSaveComposio = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    setComposioBusy(true);
+    setComposioTestMsg(null);
     try {
-      await api.connectConnectorAccount(manualOAuth.connectorId, {
-        label: `${manualOAuth.name} Account`,
-        ...(manualToken.trim() ? { token: manualToken.trim() } : { mode: 'manual' }),
+      const res = await api.saveComposioGateway({
+        ...(composioApiKey.trim() ? { apiKey: composioApiKey.trim() } : {}),
+        baseUrl: composioBaseUrl.trim() || undefined,
+        enabled: true,
       });
-      pushToast(bi(`已授权连接 ${manualOAuth.name}`, `Connected ${manualOAuth.name}`, lang), 'success');
-      setManualOAuth(null);
-      setManualToken('');
+      setComposioStatus(res.composio);
+      setComposioApiKey('');
+      pushToast(bi('Composio 网关配置已保存', 'Composio gateway saved', lang), 'success');
       await loadAll();
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : 'Connect failed', 'danger');
+      pushToast(err instanceof Error ? err.message : 'Save failed', 'danger');
     } finally {
-      setBusyConnId(null);
+      setComposioBusy(false);
+    }
+  };
+
+  const handleTestComposio = async () => {
+    setComposioBusy(true);
+    setComposioTestMsg(null);
+    try {
+      const res = await api.testComposioGateway();
+      setComposioTestMsg({
+        ok: res.ok,
+        text: res.ok
+          ? bi(`连接正常 (${res.latencyMs}ms)`, `Healthy (${res.latencyMs}ms)`, lang)
+          : res.error || bi('连接失败', 'Connection failed', lang),
+      });
+    } catch (err) {
+      setComposioTestMsg({ ok: false, text: err instanceof Error ? err.message : 'Test failed' });
+    } finally {
+      setComposioBusy(false);
+    }
+  };
+
+  const handleSearchComposioToolkits = async () => {
+    setComposioBusy(true);
+    try {
+      const res = await api.listComposioToolkits(composioSearch);
+      setComposioToolkits(res.toolkits ?? []);
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Load toolkits failed', 'danger');
+    } finally {
+      setComposioBusy(false);
+    }
+  };
+
+  const handleHotReloadPlugins = async () => {
+    setPluginBusy(true);
+    try {
+      const res = await api.reloadConnectorPlugins();
+      setPluginPacks(res.packs ?? []);
+      await loadAll();
+      pushToast(
+        bi(
+          `已热更新重载（rev ${res.revision}，共 ${res.catalogCount} 个应用）`,
+          `Hot reloaded (rev ${res.revision}, ${res.catalogCount} apps)`,
+          lang,
+        ),
+        'success',
+      );
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Reload failed', 'danger');
+    } finally {
+      setPluginBusy(false);
+    }
+  };
+
+  const handleInstallConnectorPlugin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPluginBusy(true);
+    try {
+      if (pluginInstallMode === 'json') {
+        const parsed = JSON.parse(pluginJsonText) as Record<string, unknown>;
+        await api.installConnectorPlugin({ manifest: parsed });
+        setPluginJsonText('');
+      } else {
+        if (!pluginBundleUrl.trim()) {
+          setPluginBusy(false);
+          return;
+        }
+        await api.installConnectorPlugin({
+          bundleUrl: pluginBundleUrl.trim(),
+          ...(pluginSha256.trim() ? { sha256: pluginSha256.trim() } : {}),
+        });
+        setPluginBundleUrl('');
+        setPluginSha256('');
+      }
+      await loadAll();
+      pushToast(bi('连接器插件已安装并热加载', 'Connector plugin installed & hot-loaded', lang), 'success');
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Install failed', 'danger');
+    } finally {
+      setPluginBusy(false);
+    }
+  };
+
+  const handleDeleteConnectorPlugin = async (packId: string) => {
+    setPluginBusy(true);
+    try {
+      await api.deleteConnectorPlugin(packId);
+      await loadAll();
+      pushToast(bi('连接器插件已卸载', 'Connector plugin removed', lang), 'info');
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Remove failed', 'danger');
+    } finally {
+      setPluginBusy(false);
     }
   };
 
@@ -597,7 +731,8 @@ export const ConnectorsModal: React.FC = () => {
                 ...(isAdmin ? [{ id: 'cua', zh: '桌面操控', en: 'Desktop CUA' }] : []),
                 { id: 'accounts', zh: '已授权', en: 'Accounts' },
                 { id: 'permissions', zh: 'Bot 权限', en: 'Permissions' },
-              ] as Array<{ id: 'catalog' | 'cua' | 'accounts' | 'permissions'; zh: string; en: string }>
+                ...(isAdmin ? [{ id: 'gateways', zh: '网关与插件', en: 'Gateways' }] : []),
+              ] as Array<{ id: 'catalog' | 'cua' | 'accounts' | 'permissions' | 'gateways'; zh: string; en: string }>
             ).map((t) => (
               <button
                 key={t.id}
@@ -1193,6 +1328,23 @@ export const ConnectorsModal: React.FC = () => {
                   const isInstalled = installed.some(
                     (c) => c.catalogId === item.id || c.id === item.id,
                   );
+                  const activeAccts = accounts.filter(
+                    (a) => a.connectorId === item.id && a.status === 'active',
+                  );
+                  const canAuthorize =
+                    item.authType === 'oauth' ||
+                    item.authType === 'bearer' ||
+                    item.authType === 'api-key' ||
+                    (item.authFields?.length ?? 0) > 0;
+                  const capabilityLabel = item.sourcePluginId
+                    ? bi('插件', 'Plugin', lang)
+                    : item.connectionMode === 'remote-mcp-oauth'
+                      ? bi('MCP 一键', 'MCP OAuth', lang)
+                      : composioStatus?.enabled && item.composioToolkit
+                        ? 'Composio'
+                        : item.connectionMode === 'token' || item.connectionMode === 'app-secret'
+                          ? bi('凭据直连', 'Credentials', lang)
+                          : null;
                   return (
                     <div
                       key={item.id}
@@ -1201,24 +1353,39 @@ export const ConnectorsModal: React.FC = () => {
                     >
                       <ConnectorIconTile id={item.id} name={item.name} category={item.category} size="md" />
                       <div className="flex-1 min-w-0">
-                        <div className="text-[13.5px] font-semibold truncate text-[var(--rok-text-primary)]">
-                          {item.name}
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span className="text-[13.5px] font-semibold truncate text-[var(--rok-text-primary)]">
+                            {item.name}
+                          </span>
+                          {activeAccts.length > 0 ? (
+                            <span className="px-1.5 py-0 rounded-full text-[10px] font-semibold bg-[var(--rok-success)]/12 text-[var(--rok-success)] shrink-0">
+                              {activeAccts.length > 1
+                                ? bi(`已授权 ${activeAccts.length}`, `${activeAccts.length} active`, lang)
+                                : bi('已授权', 'Connected', lang)}
+                            </span>
+                          ) : (
+                            capabilityLabel && (
+                              <span className="px-1.5 py-0 rounded-full text-[10px] font-medium bg-[var(--rok-bg-surface-2)] text-[var(--rok-text-muted)] shrink-0">
+                                {capabilityLabel}
+                              </span>
+                            )
+                          )}
                         </div>
                         <p className="text-[11.5px] text-[var(--rok-text-secondary)] truncate mt-0.5">
                           {item.description}
                         </p>
                       </div>
                       <div className="flex items-center gap-1 shrink-0">
-                        {item.authType === 'oauth' && (
+                        {canAuthorize && (
                           <button
                             type="button"
                             data-testid={`connector-connect-${item.id}`}
                             disabled={busyConnId === item.id}
-                            onClick={() => void handleConnectOAuthAccount(item.id, item.name)}
+                            onClick={() => void handleConnectOAuthAccount(item)}
                             className="h-7 px-2.5 rounded-full bg-[var(--rok-bg-surface-2)] hover:bg-[var(--rok-border)] text-[var(--rok-text-primary)] text-[11.5px] font-medium inline-flex items-center gap-1 cursor-pointer disabled:opacity-50 transition"
                           >
                             {busyConnId === item.id && <Loader2 className="w-3 h-3 animate-spin" />}
-                            <span>{bi('授权', 'Connect', lang)}</span>
+                            <span>{activeAccts.length > 0 ? bi('管理', 'Auth', lang) : bi('授权', 'Connect', lang)}</span>
                           </button>
                         )}
                         <button
@@ -1368,46 +1535,322 @@ export const ConnectorsModal: React.FC = () => {
               )}
             </div>
           )}
-          {/* Manual OAuth fallback drawer */}
-          {manualOAuth && (
-            <form
-              data-testid="connector-manual-oauth-form"
-              onSubmit={handleManualOAuthConnect}
-              className="rok-enter-inline-card p-4 rounded-[16px] bg-[var(--rok-bg-card)] border border-[var(--rok-border-subtle)] space-y-2.5"
-            >
-              <div className="text-xs font-bold text-[var(--rok-text-secondary)]">
-                {bi(`手动完成 ${manualOAuth.name} 授权`, `Complete ${manualOAuth.name} authorization`, lang)}
+          {/* Gateways & Hot-Reload Connector Plugins Tab (Admin) */}
+          {tab === 'gateways' && isAdmin && (
+            <div data-testid="connectors-gateways-tab" className="space-y-4">
+              {/* Composio Managed OAuth Gateway Card */}
+              <div className="p-4 rounded-[18px] bg-[var(--rok-bg-card)] border border-black/[0.06] dark:border-white/[0.08] space-y-3">
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <ConnectorIconTile id="composio" name="Composio" size="sm" />
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <span className="text-[14px] font-semibold">
+                          {bi('Composio 托管授权网关', 'Composio Managed Gateway', lang)}
+                        </span>
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[10.5px] font-semibold ${
+                            composioStatus?.enabled
+                              ? 'bg-[var(--rok-success)]/12 text-[var(--rok-success)]'
+                              : 'bg-[var(--rok-bg-surface-2)] text-[var(--rok-text-muted)]'
+                          }`}
+                        >
+                          {composioStatus?.enabled
+                            ? bi('已启用', 'Enabled', lang)
+                            : bi('未配置', 'Not configured', lang)}
+                        </span>
+                      </div>
+                      <p className="text-[11.5px] text-[var(--rok-text-secondary)] truncate mt-0.5">
+                        {bi(
+                          '只需填入 1 个 API Key，即可为 Gmail / Google 全家桶 / Outlook / Salesforce 等 250+ 应用开启一键 OAuth 登录。',
+                          'Add one API Key to unlock managed one-click OAuth for Gmail, Google Workspace, Outlook, Salesforce & 250+ apps.',
+                          lang,
+                        )}
+                      </p>
+                    </div>
+                  </div>
+                  {composioStatus?.configured && (
+                    <RokBotSwitch
+                      checked={Boolean(composioStatus.enabled)}
+                      onChange={(next) =>
+                        void api
+                          .saveComposioGateway({ enabled: next })
+                          .then((r) => {
+                            setComposioStatus(r.composio);
+                            void loadAll();
+                          })
+                          .catch((err) =>
+                            pushToast(err instanceof Error ? err.message : 'Toggle failed', 'danger'),
+                          )
+                      }
+                      ariaLabel="Toggle Composio Gateway"
+                    />
+                  )}
+                </div>
+
+                <form onSubmit={handleSaveComposio} className="space-y-2.5">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <input
+                      type="password"
+                      data-testid="composio-apikey-input"
+                      value={composioApiKey}
+                      onChange={(e) => setComposioApiKey(e.target.value)}
+                      placeholder={
+                        composioStatus?.apiKeyMasked
+                          ? bi(`当前已保存：${composioStatus.apiKeyMasked}`, `Saved: ${composioStatus.apiKeyMasked}`, lang)
+                          : 'ak_... (Composio Project API Key)'
+                      }
+                      className="h-9 px-3 rounded-[10px] bg-[var(--rok-bg-surface-2)] text-xs font-mono outline-none"
+                    />
+                    <input
+                      type="url"
+                      value={composioBaseUrl}
+                      onChange={(e) => setComposioBaseUrl(e.target.value)}
+                      placeholder="https://backend.composio.dev/api/v3.1"
+                      className="h-9 px-3 rounded-[10px] bg-[var(--rok-bg-surface-2)] text-xs font-mono outline-none"
+                    />
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-[11.5px]">
+                      {composioTestMsg && (
+                        <span
+                          className={
+                            composioTestMsg.ok ? 'text-[var(--rok-success)] font-medium' : 'text-[var(--rok-danger)] font-medium'
+                          }
+                        >
+                          {composioTestMsg.text}
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        data-testid="composio-test-btn"
+                        disabled={composioBusy || !composioStatus?.configured}
+                        onClick={() => void handleTestComposio()}
+                        className="h-8 px-3 rounded-full bg-[var(--rok-bg-surface-2)] hover:bg-[var(--rok-border)] text-xs font-medium cursor-pointer disabled:opacity-50"
+                      >
+                        {bi('测试连通性', 'Test', lang)}
+                      </button>
+                      <button
+                        type="submit"
+                        data-testid="composio-save-btn"
+                        disabled={composioBusy}
+                        className="h-8 px-4 rounded-full bg-[var(--rok-accent)] text-[var(--rok-accent-text)] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                      >
+                        {composioBusy && <Loader2 className="w-3 h-3 animate-spin" />}
+                        <span>{bi('保存', 'Save', lang)}</span>
+                      </button>
+                    </div>
+                  </div>
+                </form>
+
+                {composioStatus?.enabled && (
+                  <div className="pt-2 border-t border-[var(--rok-border-subtle)] space-y-2">
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="search"
+                        value={composioSearch}
+                        onChange={(e) => setComposioSearch(e.target.value)}
+                        placeholder={bi('搜索 Composio 工具包（如 notion / gmail / linear）…', 'Search Composio toolkits…', lang)}
+                        className="flex-1 h-8 px-3 rounded-full bg-[var(--rok-bg-surface-2)] text-xs outline-none"
+                      />
+                      <button
+                        type="button"
+                        disabled={composioBusy}
+                        onClick={() => void handleSearchComposioToolkits()}
+                        className="h-8 px-3 rounded-full bg-[var(--rok-bg-surface-2)] hover:bg-[var(--rok-border)] text-xs font-medium cursor-pointer"
+                      >
+                        {bi('检索', 'Browse', lang)}
+                      </button>
+                    </div>
+                    {composioToolkits.length > 0 && (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-40 overflow-y-auto">
+                        {composioToolkits.map((tk) => (
+                          <div
+                            key={tk.slug}
+                            className="px-2.5 py-1.5 rounded-[10px] bg-[var(--rok-bg-surface-2)]/60 flex items-center justify-between gap-2 text-xs"
+                          >
+                            <div className="min-w-0">
+                              <div className="font-semibold truncate">{tk.name}</div>
+                              <div className="text-[10.5px] font-mono text-[var(--rok-text-muted)] truncate">{tk.slug}</div>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const matched = catalog.find((c) => c.composioToolkit === tk.slug);
+                                if (matched) {
+                                  void handleConnectOAuthAccount(matched);
+                                } else {
+                                  pushToast(
+                                    bi(`请在插件目录添加 ${tk.slug}`, `Install ${tk.slug} connector pack first`, lang),
+                                    'info',
+                                  );
+                                }
+                              }}
+                              className="h-6 px-2.5 rounded-full bg-[var(--rok-bg-card)] border border-[var(--rok-border)] text-[11px] font-medium shrink-0 cursor-pointer"
+                            >
+                              {bi('授权', 'Connect', lang)}
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
-              <p className="text-xs text-[var(--rok-text-muted)] m-0">{manualOAuth.reason}</p>
-              <input
-                type="text"
-                value={manualToken}
-                onChange={(e) => setManualToken(e.target.value)}
-                placeholder={bi('输入令牌 / 授权码（可选）', 'Token or auth code (optional)', lang)}
-                className="w-full h-9 px-3 rounded-[10px] bg-[var(--rok-bg-surface-2)] text-xs outline-none"
-              />
-              <div className="flex justify-end gap-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setManualOAuth(null);
-                    setManualToken('');
-                  }}
-                  className="h-8 px-3 rounded-full text-xs cursor-pointer"
+
+              {/* Hot-Plug Connector Plugins Card */}
+              <div className="p-4 rounded-[18px] bg-[var(--rok-bg-card)] border border-black/[0.06] dark:border-white/[0.08] space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <div className="text-[14px] font-semibold">
+                      {bi('连接器插件化接入与热更新', 'Connector Plugins & Hot Reload', lang)}
+                    </div>
+                    <p className="text-[11.5px] text-[var(--rok-text-secondary)] mt-0.5">
+                      {bi(
+                        '通过 JSON 清单或远程 HTTPS URL 接入自定义连接器与声明式 REST 工具，无需重启实时生效。',
+                        'Install custom connectors with declarative REST actions from JSON or HTTPS URL with zero-restart hot reload.',
+                        lang,
+                      )}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    data-testid="connectors-hot-reload-btn"
+                    disabled={pluginBusy}
+                    onClick={() => void handleHotReloadPlugins()}
+                    className="h-8 px-3 rounded-full bg-[var(--rok-bg-surface-2)] hover:bg-[var(--rok-border)] text-xs font-semibold inline-flex items-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-50"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${pluginBusy ? 'animate-spin' : ''}`} />
+                    <span>{bi('热更新重载', 'Hot Reload', lang)}</span>
+                  </button>
+                </div>
+
+                {/* Loaded Packs List */}
+                <div className="divide-y divide-[var(--rok-border-subtle)]">
+                  {pluginPacks.length === 0 ? (
+                    <div className="py-3 text-xs text-[var(--rok-text-muted)]">
+                      {bi('暂无动态连接器插件包，可在下方粘贴 JSON 或输入远程地址安装。', 'No dynamic connector packs loaded yet.', lang)}
+                    </div>
+                  ) : (
+                    pluginPacks.map((pack) => (
+                      <div key={`${pack.source}-${pack.id}`} className="py-2 flex items-center justify-between gap-2 text-xs">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2">
+                            <span className="font-semibold truncate">{pack.name}</span>
+                            <span className="px-1.5 py-0 rounded bg-[var(--rok-bg-surface-2)] text-[10px] font-mono text-[var(--rok-text-muted)]">
+                              v{pack.version}
+                            </span>
+                            <span className="px-1.5 py-0 rounded bg-[var(--rok-blue-accent)]/10 text-[10px] text-[var(--rok-blue-accent)]">
+                              {pack.source}
+                            </span>
+                          </div>
+                          <div className="text-[11px] text-[var(--rok-text-muted)] truncate mt-0.5">
+                            {pack.error
+                              ? pack.error
+                              : bi(`${pack.connectorCount} 个连接器：${pack.connectorIds.join(', ')}`, `${pack.connectorCount}: ${pack.connectorIds.join(', ')}`, lang)}
+                          </div>
+                        </div>
+                        {pack.source === 'disk' && (
+                          <button
+                            type="button"
+                            disabled={pluginBusy}
+                            onClick={() => void handleDeleteConnectorPlugin(pack.id)}
+                            className="p-1.5 rounded-full text-[var(--rok-text-muted)] hover:text-[var(--rok-danger)] hover:bg-[var(--rok-danger)]/10 cursor-pointer"
+                            title={bi('卸载插件包', 'Remove pack', lang)}
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    ))
+                  )}
+                </div>
+
+                {/* Install Pack Form */}
+                <form
+                  data-testid="connector-plugin-install-form"
+                  onSubmit={handleInstallConnectorPlugin}
+                  className="pt-2 border-t border-[var(--rok-border-subtle)] space-y-2.5"
                 >
-                  {bi('取消', 'Cancel', lang)}
-                </button>
-                <button
-                  type="submit"
-                  className="h-8 px-4 rounded-full bg-[var(--rok-accent)] text-[var(--rok-accent-text)] text-xs font-semibold cursor-pointer"
-                >
-                  {bi('连接', 'Connect', lang)}
-                </button>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-[var(--rok-text-secondary)]">
+                      {bi('安装连接器插件包', 'Install Connector Pack', lang)}
+                    </span>
+                    <div className="flex items-center gap-1 p-0.5 rounded-full bg-[var(--rok-bg-surface-2)] text-[11px]">
+                      <button
+                        type="button"
+                        onClick={() => setPluginInstallMode('json')}
+                        className={`h-6 px-2.5 rounded-full font-medium cursor-pointer ${
+                          pluginInstallMode === 'json' ? 'bg-[var(--rok-bg-card)] shadow-xs' : 'text-[var(--rok-text-muted)]'
+                        }`}
+                      >
+                        JSON
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setPluginInstallMode('url')}
+                        className={`h-6 px-2.5 rounded-full font-medium cursor-pointer ${
+                          pluginInstallMode === 'url' ? 'bg-[var(--rok-bg-card)] shadow-xs' : 'text-[var(--rok-text-muted)]'
+                        }`}
+                      >
+                        HTTPS URL
+                      </button>
+                    </div>
+                  </div>
+                  {pluginInstallMode === 'json' ? (
+                    <textarea
+                      rows={4}
+                      value={pluginJsonText}
+                      onChange={(e) => setPluginJsonText(e.target.value)}
+                      placeholder='{"id":"my-pack","name":"My Pack","version":"1.0.0","connectors":[{"id":"crm-x","name":"CRM X","category":"sales","authType":"bearer","defaultTools":[{"name":"crm_x_list","description":"List records"}],"httpActions":{"crm_x_list":{"method":"GET","urlTemplate":"https://api.example.com/records"}}}]}'
+                      className="w-full p-2.5 rounded-[10px] bg-[var(--rok-bg-surface-2)] text-[11.5px] font-mono outline-none"
+                    />
+                  ) : (
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                      <input
+                        type="url"
+                        value={pluginBundleUrl}
+                        onChange={(e) => setPluginBundleUrl(e.target.value)}
+                        placeholder="https://plugins.example.com/pack.json"
+                        className="sm:col-span-2 h-9 px-3 rounded-[10px] bg-[var(--rok-bg-surface-2)] text-xs font-mono outline-none"
+                      />
+                      <input
+                        type="text"
+                        value={pluginSha256}
+                        onChange={(e) => setPluginSha256(e.target.value)}
+                        placeholder="SHA-256 (optional)"
+                        className="h-9 px-3 rounded-[10px] bg-[var(--rok-bg-surface-2)] text-xs font-mono outline-none"
+                      />
+                    </div>
+                  )}
+                  <div className="flex justify-end">
+                    <button
+                      type="submit"
+                      disabled={pluginBusy}
+                      className="h-8 px-4 rounded-full bg-[var(--rok-accent)] text-[var(--rok-accent-text)] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                    >
+                      {pluginBusy && <Loader2 className="w-3 h-3 animate-spin" />}
+                      <span>{bi('安装并热加载', 'Install & Hot Reload', lang)}</span>
+                    </button>
+                  </div>
+                </form>
               </div>
-            </form>
+            </div>
           )}
         </div>
       </div>
+
+      <ConnectorAuthModal
+        open={Boolean(authModalTarget)}
+        target={authModalTarget}
+        onClose={() => setAuthModalTarget(null)}
+        onConnected={() => {
+          void loadAll();
+        }}
+        onOpenGateways={() => openConnectors('gateways')}
+      />
     </div>
   );
 };

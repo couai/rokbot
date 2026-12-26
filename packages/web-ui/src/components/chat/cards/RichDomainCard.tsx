@@ -1,6 +1,7 @@
 import React from 'react';
 import { Sparkles } from 'lucide-react';
 import { CalendarEventCard, type CalendarEventCardData } from './CalendarEventCard';
+import { ConnectorAuthCard, type ConnectorAuthCardData } from './ConnectorAuthCard';
 import { DraftMessageCard, type DraftMessageData } from './DraftMessageCard';
 import {
   FinanceHoldingsCard,
@@ -127,6 +128,8 @@ export const RichDomainCard: React.FC<RichDomainCardProps> = ({
     specialized = <DraftMessageCard title={title} subtitle={subtitle ?? summary} data={data as DraftMessageData} />;
   } else if (kind === 'mcp-app') {
     specialized = <McpAppCard title={title} subtitle={subtitle ?? summary} data={data as McpAppCardData} />;
+  } else if (kind === 'connector-auth' || kind === 'connector_auth' || kind === 'oauth-connect') {
+    specialized = <ConnectorAuthCard title={title} subtitle={subtitle ?? summary} data={data as ConnectorAuthCardData} />;
   }
 
   if (!specialized) return fallbackCard;

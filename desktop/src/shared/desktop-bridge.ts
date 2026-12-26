@@ -132,6 +132,7 @@ export type DesktopDeepLink =
       error?: string;
       provider?: string;
       connectorId?: string;
+      accountId?: string;
       status?: string;
     }
   | {
@@ -177,6 +178,9 @@ export type DesktopUpdateKind =
   | 'bundle-delta'
   | 'asar-delta'
   | 'asar-full'
+  | 'appimage-delta'
+  | 'appimage-full'
+  | 'deb-full'
   | 'zip-delta'
   | 'zip-full'
   | 'installer';
@@ -538,6 +542,12 @@ export interface RokBotDesktopBridge {
     saveBatch?(req: {
       files: Array<{ defaultName: string; dataBase64: string }>;
     }): Promise<{ dirPath: string; savedPaths: string[]; count: number } | null>;
+    /** Subscribe to native browser/iframe download completion or failure events. */
+    onDownloadEvent?(cb: (event: DesktopDownloadEvent) => void): Unsub;
+    /** Reveal a recently downloaded or saved file in the OS file manager. */
+    showInFolder?(filePath: string): Promise<boolean>;
+    /** Open a recently downloaded or saved file with the OS default application. */
+    openPath?(filePath: string): Promise<boolean>;
     /** Safely resolve local OS path for a dropped File object via Electron webUtils.getPathForFile. */
     getPathForFile?(file: File): string;
   };
@@ -656,6 +666,14 @@ export interface DesktopWorkbenchBridge {
   commit(threadId: string, message: string): Promise<{ commit: string }>;
   runCommand(threadId: string, command: string): Promise<{ stdout: string; stderr: string; exitCode: number }>;
   onEvent(cb: (event: unknown) => void): Unsub;
+}
+
+export interface DesktopDownloadEvent {
+  id: string;
+  state: 'completed' | 'interrupted' | 'cancelled';
+  fileName: string;
+  savePath?: string;
+  totalBytes?: number;
 }
 
 /** The desktop bridge when running inside the Electron shell with a compatible version, else null. */

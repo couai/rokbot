@@ -109,4 +109,50 @@ describe('HostBridge plugin UI URL resolution and auth headers', () => {
       allowedOrigin: true,
     });
   });
+
+  it('prefers getStablePluginUiBaseUrl over ephemeral Tailcat port and allowlists it for auth headers', async () => {
+    const store = await makeStore();
+    const mockFetch: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/connect/login')) {
+        return new Response(
+          JSON.stringify({
+            deviceId: 'dev-stable',
+            token: 'C'.repeat(43),
+            gatewayUrl: 'https://host.rokbot.example',
+            user: { id: 'u1', username: 'admin', displayName: 'Admin', role: 'admin' },
+          }),
+          { status: 201, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    };
+
+    const bridge = new HostBridge({
+      store,
+      platform: 'darwin',
+      clientDeviceId: 'desktop-stable-test',
+      fetchImpl: mockFetch,
+      getTailcatBaseUrl: () => 'http://127.0.0.1:54321',
+      getStablePluginUiBaseUrl: () => 'http://127.0.0.1:18996',
+    });
+
+    await bridge.pair({
+      gatewayUrl: 'https://host.rokbot.example/',
+      username: 'admin',
+      password: 'secret-password',
+      preferTailcat: true,
+    });
+
+    expect(await bridge.resolvePluginUiUrl('/plugins/agy-remote/?ticket=ts1&machine=m1')).toBe(
+      'http://127.0.0.1:18996/plugins/agy-remote/?ticket=ts1&machine=m1',
+    );
+    expect(bridge.getPluginUiRequestAuthHeaders('http://127.0.0.1:18996/plugins/agy-remote/api')).toEqual({
+      authorization: `Bearer ${'C'.repeat(43)}`,
+      allowedOrigin: true,
+    });
+  });
 });

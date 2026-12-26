@@ -42,6 +42,7 @@ struct HomeView: View {
     }
 
     var body: some View {
+        let _ = session.language
         let p = RokBotPalette.forScheme(scheme)
         let home = session.home
 
@@ -2291,8 +2292,24 @@ private struct HomeSearchOverlay<AgentMenuContent: View, AgentPreviewContent: Vi
         return fileHits
     }
 
+    private var isAdminRole: Bool {
+        session.hostProfile?.user?.role?.lowercased() == "admin"
+    }
+
+    private var localSettings: [SettingsSearchItem] {
+        switch filter {
+        case .settings:
+            return SearchScoring.rankSettings(query: query, isAdmin: isAdminRole)
+        case .all:
+            guard hasActiveQuery else { return [] }
+            return Array(SearchScoring.rankSettings(query: query, isAdmin: isAdminRole).prefix(6))
+        default:
+            return []
+        }
+    }
+
     private var totalResultCount: Int {
-        localAgents.count + displayedMessages.count + displayedFiles.count + localRoutines.count
+        localAgents.count + localSettings.count + displayedMessages.count + displayedFiles.count + localRoutines.count
     }
 
     private var isAwaitingFreshServer: Bool {
@@ -2366,6 +2383,16 @@ private struct HomeSearchOverlay<AgentMenuContent: View, AgentPreviewContent: Vi
                             ForEach(localAgents) { agent in
                                 searchAgentRow(agent: agent, palette: p)
                                     .id("bot-\(agent.id)")
+                            }
+
+                            // 1.5 Local Settings (instant 0ms fuzzy search)
+                            if filter == .all && !localSettings.isEmpty {
+                                searchSectionHeader(L10n.t("设置", "Settings"), palette: p)
+                                    .id("sec-settings")
+                            }
+                            ForEach(localSettings) { item in
+                                searchSettingRow(item: item, palette: p)
+                                    .id("setting-\(item.id)")
                             }
 
                             // 2. Server Message hits (direction-aware titles + bold highlights + tap-to-jump)
@@ -2937,6 +2964,50 @@ private struct HomeSearchOverlay<AgentMenuContent: View, AgentPreviewContent: Vi
         .padding(.vertical, 14)
     }
 
+    private func searchSettingRow(item: SettingsSearchItem, palette p: RokBotPalette) -> some View {
+        let isZh = L10n.isChinese
+        let title = isZh ? item.titleZh : item.titleEn
+        let subtitle = isZh ? item.subtitleZh : item.subtitleEn
+        let sectionLabel = isZh ? item.sectionZh : item.sectionEn
+        return Button {
+            RokBotHaptics.lightClick()
+            fieldFocused = false
+            session.settingsDeepLinkAnchor = item.anchor
+            session.settingsDeepLinkDestination = item.destination.rawValue
+            session.isSettingsPresented = true
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: item.sfSymbol)
+                    .font(.system(size: 18))
+                    .foregroundStyle(p.textPrimary)
+                    .frame(width: RokBotSize.listAvatar, height: RokBotSize.listAvatar)
+                    .background(p.bgSurface2)
+                    .clipShape(Circle())
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(highlightedAttributed(title, query: query, normalColor: p.textPrimary, highlightColor: p.blueAccent))
+                            .font(.system(size: 15, weight: .semibold))
+                            .lineLimit(1)
+                        Spacer(minLength: 8)
+                        Text(sectionLabel)
+                            .font(.system(size: RokBotType.timestampSize))
+                            .foregroundStyle(p.textMuted)
+                            .lineLimit(1)
+                    }
+                    Text(highlightedAttributed(subtitle, query: query, normalColor: p.textSecondary, highlightColor: p.textPrimary))
+                        .font(.system(size: 13))
+                        .lineLimit(1)
+                }
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 10)
+            .frame(minHeight: 70)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
     private func searchEmptyView(palette p: RokBotPalette) -> some View {
         VStack(spacing: 12) {
             Spacer()
@@ -2946,7 +3017,9 @@ private struct HomeSearchOverlay<AgentMenuContent: View, AgentPreviewContent: Vi
             Text(
                 hasActiveQuery
                     ? L10n.t("未找到匹配结果", "No results found")
-                    : L10n.t("输入关键词搜索消息、Bot 或文件", "Type to search messages, Bots, or files")
+                    : filter == .settings
+                        ? L10n.t("输入关键词、拼音或简写搜索设置", "Type a keyword, pinyin, or abbreviation to search settings")
+                        : L10n.t("输入关键词搜索消息、Bot、文件或设置", "Type to search messages, Bots, files, or settings")
             )
             .font(.system(size: 15, weight: .medium))
             .foregroundStyle(p.textSecondary)
@@ -2997,7 +3070,7 @@ private struct HomeSearchOverlay<AgentMenuContent: View, AgentPreviewContent: Vi
     ) -> AttributedString {
         var attr = AttributedString(text)
         attr.foregroundColor = normalColor
-        let ranges = SearchScoring.findHighlightRanges(in: text, query: query)
+        let ranges = SearchScoring.findFuzzyHighlightRanges(in: text, query: query)
         for range in ranges {
             if let lower = AttributedString.Index(range.lowerBound, within: attr),
                let upper = AttributedString.Index(range.upperBound, within: attr),

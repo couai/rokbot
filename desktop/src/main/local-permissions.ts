@@ -9,6 +9,27 @@ import type {
 
 export const DEFAULT_APPROVAL_TTL_MS = 10 * 60 * 1000;
 export const DEFAULT_STANDING_GRANT_TTL_MS = 24 * 60 * 60 * 1000;
+export const HOST_APPROVAL_PREFIX = 'rokbot-host-approval:';
+const MAX_CONSUMED_HOST_APPROVALS = 1000;
+
+export function isHostApprovalToken(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    value.startsWith(HOST_APPROVAL_PREFIX) &&
+    value.slice(HOST_APPROVAL_PREFIX.length).trim().length > 0
+  );
+}
+
+export function rememberConsumedApproval(set: Set<string>, approvalId: string): boolean {
+  if (set.has(approvalId)) return false;
+  set.add(approvalId);
+  while (set.size > MAX_CONSUMED_HOST_APPROVALS) {
+    const oldest = set.values().next().value;
+    if (oldest === undefined) break;
+    set.delete(oldest);
+  }
+  return true;
+}
 
 export const MUTATING_CUA_ACTIONS: ReadonlySet<string> = new Set([
   'cua_mouse_move',

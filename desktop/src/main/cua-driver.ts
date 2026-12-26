@@ -15,7 +15,13 @@ import { createOsInputDriver, type OsExecRunner } from './cua-os-drivers.js';
 import type { CredentialStore } from './credential-store.js';
 import type { HostBridge } from './host-bridge.js';
 import { executeLocalCommand } from './local-exec.js';
-import { MUTATING_CUA_ACTIONS, type LocalPermissionStore } from './local-permissions.js';
+import {
+  isHostApprovalToken,
+  LocalToolDeniedError,
+  MUTATING_CUA_ACTIONS,
+  rememberConsumedApproval,
+  type LocalPermissionStore,
+} from './local-permissions.js';
 import { computeLegacyMachineId, LegacyHostComputerBridge } from './legacy-host-computer.js';
 import type { PluginHost } from './plugin-sdk.js';
 
@@ -426,6 +432,7 @@ export class CuaDriver {
   private updatedAtMs = Date.now();
   private readonly logs: CuaActionLogEntry[] = [];
   private activeAbortControllers = new Set<AbortController>();
+  private readonly consumedHostApprovals = new Set<string>();
 
   constructor(options: CuaDriverOptions = {}) {
     this.platform =
@@ -557,7 +564,7 @@ export class CuaDriver {
   async executeCommand(
     toolOrAction: string,
     rawArgs: Record<string, unknown> = {},
-    execOpts?: { skipPermissionCheck?: boolean },
+    execOpts?: { skipPermissionCheck?: boolean; allowHostApprovalToken?: boolean },
   ): Promise<Record<string, unknown>> {
     const action = normalizeActionName(toolOrAction);
     const startedAt = Date.now();
@@ -572,22 +579,42 @@ export class CuaDriver {
     }
 
     if (this.permissionStore && !execOpts?.skipPermissionCheck) {
-      const appName = typeof rawArgs.appName === 'string' ? rawArgs.appName.trim() : undefined;
-      const target =
-        appName ||
-        (typeof rawArgs.path === 'string' ? rawArgs.path.trim() : undefined) ||
-        (typeof rawArgs.title === 'string' ? rawArgs.title.trim() : undefined) ||
-        (action === 'cua_local_exec' && typeof rawArgs.command === 'string'
-          ? rawArgs.command.trim().slice(0, 200)
-          : undefined);
-      await this.permissionStore.checkAndConsume({
-        tool: action,
-        target,
-        appName,
-        approvalId: typeof rawArgs.approvalId === 'string' ? rawArgs.approvalId : undefined,
-        isReadOnlyMeta,
-        isMutating: MUTATING_CUA_ACTIONS.has(action),
-      });
+      const isMutating = MUTATING_CUA_ACTIONS.has(action);
+      const approvalId = typeof rawArgs.approvalId === 'string' ? rawArgs.approvalId : undefined;
+      const mode = await this.permissionStore.getPermission();
+      if (
+        execOpts?.allowHostApprovalToken &&
+        mode === 'ask' &&
+        isMutating &&
+        !isReadOnlyMeta &&
+        isHostApprovalToken(approvalId)
+      ) {
+        if (!rememberConsumedApproval(this.consumedHostApprovals, approvalId)) {
+          throw new LocalToolDeniedError(
+            'LOCAL_TOOL_DENIED',
+            'Approval token already used.',
+            action,
+            'ask',
+          );
+        }
+      } else {
+        const appName = typeof rawArgs.appName === 'string' ? rawArgs.appName.trim() : undefined;
+        const target =
+          appName ||
+          (typeof rawArgs.path === 'string' ? rawArgs.path.trim() : undefined) ||
+          (typeof rawArgs.title === 'string' ? rawArgs.title.trim() : undefined) ||
+          (action === 'cua_local_exec' && typeof rawArgs.command === 'string'
+            ? rawArgs.command.trim().slice(0, 200)
+            : undefined);
+        await this.permissionStore.checkAndConsume({
+          tool: action,
+          target,
+          appName,
+          approvalId,
+          isReadOnlyMeta,
+          isMutating,
+        });
+      }
     }
 
     const controller = new AbortController();
@@ -1412,6 +1439,64 @@ export interface CuaHostRelayOptions {
   onRemoteUpdateCommand?: (cmd: Record<string, unknown>) => void;
 }
 
+export type DesktopLocalToolPermission = 'ask' | 'always' | 'never';
+
+export interface HostLocalToolPermissionSettings {
+  localToolPermission?: unknown;
+  localToolPermissionByMachineId?: Record<string, unknown>;
+}
+
+function isValidLocalToolPermission(v: unknown): v is DesktopLocalToolPermission {
+  return v === 'ask' || v === 'always' || v === 'never';
+}
+
+const FORBIDDEN_MACHINE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+export function resolveDesktopLocalToolPermission(
+  settings: HostLocalToolPermissionSettings | null | undefined,
+  candidateMachineIds: readonly (string | undefined | null)[],
+): DesktopLocalToolPermission | null {
+  if (!settings || typeof settings !== 'object') return null;
+  const byMachine =
+    settings.localToolPermissionByMachineId &&
+    typeof settings.localToolPermissionByMachineId === 'object' &&
+    !Array.isArray(settings.localToolPermissionByMachineId)
+      ? settings.localToolPermissionByMachineId
+      : undefined;
+  if (byMachine) {
+    for (const rawId of candidateMachineIds) {
+      const id = typeof rawId === 'string' ? rawId.trim() : '';
+      if (
+        id &&
+        !FORBIDDEN_MACHINE_KEYS.has(id) &&
+        Object.prototype.hasOwnProperty.call(byMachine, id) &&
+        isValidLocalToolPermission(byMachine[id])
+      ) {
+        return byMachine[id];
+      }
+    }
+  }
+  return isValidLocalToolPermission(settings.localToolPermission) ? settings.localToolPermission : null;
+}
+
+export function shouldSyncLocalToolPermissionFromSse(payload: unknown): boolean {
+  if (!payload || typeof payload !== 'object') return false;
+  const obj = payload as {
+    localToolPermission?: unknown;
+    localToolPermissionByMachineId?: unknown;
+    fields?: unknown;
+  };
+  if (obj.localToolPermission !== undefined || obj.localToolPermissionByMachineId !== undefined) {
+    return true;
+  }
+  if (Array.isArray(obj.fields)) {
+    return obj.fields.some(
+      (f) => f === 'localToolPermission' || f === 'localToolPermissionByMachineId',
+    );
+  }
+  return false;
+}
+
 export class CuaHostRelay {
   private readonly driver: CuaDriver;
   private readonly hostBridge: HostBridge;
@@ -1432,7 +1517,8 @@ export class CuaHostRelay {
   private unsupportedAccountId: string | null = null;
   private legacyBridge: LegacyHostComputerBridge | null = null;
   private legacyAccountId: string | null = null;
-  private syncedLegacyPermAccountId: string | null = null;
+  private syncedPermAccountId: string | null = null;
+  private permSyncSeq = 0;
   private errorBackoffMs = 0;
   private lastHeartbeatAtMs = 0;
   private lastUpdatePollAtMs = 0;
@@ -1464,6 +1550,20 @@ export class CuaHostRelay {
     return this.machineId;
   }
 
+  getCandidateMachineIds(account?: { id?: string; deviceId?: string } | null): string[] {
+    const ids: string[] = [];
+    const add = (id?: string | null) => {
+      const trimmed = typeof id === 'string' ? id.trim() : '';
+      if (trimmed && !ids.includes(trimmed)) ids.push(trimmed);
+    };
+    add(this.getEffectiveMachineId(account));
+    add(this.machineId);
+    if (account?.deviceId) {
+      add(computeLegacyMachineId(this.driver.getPlatform(), account.deviceId));
+    }
+    return ids;
+  }
+
   refreshLegacyCatalog(): void {
     if (this.legacyBridge) {
       void this.legacyBridge.refreshCatalog().catch(() => undefined);
@@ -1476,7 +1576,39 @@ export class CuaHostRelay {
       this.legacyBridge = null;
     }
     this.legacyAccountId = null;
-    this.syncedLegacyPermAccountId = null;
+  }
+
+  markPermissionSyncedForAccount(accountId?: string | null): void {
+    this.permSyncSeq += 1;
+    if (accountId) {
+      this.syncedPermAccountId = accountId;
+    }
+  }
+
+  private syncPermissionFromHost(account: { id: string; deviceId?: string }): void {
+    if (!this.permissionStore || this.syncedPermAccountId === account.id) return;
+    this.syncedPermAccountId = account.id;
+    const seq = ++this.permSyncSeq;
+    const candidateIds = this.getCandidateMachineIds(account);
+    void this.hostBridge
+      .rpc<HostLocalToolPermissionSettings>('getHostSettings', {})
+      .then(async (settings) => {
+        if (this.permSyncSeq !== seq || this.syncedPermAccountId !== account.id || !this.permissionStore) return;
+        const candidate = resolveDesktopLocalToolPermission(settings, candidateIds);
+        if (!candidate) return;
+        const prev = await this.permissionStore.getPermission();
+        if (this.permSyncSeq !== seq || candidate === prev) return;
+        await this.permissionStore.setPermission(candidate).catch(() => undefined);
+        if ((prev === 'never') !== (candidate === 'never')) {
+          void this.registerNow().catch(() => undefined);
+          this.refreshLegacyCatalog();
+        }
+      })
+      .catch(() => {
+        if (this.permSyncSeq === seq && this.syncedPermAccountId === account.id) {
+          this.syncedPermAccountId = null;
+        }
+      });
   }
 
   private ensureLegacyBridge(account: { id: string; deviceId?: string }): void {
@@ -1499,31 +1631,7 @@ export class CuaHostRelay {
     });
     this.legacyBridge = bridge;
     bridge.start();
-
-    if (this.permissionStore && this.syncedLegacyPermAccountId !== account.id) {
-      this.syncedLegacyPermAccountId = account.id;
-      const legacyId = account.deviceId
-        ? computeLegacyMachineId(this.driver.getPlatform(), account.deviceId)
-        : undefined;
-      void this.hostBridge
-        .rpc<{
-          localToolPermission?: unknown;
-          localToolPermissionByMachineId?: Record<string, unknown>;
-        }>('getHostSettings', {})
-        .then(async (settings) => {
-          if (this.legacyAccountId !== account.id || !this.permissionStore) return;
-          const byMachine =
-            settings?.localToolPermissionByMachineId &&
-            typeof settings.localToolPermissionByMachineId === 'object'
-              ? settings.localToolPermissionByMachineId
-              : undefined;
-          const candidate = (legacyId ? byMachine?.[legacyId] : undefined) ?? settings?.localToolPermission;
-          if (candidate === 'ask' || candidate === 'always' || candidate === 'never') {
-            await this.permissionStore.setPermission(candidate).catch(() => undefined);
-          }
-        })
-        .catch(() => undefined);
-    }
+    this.syncPermissionFromHost(account);
   }
 
   start(): void {
@@ -1536,6 +1644,7 @@ export class CuaHostRelay {
     this.stopLegacyBridge();
     this.registeredAccountId = null;
     this.unsupportedAccountId = null;
+    this.syncedPermAccountId = null;
     this.errorBackoffMs = 0;
     this.lastHeartbeatAtMs = 0;
     if (!this.running) {
@@ -1552,6 +1661,7 @@ export class CuaHostRelay {
       clearTimeout(this.timer);
       this.timer = null;
     }
+    this.syncedPermAccountId = null;
     this.stopLegacyBridge();
   }
 
@@ -1560,6 +1670,7 @@ export class CuaHostRelay {
     if (!account) {
       this.registeredAccountId = null;
       this.unsupportedAccountId = null;
+      this.syncedPermAccountId = null;
       this.stopLegacyBridge();
       return;
     }
@@ -1609,6 +1720,7 @@ export class CuaHostRelay {
       this.unsupportedAccountId = null;
       this.registeredAccountId = account.id;
       this.lastHeartbeatAtMs = Date.now();
+      this.syncPermissionFromHost(account);
     }
   }
 
@@ -1617,6 +1729,7 @@ export class CuaHostRelay {
     if (!account) {
       this.registeredAccountId = null;
       this.unsupportedAccountId = null;
+      this.syncedPermAccountId = null;
       this.stopLegacyBridge();
       return 0;
     }
@@ -1692,7 +1805,7 @@ export class CuaHostRelay {
             : item;
 
       try {
-        const output = await this.driver.executeCommand(action, args);
+        const output = await this.driver.executeCommand(action, args, { allowHostApprovalToken: true });
         await this.hostBridge.request({
           method: 'POST',
           path: `/local/computers/${encodeURIComponent(this.machineId)}/cua/result`,

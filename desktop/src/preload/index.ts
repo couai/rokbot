@@ -6,6 +6,7 @@ import {
   type DesktopAppCommand,
   type DesktopBootSnapshot,
   type DesktopDeepLink,
+  type DesktopDownloadEvent,
   type DesktopMenuCommand,
   type DesktopNotificationPreferences,
   type DesktopPlatform,
@@ -63,6 +64,7 @@ const appCommandListeners = new Set<(cmd: DesktopAppCommand) => void>();
 const powerResumeListeners = new Set<() => void>();
 const cuaStatusListeners = new Set<(s: CuaDriverSnapshot) => void>();
 const workbenchEventListeners = new Set<(e: unknown) => void>();
+const downloadEventListeners = new Set<(e: DesktopDownloadEvent) => void>();
 
 // Play notification sounds (built-in WAV base64 or custom audio data URL) in the renderer context.
 let sharedAudioCtx: AudioContext | null = null;
@@ -166,6 +168,10 @@ ipcRenderer.on(IPC.CUA_STATUS_CHANGED, (_event, status: CuaDriverSnapshot) => {
 
 ipcRenderer.on(IPC.WORKBENCH_EVENT, (_event, payload: unknown) => {
   for (const cb of workbenchEventListeners) cb(payload);
+});
+
+ipcRenderer.on(IPC.FILES_DOWNLOAD_EVENT, (_event, payload: DesktopDownloadEvent) => {
+  for (const cb of downloadEventListeners) cb(payload);
 });
 
 ipcRenderer.on(IPC.NOTIFY_SOUND_RENDERER_PLAY, (_event, payload: string) => {
@@ -366,6 +372,9 @@ const bridge: RokBotDesktopBridge = {
   files: {
     save: (req) => ipcRenderer.invoke(IPC.FILES_SAVE, req),
     saveBatch: (req) => ipcRenderer.invoke(IPC.FILES_SAVE_BATCH, req),
+    onDownloadEvent: (cb) => addListener(downloadEventListeners, cb),
+    showInFolder: (filePath) => ipcRenderer.invoke(IPC.FILES_SHOW_IN_FOLDER, filePath),
+    openPath: (filePath) => ipcRenderer.invoke(IPC.FILES_OPEN_PATH, filePath),
     getPathForFile: getPathForFileSafe,
   },
 

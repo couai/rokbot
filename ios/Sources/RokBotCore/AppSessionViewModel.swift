@@ -377,6 +377,11 @@ public final class AppSessionViewModel {
 
     public var appearance: AppAppearance = .system
     public var language: AppLanguage = .system
+    private var languageManuallySet: Bool = false
+
+    public var effectiveLocaleCode: String {
+        L10n.effectiveLocaleCode(for: language)
+    }
     public var globalAvatarStyle: BotAvatarStyle = .orb
     public var botColorInChat: Bool = false
     public var streamingReplies: Bool = false
@@ -415,6 +420,7 @@ public final class AppSessionViewModel {
     public var pendingChatSearchAgentId: String?
     public var isSettingsPresented: Bool = false
     public var settingsDeepLinkAnchor: String?
+    public var settingsDeepLinkDestination: String?
     public var isAboutOnlyPresented: Bool = false
     public var isConnectorsPresented: Bool = false
     public var isPluginsPresented: Bool = false
@@ -489,13 +495,16 @@ public final class AppSessionViewModel {
 
     public func bootstrap() async {
         appearance = await store.loadAppearance()
-        language = await store.loadLanguage()
+        let savedLanguage = await store.loadLanguage()
+        if !languageManuallySet {
+            language = savedLanguage
+            L10n.language = savedLanguage
+        }
         globalAvatarStyle = await store.loadGlobalAvatarStyle()
         hapticsEnabled = await store.loadHapticsEnabled()
         botColorInChat = await store.loadBotColorInChat()
         streamingReplies = await store.loadStreamingReplies()
         RokBotHaptics.isEnabled = hapticsEnabled
-        L10n.language = language
 
         await http.setUnauthorizedHandler { [weak self] in
             await MainActor.run {
@@ -531,6 +540,7 @@ public final class AppSessionViewModel {
     }
 
     public func setLanguage(_ newLanguage: AppLanguage) {
+        languageManuallySet = true
         language = newLanguage
         L10n.language = newLanguage
         Task { try? await store.saveLanguage(newLanguage) }

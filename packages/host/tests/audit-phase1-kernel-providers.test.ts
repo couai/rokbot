@@ -405,4 +405,56 @@ describe('Phase 1 audit regressions: compaction, providers, model-policy, search
     expect(idleEngine.getBotDegradationState('bot-idle', 'u1', 60, 1, idleStart + 15 * DAY, false).tier).toBe('dormant');
     expect(await idleEngine.tick(idleStart + 15 * DAY)).toBe(0);
   });
+
+  it('indexes proactive transcript lookups and resolves last user interaction across message/attachment/voice-call', () => {
+    const { db } = makeTempDb('bot-idx');
+    const indexes = (
+      db.db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'transcript_entries'")
+        .all() as Array<{ name: string }>
+    ).map((r) => r.name);
+    expect(indexes).toContain('idx_transcript_agent_branched_kind_seq');
+
+    const engine = new ProactiveEngine(db);
+    expect(engine.getLastUserInteractionAtMs('bot-idx')).toBe(0);
+
+    const t0 = 1_700_000_000_000;
+    db.appendTranscriptEntry('bot-idx', {
+      kind: 'message',
+      id: 'm-user-1',
+      role: 'user',
+      content: 'first',
+      timestampMs: t0 + 1000,
+    });
+    db.appendTranscriptEntry('bot-idx', {
+      kind: 'message',
+      id: 'm-asst-1',
+      role: 'assistant',
+      content: 'reply',
+      timestampMs: t0 + 9000,
+    });
+    db.appendTranscriptEntry('bot-idx', {
+      kind: 'message',
+      id: 'm-user-branched',
+      role: 'user',
+      content: 'branched',
+      branched: true,
+      timestampMs: t0 + 8000,
+    });
+    expect(engine.getLastUserInteractionAtMs('bot-idx')).toBe(t0 + 1000);
+
+    db.appendTranscriptEntry('bot-idx', {
+      kind: 'user-attachment',
+      id: 'att-1',
+      timestampMs: t0 + 2500,
+    } as any);
+    expect(engine.getLastUserInteractionAtMs('bot-idx')).toBe(t0 + 2500);
+
+    db.appendTranscriptEntry('bot-idx', {
+      kind: 'voice-call',
+      id: 'vc-1',
+      timestampMs: t0 + 5000,
+    } as any);
+    expect(engine.getLastUserInteractionAtMs('bot-idx')).toBe(t0 + 5000);
+  });
 });

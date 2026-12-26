@@ -23,6 +23,7 @@ import {
 import { commandExists, openBrowser, redactSecrets, writePrivateFile } from '../lib/util.mjs';
 import {
   defaultTailcatDir,
+  ensureTailcatBinary,
   getExternalTailcatStatus,
   installExternalTailcat,
   probeStunNat,
@@ -578,11 +579,29 @@ export async function runTui({ homeFlag, urlFlag } = {}) {
         return;
       }
       if (actionId === 'tc-install') {
-        const bin = await openModal({ kind: 'input', title: '安装外部 Tailcat', prompt: 'rokbot-tailcat 路径（留空自动查找）：', value: '' });
+        const bin = await openModal({ kind: 'input', title: '安装外部 Tailcat', prompt: 'rokbot-tailcat 路径（留空自动查找/下载）：', value: '' });
         const target = (await openModal({ kind: 'input', title: '转发目标', prompt: 'Host 目标地址：', value: `127.0.0.1:${DEFAULT_NATIVE_PORT}` })) || `127.0.0.1:${DEFAULT_NATIVE_PORT}`;
         const svc = await openModal({ kind: 'confirm', title: 'OS 开机自启', message: '同时安装 launchd / systemd 用户级自启服务？' });
-        const r = installExternalTailcat({ binaryPath: bin || undefined, target, installService: Boolean(svc) });
+        state.busy = bin ? '校验 rokbot-tailcat 二进制…' : '查找/下载 rokbot-tailcat 二进制…';
+        repaint();
+        const ensured = await ensureTailcatBinary({
+          binaryPath: bin || undefined,
+          download: !bin,
+          onProgress: (m) => { state.busy = m; repaint(); },
+        });
+        const r = installExternalTailcat({
+          binaryPath: ensured.binaryPath || bin || undefined,
+          target,
+          installService: Boolean(svc),
+        });
         state.data.tailcat = getExternalTailcatStatus();
+        if (!r.binaryAvailable) {
+          setToast(
+            `${r.warning}${ensured.downloadError ? ` (${ensured.downloadError})` : ''}`,
+            'error',
+          );
+          return;
+        }
         setToast(`已安装到 ${r.dir}${r.serviceInstalled ? ` (${r.serviceInstalled})` : ''}`, 'ok');
         return;
       }

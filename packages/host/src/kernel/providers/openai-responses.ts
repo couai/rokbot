@@ -583,14 +583,19 @@ export function createOpenAiResponsesProvider(
 
       const headers: Record<string, string> = {};
       if (cfg.apiKey) {
-        headers.authorization = `Bearer ${cfg.apiKey}`;
+        headers.Authorization = `Bearer ${cfg.apiKey}`;
       }
       if (isCodexOAuth && cfg.apiKey) {
         const codexHeaders = buildCodexOAuthHeaders(cfg.apiKey, undefined, { stream: true });
         Object.assign(headers, codexHeaders);
       }
       if (cfg.headers) {
-        Object.assign(headers, cfg.headers);
+        for (const [hk, hv] of Object.entries(cfg.headers)) {
+          if (hk.toLowerCase() === 'authorization' && (!String(hv ?? '').trim() || headers.Authorization)) {
+            continue;
+          }
+          headers[hk] = hv;
+        }
       }
 
       let lastReplayedCount = 0;
