@@ -318,9 +318,9 @@ public enum RokBotDeepLink: Sendable, Equatable {
             return "about"
         case "avatar-style":
             return "avatar-style"
-        case "computer", "computers", "remote-desktop", "bot-computer", "local-execution", "egress":
+        case "computer", "computers", "remote-desktop", "bot-computer", "local-execution", "egress", "cua", "cua-driver", "desktop-control":
             return "computers"
-        case "plugins", "coding-agents", "cua-driver":
+        case "plugins", "coding-agents":
             return "plugins"
         case "coding-workbench":
             return "coding-workbench"

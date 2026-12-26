@@ -107,7 +107,12 @@ export function resolveAllowedCorsOrigin(req: IncomingMessage, extraAllowlist: r
   const hostHeader = typeof req.headers.host === 'string' ? req.headers.host.trim().toLowerCase() : '';
   try {
     const parsed = new URL(origin);
-    if (parsed.protocol === 'app:' || parsed.protocol === 'capacitor:' || parsed.protocol === 'file:') {
+    if (
+      parsed.protocol === 'app:' ||
+      parsed.protocol === 'rokbot-app:' ||
+      parsed.protocol === 'capacitor:' ||
+      parsed.protocol === 'file:'
+    ) {
       return origin;
     }
     if (hostHeader && parsed.host.toLowerCase() === hostHeader) {

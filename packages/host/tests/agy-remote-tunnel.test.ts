@@ -497,7 +497,7 @@ setInterval(() => {}, 1000);
     const liveMbpPort = (liveMbpSrv.address() as { port: number }).port;
 
     const runtime = createAgyRuntimeContext({
-      getTailcatRelayConfig: () => ({ relay: '118.178.254.45:18080' }),
+      getTailcatRelayConfig: () => ({ relay: 'derp.example.com:18080' }),
     });
     const linkWin = `tailcat://connect/tc${'w'.repeat(40)}`;
     const linkMbp = `tailcat://connect/tc${'m'.repeat(40)}`;
@@ -585,7 +585,7 @@ setInterval(() => {}, 1000);
     await Promise.all([mbpOpen, winOpen]);
     const welcomeMsg = await mbpWelcome;
     expect(welcomeMsg.type).toBe('welcome');
-    expect(welcomeMsg.tailcatRelay).toBe('118.178.254.45:18080');
+    expect(welcomeMsg.tailcatRelay).toBe('derp.example.com:18080');
     wsMbp.send(JSON.stringify({ type: 'hello', label: 'MBP', platform: 'darwin', hubOnline: true, tailcatLink: linkMbp }));
     await new Promise((r) => setTimeout(r, 30));
     wsWin.send(JSON.stringify({ type: 'hello', label: 'WIN', platform: 'win32', hubOnline: true, tailcatLink: linkWin }));

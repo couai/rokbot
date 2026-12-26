@@ -829,23 +829,14 @@ export class HostDatabase {
         );
     }
 
-    const existingCua = this.db.prepare('SELECT id FROM plugins WHERE id = ?').get('cua-driver');
-    if (!existingCua) {
-      this.db
-        .prepare(
-          `INSERT INTO plugins (
-             id, machine_id, name, description, icon, category, version,
-             experimental, third_party, removable, enabled, available, running,
-             has_ui, ui_json, capabilities_json, created_at_ms
-           ) VALUES (?, 'local', ?, ?, 'monitor', 'automation', '1.0.0', 0, 0, 0, 1, 1, 1, 0, NULL, ?, ?)`,
-        )
-        .run(
-          'cua-driver',
-          'CUA 图形驱动 / CUA GUI Driver',
-          'Built-in cleanroom Desktop CUA GUI automation, screen capture, input, and accessibility driver',
-          JSON.stringify(['cua', 'screen', 'input', 'accessibility']),
-          now,
-        );
+    const existingComputerControl = this.getJsonScope<{ enabled?: boolean }>('computer_control', {});
+    if (typeof existingComputerControl?.enabled !== 'boolean') {
+      const legacyCua = this.db.prepare('SELECT enabled FROM plugins WHERE id = ?').get('cua-driver') as
+        | { enabled: number }
+        | undefined;
+      this.setJsonScope('computer_control', {
+        enabled: legacyCua ? Boolean(legacyCua.enabled) : true,
+      });
     }
   }
 
@@ -2092,6 +2083,105 @@ export class HostDatabase {
       singleAgentId: params.singleAgentId,
       perBotCap: params.perBotCap,
     });
+  }
+
+  searchMediaEntries(params: {
+    allowedAgentIds: string[];
+    query?: string;
+    kinds?: Set<string> | null;
+    limit: number;
+    cursorOffset: number;
+  }) {
+    return this.search.searchMedia(params);
+  }
+
+  listCanvasAnnotations(canvasId: string): Array<{
+    id: string;
+    canvasId: string;
+    userId: string;
+    xPct: number;
+    yPct: number;
+    selector: string;
+    comment: string;
+    status: 'open' | 'resolved';
+    createdAtMs: number;
+  }> {
+    const rows = this.db
+      .prepare('SELECT * FROM canvas_annotations WHERE canvas_id = ? ORDER BY created_at_ms ASC')
+      .all(canvasId) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      canvasId: String(r.canvas_id),
+      userId: String(r.user_id),
+      xPct: Number(r.x_pct),
+      yPct: Number(r.y_pct),
+      selector: String(r.selector ?? ''),
+      comment: String(r.comment ?? ''),
+      status: r.status === 'resolved' ? 'resolved' : 'open',
+      createdAtMs: Number(r.created_at_ms),
+    }));
+  }
+
+  createCanvasAnnotation(input: {
+    canvasId: string;
+    userId: string;
+    xPct: number;
+    yPct: number;
+    selector?: string;
+    comment: string;
+  }) {
+    const id = `cann-${uuid().slice(0, 12)}`;
+    const now = Date.now();
+    const xPct = Math.max(0, Math.min(100, Number(input.xPct)));
+    const yPct = Math.max(0, Math.min(100, Number(input.yPct)));
+    const selector = String(input.selector ?? '').slice(0, 240);
+    const comment = String(input.comment ?? '').trim().slice(0, 2000);
+    this.db
+      .prepare(
+        `INSERT INTO canvas_annotations (id, canvas_id, user_id, x_pct, y_pct, selector, comment, status, created_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?)`,
+      )
+      .run(id, input.canvasId, input.userId, xPct, yPct, selector, comment, now);
+    return {
+      id,
+      canvasId: input.canvasId,
+      userId: input.userId,
+      xPct,
+      yPct,
+      selector,
+      comment,
+      status: 'open' as const,
+      createdAtMs: now,
+    };
+  }
+
+  updateCanvasAnnotationStatus(canvasId: string, annotationId: string, status: 'open' | 'resolved') {
+    const res = this.db
+      .prepare('UPDATE canvas_annotations SET status = ? WHERE canvas_id = ? AND id = ?')
+      .run(status, canvasId, annotationId);
+    if (res.changes === 0) return null;
+    const r = this.db
+      .prepare('SELECT * FROM canvas_annotations WHERE canvas_id = ? AND id = ?')
+      .get(canvasId, annotationId) as Record<string, unknown> | undefined;
+    if (!r) return null;
+    return {
+      id: String(r.id),
+      canvasId: String(r.canvas_id),
+      userId: String(r.user_id),
+      xPct: Number(r.x_pct),
+      yPct: Number(r.y_pct),
+      selector: String(r.selector ?? ''),
+      comment: String(r.comment ?? ''),
+      status: (r.status === 'resolved' ? 'resolved' : 'open') as 'open' | 'resolved',
+      createdAtMs: Number(r.created_at_ms),
+    };
+  }
+
+  deleteCanvasAnnotation(canvasId: string, annotationId: string): boolean {
+    const res = this.db
+      .prepare('DELETE FROM canvas_annotations WHERE canvas_id = ? AND id = ?')
+      .run(canvasId, annotationId);
+    return res.changes > 0;
   }
 
   clearTranscript(agentId: string): void {

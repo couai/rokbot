@@ -37,10 +37,27 @@
 ## 製品デモ
 
 <div align="center">
-  <a href="https://rokbot.cosfoc.com/media/rokbot-intro.mp4?v=0.1.25-studio2">
-    <img src="docs/assets/intro-poster.png" alt="RokBot 1080p 製品紹介動画を再生 (1:32)" width="90%" />
-  </a>
-  <p><strong>▶ カバーをクリックして 1080p 動画を再生</strong> — <a href="https://rokbot.cosfoc.com/media/rokbot-intro.mp4?v=0.1.25-studio2">English (1:32)</a> · <a href="https://rokbot.cosfoc.com/media/rokbot-intro-zh.mp4?v=0.1.25-studio2">中文版 (1:31)</a> · <a href="https://rokbot.cosfoc.com/en/#video">公式サイトで視聴</a></p>
+  <table>
+    <tr>
+      <th align="center">RokBot 2.0 Launch Film</th>
+      <th align="center">RokBot 1.0 Intro Film</th>
+    </tr>
+    <tr>
+      <td align="center">
+        <a href="https://rokbot.cosfoc.com/media/rokbot-intro.mp4?v=2.0-r3">
+          <img src="docs/assets/intro-poster.png" alt="RokBot 2.0 1080p 製品紹介動画を再生 (1:24)" width="100%" />
+        </a><br />
+        <a href="https://rokbot.cosfoc.com/media/rokbot-intro.mp4?v=2.0-r3">English (1:24)</a> · <a href="https://rokbot.cosfoc.com/media/rokbot-intro-zh.mp4?v=2.0-r3">中文版 (1:22)</a>
+      </td>
+      <td align="center">
+        <a href="https://rokbot.cosfoc.com/media/rokbot-intro-v1.mp4?v=1.0">
+          <img src="docs/assets/intro-poster-v1.png" alt="RokBot 1.0 1080p 初版紹介動画を再生 (1:32)" width="100%" />
+        </a><br />
+        <a href="https://rokbot.cosfoc.com/media/rokbot-intro-v1.mp4?v=1.0">English (1:32)</a> · <a href="https://rokbot.cosfoc.com/media/rokbot-intro-v1-zh.mp4?v=1.0">中文版 (1:31)</a>
+      </td>
+    </tr>
+  </table>
+  <p><strong>▶ カバーをクリックして 1080p 動画を再生</strong> — <a href="https://rokbot.cosfoc.com/en/#video">公式サイトで両方視聴</a></p>
 </div>
 
 | デスクトップワークスペース | モバイルネイティブ体験 |
@@ -66,14 +83,15 @@
 
 ## RokBot が選ばれる理由
 
-- **🤖 自律協働するマルチ Bot チーム & 永続メモリ**：有機的アバター、`@mention` 委任グループルーム、人間が読める Markdown メモリ（`profile.md` + `log/*.md`）、プロアクティブ通知、ロスレス圧縮。
-- **🖥️ 手と目を備えたサンドボックスクラウド PC（`boxd`）**：隔離 Debian Linux デスクトップに Chromium/Playwright・最大 **8 つの同時 Fork デスクトップ**・タッチ対応 **noVNC ライブ操作**を統合。承認カード・シークレット保管庫・自動レビュー付き。
-- **📄 プロセス内ベクター PDF & ゼロスクショブラウザ**：内蔵 **VMPrint** で日中英ベクター PDF を直接生成（**No-Box でも動作**）。任意の **Oasis** で L1 ゼロスクショ閲覧（ビジョン Token 0）を追加し、`Web → Oasis → クラウド Chromium → デスクトップ GUI` へ自動エスカレーション。
-- **🔀 任意モデル × OAuth ホットリロード × 12 段フォールバック**：API キーと **OAuth ログイン**（OpenAI / Claude / Gemini / GitHub Copilot / Qwen / カスタム互換 API）を混在。**Host 再起動なし**で Bot 別に切替でき、トークン・コスト分析も内蔵。
-- **📱 6 プラットフォーム完全ネイティブ品質**：**Web**・**Electron Desktop**・**ネイティブ SwiftUI iOS**・**ネイティブ Jetpack Compose Android** が単一プロトコルとデザイントークンを共有。**38 言語**・触覚フィードバック・Cloudflare R2 CDN **`RBDELTA1` 差分 OTA** 対応。
-- **🎙️ リアルタイム音声・ライブ Canvas・コーディングワークベンチ**：低遅延 VAD 通話とインライン文字起こし、共有リンク対応 HTML/JS **Canvas**、内蔵 **Coding Workbench**（Codex / Claude Code + Git diff）。
-- **🧩 ホットプラグプラグイン基盤 v2 & `agy-remote`**：サードパーティ HTTPS レジストリ・ホットリロード・**内蔵プラグインのホット上書き（ワンクリック復元）**・**Bot を自動起動するクロスプラグイントリガー**に対応。主力 **`agy-remote`** がローカル Antigravity Desktop をチャットへ直接橋渡し。
-- **🔐 内蔵 Tailcat P2P + `npx rokbot` TUI**：ポート開放不要の QR ペアリング暗号化接続と、ゼロ依存の全画面ターミナル管理 UI を統合。
+- **🎯 Point & Chat & デスクトップ浮遊 Bot**：画面端の透過クリック透過 Bot（右クリックで 0 オフセット検索切替）。`Option + Space`（専用の「デスクトップショートカット」設定メニュー、修飾キー長押し対応）で RokBot 自身を含む任意領域を枠選択し、`Tab` で Bot 切替・音声入力・通話・拡大ビューアをそのまま利用できます。
+- **🎙️ ライブ画面共有音声通話 & 浮遊 CallBar**：低遅延 VAD 通話で画面を見ながら相談可能。最小化時は上部に透過 CallBar を残して複数ターンの履歴を保持し、通話中のタスク停止・自動再接続・マイク診断・iOS ハードウェア AEC・ストリーミング音声入力に対応。
+- **🤖 自律協働マルチ Bot & 永続メモリ**：有機的アバター、`@mention` 委任グループルーム、人間が読める Markdown メモリ（`profile.md` + `log/*.md`）、プロアクティブ通知、ロスレス圧縮。
+- **🖥️ サンドボックスクラウド PC (`boxd`)・共有ブラウザ・Native CUA v2**：隔離 Debian Linux に LibreOffice・ステルス強化 Chromium/Playwright・最大 **8 つの同時 Fork**・**noVNC ライブ操作**を統合。**共有ブラウザ**のログイン状態同期（再認証不要）、Instabox **30 分アイドル自動スリープ**、`cua_batch` 一括操作・停止カード・透過承認カード付き。
+- **📄 Canvas ピン注釈・VMPrint PDF・独立浮遊ワークベンチ**：Canvas 上の領域/テキスト選択ピン注釈をリッチカードで Bot へ返送。内蔵 **VMPrint** ベクター PDF（No-Box 対応）、任意の **Oasis** L1 ゼロスクショ閲覧、**Coding Workbench** と **`agy-remote`** の独立最前面ウィンドウ化に対応。
+- **🔀 OAuth 2.1 ホットリロード・12 段フォールバック・適応ルーティング**：API キーと **OAuth 2.1 DCR**（OpenAI / Claude / Gemini / GitHub Copilot / Qwen / カスタム）を混在。チャット内認証カード・適応判断モデルルーティング・リアルタイムコスト分析を内蔵。
+- **📅 7 段階ビジュアル定時タスク・FTS5 検索・厳密なマルチテナント隔離**：全 6 環境で Cron 不要のスケジュール設定、`Cmd/Ctrl+L` 部分引用、Bot 横断 FTS5 検索、設定項目のあいまい検索、Webhook ヘッダー編集 UI、チャット添付上限撤廃（25MB 制限廃止）、データ面/制御面の厳格なテナント隔離。
+- **📱 6 プラットフォーム完全ネイティブ & 差分 OTA**：**Web**・**Electron Desktop**・**ネイティブ SwiftUI iOS**（TestFlight 公開ベータ）・**ネイティブ Jetpack Compose Android** が単一プロトコルを共有。**38 言語**・高速再接続・モバイル動画ピンチズーム・Cloudflare R2 **`RBDELTA1` 差分 OTA**（Linux AppImage/deb 自動更新含む）対応。
+- **🧩 ホットプラグプラグイン基盤 v2 & Tailcat P2P**：HTTPS レジストリ・ホットリロード・内蔵上書き復元・Bot 自動起動トリガー、ポート開放不要の **Tailcat** QR ペアリング、ゼロ依存 **`npx rokbot`** 全画面 TUI を統合。
 
 ---
 
@@ -85,8 +103,10 @@
 | :--- | :--- | :--- | :--- |
 | **コンテナ Box**（`local`、推奨） | `2C/4G` · 推奨 `4C/8G+` | 隔離 Linux Shell、GUI、Chromium/Playwright、noVNC、最大 8 Fork デスクトップ | 一般的な個人セルフホスト・チーム運用 |
 | **ホストマシン**（`host`） | `1C/512M–1G` · 推奨 `2C/2G+` | ホストのツール群を直接利用（Docker 不要、許可リスト & 環境変数除去） | Mac mini / 遊休ノート / Docker なし環境 |
-| **リモート Box プール**（`remote`） | Host `1C/512M` + Box `2C/4G+` | LAN / Tailcat 経由で 1 台以上のリモート `boxd` を接続（コンテナ Box と同等） | 安価な VPS + 高性能 PC / マルチテナント |
+| **リモート Box プール**（`remote`） | Host `1C/512M` + Box `2C/4G+` | LAN / Tailcat 経由で 1 台以上のリモート `boxd` / Instabox を接続（**30 分アイドル自動スリープ**） | 安価な VPS + 高性能 PC / マルチテナント |
 | **No-Box**（`none`） | `1C/512M` · 推奨 `1C/1G` | サーバー側クラウド実行を無効化（ペアリング済み Desktop でローカル実行は可能） | 超軽量 VPS / チャット・音声・Canvas 中心 |
+
+> **リアルタイム環境適応:** デプロイモードの切替や旧版 Host からの移行時、Bot のシステムプロンプトとツールセットは現在の実行環境にリアルタイムで自動適応します。
 
 メモリ目安・安全策・環境変数・リモート Box 登録は [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) を参照してください。
 
@@ -103,7 +123,8 @@
 | **サンドボックス PC** | `boxd` Linux GUI + **noVNC** + **8 Fork** | 永続クラウド VM | Docker / E2B / Daytona | ブラウザ・Shell | ホスト / コンテナ Shell |
 | **ネイティブアプリ & UX** | **6 端真ネイティブ** · **Grok Bot 水準 UX** · **成熟した SwiftUI & Compose** | 消費者向け基準 + Slack/Teams/X | モバイルはまだ粗削り | モバイルはまだ粗削り | 外部チャット依存 + Web/CLI |
 | **モデル柔軟性 & OAuth** | API キー + **OAuth 熱切替 + 12 予備** | クローズド（xAI のみ） | BYOM（API キー + Ollama） | BYOM + 既存サブスク + AG-UI | BYOM（API キー + Ollama） |
-| **音声・Canvas・ベクター PDF** | リアルタイム音声、Canvas、**プロセス内 VMPrint PDF**、任意の **Oasis** | ネイティブ音声、有限 Canvas、クラウド出力 | 差替 TTS/STT、Artifacts、MD 出力 | マルチモーダル音声、GenUI、標準ブラウザ | チャット / プラグイン / スクリプト |
+| **クイック質問 & 画面共有** | **Point & Chat**・**浮遊 Bot**・**画面共有 CallBar**・**共有ブラウザ** | Point & Chat・CallBar | Web / Desktop | Desktop チャット | CLI / 外部アプリ |
+| **音声・Canvas・ベクター PDF** | リアルタイム音声、**Canvas ピン注釈**、**7 段階定時タスク**、**VMPrint PDF**、任意の **Oasis** | ネイティブ音声、Canvas 注釈、クラウド出力 | 差替 TTS/STT、Artifacts、MD 出力 | マルチモーダル音声、GenUI、標準ブラウザ | チャット / プラグイン / スクリプト |
 | **プラグイン & トリガー** | **プラグイン基盤 v2** — ホットリロード・内蔵上書き・Bot 自動起動・`agy-remote` RPC | クローズド連携 | MCP・コネクタ | MCP・Composio・AG-UI | 20+ 連携・スキル |
 | **リモート接続 & OTA** | **Tailcat + QR ペアリング** & **`RBDELTA1` 差分 OTA**（Cloudflare CDN） | ベンダー管理 | ユーザー設定 / 通常リリース | ユーザー設定 / 通常リリース | ユーザー設定 / 手動更新 |
 | **価格 & ライセンス** | セルフホスト無料（`AGPL-3.0-or-later + No Claude`）/ 商用別 | 有料サブスク（プロプライエタリ） | 無料 / Cloud `$15–$199+/月`（Apache-2.0） | コア無料 / Cloud `~$5/月〜`（MIT） | 無料（オープンソース） |

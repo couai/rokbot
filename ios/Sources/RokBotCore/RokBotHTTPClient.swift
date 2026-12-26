@@ -2297,6 +2297,25 @@ public actor RokBotHTTPClient {
         try await sendJSON("POST", path: "/local/computers/\(urlEscaped(computerId))/cua", body: .object(action))
     }
 
+    public func setComputerControlEnabled(_ enabled: Bool) async throws -> JSONValue {
+        try await sendJSON("PATCH", path: "/local/computers/cua/settings", body: .object(["enabled": .bool(enabled)]))
+    }
+
+    public func updateComputer(computerId: String, cuaEnabled: Bool? = nil, label: String? = nil) async throws -> JSONValue {
+        var body: [String: JSONValue] = [:]
+        if let cuaEnabled { body["cuaEnabled"] = .bool(cuaEnabled) }
+        if let label { body["label"] = .string(label) }
+        return try await sendJSON("PATCH", path: "/local/computers/\(urlEscaped(computerId))", body: .object(body))
+    }
+
+    public func emergencyStopComputer(computerId: String, reason: String = "ios") async throws -> JSONValue {
+        try await sendJSON("POST", path: "/local/computers/\(urlEscaped(computerId))/cua/stop", body: .object(["reason": .string(reason)]))
+    }
+
+    public func resetComputerEmergencyStop(computerId: String) async throws -> JSONValue {
+        try await sendJSON("POST", path: "/local/computers/\(urlEscaped(computerId))/cua/reset-stop", body: .object([:]))
+    }
+
     public func getAgentSkills(agentId: String) async throws -> [JSONValue] {
         let json = try await getJSON("/local/agents/\(urlEscaped(agentId))/skills")
         return json["skills"]?.array ?? json.array ?? []

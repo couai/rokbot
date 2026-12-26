@@ -28,6 +28,7 @@ import {
 } from 'lucide-react';
 import type { AgentSummary, SuggestionsResponse } from '@rokbot/protocol';
 import { bi } from '@/lib/i18n';
+import { prewarmAudioContext } from '@/lib/voice-diagnostics';
 import {
   COMPOSER_FOCUS_EVENT,
   focusInputElement,
@@ -41,7 +42,7 @@ import { useSessionStore } from '@/stores/session-store';
 import { useUiStore } from '@/stores/ui-store';
 import type { AgentDraft } from '@/storage/local-cache';
 import { api } from '@/transport';
-import { getDroppedFilePath } from '@/transport/desktop-bridge';
+import { getDesktopBridge, getDroppedFilePath } from '@/transport/desktop-bridge';
 import { RokBotLivingAvatar } from '@/components/common/LivingAvatar';
 import { Modal } from '@/components/common/Modal';
 import { PluginSlotRenderer, usePluginRuntime } from '@/components/plugins/PluginSlotRenderer';
@@ -328,6 +329,14 @@ function readBlobAsArrayBuffer(blob: Blob): Promise<ArrayBuffer> {
 
 interface ComposerProps {
   agent: AgentSummary;
+  compact?: boolean;
+  attachPopoverPlacement?: 'up' | 'down';
+  onAttachOpenChange?: (open: boolean) => void;
+  placeholderOverride?: string;
+  onBeforeSend?: () => void;
+  onSent?: () => void;
+  onTabCycleBot?: (delta: 1 | -1) => void;
+  onRemoveAttachment?: (attId: string) => void;
 }
 
 const EMPTY_DRAFT: AgentDraft = { text: '', attachments: [], updatedAt: 0 };
@@ -340,7 +349,17 @@ export function mergeDictationDraft(base: string, spoken: string): string {
   return base.trim() ? `${base.trimEnd()} ${cleanSpoken}` : cleanSpoken;
 }
 
-export const Composer: React.FC<ComposerProps> = ({ agent }) => {
+export const Composer: React.FC<ComposerProps> = ({
+  agent,
+  compact = false,
+  attachPopoverPlacement = 'up',
+  onAttachOpenChange,
+  placeholderOverride,
+  onBeforeSend,
+  onSent,
+  onTabCycleBot,
+  onRemoveAttachment,
+}) => {
   const lang = useSessionStore((s) => s.lang);
   const hostId = useSessionStore((s) => s.hostId);
   const draft = useChatStore((s) => s.draftByAgent[agent.id] ?? EMPTY_DRAFT);
@@ -423,6 +442,10 @@ export const Composer: React.FC<ComposerProps> = ({ agent }) => {
   });
 
   const [attachOpen, setAttachOpen] = useState(false);
+
+  useEffect(() => {
+    onAttachOpenChange?.(attachOpen);
+  }, [attachOpen, onAttachOpenChange]);
   const [caretPos, setCaretPos] = useState(draft.text.length);
   const [activeMenuIndex, setActiveMenuIndex] = useState(0);
   const [dismissedTriggerKey, setDismissedTriggerKey] = useState<string | null>(null);
@@ -497,8 +520,10 @@ export const Composer: React.FC<ComposerProps> = ({ agent }) => {
     recordRecentSent(agent.id, draft.text);
     setGhostCompletion('');
     setDismissedGhostForText(null);
+    onBeforeSend?.();
     void sendMessage(agent.id);
-  }, [canSend, agent.id, draft.text, sendMessage]);
+    onSent?.();
+  }, [canSend, agent.id, draft.text, sendMessage, onBeforeSend, onSent]);
 
   const acceptGhostCompletion = useCallback(() => {
     if (!ghostCompletion) return;
@@ -559,8 +584,21 @@ export const Composer: React.FC<ComposerProps> = ({ agent }) => {
   }, [agent.id]);
 
   useEffect(() => {
-    const onFocusComposer = () => {
-      if (!isDesktopFocusEnvironment() || hasBlockingModalOpen()) return;
+    const onFocusComposer = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ quoteText?: string }>).detail;
+      const quoteText = typeof detail?.quoteText === 'string' ? detail.quoteText.trim() : '';
+      if (quoteText) {
+        const quoted = quoteText
+          .split('\n')
+          .map((line) => `> ${line}`)
+          .join('\n');
+        const current = useChatStore.getState().draftByAgent[agent.id]?.text ?? '';
+        const nextText = current.trim() ? `${current}\n\n${quoted}\n\n` : `${quoted}\n\n`;
+        useChatStore.getState().setDraftText(agent.id, nextText);
+      } else if (!isDesktopFocusEnvironment() || hasBlockingModalOpen()) {
+        return;
+      }
+      if (hasBlockingModalOpen()) return;
       requestAnimationFrame(() => {
         if (!hasBlockingModalOpen()) {
           suppressNextFocusRestoreRef.current = true;
@@ -573,7 +611,7 @@ export const Composer: React.FC<ComposerProps> = ({ agent }) => {
     };
     window.addEventListener(COMPOSER_FOCUS_EVENT, onFocusComposer);
     return () => window.removeEventListener(COMPOSER_FOCUS_EVENT, onFocusComposer);
-  }, []);
+  }, [agent.id]);
 
   useEffect(() => {
     const wasOpen = prevFullscreenOpenRef.current;
@@ -1011,22 +1049,46 @@ export const Composer: React.FC<ComposerProps> = ({ agent }) => {
           });
           committedPath = res.path;
         } else {
-          while (offset < totalSize) {
-            const slice = file.slice(offset, Math.min(totalSize, offset + CHUNK_SIZE));
-            const buf = await readBlobAsArrayBuffer(slice);
-            const res = await api.uploadAttachmentChunk({
-              agentId: agent.id,
-              uploadId,
-              filename: file.name,
-              offset,
-              totalSize,
-              bytesBase64: arrayBufferToBase64(buf),
-            });
-            offset += slice.size;
-            updateDraftAttachment(agent.id, attId, {
-              uploadProgress: Math.round((offset / totalSize) * 100),
-            });
-            if (res.committedPath) committedPath = res.committedPath;
+          const desktopAttachments = getDesktopBridge()?.attachments;
+          const USE_STAGE_THRESHOLD = 4 * 1024 * 1024;
+          let stagedId: string | null = null;
+          if (desktopAttachments && totalSize >= USE_STAGE_THRESHOLD) {
+            try {
+              const staged = await desktopAttachments.stageBlob(file, file.name, file.type || undefined);
+              stagedId = staged.stageId;
+            } catch {
+              stagedId = null;
+            }
+          }
+          try {
+            while (offset < totalSize) {
+              const len = Math.min(totalSize - offset, CHUNK_SIZE);
+              let buf: ArrayBuffer;
+              if (stagedId && desktopAttachments) {
+                const sliceBytes = await desktopAttachments.readChunk(stagedId, offset, len);
+                buf = sliceBytes.slice().buffer;
+              } else {
+                const slice = file.slice(offset, offset + len);
+                buf = await readBlobAsArrayBuffer(slice);
+              }
+              const res = await api.uploadAttachmentChunk({
+                agentId: agent.id,
+                uploadId,
+                filename: file.name,
+                offset,
+                totalSize,
+                bytesBase64: arrayBufferToBase64(buf),
+              });
+              offset += buf.byteLength;
+              updateDraftAttachment(agent.id, attId, {
+                uploadProgress: Math.round((offset / totalSize) * 100),
+              });
+              if (res.committedPath) committedPath = res.committedPath;
+            }
+          } finally {
+            if (stagedId && desktopAttachments) {
+              void desktopAttachments.release(stagedId).catch(() => undefined);
+            }
           }
         }
 
@@ -1401,6 +1463,7 @@ export const Composer: React.FC<ComposerProps> = ({ agent }) => {
   }, [draft.text, mentionQuery, slashQuery, emojiQuery, suggestions]);
 
   const showSuggestionsBar =
+    !compact &&
     composerFocused &&
     !suggestionsDismissed &&
     !suggestionsSuppressed &&
@@ -1549,7 +1612,9 @@ export const Composer: React.FC<ComposerProps> = ({ agent }) => {
           void handleUploadFiles(e.dataTransfer.files);
         }
       }}
-      className={`mx-auto w-full max-w-[800px] px-4 sm:px-6 pb-3.5 pt-2 relative transition-colors ${
+      className={`mx-auto w-full ${
+        compact ? 'px-2.5 pb-2.5 pt-1.5' : 'max-w-[800px] px-4 sm:px-6 pb-3.5 pt-2'
+      } relative transition-colors ${
         dragOverComposer ? 'bg-[var(--rok-blue-accent)]/8 rounded-t-[20px]' : ''
       }`}
     >
@@ -2160,6 +2225,7 @@ export const Composer: React.FC<ComposerProps> = ({ agent }) => {
                       URL.revokeObjectURL(vMeta.blobUrl);
                     }
                     removeDraftAttachment(agent.id, att.id);
+                    onRemoveAttachment?.(att.id);
                   }}
                   aria-label="Remove attachment"
                   className="absolute top-1 right-1 w-5 h-5 rounded-full bg-black/70 text-white flex items-center justify-center cursor-pointer z-10 hover:bg-black"
@@ -2190,7 +2256,13 @@ export const Composer: React.FC<ComposerProps> = ({ agent }) => {
           {attachOpen && (
             <div
               data-testid="composer-attach-popover"
-              className="rok-pop-glass rok-pop-spring absolute bottom-11 left-0 w-52 rounded-[16px] p-1.5 z-30 text-[13.5px] overflow-hidden"
+              className={`absolute ${
+                attachPopoverPlacement === 'down' ? 'top-11 left-0' : 'bottom-11 left-0'
+              } w-52 rounded-[16px] p-1.5 z-40 text-[13.5px] overflow-hidden ${
+                compact
+                  ? 'bg-[#FFFFFF] dark:bg-[#1E1E22] border border-black/[0.12] dark:border-white/[0.15] shadow-[0_2px_8px_rgba(0,0,0,0.08)]'
+                  : 'rok-pop-glass rok-pop-spring'
+              }`}
             >
               <button
                 type="button"
@@ -2479,15 +2551,28 @@ export const Composer: React.FC<ComposerProps> = ({ agent }) => {
                 acceptGhostCompletion();
                 return;
               }
+              if (
+                !composing &&
+                onTabCycleBot &&
+                e.key === 'Tab' &&
+                !e.metaKey &&
+                !e.ctrlKey &&
+                !e.altKey
+              ) {
+                e.preventDefault();
+                onTabCycleBot(e.shiftKey ? -1 : 1);
+                return;
+              }
               if (e.key === 'Enter' && !e.shiftKey && !composing) {
                 e.preventDefault();
                 if (canSend) handleSend();
               }
             }}
             placeholder={
-              agent.isGroup
+              placeholderOverride ??
+              (agent.isGroup
                 ? bi(`给 ${agent.name} 发消息 · @ 提及成员`, `Message ${agent.name} · @ to mention`, lang)
-                : bi(`给 ${agent.name} 发消息`, `Message ${agent.name}`, lang)
+                : bi(`给 ${agent.name} 发消息`, `Message ${agent.name}`, lang))
             }
             className={`relative z-10 w-full bg-transparent text-[15px] leading-[1.45] outline-none resize-none max-h-[240px] placeholder:text-[#8e8e93] block ${
               showExpandToggle ? 'pr-7' : ''
@@ -2578,6 +2663,7 @@ export const Composer: React.FC<ComposerProps> = ({ agent }) => {
               type="button"
               data-testid="composer-mic-btn"
               onPointerDown={(e) => {
+                prewarmAudioContext();
                 if (dictating || e.button !== 0) return;
                 pointerHoldRef.current = { startX: e.clientX, startY: e.clientY, active: false };
                 if (holdTimerRef.current) clearTimeout(holdTimerRef.current);

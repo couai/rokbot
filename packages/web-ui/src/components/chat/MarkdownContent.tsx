@@ -1056,6 +1056,14 @@ function mapAnchorToSettingsSection(anchor?: string): SettingsAnchor {
   if (a.includes('streaming') || a.includes('suggestion')) return 'suggestions';
   if (a.includes('proactive')) return 'proactive';
   if (a.includes('migrate') || a.includes('import-memory') || a.includes('data-sharing')) return 'migrate';
+  if (
+    a.includes('quick-access') ||
+    a.includes('quick-ask') ||
+    a.includes('spotlight') ||
+    a.includes('floating')
+  ) {
+    return 'desktop-quick-access';
+  }
   if (a.includes('computer') || a.includes('remote-desktop') || a.includes('local-execution')) return 'computers';
   if (a.includes('connector') || a.includes('connected-apps') || a.includes('plugin')) return 'connectors';
   if (a.includes('review') || a.includes('permission')) return 'autoreview';

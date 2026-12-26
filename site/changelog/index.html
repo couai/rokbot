@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>更新日志 · RokBot</title>
-  <meta name="description" content="RokBot 全新自研版本更新日志：覆盖 Android v0.1.53、iOS v0.1.41、Desktop/Web v0.1.12、v0.1.11、v0.1.10 与 Host v0.1.6。" />
+  <meta name="description" content="RokBot 全新自研版本更新日志：覆盖 2026-12-27 桌面原生交互对齐、Desktop/Web v0.1.31、Host v0.1.24、Android v0.1.67、iOS v0.1.54 及早期版本。" />
   <link rel="canonical" href="https://rokbot.cosfoc.com/changelog/" />
   <link rel="alternate" hreflang="zh-CN" href="https://rokbot.cosfoc.com/changelog/" />
   <link rel="alternate" hreflang="en" href="https://rokbot.cosfoc.com/en/changelog/" />
@@ -38,6 +38,30 @@
         <p>全新自研版本（Android / iOS / Desktop / Web / Host）迭代记录。</p>
       </div>
       <div class="cl-list">
+        <article class="cl-card">
+          <div class="cl-head">
+            <span class="cl-ver">桌面原生交互对齐、实时看屏通话与全端效率升级（<code>main</code>）</span>
+            <span class="cl-date">2026-12-27</span>
+          </div>
+          <ul>
+            <li><strong>桌面常驻悬浮 Bot 与全局「指点快问」</strong>：新增透明鼠标穿透悬浮 Bot（右键 0 偏移搜索切换）；设置拆出独立一级菜单「桌面快捷与悬浮窗」，支持自定义快捷键、光标弹出、快捷键/悬浮球独立自动指屏开关及按住修饰键快速指屏；框选范围支持截取 RokBot 自身窗口，截图直进 500px 精简浮窗，内置可搜索 Bot 选择、语音输入/通话与可交互 Lightbox 看图器。</li>
+            <li><strong>实时看屏语音通话与悬浮通话条</strong>：支持通话中实时喂入桌面视觉帧、语音喊停后台任务、断线自动重拨与麦克风诊断；顶部穿透悬浮通话条完整保留多轮历史回复；iOS 语音通过 <code>AVAudioEngine</code> 走硬件回声消除。</li>
+            <li><strong>Native CUA v2、共享浏览器与画布批注</strong>：新增 <code>cua_batch</code> 批量连招、运行中实时急停卡与干净透明悬浮审批卡片；新增共享浏览器本地登录态同步与反检测升级；交互画布支持区域/划词图钉批注并以带定位缩略图的富文本卡片回传 Bot。</li>
+            <li><strong>独立悬浮工作台与全端效率补齐</strong>：编码工作台与 <code>agy-remote</code> 支持脱离主窗置顶悬浮；上线全端 7 档可视化例行任务编辑器、<code>Cmd/Ctrl+L</code> 划词引用、跨 Bot FTS5 全文检索、设置项模糊搜索、Webhook 请求头表单及 OAuth 2.1 DCR 聊天内授权卡。</li>
+          </ul>
+        </article>
+        <article class="cl-card">
+          <div class="cl-head">
+            <span class="cl-ver">Desktop / Web v0.1.31 · Host v0.1.24 · Android v0.1.67 · iOS v0.1.54</span>
+            <span class="cl-date">2026-12-26</span>
+          </div>
+          <ul>
+            <li>完成严格多租户权限与隐私隔离改造（数据面与控制面分离，移除管理员跨租户查看 Bot，Fail-Closed 鉴权及 SSRF/MCP/插件/CUA/Canvas/Box 全面隔离）。</li>
+            <li>移除聊天文件 25MB 上传上限，升级流式落盘与 Box 流式同步；全移动端（Android / iOS / Mobile Web）新增视频双指缩放、拖拽与双击复位。</li>
+            <li><code>@rokbot/host</code> 提示词与工具集按当前 4 种部署模式（<code>local</code> / <code>host</code> / <code>remote</code> / <code>none</code>）实时动态适配，并支持 Linux AppImage / <code>.deb</code> 应用内自动更新。</li>
+            <li>上线零克隆 <code>npx rokbot</code> 全屏 TUI、Instabox 闲置 30 分钟自动休眠与 <code>AGPL-3.0-or-later + No Claude</code> 开源许可。</li>
+          </ul>
+        </article>
         <article class="cl-card">
           <div class="cl-head">
             <span class="cl-ver">Desktop / Web v0.1.22 · Host v0.1.13 · Android v0.1.61 · iOS v0.1.49</span>

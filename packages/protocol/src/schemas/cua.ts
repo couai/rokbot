@@ -2,6 +2,22 @@ import { z } from 'zod';
 import { LocalToolPermissionSchema } from './agent.js';
 import { PlatformSchema } from './common.js';
 
+export const CuaCoordinateSpaceSchema = z.enum(['logical', 'normalized']);
+export type CuaCoordinateSpace = z.infer<typeof CuaCoordinateSpaceSchema>;
+
+export const CuaSafetyDecisionSchema = z.enum(['allow', 'require_confirmation']);
+export type CuaSafetyDecision = z.infer<typeof CuaSafetyDecisionSchema>;
+
+export const CuaZoomRegionSchema = z.object({
+  x: z.number(),
+  y: z.number(),
+  width: z.number().positive(),
+  height: z.number().positive(),
+  coordinateSpace: CuaCoordinateSpaceSchema.optional(),
+  targetWidth: z.number().int().positive().max(2560).optional(),
+});
+export type CuaZoomRegion = z.infer<typeof CuaZoomRegionSchema>;
+
 export const CuaDriverStatusSchema = z
   .object({
     available: z.boolean(),
@@ -9,6 +25,8 @@ export const CuaDriverStatusSchema = z
     version: z.string().optional(),
     platform: PlatformSchema.or(z.string()),
     machineId: z.string().optional(),
+    mode: z.enum(['native', 'legacy-plugin']).optional(),
+    engine: z.string().optional(),
     activeDisplayId: z.string().nullable().optional(),
     activeWindowId: z.string().nullable().optional(),
     capabilities: z.array(z.string()).default([]),
@@ -78,9 +96,58 @@ const CuaActionBase = {
   displayId: z.string().optional(),
   windowId: z.string().optional(),
   timeoutMs: z.number().int().positive().optional(),
+  coordinateSpace: CuaCoordinateSpaceSchema.optional(),
+  intent: z.string().optional(),
+  safetyDecision: CuaSafetyDecisionSchema.optional(),
 };
 
 export const CuaActionRequestSchema = z.discriminatedUnion('action', [
+  z
+    .object({
+      ...CuaActionBase,
+      action: z.literal('observe'),
+      includeUiTree: z.boolean().optional(),
+      maxDepth: z.number().int().positive().max(8).optional(),
+      maxNodes: z.number().int().positive().max(500).optional(),
+      format: z.enum(['png', 'jpeg']).optional(),
+      quality: z.number().int().min(1).max(100).optional(),
+    })
+    .passthrough(),
+  z
+    .object({
+      ...CuaActionBase,
+      action: z.literal('zoom'),
+      x: z.number(),
+      y: z.number(),
+      width: z.number().positive(),
+      height: z.number().positive(),
+      targetWidth: z.number().int().positive().max(2560).optional(),
+      format: z.enum(['png', 'jpeg']).optional(),
+      quality: z.number().int().min(1).max(100).optional(),
+    })
+    .passthrough(),
+  z
+    .object({
+      ...CuaActionBase,
+      action: z.literal('act'),
+      actions: z.array(z.record(z.string(), z.unknown())).min(1).max(20).optional(),
+      captureAfter: z.boolean().optional(),
+      format: z.enum(['png', 'jpeg']).optional(),
+      quality: z.number().int().min(1).max(100).optional(),
+    })
+    .passthrough(),
+  z
+    .object({
+      ...CuaActionBase,
+      action: z.literal('ax_press'),
+      pid: z.number().int().nonnegative().optional(),
+      role: z.string().optional(),
+      title: z.string().optional(),
+      x: z.number().optional(),
+      y: z.number().optional(),
+      fallbackToClick: z.boolean().optional(),
+    })
+    .passthrough(),
   z
     .object({
       ...CuaActionBase,
@@ -201,3 +268,12 @@ export const RegisteredDesktopComputerSchema = z
   })
   .passthrough();
 export type RegisteredDesktopComputer = z.infer<typeof RegisteredDesktopComputerSchema>;
+
+export const ComputerControlStatusSchema = z
+  .object({
+    enabled: z.boolean(),
+    hostLocalAvailable: z.boolean().default(false),
+    computers: z.array(RegisteredDesktopComputerSchema).default([]),
+  })
+  .passthrough();
+export type ComputerControlStatus = z.infer<typeof ComputerControlStatusSchema>;

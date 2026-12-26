@@ -69,6 +69,13 @@ body,
   -webkit-font-smoothing: antialiased;
 }
 
+html.rok-transparent-shell,
+html.rok-transparent-shell body,
+html.rok-transparent-shell #root {
+  background: transparent !important;
+  background-color: transparent !important;
+}
+
 * {
   box-sizing: border-box;
   border-color: var(--rok-border);

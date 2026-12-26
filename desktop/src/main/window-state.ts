@@ -25,8 +25,9 @@ const MIN_HEIGHT = 480;
 export const TITLE_BAR_OVERLAY_HEIGHT = 44;
 export const POPOUT_WINDOW_WIDTH = 512;
 export const POPOUT_WINDOW_HEIGHT = 760;
-export const SPOTLIGHT_WINDOW_WIDTH = 707;
-export const SPOTLIGHT_WINDOW_HEIGHT = 474;
+export const SPOTLIGHT_WINDOW_WIDTH = 500;
+export const SPOTLIGHT_WINDOW_HEIGHT = 136;
+export const SPOTLIGHT_CARD_TOP_OFFSET = 24;
 
 export function getSurfaceBackgroundColor(isDark: boolean): string {
   return isDark ? '#141414' : '#FCFCFC';
@@ -111,7 +112,7 @@ export function buildPopoutWindowOptions(
 }
 
 export function buildSpotlightWindowOptions(
-  isDark: boolean,
+  _isDark: boolean,
   activeDisplay: DisplayWorkArea,
 ): {
   x: number;
@@ -119,6 +120,7 @@ export function buildSpotlightWindowOptions(
   width: number;
   height: number;
   frame: boolean;
+  transparent: boolean;
   alwaysOnTop: boolean;
   skipTaskbar: boolean;
   resizable: boolean;
@@ -126,6 +128,9 @@ export function buildSpotlightWindowOptions(
   minimizable: boolean;
   maximizable: boolean;
   fullscreenable: boolean;
+  hasShadow: boolean;
+  roundedCorners: boolean;
+  acceptFirstMouse: boolean;
   show: boolean;
   backgroundColor: string;
 } {
@@ -133,6 +138,7 @@ export function buildSpotlightWindowOptions(
   return {
     ...centered,
     frame: false,
+    transparent: true,
     alwaysOnTop: true,
     skipTaskbar: true,
     resizable: false,
@@ -140,8 +146,48 @@ export function buildSpotlightWindowOptions(
     minimizable: false,
     maximizable: false,
     fullscreenable: false,
+    hasShadow: false,
+    roundedCorners: false,
+    acceptFirstMouse: true,
     show: false,
-    backgroundColor: getSurfaceBackgroundColor(isDark),
+    backgroundColor: '#00000000',
+  };
+}
+
+export function computeSpotlightBounds(
+  area: DisplayWorkArea,
+  opts: { cursorFollow: boolean; cursor?: { x: number; y: number } },
+): { x: number; y: number; width: number; height: number } {
+  const base = computeCenteredWindowBounds(SPOTLIGHT_WINDOW_WIDTH, SPOTLIGHT_WINDOW_HEIGHT, area);
+  if (!opts.cursorFollow || !opts.cursor) {
+    return base;
+  }
+  const minX = area.x + 8;
+  const maxX = area.x + Math.max(8, area.width - base.width - 8);
+  const minY = area.y + 8;
+  const maxY = area.y + Math.max(8, area.height - base.height - 8);
+  const rawX = Math.round(opts.cursor.x - base.width / 2);
+  const rawY = Math.round(opts.cursor.y + 12 - SPOTLIGHT_CARD_TOP_OFFSET);
+  return {
+    x: Math.max(minX, Math.min(maxX, rawX)),
+    y: Math.max(minY, Math.min(maxY, rawY)),
+    width: base.width,
+    height: base.height,
+  };
+}
+
+export function clampSpotlightDragPosition(
+  rawX: number,
+  rawY: number,
+  width: number,
+  height: number,
+  area: DisplayWorkArea,
+): { x: number; y: number } {
+  const maxX = area.x + Math.max(0, area.width - width);
+  const maxY = Math.max(area.y, area.y + area.height - Math.min(height, 180));
+  return {
+    x: Math.round(Math.max(area.x, Math.min(maxX, rawX))),
+    y: Math.round(Math.max(area.y, Math.min(maxY, rawY))),
   };
 }
 

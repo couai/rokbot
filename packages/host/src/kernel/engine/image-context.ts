@@ -35,7 +35,10 @@ export interface ImageDimensions {
 }
 
 export function isCuaToolName(toolName: string): boolean {
-  return typeof toolName === 'string' && /(?:^|[-_])cua_/i.test(toolName);
+  return (
+    typeof toolName === 'string' &&
+    (/(?:^|[-_])cua_/i.test(toolName) || /^computer_(?:observe|zoom|act|screenshot)\b/i.test(toolName))
+  );
 }
 
 export function isHighResUiToolName(toolName: string): boolean {

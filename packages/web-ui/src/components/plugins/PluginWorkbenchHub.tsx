@@ -5,6 +5,7 @@ import {
   Globe,
   Loader2,
   Monitor,
+  PictureInPicture2,
   RefreshCw,
   Terminal,
   X,
@@ -14,7 +15,7 @@ import { CodingWorkbenchView } from '@/components/coding-workbench';
 import { bi, type Lang } from '@/lib/i18n';
 import { useSessionStore } from '@/stores/session-store';
 import { useUiStore } from '@/stores/ui-store';
-import { isMacDesktopFrameless, isWindowsDesktopOverlay } from '@/transport/desktop-bridge';
+import { getDesktopBridge, isMacDesktopFrameless, isWindowsDesktopOverlay } from '@/transport/desktop-bridge';
 import {
   api,
   type AgyLanPortItem,
@@ -372,7 +373,16 @@ const WorkbenchPortsGridPane: React.FC<PortsGridPaneProps> = ({
   );
 };
 
-export const PluginWorkbenchHub: React.FC = () => {
+export interface PluginWorkbenchHubProps {
+  standaloneTabId?: string;
+  initialMachineId?: string;
+}
+
+export const PluginWorkbenchHub: React.FC<PluginWorkbenchHubProps> = ({
+  standaloneTabId,
+  initialMachineId,
+}) => {
+  const isStandalone = Boolean(standaloneTabId);
   const lang = useSessionStore((s) => s.lang);
   const appearance = useSessionStore((s) => s.appearance);
   const workspaceMode = useUiStore((s) => s.workspaceMode);
@@ -400,9 +410,10 @@ export const PluginWorkbenchHub: React.FC = () => {
   }, [runtime?.workbenchTabs]);
 
   const effectiveActiveTabId = useMemo(() => {
+    if (standaloneTabId) return standaloneTabId;
     if (activeTabId && tabs.some((t) => t.id === activeTabId)) return activeTabId;
     return tabs[0]?.id ?? '';
-  }, [activeTabId, tabs]);
+  }, [standaloneTabId, activeTabId, tabs]);
 
   const activeTab = useMemo(
     () => tabs.find((t) => t.id === effectiveActiveTabId) ?? tabs[0],
@@ -411,17 +422,20 @@ export const PluginWorkbenchHub: React.FC = () => {
 
   // Snap activeTabId to first available tab if the current tab was disabled/uninstalled
   useEffect(() => {
-    if (workspaceMode !== 'workbench') return;
+    if (isStandalone || workspaceMode !== 'workbench') return;
     if (tabs.length === 0) return;
     if (!activeTabId || !tabs.some((t) => t.id === activeTabId)) {
       openWorkbenchTab(tabs[0]!.id);
     }
-  }, [activeTabId, openWorkbenchTab, tabs, workspaceMode]);
+  }, [isStandalone, activeTabId, openWorkbenchTab, tabs, workspaceMode]);
 
-  const hasAgyTab = useMemo(() => tabs.some((t) => t.pluginId === 'agy-remote'), [tabs]);
+  const hasAgyTab = useMemo(
+    () => standaloneTabId === 'agy-remote' || tabs.some((t) => t.pluginId === 'agy-remote'),
+    [standaloneTabId, tabs],
+  );
 
   useEffect(() => {
-    if (workspaceMode !== 'workbench' || !hasAgyTab) {
+    if ((!isStandalone && workspaceMode !== 'workbench') || !hasAgyTab) {
       if (!hasAgyTab) {
         setMachines([]);
         setMachinesLoaded(false);
@@ -434,7 +448,7 @@ export const PluginWorkbenchHub: React.FC = () => {
       .then((list) => {
         if (cancelled) return;
         setMachines(list);
-        const paramMachine = workbenchParams[effectiveActiveTabId]?.machineId;
+        const paramMachine = initialMachineId || workbenchParams[effectiveActiveTabId]?.machineId;
         if (paramMachine && paramMachine !== lastParamMachineRef.current) {
           lastParamMachineRef.current = paramMachine;
           setSelectedMachineId(paramMachine);
@@ -448,7 +462,7 @@ export const PluginWorkbenchHub: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [effectiveActiveTabId, hasAgyTab, workbenchParams, workspaceMode]);
+  }, [isStandalone, initialMachineId, effectiveActiveTabId, hasAgyTab, workbenchParams, workspaceMode]);
 
   const activeMachine = useMemo(
     () => machines.find((m) => m.machineId === selectedMachineId) ?? machines[0] ?? null,
@@ -534,16 +548,21 @@ export const PluginWorkbenchHub: React.FC = () => {
     }
   };
 
-  const isVisible = workspaceMode === 'workbench';
-  const hasAnyMounted = (mountedTabs.length > 0 && tabs.length > 0) || isVisible;
+  const isVisible = isStandalone || workspaceMode === 'workbench';
+  const hasAnyMounted = isStandalone || (mountedTabs.length > 0 && tabs.length > 0) || isVisible;
   if (!hasAnyMounted) return null;
 
   const mountedSet = new Set(mountedTabs.filter((id) => tabs.some((t) => t.id === id)));
   if (isVisible && effectiveActiveTabId) mountedSet.add(effectiveActiveTabId);
 
-  const showAgyControls = activeTab?.pluginId === 'agy-remote';
-  const headerPaddingClass = `${sidebarCollapsed && isMacDesktopFrameless() ? 'pl-[78px]' : 'pl-3'} ${
-    isWindowsDesktopOverlay() ? 'pr-[152px]' : 'pr-3'
+  const showAgyControls = activeTab?.pluginId === 'agy-remote' || standaloneTabId === 'agy-remote';
+  const fallbackCodingStandalone =
+    standaloneTabId === 'coding-workbench' && !tabs.some((t) => t.id === 'coding-workbench');
+  const fallbackAgyStandalone =
+    standaloneTabId === 'agy-remote' && !tabs.some((t) => t.id === 'agy-remote');
+  const desktopPopoutFn = getDesktopBridge()?.window?.openWorkbenchPopout;
+  const headerPaddingClass = `${!isStandalone && sidebarCollapsed && isMacDesktopFrameless() ? 'pl-[78px]' : 'pl-3'} ${
+    !isStandalone && isWindowsDesktopOverlay() ? 'pr-[152px]' : 'pr-3'
   }`;
 
   return (
@@ -555,6 +574,7 @@ export const PluginWorkbenchHub: React.FC = () => {
       }`}
     >
       {/* Persistent workbench header */}
+      {!isStandalone && (
       <header
         data-testid="workbench-header"
         className={`rok-titlebar-drag h-12 ${headerPaddingClass} border-b border-[var(--rok-border-subtle)] bg-[var(--rok-bg-card)]/90 flex items-center justify-between gap-2 shrink-0`}
@@ -635,6 +655,27 @@ export const PluginWorkbenchHub: React.FC = () => {
               <ExternalLink className="w-3.5 h-3.5" />
             </button>
           )}
+          {activeTab && desktopPopoutFn && (
+            <button
+              type="button"
+              data-testid="workbench-popout-btn"
+              onClick={() => {
+                void desktopPopoutFn(activeTab.id, {
+                  title: tI18n(activeTab.title, lang),
+                  alwaysOnTop: true,
+                  machineId: selectedMachineId || undefined,
+                }).then((ok) => {
+                  if (ok) closeWorkbench();
+                });
+              }}
+              aria-label={bi('弹出为桌面悬浮窗', 'Detach as floating window', lang)}
+              title={bi('弹出为桌面悬浮窗（脱离 RokBot 置顶使用）', 'Detach as floating window', lang)}
+              className="h-8 px-2.5 rounded-full border border-[var(--rok-border)] bg-[var(--rok-bg-paper)] hover:bg-[var(--rok-bg-surface-2)] text-[12px] font-medium inline-flex items-center gap-1 text-[var(--rok-text-secondary)] hover:text-[var(--rok-text-primary)] cursor-pointer transition"
+            >
+              <PictureInPicture2 className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">{bi('悬浮窗', 'Float', lang)}</span>
+            </button>
+          )}
           <button
             type="button"
             data-testid="workbench-close-btn"
@@ -648,10 +689,34 @@ export const PluginWorkbenchHub: React.FC = () => {
           </button>
         </div>
       </header>
+      )}
 
       {/* Keep-alive tab content */}
       <div className="flex-1 min-h-0 relative overflow-hidden">
-        {tabs.length === 0 && isVisible && (
+        {fallbackCodingStandalone && (
+          <div data-testid="workbench-pane-coding-standalone" className="w-full h-full overflow-hidden p-3 sm:p-4 bg-[var(--rok-bg-paper)]">
+            <CodingWorkbenchView />
+          </div>
+        )}
+        {fallbackAgyStandalone && (
+          <WorkbenchIframePane
+            tab={{
+              id: 'agy-remote',
+              pluginId: 'agy-remote',
+              title: { zh: 'Antigravity 远程', en: 'Antigravity Remote' },
+              icon: 'globe',
+              renderMode: 'iframe',
+              uiPath: '/plugins/agy-remote/',
+              order: 10,
+            }}
+            active={true}
+            machineId={selectedMachineId || initialMachineId}
+            appearance={appearance}
+            lang={lang}
+            reloadNonce={reloadCounter['agy-remote'] ?? 0}
+          />
+        )}
+        {tabs.length === 0 && isVisible && !fallbackCodingStandalone && !fallbackAgyStandalone && (
           <div
             data-testid="workbench-empty-state"
             className="w-full h-full flex items-center justify-center p-6 bg-[var(--rok-bg-paper)]"

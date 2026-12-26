@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Changelog · RokBot</title>
-  <meta name="description" content="Release history for native RokBot covering Android v0.1.53, iOS v0.1.41, Desktop/Web v0.1.12, v0.1.11, v0.1.10, and Host v0.1.6." />
+  <meta name="description" content="Release history for native RokBot covering the Dec 27 desktop UX alignment, Desktop/Web v0.1.31, Host v0.1.24, Android v0.1.67, iOS v0.1.54, and earlier releases." />
   <link rel="canonical" href="https://rokbot.cosfoc.com/en/changelog/" />
   <link rel="alternate" hreflang="zh-CN" href="https://rokbot.cosfoc.com/changelog/" />
   <link rel="alternate" hreflang="en" href="https://rokbot.cosfoc.com/en/changelog/" />
@@ -38,6 +38,30 @@
         <p>Release timeline for native RokBot across Android, iOS, Desktop, Web, and Host.</p>
       </div>
       <div class="cl-list">
+        <article class="cl-card">
+          <div class="cl-head">
+            <span class="cl-ver">Desktop UX Alignment, Live Screen-Vision Voice &amp; Productivity Overhaul (<code>main</code>)</span>
+            <span class="cl-date">2026-12-27</span>
+          </div>
+          <ul>
+            <li><strong>Point &amp; Chat &amp; Floating Desktop Bot</strong>: Added transparent click-through floating Bot (0-offset right-click searchable menu); promoted <strong>Desktop Quick Access</strong> to a top-level settings panel with separate shortcut vs. floating-button auto-pick toggles, hold-key pick trigger, and capture of RokBot's own windows; compact 500px Spotlight reuses the formal chat/composer/voice UI with searchable Bot picker and interactive zoom lightbox.</li>
+            <li><strong>Live Screen-Vision Voice &amp; CallBar</strong>: Added live screen vision during voice calls, in-call task cancellation, auto-redial, and mic stall diagnostics; click-through top CallBar preserves multi-turn transcripts; iOS MP3 TTS routed through <code>AVAudioEngine</code> for hardware AEC.</li>
+            <li><strong>Native CUA v2, Shared Browser &amp; Canvas Annotations</strong>: Added <code>cua_batch</code> batched local automation, live stop card, and clean transparent floating approvals; added Shared Browser local-to-cloud login sync and stealth upgrades; added Canvas region/text-selection pin annotations rendered as rich feedback cards with spatial mini-maps.</li>
+            <li><strong>Detached Workbenches &amp; Cross-Platform Polish</strong>: Coding Workbench and <code>agy-remote</code> now pop out as always-on-top floating windows; shipped 7-mode visual routine scheduler across all 6 platforms, <code>Cmd/Ctrl+L</code> quote composer, FTS5 message/media search, fuzzy Settings search, Webhook headers UI, and OAuth 2.1 DCR in-chat auth cards.</li>
+          </ul>
+        </article>
+        <article class="cl-card">
+          <div class="cl-head">
+            <span class="cl-ver">Desktop / Web v0.1.31 · Host v0.1.24 · Android v0.1.67 · iOS v0.1.54</span>
+            <span class="cl-date">2026-12-26</span>
+          </div>
+          <ul>
+            <li>Completed multi-tenant permission &amp; privacy isolation overhaul (strict data-plane vs. control-plane split, removed admin cross-tenant Bot inspection, fail-closed auth, and SSRF/MCP/plugin/CUA/Canvas/Box isolation).</li>
+            <li>Removed the 25MB chat upload limit with streaming disk commit and Box streaming sync; added mobile video pinch-to-zoom, pan, and double-tap reset across Android, iOS, and mobile Web.</li>
+            <li>Live dynamic prompt and toolset adaptation across all 4 deployment modes (<code>local</code> / <code>host</code> / <code>remote</code> / <code>none</code>), plus Linux AppImage / <code>.deb</code> in-app auto-update.</li>
+            <li>Shipped zero-clone <code>npx rokbot</code> full-screen TUI, Instabox 30-minute idle auto-suspend, and updated license to <code>AGPL-3.0-or-later + No Claude</code>.</li>
+          </ul>
+        </article>
         <article class="cl-card">
           <div class="cl-head">
             <span class="cl-ver">Desktop / Web v0.1.22 · Host v0.1.13 · Android v0.1.61 · iOS v0.1.49</span>

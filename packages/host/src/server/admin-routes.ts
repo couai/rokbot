@@ -78,6 +78,19 @@ import {
   synthesizeSpeechDirect,
   transcribeAudioDirect,
 } from './external-services.js';
+import {
+  MEDIA_SECTION_KEYS,
+  type MediaSectionKey,
+  deriveMediaEndpointForProvider,
+  detectMediaProviderKind,
+  getOriginOrCleanBase,
+  mergeMediaSection,
+  normalizeMediaConfig,
+  redactMediaConfig,
+  resolveAllAdminMediaSectionsLive,
+  resolveConnectionForTest,
+  resolveMediaSectionFromModelProvider,
+} from './admin-media-config.js';
 import { resolveActiveProviderCredentials } from '../kernel/router.js';
 import type { AttachmentService } from './attachments.js';
 import {
@@ -399,202 +412,29 @@ function upsertProactiveBotRow(db: HostDatabase, agentId: string, patch: Record<
   return readProactiveBotRow(db, agentId);
 }
 
-const MEDIA_SECTION_KEYS = ['realtimeVoice', 'stt', 'tts', 'imageGen', 'videoGen', 'webSearch'] as const;
-type MediaSectionKey = (typeof MEDIA_SECTION_KEYS)[number];
-
-const DEFAULT_MEDIA_CONFIG: Record<MediaSectionKey, Record<string, unknown>> = {
-  realtimeVoice: {
-    enabled: true,
-    provider: 'openai',
-    url: '',
-    baseUrl: '',
-    endpoint: '',
-    apiKey: '',
-    model: 'gpt-4o-realtime-preview',
-    voice: 'alloy',
-  },
-  stt: {
-    enabled: true,
-    provider: 'host-native',
-    baseUrl: '',
-    endpoint: '',
-    apiKey: '',
-    model: 'whisper-1',
-    language: 'auto',
-  },
-  tts: {
-    enabled: true,
-    provider: 'host-native',
-    baseUrl: '',
-    endpoint: '',
-    apiKey: '',
-    model: 'tts-1',
-    voice: 'alloy',
-    speed: 1.0,
-  },
-  imageGen: {
-    enabled: true,
-    provider: 'demo',
-    baseUrl: '',
-    endpoint: '',
-    apiKey: '',
-    model: 'gpt-image-1',
-    size: '1024x1024',
-  },
-  videoGen: {
-    enabled: false,
-    provider: 'openrouter',
-    baseUrl: '',
-    endpoint: '',
-    apiKey: '',
-    model: 'bytedance/seedance-2.6-flash',
-    resolution: '720p',
-    aspectRatio: '16:9',
-    duration: 5,
-    generateAudio: true,
-  },
-  webSearch: {
-    enabled: true,
-    provider: 'duckduckgo',
-    baseUrl: '',
-    endpoint: '',
-    apiKey: '',
-    maxResults: 5,
-  },
-};
-
-function detectMediaProviderKind(
-  baseUrl: string,
-  oauthProviderId?: string,
-  providerId?: string,
-): string {
-  const base = (baseUrl || '').toLowerCase();
-  const oid = (oauthProviderId || '').toLowerCase();
-  const pid = (providerId || '').toLowerCase();
-  if (oid === 'openai-codex' || base.includes('chatgpt.com/backend-api/codex')) return 'openai-codex';
-  if (base.includes('openrouter.ai') || pid.includes('openrouter')) return 'openrouter';
-  if (base.includes('fish.audio') || pid.includes('fish-audio') || pid.includes('fishaudio')) return 'fish';
-  if (base.includes('elevenlabs.io') || pid.includes('elevenlabs')) return 'elevenlabs';
-  if (base.includes('deepgram.com') || pid.includes('deepgram')) return 'deepgram';
-  if (base.includes('fal.run') || base.includes('fal.ai') || pid.includes('fal-ai')) return 'fal';
-  if (base.includes('replicate.com') || pid.includes('replicate')) return 'replicate';
-  if (base.includes('groq.com') || pid.includes('groq')) return 'groq';
-  return 'openai';
-}
-
-function getOriginOrCleanBase(cleanBase: string): string {
-  try {
-    return new URL(cleanBase).origin;
-  } catch {
-    return cleanBase.replace(/\/v1$/i, '');
-  }
-}
-
-function deriveMediaEndpointForProvider(
-  kind: MediaSectionKey,
-  providerKind: string,
-  cleanBase: string,
-): { baseUrl: string; endpoint: string; url?: string } {
-  const origin = getOriginOrCleanBase(cleanBase);
-  if (kind === 'tts') {
-    if (/\/(tts|audio\/speech|text-to-speech)$/i.test(cleanBase)) {
-      return { baseUrl: cleanBase, endpoint: cleanBase };
+function syncBoundMediaFromModelConfig(db: HostDatabase): void {
+  const raw = db.getJsonScope<Record<string, unknown>>('media_config', {});
+  const hasBoundProvider = MEDIA_SECTION_KEYS.some((key) => {
+    if (key === 'webSearch') return false;
+    const sec = raw[key];
+    if (!sec || typeof sec !== 'object' || Array.isArray(sec)) return false;
+    const rec = sec as Record<string, unknown>;
+    if (typeof rec.providerId === 'string' && rec.providerId.trim()) return true;
+    if (Array.isArray(rec.connections)) {
+      return rec.connections.some(
+        (c) => Boolean(c && typeof c === 'object' && typeof (c as Record<string, unknown>).providerId === 'string' && ((c as Record<string, unknown>).providerId as string).trim()),
+      );
     }
-    if (providerKind === 'fish') return { baseUrl: cleanBase, endpoint: `${origin}/v1/tts` };
-    if (providerKind === 'elevenlabs') return { baseUrl: cleanBase, endpoint: `${cleanBase}/text-to-speech` };
-    return { baseUrl: cleanBase, endpoint: `${cleanBase}/audio/speech` };
+    return false;
+  });
+  if (!hasBoundProvider) {
+    clearExternalServiceConfigCache();
+    return;
   }
-  if (kind === 'stt') {
-    if (/\/(transcriptions|asr|listen|transcribe)$/i.test(cleanBase)) {
-      return { baseUrl: cleanBase, endpoint: cleanBase };
-    }
-    if (providerKind === 'fish') return { baseUrl: cleanBase, endpoint: `${origin}/v1/asr` };
-    if (providerKind === 'openai-codex') {
-      return { baseUrl: cleanBase, endpoint: 'https://chatgpt.com/backend-api/transcribe' };
-    }
-    if (providerKind === 'deepgram') return { baseUrl: cleanBase, endpoint: `${cleanBase}/listen` };
-    return { baseUrl: cleanBase, endpoint: `${cleanBase}/audio/transcriptions` };
-  }
-  if (kind === 'imageGen') {
-    if (/\/(images\/generations|responses|chat\/completions)$/i.test(cleanBase)) {
-      return { baseUrl: cleanBase, endpoint: cleanBase };
-    }
-    if (providerKind === 'openrouter') return { baseUrl: cleanBase, endpoint: `${cleanBase}/chat/completions` };
-    if (providerKind === 'openai-codex') return { baseUrl: cleanBase, endpoint: `${cleanBase}/responses` };
-    if (providerKind === 'fal') return { baseUrl: cleanBase, endpoint: cleanBase };
-    return { baseUrl: cleanBase, endpoint: `${cleanBase}/images/generations` };
-  }
-  if (kind === 'videoGen') {
-    if (/\/videos$/i.test(cleanBase)) {
-      return { baseUrl: cleanBase, endpoint: cleanBase };
-    }
-    return { baseUrl: cleanBase, endpoint: `${cleanBase}/videos` };
-  }
-  if (kind === 'realtimeVoice') {
-    const wsBase = cleanBase.replace(/^https:\/\//i, 'wss://').replace(/^http:\/\//i, 'ws://');
-    const wsUrl = wsBase.endsWith('/realtime') ? wsBase : `${wsBase}/realtime`;
-    return { baseUrl: wsUrl, endpoint: wsUrl, url: wsUrl };
-  }
-  return { baseUrl: cleanBase, endpoint: cleanBase };
-}
-
-function resolveMediaSectionFromModelProvider(
-  db: HostDatabase,
-  kind: MediaSectionKey,
-  existingSec: Record<string, unknown>,
-  incomingSec: Record<string, unknown>,
-): Record<string, unknown> {
-  const merged = mergeMediaSection(existingSec, incomingSec);
-  if (kind === 'webSearch') return merged;
-
-  const hasProviderIdProp = Object.prototype.hasOwnProperty.call(incomingSec, 'providerId');
-  const rawProvId = hasProviderIdProp
-    ? (typeof incomingSec.providerId === 'string' ? incomingSec.providerId.trim() : '')
-    : (typeof merged.providerId === 'string' ? merged.providerId.trim() : '');
-
-  if (hasProviderIdProp && !rawProvId) {
-    delete merged.providerId;
-    delete merged.providerName;
-    delete merged.oauthAccountId;
-    return merged;
-  }
-
-  if (!rawProvId) return merged;
-  const prov = db.getModelConfigRow().config.providers.find((p) => p.id === rawProvId);
-  if (!prov) return merged;
-
-  const cleanBase = prov.baseUrl.replace(/\/+$/, '');
-  const providerKind = detectMediaProviderKind(cleanBase, prov.oauthProviderId, prov.id);
-  const derived = deriveMediaEndpointForProvider(kind, providerKind, cleanBase);
-  const explicitBaseOverride =
-    typeof incomingSec.baseUrl === 'string' && incomingSec.baseUrl.trim() && incomingSec.baseUrl.trim() !== String(existingSec.baseUrl || '').trim();
-  const explicitEpOverride =
-    typeof incomingSec.endpoint === 'string' && incomingSec.endpoint.trim() && incomingSec.endpoint.trim() !== String(existingSec.endpoint || '').trim();
-
-  merged.providerId = prov.id;
-  merged.providerName = prov.name;
-  merged.provider = providerKind;
-  if (!explicitBaseOverride || hasProviderIdProp) {
-    merged.baseUrl = derived.baseUrl;
-    if (derived.url) merged.url = derived.url;
-  }
-  if (!explicitEpOverride || hasProviderIdProp) {
-    merged.endpoint = derived.endpoint;
-  }
-  if (prov.authType === 'oauth' && prov.oauthAccountId) {
-    merged.oauthAccountId = prov.oauthAccountId;
-    delete merged.apiKey;
-  } else {
-    merged.oauthAccountId = '';
-    const activeKey = resolveActiveProviderCredentials(prov).apiKey;
-    if (activeKey && !incomingSec.apiKey) {
-      merged.apiKey = activeKey;
-    }
-  }
-  if (kind === 'tts' && providerKind === 'fish' && typeof merged.voice === 'string' && merged.voice.trim()) {
-    merged.referenceId = merged.voice.trim();
-  }
-  return merged;
+  const next = { ...resolveAllAdminMediaSectionsLive(db), updatedAtMs: Date.now() };
+  db.setJsonScope('media_config', next);
+  syncMediaFilesFromAdminConfig(db.dataDir, next);
+  clearExternalServiceConfigCache();
 }
 
 function syncMediaFilesFromAdminConfig(dataDir: string, next: Record<string, unknown>): void {
@@ -609,23 +449,40 @@ function syncMediaFilesFromAdminConfig(dataDir: string, next: Record<string, unk
     }
   };
 
+  const getSectionConns = (sec: Record<string, unknown>): Array<Record<string, unknown>> => {
+    if (Array.isArray(sec.connections) && sec.connections.length > 0) {
+      return sec.connections.filter((c): c is Record<string, unknown> => Boolean(c && typeof c === 'object' && !Array.isArray(c)));
+    }
+    return [sec];
+  };
+
   const sttCfg = next.stt && typeof next.stt === 'object' ? (next.stt as Record<string, unknown>) : null;
   if (
     sttCfg &&
     (typeof sttCfg.endpoint === 'string' ||
       typeof sttCfg.baseUrl === 'string' ||
       typeof sttCfg.model === 'string' ||
-      typeof sttCfg.oauthAccountId === 'string')
+      typeof sttCfg.oauthAccountId === 'string' ||
+      Array.isArray(sttCfg.connections))
   ) {
     syncJsonFile('speech.json', (obj) => {
       if (typeof sttCfg.enabled === 'boolean') obj.enabled = sttCfg.enabled;
       if (typeof sttCfg.provider === 'string') obj.provider = sttCfg.provider;
-      if (typeof sttCfg.providerId === 'string' && sttCfg.providerId.trim()) obj.providerId = sttCfg.providerId;
+      if (typeof sttCfg.providerId === 'string' && sttCfg.providerId.trim()) {
+        obj.providerId = sttCfg.providerId.trim();
+      } else {
+        delete obj.providerId;
+      }
       if (typeof sttCfg.oauthAccountId === 'string' && sttCfg.oauthAccountId.trim()) {
         obj.oauthAccountId = sttCfg.oauthAccountId.trim();
         delete obj.apiKey;
-      } else if (sttCfg.oauthAccountId === '') {
+      } else {
         delete obj.oauthAccountId;
+        if (typeof sttCfg.apiKey === 'string' && sttCfg.apiKey.trim()) {
+          obj.apiKey = sttCfg.apiKey.trim();
+        } else {
+          delete obj.apiKey;
+        }
       }
       if (typeof sttCfg.model === 'string') obj.model = sttCfg.model;
       if (typeof sttCfg.language === 'string') obj.language = sttCfg.language;
@@ -634,7 +491,33 @@ function syncMediaFilesFromAdminConfig(dataDir: string, next: Record<string, unk
         (typeof sttCfg.baseUrl === 'string' && sttCfg.baseUrl.trim()) ||
         '';
       if (sttEp) obj.endpoint = sttEp;
-      if (typeof sttCfg.apiKey === 'string' && sttCfg.apiKey.trim()) obj.apiKey = sttCfg.apiKey.trim();
+      else delete obj.endpoint;
+
+      const sttFallbacks = getSectionConns(sttCfg)
+        .slice(1)
+        .filter((c) => c.enabled !== false)
+        .map((c) => {
+          const ep =
+            (typeof c.endpoint === 'string' && c.endpoint.trim()) ||
+            (typeof c.baseUrl === 'string' && c.baseUrl.trim()) ||
+            '';
+          if (!ep && !c.oauthAccountId && !c.providerId) return null;
+          const fb: Record<string, unknown> = { enabled: true };
+          if (typeof c.provider === 'string' && c.provider.trim()) fb.provider = c.provider.trim();
+          if (typeof c.providerId === 'string' && c.providerId.trim()) fb.providerId = c.providerId.trim();
+          if (typeof c.oauthAccountId === 'string' && c.oauthAccountId.trim()) {
+            fb.oauthAccountId = c.oauthAccountId.trim();
+          } else if (typeof c.apiKey === 'string' && c.apiKey.trim()) {
+            fb.apiKey = c.apiKey.trim();
+          }
+          if (ep) fb.endpoint = ep;
+          if (typeof c.model === 'string' && c.model.trim()) fb.model = c.model.trim();
+          if (typeof c.language === 'string' && c.language.trim()) fb.language = c.language.trim();
+          return fb;
+        })
+        .filter((x): x is Record<string, unknown> => x !== null);
+      if (sttFallbacks.length > 0) obj.fallbacks = sttFallbacks;
+      else delete obj.fallbacks;
     });
   }
 
@@ -650,12 +533,21 @@ function syncMediaFilesFromAdminConfig(dataDir: string, next: Record<string, unk
       if (ttsCfg) {
         if (typeof ttsCfg.enabled === 'boolean') ttsObj.enabled = ttsCfg.enabled;
         if (typeof ttsCfg.provider === 'string') ttsObj.provider = ttsCfg.provider;
-        if (typeof ttsCfg.providerId === 'string' && ttsCfg.providerId.trim()) ttsObj.providerId = ttsCfg.providerId;
+        if (typeof ttsCfg.providerId === 'string' && ttsCfg.providerId.trim()) {
+          ttsObj.providerId = ttsCfg.providerId.trim();
+        } else {
+          delete ttsObj.providerId;
+        }
         if (typeof ttsCfg.oauthAccountId === 'string' && ttsCfg.oauthAccountId.trim()) {
           ttsObj.oauthAccountId = ttsCfg.oauthAccountId.trim();
           delete ttsObj.apiKey;
-        } else if (ttsCfg.oauthAccountId === '') {
+        } else {
           delete ttsObj.oauthAccountId;
+          if (typeof ttsCfg.apiKey === 'string' && ttsCfg.apiKey.trim()) {
+            ttsObj.apiKey = ttsCfg.apiKey.trim();
+          } else {
+            delete ttsObj.apiKey;
+          }
         }
         if (typeof ttsCfg.model === 'string') ttsObj.model = ttsCfg.model;
         if (typeof ttsCfg.voice === 'string') ttsObj.voice = ttsCfg.voice;
@@ -663,6 +555,8 @@ function syncMediaFilesFromAdminConfig(dataDir: string, next: Record<string, unk
           ttsObj.referenceId = ttsCfg.referenceId.trim();
         } else if (ttsCfg.provider === 'fish' && typeof ttsCfg.voice === 'string' && ttsCfg.voice.trim()) {
           ttsObj.referenceId = ttsCfg.voice.trim();
+        } else {
+          delete ttsObj.referenceId;
         }
         if (
           ttsCfg.provider === 'fish' &&
@@ -678,7 +572,7 @@ function syncMediaFilesFromAdminConfig(dataDir: string, next: Record<string, unk
           (typeof ttsCfg.baseUrl === 'string' && ttsCfg.baseUrl.trim()) ||
           '';
         if (ttsEp) ttsObj.endpoint = ttsEp;
-        if (typeof ttsCfg.apiKey === 'string' && ttsCfg.apiKey.trim()) ttsObj.apiKey = ttsCfg.apiKey.trim();
+        else delete ttsObj.endpoint;
         if (Array.isArray(ttsCfg.voiceCandidates) && ttsCfg.voiceCandidates.length > 0) {
           const cleanCandidates = ttsCfg.voiceCandidates
             .filter((c): c is Record<string, unknown> => Boolean(c && typeof c === 'object'))
@@ -706,6 +600,39 @@ function syncMediaFilesFromAdminConfig(dataDir: string, next: Record<string, unk
             obj.selection = { enabled: true, candidates: cleanCandidates };
           }
         }
+
+        const ttsFallbacks = getSectionConns(ttsCfg)
+          .slice(1)
+          .filter((c) => c.enabled !== false)
+          .map((c) => {
+            const ep =
+              (typeof c.endpoint === 'string' && c.endpoint.trim()) ||
+              (typeof c.baseUrl === 'string' && c.baseUrl.trim()) ||
+              '';
+            if (!ep && !c.oauthAccountId && !c.providerId) return null;
+            const prov = String(c.provider || 'openai').trim().toLowerCase();
+            let refId = typeof c.referenceId === 'string' ? c.referenceId.trim() : '';
+            let voice = typeof c.voice === 'string' ? c.voice.trim() : '';
+            if (prov === 'fish') {
+              if (!refId && voice && voice !== 'alloy') refId = voice;
+              if (refId && (voice === 'alloy' || voice === refId)) voice = '';
+            }
+            const fb: Record<string, unknown> = { enabled: true, provider: prov, voice };
+            if (typeof c.providerId === 'string' && c.providerId.trim()) fb.providerId = c.providerId.trim();
+            if (typeof c.oauthAccountId === 'string' && c.oauthAccountId.trim()) {
+              fb.oauthAccountId = c.oauthAccountId.trim();
+            } else if (typeof c.apiKey === 'string' && c.apiKey.trim()) {
+              fb.apiKey = c.apiKey.trim();
+            }
+            if (ep) fb.endpoint = ep;
+            if (typeof c.model === 'string' && c.model.trim()) fb.model = c.model.trim();
+            if (refId) fb.referenceId = refId;
+            if (typeof c.speed === 'number' && Number.isFinite(c.speed)) fb.speed = c.speed;
+            return fb;
+          })
+          .filter((x): x is Record<string, unknown> => x !== null);
+        if (ttsFallbacks.length > 0) obj.ttsFallbacks = ttsFallbacks;
+        else delete obj.ttsFallbacks;
       }
       obj.tts = ttsObj;
     });
@@ -713,115 +640,138 @@ function syncMediaFilesFromAdminConfig(dataDir: string, next: Record<string, unk
 
   const imgCfg =
     next.imageGen && typeof next.imageGen === 'object' ? (next.imageGen as Record<string, unknown>) : null;
-  if (imgCfg && typeof imgCfg.model === 'string' && imgCfg.model.trim()) {
-    const imgBase =
-      (typeof imgCfg.baseUrl === 'string' && imgCfg.baseUrl.trim()) ||
-      (typeof imgCfg.endpoint === 'string' && imgCfg.endpoint.trim().replace(/\/(images\/generations|responses)\/?$/i, '')) ||
-      '';
-    const isOpenRouterImg =
-      imgCfg.provider === 'openrouter' || imgBase.toLowerCase().includes('openrouter.ai');
-    const isCodexImg =
-      imgCfg.provider === 'openai-codex' || imgBase.toLowerCase().includes('chatgpt.com/backend-api/codex');
-    const oauthAcctId = typeof imgCfg.oauthAccountId === 'string' ? imgCfg.oauthAccountId.trim() : '';
-    const apiKey = typeof imgCfg.apiKey === 'string' ? imgCfg.apiKey.trim() : '';
-    if (imgBase || oauthAcctId) {
-      const mediaProvId =
-        (typeof imgCfg.providerId === 'string' && imgCfg.providerId.trim()) ||
+  if (imgCfg) {
+    const imgConns = getSectionConns(imgCfg);
+    const imgProvEntries: Array<Record<string, unknown>> = [];
+    const imgModelEntries: Array<Record<string, unknown>> = [];
+    for (let i = 0; i < imgConns.length; i++) {
+      const c = imgConns[i]!;
+      if (c.enabled === false) continue;
+      const modelName = typeof c.model === 'string' ? c.model.trim() : '';
+      const imgBase =
+        (typeof c.baseUrl === 'string' && c.baseUrl.trim()) ||
+        (typeof c.endpoint === 'string' && c.endpoint.trim().replace(/\/(images\/generations|responses)\/?$/i, '')) ||
+        '';
+      const isOpenRouterImg = c.provider === 'openrouter' || imgBase.toLowerCase().includes('openrouter.ai');
+      const isCodexImg = c.provider === 'openai-codex' || imgBase.toLowerCase().includes('chatgpt.com/backend-api/codex');
+      const oauthAcctId = typeof c.oauthAccountId === 'string' ? c.oauthAccountId.trim() : '';
+      const apiKey = typeof c.apiKey === 'string' ? c.apiKey.trim() : '';
+      if (!modelName || (!imgBase && !oauthAcctId)) continue;
+      const baseProvId =
+        (typeof c.providerId === 'string' && c.providerId.trim()) ||
         (isCodexImg ? 'prov-oauth-openai-codex' : isOpenRouterImg ? 'prov-openrouter-free' : 'admin-image-default');
-      const mediaModelId = `admin-img:${mediaProvId}:${imgCfg.model.trim()}`;
+      const connKey = typeof c.id === 'string' && c.id.trim() ? c.id.trim() : `img-${i + 1}`;
+      const mediaProvId = i === 0 && imgConns.length === 1 ? baseProvId : `${baseProvId}:${connKey}`;
+      const mediaModelId =
+        i === 0 && imgConns.length === 1
+          ? `admin-img:${baseProvId}:${modelName}`
+          : `admin-img:${connKey}:${modelName}`;
+      imgProvEntries.push({
+        id: mediaProvId,
+        name: typeof c.providerName === 'string' ? c.providerName : String(c.provider || 'OpenAI'),
+        adapter: isOpenRouterImg ? 'openrouter-images' : isCodexImg ? 'chatgpt-codex-images' : 'openai-images',
+        baseUrl: (imgBase.replace(/\/chat\/completions\/?$/i, '') || 'https://chatgpt.com/backend-api/codex').replace(/\/+$/, ''),
+        enabled: imgCfg.enabled !== false && c.enabled !== false,
+        ...(oauthAcctId ? { oauthAccountId: oauthAcctId } : {}),
+        ...(apiKey && !oauthAcctId ? { apiKey } : {}),
+      });
+      imgModelEntries.push({
+        id: mediaModelId,
+        providerId: mediaProvId,
+        model: modelName,
+        kind: 'image',
+        enabled: imgCfg.enabled !== false && c.enabled !== false,
+        name: modelName,
+      });
+    }
+    if (imgModelEntries.length > 0) {
+      const provIds = new Set(imgProvEntries.map((p) => String(p.id)));
+      const modelIds = new Set(imgModelEntries.map((m) => String(m.id)));
       syncJsonFile('media.json', (obj) => {
         obj.version = 1;
         const prevProvs = Array.isArray(obj.providers) ? (obj.providers as Array<Record<string, unknown>>) : [];
-        const provEntry: Record<string, unknown> = {
-          id: mediaProvId,
-          name: typeof imgCfg.providerName === 'string' ? imgCfg.providerName : String(imgCfg.provider || 'OpenAI'),
-          adapter: isOpenRouterImg ? 'openrouter-images' : isCodexImg ? 'chatgpt-codex-images' : 'openai-images',
-          baseUrl: (imgBase.replace(/\/chat\/completions\/?$/i, '') || 'https://chatgpt.com/backend-api/codex').replace(/\/+$/, ''),
-          enabled: imgCfg.enabled !== false,
-          ...(oauthAcctId ? { oauthAccountId: oauthAcctId } : {}),
-          ...(apiKey && !oauthAcctId ? { apiKey } : {}),
-        };
-        obj.providers = [...prevProvs.filter((p) => p?.id !== mediaProvId), provEntry];
-
+        obj.providers = [...prevProvs.filter((p) => !provIds.has(String(p?.id || ''))), ...imgProvEntries];
         const prevModels = Array.isArray(obj.models) ? (obj.models as Array<Record<string, unknown>>) : [];
-        const modelEntry: Record<string, unknown> = {
-          id: mediaModelId,
-          providerId: mediaProvId,
-          model: imgCfg.model!.toString().trim(),
-          kind: 'image',
-          enabled: imgCfg.enabled !== false,
-          name: imgCfg.model!.toString().trim(),
-        };
-        obj.models = [...prevModels.filter((m) => m?.id !== mediaModelId), modelEntry];
-
+        obj.models = [...imgModelEntries, ...prevModels.filter((m) => !modelIds.has(String(m?.id || '')))];
         const prevDefaults = obj.defaults && typeof obj.defaults === 'object' ? (obj.defaults as Record<string, unknown>) : {};
-        obj.defaults = { ...prevDefaults, image: mediaModelId };
+        obj.defaults = { ...prevDefaults, image: imgModelEntries[0]!.id };
       });
     }
   }
 
   const vidCfg =
     next.videoGen && typeof next.videoGen === 'object' ? (next.videoGen as Record<string, unknown>) : null;
-  if (vidCfg && typeof vidCfg.model === 'string' && vidCfg.model.trim()) {
-    const vidBase =
-      (typeof vidCfg.baseUrl === 'string' && vidCfg.baseUrl.trim()) ||
-      (typeof vidCfg.endpoint === 'string' && vidCfg.endpoint.trim().replace(/\/videos\/?$/i, '')) ||
-      '';
-    const isOpenRouterVid =
-      vidCfg.provider === 'openrouter' || vidBase.toLowerCase().includes('openrouter.ai');
-    const apiKey = typeof vidCfg.apiKey === 'string' ? vidCfg.apiKey.trim() : '';
-    if (vidBase) {
-      const vidProvId =
-        (typeof vidCfg.providerId === 'string' && vidCfg.providerId.trim()) ||
+  if (vidCfg) {
+    const vidConns = getSectionConns(vidCfg);
+    const vidProvEntries: Array<Record<string, unknown>> = [];
+    const vidModelEntries: Array<Record<string, unknown>> = [];
+    for (let i = 0; i < vidConns.length; i++) {
+      const c = vidConns[i]!;
+      if (c.enabled === false) continue;
+      const modelName = typeof c.model === 'string' ? c.model.trim() : '';
+      const vidBase =
+        (typeof c.baseUrl === 'string' && c.baseUrl.trim()) ||
+        (typeof c.endpoint === 'string' && c.endpoint.trim().replace(/\/videos\/?$/i, '')) ||
+        '';
+      const isOpenRouterVid = c.provider === 'openrouter' || vidBase.toLowerCase().includes('openrouter.ai');
+      const apiKey = typeof c.apiKey === 'string' ? c.apiKey.trim() : '';
+      if (!modelName || !vidBase) continue;
+      const baseProvId =
+        (typeof c.providerId === 'string' && c.providerId.trim()) ||
         (isOpenRouterVid ? 'prov-openrouter-free' : 'admin-video-default');
-      const vidProvKey = `${vidProvId}:video`;
-      const mediaModelId = `admin-vid:${vidProvId}:${vidCfg.model.trim()}`;
+      const connKey = typeof c.id === 'string' && c.id.trim() ? c.id.trim() : `vid-${i + 1}`;
+      const vidProvKey = i === 0 && vidConns.length === 1 ? `${baseProvId}:video` : `${baseProvId}:video:${connKey}`;
+      const mediaModelId =
+        i === 0 && vidConns.length === 1
+          ? `admin-vid:${baseProvId}:${modelName}`
+          : `admin-vid:${connKey}:${modelName}`;
+      vidProvEntries.push({
+        id: vidProvKey,
+        name: typeof c.providerName === 'string' ? c.providerName : String(c.provider || 'OpenRouter'),
+        adapter: isOpenRouterVid ? 'openrouter-videos' : 'openai-videos',
+        baseUrl: vidBase.replace(/\/videos\/?$/i, '').replace(/\/+$/, ''),
+        enabled: vidCfg.enabled !== false && c.enabled !== false,
+        ...(apiKey ? { apiKey } : {}),
+      });
+      vidModelEntries.push({
+        id: mediaModelId,
+        providerId: vidProvKey,
+        model: modelName,
+        kind: 'video',
+        enabled: vidCfg.enabled !== false && c.enabled !== false,
+        name: modelName,
+      });
+    }
+    if (vidModelEntries.length > 0) {
+      const provIds = new Set(vidProvEntries.map((p) => String(p.id)));
+      const modelIds = new Set(vidModelEntries.map((m) => String(m.id)));
       syncJsonFile('media.json', (obj) => {
         obj.version = 1;
         const prevProvs = Array.isArray(obj.providers) ? (obj.providers as Array<Record<string, unknown>>) : [];
-        const provEntry: Record<string, unknown> = {
-          id: vidProvKey,
-          name: typeof vidCfg.providerName === 'string' ? vidCfg.providerName : String(vidCfg.provider || 'OpenRouter'),
-          adapter: isOpenRouterVid ? 'openrouter-videos' : 'openai-videos',
-          baseUrl: vidBase.replace(/\/videos\/?$/i, '').replace(/\/+$/, ''),
-          enabled: vidCfg.enabled !== false,
-          ...(apiKey ? { apiKey } : {}),
-        };
-        obj.providers = [...prevProvs.filter((p) => p?.id !== vidProvKey), provEntry];
-
+        obj.providers = [...prevProvs.filter((p) => !provIds.has(String(p?.id || ''))), ...vidProvEntries];
         const prevModels = Array.isArray(obj.models) ? (obj.models as Array<Record<string, unknown>>) : [];
-        const modelEntry: Record<string, unknown> = {
-          id: mediaModelId,
-          providerId: vidProvKey,
-          model: vidCfg.model!.toString().trim(),
-          kind: 'video',
-          enabled: vidCfg.enabled !== false,
-          name: vidCfg.model!.toString().trim(),
-        };
-        obj.models = [...prevModels.filter((m) => m?.id !== mediaModelId), modelEntry];
-
+        obj.models = [...vidModelEntries, ...prevModels.filter((m) => !modelIds.has(String(m?.id || '')))];
         const prevDefaults = obj.defaults && typeof obj.defaults === 'object' ? (obj.defaults as Record<string, unknown>) : {};
-        obj.defaults = { ...prevDefaults, video: mediaModelId };
+        obj.defaults = { ...prevDefaults, video: vidModelEntries[0]!.id };
       });
     }
   }
 
   const wsCfg =
     next.webSearch && typeof next.webSearch === 'object' ? (next.webSearch as Record<string, unknown>) : null;
-  const wsProvider = wsCfg && typeof wsCfg.provider === 'string' ? wsCfg.provider.trim().toLowerCase() : '';
-  const wsAdapter = wsProvider === 'custom' ? 'http-json' : wsProvider;
-  const SUPPORTED_WEB_SEARCH_ADAPTERS = new Set([
-    'deepseek-tools',
-    'responses-search',
-    'tavily',
-    'brave',
-    'serper',
-    'duckduckgo',
-    'exa',
-    'http-json',
-    'anthropic-tools',
-  ]);
-  if (wsCfg && SUPPORTED_WEB_SEARCH_ADAPTERS.has(wsAdapter)) {
+  if (wsCfg) {
+    const wsConns = getSectionConns(wsCfg);
+    const SUPPORTED_WEB_SEARCH_ADAPTERS = new Set([
+      'deepseek-tools',
+      'responses-search',
+      'tavily',
+      'brave',
+      'serper',
+      'duckduckgo',
+      'exa',
+      'http-json',
+      'anthropic-tools',
+    ]);
     const defaultWsBaseByAdapter: Record<string, string> = {
       'deepseek-tools': 'https://api.deepseek.com',
       tavily: 'https://api.tavily.com',
@@ -830,141 +780,102 @@ function syncMediaFilesFromAdminConfig(dataDir: string, next: Record<string, unk
       duckduckgo: 'https://api.duckduckgo.com',
       exa: 'https://api.exa.ai',
     };
-    const rawWsBase =
-      (typeof wsCfg.baseUrl === 'string' && wsCfg.baseUrl.trim()) ||
-      (typeof wsCfg.endpoint === 'string' && wsCfg.endpoint.trim()) ||
-      defaultWsBaseByAdapter[wsAdapter] ||
-      '';
-    const shouldStripSuffix =
-      wsAdapter === 'deepseek-tools' ||
-      wsAdapter === 'responses-search' ||
-      wsAdapter === 'tavily' ||
-      wsAdapter === 'exa' ||
-      wsAdapter === 'http-json' ||
-      wsAdapter === 'anthropic-tools';
-    const wsBase = shouldStripSuffix
-      ? rawWsBase.replace(/\/(v1\/tools\/search|tools\/search|responses|messages|search)\/?$/i, '').replace(/\/+$/, '')
-      : rawWsBase.replace(/\/+$/, '');
-    const wsNeedsBase = wsAdapter === 'responses-search' || wsAdapter === 'http-json' || wsAdapter === 'anthropic-tools';
-    if (wsBase || !wsNeedsBase) {
-      const wsKey = typeof wsCfg.apiKey === 'string' ? wsCfg.apiKey.trim() : '';
-      const wsModel = typeof wsCfg.model === 'string' ? wsCfg.model.trim() : '';
-      const wsLabelMap: Record<string, string> = {
-        'deepseek-tools': 'DeepSeek',
-        'responses-search': wsModel ? `Responses Search (${wsModel})` : 'Responses Search',
-        tavily: 'Tavily',
-        brave: 'Brave Search',
-        serper: 'Serper',
-        duckduckgo: 'DuckDuckGo',
-        exa: 'Exa',
-        'http-json': 'Custom HTTP JSON Search',
-        'anthropic-tools': 'Anthropic Tools Search',
-      };
-      syncJsonFile('web-services.json', (obj) => {
-        obj.version = 1;
-        const prevProvs = Array.isArray(obj.providers) ? (obj.providers as Array<Record<string, unknown>>) : [];
+    const wsLabelMap: Record<string, string> = {
+      'deepseek-tools': 'DeepSeek',
+      'responses-search': 'Responses Search',
+      tavily: 'Tavily',
+      brave: 'Brave Search',
+      serper: 'Serper',
+      duckduckgo: 'DuckDuckGo',
+      exa: 'Exa',
+      'http-json': 'Custom HTTP JSON Search',
+      'anthropic-tools': 'Anthropic Tools Search',
+    };
+    syncJsonFile('web-services.json', (obj) => {
+      obj.version = 1;
+      const prevProvs = Array.isArray(obj.providers) ? [...(obj.providers as Array<Record<string, unknown>>)] : [];
+      const activeIds: string[] = [];
+      let primaryFetchId: string | undefined;
+      for (let i = 0; i < wsConns.length; i++) {
+        const c = wsConns[i]!;
+        if (c.enabled === false) continue;
+        const wsProvider = typeof c.provider === 'string' ? c.provider.trim().toLowerCase() : '';
+        const wsAdapter = wsProvider === 'custom' ? 'http-json' : wsProvider;
+        if (!SUPPORTED_WEB_SEARCH_ADAPTERS.has(wsAdapter)) continue;
+        const rawWsBase =
+          (typeof c.baseUrl === 'string' && c.baseUrl.trim()) ||
+          (typeof c.endpoint === 'string' && c.endpoint.trim()) ||
+          defaultWsBaseByAdapter[wsAdapter] ||
+          '';
+        const shouldStripSuffix =
+          wsAdapter === 'deepseek-tools' ||
+          wsAdapter === 'responses-search' ||
+          wsAdapter === 'tavily' ||
+          wsAdapter === 'exa' ||
+          wsAdapter === 'http-json' ||
+          wsAdapter === 'anthropic-tools';
+        const wsBase = shouldStripSuffix
+          ? rawWsBase.replace(/\/(v1\/tools\/search|tools\/search|responses|messages|search)\/?$/i, '').replace(/\/+$/, '')
+          : rawWsBase.replace(/\/+$/, '');
+        const wsNeedsBase = wsAdapter === 'responses-search' || wsAdapter === 'http-json' || wsAdapter === 'anthropic-tools';
+        if (!wsBase && wsNeedsBase) continue;
+        const wsKey = typeof c.apiKey === 'string' ? c.apiKey.trim() : '';
+        const wsModel = typeof c.model === 'string' ? c.model.trim() : '';
         const isDefaultDeepSeek =
           wsAdapter === 'deepseek-tools' && wsBase.toLowerCase().includes('api.deepseek.com');
-        const managedId = `admin-web-${wsAdapter}`;
+        const managedId =
+          wsConns.length === 1 && i === 0
+            ? `admin-web-${wsAdapter}`
+            : `admin-web-${wsAdapter}-${typeof c.id === 'string' && c.id.trim() ? c.id.trim() : i + 1}`;
         const matchIdx = prevProvs.findIndex(
           (p) =>
             p &&
-            ((isDefaultDeepSeek && (p.id === 'service-ef90c5d5' || String(p.baseUrl || '').toLowerCase().includes('api.deepseek.com'))) ||
+            ((wsConns.length === 1 &&
+              isDefaultDeepSeek &&
+              (p.id === 'service-ef90c5d5' || String(p.baseUrl || '').toLowerCase().includes('api.deepseek.com'))) ||
               p.id === managedId ||
-              (p.adapter === wsAdapter &&
+              (wsConns.length === 1 &&
+                p.adapter === wsAdapter &&
                 String(p.baseUrl || '').replace(/\/+$/, '').toLowerCase() === wsBase.toLowerCase() &&
                 String(p.model || '') === wsModel)),
         );
         const existingProv = matchIdx >= 0 ? prevProvs[matchIdx]! : null;
         const targetId =
           (existingProv && typeof existingProv.id === 'string' && existingProv.id.trim()) ||
-          (isDefaultDeepSeek ? 'service-ef90c5d5' : managedId);
+          (wsConns.length === 1 && isDefaultDeepSeek ? 'service-ef90c5d5' : managedId);
         const entry: Record<string, unknown> = {
           ...(existingProv ?? {}),
           id: targetId,
           name:
+            (typeof c.label === 'string' && c.label.trim()) ||
             (existingProv && typeof existingProv.name === 'string' && existingProv.name.trim()) ||
-            wsLabelMap[wsAdapter] ||
-            wsAdapter,
+            (wsAdapter === 'responses-search' && wsModel ? `Responses Search (${wsModel})` : wsLabelMap[wsAdapter] || wsAdapter),
           adapter: wsAdapter,
           baseUrl: wsBase,
-          enabled: wsCfg.enabled !== false,
+          enabled: wsCfg.enabled !== false && c.enabled !== false,
           model: wsModel,
           ...(wsKey ? { apiKey: wsKey } : {}),
         };
-        if (matchIdx >= 0) {
-          prevProvs[matchIdx] = entry;
-          obj.providers = prevProvs;
-        } else {
-          obj.providers = [...prevProvs, entry];
+        if (matchIdx >= 0) prevProvs[matchIdx] = entry;
+        else prevProvs.push(entry);
+        if (wsCfg.enabled !== false && c.enabled !== false) {
+          activeIds.push(targetId);
+          if (!primaryFetchId && wsAdapter === 'deepseek-tools') primaryFetchId = targetId;
         }
-        const prevDefaults =
-          obj.defaults && typeof obj.defaults === 'object' ? (obj.defaults as Record<string, unknown>) : {};
-        obj.defaults = {
-          ...prevDefaults,
-          ...(wsCfg.enabled !== false ? { search: targetId } : {}),
-          ...(wsAdapter === 'deepseek-tools' && wsCfg.enabled !== false ? { fetch: targetId } : {}),
-        };
-        if (!Array.isArray(obj.models)) obj.models = [];
-      });
-    }
+      }
+      obj.providers = prevProvs;
+      const prevDefaults =
+        obj.defaults && typeof obj.defaults === 'object' ? { ...(obj.defaults as Record<string, unknown>) } : {};
+      if (activeIds.length > 0) {
+        prevDefaults.search = activeIds[0];
+        if (activeIds.length > 1) prevDefaults.searchFallbacks = activeIds.slice(1);
+        else delete prevDefaults.searchFallbacks;
+        if (primaryFetchId) prevDefaults.fetch = primaryFetchId;
+      }
+      obj.defaults = prevDefaults;
+      if (!Array.isArray(obj.models)) obj.models = [];
+    });
   }
-}
-
-function normalizeMediaConfig(raw: Record<string, unknown>): Record<string, unknown> {
-  const out: Record<string, unknown> = {};
-  for (const key of MEDIA_SECTION_KEYS) {
-    const incoming = raw[key] && typeof raw[key] === 'object' && !Array.isArray(raw[key])
-      ? (raw[key] as Record<string, unknown>)
-      : {};
-    out[key] = { ...DEFAULT_MEDIA_CONFIG[key], ...incoming };
-  }
-  if (typeof raw.updatedAtMs === 'number') {
-    out.updatedAtMs = raw.updatedAtMs;
-  }
-  return out;
-}
-
-function mergeMediaSection(
-  existing: Record<string, unknown>,
-  incoming: Record<string, unknown>,
-): Record<string, unknown> {
-  const next: Record<string, unknown> = { ...existing };
-  for (const [k, v] of Object.entries(incoming)) {
-    if (k === 'apiKey' || k === 'hasApiKey' || k === 'clearApiKey') continue;
-    next[k] = v;
-  }
-  if (incoming.clearApiKey === true) {
-    next.apiKey = '';
-  } else if (typeof incoming.apiKey === 'string') {
-    const trimmed = incoming.apiKey.trim();
-    if (trimmed && trimmed !== '••••••••') {
-      next.apiKey = trimmed;
-    }
-    // empty string or mask preserves existing apiKey
-  }
-  return next;
-}
-
-function redactMediaConfig(stored: Record<string, unknown>): Record<string, unknown> {
-  const out: Record<string, unknown> = {};
-  for (const key of MEDIA_SECTION_KEYS) {
-    const secRaw = stored[key] && typeof stored[key] === 'object' && !Array.isArray(stored[key])
-      ? (stored[key] as Record<string, unknown>)
-      : {};
-    const rawKey = typeof secRaw.apiKey === 'string' ? secRaw.apiKey.trim() : '';
-    const copy: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(secRaw)) {
-      if (k === 'apiKey' || k === 'clearApiKey') continue;
-      copy[k] = v;
-    }
-    copy.hasApiKey = rawKey.length > 0;
-    out[key] = copy;
-  }
-  if (typeof stored.updatedAtMs === 'number') {
-    out.updatedAtMs = stored.updatedAtMs;
-  }
-  return out;
 }
 
 const KEY_OPTIONAL_PROVIDERS = new Set(['', 'demo', 'host-native', 'duckduckgo', 'local', 'ollama', 'none', 'builtin']);
@@ -1031,6 +942,15 @@ async function testMediaSection(
     }
     const isLocalHost = parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost' || parsed.hostname === '::1';
     const hasOAuth = typeof cfg.oauthAccountId === 'string' && cfg.oauthAccountId.trim().length > 0;
+    if (apiKey && /^https?:\/\//i.test(apiKey)) {
+      return {
+        ok: false,
+        kind,
+        latencyMs: Date.now() - start,
+        message: 'API Key 格式无效（检测到 URL 地址），请在「模型与路由」中填写正确的 API Key',
+        detail: { provider, invalidKeyFormat: true, origin: parsed.origin },
+      };
+    }
     if (!apiKey && !hasOAuth && !isLocalHost && !KEY_OPTIONAL_PROVIDERS.has(provider)) {
       return {
         ok: false,
@@ -1071,13 +991,15 @@ async function testMediaSection(
       let probeUrl = parsed.toString();
       let probeMethod: 'HEAD' | 'GET' = 'HEAD';
       if (isOpenRouterProbe) {
-        probeUrl = kind === 'videoGen'
-          ? `${parsed.origin}/api/v1/videos/models`
-          : kind === 'tts'
-            ? `${parsed.origin}/api/v1/audio/speech/models`
-            : kind === 'stt'
-              ? `${parsed.origin}/api/v1/audio/transcriptions/models`
-              : `${parsed.origin}/api/v1/models`;
+        probeUrl = apiKey
+          ? `${parsed.origin}/api/v1/key`
+          : kind === 'videoGen'
+            ? `${parsed.origin}/api/v1/videos/models`
+            : kind === 'tts'
+              ? `${parsed.origin}/api/v1/audio/speech/models`
+              : kind === 'stt'
+                ? `${parsed.origin}/api/v1/audio/transcriptions/models`
+                : `${parsed.origin}/api/v1/models`;
         probeMethod = 'GET';
         if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
       } else if (isFishProbe) {
@@ -1948,7 +1870,7 @@ export async function handleAdminApi(
       connectorsSummary: {
         total: installedConns.length,
         connected: installedConns.filter((c) => c.status === 'connected').length,
-        cuaEnabled: deps.cuaRelay.isCuaPluginEnabled(),
+        cuaEnabled: deps.cuaRelay.isComputerControlEnabled(),
       },
       devicesCount: deps.db.countActiveDevices(),
       onlineDevicesCount: ovOnlineCount,
@@ -2584,6 +2506,7 @@ export async function handleAdminApi(
   if (sub === '/model' && method === 'PUT') {
     const body = (await readJson(req, 512 * 1024)) as Record<string, unknown>;
     const updated = deps.router.updateConfig(body, Boolean(body.migrateLegacyRouting));
+    syncBoundMediaFromModelConfig(deps.db);
     const reloaded = deps.hotReloadConfig?.('models');
     const omitCatalog = url.searchParams.get('omitCatalog') === '1';
     sendJson(res, 200, {
@@ -3298,7 +3221,7 @@ export async function handleAdminApi(
 
     if (target === 'image') {
       const derived = deriveMediaEndpointForProvider('imageGen', providerKind, cleanBase);
-      next.imageGen = mergeMediaSection(cur.imageGen as Record<string, unknown>, {
+      next.imageGen = resolveMediaSectionFromModelProvider(deps.db, 'imageGen', cur.imageGen as Record<string, unknown>, {
         enabled: true,
         provider: providerKind,
         providerId: provider.id,
@@ -3311,7 +3234,7 @@ export async function handleAdminApi(
       });
     } else if (target === 'video') {
       const derived = deriveMediaEndpointForProvider('videoGen', providerKind, cleanBase);
-      next.videoGen = mergeMediaSection(cur.videoGen as Record<string, unknown>, {
+      next.videoGen = resolveMediaSectionFromModelProvider(deps.db, 'videoGen', cur.videoGen as Record<string, unknown>, {
         enabled: true,
         provider: providerKind,
         providerId: provider.id,
@@ -3328,7 +3251,7 @@ export async function handleAdminApi(
         providerKind === 'openai-codex' || model === 'codex-transcribe'
           ? 'https://chatgpt.com/backend-api/transcribe'
           : derived.endpoint;
-      next.stt = mergeMediaSection(cur.stt as Record<string, unknown>, {
+      next.stt = resolveMediaSectionFromModelProvider(deps.db, 'stt', cur.stt as Record<string, unknown>, {
         enabled: true,
         provider: providerKind,
         providerId: provider.id,
@@ -3341,7 +3264,7 @@ export async function handleAdminApi(
       });
     } else if (target === 'tts') {
       const derived = deriveMediaEndpointForProvider('tts', providerKind, cleanBase);
-      next.tts = mergeMediaSection(cur.tts as Record<string, unknown>, {
+      next.tts = resolveMediaSectionFromModelProvider(deps.db, 'tts', cur.tts as Record<string, unknown>, {
         enabled: true,
         provider: providerKind,
         providerId: provider.id,
@@ -3355,7 +3278,7 @@ export async function handleAdminApi(
       });
     } else if (target === 'realtime') {
       const derived = deriveMediaEndpointForProvider('realtimeVoice', providerKind, cleanBase);
-      next.realtimeVoice = mergeMediaSection(cur.realtimeVoice as Record<string, unknown>, {
+      next.realtimeVoice = resolveMediaSectionFromModelProvider(deps.db, 'realtimeVoice', cur.realtimeVoice as Record<string, unknown>, {
         enabled: true,
         provider: providerKind,
         providerId: provider.id,
@@ -4075,7 +3998,7 @@ export async function handleAdminApi(
   if (sub === '/plugins' && method === 'GET') {
     const rows = deps.db.db.prepare('SELECT * FROM plugins ORDER BY name ASC').all() as Record<string, unknown>[];
     const plugins = rows
-      .filter((r) => !isMcpConnectorId(deps, String(r.id)))
+      .filter((r) => String(r.id) !== 'cua-driver' && !isMcpConnectorId(deps, String(r.id)))
       .map((r) => {
         let manifest: Record<string, unknown> | null = null;
         if (typeof r.manifest_json === 'string' && r.manifest_json.trim() && r.manifest_json !== '{}') {
@@ -4475,7 +4398,7 @@ export async function handleAdminApi(
       '';
     const apiKey =
       (typeof body.apiKey === 'string' && body.apiKey.trim() && body.apiKey.trim() !== '••••••••' ? body.apiKey.trim() : '') ||
-      linkedProv?.apiKey ||
+      (linkedProv ? resolveActiveProviderCredentials(linkedProv).apiKey : '') ||
       (typeof ttsStored.apiKey === 'string' ? ttsStored.apiKey.trim() : '');
     const providerHint =
       (typeof body.provider === 'string' && body.provider.trim().toLowerCase()) ||
@@ -4846,12 +4769,17 @@ export async function handleAdminApi(
   if (sub === '/media-config/test-tts' && method === 'POST') {
     const body = (await readJson(req, 64 * 1024)) as Record<string, unknown>;
     const stored = normalizeMediaConfig(deps.db.getJsonScope<Record<string, unknown>>('media_config', {}));
-    const existingSec = (stored.tts ?? {}) as Record<string, unknown>;
     const overrideSec =
       body.config && typeof body.config === 'object' && !Array.isArray(body.config)
         ? (body.config as Record<string, unknown>)
         : {};
-    const merged = resolveMediaSectionFromModelProvider(deps.db, 'tts', existingSec, overrideSec);
+    const merged = resolveConnectionForTest(
+      deps.db,
+      'tts',
+      stored,
+      typeof body.connectionId === 'string' ? body.connectionId : undefined,
+      overrideSec,
+    );
     const text =
       (typeof body.text === 'string' && body.text.trim()) ||
       '你好，欢迎使用 RokBot 语音合成，当前正在试听音色效果。';
@@ -4918,12 +4846,17 @@ export async function handleAdminApi(
   if (sub === '/media-config/test-stt' && method === 'POST') {
     const body = (await readJson(req, 12 * 1024 * 1024)) as Record<string, unknown>;
     const stored = normalizeMediaConfig(deps.db.getJsonScope<Record<string, unknown>>('media_config', {}));
-    const existingStt = (stored.stt ?? {}) as Record<string, unknown>;
     const overrideStt =
       body.config && typeof body.config === 'object' && !Array.isArray(body.config)
         ? (body.config as Record<string, unknown>)
         : {};
-    const mergedStt = resolveMediaSectionFromModelProvider(deps.db, 'stt', existingStt, overrideStt);
+    const mergedStt = resolveConnectionForTest(
+      deps.db,
+      'stt',
+      stored,
+      typeof body.connectionId === 'string' ? body.connectionId : undefined,
+      overrideStt,
+    );
     const start = Date.now();
 
     let audioBuf: Buffer | null = null;
@@ -4938,7 +4871,12 @@ export async function handleAdminApi(
     } else if (typeof body.autoSampleText === 'string' && body.autoSampleText.trim()) {
       usedAutoSample = true;
       expectedText = body.autoSampleText.trim();
-      const ttsStored = (stored.tts ?? {}) as Record<string, unknown>;
+      const ttsStored = resolveMediaSectionFromModelProvider(
+        deps.db,
+        'tts',
+        (stored.tts ?? {}) as Record<string, unknown>,
+        {},
+      );
       const ttsProvider = String(ttsStored.provider || 'openai').trim().toLowerCase();
       const ttsEp = String(ttsStored.endpoint || ttsStored.baseUrl || '').trim();
       const ttsSample = await synthesizeSpeechDirect(
@@ -5029,12 +4967,17 @@ export async function handleAdminApi(
   if (sub === '/media-config/test-image' && method === 'POST') {
     const body = (await readJson(req, 64 * 1024)) as Record<string, unknown>;
     const stored = normalizeMediaConfig(deps.db.getJsonScope<Record<string, unknown>>('media_config', {}));
-    const existingImg = (stored.imageGen ?? {}) as Record<string, unknown>;
     const overrideImg =
       body.config && typeof body.config === 'object' && !Array.isArray(body.config)
         ? (body.config as Record<string, unknown>)
         : {};
-    const mergedImg = resolveMediaSectionFromModelProvider(deps.db, 'imageGen', existingImg, overrideImg);
+    const mergedImg = resolveConnectionForTest(
+      deps.db,
+      'imageGen',
+      stored,
+      typeof body.connectionId === 'string' ? body.connectionId : undefined,
+      overrideImg,
+    );
     const prompt =
       (typeof body.prompt === 'string' && body.prompt.trim()) ||
       '一只戴着墨镜在海边喝冰美式的柴犬，胶片摄影风格，阳光明媚，高清细节';
@@ -5091,12 +5034,17 @@ export async function handleAdminApi(
   if (sub === '/media-config/test-video' && method === 'POST') {
     const body = (await readJson(req, 64 * 1024)) as Record<string, unknown>;
     const stored = normalizeMediaConfig(deps.db.getJsonScope<Record<string, unknown>>('media_config', {}));
-    const existingVid = (stored.videoGen ?? {}) as Record<string, unknown>;
     const overrideVid =
       body.config && typeof body.config === 'object' && !Array.isArray(body.config)
         ? (body.config as Record<string, unknown>)
         : {};
-    const mergedVid = resolveMediaSectionFromModelProvider(deps.db, 'videoGen', existingVid, overrideVid);
+    const mergedVid = resolveConnectionForTest(
+      deps.db,
+      'videoGen',
+      stored,
+      typeof body.connectionId === 'string' ? body.connectionId : undefined,
+      overrideVid,
+    );
     const prompt =
       (typeof body.prompt === 'string' && body.prompt.trim()) ||
       '阳光洒在海面上的缓慢航拍镜头，海浪轻拍金色沙滩，电影感画质';
@@ -5155,12 +5103,17 @@ export async function handleAdminApi(
   if (sub === '/media-config/test-web-search' && method === 'POST') {
     const body = (await readJson(req, 64 * 1024)) as Record<string, unknown>;
     const stored = normalizeMediaConfig(deps.db.getJsonScope<Record<string, unknown>>('media_config', {}));
-    const existingWs = (stored.webSearch ?? {}) as Record<string, unknown>;
     const overrideWs =
       body.config && typeof body.config === 'object' && !Array.isArray(body.config)
         ? (body.config as Record<string, unknown>)
         : {};
-    const mergedWs = mergeMediaSection(existingWs, overrideWs);
+    const mergedWs = resolveConnectionForTest(
+      deps.db,
+      'webSearch',
+      stored,
+      typeof body.connectionId === 'string' ? body.connectionId : undefined,
+      overrideWs,
+    );
     const query = (typeof body.query === 'string' && body.query.trim()) || '今日 AI 科技新闻';
     const maxResults = Math.min(10, Math.max(1, Number(body.maxResults || mergedWs.maxResults || 5)));
     const rawAdapter = String(mergedWs.provider || 'duckduckgo').trim().toLowerCase();
@@ -5225,12 +5178,17 @@ export async function handleAdminApi(
     }
     const kind = rawKind as MediaSectionKey;
     const stored = normalizeMediaConfig(deps.db.getJsonScope<Record<string, unknown>>('media_config', {}));
-    const existingSec = (stored[kind] ?? {}) as Record<string, unknown>;
     const overrideSec =
       body.config && typeof body.config === 'object' && !Array.isArray(body.config)
         ? (body.config as Record<string, unknown>)
         : {};
-    const mergedSec = resolveMediaSectionFromModelProvider(deps.db, kind, existingSec, overrideSec);
+    const mergedSec = resolveConnectionForTest(
+      deps.db,
+      kind,
+      stored,
+      typeof body.connectionId === 'string' ? body.connectionId : undefined,
+      overrideSec,
+    );
     const result = await testMediaSection(kind, mergedSec, deps.fetchImpl);
     sendJson(res, 200, result);
     return true;
@@ -5240,7 +5198,7 @@ export async function handleAdminApi(
     const curRaw = deps.db.getJsonScope<Record<string, unknown>>('media_config', {});
     const cur = normalizeMediaConfig(curRaw);
     if (method === 'GET') {
-      sendJson(res, 200, { ok: true, config: redactMediaConfig(cur) });
+      sendJson(res, 200, { ok: true, config: redactMediaConfig(resolveAllAdminMediaSectionsLive(deps.db)) });
       return true;
     }
     const patch = (await readJson(req, 128 * 1024)) as Record<string, unknown>;
@@ -5681,7 +5639,40 @@ export async function handleAdminApi(
   }
 
   if (sub === '/computers' && method === 'GET') {
-    sendJson(res, 200, { ok: true, computers: deps.cuaRelay.listComputers() });
+    const enabled = deps.cuaRelay.isComputerControlEnabled();
+    sendJson(res, 200, {
+      ok: true,
+      computerControlEnabled: enabled,
+      cuaPluginEnabled: enabled,
+      computers: deps.cuaRelay.listComputersWithHost(),
+    });
+    return true;
+  }
+
+  if (sub === '/computers/cua/settings' && (method === 'PATCH' || method === 'POST' || method === 'PUT')) {
+    const body = (await readJson(req, 16 * 1024)) as Record<string, unknown>;
+    const enabled = body.enabled !== false;
+    deps.cuaRelay.setComputerControlEnabled(enabled);
+    sendJson(res, 200, { ok: true, enabled });
+    return true;
+  }
+
+  const adminCuaStopMatch = /^\/computers\/([^/]+)\/cua\/stop$/.exec(sub);
+  if (adminCuaStopMatch && method === 'POST') {
+    const compId = decodeURIComponent(adminCuaStopMatch[1]!);
+    const body = (await readJson(req, 16 * 1024).catch(() => ({}))) as Record<string, unknown>;
+    sendJson(
+      res,
+      200,
+      deps.cuaRelay.emergencyStopComputer(compId, typeof body.reason === 'string' ? body.reason : undefined),
+    );
+    return true;
+  }
+
+  const adminCuaResetStopMatch = /^\/computers\/([^/]+)\/cua\/reset-stop$/.exec(sub);
+  if (adminCuaResetStopMatch && method === 'POST') {
+    const compId = decodeURIComponent(adminCuaResetStopMatch[1]!);
+    sendJson(res, 200, deps.cuaRelay.resetEmergencyStopComputer(compId));
     return true;
   }
 
@@ -5714,7 +5705,13 @@ export async function handleAdminApi(
     const compId = decodeURIComponent(adminCuaMatch[1]!);
     const body = (await readJson(req, 64 * 1024)) as Record<string, unknown>;
     const action = String(body.action ?? body.command ?? 'screenshot');
-    const result = await deps.cuaRelay.dispatchCommand(compId, action, body, typeof body.timeoutMs === 'number' ? body.timeoutMs : 15_000);
+    const result = await deps.cuaRelay.dispatchCommand(
+      compId,
+      action,
+      body,
+      typeof body.timeoutMs === 'number' ? body.timeoutMs : 15_000,
+      { role: 'admin' },
+    );
     sendJson(res, 200, result);
     return true;
   }

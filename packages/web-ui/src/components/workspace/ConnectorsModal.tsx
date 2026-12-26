@@ -728,7 +728,6 @@ export const ConnectorsModal: React.FC = () => {
             {(
               [
                 { id: 'catalog', zh: '全部应用', en: 'Apps' },
-                ...(isAdmin ? [{ id: 'cua', zh: '桌面操控', en: 'Desktop CUA' }] : []),
                 { id: 'accounts', zh: '已授权', en: 'Accounts' },
                 { id: 'permissions', zh: 'Bot 权限', en: 'Permissions' },
                 ...(isAdmin ? [{ id: 'gateways', zh: '网关与插件', en: 'Gateways' }] : []),
@@ -914,8 +913,8 @@ export const ConnectorsModal: React.FC = () => {
             </form>
           )}
 
-          {/* Featured CUA Driver Card (compact on catalog tab, rich inspector on cua tab) */}
-          {(tab === 'catalog' || (tab === 'cua' && isAdmin)) && (
+          {/* Native Computer Control lives under Settings -> Computers & Desktop Control */}
+          {tab === 'cua' && isAdmin && (
             <div
               data-testid="connectors-cua-card"
               className="p-3.5 rounded-[18px] bg-[var(--rok-bg-card)] border border-black/[0.06] dark:border-white/[0.08] shadow-[0_1px_3px_rgba(0,0,0,0.03)] space-y-3"
@@ -958,31 +957,6 @@ export const ConnectorsModal: React.FC = () => {
                   </div>
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
-                  {tab === 'catalog' && (
-                    <>
-                      <button
-                        type="button"
-                        data-testid="cua-test-screenshot-btn"
-                        disabled={cuaBusy}
-                        onClick={() => void handleTestScreenshot()}
-                        title={bi('测试截屏', 'Test Screenshot', lang)}
-                        className="h-8 px-2.5 rounded-full bg-[var(--rok-bg-surface-2)] hover:bg-[var(--rok-border)] text-[12px] font-medium hidden sm:inline-flex items-center gap-1.5 cursor-pointer transition"
-                      >
-                        <Camera className="w-3.5 h-3.5" />
-                        <span>{bi('截屏', 'Shot', lang)}</span>
-                      </button>
-                      <button
-                        type="button"
-                        data-testid="cua-ui-tree-btn"
-                        disabled={cuaBusy}
-                        onClick={() => void handleInspectUiTree()}
-                        title={bi('UI 树', 'UI Tree', lang)}
-                        className="h-8 w-8 rounded-full bg-[var(--rok-bg-surface-2)] hover:bg-[var(--rok-border)] hidden sm:inline-flex items-center justify-center cursor-pointer transition"
-                      >
-                        <TreePine className="w-3.5 h-3.5" />
-                      </button>
-                    </>
-                  )}
                   <RokBotSwitch
                     checked={cuaEnabled}
                     onChange={(next) => void handleToggleCua(next)}
@@ -1503,11 +1477,16 @@ export const ConnectorsModal: React.FC = () => {
                     />
                   </div>
 
-                  {['cua-driver', ...installed.map((c) => c.id)].map((cid) => {
-                    const current = botPerms.connectors[cid] ?? botPerms.defaultLevel;
+                  {['computer', ...installed.map((c) => c.id).filter((id) => id !== 'cua-driver' && id !== 'computer')].map((cid) => {
+                    const isNativeComputer = cid === 'computer';
+                    const current = isNativeComputer
+                      ? (botPerms.connectors['computer'] ?? botPerms.connectors['cua-driver'] ?? botPerms.defaultLevel)
+                      : (botPerms.connectors[cid] ?? botPerms.defaultLevel);
                     return (
                       <div key={cid} className="flex items-center justify-between py-1.5 text-sm">
-                        <span className="font-mono text-xs">{cid}</span>
+                        <span className={isNativeComputer ? 'text-xs font-semibold' : 'font-mono text-xs'}>
+                          {isNativeComputer ? bi('内置电脑控制 (Native CUA)', 'Native Computer Control (CUA)', lang) : cid}
+                        </span>
                         <div className="flex items-center gap-1 bg-[var(--rok-bg-surface-2)] p-0.5 rounded-full">
                           {(['allow', 'ask', 'deny'] as ToolPermissionLevel[]).map((lvl) => (
                             <button

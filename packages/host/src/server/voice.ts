@@ -10,7 +10,13 @@ import type { HostDatabase } from '../storage/db.js';
 import { HttpError, notFound, resolveAllowedCorsOrigin } from '../util/http.js';
 import { fetchWithTransientRetry } from '../util/fetch-retry.js';
 import { newToken, sha256Hex, uuid } from '../util/ids.js';
-import { readSpeechConfig, readVoiceConfig, synthesizeSpeechFromConfig, transcribeAudio } from './external-services.js';
+import {
+  getVoiceOptions,
+  readSpeechConfig,
+  readVoiceConfig,
+  synthesizeSpeechFromConfig,
+  transcribeAudio,
+} from './external-services.js';
 
 const VOICE_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const VOICE_CACHE_MAX_BYTES = 100 * 1024 * 1024;
@@ -388,6 +394,7 @@ export async function synthesizeSpeechAudio(opts: {
   signal?: AbortSignal;
   dataDir?: string;
   fetchImpl?: FetchLike;
+  onError?: (err: string) => void;
 }): Promise<{ buffer: Buffer; contentType: string; isFallback: boolean }> {
   const inputText = opts.text.trim() || ' ';
   const resolvedVoice = resolveTtsVoiceId(opts.voice, inputText);
@@ -403,6 +410,7 @@ export async function synthesizeSpeechAudio(opts: {
       speed: resolvedSpeed,
       signal: opts.signal,
       fetchImpl: opts.fetchImpl,
+      onError: opts.onError,
     });
     if (cfgRes) {
       return cfgRes;
@@ -720,7 +728,11 @@ export class VoiceGateway {
       throw new HttpError(429, 'too many pending voice sessions for this user');
     }
     const agent = this.db.getAgentRecord(params.agentId);
-    const persistedVoice = normalizeVoicePreference(agent?.voice);
+    const voiceDefaults = getVoiceOptions(this.db.dataDir).defaults;
+    const persistedVoice = normalizeVoicePreference(agent?.voice, {
+      voiceId: voiceDefaults.voiceId,
+      speed: voiceDefaults.speed,
+    });
     const voice = params.voice ? normalizeVoicePreference(params.voice, persistedVoice) : persistedVoice;
     if (params.voice && agent) {
       this.db.updateAgentFields(params.agentId, { voice: { ...voice } });
@@ -1477,10 +1489,14 @@ export class VoiceGateway {
     this.pending.delete(secret);
 
     const deviceKey = session.deviceId ?? session.userId;
-    if (this.activeCallsByDevice.has(deviceKey)) {
-      socket.write('HTTP/1.1 409 Conflict\r\nConnection: close\r\n\r\n');
-      socket.destroy();
-      return;
+    const existingCall = this.activeCallsByDevice.get(deviceKey);
+    if (existingCall) {
+      this.activeCallsByDevice.delete(deviceKey);
+      try {
+        existingCall.ws.close(1012, 'replaced by reconnect');
+      } catch {
+        // ignore
+      }
     }
 
     this.wss.handleUpgrade(req, socket, head, (ws) => {
@@ -1540,9 +1556,34 @@ export class VoiceGateway {
           output: { format: { type: 'audio/pcm', rate: SAMPLE_RATE } },
         },
         turn_detection: formatTurnDetection(),
+        capabilities: {
+          offerTransfer: true,
+          offerCancelTask: true,
+          liveScreenVision: true,
+        },
       },
     });
     sendEvent('conversation.created', { conversation: { id: `conv-${session.agentId}` } });
+
+    const MAX_VISION_BUFFER = 2;
+    const VISION_TTL_MS = 90_000;
+    const MAX_VISION_IMAGE_BASE64_LEN = 2_000_000; // ~1.5 MB decoded
+    const visionBuffer: Array<{ mimeType: string; base64: string; capturedAtMs: number }> = [];
+    let latestVisionNote: { text: string; capturedAtMs: number } | null = null;
+
+    const getFreshVisionContext = (): { images: Array<{ mimeType: string; base64: string }>; note?: string } | undefined => {
+      const cutoff = Date.now() - VISION_TTL_MS;
+      while (visionBuffer.length > 0 && visionBuffer[0]!.capturedAtMs < cutoff) {
+        visionBuffer.shift();
+      }
+      if (latestVisionNote && latestVisionNote.capturedAtMs < cutoff) {
+        latestVisionNote = null;
+      }
+      const images = visionBuffer.map(({ mimeType, base64 }) => ({ mimeType, base64 }));
+      const note = latestVisionNote?.text;
+      if (images.length === 0 && !note) return undefined;
+      return { images, ...(note ? { note } : {}) };
+    };
 
     let speechChunks = 0;
     let userPcmBuffers: Buffer[] = [];
@@ -1621,6 +1662,7 @@ export class VoiceGateway {
                   lastAssistantEchoContext = { text: spokenText.trim(), atMs: Date.now() };
                 }
               },
+              getVisionContext: () => getFreshVisionContext(),
             },
           ),
         )
@@ -1843,6 +1885,71 @@ export class VoiceGateway {
         if (!cancelActiveResponse()) {
           sendEvent('response.cancelled', {});
         }
+      } else if (type === 'input_image.update') {
+        const rawImage = typeof msg.image === 'string' ? msg.image.trim() : '';
+        const rawNote = typeof msg.note === 'string' ? msg.note.trim().slice(0, 4000) : '';
+        const atMs = Date.now();
+        let acceptedImage = false;
+        if (rawImage) {
+          const match = /^data:(image\/(?:jpeg|jpg|png|webp));base64,([A-Za-z0-9+/=]+)$/i.exec(rawImage);
+          if (!match) {
+            sendEvent('error', {
+              error: { type: 'invalid_request_error', code: 'invalid_image', message: 'image must be a base64 data URL (jpeg/png/webp)' },
+            });
+            return;
+          }
+          const mimeRaw = match[1]!.toLowerCase();
+          const mimeType = mimeRaw === 'image/jpg' ? 'image/jpeg' : mimeRaw;
+          const base64 = match[2]!;
+          if (base64.length > MAX_VISION_IMAGE_BASE64_LEN) {
+            sendEvent('error', {
+              error: { type: 'invalid_request_error', code: 'image_too_large', message: 'vision frame exceeds 1.5MB limit' },
+            });
+            return;
+          }
+          visionBuffer.push({ mimeType, base64, capturedAtMs: atMs });
+          while (visionBuffer.length > MAX_VISION_BUFFER) {
+            visionBuffer.shift();
+          }
+          acceptedImage = true;
+        }
+        if (rawNote) {
+          latestVisionNote = { text: rawNote, capturedAtMs: atMs };
+        }
+        sendEvent('input_image.accepted', {
+          bufferedCount: visionBuffer.length,
+          hasNote: Boolean(rawNote),
+          acceptedImage,
+          atMs,
+        });
+        if (msg.triggerTurn === true && (acceptedImage || rawNote)) {
+          enqueueTurn(
+            `img-${callId}-${turnCounter++}`,
+            rawNote || 'A picture of what the caller just picked on their screen.',
+            null,
+          );
+        }
+      } else if (type === 'voice.cancel_task' || type === 'cancel_task') {
+        const agentRecord = this.db.getAgentRecord(session.agentId);
+        const caller = this.db.getUserById(session.userId);
+        if (!agentRecord || (caller?.role !== 'admin' && agentRecord.ownerUserId !== session.userId)) {
+          sendEvent('error', { error: { type: 'invalid_request_error', code: 'forbidden_agent', message: 'access denied to agent' } });
+          return;
+        }
+        let cancelled = false;
+        if (this.kernel) {
+          const res = this.kernel.interruptAgentRun(session.agentId);
+          cancelled = Boolean(res?.accepted);
+        }
+        if (msg.cancelVoiceResponse === true) {
+          cancelActiveResponse();
+        }
+        sendEvent('voice.task_cancelled', {
+          agentId: session.agentId,
+          cancelled,
+          ...(typeof msg.reason === 'string' && msg.reason.trim() ? { reason: msg.reason.trim() } : {}),
+          atMs: Date.now(),
+        });
       } else if (type === 'voice.transfer' || type === 'transfer_the_call') {
         const toAgentId = typeof msg.toAgentId === 'string' ? msg.toAgentId.trim() : '';
         if (!toAgentId) {
@@ -2033,6 +2140,7 @@ export class VoiceGateway {
     echoHooks?: {
       getRecentAssistantEcho: () => string | null;
       onAssistantSpoken: (text: string) => void;
+      getVisionContext?: () => { images: Array<{ mimeType: string; base64: string }>; note?: string } | undefined;
     },
   ): Promise<void> {
     const now = Date.now();
@@ -2043,6 +2151,7 @@ export class VoiceGateway {
     let resolvedUserText = userText.trim();
     let userWav: Buffer | null = null;
     let sttDroppedAsEcho = false;
+    let sttErrorDetail: string | undefined;
     if (userPcm && userPcm.length > 0) {
       userWav = encodePcm16ToWav(userPcm, SAMPLE_RATE, 1);
       if (!resolvedUserText) {
@@ -2052,6 +2161,9 @@ export class VoiceGateway {
           filename: 'voice-turn.wav',
           language: activeCall.voice.language,
           fetchImpl: this.fetchImpl,
+          onError: (err) => {
+            sttErrorDetail = err;
+          },
         });
         if (stt?.text) {
           const recentBotText = echoHooks?.getRecentAssistantEcho() ?? null;
@@ -2075,9 +2187,17 @@ export class VoiceGateway {
     if (!resolvedUserText) {
       // Fail closed when real audio PCM was submitted in non-demo mode and STT produced nothing
       if (userPcm && userPcm.length > 0 && this.kernel && !this.kernel.isDemoLlmMode()) {
+        const sttMsg = sttErrorDetail
+          ? `Speech transcription failed: ${sttErrorDetail}`
+          : 'Speech transcription failed or STT provider is unconfigured';
         sendEvent('error', {
+          error: {
+            type: 'server_error',
+            code: 'stt_unavailable',
+            message: sttMsg,
+          },
           code: 'stt_unavailable',
-          message: 'Speech transcription failed or STT provider is unconfigured',
+          message: sttMsg,
         });
         return;
       }
@@ -2144,6 +2264,7 @@ export class VoiceGateway {
       // without triggering HTTP 429 burst limits on external relays, while pipelining with LLM & client playback.
       emitChain = emitChain.then(async () => {
         if (respState.cancelled || respState.abortController.signal.aborted) return;
+        let ttsErrorDetail: string | undefined;
         const synth = await synthesizeSpeechAudio({
           text: speakable,
           voice: activeCall.voice.voiceId,
@@ -2151,6 +2272,9 @@ export class VoiceGateway {
           signal: respState.abortController.signal,
           dataDir: this.db.dataDir,
           fetchImpl: this.fetchImpl,
+          onError: (err) => {
+            ttsErrorDetail = err;
+          },
         });
         if (respState.cancelled || respState.abortController.signal.aborted || synth.buffer.length === 0) return;
 
@@ -2181,9 +2305,17 @@ export class VoiceGateway {
             });
           }
         } else {
+          const ttsMsg = ttsErrorDetail
+            ? `Text-to-speech failed: ${ttsErrorDetail}`
+            : 'Text-to-speech synthesis failed or TTS provider is unavailable';
           sendEvent('error', {
+            error: {
+              type: 'server_error',
+              code: 'tts_unavailable',
+              message: ttsMsg,
+            },
             code: 'tts_unavailable',
-            message: 'Text-to-speech synthesis failed or TTS provider is unavailable',
+            message: ttsMsg,
           });
         }
       });
@@ -2203,6 +2335,7 @@ export class VoiceGateway {
 
     let replyText = '';
     if (this.kernel && !this.kernel.isDemoLlmMode()) {
+      const visionContext = echoHooks?.getVisionContext?.();
       const llmRes = await this.kernel.streamVoiceTurn(
         session.agentId,
         ownerUserId,
@@ -2210,6 +2343,7 @@ export class VoiceGateway {
         (delta) => feedTextDelta(delta),
         respState.abortController.signal,
         callTurns,
+        visionContext,
       );
       if (llmRes.ok && llmRes.text) {
         replyText = llmRes.text;

@@ -94,18 +94,19 @@ internal val BUILTIN_CONNECTOR_CATALOG: List<ConnectorCatalogEntry> = listOf(
 internal sealed interface UnifiedSheetTarget {
     data class Connector(val item: ConnectorInfo) : UnifiedSheetTarget
     data class Plugin(val item: MarketplacePluginItem) : UnifiedSheetTarget
-    data class DeviceCua(val status: CuaDriverStatus) : UnifiedSheetTarget
 }
 
 /**
  * Unified Plugins & Connectors entry point. Signature preserved for `MainActivity` & `SettingsSubpages`.
  */
 private val BUILTIN_POLICY_TOOLS: List<Pair<String, String>> = listOf(
+    "computer_observe" to "Observe & UI tree",
+    "computer_zoom" to "Zoom region",
+    "computer_act" to "Act / Batch",
+    "computer_window" to "Windows & apps",
     "exec" to "Shell exec",
     "box_exec" to "Box exec",
     "box_screenshot" to "Box screenshot",
-    "cua_click" to "CUA click",
-    "cua_type" to "CUA type",
     "http_request" to "HTTP request"
 )
 
@@ -481,77 +482,6 @@ private fun PermissionLevelPillRow(
     }
 }
 
-@Composable
-internal fun DeviceToolsBannerCard(
-    status: CuaDriverStatus,
-    onOpenDetail: () -> Unit,
-    onToggle: (Boolean) -> Unit
-) {
-    val colors = RokBotPalette
-    Surface(
-        onClick = onOpenDetail,
-        shape = RoundedCornerShape(RokBotRadius.card),
-        color = colors.bgCard,
-        border = BorderStroke(
-            if (status.connected) 1.dp else 0.5.dp,
-            if (status.connected) colors.accent.copy(alpha = 0.35f) else colors.border.copy(alpha = 0.65f)
-        ),
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 12.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            ConnectorBrandTile(
-                id = "cua-driver",
-                name = "Desktop CUA",
-                size = 44.dp
-            )
-            Spacer(Modifier.width(12.dp))
-            Column(modifier = Modifier.weight(1f)) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(
-                        text = tr("设备工具与桌面 CUA", "Device Tools & Desktop CUA"),
-                        color = colors.textPrimary,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false)
-                    )
-                    Surface(
-                        shape = RoundedCornerShape(6.dp),
-                        color = if (status.connected) colors.success.copy(alpha = 0.14f) else colors.bgSurface2
-                    ) {
-                        Text(
-                            text = if (status.connected) tr("在线", "Online") else if (status.installed) tr("已安装", "Installed") else tr("可用", "Available"),
-                            color = if (status.connected) colors.success else colors.textSecondary,
-                            fontSize = 10.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                        )
-                    }
-                }
-                Spacer(Modifier.height(2.dp))
-                Text(
-                    text = status.machineName.ifBlank { tr("屏幕观察、键鼠控制与本地终端能力", "Screen, mouse, keyboard & local device tools") },
-                    color = colors.textSecondary,
-                    fontSize = 12.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-            Spacer(Modifier.width(8.dp))
-            RokBotSwitch(
-                checked = status.enabled,
-                onCheckedChange = onToggle
-            )
-        }
-    }
-}
-
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun ConnectorSheet(
@@ -607,17 +537,6 @@ internal fun ConnectorSheet(
                     repository = repository,
                     onDismiss = onDismiss,
                     onRefresh = onRefresh,
-                    ok = ::ok,
-                    fail = ::fail
-                )
-            }
-            is UnifiedSheetTarget.DeviceCua -> {
-                DeviceCuaSheetContent(
-                    initialStatus = target.status,
-                    repository = repository,
-                    onRefresh = onRefresh,
-                    onDismiss = onDismiss,
-                    onOpenComputers = onOpenComputers,
                     ok = ::ok,
                     fail = ::fail
                 )
@@ -1499,95 +1418,6 @@ private fun PluginSheetContent(
                 }
             }
         )
-    }
-}
-
-@Composable
-private fun DeviceCuaSheetContent(
-    initialStatus: CuaDriverStatus,
-    repository: ChatRepository,
-    onRefresh: () -> Unit,
-    onDismiss: () -> Unit,
-    onOpenComputers: (() -> Unit)?,
-    ok: (String, String) -> Unit,
-    fail: (Throwable?, String, String) -> Unit
-) {
-    val colors = RokBotPalette
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    var status by remember(initialStatus) { mutableStateOf(initialStatus) }
-    var busy by remember { mutableStateOf(false) }
-
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
-    ) {
-        SandSheetHero(
-            brandId = "cua-driver",
-            icon = Icons.Rounded.DesktopMac,
-            tint = colors.textPrimary,
-            title = "Desktop CUA (cua-driver)",
-            subtitle = tr("桌面屏幕观察、键鼠操控与跨窗口自动化能力", "Desktop screen, mouse & keyboard automation"),
-            badge = if (status.connected) tr("在线", "Online") else tr("桌面端", "Desktop"),
-            trailing = {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(
-                        text = if (status.enabled) tr("已启用", "Enabled") else tr("已停用", "Disabled"),
-                        color = if (status.enabled) colors.success else colors.textSecondary,
-                        fontSize = 13.sp
-                    )
-                    RokBotSwitch(
-                        checked = status.enabled,
-                        enabled = !busy,
-                        onCheckedChange = { next ->
-                            busy = true
-                            scope.launch {
-                                val success = runCatching { repository.api.toggleCuaDriver(next) }.getOrDefault(false)
-                                if (success) {
-                                    status = status.copy(enabled = next, installed = true)
-                                    ok(
-                                        if (next) "已启用桌面 CUA" else "已停用桌面 CUA",
-                                        if (next) "Desktop CUA enabled" else "Desktop CUA disabled"
-                                    )
-                                    onRefresh()
-                                } else {
-                                    fail(null, "操作失败，请检查桌面端连接", "Failed to toggle CUA driver")
-                                }
-                                busy = false
-                            }
-                        }
-                    )
-                }
-            }
-        )
-
-        InsetGroup {
-            InsetNavRow(
-                title = tr("配对桌面节点", "Paired Desktop"),
-                trailingText = status.machineName.ifBlank { tr("未连接", "Offline") },
-                leadingIcon = Icons.Rounded.Computer,
-                trailingIcon = null,
-                onClick = {}
-            )
-            InsetDivider()
-            InsetNavRow(
-                title = tr("管理桌面设备", "Manage Computers"),
-                leadingIcon = Icons.AutoMirrored.Rounded.OpenInNew,
-                titleColor = colors.textPrimary,
-                onClick = {
-                    if (onOpenComputers != null) {
-                        onDismiss()
-                        onOpenComputers()
-                    } else {
-                        NativeActivityLauncher.launchComputers(context)
-                    }
-                }
-            )
-        }
-        Spacer(Modifier.height(20.dp))
     }
 }
 

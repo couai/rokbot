@@ -37,10 +37,27 @@
 ## 产品演示
 
 <div align="center">
-  <a href="https://rokbot.cosfoc.com/media/rokbot-intro-zh.mp4?v=0.1.25-studio2">
-    <img src="docs/assets/intro-poster-zh.png" alt="点击播放 RokBot 1080p 中文产品宣传片（1:31）" width="90%" />
-  </a>
-  <p><strong>▶ 点击上方封面立即播放 1080p 宣传片</strong> — <a href="https://rokbot.cosfoc.com/media/rokbot-intro-zh.mp4?v=0.1.25-studio2">中文版 (1:31)</a> · <a href="https://rokbot.cosfoc.com/media/rokbot-intro.mp4?v=0.1.25-studio2">English (1:32)</a> · <a href="https://rokbot.cosfoc.com/#video">官网播放页</a></p>
+  <table>
+    <tr>
+      <th align="center">2.0 新特性宣传片</th>
+      <th align="center">初版基础介绍片</th>
+    </tr>
+    <tr>
+      <td align="center">
+        <a href="https://rokbot.cosfoc.com/media/rokbot-intro-zh.mp4?v=2.0-r3">
+          <img src="docs/assets/intro-poster-zh.png" alt="点击播放 RokBot 2.0 1080p 中文产品宣传片（1:22）" width="100%" />
+        </a><br />
+        <a href="https://rokbot.cosfoc.com/media/rokbot-intro-zh.mp4?v=2.0-r3">中文版 (1:22)</a> · <a href="https://rokbot.cosfoc.com/media/rokbot-intro.mp4?v=2.0-r3">English (1:24)</a>
+      </td>
+      <td align="center">
+        <a href="https://rokbot.cosfoc.com/media/rokbot-intro-v1-zh.mp4?v=1.0">
+          <img src="docs/assets/intro-poster-v1-zh.png" alt="点击播放 RokBot 初版 1080p 中文基础介绍片（1:31）" width="100%" />
+        </a><br />
+        <a href="https://rokbot.cosfoc.com/media/rokbot-intro-v1-zh.mp4?v=1.0">中文版 (1:31)</a> · <a href="https://rokbot.cosfoc.com/media/rokbot-intro-v1.mp4?v=1.0">English (1:32)</a>
+      </td>
+    </tr>
+  </table>
+  <p><strong>▶ 点击任意封面播放 1080p 宣传片</strong> — 或前往 <a href="https://rokbot.cosfoc.com/#video">官网播放页</a></p>
 </div>
 
 | 桌面端工作台 | 移动端原生体验 |
@@ -60,20 +77,25 @@
 | :---: | :---: | :---: |
 | <img src="docs/assets/screenshots/zh-CN/canvas-share.webp" width="260" alt="交互式画布（简体中文）" /> | <img src="docs/assets/screenshots/zh-CN/usage-analytics.webp" width="260" alt="模型用量分析（简体中文）" /> | <img src="docs/assets/screenshots/zh-CN/plugins-marketplace.webp" width="260" alt="插件市场（简体中文）" /> |
 
+| 指点快问与搜索切 Bot | 实时看屏悬浮通话条 | 桌面快捷独立菜单 | 透明悬浮审批卡片 |
+| :---: | :---: | :---: | :---: |
+| <img src="docs/assets/screenshots/zh-CN/spotlight-quick-ask.png" width="220" alt="全局指点快问与可搜索 Bot 切换" /> | <img src="docs/assets/screenshots/zh-CN/callbar-live-vision.png" width="180" alt="顶部穿透语音通话悬浮条与历史记录" /> | <img src="docs/assets/screenshots/zh-CN/desktop-quick-access.png" width="220" alt="桌面快捷与悬浮窗独立一级设置菜单" /> | <img src="docs/assets/screenshots/zh-CN/floating-approval.png" width="200" alt="干净透明穿透悬浮审批卡片" /> |
+
 </details>
 
 ---
 
 ## 为什么你会爱上 RokBot？
 
+- **🎯 指点快问 & 桌面常驻悬浮 Bot**：桌角常驻透明鼠标穿透的活体小 Bot（右键 0 偏移搜索切换）。按 `Option + Space`（设置已拆出独立一级菜单「桌面快捷与悬浮窗」，支持自定义录制与按住修饰键指屏）一键框选屏幕任意区域——连 RokBot 自身窗口也能截，按 `Tab` 秒切 Bot，内嵌语音输入、语音通话与可缩放看图器。
+- **🎙️ 实时看屏语音通话 & 悬浮通话条**：低延迟 VAD 语音通话支持实时看屏幕边看边答；收起主窗后顶部保留穿透迷你通话条并完整留存多轮记录，支持语音喊停后台任务、断线自动重拨、麦克风诊断、iOS 硬件回声消除与流式听写。
 - **🤖 真正会协作的多 Bot 团队与持久记忆**：灵动有机轮廓头像、群聊 `@mention` 委派、人类可读的 Markdown 记忆（`profile.md` + `log/*.md`）、主动关怀提醒与无损上下文压缩。
-- **🖥️ 有手有眼，真能干活的沙箱云电脑（`boxd`）**：隔离的 Debian Linux 桌面容器，内置 Chromium/Playwright、最多 **8 个并发 Fork 桌面**与全端触控 **noVNC 实时接管**，搭配审批卡片、保险箱隔离与自动审查。
-- **📄 进程内矢量 PDF & 零截图浏览器**：内置 **VMPrint** 直接生成出版级中英文矢量 PDF（**No-Box 模式同样可用**）；可选 **Oasis** 解锁 L1 零截图浏览（0 视觉 Token），按「搜索 → Oasis → 云端 Chromium → 桌面 GUI」自动升级调度。
-- **🔀 任意大模型，OAuth 免重启热切 + 12 级容灾备用**：混用 API Key 与 **OAuth 直接登录**（OpenAI、Claude、Gemini、GitHub Copilot、Qwen 及自定义端点），按 Bot **免重启即时切换**并实时统计 Token 与费用。
-- **📱 全六端真正原生打磨，告别粗糙网页套壳**：**Web**、**Electron 桌面端**、**原生 SwiftUI iOS** 与 **原生 Jetpack Compose Android** 共享统一协议与设计令牌，内置 **38 种语言**、震动反馈与 Cloudflare R2 CDN **`RBDELTA1` 增量 OTA**。
-- **🎙️ 实时语音、交互画布与代码工作台**：低延迟 VAD 语音通话与气泡内转写、可分享的 HTML/JS **交互式画布（Canvas）**，以及内置 **Coding Workbench**（Codex / Claude Code + Git Diff）。
-- **🧩 热插拔插件平台 v2 & `agy-remote`**：支持第三方 HTTPS 注册表、热重载、**热覆盖内置插件（一键恢复）**与**跨插件自动唤醒 Bot 触发器**；官方 **`agy-remote`** 将本机 Antigravity 桌面端深度桥接到对话内。
-- **🔐 零公网暴露 Tailcat 穿透 + `npx rokbot` TUI**：原生加密 P2P 内网穿透（扫码配对，免公网 IP 与端口映射），搭配零依赖全屏终端界面一站搞定部署、模型、Bot 与诊断。
+- **🖥️ 沙箱云电脑（`boxd`）、共享浏览器与本机 CUA v2**：隔离 Debian Linux 桌面容器内置 LibreOffice、反检测 Chromium/Playwright、最多 **8 个并发 Fork 桌面**与 **noVNC 实时接管**；支持**共享浏览器**本地登录态安全同步（告别远程反复输验证码）、Instabox **闲置 30 分钟自动休眠**，以及本机 `cua_batch` 批量连招、实时急停卡与透明悬浮审批。
+- **📄 画布图钉批注、进程内矢量 PDF & 独立悬浮台**：在交互画布上框选/划词打图钉，以富卡片回传 Bot 精准改稿；内置 **VMPrint** 矢量 PDF（No-Box 模式同样可用）；可选 **Oasis** L1 零截图浏览器；**编码工作台**（Codex / Claude Code）与 **`agy-remote`** 支持脱离主窗口置顶悬浮。
+- **🔀 OAuth 2.1 热切、12 级容灾 & 决策路由**：混用 API Key 与 **OAuth 2.1 DCR** 直接登录（OpenAI、Claude、Gemini、GitHub Copilot、Qwen 及自定义端点），提供聊天内授权卡、自适应决策模型路由与实时 Token / 费用统计。
+- **📅 7 档可视化定时任务、FTS5 搜索 & 严格多租户隔离**：全六端告别手写 Cron；新增 `Cmd/Ctrl+L` 划词引用、跨 Bot FTS5 消息/媒体全文检索、全局直搜设置项、可视化 Webhook 请求头/密钥表单，取消 25MB 聊天文件上传上限，并完成数据面/控制面严格多租户隐私隔离。
+- **📱 全六端真正原生打磨 & 增量 OTA**：**Web**、**Electron 桌面端**、**原生 SwiftUI iOS**（TestFlight 公测）与 **原生 Jetpack Compose Android** 共享统一协议与设计令牌，支持 **38 种语言**、后台秒重连、移动端视频双指缩放，以及 Cloudflare R2 **`RBDELTA1` 增量 OTA**（含 Linux AppImage/deb 应用内自动更新）。
+- **🧩 热插拔插件平台 v2 & Tailcat 穿透**：支持第三方 HTTPS 注册表、热重载、热覆盖内置插件（一键恢复）与跨插件自动唤醒 Bot 触发器；内置 **Tailcat** 扫码加密穿透与零依赖 **`npx rokbot`** 全屏 TUI。
 
 ---
 
@@ -85,8 +107,10 @@ RokBot 的控制面（`@rokbot/host`）与执行面（`box`）彻底解耦，从
 | :--- | :--- | :--- | :--- |
 | **容器 Box**（`local`，默认） | `2C/4G` · 推荐 `4C/8G+` | 完整隔离 Linux Shell、GUI、Chromium/Playwright、noVNC、最多 8 个 Fork 桌面 | 大多数个人自托管与团队环境 |
 | **宿主机模式**（`host`） | `1C/512M–1G` · 推荐 `2C/2G+` | 直连宿主机工具链（免 Docker，默认工作区白名单与环境变量脱敏） | Mac mini / 闲置电脑 / 免 Docker 环境 |
-| **远程 Box 池**（`remote`） | Host `1C/512M` + Box `2C/4G+` | 通过内网 / Tailcat 调度 1 台或多台远程 `boxd`，能力与容器 Box 一致 | 低价 VPS 常驻 + 高性能主力机 / 多租户 |
+| **远程 Box 池**（`remote`） | Host `1C/512M` + Box `2C/4G+` | 通过内网 / Tailcat 调度 1 台或多台远程 `boxd` / Instabox（支持**闲置 30 分钟自动休眠**） | 低价 VPS 常驻 + 高性能主力机 / 多租户 |
 | **No-Box 模式**（`none`） | `1C/512M` · 推荐 `1C/1G` | 关闭服务端云端执行；已配对的 RokBot 桌面端仍可执行授权本地工具 | 超低配 VPS / 纯对话、语音与画布协作 |
+
+> **实时环境自适应：** 切换部署模式或从旧版 Host 迁移后，Bot 系统提示词与可用工具集会自动实时适配当前执行环境。
 
 内存参考、安全护栏、环境变量与远程 Box 注册详见 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)。
 
@@ -103,7 +127,8 @@ RokBot 的控制面（`@rokbot/host`）与执行面（`box`）彻底解耦，从
 | **沙箱云电脑** | `boxd` Linux GUI + **noVNC** + **8 Fork** | 持久云端虚拟机 | Docker / E2B / Daytona | 沙箱浏览器与 Shell | 宿主机 / 容器 Shell |
 | **全端原生与体验打磨** | **六端真原生** · **对齐 Grok Bot 水准** · **成熟 SwiftUI & Compose** | 消费级标杆 + Slack/Teams/X | 移动端体验仍较粗糙 | 移动端体验仍较粗糙 | 依赖第三方聊天软件 + Web/CLI |
 | **模型路由与 OAuth** | API Key + **OAuth 热切 + 12 级备用** | 封闭（仅 xAI） | BYOM（API Key + Ollama） | BYOM + 订阅接入 + AG-UI | BYOM（API Key + Ollama） |
-| **语音、画布与矢量 PDF** | 实时语音、交互画布、**进程内 VMPrint PDF** 与可选 **Oasis** 零截图 | 原生语音、有限画布、云端导出 | 可插拔 TTS/STT、Artifacts、MD 导出 | 多模态语音、GenUI、常规浏览器 | 依赖渠道 / 插件 / 脚本 |
+| **指点快问与实时看屏** | **指点快问**、**悬浮 Bot**、**实时看屏通话条** & **共享浏览器** | 指点快问 & 通话条 | Web / 桌面端 | 桌面聊天 | CLI / 第三方应用 |
+| **语音、画布与矢量 PDF** | 实时语音、**画布图钉批注**、**7 档可视化定时**、**进程内 VMPrint PDF** 与可选 **Oasis** | 原生语音、画布批注、云端导出 | 可插拔 TTS/STT、Artifacts、MD 导出 | 多模态语音、GenUI、常规浏览器 | 依赖渠道 / 插件 / 脚本 |
 | **热插拔插件与触发器** | **插件平台 v2** — 热重载、热覆盖、唤醒 Bot 触发器与 `agy-remote` RPC | 闭源集成 | MCP 与应用连接器 | MCP、Composio 与 AG-UI | 20+ 消息渠道与技能 |
 | **内网穿透与 OTA** | **Tailcat 扫码穿透** & **`RBDELTA1` 增量 OTA**（Cloudflare CDN） | 云端托管与自动更新 | 用户自配 / 常规发版 | 用户自配 / 常规发版 | 用户自配 / 手动拉取 |
 | **定价与许可证** | 免费自托管（`AGPL-3.0-or-later + No Claude`）/ 可选商业授权 | 付费订阅（闭源） | 免费自托管 / 云端 `$15–$199+/月`（Apache-2.0） | 核心免费 / 云端 `~$5/月起`（MIT） | 免费自托管（开源） |

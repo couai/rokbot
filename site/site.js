@@ -52,6 +52,7 @@
     var mobileViewBtns = $$('[data-demo-mobile-view]');
     var resetBtn = $('#demoResetBtn');
     var detailToggleBtn = $('#demoToggleDetailBtn');
+    var settingsBtn = $('#demoSettingsBtn');
     var detailOpen = false;
     var userChoseViewport = false;
 
@@ -113,6 +114,7 @@
     scenarioBtns.forEach(function (btn) {
       btn.addEventListener('click', function () {
         var botId = btn.getAttribute('data-demo-scenario') || 'nova';
+        var action = btn.getAttribute('data-demo-action') || '';
         var wbMode = btn.getAttribute('data-demo-mode-target') || 'chat';
         scenarioBtns.forEach(function (x) {
           var on = x === btn;
@@ -122,12 +124,13 @@
         var payload = {
           type: 'rokbot-demo:select-scenario',
           bot: botId,
+          action: action,
           workspaceMode: wbMode,
-          mobileView: wbMode === 'workbench' ? 'chat' : 'chat'
+          mobileView: action === 'routines' ? 'detail' : 'chat'
         };
         postTo(desktopFrame, payload);
         postTo(mobileFrame, payload);
-        if (wbMode !== 'workbench') setMobilePillActive('chat');
+        if (wbMode !== 'workbench') setMobilePillActive(action === 'routines' ? 'detail' : 'chat');
       });
     });
 
@@ -146,12 +149,18 @@
       });
     }
 
+    if (settingsBtn) {
+      settingsBtn.addEventListener('click', function () {
+        postTo(desktopFrame, { type: 'rokbot-demo:trigger-action', action: 'settings-search' });
+      });
+    }
+
     if (resetBtn) {
       resetBtn.addEventListener('click', function () {
         postTo(desktopFrame, { type: 'rokbot-demo:reset' });
         postTo(mobileFrame, { type: 'rokbot-demo:reset' });
         scenarioBtns.forEach(function (x) {
-          var on = x.getAttribute('data-demo-scenario') === 'nova';
+          var on = x.getAttribute('data-demo-scenario') === 'nova' && !x.getAttribute('data-demo-action');
           x.classList.toggle('is-active', on);
           x.setAttribute('aria-selected', String(on));
         });
@@ -289,7 +298,7 @@
         var hv = host.versionName || host.version;
         if (hostVerEl && hv) {
           var hsz = fmtMB(host.size);
-          hostVerEl.textContent = 'v' + String(hv).replace(/^v/, '') + ' · Node ≥ 22' + (hsz ? ' · ' + hsz : '');
+          hostVerEl.textContent = 'v' + String(hv).replace(/^v/, '') + ' · Node ≥ 24' + (hsz ? ' · ' + hsz : '');
         }
         setHref('[data-dl-link="host"]', host.url || host.downloadUrl);
         setHref('[data-dl-link="host-script"]', host.installScriptUrl);
@@ -346,24 +355,27 @@
     if (e.key === 'Escape') closeLb();
   });
 
-  // 7. Lazy-load Launch Video
-  var playBtn = $('#videoPlayBtn');
-  var videoBox = $('#videoBox');
-  if (playBtn && videoBox) {
-    playBtn.addEventListener('click', function () {
-      var src = playBtn.getAttribute('data-video-src');
-      var poster = playBtn.getAttribute('data-video-poster');
+  // 7. Lazy-load Launch Videos (supports multiple video cards cleanly)
+  $$('.video-box').forEach(function (box) {
+    var btn = $('.video-play-btn', box);
+    if (!btn) return;
+    btn.addEventListener('click', function () {
+      var src = btn.getAttribute('data-video-src');
+      var poster = btn.getAttribute('data-video-poster');
       if (!src) return;
+      $$('.video-box video').forEach(function (other) {
+        if (!other.paused) other.pause();
+      });
       var v = document.createElement('video');
       v.src = src;
       if (poster) v.poster = poster;
       v.controls = true;
       v.autoplay = true;
       v.playsInline = true;
-      videoBox.innerHTML = '';
-      videoBox.appendChild(v);
+      box.innerHTML = '';
+      box.appendChild(v);
     });
-  }
+  });
 
   // 8. Copy code buttons
   $$('[data-copy-target]').forEach(function (btn) {

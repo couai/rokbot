@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+set -euo pipefail
+exec node /usr/local/share/rokbot/stealth/shared-browser-state.mjs "$@"

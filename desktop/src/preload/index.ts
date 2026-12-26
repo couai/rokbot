@@ -5,16 +5,24 @@ import {
   type DesktopAccount,
   type DesktopAppCommand,
   type DesktopBootSnapshot,
+  type DesktopCallBarState,
   type DesktopDeepLink,
   type DesktopDownloadEvent,
   type DesktopMenuCommand,
+  type DesktopMountState,
   type DesktopNotificationPreferences,
   type DesktopPlatform,
+  type DesktopStagedAttachmentResult,
   type DesktopSwipeDirection,
   type DesktopUpdateInfo,
+  type FloatingApprovalResolvePayload,
+  type FloatingApprovalState,
   type HostConnectionState,
   type HostEvent,
   type RokBotDesktopBridge,
+  type ScreenPickEventPayload,
+  type ScreenPickItem,
+  type ScreenPickOverlayState,
   type SoundName,
   type Unsub,
   type WindowStateSnapshot,
@@ -64,6 +72,19 @@ const appCommandListeners = new Set<(cmd: DesktopAppCommand) => void>();
 const powerResumeListeners = new Set<() => void>();
 const cuaStatusListeners = new Set<(s: CuaDriverSnapshot) => void>();
 const workbenchEventListeners = new Set<(e: unknown) => void>();
+const desktopMountListeners = new Set<(s: DesktopMountState) => void>();
+const desktopMountDismissMenuListeners = new Set<() => void>();
+const callBarStateListeners = new Set<(s: DesktopCallBarState) => void>();
+const callBarActionListeners = new Set<(a: 'hangup' | 'toggle-mute' | 'focus-chat' | 'toggle-vision') => void>();
+const callBarTextListeners = new Set<(text: string) => void>();
+const spotlightFocusAgentListeners = new Set<(agentId: string) => void>();
+const screenPickStateListeners = new Set<(state: ScreenPickOverlayState) => void>();
+const screenPickPickedListeners = new Set<(payload: ScreenPickEventPayload) => void>();
+const screenPickUnpickedListeners = new Set<(pickId: string) => void>();
+const screenPickVoicePickedListeners = new Set<(item: ScreenPickItem) => void>();
+const screenPickTabSwitchListeners = new Set<(delta: 1 | -1) => void>();
+const floatingApprovalStateListeners = new Set<(state: FloatingApprovalState) => void>();
+const floatingApprovalResolvedListeners = new Set<(payload: FloatingApprovalResolvePayload) => void>();
 const downloadEventListeners = new Set<(e: DesktopDownloadEvent) => void>();
 
 // Play notification sounds (built-in WAV base64 or custom audio data URL) in the renderer context.
@@ -168,6 +189,61 @@ ipcRenderer.on(IPC.CUA_STATUS_CHANGED, (_event, status: CuaDriverSnapshot) => {
 
 ipcRenderer.on(IPC.WORKBENCH_EVENT, (_event, payload: unknown) => {
   for (const cb of workbenchEventListeners) cb(payload);
+});
+
+ipcRenderer.on(IPC.DESKTOP_MOUNT_STATE_CHANGED, (_event, state: DesktopMountState) => {
+  for (const cb of desktopMountListeners) cb(state);
+});
+
+ipcRenderer.on(IPC.DESKTOP_MOUNT_DISMISS_MENU, () => {
+  for (const cb of desktopMountDismissMenuListeners) cb();
+});
+
+ipcRenderer.on(IPC.CALL_BAR_STATE_CHANGED, (_event, state: DesktopCallBarState) => {
+  for (const cb of callBarStateListeners) cb(state);
+});
+
+ipcRenderer.on(
+  IPC.CALL_BAR_ACTION_EVENT,
+  (_event, action: 'hangup' | 'toggle-mute' | 'focus-chat' | 'toggle-vision') => {
+    for (const cb of callBarActionListeners) cb(action);
+  },
+);
+
+ipcRenderer.on(IPC.CALL_BAR_TEXT_EVENT, (_event, text: string) => {
+  for (const cb of callBarTextListeners) cb(text);
+});
+
+ipcRenderer.on(IPC.SPOTLIGHT_FOCUS_AGENT, (_event, agentId: string) => {
+  for (const cb of spotlightFocusAgentListeners) cb(agentId);
+});
+
+ipcRenderer.on(IPC.SCREEN_PICK_STATE_CHANGED, (_event, state: ScreenPickOverlayState) => {
+  for (const cb of screenPickStateListeners) cb(state);
+});
+
+ipcRenderer.on(IPC.SCREEN_PICK_PICKED, (_event, payload: ScreenPickEventPayload) => {
+  for (const cb of screenPickPickedListeners) cb(payload);
+});
+
+ipcRenderer.on(IPC.SCREEN_PICK_UNPICKED, (_event, pickId: string) => {
+  for (const cb of screenPickUnpickedListeners) cb(pickId);
+});
+
+ipcRenderer.on(IPC.SCREEN_PICK_VOICE_PICKED, (_event, item: ScreenPickItem) => {
+  for (const cb of screenPickVoicePickedListeners) cb(item);
+});
+
+ipcRenderer.on(IPC.SCREEN_PICK_TAB_SWITCH, (_event, delta: 1 | -1) => {
+  for (const cb of screenPickTabSwitchListeners) cb(delta);
+});
+
+ipcRenderer.on(IPC.FLOATING_APPROVAL_STATE_CHANGED, (_event, state: FloatingApprovalState) => {
+  for (const cb of floatingApprovalStateListeners) cb(state);
+});
+
+ipcRenderer.on(IPC.FLOATING_APPROVAL_RESOLVED, (_event, payload: FloatingApprovalResolvePayload) => {
+  for (const cb of floatingApprovalResolvedListeners) cb(payload);
 });
 
 ipcRenderer.on(IPC.FILES_DOWNLOAD_EVENT, (_event, payload: DesktopDownloadEvent) => {
@@ -331,6 +407,10 @@ const bridge: RokBotDesktopBridge = {
     setTitleBarOverlayTone: (tone) => ipcRenderer.send(IPC.WINDOW_SET_TITLEBAR_OVERLAY_TONE, tone),
     setViewingAgent: (agentId) => ipcRenderer.send(IPC.WINDOW_SET_VIEWING_AGENT, agentId),
     openPopout: (agentId) => ipcRenderer.invoke(IPC.WINDOW_OPEN_POPOUT, agentId),
+    openWorkbenchPopout: (tabId, opts) =>
+      ipcRenderer.invoke(IPC.WINDOW_OPEN_WORKBENCH_POPOUT, { tabId, ...(opts ?? {}) }),
+    setAlwaysOnTop: (alwaysOnTop) => ipcRenderer.invoke(IPC.WINDOW_SET_ALWAYS_ON_TOP, Boolean(alwaysOnTop)),
+    getAlwaysOnTop: () => ipcRenderer.invoke(IPC.WINDOW_GET_ALWAYS_ON_TOP),
     toggleSpotlight: () => ipcRenderer.invoke(IPC.WINDOW_TOGGLE_SPOTLIGHT),
     hideSpotlight: () => ipcRenderer.invoke(IPC.WINDOW_HIDE_SPOTLIGHT),
     showContextMenu: (req) => ipcRenderer.invoke(IPC.WINDOW_SHOW_CONTEXT_MENU, req),
@@ -419,6 +499,202 @@ const bridge: RokBotDesktopBridge = {
     emergencyStop: (reason) => ipcRenderer.invoke(IPC.CUA_EMERGENCY_STOP, reason),
     resetEmergencyStop: () => ipcRenderer.invoke(IPC.CUA_RESET_EMERGENCY_STOP),
     onStatusChanged: (cb) => addListener(cuaStatusListeners, cb),
+  },
+
+  attachments: {
+    stageBlob: async (blob, filename, mimeType) => {
+      const STAGE_CHUNK_BYTES = 1024 * 1024;
+      const isBlobLike = (v: Blob | ArrayBuffer | Uint8Array): v is Blob =>
+        typeof v === 'object' && v !== null && 'size' in v && typeof v.arrayBuffer === 'function';
+      const totalSize = isBlobLike(blob) ? blob.size : blob.byteLength;
+      const channel = new MessageChannel();
+      const { port1, port2 } = channel;
+      let resolveDone!: (res: DesktopStagedAttachmentResult) => void;
+      let rejectDone!: (err: Error) => void;
+      const donePromise = new Promise<DesktopStagedAttachmentResult>((resolve, reject) => {
+        resolveDone = resolve;
+        rejectDone = reject;
+      });
+      const ackWaiters = new Map<number, { resolve: () => void; reject: (err: Error) => void }>();
+      port1.onmessage = (evt) => {
+        const msg = evt.data as {
+          op?: string;
+          seq?: number;
+          stageId?: string;
+          size?: number;
+          sha256?: string;
+          filename?: string;
+          message?: string;
+        };
+        if (msg?.op === 'ack' && typeof msg.seq === 'number') {
+          const w = ackWaiters.get(msg.seq);
+          if (w) {
+            ackWaiters.delete(msg.seq);
+            w.resolve();
+          }
+        } else if (msg?.op === 'done' && msg.stageId) {
+          resolveDone({
+            stageId: msg.stageId,
+            size: msg.size ?? totalSize,
+            sha256: msg.sha256 ?? '',
+            filename: msg.filename ?? filename,
+          });
+          port1.close();
+        } else if (msg?.op === 'error') {
+          const err = new Error(msg.message || 'Attachment staging failed');
+          for (const w of ackWaiters.values()) w.reject(err);
+          ackWaiters.clear();
+          rejectDone(err);
+          port1.close();
+        }
+      };
+      port1.start();
+      ipcRenderer.postMessage(
+        IPC.ATTACHMENT_STAGE_OPEN_PORT,
+        { filename, mimeType, totalSize },
+        [port2],
+      );
+      try {
+        let offset = 0;
+        let seq = 0;
+        while (offset < totalSize) {
+          const end = Math.min(totalSize, offset + STAGE_CHUNK_BYTES);
+          let bytes: Uint8Array;
+          if (isBlobLike(blob)) {
+            bytes = new Uint8Array(await blob.slice(offset, end).arrayBuffer());
+          } else if (ArrayBuffer.isView(blob)) {
+            const view = new Uint8Array(blob.buffer, blob.byteOffset, blob.byteLength);
+            bytes = view.slice(offset, end);
+          } else {
+            bytes = new Uint8Array(blob.slice(offset, end));
+          }
+          seq += 1;
+          const mySeq = seq;
+          const ackP = new Promise<void>((resolve, reject) => {
+            ackWaiters.set(mySeq, { resolve, reject });
+          });
+          // Note: Electron 45 MessagePortMain deserializes transferred ArrayBuffers in the
+          // transfer list as `evt.data === null`; send structured-cloned Uint8Array chunks instead.
+          port1.postMessage({ op: 'chunk', seq: mySeq, bytes });
+          await ackP;
+          offset = end;
+        }
+        port1.postMessage({ op: 'finish' });
+        return await donePromise;
+      } catch (err) {
+        try {
+          port1.postMessage({ op: 'abort' });
+        } catch {
+          // ignore
+        }
+        port1.close();
+        throw err;
+      }
+    },
+    readChunk: (stageId, offset, length) =>
+      ipcRenderer.invoke(IPC.ATTACHMENT_STAGE_READ_CHUNK, { stageId, offset, length }),
+    release: (stageId) => ipcRenderer.invoke(IPC.ATTACHMENT_STAGE_RELEASE, stageId),
+  },
+
+  desktopMount: {
+    getState: () => ipcRenderer.invoke(IPC.DESKTOP_MOUNT_GET),
+    show: (agentId) => ipcRenderer.invoke(IPC.DESKTOP_MOUNT_SHOW, agentId),
+    hide: () => ipcRenderer.invoke(IPC.DESKTOP_MOUNT_HIDE),
+    setIgnoreMouse: (ignore) => ipcRenderer.invoke(IPC.DESKTOP_MOUNT_SET_IGNORE_MOUSE, Boolean(ignore)),
+    move: (x, y) => ipcRenderer.invoke(IPC.DESKTOP_MOUNT_MOVE, { x, y }),
+    resize: (width, height, opts) => ipcRenderer.invoke(IPC.DESKTOP_MOUNT_RESIZE, { width, height, ...(opts ?? {}) }),
+    dragStart: () => ipcRenderer.invoke(IPC.DESKTOP_MOUNT_DRAG_START),
+    dragMove: () => {
+      ipcRenderer.send(IPC.DESKTOP_MOUNT_DRAG_MOVE);
+    },
+    dragEnd: (persist) => ipcRenderer.invoke(IPC.DESKTOP_MOUNT_DRAG_END, persist),
+    setAgent: (agentId) => ipcRenderer.invoke(IPC.DESKTOP_MOUNT_SET_AGENT, agentId),
+    onStateChanged: (cb) => addListener(desktopMountListeners, cb),
+    onDismissMenu: (cb) => addListener(desktopMountDismissMenuListeners, cb),
+  },
+
+  callBar: {
+    getState: () => ipcRenderer.invoke(IPC.CALL_BAR_GET),
+    show: (state) => ipcRenderer.invoke(IPC.CALL_BAR_SHOW, state),
+    hide: () => ipcRenderer.invoke(IPC.CALL_BAR_HIDE),
+    updateState: (patch) => ipcRenderer.invoke(IPC.CALL_BAR_UPDATE_STATE, patch),
+    setInteractive: (interactive) => ipcRenderer.invoke(IPC.CALL_BAR_SET_INTERACTIVE, Boolean(interactive)),
+    resize: (width, height, opts) => ipcRenderer.invoke(IPC.CALL_BAR_RESIZE, { width, height, ...(opts ?? {}) }),
+    dragStart: () => ipcRenderer.invoke(IPC.CALL_BAR_DRAG_START),
+    dragMove: () => {
+      ipcRenderer.send(IPC.CALL_BAR_DRAG_MOVE);
+    },
+    dragEnd: () => ipcRenderer.invoke(IPC.CALL_BAR_DRAG_END),
+    sendText: (text) => ipcRenderer.invoke(IPC.CALL_BAR_SEND_TEXT, text),
+    onTextInput: (cb) => addListener(callBarTextListeners, cb),
+    sendAction: (action) => ipcRenderer.invoke(IPC.CALL_BAR_ACTION, action),
+    onStateChanged: (cb) => addListener(callBarStateListeners, cb),
+    onAction: (cb) => addListener(callBarActionListeners, cb),
+  },
+
+  voice: {
+    captureScreenFrame: (params) => ipcRenderer.invoke(IPC.VOICE_CAPTURE_SCREEN_FRAME, params),
+    resetVisionSession: (callId) => ipcRenderer.invoke(IPC.VOICE_RESET_VISION_SESSION, callId),
+  },
+
+  spotlight: {
+    getPrefs: () => ipcRenderer.invoke(IPC.SPOTLIGHT_GET_PREFS),
+    setPrefs: (patch) => ipcRenderer.invoke(IPC.SPOTLIGHT_SET_PREFS, patch),
+    resize: (width, height) => ipcRenderer.invoke(IPC.SPOTLIGHT_RESIZE, { width, height }),
+    setIgnoreMouse: (ignore) => ipcRenderer.invoke(IPC.SPOTLIGHT_SET_IGNORE_MOUSE, ignore),
+    dragStart: () => ipcRenderer.invoke(IPC.SPOTLIGHT_DRAG_START),
+    dragMove: () => {
+      ipcRenderer.send(IPC.SPOTLIGHT_DRAG_MOVE);
+    },
+    dragEnd: () => ipcRenderer.invoke(IPC.SPOTLIGHT_DRAG_END),
+    openWithBot: (agentId, opts) =>
+      ipcRenderer.invoke(IPC.SPOTLIGHT_OPEN_WITH_BOT, { agentId, ...(opts ?? {}) }),
+    onFocusAgent: (cb) => addListener(spotlightFocusAgentListeners, cb),
+  },
+
+  screenPick: {
+    start: (opts) => ipcRenderer.invoke(IPC.SCREEN_PICK_START, opts),
+    stop: () => ipcRenderer.invoke(IPC.SCREEN_PICK_STOP),
+    setBot: (bot) => ipcRenderer.invoke(IPC.SCREEN_PICK_SET_BOT, bot),
+    unselect: (pickId) => ipcRenderer.invoke(IPC.SCREEN_PICK_UNSELECT, pickId),
+    getState: () => ipcRenderer.invoke(IPC.SCREEN_PICK_GET_STATE),
+    overlayHover: (point) => {
+      ipcRenderer.send(IPC.SCREEN_PICK_OVERLAY_HOVER, point);
+    },
+    overlayPick: (point, opts) => ipcRenderer.invoke(IPC.SCREEN_PICK_OVERLAY_PICK, { point, ...(opts ?? {}) }),
+    overlayPickArea: (rect, opts) =>
+      ipcRenderer.invoke(IPC.SCREEN_PICK_OVERLAY_PICK_AREA, { rect, ...(opts ?? {}) }),
+    overlayTabSwitch: (delta) => {
+      ipcRenderer.send(IPC.SCREEN_PICK_OVERLAY_TAB_SWITCH, delta);
+    },
+    overlayCancel: () => {
+      ipcRenderer.send(IPC.SCREEN_PICK_OVERLAY_CANCEL);
+    },
+    onStateChanged: (cb) => addListener(screenPickStateListeners, cb),
+    onPicked: (cb) => addListener(screenPickPickedListeners, cb),
+    onUnpicked: (cb) => addListener(screenPickUnpickedListeners, cb),
+    onVoicePicked: (cb) => addListener(screenPickVoicePickedListeners, cb),
+    onTabSwitch: (cb) => addListener(screenPickTabSwitchListeners, cb),
+  },
+
+  floatingApproval: {
+    getState: () => ipcRenderer.invoke(IPC.FLOATING_APPROVAL_GET),
+    show: (payload) => ipcRenderer.invoke(IPC.FLOATING_APPROVAL_SHOW, payload),
+    hide: () => ipcRenderer.invoke(IPC.FLOATING_APPROVAL_HIDE),
+    resolve: (payload) => ipcRenderer.invoke(IPC.FLOATING_APPROVAL_RESOLVE, payload),
+    setIgnoreMouse: (ignore) => ipcRenderer.invoke(IPC.FLOATING_APPROVAL_SET_IGNORE_MOUSE, ignore),
+    onStateChanged: (cb) => addListener(floatingApprovalStateListeners, cb),
+    onResolved: (cb) => addListener(floatingApprovalResolvedListeners, cb),
+  },
+
+  cuaIndicator: {
+    setIgnoreMouse: (ignore) => ipcRenderer.invoke(IPC.CUA_INDICATOR_SET_IGNORE_MOUSE, ignore),
+  },
+
+  sharedBrowser: {
+    openLogin: (url) => ipcRenderer.invoke(IPC.SHARED_BROWSER_OPEN_LOGIN, url),
+    extractCookies: (domains) => ipcRenderer.invoke(IPC.SHARED_BROWSER_EXTRACT_COOKIES, domains),
+    clearSession: () => ipcRenderer.invoke(IPC.SHARED_BROWSER_CLEAR),
   },
 
   codex: {

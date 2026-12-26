@@ -44,6 +44,7 @@ import {
   type VncPointerMode,
   type VncStickyModifiers,
 } from './vnc-helpers';
+import { SharedBrowserStage } from './SharedBrowserStage';
 
 export interface QuickKeyDef {
   id: string;
@@ -168,6 +169,9 @@ export const CloudComputerModal: React.FC = () => {
   const closeComputerModal = useUiStore((s) => s.closeComputerModal);
   const pushToast = useUiStore((s) => s.pushToast);
   const bumpForeverBoxRevision = useUiStore((s) => s.bumpForeverBoxRevision);
+  const vncExitShortcut = useUiStore((s) => s.vncExitShortcut);
+  const setVncExitShortcut = useUiStore((s) => s.setVncExitShortcut);
+  const setVncThumbnail = useUiStore((s) => s.setVncThumbnail);
 
   const agentId = computerModal?.agentId ?? '';
   const boxRevision = useUiStore((s) => (agentId ? (s.foreverBoxRevisionByAgent[agentId] ?? 0) : 0));
@@ -195,6 +199,13 @@ export const CloudComputerModal: React.FC = () => {
   const [clipboardOpen, setClipboardOpen] = useState(false);
   const [keysOpen, setKeysOpen] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
+  const [syncOpen, setSyncOpen] = useState(false);
+  const [stageMode, setStageMode] = useState<'vnc' | 'shared-browser'>('vnc');
+  const [syncUrl, setSyncUrl] = useState('https://');
+  const [syncDomains, setSyncDomains] = useState('');
+  const [syncJson, setSyncJson] = useState('');
+  const [syncBusy, setSyncBusy] = useState(false);
+  const [syncStatus, setSyncStatus] = useState<string | null>(null);
   const [clipboardText, setClipboardText] = useState('');
   const [remoteClipboard, setRemoteClipboard] = useState('');
   const [computerNodes, setComputerNodes] = useState<ComputerNodeInfo[]>([]);
@@ -343,6 +354,7 @@ export const CloudComputerModal: React.FC = () => {
   }, [clearWatchHintTimer]);
 
   const handleMinimize = useCallback(() => {
+    postVncCmd({ rokbotVncCmd: 'captureThumbnail' });
     clearWatchHintTimer();
     if (focusProbeTimerRef.current) {
       clearTimeout(focusProbeTimerRef.current);
@@ -350,7 +362,7 @@ export const CloudComputerModal: React.FC = () => {
     }
     closeComputerModal();
     focusComposerInput();
-  }, [clearWatchHintTimer, closeComputerModal]);
+  }, [clearWatchHintTimer, closeComputerModal, postVncCmd]);
 
   const loadStatus = useCallback(
     async (ensureIfStopped = false) => {
@@ -395,6 +407,9 @@ export const CloudComputerModal: React.FC = () => {
     setClipboardOpen(false);
     setKeysOpen(false);
     setHelpOpen(false);
+    setSyncOpen(false);
+    setStageMode('vnc');
+    setSyncStatus(null);
     setClipboardText('');
     setRemoteClipboard('');
     lastSyncedClipboardRef.current = '';
@@ -541,6 +556,7 @@ export const CloudComputerModal: React.FC = () => {
         postVncCmd({ rokbotVncCmd: 'setViewOnly', value: !wantInteractive });
         postVncCmd({ rokbotVncCmd: 'setResizeMode', mode: 'scale' });
         postVncCmd({ rokbotVncCmd: 'setPointerMode', mode: pointerModeRef.current });
+        postVncCmd({ rokbotVncCmd: 'setExitShortcut', shortcut: vncExitShortcut });
         if (wantInteractive) {
           focusRemoteCanvas();
         }
@@ -548,6 +564,37 @@ export const CloudComputerModal: React.FC = () => {
 
       if (data.event === 'watchClick') {
         triggerWatchHalo();
+        return;
+      }
+
+      if (data.event === 'exitShortcut') {
+        viewOnlyResyncCountRef.current = 0;
+        interactiveRef.current = false;
+        setInteractive(false);
+        initialViewOnlyRef.current = true;
+        postVncCmd({ rokbotVncCmd: 'setViewOnly', value: true });
+        pushToast(bi(`已通过 ${vncExitShortcut} 退出控制模式`, `Exited control mode (${vncExitShortcut})`, lang), 'info');
+        return;
+      }
+
+      if (data.event === 'thumbnail' && typeof data.dataUrl === 'string' && data.dataUrl.startsWith('data:image/')) {
+        if (agentId) setVncThumbnail(agentId, data.dataUrl);
+        return;
+      }
+
+      if (data.event === 'hostKeyEvent' && typeof data.key === 'string') {
+        window.dispatchEvent(
+          new KeyboardEvent('keydown', {
+            key: data.key,
+            code: typeof data.code === 'string' ? data.code : '',
+            ctrlKey: Boolean(data.ctrlKey),
+            metaKey: Boolean(data.metaKey),
+            shiftKey: Boolean(data.shiftKey),
+            altKey: Boolean(data.altKey),
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
         return;
       }
 
@@ -662,7 +709,18 @@ export const CloudComputerModal: React.FC = () => {
 
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
-  }, [computerModal, triggerWatchHalo, pushToast, lang, focusRemoteCanvas, postVncCmd]);
+  }, [computerModal, triggerWatchHalo, pushToast, lang, focusRemoteCanvas, postVncCmd, vncExitShortcut, agentId, setVncThumbnail]);
+
+  // Keep VNC exit shortcut synced & capture periodic live thumbnails for BotScreenPreviewCard
+  useEffect(() => {
+    if (!computerModal || vncPhase !== 'connected') return;
+    postVncCmd({ rokbotVncCmd: 'setExitShortcut', shortcut: vncExitShortcut });
+    postVncCmd({ rokbotVncCmd: 'captureThumbnail' });
+    const timer = window.setInterval(() => {
+      postVncCmd({ rokbotVncCmd: 'captureThumbnail' });
+    }, 8_000);
+    return () => window.clearInterval(timer);
+  }, [computerModal, vncPhase, vncExitShortcut, postVncCmd]);
 
   // Always-on automatic bidirectional clipboard sync on connect, focus, visibility, pointer, and paste
   useEffect(() => {
@@ -743,8 +801,9 @@ export const CloudComputerModal: React.FC = () => {
     if (!computerModal) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
-      if (helpOpen || clipboardOpen || keysOpen || moreOpen) {
+      if (syncOpen || helpOpen || clipboardOpen || keysOpen || moreOpen) {
         e.stopPropagation();
+        setSyncOpen(false);
         setHelpOpen(false);
         setClipboardOpen(false);
         setKeysOpen(false);
@@ -758,7 +817,7 @@ export const CloudComputerModal: React.FC = () => {
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [computerModal, interactive, helpOpen, clipboardOpen, keysOpen, moreOpen, handleMinimize]);
+  }, [computerModal, interactive, syncOpen, helpOpen, clipboardOpen, keysOpen, moreOpen, handleMinimize]);
 
   useEffect(() => {
     if (!moreOpen && !clipboardOpen && !keysOpen) return;
@@ -1005,7 +1064,7 @@ export const CloudComputerModal: React.FC = () => {
   const hasActiveHandoff = Boolean(box?.handoff);
   const subjectLabel = agent?.name ? `${agent.name}` : bi('桌面', 'desktop', lang);
   const windows = box?.windows ?? [];
-  const showControlBar = isLive;
+  const showControlBar = isLive && stageMode === 'vnc';
 
   const renderQuickKeyIcon = (id: string) => {
     if (id === 'left') return <ArrowLeft className="w-3 h-3" />;
@@ -1055,6 +1114,37 @@ export const CloudComputerModal: React.FC = () => {
           className="flex items-center gap-2 shrink-0"
           style={{ WebkitAppRegion: 'no-drag' } as React.CSSProperties}
         >
+          {Boolean(getDesktopBridge()?.sharedBrowser) && (
+            <div
+              data-testid="computer-stage-mode-switch"
+              className="flex items-center gap-0.5 p-0.5 rounded-full bg-white/10 border border-white/10"
+            >
+              <button
+                type="button"
+                data-testid="computer-mode-vnc-btn"
+                onClick={() => setStageMode('vnc')}
+                className={`h-6 px-2.5 rounded-full text-[11.5px] font-medium cursor-pointer transition ${
+                  stageMode === 'vnc'
+                    ? 'bg-white text-[#141414]'
+                    : 'text-white/75 hover:text-white'
+                }`}
+              >
+                {bi('云桌面', 'Desktop', lang)}
+              </button>
+              <button
+                type="button"
+                data-testid="computer-mode-shared-browser-btn"
+                onClick={() => setStageMode('shared-browser')}
+                className={`h-6 px-2.5 rounded-full text-[11.5px] font-medium cursor-pointer transition ${
+                  stageMode === 'shared-browser'
+                    ? 'bg-white text-[#141414]'
+                    : 'text-white/75 hover:text-white'
+                }`}
+              >
+                {bi('共享浏览器登录', 'Shared Browser', lang)}
+              </button>
+            </div>
+          )}
           {hasActiveHandoff && !showControlBar && (
             <button
               type="button"
@@ -1142,7 +1232,14 @@ export const CloudComputerModal: React.FC = () => {
                 : 'min(100cqw, calc(100cqh * 1280 / 800))',
             }}
           >
-            {isLive ? (
+            {stageMode === 'shared-browser' && Boolean(getDesktopBridge()?.sharedBrowser) && agentId ? (
+              <SharedBrowserStage
+                agentId={agentId}
+                lang={lang}
+                initialUrl={syncUrl && syncUrl !== 'https://' ? syncUrl : 'https://www.google.com'}
+                onToast={(msg, tone) => pushToast(msg, tone)}
+              />
+            ) : isLive ? (
               <>
                 <iframe
                   ref={iframeRef}
@@ -1547,6 +1644,23 @@ export const CloudComputerModal: React.FC = () => {
 
                       <button
                         type="button"
+                        data-testid="computer-sync-browser-btn"
+                        onClick={() => {
+                          setMoreOpen(false);
+                          setClipboardOpen(false);
+                          setKeysOpen(false);
+                          setHelpOpen(false);
+                          setSyncStatus(null);
+                          setSyncOpen(true);
+                        }}
+                        className="w-full px-2.5 py-2 rounded-lg text-left text-[12.5px] hover:bg-white/10 flex items-center gap-2 cursor-pointer transition"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5 text-white/75" />
+                        <span>{bi('同步浏览器登录态', 'Sync Browser Login', lang)}</span>
+                      </button>
+
+                      <button
+                        type="button"
                         data-testid="computer-clipboard-btn"
                         onClick={() => {
                           setMoreOpen(false);
@@ -1822,6 +1936,252 @@ export const CloudComputerModal: React.FC = () => {
         </div>
       </div>
 
+      {/* Shared Browser Session Sync Modal */}
+      {syncOpen && (() => {
+        const desktopShared = getDesktopBridge()?.sharedBrowser;
+        const parseDomains = (): string[] =>
+          syncDomains
+            .split(/[\s,]+/)
+            .map((d) => d.trim().toLowerCase())
+            .filter(Boolean);
+        const handleUrlChange = (val: string) => {
+          setSyncUrl(val);
+          try {
+            const u = new URL(val);
+            if (u.hostname && u.hostname.includes('.') && !syncDomains.trim()) {
+              setSyncDomains(u.hostname.replace(/^www\./, ''));
+            }
+          } catch {
+            // ignore partial URL while typing
+          }
+        };
+        const handleOpenLogin = async () => {
+          if (!desktopShared) return;
+          setSyncBusy(true);
+          setSyncStatus(null);
+          try {
+            const res = await desktopShared.openLogin(syncUrl.trim());
+            setSyncStatus(
+              res.ok
+                ? bi('已打开独立登录窗口，登录完成后点击「提取并同步」', 'Login window opened. Click Extract & Sync after signing in.', lang)
+                : bi('无法打开登录窗口', 'Failed to open login window', lang),
+            );
+          } catch (err) {
+            setSyncStatus(err instanceof Error ? err.message : String(err));
+          } finally {
+            setSyncBusy(false);
+          }
+        };
+        const handleExtractAndSync = async () => {
+          if (!desktopShared) return;
+          const domains = parseDomains();
+          if (domains.length === 0) {
+            setSyncStatus(bi('请先填写至少一个域名（如 github.com）', 'Enter at least one allowed domain (e.g. github.com)', lang));
+            return;
+          }
+          setSyncBusy(true);
+          setSyncStatus(null);
+          try {
+            const extracted = await desktopShared.extractCookies(domains);
+            if (!extracted.ok) throw new Error(bi('提取本地 Cookie 失败', 'Failed to extract local cookies', lang));
+            const res = await api.importSharedBrowserState(agentId, {
+              allowedHosts: domains,
+              cookies: extracted.cookies as unknown as Array<Record<string, unknown>>,
+            });
+            const count = res.importedCookies ?? extracted.cookies.length;
+            const msg = bi(`已同步 ${count} 条 Cookie 到云电脑`, `Synced ${count} cookies to cloud computer`, lang);
+            setSyncStatus(msg);
+            pushToast(msg, 'success');
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            setSyncStatus(msg);
+            pushToast(msg, 'danger');
+          } finally {
+            setSyncBusy(false);
+          }
+        };
+        const handleExportCloud = async () => {
+          const domains = parseDomains();
+          if (domains.length === 0) {
+            setSyncStatus(bi('请先填写要导出的域名', 'Enter domains to export', lang));
+            return;
+          }
+          setSyncBusy(true);
+          setSyncStatus(null);
+          try {
+            const res = await api.exportSharedBrowserState(agentId, domains);
+            setSyncJson(JSON.stringify({ allowedHosts: res.allowedHosts, cookies: res.cookies, storage: res.storage ?? [] }, null, 2));
+            setSyncStatus(bi(`已导出 ${res.cookies?.length ?? 0} 条 Cookie`, `Exported ${res.cookies?.length ?? 0} cookies`, lang));
+          } catch (err) {
+            setSyncStatus(err instanceof Error ? err.message : String(err));
+          } finally {
+            setSyncBusy(false);
+          }
+        };
+        const handleImportJson = async () => {
+          setSyncBusy(true);
+          setSyncStatus(null);
+          try {
+            const parsed = JSON.parse(syncJson || '{}') as {
+              allowedHosts?: string[];
+              cookies?: Array<Record<string, unknown>>;
+              storage?: Array<Record<string, unknown>>;
+            };
+            const hosts = Array.isArray(parsed.allowedHosts) && parsed.allowedHosts.length > 0 ? parsed.allowedHosts : parseDomains();
+            const res = await api.importSharedBrowserState(agentId, {
+              allowedHosts: hosts,
+              cookies: Array.isArray(parsed.cookies) ? parsed.cookies : [],
+              storage: Array.isArray(parsed.storage) ? parsed.storage : [],
+            });
+            const msg = bi(
+              `已导入 ${res.importedCookies ?? 0} 条 Cookie`,
+              `Imported ${res.importedCookies ?? 0} cookies`,
+              lang,
+            );
+            setSyncStatus(msg);
+            pushToast(msg, 'success');
+          } catch (err) {
+            setSyncStatus(err instanceof Error ? err.message : String(err));
+          } finally {
+            setSyncBusy(false);
+          }
+        };
+        return (
+          <div
+            data-testid="shared-browser-sync-modal"
+            role="dialog"
+            aria-label={bi('同步浏览器登录态', 'Sync Browser Login', lang)}
+            onClick={() => setSyncOpen(false)}
+            className="rok-modal-backdrop rok-titlebar-no-drag fixed inset-0 z-50 bg-black/55 backdrop-blur-xs flex items-center justify-center p-4"
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="rok-modal-pop w-full max-w-md rounded-[20px] bg-[#1f1f23] border border-white/15 text-[#fcfcfc] shadow-2xl p-5 space-y-3.5"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="text-[15px] font-semibold">
+                  {bi('同步浏览器登录态', 'Sync Browser Login', lang)}
+                </div>
+                <button
+                  type="button"
+                  data-testid="shared-browser-sync-close"
+                  onClick={() => setSyncOpen(false)}
+                  aria-label={bi('关闭', 'Close', lang)}
+                  className="w-7 h-7 rounded-full hover:bg-white/10 flex items-center justify-center text-white/75 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <div className="space-y-2.5 text-[12.5px]">
+                <div>
+                  <label className="block text-[11px] font-medium text-white/60 mb-1">
+                    {bi('登录网址', 'Login URL', lang)}
+                  </label>
+                  <input
+                    type="url"
+                    data-testid="shared-browser-url-input"
+                    value={syncUrl}
+                    onChange={(e) => handleUrlChange(e.target.value)}
+                    placeholder="https://github.com/login"
+                    className="w-full h-9 px-3 rounded-lg bg-[#141414] border border-white/15 text-white text-[12px] outline-none focus:border-white/40"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-medium text-white/60 mb-1">
+                    {bi('允许同步的域名（逗号分隔）', 'Allowed domains (comma-separated)', lang)}
+                  </label>
+                  <input
+                    type="text"
+                    data-testid="shared-browser-domains-input"
+                    value={syncDomains}
+                    onChange={(e) => setSyncDomains(e.target.value)}
+                    placeholder="github.com"
+                    className="w-full h-9 px-3 rounded-lg bg-[#141414] border border-white/15 text-white text-[12px] font-mono outline-none focus:border-white/40"
+                  />
+                </div>
+                {desktopShared && (
+                  <div className="flex flex-wrap gap-2 pt-1">
+                    <button
+                      type="button"
+                      data-testid="shared-browser-open-login-btn"
+                      disabled={syncBusy}
+                      onClick={() => void handleOpenLogin()}
+                      className="h-8 px-3 rounded-full bg-white/12 hover:bg-white/20 text-white text-[12px] font-medium cursor-pointer disabled:opacity-50"
+                    >
+                      {bi('在独立窗口登录', 'Open Login Window', lang)}
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="shared-browser-extract-sync-btn"
+                      disabled={syncBusy}
+                      onClick={() => void handleExtractAndSync()}
+                      className="h-8 px-3 rounded-full bg-white text-[#141414] text-[12px] font-semibold cursor-pointer disabled:opacity-50"
+                    >
+                      {bi('提取并同步到云电脑', 'Extract & Sync to Cloud', lang)}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={syncBusy}
+                      onClick={() => {
+                        void desktopShared.clearSession().then(() => {
+                          setSyncStatus(bi('已清除本地登录缓存', 'Local session cleared', lang));
+                        });
+                      }}
+                      className="h-8 px-3 rounded-full bg-red-500/20 hover:bg-red-500/30 text-red-200 text-[12px] font-medium cursor-pointer disabled:opacity-50"
+                    >
+                      {bi('清除本地缓存', 'Clear Local Session', lang)}
+                    </button>
+                  </div>
+                )}
+                <div className="pt-2 border-t border-white/10 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-medium text-white/60">
+                      {bi('导出 / 粘贴 JSON 导入', 'Export / Paste JSON Import', lang)}
+                    </span>
+                    <button
+                      type="button"
+                      data-testid="shared-browser-export-btn"
+                      disabled={syncBusy}
+                      onClick={() => void handleExportCloud()}
+                      className="text-[11px] text-sky-400 hover:text-sky-300 cursor-pointer disabled:opacity-50"
+                    >
+                      {bi('从云电脑导出', 'Export from Cloud', lang)}
+                    </button>
+                  </div>
+                  <textarea
+                    rows={4}
+                    data-testid="shared-browser-json-input"
+                    value={syncJson}
+                    onChange={(e) => setSyncJson(e.target.value)}
+                    placeholder='{"allowedHosts":["github.com"],"cookies":[...]}'
+                    className="w-full p-2.5 rounded-lg bg-[#141414] border border-white/15 text-white text-[11px] font-mono outline-none focus:border-white/40"
+                  />
+                  <div className="flex justify-end">
+                    <button
+                      type="button"
+                      data-testid="shared-browser-import-json-btn"
+                      disabled={syncBusy || !syncJson.trim()}
+                      onClick={() => void handleImportJson()}
+                      className="h-8 px-3.5 rounded-full bg-white text-[#141414] text-[12px] font-semibold cursor-pointer disabled:opacity-40"
+                    >
+                      {bi('导入 JSON 到云电脑', 'Import JSON to Cloud', lang)}
+                    </button>
+                  </div>
+                </div>
+                {syncStatus && (
+                  <div
+                    data-testid="shared-browser-sync-status"
+                    className="p-2.5 rounded-lg bg-white/[0.06] border border-white/10 text-[11.5px] text-white/85"
+                  >
+                    {syncStatus}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
       {/* Shortcuts & Gestures Help Modal */}
       {helpOpen && (
         <div
@@ -1888,6 +2248,37 @@ export const CloudComputerModal: React.FC = () => {
                     lang,
                   )}
                 </p>
+              </div>
+
+              <div className="p-2.5 rounded-xl bg-white/[0.04] border border-white/10 space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-white">
+                    {bi('退出控制模式快捷键', 'Exit-Control Shortcut', lang)}
+                  </span>
+                  <span data-testid="computer-exit-shortcut-hint" className="text-[11px] font-mono text-sky-300">
+                    {vncExitShortcut}
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {['Ctrl+Shift+Escape', 'Alt+Shift+Escape', 'Ctrl+Alt+Q'].map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      data-testid={`computer-exit-preset-${preset.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`}
+                      onClick={() => {
+                        setVncExitShortcut(preset);
+                        postVncCmd({ rokbotVncCmd: 'setExitShortcut', shortcut: preset });
+                      }}
+                      className={`h-6 px-2.5 rounded-full text-[11px] font-mono border cursor-pointer transition ${
+                        vncExitShortcut === preset
+                          ? 'bg-sky-500 text-white border-sky-400'
+                          : 'bg-[#141414] text-white/80 border-white/15 hover:bg-white/10'
+                      }`}
+                    >
+                      {preset}
+                    </button>
+                  ))}
+                </div>
               </div>
             </div>
           </div>

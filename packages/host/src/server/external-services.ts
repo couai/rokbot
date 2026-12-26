@@ -27,6 +27,30 @@ function getExternalOAuthResolver(dataDir: string): ExternalOAuthResolver | unde
   return oauthResolvers.get(path.resolve(dataDir));
 }
 
+export interface ExternalAdminMediaResolver {
+  getVoiceConfig(): VoiceFileConfig | null;
+  getSpeechConfig(): SpeechFileConfig | null;
+  getMediaConfig(fileFallback: MediaFileConfig | null): MediaFileConfig | null;
+  getWebServicesConfig(fileFallback: WebServicesFileConfig | null): WebServicesFileConfig | null;
+}
+
+const adminMediaResolvers = new Map<string, ExternalAdminMediaResolver>();
+
+export function registerExternalAdminMediaResolver(
+  dataDir: string,
+  resolver: ExternalAdminMediaResolver,
+): void {
+  adminMediaResolvers.set(path.resolve(dataDir), resolver);
+}
+
+export function unregisterExternalAdminMediaResolver(dataDir: string): void {
+  adminMediaResolvers.delete(path.resolve(dataDir));
+}
+
+function getExternalAdminMediaResolver(dataDir: string): ExternalAdminMediaResolver | undefined {
+  return adminMediaResolvers.get(path.resolve(dataDir));
+}
+
 interface CachedJsonEntry<T> {
   mtimeMs: number;
   size: number;
@@ -91,6 +115,7 @@ export interface VoiceFileConfig {
     latency?: string;
     timeoutMs?: number;
   };
+  ttsFallbacks?: Array<NonNullable<VoiceFileConfig['tts']>>;
   selection?: {
     enabled?: boolean;
     candidates?: VoiceCandidateConfig[];
@@ -115,6 +140,11 @@ const DEFAULT_VOICE_OPTIONS: VoiceOptionItem[] = [
 ];
 
 export function readVoiceConfig(dataDir: string): VoiceFileConfig | null {
+  const resolver = getExternalAdminMediaResolver(dataDir);
+  if (resolver) {
+    const live = resolver.getVoiceConfig();
+    if (live) return live;
+  }
   return readJsonCached<VoiceFileConfig | null>(path.join(dataDir, 'voice.json'), null);
 }
 
@@ -124,8 +154,13 @@ export function isVoiceCallsEnabled(dataDir: string): boolean {
 
 export function isTtsConfigured(dataDir: string): boolean {
   const cfg = readVoiceConfig(dataDir);
-  if (cfg?.tts?.endpoint?.trim() && cfg.tts.enabled !== false) {
-    return true;
+  if (cfg?.tts?.enabled !== false) {
+    if (cfg?.tts?.endpoint?.trim()) {
+      return true;
+    }
+    if (Array.isArray(cfg?.ttsFallbacks) && cfg!.ttsFallbacks!.some((f) => f && f.enabled !== false && f.endpoint?.trim())) {
+      return true;
+    }
   }
   const envUrl = process.env.ROKBOT_TTS_URL?.trim();
   if (envUrl && !['0', 'off', 'false'].includes(envUrl.toLowerCase())) {
@@ -136,7 +171,9 @@ export function isTtsConfigured(dataDir: string): boolean {
 
 export function isSttConfigured(dataDir: string): boolean {
   const cfg = readSpeechConfig(dataDir);
-  return Boolean(cfg && cfg.enabled !== false && cfg.endpoint?.trim());
+  if (!cfg || cfg.enabled === false) return false;
+  if (cfg.endpoint?.trim()) return true;
+  return Boolean(Array.isArray(cfg.fallbacks) && cfg.fallbacks.some((f) => f && f.enabled !== false && f.endpoint?.trim()));
 }
 
 export function isImageGenConfigured(dataDir: string): boolean {
@@ -261,19 +298,7 @@ function resolveTtsApiKey(dataDir: string, cfg: VoiceFileConfig): string {
   return typeof tts.apiKey === 'string' ? tts.apiKey.trim() : '';
 }
 
-const GENERIC_VOICE_ALIASES = new Set([
-  'alloy',
-  'echo',
-  'fable',
-  'onyx',
-  'nova',
-  'shimmer',
-  'gentle-female',
-  'calm-narrator',
-  'crisp-studio',
-  'zh-cn-xiaoxiaoneural',
-  'zh-cn-yunxineural',
-]);
+const FISH_REF_ID_RE = /^[0-9a-f]{32}$/i;
 
 function resolveVoiceTarget(
   cfg: VoiceFileConfig,
@@ -281,9 +306,14 @@ function resolveVoiceTarget(
 ): { provider: string; referenceId: string; voice: string } {
   const tts = cfg.tts ?? {};
   const defaultProvider = (tts.provider ?? 'openai').trim().toLowerCase();
+  const isFishDefault =
+    defaultProvider === 'fish' ||
+    /fish\.audio/i.test(tts.endpoint ?? '') ||
+    (tts.endpoint ?? '').endsWith('/v1/tts');
   const candidates = Array.isArray(cfg.selection?.candidates) ? cfg.selection!.candidates! : [];
   const needle = (requestedVoice ?? '').trim();
-  const hasConfiguredTarget = Boolean(tts.voice?.trim() || tts.referenceId?.trim() || candidates.length > 0);
+  const configuredRef = tts.referenceId?.trim() || candidates[0]?.referenceId?.trim() || '';
+  const configuredVoice = tts.voice?.trim() || '';
 
   if (needle && needle.toLowerCase() !== 'auto') {
     const match = candidates.find(
@@ -300,10 +330,20 @@ function resolveVoiceTarget(
         voice: match.voice?.trim() || match.referenceId?.trim() || match.id,
       };
     }
-    if (!(GENERIC_VOICE_ALIASES.has(needle.toLowerCase()) && hasConfiguredTarget)) {
+
+    if (isFishDefault) {
+      // Pass through valid 32-hex Fish reference IDs, or custom IDs in minimal setups without hex defaults/candidates.
+      if (FISH_REF_ID_RE.test(needle) || (!FISH_REF_ID_RE.test(configuredRef) && candidates.length === 0)) {
+        return {
+          provider: defaultProvider,
+          referenceId: needle,
+          voice: needle,
+        };
+      }
+    } else if (candidates.length === 0 && !(needle.toLowerCase() === 'alloy' && configuredVoice && configuredVoice.toLowerCase() !== 'alloy')) {
       return {
         provider: defaultProvider,
-        referenceId: defaultProvider === 'fish' ? needle : (tts.referenceId?.trim() || ''),
+        referenceId: configuredRef,
         voice: needle,
       };
     }
@@ -374,6 +414,13 @@ export async function synthesizeSpeechDirect(
       return { ok: false, error: err instanceof Error ? err.message : 'OAuth token resolution failed' };
     }
   }
+  if (/^https?:\/\//i.test(apiKey)) {
+    return {
+      ok: false,
+      status: 401,
+      error: 'TTS API key is configured as a URL instead of a valid API key — please update the provider API key in Admin',
+    };
+  }
   const target = resolveVoiceTarget(cfg, opts.voice);
   const speed =
     typeof opts.speed === 'number' && Number.isFinite(opts.speed)
@@ -434,42 +481,64 @@ export async function synthesizeSpeechDirect(
     headers.model = modelName;
   }
 
-  const body = isFish
-    ? JSON.stringify({
-        text: opts.text,
-        format: 'mp3',
-        latency: cfg.tts?.latency ?? 'balanced',
-        prosody: { speed },
-        ...(fishRefId ? { reference_id: fishRefId } : {}),
-      })
-    : isElevenLabs
+  const makeTtsBody = (overrideFishRefId?: string | null) => {
+    const effectiveFishRef = overrideFishRefId === undefined ? fishRefId : (overrideFishRefId ?? '');
+    return isFish
       ? JSON.stringify({
           text: opts.text,
-          model_id: modelName,
-          ...(speed !== 1.0 ? { voice_settings: { stability: 0.5, similarity_boost: 0.75, speed } } : {}),
+          format: 'mp3',
+          latency: cfg.tts?.latency ?? 'balanced',
+          prosody: { speed },
+          ...(effectiveFishRef ? { reference_id: effectiveFishRef } : {}),
         })
-      : JSON.stringify({
-          model: modelName,
-          input: opts.text,
-          voice: resolvedVoice || 'alloy',
-          speed,
-          response_format: 'mp3',
-        });
+      : isElevenLabs
+        ? JSON.stringify({
+            text: opts.text,
+            model_id: modelName,
+            ...(speed !== 1.0 ? { voice_settings: { stability: 0.5, similarity_boost: 0.75, speed } } : {}),
+          })
+        : JSON.stringify({
+            model: modelName,
+            input: opts.text,
+            voice: resolvedVoice || 'alloy',
+            speed,
+            response_format: 'mp3',
+          });
+  };
 
   try {
-    const resp = await fetchWithTransientRetry(
+    let resp = await fetchWithTransientRetry(
       fetchFn,
       targetEndpoint,
-      { method: 'POST', headers, body, signal },
+      { method: 'POST', headers, body: makeTtsBody(), signal },
       { delaysMs: [350, 1000], signal },
     );
     if (!resp.ok) {
-      const detail = await readErrorSnippet(resp);
-      return {
-        ok: false,
-        status: resp.status,
-        error: detail ? `TTS HTTP ${resp.status}: ${detail}` : `TTS HTTP ${resp.status}`,
-      };
+      let detail = await readErrorSnippet(resp);
+      if (isFish && resp.status === 400 && /reference not found/i.test(detail) && fishRefId) {
+        const defaultRef =
+          cfg.tts?.referenceId?.trim() ||
+          cfg.selection?.candidates?.[0]?.referenceId?.trim() ||
+          '';
+        const fallbackRef: string | null =
+          defaultRef && defaultRef !== fishRefId ? defaultRef : null;
+        resp = await fetchWithTransientRetry(
+          fetchFn,
+          targetEndpoint,
+          { method: 'POST', headers, body: makeTtsBody(fallbackRef), signal },
+          { delaysMs: [350], signal },
+        );
+        if (!resp.ok) {
+          detail = await readErrorSnippet(resp);
+        }
+      }
+      if (!resp.ok) {
+        return {
+          ok: false,
+          status: resp.status,
+          error: detail ? `TTS HTTP ${resp.status}: ${detail}` : `TTS HTTP ${resp.status}`,
+        };
+      }
     }
     const rawCt = (resp.headers.get('content-type') ?? '').toLowerCase();
     if (rawCt.includes('application/json')) {
@@ -532,18 +601,51 @@ export async function synthesizeSpeechFromConfig(
     speed?: number;
     signal?: AbortSignal;
     fetchImpl?: FetchLike;
+    onError?: (err: string) => void;
   },
 ): Promise<{ buffer: Buffer; contentType: string; isFallback: false } | null> {
   const cfg = readVoiceConfig(dataDir);
-  if (!cfg || !cfg.tts?.endpoint?.trim()) {
+  if (!cfg) {
     return null;
   }
-  if (cfg.tts.enabled === false) {
+  if (cfg.tts?.enabled === false) {
     return null;
   }
-  const result = await synthesizeSpeechDirect(cfg, { ...opts, dataDir });
-  if (!result.ok) return null;
-  return { buffer: result.buffer, contentType: result.contentType, isFallback: false };
+  const candidates: Array<NonNullable<VoiceFileConfig['tts']>> = [];
+  if (cfg.tts && cfg.tts.endpoint?.trim()) {
+    candidates.push(cfg.tts);
+  }
+  if (Array.isArray(cfg.ttsFallbacks)) {
+    for (const fb of cfg.ttsFallbacks) {
+      if (fb && fb.enabled !== false && fb.endpoint?.trim()) {
+        candidates.push(fb);
+      }
+    }
+  }
+  if (candidates.length === 0) {
+    return null;
+  }
+  let lastError = 'TTS failed';
+  for (const ttsEntry of candidates) {
+    const candidateCfg: VoiceFileConfig = {
+      version: cfg.version,
+      enabled: cfg.enabled,
+      tts: ttsEntry,
+      selection: cfg.selection,
+    };
+    const result = await synthesizeSpeechDirect(candidateCfg, { ...opts, dataDir });
+    if (result.ok) {
+      return { buffer: result.buffer, contentType: result.contentType, isFallback: false };
+    }
+    lastError = result.error;
+    if (opts.signal?.aborted) break;
+  }
+  opts.onError?.(lastError);
+  if (process.env.VITEST !== 'true') {
+    // eslint-disable-next-line no-console
+    console.error('[rokbot-voice] TTS failed:', lastError);
+  }
+  return null;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -561,9 +663,15 @@ export interface SpeechFileConfig {
   model?: string;
   language?: string;
   timeoutMs?: number;
+  fallbacks?: Array<Omit<SpeechFileConfig, 'fallbacks' | 'version'>>;
 }
 
 export function readSpeechConfig(dataDir: string): SpeechFileConfig | null {
+  const resolver = getExternalAdminMediaResolver(dataDir);
+  if (resolver) {
+    const live = resolver.getSpeechConfig();
+    if (live) return live;
+  }
   return readJsonCached<SpeechFileConfig | null>(path.join(dataDir, 'speech.json'), null);
 }
 
@@ -644,6 +752,13 @@ export async function transcribeAudioDirect(
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : 'OAuth token resolution failed' };
     }
+  }
+  if (/^https?:\/\//i.test(authToken)) {
+    return {
+      ok: false,
+      status: 401,
+      error: 'STT API key is configured as a URL instead of a valid API key — please update the provider API key in Admin',
+    };
   }
 
   const timeoutMs = typeof cfg.timeoutMs === 'number' && cfg.timeoutMs >= 1000 ? cfg.timeoutMs : 30_000;
@@ -914,19 +1029,46 @@ export async function transcribeAudio(
     signal?: AbortSignal;
     fetchImpl?: FetchLike;
     resolveOAuthToken?: ExternalOAuthResolver;
+    onError?: (err: string) => void;
   },
 ): Promise<{ text: string; language?: string; provider: string } | null> {
   const cfg = readSpeechConfig(dataDir);
-  if (!cfg || cfg.enabled === false || !cfg.endpoint?.trim()) {
+  if (!cfg || cfg.enabled === false) {
     return null;
   }
-  const result = await transcribeAudioDirect(cfg, { ...opts, dataDir });
-  if (!result.ok) return null;
-  return {
-    text: result.text,
-    ...(result.language ? { language: result.language } : {}),
-    provider: result.provider,
-  };
+  const candidates: SpeechFileConfig[] = [];
+  if (cfg.endpoint?.trim()) {
+    candidates.push(cfg);
+  }
+  if (Array.isArray(cfg.fallbacks)) {
+    for (const fb of cfg.fallbacks) {
+      if (fb && fb.enabled !== false && fb.endpoint?.trim()) {
+        candidates.push({ ...fb, version: cfg.version });
+      }
+    }
+  }
+  if (candidates.length === 0) {
+    return null;
+  }
+  let lastError = 'STT failed';
+  for (const candidateCfg of candidates) {
+    const result = await transcribeAudioDirect(candidateCfg, { ...opts, dataDir });
+    if (result.ok) {
+      return {
+        text: result.text,
+        ...(result.language ? { language: result.language } : {}),
+        provider: result.provider,
+      };
+    }
+    lastError = result.error;
+    if (opts.signal?.aborted) break;
+  }
+  opts.onError?.(lastError);
+  if (process.env.VITEST !== 'true') {
+    // eslint-disable-next-line no-console
+    console.error('[rokbot-voice] STT failed:', lastError);
+  }
+  return null;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -967,7 +1109,9 @@ export interface MediaFileConfig {
 }
 
 export function readMediaConfig(dataDir: string): MediaFileConfig | null {
-  return readJsonCached<MediaFileConfig | null>(path.join(dataDir, 'media.json'), null);
+  const fileFallback = readJsonCached<MediaFileConfig | null>(path.join(dataDir, 'media.json'), null);
+  const resolver = getExternalAdminMediaResolver(dataDir);
+  return resolver ? resolver.getMediaConfig(fileFallback) : fileFallback;
 }
 
 function isUnreachableLocalSidecarUrl(rawUrl: string): boolean {
@@ -1674,13 +1818,16 @@ export interface WebServicesFileConfig {
   providers?: WebProviderConfig[];
   defaults?: {
     search?: string;
+    searchFallbacks?: string[];
     fetch?: string;
   };
   models?: Array<{ model: string; search?: string; fetch?: string }>;
 }
 
 export function readWebServicesConfig(dataDir: string): WebServicesFileConfig | null {
-  return readJsonCached<WebServicesFileConfig | null>(path.join(dataDir, 'web-services.json'), null);
+  const fileFallback = readJsonCached<WebServicesFileConfig | null>(path.join(dataDir, 'web-services.json'), null);
+  const resolver = getExternalAdminMediaResolver(dataDir);
+  return resolver ? resolver.getWebServicesConfig(fileFallback) : fileFallback;
 }
 
 function resolveWebProvider(
@@ -2062,11 +2209,35 @@ export async function runWebSearch(
   error?: string;
 }> {
   const cfg = readWebServicesConfig(dataDir);
-  const provider = resolveWebProvider(cfg, 'search');
-  if (!provider) {
+  const primary = resolveWebProvider(cfg, 'search');
+  if (!primary) {
     return { ok: false, results: [], error: 'Web search is not configured in web-services.json' };
   }
-  return runWebSearchDirect(provider, query, maxResults, fetchImpl);
+  const ordered: WebProviderConfig[] = [primary];
+  const seen = new Set<string>([primary.id]);
+  const fallbackIds = Array.isArray(cfg?.defaults?.searchFallbacks) ? cfg!.defaults!.searchFallbacks! : [];
+  if (fallbackIds.length > 0 && Array.isArray(cfg?.providers)) {
+    for (const fid of fallbackIds) {
+      if (!fid || seen.has(fid)) continue;
+      const found = cfg.providers.find((p) => p && p.id === fid && p.enabled !== false && p.baseUrl);
+      if (found) {
+        seen.add(found.id);
+        ordered.push(found);
+      }
+    }
+  }
+  let lastRes: {
+    ok: boolean;
+    answer?: string;
+    results: Array<{ title: string; url: string; snippet: string }>;
+    error?: string;
+  } = { ok: false, results: [], error: 'Web search failed' };
+  for (const prov of ordered) {
+    const res = await runWebSearchDirect(prov, query, maxResults, fetchImpl);
+    if (res.ok) return res;
+    lastRes = res;
+  }
+  return lastRes;
 }
 
 async function assertSafePublicUrl(rawUrl: string, skipDns: boolean): Promise<URL> {

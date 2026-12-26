@@ -696,8 +696,14 @@ export async function updateExternalTailcatConfig({ dir = defaultTailcatDir(), r
   if (relay && !/^[A-Za-z0-9.-]+(?::[0-9]{1,5})?$/.test(relay)) {
     fail('无效的 relay 地址（格式 host[:port]）', 2);
   }
+  const prevRelay = typeof cfg.relay === 'string' ? cfg.relay : '';
+  const prevDerp = typeof cfg.derpMapURL === 'string' ? cfg.derpMapURL : '';
   if (relay !== undefined) cfg.relay = relay;
   if (derpMapURL !== undefined) cfg.derpMapURL = derpMapURL;
+  if ((cfg.relay !== prevRelay || cfg.derpMapURL !== prevDerp) && cfg.identity?.Public && typeof cfg.identity.Public === 'object') {
+    delete cfg.identity.Public.Region;
+    delete cfg.identity.Public.RegionID;
+  }
   if (target !== undefined) cfg.target = target;
   if (port !== undefined) cfg.port = Number(port) || DEFAULT_TAILCAT_PORT;
   writePrivateFile(p.configFile, `${JSON.stringify(cfg, null, 2)}\n`);

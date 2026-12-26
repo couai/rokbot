@@ -12,8 +12,10 @@ import { CdpClient, cdpHttpJson } from "./cdp-ws.mjs";
 import {
   buildCoherentUserAgentOverride,
   buildStealthInitScript,
+  buildTimezoneLocaleCoherence,
   deriveLocaleForTimezone,
   filterRestorableCookies,
+  isSessionSyncPaused,
   mergeCookiesForPersist,
   parseChromiumVersion,
   pickHardwareConcurrency,
@@ -259,13 +261,20 @@ async function applyStealthToPage(target, state) {
   try {
     await ws.call("Page.enable", undefined, 4000).catch(() => {});
     await ws.call("Emulation.setUserAgentOverride", state.userAgentOverride, 4000).catch(() => {});
-    await ws.call("Emulation.setTimezoneOverride", { timezoneId: state.timezone }, 4000).catch(() => {});
-    await ws.call("Emulation.setLocaleOverride", { locale: state.locale }, 4000).catch(() => {});
+    const coherence = buildTimezoneLocaleCoherence({
+      timezone: state.timezone,
+      preferredLocale: state.locale,
+    });
+    await ws.call("Emulation.setTimezoneOverride", { timezoneId: coherence.timezone }, 4000).catch(() => {});
+    await ws.call("Emulation.setLocaleOverride", { locale: coherence.locale }, 4000).catch(() => {});
+    await ws.call("Network.setExtraHTTPHeaders", { headers: { "Accept-Language": coherence.acceptLanguage } }, 4000).catch(() => {});
     await ws.call("Emulation.setHardwareConcurrencyOverride", { hardwareConcurrency: state.hardwareConcurrency }, 4000).catch(() => {});
     const initScript = buildStealthInitScript({
-      languages: state.languages,
+      languages: coherence.languages,
       hardwareConcurrency: state.hardwareConcurrency,
       platform: state.userAgentOverride.platform,
+      deviceSeed: ensureDeviceSeed(),
+      enableCanvasVariation: process.env.ROKBOT_CANVAS_VARIATION !== "0",
     });
     await ws.call("Page.addScriptToEvaluateOnNewDocument", { source: initScript }, 4000).catch(() => {});
   } finally {
@@ -274,6 +283,9 @@ async function applyStealthToPage(target, state) {
 }
 
 async function syncCookiesForPort(port, { force = false } = {}) {
+  if (!force && isSessionSyncPaused()) {
+    return { port, ok: true, action: "paused", reason: "session_sync_hold" };
+  }
   let versionInfo;
   try {
     versionInfo = await cdpHttpJson(port, "/json/version", 1500);

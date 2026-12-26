@@ -553,7 +553,7 @@ describe('UI components', () => {
     compactSpy.mockRestore();
   });
 
-  it('renders ConnectorsModal with default-enabled CUA card and category filters', async () => {
+  it('renders ConnectorsModal cleanly for MCP & OAuth apps without legacy cua-driver plugin card', async () => {
     const bot = makeAgent('bot-1', 'Coder');
     useRosterStore.setState({ agents: [bot], selectedAgentId: 'bot-1' });
     useUiStore.setState({ connectorsOpen: true, connectorsTab: 'catalog' });
@@ -572,9 +572,8 @@ describe('UI components', () => {
     render(<ConnectorsModal />);
 
     expect(screen.getByTestId('connectors-modal')).toBeInTheDocument();
-    expect(screen.getByTestId('connectors-cua-card')).toBeInTheDocument();
-    expect(screen.getByTestId('cua-driver-switch')).toHaveAttribute('aria-checked', 'true');
-    expect(screen.getByTestId('cua-browser-runtime-badge')).toBeInTheDocument();
+    expect(screen.queryByTestId('connectors-cua-card')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('connectors-tab-cua')).not.toBeInTheDocument();
     expect(screen.getByTestId('connector-card-mcp-filesystem')).toBeInTheDocument();
     expect(screen.getByTestId('connector-cat-office')).toBeInTheDocument();
 

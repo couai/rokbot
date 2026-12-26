@@ -7,6 +7,7 @@ import { getPluginEngine } from '../plugins/engine.js';
 import { getConfiguredMediaCapabilities } from '../server/external-services.js';
 import type { AgentRecord, HostDatabase } from '../storage/db.js';
 import { HttpError } from '../util/http.js';
+import { modelSupportsNativeVision } from './model-catalog.js';
 
 export type PromptRole = 'parent' | 'automation' | 'generalPurpose' | 'computerUse' | 'browserUse';
 
@@ -303,7 +304,7 @@ export function adaptBasePromptForExecutionEnv(
       ].join('\n');
     }
     const guiBullet = env?.boxGuiAvailable
-      ? '- Host GUI tools (`box_screenshot`, `box_gui_action`) operate directly on the deployment Host display. Inspect screenshots before clicking coordinates and verify state changes.'
+      ? '- Built-in native computer control tools (`computer_observe`, `computer_zoom`, `computer_act`, `computer_window`, `computer_displays`, `computer_permissions`) operate directly on the deployment Host (`host-local`) across macOS, Windows, and Linux. Screenshots are **automatically attached to your multimodal visual context** — inspect them directly with vision instead of writing ad-hoc OCR scripts (`VNRecognizeTextRequest`, `tesseract`, Python OCR). Use `computer_zoom` for small UI targets (keeping full-screen click coordinates), and batch sequential actions with `computer_act(actions=[...])` including `intent` and `expectChange`.'
       : '- Host is running headless (`boxGuiAvailable=false`); do NOT call GUI/screenshot actions. Use shell and file tools (`box_exec`, `box_read_file`, `box_edit_file`, `box_write_file`) directly inside the Host workspace.';
     const vncBullet = env?.boxVncAvailable
       ? '- Host VNC takeover (`box_request_takeover`) is configured when interactive login/CAPTCHA/2FA is needed.'
@@ -351,7 +352,7 @@ export function adaptBasePromptForExecutionEnv(
       ? '- When user login, 2FA, CAPTCHA, or human GUI intervention is required on the Host desktop, call `box_request_takeover`.'
       : '- No VNC live takeover stream is configured on this Host (`box_request_takeover` is unavailable).';
     const guiNote = env?.boxGuiAvailable
-      ? '- Host GUI tools (`box_screenshot`, `box_gui_action`) operate directly on the deployment Host display. `box_screenshot` is strictly for internal GUI inspection (`shareToChat` defaults to `false`).'
+      ? '- Built-in native computer control tools (`computer_observe`, `computer_zoom`, `computer_act`, `computer_window`, `computer_displays`, `computer_permissions`, auto-routed to `host-local` when no external desktop is paired) and `box_screenshot`/`box_gui_action` operate natively across macOS, Windows, and Linux with logical or normalized `0–999` coordinates. Screenshots (`computer_observe`, `computer_zoom`, `computer_act`, `box_screenshot`, and `box_read_file` on images) are **automatically attached to your multimodal visual context** even when `shareToChat` is `false` — always inspect them directly with vision (optionally passing `includeUiTree: true`). For small buttons, call `computer_zoom` (subsequent clicks still use full-screen coordinates). Batch sequential steps with `computer_act(actions=[...], intent, expectChange)` and set `safetyDecision: "require_confirmation"` for destructive/sensitive steps. **Do NOT write or run ad-hoc OCR scripts (such as macOS Vision/`VNRecognizeTextRequest`, `tesseract`, or Python OCR) or raw `osascript`/`cliclick`/PowerShell GUI scripts via `box_exec`** unless the user explicitly asks for OCR extraction.'
       : '- This Host is running headless (no GUI tools enabled); use shell and file tools rather than GUI/screenshot actions.';
 
     out = out.replace(
@@ -549,7 +550,7 @@ export function buildBasePromptForRole(role: PromptRole, env?: ExecutionPromptEn
     '## 5. Cloud computer & local execution',
     '- Your cloud computer workspace lives at `/workspace` (and `/home/box`). Run slow or open-ended work cleanly without polling in tight loops.',
     '- Files inside `/workspace` are NOT directly visible in user chat unless delivered with `send_file(path, caption)`.',
-    '- `box_screenshot` is strictly for internal GUI inspection when operating desktop windows (`shareToChat` defaults to `false`). Do NOT start ad-hoc `python3 -m http.server` servers or take desktop screenshots just to show generated images.',
+    '- `box_screenshot` is strictly for internal GUI inspection when operating desktop windows (`shareToChat` defaults to `false`) — it automatically attaches the screenshot to your multimodal visual context. Inspect screenshots directly with vision instead of running ad-hoc OCR scripts. Do NOT start ad-hoc `python3 -m http.server` servers or take desktop screenshots just to show generated images.',
     '- Respect screen ownership: when the user holds the screen (`screenSeat = user`), pause GUI actions until handback. When user login, 2FA, CAPTCHA, or human GUI intervention is required, call `box_request_takeover`.',
     '',
     '## Browser',
@@ -912,6 +913,7 @@ export interface AssemblePromptParams {
   oasisAvailable?: boolean;
   publicUrl?: string;
   scenario?: ScenarioKey;
+  modelSupportsVision?: boolean;
   syncedAttachments?: Array<{ name: string; hostPath: string; boxPath: string }>;
 }
 
@@ -976,6 +978,27 @@ export class PromptAssembler {
     const identityParts = [LOCAL_MODEL_IDENTITY_PROMPT_LINE];
     const modelNote = modelIdentityDirective(modelCfg, speaker.id, params.scenario);
     if (modelNote) identityParts.push(modelNote);
+    const inferFromActiveRouteProfile = (): boolean => {
+      const route =
+        (params.scenario ? modelCfg?.scenarioRoutes?.[params.scenario] : undefined) ??
+        modelCfg?.botRoutes?.[speaker.id] ??
+        modelCfg?.defaultRoute;
+      if (!route?.profileId) return false;
+      const prof = modelCfg?.profiles?.find((p) => p.id === route.profileId);
+      if (!prof) return false;
+      const prov = modelCfg?.providers?.find((p) => p.id === prof.providerId);
+      if (!prov || prov.baseUrl === 'demo://local') return false;
+      return modelSupportsNativeVision(prof.model);
+    };
+    const hasNativeVision =
+      typeof params.modelSupportsVision === 'boolean'
+        ? params.modelSupportsVision
+        : inferFromActiveRouteProfile();
+    if (hasNativeVision) {
+      identityParts.push(
+        '- **Native multimodal vision**: Your active model directly sees user-attached images, screen picks, and tool screenshots in its visual input. Inspect them directly with your built-in vision — do NOT call external image-recognition, vision, 识图, or OCR tools/connectors unless the user explicitly asks for external OCR.',
+      );
+    }
     sections.push({ tier: 'cohort', key: 'model_identity', content: identityParts.join('\n\n') });
 
     if (role === 'parent' && process.env.ROKBOT_TASK_PROGRESS_PROMPT !== '0') {
@@ -1211,7 +1234,7 @@ export class PromptAssembler {
           ? `Filesystem access: scoped to \`${wsRoot}\` and allowed roots (${params.hostAllowedRoots.map((r) => `\`${r}\``).join(', ')}).`
           : `Filesystem access: scoped to workspace \`${wsRoot}\`.`;
       const guiNote = params.boxGuiAvailable
-        ? 'Host GUI tools (`box_screenshot`, `box_gui_action`) are available on this machine.'
+        ? 'Built-in native computer control tools (`computer_observe`, `computer_zoom`, `computer_act`, `computer_window`, `computer_displays`, `computer_permissions`, auto-routed to `host-local` when no external desktop is paired) and `box_screenshot`/`box_gui_action` are available natively on this machine. Screenshots are automatically attached to your multimodal visual context even when `shareToChat=false`; inspect them directly with vision rather than running ad-hoc OCR scripts (`VNRecognizeTextRequest`, `tesseract`, etc.) or raw shell GUI scripts.'
         : 'Host is running headless (GUI tools disabled); use shell and file tools rather than GUI actions.';
       const vncNote = params.boxVncAvailable
         ? 'Host VNC takeover (`box_request_takeover`) is configured.'

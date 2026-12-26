@@ -1,6 +1,7 @@
-import { spawn, type ChildProcess } from 'node:child_process';
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import { locateTailcatBinary } from '../plugins/agy-tunnel.js';
@@ -37,6 +38,9 @@ export interface TailcatRuntimeStatus {
   target: string;
   virtualPort: number;
   pid: number | null;
+  runnerPid?: number | null;
+  relay?: string;
+  derpMapURL?: string;
   accepted: number;
   forwarded: number;
   error: string;
@@ -47,6 +51,7 @@ export interface TailcatPublicConfig {
   enabled: boolean;
   external: boolean;
   externalDir: string | null;
+  relayEditable: boolean;
   binaryAvailable: boolean;
   state: TailcatRuntimeStatus['state'];
   reason: TailcatStatusReason;
@@ -276,6 +281,12 @@ export class ExternalTailcatWatcher {
       target: typeof value.target === 'string' ? value.target : '',
       virtualPort: Number.isFinite(Number(value.virtualPort)) ? Number(value.virtualPort) : DEFAULT_VIRTUAL_PORT,
       pid: Number.isInteger(Number(value.pid)) && Number(value.pid) > 0 ? Number(value.pid) : null,
+      runnerPid:
+        Number.isInteger(Number(value.runnerPid)) && Number(value.runnerPid) > 0
+          ? Number(value.runnerPid)
+          : null,
+      relay: typeof value.relay === 'string' ? value.relay.trim() : '',
+      derpMapURL: typeof value.derpMapURL === 'string' ? value.derpMapURL.trim() : '',
       accepted: Number.isFinite(Number(value.accepted)) ? Number(value.accepted) : 0,
       forwarded: Number.isFinite(Number(value.forwarded)) ? Number(value.forwarded) : 0,
       error: errorMsg,
@@ -535,12 +546,125 @@ export class TailcatNetworkService {
       binaryPath?: string;
       staleMs?: number;
       intervalMs?: number;
+      onExternalConfigUpdated?: (info: {
+        enabled: boolean;
+        relay: string;
+        derpMapURL: string;
+        rotate: boolean;
+        stateFile: string;
+      }) => Promise<void> | void;
     } = {},
   ) {
     this.configPath = path.join(dataDir, 'tailcat.json');
     this.explicitExternalDir = (opts.externalDir ?? process.env.ROKBOT_TAILCAT_EXTERNAL_DIR ?? '').trim();
     this.explicitBinaryPath = opts.binaryPath?.trim() || undefined;
     this.stored = this.loadStoredConfig();
+  }
+
+  private resolveExternalStateFile(extDir: string | null): string | null {
+    const explicit = process.env.ROKBOT_TAILCAT_EXTERNAL_STATE_FILE?.trim();
+    const candidates: string[] = [];
+    if (explicit) {
+      candidates.push(explicit);
+    } else if (extDir && path.basename(path.resolve(extDir)) === 'public') {
+      candidates.push(path.resolve(extDir, '..', 'state', 'tailcat.json'));
+    }
+    for (const candidate of candidates) {
+      try {
+        const st = fs.statSync(candidate);
+        if (!st.isFile()) continue;
+        fs.accessSync(candidate, fs.constants.R_OK | fs.constants.W_OK);
+        return candidate;
+      } catch {
+        // Not present or not writable (e.g. Docker :ro mount)
+      }
+    }
+    return null;
+  }
+
+  private readExternalStateConfig(stateFile: string): Record<string, unknown> | null {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      // ignore invalid JSON
+    }
+    return null;
+  }
+
+  private restartExternalRunner(enabled: boolean, status: TailcatRuntimeStatus): void {
+    const isAlive = (pid: number | null | undefined): pid is number => {
+      if (!Number.isInteger(pid) || !pid || pid <= 0) return false;
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch (err) {
+        return (err as NodeJS.ErrnoException | null)?.code === 'EPERM';
+      }
+    };
+
+    if (!enabled) {
+      if (isAlive(status.runnerPid)) {
+        try {
+          process.kill(status.runnerPid, 'SIGTERM');
+        } catch {
+          // ignore
+        }
+      } else if (isAlive(status.pid)) {
+        try {
+          process.kill(status.pid, 'SIGTERM');
+        } catch {
+          // ignore
+        }
+      }
+      return;
+    }
+
+    if (process.platform === 'darwin') {
+      const plistPath = path.join(os.homedir(), 'Library', 'LaunchAgents', 'dev.rokbot.tailcat.plist');
+      if (fs.existsSync(plistPath)) {
+        try {
+          const uid = typeof process.getuid === 'function' ? process.getuid() : 0;
+          execFileSync('launchctl', ['kickstart', '-k', `gui/${uid}/dev.rokbot.tailcat`], {
+            stdio: 'ignore',
+            timeout: 8_000,
+          });
+          return;
+        } catch {
+          // fall through to signal restart
+        }
+      }
+    } else if (process.platform === 'linux') {
+      const unitPath = path.join(os.homedir(), '.config', 'systemd', 'user', 'rokbot-tailcat.service');
+      if (fs.existsSync(unitPath)) {
+        try {
+          execFileSync('systemctl', ['--user', 'restart', 'rokbot-tailcat.service'], {
+            stdio: 'ignore',
+            timeout: 8_000,
+          });
+          return;
+        } catch {
+          // fall through to signal restart
+        }
+      }
+    }
+
+    // Signal fallback: runner respawns or launchd/systemd restarts after helper exit.
+    if (isAlive(status.pid)) {
+      try {
+        process.kill(status.pid, 'SIGTERM');
+      } catch {
+        // ignore
+      }
+    } else if (isAlive(status.runnerPid)) {
+      try {
+        process.kill(status.runnerPid, 'SIGTERM');
+      } catch {
+        // ignore
+      }
+    }
   }
 
   private resolveExternalDir(): string | null {
@@ -643,10 +767,27 @@ export class TailcatNetworkService {
   getConfig(): TailcatPublicConfig {
     const extDir = this.resolveExternalDir();
     const st = this.currentStatus();
+    const externalStateFile = extDir ? this.resolveExternalStateFile(extDir) : null;
+    const extCfg = externalStateFile ? this.readExternalStateConfig(externalStateFile) : null;
+    const relay = extDir
+      ? (typeof extCfg?.relay === 'string'
+          ? extCfg.relay.trim()
+          : typeof st.relay === 'string' && st.relay
+            ? st.relay.trim()
+            : this.stored.relay)
+      : this.stored.relay;
+    const derpMapURL = extDir
+      ? (typeof extCfg?.derpMapURL === 'string'
+          ? extCfg.derpMapURL.trim()
+          : typeof st.derpMapURL === 'string' && st.derpMapURL
+            ? st.derpMapURL.trim()
+            : this.stored.derpMapURL)
+      : this.stored.derpMapURL;
     return {
       enabled: this.stored.enabled || Boolean(extDir && st.state === 'ready'),
       external: Boolean(extDir),
       externalDir: extDir,
+      relayEditable: extDir ? Boolean(externalStateFile) : true,
       binaryAvailable: Boolean(this.getBinaryPath()),
       state: st.state,
       reason: st.reason,
@@ -657,8 +798,8 @@ export class TailcatNetworkService {
       netcheck: st.netcheck,
       target: st.target || this.target,
       virtualPort: st.virtualPort || DEFAULT_VIRTUAL_PORT,
-      derpMapURL: this.stored.derpMapURL,
-      relay: this.stored.relay,
+      derpMapURL,
+      relay,
       error: st.error,
       updatedAt: st.updatedAt,
       hasLink: Boolean(st.link || safeParseLink(process.env.ROKBOT_TAILCAT_LINK)),
@@ -766,11 +907,83 @@ export class TailcatNetworkService {
 
     const extDir = this.resolveExternalDir();
     if (extDir) {
-      if (input.rotate === true) {
-        throw new HttpError(409, 'Tailcat 身份由宿主机外部节点管理，请使用 rokbot tailcat rotate');
-      }
-      if (derpMapURL !== this.stored.derpMapURL || relay !== this.stored.relay) {
-        throw new HttpError(409, 'Relay/DERP 由宿主机外部节点管理，请使用 rokbot tailcat config');
+      const externalStateFile = this.resolveExternalStateFile(extDir);
+      if (!externalStateFile) {
+        if (input.rotate === true) {
+          throw new HttpError(409, 'Tailcat 身份由宿主机外部节点管理，请使用 rokbot tailcat rotate');
+        }
+        const curSt = this.currentStatus();
+        const curRelay = curSt.relay ?? this.stored.relay;
+        const curDerp = curSt.derpMapURL ?? this.stored.derpMapURL;
+        if (derpMapURL !== curDerp || relay !== curRelay) {
+          throw new HttpError(409, 'Relay/DERP 由宿主机外部节点管理，请使用 rokbot tailcat config');
+        }
+      } else {
+        const extCfg = this.readExternalStateConfig(externalStateFile) ?? {
+          version: 1,
+          enabled: true,
+          derpMapURL: '',
+          relay: '',
+          identity: null,
+        };
+        const prevRelay = typeof extCfg.relay === 'string' ? extCfg.relay.trim() : '';
+        const prevDerp = typeof extCfg.derpMapURL === 'string' ? extCfg.derpMapURL.trim() : '';
+        const relayChanged = relay !== prevRelay || derpMapURL !== prevDerp;
+        const rotate = input.rotate === true;
+        extCfg.enabled = input.enabled;
+        extCfg.relay = relay;
+        extCfg.derpMapURL = derpMapURL;
+        if (rotate) {
+          extCfg.identity = null;
+        } else if (relayChanged && extCfg.identity && typeof extCfg.identity === 'object') {
+          const pub = (extCfg.identity as Record<string, unknown>).Public;
+          if (pub && typeof pub === 'object' && !Array.isArray(pub)) {
+            delete (pub as Record<string, unknown>).Region;
+            delete (pub as Record<string, unknown>).RegionID;
+          }
+        }
+        writePrivateAtomic(externalStateFile, `${JSON.stringify(extCfg, null, 2)}\n`);
+        if (relayChanged || rotate || !input.enabled) {
+          for (const lf of [path.join(path.dirname(externalStateFile), 'link'), path.join(extDir, 'link')]) {
+            try {
+              fs.rmSync(lf, { force: true });
+            } catch {
+              // ignore best-effort cleanup
+            }
+          }
+        }
+        this.stored.enabled = input.enabled;
+        this.stored.relay = relay;
+        this.stored.derpMapURL = derpMapURL;
+        if (fs.existsSync(this.configPath)) {
+          this.saveStoredConfig();
+        }
+        const statusBeforeRestart = this.currentStatus();
+        if (this.opts.onExternalConfigUpdated) {
+          await this.opts.onExternalConfigUpdated({
+            enabled: input.enabled,
+            relay,
+            derpMapURL,
+            rotate,
+            stateFile: externalStateFile,
+          });
+        } else {
+          this.restartExternalRunner(input.enabled, statusBeforeRestart);
+        }
+        if (input.enabled && !this.closed) {
+          if (!this.watcher) {
+            this.watcher = new ExternalTailcatWatcher(extDir, {
+              staleMs: this.opts.staleMs,
+              intervalMs: this.opts.intervalMs,
+            });
+            await this.watcher.start();
+          } else {
+            await this.watcher.refresh();
+          }
+        } else {
+          await this.stopListeners();
+        }
+        return this.getConfig();
       }
     }
 

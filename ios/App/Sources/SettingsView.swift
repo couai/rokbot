@@ -606,8 +606,8 @@ struct SettingsView: View {
                 highRiskCommandApprovalEnabled: $highRiskCommandApprovalEnabled,
                 isAdminRole: isAdminRole
             )
-        case .plugins: PluginMarketplaceView(session: session, embeddedInNavigation: true)
-        case .connectors: ConnectorsView(session: session, embeddedInNavigation: true)
+        case .plugins: PluginMarketplaceView(session: session, embeddedInNavigation: true, onOpenComputers: { path.append(.computers) })
+        case .connectors: ConnectorsView(session: session, embeddedInNavigation: true, onOpenComputers: { path.append(.computers) })
         case .avatarStyle: AvatarStyleView(session: session)
         case .computers: ComputersSettingsView(vm: vm, session: session)
         case .timezone: TimezoneSettingsView(session: session, autoTimeZone: $autoTimeZone) { await loadAllMain() }
@@ -5274,32 +5274,114 @@ private struct ModelsSettingsView: View {
 private struct ComputersSettingsView: View {
     @Bindable var vm: SettingsViewModel
     let session: AppSessionViewModel
+    @State private var computerControlEnabled = true
+    @State private var busyId: String?
 
     var body: some View {
         List {
-            if vm.computers.isEmpty {
-                ContentUnavailableView(L10n.t("暂无可用电脑", "No computers"), systemImage: "desktopcomputer")
-            } else {
-                ForEach(Array(vm.computers.enumerated()), id: \.offset) { _, comp in
-                    let id = comp["id"]?.text ?? ""
-                    let label = comp["label"]?.text ?? id
-                    let platform = comp["platform"]?.text ?? ""
-                    let connected = comp["connected"]?.bool ?? false
-                    HStack {
-                        VStack(alignment: .leading) {
-                            Text(label).font(.headline)
-                            Text(platform).font(.caption).foregroundStyle(.secondary)
+            Section {
+                Toggle(isOn: Binding(
+                    get: { computerControlEnabled },
+                    set: { next in
+                        computerControlEnabled = next
+                        Task {
+                            do {
+                                _ = try await session.http.setComputerControlEnabled(next)
+                                session.showToast(next ? L10n.t("原生电脑控制已开启", "Computer control enabled") : L10n.t("原生电脑控制已暂停", "Computer control paused"))
+                            } catch {
+                                computerControlEnabled = !next
+                                session.showToast(error.localizedDescription)
+                            }
                         }
-                        Spacer()
-                        Circle()
-                            .fill(connected ? Color.green : Color.gray)
-                            .frame(width: 8, height: 8)
+                    }
+                )) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(L10n.t("原生电脑控制 (Native CUA v2)", "Native Computer Control (CUA v2)"))
+                            .font(.headline)
+                        Text(L10n.t("已内化为核心能力，不再作为插件存在", "Built-in core capability"))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
                 }
+            } header: {
+                Text(L10n.t("全局开关", "Global Control"))
+            }
+
+            Section {
+                if vm.computers.isEmpty {
+                    ContentUnavailableView(L10n.t("暂无可用电脑", "No computers"), systemImage: "desktopcomputer")
+                } else {
+                    ForEach(Array(vm.computers.enumerated()), id: \.offset) { _, comp in
+                        let id = comp["id"]?.text ?? ""
+                        let label = comp["label"]?.text ?? id
+                        let platform = comp["platform"]?.text ?? ""
+                        let connected = comp["connected"]?.bool ?? false
+                        let cuaReady = comp["cuaReady"]?.bool ?? false
+                        let isBoxd = id == "boxd-primary" || id.hasPrefix("boxd")
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack {
+                                Circle()
+                                    .fill(connected ? Color.green : Color.gray)
+                                    .frame(width: 8, height: 8)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(label).font(.headline)
+                                    Text("\(platform) · \(cuaReady ? L10n.t("CUA 就绪", "CUA Ready") : L10n.t("仅状态", "Status only"))")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                            }
+                            if connected && !isBoxd {
+                                HStack(spacing: 8) {
+                                    Button(L10n.t("观测屏幕", "Observe")) {
+                                        busyId = id
+                                        Task {
+                                            defer { busyId = nil }
+                                            do {
+                                                _ = try await session.http.triggerCuaAction(computerId: id, action: ["action": .string("computer_observe")])
+                                                session.showToast(L10n.t("屏幕观测成功", "Observe succeeded"))
+                                            } catch {
+                                                session.showToast(error.localizedDescription)
+                                            }
+                                        }
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                    .disabled(busyId == id)
+
+                                    Button(L10n.t("急停", "Stop"), role: .destructive) {
+                                        busyId = id
+                                        Task {
+                                            defer { busyId = nil }
+                                            do {
+                                                _ = try await session.http.emergencyStopComputer(computerId: id, reason: "ios")
+                                                session.showToast(L10n.t("已发送急停指令", "Emergency stop sent"))
+                                                await vm.loadComputers()
+                                            } catch {
+                                                session.showToast(error.localizedDescription)
+                                            }
+                                        }
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                    .disabled(busyId == id)
+                                }
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
+                }
+            } header: {
+                Text(L10n.t("设备节点", "Desktop Nodes"))
             }
         }
-        .navigationTitle(L10n.t("Bot 的电脑", "Computers"))
-        .task { await vm.loadComputers() }
+        .navigationTitle(L10n.t("电脑与桌面控制", "Computers & Control"))
+        .task {
+            await vm.loadComputers()
+            if let resp = try? await session.http.getComputers() {
+                computerControlEnabled = resp["computerControlEnabled"]?.bool ?? resp["cuaPluginEnabled"]?.bool ?? true
+            }
+        }
     }
 }
 

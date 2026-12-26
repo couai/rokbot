@@ -92,7 +92,7 @@ export async function handleConnectorRoutes(
             : connectors.listCatalog().filter((c) => !HOST_ONLY_CONNECTOR_IDS.has(c.id.toLowerCase()) && c.category !== 'local'),
         cua: {
           ...connectors.getCuaCatalogMetadata(),
-          enabled: role === 'admin' ? cuaRelay.isCuaPluginEnabled() : false,
+          enabled: role === 'admin' ? cuaRelay.isComputerControlEnabled() : false,
           computers: userId ? cuaRelay.listComputers(userId, 'member') : [],
         },
       });

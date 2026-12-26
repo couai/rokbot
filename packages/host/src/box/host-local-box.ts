@@ -1,4 +1,4 @@
-import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -6,6 +6,16 @@ import path from 'node:path';
 import { sha256Hex, uuid } from '../util/ids.js';
 import type { BoxdExecRequest, BoxdExecResult, BoxdFork } from './client.js';
 import { BoxdError } from './client.js';
+import {
+  clearHostGuiCapabilityCache,
+  createHostOsDriver,
+  detectHostGuiCapabilities,
+  MODIFIER_KEYS,
+  type HostGuiCapability,
+  type HostOsDriver,
+} from './host-os-drivers.js';
+
+export { clearHostGuiCapabilityCache, detectHostGuiCapabilities, type HostGuiCapability };
 
 export interface BoxClientLike {
   health(authenticated?: boolean, timeoutMs?: number): Promise<Record<string, unknown>>;
@@ -40,6 +50,9 @@ export interface BoxClientLike {
     contentType: string;
     width: number;
     height: number;
+    logicalWidth?: number;
+    logicalHeight?: number;
+    scaleFactor?: number;
   }>;
   screenInfo(): Promise<{ display: string; width: number; height: number }>;
   listWindows(): Promise<{ windows: Record<string, unknown>[] }>;
@@ -55,19 +68,6 @@ export interface BoxClientLike {
   parkFork(id: number, parked?: boolean): Promise<BoxdFork & { parked?: boolean }>;
 }
 
-export interface HostGuiCapability {
-  available: boolean;
-  backend: 'macos' | 'x11' | 'windows' | 'headless' | 'disabled';
-  display?: string;
-  hasCliclick?: boolean;
-  hasXdotool?: boolean;
-  hasWmctrl?: boolean;
-  hasScrot?: boolean;
-  hasImport?: boolean;
-  hasXclip?: boolean;
-  hasXsel?: boolean;
-}
-
 export interface HostLocalBoxConfig {
   agentId: string;
   workspaceRoot: string;
@@ -78,6 +78,7 @@ export interface HostLocalBoxConfig {
   vncAvailable: boolean;
   blockedPaths: string[];
   hostDataDir: string;
+  osDriver?: HostOsDriver;
 }
 
 const DEFAULT_MAX_OUTPUT_BYTES = 1024 * 1024;
@@ -115,71 +116,6 @@ const ALWAYS_DENIED_PREFIXES = [
   '/etc/sudoers.d',
   '/run/boxd',
 ];
-
-function commandExists(cmd: string): boolean {
-  try {
-    const checker = process.platform === 'win32' ? 'where' : 'which';
-    execFileSync(checker, [cmd], { stdio: 'ignore', timeout: 2000 });
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-const cachedHostGuiCaps = new Map<string, HostGuiCapability>();
-
-export function detectHostGuiCapabilities(guiEnabled: boolean): HostGuiCapability {
-  if (!guiEnabled) {
-    return { available: false, backend: 'disabled' };
-  }
-  const cacheKey = `${process.platform}:${process.env.DISPLAY?.trim() ?? ''}`;
-  const cached = cachedHostGuiCaps.get(cacheKey);
-  if (cached) return cached;
-
-  let result: HostGuiCapability;
-  if (process.platform === 'darwin') {
-    const hasScreenCapture = commandExists('screencapture');
-    const hasOsa = commandExists('osascript');
-    result = {
-      available: hasScreenCapture || hasOsa,
-      backend: hasScreenCapture || hasOsa ? 'macos' : 'headless',
-      display: ':0',
-      hasCliclick: commandExists('cliclick'),
-    };
-  } else if (process.platform === 'linux') {
-    const display = process.env.DISPLAY?.trim();
-    if (!display) {
-      result = { available: false, backend: 'headless' };
-    } else {
-      const hasImport = commandExists('import');
-      const hasScrot = commandExists('scrot');
-      const hasXdotool = commandExists('xdotool');
-      const hasWmctrl = commandExists('wmctrl');
-      const hasXclip = commandExists('xclip');
-      const hasXsel = commandExists('xsel');
-      result = {
-        available: hasImport || hasScrot || hasXdotool,
-        backend: hasImport || hasScrot || hasXdotool ? 'x11' : 'headless',
-        display,
-        hasImport,
-        hasScrot,
-        hasXdotool,
-        hasWmctrl,
-        hasXclip,
-        hasXsel,
-      };
-    }
-  } else if (process.platform === 'win32') {
-    result = {
-      available: false,
-      backend: 'windows',
-    };
-  } else {
-    result = { available: false, backend: 'headless' };
-  }
-  cachedHostGuiCaps.set(cacheKey, result);
-  return result;
-}
 
 function isValidUtf8Buffer(buf: Buffer): boolean {
   try {
@@ -261,10 +197,12 @@ export class HostLocalBoxClient implements BoxClientLike {
   private readonly runningExecs = new Map<string, ChildProcess>();
   private readonly allowedRoots: string[];
   private readonly blockedPaths: string[];
+  private readonly osDriver: HostOsDriver;
   private timezone: string = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
   private readonly startedAtMs = Date.now();
 
   constructor(private readonly cfg: HostLocalBoxConfig) {
+    this.osDriver = cfg.osDriver ?? createHostOsDriver();
     fs.mkdirSync(this.cfg.workspaceRoot, { recursive: true });
     fs.mkdirSync(this.cfg.agentHomeDir, { recursive: true });
     const rawRoots = [
@@ -301,8 +239,12 @@ export class HostLocalBoxClient implements BoxClientLike {
     return this.cfg.workspaceRoot;
   }
 
+  getOsDriver(): HostOsDriver {
+    return this.osDriver;
+  }
+
   getGuiCapability(): HostGuiCapability {
-    return detectHostGuiCapabilities(this.cfg.guiEnabled);
+    return this.osDriver.getCapabilities(this.cfg.guiEnabled);
   }
 
   private assertNotDenied(resolvedPath: string): void {
@@ -910,76 +852,53 @@ export class HostLocalBoxClient implements BoxClientLike {
     if (!gui.available) {
       throw new BoxdError(501, 'unsupported', 'Host GUI is unavailable on this machine (headless/disabled)');
     }
-    if (gui.backend === 'macos') {
-      try {
-        const out = execFileSync(
-          'osascript',
-          ['-e', 'tell application "Finder" to get bounds of window of desktop'],
-          { encoding: 'utf8', timeout: 3000 },
-        ).trim();
-        const nums = out.split(',').map((s) => Number(s.trim()));
-        if (nums.length === 4 && nums.every(Number.isFinite)) {
-          return { display: ':0', width: Math.max(1, nums[2]! - nums[0]!), height: Math.max(1, nums[3]! - nums[1]!) };
-        }
-      } catch {
-        // fallback below
+    try {
+      const displays = await this.osDriver.getDisplays();
+      const primary = displays.find((d) => d.isPrimary) ?? displays[0];
+      if (primary) {
+        return {
+          display: gui.display || primary.id || ':0',
+          width: primary.width,
+          height: primary.height,
+        };
       }
-      return { display: ':0', width: 1440, height: 900 };
-    }
-    if (gui.backend === 'x11' && gui.hasXdotool) {
-      try {
-        const out = execFileSync('xdotool', ['getdisplaygeometry'], { encoding: 'utf8', timeout: 3000 }).trim();
-        const [w, h] = out.split(/\s+/).map(Number);
-        if (w && h) return { display: gui.display || ':0', width: w, height: h };
-      } catch {
-        // fallback below
-      }
+    } catch {
+      // fallback below
     }
     return { display: gui.display || ':0', width: 1280, height: 800 };
   }
 
   async screenshot(
     format: 'png' | 'jpeg' = 'png',
-    _quality = 80,
-    _scale = 1,
-  ): Promise<{ bytes: Buffer; contentType: string; width: number; height: number }> {
+    quality = 80,
+    scale = 1,
+  ): Promise<{
+    bytes: Buffer;
+    contentType: string;
+    width: number;
+    height: number;
+    logicalWidth?: number;
+    logicalHeight?: number;
+    scaleFactor?: number;
+  }> {
     const gui = this.getGuiCapability();
     if (!gui.available) {
       throw new BoxdError(501, 'unsupported', 'Host screenshot is unavailable on this machine (headless/disabled)');
     }
-    const ext = format === 'jpeg' ? 'jpg' : 'png';
-    const tmpFile = path.join(os.tmpdir(), `rokbot-host-shot-${uuid()}.${ext}`);
     try {
-      if (gui.backend === 'macos') {
-        execFileSync('screencapture', ['-x', '-t', format === 'jpeg' ? 'jpg' : 'png', tmpFile], { timeout: 10_000 });
-      } else if (gui.backend === 'x11') {
-        if (gui.hasImport) {
-          execFileSync('import', ['-window', 'root', tmpFile], { timeout: 10_000 });
-        } else if (gui.hasScrot) {
-          execFileSync('scrot', [tmpFile], { timeout: 10_000 });
-        } else {
-          throw new BoxdError(501, 'unsupported', 'No X11 screenshot tool (import/scrot) installed');
-        }
-      } else {
-        throw new BoxdError(501, 'unsupported', 'Host screenshot not supported on this platform');
-      }
-      const bytes = fs.readFileSync(tmpFile);
-      const info = await this.screenInfo().catch(() => ({ width: 1280, height: 800 }));
+      const shot = await this.osDriver.screenshot({ format, quality, scale });
       return {
-        bytes,
-        contentType: format === 'jpeg' ? 'image/jpeg' : 'image/png',
-        width: info.width,
-        height: info.height,
+        bytes: shot.bytes,
+        contentType: shot.contentType,
+        width: shot.width,
+        height: shot.height,
+        logicalWidth: shot.logicalWidth,
+        logicalHeight: shot.logicalHeight,
+        scaleFactor: shot.scaleFactor,
       };
     } catch (err) {
       if (err instanceof BoxdError) throw err;
       throw new BoxdError(503, 'unavailable', err instanceof Error ? err.message : 'Host screenshot failed');
-    } finally {
-      try {
-        if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
-      } catch {
-        // ignore
-      }
     }
   }
 
@@ -988,51 +907,12 @@ export class HostLocalBoxClient implements BoxClientLike {
     if (!gui.available) {
       return { windows: [] };
     }
-    if (gui.backend === 'macos') {
-      try {
-        const script =
-          'tell application "System Events" to get name of every process whose background only is false';
-        const out = execFileSync('osascript', ['-e', script], { encoding: 'utf8', timeout: 3000 }).trim();
-        const names = out ? out.split(',').map((s) => s.trim()).filter(Boolean) : [];
-        return {
-          windows: names.map((name, idx) => ({
-            id: name,
-            title: name,
-            x: 0,
-            y: 0,
-            width: 1280,
-            height: 800,
-            focused: idx === 0,
-          })),
-        };
-      } catch {
-        return { windows: [] };
-      }
+    try {
+      const windows = await this.osDriver.listWindows();
+      return { windows: windows as unknown as Record<string, unknown>[] };
+    } catch {
+      return { windows: [] };
     }
-    if (gui.backend === 'x11' && gui.hasWmctrl) {
-      try {
-        const out = execFileSync('wmctrl', ['-lG'], { encoding: 'utf8', timeout: 3000 }).trim();
-        const windows = out
-          .split('\n')
-          .filter(Boolean)
-          .map((line) => {
-            const parts = line.trim().split(/\s+/);
-            return {
-              id: parts[0] || '',
-              x: Number(parts[2] || 0),
-              y: Number(parts[3] || 0),
-              width: Number(parts[4] || 0),
-              height: Number(parts[5] || 0),
-              title: parts.slice(7).join(' '),
-              focused: false,
-            };
-          });
-        return { windows };
-      } catch {
-        return { windows: [] };
-      }
-    }
-    return { windows: [] };
   }
 
   async focusWindow(id: string): Promise<{ ok: boolean }> {
@@ -1040,19 +920,8 @@ export class HostLocalBoxClient implements BoxClientLike {
     if (!gui.available) {
       throw new BoxdError(501, 'unsupported', 'Host GUI is unavailable');
     }
-    if (gui.backend === 'macos') {
-      execFileSync(
-        'osascript',
-        ['-e', 'on run argv\n  tell application (item 1 of argv) to activate\nend run', '--', id],
-        { timeout: 3000 },
-      );
-      return { ok: true };
-    }
-    if (gui.backend === 'x11' && gui.hasWmctrl) {
-      execFileSync('wmctrl', ['-ia', id], { timeout: 3000 });
-      return { ok: true };
-    }
-    throw new BoxdError(501, 'unsupported', 'Focusing windows is not supported on this Host');
+    const ok = await this.osDriver.focusWindow({ windowId: id, appName: id, title: id });
+    return { ok };
   }
 
   async windowAction(
@@ -1071,133 +940,136 @@ export class HostLocalBoxClient implements BoxClientLike {
     if (!gui.available) {
       throw new BoxdError(501, 'unsupported', `Host GUI action ${route} is unavailable (headless/disabled)`);
     }
-    if (gui.backend === 'macos') {
+
+    try {
+      if (route === '/v1/windows/active') {
+        return { window: await this.osDriver.getActiveWindow() };
+      }
+      if (route === '/v1/ui_tree') {
+        return await this.osDriver.getUiTree({
+          maxDepth: typeof body.maxDepth === 'number' ? body.maxDepth : undefined,
+          maxNodes: typeof body.maxNodes === 'number' ? body.maxNodes : undefined,
+        });
+      }
+      if (route === '/v1/app/launch') {
+        return await this.osDriver.launchApp({
+          appName: typeof body.appName === 'string' ? body.appName : undefined,
+          path: typeof body.path === 'string' ? body.path : undefined,
+          args: Array.isArray(body.args) ? body.args.map(String) : undefined,
+        });
+      }
+      if (route === '/v1/open_url') {
+        return await this.osDriver.openUrl(String(body.url ?? ''));
+      }
+      if (route === '/v1/mouse/move') {
+        await this.osDriver.executeInput({
+          type: 'mouseMove',
+          x: Number(body.x ?? 0),
+          y: Number(body.y ?? 0),
+        });
+        return { ok: true };
+      }
+      if (route === '/v1/mouse/click' || route === '/v1/mouse/double') {
+        const button = body.button === 'right' ? 'right' : body.button === 'middle' ? 'middle' : 'left';
+        const rawCount = route === '/v1/mouse/double' ? 2 : Number(body.count ?? body.clickCount ?? 1);
+        const clickCount: 1 | 2 | 3 = rawCount >= 3 ? 3 : rawCount === 2 ? 2 : 1;
+        await this.osDriver.executeInput({
+          type: 'mouseClick',
+          x: Number(body.x ?? 0),
+          y: Number(body.y ?? 0),
+          button,
+          clickCount,
+        });
+        return { ok: true };
+      }
+      if (route === '/v1/mouse/drag') {
+        const button = body.button === 'right' ? 'right' : 'left';
+        const durationMs =
+          typeof body.durationMs === 'number' && Number.isFinite(body.durationMs) ? body.durationMs : 250;
+        await this.osDriver.executeInput({
+          type: 'mouseDrag',
+          fromX: Number(body.fromX ?? 0),
+          fromY: Number(body.fromY ?? 0),
+          toX: Number(body.toX ?? 0),
+          toY: Number(body.toY ?? 0),
+          button,
+          durationMs,
+        });
+        return { ok: true };
+      }
+      if (route === '/v1/mouse/scroll') {
+        await this.osDriver.executeInput({
+          type: 'mouseScroll',
+          x: Number(body.x ?? 0),
+          y: Number(body.y ?? 0),
+          deltaX: Number(body.dx ?? body.deltaX ?? 0),
+          deltaY: Number(body.dy ?? body.deltaY ?? 0),
+        });
+        return { ok: true };
+      }
       if (route === '/v1/keyboard/type') {
-        execFileSync(
-          'osascript',
-          ['-e', 'on run argv\n  tell application "System Events" to keystroke (item 1 of argv)\nend run', '--', String(body.text ?? '')],
-          { timeout: 5000 },
+        const res = await this.osDriver.executeInput({
+          type: 'typeText',
+          text: String(body.text ?? ''),
+          delayMs: typeof body.delayMs === 'number' ? body.delayMs : 0,
+        });
+        return { ok: true, ...(res.method ? { method: res.method } : {}) };
+      }
+      if (route === '/v1/keyboard/hotkey') {
+        const keys = Array.isArray(body.keys) ? body.keys.map(String) : [String(body.keys ?? '')];
+        await this.osDriver.executeInput(
+          { type: 'hotkey', keys },
+          { allowDangerous: body.allowDangerous === true },
         );
         return { ok: true };
       }
       if (route === '/v1/keyboard/key') {
-        const MAC_KEY_CODES: Record<string, number> = {
-          return: 36,
-          enter: 36,
-          tab: 48,
-          space: 49,
-          backspace: 51,
-          delete: 51,
-          escape: 53,
-          esc: 53,
-          left: 123,
-          right: 124,
-          down: 125,
-          up: 126,
-        };
-        const keys = Array.isArray(body.keys) ? body.keys.map(String) : [String(body.keys ?? '')];
+        const keys = Array.isArray(body.keys) ? body.keys.map(String).filter(Boolean) : [String(body.keys ?? '')].filter(Boolean);
+        if (keys.length === 0) {
+          throw new BoxdError(400, 'bad_request', 'keys is required');
+        }
+        const hasModifierPrefix = keys.length > 1 && keys.slice(0, -1).every((k) => MODIFIER_KEYS.has(k.trim().toLowerCase()));
+        if (hasModifierPrefix) {
+          await this.osDriver.executeInput(
+            { type: 'hotkey', keys },
+            { allowDangerous: body.allowDangerous === true },
+          );
+          return { ok: true };
+        }
         for (const k of keys) {
-          const code = MAC_KEY_CODES[k.trim().toLowerCase()];
-          if (code !== undefined) {
-            execFileSync('osascript', ['-e', `tell application "System Events" to key code ${code}`], { timeout: 3000 });
-          } else {
-            execFileSync(
-              'osascript',
-              ['-e', 'on run argv\n  tell application "System Events" to keystroke (item 1 of argv)\nend run', '--', k],
-              { timeout: 3000 },
+          try {
+            await this.osDriver.executeInput(
+              { type: 'hotkey', keys: [k] },
+              { allowDangerous: body.allowDangerous === true },
             );
+          } catch {
+            if (k.length === 1) {
+              await this.osDriver.executeInput({ type: 'typeText', text: k, delayMs: 0 });
+            } else {
+              throw new Error(`Unsupported key name: ${k}`);
+            }
           }
         }
         return { ok: true };
       }
-      if (gui.hasCliclick) {
-        if (route === '/v1/mouse/move') {
-          execFileSync('cliclick', [`m:${Math.round(Number(body.x ?? 0))},${Math.round(Number(body.y ?? 0))}`], { timeout: 3000 });
-          return { ok: true };
-        }
-        if (route === '/v1/mouse/click' || route === '/v1/mouse/double') {
-          const verb = route === '/v1/mouse/double' ? 'dc' : body.button === 'right' ? 'rc' : 'c';
-          execFileSync('cliclick', [`${verb}:${Math.round(Number(body.x ?? 0))},${Math.round(Number(body.y ?? 0))}`], { timeout: 3000 });
-          return { ok: true };
-        }
-      }
-      throw new BoxdError(501, 'unsupported', `Host macOS action ${route} requires Accessibility/cliclick`);
+    } catch (err) {
+      if (err instanceof BoxdError) throw err;
+      throw new BoxdError(503, 'unavailable', err instanceof Error ? err.message : `Host GUI action ${route} failed`);
     }
-    if (gui.backend === 'x11' && gui.hasXdotool) {
-      if (route === '/v1/mouse/move') {
-        execFileSync('xdotool', ['mousemove', String(Math.round(Number(body.x ?? 0))), String(Math.round(Number(body.y ?? 0)))], { timeout: 3000 });
-        return { ok: true };
-      }
-      if (route === '/v1/mouse/click' || route === '/v1/mouse/double') {
-        const btn = body.button === 'right' ? '3' : body.button === 'middle' ? '2' : '1';
-        const args = ['mousemove', String(Math.round(Number(body.x ?? 0))), String(Math.round(Number(body.y ?? 0))), 'click'];
-        if (route === '/v1/mouse/double') args.push('--repeat', '2');
-        args.push(btn);
-        execFileSync('xdotool', args, { timeout: 3000 });
-        return { ok: true };
-      }
-      if (route === '/v1/keyboard/type') {
-        execFileSync('xdotool', ['type', '--delay', String(Number(body.delayMs ?? 12)), '--', String(body.text ?? '')], { timeout: 5000 });
-        return { ok: true };
-      }
-      if (route === '/v1/keyboard/key') {
-        const keys = Array.isArray(body.keys) ? body.keys.map(String) : [String(body.keys ?? '')];
-        execFileSync('xdotool', ['key', '--', ...keys], { timeout: 3000 });
-        return { ok: true };
-      }
-    }
+
     throw new BoxdError(501, 'unsupported', `Host GUI action ${route} is not supported`);
   }
 
   async clipboardGet(): Promise<{ text: string }> {
-    try {
-      if (process.platform === 'darwin') {
-        return { text: execFileSync('pbpaste', [], { encoding: 'utf8', timeout: 2000 }) };
-      }
-      if (process.platform === 'linux') {
-        if (commandExists('xclip')) {
-          return { text: execFileSync('xclip', ['-selection', 'clipboard', '-o'], { encoding: 'utf8', timeout: 2000 }) };
-        }
-        if (commandExists('xsel')) {
-          return { text: execFileSync('xsel', ['--clipboard', '--output'], { encoding: 'utf8', timeout: 2000 }) };
-        }
-      }
-      if (process.platform === 'win32') {
-        return { text: execFileSync('powershell', ['-NoProfile', '-Command', 'Get-Clipboard'], { encoding: 'utf8', timeout: 3000 }) };
-      }
-    } catch {
-      return { text: '' };
-    }
-    throw new BoxdError(501, 'unsupported', 'Clipboard unavailable on this Host');
+    return await this.osDriver.clipboardGet();
   }
 
   async clipboardSet(text: string): Promise<{ ok: boolean }> {
     try {
-      if (process.platform === 'darwin') {
-        execFileSync('pbcopy', [], { input: text, timeout: 2000 });
-        return { ok: true };
-      }
-      if (process.platform === 'linux') {
-        if (commandExists('xclip')) {
-          execFileSync('xclip', ['-selection', 'clipboard', '-i'], { input: text, timeout: 2000 });
-          return { ok: true };
-        }
-        if (commandExists('xsel')) {
-          execFileSync('xsel', ['--clipboard', '--input'], { input: text, timeout: 2000 });
-          return { ok: true };
-        }
-      }
-      if (process.platform === 'win32') {
-        execFileSync('powershell', ['-NoProfile', '-Command', 'Set-Clipboard -Value ([Console]::In.ReadToEnd())'], {
-          input: text,
-          timeout: 3000,
-        });
-        return { ok: true };
-      }
+      return await this.osDriver.clipboardSet(text);
     } catch (err) {
       throw new BoxdError(503, 'unavailable', err instanceof Error ? err.message : 'Clipboard write failed');
     }
-    throw new BoxdError(501, 'unsupported', 'Clipboard unavailable on this Host');
   }
 
   async setTimezone(timezone: string): Promise<{ ok: boolean; timezone: string }> {

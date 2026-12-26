@@ -1326,7 +1326,7 @@ public final class VoiceCallEngine {
                 state = .listening
             }
         case "error":
-            errorMessage = json["error"]?["message"]?.text ?? L10n.t("语音通话发生错误", "Voice call error")
+            errorMessage = json["error"]?["message"]?.text ?? json["message"]?.text ?? L10n.t("语音通话发生错误", "Voice call error")
             state = .error
         default:
             break

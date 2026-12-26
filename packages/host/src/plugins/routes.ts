@@ -129,18 +129,23 @@ export async function handlePluginRoutes(
   /* ---------------------- /local/plugins ---------------------- */
   if (pathname === '/local/plugins' && method === 'GET') {
     const isAdmin = auth.user.role === 'admin';
-    const plugins = engine.listInstalled().map((p) => (isAdmin ? p : { ...p, config: redactPluginConfig(p.config) }));
+    const plugins = engine
+      .listInstalled()
+      .filter((p) => p.id !== 'cua-driver')
+      .map((p) => (isAdmin ? p : { ...p, config: redactPluginConfig(p.config) }));
     const machines = [
       ...(isAdmin
         ? [{ machineId: 'local', hostname: 'host-native', platform: process.platform, connected: true, plugins }]
         : []),
-      ...deps.cuaRelay.listComputers(auth.user.id, auth.user.role).map((comp) => ({
+      ...deps.cuaRelay.listComputersWithHost(auth.user.id, auth.user.role).map((comp) => ({
         machineId: comp.id,
         hostname: comp.hostname ?? comp.label,
         label: comp.label,
         platform: comp.platform,
         connected: comp.connected,
-        plugins: plugins.map((p) => (p.id === 'cua-driver' ? { ...p, enabled: comp.cuaEnabled, running: comp.cuaReady } : p)),
+        cuaEnabled: comp.cuaEnabled,
+        cuaReady: comp.cuaReady,
+        plugins,
       })),
     ];
     sendJson(res, 200, { ok: true, machines });
@@ -337,6 +342,12 @@ export async function handlePluginRoutes(
     const body = (await readJson(req, 32 * 1024)) as Record<string, unknown>;
     const pluginId = String(body.pluginId ?? '').trim();
     if (!pluginId) throw badRequest('pluginId required');
+    if (pluginId === 'cua-driver') {
+      const enabled = deps.cuaRelay.setComputerControlEnabled(Boolean(body.enabled));
+      res.setHeader('X-RokBot-Deprecated', 'Use PATCH /local/computers/cua/settings');
+      sendJson(res, 200, { ok: true, id: 'cua-driver', enabled });
+      return true;
+    }
     const plugin = engine.togglePlugin(pluginId, Boolean(body.enabled));
     sendJson(res, 200, { ok: true, id: plugin.id, enabled: plugin.enabled, plugin });
     return true;
@@ -467,6 +478,7 @@ export async function handlePluginRoutes(
     const command = String(body.command ?? '');
     if (command.length < 1 || command.length > 160) throw badRequest('command must be 1..160 chars');
     if (pluginId === 'cua-driver') {
+      res.setHeader('X-RokBot-Deprecated', 'Use POST /local/computers/:id/cua');
       const comp = deps.cuaRelay.getComputer(machineId);
       if (!comp) throw notFound(`computer not found: ${machineId}`);
       if (!comp.userId || comp.userId !== auth.user.id) {
@@ -481,6 +493,7 @@ export async function handlePluginRoutes(
         action,
         cmdArgs,
         typeof body.timeoutMs === 'number' ? body.timeoutMs : 15_000,
+        { userId: auth.user.id, role: auth.user.role },
       );
       sendJson(res, 200, {
         ok: result.ok,

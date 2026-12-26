@@ -1,5 +1,161 @@
+import fs from "node:fs";
+import path from "node:path";
+
 // Pure, Node 18-compatible anti-bot stealth & cookie persistence helpers.
 // Zero external dependencies; safe to import directly from Vitest on the host.
+
+export const SESSION_SYNC_PAUSE_DIR = "/tmp/rokbot-session-sync-pause.d";
+export const SESSION_SYNC_PAUSE_TTL_MS = 10 * 60 * 1000;
+
+/**
+ * Checks whether any non-expired session-sync pause lock exists in `pauseDir`.
+ * Refuses to follow symlinks so untrusted entries cannot spoof or redirect checks.
+ */
+export function isSessionSyncPaused(
+  pauseDir = SESSION_SYNC_PAUSE_DIR,
+  nowMs = Date.now(),
+  ttlMs = SESSION_SYNC_PAUSE_TTL_MS,
+) {
+  let entries;
+  try {
+    const dirStat = fs.lstatSync(pauseDir);
+    if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) return false;
+    entries = fs.readdirSync(pauseDir);
+  } catch (_) {
+    return false;
+  }
+  for (const name of entries) {
+    if (!name || name.startsWith(".")) continue;
+    const full = path.join(pauseDir, name);
+    try {
+      const st = fs.lstatSync(full);
+      if (!st.isFile() || st.isSymbolicLink()) continue;
+      if (nowMs - st.mtimeMs <= ttlMs) {
+        return true;
+      }
+    } catch (_) {}
+  }
+  return false;
+}
+
+/**
+ * Derives a deterministic 32-bit unsigned canvas seed from a hex device seed.
+ */
+export function canvasSeedFromDeviceSeed(seed) {
+  const clean = String(seed || "").replace(/[^0-9a-f]/gi, "").toLowerCase();
+  if (clean.length >= 32) {
+    const val = Number.parseInt(clean.slice(24, 32), 16);
+    if (Number.isFinite(val) && val > 0) return val >>> 0;
+  }
+  let h = 0x811c9dc5;
+  for (let i = 0; i < clean.length; i += 1) {
+    h ^= clean.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return (h || 0x9e3779b9) >>> 0;
+}
+
+/**
+ * Builds a low-amplitude deterministic Canvas perturbation script keyed to deviceSeed.
+ * Skips blank canvases and applies consistent ±1 noise on sparse pixel coordinates so
+ * repeated reads on the same device match while differing cleanly across devices.
+ */
+export function buildCanvasVariationScript(deviceSeed) {
+  const seedNum = canvasSeedFromDeviceSeed(deviceSeed);
+  return `(() => {
+  try {
+    const SEED = ${seedNum} >>> 0;
+    const mix = (n) => {
+      let x = (n ^ SEED) >>> 0;
+      x = Math.imul(x ^ (x >>> 16), 0x7feb352d) >>> 0;
+      x = Math.imul(x ^ (x >>> 15), 0x846ca68b) >>> 0;
+      return (x ^ (x >>> 16)) >>> 0;
+    };
+    const perturbImageData = (data, w, h) => {
+      if (!data || w <= 0 || h <= 0 || data.length < 16) return false;
+      let nonZero = 0;
+      const sampleStep = Math.max(4, Math.floor(data.length / 64) & ~3);
+      for (let i = 3; i < data.length; i += sampleStep) {
+        if (data[i] !== 0) { nonZero += 1; if (nonZero >= 2) break; }
+      }
+      if (nonZero < 2) return false;
+      const picks = Math.min(8, Math.max(1, Math.floor((w * h) / 256)));
+      for (let p = 0; p < picks; p += 1) {
+        const px = mix(p * 31 + w * 7 + h * 13) % (w * h);
+        const idx = px * 4;
+        if (data[idx + 3] === 0) continue;
+        const delta = (mix(idx + p) & 1) === 0 ? 1 : -1;
+        const ch = mix(px) % 3;
+        data[idx + ch] = Math.max(0, Math.min(255, data[idx + ch] + delta));
+      }
+      return true;
+    };
+    const origGetImageData = CanvasRenderingContext2D.prototype.getImageData;
+    if (typeof origGetImageData === "function") {
+      CanvasRenderingContext2D.prototype.getImageData = function(...args) {
+        const img = origGetImageData.apply(this, args);
+        try { perturbImageData(img.data, img.width, img.height); } catch (_) {}
+        return img;
+      };
+    }
+    const origToDataURL = HTMLCanvasElement.prototype.toDataURL;
+    if (typeof origToDataURL === "function") {
+      HTMLCanvasElement.prototype.toDataURL = function(...args) {
+        try {
+          if (this.width > 0 && this.height > 0 && this.width * this.height <= 262144) {
+            const clone = document.createElement("canvas");
+            clone.width = this.width;
+            clone.height = this.height;
+            const cctx = clone.getContext("2d");
+            if (cctx) {
+              cctx.drawImage(this, 0, 0);
+              const img = origGetImageData.call(cctx, 0, 0, clone.width, clone.height);
+              if (perturbImageData(img.data, img.width, img.height)) {
+                cctx.putImageData(img, 0, 0);
+                return origToDataURL.apply(clone, args);
+              }
+            }
+          }
+        } catch (_) {}
+        return origToDataURL.apply(this, args);
+      };
+    }
+  } catch (_) {}
+})();`;
+}
+
+/**
+ * Computes a coherent timezone / locale / navigator.languages / Accept-Language bundle
+ * from the active Box timezone, optional egress country code, and optional user override.
+ */
+export function buildTimezoneLocaleCoherence({
+  timezone = "UTC",
+  egressCountry = "",
+  preferredLocale = "",
+} = {}) {
+  const tz = String(timezone || "UTC").trim() || "UTC";
+  const pref = String(preferredLocale || "").trim();
+  const country = String(egressCountry || "").trim().toUpperCase();
+  const locale =
+    (pref && LOCALE_TAG_RE.test(pref) && pref) ||
+    TIMEZONE_LOCALE_MAP[tz] ||
+    COUNTRY_LOCALE_MAP[country] ||
+    "en-US";
+  const baseLang = locale.split("-")[0] || "en";
+  const languages =
+    locale.includes("-") && baseLang !== locale
+      ? baseLang === "en"
+        ? [locale, "en"]
+        : [locale, baseLang, "en-US", "en"]
+      : baseLang === "en"
+        ? ["en-US", "en"]
+        : [locale, "en-US", "en"];
+  const deduped = Array.from(new Set(languages));
+  const acceptLanguage = deduped
+    .map((tag, idx) => (idx === 0 ? tag : `${tag};q=${Math.max(0.1, (1 - idx * 0.1).toFixed(1))}`))
+    .join(",");
+  return { timezone: tz, locale, languages: deduped, acceptLanguage };
+}
 
 const TIMEZONE_LOCALE_MAP = Object.freeze({
   "Asia/Shanghai": "zh-CN",
@@ -242,11 +398,14 @@ export function buildStealthInitScript({
   languages = ["en-US", "en"],
   hardwareConcurrency = 4,
   platform = "Linux x86_64",
+  deviceSeed = "",
+  enableCanvasVariation = false,
 } = {}) {
   const langsJson = JSON.stringify(Array.isArray(languages) && languages.length ? languages : ["en-US", "en"]);
   const primaryLangJson = JSON.stringify((Array.isArray(languages) && languages[0]) || "en-US");
   const cores = Math.max(2, Number(hardwareConcurrency) || 4);
   const platformJson = JSON.stringify(platform || "Linux x86_64");
+  const canvasScript = enableCanvasVariation && deviceSeed ? `\n${buildCanvasVariationScript(deviceSeed)}` : "";
 
   return `(() => {
   try {
@@ -294,7 +453,7 @@ export function buildStealthInitScript({
       };
     }
   } catch (_) {}
-})();`;
+})();${canvasScript}`;
 }
 
 /**

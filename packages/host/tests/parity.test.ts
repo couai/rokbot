@@ -86,8 +86,10 @@ describe('Schema Migration, Admin Analytics, Skills/Automations/Proactive & Andr
       expect(connCols).toContain('tools_json');
       expect(connCols).toContain('status');
 
-      const cua = migrated.db.prepare('SELECT id, enabled FROM plugins WHERE id = ?').get('cua-driver') as { id: string; enabled: number };
-      expect(cua.enabled).toBe(1);
+      const ccScope = migrated.getJsonScope<{ enabled?: boolean }>('computer_control', {});
+      expect(ccScope.enabled).toBe(true);
+      const legacyCua = migrated.db.prepare('SELECT id FROM plugins WHERE id = ?').get('cua-driver');
+      expect(legacyCua).toBeUndefined();
       migrated.close();
     } finally {
       fs.rmSync(legacyDir, { recursive: true, force: true });
@@ -347,7 +349,7 @@ describe('Schema Migration, Admin Analytics, Skills/Automations/Proactive & Andr
       headers: { Authorization: `Bearer ${token}` },
     });
     expect(mktRes.status).toBe(200);
-    expect(((await mktRes.json()) as { items: { id: string }[] }).items.some((i) => i.id === 'cua-driver')).toBe(true);
+    expect(((await mktRes.json()) as { items: { id: string }[] }).items.some((i) => i.id === 'cua-driver')).toBe(false);
 
     // 6. POST /local/agents/:id/tool-permissions & cleanroom SetRokBotMcpToolPermissions
     const postPermRes = await fetch(`${server.url}/local/agents/main/tool-permissions`, {

@@ -231,6 +231,58 @@ const RAW_CUA_DRIVER_TOOLS: ConnectorToolDef[] = [
     destructiveHint: true,
     enabled: true,
   },
+  {
+    name: 'cua_batch',
+    title: 'Batch GUI Actions',
+    description:
+      'Execute a planned sequence of up to 20 CUA GUI actions in one call and return a single final screenshot. Stops on error, emergency stop, or expectChange with no visible screen change.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        steps: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 20,
+          items: {
+            type: 'object',
+            properties: {
+              tool: {
+                type: 'string',
+                enum: [
+                  'cua_click',
+                  'cua_mouse_move',
+                  'cua_drag',
+                  'cua_scroll',
+                  'cua_type_text',
+                  'cua_hotkey',
+                  'cua_wait',
+                  'cua_focus_window',
+                  'cua_launch_app',
+                ],
+              },
+              args: { type: 'object', description: 'Tool arguments for this step.' },
+              expectChange: {
+                type: 'boolean',
+                description: 'Stop the batch early if this step produces no visible screen change.',
+              },
+              delayMs: {
+                type: 'number',
+                description: 'Optional settle delay in ms after this step (0..5000).',
+              },
+            },
+            required: ['tool', 'args'],
+          },
+        },
+        displayId: { type: 'string' },
+        format: { type: 'string', enum: ['png', 'jpeg'] },
+        quality: { type: 'number' },
+        stepSummary: { type: 'string', maxLength: 120 },
+      },
+      required: ['steps'],
+    },
+    readOnlyHint: false,
+    enabled: true,
+  },
 ];
 
 const DEFAULT_CUA_COMPUTER_ID_SCHEMA = {
@@ -498,9 +550,6 @@ export const CONNECTOR_CATALOG: CatalogEntry[] = [
       },
     ],
   },
-
-  /* ---------------------- Built-in Desktop CUA Metadata ---------------------- */
-  CUA_DRIVER_CATALOG_ITEM,
 
   /* ---------------------- Office (11) ---------------------- */
   oauthEntry(

@@ -18,6 +18,42 @@ export interface ChangelogRelease {
 
 export const BUILTIN_CHANGELOG: ChangelogRelease[] = [
   {
+    version: '0.2.0',
+    date: '2026-12-27',
+    highlightsZh: [
+      'Host v0.2.0 原生多模态识图门控与「语音与媒体」多接入重构：支持原生视觉的模型直接识图，自动隐藏冗余外部识图工具；每项语音与媒体能力均支持主选 / 次选 / 备用多接入配置、故障自动切换与折叠卡片一键切换。',
+      '全新 Native CUA v2、Canvas 批注能力与全局设置模糊搜索；桌面端 Spotlight 浮窗全面升级，支持指点屏幕对话、语音通话与快捷入口。',
+      '新增 OAuth 2.1 DCR / Composio 与对话内连接器授权卡片、Decision 模型与自适应路由、7 档可视化 Routine 定时任务编排，并加固 Tailcat 节点就绪与故障切换及客户端自动更新体验。',
+    ],
+    highlightsEn: [
+      'Host v0.2.0 introduces native multimodal vision gating (vision-capable models inspect images directly while redundant external vision tools are hidden automatically) and redesigns Voice & Media with multi-connection primary/secondary/backup failover and collapsible quick-switch cards.',
+      'Ships Native CUA v2, Canvas annotations, and fuzzy Settings search, plus an upgraded Desktop Spotlight floating experience with Point-and-Chat, Voice Call, and quick access.',
+      'Adds OAuth 2.1 DCR / Composio and in-chat connector authorization cards, Decision model & adaptive routing, a visual 7-tier Routine scheduler, and hardened Tailcat peer readiness/failover and updater flows.',
+    ],
+    items: [
+      {
+        zh: 'Host v0.2.0 原生多模态识图门控与「语音与媒体」多接入重构：支持原生视觉的模型直接识图，自动隐藏冗余外部识图工具；每项语音与媒体能力均支持主选 / 次选 / 备用多接入配置、故障自动切换与折叠卡片一键切换。',
+        en: 'Host v0.2.0 introduces native multimodal vision gating (vision-capable models inspect images directly while redundant external vision tools are hidden automatically) and redesigns Voice & Media with multi-connection primary/secondary/backup failover and collapsible quick-switch cards.',
+        platforms: ['all'],
+      },
+      {
+        zh: '全新 Native CUA v2、Canvas 批注能力与全局设置模糊搜索，大幅提升复杂任务交互效率。',
+        en: 'Ships Native CUA v2, Canvas annotations, and fuzzy Settings search for smoother multi-step workflows.',
+        platforms: ['all'],
+      },
+      {
+        zh: '桌面端 Spotlight 浮窗全面升级，支持指点屏幕对话、语音通话与快捷入口，并完善客户端自动更新体验。',
+        en: 'Upgraded Desktop Spotlight floating experience with Point-and-Chat, Voice Call, and quick access, along with improved in-app auto-update flows.',
+        platforms: ['desktop'],
+      },
+      {
+        zh: '新增 OAuth 2.1 DCR / Composio 与对话内连接器授权卡片、Decision 模型与自适应路由、7 档可视化 Routine 定时任务编排，并加固 Tailcat 节点就绪与故障切换稳定性。',
+        en: 'Adds OAuth 2.1 DCR / Composio and in-chat connector authorization cards, Decision model & adaptive routing, a visual 7-tier Routine scheduler, and hardened Tailcat peer readiness/failover.',
+        platforms: ['all'],
+      },
+    ],
+  },
+  {
     version: '0.1.31',
     date: '2026-12-26',
     highlightsZh: [

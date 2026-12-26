@@ -79,6 +79,11 @@ function buildSnippet(text: string, tokens: string[]): { snippet: string; matchS
   };
 }
 
+export function extractSearchableTranscriptText(entry: TolerantTranscriptEntry): string | null {
+  const data = extractEntryIndexData(entry);
+  return data && data.bodyText ? data.bodyText : null;
+}
+
 function extractEntryIndexData(entry: TolerantTranscriptEntry): {
   role: 'user' | 'assistant';
   bodyText: string;
@@ -236,10 +241,66 @@ export class SearchIndex {
       this.ftsAvailable = false;
     }
 
+    try {
+      this.db.exec(`
+        CREATE TRIGGER IF NOT EXISTS trg_attachments_ai_search_media AFTER INSERT ON attachments BEGIN
+          INSERT INTO search_media (agent_id, entry_id, file_path, file_name, mime_type, media_kind, timestamp_ms)
+          VALUES (
+            new.agent_id,
+            new.id,
+            new.file_path,
+            new.file_name,
+            new.mime_type,
+            CASE
+              WHEN new.mime_type LIKE 'image/%' THEN 'image'
+              WHEN new.mime_type LIKE 'video/%' THEN 'video'
+              WHEN new.mime_type LIKE 'audio/%' THEN 'audio'
+              ELSE 'file'
+            END,
+            new.created_at_ms
+          )
+          ON CONFLICT(agent_id, entry_id, file_path) DO UPDATE SET
+            file_name = excluded.file_name,
+            mime_type = excluded.mime_type,
+            media_kind = excluded.media_kind,
+            timestamp_ms = excluded.timestamp_ms;
+        END;
+        CREATE TRIGGER IF NOT EXISTS trg_attachments_ad_search_media AFTER DELETE ON attachments BEGIN
+          DELETE FROM search_media WHERE agent_id = old.agent_id AND entry_id = old.id AND file_path = old.file_path;
+        END;
+      `);
+    } catch {
+      // ignore if attachments table not created yet
+    }
+
     this.backfillIfNeeded();
   }
 
   private backfillIfNeeded(): void {
+    try {
+      const attCnt = (this.db.prepare('SELECT COUNT(*) AS cnt FROM attachments').get() as { cnt: number }).cnt;
+      if (attCnt > 0) {
+        this.db.exec(`
+          INSERT OR IGNORE INTO search_media (agent_id, entry_id, file_path, file_name, mime_type, media_kind, timestamp_ms)
+          SELECT
+            agent_id,
+            id,
+            file_path,
+            file_name,
+            mime_type,
+            CASE
+              WHEN mime_type LIKE 'image/%' THEN 'image'
+              WHEN mime_type LIKE 'video/%' THEN 'video'
+              WHEN mime_type LIKE 'audio/%' THEN 'audio'
+              ELSE 'file'
+            END,
+            created_at_ms
+          FROM attachments
+        `);
+      }
+    } catch {
+      // ignore if attachments table unavailable
+    }
     const existingCnt = (this.db.prepare('SELECT COUNT(*) AS cnt FROM search_messages').get() as { cnt: number }).cnt;
     if (existingCnt > 0) return;
     const rows = this.db
@@ -452,6 +513,119 @@ export class SearchIndex {
       ...(scannedUntilMs !== undefined ? { scannedUntilMs } : {}),
       isComplete: !hasMore,
       ...(nextBeforeSeq !== undefined ? { nextBeforeSeq } : {}),
+    };
+  }
+
+  searchMedia(params: {
+    allowedAgentIds: string[];
+    query?: string;
+    kinds?: Set<string> | null;
+    limit: number;
+    cursorOffset: number;
+  }): { items: SearchMediaHit[]; nextCursor?: string } {
+    if (params.allowedAgentIds.length === 0) {
+      return { items: [] };
+    }
+    const placeholders = params.allowedAgentIds.map(() => '?').join(',');
+    const trimmed = (params.query ?? '').trim();
+    const tokens = trimmed
+      ? trimmed
+          .toLowerCase()
+          .split(/\s+/)
+          .map((t) => t.replace(/["'*^(){}[\]]/g, ''))
+          .filter(Boolean)
+      : [];
+
+    type MediaRow = {
+      agent_id: string;
+      entry_id: string;
+      file_path: string;
+      file_name: string;
+      mime_type: string;
+      media_kind: string;
+      timestamp_ms: number;
+    };
+
+    let rows: MediaRow[] = [];
+    if (tokens.length === 0) {
+      rows = this.db
+        .prepare(
+          `SELECT agent_id, entry_id, file_path, file_name, mime_type, media_kind, timestamp_ms
+           FROM search_media
+           WHERE agent_id IN (${placeholders})
+           ORDER BY timestamp_ms DESC
+           LIMIT 1000`,
+        )
+        .all(...params.allowedAgentIds) as MediaRow[];
+    } else {
+      if (this.ftsAvailable) {
+        try {
+          const ftsExpr = tokens.map((t) => `"${t.replace(/"/g, '""')}"*`).join(' AND ');
+          rows = this.db
+            .prepare(
+              `SELECT m.agent_id, m.entry_id, m.file_path, m.file_name, m.mime_type, m.media_kind, m.timestamp_ms
+               FROM media_fts f
+               JOIN search_media m ON m.row_id = f.rowid
+               WHERE media_fts MATCH ? AND m.agent_id IN (${placeholders})
+               ORDER BY m.timestamp_ms DESC
+               LIMIT 1000`,
+            )
+            .all(ftsExpr, ...params.allowedAgentIds) as MediaRow[];
+        } catch {
+          rows = [];
+        }
+      }
+      const hasCjk = tokens.some((t) => /[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]/.test(t));
+      if (rows.length === 0 || hasCjk) {
+        const likeClauses = tokens
+          .map(() => '(LOWER(file_name) LIKE ? OR LOWER(mime_type) LIKE ?)')
+          .join(' AND ');
+        const likeParams = tokens.flatMap((t) => [`%${t}%`, `%${t}%`]);
+        const likeRows = this.db
+          .prepare(
+            `SELECT agent_id, entry_id, file_path, file_name, mime_type, media_kind, timestamp_ms
+             FROM search_media
+             WHERE agent_id IN (${placeholders}) AND ${likeClauses}
+             ORDER BY timestamp_ms DESC
+             LIMIT 1000`,
+          )
+          .all(...params.allowedAgentIds, ...likeParams) as MediaRow[];
+        const seen = new Set(rows.map((r) => `${r.agent_id}\0${r.entry_id}\0${r.file_path}`));
+        for (const lr of likeRows) {
+          const k = `${lr.agent_id}\0${lr.entry_id}\0${lr.file_path}`;
+          if (!seen.has(k)) {
+            seen.add(k);
+            rows.push(lr);
+          }
+        }
+      }
+    }
+
+    const filtered: SearchMediaHit[] = [];
+    for (const r of rows) {
+      const kind =
+        r.media_kind === 'image' || r.media_kind === 'video' || r.media_kind === 'audio'
+          ? r.media_kind
+          : 'file';
+      if (params.kinds && !params.kinds.has(kind)) continue;
+      filtered.push({
+        agentId: r.agent_id,
+        entryId: r.entry_id,
+        path: r.file_path,
+        fileName: r.file_name,
+        mimeType: r.mime_type,
+        kind,
+        timestamp: r.timestamp_ms,
+        timestampMs: r.timestamp_ms,
+      });
+    }
+
+    const offset = Math.max(0, params.cursorOffset);
+    const page = filtered.slice(offset, offset + params.limit);
+    const nextCursor = offset + params.limit < filtered.length ? String(offset + params.limit) : undefined;
+    return {
+      items: page,
+      ...(nextCursor ? { nextCursor } : {}),
     };
   }
 }

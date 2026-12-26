@@ -1129,7 +1129,7 @@ export const LightboxModal: React.FC = () => {
       aria-modal="true"
       aria-label={current.name}
       data-dismiss-dragging={dismissDistance > 0 ? 'true' : undefined}
-      className="rok-titlebar-no-drag fixed inset-0 z-[70] text-[#1C1C1E] dark:text-[#F5F5F7] flex flex-col select-none"
+      className="rok-titlebar-no-drag pointer-events-auto fixed inset-0 z-[70] text-[#1C1C1E] dark:text-[#F5F5F7] flex flex-col select-none"
       onClick={() => {
         if (!gestureRef.current.moved && scale <= MIN_SCALE) {
           closeLightbox();

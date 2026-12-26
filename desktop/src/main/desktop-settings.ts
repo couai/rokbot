@@ -81,8 +81,36 @@ export function readRuntimePreferencesSync(filePath: string): DesktopRuntimePref
 
 export type DesktopThemeSource = 'system' | 'light' | 'dark';
 
+export type SpotlightOpenTrigger = 'shortcut' | 'floating-button';
+
+export type SpotlightHoldPickKey = 'Alt' | 'Control' | 'Meta' | 'Shift' | 'off';
+
+export function parseSpotlightHoldPickKey(raw: unknown): SpotlightHoldPickKey {
+  if (raw === 'Alt' || raw === 'Control' || raw === 'Meta' || raw === 'Shift' || raw === 'off') {
+    return raw;
+  }
+  return 'Alt';
+}
+
+export function resolveSpotlightAutoPick(
+  trigger: SpotlightOpenTrigger | undefined,
+  prefs: { autoPickOnShortcut: boolean; autoPickOnFloatingButton: boolean },
+  explicitStartPick?: boolean,
+): boolean {
+  if (typeof explicitStartPick === 'boolean') return explicitStartPick;
+  if (trigger === 'floating-button') return prefs.autoPickOnFloatingButton;
+  return prefs.autoPickOnShortcut;
+}
+
 function parseThemeSource(raw: unknown): DesktopThemeSource | undefined {
   return raw === 'system' || raw === 'light' || raw === 'dark' ? raw : undefined;
+}
+
+export interface DesktopMountSavedPrefs {
+  enabled: boolean;
+  agentId?: string;
+  x?: number;
+  y?: number;
 }
 
 export class DesktopRuntimeSettingsStore {
@@ -92,6 +120,12 @@ export class DesktopRuntimeSettingsStore {
   private tailcatEnabled = true;
   private themeSource: DesktopThemeSource | undefined;
   private language: SupportedLocale | undefined;
+  private desktopMount: DesktopMountSavedPrefs = { enabled: false };
+  private spotlightShortcut: string | undefined;
+  private spotlightCursorFollow = false;
+  private spotlightAutoPickOnShortcut = true;
+  private spotlightAutoPickOnFloatingButton = false;
+  private spotlightHoldPickKey: SpotlightHoldPickKey = 'Alt';
   private initialHardwareAccel: boolean;
 
   constructor(filePath: string) {
@@ -104,16 +138,48 @@ export class DesktopRuntimeSettingsStore {
         tailcatEnabled?: unknown;
         themeSource?: unknown;
         language?: unknown;
+        desktopMount?: unknown;
+        spotlightShortcut?: unknown;
+        spotlightCursorFollow?: unknown;
+        spotlightAutoPickOnShortcut?: unknown;
+        spotlightAutoPickOnFloatingButton?: unknown;
+        spotlightHoldPickKey?: unknown;
       };
       this.openAtLogin = typeof parsed.openAtLogin === 'boolean' ? parsed.openAtLogin : false;
       this.tailcatEnabled = typeof parsed.tailcatEnabled === 'boolean' ? parsed.tailcatEnabled : true;
       this.themeSource = parseThemeSource(parsed.themeSource);
       this.language = typeof parsed.language === 'string' && parsed.language.trim() ? normalizeLocaleCode(parsed.language) : undefined;
+      if (parsed.desktopMount && typeof parsed.desktopMount === 'object') {
+        const dm = parsed.desktopMount as Record<string, unknown>;
+        this.desktopMount = {
+          enabled: dm.enabled === true,
+          ...(typeof dm.agentId === 'string' && dm.agentId.trim() ? { agentId: dm.agentId.trim() } : {}),
+          ...(typeof dm.x === 'number' && Number.isFinite(dm.x) ? { x: Math.round(dm.x) } : {}),
+          ...(typeof dm.y === 'number' && Number.isFinite(dm.y) ? { y: Math.round(dm.y) } : {}),
+        };
+      }
+      this.spotlightShortcut =
+        typeof parsed.spotlightShortcut === 'string' && parsed.spotlightShortcut.trim()
+          ? parsed.spotlightShortcut.trim()
+          : undefined;
+      this.spotlightCursorFollow = parsed.spotlightCursorFollow === true;
+      this.spotlightAutoPickOnShortcut =
+        typeof parsed.spotlightAutoPickOnShortcut === 'boolean'
+          ? parsed.spotlightAutoPickOnShortcut
+          : true;
+      this.spotlightAutoPickOnFloatingButton = parsed.spotlightAutoPickOnFloatingButton === true;
+      this.spotlightHoldPickKey = parseSpotlightHoldPickKey(parsed.spotlightHoldPickKey);
     } catch {
       this.openAtLogin = false;
       this.tailcatEnabled = true;
       this.themeSource = undefined;
       this.language = undefined;
+      this.desktopMount = { enabled: false };
+      this.spotlightShortcut = undefined;
+      this.spotlightCursorFollow = false;
+      this.spotlightAutoPickOnShortcut = true;
+      this.spotlightAutoPickOnFloatingButton = false;
+      this.spotlightHoldPickKey = 'Alt';
     }
     this.initialHardwareAccel = this.prefs.hardwareAccelerationEnabled;
   }
@@ -178,6 +244,81 @@ export class DesktopRuntimeSettingsStore {
     return this.themeSource;
   }
 
+  getDesktopMount(): DesktopMountSavedPrefs {
+    return { ...this.desktopMount };
+  }
+
+  async setDesktopMount(patch: Partial<DesktopMountSavedPrefs>): Promise<DesktopMountSavedPrefs> {
+    this.desktopMount = {
+      ...this.desktopMount,
+      ...(typeof patch.enabled === 'boolean' ? { enabled: patch.enabled } : {}),
+      ...(patch.agentId !== undefined ? { agentId: patch.agentId?.trim() || undefined } : {}),
+      ...(typeof patch.x === 'number' && Number.isFinite(patch.x) ? { x: Math.round(patch.x) } : {}),
+      ...(typeof patch.y === 'number' && Number.isFinite(patch.y) ? { y: Math.round(patch.y) } : {}),
+    };
+    await this.persist();
+    return { ...this.desktopMount };
+  }
+
+  getSpotlightShortcut(): string | undefined {
+    return this.spotlightShortcut;
+  }
+
+  getSpotlightCursorFollow(): boolean {
+    return this.spotlightCursorFollow;
+  }
+
+  getSpotlightAutoPickOnShortcut(): boolean {
+    return this.spotlightAutoPickOnShortcut;
+  }
+
+  getSpotlightAutoPickOnFloatingButton(): boolean {
+    return this.spotlightAutoPickOnFloatingButton;
+  }
+
+  getSpotlightHoldPickKey(): SpotlightHoldPickKey {
+    return this.spotlightHoldPickKey;
+  }
+
+  async setSpotlightPrefs(patch: {
+    shortcut?: string;
+    cursorFollow?: boolean;
+    autoPickOnShortcut?: boolean;
+    autoPickOnFloatingButton?: boolean;
+    holdPickKey?: SpotlightHoldPickKey;
+  }): Promise<{
+    shortcut?: string;
+    cursorFollow: boolean;
+    autoPickOnShortcut: boolean;
+    autoPickOnFloatingButton: boolean;
+    holdPickKey: SpotlightHoldPickKey;
+  }> {
+    if (patch.shortcut !== undefined) {
+      const clean = patch.shortcut.trim();
+      this.spotlightShortcut = clean || undefined;
+    }
+    if (typeof patch.cursorFollow === 'boolean') {
+      this.spotlightCursorFollow = patch.cursorFollow;
+    }
+    if (typeof patch.autoPickOnShortcut === 'boolean') {
+      this.spotlightAutoPickOnShortcut = patch.autoPickOnShortcut;
+    }
+    if (typeof patch.autoPickOnFloatingButton === 'boolean') {
+      this.spotlightAutoPickOnFloatingButton = patch.autoPickOnFloatingButton;
+    }
+    if (patch.holdPickKey !== undefined) {
+      this.spotlightHoldPickKey = parseSpotlightHoldPickKey(patch.holdPickKey);
+    }
+    await this.persist();
+    return {
+      shortcut: this.spotlightShortcut,
+      cursorFollow: this.spotlightCursorFollow,
+      autoPickOnShortcut: this.spotlightAutoPickOnShortcut,
+      autoPickOnFloatingButton: this.spotlightAutoPickOnFloatingButton,
+      holdPickKey: this.spotlightHoldPickKey,
+    };
+  }
+
   private async persist(): Promise<void> {
     await fs.mkdir(path.dirname(this.filePath), { recursive: true, mode: 0o700 });
     const tmp = `${this.filePath}.tmp-${process.pid}-${Date.now()}`;
@@ -191,6 +332,12 @@ export class DesktopRuntimeSettingsStore {
           tailcatEnabled: this.tailcatEnabled,
           ...(this.themeSource ? { themeSource: this.themeSource } : {}),
           ...(this.language ? { language: this.language } : {}),
+          desktopMount: this.desktopMount,
+          ...(this.spotlightShortcut ? { spotlightShortcut: this.spotlightShortcut } : {}),
+          spotlightCursorFollow: this.spotlightCursorFollow,
+          spotlightAutoPickOnShortcut: this.spotlightAutoPickOnShortcut,
+          spotlightAutoPickOnFloatingButton: this.spotlightAutoPickOnFloatingButton,
+          spotlightHoldPickKey: this.spotlightHoldPickKey,
         },
         null,
         2,

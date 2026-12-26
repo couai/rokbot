@@ -767,63 +767,26 @@ export class RpcRouter {
 
       case 'searchFiles':
       case 'searchMedia': {
-        const query = (optStr(args, 'query', method) ?? '').toLowerCase();
+        const query = (optStr(args, 'query', method) ?? '').trim();
         const targetAgentId = optStr(args, 'agentId', method);
         const kindsFilter = args.kinds !== undefined ? new Set(strArray(args, 'kinds', method)) : null;
         const limit = Math.max(1, Math.min(200, optNum(args, 'limit', method) ?? 50));
-        const cursor = Number(optStr(args, 'cursor', method) ?? '0') || 0;
+        const cursor = Math.max(0, Number(optStr(args, 'cursor', method) ?? '0') || 0);
 
         const agents = targetAgentId
           ? [this.deps.auth.assertAgentAccess(auth, targetAgentId)]
           : this.deps.db.listAgentRecordsForUser(auth.user.id, auth.user.role);
-        const allowedIds = new Set(agents.map((a) => a.id));
+        const { items: page, nextCursor } = this.deps.db.searchMediaEntries({
+          allowedAgentIds: agents.map((a) => a.id),
+          query,
+          kinds: kindsFilter,
+          limit,
+          cursorOffset: cursor,
+        });
 
-        const rows = this.deps.db.db
-          .prepare('SELECT * FROM attachments ORDER BY created_at_ms DESC')
-          .all() as Record<string, unknown>[];
-        const items: {
-          agentId: string;
-          entryId: string;
-          path: string;
-          fileName: string;
-          mimeType: string;
-          kind: string;
-          timestamp: number;
-          timestampMs: number;
-        }[] = [];
-
-        for (const r of rows) {
-          const agId = String(r.agent_id);
-          if (!allowedIds.has(agId)) continue;
-          const fileName = String(r.file_name);
-          const mimeType = String(r.mime_type);
-          const kind = mimeType.startsWith('image/')
-            ? 'image'
-            : mimeType.startsWith('video/')
-              ? 'video'
-              : mimeType.startsWith('audio/')
-                ? 'audio'
-                : 'file';
-          if (kindsFilter && !kindsFilter.has(kind)) continue;
-          if (query && !fileName.toLowerCase().includes(query)) continue;
-          const ts = Number(r.created_at_ms);
-          items.push({
-            agentId: agId,
-            entryId: String(r.id),
-            path: String(r.file_path),
-            fileName,
-            mimeType,
-            kind,
-            timestamp: ts,
-            timestampMs: ts,
-          });
-        }
-
-        const page = items.slice(cursor, cursor + limit);
-        const nextCursor = cursor + limit < items.length ? String(cursor + limit) : undefined;
         return {
           ok: true,
-          query,
+          query: query.toLowerCase(),
           items: page,
           matches: page,
           ...(nextCursor ? { nextCursor } : {}),

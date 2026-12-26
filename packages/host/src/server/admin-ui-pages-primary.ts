@@ -740,13 +740,12 @@ export const ADMIN_UI_PAGES_PRIMARY_JS = `
 
   /* ========================== 4. BOTS & PERMISSIONS PAGE ========================== */
   var CUA_PERM_TOOLS = [
-    'cua_screenshot',
-    'cua_ui_tree',
-    'cua_click',
-    'cua_type_text',
-    'cua_hotkey',
-    'cua_launch_app',
-    'cua_clipboard_write',
+    'computer_observe',
+    'computer_zoom',
+    'computer_act',
+    'computer_window',
+    'computer_displays',
+    'computer_permissions',
     'local_exec'
   ];
 
@@ -841,8 +840,8 @@ export const ADMIN_UI_PAGES_PRIMARY_JS = `
 
     var permEditorHtml = '';
     if (selected && selectedPerms) {
-      var connList = [{ id: 'cua-driver', name: 'CUA GUI Driver (cua-driver)' }].concat(
-        (state.connectors || []).filter(function (c) { return c.id !== 'cua-driver'; }).map(function (c) { return { id: c.id, name: c.name || c.id }; })
+      var connList = [{ id: 'computer', name: '内置电脑控制 (Native CUA)' }].concat(
+        (state.connectors || []).filter(function (c) { return c.id !== 'cua-driver' && c.id !== 'computer'; }).map(function (c) { return { id: c.id, name: c.name || c.id }; })
       );
       var connRows = connList.map(function (c) {
         var cur = (selectedPerms.connectors && selectedPerms.connectors[c.id]) || '';

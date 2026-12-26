@@ -197,7 +197,7 @@ fun ConnectorBrandTile(
             contentAlignment = Alignment.Center
         ) {
             when (key) {
-                "cua-driver", "cua", "desktop-cua" -> DrawCuaGlyph(Modifier.size(size * 0.56f))
+                "cua-driver", "cua", "desktop-cua", "computer" -> DrawCuaGlyph(Modifier.size(size * 0.56f))
                 "gmail" -> DrawGmailGlyph(Modifier.size(size * 0.58f))
                 "google-calendar", "calendar" -> DrawCalendarGlyph(size)
                 "google-drive", "gdrive" -> DrawDriveGlyph(Modifier.size(size * 0.58f))
@@ -274,7 +274,7 @@ private fun solidBrush(c: Color) = Brush.linearGradient(listOf(c, c))
 
 private fun resolveBrandTileSpec(key: String, name: String, fallbackTint: Color?): BrandTileSpec {
     return when (key) {
-        "cua-driver", "cua", "desktop-cua" -> BrandTileSpec(
+        "cua-driver", "cua", "desktop-cua", "computer" -> BrandTileSpec(
             Brush.linearGradient(listOf(Color(0xFF2B7BFF), Color(0xFF4F46E5))),
             true
         )

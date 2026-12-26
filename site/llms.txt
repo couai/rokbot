@@ -11,10 +11,11 @@
 - License: AGPL-3.0-or-later + No Claude (commercial licenses available)
 
 ## Core Architecture
-- `@rokbot/host`: Self-hosted Node.js + TypeScript + SQLite backend (REST / SSE / WebSocket, multi-bot memory, OAuth hot-reload, token usage analytics, plugins).
-- `box` (`boxd`): Isolated Linux desktop container with `rokbot-box/v1` exec/window API and interactive noVNC takeover.
-- `@rokbot/web-ui`: React 19 + Vite workspace served from `/web/` with 38 locales.
-- `@rokbot/desktop`: Electron desktop client for macOS (`arm64`/`x64`), Windows (`x64`), and Linux (`x64`/`arm64`).
-- `android`: Native Kotlin + Jetpack Compose app with `RBDELTA1` delta OTA.
-- `ios`: Native SwiftUI app with shared `RokBotCore` Swift package.
-- Built-in Tailcat NAT traversal, interactive Canvas sharing, Coding Workbench, and `agy-remote`.
+- `@rokbot/host`: Self-hosted Node.js + TypeScript + SQLite backend (4 deployment modes: `local`, `host`, `remote`, `none` with live prompt/tool adaptation; REST/SSE/WebSocket, strict multi-tenant isolation, OAuth 2.1 DCR hot-reload, adaptive decision routing, FTS5 search, 7-mode visual routines, unlimited streaming uploads, token analytics, Plugin Platform v2).
+- `box` (`boxd`): Isolated Linux desktop container with LibreOffice, stealth Chromium/Playwright, Shared Browser login sync, Instabox 30-min idle auto-suspend, up to 8 Fork desktops, and interactive noVNC takeover.
+- `@rokbot/web-ui`: React 19 + Vite workspace served from `/web/` with 38 locales, Canvas pin annotations, and in-process VMPrint vector PDF.
+- `@rokbot/desktop`: Electron desktop client (macOS `arm64`/`x64`, Windows `x64`, Linux `x64`/`arm64`) with Point & Chat (`Option + Space`), floating desktop Bot, live screen-vision CallBar, `cua_batch` + stop card, floating approvals, and detached Coding Workbench / `agy-remote` windows.
+- `android`: Native Kotlin + Jetpack Compose app with `RBDELTA1` delta OTA, fast reconnect, streaming dictation, and video pinch-to-zoom.
+- `ios`: Native SwiftUI app (TestFlight public beta in review) with hardware AEC voice calls, fast reconnect, and video pinch-to-zoom.
+- Built-in Tailcat NAT traversal, zero-clone `npx rokbot` full-screen TUI, and optional Oasis L1 zero-screenshot browser.
+- Current live versions: Desktop/Web `v0.1.31`, Host `v0.1.24`, Android `v0.1.67`, iOS `v0.1.54`.

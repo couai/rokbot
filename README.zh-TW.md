@@ -37,10 +37,27 @@
 ## 產品展示
 
 <div align="center">
-  <a href="https://rokbot.cosfoc.com/media/rokbot-intro-zh.mp4?v=0.1.25-studio2">
-    <img src="docs/assets/intro-poster-zh.png" alt="點擊播放 RokBot 1080p 中文產品宣傳片（1:31）" width="90%" />
-  </a>
-  <p><strong>▶ 點擊上方封面立即播放 1080p 宣傳片</strong> — <a href="https://rokbot.cosfoc.com/media/rokbot-intro-zh.mp4?v=0.1.25-studio2">中文版 (1:31)</a> · <a href="https://rokbot.cosfoc.com/media/rokbot-intro.mp4?v=0.1.25-studio2">English (1:32)</a> · <a href="https://rokbot.cosfoc.com/#video">官網播放頁</a></p>
+  <table>
+    <tr>
+      <th align="center">2.0 新特性宣傳片</th>
+      <th align="center">初版基礎介紹片</th>
+    </tr>
+    <tr>
+      <td align="center">
+        <a href="https://rokbot.cosfoc.com/media/rokbot-intro-zh.mp4?v=2.0-r3">
+          <img src="docs/assets/intro-poster-zh.png" alt="點擊播放 RokBot 2.0 1080p 中文產品宣傳片（1:22）" width="100%" />
+        </a><br />
+        <a href="https://rokbot.cosfoc.com/media/rokbot-intro-zh.mp4?v=2.0-r3">中文版 (1:22)</a> · <a href="https://rokbot.cosfoc.com/media/rokbot-intro.mp4?v=2.0-r3">English (1:24)</a>
+      </td>
+      <td align="center">
+        <a href="https://rokbot.cosfoc.com/media/rokbot-intro-v1-zh.mp4?v=1.0">
+          <img src="docs/assets/intro-poster-v1-zh.png" alt="點擊播放 RokBot 初版 1080p 中文基礎介紹片（1:31）" width="100%" />
+        </a><br />
+        <a href="https://rokbot.cosfoc.com/media/rokbot-intro-v1-zh.mp4?v=1.0">中文版 (1:31)</a> · <a href="https://rokbot.cosfoc.com/media/rokbot-intro-v1.mp4?v=1.0">English (1:32)</a>
+      </td>
+    </tr>
+  </table>
+  <p><strong>▶ 點擊任意封面播放 1080p 宣傳片</strong> — 或前往 <a href="https://rokbot.cosfoc.com/#video">官網播放頁</a></p>
 </div>
 
 | 桌面端工作台 | 行動端原生體驗 |
@@ -66,14 +83,15 @@
 
 ## 為什麼你會愛上 RokBot？
 
+- **🎯 指點快問 & 桌面常駐懸浮 Bot**：桌角常駐透明滑鼠穿透的活體小 Bot（右鍵 0 偏移搜尋切換）。按 `Option + Space`（設定已拆出獨立一級選單「桌面快捷與懸浮窗」，支援自訂錄製與按住修飾鍵指屏）一鍵框選螢幕任意區域——連 RokBot 自身視窗也能截，按 `Tab` 秒切 Bot，內嵌語音輸入、語音通話與可縮放檢視器。
+- **🎙️ 即時看屏語音通話 & 懸浮通話條**：低延遲 VAD 語音通話支援即時看螢幕邊看邊答；收起主窗後頂部保留穿透迷你通話條並完整留存多輪紀錄，支援語音喊停背景任務、斷線自動重撥、麥克風診斷、iOS 硬體回音消除與串流聽寫。
 - **🤖 真正會協作的多 Bot 團隊與持久記憶**：有機輪廓動態頭像、群聊 `@mention` 委派、人類可讀的 Markdown 記憶（`profile.md` + `log/*.md`）、主動關懷提醒與無損上下文壓縮。
-- **🖥️ 有手有眼，真能做事的沙盒雲端電腦（`boxd`）**：隔離的 Debian Linux 桌面容器，內建 Chromium/Playwright、最多 **8 個並行 Fork 桌面**與全端觸控 **noVNC 即時接管**，搭配審批卡片、保險箱隔離與自動審查。
-- **📄 行程內向量 PDF & 零截圖瀏覽器**：內建 **VMPrint** 直接生成出版級中英文向量 PDF（**No-Box 模式同樣可用**）；可選 **Oasis** 解鎖 L1 零截圖瀏覽（0 視覺 Token），依「搜尋 → Oasis → 雲端 Chromium → 桌面 GUI」自動升級排程。
-- **🔀 任意模型，OAuth 免重啟熱切換 + 12 級備援**：混用 API Key 與 **OAuth 直接登入**（OpenAI、Claude、Gemini、GitHub Copilot、Qwen 與自訂端點），依 Bot **免重啟即時切換**並統計 Token 與費用。
-- **📱 六端真正原生打磨，告別粗糙網頁套殼**：**Web**、**Electron 桌面端**、**原生 SwiftUI iOS** 與 **原生 Jetpack Compose Android** 共用統一協議與設計權杖，內建 **38 種語言**、震動回饋與 Cloudflare R2 CDN **`RBDELTA1` 增量 OTA**。
-- **🎙️ 即時語音、互動畫布與程式碼工作台**：低延遲 VAD 語音通話與氣泡內轉寫、可分享的 HTML/JS **互動畫布（Canvas）**，以及內建 **Coding Workbench**（Codex / Claude Code + Git Diff）。
-- **🧩 熱插拔外掛平台 v2 & `agy-remote`**：支援第三方 HTTPS 登錄檔、熱重載、**熱覆蓋內建外掛（一鍵還原）**與**跨外掛自動喚醒 Bot 觸發器**；官方 **`agy-remote`** 將本機 Antigravity 桌面端深度橋接到對話內。
-- **🔐 零公網暴露 Tailcat 穿透 + `npx rokbot` TUI**：原生加密 P2P 內網穿透（掃碼配對，免公網 IP 與連接埠轉發），搭配零依賴全螢幕終端介面一站管理部署、模型、Bot 與診斷。
+- **🖥️ 沙盒雲端電腦（`boxd`）、共享瀏覽器與本機 CUA v2**：隔離 Debian Linux 桌面容器內建 LibreOffice、反偵測 Chromium/Playwright、最多 **8 個並行 Fork 桌面**與 **noVNC 即時接管**；支援**共享瀏覽器**本地登入狀態安全同步（告別遠端反覆輸驗證碼）、Instabox **閒置 30 分鐘自動休眠**，以及本機 `cua_batch` 批次連招、即時急停卡與透明懸浮審批。
+- **📄 畫布圖釘批註、行程內向量 PDF & 獨立懸浮台**：在互動畫布上框選/劃詞打圖釘，以富卡片回傳 Bot 精準改稿；內建 **VMPrint** 向量 PDF（No-Box 模式同樣可用）；可選 **Oasis** L1 零截圖瀏覽器；**編碼工作台**（Codex / Claude Code）與 **`agy-remote`** 支援脫離主視窗置頂懸浮。
+- **🔀 OAuth 2.1 熱切換、12 級備援 & 決策路由**：混用 API Key 與 **OAuth 2.1 DCR** 直接登入（OpenAI、Claude、Gemini、GitHub Copilot、Qwen 與自訂端點），提供聊天內授權卡、自適應決策模型路由與即時 Token / 費用統計。
+- **📅 7 檔視覺化定時任務、FTS5 搜尋 & 嚴格多租戶隔離**：全六端告別手寫 Cron；新增 `Cmd/Ctrl+L` 劃詞引用、跨 Bot FTS5 訊息/媒體全文檢索、全域直搜設定項、視覺化 Webhook 標頭/金鑰表單，取消 25MB 聊天檔案上傳上限，並完成資料面/控制面嚴格多租戶隱私隔離。
+- **📱 六端真正原生打磨 & 增量 OTA**：**Web**、**Electron 桌面端**、**原生 SwiftUI iOS**（TestFlight 公測）與 **原生 Jetpack Compose Android** 共用統一協議與設計權杖，支援 **38 種語言**、背景秒重連、行動端影片雙指縮放，以及 Cloudflare R2 **`RBDELTA1` 增量 OTA**（含 Linux AppImage/deb 應用內自動更新）。
+- **🧩 熱插拔外掛平台 v2 & Tailcat 穿透**：支援第三方 HTTPS 登錄檔、熱重載、熱覆蓋內建外掛（一鍵還原）與跨外掛自動喚醒 Bot 觸發器；內建 **Tailcat** 掃碼加密穿透與零依賴 **`npx rokbot`** 全螢幕 TUI。
 
 ---
 
@@ -85,8 +103,10 @@ RokBot 將控制面（`@rokbot/host`）與執行面（`box`）徹底解耦，從
 | :--- | :--- | :--- | :--- |
 | **容器 Box**（`local`，預設） | `2C/4G` · 推薦 `4C/8G+` | 完整隔離 Linux Shell、GUI、Chromium/Playwright、noVNC、最多 8 個 Fork 桌面 | 大多數個人自託管與團隊環境 |
 | **主機模式**（`host`） | `1C/512M–1G` · 推薦 `2C/2G+` | 直連主機工具鏈（免 Docker，預設工作區白名單與環境變數脫敏） | Mac mini / 閒置筆電 / 免 Docker 環境 |
-| **遠端 Box 池**（`remote`） | Host `1C/512M` + Box `2C/4G+` | 透過內網 / Tailcat 調度 1 台或多台遠端 `boxd`，能力與容器 Box 一致 | 低價 VPS 常駐 + 高效能主機 / 多租戶 |
+| **遠端 Box 池**（`remote`） | Host `1C/512M` + Box `2C/4G+` | 透過內網 / Tailcat 調度 1 台或多台遠端 `boxd` / Instabox（支援**閒置 30 分鐘自動休眠**） | 低價 VPS 常駐 + 高效能主機 / 多租戶 |
 | **No-Box 模式**（`none`） | `1C/512M` · 推薦 `1C/1G` | 停用服務端雲端執行；已配對的 RokBot 桌面端仍可執行授權本地工具 | 超低配 VPS / 純對話、語音與畫布協作 |
+
+> **即時環境自適應：** 切換部署模式或從舊版 Host 遷移後，Bot 系統提示詞與可用工具集會自動即時適配目前執行環境。
 
 記憶體參考、安全護欄、環境變數與遠端 Box 註冊詳見 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)。
 
@@ -103,7 +123,8 @@ RokBot 將控制面（`@rokbot/host`）與執行面（`box`）徹底解耦，從
 | **沙盒雲端電腦** | `boxd` Linux GUI + **noVNC** + **8 Fork** | 持久雲端虛擬機 | Docker / E2B / Daytona | 沙盒瀏覽器與 Shell | 主機 / 容器 Shell |
 | **全端原生與體驗打磨** | **六端真原生** · **對齊 Grok Bot 水準** · **成熟 SwiftUI & Compose** | 消費級標竿 + Slack/Teams/X | 行動端體驗仍較粗糙 | 行動端體驗仍較粗糙 | 依賴第三方聊天軟體 + Web/CLI |
 | **模型路由與 OAuth** | API Key + **OAuth 熱切換 + 12 級備援** | 封閉（僅 xAI） | BYOM（API Key + Ollama） | BYOM + 訂閱接入 + AG-UI | BYOM（API Key + Ollama） |
-| **語音、畫布與向量 PDF** | 即時語音、互動畫布、**行程內 VMPrint PDF** 與可選 **Oasis** 零截圖 | 原生語音、有限畫布、雲端匯出 | 可插拔 TTS/STT、Artifacts、MD 匯出 | 多模態語音、GenUI、一般瀏覽器 | 依賴通路 / 外掛 / 腳本 |
+| **指點快問與即時看屏** | **指點快問**、**懸浮 Bot**、**即時看屏通話條** & **共享瀏覽器** | 指點快問 & 通話條 | Web / 桌面端 | 桌面聊天 | CLI / 第三方應用 |
+| **語音、畫布與向量 PDF** | 即時語音、**畫布圖釘批註**、**7 檔視覺化定時**、**行程內 VMPrint PDF** 與可選 **Oasis** | 原生語音、畫布批註、雲端匯出 | 可插拔 TTS/STT、Artifacts、MD 匯出 | 多模態語音、GenUI、一般瀏覽器 | 依賴通路 / 外掛 / 腳本 |
 | **熱插拔外掛與觸發器** | **外掛平台 v2** — 熱重載、熱覆蓋、喚醒 Bot 觸發器與 `agy-remote` RPC | 閉源整合 | MCP 與應用連接器 | MCP、Composio 與 AG-UI | 20+ 訊息通路與技能 |
 | **內網穿透與 OTA** | **Tailcat 掃碼穿透** & **`RBDELTA1` 增量 OTA**（Cloudflare CDN） | 雲端託管與自動更新 | 使用者自配 / 一般發版 | 使用者自配 / 一般發版 | 使用者自配 / 手動拉取 |
 | **定價與授權** | 免費自託管（`AGPL-3.0-or-later + No Claude`）/ 可選商業授權 | 付費訂閱（閉源） | 免費自託管 / 雲端 `$15–$199+/月`（Apache-2.0） | 核心免費 / 雲端 `~$5/月起`（MIT） | 免費自託管（開源） |

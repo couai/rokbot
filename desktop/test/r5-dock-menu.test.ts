@@ -27,7 +27,7 @@ describe('Round 5 B2: macOS Dock Menu Builder', () => {
     expect(labels).toContain('Beta — 2 unread');
     expect(labels).toContain('New Bot');
     expect(labels).toContain('New Group');
-    expect(labels).toContain('Spotlight');
+    expect(labels).toContain('Quick Ask');
     expect(labels).toContain('Settings…');
     expect(labels).toContain('Open Host Admin Console');
 
@@ -38,7 +38,7 @@ describe('Round 5 B2: macOS Dock Menu Builder', () => {
     items.find((i) => i.label === 'New Bot')?.click?.({} as never, undefined as never, {} as never);
     expect(onMenuCommand).toHaveBeenCalledWith('new-bot');
 
-    items.find((i) => i.label === 'Spotlight')?.click?.({} as never, undefined as never, {} as never);
+    items.find((i) => i.label === 'Quick Ask')?.click?.({} as never, undefined as never, {} as never);
     expect(onToggleSpotlight).toHaveBeenCalledTimes(1);
 
     items.find((i) => i.label === 'Open Host Admin Console')?.click?.({} as never, undefined as never, {} as never);

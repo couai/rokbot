@@ -257,11 +257,50 @@ export type AutomationSummaryRecord = {
   webhook?: { id: string; url?: string; hasSecret?: boolean };
 };
 
+export const MAX_WEBHOOK_HEADERS = 20;
+const RESERVED_WEBHOOK_HEADERS = new Set([
+  'x-rokbot-signature',
+  'x-rokbot-signature-256',
+  'content-length',
+  'host',
+]);
+
+/**
+ * Validates and normalizes outbound webhook custom HTTP headers.
+ * Rejects CR/LF injection, invalid header names, reserved HMAC headers, and >20 entries.
+ */
+export function sanitizeWebhookHeaders(raw: unknown): Record<string, string> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const entries = Object.entries(raw as Record<string, unknown>);
+  if (entries.length > MAX_WEBHOOK_HEADERS) {
+    throw new Error(`Too many custom webhook headers (max ${MAX_WEBHOOK_HEADERS})`);
+  }
+  const out: Record<string, string> = {};
+  for (const [kRaw, vRaw] of entries) {
+    const key = String(kRaw ?? '').trim();
+    if (!key) continue;
+    if (/[\r\n]/.test(key) || !/^[A-Za-z0-9-]+$/.test(key)) {
+      throw new Error(`Invalid webhook header name: ${key.slice(0, 40)}`);
+    }
+    const val = String(vRaw ?? '');
+    if (/[\r\n]/.test(val)) {
+      throw new Error(`Invalid CR/LF characters in header value for ${key}`);
+    }
+    if (RESERVED_WEBHOOK_HEADERS.has(key.toLowerCase())) {
+      throw new Error(`Reserved webhook header cannot be overridden: ${key}`);
+    }
+    out[key] = val;
+  }
+  return out;
+}
+
 export interface AutomationWebhookCredentialResult {
   automationId: string;
   webhookId: string;
   url: string;
   webhookUrl: string;
+  targetUrl: string;
+  headers: Record<string, string>;
   secret: string;
   key: string;
   header: string;
@@ -763,18 +802,41 @@ export class AutomationScheduler {
     return r ? this.mapAutomation(r) : null;
   }
 
+  private readWebhookMeta(webhookId: string): { targetUrl: string; headers: Record<string, string> } {
+    try {
+      const row = this.db.db
+        .prepare('SELECT target_url, headers_json FROM webhooks WHERE id = ?')
+        .get(webhookId) as { target_url?: string; headers_json?: string } | undefined;
+      const targetUrl = typeof row?.target_url === 'string' ? row.target_url : '';
+      let headers: Record<string, string> = {};
+      if (typeof row?.headers_json === 'string' && row.headers_json.trim()) {
+        try {
+          headers = sanitizeWebhookHeaders(JSON.parse(row.headers_json));
+        } catch {
+          headers = {};
+        }
+      }
+      return { targetUrl, headers };
+    } catch {
+      return { targetUrl: '', headers: {} };
+    }
+  }
+
   getWebhookCredential(agentId: string, automationId: string): AutomationWebhookCredentialResult | null {
     const auto = this.db.db
       .prepare('SELECT id, name FROM automations WHERE id = ? AND agent_id = ?')
       .get(automationId, agentId) as { id: string; name: string } | undefined;
     if (!auto) return null;
     const hook = this.ensureInboundWebhookRow(agentId, automationId, auto.name);
+    const meta = this.readWebhookMeta(hook.id);
     const url = `/webhooks/trigger/${hook.id}`;
     return {
       automationId,
       webhookId: hook.id,
       url,
       webhookUrl: url,
+      targetUrl: meta.targetUrl,
+      headers: meta.headers,
       secret: hook.secret,
       key: hook.secret,
       header: `Authorization: Bearer ${hook.secret}`,
@@ -782,25 +844,60 @@ export class AutomationScheduler {
     };
   }
 
-  rotateWebhookSecret(agentId: string, automationId: string): AutomationWebhookCredentialResult | null {
+  updateWebhookConfig(
+    agentId: string,
+    automationId: string,
+    patch: { targetUrl?: string; headers?: Record<string, string>; rotateSecret?: boolean },
+  ): AutomationWebhookCredentialResult | null {
     const auto = this.db.db
       .prepare('SELECT id, name FROM automations WHERE id = ? AND agent_id = ?')
       .get(automationId, agentId) as { id: string; name: string } | undefined;
     if (!auto) return null;
     const hook = this.ensureInboundWebhookRow(agentId, automationId, auto.name);
-    const nextSecret = randomBytes(32).toString('hex');
-    this.db.db.prepare('UPDATE webhooks SET secret = ? WHERE id = ?').run(nextSecret, hook.id);
+    const current = this.readWebhookMeta(hook.id);
+
+    let nextTargetUrl = current.targetUrl;
+    if (patch.targetUrl !== undefined) {
+      const trimmed = patch.targetUrl.trim();
+      if (trimmed) {
+        let parsed: URL;
+        try {
+          parsed = new URL(trimmed);
+        } catch {
+          throw new Error('targetUrl must be a valid http(s) URL');
+        }
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+          throw new Error('targetUrl must use http:// or https://');
+        }
+      }
+      nextTargetUrl = trimmed;
+    }
+
+    const nextHeaders =
+      patch.headers !== undefined ? sanitizeWebhookHeaders(patch.headers) : current.headers;
+    const nextSecret = patch.rotateSecret ? randomBytes(32).toString('hex') : hook.secret;
+
+    this.db.db
+      .prepare('UPDATE webhooks SET target_url = ?, headers_json = ?, secret = ? WHERE id = ?')
+      .run(nextTargetUrl, JSON.stringify(nextHeaders), nextSecret, hook.id);
+
     const url = `/webhooks/trigger/${hook.id}`;
     return {
       automationId,
       webhookId: hook.id,
       url,
       webhookUrl: url,
+      targetUrl: nextTargetUrl,
+      headers: nextHeaders,
       secret: nextSecret,
       key: nextSecret,
       header: `Authorization: Bearer ${nextSecret}`,
       hasSecret: true,
     };
+  }
+
+  rotateWebhookSecret(agentId: string, automationId: string): AutomationWebhookCredentialResult | null {
+    return this.updateWebhookConfig(agentId, automationId, { rotateSecret: true });
   }
 
   async triggerNow(
@@ -875,6 +972,14 @@ export class AutomationScheduler {
     if (!row || !row.enabled || !row.target_url) return { delivered: false };
     const body = JSON.stringify({ event: eventName, payload, timestampMs: Date.now() });
     const sig = signWebhookHmac(String(row.secret), body);
+    let customHeaders: Record<string, string> = {};
+    if (typeof row.headers_json === 'string' && row.headers_json.trim()) {
+      try {
+        customHeaders = sanitizeWebhookHeaders(JSON.parse(row.headers_json));
+      } catch {
+        customHeaders = {};
+      }
+    }
     try {
       const res = await fetchWithTransientRetry(
         globalThis.fetch,
@@ -882,6 +987,7 @@ export class AutomationScheduler {
         {
           method: 'POST',
           headers: {
+            ...customHeaders,
             'Content-Type': 'application/json',
             'x-rokbot-signature-256': `sha256=${sig}`,
           },

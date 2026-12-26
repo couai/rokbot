@@ -17,6 +17,9 @@ import {
 import { hashPassword, verifyPassword } from '../auth/passwords.js';
 import { ADMIN_COOKIE_NAME, type AuthContext, type AuthService } from '../auth/service.js';
 import type { BoxManager } from '../box/client.js';
+import { HOST_LOCAL_COMPUTER_ID } from '../box/host-cua-driver.js';
+import { detectHostGuiCapabilities } from '../box/host-os-drivers.js';
+import { CUA_DRIVER_TOOLS } from '../connectors/catalog.js';
 import type { ComposioGatewayManager } from '../connectors/composio.js';
 import type { ConnectorsManager } from '../connectors/manager.js';
 import type { OAuthPkceManager } from '../connectors/oauth.js';
@@ -80,6 +83,61 @@ import {
   type AttachmentService,
 } from './attachments.js';
 import { compileCanvasTsx } from './canvas-compiler.js';
+
+const KNOWN_CONNECTOR_IDS = new Set([
+  'gmail',
+  'google-calendar',
+  'google-drive',
+  'slack',
+  'notion',
+  'github',
+  'gitlab',
+  'linear',
+  'jira',
+  'figma',
+  'stripe',
+  'discord',
+  'airtable',
+  'asana',
+  'trello',
+  'hubspot',
+  'salesforce',
+  'shopify',
+  'zendesk',
+  'dropbox',
+  'x',
+  'telegram',
+  'feishu',
+  'dingtalk',
+]);
+
+export function detectCanvasRequiredConnectors(
+  sourceTsx?: string | null,
+  html?: string | null,
+): string[] {
+  const combined = `${sourceTsx ?? ''}\n${html ?? ''}`;
+  if (!combined.trim()) return [];
+  const found = new Set<string>();
+  const addId = (raw: string) => {
+    const clean = raw.trim().toLowerCase().replace(/^['"]|['"]$/g, '');
+    if (KNOWN_CONNECTOR_IDS.has(clean)) found.add(clean);
+  };
+  for (const m of combined.matchAll(/data-(?:rokbot-)?connector=["']([a-z0-9_-]+)["']/gi)) {
+    if (m[1]) addId(m[1]);
+  }
+  for (const m of combined.matchAll(/requiredConnectors\s*[:=]\s*\[([^\]]+)\]/gi)) {
+    if (m[1]) {
+      for (const item of m[1].split(',')) addId(item);
+    }
+  }
+  for (const m of combined.matchAll(/useConnector\(\s*["']([a-z0-9_-]+)["']/gi)) {
+    if (m[1]) addId(m[1]);
+  }
+  for (const m of combined.matchAll(/\/local\/connectors\/([a-z0-9_-]+)/gi)) {
+    if (m[1]) addId(m[1]);
+  }
+  return Array.from(found);
+}
 import { generateMediaImage, getVoiceOptions, transcribeAudio } from './external-services.js';
 import { handleFederationLocalRoutes } from './federation.js';
 import type { LinkPreviewService } from './link-preview.js';
@@ -1732,16 +1790,20 @@ export async function handleLocalRoute(
     const id = String(r.id);
     const publicToken = r.public_token ? String(r.public_token) : null;
     const visibility = String(r.visibility);
+    const srcTsx = typeof r.source_tsx === 'string' ? r.source_tsx : null;
+    const htmlStr = typeof r.html === 'string' ? r.html : '';
+    const requiredConnectors = detectCanvasRequiredConnectors(srcTsx, htmlStr);
     return {
       id,
       agentId: String(r.agent_id),
       title: String(r.title),
-      html: String(r.html),
+      html: htmlStr,
       visibility,
       publicToken,
       version: Number(r.version ?? 1),
       publishedAtMs: r.published_at_ms !== null && r.published_at_ms !== undefined ? Number(r.published_at_ms) : null,
-      hasSourceTsx: Boolean(r.source_tsx),
+      hasSourceTsx: Boolean(srcTsx),
+      requiredConnectors,
       appUrl: `${origin}/canvas/app/${encodeURIComponent(id)}`,
       publicUrl: visibility === 'public' && publicToken ? `${origin}/canvas/${publicToken}` : null,
       createdAtMs: Number(r.created_at_ms),
@@ -1812,6 +1874,72 @@ export async function handleLocalRoute(
     );
     sendJson(res, 201, { ok: true, canvas: mapCanvasRow(created) });
     return true;
+  }
+
+  const canvasAnnMatch = /^\/local\/canvases\/([^/]+)\/annotations(?:\/([^/]+))?$/.exec(pathname);
+  if (canvasAnnMatch) {
+    const canvasId = decodeURIComponent(canvasAnnMatch[1]!);
+    const annId = canvasAnnMatch[2] ? decodeURIComponent(canvasAnnMatch[2]) : '';
+    const row = deps.db.db.prepare('SELECT * FROM canvases WHERE id = ?').get(canvasId) as Record<string, unknown> | undefined;
+    if (!row) throw notFound('canvas not found');
+    const targetAgentId = String(row.agent_id);
+    deps.auth.assertAgentAccess(auth, targetAgentId);
+
+    if (!annId && method === 'GET') {
+      sendJson(res, 200, { ok: true, annotations: deps.db.listCanvasAnnotations(canvasId) });
+      return true;
+    }
+    if (!annId && method === 'POST') {
+      const body = (await readJson(req, 32 * 1024)) as Record<string, unknown>;
+      const xPct = Number(body.xPct);
+      const yPct = Number(body.yPct);
+      if (!Number.isFinite(xPct) || xPct < 0 || xPct > 100 || !Number.isFinite(yPct) || yPct < 0 || yPct > 100) {
+        throw badRequest('xPct and yPct must be numbers between 0 and 100');
+      }
+      const comment = typeof body.comment === 'string' ? body.comment.trim() : '';
+      if (!comment || comment.length > 2000) {
+        throw badRequest('comment must be 1 to 2000 characters');
+      }
+      const selector = typeof body.selector === 'string' ? body.selector.trim().slice(0, 240) : '';
+      const annotation = deps.db.createCanvasAnnotation({
+        canvasId,
+        userId: auth.user.id,
+        xPct,
+        yPct,
+        selector,
+        comment,
+      });
+      const sendToBot = body.sendToBot === true;
+      if (sendToBot) {
+        const title = String(row.title ?? 'Canvas');
+        const locPart = selector ? `selector "${selector}"` : `position (${xPct.toFixed(1)}%, ${yPct.toFixed(1)}%)`;
+        const prompt = `[Canvas Feedback] Canvas "${title}" (${canvasId}) at ${locPart}:\n${comment}\n\nPlease update the canvas accordingly.`;
+        deps.kernel.sendPrompt({
+          agentId: targetAgentId,
+          userId: auth.user.id,
+          clientNonce: uuid(),
+          prompt,
+          recordHabit: false,
+        });
+      }
+      sendJson(res, 201, { ok: true, annotation, sentToBot: sendToBot });
+      return true;
+    }
+    if (annId && (method === 'PATCH' || method === 'PUT')) {
+      const body = (await readJson(req, 16 * 1024)) as Record<string, unknown>;
+      const status = body.status === 'resolved' ? 'resolved' : body.status === 'open' ? 'open' : null;
+      if (!status) throw badRequest('status must be open or resolved');
+      const updated = deps.db.updateCanvasAnnotationStatus(canvasId, annId, status);
+      if (!updated) throw notFound('annotation not found');
+      sendJson(res, 200, { ok: true, annotation: updated });
+      return true;
+    }
+    if (annId && method === 'DELETE') {
+      const deleted = deps.db.deleteCanvasAnnotation(canvasId, annId);
+      if (!deleted) throw notFound('annotation not found');
+      sendJson(res, 200, { ok: true, id: annId });
+      return true;
+    }
   }
 
   const canvasMatch = /^\/local\/canvases\/([^/]+)(\/visibility|\/link)?$/.exec(pathname);
@@ -2184,6 +2312,80 @@ export async function handleLocalRoute(
   }
 
   /* ------------------------- 50. Computers & Desktop CUA Relay ------------------------- */
+  if ((pathname === '/local/computers/cua/settings' || pathname === '/local/computers/cua/toggle') && (method === 'PATCH' || method === 'POST' || method === 'PUT')) {
+    if (auth.user.role !== 'admin') {
+      throw forbidden('admin permission required');
+    }
+    const body = (await readJson(req, 16 * 1024)) as Record<string, unknown>;
+    const enabled = body.enabled !== false;
+    deps.cuaRelay.setComputerControlEnabled(enabled);
+    sendJson(res, 200, { ok: true, enabled });
+    return true;
+  }
+
+  const cuaStopMatch = /^\/local\/computers\/([^/]+)\/cua\/stop$/.exec(pathname);
+  if (cuaStopMatch && method === 'POST') {
+    const compId = decodeURIComponent(cuaStopMatch[1]!);
+    if (compId === HOST_LOCAL_COMPUTER_ID && auth.user.role !== 'admin') {
+      throw forbidden('access denied to computer');
+    }
+    const comp = deps.cuaRelay.getComputer(compId);
+    if (!comp) throw notFound(`computer not found: ${compId}`);
+    if (auth.user.role !== 'admin' && comp.userId && comp.userId !== auth.user.id) {
+      throw forbidden('access denied to computer');
+    }
+    const body = (await readJson(req, 16 * 1024).catch(() => ({}))) as Record<string, unknown>;
+    const out = deps.cuaRelay.emergencyStopComputer(
+      compId,
+      typeof body.reason === 'string' ? body.reason : undefined,
+    );
+    sendJson(res, 200, out);
+    return true;
+  }
+
+  const cuaResetStopMatch = /^\/local\/computers\/([^/]+)\/cua\/reset-stop$/.exec(pathname);
+  if (cuaResetStopMatch && method === 'POST') {
+    const compId = decodeURIComponent(cuaResetStopMatch[1]!);
+    if (compId === HOST_LOCAL_COMPUTER_ID && auth.user.role !== 'admin') {
+      throw forbidden('access denied to computer');
+    }
+    const comp = deps.cuaRelay.getComputer(compId);
+    if (!comp) throw notFound(`computer not found: ${compId}`);
+    if (auth.user.role !== 'admin' && comp.userId && comp.userId !== auth.user.id) {
+      throw forbidden('access denied to computer');
+    }
+    sendJson(res, 200, deps.cuaRelay.resetEmergencyStopComputer(compId));
+    return true;
+  }
+
+  const localCompItemMatch = /^\/local\/computers\/([^/]+)$/.exec(pathname);
+  if (localCompItemMatch && (method === 'PATCH' || method === 'PUT')) {
+    const compId = decodeURIComponent(localCompItemMatch[1]!);
+    if (compId === HOST_LOCAL_COMPUTER_ID) {
+      if (auth.user.role !== 'admin') throw forbidden('access denied to computer');
+      const body = (await readJson(req, 32 * 1024)) as Record<string, unknown>;
+      if (typeof body.cuaEnabled === 'boolean') {
+        deps.cuaRelay.setComputerControlEnabled(body.cuaEnabled);
+      }
+      sendJson(res, 200, { ok: true, computer: deps.cuaRelay.getComputer(compId) });
+      return true;
+    }
+    const comp = deps.cuaRelay.getComputer(compId);
+    if (!comp) throw notFound(`computer not found: ${compId}`);
+    if (auth.user.role !== 'admin' && comp.userId && comp.userId !== auth.user.id) {
+      throw forbidden('access denied to computer');
+    }
+    const body = (await readJson(req, 32 * 1024)) as Record<string, unknown>;
+    const nextLabel = typeof body.label === 'string' && body.label.trim() ? body.label.trim() : comp.label;
+    const nextCuaEnabled = typeof body.cuaEnabled === 'boolean' ? (body.cuaEnabled ? 1 : 0) : comp.cuaEnabled ? 1 : 0;
+    const nextCuaReady = nextCuaEnabled ? (comp.connected ? 1 : 0) : 0;
+    deps.db.db
+      .prepare('UPDATE registered_computers SET label = ?, cua_enabled = ?, cua_ready = ? WHERE id = ?')
+      .run(nextLabel, nextCuaEnabled, nextCuaReady, compId);
+    sendJson(res, 200, { ok: true, computer: deps.cuaRelay.getComputer(compId) });
+    return true;
+  }
+
   if (pathname === '/local/computers/register' && method === 'POST') {
     const body = (await readJson(req, 128 * 1024)) as Record<string, unknown>;
     const computer = deps.cuaRelay.registerComputer(
@@ -2242,6 +2444,9 @@ export async function handleLocalRoute(
   const cuaExecMatch = /^\/local\/computers\/([^/]+)\/cua$/.exec(pathname);
   if (cuaExecMatch && method === 'POST') {
     const compId = decodeURIComponent(cuaExecMatch[1]!);
+    if (compId === HOST_LOCAL_COMPUTER_ID && auth.user.role !== 'admin') {
+      throw forbidden('access denied to computer');
+    }
     const comp = deps.cuaRelay.getComputer(compId);
     if (!comp) throw notFound(`computer not found: ${compId}`);
     if (auth.user.role !== 'admin' && comp.userId && comp.userId !== auth.user.id) {
@@ -2250,54 +2455,94 @@ export async function handleLocalRoute(
     const body = (await readJson(req, 64 * 1024)) as Record<string, unknown>;
     const action = String(body.action ?? body.command ?? 'screenshot');
     const timeoutMs = typeof body.timeoutMs === 'number' ? body.timeoutMs : 15_000;
-    const result = await deps.cuaRelay.dispatchCommand(compId, action, body, timeoutMs);
+    const result = await deps.cuaRelay.dispatchCommand(compId, action, body, timeoutMs, {
+      userId: auth.user.id,
+      role: auth.user.role,
+    });
     sendJson(res, 200, result);
     return true;
   }
 
   if (pathname === '/local/computers' && method === 'GET') {
     const endpoint = deps.boxManager.getDefaultEndpoint();
+    const isHostMode = deps.boxManager.getMode() === 'host';
     const settings = deps.db.getHostSettings(auth.user.id);
     const registered = deps.cuaRelay.listComputers(auth.user.id, auth.user.role);
 
-    let boxConnected = !endpoint;
-    let boxCuaReady = false;
-    let boxPlatform: string = process.platform;
-    if (endpoint) {
-      try {
-        const boxClient = deps.boxManager.getClientForAgent('main');
-        const h = boxClient ? await boxClient.health(Boolean(endpoint.token), 1500) : null;
-        boxConnected = Boolean(h?.ready);
-        const services = h?.services as { window?: { available?: boolean } } | undefined;
-        boxCuaReady = Boolean(services?.window?.available ?? h?.ready);
-        if (typeof h?.os === 'string') {
-          boxPlatform = typeof h.arch === 'string' ? `${h.os}/${h.arch}` : h.os;
+    const extraComputers: Record<string, unknown>[] = [];
+    if (isHostMode) {
+      if (auth.user.role === 'admin') {
+        const hostComp = deps.cuaRelay.getHostComputer();
+        if (hostComp) {
+          extraComputers.push({
+            ...hostComp,
+            updatedAtMs: Date.now(),
+            localToolPermission: resolveLocalToolPermission(settings, HOST_LOCAL_COMPUTER_ID),
+          });
+        } else {
+          const hostCap = detectHostGuiCapabilities(deps.boxManager.getConfig().hostGuiEnabled);
+          extraComputers.push({
+            id: HOST_LOCAL_COMPUTER_ID,
+            label: `${os.hostname()} (Host)`,
+            hostname: os.hostname(),
+            connected: true,
+            online: true,
+            platform: `${process.platform}/${process.arch}`,
+            cuaEnabled: hostCap.available,
+            cuaReady: hostCap.available,
+            updatedAtMs: Date.now(),
+            capabilities: hostCap.available
+              ? ['cua', 'cua-v2', 'screen', 'input', 'accessibility', 'gui', 'exec', 'files']
+              : ['exec', 'files'],
+            tools: CUA_DRIVER_TOOLS,
+            localToolPermission: resolveLocalToolPermission(settings, HOST_LOCAL_COMPUTER_ID),
+          });
         }
-      } catch {
-        boxConnected = false;
-        boxCuaReady = false;
       }
+    } else {
+      let boxConnected = !endpoint;
+      let boxCuaReady = false;
+      let boxPlatform: string = process.platform;
+      if (endpoint) {
+        try {
+          const boxClient = deps.boxManager.getClientForAgent('main');
+          const h = boxClient ? await boxClient.health(Boolean(endpoint.token), 1500) : null;
+          boxConnected = Boolean(h?.ready);
+          const services = h?.services as { window?: { available?: boolean } } | undefined;
+          boxCuaReady = Boolean(services?.window?.available ?? h?.ready);
+          if (typeof h?.os === 'string') {
+            boxPlatform = typeof h.arch === 'string' ? `${h.os}/${h.arch}` : h.os;
+          }
+        } catch {
+          boxConnected = false;
+          boxCuaReady = false;
+        }
+      }
+      extraComputers.push({
+        id: endpoint ? 'boxd-primary' : 'local-virtual',
+        label: endpoint ? 'BoxD Execution Computer' : 'Local Host Computer',
+        connected: boxConnected,
+        platform: boxPlatform,
+        cuaEnabled: Boolean(endpoint),
+        cuaReady: boxCuaReady,
+        updatedAtMs: Date.now(),
+        capabilities: endpoint ? ['gui', 'exec', 'files', 'vnc'] : ['gui', 'exec'],
+        localToolPermission: settings.localToolPermission ?? 'ask',
+      });
     }
 
+    const computerControlEnabled = deps.cuaRelay.isComputerControlEnabled();
     sendJson(res, 200, {
       available: true,
-      cuaPluginEnabled: deps.cuaRelay.isCuaPluginEnabled(),
+      computerControlEnabled,
+      cuaPluginEnabled: computerControlEnabled,
+      hostLocalAvailable: auth.user.role === 'admin' ? deps.cuaRelay.isHostCuaAvailable() : false,
       computers: [
         ...registered.map((c) => ({
           ...c,
           localToolPermission: resolveLocalToolPermission(settings, c.id),
         })),
-        {
-          id: endpoint ? 'boxd-primary' : 'local-virtual',
-          label: endpoint ? 'BoxD Execution Computer' : 'Local Host Computer',
-          connected: boxConnected,
-          platform: boxPlatform,
-          cuaEnabled: Boolean(endpoint),
-          cuaReady: boxCuaReady,
-          updatedAtMs: Date.now(),
-          capabilities: endpoint ? ['gui', 'exec', 'files', 'vnc'] : ['gui', 'exec'],
-          localToolPermission: settings.localToolPermission ?? 'ask',
-        },
+        ...extraComputers,
       ],
     });
     return true;
@@ -3407,6 +3652,98 @@ export async function handleLocalRoute(
     return true;
   }
 
+  const sharedBrowserMatch = /^\/local\/agents\/([^/]+)\/box\/shared-browser\/(export|import)$/.exec(pathname);
+  if (sharedBrowserMatch && method === 'POST') {
+    const agentId = decodeURIComponent(sharedBrowserMatch[1]!);
+    const action = sharedBrowserMatch[2]!;
+    deps.auth.assertAgentAccess(auth, agentId);
+    const body = (await readJson(req, action === 'import' ? 6 * 1024 * 1024 : 64 * 1024)) as Record<string, unknown>;
+
+    const rawHosts = Array.isArray(body.allowedHosts) ? body.allowedHosts : [];
+    const cleanedHosts: string[] = [];
+    const seenHosts = new Set<string>();
+    for (const item of rawHosts) {
+      let host = String(item ?? '').trim().toLowerCase();
+      if (!host) continue;
+      if (host.includes('://')) {
+        try {
+          host = new URL(host).hostname.toLowerCase();
+        } catch {
+          throw badRequest(`invalid allowedHosts entry: ${String(item).slice(0, 80)}`);
+        }
+      }
+      host = host.replace(/^\.+/, '').replace(/\.+$/, '').replace(/:\d+$/, '');
+      if (
+        !host ||
+        host.includes('*') ||
+        !/^[a-z0-9.-]+$/.test(host) ||
+        !host.includes('.') ||
+        host === 'localhost' ||
+        host === '127.0.0.1' ||
+        /^10\./.test(host) ||
+        /^192\.168\./.test(host) ||
+        /^172\.(1[6-9]|2\d|3[0-1])\./.test(host)
+      ) {
+        throw badRequest(`invalid or disallowed host: ${String(item).slice(0, 80)}`);
+      }
+      if (!seenHosts.has(host)) {
+        seenHosts.add(host);
+        cleanedHosts.push(host);
+      }
+    }
+    if (cleanedHosts.length === 0 || cleanedHosts.length > 32) {
+      throw badRequest('allowedHosts must contain 1 to 32 valid public hostnames');
+    }
+
+    const boxClient = deps.boxManager.getClientForAgent(agentId, auth.user.id);
+    if (!boxClient) {
+      throw new HttpError(409, 'box is not available for this agent');
+    }
+
+    if (action === 'export') {
+      const execRes = await boxClient.exec({
+        cmd: ['/usr/local/bin/rokbot-shared-browser', 'export', '--hosts', cleanedHosts.join(',')],
+        timeoutMs: 25_000,
+      });
+      if (execRes.exitCode !== 0) {
+        throw new HttpError(502, (execRes.stderr || execRes.stdout || 'shared browser export failed').slice(0, 500));
+      }
+      let parsed: Record<string, unknown>;
+      try {
+        parsed = JSON.parse(execRes.stdout || '{}') as Record<string, unknown>;
+      } catch {
+        throw new HttpError(502, 'shared browser export returned invalid JSON');
+      }
+      sendJson(res, 200, { ok: true, ...parsed });
+      return true;
+    }
+
+    const cookies = Array.isArray(body.cookies) ? body.cookies : [];
+    const storage = Array.isArray(body.storage) ? body.storage : [];
+    if (cookies.length > 500) {
+      throw badRequest('too many cookies (max 500)');
+    }
+    if (storage.length > 300) {
+      throw badRequest('too many storage entries (max 300)');
+    }
+    const execRes = await boxClient.exec({
+      cmd: ['/usr/local/bin/rokbot-shared-browser', 'import'],
+      stdin: JSON.stringify({ allowedHosts: cleanedHosts, cookies, storage }),
+      timeoutMs: 30_000,
+    });
+    if (execRes.exitCode !== 0) {
+      throw new HttpError(502, (execRes.stderr || execRes.stdout || 'shared browser import failed').slice(0, 500));
+    }
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = JSON.parse(execRes.stdout || '{}') as Record<string, unknown>;
+    } catch {
+      throw new HttpError(502, 'shared browser import returned invalid JSON');
+    }
+    sendJson(res, 200, { ok: true, ...parsed });
+    return true;
+  }
+
   const agentSubMatch = /^\/local\/agents\/([^/]+)(\/model|\/memory|\/tool-permissions|\/voice-nudge|\/draft|\/proactive(?:\/test)?)?$/.exec(pathname);
   if (agentSubMatch) {
     const agentId = decodeURIComponent(agentSubMatch[1]!);
@@ -3992,6 +4329,19 @@ export async function handleLocalRoute(
       const cred = deps.scheduler.getWebhookCredential(row.agent_id, autoId);
       if (!cred) throw notFound(`webhook not found for automation: ${autoId}`);
       sendJson(res, 200, { ok: true, ...cred });
+      return true;
+    }
+    if (sub === '/webhook' && (method === 'PATCH' || method === 'PUT')) {
+      const body = (await readJson(req, 64 * 1024)) as Record<string, unknown>;
+      const updated = deps.scheduler.updateWebhookConfig(row.agent_id, autoId, {
+        ...(typeof body.targetUrl === 'string' ? { targetUrl: body.targetUrl } : {}),
+        ...(body.headers !== undefined && typeof body.headers === 'object' && body.headers !== null && !Array.isArray(body.headers)
+          ? { headers: body.headers as Record<string, string> }
+          : {}),
+        ...(body.rotateSecret === true ? { rotateSecret: true } : {}),
+      });
+      if (!updated) throw notFound(`webhook not found for automation: ${autoId}`);
+      sendJson(res, 200, { ok: true, ...updated });
       return true;
     }
     if (!sub && (method === 'PUT' || method === 'PATCH')) {

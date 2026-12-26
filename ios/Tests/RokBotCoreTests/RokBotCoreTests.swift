@@ -573,6 +573,7 @@ struct HTTPClientTests {
         #expect(RokBotDeepLink.parse(URL(string: "rokbot-local://agent/bot-7")!) == .agent(id: "bot-7"))
         #expect(RokBotDeepLink.parse(URL(string: "rokbot://app/v1/settings?id=usage-breakdown")!) == .settings(anchor: "usage", agentId: nil))
         #expect(RokBotDeepLink.parse(URL(string: "rokbot-local://settings/bot-computer")!) == .settings(anchor: "computers", agentId: nil))
+        #expect(RokBotDeepLink.parse(URL(string: "rokbot-local://settings/cua-driver")!) == .settings(anchor: "computers", agentId: nil))
         #expect(RokBotDeepLink.parse(URL(string: "rokbot-local://connectors")!) == .connectors)
         #expect(RokBotDeepLink.parse(URL(string: "rokbot-local://avatar-style?agentId=bot-1")!) == .avatarStyle(agentId: "bot-1"))
         // Unsupported/legacy schemes must be rejected in cleanroom build

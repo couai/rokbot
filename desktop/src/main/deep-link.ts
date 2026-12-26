@@ -15,7 +15,9 @@ const LEGACY_ANCHOR_ALIASES: Record<string, string> = {
   'local-execution': 'computers',
   egress: 'computers',
   'coding-agents': 'plugins',
-  'cua-driver': 'plugins',
+  'cua-driver': 'computers',
+  cua: 'computers',
+  'desktop-control': 'computers',
 };
 
 const VALID_AGENT_ID = /^[A-Za-z0-9._-]{1,256}$/;

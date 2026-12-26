@@ -85,7 +85,7 @@ export const PluginMarketplacePanel: React.FC = () => {
   const bumpPluginRuntimeRevision = useUiStore((s) => s.bumpPluginRuntimeRevision);
   const pluginRuntimeRevision = useUiStore((s) => s.pluginRuntimeRevision);
   const setPluginDrawer = useUiStore((s) => s.setPluginDrawer);
-  const openConnectors = useUiStore((s) => s.openConnectors);
+  const openSettings = useUiStore((s) => s.openSettings);
   const cuaStatus = useUiStore((s) => s.cuaStatus);
 
   const [viewMode, setViewMode] = useState<'discover' | 'yours'>('discover');
@@ -868,7 +868,7 @@ export const PluginMarketplacePanel: React.FC = () => {
             )}
           </section>
 
-          {/* Section 5: CUA & Runtime Capabilities */}
+          {/* Section 5: Native Computer Control & Runtime Capabilities */}
           <section
             data-testid="yours-section-runtime"
             className="p-4 rounded-[16px] bg-[var(--rok-bg-paper)] border border-[var(--rok-border-subtle)] flex items-center justify-between gap-3"
@@ -876,17 +876,17 @@ export const PluginMarketplacePanel: React.FC = () => {
             <div className="min-w-0">
               <div className="text-[12px] font-semibold text-[var(--rok-text-secondary)] flex items-center gap-1.5">
                 <Cpu className="w-3.5 h-3.5 text-[var(--rok-text-primary)]" />
-                <span>{bi('5. 桌面 CUA 与扩展运行时', '5. CUA & Runtime Extensions', lang)}</span>
+                <span>{bi('5. 原生电脑控制与扩展运行时', '5. Native Computer Control & Runtime', lang)}</span>
               </div>
               <div className="text-xs text-[var(--rok-text-muted)] mt-0.5">
                 {cuaStatus?.enabled === false
-                  ? bi('CUA 图形驱动已暂停', 'CUA driver paused', lang)
-                  : bi('CUA 图形驱动与插件沙箱运行中', 'CUA driver & plugin sandbox active', lang)}
+                  ? bi('电脑控制已暂停', 'Computer control paused', lang)
+                  : bi('原生电脑控制与插件沙箱运行中', 'Native computer control & plugin sandbox active', lang)}
               </div>
             </div>
             <button
               type="button"
-              onClick={() => openConnectors('cua')}
+              onClick={() => openSettings('computers')}
               className="h-8 px-3 rounded-full bg-[var(--rok-bg-card)] border border-[var(--rok-border)] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer shrink-0"
             >
               <Plug className="w-3.5 h-3.5" />

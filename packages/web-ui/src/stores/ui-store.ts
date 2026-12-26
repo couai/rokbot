@@ -55,6 +55,7 @@ export type ConnectorsTab = 'catalog' | 'cua' | 'accounts' | 'permissions' | 'ga
 
 export type SettingsAnchor =
   | 'account'
+  | 'desktop-quick-access'
   | 'models'
   | 'usage'
   | 'appearance'
@@ -204,6 +205,8 @@ interface UiState {
   agentExchangeTarget: AgentExchangeTarget | null;
   activeContextEntryId: string | null;
   foreverBoxRevisionByAgent: Record<string, number>;
+  vncThumbnailByAgent: Record<string, { dataUrl: string; updatedAtMs: number }>;
+  vncExitShortcut: string;
   toolDrawerEntry: TolerantTranscriptEntry | null;
   toasts: ToastItem[];
 
@@ -275,6 +278,8 @@ interface UiState {
   closeAgentExchange: () => void;
   setActiveContextEntryId: (entryId: string | null) => void;
   bumpForeverBoxRevision: (agentId: string) => void;
+  setVncThumbnail: (agentId: string, dataUrl: string) => void;
+  setVncExitShortcut: (shortcut: string) => void;
   setToolDrawerEntry: (entry: TolerantTranscriptEntry | null) => void;
   dismissOverlaysForNavigation: () => void;
   pushToast: (
@@ -315,6 +320,17 @@ function readStoredBotColorInChat(): boolean {
     return v === '1' || v === 'true';
   } catch {
     return false;
+  }
+}
+
+const DEFAULT_VNC_EXIT_SHORTCUT = 'Ctrl+Shift+Escape';
+
+function readStoredVncExitShortcut(): string {
+  try {
+    const v = localStorage.getItem('rokbot.vncExitShortcut')?.trim();
+    return v || DEFAULT_VNC_EXIT_SHORTCUT;
+  } catch {
+    return DEFAULT_VNC_EXIT_SHORTCUT;
   }
 }
 
@@ -390,6 +406,8 @@ export const useUiStore = create<UiState>((set, get) => ({
   agentExchangeTarget: null,
   activeContextEntryId: null,
   foreverBoxRevisionByAgent: {},
+  vncThumbnailByAgent: {},
+  vncExitShortcut: readStoredVncExitShortcut(),
   toolDrawerEntry: null,
   toasts: [],
 
@@ -499,7 +517,14 @@ export const useUiStore = create<UiState>((set, get) => ({
       settingsOpen: true,
     }),
   closeSettings: () => set({ settingsOpen: false, settingsHighlightId: null }),
-  openConnectors: (tab = 'catalog') => set({ connectorsOpen: true, connectorsTab: tab }),
+  openConnectors: (tab = 'catalog') =>
+    tab === 'cua'
+      ? set({
+          connectorsOpen: false,
+          settingsSection: 'computers',
+          settingsOpen: true,
+        })
+      : set({ connectorsOpen: true, connectorsTab: tab }),
   closeConnectors: () => set({ connectorsOpen: false }),
   setCuaStatus: (cuaStatus) => set({ cuaStatus }),
   setPendingConnectLink: (pendingConnectLink) => set({ pendingConnectLink }),
@@ -588,6 +613,24 @@ export const useUiStore = create<UiState>((set, get) => ({
         [agentId]: (s.foreverBoxRevisionByAgent[agentId] ?? 0) + 1,
       },
     })),
+  setVncThumbnail: (agentId, dataUrl) => {
+    if (!agentId || !dataUrl || !dataUrl.startsWith('data:image/')) return;
+    set((s) => ({
+      vncThumbnailByAgent: {
+        ...s.vncThumbnailByAgent,
+        [agentId]: { dataUrl, updatedAtMs: Date.now() },
+      },
+    }));
+  },
+  setVncExitShortcut: (shortcut) => {
+    const clean = shortcut.trim() || DEFAULT_VNC_EXIT_SHORTCUT;
+    try {
+      localStorage.setItem('rokbot.vncExitShortcut', clean);
+    } catch {
+      // ignore storage errors
+    }
+    set({ vncExitShortcut: clean });
+  },
   setToolDrawerEntry: (toolDrawerEntry) => set({ toolDrawerEntry }),
   dismissOverlaysForNavigation: () =>
     set({

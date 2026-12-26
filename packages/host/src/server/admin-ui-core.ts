@@ -1927,10 +1927,25 @@ export const ADMIN_UI_CORE_JS = `
     var activeScope = 'all';
     var searchVal = '';
 
-    // Sort providers having matching modality models first
+    // Sort providers: matching modality first, active provider first, dedicated media providers before aggregators
+    var isAggregatorProv = function (p) {
+      var hay = ((p.id || '') + ' ' + (p.baseUrl || '') + ' ' + (p.name || '')).toLowerCase();
+      return hay.indexOf('openrouter') !== -1 || hay.indexOf('ai302') !== -1 || hay.indexOf('aihubmix') !== -1;
+    };
     providers.sort(function (a, b) {
       var ca = collectMediaModelsForProvider(a, modality).length;
       var cb = collectMediaModelsForProvider(b, modality).length;
+      var aHas = ca > 0 ? 1 : 0;
+      var bHas = cb > 0 ? 1 : 0;
+      if (bHas !== aHas) return bHas - aHas;
+      var aSel = selectedProvId && a.id === selectedProvId ? 1 : 0;
+      var bSel = selectedProvId && b.id === selectedProvId ? 1 : 0;
+      if (bSel !== aSel) return bSel - aSel;
+      if (aHas && bHas) {
+        var aAgg = isAggregatorProv(a) ? 1 : 0;
+        var bAgg = isAggregatorProv(b) ? 1 : 0;
+        if (aAgg !== bAgg) return aAgg - bAgg;
+      }
       if (cb !== ca) return cb - ca;
       return String(a.name || a.id).localeCompare(String(b.name || b.id));
     });

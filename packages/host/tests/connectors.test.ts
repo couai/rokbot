@@ -33,7 +33,7 @@ describe('Connectors Engine, Local MCPs, Remote SSE MCP, OAuth Accounts & Permis
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it('lists 4 local MCP presets, 22+ OAuth apps across 7 categories, and cua-driver metadata', async () => {
+  it('lists 4 local MCP presets and 22+ OAuth apps across 7 categories (without cua-driver fake connector)', async () => {
     const res = await fetch(`${server.url}/local/connectors/catalog`, {
       headers: { Authorization: `Bearer ${token}` },
     });
@@ -45,13 +45,14 @@ describe('Connectors Engine, Local MCPs, Remote SSE MCP, OAuth Accounts & Permis
     };
     expect(json.ok).toBe(true);
     const ids = new Set(json.items.map((i) => i.id));
-    for (const preset of ['mcp-filesystem', 'mcp-git', 'mcp-sqlite', 'mcp-fetch', 'cua-driver']) {
+    expect(ids.has('cua-driver')).toBe(false);
+    for (const preset of ['mcp-filesystem', 'mcp-git', 'mcp-sqlite', 'mcp-fetch']) {
       expect(ids.has(preset)).toBe(true);
     }
     for (const cat of ['office', 'comm', 'dev', 'data', 'sales', 'finance', 'design']) {
       expect(json.items.some((i) => i.category === cat)).toBe(true);
     }
-    expect(json.items.length).toBeGreaterThanOrEqual(27);
+    expect(json.items.length).toBeGreaterThanOrEqual(26);
   });
 
   it('executes mcp-filesystem with strict jail & symlink escape rejection, mcp-git, mcp-sqlite, and SSRF-guarded mcp-fetch', async () => {

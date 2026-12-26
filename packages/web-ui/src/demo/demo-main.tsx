@@ -21,6 +21,7 @@ const initialMobileView: 'list' | 'chat' | 'detail' =
     ? initialMobileViewParam
     : 'chat';
 const initialRightPanel = params.get('rightPanel') === '1';
+const initialAction = params.get('action') || '';
 
 // Seed localStorage & DOM theme BEFORE importing any @rokbot/web-ui store modules (zero FOUC)
 try {
@@ -47,6 +48,8 @@ async function boot() {
     { installAutoHideScrollbars },
     { resetTransportForTesting },
     { DemoTransport },
+    { installDemoDesktopBridge },
+    { Demo20Overlays },
     { useSessionStore },
     { useRosterStore },
     { useUiStore },
@@ -57,6 +60,8 @@ async function boot() {
     import('@/lib/auto-hide-scrollbars'),
     import('@/transport'),
     import('./DemoTransport'),
+    import('./demo-desktop-bridge'),
+    import('./Demo20Overlays'),
     import('@/stores/session-store'),
     import('@/stores/roster-store'),
     import('@/stores/ui-store'),
@@ -71,6 +76,11 @@ async function boot() {
     theme: initialTheme,
   });
   resetTransportForTesting(demoTransport);
+
+  const desktopBridgeController =
+    viewMode === 'desktop'
+      ? installDemoDesktopBridge(demoTransport, { lang: initialLang })
+      : null;
 
   useSessionStore.setState({
     appearance: initialTheme,
@@ -93,8 +103,103 @@ async function boot() {
     createRoot(mount).render(
       <React.StrictMode>
         <App />
+        {desktopBridgeController && <Demo20Overlays bridgeController={desktopBridgeController} />}
       </React.StrictMode>,
     );
+  }
+
+  const runAction = (action: string) => {
+    const ui = useUiStore.getState();
+    const roster = useRosterStore.getState();
+    const chat = useChatStore.getState();
+    if (!action) return;
+
+    if (action === 'canvas-annotate') {
+      desktopBridgeController?.triggerOverlayCommand('close-overlays');
+      desktopBridgeController?.stopDemoCuaTask('action-switch');
+      ui.dismissOverlaysForNavigation();
+      roster.selectAgent('nova');
+      void chat.openChat('nova');
+      if (viewMode === 'mobile') {
+        ui.setMobileView('chat');
+      }
+      window.setTimeout(() => {
+        window.dispatchEvent(
+          new CustomEvent('rokbot:open-canvas', { detail: { canvasId: 'cnv-demo-usage' } }),
+        );
+        window.setTimeout(() => {
+          const btn = document.querySelector<HTMLButtonElement>('[data-testid="canvas-annotate-toggle-btn"]');
+          const panel = document.querySelector('[data-testid="canvas-annotations-panel"]');
+          if (btn && !panel) btn.click();
+        }, 260);
+      }, 120);
+      return;
+    }
+
+    if (action === 'point-and-ask') {
+      desktopBridgeController?.stopDemoCuaTask('action-switch');
+      ui.dismissOverlaysForNavigation();
+      roster.selectAgent('nova');
+      void chat.openChat('nova');
+      if (viewMode === 'mobile') {
+        ui.setMobileView('chat');
+      } else {
+        desktopBridgeController?.triggerOverlayCommand('point-and-ask');
+      }
+      return;
+    }
+
+    if (action === 'call-bar') {
+      desktopBridgeController?.stopDemoCuaTask('action-switch');
+      ui.dismissOverlaysForNavigation();
+      roster.selectAgent('echo');
+      void chat.openChat('echo');
+      if (viewMode === 'mobile') {
+        ui.setMobileView('chat');
+      } else {
+        desktopBridgeController?.triggerOverlayCommand('call-bar');
+      }
+      return;
+    }
+
+    if (action === 'cua-stop') {
+      desktopBridgeController?.triggerOverlayCommand('close-overlays');
+      ui.dismissOverlaysForNavigation();
+      roster.selectAgent('atlas');
+      void chat.openChat('atlas');
+      if (viewMode === 'mobile') {
+        ui.setMobileView('chat');
+      } else {
+        desktopBridgeController?.startDemoCuaTask(useSessionStore.getState().lang === 'en' ? 'en' : 'zh-CN');
+      }
+      return;
+    }
+
+    if (action === 'routines') {
+      desktopBridgeController?.triggerOverlayCommand('close-overlays');
+      desktopBridgeController?.stopDemoCuaTask('action-switch');
+      ui.dismissOverlaysForNavigation();
+      roster.selectAgent('nova');
+      void chat.openChat('nova');
+      if (viewMode === 'mobile') {
+        ui.setMobileView('detail');
+      } else {
+        ui.setRightPanelOpen(true);
+        ui.setRightPanelTab('routines');
+      }
+      return;
+    }
+
+    if (action === 'settings-search') {
+      desktopBridgeController?.triggerOverlayCommand('close-overlays');
+      desktopBridgeController?.stopDemoCuaTask('action-switch');
+      ui.dismissOverlaysForNavigation();
+      ui.openSettings('appearance');
+    }
+  };
+
+  if (initialAction) {
+    window.setTimeout(() => runAction(initialAction), 650);
   }
 
   if (initialOpenPanel) {
@@ -157,13 +262,27 @@ async function boot() {
       case 'rokbot-demo:set-lang': {
         const nextLang: DemoLang = data.lang === 'en' ? 'en' : 'zh-CN';
         demoTransport.setLang(nextLang);
+        desktopBridgeController?.setLang(nextLang);
         useSessionStore.getState().setLocaleMode(nextLang);
         break;
       }
+      case 'rokbot-demo:trigger-action': {
+        if (typeof data.action === 'string') {
+          runAction(data.action);
+        }
+        break;
+      }
       case 'rokbot-demo:select-scenario': {
+        const action = typeof data.action === 'string' ? data.action : '';
+        if (action) {
+          runAction(action);
+          break;
+        }
         const botId = typeof data.bot === 'string' ? data.bot : 'nova';
         const mode = data.workspaceMode === 'workbench' ? 'workbench' : 'chat';
         const ui = useUiStore.getState();
+        desktopBridgeController?.triggerOverlayCommand('close-overlays');
+        desktopBridgeController?.stopDemoCuaTask('scenario-switch');
         ui.dismissOverlaysForNavigation();
         useRosterStore.getState().selectAgent(botId);
         void useChatStore.getState().openChat(botId);
@@ -217,6 +336,9 @@ async function boot() {
         break;
       }
       case 'rokbot-demo:reset': {
+        desktopBridgeController?.triggerOverlayCommand('close-overlays');
+        desktopBridgeController?.stopDemoCuaTask('reset');
+        desktopBridgeController?.setMountState({ visible: true });
         demoTransport.reset({ broadcast: false });
         const ui = useUiStore.getState();
         ui.dismissOverlaysForNavigation();

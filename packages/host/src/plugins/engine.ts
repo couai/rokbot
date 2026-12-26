@@ -285,7 +285,9 @@ export class PluginEngine {
   }
 
   listInstalled(): InstalledPluginRecord[] {
-    const rows = this.db.db.prepare('SELECT * FROM plugins ORDER BY name ASC').all() as Record<string, unknown>[];
+    const rows = this.db.db
+      .prepare("SELECT * FROM plugins WHERE id != 'cua-driver' ORDER BY name ASC")
+      .all() as Record<string, unknown>[];
     return rows.map((r) => this.mapPluginRow(r));
   }
 
@@ -302,32 +304,6 @@ export class PluginEngine {
     const q = query.trim().toLowerCase();
     const cat = category.trim().toLowerCase();
     const installedMap = new Map(this.listInstalled().map((p) => [p.id, p]));
-    const cuaRow = installedMap.get('cua-driver');
-
-    const cuaItem: MarketplacePluginItem = {
-      id: 'cua-driver',
-      name: { zh: 'CUA 图形驱动', en: 'CUA GUI Driver' },
-      description: {
-        zh: '官方桌面屏幕截图、无障碍控件树与键鼠操作驱动（默认开启）',
-        en: 'Built-in cleanroom Desktop CUA screen capture, UI tree & input driver (enabled by default)',
-      },
-      version: cuaRow?.version ?? '1.0.0',
-      author: 'RokBot Official',
-      icon: 'monitor',
-      category: 'automation',
-      builtin: true,
-      installed: Boolean(cuaRow),
-      enabled: cuaRow?.enabled ?? true,
-      experimental: false,
-      permissions: ['cua', 'screen', 'input', 'accessibility'],
-      config: cuaRow?.config ?? {},
-      configSchema: [],
-      hasUi: false,
-      tools: [],
-      slashCommands: [],
-      slots: [],
-      themeTokens: {},
-    };
 
     const catalogItems: MarketplacePluginItem[] = BUILTIN_PLUGIN_CATALOG.map((manifest) => {
       const installed = installedMap.get(manifest.id);
@@ -358,7 +334,7 @@ export class PluginEngine {
       };
     });
 
-    const items = [cuaItem, ...catalogItems].filter((item) => {
+    const items = catalogItems.filter((item) => {
       if (cat && cat !== 'all' && item.category.toLowerCase() !== cat) return false;
       if (q) {
         const hay = `${item.id} ${item.name.en} ${item.name.zh} ${item.description.en} ${item.description.zh} ${item.category}`.toLowerCase();
@@ -658,14 +634,44 @@ export class PluginEngine {
     if (!pluginId) throw badRequest('pluginId or manifest is required');
 
     if (pluginId === 'cua-driver') {
+      // Backward compatibility for legacy clients: computer control is now built-in.
+      this.db.setJsonScope('computer_control', { enabled: true });
+      try {
+        this.db.db
+          .prepare('UPDATE plugins SET enabled = 1, running = 1, updated_at_ms = ? WHERE id = ?')
+          .run(Date.now(), 'cua-driver');
+      } catch {
+        // ignore if legacy row absent
+      }
       const existing = this.getInstalled('cua-driver');
-      if (!existing) throw notFound('cua-driver is not seeded');
-      this.db.db
-        .prepare('UPDATE plugins SET enabled = 1, running = 1, updated_at_ms = ? WHERE id = ?')
-        .run(Date.now(), 'cua-driver');
-      const updated = this.getInstalled('cua-driver')!;
       this.emitPluginEvent({ type: 'installed', ok: true, pluginId, installed: pluginId });
-      return updated;
+      if (existing) return existing;
+      return {
+        id: 'cua-driver',
+        name: 'Computer Control (Native)',
+        nameI18n: { zh: '内置电脑控制', en: 'Computer Control (Native)' },
+        description: 'Built-in native desktop computer control',
+        descriptionI18n: { zh: '内置原生桌面操控能力', en: 'Built-in native desktop computer control' },
+        icon: 'monitor',
+        category: 'automation',
+        version: '2.0.0',
+        author: 'RokBot Official',
+        experimental: false,
+        thirdParty: false,
+        removable: false,
+        enabled: true,
+        available: true,
+        running: true,
+        hasUi: false,
+        source: 'builtin',
+        overridingBuiltin: false,
+        capabilities: ['cua', 'cua-v2', 'screen', 'input', 'accessibility'],
+        permissions: ['cua', 'screen', 'input', 'accessibility'],
+        config: {},
+        manifest: null,
+        updatedAtMs: Date.now(),
+        createdAtMs: Date.now(),
+      };
     }
 
     const catalogManifest = BUILTIN_PLUGIN_MAP.get(pluginId);
@@ -807,6 +813,9 @@ export class PluginEngine {
   }
 
   uninstallPlugin(pluginId: string): { revertedToBuiltin?: boolean } {
+    if (pluginId === 'cua-driver') {
+      throw forbidden(`builtin computer control ("${pluginId}") cannot be uninstalled; disable it in Settings -> Computers instead`);
+    }
     const existing = this.getInstalled(pluginId);
     if (!existing) return {};
     if (existing.overridingBuiltin && BUILTIN_PLUGIN_MAP.has(pluginId)) {
@@ -821,7 +830,7 @@ export class PluginEngine {
       this.emitPluginEvent({ type: 'reverted', ok: true, pluginId });
       return { revertedToBuiltin: true };
     }
-    if (!existing.removable || pluginId === 'cua-driver') {
+    if (!existing.removable) {
       throw forbidden(`builtin plugin "${pluginId}" cannot be uninstalled; disable it instead`);
     }
     this.db.db.prepare('DELETE FROM plugins WHERE id = ?').run(pluginId);

@@ -1993,6 +1993,7 @@ private fun VoiceCallSessionContent(
                                     "error" -> {
                                         activity = VoiceCallActivity.QUIET
                                         errorLine = obj["error"]?.jsonObject?.get("message")?.jsonPrimitive?.contentOrNull
+                                            ?: obj["message"]?.jsonPrimitive?.contentOrNull
                                             ?: if (isZh) "语音服务异常，请重试" else "Voice service error"
                                     }
                                     "voice.transferred" -> {

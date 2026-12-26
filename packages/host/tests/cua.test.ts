@@ -33,7 +33,7 @@ describe('Desktop CUA Relay, Pre-seeded cua-driver Plugin & Agent Kernel CUA Flo
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it('pre-seeds cua-driver plugin as enabled=1 with CUA capabilities and registers desktop computer', async () => {
+  it('exposes native computer control via /local/computers (not plugins) and registers desktop computer', async () => {
     const plugRes = await fetch(`${server.url}/local/plugins`, {
       headers: { Authorization: `Bearer ${token}` },
     });
@@ -42,11 +42,7 @@ describe('Desktop CUA Relay, Pre-seeded cua-driver Plugin & Agent Kernel CUA Flo
       ok: boolean;
       machines: { plugins: { id: string; name: string; enabled: boolean; capabilities: string[] }[] }[];
     };
-    const cua = plugJson.machines[0]!.plugins.find((p) => p.id === 'cua-driver');
-    expect(cua).toBeTruthy();
-    expect(cua!.enabled).toBe(true);
-    expect(cua!.name).toBe('CUA 图形驱动 / CUA GUI Driver');
-    expect(cua!.capabilities).toEqual(['cua', 'screen', 'input', 'accessibility']);
+    expect(plugJson.machines[0]!.plugins.some((p) => p.id === 'cua-driver')).toBe(false);
 
     const regRes = await fetch(`${server.url}/local/computers/register`, {
       method: 'POST',
@@ -68,13 +64,17 @@ describe('Desktop CUA Relay, Pre-seeded cua-driver Plugin & Agent Kernel CUA Flo
       headers: { Authorization: `Bearer ${token}` },
     });
     const listJson = (await listRes.json()) as {
+      computerControlEnabled: boolean;
+      cuaPluginEnabled: boolean;
       computers: { id: string; cuaEnabled: boolean; tools: { name: string }[]; permissions: { screenRecording: string } }[];
     };
+    expect(listJson.computerControlEnabled).toBe(true);
+    expect(listJson.cuaPluginEnabled).toBe(true);
     const mac = listJson.computers.find((c) => c.id === 'macbook-pro-1');
     expect(mac).toBeTruthy();
     expect(mac!.cuaEnabled).toBe(true);
     expect(mac!.permissions.screenRecording).toBe('granted');
-    expect(mac!.tools.length).toBe(15);
+    expect(mac!.tools.length).toBe(16);
   });
 
   it('relays CUA commands to polling desktop via promise-backed queue and handles timeout', async () => {
@@ -279,7 +279,7 @@ describe('Desktop CUA Relay, Pre-seeded cua-driver Plugin & Agent Kernel CUA Flo
     const norm = normaliseTranscript((await client.getAgentTranscriptTail({ id: 'main' })).entries);
     const apr = norm.find((e) => e.kind === 'approval' && (e as { status: string }).status === 'pending') as { id: string; toolName?: string };
     expect(apr).toBeTruthy();
-    expect(apr.toolName).toBe('plg_cua_driver_cua_screenshot');
+    expect(apr.toolName).toBe('computer_observe');
 
     // Start desktop poll responder in background while approving
     const pngB64 = makeDemoPng(160, 100).toString('base64');
@@ -322,8 +322,8 @@ describe('Desktop CUA Relay, Pre-seeded cua-driver Plugin & Agent Kernel CUA Flo
   });
 
   it('exposes optional computerId in all CUA_DRIVER_TOOLS and CUA_KERNEL_TOOL_SPECS schemas', () => {
-    expect(CUA_DRIVER_TOOLS).toHaveLength(15);
-    expect(CUA_KERNEL_TOOL_SPECS).toHaveLength(15);
+    expect(CUA_DRIVER_TOOLS).toHaveLength(16);
+    expect(CUA_KERNEL_TOOL_SPECS).toHaveLength(16);
     for (const tool of CUA_DRIVER_TOOLS) {
       const props = (tool.inputSchema?.properties ?? {}) as Record<string, { type?: string }>;
       expect(props.computerId, tool.name).toBeTruthy();

@@ -42,6 +42,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.rokbot.app.NativeActivityLauncher
 import dev.rokbot.app.data.model.ConnectorInfo
 import dev.rokbot.app.data.model.CuaDriverStatus
 import dev.rokbot.app.data.model.MarketplacePluginItem
@@ -61,7 +62,6 @@ import dev.rokbot.app.ui.connectors.ConnectorAuthLaunchResult
 import dev.rokbot.app.ui.connectors.ConnectorBrandTile
 import dev.rokbot.app.ui.connectors.ConnectorSheet
 import dev.rokbot.app.ui.connectors.CustomMcpInstallSheet
-import dev.rokbot.app.ui.connectors.DeviceToolsBannerCard
 import dev.rokbot.app.ui.connectors.UnifiedSheetTarget
 import dev.rokbot.app.ui.connectors.beginConnectorOAuth
 import dev.rokbot.app.ui.connectors.iconForConnector
@@ -222,6 +222,10 @@ internal fun UnifiedMarketplaceScreen(
     var busyRowKeys by remember { mutableStateOf<Set<String>>(emptySet()) }
     var manualConnectConnector by remember { mutableStateOf<ConnectorInfo?>(null) }
     var manualConnectSaving by remember { mutableStateOf(false) }
+
+    val navigateToComputers: () -> Unit = {
+        if (onOpenComputers != null) onOpenComputers() else NativeActivityLauncher.launchComputers(context)
+    }
 
     fun reload() {
         scope.launch {
@@ -688,29 +692,6 @@ internal fun UnifiedMarketplaceScreen(
                             verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             if (isAllRestingView) {
-                                item(key = "device_tools_banner") {
-                                    DeviceToolsBannerCard(
-                                        status = cuaStatus,
-                                        onOpenDetail = { activeSheet = UnifiedSheetTarget.DeviceCua(cuaStatus) },
-                                        onToggle = { enabled ->
-                                            scope.launch {
-                                                val ok = runCatching { repository.api.toggleCuaDriver(enabled) }.getOrDefault(false)
-                                                if (ok) {
-                                                    haptics.confirm()
-                                                    cuaStatus = cuaStatus.copy(enabled = enabled, installed = true)
-                                                } else {
-                                                    haptics.reject()
-                                                    Toast.makeText(
-                                                        context,
-                                                        if (isZh) "操作失败，请检查桌面端连接" else "Failed to toggle CUA driver",
-                                                        Toast.LENGTH_SHORT
-                                                    ).show()
-                                                }
-                                            }
-                                        }
-                                    )
-                                }
-
                                 item(key = "settings_panel_slots") {
                                     PluginSlotHost(
                                         slotName = "settings.panel",
@@ -757,22 +738,80 @@ internal fun UnifiedMarketplaceScreen(
                                 }
                             } else {
                                 if (selectedCategory == "device" && searchQuery.isBlank()) {
-                                    item(key = "device_tools_banner_cat") {
-                                        DeviceToolsBannerCard(
-                                            status = cuaStatus,
-                                            onOpenDetail = { activeSheet = UnifiedSheetTarget.DeviceCua(cuaStatus) },
-                                            onToggle = { enabled ->
-                                                scope.launch {
-                                                    val ok = runCatching { repository.api.toggleCuaDriver(enabled) }.getOrDefault(false)
-                                                    if (ok) {
-                                                        haptics.confirm()
-                                                        cuaStatus = cuaStatus.copy(enabled = enabled, installed = true)
-                                                    } else {
-                                                        haptics.reject()
+                                    item(key = "native_computers_link_card") {
+                                        Surface(
+                                            onClick = { navigateToComputers() },
+                                            shape = RoundedCornerShape(RokBotRadius.card),
+                                            color = colors.bgCard,
+                                            border = BorderStroke(RokBotSize.border, colors.border),
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Surface(
+                                                    shape = RoundedCornerShape(11.dp),
+                                                    color = Color(0xFF06B6D4).copy(alpha = if (colors.isDark) 0.22f else 0.14f),
+                                                    modifier = Modifier.size(44.dp)
+                                                ) {
+                                                    Box(contentAlignment = Alignment.Center) {
+                                                        Icon(
+                                                            imageVector = Icons.Rounded.Computer,
+                                                            contentDescription = null,
+                                                            tint = Color(0xFF06B6D4),
+                                                            modifier = Modifier.size(22.dp)
+                                                        )
                                                     }
                                                 }
+                                                Spacer(Modifier.width(12.dp))
+                                                Column(modifier = Modifier.weight(1f)) {
+                                                    Row(
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                                    ) {
+                                                        Text(
+                                                            text = tr("电脑与桌面控制（系统内置）", "Computers & Desktop Control (Built-in)"),
+                                                            color = colors.textPrimary,
+                                                            fontSize = 14.5.sp,
+                                                            fontWeight = FontWeight.SemiBold,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis,
+                                                            modifier = Modifier.weight(1f, fill = false)
+                                                        )
+                                                        Surface(
+                                                            shape = RoundedCornerShape(6.dp),
+                                                            color = (if (cuaStatus.enabled) colors.success else colors.textMuted).copy(alpha = 0.14f)
+                                                        ) {
+                                                            Text(
+                                                                text = if (cuaStatus.enabled) tr("已启用", "On") else tr("已停用", "Off"),
+                                                                color = if (cuaStatus.enabled) colors.success else colors.textMuted,
+                                                                fontSize = 10.5.sp,
+                                                                fontWeight = FontWeight.SemiBold,
+                                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                                            )
+                                                        }
+                                                    }
+                                                    Spacer(Modifier.height(2.dp))
+                                                    Text(
+                                                        text = tr("前往「设置 → 电脑」管理桌面节点、权限与急停", "Manage desktop nodes, permissions & stop in Settings → Computers"),
+                                                        color = colors.textSecondary,
+                                                        fontSize = 12.sp,
+                                                        maxLines = 2,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                }
+                                                Spacer(Modifier.width(6.dp))
+                                                Icon(
+                                                    imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                                                    contentDescription = null,
+                                                    tint = colors.textMuted,
+                                                    modifier = Modifier.size(18.dp)
+                                                )
                                             }
-                                        )
+                                        }
                                     }
                                 }
                                 if (filteredRows.isEmpty() && !isLoading) {
@@ -874,7 +913,7 @@ internal fun UnifiedMarketplaceScreen(
                         onBack = { route = MarketplaceRoute.HOME },
                         onOpenRow = { activeSheet = it.sheetTarget },
                         onActionRow = { handleInlineAction(it) },
-                        onOpenCua = { activeSheet = UnifiedSheetTarget.DeviceCua(cuaStatus) },
+                        onOpenCua = { navigateToComputers() },
                         onAddCustomMcp = {
                             showPlusMenu = false
                             showCustomMcpSheet = true
@@ -1149,9 +1188,9 @@ private fun PluginsYoursScreen(
                 }
             }
 
-            // ③ Device & Desktop CUA
+            // ③ Built-in Computers & Desktop Control
             item(key = "yours_hdr_device") {
-                SectionLabel(tr("设备与桌面 CUA", "Device & Desktop CUA"))
+                SectionLabel(tr("电脑与桌面控制（内置）", "Computers & Desktop Control (Built-in)"))
             }
             item(key = "yours_cua_row") {
                 Surface(
@@ -1167,20 +1206,30 @@ private fun PluginsYoursScreen(
                     ) {
                         Surface(
                             shape = RoundedCornerShape(12.dp),
-                            color = Color.Transparent,
+                            color = Color(0xFF06B6D4).copy(alpha = if (colors.isDark) 0.22f else 0.14f),
                             modifier = Modifier.size(44.dp)
                         ) {
-                            ConnectorBrandTile(
-                                id = "cua-driver",
-                                name = "Desktop CUA",
-                                size = 44.dp
-                            )
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Computer,
+                                    contentDescription = null,
+                                    tint = Color(0xFF06B6D4),
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
                         }
                         Spacer(Modifier.width(12.dp))
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("Desktop CUA", color = colors.textPrimary, fontSize = 15.5.sp, fontWeight = FontWeight.SemiBold)
                             Text(
-                                text = cuaStatus.machineName.ifBlank { tr("桌面键鼠与屏幕操控", "Desktop screen & input control") },
+                                text = tr("管理电脑、权限与急停", "Manage Computers, Permissions & Stop"),
+                                color = colors.textPrimary,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = cuaStatus.machineName.ifBlank { tr("前往「设置 → 电脑」管理", "Manage in Settings → Computers") },
                                 color = colors.textSecondary,
                                 fontSize = 12.5.sp,
                                 maxLines = 1,

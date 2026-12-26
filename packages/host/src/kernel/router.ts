@@ -34,6 +34,7 @@ import {
   inferModelDisplayName,
   isOpenRouterBaseUrl,
   mergeBuiltinMediaModels,
+  modelSupportsNativeVision,
   parseCodexModelsPayload,
   parseOpenRouterModelsPayload,
 } from './model-catalog.js';
@@ -190,6 +191,8 @@ export interface ResolvedCandidate {
   efforts?: readonly string[];
   contextWindowTokens: number;
   summaryThresholdTokens: number;
+  supportsVision?: boolean;
+  inputModalities?: string[];
   provider: LlmProvider;
   providerConfig?: ModelProvider;
 }
@@ -1536,12 +1539,14 @@ export class ModelRouter {
           effort: 'default',
           contextWindowTokens: 128_000,
           summaryThresholdTokens: 96_000,
+          supportsVision: false,
           provider: this.demoProvider,
         },
       ];
     }
 
     const now = Date.now();
+    const syncedCatalogs = this.getSyncedCatalogV2();
     const healthy: ResolvedCandidate[] = [];
     const cooled: ResolvedCandidate[] = [];
     const disabledCands: ResolvedCandidate[] = [];
@@ -1597,6 +1602,24 @@ export class ModelRouter {
         ? Math.min(baseSummary, observed.summaryThresholdTokens, Math.max(1, effectiveCtx - 1))
         : baseSummary;
       const clampedEffort = clampSupportedEffort(item.effort, profile.efforts) ?? item.effort;
+      const syncedList = syncedCatalogs[provCfg.id]?.models;
+      const modelLower = profile.model.toLowerCase();
+      const syncedHit = Array.isArray(syncedList)
+        ? syncedList.find((m) => m && typeof m.id === 'string' && m.id.toLowerCase() === modelLower)
+        : undefined;
+      const refInputModalities =
+        syncedHit && Array.isArray(syncedHit.inputModalities) && syncedHit.inputModalities.length > 0
+          ? syncedHit.inputModalities
+          : resolveModelReference(profile.model, {
+              dataDir: this.db.dataDir,
+              providerId: provCfg.id,
+              provider: provCfg,
+              syncedCatalogs,
+            }).inputModalities;
+      const supportsVision =
+        useDemo || provCfg.baseUrl === 'demo://local'
+          ? false
+          : modelSupportsNativeVision(profile.model, { inputModalities: refInputModalities });
 
       const cand: ResolvedCandidate = {
         providerId: provCfg.id,
@@ -1606,6 +1629,8 @@ export class ModelRouter {
         ...(profile.efforts && profile.efforts.length > 0 ? { efforts: profile.efforts } : {}),
         contextWindowTokens: effectiveCtx,
         summaryThresholdTokens: effectiveSummary,
+        supportsVision,
+        ...(refInputModalities && refInputModalities.length > 0 ? { inputModalities: refInputModalities } : {}),
         provider,
         providerConfig: provCfg,
       };
@@ -1648,6 +1673,7 @@ export class ModelRouter {
         effort: 'default',
         contextWindowTokens: 128_000,
         summaryThresholdTokens: 96_000,
+        supportsVision: false,
         provider: this.demoProvider,
       });
     }

@@ -17,13 +17,16 @@ import {
 import {
   buildDemoPluginRuntime,
   buildDemoUsageReport,
+  buildUsageCanvasHtml,
   createDemoDataset,
+  type DemoAutomationRecord,
+  type DemoCanvasAnnotation,
   type DemoDataset,
   type DemoLang,
 } from './demo-fixtures';
 
 const DEMO_CHANNEL_NAME = 'rokbot-website-demo-v1';
-const DEMO_VERSION = typeof __ROKBOT_WEB_VERSION__ !== 'undefined' ? __ROKBOT_WEB_VERSION__ : '0.1.22';
+const DEMO_VERSION = typeof __ROKBOT_WEB_VERSION__ !== 'undefined' ? __ROKBOT_WEB_VERSION__ : '0.1.31';
 
 declare const __ROKBOT_WEB_VERSION__: string | undefined;
 
@@ -83,6 +86,31 @@ function parseUrlPath(rawPath: string): { pathname: string; params: URLSearchPar
 function pickContextualReply(agentId: string, prompt: string, lang: DemoLang): string {
   const p = prompt.toLowerCase();
   const isEn = lang === 'en';
+  if (/^\[canvas feedback\]/i.test(prompt.trim())) {
+    return isEn
+      ? `Applied your **Canvas pin annotation** and published the next version. Click **Open** on the card to inspect the updated layout or drop another pin.`
+      : `已按你的**画布图钉批注**完成修改并发布新版本。点击卡片上的「打开」即可查看最新效果或继续插图钉修订。`;
+  }
+  if (/\[point & ask\]|screen-pick|指点屏幕|选中区域/.test(p)) {
+    return isEn
+      ? `Got your **Point & Ask** screen capture! In the real desktop app, \`Alt+Space\` lets you drag-pick any element or region, press \`Tab\` to switch Bots, and stream answers without leaving your current window.`
+      : `已收到你的**指点屏幕快问**截图！在正式桌面端中，按 \`Alt+Space\` 可直接框选任意窗口区域、按 \`Tab\` 切换 Bot，在不离开当前应用的情况下流式获取回答。`;
+  }
+  if (/routine|cron|webhook|定时任务/.test(p)) {
+    return isEn
+      ? `Routines support **7 human-readable presets**, timezone grouping, custom **Webhook headers**, and one-click manual runs. Open the **Routines** tab in the right panel to create or run one now.`
+      : `定时任务已支持 **7 种可视化时间预设**、分组时区选择、自定义 **Webhook 请求头** 与一键立即执行。可在右侧 **定时任务** 面板直接新建或试运行。`;
+  }
+  if (/cua|急停|emergency stop|桌面操控/.test(p)) {
+    return isEn
+      ? `Local **CUA** desktop control displays a live preview card above the composer with a one-click **Stop Now** emergency brake, plus approval-gated sensitive actions.`
+      : `本机 **CUA 桌面操控** 会在输入框上方展示实时缩略图与进度条，并提供一键 **立即停止** 急停按钮，高风险动作全程受审批保护。`;
+  }
+  if (/callbar|看屏|screen vision|浮窗通话/.test(p)) {
+    return isEn
+      ? `The **Screen-Aware CallBar** stays compact at the top with live vision frames, a preserved multi-turn transcript, and mid-task cancellation.`
+      : `**看屏语音浮窗**支持实时画面理解、多轮转写持续保留不清空，以及任务执行中随时一键取消。`;
+  }
   if (/canvas|chart|dashboard|画布|图表|看板/.test(p)) {
     return isEn
       ? `Updated the **Interactive Canvas** view with live controls. Click **Open** on Nova's Canvas card to toggle Today / 7D / 30D, switch visibility between Private and Public, or download it as a standalone HTML file.`
@@ -518,10 +546,153 @@ export class DemoTransport implements RokBotTransport {
       }
 
       case 'getTrays':
-      case 'getAgentAutomations':
       case 'getAgentWorkflows':
       case 'getSubagents':
         return [] as T;
+
+      case 'getAgentAutomations':
+        return clone(this.dataset.automationsByAgent[agentId] ?? []) as T;
+
+      case 'createAgentAutomation': {
+        const auto = (args.automation ?? args) as Partial<DemoAutomationRecord>;
+        const now = Date.now();
+        const triggerType = (auto.triggerType ?? auto.schedule?.kind ?? 'cron') as DemoAutomationRecord['triggerType'];
+        const created: DemoAutomationRecord = {
+          id: `auto-${now.toString(36)}`,
+          agentId,
+          name: String(auto.name ?? (this.lang === 'en' ? 'New Routine' : '新建定时任务')),
+          triggerType,
+          ...(auto.cron ?? auto.schedule?.cron ? { cron: String(auto.cron ?? auto.schedule?.cron) } : {}),
+          timeZone: String(auto.timeZone ?? auto.schedule?.timeZone ?? (this.lang === 'en' ? 'America/Los_Angeles' : 'Asia/Shanghai')),
+          prompt: String(auto.prompt ?? ''),
+          enabled: auto.enabled !== false,
+          schedule: auto.schedule ?? {
+            kind: triggerType,
+            ...(auto.cron ? { cron: String(auto.cron) } : {}),
+            ...(auto.timeZone ? { timeZone: String(auto.timeZone) } : {}),
+          },
+          lastRunAtMs: null,
+          lastRunStatus: null,
+          createdAtMs: now,
+          updatedAtMs: now,
+          webhook:
+            triggerType === 'webhook'
+              ? {
+                  id: `wh-${now.toString(36)}`,
+                  targetUrl: 'https://hooks.nova-store.test/routine',
+                  headers: { 'X-RokBot-Source': 'demo' },
+                  secret: 'rk_wh_demo_created',
+                  secretPreview: 'rk_wh_••••demo',
+                }
+              : null,
+        };
+        const list = (this.dataset.automationsByAgent[agentId] ??= []);
+        list.unshift(created);
+        this.dataset.automationRunsById[created.id] = [];
+        return clone(created) as T;
+      }
+
+      case 'updateAgentAutomation': {
+        const automationId = String(args.automationId ?? '');
+        const patch = (args.automation ?? args) as Partial<DemoAutomationRecord>;
+        const list = this.dataset.automationsByAgent[agentId] ?? [];
+        const idx = list.findIndex((r) => r.id === automationId);
+        if (idx < 0) return null as T;
+        const next: DemoAutomationRecord = {
+          ...list[idx]!,
+          ...patch,
+          id: list[idx]!.id,
+          agentId: list[idx]!.agentId,
+          updatedAtMs: Date.now(),
+        };
+        list[idx] = next;
+        return clone(next) as T;
+      }
+
+      case 'deleteAgentAutomation': {
+        const automationId = String(args.automationId ?? '');
+        for (const key of Object.keys(this.dataset.automationsByAgent)) {
+          this.dataset.automationsByAgent[key] = (this.dataset.automationsByAgent[key] ?? []).filter(
+            (r) => r.id !== automationId,
+          );
+        }
+        delete this.dataset.automationRunsById[automationId];
+        return null as T;
+      }
+
+      case 'setAgentAutomationEnabled': {
+        const automationId = String(args.automationId ?? '');
+        const enabled = Boolean(args.enabled);
+        for (const list of Object.values(this.dataset.automationsByAgent)) {
+          const hit = list.find((r) => r.id === automationId);
+          if (hit) {
+            hit.enabled = enabled;
+            hit.updatedAtMs = Date.now();
+          }
+        }
+        return null as T;
+      }
+
+      case 'runAgentAutomationNow': {
+        const automationId = String(args.automationId ?? '');
+        let target: DemoAutomationRecord | undefined;
+        for (const list of Object.values(this.dataset.automationsByAgent)) {
+          target = list.find((r) => r.id === automationId);
+          if (target) break;
+        }
+        const now = Date.now();
+        const run = {
+          id: `run-${now.toString(36)}`,
+          automationId,
+          status: 'ok',
+          trigger: 'manual',
+          startedAtMs: now,
+          finishedAtMs: now + 980,
+          durationMs: 980,
+          summary:
+            this.lang === 'en'
+              ? `Executed "${target?.name ?? automationId}" successfully in 0.98s.`
+              : `已手动执行「${target?.name ?? automationId}」，耗时 0.98s。`,
+        };
+        const runs = (this.dataset.automationRunsById[automationId] ??= []);
+        runs.unshift(run);
+        if (target) {
+          target.lastRunAtMs = now;
+          target.lastRunStatus = 'ok';
+          this.streamAssistantReply(
+            target.agentId,
+            this.lang === 'en'
+              ? `Routine **${target.name}** completed in \`0.98s\`.\n> ${run.summary}`
+              : `定时任务 **${target.name}** 已在 \`0.98s\` 内执行完成：\n> ${run.summary}`,
+          );
+        }
+        return null as T;
+      }
+
+      case 'getAutomationWebhookCredential': {
+        const automationId = String(args.automationId ?? '');
+        let target: DemoAutomationRecord | undefined;
+        for (const list of Object.values(this.dataset.automationsByAgent)) {
+          target = list.find((r) => r.id === automationId);
+          if (target) break;
+        }
+        const wh = target?.webhook;
+        return {
+          automationId,
+          webhookId: wh?.id ?? `wh-${automationId}`,
+          url: `https://demo.rokbot.local/hooks/${automationId}`,
+          webhookUrl: `https://demo.rokbot.local/hooks/${automationId}`,
+          targetUrl: wh?.targetUrl ?? 'https://hooks.nova-store.test/deploy',
+          headers: wh?.headers ?? { 'X-RokBot-Source': 'release-ci' },
+          secret: wh?.secret ?? 'rk_wh_demo_9f2a4c8e',
+          hasSecret: true,
+        } as T;
+      }
+
+      case 'getAutomationRuns': {
+        const automationId = String(args.automationId ?? '');
+        return clone(this.dataset.automationRunsById[automationId] ?? []) as T;
+      }
 
       case 'dismissTray':
         return null as T;
@@ -800,12 +971,12 @@ export class DemoTransport implements RokBotTransport {
     });
 
     // Core status & account
-    if (pathname === '/health') return ok({ ok: true, version: '0.1.13' } as T);
+    if (pathname === '/health') return ok({ ok: true, version: '0.1.24' } as T);
     if (pathname === '/connect/status') return ok({ ok: true, connected: true } as T);
     if (pathname === '/local/status') {
       return ok({
         ok: true,
-        hostVersion: '0.1.13',
+        hostVersion: '0.1.24',
         needsModel: false,
         canConfigureModel: true,
         user: this.account.user,
@@ -957,13 +1128,96 @@ export class DemoTransport implements RokBotTransport {
       } as T);
     }
 
-    // Canvases
+    // Canvases & Annotations
     if (pathname === '/local/canvases') {
       const aid = params.get('agentId');
       const list = Object.values(this.dataset.canvases)
         .filter((c) => !aid || c.agentId === aid)
         .map((c) => ({ ...clone(c) }));
       return ok({ ok: true, canvases: list, items: list } as T);
+    }
+    const annItemMatch = /^\/local\/canvases\/([^/]+)\/annotations\/([^/]+)$/.exec(pathname);
+    if (annItemMatch) {
+      const cid = decodeURIComponent(annItemMatch[1]!);
+      const aid = decodeURIComponent(annItemMatch[2]!);
+      const list = (this.dataset.annotationsByCanvas[cid] ??= []);
+      if (method === 'PATCH' || method === 'PUT') {
+        const body = (opts.body ?? {}) as { status?: 'open' | 'resolved' };
+        const hit = list.find((a) => a.id === aid);
+        if (!hit) throw new TransportError('Annotation not found', 404);
+        hit.status = body.status === 'resolved' ? 'resolved' : 'open';
+        return ok({ ok: true, annotation: clone(hit) } as T);
+      }
+      if (method === 'DELETE') {
+        this.dataset.annotationsByCanvas[cid] = list.filter((a) => a.id !== aid);
+        return ok({ ok: true } as T);
+      }
+    }
+    const annListMatch = /^\/local\/canvases\/([^/]+)\/annotations$/.exec(pathname);
+    if (annListMatch) {
+      const cid = decodeURIComponent(annListMatch[1]!);
+      const rec = this.dataset.canvases[cid];
+      if (!rec) throw new TransportError('Canvas not found', 404);
+      const list = (this.dataset.annotationsByCanvas[cid] ??= []);
+      if (method === 'GET') {
+        return ok({ ok: true, annotations: clone(list) } as T);
+      }
+      if (method === 'POST') {
+        const body = (opts.body ?? {}) as {
+          xPct?: number;
+          yPct?: number;
+          selector?: string;
+          comment?: string;
+          sendToBot?: boolean;
+        };
+        const xPct = Number.isFinite(body.xPct) ? Number(body.xPct) : 50;
+        const yPct = Number.isFinite(body.yPct) ? Number(body.yPct) : 50;
+        const selector = typeof body.selector === 'string' ? body.selector.trim() : '';
+        const comment = typeof body.comment === 'string' ? body.comment.trim() : '';
+        const annotation: DemoCanvasAnnotation = {
+          id: `ann-${Date.now().toString(36)}`,
+          canvasId: cid,
+          userId: 'u-demo',
+          xPct,
+          yPct,
+          selector,
+          comment,
+          status: 'open',
+          createdAtMs: Date.now(),
+        };
+        list.push(annotation);
+        const sendToBot = body.sendToBot !== false;
+        if (sendToBot) {
+          const prompt = selector
+            ? `[Canvas Feedback] Canvas "${rec.title}" (${cid}) at selector "${selector}":\n${comment}\n\nPlease update the canvas accordingly.`
+            : `[Canvas Feedback] Canvas "${rec.title}" (${cid}) at position (${xPct.toFixed(1)}%, ${yPct.toFixed(1)}%):\n${comment}\n\nPlease update the canvas accordingly.`;
+          this.appendEntry(rec.agentId, {
+            id: `u-pin-${Date.now().toString(36)}`,
+            seq: (this.dataset.transcripts[rec.agentId]?.length ?? 0) + 1,
+            kind: 'message',
+            role: 'user',
+            content: prompt,
+            timestampMs: Date.now(),
+          } as TolerantTranscriptEntry);
+          rec.version += 1;
+          rec.html = buildUsageCanvasHtml(this.lang, rec.version);
+          rec.updatedAtMs = Date.now();
+          this.emit({
+            channel: 'task-progress',
+            payload: {
+              agentId: rec.agentId,
+              snapshot: { canvasId: cid, version: rec.version },
+            },
+          } as HostSseEnvelope);
+          this.streamAssistantReply(
+            rec.agentId,
+            this.lang === 'en'
+              ? `Updated **${rec.title}** to **v${rec.version}** from your pin annotation! Re-check the live preview inside Canvas.`
+              : `已根据你的图钉批注将**${rec.title}**更新至 **v${rec.version}**！画布预览已自动刷新。`,
+          );
+        }
+        return ok({ ok: true, sentToBot: sendToBot, annotation: clone(annotation) } as T);
+      }
     }
     const canvasMatch = /^\/local\/canvases\/([^/]+)(\/visibility|\/frame)?$/.exec(pathname);
     if (canvasMatch) {
@@ -1060,13 +1314,97 @@ export class DemoTransport implements RokBotTransport {
       } as T);
     }
 
+    // Shared browser cookie sync (demo mock)
+    const sharedExportMatch = /^\/local\/agents\/([^/]+)\/box\/shared-browser\/export$/.exec(pathname);
+    if (sharedExportMatch && method === 'POST') {
+      const body = (opts.body ?? {}) as { allowedHosts?: string[] };
+      const allowedHosts = Array.isArray(body.allowedHosts) ? body.allowedHosts : ['demo.rokbot.local'];
+      return ok({
+        ok: true,
+        allowedHosts,
+        cookies: [
+          {
+            name: 'demo_session',
+            value: 'rk_demo_tok_9f2a',
+            domain: allowedHosts[0] || 'demo.rokbot.local',
+            path: '/',
+            secure: true,
+            httpOnly: true,
+          },
+        ],
+        exportedAtMs: Date.now(),
+      } as T);
+    }
+    const sharedImportMatch = /^\/local\/agents\/([^/]+)\/box\/shared-browser\/import$/.exec(pathname);
+    if (sharedImportMatch && method === 'POST') {
+      const body = (opts.body ?? {}) as { allowedHosts?: string[]; cookies?: unknown[] };
+      return ok({
+        ok: true,
+        importedCount: Array.isArray(body.cookies) ? body.cookies.length : 2,
+        allowedHosts: Array.isArray(body.allowedHosts) ? body.allowedHosts : [],
+      } as T);
+    }
+
+    // Automation runs & webhook patch
+    const autoRunsMatch = /^\/local\/automations\/([^/]+)\/runs$/.exec(pathname);
+    if (autoRunsMatch && method === 'GET') {
+      const aid = decodeURIComponent(autoRunsMatch[1]!);
+      const runs = this.dataset.automationRunsById[aid] ?? [];
+      return ok({ ok: true, runs: clone(runs), items: clone(runs), nextCursor: null } as T);
+    }
+    const autoWhMatch = /^\/local\/automations\/([^/]+)\/webhook$/.exec(pathname);
+    if (autoWhMatch && (method === 'PATCH' || method === 'PUT' || method === 'POST')) {
+      const aid = decodeURIComponent(autoWhMatch[1]!);
+      const body = (opts.body ?? {}) as {
+        targetUrl?: string;
+        headers?: Record<string, string>;
+        rotateSecret?: boolean;
+      };
+      let target: DemoAutomationRecord | undefined;
+      for (const list of Object.values(this.dataset.automationsByAgent)) {
+        target = list.find((r) => r.id === aid);
+        if (target) break;
+      }
+      if (target) {
+        const prev = target.webhook ?? {
+          id: `wh-${aid}`,
+          targetUrl: 'https://hooks.nova-store.test/deploy',
+          headers: {},
+          secret: 'rk_wh_demo_9f2a4c8e',
+          secretPreview: 'rk_wh_••••9f2a',
+        };
+        const nextSecret = body.rotateSecret
+          ? `rk_wh_rot_${Date.now().toString(36).slice(-4)}`
+          : prev.secret;
+        target.webhook = {
+          ...prev,
+          ...(typeof body.targetUrl === 'string' ? { targetUrl: body.targetUrl } : {}),
+          ...(body.headers ? { headers: { ...body.headers } } : {}),
+          secret: nextSecret,
+          secretPreview: `rk_wh_••••${nextSecret.slice(-4)}`,
+        };
+        return ok({
+          ok: true,
+          automationId: aid,
+          webhookId: target.webhook.id,
+          url: `https://demo.rokbot.local/hooks/${aid}`,
+          webhookUrl: `https://demo.rokbot.local/hooks/${aid}`,
+          targetUrl: target.webhook.targetUrl,
+          headers: clone(target.webhook.headers),
+          secret: target.webhook.secret,
+          hasSecret: true,
+        } as T);
+      }
+      return ok({ ok: true, automationId: aid, hasSecret: true } as T);
+    }
+
     // Updates (match current version so no spurious update toast/banner pops up in demo)
     if (pathname.startsWith('/local/updates/')) {
       return ok({
         ok: true,
         version: DEMO_VERSION,
         versionName: DEMO_VERSION,
-        hostVersion: '0.1.13',
+        hostVersion: '0.1.24',
         webVersion: DEMO_VERSION,
         canEdit: false,
       } as T);
@@ -1119,7 +1457,55 @@ export class DemoTransport implements RokBotTransport {
     if (pathname.startsWith('/local/connectors')) {
       return ok({ ok: true, items: [], connectors: [], accounts: [] } as T);
     }
-    if (pathname.startsWith('/local/webhooks')) return ok({ ok: true, webhooks: [], items: [] } as T);
+    if (pathname === '/local/webhooks' && method === 'GET') {
+      const aid = params.get('agentId');
+      const items = aid ? this.dataset.webhooks.filter((w) => w.agentId === aid) : this.dataset.webhooks;
+      return ok({ ok: true, webhooks: clone(items), items: clone(items) } as T);
+    }
+    if (pathname === '/local/webhooks' && method === 'POST') {
+      const body = (opts.body ?? {}) as Record<string, unknown>;
+      const now = Date.now();
+      const id = `wh-${now.toString(36)}`;
+      const rec = {
+        id,
+        agentId: typeof body.agentId === 'string' ? body.agentId : null,
+        automationId: null,
+        name: String(body.name ?? 'Demo Webhook'),
+        direction: String(body.direction ?? 'outbound'),
+        targetUrl: String(body.targetUrl ?? 'https://hooks.nova-store.test/event'),
+        events: Array.isArray(body.events) ? body.events.map(String) : ['message.completed'],
+        enabled: body.enabled !== false,
+        inboundUrl: `https://demo.rokbot.local/hooks/${id}`,
+        lastDeliveryAtMs: null,
+        lastStatus: null,
+        createdAtMs: now,
+        headers: (body.headers as Record<string, string> | undefined) ?? {},
+      };
+      this.dataset.webhooks.unshift(rec);
+      return ok({ ok: true, id, secret: `rk_wh_${id}`, webhook: clone(rec) } as T);
+    }
+    const whTestMatch = /^\/local\/webhooks\/([^/]+)\/test$/.exec(pathname);
+    if (whTestMatch && method === 'POST') {
+      return ok({
+        ok: true,
+        delivery: { id: `del-${Date.now().toString(36)}`, status: 200, latencyMs: 142, ok: true },
+      } as T);
+    }
+    const whItemMatch = /^\/local\/webhooks\/([^/]+)$/.exec(pathname);
+    if (whItemMatch) {
+      const wid = decodeURIComponent(whItemMatch[1]!);
+      if (method === 'DELETE') {
+        this.dataset.webhooks = this.dataset.webhooks.filter((w) => w.id !== wid);
+        return ok({ ok: true } as T);
+      }
+      if (method === 'PATCH' || method === 'PUT') {
+        const hit = this.dataset.webhooks.find((w) => w.id === wid);
+        if (!hit) throw new TransportError('Webhook not found', 404);
+        Object.assign(hit, opts.body ?? {});
+        return ok({ ok: true, id: wid, webhook: clone(hit) } as T);
+      }
+    }
+    if (pathname.startsWith('/local/webhooks')) return ok({ ok: true, webhooks: clone(this.dataset.webhooks), items: clone(this.dataset.webhooks) } as T);
     if (pathname === '/local/proactive/settings') {
       return ok({
         ok: true,

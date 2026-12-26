@@ -59,9 +59,19 @@ public final class ConnectorsViewModel {
         if let compResp {
             let comps = (compResp["computers"]?.array ?? []).compactMap(RegisteredDesktopComputer.init(json:))
             self.desktopComputers = comps
+            let enabled = compResp["computerControlEnabled"]?.bool ?? compResp["cuaPluginEnabled"]?.bool ?? true
+            self.cuaStatus = CuaDriverStatus(
+                available: true,
+                running: enabled,
+                platform: comps.first?.platform ?? "darwin",
+                machineId: comps.first?.id,
+                capabilities: ["cua", "cua-v2", "screen", "input", "accessibility"]
+            )
         }
 
-        if let pluginsResp,
+        // Legacy Host fallback only if /local/computers omitted computerControlEnabled
+        if compResp?["computerControlEnabled"] == nil && compResp?["cuaPluginEnabled"] == nil,
+           let pluginsResp,
            let machines = pluginsResp["machines"]?.array {
             for m in machines {
                 if let cua = (m["plugins"]?.array ?? []).first(where: { $0["id"]?.text == "cua-driver" }) {
@@ -107,10 +117,31 @@ public final class ConnectorsViewModel {
     public func toggleCuaDriver(enabled: Bool) async {
         isMutating = true
         defer { isMutating = false }
-        let machineId = cuaStatus.machineId ?? "local"
-        try? await http.togglePlugin(machineId: machineId, pluginId: "cua-driver", enabled: enabled)
+        do {
+            _ = try await http.setComputerControlEnabled(enabled)
+        } catch {
+            let machineId = cuaStatus.machineId ?? "local"
+            try? await http.togglePlugin(machineId: machineId, pluginId: "cua-driver", enabled: enabled)
+        }
         cuaStatus.running = enabled
-        session.showToast(enabled ? L10n.t("已启用 CUA 图形驱动", "CUA GUI Driver enabled") : L10n.t("已暂停 CUA 图形驱动", "CUA GUI Driver paused"))
+        session.showToast(enabled ? L10n.t("已启用原生电脑控制", "Computer control enabled") : L10n.t("已暂停原生电脑控制", "Computer control paused"))
+    }
+
+    public func toggleComputerCua(computerId: String, enabled: Bool) async {
+        isMutating = true
+        defer { isMutating = false }
+        _ = try? await http.updateComputer(computerId: computerId, cuaEnabled: enabled)
+        await loadAll()
+    }
+
+    public func emergencyStopComputer(computerId: String) async {
+        do {
+            _ = try await http.emergencyStopComputer(computerId: computerId, reason: "ios")
+            session.showToast(L10n.t("已发送急停指令", "Emergency stop sent"))
+            await loadAll()
+        } catch {
+            session.showToast(error.localizedDescription)
+        }
     }
 
     public func installFromCatalog(_ item: ConnectorCatalogItem, customURL: String? = nil, instructions: String? = nil) async {
@@ -286,9 +317,9 @@ public final class ConnectorsViewModel {
             return
         }
         do {
-            let res = try await http.triggerCuaAction(computerId: comp.id, action: ["action": .string("screenshot")])
+            let res = try await http.triggerCuaAction(computerId: comp.id, action: ["action": .string("computer_observe")])
             let ok = res["ok"]?.bool ?? true
-            session.showToast(ok ? L10n.t("CUA 截屏就绪", "CUA screenshot succeeded") : L10n.t("CUA 调用失败", "CUA call failed"))
+            session.showToast(ok ? L10n.t("电脑观测成功", "Computer observe succeeded") : L10n.t("电脑控制调用失败", "Computer control call failed"))
         } catch {
             session.showToast(error.localizedDescription)
         }

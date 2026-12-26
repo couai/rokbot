@@ -16,6 +16,7 @@ const SHORTCUT_GROUPS: Array<{ titleZh: string; titleEn: string; rows: ShortcutR
     titleEn: 'Global Navigation',
     rows: [
       { keys: ['⌘/Ctrl', 'K'], labelZh: '命令面板与全局搜索', labelEn: 'Command Palette & Search' },
+      { keys: ['⌘/Ctrl', 'L'], labelZh: '聚焦输入框或引用选中文本', labelEn: 'Focus Composer / Quote Selection' },
       { keys: ['⌘/Ctrl', 'Shift', 'Space'], labelZh: '打开 Spotlight 快速提问', labelEn: 'Toggle Spotlight' },
       { keys: ['⌘/Ctrl', 'B'], labelZh: '收起 / 展开 88px 侧边图标栏', labelEn: 'Toggle 88px Sidebar Rail' },
       { keys: ['⌘/Ctrl', '\\'], labelZh: '展开 / 收起右侧舞台面板', labelEn: 'Toggle Right Stage Pane' },

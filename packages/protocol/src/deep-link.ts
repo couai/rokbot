@@ -208,13 +208,19 @@ export function parseRokBotInAppUri(rawUri: string): RokBotInAppDeepLink | null 
   }
 
   if (route === 'settings') {
-    const anchor =
+    const rawAnchor =
       rest[0] ||
       parsed.searchParams.get('id') ||
       parsed.searchParams.get('tab') ||
       parsed.searchParams.get('section') ||
       undefined;
-    return { kind: 'settings', ...(anchor ? { anchor: decodeURIComponent(anchor) } : {}) };
+    const decoded = rawAnchor ? decodeURIComponent(rawAnchor) : undefined;
+    const lower = decoded?.trim().toLowerCase();
+    const anchor =
+      lower === 'cua' || lower === 'cua-driver' || lower === 'desktop-control'
+        ? 'computers'
+        : decoded;
+    return { kind: 'settings', ...(anchor ? { anchor } : {}) };
   }
 
   if (route === 'panel' || route === 'drawer') {

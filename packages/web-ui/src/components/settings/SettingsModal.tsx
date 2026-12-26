@@ -10,6 +10,7 @@ import {
   KeyRound,
   Monitor,
   Palette,
+  PictureInPicture2,
   Radio,
   ShieldCheck,
   Sparkles,
@@ -25,6 +26,7 @@ import { useUiStore, type SettingsAnchor } from '@/stores/ui-store';
 import {
   AccountSettingsPanel,
   AppearanceSettingsPanel,
+  DesktopQuickAccessSettingsPanel,
   ModelsSettingsPanel,
   NotificationsSettingsPanel,
   UsageSettingsPanel,
@@ -72,6 +74,14 @@ const NAV_GROUPS: NavGroup[] = [
         subZh: '管理个人资料、Host 连接、时区、主要 Bot 与桌面启动',
         subEn: 'Manage profile, Host connections, timezone, Main Bot & desktop startup',
         icon: UserCog,
+      },
+      {
+        id: 'desktop-quick-access',
+        zh: '桌面快捷与悬浮窗',
+        en: 'Desktop Quick Access',
+        subZh: '配置指点快问快捷键、指点屏幕自动触发方式与桌面悬浮 Bot',
+        subEn: 'Configure Quick Ask shortcut, auto Screen Pick triggers & floating desktop Bot',
+        icon: PictureInPicture2,
       },
       {
         id: 'appearance',
@@ -230,6 +240,7 @@ function getVisibleNavGroups(
   return NAV_GROUPS.map((g) => ({
     ...g,
     items: g.items.filter((it) => {
+      if (it.id === 'desktop-quick-access' && !isDesktop) return false;
       if (it.id === 'coding-workbench' && !codingWorkbenchEnabled) return false;
       if (!isMember) return true;
       return (
@@ -459,6 +470,7 @@ export const SettingsModal: React.FC = () => {
           <div ref={contentPaneRef} className="flex-1 overflow-y-auto px-5 sm:px-7 py-5">
             <div key={effectiveActive} className="rok-settings-pane-in">
               {effectiveActive === 'account' && <AccountSettingsPanel />}
+              {effectiveActive === 'desktop-quick-access' && <DesktopQuickAccessSettingsPanel />}
               {effectiveActive === 'models' && <ModelsSettingsPanel />}
               {effectiveActive === 'usage' && <UsageSettingsPanel />}
               {effectiveActive === 'appearance' && <AppearanceSettingsPanel />}

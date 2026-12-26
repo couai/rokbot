@@ -40,12 +40,13 @@ export type VirtuosoRowItem =
 interface TranscriptVirtuosoContext {
   loadingOlder: boolean;
   suggestionsVisible: boolean;
+  compact?: boolean;
 }
 
 const TranscriptVirtuosoHeader: React.FC<{ context?: TranscriptVirtuosoContext }> = ({
   context,
 }) => (
-  <div className="pt-[64px]">
+  <div className={context?.compact ? 'pt-2' : 'pt-[64px]'}>
     {context?.loadingOlder && (
       <div className="py-3 flex justify-center">
         <Loader2 className="w-4 h-4 animate-spin text-[var(--rok-text-muted)]" />
@@ -54,8 +55,10 @@ const TranscriptVirtuosoHeader: React.FC<{ context?: TranscriptVirtuosoContext }
   </div>
 );
 
-const TranscriptVirtuosoFooter: React.FC<{ context?: TranscriptVirtuosoContext }> = () => (
-  <div data-testid="transcript-bottom-clearance" className="h-[52px]" />
+const TranscriptVirtuosoFooter: React.FC<{ context?: TranscriptVirtuosoContext }> = ({
+  context,
+}) => (
+  <div data-testid="transcript-bottom-clearance" className={context?.compact ? 'h-3' : 'h-[52px]'} />
 );
 
 const VIRTUOSO_COMPONENTS = {
@@ -290,6 +293,7 @@ interface TranscriptListProps {
   needsUser?: boolean;
   isGroup: boolean;
   isActive?: boolean;
+  compact?: boolean;
   highlightQuery?: string;
   onOpenToolDrawer: (call: ToolCallTranscriptEntry, result?: ToolResultTranscriptEntry) => void;
   onOpenDetailTab?: (tab: RightPanelTab) => void;
@@ -311,6 +315,7 @@ export const TranscriptList: React.FC<TranscriptListProps> = ({
   needsUser = false,
   isGroup,
   isActive = true,
+  compact = false,
   highlightQuery = '',
   onOpenToolDrawer,
   onOpenDetailTab,
@@ -1571,8 +1576,8 @@ export const TranscriptList: React.FC<TranscriptListProps> = ({
   );
 
   const virtuosoContext = useMemo<TranscriptVirtuosoContext>(
-    () => ({ loadingOlder, suggestionsVisible: composerSuggestionsVisible }),
-    [loadingOlder, composerSuggestionsVisible],
+    () => ({ loadingOlder, suggestionsVisible: composerSuggestionsVisible, compact }),
+    [loadingOlder, composerSuggestionsVisible, compact],
   );
 
   const listTestId = isActive ? 'transcript-list' : `transcript-list-cached-${agentId}`;

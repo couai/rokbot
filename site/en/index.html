@@ -4,8 +4,8 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>RokBot · Private Multi-Bot AI Workspace &amp; Native Cross-Platform Apps</title>
-  <meta name="description" content="RokBot is a self-hosted private multi-bot AI workspace built from scratch with Docker Host and sandboxed Linux cloud computers (boxd), OAuth hot-reload routing, realtime voice, interactive Canvas, Tailcat remote access, RBDELTA1 delta OTA, and native Web, macOS, Windows, Linux, iOS, and Android apps." />
-  <meta name="keywords" content="RokBot, self-hosted AI workspace, multi-bot, boxd, noVNC, OAuth hot-reload, Tailcat, RBDELTA1, SwiftUI, Jetpack Compose, Electron" />
+  <meta name="description" content="RokBot is a self-hosted private multi-bot AI workspace built from scratch with 4 flexible deployment modes, npx rokbot TUI, Point &amp; Chat with floating desktop Bot, live screen-vision voice CallBar, Shared Browser sync, Canvas pin annotations, 7-mode visual routines, strict multi-tenant isolation, and native apps across 6 platforms." />
+  <meta name="keywords" content="RokBot, self-hosted AI workspace, multi-bot, Point and Chat, live screen vision, Shared Browser, boxd, Canvas annotations, visual routines, npx rokbot, multi-tenant, Tailcat, RBDELTA1" />
   <meta name="color-scheme" content="light dark" />
   <link rel="canonical" href="https://rokbot.cosfoc.com/en/" />
   <link rel="alternate" hreflang="zh-CN" href="https://rokbot.cosfoc.com/" />
@@ -46,10 +46,19 @@
       },
       {
         "@type": "VideoObject",
-        "name": "RokBot Launch Film (English)",
-        "description": "A 92-second daylight-studio launch film following one release day with RokBot across laptop and phone.",
-        "thumbnailUrl": "https://rokbot.cosfoc.com/img/intro-poster.png?v=0.1.25-studio2",
-        "contentUrl": "https://rokbot.cosfoc.com/media/rokbot-intro.mp4?v=0.1.25-studio2",
+        "name": "RokBot 2.0 Launch Film (English)",
+        "description": "An 84-second daylight-studio launch film showcasing RokBot 2.0 desktop Point & Ask, screen-aware voice calls, pin-to-edit dashboards, instant stop controls, and mobile sync.",
+        "thumbnailUrl": "https://rokbot.cosfoc.com/img/intro-poster.png?v=2.0-r3",
+        "contentUrl": "https://rokbot.cosfoc.com/media/rokbot-intro.mp4?v=2.0-r3",
+        "duration": "PT1M24S",
+        "inLanguage": "en"
+      },
+      {
+        "@type": "VideoObject",
+        "name": "RokBot 1.0 Intro Film (Original)",
+        "description": "A 92-second daylight-studio intro film following one release day: personal memory, group chat, live dashboards, voice transcripts, cloud computer, and mobile approval.",
+        "thumbnailUrl": "https://rokbot.cosfoc.com/img/intro-poster-v1.png?v=1.0",
+        "contentUrl": "https://rokbot.cosfoc.com/media/rokbot-intro-v1.mp4?v=1.0",
         "duration": "PT1M32S",
         "inLanguage": "en"
       }
@@ -103,15 +112,15 @@
         <div class="hero-copy">
           <div class="eyebrow">
             <span class="eyebrow-dot"></span>
-            <span id="heroVersionLabel">Desktop v0.1.22 · Host v0.1.13 · Android v0.1.61 · iOS v0.1.49</span>
+            <span id="heroVersionLabel">Desktop v0.1.31 · Host v0.1.24 · Android v0.1.67 · iOS v0.1.54</span>
           </div>
           <h1>Your Private Multi-Bot AI Workspace</h1>
           <p class="hero-lead">
-            Built natively from scratch across six platforms. Give every AI teammate its own persona, persistent Markdown memory, dedicated model route, and sandboxed Linux computer (<code>boxd</code>) — synced seamlessly across Web, macOS, Windows, Linux, iOS, and Android.
+            Built natively from scratch across six platforms with 4 flexible deployment modes and one-line <code>npx rokbot</code> setup. Featuring Point &amp; Chat with a floating desktop Bot, live screen-vision voice calls, sandboxed cloud computers with Shared Browser sync, Canvas pin annotations, and strict multi-tenant isolation.
           </p>
           <div class="hero-ctas">
             <a class="btn btn-primary" href="#downloads">Download Full Installers</a>
-            <a class="btn btn-secondary" href="#quickstart">Deploy with Docker</a>
+            <a class="btn btn-secondary" href="#quickstart">Deploy with npx / Docker</a>
             <a class="btn btn-secondary" href="https://github.com/hongfaqiu/rokbot" target="_blank" rel="noopener">GitHub Source</a>
           </div>
           <div class="hero-meta">
@@ -162,15 +171,18 @@
     <section class="section" id="showcase">
       <div class="container container-wide">
         <div class="section-head reveal">
-          <h2>Live @rokbot/web-ui · Desktop &amp; Mobile Side-by-Side</h2>
-          <p>Powered directly by the real <code>@rokbot/web-ui</code> React app and styles running in-memory in your browser. Message a Bot, approve sandboxed commands, open interactive Canvas, expand voice transcripts, or hot-swap models — both panes stay live-synced.</p>
+          <h2>Live @rokbot/web-ui · RokBot 2.0 Side-by-Side</h2>
+          <p>Powered directly by the real <code>@rokbot/web-ui</code> React app running in-memory in your browser. Try <strong>Canvas Pin Annotations</strong>, <strong>Point &amp; Ask</strong>, <strong>Screen-Aware CallBar</strong>, <strong>CUA Emergency Stop</strong>, and <strong>Visual Routines</strong> — Desktop and Mobile stay live-synced.</p>
         </div>
 
         <div class="live-demo-toolbar reveal" id="rokbotLiveDemoToolbar">
           <div class="live-demo-scenarios" role="tablist" aria-label="Interactive scenarios">
-            <button class="showcase-tab is-active" type="button" role="tab" aria-selected="true" data-demo-scenario="nova">Multi-Bot &amp; Canvas</button>
-            <button class="showcase-tab" type="button" role="tab" aria-selected="false" data-demo-scenario="atlas">Cloud PC &amp; Approval</button>
-            <button class="showcase-tab" type="button" role="tab" aria-selected="false" data-demo-scenario="echo">Voice &amp; Routing</button>
+            <button class="showcase-tab is-active" type="button" role="tab" aria-selected="true" data-demo-scenario="nova">Bots &amp; Canvas</button>
+            <button class="showcase-tab" type="button" role="tab" aria-selected="false" data-demo-scenario="nova" data-demo-action="canvas-annotate">Canvas Pins</button>
+            <button class="showcase-tab" type="button" role="tab" aria-selected="false" data-demo-scenario="nova" data-demo-action="point-and-ask">Point &amp; Ask</button>
+            <button class="showcase-tab" type="button" role="tab" aria-selected="false" data-demo-scenario="echo" data-demo-action="call-bar">Screen CallBar</button>
+            <button class="showcase-tab" type="button" role="tab" aria-selected="false" data-demo-scenario="atlas" data-demo-action="cua-stop">CUA &amp; Approval</button>
+            <button class="showcase-tab" type="button" role="tab" aria-selected="false" data-demo-scenario="nova" data-demo-action="routines">Routines</button>
             <button class="showcase-tab" type="button" role="tab" aria-selected="false" data-demo-scenario="forge" data-demo-mode-target="workbench">Workbench</button>
             <button class="showcase-tab" type="button" role="tab" aria-selected="false" data-demo-scenario="squad">Group Chat</button>
             <button class="live-demo-reset" type="button" id="demoResetBtn" title="Reset demo workspace">Reset</button>
@@ -193,8 +205,11 @@
                 <span class="device-dot y"></span>
                 <span class="device-dot g"></span>
               </div>
-              <div class="live-desktop-url">rokbot://workspace · Live Web UI v0.1.22</div>
-              <button type="button" class="live-bar-btn" id="demoToggleDetailBtn">Details</button>
+              <div class="live-desktop-url">rokbot://workspace · RokBot 2.0 Live Web UI</div>
+              <div class="live-bar-actions">
+                <button type="button" class="live-bar-btn" id="demoSettingsBtn">Settings 2.0</button>
+                <button type="button" class="live-bar-btn" id="demoToggleDetailBtn">Details</button>
+              </div>
             </div>
             <div class="live-iframe-wrap live-desktop-wrap">
               <div class="live-iframe-loader" aria-hidden="true"><span></span>Loading real desktop workspace…</div>
@@ -237,38 +252,53 @@
       <div class="container">
         <div class="section-head reveal">
           <h2>Engineered for Always-On Self-Hosting</h2>
-          <p>Powered by <code>@rokbot/host</code>, <code>box</code>, and pure native clients — zero legacy patch dependencies.</p>
+          <p>Powered by <code>@rokbot/host</code>, <code>box</code>, and pure native clients — zero legacy dependencies.</p>
         </div>
         <div class="bento-grid reveal">
           <article class="bento-card">
-            <div class="bento-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg></div>
-            <h3>Sandboxed Computers (<code>boxd</code>)</h3>
-            <p>Isolated Linux desktop containers with <code>rokbot-box/v1</code> exec &amp; window APIs, live noVNC preview, mouse/keyboard takeover, and forks.</p>
-          </article>
-          <article class="bento-card">
-            <div class="bento-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2v4M12 18v4M4.93 4.93l2.83 2.83M16.24 16.24l2.83 2.83M2 12h4M18 12h4"/></svg></div>
-            <h3>OAuth + Hot-Reload Routing</h3>
-            <p>Connect API keys or direct OAuth (OpenAI, Claude, Gemini, GitHub Copilot, Qwen). Switch models per bot without restarting Host.</p>
+            <div class="bento-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 8v8M8 12h8"/></svg></div>
+            <h3>Point &amp; Chat &amp; Floating Bot</h3>
+            <p>Click-through floating desktop Bot with 0-offset searchable menu. Press <code>Option + Space</code> to pick any region (including RokBot itself), press <code>Tab</code> to switch Bots, and use voice or zoom lightbox inline.</p>
           </article>
           <article class="bento-card">
             <div class="bento-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2M12 19v3"/></svg></div>
-            <h3>Realtime Voice &amp; Notes</h3>
-            <p>Low-latency VAD calls, inline voice-note transcript expansion and copy, continuous playback, and customizable TTS.</p>
+            <h3>Live Screen-Vision Voice &amp; CallBar</h3>
+            <p>Share your screen live during VAD calls. A click-through top CallBar preserves multi-turn transcripts, with in-call task cancellation, auto-redial, iOS hardware AEC, and streaming dictation.</p>
+          </article>
+          <article class="bento-card">
+            <div class="bento-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg></div>
+            <h3>Cloud Computers &amp; Shared Browser</h3>
+            <p>Isolated Linux desktops with LibreOffice and stealth Chromium, 8 concurrent Forks, noVNC takeover, Shared Browser local-to-cloud login sync, and Instabox 30-min idle auto-suspend.</p>
+          </article>
+          <article class="bento-card">
+            <div class="bento-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M13 2L3 14h7l-1 8 10-12h-7l1-8z"/></svg></div>
+            <h3>Native CUA v2 &amp; Floating Approvals</h3>
+            <p>Batched local GUI automation (<code>cua_batch</code>) with a live progress &amp; emergency stop card, paired with clean transparent click-through floating approval prompts.</p>
+          </article>
+          <article class="bento-card">
+            <div class="bento-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 4h16v12H4z"/><path d="M8 20h8M12 16v4"/></svg></div>
+            <h3>Canvas Annotations &amp; Floating Workbenches</h3>
+            <p>Pin/region/text Canvas feedback cards sent straight back to Bots, in-process VMPrint vector PDFs, optional Oasis zero-screenshot browsing, and detached Coding Workbench / <code>agy-remote</code> windows.</p>
+          </article>
+          <article class="bento-card">
+            <div class="bento-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2v4M12 18v4M4.93 4.93l2.83 2.83M16.24 16.24l2.83 2.83M2 12h4M18 12h4"/></svg></div>
+            <h3>OAuth 2.1 DCR &amp; 12 Fallbacks</h3>
+            <p>Mix API keys and OAuth 2.1 DCR logins with in-chat auth cards, per-bot hot-reload, up to 12 fallback tiers, adaptive decision model routing, and realtime token analytics.</p>
+          </article>
+          <article class="bento-card">
+            <div class="bento-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/></svg></div>
+            <h3>Visual Routines &amp; FTS5 Search</h3>
+            <p>7-mode visual scheduler across all 6 platforms (no raw Cron), cross-bot FTS5 search, <code>Cmd/Ctrl+L</code> quote composer, fuzzy Settings search, Webhook headers UI, and unlimited streaming uploads.</p>
           </article>
           <article class="bento-card">
             <div class="bento-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="7" y="2" width="10" height="20" rx="2"/><path d="M11 18h2"/></svg></div>
-            <h3>Mature Native Mobile Apps</h3>
-            <p>Crafted SwiftUI &amp; Jetpack Compose apps with haptics, fluid gestures, cache-backed gallery lightbox, batch save, and fast background sync.</p>
+            <h3>Six Native Apps &amp; Multi-Tenant Privacy</h3>
+            <p>SwiftUI &amp; Compose apps with 38 locales, fast background reconnect, and mobile video pinch-to-zoom — backed by strict data-plane / control-plane multi-tenant isolation.</p>
           </article>
           <article class="bento-card">
             <div class="bento-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg></div>
-            <h3>Built-in Tailcat Traversal</h3>
-            <p>Reach your private Host and local AGY Remote ports from anywhere without public port forwarding or complex VPN setup.</p>
-          </article>
-          <article class="bento-card">
-            <div class="bento-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg></div>
-            <h3>RBDELTA1 Delta OTA</h3>
-            <p>Dual distribution via Cloudflare R2 CDN and GitHub Releases keeps desktop and Android clients updated in just megabytes.</p>
+            <h3>Tailcat P2P &amp; <code>RBDELTA1</code> Delta OTA</h3>
+            <p>Encrypted QR-paired remote access without port forwarding. Dual Cloudflare R2 &amp; GitHub Releases delivery with delta updates across Desktop (incl. Linux AppImage/deb) and Android.</p>
           </article>
         </div>
       </div>
@@ -277,20 +307,49 @@
     <section class="section" id="video">
       <div class="container">
         <div class="section-head reveal">
-          <h2>1080p Launch Film</h2>
-          <p>Follow one release day from morning kickoff to 3:00 PM launch across laptop and phone.</p>
+          <h2>1080p Launch Films</h2>
+          <p>Watch the 2.0 film for the latest desktop interactions, or the original 1.0 film for the core workflow.</p>
         </div>
-        <div class="video-box reveal" id="videoBox">
-          <img src="/img/intro-poster.png?v=0.1.25-studio2" alt="Watch the RokBot Launch Film" />
-          <button class="video-play-btn" id="videoPlayBtn" type="button"
-            data-video-src="/media/rokbot-intro.mp4?v=0.1.25-studio2"
-            data-video-poster="/img/intro-poster.png?v=0.1.25-studio2"
-            aria-label="Play launch film">
-            <span class="play-circle">
-              <svg width="26" height="26" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>
-            </span>
-            <span class="play-label">Play Launch Film (1:32)</span>
-          </button>
+        <div class="video-grid reveal">
+          <article class="video-card">
+            <div class="video-card-head">
+              <span class="video-tag">2.0 New</span>
+              <h3>RokBot 2.0 Launch Film (1:24)</h3>
+              <p>Desktop Point &amp; Ask, screen-aware voice calls, pin-to-edit dashboards, instant stop, and mobile sync.</p>
+            </div>
+            <div class="video-box" id="videoBox">
+              <img src="/img/intro-poster.png?v=2.0-r3" alt="Watch the RokBot 2.0 Launch Film" />
+              <button class="video-play-btn" id="videoPlayBtn" type="button"
+                data-video-src="/media/rokbot-intro.mp4?v=2.0-r3"
+                data-video-poster="/img/intro-poster.png?v=2.0-r3"
+                aria-label="Play RokBot 2.0 launch film">
+                <span class="play-circle">
+                  <svg width="24" height="24" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>
+                </span>
+                <span class="play-label">Play 2.0 Film (1:24)</span>
+              </button>
+            </div>
+          </article>
+
+          <article class="video-card">
+            <div class="video-card-head">
+              <span class="video-tag is-muted">1.0 Intro</span>
+              <h3>RokBot Original Intro Film (1:32)</h3>
+              <p>Follow one release day: personal memory, group chat, live dashboards, voice transcripts, cloud computer, and mobile approval.</p>
+            </div>
+            <div class="video-box" id="videoBoxV1">
+              <img src="/img/intro-poster-v1.png?v=1.0" alt="Watch the RokBot 1.0 Original Intro Film" />
+              <button class="video-play-btn" id="videoPlayBtnV1" type="button"
+                data-video-src="/media/rokbot-intro-v1.mp4?v=1.0"
+                data-video-poster="/img/intro-poster-v1.png?v=1.0"
+                aria-label="Play RokBot 1.0 intro film">
+                <span class="play-circle">
+                  <svg width="24" height="24" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>
+                </span>
+                <span class="play-label">Play 1.0 Intro (1:32)</span>
+              </button>
+            </div>
+          </article>
         </div>
       </div>
     </section>
@@ -306,12 +365,12 @@
             <span class="dl-badge">Recommended</span>
             <div class="dl-top">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M2 20h20"/></svg>
-              <div><h3>macOS</h3><div class="dl-ver" data-dl-ver="mac">v0.1.22 · Apple Silicon · 125.2 MB</div></div>
+              <div><h3>macOS</h3><div class="dl-ver" data-dl-ver="mac">v0.1.31 · Apple Silicon · 131.1 MB</div></div>
             </div>
-            <p class="dl-desc">Signed &amp; notarized Retina DMG and ZIP with built-in Tailcat and delta auto-updates.</p>
+            <p class="dl-desc">Signed &amp; notarized Retina DMG and ZIP (Intel x64 DMG also on GitHub Releases) with built-in Tailcat and delta auto-updates.</p>
             <div class="dl-actions">
-              <a class="btn btn-primary btn-sm" data-dl-link="mac" href="https://updates.rokbot.cosfoc.com/releases/mac/v0.1.22/RokBot-mac-arm64-v0.1.22-signed.dmg">Download DMG</a>
-              <a class="btn btn-secondary btn-sm" data-dl-link="mac-zip" href="https://updates.rokbot.cosfoc.com/releases/mac/v0.1.22/RokBot-mac-arm64-v0.1.22-signed.zip">Download ZIP</a>
+              <a class="btn btn-primary btn-sm" data-dl-link="mac" href="https://updates.rokbot.cosfoc.com/releases/mac/v0.1.31/RokBot-mac-arm64-v0.1.31-signed.dmg">Download DMG</a>
+              <a class="btn btn-secondary btn-sm" data-dl-link="mac-zip" href="https://updates.rokbot.cosfoc.com/releases/mac/v0.1.31/RokBot-mac-arm64-v0.1.31-signed.zip">Download ZIP</a>
             </div>
           </article>
 
@@ -319,12 +378,12 @@
             <span class="dl-badge">Recommended</span>
             <div class="dl-top">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="3" width="8" height="8" rx="1"/><rect x="13" y="3" width="8" height="8" rx="1"/><rect x="3" y="13" width="8" height="8" rx="1"/><rect x="13" y="13" width="8" height="8" rx="1"/></svg>
-              <div><h3>Windows x64</h3><div class="dl-ver" data-dl-ver="win">v0.1.22 · NSIS + ZIP · 120.5 MB</div></div>
+              <div><h3>Windows x64</h3><div class="dl-ver" data-dl-ver="win">v0.1.31 · NSIS + ZIP · 120.5 MB</div></div>
             </div>
             <p class="dl-desc">Custom NSIS setup wizard and portable ZIP with silent zero-console delta auto-updates.</p>
             <div class="dl-actions">
-              <a class="btn btn-primary btn-sm" data-dl-link="win" href="https://updates.rokbot.cosfoc.com/releases/win/v0.1.22/RokBot-win-x64-v0.1.22-setup.exe">Download Setup</a>
-              <a class="btn btn-secondary btn-sm" data-dl-link="win-zip" href="https://updates.rokbot.cosfoc.com/releases/win/v0.1.22/RokBot-win-x64-v0.1.22.zip">Portable ZIP</a>
+              <a class="btn btn-primary btn-sm" data-dl-link="win" href="https://updates.rokbot.cosfoc.com/releases/win/v0.1.31/RokBot-win-x64-v0.1.31-setup.exe">Download Setup</a>
+              <a class="btn btn-secondary btn-sm" data-dl-link="win-zip" href="https://updates.rokbot.cosfoc.com/releases/win/v0.1.31/RokBot-win-x64-v0.1.31.zip">Portable ZIP</a>
             </div>
           </article>
 
@@ -332,16 +391,16 @@
             <span class="dl-badge">Recommended</span>
             <div class="dl-top">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9l3 3-3 3M13 15h4"/></svg>
-              <div><h3>Linux</h3><div class="dl-ver" data-dl-ver="linux">v0.1.22 · x64 / arm64</div></div>
+              <div><h3>Linux</h3><div class="dl-ver" data-dl-ver="linux">v0.1.31 · x64 / arm64</div></div>
             </div>
-            <p class="dl-desc">Complete AppImage and Debian <code>.deb</code> installers for x64 and arm64.</p>
+            <p class="dl-desc">Complete AppImage and Debian <code>.deb</code> installers for x64 and arm64 with in-app auto-update.</p>
             <div class="dl-actions">
-              <a class="btn btn-primary btn-sm" data-dl-link="linux" href="https://updates.rokbot.cosfoc.com/releases/linux/v0.1.22/RokBot-linux-x64-v0.1.22.AppImage">AppImage (x64)</a>
-              <a class="btn btn-secondary btn-sm" data-dl-link="linux-deb" href="https://updates.rokbot.cosfoc.com/releases/linux/v0.1.22/RokBot-linux-x64-v0.1.22.deb">DEB (x64)</a>
+              <a class="btn btn-primary btn-sm" data-dl-link="linux" href="https://updates.rokbot.cosfoc.com/releases/linux/v0.1.31/RokBot-linux-x64-v0.1.31.AppImage">AppImage (x64)</a>
+              <a class="btn btn-secondary btn-sm" data-dl-link="linux-deb" href="https://updates.rokbot.cosfoc.com/releases/linux/v0.1.31/RokBot-linux-x64-v0.1.31.deb">DEB (x64)</a>
             </div>
             <div class="dl-sub-links">
-              <a data-dl-link="linux-arm64" href="https://updates.rokbot.cosfoc.com/releases/linux/v0.1.22/RokBot-linux-arm64-v0.1.22.AppImage">AppImage (arm64)</a>
-              <a data-dl-link="linux-arm64-deb" href="https://updates.rokbot.cosfoc.com/releases/linux/v0.1.22/RokBot-linux-arm64-v0.1.22.deb">DEB (arm64)</a>
+              <a data-dl-link="linux-arm64" href="https://updates.rokbot.cosfoc.com/releases/linux/v0.1.31/RokBot-linux-arm64-v0.1.31.AppImage">AppImage (arm64)</a>
+              <a data-dl-link="linux-arm64-deb" href="https://updates.rokbot.cosfoc.com/releases/linux/v0.1.31/RokBot-linux-arm64-v0.1.31.deb">DEB (arm64)</a>
             </div>
           </article>
 
@@ -349,11 +408,11 @@
             <span class="dl-badge">Recommended</span>
             <div class="dl-top">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="6" y="3" width="12" height="18" rx="2"/><path d="M10 18h4"/></svg>
-              <div><h3>Android</h3><div class="dl-ver" data-dl-ver="android">v0.1.61 · 19.5 MB</div></div>
+              <div><h3>Android</h3><div class="dl-ver" data-dl-ver="android">v0.1.67 · 19.6 MB</div></div>
             </div>
             <p class="dl-desc">Native Kotlin + Jetpack Compose app with in-place upgrades and <span data-delta-badge="android">RBDELTA1 OTA</span>.</p>
             <div class="dl-actions">
-              <a class="btn btn-primary btn-sm" data-dl-link="android" href="https://updates.rokbot.cosfoc.com/releases/android/v0.1.61/RokBot-android-v0.1.61-release-signed.apk">Download APK</a>
+              <a class="btn btn-primary btn-sm" data-dl-link="android" href="https://updates.rokbot.cosfoc.com/releases/android/v0.1.67/RokBot-android-v0.1.67-release-signed.apk">Download APK</a>
               <a class="btn btn-secondary btn-sm" href="https://github.com/hongfaqiu/rokbot/releases/latest" target="_blank" rel="noopener">GitHub Releases</a>
             </div>
           </article>
@@ -362,27 +421,27 @@
             <span class="dl-badge">Recommended</span>
             <div class="dl-top">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="7" y="2" width="10" height="20" rx="2.5"/><path d="M11 18h2"/></svg>
-              <div><h3>iOS</h3><div class="dl-ver" data-dl-ver="ios">v0.1.49 · 9.1 MB</div></div>
+              <div><h3>iOS</h3><div class="dl-ver" data-dl-ver="ios">v0.1.54 · 9.4 MB</div></div>
             </div>
-            <span class="dl-status-pill is-online">TestFlight Beta Live</span>
-            <p class="dl-desc">Native SwiftUI app (<code>dev.rokbot.app</code>). Join the official <strong>TestFlight</strong> public beta for one-tap install and automatic updates, or download the signed IPA directly for AltStore, Sideloadly, or your Apple Developer Team.</p>
+            <span class="dl-status-pill is-testflight">TestFlight Beta (In Review)</span>
+            <p class="dl-desc">Native SwiftUI app (<code>dev.rokbot.app</code>). TestFlight beta is awaiting Apple review. Use Safari <strong>Add to Home Screen</strong> now, or sideload the signed IPA via TrollStore, SideStore, AltStore, or Sideloadly.</p>
             <div class="dl-actions">
-              <a class="btn btn-primary btn-sm" href="https://testflight.apple.com/join/fkxkCeAz" target="_blank" rel="noopener">Join TestFlight Beta</a>
-              <a class="btn btn-secondary btn-sm" data-dl-link="ios" href="https://updates.rokbot.cosfoc.com/releases/ios/v0.1.49/RokBot-ios-v0.1.49-signed.ipa">Download Signed IPA</a>
+              <a class="btn btn-primary btn-sm" href="https://testflight.apple.com/join/fkxkCeAz" target="_blank" rel="noopener">TestFlight Invite</a>
+              <a class="btn btn-secondary btn-sm" data-dl-link="ios" href="https://updates.rokbot.cosfoc.com/releases/ios/v0.1.54/RokBot-ios-v0.1.54-signed.ipa">Download Signed IPA</a>
             </div>
           </article>
 
           <article class="dl-card" data-dl-card="host">
             <div class="dl-top">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="2" y="3" width="20" height="8" rx="2"/><rect x="2" y="13" width="20" height="8" rx="2"/><path d="M6 7h.01M6 17h.01"/></svg>
-              <div><h3>Host &amp; Web UI</h3><div class="dl-ver" data-dl-ver="host">v0.1.13 · Node ≥ 22 · 5.8 MB</div></div>
+              <div><h3>Host &amp; Web UI</h3><div class="dl-ver" data-dl-ver="host">v0.1.24 · Node ≥ 24 · 6.0 MB</div></div>
             </div>
             <span class="dl-status-pill is-online">Online · Includes Web UI</span>
-            <p class="dl-desc">Standalone self-developed <code>@rokbot/host</code> server (bundled with Web UI), one-line install script, and standalone Web UI archive.</p>
+            <p class="dl-desc">Standalone self-developed <code>@rokbot/host</code> server (bundled with Web UI), supporting 4 deployment modes and a one-line install script.</p>
             <div class="dl-actions">
-              <a class="btn btn-primary btn-sm" data-dl-link="host" href="https://updates.rokbot.cosfoc.com/releases/host/v0.1.13/rokbot-host-v0.1.13.tar.gz">Download Host</a>
+              <a class="btn btn-primary btn-sm" data-dl-link="host" href="https://updates.rokbot.cosfoc.com/releases/host/v0.1.24/rokbot-host-v0.1.24.tar.gz">Download Host</a>
               <a class="btn btn-secondary btn-sm" data-dl-link="host-script" href="https://updates.rokbot.cosfoc.com/install-host.sh">Install Script</a>
-              <a class="btn btn-secondary btn-sm" data-dl-link="web" href="https://updates.rokbot.cosfoc.com/releases/web/v0.1.22/rokbot-web-v0.1.22.tar.gz">Web UI</a>
+              <a class="btn btn-secondary btn-sm" data-dl-link="web" href="https://updates.rokbot.cosfoc.com/releases/web/v0.1.31/rokbot-web-v0.1.31.tar.gz">Web UI</a>
             </div>
           </article>
         </div>
@@ -428,6 +487,18 @@
             <img src="/img/en/plugins-marketplace.webp?v=0.1.22" alt="Plugin Marketplace" loading="lazy" />
             <figcaption class="gallery-cap">Plugin Marketplace</figcaption>
           </figure>
+          <figure class="gallery-item is-contain" data-zoom data-caption="Point &amp; Chat — captured screen region thumbnail &amp; searchable Bot picker">
+            <img src="/img/en/spotlight-quick-ask.png?v=0.1.31" alt="Point &amp; Chat with Searchable Bot Picker" loading="lazy" />
+            <figcaption class="gallery-cap">Point &amp; Chat &amp; Bot Search</figcaption>
+          </figure>
+          <figure class="gallery-item is-contain" data-zoom data-caption="Click-Through Voice CallBar — live screen vision with preserved multi-turn transcript">
+            <img src="/img/en/callbar-live-vision.png?v=0.1.31" alt="Live Screen-Vision CallBar" loading="lazy" />
+            <figcaption class="gallery-cap">Live Screen-Vision CallBar</figcaption>
+          </figure>
+          <figure class="gallery-item is-contain" data-zoom data-caption="Desktop Quick Access — dedicated top-level settings for shortcuts, auto Screen Pick &amp; floating Bot">
+            <img src="/img/en/desktop-quick-access.png?v=0.1.31" alt="Desktop Quick Access Settings" loading="lazy" />
+            <figcaption class="gallery-cap">Desktop Quick Access Settings</figcaption>
+          </figure>
         </div>
       </div>
     </section>
@@ -435,10 +506,54 @@
     <section class="section section-alt" id="quickstart">
       <div class="container">
         <div class="section-head reveal">
-          <h2>Launch Your Private Host in Minutes</h2>
-          <p>Start Host + <code>boxd</code> with Docker Compose, or run from source with Node.js ≥ 24.</p>
+          <h2>4 Flexible Deployment Modes · One-Line Setup</h2>
+          <p>Cleanly decoupled control plane and execution backend — scale from a 1C/512M VPS to full Linux desktop sandboxes.</p>
         </div>
+        <div class="deploy-modes-grid reveal">
+          <div class="deploy-mode-card">
+            <div class="deploy-mode-top">
+              <span class="deploy-mode-name">Container <code>local</code></span>
+              <span class="dl-status-pill is-online">Default</span>
+            </div>
+            <div class="deploy-mode-spec">2C / 4G+ · rec 4C / 8G+</div>
+            <div class="deploy-mode-desc">Host + isolated Linux desktop (Chromium, LibreOffice, noVNC, 8 Forks).</div>
+          </div>
+          <div class="deploy-mode-card">
+            <div class="deploy-mode-top">
+              <span class="deploy-mode-name">Host <code>host</code></span>
+              <span class="dl-status-pill is-testflight">No Docker</span>
+            </div>
+            <div class="deploy-mode-spec">1C / 512M–1G+</div>
+            <div class="deploy-mode-desc">Runs host toolchains directly — ideal for Mac mini or spare laptops.</div>
+          </div>
+          <div class="deploy-mode-card">
+            <div class="deploy-mode-top">
+              <span class="deploy-mode-name">Remote <code>remote</code></span>
+              <span class="dl-status-pill is-testflight">Elastic</span>
+            </div>
+            <div class="deploy-mode-spec">Host 1C / 512M + Remote Box</div>
+            <div class="deploy-mode-desc">Dispatches remote <code>boxd</code> / Instabox over Tailcat (30-min idle auto-suspend).</div>
+          </div>
+          <div class="deploy-mode-card">
+            <div class="deploy-mode-top">
+              <span class="deploy-mode-name">No-Box <code>none</code></span>
+              <span class="dl-status-pill is-online">Ultra-Light</span>
+            </div>
+            <div class="deploy-mode-spec">1C / 512M · rec 1C / 1G</div>
+            <div class="deploy-mode-desc">Pure chat, realtime voice, Canvas &amp; in-process VMPrint vector PDF.</div>
+          </div>
+        </div>
+        <p class="deploy-mode-note reveal">Bot prompts and exposed toolsets adapt dynamically in real time when switching modes or migrating from a legacy Host.</p>
         <div class="qs-grid reveal">
+          <div class="code-card">
+            <div class="code-head">
+              <span>Zero-Clone npx rokbot TUI (Recommended)</span>
+              <button class="copy-btn" type="button" data-copy-target="#codeNpx">Copy</button>
+            </div>
+            <pre><code id="codeNpx">npx rokbot                                               # Interactive TUI
+npx rokbot init --mode native --box-mode host --start    # No Docker
+npx rokbot init --mode native --box-mode none --start    # 1C/512M No-Box</code></pre>
+          </div>
           <div class="code-card">
             <div class="code-head">
               <span>Docker Compose (Host + boxd)</span>
@@ -447,17 +562,6 @@
             <pre><code id="codeDocker">git clone https://github.com/hongfaqiu/rokbot.git
 cd rokbot/box
 docker compose up -d --build</code></pre>
-          </div>
-          <div class="code-card">
-            <div class="code-head">
-              <span>Local Build (Node ≥ 24 · pnpm ≥ 12)</span>
-              <button class="copy-btn" type="button" data-copy-target="#codeDev">Copy</button>
-            </div>
-            <pre><code id="codeDev">pnpm install
-pnpm --filter @rokbot/protocol build
-pnpm --filter @rokbot/host build
-pnpm --filter @rokbot/web-ui build
-pnpm --filter @rokbot/desktop build</code></pre>
           </div>
         </div>
         <div class="endpoints-row reveal">
@@ -486,12 +590,14 @@ pnpm --filter @rokbot/desktop build</code></pre>
               </tr>
             </thead>
             <tbody>
-              <tr><td>Hosting &amp; Data Control</td><td class="col-rok">Self-hosted (local / Docker / VPS)</td><td>Hosted SaaS only</td><td>Self-host or Cloud</td><td>Self-host or Cloud</td></tr>
-              <tr><td>Multi-Bot &amp; Memory</td><td class="col-rok">Roles, rooms &amp; Markdown memory</td><td>Yes</td><td>Yes</td><td>Yes</td></tr>
-              <tr><td>Sandboxed Computers</td><td class="col-rok">boxd + GUI + noVNC takeover</td><td>Cloud VMs</td><td>Docker / E2B / Daytona</td><td>Browser &amp; Shell</td></tr>
+              <tr><td>Hosting &amp; Data Control</td><td class="col-rok">Self-hosted (4 modes · <code>npx rokbot</code>)</td><td>Hosted SaaS only</td><td>Self-host or Cloud</td><td>Self-host or Cloud</td></tr>
+              <tr><td>Point &amp; Chat / Live Vision</td><td class="col-rok">Point &amp; Chat, Floating Bot, CallBar &amp; Shared Browser</td><td>Point &amp; Chat &amp; CallBar</td><td>Web / Desktop</td><td>Desktop chat</td></tr>
+              <tr><td>Multi-Bot &amp; Memory</td><td class="col-rok">Roles, rooms, Markdown &amp; FTS5 search</td><td>Yes</td><td>Yes</td><td>Yes</td></tr>
+              <tr><td>Sandboxed Computers &amp; CUA</td><td class="col-rok">boxd + GUI + noVNC + <code>cua_batch</code> stop card</td><td>Cloud VMs</td><td>Docker / E2B / Daytona</td><td>Browser &amp; Shell</td></tr>
+              <tr><td>Canvas, PDF &amp; Routines</td><td class="col-rok">Pin annotations, VMPrint PDF &amp; 7-mode visual routines</td><td>Limited Canvas / cloud export</td><td>Artifacts / MD export</td><td>GenUI</td></tr>
               <tr><td>Mobile App Maturity</td><td class="col-rok">Mature SwiftUI &amp; Compose parity</td><td>Polished native</td><td>Early / rough</td><td>Early / rough</td></tr>
-              <tr><td>Models &amp; OAuth</td><td class="col-rok">API keys + OAuth hot-reload</td><td>Closed (xAI only)</td><td>BYOM (API keys)</td><td>BYOM + AG-UI</td></tr>
-              <tr><td>Built-in NAT Traversal</td><td class="col-rok">Integrated Tailcat</td><td>N/A</td><td>User / Cloud</td><td>User / Cloud</td></tr>
+              <tr><td>Models &amp; OAuth</td><td class="col-rok">API keys + OAuth 2.1 hot-reload + 12 fallbacks</td><td>Closed (xAI only)</td><td>BYOM (API keys)</td><td>BYOM + AG-UI</td></tr>
+              <tr><td>Multi-Tenant &amp; Traversal</td><td class="col-rok">Strict data isolation + built-in Tailcat</td><td>Cloud SaaS</td><td>User / Cloud</td><td>User / Cloud</td></tr>
               <tr><td>Delta OTA Updates</td><td class="col-rok">RBDELTA1 + Cloudflare R2 CDN</td><td>Vendor managed</td><td>Standard</td><td>Standard</td></tr>
               <tr><td>License</td><td class="col-rok">AGPL-3.0-or-later + No Claude</td><td>Proprietary</td><td>Apache-2.0</td><td>MIT (core)</td></tr>
             </tbody>
@@ -507,16 +613,20 @@ pnpm --filter @rokbot/desktop build</code></pre>
         </div>
         <div class="faq-list reveal">
           <details class="faq-item" open>
+            <summary>Can RokBot run on a low-spec VPS? Which deployment mode should I pick?</summary>
+            <p>Yes. On a <code>1C/512M</code> VPS, choose <code>none</code> (pure chat, realtime voice, Canvas &amp; VMPrint vector PDF stay available) or <code>host</code> (Docker-free direct host tools). Pick <code>local</code> (<code>2C/4G+</code>) for a full Linux desktop sandbox, or <code>remote</code> to attach remote <code>boxd</code> / Instabox nodes (30-min idle auto-suspend). Prompts and toolsets adapt dynamically when switching modes.</p>
+          </details>
+          <details class="faq-item">
             <summary>What changed in the new native RokBot?</summary>
-            <p>All legacy patching code is removed. RokBot is now built cleanly from <code>@rokbot/protocol</code>, <code>@rokbot/host</code>, <code>box</code>, <code>@rokbot/web-ui</code>, <code>@rokbot/desktop</code>, <code>android</code>, and <code>ios</code>, allowing complete installers to be published directly to GitHub Releases and Cloudflare R2 CDN.</p>
+            <p>All legacy code is removed. RokBot is now built cleanly from <code>@rokbot/protocol</code>, <code>@rokbot/host</code>, <code>box</code>, <code>@rokbot/web-ui</code>, <code>@rokbot/desktop</code>, <code>android</code>, and <code>ios</code>, allowing complete installers to be published directly to GitHub Releases and Cloudflare R2 CDN.</p>
           </details>
           <details class="faq-item">
             <summary>How do I connect remotely without opening ports?</summary>
             <p>Desktop, Android, and iOS clients include built-in Tailcat encrypted networking enabled by default, allowing direct access to your private Host and auto-discovered AGY Remote sessions across NATs.</p>
           </details>
           <details class="faq-item">
-            <summary>How do I join the iOS TestFlight beta?</summary>
-            <p>Open the <a href="https://testflight.apple.com/join/fkxkCeAz" target="_blank" rel="noopener">TestFlight Public Beta invite link</a> (<code>dev.rokbot.app</code>) to install RokBot on iPhone or iPad with automatic beta updates. You can also sideload the signed IPA directly using AltStore, Sideloadly, or your Apple Developer Team.</p>
+            <summary>How do I install RokBot on iPhone / iPad right now?</summary>
+            <p>The <a href="https://testflight.apple.com/join/fkxkCeAz" target="_blank" rel="noopener">TestFlight Public Beta</a> (<code>dev.rokbot.app</code>) has been submitted and is awaiting Apple review (<code>Waiting for Review</code>). Right now you can open your self-hosted Web UI in Safari and tap <strong>Share → Add to Home Screen</strong>, or sideload the signed IPA via TrollStore, SideStore, AltStore, or Sideloadly.</p>
           </details>
           <details class="faq-item">
             <summary>What license does RokBot use?</summary>

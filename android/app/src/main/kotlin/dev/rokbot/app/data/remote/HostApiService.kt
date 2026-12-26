@@ -2889,6 +2889,26 @@ class HostApiService(
     }
 
     suspend fun getCuaDriverStatus(): CuaDriverStatus {
+        val compRaw = runCatching { getRaw("/local/computers") }.getOrNull()
+        val compObj = compRaw?.let { runCatching { json.parseToJsonElement(it).jsonObject }.getOrNull() }
+        if (compObj != null && (compObj.containsKey("computerControlEnabled") || compObj.containsKey("cuaPluginEnabled"))) {
+            val enabled = compObj["computerControlEnabled"]?.boolVal ?: compObj["cuaPluginEnabled"]?.boolVal ?: true
+            val list = compObj["computers"] as? JsonArray
+            val first = list?.firstOrNull { (it as? JsonObject)?.get("connected")?.boolVal == true } as? JsonObject
+                ?: list?.firstOrNull() as? JsonObject
+            val mName = first?.get("label")?.str ?: first?.get("hostname")?.str ?: "Desktop"
+            val anyConnected = list?.any { (it as? JsonObject)?.get("connected")?.boolVal == true } ?: false
+            return CuaDriverStatus(
+                available = true,
+                installed = true,
+                enabled = enabled,
+                connected = anyConnected,
+                version = "2.0.0",
+                machineName = mName,
+                capabilities = listOf("cua", "cua-v2", "screen", "input", "accessibility"),
+                permissionMode = "ask"
+            )
+        }
         val raw = runCatching { getRaw("/local/plugins") }.getOrNull() ?: return CuaDriverStatus()
         val elem = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull() ?: return CuaDriverStatus()
         val machines = elem["machines"] as? JsonArray ?: return CuaDriverStatus()
@@ -2919,6 +2939,10 @@ class HostApiService(
 
     suspend fun toggleCuaDriver(enabled: Boolean): Boolean {
         return runCatching {
+            patchJsonRaw("/local/computers/cua/settings", buildJsonObject {
+                put("enabled", enabled)
+            })
+        }.isSuccess || runCatching {
             postJsonRaw("/local/plugins/marketplace/toggle", buildJsonObject {
                 put("pluginId", "cua-driver")
                 put("enabled", enabled)
@@ -2926,6 +2950,30 @@ class HostApiService(
         }.isSuccess || runCatching {
             postJsonRaw("/local/plugins/marketplace/install", buildJsonObject {
                 put("pluginId", "cua-driver")
+            })
+        }.isSuccess
+    }
+
+    suspend fun updateComputerCuaEnabled(computerId: String, enabled: Boolean): Boolean {
+        return runCatching {
+            patchJsonRaw("/local/computers/${encodeSegment(computerId)}", buildJsonObject {
+                put("cuaEnabled", enabled)
+            })
+        }.isSuccess
+    }
+
+    suspend fun emergencyStopComputer(computerId: String, reason: String = "android"): Boolean {
+        return runCatching {
+            postJsonRaw("/local/computers/${encodeSegment(computerId)}/cua/stop", buildJsonObject {
+                put("reason", reason)
+            })
+        }.isSuccess
+    }
+
+    suspend fun testComputerObserve(computerId: String): Boolean {
+        return runCatching {
+            postJsonRaw("/local/computers/${encodeSegment(computerId)}/cua", buildJsonObject {
+                put("action", "computer_observe")
             })
         }.isSuccess
     }
@@ -4021,6 +4069,9 @@ class HostApiService(
 
     private suspend fun postJsonRaw(path: String, body: JsonObject, timeoutSeconds: Long = 30L): String =
         requestRaw("POST", path, body.toString(), timeoutSeconds)
+
+    private suspend fun patchJsonRaw(path: String, body: JsonObject, timeoutSeconds: Long = 30L): String =
+        requestRaw("PATCH", path, body.toString(), timeoutSeconds)
 
     private suspend inline fun <reified T> putJson(path: String, body: JsonObject): T {
         val raw = requestRaw("PUT", path, body.toString(), 30L)

@@ -34,6 +34,8 @@ export function rememberConsumedApproval(set: Set<string>, approvalId: string): 
 export const MUTATING_CUA_ACTIONS: ReadonlySet<string> = new Set([
   'cua_mouse_move',
   'cua_click',
+  'cua_double_click',
+  'cua_right_click',
   'cua_drag',
   'cua_scroll',
   'cua_type_text',
@@ -42,6 +44,10 @@ export const MUTATING_CUA_ACTIONS: ReadonlySet<string> = new Set([
   'cua_focus_window',
   'cua_clipboard_write',
   'cua_local_exec',
+  'cua_batch',
+  'cua_act',
+  'computer_act',
+  'cua_ax_press',
 ]);
 
 export class LocalToolDeniedError extends Error {

@@ -5,6 +5,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WebSocket } from 'ws';
 import { VoiceCallReceiptTranscriptEntrySchema } from '@rokbot/protocol';
 import { createHostServer, type HostServer } from '../src/server/app.js';
+import { synthesizeSpeechDirect, transcribeAudioDirect } from '../src/server/external-services.js';
+import { resolveAllowedCorsOrigin } from '../src/util/http.js';
 
 describe('Voice Call Receipt Deduplication & Session CallId Consistency', () => {
   let tmpDir: string;
@@ -327,5 +329,120 @@ describe('Voice Call Receipt Deduplication & Session CallId Consistency', () => 
     expect(rMember.status).toBe(200);
     expect(rMember.body.deduplicated).toBe(false);
     expect(getVoiceReceipts(memberBot.id)).toHaveLength(1);
+  });
+
+  it('allows rokbot-app:// origin and replaces stale active voice socket cleanly without 409 deadlock', async () => {
+    const fakeReq = {
+      headers: { origin: 'rokbot-app://app', host: 'prokbot.cosfoc.com' },
+    } as any;
+    expect(resolveAllowedCorsOrigin(fakeReq)).toBe('rokbot-app://app');
+
+    const bot = (await call('createAgent', { name: 'ReconnectBot' })).body.agent;
+    const sess1 = await createVoiceSession(bot.id);
+    const ws1 = new WebSocket(sess1.websocketUrl, [`xai-client-secret.${sess1.clientSecret}`]);
+    await new Promise<void>((resolve, reject) => {
+      ws1.once('open', () => resolve());
+      ws1.once('error', reject);
+    });
+
+    const closed1 = new Promise<number>((resolve) => {
+      ws1.once('close', (code) => resolve(code));
+    });
+
+    const sess2 = await createVoiceSession(bot.id);
+    const ws2 = new WebSocket(sess2.websocketUrl, [`xai-client-secret.${sess2.clientSecret}`]);
+    await new Promise<void>((resolve, reject) => {
+      ws2.once('open', () => resolve());
+      ws2.once('error', reject);
+    });
+
+    const closeCode1 = await closed1;
+    expect(closeCode1).toBe(1012);
+    ws2.close(1000, 'done');
+  });
+
+  it('guards Fish Audio against legacy voice names, retries default reference_id on 400 Reference not found, and diagnoses URL-as-API-key STT errors', async () => {
+    const defaultRef = '7f92f8afb8ec43bf81429cc1c9199cb1';
+    const fishCfg = {
+      version: 1,
+      enabled: true,
+      tts: {
+        enabled: true,
+        provider: 'fish',
+        endpoint: 'https://api.fish.audio/v1/tts',
+        model: 's3-pro-free',
+        apiKey: 'sk-fish-test',
+        referenceId: defaultRef,
+      },
+      selection: {
+        enabled: true,
+        candidates: [{ id: defaultRef, name: 'AD学姐', provider: 'fish', referenceId: defaultRef, voice: defaultRef }],
+      },
+    };
+
+    const sentRefs: Array<string | undefined> = [];
+    const okFetch = vi.fn(async (_url: string, init?: RequestInit) => {
+      const payload = JSON.parse(String(init?.body ?? '{}')) as { reference_id?: string };
+      sentRefs.push(payload.reference_id);
+      return new Response(new Uint8Array([0xff, 0xfb, 0x90, 0x00, 0x01]), {
+        status: 200,
+        headers: { 'Content-Type': 'audio/mpeg' },
+      });
+    });
+
+    const legacyRes = await synthesizeSpeechDirect(fishCfg, {
+      text: '你好',
+      voice: 'castor',
+      fetchImpl: okFetch as any,
+    });
+    expect(legacyRes.ok).toBe(true);
+    expect(sentRefs).toEqual([defaultRef]);
+
+    const staleRef = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+    const retryRefs: Array<string | undefined> = [];
+    const retryFetch = vi.fn(async (_url: string, init?: RequestInit) => {
+      const payload = JSON.parse(String(init?.body ?? '{}')) as { reference_id?: string };
+      retryRefs.push(payload.reference_id);
+      if (retryRefs.length === 1) {
+        return new Response(JSON.stringify({ message: 'Reference not found', status: 400 }), {
+          status: 400,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(new Uint8Array([0xff, 0xfb, 0x90, 0x00, 0x02]), {
+        status: 200,
+        headers: { 'Content-Type': 'audio/mpeg' },
+      });
+    });
+
+    const retryRes = await synthesizeSpeechDirect(fishCfg, {
+      text: '测试回退',
+      voice: staleRef,
+      fetchImpl: retryFetch as any,
+    });
+    expect(retryRes.ok).toBe(true);
+    expect(retryRefs).toEqual([staleRef, defaultRef]);
+
+    const neverFetch = vi.fn();
+    const sttRes = await transcribeAudioDirect(
+      {
+        enabled: true,
+        provider: 'openrouter',
+        endpoint: 'https://openrouter.ai/api/v1/audio/transcriptions',
+        model: 'fish-audio/transcribe-2-pro:free',
+        apiKey: 'https://openrouter.ai/',
+      },
+      {
+        audio: Buffer.alloc(64, 1),
+        mimeType: 'audio/wav',
+        fetchImpl: neverFetch as any,
+      },
+    );
+    expect(sttRes.ok).toBe(false);
+    if (!sttRes.ok) {
+      expect(sttRes.status).toBe(401);
+      expect(sttRes.error).toMatch(/URL instead of a valid API key/i);
+    }
+    expect(neverFetch).not.toHaveBeenCalled();
   });
 });

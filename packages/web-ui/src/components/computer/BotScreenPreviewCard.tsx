@@ -29,6 +29,7 @@ export const BotScreenPreviewCard: React.FC<BotScreenPreviewCardProps> = ({
   const pushToast = useUiStore((s) => s.pushToast);
   const bumpForeverBoxRevision = useUiStore((s) => s.bumpForeverBoxRevision);
   const boxRevision = useUiStore((s) => s.foreverBoxRevisionByAgent[agentId] ?? 0);
+  const vncThumbnail = useUiStore((s) => s.vncThumbnailByAgent[agentId] ?? null);
 
   const [box, setBox] = useState<ForeverBoxStatusResponse | null>(null);
   const [resolvedBaseUrl, setResolvedBaseUrl] = useState('');
@@ -189,12 +190,21 @@ export const BotScreenPreviewCard: React.FC<BotScreenPreviewCardProps> = ({
           className="aspect-[16/10] w-full rounded-[12px] bg-[#141414] overflow-hidden relative group cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--rok-blue-accent)]"
           style={{ boxShadow: 'inset 0 0 0 0.5px rgba(0, 0, 0, 0.08)' }}
         >
+          {vncThumbnail?.dataUrl && (
+            <img
+              data-testid="computer-preview-thumbnail"
+              src={vncThumbnail.dataUrl}
+              alt=""
+              aria-hidden="true"
+              className="absolute inset-0 w-full h-full object-cover pointer-events-none select-none"
+            />
+          )}
           <iframe
             data-testid="computer-preview-iframe"
             title={bi(`${agentName} 的屏幕`, `${agentName}'s Screen`, lang)}
             src={previewVncSrc}
             scrolling="no"
-            className="w-full h-full border-0 pointer-events-none select-none overflow-hidden"
+            className="relative w-full h-full border-0 pointer-events-none select-none overflow-hidden"
           />
 
           <div className="absolute inset-0 bg-black/25 opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100 transition-opacity pointer-events-none" />
@@ -205,6 +215,14 @@ export const BotScreenPreviewCard: React.FC<BotScreenPreviewCardProps> = ({
           className="aspect-[16/10] w-full rounded-[12px] bg-[#141414] overflow-hidden relative flex flex-col items-center justify-center gap-2.5 p-3 text-center text-neutral-300"
           style={{ boxShadow: 'inset 0 0 0 0.5px rgba(252, 252, 252, 0.10)' }}
         >
+          {vncThumbnail?.dataUrl && (
+            <img
+              src={vncThumbnail.dataUrl}
+              alt=""
+              aria-hidden="true"
+              className="absolute inset-0 w-full h-full object-cover opacity-25 blur-[1px] pointer-events-none select-none"
+            />
+          )}
           {isStarting ? (
             <Loader2 className="w-5 h-5 text-white/75 animate-spin" />
           ) : (

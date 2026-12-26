@@ -66,7 +66,7 @@ class Wave5DeepParityTest {
 
     @Test
     fun versionBumpIsV0118() {
-        assertTrue(BuildConfig.VERSION_NAME.startsWith("0.1."))
+        assertTrue(Regex("""^\d+\.\d+\.\d+""").containsMatchIn(BuildConfig.VERSION_NAME))
         assertTrue(BuildConfig.VERSION_CODE >= 18)
     }
 

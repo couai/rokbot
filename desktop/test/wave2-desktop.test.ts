@@ -109,7 +109,7 @@ describe('Wave 2 — Frameless Desktop Chrome, Multi-Display Bounds, Popout & Sp
     });
   });
 
-  it('builds 512x760 popout window options and 707x474 centered spotlight options', () => {
+  it('builds 512x760 popout window options and 500x136 centered spotlight options', () => {
     const secondDisplay = { x: 1920, y: 0, width: 2560, height: 1440 };
 
     const popout = buildPopoutWindowOptions('darwin', true, secondDisplay);
@@ -123,13 +123,13 @@ describe('Wave 2 — Frameless Desktop Chrome, Multi-Display Bounds, Popout & Sp
     const spotlight = buildSpotlightWindowOptions(false, secondDisplay);
     expect(spotlight.width).toBe(SPOTLIGHT_WINDOW_WIDTH);
     expect(spotlight.height).toBe(SPOTLIGHT_WINDOW_HEIGHT);
-    expect(spotlight.width).toBe(707);
-    expect(spotlight.height).toBe(474);
+    expect(spotlight.width).toBe(500);
+    expect(spotlight.height).toBe(136);
     expect(spotlight.frame).toBe(false);
     expect(spotlight.alwaysOnTop).toBe(true);
     expect(spotlight.skipTaskbar).toBe(true);
-    expect(spotlight.x).toBe(Math.round(1920 + (2560 - 707) / 2));
-    expect(spotlight.y).toBe(Math.round(0 + (1440 - 474) / 2));
+    expect(spotlight.x).toBe(Math.round(1920 + (2560 - 500) / 2));
+    expect(spotlight.y).toBe(Math.round(0 + (1440 - 136) / 2));
 
     expect(buildRendererAppUrl('rokbot-app://app/index.html', { popout: '1', agentId: 'bot-1' })).toBe(
       'rokbot-app://app/index.html?popout=1&agentId=bot-1',
@@ -414,7 +414,7 @@ describe('Wave 2 — Updater Race Lock, Context Menu, Tray & openAtLogin', () =>
     const labels = menu.map((i) => i.label).filter(Boolean);
     expect(labels).toContain('Status: Connected');
     expect(labels).toContain('Show Main Window');
-    expect(labels).toContain('Spotlight');
+    expect(labels).toContain('Quick Ask');
     expect(labels).toContain('New Chat');
     expect(labels).toContain('Check for Updates…');
     expect(labels).toContain('Settings…');

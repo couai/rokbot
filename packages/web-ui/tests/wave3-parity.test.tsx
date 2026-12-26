@@ -1,6 +1,6 @@
 import React from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { strToU8, zipSync } from 'fflate';
 import type { AgentSummary } from '@rokbot/protocol';
@@ -550,6 +550,7 @@ describe('Wave 3 Deep Parity & Redlines', () => {
   });
 
   it('Renders TraysDrawer, TasksThreadsHubModal, TemplatesModal, Computer Away-Pause/Clipboard, Voice Transfer, Popout & Spotlight shells', async () => {
+    vi.spyOn(api, 'listAgents').mockResolvedValue(useRosterStore.getState().agents);
     useSessionStore.setState({ trays: [{ id: 'tr-1', title: 'Webhook Failed', message: 'HTTP 502', level: 'error' }] });
     vi.spyOn(api, 'listTrays').mockResolvedValue({
       ok: true,
@@ -611,10 +612,14 @@ describe('Wave 3 Deep Parity & Redlines', () => {
     expect(screen.getByTestId('popout-chat-shell')).toBeInTheDocument();
 
     const sendPromptSpy = vi.spyOn(api, 'sendPrompt').mockResolvedValue({ ok: true, accepted: true, runId: 'r1' } as never);
+    useUiStore.setState({ voiceCallAgentId: null, voiceCallMinimized: false });
     render(<SpotlightShell />);
-    await userEvent.type(screen.getByTestId('spotlight-prompt-input'), 'Summarize PR');
-    await userEvent.click(screen.getByTestId('spotlight-send-btn'));
-    expect(sendPromptSpy).toHaveBeenCalledWith(expect.objectContaining({ agentId: 'bot-main', prompt: 'Summarize PR' }));
+    const spotlight = within(screen.getByTestId('spotlight-card'));
+    await userEvent.type(await spotlight.findByTestId('composer-input'), 'Summarize PR');
+    await userEvent.click(await spotlight.findByTestId('composer-send-btn'));
+    await waitFor(() => {
+      expect(sendPromptSpy).toHaveBeenCalledWith(expect.objectContaining({ agentId: 'bot-main', prompt: 'Summarize PR' }));
+    });
   });
 
   it('Renders all 15 RichDomainCard kinds cleanly without ever leaking raw tool JSON', () => {

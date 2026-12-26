@@ -238,7 +238,7 @@ describe('Round 2 Track B UX Alignment (B1–B4)', () => {
 
     render(<SpotlightShell />);
     await waitFor(() => {
-      expect(screen.getByTestId('spotlight-prompt-input')).toBeInTheDocument();
+      expect(screen.getByTestId('composer-input')).toBeInTheDocument();
     });
     expect(screen.queryByTestId('quick-model-switcher')).not.toBeInTheDocument();
   });

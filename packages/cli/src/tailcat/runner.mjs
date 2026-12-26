@@ -88,6 +88,8 @@ const writeStatus = (st) => {
     target: resolvedTarget,
     accepted: Number(st.accepted || 0),
     forwarded: Number(st.forwarded || 0),
+    relay: stored.relay || '',
+    derpMapURL: stored.derpMapURL || '',
     error: st.error ? redact(String(st.error)) : '',
     publicKey: String(st.publicKey || ''),
     endpoints,

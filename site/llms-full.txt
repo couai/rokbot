@@ -3,20 +3,27 @@
 RokBot is a private, self-hosted multi-bot AI workspace licensed under AGPL-3.0-or-later + No Claude (commercial licenses available).
 
 ## Key Capabilities
-1. Multi-Bot Teams & Rooms: Specialized bots with living organic avatars, persistent Markdown memory and instructions, inter-bot collaboration records, full-text search, and rich reply cards.
-2. Sandboxed Cloud Computers (`boxd`): Isolated Linux desktop containers exposing `rokbot-box/v1` exec and window APIs, live noVNC preview and keyboard/mouse takeover, and forkable instances.
-3. BYOM & OAuth Hot-Reload: API keys and direct OAuth login (OpenAI, Claude, Gemini, GitHub Copilot, Qwen, custom endpoints). Switch models per bot or per scenario without restarting Host.
-4. Realtime Voice & Inline Transcription: Low-latency VAD voice calls, inline voice-note transcript expansion, continuous playback, and customizable TTS.
-5. Interactive Canvas: Generate, preview, and share sandboxed HTML/JS apps and dashboards with controlled visibility (private or public token link).
-6. Unified Plugin Platform: Theme overrides, declarative UI slots, slash commands, Coding Workbench (Codex / Claude Code sessions + Git diff), and `agy-remote`.
-7. Native Cross-Platform Clients: Web (React 19 + Vite), Desktop (Electron), Android (Kotlin + Jetpack Compose), and iOS (SwiftUI) sharing `@rokbot/protocol` and `@rokbot/design-tokens`.
-8. Built-in Tailcat Remote Access: Encrypted NAT traversal without public port forwarding.
-9. Delta OTA Updates (`RBDELTA1`): Binary diff patches hosted on Cloudflare R2 + CDN (`https://updates.rokbot.cosfoc.com/`).
+1. Point & Chat & Floating Desktop Bot: Transparent click-through desktop Bot with 0-offset searchable right-click menu; `Option + Space` global screen pick (including RokBot's own windows), `Tab` Bot switch, dedicated Desktop Quick Access menu, hold-key pick trigger, voice input/calls, and interactive zoom lightbox.
+2. Live Screen-Vision Voice & Floating CallBar: Low-latency VAD calls with live screen vision, click-through top CallBar preserving multi-turn transcripts, in-call task cancellation, auto-redial, mic stall diagnostics, iOS hardware AEC, and streaming dictation.
+3. Multi-Bot Teams & Durable Memory: Specialized bots with living organic avatars, group rooms with `@mention` delegation, persistent Markdown memory, FTS5 message/media search, `Cmd/Ctrl+L` quote composer, and fuzzy Settings search.
+4. Sandboxed Cloud Computers (`boxd`), Shared Browser & Native CUA v2: Isolated Debian Linux desktops with LibreOffice, stealth Chromium/Playwright, Shared Browser local-to-cloud login sync, Instabox 30-min idle auto-suspend, up to 8 Fork desktops, noVNC takeover, `cua_batch` local automation, live stop card, and transparent floating approvals.
+5. OAuth 2.1 DCR & Adaptive Routing: API keys and OAuth 2.1 DCR login (OpenAI, Claude, Gemini, GitHub Copilot, Qwen, custom endpoints) with in-chat auth cards, up to 12 fallbacks, and adaptive decision model routing.
+6. Interactive Canvas Annotations, VMPrint PDF & Oasis: Pin/region/text-selection Canvas feedback cards sent back to Bots, in-process VMPrint vector PDF (works in No-Box mode), and optional Oasis L1 zero-screenshot browser.
+7. 7-Mode Visual Routines, Unlimited Uploads & Strict Multi-Tenant Privacy: Visual routine scheduler across all 6 platforms (no raw Cron), visual Webhook header/secret editor, unlimited streaming file uploads (removed 25MB limit), and strict data-plane / control-plane multi-tenant isolation.
+8. Unified Plugin Platform v2 & Detached Workbenches: Third-party HTTPS registries, live reload, built-in override with one-click revert, Bot-wake triggers, and detached always-on-top Coding Workbench (Codex / Claude Code) & `agy-remote` windows.
+9. Native Cross-Platform Clients, Tailcat & Delta OTA: Web, Electron Desktop, Android (Kotlin + Jetpack Compose), and iOS (SwiftUI, TestFlight in review) with 38 locales, fast reconnect, mobile video pinch-to-zoom, Tailcat QR-paired remote access, and Cloudflare R2 `RBDELTA1` delta OTA (including Linux AppImage/deb auto-update).
 
-## Quick Start (Docker Compose)
+## Quick Start (4 Deployment Modes)
+Modes (`ROKBOT_BOX_MODE`): `local` (2C/4G+, Docker Box), `host` (1C/512M+, no Docker), `remote` (Host 1C/512M + remote/Instabox with 30m idle suspend), `none` (1C/512M pure chat/voice/Canvas/VMPrint PDF). Bot prompts and toolsets adapt dynamically when switching modes.
+
 ```bash
-cd box
-docker compose up -d --build
+# Recommended: zero-clone full-screen TUI
+npx rokbot
+npx rokbot init --mode native --box-mode host --start
+npx rokbot init --mode native --box-mode none --start
+
+# Or Docker Compose (Host + boxd)
+cd box && docker compose up -d --build
 ```
 Default ports:
 - Host Web UI & API: `http://127.0.0.1:18990` (workspace `/web/`, admin console `/admin/`)
@@ -25,5 +32,6 @@ Default ports:
 
 ## Distribution Channels
 - GitHub Releases (full installers + SHA256SUMS.txt): https://github.com/hongfaqiu/rokbot/releases/latest
+- iOS TestFlight Public Beta (In Review): https://testflight.apple.com/join/fkxkCeAz
 - Cloudflare R2 CDN (latest builds + RBDELTA1 incremental patches): https://updates.rokbot.cosfoc.com/
-- Current live versions: Desktop/Web `v0.1.12`, Android `v0.1.53`, iOS `v0.1.41`, Host `v0.1.6`.
+- Current live versions: Desktop/Web `v0.1.31`, Host `v0.1.24`, Android `v0.1.67`, iOS `v0.1.54`.

@@ -8,13 +8,15 @@ struct ConnectorsView: View {
     @Bindable var session: AppSessionViewModel
     var embeddedInNavigation: Bool = false
     var initialAgentId: String? = nil
+    var onOpenComputers: (() -> Void)? = nil
 
     var body: some View {
         UnifiedMarketplaceView(
             session: session,
             embeddedInNavigation: embeddedInNavigation,
             initialAgentId: initialAgentId,
-            initialChip: .all
+            initialChip: .all,
+            onOpenComputers: onOpenComputers
         )
     }
 }
@@ -94,6 +96,7 @@ struct UnifiedMarketplaceView: View {
     var embeddedInNavigation: Bool = false
     var initialAgentId: String? = nil
     var initialChip: MarketplaceChip = .all
+    var onOpenComputers: (() -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var scheme
@@ -126,14 +129,26 @@ struct UnifiedMarketplaceView: View {
         session: AppSessionViewModel,
         embeddedInNavigation: Bool = false,
         initialAgentId: String? = nil,
-        initialChip: MarketplaceChip = .all
+        initialChip: MarketplaceChip = .all,
+        onOpenComputers: (() -> Void)? = nil
     ) {
         self.session = session
         self.embeddedInNavigation = embeddedInNavigation
         self.initialAgentId = initialAgentId
         self.initialChip = initialChip
+        self.onOpenComputers = onOpenComputers
         _vm = State(initialValue: ConnectorsViewModel(session: session))
         _selectedChip = State(initialValue: initialChip)
+    }
+
+    private func navigateToComputers() {
+        if let onOpenComputers {
+            onOpenComputers()
+        } else {
+            dismiss()
+            session.settingsDeepLinkAnchor = "computers"
+            session.isSettingsPresented = true
+        }
     }
 
     private var visiblePlugins: [MarketplacePlugin] {
@@ -435,7 +450,7 @@ struct UnifiedMarketplaceView: View {
 
                     if !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || selectedChip != .all {
                         if selectedChip == .device && searchQuery.isEmpty {
-                            deviceToolsBannerCard(palette: p)
+                            nativeComputersLinkCard(palette: p)
                         }
                         if selectedChip == .extensions && searchQuery.isEmpty {
                             PluginSlotRenderer(
@@ -463,9 +478,7 @@ struct UnifiedMarketplaceView: View {
                             }
                         }
                     } else {
-                        // All Default View: DeviceToolsBannerCard + 4-row Preview Shelves
-                        deviceToolsBannerCard(palette: p)
-
+                        // All Default View: 4-row Preview Shelves
                         ForEach(previewShelves) { shelf in
                             shelfPreviewSection(shelf, palette: p, accent: accent)
                         }
@@ -536,6 +549,7 @@ struct UnifiedMarketplaceView: View {
             onOpenPluginPanel: { plugin in
                 Task { await openPluginUi(plugin) }
             },
+            onOpenComputers: { navigateToComputers() },
             onReload: { await reloadAll() }
         )
     }
@@ -601,52 +615,56 @@ struct UnifiedMarketplaceView: View {
         .buttonStyle(RokBotTactileButtonStyle())
     }
 
-    private func deviceToolsBannerCard(palette p: RokBotPalette) -> some View {
-        HStack(spacing: 12) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .fill(Color(rokHex: "#06B6D4").opacity(scheme == .dark ? 0.22 : 0.14))
-                    .frame(width: 46, height: 46)
-                Image(systemName: "desktopcomputer")
-                    .font(.system(size: 20, weight: .semibold))
-                    .foregroundStyle(Color(rokHex: "#06B6D4"))
-            }
-
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text(L10n.t("桌面与 CUA 设备工具", "Device & Desktop CUA"))
-                        .font(.system(size: 15, weight: .bold))
-                        .foregroundStyle(p.textPrimary)
-                    Text(vm.cuaStatus.running ? L10n.t("已就绪", "Active") : L10n.t("已暂停", "Paused"))
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(vm.cuaStatus.running ? p.success : p.textMuted)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background((vm.cuaStatus.running ? p.success : p.textMuted).opacity(0.14))
-                        .clipShape(Capsule())
+    private func nativeComputersLinkCard(palette p: RokBotPalette) -> some View {
+        Button {
+            RokBotHaptics.lightClick()
+            navigateToComputers()
+        } label: {
+            HStack(spacing: 12) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .fill(Color(rokHex: "#06B6D4").opacity(scheme == .dark ? 0.22 : 0.14))
+                        .frame(width: 46, height: 46)
+                    Image(systemName: "desktopcomputer")
+                        .font(.system(size: 20, weight: .semibold))
+                        .foregroundStyle(Color(rokHex: "#06B6D4"))
                 }
-                Text("\(vm.desktopComputers.filter(\.connected).count) " + L10n.t("台桌面在线 · 屏幕观察与键鼠操控", "desktops online · screen & input control"))
-                    .font(.system(size: 12))
-                    .foregroundStyle(p.textSecondary)
-                    .lineLimit(1)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(L10n.t("电脑与桌面控制（内置）", "Computers & Desktop Control (Built-in)"))
+                            .font(.system(size: 14.5, weight: .bold))
+                            .foregroundStyle(p.textPrimary)
+                            .lineLimit(1)
+                        Text(vm.cuaStatus.running ? L10n.t("已就绪", "Active") : L10n.t("已暂停", "Paused"))
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(vm.cuaStatus.running ? p.success : p.textMuted)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background((vm.cuaStatus.running ? p.success : p.textMuted).opacity(0.14))
+                            .clipShape(Capsule())
+                    }
+                    Text("\(vm.desktopComputers.filter(\.connected).count) " + L10n.t("台在线 · 已内化为系统能力 · 前往「设置 → 电脑」管理与急停", "online · Built-in capability · Manage in Settings → Computers"))
+                        .font(.system(size: 12))
+                        .foregroundStyle(p.textSecondary)
+                        .lineLimit(2)
+                }
+
+                Spacer(minLength: 4)
+
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(p.textMuted)
             }
-
-            Spacer()
-
-            Toggle("", isOn: Binding(
-                get: { vm.cuaStatus.running },
-                set: { val in Task { await vm.toggleCuaDriver(enabled: val) } }
-            ))
-            .labelsHidden()
-            .toggleStyle(RokBotMonochromeToggleStyle())
+            .padding(14)
+            .background(p.bgCard)
+            .clipShape(RoundedRectangle(cornerRadius: RokBotRadius.card, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: RokBotRadius.card, style: .continuous)
+                    .stroke(p.border, lineWidth: RokBotSize.border)
+            )
         }
-        .padding(14)
-        .background(p.bgCard)
-        .clipShape(RoundedRectangle(cornerRadius: RokBotRadius.card, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: RokBotRadius.card, style: .continuous)
-                .stroke(p.border, lineWidth: RokBotSize.border)
-        )
+        .buttonStyle(.plain)
     }
 
     private func shelfPreviewSection(_ shelf: MarketplaceShelf, palette p: RokBotPalette, accent: Color) -> some View {
@@ -1087,6 +1105,7 @@ private struct PluginsYoursView: View {
     let onOpenConnector: (InstalledConnector) -> Void
     let onOpenPluginConfig: (MarketplacePlugin) -> Void
     let onOpenPluginPanel: (MarketplacePlugin) -> Void
+    let onOpenComputers: () -> Void
     let onReload: () async -> Void
 
     @Environment(\.colorScheme) private var scheme
@@ -1146,39 +1165,45 @@ private struct PluginsYoursView: View {
                     }
                 }
 
-                // Section 3: Device & Desktop CUA
-                yoursHeader(L10n.t("设备与桌面 CUA", "Device & Desktop CUA"), count: vm.desktopComputers.count, palette: p)
+                // Section 3: Built-in Computers & Desktop Control
+                yoursHeader(L10n.t("电脑与桌面控制（内置）", "Computers & Desktop Control (Built-in)"), count: vm.desktopComputers.count, palette: p)
                 RokBotCardGroup {
-                    HStack(spacing: 12) {
-                        BrandLogoTile(id: "cua-driver", name: "CUA", size: 40)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(L10n.t("CUA 图形驱动", "CUA GUI Driver"))
-                                .font(.system(size: 15.5, weight: .semibold))
-                                .foregroundStyle(p.textPrimary)
-                            Text("\(vm.desktopComputers.filter(\.connected).count) " + L10n.t("台桌面在线", "desktops online"))
-                                .font(.system(size: 12))
-                                .foregroundStyle(p.textSecondary)
+                    Button {
+                        RokBotHaptics.lightClick()
+                        onOpenComputers()
+                    } label: {
+                        HStack(spacing: 12) {
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                    .fill(Color(rokHex: "#06B6D4").opacity(scheme == .dark ? 0.22 : 0.14))
+                                    .frame(width: 40, height: 40)
+                                Image(systemName: "desktopcomputer")
+                                    .font(.system(size: 18, weight: .semibold))
+                                    .foregroundStyle(Color(rokHex: "#06B6D4"))
+                            }
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(L10n.t("管理电脑、权限与急停", "Manage Computers, Permissions & Stop"))
+                                    .font(.system(size: 14.5, weight: .semibold))
+                                    .foregroundStyle(p.textPrimary)
+                                Text("\(vm.desktopComputers.filter(\.connected).count) " + L10n.t("台桌面在线 · 前往「设置 → 电脑」", "desktops online · Settings → Computers"))
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(p.textSecondary)
+                            }
+                            Spacer()
+                            Text(vm.cuaStatus.running ? L10n.t("已就绪", "Active") : L10n.t("已暂停", "Paused"))
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(vm.cuaStatus.running ? p.success : p.textMuted)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background((vm.cuaStatus.running ? p.success : p.textMuted).opacity(0.14))
+                                .clipShape(Capsule())
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(p.textMuted)
                         }
-                        Spacer()
-                        Button(L10n.t("测试", "Test")) {
-                            Task { await vm.testCuaScreenshot() }
-                        }
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(p.textPrimary)
-                        .padding(.horizontal, 10)
-                        .frame(height: 28)
-                        .background(p.bgSurface2)
-                        .clipShape(Capsule())
-                        .buttonStyle(.plain)
-
-                        Toggle("", isOn: Binding(
-                            get: { vm.cuaStatus.running },
-                            set: { val in Task { await vm.toggleCuaDriver(enabled: val) } }
-                        ))
-                        .labelsHidden()
-                        .toggleStyle(RokBotMonochromeToggleStyle())
+                        .padding(14)
                     }
-                    .padding(14)
+                    .buttonStyle(.plain)
 
                     ForEach(vm.desktopComputers) { comp in
                         RokBotDivider()
@@ -2060,7 +2085,7 @@ struct BotToolPermissionsSheet: View {
     }
 
     private let cuaTools = [
-        "cua_screenshot", "cua_ui_tree", "cua_click", "cua_type_text", "cua_hotkey", "cua_scroll", "cua_launch_app"
+        "computer_observe", "computer_zoom", "computer_act", "computer_window", "computer_displays", "computer_permissions"
     ]
 
     private var customOverrideCount: Int {

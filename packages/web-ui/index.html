@@ -35,7 +35,18 @@
           }
           root.classList.toggle('dark', effective === 'dark');
           root.style.colorScheme = effective;
-          root.style.backgroundColor = effective === 'dark' ? '#141414' : '#FCFCFC';
+          var qs = window.location.search || '';
+          var isTransparentShell =
+            qs.indexOf('desktopMount=1') !== -1 ||
+            qs.indexOf('callBar=1') !== -1 ||
+            qs.indexOf('spotlight=1') !== -1 ||
+            qs.indexOf('cuaIndicator=1') !== -1;
+          if (isTransparentShell) {
+            root.classList.add('rok-transparent-shell');
+            root.style.backgroundColor = 'transparent';
+          } else {
+            root.style.backgroundColor = effective === 'dark' ? '#141414' : '#FCFCFC';
+          }
         } catch (e) {
           // ignore storage access errors
         }

@@ -49,6 +49,7 @@ import { PluginSlotRenderer } from '@/components/plugins/PluginSlotRenderer';
 import { AgentExchangeDrawer } from './AgentExchangeDrawer';
 import { ChatFindBar } from './ChatFindBar';
 import { Composer } from './Composer';
+import { CuaLiveStopCard } from './CuaLiveStopCard';
 import { downloadImagesAsZip, downloadImagesDirectly } from './LightboxModal';
 import { ToolDetailDrawer, RunInspectorDrawer, type RunInspectorStep } from './ToolDetailDrawer';
 import { TranscriptList } from './TranscriptList';
@@ -1421,7 +1422,10 @@ export const ChatPane: React.FC<{ isCompact?: boolean }> = ({ isCompact = false 
           </div>
         </div>
       ) : (
-        <Composer agent={agent} />
+        <>
+          <CuaLiveStopCard />
+          <Composer agent={agent} />
+        </>
       )}
 
       {/* Forward target picker modal */}

@@ -103,7 +103,7 @@ describe('Host Unified Plugin Platform + UI Extension Engine', () => {
     }
   });
 
-  it('lists kept built-in marketplace plugins + cua-driver without toy or MCP connector stubs and supports search/category filtering', async () => {
+  it('lists kept built-in marketplace plugins without cua-driver, toy, or MCP connector stubs and supports search/category filtering', async () => {
     const res = await fetch(`${server.url}/local/plugins/marketplace`, {
       headers: { Authorization: `Bearer ${token}` },
     });
@@ -115,8 +115,8 @@ describe('Host Unified Plugin Platform + UI Extension Engine', () => {
     };
     expect(json.ok).toBe(true);
     const ids = new Set(json.items.map((i) => i.id));
+    expect(ids.has('cua-driver')).toBe(false);
     for (const id of [
-      'cua-driver',
       'coding-workbench',
       'markdown-exporter',
       'webhook-automator',

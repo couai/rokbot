@@ -4692,13 +4692,16 @@ private struct ActiveThinkingStatusRow: View {
             if raw.contains("python") || raw.contains("node") || raw.contains("code_eval") || raw.contains("sandbox") {
                 return L10n.t("正在执行代码…", "Executing code…")
             }
-            if raw.contains("cua_screenshot") || raw.contains("screenshot") {
+            if raw.contains("computer_observe") || raw.contains("cua_screenshot") || raw.contains("screenshot") {
                 return L10n.t("正在查看屏幕…", "Capturing screen…")
+            }
+            if raw.contains("computer_zoom") || raw.contains("cua_zoom") {
+                return L10n.t("正在放大查看细节…", "Zooming screen region…")
             }
             if raw.contains("cua_ui_tree") || raw.contains("accessibility") {
                 return L10n.t("正在读取界面结构…", "Inspecting UI tree…")
             }
-            if raw.contains("cua_click") || raw.contains("cua_type") || raw.contains("cua_hotkey") || raw.contains("cua_scroll") || raw.contains("cua_") {
+            if raw.contains("computer_act") || raw.contains("computer_window") || raw.contains("computer_displays") || raw.contains("computer_permissions") || raw.contains("cua_click") || raw.contains("cua_type") || raw.contains("cua_hotkey") || raw.contains("cua_scroll") || raw.contains("cua_") {
                 return L10n.t("正在操控桌面…", "Controlling desktop…")
             }
             if raw.contains("image") || raw.contains("dall") || raw.contains("avatar") {

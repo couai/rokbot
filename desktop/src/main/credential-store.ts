@@ -274,6 +274,26 @@ export class CredentialStore {
     return this.toPublic(record);
   }
 
+  async updateAccountTailcatLink(
+    accountId: string,
+    tailcatLink: string | undefined,
+  ): Promise<DesktopAccount | null> {
+    await this.load();
+    const rec = this.records.find((r) => r.id === accountId);
+    if (!rec) return null;
+    const nextLink = tailcatLink?.trim() || undefined;
+    if ((rec.tailcatLink || undefined) === nextLink) {
+      return this.toPublic(rec);
+    }
+    if (nextLink) {
+      rec.tailcatLink = nextLink;
+    } else {
+      delete rec.tailcatLink;
+    }
+    await this.persist();
+    return this.toPublic(rec);
+  }
+
   async switchActive(id: string): Promise<DesktopAccount> {
     await this.load();
     const rec = this.records.find((r) => r.id === id);

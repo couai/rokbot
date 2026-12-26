@@ -206,8 +206,10 @@ async function run() {
   const destBinDir = path.join(localAssets, 'bin');
   const destMacBinPath = path.join(destBinDir, 'rokbot-tailcat');
   const destWinBinPath = path.join(destBinDir, 'rokbot-tailcat.exe');
+  const destMacCuaHelperPath = path.join(destBinDir, 'rokbot-cua-helper');
   if (buildTarget === 'win') {
     await fs.rm(destMacBinPath, { force: true }).catch(() => {});
+    await fs.rm(destMacCuaHelperPath, { force: true }).catch(() => {});
     const winCandidates = [
       process.env.ROKBOT_TAILCAT_WIN_BIN || '',
       path.join(root, 'build', 'tailcat-win', 'rokbot-tailcat.exe'),
@@ -228,6 +230,7 @@ async function run() {
   } else if (buildTarget === 'linux') {
     await fs.rm(destMacBinPath, { force: true }).catch(() => {});
     await fs.rm(destWinBinPath, { force: true }).catch(() => {});
+    await fs.rm(destMacCuaHelperPath, { force: true }).catch(() => {});
   } else if (process.platform === 'darwin') {
     await fs.rm(destWinBinPath, { force: true }).catch(() => {});
     const tailcatCandidates = [
@@ -248,6 +251,39 @@ async function run() {
       } catch {
         // try next candidate
       }
+    }
+    // Compile native macOS ScreenCaptureKit + AXUIElement CUA helper when swiftc is available.
+    const helperSrc = path.join(root, 'native', 'macos-cua-helper', 'RokBotCuaHelper.swift');
+    try {
+      const srcStat = await fs.stat(helperSrc);
+      let needsCompile = true;
+      try {
+        const binStat = await fs.stat(destMacCuaHelperPath);
+        if (binStat.isFile() && binStat.mtimeMs >= srcStat.mtimeMs) needsCompile = false;
+      } catch {
+        needsCompile = true;
+      }
+      if (needsCompile) {
+        await fs.mkdir(destBinDir, { recursive: true });
+        await execFileAsync(
+          'swiftc',
+          [
+            '-O',
+            '-framework', 'ScreenCaptureKit',
+            '-framework', 'CoreGraphics',
+            '-framework', 'ApplicationServices',
+            '-framework', 'AppKit',
+            '-framework', 'ImageIO',
+            '-framework', 'UniformTypeIdentifiers',
+            helperSrc,
+            '-o', destMacCuaHelperPath,
+          ],
+        );
+        await fs.chmod(destMacCuaHelperPath, 0o755);
+        console.log('Compiled macOS ScreenCaptureKit CUA helper -> desktop/assets/bin/rokbot-cua-helper');
+      }
+    } catch (err) {
+      console.warn('[build] Skipping macOS rokbot-cua-helper compilation:', err instanceof Error ? err.message : String(err));
     }
   }
 

@@ -276,7 +276,7 @@ public struct BrandLogoTile: View {
             return TileSpec(background: grad("#FF8205", "#E10500"), isDark: true)
         case "demo", "custom-oauth":
             return TileSpec(background: solid("#18181B"), isDark: true)
-        case "cua-driver", "cua", "desktop-cua":
+        case "cua-driver", "cua", "desktop-cua", "computer":
             return TileSpec(background: grad("#2B7BFF", "#4F46E5"), isDark: true)
         case "aurora-theme":
             return TileSpec(background: grad("#06B6D4", "#6366F1"), isDark: true)
@@ -479,7 +479,7 @@ public struct BrandLogoTile: View {
         case "minimax": return "waveform.path.ecg"
         case "siliconflow": return "cpu.fill"
         case "lmstudio", "demo", "custom-oauth": return "key.fill"
-        case "cua-driver", "cua", "desktop-cua": return "desktopcomputer"
+        case "cua-driver", "cua", "desktop-cua", "computer": return "desktopcomputer"
         case "google-calendar", "calendar": return "calendar"
         case "google-docs", "gdocs": return "doc.text.fill"
         case "google-sheets", "gsheets": return "tablecells.fill"

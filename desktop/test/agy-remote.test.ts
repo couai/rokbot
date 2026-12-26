@@ -324,12 +324,12 @@ setInterval(() => {}, 1000);
 
     const serve = new DesktopAgyTailcatServe({ stateDir, binaryPath: fakeTailcat });
     try {
-      const link = await serve.start('http://127.0.0.1:59056', { relay: '118.178.254.45:18080' });
+      const link = await serve.start('http://127.0.0.1:59056', { relay: 'derp.example.com:18080' });
       expect(link).toBe(mockLink);
       const cfg = JSON.parse(await fs.readFile(capturedFile, 'utf8')) as Record<string, unknown>;
       expect(cfg.mode).toBe('serve');
       expect(cfg.target).toBe('127.0.0.1:59056');
-      expect(cfg.relay).toBe('118.178.254.45:18080');
+      expect(cfg.relay).toBe('derp.example.com:18080');
     } finally {
       serve.stop();
     }

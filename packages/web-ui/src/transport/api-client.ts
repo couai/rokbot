@@ -1583,6 +1583,54 @@ export class RokBotApi {
     return this.transport.rpc('handBackForeverBox', { id });
   }
 
+  async exportSharedBrowserState(
+    agentId: string,
+    allowedHosts: string[],
+  ): Promise<{
+    ok: boolean;
+    allowedHosts: string[];
+    cookies: Array<Record<string, unknown>>;
+    storage?: Array<Record<string, unknown>>;
+  }> {
+    const r = await this.transport.request<{
+      ok: boolean;
+      allowedHosts: string[];
+      cookies: Array<Record<string, unknown>>;
+      storage?: Array<Record<string, unknown>>;
+    }>({
+      method: 'POST',
+      path: `/local/agents/${encodeURIComponent(agentId)}/box/shared-browser/export`,
+      body: { allowedHosts },
+    });
+    return r.data;
+  }
+
+  async importSharedBrowserState(
+    agentId: string,
+    payload: {
+      allowedHosts: string[];
+      cookies: Array<Record<string, unknown>>;
+      storage?: Array<Record<string, unknown>>;
+    },
+  ): Promise<{
+    ok: boolean;
+    importedCookies?: number;
+    importedOrigins?: number;
+    allowedHosts?: string[];
+  }> {
+    const r = await this.transport.request<{
+      ok: boolean;
+      importedCookies?: number;
+      importedOrigins?: number;
+      allowedHosts?: string[];
+    }>({
+      method: 'POST',
+      path: `/local/agents/${encodeURIComponent(agentId)}/box/shared-browser/import`,
+      body: payload,
+    });
+    return r.data;
+  }
+
   // Automations, Workflows, Subagents, Agent Exchange
   getAgentAutomations(id: string): Promise<Array<AutomationSummary & { triggerType?: 'cron' | 'webhook' | 'event' | 'manual' | string; timeZone?: string; eventTrigger?: Record<string, unknown>; webhook?: { id: string } | null }>> {
     return this.transport.rpc('getAgentAutomations', { id });
@@ -1624,8 +1672,22 @@ export class RokBotApi {
   getAutomationWebhookCredential(
     id: string,
     automationId: string,
-  ): Promise<AutomationWebhookCredentialResponse> {
+  ): Promise<AutomationWebhookCredentialResponse & { targetUrl?: string; headers?: Record<string, string> }> {
     return this.transport.rpc('getAutomationWebhookCredential', { id, automationId });
+  }
+
+  async updateAutomationWebhook(
+    automationId: string,
+    patch: { targetUrl?: string; headers?: Record<string, string>; rotateSecret?: boolean },
+  ): Promise<AutomationWebhookCredentialResponse & { ok?: boolean; targetUrl?: string; headers?: Record<string, string> }> {
+    const r = await this.transport.request<
+      AutomationWebhookCredentialResponse & { ok?: boolean; targetUrl?: string; headers?: Record<string, string> }
+    >({
+      method: 'PATCH',
+      path: `/local/automations/${encodeURIComponent(automationId)}/webhook`,
+      body: patch,
+    });
+    return r.data;
   }
 
   deleteAgentAutomation(id: string, automationId: string): Promise<null> {
@@ -2413,6 +2475,95 @@ export class RokBotApi {
       body: { visibility },
     });
     return r.data;
+  }
+
+  async listCanvasAnnotations(canvasId: string): Promise<Array<{
+    id: string;
+    canvasId: string;
+    userId: string;
+    xPct: number;
+    yPct: number;
+    selector: string;
+    comment: string;
+    status: 'open' | 'resolved';
+    createdAtMs: number;
+  }>> {
+    const r = await this.transport.request<{
+      annotations?: Array<{
+        id: string;
+        canvasId: string;
+        userId: string;
+        xPct: number;
+        yPct: number;
+        selector: string;
+        comment: string;
+        status: 'open' | 'resolved';
+        createdAtMs: number;
+      }>;
+    }>({
+      method: 'GET',
+      path: `/local/canvases/${encodeURIComponent(canvasId)}/annotations`,
+    });
+    return Array.isArray(r.data?.annotations) ? r.data.annotations : [];
+  }
+
+  async createCanvasAnnotation(
+    canvasId: string,
+    payload: { xPct: number; yPct: number; selector?: string; comment: string; sendToBot?: boolean },
+  ) {
+    const r = await this.transport.request<{
+      ok: boolean;
+      sentToBot?: boolean;
+      annotation: {
+        id: string;
+        canvasId: string;
+        userId: string;
+        xPct: number;
+        yPct: number;
+        selector: string;
+        comment: string;
+        status: 'open' | 'resolved';
+        createdAtMs: number;
+      };
+    }>({
+      method: 'POST',
+      path: `/local/canvases/${encodeURIComponent(canvasId)}/annotations`,
+      body: payload,
+    });
+    return r.data;
+  }
+
+  async updateCanvasAnnotationStatus(
+    canvasId: string,
+    annotationId: string,
+    status: 'open' | 'resolved',
+  ) {
+    const r = await this.transport.request<{
+      ok: boolean;
+      annotation: {
+        id: string;
+        canvasId: string;
+        userId: string;
+        xPct: number;
+        yPct: number;
+        selector: string;
+        comment: string;
+        status: 'open' | 'resolved';
+        createdAtMs: number;
+      };
+    }>({
+      method: 'PATCH',
+      path: `/local/canvases/${encodeURIComponent(canvasId)}/annotations/${encodeURIComponent(annotationId)}`,
+      body: { status },
+    });
+    return r.data;
+  }
+
+  async deleteCanvasAnnotation(canvasId: string, annotationId: string): Promise<void> {
+    await this.transport.request({
+      method: 'DELETE',
+      path: `/local/canvases/${encodeURIComponent(canvasId)}/annotations/${encodeURIComponent(annotationId)}`,
+    });
   }
 
   // Plugins & Connectors
@@ -3394,10 +3545,66 @@ export class RokBotApi {
   }
 
   // Computers, Device, Notifications
-  async getComputers(): Promise<{ available: boolean; computers: ComputerNodeInfo[] }> {
-    const r = await this.transport.request<{ available: boolean; computers: ComputerNodeInfo[] }>({
+  async getComputers(): Promise<{
+    available: boolean;
+    computerControlEnabled?: boolean;
+    cuaPluginEnabled?: boolean;
+    hostLocalAvailable?: boolean;
+    computers: ComputerNodeInfo[];
+  }> {
+    const r = await this.transport.request<{
+      available: boolean;
+      computerControlEnabled?: boolean;
+      cuaPluginEnabled?: boolean;
+      hostLocalAvailable?: boolean;
+      computers: ComputerNodeInfo[];
+    }>({
       method: 'GET',
       path: '/local/computers',
+    });
+    return r.data;
+  }
+
+  async setComputerControlEnabled(enabled: boolean): Promise<{ ok: boolean; enabled: boolean }> {
+    const r = await this.transport.request<{ ok: boolean; enabled: boolean }>({
+      method: 'PATCH',
+      path: '/local/computers/cua/settings',
+      body: { enabled },
+    });
+    return r.data;
+  }
+
+  async updateComputer(
+    computerId: string,
+    patch: { label?: string; cuaEnabled?: boolean },
+  ): Promise<{ ok: boolean; computer?: ComputerNodeInfo }> {
+    const r = await this.transport.request<{ ok: boolean; computer?: ComputerNodeInfo }>({
+      method: 'PATCH',
+      path: `/local/computers/${encodeURIComponent(computerId)}`,
+      body: patch,
+    });
+    return r.data;
+  }
+
+  async emergencyStopComputer(
+    computerId: string,
+    reason?: string,
+  ): Promise<{ ok: boolean; computerId: string; stopped: boolean }> {
+    const r = await this.transport.request<{ ok: boolean; computerId: string; stopped: boolean }>({
+      method: 'POST',
+      path: `/local/computers/${encodeURIComponent(computerId)}/cua/stop`,
+      body: reason ? { reason } : {},
+    });
+    return r.data;
+  }
+
+  async resetComputerEmergencyStop(
+    computerId: string,
+  ): Promise<{ ok: boolean; computerId: string; stopped: boolean }> {
+    const r = await this.transport.request<{ ok: boolean; computerId: string; stopped: boolean }>({
+      method: 'POST',
+      path: `/local/computers/${encodeURIComponent(computerId)}/cua/reset-stop`,
+      body: {},
     });
     return r.data;
   }

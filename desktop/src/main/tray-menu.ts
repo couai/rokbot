@@ -22,6 +22,8 @@ export interface TrayStateSnapshot {
   attentionBots?: TrayAttentionBot[];
   language?: TrayLanguage;
   isAdmin?: boolean;
+  desktopMountVisible?: boolean;
+  spotlightShortcut?: string;
 }
 
 export interface TrackedTrayAgent {
@@ -169,6 +171,8 @@ export interface TrayAndMenuDeps {
   updatingIconPath?: string;
   onShowWindow: () => void;
   onToggleSpotlight?: () => void;
+  onToggleDesktopMount?: () => void;
+  onOpenWorkbenchPopout?: (tabId: string, title?: string) => void;
   onCheckForUpdates?: () => void;
   onMenuCommand: (cmd: DesktopMenuCommand) => void;
   onOpenAgent?: (agentId: string) => void;
@@ -213,6 +217,8 @@ export function buildTrayMenuTemplate(
     TrayAndMenuDeps,
     | 'onShowWindow'
     | 'onToggleSpotlight'
+    | 'onToggleDesktopMount'
+    | 'onOpenWorkbenchPopout'
     | 'onCheckForUpdates'
     | 'onMenuCommand'
     | 'onOpenAgent'
@@ -247,10 +253,34 @@ export function buildTrayMenuTemplate(
       : []),
     { label: tMain('显示主窗口', 'Show Main Window', lang), click: () => deps.onShowWindow() },
     {
-      label: tMain('快捷唤起 (Spotlight)', 'Spotlight', lang),
-      accelerator: 'CmdOrCtrl+Shift+Space',
+      label: tMain('全局快问', 'Quick Ask', lang),
+      accelerator: state.spotlightShortcut || (process.platform === 'linux' ? 'Control+Alt+Space' : 'Alt+Space'),
       click: () => deps.onToggleSpotlight?.(),
     },
+    ...(deps.onOpenWorkbenchPopout
+      ? [
+          {
+            label: tMain('悬浮窗：编码工作台', 'Floating: Coding Workbench', lang),
+            click: () => deps.onOpenWorkbenchPopout?.('coding-workbench', 'Coding Workbench'),
+          } as MenuItemConstructorOptions,
+          {
+            label: tMain('悬浮窗：Antigravity 远程', 'Floating: Antigravity Remote', lang),
+            click: () => deps.onOpenWorkbenchPopout?.('agy-remote', 'Antigravity Remote'),
+          } as MenuItemConstructorOptions,
+        ]
+      : []),
+    ...(deps.onToggleDesktopMount
+      ? [
+          {
+            label: state.desktopMountVisible
+              ? tMain('从桌面隐藏 Bot', 'Hide Bot from Desktop', lang)
+              : tMain('在桌面上显示 Bot', 'Show Bot on Desktop', lang),
+            type: 'checkbox' as const,
+            checked: Boolean(state.desktopMountVisible),
+            click: () => deps.onToggleDesktopMount?.(),
+          } as MenuItemConstructorOptions,
+        ]
+      : []),
     {
       label: tMain('新建对话', 'New Chat', lang),
       click: () => {
@@ -429,7 +459,7 @@ export function buildDockMenuTemplate(deps: DockMenuDeps): MenuItemConstructorOp
       },
     },
     {
-      label: tMain('快捷搜索', 'Spotlight', lang),
+      label: tMain('全局快问', 'Quick Ask', lang),
       click: () => deps.onToggleSpotlight?.(),
     },
     { type: 'separator' },
@@ -552,8 +582,8 @@ export function installApplicationMenu(
       submenu: [
         { label: tMain('搜索', 'Search', lang), accelerator: 'CmdOrCtrl+K', click: send('search') },
         {
-          label: tMain('快捷搜索', 'Spotlight', lang),
-          accelerator: 'CmdOrCtrl+Shift+Space',
+          label: tMain('全局快问', 'Quick Ask', lang),
+          accelerator: process.platform === 'linux' ? 'Control+Alt+Space' : 'Alt+Space',
           click: () => onToggleSpotlight?.(),
         },
         { label: tMain('切换详情面板', 'Toggle Detail Panel', lang), accelerator: 'CmdOrCtrl+\\', click: send('toggle-right-panel') },

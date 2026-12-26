@@ -7,6 +7,11 @@ import { useRosterStore } from '@/stores/roster-store';
 import { resetWorkspaceForAccountSwitch, useSessionStore } from '@/stores/session-store';
 import { useUiStore, type SettingsAnchor } from '@/stores/ui-store';
 import type { AgentSummary } from '@rokbot/protocol';
+import { DesktopMountShell } from '@/components/workspace/DesktopMountShell';
+import { CallBarShell } from '@/components/workspace/CallBarShell';
+import { CuaIndicatorShell } from '@/components/workspace/CuaIndicatorShell';
+import { ScreenPickOverlayShell } from '@/components/workspace/ScreenPickOverlayShell';
+import { FloatingApprovalShell } from '@/components/workspace/FloatingApprovalShell';
 
 const TITLE_PREFIX_SEPS = new Set([' ', '·', ':', '：', '-', '—']);
 
@@ -167,6 +172,7 @@ import { GlobalCanvasViewerHost } from '@/components/canvas/CanvasViewerModal';
 import { RokBotLivingLogo } from '@/components/common/LivingLogo';
 import { LoginPage, parseConnectDeepLink } from '@/components/login/LoginPage';
 import { PopoutChatShell } from '@/components/workspace/PopoutChatShell';
+import { PopoutWorkbenchShell } from '@/components/workspace/PopoutWorkbenchShell';
 import { SpotlightShell } from '@/components/workspace/SpotlightShell';
 import { mapDeepLinkAnchor, WorkspacePage } from '@/components/workspace/WorkspacePage';
 
@@ -341,7 +347,49 @@ export const App: React.FC = () => {
     }
   }, []);
 
+  const searchParams =
+    typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
+  const boot = getBootSnapshot();
+  const isSpotlightShell =
+    searchParams?.get('spotlight') === '1' || boot?.windowRole === 'spotlight';
+  const isDesktopMountShell =
+    searchParams?.get('desktopMount') === '1' || boot?.windowRole === 'desktop-mount';
+  const isCallBarShell =
+    searchParams?.get('callBar') === '1' || boot?.windowRole === 'call-bar';
+  const isCuaIndicatorShell =
+    searchParams?.get('cuaIndicator') === '1' || boot?.windowRole === 'cua-indicator';
+  const isScreenPickOverlayShell =
+    searchParams?.get('screenPickOverlay') === '1' || boot?.windowRole === 'screen-pick-overlay';
+  const isFloatingApprovalShell =
+    searchParams?.get('floatingApproval') === '1' || boot?.windowRole === 'floating-approval';
+  const isTransparentShell =
+    isDesktopMountShell || isCallBarShell || isSpotlightShell || isCuaIndicatorShell || isScreenPickOverlayShell || isFloatingApprovalShell;
+  const isPopoutShell =
+    searchParams?.get('popout') === '1' || boot?.windowRole === 'popout';
+  const popoutAgentId =
+    searchParams?.get('agentId') || boot?.popoutAgentId || '';
+  const isWorkbenchPopoutShell =
+    searchParams?.get('workbenchPopout') === '1' || boot?.windowRole === 'workbench-popout';
+  const popoutWorkbenchTabId =
+    searchParams?.get('tabId') || boot?.popoutWorkbenchTabId || 'coding-workbench';
+  const popoutWorkbenchTitle =
+    searchParams?.get('title') || boot?.popoutWorkbenchTitle || undefined;
+  const popoutWorkbenchMachineId =
+    searchParams?.get('machineId') || undefined;
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    if (isTransparentShell) {
+      document.documentElement.classList.add('rok-transparent-shell');
+    } else {
+      document.documentElement.classList.remove('rok-transparent-shell');
+    }
+  }, [isTransparentShell]);
+
   if (!initialized) {
+    if (isTransparentShell) {
+      return <div className="h-full w-full bg-transparent" />;
+    }
     return (
       <div className="h-full w-full flex flex-col items-center justify-center gap-3 bg-[var(--rok-bg-paper)] text-[var(--rok-text-muted)]">
         <RokBotLivingLogo state="connecting" size={52} />
@@ -350,22 +398,32 @@ export const App: React.FC = () => {
     );
   }
 
-  const searchParams =
-    typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
-  const boot = getBootSnapshot();
-  const isSpotlightShell =
-    searchParams?.get('spotlight') === '1' || boot?.windowRole === 'spotlight';
-  const isPopoutShell =
-    searchParams?.get('popout') === '1' || boot?.windowRole === 'popout';
-  const popoutAgentId =
-    searchParams?.get('agentId') || boot?.popoutAgentId || '';
+  if ((route === 'login' || !authenticated) && (isDesktopMountShell || isCallBarShell || isCuaIndicatorShell || isScreenPickOverlayShell || isFloatingApprovalShell)) {
+    return null;
+  }
 
   return (
     <>
       {route === 'login' || !authenticated ? (
         <LoginPage />
+      ) : isScreenPickOverlayShell ? (
+        <ScreenPickOverlayShell />
+      ) : isFloatingApprovalShell ? (
+        <FloatingApprovalShell />
+      ) : isCuaIndicatorShell ? (
+        <CuaIndicatorShell />
+      ) : isDesktopMountShell ? (
+        <DesktopMountShell />
+      ) : isCallBarShell ? (
+        <CallBarShell />
       ) : isSpotlightShell ? (
         <SpotlightShell />
+      ) : isWorkbenchPopoutShell ? (
+        <PopoutWorkbenchShell
+          tabId={popoutWorkbenchTabId}
+          initialTitle={popoutWorkbenchTitle}
+          initialMachineId={popoutWorkbenchMachineId}
+        />
       ) : isPopoutShell && popoutAgentId ? (
         <PopoutChatShell agentId={popoutAgentId} />
       ) : (

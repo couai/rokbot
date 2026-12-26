@@ -121,6 +121,7 @@ COPY docker/sand-box-timezone /usr/local/bin/sand-box-timezone
 COPY docker/box-doctor /usr/local/bin/box-doctor
 COPY docker/rokbot-office /usr/local/bin/rokbot-office
 COPY docker/rokbot-stealth /usr/local/bin/rokbot-stealth
+COPY docker/rokbot-shared-browser /usr/local/bin/rokbot-shared-browser
 COPY docker/stealth/*.mjs /usr/local/share/rokbot/stealth/
 COPY docker/chromium-policy.json /etc/chromium/policies/managed/rokbot-policy.json
 COPY docker/start-openbox.sh /usr/local/bin/start-openbox.sh
@@ -137,6 +138,7 @@ RUN chmod +x \
       /usr/local/bin/box-doctor \
       /usr/local/bin/rokbot-office \
       /usr/local/bin/rokbot-stealth \
+      /usr/local/bin/rokbot-shared-browser \
       /usr/local/bin/start-openbox.sh \
       /etc/xdg/openbox/autostart \
       /usr/local/share/rokbot/make-wallpaper.py \

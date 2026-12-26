@@ -952,12 +952,14 @@ private struct PluginSandboxedWebView: UIViewRepresentable {
 struct PluginMarketplaceView: View {
     @Bindable var session: AppSessionViewModel
     var embeddedInNavigation: Bool = false
+    var onOpenComputers: (() -> Void)? = nil
 
     var body: some View {
         UnifiedMarketplaceView(
             session: session,
             embeddedInNavigation: embeddedInNavigation,
-            initialChip: .all
+            initialChip: .all,
+            onOpenComputers: onOpenComputers
         )
     }
 }

@@ -791,3 +791,96 @@ export function countModelsByModality(entries: SyncedModelEntry[]): Record<Model
   }
   return counts;
 }
+
+export type ModelVisionCapability = 'supported' | 'unsupported' | 'unknown';
+
+const VISION_EXPLICIT_TOKEN_RE = /(?:^|[-_/])(?:vision|vl|multimodal|omni|pixtral|llava|internvl|qvq)(?:$|[-_/\d])/;
+const VISION_MINICPM_RE = /minicpm-v/;
+const VISION_GLM_V_RE = /^glm-\d+(?:\.\d+)?v(?:$|[-_])/;
+const VISION_OPENAI_RE = /^(?:gpt-4o|chatgpt-4o|gpt-4-turbo|gpt-4\.1|gpt-4\.5|gpt-5|gpt-6|o1(?!-mini)|o3(?!-mini)|o4-mini)/;
+const VISION_ANTHROPIC_RE = /^claude-(?:3|4|5|opus|sonnet|haiku)/;
+const VISION_GEMINI_EXCLUDE_RE = /(?:embedding|decision|imagen|veo|tts)/;
+const VISION_GROK_RE = /^grok-(?:2-vision|3|4)/;
+const VISION_QWEN_RE = /^qwen(?:3\.5|2\.5-vl|2-vl|3-vl|-vl|-omni)/;
+const VISION_KIMI_RE = /^kimi-k2\.5/;
+const VISION_LLAMA4_RE = /^llama-4/;
+const VISION_DOUBAO_RE = /^doubao-seed-1[.-]6/;
+const VISION_MISTRAL_RE = /^mistral-(?:small|medium|large)-3/;
+
+const TEXT_ONLY_DEEPSEEK_RE = /^deepseek-(?:chat|reasoner|r1|v2|v3|coder)/;
+const TEXT_ONLY_OPENAI_RE = /^(?:o1-mini|o3-mini|gpt-3\.5|codestral|devstral)/;
+const TEXT_ONLY_QWEN_CODER_RE = /^qwen.*-coder/;
+const TEXT_ONLY_GLM_RE = /^glm-4-(?:flash|air|plus)|^glm-4\.[567](?![v\d])/i;
+const TEXT_ONLY_KIMI_K2_RE = /^kimi-k2(?!\.5)(?:$|[-_])/;
+const TEXT_ONLY_MINIMAX_RE = /^minimax-(?:m1|m2|text)/;
+
+function normalizeBareModelIdForVision(modelId: string): string {
+  let clean = String(modelId ?? '').trim().toLowerCase();
+  if (!clean) return '';
+  clean = clean.replace(/^(?:cn|us|eu|ap|sg|jp|hk|global):/, '');
+  clean = clean.replace(/:(?:free|beta|extended|thinking|online|nitro|floor|exacto|batch)$/i, '');
+  clean = clean.replace(/@(?:default|latest|\d{8})$/i, '');
+  const slash = clean.lastIndexOf('/');
+  if (slash >= 0) clean = clean.slice(slash + 1);
+  return clean;
+}
+
+export function inferModelVisionCapability(
+  modelId: string,
+  opts?: { inputModalities?: readonly string[] },
+): ModelVisionCapability {
+  const mods = Array.isArray(opts?.inputModalities)
+    ? opts!.inputModalities!.map((m) => String(m ?? '').trim().toLowerCase()).filter(Boolean)
+    : [];
+  if (mods.length > 0) {
+    return mods.includes('image') || mods.includes('vision') ? 'supported' : 'unsupported';
+  }
+
+  const bare = normalizeBareModelIdForVision(modelId);
+  if (!bare) return 'unknown';
+
+  const hasExplicitVisionMarker =
+    VISION_EXPLICIT_TOKEN_RE.test(bare) ||
+    VISION_MINICPM_RE.test(bare) ||
+    VISION_GLM_V_RE.test(bare);
+
+  // Explicit text-only models (unless overridden by explicit vision/vl token)
+  if (bare === 'demo' || bare.startsWith('rokbot-demo-')) return 'unsupported';
+  if (!hasExplicitVisionMarker) {
+    if (
+      TEXT_ONLY_DEEPSEEK_RE.test(bare) ||
+      TEXT_ONLY_OPENAI_RE.test(bare) ||
+      TEXT_ONLY_QWEN_CODER_RE.test(bare) ||
+      TEXT_ONLY_GLM_RE.test(bare) ||
+      TEXT_ONLY_KIMI_K2_RE.test(bare) ||
+      TEXT_ONLY_MINIMAX_RE.test(bare)
+    ) {
+      return 'unsupported';
+    }
+  }
+
+  // Explicit native-vision models
+  if (hasExplicitVisionMarker) return 'supported';
+  if (
+    VISION_OPENAI_RE.test(bare) ||
+    VISION_ANTHROPIC_RE.test(bare) ||
+    (bare.startsWith('gemini-') && !VISION_GEMINI_EXCLUDE_RE.test(bare)) ||
+    VISION_GROK_RE.test(bare) ||
+    VISION_QWEN_RE.test(bare) ||
+    VISION_KIMI_RE.test(bare) ||
+    VISION_LLAMA4_RE.test(bare) ||
+    VISION_DOUBAO_RE.test(bare) ||
+    VISION_MISTRAL_RE.test(bare)
+  ) {
+    return 'supported';
+  }
+
+  return 'unknown';
+}
+
+export function modelSupportsNativeVision(
+  modelId: string,
+  opts?: { inputModalities?: readonly string[] },
+): boolean {
+  return inferModelVisionCapability(modelId, opts) === 'supported';
+}

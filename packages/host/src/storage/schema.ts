@@ -432,6 +432,19 @@ CREATE TABLE IF NOT EXISTS canvases (
   updated_at_ms INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS canvas_annotations (
+  id TEXT PRIMARY KEY,
+  canvas_id TEXT NOT NULL REFERENCES canvases(id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL,
+  x_pct REAL NOT NULL,
+  y_pct REAL NOT NULL,
+  selector TEXT NOT NULL DEFAULT '',
+  comment TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'resolved')),
+  created_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_canvas_annotations_canvas ON canvas_annotations(canvas_id, created_at_ms ASC);
+
 CREATE TABLE IF NOT EXISTS webhooks (
   id TEXT PRIMARY KEY,
   agent_id TEXT REFERENCES agents(id) ON DELETE CASCADE,
@@ -830,6 +843,7 @@ export function openSqlite(dbPath: string): Database.Database {
   ensureColumn(db, 'connector_accounts', 'owner_user_id', 'TEXT');
   ensureColumn(db, 'auto_approve_rules', 'owner_user_id', 'TEXT');
   ensureColumn(db, 'webhooks', 'owner_user_id', 'TEXT');
+  ensureColumn(db, 'webhooks', 'headers_json', "TEXT NOT NULL DEFAULT '{}'");
   try {
     db.exec(
       `UPDATE webhooks
@@ -839,6 +853,20 @@ export function openSqlite(dbPath: string): Database.Database {
   } catch {
     // ignore if legacy table shape differs
   }
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS canvas_annotations (
+      id TEXT PRIMARY KEY,
+      canvas_id TEXT NOT NULL REFERENCES canvases(id) ON DELETE CASCADE,
+      user_id TEXT NOT NULL,
+      x_pct REAL NOT NULL,
+      y_pct REAL NOT NULL,
+      selector TEXT NOT NULL DEFAULT '',
+      comment TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'resolved')),
+      created_at_ms INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_canvas_annotations_canvas ON canvas_annotations(canvas_id, created_at_ms ASC);
+  `);
   db.exec(`
     CREATE TABLE IF NOT EXISTS user_quotas (
       user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,

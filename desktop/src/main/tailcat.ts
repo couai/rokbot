@@ -32,6 +32,13 @@ export interface TailcatOptions {
   fetchImpl?: typeof fetch;
   onStatusChange?: (status: TailcatStatus) => void;
   onReady?: (localUrl: string) => void;
+  onTunnelUnhealthy?: (reason?: string) => void;
+}
+
+function normalizeTunnelPath(raw?: string | null): string | null {
+  const trimmed = typeof raw === 'string' ? raw.trim() : '';
+  if (!trimmed || trimmed.toLowerCase() === 'unknown') return null;
+  return trimmed;
 }
 
 export function looksLikeTailcatInput(value: string | null | undefined): boolean {
@@ -103,6 +110,7 @@ export class TailcatManager {
   private readonly fetchImpl: typeof fetch;
   private readonly onStatusChange?: (status: TailcatStatus) => void;
   private onReady?: (localUrl: string) => void;
+  private onTunnelUnhealthy?: (reason?: string) => void;
   private readonly readyWaiters = new Set<(localUrl: string | null) => void>();
 
   private enabled: boolean;
@@ -118,6 +126,8 @@ export class TailcatManager {
   private restartTimer: NodeJS.Timeout | null = null;
   private restartFailures = 0;
   private wakeProbeInFlight: Promise<boolean> | null = null;
+  private forwardStartedAtMs = 0;
+  private unhealthyNotifiedForProc = false;
 
   constructor(options: TailcatOptions) {
     this.explicitBinaryPath = options.binaryPath?.trim() || undefined;
@@ -127,6 +137,7 @@ export class TailcatManager {
     this.enabled = options.enabled ?? true;
     this.onStatusChange = options.onStatusChange;
     this.onReady = options.onReady;
+    this.onTunnelUnhealthy = options.onTunnelUnhealthy;
     this.resolvedBinaryPath = this.locateBinary();
     this.available = Boolean(this.resolvedBinaryPath);
     if (!this.enabled) {
@@ -264,7 +275,10 @@ export class TailcatManager {
     return this.getStatus();
   }
 
-  async syncAccount(account: { tailcatLink?: string | null; preferTailcat?: boolean } | null): Promise<TailcatStatus> {
+  async syncAccount(
+    account: { tailcatLink?: string | null; preferTailcat?: boolean } | null,
+    opts?: { waitForReadyMs?: number },
+  ): Promise<TailcatStatus> {
     const rawLink = account?.tailcatLink?.trim() || '';
     const wantsTailcat = Boolean(account && account.preferTailcat !== false && isTailcatAddress(rawLink));
     if (!wantsTailcat) {
@@ -290,7 +304,7 @@ export class TailcatManager {
       return this.getStatus();
     }
 
-    if (this.activeLink === normalized && this.proc && this.state === 'running') {
+    if (this.activeLink === normalized && this.proc && (this.state === 'running' || this.state === 'starting')) {
       return this.getStatus();
     }
     this.activeLink = normalized;
@@ -308,12 +322,26 @@ export class TailcatManager {
       this.emitStatus();
       return this.getStatus();
     }
-    await this.startForward(normalized);
+    const waitMs = opts?.waitForReadyMs ?? 2_500;
+    await this.startForward(normalized, waitMs);
     return this.getStatus();
   }
 
   setOnReady(cb: ((localUrl: string) => void) | undefined): void {
     this.onReady = cb;
+  }
+
+  setOnUnhealthy(cb: ((reason?: string) => void) | undefined): void {
+    this.onTunnelUnhealthy = cb;
+  }
+
+  reportTransportFailure(reason?: string): void {
+    if (!this.enabled || !this.proc || this.state !== 'running') return;
+    this.state = 'error';
+    this.tunnelPath = null;
+    this.lastError = reason?.trim() || 'Tailcat tunnel stalled';
+    this.emitStatus();
+    this.notifyUnhealthyOnce(this.proc, this.lastError);
   }
 
   async ensureHealthyOnWake(probeTimeoutMs = 3_000): Promise<boolean> {
@@ -342,6 +370,13 @@ export class TailcatManager {
       }
       if (!this.enabled || !this.activeLink) return false;
       const nextUrl = await this.startForward(this.activeLink, 8_000).catch(() => null);
+      if (!nextUrl) {
+        try {
+          this.onTunnelUnhealthy?.('Wake health probe failed');
+        } catch {
+          // ignore callback errors
+        }
+      }
       return Boolean(nextUrl);
     })();
     this.wakeProbeInFlight = task;
@@ -351,6 +386,62 @@ export class TailcatManager {
       if (this.wakeProbeInFlight === task) {
         this.wakeProbeInFlight = null;
       }
+    }
+  }
+
+  private promoteToRunning(child: ChildProcess): void {
+    if (this.proc !== child || !this.enabled) return;
+    const wasRunning = this.state === 'running';
+    this.restartFailures = 0;
+    this.state = 'running';
+    this.lastError = undefined;
+    this.unhealthyNotifiedForProc = false;
+    this.emitStatus();
+    if (this.localUrl) {
+      this.resolveReadyWaiters(this.localUrl);
+      if (!wasRunning) {
+        try {
+          this.onReady?.(this.localUrl);
+        } catch {
+          // ignore callback errors
+        }
+      }
+    }
+  }
+
+  private notifyUnhealthyOnce(child: ChildProcess, reason?: string): void {
+    if (this.proc !== child || this.unhealthyNotifiedForProc) return;
+    this.unhealthyNotifiedForProc = true;
+    try {
+      this.onTunnelUnhealthy?.(reason);
+    } catch {
+      // ignore callback errors
+    }
+  }
+
+  private async probeStartupHealth(child: ChildProcess, localUrl: string, timeoutMs = 4_000): Promise<void> {
+    const probeUrl = `${localUrl.replace(/\/+$/, '')}/health`;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), Math.max(500, timeoutMs));
+    timer.unref?.();
+    try {
+      const res = await this.fetchImpl(probeUrl, {
+        method: 'GET',
+        headers: { Connection: 'close' },
+        signal: ctrl.signal,
+      });
+      if (this.proc !== child || !this.enabled) return;
+      if (res.status >= 200 && res.status < 500) {
+        this.promoteToRunning(child);
+      } else if (this.state !== 'running') {
+        this.notifyUnhealthyOnce(child, 'Tailcat startup health probe failed');
+      }
+    } catch {
+      if (this.proc === child && this.state !== 'running') {
+        this.notifyUnhealthyOnce(child, 'Tailcat startup health probe failed');
+      }
+    } finally {
+      clearTimeout(timer);
     }
   }
 
@@ -393,6 +484,8 @@ export class TailcatManager {
     this.lastError = undefined;
     this.tunnelPath = null;
     this.localUrl = null;
+    this.forwardStartedAtMs = Date.now();
+    this.unhealthyNotifiedForProc = false;
     this.emitStatus();
 
     const child = spawn(binary, [], {
@@ -426,7 +519,7 @@ export class TailcatManager {
       ? new Promise<string | null>((resolve) => {
           const timer = setTimeout(() => {
             this.readyWaiters.delete(onDone);
-            resolve(this.localUrl);
+            resolve(this.state === 'running' ? this.localUrl : null);
           }, waitForReadyMs);
           timer.unref?.();
           const onDone = (url: string | null) => {
@@ -435,7 +528,7 @@ export class TailcatManager {
           };
           this.readyWaiters.add(onDone);
         })
-      : Promise.resolve(this.localUrl);
+      : Promise.resolve<string | null>(null);
 
     rl.on('line', (line) => {
       if (this.proc !== child) return;
@@ -452,35 +545,59 @@ export class TailcatManager {
           this.state = 'error';
           this.emitStatus();
           this.resolveReadyWaiters(null);
+          this.notifyUnhealthyOnce(child, this.lastError);
           return;
         }
         if (msg.ready) {
-          this.restartFailures = 0;
           if (msg.identity !== undefined) {
             void this.saveIdentity(msg.identity).catch(() => undefined);
           }
           if (msg.status?.localURL) {
             this.localUrl = msg.status.localURL;
           }
-          if (msg.status?.path) {
-            this.tunnelPath = msg.status.path;
-          }
-          this.state = 'running';
-          this.lastError = undefined;
-          this.emitStatus();
-          if (this.localUrl) {
-            this.resolveReadyWaiters(this.localUrl);
-            try {
-              this.onReady?.(this.localUrl);
-            } catch {
-              // ignore callback errors
+          this.tunnelPath = normalizeTunnelPath(msg.status?.path);
+          const helperState = msg.status?.state;
+          if (helperState === 'ready' || helperState === 'running' || helperState === undefined) {
+            this.promoteToRunning(child);
+          } else {
+            this.state = 'starting';
+            this.emitStatus();
+            if (this.localUrl) {
+              void this.probeStartupHealth(
+                child,
+                this.localUrl,
+                Math.min(Math.max(waitForReadyMs, 3_500), 6_000),
+              );
             }
           }
         } else if (msg.status) {
           if (msg.status.localURL) this.localUrl = msg.status.localURL;
-          if (msg.status.path) this.tunnelPath = msg.status.path;
-          if (msg.status.error) this.lastError = msg.status.error;
-          this.emitStatus();
+          if ('path' in msg.status) {
+            this.tunnelPath = normalizeTunnelPath(msg.status.path);
+          }
+          const helperState = msg.status.state;
+          if (helperState === 'ready' || helperState === 'running') {
+            this.promoteToRunning(child);
+          } else if (helperState === 'connecting') {
+            if (this.state === 'running') {
+              this.state = 'starting';
+              this.tunnelPath = null;
+              if (msg.status.error) this.lastError = msg.status.error;
+              this.emitStatus();
+              this.notifyUnhealthyOnce(child, msg.status.error || 'Tailcat peer disconnected');
+            } else if (this.state === 'starting' || this.state === 'error') {
+              if (msg.status.error || Date.now() - this.forwardStartedAtMs >= 12_000) {
+                this.lastError = msg.status.error || 'Tailcat peer unreachable';
+                this.state = 'error';
+                this.emitStatus();
+                this.resolveReadyWaiters(null);
+                this.notifyUnhealthyOnce(child, this.lastError);
+              }
+            }
+          } else {
+            if (msg.status.error) this.lastError = msg.status.error;
+            this.emitStatus();
+          }
         }
       } catch {
         // ignore non-JSON debug line

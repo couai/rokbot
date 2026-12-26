@@ -93,7 +93,8 @@ describe('Admin UI (/admin/) cleanroom console', () => {
     expect(ADMIN_HTML).toContain('/model/test');
     expect(ADMIN_HTML).toContain('/model/routing-log');
     expect(ADMIN_HTML).toContain('/media-config');
-    expect(ADMIN_HTML).toContain('cua-driver');
+    expect(ADMIN_HTML).toContain('/computers/cua/settings');
+    expect(ADMIN_HTML).toContain('computer_observe');
     expect(ADMIN_HTML).toContain('/connectors');
     expect(ADMIN_HTML).toContain('rokbot-local://connect');
     expect(ADMIN_HTML).toContain('设备与会话');

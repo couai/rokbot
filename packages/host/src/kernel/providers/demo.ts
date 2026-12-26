@@ -144,16 +144,20 @@ export class DemoLlmProvider implements LlmProvider {
         prompt.includes('控制桌面')
       ) {
         const cuaTool = lower.includes('display')
-          ? 'plg_cua_driver_cua_displays'
+          ? 'computer_displays'
           : lower.includes('window')
-            ? 'plg_cua_driver_cua_list_windows'
+            ? 'computer_window'
             : lower.includes('click')
-              ? 'plg_cua_driver_cua_click'
-              : 'plg_cua_driver_cua_screenshot';
+              ? 'computer_act'
+              : 'computer_observe';
         const cuaArgs =
-          cuaTool === 'plg_cua_driver_cua_click'
-            ? { x: 120, y: 240, button: 'left' }
-            : { format: 'png' };
+          cuaTool === 'computer_act'
+            ? { action: 'click', x: 120, y: 240, button: 'left' }
+            : cuaTool === 'computer_window'
+              ? { operation: 'list' }
+              : cuaTool === 'computer_displays'
+                ? {}
+                : { format: 'png' };
         yield {
           type: 'tool-call',
           call: {

@@ -37,10 +37,27 @@
 ## Product Showcase
 
 <div align="center">
-  <a href="https://rokbot.cosfoc.com/media/rokbot-intro.mp4?v=0.1.25-studio2">
-    <img src="docs/assets/intro-poster.png" alt="Watch the RokBot Launch Film (1080p, 1:32)" width="90%" />
-  </a>
-  <p><strong>▶ Click the cover to play 1080p HD video</strong> — <a href="https://rokbot.cosfoc.com/media/rokbot-intro.mp4?v=0.1.25-studio2">English (1:32)</a> · <a href="https://rokbot.cosfoc.com/media/rokbot-intro-zh.mp4?v=0.1.25-studio2">中文版 (1:31)</a> · <a href="https://rokbot.cosfoc.com/en/#video">Watch on Website</a></p>
+  <table>
+    <tr>
+      <th align="center">RokBot 2.0 Launch Film</th>
+      <th align="center">RokBot 1.0 Intro Film</th>
+    </tr>
+    <tr>
+      <td align="center">
+        <a href="https://rokbot.cosfoc.com/media/rokbot-intro.mp4?v=2.0-r3">
+          <img src="docs/assets/intro-poster.png" alt="Watch the RokBot 2.0 Launch Film (1080p, 1:24)" width="100%" />
+        </a><br />
+        <a href="https://rokbot.cosfoc.com/media/rokbot-intro.mp4?v=2.0-r3">English (1:24)</a> · <a href="https://rokbot.cosfoc.com/media/rokbot-intro-zh.mp4?v=2.0-r3">中文版 (1:22)</a>
+      </td>
+      <td align="center">
+        <a href="https://rokbot.cosfoc.com/media/rokbot-intro-v1.mp4?v=1.0">
+          <img src="docs/assets/intro-poster-v1.png" alt="Watch the RokBot 1.0 Intro Film (1080p, 1:32)" width="100%" />
+        </a><br />
+        <a href="https://rokbot.cosfoc.com/media/rokbot-intro-v1.mp4?v=1.0">English (1:32)</a> · <a href="https://rokbot.cosfoc.com/media/rokbot-intro-v1-zh.mp4?v=1.0">中文版 (1:31)</a>
+      </td>
+    </tr>
+  </table>
+  <p><strong>▶ Click either cover to play 1080p HD video</strong> — or <a href="https://rokbot.cosfoc.com/en/#video">watch both on the website</a></p>
 </div>
 
 | Desktop Workspace | Mobile App Experience |
@@ -60,20 +77,25 @@
 | :---: | :---: | :---: |
 | <img src="docs/assets/screenshots/en/canvas-share.webp" width="260" alt="Interactive Canvas (English)" /> | <img src="docs/assets/screenshots/en/usage-analytics.webp" width="260" alt="Usage Analytics (English)" /> | <img src="docs/assets/screenshots/en/plugins-marketplace.webp" width="260" alt="Plugin Marketplace (English)" /> |
 
+| Point & Chat + Bot Search | Live Screen-Vision CallBar | Desktop Quick Access | Floating CUA Approval |
+| :---: | :---: | :---: | :---: |
+| <img src="docs/assets/screenshots/en/spotlight-quick-ask.png" width="220" alt="Point &amp; Chat with Searchable Bot Picker" /> | <img src="docs/assets/screenshots/en/callbar-live-vision.png" width="180" alt="Click-Through Live Screen-Vision CallBar" /> | <img src="docs/assets/screenshots/en/desktop-quick-access.png" width="220" alt="Desktop Quick Access Top-Level Settings" /> | <img src="docs/assets/screenshots/en/floating-approval.png" width="200" alt="Transparent Floating CUA Approval Card" /> |
+
 </details>
 
 ---
 
 ## Why Builders Love RokBot
 
+- **🎯 Point & Chat & Floating Desktop Bot**: Transparent click-through floating Bot on your desktop (0-offset right-click search). Press `Option + Space` (custom shortcut, dedicated **Desktop Quick Access** settings menu, hold-key trigger) to pick any screen region — including RokBot's own windows — press `Tab` to switch Bots, and use voice input, voice calls, or interactive zoom lightbox inline.
+- **🎙️ Live Screen-Vision Voice & Floating CallBar**: Realtime VAD voice calls with live screen vision, a click-through top **CallBar** preserving multi-turn transcripts, in-call task cancellation, auto-redial, mic stall diagnostics, iOS hardware AEC & streaming dictation.
 - **🤖 Autonomous Multi-Bot Teams & Durable Memory**: Living organic avatars, group rooms with `@mention` delegation, human-readable Markdown memory (`profile.md` + `log/*.md`), proactive check-ins, and lossless context compaction.
-- **🖥️ Hands, Eyes & Real Sandboxed Computers (`boxd`)**: Isolated Debian Linux desktops with Chromium/Playwright, up to **8 concurrent Fork desktops**, and touch-friendly **live noVNC takeover** — guarded by approval cards, secret vault isolation, and Auto-Review.
-- **📄 In-Process Vector PDF & Zero-Screenshot Browser**: Built-in **VMPrint** generates publication-grade CJK/English vector PDFs in-process (even in **No-Box** mode); optional **Oasis** adds L1 zero-screenshot browsing (0 vision tokens) with automatic `Web → Oasis → Cloud Chromium → Desktop GUI` escalation.
-- **🔀 Any Model, OAuth Hot-Reload & 12 Fallbacks**: Mix API keys and direct **OAuth login** (OpenAI, Claude, Gemini, GitHub Copilot, Qwen, custom endpoints). Switch per bot **without restarting the Host**, backed by realtime token & cost analytics.
-- **📱 Six True Native Platforms — Not Web Wrappers**: **Web**, **Electron Desktop**, **native SwiftUI iOS**, and **native Jetpack Compose Android** share one typed protocol and design-token system — with **38 locales**, haptics, gestures, and **`RBDELTA1` binary delta OTA** via Cloudflare R2 CDN.
-- **🎙️ Realtime Voice, Live Canvas & Coding Workbench**: Low-latency VAD voice calls with inline voice-note transcription, shareable HTML/JS **Interactive Canvas**, and built-in **Coding Workbench** (Codex / Claude Code + Git diff).
-- **🧩 Hot-Plug Plugin Platform v2 & `agy-remote`**: Third-party HTTPS registries, live reload, **built-in override with one-click revert**, and **cross-plugin event triggers that auto-wake Bots** — plus flagship **`agy-remote`** bridging local Antigravity Desktop right into chat.
-- **🔐 Built-in Tailcat P2P + `npx rokbot` TUI**: Encrypted remote access with QR pairing (no public IP or port forwarding) alongside a zero-dependency full-screen terminal UI to manage deployments, models, bots, and diagnostics.
+- **🖥️ Sandboxed Computers (`boxd`), Shared Browser & Native CUA v2**: Isolated Debian Linux desktops with LibreOffice, Chromium/Playwright stealth upgrades, up to **8 concurrent Fork desktops**, **noVNC** takeover, **Shared Browser** local-to-cloud login sync (no repeated remote CAPTCHAs), Instabox **30-min idle auto-suspend**, and `cua_batch` local automation with live stop card & transparent floating approvals.
+- **📄 Canvas Pin Annotations, VMPrint PDF & Detached Workbenches**: Pin, region, or text-selection **Canvas annotations** sent back as rich feedback cards; built-in **VMPrint** vector PDF (works in No-Box mode); optional **Oasis** L1 zero-screenshot browser; **Coding Workbench** (Codex / Claude Code) & **`agy-remote`** detached always-on-top floating windows.
+- **🔀 OAuth 2.1 Hot-Reload, 12 Fallbacks & Adaptive Routing**: Mix API keys and direct **OAuth 2.1 DCR** login (OpenAI, Claude, Gemini, GitHub Copilot, Qwen, custom endpoints) with in-chat auth cards, adaptive decision model routing, and realtime token & cost analytics.
+- **📅 7-Mode Visual Routines, FTS5 Search & Strict Multi-Tenant Privacy**: Visual routine scheduler across all 6 platforms (no raw Cron), `Cmd/Ctrl+L` partial-quote composer, cross-bot FTS5 message/media search, fuzzy Settings search, visual Webhook header/secret editor, unlimited chat file uploads (removed 25MB limit), and strict data-plane / control-plane multi-tenant isolation.
+- **📱 Six True Native Platforms & Delta OTA**: **Web**, **Electron Desktop**, **native SwiftUI iOS** (TestFlight public beta), and **native Jetpack Compose Android** share one typed protocol and design-token system — with **38 locales**, fast background reconnect, mobile video pinch-to-zoom, and Cloudflare R2 **`RBDELTA1` delta OTA** (including Linux AppImage/deb in-app auto-update).
+- **🧩 Hot-Plug Plugin Platform v2 & Tailcat P2P**: Third-party HTTPS registries, live reload, **built-in override with one-click revert**, cross-plugin Bot-wake triggers, built-in **Tailcat** encrypted QR-paired remote access, and the zero-dependency **`npx rokbot`** TUI.
 
 ---
 
@@ -85,8 +107,10 @@ RokBot cleanly separates its control plane (`@rokbot/host`) from its execution b
 | :--- | :--- | :--- | :--- |
 | **Container Box** (`local`, default) | `2C/4G` · rec `4C/8G+` | Isolated Linux Shell, GUI, Chromium/Playwright, noVNC, up to 8 Fork desktops | Most personal & team deployments |
 | **Host Machine** (`host`) | `1C/512M–1G` · rec `2C/2G+` | Direct host toolchains (no Docker; workspace allowlist & env scrubbing) | Mac mini / spare laptops / Docker-free setups |
-| **Remote Box Pool** (`remote`) | Host `1C/512M` + Box `2C/4G+` | Full Container Box parity across 1+ remote `boxd` nodes over LAN / Tailcat | Low-cost VPS Host + beefy workstation / multi-tenant |
+| **Remote Box Pool** (`remote`) | Host `1C/512M` + Box `2C/4G+` | Full Container Box parity across 1+ remote `boxd` / Instabox nodes over LAN / Tailcat (**30-min idle auto-suspend**) | Low-cost VPS Host + beefy workstation / multi-tenant |
 | **No-Box** (`none`) | `1C/512M` · rec `1C/1G` | Server-side cloud exec disabled; paired RokBot Desktop still runs authorized local tools | Ultra-light VPS / pure AI chat, voice & Canvas |
+
+> **Live Environment Adaptation:** Bot system prompts and exposed toolsets adapt dynamically in real time whenever you switch deployment modes or migrate from a legacy Host.
 
 See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for memory benchmarks, security guardrails, environment variables, and remote Box registration.
 
@@ -103,7 +127,8 @@ Objective comparison based on public documentation and product positioning (as o
 | **Sandboxed Computers** | `boxd` Linux GUI + **noVNC** + **8 Forks** | Persistent cloud VMs | Docker / E2B / Daytona | Sandboxed browser & shell | Host / container shell |
 | **Native Clients & UX Polish** | **6 true native apps** · **Grok Bot–caliber polish** · **mature SwiftUI & Compose** | Flagship consumer apps & Slack/Teams/X | Rough mobile companion | Rough mobile companion | Relies on 3rd-party chat apps + Web/CLI |
 | **Model Routing & OAuth** | API keys + **OAuth hot-reload + 12 fallbacks** | Closed (xAI only) | BYOM (API keys + Ollama) | BYOM + subscriptions + AG-UI | BYOM (API keys + Ollama) |
-| **Voice, Canvas & Vector PDF** | Realtime voice, live Canvas, **in-process VMPrint PDF** & optional **Oasis** zero-screenshot | Native voice, limited Canvas, cloud export | Pluggable TTS/STT, Artifacts, MD export | Multimodal voice, GenUI, standard browser | Via chat channels / plugins / scripts |
+| **Desktop Quick Ask & Live Vision** | **Point & Chat**, **Floating Bot**, **Live Screen-Vision CallBar** & **Shared Browser** | Point & Chat & CallBar | Web / Desktop | Desktop chat | CLI / 3rd-party apps |
+| **Voice, Canvas & Vector PDF** | Realtime voice, **Canvas Pin Annotations**, **7-Mode Visual Routines**, **in-process VMPrint PDF** & optional **Oasis** | Native voice, Canvas annotations, cloud export | Pluggable TTS/STT, Artifacts, MD export | Multimodal voice, GenUI, standard browser | Via chat channels / plugins / scripts |
 | **Plugins & Event Triggers** | **Plugin Platform v2** — hot-reload, built-in override, Bot-wake triggers & `agy-remote` RPC | Proprietary integrations | MCP & app connectors | MCP, Composio & AG-UI | 20+ messaging channels & skills |
 | **Remote Access & OTA** | **Tailcat + QR pairing** & **`RBDELTA1` delta OTA** (Cloudflare CDN) | Vendor-hosted & managed | User-configured / standard releases | User-configured / standard releases | User-configured / manual pull |
 | **Pricing & License** | Free self-host (`AGPL-3.0-or-later + No Claude`) / Commercial available | Paid subscription (Proprietary) | Free self-host / Cloud `$15–$199+/mo` (Apache-2.0) | Free core / Cloud `~$5/mo+` (MIT) | Free self-host (Open source) |

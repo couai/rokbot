@@ -48,6 +48,7 @@ fun ComputersScreen(
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var computersRes by remember { mutableStateOf(ComputersListResponse()) }
     var cuaStatus by remember { mutableStateOf<CuaDriverStatus?>(null) }
+    var busyNodeId by remember { mutableStateOf<String?>(null) }
 
     suspend fun refresh() {
         loading = true
@@ -243,6 +244,45 @@ fun ComputersScreen(
                                             )
                                         }
                                     }
+                                    if (node.connected && !node.id.startsWith("boxd")) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(start = 46.dp, end = 14.dp, bottom = 10.dp),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            OutlinedButton(
+                                                onClick = {
+                                                    busyNodeId = node.id
+                                                    scope.launch {
+                                                        repository.api.testComputerObserve(node.id)
+                                                        busyNodeId = null
+                                                    }
+                                                },
+                                                enabled = busyNodeId != node.id,
+                                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                                modifier = Modifier.height(30.dp)
+                                            ) {
+                                                Text(tr("观测屏幕", "Observe"), fontSize = 11.5.sp)
+                                            }
+                                            OutlinedButton(
+                                                onClick = {
+                                                    busyNodeId = node.id
+                                                    scope.launch {
+                                                        repository.api.emergencyStopComputer(node.id, "android")
+                                                        refresh()
+                                                        busyNodeId = null
+                                                    }
+                                                },
+                                                enabled = busyNodeId != node.id,
+                                                colors = ButtonDefaults.outlinedButtonColors(contentColor = RokBotPalette.danger),
+                                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                                modifier = Modifier.height(30.dp)
+                                            ) {
+                                                Text(tr("急停", "Stop"), fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                                            }
+                                        }
+                                    }
                                     if (idx < computersRes.computers.lastIndex) InsetDivider()
                                 }
                             }
@@ -251,7 +291,7 @@ fun ComputersScreen(
 
                     cuaStatus?.let { cua ->
                         item {
-                            SectionLabel(tr("桌面辅助操控 (CUA)", "Desktop CUA Driver"))
+                            SectionLabel(tr("原生电脑控制 (Native CUA v2)", "Native Computer Control (CUA v2)"))
                             Spacer(Modifier.height(6.dp))
                             Surface(
                                 shape = RoundedCornerShape(RokBotRadius.card),
@@ -272,23 +312,29 @@ fun ComputersScreen(
                                     )
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(
-                                            text = cua.machineName.ifBlank { tr("本机桌面驱动", "Local Desktop Driver") },
+                                            text = cua.machineName.ifBlank { tr("原生电脑控制", "Native Computer Control") },
                                             color = colors.textPrimary,
                                             fontSize = 14.sp,
                                             fontWeight = FontWeight.Medium
                                         )
                                         Text(
-                                            text = if (cua.connected) {
-                                                tr("已连接 (${cua.permissionMode})", "Connected (${cua.permissionMode})")
-                                            } else if (cua.installed) {
-                                                tr("已安装，待连接", "Installed, waiting connection")
-                                            } else {
-                                                tr("未安装", "Not installed")
-                                            },
+                                            text = tr("已内化为核心能力，支持观测、放大与批量动作", "Built-in core capability with observe, zoom & batch actions"),
                                             color = colors.textMuted,
                                             fontSize = 12.sp
                                         )
                                     }
+                                    Switch(
+                                        checked = cua.enabled,
+                                        onCheckedChange = { next ->
+                                            cuaStatus = cua.copy(enabled = next)
+                                            scope.launch {
+                                                val ok = repository.api.toggleCuaDriver(next)
+                                                if (!ok) {
+                                                    cuaStatus = cua.copy(enabled = !next)
+                                                }
+                                            }
+                                        }
+                                    )
                                 }
                             }
                         }

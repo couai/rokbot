@@ -355,7 +355,10 @@ public class PluginsActivity extends Activity {
             List<JSONObject> filtered = new ArrayList<>();
             for (int j = 0; j < plugins.length(); j++) {
                 JSONObject plugin = plugins.optJSONObject(j);
-                if (plugin != null && matchesFilter(plugin)) {
+                if (plugin == null) continue;
+                String pid = plugin.optString("id", plugin.optString("pluginId", ""));
+                if ("cua-driver".equals(pid) || "cua".equals(pid)) continue;
+                if (matchesFilter(plugin)) {
                     filtered.add(plugin);
                 }
             }

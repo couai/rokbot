@@ -2357,7 +2357,12 @@ object TranscriptNormalizer {
                     out.add(AttachmentRef(kind = "image", dataUrl = url, fileName = "screenshot.png", mimeType = "image/png"))
                 }
             }
-            val isExplicitScreenshotTool = lowerName.contains("screenshot") || lowerName.contains("cua")
+            val isExplicitScreenshotTool =
+                lowerName.contains("screenshot") ||
+                    lowerName.contains("cua") ||
+                    lowerName == "computer_observe" ||
+                    lowerName == "computer_zoom" ||
+                    lowerName == "computer_act"
             for (m in CUA_IMAGE_PATH_REGEX.findAll(outputOnly)) {
                 val path = m.groupValues[1]
                 if (!path.startsWith("/data/agents/") && !isExplicitScreenshotTool) continue

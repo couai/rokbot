@@ -15,7 +15,7 @@ export const OMITTED_PAGE_STATE_NOTE =
   '[Earlier page/screen snapshot omitted; later tool results supersede it.]';
 
 const PAGE_STATE_TOOL_RE =
-  /(?:^|[._:/-])(?:browser_(?:navigate|snapshot|act)|computer_(?:observe|act)|playwright_(?:navigate|snapshot|click|type)|cua_(?:get_window_state|get_desktop_state|list_windows|list_apps)|box_(?:screenshot|gui_action)|browsersnapshot|computeruse|screenshot)$/i;
+  /(?:^|[._:/-])(?:browser_(?:navigate|snapshot|act)|computer_(?:observe|zoom|act|window)|playwright_(?:navigate|snapshot|click|type)|cua_(?:get_window_state|get_desktop_state|list_windows|list_apps|observe|zoom|act)|box_(?:screenshot|gui_action)|browsersnapshot|computeruse|screenshot)$/i;
 
 const DEFAULT_PAGE_STATE_KEEP = 3;
 const DEFAULT_PAGE_STATE_BATCH = 2;

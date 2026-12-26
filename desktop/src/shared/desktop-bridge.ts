@@ -260,8 +260,10 @@ export interface DesktopBootSnapshot {
     openAtLogin: boolean;
   };
   activeAccountId?: string | null;
-  windowRole?: 'main' | 'popout' | 'spotlight';
+  windowRole?: 'main' | 'popout' | 'spotlight' | 'desktop-mount' | 'call-bar' | 'workbench-popout' | 'cua-indicator' | 'screen-pick-overlay' | 'floating-approval';
   popoutAgentId?: string | null;
+  popoutWorkbenchTabId?: string | null;
+  popoutWorkbenchTitle?: string | null;
   justUpdated?: { fromVersion?: string; toVersion: string };
 }
 
@@ -365,6 +367,15 @@ export interface CuaActionLogEntry {
   error?: string | null;
 }
 
+export interface CuaActiveTaskSnapshot {
+  action: string;
+  summary: string;
+  startedAtMs: number;
+  stepIndex?: number;
+  totalSteps?: number;
+  previewDataUrl?: string;
+}
+
 export interface CuaDriverSnapshot {
   pluginId: 'cua-driver';
   enabled: boolean;
@@ -374,11 +385,203 @@ export interface CuaDriverSnapshot {
   platform: DesktopPlatform;
   machineId: string;
   version: string;
+  mode?: 'native' | 'legacy-plugin';
+  engine?: string;
   capabilities: string[];
   permissions: CuaPermissionsDescriptor;
   displays: CuaDisplayDescriptor[];
   actionLogCount: number;
   updatedAtMs: number;
+  activeTask?: CuaActiveTaskSnapshot;
+}
+
+export interface DesktopMountState {
+  visible: boolean;
+  agentId?: string;
+  x?: number;
+  y?: number;
+}
+
+export interface DesktopMountResizeResult {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  horizontalAlign: 'left' | 'right';
+  verticalAlign: 'top' | 'bottom';
+}
+
+export interface DesktopCallBarTranscriptLine {
+  id: string;
+  role: 'user' | 'assistant';
+  text: string;
+  timestampMs?: number;
+}
+
+export interface DesktopCallBarResizeResult {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  verticalAlign: 'top' | 'bottom';
+}
+
+export interface DesktopCallBarState {
+  visible: boolean;
+  agentId?: string;
+  agentName?: string;
+  avatarColor?: string;
+  avatarShape?: string;
+  avatarStyle?: string;
+  avatarUrl?: string;
+  phase?: 'idle' | 'connecting' | 'live' | 'ended' | 'failed';
+  activity?: 'quiet' | 'caller-speaking' | 'agent-thinking' | 'agent-speaking';
+  caption?: string;
+  transcript?: DesktopCallBarTranscriptLine[];
+  streamingText?: string;
+  muted?: boolean;
+  screenVisionEnabled?: boolean;
+  elapsedSec?: number;
+}
+
+export type SpotlightOpenTrigger = 'shortcut' | 'floating-button';
+
+export type SpotlightHoldPickKey = 'Alt' | 'Control' | 'Meta' | 'Shift' | 'off';
+
+export interface DesktopSpotlightPrefs {
+  shortcut: string;
+  cursorFollow: boolean;
+  autoPickOnShortcut: boolean;
+  autoPickOnFloatingButton: boolean;
+  holdPickKey?: SpotlightHoldPickKey;
+  waylandPortalStatus?: 'not_wayland' | 'available' | 'unavailable';
+  registered?: boolean;
+  error?: string;
+}
+
+export interface DesktopStagedAttachmentResult {
+  stageId: string;
+  size: number;
+  sha256: string;
+  filename: string;
+}
+
+export interface DesktopLiveVisionFrame {
+  ok: boolean;
+  images: string[];
+  note?: string;
+  skippedReason?: string;
+  frameCount: number;
+  capturedAtMs: number;
+}
+
+export interface DesktopSharedBrowserCookie {
+  name: string;
+  value: string;
+  domain: string;
+  path?: string;
+  secure?: boolean;
+  httpOnly?: boolean;
+  sameSite?: 'Strict' | 'Lax' | 'None';
+  expires?: number;
+}
+
+export interface ScreenPickRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface ScreenPickElementInfo {
+  role?: string;
+  roleDescription?: string;
+  label?: string;
+  value?: string;
+  url?: string;
+  frame?: ScreenPickRect;
+}
+
+export interface ScreenPickTarget {
+  appName: string;
+  appBundleId?: string;
+  appPid?: number;
+  windowId?: number;
+  windowTitle?: string;
+  windowFrame: ScreenPickRect;
+  element?: ScreenPickElementInfo;
+  rect: ScreenPickRect;
+  label?: string;
+}
+
+export interface ScreenPickBotMeta {
+  agentId: string;
+  name: string;
+  color?: string;
+  avatarUrl?: string;
+  avatarShape?: string;
+  avatarStyle?: string;
+  avatarDataUrl?: string;
+}
+
+export interface ScreenPickItem {
+  pickId: string;
+  scope: 'element' | 'window' | 'area';
+  rect: ScreenPickRect;
+  displayId: string;
+  target: ScreenPickTarget;
+  screenshot: {
+    base64: string;
+    mimeType: 'image/png';
+    width: number;
+    height: number;
+    filename: string;
+  };
+  createdAtMs: number;
+}
+
+export interface ScreenPickOverlayState {
+  active: boolean;
+  voiceActive: boolean;
+  bot: ScreenPickBotMeta | null;
+  hover: ScreenPickTarget | null;
+  selections: ScreenPickItem[];
+  pointer: { x: number; y: number } | null;
+}
+
+export interface ScreenPickEventPayload {
+  item: ScreenPickItem;
+  mode: 'first' | 'replace' | 'add';
+  replaces: string[];
+}
+
+export interface FloatingApprovalState {
+  visible: boolean;
+  agentId?: string;
+  agentName?: string;
+  avatarColor?: string;
+  avatarShape?: string;
+  avatarStyle?: string;
+  avatarUrl?: string;
+  entryId?: string;
+  requestId?: string;
+  approvalType?: string;
+  title?: string;
+  subtitle?: string;
+  detail?: string;
+  caution?: string;
+  appName?: string;
+  tool?: string;
+}
+
+export interface FloatingApprovalResolvePayload {
+  agentId: string;
+  entryId: string;
+  requestId?: string;
+  approvalType: string;
+  decision: 'deny' | 'allow-once' | 'always';
+  appName?: string;
+  tool?: string;
 }
 
 export interface DesktopCuaBridge {
@@ -516,6 +719,12 @@ export interface RokBotDesktopBridge {
     /** Notify main process which agent is actively viewed in the focused window (for NotificationDecider). */
     setViewingAgent?(agentId: string | null): void;
     openPopout?(agentId: string): Promise<boolean>;
+    openWorkbenchPopout?(
+      tabId: string,
+      opts?: { title?: string; alwaysOnTop?: boolean; machineId?: string },
+    ): Promise<boolean>;
+    setAlwaysOnTop?(alwaysOnTop: boolean): Promise<boolean>;
+    getAlwaysOnTop?(): Promise<boolean>;
     toggleSpotlight?(): Promise<boolean>;
     hideSpotlight?(): Promise<boolean>;
     showContextMenu?(req?: DesktopContextMenuRequest): Promise<string | null>;
@@ -605,6 +814,113 @@ export interface RokBotDesktopBridge {
   };
 
   cua?: DesktopCuaBridge;
+
+  attachments?: {
+    stageBlob(
+      blob: Blob | ArrayBuffer | Uint8Array,
+      filename: string,
+      mimeType?: string,
+    ): Promise<DesktopStagedAttachmentResult>;
+    readChunk(stageId: string, offset: number, length: number): Promise<Uint8Array>;
+    release(stageId: string): Promise<boolean>;
+  };
+
+  desktopMount?: {
+    getState(): Promise<DesktopMountState>;
+    show(agentId?: string): Promise<DesktopMountState>;
+    hide(): Promise<DesktopMountState>;
+    setIgnoreMouse(ignore: boolean): Promise<void>;
+    move(x: number, y: number): Promise<void>;
+    resize(width: number, height: number, opts?: { focusable?: boolean }): Promise<DesktopMountResizeResult | void>;
+    dragStart(): Promise<{ x: number; y: number } | void>;
+    dragMove(): void | Promise<{ x: number; y: number } | void>;
+    dragEnd(persist?: boolean): Promise<{ x: number; y: number } | void>;
+    setAgent(agentId: string): Promise<DesktopMountState>;
+    onStateChanged(cb: (state: DesktopMountState) => void): Unsub;
+    onDismissMenu?(cb: () => void): Unsub;
+  };
+
+  callBar?: {
+    getState(): Promise<DesktopCallBarState>;
+    show(state?: Partial<DesktopCallBarState>): Promise<DesktopCallBarState>;
+    hide(): Promise<DesktopCallBarState>;
+    updateState(patch: Partial<DesktopCallBarState>): Promise<DesktopCallBarState>;
+    setInteractive(interactive: boolean): Promise<void>;
+    resize?(width: number, height: number, opts?: { focusable?: boolean }): Promise<DesktopCallBarResizeResult | void>;
+    dragStart?(): Promise<{ x: number; y: number } | void>;
+    dragMove?(): void | Promise<{ x: number; y: number } | void>;
+    dragEnd?(): Promise<{ x: number; y: number } | void>;
+    sendText?(text: string): Promise<boolean>;
+    onTextInput?(cb: (text: string) => void): Unsub;
+    sendAction(action: 'hangup' | 'toggle-mute' | 'focus-chat' | 'toggle-vision'): Promise<void>;
+    onStateChanged(cb: (state: DesktopCallBarState) => void): Unsub;
+    onAction(cb: (action: 'hangup' | 'toggle-mute' | 'focus-chat' | 'toggle-vision') => void): Unsub;
+  };
+
+  voice?: {
+    captureScreenFrame(params?: {
+      callId?: string;
+      includeContext?: boolean;
+      force?: boolean;
+    }): Promise<DesktopLiveVisionFrame>;
+    resetVisionSession(callId?: string): Promise<void>;
+  };
+
+  spotlight?: {
+    getPrefs(): Promise<DesktopSpotlightPrefs>;
+    setPrefs(patch: {
+      shortcut?: string;
+      cursorFollow?: boolean;
+      autoPickOnShortcut?: boolean;
+      autoPickOnFloatingButton?: boolean;
+      holdPickKey?: SpotlightHoldPickKey;
+    }): Promise<DesktopSpotlightPrefs>;
+    resize?(width: number, height: number): Promise<void>;
+    setIgnoreMouse?(ignore: boolean): Promise<void>;
+    dragStart?(): Promise<{ x: number; y: number } | void>;
+    dragMove?(): void | Promise<{ x: number; y: number } | void>;
+    dragEnd?(): Promise<void>;
+    openWithBot?(agentId?: string, opts?: { startPick?: boolean; trigger?: SpotlightOpenTrigger }): Promise<boolean>;
+    onFocusAgent?(cb: (agentId: string) => void): Unsub;
+  };
+
+  screenPick?: {
+    start(opts?: { bot?: ScreenPickBotMeta | null; voiceActive?: boolean }): Promise<ScreenPickOverlayState>;
+    stop(): Promise<ScreenPickOverlayState>;
+    setBot(bot: ScreenPickBotMeta | null): Promise<ScreenPickOverlayState>;
+    unselect(pickId: string): Promise<boolean>;
+    getState(): Promise<ScreenPickOverlayState>;
+    overlayHover(point: { x: number; y: number }): void;
+    overlayPick(point: { x: number; y: number }, opts?: { additive?: boolean }): Promise<ScreenPickItem | null>;
+    overlayPickArea(rect: ScreenPickRect, opts?: { additive?: boolean }): Promise<ScreenPickItem | null>;
+    overlayTabSwitch(delta: 1 | -1): void;
+    overlayCancel(): void;
+    onStateChanged(cb: (state: ScreenPickOverlayState) => void): Unsub;
+    onPicked(cb: (payload: ScreenPickEventPayload) => void): Unsub;
+    onUnpicked(cb: (pickId: string) => void): Unsub;
+    onVoicePicked(cb: (item: ScreenPickItem) => void): Unsub;
+    onTabSwitch(cb: (delta: 1 | -1) => void): Unsub;
+  };
+
+  floatingApproval?: {
+    getState(): Promise<FloatingApprovalState>;
+    show(payload: Omit<FloatingApprovalState, 'visible'>): Promise<FloatingApprovalState>;
+    hide(): Promise<FloatingApprovalState>;
+    resolve(payload: FloatingApprovalResolvePayload): Promise<boolean>;
+    setIgnoreMouse?(ignore: boolean): Promise<void>;
+    onStateChanged(cb: (state: FloatingApprovalState) => void): Unsub;
+    onResolved(cb: (payload: FloatingApprovalResolvePayload) => void): Unsub;
+  };
+
+  cuaIndicator?: {
+    setIgnoreMouse?(ignore: boolean): Promise<void>;
+  };
+
+  sharedBrowser?: {
+    openLogin(url: string): Promise<{ ok: boolean; url: string }>;
+    extractCookies(domains: string[]): Promise<{ ok: boolean; cookies: DesktopSharedBrowserCookie[] }>;
+    clearSession(): Promise<boolean>;
+  };
 
   codex: {
     status(): Promise<{ available: boolean; path?: string; version?: string }>;

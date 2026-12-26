@@ -13,10 +13,47 @@ import type {
   MarketplacePluginItem,
   PluginRuntimePayload,
   PluginWorkbenchTabItem,
+  RoutineRunRecord,
   VoiceCallRecordPayload,
+  WebhookRecord,
 } from '@/transport/api-client';
 
 export type DemoLang = 'zh-CN' | 'en';
+
+export interface DemoCanvasAnnotation {
+  id: string;
+  canvasId: string;
+  userId: string;
+  xPct: number;
+  yPct: number;
+  selector: string;
+  comment: string;
+  status: 'open' | 'resolved';
+  createdAtMs: number;
+}
+
+export interface DemoAutomationRecord {
+  id: string;
+  agentId: string;
+  name: string;
+  triggerType: 'cron' | 'webhook' | 'event' | 'manual';
+  cron?: string;
+  timeZone?: string;
+  prompt: string;
+  enabled: boolean;
+  schedule?: { kind: 'cron' | 'webhook' | 'event' | 'manual'; cron?: string; timeZone?: string };
+  lastRunAtMs?: number | null;
+  lastRunStatus?: 'ok' | 'error' | null;
+  createdAtMs: number;
+  updatedAtMs: number;
+  webhook?: {
+    id: string;
+    targetUrl: string;
+    headers: Record<string, string>;
+    secret: string;
+    secretPreview: string;
+  } | null;
+}
 
 export interface DemoCanvasRecord {
   id: string;
@@ -42,6 +79,10 @@ export interface DemoDataset {
   agents: AgentSummary[];
   transcripts: Record<string, TolerantTranscriptEntry[]>;
   canvases: Record<string, DemoCanvasRecord>;
+  annotationsByCanvas: Record<string, DemoCanvasAnnotation[]>;
+  automationsByAgent: Record<string, DemoAutomationRecord[]>;
+  automationRunsById: Record<string, RoutineRunRecord[]>;
+  webhooks: Array<WebhookRecord & { headers?: Record<string, string> }>;
   hostSettings: HostSettings;
   modelSummary: ModelSummaryResponse;
   contextByAgent: Record<string, ContextOverviewItem>;
@@ -55,8 +96,9 @@ export interface DemoDataset {
   filesByAgent: Record<string, Array<{ name: string; size: number; mimeType: string; content: string; updatedAtMs: number }>>;
 }
 
-export function buildUsageCanvasHtml(lang: DemoLang): string {
+export function buildUsageCanvasHtml(lang: DemoLang, version = 2): string {
   const isEn = lang === 'en';
+  const isV2 = version >= 2;
   return `<!doctype html>
 <html lang="${isEn ? 'en' : 'zh-CN'}">
 <head>
@@ -125,14 +167,17 @@ export function buildUsageCanvasHtml(lang: DemoLang): string {
   .bar-col { display: flex; flex-direction: column; align-items: center; gap: 4px; height: 100%; justify-content: flex-end; }
   .bar-val { font-size: 10px; font-weight: 600; color: var(--muted); font-variant-numeric: tabular-nums; }
   .bar { width: 100%; max-width: 56px; border-radius: 7px 7px 3px 3px; transition: height 0.38s cubic-bezier(0.22,1,0.36,1); }
+  .bar-highlight { box-shadow: 0 0 0 2px rgba(16,185,129,0.38), 0 6px 18px -6px rgba(16,185,129,0.55); }
+  .vbadge { display: inline-flex; align-items: center; gap: 4px; margin-left: 6px; padding: 2px 7px; border-radius: 999px; font-size: 9.5px; font-weight: 700; background: rgba(16,185,129,0.14); color: #059669; vertical-align: middle; }
+  html[data-theme="dark"] .vbadge { color: #34d399; }
   .labels { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; text-align: center; font-size: 10.5px; color: var(--muted); margin-top: 6px; }
 </style>
 </head>
 <body>
   <div class="head">
     <div>
-      <div class="title">${isEn ? 'Multi-Model Token Analytics' : '多模型 Token 用量看板'}</div>
-      <div class="sub">${isEn ? 'Sandboxed Interactive Canvas · Live Controls' : '沙箱隔离交互画布 · 可实时切换周期'}</div>
+      <div class="title">${isEn ? 'Multi-Model Token Analytics' : '多模型 Token 用量看板'}${isV2 ? `<span class="vbadge">v${version} · ${isEn ? 'Pin-Updated' : '图钉已修订'}</span>` : ''}</div>
+      <div class="sub">${isEn ? 'Sandboxed Interactive Canvas · Click Annotate to pin changes' : '沙箱隔离交互画布 · 点击右上角「批注」可插图钉修订'}</div>
     </div>
     <div class="seg" role="tablist">
       <button type="button" class="active" data-range="today">${isEn ? 'Today' : '今日'}</button>
@@ -148,11 +193,11 @@ export function buildUsageCanvasHtml(lang: DemoLang): string {
   <div class="chart">
     <div class="bars">
       <div class="bar-col"><span class="bar-val" id="v0">1.6M</span><div class="bar" id="b0" style="height:88%;background:var(--c1)"></div></div>
-      <div class="bar-col"><span class="bar-val" id="v1">1.2M</span><div class="bar" id="b1" style="height:66%;background:var(--c2)"></div></div>
+      <div class="bar-col"><span class="bar-val" id="v1">${isV2 ? '1.2M ★' : '1.2M'}</span><div class="bar${isV2 ? ' bar-highlight' : ''}" id="b1" style="height:66%;background:var(--c2)"></div></div>
       <div class="bar-col"><span class="bar-val" id="v2">0.8M</span><div class="bar" id="b2" style="height:44%;background:var(--c3)"></div></div>
       <div class="bar-col"><span class="bar-val" id="v3">0.5M</span><div class="bar" id="b3" style="height:28%;background:var(--c4)"></div></div>
     </div>
-    <div class="labels"><span>GPT-5.4</span><span>Gemini 3.1</span><span>DeepSeek</span><span>Qwen3</span></div>
+    <div class="labels"><span>GPT-5.4</span><span>Gemini 3.1${isV2 ? ' · 79%' : ''}</span><span>DeepSeek</span><span>Qwen3</span></div>
   </div>
 <script>
   const DATA = {
@@ -189,7 +234,10 @@ export function createDemoDataset(lang: DemoLang = 'zh-CN'): DemoDataset {
 
   const canvasId = 'cnv-demo-usage';
   const canvasTitle = isEn ? 'Token Analytics Canvas' : '用量分析交互画布';
-  const canvasHtml = buildUsageCanvasHtml(lang);
+  const canvasHtml = buildUsageCanvasHtml(lang, 2);
+  const pinComment = isEn
+    ? 'Highlight the Gemini 3.1 Pro bar and add a cache-hit comparison badge'
+    : '把 Gemini 3.1 Pro 的柱状图高亮一下，并加上缓存命中率对比';
 
   const agents: AgentSummary[] = [
     {
@@ -217,8 +265,8 @@ export function createDemoDataset(lang: DemoLang = 'zh-CN'): DemoDataset {
       lastViewedAt: now - 1 * min,
       lastMessageAuthorId: 'nova',
       lastMessagePreview: isEn
-        ? 'Generated interactive Token Analytics Canvas'
-        : '已生成「用量分析交互画布」',
+        ? 'Updated Token Analytics Canvas to v2 from pin feedback'
+        : '已根据画布图钉批注更新看板至 v2',
       notifyOnUpdates: true,
       isGroup: false,
       pinned: true,
@@ -495,6 +543,25 @@ export const modelRoute = {
         },
         author: { id: 'nova', name: 'Nova' },
       } as TolerantTranscriptEntry,
+      {
+        id: 'nova-u2-pin',
+        seq: 3,
+        kind: 'message',
+        role: 'user',
+        content: `[Canvas Feedback] Canvas "${canvasTitle}" (${canvasId}) at selector "rect:26,52,44,32":\n[👎] ${pinComment}`,
+        timestampMs: now - 95_000,
+      },
+      {
+        id: 'nova-a2-pin',
+        seq: 4,
+        kind: 'message',
+        role: 'assistant',
+        content: isEn
+          ? `Applied your pin annotation and upgraded **${canvasTitle}** to **v2** — Gemini 3.1 Pro is now highlighted with its \`79%\` cache-hit badge. Click **Open → Annotate** to drop another pin or drag a region!`
+          : `已按你的图钉批注将**${canvasTitle}**更新至 **v2**：高亮了 Gemini 3.1 Pro 柱状图并补充 \`79%\` 缓存命中对比。点击卡片**打开 → 批注**即可继续插图钉或拖选区域！`,
+        timestampMs: now - 60_000,
+        author: { id: 'nova', name: 'Nova' },
+      },
     ],
 
     atlas: [
@@ -648,8 +715,8 @@ Click the **Workbench** button at the bottom of the sidebar to open the live \`A
         kind: 'message',
         role: 'user',
         content: isEn
-          ? '@Nova @Atlas @Forge Status check before tagging v0.1.22?'
-          : '@Nova @Atlas @Forge 发布 v0.1.22 前同步一下各自状态？',
+          ? '@Nova @Atlas @Forge Status check before tagging RokBot 2.0 (v0.1.31)?'
+          : '@Nova @Atlas @Forge 发布 RokBot 2.0（v0.1.31）前同步一下各自状态？',
         timestampMs: now - 95 * min,
       },
       {
@@ -1006,11 +1073,185 @@ Click the **Workbench** button at the bottom of the sidebar to open the live \`A
         name: 'docker-compose.yml',
         size: 924,
         mimeType: 'application/yaml',
-        content: 'services:\n  host:\n    image: rokbot/host:0.1.13\n  boxd:\n    image: rokbot/boxd:0.1.13\n',
+        content: 'services:\n  host:\n    image: rokbot/host:0.1.24\n  boxd:\n    image: rokbot/boxd:0.1.24\n',
         updatedAtMs: now - 40 * min,
       },
     ],
   };
+
+  const defaultTz = isEn ? 'America/Los_Angeles' : 'Asia/Shanghai';
+  const annotationsByCanvas: Record<string, DemoCanvasAnnotation[]> = {
+    [canvasId]: [
+      {
+        id: 'ann-demo-1',
+        canvasId,
+        userId: 'u-demo',
+        xPct: 78,
+        yPct: 18,
+        selector: '',
+        comment: isEn
+          ? '[👍] Keep the Today / 7D / 30D segmented toggle — feels super crisp'
+          : '[👍] 保留今日 / 7 天 / 30 天切换胶囊，交互很顺手',
+        status: 'resolved',
+        createdAtMs: now - 140_000,
+      },
+      {
+        id: 'ann-demo-2',
+        canvasId,
+        userId: 'u-demo',
+        xPct: 48,
+        yPct: 68,
+        selector: 'rect:26,52,44,32',
+        comment: `[👎] ${pinComment}`,
+        status: 'open',
+        createdAtMs: now - 95_000,
+      },
+    ],
+  };
+
+  const automationsByAgent: Record<string, DemoAutomationRecord[]> = {
+    nova: [
+      {
+        id: 'auto-nova-digest',
+        agentId: 'nova',
+        name: isEn ? 'Weekday Morning Digest' : '工作日早间简报',
+        triggerType: 'cron',
+        cron: '0 9 * * 1-5',
+        timeZone: defaultTz,
+        prompt: isEn
+          ? 'Summarize yesterday token usage & cache hit rate and refresh the interactive Canvas.'
+          : '汇总昨日多模型 Token 消耗、缓存命中率并刷新交互式画布。',
+        enabled: true,
+        schedule: { kind: 'cron', cron: '0 9 * * 1-5', timeZone: defaultTz },
+        lastRunAtMs: now - 3 * hour,
+        lastRunStatus: 'ok',
+        createdAtMs: now - 5 * 24 * hour,
+        updatedAtMs: now - 3 * hour,
+      },
+      {
+        id: 'auto-nova-webhook',
+        agentId: 'nova',
+        name: isEn ? 'Release Webhook Digest' : '发布完成 Webhook 播报',
+        triggerType: 'webhook',
+        prompt: isEn
+          ? 'Parse release webhook payload and post a formatted changelog card.'
+          : '解析发版 Webhook 载荷并生成变更摘要卡片。',
+        enabled: true,
+        schedule: { kind: 'webhook' },
+        lastRunAtMs: now - 11 * hour,
+        lastRunStatus: 'ok',
+        createdAtMs: now - 4 * 24 * hour,
+        updatedAtMs: now - 11 * hour,
+        webhook: {
+          id: 'wh-nova-release',
+          targetUrl: 'https://hooks.nova-store.test/deploy',
+          headers: {
+            'X-RokBot-Source': 'release-ci',
+            'X-Env': 'production',
+          },
+          secret: 'rk_wh_demo_9f2a4c8e',
+          secretPreview: 'rk_wh_••••9f2a',
+        },
+      },
+    ],
+    atlas: [
+      {
+        id: 'auto-atlas-health',
+        agentId: 'atlas',
+        name: isEn ? 'Daily boxd Health Check' : '每日云电脑巡检',
+        triggerType: 'cron',
+        cron: '30 8 * * *',
+        timeZone: defaultTz,
+        prompt: isEn
+          ? 'Check boxd disk, RAM, and Tailcat latency; alert on anomalies.'
+          : '检查 boxd 磁盘、内存与 Tailcat 延迟，异常时发起提醒。',
+        enabled: true,
+        schedule: { kind: 'cron', cron: '30 8 * * *', timeZone: defaultTz },
+        lastRunAtMs: now - 5 * hour,
+        lastRunStatus: 'ok',
+        createdAtMs: now - 6 * 24 * hour,
+        updatedAtMs: now - 5 * hour,
+      },
+    ],
+  };
+
+  const automationRunsById: Record<string, RoutineRunRecord[]> = {
+    'auto-nova-digest': [
+      {
+        id: 'run-nova-1',
+        automationId: 'auto-nova-digest',
+        status: 'ok',
+        trigger: 'schedule',
+        startedAtMs: now - 3 * hour,
+        finishedAtMs: now - 3 * hour + 1840,
+        durationMs: 1840,
+        summary: isEn
+          ? 'Refreshed Token Analytics Canvas (4.1M tokens, 78% cache hit).'
+          : '已刷新用量分析画布（4.1M Token，缓存命中 78%）。',
+      },
+      {
+        id: 'run-nova-2',
+        automationId: 'auto-nova-digest',
+        status: 'ok',
+        trigger: 'schedule',
+        startedAtMs: now - 27 * hour,
+        finishedAtMs: now - 27 * hour + 2110,
+        durationMs: 2110,
+        summary: isEn
+          ? 'Delivered morning digest with 338 calls and 0 errors.'
+          : '已发送早间简报：338 次调用，零错误。',
+      },
+    ],
+    'auto-nova-webhook': [
+      {
+        id: 'run-wh-1',
+        automationId: 'auto-nova-webhook',
+        status: 'ok',
+        trigger: 'webhook',
+        startedAtMs: now - 11 * hour,
+        finishedAtMs: now - 11 * hour + 760,
+        durationMs: 760,
+        summary: isEn
+          ? 'Processed deploy event for RokBot v0.1.31.'
+          : '已处理 RokBot v0.1.31 发版通知事件。',
+      },
+    ],
+    'auto-atlas-health': [
+      {
+        id: 'run-atlas-1',
+        automationId: 'auto-atlas-health',
+        status: 'ok',
+        trigger: 'schedule',
+        startedAtMs: now - 5 * hour,
+        finishedAtMs: now - 5 * hour + 1220,
+        durationMs: 1220,
+        summary: isEn
+          ? 'Disk 17%, RAM 1.3/4.0 GB, Tailcat 18ms.'
+          : '磁盘 17%，内存 1.3/4.0 GB，Tailcat 延迟 18ms。',
+      },
+    ],
+  };
+
+  const webhooks: DemoDataset['webhooks'] = [
+    {
+      id: 'wh-nova-release',
+      agentId: 'nova',
+      automationId: 'auto-nova-webhook',
+      name: isEn ? 'Release CI Hook' : '发布流水线通知 Hook',
+      direction: 'both',
+      targetUrl: 'https://hooks.nova-store.test/deploy',
+      events: ['release.published', 'routine.completed'],
+      enabled: true,
+      inboundUrl: 'https://demo.rokbot.local/hooks/auto-nova-webhook',
+      lastDeliveryAtMs: now - 11 * hour,
+      lastStatus: 200,
+      createdAtMs: now - 4 * 24 * hour,
+      headers: {
+        'X-RokBot-Source': 'release-ci',
+        'X-Env': 'production',
+      },
+    },
+  ];
 
   return {
     lang,
@@ -1023,11 +1264,15 @@ Click the **Workbench** button at the bottom of the sidebar to open the live \`A
         title: canvasTitle,
         html: canvasHtml,
         visibility: 'private',
-        version: 1,
+        version: 2,
         createdAtMs: now - 3 * min,
-        updatedAtMs: now - 2 * min,
+        updatedAtMs: now - 60_000,
       },
     },
+    annotationsByCanvas,
+    automationsByAgent,
+    automationRunsById,
+    webhooks,
     hostSettings,
     modelSummary,
     contextByAgent,

@@ -1,0 +1,288 @@
+import React from 'react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { SettingsModal } from '@/components/settings/SettingsModal';
+import { AccountSettingsPanel } from '@/components/settings/SettingsPanelsA';
+import { DesktopMountShell } from '@/components/workspace/DesktopMountShell';
+import { SpotlightShell } from '@/components/workspace/SpotlightShell';
+import { DESKTOP_BRIDGE_VERSION, type DesktopSpotlightPrefs } from '@/transport/desktop-bridge';
+import { useChatStore } from '@/stores/chat-store';
+import { useRosterStore } from '@/stores/roster-store';
+import { useSessionStore } from '@/stores/session-store';
+import { useUiStore } from '@/stores/ui-store';
+
+if (typeof window !== 'undefined' && typeof window.PointerEvent === 'undefined') {
+  class PolyfillPointerEvent extends MouseEvent {
+    readonly pointerId: number;
+    readonly pointerType: string;
+    constructor(type: string, params: PointerEventInit = {}) {
+      super(type, params);
+      this.pointerId = params.pointerId ?? 1;
+      this.pointerType = params.pointerType ?? 'mouse';
+    }
+  }
+  (window as unknown as { PointerEvent: typeof PointerEvent }).PointerEvent =
+    PolyfillPointerEvent as unknown as typeof PointerEvent;
+}
+
+describe('Desktop Quick Access settings, hold-to-pick, and Voice Call in Spotlight', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    delete (window as unknown as { rokbotDesktop?: unknown }).rokbotDesktop;
+    window.localStorage.clear();
+
+    useSessionStore.setState({
+      lang: 'zh',
+      profile: { displayName: 'Tester', avatarDataUrl: null },
+      accounts: [],
+      activeAccount: { id: 'acc-1', label: 'Local', gatewayUrl: 'http://127.0.0.1:18080', user: { role: 'admin' } },
+      hostSettings: { mainAgentId: 'bot-1', pinnedAgentIds: [] },
+      refreshHostContext: vi.fn().mockResolvedValue(undefined),
+      loadModelSummary: vi.fn().mockResolvedValue(undefined),
+      updateHostSettings: vi.fn().mockResolvedValue(undefined),
+    } as never);
+
+    useRosterStore.setState({
+      agents: [
+        { id: 'bot-1', name: 'Alpha', avatarColor: '#1680f3', avatarShape: 'circle', isGroup: false },
+        { id: 'bot-2', name: 'Beta', avatarColor: '#e52f8b', avatarShape: 'diamond', isGroup: false },
+      ] as never,
+      loadAgents: vi.fn().mockResolvedValue(undefined),
+      selectAgent: vi.fn(),
+    } as never);
+
+    useChatStore.setState({
+      entriesByAgent: {},
+      draftByAgent: {},
+      openChat: vi.fn().mockResolvedValue(undefined),
+      refreshTail: vi.fn().mockResolvedValue(undefined),
+    } as never);
+
+    useUiStore.setState({
+      settingsOpen: true,
+      settingsSection: 'account',
+      settingsHighlightId: null,
+      voiceCallAgentId: null,
+      lightbox: null,
+    } as never);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    delete (window as unknown as { rokbotDesktop?: unknown }).rokbotDesktop;
+  });
+
+  it('shows top-level Desktop Quick Access menu on Desktop, hides it on Web, and moves controls out of AccountSettingsPanel', async () => {
+    // 1. Web: nav item hidden
+    const { unmount } = render(<SettingsModal />);
+    expect(screen.queryByTestId('settings-nav-desktop-quick-access')).toBeNull();
+    unmount();
+
+    // 2. Desktop: nav item shown and separate toggles work
+    let currentPrefs: DesktopSpotlightPrefs = {
+      shortcut: 'Alt+Space',
+      cursorFollow: false,
+      autoPickOnShortcut: true,
+      autoPickOnFloatingButton: false,
+      holdPickKey: 'Alt',
+    };
+    const setPrefs = vi.fn(async (patch: Partial<DesktopSpotlightPrefs>) => {
+      currentPrefs = { ...currentPrefs, ...patch };
+      return currentPrefs;
+    });
+    const getPrefs = vi.fn(async () => currentPrefs);
+
+    (window as unknown as { rokbotDesktop?: unknown }).rokbotDesktop = {
+      version: DESKTOP_BRIDGE_VERSION,
+      platform: 'darwin',
+      app: {
+        getRuntimePreferences: vi.fn().mockResolvedValue({ spellCheckEnabled: true, hardwareAccelerationEnabled: true }),
+        getOpenAtLogin: vi.fn().mockResolvedValue(false),
+      },
+      spotlight: {
+        getPrefs,
+        setPrefs,
+      },
+      desktopMount: {
+        getState: vi.fn().mockResolvedValue({ visible: false }),
+        show: vi.fn().mockResolvedValue({ visible: true }),
+        hide: vi.fn().mockResolvedValue({ visible: false }),
+        onStateChanged: () => () => undefined,
+      },
+      window: {
+        toggleSpotlight: vi.fn().mockResolvedValue(true),
+      },
+    };
+
+    // AccountSettingsPanel should no longer contain Quick Access section
+    const { unmount: unmountAccount } = render(<AccountSettingsPanel />);
+    expect(screen.queryByTestId('settings-desktop-quick-access-section')).toBeNull();
+    unmountAccount();
+
+    render(<SettingsModal />);
+    const navBtn = await screen.findByTestId('settings-nav-desktop-quick-access');
+    fireEvent.click(navBtn);
+
+    expect(await screen.findByTestId('settings-panel-desktop-quick-access')).toBeTruthy();
+    const shortcutSwitch = await screen.findByTestId('quick-ask-auto-pick-shortcut-switch');
+    const floatingSwitch = await screen.findByTestId('quick-ask-auto-pick-floating-switch');
+    await waitFor(() => {
+      expect(getPrefs).toHaveBeenCalled();
+    });
+
+    expect(shortcutSwitch.getAttribute('aria-checked')).toBe('true');
+    expect(floatingSwitch.getAttribute('aria-checked')).toBe('false');
+
+    fireEvent.click(shortcutSwitch);
+    await waitFor(() => {
+      expect(setPrefs).toHaveBeenCalledWith({ autoPickOnShortcut: false });
+    });
+
+    fireEvent.click(floatingSwitch);
+    await waitFor(() => {
+      expect(setPrefs).toHaveBeenCalledWith({ autoPickOnFloatingButton: true });
+    });
+  });
+
+  it('DesktopMountShell sends trigger=floating-button on normal click and startPick=true on Alt+Click', async () => {
+    const openWithBot = vi.fn().mockResolvedValue(true);
+    (window as unknown as { rokbotDesktop?: unknown }).rokbotDesktop = {
+      version: DESKTOP_BRIDGE_VERSION,
+      platform: 'darwin',
+      spotlight: {
+        getPrefs: vi.fn().mockResolvedValue({
+          shortcut: 'Alt+Space',
+          cursorFollow: false,
+          autoPickOnShortcut: true,
+          autoPickOnFloatingButton: false,
+          holdPickKey: 'Alt',
+        }),
+        setPrefs: vi.fn(),
+        openWithBot,
+      },
+      desktopMount: {
+        getState: vi.fn().mockResolvedValue({ visible: true, agentId: 'bot-1' }),
+        show: vi.fn(),
+        hide: vi.fn(),
+        setIgnoreMouse: vi.fn().mockResolvedValue(undefined),
+        resize: vi.fn().mockResolvedValue({ horizontalAlign: 'right', verticalAlign: 'bottom' }),
+        dragStart: vi.fn().mockResolvedValue(undefined),
+        dragMove: vi.fn(),
+        dragEnd: vi.fn().mockResolvedValue(undefined),
+        setAgent: vi.fn(),
+        onStateChanged: () => () => undefined,
+        onDismissMenu: () => () => undefined,
+      },
+      callBar: {
+        getState: vi.fn().mockResolvedValue({ visible: false }),
+        onStateChanged: () => () => undefined,
+        onAction: () => () => undefined,
+      },
+    };
+
+    render(<DesktopMountShell />);
+    const orbBtn = await screen.findByTestId('desktop-mount-avatar-btn');
+
+    fireEvent.click(orbBtn);
+    expect(openWithBot).toHaveBeenLastCalledWith('bot-1', { trigger: 'floating-button' });
+
+    fireEvent.click(orbBtn, { altKey: true });
+    expect(openWithBot).toHaveBeenLastCalledWith('bot-1', {
+      trigger: 'floating-button',
+      startPick: true,
+    });
+  });
+
+  it('SpotlightShell triggers Screen Pick on 300ms Alt hold, cancels on early release or combo, and opens Voice Call from + menu', async () => {
+    const startPick = vi.fn().mockResolvedValue({ active: true });
+    const stopPick = vi.fn().mockResolvedValue({ active: false });
+    const resize = vi.fn().mockResolvedValue(undefined);
+    const setIgnoreMouse = vi.fn().mockResolvedValue(undefined);
+
+    (window as unknown as { rokbotDesktop?: unknown }).rokbotDesktop = {
+      version: DESKTOP_BRIDGE_VERSION,
+      platform: 'darwin',
+      spotlight: {
+        getPrefs: vi.fn().mockResolvedValue({
+          shortcut: 'Alt+Space',
+          cursorFollow: false,
+          autoPickOnShortcut: true,
+          autoPickOnFloatingButton: false,
+          holdPickKey: 'Alt',
+        }),
+        setPrefs: vi.fn(),
+        resize,
+        setIgnoreMouse,
+      },
+      screenPick: {
+        start: startPick,
+        stop: stopPick,
+        setBot: vi.fn().mockResolvedValue(undefined),
+        getState: vi.fn().mockResolvedValue({ active: false, voiceActive: false, bot: null, hover: null, selections: [], pointer: null }),
+        onStateChanged: () => () => undefined,
+        onPicked: () => () => undefined,
+        onUnpicked: () => () => undefined,
+        onTabSwitch: () => () => undefined,
+      },
+      callBar: {
+        getState: vi.fn().mockResolvedValue({ visible: false }),
+        show: vi.fn().mockResolvedValue(undefined),
+        hide: vi.fn().mockResolvedValue(undefined),
+        updateState: vi.fn().mockResolvedValue(undefined),
+        onStateChanged: () => () => undefined,
+        onAction: () => () => undefined,
+      },
+      voice: {
+        captureScreenFrame: vi.fn().mockResolvedValue({ ok: false, images: [], frameCount: 0, capturedAtMs: 0 }),
+        resetVisionSession: vi.fn().mockResolvedValue(undefined),
+      },
+    };
+
+    vi.useFakeTimers();
+    render(<SpotlightShell />);
+
+    // Flush initial effect promises
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    // 1. Short tap Alt (<300ms) -> cancelled
+    fireEvent.keyDown(window, { key: 'Alt', altKey: true });
+    act(() => {
+      vi.advanceTimersByTime(150);
+    });
+    fireEvent.keyUp(window, { key: 'Alt', altKey: false });
+    act(() => {
+      vi.advanceTimersByTime(300);
+    });
+    expect(startPick).not.toHaveBeenCalled();
+
+    // 2. Combo Alt+A -> cancelled
+    fireEvent.keyDown(window, { key: 'Alt', altKey: true });
+    fireEvent.keyDown(window, { key: 'a', altKey: true });
+    act(() => {
+      vi.advanceTimersByTime(400);
+    });
+    expect(startPick).not.toHaveBeenCalled();
+    fireEvent.keyUp(window, { key: 'Alt', altKey: false });
+
+    // 3. Hold Alt >= 300ms -> starts Screen Pick
+    fireEvent.keyDown(window, { key: 'Alt', altKey: true });
+    act(() => {
+      vi.advanceTimersByTime(320);
+    });
+    expect(startPick).toHaveBeenCalledTimes(1);
+    fireEvent.keyUp(window, { key: 'Alt', altKey: false });
+
+    // 4. Click + -> 语音通话 mounts VoiceCallOverlay inside SpotlightShell & locks interactive resize
+    vi.useRealTimers();
+    const plusBtn = await screen.findByTestId('composer-attach-btn');
+    fireEvent.click(plusBtn);
+    const voiceBtn = await screen.findByTestId('composer-voice-call-btn');
+    fireEvent.click(voiceBtn);
+
+    expect(await screen.findByTestId('voice-call-overlay')).toBeTruthy();
+    expect(setIgnoreMouse).toHaveBeenCalledWith(false);
+    expect(resize).toHaveBeenCalledWith(500, 600);
+  });
+});

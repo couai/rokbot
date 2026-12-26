@@ -3,6 +3,7 @@
         xmlns:xhtml="http://www.w3.org/1999/xhtml">
   <url>
     <loc>https://rokbot.cosfoc.com/</loc>
+    <lastmod>2026-12-27</lastmod>
     <xhtml:link rel="alternate" hreflang="zh-CN" href="https://rokbot.cosfoc.com/" />
     <xhtml:link rel="alternate" hreflang="en" href="https://rokbot.cosfoc.com/en/" />
     <xhtml:link rel="alternate" hreflang="x-default" href="https://rokbot.cosfoc.com/" />
@@ -11,6 +12,7 @@
   </url>
   <url>
     <loc>https://rokbot.cosfoc.com/en/</loc>
+    <lastmod>2026-12-27</lastmod>
     <xhtml:link rel="alternate" hreflang="zh-CN" href="https://rokbot.cosfoc.com/" />
     <xhtml:link rel="alternate" hreflang="en" href="https://rokbot.cosfoc.com/en/" />
     <xhtml:link rel="alternate" hreflang="x-default" href="https://rokbot.cosfoc.com/" />
@@ -19,6 +21,7 @@
   </url>
   <url>
     <loc>https://rokbot.cosfoc.com/changelog/</loc>
+    <lastmod>2026-12-27</lastmod>
     <xhtml:link rel="alternate" hreflang="zh-CN" href="https://rokbot.cosfoc.com/changelog/" />
     <xhtml:link rel="alternate" hreflang="en" href="https://rokbot.cosfoc.com/en/changelog/" />
     <changefreq>weekly</changefreq>
@@ -26,6 +29,7 @@
   </url>
   <url>
     <loc>https://rokbot.cosfoc.com/en/changelog/</loc>
+    <lastmod>2026-12-27</lastmod>
     <xhtml:link rel="alternate" hreflang="zh-CN" href="https://rokbot.cosfoc.com/changelog/" />
     <xhtml:link rel="alternate" hreflang="en" href="https://rokbot.cosfoc.com/en/changelog/" />
     <changefreq>weekly</changefreq>

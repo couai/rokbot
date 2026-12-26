@@ -1876,12 +1876,17 @@ export class ConnectorsManager {
       return { decision: explicitTool, ruleId: null, reason };
     }
 
-    // 3. Explicit per-bot connector override
-    if (connectorId && botPerms.connectors[connectorId]) {
-      const dec = botPerms.connectors[connectorId]!;
-      const reason = `Bot connector override (${connectorId}: ${dec})`;
-      this.recordAudit({ agentId, requestId, toolName, command: cmdText, decision: dec, reason });
-      return { decision: dec, ruleId: null, reason };
+    // 3. Explicit per-bot connector override (supports native 'computer' with legacy 'cua-driver' fallback)
+    if (connectorId) {
+      const dec =
+        botPerms.connectors[connectorId] ??
+        (connectorId === 'computer' ? botPerms.connectors['cua-driver'] : undefined) ??
+        (connectorId === 'cua-driver' ? botPerms.connectors['computer'] : undefined);
+      if (dec) {
+        const reason = `Bot connector override (${connectorId}: ${dec})`;
+        this.recordAudit({ agentId, requestId, toolName, command: cmdText, decision: dec, reason });
+        return { decision: dec, ruleId: null, reason };
+      }
     }
 
     // 4. Scoped auto-approve rules (user-owned rules, plus global allow/ask rules for admin only)

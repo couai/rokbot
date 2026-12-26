@@ -226,10 +226,104 @@ process.stdin.once('data', () => {
     }
     expect(ADMIN_HTML).toContain('tailcatNetworkCard');
     expect(ADMIN_HTML).toContain('tailcatEnabledToggle');
+    expect(ADMIN_HTML).toContain('tailcatRelayInput');
+    expect(ADMIN_HTML).toContain('tailcatDerpInput');
+    expect(ADMIN_HTML).toContain('tailcatClearRelayBtn');
+    expect(ADMIN_HTML).toContain('tailcatSaveBtn');
     expect(ADMIN_HTML).toContain('tailcatRotateBtn');
     expect(ADMIN_HTML).toContain('tailcatTestBtn');
     expect(ADMIN_HTML).toContain('缺少 helper 二进制');
     expect(ADMIN_HTML).toContain('外部状态目录不可用');
     expect(ADMIN_HTML).toContain('中继连接失败');
+  });
+
+  it('supports editing and clearing relay on writable external Tailcat state directory', async () => {
+    const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-tc-writable-'));
+    cleanupDirs.push(rootDir);
+    const stateDir = path.join(rootDir, 'state');
+    const pubDir = path.join(rootDir, 'public');
+    fs.mkdirSync(stateDir, { recursive: true });
+    fs.mkdirSync(pubDir, { recursive: true });
+    const stateFile = path.join(stateDir, 'tailcat.json');
+    fs.writeFileSync(
+      stateFile,
+      JSON.stringify({
+        version: 1,
+        enabled: true,
+        relay: 'derp.old.example:18080',
+        derpMapURL: '',
+        identity: {
+          Private: 'mock-priv',
+          Public: {
+            ServerPublic: 'mock-pub',
+            Region: [{ RegionID: 999, RegionCode: 'custom' }],
+            RegionID: 999,
+          },
+        },
+      }),
+    );
+    fs.writeFileSync(path.join(stateDir, 'link'), `${MOCK_LINK}\n`);
+    fs.writeFileSync(path.join(pubDir, 'link'), `${MOCK_LINK}\n`);
+    fs.writeFileSync(
+      path.join(pubDir, 'status.json'),
+      JSON.stringify({
+        updatedAt: new Date().toISOString(),
+        state: 'ready',
+        listening: true,
+        path: 'direct',
+      }),
+    );
+
+    const updates: Array<{ enabled: boolean; relay: string; derpMapURL: string; rotate: boolean; stateFile: string }> = [];
+    const { server, cookie } = await startTempHost({ tailcatExternalDir: pubDir });
+    const origSvc = server.tailcat;
+    // Inject test callback via opts without invoking launchctl/systemctl
+    (origSvc as unknown as { opts: { onExternalConfigUpdated?: (info: unknown) => void } }).opts.onExternalConfigUpdated = (info) => {
+      updates.push(info as typeof updates[number]);
+    };
+
+    const getRes = await fetch(`${server.url}/admin/api/network`, { headers: { Cookie: cookie } });
+    expect(getRes.status).toBe(200);
+    const cfg = (await getRes.json()) as {
+      external: boolean;
+      relayEditable: boolean;
+      relay: string;
+      derpMapURL: string;
+    };
+    expect(cfg.external).toBe(true);
+    expect(cfg.relayEditable).toBe(true);
+    expect(cfg.relay).toBe('derp.old.example:18080');
+
+    // Clear relay -> strips identity.Public.Region/RegionID, deletes link files, invokes callback
+    const clearRes = await fetch(`${server.url}/admin/api/network`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie, 'x-rokbot-csrf': '1' },
+      body: JSON.stringify({ enabled: true, relay: '', derpMapURL: '' }),
+    });
+    expect(clearRes.status).toBe(200);
+    const clearedCfg = JSON.parse(fs.readFileSync(stateFile, 'utf8')) as {
+      relay: string;
+      derpMapURL: string;
+      identity: { Public: Record<string, unknown> };
+    };
+    expect(clearedCfg.relay).toBe('');
+    expect(clearedCfg.derpMapURL).toBe('');
+    expect(clearedCfg.identity.Public.Region).toBeUndefined();
+    expect(clearedCfg.identity.Public.RegionID).toBeUndefined();
+    expect(fs.existsSync(path.join(stateDir, 'link'))).toBe(false);
+    expect(fs.existsSync(path.join(pubDir, 'link'))).toBe(false);
+    expect(updates).toHaveLength(1);
+    expect(updates[0]).toMatchObject({ enabled: true, relay: '', derpMapURL: '', rotate: false, stateFile });
+
+    // Set a new relay
+    const setRes = await fetch(`${server.url}/admin/api/network`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie, 'x-rokbot-csrf': '1' },
+      body: JSON.stringify({ enabled: true, relay: 'derp.new.example:443', derpMapURL: '' }),
+    });
+    expect(setRes.status).toBe(200);
+    const nextCfg = JSON.parse(fs.readFileSync(stateFile, 'utf8')) as { relay: string };
+    expect(nextCfg.relay).toBe('derp.new.example:443');
+    expect(updates).toHaveLength(2);
   });
 });

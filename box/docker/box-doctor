@@ -18,6 +18,7 @@ elif [[ -f /etc/timezone ]]; then
 fi
 
 mid_valid="false"
+dbus_mid_matches="false"
 if [[ -f /etc/machine-id ]]; then
   etc_mid="$(tr -d ' \r\n' < /etc/machine-id 2>/dev/null || true)"
   if [[ "${etc_mid}" =~ ^[0-9a-f]{32}$ ]]; then
@@ -25,11 +26,23 @@ if [[ -f /etc/machine-id ]]; then
       dbus_mid="$(tr -d ' \r\n' < /var/lib/dbus/machine-id 2>/dev/null || true)"
       if [[ "${dbus_mid}" == "${etc_mid}" ]]; then
         mid_valid="true"
+        dbus_mid_matches="true"
       fi
     else
       mid_valid="true"
+      dbus_mid_matches="true"
     fi
   fi
+fi
+
+stealth_running="false"
+if pgrep -f "stealth-daemon.mjs" >/dev/null 2>&1; then
+  stealth_running="true"
+fi
+
+session_sync_paused="false"
+if [[ -d /tmp/rokbot-session-sync-pause.d ]] && find /tmp/rokbot-session-sync-pause.d -maxdepth 1 -type f -name '*.hold' -mmin -10 2>/dev/null | grep -q .; then
+  session_sync_paused="true"
 fi
 
 cat <<JSON
@@ -38,6 +51,10 @@ cat <<JSON
   "display": "${disp}",
   "timezone": "${tz}",
   "machineIdValid": ${mid_valid},
+  "dbusMachineIdMatches": ${dbus_mid_matches},
+  "stealthDaemonRunning": ${stealth_running},
+  "sessionSyncPaused": ${session_sync_paused},
+  "sharedBrowserAvailable": $(has_bin rokbot-shared-browser),
   "binaries": {
     "chromium": $(has_bin chromium),
     "xdotool": $(has_bin xdotool),
@@ -50,7 +67,8 @@ cat <<JSON
     "pdftoppm": $(has_bin pdftoppm),
     "pdftotext": $(has_bin pdftotext),
     "rokbot-office": $(has_bin rokbot-office),
-    "rokbot-stealth": $(has_bin rokbot-stealth)
+    "rokbot-stealth": $(has_bin rokbot-stealth),
+    "rokbot-shared-browser": $(has_bin rokbot-shared-browser)
   }
 }
 JSON
