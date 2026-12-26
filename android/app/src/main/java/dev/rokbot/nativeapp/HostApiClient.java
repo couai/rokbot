@@ -15,6 +15,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.net.ConnectException;
 import java.net.HttpURLConnection;
 import java.net.InetSocketAddress;
 import java.net.Socket;
@@ -31,11 +32,20 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.TimeZone;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import javax.net.ssl.HostnameVerifier;
 import javax.net.ssl.HttpsURLConnection;
 import javax.net.ssl.SSLSocket;
 import javax.net.ssl.SSLSocketFactory;
+
+import okhttp3.Call;
+import okhttp3.MediaType;
+import okhttp3.OkHttpClient;
+import okhttp3.Request;
+import okhttp3.RequestBody;
+import okhttp3.Response;
+import okhttp3.ResponseBody;
 
 import dev.grokbot.local.TailcatBridge;
 
@@ -44,6 +54,17 @@ public class HostApiClient {
     public static final long REGULAR_FILE_LIMIT = 25L * 1024 * 1024;
     public static final long VIDEO_FILE_LIMIT = 200L * 1024 * 1024;
     public static final long LIBRARY_FILE_LIMIT = 20L * 1024 * 1024;
+
+    private static volatile OkHttpClient sSharedOkHttpClient;
+    private static volatile Runnable sGatewayCacheInvalidator;
+
+    public static void setSharedOkHttpClient(OkHttpClient client) {
+        sSharedOkHttpClient = client;
+    }
+
+    public static void setGatewayCacheInvalidator(Runnable invalidator) {
+        sGatewayCacheInvalidator = invalidator;
+    }
 
     public static class ApiException extends IOException {
         public final int statusCode;
@@ -630,14 +651,22 @@ public class HostApiClient {
 
     /**
      * Lets another thread abort an in-flight request: {@link #cancel()} disconnects the
-     * HttpURLConnection, which closes the socket so the Host aborts the model call.
+     * underlying OkHttp Call or HttpURLConnection, closing the socket so the Host aborts the call.
      */
     public static final class CancelHandle {
         private volatile HttpURLConnection mConn;
+        private volatile Call mCall;
         private volatile boolean mCancelled;
 
         public void cancel() {
             mCancelled = true;
+            Call call = mCall;
+            if (call != null) {
+                try {
+                    call.cancel();
+                } catch (Throwable ignored) {
+                }
+            }
             HttpURLConnection c = mConn;
             if (c != null) {
                 try {
@@ -655,6 +684,14 @@ public class HostApiClient {
             mConn = conn;
             if (mCancelled) {
                 conn.disconnect();
+                throw new IOException("cancelled");
+            }
+        }
+
+        void attachCall(Call call) throws IOException {
+            mCall = call;
+            if (mCancelled) {
+                call.cancel();
                 throw new IOException("cancelled");
             }
         }
@@ -1856,23 +1893,73 @@ public class HostApiClient {
         return authedRequest(context, method, path, body, readTimeoutMs, null);
     }
 
+    static String trimTrailingSlashes(String url) {
+        if (url == null) return "";
+        int end = url.length();
+        while (end > 0 && url.charAt(end - 1) == '/') {
+            end--;
+        }
+        return end == url.length() ? url : url.substring(0, end);
+    }
+
+    static boolean isSafeToRetryOnTransportFailure(String method, String path, Throwable err) {
+        if (err instanceof ApiException) return false;
+        if (!(err instanceof IOException)) return false;
+        if ("GET".equalsIgnoreCase(method) || "HEAD".equalsIgnoreCase(method)) return true;
+        if (err instanceof ConnectException) return true;
+        String normalizedPath = path != null ? path : "";
+        int q = normalizedPath.indexOf('?');
+        if (q >= 0) normalizedPath = normalizedPath.substring(0, q);
+        return normalizedPath.startsWith("/api/list")
+                || normalizedPath.startsWith("/api/get")
+                || "/api/openAgentWindowed".equals(normalizedPath)
+                || normalizedPath.startsWith("/api/search");
+    }
+
     private static HttpResult authedRequest(Context context, String method, String path, JSONObject body,
                                             int readTimeoutMs, Map<String, String> extraHeaders) throws Exception {
-        String server = resolveServer(context);
+        String server = trimTrailingSlashes(resolveServer(context));
         String token = Storage.getToken(context);
-        if (server == null || server.isEmpty() || token == null || token.isEmpty()) {
+        if (server.isEmpty() || token == null || token.isEmpty()) {
             throw new ApiException(401, Localize.t(context, "设备尚未配对。", "Device is not paired."));
         }
         byte[] payload = body != null ? body.toString().getBytes(StandardCharsets.UTF_8) : null;
-        try {
-            return rawRequest(server + path, method, token, payload, payload != null ? "application/json" : null,
-                    15000, readTimeoutMs, AppContextHolder.isForeground(), extraHeaders);
-        } catch (IOException e) {
-            if (Storage.isTailcatEnabled(context)) {
-                TailcatManager.get().onRequestFailure(context);
+        String contentType = payload != null ? "application/json" : null;
+        boolean fastConnect = "GET".equalsIgnoreCase(method) || "HEAD".equalsIgnoreCase(method);
+        for (int attempt = 0; attempt <= 1; attempt++) {
+            int connectTimeoutMs = (attempt == 0 && fastConnect) ? 8000 : 15000;
+            try {
+                return rawRequest(server + path, method, token, payload, contentType,
+                        connectTimeoutMs, readTimeoutMs, AppContextHolder.isForeground(), extraHeaders);
+            } catch (IOException e) {
+                if (attempt == 0 && isSafeToRetryOnTransportFailure(method, path, e)) {
+                    OkHttpClient shared = sSharedOkHttpClient;
+                    if (shared != null) {
+                        try {
+                            shared.connectionPool().evictAll();
+                        } catch (Throwable ignored) {}
+                    }
+                    Runnable invalidator = sGatewayCacheInvalidator;
+                    if (invalidator != null) {
+                        try {
+                            invalidator.run();
+                        } catch (Throwable ignored) {}
+                    }
+                    if (Storage.isTailcatEnabled(context)) {
+                        try {
+                            TailcatManager.get().ensureReadyForForeground(context, false);
+                        } catch (Throwable ignored) {}
+                    }
+                    server = trimTrailingSlashes(resolveServer(context));
+                    continue;
+                }
+                if (Storage.isTailcatEnabled(context)) {
+                    TailcatManager.get().onRequestFailure(context);
+                }
+                throw e;
             }
-            throw e;
         }
+        throw new ApiException(0, "Request failed");
     }
 
     public static HttpResult rawRequest(String urlStr, String method, String token, byte[] body, String contentType,
@@ -1889,6 +1976,11 @@ public class HostApiClient {
     public static HttpResult rawRequest(String urlStr, String method, String token, byte[] body, String contentType,
                                         int connectTimeoutMs, int readTimeoutMs, boolean foreground,
                                         Map<String, String> extraHeaders, CancelHandle cancel) throws IOException {
+        OkHttpClient shared = sSharedOkHttpClient;
+        if (shared != null) {
+            return rawRequestOkHttp(shared, urlStr, method, token, body, contentType,
+                    connectTimeoutMs, readTimeoutMs, foreground, extraHeaders, cancel);
+        }
         HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
         if (cancel != null) cancel.attach(conn);
         conn.setInstanceFollowRedirects(false);
@@ -1923,6 +2015,58 @@ public class HostApiClient {
             return new HttpResult(code, bytes);
         } finally {
             conn.disconnect();
+        }
+    }
+
+    private static HttpResult rawRequestOkHttp(OkHttpClient base, String urlStr, String method, String token,
+                                               byte[] body, String contentType, int connectTimeoutMs, int readTimeoutMs,
+                                               boolean foreground, Map<String, String> extraHeaders,
+                                               CancelHandle cancel) throws IOException {
+        OkHttpClient client = base.newBuilder()
+                .followRedirects(false)
+                .followSslRedirects(false)
+                .connectTimeout(Math.max(0, connectTimeoutMs), TimeUnit.MILLISECONDS)
+                .readTimeout(Math.max(0, readTimeoutMs), TimeUnit.MILLISECONDS)
+                .writeTimeout(Math.max(readTimeoutMs, 30000), TimeUnit.MILLISECONDS)
+                .build();
+        Request.Builder rb = new Request.Builder();
+        try {
+            rb.url(urlStr);
+        } catch (IllegalArgumentException iae) {
+            throw new IOException("Invalid request URL: " + urlStr, iae);
+        }
+        rb.header("Accept", "application/json");
+        rb.header("x-rokbot-client", "android-native/1.26.0");
+        if (foreground) rb.header("x-rokbot-foreground", "1");
+        if (token != null && !token.isEmpty()) rb.header("Authorization", "Bearer " + token);
+        if (extraHeaders != null) {
+            for (Map.Entry<String, String> entry : extraHeaders.entrySet()) {
+                String k = entry.getKey();
+                String v = sanitizeHeaderValue(entry.getValue());
+                if (k != null && !k.isEmpty() && !v.isEmpty()) {
+                    rb.header(k, v);
+                }
+            }
+        }
+        String verb = (method != null && !method.isEmpty()) ? method.toUpperCase(Locale.US) : "GET";
+        MediaType mediaType = (contentType != null && !contentType.isEmpty()) ? MediaType.parse(contentType) : null;
+        RequestBody reqBody;
+        if ("GET".equals(verb) || "HEAD".equals(verb)) {
+            reqBody = null;
+        } else if ("POST".equals(verb) || "PUT".equals(verb) || "PATCH".equals(verb)) {
+            reqBody = RequestBody.create(body != null ? body : new byte[0], mediaType);
+        } else if ("DELETE".equals(verb)) {
+            reqBody = body != null ? RequestBody.create(body, mediaType) : null;
+        } else {
+            reqBody = body != null ? RequestBody.create(body, mediaType) : null;
+        }
+        rb.method(verb, reqBody);
+        Call call = client.newCall(rb.build());
+        if (cancel != null) cancel.attachCall(call);
+        try (Response resp = call.execute()) {
+            ResponseBody respBody = resp.body();
+            byte[] bytes = respBody != null ? respBody.bytes() : new byte[0];
+            return new HttpResult(resp.code(), bytes);
         }
     }
 
@@ -1995,12 +2139,12 @@ public class HostApiClient {
     }
 
     public static JSONObject getProactiveSettings(Context context) throws Exception {
-        return requireJsonObject(authedRequest(context, "GET", "/local/proactive/settings", null, 15000));
+        return requireJsonObject(authedRequest(context, "GET", "/local/proactive/settings", null, 30000));
     }
 
     public static JSONObject updateProactiveSettings(Context context, JSONObject body) throws Exception {
         return requireJsonObject(authedRequest(context, "PUT", "/local/proactive/settings",
-                body != null ? body : new JSONObject(), 15000));
+                body != null ? body : new JSONObject(), 30000));
     }
 
     public static JSONObject getProactiveHistory(Context context, String agentId, int limit) throws Exception {
@@ -2008,7 +2152,7 @@ public class HostApiClient {
         if (agentId != null && !agentId.trim().isEmpty()) {
             q.append("&agentId=").append(encodeQuery(agentId.trim()));
         }
-        return requireJsonObject(authedRequest(context, "GET", q.toString(), null, 15000));
+        return requireJsonObject(authedRequest(context, "GET", q.toString(), null, 30000));
     }
 
     public static JSONObject triggerProactiveCheckIn(Context context, String agentId, String promptHint) throws Exception {

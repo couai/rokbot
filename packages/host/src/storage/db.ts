@@ -745,6 +745,7 @@ export class HostDatabase {
       'CREATE INDEX IF NOT EXISTS idx_webhooks_agent_enabled ON webhooks(agent_id, enabled)',
       'CREATE INDEX IF NOT EXISTS idx_plugins_enabled ON plugins(enabled)',
       'CREATE INDEX IF NOT EXISTS idx_transcript_agent_ts ON transcript_entries(agent_id, timestamp_ms)',
+      'CREATE INDEX IF NOT EXISTS idx_transcript_agent_branched_kind_seq ON transcript_entries(agent_id, branched, kind, seq DESC)',
     ];
     for (const ddl of indexStatements) {
       try {

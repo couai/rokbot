@@ -1823,7 +1823,7 @@ public actor RokBotHTTPClient {
     }
 
     public func getProactiveSettings() async throws -> ProactiveSettingsBundle {
-        let json = try await getJSON("/local/proactive/settings")
+        let json = try await getJSON("/local/proactive/settings", retryOnceOnTransportReset: true)
         return ProactiveModelsParser.parseSettings(json)
     }
 
@@ -1837,7 +1837,7 @@ public actor RokBotHTTPClient {
         if let agentId, !agentId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             path += "&agentId=\(urlQueryValueEscaped(agentId.trimmingCharacters(in: .whitespacesAndNewlines)))"
         }
-        let json = try await getJSON(path)
+        let json = try await getJSON(path, retryOnceOnTransportReset: true)
         return ProactiveModelsParser.parseHistory(json)
     }
 

@@ -232,20 +232,47 @@ function mapCanonicalProactiveMode(raw: unknown): 'inherit' | 'off' | 'task_only
   return 'inherit';
 }
 
-function readProactiveBotRow(db: HostDatabase, agentId: string) {
-  const row = db.db.prepare('SELECT * FROM proactive_configs WHERE agent_id = ?').get(agentId) as
-    | Record<string, unknown>
-    | undefined;
+function readProactiveBotRow(
+  db: HostDatabase,
+  agentId: string,
+  opts?: {
+    row?: Record<string, unknown> | null;
+    agent?: ReturnType<HostDatabase['getAgentRecord']>;
+    includeDegradation?: boolean;
+    history?: Array<{ agentId?: string; decision?: string; atMs?: number }>;
+  },
+) {
+  const row =
+    opts && 'row' in opts
+      ? opts.row ?? undefined
+      : (db.db.prepare('SELECT * FROM proactive_configs WHERE agent_id = ?').get(agentId) as
+          | Record<string, unknown>
+          | undefined);
   if (!row) return null;
   const mode = mapCanonicalProactiveMode(row.mode);
   const qhMode =
     row.quiet_hours_mode === 'custom' || row.quiet_hours_mode === 'off' ? row.quiet_hours_mode : 'inherit';
-  const ag = db.getAgentRecord(agentId);
   const cooldownMinutes = Number(row.cooldown_minutes ?? 60);
-  const hasOpenTasks = db.listAgentTasks(agentId).some((t) => t.status === 'in_progress' || t.status === 'for_review');
-  const degradation = ag
-    ? new ProactiveEngine(db).getBotDegradationState(agentId, ag.ownerUserId, cooldownMinutes, 1, Date.now(), hasOpenTasks)
-    : undefined;
+  let degradation: ReturnType<ProactiveEngine['getBotDegradationState']> | undefined;
+  if (opts?.includeDegradation !== false) {
+    const ag = opts && 'agent' in opts ? opts.agent ?? null : db.getAgentRecord(agentId);
+    if (ag) {
+      const hasOpenTasks = db.listAgentTasks(agentId).some((t) => t.status === 'in_progress' || t.status === 'for_review');
+      degradation = new ProactiveEngine(db).getBotDegradationState(
+        agentId,
+        ag.ownerUserId,
+        cooldownMinutes,
+        1,
+        Date.now(),
+        hasOpenTasks,
+        {
+          ...(opts?.history ? { history: opts.history } : {}),
+          agentCreatedAtMs: ag.createdAtMs,
+          configUpdatedAtMs: Number(row.updated_at_ms ?? 0),
+        },
+      );
+    }
+  }
   return {
     agentId,
     enabled: Boolean(row.enabled),
@@ -2023,12 +2050,24 @@ export async function handleAdminApi(
       ...ADMIN_DEFAULT_PROACTIVE_DEFAULTS,
       ...deps.db.getJsonScope<Partial<typeof ADMIN_DEFAULT_PROACTIVE_DEFAULTS>>(defaultsKey, {}),
     };
-    const history = deps.db
-      .getJsonScope<Record<string, unknown>[]>(`proactive_history:${auth.user.id}`, [])
-      .slice(0, 50);
+    const allHistory = deps.db.getJsonScope<Record<string, unknown>[]>(`proactive_history:${auth.user.id}`, []);
+    const history = allHistory.slice(0, 50);
+    const cfgRows = deps.db.db
+      .prepare(
+        `SELECT p.* FROM proactive_configs p
+         INNER JOIN agents a ON a.id = p.agent_id
+         WHERE a.owner_user_id = ?`,
+      )
+      .all(auth.user.id) as Record<string, unknown>[];
+    const cfgByAgent = new Map<string, Record<string, unknown>>();
+    for (const r of cfgRows) cfgByAgent.set(String(r.agent_id), r);
     const botConfigs: Record<string, unknown> = {};
     for (const ag of deps.db.listOwnedAgentRecords(auth.user.id)) {
-      const cfg = readProactiveBotRow(deps.db, ag.id);
+      const cfg = readProactiveBotRow(deps.db, ag.id, {
+        row: cfgByAgent.get(ag.id) ?? null,
+        agent: ag,
+        history: allHistory as Array<{ agentId?: string; decision?: string; atMs?: number }>,
+      });
       if (cfg) botConfigs[ag.id] = cfg;
     }
     sendJson(res, 200, {
@@ -2125,9 +2164,26 @@ export async function handleAdminApi(
       }
     }
     const agents = deps.db.listOwnedAgentRecords(auth.user.id);
+    const cfgRows = deps.db.db
+      .prepare(
+        `SELECT p.* FROM proactive_configs p
+         INNER JOIN agents a ON a.id = p.agent_id
+         WHERE a.owner_user_id = ?`,
+      )
+      .all(auth.user.id) as Record<string, unknown>[];
+    const cfgByAgent = new Map<string, Record<string, unknown>>();
+    for (const r of cfgRows) cfgByAgent.set(String(r.agent_id), r);
+    const allHistory = deps.db.getJsonScope<Array<{ agentId?: string; decision?: string; atMs?: number }>>(
+      `proactive_history:${auth.user.id}`,
+      [],
+    );
     const botsMap: Record<string, Record<string, unknown>> = {};
     for (const ag of agents) {
-      const cfg = readProactiveBotRow(deps.db, ag.id);
+      const cfg = readProactiveBotRow(deps.db, ag.id, {
+        row: cfgByAgent.get(ag.id) ?? null,
+        agent: ag,
+        history: allHistory,
+      });
       if (cfg) botsMap[ag.id] = cfg;
     }
     sendJson(res, 200, { ok: true, defaults, settings: defaults, bots: botsMap });

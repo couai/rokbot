@@ -404,20 +404,47 @@ function mapCanonicalProactiveMode(raw: unknown): 'inherit' | 'off' | 'task_only
   return 'inherit';
 }
 
-function readProactiveBotRow(db: HostDatabase, agentId: string) {
-  const row = db.db.prepare('SELECT * FROM proactive_configs WHERE agent_id = ?').get(agentId) as
-    | Record<string, unknown>
-    | undefined;
+function readProactiveBotRow(
+  db: HostDatabase,
+  agentId: string,
+  opts?: {
+    row?: Record<string, unknown> | null;
+    agent?: AgentRecord | null;
+    includeDegradation?: boolean;
+    history?: Array<{ agentId?: string; decision?: string; atMs?: number }>;
+  },
+) {
+  const row =
+    opts && 'row' in opts
+      ? opts.row ?? undefined
+      : (db.db.prepare('SELECT * FROM proactive_configs WHERE agent_id = ?').get(agentId) as
+          | Record<string, unknown>
+          | undefined);
   if (!row) return null;
   const mode = mapCanonicalProactiveMode(row.mode);
   const qhMode =
     row.quiet_hours_mode === 'custom' || row.quiet_hours_mode === 'off' ? row.quiet_hours_mode : 'inherit';
-  const ag = db.getAgentRecord(agentId);
   const cooldownMinutes = Number(row.cooldown_minutes ?? 60);
-  const hasOpenTasks = db.listAgentTasks(agentId).some((t) => t.status === 'in_progress' || t.status === 'for_review');
-  const degradation = ag
-    ? new ProactiveEngine(db).getBotDegradationState(agentId, ag.ownerUserId, cooldownMinutes, 1, Date.now(), hasOpenTasks)
-    : undefined;
+  let degradation: ReturnType<ProactiveEngine['getBotDegradationState']> | undefined;
+  if (opts?.includeDegradation !== false) {
+    const ag = opts && 'agent' in opts ? opts.agent ?? null : db.getAgentRecord(agentId);
+    if (ag) {
+      const hasOpenTasks = db.listAgentTasks(agentId).some((t) => t.status === 'in_progress' || t.status === 'for_review');
+      degradation = new ProactiveEngine(db).getBotDegradationState(
+        agentId,
+        ag.ownerUserId,
+        cooldownMinutes,
+        1,
+        Date.now(),
+        hasOpenTasks,
+        {
+          ...(opts?.history ? { history: opts.history } : {}),
+          agentCreatedAtMs: ag.createdAtMs,
+          configUpdatedAtMs: Number(row.updated_at_ms ?? 0),
+        },
+      );
+    }
+  }
   return {
     agentId,
     enabled: Boolean(row.enabled),
@@ -2798,11 +2825,39 @@ export async function handleLocalRoute(
     }
 
     const agents = deps.db.listAgentRecordsForUser(auth.user.id, auth.user.role);
+    const cfgRows = deps.db.db
+      .prepare(
+        `SELECT p.* FROM proactive_configs p
+         INNER JOIN agents a ON a.id = p.agent_id
+         WHERE a.owner_user_id = ?`,
+      )
+      .all(auth.user.id) as Record<string, unknown>[];
+    const cfgByAgent = new Map<string, Record<string, unknown>>();
+    for (const r of cfgRows) cfgByAgent.set(String(r.agent_id), r);
+
     const history = deps.db.getJsonScope<Record<string, unknown>[]>(`proactive_history:${auth.user.id}`, []);
+    const sentByAgent = new Map<string, number[]>();
+    for (const h of history) {
+      if (h.decision !== 'sent') continue;
+      const aid = typeof h.agentId === 'string' ? h.agentId : '';
+      if (!aid) continue;
+      let list = sentByAgent.get(aid);
+      if (!list) {
+        list = [];
+        sentByAgent.set(aid, list);
+      }
+      list.push(Number(h.atMs ?? 0));
+    }
+
+    const proactiveEngine = new ProactiveEngine(deps.db);
     const startOfTodayMs = new Date().setHours(0, 0, 0, 0);
     const botsMap: Record<string, Record<string, unknown>> = {};
     const botsList = agents.map((ag) => {
-      const botCfg = readProactiveBotRow(deps.db, ag.id);
+      const botCfg = readProactiveBotRow(deps.db, ag.id, {
+        row: cfgByAgent.get(ag.id) ?? null,
+        agent: ag,
+        includeDegradation: false,
+      });
       if (botCfg) {
         botsMap[ag.id] = {
           enabled: botCfg.enabled,
@@ -2836,19 +2891,15 @@ export async function handleLocalRoute(
           : defaults.quietHours.end;
       const inQuietHours = qhEnabled ? isWithinQuietHours(qhStart, qhEnd) : false;
 
-      const todaySent = history.filter(
-        (h) => h.agentId === ag.id && h.decision === 'sent' && Number(h.atMs ?? 0) >= startOfTodayMs,
-      );
-      const dailySentCount = todaySent.length;
-      // Count recent consecutive proactive sends after the user's last message
-      const tail = deps.db.getTranscriptTail(ag.id, undefined, 20).entries;
-      const lastUserAtMs =
-        tail
-          .filter((e) => e.kind === 'message' && (e as { role?: string }).role === 'user')
-          .reduce((m, e) => Math.max(m, e.timestampMs ?? 0), 0);
-      const unansweredCount = history.filter(
-        (h) => h.agentId === ag.id && h.decision === 'sent' && Number(h.atMs ?? 0) > lastUserAtMs,
-      ).length;
+      const sentTimes = sentByAgent.get(ag.id);
+      const dailySentCount = sentTimes ? sentTimes.filter((t) => t >= startOfTodayMs).length : 0;
+      const unansweredCount =
+        sentTimes && sentTimes.length > 0
+          ? (() => {
+              const lastUserAtMs = proactiveEngine.getLastUserInteractionAtMs(ag.id);
+              return sentTimes.filter((t) => t > lastUserAtMs).length;
+            })()
+          : 0;
       const backedOff = unansweredCount >= defaults.backoffAfterUnanswered;
 
       return {
@@ -2893,7 +2944,7 @@ export async function handleLocalRoute(
     const agentId = decodeURIComponent(proMatch[1]!);
     const rec = deps.auth.assertAgentAccess(auth, agentId);
     const body = (await readJson(req, 32 * 1024)) as Record<string, unknown>;
-    const botCfg = readProactiveBotRow(deps.db, agentId);
+    const botCfg = readProactiveBotRow(deps.db, agentId, { includeDegradation: false });
     const persona = inferPersonaArchetype(rec, botCfg?.styleOverride !== 'auto' ? botCfg?.styleOverride : undefined);
     const resolvedHint =
       (typeof body.promptHint === 'string' && body.promptHint.trim()) ||
@@ -3642,7 +3693,7 @@ export async function handleLocalRoute(
 
     if (sub === '/proactive/test' && method === 'POST') {
       const body = (await readJson(req, 32 * 1024)) as Record<string, unknown>;
-      const botCfg = readProactiveBotRow(deps.db, agentId);
+      const botCfg = readProactiveBotRow(deps.db, agentId, { includeDegradation: false });
       const persona = inferPersonaArchetype(rec, botCfg?.styleOverride !== 'auto' ? botCfg?.styleOverride : undefined);
       const preview =
         (typeof body.promptHint === 'string' && body.promptHint.trim()) ||
