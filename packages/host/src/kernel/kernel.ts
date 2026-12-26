@@ -685,9 +685,17 @@ export class AgentKernel {
             .get(reviewId) as
             | { skill_name?: string; reason?: string; description?: string; skill_id?: string | null }
             | undefined;
+          let isGlobal = false;
+          if (sr?.skill_id) {
+            const skRow = this.db.db
+              .prepare('SELECT agent_id FROM skills WHERE id = ?')
+              .get(String(sr.skill_id)) as { agent_id?: string | null } | undefined;
+            isGlobal = Boolean(skRow && skRow.agent_id == null);
+          }
+          const scope = isGlobal ? 'global' : 'agent';
           this.bus.publish(
             'skills-review',
-            { agentId, reviewId, status: 'pending' },
+            { agentId, reviewId, status: 'pending', isGlobal, scope },
             { ownerUserId: ag?.ownerUserId, agentId },
           );
           if (ag?.ownerUserId) {
@@ -696,9 +704,9 @@ export class AgentKernel {
               userId: ag.ownerUserId,
               agentId,
               kind: 'skills-review',
-              title: `Skill review pending: ${skillName}`,
+              title: isGlobal ? `[Global] Skill review pending: ${skillName}` : `Skill review pending: ${skillName}`,
               body: String(sr?.reason || sr?.description || 'Skill proposal awaiting review'),
-              payload: { reviewId, skillId: sr?.skill_id ?? null },
+              payload: { reviewId, skillId: sr?.skill_id ?? null, isGlobal, scope },
             });
             this.bus.publish(
               'activity-inbox',

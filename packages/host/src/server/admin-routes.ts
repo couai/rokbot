@@ -88,6 +88,7 @@ import { HOST_BOOT_ID, HOST_VERSION } from './rpc.js';
 import type { HostUpdatesService } from './updates.js';
 import type { BoxUpdaterService } from '../box/updater.js';
 import type { TailcatNetworkService } from './tailcat.js';
+import { applySkillReviewDecision, mapSkillReviewRow } from './r24-routes.js';
 
 export interface AdminDeps {
   db: HostDatabase;
@@ -2201,6 +2202,43 @@ export async function handleAdminApi(
       .run(uuid(), id, content, 'Initial revision', auth.user.id, published, now);
     const created = deps.db.db.prepare('SELECT * FROM skills WHERE id = ?').get(id) as Record<string, unknown>;
     sendJson(res, 201, { ok: true, skill: mapAdminSkillRow(created) });
+    return true;
+  }
+
+  if (sub === '/skills/reviews' && method === 'GET') {
+    const agentId = url.searchParams.get('agentId');
+    const status = url.searchParams.get('status');
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+    if (agentId) {
+      clauses.push('sr.agent_id = ?');
+      params.push(agentId);
+    }
+    if (status) {
+      clauses.push('sr.status = ?');
+      params.push(status);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const rows = deps.db.db
+      .prepare(
+        `SELECT sr.*, CASE WHEN sr.skill_id IS NOT NULL AND s.agent_id IS NULL THEN 1 ELSE 0 END AS is_global_skill, g.name AS agent_name
+         FROM skill_reviews sr
+         LEFT JOIN agents g ON g.id = sr.agent_id
+         LEFT JOIN skills s ON s.id = sr.skill_id
+         ${where}
+         ORDER BY sr.created_at_ms DESC LIMIT 200`,
+      )
+      .all(...params) as Record<string, unknown>[];
+    sendJson(res, 200, { ok: true, reviews: rows.map(mapSkillReviewRow) });
+    return true;
+  }
+
+  const adminSkillReviewActionMatch = /^\/skills\/reviews\/([^/]+)\/(approve|reject)$/.exec(sub);
+  if (adminSkillReviewActionMatch && method === 'POST') {
+    const reviewId = decodeURIComponent(adminSkillReviewActionMatch[1]!);
+    const action = adminSkillReviewActionMatch[2] === 'approve' ? 'approved' : 'rejected';
+    const review = applySkillReviewDecision(deps, reviewId, action, auth.user.id, auth.user.role);
+    sendJson(res, 200, { ok: true, review });
     return true;
   }
 

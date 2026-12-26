@@ -7245,10 +7245,12 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
   async function loadSkillsAndAutomations() {
     var res = await Promise.all([
       api('/skills').catch(function () { return { skills: [] }; }),
-      api('/automations').catch(function () { return { automations: [] }; })
+      api('/automations').catch(function () { return { automations: [] }; }),
+      api('/skills/reviews?status=pending').catch(function () { return { reviews: [] }; })
     ]);
     state.skills = res[0].skills || res[0].items || [];
     state.automations = res[1].automations || res[1].items || [];
+    state.skillReviews = res[2].reviews || [];
   }
 
   function renderConnectorsGridHtml() {
@@ -7415,15 +7417,43 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
 
   function renderSkillsAndAutomationsHtml() {
     var skills = state.skills || [];
+    var skillReviews = state.skillReviews || [];
     var automations = state.automations || [];
 
     var skillRows = skills.map(function (s) {
+      var scopeBadge = s.agentId
+        ? '<span class="badge">' + esc(s.agentId) + '</span>'
+        : '<span class="badge badge-info">' + esc(t('全局共享', 'Global')) + '</span>';
+      var verBadge = s.version ? '<span class="mono" style="font-size:11px;color:var(--text-muted)">v' + esc(String(s.version)) + '</span>' : '';
       return (
         '<tr>' +
-        '<td><strong>' + esc(s.name || s.id) + '</strong><div class="mono" style="font-size:11px;color:var(--text-muted)">' + esc(s.id) + '</div></td>' +
+        '<td><div class="row" style="gap:6px;align-items:center;flex-wrap:wrap"><strong>' + esc(s.name || s.id) + '</strong>' + scopeBadge + verBadge + '</div><div class="mono" style="font-size:11px;color:var(--text-muted)">' + esc(s.id) + '</div></td>' +
         '<td style="font-size:12.5px;color:var(--text-secondary)">' + esc(s.description || '-') + '</td>' +
         '<td>' + switchHtml('', s.published !== undefined ? Boolean(s.published) : (s.enabled !== false), 'data-skill-toggle="' + esc(s.id) + '"') + '</td>' +
-        '<td><button type="button" class="btn btn-danger btn-xs" data-skill-del="' + esc(s.id) + '">' + esc(t('删除', 'Delete')) + '</button></td>' +
+        '<td class="row" style="gap:6px">' +
+        '<button type="button" class="btn btn-secondary btn-xs" data-skill-edit="' + esc(s.id) + '">' + esc(t('编辑', 'Edit')) + '</button>' +
+        '<button type="button" class="btn btn-danger btn-xs" data-skill-del="' + esc(s.id) + '">' + esc(t('删除', 'Delete')) + '</button>' +
+        '</td>' +
+        '</tr>'
+      );
+    }).join('');
+
+    var reviewRows = skillReviews.map(function (r) {
+      var isGlob = Boolean(r.isGlobal || r.scope === 'global');
+      var rScopeBadge = isGlob
+        ? '<span class="badge badge-warning">' + esc(t('全局共享', 'Global')) + '</span>'
+        : '<span class="badge">' + esc(t('Bot 私有', 'Agent')) + '</span>';
+      var botLabel = r.agentName || r.agentId || '-';
+      return (
+        '<tr>' +
+        '<td><div class="row" style="gap:6px;align-items:center;flex-wrap:wrap"><strong>' + esc(r.skillName || r.skillId || r.id) + '</strong>' + rScopeBadge + '</div><div class="mono" style="font-size:11px;color:var(--text-muted)">' + esc(r.id) + '</div></td>' +
+        '<td style="font-size:12px">' + esc(botLabel) + '</td>' +
+        '<td style="font-size:12.5px;color:var(--text-secondary)">' + esc(r.reason || r.description || '-') + '</td>' +
+        '<td class="row" style="gap:6px">' +
+        '<button type="button" class="btn btn-secondary btn-xs" data-skill-review-diff="' + esc(r.id) + '">' + esc(t('查看差异', 'Diff')) + '</button>' +
+        '<button type="button" class="btn btn-xs" data-skill-review-approve="' + esc(r.id) + '">' + esc(t('批准', 'Approve')) + '</button>' +
+        '<button type="button" class="btn btn-danger btn-xs" data-skill-review-reject="' + esc(r.id) + '">' + esc(t('拒绝', 'Reject')) + '</button>' +
+        '</td>' +
         '</tr>'
       );
     }).join('');
@@ -7449,8 +7479,17 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
       '<strong style="font-size:14px">' + esc(t('技能库 (Skills)', 'Skills')) + ' <span class="badge">' + skills.length + '</span></strong>' +
       '<button type="button" class="btn btn-sm" id="addSkillBtn">+ ' + esc(t('新建技能', 'New Skill')) + '</button>' +
       '</div>' +
-      '<div class="table-wrap"><table><thead><tr><th>' + esc(t('名称', 'Name')) + '</th><th>' + esc(t('描述', 'Description')) + '</th><th>' + esc(t('启用', 'Enabled')) + '</th><th></th></tr></thead><tbody>' +
+      '<div class="table-wrap"><table><thead><tr><th>' + esc(t('名称 / 范围', 'Name / Scope')) + '</th><th>' + esc(t('描述', 'Description')) + '</th><th>' + esc(t('启用', 'Enabled')) + '</th><th></th></tr></thead><tbody>' +
       (skillRows || '<tr><td colspan="4" style="color:var(--text-muted);text-align:center;padding:20px">' + esc(t('暂无自定义技能', 'No skills configured yet')) + '</td></tr>') +
+      '</tbody></table></div>' +
+      '</div>' +
+
+      '<div class="card-flush" style="margin-bottom:16px">' +
+      '<div class="row" style="padding:12px 16px;border-bottom:1px solid var(--border-subtle);justify-content:space-between">' +
+      '<strong style="font-size:14px">' + esc(t('待审技能提案 (Pending Skill Reviews)', 'Pending Skill Reviews')) + ' <span class="badge">' + skillReviews.length + '</span></strong>' +
+      '</div>' +
+      '<div class="table-wrap"><table><thead><tr><th>' + esc(t('技能 / 范围', 'Skill / Scope')) + '</th><th>' + esc(t('提案 Bot', 'Proposing Bot')) + '</th><th>' + esc(t('原因', 'Reason')) + '</th><th></th></tr></thead><tbody>' +
+      (reviewRows || '<tr><td colspan="4" style="color:var(--text-muted);text-align:center;padding:20px">' + esc(t('暂无待审提案', 'No pending skill reviews')) + '</td></tr>') +
       '</tbody></table></div>' +
       '</div>' +
 
@@ -7669,10 +7708,113 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
     for (var i = 0; i < skTogs.length; i++) {
       skTogs[i].onchange = async function () {
         var sid = this.getAttribute('data-skill-toggle');
+        var nextChecked = this.checked;
         try {
-          await api('/skills/' + encodeURIComponent(sid), { method: 'PATCH', body: JSON.stringify({ published: this.checked }) });
-          toast(this.checked ? t('技能已启用', 'Skill enabled') : t('技能已停用', 'Skill disabled'), 'success');
-        } catch (err) { toast(err.message, 'danger'); }
+          await api('/skills/' + encodeURIComponent(sid), { method: 'PATCH', body: JSON.stringify({ published: nextChecked }) });
+          toast(nextChecked ? t('技能已启用', 'Skill enabled') : t('技能已停用', 'Skill disabled'), 'success');
+        } catch (err) {
+          this.checked = !nextChecked;
+          toast(err.message, 'danger');
+        }
+      };
+    }
+
+    var skEdits = document.querySelectorAll('[data-skill-edit]');
+    for (var se = 0; se < skEdits.length; se++) {
+      skEdits[se].onclick = function () {
+        var sid = this.getAttribute('data-skill-edit');
+        var sk = (state.skills || []).find(function (x) { return x.id === sid; });
+        if (!sk) return;
+        var scopeLabel = sk.agentId ? sk.agentId : t('全局共享', 'Global');
+        var isPub = sk.published !== undefined ? Boolean(sk.published) : (sk.enabled !== false);
+        var body =
+          '<form id="editSkillForm">' +
+          '<div style="margin-bottom:10px;font-size:12px;color:var(--text-secondary)">' + esc(t('范围：', 'Scope: ')) + '<span class="badge' + (sk.agentId ? '' : ' badge-info') + '">' + esc(scopeLabel) + '</span></div>' +
+          '<div class="field-group"><label class="field-label">' + esc(t('技能名称', 'Skill Name')) + '</label><input class="input" id="eskName" required /></div>' +
+          '<div class="field-group"><label class="field-label">' + esc(t('描述', 'Description')) + '</label><input class="input" id="eskDesc" /></div>' +
+          '<div class="field-group"><label class="field-label">' + esc(t('指令内容 (Markdown)', 'Instructions (Markdown)')) + '</label><textarea class="textarea" id="eskBody" style="min-height:180px" required></textarea></div>' +
+          '<div class="field-group"><label class="row" style="gap:8px;font-size:12.5px"><input type="checkbox" id="eskPub" ' + (isPub ? 'checked' : '') + ' /><span>' + esc(t('已发布 / 启用', 'Published / Enabled')) + '</span></label></div>' +
+          '<div class="row" style="justify-content:flex-end;margin-top:12px"><button type="submit" class="btn">' + esc(t('保存修改', 'Save Changes')) + '</button></div>' +
+          '</form>';
+        openModal(t('编辑技能', 'Edit Skill') + ': ' + (sk.name || sk.id), body, function (close) {
+          document.getElementById('eskName').value = sk.name || '';
+          document.getElementById('eskDesc').value = sk.description || '';
+          document.getElementById('eskBody').value = sk.content || '';
+          document.getElementById('editSkillForm').onsubmit = async function (e) {
+            e.preventDefault();
+            try {
+              await api('/skills/' + encodeURIComponent(sid), {
+                method: 'PATCH',
+                body: JSON.stringify({
+                  name: document.getElementById('eskName').value.trim(),
+                  description: document.getElementById('eskDesc').value.trim(),
+                  content: document.getElementById('eskBody').value,
+                  published: document.getElementById('eskPub').checked
+                })
+              });
+              close();
+              toast(t('技能已更新', 'Skill updated'), 'success');
+              await loadSkillsAndAutomations();
+              render();
+            } catch (err) { toast(err.message, 'danger'); }
+          };
+        });
+      };
+    }
+
+    var handleReviewDecision = async function (rid, action, closeModalFn) {
+      try {
+        await api('/skills/reviews/' + encodeURIComponent(rid) + '/' + action, { method: 'POST', body: '{}' });
+        if (closeModalFn) closeModalFn();
+        toast(action === 'approve' ? t('已批准并应用提案', 'Proposal approved') : t('已拒绝提案', 'Proposal rejected'), 'success');
+        await loadSkillsAndAutomations();
+        render();
+      } catch (err) { toast(err.message, 'danger'); }
+    };
+
+    var srDiffs = document.querySelectorAll('[data-skill-review-diff]');
+    for (var srd = 0; srd < srDiffs.length; srd++) {
+      srDiffs[srd].onclick = function () {
+        var rid = this.getAttribute('data-skill-review-diff');
+        var rev = (state.skillReviews || []).find(function (x) { return x.id === rid; });
+        if (!rev) return;
+        var isGlob = Boolean(rev.isGlobal || rev.scope === 'global');
+        var scopeWarn = isGlob
+          ? '<div style="padding:8px 10px;border-radius:8px;background:rgba(245,158,11,0.12);font-size:12px;margin-bottom:10px">' + esc(t('此提案将直接修改全局共享技能（对所有 Bot 生效），仅管理员可批准。', 'This proposal modifies a global shared skill affecting all bots (admin approval required).')) + '</div>'
+          : '';
+        var body =
+          scopeWarn +
+          '<div style="margin-bottom:8px;font-size:12px;color:var(--text-secondary)">' + esc(t('提案原因：', 'Reason: ')) + esc(rev.reason || '-') + '</div>' +
+          '<div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">' +
+          '<div><div class="field-label">' + esc(t('当前内容', 'Previous Content')) + '</div><pre class="mono" style="white-space:pre-wrap;word-break:break-word;font-size:11.5px;padding:10px;border-radius:8px;border:1px solid var(--border-subtle);max-height:300px;overflow:auto">' + esc(rev.previousContent || '') + '</pre></div>' +
+          '<div><div class="field-label">' + esc(t('提案内容', 'Proposed Content')) + '</div><pre class="mono" style="white-space:pre-wrap;word-break:break-word;font-size:11.5px;padding:10px;border-radius:8px;border:1px solid var(--border-subtle);max-height:300px;overflow:auto">' + esc(rev.proposedContent || '') + '</pre></div>' +
+          '</div>' +
+          '<div class="row" style="justify-content:flex-end;gap:8px;margin-top:14px">' +
+          '<button type="button" class="btn btn-danger btn-sm" id="modalSrRejectBtn">' + esc(t('拒绝', 'Reject')) + '</button>' +
+          '<button type="button" class="btn btn-sm" id="modalSrApproveBtn">' + esc(t('批准并应用', 'Approve & Apply')) + '</button>' +
+          '</div>';
+        openModal(t('技能提案差异', 'Skill Review Diff') + ': ' + (rev.skillName || rev.id), body, function (close) {
+          var rej = document.getElementById('modalSrRejectBtn');
+          if (rej) rej.onclick = function () { handleReviewDecision(rid, 'reject', close); };
+          var app = document.getElementById('modalSrApproveBtn');
+          if (app) app.onclick = function () { handleReviewDecision(rid, 'approve', close); };
+        });
+      };
+    }
+
+    var srApps = document.querySelectorAll('[data-skill-review-approve]');
+    for (var sra = 0; sra < srApps.length; sra++) {
+      srApps[sra].onclick = function () {
+        var rid = this.getAttribute('data-skill-review-approve');
+        handleReviewDecision(rid, 'approve');
+      };
+    }
+
+    var srRejs = document.querySelectorAll('[data-skill-review-reject]');
+    for (var srj = 0; srj < srRejs.length; srj++) {
+      srRejs[srj].onclick = function () {
+        var rid = this.getAttribute('data-skill-review-reject');
+        handleReviewDecision(rid, 'reject');
       };
     }
 

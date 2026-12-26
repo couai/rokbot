@@ -4040,14 +4040,26 @@ export class ToolRunner {
       if (!skillName) {
         return { output: { error: 'skillName is required' }, isError: true };
       }
+      const callerUser = this.db.getUserById(userId);
+      const isAdmin = callerUser?.role === 'admin';
       const explicitSkillId = typeof args.skillId === 'string' && args.skillId.trim() ? args.skillId.trim() : null;
       const existing = explicitSkillId
         ? (this.db.db
-            .prepare('SELECT id, description, content FROM skills WHERE id = ? AND agent_id = ?')
-            .get(explicitSkillId, agentId) as Record<string, unknown> | undefined)
+            .prepare(
+              `SELECT id, agent_id, name, description, content, published
+               FROM skills
+               WHERE id = ? AND (agent_id = ? OR (agent_id IS NULL AND (published = 1 OR ? = 1)))`,
+            )
+            .get(explicitSkillId, agentId, isAdmin ? 1 : 0) as Record<string, unknown> | undefined)
         : (this.db.db
-            .prepare('SELECT id, description, content FROM skills WHERE agent_id = ? AND name = ?')
-            .get(agentId, skillName) as Record<string, unknown> | undefined);
+            .prepare(
+              `SELECT id, agent_id, name, description, content, published
+               FROM skills
+               WHERE name = ? AND (agent_id = ? OR (agent_id IS NULL AND (published = 1 OR ? = 1)))
+               ORDER BY CASE WHEN agent_id = ? THEN 0 ELSE 1 END, published DESC, updated_at_ms DESC
+               LIMIT 1`,
+            )
+            .get(skillName, agentId, isAdmin ? 1 : 0, agentId) as Record<string, unknown> | undefined);
       const reviewId = `srev-${uuid().slice(0, 12)}`;
       const now = Date.now();
       this.db.db
@@ -4067,8 +4079,18 @@ export class ToolRunner {
           now,
         );
       this.hooks.onSkillReview?.(agentId, reviewId);
+      const isGlobal = Boolean(existing && existing.agent_id == null);
       return {
-        output: { ok: true, queued: true, reviewId, skillName, status: 'pending' },
+        output: {
+          ok: true,
+          queued: true,
+          reviewId,
+          skillId: existing ? String(existing.id) : null,
+          skillName,
+          scope: isGlobal ? 'global' : 'agent',
+          requiresAdminApproval: isGlobal,
+          status: 'pending',
+        },
       };
     }
 

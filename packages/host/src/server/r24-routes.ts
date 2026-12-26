@@ -221,10 +221,12 @@ function mapTemplateRow(r: Record<string, unknown>, origin: string) {
 }
 
 export function mapSkillReviewRow(r: Record<string, unknown>) {
+  const isGlobal = Boolean(r.is_global_skill) || (r.skill_id != null && r.skill_scope === 'global');
   return {
     id: String(r.id),
     skillId: r.skill_id ? String(r.skill_id) : null,
     agentId: String(r.agent_id),
+    ...(typeof r.agent_name === 'string' && r.agent_name ? { agentName: r.agent_name } : {}),
     skillName: String(r.skill_name),
     description: String(r.description ?? ''),
     proposedContent: String(r.proposed_content),
@@ -233,6 +235,8 @@ export function mapSkillReviewRow(r: Record<string, unknown>) {
     authorType: String(r.author_type ?? 'agent'),
     turnId: r.turn_id ? String(r.turn_id) : null,
     status: String(r.status ?? 'pending'),
+    isGlobal,
+    scope: isGlobal ? ('global' as const) : ('agent' as const),
     createdAtMs: Number(r.created_at_ms),
     resolvedAtMs: r.resolved_at_ms !== null && r.resolved_at_ms !== undefined ? Number(r.resolved_at_ms) : null,
   };
@@ -274,9 +278,20 @@ export function createSkillReviewProposal(
     }
   }
   if (!existingSkill) {
-    existingSkill = deps.db.db
-      .prepare('SELECT * FROM skills WHERE agent_id = ? AND name = ?')
-      .get(params.agentId, params.skillName) as Record<string, unknown> | undefined;
+    if (!params.actorRole || params.actorRole === 'admin') {
+      existingSkill = deps.db.db
+        .prepare(
+          `SELECT * FROM skills
+           WHERE name = ? AND (agent_id = ? OR agent_id IS NULL)
+           ORDER BY CASE WHEN agent_id = ? THEN 0 ELSE 1 END, published DESC, updated_at_ms DESC
+           LIMIT 1`,
+        )
+        .get(params.skillName, params.agentId, params.agentId) as Record<string, unknown> | undefined;
+    } else {
+      existingSkill = deps.db.db
+        .prepare('SELECT * FROM skills WHERE agent_id = ? AND name = ?')
+        .get(params.agentId, params.skillName) as Record<string, unknown> | undefined;
+    }
   }
   const resolvedSkillId = existingSkill ? String(existingSkill.id) : null;
   const previousContent = existingSkill ? String(existingSkill.content ?? '') : '';
@@ -299,13 +314,21 @@ export function createSkillReviewProposal(
       params.turnId ?? null,
       now,
     );
-  const row = deps.db.db.prepare('SELECT * FROM skill_reviews WHERE id = ?').get(id) as Record<string, unknown>;
+  const row = deps.db.db
+    .prepare(
+      `SELECT sr.*, CASE WHEN sr.skill_id IS NOT NULL AND s.agent_id IS NULL THEN 1 ELSE 0 END AS is_global_skill, g.name AS agent_name
+       FROM skill_reviews sr
+       LEFT JOIN skills s ON s.id = sr.skill_id
+       LEFT JOIN agents g ON g.id = sr.agent_id
+       WHERE sr.id = ?`,
+    )
+    .get(id) as Record<string, unknown>;
   const review = mapSkillReviewRow(row);
   const ag = deps.db.getAgentRecord(params.agentId);
   const ownerUserId = ag?.ownerUserId;
   deps.bus.publish(
     'skills-review',
-    { agentId: params.agentId, reviewId: id, status: 'pending' },
+    { agentId: params.agentId, reviewId: id, status: 'pending', isGlobal: review.isGlobal, scope: review.scope },
     { ownerUserId, agentId: params.agentId },
   );
   if (ownerUserId) {
@@ -313,9 +336,9 @@ export function createSkillReviewProposal(
       userId: ownerUserId,
       agentId: params.agentId,
       kind: 'skills-review',
-      title: `Skill review pending: ${review.skillName}`,
+      title: review.isGlobal ? `[Global] Skill review pending: ${review.skillName}` : `Skill review pending: ${review.skillName}`,
       body: review.reason || review.description || 'Skill proposal awaiting review',
-      payload: { reviewId: id, skillId: resolvedSkillId },
+      payload: { reviewId: id, skillId: resolvedSkillId, isGlobal: review.isGlobal, scope: review.scope },
     });
     deps.bus.publish(
       'activity-inbox',
@@ -385,10 +408,23 @@ export function applySkillReviewDecision(
   deps.db.db
     .prepare('UPDATE skill_reviews SET status = ?, skill_id = COALESCE(?, skill_id), resolved_at_ms = ? WHERE id = ?')
     .run(decision, skillId, now, reviewId);
-  const updated = deps.db.db.prepare('SELECT * FROM skill_reviews WHERE id = ?').get(reviewId) as Record<string, unknown>;
+  const updated = deps.db.db
+    .prepare(
+      `SELECT sr.*, CASE WHEN sr.skill_id IS NOT NULL AND s.agent_id IS NULL THEN 1 ELSE 0 END AS is_global_skill, g.name AS agent_name
+       FROM skill_reviews sr
+       LEFT JOIN skills s ON s.id = sr.skill_id
+       LEFT JOIN agents g ON g.id = sr.agent_id
+       WHERE sr.id = ?`,
+    )
+    .get(reviewId) as Record<string, unknown>;
+  const review = mapSkillReviewRow(updated);
   const ag = deps.db.getAgentRecord(agentId);
   const ownerUserId = ag?.ownerUserId ?? userId;
-  deps.bus.publish('skills-review', { agentId, reviewId, status: decision, skillId }, { ownerUserId, agentId });
+  deps.bus.publish(
+    'skills-review',
+    { agentId, reviewId, status: decision, skillId, isGlobal: review.isGlobal, scope: review.scope },
+    { ownerUserId, agentId },
+  );
   if (ownerUserId) {
     const inboxItems = deps.db.listActivityInbox(ownerUserId, { agentId, limit: 200 });
     for (const item of inboxItems) {
@@ -403,7 +439,7 @@ export function applySkillReviewDecision(
       }
     }
   }
-  return mapSkillReviewRow(updated);
+  return review;
 }
 
 export async function handleR24ParityRoute(
@@ -605,7 +641,14 @@ export async function handleR24ParityRoute(
       }
       const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
       const rows = deps.db.db
-        .prepare(`SELECT sr.* FROM skill_reviews sr JOIN agents g ON g.id = sr.agent_id ${where} ORDER BY sr.created_at_ms DESC LIMIT 200`)
+        .prepare(
+          `SELECT sr.*, CASE WHEN sr.skill_id IS NOT NULL AND s.agent_id IS NULL THEN 1 ELSE 0 END AS is_global_skill, g.name AS agent_name
+           FROM skill_reviews sr
+           JOIN agents g ON g.id = sr.agent_id
+           LEFT JOIN skills s ON s.id = sr.skill_id
+           ${where}
+           ORDER BY sr.created_at_ms DESC LIMIT 200`,
+        )
         .all(...params) as Record<string, unknown>[];
       sendJson(res, 200, { ok: true, reviews: rows.map(mapSkillReviewRow) });
       return true;
