@@ -2555,6 +2555,7 @@ export class ToolRunner {
       conversationAgentId?: string;
       requestId?: string;
       author?: { id: string; name: string; kind: 'agent' };
+      hostApproved?: boolean;
     },
   ): Promise<ToolExecutionResult> {
     try {
@@ -2585,6 +2586,7 @@ export class ToolRunner {
       conversationAgentId?: string;
       requestId?: string;
       author?: { id: string; name: string; kind: 'agent' };
+      hostApproved?: boolean;
     },
   ): Promise<ToolExecutionResult> {
     const convId = opts?.conversationAgentId ?? agentId;
@@ -5038,7 +5040,11 @@ export class ToolRunner {
       const computerId = typeof args.computerId === 'string' && args.computerId.trim() ? args.computerId.trim() : 'local';
       const timeoutMs = typeof args.timeoutMs === 'number' ? args.timeoutMs : 15_000;
       const userRole = this.db.getUserById(userId)?.role ?? 'member';
-      const result = await this.cuaRelay.dispatchCommand(computerId, action, args, timeoutMs, { userId, role: userRole });
+      const result = await this.cuaRelay.dispatchCommand(computerId, action, args, timeoutMs, {
+        userId,
+        role: userRole,
+        hostApproved: opts?.hostApproved === true,
+      });
 
       if (result.screenshotBase64) {
         const buf = Buffer.from(result.screenshotBase64, 'base64');

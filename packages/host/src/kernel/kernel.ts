@@ -3127,6 +3127,7 @@ export class AgentKernel {
                   conversationAgentId: convId,
                   requestId,
                   author,
+                  hostApproved: true,
                 }),
               );
             }
@@ -3700,6 +3701,7 @@ export class AgentKernel {
                       conversationAgentId: convId,
                       requestId,
                       author,
+                      hostApproved: true,
                     }),
                 });
                 execRes =
@@ -3721,6 +3723,7 @@ export class AgentKernel {
                       conversationAgentId: convId,
                       requestId,
                       author,
+                      hostApproved: true,
                     });
               }
             } catch (err) {
@@ -5007,6 +5010,7 @@ export class AgentKernel {
               this.tools.execute(speakerId, userId, realToolName, tcArgs, {
                 conversationAgentId: params.agentId,
                 requestId: reqId,
+                hostApproved: true,
               }),
           });
           execRes =
@@ -5235,6 +5239,7 @@ export class AgentKernel {
           {
             conversationAgentId: params.agentId,
             requestId: parkedBatch.requestId,
+            hostApproved: true,
           },
         );
         const tcDone = this.db.updateTranscriptEntry(params.agentId, {
@@ -5552,6 +5557,7 @@ export class AgentKernel {
             }
             const execRes = await this.tools.execute(speaker.id, params.userId, tc.name, tc.arguments, {
               conversationAgentId: conv.id,
+              hostApproved: true,
             });
             if (params.background) {
               subToolCount += 1;
@@ -5933,6 +5939,7 @@ export class AgentKernel {
           }
           const res = await this.tools.execute(agentId, userId, tc.name, tc.arguments, {
             conversationAgentId: agentId,
+            hostApproved: true,
           });
           messages.push({
             role: 'tool',

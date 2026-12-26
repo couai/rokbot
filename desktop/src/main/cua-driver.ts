@@ -15,7 +15,13 @@ import { createOsInputDriver, type OsExecRunner } from './cua-os-drivers.js';
 import type { CredentialStore } from './credential-store.js';
 import type { HostBridge } from './host-bridge.js';
 import { executeLocalCommand } from './local-exec.js';
-import { MUTATING_CUA_ACTIONS, type LocalPermissionStore } from './local-permissions.js';
+import {
+  isHostApprovalToken,
+  LocalToolDeniedError,
+  MUTATING_CUA_ACTIONS,
+  rememberConsumedApproval,
+  type LocalPermissionStore,
+} from './local-permissions.js';
 import { computeLegacyMachineId, LegacyHostComputerBridge } from './legacy-host-computer.js';
 import type { PluginHost } from './plugin-sdk.js';
 
@@ -426,6 +432,7 @@ export class CuaDriver {
   private updatedAtMs = Date.now();
   private readonly logs: CuaActionLogEntry[] = [];
   private activeAbortControllers = new Set<AbortController>();
+  private readonly consumedHostApprovals = new Set<string>();
 
   constructor(options: CuaDriverOptions = {}) {
     this.platform =
@@ -557,7 +564,7 @@ export class CuaDriver {
   async executeCommand(
     toolOrAction: string,
     rawArgs: Record<string, unknown> = {},
-    execOpts?: { skipPermissionCheck?: boolean },
+    execOpts?: { skipPermissionCheck?: boolean; allowHostApprovalToken?: boolean },
   ): Promise<Record<string, unknown>> {
     const action = normalizeActionName(toolOrAction);
     const startedAt = Date.now();
@@ -572,22 +579,42 @@ export class CuaDriver {
     }
 
     if (this.permissionStore && !execOpts?.skipPermissionCheck) {
-      const appName = typeof rawArgs.appName === 'string' ? rawArgs.appName.trim() : undefined;
-      const target =
-        appName ||
-        (typeof rawArgs.path === 'string' ? rawArgs.path.trim() : undefined) ||
-        (typeof rawArgs.title === 'string' ? rawArgs.title.trim() : undefined) ||
-        (action === 'cua_local_exec' && typeof rawArgs.command === 'string'
-          ? rawArgs.command.trim().slice(0, 200)
-          : undefined);
-      await this.permissionStore.checkAndConsume({
-        tool: action,
-        target,
-        appName,
-        approvalId: typeof rawArgs.approvalId === 'string' ? rawArgs.approvalId : undefined,
-        isReadOnlyMeta,
-        isMutating: MUTATING_CUA_ACTIONS.has(action),
-      });
+      const isMutating = MUTATING_CUA_ACTIONS.has(action);
+      const approvalId = typeof rawArgs.approvalId === 'string' ? rawArgs.approvalId : undefined;
+      const mode = await this.permissionStore.getPermission();
+      if (
+        execOpts?.allowHostApprovalToken &&
+        mode === 'ask' &&
+        isMutating &&
+        !isReadOnlyMeta &&
+        isHostApprovalToken(approvalId)
+      ) {
+        if (!rememberConsumedApproval(this.consumedHostApprovals, approvalId)) {
+          throw new LocalToolDeniedError(
+            'LOCAL_TOOL_DENIED',
+            'Approval token already used.',
+            action,
+            'ask',
+          );
+        }
+      } else {
+        const appName = typeof rawArgs.appName === 'string' ? rawArgs.appName.trim() : undefined;
+        const target =
+          appName ||
+          (typeof rawArgs.path === 'string' ? rawArgs.path.trim() : undefined) ||
+          (typeof rawArgs.title === 'string' ? rawArgs.title.trim() : undefined) ||
+          (action === 'cua_local_exec' && typeof rawArgs.command === 'string'
+            ? rawArgs.command.trim().slice(0, 200)
+            : undefined);
+        await this.permissionStore.checkAndConsume({
+          tool: action,
+          target,
+          appName,
+          approvalId,
+          isReadOnlyMeta,
+          isMutating,
+        });
+      }
     }
 
     const controller = new AbortController();
@@ -1778,7 +1805,7 @@ export class CuaHostRelay {
             : item;
 
       try {
-        const output = await this.driver.executeCommand(action, args);
+        const output = await this.driver.executeCommand(action, args, { allowHostApprovalToken: true });
         await this.hostBridge.request({
           method: 'POST',
           path: `/local/computers/${encodeURIComponent(this.machineId)}/cua/result`,
