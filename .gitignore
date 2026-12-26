@@ -40,4 +40,5 @@ desktop/web-dist/
 desktop/release/
 desktop/release-local/
 desktop/assets/bin/
+tailcat/bin/
 cloudflare/updates-cdn/.wrangler/

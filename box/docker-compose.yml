@@ -71,8 +71,11 @@ services:
       - host-data:/data
       # Optional: uncomment to enable one-click Box image upgrades from the Admin Console
       # - /var/run/docker.sock:/var/run/docker.sock
-      # Optional: mount host-managed Tailcat public view (key-free status.json + link)
+      # Optional (external Tailcat mode): mount host-managed public/ dir (key-free status.json + link only; do NOT mount state/)
+      # and set ROKBOT_TAILCAT_EXTERNAL_DIR=/tailcat-public above.
       # - ${ROKBOT_TAILCAT_PUBLIC_DIR:-~/rokbot-tailcat/public}:/tailcat-public:ro
+      # Optional (embedded Tailcat override for older images / custom builds): mount static helper binary read-only
+      # - /path/to/rokbot-tailcat:/usr/local/bin/rokbot-tailcat:ro
     restart: unless-stopped
 
 volumes:

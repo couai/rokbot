@@ -18,7 +18,7 @@ rokbot ui           # Explicitly open TUI (supports --url http://127.0.0.1:18990
 
 - **Full-Screen Terminal GUI (`rokbot` / `rokbot ui`)**: 8 interactive panels covering Dashboard, Init Wizard, Models & Routing (incl. 12 fallbacks), Per-Bot Models & Fallbacks, Box Runtime & Image Updates, External Tailcat P2P Control (with in-terminal Unicode QR!), Voice & Media, and Cloud Updates / Logs / Devices / Doctor.
 - **Zero-Clone Init (`rokbot init`)**: Supports `native` (auto-downloads & SHA-256 verifies `@rokbot/host` from `https://updates.rokbot.cosfoc.com/host.json`), `docker` (Compose stack with optional `/var/run/docker.sock` & `/tailcat-public` mounts), and `source`.
-- **External Tailcat Management (`rokbot tailcat`)**: Run `rokbot-tailcat` directly on the macOS/Linux host (launchd / systemd user service / detached daemon) with `public/` key-free status view for Docker containers, STUN EIM vs Symmetric NAT diagnostics, end-to-end forward probes, in-terminal QR code, identity rotation, and container cutover.
+- **External Tailcat Management (`rokbot tailcat`)**: Run `rokbot-tailcat` directly on the macOS/Linux host (launchd / systemd user service / detached daemon) with `public/` key-free status view for Docker containers, STUN EIM vs Symmetric NAT diagnostics, end-to-end forward probes, in-terminal QR code, identity rotation, and container cutover. `rokbot tailcat install` automatically downloads and SHA-256 verifies the matching `rokbot-tailcat-<os>-<arch>` helper from GitHub Releases when absent (supports `--binary <path>`, `--release-tag <tag>`, `--no-download`, and `--config-only`).
 
 ## Common Commands
 

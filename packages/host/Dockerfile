@@ -1,7 +1,25 @@
+# syntax=docker/dockerfile:1
 # Cleanroom @rokbot/host container image.
 # Supports build context = repository root (used by docker-compose.yml,
 # bundling packages/web-ui/dist into /app/web-dist when present) or packages/host,
 # after `pnpm --filter @rokbot/host build` (and optionally `pnpm --filter @rokbot/web-ui build`).
+FROM --platform=$BUILDPLATFORM golang:1.27-bookworm AS tailcat-build
+ARG TARGETOS=linux
+ARG TARGETARCH
+ARG GOPROXY=
+ENV GOTOOLCHAIN=auto
+WORKDIR /tailcat-build
+COPY . /src
+RUN set -e; \
+  mkdir -p /out; \
+  if [ -f /src/tailcat/go.mod ]; then \
+    cd /src/tailcat; \
+    if [ -n "${GOPROXY}" ]; then export GOPROXY="${GOPROXY}"; fi; \
+    CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
+      go build -trimpath -ldflags="-s -w" -o /out/rokbot-tailcat ./cmd/rokbot-tailcat; \
+    chmod 755 /out/rokbot-tailcat; \
+  fi
+
 FROM node:22-bookworm-slim AS build
 
 ARG DEBIAN_MIRROR=
@@ -51,7 +69,7 @@ RUN if [ -n "${DEBIAN_MIRROR}" ]; then \
         sed -i "s|http://deb.debian.org/debian-security|${MIRROR_URL}/debian-security|g; s|http://deb.debian.org/debian|${MIRROR_URL}/debian|g" /etc/apt/sources.list; \
       fi; \
     fi \
-  && apt-get update && apt-get install -y --no-install-recommends fonts-wqy-zenhei fontconfig \
+  && apt-get update && apt-get install -y --no-install-recommends ca-certificates fonts-wqy-zenhei fontconfig \
   && fc-cache -f >/dev/null 2>&1 || true \
   && rm -rf /var/lib/apt/lists/*
 ENV NODE_ENV=production \
@@ -61,6 +79,7 @@ ENV NODE_ENV=production \
     ROKBOT_WEB_DIST=/app/web-dist \
     ROKBOT_DEMO_LLM=1
 
+COPY --from=tailcat-build /out/ /usr/local/bin/
 COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
 COPY --from=build /app/locales ./locales

@@ -187,6 +187,50 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  tailcat-binaries:
+    name: Tailcat Helper (static cross-compiled binaries)
+    needs: prepare
+    if: needs.prepare.outputs.build_web_host == 'true' || needs.prepare.outputs.build_desktop == 'true'
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: tailcat/go.mod
+          cache-dependency-path: tailcat/go.sum
+      - name: Test & cross-compile rokbot-tailcat
+        run: |
+          set -euo pipefail
+          (cd tailcat && go test ./...)
+          mkdir -p out-artifacts stage-tc
+          build_tar() {
+            local os="$1" arch="$2"
+            local out="stage-tc/rokbot-tailcat"
+            rm -f "$out"
+            (cd tailcat && CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" \
+              go build -trimpath -ldflags="-s -w" -o "$OLDPWD/$out" ./cmd/rokbot-tailcat)
+            chmod 755 "$out"
+            tar -czf "out-artifacts/rokbot-tailcat-${os}-${arch}.tar.gz" -C stage-tc rokbot-tailcat
+            rm -f "$out"
+          }
+          build_tar linux amd64
+          build_tar linux arm64
+          build_tar darwin arm64
+          build_tar darwin amd64
+          rm -f stage-tc/rokbot-tailcat.exe
+          (cd tailcat && CGO_ENABLED=0 GOOS=windows GOARCH=amd64 \
+            go build -trimpath -ldflags="-s -w" -o "$OLDPWD/stage-tc/rokbot-tailcat.exe" ./cmd/rokbot-tailcat)
+          (cd stage-tc && python3 -m zipfile -c ../out-artifacts/rokbot-tailcat-windows-amd64.zip rokbot-tailcat.exe)
+          ls -lh out-artifacts/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-tailcat
+          path: out-artifacts/*
+          if-no-files-found: error
+          retention-days: 14
+
   desktop-windows:
     name: Windows Desktop (x64 NSIS + ZIP)
     needs: prepare
@@ -473,6 +517,7 @@ jobs:
     needs:
       - prepare
       - web-and-host
+      - tailcat-binaries
       - desktop-windows
       - desktop-macos
       - desktop-linux

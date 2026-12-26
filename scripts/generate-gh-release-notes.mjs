@@ -35,6 +35,7 @@ export function isInstallerFile(fileName) {
 
 export function classifyArtifact(fileName) {
   const lower = fileName.toLowerCase();
+  if (lower.startsWith('rokbot-tailcat-')) return 'Tailcat Helper';
   if (lower.includes('mac') || lower.endsWith('.dmg')) return 'macOS';
   if (lower.includes('win') || lower.endsWith('.exe') || lower.endsWith('.asar.gz')) return 'Windows';
   if (lower.includes('linux') || lower.endsWith('.appimage') || lower.endsWith('.deb')) return 'Linux';
@@ -72,7 +73,7 @@ export function scanArtifacts(artifactsDir) {
   return results;
 }
 
-const PLATFORM_ORDER = ['macOS', 'Windows', 'Linux', 'Android', 'iOS', 'Web & Host', 'Other'];
+const PLATFORM_ORDER = ['macOS', 'Windows', 'Linux', 'Android', 'iOS', 'Web & Host', 'Tailcat Helper', 'Other'];
 
 export function buildSha256Sums(artifacts) {
   return artifacts.map((a) => `${a.sha256}  ${a.name}`).join('\n') + (artifacts.length ? '\n' : '');
@@ -123,6 +124,7 @@ export function buildReleaseMarkdown({
   lines.push('- **Android**: Install the `.apk` directly. Signed builds support seamless in-place upgrades and `RBDELTA1` delta OTA.');
   lines.push('- **iOS**: Join the [TestFlight Public Beta](https://testflight.apple.com/join/fkxkCeAz) for one-tap install and auto-updates, or sideload the `.ipa` using AltStore, Sideloadly, TrollStore, or your Apple Developer team signing.');
   lines.push('- **Web & Host**: Extract `rokbot-host-*.tar.gz` and `rokbot-web-*.tar.gz`, run `curl -fsSL https://updates.rokbot.cosfoc.com/install-host.sh | sh`, or start via `cd box && docker compose up -d --build`.');
+  lines.push('- **Tailcat Helper**: `rokbot-tailcat-<os>-<arch>.*` static P2P helper binaries (auto-downloaded by `npx rokbot tailcat install`, and baked into `ghcr.io/hongfaqiu/rokbot-host`).');
   lines.push('- **Verify Checksums**: `shasum -a 256 -c SHA256SUMS.txt`');
   lines.push('');
   lines.push('### Links & License');
@@ -156,6 +158,7 @@ export function buildReleaseMarkdown({
   lines.push('- **Android**：直接安装 `.apk`。签名版本支持无缝覆盖升级与 `RBDELTA1` 增量 OTA。');
   lines.push('- **iOS**：推荐加入 [TestFlight 公测](https://testflight.apple.com/join/fkxkCeAz) 一键安装并自动更新，或通过 AltStore、Sideloadly、TrollStore、Apple 开发者团队签名侧载安装 `.ipa`。');
   lines.push('- **Web & Host**：解压 `rokbot-host-*.tar.gz` 与 `rokbot-web-*.tar.gz`，执行一键安装 `curl -fsSL https://updates.rokbot.cosfoc.com/install-host.sh | sh`，或通过 `cd box && docker compose up -d --build` 启动。');
+  lines.push('- **Tailcat Helper**：`rokbot-tailcat-<os>-<arch>.*` 静态 P2P 穿透辅助二进制（`npx rokbot tailcat install` 支持自动下载并校验，同时已内置于 `ghcr.io/hongfaqiu/rokbot-host` 镜像）。');
   lines.push('- **校验文件完整性**：`shasum -a 256 -c SHA256SUMS.txt`');
   lines.push('');
   lines.push('### 相关链接与许可协议');

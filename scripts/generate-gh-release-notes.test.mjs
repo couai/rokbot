@@ -37,6 +37,9 @@ test('classifyArtifact maps platforms accurately', () => {
   assert.equal(classifyArtifact('rokbot-host-v0.1.6.tar.gz'), 'Web & Host');
   assert.equal(classifyArtifact('rokbot-box-native-v0.1.6.tar.gz'), 'Web & Host');
   assert.equal(classifyArtifact('rokbot-box-v0.1.13.tar.gz'), 'Web & Host');
+  assert.equal(classifyArtifact('rokbot-tailcat-linux-amd64.tar.gz'), 'Tailcat Helper');
+  assert.equal(classifyArtifact('rokbot-tailcat-darwin-arm64.tar.gz'), 'Tailcat Helper');
+  assert.equal(classifyArtifact('rokbot-tailcat-windows-amd64.zip'), 'Tailcat Helper');
 });
 
 test('scanArtifacts, buildSha256Sums, and buildReleaseMarkdown emit valid outputs', () => {

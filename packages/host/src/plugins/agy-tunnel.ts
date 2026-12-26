@@ -734,15 +734,25 @@ export function locateTailcatBinary(explicitPath?: string): string | undefined {
     return isExecutableFile(abs) ? abs : undefined;
   }
   const binName = process.platform === 'win32' ? 'rokbot-tailcat.exe' : 'rokbot-tailcat';
+  const pathDirs = (process.env.PATH ?? '')
+    .split(path.delimiter)
+    .map((dir) => dir.trim())
+    .filter(Boolean)
+    .map((dir) => path.join(dir, binName));
   const candidates = [
     process.env.ROKBOT_TAILCAT_BIN?.trim(),
     process.env.ROKBOT_TAILCAT_BINARY?.trim(),
     '/Applications/RokBot.app/Contents/Resources/app.asar.unpacked/assets/bin/rokbot-tailcat',
     '/Applications/RokBot.app/Contents/Resources/rokbot-tailcat',
+    `/usr/local/bin/${binName}`,
+    `/usr/bin/${binName}`,
     path.resolve(os.homedir(), 'rokbot-tailcat', 'bin', binName),
+    path.resolve(process.cwd(), 'bin', binName),
+    path.resolve(process.cwd(), 'tailcat', 'bin', binName),
     path.resolve(process.cwd(), 'assets', 'bin', binName),
     path.resolve(process.cwd(), 'desktop', 'assets', 'bin', binName),
     path.resolve(os.homedir(), '.rokbot-local', 'bin', binName),
+    ...pathDirs,
   ].filter((c): c is string => Boolean(c));
   for (const c of candidates) {
     const abs = path.resolve(c);

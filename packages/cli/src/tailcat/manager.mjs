@@ -1,8 +1,10 @@
 import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import zlib from 'node:zlib';
 import { capture, commandExists, ensurePrivateDir, fail, safeJsonParse, writePrivateFile } from '../lib/util.mjs';
 import { probeTailcatLink } from './probe.mjs';
 import { probeStunNat } from './stun.mjs';
@@ -10,6 +12,7 @@ import { probeStunNat } from './stun.mjs';
 export const DEFAULT_TAILCAT_LABEL = 'dev.rokbot.tailcat';
 export const DEFAULT_TAILCAT_TARGET = '127.0.0.1:18990';
 export const DEFAULT_TAILCAT_PORT = 8000;
+export const DEFAULT_TAILCAT_RELEASE_BASE = 'https://github.com/hongfaqiu/rokbot/releases/latest/download';
 const STALE_MS = 90_000;
 const RUNNER_SRC = fileURLToPath(new URL('./runner.mjs', import.meta.url));
 
@@ -54,28 +57,253 @@ export function isExecutableFile(filePath) {
   }
 }
 
-export function locateTailcatBinary(explicitPath, tailcatDir = defaultTailcatDir()) {
+export function tailcatReleaseAssetName(platform = process.platform, arch = process.arch) {
+  if (platform === 'linux' && arch === 'x64') return 'rokbot-tailcat-linux-amd64.tar.gz';
+  if (platform === 'linux' && arch === 'arm64') return 'rokbot-tailcat-linux-arm64.tar.gz';
+  if (platform === 'darwin' && arch === 'arm64') return 'rokbot-tailcat-darwin-arm64.tar.gz';
+  if (platform === 'darwin' && arch === 'x64') return 'rokbot-tailcat-darwin-amd64.tar.gz';
+  if (platform === 'win32' && arch === 'x64') return 'rokbot-tailcat-windows-amd64.zip';
+  return null;
+}
+
+export function parseSha256Sums(text) {
+  const map = new Map();
+  for (const rawLine of String(text || '').split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const m = /^([a-fA-F0-9]{64})\s+\*?(.+)$/.exec(line);
+    if (m) {
+      map.set(path.basename(m[2].trim()), m[1].toLowerCase());
+    }
+  }
+  return map;
+}
+
+function parseTarOctal(buf) {
+  const str = buf.toString('ascii').replace(/\0.*$/, '').trim();
+  return str ? Number.parseInt(str, 8) || 0 : 0;
+}
+
+function extractTarGzSafe(tarGzBuf, destDir) {
+  const tar = zlib.gunzipSync(tarGzBuf, { maxOutputLength: 128 * 1024 * 1024 });
+  fs.mkdirSync(destDir, { recursive: true });
+  const root = path.resolve(destDir);
+  let offset = 0;
+  while (offset + 512 <= tar.length) {
+    const hdr = tar.subarray(offset, offset + 512);
+    offset += 512;
+    if (hdr.every((b) => b === 0)) break;
+    const name = hdr.subarray(0, 100).toString('utf8').replace(/\0.*$/, '');
+    const prefix = hdr.subarray(345, 500).toString('utf8').replace(/\0.*$/, '');
+    const size = parseTarOctal(hdr.subarray(124, 136));
+    const typeFlag = hdr[156] === 0 ? '0' : String.fromCharCode(hdr[156]);
+    const body = tar.subarray(offset, offset + size);
+    offset += Math.ceil(size / 512) * 512;
+    const rel = (prefix ? `${prefix}/${name}` : name).replace(/\\/g, '/').replace(/^\.\//, '');
+    if (!rel || rel === '.' || rel.startsWith('/') || rel.split('/').includes('..')) continue;
+    const full = path.resolve(root, rel);
+    if (!full.startsWith(root + path.sep)) continue;
+    if (typeFlag === '5') {
+      fs.mkdirSync(full, { recursive: true });
+    } else if (typeFlag === '0') {
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, body);
+    }
+  }
+}
+
+function findFileRecursive(dir, targetName) {
+  if (!fs.existsSync(dir)) return null;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      const found = findFileRecursive(full, targetName);
+      if (found) return found;
+    } else if (entry.isFile() && entry.name === targetName) {
+      return full;
+    }
+  }
+  return null;
+}
+
+export async function downloadTailcatBinary({
+  dir = defaultTailcatDir(),
+  releaseBaseUrl,
+  releaseTag,
+  platform = process.platform,
+  arch = process.arch,
+  fetchImpl = globalThis.fetch,
+  onProgress,
+} = {}) {
+  const assetName = tailcatReleaseAssetName(platform, arch);
+  if (!assetName) {
+    throw new Error(`当前平台 (${platform}/${arch}) 暂无预编译 rokbot-tailcat 分发包，请从源码编译并通过 --binary 指定。`);
+  }
+  const base = (
+    releaseBaseUrl?.trim() ||
+    process.env.ROKBOT_TAILCAT_RELEASE_URL?.trim() ||
+    (releaseTag?.trim()
+      ? `https://github.com/hongfaqiu/rokbot/releases/download/${releaseTag.trim()}`
+      : DEFAULT_TAILCAT_RELEASE_BASE)
+  ).replace(/\/+$/, '');
+  const sumsUrl = `${base}/SHA256SUMS.txt`;
+  const assetUrl = `${base}/${assetName}`;
+
+  let expectedSha = null;
+  onProgress?.(`检查校验清单 ${sumsUrl} ...`);
+  try {
+    const sumsRes = await fetchImpl(sumsUrl, { signal: AbortSignal.timeout(15_000) });
+    if (sumsRes.ok) {
+      const sumsMap = parseSha256Sums(await sumsRes.text());
+      expectedSha = sumsMap.get(assetName) || null;
+      if (!expectedSha) {
+        throw new Error(`当前发布版本尚未包含 ${assetName}（已在 SHA256SUMS.txt 中检索），请稍后重试或从 tailcat/ 源码编译后使用 --binary 指定。`);
+      }
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message.includes('尚未包含')) {
+      throw err;
+    }
+    // Proceed to direct asset fetch when SHA256SUMS.txt is unavailable.
+  }
+
+  onProgress?.(`下载 ${assetUrl} ...`);
+  const assetRes = await fetchImpl(assetUrl, { signal: AbortSignal.timeout(120_000) });
+  if (!assetRes.ok) {
+    throw new Error(`下载 ${assetName} 失败（HTTP ${assetRes.status}）：${assetUrl}`);
+  }
+  const archiveBuf = Buffer.from(await assetRes.arrayBuffer());
+  const actualSha = crypto.createHash('sha256').update(archiveBuf).digest('hex');
+  if (expectedSha && actualSha !== expectedSha) {
+    throw new Error(`SHA-256 校验失败（期望 ${expectedSha.slice(0, 12)}…，实际 ${actualSha.slice(0, 12)}…）`);
+  }
+
+  const p = tailcatPaths(dir);
+  ensurePrivateDir(p.binDir);
+  const binName = platform === 'win32' ? 'rokbot-tailcat.exe' : 'rokbot-tailcat';
+  const destBin = path.join(p.binDir, binName);
+  const tmpDir = path.join(p.root, `.tc-dl-${process.pid}-${Date.now()}`);
+  try {
+    fs.mkdirSync(tmpDir, { recursive: true, mode: 0o700 });
+    if (assetName.endsWith('.tar.gz')) {
+      extractTarGzSafe(archiveBuf, tmpDir);
+    } else if (assetName.endsWith('.zip')) {
+      const zipFile = path.join(tmpDir, assetName);
+      const extractDir = path.join(tmpDir, 'out');
+      fs.writeFileSync(zipFile, archiveBuf);
+      fs.mkdirSync(extractDir, { recursive: true });
+      const res =
+        platform === 'win32'
+          ? capture('powershell', [
+              '-NoProfile',
+              '-Command',
+              `Expand-Archive -LiteralPath '${zipFile.replace(/'/g, "''")}' -DestinationPath '${extractDir.replace(/'/g, "''")}' -Force`,
+            ])
+          : capture('tar', ['-xf', zipFile, '-C', extractDir]);
+      if (res.status !== 0) {
+        throw new Error(`解压 ${assetName} 失败：${res.stderr || res.stdout || 'unknown error'}`);
+      }
+    } else {
+      throw new Error(`不支持的归档格式：${assetName}`);
+    }
+
+    const extracted = findFileRecursive(tmpDir, binName);
+    if (!extracted) {
+      throw new Error(`归档 ${assetName} 中未找到 ${binName}`);
+    }
+    const tmpDest = `${destBin}.tmp-${process.pid}-${Date.now()}`;
+    fs.copyFileSync(extracted, tmpDest);
+    if (platform !== 'win32') {
+      fs.chmodSync(tmpDest, 0o755);
+    }
+    fs.renameSync(tmpDest, destBin);
+    if (platform === process.platform && !isExecutableFile(destBin)) {
+      throw new Error(`已解压的 ${destBin} 无法执行`);
+    }
+    return {
+      ok: true,
+      binaryPath: destBin,
+      assetName,
+      url: assetUrl,
+      sha256: actualSha,
+      verified: Boolean(expectedSha),
+      size: archiveBuf.length,
+    };
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+export function locateTailcatBinary(explicitPath, tailcatDir = defaultTailcatDir(), { searchSystem = true } = {}) {
   const binName = process.platform === 'win32' ? 'rokbot-tailcat.exe' : 'rokbot-tailcat';
   if (explicitPath) {
     return isExecutableFile(explicitPath) ? path.resolve(explicitPath) : null;
   }
+  const allowSystem = searchSystem && process.env.ROKBOT_TAILCAT_DISABLE_SYSTEM_SEARCH !== '1';
   const candidates = [
     process.env.ROKBOT_TAILCAT_BIN?.trim(),
     process.env.ROKBOT_TAILCAT_BINARY?.trim(),
     path.join(tailcatDir, 'bin', binName),
-    '/Applications/RokBot.app/Contents/Resources/rokbot-tailcat',
-    path.resolve(process.cwd(), 'host', 'bin', binName),
-    path.resolve(process.cwd(), 'desktop', 'build', 'tailcat-win', 'rokbot-tailcat.exe'),
+    ...(allowSystem
+      ? [
+          '/Applications/RokBot.app/Contents/Resources/app.asar.unpacked/assets/bin/rokbot-tailcat',
+          '/Applications/RokBot.app/Contents/Resources/rokbot-tailcat',
+          `/usr/local/bin/${binName}`,
+          path.resolve(process.cwd(), 'host', 'bin', binName),
+          path.resolve(process.cwd(), 'tailcat', 'bin', binName),
+          path.resolve(process.cwd(), 'desktop', 'assets', 'bin', binName),
+          path.resolve(process.cwd(), 'desktop', 'build', 'tailcat-win', 'rokbot-tailcat.exe'),
+        ]
+      : []),
   ].filter(Boolean);
   for (const c of candidates) {
     if (isExecutableFile(c)) return path.resolve(c);
   }
-  const which = capture(process.platform === 'win32' ? 'where' : 'which', [binName], { timeout: 3_000 });
-  if (which.status === 0) {
-    const found = which.stdout.split(/\r?\n/)[0]?.trim();
-    if (found && isExecutableFile(found)) return found;
+  if (allowSystem) {
+    const which = capture(process.platform === 'win32' ? 'where' : 'which', [binName], { timeout: 3_000 });
+    if (which.status === 0) {
+      const found = which.stdout.split(/\r?\n/)[0]?.trim();
+      if (found && isExecutableFile(found)) return found;
+    }
   }
   return null;
+}
+
+export async function ensureTailcatBinary({
+  dir = defaultTailcatDir(),
+  binaryPath,
+  download = true,
+  releaseTag,
+  releaseBaseUrl,
+  fetchImpl,
+  onProgress,
+  searchSystem = true,
+} = {}) {
+  if (binaryPath) {
+    if (!isExecutableFile(binaryPath)) {
+      fail(`指定的 rokbot-tailcat 二进制不存在或不可执行：${binaryPath}`, 2);
+    }
+    return { binaryPath: path.resolve(binaryPath), downloaded: false, downloadError: null };
+  }
+  const existing = locateTailcatBinary(undefined, dir, { searchSystem });
+  if (existing) {
+    return { binaryPath: existing, downloaded: false, downloadError: null };
+  }
+  if (!download) {
+    return { binaryPath: null, downloaded: false, downloadError: null };
+  }
+  try {
+    const dl = await downloadTailcatBinary({
+      dir,
+      releaseTag,
+      releaseBaseUrl,
+      fetchImpl,
+      onProgress,
+    });
+    return { binaryPath: dl.binaryPath, downloaded: true, downloadInfo: dl, downloadError: null };
+  } catch (err) {
+    return { binaryPath: null, downloaded: false, downloadError: err?.message || String(err) };
+  }
 }
 
 export function tailcatPaths(dir = defaultTailcatDir()) {
@@ -189,10 +417,12 @@ export function getExternalTailcatStatus(dir = defaultTailcatDir()) {
   else if (systemdInstalled) serviceMode = 'systemd';
 
   const runnerAlive = isPidAlive(pid) || isPidAlive(st.runnerPid) || isPidAlive(st.pid);
+  const configInstalled = fs.existsSync(p.runnerFile) && fs.existsSync(p.configFile);
 
   return {
     dir: p.root,
-    installed: fs.existsSync(p.runnerFile) && fs.existsSync(p.configFile),
+    configInstalled,
+    installed: configInstalled && Boolean(binaryPath),
     enabled: cfg.enabled !== false,
     serviceMode,
     binaryPath,
@@ -228,8 +458,13 @@ export function installExternalTailcat({
   relay = '',
   derpMapURL = '',
   installService = false,
+  searchSystem = true,
 } = {}) {
   const p = tailcatPaths(dir);
+  if (binaryPath && !isExecutableFile(binaryPath)) {
+    fail(`指定的 rokbot-tailcat 二进制不存在或不可执行：${binaryPath}`, 2);
+  }
+
   ensurePrivateDir(p.root);
   ensurePrivateDir(p.stateDir);
   ensurePrivateDir(p.publicDir);
@@ -239,14 +474,17 @@ export function installExternalTailcat({
   fs.copyFileSync(RUNNER_SRC, p.runnerFile);
   fs.chmodSync(p.runnerFile, 0o755);
 
-  let resolvedBinary = locateTailcatBinary(binaryPath, p.root);
-  if (binaryPath && isExecutableFile(binaryPath)) {
-    const destBin = path.join(p.binDir, process.platform === 'win32' ? 'rokbot-tailcat.exe' : 'rokbot-tailcat');
-    if (path.resolve(binaryPath) !== destBin) {
-      fs.copyFileSync(binaryPath, destBin);
-      fs.chmodSync(destBin, 0o755);
+  const binName = process.platform === 'win32' ? 'rokbot-tailcat.exe' : 'rokbot-tailcat';
+  const destBin = path.join(p.binDir, binName);
+  let resolvedBinary = locateTailcatBinary(binaryPath, p.root, { searchSystem });
+  if (resolvedBinary && path.resolve(resolvedBinary) !== destBin) {
+    try {
+      fs.copyFileSync(resolvedBinary, destBin);
+      if (process.platform !== 'win32') fs.chmodSync(destBin, 0o755);
+      resolvedBinary = destBin;
+    } catch {
+      // Fall back to resolvedBinary path if copying into binDir fails.
     }
-    resolvedBinary = destBin;
   }
 
   const existing = readJsonOrNull(p.configFile) || {};
@@ -262,14 +500,16 @@ export function installExternalTailcat({
   writePrivateFile(p.configFile, `${JSON.stringify(nextCfg, null, 2)}\n`);
 
   let serviceInstalled = null;
-  if (installService) {
-    const binForSvc = resolvedBinary || path.join(p.binDir, 'rokbot-tailcat');
+  let serviceSkippedReason = null;
+  if (installService && !resolvedBinary) {
+    serviceSkippedReason = 'missing-binary';
+  } else if (installService && resolvedBinary) {
     if (process.platform === 'darwin') {
       ensurePrivateDir(path.dirname(p.plistFile));
       const plist = renderLaunchdPlist({
         nodeBin: process.execPath,
         dir: p.root,
-        binary: binForSvc,
+        binary: resolvedBinary,
         target: nextCfg.target,
         port: nextCfg.port,
       });
@@ -281,7 +521,7 @@ export function installExternalTailcat({
       const unit = renderSystemdUnit({
         nodeBin: process.execPath,
         dir: p.root,
-        binary: binForSvc,
+        binary: resolvedBinary,
         target: nextCfg.target,
         port: nextCfg.port,
       });
@@ -290,7 +530,40 @@ export function installExternalTailcat({
     }
   }
 
-  return { ok: true, dir: p.root, publicDir: p.publicDir, binaryPath: resolvedBinary, serviceInstalled, config: nextCfg };
+  if (!resolvedBinary) {
+    return {
+      ok: false,
+      configCreated: true,
+      binaryAvailable: false,
+      binaryPath: null,
+      state: 'no-binary',
+      dir: p.root,
+      binDir: p.binDir,
+      publicDir: p.publicDir,
+      serviceInstalled: null,
+      serviceSkippedReason,
+      warning: '配置与 runner.mjs 已创建，但缺少 rokbot-tailcat 二进制（bin/ 目录为空），外部节点尚无法启动。',
+      nextSteps: [
+        `下载预编译包并放入 ${destBin}：${DEFAULT_TAILCAT_RELEASE_BASE}`,
+        `或通过 --binary 指定已有可执行文件：npx rokbot tailcat install --binary /path/to/${binName}`,
+        '或从源码编译：cd tailcat && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/rokbot-tailcat ./cmd/rokbot-tailcat',
+      ],
+      config: nextCfg,
+    };
+  }
+
+  return {
+    ok: true,
+    configCreated: true,
+    binaryAvailable: true,
+    dir: p.root,
+    binDir: p.binDir,
+    publicDir: p.publicDir,
+    binaryPath: resolvedBinary,
+    serviceInstalled,
+    serviceSkippedReason: null,
+    config: nextCfg,
+  };
 }
 
 export async function startExternalTailcat({ dir = defaultTailcatDir(), binaryPath, waitMs = 15_000 } = {}) {
@@ -304,7 +577,9 @@ export async function startExternalTailcat({ dir = defaultTailcatDir(), binaryPa
 
   const resolvedBin = locateTailcatBinary(binaryPath, p.root);
   if (!resolvedBin) {
-    fail(`未找到 rokbot-tailcat 可执行文件。请将二进制放到 ${path.join(p.binDir, 'rokbot-tailcat')} 或通过 --binary 指定。`);
+    fail(
+      `未找到 rokbot-tailcat 可执行文件。请运行 \`npx rokbot tailcat install\` 自动下载，将二进制放到 ${path.join(p.binDir, process.platform === 'win32' ? 'rokbot-tailcat.exe' : 'rokbot-tailcat')}，或通过 --binary 指定。`,
+    );
   }
 
   if (process.platform === 'darwin' && fs.existsSync(p.plistFile) && commandExists('launchctl')) {

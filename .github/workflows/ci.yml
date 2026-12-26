@@ -63,3 +63,17 @@ jobs:
       - name: Run iOS Swift core tests
         working-directory: ios
         run: swift test
+
+  tailcat-go-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: tailcat/go.mod
+          cache-dependency-path: tailcat/go.sum
+      - name: Test & build rokbot-tailcat Go helper
+        working-directory: tailcat
+        run: |
+          go test -v ./...
+          CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /tmp/rokbot-tailcat ./cmd/rokbot-tailcat

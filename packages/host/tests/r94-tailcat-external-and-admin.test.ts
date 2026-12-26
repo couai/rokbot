@@ -129,6 +129,95 @@ describe('r94: external Tailcat watcher, admin network API, and UI card', () => 
     expect(staleLinkRes.status).toBe(409);
   });
 
+  it('reports granular reason codes for missing binary, missing external dir, missing status.json, and relay errors', async () => {
+    // 1. Embedded enabled without binary -> missing_binary
+    const { server: s1, cookie: c1 } = await startTempHost({ tailcatBinaryPath: '/nonexistent/rokbot-tailcat' });
+    const put1 = await fetch(`${s1.url}/admin/api/network`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: c1, 'x-rokbot-csrf': '1' },
+      body: JSON.stringify({ enabled: true }),
+    });
+    expect(put1.status).toBe(200);
+    const j1 = (await put1.json()) as { state: string; reason: string; binaryAvailable: boolean };
+    expect(j1.state).toBe('unavailable');
+    expect(j1.reason).toBe('missing_binary');
+    expect(j1.binaryAvailable).toBe(false);
+
+    // 2. External dir missing -> external_dir_missing
+    const missingDir = path.join(os.tmpdir(), `rokbot-tc-missing-${Date.now()}`);
+    const { server: s2, cookie: c2 } = await startTempHost({ tailcatExternalDir: missingDir });
+    const net2 = (await (await fetch(`${s2.url}/admin/api/network`, { headers: { Cookie: c2 } })).json()) as {
+      state: string;
+      reason: string;
+    };
+    expect(net2.state).toBe('unavailable');
+    expect(net2.reason).toBe('external_dir_missing');
+
+    // 3. External dir exists but empty -> external_status_missing
+    const emptyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-tc-empty-'));
+    cleanupDirs.push(emptyDir);
+    const { server: s3, cookie: c3 } = await startTempHost({ tailcatExternalDir: emptyDir });
+    await s3.tailcat.saveConfig({ enabled: true });
+    const net3 = (await (await fetch(`${s3.url}/admin/api/network`, { headers: { Cookie: c3 } })).json()) as {
+      state: string;
+      reason: string;
+    };
+    expect(net3.state).toBe('unavailable');
+    expect(net3.reason).toBe('external_status_missing');
+
+    // 4. External fresh status.json with relay error -> relay_unavailable
+    fs.writeFileSync(
+      path.join(emptyDir, 'status.json'),
+      JSON.stringify({
+        updatedAt: new Date().toISOString(),
+        state: 'error',
+        listening: false,
+        error: 'Tailcat relay unavailable',
+      }),
+    );
+    await s3.tailcat.start('127.0.0.1:18990');
+    const net4 = (await (await fetch(`${s3.url}/admin/api/network`, { headers: { Cookie: c3 } })).json()) as {
+      state: string;
+      reason: string;
+      error: string;
+    };
+    expect(net4.state).toBe('error');
+    expect(net4.reason).toBe('relay_unavailable');
+    expect(net4.error).toContain('Tailcat relay unavailable');
+
+    // 5. Embedded mock helper emits relay error and exits -> stays error / relay_unavailable
+    const mockDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-tc-mock-'));
+    cleanupDirs.push(mockDir);
+    const mockBin = path.join(mockDir, 'rokbot-tailcat');
+    fs.writeFileSync(
+      mockBin,
+      `#!/usr/bin/env node
+process.stdin.once('data', () => {
+  process.stdout.write(JSON.stringify({ error: 'Tailcat relay unavailable' }) + '\\n');
+  setTimeout(() => process.exit(1), 50);
+});
+`,
+      { mode: 0o755 },
+    );
+    fs.chmodSync(mockBin, 0o755);
+    const { server: s5, cookie: c5 } = await startTempHost({ tailcatBinaryPath: mockBin });
+    await fetch(`${s5.url}/admin/api/network`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: c5, 'x-rokbot-csrf': '1' },
+      body: JSON.stringify({ enabled: true }),
+    });
+    let net5 = { state: '', reason: '', error: '' };
+    const deadline = Date.now() + 4_000;
+    while (Date.now() < deadline) {
+      net5 = (await (await fetch(`${s5.url}/admin/api/network`, { headers: { Cookie: c5 } })).json()) as typeof net5;
+      if (net5.state === 'error') break;
+      await new Promise((r) => setTimeout(r, 80));
+    }
+    expect(net5.state).toBe('error');
+    expect(net5.reason).toBe('relay_unavailable');
+    expect(net5.error).toContain('Tailcat relay unavailable');
+  });
+
   it('validates ADMIN_HTML scripts parse cleanly and include Tailcat network card hooks', () => {
     const scripts = Array.from(ADMIN_HTML.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/gi)).map((m) => m[1] || '');
     expect(scripts.length).toBeGreaterThan(0);
@@ -139,5 +228,8 @@ describe('r94: external Tailcat watcher, admin network API, and UI card', () => 
     expect(ADMIN_HTML).toContain('tailcatEnabledToggle');
     expect(ADMIN_HTML).toContain('tailcatRotateBtn');
     expect(ADMIN_HTML).toContain('tailcatTestBtn');
+    expect(ADMIN_HTML).toContain('缺少 helper 二进制');
+    expect(ADMIN_HTML).toContain('外部状态目录不可用');
+    expect(ADMIN_HTML).toContain('中继连接失败');
   });
 });

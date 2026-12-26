@@ -1,21 +1,25 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import zlib from 'node:zlib';
 import { main, cliVersion } from '../src/main.mjs';
 import { renderDockerCompose } from '../src/lib/state.mjs';
 import { renderTerminalQr } from '../src/lib/qr.mjs';
 import { displayWidth, truncateWidth } from '../src/tui/engine.mjs';
 import { createTuiState, renderFrame, TUI_PANELS } from '../src/tui/app.mjs';
 import {
+  downloadTailcatBinary,
   getExternalTailcatStatus,
   installExternalTailcat,
   probeTailcatLink,
   startExternalTailcat,
   stopExternalTailcat,
   tailcatPaths,
+  tailcatReleaseAssetName,
 } from '../src/tailcat/manager.mjs';
 
 const MOCK_LINK = `tailcat://connect/tc${'c'.repeat(42)}?port=8000`;
@@ -149,4 +153,173 @@ test('renderDockerCompose defaults to public GHCR images, real LLM mode, and hea
   assert.match(compose, /ROKBOT_BOX_UPSTREAM_IMAGE:\s*ghcr\.io\/hongfaqiu\/rokbot-box:latest/);
   assert.match(compose, /ROKBOT_DEMO_LLM:\s*"0"/);
   assert.match(compose, /condition:\s*service_healthy/);
+});
+
+function buildSingleFileTarGz(fileName, contentBuf, mode = 0o755) {
+  const hdr = Buffer.alloc(512, 0);
+  hdr.write(fileName, 0, Math.min(100, Buffer.byteLength(fileName)), 'utf8');
+  hdr.write(mode.toString(8).padStart(7, '0') + '\0', 100, 8, 'ascii');
+  hdr.write('0000000\0', 108, 8, 'ascii');
+  hdr.write('0000000\0', 116, 8, 'ascii');
+  hdr.write(contentBuf.length.toString(8).padStart(11, '0') + '\0', 124, 12, 'ascii');
+  hdr.write('00000000000\0', 136, 12, 'ascii');
+  hdr.fill(0x20, 148, 156);
+  hdr[156] = '0'.charCodeAt(0);
+  hdr.write('ustar\0', 257, 6, 'ascii');
+  hdr.write('00', 263, 2, 'ascii');
+  let chksum = 0;
+  for (let i = 0; i < 512; i++) chksum += hdr[i];
+  hdr.write(chksum.toString(8).padStart(6, '0') + '\0 ', 148, 8, 'ascii');
+  const padLen = (512 - (contentBuf.length % 512)) % 512;
+  const tar = Buffer.concat([hdr, contentBuf, Buffer.alloc(padLen, 0), Buffer.alloc(1024, 0)]);
+  return zlib.gzipSync(tar);
+}
+
+test('installExternalTailcat reports missing binary honestly and skips service registration', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-cli-tc-nobin-'));
+  const prevDisable = process.env.ROKBOT_TAILCAT_DISABLE_SYSTEM_SEARCH;
+  process.env.ROKBOT_TAILCAT_DISABLE_SYSTEM_SEARCH = '1';
+  const origOut = process.stdout.write.bind(process.stdout);
+  const origErr = process.stderr.write.bind(process.stderr);
+  try {
+    const tcDir = path.join(tmpRoot, 'tc');
+    const res = installExternalTailcat({
+      dir: tcDir,
+      installService: true,
+      searchSystem: false,
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.configCreated, true);
+    assert.equal(res.binaryAvailable, false);
+    assert.equal(res.binaryPath, null);
+    assert.equal(res.serviceInstalled, null);
+    assert.equal(res.serviceSkippedReason, 'missing-binary');
+    assert.equal(fs.readdirSync(tailcatPaths(tcDir).binDir).length, 0);
+
+    const st = getExternalTailcatStatus(tcDir);
+    assert.equal(st.configInstalled, true);
+    assert.equal(st.installed, false);
+    assert.equal(st.state, 'no-binary');
+
+    assert.throws(
+      () => installExternalTailcat({ dir: tcDir, binaryPath: path.join(tmpRoot, 'does-not-exist') }),
+      /不存在或不可执行/,
+    );
+
+    let outBuf = '';
+    process.stdout.write = (chunk) => { outBuf += String(chunk); return true; };
+    process.stderr.write = () => true;
+    const rcMissing = await main(['tailcat', 'install', '--dir', tcDir, '--no-download', '--json']);
+    assert.equal(rcMissing, 1);
+    const parsedMissing = JSON.parse(outBuf);
+    assert.equal(parsedMissing.ok, false);
+    assert.equal(parsedMissing.configCreated, true);
+    assert.equal(parsedMissing.binaryAvailable, false);
+
+    outBuf = '';
+    const rcConfigOnly = await main(['tailcat', 'install', '--dir', tcDir, '--config-only', '--json']);
+    assert.equal(rcConfigOnly, 0);
+  } finally {
+    process.stdout.write = origOut;
+    process.stderr.write = origErr;
+    if (prevDisable === undefined) delete process.env.ROKBOT_TAILCAT_DISABLE_SYSTEM_SEARCH;
+    else process.env.ROKBOT_TAILCAT_DISABLE_SYSTEM_SEARCH = prevDisable;
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('downloadTailcatBinary extracts verified tar.gz archive and rejects SHA-256 mismatch', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-cli-tc-dl-'));
+  const assetName = tailcatReleaseAssetName('linux', 'x64');
+  assert.equal(assetName, 'rokbot-tailcat-linux-amd64.tar.gz');
+  const binContent = Buffer.from('#!/bin/sh\necho ok\n', 'utf8');
+  const archiveBuf = buildSingleFileTarGz('rokbot-tailcat', binContent, 0o755);
+  const validSha = crypto.createHash('sha256').update(archiveBuf).digest('hex');
+  let serveBadSha = false;
+
+  const srv = http.createServer((req, res) => {
+    if (req.url === '/SHA256SUMS.txt') {
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      res.end(`${serveBadSha ? '0'.repeat(64) : validSha}  ${assetName}\n`);
+      return;
+    }
+    if (req.url === `/${assetName}`) {
+      res.writeHead(200, { 'Content-Type': 'application/gzip' });
+      res.end(archiveBuf);
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const port = srv.address().port;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    const tcDir = path.join(tmpRoot, 'tc');
+    const dl = await downloadTailcatBinary({
+      dir: tcDir,
+      releaseBaseUrl: baseUrl,
+      platform: 'linux',
+      arch: 'x64',
+    });
+    assert.equal(dl.ok, true);
+    assert.equal(dl.verified, true);
+    assert.equal(dl.sha256, validSha);
+    assert.equal(fs.readFileSync(dl.binaryPath, 'utf8'), binContent.toString('utf8'));
+    if (process.platform !== 'win32') {
+      assert.ok((fs.statSync(dl.binaryPath).mode & 0o111) !== 0);
+    }
+
+    serveBadSha = true;
+    await assert.rejects(
+      () =>
+        downloadTailcatBinary({
+          dir: path.join(tmpRoot, 'tc-bad'),
+          releaseBaseUrl: baseUrl,
+          platform: 'linux',
+          arch: 'x64',
+        }),
+      /SHA-256 校验失败/,
+    );
+  } finally {
+    await new Promise((r) => srv.close(r));
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('runner.mjs persists helper error state to both state/status.json and public/status.json', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-cli-tc-err-'));
+  try {
+    const mockBin = path.join(tmpRoot, 'mock-err-tailcat.mjs');
+    fs.writeFileSync(
+      mockBin,
+      `#!/usr/bin/env node
+import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin });
+rl.once('line', () => {
+  process.stdout.write(JSON.stringify({ error: 'Tailcat relay unavailable' }) + '\\n');
+  setTimeout(() => process.exit(1), 80);
+});
+`,
+      { mode: 0o755 },
+    );
+    fs.chmodSync(mockBin, 0o755);
+
+    const tcDir = path.join(tmpRoot, 'tc');
+    installExternalTailcat({ dir: tcDir, binaryPath: mockBin, installService: false });
+    const st = await startExternalTailcat({ dir: tcDir, waitMs: 5_000 });
+    assert.equal(st.state, 'error');
+    assert.equal(st.error, 'Tailcat relay unavailable');
+
+    const p = tailcatPaths(tcDir);
+    const stateStatus = JSON.parse(fs.readFileSync(p.statusFile, 'utf8'));
+    const publicStatus = JSON.parse(fs.readFileSync(path.join(p.publicDir, 'status.json'), 'utf8'));
+    assert.equal(stateStatus.state, 'error');
+    assert.equal(stateStatus.error, 'Tailcat relay unavailable');
+    assert.equal(publicStatus.state, 'error');
+    assert.equal(publicStatus.error, 'Tailcat relay unavailable');
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
 });
