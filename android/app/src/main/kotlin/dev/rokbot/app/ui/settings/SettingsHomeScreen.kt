@@ -135,9 +135,23 @@ fun SettingsHomeScreen(
     }
 
     LaunchedEffect(initialAnchor) {
-        if (!initialAnchor.isNullOrBlank()) {
-            delay(1200L)
-            highlightedSection = null
+        when (initialAnchor?.lowercase()) {
+            "plugins-open" -> {
+                showPluginMarketplace = true
+                highlightedSection = null
+            }
+            "account-switcher" -> {
+                showAccountSwitcher = true
+                highlightedSection = null
+            }
+            "about-open" -> {
+                showAboutSheet = true
+                highlightedSection = null
+            }
+            else -> if (!initialAnchor.isNullOrBlank()) {
+                delay(1200L)
+                highlightedSection = null
+            }
         }
     }
 

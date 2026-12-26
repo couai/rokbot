@@ -77,6 +77,7 @@ import dev.rokbot.design.tokens.RokBotSize
 import dev.rokbot.design.tokens.RokBotType
 import dev.rokbot.design.tokens.glassStroke
 import dev.rokbot.design.tokens.glassSurface
+import dev.rokbot.nativeapp.Storage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -92,7 +93,8 @@ internal enum class HomeSearchFilter(val id: String, val labelZh: String, val la
     BOTS("bots", "Bot", "Bots"),
     GROUPS("groups", "群聊", "Group chats"),
     FILES("files", "文件", "Files"),
-    ROUTINES("routines", "定时任务", "Routines")
+    ROUTINES("routines", "定时任务", "Routines"),
+    SETTINGS("settings", "设置", "Settings")
 }
 
 internal data class RoutineSearchRecord(
@@ -140,6 +142,306 @@ internal class HomeSearchCacheSnapshot {
 internal object SearchScoring {
     private val DIACRITICS_REGEX = Regex("\\p{Mn}+")
     private val WHITESPACE_REGEX = Regex("\\s+")
+    private val COMPACT_STRIP_REGEX = Regex("[\\s\\-_/·()（）]+")
+    private val CJK_REGEX = Regex("[\\u4e00-\\u9fff]")
+    private val WORD_REGEX = Regex("[\\p{L}\\p{N}]+")
+    private val SEPARATOR_CHARS = setOf(' ', '\t', '\n', '-', '_', '/', '·', '(', ')', '（', '）', '.', ':', '：', ',')
+
+    private fun isWordBoundaryChar(ch: Char?): Boolean {
+        if (ch == null) return true
+        return ch in SEPARATOR_CHARS || !ch.isLetterOrDigit()
+    }
+
+    fun damerauLevenshtein(a: String, b: String, maxDist: Int): Int {
+        val n = a.length
+        val m = b.length
+        if (kotlin.math.abs(n - m) > maxDist) return maxDist + 1
+        if (n == 0) return if (m <= maxDist) m else maxDist + 1
+        if (m == 0) return if (n <= maxDist) n else maxDist + 1
+
+        val dp = Array(n + 1) { IntArray(m + 1) }
+        for (i in 0..n) dp[i][0] = i
+        for (j in 0..m) dp[0][j] = j
+
+        for (i in 1..n) {
+            var rowMin = maxDist + 1
+            val ca = a[i - 1]
+            for (j in 1..m) {
+                val cb = b[j - 1]
+                val cost = if (ca == cb) 0 else 1
+                var v = minOf(
+                    dp[i - 1][j] + 1,
+                    dp[i][j - 1] + 1,
+                    dp[i - 1][j - 1] + cost
+                )
+                if (i > 1 && j > 1 && ca == b[j - 2] && a[i - 2] == cb) {
+                    v = minOf(v, dp[i - 2][j - 2] + 1)
+                }
+                dp[i][j] = v
+                if (v < rowMin) rowMin = v
+            }
+            if (rowMin > maxDist) return maxDist + 1
+        }
+        return dp[n][m]
+    }
+
+    private data class SubsequenceMatch(
+        val positions: List<Int>,
+        val span: Int,
+        val consecutiveCount: Int,
+        val wordStartCount: Int
+    )
+
+    private fun findCompactSubsequence(normTarget: String, term: String): SubsequenceMatch? {
+        val tLen = normTarget.length
+        val qLen = term.length
+        if (qLen == 0 || qLen > tLen) return null
+
+        var best: SubsequenceMatch? = null
+        var bestScore = Int.MIN_VALUE
+        val firstChar = term[0]
+
+        for (start in 0..(tLen - qLen)) {
+            if (normTarget[start] != firstChar) continue
+            val positions = ArrayList<Int>(qLen)
+            positions.add(start)
+            var pos = start + 1
+            var consecutiveCount = 0
+            var wordStartCount = if (isWordBoundaryChar(if (start > 0) normTarget[start - 1] else null)) 1 else 0
+            var ok = true
+
+            for (qi in 1 until qLen) {
+                val ch = term[qi]
+                val prevPos = positions[qi - 1]
+                var chosen = -1
+                var chosenPriority = -1
+                for (i in pos until tLen) {
+                    if (normTarget[i] != ch) continue
+                    val prevCh = if (i > 0) normTarget[i - 1] else null
+                    val priority = when {
+                        i == prevPos + 1 -> 3
+                        isWordBoundaryChar(prevCh) -> 2
+                        else -> 1
+                    }
+                    if (chosen == -1 || priority > chosenPriority) {
+                        chosen = i
+                        chosenPriority = priority
+                        if (priority == 3) break
+                    }
+                    if (chosen != -1 && i - prevPos > qLen * 4 + 4) break
+                }
+                if (chosen == -1) {
+                    ok = false
+                    break
+                }
+                if (chosen == prevPos + 1) consecutiveCount += 1
+                if (isWordBoundaryChar(if (chosen > 0) normTarget[chosen - 1] else null)) wordStartCount += 1
+                positions.add(chosen)
+                pos = chosen + 1
+            }
+
+            if (!ok) continue
+            val span = positions.last() - positions.first() + 1
+            val score = wordStartCount * 28 + consecutiveCount * 22 - (span - qLen) * 8
+            if (score > bestScore) {
+                bestScore = score
+                best = SubsequenceMatch(positions, span, consecutiveCount, wordStartCount)
+            }
+        }
+        return best
+    }
+
+    private fun passesSubsequenceGate(match: SubsequenceMatch, term: String): Boolean {
+        val qLen = term.length
+        if (CJK_REGEX.containsMatchIn(term)) {
+            return match.span <= qLen * 4 + 2
+        }
+        if (qLen == 2) {
+            return match.wordStartCount == 2 || match.span <= 3
+        }
+        return (match.wordStartCount >= 2 && match.span <= qLen * 6) ||
+            match.span <= qLen * 2 + 2 ||
+            (match.consecutiveCount >= qLen - 2 && match.span <= qLen * 3)
+    }
+
+    fun fuzzyScoreTerm(target: String, rawTerm: String): Int {
+        val normTarget = normalize(target)
+        val term = normalize(rawTerm)
+        if (normTarget.isEmpty() || term.isEmpty()) return 0
+
+        if (normTarget == term) return 1000
+        if (normTarget.startsWith(term)) return 750
+
+        var searchFrom = 0
+        var firstSubIdx = -1
+        while (searchFrom < normTarget.length) {
+            val idx = normTarget.indexOf(term, searchFrom)
+            if (idx < 0) break
+            if (firstSubIdx == -1) firstSubIdx = idx
+            if (idx == 0 || isWordBoundaryChar(normTarget[idx - 1])) return 560
+            searchFrom = idx + 1
+        }
+        if (firstSubIdx >= 0) return 400
+
+        val compact = COMPACT_STRIP_REGEX.replace(normTarget, "")
+        val compactTerm = COMPACT_STRIP_REGEX.replace(term, "")
+        if (compactTerm.isNotEmpty() && compact.isNotEmpty()) {
+            if (compact == compactTerm) return 720
+            if (compact.startsWith(compactTerm)) return 520
+            if (compact.contains(compactTerm)) return 360
+        }
+
+        if (term.length >= 2) {
+            val sub = findCompactSubsequence(normTarget, term)
+            if (sub != null && passesSubsequenceGate(sub, term)) {
+                val raw = 160 + sub.wordStartCount * 28 + sub.consecutiveCount * 22 - (sub.span - term.length) * 8
+                return raw.coerceIn(120, 320)
+            }
+        }
+
+        if (term.length >= 4 && !CJK_REGEX.containsMatchIn(term)) {
+            val maxDist = if (term.length >= 7) 2 else 1
+            val words = WORD_REGEX.findAll(normTarget).map { it.value }.toList()
+            val candidates = if (compact.length <= term.length + maxDist + 2) words + compact else words
+            var bestTypo = 0
+
+            for (w in candidates) {
+                if (kotlin.math.abs(w.length - term.length) <= maxDist) {
+                    if (term.length == 4 && w.isNotEmpty() && w[0] != term[0]) continue
+                    val d = damerauLevenshtein(term, w, maxDist)
+                    if (d <= maxDist) {
+                        val s = (if (d == 1) 150 else 100) + (if (w.isNotEmpty() && w[0] == term[0]) 20 else 0)
+                        if (s > bestTypo) bestTypo = s
+                    }
+                }
+                if (term.length >= 5 && w.length > term.length && w[0] == term[0]) {
+                    val d = damerauLevenshtein(term, w.substring(0, term.length), 1)
+                    if (d <= 1 && 130 > bestTypo) bestTypo = 130
+                }
+            }
+            if (bestTypo > 0) return bestTypo
+        }
+
+        return 0
+    }
+
+    fun fuzzyScoreFields(fields: List<Pair<String, Int>>, query: String): Int {
+        val terms = tokenize(query)
+        if (terms.isEmpty()) return 1
+        if (fields.isEmpty()) return 0
+
+        var total = 0
+        var allInPrimary = true
+        for (term in terms) {
+            var bestForTerm = 0
+            for (i in fields.indices) {
+                val (text, weight) = fields[i]
+                if (text.isEmpty()) continue
+                val s = fuzzyScoreTerm(text, term)
+                if (i == 0 && s <= 0) allInPrimary = false
+                val weighted = s * weight
+                if (weighted > bestForTerm) bestForTerm = weighted
+            }
+            if (bestForTerm <= 0) return 0
+            total += bestForTerm
+        }
+        val avg = total / terms.size
+        return if (allInPrimary && fields[0].first.isNotEmpty()) avg + 500 else avg
+    }
+
+    fun findFuzzyHighlightRanges(text: String, query: String): List<IntRange> {
+        val terms = tokenize(query)
+        if (text.isEmpty() || terms.isEmpty()) return emptyList()
+
+        val normChars = StringBuilder(text.length)
+        val indexMap = IntArray(text.length * 4)
+        var mapLen = 0
+        for (i in text.indices) {
+            val piece = Normalizer.normalize(text[i].toString(), Normalizer.Form.NFKD)
+            for (ch in piece) {
+                if (Character.getType(ch) == Character.NON_SPACING_MARK.toInt()) continue
+                if (mapLen < indexMap.size) {
+                    normChars.append(ch.lowercaseChar())
+                    indexMap[mapLen++] = i
+                }
+            }
+        }
+        val normText = normChars.toString()
+        if (normText.isEmpty()) return emptyList()
+
+        val rawRanges = mutableListOf<IntRange>()
+        for (term in terms) {
+            var foundAny = false
+            var start = 0
+            while (start < normText.length) {
+                val found = normText.indexOf(term, start)
+                if (found < 0) break
+                foundAny = true
+                val endNorm = (found + term.length - 1).coerceAtMost(mapLen - 1)
+                val origStart = indexMap[found]
+                val origEnd = indexMap[endNorm]
+                if (origStart in text.indices && origEnd in origStart until text.length) {
+                    rawRanges.add(origStart..origEnd)
+                }
+                start = found + term.length.coerceAtLeast(1)
+            }
+            if (!foundAny && term.length >= 2) {
+                val sub = findCompactSubsequence(normText, term)
+                if (sub != null && passesSubsequenceGate(sub, term)) {
+                    for (p in sub.positions) {
+                        if (p in 0 until mapLen) {
+                            val origIdx = indexMap[p]
+                            if (origIdx in text.indices) {
+                                rawRanges.add(origIdx..origIdx)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (rawRanges.isEmpty()) return emptyList()
+        rawRanges.sortBy { it.first }
+        val merged = mutableListOf<IntRange>()
+        var current = rawRanges[0]
+        for (i in 1 until rawRanges.size) {
+            val next = rawRanges[i]
+            if (next.first <= current.last + 1) {
+                current = current.first..maxOf(current.last, next.last)
+            } else {
+                merged.add(current)
+                current = next
+            }
+        }
+        merged.add(current)
+        return merged
+    }
+
+    fun rankSettings(
+        items: List<SettingsSearchItem> = SettingsSearchCatalog.allItems,
+        query: String,
+        isMember: Boolean,
+        isZh: Boolean
+    ): List<SettingsSearchItem> {
+        val visible = if (isMember) items.filter { !it.hideForMember } else items
+        val terms = tokenize(query)
+        if (terms.isEmpty()) {
+            return visible.filter { it.isSection }
+        }
+        return visible.mapIndexedNotNull { idx, item ->
+            val fields = buildList {
+                add((if (isZh) item.titleZh else item.titleEn) to 6)
+                add((if (isZh) item.titleEn else item.titleZh) to 5)
+                for (kw in item.keywords) add(kw to 4)
+                add((if (isZh) item.subtitleZh else item.subtitleEn) to 2)
+                add((if (isZh) item.subtitleEn else item.subtitleZh) to 2)
+                add((if (isZh) item.sectionZh else item.sectionEn) to 2)
+                add((if (isZh) item.sectionEn else item.sectionZh) to 2)
+            }
+            val score = fuzzyScoreFields(fields, query)
+            if (score > 0) Triple(item, score, idx) else null
+        }.sortedWith(compareByDescending<Triple<SettingsSearchItem, Int, Int>> { it.second }.thenBy { it.third })
+            .map { it.first }
+    }
 
     fun normalize(raw: String): String {
         if (raw.isBlank()) return ""
@@ -226,15 +528,13 @@ internal object SearchScoring {
             })
         }
         return scoped.mapNotNull { agent ->
-            val s = scoreFields(
-                listOf(
-                    agent.name to 4,
-                    agent.title to 2,
-                    agent.description to 1,
-                    agent.id to 1
-                ),
-                terms
+            val fields = listOf(
+                agent.name to 4,
+                agent.title to 2,
+                agent.description to 1,
+                agent.id to 1
             )
+            val s = scoreFields(fields, terms).let { if (it > 0) it else fuzzyScoreFields(fields, query) }
             if (s > 0) agent to s else null
         }.sortedWith(Comparator { (a, sa), (b, sb) ->
             if (sa != sb) return@Comparator sb.compareTo(sa)
@@ -258,15 +558,13 @@ internal object SearchScoring {
             )
         }
         return routines.mapNotNull { rec ->
-            val s = scoreFields(
-                listOf(
-                    rec.automation.name to 4,
-                    rec.agent.name to 2,
-                    rec.automation.cron to 2,
-                    rec.automation.prompt to 1
-                ),
-                terms
+            val fields = listOf(
+                rec.automation.name to 4,
+                rec.agent.name to 2,
+                rec.automation.cron to 2,
+                rec.automation.prompt to 1
             )
+            val s = scoreFields(fields, terms).let { if (it > 0) it else fuzzyScoreFields(fields, query) }
             if (s > 0) rec to s else null
         }.sortedByDescending { it.second }.map { it.first }
     }
@@ -367,7 +665,7 @@ internal fun buildHighlightedText(
     normalColor: Color,
     highlightWeight: FontWeight = FontWeight.SemiBold
 ): AnnotatedString {
-    val ranges = SearchScoring.findHighlightRanges(text, query)
+    val ranges = SearchScoring.findFuzzyHighlightRanges(text, query)
     if (ranges.isEmpty()) {
         return AnnotatedString(text)
     }
@@ -413,11 +711,17 @@ internal fun HomeSearchOverlay(
     onOpenAgent: (agentId: String) -> Unit,
     onOpenMessageHit: (agentId: String, entryId: String?) -> Unit,
     onOpenRoutine: (agentId: String) -> Unit,
+    onOpenSetting: (SettingsSearchTarget) -> Unit = {},
     onLongPressAgent: (agent: AgentSummary, anchorBoundsInWindow: Rect) -> Unit = { _, _ -> }
 ) {
     val state by repository.homeState.collectAsState()
     val colors = RokBotPalette
     val isZh = LocalIsChinese.current
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val isMember = remember(state.profile.role) {
+        val role = state.profile.role?.takeIf { it.isNotBlank() } ?: Storage.getAccountRole(context).orEmpty()
+        role.equals("member", ignoreCase = true)
+    }
     val scope = rememberCoroutineScope()
     val haptics = rememberRokBotHaptics()
     val focusRequester = remember { FocusRequester() }
@@ -640,6 +944,18 @@ internal fun HomeSearchOverlay(
         }
     }
 
+    val localSettings by remember(query, filter, isMember, isZh) {
+        derivedStateOf {
+            when (filter) {
+                HomeSearchFilter.SETTINGS -> SearchScoring.rankSettings(query = query, isMember = isMember, isZh = isZh)
+                HomeSearchFilter.ALL -> if (query.isNotBlank()) {
+                    SearchScoring.rankSettings(query = query, isMember = isMember, isZh = isZh).take(6)
+                } else emptyList()
+                else -> emptyList()
+            }
+        }
+    }
+
     val agentsById = remember(state.agents) { state.agents.associateBy { it.id } }
     val normalizedLiveQuery = remember(query) { SearchScoring.normalize(query) }
     val hasActiveQuery = normalizedLiveQuery.isNotEmpty()
@@ -654,7 +970,7 @@ internal fun HomeSearchOverlay(
         cacheSnapshot.fileHits
     } else emptyList()
 
-    val totalResultCount = localAgents.size + displayedMessages.size + displayedFiles.size + localRoutines.size
+    val totalResultCount = localAgents.size + localSettings.size + displayedMessages.size + displayedFiles.size + localRoutines.size
     val isAwaitingFreshServer = when (filter) {
         HomeSearchFilter.MESSAGES -> hasActiveQuery && (isLoadingMessages || !messagesFresh)
         HomeSearchFilter.FILES -> isLoadingFiles || !filesFresh
@@ -760,6 +1076,30 @@ internal fun HomeSearchOverlay(
                                             keyboardController?.hide()
                                             focusManager.clearFocus()
                                             onLongPressAgent(agent, bounds)
+                                        }
+                                    )
+                                }
+                            }
+
+                            // 1.5 Settings items (instant 0ms fuzzy local matches)
+                            if (localSettings.isNotEmpty()) {
+                                if (filter == HomeSearchFilter.ALL) {
+                                    item(key = "s_hdr_settings", contentType = "search_header") {
+                                        SearchSectionHeader(title = tr("设置", "Settings"))
+                                    }
+                                }
+                                items(
+                                    items = localSettings,
+                                    key = { "s_setting:${it.id}" },
+                                    contentType = { "search_setting" }
+                                ) { setting ->
+                                    SearchSettingResultRow(
+                                        item = setting,
+                                        query = query,
+                                        onClick = {
+                                            keyboardController?.hide()
+                                            focusManager.clearFocus()
+                                            onOpenSetting(setting.target)
                                         }
                                     )
                                 }
@@ -1662,9 +2002,14 @@ private fun SearchEmptyOrErrorView(
                     title = tr("还没有定时任务", "No routines yet")
                     subtitle = null
                 }
+                HomeSearchFilter.SETTINGS -> {
+                    icon = Icons.Rounded.Settings
+                    title = tr("搜索设置项", "Search settings")
+                    subtitle = tr("输入关键词、拼音或简写快速直达设置", "Type a keyword, pinyin, or abbreviation to jump to a setting")
+                }
                 HomeSearchFilter.ALL -> {
                     icon = Icons.Rounded.Search
-                    title = tr("搜索 Bot、消息或文件", "Search Bots, messages, or files")
+                    title = tr("搜索 Bot、消息、文件或设置", "Search Bots, messages, files, or settings")
                     subtitle = null
                 }
             }
@@ -1767,6 +2112,111 @@ private fun SearchEmptyOrErrorView(
                     fontWeight = FontWeight.Medium
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun SearchSettingResultRow(
+    item: SettingsSearchItem,
+    query: String,
+    onClick: () -> Unit
+) {
+    val colors = RokBotPalette
+    val isZh = LocalIsChinese.current
+    val title = if (isZh) item.titleZh else item.titleEn
+    val subtitle = if (isZh) item.subtitleZh else item.subtitleEn
+    val sectionLabel = if (isZh) item.sectionZh else item.sectionEn
+    val icon = when (item.iconKey) {
+        "account" -> Icons.Rounded.Person
+        "switch_account" -> Icons.Rounded.SwitchAccount
+        "palette" -> Icons.Rounded.Palette
+        "language" -> Icons.Rounded.Language
+        "haptics" -> Icons.Rounded.Vibration
+        "sparkles" -> Icons.Rounded.AutoAwesome
+        "bolt" -> Icons.Rounded.Bolt
+        "checklist" -> Icons.Rounded.Checklist
+        "notifications" -> Icons.Rounded.NotificationsNone
+        "memory" -> Icons.Rounded.Memory
+        "chart" -> Icons.Rounded.BarChart
+        "shield" -> Icons.Rounded.VerifiedUser
+        "key" -> Icons.Rounded.Key
+        "extension" -> Icons.Rounded.Extension
+        "hub" -> Icons.Rounded.Hub
+        "terminal" -> Icons.Rounded.Terminal
+        "computer" -> Icons.Rounded.Computer
+        "device_tools" -> Icons.Rounded.PermDeviceInformation
+        "migrate" -> Icons.Rounded.MoveToInbox
+        "globe" -> Icons.Rounded.Public
+        "diagnostics" -> Icons.Rounded.NetworkCheck
+        "update" -> Icons.Rounded.SystemUpdate
+        "info" -> Icons.Rounded.Info
+        else -> Icons.Rounded.Settings
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .defaultMinSize(minHeight = 68.dp)
+            .padding(horizontal = 18.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Surface(
+            shape = CircleShape,
+            color = colors.bgSurface2,
+            modifier = Modifier.size(44.dp)
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = colors.textPrimary,
+                    modifier = Modifier.size(21.dp)
+                )
+            }
+        }
+        Spacer(Modifier.width(14.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = buildHighlightedText(
+                        text = title,
+                        query = query,
+                        highlightColor = colors.blueAccent,
+                        normalColor = colors.textPrimary,
+                        highlightWeight = FontWeight.Bold
+                    ),
+                    fontSize = 15.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = sectionLabel,
+                    color = colors.textMuted,
+                    fontSize = 12.sp,
+                    maxLines = 1
+                )
+            }
+            Spacer(Modifier.height(2.dp))
+            Text(
+                text = buildHighlightedText(
+                    text = subtitle,
+                    query = query,
+                    highlightColor = colors.textPrimary,
+                    normalColor = colors.textSecondary,
+                    highlightWeight = FontWeight.SemiBold
+                ),
+                fontSize = 13.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
         }
     }
 }

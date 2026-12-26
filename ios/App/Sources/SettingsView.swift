@@ -443,6 +443,17 @@ struct SettingsView: View {
                         .padding(.bottom, 32)
                     }
                     .onAppear {
+                        let rawDest = session.settingsDeepLinkDestination
+                        session.settingsDeepLinkDestination = nil
+                        if let rawDest {
+                            if rawDest == "accountSwitcher" {
+                                showAccountSwitcher = true
+                            } else if rawDest == "signOut" {
+                                showSignOutConfirm = true
+                            } else if let targetPage = SettingsPage(rawValue: rawDest), path.last != targetPage {
+                                path.append(targetPage)
+                            }
+                        }
                         if let rawAnchor = session.settingsDeepLinkAnchor {
                             let anchor = Self.resolveScrollAnchor(rawAnchor)
                             highlightedAnchor = anchor

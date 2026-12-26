@@ -415,6 +415,7 @@ public final class AppSessionViewModel {
     public var pendingChatSearchAgentId: String?
     public var isSettingsPresented: Bool = false
     public var settingsDeepLinkAnchor: String?
+    public var settingsDeepLinkDestination: String?
     public var isAboutOnlyPresented: Bool = false
     public var isConnectorsPresented: Bool = false
     public var isPluginsPresented: Bool = false

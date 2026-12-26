@@ -875,6 +875,32 @@ private fun RokBotNavHost(
                 onOpenSettings = {
                     navController.navigate("settings?anchor=")
                 },
+                onOpenSettingsTarget = { target ->
+                    when (target) {
+                        is dev.rokbot.app.ui.home.SettingsSearchTarget.Subpage -> {
+                            navController.navigate("settings?anchor=${Uri.encode(target.anchor)}") { launchSingleTop = true }
+                            navController.navigate("settings/sub/${target.route.route}")
+                        }
+                        is dev.rokbot.app.ui.home.SettingsSearchTarget.SettingsHome -> {
+                            navController.navigate("settings?anchor=${Uri.encode(target.anchor)}") { launchSingleTop = true }
+                        }
+                        dev.rokbot.app.ui.home.SettingsSearchTarget.Connectors -> navController.navigate("connectors?agentId=")
+                        dev.rokbot.app.ui.home.SettingsSearchTarget.AvatarStyle -> navController.navigate("avatar-style?agentId=")
+                        dev.rokbot.app.ui.home.SettingsSearchTarget.Computers -> navController.navigate("computers")
+                        dev.rokbot.app.ui.home.SettingsSearchTarget.Vault -> navController.navigate("vault?agentId=")
+                        dev.rokbot.app.ui.home.SettingsSearchTarget.DeviceTools -> navController.navigate("device-tools")
+                        dev.rokbot.app.ui.home.SettingsSearchTarget.PushSettings -> navController.navigate("push-settings")
+                        dev.rokbot.app.ui.home.SettingsSearchTarget.Updates -> {
+                            navController.navigate("updates?startDownload=false&autoInstall=false") { launchSingleTop = true }
+                        }
+                        dev.rokbot.app.ui.home.SettingsSearchTarget.Usage -> NativeActivityLauncher.launchUsage(navController.context)
+                        dev.rokbot.app.ui.home.SettingsSearchTarget.Proactive -> NativeActivityLauncher.launchProactiveSettings(navController.context)
+                        dev.rokbot.app.ui.home.SettingsSearchTarget.TaskProgress -> NativeActivityLauncher.launchTaskProgress(navController.context)
+                        dev.rokbot.app.ui.home.SettingsSearchTarget.CodingWorkbench -> NativeActivityLauncher.launchPluginWorkbench(navController.context)
+                        dev.rokbot.app.ui.home.SettingsSearchTarget.Migrate -> NativeActivityLauncher.launchMigrate(navController.context)
+                        dev.rokbot.app.ui.home.SettingsSearchTarget.About -> NativeActivityLauncher.launchAbout(navController.context)
+                    }
+                },
                 onOpenConnectors = {
                     navController.navigate("connectors?agentId=")
                 },

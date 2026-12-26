@@ -271,6 +271,7 @@ public enum HomeSearchFilter: String, Sendable, CaseIterable, Identifiable, Coda
     case groups
     case files
     case routines
+    case settings
 
     public var id: String { rawValue }
 
@@ -282,6 +283,7 @@ public enum HomeSearchFilter: String, Sendable, CaseIterable, Identifiable, Coda
         case .groups: return L10n.t("群聊", "Group chats")
         case .files: return L10n.t("文件", "Files")
         case .routines: return L10n.t("定时任务", "Routines")
+        case .settings: return L10n.t("设置", "Settings")
         }
     }
 }
@@ -405,15 +407,14 @@ public enum SearchScoring {
             }
         }
         return scoped.compactMap { agent -> (AgentSummary, Int)? in
-            let s = scoreFields(
-                [
-                    (agent.name, 4),
-                    (agent.title, 2),
-                    (agent.description, 1),
-                    (agent.id, 1),
-                ],
-                terms: terms
-            )
+            let fields: [(text: String, weight: Int)] = [
+                (agent.name, 4),
+                (agent.title, 2),
+                (agent.description, 1),
+                (agent.id, 1),
+            ]
+            let exact = scoreFields(fields, terms: terms)
+            let s = exact > 0 ? exact : fuzzyScoreFields(fields, query: query)
             return s > 0 ? (agent, s) : nil
         }
         .sorted { lhs, rhs in

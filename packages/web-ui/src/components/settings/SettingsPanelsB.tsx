@@ -112,7 +112,7 @@ export const AutoReviewSettingsPanel: React.FC = () => {
       {!isMember && (
       <>
       <div className="p-4 rounded-[18px] bg-[var(--rok-bg-card)] border border-[var(--rok-border)] space-y-3">
-        <div className="flex items-center justify-between">
+        <div className="flex items-center justify-between" data-setting-item-id="autoreview.enabled">
           <div>
             <div className="text-sm font-semibold">{bi('自动审查', 'Auto review', lang)}</div>
             <div className="text-xs text-[var(--rok-text-muted)]">
@@ -129,7 +129,7 @@ export const AutoReviewSettingsPanel: React.FC = () => {
           />
         </div>
 
-        <div className="flex items-center justify-between pt-2 border-t border-[var(--rok-border)]">
+        <div className="flex items-center justify-between pt-2 border-t border-[var(--rok-border)]" data-setting-item-id="autoreview.local-tool-permission">
           <span className="text-sm font-medium">{bi('本地工具权限', 'Local tool permission', lang)}</span>
           <RokBotSelect
             size="sm"
@@ -149,7 +149,7 @@ export const AutoReviewSettingsPanel: React.FC = () => {
         </div>
 
         {isStrictAdmin && (
-          <div className="flex items-center justify-between gap-3 pt-2 border-t border-[var(--rok-border)]">
+          <div data-setting-item-id="autoreview.high-risk" className="flex items-center justify-between gap-3 pt-2 border-t border-[var(--rok-border)]">
             <div className="min-w-0">
               <div className="text-sm font-medium flex items-center gap-1.5">
                 <span>{bi('高危命令二次审批', 'High-risk command approval', lang)}</span>
@@ -178,7 +178,7 @@ export const AutoReviewSettingsPanel: React.FC = () => {
         )}
       </div>
 
-      <div className="p-4 rounded-[18px] bg-[var(--rok-bg-card)] border border-[var(--rok-border)] space-y-3">
+      <div data-setting-item-id="autoreview.rules" className="p-4 rounded-[18px] bg-[var(--rok-bg-card)] border border-[var(--rok-border)] space-y-3">
         <div>
           <label className="block text-xs font-bold text-[var(--rok-text-secondary)] uppercase mb-1">
             {bi('自动放行规则（每行一条）', 'Allow rules (one per line)', lang)}
@@ -220,6 +220,7 @@ export const AutoReviewSettingsPanel: React.FC = () => {
       {(bridge?.exec?.listStandingGrants || bridge?.listStandingGrants || standingGrants.length > 0) && (
         <div
           data-testid="settings-standing-grants-card"
+          data-setting-item-id="autoreview.standing-grants"
           className="p-4 rounded-[18px] bg-[var(--rok-bg-card)] border border-[var(--rok-border)] space-y-2.5"
         >
           <div className="flex items-center justify-between gap-2">
@@ -285,11 +286,13 @@ export const ConnectorsSettingsPanel: React.FC = () => {
   return (
     <div data-testid="settings-panel-connectors" className="space-y-4">
       {/* 1. Unified Plugin Platform + UI Slots + Marketplace + Plugin Studio */}
-      <PluginMarketplacePanel />
+      <div data-setting-item-id="connectors.plugins">
+        <PluginMarketplacePanel />
+      </div>
 
       {/* 2. Connected Apps (MCP / OAuth) & Desktop CUA Driver — clearly separated from Plugins */}
-      <div className="p-4 rounded-[18px] bg-[var(--rok-bg-card)] border border-[var(--rok-border)] space-y-3">
-        <div className="flex items-center justify-between gap-2">
+      <div data-setting-item-id="connectors.apps" className="p-4 rounded-[18px] bg-[var(--rok-bg-card)] border border-[var(--rok-border)] space-y-3">
+        <div className="flex items-center justify-between gap-2" data-setting-item-id="connectors.cua">
           <div>
             <div className="text-sm font-bold flex items-center gap-2">
               <Plug className="w-4 h-4 text-[var(--rok-text-primary)]" />
@@ -431,6 +434,7 @@ export const SuggestionsSettingsPanel: React.FC = () => {
     <div data-testid="settings-panel-suggestions" className="space-y-4">
       <div
         data-testid="settings-streaming-replies-card"
+        data-setting-item-id="suggestions.streaming"
         className="p-4 rounded-[18px] bg-[var(--rok-bg-card)] border border-[var(--rok-border)] space-y-2.5"
       >
         <div className="flex items-center justify-between gap-2">
@@ -471,7 +475,7 @@ export const SuggestionsSettingsPanel: React.FC = () => {
 
       {settings && (
         <>
-          <div className="p-4 rounded-[18px] bg-[var(--rok-bg-card)] border border-[var(--rok-border)] space-y-3">
+          <div className="p-4 rounded-[18px] bg-[var(--rok-bg-card)] border border-[var(--rok-border)] space-y-3" data-setting-item-id="suggestions.input">
             <div className="text-xs font-bold text-[var(--rok-text-secondary)] uppercase">
               {bi('建议与补全', 'Suggestions & Completion', lang)}
             </div>
@@ -516,6 +520,7 @@ export const SuggestionsSettingsPanel: React.FC = () => {
             ).map((row) => (
               <div
                 key={row.key}
+                data-setting-item-id={row.key === 'completionEnabled' ? 'suggestions.completion' : undefined}
                 className="flex items-center justify-between gap-3 py-1 first:pt-0 last:pb-0"
               >
                 <div className="min-w-0">
@@ -536,7 +541,7 @@ export const SuggestionsSettingsPanel: React.FC = () => {
               </div>
             ))}
 
-            <div className="pt-2 border-t border-[var(--rok-border-subtle)] flex items-center justify-between gap-3">
+            <div className="pt-2 border-t border-[var(--rok-border-subtle)] flex items-center justify-between gap-3" data-setting-item-id="suggestions.learning">
               <div className="min-w-0">
                 <div className="text-sm font-medium">{bi('清空学习记录', 'Clear learned habits', lang)}</div>
                 <div className="text-xs text-[var(--rok-text-muted)]">
@@ -557,7 +562,7 @@ export const SuggestionsSettingsPanel: React.FC = () => {
         </>
       )}
 
-      <div className="p-4 rounded-[18px] bg-[var(--rok-bg-card)] border border-[var(--rok-border)] space-y-3">
+      <div className="p-4 rounded-[18px] bg-[var(--rok-bg-card)] border border-[var(--rok-border)] space-y-3" data-setting-item-id="suggestions.quick-phrases">
         <div>
           <div className="text-xs font-bold text-[var(--rok-text-secondary)] uppercase">
             {bi('自定义常用语', 'Quick Phrases', lang)} ({phrases.length})
@@ -917,7 +922,7 @@ export const ProactiveSettingsPanel: React.FC = () => {
       )}
 
       {/* Master toggle + mode */}
-      <div className="p-4 rounded-[18px] bg-[var(--rok-bg-card)] border border-[var(--rok-border-subtle)] space-y-4">
+      <div data-setting-item-id="proactive.enabled" className="p-4 rounded-[18px] bg-[var(--rok-bg-card)] border border-[var(--rok-border-subtle)] space-y-4">
         <div className="flex items-center justify-between gap-3">
           <div className="min-w-0">
             <div className="flex items-center gap-2 text-sm font-semibold text-[var(--rok-text-primary)]">
@@ -972,7 +977,7 @@ export const ProactiveSettingsPanel: React.FC = () => {
 
       {/* Quiet hours & frequency */}
       <div className="p-4 rounded-[18px] bg-[var(--rok-bg-card)] border border-[var(--rok-border-subtle)] space-y-3.5">
-        <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center justify-between gap-2" data-setting-item-id="proactive.quiet-hours">
           <div>
             <div className="text-sm font-semibold">{bi('免打扰时段', 'Quiet Hours', lang)}</div>
             <div className="text-xs text-[var(--rok-text-muted)] mt-0.5">
@@ -1007,7 +1012,7 @@ export const ProactiveSettingsPanel: React.FC = () => {
           </div>
         )}
 
-        <div className="pt-3 border-t border-[var(--rok-border-subtle)] grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <div className="pt-3 border-t border-[var(--rok-border-subtle)] grid grid-cols-1 sm:grid-cols-2 gap-3" data-setting-item-id="proactive.frequency">
           <label className="space-y-1 text-xs">
             <span className="text-[var(--rok-text-secondary)] font-medium block">
               {bi('每个 Bot 每日上限（条）', 'Max daily per Bot', lang)}
@@ -1276,7 +1281,7 @@ export const ComputersSettingsPanel: React.FC = () => {
       </section>
 
       {/* 2. 你的电脑 (Your Computer grouped card matching orig-rokbot-desktop-computer-manage.png) */}
-      <section className="space-y-2">
+      <section className="space-y-2" data-setting-item-id="computers.local">
         <div className="flex items-center justify-between gap-2 text-[12px] font-medium text-[var(--rok-text-muted)]">
           <span>{bi('你的电脑', 'Your Computer', lang)}</span>
           <span className="truncate max-w-[260px] text-[var(--rok-text-secondary)]">{primaryHost}</span>
@@ -1372,7 +1377,7 @@ export const ComputersSettingsPanel: React.FC = () => {
             </button>
           </div>
 
-          <div>
+          <div data-setting-item-id="computers.remote">
             <button
               type="button"
               onClick={() => setOtherExpanded((o) => !o)}
@@ -1757,7 +1762,7 @@ export const MigrateSettingsPanel: React.FC = () => {
   return (
     <div data-testid="settings-panel-migrate" className="space-y-4">
       {/* Section 1: Import from Grok Bot */}
-      <div className="p-4 rounded-[18px] bg-[var(--rok-bg-card)] border border-[var(--rok-border)] space-y-3">
+      <div data-setting-item-id="migrate.import" className="p-4 rounded-[18px] bg-[var(--rok-bg-card)] border border-[var(--rok-border)] space-y-3">
         <div className="flex items-start justify-between gap-3">
           <div>
             <div className="text-[14px] font-semibold flex items-center gap-1.5">
@@ -2243,7 +2248,7 @@ export const DiagnosticsSettingsPanel: React.FC = () => {
           </div>
         )}
         {bridge?.tailcat && (
-          <div className="pt-2.5 mt-2 border-t border-[var(--rok-border-subtle)] flex items-center justify-between gap-3">
+          <div data-setting-item-id="diagnostics.tailcat" className="pt-2.5 mt-2 border-t border-[var(--rok-border-subtle)] flex items-center justify-between gap-3">
             <div className="min-w-0">
               <div className="text-[13px] font-medium text-[var(--rok-text-primary)]">
                 {bi('Tailcat 加密连接', 'Tailcat Tunnel', lang)}
@@ -2276,6 +2281,7 @@ export const DiagnosticsSettingsPanel: React.FC = () => {
         <button
           type="button"
           data-testid="diagnostics-speedtest-btn"
+          data-setting-item-id="diagnostics.speedtest"
           disabled={speedRunning}
           onClick={() => void runPing()}
           className="h-9 px-4 rounded-full bg-[var(--rok-bg-card)] border border-[var(--rok-border)] text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
@@ -2293,6 +2299,7 @@ export const DiagnosticsSettingsPanel: React.FC = () => {
         <button
           type="button"
           data-testid="diagnostics-run-4cat-btn"
+          data-setting-item-id="diagnostics.network"
           disabled={diagRunning}
           onClick={() => void runFullNetworkDiagnostics()}
           className="h-9 px-4 rounded-full bg-[var(--rok-accent)] text-[var(--rok-accent-text)] text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
@@ -2303,6 +2310,7 @@ export const DiagnosticsSettingsPanel: React.FC = () => {
 
         <button
           type="button"
+          data-setting-item-id="diagnostics.cache"
           onClick={() => {
             cache?.clearAll();
             pushToast(bi('本地缓存已清除', 'Local cache cleared', lang), 'success');
@@ -2877,6 +2885,7 @@ export const UpdatesAboutSettingsPanel: React.FC = () => {
             <button
               type="button"
               data-testid="settings-check-updates-btn"
+              data-setting-item-id="updates.check"
               onClick={() => void checkUpdates()}
               className="h-8 px-4 rounded-full bg-[var(--rok-accent)] text-[var(--rok-accent-text)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer hover:opacity-90 transition"
             >
@@ -3042,6 +3051,7 @@ export const UpdatesAboutSettingsPanel: React.FC = () => {
         {bridge && (
           <div
             data-testid="settings-updater-prefs"
+            data-setting-item-id="updates.channel"
             className="pt-3 border-t border-[var(--rok-border-subtle)] space-y-2.5 text-xs"
           >
             <div className="flex items-center justify-between gap-2">
@@ -3081,6 +3091,7 @@ export const UpdatesAboutSettingsPanel: React.FC = () => {
           <button
             type="button"
             data-testid="settings-replay-onboarding-btn"
+            data-setting-item-id="updates.onboarding"
             onClick={() => {
               closeSettings();
               setOnboardingOpen(true);
@@ -3106,6 +3117,7 @@ export const UpdatesAboutSettingsPanel: React.FC = () => {
 
       <div
         data-testid="settings-changelog-card"
+        data-setting-item-id="updates.changelog"
         className="p-5 rounded-[16px] bg-[var(--rok-bg-card)] border border-[var(--rok-border)] space-y-3"
       >
         <div className="text-[14px] font-semibold text-[var(--rok-text-primary)]">
@@ -3134,6 +3146,7 @@ export const UpdatesAboutSettingsPanel: React.FC = () => {
       {!isMember && canEditHostCfg && adminOverview && (
         <div
           data-testid="admin-remote-update-center"
+          data-setting-item-id="updates.admin-center"
           className="p-5 rounded-[18px] bg-[var(--rok-bg-card)] border border-[var(--rok-border)] space-y-4 text-xs"
         >
           <div className="flex items-start justify-between gap-3">

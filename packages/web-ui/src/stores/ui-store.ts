@@ -164,6 +164,8 @@ interface UiState {
   appUpdateNotice: AppUpdateNotice | null;
   settingsOpen: boolean;
   settingsSection: SettingsAnchor;
+  settingsHighlightId: string | null;
+  settingsHighlightSeq: number;
   usageFilterAgentId: string | null;
   connectorsOpen: boolean;
   connectorsTab: ConnectorsTab;
@@ -229,7 +231,8 @@ interface UiState {
   bumpUpdatesRevision: () => void;
   setAppUpdateNotice: (notice: AppUpdateNotice | null) => void;
   dismissAppUpdateNotice: () => void;
-  openSettings: (section?: SettingsAnchor) => void;
+  openSettings: (section?: SettingsAnchor, highlightItemId?: string | null) => void;
+  clearSettingsHighlight: () => void;
   setUsageFilterAgentId: (agentId: string | null) => void;
   openFullUsage: (agentId?: string | null) => void;
   closeSettings: () => void;
@@ -348,6 +351,8 @@ export const useUiStore = create<UiState>((set, get) => ({
   appUpdateNotice: null,
   settingsOpen: false,
   settingsSection: 'account',
+  settingsHighlightId: null,
+  settingsHighlightSeq: 0,
   usageFilterAgentId: null,
   connectorsOpen: false,
   connectorsTab: 'catalog',
@@ -477,15 +482,23 @@ export const useUiStore = create<UiState>((set, get) => ({
     set((s) =>
       s.appUpdateNotice ? { appUpdateNotice: { ...s.appUpdateNotice, dismissed: true } } : s,
     ),
-  openSettings: (section = 'account') => set({ settingsOpen: true, settingsSection: section }),
+  openSettings: (section = 'account', highlightItemId = null) =>
+    set((s) => ({
+      settingsOpen: true,
+      settingsSection: section,
+      settingsHighlightId: highlightItemId || null,
+      ...(highlightItemId ? { settingsHighlightSeq: s.settingsHighlightSeq + 1 } : {}),
+    })),
+  clearSettingsHighlight: () => set({ settingsHighlightId: null }),
   setUsageFilterAgentId: (usageFilterAgentId) => set({ usageFilterAgentId }),
   openFullUsage: (agentId = null) =>
     set({
       usageFilterAgentId: agentId ?? null,
       settingsSection: 'usage',
+      settingsHighlightId: null,
       settingsOpen: true,
     }),
-  closeSettings: () => set({ settingsOpen: false }),
+  closeSettings: () => set({ settingsOpen: false, settingsHighlightId: null }),
   openConnectors: (tab = 'catalog') => set({ connectorsOpen: true, connectorsTab: tab }),
   closeConnectors: () => set({ connectorsOpen: false }),
   setCuaStatus: (cuaStatus) => set({ cuaStatus }),
@@ -580,6 +593,7 @@ export const useUiStore = create<UiState>((set, get) => ({
     set({
       workspaceMode: 'chat',
       settingsOpen: false,
+      settingsHighlightId: null,
       connectorsOpen: false,
       notificationsOpen: false,
       lightbox: null,

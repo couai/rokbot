@@ -353,6 +353,7 @@ fun HomeScreen(
     gatewayUrl: String?,
     onOpenChat: (String) -> Unit,
     onOpenSettings: () -> Unit,
+    onOpenSettingsTarget: (SettingsSearchTarget) -> Unit = { onOpenSettings() },
     onOpenConnectors: () -> Unit,
     onOpenPairing: () -> Unit,
     onOpenNotificationSettings: () -> Unit = onOpenSettings,
@@ -1371,6 +1372,9 @@ fun HomeScreen(
                 },
                 onOpenRoutine = { agentId ->
                     onOpenBotDetail(agentId)
+                },
+                onOpenSetting = { target ->
+                    onOpenSettingsTarget(target)
                 },
                 onLongPressAgent = { agent, bounds ->
                     if (state.hapticsEnabled) {

@@ -243,9 +243,13 @@ function getVisibleNavGroups(
 export const SettingsModal: React.FC = () => {
   const open = useUiStore((s) => s.settingsOpen);
   const active = useUiStore((s) => s.settingsSection);
+  const settingsHighlightId = useUiStore((s) => s.settingsHighlightId);
+  const settingsHighlightSeq = useUiStore((s) => s.settingsHighlightSeq);
   const openSettings = useUiStore((s) => s.openSettings);
   const closeSettings = useUiStore((s) => s.closeSettings);
+  const clearSettingsHighlight = useUiStore((s) => s.clearSettingsHighlight);
   const openWorkbenchTab = useUiStore((s) => s.openWorkbenchTab);
+  const contentPaneRef = React.useRef<HTMLDivElement>(null);
   const lang = useSessionStore((s) => s.lang);
   const activeAccount = useSessionStore((s) => s.activeAccount);
   const isDesktop = Boolean(getDesktopBridge());
@@ -260,11 +264,78 @@ export const SettingsModal: React.FC = () => {
     const normalized: SettingsAnchor = active === 'about' ? 'updates' : active;
     return visibleGroups.some((g) => g.items.some((it) => it.id === normalized));
   }, [active, visibleGroups]);
+  const effectiveActive: SettingsAnchor = isActiveVisible ? active : 'account';
 
   React.useEffect(() => {
     if (!open || isActiveVisible) return;
     openSettings('account');
   }, [open, isActiveVisible, openSettings]);
+
+  React.useEffect(() => {
+    if (!open || !settingsHighlightId) return;
+    const container = contentPaneRef.current;
+    if (!container) return;
+
+    const HIGHLIGHT_CLASSES = [
+      'ring-2',
+      'ring-[var(--rok-blue-accent)]',
+      'rounded-[14px]',
+      'rok-anchor-highlight',
+    ];
+    let disposed = false;
+    let highlightedEl: HTMLElement | null = null;
+    let clearTimer: ReturnType<typeof setTimeout> | null = null;
+    const retryTimers: Array<ReturnType<typeof setTimeout>> = [];
+
+    const escapeAttr = (val: string): string => {
+      if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
+        return CSS.escape(val);
+      }
+      return val.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+    };
+
+    const tryHighlight = (): boolean => {
+      if (disposed || highlightedEl) return Boolean(highlightedEl);
+      const selector = `[data-setting-item-id="${escapeAttr(settingsHighlightId)}"]`;
+      const target = container.querySelector<HTMLElement>(selector);
+      if (!target) return false;
+      highlightedEl = target;
+      if (typeof target.scrollIntoView === 'function') {
+        target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+      target.setAttribute('data-setting-highlighted', 'true');
+      target.classList.add(...HIGHLIGHT_CLASSES);
+      clearTimer = setTimeout(() => {
+        if (highlightedEl) {
+          highlightedEl.removeAttribute('data-setting-highlighted');
+          highlightedEl.classList.remove(...HIGHLIGHT_CLASSES);
+        }
+        clearSettingsHighlight();
+      }, 1600);
+      return true;
+    };
+
+    if (!tryHighlight()) {
+      retryTimers.push(
+        setTimeout(() => {
+          tryHighlight();
+        }, 120),
+        setTimeout(() => {
+          tryHighlight();
+        }, 350),
+      );
+    }
+
+    return () => {
+      disposed = true;
+      for (const t of retryTimers) clearTimeout(t);
+      if (clearTimer) clearTimeout(clearTimer);
+      if (highlightedEl) {
+        highlightedEl.removeAttribute('data-setting-highlighted');
+        highlightedEl.classList.remove(...HIGHLIGHT_CLASSES);
+      }
+    };
+  }, [open, effectiveActive, settingsHighlightId, settingsHighlightSeq, clearSettingsHighlight]);
 
   React.useEffect(() => {
     if (!open) return;
@@ -280,7 +351,6 @@ export const SettingsModal: React.FC = () => {
 
   if (!open) return null;
 
-  const effectiveActive: SettingsAnchor = isActiveVisible ? active : 'account';
   const currentItem = resolveNavItem(effectiveActive);
   const activeTitle = bi(currentItem.zh, currentItem.en, lang);
   const activeSubtitle =
@@ -386,7 +456,7 @@ export const SettingsModal: React.FC = () => {
             </div>
           </div>
 
-          <div className="flex-1 overflow-y-auto px-5 sm:px-7 py-5">
+          <div ref={contentPaneRef} className="flex-1 overflow-y-auto px-5 sm:px-7 py-5">
             <div key={effectiveActive} className="rok-settings-pane-in">
               {effectiveActive === 'account' && <AccountSettingsPanel />}
               {effectiveActive === 'models' && <ModelsSettingsPanel />}
@@ -397,6 +467,7 @@ export const SettingsModal: React.FC = () => {
               {effectiveActive === 'vault' && (
                 <div
                   data-testid="settings-panel-vault"
+                  data-setting-item-id="vault.secrets"
                   className="p-4 rounded-[18px] bg-[var(--rok-bg-card)] border border-[var(--rok-border)]"
                 >
                   <VaultSecretsPanel />
