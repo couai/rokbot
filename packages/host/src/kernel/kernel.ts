@@ -208,6 +208,25 @@ export async function deliverOutboundWebhook(
   return { id: deliveryId, webhookId: hook.id, statusCode, ok, latencyMs, error };
 }
 
+/** A group relay that made way for a newer turn: who is still addressed, and what it has spent. */
+interface GroupRelay {
+  wave: Array<{ speakerId: string; hop: number; addressedBy: string[] }>;
+  posts: number;
+  /** Members that posted after this entry have seen the message that addressed them. */
+  afterSeq: number;
+}
+
+interface TurnOptions {
+  hiddenPrompt?: string;
+  role?: PromptRole;
+  isOnboarding?: boolean;
+  pendingWorkKey?: string;
+  resumeAttempts?: number;
+  /** In a group: the members this turn is for, instead of those its prompt mentions. */
+  groupSpeakerIds?: string[];
+  groupRelay?: GroupRelay;
+}
+
 export interface SendPromptInput {
   agentId: string;
   userId: string;
@@ -438,6 +457,8 @@ export class AgentKernel {
   private readonly boxAttachmentMap = new Map<string, Map<string, string>>();
   private readonly boxHostDataAccessible = new Map<string, boolean>();
   private readonly backgroundWakeSkip = new Set<string>();
+  /** Turns queued per agent that have not started. */
+  private readonly waitingTurns = new Map<string, number>();
   private autoOnboardingEnabled = false;
   private readonly onboardingInFlight = new Set<string>();
   private readonly lastObservedContext = new Map<
@@ -512,7 +533,10 @@ export class AgentKernel {
           { action: 'created', itemId: stallAct.id, agentId: entry.agentId },
           { ownerUserId: conv.ownerUserId, agentId: entry.agentId },
         );
-        void this.runHiddenTurn(entry.agentId, conv.ownerUserId, notice, { role: 'parent' });
+        void this.runHiddenTurn(entry.agentId, conv.ownerUserId, notice, {
+          role: 'parent',
+          ...(entry.speakerIds ? { groupSpeakerIds: entry.speakerIds } : {}),
+        });
       },
     );
     this.compactor = new AutoCompactionController(db, bus, this.summarizer);
@@ -571,7 +595,10 @@ export class AgentKernel {
             '',
             'Pick the work back up: review the result and either continue working or report the outcome clearly to the user.',
           ].join('\n');
-          void this.runHiddenTurn(record.conversationAgentId, ownerId, wakePrompt, { role: 'parent' });
+          void this.runHiddenTurn(record.conversationAgentId, ownerId, wakePrompt, {
+            role: 'parent',
+            ...(conv.isGroup && record.parentAgentId !== conv.id ? { groupSpeakerIds: [record.parentAgentId] } : {}),
+          });
         }
       },
     });
@@ -600,7 +627,7 @@ export class AgentKernel {
         };
       });
     };
-    this.groupOrchestrator = new GroupOrchestrator(db, 4);
+    this.groupOrchestrator = new GroupOrchestrator(db);
     this.proactive = new ProactiveEngine(db);
     this.proactive.setTriggerHandler(async (agentId, userId, promptHint) => {
       await this.runHiddenTurn(agentId, userId, promptHint, { role: 'parent' });
@@ -893,28 +920,19 @@ export class AgentKernel {
           }
           return { ok: true, memberIds: nextIds };
         },
-        postToGroupFn: ({ fromAgentId, userId, groupId, message, triggerReplies, replyTo }) => {
+        postToGroupFn: ({ fromAgentId, userId, groupId, message, triggerReplies, replyTo, conversationAgentId }) => {
           const groupRec = this.db.canUserAccessAgent(userId, 'member', groupId);
           if (!groupRec || !groupRec.isGroup) {
             return { ok: false, error: `Group not found or inaccessible: ${groupId}` };
           }
           const sender = this.db.getAgentRecord(fromAgentId);
-          const entry = this.db.appendTranscriptEntry(groupId, {
-            kind: 'send-message',
-            id: `send-${uuid().slice(0, 12)}`,
-            streaming: false,
-            author: { id: fromAgentId, name: sender?.name ?? fromAgentId, kind: 'agent' },
-            ...(replyTo ? { replyTo } : {}),
-            message: { type: 'text', content: message },
-            timestampMs: Date.now(),
-          });
-          this.bus.publish(
-            'transcript',
-            { type: 'appended', agentId: groupId, entry },
-            { ownerUserId: groupRec.ownerUserId, agentId: groupId },
-          );
-          if (triggerReplies) {
-            void this.runHiddenTurn(groupId, userId, `[Message from ${sender?.name ?? fromAgentId}]: ${message}`);
+          const entry = this.appendGroupPost(groupRec, { id: fromAgentId, name: sender?.name ?? fromAgentId }, message, replyTo);
+          // During its own turn in this group, the members a post mentions are woken by that turn.
+          const inOwnTurn = conversationAgentId === groupId && this.activeAborts.has(groupId);
+          if (triggerReplies && !inOwnTurn) {
+            void this.runHiddenTurn(groupId, userId, `[Message from ${sender?.name ?? fromAgentId}]: ${message}`, {
+              groupSpeakerIds: this.groupOrchestrator.selectRepliers(groupRec, fromAgentId, message).map((m) => m.id),
+            });
           }
           return { ok: true, entryId: entry.id };
         },
@@ -1033,6 +1051,29 @@ export class AgentKernel {
     return this.turnSteer.trySteer(agentId, { text: prompt });
   }
 
+  private appendGroupPost(
+    group: AgentRecord,
+    author: { id: string; name: string },
+    content: string,
+    replyTo?: string,
+  ): TolerantTranscriptEntry {
+    const entry = this.db.appendTranscriptEntry(group.id, {
+      kind: 'send-message',
+      id: `send-${uuid().slice(0, 12)}`,
+      streaming: false,
+      author: { id: author.id, name: author.name, kind: 'agent' },
+      ...(replyTo ? { replyTo } : {}),
+      message: { type: 'text', content },
+      timestampMs: Date.now(),
+    });
+    this.bus.publish(
+      'transcript',
+      { type: 'appended', agentId: group.id, entry },
+      { ownerUserId: group.ownerUserId, agentId: group.id },
+    );
+    return entry;
+  }
+
   sendAgentMessage(params: {
     fromAgentId: string;
     userId: string;
@@ -1040,6 +1081,8 @@ export class AgentKernel {
     toAgentName?: string;
     message: string;
     dispatchTurn?: boolean;
+    /** Where the sender is working; a group when it takes its turn there. */
+    conversationAgentId?: string;
   }): {
     ok: boolean;
     error?: string;
@@ -1070,6 +1113,23 @@ export class AgentKernel {
 
     const text = params.message.trim();
     if (!text) return { ok: false, error: 'message is required' };
+
+    // Work between members of a group happens in the group, where the user can follow it: from a group
+    // turn, a message to another member is posted there as an @mention instead of to its 1:1 chat.
+    const room = params.conversationAgentId ? this.db.getAgentRecord(params.conversationAgentId) : null;
+    if (room?.isGroup && params.dispatchTurn !== false) {
+      const memberIds = this.db.getGroupMemberIds(room.id);
+      if (memberIds.includes(sender.id) && memberIds.includes(target.id)) {
+        const entry = this.appendGroupPost(room, sender, `@${target.name} ${text}`);
+        // The running group turn hands over to the members its posts mention. Without one, start it.
+        if (!this.activeAborts.has(room.id)) {
+          void this.runHiddenTurn(room.id, params.userId, `[Message from ${sender.name}]: ${text}`, {
+            groupSpeakerIds: [target.id],
+          });
+        }
+        return { ok: true, fromAgentId: sender.id, toAgentId: target.id, senderEntryId: entry.id, dispatched: true };
+      }
+    }
 
     const now = Date.now();
     const fromAgent = { id: sender.id, name: sender.name, kind: 'agent' as const };
@@ -1336,7 +1396,7 @@ export class AgentKernel {
     agentId: string,
     userId: string,
     promptText: string,
-    opts: { regeneratedFromEntryId?: string; preserveUnread?: boolean } = {},
+    opts: { regeneratedFromEntryId?: string; preserveUnread?: boolean; groupSpeakerIds?: string[] } = {},
   ): void {
     const updated = this.db.updateAgentFields(agentId, {
       isRunning: true,
@@ -1358,7 +1418,42 @@ export class AgentKernel {
       { userId, role: 'parent', resumeAttempts: 0 },
     );
     this.enqueueTurn(agentId, () =>
-      this.executeTurn(agentId, userId, promptText, opts.regeneratedFromEntryId, { pendingWorkKey: queuedWorkKey }),
+      this.executeTurn(agentId, userId, promptText, opts.regeneratedFromEntryId, {
+        pendingWorkKey: queuedWorkKey,
+        groupSpeakerIds: opts.groupSpeakerIds,
+      }),
+    );
+  }
+
+  /**
+   * One run of a routine that belongs to a group. The routine speaks in the group like a user message,
+   * so every member a relay reaches later can read the task, and the user can follow the run there.
+   */
+  runGroupRoutine(groupId: string, userId: string, promptText: string, name = 'Routine'): void {
+    const group = this.db.getAgentRecord(groupId);
+    if (!group) return;
+    const entry = this.db.appendTranscriptEntry(groupId, {
+      kind: 'message',
+      id: `routine-${uuid().slice(0, 12)}`,
+      role: 'user',
+      content: `Routine · ${name}\n\n${promptText}`,
+      isStreaming: false,
+      timestampMs: Date.now(),
+    });
+    this.bus.publish(
+      'transcript',
+      { type: 'appended', agentId: groupId, entry },
+      { ownerUserId: group.ownerUserId, agentId: groupId },
+    );
+    const pendingWorkKey = this.pendingWorkLedger.beginTurn(
+      groupId,
+      `queued-${uuid().slice(0, 12)}`,
+      promptText,
+      Date.now(),
+      { userId, role: 'automation' },
+    );
+    this.enqueueTurn(groupId, () =>
+      this.executeTurn(groupId, userId, promptText, undefined, { role: 'automation', pendingWorkKey }),
     );
   }
 
@@ -1367,7 +1462,7 @@ export class AgentKernel {
     agentId: string,
     userId: string,
     promptText: string,
-    opts: { role?: PromptRole; isOnboarding?: boolean; resumeAttempts?: number } = {},
+    opts: { role?: PromptRole; isOnboarding?: boolean; resumeAttempts?: number; groupSpeakerIds?: string[] } = {},
   ): Promise<void> {
     if (!this.db.db.open || this.pendingWorkLedger.shuttingDown) {
       if (opts.isOnboarding) this.onboardingInFlight.delete(agentId);
@@ -1396,6 +1491,7 @@ export class AgentKernel {
             userId,
             role: opts.role === 'automation' ? 'automation' : 'parent',
             resumeAttempts: opts.resumeAttempts ?? 0,
+            speakerIds: opts.groupSpeakerIds,
           },
         );
     this.enqueueTurn(agentId, () =>
@@ -1405,6 +1501,7 @@ export class AgentKernel {
         isOnboarding: opts.isOnboarding,
         pendingWorkKey: queuedWorkKey,
         resumeAttempts: opts.resumeAttempts,
+        groupSpeakerIds: opts.groupSpeakerIds,
       }),
     );
   }
@@ -1465,7 +1562,11 @@ export class AgentKernel {
   private enqueueTurn(agentId: string, fn: () => Promise<void>): void {
     const enqueuedEpoch = this.agentEpochs.get(agentId) ?? 0;
     const prev = this.queues.get(agentId) ?? Promise.resolve();
+    this.waitingTurns.set(agentId, (this.waitingTurns.get(agentId) ?? 0) + 1);
     const runIfCurrent = async () => {
+      const waiting = (this.waitingTurns.get(agentId) ?? 1) - 1;
+      if (waiting > 0) this.waitingTurns.set(agentId, waiting);
+      else this.waitingTurns.delete(agentId);
       if ((this.agentEpochs.get(agentId) ?? 0) !== enqueuedEpoch) return;
       await fn();
     };
@@ -1506,13 +1607,7 @@ export class AgentKernel {
     userId: string,
     promptText: string,
     regeneratedFromEntryId?: string,
-    turnOpts?: {
-      hiddenPrompt?: string;
-      role?: PromptRole;
-      isOnboarding?: boolean;
-      pendingWorkKey?: string;
-      resumeAttempts?: number;
-    },
+    turnOpts?: TurnOptions,
   ): Promise<void> {
     if (!this.db.db.open || this.pendingWorkLedger.shuttingDown) {
       if (turnOpts?.isOnboarding) this.onboardingInFlight.delete(agentId);
@@ -1810,6 +1905,27 @@ export class AgentKernel {
     }
   }
 
+  /** The members a group turn starts with. Empty when the ones it was meant for are gone or done. */
+  private firstGroupWave(
+    group: AgentRecord,
+    promptText: string,
+    turnOpts?: TurnOptions,
+  ): Array<{ speaker: AgentRecord; hop: number; addressedBy: string[] }> {
+    const relay = turnOpts?.groupRelay;
+    if (relay) {
+      const postedSince = new Set(this.db.listBotPostsAfterSeq(group.id, relay.afterSeq).map((post) => post.authorId));
+      return relay.wave.flatMap(({ speakerId, hop, addressedBy }) =>
+        postedSince.has(speakerId)
+          ? []
+          : this.groupOrchestrator.selectMembers(group, [speakerId]).map((speaker) => ({ speaker, hop, addressedBy })),
+      );
+    }
+    const speakers = turnOpts?.groupSpeakerIds
+      ? this.groupOrchestrator.selectMembers(group, turnOpts.groupSpeakerIds)
+      : this.groupOrchestrator.selectInitialSpeakers(group, promptText);
+    return speakers.map((speaker) => ({ speaker, hop: 1, addressedBy: [] }));
+  }
+
   private async runGroupSpeakers(
     group: AgentRecord,
     userId: string,
@@ -1817,34 +1933,66 @@ export class AgentKernel {
     requestId: string,
     signal: AbortSignal,
     regeneratedFromEntryId?: string,
-    turnOpts?: { hiddenPrompt?: string; role?: PromptRole; isOnboarding?: boolean; pendingWorkKey?: string },
+    turnOpts?: TurnOptions,
   ): Promise<Usage> {
-    const initialSpeakers = this.groupOrchestrator.selectInitialSpeakers(group, promptText);
-    if (initialSpeakers.length === 0) {
+    let currentWave = this.firstGroupWave(group, promptText, turnOpts);
+    const agg: Usage = { input: 0, output: 0, cacheRead: 0, reasoning: 0 };
+    if (currentWave.length === 0) {
+      if (turnOpts?.groupRelay || turnOpts?.groupSpeakerIds) return agg;
       return this.runBotLoop(group, group, userId, requestId, signal, true, regeneratedFromEntryId, turnOpts);
     }
 
-    let currentWave: Array<{ speaker: AgentRecord; hop: number }> = initialSpeakers.map((speaker) => ({ speaker, hop: 1 }));
-    const spokenIds = new Set<string>();
-    const agg: Usage = { input: 0, output: 0, cacheRead: 0, reasoning: 0 };
-    let totalPosts = 0;
+    let totalPosts = turnOpts?.groupRelay?.posts ?? 0;
+    let ranWave = false;
 
     while (currentWave.length > 0 && totalPosts < this.groupOrchestrator.maxPostsPerTurn) {
       if (signal.aborted) break;
-      const eligible = currentWave.filter((item) => !spokenIds.has(item.speaker.id));
-      if (eligible.length === 0) break;
-      for (const item of eligible) spokenIds.add(item.speaker.id);
+      // A relay can run for hours. Between two steps a waiting turn (a user message, usually) goes first
+      // and the relay continues behind it. Every turn runs a wave before it yields, so two cannot stall.
+      if (ranWave && this.waitingTurns.has(group.id)) {
+        this.continueGroupRelay(group.id, userId, promptText, turnOpts?.role, {
+          wave: currentWave.map(({ speaker, hop, addressedBy }) => ({ speakerId: speaker.id, hop, addressedBy })),
+          posts: totalPosts,
+          afterSeq: this.db.nextSeq(group.id) - 1,
+        });
+        return agg;
+      }
+      ranWave = true;
+      if (turnOpts?.pendingWorkKey) {
+        this.pendingWorkLedger.setTurnSpeakers(
+          turnOpts.pendingWorkKey,
+          currentWave.map((item) => item.speaker.id),
+        );
+      }
 
-      const nextWave: Array<{ speaker: AgentRecord; hop: number }> = [];
-      for (const batch of planWaveBatches(eligible)) {
+      const nextWave: typeof currentWave = [];
+      const notStarted = new Set(currentWave.map((item) => item.speaker.id));
+      for (const batch of planWaveBatches(currentWave)) {
         if (signal.aborted || totalPosts >= this.groupOrchestrator.maxPostsPerTurn) break;
         const remainingBudget = this.groupOrchestrator.maxPostsPerTurn - totalPosts;
         const sliced = batch.slice(0, remainingBudget);
-        const waveStartMs = Date.now();
+        for (const item of sliced) notStarted.delete(item.speaker.id);
+        const batchStartSeq = this.db.nextSeq(group.id) - 1;
 
-        const results = await runOrderedWave(sliced, ({ speaker }) =>
-          this.runBotLoop(group, speaker, userId, requestId, signal, true, regeneratedFromEntryId, turnOpts),
+        const results = await runOrderedWave(sliced, ({ speaker, addressedBy }) =>
+          this.runBotLoop(
+            group,
+            speaker,
+            userId,
+            requestId,
+            signal,
+            true,
+            regeneratedFromEntryId,
+            // The turn's own hidden prompt was for the members it started with.
+            addressedBy.length > 0
+              ? {
+                  ...turnOpts,
+                  hiddenPrompt: `[Group relay] ${addressedBy.join(', ')} addressed you in this group. Take your step from the latest messages above. If nothing is left for you to do, end with (no reply needed).`,
+                }
+              : turnOpts,
+          ),
         );
+        const batchPosts = this.db.listBotPostsAfterSeq(group.id, batchStartSeq);
 
         let firstWaveError: unknown;
         let anySucceededInWave = false;
@@ -1861,24 +2009,20 @@ export class AgentKernel {
           agg.cacheRead = (agg.cacheRead ?? 0) + (u.cacheRead ?? 0);
           agg.reasoning = (agg.reasoning ?? 0) + (u.reasoning ?? 0);
 
-          const latestTail = this.db.getTranscriptTail(group.id, undefined, 16).entries;
-          const latestSpeakerMsg = [...latestTail]
-            .reverse()
-            .find(
-              (e) =>
-                e.kind === 'send-message' &&
-                (e as { author?: { id?: string } }).author?.id === speaker.id &&
-                Number((e as { timestampMs?: number }).timestampMs ?? 0) >= waveStartMs - 10,
-            );
-          const replyTxt = String((latestSpeakerMsg as { message?: { content?: string } } | undefined)?.message?.content ?? '');
-          if (!replyTxt || isSilentGroupReply(replyTxt)) continue;
-          totalPosts += 1;
+          // Every post counts: a member may hand over first and add a remark after it.
+          const texts = batchPosts
+            .filter((post) => post.authorId === speaker.id && !isSilentGroupReply(post.text))
+            .map((post) => post.text);
+          if (texts.length === 0) continue;
+          totalPosts += texts.length;
 
-          const followUps = this.groupOrchestrator.extractFollowUpMentions(group, speaker.id, replyTxt, spokenIds, hop);
+          const followUps = this.groupOrchestrator.extractFollowUpMentions(group, speaker.id, texts.join('\n'), hop);
           for (const nextSpeaker of followUps) {
-            if (!nextWave.some((n) => n.speaker.id === nextSpeaker.id)) {
-              nextWave.push({ speaker: nextSpeaker, hop: hop + 1 });
-            }
+            // A member whose turn in this wave is still to come reads the message there.
+            if (notStarted.has(nextSpeaker.id)) continue;
+            const queued = nextWave.find((n) => n.speaker.id === nextSpeaker.id);
+            if (queued) queued.addressedBy.push(speaker.name);
+            else nextWave.push({ speaker: nextSpeaker, hop: hop + 1, addressedBy: [speaker.name] });
           }
         }
         if (!signal.aborted && totalPosts === 0 && !anySucceededInWave && firstWaveError !== undefined && nextWave.length === 0) {
@@ -1887,7 +2031,36 @@ export class AgentKernel {
       }
       currentWave = nextWave;
     }
+    if (currentWave.length > 0 && !signal.aborted) {
+      console.warn(
+        `[rokbot-host] group ${group.id}: ${currentWave.length} member(s) still addressed after ${totalPosts} posts; waiting for the user`,
+      );
+    }
     return agg;
+  }
+
+  /** Queue the rest of a group relay behind the turns already waiting. */
+  private continueGroupRelay(
+    groupId: string,
+    userId: string,
+    promptText: string,
+    role: PromptRole | undefined,
+    groupRelay: GroupRelay,
+  ): void {
+    const pendingWorkKey = this.pendingWorkLedger.beginTurn(
+      groupId,
+      `queued-${uuid().slice(0, 12)}`,
+      promptText,
+      Date.now(),
+      {
+        userId,
+        role: role === 'automation' ? 'automation' : 'parent',
+        speakerIds: groupRelay.wave.map((item) => item.speakerId),
+      },
+    );
+    this.enqueueTurn(groupId, () =>
+      this.executeTurn(groupId, userId, promptText, undefined, { role, pendingWorkKey, groupRelay }),
+    );
   }
 
   private extractInlineMessageAttachments(entry: Record<string, unknown>): RawAttachmentRef[] {
@@ -2502,7 +2675,7 @@ export class AgentKernel {
     signal: AbortSignal,
     isGroup: boolean,
     regeneratedFromEntryId?: string,
-    turnOpts?: { hiddenPrompt?: string; role?: PromptRole; isOnboarding?: boolean; pendingWorkKey?: string },
+    turnOpts?: TurnOptions,
   ): Promise<Usage> {
     const convId = conversation.id;
     const rawTail = this.db.getTranscriptTail(convId, undefined, 20).entries;
@@ -5010,6 +5183,7 @@ export class AgentKernel {
                 requestId: parkedBatch.requestId,
                 userId: parkedBatch.userId,
                 speakerId: parkedBatch.speakerId,
+                ...(stored?.groupRoomId ? { groupRoomId: stored.groupRoomId, groupRoomName: stored.groupRoomName } : {}),
                 ...(nextParked ? { parkedBatch: serializeParkedBatch(nextParked) } : {}),
               }),
               nextExpiresAtMs,
@@ -5070,19 +5244,33 @@ export class AgentKernel {
         { activeAgentId: params.agentId, agent: this.db.toAgentSummary(latestAgent, false) },
         { ownerUserId: latestAgent.ownerUserId, agentId: params.agentId },
       );
-      if (shouldResumeTurn && !this.activeAborts.has(params.agentId) && !this.queues.has(params.agentId)) {
+      if (shouldResumeTurn) {
         const originGroupId = stored?.groupRoomId;
         const originGroup = originGroupId ? this.db.getAgentRecord(originGroupId) : null;
         const memberRec = this.db.getAgentRecord(speakerId);
+        // The group has its own queue: a busy 1:1 chat does not hold the work back.
         if (originGroup && originGroup.isGroup && memberRec) {
           const decisionLabel = params.decision === 'deny' ? 'denied' : 'approved';
           const outClause = approvedToolSummary ? `\n\nTool output summary:\n${approvedToolSummary}` : '';
           const resumeHint = `[Group room resume after 1:1 approval] Your pending action (${realToolName ?? 'tool'}) was ${decisionLabel} by the user in your 1:1 DM.${outClause}\n\nContinue and post the outcome directly in this group chat "${originGroup.name}".`;
-          void this.runHiddenTurn(originGroup.id, userId, resumeHint, { role: 'parent' });
-        } else {
+          void this.runHiddenTurn(originGroup.id, userId, resumeHint, { role: 'parent', groupSpeakerIds: [speakerId] });
+        } else if (!this.activeAborts.has(params.agentId) && !this.queues.has(params.agentId)) {
           this.runFollowUpTurn(params.agentId, userId, '');
         }
       }
+    }
+  }
+
+  /**
+   * Continue after the user answered a form or widget. In a group only the member that asked goes on,
+   * behind whatever runs there now; a 1:1 chat that is already busy reads the answer in that turn.
+   */
+  private resumeAfterCard(agent: AgentRecord, card: TolerantTranscriptEntry, promptText: string): void {
+    const authorId = (card as { author?: { id?: string } }).author?.id;
+    if (agent.isGroup && authorId) {
+      this.runFollowUpTurn(agent.id, agent.ownerUserId, promptText, { groupSpeakerIds: [authorId] });
+    } else if (!this.activeAborts.has(agent.id) && !this.queues.has(agent.id)) {
+      this.runFollowUpTurn(agent.id, agent.ownerUserId, promptText);
     }
   }
 
@@ -5103,10 +5291,10 @@ export class AgentKernel {
     this.bus.publish('transcript', { type: 'updated', agentId, entry: updated }, { ownerUserId: agent?.ownerUserId, agentId });
     if (agent) {
       this.bus.publish('agent-upserted', { activeAgentId: agentId, agent: this.db.toAgentSummary(agent, false) }, { ownerUserId: agent.ownerUserId, agentId });
-      if (!wasDismissed && !wasResponded && !this.activeAborts.has(agentId) && !this.queues.has(agentId)) {
+      if (!wasDismissed && !wasResponded) {
         const sm = entry as { message?: { form?: Record<string, unknown>; widget?: Record<string, unknown> } };
         const card = sm.message?.form ?? sm.message?.widget ?? (sm.message as Record<string, unknown> | undefined);
-        this.runFollowUpTurn(agentId, agent.ownerUserId, formatFormSubmissionPrompt(card, values));
+        this.resumeAfterCard(agent, entry, formatFormSubmissionPrompt(card, values));
       }
     }
   }
@@ -5131,8 +5319,8 @@ export class AgentKernel {
     this.bus.publish('transcript', { type: 'updated', agentId, entry: updated }, { ownerUserId: agent?.ownerUserId, agentId });
     if (agent) {
       this.bus.publish('agent-upserted', { activeAgentId: agentId, agent: this.db.toAgentSummary(agent, false) }, { ownerUserId: agent.ownerUserId, agentId });
-      if (!wasDismissed && !wasResponded && awaitingEntryId === entryId && !this.activeAborts.has(agentId) && !this.queues.has(agentId)) {
-        this.runFollowUpTurn(agentId, agent.ownerUserId, '[User dismissed selection card]');
+      if (!wasDismissed && !wasResponded && awaitingEntryId === entryId) {
+        this.resumeAfterCard(agent, entry, '[User dismissed selection card]');
       }
     }
   }
@@ -5156,13 +5344,11 @@ export class AgentKernel {
         !wasDismissed &&
         !wasResponded &&
         value !== null &&
-        value !== undefined &&
-        !this.activeAborts.has(agentId) &&
-        !this.queues.has(agentId)
+        value !== undefined
       ) {
         const sm = entry as { message?: { widget?: Record<string, unknown>; form?: Record<string, unknown> } };
         const card = sm.message?.widget ?? sm.message?.form ?? (sm.message as Record<string, unknown> | undefined);
-        this.runFollowUpTurn(agentId, agent.ownerUserId, formatWidgetSelectionPrompt(card, value));
+        this.resumeAfterCard(agent, entry, formatWidgetSelectionPrompt(card, value));
       }
     }
   }
@@ -5185,8 +5371,8 @@ export class AgentKernel {
     this.bus.publish('transcript', { type: 'updated', agentId, entry: updated }, { ownerUserId: agent?.ownerUserId, agentId });
     if (agent) {
       this.bus.publish('agent-upserted', { activeAgentId: agentId, agent: this.db.toAgentSummary(agent, false) }, { ownerUserId: agent.ownerUserId, agentId });
-      if (!wasDismissed && !wasResponded && awaitingEntryId === entryId && !this.activeAborts.has(agentId) && !this.queues.has(agentId)) {
-        this.runFollowUpTurn(agentId, agent.ownerUserId, '[User dismissed selection card]');
+      if (!wasDismissed && !wasResponded && awaitingEntryId === entryId) {
+        this.resumeAfterCard(agent, entry, '[User dismissed selection card]');
       }
     }
   }
@@ -5446,6 +5632,7 @@ export class AgentKernel {
         title: params.prompt.slice(0, 120),
         prompt: params.prompt,
         subagentType: params.subagentType,
+        ...(conv.isGroup && params.parentAgentId !== conv.id ? { speakerIds: [params.parentAgentId] } : {}),
       });
       this.syncActiveProgress(conv.id, { publish: true });
     }

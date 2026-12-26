@@ -1666,6 +1666,23 @@ export class HostDatabase {
     return null;
   }
 
+  /** Who posted what (`send-message`) after `afterSeq`, oldest first. `text` is empty for cards and files. */
+  listBotPostsAfterSeq(agentId: string, afterSeq: number): Array<{ authorId: string | null; text: string }> {
+    const rows = this.db
+      .prepare(
+        `SELECT payload_json FROM transcript_entries
+         WHERE agent_id = ? AND seq > ? AND branched = 0 AND kind = 'send-message'
+         ORDER BY seq`,
+      )
+      .all(agentId, afterSeq) as Array<{ payload_json: string }>;
+    return rows.map((row) => {
+      const post = safeJsonParse<{ author?: { id?: unknown }; message?: { content?: unknown } }>(row.payload_json, {});
+      const authorId = post.author?.id;
+      const text = post.message?.content;
+      return { authorId: typeof authorId === 'string' ? authorId : null, text: typeof text === 'string' ? text : '' };
+    });
+  }
+
   appendTranscriptEntry(agentId: string, entry: TolerantTranscriptEntry): TolerantTranscriptEntry {
     const tx = this.db.transaction(() => {
       const seq = typeof entry.seq === 'number' && entry.seq > 0 ? entry.seq : this.nextSeq(agentId);

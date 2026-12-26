@@ -317,7 +317,7 @@ export class HostServer {
     );
     this.scheduler = new AutomationScheduler(this.db, this.bus);
     this.kernel.setScheduler(this.scheduler);
-    this.scheduler.setTriggerHandler(async (agentId, prompt) => {
+    this.scheduler.setTriggerHandler(async (agentId, prompt, automationId) => {
       const ag = this.db.getAgentRecord(agentId);
       if (!ag) return;
       const beforeSeq = this.db.nextSeq(agentId) - 1;
@@ -329,6 +329,9 @@ export class HostServer {
           prompt,
           recordHabit: false,
         });
+      } else if (ag.isGroup) {
+        const name = this.scheduler.getAutomation(agentId, automationId)?.name;
+        this.kernel.runGroupRoutine(agentId, ag.ownerUserId, prompt, name);
       } else {
         await this.kernel.runHiddenTurn(agentId, ag.ownerUserId, prompt, { role: 'automation' });
       }
@@ -624,7 +627,12 @@ export class HostServer {
     if (startScheduler) {
       recoverInterruptedRuns(this.db, this.bus, {
         ledger: this.kernel.pendingWorkLedger,
-        resumeAgent: ({ agentId, userId, prompt, role, resumeAttempts }) => {
+        resumeAgent: ({ agentId, userId, prompt, role, resumeAttempts, interruptedEntries }) => {
+          // A group resumes with the members that were working. A turn cut off before it had speakers
+          // is routed by the mentions in its prompt instead.
+          const groupSpeakerIds = interruptedEntries.some((e) => e.kind === 'turn' && !e.speakerIds)
+            ? []
+            : [...new Set(interruptedEntries.flatMap((e) => e.speakerIds ?? []))];
           const recoveredAtMs = Date.now();
           const trigger = () => {
             if (!this.db.db.open || this.kernel.pendingWorkLedger.shuttingDown) return;
@@ -640,7 +648,11 @@ export class HostServer {
             console.log(
               `[rokbot-host] Resuming interrupted work for agent ${agentId} (attempt ${resumeAttempts}/${DEFAULT_MAX_RESUME_ATTEMPTS})`,
             );
-            void this.kernel.runHiddenTurn(agentId, userId, prompt, { role, resumeAttempts });
+            void this.kernel.runHiddenTurn(agentId, userId, prompt, {
+              role,
+              resumeAttempts,
+              ...(groupSpeakerIds.length > 0 ? { groupSpeakerIds } : {}),
+            });
           };
           if (this.recoveryResumeDelayMs <= 0) {
             trigger();

@@ -29,6 +29,8 @@ export interface PendingWorkEntry {
   role?: 'parent' | 'automation' | 'subagent';
   resumeAttempts?: number;
   subagentType?: string;
+  /** In a group room: the members doing this work. A notice about it wakes them, not the whole room. */
+  speakerIds?: string[];
   status: 'running' | 'settled';
   hostBootId: string;
   markedAtMs: number;
@@ -184,7 +186,12 @@ export class PendingWorkLedger {
     workId: string,
     prompt: string,
     now = Date.now(),
-    opts: { userId?: string; role?: 'parent' | 'automation' | 'subagent'; resumeAttempts?: number } = {},
+    opts: {
+      userId?: string;
+      role?: 'parent' | 'automation' | 'subagent';
+      resumeAttempts?: number;
+      speakerIds?: string[];
+    } = {},
   ): string {
     const key = workKey(agentId, 'turn', workId);
     if (this.shuttingDown) return key;
@@ -196,6 +203,7 @@ export class PendingWorkLedger {
       prompt: clip(prompt, 1500),
       ...(opts.userId ? { userId: opts.userId } : {}),
       ...(opts.role ? { role: opts.role } : {}),
+      ...(opts.speakerIds ? { speakerIds: opts.speakerIds } : {}),
       resumeAttempts: opts.resumeAttempts ?? 0,
       status: 'running',
       hostBootId: this.bootId,
@@ -207,6 +215,14 @@ export class PendingWorkLedger {
     });
     this.flush();
     return key;
+  }
+
+  /** Note which group members are working in this turn now. */
+  setTurnSpeakers(key: string, speakerIds: string[]): void {
+    const entry = this.entries.get(key);
+    if (!entry) return;
+    this.entries.set(key, { ...entry, speakerIds });
+    this.flush();
   }
 
   updateTurnProgress(
@@ -246,7 +262,7 @@ export class PendingWorkLedger {
   armSubagent(
     agentId: string,
     workId: string,
-    meta: { title?: string; prompt?: string; subagentType?: string },
+    meta: { title?: string; prompt?: string; subagentType?: string; speakerIds?: string[] },
     now = Date.now(),
   ): void {
     const key = workKey(agentId, 'subagent', workId);
@@ -257,6 +273,7 @@ export class PendingWorkLedger {
       title: clip(meta.title ?? meta.prompt ?? workId, 200),
       ...(meta.prompt ? { prompt: clip(meta.prompt, 2000) } : {}),
       ...(meta.subagentType ? { subagentType: meta.subagentType } : {}),
+      ...(meta.speakerIds ? { speakerIds: meta.speakerIds } : {}),
       status: 'running',
       hostBootId: this.bootId,
       markedAtMs: now,

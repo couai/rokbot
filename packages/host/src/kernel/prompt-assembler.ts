@@ -247,7 +247,7 @@ const CODEX_CODING_GUIDANCE = [
 export const GROUP_CHAT_RULES_SECTION = [
   '## Group chat rules',
   '1. **Reply-first & silence discipline**: A group turn is shared with other bots and the user. Answer directly from your own persona and expertise when mentioned or selected. If another teammate already answered completely and you have nothing concrete to add, stay silent (end the turn with `(no reply needed)` — it will be suppressed cleanly).',
-  '2. Address teammates clearly with `@Name` only when delegating or handing off work; avoid gratuitous @mentions that trigger extra turns.',
+  '2. **Coordinate in this room**, where the user can follow it. To hand a step to another member, post it here with their full `@Name`; they answer on their own turn, and you get another turn when they `@Name` you back. When you finish a step you were handed, post the result here and `@Name` whoever handed it to you. An `@Name` always wakes that member, so never use one just to acknowledge, thank, or refer to someone.',
   '3. Never impersonate another teammate bot or forge `[OtherBot]:` message prefixes.',
   '4. Do not repeat points already covered by the preceding bot in the same turn unless you have a concrete addition or correction.',
   '5. **Privacy isolation**: Never leak private 1:1 user memories, credentials, or unrelated DM context into a shared group room.',
@@ -255,7 +255,8 @@ export const GROUP_CHAT_RULES_SECTION = [
   '7. Coordinate mutually exclusive actions (e.g. GUI clicks or file writes) so two bots do not overwrite each other.',
   '8. Use `group_broadcast_note` or `UpdateMemory` carefully for shared workspace facts rather than noisy back-and-forth chatter.',
   '9. Defer approval-sensitive actions to user confirmation if policy requires, tagging the requesting bot role clearly.',
-  '10. Stop passing turns once the group task is answered; respect the anti-loop hop limit (maximum 4 handoff hops per user message).',
+  '10. Keep a multi-step task moving until it is done, then report to the user without an `@Name` and stop. Handoffs per user message are limited, so do not pass turns back and forth without progress.',
+  '11. Your turns in this room have the same tools as your 1:1 chat. Do the work from here and never ask the user to continue it in your 1:1 chat; only approval cards, logins, and verification codes are handled there.',
 ].join('\n');
 
 function replaceMarkdownSection(text: string, headingRegex: RegExp, replacement: string): string {

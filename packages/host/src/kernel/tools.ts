@@ -539,7 +539,7 @@ export const KERNEL_TOOL_SPECS: ToolSpec[] = [
   {
     name: 'message_agent',
     description:
-      'Send a message to another Bot/agent (recording toAgent on sender and fromAgent on recipient) and optionally trigger a turn on the recipient.',
+      'Send a message to another Bot/agent (recording toAgent on sender and fromAgent on recipient) and optionally trigger a turn on the recipient. During a group turn, a message to another member is posted in the group as an @mention.',
     parameters: {
       type: 'object',
       properties: {
@@ -1796,6 +1796,7 @@ export type AgentMessageDispatchFn = (params: {
   toAgentName?: string;
   message: string;
   dispatchTurn?: boolean;
+  conversationAgentId?: string;
 }) => {
   ok: boolean;
   error?: string;
@@ -1926,6 +1927,7 @@ export interface ToolRunnerHooks {
     message: string;
     replyTo?: string;
     triggerReplies?: boolean;
+    conversationAgentId?: string;
   }) => { ok: boolean; entryId?: string; error?: string };
   onSkillsChanged?: (agentId: string, ownerUserId: string) => void;
   getModelSummaryLabel?: (agentId: string) => string;
@@ -3003,6 +3005,7 @@ export class ToolRunner {
         message,
         ...(typeof args.replyTo === 'string' && args.replyTo.trim() ? { replyTo: args.replyTo.trim() } : {}),
         triggerReplies: args.triggerReplies === true,
+        conversationAgentId: convId,
       });
       return { output: res, isError: !res.ok };
     }
@@ -3988,6 +3991,7 @@ export class ToolRunner {
         toAgentName,
         message,
         dispatchTurn,
+        conversationAgentId: convId,
       });
       return { output: res, isError: !res.ok };
     }
