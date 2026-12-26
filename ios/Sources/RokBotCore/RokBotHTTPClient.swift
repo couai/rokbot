@@ -1156,17 +1156,22 @@ public actor RokBotHTTPClient {
         prompt: String,
         cron: String,
         triggerType: String = "cron",
-        enabled: Bool = true
+        enabled: Bool = true,
+        timeZone: String? = nil
     ) async throws -> JSONValue {
-        try await rpc("createAgentAutomation", args: .object([
+        var automation: [String: JSONValue] = [
+            "name": .string(name),
+            "triggerType": .string(triggerType),
+            "cron": .string(triggerType == "cron" ? cron : ""),
+            "prompt": .string(prompt),
+            "enabled": .bool(enabled),
+        ]
+        if let timeZone, !timeZone.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            automation["timeZone"] = .string(timeZone)
+        }
+        return try await rpc("createAgentAutomation", args: .object([
             "id": .string(id),
-            "automation": .object([
-                "name": .string(name),
-                "triggerType": .string(triggerType),
-                "cron": .string(triggerType == "webhook" ? "" : cron),
-                "prompt": .string(prompt),
-                "enabled": .bool(enabled),
-            ]),
+            "automation": .object(automation),
         ]))
     }
 
@@ -1177,18 +1182,23 @@ public actor RokBotHTTPClient {
         prompt: String,
         cron: String,
         enabled: Bool,
-        triggerType: String = "cron"
+        triggerType: String = "cron",
+        timeZone: String? = nil
     ) async throws {
+        var automation: [String: JSONValue] = [
+            "id": .string(automationId),
+            "name": .string(name),
+            "triggerType": .string(triggerType),
+            "cron": .string(triggerType == "cron" ? cron : ""),
+            "prompt": .string(prompt),
+            "enabled": .bool(enabled),
+        ]
+        if let timeZone, !timeZone.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            automation["timeZone"] = .string(timeZone)
+        }
         _ = try await rpc("updateAgentAutomation", args: .object([
             "id": .string(id),
-            "automation": .object([
-                "id": .string(automationId),
-                "name": .string(name),
-                "triggerType": .string(triggerType),
-                "cron": .string(triggerType == "webhook" ? "" : cron),
-                "prompt": .string(prompt),
-                "enabled": .bool(enabled),
-            ]),
+            "automation": .object(automation),
         ]))
     }
 

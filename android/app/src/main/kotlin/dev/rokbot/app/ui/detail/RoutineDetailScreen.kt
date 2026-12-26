@@ -380,24 +380,43 @@ internal fun RoutineDetailScreen(
                 )
                 Spacer(Modifier.width(12.dp))
                 Column(modifier = Modifier.weight(1f)) {
+                    val triggerKey = routine.triggerType.lowercase(Locale.US)
+                    val primaryScheduleText = when (triggerKey) {
+                        "webhook" -> tr("当 Webhook 被触发时", "When webhook is triggered")
+                        "event" -> routine.triggerDescription?.takeIf { it.isNotBlank() }
+                            ?: tr("当事件触发时", "When event occurs")
+                        "manual" -> tr("仅手动触发", "Manual trigger only")
+                        else -> describeRoutineCron(routine.cron, isZh)
+                    }
                     Text(
-                        text = when (routine.triggerType.lowercase(Locale.US)) {
-                            "webhook" -> tr("当 Webhook 被触发时", "When webhook is triggered")
-                            "event" -> routine.triggerDescription?.takeIf { it.isNotBlank() }
-                                ?: tr("当事件触发时", "When event occurs")
-                            "manual" -> tr("仅手动触发", "Manual trigger only")
-                            else -> describeRoutineCron(routine.cron, isZh)
-                        },
+                        text = primaryScheduleText,
                         color = colors.textPrimary,
                         fontSize = 15.sp,
                         fontWeight = FontWeight.Medium
                     )
-                    if (!routineTz.isNullOrBlank() && routine.triggerType.equals("cron", ignoreCase = true)) {
+                    if (triggerKey == "cron" || triggerKey.isBlank()) {
+                        val nextRunAt = routine.nextRunAtMs ?: routine.nextRunAt
+                        val nextRunFull = if (routine.enabled && nextRunAt != null) {
+                            formatRoutineNextRunFull(nextRunAt, isZh, routineTz)
+                        } else {
+                            null
+                        }
+                        if (nextRunFull != null) {
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                text = tr("下次运行：$nextRunFull", "Next run: $nextRunFull"),
+                                color = colors.textSecondary,
+                                fontSize = 12.sp
+                            )
+                        }
                         Spacer(Modifier.height(2.dp))
                         Text(
-                            text = tr("时区：$routineTz", "Time zone: $routineTz"),
-                            color = colors.textSecondary,
-                            fontSize = 12.sp
+                            text = tr(
+                                "时区：${routineTz ?: "本地"} · Cron: ${routine.cron}",
+                                "Time zone: ${routineTz ?: "Local"} · Cron: ${routine.cron}"
+                            ),
+                            color = colors.textMuted,
+                            fontSize = 11.5.sp
                         )
                     }
                     if (!routine.lastStatus.isNullOrBlank()) {

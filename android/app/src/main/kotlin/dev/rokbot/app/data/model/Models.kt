@@ -928,10 +928,13 @@ data class AutomationItem(
     val prompt: String = "",
     val lastRunAt: Long? = null,
     val nextRunAt: Long? = null,
+    @SerialName("nextRunAtMs")
+    val nextRunAtMs: Long? = null,
     val lastStatus: String? = null,
     val agentId: String? = null,
     val timeZone: String? = null,
     val triggerDescription: String? = null,
+    val eventTrigger: JsonObject? = null,
     val deliveryTarget: String? = null
 )
 

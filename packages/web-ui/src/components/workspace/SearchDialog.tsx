@@ -17,7 +17,11 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import type { AgentSummary, AutomationSummary } from '@rokbot/protocol';
+import {
+  formatRoutineTriggerSummary,
+  type AgentSummary,
+  type AutomationSummary,
+} from '@rokbot/protocol';
 import { bi, formatListTime, stripMarkdownForPreview } from '@/lib/i18n';
 import { findFuzzyHighlightRanges, fuzzyScoreFields } from '@/lib/fuzzy-search';
 import { isAdminAccount, isMemberAccount } from '@/lib/permissions';
@@ -805,10 +809,17 @@ export const SearchDialog: React.FC = () => {
   const renderRoutineRow = (routine: RoutineHit) => {
     const rowIdx = runningRowIdx++;
     const isActive = rowIdx === activeIndex;
-    const isWebhook = routine.triggerType === 'webhook' || routine.schedule?.kind === 'webhook';
-    const scheduleText = isWebhook
-      ? 'Webhook'
-      : routine.schedule?.cron || routine.cron || '0 9 * * *';
+    const rawCron = routine.schedule?.cron || routine.cron || '';
+    const scheduleText = formatRoutineTriggerSummary(
+      {
+        triggerType: routine.triggerType,
+        cron: rawCron,
+        schedule: routine.schedule,
+        triggerDescription: routine.triggerDescription,
+        eventTrigger: routine.eventTrigger,
+      },
+      lang,
+    );
     return (
       <button
         key={`${routine.agentId}-${routine.id}`}
@@ -831,7 +842,10 @@ export const SearchDialog: React.FC = () => {
             <span className="text-[13.5px] font-medium truncate text-[var(--rok-text-primary)]">
               {highlightText(routine.name, query)}
             </span>
-            <span className="text-[11px] font-mono text-[#8e8e93] shrink-0">
+            <span
+              className="text-[11px] text-[#8e8e93] shrink-0 truncate max-w-[180px]"
+              title={rawCron || undefined}
+            >
               {scheduleText}
             </span>
           </div>

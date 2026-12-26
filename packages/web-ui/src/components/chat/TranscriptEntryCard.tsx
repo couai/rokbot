@@ -1,4 +1,4 @@
-import type { AgentSummary } from '@rokbot/protocol';
+import { formatCronSchedule, type AgentSummary } from '@rokbot/protocol';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
@@ -1204,8 +1204,14 @@ const RoutineSuggestionCard: React.FC<{
               {suggestion.name}
             </div>
             {suggestion.cron && (
-              <div className="text-[11px] font-mono text-[var(--rok-text-muted)]">
-                {suggestion.cron}
+              <div
+                className="text-[11px] text-[var(--rok-text-muted)] truncate"
+                title={suggestion.cron}
+                data-raw-cron={suggestion.cron}
+              >
+                {suggestion.triggerType === 'webhook'
+                  ? bi('当 Webhook 被触发时', 'When webhook is triggered', lang)
+                  : formatCronSchedule(suggestion.cron, lang)}
               </div>
             )}
           </div>
