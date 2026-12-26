@@ -152,6 +152,50 @@ struct MobileSuggestionsTimingTests {
         await vm.sendMessage()
         #expect(vm.isSuggestionsDismissed == false)
     }
+
+    @Test("ChatTranscriptLayoutRules reserves invariant floating suggestions clearance and lifts jump FAB")
+    func transcriptLayoutRulesInvariantClearance() {
+        let dockHeight: CGFloat = 76.0
+        var heights = Set<CGFloat>()
+        for hasOverlay in [false, true] {
+            for showActivity in [false, true] {
+                let h = ChatTranscriptLayoutRules.computeTranscriptTailHeight(
+                    measuredDockHeight: dockHeight,
+                    isMultiSelect: false,
+                    hasFloatingOverlay: hasOverlay,
+                    showActivityIndicator: showActivity
+                )
+                heights.insert(h)
+                #expect(
+                    h + ChatTranscriptLayoutRules.transcriptStackBottomPaddingPt
+                        == dockHeight + ChatTranscriptLayoutRules.floatingBottomClearancePt
+                )
+            }
+        }
+        #expect(heights.count == 1)
+
+        #expect(
+            ChatTranscriptLayoutRules.computeTranscriptTailHeight(
+                measuredDockHeight: dockHeight,
+                isMultiSelect: true,
+                hasFloatingOverlay: true,
+                showActivityIndicator: true
+            ) == 16.0
+        )
+
+        #expect(
+            ChatTranscriptLayoutRules.computeJumpFabBottomPadding(
+                measuredDockHeight: dockHeight,
+                hasFloatingOverlay: false
+            ) == dockHeight + 12.0
+        )
+        #expect(
+            ChatTranscriptLayoutRules.computeJumpFabBottomPadding(
+                measuredDockHeight: dockHeight,
+                hasFloatingOverlay: true
+            ) == dockHeight + ChatTranscriptLayoutRules.floatingBottomClearancePt
+        )
+    }
 }
 
 private final class LockedCounter: @unchecked Sendable {

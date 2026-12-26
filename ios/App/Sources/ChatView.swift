@@ -587,9 +587,16 @@ private struct ChatContentView: View {
                                     .id("in-transcript-activity")
                                 }
 
-                                // Tail anchor with dynamic clearance measured from the floating bottom dock
+                                // Tail anchor with invariant Desktop-parity clearance for floating suggestions strip
                                 Color.clear
-                                    .frame(height: vm.isMultiSelectMode ? 16 : max(82, measuredBottomDockHeight + 18))
+                                    .frame(
+                                        height: ChatTranscriptLayoutRules.computeTranscriptTailHeight(
+                                            measuredDockHeight: measuredBottomDockHeight,
+                                            isMultiSelect: vm.isMultiSelectMode,
+                                            hasFloatingOverlay: hasFloatingComposerOverlay,
+                                            showActivityIndicator: showInTranscriptActivity
+                                        )
+                                    )
                                     .id("transcript-tail")
                             }
                             .padding(.horizontal, 14)
@@ -749,13 +756,9 @@ private struct ChatContentView: View {
                         }
                     }
 
-                // Floating Composer Dock: transparent overlays on top, soft fade strictly behind composerBar
+                // Floating Composer Dock: soft fade strictly behind composerBar & docked banners
+                // (floating overlays sit in a sibling ZStack layer so dock height stays invariant)
                 VStack(spacing: 0) {
-                    if !vm.isMultiSelectMode {
-                        floatingComposerOverlays(palette: p)
-                            .padding(.bottom, 4)
-                    }
-
                     // Read Aloud Mini Bar (visible with Pause/Stop while loading/playing/paused)
                     if !vm.isMultiSelectMode && (vm.isLoadingTTS || vm.audioHelper.isPlayingTTS || vm.audioHelper.isTTSPaused) {
                         ReadAloudMiniBar(
@@ -850,6 +853,15 @@ private struct ChatContentView: View {
                 }
                 .zIndex(12)
 
+                // Floating Overlays (suggestions strip / mention / slash / ghost pill) decoupled
+                // from BottomDockHeightKey so toggling them never shifts transcript clearance
+                if !vm.isMultiSelectMode {
+                    floatingComposerOverlays(palette: p)
+                        .padding(.bottom, measuredBottomDockHeight + 4)
+                        .allowsHitTesting(hasFloatingComposerOverlay)
+                        .zIndex(13)
+                }
+
                 // Floating Jump-to-Bottom & New Arrivals Pill — ALWAYS above composer dock & transparent suggestions strip
                 if !vm.isMultiSelectMode && (vm.unreadBelowCount > 0 || showJumpToBottom) {
                     HStack(spacing: 8) {
@@ -895,7 +907,14 @@ private struct ChatContentView: View {
                         }
                         .buttonStyle(RokBotTactileButtonStyle())
                     }
-                    .padding(.bottom, measuredBottomDockHeight + 8)
+                    .padding(
+                        .bottom,
+                        ChatTranscriptLayoutRules.computeJumpFabBottomPadding(
+                            measuredDockHeight: measuredBottomDockHeight,
+                            hasFloatingOverlay: hasFloatingComposerOverlay
+                        )
+                    )
+                    .animation(.easeOut(duration: RokBotMotion.suggestionBarFade), value: hasFloatingComposerOverlay)
                     .transition(.scale(scale: 0.9).combined(with: .opacity))
                     .zIndex(14)
                 }
@@ -2838,6 +2857,12 @@ private struct ChatContentView: View {
         }
     }
 
+    private var hasFloatingComposerOverlay: Bool {
+        let showGhost = !effectiveGhostCompletion.isEmpty && editingEntry == nil
+        let showStrip = editingEntry == nil && shouldShowSuggestionsStrip
+        return activeMentionTrigger != nil || activeSlashQuery != nil || showGhost || showStrip
+    }
+
     private var shouldShowSuggestionsStrip: Bool {
         guard composerFocused, !suppressSuggestionsUntilRefocus, activeMentionTrigger == nil else { return false }
         if vm.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -2891,7 +2916,6 @@ private struct ChatContentView: View {
                 .padding(.trailing, 12)
             }
             .frame(height: 36)
-            .padding(.bottom, 4)
         }
     }
 

@@ -766,3 +766,33 @@ public enum RokBotAvatarCollapseMath {
         return restSize - (restSize - min(restSize, collapsedSize)) * p
     }
 }
+
+/// Desktop-parity chat transcript bottom clearance rules:
+/// permanently reserves one floating-suggestions-strip height above the composer dock
+/// so toggling suggestions never shifts the transcript, while the living Bot activity row
+/// occupies normal flow height directly above that clearance.
+public enum ChatTranscriptLayoutRules {
+    /// `36pt` floating suggestions strip + `4pt` dock gap + `8pt` breathing clearance.
+    public static let floatingBottomClearancePt: CGFloat = 48.0
+    /// Matches `LazyVStack`'s `.padding(.bottom, 12)` in `ChatView.swift`.
+    public static let transcriptStackBottomPaddingPt: CGFloat = 12.0
+
+    public static func computeTranscriptTailHeight(
+        measuredDockHeight: CGFloat,
+        isMultiSelect: Bool,
+        hasFloatingOverlay: Bool = false,
+        showActivityIndicator: Bool = false
+    ) -> CGFloat {
+        if isMultiSelect {
+            return 16.0
+        }
+        return max(92.0, measuredDockHeight + (floatingBottomClearancePt - transcriptStackBottomPaddingPt))
+    }
+
+    public static func computeJumpFabBottomPadding(
+        measuredDockHeight: CGFloat,
+        hasFloatingOverlay: Bool
+    ) -> CGFloat {
+        measuredDockHeight + (hasFloatingOverlay ? floatingBottomClearancePt : 12.0)
+    }
+}

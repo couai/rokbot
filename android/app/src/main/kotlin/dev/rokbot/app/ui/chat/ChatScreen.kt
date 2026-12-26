@@ -620,22 +620,21 @@ internal object ChatTranscriptLayoutRules {
     }
 
     /**
-     * Minimal constant breathing margin above ComposerBar when the suggestions strip floats
-     * outside document flow; recalculated solely for remaining flow-occupying elements
-     * (i.e. the constant-height Bot running/waiting footer slot).
+     * Constant bottom clearance reserved above `bottom_dock` for the floating suggestions strip
+     * (`36.dp` strip + `8.dp` breathing margin), matching Desktop's fixed `52px` transcript footer.
+     * Because this clearance is invariant, toggling suggestions causes zero layout shift in any state.
      */
-    const val FLOATING_BOTTOM_CLEARANCE_DP: Float = 8f
+    const val FLOATING_BOTTOM_CLEARANCE_DP: Float = 44f
 
     /**
-     * Permanent slot height inside LazyColumn item 0 so LivingBotActivityRow (28.dp avatar +
-     * 6.dp top spacing + 2.dp bottom margin) fades in/out without any layout shift.
-     * Also keeps the last message cleanly above the 28.dp floating suggestions strip.
+     * Normal conversation-flow height of `LivingBotActivityRow` (`28.dp` avatar + `6.dp` top +
+     * `2.dp` bottom margin) when active directly above the reserved suggestions clearance.
+     * Occupies `0.dp` when idle so the living Bot never shares or collides with the suggestions strip.
      */
     const val ACTIVITY_STATUS_SLOT_HEIGHT_DP: Float = 36f
 
-    /** Total constant bottom reservation above bottom_dock (floating clearance + Bot status slot). */
-    const val TOTAL_BOTTOM_RESERVED_DP: Float =
-        FLOATING_BOTTOM_CLEARANCE_DP + ACTIVITY_STATUS_SLOT_HEIGHT_DP
+    /** Total constant idle bottom reservation above `bottom_dock` (suggestions strip clearance only). */
+    const val TOTAL_BOTTOM_RESERVED_DP: Float = FLOATING_BOTTOM_CLEARANCE_DP
 
     fun computeExtraBottomClearanceDp(
         hasFloatingOverlay: Boolean,
@@ -646,7 +645,7 @@ internal object ChatTranscriptLayoutRules {
     fun computeActivityFooterSlotHeightDp(
         isMultiSelect: Boolean,
         showActivityIndicator: Boolean
-    ): Float = if (isMultiSelect) 0f else ACTIVITY_STATUS_SLOT_HEIGHT_DP
+    ): Float = if (!isMultiSelect && showActivityIndicator) ACTIVITY_STATUS_SLOT_HEIGHT_DP else 0f
 
     fun computeJumpFabBottomPaddingDp(
         measuredDockHeightDp: Float,
@@ -884,7 +883,6 @@ private fun ChatLivingActivityFooterSlot(
     activeToolName: String?,
     isMultiSelect: Boolean,
     isCovered: Boolean,
-    suppressForFloatingOverlay: Boolean = false,
     hapticsEnabled: Boolean,
     onVisibilityChange: (Boolean) -> Unit = {}
 ) {
@@ -937,24 +935,34 @@ private fun ChatLivingActivityFooterSlot(
         )
     }
     val showActivityIndicator = pacingOutput.visible && !isMultiSelect
-    val renderActivityIndicator = showActivityIndicator && !suppressForFloatingOverlay
+    val reducedMotion = LocalReducedMotion.current
     LaunchedEffect(showActivityIndicator) {
         onVisibilityChange(showActivityIndicator)
     }
-    val slotHeightDp = ChatTranscriptLayoutRules.computeActivityFooterSlotHeightDp(
-        isMultiSelect = isMultiSelect,
-        showActivityIndicator = showActivityIndicator
-    ).dp
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(slotHeightDp),
-        contentAlignment = Alignment.CenterStart
+    AnimatedVisibility(
+        visible = showActivityIndicator,
+        enter = if (reducedMotion) {
+            fadeIn(tween(120))
+        } else {
+            expandVertically(
+                expandFrom = Alignment.Top,
+                animationSpec = tween(180, easing = CubicBezierEasing(0.2f, 0f, 0f, 1f))
+            ) + fadeIn(tween(180))
+        },
+        exit = if (reducedMotion) {
+            fadeOut(tween(100))
+        } else {
+            shrinkVertically(
+                shrinkTowards = Alignment.Top,
+                animationSpec = tween(160, easing = CubicBezierEasing(0.4f, 0f, 1f, 1f))
+            ) + fadeOut(tween(140))
+        }
     ) {
-        androidx.compose.animation.AnimatedVisibility(
-            visible = renderActivityIndicator,
-            enter = fadeIn(tween(180)),
-            exit = fadeOut(tween(140))
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .defaultMinSize(minHeight = ChatTranscriptLayoutRules.ACTIVITY_STATUS_SLOT_HEIGHT_DP.dp),
+            contentAlignment = Alignment.CenterStart
         ) {
             LivingBotActivityRow(
                 agent = agent,
@@ -3692,7 +3700,6 @@ fun ChatScreen(
                                                 activeToolName = activeToolName,
                                                 isMultiSelect = isMultiSelect,
                                                 isCovered = isActivityCovered,
-                                                suppressForFloatingOverlay = composerFloatingOverlayState.hasVisibleOverlay,
                                                 hapticsEnabled = homeState.hapticsEnabled,
                                                 onVisibilityChange = { vis ->
                                                     hasBottomActivityIndicator = vis
