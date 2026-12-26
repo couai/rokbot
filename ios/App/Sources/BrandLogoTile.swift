@@ -5,6 +5,168 @@ public func resolveModelBrandKey(name: String, baseUrl: String = "", extra: Stri
     HostModelPickerCore.resolveModelBrandKey(name: name, baseUrl: baseUrl, extra: extra)
 }
 
+private let officialBrandKeys: Set<String> = [
+    "ai302", "aihubmix", "anthropic", "azure", "baiducloud", "bailian",
+    "bedrock", "cerebras", "claude", "cloudflare", "cohere", "cursor",
+    "deepseek", "doubao", "fireworks", "gemini", "geminicli", "github",
+    "githubcopilot", "google", "grok", "groq", "huggingface", "hunyuan",
+    "kimi", "llamacpp", "lmstudio", "minimax", "mistral", "modelscope",
+    "moonshot", "newapi", "nvidia", "ollama", "openai", "openrouter",
+    "perplexity", "qwen", "replicate", "siliconflow", "stepfun", "together",
+    "vertexai", "vllm", "volcengine", "wenxin", "xai", "yi", "zhipu",
+]
+
+private let monochromeBrandKeys: Set<String> = [
+    "openrouter", "openai", "anthropic", "githubcopilot", "github", "cursor",
+    "grok", "xai", "moonshot", "kimi", "stepfun", "yi", "groq", "cerebras",
+    "ollama", "lmstudio", "llamacpp", "replicate",
+]
+
+private let connectorTileOverrideKeys: Set<String> = ["github", "cloudflare"]
+
+internal func resolveOfficialBrandAsset(brandKey: String) -> (assetName: String, isMonochrome: Bool)? {
+    let raw = brandKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        .lowercased()
+        .replacingOccurrences(of: "_", with: "-")
+        .replacingOccurrences(of: " ", with: "-")
+    let canonical: String = {
+        switch raw {
+        case "codex", "openai-codex": return "openai"
+        case "anthropic-claude": return "claude"
+        case "google-gemini": return "gemini"
+        case "gemini-cli": return "geminicli"
+        case "github-copilot": return "githubcopilot"
+        case "qwen-portal": return "qwen"
+        case "llama-cpp": return "llamacpp"
+        case "lm-studio": return "lmstudio"
+        case "vertex-ai": return "vertexai"
+        case "baidu-cloud": return "baiducloud"
+        case "new-api": return "newapi"
+        case "302-ai", "302ai": return "ai302"
+        case "hugging-face": return "huggingface"
+        default: return raw
+        }
+    }()
+    guard officialBrandKeys.contains(canonical) else { return nil }
+    return ("brand-\(canonical)", monochromeBrandKeys.contains(canonical))
+}
+
+/// Official vendor vector icon synced from Web/Host @lobehub/icons into Assets.xcassets.
+public struct ModelBrandIcon: View {
+    public let brandKey: String
+    public var fallbackLabel: String = ""
+    public var size: CGFloat = 28
+    public var framed: Bool = true
+    public var isProviderFallback: Bool = false
+    public var tintOverride: Color? = nil
+
+    @Environment(\.colorScheme) private var scheme
+
+    public init(
+        brandKey: String,
+        fallbackLabel: String = "",
+        size: CGFloat = 28,
+        framed: Bool = true,
+        isProviderFallback: Bool = false,
+        tintOverride: Color? = nil
+    ) {
+        self.brandKey = brandKey
+        self.fallbackLabel = fallbackLabel
+        self.size = size
+        self.framed = framed
+        self.isProviderFallback = isProviderFallback
+        self.tintOverride = tintOverride
+    }
+
+    public var body: some View {
+        let p = RokBotPalette.forScheme(scheme)
+        let asset = resolveOfficialBrandAsset(brandKey: brandKey)
+        let corner = size * 0.27
+
+        if !framed {
+            if let asset {
+                if asset.isMonochrome {
+                    Image(asset.assetName)
+                        .renderingMode(.template)
+                        .resizable()
+                        .scaledToFit()
+                        .foregroundStyle(tintOverride ?? p.textPrimary)
+                        .frame(width: size, height: size)
+                } else {
+                    Image(asset.assetName)
+                        .renderingMode(.original)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: size, height: size)
+                }
+            } else if isProviderFallback {
+                Image(systemName: "server.rack")
+                    .font(.system(size: size * 0.82, weight: .medium))
+                    .foregroundStyle(tintOverride ?? p.textSecondary)
+                    .frame(width: size, height: size)
+            } else {
+                let ch = String((fallbackLabel.isEmpty ? brandKey : fallbackLabel).trimmingCharacters(in: .whitespaces).prefix(1)).uppercased()
+                RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
+                    .fill(p.bgSurface2)
+                    .frame(width: size, height: size)
+                    .overlay(
+                        Text(ch.isEmpty ? "M" : ch)
+                            .font(.system(size: max(8, size * 0.54), weight: .bold))
+                            .foregroundStyle(tintOverride ?? p.textSecondary)
+                    )
+            }
+        } else if let asset {
+            let tileBg = scheme == .dark ? Color(rokHex: "#252529") : Color.white
+            let strokeColor = scheme == .dark ? Color.white.opacity(0.11) : Color.black.opacity(0.08)
+            ZStack {
+                RoundedRectangle(cornerRadius: corner, style: .continuous)
+                    .fill(tileBg)
+                if asset.isMonochrome {
+                    Image(asset.assetName)
+                        .renderingMode(.template)
+                        .resizable()
+                        .scaledToFit()
+                        .foregroundStyle(tintOverride ?? p.textPrimary)
+                        .frame(width: size * 0.62, height: size * 0.62)
+                } else {
+                    Image(asset.assetName)
+                        .renderingMode(.original)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: size * 0.62, height: size * 0.62)
+                }
+            }
+            .frame(width: size, height: size)
+            .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: corner, style: .continuous)
+                    .stroke(strokeColor, lineWidth: 0.75)
+            )
+        } else {
+            ZStack {
+                RoundedRectangle(cornerRadius: corner, style: .continuous)
+                    .fill(p.bgSurface2)
+                if isProviderFallback {
+                    Image(systemName: "server.rack")
+                        .font(.system(size: size * 0.44, weight: .medium))
+                        .foregroundStyle(tintOverride ?? p.textSecondary)
+                } else {
+                    let ch = String((fallbackLabel.isEmpty ? brandKey : fallbackLabel).trimmingCharacters(in: .whitespaces).prefix(1)).uppercased()
+                    Text(ch.isEmpty ? "M" : ch)
+                        .font(.system(size: max(9, size * 0.44), weight: .bold))
+                        .foregroundStyle(tintOverride ?? p.textSecondary)
+                }
+            }
+            .frame(width: size, height: size)
+            .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: corner, style: .continuous)
+                    .stroke(p.border.opacity(0.7), lineWidth: 0.75)
+            )
+        }
+    }
+}
+
 /// Full-color official squircle brand logo tile matching Android ConnectorBrandTile & Web ConnectorIconTile.
 public struct BrandLogoTile: View {
     public let id: String
@@ -29,7 +191,9 @@ public struct BrandLogoTile: View {
     public var body: some View {
         let key = normalizedKey
         let corner = size * 0.27
-        if compactNeutral && (key == "custom-oauth" || key == "demo") {
+        if !connectorTileOverrideKeys.contains(key), resolveOfficialBrandAsset(brandKey: key) != nil {
+            ModelBrandIcon(brandKey: key, fallbackLabel: name, size: size, framed: true)
+        } else if compactNeutral && (key == "custom-oauth" || key == "demo") {
             let initial = String((name.isEmpty ? "C" : name).trimmingCharacters(in: .whitespaces).prefix(1)).uppercased()
             RoundedRectangle(cornerRadius: corner, style: .continuous)
                 .fill(Color.secondary.opacity(0.14))

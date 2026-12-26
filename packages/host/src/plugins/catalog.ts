@@ -453,6 +453,15 @@ export const BUILTIN_PLUGIN_CATALOG: PluginManifest[] = [
         },
       },
     ],
+    deepLinks: [
+      {
+        pathPrefix: '/plugins/agy-remote',
+        openMode: 'workbench',
+        workbenchTabId: 'agy-remote',
+        title: { zh: 'Antigravity 远程', en: 'Antigravity Remote' },
+        icon: 'monitor',
+      },
+    ],
     ui: {
       workbenchTabs: [
         {

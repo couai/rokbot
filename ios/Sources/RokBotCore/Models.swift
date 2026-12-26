@@ -152,6 +152,7 @@ public struct AgentSummary: Sendable, Hashable, Identifiable, Codable {
     public var lastEntryAttachmentCount: Int
     public var lastEntryAttachmentKind: String?
     public var lastMessagePreview: String?
+    public var lastMessagePreviewSource: String?
     public var lastMessageAuthorId: String?
     public var hasUnread: Bool
     public var unreadCount: Int
@@ -197,6 +198,7 @@ public struct AgentSummary: Sendable, Hashable, Identifiable, Codable {
         self.lastEntryAttachmentCount = 0
         self.lastEntryAttachmentKind = nil
         self.lastMessagePreview = nil
+        self.lastMessagePreviewSource = nil
         self.lastMessageAuthorId = nil
         self.hasUnread = hasUnread
         self.unreadCount = unreadCount
@@ -248,6 +250,7 @@ public struct AgentSummary: Sendable, Hashable, Identifiable, Codable {
             }
         }
         lastMessagePreview = json["lastMessagePreview"]?.string
+        lastMessagePreviewSource = json["lastMessagePreviewSource"]?.string
         lastMessageAuthorId = json["lastMessageAuthorId"]?.string
         hasUnread = json["hasUnread"]?.bool ?? false
         unreadCount = json["unreadCount"]?.int ?? 0

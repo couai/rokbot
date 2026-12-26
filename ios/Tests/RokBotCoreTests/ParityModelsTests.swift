@@ -142,6 +142,72 @@ struct ParityModelsTests {
         #expect((updated?.lastViewedAt ?? 0) >= 2500)
     }
 
+    @Test("HomeArrangement suppresses unread dots for running/pending and user-authored messages")
+    func homeArrangementUnreadDotAndUserAuthorRules() {
+        let runningUnread = AgentSummary(id: "r1", name: "Running", isRunning: true, hasUnread: true, unreadCount: 2)
+        #expect(HomeArrangement.groupFor(runningUnread) == .running)
+        #expect(HomeArrangement.shouldShowUnreadDot(runningUnread) == false)
+
+        let pendingUnread = AgentSummary(
+            id: "p1",
+            name: "Pending",
+            hasUnread: true,
+            unreadCount: 1,
+            pendingAction: PendingAction(kind: .question, since: 100, entryId: nil)
+        )
+        #expect(HomeArrangement.groupFor(pendingUnread) == .pending)
+        #expect(HomeArrangement.shouldShowUnreadDot(pendingUnread) == false)
+
+        let genuineUnread = AgentSummary(id: "u1", name: "Unread", hasUnread: true, unreadCount: 1)
+        #expect(HomeArrangement.groupFor(genuineUnread) == .unread)
+        #expect(HomeArrangement.shouldShowUnreadDot(genuineUnread) == true)
+
+        var userDirect = AgentSummary(id: "d1", name: "Direct", lastMessageAt: 2000, lastViewedAt: 1000)
+        userDirect.lastMessageAuthorId = "user"
+        #expect(HomeArrangement.groupFor(userDirect) == .read)
+        #expect(HomeArrangement.shouldShowUnreadDot(userDirect) == false)
+
+        var userGroup = AgentSummary(id: "g1", name: "Group", lastMessageAt: 2000, lastViewedAt: 1000, isGroup: true)
+        userGroup.lastMessagePreviewSource = "user"
+        #expect(HomeArrangement.groupFor(userGroup) == .read)
+        #expect(HomeArrangement.shouldShowUnreadDot(userGroup) == false)
+    }
+
+    @Test("HomeViewModel read watermarks prevent stale host snapshots from resurrecting unread dots")
+    @MainActor
+    func homeViewModelWatermarkSanitization() async throws {
+        let http = RokBotHTTPClient()
+        let store = try PersistenceStore()
+        let vm = HomeViewModel(http: http, store: store)
+
+        let initial = AgentSummary(id: "bot-w1", name: "Bot W1", hasUnread: true, unreadCount: 2, lastMessageAt: 1000, lastViewedAt: 500)
+        await vm.applyFreshData(agents: [initial], settings: HostSettings())
+        vm.setActiveChatAgentId("bot-w1", nowMs: 2000)
+        #expect(vm.agent(for: "bot-w1")?.hasUnread == false)
+
+        // While active, even a newer message stays read
+        let activeIncoming = AgentSummary(id: "bot-w1", name: "Bot W1", hasUnread: true, unreadCount: 1, lastMessageAt: 2500, lastViewedAt: 500)
+        vm.upsertAgent(activeIncoming)
+        #expect(vm.agent(for: "bot-w1")?.hasUnread == false)
+        #expect(vm.agent(for: "bot-w1")?.unreadCount == 0)
+
+        // Close chat and verify stale snapshot behind watermark stays read
+        vm.setActiveChatAgentId(nil, nowMs: 3000)
+        let staleBehind = AgentSummary(id: "bot-w1", name: "Bot W1", hasUnread: true, unreadCount: 3, lastMessageAt: 2500, lastViewedAt: 500)
+        vm.replaceRoster([staleBehind])
+        #expect(vm.agent(for: "bot-w1")?.hasUnread == false)
+        #expect(vm.agent(for: "bot-w1")?.unreadCount == 0)
+
+        await vm.applyFreshData(agents: [staleBehind], settings: HostSettings())
+        #expect(vm.agent(for: "bot-w1")?.hasUnread == false)
+
+        // Strictly newer message after watermark is allowed to mark unread
+        let strictlyNewer = AgentSummary(id: "bot-w1", name: "Bot W1", hasUnread: true, unreadCount: 1, lastMessageAt: 4000, lastViewedAt: 500)
+        vm.upsertAgent(strictlyNewer)
+        #expect(vm.agent(for: "bot-w1")?.hasUnread == true)
+        #expect(vm.agent(for: "bot-w1")?.unreadCount == 1)
+    }
+
     @Test("VoiceCallEngine cycles audio route and initializes 18-slot RMS history")
     @MainActor
     func voiceCallEngineRouteAndRMS() {

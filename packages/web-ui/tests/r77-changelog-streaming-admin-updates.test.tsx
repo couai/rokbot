@@ -1,6 +1,6 @@
 import { describe, expect, it, vi, beforeEach } from 'vitest';
 import React from 'react';
-import { render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { BUILTIN_CHANGELOG, filterChangelogForPlatform, filterBulletsForPlatform } from '@/lib/changelog';
 import { evaluateBotActivity } from '@/components/chat/BotActivityRow';
 import { UpdatesAboutSettingsPanel } from '@/components/settings/SettingsPanelsB';
@@ -104,9 +104,9 @@ describe('R77: platform-scoped changelog, streamingReplies default OFF, and admi
     });
     const { unmount } = render(React.createElement(UpdatesAboutSettingsPanel));
     await waitFor(() => expect(screen.getByTestId('admin-remote-update-center')).toBeTruthy());
-    expect(screen.getByTestId('admin-apply-host-update-btn')).toBeTruthy();
-    expect(screen.getByTestId('admin-apply-web-update-btn')).toBeTruthy();
-    expect(screen.getByTestId('admin-apply-computer-update-pc-1')).toBeTruthy();
+    expect((screen.getByTestId('admin-apply-host-update-btn') as HTMLButtonElement).disabled).toBe(false);
+    expect((screen.getByTestId('admin-apply-web-update-btn') as HTMLButtonElement).disabled).toBe(false);
+    expect((screen.getByTestId('admin-apply-computer-update-pc-1') as HTMLButtonElement).disabled).toBe(false);
     unmount();
 
     useSessionStore.setState({
@@ -114,6 +114,128 @@ describe('R77: platform-scoped changelog, streamingReplies default OFF, and admi
     });
     render(React.createElement(UpdatesAboutSettingsPanel));
     expect(screen.queryByTestId('admin-remote-update-center')).toBeNull();
+  });
+
+  it('disables and greys out Host, Web UI, and desktop update buttons whenever no newer update is available or an update is in progress', async () => {
+    vi.spyOn(api, 'getHostStatus').mockResolvedValue({ hostVersion: '0.1.23-native' } as any);
+    vi.spyOn(api, 'getUpdatesManifest').mockResolvedValue(null);
+    vi.spyOn(api, 'getUpdatesConfig').mockResolvedValue({
+      ok: true,
+      canEdit: true,
+      config: {
+        enabled: true,
+        upstreamBaseUrl: 'https://updates.rokbot.cosfoc.com',
+        track: 'stable',
+        autoCheckEnabled: true,
+        autoCheckIntervalMinutes: 30,
+        autoPushEnabled: true,
+        allowProxyDownload: true,
+        platformUrls: {},
+        updatedAt: '',
+      },
+      status: {
+        enabled: true,
+        upstreamBaseUrl: 'https://updates.rokbot.cosfoc.com',
+        track: 'stable',
+        lastSyncedAt: null,
+        platforms: {} as any,
+      },
+    });
+    vi.spyOn(api, 'getUpdatesOverview').mockResolvedValue({
+      ok: true,
+      canEdit: true,
+      host: { currentVersion: '0.1.23', fullVersion: '0.1.23-native', latestVersion: '0.1.23', updateAvailable: false, releaseNotes: null, downloadUrl: null, publishedAt: null },
+      web: { currentVersion: '0.1.30', latestVersion: '0.1.30', updateAvailable: false, releaseNotes: null, downloadUrl: null, publishedAt: null },
+      computers: [
+        {
+          id: 'pc-up-to-date',
+          label: 'Already Current',
+          platform: 'win32',
+          normalizedPlatform: 'win',
+          online: true,
+          connected: true,
+          appVersion: '0.1.30',
+          updateChannel: 'update',
+          updateState: 'up_to_date',
+          updateProgress: 0,
+          latestVersion: '0.1.30',
+          updateAvailable: false,
+          updateError: null,
+          updateUpdatedAtMs: null,
+        },
+        {
+          id: 'pc-available',
+          label: 'Gary-Thinkbook',
+          platform: 'win32',
+          normalizedPlatform: 'win',
+          online: true,
+          connected: true,
+          appVersion: '0.1.28',
+          updateChannel: 'update',
+          updateState: 'available',
+          updateProgress: 0,
+          latestVersion: '0.1.30',
+          updateAvailable: true,
+          updateError: null,
+          updateUpdatedAtMs: null,
+        },
+        {
+          id: 'pc-downloading',
+          label: 'Linux Box',
+          platform: 'linux',
+          normalizedPlatform: 'linux',
+          online: true,
+          connected: true,
+          appVersion: '0.1.25',
+          updateChannel: 'update',
+          updateState: 'downloading',
+          updateProgress: 42,
+          latestVersion: '0.1.30',
+          updateAvailable: true,
+          updateError: null,
+          updateUpdatedAtMs: null,
+        },
+      ],
+      config: {} as any,
+      status: { enabled: true, upstreamBaseUrl: '', track: 'stable', lastSyncedAt: null, platforms: {} as any },
+    });
+
+    const applyHostSpy = vi.spyOn(api, 'applyHostUpdate').mockResolvedValue({ ok: true, version: '0.1.23' } as any);
+    const applyWebSpy = vi.spyOn(api, 'applyWebUpdate').mockResolvedValue({ ok: true, version: '0.1.30' } as any);
+    const applyComputerSpy = vi.spyOn(api, 'applyComputerUpdate').mockResolvedValue({ ok: true } as any);
+
+    useSessionStore.setState({
+      activeAccount: { id: 'acc-1', gatewayUrl: 'http://127.0.0.1:18990', username: 'u', role: 'admin' } as any,
+    });
+
+    render(React.createElement(UpdatesAboutSettingsPanel));
+    await waitFor(() => expect(screen.getByTestId('admin-remote-update-center')).toBeTruthy());
+
+    const hostBtn = screen.getByTestId('admin-apply-host-update-btn') as HTMLButtonElement;
+    const webBtn = screen.getByTestId('admin-apply-web-update-btn') as HTMLButtonElement;
+    const upToDatePcBtn = screen.getByTestId('admin-apply-computer-update-pc-up-to-date') as HTMLButtonElement;
+    const availablePcBtn = screen.getByTestId('admin-apply-computer-update-pc-available') as HTMLButtonElement;
+    const downloadingPcBtn = screen.getByTestId('admin-apply-computer-update-pc-downloading') as HTMLButtonElement;
+
+    expect(hostBtn.disabled).toBe(true);
+    expect(hostBtn.className).toContain('cursor-not-allowed');
+    expect(webBtn.disabled).toBe(true);
+    expect(webBtn.className).toContain('cursor-not-allowed');
+    expect(upToDatePcBtn.disabled).toBe(true);
+    expect(upToDatePcBtn.className).toContain('cursor-not-allowed');
+    expect(downloadingPcBtn.disabled).toBe(true);
+    expect(downloadingPcBtn.className).toContain('cursor-not-allowed');
+
+    expect(availablePcBtn.disabled).toBe(false);
+    expect(availablePcBtn.className).toContain('cursor-pointer');
+
+    fireEvent.click(hostBtn);
+    fireEvent.click(webBtn);
+    fireEvent.click(upToDatePcBtn);
+    fireEvent.click(downloadingPcBtn);
+    expect(applyHostSpy).not.toHaveBeenCalled();
+    expect(applyWebSpy).not.toHaveBeenCalled();
+    expect(applyComputerSpy).not.toHaveBeenCalled();
   });
 
   it('renders Usage Statistics filters with custom RokBotSelect and zero native <select> elements', async () => {

@@ -34,35 +34,79 @@ import kotlin.math.abs
 private val DEEPSEEK_DS_REGEX = Regex("(?:^|[^a-z0-9])ds(?:$|[^a-z0-9])")
 private val OPENAI_O_SERIES_REGEX = Regex("(?:^|[^a-z0-9])o[134]-")
 
+private val AGGREGATOR_BRAND_KEYS = setOf(
+    "openrouter",
+    "siliconflow",
+    "newapi",
+    "ai302",
+    "aihubmix",
+    "together",
+    "fireworks",
+    "bedrock",
+    "vertexai",
+    "azure",
+    "cloudflare",
+    "huggingface",
+    "modelscope"
+)
+
+private val CONNECTOR_TILE_OVERRIDE_KEYS = setOf("github", "cloudflare")
+
 fun resolveModelBrandKey(name: String, baseUrl: String = "", extra: String = ""): String {
     val nameExtra = "$name $extra".lowercase()
     val url = baseUrl.lowercase()
     val hay = "$nameExtra $url"
     return when {
-        "copilot" in hay || "githubcopilot" in hay -> "github-copilot"
+        "copilot" in hay || "githubcopilot" in hay -> "githubcopilot"
         "github" in hay -> "github"
-        "gemini" in hay || "aistudio" in hay || "antigravity" in hay || "google" in hay -> "google"
-        "claude" in hay || "sonnet" in hay || "opus" in hay || "haiku" in hay || "anthropic" in hay -> "anthropic"
+        "geminicli" in hay || "gemini cli" in hay -> "geminicli"
+        "gemini" in hay || "aistudio" in hay || "antigravity" in hay -> "gemini"
+        "vertex" in hay -> "vertexai"
+        "google" in hay -> "google"
+        "claude" in hay || "sonnet" in hay || "opus" in hay || "haiku" in hay -> "claude"
+        "anthropic" in hay -> "anthropic"
         "deepseek" in hay || DEEPSEEK_DS_REGEX.containsMatchIn(nameExtra) -> "deepseek"
-        "bailian" in hay || "dashscope" in hay || "qwen" in hay || "qwq" in hay || "tongyi" in hay -> "qwen"
-        "volcengine" in hay || "doubao" in hay || "ark.cn-" in hay -> "doubao"
-        "hunyuan" in hay || "tencent" in hay || "混元" in hay -> "hunyuan"
-        "wenxin" in hay || "ernie" in hay || "qianfan" in hay || "baidu" in hay -> "wenxin"
-        "stepfun" in hay || "阶跃" in hay -> "stepfun"
-        "lingyi" in hay || "01.ai" in hay || nameExtra.trim() == "yi" -> "yi"
-        "modelscope" in hay || "魔搭" in hay -> "modelscope"
-        "mistral" in hay || "codestral" in hay -> "mistral"
-        "xai" in hay || "grok" in hay -> "xai"
-        "openrouter" in hay -> "openrouter"
-        "groq" in hay -> "groq"
-        "ollama" in hay || "11434" in hay -> "ollama"
-        "moonshot" in hay || "kimi" in hay -> "moonshot"
-        "zhipu" in hay || "glm" in hay || "bigmodel" in hay -> "zhipu"
+        "bailian" in hay || "dashscope" in hay || "百炼" in hay -> "bailian"
+        "qwen" in hay || "qwq" in hay || "tongyi" in hay || "通义" in hay -> "qwen"
+        "volcengine" in hay || "ark.cn-" in hay || "火山" in hay -> "volcengine"
+        "doubao" in hay || "豆包" in hay -> "doubao"
+        "silicon" in hay || "硅基" in hay -> "siliconflow"
+        "zhipu" in hay || "bigmodel" in hay || "glm" in hay || "智谱" in hay -> "zhipu"
+        "kimi" in hay -> "kimi"
+        "moonshot" in hay || "月之暗面" in hay -> "moonshot"
         "minimax" in hay -> "minimax"
-        "silicon" in hay -> "siliconflow"
-        "lm studio" in hay || "lmstudio" in hay || "1234" in hay -> "lmstudio"
+        "stepfun" in hay || "阶跃" in hay -> "stepfun"
+        "hunyuan" in hay || "混元" in hay || "tencent" in hay -> "hunyuan"
+        "wenxin" in hay || "ernie" in hay || "文心" in hay -> "wenxin"
+        "qianfan" in hay || "baidu" in hay || "百度" in hay -> "baiducloud"
+        "lingyi" in hay || "01.ai" in hay || "零一" in hay || nameExtra.trim() == "yi" -> "yi"
+        "modelscope" in hay || "魔搭" in hay -> "modelscope"
+        "grok" in hay -> "grok"
+        "xai" in hay || "api.x.ai" in hay -> "xai"
+        "groq" in hay -> "groq"
+        "openrouter" in hay -> "openrouter"
+        "mistral" in hay || "codestral" in hay -> "mistral"
+        "together" in hay -> "together"
+        "fireworks" in hay -> "fireworks"
+        "perplexity" in hay -> "perplexity"
+        "nvidia" in hay -> "nvidia"
+        "cerebras" in hay -> "cerebras"
+        "azure" in hay -> "azure"
+        "bedrock" in hay -> "bedrock"
+        "huggingface" in hay || "hugging face" in hay -> "huggingface"
+        "302.ai" in hay || "ai302" in hay -> "ai302"
+        "aihubmix" in hay -> "aihubmix"
+        "newapi" in hay || "oneapi" in hay -> "newapi"
+        "ollama" in hay || "11434" in hay -> "ollama"
+        "lmstudio" in hay || "lm studio" in hay || "1234" in hay -> "lmstudio"
+        "vllm" in hay -> "vllm"
+        "llamacpp" in hay || "llama.cpp" in hay -> "llamacpp"
+        "cloudflare" in hay -> "cloudflare"
+        "cohere" in hay -> "cohere"
+        "cursor" in hay -> "cursor"
+        "replicate" in hay -> "replicate"
         "openai" in nameExtra || "api.openai.com" in url || "chatgpt" in hay || "codex" in hay ||
-            "gpt" in hay || OPENAI_O_SERIES_REGEX.containsMatchIn(nameExtra) -> "openai"
+            "gpt-" in hay || "gpt" in hay || OPENAI_O_SERIES_REGEX.containsMatchIn(nameExtra) -> "openai"
         "demo" in hay -> "demo"
         else -> "custom-oauth"
     }
@@ -72,12 +116,15 @@ fun resolveProfileBrandKey(
     model: String,
     profileName: String = "",
     providerName: String = "",
-    providerBaseUrl: String = ""
+    providerBaseUrl: String = "",
+    oauthProviderId: String = ""
 ): String {
-    val provKey = resolveModelBrandKey(providerName, providerBaseUrl)
-    if (provKey != "custom-oauth") return provKey
-    val modelKey = resolveModelBrandKey(model, extra = profileName)
-    return if (modelKey != "custom-oauth") modelKey else provKey
+    val provKey = resolveModelBrandKey(providerName, providerBaseUrl, oauthProviderId)
+    if (provKey == "custom-oauth" || provKey in AGGREGATOR_BRAND_KEYS) {
+        val modelKey = resolveModelBrandKey(model, extra = profileName)
+        if (modelKey != "custom-oauth") return modelKey
+    }
+    return provKey
 }
 
 /**
@@ -97,6 +144,17 @@ fun ConnectorBrandTile(
     val colors = RokBotPalette
     val key = id.trim().lowercase().replace('_', '-').replace(' ', '-')
     val cornerRadius = size * 0.27f
+
+    if (key !in CONNECTOR_TILE_OVERRIDE_KEYS && resolveOfficialBrandAsset(key) != null) {
+        ModelBrandIcon(
+            brandKey = key,
+            fallbackLabel = name,
+            size = size,
+            framed = true,
+            modifier = modifier
+        )
+        return
+    }
 
     if (compactNeutral && (key == "custom-oauth" || key == "demo")) {
         val ch = (name.ifBlank { "C" }.trim().firstOrNull() ?: 'C').uppercaseChar()

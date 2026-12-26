@@ -43,6 +43,7 @@ interface PendingHttpEntry {
   chunks: Buffer[];
   streaming: boolean;
   res?: ServerResponse;
+  onChunk?: (chunk: Buffer) => void;
   onResponseStart?: (status: number, headers: Record<string, string | string[]>) => void;
   resetTimer?: () => void;
   resolve: () => void;
@@ -70,7 +71,10 @@ export interface AgyTunnelHttpOptions {
   headers: Record<string, string | string[] | undefined>;
   body?: Buffer;
   timeoutMs?: number;
+  signal?: AbortSignal;
   streamTo?: ServerResponse;
+  onResponse?: (status: number, headers: Record<string, string | string[]>) => void;
+  onChunk?: (chunk: Buffer) => void;
   sanitizeStreamHeaders?: (status: number, headers: Record<string, string | string[]>) => Record<string, string | string[]>;
   rewriteResponse?: (status: number, headers: Record<string, string | string[]>, body: Buffer) => {
     headers: Record<string, string | string[]>;
@@ -94,10 +98,21 @@ export function isTailcatLink(raw: string | null | undefined): boolean {
   return /^tailcat:\/\/connect\/tc[A-Za-z0-9_-]{30,16384}(?:\?port=\d{1,5})?$/i.test(s);
 }
 
+export interface AgyTunnelTaskDoneInfo {
+  id?: string;
+  conversationId?: string;
+  title?: string;
+  elapsedSec?: number;
+  projectId?: string;
+  projectName?: string;
+  workspace?: string;
+}
+
 export class AgyTunnelHub {
   private readonly wss = new WebSocketServer({ noServer: true, maxPayload: 32 * 1024 * 1024 });
   private readonly sessions = new Map<string, AgyTunnelSession>();
-  private onTaskDoneCallback?: (userId: string, machineId: string, info: { id?: string; title?: string; elapsedSec?: number }) => void;
+  private onTaskDoneCallback?: (userId: string, machineId: string, info: AgyTunnelTaskDoneInfo) => void;
+  private onSessionConnectCallback?: (session: AgyTunnelSession) => void;
   private getRelayConfig?: () => AgyTailcatRelayConfig;
 
   setRelayConfigProvider(fn: () => AgyTailcatRelayConfig): void {
@@ -105,9 +120,13 @@ export class AgyTunnelHub {
   }
 
   setTaskDoneHandler(
-    cb: (userId: string, machineId: string, info: { id?: string; title?: string; elapsedSec?: number }) => void,
+    cb: (userId: string, machineId: string, info: AgyTunnelTaskDoneInfo) => void,
   ): void {
     this.onTaskDoneCallback = cb;
+  }
+
+  setSessionConnectHandler(cb: (session: AgyTunnelSession) => void): void {
+    this.onSessionConnectCallback = cb;
   }
 
   private sessionKey(userId: string, machineId: string): string {
@@ -216,6 +235,7 @@ export class AgyTunnelHub {
       ...(tailcatRelay ? { tailcatRelay } : {}),
       ...(tailcatDerpMapUrl ? { tailcatDerpMapUrl } : {}),
     });
+    this.onSessionConnectCallback?.(session);
   }
 
   private teardownSession(key: string, session: AgyTunnelSession): void {
@@ -265,8 +285,12 @@ export class AgyTunnelHub {
     if (type === 'task_done') {
       this.onTaskDoneCallback?.(session.info.userId, session.info.machineId, {
         id: typeof msg.id === 'string' ? msg.id : undefined,
+        conversationId: typeof msg.conversationId === 'string' ? msg.conversationId : undefined,
         title: typeof msg.title === 'string' ? msg.title : undefined,
         elapsedSec: typeof msg.elapsedSec === 'number' ? msg.elapsedSec : undefined,
+        projectId: typeof msg.projectId === 'string' ? msg.projectId : undefined,
+        projectName: typeof msg.projectName === 'string' ? msg.projectName : undefined,
+        workspace: typeof msg.workspace === 'string' ? msg.workspace : undefined,
       });
       return;
     }
@@ -289,7 +313,9 @@ export class AgyTunnelHub {
       entry.resetTimer?.();
       const chunk = typeof msg.data === 'string' ? Buffer.from(msg.data, 'base64') : Buffer.alloc(0);
       if (chunk.length === 0) return;
-      if (entry.streaming && entry.res && !entry.res.destroyed) {
+      if (entry.onChunk) {
+        entry.onChunk(chunk);
+      } else if (entry.streaming && entry.res && !entry.res.destroyed) {
         entry.res.write(chunk);
       } else {
         entry.chunks.push(chunk);
@@ -360,6 +386,16 @@ export class AgyTunnelHub {
     }
   }
 
+  listSessions(userId?: string): AgyTunnelSession[] {
+    const out: AgyTunnelSession[] = [];
+    for (const s of this.sessions.values()) {
+      if (s.ws.readyState !== s.ws.OPEN) continue;
+      if (userId && s.info.userId !== userId) continue;
+      out.push(s);
+    }
+    return out.sort((a, b) => Number(b.info.hubOnline) - Number(a.info.hubOnline) || b.info.lastHeartbeatMs - a.info.lastHeartbeatMs);
+  }
+
   listMachines(userId?: string): AgyTunnelMachineInfo[] {
     const out: AgyTunnelMachineInfo[] = [];
     for (const s of this.sessions.values()) {
@@ -391,9 +427,10 @@ export class AgyTunnelHub {
     reqPath: string,
     bodyObj?: Record<string, unknown>,
     timeoutMs = 5_000,
+    extraHeaders?: Record<string, string>,
   ): Promise<{ status: number; data: Record<string, unknown> }> {
     const payload = bodyObj ? Buffer.from(JSON.stringify(bodyObj), 'utf8') : undefined;
-    const headers: Record<string, string> = { accept: 'application/json' };
+    const headers: Record<string, string> = { accept: 'application/json', ...(extraHeaders ?? {}) };
     if (payload) {
       headers['content-type'] = 'application/json';
       headers['content-length'] = String(payload.length);
@@ -441,12 +478,14 @@ export class AgyTunnelHub {
         chunks: buffered,
         streaming: false,
         res: opts.streamTo,
+        onChunk: opts.onChunk,
         resetTimer: () => {
           armTimer();
         },
         onResponseStart: (status, headers) => {
           capturedStatus = status;
           capturedHeaders = headers;
+          opts.onResponse?.(status, headers);
           if (opts.streamTo && opts.shouldStream?.(status, headers)) {
             entry.streaming = true;
             streamed = true;
@@ -468,6 +507,12 @@ export class AgyTunnelHub {
       for (const [k, v] of Object.entries(opts.headers)) {
         if (v !== undefined) cleanHeaders[k.toLowerCase()] = v;
       }
+      if (opts.signal?.aborted) {
+        clearTimeout(entry.timer);
+        session.pendingHttp.delete(reqId);
+        resolve();
+        return;
+      }
       const sent = sendJsonFrame(session.ws, {
         type: 'http_req',
         reqId,
@@ -481,6 +526,18 @@ export class AgyTunnelHub {
         session.pendingHttp.delete(reqId);
         reject(new Error('Failed to send request over AGY desktop tunnel'));
         return;
+      }
+
+      if (opts.signal) {
+        const onAbort = () => {
+          if (session.pendingHttp.has(reqId)) {
+            clearTimeout(entry.timer);
+            session.pendingHttp.delete(reqId);
+            sendJsonFrame(session.ws, { type: 'http_abort', reqId });
+            resolve();
+          }
+        };
+        opts.signal.addEventListener('abort', onAbort, { once: true });
       }
 
       if (opts.streamTo) {

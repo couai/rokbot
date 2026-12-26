@@ -717,9 +717,15 @@ public final class ChatViewModel {
     }
 
     public func onDisappear() {
+        let shouldSyncRead = explicitManualUnreadEntryId == nil
+        let closingWatermark = max(Date().timeIntervalSince1970 * 1000, entries.map(\.timestampMs).max() ?? 0)
         pendingJumpEntryId = nil
         pendingJumpAgentId = nil
         explicitManualUnreadEntryId = nil
+        if shouldSyncRead {
+            session.home.markAgentReadLocally(id: agentId, nowMs: closingWatermark)
+            session.syncActiveChatReadDebounced(agentId: agentId, force: true)
+        }
         flushDraftSaveSync()
         flushTailSaveNow()
         session.clearChatListeners()
@@ -2306,6 +2312,12 @@ public final class ChatViewModel {
         } else {
             entries.append(entry)
             isNewVisibleEntry = TranscriptNormaliser.isVisibleInChat(entry) && entry.role != "user" && entry.kind != "user-attachment"
+        }
+
+        if isNewVisibleEntry && explicitManualUnreadEntryId == nil {
+            let wm = max(Date().timeIntervalSince1970 * 1000, entry.timestampMs)
+            session.home.markAgentReadLocally(id: agentId, nowMs: wm)
+            session.syncActiveChatReadDebounced(agentId: agentId)
         }
 
         if isNewVisibleEntry && !isReaderPinnedToBottom {

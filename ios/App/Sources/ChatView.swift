@@ -236,6 +236,7 @@ private struct ChatContentView: View {
     @State private var holdOverlayEndedNonce: Int = 0
     @State private var composerTextFieldWidth: CGFloat = 240
     @State private var composerCaretOffset: Int = 0
+    @State private var composerHasMarkedText: Bool = false
     @State private var composerMeasuredHeight: CGFloat = 36
     @State private var isComposerExpanded: Bool = false
     @State private var activeApprovalDetail: NormalisedApproval? = nil
@@ -332,7 +333,8 @@ private struct ChatContentView: View {
     }
 
     private var effectiveGhostCompletion: String {
-        vm.ghostCompletion ?? ""
+        guard !composerHasMarkedText else { return "" }
+        return vm.ghostCompletion ?? ""
     }
 
     private enum TranscriptRenderItem: Identifiable {
@@ -503,7 +505,7 @@ private struct ChatContentView: View {
                         ScrollView {
                             LazyVStack(spacing: 0) {
                                 if !vm.isMultiSelectMode {
-                                    Color.clear.frame(height: 68)
+                                    Color.clear.frame(height: 74)
                                 }
                                 if !vm.windowReachesBoundary, vm.nextBeforeSeq != nil {
                                     HStack {
@@ -587,7 +589,7 @@ private struct ChatContentView: View {
 
                                 // Tail anchor with dynamic clearance measured from the floating bottom dock
                                 Color.clear
-                                    .frame(height: vm.isMultiSelectMode ? 16 : max(78, measuredBottomDockHeight + 12))
+                                    .frame(height: vm.isMultiSelectMode ? 16 : max(82, measuredBottomDockHeight + 18))
                                     .id("transcript-tail")
                             }
                             .padding(.horizontal, 14)
@@ -721,6 +723,11 @@ private struct ChatContentView: View {
                             }
                         }
                         .onChange(of: showInTranscriptActivity) { _, _ in
+                            if isPinnedToBottom && !showFindBar && highlightedEntryId == nil {
+                                proxy.scrollTo("transcript-tail", anchor: .bottom)
+                            }
+                        }
+                        .onChange(of: measuredBottomDockHeight) { _, _ in
                             if isPinnedToBottom && !showFindBar && highlightedEntryId == nil {
                                 proxy.scrollTo("transcript-tail", anchor: .bottom)
                             }
@@ -913,23 +920,22 @@ private struct ChatContentView: View {
 
                 if !vm.isMultiSelectMode {
                     VStack(spacing: 0) {
-                        ZStack(alignment: .top) {
-                            LinearGradient(
-                                gradient: Gradient(stops: [
-                                    .init(color: p.bgPaper.opacity(0.88), location: 0.0),
-                                    .init(color: p.bgPaper.opacity(0.52), location: 0.42),
-                                    .init(color: p.bgPaper.opacity(0.14), location: 0.78),
-                                    .init(color: p.bgPaper.opacity(0.0), location: 1.0)
-                                ]),
-                                startPoint: .top,
-                                endPoint: .bottom
+                        chatHeader(palette: p)
+                            .padding(.bottom, 12)
+                            .background(
+                                LinearGradient(
+                                    gradient: Gradient(stops: [
+                                        .init(color: p.bgPaper.opacity(0.98), location: 0.0),
+                                        .init(color: p.bgPaper.opacity(0.92), location: 0.56),
+                                        .init(color: p.bgPaper.opacity(0.56), location: 0.80),
+                                        .init(color: p.bgPaper.opacity(0.0), location: 1.0)
+                                    ]),
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                )
+                                .ignoresSafeArea(edges: .top)
+                                .allowsHitTesting(false)
                             )
-                            .frame(height: 88)
-                            .ignoresSafeArea(edges: .top)
-                            .allowsHitTesting(false)
-
-                            chatHeader(palette: p)
-                        }
 
                         if let nudge = session.activeVoiceCallNudge,
                            !(session.voiceCall.isCallActive && (session.voiceCallAgentId == nudge.agentId || session.voiceCall.activeAgentId == nudge.agentId || (nudge.callId != nil && session.voiceCall.activeCallId == nudge.callId))) {
@@ -2076,7 +2082,7 @@ private struct ChatContentView: View {
 
     private func chatHeader(palette p: RokBotPalette) -> some View {
         let controlH: CGFloat = 46
-        return HStack(spacing: 10) {
+        return HStack(spacing: 8) {
             // Back pill with unread badge count (46pt frosted glass matching Android ChatTopBar)
             Button {
                 RokBotHaptics.lightClick()
@@ -2103,48 +2109,52 @@ private struct ChatContentView: View {
             .buttonStyle(RokBotTactileButtonStyle())
             .accessibilityLabel(L10n.t("返回", "Back"))
 
-            Button {
-                onOpenDetail(agentId)
-            } label: {
-                HStack(spacing: 8) {
-                    if let agent {
-                        AgentAvatarView(
-                            agent: agent,
-                            members: session.home.memberAvatars(for: agent),
-                            size: 32,
-                            showRunningDot: isAgentActiveRunning,
-                            globalStyle: session.globalAvatarStyle,
-                            http: session.http,
-                            livingState: headerBotLivingState
-                        )
-                    }
-                    VStack(alignment: .leading, spacing: 0) {
-                        Text(agent?.name ?? agentId)
-                            .font(.system(size: 17, weight: .semibold))
-                            .foregroundStyle(p.textPrimary)
-                            .lineLimit(1)
-                        if let agent, agent.isGroup {
-                            let count = max(agent.memberIds.count, session.home.groupMembers(for: agent).count)
-                            Text(L10n.t("\(count) 位成员", "\(count) members"))
-                                .font(.system(size: 11))
-                                .foregroundStyle(p.textSecondary)
+            Spacer(minLength: 4)
+
+            HStack(spacing: 8) {
+                Button {
+                    onOpenDetail(agentId)
+                } label: {
+                    HStack(spacing: 8) {
+                        if let agent {
+                            AgentAvatarView(
+                                agent: agent,
+                                members: session.home.memberAvatars(for: agent),
+                                size: 32,
+                                showRunningDot: isAgentActiveRunning,
+                                globalStyle: session.globalAvatarStyle,
+                                http: session.http,
+                                livingState: headerBotLivingState
+                            )
+                        }
+                        VStack(alignment: .leading, spacing: 0) {
+                            Text(agent?.name ?? agentId)
+                                .font(.system(size: 17, weight: .semibold))
+                                .foregroundStyle(p.textPrimary)
                                 .lineLimit(1)
+                            if let agent, agent.isGroup {
+                                let count = max(agent.memberIds.count, session.home.groupMembers(for: agent).count)
+                                Text(L10n.t("\(count) 位成员", "\(count) members"))
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(p.textSecondary)
+                                    .lineLimit(1)
+                            }
                         }
                     }
+                    .padding(.leading, 7)
+                    .padding(.trailing, 16)
+                    .frame(height: controlH)
+                    .rokBotGlassPill(in: Capsule(), palette: p, scheme: scheme)
                 }
-                .padding(.leading, 7)
-                .padding(.trailing, 16)
-                .frame(height: controlH)
-                .rokBotGlassPill(in: Capsule(), palette: p, scheme: scheme)
-            }
-            .buttonStyle(RokBotTactileButtonStyle())
+                .buttonStyle(RokBotTactileButtonStyle())
 
-            if shouldShowTaskCapsule {
-                taskProgressCapsuleButton(palette: p)
-                    .transition(.scale(scale: 0.92).combined(with: .opacity))
+                if shouldShowTaskCapsule {
+                    taskProgressCapsuleButton(palette: p)
+                        .transition(.scale(scale: 0.92).combined(with: .opacity))
+                }
             }
 
-            Spacer(minLength: 2)
+            Spacer(minLength: 4)
 
             PluginSlotRenderer(
                 slot: PluginSlotLocation.chatHeaderActions,
@@ -3298,7 +3308,7 @@ private struct ChatContentView: View {
                     let showExpandToggle = isComposerExpanded || composerMeasuredHeight >= 76 || vm.composerText.filter({ $0 == "\n" }).count >= 3
                     ZStack(alignment: .topTrailing) {
                         ZStack(alignment: .leading) {
-                            if vm.composerText.isEmpty {
+                            if vm.composerText.isEmpty && !composerHasMarkedText {
                                 Text(placeholderText)
                                     .font(.system(size: 17))
                                     .foregroundStyle(p.textMuted.opacity(0.75))
@@ -3311,6 +3321,7 @@ private struct ChatContentView: View {
                             MentionAwareComposerTextView(
                                 text: $vm.composerText,
                                 caretUTF16Offset: $composerCaretOffset,
+                                hasMarkedText: $composerHasMarkedText,
                                 isFocused: $composerFocused,
                                 measuredHeight: $composerMeasuredHeight,
                                 maxVisibleLines: isComposerExpanded ? 10 : 4,
@@ -4259,6 +4270,7 @@ private struct DictationPillBar: View {
 private struct MentionAwareComposerTextView: UIViewRepresentable {
     @Binding var text: String
     @Binding var caretUTF16Offset: Int
+    @Binding var hasMarkedText: Bool
     @Binding var isFocused: Bool
     @Binding var measuredHeight: CGFloat
     let maxVisibleLines: Int
@@ -4292,6 +4304,13 @@ private struct MentionAwareComposerTextView: UIViewRepresentable {
         uiView.onTabAcceptGhost = onTabAcceptGhost
         uiView.tintColor = accentColor
 
+        if uiView.markedTextRange == nil && hasMarkedText {
+            DispatchQueue.main.async {
+                if uiView.markedTextRange == nil && hasMarkedText {
+                    hasMarkedText = false
+                }
+            }
+        }
         if uiView.markedTextRange == nil && (uiView.text != text || context.coordinator.lastMaxVisibleLines != maxVisibleLines) {
             let desiredLoc = max(0, min(caretUTF16Offset, text.utf16.count))
             if uiView.text != text {
@@ -4418,13 +4437,20 @@ private struct MentionAwareComposerTextView: UIViewRepresentable {
         }
 
         func textViewDidEndEditing(_ textView: UITextView) {
+            if parent.hasMarkedText {
+                parent.hasMarkedText = false
+            }
             if parent.isFocused {
                 parent.isFocused = false
             }
         }
 
         func textViewDidChange(_ textView: UITextView) {
-            guard textView.markedTextRange == nil else {
+            let composing = textView.markedTextRange != nil
+            if parent.hasMarkedText != composing {
+                parent.hasMarkedText = composing
+            }
+            guard !composing else {
                 parent.caretUTF16Offset = textView.selectedRange.location
                 parent.recomputeHeight(textView)
                 return
@@ -4439,6 +4465,12 @@ private struct MentionAwareComposerTextView: UIViewRepresentable {
         }
 
         func textViewDidChangeSelection(_ textView: UITextView) {
+            let composing = textView.markedTextRange != nil
+            if parent.hasMarkedText != composing {
+                DispatchQueue.main.async {
+                    self.parent.hasMarkedText = composing
+                }
+            }
             let loc = textView.selectedRange.location
             if parent.caretUTF16Offset != loc {
                 DispatchQueue.main.async {

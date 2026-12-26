@@ -2809,7 +2809,7 @@ export const ADMIN_UI_PAGES_OPS_JS = `
         '<button type="button" class="btn btn-sm" id="saveTenantSettingsBtn">' + t('保存', 'Save') + '</button>' +
         '</div>' +
         '<div class="grid-2">' +
-        '<div class="field-group"><label class="field-label">' + t('默认时区 (IANA)', 'Default Timezone') + '</label><input class="input" id="tsTimeZone" value="' + esc(ts.timeZone || 'UTC') + '" placeholder="Asia/Shanghai / UTC" /></div>' +
+        '<div class="field-group"><label class="field-label">' + t('默认时区 (IANA)', 'Default Timezone') + '</label><input class="input" id="tsTimeZone" value="' + esc(ts.userTimeZone || ts.timeZone || 'Asia/Shanghai') + '" placeholder="Asia/Shanghai / UTC" /></div>' +
         '<div class="field-group"><label class="field-label">' + t('本地工具权限策略', 'Local Tool Permission') + '</label><select class="select" id="tsLocalToolPerm">' +
         '<option value="ask"' + ((ts.localToolPermission || 'ask') === 'ask' ? ' selected' : '') + '>' + t('每次询问 (ask)', 'Ask (ask)') + '</option>' +
         '<option value="always"' + (ts.localToolPermission === 'always' ? ' selected' : '') + '>' + t('始终允许 (always)', 'Always (always)') + '</option>' +
@@ -3072,8 +3072,10 @@ export const ADMIN_UI_PAGES_OPS_JS = `
 
     var saveTsBtn = document.getElementById('saveTenantSettingsBtn');
     if (saveTsBtn) saveTsBtn.onclick = async function () {
+      var tzVal = (document.getElementById('tsTimeZone').value || 'Asia/Shanghai').trim();
       var patch = {
-        timeZone: (document.getElementById('tsTimeZone').value || 'UTC').trim(),
+        userTimeZone: tzVal,
+        timeZone: tzVal,
         localToolPermission: document.getElementById('tsLocalToolPerm').value,
         notifications: {
           isEnabled: Boolean(document.getElementById('tsNotifEnabled').checked),

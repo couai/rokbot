@@ -23,12 +23,66 @@ final class HostModelPickerCoreTests: XCTestCase {
         )
         XCTAssertEqual(
             HostModelPickerCore.resolveProfileBrandKey(model: "auto/grok-4.7", profileName: "grok4.7", providerName: "默认服务"),
+            "grok"
+        )
+        XCTAssertEqual(
+            HostModelPickerCore.resolveModelBrandKey(name: "xAI", baseUrl: "https://api.x.ai/v1"),
             "xai"
+        )
+        XCTAssertEqual(
+            HostModelPickerCore.resolveModelBrandKey(name: "claude-sonnet-4"),
+            "claude"
+        )
+        XCTAssertEqual(
+            HostModelPickerCore.resolveModelBrandKey(name: "Anthropic Direct"),
+            "anthropic"
+        )
+        XCTAssertEqual(
+            HostModelPickerCore.resolveModelBrandKey(name: "gemini-2.5-pro"),
+            "gemini"
+        )
+        XCTAssertEqual(
+            HostModelPickerCore.resolveModelBrandKey(name: "Google AI"),
+            "google"
+        )
+        XCTAssertEqual(
+            HostModelPickerCore.resolveModelBrandKey(name: "kimi-k2"),
+            "kimi"
+        )
+        XCTAssertEqual(
+            HostModelPickerCore.resolveModelBrandKey(name: "Moonshot AI"),
+            "moonshot"
+        )
+        XCTAssertEqual(
+            HostModelPickerCore.resolveModelBrandKey(name: "阿里云百炼", baseUrl: "https://dashscope.aliyuncs.com"),
+            "bailian"
+        )
+        XCTAssertEqual(
+            HostModelPickerCore.resolveModelBrandKey(name: "qwen3-coder-plus"),
+            "qwen"
         )
         XCTAssertEqual(
             HostModelPickerCore.resolveProfileBrandKey(model: "tencent/hy4.1-flash", profileName: "Tencent", providerName: "默认服务"),
             "hunyuan"
         )
+        XCTAssertEqual(
+            HostModelPickerCore.resolveProfileBrandKey(model: "deepseek/deepseek-r1", profileName: "R1", providerName: "OpenRouter"),
+            "deepseek"
+        )
+        XCTAssertEqual(
+            HostModelPickerCore.resolveProfileBrandKey(model: "custom/unknown-model", profileName: "Unknown", providerName: "OpenRouter"),
+            "openrouter"
+        )
+    }
+
+    func testProviderGroupExpansionRules() {
+        XCTAssertFalse(HostModelPickerCore.isProviderGroupExpanded(providerId: "prov-def", expandedProviderIds: [], scope: .all, searchQuery: ""))
+        XCTAssertTrue(HostModelPickerCore.isProviderGroupExpanded(providerId: "prov-def", expandedProviderIds: ["prov-def"], scope: .all, searchQuery: ""))
+        XCTAssertFalse(HostModelPickerCore.isProviderGroupExpanded(providerId: "prov-qwen", expandedProviderIds: ["prov-def"], scope: .all, searchQuery: ""))
+        XCTAssertTrue(HostModelPickerCore.isProviderGroupExpanded(providerId: "prov-def", expandedProviderIds: [], scope: .all, searchQuery: "deepseek"))
+        XCTAssertTrue(HostModelPickerCore.isProviderGroupExpanded(providerId: "prov-def", expandedProviderIds: [], scope: .favorites, searchQuery: ""))
+        XCTAssertTrue(HostModelPickerCore.isProviderGroupExpanded(providerId: "prov-qwen", expandedProviderIds: [], scope: .provider("prov-qwen"), searchQuery: ""))
+        XCTAssertFalse(HostModelPickerCore.isProviderGroupExpanded(providerId: "prov-def", expandedProviderIds: [], scope: .provider("prov-qwen"), searchQuery: ""))
     }
 
     func testFavoritesAndScopeFiltering() {

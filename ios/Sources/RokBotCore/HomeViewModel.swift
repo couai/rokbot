@@ -10,6 +10,9 @@ public final class HomeViewModel {
 
     public private(set) var agents: [AgentSummary] = []
     private var agentsById: [String: AgentSummary] = [:]
+    private var localReadWatermarks: [String: Double] = [:]
+    private var explicitlyUnreadAgentIds: Set<String> = []
+    public private(set) var activeChatAgentId: String? = nil
     public private(set) var settings: HostSettings = HostSettings()
     private var arrangementRevision: Int = 0
     @ObservationIgnored private var cachedGroups: [HomeSectionGroup] = []
@@ -126,6 +129,9 @@ public final class HomeViewModel {
         arrangementRevision &+= 1
         draftsByAgentId = [:]
         mainAgentId = nil
+        localReadWatermarks = [:]
+        explicitlyUnreadAgentIds = []
+        activeChatAgentId = nil
         collapseState = SectionCollapseState()
         collapsedSectionIds = []
         unreadFilter = .all
@@ -206,15 +212,17 @@ public final class HomeViewModel {
             resolvedMain = agents.first(where: { $0.isMain })?.id
         }
         self.mainAgentId = resolvedMain
+        let normalizedAgents: [AgentSummary]
         if serverMain != nil || localRaw != nil {
-            self.agents = agents.map { ag in
+            normalizedAgents = agents.map { ag in
                 var copy = ag
                 copy.isMainAgentFlag = (resolvedMain != nil && ag.id == resolvedMain)
                 return copy
             }
         } else {
-            self.agents = agents
+            normalizedAgents = agents
         }
+        self.agents = normalizedAgents.map { sanitizeReadState($0) }
         rebuildAgentsIndex()
         self.settings = settings
         self.collapsedSectionIds = Set(settings.collapsedSectionIds.map(Self.canonicalSectionKey))
@@ -226,21 +234,22 @@ public final class HomeViewModel {
     }
 
     public func replaceRoster(_ newAgents: [AgentSummary]) {
-        agents = newAgents
+        agents = newAgents.map { sanitizeReadState($0) }
         rebuildAgentsIndex()
         rebuildGroups()
     }
 
     public func upsertAgent(_ agent: AgentSummary) {
-        if let existing = agentsById[agent.id], existing == agent {
+        let cleaned = sanitizeReadState(agent)
+        if let existing = agentsById[cleaned.id], existing == cleaned {
             return
         }
-        if let idx = agents.firstIndex(where: { $0.id == agent.id }) {
-            agents[idx] = agent
+        if let idx = agents.firstIndex(where: { $0.id == cleaned.id }) {
+            agents[idx] = cleaned
         } else {
-            agents.append(agent)
+            agents.append(cleaned)
         }
-        agentsById[agent.id] = agent
+        agentsById[cleaned.id] = cleaned
         rebuildGroups()
     }
 
@@ -498,11 +507,53 @@ public final class HomeViewModel {
         rebuildGroups()
     }
 
+    public func isExplicitlyUnread(_ agentId: String) -> Bool {
+        explicitlyUnreadAgentIds.contains(agentId)
+    }
+
+    public func sanitizeReadState(_ agent: AgentSummary, nowMs: Double = Date().timeIntervalSince1970 * 1000) -> AgentSummary {
+        if explicitlyUnreadAgentIds.contains(agent.id) {
+            return agent
+        }
+        if agent.id == activeChatAgentId {
+            var copy = agent
+            copy.hasUnread = false
+            copy.unreadCount = 0
+            copy.lastViewedAt = max(copy.lastViewedAt, copy.lastMessageAt ?? 0, nowMs)
+            return copy
+        }
+        if let wm = localReadWatermarks[agent.id], (agent.lastMessageAt ?? 0) <= wm {
+            var copy = agent
+            copy.hasUnread = false
+            copy.unreadCount = 0
+            copy.lastViewedAt = max(copy.lastViewedAt, wm)
+            return copy
+        }
+        return agent
+    }
+
+    public func setActiveChatAgentId(_ agentId: String?, nowMs: Double = Date().timeIntervalSince1970 * 1000) {
+        if let prevId = activeChatAgentId, !prevId.isEmpty, prevId != agentId, !explicitlyUnreadAgentIds.contains(prevId) {
+            let wm = max(nowMs, agentsById[prevId]?.lastMessageAt ?? 0)
+            localReadWatermarks[prevId] = max(localReadWatermarks[prevId] ?? 0, wm)
+            markAgentReadLocally(id: prevId, nowMs: wm)
+        }
+        activeChatAgentId = agentId
+        if let agentId, !agentId.isEmpty {
+            explicitlyUnreadAgentIds.remove(agentId)
+            let wm = max(nowMs, agentsById[agentId]?.lastMessageAt ?? 0)
+            markAgentReadLocally(id: agentId, nowMs: wm)
+        }
+    }
+
     public func markAgentReadLocally(id agentId: String, nowMs: Double = Date().timeIntervalSince1970 * 1000) {
+        explicitlyUnreadAgentIds.remove(agentId)
+        let wm = max(localReadWatermarks[agentId] ?? 0, nowMs, agentsById[agentId]?.lastMessageAt ?? 0)
+        localReadWatermarks[agentId] = wm
         guard let idx = agents.firstIndex(where: { $0.id == agentId }) else { return }
         agents[idx].hasUnread = false
         agents[idx].unreadCount = 0
-        agents[idx].lastViewedAt = max(agents[idx].lastViewedAt, nowMs)
+        agents[idx].lastViewedAt = max(agents[idx].lastViewedAt, wm)
         agentsById[agentId] = agents[idx]
         rebuildGroups()
     }
@@ -510,16 +561,22 @@ public final class HomeViewModel {
     public func toggleReadState(_ agent: AgentSummary) async throws {
         let group = HomeArrangement.groupFor(agent)
         if group == .unread || agent.hasUnread || agent.unreadCount > 0 {
+            let now = Date().timeIntervalSince1970 * 1000
+            explicitlyUnreadAgentIds.remove(agent.id)
+            let wm = max(now, agent.lastMessageAt ?? 0)
+            localReadWatermarks[agent.id] = max(localReadWatermarks[agent.id] ?? 0, wm)
             try await http.markAgentRead(id: agent.id)
             try? await http.markAgentViewed(id: agent.id)
             if let idx = agents.firstIndex(where: { $0.id == agent.id }) {
                 agents[idx].hasUnread = false
                 agents[idx].unreadCount = 0
-                agents[idx].lastViewedAt = Date().timeIntervalSince1970 * 1000
+                agents[idx].lastViewedAt = max(agents[idx].lastViewedAt, wm)
                 agentsById[agent.id] = agents[idx]
                 rebuildGroups()
             }
         } else {
+            explicitlyUnreadAgentIds.insert(agent.id)
+            localReadWatermarks.removeValue(forKey: agent.id)
             try await http.setAgentUnread(id: agent.id, unread: true)
             if let idx = agents.firstIndex(where: { $0.id == agent.id }) {
                 agents[idx].hasUnread = true
@@ -533,11 +590,14 @@ public final class HomeViewModel {
     public func markAllAgentsRead() async throws {
         try await http.markAllAgentsRead()
         let now = Date().timeIntervalSince1970 * 1000
+        explicitlyUnreadAgentIds.removeAll()
         for idx in agents.indices {
+            let wm = max(now, agents[idx].lastMessageAt ?? 0)
+            localReadWatermarks[agents[idx].id] = max(localReadWatermarks[agents[idx].id] ?? 0, wm)
             if agents[idx].hasUnread || agents[idx].unreadCount > 0 {
                 agents[idx].hasUnread = false
                 agents[idx].unreadCount = 0
-                agents[idx].lastViewedAt = now
+                agents[idx].lastViewedAt = max(agents[idx].lastViewedAt, wm)
                 agentsById[agents[idx].id] = agents[idx]
             }
         }

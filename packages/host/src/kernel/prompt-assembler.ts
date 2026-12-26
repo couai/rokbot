@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { BoxMode, ModelRoutingConfig } from '@rokbot/protocol';
+import type { BoxMode, ModelRoutingConfig, ScenarioKey } from '@rokbot/protocol';
 import { getPluginEngine } from '../plugins/engine.js';
 import { getConfiguredMediaCapabilities } from '../server/external-services.js';
 import type { AgentRecord, HostDatabase } from '../storage/db.js';
@@ -173,7 +173,11 @@ function formatModelLabel(modelRaw: unknown, providerNameRaw?: unknown): string 
   return provider ? `\`${model}\` (${provider})` : `\`${model}\``;
 }
 
-export function modelIdentityDirective(config: ModelRoutingConfig | null | undefined, botId?: string): string | null {
+export function modelIdentityDirective(
+  config: ModelRoutingConfig | null | undefined,
+  botId?: string,
+  scenario?: ScenarioKey,
+): string | null {
   if (!config || typeof config !== 'object') return null;
   const resolveProfile = (profileId?: string) => {
     if (!profileId) return null;
@@ -192,10 +196,19 @@ export function modelIdentityDirective(config: ModelRoutingConfig | null | undef
   const fallbacks = [...new Set((config.defaultRoute?.fallbacks ?? []).map((f) => labelForRoute(f.profileId)).filter(Boolean))];
   const botRoutes = [...new Set(Object.values(config.botRoutes ?? {}).map((r) => labelForRoute(r.profileId)).filter((l) => l && l !== primary))];
   const botOverride = botId && config.botRoutes?.[botId] ? labelForRoute(config.botRoutes[botId]!.profileId) : '';
+  const scenarioOverride =
+    scenario && config.scenarioRoutes?.[scenario]
+      ? labelForRoute(config.scenarioRoutes[scenario]!.profileId)
+      : '';
 
   const lines = [`Model configuration for this RokBot deployment: the default chat model is ${primary}.`];
   if (botOverride && botOverride !== primary) {
     lines.push(`This bot's configured route uses ${botOverride}.`);
+  }
+  if (scenarioOverride && scenarioOverride !== (botOverride || primary)) {
+    lines.push(
+      `This ${scenario} turn is served by the configured "${scenario}" scenario route using ${scenarioOverride}. When asked which model is answering right now, report ${scenarioOverride}.`,
+    );
   }
   if (fallbacks.length > 0) {
     lines.push(`If it is unavailable, requests fall back to ${fallbacks.join(', ')}.`);
@@ -896,6 +909,7 @@ export interface AssemblePromptParams {
   hostAllowedRoots?: string[];
   oasisAvailable?: boolean;
   publicUrl?: string;
+  scenario?: ScenarioKey;
   syncedAttachments?: Array<{ name: string; hostPath: string; boxPath: string }>;
 }
 
@@ -958,7 +972,7 @@ export class PromptAssembler {
 
     const modelCfg = this.db.getModelConfigRow().config;
     const identityParts = [LOCAL_MODEL_IDENTITY_PROMPT_LINE];
-    const modelNote = modelIdentityDirective(modelCfg, speaker.id);
+    const modelNote = modelIdentityDirective(modelCfg, speaker.id, params.scenario);
     if (modelNote) identityParts.push(modelNote);
     sections.push({ tier: 'cohort', key: 'model_identity', content: identityParts.join('\n\n') });
 

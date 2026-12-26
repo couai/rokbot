@@ -2400,8 +2400,21 @@ export const UpdatesAboutSettingsPanel: React.FC = () => {
     }
   };
 
+  const hasAvailableRemoteUpdate = (info: {
+    currentVersion?: string | null;
+    latestVersion?: string | null;
+    updateAvailable?: boolean;
+  }): boolean => {
+    const latest = typeof info.latestVersion === 'string' ? info.latestVersion.trim() : '';
+    if (!latest) return false;
+    const current = typeof info.currentVersion === 'string' ? info.currentVersion.trim() : '';
+    if (current && !isNewerSemver(latest, current)) return false;
+    if (typeof info.updateAvailable === 'boolean') return info.updateAvailable;
+    return Boolean(current);
+  };
+
   const triggerSeamlessHostUpdate = async () => {
-    if (hostUpdating) return;
+    if (hostUpdating || !adminOverview || !hasAvailableRemoteUpdate(adminOverview.host)) return;
     setHostUpdating(true);
     setHostUpdatingNotice(bi('正在下载并无感更新 Host 服务…', 'Downloading & applying seamless Host update…', lang));
     try {
@@ -2439,7 +2452,7 @@ export const UpdatesAboutSettingsPanel: React.FC = () => {
   };
 
   const triggerRemoteWebUpdate = async () => {
-    if (remoteWebUpdating) return;
+    if (remoteWebUpdating || !adminOverview || !hasAvailableRemoteUpdate(adminOverview.web)) return;
     setRemoteWebUpdating(true);
     try {
       const res = await api.applyWebUpdate();
@@ -2457,6 +2470,18 @@ export const UpdatesAboutSettingsPanel: React.FC = () => {
   };
 
   const triggerRemoteComputerUpdate = async (computerId: string, targetVersion?: string | null) => {
+    const targetPc = adminOverview?.computers.find((c) => c.id === computerId);
+    if (
+      remoteComputerBusyId === computerId ||
+      !targetPc ||
+      !hasAvailableRemoteUpdate({
+        currentVersion: targetPc.appVersion,
+        latestVersion: targetPc.latestVersion,
+        updateAvailable: targetPc.updateAvailable,
+      })
+    ) {
+      return;
+    }
     setRemoteComputerBusyId(computerId);
     try {
       await api.applyComputerUpdate(computerId, {
@@ -3061,6 +3086,16 @@ export const UpdatesAboutSettingsPanel: React.FC = () => {
             </button>
           </div>
 
+          {(() => {
+            const hostCanUpdate = hasAvailableRemoteUpdate(adminOverview.host);
+            const webCanUpdate = hasAvailableRemoteUpdate(adminOverview.web);
+            const hostBtnDisabled = hostUpdating || !hostCanUpdate;
+            const webBtnDisabled = remoteWebUpdating || !webCanUpdate;
+            const disabledPrimaryCls =
+              'bg-black/8 dark:bg-white/10 border border-[var(--rok-border)] text-[var(--rok-text-muted)] cursor-not-allowed';
+            const enabledPrimaryCls =
+              'bg-[var(--rok-accent)] text-[var(--rok-accent-text)] hover:opacity-90 cursor-pointer';
+            return (
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
             <div className="p-3.5 rounded-xl bg-[var(--rok-bg-surface-2)] border border-[var(--rok-border-subtle)] flex items-center justify-between gap-3">
               <div className="min-w-0">
@@ -3078,9 +3113,12 @@ export const UpdatesAboutSettingsPanel: React.FC = () => {
               <button
                 type="button"
                 data-testid="admin-apply-host-update-btn"
-                disabled={hostUpdating || !adminOverview.host.latestVersion}
+                disabled={hostBtnDisabled}
+                title={!hostCanUpdate ? bi('当前已是最新版本', 'Already up to date', lang) : undefined}
                 onClick={() => void triggerSeamlessHostUpdate()}
-                className="h-7 px-3 rounded-full bg-[var(--rok-accent)] text-[var(--rok-accent-text)] text-[11px] font-medium shrink-0 cursor-pointer disabled:opacity-50"
+                className={`h-7 px-3 rounded-full text-[11px] font-medium shrink-0 transition ${
+                  hostBtnDisabled ? disabledPrimaryCls : enabledPrimaryCls
+                }`}
               >
                 {hostUpdating ? bi('更新中…', 'Updating…', lang) : bi('无感更新 Host', 'Update Host', lang)}
               </button>
@@ -3097,14 +3135,19 @@ export const UpdatesAboutSettingsPanel: React.FC = () => {
               <button
                 type="button"
                 data-testid="admin-apply-web-update-btn"
-                disabled={remoteWebUpdating || !adminOverview.web.latestVersion}
+                disabled={webBtnDisabled}
+                title={!webCanUpdate ? bi('当前已是最新版本', 'Already up to date', lang) : undefined}
                 onClick={() => void triggerRemoteWebUpdate()}
-                className="h-7 px-3 rounded-full bg-[var(--rok-accent)] text-[var(--rok-accent-text)] text-[11px] font-medium shrink-0 cursor-pointer disabled:opacity-50"
+                className={`h-7 px-3 rounded-full text-[11px] font-medium shrink-0 transition ${
+                  webBtnDisabled ? disabledPrimaryCls : enabledPrimaryCls
+                }`}
               >
                 {remoteWebUpdating ? bi('更新中…', 'Updating…', lang) : bi('热更新 Web UI', 'Update Web UI', lang)}
               </button>
             </div>
           </div>
+            );
+          })()}
 
           <div className="space-y-2">
             <div className="font-medium text-[var(--rok-text-secondary)]">
@@ -3116,7 +3159,19 @@ export const UpdatesAboutSettingsPanel: React.FC = () => {
               </div>
             ) : (
               <div className="space-y-2">
-                {adminOverview.computers.map((pc) => (
+                {adminOverview.computers.map((pc) => {
+                  const pcCanUpdate = hasAvailableRemoteUpdate({
+                    currentVersion: pc.appVersion,
+                    latestVersion: pc.latestVersion,
+                    updateAvailable: pc.updateAvailable,
+                  });
+                  const pcInProgress =
+                    remoteComputerBusyId === pc.id ||
+                    pc.updateState === 'downloading' ||
+                    pc.updateState === 'verifying' ||
+                    pc.updateState === 'installing';
+                  const pcBtnDisabled = pcInProgress || !pcCanUpdate;
+                  return (
                   <div
                     key={pc.id}
                     data-testid={`admin-computer-update-row-${pc.id}`}
@@ -3146,16 +3201,22 @@ export const UpdatesAboutSettingsPanel: React.FC = () => {
                     <button
                       type="button"
                       data-testid={`admin-apply-computer-update-${pc.id}`}
-                      disabled={remoteComputerBusyId === pc.id}
+                      disabled={pcBtnDisabled}
+                      title={!pcCanUpdate ? bi('当前已是最新版本', 'Already up to date', lang) : undefined}
                       onClick={() => void triggerRemoteComputerUpdate(pc.id, pc.latestVersion)}
-                      className="h-7 px-3 rounded-full border border-[var(--rok-border)] bg-[var(--rok-bg-card)] hover:bg-[var(--rok-bg-surface)] text-[11px] font-medium shrink-0 cursor-pointer disabled:opacity-50"
+                      className={`h-7 px-3 rounded-full border border-[var(--rok-border)] text-[11px] font-medium shrink-0 transition ${
+                        pcBtnDisabled
+                          ? 'bg-black/8 dark:bg-white/10 text-[var(--rok-text-muted)] cursor-not-allowed'
+                          : 'bg-[var(--rok-bg-card)] text-[var(--rok-text-primary)] hover:bg-[var(--rok-bg-surface)] cursor-pointer'
+                      }`}
                     >
                       {remoteComputerBusyId === pc.id
                         ? bi('下发中…', 'Sending…', lang)
                         : bi('更新并重启', 'Update & Restart', lang)}
                     </button>
                   </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>

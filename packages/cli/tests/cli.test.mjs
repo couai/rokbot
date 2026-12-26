@@ -142,10 +142,11 @@ rl.once('line', (line) => {
   }
 });
 
-test('renderDockerCompose defaults to public GHCR images and healthy box dependency', () => {
+test('renderDockerCompose defaults to public GHCR images, real LLM mode, and healthy box dependency', () => {
   const compose = renderDockerCompose({ port: 18990 });
   assert.match(compose, /image:\s*ghcr\.io\/hongfaqiu\/rokbot-box:latest/);
   assert.match(compose, /image:\s*ghcr\.io\/hongfaqiu\/rokbot-host:latest/);
   assert.match(compose, /ROKBOT_BOX_UPSTREAM_IMAGE:\s*ghcr\.io\/hongfaqiu\/rokbot-box:latest/);
+  assert.match(compose, /ROKBOT_DEMO_LLM:\s*"0"/);
   assert.match(compose, /condition:\s*service_healthy/);
 });

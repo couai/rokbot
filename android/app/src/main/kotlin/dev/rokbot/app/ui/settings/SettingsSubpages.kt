@@ -16,6 +16,7 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
@@ -81,9 +82,10 @@ import dev.rokbot.app.ui.chat.formatAuthBadgeLabel
 import dev.rokbot.app.ui.chat.formatEffortLabel
 import dev.rokbot.app.ui.chat.isOAuthTokenExpired
 import dev.rokbot.app.ui.components.*
-import dev.rokbot.app.ui.connectors.ConnectorBrandTile
 import dev.rokbot.app.ui.connectors.ConnectorsScreen
+import dev.rokbot.app.ui.connectors.ModelBrandIcon
 import dev.rokbot.app.ui.connectors.resolveModelBrandKey
+import dev.rokbot.app.ui.connectors.resolveProfileBrandKey
 import dev.rokbot.app.ui.theme.LocalIsChinese
 import dev.rokbot.app.ui.theme.RokBotPalette
 import dev.rokbot.app.ui.theme.tr
@@ -2545,6 +2547,7 @@ fun ModelSettingsSubpage(
     var showDefaultModelPicker by remember { mutableStateOf(false) }
     var modelSearchQuery by remember { mutableStateOf("") }
     var modelScopeFilter by remember { mutableStateOf("all") }
+    var expandedProviderIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var favoriteModels by remember { mutableStateOf(dev.rokbot.app.ui.chat.ModelFavoritesStore.load(context)) }
     var catalogByProvider by remember { mutableStateOf<Map<String, List<dev.rokbot.app.data.model.CatalogModelEntry>>>(emptyMap()) }
     var switchingBotModel by remember { mutableStateOf(false) }
@@ -2798,30 +2801,41 @@ fun ModelSettingsSubpage(
             }
 
             // 1. Hero Active Model Card
-            val heroBrandId = resolveModelBrandKey(
-                name = defaultProvider?.name ?: defaultProfile?.providerName ?: defaultProfile?.name ?: "AI",
-                baseUrl = defaultProvider?.baseUrl.orEmpty(),
-                extra = defaultProfile?.model.orEmpty()
+            val heroProviderName = defaultProvider?.name ?: defaultProfile?.providerName.orEmpty()
+            val heroBrandId = resolveProfileBrandKey(
+                model = defaultProfile?.model.orEmpty(),
+                profileName = defaultProfile?.name.orEmpty(),
+                providerName = heroProviderName,
+                providerBaseUrl = defaultProvider?.baseUrl.orEmpty(),
+                oauthProviderId = defaultProvider?.oauthProviderId.orEmpty()
             )
+            val heroContextLabel = dev.rokbot.app.ui.chat.formatShortContextWindow(defaultProfile?.contextWindowTokens)
             InsetGroup {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
+                    // Identity row (full width, no crammed trailing buttons)
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        ConnectorBrandTile(
-                            id = heroBrandId,
-                            name = defaultProvider?.name ?: defaultProfile?.name ?: "AI",
-                            size = 42.dp
+                        ModelBrandIcon(
+                            brandKey = heroBrandId,
+                            fallbackLabel = defaultProfile?.name?.ifBlank { defaultProfile.model } ?: heroProviderName.ifBlank { "AI" },
+                            size = 46.dp,
+                            framed = true,
+                            isProviderFallback = defaultProfile == null
                         )
                         Spacer(Modifier.width(12.dp))
-                        Column(modifier = Modifier.weight(1f)) {
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(3.dp)
+                        ) {
                             Row(
+                                modifier = Modifier.fillMaxWidth(),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
@@ -2830,13 +2844,38 @@ fun ModelSettingsSubpage(
                                     shape = RoundedCornerShape(RokBotRadius.pill),
                                     color = if (defaultProfile != null) colors.success.copy(alpha = 0.14f) else colors.warning.copy(alpha = 0.14f)
                                 ) {
-                                    Text(
-                                        text = if (defaultProfile != null) tr("已就绪", "Active") else tr("未指定", "Unset"),
-                                        color = if (defaultProfile != null) colors.success else colors.warning,
-                                        fontSize = 10.5.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
-                                    )
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(5.dp)
+                                                .clip(CircleShape)
+                                                .background(if (defaultProfile != null) colors.success else colors.warning)
+                                        )
+                                        Text(
+                                            text = if (defaultProfile != null) tr("已就绪", "Active") else tr("未指定", "Unset"),
+                                            color = if (defaultProfile != null) colors.success else colors.warning,
+                                            fontSize = 10.5.sp,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    }
+                                }
+                                if (!heroContextLabel.isNullOrBlank()) {
+                                    Surface(
+                                        shape = RoundedCornerShape(RokBotRadius.pill),
+                                        color = colors.bgSurface2
+                                    ) {
+                                        Text(
+                                            text = heroContextLabel,
+                                            color = colors.textSecondary,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                        )
+                                    }
                                 }
                                 defaultProfile?.let {
                                     QuickAuthBadge(
@@ -2848,16 +2887,21 @@ fun ModelSettingsSubpage(
                                 }
                             }
                             Text(
-                                text = defaultProfile?.name?.ifBlank { defaultProfile.model }
-                                    ?: if (summaryProfiles.isNotEmpty() || modelResp?.configured == true) tr("已配置", "Configured") else tr("尚未配置默认模型", "Not configured"),
+                                text = defaultProfile?.let {
+                                    dev.rokbot.app.ui.chat.stripProviderNamePrefix(it.name, it.model, heroProviderName)
+                                } ?: if (summaryProfiles.isNotEmpty() || modelResp?.configured == true) {
+                                    tr("已配置", "Configured")
+                                } else {
+                                    tr("尚未配置默认模型", "Not configured")
+                                },
                                 color = colors.textPrimary,
-                                fontSize = 16.sp,
+                                fontSize = 17.5.sp,
                                 fontWeight = FontWeight.Bold,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
                             val subLine = listOfNotNull(
-                                (defaultProvider?.name ?: defaultProfile?.providerName)?.takeIf { it.isNotBlank() },
+                                heroProviderName.takeIf { it.isNotBlank() },
                                 defaultProfile?.model?.takeIf { it.isNotBlank() }
                             ).joinToString(" · ")
                             if (subLine.isNotBlank()) {
@@ -2871,65 +2915,122 @@ fun ModelSettingsSubpage(
                                 )
                             }
                         }
-                        if (defaultProfile != null && canEditDefault) {
-                            Spacer(Modifier.width(8.dp))
-                            val isHeroTesting = testingProfileId == defaultProfile.id
-                            Column(
-                                verticalArrangement = Arrangement.spacedBy(6.dp),
-                                horizontalAlignment = Alignment.End
+                    }
+
+                    // Balanced full-width action row
+                    if (defaultProfile != null && canEditDefault) {
+                        val isHeroTesting = testingProfileId == defaultProfile.id
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Surface(
+                                onClick = { haptics.tick(); showDefaultModelPicker = true },
+                                shape = RoundedCornerShape(12.dp),
+                                color = colors.accent,
+                                modifier = Modifier.weight(1f).height(38.dp)
                             ) {
-                                Surface(
-                                    onClick = { haptics.tick(); showDefaultModelPicker = true },
-                                    shape = RoundedCornerShape(RokBotRadius.pill),
-                                    color = colors.accent
+                                Row(
+                                    modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.Center
                                 ) {
+                                    Icon(
+                                        Icons.Rounded.SwapHoriz,
+                                        contentDescription = null,
+                                        tint = colors.accentText,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(Modifier.width(6.dp))
                                     Text(
-                                        text = tr("切换", "Switch"),
+                                        text = tr("切换模型", "Switch Model"),
                                         color = colors.accentText,
-                                        fontSize = 11.5.sp,
+                                        fontSize = 13.sp,
                                         fontWeight = FontWeight.SemiBold,
-                                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp)
+                                        maxLines = 1
                                     )
                                 }
-                                Surface(
-                                    onClick = { if (!isHeroTesting) { haptics.tick(); runProfileTest(defaultProfile.id, fromHero = true) } },
-                                    shape = RoundedCornerShape(RokBotRadius.pill),
-                                    color = colors.bgSurface2,
-                                    border = BorderStroke(RokBotSize.border, colors.border)
+                            }
+                            Surface(
+                                onClick = { if (!isHeroTesting) { haptics.tick(); runProfileTest(defaultProfile.id, fromHero = true) } },
+                                shape = RoundedCornerShape(12.dp),
+                                color = colors.bgSurface2,
+                                border = BorderStroke(0.75.dp, colors.border),
+                                modifier = Modifier.height(38.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 14.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.Center
                                 ) {
+                                    if (isHeroTesting) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(13.dp),
+                                            strokeWidth = 1.6.dp,
+                                            color = colors.textPrimary
+                                        )
+                                    } else {
+                                        Icon(
+                                            Icons.Rounded.Bolt,
+                                            contentDescription = null,
+                                            tint = colors.textPrimary,
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                    }
+                                    Spacer(Modifier.width(5.dp))
                                     Text(
-                                        text = if (isHeroTesting) tr("测试中…", "Testing…") else tr("测试", "Test"),
+                                        text = if (isHeroTesting) tr("测试中…", "Testing…") else tr("测试连通", "Test"),
                                         color = colors.textPrimary,
-                                        fontSize = 11.sp,
+                                        fontSize = 13.sp,
                                         fontWeight = FontWeight.Medium,
-                                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 4.dp)
+                                        maxLines = 1
                                     )
                                 }
                             }
                         }
                     }
 
-                    // Inline Reasoning Effort Pills
+                    // Stacked Reasoning Effort Pills (shows all effort options)
                     val heroEffortChoices = remember(defaultProfile) {
                         val raw = defaultProfile?.efforts.orEmpty()
                         val list = if (raw.isNotEmpty()) raw else listOf("low", "medium", "high")
                         (listOf("default") + list).distinct()
                     }
                     if (defaultProfile != null && canEditDefault) {
-                        Row(
+                        InsetDivider()
+                        Column(
                             modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Text(tr("推理强度", "Reasoning effort"), color = colors.textSecondary, fontSize = 12.sp)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    tr("推理强度", "Reasoning effort"),
+                                    color = colors.textSecondary,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                                Text(
+                                    formatEffortLabel(activeEffort, isZh),
+                                    color = colors.textMuted,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            }
                             Row(
                                 modifier = Modifier
-                                    .clip(RoundedCornerShape(RokBotRadius.pill))
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
                                     .background(colors.bgSurface2)
+                                    .holdBackSwipeWhileDragging()
+                                    .horizontalScroll(rememberScrollState())
                                     .padding(3.dp),
-                                horizontalArrangement = Arrangement.spacedBy(2.dp)
+                                horizontalArrangement = Arrangement.spacedBy(3.dp)
                             ) {
-                                heroEffortChoices.take(5).forEach { efKey ->
+                                heroEffortChoices.forEach { efKey ->
                                     val selected = activeEffort == efKey
                                     Surface(
                                         onClick = {
@@ -2938,15 +3039,17 @@ fun ModelSettingsSubpage(
                                                 switchDefault(defaultProfile.id, efKey)
                                             }
                                         },
-                                        shape = RoundedCornerShape(RokBotRadius.pill),
-                                        color = if (selected) colors.bgCard else Color.Transparent
+                                        shape = RoundedCornerShape(9.dp),
+                                        color = if (selected) colors.bgCard else Color.Transparent,
+                                        border = if (selected) BorderStroke(0.6.dp, colors.border.copy(alpha = 0.7f)) else null
                                     ) {
                                         Text(
                                             text = formatEffortLabel(efKey, isZh),
                                             color = if (selected) colors.textPrimary else colors.textMuted,
-                                            fontSize = 11.5.sp,
+                                            fontSize = 12.sp,
                                             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                                            maxLines = 1,
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
                                         )
                                     }
                                 }
@@ -2955,25 +3058,38 @@ fun ModelSettingsSubpage(
                     }
 
                     heroTestStatus?.let { (ok, msg) ->
+                        val bannerColor = if (ok) colors.success else colors.danger
                         Surface(
                             shape = RoundedCornerShape(10.dp),
-                            color = (if (ok) colors.success else colors.danger).copy(alpha = 0.12f),
+                            color = bannerColor.copy(alpha = 0.11f),
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Text(
-                                text = msg,
-                                color = if (ok) colors.success else colors.danger,
-                                fontSize = 12.sp,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
-                            )
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(7.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (ok) Icons.Rounded.CheckCircle else Icons.Rounded.ErrorOutline,
+                                    contentDescription = null,
+                                    tint = bannerColor,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Text(
+                                    text = msg,
+                                    color = bannerColor,
+                                    fontSize = 12.sp,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
                         }
                     }
                 }
             }
 
-            // 2. Provider-Grouped Model Cards with Host-style search, provider rail & favorite stars
+            // 2. Provider-Grouped Collapsible Model Cards with official vendor icons
             if (summaryProfiles.isNotEmpty()) {
                 val (filteredGroups, _) = remember(summaryProfiles, providers, modelScopeFilter, modelSearchQuery, favoriteModels) {
                     dev.rokbot.app.ui.chat.filterAndGroupHostModels(
@@ -2986,16 +3102,32 @@ fun ModelSettingsSubpage(
                     )
                 }
                 val railProvItems = remember(summaryProfiles, providers) {
-                    val map = linkedMapOf<String, Pair<String, String>>()
-                    providers.forEach { map[it.id] = it.name.ifBlank { it.id } to it.baseUrl }
+                    val map = linkedMapOf<String, Triple<String, String, String>>()
+                    providers.forEach {
+                        map[it.id] = Triple(it.name.ifBlank { it.id }, it.baseUrl, it.oauthProviderId.orEmpty())
+                    }
                     summaryProfiles.forEach { p ->
                         val pid = p.providerId.ifBlank { "default" }
-                        if (!map.containsKey(pid)) map[pid] = p.providerName.ifBlank { pid } to ""
+                        if (!map.containsKey(pid)) {
+                            map[pid] = Triple(p.providerName.ifBlank { pid }, "", "")
+                        }
                     }
-                    map.entries.map { Triple(it.key, it.value.first, it.value.second) }
+                    map.entries.map { (id, meta) -> Triple(id, meta.first, meta.second to meta.third) }
                 }
-                val indigoFg = if (colors.isDark) Color(0xFFA5B4FC) else Color(0xFF4F46E5)
-                val indigoBg = if (colors.isDark) Color(0xFF818CF8).copy(alpha = 0.20f) else Color(0xFF4F46E5).copy(alpha = 0.11f)
+                val favCount = remember(summaryProfiles, favoriteModels) {
+                    summaryProfiles.count { p ->
+                        val pid = p.providerId.ifBlank { "default" }
+                        dev.rokbot.app.ui.chat.favoriteModelKey(pid, p.model) in favoriteModels
+                    }
+                }
+                val canToggleAll = modelSearchQuery.isBlank() && modelScopeFilter == "all" && filteredGroups.isNotEmpty()
+                val allExpanded = canToggleAll && filteredGroups.all { it.providerId in expandedProviderIds }
+                val activeRowBg = if (colors.isDark) {
+                    Color(0xFF818CF8).copy(alpha = 0.13f)
+                } else {
+                    Color(0xFF4F46E5).copy(alpha = 0.055f)
+                }
+                val activeBarColor = if (colors.isDark) Color(0xFF818CF8) else Color(0xFF4F46E5)
 
                 val expiredOAuthProfiles = remember(summaryProfiles) {
                     summaryProfiles.filter { isOAuthTokenExpired(it.authType, it.oauthStatus, it.oauthExpiresAtMs) }
@@ -3053,29 +3185,74 @@ fun ModelSettingsSubpage(
                     }
                 }
 
-                SectionLabel(tr("可用模型 (${summaryProfiles.size})", "Available Models (${summaryProfiles.size})"))
-                // Compact Host-style search + provider/favorites strip
+                // Header row with count pill & expand/collapse all toggle
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = tr("可用模型", "Available Models"),
+                        color = colors.textSecondary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(RokBotRadius.pill),
+                        color = colors.bgSurface2
+                    ) {
+                        Text(
+                            text = "${summaryProfiles.size}",
+                            color = colors.textMuted,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 1.dp)
+                        )
+                    }
+                    Spacer(Modifier.weight(1f))
+                    if (canToggleAll) {
+                        Text(
+                            text = if (allExpanded) tr("收起全部", "Collapse all") else tr("展开全部", "Expand all"),
+                            color = colors.textSecondary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable {
+                                    haptics.tick()
+                                    expandedProviderIds = if (allExpanded) {
+                                        emptySet()
+                                    } else {
+                                        filteredGroups.map { it.providerId }.toSet()
+                                    }
+                                }
+                                .padding(horizontal = 6.dp, vertical = 3.dp)
+                        )
+                    }
+                }
+
+                // Search bar
                 Surface(
-                    shape = RoundedCornerShape(RokBotRadius.pill),
+                    shape = RoundedCornerShape(14.dp),
                     color = colors.bgCard,
-                    border = BorderStroke(RokBotSize.border, colors.border),
-                    modifier = Modifier.fillMaxWidth().height(38.dp)
+                    border = BorderStroke(0.75.dp, colors.border),
+                    modifier = Modifier.fillMaxWidth().height(42.dp)
                 ) {
                     Row(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp),
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 13.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Icon(Icons.Rounded.Search, contentDescription = null, tint = colors.textMuted, modifier = Modifier.size(16.dp))
+                        Icon(Icons.Rounded.Search, contentDescription = null, tint = colors.textMuted, modifier = Modifier.size(17.dp))
                         Box(modifier = Modifier.weight(1f)) {
                             if (modelSearchQuery.isEmpty()) {
-                                Text(tr("筛选，或输入任意模型 ID...", "Filter, or enter any model ID..."), color = colors.textMuted, fontSize = 13.sp)
+                                Text(tr("筛选，或输入任意模型 ID...", "Filter, or enter any model ID..."), color = colors.textMuted, fontSize = 13.5.sp)
                             }
                             androidx.compose.foundation.text.BasicTextField(
                                 value = modelSearchQuery,
                                 onValueChange = { modelSearchQuery = it },
                                 singleLine = true,
-                                textStyle = androidx.compose.ui.text.TextStyle(color = colors.textPrimary, fontSize = 13.sp),
+                                textStyle = androidx.compose.ui.text.TextStyle(color = colors.textPrimary, fontSize = 13.5.sp),
                                 cursorBrush = androidx.compose.ui.graphics.SolidColor(colors.textPrimary),
                                 modifier = Modifier.fillMaxWidth()
                             )
@@ -3085,73 +3262,128 @@ fun ModelSettingsSubpage(
                                 Icons.Rounded.Close,
                                 contentDescription = tr("清空", "Clear"),
                                 tint = colors.textMuted,
-                                modifier = Modifier.size(16.dp).clickable { modelSearchQuery = "" }
+                                modifier = Modifier.size(17.dp).clip(CircleShape).clickable { modelSearchQuery = "" }
                             )
                         }
                     }
                 }
+
+                // Horizontal filter chips with bare official icons + provider labels
                 Row(
-                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .holdBackSwipeWhileDragging()
+                        .horizontalScroll(rememberScrollState()),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
+                    val allActive = modelScopeFilter == "all"
                     Surface(
                         onClick = { haptics.tick(); modelScopeFilter = "all" },
-                        shape = RoundedCornerShape(9.dp),
-                        color = if (modelScopeFilter == "all") indigoBg else colors.bgSurface2
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (allActive) colors.accent else colors.bgCard,
+                        border = if (allActive) null else BorderStroke(0.75.dp, colors.border),
+                        modifier = Modifier.height(34.dp)
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            modifier = Modifier.padding(horizontal = 11.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            Icon(Icons.Rounded.GridView, contentDescription = null, tint = if (modelScopeFilter == "all") indigoFg else colors.textSecondary, modifier = Modifier.size(15.dp))
-                            Text(tr("全部", "All"), color = if (modelScopeFilter == "all") indigoFg else colors.textSecondary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-                        }
-                    }
-                    Surface(
-                        onClick = { haptics.tick(); modelScopeFilter = "fav" },
-                        shape = RoundedCornerShape(9.dp),
-                        color = if (modelScopeFilter == "fav") indigoBg else colors.bgSurface2
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
                         ) {
                             Icon(
-                                if (modelScopeFilter == "fav") Icons.Rounded.Star else Icons.Rounded.StarOutline,
+                                Icons.Rounded.GridView,
                                 contentDescription = null,
-                                tint = if (modelScopeFilter == "fav") indigoFg else colors.textSecondary,
-                                modifier = Modifier.size(15.dp)
+                                tint = if (allActive) colors.accentText else colors.textSecondary,
+                                modifier = Modifier.size(14.dp)
                             )
-                            Text(tr("收藏", "Favorites"), color = if (modelScopeFilter == "fav") indigoFg else colors.textSecondary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                            Text(
+                                tr("全部", "All"),
+                                color = if (allActive) colors.accentText else colors.textSecondary,
+                                fontSize = 12.sp,
+                                fontWeight = if (allActive) FontWeight.SemiBold else FontWeight.Medium,
+                                maxLines = 1
+                            )
                         }
                     }
-                    railProvItems.forEach { (pid, pLabel, pBase) ->
+                    val favActive = modelScopeFilter == "fav"
+                    Surface(
+                        onClick = { haptics.tick(); modelScopeFilter = "fav" },
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (favActive) colors.accent else colors.bgCard,
+                        border = if (favActive) null else BorderStroke(0.75.dp, colors.border),
+                        modifier = Modifier.height(34.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 11.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Icon(
+                                if (favActive) Icons.Rounded.Star else Icons.Rounded.StarOutline,
+                                contentDescription = null,
+                                tint = if (favActive) colors.accentText else colors.textSecondary,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Text(
+                                if (favCount > 0) "${tr("收藏", "Favorites")} $favCount" else tr("收藏", "Favorites"),
+                                color = if (favActive) colors.accentText else colors.textSecondary,
+                                fontSize = 12.sp,
+                                fontWeight = if (favActive) FontWeight.SemiBold else FontWeight.Medium,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                    if (railProvItems.isNotEmpty()) {
+                        Box(
+                            modifier = Modifier
+                                .padding(horizontal = 2.dp)
+                                .width(1.dp)
+                                .height(18.dp)
+                                .background(colors.border)
+                        )
+                    }
+                    railProvItems.forEach { (pid, pLabel, urls) ->
+                        val (pBase, pOAuthId) = urls
+                        val active = modelScopeFilter == pid
                         Surface(
-                            onClick = { haptics.tick(); modelScopeFilter = pid },
-                            shape = RoundedCornerShape(9.dp),
-                            color = if (modelScopeFilter == pid) indigoBg else colors.bgSurface2
+                            onClick = {
+                                haptics.tick()
+                                modelScopeFilter = if (active) "all" else pid
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            color = colors.bgCard,
+                            border = BorderStroke(
+                                width = if (active) 1.2.dp else 0.75.dp,
+                                color = if (active) colors.accent else colors.border
+                            ),
+                            modifier = Modifier.height(34.dp)
                         ) {
                             Row(
-                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
+                                modifier = Modifier.padding(horizontal = 10.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
-                                ConnectorBrandTile(
-                                    id = resolveModelBrandKey(pLabel, pBase),
-                                    name = pLabel,
-                                    size = 16.dp,
-                                    compactNeutral = true
+                                ModelBrandIcon(
+                                    brandKey = resolveModelBrandKey(pLabel, pBase, pOAuthId),
+                                    fallbackLabel = pLabel,
+                                    size = 15.dp,
+                                    framed = false,
+                                    isProviderFallback = true
                                 )
-                                if (modelScopeFilter == pid) {
-                                    Text(pLabel, color = indigoFg, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
-                                }
+                                Text(
+                                    text = pLabel,
+                                    color = if (active) colors.textPrimary else colors.textSecondary,
+                                    fontSize = 12.sp,
+                                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.widthIn(max = 108.dp)
+                                )
                             }
                         }
                     }
                 }
+
                 if (filteredGroups.isEmpty()) {
                     InsetGroup {
                         Text(
@@ -3162,174 +3394,332 @@ fun ModelSettingsSubpage(
                         )
                     }
                 }
+
                 filteredGroups.forEach { group ->
                     val prov = providerById[group.providerId]
                     val pName = group.providerName
                     val items = group.profiles
-                    val provBrandId = resolveModelBrandKey(pName, group.providerBaseUrl)
+                    val provOAuthId = prov?.oauthProviderId.orEmpty()
+                    val provBrandId = resolveModelBrandKey(pName, group.providerBaseUrl, provOAuthId)
                     val sampleItem = items.firstOrNull()
                     val groupAuthType = sampleItem?.authType ?: prov?.authType ?: "api-key"
+                    val activeInGroup = items.firstOrNull { it.id == defaultProfileId }
+                    val isGroupOAuth = groupAuthType.equals("oauth", ignoreCase = true)
+                    val hasExpiredInGroup = items.any { isOAuthTokenExpired(it.authType, it.oauthStatus, it.oauthExpiresAtMs) }
+                    val isExpanded = dev.rokbot.app.ui.chat.isProviderGroupExpanded(
+                        providerId = group.providerId,
+                        expandedProviderIds = expandedProviderIds,
+                        scope = modelScopeFilter,
+                        searchQuery = modelSearchQuery
+                    )
+                    val lockedOpen = modelSearchQuery.isNotBlank() || modelScopeFilter != "all"
+                    val chevronDeg by animateFloatAsState(
+                        targetValue = if (isExpanded) 180f else 0f,
+                        label = "prov_chevron_${group.providerId}"
+                    )
+                    val countText = if (isZh) "${items.size} 个模型" else "${items.size} models"
+                    val metaText = if (prov != null && prov.apiFormat.isNotBlank()) {
+                        "$countText · ${prov.apiFormat}"
+                    } else {
+                        countText
+                    }
+
                     InsetGroup {
+                        // Collapsible provider accordion header
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .background(colors.bgSurface2.copy(alpha = 0.55f))
-                                .padding(horizontal = 14.dp, vertical = 9.dp),
+                                .clickable(enabled = !lockedOpen) {
+                                    haptics.tick()
+                                    expandedProviderIds = if (group.providerId in expandedProviderIds) {
+                                        expandedProviderIds - group.providerId
+                                    } else {
+                                        expandedProviderIds + group.providerId
+                                    }
+                                }
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            ConnectorBrandTile(
-                                id = provBrandId,
-                                name = pName,
-                                size = 20.dp,
-                                compactNeutral = true
+                            ModelBrandIcon(
+                                brandKey = provBrandId,
+                                fallbackLabel = pName,
+                                size = 32.dp,
+                                framed = true,
+                                isProviderFallback = true
                             )
-                            Spacer(Modifier.width(8.dp))
-                            Text(pName, color = colors.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
-                            QuickAuthBadge(
-                                authType = groupAuthType,
-                                accountLabel = sampleItem?.accountLabel ?: prov?.accountLabel,
-                                oauthStatus = sampleItem?.oauthStatus ?: prov?.oauthStatus,
-                                oauthExpiresAtMs = sampleItem?.oauthExpiresAtMs ?: prov?.oauthExpiresAtMs
-                            )
-                            if (prov != null) {
-                                Spacer(Modifier.width(6.dp))
-                                Text(prov.apiFormat, color = colors.textMuted, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
-                            }
-                        }
-                        items.forEach { prof ->
-                            InsetDivider()
-                            val isDefault = prof.id == defaultProfileId
-                            val testRes = testResults[prof.id]
-                            val isTesting = testingProfileId == prof.id
-                            val isSwitching = busyProfileId == prof.id
-                            val ctxLabel = dev.rokbot.app.ui.chat.formatShortContextWindow(prof.contextWindowTokens)
-                            val dispName = dev.rokbot.app.ui.chat.stripProviderNamePrefix(prof.name, prof.model, pName)
-                            val fk = dev.rokbot.app.ui.chat.favoriteModelKey(group.providerId, prof.model)
-                            val isFav = fk in favoriteModels
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .background(if (isDefault) indigoBg.copy(alpha = 0.55f) else Color.Transparent)
-                                    .clickable(enabled = canEditDefault && !isDefault && busyProfileId == null) {
-                                        haptics.tick()
-                                        switchDefault(prof.id, activeEffort)
-                                    }
-                                    .padding(start = 14.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically
+                            Spacer(Modifier.width(10.dp))
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
                             ) {
-                                ConnectorBrandTile(
-                                    id = dev.rokbot.app.ui.connectors.resolveProfileBrandKey(
-                                        model = prof.model,
-                                        profileName = prof.name,
-                                        providerName = pName,
-                                        providerBaseUrl = group.providerBaseUrl
-                                    ),
-                                    name = dispName,
-                                    size = 22.dp,
-                                    compactNeutral = true
-                                )
-                                Spacer(Modifier.width(10.dp))
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                    ) {
-                                        Text(
-                                            text = dispName,
-                                            color = colors.textPrimary,
-                                            fontSize = 14.sp,
-                                            fontWeight = if (isDefault) FontWeight.SemiBold else FontWeight.Medium,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.weight(1f, fill = false)
-                                        )
-                                        Surface(shape = RoundedCornerShape(6.dp), color = indigoBg) {
-                                            Text(
-                                                text = if (isSwitching) "…" else if (isDefault) tr("默认", "Default") else (ctxLabel ?: "128K"),
-                                                color = indigoFg,
-                                                fontSize = 10.sp,
-                                                fontWeight = FontWeight.Medium,
-                                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
-                                            )
-                                        }
-                                        QuickAuthBadge(
-                                            authType = prof.authType,
-                                            accountLabel = prof.accountLabel,
-                                            oauthStatus = prof.oauthStatus,
-                                            oauthExpiresAtMs = prof.oauthExpiresAtMs
-                                        )
-                                    }
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
                                     Text(
-                                        text = prof.model,
-                                        color = colors.textMuted,
-                                        fontSize = 11.5.sp,
-                                        fontFamily = FontFamily.Monospace,
+                                        text = pName,
+                                        color = colors.textPrimary,
+                                        fontSize = 14.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
                                         maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false)
                                     )
-                                }
-                                if (canEditDefault) {
-                                    Spacer(Modifier.width(6.dp))
-                                    if (canShowAdminOAuthRefreshAction(canEditDefault, prof, hasCallback = true)) {
-                                        val isRefreshingRow = refreshingOAuthProfileId == prof.id
-                                        Surface(
-                                            onClick = { triggerOAuthRefresh(prof) },
-                                            enabled = refreshingOAuthProfileId == null,
-                                            shape = RoundedCornerShape(RokBotRadius.pill),
-                                            color = colors.warning.copy(alpha = if (colors.isDark) 0.22f else 0.14f)
-                                        ) {
-                                            Text(
-                                                text = if (isRefreshingRow) "…" else tr("刷新", "Refresh"),
-                                                color = colors.warning,
-                                                fontSize = 11.sp,
-                                                fontWeight = FontWeight.SemiBold,
-                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                                            )
-                                        }
-                                        Spacer(Modifier.width(4.dp))
-                                    }
-                                    if (testRes != null) {
-                                        Surface(
-                                            shape = RoundedCornerShape(RokBotRadius.pill),
-                                            color = (if (testRes.ok) colors.success else colors.danger).copy(alpha = 0.12f)
-                                        ) {
-                                            Text(
-                                                text = if (testRes.ok) "${testRes.latencyMs}ms" else tr("失败", "Err"),
-                                                color = if (testRes.ok) colors.success else colors.danger,
-                                                fontSize = 10.5.sp,
-                                                fontWeight = FontWeight.SemiBold,
-                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
-                                            )
-                                        }
-                                        Spacer(Modifier.width(4.dp))
-                                    }
                                     Surface(
-                                        onClick = { if (!isTesting) { haptics.tick(); runProfileTest(prof.id, fromHero = false) } },
                                         shape = RoundedCornerShape(RokBotRadius.pill),
                                         color = colors.bgSurface2
                                     ) {
                                         Text(
-                                            text = if (isTesting) "…" else tr("测试", "Test"),
-                                            color = colors.textSecondary,
-                                            fontSize = 11.sp,
+                                            text = "${items.size}",
+                                            color = colors.textMuted,
+                                            fontSize = 10.5.sp,
                                             fontWeight = FontWeight.Medium,
-                                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
                                         )
                                     }
                                 }
-                                IconButton(
-                                    onClick = {
-                                        haptics.tick()
-                                        favoriteModels = dev.rokbot.app.ui.chat.ModelFavoritesStore.toggle(context, fk)
-                                    },
-                                    modifier = Modifier.size(34.dp)
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
-                                    Icon(
-                                        imageVector = if (isFav) Icons.Rounded.Star else Icons.Rounded.StarOutline,
-                                        contentDescription = if (isFav) tr("取消收藏", "Unfavorite") else tr("收藏", "Favorite"),
-                                        tint = if (isFav) Color(0xFFF59E0B) else colors.textMuted.copy(alpha = 0.5f),
-                                        modifier = Modifier.size(18.dp)
+                                    Text(
+                                        text = metaText,
+                                        color = colors.textMuted,
+                                        fontSize = 11.5.sp,
+                                        maxLines = 1
                                     )
+                                    if (activeInGroup != null) {
+                                        val activeDisp = dev.rokbot.app.ui.chat.stripProviderNamePrefix(
+                                            activeInGroup.name,
+                                            activeInGroup.model,
+                                            pName
+                                        )
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                            modifier = Modifier.weight(1f, fill = false)
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(5.dp)
+                                                    .clip(CircleShape)
+                                                    .background(colors.success)
+                                            )
+                                            Text(
+                                                text = if (isZh) "当前: $activeDisp" else "Active: $activeDisp",
+                                                color = colors.success,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            if (isGroupOAuth || hasExpiredInGroup) {
+                                QuickAuthBadge(
+                                    authType = groupAuthType,
+                                    accountLabel = sampleItem?.accountLabel ?: prov?.accountLabel,
+                                    oauthStatus = sampleItem?.oauthStatus ?: prov?.oauthStatus,
+                                    oauthExpiresAtMs = sampleItem?.oauthExpiresAtMs ?: prov?.oauthExpiresAtMs
+                                )
+                                Spacer(Modifier.width(4.dp))
+                            }
+                            if (!lockedOpen) {
+                                Icon(
+                                    imageVector = Icons.Rounded.KeyboardArrowDown,
+                                    contentDescription = if (isExpanded) tr("收起", "Collapse") else tr("展开", "Expand"),
+                                    tint = colors.textMuted,
+                                    modifier = Modifier
+                                        .size(20.dp)
+                                        .graphicsLayer { rotationZ = chevronDeg }
+                                )
+                            }
+                        }
+
+                        AnimatedVisibility(visible = isExpanded) {
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                items.forEach { prof ->
+                                    InsetDivider()
+                                    val isDefault = prof.id == defaultProfileId
+                                    val testRes = testResults[prof.id]
+                                    val isTesting = testingProfileId == prof.id
+                                    val isSwitching = busyProfileId == prof.id
+                                    val isProfOAuth = prof.authType.equals("oauth", ignoreCase = true)
+                                    val ctxLabel = dev.rokbot.app.ui.chat.formatShortContextWindow(prof.contextWindowTokens)
+                                    val dispName = dev.rokbot.app.ui.chat.stripProviderNamePrefix(prof.name, prof.model, pName)
+                                    val fk = dev.rokbot.app.ui.chat.favoriteModelKey(group.providerId, prof.model)
+                                    val isFav = fk in favoriteModels
+                                    val itemBrand = resolveProfileBrandKey(
+                                        model = prof.model,
+                                        profileName = prof.name,
+                                        providerName = pName,
+                                        providerBaseUrl = group.providerBaseUrl,
+                                        oauthProviderId = provOAuthId
+                                    )
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .background(if (isDefault) activeRowBg else Color.Transparent)
+                                            .clickable(enabled = canEditDefault && !isDefault && busyProfileId == null) {
+                                                haptics.tick()
+                                                switchDefault(prof.id, activeEffort)
+                                            }
+                                    ) {
+                                        if (isDefault) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .align(Alignment.CenterStart)
+                                                    .width(3.dp)
+                                                    .height(34.dp)
+                                                    .clip(RoundedCornerShape(topEnd = 3.dp, bottomEnd = 3.dp))
+                                                    .background(activeBarColor)
+                                            )
+                                        }
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(start = 14.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            ModelBrandIcon(
+                                                brandKey = itemBrand,
+                                                fallbackLabel = dispName,
+                                                size = 30.dp,
+                                                framed = true
+                                            )
+                                            Spacer(Modifier.width(10.dp))
+                                            Column(
+                                                modifier = Modifier.weight(1f),
+                                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                                            ) {
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                                ) {
+                                                    Text(
+                                                        text = dispName,
+                                                        color = colors.textPrimary,
+                                                        fontSize = 14.sp,
+                                                        fontWeight = if (isDefault) FontWeight.SemiBold else FontWeight.Medium,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                        modifier = Modifier.weight(1f, fill = false)
+                                                    )
+                                                    if (isDefault || isSwitching) {
+                                                        Surface(
+                                                            shape = RoundedCornerShape(6.dp),
+                                                            color = colors.success.copy(alpha = 0.14f)
+                                                        ) {
+                                                            Text(
+                                                                text = if (isSwitching) "…" else tr("默认", "Default"),
+                                                                color = colors.success,
+                                                                fontSize = 10.sp,
+                                                                fontWeight = FontWeight.SemiBold,
+                                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                                                            )
+                                                        }
+                                                    }
+                                                    if (!ctxLabel.isNullOrBlank()) {
+                                                        Surface(
+                                                            shape = RoundedCornerShape(6.dp),
+                                                            color = colors.bgSurface2
+                                                        ) {
+                                                            Text(
+                                                                text = ctxLabel,
+                                                                color = colors.textSecondary,
+                                                                fontSize = 10.sp,
+                                                                fontWeight = FontWeight.Medium,
+                                                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                                                            )
+                                                        }
+                                                    }
+                                                    if (isProfOAuth) {
+                                                        QuickAuthBadge(
+                                                            authType = prof.authType,
+                                                            accountLabel = prof.accountLabel,
+                                                            oauthStatus = prof.oauthStatus,
+                                                            oauthExpiresAtMs = prof.oauthExpiresAtMs
+                                                        )
+                                                    }
+                                                }
+                                                Text(
+                                                    text = prof.model,
+                                                    color = colors.textMuted,
+                                                    fontSize = 11.5.sp,
+                                                    fontFamily = FontFamily.Monospace,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                            if (canEditDefault) {
+                                                Spacer(Modifier.width(6.dp))
+                                                if (canShowAdminOAuthRefreshAction(canEditDefault, prof, hasCallback = true)) {
+                                                    val isRefreshingRow = refreshingOAuthProfileId == prof.id
+                                                    Surface(
+                                                        onClick = { triggerOAuthRefresh(prof) },
+                                                        enabled = refreshingOAuthProfileId == null,
+                                                        shape = RoundedCornerShape(RokBotRadius.pill),
+                                                        color = colors.warning.copy(alpha = if (colors.isDark) 0.22f else 0.14f)
+                                                    ) {
+                                                        Text(
+                                                            text = if (isRefreshingRow) "…" else tr("刷新", "Refresh"),
+                                                            color = colors.warning,
+                                                            fontSize = 11.sp,
+                                                            fontWeight = FontWeight.SemiBold,
+                                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                                        )
+                                                    }
+                                                    Spacer(Modifier.width(4.dp))
+                                                }
+                                                if (testRes != null) {
+                                                    Surface(
+                                                        shape = RoundedCornerShape(RokBotRadius.pill),
+                                                        color = (if (testRes.ok) colors.success else colors.danger).copy(alpha = 0.12f)
+                                                    ) {
+                                                        Text(
+                                                            text = if (testRes.ok) "${testRes.latencyMs}ms" else tr("失败", "Err"),
+                                                            color = if (testRes.ok) colors.success else colors.danger,
+                                                            fontSize = 10.5.sp,
+                                                            fontWeight = FontWeight.SemiBold,
+                                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
+                                                        )
+                                                    }
+                                                    Spacer(Modifier.width(4.dp))
+                                                }
+                                                Surface(
+                                                    onClick = { if (!isTesting) { haptics.tick(); runProfileTest(prof.id, fromHero = false) } },
+                                                    shape = RoundedCornerShape(RokBotRadius.pill),
+                                                    color = colors.bgSurface2,
+                                                    border = BorderStroke(0.6.dp, colors.border)
+                                                ) {
+                                                    Text(
+                                                        text = if (isTesting) "…" else tr("测试", "Test"),
+                                                        color = colors.textSecondary,
+                                                        fontSize = 11.sp,
+                                                        fontWeight = FontWeight.Medium,
+                                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                                                    )
+                                                }
+                                            }
+                                            IconButton(
+                                                onClick = {
+                                                    haptics.tick()
+                                                    favoriteModels = dev.rokbot.app.ui.chat.ModelFavoritesStore.toggle(context, fk)
+                                                },
+                                                modifier = Modifier.size(34.dp)
+                                            ) {
+                                                Icon(
+                                                    imageVector = if (isFav) Icons.Rounded.Star else Icons.Rounded.StarOutline,
+                                                    contentDescription = if (isFav) tr("取消收藏", "Unfavorite") else tr("收藏", "Favorite"),
+                                                    tint = if (isFav) Color(0xFFF59E0B) else colors.textMuted.copy(alpha = 0.5f),
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }

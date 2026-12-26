@@ -2530,7 +2530,7 @@ async function main(): Promise<void> {
     const responseHeaders = details.responseHeaders;
     const isVnc = details.url.includes('/vnc/');
     const isPluginUi =
-      details.url.includes('/plugins/agy-remote') ||
+      details.url.includes('/plugins/') ||
       details.url.includes('/plugin-ui/') ||
       details.url.includes('/local/plugins/');
     if (!responseHeaders || (!isVnc && !isPluginUi)) {
@@ -2588,7 +2588,7 @@ async function main(): Promise<void> {
       const maybeVoice = details.url.includes('/local/voice/');
       const maybeVnc = details.url.includes('/vnc/');
       const maybePluginUi =
-        details.url.includes('/plugins/agy-remote') ||
+        details.url.includes('/plugins/') ||
         details.url.includes('/plugin-ui/') ||
         details.url.includes('/local/plugins/');
       if (!maybeVoice && !maybeVnc && !maybePluginUi) {

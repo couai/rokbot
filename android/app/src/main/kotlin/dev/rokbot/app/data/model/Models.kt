@@ -1756,10 +1756,36 @@ data class InstalledPluginRecord(
 )
 
 @Serializable
+data class PluginRuntimeWorkbenchTab(
+    val id: String = "",
+    val pluginId: String = "",
+    val pluginName: PluginI18nText = PluginI18nText(),
+    val title: PluginI18nText = PluginI18nText(),
+    val icon: String? = null,
+    val renderMode: String = "iframe",
+    val entryUrl: String? = null,
+    val uiPath: String? = null,
+    val order: Int = 100
+)
+
+@Serializable
+data class PluginRuntimeDeepLink(
+    val pluginId: String = "",
+    val pluginName: PluginI18nText = PluginI18nText(),
+    val pathPrefix: String = "",
+    val openMode: String = "panel",
+    val workbenchTabId: String? = null,
+    val title: PluginI18nText? = null,
+    val icon: String? = null
+)
+
+@Serializable
 data class PluginRuntimeResponse(
     val ok: Boolean = true,
     val themeTokens: Map<String, String> = emptyMap(),
     val slots: Map<String, List<PluginRuntimeSlotItem>> = emptyMap(),
+    val workbenchTabs: List<PluginRuntimeWorkbenchTab> = emptyList(),
+    val deepLinks: List<PluginRuntimeDeepLink> = emptyList(),
     val slashCommands: List<PluginRuntimeSlashCommand> = emptyList(),
     val tools: List<PluginRuntimeTool> = emptyList(),
     val plugins: List<InstalledPluginRecord> = emptyList()

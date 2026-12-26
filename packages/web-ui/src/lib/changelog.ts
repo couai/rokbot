@@ -18,6 +18,37 @@ export interface ChangelogRelease {
 
 export const BUILTIN_CHANGELOG: ChangelogRelease[] = [
   {
+    version: '0.1.30',
+    date: '2026-12-26',
+    highlightsZh: [
+      'Host v0.1.23 修复 agy-remote 完成/等待审批触发器在 Tunnel 模式及带 projectId/projectName 过滤时无法触发的问题（#347），并补齐事件元数据与触发器可观测性日志；支持在发起任务与发消息工具中附带图片附件。',
+      'Host v0.1.23 新增可选 voiceCall 场景路由（轻量语音 sidecar，#340），优化 widget/表单选择回传标签与 reasoning 标签隔离（#345），Routine cron 时区默认跟随 userTimeZone 并支持 schema 推送 URL 键（#339），支持热插拔 manifest 声明的插件 Deep Link。',
+      '修复运行中或已读会话出现幻影未读蓝点的问题，并重设计模型选择体验（官方厂商图标与可折叠 Provider 列表）。',
+    ],
+    highlightsEn: [
+      'Host v0.1.23 fixes agy-remote task_done/waiting_for_user triggers over WS tunnels (#347) with projectId/projectName enrichment and trigger observability logging, and adds image attachment support for agy-remote task/message tools.',
+      'Host v0.1.23 adds optional voiceCall scenario routing with a lightweight voice sidecar (#340), formats widget/form selection follow-ups with labels while isolating reasoning tags (#345), defaults routine cron timeZone to userTimeZone and supports schema push URL keys (#339), and supports hot-pluggable manifest-declared plugin deep links.',
+      'Fixed phantom unread blue dots for running and already-read chats, and refreshed the model picker experience with official vendor icons and collapsible provider lists.',
+    ],
+    items: [
+      {
+        zh: 'Host v0.1.23 修复 agy-remote 完成/等待审批触发器在 Tunnel 模式及带 projectId/projectName 过滤时无法触发的问题（#347），并补齐事件元数据与触发器可观测性日志；支持在发起任务与发消息工具中附带图片附件。',
+        en: 'Host v0.1.23 fixes agy-remote task_done/waiting_for_user triggers over WS tunnels (#347) with projectId/projectName enrichment and trigger observability logging, and adds image attachment support for agy-remote task/message tools.',
+        platforms: ['all'],
+      },
+      {
+        zh: 'Host v0.1.23 新增可选 voiceCall 场景路由（轻量语音 sidecar，#340），优化 widget/表单选择回传标签与 reasoning 标签隔离（#345），Routine cron 时区默认跟随 userTimeZone 并支持 schema 推送 URL 键（#339），支持热插拔 manifest 声明的插件 Deep Link。',
+        en: 'Host v0.1.23 adds optional voiceCall scenario routing with a lightweight voice sidecar (#340), formats widget/form selection follow-ups with labels while isolating reasoning tags (#345), defaults routine cron timeZone to userTimeZone and supports schema push URL keys (#339), and supports hot-pluggable manifest-declared plugin deep links.',
+        platforms: ['all'],
+      },
+      {
+        zh: '修复运行中或已读会话出现幻影未读蓝点的问题，并重设计模型选择体验（官方厂商图标与可折叠 Provider 列表）。',
+        en: 'Fixed phantom unread blue dots for running and already-read chats, and refreshed the model picker experience with official vendor icons and collapsible provider lists.',
+        platforms: ['all'],
+      },
+    ],
+  },
+  {
     version: '0.1.29',
     date: '2026-12-26',
     highlightsZh: [

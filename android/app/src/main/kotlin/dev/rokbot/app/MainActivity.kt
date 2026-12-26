@@ -47,11 +47,18 @@ import androidx.lifecycle.lifecycleScope
 import dev.rokbot.app.data.repo.ChatRepository
 import dev.rokbot.app.ui.chat.AgentExchangeScreen
 import dev.rokbot.app.ui.chat.ChatScreen
+import dev.rokbot.app.ui.chat.LocalActivePluginDeepLinks
 import dev.rokbot.app.ui.chat.LocalInAppLinkHandler
 import dev.rokbot.app.ui.chat.LocalVoiceCallController
+import dev.rokbot.app.ui.chat.ResolvedPluginDeepLink
 import dev.rokbot.app.ui.chat.VoiceCallSessionController
 import dev.rokbot.app.ui.chat.VoiceCallSessionHost
+import dev.rokbot.app.ui.chat.buildActivePluginDeepLinkRules
+import dev.rokbot.app.ui.chat.buildPluginPanelUrl
+import dev.rokbot.app.ui.chat.isHostRelativeUrl
 import dev.rokbot.app.ui.chat.isInAppDeepLinkUrl
+import dev.rokbot.app.ui.chat.isPluginScopedUrl
+import dev.rokbot.app.ui.chat.resolveActivePluginDeepLink
 import dev.rokbot.app.ui.components.LocalAvatarStyle
 import dev.rokbot.app.ui.components.LocalBackSwipeCompleting
 import dev.rokbot.app.ui.components.LocalToastController
@@ -141,6 +148,14 @@ class MainActivity : ComponentActivity() {
                     RootConfig(it.isPaired, it.appearance, it.language, it.avatarStyle)
                 }
             )
+            val pluginRuntime by remember(repository) {
+                repository.homeState
+                    .map { it.pluginRuntime }
+                    .distinctUntilChanged()
+            }.collectAsState(initial = repository.homeState.value.pluginRuntime)
+            val activePluginDeepLinks = remember(pluginRuntime) {
+                buildActivePluginDeepLinkRules(pluginRuntime)
+            }
             val pendingCallCrash by repository.pendingCallCrashRecovery.collectAsState()
             val context = LocalContext.current
             val scope = rememberCoroutineScope()
@@ -287,6 +302,7 @@ class MainActivity : ComponentActivity() {
                 LocalAvatarStyle provides BotAvatarStyle.fromId(rootConfig.avatarStyle),
                 LocalVoiceCallController provides voiceCallController,
                 LocalToastController provides toastController,
+                LocalActivePluginDeepLinks provides activePluginDeepLinks,
                 LocalInAppLinkHandler provides { rawUrl ->
                     if (isInAppDeepLinkUrl(rawUrl)) {
                         dispatchDeepLink(Uri.parse(rawUrl), navController, voiceCallController, activeGatewayUrl)
@@ -443,13 +459,15 @@ class MainActivity : ComponentActivity() {
                                     }
                                 )
                             }
-                            pluginDeepLinkPanel?.let { (_, panelTitle, panelUrl) ->
-                                PluginWebPanelDialog(
-                                    title = panelTitle,
-                                    url = panelUrl,
-                                    onDismiss = { activePluginDeepLinkPanel.value = null }
-                                )
-                            }
+                        }
+
+                        pluginDeepLinkPanel?.let { (_, panelTitle, panelUrl) ->
+                            PluginWebPanelDialog(
+                                title = panelTitle,
+                                url = panelUrl,
+                                authToken = Storage.getToken(this@MainActivity)?.takeIf { it.isNotBlank() },
+                                onDismiss = { activePluginDeepLinkPanel.value = null }
+                            )
                         }
                         }
                     }
@@ -487,52 +505,61 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun openPluginDeepLinkPanel(
-        pluginId: String,
-        conversationId: String?,
-        machineId: String?,
+        resolved: ResolvedPluginDeepLink,
         gatewayUrl: String?
     ) {
         lifecycleScope.launch {
-            val base = (gatewayUrl
-                ?: repository.api.currentGatewayUrl()
-                ?: repository.api.resolveGatewayUrl()
-                ?: Storage.getGatewayUrl(this@MainActivity))
+            val base = (selectEffectiveHttpGatewayUrl(gatewayUrl, null)
+                ?: selectEffectiveHttpGatewayUrl(repository.api.currentGatewayUrl(), null)
+                ?: selectEffectiveHttpGatewayUrl(repository.api.resolveGatewayUrl(), null)
+                ?: selectEffectiveHttpGatewayUrl(Storage.getGatewayUrl(this@MainActivity), null))
                 .orEmpty()
                 .trimEnd('/')
-            if (base.isBlank()) return@launch
+            val isZh = Localize.isChinese(this@MainActivity)
+            if (base.isBlank()) {
+                Toast.makeText(
+                    this@MainActivity,
+                    if (isZh) "未连接到 Host，无法打开插件页面" else "Host unavailable for plugin page",
+                    Toast.LENGTH_SHORT
+                ).show()
+                return@launch
+            }
             val isDark = UiChrome.isDark(this@MainActivity)
             val themeParam = if (isDark) "dark" else "light"
-            val langParam = if (Localize.isChinese(this@MainActivity)) "zh" else "en"
-            val ticketInfo = repository.api.issuePluginUiTicket(pluginId)
-            val basePath = if (pluginId == "agy-remote") {
-                if (!conversationId.isNullOrBlank()) {
-                    "/plugins/agy-remote/c/${Uri.encode(conversationId)}"
-                } else {
-                    "/plugins/agy-remote/"
-                }
-            } else {
-                "/plugin-ui/${Uri.encode(pluginId)}/"
+            val langParam = if (isZh) "zh" else "en"
+            val ticketInfo = repository.api.issuePluginUiTicket(resolved.rule.pluginId)
+            val rawUrl = buildPluginPanelUrl(
+                gatewayBaseUrl = base,
+                resolved = resolved,
+                ticket = ticketInfo?.first,
+                ticketUiUrl = ticketInfo?.second,
+                theme = themeParam,
+                lang = langParam
+            )
+            val title = resolved.rule.resolveTitle(isZh)
+            activePluginDeepLinkPanel.value = Triple(resolved.rule.pluginId, title, rawUrl)
+        }
+    }
+
+    private fun openHostRelativeExternalUrl(relativePath: String, gatewayUrl: String?) {
+        lifecycleScope.launch {
+            val base = (selectEffectiveHttpGatewayUrl(gatewayUrl, null)
+                ?: selectEffectiveHttpGatewayUrl(repository.api.currentGatewayUrl(), null)
+                ?: selectEffectiveHttpGatewayUrl(repository.api.resolveGatewayUrl(), null)
+                ?: selectEffectiveHttpGatewayUrl(Storage.getGatewayUrl(this@MainActivity), null))
+                .orEmpty()
+                .trimEnd('/')
+            val resolved = if (base.isNotBlank()) "$base$relativePath" else ""
+            val opened = resolved.isNotBlank() && runCatching {
+                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(resolved)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            }.isSuccess
+            if (!opened) {
+                Toast.makeText(
+                    this@MainActivity,
+                    if (Localize.isChinese(this@MainActivity)) "无法打开链接" else "Unable to open link",
+                    Toast.LENGTH_SHORT
+                ).show()
             }
-            val rawUrl = buildString {
-                if (ticketInfo != null && ticketInfo.second.isNotBlank() && conversationId.isNullOrBlank()) {
-                    append(if (ticketInfo.second.startsWith("http")) ticketInfo.second else "$base${if (ticketInfo.second.startsWith("/")) "" else "/"}${ticketInfo.second}")
-                } else {
-                    append("$base$basePath")
-                }
-                val params = mutableListOf("theme=$themeParam", "lang=$langParam")
-                if (ticketInfo != null && ticketInfo.first.isNotBlank() && !contains("ticket=")) {
-                    params.add("ticket=${Uri.encode(ticketInfo.first)}")
-                }
-                if (!machineId.isNullOrBlank() && !contains("machine=")) {
-                    params.add("machine=${Uri.encode(machineId)}")
-                }
-                if (params.isNotEmpty()) {
-                    append(if (contains("?")) "&" else "?")
-                    append(params.joinToString("&"))
-                }
-            }
-            val title = if (pluginId == "agy-remote") "Antigravity Remote" else pluginId
-            activePluginDeepLinkPanel.value = Triple(pluginId, title, rawUrl)
         }
     }
 
@@ -589,27 +616,39 @@ class MainActivity : ComponentActivity() {
             return
         }
 
+        if (isPluginScopedUrl(raw)) {
+            val activeRules = buildActivePluginDeepLinkRules(repository.homeState.value.pluginRuntime)
+            val resolved = resolveActivePluginDeepLink(raw, activeRules)
+            if (resolved != null) {
+                openPluginDeepLinkPanel(resolved, gatewayUrl)
+            } else {
+                Toast.makeText(
+                    this,
+                    if (Localize.isChinese(this)) "该插件未启用或未安装" else "This plugin is not enabled or installed",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+            return
+        }
+
+        if (isHostRelativeUrl(raw)) {
+            val canvasMatch = Regex("/canvas/app/([^/?#\\s]+)", RegexOption.IGNORE_CASE).find(raw)
+            val canvasId = canvasMatch?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() }
+            if (canvasId != null) {
+                NativeActivityLauncher.launchCanvas(this, canvasId, null)
+            } else {
+                openHostRelativeExternalUrl(raw.trim(), gatewayUrl)
+            }
+            return
+        }
+
         if (host == "updates" || host == "update") {
             startActivity(Intent(this, dev.rokbot.nativeapp.UpdateActivity::class.java))
             return
         }
 
-        if (host == "plugins") {
-            val pluginId = parsed.pathSegments.firstOrNull()?.takeIf { it.isNotBlank() } ?: "agy-remote"
-            val convId = parsed.getQueryParameter("c") ?: parsed.getQueryParameter("conversationId")
-            val machineId = parsed.getQueryParameter("machine")
-            openPluginDeepLinkPanel(pluginId, convId, machineId, gatewayUrl)
-            return
-        }
-
         if (host == "agent") {
             val agentId = AppContextHolder.parseAgentId(parsed) ?: parsed.pathSegments.firstOrNull()
-            if (agentId?.equals("agy-remote", ignoreCase = true) == true) {
-                val convId = parsed.getQueryParameter("c") ?: parsed.getQueryParameter("conversationId")
-                val machineId = parsed.getQueryParameter("machine")
-                openPluginDeepLinkPanel("agy-remote", convId, machineId, gatewayUrl)
-                return
-            }
             if (!agentId.isNullOrBlank()) {
                 repository.primeChatFromMemoryCache(agentId)
                 navController.navigate("home") {

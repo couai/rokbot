@@ -856,9 +856,11 @@ fun AppUpdateScreen(
                         }
                         Spacer(Modifier.width(10.dp))
                         val hostBusy = adminActionBusy == "host"
+                        val hostCanUpdate = overview.host.updateAvailable && !overview.host.latestVersion.isNullOrBlank()
+                        val hostEnabled = adminActionBusy == null && hostCanUpdate
                         OutlinedButton(
                             onClick = {
-                                if (adminActionBusy != null) return@OutlinedButton
+                                if (!hostEnabled) return@OutlinedButton
                                 adminActionBusy = "host"
                                 adminStatusNotice = if (isZh) "正在无感更新 Host 服务…" else "Updating Host seamlessly…"
                                 scope.launch {
@@ -878,18 +880,14 @@ fun AppUpdateScreen(
                                     adminActionBusy = null
                                 }
                             },
-                            enabled = adminActionBusy == null,
+                            enabled = hostEnabled,
                             shape = RoundedCornerShape(10.dp),
                             border = BorderStroke(1.dp, colors.border),
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                         ) {
                             Text(
-                                text = when {
-                                    hostBusy -> tr("更新中…", "Updating…")
-                                    overview.host.updateAvailable -> tr("无感更新", "Update")
-                                    else -> tr("重新应用", "Re-apply")
-                                },
-                                color = colors.textPrimary,
+                                text = if (hostBusy) tr("更新中…", "Updating…") else tr("无感更新", "Update"),
+                                color = if (hostEnabled) colors.textPrimary else colors.textMuted,
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Medium
                             )
@@ -928,9 +926,11 @@ fun AppUpdateScreen(
                         }
                         Spacer(Modifier.width(10.dp))
                         val webBusy = adminActionBusy == "web"
+                        val webCanUpdate = overview.web.updateAvailable && !overview.web.latestVersion.isNullOrBlank()
+                        val webEnabled = adminActionBusy == null && webCanUpdate
                         OutlinedButton(
                             onClick = {
-                                if (adminActionBusy != null) return@OutlinedButton
+                                if (!webEnabled) return@OutlinedButton
                                 adminActionBusy = "web"
                                 adminStatusNotice = if (isZh) "正在热更新 Web UI…" else "Hot-updating Web UI…"
                                 scope.launch {
@@ -949,18 +949,14 @@ fun AppUpdateScreen(
                                     adminActionBusy = null
                                 }
                             },
-                            enabled = adminActionBusy == null,
+                            enabled = webEnabled,
                             shape = RoundedCornerShape(10.dp),
                             border = BorderStroke(1.dp, colors.border),
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                         ) {
                             Text(
-                                text = when {
-                                    webBusy -> tr("更新中…", "Updating…")
-                                    overview.web.updateAvailable -> tr("热更新", "Hot Update")
-                                    else -> tr("重新应用", "Re-apply")
-                                },
-                                color = colors.textPrimary,
+                                text = if (webBusy) tr("更新中…", "Updating…") else tr("热更新", "Hot Update"),
+                                color = if (webEnabled) colors.textPrimary else colors.textMuted,
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Medium
                             )
@@ -1016,9 +1012,16 @@ fun AppUpdateScreen(
                             Spacer(Modifier.width(8.dp))
                             val compKey = "comp:${comp.id}"
                             val compBusy = adminActionBusy == compKey
+                            val compInProgress = comp.updateState in setOf("downloading", "verifying", "installing")
+                            val compCanUpdate =
+                                comp.online &&
+                                    comp.updateAvailable &&
+                                    !comp.latestVersion.isNullOrBlank() &&
+                                    !compInProgress
+                            val compEnabled = adminActionBusy == null && compCanUpdate
                             OutlinedButton(
                                 onClick = {
-                                    if (adminActionBusy != null) return@OutlinedButton
+                                    if (!compEnabled) return@OutlinedButton
                                     adminActionBusy = compKey
                                     adminStatusNotice = if (isZh) "已向桌面端发送更新指令…" else "Sending update command…"
                                     scope.launch {
@@ -1041,14 +1044,14 @@ fun AppUpdateScreen(
                                         adminActionBusy = null
                                     }
                                 },
-                                enabled = adminActionBusy == null && comp.online,
+                                enabled = compEnabled,
                                 shape = RoundedCornerShape(10.dp),
                                 border = BorderStroke(1.dp, colors.border),
                                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
                             ) {
                                 Text(
                                     text = if (compBusy) tr("发送中…", "Sending…") else tr("更新并重启", "Update & Restart"),
-                                    color = if (comp.online) colors.textPrimary else colors.textMuted,
+                                    color = if (compEnabled) colors.textPrimary else colors.textMuted,
                                     fontSize = 11.5.sp,
                                     fontWeight = FontWeight.Medium
                                 )

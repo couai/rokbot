@@ -261,6 +261,122 @@ export function estimateMp3DurationMs(buf: Buffer, text: string, speed = 1.0): n
   return Math.max(250, Math.round((cleanLen * 90) / Math.max(0.5, speed)));
 }
 
+const CJK_DIGIT_MAP: Record<string, number> = {
+  零: 0,
+  〇: 0,
+  一: 1,
+  二: 2,
+  两: 2,
+  三: 3,
+  四: 4,
+  五: 5,
+  六: 6,
+  七: 7,
+  八: 8,
+  九: 9,
+};
+
+function normalizeChineseNumerals(input: string): string {
+  // Normalize 0–99 Chinese numeral sequences (e.g. "四点二十四分" -> "4点24分") so echo matching works across STT digit formats.
+  return input.replace(/[一二两三四五六七八九]?十[一二三四五六七八九]?|[零〇一二两三四五六七八九]/g, (m) => {
+    if (m.includes('十')) {
+      const [tensRaw, onesRaw] = m.split('十');
+      const tens = tensRaw ? (CJK_DIGIT_MAP[tensRaw] ?? 1) : 1;
+      const ones = onesRaw ? (CJK_DIGIT_MAP[onesRaw] ?? 0) : 0;
+      return String(tens * 10 + ones);
+    }
+    const d = CJK_DIGIT_MAP[m];
+    return d !== undefined ? String(d) : m;
+  });
+}
+
+function normalizeForEchoMatch(raw: string): string {
+  return normalizeChineseNumerals(raw.toLowerCase()).replace(/[^\p{L}\p{N}]/gu, '');
+}
+
+function isEligibleEchoClause(normClause: string): boolean {
+  const cjkCount = (normClause.match(/[\u4e00-\u9fff]/g) ?? []).length;
+  if (cjkCount >= 5) return true;
+  if (cjkCount >= 2 && normClause.length >= 8) return true;
+  return normClause.length >= 14;
+}
+
+function lcsLength(a: string, b: string): number {
+  const m = a.length;
+  const n = b.length;
+  if (m === 0 || n === 0) return 0;
+  let prev = new Uint16Array(n + 1);
+  let curr = new Uint16Array(n + 1);
+  for (let i = 1; i <= m; i++) {
+    const ca = a.charCodeAt(i - 1);
+    for (let j = 1; j <= n; j++) {
+      curr[j] = ca === b.charCodeAt(j - 1) ? prev[j - 1]! + 1 : Math.max(prev[j]!, curr[j - 1]!);
+    }
+    const tmp = prev;
+    prev = curr;
+    curr = tmp;
+    curr.fill(0);
+  }
+  return prev[n]!;
+}
+
+function computeEchoOverlapScore(normClause: string, normAssistant: string): number {
+  if (!normClause || !normAssistant) return 0;
+  if (normAssistant.includes(normClause)) return 1;
+  const clen = normClause.length;
+  const winLen = Math.min(normAssistant.length, clen + 4);
+  const step = Math.max(1, Math.floor(clen / 4));
+  let best = 0;
+  for (let start = 0; start <= Math.max(0, normAssistant.length - clen + 2); start += step) {
+    const window = normAssistant.slice(start, start + winLen);
+    if (window.length < Math.min(4, clen)) break;
+    const score = lcsLength(normClause, window) / clen;
+    if (score > best) best = score;
+    if (best >= 0.85) break;
+  }
+  return best;
+}
+
+/**
+ * Strip speaker-leaked assistant echo from an STT transcript (pure self-echo -> '',
+ * or leading echoed assistant clause followed by real user speech -> user speech only).
+ * Short utterances (< 5 CJK chars / < 14 Latin chars) are never stripped to avoid false positives.
+ */
+export function stripAssistantEchoFromTranscript(transcript: string, recentAssistantText: string): string {
+  const trimmed = transcript.trim();
+  if (!trimmed || !recentAssistantText.trim()) return trimmed;
+  const normAssistant = normalizeForEchoMatch(recentAssistantText);
+  const normFull = normalizeForEchoMatch(trimmed);
+  if (!normAssistant || !normFull) return trimmed;
+
+  if (isEligibleEchoClause(normFull) && computeEchoOverlapScore(normFull, normAssistant) >= 0.7) {
+    return '';
+  }
+
+  // Split by strong sentence terminators (grouping runs like "……", "...", "？！") while keeping terminators attached.
+  const clauses = (trimmed.match(/[^。！？!?…\n]+(?:[。！？!?…\n]+|$)/gu) ?? [trimmed])
+    .map((c) => c.trim())
+    .filter(Boolean);
+  if (clauses.length <= 1) return trimmed;
+
+  let dropCount = 0;
+  while (dropCount < clauses.length) {
+    const normClause = normalizeForEchoMatch(clauses[dropCount]!);
+    if (!isEligibleEchoClause(normClause)) break;
+    if (computeEchoOverlapScore(normClause, normAssistant) >= 0.65) {
+      dropCount += 1;
+    } else {
+      break;
+    }
+  }
+  if (dropCount === 0) return trimmed;
+  return clauses
+    .slice(dropCount)
+    .join(' ')
+    .replace(/^[。！？!?….,，、\s]+/u, '')
+    .trim();
+}
+
 /**
  * Synthesize real speech audio via `rokbot-tts` (POST /v1/audio/speech, MP3).
  * Falls back to local audible demo WAV only when `ROKBOT_TTS_URL` is disabled or unreachable.
@@ -1418,7 +1534,13 @@ export class VoiceGateway {
     let speechChunks = 0;
     let userPcmBuffers: Buffer[] = [];
     let userPcmBytes = 0;
+    let preRollFrames: Buffer[] = [];
+    const PRE_ROLL_FRAMES = 18; // 360ms pre-onset ring buffer at 20ms/frame
+    const POST_PLAYBACK_ECHO_COOLDOWN_MS = 350;
+    const ECHO_FILTER_WINDOW_MS = 18_000;
     const MAX_USER_PCM_BYTES = 2000 * VAD_FRAME_BYTES;
+    let postPlaybackCooldownUntilMs = 0;
+    let lastAssistantEchoContext: { text: string; atMs: number } | null = null;
     let inSpeech = false;
     let speechAccumMs = 0;
     let silenceAccumMs = 0;
@@ -1444,6 +1566,7 @@ export class VoiceGateway {
       speechChunks = 0;
       userPcmBuffers = [];
       userPcmBytes = 0;
+      preRollFrames = [];
       inSpeech = false;
       speechAccumMs = 0;
       silenceAccumMs = 0;
@@ -1464,9 +1587,29 @@ export class VoiceGateway {
     const enqueueTurn = (itemId: string, userText: string, userPcm: Buffer | null) => {
       turnQueue = turnQueue
         .then(() =>
-          this.processVoiceTurn(session, activeCall, sendEvent, itemId, userText, userPcm, callTurns, (next) => {
-            activeResponse = next;
-          }),
+          this.processVoiceTurn(
+            session,
+            activeCall,
+            sendEvent,
+            itemId,
+            userText,
+            userPcm,
+            callTurns,
+            (next) => {
+              activeResponse = next;
+            },
+            {
+              getRecentAssistantEcho: () =>
+                lastAssistantEchoContext && Date.now() - lastAssistantEchoContext.atMs <= ECHO_FILTER_WINDOW_MS
+                  ? lastAssistantEchoContext.text
+                  : null,
+              onAssistantSpoken: (spokenText: string) => {
+                if (spokenText.trim()) {
+                  lastAssistantEchoContext = { text: spokenText.trim(), atMs: Date.now() };
+                }
+              },
+            },
+          ),
         )
         .catch((err) => {
           sendEvent('error', {
@@ -1543,18 +1686,36 @@ export class VoiceGateway {
           const sampleCount = Math.floor(frame.length / 2);
           if (sampleCount <= 0) continue;
 
-          if (userPcmBytes + frame.length <= MAX_USER_PCM_BYTES) {
-            userPcmBuffers.push(frame);
-            userPcmBytes += frame.length;
-          }
           const frameMs = (sampleCount / SAMPLE_RATE) * 1000;
           totalBufferMs += frameMs;
           speechChunks += 1;
 
-          if (!vadConfig.vadEnabled) continue;
+          if (!vadConfig.vadEnabled) {
+            if (userPcmBytes + frame.length <= MAX_USER_PCM_BYTES) {
+              userPcmBuffers.push(frame);
+              userPcmBytes += frame.length;
+            }
+            continue;
+          }
+          if (Date.now() < postPlaybackCooldownUntilMs) {
+            // Brief room-echo tail cooldown right after client confirms speaker playback drained.
+            continue;
+          }
           if (session.audioProcessing === 'legacy' && activeResponse && !activeResponse.completed && !activeResponse.cancelled) {
             // Half-duplex speaker echo guard matching legacy Host: ignore mic while Bot reply is active.
             continue;
+          }
+
+          if (inSpeech) {
+            if (userPcmBytes + frame.length <= MAX_USER_PCM_BYTES) {
+              userPcmBuffers.push(frame);
+              userPcmBytes += frame.length;
+            }
+          } else {
+            preRollFrames.push(frame);
+            if (preRollFrames.length > PRE_ROLL_FRAMES) {
+              preRollFrames.shift();
+            }
           }
 
           const rms = computePcm16Rms(frame);
@@ -1568,6 +1729,9 @@ export class VoiceGateway {
               speechAccumMs += frameMs;
               if (speechAccumMs >= vadConfig.onsetMs) {
                 inSpeech = true;
+                userPcmBuffers = preRollFrames.slice();
+                userPcmBytes = userPcmBuffers.reduce((acc, b) => acc + b.length, 0);
+                preRollFrames = [];
                 cancelActiveResponse();
                 sendEvent('input_audio_buffer.speech_started', {
                   item_id: currentTurnItemId,
@@ -1611,7 +1775,8 @@ export class VoiceGateway {
         const itemId = reqItemId || `item-${uuid().slice(0, 8)}`;
         const audioEndMs = totalBufferMs > 0 ? Math.round(totalBufferMs) : speechChunks * 20;
         sendEvent('input_audio_buffer.speech_stopped', { item_id: itemId, audio_end_ms: audioEndMs });
-        const userPcm = userPcmBuffers.length > 0 ? Buffer.concat(userPcmBuffers) : null;
+        const committedFrames = userPcmBuffers.length > 0 ? userPcmBuffers : preRollFrames;
+        const userPcm = committedFrames.length > 0 ? Buffer.concat(committedFrames) : null;
         resetTurnAudioState();
         pendingAutoCommitDedup = false;
         turnCounter += 1;
@@ -1654,9 +1819,14 @@ export class VoiceGateway {
           content_index: contentIndex,
           audio_end_ms: audioEndMs,
         });
+        postPlaybackCooldownUntilMs = 0;
       } else if (type === 'response.playback.done') {
-        // Client confirmed speaker buffer drained; accept cleanly without error.
+        // Client confirmed speaker buffer drained: drop any speaker echo captured during playback
+        // and apply a brief room-echo tail cooldown before resuming VAD capture.
+        resetTurnAudioState();
+        postPlaybackCooldownUntilMs = Date.now() + POST_PLAYBACK_ECHO_COOLDOWN_MS;
       } else if (type === 'response.cancel') {
+        postPlaybackCooldownUntilMs = 0;
         if (!cancelActiveResponse()) {
           sendEvent('response.cancelled', {});
         }
@@ -1847,6 +2017,10 @@ export class VoiceGateway {
         abortController: AbortController;
       } | null,
     ) => void,
+    echoHooks?: {
+      getRecentAssistantEcho: () => string | null;
+      onAssistantSpoken: (text: string) => void;
+    },
   ): Promise<void> {
     const now = Date.now();
     const agent = this.db.getAgentRecord(session.agentId);
@@ -1855,6 +2029,7 @@ export class VoiceGateway {
 
     let resolvedUserText = userText.trim();
     let userWav: Buffer | null = null;
+    let sttDroppedAsEcho = false;
     if (userPcm && userPcm.length > 0) {
       userWav = encodePcm16ToWav(userPcm, SAMPLE_RATE, 1);
       if (!resolvedUserText) {
@@ -1866,9 +2041,23 @@ export class VoiceGateway {
           fetchImpl: this.fetchImpl,
         });
         if (stt?.text) {
-          resolvedUserText = stt.text;
+          const recentBotText = echoHooks?.getRecentAssistantEcho() ?? null;
+          if (recentBotText) {
+            const cleaned = stripAssistantEchoFromTranscript(stt.text, recentBotText);
+            if (!cleaned) {
+              sttDroppedAsEcho = true;
+            } else {
+              resolvedUserText = cleaned;
+            }
+          } else {
+            resolvedUserText = stt.text;
+          }
         }
       }
+    }
+    if (sttDroppedAsEcho) {
+      // Pure speaker self-echo transcribed from playback; ignore silently without triggering a self-reply.
+      return;
     }
     if (!resolvedUserText) {
       // Fail closed when real audio PCM was submitted in non-demo mode and STT produced nothing
@@ -1922,6 +2111,7 @@ export class VoiceGateway {
       callTurns.push({ speaker: 'user', text: resolvedUserText, timestampMs: now, hasCachedAudio: userCached });
       const partial = streamedReplySoFar.trim();
       if (partial) {
+        echoHooks?.onAssistantSpoken(partial);
         callTurns.push({
           speaker: 'assistant',
           text: `${partial} [interrupted]`,
@@ -2085,6 +2275,7 @@ export class VoiceGateway {
     }
 
     respState.completed = true;
+    echoHooks?.onAssistantSpoken(replyText);
     sendEvent('response.audio_transcript.done', { response_id: respId, item_id: outItemId, transcript: replyText });
     sendEvent('response.audio.done', { response_id: respId });
     sendEvent('response.playback.done', { response_id: respId, item_id: outItemId });

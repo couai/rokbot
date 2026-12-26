@@ -1497,7 +1497,7 @@ export class HostBridge {
   }
 
   private isAllowedPluginUiPathname(pathname: string): boolean {
-    if (pathname === '/plugins/agy-remote' || pathname.startsWith('/plugins/agy-remote/')) {
+    if (/^\/plugins\/[A-Za-z0-9][A-Za-z0-9._-]{0,63}(?:\/|$)/.test(pathname)) {
       return true;
     }
     if (pathname.startsWith('/plugin-ui/')) {

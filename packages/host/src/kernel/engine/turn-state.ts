@@ -106,6 +106,37 @@ export const LENGTH_CONTINUATION_PROMPT =
 export const EMPTY_RESPONSE_NUDGE_PROMPT =
   '<system_reminder>Please continue. Respond to the user or make tool calls.</system_reminder>';
 
+export function createStepBudgetWarningReminder(remainingSteps: number, maxSteps: number): string {
+  const remaining = Math.max(1, Math.floor(remainingSteps));
+  return (
+    `<system_reminder>Step budget warning: only ${remaining} tool step(s) remain in this turn (limit ${maxSteps}). ` +
+    'Start converging now, avoid starting new long-running work, and be ready to report clear progress and results to the user.</system_reminder>'
+  );
+}
+
+export function createMaxStepsWrapUpPrompt(maxSteps: number): string {
+  return (
+    `<system_reminder>You have reached the maximum tool-step limit for this turn (${maxSteps} steps). ` +
+    'No further tool calls are available in this turn. Based on the information already gathered, immediately write a clear, concise wrap-up for the user: ' +
+    'summarize progress so far, confirmed results, any remaining work or blockers, and concrete next steps. ' +
+    'Do not claim work was completed unless it was verified.</system_reminder>'
+  );
+}
+
+export function createMaxStepsFallbackNotice(maxSteps: number): string {
+  return (
+    `I reached the maximum number of tool steps for this turn (${maxSteps}) before I could finish the wrap-up summary. ` +
+    'The requested task is not fully finished yet. Please reply to continue and I will pick up from where I left off.'
+  );
+}
+
+export function createSubagentMaxStepsFallbackText(maxSteps: number): string {
+  return (
+    `Subagent stopped after reaching the maximum step limit (${maxSteps} steps) before it could produce a final summary. ` +
+    'The task may be incomplete; review the partial progress or re-run with a narrower scope.'
+  );
+}
+
 export function resolveMaxSteps(env: NodeJS.ProcessEnv = process.env): number {
   const raw = env.ROKBOT_MAX_STEPS;
   if (!raw) return DEFAULT_MAX_STEPS;

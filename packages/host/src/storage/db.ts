@@ -135,6 +135,34 @@ function isChatEntry(entry: TolerantTranscriptEntry): boolean {
   return entry.kind === 'send-message' || entry.kind === 'user-attachment';
 }
 
+function isVisibleBotChatEntry(entry: TolerantTranscriptEntry): boolean {
+  if (!entry || typeof entry !== 'object') return false;
+  if ((entry as { branched?: boolean }).branched === true) return false;
+  const isOffChat = (ch: unknown): boolean =>
+    typeof ch === 'string' && (ch === 'voice' || OFF_CHAT_PREFIXES.some((p) => ch.startsWith(p)));
+  if (entry.kind === 'send-message') {
+    const msg = (entry as { message?: Record<string, unknown> }).message;
+    const msgType = typeof msg?.type === 'string' ? msg.type : '';
+    const ch = (typeof msg?.channel === 'string' ? msg.channel : undefined) ?? (entry as { channel?: string }).channel;
+    if (msgType !== 'voice-call-receipt' && isOffChat(ch)) return false;
+    return true;
+  }
+  if (entry.kind === 'message') {
+    const role = (entry as { role?: string }).role;
+    if (role === 'user' || role === 'system') return false;
+    if ((entry as { toAgent?: unknown }).toAgent != null) return false;
+    if (isOffChat((entry as { channel?: string }).channel)) return false;
+    return true;
+  }
+  return (
+    entry.kind === 'agent-message' ||
+    entry.kind === 'voice-call-receipt' ||
+    entry.kind === 'approval' ||
+    entry.kind === 'form' ||
+    entry.kind === 'render-card'
+  );
+}
+
 function extensionToKind(name: string, mime?: string): string {
   const m = (mime ?? '').toLowerCase();
   const ext = path.extname(name).toLowerCase().replace(/^\./, '');
@@ -1052,13 +1080,23 @@ export class HostDatabase {
     let lastMessageId: string | null = null;
     let lastMessagePreview: string | null = null;
     let lastMessageAuthorId: string | null = null;
+    let lastMessagePreviewSource: 'user' | 'assistant' | null = null;
     let lastMessageAt: number | null = null;
 
     if (newestChat) {
       lastMessageAt = newestChat.timestampMs ?? null;
       lastMessageId = newestChat.id ?? null;
-      const author = (newestChat as { author?: { id?: string } }).author;
-      lastMessageAuthorId = typeof author?.id === 'string' && author.id.length > 0 ? author.id : null;
+      const isUserChat =
+        newestChat.kind === 'user-attachment' ||
+        (newestChat.kind === 'message' && (newestChat as { role?: string }).role === 'user');
+      if (isUserChat) {
+        lastMessageAuthorId = 'user';
+        lastMessagePreviewSource = 'user';
+      } else {
+        const author = (newestChat as { author?: { id?: string } }).author;
+        lastMessageAuthorId = typeof author?.id === 'string' && author.id.length > 0 ? author.id : null;
+        lastMessagePreviewSource = 'assistant';
+      }
 
       if (newestChat.kind === 'message') {
         const text = String((newestChat as { content?: string }).content ?? '');
@@ -1202,7 +1240,7 @@ export class HostDatabase {
       lastEntry,
       lastMessageId,
       lastMessagePreview,
-      lastMessagePreviewSource: null,
+      lastMessagePreviewSource,
       lastMessageAuthorId,
       lastMessageAt,
       pushMessageContent,
@@ -1360,6 +1398,25 @@ export class HostDatabase {
       .prepare('SELECT COALESCE(MAX(seq), 0) AS m FROM transcript_entries WHERE agent_id = ?')
       .get(agentId) as { m: number };
     return row.m + 1;
+  }
+
+  getLatestVisibleBotEntryTimestampMsAfterSeq(agentId: string, afterSeq: number): number | null {
+    const rows = this.db
+      .prepare(
+        `SELECT payload_json, timestamp_ms FROM transcript_entries
+         WHERE agent_id = ? AND seq > ? AND branched = 0
+         ORDER BY seq DESC LIMIT 200`,
+      )
+      .all(agentId, afterSeq) as Array<{ payload_json: string; timestamp_ms: number }>;
+    for (const row of rows) {
+      const parsed = safeJsonParse<TolerantTranscriptEntry | null>(row.payload_json, null);
+      if (parsed && isVisibleBotChatEntry(parsed)) {
+        return typeof parsed.timestampMs === 'number' && Number.isFinite(parsed.timestampMs)
+          ? parsed.timestampMs
+          : Number(row.timestamp_ms ?? 0);
+      }
+    }
+    return null;
   }
 
   appendTranscriptEntry(agentId: string, entry: TolerantTranscriptEntry): TolerantTranscriptEntry {

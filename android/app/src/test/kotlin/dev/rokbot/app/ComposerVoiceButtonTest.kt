@@ -4,6 +4,7 @@ import dev.rokbot.app.ui.chat.ComposerRightAction
 import dev.rokbot.app.ui.chat.InlineDictationMergeState
 import dev.rokbot.app.ui.chat.applyInlineDictationTranscript
 import dev.rokbot.app.ui.chat.mergeDictationDraft
+import dev.rokbot.app.ui.chat.resolveComposerStackedMode
 import dev.rokbot.app.ui.chat.resolveComposerTrailingControls
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -136,5 +137,131 @@ class ComposerVoiceButtonTest {
         // User clears input completely while still recording
         val snap2 = applyInlineDictationTranscript("", snap1.nextState, "前半句后半句")
         assertEquals("后半句", snap2.updatedText)
+    }
+
+    @Test
+    fun `resolveComposerStackedMode returns false when text is empty`() {
+        assertFalse(
+            resolveComposerStackedMode(
+                currentlyStacked = true,
+                text = "",
+                lineCount = 1,
+                firstLineWidthPx = 0f,
+                compactFieldWidthPx = 500,
+                unstackMarginPx = 42f
+            )
+        )
+        assertFalse(
+            resolveComposerStackedMode(
+                currentlyStacked = false,
+                text = "",
+                lineCount = 2,
+                firstLineWidthPx = 400f,
+                compactFieldWidthPx = 500,
+                unstackMarginPx = 42f
+            )
+        )
+    }
+
+    @Test
+    fun `resolveComposerStackedMode stays compact for single line without newline`() {
+        assertFalse(
+            resolveComposerStackedMode(
+                currentlyStacked = false,
+                text = "Follow up",
+                lineCount = 1,
+                firstLineWidthPx = 480f,
+                compactFieldWidthPx = 515,
+                unstackMarginPx = 42f
+            )
+        )
+    }
+
+    @Test
+    fun `resolveComposerStackedMode enters stacked mode on explicit newline or wrapped lines`() {
+        assertTrue(
+            resolveComposerStackedMode(
+                currentlyStacked = false,
+                text = "Line 1\nLine 2",
+                lineCount = 1,
+                firstLineWidthPx = 120f,
+                compactFieldWidthPx = 515,
+                unstackMarginPx = 42f
+            )
+        )
+        assertTrue(
+            resolveComposerStackedMode(
+                currentlyStacked = false,
+                text = "Wrapped text without explicit newline",
+                lineCount = 2,
+                firstLineWidthPx = 510f,
+                compactFieldWidthPx = 515,
+                unstackMarginPx = 42f
+            )
+        )
+    }
+
+    @Test
+    fun `resolveComposerStackedMode hysteresis prevents oscillation when widened to full width`() {
+        // After widening to stacked mode, lineCount drops to 1 while firstLineWidthPx still exceeds
+        // compactFieldWidthPx - unstackMarginPx (515 - 42 = 473)
+        assertTrue(
+            resolveComposerStackedMode(
+                currentlyStacked = true,
+                text = "Just slightly too wide for compact",
+                lineCount = 1,
+                firstLineWidthPx = 490f,
+                compactFieldWidthPx = 515,
+                unstackMarginPx = 42f
+            )
+        )
+        // Right on the boundary stays unstacked only when <= safeThreshold
+        assertTrue(
+            resolveComposerStackedMode(
+                currentlyStacked = true,
+                text = "Boundary plus one",
+                lineCount = 1,
+                firstLineWidthPx = 474f,
+                compactFieldWidthPx = 515,
+                unstackMarginPx = 42f
+            )
+        )
+        // Unknown compactFieldWidthPx while stacked stays stacked safely
+        assertTrue(
+            resolveComposerStackedMode(
+                currentlyStacked = true,
+                text = "Waiting for width",
+                lineCount = 1,
+                firstLineWidthPx = 100f,
+                compactFieldWidthPx = 0,
+                unstackMarginPx = 42f
+            )
+        )
+    }
+
+    @Test
+    fun `resolveComposerStackedMode unstacks when text shrinks or buttons disappear`() {
+        // Deleting text comfortably below safe threshold (515 - 42 = 473) unstacks cleanly
+        assertFalse(
+            resolveComposerStackedMode(
+                currentlyStacked = true,
+                text = "Short enough now",
+                lineCount = 1,
+                firstLineWidthPx = 420f,
+                compactFieldWidthPx = 515,
+                unstackMarginPx = 42f
+            )
+        )
+        // When Stop disappears and compactFieldWidthPx widens from 515 to 626 (626 - 42 = 584)
+        assertFalse(
+            resolveComposerStackedMode(
+                currentlyStacked = true,
+                text = "Fits after stop button hides",
+                lineCount = 1,
+                firstLineWidthPx = 540f,
+                compactFieldWidthPx = 626,
+                unstackMarginPx = 42f
+            )
+        )
     }
 }

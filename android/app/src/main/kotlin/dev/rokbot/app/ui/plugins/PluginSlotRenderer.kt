@@ -688,10 +688,15 @@ fun PluginSlotHost(
 fun PluginWebPanelDialog(
     title: String,
     url: String,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    authToken: String? = null
 ) {
     val context = LocalContext.current
     val colors = RokBotPalette
+    var isLoading by remember(url) { mutableStateOf(true) }
+    val initialHeaders = remember(authToken) {
+        if (!authToken.isNullOrBlank()) mapOf("Authorization" to "Bearer $authToken") else emptyMap()
+    }
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false, dismissOnBackPress = true)
@@ -700,7 +705,7 @@ fun PluginWebPanelDialog(
             modifier = Modifier.fillMaxSize(),
             color = colors.bgPaper
         ) {
-            Column(modifier = Modifier.fillMaxSize().statusBarsPadding()) {
+            Column(modifier = Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -729,6 +734,13 @@ fun PluginWebPanelDialog(
                     }
                 }
                 HorizontalDivider(color = colors.borderSubtle, thickness = 0.5.dp)
+                if (isLoading) {
+                    LinearProgressIndicator(
+                        modifier = Modifier.fillMaxWidth().height(2.dp),
+                        color = colors.blueAccent,
+                        trackColor = Color.Transparent
+                    )
+                }
                 AndroidView(
                     modifier = Modifier.fillMaxSize().imePadding(),
                     factory = { ctx ->
@@ -753,16 +765,30 @@ fun PluginWebPanelDialog(
                                     view: WebView?,
                                     request: WebResourceRequest?
                                 ): Boolean = false
+
+                                override fun onPageFinished(view: WebView?, url: String?) {
+                                    super.onPageFinished(view, url)
+                                    isLoading = false
+                                }
                             }
                             webChromeClient = WebChromeClient()
                             tag = url
-                            loadUrl(url)
+                            if (initialHeaders.isNotEmpty()) {
+                                loadUrl(url, initialHeaders)
+                            } else {
+                                loadUrl(url)
+                            }
                         }
                     },
                     update = { view ->
                         if (view.tag != url) {
                             view.tag = url
-                            view.loadUrl(url)
+                            isLoading = true
+                            if (initialHeaders.isNotEmpty()) {
+                                view.loadUrl(url, initialHeaders)
+                            } else {
+                                view.loadUrl(url)
+                            }
                         }
                     }
                 )

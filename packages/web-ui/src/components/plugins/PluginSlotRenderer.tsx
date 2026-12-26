@@ -276,29 +276,42 @@ export function normalizePluginRuntimePayload(raw: unknown): PluginRuntimePayloa
     'computer.node.card': [],
   } as PluginRuntimePayload['slots']);
 
+  const deepLinks = Array.isArray(obj.deepLinks)
+    ? obj.deepLinks.filter((d) => {
+        if (!d || typeof d.pluginId !== 'string' || typeof d.pathPrefix !== 'string') return false;
+        const cid = canonicalPluginId(d.pluginId);
+        return !disabledSet.has(d.pluginId) && !disabledSet.has(cid);
+      })
+    : undefined;
+
   return {
     ok: true,
     themeTokens: obj.themeTokens && typeof obj.themeTokens === 'object' ? obj.themeTokens : {},
     slots,
     workbenchTabs,
+    ...(deepLinks ? { deepLinks } : {}),
     slashCommands: Array.isArray(obj.slashCommands) ? obj.slashCommands : [],
     tools: Array.isArray(obj.tools) ? obj.tools : [],
     plugins: obj.plugins ?? [],
   };
 }
 
-export function usePluginRuntime(agentId?: string): {
+export function usePluginRuntime(
+  agentId?: string,
+  opts?: { enabled?: boolean },
+): {
   runtime: PluginRuntimePayload | null;
   loading: boolean;
   refresh: () => void;
 } {
+  const enabled = opts?.enabled !== false;
   const authenticated = useSessionStore((s) => s.authenticated);
   const activeAccountId = useSessionStore((s) => s.activeAccount?.id ?? 'anon');
   const pluginRuntimeRevision = useUiStore((s) => s.pluginRuntimeRevision);
   const cacheKey = `${activeAccountId}:${agentId ?? '__global__'}:${authenticated ? '1' : '0'}`;
   const getRuntimeFn = api.getPluginRuntime;
   const [runtime, setRuntime] = useState<PluginRuntimePayload | null>(() => {
-    if (typeof getRuntimeFn !== 'function') return null;
+    if (!enabled || typeof getRuntimeFn !== 'function') return null;
     const hit = getFnCacheMap(runtimeCacheByFn, getRuntimeFn).get(cacheKey);
     return hit && hit.revision === pluginRuntimeRevision ? hit.data : null;
   });
@@ -306,6 +319,7 @@ export function usePluginRuntime(agentId?: string): {
 
   const load = useCallback(
     (force = false) => {
+      if (!enabled) return;
       const fn = api.getPluginRuntime;
       if (!authenticated && typeof fn !== 'function') return;
       if (typeof fn !== 'function') return;
@@ -352,7 +366,7 @@ export function usePluginRuntime(agentId?: string): {
         cancelled = true;
       };
     },
-    [agentId, authenticated, cacheKey, pluginRuntimeRevision],
+    [agentId, authenticated, cacheKey, enabled, pluginRuntimeRevision],
   );
 
   useEffect(() => {

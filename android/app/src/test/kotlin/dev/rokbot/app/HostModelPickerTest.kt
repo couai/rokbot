@@ -6,7 +6,9 @@ import dev.rokbot.app.data.model.ModelSummaryProfile
 import dev.rokbot.app.ui.chat.favoriteModelKey
 import dev.rokbot.app.ui.chat.filterAndGroupHostModels
 import dev.rokbot.app.ui.chat.formatShortContextWindow
+import dev.rokbot.app.ui.chat.isProviderGroupExpanded
 import dev.rokbot.app.ui.chat.stripProviderNamePrefix
+import dev.rokbot.app.ui.connectors.resolveModelBrandKey
 import dev.rokbot.app.ui.connectors.resolveProfileBrandKey
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -40,8 +42,30 @@ class HostModelPickerTest {
     fun stripsProviderPrefixAndResolvesModelBrandUnderGenericRelay() {
         assertEquals("qwen3-coder", stripProviderNamePrefix("Qwen Portal · qwen3-coder", "qwen3-coder", "Qwen Portal"))
         assertEquals("deepseek", resolveProfileBrandKey(model = "auto/deepseek-v4.1-flash", profileName = "ds", providerName = "默认服务"))
-        assertEquals("xai", resolveProfileBrandKey(model = "auto/grok-4.7", profileName = "grok4.7", providerName = "默认服务"))
+        assertEquals("grok", resolveProfileBrandKey(model = "auto/grok-4.7", profileName = "grok4.7", providerName = "默认服务"))
+        assertEquals("xai", resolveModelBrandKey(name = "xAI", baseUrl = "https://api.x.ai/v1"))
+        assertEquals("claude", resolveModelBrandKey(name = "claude-sonnet-4"))
+        assertEquals("anthropic", resolveModelBrandKey(name = "Anthropic Direct"))
+        assertEquals("gemini", resolveModelBrandKey(name = "gemini-2.5-pro"))
+        assertEquals("google", resolveModelBrandKey(name = "Google AI"))
+        assertEquals("kimi", resolveModelBrandKey(name = "kimi-k2"))
+        assertEquals("moonshot", resolveModelBrandKey(name = "Moonshot AI"))
+        assertEquals("bailian", resolveModelBrandKey(name = "阿里云百炼", baseUrl = "https://dashscope.aliyuncs.com"))
+        assertEquals("qwen", resolveModelBrandKey(name = "qwen3-coder-plus"))
         assertEquals("hunyuan", resolveProfileBrandKey(model = "tencent/hy4.1-flash", profileName = "Tencent", providerName = "默认服务"))
+        assertEquals("deepseek", resolveProfileBrandKey(model = "deepseek/deepseek-r1", profileName = "R1", providerName = "OpenRouter"))
+        assertEquals("openrouter", resolveProfileBrandKey(model = "custom/unknown-model", profileName = "Unknown", providerName = "OpenRouter"))
+    }
+
+    @Test
+    fun providerGroupsStartCollapsedAndAutoExpandOnFilterOrSearch() {
+        assertFalse(isProviderGroupExpanded("prov-def", emptySet(), "all", ""))
+        assertTrue(isProviderGroupExpanded("prov-def", setOf("prov-def"), "all", ""))
+        assertFalse(isProviderGroupExpanded("prov-qwen", setOf("prov-def"), "all", ""))
+        assertTrue(isProviderGroupExpanded("prov-def", emptySet(), "all", "deepseek"))
+        assertTrue(isProviderGroupExpanded("prov-def", emptySet(), "fav", ""))
+        assertTrue(isProviderGroupExpanded("prov-qwen", emptySet(), "prov-qwen", ""))
+        assertFalse(isProviderGroupExpanded("prov-def", emptySet(), "prov-qwen", ""))
     }
 
     @Test

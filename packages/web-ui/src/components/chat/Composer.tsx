@@ -382,16 +382,16 @@ export const Composer: React.FC<ComposerProps> = ({ agent }) => {
     textareaRef.current?.focus({ preventScroll: true });
   }, [pendingComposerQuote, agent.id, draft.text, setDraftText, setPendingComposerQuote]);
 
-  const prevQuoteEntryIdRef = useRef<string | undefined>(draft.quote?.entryId);
+  const quoteFocusKey = draft.quote ? `${draft.quote.entryId}\0${draft.quote.excerpt}` : undefined;
+  const prevQuoteFocusKeyRef = useRef<string | undefined>(quoteFocusKey);
   useEffect(() => {
-    const nextQuoteId = draft.quote?.entryId;
-    if (nextQuoteId && nextQuoteId !== prevQuoteEntryIdRef.current) {
+    if (quoteFocusKey && quoteFocusKey !== prevQuoteFocusKeyRef.current) {
       requestAnimationFrame(() => {
         textareaRef.current?.focus({ preventScroll: true });
       });
     }
-    prevQuoteEntryIdRef.current = nextQuoteId;
-  }, [draft.quote?.entryId]);
+    prevQuoteFocusKeyRef.current = quoteFocusKey;
+  }, [quoteFocusKey]);
   const mirrorOverlayRef = useRef<HTMLDivElement>(null);
   const ghostOverlayRef = useRef<HTMLDivElement>(null);
   const lastTextareaHeightRef = useRef<number | null>(null);

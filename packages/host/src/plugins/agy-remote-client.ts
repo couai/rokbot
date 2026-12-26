@@ -418,6 +418,50 @@ export function httpPostJson(
   });
 }
 
+export type AgyConnectRpcFn = (
+  servicePath: string,
+  payload?: Record<string, unknown>,
+  timeoutMs?: number,
+) => Promise<Record<string, unknown>>;
+
+/**
+ * Validate a Connect-RPC JSON response from HTTP or Tunnel transport and throw
+ * a normalized ConnectRpcError on non-2xx or HTML offline responses.
+ */
+export function assertConnectRpcResponse(
+  servicePath: string,
+  status: number,
+  data: Record<string, unknown> | undefined,
+): Record<string, unknown> {
+  const rawText = typeof data?.raw === 'string' ? data.raw.trim() : '';
+  const isHtml = Boolean(data?.isHtml) || (rawText.length > 0 && /^<!doctype html|^<html/i.test(rawText));
+  if (status === 503 || isHtml) {
+    const err = new Error('Antigravity desktop hub is offline') as ConnectRpcError;
+    err.status = status || 503;
+    throw err;
+  }
+  if (status < 200 || status >= 300) {
+    const code = typeof data?.code === 'string' ? data.code : '';
+    const msg =
+      typeof data?.message === 'string'
+        ? data.message
+        : typeof data?.error === 'string'
+          ? data.error
+          : rawText || `HTTP ${status}`;
+    const detail = code && !msg.includes(code) ? `${code}: ${msg}` : msg;
+    const err = new Error(`Antigravity RPC ${servicePath} failed: ${detail}`) as ConnectRpcError;
+    err.status = status;
+    if (code) err.rpcCode = code;
+    throw err;
+  }
+  return data ?? {};
+}
+
+export function createHttpConnectRpc(baseUrl: string): AgyConnectRpcFn {
+  return (servicePath, payload = {}, timeoutMs = RPC_TIMEOUT_MS) =>
+    callConnectRpc(baseUrl, servicePath, payload, timeoutMs);
+}
+
 export async function callConnectRpc(
   baseUrl: string,
   servicePath: string,
@@ -427,24 +471,7 @@ export async function callConnectRpc(
   const res = await httpPostJson(baseUrl, servicePath, payload, timeoutMs, {
     'Connect-Protocol-Version': '1',
   });
-  if (res.status === 503 || res.data?.isHtml) {
-    throw new Error('Antigravity desktop hub is offline');
-  }
-  if (res.status < 200 || res.status >= 300) {
-    const code = typeof res.data?.code === 'string' ? res.data.code : '';
-    const msg =
-      typeof res.data?.message === 'string'
-        ? res.data.message
-        : typeof res.data?.error === 'string'
-          ? res.data.error
-          : `HTTP ${res.status}`;
-    const detail = code && !msg.includes(code) ? `${code}: ${msg}` : msg;
-    const err = new Error(`Antigravity RPC ${servicePath} failed: ${detail}`) as ConnectRpcError;
-    err.status = res.status;
-    if (code) err.rpcCode = code;
-    throw err;
-  }
-  return res.data ?? {};
+  return assertConnectRpcResponse(servicePath, res.status, res.data);
 }
 
 export async function fetchAgyHealthRaw(baseUrl: string, timeoutMs = 2_500): Promise<AgyHealthRaw> {
@@ -494,12 +521,12 @@ function normalizeProject(raw: Record<string, unknown>, idFallback: string, moun
   };
 }
 
-export async function listAgyProjects(
-  baseUrl: string,
+export async function listAgyProjectsWithRpc(
+  rpc: AgyConnectRpcFn,
   opts: { mountPrefix?: string } = {},
 ): Promise<AgyProjectInfo[]> {
   const mountPrefix = opts.mountPrefix ?? DEFAULT_AGY_MOUNT_PREFIX;
-  const listed = await callConnectRpc(baseUrl, '/exa.language_server_pb.LanguageServerService/ListProjects', {});
+  const listed = await rpc('/exa.language_server_pb.LanguageServerService/ListProjects', {});
   const ids = Array.isArray(listed?.projectIds)
     ? listed.projectIds.filter((x): x is string => typeof x === 'string' && x.length > 0)
     : [];
@@ -507,13 +534,13 @@ export async function listAgyProjects(
 
   let projectsRaw: Array<Record<string, unknown>> = [];
   try {
-    const read = await callConnectRpc(baseUrl, '/exa.language_server_pb.LanguageServerService/ReadProjects', { ids });
+    const read = await rpc('/exa.language_server_pb.LanguageServerService/ReadProjects', { ids });
     if (Array.isArray(read?.projects)) {
       projectsRaw = read.projects as Array<Record<string, unknown>>;
     }
   } catch {
     const settled = await Promise.allSettled(
-      ids.map((id) => callConnectRpc(baseUrl, '/exa.language_server_pb.LanguageServerService/ReadProject', { id })),
+      ids.map((id) => rpc('/exa.language_server_pb.LanguageServerService/ReadProject', { id })),
     );
     projectsRaw = settled.map((item, idx) =>
       item.status === 'fulfilled' && item.value?.project && typeof item.value.project === 'object'
@@ -532,6 +559,13 @@ export async function listAgyProjects(
     if (a.isSystemBucket !== b.isSystemBucket) return a.isSystemBucket ? 1 : -1;
     return a.name.localeCompare(b.name);
   });
+}
+
+export async function listAgyProjects(
+  baseUrl: string,
+  opts: { mountPrefix?: string } = {},
+): Promise<AgyProjectInfo[]> {
+  return listAgyProjectsWithRpc(createHttpConnectRpc(baseUrl), opts);
 }
 
 export async function resolveAgyProjectId(
@@ -560,12 +594,11 @@ export async function resolveAgyProjectId(
   return fallback || undefined;
 }
 
-export async function getAllCascadeTrajectories(
-  baseUrl: string,
+export async function getAllCascadeTrajectoriesWithRpc(
+  rpc: AgyConnectRpcFn,
   timeoutMs = RPC_TIMEOUT_MS,
 ): Promise<Record<string, Record<string, unknown>>> {
-  const res = await callConnectRpc(
-    baseUrl,
+  const res = await rpc(
     '/exa.language_server_pb.LanguageServerService/GetAllCascadeTrajectories',
     {},
     timeoutMs,
@@ -573,6 +606,125 @@ export async function getAllCascadeTrajectories(
   return res?.trajectorySummaries && typeof res.trajectorySummaries === 'object'
     ? (res.trajectorySummaries as Record<string, Record<string, unknown>>)
     : {};
+}
+
+export async function getAllCascadeTrajectories(
+  baseUrl: string,
+  timeoutMs = RPC_TIMEOUT_MS,
+): Promise<Record<string, Record<string, unknown>>> {
+  return getAllCascadeTrajectoriesWithRpc(createHttpConnectRpc(baseUrl), timeoutMs);
+}
+
+/**
+ * Resolve `projectId`, `projectName`, `title`, and `workspace` for a conversation
+ * over any Connect-RPC transport (HTTP or Tunnel) so trigger events carry full metadata.
+ */
+export async function resolveAgyConversationProjectMeta(
+  rpc: AgyConnectRpcFn,
+  opts: {
+    conversationId: string;
+    title?: string;
+    workspace?: string;
+    projectId?: string;
+    projectName?: string;
+    projects?: AgyProjectInfo[];
+    mountPrefix?: string;
+  },
+): Promise<{
+  projectId?: string;
+  projectName?: string;
+  title?: string;
+  workspace?: string;
+  projects?: AgyProjectInfo[];
+}> {
+  const convId = String(opts.conversationId || '').trim();
+  let projectId = typeof opts.projectId === 'string' ? opts.projectId.trim() : '';
+  let projectName = typeof opts.projectName === 'string' ? opts.projectName.trim() : '';
+  let title = typeof opts.title === 'string' ? opts.title.trim() : '';
+  const workspace = typeof opts.workspace === 'string' ? opts.workspace.trim() : '';
+  let projects = opts.projects;
+
+  const extractConvFields = (conv: Record<string, unknown> | undefined) => {
+    if (!conv || typeof conv !== 'object') return;
+    const target = (conv.conversation && typeof conv.conversation === 'object'
+      ? conv.conversation
+      : conv) as Record<string, unknown>;
+    const meta = (target.metadata ?? {}) as Record<string, unknown>;
+    const ann = (target.annotations ?? {}) as Record<string, unknown>;
+    const st = (target.state ?? {}) as Record<string, unknown>;
+    if (!projectId && typeof meta.projectId === 'string' && meta.projectId.trim()) {
+      projectId = meta.projectId.trim();
+    }
+    if (!title) {
+      const candidate = String(ann.title || st.summary || '').trim();
+      if (candidate) title = compactSummary(candidate, 100);
+    }
+  };
+
+  if (convId && (!projectId || !title)) {
+    try {
+      const conv = await rpc('/product.v1.ConversationService/GetConversation', { conversationId: convId }, 3_500);
+      extractConvFields(conv);
+    } catch {
+      // fallback to ListConversations below
+    }
+    if (!projectId) {
+      try {
+        const listed = await rpc(
+          '/product.v1.ConversationService/ListConversations',
+          { pageSize: 40, includeArchived: true },
+          3_500,
+        );
+        const items = Array.isArray(listed?.conversations)
+          ? (listed.conversations as Array<Record<string, unknown>>)
+          : [];
+        const matched = items.find((c) => String(c?.id || '').trim() === convId);
+        extractConvFields(matched);
+      } catch {
+        // best-effort fallback
+      }
+    }
+  }
+
+  if (!projectName || (!projectId && workspace)) {
+    if (!projects) {
+      try {
+        projects = await listAgyProjectsWithRpc(rpc, { mountPrefix: opts.mountPrefix });
+      } catch {
+        projects = undefined;
+      }
+    }
+    if (projects && projects.length > 0) {
+      if (projectId) {
+        const byId = projects.find((p) => p.id === projectId);
+        if (byId?.name) projectName = byId.name;
+      }
+      if (!projectId && workspace) {
+        const normWs = workspace.replace(/\/+$/, '');
+        const byFolder = projects.find((p) =>
+          p.folders.some((f) => {
+            const nf = f.replace(/\/+$/, '');
+            return nf === normWs || normWs.startsWith(`${nf}/`);
+          }),
+        );
+        if (byFolder) {
+          projectId = byFolder.id;
+          if (!projectName && byFolder.name) projectName = byFolder.name;
+        }
+      }
+    }
+    if (!projectName && workspace) {
+      projectName = folderBasename(workspace);
+    }
+  }
+
+  return {
+    ...(projectId ? { projectId } : {}),
+    ...(projectName ? { projectName } : {}),
+    ...(title ? { title } : {}),
+    ...(workspace ? { workspace } : {}),
+    ...(projects ? { projects } : {}),
+  };
 }
 
 function normalizeConversationItem(

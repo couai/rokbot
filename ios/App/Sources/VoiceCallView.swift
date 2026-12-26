@@ -90,7 +90,12 @@ private final class VoiceLiveSpeechPlayer: NSObject, ObservableObject, AVAudioPl
                 guard !Task.isCancelled, !data.isEmpty else { return }
 #if os(iOS) && !targetEnvironment(simulator)
                 let avSession = AVAudioSession.sharedInstance()
-                var options: AVAudioSession.CategoryOptions = [.allowBluetoothHFP]
+#if compiler(>=6.2)
+                let bluetoothHfpOption: AVAudioSession.CategoryOptions = .allowBluetoothHFP
+#else
+                let bluetoothHfpOption: AVAudioSession.CategoryOptions = .allowBluetooth
+#endif
+                var options: AVAudioSession.CategoryOptions = [bluetoothHfpOption]
                 if speakerOn { options.insert(.defaultToSpeaker) }
                 try? avSession.setCategory(.playAndRecord, mode: .voiceChat, options: options)
                 try? avSession.setActive(true)

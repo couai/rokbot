@@ -482,11 +482,22 @@ export interface InstalledPluginRecord {
   createdAtMs: number;
 }
 
+export interface PluginRuntimeDeepLink {
+  pluginId: string;
+  pluginName: I18nText;
+  pathPrefix: string;
+  openMode: 'workbench' | 'panel';
+  workbenchTabId?: string;
+  title?: I18nText;
+  icon?: string;
+}
+
 export interface PluginRuntimePayload {
   ok: true;
   themeTokens: Record<string, string>;
   slots: Partial<Record<PluginSlotName, PluginRuntimeSlotItem[]>>;
   workbenchTabs?: PluginWorkbenchTabItem[];
+  deepLinks?: PluginRuntimeDeepLink[];
   slashCommands: Array<PluginSlashCommandDef & { pluginId: string; pluginName: I18nText }>;
   tools: Array<{ name: string; description: string; parameters: Record<string, unknown>; pluginId: string }>;
   plugins: InstalledPluginRecord[];

@@ -1359,8 +1359,8 @@ private struct PinnedTile<MenuContent: View>: View {
 
     @Environment(\.colorScheme) private var scheme
 
-    private var isUnread: Bool {
-        HomeArrangement.groupFor(agent) == .unread || agent.hasUnread || agent.unreadCount > 0
+    private var showUnreadDot: Bool {
+        HomeArrangement.shouldShowUnreadDot(agent)
     }
 
     private var isTyping: Bool {
@@ -1399,7 +1399,7 @@ private struct PinnedTile<MenuContent: View>: View {
                         .lineLimit(1)
                         .truncationMode(.tail)
 
-                    if isUnread {
+                    if showUnreadDot {
                         Circle()
                             .fill(p.blueAccent)
                             .frame(width: 10.5, height: 10.5)
@@ -2143,7 +2143,7 @@ private struct AgentListRow: View, Equatable {
 
                     Spacer()
 
-                    if groupKey == .unread || agent.hasUnread || agent.unreadCount > 0 {
+                    if HomeArrangement.shouldShowUnreadDot(agent, groupKey: groupKey) {
                         Circle()
                             .fill(p.blueAccent)
                             .frame(width: 10.5, height: 10.5)

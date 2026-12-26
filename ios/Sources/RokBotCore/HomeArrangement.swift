@@ -112,11 +112,17 @@ public enum HomeArrangement {
             return .running
         }
         let messageNewerThanView = (agent.lastMessageAt ?? 0) > agent.lastViewedAt
-        let botSpokeLast = agent.lastMessageAuthorId == nil || agent.isGroup
+        let botSpokeLast = agent.lastMessageAuthorId != "user" && agent.lastMessagePreviewSource != "user"
         if agent.hasUnread || agent.unreadCount > 0 || (messageNewerThanView && botSpokeLast) {
             return .unread
         }
         return .read
+    }
+
+    public static func shouldShowUnreadDot(_ agent: AgentSummary, groupKey: HomeGroupKey? = nil) -> Bool {
+        let resolved = groupKey ?? groupFor(agent)
+        guard resolved != .running && resolved != .pending else { return false }
+        return resolved == .unread || agent.hasUnread || agent.unreadCount > 0
     }
 
     private static func sortAgents(_ items: inout [AgentSummary], pinOrder: [String: Int]) {

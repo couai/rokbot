@@ -1022,7 +1022,12 @@ public final class VoiceCallEngine {
     private nonisolated static func configureAudioSessionOffMain(route: VoiceOutputRoute) throws {
 #if os(iOS) && !targetEnvironment(simulator)
         let session = AVAudioSession.sharedInstance()
-        var options: AVAudioSession.CategoryOptions = [.allowBluetoothHFP, .allowBluetoothA2DP]
+#if compiler(>=6.2)
+        let bluetoothHfpOption: AVAudioSession.CategoryOptions = .allowBluetoothHFP
+#else
+        let bluetoothHfpOption: AVAudioSession.CategoryOptions = .allowBluetooth
+#endif
+        var options: AVAudioSession.CategoryOptions = [bluetoothHfpOption, .allowBluetoothA2DP]
         if route == .speaker { options.insert(.defaultToSpeaker) }
         try session.setCategory(.playAndRecord, mode: .voiceChat, options: options)
         try? session.setPreferredSampleRate(24_000)

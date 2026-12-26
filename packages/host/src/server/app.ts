@@ -217,7 +217,7 @@ export class HostServer {
     optionalAuth?: AuthContext | null;
     authenticate?: (r: http.IncomingMessage) => AuthContext | null;
   }>;
-  private readonly agyBridge: AgyRemoteEventBridge;
+  readonly agyBridge: AgyRemoteEventBridge;
   readonly rpc: RpcRouter;
   readonly httpServer: http.Server;
 
@@ -423,11 +423,14 @@ export class HostServer {
       const title = String(data.title ?? '').trim() || (convId ? `对话 ${convId.slice(0, 8)}` : 'Antigravity 任务');
       const link = convId ? `${AGY_REMOTE_MOUNT_PREFIX}/c/${encodeURIComponent(convId)}` : `${AGY_REMOTE_MOUNT_PREFIX}/`;
       const label = event === 'waiting_for_user' ? '等待操作' : '已完成';
+      const projectId = typeof data.projectId === 'string' && data.projectId.trim() ? data.projectId.trim() : undefined;
+      const projectName = typeof data.projectName === 'string' && data.projectName.trim() ? data.projectName.trim() : undefined;
+      const projLabel = [projectName, projectId].filter(Boolean).join(' / ');
       return {
         title: `[AGY Remote · ${label}] ${title}`,
         summary: typeof data.latestReply === 'string' && data.latestReply ? data.latestReply.slice(0, 300) : `${title} (${label})`,
-        promptContext: `任务: ${title}\n对话 ID: ${convId || 'N/A'}\n链接: ${link}`,
-        projectId: typeof data.projectId === 'string' ? data.projectId : '',
+        promptContext: `任务: ${title}${projLabel ? `\n项目: ${projLabel}` : ''}\n对话 ID: ${convId || 'N/A'}\n链接: ${link}`,
+        projectId,
         conversationId: convId,
       };
     });

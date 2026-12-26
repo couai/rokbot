@@ -196,6 +196,29 @@ export interface PluginProxyDef {
   ws?: boolean;
 }
 
+export interface PluginDeepLinkDef {
+  /** Relative URL path prefix scoped to this plugin (e.g. `/plugins/<id>` or `/plugin-ui/<id>`). */
+  pathPrefix: string;
+  /** Preferred in-app presentation: `'workbench'` tab or `'panel'` web drawer/dialog. */
+  openMode?: 'workbench' | 'panel';
+  /** Optional workbench tab id to activate when `openMode === 'workbench'`. */
+  workbenchTabId?: string;
+  /** Optional localized header title (falls back to plugin name). */
+  title?: I18nText;
+  /** Optional icon hint (falls back to plugin icon). */
+  icon?: string;
+}
+
+export interface PluginRuntimeDeepLink {
+  pluginId: string;
+  pluginName: I18nText;
+  pathPrefix: string;
+  openMode: 'workbench' | 'panel';
+  workbenchTabId?: string;
+  title?: I18nText;
+  icon?: string;
+}
+
 export interface PluginManifest {
   id: string;
   apiVersion?: 1 | 2;
@@ -210,10 +233,12 @@ export interface PluginManifest {
   promptInstructions?: I18nText | string;
   chatCard?: PluginChatCardDef;
   proxy?: PluginProxyDef;
+  deepLinks?: PluginDeepLinkDef[];
   ui?: {
     themeTokens?: Record<string, string>;
     slots?: PluginSlotDef[];
     workbenchTabs?: PluginWorkbenchTabDef[];
+    deepLinks?: PluginDeepLinkDef[];
     panelHtml?: string;
   };
   tools?: PluginToolDef[];
@@ -255,6 +280,7 @@ export interface PluginRuntimePayload {
   themeTokens: Record<string, string>;
   slots: Record<PluginSlotName, PluginRuntimeSlotItem[]>;
   workbenchTabs: Array<PluginWorkbenchTabDef & { pluginId: string; pluginName: I18nText }>;
+  deepLinks: PluginRuntimeDeepLink[];
   slashCommands: Array<PluginSlashCommandDef & { pluginId: string; pluginName: I18nText }>;
   tools: Array<PluginToolDef & { pluginId: string }>;
   plugins: InstalledPluginRecord[];
@@ -407,6 +433,88 @@ function validateWidgetPayload(raw: unknown, label: string): PluginWidgetPayload
 }
 
 /**
+ * Validates and normalizes a plugin-scoped deep-link `pathPrefix` so a plugin can only
+ * claim relative routes under its own namespace:
+ * - `/plugins/<pluginId>` or `/plugins/<pluginId>/<sub...>`
+ * - `/plugin-ui/<pluginId>` or `/plugin-ui/<pluginId>/<sub...>`
+ * - `/local/plugins/<pluginId>/ui` or `/local/plugins/<pluginId>/ui/<sub...>`
+ */
+export function normalizePluginDeepLinkPrefix(rawPrefix: string, pluginId: string): string | null {
+  if (typeof rawPrefix !== 'string' || typeof pluginId !== 'string') return null;
+  const trimmed = rawPrefix.trim();
+  const cleanId = pluginId.trim();
+  if (!trimmed || !cleanId) return null;
+  if (!trimmed.startsWith('/') || trimmed.startsWith('//')) return null;
+  if (trimmed.includes('\\') || trimmed.includes('?') || trimmed.includes('#') || /[\s\u0000-\u001f]/.test(trimmed)) {
+    return null;
+  }
+  const normalized = trimmed.replace(/\/+$/, '');
+  const segs = normalized.split('/').filter(Boolean);
+  for (const s of segs) {
+    let dec = s;
+    try {
+      dec = decodeURIComponent(s);
+    } catch {
+      return null;
+    }
+    if (dec === '..' || dec === '.' || dec.includes('\\') || dec.includes('/')) {
+      return null;
+    }
+  }
+  const allowedNamespaces = [
+    `/plugins/${cleanId}`,
+    `/plugin-ui/${cleanId}`,
+    `/local/plugins/${cleanId}/ui`,
+  ];
+  const inNamespace = allowedNamespaces.some(
+    (ns) => normalized === ns || normalized.startsWith(`${ns}/`),
+  );
+  return inNamespace ? normalized : null;
+}
+
+function parseDeepLinkDefs(rawList: unknown, pluginId: string, fieldName: string): PluginDeepLinkDef[] {
+  if (!Array.isArray(rawList)) {
+    throw badRequest(`${fieldName} must be an array`);
+  }
+  if (rawList.length > 16) {
+    throw badRequest(`${fieldName} exceeds max 16 entries`);
+  }
+  const seen = new Set<string>();
+  const out: PluginDeepLinkDef[] = [];
+  for (let idx = 0; idx < rawList.length; idx += 1) {
+    const item = asObject(rawList[idx], `${fieldName}[${idx}]`);
+    const rawPrefix = requireNonEmptyString(item.pathPrefix, `${fieldName}[${idx}].pathPrefix`, 200);
+    const pathPrefix = normalizePluginDeepLinkPrefix(rawPrefix, pluginId);
+    if (!pathPrefix) {
+      throw badRequest(
+        `${fieldName}[${idx}].pathPrefix must be scoped under /plugins/${pluginId}, /plugin-ui/${pluginId}, or /local/plugins/${pluginId}/ui`,
+      );
+    }
+    if (seen.has(pathPrefix)) continue;
+    seen.add(pathPrefix);
+    const def: PluginDeepLinkDef = { pathPrefix };
+    if (item.openMode !== undefined) {
+      const mode = String(item.openMode);
+      if (mode !== 'workbench' && mode !== 'panel') {
+        throw badRequest(`${fieldName}[${idx}].openMode must be "workbench" or "panel"`);
+      }
+      def.openMode = mode;
+    }
+    if (item.workbenchTabId !== undefined) {
+      def.workbenchTabId = requireNonEmptyString(item.workbenchTabId, `${fieldName}[${idx}].workbenchTabId`, 64);
+    }
+    if (item.title !== undefined) {
+      def.title = parseI18nText(item.title, `${fieldName}[${idx}].title`, 120);
+    }
+    if (item.icon !== undefined) {
+      def.icon = requireNonEmptyString(item.icon, `${fieldName}[${idx}].icon`, 40);
+    }
+    out.push(def);
+  }
+  return out;
+}
+
+/**
  * Validate and normalize a user- or marketplace-supplied PluginManifest, sanitizing panelHtml.
  */
 export function validatePluginManifest(raw: unknown, opts: { allowBuiltinId?: boolean } = {}): PluginManifest {
@@ -513,6 +621,16 @@ export function validatePluginManifest(raw: unknown, opts: { allowBuiltinId?: bo
       }
       ui.panelHtml = sanitizePanelHtml(uiObj.panelHtml);
     }
+    if (uiObj.deepLinks !== undefined) {
+      ui.deepLinks = parseDeepLinkDefs(uiObj.deepLinks, id, 'manifest.ui.deepLinks');
+    }
+  }
+
+  let deepLinks: PluginDeepLinkDef[] | undefined;
+  if (obj.deepLinks !== undefined) {
+    deepLinks = parseDeepLinkDefs(obj.deepLinks, id, 'manifest.deepLinks');
+  } else if (ui?.deepLinks?.length) {
+    deepLinks = ui.deepLinks;
   }
 
   let tools: PluginToolDef[] | undefined;
@@ -656,6 +774,7 @@ export function validatePluginManifest(raw: unknown, opts: { allowBuiltinId?: bo
     ...(promptInstructions ? { promptInstructions } : {}),
     ...(chatCard ? { chatCard } : {}),
     ...(proxy ? { proxy } : {}),
+    ...(deepLinks ? { deepLinks } : {}),
     ...(ui ? { ui } : {}),
     ...(tools ? { tools } : {}),
     ...(slashCommands ? { slashCommands } : {}),

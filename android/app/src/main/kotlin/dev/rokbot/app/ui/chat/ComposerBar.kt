@@ -75,10 +75,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.TransformOrigin
@@ -99,6 +103,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.SpanStyle
@@ -140,6 +146,7 @@ import dev.rokbot.app.ui.components.rememberRokBotHaptics
 import dev.rokbot.app.ui.components.rokBotPressScale
 import dev.rokbot.app.ui.components.rokBotSoftShadow
 import dev.rokbot.app.ui.theme.LocalIsChinese
+import dev.rokbot.app.ui.theme.LocalReducedMotion
 import dev.rokbot.app.ui.theme.RokBotPalette
 import dev.rokbot.app.ui.theme.RokBotSandTokens
 import dev.rokbot.app.ui.theme.tr
@@ -457,6 +464,32 @@ internal fun resolveComposerTrailingControls(
         showSecondaryStop = !isEditing && isRunning && hasContent,
         primaryAction = primaryAction
     )
+}
+
+/**
+ * Hysteresis decision for switching the composer between compact single-row mode
+ * (`[+] [field] [buttons]`) and stacked two-row mode (`[full-width field]` above `[+] ... [buttons]`).
+ *
+ * - Enters stacked mode when the draft contains an explicit newline or wraps to >= 2 lines.
+ * - Remains stacked while line 0 still exceeds `compactFieldWidthPx - unstackMarginPx` to prevent
+ *   1-line <-> 2-line layout oscillation when widening the field lets wrapped text fit on one line.
+ * - Exits stacked mode when the draft is empty or comfortably fits inside the compact field width.
+ */
+internal fun resolveComposerStackedMode(
+    currentlyStacked: Boolean,
+    text: String,
+    lineCount: Int,
+    firstLineWidthPx: Float,
+    compactFieldWidthPx: Int,
+    unstackMarginPx: Float
+): Boolean {
+    if (text.isEmpty()) return false
+    if (text.contains('\n')) return true
+    if (lineCount >= 2) return true
+    if (!currentlyStacked) return false
+    if (compactFieldWidthPx <= 0) return true
+    val safeThreshold = (compactFieldWidthPx.toFloat() - unstackMarginPx.coerceAtLeast(0f)).coerceAtLeast(0f)
+    return firstLineWidthPx > safeThreshold
 }
 
 private fun isAsciiWordChar(ch: Char): Boolean =
@@ -918,6 +951,65 @@ class ComposerFloatingOverlayState {
     var hasVisibleOverlay by mutableStateOf(false)
 }
 
+internal enum class FloatingSuggestionSwipeAction {
+    NONE,
+    DRAGGING,
+    DISMISS
+}
+
+internal data class FloatingSuggestionSwipeDecision(
+    val action: FloatingSuggestionSwipeAction,
+    val translationYPx: Float,
+    val alpha: Float
+)
+
+/**
+ * Pure downward-swipe-to-dismiss arbitration for the floating suggestions strip:
+ * - Yields completely to taps, upward drags, and horizontal scrolling (`|dx| >= |dy|`).
+ * - Activates only on clear downward drag (`dy > touchSlopPx && dy > |dx| * 1.4f`),
+ *   giving damped vertical tracking + alpha fade and dismissing on release past `dismissThresholdPx`.
+ */
+internal fun evaluateFloatingSuggestionSwipeDismiss(
+    totalDxPx: Float,
+    totalDyPx: Float,
+    touchSlopPx: Float,
+    dismissThresholdPx: Float,
+    released: Boolean
+): FloatingSuggestionSwipeDecision {
+    val effectiveSlop = touchSlopPx.coerceAtLeast(1f)
+    val effectiveThreshold = dismissThresholdPx.coerceAtLeast(effectiveSlop)
+    if (totalDyPx <= effectiveSlop || totalDyPx <= abs(totalDxPx) * 1.4f) {
+        return FloatingSuggestionSwipeDecision(
+            action = FloatingSuggestionSwipeAction.NONE,
+            translationYPx = 0f,
+            alpha = 1f
+        )
+    }
+    val dragPx = (totalDyPx - effectiveSlop).coerceAtLeast(0f)
+    if (released) {
+        return if (dragPx >= effectiveThreshold) {
+            FloatingSuggestionSwipeDecision(
+                action = FloatingSuggestionSwipeAction.DISMISS,
+                translationYPx = effectiveThreshold,
+                alpha = 0f
+            )
+        } else {
+            FloatingSuggestionSwipeDecision(
+                action = FloatingSuggestionSwipeAction.NONE,
+                translationYPx = 0f,
+                alpha = 1f
+            )
+        }
+    }
+    val dampedTranslation = dragPx.coerceAtMost(effectiveThreshold * 1.5f)
+    val progress = (dampedTranslation / effectiveThreshold).coerceIn(0f, 1f)
+    return FloatingSuggestionSwipeDecision(
+        action = FloatingSuggestionSwipeAction.DRAGGING,
+        translationYPx = dampedTranslation,
+        alpha = (1f - progress * 0.55f).coerceIn(0.45f, 1f)
+    )
+}
+
 @Composable
 fun ComposerFloatingOverlayHost(
     state: ComposerFloatingOverlayState,
@@ -997,6 +1089,94 @@ private fun ComposerWrapHysteresisBox(
         }
         layout(placeable.width, layoutH) {
             placeable.placeRelative(0, (layoutH - measuredH).coerceAtLeast(0) / 2)
+        }
+    }
+}
+
+/**
+ * Single-tree adaptive composer layout keeping `leading`, `field`, and `trailing` permanently
+ * mounted so toggling between compact single-row mode and stacked two-row mode never unmounts
+ * `BasicTextField`, drops keyboard focus, or interrupts IME composition.
+ */
+@Composable
+private fun ComposerAdaptiveInputLayout(
+    stacked: Boolean,
+    onCompactFieldWidthMeasured: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+    leading: @Composable () -> Unit,
+    field: @Composable () -> Unit,
+    trailing: @Composable () -> Unit
+) {
+    val density = LocalDensity.current
+    val minRowHeightPx = with(density) { 36.dp.roundToPx() }
+    val leadingWithIconGapPx = with(density) { 10.dp.roundToPx() }
+    val editLeadingGapPx = with(density) { 6.dp.roundToPx() }
+    val trailingGapPx = with(density) { 8.dp.roundToPx() }
+    val stackedFieldHorizontalInsetPx = with(density) { 8.dp.roundToPx() }
+    val stackedFieldTopPaddingPx = with(density) { 4.dp.roundToPx() }
+    val stackedRowGapPx = with(density) { 6.dp.roundToPx() }
+
+    Layout(
+        content = {
+            Box { leading() }
+            Box { field() }
+            Box { trailing() }
+        },
+        modifier = modifier
+    ) { measurables, constraints ->
+        val maxW = constraints.maxWidth
+        val loose = constraints.copy(minWidth = 0, minHeight = 0)
+        val leadingPlaceable = measurables[0].measure(loose)
+        val trailingPlaceable = measurables[2].measure(loose)
+        val leadingGapPx = if (leadingPlaceable.width > 0) leadingWithIconGapPx else editLeadingGapPx
+        val compactFieldMaxW = (maxW - leadingPlaceable.width - leadingGapPx - trailingGapPx - trailingPlaceable.width)
+            .coerceAtLeast(1)
+        onCompactFieldWidthMeasured(compactFieldMaxW)
+
+        if (!stacked) {
+            val fieldPlaceable = measurables[1].measure(
+                loose.copy(minWidth = compactFieldMaxW, maxWidth = compactFieldMaxW)
+            )
+            val rowHeight = maxOf(
+                minRowHeightPx,
+                leadingPlaceable.height,
+                fieldPlaceable.height,
+                trailingPlaceable.height
+            )
+            layout(maxW, rowHeight) {
+                leadingPlaceable.placeRelative(0, rowHeight - leadingPlaceable.height)
+                fieldPlaceable.placeRelative(
+                    leadingPlaceable.width + leadingGapPx,
+                    rowHeight - fieldPlaceable.height
+                )
+                trailingPlaceable.placeRelative(
+                    (maxW - trailingPlaceable.width).coerceAtLeast(0),
+                    rowHeight - trailingPlaceable.height
+                )
+            }
+        } else {
+            val stackedFieldW = (maxW - stackedFieldHorizontalInsetPx * 2).coerceAtLeast(1)
+            val fieldPlaceable = measurables[1].measure(
+                loose.copy(minWidth = stackedFieldW, maxWidth = stackedFieldW)
+            )
+            val actionRowTop = stackedFieldTopPaddingPx + fieldPlaceable.height + stackedRowGapPx
+            val actionRowHeight = maxOf(
+                minRowHeightPx,
+                leadingPlaceable.height,
+                trailingPlaceable.height
+            )
+            val totalHeight = actionRowTop + actionRowHeight
+            layout(maxW, totalHeight) {
+                fieldPlaceable.placeRelative(stackedFieldHorizontalInsetPx, stackedFieldTopPaddingPx)
+                leadingPlaceable.placeRelative(
+                    0,
+                    actionRowTop + (actionRowHeight - leadingPlaceable.height) / 2
+                )
+                trailingPlaceable.placeRelative(
+                    (maxW - trailingPlaceable.width).coerceAtLeast(0),
+                    actionRowTop + (actionRowHeight - trailingPlaceable.height) / 2
+                )
+            }
         }
     }
 }
@@ -1504,13 +1684,40 @@ fun ComposerBar(
         showEmptySuggestionsStrip || showLocalMatchStrip
 
     val overlayComposable: @Composable () -> Unit = {
-        val slideOffsetPx = with(density) { 3.dp.roundToPx() }
+        val reducedMotion = LocalReducedMotion.current
+        val enterSlideOffsetPx = with(density) { 8.dp.roundToPx() }
+        val exitSlideOffsetPx = with(density) { 6.dp.roundToPx() }
+        val overlayVisible = floatingOverlayState?.hasVisibleOverlay ?: hasFloatingOverlay
+        val enterAnim = if (reducedMotion) {
+            fadeIn(tween(120))
+        } else {
+            fadeIn(tween(180)) +
+                androidx.compose.animation.slideInVertically(
+                    tween(200, easing = CubicBezierEasing(0.22f, 1f, 0.36f, 1f))
+                ) { enterSlideOffsetPx } +
+                scaleIn(
+                    initialScale = 0.96f,
+                    transformOrigin = TransformOrigin(0.5f, 1f),
+                    animationSpec = tween(190, easing = CubicBezierEasing(0.22f, 1f, 0.36f, 1f))
+                )
+        }
+        val exitAnim = if (reducedMotion) {
+            fadeOut(tween(100))
+        } else {
+            fadeOut(tween(140)) +
+                androidx.compose.animation.slideOutVertically(
+                    tween(150, easing = CubicBezierEasing(0.4f, 0f, 1f, 1f))
+                ) { exitSlideOffsetPx } +
+                scaleOut(
+                    targetScale = 0.96f,
+                    transformOrigin = TransformOrigin(0.5f, 1f),
+                    animationSpec = tween(140)
+                )
+        }
         AnimatedVisibility(
-            visible = hasFloatingOverlay,
-            enter = fadeIn(tween(RokBotMotion.suggestionBarFadeMs)) +
-                androidx.compose.animation.slideInVertically(tween(RokBotMotion.suggestionBarFadeMs)) { slideOffsetPx },
-            exit = fadeOut(tween(RokBotMotion.suggestionBarFadeMs)) +
-                androidx.compose.animation.slideOutVertically(tween(RokBotMotion.suggestionBarFadeMs)) { slideOffsetPx }
+            visible = overlayVisible,
+            enter = enterAnim,
+            exit = exitAnim
         ) {
             Column(
                 modifier = Modifier
@@ -1564,89 +1771,98 @@ fun ComposerBar(
 
                 if (showAcceptChip) {
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(34.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        horizontalArrangement = Arrangement.SpaceBetween
                     ) {
+                        val acceptInteraction = remember { MutableInteractionSource() }
                         Surface(
                             onClick = {
-                                haptics.tick()
-                                onAcceptInlineCompletion()
+                                if (overlayVisible) {
+                                    haptics.tick()
+                                    onAcceptInlineCompletion()
+                                }
                             },
-                            shape = RoundedCornerShape(13.dp),
-                            color = colors.bgCard,
-                            border = BorderStroke(RokBotSize.border, colors.border),
+                            enabled = overlayVisible,
+                            interactionSource = acceptInteraction,
+                            shape = RoundedCornerShape(RokBotRadius.pill),
+                            color = colors.glassSurface,
+                            border = BorderStroke(1.dp, colors.glassStroke),
+                            shadowElevation = 0.dp,
+                            tonalElevation = 0.dp,
                             modifier = Modifier
-                                .height(26.dp)
+                                .height(28.dp)
                                 .weight(1f, fill = false)
-                                .widthIn(max = 260.dp)
+                                .widthIn(max = 264.dp)
+                                .padding(end = 6.dp)
+                                .rokBotSoftShadow(shapeRadiusDp = 14.dp, blurRadius = 8.dp, alpha = 0.08f)
+                                .rokBotPressScale(enabled = overlayVisible, pressedScale = 0.95f, interactionSource = acceptInteraction)
                         ) {
                             Row(
-                                modifier = Modifier.padding(horizontal = 10.dp),
+                                modifier = Modifier.padding(horizontal = 11.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
                                     text = tr("⇥ 补全", "⇥ Accept"),
-                                    color = colors.textSecondary,
+                                    color = colors.textPrimary.copy(alpha = 0.88f),
                                     fontSize = 11.5.sp,
                                     fontWeight = FontWeight.SemiBold
                                 )
                                 Spacer(Modifier.width(6.dp))
                                 Text(
                                     text = inlineCompletion.trim(),
-                                    color = colors.textMuted,
+                                    color = colors.textSecondary,
                                     fontSize = 12.sp,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
                             }
                         }
-                        IconButton(
-                            onClick = onDismissInlineCompletion,
-                            modifier = Modifier.size(24.dp)
-                        ) {
-                            Icon(
-                                Icons.Rounded.Close,
-                                contentDescription = tr("忽略补全", "Dismiss completion"),
-                                tint = colors.textMuted,
-                                modifier = Modifier.size(14.dp)
-                            )
-                        }
+                        FloatingDismissPillButton(
+                            contentDescription = tr("忽略补全", "Dismiss completion"),
+                            enabled = overlayVisible,
+                            onClick = {
+                                haptics.tick()
+                                onDismissInlineCompletion()
+                            }
+                        )
                     }
                 }
 
                 if (showEmptySuggestionsStrip || showLocalMatchStrip) {
                     val activeChips = if (showLocalMatchStrip) localMatchChips else emptyModeChips
                     val allShownTexts = remember(activeChips) { activeChips.map { it.text } }
-                    Box(modifier = Modifier.fillMaxWidth()) {
-                        SuggestionsBarRow(
-                            chips = activeChips,
-                            isLocalMatchMode = showLocalMatchStrip,
-                            isLoading = showEmptySuggestionsStrip && showAiLoadingShimmer,
-                            onTap = { chip ->
-                                haptics.tick()
-                                if (chip.kind == SuggestionChipKind.LOCAL_MATCH) {
-                                    onTapLocalMatchFill(chip.text)
-                                } else {
-                                    suppressSuggestionsUntilRefocus = true
-                                    onTapSuggestionSend(chip.text, chip.kind == SuggestionChipKind.PHRASE, allShownTexts)
-                                }
-                            },
-                            onLongPress = { chip ->
-                                haptics.lightClick()
+                    SuggestionsBarRow(
+                        chips = activeChips,
+                        isLocalMatchMode = showLocalMatchStrip,
+                        isLoading = showEmptySuggestionsStrip && showAiLoadingShimmer,
+                        interactive = overlayVisible,
+                        onTap = { chip ->
+                            haptics.tick()
+                            if (chip.kind == SuggestionChipKind.LOCAL_MATCH) {
+                                onTapLocalMatchFill(chip.text)
+                            } else {
                                 suppressSuggestionsUntilRefocus = true
-                                onLongPressSuggestionInsert(chip.text)
-                            },
-                            onDismiss = {
-                                if (showLocalMatchStrip) {
-                                    dismissedMatchDraft = textValue.text
-                                } else {
-                                    suppressSuggestionsUntilRefocus = true
-                                    onDismissSuggestions()
-                                }
+                                onTapSuggestionSend(chip.text, chip.kind == SuggestionChipKind.PHRASE, allShownTexts)
                             }
-                        )
-                    }
+                        },
+                        onLongPress = { chip ->
+                            haptics.lightClick()
+                            suppressSuggestionsUntilRefocus = true
+                            onLongPressSuggestionInsert(chip.text)
+                        },
+                        onDismiss = {
+                            haptics.tick()
+                            if (showLocalMatchStrip) {
+                                dismissedMatchDraft = textValue.text
+                            } else {
+                                suppressSuggestionsUntilRefocus = true
+                                onDismissSuggestions()
+                            }
+                        }
+                    )
                 }
             }
         }
@@ -1659,13 +1875,14 @@ fun ComposerBar(
                 if (!floatingOverlayState.hasVisibleOverlay) {
                     floatingOverlayState.hasVisibleOverlay = true
                 }
-            } else {
-                if (floatingOverlayState.hasVisibleOverlay) {
-                    floatingOverlayState.hasVisibleOverlay = false
-                }
-                if (floatingOverlayState.content != null) {
-                    floatingOverlayState.content = null
-                }
+            } else if (floatingOverlayState.hasVisibleOverlay) {
+                floatingOverlayState.hasVisibleOverlay = false
+            }
+        }
+        LaunchedEffect(floatingOverlayState, hasFloatingOverlay) {
+            if (!hasFloatingOverlay && floatingOverlayState.content != null) {
+                delay(maxOf(RokBotMotion.suggestionBarFadeMs.toLong(), 160L) + 50L)
+                floatingOverlayState.content = null
             }
         }
         DisposableEffect(floatingOverlayState) {
@@ -1804,9 +2021,36 @@ fun ComposerBar(
         val textLayoutResultRef = remember { arrayOfNulls<TextLayoutResult>(1) }
         var showExpandEditorButton by remember { mutableStateOf(false) }
         var fieldContainerWidthPx by remember { mutableIntStateOf(0) }
+        var isStackedLayout by remember(agent.id) { mutableStateOf(false) }
+        var compactFieldWidthPx by remember { mutableIntStateOf(0) }
+        val unstackMarginPx = with(density) { 16.dp.toPx() }
         val lineHeightPx = with(density) { 24.sp.toPx() }
         val wrapHysteresisPx = with(density) { 12.dp.toPx() }
         val minGhostSpacePx = with(density) { 20.dp.toPx() }
+
+        LaunchedEffect(textValue.text, compactFieldWidthPx) {
+            if (textValue.text.isEmpty()) {
+                if (isStackedLayout) isStackedLayout = false
+            } else if (textValue.text.contains('\n')) {
+                if (!isStackedLayout) isStackedLayout = true
+            } else if (isStackedLayout) {
+                val layout = textLayoutResultRef[0]
+                if (layout != null && layout.layoutInput.text.text == textValue.text) {
+                    val firstLineW = if (layout.lineCount > 0) layout.getLineRight(0) else 0f
+                    val nextStacked = resolveComposerStackedMode(
+                        currentlyStacked = isStackedLayout,
+                        text = textValue.text,
+                        lineCount = layout.lineCount,
+                        firstLineWidthPx = firstLineW,
+                        compactFieldWidthPx = compactFieldWidthPx,
+                        unstackMarginPx = unstackMarginPx
+                    )
+                    if (isStackedLayout != nextStacked) {
+                        isStackedLayout = nextStacked
+                    }
+                }
+            }
+        }
         val effectiveCaretEndForSyntax = if (textValue.text.indexOf('@') >= 0 && textValue.selection.collapsed) {
             textValue.selection.end
         } else {
@@ -1936,503 +2180,405 @@ fun ComposerBar(
                         resetKey = textValue.text.isEmpty(),
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .defaultMinSize(minHeight = 46.dp)
-                            .padding(horizontal = 8.dp, vertical = 5.dp),
-                        verticalAlignment = Alignment.Bottom
-                    ) {
-                        // Leading + attach button locked in 36.dp container
-                        if (editingState == null) {
-                            Box(modifier = Modifier.size(36.dp)) {
-                                val attachInteraction = remember { MutableInteractionSource() }
-                                Surface(
-                                    onClick = {
-                                        haptics.tick()
-                                        showAttachSheet = !showAttachSheet
-                                    },
-                                    interactionSource = attachInteraction,
-                                    shape = CircleShape,
-                                    color = colors.bgSurface2,
-                                    modifier = Modifier
-                                        .size(36.dp)
-                                        .rokBotPressScale(pressedScale = 0.92f, interactionSource = attachInteraction)
-                                ) {
-                                    Box(contentAlignment = Alignment.Center) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.Add,
-                                            contentDescription = tr("添加附件", "Attach"),
-                                            tint = colors.textPrimary,
-                                            modifier = Modifier.size(20.dp)
-                                        )
-                                    }
-                                }
-
-                                if (showAttachSheet) {
-                                    val attachPopTransition = remember {
-                                        MutableTransitionState(false).apply { targetState = true }
-                                    }
-                                    val popupOffsetY = -with(density) { 54.dp.roundToPx() }
-                                    Popup(
-                                        alignment = Alignment.BottomStart,
-                                        offset = IntOffset(0, popupOffsetY),
-                                        onDismissRequest = { showAttachSheet = false },
-                                        properties = PopupProperties(focusable = true)
-                                    ) {
-                                        androidx.compose.animation.AnimatedVisibility(
-                                            visibleState = attachPopTransition,
-                                            enter = fadeIn(tween(150)) + scaleIn(
-                                                initialScale = 0.88f,
-                                                transformOrigin = TransformOrigin(0.14f, 1f),
-                                                animationSpec = tween(170, easing = CubicBezierEasing(0.22f, 1f, 0.36f, 1f))
-                                            ),
-                                            exit = fadeOut(tween(110)) + scaleOut(
-                                                targetScale = 0.90f,
-                                                transformOrigin = TransformOrigin(0.14f, 1f),
-                                                animationSpec = tween(110)
-                                            )
-                                        ) {
-                                            AttachPopoverCard(
-                                                onPickRecentPhoto = { uri ->
-                                                    showAttachSheet = false
-                                                    onAddAttachment(uri)
-                                                },
-                                                onPickPhotos = {
-                                                    showAttachSheet = false
-                                                    photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
-                                                },
-                                                onTakePhoto = {
-                                                    showAttachSheet = false
-                                                    val values = ContentValues().apply {
-                                                        put(MediaStore.Images.Media.DISPLAY_NAME, "rokbot_${System.currentTimeMillis()}.jpg")
-                                                        put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-                                                    }
-                                                    val photoUri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-                                                    if (photoUri != null) {
-                                                        cameraUri = photoUri
-                                                        runCatching { cameraLauncher.launch(photoUri) }
-                                                    }
-                                                },
-                                                onChooseFile = {
-                                                    showAttachSheet = false
-                                                    filePicker.launch(arrayOf("*/*"))
-                                                }
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                            Spacer(Modifier.width(10.dp))
-                        } else {
-                            Spacer(Modifier.width(6.dp))
-                        }
-
-                        // Text field with caret-measured single-line ghost completion overlay (NEVER wraps BasicTextField)
-                        val textBoxInteraction = remember { MutableInteractionSource() }
-                        @Suppress("DEPRECATION")
-                        val inputTextStyle = remember(colors.textPrimary) {
-                            TextStyle(
-                                color = colors.textPrimary,
-                                fontSize = 17.sp,
-                                lineHeight = 24.sp,
-                                letterSpacing = 0.01.em,
-                                platformStyle = PlatformTextStyle(includeFontPadding = false)
-                            )
-                        }
-                        Box(
+                        ComposerAdaptiveInputLayout(
+                            stacked = isStackedLayout,
+                            onCompactFieldWidthMeasured = { w ->
+                                if (compactFieldWidthPx != w) compactFieldWidthPx = w
+                            },
                             modifier = Modifier
-                                .weight(1f)
-                                .heightIn(max = 240.dp)
-                                .pointerInput(agent.id) {
-                                    awaitEachGesture {
-                                        awaitFirstDown(pass = PointerEventPass.Initial)
-                                        if (showAttachSheet) showAttachSheet = false
-                                        if (isComposerFocused) {
-                                            dispatchComposerFocused(clearSuppression = true)
-                                        }
-                                    }
-                                }
-                                .clickable(
-                                    interactionSource = textBoxInteraction,
-                                    indication = null
-                                ) {
-                                    if (showAttachSheet) showAttachSheet = false
-                                    runCatching { focusRequester.requestFocus() }
-                                    keyboardController?.show()
-                                }
-                                .pointerInput(inlineCompletion) {
-                                    if (inlineCompletion.isNotBlank()) {
-                                        detectHorizontalDragGestures { _, dragAmount ->
-                                            if (dragAmount > 24f) {
+                                .fillMaxWidth()
+                                .padding(horizontal = 8.dp, vertical = 5.dp),
+                            leading = {
+                                // Leading + attach button locked in 36.dp container
+                                if (editingState == null) {
+                                    Box(modifier = Modifier.size(36.dp)) {
+                                        val attachInteraction = remember { MutableInteractionSource() }
+                                        Surface(
+                                            onClick = {
                                                 haptics.tick()
-                                                onAcceptInlineCompletion()
+                                                showAttachSheet = !showAttachSheet
+                                            },
+                                            interactionSource = attachInteraction,
+                                            shape = CircleShape,
+                                            color = colors.bgSurface2,
+                                            modifier = Modifier
+                                                .size(36.dp)
+                                                .rokBotPressScale(pressedScale = 0.92f, interactionSource = attachInteraction)
+                                        ) {
+                                            Box(contentAlignment = Alignment.Center) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Add,
+                                                    contentDescription = tr("添加附件", "Attach"),
+                                                    tint = colors.textPrimary,
+                                                    modifier = Modifier.size(20.dp)
+                                                )
+                                            }
+                                        }
+
+                                        if (showAttachSheet) {
+                                            val attachPopTransition = remember {
+                                                MutableTransitionState(false).apply { targetState = true }
+                                            }
+                                            val popupOffsetY = -with(density) { 54.dp.roundToPx() }
+                                            Popup(
+                                                alignment = Alignment.BottomStart,
+                                                offset = IntOffset(0, popupOffsetY),
+                                                onDismissRequest = { showAttachSheet = false },
+                                                properties = PopupProperties(focusable = true)
+                                            ) {
+                                                androidx.compose.animation.AnimatedVisibility(
+                                                    visibleState = attachPopTransition,
+                                                    enter = fadeIn(tween(150)) + scaleIn(
+                                                        initialScale = 0.88f,
+                                                        transformOrigin = TransformOrigin(0.14f, 1f),
+                                                        animationSpec = tween(170, easing = CubicBezierEasing(0.22f, 1f, 0.36f, 1f))
+                                                    ),
+                                                    exit = fadeOut(tween(110)) + scaleOut(
+                                                        targetScale = 0.90f,
+                                                        transformOrigin = TransformOrigin(0.14f, 1f),
+                                                        animationSpec = tween(110)
+                                                    )
+                                                ) {
+                                                    AttachPopoverCard(
+                                                        onPickRecentPhoto = { uri ->
+                                                            showAttachSheet = false
+                                                            onAddAttachment(uri)
+                                                        },
+                                                        onPickPhotos = {
+                                                            showAttachSheet = false
+                                                            photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
+                                                        },
+                                                        onTakePhoto = {
+                                                            showAttachSheet = false
+                                                            val values = ContentValues().apply {
+                                                                put(MediaStore.Images.Media.DISPLAY_NAME, "rokbot_${System.currentTimeMillis()}.jpg")
+                                                                put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                                                            }
+                                                            val photoUri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                                                            if (photoUri != null) {
+                                                                cameraUri = photoUri
+                                                                runCatching { cameraLauncher.launch(photoUri) }
+                                                            }
+                                                        },
+                                                        onChooseFile = {
+                                                            showAttachSheet = false
+                                                            filePicker.launch(arrayOf("*/*"))
+                                                        }
+                                                    )
+                                                }
                                             }
                                         }
                                     }
-                                },
-                            contentAlignment = Alignment.CenterStart
-                        ) {
-                            BasicTextField(
-                                value = textValue,
-                                onValueChange = { next ->
-                                    val atomic = tryAtomicChipBackspace(textValue, next, validMentionNames)
-                                    onTextChange(atomic ?: next)
-                                },
-                                textStyle = inputTextStyle,
-                                visualTransformation = syntaxVisualTransformation,
-                                cursorBrush = SolidColor(cursorColor),
-                                maxLines = 12,
-                                onTextLayout = {
-                                    textLayoutResultRef[0] = it
-                                    val shouldShow = it.lineCount >= 4
-                                    if (showExpandEditorButton != shouldShow) {
-                                        showExpandEditorButton = shouldShow
-                                    }
-                                },
-                                decorationBox = { innerTextField ->
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .onSizeChanged { fieldContainerWidthPx = it.width }
-                                            .defaultMinSize(minHeight = 36.dp)
-                                            .padding(
-                                                top = 4.dp,
-                                                bottom = 4.dp,
-                                                end = if (showExpandEditorButton) 30.dp else 0.dp
-                                            ),
-                                        contentAlignment = Alignment.CenterStart
-                                    ) {
-                                        if (textValue.text.isEmpty()) {
-                                            Text(
-                                                text = if (isDictating) {
-                                                    tr("正在聆听…", "Listening…")
-                                                } else {
-                                                    formatComposerPlaceholder(
-                                                        agentName = agent.name,
-                                                        isGroupChat = agent.isGroup,
-                                                        isZh = isZh
-                                                    )
-                                                },
-                                                style = inputTextStyle.copy(
-                                                    color = if (isDictating) {
-                                                        colors.danger.copy(alpha = 0.8f)
-                                                    } else {
-                                                        colors.textMuted
-                                                    }
-                                                ),
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
+                                }
+                            },
+                            field = {
+                                // Text field with caret-measured single-line ghost completion overlay (NEVER wraps BasicTextField)
+                                val textBoxInteraction = remember { MutableInteractionSource() }
+                                @Suppress("DEPRECATION")
+                                val inputTextStyle = remember(colors.textPrimary) {
+                                    TextStyle(
+                                        color = colors.textPrimary,
+                                        fontSize = 17.sp,
+                                        lineHeight = 24.sp,
+                                        letterSpacing = 0.01.em,
+                                        platformStyle = PlatformTextStyle(includeFontPadding = false)
+                                    )
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(max = 240.dp)
+                                        .pointerInput(agent.id) {
+                                            awaitEachGesture {
+                                                awaitFirstDown(pass = PointerEventPass.Initial)
+                                                if (showAttachSheet) showAttachSheet = false
+                                                if (isComposerFocused) {
+                                                    dispatchComposerFocused(clearSuppression = true)
+                                                }
+                                            }
                                         }
-                                        innerTextField()
-
-                                        // Full-width single-line ghost suffix overlay measured from trailing caret (caretX);
-                                        // padding(start = caretXDp) precedes clickable so taps on gray ghost text accept
-                                        // immediately while taps on typed text still pass through to BasicTextField.
-                                        val layout = textLayoutResultRef[0]
-                                        val canDrawGhost = layout != null &&
-                                            inlineCompletion.isNotBlank() &&
-                                            editingState == null &&
-                                            textValue.composition == null &&
-                                            textValue.selection.collapsed &&
-                                            textValue.selection.end == textValue.text.length &&
-                                            !textValue.text.contains('\n') &&
-                                            layout.lineCount <= 1
-                                        if (canDrawGhost && layout != null) {
-                                            val cursorRect = runCatching {
-                                                layout.getCursorRect(textValue.selection.end.coerceIn(0, textValue.text.length))
-                                            }.getOrNull()
-                                            val caretX = cursorRect?.right ?: 0f
-                                            val endPadPx = if (showExpandEditorButton) with(density) { 30.dp.toPx() } else 0f
-                                            val availableWidthPx = maxOf(
-                                                fieldContainerWidthPx.toFloat() - endPadPx,
-                                                layout.size.width.toFloat()
+                                        .clickable(
+                                            interactionSource = textBoxInteraction,
+                                            indication = null
+                                        ) {
+                                            if (showAttachSheet) showAttachSheet = false
+                                            runCatching { focusRequester.requestFocus() }
+                                            keyboardController?.show()
+                                        }
+                                        .pointerInput(inlineCompletion) {
+                                            if (inlineCompletion.isNotBlank()) {
+                                                detectHorizontalDragGestures { _, dragAmount ->
+                                                    if (dragAmount > 24f) {
+                                                        haptics.tick()
+                                                        onAcceptInlineCompletion()
+                                                    }
+                                                }
+                                            }
+                                        },
+                                    contentAlignment = Alignment.CenterStart
+                                ) {
+                                    BasicTextField(
+                                        value = textValue,
+                                        onValueChange = { next ->
+                                            val atomic = tryAtomicChipBackspace(textValue, next, validMentionNames)
+                                            onTextChange(atomic ?: next)
+                                        },
+                                        textStyle = inputTextStyle,
+                                        visualTransformation = syntaxVisualTransformation,
+                                        cursorBrush = SolidColor(cursorColor),
+                                        maxLines = 12,
+                                        onTextLayout = {
+                                            textLayoutResultRef[0] = it
+                                            val shouldShow = it.lineCount >= 4
+                                            if (showExpandEditorButton != shouldShow) {
+                                                showExpandEditorButton = shouldShow
+                                            }
+                                            val firstLineW = if (it.lineCount > 0) it.getLineRight(0) else 0f
+                                            val nextStacked = resolveComposerStackedMode(
+                                                currentlyStacked = isStackedLayout,
+                                                text = it.layoutInput.text.text,
+                                                lineCount = it.lineCount,
+                                                firstLineWidthPx = firstLineW,
+                                                compactFieldWidthPx = compactFieldWidthPx,
+                                                unstackMarginPx = unstackMarginPx
                                             )
-                                            val remainingPx = availableWidthPx - caretX
-                                            if (remainingPx >= minGhostSpacePx) {
-                                                val caretXDp = with(density) { caretX.toDp() }
-                                                val ghostInteraction = remember { MutableInteractionSource() }
-                                                Box(
-                                                    modifier = Modifier
-                                                        .fillMaxWidth()
-                                                        .padding(start = caretXDp)
-                                                        .defaultMinSize(minHeight = 32.dp)
-                                                        .clickable(
-                                                            interactionSource = ghostInteraction,
-                                                            indication = null
-                                                        ) {
-                                                            haptics.tick()
-                                                            onAcceptInlineCompletion()
-                                                        }
-                                                        .clipToBounds(),
-                                                    contentAlignment = Alignment.CenterStart
-                                                ) {
+                                            if (isStackedLayout != nextStacked) {
+                                                isStackedLayout = nextStacked
+                                            }
+                                        },
+                                        decorationBox = { innerTextField ->
+                                            Box(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .onSizeChanged { fieldContainerWidthPx = it.width }
+                                                    .defaultMinSize(minHeight = 36.dp)
+                                                    .padding(
+                                                        top = 4.dp,
+                                                        bottom = 4.dp,
+                                                        end = if (showExpandEditorButton) 30.dp else 0.dp
+                                                    ),
+                                                contentAlignment = Alignment.CenterStart
+                                            ) {
+                                                if (textValue.text.isEmpty()) {
                                                     Text(
-                                                        text = inlineCompletion,
-                                                        style = inputTextStyle.copy(color = colors.textMuted.copy(alpha = 0.65f)),
-                                                        softWrap = false,
+                                                        text = if (isDictating) {
+                                                            tr("正在聆听…", "Listening…")
+                                                        } else {
+                                                            formatComposerPlaceholder(
+                                                                agentName = agent.name,
+                                                                isGroupChat = agent.isGroup,
+                                                                isZh = isZh
+                                                            )
+                                                        },
+                                                        style = inputTextStyle.copy(
+                                                            color = if (isDictating) {
+                                                                colors.danger.copy(alpha = 0.8f)
+                                                            } else {
+                                                                colors.textMuted
+                                                            }
+                                                        ),
                                                         maxLines = 1,
                                                         overflow = TextOverflow.Ellipsis
                                                     )
                                                 }
-                                            }
-                                        }
-                                    }
-                                },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .contentReceiver(receiveContentListener)
-                                    .focusRequester(focusRequester)
-                                    .onFocusChanged { fs ->
-                                        val wasFocused = isComposerFocused
-                                        isComposerFocused = fs.isFocused
-                                        if (fs.isFocused && !wasFocused) {
-                                            dispatchComposerFocused(clearSuppression = true)
-                                        } else if (!fs.isFocused) {
-                                            suppressSuggestionsUntilRefocus = false
-                                        }
-                                    }
-                                    .onPreviewKeyEvent { ev ->
-                                        if (ev.type == KeyEventType.KeyDown && inlineCompletion.isNotBlank() && activeTrigger == null) {
-                                            when (ev.key) {
-                                                Key.Tab, Key.DirectionRight -> {
-                                                    if (textValue.selection.collapsed && textValue.selection.end == textValue.text.length) {
-                                                        onAcceptInlineCompletion()
-                                                        true
-                                                    } else false
+                                                innerTextField()
+
+                                                // Full-width single-line ghost suffix overlay measured from trailing caret (caretX);
+                                                // padding(start = caretXDp) precedes clickable so taps on gray ghost text accept
+                                                // immediately while taps on typed text still pass through to BasicTextField.
+                                                val layout = textLayoutResultRef[0]
+                                                val canDrawGhost = layout != null &&
+                                                    inlineCompletion.isNotBlank() &&
+                                                    editingState == null &&
+                                                    textValue.composition == null &&
+                                                    textValue.selection.collapsed &&
+                                                    textValue.selection.end == textValue.text.length &&
+                                                    !textValue.text.contains('\n') &&
+                                                    layout.lineCount <= 1
+                                                if (canDrawGhost && layout != null) {
+                                                    val cursorRect = runCatching {
+                                                        layout.getCursorRect(textValue.selection.end.coerceIn(0, textValue.text.length))
+                                                    }.getOrNull()
+                                                    val caretX = cursorRect?.right ?: 0f
+                                                    val endPadPx = if (showExpandEditorButton) with(density) { 30.dp.toPx() } else 0f
+                                                    val availableWidthPx = maxOf(
+                                                        fieldContainerWidthPx.toFloat() - endPadPx,
+                                                        layout.size.width.toFloat()
+                                                    )
+                                                    val remainingPx = availableWidthPx - caretX
+                                                    if (remainingPx >= minGhostSpacePx) {
+                                                        val caretXDp = with(density) { caretX.toDp() }
+                                                        val ghostInteraction = remember { MutableInteractionSource() }
+                                                        Box(
+                                                            modifier = Modifier
+                                                                .fillMaxWidth()
+                                                                .padding(start = caretXDp)
+                                                                .defaultMinSize(minHeight = 32.dp)
+                                                                .clickable(
+                                                                    interactionSource = ghostInteraction,
+                                                                    indication = null
+                                                                ) {
+                                                                    haptics.tick()
+                                                                    onAcceptInlineCompletion()
+                                                                }
+                                                                .clipToBounds(),
+                                                            contentAlignment = Alignment.CenterStart
+                                                        ) {
+                                                            Text(
+                                                                text = inlineCompletion,
+                                                                style = inputTextStyle.copy(color = colors.textMuted.copy(alpha = 0.65f)),
+                                                                softWrap = false,
+                                                                maxLines = 1,
+                                                                overflow = TextOverflow.Ellipsis
+                                                            )
+                                                        }
+                                                    }
                                                 }
-                                                Key.Escape -> {
-                                                    onDismissInlineCompletion()
-                                                    true
-                                                }
-                                                else -> false
                                             }
-                                        } else false
-                                    }
-                            )
-
-                            if (showExpandEditorButton) {
-                                IconButton(
-                                    onClick = {
-                                        haptics.tick()
-                                        showExpandedEditor = true
-                                    },
-                                    modifier = Modifier
-                                        .align(Alignment.TopEnd)
-                                        .size(26.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.OpenInFull,
-                                        contentDescription = tr("展开编辑", "Expand editor"),
-                                        tint = colors.textMuted,
-                                        modifier = Modifier.size(15.dp)
-                                    )
-                                }
-                            }
-                        }
-
-                        Spacer(Modifier.width(8.dp))
-
-                        val actionMorphSpring = remember { spring<Float>(dampingRatio = 0.80f, stiffness = 500f) }
-                        val actionRevealSpec = remember { spring<androidx.compose.ui.unit.IntSize>(dampingRatio = 1.0f, stiffness = 520f) }
-
-                        // Permanent Voice Input (Mic) button — always visible to the left of Send/Stop/Edit.
-                        // Tap to toggle inline recording; recognized speech appends directly into the input box.
-                        if (trailingControls.showVoiceInput) {
-                            val micInteraction = remember { MutableInteractionSource() }
-                            val micBgColor by animateColorAsState(
-                                targetValue = if (isDictating) colors.danger else colors.bgSurface2,
-                                label = "composer_mic_bg"
-                            )
-                            val micPulseAlpha = if (isDictating) {
-                                val pulseTransition = rememberInfiniteTransition(label = "composer_mic_pulse")
-                                val animatedAlpha by pulseTransition.animateFloat(
-                                    initialValue = 1f,
-                                    targetValue = 0.68f,
-                                    animationSpec = infiniteRepeatable(tween(620), RepeatMode.Reverse),
-                                    label = "composer_mic_pulse_alpha"
-                                )
-                                animatedAlpha
-                            } else {
-                                1f
-                            }
-                            Box(modifier = Modifier.size(36.dp)) {
-                                Surface(
-                                    onClick = {
-                                        when {
-                                            isDictating -> {
-                                                haptics.tick()
-                                                stopDictation()
-                                            }
-                                            isTranscribing -> Unit
-                                            else -> {
-                                                haptics.tick()
-                                                startDictation()
-                                            }
-                                        }
-                                    },
-                                    interactionSource = micInteraction,
-                                    shape = CircleShape,
-                                    color = micBgColor.copy(alpha = micPulseAlpha),
-                                    modifier = Modifier
-                                        .size(36.dp)
-                                        .rokBotPressScale(
-                                            enabled = !isTranscribing,
-                                            pressedScale = 0.92f,
-                                            interactionSource = micInteraction
-                                        )
-                                ) {
-                                    Box(contentAlignment = Alignment.Center) {
-                                        if (isTranscribing && !isDictating) {
-                                            CircularProgressIndicator(
-                                                modifier = Modifier.size(16.dp),
-                                                strokeWidth = 2.dp,
-                                                color = primaryAccent
-                                            )
-                                        } else {
-                                            Icon(
-                                                imageVector = Icons.Rounded.Mic,
-                                                contentDescription = if (isDictating) {
-                                                    tr("停止语音输入", "Stop dictation")
-                                                } else {
-                                                    tr("语音输入", "Dictate")
-                                                },
-                                                tint = if (isDictating) Color.White else colors.textPrimary,
-                                                modifier = Modifier.size(19.dp)
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        // When running with typed content, keep dedicated Stop (■) visible alongside Mic and Send/Queue (↑)
-                        AnimatedVisibility(
-                            visible = trailingControls.showSecondaryStop,
-                            enter = fadeIn(actionMorphSpring) + expandHorizontally(
-                                animationSpec = actionRevealSpec,
-                                expandFrom = Alignment.End
-                            ),
-                            exit = fadeOut(actionMorphSpring) + shrinkHorizontally(
-                                animationSpec = actionRevealSpec,
-                                shrinkTowards = Alignment.End
-                            )
-                        ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Spacer(Modifier.width(6.dp))
-                                val stopInteraction = remember { MutableInteractionSource() }
-                                Box(modifier = Modifier.size(36.dp)) {
-                                    Surface(
-                                        onClick = {
-                                            haptics.tick()
-                                            onStopRun()
                                         },
-                                        interactionSource = stopInteraction,
-                                        shape = CircleShape,
-                                        color = colors.bgSurface2,
                                         modifier = Modifier
-                                            .size(36.dp)
-                                            .rokBotPressScale(pressedScale = 0.92f, interactionSource = stopInteraction)
-                                    ) {
-                                        Box(contentAlignment = Alignment.Center) {
+                                            .fillMaxWidth()
+                                            .contentReceiver(receiveContentListener)
+                                            .focusRequester(focusRequester)
+                                            .onFocusChanged { fs ->
+                                                val wasFocused = isComposerFocused
+                                                isComposerFocused = fs.isFocused
+                                                if (fs.isFocused && !wasFocused) {
+                                                    dispatchComposerFocused(clearSuppression = true)
+                                                } else if (!fs.isFocused) {
+                                                    suppressSuggestionsUntilRefocus = false
+                                                }
+                                            }
+                                            .onPreviewKeyEvent { ev ->
+                                                if (ev.type == KeyEventType.KeyDown && inlineCompletion.isNotBlank() && activeTrigger == null) {
+                                                    when (ev.key) {
+                                                        Key.Tab, Key.DirectionRight -> {
+                                                            if (textValue.selection.collapsed && textValue.selection.end == textValue.text.length) {
+                                                                onAcceptInlineCompletion()
+                                                                true
+                                                            } else false
+                                                        }
+                                                        Key.Escape -> {
+                                                            onDismissInlineCompletion()
+                                                            true
+                                                        }
+                                                        else -> false
+                                                    }
+                                                } else false
+                                            }
+                                    )
+
+                                    if (showExpandEditorButton) {
+                                        IconButton(
+                                            onClick = {
+                                                haptics.tick()
+                                                showExpandedEditor = true
+                                            },
+                                            modifier = Modifier
+                                                .align(Alignment.TopEnd)
+                                                .size(26.dp)
+                                        ) {
                                             Icon(
-                                                imageVector = Icons.Rounded.Stop,
-                                                contentDescription = tr("停止", "Stop"),
-                                                tint = colors.textPrimary,
-                                                modifier = Modifier.size(18.dp)
+                                                imageVector = Icons.Rounded.OpenInFull,
+                                                contentDescription = tr("展开编辑", "Expand editor"),
+                                                tint = colors.textMuted,
+                                                modifier = Modifier.size(15.dp)
                                             )
                                         }
                                     }
                                 }
-                            }
-                        }
+                            },
+                            trailing = {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    val actionMorphSpring = remember { spring<Float>(dampingRatio = 0.80f, stiffness = 500f) }
+                                    val actionRevealSpec = remember { spring<androidx.compose.ui.unit.IntSize>(dampingRatio = 1.0f, stiffness = 520f) }
 
-                        // Trailing Send / Stop / Edit control shown to the right of Mic when active
-                        var lastPrimaryAction by remember { mutableStateOf<ComposerRightAction?>(null) }
-                        if (trailingControls.primaryAction != null) {
-                            lastPrimaryAction = trailingControls.primaryAction
-                        }
-                        AnimatedVisibility(
-                            visible = trailingControls.primaryAction != null,
-                            enter = fadeIn(actionMorphSpring) + expandHorizontally(
-                                animationSpec = actionRevealSpec,
-                                expandFrom = Alignment.End
-                            ),
-                            exit = fadeOut(actionMorphSpring) + shrinkHorizontally(
-                                animationSpec = actionRevealSpec,
-                                shrinkTowards = Alignment.End
-                            )
-                        ) {
-                            val activePrimary = trailingControls.primaryAction ?: lastPrimaryAction ?: ComposerRightAction.SEND
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Spacer(Modifier.width(6.dp))
-                                Box(modifier = Modifier.size(36.dp)) {
-                                    AnimatedContent(
-                                        targetState = activePrimary,
-                                        transitionSpec = {
-                                            (scaleIn(initialScale = 0.82f, animationSpec = actionMorphSpring) + fadeIn(actionMorphSpring))
-                                                .togetherWith(scaleOut(targetScale = 0.82f, animationSpec = actionMorphSpring) + fadeOut(actionMorphSpring))
-                                        },
-                                        label = "composer_right_action"
-                                    ) { action ->
-                                        when (action) {
-                                            ComposerRightAction.EDIT -> {
-                                                val editInteraction = remember { MutableInteractionSource() }
-                                                Surface(
-                                                    onClick = {
-                                                        if (canSend) {
-                                                            if (isDictating || isTranscribing) abortDictationKeepDraft()
-                                                            haptics.confirm()
-                                                            onConfirmEdit()
-                                                        }
-                                                    },
-                                                    interactionSource = editInteraction,
-                                                    shape = CircleShape,
-                                                    color = if (canSend) primaryAccent else colors.bgSurface2,
-                                                    modifier = Modifier
-                                                        .size(36.dp)
-                                                        .rokBotPressScale(enabled = canSend, pressedScale = 0.92f, interactionSource = editInteraction)
-                                                ) {
-                                                    Box(contentAlignment = Alignment.Center) {
-                                                        Icon(
-                                                            imageVector = Icons.Rounded.Check,
-                                                            contentDescription = tr("保存编辑", "Save edit"),
-                                                            tint = if (canSend) primaryAccentInk else colors.textMuted,
-                                                            modifier = Modifier.size(20.dp)
-                                                        )
-                                                    }
-                                                }
-                                            }
-                                            ComposerRightAction.SEND -> {
-                                                val sendInteraction = remember { MutableInteractionSource() }
-                                                Surface(
-                                                    onClick = {
-                                                        if (canSend) {
-                                                            if (isDictating || isTranscribing) abortDictationKeepDraft()
+                                    // Permanent Voice Input (Mic) button — always visible to the left of Send/Stop/Edit.
+                                    // Tap to toggle inline recording; recognized speech appends directly into the input box.
+                                    if (trailingControls.showVoiceInput) {
+                                        val micInteraction = remember { MutableInteractionSource() }
+                                        val micBgColor by animateColorAsState(
+                                            targetValue = if (isDictating) colors.danger else colors.bgSurface2,
+                                            label = "composer_mic_bg"
+                                        )
+                                        val micPulseAlpha = if (isDictating) {
+                                            val pulseTransition = rememberInfiniteTransition(label = "composer_mic_pulse")
+                                            val animatedAlpha by pulseTransition.animateFloat(
+                                                initialValue = 1f,
+                                                targetValue = 0.68f,
+                                                animationSpec = infiniteRepeatable(tween(620), RepeatMode.Reverse),
+                                                label = "composer_mic_pulse_alpha"
+                                            )
+                                            animatedAlpha
+                                        } else {
+                                            1f
+                                        }
+                                        Box(modifier = Modifier.size(36.dp)) {
+                                            Surface(
+                                                onClick = {
+                                                    when {
+                                                        isDictating -> {
                                                             haptics.tick()
-                                                            onSend()
+                                                            stopDictation()
                                                         }
-                                                    },
-                                                    interactionSource = sendInteraction,
-                                                    shape = CircleShape,
-                                                    color = if (canSend) primaryAccent else colors.bgSurface2,
-                                                    modifier = Modifier
-                                                        .size(36.dp)
-                                                        .rokBotPressScale(enabled = canSend, pressedScale = 0.92f, interactionSource = sendInteraction)
-                                                ) {
-                                                    Box(contentAlignment = Alignment.Center) {
+                                                        isTranscribing -> Unit
+                                                        else -> {
+                                                            haptics.tick()
+                                                            startDictation()
+                                                        }
+                                                    }
+                                                },
+                                                interactionSource = micInteraction,
+                                                shape = CircleShape,
+                                                color = micBgColor.copy(alpha = micPulseAlpha),
+                                                modifier = Modifier
+                                                    .size(36.dp)
+                                                    .rokBotPressScale(
+                                                        enabled = !isTranscribing,
+                                                        pressedScale = 0.92f,
+                                                        interactionSource = micInteraction
+                                                    )
+                                            ) {
+                                                Box(contentAlignment = Alignment.Center) {
+                                                    if (isTranscribing && !isDictating) {
+                                                        CircularProgressIndicator(
+                                                            modifier = Modifier.size(16.dp),
+                                                            strokeWidth = 2.dp,
+                                                            color = primaryAccent
+                                                        )
+                                                    } else {
                                                         Icon(
-                                                            imageVector = Icons.Rounded.ArrowUpward,
-                                                            contentDescription = tr("发送", "Send"),
-                                                            tint = if (canSend) primaryAccentInk else colors.textMuted,
-                                                            modifier = Modifier.size(20.dp)
+                                                            imageVector = Icons.Rounded.Mic,
+                                                            contentDescription = if (isDictating) {
+                                                                tr("停止语音输入", "Stop dictation")
+                                                            } else {
+                                                                tr("语音输入", "Dictate")
+                                                            },
+                                                            tint = if (isDictating) Color.White else colors.textPrimary,
+                                                            modifier = Modifier.size(19.dp)
                                                         )
                                                     }
                                                 }
                                             }
-                                            ComposerRightAction.STOP -> {
-                                                val stopInteraction = remember { MutableInteractionSource() }
+                                        }
+                                    }
+
+                                    // When running with typed content, keep dedicated Stop (■) visible alongside Mic and Send/Queue (↑)
+                                    AnimatedVisibility(
+                                        visible = trailingControls.showSecondaryStop,
+                                        enter = fadeIn(actionMorphSpring) + expandHorizontally(
+                                            animationSpec = actionRevealSpec,
+                                            expandFrom = Alignment.End
+                                        ),
+                                        exit = fadeOut(actionMorphSpring) + shrinkHorizontally(
+                                            animationSpec = actionRevealSpec,
+                                            shrinkTowards = Alignment.End
+                                        )
+                                    ) {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Spacer(Modifier.width(6.dp))
+                                            val stopInteraction = remember { MutableInteractionSource() }
+                                            Box(modifier = Modifier.size(36.dp)) {
                                                 Surface(
                                                     onClick = {
                                                         haptics.tick()
@@ -2440,7 +2586,7 @@ fun ComposerBar(
                                                     },
                                                     interactionSource = stopInteraction,
                                                     shape = CircleShape,
-                                                    color = primaryAccent,
+                                                    color = colors.bgSurface2,
                                                     modifier = Modifier
                                                         .size(36.dp)
                                                         .rokBotPressScale(pressedScale = 0.92f, interactionSource = stopInteraction)
@@ -2449,7 +2595,7 @@ fun ComposerBar(
                                                         Icon(
                                                             imageVector = Icons.Rounded.Stop,
                                                             contentDescription = tr("停止", "Stop"),
-                                                            tint = primaryAccentInk,
+                                                            tint = colors.textPrimary,
                                                             modifier = Modifier.size(18.dp)
                                                         )
                                                     }
@@ -2457,10 +2603,122 @@ fun ComposerBar(
                                             }
                                         }
                                     }
+
+                                    // Trailing Send / Stop / Edit control shown to the right of Mic when active
+                                    var lastPrimaryAction by remember { mutableStateOf<ComposerRightAction?>(null) }
+                                    if (trailingControls.primaryAction != null) {
+                                        lastPrimaryAction = trailingControls.primaryAction
+                                    }
+                                    AnimatedVisibility(
+                                        visible = trailingControls.primaryAction != null,
+                                        enter = fadeIn(actionMorphSpring) + expandHorizontally(
+                                            animationSpec = actionRevealSpec,
+                                            expandFrom = Alignment.End
+                                        ),
+                                        exit = fadeOut(actionMorphSpring) + shrinkHorizontally(
+                                            animationSpec = actionRevealSpec,
+                                            shrinkTowards = Alignment.End
+                                        )
+                                    ) {
+                                        val activePrimary = trailingControls.primaryAction ?: lastPrimaryAction ?: ComposerRightAction.SEND
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Spacer(Modifier.width(6.dp))
+                                            Box(modifier = Modifier.size(36.dp)) {
+                                                AnimatedContent(
+                                                    targetState = activePrimary,
+                                                    transitionSpec = {
+                                                        (scaleIn(initialScale = 0.82f, animationSpec = actionMorphSpring) + fadeIn(actionMorphSpring))
+                                                            .togetherWith(scaleOut(targetScale = 0.82f, animationSpec = actionMorphSpring) + fadeOut(actionMorphSpring))
+                                                    },
+                                                    label = "composer_right_action"
+                                                ) { action ->
+                                                    when (action) {
+                                                        ComposerRightAction.EDIT -> {
+                                                            val editInteraction = remember { MutableInteractionSource() }
+                                                            Surface(
+                                                                onClick = {
+                                                                    if (canSend) {
+                                                                        if (isDictating || isTranscribing) abortDictationKeepDraft()
+                                                                        haptics.confirm()
+                                                                        onConfirmEdit()
+                                                                    }
+                                                                },
+                                                                interactionSource = editInteraction,
+                                                                shape = CircleShape,
+                                                                color = if (canSend) primaryAccent else colors.bgSurface2,
+                                                                modifier = Modifier
+                                                                    .size(36.dp)
+                                                                    .rokBotPressScale(enabled = canSend, pressedScale = 0.92f, interactionSource = editInteraction)
+                                                            ) {
+                                                                Box(contentAlignment = Alignment.Center) {
+                                                                    Icon(
+                                                                        imageVector = Icons.Rounded.Check,
+                                                                        contentDescription = tr("保存编辑", "Save edit"),
+                                                                        tint = if (canSend) primaryAccentInk else colors.textMuted,
+                                                                        modifier = Modifier.size(20.dp)
+                                                                    )
+                                                                }
+                                                            }
+                                                        }
+                                                        ComposerRightAction.SEND -> {
+                                                            val sendInteraction = remember { MutableInteractionSource() }
+                                                            Surface(
+                                                                onClick = {
+                                                                    if (canSend) {
+                                                                        if (isDictating || isTranscribing) abortDictationKeepDraft()
+                                                                        haptics.tick()
+                                                                        onSend()
+                                                                    }
+                                                                },
+                                                                interactionSource = sendInteraction,
+                                                                shape = CircleShape,
+                                                                color = if (canSend) primaryAccent else colors.bgSurface2,
+                                                                modifier = Modifier
+                                                                    .size(36.dp)
+                                                                    .rokBotPressScale(enabled = canSend, pressedScale = 0.92f, interactionSource = sendInteraction)
+                                                            ) {
+                                                                Box(contentAlignment = Alignment.Center) {
+                                                                    Icon(
+                                                                        imageVector = Icons.Rounded.ArrowUpward,
+                                                                        contentDescription = tr("发送", "Send"),
+                                                                        tint = if (canSend) primaryAccentInk else colors.textMuted,
+                                                                        modifier = Modifier.size(20.dp)
+                                                                    )
+                                                                }
+                                                            }
+                                                        }
+                                                        ComposerRightAction.STOP -> {
+                                                            val stopInteraction = remember { MutableInteractionSource() }
+                                                            Surface(
+                                                                onClick = {
+                                                                    haptics.tick()
+                                                                    onStopRun()
+                                                                },
+                                                                interactionSource = stopInteraction,
+                                                                shape = CircleShape,
+                                                                color = primaryAccent,
+                                                                modifier = Modifier
+                                                                    .size(36.dp)
+                                                                    .rokBotPressScale(pressedScale = 0.92f, interactionSource = stopInteraction)
+                                                            ) {
+                                                                Box(contentAlignment = Alignment.Center) {
+                                                                    Icon(
+                                                                        imageVector = Icons.Rounded.Stop,
+                                                                        contentDescription = tr("停止", "Stop"),
+                                                                        tint = primaryAccentInk,
+                                                                        modifier = Modifier.size(18.dp)
+                                                                    )
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
-                        }
-                    }
+                        )
                     }
                 }
             }
@@ -3327,19 +3585,73 @@ private fun RemoveAttachmentBadge(onClick: () -> Unit, modifier: Modifier = Modi
 }
 
 /**
- * Focus-gated Suggestions Strip (`32.dp` bar, `26.dp` chip, `13.dp` radius, `12.sp`, `maxWidth = 200.dp`,
- * `140ms` skeleton grace delay, and zero fade-blink on local-match keystrokes).
+ * Floating frosted circular dismiss button paired with floating suggestions / completion strips.
+ * Keeps a comfortable 32.dp hit target while remaining crisp over scrolled message bubbles.
+ */
+@Composable
+private fun FloatingDismissPillButton(
+    contentDescription: String,
+    enabled: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val colors = RokBotPalette
+    val interaction = remember { MutableInteractionSource() }
+    Box(
+        modifier = modifier
+            .size(32.dp)
+            .semantics { this.contentDescription = contentDescription },
+        contentAlignment = Alignment.Center
+    ) {
+        Surface(
+            onClick = { if (enabled) onClick() },
+            enabled = enabled,
+            interactionSource = interaction,
+            shape = CircleShape,
+            color = colors.glassSurface,
+            border = BorderStroke(1.dp, colors.glassStroke),
+            shadowElevation = 0.dp,
+            tonalElevation = 0.dp,
+            modifier = Modifier
+                .size(28.dp)
+                .rokBotSoftShadow(isCircle = true, blurRadius = 8.dp, alpha = 0.08f)
+                .rokBotPressScale(enabled = enabled, pressedScale = 0.90f, interactionSource = interaction)
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = null,
+                    tint = colors.textSecondary,
+                    modifier = Modifier.size(14.dp)
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Floating frosted Suggestions Strip (`36.dp` total height with `28.dp` frosted glass chips,
+ * subtle floating shadow, horizontal scroll edge fade, empty-space touch passthrough to the
+ * transcript underneath, back-swipe lock during horizontal scroll, and downward swipe-to-dismiss).
  */
 @Composable
 private fun SuggestionsBarRow(
     chips: List<SuggestionChipItem>,
     isLocalMatchMode: Boolean,
     isLoading: Boolean,
+    interactive: Boolean = true,
     onTap: (SuggestionChipItem) -> Unit,
     onLongPress: (SuggestionChipItem) -> Unit,
     onDismiss: () -> Unit
 ) {
     val colors = RokBotPalette
+    val density = LocalDensity.current
+    val scope = rememberCoroutineScope()
+    val scrollState = rememberScrollState()
+    val latestOnDismiss by rememberUpdatedState(onDismiss)
+    val dragOffsetY = remember { Animatable(0f) }
+    var dragAlpha by remember { mutableFloatStateOf(1f) }
+    val dismissThresholdPx = with(density) { 22.dp.toPx() }
     var showSkeletonsAfterGrace by remember(isLoading) { mutableStateOf(false) }
     var hadSkeletons by remember { mutableStateOf(false) }
     LaunchedEffect(isLoading) {
@@ -3357,108 +3669,261 @@ private fun SuggestionsBarRow(
             hadSkeletons = false
         }
     }
+    LaunchedEffect(interactive) {
+        if (interactive) {
+            dragOffsetY.snapTo(0f)
+            dragAlpha = 1f
+        }
+    }
 
+    // Outer Row intentionally carries NO pointerInput so empty space between short chips
+    // and the right-pinned dismiss pill passes clicks and scrolls directly to LazyColumn.
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(32.dp),
+            .height(36.dp)
+            .graphicsLayer {
+                translationY = dragOffsetY.value
+                alpha = dragAlpha
+            },
+        horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Row(
-            modifier = Modifier
-                .weight(1f)
-                .holdBackSwipeWhileDragging()
-                .horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            chips.forEachIndexed { idx, chip ->
-                val shouldStaggerReveal = hadSkeletons &&
-                    !isLocalMatchMode &&
-                    chip.kind != SuggestionChipKind.LOCAL_MATCH &&
-                    chip.kind != SuggestionChipKind.PHRASE
-                val chipAlpha = if (!shouldStaggerReveal) {
-                    1f
-                } else {
-                    var visible by remember(chip.text) { mutableStateOf(false) }
-                    LaunchedEffect(chip.text) {
-                        delay(idx * RokBotMotion.chipStaggerMs.toLong())
-                        visible = true
-                    }
-                    val anim by animateFloatAsState(
-                        targetValue = if (visible) 1f else 0f,
-                        animationSpec = tween(RokBotMotion.chipFadeInMs),
-                        label = "chip_fade"
+        val fadeWidthPx = with(density) { 18.dp.toPx() }
+        val swipeDismissModifier = if (interactive) {
+            Modifier.pointerInput(dismissThresholdPx) {
+                val touchSlop = viewConfiguration.touchSlop
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                    var totalDx = 0f
+                    var totalDy = 0f
+                    var lockedAxis = 0 // 0 = undecided, 1 = horizontal/up (yield), 2 = down (dismiss)
+                    var lastDecision = FloatingSuggestionSwipeDecision(
+                        action = FloatingSuggestionSwipeAction.NONE,
+                        translationYPx = 0f,
+                        alpha = 1f
                     )
-                    anim
-                }
-                Surface(
-                    shape = RoundedCornerShape(13.dp),
-                    color = colors.bgCard,
-                    border = BorderStroke(RokBotSize.border, colors.border),
-                    modifier = Modifier
-                        .alpha(chipAlpha)
-                        .height(26.dp)
-                        .widthIn(max = 200.dp)
-                        .clip(RoundedCornerShape(13.dp))
-                        .combinedClickable(
-                            onClick = { onTap(chip) },
-                            onLongClick = { onLongPress(chip) }
-                        )
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        val leadingIcon = when (chip.kind) {
-                            SuggestionChipKind.PHRASE -> Icons.Rounded.Bolt
-                            SuggestionChipKind.AI -> Icons.Rounded.AutoAwesome
-                            SuggestionChipKind.FREQUENT -> Icons.Rounded.History
-                            SuggestionChipKind.LOCAL_MATCH -> Icons.Rounded.SubdirectoryArrowRight
+                    while (true) {
+                        val event = awaitPointerEvent(pass = PointerEventPass.Initial)
+                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                        if (!change.pressed) {
+                            if (lockedAxis == 2) {
+                                change.consume()
+                                val releaseDecision = evaluateFloatingSuggestionSwipeDismiss(
+                                    totalDxPx = totalDx,
+                                    totalDyPx = totalDy,
+                                    touchSlopPx = touchSlop,
+                                    dismissThresholdPx = dismissThresholdPx,
+                                    released = true
+                                )
+                                if (releaseDecision.action == FloatingSuggestionSwipeAction.DISMISS) {
+                                    latestOnDismiss()
+                                } else {
+                                    dragAlpha = 1f
+                                    scope.launch {
+                                        dragOffsetY.animateTo(0f, spring(dampingRatio = 0.82f, stiffness = 520f))
+                                    }
+                                }
+                            }
+                            break
                         }
-                        Icon(
-                            imageVector = leadingIcon,
-                            contentDescription = null,
-                            tint = colors.textMuted,
-                            modifier = Modifier.size(13.dp)
-                        )
-                        Spacer(Modifier.width(4.dp))
-                        Text(
-                            text = chip.text,
-                            color = colors.textSecondary,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                        val dx = change.position.x - change.previousPosition.x
+                        val dy = change.position.y - change.previousPosition.y
+                        totalDx += dx
+                        totalDy += dy
+                        if (lockedAxis == 0) {
+                            if (abs(totalDx) > touchSlop && abs(totalDx) >= abs(totalDy)) {
+                                lockedAxis = 1
+                            } else if (totalDy < -touchSlop && abs(totalDy) > abs(totalDx)) {
+                                lockedAxis = 1
+                            } else {
+                                val probe = evaluateFloatingSuggestionSwipeDismiss(
+                                    totalDxPx = totalDx,
+                                    totalDyPx = totalDy,
+                                    touchSlopPx = touchSlop,
+                                    dismissThresholdPx = dismissThresholdPx,
+                                    released = false
+                                )
+                                if (probe.action == FloatingSuggestionSwipeAction.DRAGGING) {
+                                    lockedAxis = 2
+                                    lastDecision = probe
+                                    change.consume()
+                                    dragAlpha = probe.alpha
+                                    scope.launch { dragOffsetY.snapTo(probe.translationYPx) }
+                                }
+                            }
+                        } else if (lockedAxis == 2) {
+                            change.consume()
+                            val decision = evaluateFloatingSuggestionSwipeDismiss(
+                                totalDxPx = totalDx,
+                                totalDyPx = totalDy,
+                                touchSlopPx = touchSlop,
+                                dismissThresholdPx = dismissThresholdPx,
+                                released = false
+                            )
+                            lastDecision = decision
+                            dragAlpha = decision.alpha
+                            scope.launch { dragOffsetY.snapTo(decision.translationYPx) }
+                        }
+                    }
+                    if (lockedAxis == 2 && lastDecision.action != FloatingSuggestionSwipeAction.DISMISS && dragOffsetY.value != 0f) {
+                        dragAlpha = 1f
+                        scope.launch {
+                            dragOffsetY.animateTo(0f, spring(dampingRatio = 0.82f, stiffness = 520f))
+                        }
                     }
                 }
             }
+        } else {
+            Modifier
+        }
 
-            if (isLoading && showSkeletonsAfterGrace) {
-                val shimmerWidths = remember { listOf(86.dp, 118.dp, 72.dp) }
-                shimmerWidths.forEachIndexed { idx, w ->
-                    var showShimmer by remember { mutableStateOf(false) }
-                    LaunchedEffect(idx) {
-                        delay(idx * 120L)
-                        showShimmer = true
+        // weight(1f, fill = false) wraps tightly around short chip lists so empty trailing space
+        // stays non-intercepting, while overflowing chip lists scroll smoothly with edge fade.
+        Box(
+            modifier = Modifier
+                .weight(1f, fill = false)
+                .padding(end = 6.dp)
+                .then(swipeDismissModifier)
+                .then(
+                    if (scrollState.canScrollBackward || scrollState.canScrollForward) {
+                        Modifier
+                            .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+                            .drawWithContent {
+                                drawContent()
+                                val w = size.width
+                                if (w > fadeWidthPx * 2f) {
+                                    if (scrollState.canScrollBackward) {
+                                        drawRect(
+                                            brush = Brush.horizontalGradient(
+                                                colors = listOf(Color.Transparent, Color.Black),
+                                                startX = 0f,
+                                                endX = fadeWidthPx
+                                            ),
+                                            blendMode = BlendMode.DstIn
+                                        )
+                                    }
+                                    if (scrollState.canScrollForward) {
+                                        drawRect(
+                                            brush = Brush.horizontalGradient(
+                                                colors = listOf(Color.Black, Color.Transparent),
+                                                startX = w - fadeWidthPx,
+                                                endX = w
+                                            ),
+                                            blendMode = BlendMode.DstIn
+                                        )
+                                    }
+                                }
+                            }
+                    } else {
+                        Modifier
                     }
-                    if (showShimmer) {
-                        ShimmerBox(modifier = Modifier.width(w).height(26.dp))
+                )
+        ) {
+            Row(
+                modifier = Modifier
+                    .then(if (interactive) Modifier.holdBackSwipeWhileDragging() else Modifier)
+                    .horizontalScroll(scrollState, enabled = interactive)
+                    .padding(vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                chips.forEachIndexed { idx, chip ->
+                    val shouldStaggerReveal = hadSkeletons &&
+                        !isLocalMatchMode &&
+                        chip.kind != SuggestionChipKind.LOCAL_MATCH &&
+                        chip.kind != SuggestionChipKind.PHRASE
+                    val chipAlpha = if (!shouldStaggerReveal) {
+                        1f
+                    } else {
+                        var visible by remember(chip.text) { mutableStateOf(false) }
+                        LaunchedEffect(chip.text) {
+                            delay(idx * RokBotMotion.chipStaggerMs.toLong())
+                            visible = true
+                        }
+                        val anim by animateFloatAsState(
+                            targetValue = if (visible) 1f else 0f,
+                            animationSpec = tween(RokBotMotion.chipFadeInMs),
+                            label = "chip_fade"
+                        )
+                        anim
+                    }
+                    val chipInteraction = remember(chip.text) { MutableInteractionSource() }
+                    Surface(
+                        shape = RoundedCornerShape(RokBotRadius.pill),
+                        color = colors.glassSurface,
+                        border = BorderStroke(1.dp, colors.glassStroke),
+                        shadowElevation = 0.dp,
+                        tonalElevation = 0.dp,
+                        modifier = Modifier
+                            .alpha(chipAlpha)
+                            .height(28.dp)
+                            .widthIn(max = 208.dp)
+                            .rokBotSoftShadow(shapeRadiusDp = 14.dp, blurRadius = 8.dp, alpha = 0.08f)
+                            .rokBotPressScale(
+                                enabled = interactive,
+                                pressedScale = 0.95f,
+                                interactionSource = chipInteraction
+                            )
+                            .clip(RoundedCornerShape(RokBotRadius.pill))
+                            .combinedClickable(
+                                enabled = interactive,
+                                interactionSource = chipInteraction,
+                                indication = null,
+                                onClick = { onTap(chip) },
+                                onLongClick = { onLongPress(chip) }
+                            )
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 11.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            val leadingIcon = when (chip.kind) {
+                                SuggestionChipKind.PHRASE -> Icons.Rounded.Bolt
+                                SuggestionChipKind.AI -> Icons.Rounded.AutoAwesome
+                                SuggestionChipKind.FREQUENT -> Icons.Rounded.History
+                                SuggestionChipKind.LOCAL_MATCH -> Icons.Rounded.SubdirectoryArrowRight
+                            }
+                            Icon(
+                                imageVector = leadingIcon,
+                                contentDescription = null,
+                                tint = colors.textMuted,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                text = chip.text,
+                                color = colors.textPrimary.copy(alpha = 0.88f),
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+
+                if (isLoading && showSkeletonsAfterGrace) {
+                    val shimmerWidths = remember { listOf(86.dp, 118.dp, 72.dp) }
+                    shimmerWidths.forEachIndexed { idx, w ->
+                        var showShimmer by remember { mutableStateOf(false) }
+                        LaunchedEffect(idx) {
+                            delay(idx * 120L)
+                            showShimmer = true
+                        }
+                        if (showShimmer) {
+                            ShimmerBox(modifier = Modifier.width(w).height(28.dp))
+                        }
                     }
                 }
             }
         }
 
-        Spacer(Modifier.width(4.dp))
-        IconButton(onClick = onDismiss, modifier = Modifier.size(26.dp)) {
-            Icon(
-                Icons.Rounded.Close,
-                contentDescription = tr("关闭建议", "Dismiss suggestions"),
-                tint = colors.textSecondary,
-                modifier = Modifier.size(16.dp)
-            )
-        }
+        FloatingDismissPillButton(
+            contentDescription = tr("关闭建议", "Dismiss suggestions"),
+            enabled = interactive,
+            onClick = onDismiss
+        )
     }
 }
 

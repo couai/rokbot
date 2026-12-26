@@ -734,12 +734,19 @@ object TranscriptNormalizer {
         if (agent.isRunning || agent.isComposingMessage) {
             return HomeGroupKey.RUNNING
         }
-        val unreadByTime = (agent.lastMessageAt ?: 0L) > agent.lastViewedAt && agent.lastMessageAuthorId == null &&
+        val unreadByTime = (agent.lastMessageAt ?: 0L) > agent.lastViewedAt &&
+            agent.lastMessageAuthorId != "user" &&
+            agent.lastMessagePreviewSource != "user" &&
             (agent.lastMessageId != null || agent.newestEntryId != null)
         if (agent.hasUnread || agent.unreadCount > 0 || unreadByTime) {
             return HomeGroupKey.UNREAD
         }
         return HomeGroupKey.READ
+    }
+
+    fun shouldShowUnreadDot(agent: AgentSummary, groupKey: HomeGroupKey = classifyGroup(agent)): Boolean {
+        if (groupKey == HomeGroupKey.RUNNING || groupKey == HomeGroupKey.PENDING) return false
+        return groupKey == HomeGroupKey.UNREAD || agent.hasUnread || agent.unreadCount > 0
     }
 
     fun computePendingAction(entries: List<TranscriptEntry>, nowMs: Long = System.currentTimeMillis()): PendingAction? {

@@ -626,6 +626,7 @@ function findBuildToolsDir() {
   const roots = [
     process.env.ANDROID_HOME,
     process.env.ANDROID_SDK_ROOT,
+    '/usr/local/lib/android/sdk',
     path.join(os.homedir(), 'Library/Android/sdk'),
     path.join(os.homedir(), 'Android/Sdk'),
   ].filter(Boolean);
@@ -698,11 +699,22 @@ function inspectIpaMetadata(ipaPath) {
   }
   const hasProfile = entries.some((e) => /^Payload\/[^/]+\.app\/embedded\.mobileprovision$/.test(e));
   const rawPlist = execFileSync('unzip', ['-p', ipaPath, plistEntry], { maxBuffer: 4 * 1024 * 1024 });
-  const jsonText = execFileSync('plutil', ['-convert', 'json', '-o', '-', '-'], {
-    input: rawPlist,
-    encoding: 'utf8',
-    maxBuffer: 4 * 1024 * 1024,
-  });
+  const jsonText =
+    process.platform === 'darwin'
+      ? execFileSync('plutil', ['-convert', 'json', '-o', '-', '-'], {
+          input: rawPlist,
+          encoding: 'utf8',
+          maxBuffer: 4 * 1024 * 1024,
+        })
+      : execFileSync(
+          'python3',
+          ['-c', 'import json, plistlib, sys; print(json.dumps(plistlib.loads(sys.stdin.buffer.read()), default=str))'],
+          {
+            input: rawPlist,
+            encoding: 'utf8',
+            maxBuffer: 4 * 1024 * 1024,
+          },
+        );
   const info = JSON.parse(jsonText);
   const buf = fs.readFileSync(ipaPath);
   return {
@@ -945,6 +957,7 @@ function parseArgs(argv) {
     hostTar: '',
     hostVersion: '',
     hostWebDist: '',
+    packageHostTar: '',
     hostOnline: true,
     boxImage: '',
     boxDigest: '',
@@ -1080,6 +1093,9 @@ function parseArgs(argv) {
         break;
       case '--host-web-dist':
         args.hostWebDist = next();
+        break;
+      case '--package-host-tar':
+        args.packageHostTar = next();
         break;
       case '--box-image':
         args.boxImage = next();
@@ -2378,6 +2394,67 @@ function generateAndVerifyDelta({ basePath, targetBuf, targetSha, targetSize, ou
   };
 }
 
+function packageStandaloneHostTar({ hostDir, hostVersion, hostWebDist, stageDir, outTarPath }) {
+  const hostDirAbs = path.resolve(hostDir);
+  const pkgPath = path.join(hostDirAbs, 'package.json');
+  const hostPkg = fs.existsSync(pkgPath) ? JSON.parse(fs.readFileSync(pkgPath, 'utf8')) : {};
+  const resolvedVersion = hostVersion || hostPkg.version || '0.1.2';
+  const cliBundleSrc = path.join(hostDirAbs, 'dist/cli.standalone.mjs');
+  if (!fs.existsSync(cliBundleSrc)) {
+    throw new Error(`Host standalone bundle missing: ${cliBundleSrc} (run pnpm --filter @rokbot/host build first)`);
+  }
+
+  const bundleName = `rokbot-host-v${resolvedVersion}`;
+  const bundleRoot = path.join(stageDir, bundleName);
+  fs.rmSync(bundleRoot, { recursive: true, force: true });
+  fs.mkdirSync(path.join(bundleRoot, 'dist'), { recursive: true });
+  fs.copyFileSync(cliBundleSrc, path.join(bundleRoot, 'dist/cli.standalone.mjs'));
+
+  const runtimeDeps = {};
+  for (const [dep, ver] of Object.entries(hostPkg.dependencies || {})) {
+    if (dep === '@rokbot/protocol' || String(ver).startsWith('workspace:')) continue;
+    runtimeDeps[dep] = ver;
+  }
+  const standalonePkg = {
+    name: '@rokbot/host',
+    version: resolvedVersion,
+    private: true,
+    type: 'module',
+    description: hostPkg.description || 'RokBot standalone Host server',
+    engines: { node: '>=22' },
+    scripts: { start: 'node dist/cli.standalone.mjs' },
+    dependencies: runtimeDeps,
+  };
+  fs.writeFileSync(path.join(bundleRoot, 'package.json'), JSON.stringify(standalonePkg, null, 2) + '\n');
+
+  const startScriptPath = path.join(bundleRoot, 'start.sh');
+  fs.writeFileSync(startScriptPath, renderHostStartScript(), { mode: 0o755 });
+
+  for (const optionalFile of ['README.md', 'Dockerfile']) {
+    const src = path.join(hostDirAbs, optionalFile);
+    if (fs.existsSync(src)) fs.copyFileSync(src, path.join(bundleRoot, optionalFile));
+  }
+
+  const hostLocalesSrc = path.join(hostDirAbs, 'locales');
+  if (fs.existsSync(hostLocalesSrc)) {
+    fs.cpSync(hostLocalesSrc, path.join(bundleRoot, 'locales'), { recursive: true });
+  }
+
+  const resolvedWebDist = hostWebDist
+    ? path.resolve(hostWebDist)
+    : path.join(REPO_ROOT, 'packages/web-ui/dist');
+  const hasWebDist = fs.existsSync(path.join(resolvedWebDist, 'index.html'));
+  if (hasWebDist) {
+    fs.cpSync(resolvedWebDist, path.join(bundleRoot, 'web-dist'), { recursive: true });
+  }
+
+  const tarName = `${bundleName}.tar.gz`;
+  const tarPath = outTarPath ? path.resolve(outTarPath) : path.join(stageDir, tarName);
+  fs.mkdirSync(path.dirname(tarPath), { recursive: true });
+  execFileSync('tar', ['-czf', tarPath, '-C', stageDir, bundleName]);
+  return { hostVersion: resolvedVersion, tarName, tarPath, hasWebDist };
+}
+
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   const publishedAt = new Date().toISOString();
@@ -2390,6 +2467,28 @@ async function main() {
     : fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-cf-release-'));
   const deltaDir = path.join(stageDir, 'deltas');
   fs.mkdirSync(deltaDir, { recursive: true });
+
+  if (args.packageHostTar) {
+    try {
+      const hostDir = args.hostDir || path.join(REPO_ROOT, 'packages/host');
+      const packaged = packageStandaloneHostTar({
+        hostDir,
+        hostVersion: args.hostVersion,
+        hostWebDist: args.hostWebDist,
+        stageDir,
+        outTarPath: args.packageHostTar,
+      });
+      const buf = fs.readFileSync(packaged.tarPath);
+      console.log(
+        `Packaged Host tarball: ${packaged.tarPath} v${packaged.hostVersion} webUi=${packaged.hasWebDist} ${formatBytes(buf.length)} sha256=${sha256Hex(buf)}`,
+      );
+      return;
+    } finally {
+      if (!args.stageDir) {
+        fs.rmSync(stageDir, { recursive: true, force: true });
+      }
+    }
+  }
 
   const artifactUploads = [];
   const queuePut = (key, filePath, contentType, cacheControl, contentDisposition = '') => {
@@ -3268,61 +3367,12 @@ async function main() {
       track: args.channel,
     };
   } else if (args.hostDir && fs.existsSync(args.hostDir)) {
-    const hostDirAbs = path.resolve(args.hostDir);
-    const pkgPath = path.join(hostDirAbs, 'package.json');
-    const hostPkg = fs.existsSync(pkgPath) ? JSON.parse(fs.readFileSync(pkgPath, 'utf8')) : {};
-    const hostVersion = args.hostVersion || hostPkg.version || '0.1.2';
-    const cliBundleSrc = path.join(hostDirAbs, 'dist/cli.standalone.mjs');
-    if (!fs.existsSync(cliBundleSrc)) {
-      throw new Error(`Host standalone bundle missing: ${cliBundleSrc} (run pnpm --filter @rokbot/host build first)`);
-    }
-
-    const bundleName = `rokbot-host-v${hostVersion}`;
-    const bundleRoot = path.join(stageDir, bundleName);
-    fs.mkdirSync(path.join(bundleRoot, 'dist'), { recursive: true });
-    fs.copyFileSync(cliBundleSrc, path.join(bundleRoot, 'dist/cli.standalone.mjs'));
-
-    const runtimeDeps = {};
-    for (const [dep, ver] of Object.entries(hostPkg.dependencies || {})) {
-      if (dep === '@rokbot/protocol' || String(ver).startsWith('workspace:')) continue;
-      runtimeDeps[dep] = ver;
-    }
-    const standalonePkg = {
-      name: '@rokbot/host',
-      version: hostVersion,
-      private: true,
-      type: 'module',
-      description: hostPkg.description || 'RokBot standalone Host server',
-      engines: { node: '>=22' },
-      scripts: { start: 'node dist/cli.standalone.mjs' },
-      dependencies: runtimeDeps,
-    };
-    fs.writeFileSync(path.join(bundleRoot, 'package.json'), JSON.stringify(standalonePkg, null, 2) + '\n');
-
-    const startScriptPath = path.join(bundleRoot, 'start.sh');
-    fs.writeFileSync(startScriptPath, renderHostStartScript(), { mode: 0o755 });
-
-    for (const optionalFile of ['README.md', 'Dockerfile']) {
-      const src = path.join(hostDirAbs, optionalFile);
-      if (fs.existsSync(src)) fs.copyFileSync(src, path.join(bundleRoot, optionalFile));
-    }
-
-    const hostLocalesSrc = path.join(hostDirAbs, 'locales');
-    if (fs.existsSync(hostLocalesSrc)) {
-      fs.cpSync(hostLocalesSrc, path.join(bundleRoot, 'locales'), { recursive: true });
-    }
-
-    const resolvedWebDist = args.hostWebDist
-      ? path.resolve(args.hostWebDist)
-      : path.join(REPO_ROOT, 'packages/web-ui/dist');
-    const hasWebDist = fs.existsSync(path.join(resolvedWebDist, 'index.html'));
-    if (hasWebDist) {
-      fs.cpSync(resolvedWebDist, path.join(bundleRoot, 'web-dist'), { recursive: true });
-    }
-
-    const tarName = `${bundleName}.tar.gz`;
-    const tarPath = path.join(stageDir, tarName);
-    execFileSync('tar', ['-czf', tarPath, '-C', stageDir, bundleName]);
+    const { hostVersion, tarName, tarPath, hasWebDist } = packageStandaloneHostTar({
+      hostDir: args.hostDir,
+      hostVersion: args.hostVersion,
+      hostWebDist: args.hostWebDist,
+      stageDir,
+    });
     const localDistDir = path.join(REPO_ROOT, 'dist');
     if (fs.existsSync(localDistDir)) {
       fs.copyFileSync(tarPath, path.join(localDistDir, tarName));

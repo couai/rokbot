@@ -39,7 +39,7 @@ on:
         description: 'Also publish artifacts & delta manifests to Cloudflare R2 (requires secrets)'
         required: false
         type: boolean
-        default: false
+        default: true
       release_notes:
         description: 'Optional bilingual release notes summary (fallback when language-specific notes are omitted)'
         required: false
@@ -77,6 +77,7 @@ jobs:
       build_desktop: ${{ steps.meta.outputs.build_desktop }}
       build_mobile: ${{ steps.meta.outputs.build_mobile }}
       create_release: ${{ steps.meta.outputs.create_release }}
+      publish_cf_r2: ${{ steps.meta.outputs.publish_cf_r2 }}
     steps:
       - uses: actions/checkout@v4
       - id: meta
@@ -87,6 +88,7 @@ jobs:
           INPUT_TAG: ${{ github.event.inputs.release_tag }}
           INPUT_PLATFORMS: ${{ github.event.inputs.platforms }}
           INPUT_CREATE: ${{ github.event.inputs.create_release }}
+          INPUT_PUBLISH_CF_R2: ${{ github.event.inputs.publish_cf_r2 }}
         run: |
           set -euo pipefail
           DESKTOP_VER="$(node -p "require('./desktop/package.json').version")"
@@ -101,10 +103,12 @@ jobs:
             TAG="$REF_NAME"
             PLATFORMS="all"
             CREATE_REL="true"
+            PUBLISH_CF_R2="true"
           else
             TAG="${INPUT_TAG:-v${DESKTOP_VER}}"
             PLATFORMS="${INPUT_PLATFORMS:-all}"
             CREATE_REL="${INPUT_CREATE:-true}"
+            PUBLISH_CF_R2="${INPUT_PUBLISH_CF_R2:-true}"
           fi
 
           BUILD_WEB_HOST="false"
@@ -130,9 +134,10 @@ jobs:
             echo "build_desktop=$BUILD_DESKTOP"
             echo "build_mobile=$BUILD_MOBILE"
             echo "create_release=$CREATE_REL"
+            echo "publish_cf_r2=$PUBLISH_CF_R2"
           } >> "$GITHUB_OUTPUT"
 
-          echo "Release tag: $TAG (platforms=$PLATFORMS, desktop=$DESKTOP_VER, web=$WEB_VER, host=$HOST_VER, android=$ANDROID_VER/$ANDROID_CODE, ios=$IOS_VER/$IOS_BUILD)"
+          echo "Release tag: $TAG (platforms=$PLATFORMS, publish_cf_r2=$PUBLISH_CF_R2, desktop=$DESKTOP_VER, web=$WEB_VER, host=$HOST_VER, android=$ANDROID_VER/$ANDROID_CODE, ios=$IOS_VER/$IOS_BUILD)"
 
   web-and-host:
     name: Web UI, Host & Box bundles
@@ -166,10 +171,11 @@ jobs:
           set -euo pipefail
           mkdir -p out-artifacts
           tar -czf "out-artifacts/rokbot-web-v${WEB_VER}.tar.gz" -C packages/web-ui/dist .
-          tar -czf "out-artifacts/rokbot-host-v${HOST_VER}.tar.gz" \
-            --exclude='node_modules' \
-            --exclude='.data' \
-            -C packages/host package.json dist locales README.md
+          node scripts/publish-cf-release.mjs \
+            --package-host-tar "out-artifacts/rokbot-host-v${HOST_VER}.tar.gz" \
+            --host-dir packages/host \
+            --host-version "${HOST_VER}" \
+            --host-web-dist packages/web-ui/dist
           tar -czf "out-artifacts/rokbot-box-v${HOST_VER}.tar.gz" \
             --exclude='node_modules' \
             -C box .
@@ -221,7 +227,7 @@ jobs:
             echo "No WIN_CSC_LINK secret configured; packaging unsigned Windows installers with embedded icon."
             export CSC_IDENTITY_AUTO_DISCOVERY=false
           fi
-          npx electron-builder --config electron-builder.yml --win nsis zip --x64 "${EXTRA[@]}"
+          pnpm exec electron-builder --config electron-builder.yml --win nsis zip --x64 "${EXTRA[@]}"
           mkdir -p ../out-artifacts
           for f in release/*setup*.exe release/*Setup*.exe; do
             if [ -f "$f" ]; then
@@ -296,13 +302,15 @@ jobs:
               bash desktop/scripts/sign-notarize-mac.sh "${ARGS[@]}"
           else
             echo "No Apple Developer ID certificate configured; packaging unsigned macOS (${ARCH}) DMG + ZIP."
-            cd desktop
-            ROKBOT_BUILD_TARGET=mac node scripts/build.mjs --release
-            CSC_IDENTITY_AUTO_DISCOVERY=false npx electron-builder --config electron-builder.yml --mac dmg zip --"$ARCH" -c.mac.identity=null
-            FOUND_DMG="$(ls -t release/*.dmg 2>/dev/null | head -n 1 || true)"
-            FOUND_ZIP="$(ls -t release/*.zip 2>/dev/null | head -n 1 || true)"
-            [ -n "$FOUND_DMG" ] && cp -f "$FOUND_DMG" "../out-artifacts/RokBot-mac-${ARCH}-v${DESKTOP_VER}.dmg"
-            [ -n "$FOUND_ZIP" ] && cp -f "$FOUND_ZIP" "../out-artifacts/RokBot-mac-${ARCH}-v${DESKTOP_VER}.zip"
+            (
+              cd desktop
+              ROKBOT_BUILD_TARGET=mac node scripts/build.mjs --release
+              CSC_IDENTITY_AUTO_DISCOVERY=false pnpm exec electron-builder --config electron-builder.yml --mac dmg zip --"$ARCH" -c.mac.identity=null
+              FOUND_DMG="$(ls -t release/*.dmg 2>/dev/null | head -n 1 || true)"
+              FOUND_ZIP="$(ls -t release/*.zip 2>/dev/null | head -n 1 || true)"
+              [ -n "$FOUND_DMG" ] && cp -f "$FOUND_DMG" "../out-artifacts/RokBot-mac-${ARCH}-v${DESKTOP_VER}.dmg"
+              [ -n "$FOUND_ZIP" ] && cp -f "$FOUND_ZIP" "../out-artifacts/RokBot-mac-${ARCH}-v${DESKTOP_VER}.zip"
+            )
           fi
           ls -lh out-artifacts/
       - uses: actions/upload-artifact@v4
@@ -527,38 +535,141 @@ jobs:
             if [ "$DRAFT" = "true" ]; then FLAGS+=(--draft); fi
             gh release create "$TAG" release-bundle/* "${FLAGS[@]}"
           fi
-      - name: Optionally publish to Cloudflare R2 CDN
-        if: github.event.inputs.publish_cf_r2 == 'true'
+      - name: Publish to Cloudflare R2 CDN
+        if: needs.prepare.outputs.publish_cf_r2 == 'true'
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          HAS_APPLE_NOTARY: ${{ secrets.APPLE_API_PRIVATE_KEY != '' }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          TAG: ${{ needs.prepare.outputs.tag }}
           DESKTOP_VER: ${{ needs.prepare.outputs.desktop_version }}
+          WEB_VER: ${{ needs.prepare.outputs.web_version }}
+          HOST_VER: ${{ needs.prepare.outputs.host_version }}
+          ANDROID_VER: ${{ needs.prepare.outputs.android_version }}
           IOS_VER: ${{ needs.prepare.outputs.ios_version }}
           IOS_BUILD: ${{ needs.prepare.outputs.ios_build }}
           NOTES: ${{ github.event.inputs.release_notes || '' }}
         run: |
           set -euo pipefail
           if [ -z "${CLOUDFLARE_API_TOKEN:-}" ] || [ -z "${CLOUDFLARE_ACCOUNT_ID:-}" ]; then
-            echo "Cloudflare secrets not configured; skipping R2 CDN publish."
+            echo "::warning::Missing CLOUDFLARE_API_TOKEN or CLOUDFLARE_ACCOUNT_ID secret; skipping Cloudflare R2 update channel publish."
             exit 0
           fi
+
+          npm install -g wrangler@4
+
+          mkdir -p cf-baselines
+          echo "Fetching live CF update baselines for RBDELTA1 generation..."
+          curl -fsSL "https://updates.rokbot.cosfoc.com/releases.json?t=$(date +%s)" -o cf-releases.json || true
+          if [ -s cf-releases.json ]; then
+            node -e '
+              const fs = require("fs");
+              const data = JSON.parse(fs.readFileSync("cf-releases.json", "utf8"));
+              const candidates = [
+                { plat: "android", ver: process.env.ANDROID_VER, url: data.android?.apkUrl || data.android?.url, skipMatch: (v) => v === data.android?.versionName },
+                { plat: "ios", ver: process.env.IOS_VER, url: data.ios?.ipaUrl || data.ios?.url, skipMatch: (v) => v === (data.ios?.version || data.ios?.versionName) },
+                { plat: "mac", ver: process.env.DESKTOP_VER, url: data.mac?.zipUrl, skipMatch: (v) => v === (data.mac?.version || data.mac?.versionName) },
+                { plat: "win", ver: process.env.DESKTOP_VER, url: data.win?.zipUrl, skipMatch: (v) => v === (data.win?.version || data.win?.versionName) },
+                { plat: "linux", ver: process.env.DESKTOP_VER, url: data.linux?.appImageUrl, skipMatch: (v) => v === (data.linux?.version || data.linux?.versionName) },
+              ];
+              for (const c of candidates) {
+                if (!c.url || !c.url.startsWith("https://")) continue;
+                if (c.skipMatch(c.ver)) continue;
+                const name = c.url.split("/").pop().split("?")[0];
+                if (name) console.log(`${c.url}\tcf-baselines/${name}`);
+              }
+            ' > cf-baseline-urls.tsv || true
+            while IFS=$'\t' read -r url dest; do
+              [ -n "$url" ] && [ -n "$dest" ] || continue
+              echo "Downloading baseline: $dest"
+              curl -fsSL --retry 2 --max-time 180 "$url" -o "$dest" || { echo "  (skipped baseline $dest)"; rm -f "$dest"; }
+            done < cf-baseline-urls.tsv
+          fi
+
           ARGS=()
           APK="$(ls release-bundle/RokBot-android-*-signed.apk 2>/dev/null | head -n 1 || true)"
-          [ -n "$APK" ] && ARGS+=(--apk "$APK")
-          IPA="$(ls release-bundle/RokBot-ios-*.ipa 2>/dev/null | head -n 1 || true)"
-          [ -n "$IPA" ] && ARGS+=(--ios-ipa "$IPA" --ios-version "$IOS_VER" --ios-build "$IOS_BUILD")
+          if [ -n "$APK" ]; then
+            ARGS+=(--apk "$APK")
+          elif ls release-bundle/RokBot-android-*-unsigned.apk >/dev/null 2>&1; then
+            echo "::warning::Skipping Android CF R2 publish: only unsigned APK found (configure ANDROID_SIGNING_JSON to publish signed Android updates)."
+          fi
+
+          IPA="$(ls release-bundle/RokBot-ios-*-signed.ipa 2>/dev/null | head -n 1 || true)"
+          if [ -n "$IPA" ]; then
+            ARGS+=(--ios-ipa "$IPA" --ios-version "$IOS_VER" --ios-build "$IOS_BUILD" --ios-bundle-id dev.rokbot.app --ios-team-id "${APPLE_TEAM_ID:-33R6USA42W}" --ios-provisioned 1)
+          elif ls release-bundle/RokBot-ios-*-devsigned.ipa release-bundle/RokBot-ios-*-unsigned.ipa >/dev/null 2>&1; then
+            echo "::warning::Skipping iOS CF R2 publish: no provisioned signed IPA found (configure APPLE_API_PRIVATE_KEY / APPLE_API_KEY / APPLE_API_ISSUER / APPLE_TEAM_ID)."
+          fi
+
+          MAC_DMG="$(ls release-bundle/RokBot-mac-arm64-*-signed.dmg 2>/dev/null | head -n 1 || true)"
+          MAC_ZIP="$(ls release-bundle/RokBot-mac-arm64-*-signed.zip 2>/dev/null | head -n 1 || true)"
+          if [ -n "$MAC_DMG" ] && [ -n "$MAC_ZIP" ]; then
+            ARGS+=(--mac-dmg "$MAC_DMG" --mac-zip "$MAC_ZIP" --mac-version "$DESKTOP_VER" --mac-team-id "${APPLE_TEAM_ID:-33R6USA42W}")
+            if [ "$HAS_APPLE_NOTARY" = "true" ]; then
+              ARGS+=(--mac-notarized)
+            fi
+          elif ls release-bundle/RokBot-mac-arm64-*.dmg >/dev/null 2>&1; then
+            echo "::warning::Skipping macOS CF R2 publish: only unsigned DMG/ZIP found (configure APPLE_CERTIFICATE / APPLE_CERTIFICATE_PASSWORD)."
+          fi
+
           WIN_EXE="$(ls release-bundle/RokBot-win-x64-*-setup.exe 2>/dev/null | head -n 1 || true)"
           WIN_ZIP="$(ls release-bundle/RokBot-win-x64-*.zip 2>/dev/null | head -n 1 || true)"
           if [ -n "$WIN_EXE" ] && [ -n "$WIN_ZIP" ]; then
             ARGS+=(--win-exe "$WIN_EXE" --win-zip "$WIN_ZIP" --win-version "$DESKTOP_VER")
+          elif [ -n "$WIN_ZIP" ]; then
+            ARGS+=(--win-zip "$WIN_ZIP" --win-version "$DESKTOP_VER")
           fi
-          MAC_DMG="$(ls release-bundle/RokBot-mac-arm64-*.dmg 2>/dev/null | head -n 1 || true)"
-          MAC_ZIP="$(ls release-bundle/RokBot-mac-arm64-*.zip 2>/dev/null | head -n 1 || true)"
-          if [ -n "$MAC_DMG" ] && [ -n "$MAC_ZIP" ]; then
-            ARGS+=(--mac-dmg "$MAC_DMG" --mac-zip "$MAC_ZIP" --mac-version "$DESKTOP_VER")
+
+          LINUX_X64_AI="$(ls release-bundle/RokBot-linux-x64-*.AppImage 2>/dev/null | head -n 1 || true)"
+          LINUX_X64_DEB="$(ls release-bundle/RokBot-linux-x64-*.deb 2>/dev/null | head -n 1 || true)"
+          LINUX_ARM64_AI="$(ls release-bundle/RokBot-linux-arm64-*.AppImage 2>/dev/null | head -n 1 || true)"
+          LINUX_ARM64_DEB="$(ls release-bundle/RokBot-linux-arm64-*.deb 2>/dev/null | head -n 1 || true)"
+          if [ -n "$LINUX_X64_AI" ] || [ -n "$LINUX_X64_DEB" ] || [ -n "$LINUX_ARM64_AI" ] || [ -n "$LINUX_ARM64_DEB" ]; then
+            [ -n "$LINUX_X64_AI" ] && ARGS+=(--linux-appimage "$LINUX_X64_AI")
+            [ -n "$LINUX_X64_DEB" ] && ARGS+=(--linux-deb "$LINUX_X64_DEB")
+            [ -n "$LINUX_ARM64_AI" ] && ARGS+=(--linux-arm64-appimage "$LINUX_ARM64_AI")
+            [ -n "$LINUX_ARM64_DEB" ] && ARGS+=(--linux-arm64-deb "$LINUX_ARM64_DEB")
+            ARGS+=(--linux-version "$DESKTOP_VER")
           fi
-          if [ -n "$NOTES" ]; then ARGS+=(--notes "$NOTES"); fi
-          if [ "${#ARGS[@]}" -eq 0 ]; then
+
+          HOST_TAR="$(ls release-bundle/rokbot-host-v*.tar.gz 2>/dev/null | head -n 1 || true)"
+          if [ -n "$HOST_TAR" ]; then
+            ARGS+=(--host-online --host-tar "$HOST_TAR" --host-version "$HOST_VER")
+          fi
+
+          WEB_TAR="$(ls release-bundle/rokbot-web-v*.tar.gz 2>/dev/null | head -n 1 || true)"
+          if [ -n "$WEB_TAR" ]; then
+            rm -rf cf-web-dist
+            mkdir -p cf-web-dist
+            tar -xzf "$WEB_TAR" -C cf-web-dist
+            ARGS+=(--web-dist cf-web-dist --web-version "$WEB_VER")
+          fi
+
+          if [ -d cf-baselines ] && [ -n "$(ls -A cf-baselines 2>/dev/null)" ]; then
+            ARGS+=(--baseline-dir cf-baselines)
+          fi
+
+          if [ -n "$NOTES" ]; then
+            printf '%s\n' "$NOTES" > cf-release-notes.md
+          else
+            DESKTOP_VER="$DESKTOP_VER" TAG="$TAG" node -e '
+              const fs = require("fs");
+              const src = fs.readFileSync("packages/web-ui/src/lib/changelog.ts", "utf8");
+              const ver = process.env.DESKTOP_VER;
+              const re = new RegExp(`version:\\s*[\x27"]${ver.replace(/\./g, "\\.")}[\x27"][\\s\\S]*?highlightsEn:\\s*\\[([\\s\\S]*?)\\]`);
+              const m = re.exec(src);
+              let text = "";
+              if (m) {
+                const lines = [...m[1].matchAll(/[\x27"]((?:\\.|[^\x27"\\])*)[\x27"]/g)].map((x) => x[1].replace(/\\\x27/g, "\x27").replace(/\\"/g, "\""));
+                text = lines.join(" ").trim();
+              }
+              fs.writeFileSync("cf-release-notes.md", text || `RokBot ${process.env.TAG}`);
+            ' || printf 'RokBot %s\n' "$TAG" > cf-release-notes.md
+          fi
+          ARGS+=(--notes-file cf-release-notes.md)
+
+          if [ "${#ARGS[@]}" -le 2 ]; then
             echo "No R2-eligible binaries found; skipping."
             exit 0
           fi

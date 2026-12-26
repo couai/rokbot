@@ -41,6 +41,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material.icons.rounded.Forum
 import androidx.compose.material.icons.rounded.Groups
 import androidx.compose.material.icons.rounded.Language
@@ -97,7 +98,9 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import coil3.compose.AsyncImage
 import dev.rokbot.app.data.model.AgentSummary
+import dev.rokbot.app.data.model.PluginRuntimeResponse
 import dev.rokbot.app.ui.components.AgentAvatar
+import dev.rokbot.app.ui.plugins.resolvePluginIcon
 import dev.rokbot.app.ui.components.BotHues
 import dev.rokbot.app.ui.components.RokBotHaptics
 import dev.rokbot.app.ui.components.dampedSpring
@@ -274,6 +277,36 @@ data class SkillLinkTarget(
     val skillId: String
 )
 
+data class PluginLinkTarget(
+    val pluginId: String,
+    val relativePath: String?,
+    val queryParams: List<Pair<String, String>> = emptyList(),
+    val fragment: String? = null
+)
+
+@Immutable
+data class ActivePluginDeepLinkRule(
+    val pluginId: String,
+    val pathPrefix: String,
+    val titleZh: String,
+    val titleEn: String,
+    val icon: String? = null,
+    val openMode: String = "panel",
+    val workbenchTabId: String? = null
+) {
+    fun resolveTitle(isZh: Boolean): String =
+        if (isZh) titleZh.ifBlank { titleEn.ifBlank { pluginId } }
+        else titleEn.ifBlank { titleZh.ifBlank { pluginId } }
+}
+
+data class ResolvedPluginDeepLink(
+    val target: PluginLinkTarget,
+    val rule: ActivePluginDeepLinkRule
+)
+
+/** Active plugin deep-link rules from Host `/local/plugins/runtime` (hot-pluggable, zero hardcoded plugin IDs). */
+val LocalActivePluginDeepLinks = compositionLocalOf<List<ActivePluginDeepLinkRule>> { emptyList() }
+
 /** Optional parent handler for link long-press action sheets. */
 val LocalLinkLongPressHandler = staticCompositionLocalOf<((MarkdownLinkTarget) -> Unit)?> { null }
 
@@ -414,16 +447,380 @@ fun extractAgentIdFromDeepLink(rawUrl: String): String? {
     return clean
 }
 
+private val VALID_PLUGIN_LINK_ID = Regex("^[A-Za-z0-9._-]{1,128}$")
+
+private fun encodeLinkSegment(raw: String): String = runCatching {
+    java.net.URLEncoder.encode(raw, java.nio.charset.StandardCharsets.UTF_8.name()).replace("+", "%20")
+}.getOrDefault(raw)
+
+private fun encodeQueryComponent(raw: String): String = runCatching {
+    java.net.URLEncoder.encode(raw, java.nio.charset.StandardCharsets.UTF_8.name()).replace("+", "%20")
+}.getOrDefault(raw)
+
+private fun parseQueryPairs(rawQuery: String?): List<Pair<String, String>> {
+    if (rawQuery.isNullOrBlank()) return emptyList()
+    val out = ArrayList<Pair<String, String>>()
+    for (pair in rawQuery.split('&')) {
+        if (pair.isEmpty()) continue
+        val eq = pair.indexOf('=')
+        val rawKey = if (eq >= 0) pair.substring(0, eq) else pair
+        val rawVal = if (eq >= 0) pair.substring(eq + 1) else ""
+        val key = decodeLinkSegment(rawKey)
+        if (key.isEmpty()) continue
+        out.add(key to decodeLinkSegment(rawVal))
+    }
+    return out
+}
+
+/**
+ * Pure JVM-testable validator for safe Host-relative paths starting with a single `/`
+ * (e.g. `/plugins/agy-remote/c/<id>`, `/plugins/agy-remote/?project=<id>`, `/canvas/app/<id>`).
+ * Rejects protocol-relative URLs (`//...`), backslashes, whitespace/control chars, and `..` traversal.
+ */
+fun isHostRelativeUrl(url: String): Boolean {
+    val trimmed = url.trim()
+    if (!trimmed.startsWith("/") || trimmed.startsWith("//")) return false
+    if (trimmed.contains('\\') || trimmed.any { it.isWhitespace() || it.isISOControl() }) return false
+    val pathOnly = trimmed.substringBefore('?').substringBefore('#')
+    val segments = pathOnly.split('/')
+    for (seg in segments) {
+        if (seg.isEmpty()) continue
+        val decoded = decodeLinkSegment(seg)
+        if (decoded == ".." || decoded.contains('\\') || decoded.contains('/')) return false
+    }
+    return true
+}
+
+private fun normalizeScopedPluginPrefix(rawPrefix: String?, pluginId: String): String? {
+    val trimmed = rawPrefix?.trim().orEmpty()
+    val cleanId = pluginId.trim()
+    if (trimmed.isEmpty() || cleanId.isEmpty() || !VALID_PLUGIN_LINK_ID.matches(cleanId)) return null
+    if (!trimmed.startsWith("/") || trimmed.startsWith("//")) return null
+    if (trimmed.contains('\\') || trimmed.contains('?') || trimmed.contains('#') ||
+        trimmed.any { it.isWhitespace() || it.isISOControl() }
+    ) return null
+    val normalized = trimmed.trimEnd('/')
+    val segs = normalized.split('/').filter { it.isNotEmpty() }
+    for (seg in segs) {
+        val dec = decodeLinkSegment(seg)
+        if (dec == ".." || dec == "." || dec.contains('\\') || dec.contains('/')) return null
+    }
+    val allowedNamespaces = listOf(
+        "/plugins/$cleanId",
+        "/plugin-ui/$cleanId",
+        "/local/plugins/$cleanId/ui"
+    )
+    return if (allowedNamespaces.any { ns -> normalized == ns || normalized.startsWith("$ns/") }) {
+        normalized
+    } else null
+}
+
+/**
+ * Pure JVM-testable builder of active plugin deep-link rules from Host `/local/plugins/runtime`.
+ * - Primary source: `runtime.deepLinks` (manifest-declared or Host-derived for enabled plugins only).
+ * - Backwards-compatible fallback for older Hosts that do not emit `deepLinks`: derives rules from
+ *   enabled `runtime.workbenchTabs` (`uiPath` / `entryUrl`) and `runtime.plugins` (`enabled && hasUi`).
+ * - Zero hardcoded plugin IDs: disabling or uninstalling a plugin removes its rules immediately.
+ */
+fun buildActivePluginDeepLinkRules(runtime: PluginRuntimeResponse?): List<ActivePluginDeepLinkRule> {
+    if (runtime == null) return emptyList()
+    val out = ArrayList<ActivePluginDeepLinkRule>()
+    val seen = HashSet<String>()
+
+    fun addRule(
+        pluginId: String,
+        rawPrefix: String?,
+        titleZh: String,
+        titleEn: String,
+        icon: String?,
+        openMode: String,
+        workbenchTabId: String?
+    ) {
+        val norm = normalizeScopedPluginPrefix(rawPrefix, pluginId) ?: return
+        val key = "$pluginId::$norm"
+        if (!seen.add(key)) return
+        out.add(
+            ActivePluginDeepLinkRule(
+                pluginId = pluginId,
+                pathPrefix = norm,
+                titleZh = titleZh.ifBlank { titleEn.ifBlank { pluginId } },
+                titleEn = titleEn.ifBlank { titleZh.ifBlank { pluginId } },
+                icon = icon,
+                openMode = openMode,
+                workbenchTabId = workbenchTabId
+            )
+        )
+    }
+
+    if (runtime.deepLinks.isNotEmpty()) {
+        for (dl in runtime.deepLinks) {
+            val id = dl.pluginId.trim()
+            if (id.isEmpty()) continue
+            val tZh = dl.title?.zh?.takeIf { it.isNotBlank() }
+                ?: dl.pluginName.zh.takeIf { it.isNotBlank() }
+                ?: dl.title?.en?.takeIf { it.isNotBlank() }
+                ?: dl.pluginName.en.ifBlank { id }
+            val tEn = dl.title?.en?.takeIf { it.isNotBlank() }
+                ?: dl.pluginName.en.takeIf { it.isNotBlank() }
+                ?: tZh
+            addRule(
+                pluginId = id,
+                rawPrefix = dl.pathPrefix,
+                titleZh = tZh,
+                titleEn = tEn,
+                icon = dl.icon,
+                openMode = dl.openMode.ifBlank { "panel" },
+                workbenchTabId = dl.workbenchTabId
+            )
+        }
+    } else {
+        for (tab in runtime.workbenchTabs) {
+            val id = tab.pluginId.trim()
+            val rawPath = tab.uiPath?.takeIf { it.isNotBlank() } ?: tab.entryUrl
+            if (id.isEmpty() || rawPath.isNullOrBlank()) continue
+            val tZh = tab.title.zh.ifBlank { tab.pluginName.zh.ifBlank { tab.title.en.ifBlank { id } } }
+            val tEn = tab.title.en.ifBlank { tab.pluginName.en.ifBlank { tZh } }
+            addRule(
+                pluginId = id,
+                rawPrefix = rawPath,
+                titleZh = tZh,
+                titleEn = tEn,
+                icon = tab.icon,
+                openMode = "workbench",
+                workbenchTabId = tab.id.takeIf { it.isNotBlank() }
+            )
+        }
+        for (plugin in runtime.plugins) {
+            if (!plugin.enabled || !plugin.hasUi) continue
+            val id = plugin.id.trim()
+            if (id.isEmpty()) continue
+            val tZh = plugin.nameI18n.zh.ifBlank { plugin.name.ifBlank { id } }
+            val tEn = plugin.nameI18n.en.ifBlank { plugin.name.ifBlank { tZh } }
+            addRule(
+                pluginId = id,
+                rawPrefix = "/plugin-ui/$id",
+                titleZh = tZh,
+                titleEn = tEn,
+                icon = plugin.icon,
+                openMode = "panel",
+                workbenchTabId = null
+            )
+        }
+    }
+
+    out.sortByDescending { it.pathPrefix.length }
+    return out
+}
+
+private val PLUGIN_RELATIVE_PATH_REGEX = Regex(
+    "^/(?:plugins/[^/\\s?#]+|plugin-ui/[^/\\s?#]+|local/plugins/[^/\\s?#]+/ui)(?:/|$|[?#])",
+    RegexOption.IGNORE_CASE
+)
+private val PLUGIN_SCHEME_URL_REGEX = Regex(
+    "^(?:rokbot|rokbot-local|grokbot|sand)://plugins(?:/|$|[?#])",
+    RegexOption.IGNORE_CASE
+)
+
+/** Returns true if the URL belongs to any plugin-scoped path or custom plugin deep-link scheme. */
+fun isPluginScopedUrl(rawUrl: String): Boolean {
+    val trimmed = rawUrl.trim()
+    if (trimmed.isEmpty()) return false
+    return if (trimmed.startsWith("/")) {
+        PLUGIN_RELATIVE_PATH_REGEX.containsMatchIn(trimmed)
+    } else {
+        PLUGIN_SCHEME_URL_REGEX.containsMatchIn(trimmed)
+    }
+}
+
+/**
+ * Pure JVM-testable generic parser for plugin links (zero hardcoded plugin IDs):
+ * - `/plugins/<pluginId>[/<subpath>][?<query>][#<fragment>]`
+ * - `/plugin-ui/<pluginId>[/<subpath>][?<query>][#<fragment>]`
+ * - `/local/plugins/<pluginId>/ui[/<subpath>][?<query>][#<fragment>]`
+ * - `rokbot://plugins/<pluginId>[/<subpath>][?<query>][#<fragment>]` (and `rokbot-local://`, `sand://`, `grokbot://`)
+ */
+fun parsePluginLinkTarget(rawUrl: String): PluginLinkTarget? {
+    val trimmed = rawUrl.trim()
+    if (trimmed.isEmpty()) return null
+
+    if (trimmed.startsWith("/")) {
+        if (!isHostRelativeUrl(trimmed)) return null
+        val beforeHash = trimmed.substringBefore('#')
+        val fragment = if (trimmed.contains('#')) trimmed.substringAfter('#').takeIf { it.isNotEmpty() } else null
+        val rawPath = beforeHash.substringBefore('?')
+        val rawQuery = if (beforeHash.contains('?')) beforeHash.substringAfter('?') else null
+        val rawSegs = rawPath.split('/').filter { it.isNotEmpty() }
+        val decodedSegs = rawSegs.map(::decodeLinkSegment)
+        if (decodedSegs.size < 2) return null
+
+        val pluginId: String
+        val normalizedPath: String
+        when {
+            decodedSegs[0] == "plugins" -> {
+                pluginId = decodedSegs[1].trim()
+                normalizedPath = if (rawSegs.size == 2 && !rawPath.endsWith("/")) "$rawPath/" else rawPath
+            }
+            decodedSegs[0] == "plugin-ui" -> {
+                pluginId = decodedSegs[1].trim()
+                normalizedPath = if (rawSegs.size == 2 && !rawPath.endsWith("/")) "$rawPath/" else rawPath
+            }
+            decodedSegs.size >= 4 &&
+                decodedSegs[0] == "local" &&
+                decodedSegs[1] == "plugins" &&
+                decodedSegs[3] == "ui" -> {
+                pluginId = decodedSegs[2].trim()
+                normalizedPath = rawPath
+            }
+            else -> return null
+        }
+        if (pluginId.isBlank() || !VALID_PLUGIN_LINK_ID.matches(pluginId)) return null
+        return PluginLinkTarget(
+            pluginId = pluginId,
+            relativePath = normalizedPath,
+            queryParams = parseQueryPairs(rawQuery),
+            fragment = fragment
+        )
+    }
+
+    val uri = runCatching { java.net.URI(trimmed) }.getOrNull() ?: return null
+    val scheme = uri.scheme?.lowercase(java.util.Locale.US) ?: return null
+    if (scheme !in setOf("rokbot", "rokbot-local", "sand", "grokbot")) return null
+    val host = uri.host?.lowercase(java.util.Locale.US).orEmpty()
+    if (host != "plugins") return null
+    val rawSegs = uri.rawPath.orEmpty().split('/').filter { it.isNotEmpty() }
+    val decodedSegs = rawSegs.map(::decodeLinkSegment)
+    if (decodedSegs.isEmpty() || decodedSegs.any { it == ".." || it.contains('\\') || it.contains('/') }) return null
+    val pluginId = decodedSegs.first().trim()
+    if (pluginId.isBlank() || !VALID_PLUGIN_LINK_ID.matches(pluginId)) return null
+    val restSegs = decodedSegs.drop(1)
+    val queryPairs = parseQueryPairs(uri.rawQuery)
+    val fragment = uri.rawFragment?.takeIf { it.isNotEmpty() }
+    val convFromQuery = queryPairs.firstOrNull { it.first == "c" || it.first == "conversationId" }?.second?.trim()?.takeIf { it.isNotEmpty() }
+    val filteredQuery = queryPairs.filterNot { it.first == "c" || it.first == "conversationId" }
+    val relativePath = when {
+        restSegs.isNotEmpty() ->
+            "/plugins/${encodeLinkSegment(pluginId)}/${restSegs.joinToString("/") { encodeLinkSegment(it) }}"
+        convFromQuery != null ->
+            "/plugins/${encodeLinkSegment(pluginId)}/c/${encodeLinkSegment(convFromQuery)}"
+        else -> null
+    }
+    return PluginLinkTarget(
+        pluginId = pluginId,
+        relativePath = relativePath,
+        queryParams = filteredQuery,
+        fragment = fragment
+    )
+}
+
+/**
+ * Matches a candidate URL strictly against currently enabled plugins' declared/derived rules.
+ * Returns `null` when the plugin is disabled, uninstalled, or does not claim that route prefix.
+ */
+fun resolveActivePluginDeepLink(
+    rawUrl: String,
+    rules: List<ActivePluginDeepLinkRule>
+): ResolvedPluginDeepLink? {
+    if (rules.isEmpty()) return null
+    val target = parsePluginLinkTarget(rawUrl) ?: return null
+    val trimmed = rawUrl.trim()
+    if (trimmed.startsWith("/")) {
+        val cleanPath = target.relativePath.orEmpty().trimEnd('/')
+        val rule = rules.firstOrNull { r ->
+            r.pluginId == target.pluginId &&
+                (cleanPath == r.pathPrefix || cleanPath.startsWith("${r.pathPrefix}/"))
+        } ?: return null
+        return ResolvedPluginDeepLink(target = target, rule = rule)
+    }
+
+    val rule = rules.firstOrNull { it.pluginId == target.pluginId } ?: return null
+    val effectiveTarget = if (target.relativePath.isNullOrBlank()) {
+        target.copy(relativePath = "${rule.pathPrefix}/")
+    } else if (!target.relativePath.trimEnd('/').let { it == rule.pathPrefix || it.startsWith("${rule.pathPrefix}/") }) {
+        val tail = target.relativePath.removePrefix("/plugins/${encodeLinkSegment(target.pluginId)}")
+        target.copy(relativePath = "${rule.pathPrefix}${if (tail.startsWith("/")) tail else "/$tail"}")
+    } else {
+        target
+    }
+    return ResolvedPluginDeepLink(target = effectiveTarget, rule = rule)
+}
+
+/**
+ * Pure JVM-testable URL builder for opening an in-app plugin WebView panel.
+ * Completely generic across all plugins: preserves exact subpaths (e.g. `/c/<id>`) and query
+ * parameters (e.g. `?project=<id>`, `?machine=<id>`), while attaching `theme`, `lang`, and `ticket`.
+ */
+fun buildPluginPanelUrl(
+    gatewayBaseUrl: String,
+    resolved: ResolvedPluginDeepLink,
+    ticket: String?,
+    ticketUiUrl: String?,
+    theme: String,
+    lang: String
+): String {
+    val target = resolved.target
+    val rule = resolved.rule
+    val cleanBase = gatewayBaseUrl.trim().trimEnd('/')
+    val mergedParams = LinkedHashMap<String, String>()
+
+    val chosenBaseWithPath: String = if (!target.relativePath.isNullOrBlank()) {
+        val path = target.relativePath
+        "$cleanBase${if (path.startsWith("/")) path else "/$path"}"
+    } else if (!ticketUiUrl.isNullOrBlank()) {
+        val trimmedUi = ticketUiUrl.trim()
+        val beforeHash = trimmedUi.substringBefore('#')
+        val pathPart = beforeHash.substringBefore('?')
+        if (beforeHash.contains('?')) {
+            for ((k, v) in parseQueryPairs(beforeHash.substringAfter('?'))) {
+                mergedParams[k] = v
+            }
+        }
+        if (pathPart.startsWith("http://", ignoreCase = true) || pathPart.startsWith("https://", ignoreCase = true)) {
+            pathPart
+        } else {
+            "$cleanBase${if (pathPart.startsWith("/")) pathPart else "/$pathPart"}"
+        }
+    } else {
+        "$cleanBase${rule.pathPrefix}/"
+    }
+
+    for ((k, v) in target.queryParams) {
+        if (k == "ticket") continue
+        mergedParams[k] = v
+    }
+    mergedParams.putIfAbsent("theme", theme)
+    mergedParams.putIfAbsent("lang", lang)
+    if (!ticket.isNullOrBlank() && !mergedParams.containsKey("ticket")) {
+        mergedParams["ticket"] = ticket
+    }
+
+    val qs = mergedParams.entries.joinToString("&") { (k, v) ->
+        "${encodeQueryComponent(k)}=${encodeQueryComponent(v)}"
+    }
+    return buildString {
+        append(chosenBaseWithPath)
+        if (qs.isNotEmpty()) {
+            append(if (chosenBaseWithPath.contains('?')) '&' else '?')
+            append(qs)
+        }
+        if (!target.fragment.isNullOrBlank()) {
+            append('#')
+            append(target.fragment)
+        }
+    }
+}
+
 fun isInAppDeepLinkUrl(url: String): Boolean {
-    val lower = url.trim().lowercase()
+    val trimmed = url.trim()
+    val lower = trimmed.lowercase(java.util.Locale.US)
     return lower.startsWith("rokbot://") ||
-        lower.startsWith("rokbot://") ||
         lower.startsWith("rokbot-local://") ||
+        lower.startsWith("grokbot://") ||
         lower.startsWith("sand://") ||
         lower.startsWith("canvas://") ||
         lower.startsWith("sand-workflow:") ||
         lower.startsWith("sand-skill:") ||
-        lower.startsWith("sand-msg:")
+        lower.startsWith("sand-msg:") ||
+        isHostRelativeUrl(trimmed)
 }
 
 private val TASK_LINE_REGEX = Regex("^(\\s*)[-*+]\\s+\\[([ xX])]\\s+(.*)$")
@@ -433,8 +830,11 @@ private val INLINE_MATH_REGEX = Regex("(?<!\\\\)\\$(?!\\s)([^\\n$]+?)(?<!\\s)\\$
 private val HEADING_LINE_REGEX = Regex("^\\s{0,3}(#{1,6})\\s+(.*?)(?:\\s+#+)?\\s*$")
 private val BULLET_LINE_REGEX = Regex("^(\\s*)[-*+]\\s+(.*)$")
 private val ORDERED_LINE_REGEX = Regex("^(\\s*)(\\d{1,3}[.)])\\s+(.*)$")
-internal val MD_LINK_REGEX = Regex("\\[([^\\]\\n]+)]\\(((?:https?://|rokbot://|rokbot://|rokbot-local://|sand://|canvas://|sand-workflow:|sand-skill:|sand-msg:|mailto:|tel:)[^)\\s]+)\\)")
-private val BARE_URL_REGEX = Regex("(https?://|rokbot://|rokbot://|rokbot-local://|sand://|canvas://|sand-workflow:|sand-skill:|sand-msg:)[^\\s<>\\[\\]\"']+")
+internal val MD_LINK_REGEX = Regex(
+    "\\[([^\\]\\n]+)]\\(((?:(?:https?://|rokbot://|rokbot-local://|grokbot://|sand://|canvas://|sand-workflow:|sand-skill:|sand-msg:|mailto:|tel:)(?:[^)\\s(]+|\\([^)\\s]*\\))+|/(?!/)(?:[^)\\s(]+|\\([^)\\s]*\\))*))\\)",
+    RegexOption.IGNORE_CASE
+)
+private val BARE_URL_REGEX = Regex("(https?://|rokbot://|rokbot-local://|grokbot://|sand://|canvas://|sand-workflow:|sand-skill:|sand-msg:)[^\\s<>\\[\\]\"']+", RegexOption.IGNORE_CASE)
 private val MENTION_TOKEN_REGEX = Regex("@[\\p{L}\\p{N}_.\\-·]+")
 private val NUMERIC_CELL_REGEX = Regex("^[+-]?[$€£¥]?\\s*\\d[\\d,]*(?:\\.\\d+)?%?\\s*$")
 private val TABLE_SEPARATOR_CELL_REGEX = Regex("^:?-{2,}:?$")
@@ -1068,6 +1468,7 @@ fun SandRichInlineText(
     val context = LocalContext.current
     val view = LocalView.current
     val inAppLinkHandler = LocalInAppLinkHandler.current
+    val activePluginDeepLinks = LocalActivePluginDeepLinks.current
     val linkLongPressHandler = LocalLinkLongPressHandler.current
     val suppressBubbleLongPress = LocalSuppressBubbleLongPress.current
     val currentInAppLinkHandler by rememberUpdatedState(inAppLinkHandler)
@@ -1108,7 +1509,8 @@ fun SandRichInlineText(
 
     val built = remember(
         raw, textColor, linkColor, inlineCodeSize, mentionLookup, colors.isDark,
-        findQuery, isActiveFindEntry, activeOccurrenceIndex, isUserBubble, includeFavicons
+        findQuery, isActiveFindEntry, activeOccurrenceIndex, isUserBubble, includeFavicons,
+        activePluginDeepLinks
     ) {
         val localMentions = LinkedHashMap<String, MentionTarget>()
         val localFavicons = LinkedHashMap<String, LinkFaviconTarget>()
@@ -1122,6 +1524,7 @@ fun SandRichInlineText(
             isDark = colors.isDark,
             isUserBubble = isUserBubble,
             includeFavicons = includeFavicons,
+            activePluginDeepLinks = activePluginDeepLinks,
             outTargets = localMentions,
             outFavicons = localFavicons,
             outSkillIcons = localSkillIcons,
@@ -1660,6 +2063,10 @@ private fun InlineLinkFaviconView(
                 )
             }
             isInAppDeepLinkUrl(cleanUrl) -> {
+                val activePluginRules = LocalActivePluginDeepLinks.current
+                val matchedPlugin = remember(cleanUrl, activePluginRules) {
+                    resolveActivePluginDeepLink(cleanUrl, activePluginRules)
+                }
                 Box(
                     modifier = Modifier
                         .size(17.dp)
@@ -1668,7 +2075,7 @@ private fun InlineLinkFaviconView(
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
-                        imageVector = Icons.Rounded.AutoAwesome,
+                        imageVector = if (matchedPlugin != null) resolvePluginIcon(matchedPlugin.rule.icon) else Icons.Rounded.AutoAwesome,
                         contentDescription = null,
                         tint = if (isUserBubble) bubbleTextColor else sand.blueAccent,
                         modifier = Modifier.size(11.dp)
@@ -1754,6 +2161,7 @@ internal fun buildInlineAnnotatedString(
     isDark: Boolean = false,
     isUserBubble: Boolean = false,
     includeFavicons: Boolean = false,
+    activePluginDeepLinks: List<ActivePluginDeepLinkRule> = emptyList(),
     outTargets: MutableMap<String, MentionTarget>,
     outFavicons: MutableMap<String, LinkFaviconTarget> = LinkedHashMap(),
     outSkillIcons: MutableMap<String, SkillChipIconTarget> = LinkedHashMap(),
@@ -1771,6 +2179,7 @@ internal fun buildInlineAnnotatedString(
         isDark = isDark,
         isUserBubble = isUserBubble,
         includeFavicons = includeFavicons,
+        activePluginDeepLinks = activePluginDeepLinks,
         outTargets = outTargets,
         outFavicons = outFavicons,
         outSkillIcons = outSkillIcons,
@@ -1788,6 +2197,7 @@ internal fun buildInlineAnnotatedString(
     isDark: Boolean = false,
     isUserBubble: Boolean = false,
     includeFavicons: Boolean = false,
+    activePluginDeepLinks: List<ActivePluginDeepLinkRule> = emptyList(),
     outTargets: MutableMap<String, MentionTarget>,
     outFavicons: MutableMap<String, LinkFaviconTarget> = LinkedHashMap(),
     outSkillIcons: MutableMap<String, SkillChipIconTarget> = LinkedHashMap(),
@@ -1858,10 +2268,13 @@ internal fun buildInlineAnnotatedString(
             // 1. Markdown Link [label](url)
             if (allowLinksAndFavicons && raw[i] == '[') {
                 val lm = MD_LINK_REGEX.matchAt(raw, i)
-                if (lm != null && lm.range.last < end) {
+                val candidateUrl = lm?.groupValues?.getOrNull(2)
+                val isValidMatchedUrl = candidateUrl != null &&
+                    (!candidateUrl.startsWith("/") || isHostRelativeUrl(candidateUrl))
+                if (lm != null && isValidMatchedUrl && lm.range.last < end) {
                     flushPlain(i)
                     val label = lm.groupValues[1]
-                    val url = lm.groupValues[2]
+                    val url = candidateUrl!!
                     val linkedAgentId = extractAgentIdFromDeepLink(url)
                     if (linkedAgentId != null) {
                         val cleanLabel = label.trim()
@@ -1948,6 +2361,20 @@ internal fun buildInlineAnnotatedString(
                             )
                         }
                         pop(metaIdx)
+                        i = lm.range.last + 1
+                        continue
+                    }
+                    // Plugin-scoped links are hot-pluggable: render clickable ONLY when declared/active in pluginRuntime;
+                    // otherwise gracefully degrade to clean non-clickable plain text without raw markdown syntax.
+                    if (isPluginScopedUrl(url) && resolveActivePluginDeepLink(url, activePluginDeepLinks) == null) {
+                        val labelStart = lm.range.first + 1
+                        val labelEnd = labelStart + label.length
+                        parseRange(
+                            start = labelStart,
+                            end = labelEnd,
+                            baseStyle = baseStyle,
+                            allowLinksAndFavicons = false
+                        )
                         i = lm.range.last + 1
                         continue
                     }
@@ -2076,6 +2503,13 @@ internal fun buildInlineAnnotatedString(
                                 }
                             }
                             pop(metaIdx)
+                            i += url.length
+                            continue
+                        }
+                        if (isPluginScopedUrl(url) && resolveActivePluginDeepLink(url, activePluginDeepLinks) == null) {
+                            withStyle(baseStyle) {
+                                append(url)
+                            }
                             i += url.length
                             continue
                         }

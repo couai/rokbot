@@ -66,6 +66,7 @@ import type { PluginTriggerEngine } from './triggers.js';
 import {
   PLUGIN_CATEGORIES,
   PLUGIN_SLOTS,
+  normalizePluginDeepLinkPrefix,
   sanitizePanelHtml,
   validatePluginManifest,
   type I18nText,
@@ -73,6 +74,7 @@ import {
   type MarketplacePluginItem,
   type PluginActionResult,
   type PluginManifest,
+  type PluginRuntimeDeepLink,
   type PluginRuntimePayload,
   type PluginRuntimeSlotItem,
   type PluginSlotDef,
@@ -789,6 +791,87 @@ export class PluginEngine {
     return slots;
   }
 
+  private collectPluginDeepLinks(plugin: InstalledPluginRecord): PluginRuntimeDeepLink[] {
+    const out: PluginRuntimeDeepLink[] = [];
+    const seen = new Set<string>();
+    const tabs = plugin.manifest?.ui?.workbenchTabs ?? [];
+    const firstIframeTab = tabs.find((t) => t.renderMode === 'iframe' || t.entryUrl);
+
+    const addRule = (
+      rawPrefix: string | undefined,
+      opts: {
+        openMode?: 'workbench' | 'panel';
+        workbenchTabId?: string;
+        title?: I18nText;
+        icon?: string;
+      } = {},
+    ) => {
+      if (!rawPrefix) return;
+      const prefix = normalizePluginDeepLinkPrefix(rawPrefix, plugin.id);
+      if (!prefix || seen.has(prefix)) return;
+      seen.add(prefix);
+      const matchedTab = opts.workbenchTabId
+        ? tabs.find((t) => t.id === opts.workbenchTabId)
+        : tabs.find((t) => {
+            const tabPrefix = t.entryUrl ? normalizePluginDeepLinkPrefix(t.entryUrl, plugin.id) : null;
+            return tabPrefix === prefix;
+          });
+      const resolvedTabId = opts.workbenchTabId ?? matchedTab?.id;
+      const openMode: 'workbench' | 'panel' =
+        opts.openMode ?? (resolvedTabId ? 'workbench' : 'panel');
+      out.push({
+        pluginId: plugin.id,
+        pluginName: plugin.nameI18n,
+        pathPrefix: prefix,
+        openMode,
+        ...(resolvedTabId ? { workbenchTabId: resolvedTabId } : {}),
+        title: opts.title ?? matchedTab?.title ?? plugin.nameI18n,
+        icon: opts.icon ?? matchedTab?.icon ?? plugin.icon,
+      });
+    };
+
+    const declared = plugin.manifest?.deepLinks ?? plugin.manifest?.ui?.deepLinks;
+    if (declared && declared.length > 0) {
+      for (const def of declared) {
+        addRule(def.pathPrefix, {
+          openMode: def.openMode,
+          workbenchTabId: def.workbenchTabId,
+          title: def.title,
+          icon: def.icon,
+        });
+      }
+      return out;
+    }
+
+    // Backwards-compatible auto-derivation for manifests without an explicit `deepLinks` field
+    for (const tab of tabs) {
+      if (tab.entryUrl) {
+        addRule(tab.entryUrl, {
+          openMode: 'workbench',
+          workbenchTabId: tab.id,
+          title: tab.title,
+          icon: tab.icon,
+        });
+      }
+    }
+    if (plugin.manifest?.proxy?.mount) {
+      addRule(plugin.manifest.proxy.mount, {
+        openMode: firstIframeTab ? 'workbench' : 'panel',
+        workbenchTabId: firstIframeTab?.id,
+        title: firstIframeTab?.title ?? plugin.nameI18n,
+        icon: firstIframeTab?.icon ?? plugin.icon,
+      });
+    }
+    if (plugin.hasUi) {
+      addRule(`/plugin-ui/${plugin.id}`, {
+        openMode: 'panel',
+        title: plugin.nameI18n,
+        icon: plugin.icon,
+      });
+    }
+    return out;
+  }
+
   buildRuntime(agentId = 'main'): PluginRuntimePayload {
     const installed = this.listInstalled();
     const enabledPlugins = installed.filter((p) => p.enabled);
@@ -807,6 +890,7 @@ export class PluginEngine {
       'computer.node.card': [],
     };
     const workbenchTabs: PluginRuntimePayload['workbenchTabs'] = [];
+    const deepLinks: PluginRuntimeDeepLink[] = [];
     const slashCommands: PluginRuntimePayload['slashCommands'] = [];
     const tools: PluginRuntimePayload['tools'] = [];
 
@@ -822,6 +906,10 @@ export class PluginEngine {
           pluginId: plugin.id,
           pluginName: plugin.nameI18n,
         });
+      }
+
+      for (const dl of this.collectPluginDeepLinks(plugin)) {
+        deepLinks.push(dl);
       }
 
       const hydratedSlots = this.hydrateSlotDefs(plugin, agentId);
@@ -863,6 +951,7 @@ export class PluginEngine {
       themeTokens,
       slots,
       workbenchTabs,
+      deepLinks,
       slashCommands,
       tools,
       plugins: enabledPlugins,
@@ -1457,8 +1546,8 @@ export class PluginEngine {
               name: `完成提醒 · ${created.title.slice(0, 40)}`,
               pluginId: AGY_REMOTE_PLUGIN_ID,
               conversationId: created.id,
-              projectId: created.projectId ?? '',
-              projectName: created.projectName ?? '',
+              projectId: created.projectId || undefined,
+              projectName: created.projectName || undefined,
               agentId: typeof args.notifyAgentId === 'string' ? args.notifyAgentId : undefined,
               agentName: typeof args.notifyAgentName === 'string' ? args.notifyAgentName : undefined,
               events: Array.isArray(args.notifyEvents) ? (args.notifyEvents as string[]) : ['task_done'],

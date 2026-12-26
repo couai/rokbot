@@ -205,10 +205,11 @@ class R31AndroidOldHostAndVoicePolishTest {
     }
 
     @Test
-    fun idleBottomClearance_leavesBreathingSpaceOnlyWhenIdle() {
-        assertEquals(28f, ChatTranscriptLayoutRules.computeExtraBottomClearanceDp(hasFloatingOverlay = false, isSendingOrReceiving = false, hasActivityIndicator = false))
-        assertEquals(12f, ChatTranscriptLayoutRules.computeExtraBottomClearanceDp(hasFloatingOverlay = false, isSendingOrReceiving = false, hasActivityIndicator = true))
-        assertEquals(12f, ChatTranscriptLayoutRules.computeExtraBottomClearanceDp(hasFloatingOverlay = false, isSendingOrReceiving = true, hasActivityIndicator = false))
-        assertEquals(12f, ChatTranscriptLayoutRules.computeExtraBottomClearanceDp(hasFloatingOverlay = true, isSendingOrReceiving = false, hasActivityIndicator = false))
+    fun idleBottomClearance_remainsConstantAcrossSuggestionAndBotActivityTransitions() {
+        val expected = ChatTranscriptLayoutRules.FLOATING_BOTTOM_CLEARANCE_DP
+        assertEquals(expected, ChatTranscriptLayoutRules.computeExtraBottomClearanceDp(hasFloatingOverlay = false, isSendingOrReceiving = false, hasActivityIndicator = false))
+        assertEquals(expected, ChatTranscriptLayoutRules.computeExtraBottomClearanceDp(hasFloatingOverlay = false, isSendingOrReceiving = false, hasActivityIndicator = true))
+        assertEquals(expected, ChatTranscriptLayoutRules.computeExtraBottomClearanceDp(hasFloatingOverlay = false, isSendingOrReceiving = true, hasActivityIndicator = false))
+        assertEquals(expected, ChatTranscriptLayoutRules.computeExtraBottomClearanceDp(hasFloatingOverlay = true, isSendingOrReceiving = false, hasActivityIndicator = false))
     }
 }

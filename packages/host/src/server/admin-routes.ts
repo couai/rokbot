@@ -5778,15 +5778,113 @@ export async function handleAdminApi(
   }
 
   if (sub === '/tenant-settings' && (method === 'GET' || method === 'PUT')) {
+    const buildTenantSettingsResponse = () => {
+      const globalRaw = deps.db.getJsonScope<Record<string, unknown>>('global', {});
+      const merged = deps.db.getHostSettings(auth.user.id) as unknown as Record<string, unknown>;
+      const resolvedTz =
+        (typeof globalRaw.userTimeZone === 'string' && globalRaw.userTimeZone.trim()) ||
+        (typeof merged.userTimeZone === 'string' && merged.userTimeZone.trim()) ||
+        'Asia/Shanghai';
+      const globalNotifs =
+        globalRaw.notifications && typeof globalRaw.notifications === 'object'
+          ? (globalRaw.notifications as Record<string, unknown>)
+          : merged.notifications && typeof merged.notifications === 'object'
+            ? (merged.notifications as Record<string, unknown>)
+            : { isEnabled: true };
+      const sugRaw = deps.db.getJsonScope<Record<string, unknown>>('suggestions', {
+        enabled: true,
+        aiEnabled: true,
+      });
+      return {
+        ...merged,
+        userTimeZone: resolvedTz,
+        timeZone: resolvedTz,
+        notifications: globalNotifs,
+        suggestions: {
+          enabled: sugRaw.enabled !== false,
+          aiEnabled: sugRaw.aiEnabled !== false,
+          completionEnabled: sugRaw.completionEnabled !== false,
+          learningEnabled: sugRaw.learningEnabled !== false,
+          localCompletionEnabled: sugRaw.localCompletionEnabled !== false,
+        },
+      };
+    };
+
     if (method === 'GET') {
-      sendJson(res, 200, deps.db.getHostSettings(auth.user.id));
+      sendJson(res, 200, buildTenantSettingsResponse());
       return true;
     }
+
     const patch = (await readJson(req, 128 * 1024)) as Record<string, unknown>;
-    const { settings, fields } = deps.db.setHostSettings(auth.user.id, 'admin', patch);
-    deps.bus.publish('host-settings', { fields });
+    const changedFields: string[] = [];
+    const globalRaw = deps.db.getJsonScope<Record<string, unknown>>('global', {});
+    let globalChanged = false;
+
+    const tzInput =
+      (typeof patch.userTimeZone === 'string' && patch.userTimeZone.trim()) ||
+      (typeof patch.timeZone === 'string' && patch.timeZone.trim()) ||
+      '';
+    if (tzInput) {
+      globalRaw.userTimeZone = tzInput;
+      delete globalRaw.timeZone;
+      globalChanged = true;
+      changedFields.push('userTimeZone');
+      // Keep admin's own non-overridden user scope in sync so getHostSettings(admin) reflects the new tenant default.
+      const adminUserRaw = deps.db.getJsonScope<Record<string, unknown>>(`user:${auth.user.id}`, {});
+      if (adminUserRaw.userTimeZone !== undefined && adminUserRaw.userTimeZoneOverride !== true) {
+        delete adminUserRaw.userTimeZone;
+        deps.db.setJsonScope(`user:${auth.user.id}`, adminUserRaw);
+      }
+    }
+
+    if (patch.notifications && typeof patch.notifications === 'object' && !Array.isArray(patch.notifications)) {
+      const prevNotif =
+        globalRaw.notifications && typeof globalRaw.notifications === 'object'
+          ? (globalRaw.notifications as Record<string, unknown>)
+          : {};
+      globalRaw.notifications = {
+        ...prevNotif,
+        ...(patch.notifications as Record<string, unknown>),
+      };
+      globalChanged = true;
+      changedFields.push('notifications');
+    }
+
+    if (patch.suggestions && typeof patch.suggestions === 'object' && !Array.isArray(patch.suggestions)) {
+      const prevSug = deps.db.getJsonScope<Record<string, unknown>>('suggestions', {
+        enabled: true,
+        aiEnabled: true,
+        completionEnabled: true,
+        learningEnabled: true,
+        localCompletionEnabled: true,
+      });
+      deps.db.setJsonScope('suggestions', {
+        ...prevSug,
+        ...(patch.suggestions as Record<string, unknown>),
+        updatedAt: new Date().toISOString(),
+      });
+      delete globalRaw.suggestions;
+      globalChanged = true;
+      changedFields.push('suggestions');
+    }
+
+    if (globalChanged) {
+      deps.db.setJsonScope('global', globalRaw);
+    }
+
+    const restPatch: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(patch)) {
+      if (k === 'timeZone' || k === 'userTimeZone' || k === 'notifications' || k === 'suggestions') continue;
+      restPatch[k] = v;
+    }
+    if (Object.keys(restPatch).length > 0) {
+      const { fields } = deps.db.setHostSettings(auth.user.id, 'admin', restPatch);
+      changedFields.push(...fields);
+    }
+
+    deps.bus.publish('host-settings', { fields: [...new Set(changedFields)] });
     deps.hotReloadConfig?.('api');
-    sendJson(res, 200, settings);
+    sendJson(res, 200, buildTenantSettingsResponse());
     return true;
   }
 

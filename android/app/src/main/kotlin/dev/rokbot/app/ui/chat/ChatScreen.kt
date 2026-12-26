@@ -621,11 +621,39 @@ internal object ChatTranscriptLayoutRules {
         return localDisplacementPx > moveSlopPx || windowDisplacementPx > moveSlopPx
     }
 
+    /**
+     * Minimal constant breathing margin above ComposerBar when the suggestions strip floats
+     * outside document flow; recalculated solely for remaining flow-occupying elements
+     * (i.e. the constant-height Bot running/waiting footer slot).
+     */
+    const val FLOATING_BOTTOM_CLEARANCE_DP: Float = 8f
+
+    /**
+     * Permanent slot height inside LazyColumn item 0 so LivingBotActivityRow (28.dp avatar +
+     * 6.dp top spacing + 2.dp bottom margin) fades in/out without any layout shift.
+     * Also keeps the last message cleanly above the 28.dp floating suggestions strip.
+     */
+    const val ACTIVITY_STATUS_SLOT_HEIGHT_DP: Float = 36f
+
+    /** Total constant bottom reservation above bottom_dock (floating clearance + Bot status slot). */
+    const val TOTAL_BOTTOM_RESERVED_DP: Float =
+        FLOATING_BOTTOM_CLEARANCE_DP + ACTIVITY_STATUS_SLOT_HEIGHT_DP
+
     fun computeExtraBottomClearanceDp(
         hasFloatingOverlay: Boolean,
         isSendingOrReceiving: Boolean,
         hasActivityIndicator: Boolean = isSendingOrReceiving
-    ): Float = if (hasFloatingOverlay || isSendingOrReceiving || hasActivityIndicator) 12f else 28f
+    ): Float = FLOATING_BOTTOM_CLEARANCE_DP
+
+    fun computeActivityFooterSlotHeightDp(
+        isMultiSelect: Boolean,
+        showActivityIndicator: Boolean
+    ): Float = if (isMultiSelect) 0f else ACTIVITY_STATUS_SLOT_HEIGHT_DP
+
+    fun computeJumpFabBottomPaddingDp(
+        measuredDockHeightDp: Float,
+        hasFloatingOverlay: Boolean
+    ): Float = measuredDockHeightDp + if (hasFloatingOverlay) 44f else 12f
 }
 
 internal sealed interface ChatRowModel {
@@ -858,6 +886,7 @@ private fun ChatLivingActivityFooterSlot(
     activeToolName: String?,
     isMultiSelect: Boolean,
     isCovered: Boolean,
+    suppressForFloatingOverlay: Boolean = false,
     hapticsEnabled: Boolean,
     onVisibilityChange: (Boolean) -> Unit = {}
 ) {
@@ -910,31 +939,37 @@ private fun ChatLivingActivityFooterSlot(
         )
     }
     val showActivityIndicator = pacingOutput.visible && !isMultiSelect
+    val renderActivityIndicator = showActivityIndicator && !suppressForFloatingOverlay
     LaunchedEffect(showActivityIndicator) {
         onVisibilityChange(showActivityIndicator)
     }
-    androidx.compose.animation.AnimatedVisibility(
-        visible = showActivityIndicator,
-        enter = expandVertically(
-            expandFrom = Alignment.Top,
-            animationSpec = tween(180, easing = CubicBezierEasing(0.2f, 0f, 0f, 1f))
-        ) + fadeIn(tween(180)),
-        exit = shrinkVertically(
-            shrinkTowards = Alignment.Top,
-            animationSpec = tween(180, easing = CubicBezierEasing(0.4f, 0f, 1f, 1f))
-        ) + fadeOut(tween(150))
+    val slotHeightDp = ChatTranscriptLayoutRules.computeActivityFooterSlotHeightDp(
+        isMultiSelect = isMultiSelect,
+        showActivityIndicator = showActivityIndicator
+    ).dp
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(slotHeightDp),
+        contentAlignment = Alignment.CenterStart
     ) {
-        LivingBotActivityRow(
-            agent = agent,
-            allAgents = allAgents,
-            gatewayUrl = gatewayUrl,
-            activeGroupMembers = activeGroupMembers,
-            expression = pacingOutput.expression,
-            semanticLabel = pacingOutput.semanticLabel,
-            elapsedMs = pacingOutput.elapsedMs,
-            isCovered = isCovered,
-            hapticsEnabled = hapticsEnabled
-        )
+        androidx.compose.animation.AnimatedVisibility(
+            visible = renderActivityIndicator,
+            enter = fadeIn(tween(180)),
+            exit = fadeOut(tween(140))
+        ) {
+            LivingBotActivityRow(
+                agent = agent,
+                allAgents = allAgents,
+                gatewayUrl = gatewayUrl,
+                activeGroupMembers = activeGroupMembers,
+                expression = pacingOutput.expression,
+                semanticLabel = pacingOutput.semanticLabel,
+                elapsedMs = pacingOutput.elapsedMs,
+                isCovered = isCovered,
+                hapticsEnabled = hapticsEnabled
+            )
+        }
     }
 }
 
@@ -2980,6 +3015,7 @@ fun ChatScreen(
                     true
                 }
                 is ChatLinkRoute.InAppOther -> {
+                    RokBotHaptics.tick(hostView)
                     NativeActivityLauncher.launchSettingsDeepLink(context, route.url) ||
                         currentParentInAppLinkHandler?.invoke(route.url) == true
                 }
@@ -3237,42 +3273,31 @@ fun ChatScreen(
                     ) { constraints ->
                         val looseConstraints = constraints.copy(minWidth = 0, minHeight = 0)
                         val dockPlaceables = subcompose("bottom_dock") {
-                            Column(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalAlignment = Alignment.CenterHorizontally
-                            ) {
-                                if (!isMultiSelect) {
-                                    ComposerFloatingOverlayHost(
-                                        state = composerFloatingOverlayState,
+                            if (!isMultiSelect) {
+                                Box(modifier = Modifier.fillMaxWidth()) {
+                                    Box(
                                         modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(horizontal = 12.dp)
-                                            .padding(bottom = 2.dp)
-                                    )
-                                    Box(modifier = Modifier.fillMaxWidth()) {
-                                        Box(
-                                            modifier = Modifier
-                                                .matchParentSize()
-                                                .background(
-                                                    Brush.verticalGradient(
-                                                        colorStops = arrayOf(
-                                                            0.0f to Color.Transparent,
-                                                            0.18f to colors.bgPaper.copy(alpha = if (colors.isDark) 0.58f else 0.62f),
-                                                            0.46f to colors.bgPaper.copy(alpha = if (colors.isDark) 0.88f else 0.90f),
-                                                            0.74f to colors.bgPaper.copy(alpha = if (colors.isDark) 0.97f else 0.98f),
-                                                            1.0f to colors.bgPaper
-                                                        )
+                                            .matchParentSize()
+                                            .background(
+                                                Brush.verticalGradient(
+                                                    colorStops = arrayOf(
+                                                        0.0f to Color.Transparent,
+                                                        0.18f to colors.bgPaper.copy(alpha = if (colors.isDark) 0.58f else 0.62f),
+                                                        0.46f to colors.bgPaper.copy(alpha = if (colors.isDark) 0.88f else 0.90f),
+                                                        0.74f to colors.bgPaper.copy(alpha = if (colors.isDark) 0.97f else 0.98f),
+                                                        1.0f to colors.bgPaper
                                                     )
                                                 )
-                                        )
-                                        Column(modifier = Modifier.fillMaxWidth()) {
-                                            PluginSlotHost(
-                                                slotName = "chat.composer.actions",
-                                                repository = repository,
-                                                agentId = agentId,
-                                                onInsertText = ::insertTextIntoComposer
                                             )
-                                            ComposerBar(
+                                    )
+                                    Column(modifier = Modifier.fillMaxWidth()) {
+                                        PluginSlotHost(
+                                            slotName = "chat.composer.actions",
+                                            repository = repository,
+                                            agentId = agentId,
+                                            onInsertText = ::insertTextIntoComposer
+                                        )
+                                        ComposerBar(
                                             agent = agent,
                                             allAgents = homeState.agents,
                                             gatewayUrl = gatewayUrl,
@@ -3507,10 +3532,22 @@ fun ChatScreen(
                                             imePaddingEnabled = !showFindBar,
                                             hasHistory = chatState.entries.isNotEmpty(),
                                             conversationTurnKey = "$lastEntryId|${quoteState?.entryId.orEmpty()}"
-                                            )
-                                        }
+                                        )
                                     }
                                 }
+                            }
+                        }.map { it.measure(looseConstraints) }
+
+                        // Floating suggestions / mention / emoji overlay measured separately from bottom_dock
+                        // so showing or hiding suggestions never alters measuredDockHeightPx or shifts LazyColumn.
+                        val floatingOverlayPlaceables = subcompose("floating_overlay") {
+                            if (!isMultiSelect) {
+                                ComposerFloatingOverlayHost(
+                                    state = composerFloatingOverlayState,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp)
+                                )
                             }
                         }.map { it.measure(looseConstraints) }
 
@@ -3675,6 +3712,7 @@ fun ChatScreen(
                                                 activeToolName = activeToolName,
                                                 isMultiSelect = isMultiSelect,
                                                 isCovered = isActivityCovered,
+                                                suppressForFloatingOverlay = composerFloatingOverlayState.hasVisibleOverlay,
                                                 hapticsEnabled = homeState.hapticsEnabled,
                                                 onVisibilityChange = { vis ->
                                                     hasBottomActivityIndicator = vis
@@ -4260,7 +4298,16 @@ fun ChatScreen(
                                 }
 
                                 // Floating jump-to-bottom FAB kept outside bottom_dock so showing/hiding
-                                // never changes LazyColumn contentPadding or triggers scroll jank.
+                                // never changes LazyColumn contentPadding or triggers scroll jank; lifts
+                                // smoothly above the floating suggestions strip when visible.
+                                val jumpFabBottomPad by animateDpAsState(
+                                    targetValue = ChatTranscriptLayoutRules.computeJumpFabBottomPaddingDp(
+                                        measuredDockHeightDp = measuredDockHeightDp.value,
+                                        hasFloatingOverlay = composerFloatingOverlayState.hasVisibleOverlay
+                                    ).dp,
+                                    animationSpec = tween(170),
+                                    label = "jump_fab_bottom_pad"
+                                )
                                 ChatJumpToBottomFab(
                                     listState = listState,
                                     jumpThresholdPx = jumpThresholdPx,
@@ -4282,7 +4329,7 @@ fun ChatScreen(
                                     },
                                     modifier = Modifier
                                         .align(Alignment.BottomCenter)
-                                        .padding(bottom = measuredDockHeightDp + 6.dp)
+                                        .padding(bottom = jumpFabBottomPad)
                                         .zIndex(2f)
                                 )
                             }
@@ -4293,6 +4340,12 @@ fun ChatScreen(
                             overlayPlaceables.forEach { it.placeRelative(0, 0) }
                             dockPlaceables.forEach { placeable ->
                                 placeable.placeRelative(0, constraints.maxHeight - placeable.height)
+                            }
+                            floatingOverlayPlaceables.forEach { placeable ->
+                                placeable.placeRelative(
+                                    0,
+                                    (constraints.maxHeight - measuredDockHeightPx - placeable.height).coerceAtLeast(0)
+                                )
                             }
                         }
                     }
@@ -5985,7 +6038,7 @@ private fun LivingBotActivityRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(top = 4.dp, bottom = 2.dp),
+            .padding(top = 6.dp, bottom = 2.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Box(
@@ -7602,7 +7655,7 @@ private fun extractCanvasIdFromLink(rawUrl: String): String? {
     val trimmed = rawUrl.trim()
     val patterns = listOf(
         Regex("^canvas://([^/?#\\s]+)", RegexOption.IGNORE_CASE),
-        Regex("^(?:rokbot|rokbot)://(?:app/v\\d+/)?canvas/([^/?#\\s]+)", RegexOption.IGNORE_CASE),
+        Regex("^(?:rokbot|rokbot-local|grokbot|sand)://(?:app/v\\d+/)?canvas/([^/?#\\s]+)", RegexOption.IGNORE_CASE),
         Regex("/canvas/app/([^/?#\\s]+)", RegexOption.IGNORE_CASE)
     )
     for (p in patterns) {

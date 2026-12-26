@@ -589,6 +589,9 @@ export class RpcRouter {
           const rec = this.deps.db.canUserAccessAgent(auth.user.id, auth.user.role, id);
           if (rec) accessible.push(id);
         }
+        for (const id of accessible) {
+          this.deps.kernel.interruptAgentRun(id);
+        }
         const deletedIds = this.deps.db.deleteAgents(accessible);
         for (const id of deletedIds) {
           this.deps.kernel.forgetOnboarding(id);

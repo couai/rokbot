@@ -20,17 +20,48 @@ RokBot 内置插件引擎与插件市场，支持扩展工具、实时事件桥�
 - **不执行服务端第三方代码**：`host` 不在服务器端动态 `import()` 第三方插件 JS；需要本机执行的扩展（如 `agy-remote` 桌面控制面板）在桌面端插件宿主机中运行。
 - 卸载时自动删除对应的 `<dataDir>/plugins/<id>/` 目录。
 
+## 插件深链接声明（热插拔 `deepLinks`）
+
+插件可在清单（`manifest.deepLinks` 或 `manifest.ui.deepLinks`，均为可选向后兼容字段）中声明自己接管的相对路径前缀，供各端（Android / Web / Desktop）在聊天消息中自动富文本渲染并完成 App 内跳转，无需在客户端硬编码插件 ID：
+
+```json
+{
+  "id": "my-plugin",
+  "deepLinks": [
+    {
+      "pathPrefix": "/plugins/my-plugin",
+      "openMode": "workbench",
+      "workbenchTabId": "my-plugin",
+      "title": { "zh": "我的插件", "en": "My Plugin" },
+      "icon": "monitor"
+    }
+  ]
+}
+```
+
+- **字段说明**：
+  - `pathPrefix`（必填）：插件声明的 Host 相对路径前缀（会自动去除末尾 `/`），**必须严格位于插件自身命名空间内**：`/plugins/<id>[/...]`、`/plugin-ui/<id>[/...]` 或 `/local/plugins/<id>/ui[/...]`，拒绝 `..`、`//`、反斜杠与查询串，防止插件劫持宿主或其他插件路由。
+  - `openMode`（可选）：`'workbench'`（Web/桌面端打开工作台标签页，移动端打开应用内插件面板）或 `'panel'`（打开应用内插件 Web 面板/抽屉）。省略时若配置了 `workbenchTabId` 或插件包含匹配的工作台标签页则默认 `'workbench'`，否则 `'panel'`。
+  - `workbenchTabId`（可选）：工作台标签页 ID。
+  - `title` / `icon`（可选）：应用内面板标题（`{ zh, en }`）与图标提示，默认回退至插件名称与图标。
+- **向后兼容推导**：未显式声明 `deepLinks` 的存量插件，Host 的 `GET /local/plugins/runtime` 会根据已启用插件的 `ui.workbenchTabs[].entryUrl`、`proxy.mount` 以及 `hasUi`（`/plugin-ui/<id>`）自动推导出 `deepLinks` 列表；若客户端连接尚未返回 `deepLinks` 字段的旧版 Host，客户端也会基于 `workbenchTabs` 与 `plugins` 自动推导。
+- **热插拔与优雅降级**：
+  - `GET /local/plugins/runtime` 仅下发**当前已启用插件**的 `deepLinks`。
+  - 启用/安装插件后，聊天中的 `[标题](/plugins/<id>/...)`（保留子路径如 `/c/<id>` 与查询参数如 `?project=<id>`）会立即富文本化为可点击链接并在 App 内打开对应插件页，自动申请 `ui-ticket` 鉴权。
+  - 停用/卸载插件后，客户端刷新插件运行时配置，对应链接立即优雅降级为不可点击的普通文本（不再显示原始 Markdown 语法，也不会触发失效跳转）。
+
 ## 编写自定义插件
 
 每个插件包含清单文件与入口模块，通过插件市场或第三方注册表安装：
 
 1. 定义 `id`、`name`（`zh`/`en`）、`description`、`version`、`category`、`hasUi` 与 `platforms`。
 2. 暴露 `tools`（供 Bot 调用的工具 Schema）、`call(request)` 与 `handleCommand(command, args)`。
-3. 如提供界面，可随包携带静态前端资源，由 Host 统一代理与鉴权。
+3. 如提供界面，可随包携带静态前端资源，由 Host 统一代理与鉴权，并可选在 `deepLinks` 中声明支持的相对深链接前缀。
 
 ## 相关接口
 
 - `GET /local/plugins` — 列出已安装插件及运行状态
+- `GET /local/plugins/runtime` — 获取当前已启用插件的运行时槽位、工作台标签页、深链接规则（`deepLinks`）、斜杠命令与工具
 - `GET /local/plugins/marketplace` — 搜索插件市场
 - `POST /local/plugins/ui-ticket` — 申请插件 WebUI 一次性票据
 - `POST /local/plugins/marketplace/toggle` — 启用/禁用插件

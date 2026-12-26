@@ -375,7 +375,11 @@ class ChatRepository(
         val coldAgents = coldRoster?.agents.orEmpty().map { ag ->
             val persisted = ChatReadStateStore.get(context, initialHostId, ag.id)
             val serverKnowsRead = ag.lastViewedAt >= (ag.lastMessageAt ?: 0L)
-            if (!serverKnowsRead && persisted.unreadCount > 0 && ag.unreadCount == 0 && !ag.hasUnread) {
+            val suppressLocalUnread = ag.isRunning ||
+                ag.isComposingMessage ||
+                ag.lastMessageAuthorId == "user" ||
+                ag.lastMessagePreviewSource == "user"
+            if (!serverKnowsRead && !suppressLocalUnread && persisted.unreadCount > 0 && ag.unreadCount == 0 && !ag.hasUnread) {
                 ag.copy(hasUnread = true, unreadCount = persisted.unreadCount)
             } else {
                 ag
@@ -4379,12 +4383,18 @@ class ChatRepository(
                     }
                     is HostEvent.AgentsReplaced -> {
                         val cleaned = ev.agents.map {
-                            sanitizeAgentReadState(
+                            val sanitized = sanitizeAgentReadState(
                                 ag = it,
                                 activeId = activeAgentId,
                                 explicitUnread = explicitlyUnreadAgents,
                                 watermarks = localReadWatermarks
                             )
+                            if (!sanitized.hasUnread && sanitized.unreadCount == 0 && sanitized.id !in explicitlyUnreadAgents) {
+                                ChatReadStateStore.update(context, currentHostId, sanitized.id) { pos ->
+                                    if (pos.unreadCount != 0) pos.copy(unreadCount = 0) else pos
+                                }
+                            }
+                            sanitized
                         }
                         _homeState.update { it.copy(agents = cleaned, isOffline = false, isStaleSnapshot = false) }
                         scheduleHomeSnapshotSave()
@@ -4412,6 +4422,11 @@ class ChatRepository(
                             explicitUnread = explicitlyUnreadAgents,
                             watermarks = localReadWatermarks
                         )
+                        if (!sanitized.hasUnread && sanitized.unreadCount == 0 && sanitized.id !in explicitlyUnreadAgents) {
+                            ChatReadStateStore.update(context, currentHostId, sanitized.id) { pos ->
+                                if (pos.unreadCount != 0) pos.copy(unreadCount = 0) else pos
+                            }
+                        }
                         _homeState.update { st ->
                             val idx = st.agents.indexOfFirst { it.id == sanitized.id }
                             val updated = if (idx >= 0) {
@@ -4453,6 +4468,7 @@ class ChatRepository(
                                 }
                             }
                             if (!ev.entry.id.startsWith("local-") && ev.agentId !in explicitlyUnreadAgents) {
+                                val isUnreadTrigger = isUnreadTriggeringTranscriptEntry(ev.entry)
                                 val wm = maxOf(System.currentTimeMillis(), ev.entry.effectiveTimestampMs, localReadWatermarks[ev.agentId] ?: 0L)
                                 localReadWatermarks[ev.agentId] = wm
                                 val existingAgent = _homeState.value.agents.find { it.id == ev.agentId }
@@ -4469,18 +4485,24 @@ class ChatRepository(
                                         )
                                     }
                                 }
-                                syncMarkReadToHost(ev.agentId)
+                                if (hadUnread || isUnreadTrigger) {
+                                    syncMarkReadToHost(ev.agentId)
+                                }
                             }
                         } else if (!ev.entry.id.startsWith("local-")) {
+                            val existingTail = agentTranscriptCache[ev.agentId].orEmpty()
+                            val existingTailIds = existingTail.mapTo(HashSet(existingTail.size)) { it.id }
                             val updatedTail = upsertCachedTranscriptEntry(
-                                existing = agentTranscriptCache[ev.agentId].orEmpty(),
+                                existing = existingTail,
                                 entry = ev.entry,
                                 maxEntries = 80
                             )
                             agentTranscriptCache[ev.agentId] = updatedTail
                             agentNormalizedCache.remove(ev.agentId)
                             scheduleBackgroundTailPersist(ev.agentId, updatedTail)
-                            if (ev.entry.role != "user") {
+                            val currentAgent = _homeState.value.agents.find { it.id == ev.agentId }
+                            val watermark = localReadWatermarks[ev.agentId] ?: 0L
+                            if (shouldMarkBackgroundTranscriptEntryUnread(ev.entry, existingTailIds, currentAgent, watermark)) {
                                 val updatedPos = ChatReadStateStore.update(context, currentHostId, ev.agentId) { pos ->
                                     pos.copy(unreadCount = pos.unreadCount + 1)
                                 }
@@ -4488,7 +4510,12 @@ class ChatRepository(
                                     st.copy(
                                         agents = st.agents.map { ag ->
                                             if (ag.id == ev.agentId) {
-                                                ag.copy(hasUnread = true, unreadCount = maxOf(ag.unreadCount, updatedPos.unreadCount))
+                                                ag.copy(
+                                                    hasUnread = true,
+                                                    unreadCount = maxOf(ag.unreadCount, updatedPos.unreadCount),
+                                                    lastMessageAt = maxOf(ag.lastMessageAt ?: 0L, ev.entry.effectiveTimestampMs).takeIf { it > 0L } ?: ag.lastMessageAt,
+                                                    lastMessageId = ev.entry.id.ifBlank { ag.lastMessageId }
+                                                )
                                             } else ag
                                         }
                                     )
@@ -4980,4 +5007,49 @@ internal fun sanitizeAgentReadState(
         )
     }
     return ag
+}
+
+private val UNREAD_OFF_CHAT_CHANNEL_PREFIXES = listOf("voice:", "meeting:", "meeting-request:")
+
+private fun isUnreadOffChatChannel(channel: String?): Boolean {
+    if (channel.isNullOrBlank()) return false
+    return channel == "voice" || UNREAD_OFF_CHAT_CHANNEL_PREFIXES.any { channel.startsWith(it) }
+}
+
+internal fun isUnreadTriggeringTranscriptEntry(entry: TranscriptEntry): Boolean {
+    if (entry.id.startsWith("local-")) return false
+    if (entry.branched == true) return false
+    if (entry.kind == "user-attachment") return false
+    return when (entry.kind) {
+        "message" -> {
+            if (entry.role == "user" || entry.role == "system") return false
+            if (entry.toAgent != null) return false
+            !isUnreadOffChatChannel(entry.channel)
+        }
+        "send-message" -> {
+            val msgType = runCatching { entry.message?.get("type")?.jsonPrimitive?.contentOrNull }.getOrNull()
+            val msgChannel = runCatching { entry.message?.get("channel")?.jsonPrimitive?.contentOrNull }.getOrNull()
+                ?: entry.channel
+            if (msgType != "voice-call-receipt" && isUnreadOffChatChannel(msgChannel)) return false
+            true
+        }
+        "agent-message", "voice-call-receipt", "approval", "form", "render-card" -> true
+        else -> false
+    }
+}
+
+internal fun shouldMarkBackgroundTranscriptEntryUnread(
+    entry: TranscriptEntry,
+    existingTailIds: Set<String>,
+    agent: AgentSummary?,
+    readWatermarkMs: Long
+): Boolean {
+    if (!isUnreadTriggeringTranscriptEntry(entry)) return false
+    if (entry.id.isNotBlank() && entry.id in existingTailIds) return false
+    if (agent != null && entry.id.isNotBlank() && entry.id == agent.lastMessageId) return false
+    val effectiveWatermark = maxOf(readWatermarkMs, agent?.lastViewedAt ?: 0L)
+    if (effectiveWatermark > 0L && entry.effectiveTimestampMs > 0L && entry.effectiveTimestampMs <= effectiveWatermark) {
+        return false
+    }
+    return true
 }

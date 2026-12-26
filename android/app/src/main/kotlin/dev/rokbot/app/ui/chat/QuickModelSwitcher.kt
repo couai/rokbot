@@ -92,7 +92,7 @@ import dev.rokbot.app.data.model.SetBotModelRouteResponse
 import dev.rokbot.app.ui.components.SquircleSheetShape
 import dev.rokbot.app.ui.components.holdBackSwipeWhileDragging
 import dev.rokbot.app.ui.components.rememberRokBotHaptics
-import dev.rokbot.app.ui.connectors.ConnectorBrandTile
+import dev.rokbot.app.ui.connectors.ModelBrandIcon
 import dev.rokbot.app.ui.connectors.resolveModelBrandKey
 import dev.rokbot.app.ui.connectors.resolveProfileBrandKey
 import dev.rokbot.app.ui.theme.LocalIsChinese
@@ -144,6 +144,18 @@ object ModelFavoritesStore {
 }
 
 fun favoriteModelKey(providerId: String, model: String): String = "$providerId::$model"
+
+fun isProviderGroupExpanded(
+    providerId: String,
+    expandedProviderIds: Set<String>,
+    scope: String,
+    searchQuery: String
+): Boolean {
+    if (searchQuery.trim().isNotEmpty()) return true
+    if (scope == "fav") return true
+    if (scope != "all" && scope == providerId) return true
+    return providerId in expandedProviderIds
+}
 
 fun formatShortContextWindow(tokens: Int?): String? {
     val n = tokens ?: return null
@@ -443,15 +455,15 @@ fun QuickModelTriggerChip(
                         color = colors.textPrimary
                     )
                 } else if (!state.isGroup && state.activeProfile != null) {
-                    ConnectorBrandTile(
-                        id = resolveProfileBrandKey(
+                    ModelBrandIcon(
+                        brandKey = resolveProfileBrandKey(
                             model = state.activeProfile.model,
                             profileName = state.activeProfile.name,
                             providerName = state.activeProfile.providerName
                         ),
-                        name = state.activeProfile.name.ifBlank { state.activeProfile.model },
+                        fallbackLabel = state.activeProfile.name.ifBlank { state.activeProfile.model },
                         size = 15.dp,
-                        compactNeutral = true
+                        framed = false
                     )
                 } else {
                     Icon(
@@ -854,11 +866,12 @@ fun HostModelPickerSheet(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            ConnectorBrandTile(
-                                id = resolveModelBrandKey(group.providerName, group.providerBaseUrl),
-                                name = group.providerName,
-                                size = 16.dp,
-                                compactNeutral = true
+                            ModelBrandIcon(
+                                brandKey = resolveModelBrandKey(group.providerName, group.providerBaseUrl),
+                                fallbackLabel = group.providerName,
+                                size = 22.dp,
+                                framed = true,
+                                isProviderFallback = true
                             )
                             Text(
                                 text = group.providerName,
@@ -899,16 +912,16 @@ fun HostModelPickerSheet(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            ConnectorBrandTile(
-                                id = resolveProfileBrandKey(
+                            ModelBrandIcon(
+                                brandKey = resolveProfileBrandKey(
                                     model = prof.model,
                                     profileName = prof.name,
                                     providerName = group.providerName,
                                     providerBaseUrl = group.providerBaseUrl
                                 ),
-                                name = disp,
-                                size = 22.dp,
-                                compactNeutral = true
+                                fallbackLabel = disp,
+                                size = 28.dp,
+                                framed = true
                             )
                             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
                                 Row(
@@ -1023,16 +1036,16 @@ fun HostModelPickerSheet(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            ConnectorBrandTile(
-                                id = resolveProfileBrandKey(
+                            ModelBrandIcon(
+                                brandKey = resolveProfileBrandKey(
                                     model = m.id,
                                     profileName = disp,
                                     providerName = group.providerName,
                                     providerBaseUrl = group.providerBaseUrl
                                 ),
-                                name = disp,
-                                size = 22.dp,
-                                compactNeutral = true
+                                fallbackLabel = disp,
+                                size = 28.dp,
+                                framed = true
                             )
                             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
                                 Row(
@@ -1280,11 +1293,12 @@ fun HostModelPickerSheet(
                             }
                             railProviders.forEach { (pid, pName, pBaseUrl) ->
                                 ScopeIconButton(selected = activeScope == pid, onClick = { activeScope = pid }) {
-                                    ConnectorBrandTile(
-                                        id = resolveModelBrandKey(pName, pBaseUrl),
-                                        name = pName,
-                                        size = 19.dp,
-                                        compactNeutral = true
+                                    ModelBrandIcon(
+                                        brandKey = resolveModelBrandKey(pName, pBaseUrl),
+                                        fallbackLabel = pName,
+                                        size = 18.dp,
+                                        framed = false,
+                                        isProviderFallback = true
                                     )
                                 }
                             }
@@ -1320,14 +1334,15 @@ fun HostModelPickerSheet(
                             railProviders.forEach { (pid, pName, pBaseUrl) ->
                                 ScopeIconButton(
                                     selected = activeScope == pid,
-                                    label = if (activeScope == pid) pName else null,
+                                    label = pName,
                                     onClick = { activeScope = pid }
                                 ) {
-                                    ConnectorBrandTile(
-                                        id = resolveModelBrandKey(pName, pBaseUrl),
-                                        name = pName,
-                                        size = 18.dp,
-                                        compactNeutral = true
+                                    ModelBrandIcon(
+                                        brandKey = resolveModelBrandKey(pName, pBaseUrl),
+                                        fallbackLabel = pName,
+                                        size = 15.dp,
+                                        framed = false,
+                                        isProviderFallback = true
                                     )
                                 }
                             }

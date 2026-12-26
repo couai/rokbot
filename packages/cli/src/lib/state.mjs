@@ -210,6 +210,7 @@ services:
       ROKBOT_BOX_DESKTOP_VNC_URL: http://box:6080
       ROKBOT_BOX_VNC_URL: http://box:6081
       ROKBOT_BOX_TOKEN: \${BOXD_TOKEN}
+      ROKBOT_DEMO_LLM: "0"
       ROKBOT_HOST_MEMORY_MOUNTS: "1"${tailcatPublicDir ? '\n      ROKBOT_TAILCAT_EXTERNAL_DIR: /tailcat-public' : ''}
     volumes:
 ${hostVolumes.join('\n')}

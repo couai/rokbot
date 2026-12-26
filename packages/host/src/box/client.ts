@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { BoxMode } from '@rokbot/protocol';
@@ -41,6 +42,37 @@ export type {
   UserBoxConfig,
 };
 export { BOX_QUOTA_PRESETS };
+
+const DOCKER_INTERNAL_BOX_HOSTS = new Set(['box', 'rokbot-box']);
+
+export function isDockerInternalBoxUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    return DOCKER_INTERNAL_BOX_HOSTS.has(parsed.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+export function resolveStoredOrEnvBoxUrl(
+  storedVal: unknown,
+  optVal: unknown,
+  envVal: unknown,
+  runningInDocker = fs.existsSync('/.dockerenv'),
+): string {
+  const nonEmpty = (v: unknown): string | undefined =>
+    typeof v === 'string' && v.trim() !== '' ? v.trim() : undefined;
+  const stored = nonEmpty(storedVal);
+  const opt = nonEmpty(optVal);
+  const env = nonEmpty(envVal);
+  if (!runningInDocker && stored && isDockerInternalBoxUrl(stored)) {
+    const reachableFallback =
+      (opt && !isDockerInternalBoxUrl(opt) ? opt : undefined) ??
+      (env && !isDockerInternalBoxUrl(env) ? env : undefined);
+    if (reachableFallback) return reachableFallback;
+  }
+  return stored ?? opt ?? env ?? '';
+}
 
 export interface BoxRuntimeConfig {
   mode: BoxMode;
@@ -625,30 +657,24 @@ export class BoxManager {
       typeof v === 'string' && v.trim() !== '' ? v.trim() : undefined;
     const nonEmptyToken = (v: unknown): string | undefined =>
       typeof v === 'string' && v.trim() !== '' ? v : undefined;
+    const runningInDocker = fs.existsSync('/.dockerenv');
+    const resolveUrl = (storedVal: unknown, optVal: unknown, envVal: unknown): string =>
+      resolveStoredOrEnvBoxUrl(storedVal, optVal, envVal, runningInDocker);
 
     return {
       mode,
-      remoteExecUrl:
-        nonEmptyUrl(stored.remoteExecUrl) ??
-        nonEmptyUrl(this.opts.defaultExecUrl) ??
-        nonEmptyUrl(process.env.ROKBOT_BOX_EXEC_URL) ??
-        '',
-      remoteWindowUrl:
-        nonEmptyUrl(stored.remoteWindowUrl) ??
-        nonEmptyUrl(this.opts.defaultWindowUrl) ??
-        nonEmptyUrl(process.env.ROKBOT_BOX_WINDOW_URL) ??
-        '',
-      remoteVncUrl:
-        nonEmptyUrl(stored.remoteVncUrl) ??
-        nonEmptyUrl(this.opts.defaultVncUrl) ??
-        nonEmptyUrl(process.env.ROKBOT_BOX_VNC_URL) ??
-        nonEmptyUrl(process.env.ROKBOT_BOX_NOVNC_URL) ??
-        '',
-      remoteDesktopVncUrl:
-        nonEmptyUrl(stored.remoteDesktopVncUrl) ??
-        nonEmptyUrl(this.opts.defaultDesktopVncUrl) ??
-        nonEmptyUrl(process.env.ROKBOT_BOX_DESKTOP_VNC_URL) ??
-        '',
+      remoteExecUrl: resolveUrl(stored.remoteExecUrl, this.opts.defaultExecUrl, process.env.ROKBOT_BOX_EXEC_URL),
+      remoteWindowUrl: resolveUrl(stored.remoteWindowUrl, this.opts.defaultWindowUrl, process.env.ROKBOT_BOX_WINDOW_URL),
+      remoteVncUrl: resolveUrl(
+        stored.remoteVncUrl,
+        this.opts.defaultVncUrl,
+        nonEmptyUrl(process.env.ROKBOT_BOX_VNC_URL) ?? process.env.ROKBOT_BOX_NOVNC_URL,
+      ),
+      remoteDesktopVncUrl: resolveUrl(
+        stored.remoteDesktopVncUrl,
+        this.opts.defaultDesktopVncUrl,
+        process.env.ROKBOT_BOX_DESKTOP_VNC_URL,
+      ),
       remoteToken:
         nonEmptyToken(stored.remoteToken) ??
         nonEmptyToken(this.opts.defaultBoxToken) ??
@@ -819,6 +845,50 @@ export class BoxManager {
         synth.isDefault = !hasAnyDefault;
         state.boxes = [synth, ...state.boxes];
       }
+    }
+    if (!fs.existsSync('/.dockerenv')) {
+      state.boxes = state.boxes.map((b) => {
+        if (b.id !== 'local' || !b.builtin || !b.endpoint?.execUrl || !isDockerInternalBoxUrl(b.endpoint.execUrl)) {
+          return b;
+        }
+        const nextExec = resolveStoredOrEnvBoxUrl(
+          b.endpoint.execUrl,
+          cfg.remoteExecUrl,
+          process.env.ROKBOT_BOX_EXEC_URL,
+          false,
+        );
+        if (!nextExec || nextExec === b.endpoint.execUrl) return b;
+        const nextWindow = resolveStoredOrEnvBoxUrl(
+          b.endpoint.windowUrl,
+          cfg.remoteWindowUrl,
+          process.env.ROKBOT_BOX_WINDOW_URL,
+          false,
+        );
+        const nextVnc = resolveStoredOrEnvBoxUrl(
+          b.endpoint.vncUrl,
+          cfg.remoteVncUrl,
+          process.env.ROKBOT_BOX_VNC_URL ?? process.env.ROKBOT_BOX_NOVNC_URL,
+          false,
+        );
+        const nextDesktopVnc = resolveStoredOrEnvBoxUrl(
+          b.endpoint.desktopVncUrl,
+          cfg.remoteDesktopVncUrl,
+          process.env.ROKBOT_BOX_DESKTOP_VNC_URL,
+          false,
+        );
+        return {
+          ...b,
+          kind: isLocalHostUrl(nextExec) ? 'local' : b.kind,
+          endpoint: {
+            ...b.endpoint,
+            execUrl: nextExec,
+            ...(nextWindow ? { windowUrl: nextWindow } : {}),
+            ...(nextVnc ? { vncUrl: nextVnc } : {}),
+            ...(nextDesktopVnc ? { desktopVncUrl: nextDesktopVnc } : {}),
+            privateNetwork: isLocalHostUrl(nextExec),
+          },
+        };
+      });
     }
     // Ensure at most one enabled box is marked default (or first enabled if none marked)
     const enabledBoxes = state.boxes.filter((b) => b.enabled !== false);

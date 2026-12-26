@@ -24,7 +24,14 @@ import {
 import { parseRokBotInAppUri, type AgentSummary } from '@rokbot/protocol';
 import { bi } from '@/lib/i18n';
 import { dispatchRokBotOAuthCallbackUrl } from '@/lib/oauth-flow';
-import { openPluginDeepLink } from '@/lib/plugin-deeplink';
+import {
+  buildActivePluginDeepLinkRules,
+  isPluginScopedLink,
+  matchActivePluginDeepLink,
+  openPluginDeepLink,
+  type ActivePluginDeepLinkRule,
+} from '@/lib/plugin-deeplink';
+import { usePluginRuntime } from '@/components/plugins/PluginSlotRenderer';
 import { resolveEffectiveTheme } from '@/lib/theme';
 import { useRosterStore } from '@/stores/roster-store';
 import { useSessionStore } from '@/stores/session-store';
@@ -1084,7 +1091,11 @@ const MarkdownLinkContextMenu: React.FC<{
   return typeof document !== 'undefined' ? createPortal(node, document.body) : node;
 };
 
-export function routeInAppDeepLink(rawHref: string, label?: string): boolean {
+export function routeInAppDeepLink(
+  rawHref: string,
+  label?: string,
+  activePluginRules?: ActivePluginDeepLinkRule[],
+): boolean {
   const trimmed = rawHref.trim();
   const skillRef = parseSkillLinkHref(trimmed);
   if (skillRef) {
@@ -1120,6 +1131,27 @@ export function routeInAppDeepLink(rawHref: string, label?: string): boolean {
       }),
     );
     return true;
+  }
+  if (isPluginScopedLink(trimmed)) {
+    const matched = activePluginRules ? matchActivePluginDeepLink(trimmed, activePluginRules) : null;
+    if (matched) {
+      openPluginDeepLink(matched.parsed, matched.rule);
+      return true;
+    }
+    return false;
+  }
+  if (trimmed.startsWith('/') && !trimmed.startsWith('//') && !trimmed.includes('\\')) {
+    const base = (
+      useSessionStore.getState().activeAccount?.gatewayUrl ||
+      (typeof window !== 'undefined' && /^https?:$/i.test(window.location.protocol)
+        ? window.location.origin
+        : '')
+    ).replace(/\/+$/, '');
+    if (base && typeof window !== 'undefined') {
+      window.open(`${base}${trimmed}`, '_blank', 'noopener,noreferrer');
+      return true;
+    }
+    return false;
   }
   if (dispatchRokBotOAuthCallbackUrl(rawHref)) {
     return true;
@@ -1191,6 +1223,7 @@ export function routeInAppDeepLink(rawHref: string, label?: string): boolean {
       pluginId: parsed.pluginId,
       tabId: parsed.tabId,
       conversationId: parsed.conversationId,
+      projectId: parsed.query?.project?.trim() || undefined,
       machineId: parsed.machineId,
       query: parsed.query ?? {},
     });
@@ -1767,6 +1800,7 @@ const WebLinkWithHoverCard: React.FC<{
 const MarkdownBlockRenderer: React.FC<{
   markdown: string;
   agents: AgentSummary[];
+  activePluginRules: ActivePluginDeepLinkRule[];
   hq: string;
   streaming: boolean;
   onReplyCode?: (snippet: string, language: string) => void;
@@ -1775,7 +1809,7 @@ const MarkdownBlockRenderer: React.FC<{
     label: string,
     kind: LinkContextMenuState['kind'],
   ) => Record<string, unknown>;
-}> = React.memo(({ markdown, agents, hq, streaming, onReplyCode, buildLinkMenuHandlers }) => {
+}> = React.memo(({ markdown, agents, activePluginRules, hq, streaming, onReplyCode, buildLinkMenuHandlers }) => {
   const components = useMemo(
     () => ({
       h1: ({ children }: { children?: React.ReactNode }) => <h1>{transformInlineNode(children, agents, hq, streaming)}</h1>,
@@ -1909,11 +1943,40 @@ const MarkdownBlockRenderer: React.FC<{
             </a>
           );
         }
+        if (isPluginScopedLink(trimmed)) {
+          const matchedPlugin = matchActivePluginDeepLink(trimmed, activePluginRules);
+          if (!matchedPlugin) {
+            return (
+              <span
+                data-testid="plugin-link-inactive"
+                className="text-[var(--rok-text-secondary)]"
+              >
+                {hq ? transformInlineNode(children, [], hq) : children}
+              </span>
+            );
+          }
+          return (
+            <a
+              href={trimmed}
+              data-testid="inapp-deep-link"
+              data-plugin-id={matchedPlugin.rule.pluginId}
+              onClick={(e) => {
+                e.preventDefault();
+                openPluginDeepLink(matchedPlugin.parsed, matchedPlugin.rule);
+              }}
+              {...buildLinkMenuHandlers(trimmed, linkLabel, 'inapp')}
+              className="underline decoration-current/45 underline-offset-[3px] hover:decoration-current active:opacity-60 cursor-pointer"
+            >
+              {hq ? transformInlineNode(children, [], hq) : children}
+            </a>
+          );
+        }
         const isInApp =
           /^(?:rokbot|rokbot-local|grokbot|sand|canvas):\/\//i.test(trimmed) ||
           /^(?:mailto|tel):/i.test(trimmed) ||
           /\/canvas\/app\/[A-Za-z0-9][A-Za-z0-9_-]{2,63}/i.test(trimmed) ||
-          /^#?cnv-[A-Za-z0-9_-]{2,64}$/i.exec(trimmed) !== null;
+          /^#?cnv-[A-Za-z0-9_-]{2,64}$/i.exec(trimmed) !== null ||
+          /^\/(?!\/)/.test(trimmed);
         if (isInApp) {
           const parsedLink = parseRokBotInAppUri(trimmed);
           const linkedBot =
@@ -1957,7 +2020,7 @@ const MarkdownBlockRenderer: React.FC<{
                   ? undefined
                   : (e) => {
                       e.preventDefault();
-                      routeInAppDeepLink(trimmed, linkLabel);
+                      routeInAppDeepLink(trimmed, linkLabel, activePluginRules);
                     }
               }
               {...buildLinkMenuHandlers(trimmed, linkLabel, 'inapp')}
@@ -1980,7 +2043,7 @@ const MarkdownBlockRenderer: React.FC<{
         );
       },
     }),
-    [agents, hq, streaming, onReplyCode, buildLinkMenuHandlers],
+    [agents, activePluginRules, hq, streaming, onReplyCode, buildLinkMenuHandlers],
   );
 
   return (
@@ -1995,6 +2058,8 @@ const MarkdownBlockRenderer: React.FC<{
   );
 });
 MarkdownBlockRenderer.displayName = 'MarkdownBlockRenderer';
+
+const EMPTY_PLUGIN_DEEP_LINK_RULES: ActivePluginDeepLinkRule[] = [];
 
 const MarkdownContentInner: React.FC<{
   content: string;
@@ -2011,7 +2076,23 @@ const MarkdownContentInner: React.FC<{
       content.includes('sand://'),
     [content],
   );
+  const hasPluginScopedLink = useMemo(
+    () =>
+      content.includes('/plugins/') ||
+      content.includes('/plugin-ui/') ||
+      content.includes('/local/plugins/') ||
+      content.includes('://plugins/'),
+    [content],
+  );
   const agents = useRosterStore((s) => (needsAgents ? s.agents : EMPTY_AGENTS_MD));
+  const { runtime: pluginRuntime } = usePluginRuntime(undefined, { enabled: hasPluginScopedLink });
+  const activePluginRules = useMemo(
+    () =>
+      hasPluginScopedLink
+        ? buildActivePluginDeepLinkRules(pluginRuntime)
+        : EMPTY_PLUGIN_DEEP_LINK_RULES,
+    [hasPluginScopedLink, pluginRuntime],
+  );
   const { thinkingBlocks, body } = useMemo(
     () => extractThinkingBlocks(content, streaming),
     [content, streaming],
@@ -2071,15 +2152,18 @@ const MarkdownContentInner: React.FC<{
     [clearTouchLongPress],
   );
 
-  const openLinkFromMenu = useCallback((menu: LinkContextMenuState) => {
-    if (menu.kind === 'web') {
-      window.open(menu.href, '_blank', 'noopener,noreferrer');
-      return;
-    }
-    if (!routeInAppDeepLink(menu.href, menu.label)) {
-      window.open(menu.href, '_blank', 'noopener,noreferrer');
-    }
-  }, []);
+  const openLinkFromMenu = useCallback(
+    (menu: LinkContextMenuState) => {
+      if (menu.kind === 'web') {
+        window.open(menu.href, '_blank', 'noopener,noreferrer');
+        return;
+      }
+      if (!routeInAppDeepLink(menu.href, menu.label, activePluginRules)) {
+        window.open(menu.href, '_blank', 'noopener,noreferrer');
+      }
+    },
+    [activePluginRules],
+  );
 
   return (
     <div className="rok-prose">
@@ -2091,6 +2175,7 @@ const MarkdownContentInner: React.FC<{
           <MarkdownBlockRenderer
             markdown={splitBlocks[0]}
             agents={agents}
+            activePluginRules={activePluginRules}
             hq={hq}
             streaming={false}
             onReplyCode={onReplyCode}
@@ -2099,6 +2184,7 @@ const MarkdownContentInner: React.FC<{
           <MarkdownBlockRenderer
             markdown={splitBlocks[1]}
             agents={agents}
+            activePluginRules={activePluginRules}
             hq={hq}
             streaming={true}
             onReplyCode={onReplyCode}
@@ -2110,6 +2196,7 @@ const MarkdownContentInner: React.FC<{
           <MarkdownBlockRenderer
             markdown={normalized}
             agents={agents}
+            activePluginRules={activePluginRules}
             hq={hq}
             streaming={streaming}
             onReplyCode={onReplyCode}

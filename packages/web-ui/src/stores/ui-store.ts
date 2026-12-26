@@ -129,6 +129,10 @@ export interface AppUpdateNotice {
 export interface WorkbenchTabParams {
   machineId?: string;
   conversationId?: string;
+  projectId?: string;
+  subPath?: string;
+  query?: Record<string, string>;
+  navNonce?: number;
   prompt?: string;
   promptNonce?: number;
 }
@@ -386,10 +390,24 @@ export const useUiStore = create<UiState>((set, get) => ({
         ? s.mountedWorkbenchTabs
         : [...s.mountedWorkbenchTabs, tabId];
       const prevParams = s.workbenchParams[tabId] ?? {};
+      const hasNavUpdate =
+        params !== undefined &&
+        (params.conversationId !== undefined ||
+          params.projectId !== undefined ||
+          params.subPath !== undefined ||
+          params.query !== undefined);
       const nextParams: WorkbenchTabParams = {
         ...prevParams,
         ...(params?.machineId !== undefined ? { machineId: params.machineId } : {}),
-        ...(params?.conversationId !== undefined ? { conversationId: params.conversationId } : {}),
+        ...(params?.conversationId !== undefined
+          ? { conversationId: params.conversationId || undefined }
+          : {}),
+        ...(params?.projectId !== undefined
+          ? { projectId: params.projectId || undefined }
+          : {}),
+        ...(params?.subPath !== undefined ? { subPath: params.subPath || undefined } : {}),
+        ...(params?.query !== undefined ? { query: params.query } : {}),
+        ...(hasNavUpdate ? { navNonce: Date.now() } : {}),
         ...(params?.prompt !== undefined
           ? { prompt: params.prompt, promptNonce: Date.now() }
           : {}),

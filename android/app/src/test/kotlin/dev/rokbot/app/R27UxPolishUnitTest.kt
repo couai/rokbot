@@ -1,9 +1,15 @@
 package dev.rokbot.app
 
 import dev.rokbot.app.data.model.AgentSummary
+import dev.rokbot.app.data.model.EntryAgentRef
+import dev.rokbot.app.data.model.TranscriptEntry
 import dev.rokbot.app.data.repo.HomeGroupKey
 import dev.rokbot.app.data.repo.TranscriptNormalizer
+import dev.rokbot.app.data.repo.isUnreadTriggeringTranscriptEntry
 import dev.rokbot.app.data.repo.sanitizeAgentReadState
+import dev.rokbot.app.data.repo.shouldMarkBackgroundTranscriptEntryUnread
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import dev.rokbot.app.ui.chat.VoiceCallPhase
 import dev.rokbot.app.ui.chat.VoiceCallSessionController
 import dev.rokbot.app.ui.chat.formatVoiceCallReceiptLabel
@@ -190,5 +196,101 @@ class R27UxPolishUnitTest {
         assertFalse(shouldShowApprovalExpandLink("line1\nline2\nline3"))
         assertTrue(shouldShowApprovalExpandLink("line1\nline2\nline3\nline4"))
         assertTrue(shouldShowApprovalExpandLink("x".repeat(131)))
+    }
+
+    @Test
+    fun backgroundTranscriptUnreadFilter_ignoresInternalRunningEntriesAndDuplicates() {
+        val ignored = listOf(
+            TranscriptEntry(kind = "tool-call", id = "tc-1", timestampMs = 2_000L),
+            TranscriptEntry(kind = "tool-result", id = "tr-1", timestampMs = 2_000L),
+            TranscriptEntry(kind = "reasoning", id = "rs-1", timestampMs = 2_000L),
+            TranscriptEntry(kind = "turn-started", id = "ts-1", timestampMs = 2_000L),
+            TranscriptEntry(kind = "turn-ended", id = "te-1", timestampMs = 2_000L),
+            TranscriptEntry(kind = "context-compaction", id = "cc-1", timestampMs = 2_000L),
+            TranscriptEntry(kind = "user-attachment", id = "ua-1", timestampMs = 2_000L),
+            TranscriptEntry(kind = "message", id = "u-1", role = "user", content = "hi", timestampMs = 2_000L),
+            TranscriptEntry(kind = "message", id = "sys-1", role = "system", content = "note", timestampMs = 2_000L),
+            TranscriptEntry(kind = "message", id = "br-1", role = "assistant", branched = true, timestampMs = 2_000L),
+            TranscriptEntry(kind = "message", id = "vc-1", role = "assistant", channel = "voice:abc", timestampMs = 2_000L),
+            TranscriptEntry(
+                kind = "message",
+                id = "ib-1",
+                role = "assistant",
+                toAgent = EntryAgentRef(id = "bot-2", name = "Bot 2"),
+                timestampMs = 2_000L
+            ),
+            TranscriptEntry(
+                kind = "send-message",
+                id = "sm-voice",
+                message = buildJsonObject {
+                    put("type", "text")
+                    put("channel", "voice:call-1")
+                },
+                timestampMs = 2_000L
+            )
+        )
+        for (entry in ignored) {
+            assertFalse("Expected ignored: ${entry.id}", isUnreadTriggeringTranscriptEntry(entry))
+        }
+
+        val sendMessage = TranscriptEntry(
+            kind = "send-message",
+            id = "sm-new",
+            message = buildJsonObject { put("type", "text"); put("content", "done") },
+            timestampMs = 2_000L
+        )
+        val assistantMsg = TranscriptEntry(kind = "message", id = "am-new", role = "assistant", content = "hello", timestampMs = 2_000L)
+        assertTrue(isUnreadTriggeringTranscriptEntry(sendMessage))
+        assertTrue(isUnreadTriggeringTranscriptEntry(assistantMsg))
+
+        val agent = AgentSummary(id = "bot-a", name = "Bot A", lastMessageId = "sm-last", lastViewedAt = 1_500L)
+        assertFalse(shouldMarkBackgroundTranscriptEntryUnread(sendMessage, setOf("sm-new"), agent, 0L))
+        assertFalse(shouldMarkBackgroundTranscriptEntryUnread(sendMessage.copy(id = "sm-last"), emptySet(), agent, 0L))
+        assertFalse(shouldMarkBackgroundTranscriptEntryUnread(sendMessage.copy(timestampMs = 1_500L), emptySet(), agent, 0L))
+        assertFalse(shouldMarkBackgroundTranscriptEntryUnread(sendMessage.copy(timestampMs = 1_800L), emptySet(), agent, 1_900L))
+        assertTrue(shouldMarkBackgroundTranscriptEntryUnread(sendMessage, emptySet(), agent, 1_500L))
+    }
+
+    @Test
+    fun shouldShowUnreadDotAndClassifyGroup_suppressRunningAndPendingAndUserAuthored() {
+        val runningUnread = AgentSummary(id = "b1", name = "B1", isRunning = true, hasUnread = true, unreadCount = 2)
+        assertEquals(HomeGroupKey.RUNNING, TranscriptNormalizer.classifyGroup(runningUnread))
+        assertFalse(TranscriptNormalizer.shouldShowUnreadDot(runningUnread))
+
+        val pendingUnread = AgentSummary(
+            id = "b2",
+            name = "B2",
+            hasUnread = true,
+            unreadCount = 1,
+            pendingAction = dev.rokbot.app.data.model.PendingAction(kind = "question", since = 100L)
+        )
+        assertEquals(HomeGroupKey.PENDING, TranscriptNormalizer.classifyGroup(pendingUnread))
+        assertFalse(TranscriptNormalizer.shouldShowUnreadDot(pendingUnread))
+
+        val trueUnread = AgentSummary(id = "b3", name = "B3", hasUnread = true, unreadCount = 1)
+        assertEquals(HomeGroupKey.UNREAD, TranscriptNormalizer.classifyGroup(trueUnread))
+        assertTrue(TranscriptNormalizer.shouldShowUnreadDot(trueUnread))
+
+        val userLastByAuthor = AgentSummary(
+            id = "b4",
+            name = "B4",
+            lastMessageAt = 2_000L,
+            lastViewedAt = 1_000L,
+            lastMessageId = "u1",
+            lastMessageAuthorId = "user"
+        )
+        assertEquals(HomeGroupKey.READ, TranscriptNormalizer.classifyGroup(userLastByAuthor))
+        assertFalse(TranscriptNormalizer.shouldShowUnreadDot(userLastByAuthor))
+
+        val userLastBySource = AgentSummary(
+            id = "b5",
+            name = "B5",
+            lastMessageAt = 2_000L,
+            lastViewedAt = 1_000L,
+            lastMessageId = "u2",
+            lastMessagePreviewSource = "user"
+        )
+        assertEquals(HomeGroupKey.READ, TranscriptNormalizer.classifyGroup(userLastBySource))
+        assertFalse(TranscriptNormalizer.shouldShowUnreadDot(userLastBySource))
     }
 }

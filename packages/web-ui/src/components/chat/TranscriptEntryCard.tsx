@@ -1,5 +1,6 @@
 import type { AgentSummary } from '@rokbot/protocol';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   AlertTriangle,
   Bot,
@@ -94,6 +95,12 @@ import { renderTextWithBotChips } from './InlineBotChip';
 import { MessagePopover, ReactionPills, type MessagePopoverAction } from './MessagePopover';
 import { MediaContextMenu, type MediaContextMenuItem } from './MediaContextMenu';
 import { getReactionPills, pointAnchor, type Rect } from '@/lib/reactions';
+import {
+  clearWindowSelection,
+  computeSelectionToolbarPosition,
+  formatSelectionQuoteExcerpt,
+  getSelectionWithin,
+} from '@/lib/selection-quote';
 import { isVoiceCallReceiptEntry, VoiceCallReceiptCard } from './VoiceCallReceiptCard';
 
 export { ApprovalCard, ApprovalStackCard, resolveWidgetOptionLabel, resolveWidgetOptionValue };
@@ -1469,11 +1476,21 @@ const TranscriptEntryCardInner: React.FC<EntryCardProps> = ({
   const [thinkingOpen, setThinkingOpen] = useState(false);
   const [subagentOpen, setSubagentOpen] = useState(false);
   const [commPeerMenuOpen, setCommPeerMenuOpen] = useState(false);
-  const [contextMenu, setContextMenu] = useState<{ anchor: Rect; align: 'start' | 'end'; reactionsOnly?: boolean } | null>(null);
+  const bubbleContentRef = useRef<HTMLDivElement>(null);
+  const selectionToolbarRef = useRef<HTMLDivElement>(null);
+  const [selectionToolbar, setSelectionToolbar] = useState<{ text: string; anchor: Rect } | null>(null);
+  const [contextMenu, setContextMenu] = useState<{
+    anchor: Rect;
+    align: 'start' | 'end';
+    reactionsOnly?: boolean;
+    selectedText?: string;
+  } | null>(null);
   const isContextActive = contextMenu !== null && isContextIdActive;
   const openContextMenu = (anchor: Rect, align: 'start' | 'end', reactionsOnly = false) => {
+    const selectedText = getSelectionWithin(bubbleContentRef.current)?.text;
+    setSelectionToolbar(null);
     if (currentEntryId) setActiveContextEntryId(currentEntryId);
-    setContextMenu({ anchor, align, reactionsOnly });
+    setContextMenu({ anchor, align, reactionsOnly, selectedText });
   };
   const closeContextMenu = () => {
     setContextMenu(null);
@@ -1486,6 +1503,37 @@ const TranscriptEntryCardInner: React.FC<EntryCardProps> = ({
       setContextMenu(null);
     }
   }, [isContextIdActive, contextMenu, currentEntryId]);
+  useEffect(() => {
+    if (!selectionToolbar) return;
+    const dismiss = () => setSelectionToolbar(null);
+    const onSelectionChange = () => {
+      if (!getSelectionWithin(bubbleContentRef.current)) {
+        setSelectionToolbar(null);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setSelectionToolbar(null);
+    };
+    const onMouseDown = (e: MouseEvent) => {
+      const target = e.target;
+      if (target instanceof Node && selectionToolbarRef.current?.contains(target)) {
+        return;
+      }
+      setSelectionToolbar(null);
+    };
+    document.addEventListener('selectionchange', onSelectionChange);
+    document.addEventListener('keydown', onKeyDown);
+    document.addEventListener('mousedown', onMouseDown);
+    window.addEventListener('scroll', dismiss, true);
+    window.addEventListener('resize', dismiss);
+    return () => {
+      document.removeEventListener('selectionchange', onSelectionChange);
+      document.removeEventListener('keydown', onKeyDown);
+      document.removeEventListener('mousedown', onMouseDown);
+      window.removeEventListener('scroll', dismiss, true);
+      window.removeEventListener('resize', dismiss);
+    };
+  }, [selectionToolbar]);
   const userContextBgClass = isContextActive
     ? 'brightness-90 dark:brightness-110 transition-all duration-150'
     : 'transition-colors duration-150';
@@ -2146,22 +2194,46 @@ const TranscriptEntryCardInner: React.FC<EntryCardProps> = ({
     });
   };
 
-  const handleCopy = async () => {
+  const handleCopy = async (explicitSelection?: string) => {
+    const selected = explicitSelection?.trim() || getSelectionWithin(bubbleContentRef.current)?.text;
+    const textToCopy = selected || textContent;
+    setSelectionToolbar(null);
     try {
-      await navigator.clipboard?.writeText(textContent);
+      await navigator.clipboard?.writeText(textToCopy);
       pushToast(bi('已复制', 'Copied', lang), 'success');
     } catch {
       // ignore
     }
   };
 
-  const handleQuote = () => {
+  const handleQuote = (explicitSelection?: string) => {
     if (!entry.id) return;
+    const selected = explicitSelection?.trim() || getSelectionWithin(bubbleContentRef.current)?.text;
+    const excerpt = selected
+      ? formatSelectionQuoteExcerpt(selected)
+      : textContent.slice(0, 140) || attachments[0]?.name || '[Message]';
     setQuote(agentId, {
       entryId: entry.id,
-      excerpt: textContent.slice(0, 140) || attachments[0]?.name || '[Message]',
+      excerpt,
       authorName: senderLabel,
     });
+    if (selected) {
+      clearWindowSelection();
+    }
+    setSelectionToolbar(null);
+  };
+
+  const handleBubbleMouseUp = () => {
+    if (multiSelectMode || editing || isContextActive || !entry.id || !deletable) {
+      setSelectionToolbar(null);
+      return;
+    }
+    const match = getSelectionWithin(bubbleContentRef.current);
+    if (match) {
+      setSelectionToolbar({ text: match.text, anchor: match.rect });
+    } else {
+      setSelectionToolbar(null);
+    }
   };
 
   const handleReadAloud = async () => {
@@ -2376,22 +2448,27 @@ const TranscriptEntryCardInner: React.FC<EntryCardProps> = ({
   // Group 3: Mark as unread / Select / Retry
   // Group 4: Delete
   const menuActions: MessagePopoverAction[] = (() => {
+    const activeSelectedText = contextMenu?.selectedText;
     const group1: MessagePopoverAction[] = [
       ...(deletable
         ? [
             {
               id: 'quote',
-              label: bi('引用', 'Quote', lang),
+              label: activeSelectedText
+                ? bi('引用选中内容', 'Quote selection', lang)
+                : bi('引用', 'Quote', lang),
               icon: <Reply className="w-4 h-4" />,
-              onSelect: handleQuote,
+              onSelect: () => handleQuote(activeSelectedText),
             },
           ]
         : []),
       {
         id: 'copy',
-        label: bi('复制', 'Copy', lang),
+        label: activeSelectedText
+          ? bi('复制选中内容', 'Copy selection', lang)
+          : bi('复制', 'Copy', lang),
         icon: <Copy className="w-4 h-4" />,
-        onSelect: () => void handleCopy(),
+        onSelect: () => void handleCopy(activeSelectedText),
       },
       ...(canEdit
         ? [
@@ -2997,6 +3074,7 @@ const TranscriptEntryCardInner: React.FC<EntryCardProps> = ({
           >
             <button
               type="button"
+              onMouseDown={(e) => e.preventDefault()}
               onClick={(e) => openMenuFromButton(e, false)}
               aria-label="More"
               className="w-6 h-6 flex items-center justify-center text-[#8e8e93] hover:text-[#1c1c1c] dark:hover:text-white transition-colors cursor-pointer"
@@ -3006,7 +3084,8 @@ const TranscriptEntryCardInner: React.FC<EntryCardProps> = ({
             {deletable && (
               <button
                 type="button"
-                onClick={handleQuote}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => handleQuote()}
                 aria-label="Quote"
                 className="w-6 h-6 flex items-center justify-center text-[#8e8e93] hover:text-[#1c1c1c] dark:hover:text-white transition-colors cursor-pointer"
               >
@@ -3085,6 +3164,11 @@ const TranscriptEntryCardInner: React.FC<EntryCardProps> = ({
             </button>
           )}
 
+          <div
+            ref={bubbleContentRef}
+            onMouseUp={handleBubbleMouseUp}
+            className={`w-full flex flex-col min-w-0 ${isUser ? 'items-end gap-1.5' : 'items-start'}`}
+          >
           {isUser ? (
             <>
               {hasUserTextBubble && !loneLinkMsg && (
@@ -3288,6 +3372,7 @@ const TranscriptEntryCardInner: React.FC<EntryCardProps> = ({
               {renderImagesBlock('mt-1.5')}
             </>
           )}
+          </div>
           {previewUrls.length > 0 && !editing && (
             <div className="w-full space-y-1.5">
               {previewUrls.map((u) => (
@@ -3322,7 +3407,8 @@ const TranscriptEntryCardInner: React.FC<EntryCardProps> = ({
             {deletable && (
               <button
                 type="button"
-                onClick={handleQuote}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => handleQuote()}
                 aria-label="Quote"
                 className="w-6 h-6 flex items-center justify-center text-[#8e8e93] hover:text-[#1c1c1c] dark:hover:text-white transition-colors cursor-pointer"
               >
@@ -3331,6 +3417,7 @@ const TranscriptEntryCardInner: React.FC<EntryCardProps> = ({
             )}
             <button
               type="button"
+              onMouseDown={(e) => e.preventDefault()}
               onClick={(e) => openMenuFromButton(e, false)}
               aria-label="More"
               className="w-6 h-6 flex items-center justify-center text-[#8e8e93] hover:text-[#1c1c1c] dark:hover:text-white transition-colors cursor-pointer"
@@ -3341,6 +3428,50 @@ const TranscriptEntryCardInner: React.FC<EntryCardProps> = ({
         )}
       </div>
       </div>
+
+      {/* Floating selection quick-quote/copy toolbar */}
+      {selectionToolbar && !isContextActive && !editing && !multiSelectMode && typeof document !== 'undefined' &&
+        createPortal(
+          (() => {
+            const vw = typeof window !== 'undefined' ? window.innerWidth : 1024;
+            const vh = typeof window !== 'undefined' ? window.innerHeight : 768;
+            const pos = computeSelectionToolbarPosition(
+              selectionToolbar.anchor,
+              { width: 156, height: 34 },
+              { width: vw, height: vh },
+            );
+            return (
+              <div
+                ref={selectionToolbarRef}
+                data-testid="selection-quote-toolbar"
+                style={{ left: pos.left, top: pos.top }}
+                onMouseDown={(e) => e.preventDefault()}
+                className="rok-menu-opaque fixed z-[65] h-[34px] px-1 rounded-full flex items-center gap-0.5 text-[12.5px] font-medium"
+              >
+                <button
+                  type="button"
+                  data-testid="selection-quote-btn"
+                  onClick={() => handleQuote(selectionToolbar.text)}
+                  className="h-7 px-2.5 rounded-full flex items-center gap-1.5 text-[var(--rok-text-primary)] hover:bg-[var(--rok-bg-surface-2)] transition-colors cursor-pointer"
+                >
+                  <Reply className="w-3.5 h-3.5" />
+                  <span>{bi('引用', 'Quote', lang)}</span>
+                </button>
+                <div className="w-px h-3.5 bg-[var(--rok-border-subtle)]" />
+                <button
+                  type="button"
+                  data-testid="selection-copy-btn"
+                  onClick={() => void handleCopy(selectionToolbar.text)}
+                  className="h-7 px-2.5 rounded-full flex items-center gap-1.5 text-[var(--rok-text-primary)] hover:bg-[var(--rok-bg-surface-2)] transition-colors cursor-pointer"
+                >
+                  <Copy className="w-3.5 h-3.5" />
+                  <span>{bi('复制', 'Copy', lang)}</span>
+                </button>
+              </div>
+            );
+          })(),
+          document.body,
+        )}
 
       {/* Anchored action popover */}
       {isContextActive && contextMenu && (

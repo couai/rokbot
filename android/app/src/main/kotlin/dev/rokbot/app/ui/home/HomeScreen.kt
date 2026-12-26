@@ -2895,7 +2895,7 @@ private fun PinnedStrip(
                     )
 
                     val groupKey = TranscriptNormalizer.classifyGroup(agent)
-                    val isUnread = groupKey == HomeGroupKey.UNREAD || agent.hasUnread || agent.unreadCount > 0
+                    val showUnreadDot = TranscriptNormalizer.shouldShowUnreadDot(agent, groupKey)
                     val mainBot = isMainBot(agent, mainAgentId ?: allAgents.firstOrNull { it.isMain }?.id)
                     val coordsRef = remember(agent.id) { arrayOfNulls<LayoutCoordinates>(1) }
                     val tileInteraction = remember(agent.id) { MutableInteractionSource() }
@@ -2986,7 +2986,7 @@ private fun PinnedStrip(
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f, fill = false)
                             )
-                            if (isUnread) {
+                            if (showUnreadDot) {
                                 Spacer(Modifier.width(5.dp))
                                 Box(
                                     modifier = Modifier
@@ -3125,6 +3125,7 @@ private fun HomeAgentRow(
     val coordsRef = remember(agent.id) { arrayOfNulls<LayoutCoordinates>(1) }
     val rowInteraction = remember(agent.id) { MutableInteractionSource() }
     val isUnread = groupKey == HomeGroupKey.UNREAD || agent.hasUnread || agent.unreadCount > 0
+    val showUnreadDot = TranscriptNormalizer.shouldShowUnreadDot(agent, groupKey)
 
     val leadingSnapPx = with(density) { 80.dp.toPx() }
     val trailingSnapPx = with(density) { 148.dp.toPx() }
@@ -3562,7 +3563,7 @@ private fun HomeAgentRow(
                             tint = colors.danger,
                             modifier = Modifier.size(16.dp)
                         )
-                    } else if (isUnread) {
+                    } else if (showUnreadDot) {
                         Spacer(Modifier.width(8.dp))
                         Box(
                             modifier = Modifier

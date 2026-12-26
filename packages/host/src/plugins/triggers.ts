@@ -164,6 +164,7 @@ function matchesDataFilter(filter: Record<string, unknown>, data: Record<string,
   if (!filter || Object.keys(filter).length === 0) return true;
   for (const [k, expected] of Object.entries(filter)) {
     if (k === 'agentName' || k === 'createdByAgentId' || k === 'minElapsedSec') continue;
+    if (expected === undefined || expected === null || expected === '') continue;
     const actual = data[k];
     if (expected === actual) continue;
     if (
@@ -375,8 +376,16 @@ export class PluginTriggerEngine {
       ...(existing?.dataFilter ?? {}),
       ...(isPlainObject(input.dataFilter) ? input.dataFilter : {}),
     };
-    if (input.projectName !== undefined) dataFilter.projectName = clampString(input.projectName, 128);
-    if (input.titleContains !== undefined) dataFilter.title = clampString(input.titleContains, 120);
+    if (input.projectName !== undefined) {
+      const pn = clampString(input.projectName, 128);
+      if (pn) dataFilter.projectName = pn;
+      else delete dataFilter.projectName;
+    }
+    if (input.titleContains !== undefined) {
+      const tc = clampString(input.titleContains, 120);
+      if (tc) dataFilter.title = tc;
+      else delete dataFilter.title;
+    }
     if (input.minElapsedSec !== undefined && Number.isFinite(Number(input.minElapsedSec))) {
       dataFilter.minElapsedSec = Math.max(0, Math.min(3600, Math.round(Number(input.minElapsedSec))));
     }
@@ -525,9 +534,13 @@ export class PluginTriggerEngine {
     if (evt.ownerUserId && trigger.ownerUserId && trigger.ownerUserId !== evt.ownerUserId) return false;
     if (trigger.pluginId !== '*' && trigger.pluginId !== evt.pluginId) return false;
     if (!trigger.events.includes('*') && !trigger.events.includes(evt.event)) return false;
-    const projectId = enriched.projectId ?? (typeof evt.data.projectId === 'string' ? evt.data.projectId : '');
+    const projectId =
+      (enriched.projectId && enriched.projectId.trim()) ||
+      (typeof evt.data.projectId === 'string' ? evt.data.projectId.trim() : '');
     if (trigger.projectId && trigger.projectId !== projectId) return false;
-    const convId = enriched.conversationId ?? (typeof evt.data.conversationId === 'string' ? evt.data.conversationId : '');
+    const convId =
+      (enriched.conversationId && enriched.conversationId.trim()) ||
+      (typeof evt.data.conversationId === 'string' ? evt.data.conversationId.trim() : '');
     if (trigger.conversationId && trigger.conversationId !== convId) return false;
     const minElapsed = Number(trigger.dataFilter?.minElapsedSec ?? 0);
     if (evt.event === 'task_done' && minElapsed > 0 && typeof evt.data.elapsedSec === 'number') {
@@ -538,10 +551,10 @@ export class PluginTriggerEngine {
   }
 
   private async executeTrigger(
-    store: PluginTriggerStore,
     trigger: PluginTriggerRecord,
     evt: { pluginId: string; event: string; data: Record<string, unknown> },
     enriched: PluginTriggerEnrichedContext,
+    defaultAgentByPlugin: Record<string, string>,
   ): Promise<{ triggerId: string; ok: boolean; results: Record<string, unknown> }> {
     const vars: Record<string, unknown> = {
       pluginId: evt.pluginId,
@@ -563,7 +576,7 @@ export class PluginTriggerEngine {
 
     const results: Record<string, unknown> = {};
     let ok = true;
-    const agentId = trigger.agentId || store.defaultAgentByPlugin[evt.pluginId] || '';
+    const agentId = trigger.agentId || defaultAgentByPlugin[evt.pluginId] || '';
 
     if (trigger.action === 'wake' || trigger.action === 'both') {
       if (!agentId) {
@@ -586,7 +599,9 @@ export class PluginTriggerEngine {
       }
     }
     if (trigger.action === 'notify' || trigger.action === 'both') {
-      const convId = enriched.conversationId ?? (typeof evt.data.conversationId === 'string' ? evt.data.conversationId : '');
+      const convId =
+        (enriched.conversationId && enriched.conversationId.trim()) ||
+        (typeof evt.data.conversationId === 'string' ? evt.data.conversationId.trim() : '');
       const deepLink = convId
         ? `rokbot://plugins/${encodeURIComponent(evt.pluginId)}?c=${encodeURIComponent(convId)}`
         : `rokbot://plugins/${encodeURIComponent(evt.pluginId)}`;
@@ -599,11 +614,14 @@ export class PluginTriggerEngine {
       results.notify = { ok: true };
     }
 
-    trigger.lastFiredAt = new Date(this.now()).toISOString();
-    trigger.firedCount = Number(trigger.firedCount ?? 0) + 1;
-    if (trigger.oneShot && ok) trigger.enabled = false;
+    // Re-read the store after async wake/notify so concurrent trigger CRUD during runHiddenTurn is preserved.
+    const freshStore = this.readStore();
+    const targetRecord = freshStore.triggers.find((t) => t.id === trigger.id) ?? trigger;
+    targetRecord.lastFiredAt = new Date(this.now()).toISOString();
+    targetRecord.firedCount = Number(targetRecord.firedCount ?? 0) + 1;
+    if (targetRecord.oneShot && ok) targetRecord.enabled = false;
 
-    this.pushHistory(store, {
+    this.pushHistory(freshStore, {
       ownerUserId: trigger.ownerUserId,
       pluginId: evt.pluginId,
       event: evt.event,
@@ -616,6 +634,12 @@ export class PluginTriggerEngine {
       summary: clampString(body, 500),
       results,
     });
+    this.writeStore(freshStore);
+    if (!ok) {
+      console.warn(
+        `[plugin-triggers] trigger ${trigger.id} (${trigger.pluginId}:${evt.event}) finished with ok=false: ${JSON.stringify(results)}`,
+      );
+    }
     return { triggerId: trigger.id, ok, results };
   }
 
@@ -720,27 +744,29 @@ export class PluginTriggerEngine {
       try {
         const out = await enricher({ event: eventName, data, pluginId });
         if (out && typeof out === 'object') enriched = out;
-      } catch {
-        // non-fatal enrichment failure
+      } catch (err) {
+        console.warn(
+          `[plugin-triggers] enricher failed for ${pluginId}:${eventName}:`,
+          err instanceof Error ? err.message : String(err),
+        );
       }
     }
 
     const fired: Array<{ triggerId: string; ok: boolean; results: Record<string, unknown> }> = [];
-    let dirty = false;
     const tsNow = this.now();
     for (const trigger of store.triggers) {
       if (!this.matchesTrigger(trigger, { pluginId, event: eventName, data, ownerUserId: rawEvent.ownerUserId }, enriched)) {
         continue;
       }
-      const convKey = enriched.conversationId ?? (typeof data.conversationId === 'string' ? data.conversationId : '');
+      const convKey =
+        (enriched.conversationId && enriched.conversationId.trim()) ||
+        (typeof data.conversationId === 'string' ? data.conversationId.trim() : '');
       const cooldownKey = `${trigger.id}:${pluginId}:${eventName}:${convKey}`;
       const prev = this.cooldowns.get(cooldownKey) ?? 0;
       if (trigger.cooldownMs > 0 && tsNow - prev < trigger.cooldownMs) continue;
       this.cooldowns.set(cooldownKey, tsNow);
-      fired.push(await this.executeTrigger(store, trigger, { pluginId, event: eventName, data }, enriched));
-      dirty = true;
+      fired.push(await this.executeTrigger(trigger, { pluginId, event: eventName, data }, enriched, store.defaultAgentByPlugin));
     }
-    if (dirty) this.writeStore(store);
     return { ok: true, fired };
   }
 
@@ -756,8 +782,7 @@ export class PluginTriggerEngine {
     }
     const pluginId = trigger.pluginId === '*' ? 'test-plugin' : trigger.pluginId;
     const event = trigger.events[0] === '*' ? 'test' : trigger.events[0]!;
-    const out = await this.executeTrigger(
-      store,
+    return await this.executeTrigger(
       trigger,
       { pluginId, event, data: { test: true, message: `测试触发: ${trigger.name}` } },
       {
@@ -765,9 +790,8 @@ export class PluginTriggerEngine {
         summary: `来自插件触发器 ${trigger.id} 的手动测试通知。`,
         promptContext: `触发器 ${trigger.name} (${trigger.pluginId}:${trigger.events.join(',')}) 手动测试。`,
       },
+      store.defaultAgentByPlugin,
     );
-    this.writeStore(store);
-    return out;
   }
 
   hasEventfulPlugins(enabledPlugins: Array<{ events?: string[]; manifest?: { events?: string[] } | null }>): boolean {

@@ -102,7 +102,7 @@ rm -rf "$DESKTOP_DIR/release"
 
 CSC_NAME="${IDENTITY#Developer ID Application: }" \
 CSC_KEYCHAIN="$KEYCHAIN_PATH" \
-npx electron-builder --config electron-builder.yml --mac dmg --"$ARCH" || exit 1
+pnpm exec electron-builder --config electron-builder.yml --mac dmg --"$ARCH" || exit 1
 
 APP_BUNDLE="$(find "$DESKTOP_DIR/release" -maxdepth 3 -name "RokBot.app" | head -n1)"
 DMG_PATH="$(find "$DESKTOP_DIR/release" -maxdepth 2 -name "*.dmg" | head -n1)"

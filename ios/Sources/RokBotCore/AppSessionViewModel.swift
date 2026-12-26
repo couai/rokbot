@@ -373,6 +373,7 @@ public final class AppSessionViewModel {
     private var tailPrefetchTimestamps: [String: Date] = [:]
     private var tailPrefetchInFlight: Set<String> = []
     private var deferredRefreshTask: Task<Void, Never>?
+    private var lastMarkReadSentAt: [String: Date] = [:]
 
     public var appearance: AppAppearance = .system
     public var language: AppLanguage = .system
@@ -390,9 +391,24 @@ public final class AppSessionViewModel {
     public static let foregroundOfflineGraceSeconds: TimeInterval = 8.0
     public var activeChatAgentId: String? {
         didSet {
+            home.setActiveChatAgentId(activeChatAgentId)
             if let agentId = activeChatAgentId, !agentId.isEmpty {
                 markNotificationsReadForAgent(agentId)
             }
+        }
+    }
+
+    func syncActiveChatReadDebounced(agentId: String, force: Bool = false) {
+        guard !agentId.isEmpty, isPaired else { return }
+        let now = Date()
+        if !force, let prev = lastMarkReadSentAt[agentId], now.timeIntervalSince(prev) < 0.5 {
+            return
+        }
+        lastMarkReadSentAt[agentId] = now
+        let httpRef = http
+        Task {
+            try? await httpRef.markAgentRead(id: agentId)
+            try? await httpRef.markAgentViewed(id: agentId)
         }
     }
     public var pendingJumpEntryId: String?
@@ -1945,6 +1961,11 @@ public final class AppSessionViewModel {
         case "agent-upserted":
             if let agentJson = event.payload["agent"] ?? Optional(event.payload),
                let agent = AgentSummary(json: agentJson) {
+                if agent.id == activeChatAgentId,
+                   !home.isExplicitlyUnread(agent.id),
+                   (agent.hasUnread || agent.unreadCount > 0 || (agent.lastMessageAt ?? 0) > agent.lastViewedAt) {
+                    syncActiveChatReadDebounced(agentId: agent.id)
+                }
                 home.upsertAgent(agent)
                 if agent.id != activeChatAgentId, (agent.hasUnread || agent.unreadCount > 0 || (agent.lastMessageAt ?? 0) > 0) {
                     prefetchAgentTailReadOnlyIfStale(agent: agent)

@@ -47,6 +47,9 @@ function mergeWorkbenchUiUrl(
   opts: {
     pluginId: string;
     conversationId?: string;
+    projectId?: string;
+    subPath?: string;
+    query?: Record<string, string>;
     theme: 'light' | 'dark';
     lang: 'en' | 'zh';
     machineId?: string;
@@ -57,9 +60,18 @@ function mergeWorkbenchUiUrl(
   const qIndex = withoutHash.indexOf('?');
   let pathname = qIndex >= 0 ? withoutHash.slice(0, qIndex) : withoutHash;
   const params = new URLSearchParams(qIndex >= 0 ? withoutHash.slice(qIndex + 1) : '');
-  if (opts.pluginId === 'agy-remote' && opts.conversationId && !/\/c\//.test(pathname)) {
+  if (opts.subPath && opts.subPath.startsWith('/') && !opts.subPath.startsWith('//')) {
+    pathname = opts.subPath;
+  } else if (opts.conversationId && !/\/c\//.test(pathname)) {
     pathname = `${pathname.replace(/\/+$/, '')}/c/${encodeURIComponent(opts.conversationId)}`;
   }
+  if (opts.query) {
+    for (const [k, v] of Object.entries(opts.query)) {
+      if (k === 'theme' || k === 'lang' || k === 'ticket' || k === 'machine') continue;
+      params.set(k, v);
+    }
+  }
+  if (opts.projectId) params.set('project', opts.projectId);
   params.set('theme', opts.theme);
   params.set('lang', opts.lang);
   if (opts.machineId) params.set('machine', opts.machineId);
@@ -84,6 +96,10 @@ interface IframeTabPaneProps {
   active: boolean;
   machineId?: string;
   conversationId?: string;
+  projectId?: string;
+  subPath?: string;
+  query?: Record<string, string>;
+  navNonce?: number;
   appearance: 'light' | 'dark' | 'system' | 'auto';
   lang: Lang;
   reloadNonce: number;
@@ -94,6 +110,10 @@ const WorkbenchIframePane: React.FC<IframeTabPaneProps> = ({
   active,
   machineId,
   conversationId,
+  projectId,
+  subPath,
+  query,
+  navNonce,
   appearance,
   lang,
   reloadNonce,
@@ -118,6 +138,9 @@ const WorkbenchIframePane: React.FC<IframeTabPaneProps> = ({
       const rawTarget = mergeWorkbenchUiUrl(ticketRes.uiUrl || basePath, {
         pluginId: tab.pluginId,
         conversationId,
+        projectId,
+        subPath,
+        query,
         theme: themeRef.current,
         lang: langRef.current === 'en' ? 'en' : 'zh',
         machineId,
@@ -140,13 +163,16 @@ const WorkbenchIframePane: React.FC<IframeTabPaneProps> = ({
       const rawUrl = mergeWorkbenchUiUrl(basePath, {
         pluginId: tab.pluginId,
         conversationId,
+        projectId,
+        subPath,
+        query,
         theme: themeRef.current,
         lang: langRef.current === 'en' ? 'en' : 'zh',
         machineId,
       });
       setResolvedUrl(await resolvePluginPanelUrl(rawUrl));
     }
-  }, [conversationId, machineId, tab]);
+  }, [conversationId, machineId, navNonce, projectId, query, subPath, tab]);
 
   useEffect(() => {
     void loadUrl();
@@ -680,6 +706,10 @@ export const PluginWorkbenchHub: React.FC = () => {
               active={active}
               machineId={selectedMachineId || params?.machineId}
               conversationId={params?.conversationId}
+              projectId={params?.projectId}
+              subPath={params?.subPath}
+              query={params?.query}
+              navNonce={params?.navNonce}
               appearance={appearance}
               lang={lang}
               reloadNonce={nonce}

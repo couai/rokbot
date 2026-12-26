@@ -4110,7 +4110,7 @@ internal struct HostModelPickerSheet: View {
                             Rectangle().fill(p.border).frame(width: 1, height: 18).padding(.horizontal, 2)
                         }
                         ForEach(railProviders) { prov in
-                            providerScopeButton(prov: prov, showLabel: activeScope == .provider(prov.id), palette: p)
+                            providerScopeButton(prov: prov, showLabel: true, palette: p)
                         }
                     }
                     .padding(.horizontal, 12)
@@ -4200,17 +4200,19 @@ internal struct HostModelPickerSheet: View {
             activeScope = .provider(prov.id)
         } label: {
             HStack(spacing: 5) {
-                BrandLogoTile(
-                    id: HostModelPickerCore.resolveModelBrandKey(name: prov.name, baseUrl: prov.baseUrl),
-                    name: prov.name,
-                    size: 18,
-                    compactNeutral: true
+                ModelBrandIcon(
+                    brandKey: HostModelPickerCore.resolveModelBrandKey(name: prov.name, baseUrl: prov.baseUrl, extra: prov.oauthProviderId),
+                    fallbackLabel: prov.name,
+                    size: 15,
+                    framed: false,
+                    isProviderFallback: true
                 )
                 if showLabel {
                     Text(prov.name)
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(indigoFg)
+                        .font(.system(size: 12.5, weight: active ? .semibold : .medium))
+                        .foregroundStyle(active ? indigoFg : p.textSecondary)
                         .lineLimit(1)
+                        .frame(maxWidth: 96, alignment: .leading)
                 }
             }
             .padding(.horizontal, showLabel ? 9 : 0)
@@ -4284,12 +4286,13 @@ internal struct HostModelPickerSheet: View {
                     .padding(.vertical, 28)
                 } else {
                     ForEach(groups) { group in
-                        HStack(spacing: 6) {
-                            BrandLogoTile(
-                                id: HostModelPickerCore.resolveModelBrandKey(name: group.providerName, baseUrl: group.providerBaseUrl),
-                                name: group.providerName,
-                                size: 15,
-                                compactNeutral: true
+                        HStack(spacing: 7) {
+                            ModelBrandIcon(
+                                brandKey: HostModelPickerCore.resolveModelBrandKey(name: group.providerName, baseUrl: group.providerBaseUrl),
+                                fallbackLabel: group.providerName,
+                                size: 20,
+                                framed: true,
+                                isProviderFallback: true
                             )
                             Text(group.providerName)
                                 .font(.system(size: 11.5, weight: .semibold))
@@ -4322,16 +4325,16 @@ internal struct HostModelPickerSheet: View {
                                     }
                                 } label: {
                                     HStack(spacing: 9) {
-                                        BrandLogoTile(
-                                            id: HostModelPickerCore.resolveProfileBrandKey(
+                                        ModelBrandIcon(
+                                            brandKey: HostModelPickerCore.resolveProfileBrandKey(
                                                 model: prof.model,
                                                 profileName: prof.name,
                                                 providerName: group.providerName,
                                                 providerBaseUrl: group.providerBaseUrl
                                             ),
-                                            name: disp,
-                                            size: 21,
-                                            compactNeutral: true
+                                            fallbackLabel: disp,
+                                            size: 28,
+                                            framed: true
                                         )
                                         VStack(alignment: .leading, spacing: 2) {
                                             HStack(spacing: 5) {
@@ -4395,16 +4398,16 @@ internal struct HostModelPickerSheet: View {
                                     }
                                 } label: {
                                     HStack(spacing: 9) {
-                                        BrandLogoTile(
-                                            id: HostModelPickerCore.resolveProfileBrandKey(
+                                        ModelBrandIcon(
+                                            brandKey: HostModelPickerCore.resolveProfileBrandKey(
                                                 model: item.id,
                                                 profileName: item.displayName,
                                                 providerName: group.providerName,
                                                 providerBaseUrl: group.providerBaseUrl
                                             ),
-                                            name: item.displayName,
-                                            size: 21,
-                                            compactNeutral: true
+                                            fallbackLabel: item.displayName,
+                                            size: 28,
+                                            framed: true
                                         )
                                         VStack(alignment: .leading, spacing: 2) {
                                             HStack(spacing: 5) {

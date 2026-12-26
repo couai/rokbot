@@ -10,11 +10,13 @@ public struct HostModelProviderInfo: Sendable, Hashable, Identifiable {
     public let id: String
     public let name: String
     public let baseUrl: String
+    public let oauthProviderId: String
 
-    public init(id: String, name: String, baseUrl: String = "") {
+    public init(id: String, name: String, baseUrl: String = "", oauthProviderId: String = "") {
         self.id = id
         self.name = name
         self.baseUrl = baseUrl
+        self.oauthProviderId = oauthProviderId
     }
 }
 
@@ -107,30 +109,92 @@ public enum HostModelPickerCore {
         return nm.isEmpty ? model : nm
     }
 
+    public static func isProviderGroupExpanded(
+        providerId: String,
+        expandedProviderIds: Set<String>,
+        scope: HostModelFilterScope,
+        searchQuery: String
+    ) -> Bool {
+        if !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
+        switch scope {
+        case .favorites:
+            return true
+        case .provider(let onlyId):
+            return onlyId == providerId
+        case .all:
+            return expandedProviderIds.contains(providerId)
+        }
+    }
+
+    private static let aggregatorBrandKeys: Set<String> = [
+        "openrouter",
+        "siliconflow",
+        "newapi",
+        "ai302",
+        "aihubmix",
+        "together",
+        "fireworks",
+        "bedrock",
+        "vertexai",
+        "azure",
+        "cloudflare",
+        "huggingface",
+        "modelscope",
+    ]
+
     public static func resolveModelBrandKey(name: String, baseUrl: String = "", extra: String = "") -> String {
         let nameExtra = "\(name) \(extra)".lowercased()
         let url = baseUrl.lowercased()
         let hay = "\(nameExtra) \(url)"
-        if hay.contains("copilot") || hay.contains("githubcopilot") { return "github-copilot" }
+        if hay.contains("copilot") || hay.contains("githubcopilot") { return "githubcopilot" }
         if hay.contains("github") { return "github" }
-        if hay.contains("gemini") || hay.contains("aistudio") || hay.contains("antigravity") || hay.contains("google") { return "google" }
-        if hay.contains("claude") || hay.contains("sonnet") || hay.contains("opus") || hay.contains("haiku") || hay.contains("anthropic") { return "anthropic" }
+        if hay.contains("geminicli") || hay.contains("gemini cli") { return "geminicli" }
+        if hay.contains("gemini") || hay.contains("aistudio") || hay.contains("antigravity") { return "gemini" }
+        if hay.contains("vertex") { return "vertexai" }
+        if hay.contains("google") { return "google" }
+        if hay.contains("claude") || hay.contains("sonnet") || hay.contains("opus") || hay.contains("haiku") { return "claude" }
+        if hay.contains("anthropic") { return "anthropic" }
         if hay.contains("deepseek") || nameExtra.range(of: "(?:^|[^a-z0-9])ds(?:$|[^a-z0-9])", options: .regularExpression) != nil { return "deepseek" }
-        if hay.contains("bailian") || hay.contains("dashscope") || hay.contains("qwen") || hay.contains("qwq") || hay.contains("tongyi") { return "qwen" }
-        if hay.contains("volcengine") || hay.contains("doubao") || hay.contains("ark.cn-") { return "doubao" }
-        if hay.contains("hunyuan") || hay.contains("tencent") || hay.contains("混元") { return "hunyuan" }
-        if hay.contains("wenxin") || hay.contains("ernie") || hay.contains("qianfan") || hay.contains("baidu") { return "wenxin" }
-        if hay.contains("mistral") || hay.contains("codestral") { return "mistral" }
-        if hay.contains("xai") || hay.contains("grok") { return "xai" }
-        if hay.contains("openrouter") { return "openrouter" }
-        if hay.contains("groq") { return "groq" }
-        if hay.contains("ollama") || hay.contains("11434") { return "ollama" }
-        if hay.contains("moonshot") || hay.contains("kimi") { return "moonshot" }
-        if hay.contains("zhipu") || hay.contains("glm") || hay.contains("bigmodel") { return "zhipu" }
+        if hay.contains("bailian") || hay.contains("dashscope") || hay.contains("百炼") { return "bailian" }
+        if hay.contains("qwen") || hay.contains("qwq") || hay.contains("tongyi") || hay.contains("通义") { return "qwen" }
+        if hay.contains("volcengine") || hay.contains("ark.cn-") || hay.contains("火山") { return "volcengine" }
+        if hay.contains("doubao") || hay.contains("豆包") { return "doubao" }
+        if hay.contains("silicon") || hay.contains("硅基") { return "siliconflow" }
+        if hay.contains("zhipu") || hay.contains("bigmodel") || hay.contains("glm") || hay.contains("智谱") { return "zhipu" }
+        if hay.contains("kimi") { return "kimi" }
+        if hay.contains("moonshot") || hay.contains("月之暗面") { return "moonshot" }
         if hay.contains("minimax") { return "minimax" }
-        if hay.contains("silicon") { return "siliconflow" }
-        if hay.contains("lm studio") || hay.contains("lmstudio") || hay.contains("1234") { return "lmstudio" }
-        if nameExtra.contains("openai") || url.contains("api.openai.com") || hay.contains("chatgpt") || hay.contains("codex") || hay.contains("gpt") ||
+        if hay.contains("stepfun") || hay.contains("阶跃") { return "stepfun" }
+        if hay.contains("hunyuan") || hay.contains("混元") || hay.contains("tencent") { return "hunyuan" }
+        if hay.contains("wenxin") || hay.contains("ernie") || hay.contains("文心") { return "wenxin" }
+        if hay.contains("qianfan") || hay.contains("baidu") || hay.contains("百度") { return "baiducloud" }
+        if hay.contains("lingyi") || hay.contains("01.ai") || hay.contains("零一") || nameExtra.trimmingCharacters(in: .whitespacesAndNewlines) == "yi" { return "yi" }
+        if hay.contains("modelscope") || hay.contains("魔搭") { return "modelscope" }
+        if hay.contains("grok") { return "grok" }
+        if hay.contains("xai") || hay.contains("api.x.ai") { return "xai" }
+        if hay.contains("groq") { return "groq" }
+        if hay.contains("openrouter") { return "openrouter" }
+        if hay.contains("mistral") || hay.contains("codestral") { return "mistral" }
+        if hay.contains("together") { return "together" }
+        if hay.contains("fireworks") { return "fireworks" }
+        if hay.contains("perplexity") { return "perplexity" }
+        if hay.contains("nvidia") { return "nvidia" }
+        if hay.contains("cerebras") { return "cerebras" }
+        if hay.contains("azure") { return "azure" }
+        if hay.contains("bedrock") { return "bedrock" }
+        if hay.contains("huggingface") || hay.contains("hugging face") { return "huggingface" }
+        if hay.contains("302.ai") || hay.contains("ai302") { return "ai302" }
+        if hay.contains("aihubmix") { return "aihubmix" }
+        if hay.contains("newapi") || hay.contains("oneapi") { return "newapi" }
+        if hay.contains("ollama") || hay.contains("11434") { return "ollama" }
+        if hay.contains("lmstudio") || hay.contains("lm studio") || hay.contains("1234") { return "lmstudio" }
+        if hay.contains("vllm") { return "vllm" }
+        if hay.contains("llamacpp") || hay.contains("llama.cpp") { return "llamacpp" }
+        if hay.contains("cloudflare") { return "cloudflare" }
+        if hay.contains("cohere") { return "cohere" }
+        if hay.contains("cursor") { return "cursor" }
+        if hay.contains("replicate") { return "replicate" }
+        if nameExtra.contains("openai") || url.contains("api.openai.com") || hay.contains("chatgpt") || hay.contains("codex") || hay.contains("gpt-") || hay.contains("gpt") ||
             nameExtra.range(of: "(?:^|[^a-z0-9])o[134]-", options: .regularExpression) != nil {
             return "openai"
         }
@@ -142,12 +206,15 @@ public enum HostModelPickerCore {
         model: String,
         profileName: String = "",
         providerName: String = "",
-        providerBaseUrl: String = ""
+        providerBaseUrl: String = "",
+        oauthProviderId: String = ""
     ) -> String {
-        let provKey = resolveModelBrandKey(name: providerName, baseUrl: providerBaseUrl)
-        if provKey != "custom-oauth" { return provKey }
-        let modelKey = resolveModelBrandKey(name: model, extra: profileName)
-        return modelKey != "custom-oauth" ? modelKey : provKey
+        let provKey = resolveModelBrandKey(name: providerName, baseUrl: providerBaseUrl, extra: oauthProviderId)
+        if provKey == "custom-oauth" || aggregatorBrandKeys.contains(provKey) {
+            let modelKey = resolveModelBrandKey(name: model, extra: profileName)
+            if modelKey != "custom-oauth" { return modelKey }
+        }
+        return provKey
     }
 
     public static func buildGroups(
