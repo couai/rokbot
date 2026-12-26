@@ -7571,7 +7571,10 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
           toast((enabled ? t('已启用 ', 'Enabled ') : t('已停用 ', 'Disabled ')) + cat.name, 'success');
           await loadConnectors();
           render();
-        } catch (e) { toast(e.message, 'danger'); }
+        } catch (e) {
+          this.checked = !enabled;
+          toast(e.message, 'danger');
+        }
       };
     }
     var tests = document.querySelectorAll('[data-conn-test]');

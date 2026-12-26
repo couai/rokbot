@@ -935,6 +935,7 @@ export class HostServer {
           boxManager: this.boxManager,
           scheduler: this.scheduler,
           connectors: this.connectors,
+          oauth: this.oauth,
           cuaRelay: this.cuaRelay,
           updates: this.updates,
           boxUpdater: this.boxUpdater,

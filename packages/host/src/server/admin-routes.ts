@@ -19,6 +19,7 @@ import {
 } from '../box/instabox.js';
 import { assertNoPersistedApiKey, redactBoxSecrets } from '../box/registry.js';
 import type { ConnectorsManager } from '../connectors/manager.js';
+import type { OAuthPkceManager } from '../connectors/oauth.js';
 import { handleConnectorRoutes } from '../connectors/routes.js';
 import type { EventBus } from '../events/bus.js';
 import type { CuaRelay } from '../kernel/cua-relay.js';
@@ -102,6 +103,7 @@ export interface AdminDeps {
   boxManager: BoxManager;
   scheduler: AutomationScheduler;
   connectors: ConnectorsManager;
+  oauth?: OAuthPkceManager;
   cuaRelay: CuaRelay;
   updates?: HostUpdatesService;
   boxUpdater?: BoxUpdaterService;
@@ -4024,7 +4026,12 @@ export async function handleAdminApi(
 
   if (sub === '/connectors' || sub.startsWith('/connectors/')) {
     const connSub = sub.slice('/connectors'.length);
-    const handled = await handleConnectorRoutes(req, res, url, connSub, deps.connectors, deps.cuaRelay);
+    const handled = await handleConnectorRoutes(req, res, url, connSub, deps.connectors, deps.cuaRelay, {
+      oauth: deps.oauth,
+      userId: auth.user.id,
+      role: auth.user.role,
+      origin: deps.origin,
+    });
     if (handled) return true;
   }
 
