@@ -3167,7 +3167,8 @@ export async function handleAdminApi(
       body.modality === 'tts' ||
       body.modality === 'realtime' ||
       body.modality === 'embedding' ||
-      body.modality === 'video'
+      body.modality === 'video' ||
+      body.modality === 'decision'
         ? (body.modality as ModelModality)
         : undefined;
     const resAdd = deps.router.addCustomCatalogModel(providerId, {

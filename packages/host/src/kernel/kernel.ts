@@ -2708,7 +2708,18 @@ export class AgentKernel {
     const author = isGroup ? { id: speaker.id, name: speaker.name, kind: 'agent' as const } : undefined;
     const agg: Usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0 };
     // Snapshot the turn's effective route at turn start so mid-turn bot model switches apply on next_turn only.
-    const routeSnapshot = this.router.snapshotRoute(speaker.id, scenario);
+    let lastUserPromptText = turnOpts?.hiddenPrompt ?? '';
+    for (let mi = messages.length - 1; mi >= 0; mi--) {
+      const msg = messages[mi];
+      if (msg && msg.role === 'user' && typeof msg.content === 'string' && msg.content.trim()) {
+        lastUserPromptText = msg.content;
+        break;
+      }
+    }
+    const routeSnapshot = await this.router.resolveAdaptiveRouteSnapshot(speaker.id, lastUserPromptText, {
+      scenario,
+      signal,
+    });
 
     const turnStartMs = Date.now();
     let sentViaToolInTurn = 0;

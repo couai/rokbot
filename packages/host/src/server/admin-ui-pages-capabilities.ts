@@ -28,6 +28,11 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
       descEn: 'Safety review for tools & outputs',
       svg: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>'
     },
+    decisionGate: {
+      descZh: '自动审核前置快速决策模型（可选，支持 createDecision / Moderation / 快模型）',
+      descEn: 'Optional fast pre-screen gate for Auto-review (createDecision / Moderation / fast classifier)',
+      svg: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>'
+    },
     subagent: {
       descZh: '并行子任务与后台 Agent 执行',
       descEn: 'Parallel subtasks & worker agents',
@@ -84,6 +89,12 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
         if (!sr || !valid[sr.profileId]) delete cfg.scenarioRoutes[sk];
       });
     }
+    if (cfg.adaptiveRouting && cfg.adaptiveRouting.tiers) {
+      Object.keys(cfg.adaptiveRouting.tiers).forEach(function (tk) {
+        var tr = cfg.adaptiveRouting.tiers[tk];
+        if (!tr || !valid[tr.profileId]) delete cfg.adaptiveRouting.tiers[tk];
+      });
+    }
   }
 
   function captureRoutingFormDraft(cfg) {
@@ -123,6 +134,29 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
           delete cfg.scenarioRoutes[sc.key];
         }
       });
+    }
+    var arEnabledEl = document.getElementById('adaptiveRoutingEnabled');
+    var arModelEl = document.getElementById('adaptiveClassifierModel');
+    if (arEnabledEl || arModelEl) {
+      var arEnabled = Boolean(arEnabledEl && arEnabledEl.checked);
+      var arModel = arModelEl ? String(arModelEl.value || '').trim() : '';
+      var arTiers = {};
+      ['simple', 'medium', 'complex'].forEach(function (tierKey) {
+        var tpEl = document.querySelector('[data-adaptive-tier-profile="' + tierKey + '"]');
+        var teEl = document.querySelector('[data-adaptive-tier-effort="' + tierKey + '"]');
+        if (tpEl && tpEl.value) {
+          arTiers[tierKey] = { profileId: tpEl.value, effort: teEl ? teEl.value : 'auto' };
+        }
+      });
+      if (arModel) {
+        cfg.adaptiveRouting = {
+          enabled: arEnabled,
+          classifierModel: arModel,
+          tiers: Object.keys(arTiers).length > 0 ? arTiers : null
+        };
+      } else {
+        cfg.adaptiveRouting = null;
+      }
     }
     var botOverrideEls = document.querySelectorAll('[data-bot-override-profile]');
     if (botOverrideEls && botOverrideEls.length > 0) {
@@ -622,11 +656,15 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
     var catEntry = syncedMap[pid] || { models: [], syncedAtMs: 0, source: 'fallback' };
     var allCatModels = Array.isArray(catEntry.models) ? catEntry.models : [];
 
+    var nonChatCatIds = {};
+    allCatModels.forEach(function (m) {
+      if (m && m.modality && m.modality !== 'chat') nonChatCatIds[m.id] = true;
+    });
     var chatModels = allCatModels.filter(function (m) { return !m.modality || m.modality === 'chat'; });
     var seenChat = {};
     chatModels.forEach(function (m) { seenChat[m.id] = true; });
     provProfiles.forEach(function (pr) {
-      if (!seenChat[pr.model]) {
+      if (!seenChat[pr.model] && !nonChatCatIds[pr.model]) {
         seenChat[pr.model] = true;
         chatModels.push({
           id: pr.model,
@@ -646,6 +684,7 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
       provProfiles: provProfiles,
       catEntry: catEntry,
       chat: chatModels,
+      decision: allCatModels.filter(function (m) { return m.modality === 'decision'; }),
       image: allCatModels.filter(function (m) { return m.modality === 'image'; }),
       video: allCatModels.filter(function (m) { return m.modality === 'video'; }),
       tts: allCatModels.filter(function (m) { return m.modality === 'tts'; }),
@@ -655,6 +694,7 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
   }
 
   function modalitySearchAliases(mod) {
+    if (mod === 'decision') return 'decision guardrail moderation classifier 决策 审核 路由';
     if (mod === 'image') return 'image img 图像 图片 生图';
     if (mod === 'video') return 'video vid 视频 生成视频';
     if (mod === 'tts') return 'tts speech audio voice 语音 合成 朗读';
@@ -956,6 +996,7 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
     var profileByModel = {};
     provProfiles.forEach(function (pr) { profileByModel[pr.model] = pr; });
     var chatModels = catByMod.chat;
+    var decisionModels = catByMod.decision || [];
     var imageModels = catByMod.image;
     var videoModels = catByMod.video;
     var ttsModels = catByMod.tts;
@@ -964,7 +1005,7 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
 
     var curFilter = filters[p.id] || 'provider';
     var modelSearchQ = String(searchMap[p.id] || '').trim().toLowerCase();
-    var allModalitiesList = chatModels.concat(imageModels, videoModels, ttsModels, sttModels, rtModels);
+    var allModalitiesList = chatModels.concat(decisionModels, imageModels, videoModels, ttsModels, sttModels, rtModels);
     var totalAllCount = allModalitiesList.length;
     var totalFreeCount = allModalitiesList.filter(isUiModelFree).length;
     var isFilterActive = Boolean(modelSearchQ || curFilter === 'free' || curFilter === 'selected');
@@ -1181,6 +1222,40 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
       '</div>' +
       '</div>' +
 
+      (function () {
+        var filteredDecision = filterProviderModelsList(decisionModels, {
+          filter: curFilter,
+          searchQ: modelSearchQ,
+          modality: 'decision',
+          isSelectedFn: function (m) { return Boolean(profileByModel[m.id]); }
+        });
+        if (decisionModels.length === 0 || (isFilterActive && filteredDecision.length === 0)) return '';
+        var dChips = filteredDecision.map(function (m) {
+          var pr = profileByModel[m.id];
+          var isSel = Boolean(pr);
+          var disp = m.displayName || m.id;
+          var cls = 'mq-model-chip' + (isSel ? ' selected' : '');
+          return (
+            '<span class="' + cls + '" style="height:auto;min-height:27px;padding:3px 9px;gap:5px" title="' + esc(m.id) + '" data-toggle-model-chip="' + esc(p.id) + '" data-model-id="' + esc(m.id) + '" data-model-name="' + esc(disp) + '" data-model-ctx="' + esc(String(m.contextWindowTokens || 128000)) + '">' +
+            (isSel ? '&#10003;' : '') +
+            '<span>' + esc(disp) + '</span>' +
+            '<span class="badge badge-info" style="font-size:9.5px;padding:1px 5px">DECISION</span>' +
+            '</span>'
+          );
+        }).join('');
+        return (
+          '<div class="mq-section-row">' +
+          '<div class="mq-section-label">' + esc(t('决策 / 审核模型', 'Decision / Guardrail')) + '</div>' +
+          '<div class="mq-section-content">' +
+          '<div class="mq-model-grid">' +
+          dChips +
+          '<button type="button" class="mq-model-chip" data-add-custom-modality="' + esc(p.id) + '" data-modality="decision">+ ' + esc(t('添加决策模型', 'Add decision model')) + '</button>' +
+          '</div>' +
+          '</div>' +
+          '</div>'
+        );
+      })() +
+
       renderMediaChipsRow(t('图像模型', 'Image'), 'image', imageModels, mc.imageGen, t('自定义图像模型', 'Add image model'), true) +
       renderMediaChipsRow(t('视频模型', 'Video'), 'video', videoModels, mc.videoGen, t('自定义视频模型', 'Add video model'), isOR) +
       renderMediaChipsRow(t('语音合成', 'TTS'), 'tts', ttsModels, mc.tts, t('自定义 TTS 模型', 'Add TTS model'), isOR) +
@@ -1294,6 +1369,7 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
       '<button type="button" class="btn btn-secondary btn-xs" data-add-custom-modality="' + esc(p.id) + '" data-modality="stt">+ STT</button>' +
       '<button type="button" class="btn btn-secondary btn-xs" data-add-custom-modality="' + esc(p.id) + '" data-modality="tts">+ TTS</button>' +
       '<button type="button" class="btn btn-secondary btn-xs" data-add-custom-modality="' + esc(p.id) + '" data-modality="realtime">+ Realtime</button>' +
+      '<button type="button" class="btn btn-secondary btn-xs" data-add-custom-modality="' + esc(p.id) + '" data-modality="decision">+ Decision</button>' +
       '</div>' +
       '</div>' +
       '</div>' +
@@ -2171,6 +2247,71 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
 
         '<div class="section-head"><span class="section-title">' + esc(t('场景专属路由', 'Scenario Routes')) + '</span></div>' +
         '<div class="scenario-grid" style="margin-bottom:18px">' + scenariosHtml + '</div>' +
+
+        (function () {
+          var ar = cfg.adaptiveRouting || {};
+          var arEnabled = Boolean(ar.enabled);
+          var arModel = ar.classifierModel || '';
+          var arTiers = ar.tiers || {};
+          var allProfs = (cfg && cfg.profiles) || [];
+          var syncedMap = state.syncedCatalogs || (state.modelResp && state.modelResp.syncedCatalogs) || {};
+          var dlSeen = {};
+          var dlOpts = [];
+          Object.keys(syncedMap).forEach(function (pid) {
+            var entry = syncedMap[pid];
+            var models = (entry && Array.isArray(entry.models)) ? entry.models : [];
+            models.forEach(function (m) {
+              if (m && m.modality === 'decision' && !dlSeen[m.id]) {
+                dlSeen[m.id] = true;
+                dlOpts.push('<option value="' + esc(pid + '/' + m.id) + '">' + esc((m.displayName || m.id) + ' (decision)') + '</option>');
+              }
+            });
+          });
+          allProfs.forEach(function (pr) {
+            if (!dlSeen[pr.id]) {
+              dlSeen[pr.id] = true;
+              dlOpts.push('<option value="' + esc(pr.id) + '">' + esc(pr.name + ' (' + pr.model + ')') + '</option>');
+            }
+          });
+          var tierDefs = [
+            { key: 'simple', zh: '简单任务', en: 'Simple' },
+            { key: 'medium', zh: '中等任务', en: 'Medium' },
+            { key: 'complex', zh: '复杂任务', en: 'Complex' }
+          ];
+          var tierRowsHtml = tierDefs.map(function (td) {
+            var curTier = arTiers[td.key] || { profileId: '', effort: 'auto' };
+            var profOpts = '<option value="">' + esc(t('沿用默认路由', 'Inherit default')) + '</option>' +
+              allProfs.map(function (pr) {
+                return '<option value="' + esc(pr.id) + '"' + (curTier.profileId === pr.id ? ' selected' : '') + '>' + esc(pr.name + ' (' + pr.model + ')') + '</option>';
+              }).join('');
+            return (
+              '<div class="row" style="gap:8px;align-items:center;flex-wrap:wrap">' +
+              '<span style="min-width:86px;font-size:12.5px;font-weight:600;color:var(--text-secondary)">' + esc(t(td.zh, td.en)) + '</span>' +
+              '<select class="select" style="flex:1;min-width:180px;height:32px;font-size:12px" data-adaptive-tier-profile="' + esc(td.key) + '">' + profOpts + '</select>' +
+              '<select class="select" data-select-compact="1" style="width:96px;flex-shrink:0" data-adaptive-tier-effort="' + esc(td.key) + '">' + effortOpts(curTier.effort || 'auto') + '</select>' +
+              '</div>'
+            );
+          }).join('');
+          return (
+            '<div class="card-flush" style="margin-bottom:16px" id="adaptiveRoutingCard">' +
+            '<div class="row" style="padding:14px 18px;border-bottom:1px solid var(--border-subtle);justify-content:space-between;gap:12px;flex-wrap:wrap">' +
+            '<div><strong style="font-size:14px">' + esc(t('智能难度路由', 'Adaptive Routing')) + '</strong><div style="font-size:12px;color:var(--text-muted);margin-top:2px">' + esc(t('调用决策模型按任务难度自动分流到不同模型档位（超时或失败自动回退主路由）', 'Classify prompt difficulty via a decision model and route to tier profiles (fail-safe fallback to default route)')) + '</div></div>' +
+            '<div class="row" style="gap:10px;align-items:center">' +
+            '<label class="row" style="gap:7px;font-size:12.5px;cursor:pointer"><input type="checkbox" id="adaptiveRoutingEnabled"' + (arEnabled ? ' checked' : '') + ' /><span>' + esc(t('启用', 'Enabled')) + '</span></label>' +
+            '<button type="button" class="btn btn-secondary btn-sm" id="saveAdaptiveRoutingBtn">' + esc(t('保存', 'Save')) + '</button>' +
+            '</div>' +
+            '</div>' +
+            '<div style="padding:14px 18px;display:flex;flex-direction:column;gap:10px">' +
+            '<div class="row" style="gap:8px;align-items:center;flex-wrap:wrap">' +
+            '<span style="min-width:86px;font-size:12.5px;font-weight:600;color:var(--text-secondary)">' + esc(t('分类模型', 'Classifier')) + '</span>' +
+            '<input class="input mono" id="adaptiveClassifierModel" list="adaptiveClassifierList" style="flex:1;min-width:220px;height:32px;font-size:12px" placeholder="' + esc(t('如 gemini-decision-1 或 profileId / providerId/modelId', 'e.g. gemini-decision-1, profileId, or providerId/modelId')) + '" value="' + esc(arModel) + '" />' +
+            '<datalist id="adaptiveClassifierList">' + dlOpts.join('') + '</datalist>' +
+            '</div>' +
+            tierRowsHtml +
+            '</div>' +
+            '</div>'
+          );
+        })() +
 
         botRoutesCardHtml +
 
@@ -3709,6 +3850,8 @@ export const ADMIN_UI_PAGES_CAPABILITIES_JS = `
     if (saveBtn) saveBtn.onclick = saveRoutingHandler;
     var saveBotRoutesBtn = document.getElementById('saveBotRoutesBtn');
     if (saveBotRoutesBtn) saveBotRoutesBtn.onclick = saveRoutingHandler;
+    var saveAdaptiveRoutingBtn = document.getElementById('saveAdaptiveRoutingBtn');
+    if (saveAdaptiveRoutingBtn) saveAdaptiveRoutingBtn.onclick = saveRoutingHandler;
 
     var addFbBtn = document.getElementById('addFallbackBtn');
     if (addFbBtn) addFbBtn.onclick = function () {
