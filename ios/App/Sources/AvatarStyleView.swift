@@ -47,6 +47,7 @@ struct AvatarStyleView: View {
     }
 
     var body: some View {
+        let _ = session.language
         let p = RokBotPalette.forScheme(scheme)
         VStack(spacing: 0) {
             // Top bar

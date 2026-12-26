@@ -198,6 +198,10 @@ public final class Localize {
         return findEntry(getEffectiveLocaleCode(context)).rtl;
     }
 
+    public static void clearPackCache() {
+        PACK_CACHE.clear();
+    }
+
     public static boolean isChinese(Context context) {
         String code = getEffectiveLocaleCode(context);
         return "zh-CN".equals(code);
@@ -227,20 +231,31 @@ public final class Localize {
         } catch (Throwable ignored) {
             // Fall back to English copy cleanly if asset is absent
         }
-        PACK_CACHE.put(code, map);
+        if (!map.isEmpty()) {
+            PACK_CACHE.put(code, map);
+        }
         return map;
     }
 
-    public static String t(Context context, String zh, String en) {
-        String code = getEffectiveLocaleCode(context);
-        if ("zh-CN".equals(code)) return zh;
-        if ("en".equals(code)) return en;
-        Map<String, String> pack = loadPack(context, code);
+    public static String tForCode(Context context, String code, String zh, String en) {
+        String resolved;
+        if (code == null || code.trim().isEmpty() || LANG_AUTO.equalsIgnoreCase(code.trim())) {
+            resolved = getEffectiveLocaleCode(context);
+        } else {
+            resolved = normalizeLocaleCode(code);
+        }
+        if ("zh-CN".equals(resolved)) return zh;
+        if ("en".equals(resolved)) return en;
+        Map<String, String> pack = loadPack(context, resolved);
         if (pack != null) {
             String translated = pack.get(en);
             if (translated != null && !translated.isEmpty()) return translated;
         }
         return en;
+    }
+
+    public static String t(Context context, String zh, String en) {
+        return tForCode(context, getEffectiveLocaleCode(context), zh, en);
     }
 
     public static String formatClockTime(long epochMs) {

@@ -352,6 +352,7 @@ class MainActivity : ComponentActivity() {
                                         WelcomeScreen(
                                             isDark = isDarkTheme,
                                             isChinese = isChinese,
+                                            currentLanguageKey = dev.rokbot.app.ui.settings.readEffectiveLanguageKey(context, rootConfig.language),
                                             onGetStarted = {
                                                 unpairedNavController.navigate("pairing") {
                                                     launchSingleTop = true
@@ -360,8 +361,8 @@ class MainActivity : ComponentActivity() {
                                             onToggleAppearance = {
                                                 repository.setAppearance(if (isDarkTheme) "light" else "dark")
                                             },
-                                            onToggleLanguage = {
-                                                repository.setLanguage(if (isChinese) "en" else "zh")
+                                            onSelectLanguage = { langKey ->
+                                                repository.setLanguage(langKey)
                                             }
                                         )
                                     }

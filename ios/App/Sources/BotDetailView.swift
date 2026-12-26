@@ -195,6 +195,7 @@ struct BotDetailView: View {
     }
 
     var body: some View {
+        let _ = session.language
         let p = RokBotPalette.forScheme(scheme)
         let agent = currentAgent
         let resolvedStyle = session.resolvedAvatarStyle(for: agent)

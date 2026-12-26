@@ -487,6 +487,7 @@ private struct ChatContentView: View {
     // MARK: Body
 
     var body: some View {
+        let _ = session.language
         withSecondaryPresentations(withLifecycleAndPickers(chatCoreColumn))
     }
 

@@ -7,8 +7,11 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.unit.LayoutDirection
 import dev.rokbot.app.ui.settings.AppUpdateScreen
 import dev.rokbot.app.ui.theme.LocalIsChinese
+import dev.rokbot.app.ui.theme.LocalLocaleCode
 import dev.rokbot.app.ui.theme.RokBotTheme
 
 /**
@@ -34,10 +37,20 @@ class UpdateActivity : ComponentActivity() {
         val startDownload = intent?.getBooleanExtra(EXTRA_START_DOWNLOAD, false) ?: false
         val autoInstall = intent?.getBooleanExtra(EXTRA_AUTO_INSTALL, false) ?: false
         val appearance = Storage.getThemePreference(this) ?: "auto"
-        val isChinese = Localize.isChinese(this)
+        val effectiveLocaleCode = Localize.getEffectiveLocaleCode(this)
+        val isChinese = effectiveLocaleCode == "zh-CN"
+        val layoutDir = if (Localize.findEntry(effectiveLocaleCode).rtl) {
+            LayoutDirection.Rtl
+        } else {
+            LayoutDirection.Ltr
+        }
 
         setContent {
-            CompositionLocalProvider(LocalIsChinese provides isChinese) {
+            CompositionLocalProvider(
+                LocalIsChinese provides isChinese,
+                LocalLocaleCode provides effectiveLocaleCode,
+                androidx.compose.ui.platform.LocalLayoutDirection provides layoutDir
+            ) {
                 RokBotTheme(appearance = appearance) {
                     AppUpdateScreen(
                         onBack = { finish() },

@@ -23,7 +23,7 @@ fun tr(zh: String, en: String): String {
     if (code == "zh-CN" || code == "zh") return zh
     if (code == "en") return en
     val context = LocalContext.current
-    return Localize.t(context, zh, en)
+    return Localize.tForCode(context, code, zh, en)
 }
 
 fun trCtx(context: Context, zh: String, en: String): String {

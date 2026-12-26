@@ -28,6 +28,7 @@ struct ContextInspectorView: View {
     private var convColor: Color { Color(rokHex: "#4F46E5") }
 
     var body: some View {
+        let _ = session.language
         let p = RokBotPalette.forScheme(scheme)
         let titleName = agentName.isEmpty ? (snapshot?.agentName.isEmpty == false ? snapshot!.agentName : agentId) : agentName
 

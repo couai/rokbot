@@ -266,6 +266,7 @@ struct VoiceCallView: View {
     }
 
     var body: some View {
+        let _ = session.language
         let p = RokBotPalette.forScheme(scheme)
 
         ZStack(alignment: .bottom) {

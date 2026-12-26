@@ -301,7 +301,7 @@ fun SettingsHomeScreen(
                 "dark" -> tr("深色", "Dark")
                 else -> tr("跟随系统", "System")
             }
-            val langLabel = friendlyLanguageLabel(readEffectiveLanguageKey(context, state.language), isZh)
+            val langLabel = friendlyLanguageLabel(readEffectiveLanguageKey(context, state.language))
             val freqLabel = when (notifFreq) {
                 "task-complete" -> tr("仅任务完成", "Task complete")
                 "attention-only", "action-needed" -> tr("仅需处理", "Needs attention")

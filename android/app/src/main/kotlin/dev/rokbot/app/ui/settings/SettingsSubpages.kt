@@ -136,6 +136,20 @@ internal fun friendlySoundLabel(soundKey: String, isZh: Boolean): String {
     }
 }
 
+@Composable
+internal fun friendlySoundLabel(soundKey: String): String {
+    val norm = soundKey.trim().lowercase().replace('-', '_')
+    return when (norm) {
+        "ping_1_open_blip", "1_open_blip" -> tr("轻柔提示音", "Open Blip")
+        "ping_2_tick", "2_tick" -> tr("清脆滴答", "Tick")
+        "ping_3_double_tick", "3_double_tick" -> tr("双响提示", "Double Tick")
+        "ping_4_chime_a", "4_chime_a" -> tr("铃音 A", "Chime A")
+        "ping_5_chime_b", "5_chime_b" -> tr("铃音 B", "Chime B")
+        "custom" -> tr("自定义", "Custom")
+        else -> tr("轻柔提示音", "Open Blip")
+    }
+}
+
 internal fun soundKeyToHostId(soundKey: String): String {
     val norm = soundKey.trim().lowercase().replace('_', '-')
     return when {
@@ -156,6 +170,12 @@ internal fun readEffectiveLanguageKey(context: Context, repoLang: String): Strin
 
 internal fun friendlyLanguageLabel(langKey: String, isZh: Boolean): String {
     if (langKey == "auto") return if (isZh) "跟随系统" else "System"
+    return dev.rokbot.nativeapp.Localize.findEntry(langKey).nativeName
+}
+
+@Composable
+internal fun friendlyLanguageLabel(langKey: String): String {
+    if (langKey == "auto") return tr("跟随系统", "System")
     return dev.rokbot.nativeapp.Localize.findEntry(langKey).nativeName
 }
 
@@ -360,7 +380,7 @@ fun AppearanceSubpage(
                 val curAvatarStyle = BotAvatarStyle.fromId(state.avatarStyle)
                 InsetNavRow(
                     title = tr("Bot 图标样式", "Bot Icon Style"),
-                    trailingText = if (isZh) curAvatarStyle.nameZh else curAvatarStyle.nameEn,
+                    trailingText = tr(curAvatarStyle.nameZh, curAvatarStyle.nameEn),
                     leadingIcon = Icons.Rounded.Style,
                     onClick = onOpenAvatarStyle
                 )
@@ -368,7 +388,7 @@ fun AppearanceSubpage(
                 val effLang = readEffectiveLanguageKey(context, state.language)
                 InsetNavRow(
                     title = tr("语言", "Language"),
-                    trailingText = friendlyLanguageLabel(effLang, isZh),
+                    trailingText = friendlyLanguageLabel(effLang),
                     leadingIcon = Icons.Rounded.Translate,
                     onClick = onOpenLanguage
                 )
@@ -492,10 +512,9 @@ fun LanguageSubpage(
 ) {
     val state by repository.homeState.collectAsState()
     val context = LocalContext.current
+    val haptics = rememberRokBotHaptics()
     var search by remember { mutableStateOf("") }
-    var selectedKey by remember(state.language) {
-        mutableStateOf(readEffectiveLanguageKey(context, state.language))
-    }
+    val selectedKey = readEffectiveLanguageKey(context, state.language)
     val allOptions = remember {
         dev.rokbot.nativeapp.Localize.SUPPORTED_LOCALES.map { Triple(it.code, it.nativeName, it.englishName) }
     }
@@ -512,38 +531,134 @@ fun LanguageSubpage(
             value = search,
             onValueChange = { search = it },
             singleLine = true,
+            leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+            trailingIcon = {
+                if (search.isNotEmpty()) {
+                    IconButton(onClick = { search = "" }) {
+                        Icon(Icons.Rounded.Close, contentDescription = tr("清除", "Clear"))
+                    }
+                }
+            },
             placeholder = { Text(tr("搜索语言…", "Search languages...")) },
+            shape = RoundedCornerShape(RokBotRadius.pill),
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 4.dp, vertical = 6.dp)
         )
-        InsetGroup {
-            if (search.isBlank()) {
-                InsetNavRow(
-                    title = tr("跟随系统", "System"),
-                    trailingIcon = if (selectedKey == "auto") Icons.Rounded.Check else null,
-                    onClick = {
-                        selectedKey = "auto"
-                        Storage.setStringPref(context, PREF_LANG_VARIANT, "")
-                        repository.setLanguage("auto")
-                    }
-                )
+        Spacer(Modifier.height(6.dp))
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .verticalScroll(rememberScrollState())
+        ) {
+            InsetGroup {
+                if (search.isBlank()) {
+                    InsetNavRow(
+                        title = tr("跟随系统", "System"),
+                        trailingIcon = if (selectedKey == "auto") Icons.Rounded.Check else null,
+                        onClick = {
+                            haptics.tick()
+                            repository.setLanguage("auto")
+                        }
+                    )
+                }
+                filteredOptions.forEachIndexed { idx, (key, nativeName, englishName) ->
+                    if (idx > 0 || search.isBlank()) InsetDivider()
+                    InsetNavRow(
+                        title = nativeName,
+                        subtitle = if (nativeName != englishName) englishName else null,
+                        trailingIcon = if (selectedKey == key) Icons.Rounded.Check else null,
+                        onClick = {
+                            haptics.tick()
+                            repository.setLanguage(key)
+                        }
+                    )
+                }
             }
-            filteredOptions.forEachIndexed { idx, (key, nativeName, englishName) ->
-                if (idx > 0 || search.isBlank()) InsetDivider()
-                InsetNavRow(
-                    title = nativeName,
-                    subtitle = if (nativeName != englishName) englishName else null,
-                    trailingIcon = if (selectedKey == key) Icons.Rounded.Check else null,
-                    onClick = {
-                        selectedKey = key
-                        Storage.setStringPref(context, PREF_LANG_VARIANT, if (key == "zh-TW") "zh-TW" else "")
-                        repository.setLanguage(key)
-                    }
-                )
-            }
+            Spacer(Modifier.height(24.dp))
         }
     }
+}
+
+@Composable
+fun LanguagePickerDialog(
+    currentLangKey: String,
+    onSelect: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val haptics = rememberRokBotHaptics()
+    val colors = RokBotPalette
+    var search by remember { mutableStateOf("") }
+    val allOptions = remember {
+        dev.rokbot.nativeapp.Localize.SUPPORTED_LOCALES.map { Triple(it.code, it.nativeName, it.englishName) }
+    }
+    val filteredOptions = remember(search) {
+        val q = search.trim().lowercase()
+        if (q.isEmpty()) allOptions
+        else allOptions.filter { (code, native, english) ->
+            code.lowercase().contains(q) || native.lowercase().contains(q) || english.lowercase().contains(q)
+        }
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = colors.bgCard,
+        title = { Text(tr("语言", "Language"), color = colors.textPrimary, fontWeight = FontWeight.SemiBold) },
+        text = {
+            Column(modifier = Modifier.fillMaxWidth().heightIn(max = 420.dp)) {
+                OutlinedTextField(
+                    value = search,
+                    onValueChange = { search = it },
+                    singleLine = true,
+                    leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+                    trailingIcon = {
+                        if (search.isNotEmpty()) {
+                            IconButton(onClick = { search = "" }) {
+                                Icon(Icons.Rounded.Close, contentDescription = tr("清除", "Clear"))
+                            }
+                        }
+                    },
+                    placeholder = { Text(tr("搜索语言…", "Search languages...")) },
+                    shape = RoundedCornerShape(RokBotRadius.pill),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(10.dp))
+                LazyColumn(modifier = Modifier.fillMaxWidth().weight(1f, fill = false)) {
+                    if (search.isBlank()) {
+                        item(key = "auto") {
+                            InsetNavRow(
+                                title = tr("跟随系统", "System"),
+                                trailingIcon = if (currentLangKey == "auto") Icons.Rounded.Check else null,
+                                onClick = {
+                                    haptics.tick()
+                                    onSelect("auto")
+                                    onDismiss()
+                                }
+                            )
+                            InsetDivider()
+                        }
+                    }
+                    items(filteredOptions, key = { it.first }) { (key, nativeName, englishName) ->
+                        InsetNavRow(
+                            title = nativeName,
+                            subtitle = if (nativeName != englishName) englishName else null,
+                            trailingIcon = if (currentLangKey == key) Icons.Rounded.Check else null,
+                            onClick = {
+                                haptics.tick()
+                                onSelect(key)
+                                onDismiss()
+                            }
+                        )
+                        InsetDivider()
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text(tr("关闭", "Close"), color = colors.textPrimary)
+            }
+        }
+    )
 }
 
 @Composable
@@ -825,15 +940,13 @@ fun SoundPreviewSubpage(
         }
     }
 
-    val sounds = remember(isZh) {
-        listOf(
-            Triple("ping_1_open_blip", R.raw.ping_1_open_blip, friendlySoundLabel("ping_1_open_blip", isZh)),
-            Triple("ping_2_tick", R.raw.ping_2_tick, friendlySoundLabel("ping_2_tick", isZh)),
-            Triple("ping_3_double_tick", R.raw.ping_3_double_tick, friendlySoundLabel("ping_3_double_tick", isZh)),
-            Triple("ping_4_chime_a", R.raw.ping_4_chime_a, friendlySoundLabel("ping_4_chime_a", isZh)),
-            Triple("ping_5_chime_b", R.raw.ping_5_chime_b, friendlySoundLabel("ping_5_chime_b", isZh))
-        )
-    }
+    val sounds = listOf(
+        Triple("ping_1_open_blip", R.raw.ping_1_open_blip, friendlySoundLabel("ping_1_open_blip")),
+        Triple("ping_2_tick", R.raw.ping_2_tick, friendlySoundLabel("ping_2_tick")),
+        Triple("ping_3_double_tick", R.raw.ping_3_double_tick, friendlySoundLabel("ping_3_double_tick")),
+        Triple("ping_4_chime_a", R.raw.ping_4_chime_a, friendlySoundLabel("ping_4_chime_a")),
+        Triple("ping_5_chime_b", R.raw.ping_5_chime_b, friendlySoundLabel("ping_5_chime_b"))
+    )
 
     SubpageScaffold(title = tr("通知与音效", "Notifications & Sound"), onBack = onBack) {
         Column(

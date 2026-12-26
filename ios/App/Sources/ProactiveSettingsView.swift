@@ -49,6 +49,7 @@ struct RokBotProactiveSettingsView: View {
     }
 
     var body: some View {
+        let _ = session.language
         let p = RokBotPalette.forScheme(scheme)
         let titleText: String = {
             if let agentId, !agentId.isEmpty {

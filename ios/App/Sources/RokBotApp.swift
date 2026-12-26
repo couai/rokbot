@@ -35,12 +35,16 @@ struct RokBotApp: App {
     }
 
     var body: some Scene {
+        let effectiveLocaleCode = session.effectiveLocaleCode
+        let effectiveLocale = Locale(identifier: effectiveLocaleCode)
+        let layoutDirection: LayoutDirection = AppLanguage.fromCode(effectiveLocaleCode).isRTL ? .rightToLeft : .leftToRight
         WindowGroup {
             RootContentView(session: session)
                 .preferredColorScheme(session.appearance.colorScheme)
                 .tint(RokBotPalette.forScheme(session.appearance.colorScheme ?? .light).textPrimary)
                 .toggleStyle(RokBotMonochromeToggleStyle())
-                .environment(\.layoutDirection, session.language.isRTL || (session.language == .system && L10n.isRTL) ? .rightToLeft : .leftToRight)
+                .environment(\.locale, effectiveLocale)
+                .environment(\.layoutDirection, layoutDirection)
                 .onOpenURL { url in
                     session.handleDeepLink(url)
                 }
@@ -62,6 +66,10 @@ private struct RootContentView: View {
     }
 
     var body: some View {
+        let _ = session.language
+        let effectiveLocaleCode = session.effectiveLocaleCode
+        let effectiveLocale = Locale(identifier: effectiveLocaleCode)
+        let layoutDirection: LayoutDirection = AppLanguage.fromCode(effectiveLocaleCode).isRTL ? .rightToLeft : .leftToRight
         let p = RokBotPalette.forScheme(scheme)
         ZStack(alignment: .top) {
             p.bgPaper.ignoresSafeArea()
@@ -124,19 +132,27 @@ private struct RootContentView: View {
                 }
                 .fullScreenCover(isPresented: $session.isSettingsPresented) {
                     SettingsView(session: session)
+                        .environment(\.locale, effectiveLocale)
+                        .environment(\.layoutDirection, layoutDirection)
                 }
                 .sheet(isPresented: $session.isConnectorsPresented) {
                     UnifiedMarketplaceView(session: session)
+                        .environment(\.locale, effectiveLocale)
+                        .environment(\.layoutDirection, layoutDirection)
                         .presentationDetents([.fraction(0.95)])
                         .presentationCornerRadius(RokBotRadius.sheet)
                 }
                 .sheet(isPresented: $session.isPluginsPresented) {
                     UnifiedMarketplaceView(session: session)
+                        .environment(\.locale, effectiveLocale)
+                        .environment(\.layoutDirection, layoutDirection)
                         .presentationDetents([.fraction(0.95)])
                         .presentationCornerRadius(RokBotRadius.sheet)
                 }
                 .fullScreenCover(isPresented: $session.isAvatarStylePresented) {
                     AvatarStyleView(session: session, targetAgentId: session.avatarStyleTargetAgentId)
+                        .environment(\.locale, effectiveLocale)
+                        .environment(\.layoutDirection, layoutDirection)
                 }
             } else {
                 PairingView(session: session)

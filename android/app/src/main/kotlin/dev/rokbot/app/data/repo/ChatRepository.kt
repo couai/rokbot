@@ -688,12 +688,20 @@ class ChatRepository(
     }
 
     fun setLanguage(lang: String) {
-        val normalized = when (lang.lowercase()) {
-            "zh", "en", "auto" -> lang.lowercase()
-            else -> "auto"
+        val raw = lang.trim()
+        val normalized = if (
+            raw.isEmpty() ||
+            raw.equals(Localize.LANG_AUTO, ignoreCase = true) ||
+            raw.equals("system", ignoreCase = true)
+        ) {
+            Localize.LANG_AUTO
+        } else {
+            Localize.normalizeLocaleCode(raw)
         }
         Localize.setPreferredLanguage(context, normalized)
-        Localize.clearObservedLanguage()
+        if (normalized == Localize.LANG_AUTO) {
+            Localize.clearObservedLanguage()
+        }
         _homeState.update { it.copy(language = normalized) }
     }
 

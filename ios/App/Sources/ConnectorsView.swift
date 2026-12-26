@@ -313,6 +313,7 @@ struct UnifiedMarketplaceView: View {
     }
 
     var body: some View {
+        let _ = session.language
         let content = mainContent
         if embeddedInNavigation {
             content

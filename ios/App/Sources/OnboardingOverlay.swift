@@ -56,6 +56,7 @@ struct OnboardingOverlay: View {
     ]
 
     var body: some View {
+        let _ = session.language
         let p = RokBotPalette.forScheme(scheme)
         let step = steps[min(max(0, currentStep), steps.count - 1)]
         let stepColor = Color(rokHex: step.accentHex)
