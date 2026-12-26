@@ -962,6 +962,9 @@ fun HapticsSubpage(
     }
 }
 
+internal fun canManageHighRiskCommandApproval(accountRole: String): Boolean =
+    accountRole.equals("admin", ignoreCase = true)
+
 @Composable
 fun AutoReviewRulesSubpage(
     repository: ChatRepository,
@@ -980,12 +983,18 @@ fun AutoReviewRulesSubpage(
 
     val rules = state.hostSettings.autoReviewInstructions
     val perm = state.hostSettings.localToolPermission
+    val accountRole = remember(state.profile.role, state.isPaired) {
+        state.profile.role?.takeIf { it.isNotBlank() } ?: Storage.getAccountRole(context).orEmpty()
+    }
+    val isAdmin = canManageHighRiskCommandApproval(accountRole)
+    val highRiskApproval = state.hostSettings.highRiskCommandApprovalEnabled
 
     fun savePatch(
         enabled: Boolean = rules.isEnabled,
         allow: List<String> = rules.allowInstructions,
         block: List<String> = rules.blockInstructions,
         toolPerm: String = perm,
+        highRiskApprovalEnabled: Boolean = highRiskApproval,
         onError: (() -> Unit)? = null
     ) {
         if (saving) return
@@ -994,6 +1003,9 @@ fun AutoReviewRulesSubpage(
             runCatching {
                 repository.updateHostSettingsPatch(buildJsonObject {
                     put("localToolPermission", toolPerm)
+                    if (isAdmin) {
+                        put("highRiskCommandApprovalEnabled", highRiskApprovalEnabled)
+                    }
                     putJsonObject("autoReviewInstructions") {
                         put("isEnabled", enabled)
                         putJsonArray("allowInstructions") { allow.forEach { add(it) } }
@@ -1025,6 +1037,19 @@ fun AutoReviewRulesSubpage(
                     enabled = !saving,
                     onCheckedChange = { savePatch(enabled = it) }
                 )
+                if (isAdmin) {
+                    InsetDivider()
+                    InsetToggleRow(
+                        title = tr("高危命令二次审批", "High-risk command approval"),
+                        subtitle = tr(
+                            "仅管理员 · 拦截 rm -rf、sudo 等命令（关闭后仅对管理员生效，成员仍受保护）",
+                            "Admin only · Confirm rm -rf, sudo, etc. (disabling affects admins only; members remain protected)"
+                        ),
+                        checked = highRiskApproval,
+                        enabled = !saving,
+                        onCheckedChange = { savePatch(highRiskApprovalEnabled = it) }
+                    )
+                }
             }
             SectionLabel(tr("本地工具权限", "Local tool permission"))
             InsetGroup {
@@ -2529,7 +2554,7 @@ fun ModelSettingsSubpage(
     val role = remember(state.profile.role, state.isPaired) {
         state.profile.role?.takeIf { it.isNotBlank() } ?: Storage.getAccountRole(context).orEmpty()
     }
-    val isAdmin = !role.equals("member", ignoreCase = true)
+    val isAdmin = role.equals("admin", ignoreCase = true)
 
     var summaryResp by remember { mutableStateOf<ModelSummaryResponse?>(state.modelSummary) }
     var modelResp by remember { mutableStateOf<ModelGetResponse?>(null) }

@@ -352,13 +352,17 @@ describe('Round 25 Waves 3, 4 & 5: ConnectRPC/Teach/Invites, Kernel Resilience, 
     // PushDispatcher delivers unifiedpush & fans out across push-capable user devices
     const adminUidPush = server.db.getUserByUsername('admin')!.id;
     const deliveredEndpoints: Array<{ url: string; body: Record<string, unknown> }> = [];
-    const mockPushDispatcher = new PushDispatcher(server.db, async (input, init) => {
-      deliveredEndpoints.push({
-        url: String(input),
-        body: JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>,
-      });
-      return new Response('{}', { status: 200 });
-    });
+    const mockPushDispatcher = new PushDispatcher(
+      server.db,
+      async (input, init) => {
+        deliveredEndpoints.push({
+          url: String(input),
+          body: JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>,
+        });
+        return new Response('{}', { status: 200 });
+      },
+      async () => [{ address: '93.184.216.34' }],
+    );
     server.db.upsertDevice({
       id: 'dev-up-test',
       userId: adminUidPush,
@@ -391,11 +395,15 @@ describe('Round 25 Waves 3, 4 & 5: ConnectRPC/Teach/Invites, Kernel Resilience, 
     const pkce = generatePkcePair();
     expect(pkce.codeVerifier.length).toBeGreaterThanOrEqual(40);
     await req('POST', '/api/connectors.install', { id: 'notion', name: 'Notion' });
-    const oauthMgr = new OAuthPkceManager(server.db, server.connectors, async () =>
-      new Response(JSON.stringify({ access_token: 'tok-123', refresh_token: 'ref-456', expires_in: 3600 }), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' },
-      }),
+    const oauthMgr = new OAuthPkceManager(
+      server.db,
+      server.connectors,
+      async () =>
+        new Response(JSON.stringify({ access_token: 'tok-123', refresh_token: 'ref-456', expires_in: 3600 }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      async () => [{ address: '93.184.216.34' }],
     );
     const adminUid = server.db.getUserByUsername('admin')!.id;
     const authInit = oauthMgr.startAuthorization({

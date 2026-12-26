@@ -501,7 +501,7 @@ export class BoxdClient implements BoxClientLike {
   }
 }
 
-const VNC_TICKET_TTL_MS = 10 * 60 * 1000;
+const VNC_TICKET_TTL_MS = 30 * 60 * 1000; // Fixed 30m absolute expiry (no infinite sliding extension)
 
 interface VncTicketEntry {
   agentId: string;
@@ -1380,9 +1380,33 @@ export class BoxManager {
     };
   }
 
+  private isUserAdmin(userId?: string): boolean {
+    if (!userId) return false;
+    try {
+      const row = this.db.db.prepare('SELECT role FROM users WHERE id = ?').get(userId) as { role?: string } | undefined;
+      return row?.role === 'admin';
+    } catch {
+      return false;
+    }
+  }
+
+  private guardHostModeForUser(resolved: ResolvedAgentBox, ownerUserId?: string): ResolvedAgentBox {
+    if (resolved.kind === 'host' && ownerUserId && !this.isUserAdmin(ownerUserId)) {
+      return {
+        kind: 'none',
+        source: resolved.source,
+        mode: 'none',
+        errorCode: 'E_NO_BOX',
+        reason: 'Host execution mode is restricted to administrators.',
+      };
+    }
+    return resolved;
+  }
+
   resolveBoxForUser(userId: string): ResolvedAgentBox {
     const cfg = this.getConfig();
     const eff = this.getEffectiveRegistryState();
+    const isAdmin = this.isUserAdmin(userId);
     const userCfg = eff.userBoxes[userId];
     if (userCfg) {
       if (userCfg.enabled === false || userCfg.executionBoxId === 'none') {
@@ -1395,7 +1419,7 @@ export class BoxManager {
         };
       }
       if (userCfg.executionBoxId === 'host') {
-        return { kind: 'host', source: 'user', mode: 'host' };
+        return this.guardHostModeForUser({ kind: 'host', source: 'user', mode: 'host' }, userId);
       }
       if (userCfg.executionBoxId) {
         return this.resolveExplicitBoxId(userCfg.executionBoxId, 'user', eff, cfg);
@@ -1433,12 +1457,35 @@ export class BoxManager {
         return { kind: 'none', source: 'user', mode: 'none', errorCode: 'E_NO_BOX' };
       }
       if (advOverride.executionBoxId === 'host') {
-        return { kind: 'host', source: 'user', mode: 'host' };
+        return this.guardHostModeForUser({ kind: 'host', source: 'user', mode: 'host' }, userId);
       }
       return this.resolveExplicitBoxId(advOverride.executionBoxId, 'user', eff, cfg);
     }
+    // Fail-closed in per-user / advanced tenant box isolation policy for unassigned non-admin users
+    if (
+      !isAdmin &&
+      (eff.tenantBoxPolicy.mode === 'per-user' || eff.tenantBoxPolicy.mode === 'advanced')
+    ) {
+      return {
+        kind: 'unavailable',
+        source: 'user',
+        mode: 'none',
+        errorCode: 'E_BOX_UNAVAILABLE',
+        reason: `Per-user box isolation (${eff.tenantBoxPolicy.mode}) requires an assigned dedicated box for this account.`,
+      };
+    }
     if (cfg.mode === 'none') return { kind: 'none', source: 'global', mode: 'none' };
-    if (cfg.mode === 'host') return { kind: 'host', source: 'global', mode: 'host' };
+    if (cfg.mode === 'host') {
+      return isAdmin
+        ? { kind: 'host', source: 'global', mode: 'host' }
+        : {
+            kind: 'none',
+            source: 'global',
+            mode: 'none',
+            errorCode: 'E_NO_BOX',
+            reason: 'Host execution mode is restricted to administrators.',
+          };
+    }
     const defBox = eff.boxes.find((b) => b.isDefault && b.enabled !== false) ?? eff.boxes.find((b) => b.enabled !== false);
     if (defBox) {
       const ep = deriveEndpointsFromBox(defBox, cfg.remoteToken);
@@ -1460,6 +1507,18 @@ export class BoxManager {
   resolveBoxForAgent(agentId: string, userId?: string): ResolvedAgentBox {
     const cfg = this.getConfig();
     const eff = this.getEffectiveRegistryState();
+    let ownerUserId = userId;
+    let agentOwnerUserId: string | undefined;
+    try {
+      const agRow = this.db.db.prepare('SELECT owner_user_id FROM agents WHERE id = ?').get(agentId) as
+        | { owner_user_id?: string }
+        | undefined;
+      if (agRow?.owner_user_id) agentOwnerUserId = agRow.owner_user_id;
+    } catch {
+      // ignore
+    }
+    if (!ownerUserId && agentOwnerUserId) ownerUserId = agentOwnerUserId;
+    const effectiveOwnerId = agentOwnerUserId ?? ownerUserId;
     const botBinding = eff.botBindings[agentId];
     if (botBinding) {
       if (botBinding === 'none') {
@@ -1472,20 +1531,9 @@ export class BoxManager {
         };
       }
       if (botBinding === 'host') {
-        return { kind: 'host', source: 'bot', mode: 'host' };
+        return this.guardHostModeForUser({ kind: 'host', source: 'bot', mode: 'host' }, effectiveOwnerId);
       }
       return this.resolveExplicitBoxId(botBinding, 'bot', eff, cfg);
-    }
-    let ownerUserId = userId;
-    if (!ownerUserId) {
-      try {
-        const agRow = this.db.db.prepare('SELECT owner_user_id FROM agents WHERE id = ?').get(agentId) as
-          | { owner_user_id?: string }
-          | undefined;
-        if (agRow?.owner_user_id) ownerUserId = agRow.owner_user_id;
-      } catch {
-        // ignore
-      }
     }
     if (ownerUserId) {
       return this.resolveBoxForUser(ownerUserId);
@@ -1717,7 +1765,6 @@ export class BoxManager {
       this.vncTickets.delete(ticket);
       return null;
     }
-    entry.expiresAtMs = now + VNC_TICKET_TTL_MS;
     return {
       agentId: entry.agentId,
       slot: entry.slot,
@@ -2347,7 +2394,7 @@ export class BoxManager {
       };
     }
     if (resolved.kind === 'unavailable' || !resolved.endpoint) {
-      return { origin: null, isHost: false, isDisabled: false, boxId: resolved.boxId, reason: resolved.reason };
+      return { origin: null, isHost: false, isDisabled: true, boxId: resolved.boxId, reason: resolved.reason };
     }
     return {
       origin: this.resolveVncOriginForEndpoint(resolved.endpoint, ticket.slot),

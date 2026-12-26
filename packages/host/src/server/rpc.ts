@@ -331,17 +331,41 @@ export class RpcRouter {
     switch (method) {
       /* ---------------------- Roster & Agents ---------------------- */
       case 'listAgents': {
-        const recs = this.deps.db.listAgentRecordsForUser(auth.user.id, auth.user.role);
+        const viewAsUserId = optStr(args, 'viewAsUserId', method)?.trim() || undefined;
+        if (viewAsUserId && auth.user.role !== 'admin') {
+          throw forbidden(`${method}: viewAsUserId requires admin role`);
+        }
+        const recs = this.deps.db.listAgentRecordsForUser(
+          auth.user.id,
+          auth.user.role,
+          viewAsUserId ? { viewAsUserId } : undefined,
+        );
         return recs.map((r) => this.deps.db.toAgentSummary(r, slim));
       }
 
       case 'countAgents': {
-        return this.deps.db.listAgentRecordsForUser(auth.user.id, auth.user.role).length;
+        const viewAsUserId = optStr(args, 'viewAsUserId', method)?.trim() || undefined;
+        if (viewAsUserId && auth.user.role !== 'admin') {
+          throw forbidden(`${method}: viewAsUserId requires admin role`);
+        }
+        return this.deps.db.listAgentRecordsForUser(
+          auth.user.id,
+          auth.user.role,
+          viewAsUserId ? { viewAsUserId } : undefined,
+        ).length;
       }
 
       case 'getAgent': {
         const id = str(args, 'id', method, { min: 1 });
-        const rec = this.deps.auth.assertAgentAccess(auth, id);
+        const viewAsUserId = optStr(args, 'viewAsUserId', method)?.trim() || undefined;
+        if (viewAsUserId && auth.user.role !== 'admin') {
+          throw forbidden(`${method}: viewAsUserId requires admin role`);
+        }
+        const rec = this.deps.auth.assertAgentAccess(
+          auth,
+          id,
+          viewAsUserId ? { viewAsUserId } : undefined,
+        );
         return this.deps.db.toAgentSummary(rec, slim);
       }
 
@@ -725,7 +749,7 @@ export class RpcRouter {
           }
         });
         tx();
-        this.deps.bus.publishAgentsSnapshot(auth.user.role === 'admin' ? undefined : auth.user.id);
+        this.deps.bus.publishAgentsSnapshot(auth.user.id);
         return { ok: true, cleared };
       }
 
@@ -916,7 +940,16 @@ export class RpcRouter {
       case 'getAgentTranscriptPage':
       case 'openAgentTail': {
         const id = str(args, 'id', method, { min: 1 });
-        const rec = this.deps.auth.assertAgentAccess(auth, id);
+        const viewAsUserId =
+          method !== 'openAgentTail' ? (optStr(args, 'viewAsUserId', method)?.trim() || undefined) : undefined;
+        if (viewAsUserId && auth.user.role !== 'admin') {
+          throw forbidden(`${method}: viewAsUserId requires admin role`);
+        }
+        const rec = this.deps.auth.assertAgentAccess(
+          auth,
+          id,
+          viewAsUserId ? { viewAsUserId } : undefined,
+        );
         const beforeSeq = optNum(args, 'beforeSeq', method);
         const limit = optNum(args, 'limit', method) ?? 500;
         if (method === 'openAgentTail') {
@@ -949,7 +982,18 @@ export class RpcRouter {
       case 'openAgentWindowed':
       case 'getAgentTranscriptWindow': {
         const id = str(args, 'id', method, { min: 1 });
-        this.deps.auth.assertAgentAccess(auth, id);
+        const viewAsUserId =
+          method === 'getAgentTranscriptWindow'
+            ? (optStr(args, 'viewAsUserId', method)?.trim() || undefined)
+            : undefined;
+        if (viewAsUserId && auth.user.role !== 'admin') {
+          throw forbidden(`${method}: viewAsUserId requires admin role`);
+        }
+        this.deps.auth.assertAgentAccess(
+          auth,
+          id,
+          viewAsUserId ? { viewAsUserId } : undefined,
+        );
         const beforeSeq = optNum(args, 'beforeSeq', method);
         const cap = isMobileClient(req, auth) ? 80 : 120;
         const reqLimit = optNum(args, 'limit', method);
@@ -1041,6 +1085,18 @@ export class RpcRouter {
         const agentId = optStr(args, 'agentId', method);
         if (agentId) this.deps.auth.assertAgentAccess(auth, agentId);
         const clientNonce = str(args, 'clientNonce', method, { min: 1 });
+        const nonceRow = this.deps.db.db
+          .prepare('SELECT agent_id, user_id FROM send_nonces WHERE client_nonce = ?')
+          .get(clientNonce) as { agent_id?: string; user_id?: string } | undefined;
+        if (!nonceRow || nonceRow.user_id !== auth.user.id) {
+          throw notFound(`unknown clientNonce: ${clientNonce}`);
+        }
+        if (agentId && nonceRow.agent_id !== agentId) {
+          throw notFound(`unknown clientNonce: ${clientNonce}`);
+        }
+        if (nonceRow.agent_id) {
+          this.deps.auth.assertAgentAccess(auth, nonceRow.agent_id);
+        }
         const st = this.deps.kernel.getPromptAcceptanceStatus(clientNonce);
         if (!st) throw notFound(`unknown clientNonce: ${clientNonce}`);
         return st;
@@ -2142,9 +2198,16 @@ export class RpcRouter {
       case 'getAgentWorkflows': {
         const id = str(args, 'id', method, { min: 1 });
         this.deps.auth.assertAgentAccess(auth, id);
-        const rows = this.deps.db.db
-          .prepare('SELECT id, name, published_by_user_id FROM skills WHERE agent_id = ? OR agent_id IS NULL')
-          .all(id) as Record<string, unknown>[];
+        const rows =
+          auth.user.role === 'admin'
+            ? (this.deps.db.db
+                .prepare('SELECT id, name, published_by_user_id FROM skills WHERE agent_id = ? OR agent_id IS NULL')
+                .all(id) as Record<string, unknown>[])
+            : (this.deps.db.db
+                .prepare(
+                  'SELECT id, name, published_by_user_id FROM skills WHERE agent_id = ? OR (agent_id IS NULL AND (published = 1 OR published_by_user_id = ?))',
+                )
+                .all(id, auth.user.id) as Record<string, unknown>[]);
         return rows.map((r) => ({
           id: String(r.id),
           name: String(r.name),
@@ -2685,6 +2748,28 @@ export class RpcRouter {
           if (profileId !== null && !cfg.profiles.some((p) => p.id === profileId)) {
             throw badRequest(`unknown profileId: ${profileId}`);
           }
+          if (auth.user.role !== 'admin') {
+            const quota = this.deps.db.getUserQuota(auth.user.id);
+            if (!quota.enabled) {
+              throw forbidden('account model usage is disabled by administrator');
+            }
+            const checkProfileAllowed = (pid: string) => {
+              const prof = cfg.profiles.find((p) => p.id === pid);
+              if (!prof) return;
+              if (quota.allowedProfileIds && quota.allowedProfileIds.length > 0 && !quota.allowedProfileIds.includes(pid)) {
+                throw forbidden(`model profile "${pid}" is not permitted for this account`);
+              }
+              if (
+                quota.allowedProviderIds &&
+                quota.allowedProviderIds.length > 0 &&
+                !quota.allowedProviderIds.includes(prof.providerId)
+              ) {
+                throw forbidden(`model provider "${prof.providerId}" is not permitted for this account`);
+              }
+            };
+            if (profileId !== null) checkProfileAllowed(profileId);
+            for (const fb of fallbacks) checkProfileAllowed(fb.profileId);
+          }
           for (const fb of fallbacks) {
             if (!cfg.profiles.some((p) => p.id === fb.profileId)) {
               throw badRequest(`unknown fallback profileId: ${fb.profileId}`);
@@ -2878,9 +2963,14 @@ export class RpcRouter {
       };
     }
 
+    const viewAsUserId = optStr(args, 'viewAsUserId', method)?.trim() || undefined;
+    if (viewAsUserId && auth.user.role !== 'admin') {
+      throw forbidden(`${method}: viewAsUserId requires admin role`);
+    }
+    const readScope = viewAsUserId ? { viewAsUserId } : undefined;
     const agents = agentId
-      ? [this.deps.auth.assertAgentAccess(auth, agentId)]
-      : this.deps.db.listAgentRecordsForUser(auth.user.id, auth.user.role);
+      ? [this.deps.auth.assertAgentAccess(auth, agentId, readScope)]
+      : this.deps.db.listAgentRecordsForUser(auth.user.id, auth.user.role, readScope);
 
     const lowerQ = query.toLowerCase();
     const bots = includeBots
@@ -2896,7 +2986,10 @@ export class RpcRouter {
             name: ag.name,
             title: ag.title,
             description: ag.description,
-            avatarUrl: ag.avatarPath && fs.existsSync(ag.avatarPath) ? `/avatars/${ag.id}?v=${ag.avatarVersion}` : null,
+            avatarUrl:
+              ag.avatarPath && fs.existsSync(ag.avatarPath)
+                ? `/avatars/${encodeURIComponent(ag.id)}?v=${ag.avatarVersion}&sig=${this.deps.db.signAvatarUrl(ag.id, ag.avatarVersion)}`
+                : null,
             avatarShape: ag.avatarShape,
             avatarColor: ag.avatarColor,
             avatarStyle: ag.avatarStyle ?? 'orb',

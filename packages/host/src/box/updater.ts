@@ -31,11 +31,13 @@ export interface BoxUpdateStatus {
   containerName: string | null;
   containerId: string | null;
   containerFound: boolean;
+  boxReachable: boolean;
   dockerSocketPath: string | null;
   dockerSocketAvailable: boolean;
   currentImage: string | null;
   currentImageId: string | null;
   currentDigest: string | null;
+  digestCheckUnavailable: boolean;
   localTagImageId: string | null;
   currentBoxdVersion: string | null;
   currentImageVersion: string | null;
@@ -665,6 +667,17 @@ export class BoxUpdaterService {
       normalizeDigest(boxdHealth.imageDigest) ||
       normalizeDigest(persisted.lastAppliedDigest) ||
       null;
+    const digestCheckUnavailable = Boolean(
+      remoteDigest && normalizedRepoDigests.length === 0 && currentDigest === null,
+    );
+    const switchedToUpstreamImage = Boolean(
+      remoteDigest &&
+        containerFound &&
+        normalizedRepoDigests.length === 0 &&
+        currentDigest === null &&
+        currentImage &&
+        currentImage !== configuredImage,
+    );
 
     let updateAvailable = false;
     let updateReason: BoxUpdateStatus['updateReason'] = null;
@@ -672,7 +685,8 @@ export class BoxUpdaterService {
     if (
       remoteDigest &&
       ((normalizedRepoDigests.length > 0 && !normalizedRepoDigests.includes(remoteDigest)) ||
-        (normalizedRepoDigests.length === 0 && currentDigest !== remoteDigest))
+        (normalizedRepoDigests.length === 0 && currentDigest !== null && currentDigest !== remoteDigest) ||
+        switchedToUpstreamImage)
     ) {
       updateAvailable = true;
       updateReason = 'upstream_image_digest_changed';
@@ -688,13 +702,16 @@ export class BoxUpdaterService {
       ((boxdHealth.imageVersion && compareSemver(latestVersionRaw, boxdHealth.imageVersion) > 0) ||
         (!boxdHealth.imageVersion &&
           persisted.lastAppliedVersion &&
-          compareSemver(latestVersionRaw, persisted.lastAppliedVersion) > 0) ||
-        (!boxdHealth.imageVersion && !persisted.lastAppliedVersion && manifestDigestRaw))
+          compareSemver(latestVersionRaw, persisted.lastAppliedVersion) > 0))
     ) {
       updateAvailable = true;
       updateReason = 'cloud_manifest_update';
     }
 
+    const configuredContainerName = cfg.containerName || null;
+    const reportedContainerName = dockerSocketAvailable
+      ? containerName
+      : (containerName ?? configuredContainerName);
     const canAutoApply = dockerSocketAvailable && containerFound;
     let unavailableReason: string | null = null;
     if (!dockerSocketAvailable) {
@@ -705,14 +722,16 @@ export class BoxUpdaterService {
 
     const status: BoxUpdateStatus = {
       configuredImage,
-      containerName,
+      containerName: reportedContainerName,
       containerId,
       containerFound,
+      boxReachable: boxdHealth.ok,
       dockerSocketPath: socketPath,
       dockerSocketAvailable,
       currentImage,
       currentImageId,
       currentDigest,
+      digestCheckUnavailable,
       localTagImageId,
       currentBoxdVersion: boxdHealth.version ?? null,
       currentImageVersion: boxdHealth.imageVersion ?? persisted.lastAppliedVersion ?? null,
@@ -725,7 +744,7 @@ export class BoxUpdaterService {
       updateReason,
       canAutoApply,
       unavailableReason,
-      manualCommand: this.buildManualCommand(configuredImage, containerName),
+      manualCommand: this.buildManualCommand(configuredImage, containerName ?? configuredContainerName),
       lastError,
       checkedAt: new Date().toISOString(),
       isLocalOnlyTag: parsedRef.isLocalOnly && !this.opts.registryBaseOverride,

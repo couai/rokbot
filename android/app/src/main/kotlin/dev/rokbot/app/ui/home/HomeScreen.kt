@@ -240,7 +240,7 @@ internal fun filterAgentsByUnreadMode(
         "attention" -> agents.filter { TranscriptNormalizer.classifyGroup(it) == HomeGroupKey.PENDING }
         "unread" -> agents.filter {
             val g = TranscriptNormalizer.classifyGroup(it)
-            g == HomeGroupKey.UNREAD || g == HomeGroupKey.PENDING || it.hasUnread || it.unreadCount > 0
+            g == HomeGroupKey.UNREAD || g == HomeGroupKey.PENDING
         }
         else -> agents
     }
@@ -1322,6 +1322,7 @@ fun HomeScreen(
                 }
 
                 // Bottom floating bar (Connectors 4-squares+ button + Search pill)
+                val isAdminRole = Storage.getAccountRole(context).equals("admin", ignoreCase = true)
                 HomeFloatingBottomBar(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
@@ -1331,6 +1332,7 @@ fun HomeScreen(
                             bottom = maxOf(innerPadding.calculateBottomPadding(), navBottom) + 14.dp
                         )
                         .zIndex(25f),
+                    showConnectors = isAdminRole,
                     onConnectorsClick = onOpenConnectors,
                     onSearchClick = {
                         rbHaptics.tick()
@@ -3841,6 +3843,7 @@ private fun OfflineErrorEmptyState(onRetry: () -> Unit) {
 @Composable
 private fun HomeFloatingBottomBar(
     modifier: Modifier = Modifier,
+    showConnectors: Boolean = true,
     onConnectorsClick: () -> Unit,
     onSearchClick: () -> Unit
 ) {
@@ -3851,6 +3854,7 @@ private fun HomeFloatingBottomBar(
         modifier = modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically
     ) {
+        if (showConnectors) {
         val connectDesc = tr("连接应用", "Connect apps")
         Surface(
             onClick = onConnectorsClick,
@@ -3914,6 +3918,7 @@ private fun HomeFloatingBottomBar(
             }
         }
         Spacer(Modifier.width(12.dp))
+        }
         Surface(
             onClick = onSearchClick,
             interactionSource = searchInteraction,
@@ -4014,7 +4019,7 @@ private fun CreateSectionSheet(
                         Text(tr("暂无可选 Bot", "No Bots available"), color = colors.textMuted, fontSize = 14.sp)
                     }
                 } else {
-                    LazyColumn {
+                    LazyColumn(modifier = Modifier.blockModalSheetBottomBounce()) {
                         items(agents, key = { it.id }) { agent ->
                             val picked = agent.id in selectedIds
                             Row(

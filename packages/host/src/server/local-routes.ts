@@ -28,6 +28,7 @@ import type { EventBus } from '../events/bus.js';
 import type { CuaRelay } from '../kernel/cua-relay.js';
 import { isUserVoiceHabitCandidate, type AgentKernel } from '../kernel/kernel.js';
 import { sanitizeOAuthErrorMessage, type ModelOAuthManager } from '../kernel/oauth-providers.js';
+import { stripThinkTagBlocks } from '../kernel/providers/think-tag-filter.js';
 import type { FetchLike } from '../kernel/providers/types.js';
 import type { ModelRouter } from '../kernel/router.js';
 import { isValidCron, type AutomationScheduler } from '../kernel/scheduler.js';
@@ -35,6 +36,40 @@ import { normalizeAvatarStyle, type AgentRecord, type HostDatabase } from '../st
 import { buildUsageOverview, buildUsageReport } from '../storage/usage.js';
 import { badRequest, conflict, forbidden, HttpError, notFound, parseCookies, readBody, readJson, sendJson } from '../util/http.js';
 import { newToken, sha256Hex, uuid } from '../util/ids.js';
+import { RateLimiter } from '../util/rate-limit.js';
+const migrateUploadLimiter = new RateLimiter();
+const mediaQuotaLimiter = new RateLimiter();
+
+function startOfUtcDayMs(nowMs = Date.now()): number {
+  const d = new Date(nowMs);
+  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
+}
+
+function enforceMemberMediaQuota(
+  db: HostDatabase,
+  auth: AuthContext,
+  group: 'search' | 'suggestions' | 'voice' | 'avatar',
+  opts?: { checkDailySpend?: boolean },
+): void {
+  if (auth.user.role === 'admin') return;
+  const quota = db.getUserQuota(auth.user.id);
+  if (!quota.enabled) {
+    throw forbidden('account quota disabled by admin');
+  }
+  const rpmLimit = quota.mediaRpmLimit != null && quota.mediaRpmLimit > 0 ? quota.mediaRpmLimit : 30;
+  const rate = mediaQuotaLimiter.check(`${auth.user.id}:${group}`, rpmLimit, 60_000);
+  if (!rate.ok) {
+    throw new HttpError(429, `rate limit exceeded for ${group} (${rpmLimit}/min)`, {
+      'Retry-After': String(rate.retryAfterSec),
+    });
+  }
+  if (opts?.checkDailySpend !== false && quota.dailySpendLimitUsd != null && quota.dailySpendLimitUsd > 0) {
+    const spent = db.getUserSpendAndTokens(auth.user.id, startOfUtcDayMs()).spendUsd;
+    if (spent >= quota.dailySpendLimitUsd) {
+      throw new HttpError(429, 'daily spend quota exceeded');
+    }
+  }
+}
 import { generateArtisticAvatarPng } from '../util/png.js';
 import type { HotReloadResult, HotReloadScope } from './app.js';
 import {
@@ -579,12 +614,14 @@ export async function handleLocalRoute(
 
   /* ---------------------------- 1b. Search & Link Preview ---------------------------- */
   if (pathname === '/local/search' && method === 'POST') {
+    enforceMemberMediaQuota(deps.db, auth, 'search', { checkDailySpend: false });
     const body = (await readJson(req, 64 * 1024)) as Record<string, unknown>;
     sendJson(res, 200, deps.rpc.runSearchMessages(body, 'searchMessages', auth, false));
     return true;
   }
 
   if (pathname === '/local/search' && method === 'GET') {
+    enforceMemberMediaQuota(deps.db, auth, 'search', { checkDailySpend: false });
     const q = url.searchParams.get('q') ?? url.searchParams.get('query') ?? '';
     const agentId = url.searchParams.get('agentId') ?? undefined;
     const limitParam = url.searchParams.get('limit');
@@ -625,9 +662,30 @@ export async function handleLocalRoute(
     return true;
   }
 
+  /* ---------------------- Admin Tenant Directory (Read-Only Switcher) ---------------------- */
+  if (pathname === '/local/admin/tenants' && method === 'GET') {
+    if (auth.user.role !== 'admin') throw forbidden('admin role required');
+    const counts = new Map<string, number>();
+    const countRows = deps.db.db
+      .prepare('SELECT owner_user_id, COUNT(*) AS cnt FROM agents GROUP BY owner_user_id')
+      .all() as Array<{ owner_user_id: string; cnt: number }>;
+    for (const r of countRows) counts.set(r.owner_user_id, Number(r.cnt));
+    const tenants = deps.db.listUsers().map((u) => ({
+      id: u.id,
+      username: u.username,
+      displayName: u.displayName,
+      role: u.role,
+      botCount: counts.get(u.id) ?? 0,
+    }));
+    sendJson(res, 200, { ok: true, tenants });
+    return true;
+  }
+
   /* ---------------------------- 2-6. Model ---------------------------- */
   if (pathname === '/local/model/summary' && method === 'GET') {
     const canEditDefaultRoute = auth.user.role === 'admin' || auth.hasAdminStepUp;
+    const isAdminViewer = auth.user.role === 'admin' || auth.hasAdminStepUp;
+    const ownedAgentIds = new Set(deps.db.listOwnedAgentRecords(auth.user.id).map((a) => a.id));
     const pub = deps.router.getPublicResponse(canEditDefaultRoute);
     const cfg = pub.config;
     const provMap = new Map(cfg.providers.map((p) => [p.id, p]));
@@ -655,19 +713,27 @@ export async function handleLocalRoute(
         providerName: prov?.name ?? pr.providerId,
         model: pr.model,
         authType: prov?.authType ?? ('api-key' as const),
-        ...(prov?.accountLabel ? { accountLabel: prov.accountLabel } : {}),
-        ...(oauthStatus ? { oauthStatus } : {}),
-        ...(typeof prov?.oauthExpiresAtMs === 'number' ? { oauthExpiresAtMs: prov.oauthExpiresAtMs } : {}),
+        ...(isAdminViewer && prov?.accountLabel ? { accountLabel: prov.accountLabel } : {}),
+        ...(isAdminViewer && oauthStatus ? { oauthStatus } : {}),
+        ...(isAdminViewer && typeof prov?.oauthExpiresAtMs === 'number'
+          ? { oauthExpiresAtMs: prov.oauthExpiresAtMs }
+          : {}),
         ...(pr.efforts ? { efforts: pr.efforts } : { efforts: ['default', 'low', 'medium', 'high'] as EffortLevel[] }),
         ...(pr.contextWindowTokens !== undefined ? { contextWindowTokens: pr.contextWindowTokens } : {}),
         ...(pr.summaryThresholdTokens !== undefined ? { summaryThresholdTokens: pr.summaryThresholdTokens } : {}),
       };
     });
+    const scopedBotRoutes: Record<string, ModelRoute> = {};
+    for (const [aid, route] of Object.entries(cfg.botRoutes ?? {})) {
+      if (ownedAgentIds.has(aid) && route) {
+        scopedBotRoutes[aid] = route;
+      }
+    }
     sendJson(res, 200, {
       ok: true,
       revision: pub.reload.revision,
       defaultRoute: cfg.defaultRoute,
-      botRoutes: cfg.botRoutes ?? {},
+      botRoutes: scopedBotRoutes,
       profiles,
       canEditDefaultRoute,
     });
@@ -888,6 +954,7 @@ export async function handleLocalRoute(
 
   /* ------------------------- 10-21. Suggestions ------------------------- */
   if (pathname === '/local/suggestions' && method === 'POST') {
+    enforceMemberMediaQuota(deps.db, auth, 'suggestions');
     const body = (await readJson(req, 128 * 1024)) as Record<string, unknown>;
     const agentId = String(body.agentId ?? '');
     const agentRec = agentId ? deps.auth.assertAgentAccess(auth, agentId) : null;
@@ -939,9 +1006,10 @@ export async function handleLocalRoute(
                 },
                 'suggestions',
               )) {
-                if (event.type === 'text') raw += event.delta;
+                if (event.type === 'discard-prefix-as-reasoning') raw = '';
+                else if (event.type === 'text') raw += event.delta;
               }
-              const m = /\[[\s\S]*\]/.exec(raw);
+              const m = /\[[\s\S]*\]/.exec(stripThinkTagBlocks(raw));
               if (m) {
                 const arr = JSON.parse(m[0]) as unknown[];
                 const cleaned = arr.map((x) => sanitizeUserVoiceText(String(x ?? ''))).filter(Boolean).slice(0, 3);
@@ -1000,9 +1068,10 @@ export async function handleLocalRoute(
               },
               'suggestions',
             )) {
-              if (event.type === 'text') raw += event.delta;
+              if (event.type === 'discard-prefix-as-reasoning') raw = '';
+              else if (event.type === 'text') raw += event.delta;
             }
-            const m = /\[[\s\S]*\]/.exec(raw);
+            const m = /\[[\s\S]*\]/.exec(stripThinkTagBlocks(raw));
             if (m) {
               const arr = JSON.parse(m[0]) as unknown[];
               aiSuggestions = arr.map((x) => sanitizeUserVoiceText(String(x ?? ''))).filter(Boolean).slice(0, 3);
@@ -1049,6 +1118,7 @@ export async function handleLocalRoute(
   }
 
   if (pathname === '/local/suggestions/complete' && method === 'POST') {
+    enforceMemberMediaQuota(deps.db, auth, 'suggestions');
     const ac = new AbortController();
     const onClose = () => {
       if (!res.writableEnded) ac.abort();
@@ -1123,9 +1193,10 @@ export async function handleLocalRoute(
             },
             'suggestions',
           )) {
-            if (event.type === 'text') raw += event.delta;
+            if (event.type === 'discard-prefix-as-reasoning') raw = '';
+            else if (event.type === 'text') raw += event.delta;
           }
-          const suffix = raw.replace(/[\r\n]+/g, ' ').slice(0, 80);
+          const suffix = stripThinkTagBlocks(raw).replace(/[\r\n]+/g, ' ').slice(0, 80);
           if (suffix.trim() && isUserVoiceHabitCandidate(text.trim() + suffix)) {
             completion = suffix;
             source = 'model';
@@ -1961,8 +2032,8 @@ export async function handleLocalRoute(
       throw new HttpError(401, 'currentPassword is incorrect');
     }
     passwordFailureTracker.delete(rlKey);
-    if (newPassword.length < 4 || newPassword.length > 128) {
-      throw badRequest('newPassword must be 4..128 characters');
+    if (newPassword.length < 8 || newPassword.length > 128) {
+      throw badRequest('newPassword must be 8..128 characters');
     }
     deps.db.updateUserPassword(auth.user.id, hashPassword(newPassword));
 
@@ -2267,7 +2338,16 @@ export async function handleLocalRoute(
 
   if (pathname === '/local/device/push/test' && method === 'POST') {
     const body = (await readJson(req, 32 * 1024)) as Record<string, unknown>;
-    const agentId = typeof body.agentId === 'string' ? body.agentId : 'main';
+    const rawAgentId = typeof body.agentId === 'string' && body.agentId.trim() ? body.agentId.trim() : '';
+    let agentId = rawAgentId;
+    if (agentId) {
+      deps.auth.assertAgentAccess(auth, agentId);
+    } else {
+      const owned = deps.db.db
+        .prepare('SELECT id FROM agents WHERE owner_user_id = ? ORDER BY created_at_ms ASC LIMIT 1')
+        .get(auth.user.id) as { id?: string } | undefined;
+      agentId = owned?.id ?? '';
+    }
     const bypassForeground = body.bypassForeground !== false;
     const fg = deps.bus.hasForegroundClient(auth.user.id);
     const suppressed = fg && !bypassForeground;
@@ -2502,6 +2582,7 @@ export async function handleLocalRoute(
   }
 
   if (pathname === '/local/voice/session' && method === 'POST') {
+    enforceMemberMediaQuota(deps.db, auth, 'voice');
     const body = (await readJson(req, 32 * 1024)) as Record<string, unknown>;
     const agentId = String(body.agentId ?? '');
     deps.auth.assertAgentAccess(auth, agentId);
@@ -2541,6 +2622,7 @@ export async function handleLocalRoute(
   }
 
   if (pathname === '/local/voice/replay' && method === 'POST') {
+    enforceMemberMediaQuota(deps.db, auth, 'voice');
     const body = (await readJson(req, 64 * 1024)) as Record<string, unknown>;
     const agentId = String(body.agentId ?? '');
     deps.auth.assertAgentAccess(auth, agentId);
@@ -2559,6 +2641,7 @@ export async function handleLocalRoute(
 
   /* ------------------------- 65. Avatar Generate ------------------------- */
   if (pathname === '/local/avatar/generate' && method === 'POST') {
+    enforceMemberMediaQuota(deps.db, auth, 'avatar');
     const body = (await readJson(req, 64 * 1024)) as Record<string, unknown>;
     const prompt = String(body.prompt ?? '').trim();
     if (!prompt) {
@@ -3019,6 +3102,13 @@ export async function handleLocalRoute(
   const computerUpdatePendingMatch = /^\/local\/updates\/computers\/([^/]+)\/pending$/.exec(pathname);
   if (computerUpdatePendingMatch && method === 'GET') {
     const compId = decodeURIComponent(computerUpdatePendingMatch[1]!);
+    const comp = deps.cuaRelay.getComputer(compId);
+    if (!comp) throw notFound(`computer not found: ${compId}`);
+    if (!comp.userId || comp.userId !== auth.user.id) {
+      if (auth.user.role !== 'admin' || (comp.userId && comp.userId !== auth.user.id)) {
+        throw forbidden('access denied to computer');
+      }
+    }
     const command = deps.cuaRelay.getPendingComputerUpdateCommand(compId, { markDispatched: true });
     sendJson(res, 200, { ok: true, command });
     return true;
@@ -3027,6 +3117,13 @@ export async function handleLocalRoute(
   const computerUpdateStatusMatch = /^\/local\/updates\/computers\/([^/]+)\/status$/.exec(pathname);
   if (computerUpdateStatusMatch && method === 'POST') {
     const compId = decodeURIComponent(computerUpdateStatusMatch[1]!);
+    const existingComp = deps.cuaRelay.getComputer(compId);
+    if (!existingComp) throw notFound(`computer not found: ${compId}`);
+    if (!existingComp.userId || existingComp.userId !== auth.user.id) {
+      if (auth.user.role !== 'admin' || (existingComp.userId && existingComp.userId !== auth.user.id)) {
+        throw forbidden('access denied to computer');
+      }
+    }
     const body = (await readJson(req, 16 * 1024).catch(() => ({}))) as Record<string, unknown>;
     const computer = deps.cuaRelay.recordComputerUpdateStatus(compId, {
       state: typeof body.state === 'string' ? body.state : undefined,
@@ -3036,14 +3133,18 @@ export async function handleLocalRoute(
       error: body.error === null ? null : typeof body.error === 'string' ? body.error : undefined,
       commandId: typeof body.commandId === 'string' ? body.commandId : undefined,
     });
-    deps.bus.publish('desktop-update-status', {
-      computerId: compId,
-      state: computer.updateState,
-      progress: computer.updateProgress,
-      appVersion: computer.appVersion,
-      latestVersion: computer.latestVersion,
-      error: computer.updateError,
-    });
+    deps.bus.publish(
+      'desktop-update-status',
+      {
+        computerId: compId,
+        state: computer.updateState,
+        progress: computer.updateProgress,
+        appVersion: computer.appVersion,
+        latestVersion: computer.latestVersion,
+        error: computer.updateError,
+      },
+      existingComp.userId ? { ownerUserId: String(existingComp.userId) } : undefined,
+    );
     sendJson(res, 200, { ok: true, computer });
     return true;
   }
@@ -3062,7 +3163,7 @@ export async function handleLocalRoute(
   if (pathname === '/local/migrate/tokens' && method === 'POST') {
     const body = (await readJson(req, 32 * 1024)) as Record<string, unknown>;
     const tokens = deps.db.getJsonScope<Record<string, unknown>[]>(`migrate_tokens:${auth.user.id}`, []);
-    const id = `mig-${uuid().slice(0, 10)}`;
+    const id = `mig-${newToken()}`;
     const now = Date.now();
     const scope = typeof body.scope === 'string' ? body.scope : 'single';
     const prompt = `Export your ${scope} RokBot memory, skills, and routines to ${origin}/local/migrate/upload/${id}`;
@@ -3105,26 +3206,32 @@ export async function handleLocalRoute(
 
   const migUploadMatch = /^\/local\/migrate\/upload\/([^/]+)$/.exec(pathname);
   if (migUploadMatch && method === 'POST') {
+    const ip = req.socket?.remoteAddress || 'unknown';
+    migrateUploadLimiter.consumeOrThrow(`mig-up:${auth.user.id}:${ip}`, 10, 60_000, 'migration upload rate limit exceeded');
     const tokenId = decodeURIComponent(migUploadMatch[1]!);
     const tokens = deps.db.getJsonScope<Record<string, unknown>[]>(`migrate_tokens:${auth.user.id}`, []);
     const tok = tokens.find((t) => t.id === tokenId);
+    if (!tok || tok.active === false || (typeof tok.expiresAt === 'number' && tok.expiresAt <= Date.now())) {
+      throw notFound('invalid or expired migration token');
+    }
+    const existingPackages = deps.db.getJsonScope<ParsedMigrationPackage[]>(`migrate_packages:${auth.user.id}`, []);
+    if (existingPackages.length >= 20) {
+      throw badRequest('maximum stored migration packages (20) reached; delete old packages first');
+    }
     const rawBuf = await readBody(req, 32 * 1024 * 1024);
     const pkg = parseMigrationPayload(
       rawBuf,
       String(req.headers['content-type'] ?? ''),
       tokenId,
-      String(tok?.scope ?? 'single'),
-      String(tok?.label ?? 'Uploaded Migration Package'),
+      String(tok.scope ?? 'single'),
+      String(tok.label ?? 'Uploaded Migration Package'),
     );
-    const packages = deps.db.getJsonScope<ParsedMigrationPackage[]>(`migrate_packages:${auth.user.id}`, []);
-    packages.unshift(pkg);
+    const packages = [pkg, ...existingPackages].slice(0, 20);
     deps.db.setJsonScope(`migrate_packages:${auth.user.id}`, packages);
-    if (tok) {
-      deps.db.setJsonScope(
-        `migrate_tokens:${auth.user.id}`,
-        tokens.map((t) => (t.id === tokenId ? { ...t, uploads: Number(t.uploads ?? 0) + 1 } : t)),
-      );
-    }
+    deps.db.setJsonScope(
+      `migrate_tokens:${auth.user.id}`,
+      tokens.map((t) => (t.id === tokenId ? { ...t, uploads: Number(t.uploads ?? 0) + 1 } : t)),
+    );
     sendJson(res, 201, { ok: true, package: pkg });
     return true;
   }
@@ -3903,6 +4010,7 @@ export async function handleLocalRoute(
     const handled = await handleConnectorRoutes(req, res, url, sub, deps.connectors, deps.cuaRelay, {
       oauth: deps.oauth,
       userId: auth.user.id,
+      role: auth.user.role,
       origin,
     });
     if (handled) return true;

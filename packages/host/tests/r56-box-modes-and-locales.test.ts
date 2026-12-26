@@ -217,8 +217,15 @@ describe('Host Box modes (none / host / remote) & public 38-locale API', () => {
       expect(docJson.doctor.mode).toBe('host');
       expect(docJson.doctor.hostname.length).toBeGreaterThan(0);
 
-      // Headless host VNC card message
-      const vncRes = await fetch(`${ctx.server.url}/vnc/desktop/vnc.html?ticket=${ctx.server.boxManager.issueVncTicket('main', 'desktop')}`);
+      // Headless host VNC card message (admin-bound ticket succeeds; unbound/member ticket fails closed 403)
+      const unboundVncRes = await fetch(
+        `${ctx.server.url}/vnc/desktop/vnc.html?ticket=${ctx.server.boxManager.issueVncTicket('main', 'desktop')}`,
+      );
+      expect(unboundVncRes.status).toBe(403);
+
+      const vncRes = await fetch(
+        `${ctx.server.url}/vnc/desktop/vnc.html?ticket=${ctx.server.boxManager.issueVncTicket('main', 'desktop', '1', { userId: ctx.userId })}`,
+      );
       expect(vncRes.status).toBe(200);
       expect(await vncRes.text()).toContain('Host Box Mode');
     } finally {

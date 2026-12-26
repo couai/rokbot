@@ -3,6 +3,7 @@ import type { FetchLike } from '../kernel/providers/types.js';
 import type { HostDatabase } from '../storage/db.js';
 import { badRequest, notFound } from '../util/http.js';
 import { newToken } from '../util/ids.js';
+import { assertSafeEndpointUrlSync, assertSafeFetchUrl, type DnsLookupFn } from '../util/ssrf.js';
 import type { ConnectorsManager } from './manager.js';
 
 /**
@@ -32,24 +33,11 @@ export function generatePkcePair(): { codeVerifier: string; codeChallenge: strin
 }
 
 function validateOAuthEndpointUrl(raw: string, label: string): URL {
-  let parsed: URL;
   try {
-    parsed = new URL(raw);
-  } catch {
-    throw badRequest(`invalid ${label}`);
+    return assertSafeEndpointUrlSync(raw, false);
+  } catch (err) {
+    throw badRequest(`${label}: ${err instanceof Error ? err.message : 'invalid URL'}`);
   }
-  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-    throw badRequest(`${label} must use http or https scheme`);
-  }
-  const host = parsed.hostname.toLowerCase();
-  if (
-    host === '169.254.169.254' ||
-    host === 'metadata.google.internal' ||
-    host.endsWith('.internal')
-  ) {
-    throw badRequest(`${label} targets a forbidden metadata host`);
-  }
-  return parsed;
 }
 
 export class OAuthPkceManager {
@@ -59,6 +47,7 @@ export class OAuthPkceManager {
     private readonly db: HostDatabase,
     private readonly connectors: ConnectorsManager,
     private readonly fetchImpl: FetchLike = globalThis.fetch as FetchLike,
+    private readonly lookupFn?: DnsLookupFn,
   ) {}
 
   startAuthorization(params: {
@@ -135,6 +124,11 @@ export class OAuthPkceManager {
     };
 
     if (entry.tokenUrl && entry.clientId) {
+      try {
+        await assertSafeFetchUrl(entry.tokenUrl, false, this.lookupFn);
+      } catch (err) {
+        throw badRequest(`tokenUrl blocked: ${err instanceof Error ? err.message : 'unsafe URL'}`);
+      }
       const form = new URLSearchParams({
         grant_type: 'authorization_code',
         code: params.code,
@@ -163,6 +157,7 @@ export class OAuthPkceManager {
       };
     }
 
+    const entryUser = this.db.getUserById(entry.userId);
     const account = this.connectors.addAccount(entry.connectorId, {
       label: params.label?.trim() || 'OAuth 2.1 Account',
       accessToken: String(tokenPayload.accessToken ?? ''),
@@ -170,6 +165,7 @@ export class OAuthPkceManager {
       expiresAtMs: typeof tokenPayload.expiresAtMs === 'number' ? tokenPayload.expiresAtMs : Date.now() + 3600_000,
       scopes: entry.scopes,
       setDefault: true,
+      ownerUserId: entryUser?.role === 'admin' ? null : entry.userId,
       extraCredentials: {
         tokenType: tokenPayload.tokenType ?? 'Bearer',
         ...(typeof tokenPayload.tokenUrl === 'string' ? { tokenUrl: tokenPayload.tokenUrl } : {}),
@@ -206,6 +202,11 @@ export class OAuthPkceManager {
     let nextExp = Date.now() + 3600_000;
 
     if (tokenUrl && clientId) {
+      try {
+        await assertSafeFetchUrl(tokenUrl, false, this.lookupFn);
+      } catch (err) {
+        throw badRequest(`tokenUrl blocked: ${err instanceof Error ? err.message : 'unsafe URL'}`);
+      }
       const form = new URLSearchParams({
         grant_type: 'refresh_token',
         refresh_token: refreshToken,

@@ -425,9 +425,12 @@ fun MessageBubbleView(
 
                 val hasQuote = !item.replyTo.isNullOrBlank() && !quotedPreview.isNullOrBlank()
                 val hasEditedBadge = item.editedAtMs != null && item.editedAtMs > 0L
-                val linkLift = remember(item.content, item.isStreaming, showLinkPreviews) {
-                    if (showLinkPreviews) applyLinkLift(item.content, item.isStreaming)
-                    else LinkLiftResult(item.content, emptyList(), false)
+                val sanitizedContent = remember(item.content, item.isUser) {
+                    if (item.isUser) item.content else TranscriptNormalizer.stripThinkingTags(item.content)
+                }
+                val linkLift = remember(sanitizedContent, item.isStreaming, showLinkPreviews) {
+                    if (showLinkPreviews) applyLinkLift(sanitizedContent, item.isStreaming)
+                    else LinkLiftResult(sanitizedContent, emptyList(), false)
                 }
                 val displayContent = linkLift.displayContent
                 val imageAttachments = remember(item.attachments) { item.attachments.filter { isImageAttachment(it) } }
@@ -440,8 +443,8 @@ fun MessageBubbleView(
                     false
                 } else if (linkLift.omitEmptyBubble && !hasQuote && !hasEditedBadge) {
                     false
-                } else if (displayContent.isBlank() && !hasQuote && !hasEditedBadge && !item.isStreaming &&
-                    (imageAttachments.isNotEmpty() || nonImageAttachments.isNotEmpty())
+                } else if (displayContent.isBlank() && !hasQuote && !hasEditedBadge &&
+                    (imageAttachments.isNotEmpty() || nonImageAttachments.isNotEmpty() || !item.isUser)
                 ) {
                     false
                 } else {
@@ -574,15 +577,15 @@ fun MessageBubbleView(
                                 val isActiveFind = findHighlights.activeEntryId == item.entryId
 
                                 if (segments.isEmpty()) {
-                                    Surface(
-                                        shape = bubbleShape,
-                                        color = bubbleColor,
-                                        modifier = bubbleModifier
-                                            .widthIn(max = bubbleMaxWidth)
-                                            .alpha(sendingAlpha)
-                                    ) {
-                                        Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
-                                            if (hasEditedBadge) {
+                                    if (hasEditedBadge) {
+                                        Surface(
+                                            shape = bubbleShape,
+                                            color = bubbleColor,
+                                            modifier = bubbleModifier
+                                                .widthIn(max = bubbleMaxWidth)
+                                                .alpha(sendingAlpha)
+                                        ) {
+                                            Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
                                                 Text(
                                                     text = tr("已编辑", "Edited"),
                                                     color = textColor.copy(alpha = 0.6f),

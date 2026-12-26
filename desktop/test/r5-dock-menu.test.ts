@@ -15,6 +15,7 @@ describe('Round 5 B2: macOS Dock Menu Builder', () => {
       onToggleSpotlight,
       onOpenAgent,
       onOpenHostAdmin,
+      isAdmin: true,
       attentionBots: [
         { id: 'bot-1', name: 'Alpha', label: 'Approval' },
         { id: 'bot-2', name: 'Beta', label: '2 unread' },

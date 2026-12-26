@@ -21,6 +21,7 @@ export interface TrayStateSnapshot {
   badgeCount?: number;
   attentionBots?: TrayAttentionBot[];
   language?: TrayLanguage;
+  isAdmin?: boolean;
 }
 
 export interface TrackedTrayAgent {
@@ -276,13 +277,17 @@ export function buildTrayMenuTemplate(
         deps.onMenuCommand('settings');
       },
     },
-    {
-      label: tMain('打开 Host 管理后台', 'Open Host Admin Console', lang),
-      click: () => {
-        if (deps.onOpenHostAdmin) deps.onOpenHostAdmin();
-        else deps.onMenuCommand('open-host-admin');
-      },
-    },
+    ...(state.isAdmin === true
+      ? [
+          {
+            label: tMain('打开 Host 管理后台', 'Open Host Admin Console', lang),
+            click: () => {
+              if (deps.onOpenHostAdmin) deps.onOpenHostAdmin();
+              else deps.onMenuCommand('open-host-admin');
+            },
+          } as MenuItemConstructorOptions,
+        ]
+      : []),
     { type: 'separator' },
     {
       label: tMain('CUA 紧急停止', 'CUA Emergency Stop', lang),
@@ -389,6 +394,7 @@ export interface DockMenuDeps {
   onOpenHostAdmin?: () => void;
   attentionBots?: TrayAttentionBot[];
   language?: TrayLanguage;
+  isAdmin?: boolean;
 }
 
 export function buildDockMenuTemplate(deps: DockMenuDeps): MenuItemConstructorOptions[] {
@@ -434,13 +440,17 @@ export function buildDockMenuTemplate(deps: DockMenuDeps): MenuItemConstructorOp
         deps.onMenuCommand('settings');
       },
     },
-    {
-      label: tMain('打开 Host 管理台', 'Open Host Admin Console', lang),
-      click: () => {
-        if (deps.onOpenHostAdmin) deps.onOpenHostAdmin();
-        else deps.onMenuCommand('open-host-admin');
-      },
-    },
+    ...(deps.isAdmin === true
+      ? [
+          {
+            label: tMain('打开 Host 管理台', 'Open Host Admin Console', lang),
+            click: () => {
+              if (deps.onOpenHostAdmin) deps.onOpenHostAdmin();
+              else deps.onMenuCommand('open-host-admin');
+            },
+          } as MenuItemConstructorOptions,
+        ]
+      : []),
   ];
 }
 
@@ -452,6 +462,7 @@ export function installApplicationMenu(
   onToggleSpotlight?: () => void,
   onCheckForUpdates?: () => void,
   language: TrayLanguage = 'en',
+  isAdmin = false,
 ): void {
   const isMac = process.platform === 'darwin';
   const lang = language;
@@ -477,13 +488,17 @@ export function installApplicationMenu(
               },
               { type: 'separator' as const },
               { label: tMain('设置…', 'Settings…', lang), accelerator: 'CmdOrCtrl+,', click: send('settings') },
-              {
-                label: tMain('打开 Host 管理台', 'Open Host Admin Console', lang),
-                click: () => {
-                  if (onOpenHostAdmin) onOpenHostAdmin();
-                  else onMenuCommand('open-host-admin');
-                },
-              },
+              ...(isAdmin
+                ? [
+                    {
+                      label: tMain('打开 Host 管理台', 'Open Host Admin Console', lang),
+                      click: () => {
+                        if (onOpenHostAdmin) onOpenHostAdmin();
+                        else onMenuCommand('open-host-admin');
+                      },
+                    } as MenuItemConstructorOptions,
+                  ]
+                : []),
               { type: 'separator' as const },
               { role: 'hide' as const, label: tMain('隐藏 RokBot', 'Hide RokBot', lang) },
               { role: 'hideOthers' as const, label: tMain('隐藏其他', 'Hide Others', lang) },
@@ -504,13 +519,17 @@ export function installApplicationMenu(
               { type: 'separator' as const },
               { label: tMain('检查更新…', 'Check for Updates…', lang), click: () => onCheckForUpdates?.() },
               { label: tMain('设置…', 'Settings…', lang), accelerator: 'CmdOrCtrl+,', click: send('settings') },
-              {
-                label: tMain('打开 Host 管理台', 'Open Host Admin Console', lang),
-                click: () => {
-                  if (onOpenHostAdmin) onOpenHostAdmin();
-                  else onMenuCommand('open-host-admin');
-                },
-              },
+              ...(isAdmin
+                ? [
+                    {
+                      label: tMain('打开 Host 管理台', 'Open Host Admin Console', lang),
+                      click: () => {
+                        if (onOpenHostAdmin) onOpenHostAdmin();
+                        else onMenuCommand('open-host-admin');
+                      },
+                    } as MenuItemConstructorOptions,
+                  ]
+                : []),
               { label: tMain('退出', 'Quit', lang), accelerator: 'CmdOrCtrl+Q', click: onQuit },
             ]
           : []),

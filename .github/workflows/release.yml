@@ -261,6 +261,7 @@ jobs:
     timeout-minutes: 45
     strategy:
       fail-fast: false
+      max-parallel: 1
       matrix:
         arch: [arm64, x64]
     steps:

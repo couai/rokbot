@@ -709,6 +709,18 @@ body,
   max-width: 320px;
 }
 
+.rok-table-fullscreen {
+  margin: 0;
+  overflow: auto;
+}
+
+@media (min-width: 1024px) {
+  .rok-table-fullscreen .rok-table-wrap th,
+  .rok-table-fullscreen .rok-table-wrap td {
+    max-width: min(460px, 38vw);
+  }
+}
+
 .rok-table-wrap tr {
   background-color: transparent;
 }

@@ -53,8 +53,6 @@ import {
 } from './AttachmentPreview';
 
 const CHUNK_SIZE = 512 * 1024; // 512 KiB per API_CONTRACT §2.3
-const MAX_FILE_BYTES = 25 * 1024 * 1024;
-const MAX_VIDEO_BYTES = 200 * 1024 * 1024;
 const MAX_MEDIA_ATTACHMENTS = 6;
 const MAX_TOTAL_ATTACHMENTS = 20;
 const VIDEO_EXT = /\.(mp4|mov|webm|mkv|avi|m4v|mpeg|mpg|ogv)$/i;
@@ -1094,15 +1092,6 @@ export const Composer: React.FC<ComposerProps> = ({ agent }) => {
           continue;
         }
         mediaCount += 1;
-      }
-
-      const limit = isVideo ? MAX_VIDEO_BYTES : MAX_FILE_BYTES;
-      if (file.size > limit) {
-        pushToast(
-          bi(`${file.name} 超出大小限制`, `${file.name} exceeds size limit`, lang),
-          'danger',
-        );
-        continue;
       }
 
       totalCount += 1;

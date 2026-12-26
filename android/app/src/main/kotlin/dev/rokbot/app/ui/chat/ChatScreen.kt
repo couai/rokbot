@@ -181,8 +181,6 @@ import kotlin.math.hypot
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
-private const val MAX_STANDARD_UPLOAD_BYTES = 25L * 1024L * 1024L
-private const val MAX_VIDEO_UPLOAD_BYTES = 200L * 1024L * 1024L
 private const val STALE_OPEN_TASK_MS = 24L * 60L * 60L * 1000L
 private const val STALE_IN_PROGRESS_TASK_MS = 6L * 60L * 60L * 1000L
 private const val RECENT_SENT_TTL_MS = 10L * 60L * 1000L
@@ -1115,9 +1113,7 @@ fun ChatScreen(
         homeState.agents.find { it.id == agentId } ?: AgentSummary(id = agentId, name = agentId)
     }
     val otherUnreadCount = remember(homeState.agents, agentId) {
-        homeState.agents.count { a ->
-            a.id != agentId && !a.isHiddenFromSidebar && (a.hasUnread || a.unreadCount > 0)
-        }
+        TranscriptNormalizer.countOtherUnreadAgents(homeState.agents, agentId)
     }
     val timeZone = homeState.hostSettings.userTimeZone.takeIf { homeState.hostSettings.userTimeZoneOverride }
     val isRunning = agent.isRunning || agent.isComposingMessage
@@ -2117,26 +2113,10 @@ fun ChatScreen(
                     )
                 }
 
-                val isVideo = metaMime?.startsWith("video/", ignoreCase = true) == true ||
-                    listOf(".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v", ".mpeg", ".mpg", ".ogv")
-                        .any { metaName.lowercase(Locale.US).endsWith(it) }
-                val limitBytes = if (isVideo) MAX_VIDEO_UPLOAD_BYTES else MAX_STANDARD_UPLOAD_BYTES
-
                 if (metaSize == 0L) {
                     composerAttachments.removeAll { it.id == itemId }
                     RokBotHaptics.reject(hostView)
                     Toast.makeText(context, trZh(isZh, "无法发送空文件（0 B）", "Cannot attach an empty file (0 B)"), Toast.LENGTH_SHORT).show()
-                    return@launch
-                }
-                if (metaSize > limitBytes) {
-                    composerAttachments.removeAll { it.id == itemId }
-                    RokBotHaptics.reject(hostView)
-                    val limitMb = limitBytes / (1024L * 1024L)
-                    Toast.makeText(
-                        context,
-                        trZh(isZh, "文件超过 ${limitMb} MB 上限", "File exceeds the $limitMb MB limit"),
-                        Toast.LENGTH_SHORT
-                    ).show()
                     return@launch
                 }
 

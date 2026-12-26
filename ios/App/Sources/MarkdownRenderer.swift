@@ -465,16 +465,8 @@ struct MarkdownRenderer: View {
                 activeFindOccurrence: activeFindOccurrence
             )
 
-        case .thinking(_, let content, let isUnclosed):
-            CollapsibleThinkingAccordion(
-                content: content,
-                isStreaming: isUnclosed,
-                accentColor: accentColor,
-                palette: p,
-                findQuery: findQuery,
-                isActiveFindEntry: isActiveFindEntry,
-                activeFindOccurrence: activeFindOccurrence
-            )
+        case .thinking(_, _, _):
+            EmptyView()
 
         case .table(_, let headers, let alignments, let rows):
             StandaloneMarkdownTableCard(

@@ -8,7 +8,18 @@ import { useUiStore } from '@/stores/ui-store';
 
 describe('Round 32: Host Update Backend Config & App Update Notice', () => {
   beforeEach(() => {
-    useSessionStore.setState({ lang: 'zh', hostVersion: '0.1.0' });
+    useSessionStore.setState({
+      lang: 'zh',
+      hostVersion: '0.1.0',
+      activeAccount: {
+        id: 'acc-admin',
+        gatewayUrl: 'http://127.0.0.1:18990',
+        deviceId: 'dev-1',
+        label: 'Admin',
+        pairedAt: 1,
+        user: { id: 'u1', username: 'admin', displayName: 'Admin', role: 'admin' },
+      },
+    });
     useUiStore.setState({ updatesRevision: 0, appUpdateNotice: null });
   });
 

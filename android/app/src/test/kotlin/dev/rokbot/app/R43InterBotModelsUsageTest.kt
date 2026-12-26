@@ -133,7 +133,7 @@ class R43InterBotModelsUsageTest {
         ).jsonObject
         val memberSummary = synthesizeModelSummaryFromLegacy(memberJson)
         assertTrue(memberSummary.ok)
-        assertTrue(memberSummary.canEditDefaultRoute)
+        assertFalse(memberSummary.canEditDefaultRoute)
         assertEquals(1, memberSummary.profiles.size)
     }
 

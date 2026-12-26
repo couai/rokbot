@@ -22,6 +22,7 @@ import {
   type SseEvent,
   type StreamDecoder,
 } from './sse-lines.js';
+import { ThinkTagSplitter } from './think-tag-filter.js';
 import {
   createProviderAdaptationState,
   ProviderError,
@@ -218,6 +219,10 @@ class OpenAiResponsesDecoder implements StreamDecoder {
   private readonly callsByItemId = new Map<string, PendingResponseCall>();
   private readonly callsByIndex = new Map<number, PendingResponseCall>();
   private readonly reasoningByIndex = new Map<number, PendingReasoningItem>();
+  private readonly itemMetaById = new Map<string, { type: string; phase?: string }>();
+  private readonly itemMetaByIndex = new Map<number, { type: string; phase?: string }>();
+  private readonly reasoningPartKeys = new Set<string>();
+  private readonly thinkSplitter = new ThinkTagSplitter();
   private emittedToolCalls = 0;
   private stopReason: DoneReason | undefined;
   private responseModel: string;
@@ -296,15 +301,46 @@ class OpenAiResponsesDecoder implements StreamDecoder {
         return [];
       }
 
-      case 'response.output_text.delta': {
-        if (typeof data.delta === 'string' && data.delta.length > 0) {
-          return [{ type: 'text', delta: data.delta }];
+      case 'response.content_part.added': {
+        const part = data.part as Record<string, unknown> | undefined;
+        const partType = typeof part?.type === 'string' ? part.type.toLowerCase() : '';
+        if (
+          partType === 'reasoning_text' ||
+          partType === 'summary_text' ||
+          partType === 'thinking' ||
+          partType === 'thought'
+        ) {
+          const contentIndex = typeof data.content_index === 'number' ? data.content_index : 0;
+          if (typeof data.item_id === 'string' && data.item_id) {
+            this.reasoningPartKeys.add(`${data.item_id}:${contentIndex}`);
+          }
+          if (typeof data.output_index === 'number') {
+            this.reasoningPartKeys.add(`idx:${data.output_index}:${contentIndex}`);
+          }
         }
         return [];
       }
 
+      case 'response.output_text.delta': {
+        if (typeof data.delta !== 'string' || data.delta.length === 0) return [];
+        const itemId = typeof data.item_id === 'string' && data.item_id ? data.item_id : undefined;
+        const outputIndex = typeof data.output_index === 'number' ? data.output_index : undefined;
+        const contentIndex = typeof data.content_index === 'number' ? data.content_index : 0;
+        const meta =
+          (itemId ? this.itemMetaById.get(itemId) : undefined) ??
+          (outputIndex !== undefined ? this.itemMetaByIndex.get(outputIndex) : undefined);
+        const isReasoningPart =
+          (itemId !== undefined && this.reasoningPartKeys.has(`${itemId}:${contentIndex}`)) ||
+          (outputIndex !== undefined && this.reasoningPartKeys.has(`idx:${outputIndex}:${contentIndex}`));
+        if (meta?.type === 'reasoning' || meta?.phase === 'commentary' || isReasoningPart) {
+          return [{ type: 'reasoning', delta: data.delta }];
+        }
+        return this.thinkSplitter.push(data.delta);
+      }
+
       case 'response.reasoning_summary_text.delta':
-      case 'response.reasoning_text.delta': {
+      case 'response.reasoning_text.delta':
+      case 'response.reasoning.delta': {
         if (typeof data.delta !== 'string' || data.delta.length === 0) return [];
         const outputIndex = typeof data.output_index === 'number' ? data.output_index : 0;
         const itemId = typeof data.item_id === 'string' ? data.item_id : undefined;
@@ -321,14 +357,22 @@ class OpenAiResponsesDecoder implements StreamDecoder {
 
       case 'response.output_item.added': {
         const item = data.item as Record<string, unknown> | undefined;
+        const outputIndex = typeof data.output_index === 'number' ? data.output_index : this.callsByIndex.size;
+        const rawItemId = typeof item?.id === 'string' && item.id ? item.id : undefined;
+        if (item) {
+          const meta = {
+            type: String(item.type ?? ''),
+            ...(typeof item.phase === 'string' ? { phase: item.phase } : {}),
+          };
+          if (rawItemId) this.itemMetaById.set(rawItemId, meta);
+          this.itemMetaByIndex.set(outputIndex, meta);
+        }
         if (item?.type === 'reasoning') {
-          const outputIndex = typeof data.output_index === 'number' ? data.output_index : 0;
-          this.getOrCreateReasoning(outputIndex, typeof item.id === 'string' ? item.id : undefined);
+          this.getOrCreateReasoning(outputIndex, rawItemId);
           return [];
         }
         if (item?.type !== 'function_call') return [];
-        const outputIndex = typeof data.output_index === 'number' ? data.output_index : this.callsByIndex.size;
-        const itemId = typeof item.id === 'string' && item.id ? item.id : `idx_${outputIndex}`;
+        const itemId = rawItemId ?? `idx_${outputIndex}`;
         const callId = typeof item.call_id === 'string' && item.call_id ? item.call_id : itemId;
         const name = typeof item.name === 'string' ? item.name : '';
         const args = typeof item.arguments === 'string' ? item.arguments : '';
@@ -364,9 +408,19 @@ class OpenAiResponsesDecoder implements StreamDecoder {
       case 'response.output_item.done': {
         const item = data.item as Record<string, unknown> | undefined;
         if (!item) return [];
+        const doneItemId = typeof item.id === 'string' && item.id ? item.id : undefined;
+        const doneOutputIndex = typeof data.output_index === 'number' ? data.output_index : undefined;
+        {
+          const meta = {
+            type: String(item.type ?? ''),
+            ...(typeof item.phase === 'string' ? { phase: item.phase } : {}),
+          };
+          if (doneItemId) this.itemMetaById.set(doneItemId, meta);
+          if (doneOutputIndex !== undefined) this.itemMetaByIndex.set(doneOutputIndex, meta);
+        }
         if (item.type === 'reasoning') {
-          const outputIndex = typeof data.output_index === 'number' ? data.output_index : 0;
-          const entry = this.getOrCreateReasoning(outputIndex, typeof item.id === 'string' ? item.id : undefined);
+          const outputIndex = doneOutputIndex ?? 0;
+          const entry = this.getOrCreateReasoning(outputIndex, doneItemId);
           const out: StreamEvent[] = [];
           if (Array.isArray(item.summary) && item.summary.length > 0 && entry.summary.length === 0) {
             entry.summary = (item.summary as Array<{ text?: unknown }>).map((p) =>
@@ -382,6 +436,9 @@ class OpenAiResponsesDecoder implements StreamDecoder {
             out.push(this.emitReasoningSignature(entry, item.encrypted_content, entry.summary.length > 0 || !entry.reasoning));
           }
           return out;
+        }
+        if (item.type === 'message') {
+          return this.thinkSplitter.finish();
         }
         if (item.type !== 'function_call') return [];
         const itemId = typeof item.id === 'string' ? item.id : undefined;
@@ -483,7 +540,7 @@ class OpenAiResponsesDecoder implements StreamDecoder {
   }
 
   finish(): { events: StreamEvent[]; stopReason: DoneReason } {
-    const events: StreamEvent[] = [];
+    const events: StreamEvent[] = [...this.thinkSplitter.finish()];
     const remaining = [...this.callsByIndex.values()]
       .filter((c) => !c.emitted)
       .sort((a, b) => a.outputIndex - b.outputIndex);

@@ -413,14 +413,21 @@ export function executeMigrationImport(
     createdBots.push({ id: agentId, name: bot.name, messagesImported: msgCount });
   }
 
+  const ownerFallbackAgentId =
+    createdBots[0]?.id ??
+    (db.db
+      .prepare('SELECT id FROM agents WHERE owner_user_id = ? ORDER BY created_at_ms ASC LIMIT 1')
+      .get(userId) as { id?: string } | undefined)?.id ??
+    null;
   let skillsImported = 0;
   for (const sk of pkg.skills) {
+    if (!ownerFallbackAgentId) break;
     db.db
       .prepare(
         `INSERT INTO skills (id, agent_id, name, description, content, published, created_at_ms, updated_at_ms)
          VALUES (?, ?, ?, ?, ?, 0, ?, ?)`,
       )
-      .run(`sk-${uuid().slice(0, 10)}`, createdBots[0]?.id ?? 'main', sk.name, sk.description, sk.content, now, now);
+      .run(`sk-${uuid().slice(0, 10)}`, ownerFallbackAgentId, sk.name, sk.description, sk.content, now, now);
     skillsImported += 1;
   }
 

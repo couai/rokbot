@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import path from 'node:path';
@@ -397,9 +398,24 @@ export function readImageDimensions(buf: Buffer): { width: number; height: numbe
   return null;
 }
 
-export function maxSizeForFilename(name: string): number {
-  const ext = path.extname(name).toLowerCase().replace(/^\./, '');
-  return VIDEO_EXTS.has(ext) ? MAX_VIDEO_BYTES : MAX_DEFAULT_BYTES;
+export function maxSizeForFilename(_name: string): number {
+  return Number.MAX_SAFE_INTEGER;
+}
+
+function computeFileSha256Sync(absPath: string): string {
+  const hash = createHash('sha256');
+  const buf = Buffer.allocUnsafe(1024 * 1024);
+  const fd = fs.openSync(absPath, 'r');
+  try {
+    while (true) {
+      const n = fs.readSync(fd, buf, 0, buf.length, null);
+      if (n <= 0) break;
+      hash.update(n === buf.length ? buf : buf.subarray(0, n));
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  return hash.digest('hex');
 }
 
 export class AttachmentService {
@@ -497,10 +513,6 @@ export class AttachmentService {
   uploadSingle(agentId: string, userId: string, filenameRaw: string, bytesBase64: string): { path: string } {
     const filename = validateFilename(filenameRaw);
     const buf = Buffer.from(bytesBase64, 'base64');
-    const limit = maxSizeForFilename(filename);
-    if (buf.length > limit) {
-      throw new HttpError(413, 'attachment exceeds size limit');
-    }
     return this.commitBuffer(agentId, userId, filename, buf);
   }
 
@@ -514,9 +526,8 @@ export class AttachmentService {
     bytesBase64: string;
   }): { committedPath?: string } {
     const filename = validateFilename(params.filename);
-    const limit = maxSizeForFilename(filename);
-    if (params.totalSize < 0 || params.totalSize > limit) {
-      throw new HttpError(413, 'attachment exceeds size limit');
+    if (params.totalSize < 0 || !Number.isSafeInteger(params.totalSize)) {
+      throw badRequest('invalid totalSize');
     }
     if (params.offset < 0 || !Number.isInteger(params.offset)) {
       throw badRequest('invalid offset');
@@ -581,15 +592,53 @@ export class AttachmentService {
     }
 
     if (complete && params.offset + chunk.length === params.totalSize) {
-      const assembled = fs.readFileSync(partPath).subarray(0, params.totalSize);
       fs.rmSync(metaPath, { force: true });
-      fs.rmSync(partPath, { force: true });
-      const { path: committedPath } = this.commitBuffer(params.agentId, params.userId, filename, assembled);
+      const { path: committedPath } = this.commitStagedFile(
+        params.agentId,
+        params.userId,
+        filename,
+        partPath,
+        params.totalSize,
+      );
       return { committedPath };
     }
 
     fs.writeFileSync(metaPath, JSON.stringify(meta));
     return {};
+  }
+
+  private commitStagedFile(
+    agentId: string,
+    userId: string,
+    filename: string,
+    partPath: string,
+    totalSize: number,
+  ): { path: string } {
+    const dir = path.join(this.db.agentsDir, agentId, 'attachments');
+    fs.mkdirSync(dir, { recursive: true });
+    const stored = `${Date.now()}-${uuid().slice(0, 8)}-${filename}`;
+    const absPath = path.join(dir, stored);
+    fs.truncateSync(partPath, totalSize);
+    const sha = computeFileSha256Sync(partPath);
+    try {
+      fs.renameSync(partPath, absPath);
+    } catch (err) {
+      const code = (err as { code?: string }).code;
+      if (code === 'EXDEV') {
+        fs.copyFileSync(partPath, absPath);
+        fs.rmSync(partPath, { force: true });
+      } else {
+        throw err;
+      }
+    }
+    const mime = mimeForFilename(filename);
+    this.db.db
+      .prepare(
+        `INSERT INTO attachments (id, agent_id, user_id, file_name, file_path, mime_type, size_bytes, sha256, created_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(uuid(), agentId, userId, filename, absPath, mime, totalSize, sha, Date.now());
+    return { path: absPath };
   }
 
   private commitBuffer(agentId: string, userId: string, filename: string, buf: Buffer): { path: string } {

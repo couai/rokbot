@@ -35,6 +35,8 @@ export const Modal: React.FC<ModalProps> = ({
 
   if (!open) return null;
 
+  const widthClass = /(?:^|\s)w-\S+/.test(maxWidthClass) ? maxWidthClass : `w-full ${maxWidthClass}`;
+
   const content = (
     <div
       data-testid={testId}
@@ -47,7 +49,7 @@ export const Modal: React.FC<ModalProps> = ({
         role="dialog"
         aria-modal="true"
         aria-label={title}
-        className={`rok-modal-pop w-full ${maxWidthClass} max-h-[92vh] flex flex-col bg-[var(--rok-bg-card)] border border-[var(--rok-border-subtle)] rounded-t-[28px] sm:rounded-[22px] shadow-[var(--rok-shadow-floating)] rok-squircle overflow-hidden`}
+        className={`rok-modal-pop ${widthClass} max-h-[92vh] flex flex-col bg-[var(--rok-bg-card)] border border-[var(--rok-border-subtle)] rounded-t-[28px] sm:rounded-[22px] shadow-[var(--rok-shadow-floating)] rok-squircle overflow-hidden`}
       >
         {title !== undefined && (
           <div className="flex items-center justify-between px-4 py-3 border-b border-[var(--rok-border-subtle)] bg-[var(--rok-bg-header)]">

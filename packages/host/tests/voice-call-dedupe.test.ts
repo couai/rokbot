@@ -311,22 +311,21 @@ describe('Voice Call Receipt Deduplication & Session CallId Consistency', () => 
     expect(rOtherAgent.body.deduplicated).toBe(false);
     expect(getVoiceReceipts(botB.id)).toHaveLength(1);
 
-    // Same agent, different user (member owns bot, admin also has access) within 10s MUST NOT collide across users
-    const sharedBot = (await call('createAgent', { name: 'SharedVoiceBot' }, memberToken)).body.agent;
+    // Personal scope isolation: admin cannot mutate (recordVoiceCall on) member's private bot from everyday chat API
+    const memberBot = (await call('createAgent', { name: 'MemberVoiceBot' }, memberToken)).body.agent;
     const rAdmin = await call(
       'recordVoiceCall',
-      { agentId: sharedBot.id, startedAtMs: now - 2000, endedAtMs: now, durationMs: 2000 },
+      { agentId: memberBot.id, startedAtMs: now - 2000, endedAtMs: now, durationMs: 2000 },
       adminToken,
     );
     const rMember = await call(
       'recordVoiceCall',
-      { agentId: sharedBot.id, startedAtMs: now - 2000, endedAtMs: now + 500, durationMs: 2500 },
+      { agentId: memberBot.id, startedAtMs: now - 2000, endedAtMs: now + 500, durationMs: 2500 },
       memberToken,
     );
-    expect(rAdmin.status).toBe(200);
+    expect(rAdmin.status).toBe(404);
     expect(rMember.status).toBe(200);
-    expect(rMember.body.entryId).not.toBe(rAdmin.body.entryId);
     expect(rMember.body.deduplicated).toBe(false);
-    expect(getVoiceReceipts(sharedBot.id)).toHaveLength(2);
+    expect(getVoiceReceipts(memberBot.id)).toHaveLength(1);
   });
 });

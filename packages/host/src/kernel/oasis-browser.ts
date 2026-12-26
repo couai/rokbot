@@ -36,6 +36,7 @@ export async function runOasisAction(
   cfg?: OasisClientConfig,
 ): Promise<{ output: Record<string, unknown>; isError?: boolean }> {
   const sanitizedArgs: Record<string, unknown> = { ...args };
+  delete sanitizedArgs.sessionId;
   if (typeof sanitizedArgs.url === 'string' && sanitizedArgs.url.trim()) {
     sanitizedArgs.url = validateBrowserUrl(sanitizedArgs.url);
   }
@@ -50,7 +51,7 @@ export async function runOasisAction(
     const resp = await fetchFn(`${bridgeUrl}/v1/${op}`, {
       method: 'POST',
       headers,
-      body: JSON.stringify({ sessionId, ...sanitizedArgs }),
+      body: JSON.stringify({ ...sanitizedArgs, sessionId }),
     });
     const text = await resp.text();
     let parsed: Record<string, unknown> = {};

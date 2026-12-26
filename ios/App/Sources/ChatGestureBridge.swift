@@ -308,13 +308,22 @@ struct ChatTranscriptGestureBridge: UIViewRepresentable {
 
             kvoTokens = [
                 scrollView.observe(\.contentOffset, options: [.new]) { [weak self] sv, _ in
-                    self?.scheduleEmitScrollMetrics(for: sv)
+                    Task { @MainActor [weak self, weak sv] in
+                        guard let self, let sv else { return }
+                        self.scheduleEmitScrollMetrics(for: sv)
+                    }
                 },
                 scrollView.observe(\.contentSize, options: [.new]) { [weak self] sv, _ in
-                    self?.scheduleEmitScrollMetrics(for: sv)
+                    Task { @MainActor [weak self, weak sv] in
+                        guard let self, let sv else { return }
+                        self.scheduleEmitScrollMetrics(for: sv)
+                    }
                 },
                 scrollView.observe(\.bounds, options: [.new]) { [weak self] sv, _ in
-                    self?.scheduleEmitScrollMetrics(for: sv)
+                    Task { @MainActor [weak self, weak sv] in
+                        guard let self, let sv else { return }
+                        self.scheduleEmitScrollMetrics(for: sv)
+                    }
                 }
             ]
             scheduleEmitScrollMetrics(for: scrollView)

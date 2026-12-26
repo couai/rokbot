@@ -226,6 +226,7 @@ CREATE TABLE IF NOT EXISTS token_usage_events (
   created_at_ms INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_token_usage_events_created ON token_usage_events(created_at_ms);
+CREATE INDEX IF NOT EXISTS idx_token_usage_events_user_created ON token_usage_events(user_id, created_at_ms);
 
 CREATE TABLE IF NOT EXISTS skill_revisions (
   id TEXT PRIMARY KEY,
@@ -416,6 +417,7 @@ CREATE TABLE IF NOT EXISTS usage_ledger (
   created_at_ms INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_usage_created ON usage_ledger(created_at_ms);
+CREATE INDEX IF NOT EXISTS idx_usage_user_created ON usage_ledger(user_id, created_at_ms);
 
 CREATE TABLE IF NOT EXISTS canvases (
   id TEXT PRIMARY KEY,
@@ -821,5 +823,34 @@ export function openSqlite(dbPath: string): Database.Database {
   ensureColumn(db, 'model_oauth_accounts', 'policy_json', "TEXT NOT NULL DEFAULT '{}'");
   ensureColumn(db, 'model_oauth_accounts', 'last_quota_json', 'TEXT');
   ensureColumn(db, 'model_oauth_accounts', 'last_quota_at_ms', 'INTEGER');
+  // Multi-tenant isolation columns & user_quotas table
+  ensureColumn(db, 'connectors', 'owner_user_id', 'TEXT');
+  ensureColumn(db, 'connectors', 'shared_with_members', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn(db, 'connector_accounts', 'owner_user_id', 'TEXT');
+  ensureColumn(db, 'auto_approve_rules', 'owner_user_id', 'TEXT');
+  ensureColumn(db, 'webhooks', 'owner_user_id', 'TEXT');
+  try {
+    db.exec(
+      `UPDATE webhooks
+         SET owner_user_id = (SELECT owner_user_id FROM agents WHERE agents.id = webhooks.agent_id)
+       WHERE owner_user_id IS NULL AND agent_id IS NOT NULL`,
+    );
+  } catch {
+    // ignore if legacy table shape differs
+  }
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS user_quotas (
+      user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      allowed_profile_ids_json TEXT,
+      allowed_provider_ids_json TEXT,
+      daily_spend_limit_usd REAL,
+      monthly_spend_limit_usd REAL,
+      daily_token_limit INTEGER,
+      concurrency_limit INTEGER,
+      media_rpm_limit INTEGER,
+      updated_at_ms INTEGER NOT NULL
+    );
+  `);
   return db;
 }

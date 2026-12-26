@@ -2,7 +2,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { AuthContext } from '../auth/service.js';
 import type { HostDatabase } from '../storage/db.js';
 import { normalizeAvatarStyle } from '../storage/db.js';
-import { badRequest, conflict, notFound, readJson, sendJson } from '../util/http.js';
+import { badRequest, conflict, forbidden, notFound, readJson, sendJson } from '../util/http.js';
 import { computeUnifiedDiff } from '../util/diff.js';
 import { newToken, uuid } from '../util/ids.js';
 import { decryptVaultSecret, encryptVaultSecret } from '../util/vault-crypto.js';
@@ -249,6 +249,8 @@ export function createSkillReviewProposal(
     reason?: string;
     authorType?: string;
     turnId?: string | null;
+    actorUserId?: string;
+    actorRole?: 'admin' | 'member';
   },
 ) {
   const now = Date.now();
@@ -256,6 +258,20 @@ export function createSkillReviewProposal(
   let existingSkill: Record<string, unknown> | undefined;
   if (params.skillId) {
     existingSkill = deps.db.db.prepare('SELECT * FROM skills WHERE id = ?').get(params.skillId) as Record<string, unknown> | undefined;
+    if (existingSkill) {
+      const skillAgentId = existingSkill.agent_id ? String(existingSkill.agent_id) : null;
+      if (skillAgentId) {
+        const skAgent = deps.db.getAgentRecord(skillAgentId);
+        if (!skAgent || (params.actorUserId && skAgent.ownerUserId !== params.actorUserId && params.actorRole !== 'admin')) {
+          throw forbidden('access denied to target skill');
+        }
+        if (skillAgentId !== params.agentId && params.actorRole !== 'admin') {
+          throw forbidden('skill does not belong to target agent');
+        }
+      } else if (params.actorRole && params.actorRole !== 'admin') {
+        throw forbidden('admin permission required to propose edits to global skill');
+      }
+    }
   }
   if (!existingSkill) {
     existingSkill = deps.db.db
@@ -315,6 +331,7 @@ export function applySkillReviewDecision(
   reviewId: string,
   decision: 'approved' | 'rejected',
   userId: string,
+  actorRole: 'admin' | 'member' = 'member',
 ) {
   const row = deps.db.db.prepare('SELECT * FROM skill_reviews WHERE id = ?').get(reviewId) as Record<string, unknown> | undefined;
   if (!row) throw notFound(`skill review not found: ${reviewId}`);
@@ -329,6 +346,18 @@ export function applySkillReviewDecision(
     if (skillId) {
       const skillRow = deps.db.db.prepare('SELECT * FROM skills WHERE id = ?').get(skillId) as Record<string, unknown> | undefined;
       if (skillRow) {
+        const skillAgentId = skillRow.agent_id ? String(skillRow.agent_id) : null;
+        if (skillAgentId) {
+          const skAg = deps.db.getAgentRecord(skillAgentId);
+          if (!skAg || (skAg.ownerUserId !== userId && actorRole !== 'admin')) {
+            throw forbidden('access denied to target skill');
+          }
+          if (skillAgentId !== agentId && actorRole !== 'admin') {
+            throw forbidden('skill does not belong to review agent');
+          }
+        } else if (actorRole !== 'admin') {
+          throw forbidden('admin permission required to modify global skill');
+        }
         const nextVer = Number(skillRow.version ?? 1) + 1;
         deps.db.db
           .prepare('UPDATE skills SET content = ?, description = ?, version = ?, author_type = ?, turn_id = ?, updated_at_ms = ? WHERE id = ?')
@@ -566,7 +595,7 @@ export async function handleR24ParityRoute(
       if (agentId) {
         clauses.push('sr.agent_id = ?');
         params.push(agentId);
-      } else if (auth.user.role !== 'admin') {
+      } else {
         clauses.push('g.owner_user_id = ?');
         params.push(auth.user.id);
       }
@@ -597,6 +626,8 @@ export async function handleR24ParityRoute(
         reason: typeof body.reason === 'string' ? body.reason : undefined,
         authorType: typeof body.authorType === 'string' ? body.authorType : 'agent',
         turnId: typeof body.turnId === 'string' ? body.turnId : null,
+        actorUserId: auth.user.id,
+        actorRole: auth.user.role,
       });
       sendJson(res, 201, { ok: true, review });
       return true;
@@ -610,7 +641,7 @@ export async function handleR24ParityRoute(
     const existing = deps.db.db.prepare('SELECT agent_id FROM skill_reviews WHERE id = ?').get(reviewId) as { agent_id: string } | undefined;
     if (!existing) throw notFound(`skill review not found: ${reviewId}`);
     deps.auth.assertAgentAccess(auth, existing.agent_id);
-    const review = applySkillReviewDecision(deps, reviewId, action, auth.user.id);
+    const review = applySkillReviewDecision(deps, reviewId, action, auth.user.id, auth.user.role);
     sendJson(res, 200, { ok: true, review });
     return true;
   }
@@ -620,7 +651,11 @@ export async function handleR24ParityRoute(
     const skillId = decodeURIComponent(skillDiffMatch[1]!);
     const skillRow = deps.db.db.prepare('SELECT * FROM skills WHERE id = ?').get(skillId) as Record<string, unknown> | undefined;
     if (!skillRow) throw notFound(`skill not found: ${skillId}`);
-    if (skillRow.agent_id) deps.auth.assertAgentAccess(auth, String(skillRow.agent_id));
+    if (skillRow.agent_id) {
+      deps.auth.assertAgentAccess(auth, String(skillRow.agent_id));
+    } else if (!skillRow.published && auth.user.role !== 'admin' && skillRow.published_by_user_id !== auth.user.id) {
+      throw notFound(`skill not found: ${skillId}`);
+    }
     const revs = deps.db.db
       .prepare('SELECT version, content FROM skill_revisions WHERE skill_id = ? ORDER BY version DESC')
       .all(skillId) as { version: number; content: string }[];
@@ -1012,8 +1047,8 @@ export async function handleR24ParityRoute(
       if (r) spec = mapTemplateRow(r, origin);
     } else if (typeof body.shareId === 'string' && body.shareId.trim()) {
       const r = deps.db.db
-        .prepare('SELECT * FROM bot_templates WHERE share_id = ?')
-        .get(body.shareId.trim()) as Record<string, unknown> | undefined;
+        .prepare('SELECT * FROM bot_templates WHERE share_id = ? AND (user_id = ? OR is_public = 1)')
+        .get(body.shareId.trim(), auth.user.id) as Record<string, unknown> | undefined;
       if (r) spec = mapTemplateRow(r, origin);
     } else if (body.template && typeof body.template === 'object') {
       spec = stripTemplateSecrets(body.template as Record<string, unknown>);

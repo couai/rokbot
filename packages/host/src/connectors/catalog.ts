@@ -5,7 +5,7 @@ export interface CatalogEntry extends ConnectorCatalogItem {
   defaultTools: ConnectorToolDef[];
 }
 
-export const CUA_DRIVER_TOOLS: ConnectorToolDef[] = [
+const RAW_CUA_DRIVER_TOOLS: ConnectorToolDef[] = [
   {
     name: 'cua_displays',
     title: 'List Displays',
@@ -214,6 +214,31 @@ export const CUA_DRIVER_TOOLS: ConnectorToolDef[] = [
     enabled: true,
   },
 ];
+
+const DEFAULT_CUA_COMPUTER_ID_SCHEMA = {
+  type: 'string',
+  description:
+    'Optional registered desktop computer ID. Required when multiple CUA-enabled computers are online; defaults to the sole online computer when only one is connected.',
+};
+
+export const CUA_DRIVER_TOOLS: ConnectorToolDef[] = RAW_CUA_DRIVER_TOOLS.map((tool) => {
+  const baseSchema = (tool.inputSchema ?? { type: 'object', properties: {} }) as Record<string, unknown>;
+  const baseProps =
+    baseSchema.properties && typeof baseSchema.properties === 'object' && !Array.isArray(baseSchema.properties)
+      ? (baseSchema.properties as Record<string, unknown>)
+      : {};
+  return {
+    ...tool,
+    inputSchema: {
+      ...baseSchema,
+      type: 'object',
+      properties: {
+        ...baseProps,
+        computerId: baseProps.computerId ?? DEFAULT_CUA_COMPUTER_ID_SCHEMA,
+      },
+    },
+  };
+});
 
 export const CUA_DRIVER_CATALOG_ITEM: CatalogEntry = {
   id: 'cua-driver',

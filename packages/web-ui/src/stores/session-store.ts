@@ -29,9 +29,11 @@ import {
   type TransportAccount,
 } from '@/transport';
 import type { HostConnectionState, SoundName } from '@/transport/desktop-bridge';
-import { useChatStore } from './chat-store';
+import { clearBotDetailCache, setActiveDetailCacheScope } from '@/lib/bot-detail-cache';
+import { clearMediaCacheForScope, setActiveMediaCacheScope } from '@/lib/media-cache';
+import { resetChatRuntime, useChatStore } from './chat-store';
 import { useOutboxStore } from './outbox-store';
-import { useRosterStore } from './roster-store';
+import { resetRosterRuntime, useRosterStore } from './roster-store';
 import { isRealtimeSyncActive, startRealtimeSync, stopRealtimeSync, syncUnreadBadge } from './sse-coordinator';
 import { navigateUrlForRoute, useUiStore } from './ui-store';
 
@@ -387,6 +389,7 @@ const DEFAULT_SETTINGS: HostSettings = {
   botColorInChatEnabled: false,
   streamingReplies: false,
   localToolPermission: 'ask',
+  highRiskCommandApprovalEnabled: true,
 };
 
 /**
@@ -400,6 +403,14 @@ export function resetWorkspaceForAccountSwitch(opts?: {
 }): void {
   const wasSyncing = isRealtimeSyncActive();
   stopRealtimeSync();
+  resetRosterRuntime();
+  resetChatRuntime();
+  clearBotDetailCache();
+
+  const sessionBefore = useSessionStore.getState();
+  const nextScope = sessionBefore.hostId || sessionBefore.activeAccount?.id || 'default';
+  setActiveDetailCacheScope(nextScope);
+  setActiveMediaCacheScope(nextScope);
 
   const ui = useUiStore.getState();
   ui.setVoiceCallAgentId(null);
@@ -415,6 +426,8 @@ export function resetWorkspaceForAccountSwitch(opts?: {
     selectedAgentId: null,
     draftPreviews: {},
     sidebarFilter: '',
+    viewAsUserId: null,
+    adminTenants: [],
   });
 
   useChatStore.setState({
@@ -654,7 +667,21 @@ export const useSessionStore = create<SessionState>((set, get) => {
       const wasActive = get().activeAccount?.id === id;
       const target =
         get().accounts.find((a) => a.id === id) ?? get().savedAccounts.find((a) => a.id === id);
+      const removedHostId =
+        target && 'gatewayUrl' in target && target.gatewayUrl && 'deviceId' in target && target.deviceId
+          ? computeHostId(target.gatewayUrl, target.deviceId)
+          : wasActive
+            ? get().hostId
+            : null;
       await api.transport.removeAccount(id);
+      if (removedHostId) {
+        try {
+          new HostLocalCache(removedHostId).clearAll();
+        } catch {
+          // ignore storage errors
+        }
+        void clearMediaCacheForScope(removedHostId);
+      }
       let rawAccounts = await api.transport.listAccounts();
       if (target) {
         const targetKey = accountDedupeKey(target);

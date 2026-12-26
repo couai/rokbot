@@ -188,6 +188,8 @@ export class ModelRouter {
   private readonly adaptationStates = new Map<string, ProviderAdaptationState>();
   private readonly observedCeilings = new Map<string, ObservedCeilingEntry>();
   private readonly pinnedCandidate = new Map<string, { profileId: string; primaryProfileId: string; expiresAtMs: number }>();
+  private readonly activeUserRequests = new Map<string, number>();
+  private readonly activeProviderRequests = new Map<string, number>();
   private oauthManager?: ModelOAuthManager;
   private magpiePlugins?: MagpiePluginHost;
 
@@ -1373,22 +1375,89 @@ export class ModelRouter {
     snapshot?: TurnRouteSnapshot,
   ): AsyncGenerator<{ event: StreamEvent; candidate: ResolvedCandidate }, void, void> {
     let candidates = this.resolveCandidates(agentId, scenario, snapshot);
+    const ownerAgent = this.db.getAgentRecord(agentId);
+    const ownerUserId = ownerAgent?.ownerUserId;
+    const ownerUser = ownerUserId ? this.db.getUserById(ownerUserId) : null;
+    const isAdmin = ownerUser?.role === 'admin';
+    let acquiredUserSlot = false;
+    let acquiredProviderId: string | null = null;
+
+    if (ownerUserId) {
+      const quota = this.db.getUserQuota(ownerUserId);
+      if (!quota.enabled && !isAdmin) {
+        throw new ProviderError('Account model quota is disabled by administrator', 429, false);
+      }
+      if (!isAdmin) {
+        if (quota.allowedProfileIds && quota.allowedProfileIds.length > 0) {
+          candidates = candidates.filter((c) => quota.allowedProfileIds!.includes(c.profileId));
+        }
+        if (quota.allowedProviderIds && quota.allowedProviderIds.length > 0) {
+          candidates = candidates.filter((c) => quota.allowedProviderIds!.includes(c.providerId));
+        }
+        if (candidates.length === 0) {
+          throw new ProviderError('No permitted model profile available for this account quota', 403, false);
+        }
+      }
+      const nowMs = Date.now();
+      if (quota.dailySpendLimitUsd !== null || quota.dailyTokenLimit !== null) {
+        const daily = this.db.getUserSpendAndTokens(ownerUserId, nowMs - 86_400_000);
+        if (quota.dailySpendLimitUsd !== null && daily.spendUsd >= quota.dailySpendLimitUsd) {
+          throw new ProviderError(`Daily spend limit reached ($${quota.dailySpendLimitUsd.toFixed(2)})`, 429, false);
+        }
+        if (quota.dailyTokenLimit !== null && daily.totalTokens >= quota.dailyTokenLimit) {
+          throw new ProviderError(`Daily token limit reached (${quota.dailyTokenLimit})`, 429, false);
+        }
+      }
+      if (quota.monthlySpendLimitUsd !== null) {
+        const monthly = this.db.getUserSpendAndTokens(ownerUserId, nowMs - 30 * 86_400_000);
+        if (monthly.spendUsd >= quota.monthlySpendLimitUsd) {
+          throw new ProviderError(`Monthly spend limit reached ($${quota.monthlySpendLimitUsd.toFixed(2)})`, 429, false);
+        }
+      }
+      if (quota.concurrencyLimit !== null && quota.concurrencyLimit > 0) {
+        const cur = this.activeUserRequests.get(ownerUserId) ?? 0;
+        if (cur >= quota.concurrencyLimit) {
+          throw new ProviderError(`Account concurrency limit reached (${quota.concurrencyLimit})`, 429, true);
+        }
+        this.activeUserRequests.set(ownerUserId, cur + 1);
+        acquiredUserSlot = true;
+      }
+    }
+
     const pinKey = `${agentId}:${scenario ?? 'chat'}`;
     let lastError: unknown;
 
-    for (let i = 0; i < candidates.length; i++) {
-      const cand = candidates[i]!;
-      let emittedVisibleOutput = false;
-      let strippedParams = false;
-      let retriedOAuth = false;
-      let transientRetries = 0;
-      const retryDelays = this.opts.transientRetryDelaysMs ?? [350, 1000];
-      let activeProvider: LlmProvider | null = null;
-      const activeCred = cand.providerConfig ? resolveActiveProviderCredentials(cand.providerConfig) : undefined;
-      const adaptation = activeCred
-        ? this.getAdaptationState(activeCred.apiFormat, activeCred.baseUrl, cand.model)
-        : undefined;
-      attemptLoop: while (true) {
+    try {
+      for (let i = 0; i < candidates.length; i++) {
+        const cand = candidates[i]!;
+        const activeKeyObj = cand.providerConfig?.apiKeys?.find((k) => k.active) ?? cand.providerConfig?.apiKeys?.[0];
+        if (activeKeyObj?.spendLimitUsd && activeKeyObj.spendLimitUsd > 0) {
+          const provSpend = this.db.getProviderSpendUsd(cand.providerId, Date.now() - 30 * 86_400_000);
+          if (provSpend >= activeKeyObj.spendLimitUsd) {
+            lastError = new ProviderError(`Provider key spend limit reached ($${activeKeyObj.spendLimitUsd.toFixed(2)})`, 429, false, cand.providerId);
+            continue;
+          }
+        }
+        if (activeKeyObj?.concurrencyLimit && activeKeyObj.concurrencyLimit > 0) {
+          const curProv = this.activeProviderRequests.get(cand.providerId) ?? 0;
+          if (curProv >= activeKeyObj.concurrencyLimit) {
+            lastError = new ProviderError(`Provider key concurrency limit reached (${activeKeyObj.concurrencyLimit})`, 429, true, cand.providerId);
+            continue;
+          }
+          this.activeProviderRequests.set(cand.providerId, curProv + 1);
+          acquiredProviderId = cand.providerId;
+        }
+        let emittedVisibleOutput = false;
+        let strippedParams = false;
+        let retriedOAuth = false;
+        let transientRetries = 0;
+        const retryDelays = this.opts.transientRetryDelaysMs ?? [350, 1000];
+        let activeProvider: LlmProvider | null = null;
+        const activeCred = cand.providerConfig ? resolveActiveProviderCredentials(cand.providerConfig) : undefined;
+        const adaptation = activeCred
+          ? this.getAdaptationState(activeCred.apiFormat, activeCred.baseUrl, cand.model)
+          : undefined;
+        attemptLoop: while (true) {
         try {
           if (!activeProvider) {
             activeProvider = await this.buildProviderForCandidate(cand, false);
@@ -1454,6 +1523,8 @@ export class ModelRouter {
                 }
                 bufferedEvents.length = 0;
                 yield { event, candidate: cand };
+              } else if (event.type === 'discard-prefix-as-reasoning') {
+                // No visible text has been forwarded yet during pre-visible buffering.
               } else {
                 bufferedEvents.push(event);
               }
@@ -1612,9 +1683,27 @@ export class ModelRouter {
           throw lastError;
         }
       }
+      if (acquiredProviderId) {
+        const nextProv = (this.activeProviderRequests.get(acquiredProviderId) ?? 1) - 1;
+        if (nextProv <= 0) this.activeProviderRequests.delete(acquiredProviderId);
+        else this.activeProviderRequests.set(acquiredProviderId, nextProv);
+        acquiredProviderId = null;
+      }
     }
 
     if (lastError) throw lastError;
+    } finally {
+      if (acquiredProviderId) {
+        const nextProv = (this.activeProviderRequests.get(acquiredProviderId) ?? 1) - 1;
+        if (nextProv <= 0) this.activeProviderRequests.delete(acquiredProviderId);
+        else this.activeProviderRequests.set(acquiredProviderId, nextProv);
+      }
+      if (acquiredUserSlot && ownerUserId) {
+        const nextUser = (this.activeUserRequests.get(ownerUserId) ?? 1) - 1;
+        if (nextUser <= 0) this.activeUserRequests.delete(ownerUserId);
+        else this.activeUserRequests.set(ownerUserId, nextUser);
+      }
+    }
   }
 
   private recordLog(entry: RoutingLogEntry): void {

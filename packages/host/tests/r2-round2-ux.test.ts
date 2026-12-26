@@ -541,7 +541,7 @@ describe('Track A (Round 2 UX Alignment): ActivityInbox, Automations Rerun, voic
       throw new Error(`unexpected fetch: ${String(url)}`);
     };
 
-    const { server, adminUser, memberToken } = await setupHost({ forceDemoLlm: false, fetchImpl: fetchMock });
+    const { server, adminUser, adminToken, memberToken } = await setupHost({ forceDemoLlm: false, fetchImpl: fetchMock });
 
     const started = await server.modelOAuth.startSession({
       oauthProviderId: 'openai-codex',
@@ -554,8 +554,19 @@ describe('Track A (Round 2 UX Alignment): ActivityInbox, Automations Rerun, voic
       adminUserId: adminUser.id,
     });
 
-    const summaryRes = await fetch(`${server.url}/local/model/summary`, {
+    // Privacy: member does NOT receive admin's OAuth email/accountLabel
+    const memSummaryRes = await fetch(`${server.url}/local/model/summary`, {
       headers: { Authorization: `Bearer ${memberToken}` },
+    });
+    expect(memSummaryRes.status).toBe(200);
+    const memRawText = await memSummaryRes.text();
+    expect(memRawText).not.toContain('secret-access-should-not-leak');
+    expect(memRawText).not.toContain('secret-refresh-should-not-leak');
+    expect(memRawText).not.toContain('alex@rokbot.dev');
+
+    // Admin sees redacted accountLabel, oauthStatus, and oauthExpiresAtMs
+    const summaryRes = await fetch(`${server.url}/local/model/summary`, {
+      headers: { Authorization: `Bearer ${adminToken}` },
     });
     expect(summaryRes.status).toBe(200);
     const rawText = await summaryRes.text();

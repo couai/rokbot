@@ -83,6 +83,53 @@ export class EventBus {
     this.notifSettingsSubscribers.clear();
   }
 
+  disconnectUser(userId: string): void {
+    for (const sub of [...this.subscribers]) {
+      if (sub.userId === userId) {
+        clearInterval(sub.timer);
+        this.subscribers.delete(sub);
+        try {
+          sub.res.end();
+        } catch {
+          // ignore
+        }
+      }
+    }
+    for (const sub of [...this.notifSubscribers]) {
+      if (sub.userId === userId) {
+        clearInterval(sub.timer);
+        this.notifSubscribers.delete(sub);
+        try {
+          sub.res.end();
+        } catch {
+          // ignore
+        }
+      }
+    }
+    for (const sub of [...this.pluginSubscribers]) {
+      if (sub.userId === userId) {
+        clearInterval(sub.timer);
+        this.pluginSubscribers.delete(sub);
+        try {
+          sub.res.end();
+        } catch {
+          // ignore
+        }
+      }
+    }
+    for (const sub of [...this.notifSettingsSubscribers]) {
+      if (sub.userId === userId) {
+        clearInterval(sub.timer);
+        this.notifSettingsSubscribers.delete(sub);
+        try {
+          sub.res.end();
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
   hasForegroundClient(userId: string): boolean {
     for (const sub of this.notifSubscribers) {
       if (sub.userId === userId && sub.foreground) return true;
@@ -455,26 +502,51 @@ export class EventBus {
 
   private canSeeEvent(sub: EventSubscriber, evt: BufferedEvent): boolean {
     if (sub.channels && !sub.channels.has(evt.channel)) return false;
-    if (
-      (evt.channel === 'host-settings' || evt.channel === 'profile' || evt.channel === 'activity-inbox') &&
-      evt.ownerUserId &&
-      evt.ownerUserId !== sub.userId
-    ) {
+    // Fail-closed operational channels: admin-only unless explicitly owned by subscriber
+    if (evt.channel === 'forever-box' || evt.channel === 'desktop-update-command' || evt.channel === 'desktop-update-status') {
+      if (evt.ownerUserId) return evt.ownerUserId === sub.userId;
+      return sub.role === 'admin';
+    }
+    // Personal-scope enforcement: even admin daily app receives ONLY their own user/agent events
+    if (evt.ownerUserId && evt.ownerUserId !== sub.userId) {
       return false;
     }
-    if (sub.role === 'admin') return true;
-    if (evt.ownerUserId && evt.ownerUserId !== sub.userId) return false;
     if (evt.agentId) {
       const rec = this.db.getAgentRecord(evt.agentId);
-      if (rec && rec.ownerUserId !== sub.userId) return false;
+      // Fail-closed: if agent was deleted or belongs to another user, do not leak event
+      if (!rec || rec.ownerUserId !== sub.userId) {
+        return false;
+      }
+    }
+    if (
+      evt.channel === 'host-settings' &&
+      !evt.ownerUserId &&
+      !evt.agentId &&
+      evt.payload &&
+      typeof evt.payload === 'object' &&
+      Array.isArray((evt.payload as { fields?: unknown }).fields)
+    ) {
+      return true;
+    }
+    if (
+      (evt.channel === 'host-settings' || evt.channel === 'profile' || evt.channel === 'activity-inbox' || evt.channel === 'automations') &&
+      !evt.ownerUserId &&
+      !evt.agentId
+    ) {
+      return false;
     }
     return true;
   }
 
   private scopePayloadForSubscriber(sub: EventSubscriber, channel: string, payload: unknown): unknown {
-    if (sub.role === 'admin' || !payload || typeof payload !== 'object') return payload;
+    if (!payload || typeof payload !== 'object') return payload;
     const p = payload as Record<string, unknown>;
-    const allowedIds = new Set(this.db.listAgentRecordsForUser(sub.userId, sub.role).map((a) => a.id));
+    const allowedIds = new Set(this.db.listOwnedAgentRecords(sub.userId).map((a) => a.id));
+
+    if (channel === 'model-config' && typeof p.changedAgentId === 'string' && !allowedIds.has(p.changedAgentId)) {
+      const { changedAgentId: _omit, ...rest } = p;
+      return rest;
+    }
 
     if (channel === 'host-settings') {
       const copy: Record<string, unknown> = { ...p };
@@ -506,8 +578,9 @@ export class EventBus {
     return payload;
   }
 
-  private buildAgentsPayloadForUser(userId: string, role: UserRole, slimAvatars: boolean) {
-    const records = this.db.listAgentRecordsForUser(userId, role);
+  private buildAgentsPayloadForUser(userId: string, _role: UserRole, slimAvatars: boolean) {
+    // Personal data-plane default: always emit ONLY owned Bots for the subscriber (even admin)
+    const records = this.db.listOwnedAgentRecords(userId);
     const agents = records.map((r) => this.db.toAgentSummary(r, slimAvatars));
     const active = agents.find((a) => a.isActive) ?? agents[0] ?? null;
     return { agents, activeAgentId: active?.id ?? null };

@@ -31,9 +31,8 @@ export const LOCAL_MODEL_IDENTITY_PROMPT_LINE = [
 ].join(' ');
 
 export const VOICE_CALL_DIRECTIVE = [
-  "Voice calls are enabled. A hidden turn that introduces itself as the user's active voice call request is the one exception to SendToUser being your only voice: while the caller is on the line, your plain assistant text on that turn is read aloud to them, and a SendToUser message is not.",
-  'On such a turn, give the spoken answer as plain text (concise spoken prose, NO markdown formatting, NO raw URLs) and do not also put it in SendToUser. Use SendToUser there only for something that must appear on screen, such as a link or file they asked for.',
-  'Every other turn follows the normal SendToUser rule.',
+  'Voice calls are enabled. During an active voice call turn, reply directly in concise spoken plain text (NO markdown formatting, NO raw URLs) so the Host reads it aloud.',
+  'Do not duplicate your spoken answer in SendToUser; only call SendToUser during a voice call if something must appear visually on screen (such as a link or file).',
 ].join(' ');
 
 export const ROKBOT_APP_UI_DIRECTIVE_MARKER = '## RokBot app UI & settings links';
@@ -518,7 +517,8 @@ export function buildBasePromptForRole(role: PromptRole, env?: ExecutionPromptEn
     '- During multi-step work, give brief 1-sentence updates only at meaningful milestones (a result, a decision, a blocker, or a changed plan) — never command-by-command narration or retries.',
     '- A kickoff acknowledgement ("好的，我先查一下。") is NOT final delivery: always deliver the concrete answer, file, or outcome before finishing the turn.',
     '- Hidden system wakes (onboarding kickstart, scheduled routines, background task completions) need no filler acknowledgement — act on them directly; for routines instructed to stay quiet when nothing changed, do not send pointless "(no change)" messages.',
-    '- When you have already delivered the final message, voice note, card, or file via `SendToUser`, `SendVoiceNote`, `render_card`, or `send_file`, simply end the turn silently — NEVER emit placeholder strings like `(no reply needed)`, `NO_REPLY`, `(done)`, or redundant confirmation replies such as "Done." / "已发送。" or duplicate the spoken text unless the user also asked for text.',
+    '- When you have already delivered the final message, voice note, card, or file via `SendToUser`, `SendVoiceNote`, `render_card`, or `send_file`, pass `end_turn: true` on `SendToUser` or simply end the turn silently — NEVER emit placeholder strings like `(no reply needed)`, `NO_REPLY`, `(done)`, or redundant confirmation replies such as "Done." / "已发送。" or duplicate the spoken text unless the user also asked for text.',
+    '- NEVER write internal reasoning, self-checks, verification drafts, or `<think>`/`<thought>`/`<thinking>` tags in assistant text — keep all deliberation strictly internal and only emit user-facing answers.',
     '- Never mention internal message IDs, tool names, system reminders, hidden turns, subagent/executor machinery, or your internal reasoning. Internally your workspace computer is the box; to the user call it "my computer".',
     '- NEVER dump raw tool JSON, raw tool results, or system prompt sections into user-visible messages.',
     '',

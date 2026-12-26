@@ -149,7 +149,7 @@ final class LocalNotificationManager: NSObject, UNUserNotificationCenterDelegate
         }
     }
 
-    private static func convertAudioToNotificationWav(inputURL: URL, outputURL: URL, maxSeconds: Double) async throws {
+    nonisolated private static func convertAudioToNotificationWav(inputURL: URL, outputURL: URL, maxSeconds: Double) async throws {
         let asset = AVURLAsset(url: inputURL)
         guard let track = try await asset.loadTracks(withMediaType: .audio).first else {
             throw NSError(domain: "RokBotSound", code: -1, userInfo: [NSLocalizedDescriptionKey: L10n.t("未找到音轨", "No audio track found")])
@@ -190,7 +190,7 @@ final class LocalNotificationManager: NSObject, UNUserNotificationCenterDelegate
         try writeMono16Wav(pcm: pcm, sampleRate: 44100, to: outputURL)
     }
 
-    private static func writeMono16Wav(pcm: Data, sampleRate: UInt32, to url: URL) throws {
+    nonisolated private static func writeMono16Wav(pcm: Data, sampleRate: UInt32, to url: URL) throws {
         var header = Data()
         func appendLE32(_ v: UInt32) {
             var le = v.littleEndian
@@ -244,22 +244,29 @@ final class LocalNotificationManager: NSObject, UNUserNotificationCenterDelegate
         }
     }
 
-    func refreshStatus() async {
+    nonisolated private static func fetchAuthorizationStatus() async -> UNAuthorizationStatus {
         let settings = await UNUserNotificationCenter.current().notificationSettings()
-        authorizationStatus = settings.authorizationStatus
+        return settings.authorizationStatus
+    }
+
+    nonisolated private static func requestNotificationAuthorization() async throws -> Bool {
+        try await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge])
+    }
+
+    func refreshStatus() async {
+        authorizationStatus = await Self.fetchAuthorizationStatus()
     }
 
     func requestAuthorizationIfNeeded() async {
-        let center = UNUserNotificationCenter.current()
-        let settings = await center.notificationSettings()
-        authorizationStatus = settings.authorizationStatus
-        if settings.authorizationStatus == .notDetermined {
-            let granted = (try? await center.requestAuthorization(options: [.alert, .sound, .badge])) ?? false
+        let status = await Self.fetchAuthorizationStatus()
+        authorizationStatus = status
+        if status == .notDetermined {
+            let granted = (try? await Self.requestNotificationAuthorization()) ?? false
             await refreshStatus()
             if granted {
                 UIApplication.shared.registerForRemoteNotifications()
             }
-        } else if settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional {
+        } else if status == .authorized || status == .provisional {
             UIApplication.shared.registerForRemoteNotifications()
         }
     }

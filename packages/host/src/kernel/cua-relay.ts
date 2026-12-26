@@ -116,8 +116,15 @@ export class CuaRelay {
     const now = Date.now();
     const id = (input.id?.trim() || `desk-${uuid().slice(0, 10)}`).replace(/[^A-Za-z0-9._-]/g, '-');
     const existing = this.getComputer(id);
-    if (existing && userId && existing.userId && existing.userId !== userId) {
-      throw new HttpError(403, `computer ID "${id}" is owned by another user`);
+    if (existing && userId) {
+      const callerUser = this.db.getUserById(userId);
+      const isAdmin = callerUser?.role === 'admin';
+      if (!isAdmin && (!existing.userId || existing.userId !== userId)) {
+        throw new HttpError(403, `computer ID "${id}" is not owned by you`);
+      }
+      if (isAdmin && existing.userId && existing.userId !== userId) {
+        throw new HttpError(403, `computer ID "${id}" is owned by another user`);
+      }
     }
     const label = input.label?.trim() || input.hostname?.trim() || existing?.label || 'Desktop Computer';
     const platform = input.platform?.trim() || existing?.platform || process.platform;
@@ -227,9 +234,13 @@ export class CuaRelay {
         ? (this.db.db
             .prepare('SELECT * FROM registered_computers WHERE user_id = ? ORDER BY last_seen_at_ms DESC')
             .all(userId) as Record<string, unknown>[])
-        : (this.db.db
-            .prepare('SELECT * FROM registered_computers ORDER BY last_seen_at_ms DESC')
-            .all() as Record<string, unknown>[]);
+        : userId && role === 'admin'
+          ? (this.db.db
+              .prepare('SELECT * FROM registered_computers WHERE user_id = ? OR user_id IS NULL ORDER BY last_seen_at_ms DESC')
+              .all(userId) as Record<string, unknown>[])
+          : (this.db.db
+              .prepare('SELECT * FROM registered_computers ORDER BY last_seen_at_ms DESC')
+              .all() as Record<string, unknown>[]);
     return rows.map((r) => this.mapComputer(r));
   }
 
@@ -244,11 +255,14 @@ export class CuaRelay {
     if (preferredId && preferredId !== 'local' && preferredId !== 'local-virtual') {
       const comp = this.getComputer(preferredId);
       if (!comp) return null;
-      if (userId && role !== 'admin' && comp.userId && comp.userId !== userId) return null;
+      if (userId && (!comp.userId || comp.userId !== userId)) {
+        if (role !== 'admin' || (comp.userId && comp.userId !== userId)) return null;
+      }
       return comp;
     }
     const all = this.listComputers(userId, role);
-    return all.find((c) => c.connected && c.cuaEnabled) ?? all[0] ?? null;
+    const connectedCua = all.filter((c) => c.connected && c.cuaEnabled).sort((a, b) => a.id.localeCompare(b.id));
+    return connectedCua[0] ?? all[0] ?? null;
   }
 
   private mapComputer(r: Record<string, unknown>): ExtendedDesktopComputer {
@@ -427,6 +441,27 @@ export class CuaRelay {
     if (!this.isCuaPluginEnabled()) {
       throw new HttpError(403, 'cua-driver plugin is disabled');
     }
+    const isImplicitDefault = !computerId || computerId === 'local' || computerId === 'local-virtual';
+    if (isImplicitDefault) {
+      const onlineCua = this.listComputers(caller?.userId, caller?.role)
+        .filter((c) => c.online && c.cuaEnabled)
+        .sort((a, b) => a.id.localeCompare(b.id));
+      if (onlineCua.length > 1) {
+        const computers = onlineCua.map((c) => ({
+          id: c.id,
+          label: c.label,
+          platform: c.platform,
+          ...(c.hostname ? { hostname: c.hostname } : {}),
+        }));
+        const summary = computers.map((c) => `${c.id} (${c.label}, ${c.platform})`).join(', ');
+        return Promise.resolve({
+          ok: false,
+          action,
+          error: `Multiple CUA-enabled desktop computers are online (${summary}); please specify computerId explicitly.`,
+          metadata: { ambiguousTarget: true, computers },
+        });
+      }
+    }
     const target = this.resolveTargetComputer(computerId, caller?.userId, caller?.role);
     if (!target) {
       if (computerId === 'local' || computerId === 'local-virtual') {
@@ -438,8 +473,10 @@ export class CuaRelay {
       }
       throw new HttpError(404, `computer not found: ${computerId}`);
     }
-    if (caller?.userId && caller.role !== 'admin' && target.userId && target.userId !== caller.userId) {
-      throw new HttpError(403, `Access denied to computer ${target.id}`);
+    if (caller?.userId && (!target.userId || target.userId !== caller.userId)) {
+      if (caller.role !== 'admin' || (target.userId && target.userId !== caller.userId)) {
+        throw new HttpError(403, `Access denied to computer ${target.id}`);
+      }
     }
     if (!target.cuaEnabled) {
       throw new HttpError(403, `CUA is disabled on computer ${target.id}`);

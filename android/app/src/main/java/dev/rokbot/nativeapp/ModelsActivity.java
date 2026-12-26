@@ -686,7 +686,7 @@ public class ModelsActivity extends Activity {
                 : cfg.optBoolean("configured", fallbackConfigured);
 
         if (res != null && res.has("canConfigureModel") && !res.isNull("canConfigureModel")) {
-            mCanConfigureModel = res.optBoolean("canConfigureModel", true);
+            mCanConfigureModel = res.optBoolean("canConfigureModel", false);
         } else {
             mCanConfigureModel = true;
         }

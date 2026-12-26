@@ -218,42 +218,45 @@ struct HomeView: View {
                     .allowsHitTesting(false)
 
                     HStack(spacing: 12) {
-                        Button {
-                            RokBotHaptics.lightClick()
-                            session.isConnectorsPresented = true
-                        } label: {
-                            ZStack(alignment: .topTrailing) {
-                                Image(systemName: "square.grid.2x2")
-                                    .font(.system(size: 21, weight: .semibold))
-                                    .foregroundStyle(p.textPrimary)
-                                Image(systemName: "plus.circle.fill")
-                                    .font(.system(size: 11, weight: .bold))
-                                    .foregroundStyle(p.textPrimary)
-                                    .background(p.bgCard.clipShape(Circle()))
-                                    .offset(x: 5, y: -4)
-                            }
-                            .frame(width: 48, height: 48)
-                            .rokBotGlassPill(in: Circle(), palette: p, scheme: scheme)
-                        }
-                        .buttonStyle(RokBotTactileButtonStyle())
-                        .contextMenu {
+                        let isAdminRole = (session.hostProfile?.user?.role ?? "").lowercased() == "admin"
+                        if isAdminRole {
                             Button {
+                                RokBotHaptics.lightClick()
                                 session.isConnectorsPresented = true
                             } label: {
-                                Label(L10n.t("连接应用与 MCP", "Connectors & Apps"), systemImage: "square.grid.2x2")
+                                ZStack(alignment: .topTrailing) {
+                                    Image(systemName: "square.grid.2x2")
+                                        .font(.system(size: 21, weight: .semibold))
+                                        .foregroundStyle(p.textPrimary)
+                                    Image(systemName: "plus.circle.fill")
+                                        .font(.system(size: 11, weight: .bold))
+                                        .foregroundStyle(p.textPrimary)
+                                        .background(p.bgCard.clipShape(Circle()))
+                                        .offset(x: 5, y: -4)
+                                }
+                                .frame(width: 48, height: 48)
+                                .rokBotGlassPill(in: Circle(), palette: p, scheme: scheme)
                             }
-                            Button {
-                                session.isPluginsPresented = true
-                            } label: {
-                                Label(L10n.t("插件市场与扩展", "Plugins Marketplace"), systemImage: "puzzlepiece.extension")
+                            .buttonStyle(RokBotTactileButtonStyle())
+                            .contextMenu {
+                                Button {
+                                    session.isConnectorsPresented = true
+                                } label: {
+                                    Label(L10n.t("连接应用与 MCP", "Connectors & Apps"), systemImage: "square.grid.2x2")
+                                }
+                                Button {
+                                    session.isPluginsPresented = true
+                                } label: {
+                                    Label(L10n.t("插件市场与扩展", "Plugins Marketplace"), systemImage: "puzzlepiece.extension")
+                                }
+                                Button {
+                                    showSignInSheet = true
+                                } label: {
+                                    Label(L10n.t("添加或切换账号", "Add / Switch Account"), systemImage: "person.2")
+                                }
                             }
-                            Button {
-                                showSignInSheet = true
-                            } label: {
-                                Label(L10n.t("添加或切换账号", "Add / Switch Account"), systemImage: "person.2")
-                            }
+                            .accessibilityLabel(L10n.t("连接应用与 MCP", "Connectors & Apps"))
                         }
-                        .accessibilityLabel(L10n.t("连接应用与 MCP", "Connectors & Apps"))
 
                         Button {
                             RokBotHaptics.lightClick()

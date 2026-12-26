@@ -460,11 +460,15 @@ describe('Round 14: Free Model Presets, Webhooks, Admin UI & Performance', () =>
       body: JSON.stringify({ id: 'main', pngBase64 }),
     });
     expect(setAvRes.status).toBe(200);
-    const av1 = await fetch(`${server.url}/avatars/main`);
+    const setAvJson = (await setAvRes.json()) as { avatarUrl: string };
+    // Unsigned unauthenticated returns 404
+    const unsignedAv = await fetch(`${server.url}/avatars/main`);
+    expect(unsignedAv.status).toBe(404);
+    const av1 = await fetch(`${server.url}${setAvJson.avatarUrl}`);
     expect(av1.status).toBe(200);
     expect(av1.headers.get('cache-control')).toBe('private, max-age=3600');
     const avEtag = av1.headers.get('etag')!;
-    const av304 = await fetch(`${server.url}/avatars/main`, {
+    const av304 = await fetch(`${server.url}${setAvJson.avatarUrl}`, {
       headers: { 'If-None-Match': `W/${avEtag}` },
     });
     expect(av304.status).toBe(304);

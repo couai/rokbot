@@ -662,6 +662,16 @@ class ChatRepository(
             return@withContext true
         }
         runCatching { UiChrome.deleteSavedConnection(context, accountId) }
+        runCatching { db.clearHostCache(accountId) }
+        if (target != null && target.deviceId.isNotBlank()) {
+            val computedId = HostKeyHelper.hostId(
+                target.hostUrl,
+                target.deviceId,
+                target.username.ifBlank { null }
+            )
+            runCatching { db.clearHostCache(computedId) }
+            runCatching { ColdStartRosterCache.clear(context, computedId) }
+        }
         val remaining = SavedAccountStore.remove(context, accountId)
         _homeState.update { it.copy(savedAccounts = remaining) }
         true
@@ -881,8 +891,14 @@ class ChatRepository(
         val currentAccounts = runCatching { SavedAccountStore.load(context) }.getOrDefault(emptyList())
         val activeRec = currentAccounts.firstOrNull { SavedAccountStore.isCurrent(context, it) }
         ConnectionHistory.forgetCurrent(context)
+        val prevHostId = currentHostId
         if (activeRec != null) {
             SavedAccountStore.remove(context, activeRec.id)
+            runCatching { db.clearHostCache(activeRec.id) }
+        }
+        if (prevHostId.isNotBlank()) {
+            runCatching { db.clearHostCache(prevHostId) }
+            runCatching { ColdStartRosterCache.clear(context, prevHostId) }
         }
         TailcatManager.get().clear()
         Storage.clearCredentials(context)
@@ -1903,13 +1919,22 @@ class ChatRepository(
     suspend fun markAllAgentsRead() {
         val now = System.currentTimeMillis()
         explicitlyUnreadAgents.clear()
+        val watermarksById = HashMap<String, Long>()
         _homeState.value.agents.forEach { ag ->
-            localReadWatermarks[ag.id] = maxOf(localReadWatermarks[ag.id] ?: 0L, ag.sortTimestamp, now)
+            val wm = maxOf(localReadWatermarks[ag.id] ?: 0L, ag.lastMessageAt ?: 0L, ag.sortTimestamp, now)
+            localReadWatermarks[ag.id] = wm
+            watermarksById[ag.id] = wm
+            ChatReadStateStore.update(context, currentHostId, ag.id) { pos ->
+                if (pos.unreadCount != 0) pos.copy(unreadCount = 0) else pos
+            }
         }
         _homeState.update { st ->
             st.copy(
                 agents = st.agents.map { ag ->
-                    if (ag.hasUnread || ag.unreadCount > 0) ag.copy(hasUnread = false, unreadCount = 0) else ag
+                    val wm = watermarksById[ag.id] ?: now
+                    if (ag.hasUnread || ag.unreadCount > 0 || ag.lastViewedAt < wm) {
+                        ag.copy(hasUnread = false, unreadCount = 0, lastViewedAt = maxOf(ag.lastViewedAt, wm))
+                    } else ag
                 }
             )
         }
@@ -4538,25 +4563,7 @@ class ChatRepository(
                         }
                     }
                     is HostEvent.ReasoningDelta -> {
-                        if (activeAgentId == ev.agentId) {
-                            synchronized(pendingEntriesLock) {
-                                val existing = pendingTranscriptMap[ev.entryId]
-                                val updated = if (existing != null) {
-                                    existing.copy(text = (existing.text ?: existing.content ?: "") + ev.delta, isStreaming = true)
-                                } else {
-                                    TranscriptEntry(
-                                        kind = "reasoning",
-                                        id = ev.entryId,
-                                        seq = (pendingTranscriptMap.values.maxOfOrNull { it.seq } ?: 0L) + 1L,
-                                        timestampMs = System.currentTimeMillis(),
-                                        text = ev.delta,
-                                        isStreaming = true
-                                    )
-                                }
-                                pendingTranscriptMap[ev.entryId] = updated
-                            }
-                            scheduleCoalesceFlush(ev.agentId)
-                        }
+                        // Reasoning deltas are kept hidden from chat UI.
                     }
                     is HostEvent.TranscriptSnapshot -> {
                         agentTranscriptCache[ev.agentId] = ev.entries.takeLast(80)
@@ -5024,6 +5031,7 @@ internal fun isUnreadTriggeringTranscriptEntry(entry: TranscriptEntry): Boolean 
         "message" -> {
             if (entry.role == "user" || entry.role == "system") return false
             if (entry.toAgent != null) return false
+            if (entry.fromAgent != null && entry.fromAgent !is JsonNull) return false
             !isUnreadOffChatChannel(entry.channel)
         }
         "send-message" -> {
@@ -5045,6 +5053,7 @@ internal fun shouldMarkBackgroundTranscriptEntryUnread(
     readWatermarkMs: Long
 ): Boolean {
     if (!isUnreadTriggeringTranscriptEntry(entry)) return false
+    if (agent?.isRunning == true || agent?.isComposingMessage == true) return false
     if (entry.id.isNotBlank() && entry.id in existingTailIds) return false
     if (agent != null && entry.id.isNotBlank() && entry.id == agent.lastMessageId) return false
     val effectiveWatermark = maxOf(readWatermarkMs, agent?.lastViewedAt ?: 0L)

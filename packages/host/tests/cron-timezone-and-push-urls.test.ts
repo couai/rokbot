@@ -97,14 +97,18 @@ describe('cron routine timezone defaults & push provider URL keys', () => {
   it('dispatches bark, ntfy, and webhook using schema-specific URL keys (barkUrl, ntfyUrl, webhookUrl)', async () => {
     const { server } = setupHost();
     const calls: Array<{ url: string; headers: Record<string, string>; body: string }> = [];
-    const dispatcher = new PushDispatcher(server.db, async (input, init) => {
-      calls.push({
-        url: String(input),
-        headers: (init?.headers as Record<string, string>) ?? {},
-        body: String(init?.body ?? ''),
-      });
-      return new Response('{"code":200}', { status: 200 });
-    });
+    const dispatcher = new PushDispatcher(
+      server.db,
+      async (input, init) => {
+        calls.push({
+          url: String(input),
+          headers: (init?.headers as Record<string, string>) ?? {},
+          body: String(init?.body ?? ''),
+        });
+        return new Response('{"code":200}', { status: 200 });
+      },
+      async () => [{ address: '93.184.216.34' }],
+    );
 
     const barkRes = await dispatcher.dispatchToDeviceConfig(
       { provider: 'bark', barkUrl: 'https://api.day.app/test-device-key/' },

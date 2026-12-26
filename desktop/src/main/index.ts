@@ -14,6 +14,7 @@ import {
   protocol,
   safeStorage,
   screen,
+  session,
   shell,
   systemPreferences,
   type WebContents,
@@ -289,6 +290,7 @@ async function main(): Promise<void> {
   let isQuitting = false;
   let pendingDeepLink: DesktopDeepLink | null = null;
   let currentBadgeCount = 0;
+  let currentAccountIsAdmin = false;
   let currentLanguage: DesktopLang =
     runtimeSettingsStore.getLanguage() ?? normalizeDesktopLang(app.getLocale());
   let currentViewingAgentId: string | null = null;
@@ -697,6 +699,7 @@ async function main(): Promise<void> {
       badgeCount: showBadge ? currentBadgeCount : 0,
       attentionBots: currentAttentionBots,
       language: currentLanguage,
+      isAdmin: currentAccountIsAdmin,
     };
     const nextSig = buildTrayStateSignature(trayPatch);
     if (nextSig === lastTraySignature) return;
@@ -1859,6 +1862,7 @@ async function main(): Promise<void> {
         },
         triggerCheckForUpdates,
         currentLanguage,
+        currentAccountIsAdmin,
       );
       return currentLanguage;
     },
@@ -1905,7 +1909,22 @@ async function main(): Promise<void> {
             .catch(() => undefined);
         }
         await tailcat.syncAccount(account).catch(() => undefined);
+        currentAccountIsAdmin = account?.user?.role?.toLowerCase() === 'admin';
         resetAccountTrayState();
+        installApplicationMenu(
+          emitMenuCommand,
+          quitApp,
+          triggerCuaEmergencyStop,
+          () => {
+            void openHostAdminConsole().catch(() => undefined);
+          },
+          () => {
+            void toggleSpotlight().catch(() => undefined);
+          },
+          triggerCheckForUpdates,
+          currentLanguage,
+          currentAccountIsAdmin,
+        );
         broadcastToAllRenderers(IPC.ACCOUNTS_CHANGED, account);
         cuaRelay.reconnect();
         void agyRemoteService.start().catch(() => undefined);
@@ -1922,7 +1941,22 @@ async function main(): Promise<void> {
     async (_event, id) => {
       const account = await credentialStore.switchActive(id);
       await tailcat.syncAccount(account).catch(() => undefined);
+      currentAccountIsAdmin = account?.user?.role?.toLowerCase() === 'admin';
       resetAccountTrayState();
+      installApplicationMenu(
+        emitMenuCommand,
+        quitApp,
+        triggerCuaEmergencyStop,
+        () => {
+          void openHostAdminConsole().catch(() => undefined);
+        },
+        () => {
+          void toggleSpotlight().catch(() => undefined);
+        },
+        triggerCheckForUpdates,
+        currentLanguage,
+        currentAccountIsAdmin,
+      );
       hostBridge.restartStreams();
       broadcastToAllRenderers(IPC.ACCOUNTS_CHANGED, account);
       cuaRelay.reconnect();
@@ -1936,8 +1970,24 @@ async function main(): Promise<void> {
     IPC_ARG_SCHEMAS[IPC.ACCOUNTS_REMOVE],
     async (_event, id) => {
       const nextActive = await credentialStore.removeAccount(id);
+      await session.defaultSession.clearCache().catch(() => undefined);
       await tailcat.syncAccount(nextActive).catch(() => undefined);
+      currentAccountIsAdmin = nextActive?.user?.role?.toLowerCase() === 'admin';
       resetAccountTrayState();
+      installApplicationMenu(
+        emitMenuCommand,
+        quitApp,
+        triggerCuaEmergencyStop,
+        () => {
+          void openHostAdminConsole().catch(() => undefined);
+        },
+        () => {
+          void toggleSpotlight().catch(() => undefined);
+        },
+        triggerCheckForUpdates,
+        currentLanguage,
+        currentAccountIsAdmin,
+      );
       hostBridge.restartStreams();
       broadcastToAllRenderers(IPC.ACCOUNTS_CHANGED, nextActive);
       if (!nextActive) {
@@ -2848,7 +2898,7 @@ async function main(): Promise<void> {
     });
     if (process.platform === 'darwin' && app.dock?.setMenu) {
       dockMenuSyncedRef = () => {
-        const dockSig = `${currentLanguage}\x1f${currentAttentionBots.map((b) => `${b.id}:${b.label}`).join('|')}`;
+        const dockSig = `${currentLanguage}\x1f${currentAccountIsAdmin ? '1' : '0'}\x1f${currentAttentionBots.map((b) => `${b.id}:${b.label}`).join('|')}`;
         if (dockSig === lastDockMenuSignature) return;
         lastDockMenuSignature = dockSig;
         app.dock?.setMenu(
@@ -2865,12 +2915,31 @@ async function main(): Promise<void> {
               },
               attentionBots: currentAttentionBots,
               language: currentLanguage,
+              isAdmin: currentAccountIsAdmin,
             }),
           ),
         );
       };
       dockMenuSyncedRef();
     }
+    void credentialStore.getActiveAccount().then((acc) => {
+      currentAccountIsAdmin = acc?.user?.role?.toLowerCase() === 'admin';
+      syncTrayStatus();
+      installApplicationMenu(
+        emitMenuCommand,
+        quitApp,
+        triggerCuaEmergencyStop,
+        () => {
+          void openHostAdminConsole().catch(() => undefined);
+        },
+        () => {
+          void toggleSpotlight().catch(() => undefined);
+        },
+        triggerCheckForUpdates,
+        currentLanguage,
+        currentAccountIsAdmin,
+      );
+    }).catch(() => undefined);
     syncTrayStatus();
 
     try {
@@ -2902,6 +2971,7 @@ async function main(): Promise<void> {
     },
     triggerCheckForUpdates,
     currentLanguage,
+    currentAccountIsAdmin,
   );
 
   // Wake SSE/daemon connections immediately on system resume or screen unlock.

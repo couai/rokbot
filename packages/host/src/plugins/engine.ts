@@ -125,6 +125,36 @@ function defaultConfigFromSchema(manifest: PluginManifest): Record<string, unkno
   return out;
 }
 
+const SECRET_CONFIG_KEY_RE = /(secret|token|apikey|api_key|password|authorization|cookie|webhookurl|upstreamurl|privatekey)/i;
+
+export function redactPluginConfig(config: Record<string, unknown> | undefined | null): Record<string, unknown> {
+  if (!config || typeof config !== 'object') return {};
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(config)) {
+    if (SECRET_CONFIG_KEY_RE.test(k)) {
+      if (typeof v === 'string' && v.length > 0) {
+        out[k] = '[REDACTED]';
+      } else if (v !== undefined && v !== null) {
+        out[k] = '[REDACTED]';
+      }
+    } else if (v && typeof v === 'object' && !Array.isArray(v)) {
+      out[k] = redactPluginConfig(v as Record<string, unknown>);
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function sanitizePluginEventPayload(payload: unknown): unknown {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return payload;
+  const rec = payload as Record<string, unknown>;
+  if ('config' in rec && rec.config && typeof rec.config === 'object' && !Array.isArray(rec.config)) {
+    return { ...rec, config: redactPluginConfig(rec.config as Record<string, unknown>) };
+  }
+  return rec;
+}
+
 export class PluginEngine {
   private readonly tickets = new Map<string, UiTicketEntry>();
   private bus?: EventBus;
@@ -175,7 +205,7 @@ export class PluginEngine {
   }
 
   private emitPluginEvent(payload: unknown): void {
-    this.bus?.publishPluginEvent(payload);
+    this.bus?.publishPluginEvent(sanitizePluginEventPayload(payload));
   }
 
   private mapPluginRow(row: Record<string, unknown>): InstalledPluginRecord {
@@ -1071,7 +1101,7 @@ export class PluginEngine {
     }
 
     if (toolName === 'plugin_fire_webhook') {
-      const dispatched = await this.fireWebhook(match.plugin, agentId, args);
+      const dispatched = await this.fireWebhook(match.plugin, agentId, args, _userId);
       return {
         output: dispatched,
         isError: !dispatched.ok,
@@ -1079,9 +1109,10 @@ export class PluginEngine {
     }
 
     if (toolName === 'plugin_agy_remote_status') {
+      const callerRole = this.db.getUserById(_userId)?.role ?? 'member';
       const [health, portsRes] = await Promise.all([
-        fetchAgyHealth(match.plugin.config, this.agyRuntime, _userId),
-        discoverAgyLanPorts(match.plugin.config, this.agyRuntime, _userId),
+        fetchAgyHealth(match.plugin.config, this.agyRuntime, _userId, undefined, callerRole),
+        discoverAgyLanPorts(match.plugin.config, this.agyRuntime, _userId, undefined, callerRole),
       ]);
       return {
         output: {
@@ -1473,14 +1504,24 @@ export class PluginEngine {
       }
 
       if (toolName === 'plugin_agy_remote_plugin_control') {
+        const callerUser = this.db.getUserById(userId);
+        const isAdmin = callerUser?.role === 'admin';
         const act = String(args.action ?? '').trim();
         if (act === 'caffeinate') {
+          if (!isAdmin) {
+            return { output: { ok: false, error: 'admin permission required for host caffeinate control' }, isError: true };
+          }
           const desired = typeof args.enabled === 'boolean' ? args.enabled : undefined;
-          const res = await toggleAgyCaffeinate(cfg, desired, this.agyRuntime, userId);
+          const res = await toggleAgyCaffeinate(cfg, desired, this.agyRuntime, userId, undefined, isAdmin ? 'admin' : 'member');
           return { output: res, isError: !res.ok };
         }
-        if (act === 'get_config') return { output: { ok: true, enabled: plugin.enabled, config: cfg } };
+        if (act === 'get_config') {
+          return { output: { ok: true, enabled: plugin.enabled, config: isAdmin ? cfg : redactPluginConfig(cfg) } };
+        }
         if (act === 'update_config') {
+          if (!isAdmin) {
+            return { output: { ok: false, error: 'admin permission required to update global agy-remote config' }, isError: true };
+          }
           const patch: Record<string, unknown> = {};
           for (const k of ['upstreamUrl', 'defaultProjectId', 'defaultLang', 'forwardNotificationsToRokBot', 'defaultTriggerAgentId', 'triggerMinElapsedSec', 'pollWaitingTasks']) {
             if (args[k] !== undefined) patch[k] = args[k];
@@ -1489,13 +1530,17 @@ export class PluginEngine {
           return { output: { ok: true, config: updated.config } };
         }
         if (act === 'test_push') {
-          const res = await testAgyPush(cfg, this.agyRuntime, userId);
+          const res = await testAgyPush(cfg, this.agyRuntime, userId, undefined, isAdmin ? 'admin' : 'member');
           return { output: res, isError: !res.ok };
         }
         return { output: { ok: false, error: `Unknown plugin control action: ${act}` }, isError: true };
       }
 
-      const target = await resolveAgyTarget(cfg, this.agyRuntime, userId, undefined, { preferDirectHttp: true });
+      const callerRole = this.db.getUserById(userId)?.role ?? 'member';
+      const target = await resolveAgyTarget(cfg, this.agyRuntime, userId, undefined, {
+        preferDirectHttp: true,
+        userRole: callerRole,
+      });
       if (!target || target.kind !== 'http') {
         return { output: { ok: false, error: 'agy-remote HTTP upstream unreachable' }, isError: true };
       }
@@ -1635,6 +1680,7 @@ export class PluginEngine {
     plugin: InstalledPluginRecord,
     agentId: string,
     args: Record<string, unknown>,
+    actorUserId?: string,
   ): Promise<{
     ok: boolean;
     statusCode?: number;
@@ -1645,13 +1691,16 @@ export class PluginEngine {
     error?: string;
   }> {
     const webhookId = typeof args.webhookId === 'string' ? args.webhookId.trim() : '';
-    let targetUrl = typeof args.url === 'string' ? args.url.trim() : '';
-    let secret = typeof plugin.config.secretToken === 'string' ? plugin.config.secretToken : '';
+    const requestedUrl = typeof args.url === 'string' ? args.url.trim() : '';
+    let targetUrl = '';
+    let secret = '';
     const eventName = typeof args.event === 'string' && args.event.trim() ? args.event.trim() : 'plugin.webhook';
     const payloadObj =
       args.payload && typeof args.payload === 'object' && !Array.isArray(args.payload)
         ? (args.payload as Record<string, unknown>)
         : {};
+    const callerUser = actorUserId ? this.db.getUserById(actorUserId) : null;
+    const isAdmin = callerUser?.role === 'admin';
 
     let dbHook: Record<string, unknown> | undefined;
     if (webhookId) {
@@ -1661,25 +1710,46 @@ export class PluginEngine {
       if (!dbHook) {
         return { ok: false, webhookId, event: eventName, error: `Webhook not found: ${webhookId}` };
       }
+      const hookAgentId = dbHook.agent_id ? String(dbHook.agent_id) : null;
+      const hookOwnerId = dbHook.owner_user_id ? String(dbHook.owner_user_id) : null;
+      if (actorUserId) {
+        if (hookAgentId) {
+          const hookAgent = this.db.getAgentRecord(hookAgentId);
+          if (!hookAgent || hookAgent.ownerUserId !== actorUserId) {
+            return { ok: false, webhookId, event: eventName, error: 'Access denied to target webhook' };
+          }
+        } else if (hookOwnerId ? hookOwnerId !== actorUserId : !isAdmin) {
+          return { ok: false, webhookId, event: eventName, error: 'Access denied to target webhook' };
+        }
+      }
       if (!dbHook.enabled) {
         return { ok: false, webhookId, event: eventName, error: `Webhook is disabled: ${webhookId}` };
       }
-      if (!targetUrl && typeof dbHook.target_url === 'string') {
+      // Never allow caller-supplied URL override when referencing a DB webhook (prevents secret signing oracle)
+      if (requestedUrl && requestedUrl !== String(dbHook.target_url ?? '').trim()) {
+        return { ok: false, webhookId, event: eventName, error: 'Cannot override target URL for a registered webhookId' };
+      }
+      if (typeof dbHook.target_url === 'string') {
         targetUrl = dbHook.target_url.trim();
       }
-      if (!secret && typeof dbHook.secret === 'string') {
+      if (typeof dbHook.secret === 'string') {
         secret = dbHook.secret;
+      }
+    } else {
+      targetUrl = requestedUrl;
+      if (!targetUrl && isAdmin && typeof plugin.config.webhookUrl === 'string') {
+        targetUrl = plugin.config.webhookUrl.trim();
+      }
+      if (isAdmin && typeof plugin.config.secretToken === 'string') {
+        secret = plugin.config.secretToken;
       }
     }
 
-    if (!targetUrl && typeof plugin.config.webhookUrl === 'string') {
-      targetUrl = plugin.config.webhookUrl.trim();
-    }
     if (!targetUrl) {
       return { ok: false, event: eventName, error: 'No target webhook URL configured or provided' };
     }
 
-    const allowLocalhost = Boolean(plugin.config.allowLocalhost);
+    const allowLocalhost = Boolean(isAdmin && plugin.config.allowLocalhost);
     try {
       const parsed = await assertSafeFetchUrl(targetUrl, allowLocalhost);
       const bodyStr = JSON.stringify({
@@ -1835,8 +1905,9 @@ export class PluginEngine {
         };
       }
       if (actionId === 'toggle-caffeinate') {
+        const callerRole = userId ? (this.db.getUserById(userId)?.role ?? 'member') : 'member';
         const desired = typeof payload.enabled === 'boolean' ? payload.enabled : undefined;
-        const caff = await toggleAgyCaffeinate(plugin.config, desired, this.agyRuntime, userId, machineId);
+        const caff = await toggleAgyCaffeinate(plugin.config, desired, this.agyRuntime, userId, machineId, callerRole);
         return {
           ok: caff.ok,
           toast: caff.ok
@@ -1852,7 +1923,8 @@ export class PluginEngine {
         };
       }
       if (actionId === 'test-push') {
-        const pushRes = await testAgyPush(plugin.config, this.agyRuntime, userId, machineId);
+        const callerRole = userId ? (this.db.getUserById(userId)?.role ?? 'member') : 'member';
+        const pushRes = await testAgyPush(plugin.config, this.agyRuntime, userId, machineId, callerRole);
         return {
           ok: pushRes.ok,
           toast: pushRes.ok
@@ -1861,9 +1933,10 @@ export class PluginEngine {
           data: pushRes,
         };
       }
+      const callerRole = userId ? (this.db.getUserById(userId)?.role ?? 'member') : 'member';
       const [health, portsRes] = await Promise.all([
-        fetchAgyHealth(plugin.config, this.agyRuntime, userId, machineId),
-        discoverAgyLanPorts(plugin.config, this.agyRuntime, userId, machineId),
+        fetchAgyHealth(plugin.config, this.agyRuntime, userId, machineId, callerRole),
+        discoverAgyLanPorts(plugin.config, this.agyRuntime, userId, machineId, callerRole),
       ]);
       const transportLabel =
         health.transport === 'tailcat'
@@ -1914,18 +1987,28 @@ export class PluginEngine {
     }
 
     if (pluginId === 'markdown-exporter') {
-      const agent = this.db.getAgentRecord(agentId);
-      const botName = agent?.name ?? agentId;
+      const exportAgentId = input.agentId?.trim() || '';
+      if (!exportAgentId) {
+        throw badRequest('agentId is required for markdown-exporter');
+      }
+      const agent = this.db.getAgentRecord(exportAgentId);
+      if (!agent) {
+        throw notFound(`agent not found: ${exportAgentId}`);
+      }
+      if (userId && agent.ownerUserId !== userId) {
+        throw forbidden('access denied to target agent');
+      }
+      const botName = agent.name;
       const includeTimestamps = plugin.config.includeTimestamps !== false;
       const includeToolCalls = plugin.config.includeToolCalls !== false;
       const rows = this.db.db
         .prepare('SELECT kind, timestamp_ms, payload_json FROM transcript_entries WHERE agent_id = ? ORDER BY seq ASC')
-        .all(agentId) as { kind: string; timestamp_ms: number; payload_json: string }[];
+        .all(exportAgentId) as { kind: string; timestamp_ms: number; payload_json: string }[];
 
       const lines: string[] = [
         `# ${botName} Conversation Export`,
         '',
-        `- Agent ID: \`${agentId}\``,
+        `- Agent ID: \`${exportAgentId}\``,
         `- Entries: ${rows.length}`,
         `- Exported: ${new Date().toISOString()}`,
         '',
@@ -1976,7 +2059,7 @@ export class PluginEngine {
 
     if (pluginId === 'webhook-automator') {
       if (actionId === 'fire-webhook' || payload.url || payload.webhookId) {
-        const result = await this.fireWebhook(plugin, agentId, payload);
+        const result = await this.fireWebhook(plugin, agentId, payload, userId);
         return {
           ok: result.ok,
           toast: result.ok

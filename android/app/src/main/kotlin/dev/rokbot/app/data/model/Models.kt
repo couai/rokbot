@@ -173,7 +173,10 @@ data class AgentSummary(
     val voiceId: String? = null,
     val voiceSpeed: Float? = null,
     val voice: VoicePreference? = null,
-    val isMain: Boolean = false
+    val isMain: Boolean = false,
+    val ownerUserId: String? = null,
+    val ownerUsername: String? = null,
+    val ownerDisplayName: String? = null
 ) {
     val sortTimestamp: Long
         get() = lastMessageAt ?: maxOf(lastActivityAt, updatedAt, updatedAtMs, createdAt, createdAtMs)
@@ -594,6 +597,8 @@ data class HostSettings(
     val notifications: NotificationsSettings = NotificationsSettings(),
     val autoReviewInstructions: AutoReviewInstructions = AutoReviewInstructions(),
     val localToolPermission: String = "ask",
+    @Serializable(with = LenientBooleanSerializer::class)
+    val highRiskCommandApprovalEnabled: Boolean = true,
     @Serializable(with = LenientBooleanSerializer::class)
     val webauthnProxyEnabled: Boolean = true,
     val pinnedAgentIds: List<String> = emptyList(),

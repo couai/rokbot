@@ -421,7 +421,8 @@ describe('Host Unified Plugin Platform + UI Extension Engine', () => {
         body: JSON.stringify({ config: { allowLocalhost: true } }),
       });
 
-      const okExec = await server.kernel.tools.execute('main', 'u1', 'plugin_fire_webhook', {
+      const adminUserId = server.db.getFirstAdminUser()!.id;
+      const okExec = await server.kernel.tools.execute('main', adminUserId, 'plugin_fire_webhook', {
         webhookId: hookId,
         event: 'build.completed',
         payload: { commit: 'abc123' },

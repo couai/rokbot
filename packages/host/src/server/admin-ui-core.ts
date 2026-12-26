@@ -2374,19 +2374,45 @@ export const ADMIN_UI_CORE_JS = `
     else if (box && box.updateReason === 'local_image_rebuilt') boxReasonText = t('检测到本地镜像已重建', 'Local image tag rebuilt');
     else if (box && box.updateReason === 'cloud_manifest_update') boxReasonText = t('云端发布新版 Box 镜像', 'Cloud Box manifest updated');
 
+    var boxBadgeHtml = bUp
+      ? '<span class="badge badge-info">' + esc(boxReasonText || t('可更新', 'Update available')) + '</span>'
+      : (box && box.digestCheckUnavailable
+        ? '<span class="badge">' + esc(t('本地 Digest 未校验', 'Local digest unverified')) + '</span>'
+        : '<span class="badge badge-success">' + esc(t('已是最新', 'Up to date')) + '</span>');
+
+    var boxContainerLabel = box
+      ? (box.containerName ||
+          (box.dockerSocketAvailable
+            ? t('未找到容器', 'No container')
+            : (box.boxReachable ? t('Box 在线', 'Box online') : t('未挂载 Docker Socket', 'No Docker socket'))))
+      : '';
+
+    var boxVersionSuffix = box && box.currentImageVersion
+      ? (' · v' + esc(String(box.currentImageVersion).replace(/^v/i, '')))
+      : '';
+
+    var boxDigestSuffix = box
+      ? ((box.currentDigest ? (' · ' + esc(_updShortDigest(box.currentDigest))) : '') +
+         (box.remoteDigest
+           ? (box.currentDigest
+               ? (' → ' + esc(_updShortDigest(box.remoteDigest)))
+               : (' · ' + esc(t('上游 ', 'Upstream ')) + esc(_updShortDigest(box.remoteDigest))))
+           : ''))
+      : '';
+
     var boxCard = box
       ? '<div class="upd-section-card">' +
         '<div class="row" style="justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">' +
         '<div>' +
         '<div class="row" style="gap:8px;align-items:center">' +
         '<strong style="font-size:14.5px">' + esc(t('Box 云电脑镜像', 'Box Runtime Image')) + '</strong>' +
-        (bUp ? '<span class="badge badge-info">' + esc(boxReasonText || t('可更新', 'Update available')) + '</span>' : '<span class="badge badge-success">' + esc(t('已是最新', 'Up to date')) + '</span>') +
+        boxBadgeHtml +
         '</div>' +
         '<div class="mono" style="font-size:11.5px;color:var(--text-secondary);margin-top:3px">' +
-        esc(box.containerName || t('未找到容器', 'No container')) +
+        esc(boxContainerLabel) +
+        boxVersionSuffix +
         ' · ' + esc(box.currentImage || box.configuredImage || '-') +
-        (box.currentDigest ? (' · ' + esc(_updShortDigest(box.currentDigest))) : '') +
-        (box.remoteDigest ? (' → ' + esc(_updShortDigest(box.remoteDigest))) : '') +
+        boxDigestSuffix +
         '</div>' +
         '</div>' +
         '<div class="row" style="gap:6px">' +

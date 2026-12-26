@@ -184,7 +184,6 @@ internal fun synthesizeModelSummaryFromLegacy(
         }
     }
     val revision = (rawResp["reload"] as? JsonObject)?.get("revision")?.str ?: "0"
-    val isMemberScope = rawResp["scope"]?.str.equals("member", ignoreCase = true)
     val canConfigure = rawResp["canConfigureModel"]?.boolVal ?: false
     val okFlag = rawResp["ok"]?.boolVal ?: true
     return ModelSummaryResponse(
@@ -193,7 +192,7 @@ internal fun synthesizeModelSummaryFromLegacy(
         defaultRoute = defaultRoute,
         botRoutes = botRoutes,
         profiles = summaryProfiles,
-        canEditDefaultRoute = canConfigure || isMemberScope
+        canEditDefaultRoute = canConfigure
     )
 }
 
@@ -403,6 +402,7 @@ class HostApiService(
             it == "notifications" ||
                 it == "autoReviewInstructions" ||
                 it == "localToolPermission" ||
+                it == "highRiskCommandApprovalEnabled" ||
                 it == "pinnedAgentIds" ||
                 it == "sidebarSections" ||
                 it == "userTimeZone" ||

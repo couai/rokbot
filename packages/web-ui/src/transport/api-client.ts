@@ -764,13 +764,24 @@ export class RokBotApi {
   }
 
   // Agents & Groups (API_CONTRACT §2.3)
-  async listAgents(): Promise<AgentSummary[]> {
-    const raw = await this.transport.rpc<AgentSummary[] | { agents: AgentSummary[] }>('listAgents', {});
+  async listAgents(opts?: { viewAsUserId?: string }): Promise<AgentSummary[]> {
+    const payload = opts?.viewAsUserId ? { viewAsUserId: opts.viewAsUserId } : {};
+    const raw = await this.transport.rpc<AgentSummary[] | { agents: AgentSummary[] }>('listAgents', payload);
     return Array.isArray(raw) ? raw : (raw?.agents ?? []);
   }
 
-  getAgent(id: string): Promise<AgentSummary> {
-    return this.transport.rpc('getAgent', { id });
+  async listAdminTenants(): Promise<{
+    tenants: Array<{ id: string; username: string; displayName: string; role: string; botCount: number }>;
+  }> {
+    const r = await this.transport.request<{
+      tenants: Array<{ id: string; username: string; displayName: string; role: string; botCount: number }>;
+    }>({ method: 'GET', path: '/local/admin/tenants' });
+    return r.data;
+  }
+
+  getAgent(id: string, opts?: { viewAsUserId?: string }): Promise<AgentSummary> {
+    const payload = opts?.viewAsUserId ? { id, viewAsUserId: opts.viewAsUserId } : { id };
+    return this.transport.rpc('getAgent', payload);
   }
 
   createAgent(body: {
@@ -1195,7 +1206,9 @@ export class RokBotApi {
     }
   }
 
-  async getAgentTranscriptWindow(body: TranscriptWindowRequest): Promise<TranscriptWindowResponse> {
+  async getAgentTranscriptWindow(
+    body: TranscriptWindowRequest & { viewAsUserId?: string },
+  ): Promise<TranscriptWindowResponse> {
     const limit =
       typeof body.limit === 'number' && Number.isFinite(body.limit) && body.limit > 0
         ? Math.floor(body.limit)
@@ -1204,12 +1217,15 @@ export class RokBotApi {
       id: body.id,
       limit,
       ...(body.beforeSeq !== undefined ? { beforeSeq: body.beforeSeq } : {}),
+      ...(body.viewAsUserId ? { viewAsUserId: body.viewAsUserId } : {}),
     };
     const raw = await this.transport.rpc<unknown>('getAgentTranscriptWindow', payload);
     return this.normalizeTranscriptWindowResponse(raw);
   }
 
-  async getAgentTranscriptTail(body: TranscriptWindowRequest): Promise<TranscriptWindowResponse> {
+  async getAgentTranscriptTail(
+    body: TranscriptWindowRequest & { viewAsUserId?: string },
+  ): Promise<TranscriptWindowResponse> {
     const limit =
       typeof body.limit === 'number' && Number.isFinite(body.limit) && body.limit > 0
         ? Math.floor(body.limit)
@@ -1218,6 +1234,7 @@ export class RokBotApi {
       id: body.id,
       limit,
       ...(body.beforeSeq !== undefined ? { beforeSeq: body.beforeSeq } : {}),
+      ...(body.viewAsUserId ? { viewAsUserId: body.viewAsUserId } : {}),
     };
     const raw = await this.transport.rpc<unknown>('getAgentTranscriptTail', payload);
     return this.normalizeTranscriptWindowResponse(raw);
@@ -1702,14 +1719,13 @@ export class RokBotApi {
               ...(prof.summaryThresholdTokens !== undefined ? { summaryThresholdTokens: prof.summaryThresholdTokens } : {}),
             };
           });
-          const isMemberScope = (legacy as { scope?: string }).scope === 'member';
           return {
             ok: true,
             revision: legacy.reload?.revision ?? '0',
             defaultRoute: legacy.config.defaultRoute ?? null,
             botRoutes: legacy.config.botRoutes ?? {},
             profiles,
-            canEditDefaultRoute: Boolean(legacy.canConfigureModel) || isMemberScope,
+            canEditDefaultRoute: Boolean(legacy.canConfigureModel),
           };
         }
       } catch {

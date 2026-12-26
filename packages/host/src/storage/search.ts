@@ -1,5 +1,6 @@
 import type Database from 'better-sqlite3';
 import type { TolerantTranscriptEntry } from '@rokbot/protocol';
+import { stripThinkTagBlocks } from '../kernel/providers/think-tag-filter.js';
 import { sha256Hex } from '../util/ids.js';
 
 /**
@@ -37,7 +38,7 @@ export interface SearchMediaHit {
 }
 
 export function stripMarkdownForSearch(raw: string): string {
-  return raw
+  return stripThinkTagBlocks(raw)
     .replace(/```[\s\S]*?```/g, (block) => block.replace(/```[a-zA-Z0-9_-]*\n?/g, ' '))
     .replace(/`([^`]*)`/g, '$1')
     .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
@@ -83,6 +84,9 @@ function extractEntryIndexData(entry: TolerantTranscriptEntry): {
   bodyText: string;
   mediaItems: Array<{ name: string; path: string; mime: string }>;
 } | null {
+  if (entry.kind === 'reasoning' || entry.kind === 'thinking') {
+    return null;
+  }
   const e = entry as Record<string, unknown>;
   const mediaItems: Array<{ name: string; path: string; mime: string }> = [];
   if (Array.isArray(e.attachments)) {

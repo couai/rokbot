@@ -46,6 +46,85 @@ describe('Phase 2 audit regressions: tools, security boundaries, and Box runtime
     expect(review.blocked).toBe(true);
   });
 
+  it('restricts highRiskCommandApprovalEnabled override strictly to admin accounts', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-audit-p2-hr-'));
+    const server: HostServer = createHostServer({ dataDir: tmpDir, port: 0, forceDemoLlm: true });
+    const admin = server.auth.setupFirstRun({ username: 'admin', password: 'password123' });
+    const member = server.auth.createUser({
+      username: 'member1',
+      displayName: 'Member 1',
+      password: 'password123',
+      role: 'member',
+    });
+    await server.start(false);
+    cleanups.push(async () => {
+      await server.stop();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    });
+
+    // 1. Default is true -> admin high-risk command triggers heuristic guardrail
+    expect(server.db.getHostSettings(admin.id).highRiskCommandApprovalEnabled).toBe(true);
+    const defaultAdminCheck = await classifyAutoReviewAction({
+      db: server.db,
+      connectors: server.connectors,
+      router: server.kernel.router,
+      agentId: 'main',
+      userId: admin.id,
+      toolName: 'box_exec',
+      args: { command: 'rm -rf /workspace/tmp' },
+    });
+    expect(defaultAdminCheck.decision).toBe('ask');
+    expect(defaultAdminCheck.source).toBe('heuristic');
+
+    // 2. Non-admin member cannot disable it
+    const memberRes = server.db.setHostSettings(member.id, 'member', { highRiskCommandApprovalEnabled: false });
+    expect(memberRes.settings.highRiskCommandApprovalEnabled).toBe(true);
+    expect(server.db.getHostSettings(admin.id).highRiskCommandApprovalEnabled).toBe(true);
+
+    // 3. Admin non-boolean value throws badRequest
+    expect(() =>
+      server.db.setHostSettings(admin.id, 'admin', { highRiskCommandApprovalEnabled: 'no' }),
+    ).toThrow(/boolean/i);
+
+    // 4. Admin disables highRiskCommandApprovalEnabled -> bypasses guardrail for admin ONLY, NOT member
+    const adminRes = server.db.setHostSettings(admin.id, 'admin', { highRiskCommandApprovalEnabled: false });
+    expect(adminRes.settings.highRiskCommandApprovalEnabled).toBe(false);
+
+    const adminRmCheck = await classifyAutoReviewAction({
+      db: server.db,
+      connectors: server.connectors,
+      router: server.kernel.router,
+      agentId: 'main',
+      userId: admin.id,
+      toolName: 'box_exec',
+      args: { command: 'rm -rf /workspace/tmp' },
+    });
+    expect(adminRmCheck.source).not.toBe('heuristic');
+
+    const adminSudoCheck = await classifyAutoReviewAction({
+      db: server.db,
+      connectors: server.connectors,
+      router: server.kernel.router,
+      agentId: 'main',
+      userId: admin.id,
+      toolName: 'box_exec',
+      args: { command: 'sudo systemctl status rokbot' },
+    });
+    expect(adminSudoCheck.source).not.toBe('heuristic');
+
+    const memberRmCheck = await classifyAutoReviewAction({
+      db: server.db,
+      connectors: server.connectors,
+      router: server.kernel.router,
+      agentId: 'main',
+      userId: member.id,
+      toolName: 'box_exec',
+      args: { command: 'rm -rf /workspace/tmp' },
+    });
+    expect(memberRmCheck.decision).toBe('ask');
+    expect(memberRmCheck.source).toBe('heuristic');
+  });
+
   it('denies reading host.db, host.db-wal, and host.db-shm in HostLocalBoxClient', async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-audit-p2-hdb-'));
     const wsDir = path.join(tmpDir, 'workspace');

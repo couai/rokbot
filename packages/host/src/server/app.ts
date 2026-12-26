@@ -320,6 +320,7 @@ export class HostServer {
     this.scheduler.setTriggerHandler(async (agentId, prompt) => {
       const ag = this.db.getAgentRecord(agentId);
       if (!ag) return;
+      const beforeSeq = this.db.nextSeq(agentId) - 1;
       if (prompt.includes('[Inbound Webhook Payload]')) {
         this.kernel.sendPrompt({
           agentId,
@@ -332,24 +333,14 @@ export class HostServer {
         await this.kernel.runHiddenTurn(agentId, ag.ownerUserId, prompt, { role: 'automation' });
       }
       await this.kernel.drainAgent(agentId);
-      const tail = this.db.getTranscriptTail(agentId, undefined, 20).entries;
-      for (let i = tail.length - 1; i >= 0; i--) {
-        const entry = tail[i];
-        if (entry?.kind === 'send-message') {
-          const msg = (entry as { message?: { type?: string; content?: string; text?: string } }).message;
-          const raw = (msg?.content ?? msg?.text ?? '').trim();
-          if (raw && (!msg?.type || msg.type === 'text')) {
-            return raw.replace(/\s+/g, ' ').slice(0, 240);
-          }
-        }
-      }
-      return undefined;
+      const turnReply = this.db.getLatestVisibleBotReplyAfterSeq(agentId, beforeSeq);
+      return turnReply?.preview ? turnReply.preview.replace(/\s+/g, ' ').slice(0, 240) : undefined;
     });
     this.voice = new VoiceGateway(this.db, this.bus, this.kernel, opts.fetchImpl);
     this.kernel.tools.setHooks({
       transferVoiceCallFn: (p) => this.voice.transferCallForAgent(p),
     });
-    this.vnc = new VncProxy(this.boxManager);
+    this.vnc = new VncProxy(this.boxManager, this.db);
     this.teach = new TeachRecordingService(this.db, this.bus, this.boxManager);
     this.localExec = new LocalExecBridge();
     this.oauth = new OAuthPkceManager(this.db, this.connectors, opts.fetchImpl);
@@ -744,14 +735,6 @@ export class HostServer {
       60_000,
       'too many invite attempts; retry later',
     );
-    const invites = this.db.getJsonScope<InviteTokenRecord[]>('invite_tokens', []);
-    const resolution = resolveInviteToken(invites, token);
-    if (!resolution.ok) {
-      throw new HttpError(resolution.status, resolution.message, undefined, {
-        error: resolution.message,
-        reason: resolution.reason,
-      });
-    }
     const body = (await readJson(req, 32 * 1024)) as Record<string, unknown>;
     const username = typeof body.username === 'string' ? body.username.trim() : '';
     const password = typeof body.password === 'string' ? body.password : '';
@@ -760,21 +743,33 @@ export class HostServer {
     const rawDeviceName = typeof body.deviceName === 'string' ? body.deviceName.trim() : '';
     const safeDeviceName = (rawDeviceName || 'Web Browser').slice(0, 80);
 
-    const user = this.auth.createUser({
-      username,
-      displayName: displayName || username,
-      password,
-      role: resolution.role,
+    // Atomic check-and-increment + user creation inside a single SQLite transaction (prevents maxUses TOCTOU race)
+    const redeemTx = this.db.db.transaction(() => {
+      const latestInvites = this.db.getJsonScope<InviteTokenRecord[]>('invite_tokens', []);
+      const resolution = resolveInviteToken(latestInvites, token);
+      if (!resolution.ok) {
+        throw new HttpError(resolution.status, resolution.message, undefined, {
+          error: resolution.message,
+          reason: resolution.reason,
+        });
+      }
+      const createdUser = this.auth.createUser({
+        username,
+        displayName: displayName || username,
+        password,
+        role: resolution.role,
+      });
+      this.db.setJsonScope(
+        'invite_tokens',
+        latestInvites.map((i) => (i.id === resolution.invite.id ? { ...i, uses: (i.uses ?? 0) + 1 } : i)),
+      );
+      return { user: createdUser, invite: resolution.invite };
     });
-    const latestInvites = this.db.getJsonScope<InviteTokenRecord[]>('invite_tokens', []);
-    this.db.setJsonScope(
-      'invite_tokens',
-      latestInvites.map((i) => (i.id === resolution.invite.id ? { ...i, uses: (i.uses ?? 0) + 1 } : i)),
-    );
+    const { user, invite: redeemedInvite } = redeemTx();
     this.db.recordSecurityAudit({
       eventType: 'invite_redeemed',
       actorUserId: user.id,
-      targetId: resolution.invite.id,
+      targetId: redeemedInvite.id,
       remoteIp,
       outcome: 'allowed',
       detail: { username: user.username, role: user.role },
@@ -1558,14 +1553,36 @@ export class HostServer {
             sourceIp: req.socket.remoteAddress ?? null,
           });
         } else {
-          const targetAgentId = row.agent_id
-            ? String(row.agent_id)
-            : typeof parsed.agentId === 'string' && parsed.agentId.trim()
-              ? parsed.agentId.trim()
-              : 'main';
-          const ag =
-            this.db.getAgentRecord(targetAgentId) ??
-            (!row.agent_id ? this.db.listAgentRecordsForUser('', 'admin')[0] ?? null : null);
+          const hookOwnerId = row.owner_user_id
+            ? String(row.owner_user_id)
+            : this.db.getFirstAdminUser()?.id ?? null;
+          let ag = row.agent_id ? this.db.getAgentRecord(String(row.agent_id)) : null;
+          if (!row.agent_id && hookOwnerId) {
+            const requestedAgentId =
+              typeof parsed.agentId === 'string' && parsed.agentId.trim() ? parsed.agentId.trim() : '';
+            if (requestedAgentId) {
+              const candidate = this.db.getAgentRecord(requestedAgentId);
+              if (candidate && candidate.ownerUserId === hookOwnerId) {
+                ag = candidate;
+              }
+            }
+            if (!ag) {
+              ag =
+                (this.db.db
+                  .prepare('SELECT * FROM agents WHERE owner_user_id = ? ORDER BY created_at_ms ASC LIMIT 1')
+                  .get(hookOwnerId) as Record<string, unknown> | undefined)
+                  ? this.db.getAgentRecord(
+                      String(
+                        (
+                          this.db.db
+                            .prepare('SELECT id FROM agents WHERE owner_user_id = ? ORDER BY created_at_ms ASC LIMIT 1')
+                            .get(hookOwnerId) as { id: string }
+                        ).id,
+                      ),
+                    )
+                  : null;
+            }
+          }
           if (ag) {
             const rawPrompt =
               typeof parsed.prompt === 'string' && parsed.prompt.trim()
@@ -1659,6 +1676,26 @@ export class HostServer {
         if (!rec || !rec.avatarPath) {
           throw notFound('avatar not found');
         }
+        const sigParam = url.searchParams.get('sig');
+        const verParam = url.searchParams.get('v') ?? String(rec.avatarVersion);
+        let authorizedAvatar = this.db.verifyAvatarSig(agentId, verParam, sigParam);
+        if (!authorizedAvatar) {
+          try {
+            const devAuth = this.auth.authenticateDeviceRequest(req);
+            authorizedAvatar =
+              rec.ownerUserId === devAuth.user.id || devAuth.user.role === 'admin';
+          } catch {
+            try {
+              const admAuth = this.auth.authenticateAdminSession(req, false);
+              authorizedAvatar = admAuth.user.role === 'admin';
+            } catch {
+              authorizedAvatar = false;
+            }
+          }
+        }
+        if (!authorizedAvatar) {
+          throw notFound('avatar not found');
+        }
         const resolvedRoot = path.resolve(this.db.agentsDir) + path.sep;
         const resolvedPath = path.resolve(rec.avatarPath);
         if (!resolvedPath.startsWith(resolvedRoot) || !fs.existsSync(resolvedPath) || !fs.statSync(resolvedPath).isFile()) {
@@ -1747,6 +1784,13 @@ export class HostServer {
       const auth = this.auth.authenticateDeviceRequest(req);
 
       if (pathname === '/web/api/change-password' && method === 'POST') {
+        const ip = req.socket?.remoteAddress || 'unknown';
+        this.rateLimiter.consumeOrThrow(
+          `web-chpw:${auth.user.id}:${ip}`,
+          10,
+          15 * 60_000,
+          'too many password change attempts',
+        );
         const body = (await readJson(req, 32 * 1024)) as Record<string, unknown>;
         const currentPassword = typeof body.currentPassword === 'string' ? body.currentPassword : '';
         const newPassword = typeof body.newPassword === 'string' ? body.newPassword : '';
@@ -1757,6 +1801,7 @@ export class HostServer {
           throw badRequest('newPassword must be 8..128 characters');
         }
         this.db.updateUserPassword(auth.user.id, hashPassword(newPassword));
+        this.db.deleteAdminSessionsForUser(auth.user.id, null);
         if (body.revokeOtherDevices === true && auth.device?.id) {
           this.db.revokeOtherDevices(auth.user.id, auth.device.id);
         }

@@ -286,7 +286,7 @@ public final class SettingsViewModel {
         }
         if let status {
             localStatus = status
-            canConfigureModel = status["canConfigureModel"]?.bool ?? true
+            canConfigureModel = status["canConfigureModel"]?.bool ?? false
         }
         if let profile {
             profileName = profile["displayName"]?.text ?? profileName
@@ -337,6 +337,12 @@ public final class SettingsViewModel {
 
     public func setLocalToolPermission(_ mode: String) async {
         if let updated = try? await http.setHostSettings(["localToolPermission": .string(mode)]) {
+            hostSettings = updated
+        }
+    }
+
+    public func setHighRiskCommandApprovalEnabled(_ enabled: Bool) async {
+        if let updated = try? await http.setHostSettings(["highRiskCommandApprovalEnabled": .bool(enabled)]) {
             hostSettings = updated
         }
     }
@@ -476,7 +482,7 @@ public final class SettingsViewModel {
         }
         let resp = try await http.getModelConfig()
         modelConfig = resp
-        canConfigureModel = resp["canConfigureModel"]?.bool ?? true
+        canConfigureModel = resp["canConfigureModel"]?.bool ?? false
     }
 
     public func testModel(profileId: String?) async throws -> String {

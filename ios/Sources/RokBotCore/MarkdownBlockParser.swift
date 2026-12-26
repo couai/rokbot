@@ -165,8 +165,219 @@ public enum MarkdownBlockParser {
         return segments
     }
 
+    private static let thinkXMLTags = [
+        "think",
+        "thinking",
+        "thought",
+        "reasoning",
+        "antthinking",
+        "inner_monologue",
+        "reflection",
+        "scratchpad",
+    ]
+    private static let thinkSpecialDelimiters: [(String, String)] = [
+        ("<|thought|>", "<|/thought|>"),
+        ("<|think|>", "<|/think|>"),
+        ("<|begin_of_thought|>", "<|end_of_thought|>"),
+    ]
+    private static let maxThinkOpenTagLen = 64
+
+    /// Strips reasoning blocks outside Markdown code fences and inline backtick spans,
+    /// including unclosed streaming blocks and prefill-opened orphan leading closing tags.
+    public static func stripThinkingTags(_ raw: String) -> String {
+        guard !raw.isEmpty, raw.contains("<") else { return raw }
+        let chars = Array(raw)
+        let n = chars.count
+        var out = ""
+        out.reserveCapacity(n)
+        var i = 0
+        var inFenceChar: Character? = nil
+        var inFenceLen = 0
+        var inlineBackticks = 0
+        var atLineStart = true
+        var seenClosedBlock = false
+
+        func isAttrWs(_ c: Character) -> Bool {
+            c == " " || c == "\t" || c == "\r" || c == "\n"
+        }
+
+        func sliceLower(_ start: Int, _ count: Int) -> String {
+            let end = min(n, start + count)
+            return String(chars[start..<end]).lowercased()
+        }
+
+        func matchOpen(_ start: Int) -> (Int, String)? {
+            let window = sliceLower(start, maxThinkOpenTagLen)
+            for (open, close) in thinkSpecialDelimiters {
+                if window.hasPrefix(open) {
+                    return (start + open.count, close)
+                }
+            }
+            guard start + 2 < n, chars[start] == "<", chars[start + 1] != "/" else { return nil }
+            for tag in thinkXMLTags {
+                let prefix = "<\(tag)"
+                guard window.hasPrefix(prefix) else { continue }
+                let after = start + prefix.count
+                guard after < n else { return nil }
+                if chars[after] == ">" {
+                    return (after + 1, "</\(tag)>")
+                }
+                guard isAttrWs(chars[after]) else { continue }
+                let limit = min(n, start + maxThinkOpenTagLen)
+                var p = after + 1
+                while p < limit {
+                    if chars[p] == "<" { return nil }
+                    if chars[p] == ">" { return (p + 1, "</\(tag)>") }
+                    p += 1
+                }
+                return nil
+            }
+            return nil
+        }
+
+        func matchClose(_ start: Int) -> Int? {
+            let window = sliceLower(start, maxThinkOpenTagLen)
+            for (_, close) in thinkSpecialDelimiters {
+                if window.hasPrefix(close) {
+                    return start + close.count
+                }
+            }
+            guard start + 3 < n, chars[start] == "<", chars[start + 1] == "/" else { return nil }
+            for tag in thinkXMLTags {
+                let stem = "</\(tag)"
+                guard window.hasPrefix(stem) else { continue }
+                var p = start + stem.count
+                while p < n && isAttrWs(chars[p]) { p += 1 }
+                if p < n && chars[p] == ">" { return p + 1 }
+            }
+            return nil
+        }
+
+        func findClose(_ from: Int, _ closeTag: String) -> (Int, Int)? {
+            let lowerClose = closeTag.lowercased()
+            let closeChars = Array(lowerClose)
+            if lowerClose.hasPrefix("<|") {
+                var idx = from
+                while idx + closeChars.count <= n {
+                    if chars[idx] == "<" && sliceLower(idx, closeChars.count) == lowerClose {
+                        return (idx, idx + closeChars.count)
+                    }
+                    idx += 1
+                }
+                return nil
+            }
+            let stem = String(lowerClose.dropLast())
+            let stemLen = stem.count
+            var idx = from
+            while idx + stemLen < n {
+                if chars[idx] == "<" && sliceLower(idx, stemLen) == stem {
+                    var p = idx + stemLen
+                    while p < n && isAttrWs(chars[p]) { p += 1 }
+                    if p < n && chars[p] == ">" { return (idx, p + 1) }
+                }
+                idx += 1
+            }
+            return nil
+        }
+
+        while i < n {
+            if atLineStart {
+                var ws = i
+                while ws < n && (chars[ws] == " " || chars[ws] == "\t") && ws - i < 3 { ws += 1 }
+                if ws < n && (chars[ws] == "`" || chars[ws] == "~") {
+                    let fc = chars[ws]
+                    var fe = ws
+                    while fe < n && chars[fe] == fc { fe += 1 }
+                    let flen = fe - ws
+                    if flen >= 3 {
+                        var lineEnd = fe
+                        while lineEnd < n && chars[lineEnd] != "\n" { lineEnd += 1 }
+                        if lineEnd < n { lineEnd += 1 }
+                        let trailing = String(chars[fe..<lineEnd]).trimmingCharacters(in: .whitespacesAndNewlines)
+                        if inFenceChar == nil {
+                            inFenceChar = fc
+                            inFenceLen = flen
+                            inlineBackticks = 0
+                        } else if inFenceChar == fc && flen >= inFenceLen && trailing.isEmpty {
+                            inFenceChar = nil
+                            inFenceLen = 0
+                        }
+                        out.append(contentsOf: chars[i..<lineEnd])
+                        i = lineEnd
+                        atLineStart = true
+                        continue
+                    }
+                }
+            }
+
+            let ch = chars[i]
+            if inFenceChar != nil {
+                out.append(ch)
+                atLineStart = ch == "\n" || ch == "\r"
+                i += 1
+                continue
+            }
+
+            if ch == "`" {
+                var end = i
+                while end < n && chars[end] == "`" { end += 1 }
+                let count = end - i
+                if inlineBackticks == 0 { inlineBackticks = count }
+                else if inlineBackticks == count { inlineBackticks = 0 }
+                out.append(contentsOf: chars[i..<end])
+                atLineStart = false
+                i = end
+                continue
+            }
+
+            if inlineBackticks == 0 && ch == "<" {
+                if let (contentStart, closeTag) = matchOpen(i) {
+                    if let (_, closeEnd) = findClose(contentStart, closeTag) {
+                        seenClosedBlock = true
+                        var nextIdx = closeEnd
+                        while nextIdx < n && isAttrWs(chars[nextIdx]) {
+                            if !out.isEmpty && out.last != "\n" { break }
+                            nextIdx += 1
+                        }
+                        i = nextIdx
+                        atLineStart = out.isEmpty || out.last == "\n"
+                    } else {
+                        i = n
+                    }
+                    continue
+                }
+                if let closeEnd = matchClose(i) {
+                    var nextIdx = closeEnd
+                    if !seenClosedBlock {
+                        out = ""
+                        seenClosedBlock = true
+                        inFenceChar = nil
+                        inFenceLen = 0
+                        inlineBackticks = 0
+                        while nextIdx < n && isAttrWs(chars[nextIdx]) {
+                            nextIdx += 1
+                        }
+                        atLineStart = true
+                    }
+                    i = nextIdx
+                    continue
+                }
+            }
+
+            out.append(ch)
+            atLineStart = ch == "\n" || ch == "\r"
+            i += 1
+        }
+
+        while let first = out.first, first == "\r" || first == "\n" {
+            out.removeFirst()
+        }
+        return out.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     private static func parseUncached(_ raw: String) -> [MarkdownBlock] {
-        let normalized = raw.replacingOccurrences(of: "\r\n", with: "\n")
+        let stripped = stripThinkingTags(raw)
+        let normalized = stripped.replacingOccurrences(of: "\r\n", with: "\n")
         let lines = normalized.components(separatedBy: "\n")
         var blocks: [MarkdownBlock] = []
         var idx = 0
@@ -186,53 +397,7 @@ public enum MarkdownBlockParser {
             let line = lines[idx]
             let trimmed = line.trimmingCharacters(in: .whitespaces)
 
-            // 1. Collapsible <think> / <thinking> block (closed or streaming unclosed)
-            if let openTag = parseThinkingOpenTag(trimmed) {
-                flushParagraph()
-                let closeTag = openTag == "<thinking>" ? "</thinking>" : "</think>"
-                let afterOpen = String(trimmed.dropFirst(openTag.count))
-                if let closeRange = afterOpen.range(of: closeTag, options: .caseInsensitive) {
-                    let body = String(afterOpen[..<closeRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
-                    blocks.append(.thinking(id: nextId, content: body, isUnclosed: false))
-                    nextId += 1
-                    let trailing = String(afterOpen[closeRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !trailing.isEmpty {
-                        paraBuffer.append(trailing)
-                    }
-                    idx += 1
-                    continue
-                }
-                var thinkLines: [String] = []
-                let firstRemainder = afterOpen.trimmingCharacters(in: .whitespaces)
-                if !firstRemainder.isEmpty {
-                    thinkLines.append(firstRemainder)
-                }
-                idx += 1
-                var closed = false
-                while idx < lines.count {
-                    let candidate = lines[idx]
-                    if let closeRange = candidate.range(of: closeTag, options: .caseInsensitive) {
-                        let beforeClose = String(candidate[..<closeRange.lowerBound]).trimmingCharacters(in: .whitespaces)
-                        if !beforeClose.isEmpty {
-                            thinkLines.append(beforeClose)
-                        }
-                        closed = true
-                        idx += 1
-                        break
-                    }
-                    thinkLines.append(candidate)
-                    idx += 1
-                }
-                blocks.append(.thinking(
-                    id: nextId,
-                    content: thinkLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines),
-                    isUnclosed: !closed
-                ))
-                nextId += 1
-                continue
-            }
-
-            // 2. Fenced code block (supports ``` and ~~~, closed or streaming unclosed)
+            // 1. Fenced code block (supports ``` and ~~~, closed or streaming unclosed)
             if let fence = parseFencePrefix(trimmed) {
                 flushParagraph()
                 let lang = String(trimmed.dropFirst(fence.count)).trimmingCharacters(in: .whitespaces)
@@ -410,13 +575,6 @@ public enum MarkdownBlockParser {
 
         flushParagraph()
         return blocks
-    }
-
-    private static func parseThinkingOpenTag(_ trimmed: String) -> String? {
-        let lower = trimmed.lowercased()
-        if lower.hasPrefix("<thinking>") { return "<thinking>" }
-        if lower.hasPrefix("<think>") { return "<think>" }
-        return nil
     }
 
     private static func parseFencePrefix(_ trimmed: String) -> String? {

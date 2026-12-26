@@ -271,10 +271,11 @@ private struct PDFKitViewRepresentable: UIViewRepresentable {
         }
     }
 
+    @MainActor
     final class Coordinator: NSObject {
         @Binding var currentPage: Int
         @Binding var totalPages: Int
-        private var token: NSObjectProtocol?
+        nonisolated(unsafe) private var token: NSObjectProtocol?
 
         init(currentPage: Binding<Int>, totalPages: Binding<Int>) {
             _currentPage = currentPage
@@ -287,12 +288,14 @@ private struct PDFKitViewRepresentable: UIViewRepresentable {
                 object: pdfView,
                 queue: .main
             ) { [weak self, weak pdfView] _ in
-                guard let self, let pdfView, let doc = pdfView.document else { return }
-                self.totalPages = doc.pageCount
-                if let page = pdfView.currentPage {
-                    let idx = doc.index(for: page)
-                    if idx != NSNotFound {
-                        self.currentPage = idx + 1
+                MainActor.assumeIsolated {
+                    guard let self, let pdfView, let doc = pdfView.document else { return }
+                    self.totalPages = doc.pageCount
+                    if let page = pdfView.currentPage {
+                        let idx = doc.index(for: page)
+                        if idx != NSNotFound {
+                            self.currentPage = idx + 1
+                        }
                     }
                 }
             }

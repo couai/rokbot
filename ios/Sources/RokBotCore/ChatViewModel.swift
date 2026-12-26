@@ -2106,15 +2106,8 @@ public final class ChatViewModel {
             }
 
         case "reasoning":
-            guard event.payload["agentId"]?.text == agentId,
-                  let entryId = event.payload["entryId"]?.text,
-                  let delta = event.payload["delta"]?.string else { return }
-            isThinkingActive = true
-            if pendingReasoningDeltas[entryId] == nil {
-                pendingReasoningOrder.append(entryId)
-            }
-            pendingReasoningDeltas[entryId, default: ""] += delta
-            scheduleAdaptiveStreamFlush()
+            // Internal reasoning deltas are kept hidden from chat UI.
+            break
 
         case "task-progress":
             guard event.payload["agentId"]?.text == agentId else { return }
@@ -2200,13 +2193,14 @@ public final class ChatViewModel {
     }
 
     private func applyTranscriptList(_ newList: [TranscriptEntry], replace: Bool) {
+        let filteredList = newList.filter { $0.kind != "reasoning" && $0.kind != "thinking" }
         if replace {
             let localFailed = entries.filter { $0.localSendStatus != nil }
             let localVoiceCalls = entries.filter { $0.id.hasPrefix("local-call-") && $0.voiceCallReceipt != nil }
-            entries = newList
+            entries = filteredList
             reconcileToolResults()
             for item in localFailed {
-                if let nonce = item.clientNonce, newList.contains(where: { $0.clientNonce == nonce }) {
+                if let nonce = item.clientNonce, filteredList.contains(where: { $0.clientNonce == nonce }) {
                     continue
                 }
                 entries.append(item)
@@ -2214,7 +2208,7 @@ public final class ChatViewModel {
             for item in localVoiceCalls {
                 if let cid = item.voiceCallReceipt?.callId,
                    !cid.isEmpty,
-                   newList.contains(where: { $0.voiceCallReceipt?.callId == cid || $0.call?.callId == cid }) {
+                   filteredList.contains(where: { $0.voiceCallReceipt?.callId == cid || $0.call?.callId == cid }) {
                     continue
                 }
                 entries.append(item)
@@ -2251,12 +2245,15 @@ public final class ChatViewModel {
 
     private func prependOlder(_ older: [TranscriptEntry]) {
         let existingIds = Set(entries.map(\.id))
-        let unique = older.filter { !existingIds.contains($0.id) }
+        let unique = older.filter { $0.kind != "reasoning" && $0.kind != "thinking" && !existingIds.contains($0.id) }
         entries.insert(contentsOf: unique, at: 0)
         reconcileToolResults()
     }
 
     private func upsertTranscriptEntry(_ entry: TranscriptEntry) {
+        if entry.kind == "reasoning" || entry.kind == "thinking" {
+            return
+        }
         if entry.kind == "tool-result", let callId = entry.toolCallId {
             toolResultsByCallId[callId] = entry
             activeToolName = nil

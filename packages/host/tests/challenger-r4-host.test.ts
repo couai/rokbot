@@ -96,8 +96,8 @@ async function setupHost() {
 
 describe('Challenger R4 Host Empirical Probes (A1-A4)', () => {
   it('A1 Runtime Enforcement: single-tool namespaced permissions (mcp-git:git_status) must be enforced by getToolsForAgent, checkAutoReview, and resolveToolPermission', async () => {
-    const { server, memberUser } = await setupHost();
-    const bot = makeAgent(server, { id: 'bot-a1-runtime', ownerUserId: memberUser.id, name: 'A1 Runtime Bot' });
+    const { server, adminUser } = await setupHost();
+    const bot = makeAgent(server, { id: 'bot-a1-runtime', ownerUserId: adminUser.id, name: 'A1 Runtime Bot' });
 
     server.connectors.installConnector({
       id: 'mcp-git',
@@ -130,7 +130,7 @@ describe('Challenger R4 Host Empirical Probes (A1-A4)', () => {
     // Runtime enforcement 2: resolveToolPermission must resolve 'deny' for git_status on mcp-git
     const resolvedDeny = server.connectors.resolveToolPermission({
       agentId: bot.id,
-      userId: memberUser.id,
+      userId: adminUser.id,
       toolName: 'git_status',
       connectorId: 'mcp-git',
       args: {},
@@ -138,7 +138,7 @@ describe('Challenger R4 Host Empirical Probes (A1-A4)', () => {
     expect(resolvedDeny.decision).toBe('deny');
 
     // Runtime enforcement 3: checkAutoReview must block git_status
-    const autoReviewDeny = server.kernel.tools.checkAutoReview(bot.id, memberUser.id, 'git_status', {});
+    const autoReviewDeny = server.kernel.tools.checkAutoReview(bot.id, adminUser.id, 'git_status', {});
     expect(autoReviewDeny.blocked).toBe(true);
 
     // 2. Connector-wide deny + single-tool allow override ({ toolName: 'mcp-git:git_status', permission: 'allow' })
@@ -153,14 +153,14 @@ describe('Challenger R4 Host Empirical Probes (A1-A4)', () => {
 
     const resolvedAllow = server.connectors.resolveToolPermission({
       agentId: bot.id,
-      userId: memberUser.id,
+      userId: adminUser.id,
       toolName: 'git_status',
       connectorId: 'mcp-git',
       args: {},
     });
     expect(resolvedAllow.decision).toBe('allow');
 
-    const autoReviewAllow = server.kernel.tools.checkAutoReview(bot.id, memberUser.id, 'git_status', {});
+    const autoReviewAllow = server.kernel.tools.checkAutoReview(bot.id, adminUser.id, 'git_status', {});
     expect(autoReviewAllow.blocked).not.toBe(true);
     expect(autoReviewAllow.required).toBe(false);
 
@@ -363,28 +363,29 @@ describe('Challenger R4 Host Empirical Probes (A1-A4)', () => {
       expect(res.status).toBe(400);
     }
 
-    // Per-user draft scoping: admin and member have isolated drafts even on same accessible bot
+    // Per-user isolation: admin cannot read or write member's private bot draft from everyday chat API
     await fetch(`${server.url}/local/agents/${bot.id}/draft`, {
       method: 'PUT',
       headers: { Authorization: `Bearer ${memberToken}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({ text: 'Member draft', replyTo: 'r-mem' }),
     });
-    await fetch(`${server.url}/local/agents/${bot.id}/draft`, {
+    const adminPutRes = await fetch(`${server.url}/local/agents/${bot.id}/draft`, {
       method: 'PUT',
       headers: { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({ text: 'Admin draft', replyTo: 'r-adm' }),
     });
+    expect(adminPutRes.status).toBe(404);
 
     const memberDraft = (await (
       await fetch(`${server.url}/local/agents/${bot.id}/draft`, { headers: { Authorization: `Bearer ${memberToken}` } })
     ).json()) as { text: string; replyTo: string | null };
-    const adminDraft = (await (
-      await fetch(`${server.url}/local/agents/${bot.id}/draft`, { headers: { Authorization: `Bearer ${adminToken}` } })
-    ).json()) as { text: string; replyTo: string | null };
+    const adminGetRes = await fetch(`${server.url}/local/agents/${bot.id}/draft`, {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
     expect(memberDraft.text).toBe('Member draft');
-    expect(adminDraft.text).toBe('Admin draft');
+    expect(adminGetRes.status).toBe(404);
 
-    // Member sendPrompt clears member's draft without wiping admin's draft
+    // Member sendPrompt clears member's draft cleanly
     const sendRes = await fetch(`${server.url}/api/sendPrompt`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${memberToken}`, 'Content-Type': 'application/json' },
@@ -396,11 +397,7 @@ describe('Challenger R4 Host Empirical Probes (A1-A4)', () => {
     const memberAfter = (await (
       await fetch(`${server.url}/local/agents/${bot.id}/draft`, { headers: { Authorization: `Bearer ${memberToken}` } })
     ).json()) as { text: string };
-    const adminAfter = (await (
-      await fetch(`${server.url}/local/agents/${bot.id}/draft`, { headers: { Authorization: `Bearer ${adminToken}` } })
-    ).json()) as { text: string };
     expect(memberAfter.text).toBe('');
-    expect(adminAfter.text).toBe('Admin draft');
 
     // Cross-user access to adminBot draft rejected
     for (const method of ['GET', 'PUT', 'DELETE']) {

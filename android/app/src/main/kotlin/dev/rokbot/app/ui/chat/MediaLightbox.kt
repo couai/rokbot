@@ -1075,6 +1075,9 @@ fun MediaLightboxDialog(
                         chromeVisible = chromeVisible,
                         dragChromeAlpha = dragChromeAlpha,
                         onToggleChrome = { chromeVisible = !chromeVisible },
+                        onZoomChanged = { zoomed ->
+                            if (page == pagerState.currentPage) isCurrentZoomed = zoomed
+                        },
                         onRequestResolve = { forceFallback -> ensureResolved(page, forceFallback) }
                     )
                 } else {
@@ -1807,10 +1810,21 @@ private fun LightboxVideoPageContent(
     chromeVisible: Boolean,
     dragChromeAlpha: Float,
     onToggleChrome: () -> Unit,
+    onZoomChanged: (Boolean) -> Unit = {},
     onRequestResolve: suspend (forceFallback: Boolean) -> Pair<String, Map<String, String>>? = { null }
 ) {
     val context = LocalContext.current
     val haptics = rememberRokBotHaptics()
+    val scope = rememberCoroutineScope()
+    val scaleAnim = remember(item.source) { Animatable(1f) }
+    val offsetXAnim = remember(item.source) { Animatable(0f) }
+    val offsetYAnim = remember(item.source) { Animatable(0f) }
+    val videoScale = scaleAnim.value
+    val videoOffsetX = offsetXAnim.value
+    val videoOffsetY = offsetYAnim.value
+    LaunchedEffect(videoScale) {
+        onZoomChanged(videoScale > 1.05f)
+    }
     val backSwipeLock = LocalBackSwipeLock.current
     DisposableEffect(backSwipeLock) {
         if (backSwipeLock != null) backSwipeLock.overlayLockCount += 1
@@ -1928,7 +1942,67 @@ private fun LightboxVideoPageContent(
         modifier = Modifier
             .fillMaxSize()
             .pointerInput(item.source) {
-                detectTapGestures(onTap = { onToggleChrome() })
+                detectTapGestures(
+                    onTap = { onToggleChrome() },
+                    onDoubleTap = { tapOffset ->
+                        val animSpec = tween<Float>(durationMillis = 180, easing = FastOutSlowInEasing)
+                        if (scaleAnim.value > 1.05f) {
+                            scope.launch { scaleAnim.animateTo(1f, animSpec) }
+                            scope.launch { offsetXAnim.animateTo(0f, animSpec) }
+                            scope.launch { offsetYAnim.animateTo(0f, animSpec) }
+                        } else {
+                            val target = 2.5f
+                            val cx = size.width / 2f
+                            val cy = size.height / 2f
+                            val tx = ((cx - tapOffset.x) * (target - 1f))
+                                .coerceIn(-size.width * target * 0.5f, size.width * target * 0.5f)
+                            val ty = ((cy - tapOffset.y) * (target - 1f))
+                                .coerceIn(-size.height * target * 0.5f, size.height * target * 0.5f)
+                            scope.launch { scaleAnim.animateTo(target, animSpec) }
+                            scope.launch { offsetXAnim.animateTo(tx, animSpec) }
+                            scope.launch { offsetYAnim.animateTo(ty, animSpec) }
+                        }
+                    }
+                )
+            }
+            .pointerInput(item.source) {
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false)
+                    do {
+                        val event = awaitPointerEvent()
+                        val zoomChange = event.calculateZoom()
+                        val panChange = event.calculatePan()
+                        val pointerCount = event.changes.count { it.pressed }
+                        if (pointerCount >= 2 || scaleAnim.value > 1.05f || scaleAnim.value < 0.99f) {
+                            val prevScale = scaleAnim.value
+                            val nextScale = (prevScale * zoomChange).coerceIn(0.5f, 5f)
+                            if (nextScale < 1f) {
+                                scope.launch { scaleAnim.snapTo(nextScale) }
+                                scope.launch { offsetXAnim.snapTo(0f) }
+                                scope.launch { offsetYAnim.snapTo(0f) }
+                            } else {
+                                val centroid = event.calculateCentroid()
+                                val ratio = nextScale / prevScale.coerceAtLeast(0.5f)
+                                val cx = size.width / 2f
+                                val cy = size.height / 2f
+                                val nx = (offsetXAnim.value + (centroid.x - cx) * (1f - ratio) + panChange.x)
+                                    .coerceIn(-size.width * nextScale * 0.5f, size.width * nextScale * 0.5f)
+                                val ny = (offsetYAnim.value + (centroid.y - cy) * (1f - ratio) + panChange.y)
+                                    .coerceIn(-size.height * nextScale * 0.5f, size.height * nextScale * 0.5f)
+                                scope.launch { scaleAnim.snapTo(nextScale) }
+                                scope.launch { offsetXAnim.snapTo(nx) }
+                                scope.launch { offsetYAnim.snapTo(ny) }
+                            }
+                            event.changes.forEach { if (it.positionChanged()) it.consume() }
+                        }
+                    } while (event.changes.any { it.pressed })
+                    if (scaleAnim.value < 1.02f) {
+                        val bounceSpec = spring<Float>(dampingRatio = 0.78f, stiffness = 420f)
+                        scope.launch { scaleAnim.animateTo(1f, bounceSpec) }
+                        scope.launch { offsetXAnim.animateTo(0f, bounceSpec) }
+                        scope.launch { offsetYAnim.animateTo(0f, bounceSpec) }
+                    }
+                }
             },
         contentAlignment = Alignment.Center
     ) {
@@ -1947,6 +2021,12 @@ private fun LightboxVideoPageContent(
                 modifier = Modifier
                     .fillMaxWidth()
                     .aspectRatio(videoAspect.coerceIn(0.4f, 2.5f))
+                    .graphicsLayer {
+                        scaleX = videoScale
+                        scaleY = videoScale
+                        translationX = videoOffsetX
+                        translationY = videoOffsetY
+                    }
             )
 
             AnimatedVisibility(

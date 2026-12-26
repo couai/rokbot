@@ -116,4 +116,65 @@ class RepositorySerializationAndNormalizerTest {
         assertEquals("avatar failed", api.parseErrorMessage(400, """{"error":{"error":"avatar failed"}}"""))
         assertEquals("fallback msg", api.parseErrorMessage(500, """{"message":"fallback msg"}"""))
     }
+
+    @Test
+    fun filtersReasoningEntriesAndStripsThinkingTagsOutsideCodeBlocks() {
+        val entries = listOf(
+            TranscriptEntry(kind = "message", id = "u1", role = "user", content = "Explain tags", timestampMs = 1000L),
+            TranscriptEntry(kind = "reasoning", id = "r1", seq = 2L, text = "hidden reasoning", timestampMs = 1100L),
+            TranscriptEntry(kind = "thinking", id = "t1", seq = 3L, content = "hidden thinking", timestampMs = 1200L),
+            TranscriptEntry(
+                kind = "send-message",
+                id = "a-only-think",
+                seq = 4L,
+                timestampMs = 1300L,
+                message = buildJsonObject {
+                    put("type", "text")
+                    put("content", "<thought>internal only</thought>")
+                }
+            ),
+            TranscriptEntry(
+                kind = "send-message",
+                id = "a-mixed",
+                seq = 5L,
+                timestampMs = 1400L,
+                message = buildJsonObject {
+                    put("type", "text")
+                    put(
+                        "content",
+                        "<think>draft 1</think>\nVisible answer.\n```xml\n<think>keep in code</think>\n```\n<reasoning>unclosed tail"
+                    )
+                }
+            )
+        )
+
+        val normalized = TranscriptNormalizer.normalizeTranscript(entries, nowMs = 5000L)
+        assertEquals(2, normalized.size)
+        assertFalse(normalized.any { it is NormalizedChatItem.ReasoningCard })
+        val reply = normalized[1] as NormalizedChatItem.MessageBubble
+        assertFalse(reply.content.contains("draft 1"))
+        assertFalse(reply.content.contains("unclosed tail"))
+        assertTrue(reply.content.contains("Visible answer."))
+        assertTrue(reply.content.contains("<think>keep in code</think>"))
+        assertFalse(TranscriptNormalizer.stripMarkdownForPreview("<thought>secret</thought>Hello").contains("secret"))
+        assertEquals("Hello", TranscriptNormalizer.stripMarkdownForPreview("<thought>secret</thought>Hello"))
+
+        // Orphan leading closing tag (prefill-opened thinking block) discards prefix
+        assertEquals("Final answer", TranscriptNormalizer.stripThinkingTags("Internal draft...</think>\nFinal answer"))
+        // Attributes and special-token delimiters
+        assertEquals(
+            "Clean reply",
+            TranscriptNormalizer.stripThinkingTags(
+                "<thought type=\"internal\">hidden</thought>\n<|thought|>also hidden<|/thought|>\nClean reply"
+            )
+        )
+        assertEquals(
+            "Ok",
+            TranscriptNormalizer.stripThinkingTags("<|begin_of_thought|>deep thought<|end_of_thought|>\nOk")
+        )
+        assertEquals(
+            "Use `<think>x</think>` or `</think>` literally.",
+            TranscriptNormalizer.stripThinkingTags("Use `<think>x</think>` or `</think>` literally.")
+        )
+    }
 }

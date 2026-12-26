@@ -88,6 +88,7 @@ export async function handleFederationLocalRoutes(
   const method = (req.method ?? 'GET').toUpperCase();
 
   if (pathname === '/local/federation/peers' && method === 'GET') {
+    if (auth.user.role !== 'admin') throw forbidden('admin required to list federation peers');
     const peers = db.getJsonScope<FederationPeer[]>('federation_peers', []);
     sendJson(res, 200, {
       ok: true,
@@ -133,6 +134,7 @@ export async function handleFederationLocalRoutes(
 
   const pingMatch = /^\/local\/federation\/ping\/([^/]+)$/.exec(pathname);
   if (pingMatch && method === 'POST') {
+    if (auth.user.role !== 'admin') throw forbidden('admin required to ping federation peer');
     const peerId = decodeURIComponent(pingMatch[1]!);
     const peers = db.getJsonScope<FederationPeer[]>('federation_peers', []);
     const peer = peers.find((p) => p.id === peerId);

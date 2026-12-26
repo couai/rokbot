@@ -405,7 +405,7 @@ export function recoverInterruptedRuns(
     staleMs?: number;
   } = {},
 ): number {
-  const agents = db.listAgentRecordsForUser('', 'admin');
+  const agents = db.listAllAgentRecords();
   const recoveredAgentIds = new Set<string>();
   const now = Date.now();
   const maxResumeAttempts = opts.maxResumeAttempts ?? DEFAULT_MAX_RESUME_ATTEMPTS;

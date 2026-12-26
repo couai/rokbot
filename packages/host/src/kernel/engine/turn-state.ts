@@ -103,6 +103,11 @@ export const LENGTH_CONTINUATION_PROMPT =
   '<system_reminder>Your response was cut off because it exceeded the output token limit. ' +
   'Please break your work into smaller pieces. Continue from where you left off.</system_reminder>';
 
+export const LENGTH_REASONING_TRUNCATION_PROMPT =
+  '<system_reminder>Your previous step hit the output token limit during internal reasoning before producing any user-visible reply. ' +
+  'Do NOT continue mid-thought and do NOT output internal thinking or fragments. ' +
+  'Immediately deliver a concise, direct final answer to the user.</system_reminder>';
+
 export const EMPTY_RESPONSE_NUDGE_PROMPT =
   '<system_reminder>Please continue. Respond to the user or make tool calls.</system_reminder>';
 

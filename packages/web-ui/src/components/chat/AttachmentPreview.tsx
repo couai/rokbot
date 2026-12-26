@@ -887,7 +887,7 @@ export const DocumentPreviewModal: React.FC<{
       open={open}
       onClose={onClose}
       title={name}
-      maxWidthClass="max-w-3xl"
+      maxWidthClass="w-full sm:max-w-[min(94vw,1400px)]"
       testId="document-preview-modal"
     >
       <div className="p-4 space-y-3">
@@ -1006,7 +1006,7 @@ export const DocumentPreviewModal: React.FC<{
               title={name}
               data-testid="doc-preview-pdf"
               src={pdfBlobUrl}
-              className="w-full h-[64vh] rounded-[12px] border border-[var(--rok-border)] bg-white"
+              className="w-full h-[calc(92vh-140px)] min-h-[420px] rounded-[12px] border border-[var(--rok-border)] bg-white"
             />
           ) : (
             <div className="py-10 text-center text-[13px] text-[var(--rok-text-muted)]">
@@ -1022,12 +1022,12 @@ export const DocumentPreviewModal: React.FC<{
             {error}
           </div>
         ) : kind === 'markdown' ? (
-          <div data-testid="doc-preview-markdown" className="max-h-[64vh] overflow-y-auto p-3 rounded-[12px] bg-[var(--rok-bg-surface-2)]/40">
+          <div data-testid="doc-preview-markdown" className="max-h-[calc(92vh-140px)] overflow-y-auto p-3 rounded-[12px] bg-[var(--rok-bg-surface-2)]/40">
             <MarkdownContent content={textContent} />
           </div>
         ) : kind === 'html' ? (
           htmlSourceMode ? (
-            <pre data-testid="doc-preview-html-source" className="max-h-[64vh] overflow-auto p-3 rounded-[12px] bg-[var(--rok-bg-surface-2)] text-[12.5px] font-mono whitespace-pre-wrap break-words">
+            <pre data-testid="doc-preview-html-source" className="max-h-[calc(92vh-140px)] overflow-auto p-3 rounded-[12px] bg-[var(--rok-bg-surface-2)] text-[12.5px] font-mono whitespace-pre-wrap break-words">
               {textContent}
             </pre>
           ) : (
@@ -1036,21 +1036,21 @@ export const DocumentPreviewModal: React.FC<{
               data-testid="doc-preview-html"
               sandbox="allow-scripts"
               srcDoc={sandboxedHtml}
-              className="w-full h-[64vh] rounded-[12px] border border-[var(--rok-border)] bg-white"
+              className="w-full h-[calc(92vh-140px)] min-h-[420px] rounded-[12px] border border-[var(--rok-border)] bg-white"
             />
           )
         ) : kind === 'json' && parsedJson.ok ? (
           jsonViewMode === 'tree' ? (
             <div
               data-testid="doc-preview-json-tree"
-              className="max-h-[64vh] overflow-auto p-3 rounded-[12px] bg-[var(--rok-bg-surface-2)]"
+              className="max-h-[calc(92vh-140px)] overflow-auto p-3 rounded-[12px] bg-[var(--rok-bg-surface-2)]"
             >
               <JsonTreeNode value={parsedJson.data} />
             </div>
           ) : (
             <pre
               data-testid="doc-preview-json-pretty"
-              className="max-h-[64vh] overflow-auto p-3 rounded-[12px] bg-[var(--rok-bg-surface-2)] text-[12.5px] font-mono whitespace-pre-wrap break-words"
+              className="max-h-[calc(92vh-140px)] overflow-auto p-3 rounded-[12px] bg-[var(--rok-bg-surface-2)] text-[12.5px] font-mono whitespace-pre-wrap break-words"
             >
               {parsedJson.pretty}
             </pre>
@@ -1058,7 +1058,7 @@ export const DocumentPreviewModal: React.FC<{
         ) : kind === 'code' ? (
           <div
             data-testid="doc-preview-code"
-            className="max-h-[64vh] overflow-auto rounded-[12px] bg-[var(--rok-bg-code-block)] border border-[var(--rok-border-subtle)] p-3 text-[12.5px] font-mono"
+            className="max-h-[calc(92vh-140px)] overflow-auto rounded-[12px] bg-[var(--rok-bg-code-block)] border border-[var(--rok-border-subtle)] p-3 text-[12.5px] font-mono"
           >
             {highlightedCode ? (
               <div
@@ -1070,7 +1070,7 @@ export const DocumentPreviewModal: React.FC<{
             )}
           </div>
         ) : kind === 'csv' && csvRows.length > 0 ? (
-          <div data-testid="doc-preview-csv" className="rok-table-card max-h-[64vh] overflow-auto">
+          <div data-testid="doc-preview-csv" className="rok-table-card rok-table-fullscreen !my-0 max-h-[calc(92vh-140px)] overflow-auto">
             <div className="rok-table-wrap">
               <table>
                 <thead>
@@ -1093,7 +1093,7 @@ export const DocumentPreviewModal: React.FC<{
             </div>
           </div>
         ) : (
-          <pre data-testid="doc-preview-text" className="max-h-[64vh] overflow-auto p-3 rounded-[12px] bg-[var(--rok-bg-surface-2)] text-[12.5px] font-mono whitespace-pre-wrap break-words">
+          <pre data-testid="doc-preview-text" className="max-h-[calc(92vh-140px)] overflow-auto p-3 rounded-[12px] bg-[var(--rok-bg-surface-2)] text-[12.5px] font-mono whitespace-pre-wrap break-words">
             {textContent}
           </pre>
         )}

@@ -14,6 +14,7 @@ import {
 } from '@rokbot/protocol';
 import type { FetchLike } from '../kernel/providers/types.js';
 import type { HostDatabase } from '../storage/db.js';
+import { assertSafeFetchUrl } from '../util/ssrf.js';
 import { HttpError } from '../util/http.js';
 import { uuid } from '../util/ids.js';
 import { decryptVaultSecret, encryptVaultSecret, type EncryptedSecretBlob } from '../util/vault-crypto.js';
@@ -128,6 +129,7 @@ export class ConnectorsManager {
       expiresAtMs?: number | null;
       setDefault?: boolean;
       extraCredentials?: Record<string, unknown>;
+      ownerUserId?: string | null;
     },
   ): ConnectorAccount {
     const conn = this.getConnector(connectorId);
@@ -156,15 +158,24 @@ export class ConnectorsManager {
     };
 
     const tx = this.db.db.transaction(() => {
+      const ownerUserId = input.ownerUserId ?? null;
       if (isDefault) {
-        this.db.db.prepare('UPDATE connector_accounts SET is_default = 0 WHERE connector_id = ?').run(connectorId);
+        if (ownerUserId) {
+          this.db.db
+            .prepare('UPDATE connector_accounts SET is_default = 0 WHERE connector_id = ? AND owner_user_id = ?')
+            .run(connectorId, ownerUserId);
+        } else {
+          this.db.db
+            .prepare('UPDATE connector_accounts SET is_default = 0 WHERE connector_id = ? AND owner_user_id IS NULL')
+            .run(connectorId);
+        }
       }
       this.db.db
         .prepare(
           `INSERT INTO connector_accounts (
              id, connector_id, label, email, subject, status, scopes_json, credentials_json,
-             expires_at_ms, connected_at_ms, last_refreshed_at_ms, is_default
-           ) VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?)`,
+             expires_at_ms, connected_at_ms, last_refreshed_at_ms, is_default, owner_user_id
+           ) VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           id,
@@ -178,6 +189,7 @@ export class ConnectorsManager {
           now,
           now,
           isDefault ? 1 : 0,
+          ownerUserId,
         );
       this.db.db
         .prepare("UPDATE connectors SET status = 'connected', last_error = NULL, updated_at_ms = ? WHERE id = ?")
@@ -280,11 +292,99 @@ export class ConnectorsManager {
 
   /* --------------------------- Installed Connectors --------------------------- */
 
+  getConnectorOwnershipMeta(id: string): {
+    exists: boolean;
+    ownerUserId: string | null;
+    sharedWithMembers: boolean;
+    kind: string;
+    catalogId: string | null;
+  } {
+    const r = this.db.db
+      .prepare('SELECT owner_user_id, shared_with_members, kind, catalog_id FROM connectors WHERE id = ?')
+      .get(id) as
+      | { owner_user_id?: string | null; shared_with_members?: number; kind?: string; catalog_id?: string | null }
+      | undefined;
+    if (!r) {
+      return { exists: false, ownerUserId: null, sharedWithMembers: false, kind: '', catalogId: null };
+    }
+    return {
+      exists: true,
+      ownerUserId: r.owner_user_id ? String(r.owner_user_id) : null,
+      sharedWithMembers: Boolean(r.shared_with_members),
+      kind: String(r.kind || ''),
+      catalogId: r.catalog_id ? String(r.catalog_id) : null,
+    };
+  }
+
+  getAccountOwnerUserId(connectorId: string, accountId: string): string | null | undefined {
+    const r = this.db.db
+      .prepare('SELECT owner_user_id FROM connector_accounts WHERE connector_id = ? AND id = ?')
+      .get(connectorId, accountId) as { owner_user_id?: string | null } | undefined;
+    if (!r) return undefined;
+    return r.owner_user_id ? String(r.owner_user_id) : null;
+  }
+
+  listAccountsForUser(connectorId: string, userId: string | undefined, role: 'admin' | 'member'): ConnectorAccount[] {
+    const rows =
+      role === 'admin'
+        ? (this.db.db
+            .prepare(
+              'SELECT * FROM connector_accounts WHERE connector_id = ? AND (owner_user_id IS NULL OR owner_user_id = ?) ORDER BY is_default DESC, connected_at_ms ASC',
+            )
+            .all(connectorId, userId ?? '') as Record<string, unknown>[])
+        : (this.db.db
+            .prepare(
+              'SELECT * FROM connector_accounts WHERE connector_id = ? AND owner_user_id = ? ORDER BY is_default DESC, connected_at_ms ASC',
+            )
+            .all(connectorId, userId ?? '') as Record<string, unknown>[]);
+    return rows.map((r) => ({
+      id: String(r.id),
+      connectorId: String(r.connector_id),
+      label: String(r.label || ''),
+      email: r.email ? String(r.email) : undefined,
+      subject: r.subject ? String(r.subject) : undefined,
+      status: String(r.status || 'active') as ConnectorAccount['status'],
+      scopes: safeJson<string[]>(r.scopes_json, []),
+      expiresAtMs: r.expires_at_ms !== null && r.expires_at_ms !== undefined ? Number(r.expires_at_ms) : null,
+      connectedAtMs: Number(r.connected_at_ms),
+      lastRefreshedAtMs:
+        r.last_refreshed_at_ms !== null && r.last_refreshed_at_ms !== undefined ? Number(r.last_refreshed_at_ms) : null,
+      isDefault: Boolean(r.is_default),
+    }));
+  }
+
   listInstalled(): ExtendedInstalledConnector[] {
     const rows = this.db.db
       .prepare('SELECT * FROM connectors ORDER BY created_at_ms ASC, name ASC')
       .all() as Record<string, unknown>[];
     return rows.map((r) => this.mapConnector(r));
+  }
+
+  listInstalledForUser(userId: string | undefined, role: 'admin' | 'member'): ExtendedInstalledConnector[] {
+    const rows =
+      role === 'admin'
+        ? (this.db.db
+            .prepare(
+              'SELECT * FROM connectors WHERE owner_user_id IS NULL OR owner_user_id = ? ORDER BY created_at_ms ASC, name ASC',
+            )
+            .all(userId ?? '') as Record<string, unknown>[])
+        : (this.db.db
+            .prepare(
+              'SELECT * FROM connectors WHERE owner_user_id = ? OR (owner_user_id IS NULL AND shared_with_members = 1) ORDER BY created_at_ms ASC, name ASC',
+            )
+            .all(userId ?? '') as Record<string, unknown>[]);
+    const NEVER_SHARED = new Set(['mcp-filesystem', 'mcp-git', 'mcp-sqlite', 'cua-driver']);
+    return rows
+      .filter((r) => {
+        if (role === 'admin') return true;
+        const cid = String(r.catalog_id ?? r.id ?? '').toLowerCase();
+        const kind = String(r.kind ?? '').toLowerCase();
+        if (NEVER_SHARED.has(cid) || kind === 'stdio' || kind === 'local-mcp' || kind === 'cua') {
+          return false;
+        }
+        return true;
+      })
+      .map((r) => this.mapConnector(r, { viewerUserId: userId, viewerRole: role }));
   }
 
   getConnector(id: string): ExtendedInstalledConnector | null {
@@ -294,12 +394,31 @@ export class ConnectorsManager {
     return r ? this.mapConnector(r) : null;
   }
 
-  private mapConnector(r: Record<string, unknown>): ExtendedInstalledConnector {
+  getConnectorForUser(id: string, userId: string | undefined, role: 'admin' | 'member'): ExtendedInstalledConnector | null {
+    const r = this.db.db.prepare('SELECT * FROM connectors WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
+    if (!r) return null;
+    const owner = r.owner_user_id ? String(r.owner_user_id) : null;
+    const shared = Boolean(r.shared_with_members);
+    if (role !== 'admin' && owner !== userId && !(owner === null && shared)) return null;
+    if (role === 'admin' && owner && userId && owner !== userId) return null;
+    return this.mapConnector(r, { viewerUserId: userId, viewerRole: role });
+  }
+
+  private mapConnector(
+    r: Record<string, unknown>,
+    viewer?: { viewerUserId?: string; viewerRole: 'admin' | 'member' },
+  ): ExtendedInstalledConnector {
     const id = String(r.id);
     const catalogId = r.catalog_id ? String(r.catalog_id) : undefined;
     const cfg = safeJson<Record<string, unknown>>(r.config_json, {});
     const auth = unsealSecretObject(this.db.dataDir, r.auth_json);
-    const accounts = this.listAccounts(id);
+    const ownerUserId = r.owner_user_id ? String(r.owner_user_id) : null;
+    const accounts = viewer
+      ? this.listAccountsForUser(id, viewer.viewerUserId, viewer.viewerRole)
+      : this.listAccounts(id);
+    const hideHostAuth = viewer && viewer.viewerRole !== 'admin' && ownerUserId === null;
     const activeAcct = accounts.find((a) => a.isDefault) ?? accounts[0] ?? null;
     const disabledTools = Array.isArray(cfg.disabledTools) ? cfg.disabledTools.map(String) : [];
     const tools = safeJson<ConnectorToolDef[]>(r.tools_json, []);
@@ -317,9 +436,9 @@ export class ConnectorsManager {
       kind: String(r.kind || 'mcp-http'),
       category: (String(r.category || 'custom') as InstalledConnector['category']),
       enabled: Boolean(r.enabled),
-      url: r.url ? String(r.url) : undefined,
-      command: typeof cfg.command === 'string' ? cfg.command : undefined,
-      args: Array.isArray(cfg.args) ? cfg.args.map(String) : undefined,
+      url: hideHostAuth ? undefined : (r.url ? String(r.url) : undefined),
+      command: hideHostAuth ? undefined : (typeof cfg.command === 'string' ? cfg.command : undefined),
+      args: hideHostAuth ? undefined : (Array.isArray(cfg.args) ? cfg.args.map(String) : undefined),
       customInstructions: typeof cfg.customInstructions === 'string' ? cfg.customInstructions : undefined,
       disabledTools,
       accounts,
@@ -328,12 +447,15 @@ export class ConnectorsManager {
       lastCheckedAtMs:
         r.last_checked_at_ms !== null && r.last_checked_at_ms !== undefined ? Number(r.last_checked_at_ms) : null,
       error: r.last_error ? String(r.last_error) : null,
-      config: cfg,
+      config: hideHostAuth ? {} : cfg,
       tools: mappedTools,
-      hasAuthCredentials: Boolean(auth.apiKey || auth.bearerToken || auth.token || accounts.length > 0),
+      hasAuthCredentials: hideHostAuth
+        ? accounts.length > 0
+        : Boolean(auth.apiKey || auth.bearerToken || auth.token || accounts.length > 0),
       createdAtMs: Number(r.created_at_ms),
       updatedAtMs: Number(r.updated_at_ms),
-    };
+      ...(ownerUserId ? { ownerUserId } : {}),
+    } as ExtendedInstalledConnector;
   }
 
   installConnector(input: {
@@ -348,6 +470,8 @@ export class ConnectorsManager {
     auth?: Record<string, unknown>;
     tools?: ConnectorToolDef[];
     disabledTools?: string[];
+    ownerUserId?: string | null;
+    sharedWithMembers?: boolean;
     account?: { label?: string; email?: string; accessToken?: string; apiKey?: string; demo?: boolean };
   }): ExtendedInstalledConnector {
     const catItem = input.catalogId ? findCatalogItem(input.catalogId) : input.id ? findCatalogItem(input.id) : undefined;
@@ -393,12 +517,25 @@ export class ConnectorsManager {
           : 'auth-required'
         : 'unknown';
 
+    const ownerUserId = input.ownerUserId ?? null;
+    const NEVER_SHARED = new Set(['mcp-filesystem', 'mcp-git', 'mcp-sqlite', 'cua-driver']);
+    const cidLower = String(catalogId ?? id).toLowerCase();
+    const sharedWithMembers =
+      ownerUserId === null &&
+      input.sharedWithMembers === true &&
+      !NEVER_SHARED.has(cidLower) &&
+      kind !== 'stdio' &&
+      kind !== 'local-mcp' &&
+      kind !== 'cua'
+        ? 1
+        : 0;
+
     this.db.db
       .prepare(
         `INSERT INTO connectors (
            id, catalog_id, name, kind, category, url, enabled, config_json, auth_json, tools_json,
-           status, last_checked_at_ms, last_error, created_at_ms, updated_at_ms
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+           status, last_checked_at_ms, last_error, created_at_ms, updated_at_ms, owner_user_id, shared_with_members
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -415,10 +552,12 @@ export class ConnectorsManager {
         isLocalMcpId(catalogId ?? id) ? now : null,
         now,
         now,
+        ownerUserId,
+        sharedWithMembers,
       );
 
     if (input.account) {
-      this.addAccount(id, input.account);
+      this.addAccount(id, { ...input.account, ownerUserId });
     }
 
     return this.getConnector(id)!;
@@ -437,6 +576,7 @@ export class ConnectorsManager {
       tools?: ConnectorToolDef[];
       customInstructions?: string;
       disabledTools?: string[];
+      sharedWithMembers?: boolean;
     },
   ): ExtendedInstalledConnector {
     const cur = this.db.db.prepare('SELECT * FROM connectors WHERE id = ?').get(id) as
@@ -457,22 +597,38 @@ export class ConnectorsManager {
       ...(patch.auth ?? {}),
     };
     const now = Date.now();
+    const NEVER_SHARED = new Set(['mcp-filesystem', 'mcp-git', 'mcp-sqlite', 'cua-driver']);
+    const nextKind = patch.kind !== undefined ? patch.kind : String(cur.kind);
+    const cidLower = String(cur.catalog_id ?? id).toLowerCase();
+    const nextOwner = cur.owner_user_id ? String(cur.owner_user_id) : null;
+    const rawShared =
+      patch.sharedWithMembers !== undefined ? Boolean(patch.sharedWithMembers) : Boolean(cur.shared_with_members);
+    const nextShared =
+      nextOwner === null &&
+      rawShared &&
+      !NEVER_SHARED.has(cidLower) &&
+      nextKind !== 'stdio' &&
+      nextKind !== 'local-mcp' &&
+      nextKind !== 'cua'
+        ? 1
+        : 0;
     this.db.db
       .prepare(
         `UPDATE connectors SET
            name = ?, kind = ?, category = ?, url = ?, enabled = ?,
-           config_json = ?, auth_json = ?, tools_json = ?, updated_at_ms = ?
+           config_json = ?, auth_json = ?, tools_json = ?, shared_with_members = ?, updated_at_ms = ?
          WHERE id = ?`,
       )
       .run(
         patch.name !== undefined ? patch.name : String(cur.name),
-        patch.kind !== undefined ? patch.kind : String(cur.kind),
+        nextKind,
         patch.category !== undefined ? patch.category : String(cur.category),
         patch.url !== undefined ? patch.url : String(cur.url),
         patch.enabled !== undefined ? (patch.enabled ? 1 : 0) : Number(cur.enabled),
         JSON.stringify(nextCfg),
         sealSecretObject(this.db.dataDir, nextAuth),
         patch.tools !== undefined ? JSON.stringify(patch.tools) : String(cur.tools_json ?? '[]'),
+        nextShared,
         now,
         id,
       );
@@ -537,18 +693,14 @@ export class ConnectorsManager {
     method: string,
     params: Record<string, unknown> = {},
   ): Promise<unknown> {
-    let parsedUrl: URL;
+    const connRow = this.db.db
+      .prepare('SELECT owner_user_id FROM connectors WHERE id = ?')
+      .get(connectorId) as { owner_user_id?: string | null } | undefined;
+    const isAdminGlobalConnector = !connRow || connRow.owner_user_id == null;
     try {
-      parsedUrl = new URL(endpointUrl);
-    } catch {
-      throw new HttpError(400, `Invalid MCP URL: ${endpointUrl}`);
-    }
-    if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
-      throw new HttpError(400, 'MCP endpoint must use http or https');
-    }
-    const host = parsedUrl.hostname.toLowerCase();
-    if (host.startsWith('169.254.') || host === 'metadata.google.internal' || host === '0.0.0.0') {
-      throw new HttpError(403, 'MCP endpoint blocked by SSRF guard');
+      await assertSafeFetchUrl(endpointUrl, isAdminGlobalConnector);
+    } catch (err) {
+      throw new HttpError(403, err instanceof Error ? err.message : 'MCP endpoint blocked by SSRF guard');
     }
     const headers = this.buildConnectorHeaders(connectorId);
     const body = JSON.stringify({
@@ -749,9 +901,12 @@ export class ConnectorsManager {
 
   /* ---------------------------- Tool Resolution ---------------------------- */
 
-  listEnabledConnectorTools(): { connector: ExtendedInstalledConnector; tool: ConnectorToolDef; qualifiedName: string }[] {
+  listEnabledConnectorTools(caller?: { userId?: string; role?: 'admin' | 'member' }): { connector: ExtendedInstalledConnector; tool: ConnectorToolDef; qualifiedName: string }[] {
     const out: { connector: ExtendedInstalledConnector; tool: ConnectorToolDef; qualifiedName: string }[] = [];
-    for (const conn of this.listInstalled()) {
+    const list = caller?.userId
+      ? this.listInstalledForUser(caller.userId, caller.role ?? 'member')
+      : this.listInstalled();
+    for (const conn of list) {
       if (!conn.enabled) continue;
       for (const tool of conn.tools) {
         if (tool.enabled === false || conn.disabledTools.includes(tool.name)) continue;
@@ -765,8 +920,8 @@ export class ConnectorsManager {
     return out;
   }
 
-  findToolOwner(toolName: string): { connector: ExtendedInstalledConnector; tool: ConnectorToolDef } | null {
-    const all = this.listEnabledConnectorTools();
+  findToolOwner(toolName: string, caller?: { userId?: string; role?: 'admin' | 'member' }): { connector: ExtendedInstalledConnector; tool: ConnectorToolDef } | null {
+    const all = this.listEnabledConnectorTools(caller);
     const byQualified = all.find((x) => x.qualifiedName === toolName);
     if (byQualified) return { connector: byQualified.connector, tool: byQualified.tool };
     const byRaw = all.find((x) => x.tool.name === toolName);
@@ -778,7 +933,21 @@ export class ConnectorsManager {
     connectorId: string,
     toolName: string,
     args: Record<string, unknown>,
+    caller?: { userId?: string; role?: 'admin' | 'member' },
   ): Promise<{ output: unknown; isError?: boolean }> {
+    const meta = this.getConnectorOwnershipMeta(connectorId);
+    if (!meta.exists) return { output: { error: `Connector not found: ${connectorId}` }, isError: true };
+    const callerRole: 'admin' | 'member' = caller?.role ?? 'admin';
+    if (caller?.userId && callerRole !== 'admin') {
+      const NEVER_SHARED = new Set(['mcp-filesystem', 'mcp-git', 'mcp-sqlite', 'cua-driver']);
+      const cidLower = (meta.catalogId ?? connectorId).toLowerCase();
+      if (NEVER_SHARED.has(cidLower) || meta.kind === 'stdio' || meta.kind === 'local-mcp' || meta.kind === 'cua') {
+        return { output: { error: `Access denied: host-local connector ${connectorId} requires admin` }, isError: true };
+      }
+      if (meta.ownerUserId !== caller.userId && !(meta.ownerUserId === null && meta.sharedWithMembers)) {
+        return { output: { error: `Access denied to connector ${connectorId}` }, isError: true };
+      }
+    }
     const conn = this.getConnector(connectorId);
     if (!conn) return { output: { error: `Connector not found: ${connectorId}` }, isError: true };
     if (!conn.enabled) return { output: { error: `Connector is disabled: ${connectorId}` }, isError: true };
@@ -814,10 +983,14 @@ export class ConnectorsManager {
       }
     }
 
-    // OAuth / App connector execution (supports sandboxed demo OAuth + real GitHub PAT when provided)
-    const activeAcct = conn.accounts.find((a) => a.isDefault) ?? conn.accounts[0];
-    if (conn.kind === 'oauth' && !activeAcct && !conn.hasAuthCredentials) {
-      return { output: { error: `Connector ${conn.name} requires an authenticated account` }, isError: true };
+    // OAuth / App connector execution: scope accounts strictly to caller when provided
+    const scopedAccounts = caller?.userId
+      ? this.listAccountsForUser(conn.id, caller.userId, callerRole)
+      : conn.accounts;
+    const activeAcct = scopedAccounts.find((a) => a.isDefault) ?? scopedAccounts[0];
+    const hasGlobalCreds = (!caller?.userId || callerRole === 'admin' || meta.ownerUserId === caller.userId) && conn.hasAuthCredentials;
+    if (conn.kind === 'oauth' && !activeAcct && !hasGlobalCreds) {
+      return { output: { error: `Connector ${conn.name} requires a personal authenticated account` }, isError: true };
     }
     const creds = activeAcct ? this.getAccountCredentials(activeAcct.id) : {};
     const token = typeof creds.accessToken === 'string' ? creds.accessToken : typeof creds.apiKey === 'string' ? creds.apiKey : '';
@@ -1056,10 +1229,25 @@ export class ConnectorsManager {
     return this.getBotToolPermissions(agentId);
   }
 
-  listAutoApproveRules(): AutoApproveRule[] {
-    const rows = this.db.db
-      .prepare('SELECT * FROM auto_approve_rules ORDER BY priority DESC, created_at_ms ASC')
-      .all() as Record<string, unknown>[];
+  listAutoApproveRules(opts?: { userId?: string; role?: 'admin' | 'member'; includeAll?: boolean }): (AutoApproveRule & { ownerUserId?: string | null })[] {
+    let rows: Record<string, unknown>[];
+    if (opts?.includeAll || !opts?.userId) {
+      rows = this.db.db
+        .prepare('SELECT * FROM auto_approve_rules ORDER BY priority DESC, created_at_ms ASC')
+        .all() as Record<string, unknown>[];
+    } else if (opts.role === 'admin') {
+      rows = this.db.db
+        .prepare(
+          'SELECT * FROM auto_approve_rules WHERE owner_user_id IS NULL OR owner_user_id = ? ORDER BY priority DESC, created_at_ms ASC',
+        )
+        .all(opts.userId) as Record<string, unknown>[];
+    } else {
+      rows = this.db.db
+        .prepare(
+          "SELECT * FROM auto_approve_rules WHERE owner_user_id = ? OR (owner_user_id IS NULL AND action = 'block') ORDER BY priority DESC, created_at_ms ASC",
+        )
+        .all(opts.userId) as Record<string, unknown>[];
+    }
     return rows.map((r) => ({
       id: String(r.id),
       name: String(r.name),
@@ -1071,6 +1259,7 @@ export class ConnectorsManager {
       priority: Number(r.priority ?? 0),
       createdAtMs: Number(r.created_at_ms),
       updatedAtMs: Number(r.updated_at_ms),
+      ownerUserId: r.owner_user_id ? String(r.owner_user_id) : null,
     }));
   }
 
@@ -1082,14 +1271,15 @@ export class ConnectorsManager {
     agentIds?: string[];
     toolNames?: string[];
     priority?: number;
+    ownerUserId?: string | null;
   }): AutoApproveRule {
     const id = `rule-${uuid().slice(0, 10)}`;
     const now = Date.now();
     this.db.db
       .prepare(
         `INSERT INTO auto_approve_rules (
-           id, name, enabled, action, instruction, agent_ids_json, tool_names_json, priority, created_at_ms, updated_at_ms
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           id, name, enabled, action, instruction, agent_ids_json, tool_names_json, priority, owner_user_id, created_at_ms, updated_at_ms
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -1100,10 +1290,11 @@ export class ConnectorsManager {
         input.agentIds ? JSON.stringify(input.agentIds) : null,
         input.toolNames ? JSON.stringify(input.toolNames) : null,
         input.priority ?? 0,
+        input.ownerUserId ?? null,
         now,
         now,
       );
-    return this.listAutoApproveRules().find((r) => r.id === id)!;
+    return this.listAutoApproveRules({ includeAll: true }).find((r) => r.id === id)!;
   }
 
   updateAutoApproveRule(
@@ -1190,9 +1381,45 @@ export class ConnectorsManager {
     const { agentId, userId, toolName, connectorId, args, requestId } = params;
     const cmdText = args ? JSON.stringify(args) : '';
     const botPerms = this.getBotToolPermissions(agentId);
-
-    // 1. Explicit per-bot tool override (supports raw, connector-qualified, and conn_-prefixed names)
     const rawTool = toolName.includes('__') ? toolName.split('__').slice(1).join('__') : toolName;
+    const searchHaystack = `${toolName} ${rawTool} ${connectorId ?? ''} ${cmdText}`.toLowerCase();
+    const userRow = this.db.getUserById(userId);
+    const userRole: 'admin' | 'member' = userRow?.role === 'admin' ? 'admin' : 'member';
+    const settings = this.db.getHostSettings(userId);
+    const rules = this.listAutoApproveRules({ userId, role: userRole }).filter((r) => r.enabled);
+    const ruleMatches = (rule: AutoApproveRule) => {
+      if (rule.agentIds && rule.agentIds.length > 0 && !rule.agentIds.includes(agentId)) return false;
+      if (
+        rule.toolNames &&
+        rule.toolNames.length > 0 &&
+        !rule.toolNames.includes(toolName) &&
+        !rule.toolNames.includes(rawTool)
+      ) {
+        return false;
+      }
+      const instr = rule.instruction.trim().toLowerCase();
+      return instr === '*' || instr === 'all' || searchHaystack.includes(instr);
+    };
+
+    // 1. Host-global admin BLOCK rules ALWAYS take highest precedence (cannot be overridden by member bot perms)
+    for (const rule of rules) {
+      if (rule.ownerUserId == null && rule.action === 'block' && ruleMatches(rule)) {
+        const reason = `Blocked by host policy rule "${rule.name}"`;
+        this.recordAudit({ agentId, requestId, ruleId: rule.id, toolName, command: cmdText, decision: 'deny', reason });
+        return { decision: 'deny', ruleId: rule.id, reason };
+      }
+    }
+    const globalSettings = this.db.getJsonScope<{ autoReviewInstructions?: { isEnabled?: boolean; blockInstructions?: string[] } }>('global', {});
+    const globalAuto = globalSettings?.autoReviewInstructions;
+    if (globalAuto?.isEnabled && Array.isArray(globalAuto.blockInstructions)) {
+      if (globalAuto.blockInstructions.some((b) => typeof b === 'string' && b.trim() && searchHaystack.includes(b.toLowerCase()))) {
+        const reason = 'Blocked by host global autoReviewInstructions';
+        this.recordAudit({ agentId, requestId, toolName, command: cmdText, decision: 'deny', reason });
+        return { decision: 'deny', ruleId: null, reason };
+      }
+    }
+
+    // 2. Explicit per-bot tool override (supports raw, connector-qualified, and conn_-prefixed names)
     const explicitTool =
       botPerms.tools[toolName] ??
       (connectorId ? botPerms.tools[`${connectorId}__${rawTool}`] : undefined) ??
@@ -1204,7 +1431,7 @@ export class ConnectorsManager {
       return { decision: explicitTool, ruleId: null, reason };
     }
 
-    // 2. Explicit per-bot connector override
+    // 3. Explicit per-bot connector override
     if (connectorId && botPerms.connectors[connectorId]) {
       const dec = botPerms.connectors[connectorId]!;
       const reason = `Bot connector override (${connectorId}: ${dec})`;
@@ -1212,22 +1439,9 @@ export class ConnectorsManager {
       return { decision: dec, ruleId: null, reason };
     }
 
-    // 3. Auto-approve rules (sorted by priority DESC)
-    const settings = this.db.getHostSettings(userId);
-    const rules = this.listAutoApproveRules().filter((r) => r.enabled);
-    const searchHaystack = `${toolName} ${rawTool} ${connectorId ?? ''} ${cmdText}`.toLowerCase();
+    // 4. Scoped auto-approve rules (user-owned rules, plus global allow/ask rules for admin only)
     for (const rule of rules) {
-      if (rule.agentIds && rule.agentIds.length > 0 && !rule.agentIds.includes(agentId)) continue;
-      if (
-        rule.toolNames &&
-        rule.toolNames.length > 0 &&
-        !rule.toolNames.includes(toolName) &&
-        !rule.toolNames.includes(rawTool)
-      ) {
-        continue;
-      }
-      const instr = rule.instruction.trim().toLowerCase();
-      if (instr === '*' || instr === 'all' || searchHaystack.includes(instr)) {
+      if (ruleMatches(rule)) {
         const mapped: ToolPermissionLevel = rule.action === 'block' ? 'deny' : rule.action;
         const reason = `Matched auto-approve rule "${rule.name}"`;
         this.recordAudit({
@@ -1243,7 +1457,7 @@ export class ConnectorsManager {
       }
     }
 
-    // Legacy host_settings autoReviewInstructions support
+    // Legacy user host_settings autoReviewInstructions support
     const auto = settings.autoReviewInstructions;
     if (auto?.isEnabled) {
       const blockList = Array.isArray(auto.blockInstructions) ? auto.blockInstructions : [];
@@ -1260,7 +1474,7 @@ export class ConnectorsManager {
       }
     }
 
-    // 4. Bot defaultLevel or host default
+    // 5. Bot defaultLevel or host default
     const hasBotRow = Boolean(
       this.db.db.prepare('SELECT agent_id FROM bot_tool_permissions WHERE agent_id = ?').get(agentId),
     );

@@ -77,7 +77,6 @@ export function isEntryRenderable(entry: TolerantTranscriptEntry): boolean {
     k === 'send-message' ||
     k === 'agent-message' ||
     k === 'user-attachment' ||
-    k === 'reasoning' ||
     k === 'tool-call' ||
     k === 'tool-result' ||
     k === 'approval' ||
@@ -171,12 +170,16 @@ function extractVoiceCallId(e: TolerantTranscriptEntry): string | undefined {
   return r.callId || r.call?.callId || r.message?.callId || r.message?.call?.callId || undefined;
 }
 
+const HIDDEN_TRANSCRIPT_KINDS = new Set(['reasoning', 'thinking']);
+
 export function mergeTranscriptEntries(
   existing: TolerantTranscriptEntry[],
   incoming: TolerantTranscriptEntry[],
   mode: 'prepend' | 'replace' | 'upsert',
 ): TolerantTranscriptEntry[] {
-  const normalised = normaliseTranscript(incoming);
+  const normalised = normaliseTranscript(incoming).filter(
+    (e) => !HIDDEN_TRANSCRIPT_KINDS.has(e.kind as string),
+  );
   if (mode === 'replace') {
     return normalised;
   }
@@ -713,6 +716,27 @@ function writeTranscriptTailNow(agentId: string): void {
   }
 }
 
+export function resetChatRuntime(): void {
+  deltaBuffer = [];
+  streamFlushPacer.reset();
+  for (const t of tailPersistTimers.values()) {
+    clearTimeout(t);
+  }
+  tailPersistTimers.clear();
+  pendingTailPersistAgents.clear();
+  for (const k of Object.keys(draftTimers)) {
+    clearTimeout(draftTimers[k]);
+    delete draftTimers[k];
+  }
+  for (const k of Object.keys(remoteDraftTimers)) {
+    clearTimeout(remoteDraftTimers[k]);
+    delete remoteDraftTimers[k];
+  }
+  openChatSeqByAgent.clear();
+  openWindowInFlightByAgent.clear();
+  lastPrefetchedAtByAgent.clear();
+}
+
 export function flushPendingTranscriptTailPersist(agentId?: string): void {
   if (agentId) {
     const t = tailPersistTimers.get(agentId);
@@ -814,6 +838,9 @@ function flushDeltaBuffer(): void {
 
       if (item.kind === 'transcript') {
         const norm = normaliseTranscriptEntry(item.entry);
+        if (HIDDEN_TRANSCRIPT_KINDS.has(norm.kind as string)) {
+          continue;
+        }
         const nonce = (norm as { clientNonce?: string }).clientNonce;
         const optList = (nextOptimistic ?? state.optimisticByAgent)[item.agentId];
         if (nonce && optList && optList.some((o) => o.clientNonce === nonce)) {
@@ -852,30 +879,8 @@ function flushDeltaBuffer(): void {
         }
         nextByAgent[item.agentId] = nextList;
       } else if (item.kind === 'reasoning') {
-        const idx = current.findIndex((e) => e.id === item.entryId);
-        if (idx >= 0) {
-          const copy = [...current];
-          const prev = copy[idx] as { content?: string; text?: string };
-          const prevText = prev.content ?? prev.text ?? '';
-          copy[idx] = {
-            ...copy[idx],
-            kind: 'reasoning',
-            content: prevText + item.delta,
-            isStreaming: true,
-          } as TolerantTranscriptEntry;
-          nextByAgent[item.agentId] = copy;
-        } else {
-          nextByAgent[item.agentId] = [
-            ...current,
-            {
-              id: item.entryId,
-              kind: 'reasoning',
-              timestampMs: Date.now(),
-              content: item.delta,
-              isStreaming: true,
-            } as TolerantTranscriptEntry,
-          ];
-        }
+        // Internal reasoning deltas are hidden from chat UI.
+        continue;
       }
     }
 
@@ -1204,21 +1209,28 @@ export const useChatStore = create<ChatState>((set, get) => ({
   openChat: async (agentId) => {
     const reqSeq = (openChatSeqByAgent.get(agentId) ?? 0) + 1;
     openChatSeqByAgent.set(agentId, reqSeq);
-    flushPendingTranscriptTailPersist();
+    const viewAsUserId = useRosterStore.getState().viewAsUserId;
+    if (!viewAsUserId) {
+      flushPendingTranscriptTailPersist();
+    }
 
-    const cache = useSessionStore.getState().cache;
+    const cache = viewAsUserId ? null : useSessionStore.getState().cache;
     const existingEntries = get().entriesByAgent[agentId];
-    const hasWarmDraft = agentId in get().draftByAgent;
+    const hasWarmDraft = !viewAsUserId && agentId in get().draftByAgent;
     const cachedTail =
       existingEntries && existingEntries.length > 0 ? undefined : cache?.readTranscriptTail(agentId);
-    const cachedDraft = hasWarmDraft ? get().draftByAgent[agentId] : cache?.readDraft(agentId);
+    const cachedDraft = viewAsUserId
+      ? undefined
+      : hasWarmDraft
+        ? get().draftByAgent[agentId]
+        : cache?.readDraft(agentId);
     const agent = useRosterStore.getState().agents.find((a) => a.id === agentId);
     const prevViewedAt = agent?.lastViewedAt ?? 0;
     const hasWarmEntries = Boolean(
       (existingEntries && existingEntries.length > 0) ||
         (cachedTail && cachedTail.length > 0),
     );
-    const agentIsUnread = Boolean(agent?.hasUnread || (agent?.unreadCount ?? 0) > 0);
+    const agentIsUnread = !viewAsUserId && Boolean(agent?.hasUnread || (agent?.unreadCount ?? 0) > 0);
 
     set((s) => ({
       multiSelectMode: false,
@@ -1239,6 +1251,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     try {
       const hasBucketNow = Object.prototype.hasOwnProperty.call(get().entriesByAgent, agentId);
       const justPrefetched =
+        !viewAsUserId &&
         !openWindowInFlightByAgent.has(agentId) &&
         !agentIsUnread &&
         hasBucketNow &&
@@ -1250,9 +1263,13 @@ export const useChatStore = create<ChatState>((set, get) => ({
       if (justPrefetched) {
         entries = get().entriesByAgent[agentId] ?? [];
       } else {
-        const existingInFlight = openWindowInFlightByAgent.get(agentId);
-        const req = existingInFlight ?? api.openAgentWindowed({ id: agentId, limit: 80 });
-        if (!existingInFlight) {
+        const existingInFlight = viewAsUserId ? undefined : openWindowInFlightByAgent.get(agentId);
+        const req =
+          existingInFlight ??
+          (viewAsUserId
+            ? api.getAgentTranscriptTail({ id: agentId, limit: 80, viewAsUserId })
+            : api.openAgentWindowed({ id: agentId, limit: 80 }));
+        if (!existingInFlight && !viewAsUserId) {
           openWindowInFlightByAgent.set(agentId, req);
         }
         set((cur) => ({
@@ -1323,7 +1340,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
       // Defer best-effort cross-device draft fetch so transcript paint finishes first
       const localNow = get().draftByAgent[agentId]?.text?.trim() ?? '';
-      if (!cachedDraft?.text?.trim() && !localNow && typeof api.getAgentDraft === 'function') {
+      if (!viewAsUserId && !cachedDraft?.text?.trim() && !localNow && typeof api.getAgentDraft === 'function') {
         setTimeout(() => {
           if (useRosterStore.getState().selectedAgentId !== agentId) return;
           void api
@@ -1353,21 +1370,23 @@ export const useChatStore = create<ChatState>((set, get) => ({
         }, 120);
       }
 
-      // Navigation signals per API_CONTRACT §2.3 — only fire read/viewed POSTs when genuinely unread
-      useRosterStore.getState().setAgentManualUnread?.(agentId, false);
-      if (agentIsUnread) {
-        void api.markAgentRead(agentId).catch(() => undefined);
-        void api.markAgentViewed(agentId).catch(() => undefined);
+      // Navigation signals per API_CONTRACT §2.3 — only fire read/viewed POSTs when genuinely unread (never in read-only tenant inspection)
+      if (!viewAsUserId) {
+        useRosterStore.getState().setAgentManualUnread?.(agentId, false);
+        if (agentIsUnread) {
+          void api.markAgentRead(agentId).catch(() => undefined);
+          void api.markAgentViewed(agentId).catch(() => undefined);
+        }
+        if (agent && agentIsUnread) {
+          useRosterStore.getState().upsertAgent({
+            ...agent,
+            hasUnread: false,
+            unreadCount: 0,
+            lastViewedAt: Math.max(Date.now(), agent.lastViewedAt ?? 0, agent.lastMessageAt ?? 0),
+          });
+        }
+        syncRosterFromEntriesTail(agentId, entries, true);
       }
-      if (agent && agentIsUnread) {
-        useRosterStore.getState().upsertAgent({
-          ...agent,
-          hasUnread: false,
-          unreadCount: 0,
-          lastViewedAt: Math.max(Date.now(), agent.lastViewedAt ?? 0, agent.lastMessageAt ?? 0),
-        });
-      }
-      syncRosterFromEntriesTail(agentId, entries, true);
     } catch {
       if (openChatSeqByAgent.get(agentId) === reqSeq) {
         set((s) => ({
@@ -1378,10 +1397,18 @@ export const useChatStore = create<ChatState>((set, get) => ({
   },
 
   refreshTail: async (agentId) => {
+    const viewAsUserId = useRosterStore.getState().viewAsUserId;
     try {
-      const res = await api.getAgentTranscriptWindow({ id: agentId, limit: 80 });
+      const res = await api.getAgentTranscriptWindow({
+        id: agentId,
+        limit: 80,
+        ...(viewAsUserId ? { viewAsUserId } : {}),
+      });
+      if (useRosterStore.getState().viewAsUserId !== viewAsUserId) return;
       const entries = normaliseTranscript(res.entries);
-      useSessionStore.getState().cache?.writeTranscriptTail(agentId, entries);
+      if (!viewAsUserId) {
+        useSessionStore.getState().cache?.writeTranscriptTail(agentId, entries);
+      }
       set((s) => {
         const mergedWin = mergeWindowWithLoadedHistory(
           s.entriesByAgent[agentId],
@@ -1401,13 +1428,16 @@ export const useChatStore = create<ChatState>((set, get) => ({
         };
       });
       const isSelected = useRosterStore.getState().selectedAgentId === agentId;
-      syncRosterFromEntriesTail(agentId, entries, isSelected);
+      if (!viewAsUserId) {
+        syncRosterFromEntriesTail(agentId, entries, isSelected);
+      }
     } catch {
       // ignore offline
     }
   },
 
   loadOlder: async (agentId) => {
+    const viewAsUserId = useRosterStore.getState().viewAsUserId;
     const beforeSeq = get().nextBeforeSeqByAgent[agentId];
     if (beforeSeq == null || get().loadingOlderByAgent[agentId]) return;
 
@@ -1416,7 +1446,12 @@ export const useChatStore = create<ChatState>((set, get) => ({
     }));
 
     try {
-      const res = await api.getAgentTranscriptWindow({ id: agentId, beforeSeq, limit: 120 });
+      const res = await api.getAgentTranscriptWindow({
+        id: agentId,
+        beforeSeq,
+        limit: 120,
+        ...(viewAsUserId ? { viewAsUserId } : {}),
+      });
       set((s) => {
         const existing = s.entriesByAgent[agentId] ?? [];
         const merged = mergeTranscriptEntries(existing, res.entries, 'prepend');
@@ -1440,7 +1475,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
   },
 
   applyTranscriptSnapshot: (agentId, rawEntries) => {
-    const entries = normaliseTranscript(rawEntries);
+    const entries = normaliseTranscript(rawEntries).filter(
+      (e) => !HIDDEN_TRANSCRIPT_KINDS.has(e.kind as string),
+    );
     useSessionStore.getState().cache?.writeTranscriptTail(agentId, entries);
     set((s) => {
       const nonces = new Set(
@@ -1478,9 +1515,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
     streamFlushPacer.schedule(flushDeltaBuffer);
   },
 
-  queueReasoningDelta: (agentId, entryId, delta) => {
-    deltaBuffer.push({ kind: 'reasoning', agentId, entryId, delta });
-    streamFlushPacer.schedule(flushDeltaBuffer);
+  queueReasoningDelta: (_agentId, _entryId, _delta) => {
+    // Internal reasoning deltas are intentionally suppressed from visible chat bubbles.
   },
 
   getDraft: (agentId) => get().draftByAgent[agentId] ?? EMPTY_DRAFT,

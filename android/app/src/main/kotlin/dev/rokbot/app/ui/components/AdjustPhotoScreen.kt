@@ -94,6 +94,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
+import java.io.InputStream
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -325,53 +326,67 @@ object AvatarPhotoLoader {
         uri: Uri,
         maxEdgePx: Int = AVATAR_DECODE_MAX_EDGE_PX
     ): Result<Bitmap> = withContext(Dispatchers.IO) {
-        runCatching {
-            val sizeBytes = checkFileSizeBytes(context, uri)
-            if (sizeBytes > MAX_AVATAR_SOURCE_BYTES) {
-                throw PhotoDecodeError.TooLarge
-            }
-            val cr = context.contentResolver
-            val orientation = runCatching {
-                cr.openInputStream(uri)?.use { stream ->
-                    ExifInterface(stream).getAttributeInt(
-                        ExifInterface.TAG_ORIENTATION,
-                        ExifInterface.ORIENTATION_NORMAL
-                    )
-                }
-            }.getOrNull() ?: ExifInterface.ORIENTATION_NORMAL
+        val cr = context.contentResolver
+        decodeSafelyWithExifInternal(
+            sizeBytes = checkFileSizeBytes(context, uri),
+            openStream = { cr.openInputStream(uri) },
+            maxEdgePx = maxEdgePx
+        )
+    }
 
-            val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            cr.openInputStream(uri)?.use { stream ->
-                BitmapFactory.decodeStream(stream, null, boundsOpts)
-            } ?: throw PhotoDecodeError.Unreadable
-
-            if (boundsOpts.outWidth <= 0 || boundsOpts.outHeight <= 0) {
-                throw PhotoDecodeError.Unreadable
-            }
-
-            val sampleSize = AvatarCropMath.computeInSampleSize(
-                boundsOpts.outWidth,
-                boundsOpts.outHeight,
-                maxEdgePx
+    internal fun decodeSafelyWithExifInternal(
+        sizeBytes: Long,
+        openStream: () -> InputStream?,
+        maxEdgePx: Int = AVATAR_DECODE_MAX_EDGE_PX,
+        decodeStreamFn: (InputStream, BitmapFactory.Options) -> Bitmap? = { stream, opts ->
+            BitmapFactory.decodeStream(stream, null, opts)
+        },
+        readOrientationFn: (InputStream) -> Int = { stream ->
+            ExifInterface(stream).getAttributeInt(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_NORMAL
             )
-            val decodeOpts = BitmapFactory.Options().apply {
-                inSampleSize = sampleSize
-                inPreferredConfig = Bitmap.Config.ARGB_8888
-            }
-            val decoded = cr.openInputStream(uri)?.use { stream ->
-                BitmapFactory.decodeStream(stream, null, decodeOpts)
-            } ?: throw PhotoDecodeError.Unreadable
+        }
+    ): Result<Bitmap> = runCatching {
+        if (sizeBytes > MAX_AVATAR_SOURCE_BYTES) {
+            throw PhotoDecodeError.TooLarge
+        }
+        val orientation = runCatching {
+            openStream()?.use(readOrientationFn)
+        }.getOrNull() ?: ExifInterface.ORIENTATION_NORMAL
 
-            val matrix = exifMatrix(orientation)
-            if (matrix == null) {
-                decoded
-            } else {
-                val oriented = Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true)
-                if (oriented !== decoded) {
-                    decoded.recycle()
-                }
-                oriented
+        val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        // BitmapFactory.decodeStream returns null when inJustDecodeBounds = true and only populates outWidth/outHeight.
+        (openStream() ?: throw PhotoDecodeError.Unreadable).use { stream ->
+            decodeStreamFn(stream, boundsOpts)
+        }
+
+        if (boundsOpts.outWidth <= 0 || boundsOpts.outHeight <= 0) {
+            throw PhotoDecodeError.Unreadable
+        }
+
+        val sampleSize = AvatarCropMath.computeInSampleSize(
+            boundsOpts.outWidth,
+            boundsOpts.outHeight,
+            maxEdgePx
+        )
+        val decodeOpts = BitmapFactory.Options().apply {
+            inSampleSize = sampleSize
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        val decoded = openStream()?.use { stream ->
+            decodeStreamFn(stream, decodeOpts)
+        } ?: throw PhotoDecodeError.Unreadable
+
+        val matrix = exifMatrix(orientation)
+        if (matrix == null) {
+            decoded
+        } else {
+            val oriented = Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true)
+            if (oriented !== decoded) {
+                decoded.recycle()
             }
+            oriented
         }
     }
 

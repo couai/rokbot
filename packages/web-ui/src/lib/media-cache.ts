@@ -6,16 +6,42 @@
  */
 
 const MEDIA_CACHE_NAME = 'rokbot-media-v1';
-const DIMS_STORAGE_KEY = 'rokbot.media.dims.v1';
+const DIMS_STORAGE_KEY_PREFIX = 'rokbot.media.dims.v2:';
 const MAX_MEMORY_ENTRIES = 160;
 const MAX_DIMS_ENTRIES = 400;
 
+let activeMediaScope = 'default';
 const memUrlCache = new Map<string, string>();
 let dimsCacheLoaded = false;
 const dimsCache = new Map<string, { w: number; h: number }>();
 
-function safeCacheUrl(key: string): string {
-  return `https://rokbot-media-cache.local/${encodeURIComponent(key)}`;
+function dimsStorageKey(scope = activeMediaScope): string {
+  return `${DIMS_STORAGE_KEY_PREFIX}${scope}`;
+}
+
+function scopedMediaKey(key: string, scope = activeMediaScope): string {
+  return `${scope}::${key}`;
+}
+
+function safeCacheUrl(key: string, scope = activeMediaScope): string {
+  return `https://rokbot-media-cache.local/${encodeURIComponent(scope)}/${encodeURIComponent(key)}`;
+}
+
+export function setActiveMediaCacheScope(scope: string | null | undefined): void {
+  const next = scope && scope.trim() ? scope.trim() : 'default';
+  if (next === activeMediaScope) return;
+  activeMediaScope = next;
+  memUrlCache.clear();
+  dimsCache.clear();
+  dimsCacheLoaded = false;
+  if (persistDimsTimer !== null) {
+    clearTimeout(persistDimsTimer);
+    persistDimsTimer = null;
+  }
+}
+
+export function getActiveMediaCacheScope(): string {
+  return activeMediaScope;
 }
 
 function loadDimsIfNeeded(): void {
@@ -23,7 +49,7 @@ function loadDimsIfNeeded(): void {
   dimsCacheLoaded = true;
   if (typeof localStorage === 'undefined') return;
   try {
-    const raw = localStorage.getItem(DIMS_STORAGE_KEY);
+    const raw = localStorage.getItem(dimsStorageKey());
     if (!raw) return;
     const parsed = JSON.parse(raw) as Array<[string, number, number]>;
     if (!Array.isArray(parsed)) return;
@@ -42,13 +68,15 @@ let persistDimsTimer: ReturnType<typeof setTimeout> | null = null;
 function schedulePersistDims(): void {
   if (typeof localStorage === 'undefined') return;
   if (persistDimsTimer !== null) return;
+  const scopeSnapshot = activeMediaScope;
   persistDimsTimer = setTimeout(() => {
     persistDimsTimer = null;
+    if (scopeSnapshot !== activeMediaScope) return;
     try {
       const entries = Array.from(dimsCache.entries())
         .slice(-MAX_DIMS_ENTRIES)
         .map(([k, v]) => [k, v.w, v.h] as [string, number, number]);
-      localStorage.setItem(DIMS_STORAGE_KEY, JSON.stringify(entries));
+      localStorage.setItem(dimsStorageKey(scopeSnapshot), JSON.stringify(entries));
     } catch {
       // ignore quota errors
     }
@@ -76,18 +104,19 @@ export function setCachedMediaDims(key: string, w: number, h: number): void {
 
 export function getMemoryMediaUrl(key: string): string | null {
   if (!key) return null;
-  return memUrlCache.get(key) ?? null;
+  return memUrlCache.get(scopedMediaKey(key)) ?? null;
 }
 
 export function setMemoryMediaUrl(key: string, url: string): void {
   if (!key || !url) return;
-  if (memUrlCache.has(key)) memUrlCache.delete(key);
+  const sk = scopedMediaKey(key);
+  if (memUrlCache.has(sk)) memUrlCache.delete(sk);
   while (memUrlCache.size >= MAX_MEMORY_ENTRIES) {
     const oldest = memUrlCache.keys().next().value;
     if (oldest === undefined) break;
     memUrlCache.delete(oldest);
   }
-  memUrlCache.set(key, url);
+  memUrlCache.set(sk, url);
 }
 
 function hasCacheApi(): boolean {
@@ -139,8 +168,36 @@ export async function writeCachedMediaDataUrl(key: string, dataUrl: string): Pro
   }
 }
 
+export async function clearMediaCacheForScope(scope = activeMediaScope): Promise<void> {
+  const target = scope && scope.trim() ? scope.trim() : 'default';
+  if (target === activeMediaScope) {
+    memUrlCache.clear();
+    dimsCache.clear();
+    dimsCacheLoaded = false;
+  }
+  if (typeof localStorage !== 'undefined') {
+    try {
+      localStorage.removeItem(dimsStorageKey(target));
+    } catch {
+      // ignore
+    }
+  }
+  if (!hasCacheApi()) return;
+  try {
+    const cache = await caches.open(MEDIA_CACHE_NAME);
+    const prefix = `https://rokbot-media-cache.local/${encodeURIComponent(target)}/`;
+    const reqs = await cache.keys();
+    await Promise.all(
+      reqs.filter((r) => r.url.startsWith(prefix)).map((r) => cache.delete(r)),
+    );
+  } catch {
+    // ignore
+  }
+}
+
 export function clearMemoryMediaCacheForTest(): void {
   memUrlCache.clear();
   dimsCache.clear();
   dimsCacheLoaded = false;
+  activeMediaScope = 'default';
 }

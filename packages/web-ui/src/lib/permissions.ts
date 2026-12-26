@@ -1,18 +1,19 @@
 import type { TransportAccount } from '@/transport';
 
-/** True only when the active account explicitly carries the non-admin `member` role. */
-export function isMemberAccount(account: Pick<TransportAccount, 'user'> | null | undefined): boolean {
-  return account?.user?.role?.toLowerCase() === 'member';
-}
-
 /**
- * True when the active account has administrative privileges (or when running against
- * a legacy single-user session with no explicit `role`). Always false for `member`.
+ * Fail-closed admin check: returns true only when the active account explicitly
+ * carries the `admin` role. Missing/unknown roles and `adminTrusted` alone return false.
  */
 export function isAdminAccount(
-  account: (Pick<TransportAccount, 'user'> & { adminTrusted?: boolean }) | null | undefined,
+  account: (Pick<TransportAccount, 'user'> & { role?: string; adminTrusted?: boolean }) | null | undefined,
 ): boolean {
-  if (isMemberAccount(account)) return false;
-  const role = account?.user?.role?.toLowerCase();
-  return role === 'admin' || account?.adminTrusted === true || !role;
+  const role = (account?.user?.role ?? account?.role)?.toLowerCase();
+  return role === 'admin';
+}
+
+/** True whenever the active account is not explicitly an `admin` (fail-closed). */
+export function isMemberAccount(
+  account: (Pick<TransportAccount, 'user'> & { role?: string; adminTrusted?: boolean }) | null | undefined,
+): boolean {
+  return !isAdminAccount(account);
 }

@@ -129,32 +129,206 @@ export interface ExtractedThinking {
   body: string;
 }
 
-/** Extracts `<think>...</think>` or `<thinking>...</thinking>` blocks (outside code fences) for accordion rendering. */
-export function extractThinkingBlocks(content: string, streaming: boolean): ExtractedThinking {
-  if (!content || (!content.includes('<think') && !content.includes('<thinking'))) {
-    return { thinkingBlocks: [], body: content };
-  }
+const THINK_XML_TAGS = [
+  'think',
+  'thinking',
+  'thought',
+  'reasoning',
+  'antthinking',
+  'inner_monologue',
+  'reflection',
+  'scratchpad',
+] as const;
 
-  const thinkingBlocks: Array<{ text: string; isStreamingOpen: boolean }> = [];
-  let body = content.replace(
-    /<think(?:ing)?>([\s\S]*?)<\/think(?:ing)?>/gi,
-    (_full, inner: string) => {
-      const cleaned = inner.trim();
-      if (cleaned) thinkingBlocks.push({ text: cleaned, isStreamingOpen: false });
-      return '';
-    },
-  );
+const THINK_SPECIAL_DELIMITERS: ReadonlyArray<readonly [string, string]> = [
+  ['<|thought|>', '<|/thought|>'],
+  ['<|think|>', '<|/think|>'],
+  ['<|begin_of_thought|>', '<|end_of_thought|>'],
+];
 
-  if (streaming) {
-    const openMatch = /<think(?:ing)?>([\s\S]*)$/i.exec(body);
-    if (openMatch) {
-      const cleaned = openMatch[1]!.trim();
-      if (cleaned) thinkingBlocks.push({ text: cleaned, isStreamingOpen: true });
-      body = body.slice(0, openMatch.index);
+const MAX_THINK_OPEN_TAG_LEN = 64;
+
+function isThinkAttrWs(ch: string): boolean {
+  return ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n';
+}
+
+function matchThinkOpenTag(raw: string, start: number): { end: number; closeTag: string } | null {
+  const lower = raw.slice(start, start + MAX_THINK_OPEN_TAG_LEN).toLowerCase();
+  for (const [open, close] of THINK_SPECIAL_DELIMITERS) {
+    if (lower.startsWith(open)) {
+      return { end: start + open.length, closeTag: close };
     }
   }
+  if (lower[0] !== '<' || lower[1] === '/') return null;
+  for (const tag of THINK_XML_TAGS) {
+    const prefix = `<${tag}`;
+    if (!lower.startsWith(prefix)) continue;
+    const afterCh = lower[prefix.length];
+    if (afterCh === '>') {
+      return { end: start + prefix.length + 1, closeTag: `</${tag}>` };
+    }
+    if (!afterCh || !isThinkAttrWs(afterCh)) continue;
+    for (let p = prefix.length + 1; p < lower.length; p += 1) {
+      const c = lower[p]!;
+      if (c === '<') return null;
+      if (c === '>') {
+        return { end: start + p + 1, closeTag: `</${tag}>` };
+      }
+    }
+    return null;
+  }
+  return null;
+}
 
-  return { thinkingBlocks, body: body.trim() };
+function matchThinkCloseTag(raw: string, start: number): number | null {
+  const lower = raw.slice(start, start + MAX_THINK_OPEN_TAG_LEN).toLowerCase();
+  for (const [, close] of THINK_SPECIAL_DELIMITERS) {
+    if (lower.startsWith(close)) return start + close.length;
+  }
+  if (!lower.startsWith('</')) return null;
+  for (const tag of THINK_XML_TAGS) {
+    const stem = `</${tag}`;
+    if (!lower.startsWith(stem)) continue;
+    let p = stem.length;
+    while (p < lower.length && isThinkAttrWs(lower[p]!)) p += 1;
+    if (lower[p] === '>') return start + p + 1;
+  }
+  return null;
+}
+
+function findThinkCloseTag(raw: string, fromIndex: number, closeTag: string): { start: number; end: number } | null {
+  const lower = raw.toLowerCase();
+  if (closeTag.startsWith('<|')) {
+    const idx = lower.indexOf(closeTag, fromIndex);
+    return idx >= 0 ? { start: idx, end: idx + closeTag.length } : null;
+  }
+  const stem = closeTag.slice(0, -1);
+  let searchFrom = fromIndex;
+  while (searchFrom < lower.length) {
+    const idx = lower.indexOf(stem, searchFrom);
+    if (idx < 0) return null;
+    let p = idx + stem.length;
+    while (p < lower.length && isThinkAttrWs(lower[p]!)) p += 1;
+    if (lower[p] === '>') return { start: idx, end: p + 1 };
+    searchFrom = idx + 1;
+  }
+  return null;
+}
+
+/**
+ * Strips `<think>`, `<thinking>`, `<thought>`, `<reasoning>`, `<antThinking>`,
+ * `<inner_monologue>`, `<reflection>`, `<scratchpad>`, optional attributes, and
+ * `<|thought|>`, `<|think|>`, `<|begin_of_thought|>` blocks (including unclosed
+ * streaming blocks and prefill-opened orphan leading closing tags) outside Markdown
+ * code fences and inline code spans.
+ */
+export function stripThinkingTags(raw: string): string {
+  if (!raw || !raw.includes('<')) return raw;
+  let out = '';
+  let i = 0;
+  const n = raw.length;
+  let inFenceChar = '';
+  let inFenceLen = 0;
+  let inlineBackticks = 0;
+  let atLineStart = true;
+  let seenClosedBlock = false;
+
+  while (i < n) {
+    if (atLineStart) {
+      let ws = i;
+      while (ws < n && (raw[ws] === ' ' || raw[ws] === '\t') && ws - i < 3) ws += 1;
+      if (ws < n && (raw[ws] === '`' || raw[ws] === '~')) {
+        const fc = raw[ws]!;
+        let fe = ws;
+        while (fe < n && raw[fe] === fc) fe += 1;
+        const flen = fe - ws;
+        if (flen >= 3) {
+          const nlIdx = raw.indexOf('\n', fe);
+          const lineEnd = nlIdx < 0 ? n : nlIdx + 1;
+          if (!inFenceChar) {
+            inFenceChar = fc;
+            inFenceLen = flen;
+            inlineBackticks = 0;
+          } else if (inFenceChar === fc && flen >= inFenceLen && !raw.slice(fe, lineEnd).trim()) {
+            inFenceChar = '';
+            inFenceLen = 0;
+          }
+          out += raw.slice(i, lineEnd);
+          i = lineEnd;
+          atLineStart = true;
+          continue;
+        }
+      }
+    }
+
+    const ch = raw[i]!;
+    if (inFenceChar) {
+      out += ch;
+      atLineStart = ch === '\n' || ch === '\r';
+      i += 1;
+      continue;
+    }
+
+    if (ch === '`') {
+      let end = i;
+      while (end < n && raw[end] === '`') end += 1;
+      const count = end - i;
+      if (inlineBackticks === 0) inlineBackticks = count;
+      else if (inlineBackticks === count) inlineBackticks = 0;
+      out += raw.slice(i, end);
+      atLineStart = false;
+      i = end;
+      continue;
+    }
+
+    if (inlineBackticks === 0 && ch === '<') {
+      const openMatch = matchThinkOpenTag(raw, i);
+      if (openMatch) {
+        const closeMatch = findThinkCloseTag(raw, openMatch.end, openMatch.closeTag);
+        if (closeMatch) {
+          seenClosedBlock = true;
+          let nextIdx = closeMatch.end;
+          while (nextIdx < n && isThinkAttrWs(raw[nextIdx]!)) {
+            if (out.length > 0 && out[out.length - 1] !== '\n') break;
+            nextIdx += 1;
+          }
+          i = nextIdx;
+          atLineStart = out.length === 0 || out[out.length - 1] === '\n';
+        } else {
+          i = n;
+        }
+        continue;
+      }
+      const closeEnd = matchThinkCloseTag(raw, i);
+      if (closeEnd !== null) {
+        let nextIdx = closeEnd;
+        if (!seenClosedBlock) {
+          out = '';
+          seenClosedBlock = true;
+          inFenceChar = '';
+          inFenceLen = 0;
+          inlineBackticks = 0;
+          while (nextIdx < n && isThinkAttrWs(raw[nextIdx]!)) {
+            nextIdx += 1;
+          }
+          atLineStart = true;
+        }
+        i = nextIdx;
+        continue;
+      }
+    }
+
+    out += ch;
+    atLineStart = ch === '\n' || ch === '\r';
+    i += 1;
+  }
+
+  return out.replace(/^(?:[ \t]*\r?\n)+/, '').trimEnd();
+}
+
+/** Strips internal thinking/reasoning blocks outside code fences and inline code (never renders accordions in chat). */
+export function extractThinkingBlocks(content: string, _streaming: boolean): ExtractedThinking {
+  return { thinkingBlocks: [], body: stripThinkingTags(content) };
 }
 
 export interface MarkdownSegment {
@@ -1364,7 +1538,7 @@ const MarkdownTableCard: React.FC<{ children: React.ReactNode }> = ({ children }
         open={fullscreenOpen}
         onClose={() => setFullscreenOpen(false)}
         title={bi('表格详情', 'Table View', lang)}
-        maxWidthClass="max-w-4xl"
+        maxWidthClass="w-full sm:w-fit sm:min-w-[min(94vw,680px)] sm:max-w-[min(94vw,1560px)]"
         testId="table-fullscreen-modal"
       >
         <div className="p-4 space-y-3">
@@ -1386,7 +1560,7 @@ const MarkdownTableCard: React.FC<{ children: React.ReactNode }> = ({ children }
               <span>{bi('复制 Markdown', 'Copy Markdown', lang)}</span>
             </button>
           </div>
-          <div className="rok-table-card max-h-[70vh] overflow-auto">
+          <div className="rok-table-card rok-table-fullscreen !my-0 max-h-[calc(92vh-132px)] overflow-auto">
             <div className="rok-table-wrap">
               <table>{children}</table>
             </div>

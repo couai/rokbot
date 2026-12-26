@@ -814,13 +814,8 @@ public class HostApiClient {
 
     public static String uploadAttachmentChunked(Context context, String agentId, String filename,
                                                InputStream in, long totalSize, ProgressListener progress) throws Exception {
-        String lower = filename != null ? filename.toLowerCase(Locale.US) : "";
-        boolean isVideo = lower.endsWith(".mp4") || lower.endsWith(".mov") || lower.endsWith(".webm")
-            || lower.endsWith(".mkv") || lower.endsWith(".avi") || lower.endsWith(".m4v")
-            || lower.endsWith(".mpeg") || lower.endsWith(".mpg") || lower.endsWith(".ogv");
-        long maxSize = isVideo ? VIDEO_FILE_LIMIT : REGULAR_FILE_LIMIT;
-        if (totalSize <= 0 || totalSize > maxSize) {
-            throw new ApiException(413, "Attachment is empty or exceeds limit (" + (maxSize / (1024 * 1024)) + " MB)");
+        if (totalSize <= 0) {
+            throw new ApiException(400, "Attachment is empty");
         }
         String uploadId = UUID.randomUUID().toString();
         byte[] buffer = new byte[CHUNK_BYTES];

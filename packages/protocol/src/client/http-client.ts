@@ -424,10 +424,13 @@ export class HostHttpClient {
   }
 
   // Agents & Groups
-  async listAgents(options?: RequestOptions): Promise<AgentSummary[]> {
+  async listAgents(
+    options?: RequestOptions & { viewAsUserId?: string },
+  ): Promise<AgentSummary[]> {
+    const viewAsUserId = options?.viewAsUserId;
     const raw = await this.request('POST', '/api/listAgents', {
       ...options,
-      body: {},
+      body: viewAsUserId ? { viewAsUserId } : {},
       schema: z.union([
         z.array(AgentSummarySchema),
         z.object({ agents: z.array(AgentSummarySchema) }),
@@ -436,11 +439,30 @@ export class HostHttpClient {
     return Array.isArray(raw) ? raw : raw.agents;
   }
 
-  getAgent(id: string, options?: RequestOptions): Promise<AgentSummary> {
+  getAgent(
+    id: string,
+    options?: RequestOptions & { viewAsUserId?: string },
+  ): Promise<AgentSummary> {
+    const viewAsUserId = options?.viewAsUserId;
     return this.request('POST', '/api/getAgent', {
       ...options,
-      body: { id },
+      body: { id, ...(viewAsUserId ? { viewAsUserId } : {}) },
       schema: AgentSummarySchema,
+    });
+  }
+
+  listAdminTenants(options?: RequestOptions): Promise<{
+    ok: boolean;
+    tenants: Array<{
+      id: string;
+      username: string;
+      displayName: string;
+      role: 'admin' | 'member';
+      botCount: number;
+    }>;
+  }> {
+    return this.request('GET', '/local/admin/tenants', {
+      ...options,
     });
   }
 
@@ -583,7 +605,7 @@ export class HostHttpClient {
   }
 
   getAgentTranscriptTail(
-    body: TranscriptWindowRequest,
+    body: TranscriptWindowRequest & { viewAsUserId?: string },
     options?: RequestOptions,
   ): Promise<TranscriptWindowResponse> {
     return this.request('POST', '/api/getAgentTranscriptTail', {
@@ -594,7 +616,7 @@ export class HostHttpClient {
   }
 
   getAgentTranscriptWindow(
-    body: TranscriptWindowRequest,
+    body: TranscriptWindowRequest & { viewAsUserId?: string },
     options?: RequestOptions,
   ): Promise<TranscriptWindowResponse> {
     return this.request('POST', '/api/getAgentTranscriptWindow', {

@@ -867,10 +867,8 @@ public actor RokBotHTTPClient {
     }
 
     public static func validateUploadSize(filename: String, byteCount: Int) throws {
-        let ext = URL(fileURLWithPath: filename).pathExtension.lowercased()
-        let limit = videoExtensions.contains(ext) ? maxVideoUploadBytes : maxStandardUploadBytes
-        if byteCount > limit {
-            throw RokBotError.fileTooLarge(L10n.t("文件超过上传大小限制", "File exceeds upload limit"))
+        if byteCount < 0 {
+            throw RokBotError.invalidResponse("Invalid attachment size")
         }
     }
 
@@ -1485,8 +1483,7 @@ public actor RokBotHTTPClient {
             }
         }
         let rev = raw["reload"]?["revision"]?.string ?? "0"
-        let isMember = raw["scope"]?.string?.lowercased() == "member"
-        let canEdit = (raw["canConfigureModel"]?.bool ?? false) || isMember
+        let canEdit = raw["canConfigureModel"]?.bool ?? false
         return ModelSummaryResponse(
             ok: raw["ok"]?.bool ?? true,
             revision: rev,

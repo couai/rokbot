@@ -3,7 +3,8 @@ import https from 'node:https';
 import net from 'node:net';
 import type { Duplex } from 'node:stream';
 import type { BoxManager } from '../box/client.js';
-import { cookie, parseCookies, resolveAllowedCorsOrigin } from '../util/http.js';
+import type { HostDatabase } from '../storage/db.js';
+import { cookie, isHttpsRequest, parseCookies, resolveAllowedCorsOrigin } from '../util/http.js';
 import { bridgeWebSocketRfbAuth } from './rfb-ws-auth.js';
 
 const VNC_SAFE_CHARS_RE = /^[a-zA-Z0-9_.@/-]+$/;
@@ -974,10 +975,34 @@ const VNC_EMBED_SCRIPT = `<script id="rokbot-vnc-embed-bridge">
     return bridges;
   }
 
+  function resolveParentTargetOrigin() {
+    try {
+      var ref = document.referrer || '';
+      if (/^https?:\\/\\//i.test(ref)) {
+        return new URL(ref).origin;
+      }
+    } catch (_e) {}
+    return window.location.origin;
+  }
+
+  function isTrustedParentMessageEvent(e) {
+    if (!e) return false;
+    if (window.parent && window.parent !== window && e.source && e.source !== window.parent) {
+      return false;
+    }
+    var origin = typeof e.origin === 'string' ? e.origin : '';
+    if (!origin) return true;
+    if (origin === window.location.origin) return true;
+    if (/^https?:\\/\\//i.test(origin)) {
+      return origin === resolveParentTargetOrigin();
+    }
+    return false;
+  }
+
   function postBridgeEvent(msg, androidMethod) {
     try {
       if (window.parent && window.parent !== window) {
-        window.parent.postMessage(msg, '*');
+        window.parent.postMessage(msg, resolveParentTargetOrigin());
       }
     } catch (_e) {}
     try {
@@ -1021,7 +1046,7 @@ const VNC_EMBED_SCRIPT = `<script id="rokbot-vnc-embed-bridge">
     var state = buildFullState();
     try {
       if (window.parent && window.parent !== window) {
-        window.parent.postMessage(state, '*');
+        window.parent.postMessage(state, resolveParentTargetOrigin());
       }
     } catch (_e) {}
     try {
@@ -2292,6 +2317,7 @@ const VNC_EMBED_SCRIPT = `<script id="rokbot-vnc-embed-bridge">
   };
 
   window.addEventListener('message', function (e) {
+    if (!isTrustedParentMessageEvent(e)) return;
     var data = e && e.data;
     if (typeof data === 'string') {
       try { data = JSON.parse(data); } catch (_e) { return; }
@@ -2545,7 +2571,17 @@ export function parseVncPath(rawPathname: string): { slot: 'desktop' | 'fork'; a
 }
 
 export class VncProxy {
-  constructor(private readonly boxManager: BoxManager) {}
+  constructor(
+    private readonly boxManager: BoxManager,
+    private readonly db?: HostDatabase,
+  ) {}
+
+  private isTicketAdmin(userId?: string): boolean {
+    if (!userId) return false;
+    const db = this.db ?? (this.boxManager as unknown as { db?: HostDatabase }).db;
+    if (!db || typeof db.getUserById !== 'function') return false;
+    return db.getUserById(userId)?.role === 'admin';
+  }
 
   async handleHttp(req: IncomingMessage, res: ServerResponse, url: URL): Promise<boolean> {
     const parsed = parseVncPath(url.pathname);
@@ -2590,6 +2626,11 @@ export class VncProxy {
     }
 
     const vncTarget = this.boxManager.getVncTargetForTicket(valid);
+    if (vncTarget.isHost && !this.isTicketAdmin(valid.userId)) {
+      res.writeHead(403, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify({ error: 'admin permission required for host VNC' }));
+      return true;
+    }
     if (vncTarget.isDisabled) {
       const htmlBuf = Buffer.from(
         `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>RokBot — No-Box Mode</title><style>body{margin:0;background:#111318;color:#e5e7eb;font:14px/1.5 system-ui,sans-serif;display:grid;place-items:center;height:100vh}.card{padding:24px 28px;border:1px solid #2a2f3a;border-radius:14px;background:#1a1e26;max-width:460px;text-align:center}code{background:#0f1217;padding:2px 6px;border-radius:6px}</style></head><body><div class="card"><h2>No-Box Mode</h2><p>Cloud Computer (Box) is disabled for this Bot or user (<code>mode=none</code>).</p></div></body></html>`,
@@ -2631,6 +2672,7 @@ export class VncProxy {
             path: `/vnc/${parsed.slot}/`,
             maxAgeSec: 600,
             sameSite: 'Strict',
+            secure: isHttpsRequest(req),
           });
         }
         res.writeHead(upstream.status, headers);
@@ -2672,6 +2714,7 @@ code{background:#0f1217;padding:2px 6px;border-radius:6px}</style></head>
           path: `/vnc/${parsed.slot}/`,
           maxAgeSec: 600,
           sameSite: 'Strict',
+          secure: isHttpsRequest(req),
         });
       }
       res.writeHead(200, headers);
@@ -2716,13 +2759,18 @@ code{background:#0f1217;padding:2px 6px;border-radius:6px}</style></head>
         return [];
       }
     })();
-    if (originHeader && originHeader !== 'null' && !resolveAllowedCorsOrigin(req, extraCors)) {
+    if (originHeader && !resolveAllowedCorsOrigin(req, extraCors)) {
       socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
       socket.destroy();
       return;
     }
 
     const vncTarget = this.boxManager.getVncTargetForTicket(valid);
+    if (vncTarget.isHost && !this.isTicketAdmin(valid.userId)) {
+      socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
     if (vncTarget.isDisabled || !vncTarget.origin) {
       socket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n');
       socket.destroy();

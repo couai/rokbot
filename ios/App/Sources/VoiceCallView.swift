@@ -113,16 +113,18 @@ private final class VoiceLiveSpeechPlayer: NSObject, ObservableObject, AVAudioPl
     }
 
     nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        let playerID = ObjectIdentifier(player)
         Task { @MainActor [weak self] in
-            guard let self, self.player === player else { return }
+            guard let self, let currentPlayer = self.player, ObjectIdentifier(currentPlayer) == playerID else { return }
             self.player = nil
             self.isPlaying = false
         }
     }
 
     nonisolated func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: (any Error)?) {
+        let playerID = ObjectIdentifier(player)
         Task { @MainActor [weak self] in
-            guard let self, self.player === player else { return }
+            guard let self, let currentPlayer = self.player, ObjectIdentifier(currentPlayer) == playerID else { return }
             self.player = nil
             self.isPlaying = false
         }
@@ -2198,8 +2200,9 @@ private final class VoiceReplayController: NSObject, ObservableObject, AVAudioPl
     }
 
     nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        let playerID = ObjectIdentifier(player)
         Task { @MainActor [weak self] in
-            guard let self, self.player === player else { return }
+            guard let self, let currentPlayer = self.player, ObjectIdentifier(currentPlayer) == playerID else { return }
             let finishedIdx = self.activeTurnIdx
             self.player = nil
             if self.playingFullCall,
@@ -2232,8 +2235,9 @@ private final class VoiceReplayController: NSObject, ObservableObject, AVAudioPl
     }
 
     nonisolated func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: (any Error)?) {
+        let playerID = ObjectIdentifier(player)
         Task { @MainActor [weak self] in
-            guard let self, self.player === player else { return }
+            guard let self, let currentPlayer = self.player, ObjectIdentifier(currentPlayer) == playerID else { return }
             self.errorTurnIdx = self.activeTurnIdx
             self.stop(resetFullCall: true)
             RokBotHaptics.reject()

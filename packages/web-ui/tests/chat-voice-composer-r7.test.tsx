@@ -870,12 +870,16 @@ describe('Round 15 Web & Desktop Composer Cleanup, Header Phone, Phone-Call Moda
     (globalThis as unknown as { WebSocket: unknown }).WebSocket = origWs;
   });
 
-  it('renders MarkdownContent thinking accordion, task checkboxes, blockquotes, math, tables, and code copy feedback', async () => {
+  it('suppresses MarkdownContent thinking blocks while preserving fenced code, task checkboxes, blockquotes, math, tables, and code copy feedback', async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     Object.assign(navigator, { clipboard: { writeText } });
 
     const md = [
       '<think>Analyzing dependencies step by step</think>',
+      '',
+      '```xml',
+      '<think>keep inside fence</think>',
+      '```',
       '',
       '> Key takeaway note',
       '',
@@ -895,12 +899,11 @@ describe('Round 15 Web & Desktop Composer Cleanup, Header Phone, Phone-Call Moda
 
     render(<MarkdownContent content={md} />);
 
-    // Collapsible Thinking accordion
-    const thinking = screen.getByTestId('markdown-thinking-accordion');
-    expect(thinking).toBeInTheDocument();
+    // Thinking blocks are completely suppressed from visible chat bubbles
+    expect(screen.queryByTestId('markdown-thinking-accordion')).not.toBeInTheDocument();
     expect(screen.queryByText('Analyzing dependencies step by step')).not.toBeInTheDocument();
-    await userEvent.click(thinking.querySelector('button')!);
-    expect(screen.getByText('Analyzing dependencies step by step')).toBeInTheDocument();
+    // Fenced code examples containing <think> are preserved
+    expect(screen.getByText('<think>keep inside fence</think>')).toBeInTheDocument();
 
     // Task checkboxes
     const checkboxes = screen.getAllByTestId('markdown-task-checkbox');
@@ -910,11 +913,13 @@ describe('Round 15 Web & Desktop Composer Cleanup, Header Phone, Phone-Call Moda
 
     // Table, math & code block copy feedback
     expect(screen.getByTestId('markdown-table-card')).toBeInTheDocument();
-    expect(screen.getByTestId('markdown-code-block')).toBeInTheDocument();
-    await userEvent.click(screen.getByTestId('markdown-code-copy-btn'));
+    const codeBlocks = screen.getAllByTestId('markdown-code-block');
+    expect(codeBlocks).toHaveLength(2);
+    const copyButtons = screen.getAllByTestId('markdown-code-copy-btn');
+    await userEvent.click(copyButtons[1]!);
     expect(writeText).toHaveBeenCalledWith('const ok = true;');
     await waitFor(() =>
-      expect(screen.getByTestId('markdown-code-copy-btn')).toHaveTextContent('Copied'),
+      expect(screen.getAllByTestId('markdown-code-copy-btn')[1]).toHaveTextContent('Copied'),
     );
   });
 

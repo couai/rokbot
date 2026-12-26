@@ -180,6 +180,9 @@ export const AgentSummarySchema = z.object({
     (v) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []),
     z.array(z.string()),
   ),
+  ownerUserId: z.preprocess((v) => (typeof v === 'string' && v ? v : undefined), z.string().optional()),
+  ownerUsername: z.preprocess((v) => (typeof v === 'string' && v ? v : undefined), z.string().optional()),
+  ownerDisplayName: z.preprocess((v) => (typeof v === 'string' && v ? v : undefined), z.string().optional()),
 }).passthrough();
 export type AgentSummary = z.infer<typeof AgentSummarySchema>;
 
@@ -227,6 +230,9 @@ export function parseTolerantAgentSummary(raw: unknown): AgentSummary | null {
     ...(typeof rec.notifyOnUpdatesEnabled === 'boolean' ? { notifyOnUpdatesEnabled: rec.notifyOnUpdatesEnabled } : {}),
     ...(typeof rec.isGroup === 'boolean' ? { isGroup: rec.isGroup } : {}),
     ...(typeof rec.isMain === 'boolean' ? { isMain: rec.isMain } : {}),
+    ...(typeof rec.ownerUserId === 'string' ? { ownerUserId: rec.ownerUserId } : {}),
+    ...(typeof rec.ownerUsername === 'string' ? { ownerUsername: rec.ownerUsername } : {}),
+    ...(typeof rec.ownerDisplayName === 'string' ? { ownerDisplayName: rec.ownerDisplayName } : {}),
     memberIds: rec.memberIds,
   };
   const recovered = AgentSummarySchema.safeParse(fallbackObj);
@@ -271,6 +277,7 @@ export const HostSettingsSchema = z.object({
   computerUseModel: z.record(z.string(), z.unknown()).optional(),
   autoReviewInstructions: AutoReviewInstructionsSchema.optional(),
   localToolPermission: LocalToolPermissionSchema.optional(),
+  highRiskCommandApprovalEnabled: z.boolean().optional(),
   webauthnProxyEnabled: z.boolean().optional(),
   pinnedAgentIds: z.array(z.string()).optional(),
   sidebarSections: z.array(SidebarSectionSchema).optional(),

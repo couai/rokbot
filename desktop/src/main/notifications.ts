@@ -36,6 +36,8 @@ interface AgentObservedState {
   isRunning: boolean;
   awaitingInput: boolean;
   lastActivityAtMs: number;
+  lastMessageId: string | null;
+  lastMessageAtMs: number | null;
   isHiddenFromSidebar: boolean;
   notificationsEnabled: boolean;
 }
@@ -269,6 +271,8 @@ export class NotificationDecider {
           isRunning: false,
           awaitingInput: false,
           lastActivityAtMs: 0,
+          lastMessageId: null,
+          lastMessageAtMs: null,
           isHiddenFromSidebar: false,
           notificationsEnabled: true,
         });
@@ -559,6 +563,12 @@ export class NotificationDecider {
               ? ag.lastViewedAtMs
               : 0;
         const hasUnread = Boolean(ag.hasUnread) || Number(ag.unreadCount ?? 0) > 0;
+        const hasMsgMeta = 'lastMessageId' in ag || 'lastMessageAt' in ag;
+        const lastMessageId = typeof ag.lastMessageId === 'string' && ag.lastMessageId ? ag.lastMessageId : null;
+        const lastMessageAtMs =
+          typeof ag.lastMessageAt === 'number' && Number.isFinite(ag.lastMessageAt) ? ag.lastMessageAt : null;
+        const lastMessagePreviewSource =
+          typeof ag.lastMessagePreviewSource === 'string' ? ag.lastMessagePreviewSource : null;
         const isHiddenFromSidebar = Boolean(ag.isHiddenFromSidebar);
         const notificationsEnabled = ag.notificationsEnabled !== false;
         const readAtLatestActivity = !hasUnread && lastViewedAtMs >= lastActivityAtMs && lastActivityAtMs > 0;
@@ -569,6 +579,8 @@ export class NotificationDecider {
           isRunning,
           awaitingInput,
           lastActivityAtMs,
+          lastMessageId,
+          lastMessageAtMs,
           isHiddenFromSidebar,
           notificationsEnabled,
         });
@@ -599,6 +611,15 @@ export class NotificationDecider {
 
         // Detect run completion (`isRunning: true -> false`)
         if (prev && prev.isRunning && !isRunning) {
+          const unchangedMessage =
+            hasMsgMeta &&
+            !hasUnread &&
+            lastMessageId === prev.lastMessageId &&
+            (lastMessageAtMs ?? 0) <= (prev.lastMessageAtMs ?? 0);
+          const userOnlyTail = lastMessagePreviewSource === 'user' && !hasUnread;
+          if (unchangedMessage || userOnlyTail) {
+            continue;
+          }
           const preview =
             typeof ag.lastMessagePreview === 'string' && ag.lastMessagePreview.trim()
               ? ag.lastMessagePreview.trim()

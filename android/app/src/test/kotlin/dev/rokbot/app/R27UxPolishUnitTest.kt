@@ -15,8 +15,17 @@ import dev.rokbot.app.ui.chat.VoiceCallSessionController
 import dev.rokbot.app.ui.chat.formatVoiceCallReceiptLabel
 import dev.rokbot.app.ui.chat.humanizeApprovalTitle
 import dev.rokbot.app.ui.chat.shouldShowApprovalExpandLink
+import dev.rokbot.app.ui.components.BlockModalSheetBottomBounceNestedScroll
 import dev.rokbot.app.ui.home.computeHomeElasticOverscrollPx
 import dev.rokbot.app.ui.home.computeHomeElasticStretchScale
+import dev.rokbot.app.ui.home.filterAgentsByUnreadMode
+import dev.rokbot.app.ui.settings.canManageHighRiskCommandApproval
+import dev.rokbot.app.data.model.HostSettings
+import dev.rokbot.app.data.remote.HostEventDecoder
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.unit.Velocity
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -292,5 +301,97 @@ class R27UxPolishUnitTest {
         )
         assertEquals(HomeGroupKey.READ, TranscriptNormalizer.classifyGroup(userLastBySource))
         assertFalse(TranscriptNormalizer.shouldShowUnreadDot(userLastBySource))
+    }
+
+    @Test
+    fun badgeCountsAndUnreadFilter_excludeRunningHiddenAndCurrentAgents() {
+        val currentUnread = AgentSummary(id = "cur", name = "Current", hasUnread = true, unreadCount = 2)
+        val hiddenUnread = AgentSummary(id = "hid", name = "Hidden", isHiddenFromSidebar = true, hasUnread = true, unreadCount = 1)
+        val runningUnread = AgentSummary(id = "run", name = "Running", isRunning = true, hasUnread = true, unreadCount = 3)
+        val idleUnread = AgentSummary(id = "unr", name = "Unread", hasUnread = true, unreadCount = 1)
+        val pendingUnread = AgentSummary(
+            id = "pen",
+            name = "Pending",
+            hasUnread = true,
+            unreadCount = 1,
+            pendingAction = dev.rokbot.app.data.model.PendingAction(kind = "question", since = 100L)
+        )
+        val list = listOf(currentUnread, hiddenUnread, runningUnread, idleUnread, pendingUnread)
+
+        // Excludes current, hidden, and running; includes idle UNREAD and PENDING
+        assertEquals(2, TranscriptNormalizer.countOtherUnreadAgents(list, "cur"))
+        assertEquals(
+            listOf("cur", "hid", "unr", "pen"),
+            filterAgentsByUnreadMode(list, "unread").map { it.id }
+        )
+    }
+
+    @Test
+    fun backgroundTranscriptUnreadFilter_ignoresFromAgentAndRunningAgentEntries() {
+        val fromAgentMsg = TranscriptEntry(
+            kind = "message",
+            id = "from-bot-1",
+            role = "assistant",
+            content = "ping from peer",
+            fromAgent = buildJsonObject { put("id", "bot-1") },
+            timestampMs = 2_000L
+        )
+        assertFalse(isUnreadTriggeringTranscriptEntry(fromAgentMsg))
+
+        val sendMessage = TranscriptEntry(
+            kind = "send-message",
+            id = "sm-midturn",
+            message = buildJsonObject { put("type", "text"); put("content", "working...") },
+            timestampMs = 2_000L
+        )
+        val runningAgent = AgentSummary(id = "bot-r", name = "Running Bot", isRunning = true, lastViewedAt = 1_000L)
+        val composingAgent = AgentSummary(id = "bot-c", name = "Composing Bot", isComposingMessage = true, lastViewedAt = 1_000L)
+        assertFalse(shouldMarkBackgroundTranscriptEntryUnread(sendMessage, emptySet(), runningAgent, 0L))
+        assertFalse(shouldMarkBackgroundTranscriptEntryUnread(sendMessage, emptySet(), composingAgent, 0L))
+    }
+
+    @Test
+    fun blockModalSheetBottomBounce_consumesOnlyUpwardPostScrollAndPostFling() = runTest {
+        val conn = BlockModalSheetBottomBounceNestedScroll
+        assertEquals(
+            Offset(0f, -120f),
+            conn.onPostScroll(Offset.Zero, Offset(0f, -120f), NestedScrollSource.UserInput)
+        )
+        assertEquals(
+            Offset.Zero,
+            conn.onPostScroll(Offset.Zero, Offset(0f, 120f), NestedScrollSource.UserInput)
+        )
+        assertEquals(
+            Velocity(0f, -3500f),
+            conn.onPostFling(Velocity.Zero, Velocity(0f, -3500f))
+        )
+        assertEquals(
+            Velocity.Zero,
+            conn.onPostFling(Velocity.Zero, Velocity(0f, 3500f))
+        )
+        assertEquals(
+            Offset.Zero,
+            conn.onPreScroll(Offset(0f, -120f), NestedScrollSource.UserInput)
+        )
+        assertEquals(
+            Velocity.Zero,
+            conn.onPreFling(Velocity(0f, -3500f))
+        )
+    }
+
+    @Test
+    fun highRiskCommandApproval_isStrictlyAdminOnlyAndDefaultsToTrue() {
+        assertTrue(canManageHighRiskCommandApproval("admin"))
+        assertTrue(canManageHighRiskCommandApproval("ADMIN"))
+        assertFalse(canManageHighRiskCommandApproval("member"))
+        assertFalse(canManageHighRiskCommandApproval(""))
+
+        val defaultDecoded = HostEventDecoder.json.decodeFromString<HostSettings>("{}")
+        assertTrue(defaultDecoded.highRiskCommandApprovalEnabled)
+
+        val disabledDecoded = HostEventDecoder.json.decodeFromString<HostSettings>(
+            """{"highRiskCommandApprovalEnabled":false}"""
+        )
+        assertFalse(disabledDecoded.highRiskCommandApprovalEnabled)
     }
 }

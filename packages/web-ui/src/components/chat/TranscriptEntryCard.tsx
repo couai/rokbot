@@ -3546,11 +3546,11 @@ const TranscriptEntryCardInner: React.FC<EntryCardProps> = ({
         open={fullscreenReaderOpen}
         onClose={() => setFullscreenReaderOpen(false)}
         title={senderLabel || (isUser ? bi('我的消息', 'My message', lang) : currentAgentName || 'RokBot')}
-        maxWidthClass="max-w-3xl"
+        maxWidthClass="w-full sm:max-w-[min(92vw,1160px)]"
         testId="message-fullscreen-modal"
       >
         <div className="p-5 space-y-4">
-          <div className="max-h-[68vh] overflow-y-auto select-text">
+          <div className="max-h-[calc(92vh-156px)] overflow-y-auto select-text">
             {isUser ? (
               <div className="text-[17px] leading-[26px] whitespace-pre-wrap break-words">
                 <UserTextWithMentions text={textContent} highlightQuery={highlightQuery} />

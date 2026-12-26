@@ -1,13 +1,14 @@
 import path from 'node:path';
 import type { BoxClientLike } from '../box/client.js';
+import { assertSafeEndpointUrlSync } from '../util/ssrf.js';
 
 export type BoxBrowserAction = 'navigate' | 'snapshot' | 'act' | 'eval' | 'tabs' | 'console';
 
 const ALLOWED_NAV_PROTOCOLS = new Set(['http:', 'https:', 'about:']);
 const ALLOWED_UPLOAD_ROOTS = ['/workspace/', '/home/box/'];
 
-/** Validate a URL passed to `box_browser_navigate` / `box_browser_tabs` (rejects `file://`, `javascript:`, etc.). */
-export function validateBrowserUrl(rawUrl: string): string {
+/** Validate a URL passed to `box_browser_navigate` / `box_browser_tabs` (rejects `file://`, `javascript:`, private/metadata IPs unless opted in). */
+export function validateBrowserUrl(rawUrl: string, opts?: { allowLocalhost?: boolean }): string {
   const trimmed = rawUrl.trim();
   if (!trimmed) throw new Error('url is required');
   if (trimmed === 'about:blank') return 'about:blank';
@@ -19,6 +20,9 @@ export function validateBrowserUrl(rawUrl: string): string {
   }
   if (!ALLOWED_NAV_PROTOCOLS.has(parsed.protocol.toLowerCase())) {
     throw new Error(`Blocked browser URL protocol: ${parsed.protocol} (only http/https/about:blank allowed)`);
+  }
+  if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+    assertSafeEndpointUrlSync(trimmed, Boolean(opts?.allowLocalhost));
   }
   return parsed.toString();
 }
@@ -45,6 +49,7 @@ const PYTHON_CDP_DRIVER = String.raw`
 import base64
 import json
 import os
+import re
 import socket
 import struct
 import subprocess
@@ -67,7 +72,12 @@ def _parse_display_num():
 DISP_NUM = _parse_display_num()
 CDP_PORT = int(os.environ.get("CHROMIUM_CDP_PORT") or (9221 + DISP_NUM))
 CDP_HTTP = f"http://127.0.0.1:{CDP_PORT}"
-PROFILE_DIR = f"/home/box/.config/chromium-box/disp-{DISP_NUM}"
+_OWNER_SEG = re.sub(r"[^a-zA-Z0-9_-]", "_", str(os.environ.get("ROKBOT_BOX_USER_ID") or ""))[:48].strip("_")
+PROFILE_DIR = (
+    f"/home/box/.config/chromium-box/u_{_OWNER_SEG}-disp-{DISP_NUM}"
+    if _OWNER_SEG
+    else f"/home/box/.config/chromium-box/disp-{DISP_NUM}"
+)
 ACTIVE_TAB_FILE = f"/tmp/rokbot-browser-active-tab-{DISP_NUM}"
 STEALTH_STATE_PATH = "/run/boxd/stealth-state.json"
 
@@ -130,6 +140,7 @@ def ensure_browser():
     env = os.environ.copy()
     env.setdefault("DISPLAY", f":{DISP_NUM}")
     env["CHROMIUM_CDP_PORT"] = str(CDP_PORT)
+    env["CHROMIUM_USER_DATA_DIR"] = PROFILE_DIR
     os.makedirs(PROFILE_DIR, exist_ok=True)
     log_f = open(f"/tmp/chromium-cdp-{DISP_NUM}.log", "ab")
     subprocess.Popen(
@@ -748,6 +759,7 @@ export async function runBoxBrowserAction(
   boxClient: BoxClientLike,
   op: BoxBrowserAction,
   args: Record<string, unknown>,
+  opts?: { ownerUserId?: string },
 ): Promise<{ output: unknown; isError?: boolean }> {
   const sanitizedArgs: Record<string, unknown> = { ...args };
   if (op === 'navigate') {
@@ -765,7 +777,11 @@ export async function runBoxBrowserAction(
   }
   const encodedPayload = Buffer.from(JSON.stringify({ op, args: sanitizedArgs }), 'utf8').toString('base64');
   const encodedScript = Buffer.from(PYTHON_CDP_DRIVER, 'utf8').toString('base64');
-  const cmd = `python3 -c "import base64,sys; exec(base64.b64decode('${encodedScript}').decode('utf-8'))" "${encodedPayload}"`;
+  const safeOwner = opts?.ownerUserId
+    ? opts.ownerUserId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 48).replace(/^_+|_+$/g, '')
+    : '';
+  const ownerPrefix = safeOwner ? `ROKBOT_BOX_USER_ID="${safeOwner}" ` : '';
+  const cmd = `${ownerPrefix}python3 -c "import base64,sys; exec(base64.b64decode('${encodedScript}').decode('utf-8'))" "${encodedPayload}"`;
 
   const res = await boxClient.exec({ cmd, timeoutMs: 30_000, maxOutputBytes: 128 * 1024 });
   const rawOut = (res.stdout || '').trim();

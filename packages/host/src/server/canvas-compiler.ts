@@ -236,9 +236,10 @@ export async function compileCanvasTsx(source: string, title = 'Interactive Canv
     stdin: {
       contents: `${injectedPrelude}${source}`,
       loader: 'tsx',
-      resolveDir: process.cwd(),
+      resolveDir: '/__rokbot_virtual_canvas__',
       sourcefile: 'App.canvas.tsx',
     },
+    nodePaths: [],
     bundle: true,
     write: false,
     format: 'iife',
@@ -255,6 +256,13 @@ export async function compileCanvasTsx(source: string, title = 'Interactive Canv
           build.onResolve({ filter: /^(rokbot\/canvas|react|react-dom)$/ }, (args) => ({
             path: args.path,
             namespace: 'rokbot-canvas-sdk',
+          }));
+          build.onResolve({ filter: /.*/ }, (args) => ({
+            errors: [
+              {
+                text: `Forbidden import in canvas source: ${args.path}`,
+              },
+            ],
           }));
           build.onLoad({ filter: /.*/, namespace: 'rokbot-canvas-sdk' }, (args) => {
             if (args.path === 'rokbot/canvas') {

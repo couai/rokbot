@@ -10,7 +10,7 @@ services:
     environment:
       BOXD_TOKEN: ${BOXD_TOKEN:-rokbot-native-mbp-box-token-2026-0123456789abcdef}
       BOXD_SCREEN_GEOMETRY: ${BOXD_SCREEN_GEOMETRY:-1280x800}
-      BOXD_FS_ROOTS: /home/box:/workspace:/tmp:/data/agents:/data/user-memory
+      BOXD_FS_ROOTS: /home/box:/workspace:/tmp
       BOXD_FORK_MAX: ${BOXD_FORK_MAX:-8}
       TZ: ${TZ:-Asia/Shanghai}
     ports:
@@ -22,7 +22,6 @@ services:
     volumes:
       - box-workspace:/workspace
       - box-home:/home/box
-      - host-data:/data:ro
     shm_size: "1gb"
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:1337/health >/dev/null || exit 1"]
@@ -64,7 +63,7 @@ services:
       ROKBOT_TTS_URL: ${ROKBOT_TTS_URL:-http://host.docker.internal:5050/v1/audio/speech}
       ROKBOT_TTS_API_KEY: ${ROKBOT_TTS_API_KEY:-}
       ROKBOT_AGY_REMOTE_URL: ${ROKBOT_AGY_REMOTE_URL:-}
-      ROKBOT_HOST_MEMORY_MOUNTS: "1"
+      ROKBOT_HOST_MEMORY_MOUNTS: "0"
       ROKBOT_BOX_CONTAINER: ${ROKBOT_BOX_CONTAINER:-rokbot-box}
       ROKBOT_BOX_UPSTREAM_IMAGE: ${ROKBOT_BOX_UPSTREAM_IMAGE:-ghcr.io/hongfaqiu/rokbot-box:latest}
       ROKBOT_TAILCAT_EXTERNAL_DIR: ${ROKBOT_TAILCAT_EXTERNAL_DIR:-}

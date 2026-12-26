@@ -283,7 +283,7 @@ export class BrowserTransport implements RokBotTransport {
       token: paired.token,
       label: paired.user?.displayName || hostname,
       user: paired.user ?? null,
-      adminTrusted: Boolean(params.password) || paired.user?.role === 'admin',
+      adminTrusted: paired.user?.role === 'admin',
       pairedAt: Date.now(),
     };
 

@@ -29,20 +29,50 @@ interface UsageRow {
   createdAtMs: number;
 }
 
-function formatInTz(ms: number, tz: string, mode: 'date' | 'hour'): string {
+const FORMATTER_CACHE_LIMIT = 128;
+const formatterCache = new Map<string, Intl.DateTimeFormat | null>();
+
+function getFormatter(tz: string, mode: 'date' | 'hour'): Intl.DateTimeFormat | null {
+  const key = `${tz}\0${mode}`;
+  if (formatterCache.has(key)) {
+    return formatterCache.get(key) ?? null;
+  }
+  let fmt: Intl.DateTimeFormat | null = null;
   try {
-    const fmt = new Intl.DateTimeFormat('en-CA', {
+    fmt = new Intl.DateTimeFormat('en-CA', {
       timeZone: tz,
       year: 'numeric',
       month: '2-digit',
       day: '2-digit',
       ...(mode === 'hour' ? { hour: '2-digit', hour12: false } : {}),
     });
-    const parts = fmt.formatToParts(new Date(ms));
-    const map = Object.fromEntries(parts.map((p) => [p.type, p.value]));
-    const date = `${map.year}-${map.month}-${map.day}`;
+  } catch {
+    fmt = null;
+  }
+  if (formatterCache.size >= FORMATTER_CACHE_LIMIT) {
+    formatterCache.clear();
+  }
+  formatterCache.set(key, fmt);
+  return fmt;
+}
+
+function formatInTz(ms: number, tz: string, mode: 'date' | 'hour'): string {
+  try {
+    const fmt = getFormatter(tz, mode);
+    if (!fmt) throw new RangeError(`Invalid time zone: ${tz}`);
+    let year = '';
+    let month = '';
+    let day = '';
+    let hour = '';
+    for (const part of fmt.formatToParts(new Date(ms))) {
+      if (part.type === 'year') year = part.value;
+      else if (part.type === 'month') month = part.value;
+      else if (part.type === 'day') day = part.value;
+      else if (part.type === 'hour') hour = part.value;
+    }
+    const date = `${year}-${month}-${day}`;
     if (mode === 'date') return date;
-    const hr = map.hour === '24' ? '00' : map.hour ?? '00';
+    const hr = hour === '24' ? '00' : hour || '00';
     return `${date}T${hr}`;
   } catch {
     const iso = new Date(ms).toISOString();
@@ -78,7 +108,15 @@ function loadRows(
   const byId = new Map<string, UsageRow>();
   const priceLookup: UsagePriceResolver =
     resolvePrice ?? ((model, providerId) => resolveModelPricing(model, { dataDir: db.dataDir, providerId }));
-  const mapRow = (r: Record<string, unknown>): UsageRow => {
+  const priceCache = new Map<string, ModelPricingPerMillion | null | undefined>();
+  const cachedPriceLookup: UsagePriceResolver = (model, providerId, profileId) => {
+    const key = `${providerId ?? ''}\0${profileId ?? ''}\0${model}`;
+    if (priceCache.has(key)) return priceCache.get(key);
+    const pricing = priceLookup(model, providerId, profileId);
+    priceCache.set(key, pricing);
+    return pricing;
+  };
+  const mapRow = (r: Record<string, unknown>, resolvePricing: boolean): UsageRow => {
     const input = Number(r.input_tokens ?? 0);
     const output = Number(r.output_tokens ?? 0);
     const cached = Number(r.cached_tokens ?? r.cache_read_tokens ?? 0);
@@ -90,10 +128,12 @@ function loadRows(
     const costUsd =
       storedCost !== null && Number.isFinite(storedCost)
         ? storedCost
-        : computeUsageCostUsd(
-            { inputTokens: input, outputTokens: output, cachedTokens: cached, cacheWriteTokens: cacheWrite },
-            priceLookup(model, providerId, profileId),
-          );
+        : resolvePricing
+          ? computeUsageCostUsd(
+              { inputTokens: input, outputTokens: output, cachedTokens: cached, cacheWriteTokens: cacheWrite },
+              cachedPriceLookup(model, providerId, profileId),
+            )
+          : null;
     return {
       id: String(r.id),
       userId: String(r.user_id),
@@ -116,16 +156,51 @@ function loadRows(
     };
   };
 
-  for (const r of ledgerRows) {
-    const mapped = mapRow(r);
+  for (const r of eventRows) {
+    const mapped = mapRow(r, true);
     byId.set(mapped.id, mapped);
   }
-  for (const r of eventRows) {
-    const mapped = mapRow(r);
-    const prev = byId.get(mapped.id);
-    byId.set(mapped.id, prev ? { ...prev, ...mapped, costUsd: mapped.costUsd ?? prev.costUsd, ttftMs: mapped.ttftMs ?? prev.ttftMs, generationMs: mapped.generationMs ?? prev.generationMs } : mapped);
+
+  let hasLedgerOnly = false;
+  for (const r of ledgerRows) {
+    const id = String(r.id);
+    const existing = byId.get(id);
+    if (existing) {
+      if (existing.ttftMs === null && r.ttft_ms !== null && r.ttft_ms !== undefined) {
+        existing.ttftMs = Number(r.ttft_ms);
+      }
+      if (existing.generationMs === null && r.generation_ms !== null && r.generation_ms !== undefined) {
+        existing.generationMs = Number(r.generation_ms);
+      }
+      if (existing.costUsd === null) {
+        const ledgerInput = Number(r.input_tokens ?? 0);
+        const ledgerOutput = Number(r.output_tokens ?? 0);
+        const ledgerCached = Number(r.cached_tokens ?? r.cache_read_tokens ?? 0);
+        const ledgerCacheWrite = Number(r.cache_write_tokens ?? 0);
+        const ledgerCost = computeUsageCostUsd(
+          {
+            inputTokens: ledgerInput,
+            outputTokens: ledgerOutput,
+            cachedTokens: ledgerCached,
+            cacheWriteTokens: ledgerCacheWrite,
+          },
+          cachedPriceLookup(
+            String(r.model || 'unknown'),
+            String(r.provider_id),
+            String(r.profile_id),
+          ),
+        );
+        if (ledgerCost !== null) existing.costUsd = ledgerCost;
+      }
+      continue;
+    }
+    const mapped = mapRow(r, true);
+    byId.set(mapped.id, mapped);
+    hasLedgerOnly = true;
   }
-  return [...byId.values()].sort((a, b) => b.createdAtMs - a.createdAtMs);
+
+  const rows = [...byId.values()];
+  return hasLedgerOnly ? rows.sort((a, b) => b.createdAtMs - a.createdAtMs) : rows;
 }
 
 function summarizeCounts(rows: UsageRow[]) {
@@ -231,6 +306,16 @@ function buildModelsList(rows: UsageRow[]) {
     .sort((a, b) => b.total - a.total);
 }
 
+function buildBucketModelTotals(rows: UsageRow[]): Array<{ model: string; total: number }> {
+  const byModel = new Map<string, number>();
+  for (const r of rows) {
+    byModel.set(r.model, (byModel.get(r.model) ?? 0) + r.input + r.output);
+  }
+  return [...byModel.entries()]
+    .map(([model, total]) => ({ model, total }))
+    .sort((a, b) => b.total - a.total);
+}
+
 function buildPeriodBlock(id: 'today' | '7d' | '30d', allRows: UsageRow[], tz: string, nowMs: number) {
   const days = id === 'today' ? 1 : id === '7d' ? 7 : 30;
   const unit = id === 'today' ? 'hour' : 'day';
@@ -238,28 +323,33 @@ function buildPeriodBlock(id: 'today' | '7d' | '30d', allRows: UsageRow[], tz: s
   const fromStr = id === 'today' ? todayStr : formatInTz(nowMs - (days - 1) * 86_400_000, tz, 'date');
   const sinceMs = id === 'today' ? nowMs - 24 * 3600_000 : nowMs - days * 86_400_000;
 
-  const rows = allRows.filter((r) => {
-    if (r.createdAtMs < sinceMs) return false;
-    if (id === 'today') return formatInTz(r.createdAtMs, tz, 'date') === todayStr;
-    return true;
-  });
-
   const bucketMap = new Map<string, UsageRow[]>();
+  let rows: UsageRow[];
   if (unit === 'hour') {
     for (let h = 0; h < 24; h++) {
       bucketMap.set(`${todayStr}T${String(h).padStart(2, '0')}`, []);
     }
+    rows = [];
+    for (const r of allRows) {
+      if (r.createdAtMs < sinceMs) continue;
+      const key = formatInTz(r.createdAtMs, tz, 'hour');
+      if (key.slice(0, 10) !== todayStr) continue;
+      rows.push(r);
+      const arr = bucketMap.get(key) ?? [];
+      arr.push(r);
+      bucketMap.set(key, arr);
+    }
   } else {
+    rows = allRows.filter((r) => r.createdAtMs >= sinceMs);
     for (let d = days - 1; d >= 0; d--) {
       bucketMap.set(formatInTz(nowMs - d * 86_400_000, tz, 'date'), []);
     }
-  }
-
-  for (const r of rows) {
-    const key = formatInTz(r.createdAtMs, tz, unit === 'hour' ? 'hour' : 'date');
-    const arr = bucketMap.get(key) ?? [];
-    arr.push(r);
-    bucketMap.set(key, arr);
+    for (const r of rows) {
+      const key = formatInTz(r.createdAtMs, tz, 'date');
+      const arr = bucketMap.get(key) ?? [];
+      arr.push(r);
+      bucketMap.set(key, arr);
+    }
   }
 
   const buckets = [...bucketMap.entries()]
@@ -290,9 +380,11 @@ export function buildUsageOverview(
   tz: string,
   requestedPeriod = '7d',
   resolvePrice?: UsagePriceResolver,
+  scope: 'self' | 'all' = 'self',
 ) {
   const nowMs = Date.now();
-  const rows = loadRows(db, userId, role, nowMs - 31 * 86_400_000, resolvePrice);
+  const effectiveRole: UserRole = role === 'admin' && scope === 'all' ? 'admin' : 'member';
+  const rows = loadRows(db, userId, effectiveRole, nowMs - 31 * 86_400_000, resolvePrice);
   const periods = [
     buildPeriodBlock('today', rows, tz, nowMs),
     buildPeriodBlock('7d', rows, tz, nowMs),
@@ -349,9 +441,10 @@ export function buildUsageReport(
     days = Math.max(1, Math.ceil((untilMs - sinceMs) / 86_400_000));
   }
   const scope = params.scope === 'all' && role === 'admin' ? 'all' : 'self';
+  const effectiveRole: UserRole = role === 'admin' && scope === 'all' ? 'admin' : 'member';
 
   const loadSince = rangeId === 'all' ? 0 : Math.max(0, sinceMs - days * 86_400_000);
-  const allLoadedRows = loadRows(db, userId, scope === 'all' ? 'admin' : role, loadSince, params.resolvePrice);
+  const allLoadedRows = loadRows(db, userId, effectiveRole, loadSince, params.resolvePrice);
   const matchesFilter = (r: UsageRow): boolean => {
     if (params.filters.model && r.model !== params.filters.model) return false;
     if (params.filters.provider && r.providerId !== params.filters.provider) return false;
@@ -402,8 +495,21 @@ export function buildUsageReport(
     : null;
   const unit: 'hour' | 'day' | 'month' =
     rangeId === 'today' ? 'hour' : rangeId === 'all' || days > 120 ? 'month' : 'day';
-  const periodBlock = buildPeriodBlock(rangeId === 'today' ? 'today' : rangeId === '30d' ? '30d' : '7d', filtered, tz, nowMs);
-  let reportBuckets = periodBlock.buckets;
+  const periodId: 'today' | '7d' | '30d' =
+    rangeId === 'today' ? 'today' : rangeId === '30d' ? '30d' : '7d';
+  const periodDays = periodId === 'today' ? 1 : periodId === '7d' ? 7 : 30;
+  const periodFrom =
+    periodId === 'today' ? todayStr : formatInTz(nowMs - (periodDays - 1) * 86_400_000, tz, 'date');
+  const buildReportBucketEntries = (map: Map<string, UsageRow[]>) =>
+    [...map.entries()]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([start, list]) => ({
+        start,
+        ...summarizeCounts(list),
+        models: buildBucketModelTotals(list),
+      }));
+
+  let reportBuckets: ReturnType<typeof buildReportBucketEntries>;
   if (unit === 'month') {
     const mMap = new Map<string, UsageRow[]>();
     for (const r of filtered) {
@@ -412,13 +518,7 @@ export function buildUsageReport(
       arr.push(r);
       mMap.set(mKey, arr);
     }
-    reportBuckets = [...mMap.entries()]
-      .sort(([a], [b]) => a.localeCompare(b))
-      .map(([start, list]) => ({
-        start,
-        ...summarizeCounts(list),
-        models: buildModelsList(list),
-      }));
+    reportBuckets = buildReportBucketEntries(mMap);
   } else if (rangeId === 'custom' && params.from && params.to) {
     const dMap = new Map<string, UsageRow[]>();
     for (let ms = sinceMs; ms < untilMs; ms += 86_400_000) {
@@ -430,20 +530,40 @@ export function buildUsageReport(
       arr.push(r);
       dMap.set(dKey, arr);
     }
-    reportBuckets = [...dMap.entries()]
-      .sort(([a], [b]) => a.localeCompare(b))
-      .map(([start, list]) => ({
-        start,
-        ...summarizeCounts(list),
-        models: buildModelsList(list),
-      }));
+    reportBuckets = buildReportBucketEntries(dMap);
+  } else {
+    const bucketMap = new Map<string, UsageRow[]>();
+    if (periodId === 'today') {
+      for (let h = 0; h < 24; h++) {
+        bucketMap.set(`${todayStr}T${String(h).padStart(2, '0')}`, []);
+      }
+      const since = nowMs - 24 * 3600_000;
+      for (const r of filtered) {
+        if (r.createdAtMs < since) continue;
+        const key = formatInTz(r.createdAtMs, tz, 'hour');
+        if (key.slice(0, 10) !== todayStr) continue;
+        const arr = bucketMap.get(key) ?? [];
+        arr.push(r);
+        bucketMap.set(key, arr);
+      }
+    } else {
+      const since = nowMs - periodDays * 86_400_000;
+      for (let d = periodDays - 1; d >= 0; d--) {
+        bucketMap.set(formatInTz(nowMs - d * 86_400_000, tz, 'date'), []);
+      }
+      for (const r of filtered) {
+        if (r.createdAtMs < since) continue;
+        const key = formatInTz(r.createdAtMs, tz, 'date');
+        const arr = bucketMap.get(key) ?? [];
+        arr.push(r);
+        bucketMap.set(key, arr);
+      }
+    }
+    reportBuckets = buildReportBucketEntries(bucketMap);
   }
-  const series = buildModelsList(filtered)
-    .slice(0, 7)
-    .map((m) => m.model);
 
   const agentNames = new Map<string, string>();
-  for (const ag of db.listAgentRecordsForUser(userId, 'admin')) {
+  for (const ag of db.listAgentRecordsForUser(userId, effectiveRole, { includeAllForAdmin: effectiveRole === 'admin' })) {
     agentNames.set(ag.id, ag.name);
   }
   const userNames = new Map<string, string>();
@@ -485,6 +605,9 @@ export function buildUsageReport(
     }));
   };
 
+  const modelDim = buildDim((r) => r.model);
+  const series = modelDim.slice(0, 7).map((m) => m.key);
+
   const pageItems = filtered.slice(params.offset, params.offset + params.limit).map((r) => ({
     id: r.id,
     at: new Date(r.createdAtMs).toISOString(),
@@ -519,7 +642,7 @@ export function buildUsageReport(
     generatedAt: new Date(nowMs).toISOString(),
     range: {
       id: rangeId,
-      from: params.from || periodBlock.from,
+      from: params.from || periodFrom,
       to: params.to || todayStr,
       days,
       unit,
@@ -541,12 +664,9 @@ export function buildUsageReport(
     previousTotals,
     changes,
     series,
-    buckets: reportBuckets.map((b) => ({
-      ...b,
-      models: b.models.map((m) => ({ model: m.model, total: m.total })),
-    })),
+    buckets: reportBuckets,
     dimensions: {
-      model: buildDim((r) => r.model),
+      model: modelDim,
       provider: buildDim((r) => r.providerId),
       profile: buildDim((r) => r.profileId),
       kind: buildDim((r) => r.kind),

@@ -7,7 +7,7 @@ import type { EventBus } from '../events/bus.js';
 import type { AgentKernel } from '../kernel/kernel.js';
 import type { FetchLike } from '../kernel/providers/types.js';
 import type { HostDatabase } from '../storage/db.js';
-import { HttpError, resolveAllowedCorsOrigin } from '../util/http.js';
+import { HttpError, notFound, resolveAllowedCorsOrigin } from '../util/http.js';
 import { fetchWithTransientRetry } from '../util/fetch-retry.js';
 import { newToken, sha256Hex, uuid } from '../util/ids.js';
 import { readSpeechConfig, readVoiceConfig, synthesizeSpeechFromConfig, transcribeAudio } from './external-services.js';
@@ -709,8 +709,15 @@ export class VoiceGateway {
     for (const [k, v] of this.pending) {
       if (v.expiresAtMs <= now) this.pending.delete(k);
     }
-    if (this.pending.size >= 64) {
+    if (this.pending.size >= 128) {
       throw new HttpError(429, 'too many pending voice sessions');
+    }
+    let userPendingCount = 0;
+    for (const v of this.pending.values()) {
+      if (v.userId === params.userId) userPendingCount += 1;
+    }
+    if (userPendingCount >= 8) {
+      throw new HttpError(429, 'too many pending voice sessions for this user');
     }
     const agent = this.db.getAgentRecord(params.agentId);
     const persistedVoice = normalizeVoicePreference(agent?.voice);
@@ -768,14 +775,20 @@ export class VoiceGateway {
     const handoffGreeting = `Hi, ${targetName} here — taking over the call${params.reason ? ` (${params.reason})` : ''}.`;
 
     const existing = this.db.db
-      .prepare('SELECT id FROM voice_calls WHERE id = ?')
-      .get(params.callId) as { id: string } | undefined;
+      .prepare('SELECT id, agent_id, user_id FROM voice_calls WHERE id = ?')
+      .get(params.callId) as { id: string; agent_id: string; user_id: string } | undefined;
     if (existing) {
-      this.db.db
+      if (existing.user_id !== params.userId || existing.agent_id !== params.fromAgentId) {
+        throw notFound(`voice call not found: ${params.callId}`);
+      }
+      const res = this.db.db
         .prepare(
-          'UPDATE voice_calls SET agent_id = ?, transferred_from_agent_id = ?, transferred_to_agent_id = ?, updated_at_ms = ? WHERE id = ?',
+          'UPDATE voice_calls SET agent_id = ?, transferred_from_agent_id = ?, transferred_to_agent_id = ?, updated_at_ms = ? WHERE id = ? AND agent_id = ? AND user_id = ?',
         )
-        .run(params.toAgentId, params.fromAgentId, params.toAgentId, now, params.callId);
+        .run(params.toAgentId, params.fromAgentId, params.toAgentId, now, params.callId, params.fromAgentId, params.userId);
+      if (res.changes === 0) {
+        throw notFound(`voice call not found: ${params.callId}`);
+      }
     } else {
       const turns = Array.isArray(params.turns) ? params.turns : [];
       this.db.db
@@ -1436,7 +1449,7 @@ export class VoiceGateway {
 
   handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void {
     const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
-    if (originHeader && originHeader !== 'null' && !resolveAllowedCorsOrigin(req)) {
+    if (originHeader && !resolveAllowedCorsOrigin(req)) {
       socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
       socket.destroy();
       return;

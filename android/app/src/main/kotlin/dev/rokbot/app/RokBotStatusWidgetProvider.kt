@@ -12,6 +12,7 @@ import android.widget.RemoteViews
 import dev.rokbot.app.data.local.ColdStartRosterCache
 import dev.rokbot.app.data.local.HostKeyHelper
 import dev.rokbot.app.data.model.AgentSummary
+import dev.rokbot.app.data.repo.HomeGroupKey
 import dev.rokbot.app.data.repo.TranscriptNormalizer
 import dev.rokbot.nativeapp.Localize
 import dev.rokbot.nativeapp.Storage
@@ -86,8 +87,8 @@ class RokBotStatusWidgetProvider : AppWidgetProvider() {
             val mainBot = visible.firstOrNull { it.id.equals("main", ignoreCase = true) }
                 ?: visible.firstOrNull()
             val runningCount = visible.count { it.isRunning || it.isComposingMessage }
-            val unreadCount = visible.count { it.hasUnread || it.unreadCount > 0 }
-            val attentionCount = visible.count { it.pendingAction != null }
+            val unreadCount = visible.count { TranscriptNormalizer.classifyGroup(it) == HomeGroupKey.UNREAD }
+            val attentionCount = visible.count { TranscriptNormalizer.classifyGroup(it) == HomeGroupKey.PENDING }
 
             val title = mainBot?.name?.ifBlank { mainBot.id } ?: "RokBot"
             val statusLine = buildString {

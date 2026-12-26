@@ -20,7 +20,7 @@ import {
   type SseEvent,
   type StreamDecoder,
 } from './sse-lines.js';
-import { LeadingThinkTagSplitter } from './think-tag-filter.js';
+import { ThinkTagSplitter } from './think-tag-filter.js';
 import {
   createProviderAdaptationState,
   ProviderError,
@@ -202,10 +202,46 @@ function parseUsage(raw: Record<string, unknown>): Usage {
   return usage;
 }
 
+function extractReasoningDelta(container: Record<string, unknown>): string {
+  if (typeof container.reasoning_content === 'string' && container.reasoning_content) {
+    return container.reasoning_content;
+  }
+  if (typeof container.reasoning_text === 'string' && container.reasoning_text) {
+    return container.reasoning_text;
+  }
+  if (typeof container.reasoning === 'string' && container.reasoning) {
+    return container.reasoning;
+  }
+  if (typeof container.thinking === 'string' && container.thinking) {
+    return container.thinking;
+  }
+  if (typeof container.thought === 'string' && container.thought) {
+    return container.thought;
+  }
+  if (Array.isArray(container.reasoning_details)) {
+    const parts: string[] = [];
+    for (const item of container.reasoning_details) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Record<string, unknown>;
+      const t =
+        typeof rec.text === 'string'
+          ? rec.text
+          : typeof rec.summary === 'string'
+            ? rec.summary
+            : typeof rec.content === 'string'
+              ? rec.content
+              : '';
+      if (t) parts.push(t);
+    }
+    if (parts.length > 0) return parts.join('');
+  }
+  return '';
+}
+
 class OpenAiChatDecoder implements StreamDecoder {
   finished = false;
   private readonly pendingCalls = new Map<number, PendingToolCall>();
-  private readonly thinkSplitter = new LeadingThinkTagSplitter();
+  private readonly thinkSplitter = new ThinkTagSplitter();
   private finishReason: unknown;
 
   constructor(private readonly providerId: string) {}
@@ -231,14 +267,13 @@ class OpenAiChatDecoder implements StreamDecoder {
     const choices = Array.isArray(chunk.choices) ? chunk.choices : [];
     const choice = choices[0] as Record<string, unknown> | undefined;
     if (choice) {
-      const delta = choice.delta as Record<string, unknown> | undefined;
+      const delta =
+        (choice.delta && typeof choice.delta === 'object' ? (choice.delta as Record<string, unknown>) : undefined) ??
+        (choice.message && typeof choice.message === 'object'
+          ? (choice.message as Record<string, unknown>)
+          : undefined);
       if (delta) {
-        const reasoning =
-          typeof delta.reasoning_content === 'string'
-            ? delta.reasoning_content
-            : typeof delta.reasoning === 'string'
-              ? delta.reasoning
-              : undefined;
+        const reasoning = extractReasoningDelta(delta);
         if (reasoning) {
           out.push({ type: 'reasoning', delta: reasoning });
         }
@@ -246,6 +281,47 @@ class OpenAiChatDecoder implements StreamDecoder {
         if (typeof delta.content === 'string' && delta.content.length > 0) {
           for (const part of this.thinkSplitter.push(delta.content)) {
             out.push(part);
+          }
+        } else if (Array.isArray(delta.content)) {
+          for (const rawPart of delta.content) {
+            if (typeof rawPart === 'string' && rawPart.length > 0) {
+              for (const part of this.thinkSplitter.push(rawPart)) {
+                out.push(part);
+              }
+              continue;
+            }
+            if (!rawPart || typeof rawPart !== 'object') continue;
+            const partObj = rawPart as Record<string, unknown>;
+            const partType = typeof partObj.type === 'string' ? partObj.type.toLowerCase() : '';
+            if (
+              partObj.thought === true ||
+              partType === 'thinking' ||
+              partType === 'reasoning' ||
+              partType === 'thought' ||
+              partType === 'redacted_thinking'
+            ) {
+              const r =
+                typeof partObj.thinking === 'string'
+                  ? partObj.thinking
+                  : typeof partObj.thought === 'string'
+                    ? partObj.thought
+                    : typeof partObj.reasoning === 'string'
+                      ? partObj.reasoning
+                      : typeof partObj.text === 'string'
+                        ? partObj.text
+                        : typeof partObj.content === 'string'
+                          ? partObj.content
+                          : '';
+              if (r) out.push({ type: 'reasoning', delta: r });
+            } else if (typeof partObj.text === 'string' && partObj.text.length > 0) {
+              for (const part of this.thinkSplitter.push(partObj.text)) {
+                out.push(part);
+              }
+            } else if (typeof partObj.content === 'string' && partObj.content.length > 0) {
+              for (const part of this.thinkSplitter.push(partObj.content)) {
+                out.push(part);
+              }
+            }
           }
         }
         if (typeof delta.refusal === 'string' && delta.refusal.length > 0) {

@@ -99,6 +99,7 @@ import androidx.compose.ui.window.DialogProperties
 import coil3.compose.AsyncImage
 import dev.rokbot.app.data.model.AgentSummary
 import dev.rokbot.app.data.model.PluginRuntimeResponse
+import dev.rokbot.app.data.repo.TranscriptNormalizer
 import dev.rokbot.app.ui.components.AgentAvatar
 import dev.rokbot.app.ui.plugins.resolvePluginIcon
 import dev.rokbot.app.ui.components.BotHues
@@ -824,8 +825,8 @@ fun isInAppDeepLinkUrl(url: String): Boolean {
 }
 
 private val TASK_LINE_REGEX = Regex("^(\\s*)[-*+]\\s+\\[([ xX])]\\s+(.*)$")
-private val THINK_OPEN_REGEX = Regex("^<(think|thinking)>\\s*(.*)$", RegexOption.IGNORE_CASE)
-private val THINK_CLOSE_REGEX = Regex("</(think|thinking)>", RegexOption.IGNORE_CASE)
+private val THINK_OPEN_REGEX = Regex("^<(think|thinking|thought|reasoning)>\\s*(.*)$", RegexOption.IGNORE_CASE)
+private val THINK_CLOSE_REGEX = Regex("</(think|thinking|thought|reasoning)>", RegexOption.IGNORE_CASE)
 private val INLINE_MATH_REGEX = Regex("(?<!\\\\)\\$(?!\\s)([^\\n$]+?)(?<!\\s)\\$")
 private val HEADING_LINE_REGEX = Regex("^\\s{0,3}(#{1,6})\\s+(.*?)(?:\\s+#+)?\\s*$")
 private val BULLET_LINE_REGEX = Regex("^(\\s*)[-*+]\\s+(.*)$")
@@ -879,8 +880,9 @@ fun extractDeepAndWebUrls(raw: String): List<String> {
 
 object RokBotMarkdownParser {
     fun parseBlocks(raw: String): List<MarkdownBlock> {
-        if (raw.isBlank()) return emptyList()
-        val lines = raw.replace("\r\n", "\n").split('\n')
+        val sanitized = TranscriptNormalizer.stripThinkingTags(raw)
+        if (sanitized.isBlank()) return emptyList()
+        val lines = sanitized.replace("\r\n", "\n").split('\n')
         val out = mutableListOf<MarkdownBlock>()
         val proseBuf = mutableListOf<String>()
 
@@ -921,7 +923,7 @@ object RokBotMarkdownParser {
                 continue
             }
 
-            // 2. Collapsible <think> / <thinking> accordion (including streaming unclosed blocks)
+            // 2. Strip <think> / <thinking> / <thought> / <reasoning> blocks (including streaming unclosed blocks)
             val thinkMatch = THINK_OPEN_REGEX.matchEntire(trimmed)
             if (thinkMatch != null) {
                 flushProse()
@@ -930,31 +932,27 @@ object RokBotMarkdownParser {
                 val afterOpen = thinkMatch.groupValues[2]
                 val closeIdxSameLine = afterOpen.indexOf(closeTag, ignoreCase = true)
                 if (closeIdxSameLine >= 0) {
-                    val inside = afterOpen.substring(0, closeIdxSameLine).trim()
-                    if (inside.isNotEmpty()) {
-                        out.add(MarkdownBlock.ThinkingBlock(content = inside, isClosed = true))
+                    val remainder = afterOpen.substring(closeIdxSameLine + closeTag.length).trim()
+                    if (remainder.isNotEmpty()) {
+                        proseBuf.add(remainder)
                     }
                     i++
                     continue
                 }
-                val thinkLines = mutableListOf<String>()
-                if (afterOpen.isNotBlank()) thinkLines.add(afterOpen)
-                var closed = false
                 i++
                 while (i < lines.size) {
                     val cur = lines[i]
                     val closeMatch = THINK_CLOSE_REGEX.find(cur)
                     if (closeMatch != null) {
-                        val beforeClose = cur.substring(0, closeMatch.range.first).trimEnd()
-                        if (beforeClose.isNotBlank()) thinkLines.add(beforeClose)
-                        closed = true
+                        val afterClose = cur.substring(closeMatch.range.last + 1).trim()
+                        if (afterClose.isNotEmpty()) {
+                            proseBuf.add(afterClose)
+                        }
                         i++
                         break
                     }
-                    thinkLines.add(cur)
                     i++
                 }
-                out.add(MarkdownBlock.ThinkingBlock(content = thinkLines.joinToString("\n").trim(), isClosed = closed))
                 continue
             }
 
@@ -1403,10 +1401,7 @@ fun RokBotMarkdownBlocks(
                 }
 
                 is MarkdownBlock.ThinkingBlock -> {
-                    ThinkingAccordionCard(
-                        content = block.content,
-                        isStreaming = isStreaming && isLast && !block.isClosed
-                    )
+                    // Internal thinking blocks are suppressed from user-facing chat bubbles.
                 }
 
                 is MarkdownBlock.ThematicBreak -> {
@@ -3960,70 +3955,6 @@ private fun DisplayMathCard(
                 }
                 .background(trailingBrush)
         )
-    }
-}
-
-@Composable
-private fun ThinkingAccordionCard(
-    content: String,
-    isStreaming: Boolean
-) {
-    val colors = RokBotPalette
-    val sand = RokBotSandTokens
-    var expanded by remember { mutableStateOf(false) }
-    val springSpec = remember { RokBotMotion.dampedSpring<androidx.compose.ui.unit.IntSize>() }
-    val fadeSpec = remember { RokBotMotion.dampedSpring<Float>() }
-
-    Column(modifier = Modifier.fillMaxWidth()) {
-        Surface(
-            onClick = { expanded = !expanded },
-            shape = RoundedCornerShape(RokBotRadius.pill),
-            color = sand.quaternaryFill
-        ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Psychology,
-                    contentDescription = null,
-                    tint = sand.blueAccent,
-                    modifier = Modifier.size(16.dp)
-                )
-                Text(
-                    text = if (isStreaming) tr("正在思考…", "Thinking…") else tr("思考过程", "Thought process"),
-                    color = colors.textSecondary,
-                    fontSize = 12.5.sp,
-                    fontWeight = FontWeight.Medium
-                )
-                Icon(
-                    imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                    contentDescription = null,
-                    tint = colors.textMuted,
-                    modifier = Modifier.size(16.dp)
-                )
-            }
-        }
-        AnimatedVisibility(
-            visible = expanded && content.isNotBlank(),
-            enter = expandVertically(animationSpec = springSpec) + fadeIn(animationSpec = fadeSpec),
-            exit = shrinkVertically(animationSpec = springSpec) + fadeOut(animationSpec = fadeSpec)
-        ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = 6.dp)
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(sand.quaternaryFill)
-            ) {
-                Text(
-                    text = content,
-                    style = SandChatType.codeBlock(colors.textSecondary),
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
-                )
-            }
-        }
     }
 }
 

@@ -468,6 +468,7 @@ public enum TranscriptNormaliser {
     public static let hiddenWireKinds: Set<String> = [
         "request-id", "status", "memory-extraction",
         "introduction-pending", "runner-event",
+        "reasoning", "thinking",
     ]
 
     private static let chatEntryKinds: Set<String> = [

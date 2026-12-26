@@ -11,6 +11,41 @@ export class RateLimiter {
   private readonly buckets = new Map<string, Bucket>();
   private ops = 0;
 
+  peek(
+    key: string,
+    limit: number,
+    windowMs: number,
+    nowMs = Date.now(),
+  ): { ok: boolean; remaining: number; retryAfterSec: number } {
+    this.ops += 1;
+    if (this.ops % 512 === 0) {
+      this.prune(nowMs, windowMs);
+    }
+    const cutoff = nowMs - windowMs;
+    const bucket = this.buckets.get(key);
+    if (!bucket) {
+      return { ok: true, remaining: limit, retryAfterSec: 0 };
+    }
+    while (bucket.timestamps.length > 0 && bucket.timestamps[0]! <= cutoff) {
+      bucket.timestamps.shift();
+    }
+    if (bucket.timestamps.length >= limit) {
+      const oldest = bucket.timestamps[0] ?? nowMs;
+      const retryAfterMs = Math.max(1000, windowMs - (nowMs - oldest));
+      return { ok: false, remaining: 0, retryAfterSec: Math.ceil(retryAfterMs / 1000) };
+    }
+    return { ok: true, remaining: Math.max(0, limit - bucket.timestamps.length), retryAfterSec: 0 };
+  }
+
+  record(key: string, _windowMs: number, nowMs = Date.now()): void {
+    let bucket = this.buckets.get(key);
+    if (!bucket) {
+      bucket = { timestamps: [] };
+      this.buckets.set(key, bucket);
+    }
+    bucket.timestamps.push(nowMs);
+  }
+
   check(
     key: string,
     limit: number,

@@ -239,7 +239,7 @@ public enum HomeArrangement {
             return true
         case .unread:
             let g = groupFor(agent)
-            return g == .unread || g == .pending || agent.hasUnread || agent.unreadCount > 0
+            return g == .unread || g == .pending
         case .attention:
             return groupFor(agent) == .pending || agent.pendingAction != nil || agent.awaitingUserResponse
         }

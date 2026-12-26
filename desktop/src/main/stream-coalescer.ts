@@ -127,6 +127,7 @@ export function buildTrayStateSignature(state: {
   updateReadyToInstall?: boolean;
   badgeCount?: number;
   language?: string;
+  isAdmin?: boolean;
   attentionBots?: ReadonlyArray<{ id: string; label?: string; detail?: string; reason?: string }>;
 }): string {
   const bots = state.attentionBots
@@ -139,6 +140,7 @@ export function buildTrayStateSignature(state: {
     state.updateReadyToInstall ? '1' : '0',
     String(state.badgeCount ?? 0),
     state.language ?? '',
+    state.isAdmin ? '1' : '0',
     bots,
   ].join('\x1f');
 }

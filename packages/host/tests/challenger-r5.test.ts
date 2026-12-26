@@ -291,8 +291,18 @@ describe('Challenger R5 Probes (Track A)', () => {
     expect(server.modelOAuth.listAccounts().find((a) => a.id === accountId)?.status).toBe('expired');
     expect(server.modelOAuth.getAccountSummary(accountId)?.status).toBe('expired');
 
-    const summaryRes = await fetch(`${server.url}/local/model/summary`, {
+    // Privacy: member must NOT receive admin's OAuth status/email details; admin sees live 'expired'
+    const memberSummaryRes = await fetch(`${server.url}/local/model/summary`, {
       headers: { Authorization: `Bearer ${memberToken}` },
+    });
+    expect(memberSummaryRes.status).toBe(200);
+    const memberSummaryJson = (await memberSummaryRes.json()) as {
+      profiles: Array<{ id: string; oauthStatus?: string; accountLabel?: string }>;
+    };
+    expect(memberSummaryJson.profiles.find((p) => p.id === profileId)?.accountLabel).toBeUndefined();
+
+    const summaryRes = await fetch(`${server.url}/local/model/summary`, {
+      headers: { Authorization: `Bearer ${adminToken}` },
     });
     expect(summaryRes.status).toBe(200);
     const summaryJson = (await summaryRes.json()) as {

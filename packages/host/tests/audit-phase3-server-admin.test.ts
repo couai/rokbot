@@ -183,23 +183,22 @@ describe('Phase 3 audit regressions: server hardening, auth/IDOR, OAuth, and Adm
 
   it('updates OAuth credentials in place on refreshAccountToken without duplicating accounts', async () => {
     const { server, admin } = await bootServer();
-    const tokenSrv = http.createServer((req, res) => {
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ access_token: 'refreshed-tok', refresh_token: 'ref-2', expires_in: 7200 }));
-    });
-    await new Promise<void>((r) => tokenSrv.listen(0, '127.0.0.1', () => r()));
-    cleanups.push(() => new Promise<void>((r) => tokenSrv.close(() => r())));
-    const tokPort = (tokenSrv.address() as { port: number }).port;
-
     server.connectors.installConnector({ id: 'gh-oauth', name: 'GH OAuth', kind: 'oauth' });
     const created = server.connectors.addAccount('gh-oauth', {
       label: 'Work Account',
       accessToken: 'initial-tok',
       refreshToken: 'ref-1',
-      extraCredentials: { tokenUrl: `http://127.0.0.1:${tokPort}/token`, clientId: 'cid-1' },
+      extraCredentials: { tokenUrl: 'https://oauth.example.com/token', clientId: 'cid-1' },
     });
 
-    const mgr = new OAuthPkceManager(server.db, server.connectors);
+    const mockFetch: typeof fetch = async () =>
+      new Response(JSON.stringify({ access_token: 'refreshed-tok', refresh_token: 'ref-2', expires_in: 7200 }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    const mgr = new OAuthPkceManager(server.db, server.connectors, mockFetch, async () => [
+      { address: '93.184.216.34' },
+    ]);
     expect(() =>
       mgr.startAuthorization({
         userId: admin.id,
@@ -216,6 +215,7 @@ describe('Phase 3 audit regressions: server hardening, auth/IDOR, OAuth, and Adm
     const creds = server.connectors.getAccountCredentials(created.id);
     expect(creds.accessToken).toBe('refreshed-tok');
     expect(creds.refreshToken).toBe('ref-2');
+    void http;
   });
 
   it('supports /admin/api/agents/:id/vnc-ticket and /admin/api/proactive/settings flat+nested schemas', async () => {

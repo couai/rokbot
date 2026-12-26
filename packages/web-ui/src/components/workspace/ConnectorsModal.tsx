@@ -27,6 +27,7 @@ import type {
   ToolPermissionLevel,
 } from '@rokbot/protocol';
 import { bi, formatListTime } from '@/lib/i18n';
+import { isAdminAccount } from '@/lib/permissions';
 import { launchOAuthPopupFlow } from '@/lib/oauth-flow';
 import { useRosterStore } from '@/stores/roster-store';
 import { useSessionStore } from '@/stores/session-store';
@@ -88,6 +89,8 @@ export const ConnectorsModal: React.FC = () => {
   const pushToast = useUiStore((s) => s.pushToast);
 
   const lang = useSessionStore((s) => s.lang);
+  const activeAccount = useSessionStore((s) => s.activeAccount);
+  const isAdmin = isAdminAccount(activeAccount);
   const agents = useRosterStore((s) => s.agents);
   const selectedAgentId = useRosterStore((s) => s.selectedAgentId);
 
@@ -191,6 +194,9 @@ export const ConnectorsModal: React.FC = () => {
   const filteredCatalog = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return catalog.filter((item) => {
+      if (!isAdmin && (item.category === 'local' || item.transport === 'stdio' || item.id === 'mcp-fetch')) {
+        return false;
+      }
       if (category !== 'all' && item.category !== category) return false;
       if (!q) return true;
       return (
@@ -199,7 +205,7 @@ export const ConnectorsModal: React.FC = () => {
         item.id.toLowerCase().includes(q)
       );
     });
-  }, [catalog, category, searchQuery]);
+  }, [catalog, category, searchQuery, isAdmin]);
 
   if (!open) return null;
 
@@ -588,10 +594,10 @@ export const ConnectorsModal: React.FC = () => {
             {(
               [
                 { id: 'catalog', zh: '全部应用', en: 'Apps' },
-                { id: 'cua', zh: '桌面操控', en: 'Desktop CUA' },
+                ...(isAdmin ? [{ id: 'cua', zh: '桌面操控', en: 'Desktop CUA' }] : []),
                 { id: 'accounts', zh: '已授权', en: 'Accounts' },
                 { id: 'permissions', zh: 'Bot 权限', en: 'Permissions' },
-              ] as const
+              ] as Array<{ id: 'catalog' | 'cua' | 'accounts' | 'permissions'; zh: string; en: string }>
             ).map((t) => (
               <button
                 key={t.id}
@@ -713,10 +719,14 @@ export const ConnectorsModal: React.FC = () => {
                       size="sm"
                       testId="custom-mcp-kind-select"
                       value={customKind}
-                      options={[
-                        { value: 'mcp-http', label: 'HTTP / SSE MCP' },
-                        { value: 'mcp-stdio', label: 'Local Stdio MCP' },
-                      ]}
+                      options={
+                        isAdmin
+                          ? [
+                              { value: 'mcp-http', label: 'HTTP / SSE MCP' },
+                              { value: 'mcp-stdio', label: 'Local Stdio MCP' },
+                            ]
+                          : [{ value: 'mcp-http', label: 'HTTP / SSE MCP' }]
+                      }
                       onChange={(val) => setCustomKind(val as 'mcp-http' | 'mcp-stdio')}
                       className="h-9"
                     />
@@ -770,7 +780,7 @@ export const ConnectorsModal: React.FC = () => {
           )}
 
           {/* Featured CUA Driver Card (compact on catalog tab, rich inspector on cua tab) */}
-          {(tab === 'catalog' || tab === 'cua') && (
+          {(tab === 'catalog' || (tab === 'cua' && isAdmin)) && (
             <div
               data-testid="connectors-cua-card"
               className="p-3.5 rounded-[18px] bg-[var(--rok-bg-card)] border border-black/[0.06] dark:border-white/[0.08] shadow-[0_1px_3px_rgba(0,0,0,0.03)] space-y-3"
@@ -1159,7 +1169,7 @@ export const ConnectorsModal: React.FC = () => {
                   />
                 </div>
                 <div className="flex items-center gap-1.5 overflow-x-auto rok-no-scrollbar pb-0.5">
-                  {CATEGORIES.map((c) => (
+                  {CATEGORIES.filter((c) => isAdmin || c.id !== 'local').map((c) => (
                     <button
                       key={c.id}
                       type="button"

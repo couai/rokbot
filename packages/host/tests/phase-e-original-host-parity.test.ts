@@ -401,7 +401,7 @@ describe('Phase E: Original Host Parity, Prompt Assembler, Silent Tool Approval 
       body: JSON.stringify({ content: 'User prefers dark mode and concise replies.' }),
     });
     expect(putUserMem.status).toBe(200);
-    expect(fs.readFileSync(path.join(tmpDir, 'user-memory', 'profile.md'), 'utf8')).toContain('dark mode');
+    expect(fs.readFileSync(server.db.getUserMemoryPath(userId), 'utf8')).toContain('dark mode');
 
     // Add task, skill, routine
     server.db.mutateAgentTask('main', { op: 'create', title: 'Audit KV cache', status: 'in_progress' });
@@ -810,7 +810,9 @@ describe('Phase E: Original Host Parity, Prompt Assembler, Silent Tool Approval 
       attachmentNames: ['spec.txt'],
     });
     await server.kernel.drainAgent('main');
-    expect(mockBox.writes.some((w) => w.path === '/workspace/attachments/spec.txt')).toBe(true);
+    expect(
+      mockBox.writes.some((w) => /^\/workspace\/u_[^/]+\/a_main\/attachments\/spec\.txt$/.test(w.path)),
+    ).toBe(true);
 
     // Original tools: UpdateMemory, RecallMemory, CreateTrackedTasks, UpdateTrackedTasks, ListTrackedTasks, CreateRoutine, ListRoutines
     const updMem = await server.kernel.tools.execute('main', userId, 'UpdateMemory', {

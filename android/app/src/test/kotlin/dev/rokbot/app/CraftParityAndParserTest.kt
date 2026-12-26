@@ -232,4 +232,28 @@ class CraftParityAndParserTest {
         val clearedAgent = AgentSummary(id = "b4", avatarUrl = null, avatarDataUrl = null)
         assertNull(resolveAvatarUrl(clearedAgent, "http://127.0.0.1:18990"))
     }
+
+    @Test
+    fun `markdown parser suppresses thinking blocks outside code fences and never emits ThinkingBlock`() {
+        val md = """
+            <thought>
+            Wait — let me plan internally.
+            </thought>
+
+            Final answer with `<think>inline code</think>`.
+
+            ```xml
+            <thinking>example tag</thinking>
+            ```
+        """.trimIndent()
+
+        val blocks = RokBotMarkdownParser.parseBlocks(md)
+        assertFalse(blocks.any { it is MarkdownBlock.ThinkingBlock })
+        assertEquals(2, blocks.size)
+        val prose = blocks[0] as MarkdownBlock.Prose
+        assertFalse(prose.markdown.contains("Wait — let me plan internally"))
+        assertTrue(prose.markdown.contains("`<think>inline code</think>`"))
+        val code = blocks[1] as MarkdownBlock.CodeBlock
+        assertTrue(code.code.contains("<thinking>example tag</thinking>"))
+    }
 }

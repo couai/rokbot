@@ -147,6 +147,7 @@ struct ParityModelsTests {
         let runningUnread = AgentSummary(id: "r1", name: "Running", isRunning: true, hasUnread: true, unreadCount: 2)
         #expect(HomeArrangement.groupFor(runningUnread) == .running)
         #expect(HomeArrangement.shouldShowUnreadDot(runningUnread) == false)
+        #expect(HomeArrangement.matchesUnreadFilter(runningUnread, filter: .unread) == false)
 
         let pendingUnread = AgentSummary(
             id: "p1",
@@ -157,10 +158,15 @@ struct ParityModelsTests {
         )
         #expect(HomeArrangement.groupFor(pendingUnread) == .pending)
         #expect(HomeArrangement.shouldShowUnreadDot(pendingUnread) == false)
+        #expect(HomeArrangement.matchesUnreadFilter(pendingUnread, filter: .unread) == true)
 
         let genuineUnread = AgentSummary(id: "u1", name: "Unread", hasUnread: true, unreadCount: 1)
         #expect(HomeArrangement.groupFor(genuineUnread) == .unread)
         #expect(HomeArrangement.shouldShowUnreadDot(genuineUnread) == true)
+        #expect(HomeArrangement.matchesUnreadFilter(genuineUnread, filter: .unread) == true)
+
+        #expect(HostSettings().highRiskCommandApprovalEnabled == true)
+        #expect(HostSettings(raw: .object(["highRiskCommandApprovalEnabled": .bool(false)])).highRiskCommandApprovalEnabled == false)
 
         var userDirect = AgentSummary(id: "d1", name: "Direct", lastMessageAt: 2000, lastViewedAt: 1000)
         userDirect.lastMessageAuthorId = "user"

@@ -5,7 +5,8 @@ import type { HostDatabase } from '../storage/db.js';
 import { badRequest, forbidden, notFound } from '../util/http.js';
 
 const SCOPE_KEY = 'plugin_triggers';
-const MAX_TRIGGERS = 200;
+const MAX_TRIGGERS = 500;
+const MAX_TRIGGERS_PER_USER = 50;
 const MAX_HISTORY = 200;
 const DEFAULT_COOLDOWN_MS = 30_000;
 const VALID_ACTIONS = new Set<TriggerAction>(['wake', 'notify', 'both']);
@@ -417,9 +418,9 @@ export class PluginTriggerEngine {
     };
   }
 
-  private canAccess(recordOwner: string | undefined, userId: string, role: 'admin' | 'member'): boolean {
-    if (role === 'admin') return true;
-    return !recordOwner || recordOwner === userId;
+  private canAccess(recordOwner: string | undefined, userId: string, _role: 'admin' | 'member'): boolean {
+    if (!recordOwner) return false;
+    return recordOwner === userId;
   }
 
   listTriggers(opts: { pluginId?: string; userId?: string; role?: 'admin' | 'member' } = {}): PluginTriggerRecord[] {
@@ -451,6 +452,11 @@ export class PluginTriggerEngine {
     const store = this.readStore();
     if (store.triggers.length >= MAX_TRIGGERS) {
       throw badRequest(`Maximum trigger count (${MAX_TRIGGERS}) reached`);
+    }
+    const userTriggerCount = store.triggers.filter((t) => t.ownerUserId === opts.userId).length;
+    const isUpdatingExisting = Boolean(input.id && store.triggers.some((t) => t.id === input.id && t.ownerUserId === opts.userId));
+    if (!isUpdatingExisting && userTriggerCount >= MAX_TRIGGERS_PER_USER) {
+      throw badRequest(`Maximum trigger count per user (${MAX_TRIGGERS_PER_USER}) reached`);
     }
     const role = opts.role ?? 'member';
     const pluginId = clampString(input.pluginId ?? '*', 64).toLowerCase() || '*';
@@ -531,7 +537,8 @@ export class PluginTriggerEngine {
     enriched: PluginTriggerEnrichedContext,
   ): boolean {
     if (!trigger.enabled) return false;
-    if (evt.ownerUserId && trigger.ownerUserId && trigger.ownerUserId !== evt.ownerUserId) return false;
+    // Fail-closed: require explicit matching ownerUserId
+    if (!evt.ownerUserId || !trigger.ownerUserId || trigger.ownerUserId !== evt.ownerUserId) return false;
     if (trigger.pluginId !== '*' && trigger.pluginId !== evt.pluginId) return false;
     if (!trigger.events.includes('*') && !trigger.events.includes(evt.event)) return false;
     const projectId =
@@ -572,7 +579,7 @@ export class PluginTriggerEngine {
     const body = enriched.body || defaultSummary;
     const prompt =
       renderTemplate(trigger.promptTemplate, vars)
-      || `插件事件提醒\n插件: ${evt.pluginId}\n事件: ${evt.event}\n详情: ${enriched.promptContext || defaultSummary}`;
+      || `插件事件提醒\n插件: ${evt.pluginId}\n事件: ${evt.event}\n详情: ${enriched.promptContext || defaultSummary}\n\n[静默原则：如果该事件不需要向用户汇报或无需回复，请保持完全静默（不要输出任何文字，也不要确认或重复你之前的回复）。]`;
 
     const results: Record<string, unknown> = {};
     let ok = true;

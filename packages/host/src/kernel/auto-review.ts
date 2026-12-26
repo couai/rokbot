@@ -375,9 +375,36 @@ export async function classifyAutoReviewAction(params: {
   purpose?: string;
   signal?: AbortSignal;
 }): Promise<AutoReviewClassification> {
-  // 1) Explicit autoApproveRules table takes highest priority
+  // 1) Deterministic high-risk command guardrails ALWAYS run before any allow rule
+  //    (admin-only override via host_settings.highRiskCommandApprovalEnabled; members cannot opt out).
+  const settings = params.db.getHostSettings(params.userId);
+  const callerUser = params.db.getUserById(params.userId);
+  const callerRole: 'admin' | 'member' = callerUser?.role === 'admin' ? 'admin' : 'member';
+  const enforceHighRiskGuardrail =
+    callerRole !== 'admin' || settings.highRiskCommandApprovalEnabled !== false;
+
+  const argsJson = JSON.stringify(params.args ?? {});
+  if (
+    enforceHighRiskGuardrail &&
+    (params.toolName === 'box_exec' || params.toolName === 'await_shell' || params.toolName.endsWith('exec'))
+  ) {
+    const cmd = String(params.args?.command ?? '');
+    for (const pat of HIGH_RISK_SHELL_PATTERNS) {
+      if (pat.test(cmd)) {
+        return {
+          decision: 'ask',
+          reason: `High-risk command matched safety pattern (${pat.source})`,
+          source: 'heuristic',
+        };
+      }
+    }
+  }
+
+  // 2) Scoped autoApproveRules (global block rules apply to all; allow/ask scoped to owner or admin)
   if (params.connectors) {
-    const enabledRules = params.connectors.listAutoApproveRules().filter((r) => r.enabled);
+    const enabledRules = params.connectors
+      .listAutoApproveRules({ userId: params.userId, role: callerRole })
+      .filter((r) => r.enabled);
     const matched = enabledRules.find((r) => {
       const agOk = !r.agentIds || r.agentIds.length === 0 || r.agentIds.includes(params.agentId);
       const toolOk = !r.toolNames || r.toolNames.length === 0 || r.toolNames.includes(params.toolName);
@@ -393,23 +420,7 @@ export async function classifyAutoReviewAction(params: {
     }
   }
 
-  // 2) Deterministic high-risk command guardrails
-  const argsJson = JSON.stringify(params.args ?? {});
-  if (params.toolName === 'box_exec' || params.toolName === 'await_shell' || params.toolName.endsWith('exec')) {
-    const cmd = String(params.args?.command ?? '');
-    for (const pat of HIGH_RISK_SHELL_PATTERNS) {
-      if (pat.test(cmd)) {
-        return {
-          decision: 'ask',
-          reason: `High-risk command matched safety pattern (${pat.source})`,
-          source: 'heuristic',
-        };
-      }
-    }
-  }
-
   // 3) Check user autoReviewInstructions if enabled and not running demo-only mode
-  const settings = params.db.getHostSettings(params.userId);
   const instr = settings.autoReviewInstructions;
   const allowInstructions = Array.isArray(instr?.allowInstructions) ? instr.allowInstructions : [];
   const blockInstructions = Array.isArray(instr?.blockInstructions) ? instr.blockInstructions : [];

@@ -1,16 +1,16 @@
 package dev.rokbot.app.ui.home
 
-import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.LocalOverscrollFactory
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -44,7 +44,6 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
-import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
@@ -52,13 +51,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.lerp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.DialogWindowProvider
 import dev.rokbot.app.data.model.BotTemplateItem
 import dev.rokbot.app.data.repo.ChatRepository
 import dev.rokbot.app.ui.components.RokBotLivingAvatar
+import dev.rokbot.app.ui.components.blockModalSheetBottomBounce
 import kotlinx.coroutines.delay
 import dev.rokbot.app.ui.components.buildCanonicalShapePath
 import dev.rokbot.app.ui.components.rememberRokBotHaptics
@@ -271,18 +271,10 @@ fun CreateBotSheet(
         sheetState = sheetState,
         dragHandle = null,
         containerColor = colors.bgHeader,
-        shape = RoundedCornerShape(topStart = RokBotRadius.sheet, topEnd = RokBotRadius.sheet)
+        shape = RoundedCornerShape(topStart = RokBotRadius.sheet, topEnd = RokBotRadius.sheet),
+        contentWindowInsets = { WindowInsets(0) }
     ) {
         BackHandler(enabled = creating) { /* Lock dismiss while creating */ }
-
-        val dialogView = LocalView.current
-        DisposableEffect(dialogView) {
-            (dialogView.parent as? DialogWindowProvider)?.window?.let { w ->
-                @Suppress("DEPRECATION")
-                w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
-            }
-            onDispose {}
-        }
 
         // Continuous IME + scroll driven shrink: restSize (<= 168.dp) -> 64.dp
         val imeBottomPx = WindowInsets.ime.getBottom(density).toFloat()
@@ -344,35 +336,30 @@ fun CreateBotSheet(
                     .weight(1f)
                     .fillMaxWidth()
             ) {
-                val restSize = remember(maxHeight) {
-                    computeCreateBotRestAvatarSizeDp(maxHeight.value).dp
+                var maxUnconstrainedHeightDp by remember { mutableFloatStateOf(0f) }
+                if (maxHeight.value > maxUnconstrainedHeightDp) {
+                    maxUnconstrainedHeightDp = maxHeight.value
+                }
+                val restSize = remember(maxUnconstrainedHeightDp) {
+                    computeCreateBotRestAvatarSizeDp(maxUnconstrainedHeightDp).dp
                 }
                 val expandedHeaderHeight = restSize + 24.dp // 12.dp top + 12.dp bottom
                 val collapsedHeaderHeight = 64.dp + 10.dp   // 4.dp top + 6.dp bottom
-                val scrollCollapseRangePx = with(density) {
-                    (expandedHeaderHeight - collapsedHeaderHeight).toPx().coerceAtLeast(1f)
-                }
-                val scrollProgress by remember(scrollCollapseRangePx) {
-                    derivedStateOf {
-                        (bodyScrollState.value.toFloat() / scrollCollapseRangePx).coerceIn(0f, 1f)
-                    }
-                }
-                val collapseProgress = maxOf(imeProgress, scrollProgress).coerceIn(0f, 1f)
-                val slotSize = lerp(restSize, 64.dp, collapseProgress)
-                val headerTopPad = lerp(12.dp, 4.dp, collapseProgress)
-                val headerBottomPad = lerp(12.dp, 6.dp, collapseProgress)
-                val gpuScale = (slotSize.value / 168f).coerceIn(0.35f, 1f)
 
-                // Layer 1: full-height invariant scroll container
-                Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .verticalScroll(bodyScrollState)
-                        .padding(horizontal = 18.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    // Height depends ONLY on restSize and imeProgress — NEVER on scrollProgress/bodyScrollState.value!
-                    Spacer(Modifier.height(lerp(expandedHeaderHeight, collapsedHeaderHeight, imeProgress)))
+                // Layer 1: full-height invariant scroll container (overscroll disabled so it doesn't
+                // stretch underneath the unstretched pinned avatar header; bottom fling absorbed so
+                // Material3 ModalBottomSheet's spring settle() never bounces at the bottom edge).
+                CompositionLocalProvider(LocalOverscrollFactory provides null) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .blockModalSheetBottomBounce()
+                            .verticalScroll(bodyScrollState)
+                            .padding(horizontal = 18.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        // Height depends ONLY on restSize and imeProgress — NEVER on scrollProgress/bodyScrollState.value!
+                        Spacer(Modifier.height(lerp(expandedHeaderHeight, collapsedHeaderHeight, imeProgress)))
 
                     // Block 2: Centered 22.sp semibold NameField directly below avatar
                     Box(
@@ -484,9 +471,7 @@ fun CreateBotSheet(
 
                     // Block 3: CharacterPicker (shapes + 2x6 spectrum ROKBOT_COLORS)
                     Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .animateContentSize(animationSpec = tween(COLOR_FOLD_MS)),
+                        modifier = Modifier.fillMaxWidth(),
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
@@ -581,57 +566,23 @@ fun CreateBotSheet(
                             }
                         }
                     }
+                    }
                 }
 
-                // Layer 2: overlaid pinned shrinking avatar header (no clickable/pointerInput so drags scroll Layer 1)
-                Column(
-                    modifier = Modifier
-                        .align(Alignment.TopCenter)
-                        .fillMaxWidth(),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(colors.bgHeader)
-                            .padding(top = headerTopPad, bottom = headerBottomPad),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Box(
-                            modifier = Modifier.size(slotSize),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .requiredSize(168.dp)
-                                    .graphicsLayer {
-                                        scaleX = gpuScale
-                                        scaleY = gpuScale
-                                    },
-                                contentAlignment = Alignment.Center
-                            ) {
-                                RokBotLivingAvatar(
-                                    id = "new-bot-preview",
-                                    style = globalAvatarStyle,
-                                    shapeKey = shape,
-                                    baseColor = activeColor,
-                                    size = 168.dp,
-                                    isActive = creating
-                                )
-                            }
-                        }
-                    }
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(12.dp)
-                            .background(
-                                Brush.verticalGradient(
-                                    colors = listOf(colors.bgHeader, colors.bgHeader.copy(alpha = 0f))
-                                )
-                            )
-                    )
-                }
+                // Layer 2: isolated pinned shrinking avatar header (reads scrollState here so scrolling
+                // never recomposes Layer 1's BasicTextField, shape grid, or color swatches).
+                CreateBotPinnedAvatarHeader(
+                    bodyScrollState = bodyScrollState,
+                    imeProgress = imeProgress,
+                    restSize = restSize,
+                    expandedHeaderHeight = expandedHeaderHeight,
+                    collapsedHeaderHeight = collapsedHeaderHeight,
+                    globalAvatarStyle = globalAvatarStyle,
+                    shape = shape,
+                    activeColor = activeColor,
+                    creating = creating,
+                    modifier = Modifier.align(Alignment.TopCenter)
+                )
             }
 
             // Sticky full-width 48.dp accent "Create" solidFooter
@@ -671,6 +622,83 @@ fun CreateBotSheet(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun CreateBotPinnedAvatarHeader(
+    bodyScrollState: ScrollState,
+    imeProgress: Float,
+    restSize: Dp,
+    expandedHeaderHeight: Dp,
+    collapsedHeaderHeight: Dp,
+    globalAvatarStyle: BotAvatarStyle,
+    shape: String,
+    activeColor: Color,
+    creating: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val colors = RokBotPalette
+    val density = LocalDensity.current
+    val scrollCollapseRangePx = with(density) {
+        (expandedHeaderHeight - collapsedHeaderHeight).toPx().coerceAtLeast(1f)
+    }
+    val scrollProgress by remember(bodyScrollState, scrollCollapseRangePx) {
+        derivedStateOf {
+            (bodyScrollState.value.toFloat() / scrollCollapseRangePx).coerceIn(0f, 1f)
+        }
+    }
+    val collapseProgress = maxOf(imeProgress, scrollProgress).coerceIn(0f, 1f)
+    val slotSize = lerp(restSize, 64.dp, collapseProgress)
+    val headerTopPad = lerp(12.dp, 4.dp, collapseProgress)
+    val headerBottomPad = lerp(12.dp, 6.dp, collapseProgress)
+    val gpuScale = (slotSize.value / 168f).coerceIn(0.35f, 1f)
+
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(colors.bgHeader)
+                .padding(top = headerTopPad, bottom = headerBottomPad),
+            contentAlignment = Alignment.Center
+        ) {
+            Box(
+                modifier = Modifier.size(slotSize),
+                contentAlignment = Alignment.Center
+            ) {
+                Box(
+                    modifier = Modifier
+                        .requiredSize(168.dp)
+                        .graphicsLayer {
+                            scaleX = gpuScale
+                            scaleY = gpuScale
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    RokBotLivingAvatar(
+                        id = "new-bot-preview",
+                        style = globalAvatarStyle,
+                        shapeKey = shape,
+                        baseColor = activeColor,
+                        size = 168.dp,
+                        isActive = creating
+                    )
+                }
+            }
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(12.dp)
+                .background(
+                    Brush.verticalGradient(
+                        colors = listOf(colors.bgHeader, colors.bgHeader.copy(alpha = 0f))
+                    )
+                )
+        )
     }
 }
 
@@ -723,7 +751,8 @@ private fun ShapeGridCell(
             shapeKey = shapeKey,
             baseColor = tint,
             size = 42.dp,
-            isActive = false
+            isActive = false,
+            animateIdleOrb = selected
         )
     }
 }

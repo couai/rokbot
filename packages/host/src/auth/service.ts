@@ -12,6 +12,7 @@ import {
   uuid,
 } from '../util/ids.js';
 import { HttpError, parseCookies } from '../util/http.js';
+import { RateLimiter } from '../util/rate-limit.js';
 
 export const ADMIN_COOKIE_NAME = 'rokbot_admin';
 export const WEB_COOKIE_NAME = 'rokbot_web';
@@ -170,7 +171,7 @@ export class AuthService {
     this.db.db
       .prepare('UPDATE users SET password_hash = ?, updated_at_ms = ? WHERE id = ?')
       .run(hashPassword(newPassword), now, target.id);
-    const del = this.db.db.prepare('DELETE FROM admin_sessions').run();
+    const del = this.db.db.prepare('DELETE FROM admin_sessions WHERE user_id = ?').run(target.id);
     return { username: target.username, clearedSessions: del.changes };
   }
 
@@ -197,8 +198,8 @@ export class AuthService {
         .run(hashPassword(patch.newPassword), now, user.id);
       if (opts.currentSessionId) {
         this.db.db
-          .prepare('DELETE FROM admin_sessions WHERE id != ?')
-          .run(sha256Hex(opts.currentSessionId));
+          .prepare('DELETE FROM admin_sessions WHERE user_id = ? AND id != ?')
+          .run(user.id, sha256Hex(opts.currentSessionId));
       }
     }
     if (patch.displayName !== undefined) {
@@ -387,9 +388,14 @@ export class AuthService {
         existingDevice = candidate;
       }
     }
-    const maxDevices = this.opts.maxDevices ?? 64;
-    if (!existingDevice && this.db.countActiveDevices() >= maxDevices) {
-      throw new HttpError(409, 'device limit reached');
+    const maxDevicesPerUser = this.opts.maxDevices ?? 32;
+    const userDeviceCount = (
+      this.db.db
+        .prepare('SELECT COUNT(*) AS cnt FROM devices WHERE user_id = ? AND revoked_at_ms IS NULL')
+        .get(user.id) as { cnt: number }
+    ).cnt;
+    if (!existingDevice && userDeviceCount >= maxDevicesPerUser) {
+      throw new HttpError(409, 'device limit reached for this account');
     }
 
     const now = Date.now();
@@ -435,12 +441,35 @@ export class AuthService {
 
   /* -------------------------- Request Auth Checks ------------------------- */
 
+  private readonly stepUpLimiter = new RateLimiter();
+
   hasValidAdminStepUp(req: IncomingMessage): boolean {
     const header = req.headers['x-rokbot-admin-password'];
     const pw = Array.isArray(header) ? header[0] : header;
     if (!pw || typeof pw !== 'string') return false;
+    const remoteIp =
+      (typeof req.headers['x-forwarded-for'] === 'string'
+        ? req.headers['x-forwarded-for'].split(',')[0]?.trim()
+        : undefined) ||
+      req.socket?.remoteAddress ||
+      'unknown';
+    const authHdr = typeof req.headers.authorization === 'string' ? sha256Hex(req.headers.authorization).slice(0, 12) : 'anon';
+    const key = `stepup:${remoteIp}:${authHdr}`;
+    const peek = this.stepUpLimiter.peek(key, 5, 15 * 60_000);
+    if (!peek.ok) {
+      this.db.recordSecurityAudit({
+        eventType: 'admin_stepup_rate_limited',
+        remoteIp,
+        outcome: 'blocked',
+      });
+      return false;
+    }
     const admins = this.db.listUsers().filter((u) => u.role === 'admin');
-    return admins.some((a) => verifyPassword(pw, a.passwordHash));
+    const ok = admins.some((a) => verifyPassword(pw, a.passwordHash));
+    if (!ok) {
+      this.stepUpLimiter.record(key, 15 * 60_000);
+    }
+    return ok;
   }
 
   authenticateDeviceRequest(req: IncomingMessage): AuthContext {
@@ -537,13 +566,20 @@ export class AuthService {
     this.db.db.prepare('DELETE FROM admin_sessions WHERE id = ?').run(sha256Hex(sessionId));
   }
 
-  assertAgentAccess(auth: AuthContext, agentId: string) {
+  assertAgentAccess(
+    auth: AuthContext,
+    agentId: string,
+    opts?: { allowAdminCrossTenant?: boolean; viewAsUserId?: string },
+  ) {
     if (!AGENT_ID_RE.test(agentId)) {
       throw new HttpError(400, `invalid agent id: ${agentId}`);
     }
-    const rec = this.db.canUserAccessAgent(auth.user.id, auth.user.role, agentId);
+    const rec = this.db.canUserAccessAgent(auth.user.id, auth.user.role, agentId, {
+      includeAllForAdmin: opts?.allowAdminCrossTenant,
+      viewAsUserId: opts?.viewAsUserId,
+    });
     if (!rec) {
-      throw new HttpError(404, `unknown agent: ${agentId}`);
+      throw new HttpError(404, 'agent not found');
     }
     return rec;
   }

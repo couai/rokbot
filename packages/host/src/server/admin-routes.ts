@@ -1377,6 +1377,9 @@ export async function handleAdminApi(
     }
     if (method === 'PUT' || method === 'PATCH' || method === 'POST') {
       const body = (await readJson(req, 32 * 1024)) as Record<string, unknown>;
+      if (body.executionBoxId === 'host' && existing.role !== 'admin') {
+        throw forbidden('host execution mode is restricted to administrators');
+      }
       const config = deps.boxManager.updateUserBoxConfig(targetId, body);
       deps.bus.publish('forever-box', { userId: targetId, updatedAtMs: Date.now() });
       deps.db.recordSecurityAudit({
@@ -1444,6 +1447,57 @@ export async function handleAdminApi(
     return true;
   }
 
+  const userQuotaMatch = /^\/users\/([^/]+)\/quota$/.exec(sub);
+  if (userQuotaMatch) {
+    const targetId = decodeURIComponent(userQuotaMatch[1]!);
+    const existing = deps.db.getUserById(targetId);
+    if (!existing) throw notFound(`user not found: ${targetId}`);
+    if (method === 'GET') {
+      const now = Date.now();
+      const dayAgo = now - 86_400_000;
+      const monthAgo = now - 30 * 86_400_000;
+      sendJson(res, 200, {
+        ok: true,
+        quota: deps.db.getUserQuota(targetId),
+        usage: {
+          daily: deps.db.getUserSpendAndTokens(targetId, dayAgo),
+          monthly: deps.db.getUserSpendAndTokens(targetId, monthAgo),
+        },
+      });
+      return true;
+    }
+    if (method === 'PUT' || method === 'PATCH' || method === 'POST') {
+      const body = (await readJson(req, 32 * 1024)) as Record<string, unknown>;
+      const optStrArr = (v: unknown) =>
+        v === null ? null : Array.isArray(v) ? v.map((x) => String(x).trim()).filter(Boolean) : undefined;
+      const optNum = (v: unknown) =>
+        v === null || v === ''
+          ? null
+          : typeof v === 'number' && Number.isFinite(v) && v >= 0
+            ? v
+            : undefined;
+      const quota = deps.db.setUserQuota(targetId, {
+        enabled: typeof body.enabled === 'boolean' ? body.enabled : undefined,
+        allowedProfileIds: optStrArr(body.allowedProfileIds),
+        allowedProviderIds: optStrArr(body.allowedProviderIds),
+        dailySpendLimitUsd: optNum(body.dailySpendLimitUsd),
+        monthlySpendLimitUsd: optNum(body.monthlySpendLimitUsd),
+        dailyTokenLimit: optNum(body.dailyTokenLimit),
+        concurrencyLimit: optNum(body.concurrencyLimit),
+        mediaRpmLimit: optNum(body.mediaRpmLimit),
+      });
+      deps.db.recordSecurityAudit({
+        eventType: 'admin_user_quota_updated',
+        actorUserId: auth.user.id,
+        targetId,
+        outcome: 'allowed',
+        detail: quota as unknown as Record<string, unknown>,
+      });
+      sendJson(res, 200, { ok: true, quota });
+      return true;
+    }
+  }
+
   const userItemMatch = /^\/users\/([^/]+)$/.exec(sub);
   if (userItemMatch) {
     const targetId = decodeURIComponent(userItemMatch[1]!);
@@ -1467,6 +1521,12 @@ export async function handleAdminApi(
         displayName: typeof body.displayName === 'string' ? body.displayName : undefined,
         role: nextRole,
       })!;
+      if (existing.role === 'admin' && nextRole === 'member') {
+        deps.db.db.prepare('UPDATE devices SET admin_trusted = 0 WHERE user_id = ?').run(targetId);
+        deps.db.deleteAdminSessionsForUser(targetId, null);
+        deps.boxManager.revokeTicketsForUser(targetId);
+        deps.bus.disconnectUser(targetId);
+      }
       sendJson(res, 200, {
         ok: true,
         user: { id: updated.id, username: updated.username, displayName: updated.displayName, role: updated.role },
@@ -1480,7 +1540,57 @@ export async function handleAdminApi(
         const admins = deps.db.listUsers().filter((u) => u.role === 'admin');
         if (admins.length <= 1) throw badRequest('cannot delete the last admin user');
       }
+      // 1. Abort running turns for all owned agents & capture dirs
+      const ownedAgents = deps.db.listOwnedAgentRecords(targetId);
+      for (const ag of ownedAgents) {
+        try {
+          deps.kernel?.interruptAgentRun(ag.id);
+        } catch {
+          // ignore
+        }
+      }
+      // 2. Disconnect active SSE streams, revoke VNC tickets, and close AGY tunnels
+      deps.bus.disconnectUser(targetId);
+      deps.boxManager.revokeTicketsForUser(targetId);
+      // 3. Delete owned connectors, vault secrets, memory, quotas, settings, and box overrides
+      try {
+        deps.db.db.prepare('DELETE FROM connector_accounts WHERE owner_user_id = ?').run(targetId);
+        deps.db.db.prepare('DELETE FROM connectors WHERE owner_user_id = ?').run(targetId);
+        deps.db.db.prepare('DELETE FROM auto_approve_rules WHERE owner_user_id = ?').run(targetId);
+        deps.db.db.prepare('DELETE FROM user_memory WHERE user_id = ?').run(targetId);
+        deps.db.db.prepare('DELETE FROM user_quotas WHERE user_id = ?').run(targetId);
+        deps.db.db.prepare('DELETE FROM vault_secrets WHERE user_id = ?').run(targetId);
+      } catch {
+        // tolerate older schemas
+      }
+      try {
+        deps.db.db
+          .prepare('DELETE FROM host_settings WHERE scope IN (?, ?, ?) OR scope LIKE ?')
+          .run(`user:${targetId}`, `migrate_tokens:${targetId}`, `migrate_packages:${targetId}`, `draft:${targetId}:%`);
+      } catch {
+        // ignore
+      }
+      try {
+        deps.boxManager.clearUserBoxConfig(targetId);
+      } catch {
+        // ignore
+      }
       deps.db.deleteUser(targetId);
+      // 4. Remove disk artifacts (agent dirs & user memory file)
+      for (const ag of ownedAgents) {
+        const agDir = path.join(deps.db.agentsDir, ag.id);
+        try {
+          fs.rmSync(agDir, { recursive: true, force: true });
+        } catch {
+          // ignore
+        }
+      }
+      try {
+        const memPath = deps.db.getUserMemoryPath(targetId);
+        if (fs.existsSync(memPath)) fs.rmSync(memPath, { force: true });
+      } catch {
+        // ignore
+      }
       sendJson(res, 200, { ok: true, id: targetId });
       return true;
     }
@@ -1702,7 +1812,7 @@ export async function handleAdminApi(
 
   if (sub === '/overview' && method === 'GET') {
     const tz = url.searchParams.get('timeZone') || 'UTC';
-    const agents = deps.db.listAgentRecordsForUser(auth.user.id, 'admin').map((r) => deps.db.toAgentSummary(r, true));
+    const agents = deps.db.listAllAgentRecords().map((r) => deps.db.toAgentSummary(r, true));
     const usage = buildUsageOverview(
       deps.db,
       auth.user.id,
@@ -1710,6 +1820,7 @@ export async function handleAdminApi(
       tz,
       '7d',
       (model, providerId, profileId) => deps.router.getPricingForModel(model, { providerId, profileId }),
+      'all',
     );
     const todayPeriod = usage.periods.find((p) => p.id === 'today');
     const d7Period = usage.periods.find((p) => p.id === '7d');
@@ -1911,7 +2022,7 @@ export async function handleAdminApi(
       .getJsonScope<Record<string, unknown>[]>(`proactive_history:${auth.user.id}`, [])
       .slice(0, 50);
     const botConfigs: Record<string, unknown> = {};
-    for (const ag of deps.db.listAgentRecordsForUser(auth.user.id, 'admin')) {
+    for (const ag of deps.db.listAllAgentRecords()) {
       const cfg = readProactiveBotRow(deps.db, ag.id);
       if (cfg) botConfigs[ag.id] = cfg;
     }
@@ -2007,7 +2118,7 @@ export async function handleAdminApi(
         }
       }
     }
-    const agents = deps.db.listAgentRecordsForUser(auth.user.id, 'admin');
+    const agents = deps.db.listAllAgentRecords();
     const botsMap: Record<string, Record<string, unknown>> = {};
     for (const ag of agents) {
       const cfg = readProactiveBotRow(deps.db, ag.id);
@@ -4896,7 +5007,7 @@ export async function handleAdminApi(
       }
     }
 
-    const agentRecords = deps.db.listAgentRecordsForUser(auth.user.id, 'admin');
+    const agentRecords = deps.db.listAllAgentRecords();
     const agents = agentRecords.map((a) => ({
       id: a.id,
       name: a.name,
@@ -4980,7 +5091,7 @@ export async function handleAdminApi(
   }
 
   if (sub === '/backup/summary' && method === 'GET') {
-    const agentRecords = deps.db.listAgentRecordsForUser(auth.user.id, 'admin');
+    const agentRecords = deps.db.listAllAgentRecords();
     const skillsCnt = (deps.db.db.prepare('SELECT COUNT(*) AS c FROM skills').get() as { c: number }).c;
     const webhooksCnt = (deps.db.db.prepare('SELECT COUNT(*) AS c FROM webhooks').get() as { c: number }).c;
     sendJson(res, 200, {
@@ -5567,6 +5678,13 @@ export async function handleAdminApi(
     }
     if (method === 'PUT' || method === 'POST' || method === 'PATCH') {
       const body = (await readJson(req, 16 * 1024)) as Record<string, unknown>;
+      if (body.executionBoxId === 'host') {
+        const ag = deps.db.getAgentRecord(botId);
+        const ownerRole = ag ? deps.db.getUserById(ag.ownerUserId)?.role : undefined;
+        if (ownerRole !== 'admin') {
+          throw forbidden('host execution mode is restricted to admin-owned bots');
+        }
+      }
       const updated = deps.boxManager.setBotBinding(botId, body.executionBoxId);
       deps.bus.publish('forever-box', { agentId: botId, executionBoxId: updated.executionBoxId, updatedAtMs: Date.now() });
       sendJson(res, 200, {
@@ -5699,6 +5817,12 @@ export async function handleAdminApi(
       | undefined;
     if (!hook) throw notFound(`webhook not found: ${webhookId}`);
     if (hook.target_url) {
+      const hookOwnerId = hook.owner_user_id
+        ? String(hook.owner_user_id)
+        : hook.agent_id
+          ? deps.db.getAgentRecord(String(hook.agent_id))?.ownerUserId
+          : auth.user.id;
+      const hookOwnerRole = hookOwnerId ? deps.db.getUserById(hookOwnerId)?.role : 'admin';
       const delivery = await deliverOutboundWebhook(
         deps.db,
         {
@@ -5709,6 +5833,8 @@ export async function handleAdminApi(
         },
         'test',
         { test: true },
+        undefined,
+        { allowLocalhost: hookOwnerRole === 'admin' },
       );
       sendJson(res, 200, { ok: delivery.ok, delivery });
       return true;
@@ -5889,7 +6015,7 @@ export async function handleAdminApi(
   }
 
   if (sub === '/agents' && method === 'GET') {
-    const recs = deps.db.listAgentRecordsForUser(auth.user.id, 'admin');
+    const recs = deps.db.listAllAgentRecords();
     sendJson(res, 200, { ok: true, agents: recs.map((r) => deps.db.toAgentSummary(r, true)) });
     return true;
   }

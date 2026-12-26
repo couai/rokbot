@@ -729,8 +729,17 @@ public final class AppSessionViewModel {
         isConnectorsPresented = false
         isPluginsPresented = false
         isAvatarStylePresented = false
+        let deviceId = account.deviceId.isEmpty ? getOrCreateInstallId() : account.deviceId
+        let user = PairUser(
+            id: nil,
+            username: account.username.isEmpty ? nil : account.username,
+            displayName: account.displayName.isEmpty ? nil : account.displayName,
+            role: account.role.isEmpty ? nil : account.role
+        )
+        let profile = HostProfile(gatewayUrl: baseURL.absoluteString, deviceId: deviceId, user: user)
+
         home.reset()
-        await home.configure(hostId: SavedAccount.makeId(hostUrl: account.hostUrl, username: account.username))
+        await home.configure(hostId: profile.hostId)
         notifications = []
         unreadNotificationIds = []
         hasUnreadNotification = false
@@ -749,14 +758,6 @@ public final class AppSessionViewModel {
         tailPrefetchInFlight.removeAll()
         deferredRefreshTask?.cancel()
 
-        let deviceId = account.deviceId.isEmpty ? getOrCreateInstallId() : account.deviceId
-        let user = PairUser(
-            id: nil,
-            username: account.username.isEmpty ? nil : account.username,
-            displayName: account.displayName.isEmpty ? nil : account.displayName,
-            role: account.role.isEmpty ? nil : account.role
-        )
-        let profile = HostProfile(gatewayUrl: baseURL.absoluteString, deviceId: deviceId, user: user)
         try? secrets.saveSecret(token, forAccount: profile.hostId)
         try? await store.saveHostProfile(profile)
 
@@ -821,10 +822,24 @@ public final class AppSessionViewModel {
 
     public func removeSavedAccount(id: String) async {
         var list = await store.loadSavedAccounts()
+        let removed = list.first(where: { $0.id == id })
         list.removeAll { $0.id == id }
         self.savedAccounts = list
         try? await store.saveSavedAccounts(list)
         try? secrets.deleteSecret(forAccount: Self.savedAccountTokenKey(for: id))
+        await store.purgeHostData(hostId: id)
+        if let removed {
+            let deviceId = removed.deviceId.isEmpty ? getOrCreateInstallId() : removed.deviceId
+            let user = PairUser(
+                id: nil,
+                username: removed.username.isEmpty ? nil : removed.username,
+                displayName: removed.displayName.isEmpty ? nil : removed.displayName,
+                role: removed.role.isEmpty ? nil : removed.role
+            )
+            let profile = HostProfile(gatewayUrl: removed.hostUrl, deviceId: deviceId, user: user)
+            await store.purgeHostData(hostId: profile.hostId)
+            try? secrets.deleteSecret(forAccount: profile.hostId)
+        }
     }
 
     public func signOut(revokeOnHost: Bool = false) async {

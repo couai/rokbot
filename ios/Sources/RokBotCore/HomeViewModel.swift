@@ -594,7 +594,7 @@ public final class HomeViewModel {
         for idx in agents.indices {
             let wm = max(now, agents[idx].lastMessageAt ?? 0)
             localReadWatermarks[agents[idx].id] = max(localReadWatermarks[agents[idx].id] ?? 0, wm)
-            if agents[idx].hasUnread || agents[idx].unreadCount > 0 {
+            if agents[idx].hasUnread || agents[idx].unreadCount > 0 || agents[idx].lastViewedAt < wm {
                 agents[idx].hasUnread = false
                 agents[idx].unreadCount = 0
                 agents[idx].lastViewedAt = max(agents[idx].lastViewedAt, wm)

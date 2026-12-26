@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { clampLightboxInteractivePan, LightboxModal } from '@/components/chat/LightboxModal';
 import { BotDetailPanel } from '@/components/detail/BotDetailPanel';
 import { AccountSettingsPanel, NotificationsSettingsPanel } from '@/components/settings/SettingsPanelsA';
+import { AutoReviewSettingsPanel } from '@/components/settings/SettingsPanelsB';
 import { computeUnreadBadgeCount } from '@/stores/sse-coordinator';
 import { useRosterStore } from '@/stores/roster-store';
 import { useSessionStore } from '@/stores/session-store';
@@ -211,6 +212,33 @@ describe('R51 Desktop Polish: Notifications, Context Bar, and Lightbox Drag/Clic
 
     await waitFor(() => {
       expect(setOpenAtLoginMock).toHaveBeenCalledWith(true);
+    });
+  });
+
+  it('shows high-risk command approval switch only to admins and persists false when toggled off', async () => {
+    const setHostSettingsSpy = vi.spyOn(api, 'setHostSettings').mockResolvedValue({
+      ...useSessionStore.getState().hostSettings,
+      highRiskCommandApprovalEnabled: false,
+    });
+
+    // Member account must NOT see the switch
+    useSessionStore.setState({
+      activeAccount: { user: { id: 'm1', username: 'member', role: 'member' } } as never,
+    });
+    const { unmount } = render(<AutoReviewSettingsPanel />);
+    expect(screen.queryByTestId('settings-high-risk-approval-switch')).not.toBeInTheDocument();
+    unmount();
+
+    // Admin account sees the switch and toggling calls setHostSettings
+    useSessionStore.setState({
+      activeAccount: { user: { id: 'a1', username: 'admin', role: 'admin' } } as never,
+    });
+    render(<AutoReviewSettingsPanel />);
+    const sw = screen.getByTestId('settings-high-risk-approval-switch');
+    expect(sw).toBeInTheDocument();
+    fireEvent.click(sw);
+    await waitFor(() => {
+      expect(setHostSettingsSpy).toHaveBeenCalledWith({ highRiskCommandApprovalEnabled: false });
     });
   });
 });

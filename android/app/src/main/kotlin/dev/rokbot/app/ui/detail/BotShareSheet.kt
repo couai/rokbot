@@ -27,6 +27,7 @@ import dev.rokbot.app.data.repo.ChatRepository
 import dev.rokbot.app.ui.components.RokBotSegmentedTabs
 import dev.rokbot.app.ui.components.SquircleShape
 import dev.rokbot.app.ui.components.SquircleSheetShape
+import dev.rokbot.app.ui.components.blockModalSheetBottomBounce
 import dev.rokbot.app.ui.components.rememberRokBotHaptics
 import dev.rokbot.app.ui.theme.LocalIsChinese
 import dev.rokbot.app.ui.theme.RokBotPalette
@@ -306,7 +307,9 @@ fun BotShareSheet(
             )
 
             LazyColumn(
-                modifier = Modifier.weight(1f),
+                modifier = Modifier
+                    .weight(1f)
+                    .blockModalSheetBottomBounce(),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 if (loadingTemplates) {

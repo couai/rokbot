@@ -167,6 +167,16 @@ describe('r53 cold-start cache hydration and in-app delta update UI', () => {
   });
 
   it('hides unsupported Host update backend card and boilerplate footer on legacy Host, and renders changelog', async () => {
+    useSessionStore.setState({
+      activeAccount: {
+        id: 'acc-admin',
+        gatewayUrl: 'http://127.0.0.1:18990',
+        deviceId: 'dev-1',
+        label: 'Admin',
+        pairedAt: 1,
+        user: { id: 'u1', username: 'admin', displayName: 'Admin', role: 'admin' },
+      },
+    });
     const getCfg = vi.spyOn(api, 'getUpdatesConfig').mockRejectedValue(new Error('404 Not Found'));
     useSessionStore.setState({ lang: 'zh' });
 

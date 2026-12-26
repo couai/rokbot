@@ -36,6 +36,14 @@ describe('Round 3 Track B Parity (B1–B3)', () => {
       authenticated: true,
       hadSession: true,
       lang: 'en',
+      activeAccount: {
+        id: 'acc-admin',
+        gatewayUrl: 'http://127.0.0.1:18990',
+        deviceId: 'dev-1',
+        label: 'Admin',
+        pairedAt: 1,
+        user: { id: 'u1', username: 'admin', displayName: 'Admin', role: 'admin' },
+      },
       hostSettings: {
         pinnedAgentIds: [],
         sidebarSections: [],

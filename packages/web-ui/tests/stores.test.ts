@@ -144,8 +144,9 @@ describe('stores (roster, chat, outbox)', () => {
 
     const state = useChatStore.getState();
     expect(state.optimisticByAgent['bot-1']).toHaveLength(0);
-    expect(state.entriesByAgent['bot-1']).toHaveLength(2);
-    expect((state.entriesByAgent['bot-1']![1] as { content: string }).content).toBe('Step 1 Step 2');
+    // Reasoning deltas must stay suppressed from visible transcript entries.
+    expect(state.entriesByAgent['bot-1']).toHaveLength(1);
+    expect((state.entriesByAgent['bot-1']![0] as { id: string }).id).toBe('m1');
     vi.useRealTimers();
   });
 

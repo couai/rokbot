@@ -10509,6 +10509,10 @@ private struct FullscreenVideoPlayerView: View {
     @State private var player: AVPlayer?
     @State private var dismissDragY: CGFloat = 0
     @State private var isDragging = false
+    @State private var videoZoom: CGFloat = 1.0
+    @State private var pinchBaseZoom: CGFloat? = nil
+    @State private var videoOffset: CGSize = .zero
+    @State private var lastVideoOffset: CGSize = .zero
     @State private var localShareURL: URL?
     @State private var isSaving = false
     @State private var statusMessage: String?
@@ -10529,47 +10533,102 @@ private struct FullscreenVideoPlayerView: View {
         ZStack {
             Color.black.opacity(backdropOpacity).ignoresSafeArea()
 
-            Group {
-                if let player {
-                    PlayerLayerView(player: player)
-                        .clipShape(RoundedRectangle(cornerRadius: isDragging ? 18 : 0, style: .continuous))
-                        .scaleEffect(dismissScale)
-                        .offset(y: dismissDragY)
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            withAnimation(.easeInOut(duration: 0.18)) {
-                                showControls.toggle()
+            GeometryReader { geo in
+                let maxPanX = max(0, geo.size.width * (videoZoom - 1) * 0.5)
+                let maxPanY = max(0, geo.size.height * (videoZoom - 1) * 0.5)
+                ZStack {
+                    if let player {
+                        PlayerLayerView(player: player)
+                            .clipShape(RoundedRectangle(cornerRadius: isDragging && videoZoom <= 1.05 ? 18 : 0, style: .continuous))
+                            .scaleEffect(videoZoom * dismissScale)
+                            .offset(x: videoOffset.width, y: videoOffset.height + dismissDragY)
+                            .contentShape(Rectangle())
+                            .onTapGesture(count: 2) {
+                                RokBotHaptics.tick()
+                                withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
+                                    if videoZoom > 1.05 {
+                                        videoZoom = 1.0
+                                        videoOffset = .zero
+                                        lastVideoOffset = .zero
+                                    } else {
+                                        videoZoom = 2.0
+                                    }
+                                }
                             }
-                        }
-                } else {
-                    ProgressView()
-                        .tint(.white)
+                            .onTapGesture(count: 1) {
+                                withAnimation(.easeInOut(duration: 0.18)) {
+                                    showControls.toggle()
+                                }
+                            }
+                    } else {
+                        ProgressView()
+                            .tint(.white)
+                    }
                 }
-            }
-            .gesture(
-                DragGesture(minimumDistance: 14)
-                    .onChanged { val in
-                        guard abs(val.translation.height) > abs(val.translation.width) * 1.15 else { return }
-                        isDragging = true
-                        dismissDragY = val.translation.height
-                    }
-                    .onEnded { val in
-                        if abs(val.translation.height) > 130 || abs(val.predictedEndTranslation.height) > 260 {
-                            RokBotHaptics.lightClick()
-                            withAnimation(.easeOut(duration: 0.16)) {
-                                dismissDragY = val.translation.height >= 0 ? 540 : -540
-                            }
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) {
-                                onDismiss()
-                            }
-                        } else {
-                            withAnimation(RokBotMotion.sheet) {
-                                dismissDragY = 0
-                                isDragging = false
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .simultaneousGesture(
+                    MagnifyGesture()
+                        .onChanged { value in
+                            if pinchBaseZoom == nil { pinchBaseZoom = videoZoom }
+                            let base = pinchBaseZoom ?? videoZoom
+                            videoZoom = min(max(base * value.magnification, 0.8), 5.0)
+                        }
+                        .onEnded { _ in
+                            pinchBaseZoom = nil
+                            withAnimation(.spring(response: 0.26, dampingFraction: 0.8)) {
+                                videoZoom = min(max(videoZoom, 1.0), 5.0)
+                                if videoZoom <= 1.02 {
+                                    videoZoom = 1.0
+                                    videoOffset = .zero
+                                    lastVideoOffset = .zero
+                                } else {
+                                    let clampedX = min(max(videoOffset.width, -geo.size.width * (videoZoom - 1) * 0.5), geo.size.width * (videoZoom - 1) * 0.5)
+                                    let clampedY = min(max(videoOffset.height, -geo.size.height * (videoZoom - 1) * 0.5), geo.size.height * (videoZoom - 1) * 0.5)
+                                    videoOffset = CGSize(width: clampedX, height: clampedY)
+                                    lastVideoOffset = videoOffset
+                                }
                             }
                         }
-                    }
-            )
+                )
+                .gesture(
+                    DragGesture(minimumDistance: 10)
+                        .onChanged { val in
+                            if videoZoom > 1.05 {
+                                let rawX = lastVideoOffset.width + val.translation.width
+                                let rawY = lastVideoOffset.height + val.translation.height
+                                videoOffset = CGSize(
+                                    width: min(max(rawX, -maxPanX), maxPanX),
+                                    height: min(max(rawY, -maxPanY), maxPanY)
+                                )
+                                return
+                            }
+                            guard abs(val.translation.height) > abs(val.translation.width) * 1.15 else { return }
+                            isDragging = true
+                            dismissDragY = val.translation.height
+                        }
+                        .onEnded { val in
+                            if videoZoom > 1.05 {
+                                lastVideoOffset = videoOffset
+                                return
+                            }
+                            if abs(val.translation.height) > 130 || abs(val.predictedEndTranslation.height) > 260 {
+                                RokBotHaptics.lightClick()
+                                withAnimation(.easeOut(duration: 0.16)) {
+                                    dismissDragY = val.translation.height >= 0 ? 540 : -540
+                                }
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) {
+                                    onDismiss()
+                                }
+                            } else {
+                                withAnimation(RokBotMotion.sheet) {
+                                    dismissDragY = 0
+                                    isDragging = false
+                                }
+                            }
+                        }
+                )
+            }
+            .ignoresSafeArea()
 
             if showControls && !isDragging {
                 VStack {
@@ -10764,6 +10823,12 @@ private struct FullscreenVideoPlayerView: View {
         return nil
     }
 
+    nonisolated private static func performSaveVideoToPhotos(fileURL: URL) async throws {
+        try await PHPhotoLibrary.shared().performChanges {
+            PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: fileURL)
+        }
+    }
+
     private func saveVideoToPhotos() async {
         isSaving = true
         defer { isSaving = false }
@@ -10789,9 +10854,7 @@ private struct FullscreenVideoPlayerView: View {
             return
         }
         do {
-            try await PHPhotoLibrary.shared().performChanges {
-                PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: url)
-            }
+            try await Self.performSaveVideoToPhotos(fileURL: url)
             RokBotHaptics.confirm()
             statusMessage = L10n.t("已保存到相册", "Saved to Photos")
         } catch {

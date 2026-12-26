@@ -21,6 +21,7 @@ import {
   type SseEvent,
   type StreamDecoder,
 } from './sse-lines.js';
+import { ThinkTagSplitter } from './think-tag-filter.js';
 import {
   createProviderAdaptationState,
   ProviderError,
@@ -403,6 +404,7 @@ class AnthropicDecoder implements StreamDecoder {
   finished = false;
   private readonly pendingBlocks = new Map<number, PendingToolBlock>();
   private readonly pendingThinking = new Map<number, PendingThinkingBlock>();
+  private readonly thinkSplitter = new ThinkTagSplitter();
   private sawToolUse = false;
   private stopReason: unknown;
   private usage: Usage | undefined;
@@ -478,22 +480,34 @@ class AnthropicDecoder implements StreamDecoder {
         switch (block.type) {
           case 'tool_use': {
             this.sawToolUse = true;
+            const flushed = this.thinkSplitter.finish();
             this.pendingBlocks.set(index, {
               index,
               id: typeof block.id === 'string' && block.id ? block.id : makeCallId('toolu'),
               name: typeof block.name === 'string' ? block.name : '',
               argsJson: '',
             });
-            return [];
+            return flushed;
           }
           case 'text':
             if (typeof block.text === 'string' && block.text.length > 0) {
-              return [{ type: 'text', delta: block.text }];
+              return this.thinkSplitter.push(block.text);
             }
             return [];
-          case 'thinking': {
+          case 'thinking':
+          case 'thought':
+          case 'reasoning': {
             const sig = typeof block.signature === 'string' ? block.signature : '';
-            const txt = typeof block.thinking === 'string' ? block.thinking : '';
+            const txt =
+              typeof block.thinking === 'string'
+                ? block.thinking
+                : typeof block.thought === 'string'
+                  ? block.thought
+                  : typeof block.reasoning === 'string'
+                    ? block.reasoning
+                    : typeof block.text === 'string'
+                      ? block.text
+                      : '';
             this.pendingThinking.set(index, { thinking: txt, signature: sig });
             if (txt.length > 0) {
               return [{ type: 'reasoning', delta: txt }];
@@ -530,15 +544,27 @@ class AnthropicDecoder implements StreamDecoder {
         switch (delta.type) {
           case 'text_delta':
             if (typeof delta.text === 'string' && delta.text.length > 0) {
-              return [{ type: 'text', delta: delta.text }];
+              return this.thinkSplitter.push(delta.text);
             }
             return [];
-          case 'thinking_delta': {
-            if (typeof delta.thinking === 'string' && delta.thinking.length > 0) {
+          case 'thinking_delta':
+          case 'thought_delta':
+          case 'reasoning_delta': {
+            const chunk =
+              typeof delta.thinking === 'string'
+                ? delta.thinking
+                : typeof delta.thought === 'string'
+                  ? delta.thought
+                  : typeof delta.reasoning === 'string'
+                    ? delta.reasoning
+                    : typeof delta.text === 'string'
+                      ? delta.text
+                      : '';
+            if (chunk.length > 0) {
               const cur = this.pendingThinking.get(index) ?? { thinking: '', signature: '' };
-              cur.thinking += delta.thinking;
+              cur.thinking += chunk;
               this.pendingThinking.set(index, cur);
-              return [{ type: 'reasoning', delta: delta.thinking }];
+              return [{ type: 'reasoning', delta: chunk }];
             }
             return [];
           }
@@ -599,7 +625,7 @@ class AnthropicDecoder implements StreamDecoder {
           return [];
         }
         const pending = this.pendingBlocks.get(index);
-        if (!pending) return [];
+        if (!pending) return this.thinkSplitter.finish();
         this.pendingBlocks.delete(index);
         return [
           {
@@ -653,7 +679,7 @@ class AnthropicDecoder implements StreamDecoder {
   }
 
   finish(): { events: StreamEvent[]; stopReason: DoneReason } {
-    const events: StreamEvent[] = [];
+    const events: StreamEvent[] = [...this.thinkSplitter.finish()];
     const remaining = [...this.pendingBlocks.values()].sort((a, b) => a.index - b.index);
     for (const pending of remaining) {
       events.push({
@@ -745,10 +771,10 @@ export function createAnthropicProvider(
               ),
           );
 
-        if (!level || hasStrippedToolUse) {
-          maxTokens = req.maxOutputTokens ?? DEFAULT_MAX_TOKENS;
+        if (hasStrippedToolUse) {
+          maxTokens = req.maxOutputTokens ?? Math.min(16_384, traits.maxOutput);
         } else if (level === 'none' && traits.disable !== 'never') {
-          maxTokens = req.maxOutputTokens ?? DEFAULT_MAX_TOKENS;
+          maxTokens = req.maxOutputTokens ?? Math.min(16_384, traits.maxOutput);
           if (traits.disable === 'disabled' || traits.disable === 'between_tools') {
             thinkingOpts.thinking = { type: traits.disable };
           }
@@ -758,11 +784,13 @@ export function createAnthropicProvider(
               ? Math.min(req.maxOutputTokens, traits.maxOutput)
               : Math.min(64_000, traits.maxOutput);
           thinkingOpts.thinking = { type: 'adaptive', display: 'summarized' };
-          const supEffort = supportedClaudeEffort(level === 'none' ? 'low' : level, traits.efforts);
-          if (supEffort) {
-            thinkingOpts.output_config = { effort: supEffort };
+          if (level) {
+            const supEffort = supportedClaudeEffort(level === 'none' ? 'low' : level, traits.efforts);
+            if (supEffort) {
+              thinkingOpts.output_config = { effort: supEffort };
+            }
           }
-        } else if (traits.budget) {
+        } else if (traits.budget && level && level !== 'none') {
           const budget = THINKING_BUDGETS[level] ?? 2048;
           if (req.maxOutputTokens !== undefined && req.maxOutputTokens <= 1024) {
             maxTokens = req.maxOutputTokens;
@@ -785,7 +813,7 @@ export function createAnthropicProvider(
             }
           }
         } else {
-          maxTokens = req.maxOutputTokens ?? DEFAULT_MAX_TOKENS;
+          maxTokens = req.maxOutputTokens ?? Math.min(16_384, traits.maxOutput);
         }
 
         const payload: Record<string, unknown> = {

@@ -104,6 +104,7 @@ export interface Usage {
 export type StreamEvent =
   | { type: 'text'; delta: string }
   | { type: 'reasoning'; delta: string }
+  | { type: 'discard-prefix-as-reasoning' }
   | {
       type: 'reasoning-signature';
       signature: string;

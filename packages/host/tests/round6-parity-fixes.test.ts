@@ -78,11 +78,16 @@ describe('Round 6: /avatars/:id, artistic AI avatars, voice transcript persisten
     const setRes = await call('setAgentAvatarBytes', { id: agentId, pngBase64: png.toString('base64') });
     expect(setRes.status).toBe(200);
     expect(setRes.body.avatarVersion).toBe(2);
-    expect(setRes.body.avatarUrl).toBe(`/avatars/${agentId}?v=2`);
+    const signedUrl = setRes.body.avatarUrl as string;
+    expect(signedUrl).toContain(`/avatars/${agentId}?v=2&sig=`);
     expect(setRes.body.avatarDataUrl).toMatch(/^data:image\/png;base64,/);
 
-    // GET /avatars/:id WITHOUT Authorization header (like <img src> or SwiftUI AsyncImage)
-    const getRes = await http('GET', `/avatars/${agentId}?v=2`);
+    // Unsigned unauthenticated GET /avatars/:id MUST return 404 (no agent ID enumeration)
+    const unsignedRes = await http('GET', `/avatars/${agentId}?v=2`);
+    expect(unsignedRes.status).toBe(404);
+
+    // Signed GET /avatars/:id?v=2&sig=... WITHOUT Authorization header returns 200
+    const getRes = await http('GET', signedUrl);
     expect(getRes.status).toBe(200);
     expect(getRes.headers.get('content-type')).toBe('image/png');
     expect(getRes.headers.get('cache-control')).toBe('private, max-age=3600');
@@ -91,7 +96,7 @@ describe('Round 6: /avatars/:id, artistic AI avatars, voice transcript persisten
     expect(fetchedBuf.equals(png)).toBe(true);
 
     // ETag conditional 304
-    const notMod = await fetch(`${server.url}/avatars/${agentId}?v=2`, {
+    const notMod = await fetch(`${server.url}${signedUrl}`, {
       headers: { 'If-None-Match': '"av-2"' },
     });
     expect(notMod.status).toBe(304);

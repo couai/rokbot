@@ -512,9 +512,9 @@ export const LightboxModal: React.FC = () => {
 
   const clampInteractivePan = useCallback((rawX: number, rawY: number, nextScale: number) => {
     const vp = viewportRef.current?.getBoundingClientRect();
-    const img = mediaRef.current;
-    const frameW = img?.clientWidth || vp?.width || 800;
-    const frameH = img?.clientHeight || vp?.height || 600;
+    const el = mediaRef.current ?? videoRef.current;
+    const frameW = el?.clientWidth || vp?.width || 800;
+    const frameH = el?.clientHeight || vp?.height || 600;
     const vpW = vp?.width || 800;
     const vpH = vp?.height || 600;
     return clampLightboxInteractivePan(rawX, rawY, nextScale, frameW, frameH, vpW, vpH);
@@ -522,9 +522,9 @@ export const LightboxModal: React.FC = () => {
 
   const clampCurrentPan = useCallback((rawX: number, rawY: number, nextScale: number) => {
     const vp = viewportRef.current?.getBoundingClientRect();
-    const img = mediaRef.current;
-    const frameW = img?.clientWidth || vp?.width || 800;
-    const frameH = img?.clientHeight || vp?.height || 600;
+    const el = mediaRef.current ?? videoRef.current;
+    const frameW = el?.clientWidth || vp?.width || 800;
+    const frameH = el?.clientHeight || vp?.height || 600;
     const vpW = vp?.width || 800;
     const vpH = vp?.height || 600;
     return clampLightboxPan(rawX, rawY, nextScale, frameW, frameH, vpW, vpH);
@@ -953,7 +953,12 @@ export const LightboxModal: React.FC = () => {
   const handleViewportPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button !== undefined && e.button !== 0) return;
     const target = e.target as HTMLElement | null;
-    if (target?.closest('button, input, textarea, form, video')) return;
+    if (target?.closest('button, input, textarea, form')) return;
+    if (target?.closest('video')) {
+      const vRect = videoRef.current?.getBoundingClientRect();
+      const nearControls = Boolean(vRect && e.clientY >= vRect.bottom - 52);
+      if (scaleRef.current <= MIN_SCALE || nearControls) return;
+    }
 
     const pid = e.pointerId ?? 0;
     e.currentTarget.setPointerCapture?.(pid);
@@ -964,7 +969,7 @@ export const LightboxModal: React.FC = () => {
       (target === mediaRef.current || mediaRef.current.contains(target));
     const isTouch = e.pointerType === 'touch';
     const initialMode =
-      !isVideo && (scaleRef.current > MIN_SCALE || (startedOnImage && !isTouch)) ? 'pan' : 'undecided';
+      scaleRef.current > MIN_SCALE || (!isVideo && startedOnImage && !isTouch) ? 'pan' : 'undecided';
     gestureRef.current = {
       pointerId: pid,
       startX: e.clientX ?? 0,
@@ -1074,7 +1079,7 @@ export const LightboxModal: React.FC = () => {
   };
 
   const handleStageWheel = (e: React.WheelEvent<HTMLDivElement>) => {
-    if (isVideo) return;
+    if (isVideo && !e.ctrlKey && !e.metaKey) return;
     // Horizontal trackpad two-finger swipe to switch slides at 1x zoom
     if (
       scaleRef.current <= MIN_SCALE &&
@@ -1472,14 +1477,15 @@ export const LightboxModal: React.FC = () => {
         }}
         onWheel={handleStageWheel}
         onTouchStart={(e) => {
-          if (e.touches.length === 2 && !isVideo) {
+          if (e.touches.length === 2) {
             const dx = e.touches[0]!.clientX - e.touches[1]!.clientX;
             const dy = e.touches[0]!.clientY - e.touches[1]!.clientY;
             pinchDistRef.current = { dist: Math.hypot(dx, dy) || 1, startScale: scaleRef.current };
           }
         }}
         onTouchMove={(e) => {
-          if (e.touches.length === 2 && pinchDistRef.current && !isVideo) {
+          if (e.touches.length === 2 && pinchDistRef.current) {
+            if (e.cancelable) e.preventDefault();
             const dx = e.touches[0]!.clientX - e.touches[1]!.clientX;
             const dy = e.touches[0]!.clientY - e.touches[1]!.clientY;
             const cur = Math.hypot(dx, dy) || 1;
@@ -1558,8 +1564,18 @@ export const LightboxModal: React.FC = () => {
                   .finally(() => setVideoFallbackLoading(false));
               }}
               onClick={(e) => e.stopPropagation()}
+              onDoubleClick={(e) => {
+                const vRect = e.currentTarget.getBoundingClientRect();
+                if (e.clientY >= vRect.bottom - 52) return;
+                e.stopPropagation();
+                if (scaleRef.current > MIN_SCALE) {
+                  resetTransform(true);
+                } else {
+                  applyScaleAtFocal(2, e.clientX, e.clientY, true);
+                }
+              }}
               style={{
-                transform: `translate3d(${dragOffsetX + slideEnterOffsetX}px, ${dismissOffsetY}px, 0) scale(${dismissScale})`,
+                transform: `translate3d(${pan.x + dragOffsetX + slideEnterOffsetX}px, ${pan.y + dismissOffsetY}px, 0) scale(${scale * dismissScale})`,
                 transition: !gestureActive && animatedTransform ? ANIM_EASE : 'none',
               }}
               className={`${

@@ -1,6 +1,5 @@
 package dev.rokbot.app.ui.home
 
-import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
@@ -39,7 +38,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
-import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -49,12 +47,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.DialogWindowProvider
 import dev.rokbot.app.data.model.AgentSummary
 import dev.rokbot.app.data.repo.ChatRepository
 import dev.rokbot.app.ui.components.AgentAvatar
 import dev.rokbot.app.ui.components.LocalAvatarStyle
 import dev.rokbot.app.ui.components.RokBotLivingAvatar
+import dev.rokbot.app.ui.components.blockModalSheetBottomBounce
 import dev.rokbot.app.ui.components.normalizeShapeKey
 import dev.rokbot.app.ui.components.rememberRokBotHaptics
 import dev.rokbot.app.ui.theme.AvatarHelpers
@@ -163,17 +161,10 @@ fun CreateGroupSheet(
         sheetState = sheetState,
         dragHandle = null,
         containerColor = colors.bgHeader,
-        shape = RoundedCornerShape(topStart = RokBotRadius.sheet, topEnd = RokBotRadius.sheet)
+        shape = RoundedCornerShape(topStart = RokBotRadius.sheet, topEnd = RokBotRadius.sheet),
+        contentWindowInsets = { WindowInsets(0) }
     ) {
         BackHandler(enabled = creating) { /* Lock dismiss while creating */ }
-        val dialogView = LocalView.current
-        DisposableEffect(dialogView) {
-            (dialogView.parent as? DialogWindowProvider)?.window?.let { w ->
-                @Suppress("DEPRECATION")
-                w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
-            }
-            onDispose {}
-        }
 
         if (step == 2) {
             BackHandler(enabled = !creating) { step = 1 }
@@ -329,7 +320,7 @@ fun CreateGroupSheet(
                                         Text(tr("没有匹配的 Bot", "No matching Bots"), color = colors.textMuted, fontSize = 14.sp)
                                     }
                                 } else {
-                                    LazyColumn {
+                                    LazyColumn(modifier = Modifier.blockModalSheetBottomBounce()) {
                                         items(filteredCandidates, key = { it.id }) { agent ->
                                             val selected = agent.id in selectedIds
                                             val atLimit = !selected && selectedIds.size >= GROUP_MAX_MEMBERS

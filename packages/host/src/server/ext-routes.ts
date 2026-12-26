@@ -126,19 +126,15 @@ export async function handleExtRoutes(
       rows = deps.db.db
         .prepare('SELECT * FROM webhooks WHERE agent_id = ? ORDER BY created_at_ms DESC')
         .all(agentId) as Record<string, unknown>[];
-    } else if (auth.user.role === 'admin' || auth.hasAdminStepUp) {
-      rows = deps.db.db
-        .prepare('SELECT * FROM webhooks ORDER BY created_at_ms DESC')
-        .all() as Record<string, unknown>[];
     } else {
       rows = deps.db.db
         .prepare(
           `SELECT w.* FROM webhooks w
-           JOIN agents a ON a.id = w.agent_id
-           WHERE a.owner_user_id = ?
+           LEFT JOIN agents a ON a.id = w.agent_id
+           WHERE (a.owner_user_id = ? OR (w.agent_id IS NULL AND w.owner_user_id = ?))
            ORDER BY w.created_at_ms DESC`,
         )
-        .all(auth.user.id) as Record<string, unknown>[];
+        .all(auth.user.id, auth.user.id) as Record<string, unknown>[];
     }
     sendJson(res, 200, { ok: true, webhooks: rows.map(mapWebhookRow) });
     return true;
@@ -177,10 +173,10 @@ export async function handleExtRoutes(
     const now = Date.now();
     deps.db.db
       .prepare(
-        `INSERT INTO webhooks (id, agent_id, name, direction, target_url, events_json, secret, enabled, created_at_ms)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO webhooks (id, agent_id, owner_user_id, name, direction, target_url, events_json, secret, enabled, created_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
-      .run(id, agentId, name, direction, targetUrl, JSON.stringify(events), secret, enabled, now);
+      .run(id, agentId, auth.user.id, name, direction, targetUrl, JSON.stringify(events), secret, enabled, now);
 
     const created = deps.db.db.prepare('SELECT * FROM webhooks WHERE id = ?').get(id) as Record<string, unknown>;
     sendJson(res, 201, {
@@ -234,6 +230,13 @@ export async function handleExtRoutes(
 
     const body = ((await readJson(req, 32 * 1024).catch(() => ({}))) ?? {}) as Record<string, unknown>;
     if (row.target_url) {
+      const hookOwnerId = row.owner_user_id
+        ? String(row.owner_user_id)
+        : row.agent_id
+          ? deps.db.getAgentRecord(String(row.agent_id))?.ownerUserId
+          : undefined;
+      const hookOwnerRole = hookOwnerId ? deps.db.getUserById(hookOwnerId)?.role : undefined;
+      const allowLocalhost = hookOwnerRole === 'admin';
       const delivery = await deliverOutboundWebhook(
         deps.db,
         {
@@ -244,6 +247,8 @@ export async function handleExtRoutes(
         },
         'test',
         { test: true, webhookId, agentId: row.agent_id ?? null },
+        undefined,
+        { allowLocalhost },
       );
       sendJson(res, 200, { ok: delivery.ok, delivery });
       return true;

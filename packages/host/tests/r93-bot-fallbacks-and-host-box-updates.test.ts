@@ -494,4 +494,154 @@ describe('r93: per-bot multi-fallbacks, host self-update, and box image updater'
     expect(containerName).toBe('rokbot-box-native');
     expect(ops.some((o) => o === 'DELETE /containers/ctr-new')).toBe(true);
   });
+
+  it('avoids false-positive Box digest update when Docker socket is unavailable and local digest is unknown', async () => {
+    const remoteDigest = 'sha256:b3add2502466ed688795bfcb0b5309d4e1038c501f5b133f73c236a318f6ccdb';
+    const otherDigest = 'sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+    const missingSocket = path.join(os.tmpdir(), `rokbot-missing-sock-${Date.now()}`);
+
+    const mockFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.endsWith('/box.json')) {
+        return new Response(
+          JSON.stringify({
+            platform: 'box',
+            version: '0.1.15',
+            image: 'ghcr.io/hongfaqiu/rokbot-box:latest',
+            imageDigest: 'sha256:db7e8361fe4014fff6acef979eb6a8177f57bb429af3306dada494277c1f8dfd',
+            releaseNotes: 'v0.1.15 notes',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/v2/hongfaqiu/rokbot-box/manifests/latest')) {
+        return new Response('', {
+          status: 200,
+          headers: { 'docker-content-digest': remoteDigest },
+        });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const { server } = await startTempHost({ fetchImpl: mockFetch, dockerSocketPath: missingSocket });
+    await server.updates.syncNow({ platforms: ['box'] });
+
+    // 1. No Docker socket, running Box 0.1.18 without imageDigest, cloud manifest at 0.1.15 -> NOT updateAvailable
+    const updater = new BoxUpdaterService(server.db, server.bus, server.boxManager, server.updates, {
+      fetchImpl: mockFetch,
+      dockerSocketPath: missingSocket,
+      healthCheckFn: async () => ({ ok: true, version: '0.1.0', imageVersion: '0.1.18' }),
+    });
+    updater.updateConfig({
+      upstreamImage: 'ghcr.io/hongfaqiu/rokbot-box:latest',
+      containerName: 'rokbot-v01-box',
+    });
+
+    const st = await updater.checkForUpdates({ refresh: true });
+    expect(st.dockerSocketAvailable).toBe(false);
+    expect(st.containerFound).toBe(false);
+    expect(st.canAutoApply).toBe(false);
+    expect(st.boxReachable).toBe(true);
+    expect(st.containerName).toBe('rokbot-v01-box');
+    expect(st.currentImageVersion).toBe('0.1.18');
+    expect(st.currentDigest).toBeNull();
+    expect(st.remoteDigest).toBe(remoteDigest);
+    expect(st.digestCheckUnavailable).toBe(true);
+    expect(st.updateAvailable).toBe(false);
+    expect(st.updateReason).toBeNull();
+    expect(st.manualCommand).toContain('rokbot-v01-box');
+
+    // 2. Older Box version (0.1.14 < 0.1.15 manifest) still surfaces cloud_manifest_update
+    const updaterOlder = new BoxUpdaterService(server.db, server.bus, server.boxManager, server.updates, {
+      fetchImpl: mockFetch,
+      dockerSocketPath: missingSocket,
+      healthCheckFn: async () => ({ ok: true, version: '0.1.0', imageVersion: '0.1.14' }),
+    });
+    const stOlder = await updaterOlder.checkForUpdates({ refresh: true });
+    expect(stOlder.updateAvailable).toBe(true);
+    expect(stOlder.updateReason).toBe('cloud_manifest_update');
+
+    // 3. When boxd /health reports imageDigest, exact digest comparison works without Docker socket
+    const updaterSameDigest = new BoxUpdaterService(server.db, server.bus, server.boxManager, server.updates, {
+      fetchImpl: mockFetch,
+      dockerSocketPath: missingSocket,
+      healthCheckFn: async () => ({ ok: true, version: '0.1.0', imageVersion: '0.1.18', imageDigest: remoteDigest }),
+    });
+    const stSame = await updaterSameDigest.checkForUpdates({ refresh: true });
+    expect(stSame.digestCheckUnavailable).toBe(false);
+    expect(stSame.updateAvailable).toBe(false);
+
+    const updaterDiffDigest = new BoxUpdaterService(server.db, server.bus, server.boxManager, server.updates, {
+      fetchImpl: mockFetch,
+      dockerSocketPath: missingSocket,
+      healthCheckFn: async () => ({ ok: true, version: '0.1.0', imageVersion: '0.1.18', imageDigest: otherDigest }),
+    });
+    const stDiff = await updaterDiffDigest.checkForUpdates({ refresh: true });
+    expect(stDiff.digestCheckUnavailable).toBe(false);
+    expect(stDiff.updateAvailable).toBe(true);
+    expect(stDiff.updateReason).toBe('upstream_image_digest_changed');
+
+    // 4. Unreachable Box with no known version/digest does not falsely trigger cloud_manifest_update
+    const updaterOffline = new BoxUpdaterService(server.db, server.bus, server.boxManager, server.updates, {
+      fetchImpl: mockFetch,
+      dockerSocketPath: missingSocket,
+      healthCheckFn: async () => ({ ok: false }),
+    });
+    const stOffline = await updaterOffline.checkForUpdates({ refresh: true });
+    expect(stOffline.boxReachable).toBe(false);
+    expect(stOffline.updateAvailable).toBe(false);
+    expect(stOffline.updateReason).toBeNull();
+  });
+
+  it('renders unverified local digest and configured container info cleanly in the update modal', async () => {
+    let renderedHtml = '';
+    const context = vm.createContext({
+      window: {},
+      document: { getElementById: () => null },
+    });
+    vm.runInContext(ADMIN_UI_CORE_JS, context);
+    context.openModal = (_title: string, html: string) => {
+      renderedHtml = html;
+    };
+
+    context.state.updatesOverview = {
+      host: { updateAvailable: false, currentVersion: '0.1.24', latestVersion: '0.1.24' },
+      box: {
+        configuredImage: 'ghcr.io/hongfaqiu/rokbot-box:latest',
+        containerName: 'rokbot-v01-box',
+        containerFound: false,
+        boxReachable: true,
+        dockerSocketAvailable: false,
+        currentDigest: null,
+        digestCheckUnavailable: true,
+        currentImageVersion: '0.1.18',
+        remoteDigest: 'sha256:b3add2502466ed688795bfcb0b5309d4e1038c501f5b133f73c236a318f6ccdb',
+        updateAvailable: false,
+        updateReason: null,
+        canAutoApply: false,
+        unavailableReason: '未检测到 Docker Socket',
+        manualCommand: 'docker pull ghcr.io/hongfaqiu/rokbot-box:latest # rokbot-v01-box',
+      },
+    };
+
+    expect(context.getUpdateBadgeInfo()).toBeNull();
+    await context.openSystemUpdateModal(false);
+    expect(renderedHtml).toContain('本地 Digest 未校验');
+    expect(renderedHtml).toContain('rokbot-v01-box');
+    expect(renderedHtml).toContain('v0.1.18');
+    expect(renderedHtml).toContain('上游 sha256:b3add2502466');
+    expect(renderedHtml).not.toContain('未找到容器');
+    expect(renderedHtml).not.toContain('上游镜像 Digest 已变更');
+
+    // When containerName is unset and no Docker socket, online Box shows "Box 在线" instead of "未找到容器"
+    context.state.updatesOverview.box.containerName = null;
+    await context.openSystemUpdateModal(false);
+    expect(renderedHtml).toContain('Box 在线');
+    expect(renderedHtml).not.toContain('未找到容器');
+
+    // When Docker socket IS available and containerName is null, shows "未找到容器"
+    context.state.updatesOverview.box.dockerSocketAvailable = true;
+    await context.openSystemUpdateModal(false);
+    expect(renderedHtml).toContain('未找到容器');
+  });
 });

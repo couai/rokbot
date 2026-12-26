@@ -4,7 +4,7 @@ import type { EventBus } from '../events/bus.js';
 import type { CuaRelay } from '../kernel/cua-relay.js';
 import type { HostDatabase } from '../storage/db.js';
 import { badRequest, forbidden, notFound, readJson, sendJson, unauthorized } from '../util/http.js';
-import { getPluginEngine } from './engine.js';
+import { getPluginEngine, redactPluginConfig } from './engine.js';
 import {
   AGY_REMOTE_MOUNT_PREFIX,
   AGY_REMOTE_PLUGIN_ID,
@@ -128,9 +128,12 @@ export async function handlePluginRoutes(
 
   /* ---------------------- /local/plugins ---------------------- */
   if (pathname === '/local/plugins' && method === 'GET') {
-    const plugins = engine.listInstalled();
+    const isAdmin = auth.user.role === 'admin';
+    const plugins = engine.listInstalled().map((p) => (isAdmin ? p : { ...p, config: redactPluginConfig(p.config) }));
     const machines = [
-      { machineId: 'local', hostname: 'host-native', platform: process.platform, connected: true, plugins },
+      ...(isAdmin
+        ? [{ machineId: 'local', hostname: 'host-native', platform: process.platform, connected: true, plugins }]
+        : []),
       ...deps.cuaRelay.listComputers(auth.user.id, auth.user.role).map((comp) => ({
         machineId: comp.id,
         hostname: comp.hostname ?? comp.label,
@@ -150,18 +153,22 @@ export async function handlePluginRoutes(
   }
 
   if (pathname === '/local/plugins/agy-remote/machines' && method === 'GET') {
-    const machines = await listAgyMachines(deps.agyRuntime, auth.user.id);
+    const machines = await listAgyMachines(deps.agyRuntime, auth.user.id, auth.user.role);
     sendJson(res, 200, { ok: true, machines });
     return true;
   }
 
   if (pathname === '/local/plugins/agy-remote/overview' && method === 'GET') {
+    const isAdmin = auth.user.role === 'admin';
     const plugin = engine.getInstalled(AGY_REMOTE_PLUGIN_ID);
     const config = plugin?.config ?? {};
-    const health = await fetchAgyHealth(config, deps.agyRuntime, auth.user.id);
+    const health = await fetchAgyHealth(config, deps.agyRuntime, auth.user.id, undefined, auth.user.role);
     let projects: unknown[] = [];
     if (health.online && health.hubOnline) {
-      const target = await resolveAgyTarget(config, deps.agyRuntime, auth.user.id, undefined, { preferDirectHttp: true });
+      const target = await resolveAgyTarget(config, deps.agyRuntime, auth.user.id, undefined, {
+        preferDirectHttp: true,
+        userRole: auth.user.role,
+      });
       if (target?.kind === 'http') {
         projects = await listAgyProjects(target.url, { mountPrefix: AGY_REMOTE_MOUNT_PREFIX }).catch(() => []);
       }
@@ -170,7 +177,7 @@ export async function handlePluginRoutes(
     sendJson(res, 200, {
       ok: true,
       enabled: plugin?.enabled ?? false,
-      config,
+      config: isAdmin ? config : redactPluginConfig(config),
       health,
       projects,
       triggers: trig ? trig.listTriggers({ pluginId: AGY_REMOTE_PLUGIN_ID, userId: auth.user.id, role: auth.user.role }) : [],
@@ -236,16 +243,36 @@ export async function handlePluginRoutes(
   }
 
   if (pathname === '/local/plugins/runtime' && method === 'GET') {
-    const agentId = url.searchParams.get('agentId')?.trim() || 'main';
+    const rawAgentId = url.searchParams.get('agentId')?.trim();
+    const agentId =
+      rawAgentId ||
+      (deps.db.db
+        .prepare('SELECT id FROM agents WHERE owner_user_id = ? ORDER BY created_at_ms ASC LIMIT 1')
+        .get(auth.user.id) as { id?: string } | undefined)?.id ||
+      '';
+    if (rawAgentId) {
+      if (deps.auth) {
+        deps.auth.assertAgentAccess(auth, rawAgentId);
+      } else {
+        const ag = deps.db.getAgentRecord(rawAgentId);
+        if (!ag || ag.ownerUserId !== auth.user.id) {
+          throw forbidden('access denied to target agent');
+        }
+      }
+    }
     sendJson(res, 200, engine.buildRuntime(agentId));
     return true;
   }
 
   if (pathname === '/local/plugins/marketplace' && method === 'GET') {
+    const isAdmin = auth.user.role === 'admin';
     const q = url.searchParams.get('q') ?? '';
     const cat = url.searchParams.get('category') ?? 'all';
     const result = await engine.listMarketplaceWithRemote(q, cat);
-    sendJson(res, 200, { ok: true, ...result });
+    const items = isAdmin
+      ? result.items
+      : result.items.map((item) => ({ ...item, config: redactPluginConfig(item.config) }));
+    sendJson(res, 200, { ok: true, ...result, items });
     return true;
   }
 
@@ -379,12 +406,15 @@ export async function handlePluginRoutes(
     const pluginId = decodeURIComponent(actionMatch[1]!);
     const body = (await readJson(req, 64 * 1024)) as Record<string, unknown>;
     const reqAgentId = typeof body.agentId === 'string' && body.agentId.trim() ? body.agentId.trim() : undefined;
+    if (pluginId === 'markdown-exporter' && !reqAgentId) {
+      throw badRequest('agentId is required for markdown-exporter');
+    }
     if (reqAgentId) {
       if (deps.auth) {
         deps.auth.assertAgentAccess(auth, reqAgentId);
       } else {
         const ag = deps.db.getAgentRecord(reqAgentId);
-        if (!ag || (auth.user.role !== 'admin' && ag.ownerUserId !== auth.user.id)) {
+        if (!ag || ag.ownerUserId !== auth.user.id) {
           throw forbidden('access denied to target agent');
         }
       }
@@ -439,8 +469,10 @@ export async function handlePluginRoutes(
     if (pluginId === 'cua-driver') {
       const comp = deps.cuaRelay.getComputer(machineId);
       if (!comp) throw notFound(`computer not found: ${machineId}`);
-      if (auth.user.role !== 'admin' && comp.userId && comp.userId !== auth.user.id) {
-        throw forbidden('access denied to computer');
+      if (!comp.userId || comp.userId !== auth.user.id) {
+        if (auth.user.role !== 'admin' || (comp.userId && comp.userId !== auth.user.id)) {
+          throw forbidden('access denied to computer');
+        }
       }
       const cmdArgs = body.args && typeof body.args === 'object' ? (body.args as Record<string, unknown>) : {};
       const action = command.startsWith('cua_') ? command.slice(4) : command;
@@ -458,8 +490,23 @@ export async function handlePluginRoutes(
     }
     const installed = engine.getInstalled(pluginId);
     if (installed && installed.enabled) {
+      const reqAgentId = typeof body.agentId === 'string' && body.agentId.trim() ? body.agentId.trim() : undefined;
+      if (pluginId === 'markdown-exporter' && !reqAgentId) {
+        throw badRequest('agentId is required for markdown-exporter');
+      }
+      if (reqAgentId) {
+        if (deps.auth) {
+          deps.auth.assertAgentAccess(auth, reqAgentId);
+        } else {
+          const ag = deps.db.getAgentRecord(reqAgentId);
+          if (!ag || ag.ownerUserId !== auth.user.id) {
+            throw forbidden('access denied to target agent');
+          }
+        }
+      }
       const result = await engine.executeAction(pluginId, {
         actionId: command,
+        agentId: reqAgentId,
         userId: auth.user.id,
         payload: {
           ...(body.args && typeof body.args === 'object' ? (body.args as Record<string, unknown>) : {}),

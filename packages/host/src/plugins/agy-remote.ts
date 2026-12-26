@@ -8,6 +8,7 @@ import type { Duplex } from 'node:stream';
 import type { AuthContext } from '../auth/service.js';
 import type { EventBus } from '../events/bus.js';
 import type { HostDatabase } from '../storage/db.js';
+import { isHttpsRequest } from '../util/http.js';
 import {
   AgyEmbeddedProxy,
   discoverAntigravityHub,
@@ -290,6 +291,7 @@ export function createAgyRuntimeContext(opts?: {
 export async function listAgyMachines(
   runtime: AgyRuntimeContext | undefined,
   userId?: string,
+  userRole: 'admin' | 'member' = 'member',
 ): Promise<AgyDiscoveredMachine[]> {
   if (!runtime) return [];
   const out: AgyDiscoveredMachine[] = [];
@@ -309,22 +311,24 @@ export async function listAgyMachines(
       caffeinate: m.caffeinate,
     });
   }
-  const localHub = discoverAntigravityHub();
-  if (localHub) {
-    out.push({
-      machineId: 'host-local',
-      label: 'Host 本机',
-      platform: process.platform,
-      hubOnline: true,
-      hubPid: localHub.pid,
-      hubPort: localHub.httpPort,
-      runningCount: 0,
-      tailcatLink: null,
-      lanUrl: null,
-      transport: 'local-hub',
-      isHostLocal: true,
-      caffeinate: runtime.localProxy.getCaffeinateStatus(),
-    });
+  if (userRole === 'admin') {
+    const localHub = discoverAntigravityHub();
+    if (localHub) {
+      out.push({
+        machineId: 'host-local',
+        label: 'Host 本机',
+        platform: process.platform,
+        hubOnline: true,
+        hubPid: localHub.pid,
+        hubPort: localHub.httpPort,
+        runningCount: 0,
+        tailcatLink: null,
+        lanUrl: null,
+        transport: 'local-hub',
+        isHostLocal: true,
+        caffeinate: runtime.localProxy.getCaffeinateStatus(),
+      });
+    }
   }
   return out;
 }
@@ -334,10 +338,13 @@ export async function resolveAgyTarget(
   runtime?: AgyRuntimeContext,
   userId?: string,
   preferredMachineId?: string | null,
-  opts?: { allowMachineFallback?: boolean; preferDirectHttp?: boolean },
+  opts?: { allowMachineFallback?: boolean; preferDirectHttp?: boolean; userRole?: 'admin' | 'member' },
 ): Promise<AgyResolvedTarget | null> {
+  const userRole: 'admin' | 'member' = opts?.userRole ?? (userId ? 'member' : 'admin');
+  const isAdmin = userRole === 'admin';
   const configuredRaw = typeof config.upstreamUrl === 'string' ? config.upstreamUrl.trim() : '';
   if (configuredRaw && configuredRaw.toLowerCase() !== 'auto') {
+    if (!isAdmin) return null;
     if (isTailcatLink(configuredRaw) && runtime) {
       const fwdUrl = await runtime.tailcatForwarder.resolve(configuredRaw);
       if (fwdUrl) {
@@ -352,6 +359,7 @@ export async function resolveAgyTarget(
   // Tier 2: Connected controlled desktop machines for this user
   if (runtime && userId) {
     if (preferredMachineId === 'host-local') {
+      if (!isAdmin) return null;
       const localUrl = await runtime.getLocalProxyUrl();
       if (localUrl) {
         return { kind: 'http', url: localUrl, transport: 'local-hub', machineId: 'host-local', label: 'Host 本机' };
@@ -389,6 +397,9 @@ export async function resolveAgyTarget(
       }
     }
   }
+
+  // Tiers 3 & 4 expose Host machine Antigravity Hub / local loopback proxy -> strictly admin-only
+  if (!isAdmin) return null;
 
   // Tier 3: Auto-discover Antigravity Desktop Hub directly on this Host machine
   if (runtime) {
@@ -439,9 +450,10 @@ export async function fetchAgyHealth(
   runtime?: AgyRuntimeContext,
   userId?: string,
   preferredMachineId?: string | null,
+  userRole: 'admin' | 'member' = 'member',
 ): Promise<AgyRemoteHealth> {
-  const machines = await listAgyMachines(runtime, userId);
-  const target = await resolveAgyTarget(config, runtime, userId, preferredMachineId);
+  const machines = await listAgyMachines(runtime, userId, userRole);
+  const target = await resolveAgyTarget(config, runtime, userId, preferredMachineId, { userRole });
   if (!target) {
     return {
       online: false,
@@ -549,10 +561,14 @@ export async function toggleAgyCaffeinate(
   runtime?: AgyRuntimeContext,
   userId?: string,
   preferredMachineId?: string | null,
+  userRole: 'admin' | 'member' = 'member',
 ): Promise<{ ok: boolean; enabled: boolean; pid: number | null; since: number | null; error?: string }> {
-  const target = await resolveAgyTarget(config, runtime, userId, preferredMachineId);
+  const target = await resolveAgyTarget(config, runtime, userId, preferredMachineId, { userRole });
   if (!target) {
     return { ok: false, enabled: false, pid: null, since: null, error: 'agy-remote unreachable' };
+  }
+  if (userRole !== 'admin' && (target.transport === 'local-hub' || target.transport === 'legacy-proxy')) {
+    return { ok: false, enabled: false, pid: null, since: null, error: 'admin permission required' };
   }
   try {
     let nextEnabled = enabled;
@@ -590,10 +606,14 @@ export async function discoverAgyLanPorts(
   runtime?: AgyRuntimeContext,
   userId?: string,
   preferredMachineId?: string | null,
+  userRole: 'admin' | 'member' = 'member',
 ): Promise<{ ok: boolean; ports: AgyRemotePortEntry[]; error?: string }> {
-  const target = await resolveAgyTarget(config, runtime, userId, preferredMachineId);
+  const target = await resolveAgyTarget(config, runtime, userId, preferredMachineId, { userRole });
   if (!target) {
     return { ok: false, ports: [], error: 'agy-remote unreachable' };
+  }
+  if (userRole !== 'admin' && (target.transport === 'local-hub' || target.transport === 'legacy-proxy')) {
+    return { ok: false, ports: [], error: 'admin permission required' };
   }
   try {
     const res =
@@ -612,8 +632,9 @@ export async function testAgyPush(
   runtime?: AgyRuntimeContext,
   userId?: string,
   preferredMachineId?: string | null,
+  userRole: 'admin' | 'member' = 'member',
 ): Promise<{ ok: boolean; data?: Record<string, unknown>; error?: string }> {
-  const target = await resolveAgyTarget(config, runtime, userId, preferredMachineId);
+  const target = await resolveAgyTarget(config, runtime, userId, preferredMachineId, { userRole });
   if (!target) {
     return { ok: false, error: 'agy-remote unreachable' };
   }
@@ -1145,12 +1166,13 @@ function checkAgyAuth(
   url: URL,
   auth: AuthContext | null,
   deps: AgyRemoteHttpDeps,
-): { ok: true; userId: string; setCookieValue?: string } | { ok: false } {
+): { ok: true; userId: string; userRole: 'admin' | 'member'; setCookieValue?: string } | { ok: false } {
   if (auth) {
     const existingSess = verifyAgySessionCookie(deps.db, req.headers.cookie);
     return {
       ok: true,
       userId: auth.user.id,
+      userRole: auth.user.role,
       setCookieValue:
         existingSess && existingSess.userId === auth.user.id
           ? undefined
@@ -1161,16 +1183,21 @@ function checkAgyAuth(
   if (ticket) {
     const verified = deps.engine.verifyUiTicketDetails(AGY_REMOTE_PLUGIN_ID, ticket);
     if (verified) {
+      const user = deps.db.getUserById(verified.userId);
+      if (!user) return { ok: false };
       return {
         ok: true,
         userId: verified.userId,
+        userRole: user.role,
         setCookieValue: signSessionCookieValue(deps.db, verified.userId),
       };
     }
   }
   const sess = verifyAgySessionCookie(deps.db, req.headers.cookie);
   if (sess) {
-    return { ok: true, userId: sess.userId };
+    const user = deps.db.getUserById(sess.userId);
+    if (!user) return { ok: false };
+    return { ok: true, userId: sess.userId, userRole: user.role };
   }
   return { ok: false };
 }
@@ -1212,15 +1239,16 @@ export async function handleAgyRemoteHttp(
   }
 
   const cookiesToSet: string[] = [];
+  const secureAttr = isHttpsRequest(req) ? '; Secure' : '';
   if (authCheck.setCookieValue) {
     cookiesToSet.push(
-      `${AGY_REMOTE_SESSION_COOKIE}=${encodeURIComponent(authCheck.setCookieValue)}; Path=${AGY_REMOTE_MOUNT_PREFIX}; HttpOnly; SameSite=Lax; Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}`,
+      `${AGY_REMOTE_SESSION_COOKIE}=${encodeURIComponent(authCheck.setCookieValue)}; Path=${AGY_REMOTE_MOUNT_PREFIX}; HttpOnly; SameSite=Lax; Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}${secureAttr}`,
     );
   }
   const queryMachine = url.searchParams.get('machine')?.trim() || null;
   if (queryMachine) {
     cookiesToSet.push(
-      `${AGY_REMOTE_MACHINE_COOKIE}=${encodeURIComponent(queryMachine)}; Path=${AGY_REMOTE_MOUNT_PREFIX}; HttpOnly; SameSite=Lax; Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}`,
+      `${AGY_REMOTE_MACHINE_COOKIE}=${encodeURIComponent(queryMachine)}; Path=${AGY_REMOTE_MOUNT_PREFIX}; HttpOnly; SameSite=Lax; Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}${secureAttr}`,
     );
   }
   const refererMachine = getMachineFromReferer(req.headers.referer);
@@ -1239,7 +1267,22 @@ export async function handleAgyRemoteHttp(
 
   const target = await resolveAgyTarget(plugin.config, deps.runtime, authCheck.userId, preferredMachineId, {
     allowMachineFallback: !queryMachine,
+    userRole: authCheck.userRole,
   });
+  const reqSubPath = stripTicketFromPath(req.url || `${pathname}${url.search}`).slice(AGY_REMOTE_MOUNT_PREFIX.length) || '/';
+  if (
+    target &&
+    authCheck.userRole !== 'admin' &&
+    (target.transport === 'local-hub' || target.transport === 'legacy-proxy') &&
+    (reqSubPath.startsWith('/__agy_lan/') ||
+      reqSubPath.startsWith('/__lan/') ||
+      reqSubPath.startsWith('/__agy_brain/') ||
+      reqSubPath.startsWith('/__agy_caffeinate'))
+  ) {
+    res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify({ ok: false, error: 'admin permission required for host-local proxy endpoint' }));
+    return true;
+  }
   if (!target) {
     const wantsHtml = String(req.headers.accept ?? '').includes('text/html');
     const headers: Record<string, string | string[]> = { 'Cache-Control': 'no-store' };
@@ -1563,6 +1606,7 @@ export async function handleAgyRemoteUpgrade(
   const preferredMachineId = queryMachine ?? refererMachine ?? getMachineCookie(req.headers.cookie);
   const target = await resolveAgyTarget(plugin.config, deps.runtime, authCheck.userId, preferredMachineId, {
     allowMachineFallback: !queryMachine,
+    userRole: authCheck.userRole,
   });
   if (!target) {
     socket.write('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n');
@@ -1662,6 +1706,7 @@ export class AgyRemoteEventBridge {
     { ts: number; projectId?: string; projectName?: string; title?: string; workspace?: string }
   >();
   private readonly warnLastAt = new Map<string, number>();
+  private readonly recentDispatchedEvents = new Map<string, number>();
   private backoffMs = 3_000;
 
   constructor(
@@ -1867,15 +1912,35 @@ export class AgyRemoteEventBridge {
     rawInfo: Record<string, unknown>,
     opts: { ownerUserId?: string; machineId?: string; broadcast?: boolean; trajInfo?: Record<string, unknown> } = {},
   ): Promise<void> {
+    const convKey = String(rawInfo.conversationId ?? rawInfo.id ?? '').trim();
+    if (convKey) {
+      const dedupeKey = `${target?.key ?? 'global'}:${eventName}:${convKey}`;
+      const now = Date.now();
+      const prevAt = this.recentDispatchedEvents.get(dedupeKey) ?? 0;
+      if (now - prevAt < 5_000) {
+        return;
+      }
+      this.recentDispatchedEvents.set(dedupeKey, now);
+      if (this.recentDispatchedEvents.size > 256) {
+        for (const [k, ts] of this.recentDispatchedEvents) {
+          if (now - ts >= 10_000) this.recentDispatchedEvents.delete(k);
+        }
+      }
+    }
     const enriched = await this.enrichEventPayload(target, rawInfo, opts.trajInfo);
     const machineId = opts.machineId ?? target?.machineId;
     if (opts.broadcast && eventName === 'task_done') {
       this.broadcastTaskDone(
         enriched as { id?: string; title?: string; elapsedSec?: number },
         machineId,
+        opts.ownerUserId ?? target?.ownerUserId,
       );
     }
-    await this.emitToTriggers(eventName, enriched, opts.ownerUserId ?? target?.ownerUserId);
+    const resolvedOwner =
+      opts.ownerUserId ??
+      target?.ownerUserId ??
+      ((this.db.db.prepare("SELECT id FROM users WHERE role = 'admin' ORDER BY created_at_ms ASC LIMIT 1").get() as { id?: string } | undefined)?.id);
+    await this.emitToTriggers(eventName, enriched, resolvedOwner);
   }
 
   private emitToTriggers(
@@ -2204,7 +2269,11 @@ export class AgyRemoteEventBridge {
     this.req = req;
   }
 
-  private broadcastTaskDone(info: { id?: string; title?: string; elapsedSec?: number }, machineId?: string): void {
+  private broadcastTaskDone(
+    info: { id?: string; title?: string; elapsedSec?: number },
+    machineId?: string,
+    ownerUserId?: string,
+  ): void {
     const title = '反重力 · 任务完成';
     const body = info.title ? `${info.title}${info.elapsedSec ? ` (${info.elapsedSec}s)` : ''}` : 'Antigravity 对话任务已完成';
     const qs = new URLSearchParams();
@@ -2212,7 +2281,10 @@ export class AgyRemoteEventBridge {
     if (machineId) qs.set('machine', machineId);
     const deepLink = `rokbot://plugins/agy-remote${qs.toString() ? `?${qs.toString()}` : ''}`;
     const now = Date.now();
-    const users = this.db.db.prepare('SELECT id FROM users').all() as Array<{ id: string }>;
+    // Scope notifications strictly to tunnel owner, or admins only for host-local targets
+    const users = ownerUserId
+      ? ([{ id: ownerUserId }] as Array<{ id: string }>)
+      : (this.db.db.prepare("SELECT id FROM users WHERE role = 'admin'").all() as Array<{ id: string }>);
     for (const u of users) {
       const id = `agy-done-${crypto.randomUUID()}`;
       try {

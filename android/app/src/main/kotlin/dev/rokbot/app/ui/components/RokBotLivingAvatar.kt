@@ -143,6 +143,7 @@ fun RokBotLivingAvatar(
     livingState: BotLivingState? = null,
     pokeTrigger: Int = 0,
     idleAnimated: Boolean = false,
+    animateIdleOrb: Boolean = true,
     modifier: Modifier = Modifier
 ) {
     val colors = RokBotPalette
@@ -150,7 +151,7 @@ fun RokBotLivingAvatar(
     val isDark = colors.isDark
     val effectiveState = livingState ?: if (isActive) BotLivingState.WORKING else BotLivingState.IDLE
     val activeFlag = effectiveState != BotLivingState.IDLE && effectiveState != BotLivingState.DROWSY
-    val shouldRunLoop = !reducedMotion && (effectiveState != BotLivingState.IDLE || idleAnimated || (style == BotAvatarStyle.orb && size >= 16.dp))
+    val shouldRunLoop = !reducedMotion && (effectiveState != BotLivingState.IDLE || idleAnimated || (animateIdleOrb && style == BotAvatarStyle.orb && size >= 16.dp))
 
     val cycleMs = when (effectiveState) {
         BotLivingState.IDLE -> 5700

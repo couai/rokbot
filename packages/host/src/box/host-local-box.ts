@@ -88,10 +88,22 @@ const MAX_CHUNK_BYTES = 8 * 1024 * 1024;
 
 const SCRUBBED_HOST_ENV_KEYS = [
   'ROKBOT_ADMIN_PASSWORD',
+  'ROKBOT_VAULT_KEY',
   'ROKBOT_VAULT_MASTER_KEY',
   'ROKBOT_BOX_TOKEN',
   'BOXD_TOKEN',
 ];
+
+export function sanitizeHostChildEnv(env: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(env)) {
+    if (v === undefined) continue;
+    if (SCRUBBED_HOST_ENV_KEYS.includes(k)) continue;
+    if (/^ROKBOT_.*(KEY|SECRET|TOKEN|PASSWORD)$/i.test(k)) continue;
+    out[k] = v;
+  }
+  return out;
+}
 
 const ALWAYS_DENIED_PREFIXES = [
   '/proc',
@@ -381,13 +393,10 @@ export class HostLocalBoxClient implements BoxClientLike {
   }
 
   private buildChildEnv(extra?: Record<string, string>): NodeJS.ProcessEnv {
-    const env: NodeJS.ProcessEnv = { ...process.env };
-    for (const key of SCRUBBED_HOST_ENV_KEYS) {
-      delete env[key];
-    }
+    const env: NodeJS.ProcessEnv = sanitizeHostChildEnv(process.env);
     if (extra) {
       for (const [k, v] of Object.entries(extra)) {
-        if (!SCRUBBED_HOST_ENV_KEYS.includes(k)) {
+        if (!SCRUBBED_HOST_ENV_KEYS.includes(k) && !/^ROKBOT_.*(KEY|SECRET|TOKEN|PASSWORD)$/i.test(k)) {
           env[k] = String(v);
         }
       }

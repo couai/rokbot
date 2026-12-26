@@ -72,6 +72,7 @@ struct SettingsView: View {
     @State private var autoTimeZone: Bool = true
     @State private var autoReviewEnabled: Bool = false
     @State private var localToolPermission: String = "ask"
+    @State private var highRiskCommandApprovalEnabled: Bool = true
     @State private var notificationsEnabled: Bool = true
     @State private var notificationFrequency: String = "every-reply"
     @State private var notificationSound: String = LocalNotificationManager.shared.selectedSound
@@ -80,6 +81,7 @@ struct SettingsView: View {
     @State private var savingTz = false
     @State private var savingAutoReview = false
     @State private var savingToolPerm = false
+    @State private var savingHighRiskApproval = false
     @State private var savingNotif = false
     @State private var savingFreq = false
     @State private var mutationError: String? = nil
@@ -119,6 +121,10 @@ struct SettingsView: View {
 
     private var isMemberRole: Bool {
         accountRole.lowercased() == "member"
+    }
+
+    private var isAdminRole: Bool {
+        accountRole.lowercased() == "admin"
     }
 
     private var accountHostLabel: String {
@@ -310,7 +316,7 @@ struct SettingsView: View {
                                 .padding(.vertical, 12)
                                 .id("streaming")
 
-                                if !isMemberRole {
+                                if isAdminRole {
                                     RokBotDivider()
 
                                     navRow(
@@ -350,7 +356,7 @@ struct SettingsView: View {
                                 }
                                 .id("task-progress")
 
-                                if !isMemberRole {
+                                if isAdminRole {
                                     RokBotDivider()
 
                                     HStack(spacing: 12) {
@@ -396,6 +402,36 @@ struct SettingsView: View {
                                     }
                                     .padding(.horizontal, 16)
                                     .frame(minHeight: RokBotSize.rowMin)
+
+                                    if isAdminRole {
+                                        RokBotDivider()
+
+                                        HStack(spacing: 12) {
+                                            Image(systemName: "exclamationmark.shield")
+                                                .font(.system(size: 16))
+                                                .foregroundStyle(p.textPrimary)
+                                                .frame(width: 22)
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text(L10n.t("高危命令二次审批", "High-risk command approval"))
+                                                    .font(.system(size: RokBotType.navRowSize))
+                                                    .foregroundStyle(p.textPrimary)
+                                                Text(L10n.t("仅管理员 · 拦截 rm -rf、sudo 等高危命令", "Admin only · Confirm rm -rf, sudo & high-risk shells"))
+                                                    .font(.system(size: 11.5))
+                                                    .foregroundStyle(p.textMuted)
+                                            }
+                                            Spacer()
+                                            Toggle("", isOn: Binding(
+                                                get: { highRiskCommandApprovalEnabled },
+                                                set: { next in Task { await mutateHighRiskCommandApproval(next) } }
+                                            ))
+                                            .labelsHidden()
+                                            .toggleStyle(RokBotMonochromeToggleStyle())
+                                            .disabled(savingHighRiskApproval)
+                                        }
+                                        .padding(.horizontal, 16)
+                                        .padding(.vertical, 8)
+                                        .frame(minHeight: RokBotSize.rowMin)
+                                    }
                                 }
                             }
 
@@ -464,7 +500,7 @@ struct SettingsView: View {
                             // 5. Extensions & Tools
                             sectionLabel(L10n.t("扩展与工具", "Extensions & Tools"), palette: p)
                             RokBotCardGroup {
-                                if !isMemberRole {
+                                if isAdminRole {
                                     navSubtitleRow(
                                         title: L10n.t("连接应用", "Connect apps"),
                                         subtitle: L10n.t("MCP、CUA 桌面操控与 OAuth 连接器", "MCP, Desktop CUA & OAuth connectors"),
@@ -508,7 +544,7 @@ struct SettingsView: View {
                                 }
                                 .id("context")
 
-                                if !isMemberRole {
+                                if isAdminRole {
                                     RokBotDivider()
 
                                     navRow(title: L10n.t("导入记忆", "Import memory"), icon: "square.and.arrow.down", palette: p) {
@@ -718,6 +754,7 @@ struct SettingsView: View {
         autoTimeZone = !vm.hostSettings.userTimeZoneOverride
         autoReviewEnabled = vm.hostSettings.autoReviewEnabled
         localToolPermission = vm.hostSettings.localToolPermission
+        highRiskCommandApprovalEnabled = vm.hostSettings.highRiskCommandApprovalEnabled
         notificationsEnabled = vm.hostSettings.notificationsEnabled
         notificationFrequency = vm.notificationSettings.frequency
         LocalNotificationManager.shared.syncFromHost(vm.notificationSettings)
@@ -788,6 +825,26 @@ struct SettingsView: View {
             localToolPermission = prev
             RokBotHaptics.reject()
             let msg = L10n.t("更新权限失败：\(error.localizedDescription)", "Failed to update tool permission: \(error.localizedDescription)")
+            mutationError = msg
+            session.showToast(msg)
+        }
+    }
+
+    private func mutateHighRiskCommandApproval(_ enabled: Bool) async {
+        let prev = highRiskCommandApprovalEnabled
+        highRiskCommandApprovalEnabled = enabled
+        savingHighRiskApproval = true
+        mutationError = nil
+        defer { savingHighRiskApproval = false }
+        do {
+            let updated = try await session.http.setHostSettings(["highRiskCommandApprovalEnabled": .bool(enabled)])
+            session.home.updateSettings(updated)
+            highRiskCommandApprovalEnabled = updated.highRiskCommandApprovalEnabled
+            RokBotHaptics.confirm()
+        } catch {
+            highRiskCommandApprovalEnabled = prev
+            RokBotHaptics.reject()
+            let msg = L10n.t("更新高危命令审批失败：\(error.localizedDescription)", "Failed to update high-risk command approval: \(error.localizedDescription)")
             mutationError = msg
             session.showToast(msg)
         }

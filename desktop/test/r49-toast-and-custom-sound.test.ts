@@ -247,4 +247,89 @@ describe('R49 Notification Click Routing & Custom Sound', () => {
     expect(del.action).toBe('delete');
     expect(del.args).toEqual(['delete', WINDOWS_RUN_KEY, '/v', WINDOWS_RUN_VALUE, '/f']);
   });
+
+  it('suppresses unfocused agent-done alert when a run finishes with unchanged lastMessageId/lastMessageAt', () => {
+    const decider = new NotificationDecider({
+      prefs: { enabled: true, playSound: true, sound: 'ping-1-open-blip', frequency: 'every-reply' },
+    });
+    decider.setWindowFocused(false);
+
+    // Initial running snapshot carries previous historical reply metadata.
+    const whileRunning = decider.evaluateHostEvent('events', {
+      channel: 'agent-upserted',
+      payload: {
+        agent: {
+          id: 'bot-xhs',
+          name: '小红书监控',
+          isRunning: true,
+          hasUnread: false,
+          lastMessageId: 'msg-old',
+          lastMessageAt: 1000,
+          lastMessagePreview: '已记下，保持静默。',
+          lastMessagePreviewSource: 'assistant',
+        },
+      },
+    });
+    expect(whileRunning).toEqual([]);
+
+    // Silent run finishes: same lastMessageId/lastMessageAt, still read -> MUST NOT alert.
+    const afterSilent = decider.evaluateHostEvent('events', {
+      channel: 'agent-upserted',
+      payload: {
+        agent: {
+          id: 'bot-xhs',
+          name: '小红书监控',
+          isRunning: false,
+          hasUnread: false,
+          lastMessageId: 'msg-old',
+          lastMessageAt: 1000,
+          lastMessagePreview: '已记下，保持静默。',
+          lastMessagePreviewSource: 'assistant',
+          lastActivityAt: 2000,
+          lastViewedAt: 2000,
+        },
+      },
+    });
+    expect(afterSilent).toEqual([]);
+
+    // Real run starts and emits a brand-new message -> MUST alert.
+    expect(
+      decider.evaluateHostEvent('events', {
+        channel: 'agent-upserted',
+        payload: {
+          agent: {
+            id: 'bot-xhs',
+            name: '小红书监控',
+            isRunning: true,
+            hasUnread: false,
+            lastMessageId: 'msg-old',
+            lastMessageAt: 1000,
+            lastMessagePreview: '已记下，保持静默。',
+            lastMessagePreviewSource: 'assistant',
+          },
+        },
+      }),
+    ).toEqual([]);
+
+    const afterNewMsg = decider.evaluateHostEvent('events', {
+      channel: 'agent-upserted',
+      payload: {
+        agent: {
+          id: 'bot-xhs',
+          name: '小红书监控',
+          isRunning: false,
+          hasUnread: true,
+          lastMessageId: 'msg-new',
+          lastMessageAt: 5000,
+          lastMessagePreview: '发现新动态',
+          lastMessagePreviewSource: 'assistant',
+          lastActivityAt: 5000,
+          lastViewedAt: 2000,
+        },
+      },
+    });
+    expect(afterNewMsg).toHaveLength(1);
+    expect(afterNewMsg[0]?.kind).toBe('agent-done');
+    expect(afterNewMsg[0]?.body).toBe('发现新动态');
+  });
 });
