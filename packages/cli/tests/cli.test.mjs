@@ -8,7 +8,7 @@ import test from 'node:test';
 import zlib from 'node:zlib';
 import { main, cliVersion } from '../src/main.mjs';
 import { renderDockerCompose } from '../src/lib/state.mjs';
-import { renderTerminalQr } from '../src/lib/qr.mjs';
+import { renderTerminalQr, encodeQrMatrix } from '../src/lib/qr.mjs';
 import { displayWidth, truncateWidth } from '../src/tui/engine.mjs';
 import { createTuiState, renderFrame, TUI_PANELS } from '../src/tui/app.mjs';
 import {
@@ -52,6 +52,32 @@ test('QR encoder produces valid terminal half-block QR output', () => {
   const lines = qr.split('\n');
   assert.ok(lines.length >= 15);
   assert.equal(new Set(lines.map((l) => l.length)).size, 1);
+
+  const checkMatrix = (text, expectedVer, expectedVInfo) => {
+    const grid = encodeQrMatrix(text);
+    assert.ok(grid);
+    const size = expectedVer * 4 + 17;
+    assert.equal(grid.length, size);
+    // ISO/IEC 18004 format info for EC level L + mask 0 (0x77c4): MSB=1 at (8,0)/(size-1,8), LSB=0 at (0,8)/(8,size-1)
+    assert.equal(grid[8][0], 1);
+    assert.equal(grid[size - 1][8], 1);
+    assert.equal(grid[0][8], 0);
+    assert.equal(grid[8][size - 1], 0);
+    assert.equal(grid[size - 8][8], 1);
+    if (expectedVInfo !== undefined) {
+      for (let i = 0; i < 18; i++) {
+        const bit = (expectedVInfo >>> i) & 1;
+        const r = size - 11 + (i % 3);
+        const c = Math.floor(i / 3);
+        assert.equal(grid[r][c], bit);
+        assert.equal(grid[c][r], bit);
+      }
+    }
+  };
+  checkMatrix(`tailcat://connect/tc${'v'.repeat(117)}?port=8000`, 7, 0x07c94);
+  checkMatrix(`tailcat://connect/tc${'w'.repeat(147)}?port=8000`, 8, 0x085bc);
+  checkMatrix('z'.repeat(350), 12);
+  assert.equal(encodeQrMatrix('z'.repeat(859)), null);
 });
 
 test('TUI engine calculates CJK display width accurately and renders all 8 panels cleanly', () => {

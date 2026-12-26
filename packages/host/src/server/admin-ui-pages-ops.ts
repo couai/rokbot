@@ -1646,7 +1646,7 @@ export const ADMIN_UI_PAGES_OPS_JS = `
             epList +
             (tc.netcheck ? '<div class="mono" style="font-size:11px;color:var(--text-muted);margin-top:6px;word-break:break-all">' + esc(tc.netcheck) + '</div>' : '') +
             '</div>' +
-            '<div style="display:flex;flex-direction:column;align-items:center;gap:6px"><div class="qr-box">' + opsRenderQrSafe(tcLink, hostOrigin, 132) + '</div><span style="font-size:11.5px;color:var(--text-secondary)">' + t('扫码通过 Tailcat 直连', 'Scan for Tailcat P2P') + '</span></div>' +
+            '<div style="display:flex;flex-direction:column;align-items:center;gap:6px"><div class="qr-box">' + opsRenderQrSafe(tcLink, '', 168) + '</div><span style="font-size:11.5px;color:var(--text-secondary)">' + t('扫码通过 Tailcat 直连', 'Scan for Tailcat P2P') + '</span></div>' +
             '</div>'
           : (tc.error || tcHintHtml ? '<div style="margin-top:10px;padding:9px 11px;border-radius:10px;background:var(--warning-bg);color:var(--warning);font-size:12px">' + (tc.error ? esc(tc.error) : '') + tcHintHtml + '</div>' : '');
         var disabledBinNote = (!tc.external && tc.state === 'disabled' && !tc.binaryAvailable)

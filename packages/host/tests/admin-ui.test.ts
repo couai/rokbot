@@ -162,7 +162,55 @@ describe('Admin UI (/admin/) cleanroom console', () => {
     const qr = svgApi.qrSvg('rokbot-local://connect?url=http%3A%2F%2F127.0.0.1%3A18990', 156);
     expect(qr).toContain('<svg');
     expect(qr).toContain('aria-label="QR Code"');
+    expect(qr).toContain('viewBox="-4 -4 ');
     expect((qr.match(/<rect /g) ?? []).length).toBeGreaterThan(50);
+
+    const parseSvgModules = (svg: string) => {
+      const vbMatch = /viewBox="-4 -4 (\d+) (\d+)"/.exec(svg);
+      expect(vbMatch).not.toBeNull();
+      const size = Number(vbMatch![1]) - 8;
+      const set = new Set<string>();
+      for (const m of svg.matchAll(/<rect x="(\d+)" y="(\d+)" width="1" height="1"\/>/g)) {
+        set.add(`${m[1]},${m[2]}`);
+      }
+      return { size, has: (r: number, c: number) => set.has(`${c},${r}`) };
+    };
+
+    const assertVersionInfo = (svg: string, expectedVer: number, expectedBits: number) => {
+      const mod = parseSvgModules(svg);
+      expect(mod.size).toBe(expectedVer * 4 + 17);
+      for (let i = 0; i < 18; i++) {
+        const bit = ((expectedBits >>> i) & 1) === 1;
+        const r = mod.size - 11 + (i % 3);
+        const c = Math.floor(i / 3);
+        expect(mod.has(r, c)).toBe(bit); // bottom-left 3x6
+        expect(mod.has(c, r)).toBe(bit); // top-right 6x3
+      }
+    };
+
+    // V6 (<= 134 bytes)
+    const v6 = parseSvgModules(svgApi.qrSvg(`tailcat://connect/tc${'a'.repeat(100)}?port=8000`, 168));
+    expect(v6.size).toBe(41);
+
+    // V7 (135-154 bytes) -> version info 0x07c94
+    assertVersionInfo(svgApi.qrSvg(`tailcat://connect/tc${'b'.repeat(117)}?port=8000`, 168), 7, 0x07c94);
+
+    // V8 (155-192 bytes) -> version info 0x085bc
+    assertVersionInfo(svgApi.qrSvg(`tailcat://connect/tc${'c'.repeat(147)}?port=8000`, 168), 8, 0x085bc);
+
+    // V10 (16-bit byte length header)
+    const v10 = parseSvgModules(svgApi.qrSvg(`tailcat://connect/tc${'d'.repeat(222)}?port=8000`, 168));
+    expect(v10.size).toBe(57);
+
+    // V20 (<= 858 bytes)
+    const v20 = parseSvgModules(svgApi.qrSvg('x'.repeat(850), 168));
+    expect(v20.size).toBe(97);
+
+    // Overflow (> 858 bytes) must return empty string instead of silently truncating
+    expect(svgApi.qrSvg('x'.repeat(859), 168)).toBe('');
+
+    // Tailcat QR must not silently fall back to hostOrigin
+    expect(ADMIN_HTML).toContain("opsRenderQrSafe(tcLink, '', 168)");
   });
 
   it('serves refactored ADMIN_HTML on GET /admin/ with zero external CDN dependencies', async () => {

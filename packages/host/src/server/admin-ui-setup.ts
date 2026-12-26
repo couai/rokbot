@@ -407,7 +407,7 @@ export const ADMIN_UI_SETUP_JS = `
       '</div>' +
       '<div style="font-size:12.5px;color:var(--text-secondary)">' + t('客户端请使用管理员或成员账号密码登录。', 'Sign in on clients with your admin or member credentials.') + '</div>' +
       '</div>' +
-      '<div class="qr-box">' + RokBotSvg.qrSvg(connectUri, 136) + '</div>' +
+      '<div class="qr-box">' + (RokBotSvg.qrSvg(connectUri, 136) || '<div style="width:136px;height:136px;display:flex;align-items:center;justify-content:center;text-align:center;font-size:11.5px;color:var(--text-muted);padding:10px">' + t('地址过长，请直接复制链接', 'URL too long for QR; copy link instead') + '</div>') + '</div>' +
       '</div>' +
       '<div class="card" style="background:var(--bg-sidebar);margin-bottom:18px;display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap">' +
       '<div>' +
