@@ -117,6 +117,7 @@ export type DesktopDeepLink =
       error?: string;
       provider?: string;
       connectorId?: string;
+      accountId?: string;
       status?: string;
     }
   | {

@@ -13,6 +13,45 @@ export const ConnectorCategorySchema = z.enum([
 ]);
 export type ConnectorCategory = z.infer<typeof ConnectorCategorySchema>;
 
+export const ConnectorConnectionModeSchema = z.enum([
+  'remote-mcp-oauth',
+  'oauth',
+  'gateway',
+  'token',
+  'app-secret',
+  'local-mcp',
+  'builtin',
+]);
+export type ConnectorConnectionMode = z.infer<typeof ConnectorConnectionModeSchema>;
+
+export const ConnectorOAuthProviderConfigSchema = z
+  .object({
+    authorizeUrl: z.string().url(),
+    tokenUrl: z.string().url(),
+    scopes: z.array(z.string()).default([]),
+    tokenEndpointAuthMethod: z
+      .enum(['client_secret_post', 'client_secret_basic', 'none'])
+      .optional(),
+    extraAuthParams: z.record(z.string(), z.string()).optional(),
+    docsUrl: z.string().url().optional(),
+  })
+  .passthrough();
+export type ConnectorOAuthProviderConfig = z.infer<typeof ConnectorOAuthProviderConfigSchema>;
+
+export const ConnectorAuthFieldSchema = z
+  .object({
+    key: z.string().min(1),
+    label: z.string().min(1),
+    labelZh: z.string().optional(),
+    type: z.enum(['text', 'password', 'url', 'select']).default('text'),
+    placeholder: z.string().optional(),
+    required: z.boolean().optional(),
+    options: z.array(z.object({ value: z.string(), label: z.string() })).optional(),
+    defaultValue: z.string().optional(),
+  })
+  .passthrough();
+export type ConnectorAuthField = z.infer<typeof ConnectorAuthFieldSchema>;
+
 export const ConnectorCatalogItemSchema = z
   .object({
     id: z.string().min(1),
@@ -27,6 +66,16 @@ export const ConnectorCatalogItemSchema = z
     authType: z
       .enum(['none', 'oauth', 'api-key', 'bearer', 'header', 'custom'])
       .default('none'),
+    connectionMode: ConnectorConnectionModeSchema.optional(),
+    mcpEndpointUrl: z.string().url().optional(),
+    supportsDcr: z.boolean().optional(),
+    composioToolkit: z.string().optional(),
+    oauthProvider: ConnectorOAuthProviderConfigSchema.optional(),
+    authFields: z.array(ConnectorAuthFieldSchema).optional(),
+    tokenGuideUrl: z.string().url().optional(),
+    sourcePluginId: z.string().optional(),
+    pluginVersion: z.string().optional(),
+    hotReloadable: z.boolean().optional(),
     iconUrl: z.string().optional(),
     iconName: z.string().optional(),
     homepageUrl: z.string().url().optional(),
@@ -41,6 +90,16 @@ export const ConnectorCatalogItemSchema = z
   .passthrough();
 export type ConnectorCatalogItem = z.infer<typeof ConnectorCatalogItemSchema>;
 
+export const ConnectorAuthProviderKindSchema = z.enum([
+  'oauth',
+  'mcp-oauth',
+  'composio',
+  'token',
+  'app-secret',
+  'demo',
+]);
+export type ConnectorAuthProviderKind = z.infer<typeof ConnectorAuthProviderKindSchema>;
+
 export const ConnectorAccountSchema = z
   .object({
     id: z.string().min(1),
@@ -49,6 +108,8 @@ export const ConnectorAccountSchema = z
     email: z.string().optional(),
     subject: z.string().optional(),
     status: z.enum(['active', 'expired', 'revoked', 'error', 'pending']).default('active'),
+    authProvider: ConnectorAuthProviderKindSchema.optional(),
+    externalAccountId: z.string().optional(),
     scopes: z.array(z.string()).default([]),
     expiresAtMs: z.number().nullable().optional(),
     connectedAtMs: z.number().optional(),

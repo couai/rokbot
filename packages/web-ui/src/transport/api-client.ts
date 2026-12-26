@@ -627,13 +627,85 @@ export interface RoutineRunRecord {
   trigger?: string | null;
 }
 
+export interface ConnectorOAuthAppMeta {
+  configured: boolean;
+  clientId?: string;
+  hasClientSecret: boolean;
+  authorizeUrl?: string;
+  tokenUrl?: string;
+  scopes?: string[];
+  tokenEndpointAuthMethod?: 'client_secret_post' | 'client_secret_basic' | 'none';
+  source: 'db' | 'env' | 'none';
+}
+
+export interface ConnectorAuthFieldMeta {
+  key: string;
+  label: string;
+  labelZh?: string;
+  type?: 'text' | 'password' | 'url' | 'select';
+  placeholder?: string;
+  required?: boolean;
+  options?: Array<{ value: string; label: string }>;
+  defaultValue?: string;
+}
+
 export interface BeginOAuthResponse {
   ok?: boolean;
+  status?: 'setup_required' | string;
+  needsSetup?: boolean;
+  strategy?: 'mcp-dcr' | 'composio' | 'oauth-app' | string;
+  connectorId?: string;
+  name?: string;
   authorizeUrl?: string;
   authUrl?: string;
   url?: string;
   state?: string;
+  redirectUri?: string;
+  authMethods?: string[];
+  defaults?: {
+    authorizeUrl?: string;
+    tokenUrl?: string;
+    scopes?: string[];
+    tokenEndpointAuthMethod?: 'client_secret_post' | 'client_secret_basic' | 'none';
+    docsUrl?: string;
+  };
+  authFields?: ConnectorAuthFieldMeta[];
+  tokenGuideUrl?: string;
+  composioToolkit?: string;
+  composioConfigured?: boolean;
+  mcpEndpointUrl?: string;
+  oauthAppMeta?: ConnectorOAuthAppMeta;
+  reason?: string;
   account?: ConnectorAccount;
+}
+
+export interface ComposioGatewayStatus {
+  configured: boolean;
+  enabled: boolean;
+  baseUrl: string;
+  source: 'db' | 'env' | 'none';
+  apiKeyMasked?: string;
+  updatedAtMs?: number;
+}
+
+export interface ComposioToolkitItem {
+  slug: string;
+  name: string;
+  description?: string;
+  logo?: string;
+  noAuth?: boolean;
+}
+
+export interface LoadedConnectorPackInfo {
+  id: string;
+  name: string;
+  version: string;
+  description?: string;
+  source: 'plugin-engine' | 'disk';
+  connectorCount: number;
+  connectorIds: string[];
+  loadedAtMs: number;
+  error?: string;
 }
 
 export interface FreeModelPreset {
@@ -2778,12 +2850,216 @@ export class RokBotApi {
 
   async beginConnectorOAuth(
     connectorId: string,
-    body?: { label?: string; returnTo?: string; redirectUri?: string },
+    body?: {
+      label?: string;
+      returnTo?: string;
+      redirectUri?: string;
+      strategy?: 'auto' | 'mcp-dcr' | 'composio' | 'oauth-app';
+      authorizeUrl?: string;
+      tokenUrl?: string;
+      clientId?: string;
+      clientSecret?: string;
+      scopes?: string[];
+    },
   ): Promise<BeginOAuthResponse> {
     const r = await this.transport.request<BeginOAuthResponse>({
       method: 'POST',
       path: `/local/connectors/${encodeURIComponent(connectorId)}/authorize`,
       body: body ?? { returnTo: 'client' },
+    });
+    return r.data;
+  }
+
+  async getConnectorOAuthStatus(state: string): Promise<{
+    ok: boolean;
+    state: string;
+    connectorId: string;
+    status: 'pending' | 'completed' | 'error';
+    accountId?: string;
+    error?: string;
+  }> {
+    const r = await this.transport.request<{
+      ok: boolean;
+      state: string;
+      connectorId: string;
+      status: 'pending' | 'completed' | 'error';
+      accountId?: string;
+      error?: string;
+    }>({
+      method: 'GET',
+      path: `/local/connectors/oauth/status?state=${encodeURIComponent(state)}`,
+    });
+    return r.data;
+  }
+
+  async getConnectorOAuthApp(connectorId: string): Promise<{
+    ok: boolean;
+    connectorId: string;
+    redirectUri: string;
+    oauthApp: ConnectorOAuthAppMeta;
+    defaults: BeginOAuthResponse['defaults'] | null;
+  }> {
+    const r = await this.transport.request<{
+      ok: boolean;
+      connectorId: string;
+      redirectUri: string;
+      oauthApp: ConnectorOAuthAppMeta;
+      defaults: BeginOAuthResponse['defaults'] | null;
+    }>({
+      method: 'GET',
+      path: `/local/connectors/${encodeURIComponent(connectorId)}/oauth-app`,
+    });
+    return r.data;
+  }
+
+  async saveConnectorOAuthApp(
+    connectorId: string,
+    body: {
+      clientId: string;
+      clientSecret?: string | null;
+      authorizeUrl?: string;
+      tokenUrl?: string;
+      scopes?: string[];
+      tokenEndpointAuthMethod?: 'client_secret_post' | 'client_secret_basic' | 'none';
+    },
+  ): Promise<{ ok: boolean; redirectUri: string; oauthApp: ConnectorOAuthAppMeta }> {
+    const r = await this.transport.request<{
+      ok: boolean;
+      redirectUri: string;
+      oauthApp: ConnectorOAuthAppMeta;
+    }>({
+      method: 'PUT',
+      path: `/local/connectors/${encodeURIComponent(connectorId)}/oauth-app`,
+      body,
+    });
+    return r.data;
+  }
+
+  async deleteConnectorOAuthApp(connectorId: string): Promise<void> {
+    await this.transport.request({
+      method: 'DELETE',
+      path: `/local/connectors/${encodeURIComponent(connectorId)}/oauth-app`,
+    });
+  }
+
+  async getConnectorGateways(): Promise<{ ok: boolean; composio: ComposioGatewayStatus }> {
+    const r = await this.transport.request<{ ok: boolean; composio: ComposioGatewayStatus }>({
+      method: 'GET',
+      path: '/local/connectors/gateways',
+    });
+    return r.data;
+  }
+
+  async saveComposioGateway(body: {
+    apiKey?: string | null;
+    enabled?: boolean;
+    baseUrl?: string;
+  }): Promise<{ ok: boolean; composio: ComposioGatewayStatus }> {
+    const r = await this.transport.request<{ ok: boolean; composio: ComposioGatewayStatus }>({
+      method: 'PUT',
+      path: '/local/connectors/gateways/composio',
+      body,
+    });
+    return r.data;
+  }
+
+  async testComposioGateway(): Promise<{
+    ok: boolean;
+    latencyMs: number;
+    authConfigCount?: number;
+    error?: string;
+  }> {
+    const r = await this.transport.request<{
+      ok: boolean;
+      latencyMs: number;
+      authConfigCount?: number;
+      error?: string;
+    }>({
+      method: 'POST',
+      path: '/local/connectors/gateways/composio/test',
+      body: {},
+    });
+    return r.data;
+  }
+
+  async listComposioToolkits(query?: string): Promise<{
+    ok: boolean;
+    configured: boolean;
+    toolkits: ComposioToolkitItem[];
+  }> {
+    const qs = query?.trim() ? `?q=${encodeURIComponent(query.trim())}` : '';
+    const r = await this.transport.request<{
+      ok: boolean;
+      configured: boolean;
+      toolkits: ComposioToolkitItem[];
+    }>({
+      method: 'GET',
+      path: `/local/connectors/gateways/composio/toolkits${qs}`,
+    });
+    return r.data;
+  }
+
+  async listConnectorPlugins(): Promise<{
+    ok: boolean;
+    revision: number;
+    packs: LoadedConnectorPackInfo[];
+    connectors: ConnectorCatalogItem[];
+  }> {
+    const r = await this.transport.request<{
+      ok: boolean;
+      revision: number;
+      packs: LoadedConnectorPackInfo[];
+      connectors: ConnectorCatalogItem[];
+    }>({
+      method: 'GET',
+      path: '/local/connectors/plugins',
+    });
+    return r.data;
+  }
+
+  async installConnectorPlugin(body: {
+    manifest?: Record<string, unknown>;
+    bundleUrl?: string;
+    sha256?: string;
+  }): Promise<{ ok: boolean; pack: LoadedConnectorPackInfo; revision: number; catalogCount: number }> {
+    const r = await this.transport.request<{
+      ok: boolean;
+      pack: LoadedConnectorPackInfo;
+      revision: number;
+      catalogCount: number;
+    }>({
+      method: 'POST',
+      path: '/local/connectors/plugins/install',
+      body,
+    });
+    return r.data;
+  }
+
+  async reloadConnectorPlugins(): Promise<{
+    ok: boolean;
+    revision: number;
+    packs: LoadedConnectorPackInfo[];
+    dynamicConnectorCount: number;
+    catalogCount: number;
+  }> {
+    const r = await this.transport.request<{
+      ok: boolean;
+      revision: number;
+      packs: LoadedConnectorPackInfo[];
+      dynamicConnectorCount: number;
+      catalogCount: number;
+    }>({
+      method: 'POST',
+      path: '/local/connectors/plugins/reload',
+      body: {},
+    });
+    return r.data;
+  }
+
+  async deleteConnectorPlugin(packId: string): Promise<{ ok: boolean; id: string; revision: number }> {
+    const r = await this.transport.request<{ ok: boolean; id: string; revision: number }>({
+      method: 'DELETE',
+      path: `/local/connectors/plugins/${encodeURIComponent(packId)}`,
     });
     return r.data;
   }
@@ -2794,20 +3070,39 @@ export class RokBotApi {
       label?: string;
       email?: string;
       token?: string;
+      accessToken?: string;
+      apiKey?: string;
+      appId?: string;
+      appSecret?: string;
+      appKey?: string;
+      corpId?: string;
+      agentId?: string;
+      corpSecret?: string;
+      webhookUrl?: string;
+      region?: string;
+      connectionString?: string;
       mode?: string;
+      demo?: boolean;
+      verify?: boolean;
       code?: string;
       state?: string;
       callbackUrl?: string;
       redirectUri?: string;
     },
-  ): Promise<ConnectorAccount> {
-    const r = await this.transport.request<ConnectorAccount | { account: ConnectorAccount }>({
+  ): Promise<ConnectorAccount & { health?: ConnectorHealthResult }> {
+    const r = await this.transport.request<
+      ConnectorAccount | { account: ConnectorAccount; health?: ConnectorHealthResult }
+    >({
       method: 'POST',
       path: `/local/connectors/${encodeURIComponent(connectorId)}/accounts`,
       body,
     });
-    const d = r.data as ConnectorAccount & { account?: ConnectorAccount };
-    return d.account ?? d;
+    const d = r.data as ConnectorAccount & {
+      account?: ConnectorAccount;
+      health?: ConnectorHealthResult;
+    };
+    const acct = d.account ?? d;
+    return d.health ? { ...acct, health: d.health } : acct;
   }
 
   async deleteConnectorAccount(connectorId: string, accountId: string): Promise<void> {

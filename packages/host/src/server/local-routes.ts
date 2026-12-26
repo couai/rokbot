@@ -17,6 +17,7 @@ import {
 import { hashPassword, verifyPassword } from '../auth/passwords.js';
 import { ADMIN_COOKIE_NAME, type AuthContext, type AuthService } from '../auth/service.js';
 import type { BoxManager } from '../box/client.js';
+import type { ComposioGatewayManager } from '../connectors/composio.js';
 import type { ConnectorsManager } from '../connectors/manager.js';
 import type { OAuthPkceManager } from '../connectors/oauth.js';
 import { handleConnectorRoutes } from '../connectors/routes.js';
@@ -116,6 +117,7 @@ export interface LocalDeps {
   localExec?: LocalExecBridge;
   agyRuntime?: AgyRuntimeContext;
   oauth?: OAuthPkceManager;
+  composio?: ComposioGatewayManager;
   modelOAuth?: ModelOAuthManager;
   linkPreview: LinkPreviewService;
   updates?: HostUpdatesService;
@@ -3993,6 +3995,8 @@ export async function handleLocalRoute(
     const sub = pathname.slice('/local/connectors'.length);
     const handled = await handleConnectorRoutes(req, res, url, sub, deps.connectors, deps.cuaRelay, {
       oauth: deps.oauth,
+      composio: deps.composio,
+      bus: deps.bus,
       userId: auth.user.id,
       role: auth.user.role,
       origin,

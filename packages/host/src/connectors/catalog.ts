@@ -1,8 +1,26 @@
-import type { ConnectorCatalogItem, ConnectorToolDef } from '@rokbot/protocol';
+import type {
+  ConnectorAuthField,
+  ConnectorCatalogItem,
+  ConnectorConnectionMode,
+  ConnectorOAuthProviderConfig,
+  ConnectorToolDef,
+} from '@rokbot/protocol';
+
+export interface DeclarativeHttpActionDef {
+  method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
+  urlTemplate: string;
+  headers?: Record<string, string>;
+  queryParams?: Record<string, string>;
+  bodyTemplate?: unknown;
+  authPlacement?: 'bearer' | 'header' | 'query' | 'none';
+  authHeaderName?: string;
+  authPrefix?: string;
+}
 
 export interface CatalogEntry extends ConnectorCatalogItem {
   kind: 'mcp-stdio' | 'mcp-http' | 'oauth' | 'app' | 'builtin';
   defaultTools: ConnectorToolDef[];
+  httpActions?: Record<string, DeclarativeHttpActionDef>;
 }
 
 const RAW_CUA_DRIVER_TOOLS: ConnectorToolDef[] = [
@@ -264,7 +282,18 @@ function oauthEntry(
   description: string,
   scopes: string[],
   tools: { name: string; description: string; readOnly?: boolean; params?: Record<string, unknown> }[],
-  opts: { featured?: boolean; authType?: CatalogEntry['authType']; iconName?: string } = {},
+  opts: {
+    featured?: boolean;
+    authType?: CatalogEntry['authType'];
+    iconName?: string;
+    connectionMode?: ConnectorConnectionMode;
+    mcpEndpointUrl?: string;
+    supportsDcr?: boolean;
+    composioToolkit?: string;
+    oauthProvider?: ConnectorOAuthProviderConfig;
+    authFields?: ConnectorAuthField[];
+    tokenGuideUrl?: string;
+  } = {},
 ): CatalogEntry {
   return {
     id,
@@ -272,14 +301,21 @@ function oauthEntry(
     name,
     description,
     category,
-    transport: 'oauth',
+    transport: opts.mcpEndpointUrl ? 'streamable-http' : 'oauth',
     kind: 'oauth',
     authType: opts.authType ?? 'oauth',
+    connectionMode: opts.connectionMode ?? (opts.mcpEndpointUrl ? 'remote-mcp-oauth' : 'oauth'),
+    ...(opts.mcpEndpointUrl ? { mcpEndpointUrl: opts.mcpEndpointUrl, endpointUrl: opts.mcpEndpointUrl } : {}),
+    ...(opts.supportsDcr !== undefined ? { supportsDcr: opts.supportsDcr } : {}),
+    ...(opts.composioToolkit ? { composioToolkit: opts.composioToolkit } : {}),
+    ...(opts.oauthProvider ? { oauthProvider: opts.oauthProvider } : {}),
+    ...(opts.authFields ? { authFields: opts.authFields } : {}),
+    ...(opts.tokenGuideUrl ? { tokenGuideUrl: opts.tokenGuideUrl } : {}),
     iconName: opts.iconName ?? id,
     scopes,
     featured: opts.featured ?? false,
     official: true,
-    tags: [category, 'oauth', id],
+    tags: [category, opts.mcpEndpointUrl ? 'mcp' : 'oauth', id],
     defaultTools: tools.map((t) => ({
       name: t.name,
       connectorId: id,
@@ -466,69 +502,151 @@ export const CONNECTOR_CATALOG: CatalogEntry[] = [
   /* ---------------------- Built-in Desktop CUA Metadata ---------------------- */
   CUA_DRIVER_CATALOG_ITEM,
 
-  /* ---------------------- Office (8) ---------------------- */
+  /* ---------------------- Office (11) ---------------------- */
   oauthEntry(
     'gmail',
     'Gmail',
     'office',
     'Search threads, read emails, and draft or send Gmail messages.',
-    ['gmail.readonly', 'gmail.send'],
+    ['https://www.googleapis.com/auth/gmail.readonly', 'https://www.googleapis.com/auth/gmail.send'],
     [
       { name: 'gmail_search', description: 'Search Gmail messages', readOnly: true },
       { name: 'gmail_send', description: 'Send an email via Gmail', params: { to: { type: 'string' }, subject: { type: 'string' }, body: { type: 'string' } } },
     ],
-    { featured: true },
+    {
+      featured: true,
+      connectionMode: 'gateway',
+      composioToolkit: 'gmail',
+      oauthProvider: {
+        authorizeUrl: 'https://accounts.google.com/o/oauth2/v2/auth',
+        tokenUrl: 'https://oauth2.googleapis.com/token',
+        scopes: ['https://www.googleapis.com/auth/gmail.readonly', 'https://www.googleapis.com/auth/gmail.send'],
+        tokenEndpointAuthMethod: 'client_secret_post',
+        extraAuthParams: { access_type: 'offline', prompt: 'consent' },
+        docsUrl: 'https://console.cloud.google.com/apis/credentials',
+      },
+    },
   ),
   oauthEntry(
     'google-calendar',
     'Google Calendar',
     'office',
     'List upcoming events and schedule calendar meetings.',
-    ['calendar.events'],
+    ['https://www.googleapis.com/auth/calendar.events'],
     [
       { name: 'gcal_list_events', description: 'List upcoming calendar events', readOnly: true },
       { name: 'gcal_create_event', description: 'Create a calendar event' },
     ],
+    {
+      connectionMode: 'gateway',
+      composioToolkit: 'googlecalendar',
+      oauthProvider: {
+        authorizeUrl: 'https://accounts.google.com/o/oauth2/v2/auth',
+        tokenUrl: 'https://oauth2.googleapis.com/token',
+        scopes: ['https://www.googleapis.com/auth/calendar.events'],
+        tokenEndpointAuthMethod: 'client_secret_post',
+        extraAuthParams: { access_type: 'offline', prompt: 'consent' },
+        docsUrl: 'https://console.cloud.google.com/apis/credentials',
+      },
+    },
   ),
   oauthEntry(
     'google-drive',
     'Google Drive',
     'office',
     'Search files, inspect folders, and read Drive metadata.',
-    ['drive.readonly'],
+    ['https://www.googleapis.com/auth/drive.readonly'],
     [{ name: 'gdrive_search', description: 'Search Google Drive files', readOnly: true }],
+    {
+      connectionMode: 'gateway',
+      composioToolkit: 'googledrive',
+      oauthProvider: {
+        authorizeUrl: 'https://accounts.google.com/o/oauth2/v2/auth',
+        tokenUrl: 'https://oauth2.googleapis.com/token',
+        scopes: ['https://www.googleapis.com/auth/drive.readonly'],
+        tokenEndpointAuthMethod: 'client_secret_post',
+        extraAuthParams: { access_type: 'offline', prompt: 'consent' },
+        docsUrl: 'https://console.cloud.google.com/apis/credentials',
+      },
+    },
   ),
   oauthEntry(
     'google-docs',
     'Google Docs',
     'office',
     'Read and edit Google Docs documents.',
-    ['documents'],
+    ['https://www.googleapis.com/auth/documents'],
     [{ name: 'gdocs_read', description: 'Read a Google Doc', readOnly: true }],
+    {
+      connectionMode: 'gateway',
+      composioToolkit: 'googledocs',
+      oauthProvider: {
+        authorizeUrl: 'https://accounts.google.com/o/oauth2/v2/auth',
+        tokenUrl: 'https://oauth2.googleapis.com/token',
+        scopes: ['https://www.googleapis.com/auth/documents'],
+        tokenEndpointAuthMethod: 'client_secret_post',
+        extraAuthParams: { access_type: 'offline', prompt: 'consent' },
+        docsUrl: 'https://console.cloud.google.com/apis/credentials',
+      },
+    },
   ),
   oauthEntry(
     'google-sheets',
     'Google Sheets',
     'office',
     'Read ranges and append rows in Google Sheets.',
-    ['spreadsheets'],
+    ['https://www.googleapis.com/auth/spreadsheets'],
     [{ name: 'gsheets_read_range', description: 'Read cells from a Google Sheet', readOnly: true }],
+    {
+      connectionMode: 'gateway',
+      composioToolkit: 'googlesheets',
+      oauthProvider: {
+        authorizeUrl: 'https://accounts.google.com/o/oauth2/v2/auth',
+        tokenUrl: 'https://oauth2.googleapis.com/token',
+        scopes: ['https://www.googleapis.com/auth/spreadsheets'],
+        tokenEndpointAuthMethod: 'client_secret_post',
+        extraAuthParams: { access_type: 'offline', prompt: 'consent' },
+        docsUrl: 'https://console.cloud.google.com/apis/credentials',
+      },
+    },
   ),
   oauthEntry(
     'outlook-mail',
     'Outlook Mail',
     'office',
     'Read and send Microsoft 365 Outlook emails.',
-    ['Mail.ReadWrite'],
+    ['Mail.ReadWrite', 'offline_access'],
     [{ name: 'outlook_list_messages', description: 'List Outlook inbox messages', readOnly: true }],
+    {
+      connectionMode: 'gateway',
+      composioToolkit: 'outlook',
+      oauthProvider: {
+        authorizeUrl: 'https://login.microsoftonline.com/common/oauth2/v2.0/authorize',
+        tokenUrl: 'https://login.microsoftonline.com/common/oauth2/v2.0/token',
+        scopes: ['Mail.ReadWrite', 'offline_access'],
+        tokenEndpointAuthMethod: 'client_secret_post',
+        docsUrl: 'https://portal.azure.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade',
+      },
+    },
   ),
   oauthEntry(
     'outlook-calendar',
     'Outlook Calendar',
     'office',
     'Inspect and schedule Microsoft Outlook calendar events.',
-    ['Calendars.ReadWrite'],
+    ['Calendars.ReadWrite', 'offline_access'],
     [{ name: 'outlook_list_events', description: 'List Outlook calendar events', readOnly: true }],
+    {
+      connectionMode: 'gateway',
+      composioToolkit: 'outlook',
+      oauthProvider: {
+        authorizeUrl: 'https://login.microsoftonline.com/common/oauth2/v2.0/authorize',
+        tokenUrl: 'https://login.microsoftonline.com/common/oauth2/v2.0/token',
+        scopes: ['Calendars.ReadWrite', 'offline_access'],
+        tokenEndpointAuthMethod: 'client_secret_post',
+        docsUrl: 'https://portal.azure.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade',
+      },
+    },
   ),
   oauthEntry(
     'notion',
@@ -537,13 +655,119 @@ export const CONNECTOR_CATALOG: CatalogEntry[] = [
     'Search Notion workspaces, pages, and databases.',
     ['read_content', 'update_content'],
     [
-      { name: 'notion_search', description: 'Search Notion pages and databases', readOnly: true },
-      { name: 'notion_create_page', description: 'Create a Notion page' },
+      { name: 'notion_search', description: 'Search Notion pages and databases', readOnly: true, params: { query: { type: 'string' }, page_size: { type: 'number' } } },
+      { name: 'notion_create_page', description: 'Create a Notion page', params: { parent_id: { type: 'string' }, title: { type: 'string' }, content: { type: 'string' } } },
     ],
-    { featured: true },
+    {
+      featured: true,
+      connectionMode: 'remote-mcp-oauth',
+      mcpEndpointUrl: 'https://mcp.notion.com/mcp',
+      supportsDcr: true,
+      composioToolkit: 'notion',
+      oauthProvider: {
+        authorizeUrl: 'https://api.notion.com/v1/oauth/authorize',
+        tokenUrl: 'https://api.notion.com/v1/oauth/token',
+        scopes: [],
+        tokenEndpointAuthMethod: 'client_secret_basic',
+        extraAuthParams: { owner: 'user' },
+        docsUrl: 'https://www.notion.so/my-integrations',
+      },
+      authFields: [
+        { key: 'token', label: 'Internal Integration Token', labelZh: 'Integration Token', type: 'password', placeholder: 'ntn_... / secret_...', required: true },
+      ],
+      tokenGuideUrl: 'https://www.notion.so/my-integrations',
+    },
+  ),
+  oauthEntry(
+    'confluence',
+    'Confluence',
+    'office',
+    'Search Confluence spaces, pages, and collaborate on docs via Atlassian MCP.',
+    ['read:confluence-content.summary', 'write:confluence-content', 'offline_access'],
+    [
+      { name: 'confluence_search', description: 'Search Confluence pages', readOnly: true },
+    ],
+    {
+      connectionMode: 'remote-mcp-oauth',
+      mcpEndpointUrl: 'https://mcp.atlassian.com/v2/mcp',
+      supportsDcr: true,
+      composioToolkit: 'confluence',
+      oauthProvider: {
+        authorizeUrl: 'https://auth.atlassian.com/authorize',
+        tokenUrl: 'https://auth.atlassian.com/oauth/token',
+        scopes: ['read:confluence-content.summary', 'write:confluence-content', 'offline_access'],
+        tokenEndpointAuthMethod: 'client_secret_post',
+        extraAuthParams: { audience: 'api.atlassian.com', prompt: 'consent' },
+        docsUrl: 'https://developer.atlassian.com/console/myapps/',
+      },
+    },
+  ),
+  oauthEntry(
+    'asana',
+    'Asana',
+    'office',
+    'Manage Asana tasks, projects, and milestones via official Remote MCP.',
+    ['default'],
+    [
+      { name: 'asana_list_tasks', description: 'List Asana tasks', readOnly: true },
+    ],
+    {
+      connectionMode: 'remote-mcp-oauth',
+      mcpEndpointUrl: 'https://mcp.asana.com/sse',
+      supportsDcr: true,
+      composioToolkit: 'asana',
+      authFields: [
+        { key: 'token', label: 'Personal Access Token', labelZh: '个人访问令牌 (PAT)', type: 'password', placeholder: '2/...', required: true },
+      ],
+      tokenGuideUrl: 'https://app.asana.com/0/my-apps',
+    },
+  ),
+  oauthEntry(
+    'airtable',
+    'Airtable',
+    'office',
+    'Query bases, tables, and records in Airtable.',
+    ['data.records:read', 'data.records:write', 'schema.bases:read'],
+    [
+      { name: 'airtable_list_records', description: 'List records from an Airtable table', readOnly: true },
+    ],
+    {
+      connectionMode: 'gateway',
+      composioToolkit: 'airtable',
+      oauthProvider: {
+        authorizeUrl: 'https://airtable.com/oauth2/v1/authorize',
+        tokenUrl: 'https://airtable.com/oauth2/v1/token',
+        scopes: ['data.records:read', 'data.records:write', 'schema.bases:read'],
+        tokenEndpointAuthMethod: 'client_secret_basic',
+        docsUrl: 'https://airtable.com/create/oauth',
+      },
+      authFields: [
+        { key: 'token', label: 'Personal Access Token', labelZh: '个人访问令牌 (PAT)', type: 'password', placeholder: 'pat...', required: true },
+      ],
+      tokenGuideUrl: 'https://airtable.com/create/tokens',
+    },
+  ),
+  oauthEntry(
+    'trello',
+    'Trello',
+    'office',
+    'Inspect Trello boards, lists, and create cards.',
+    ['read', 'write'],
+    [
+      { name: 'trello_list_boards', description: 'List Trello boards', readOnly: true },
+    ],
+    {
+      connectionMode: 'gateway',
+      composioToolkit: 'trello',
+      authFields: [
+        { key: 'apiKey', label: 'API Key', labelZh: 'API Key', type: 'text', placeholder: 'Trello API Key', required: true },
+        { key: 'token', label: 'API Token', labelZh: 'API Token', type: 'password', placeholder: 'ATTA...', required: true },
+      ],
+      tokenGuideUrl: 'https://trello.com/power-ups/admin',
+    },
   ),
 
-  /* ---------------------- Comm (4) ---------------------- */
+  /* ---------------------- Comm (6) ---------------------- */
   oauthEntry(
     'slack',
     'Slack',
@@ -551,10 +775,27 @@ export const CONNECTOR_CATALOG: CatalogEntry[] = [
     'Read channels, search messages, and post updates to Slack.',
     ['channels:read', 'chat:write'],
     [
-      { name: 'slack_list_channels', description: 'List Slack channels', readOnly: true },
-      { name: 'slack_post_message', description: 'Post a message to a Slack channel' },
+      { name: 'slack_list_channels', description: 'List Slack channels', readOnly: true, params: { limit: { type: 'number' } } },
+      { name: 'slack_post_message', description: 'Post a message to a Slack channel', params: { channel: { type: 'string' }, text: { type: 'string' } } },
     ],
-    { featured: true },
+    {
+      featured: true,
+      connectionMode: 'remote-mcp-oauth',
+      mcpEndpointUrl: 'https://mcp.slack.com/mcp',
+      supportsDcr: true,
+      composioToolkit: 'slack',
+      oauthProvider: {
+        authorizeUrl: 'https://slack.com/oauth/v2/authorize',
+        tokenUrl: 'https://slack.com/api/oauth.v2.access',
+        scopes: ['channels:read', 'chat:write'],
+        tokenEndpointAuthMethod: 'client_secret_post',
+        docsUrl: 'https://api.slack.com/apps',
+      },
+      authFields: [
+        { key: 'token', label: 'Bot User OAuth Token', labelZh: 'Bot Token', type: 'password', placeholder: 'xoxb-...', required: true },
+      ],
+      tokenGuideUrl: 'https://api.slack.com/apps',
+    },
   ),
   oauthEntry(
     'discord',
@@ -563,6 +804,21 @@ export const CONNECTOR_CATALOG: CatalogEntry[] = [
     'Read guild channels and send messages via Discord bot/OAuth.',
     ['identify', 'messages.read'],
     [{ name: 'discord_send_message', description: 'Send a Discord message' }],
+    {
+      connectionMode: 'gateway',
+      composioToolkit: 'discord',
+      oauthProvider: {
+        authorizeUrl: 'https://discord.com/api/oauth2/authorize',
+        tokenUrl: 'https://discord.com/api/oauth2/token',
+        scopes: ['identify', 'messages.read'],
+        tokenEndpointAuthMethod: 'client_secret_post',
+        docsUrl: 'https://discord.com/developers/applications',
+      },
+      authFields: [
+        { key: 'token', label: 'Bot Token', labelZh: 'Bot Token', type: 'password', placeholder: 'Discord bot token', required: true },
+      ],
+      tokenGuideUrl: 'https://discord.com/developers/applications',
+    },
   ),
   oauthEntry(
     'telegram',
@@ -570,19 +826,106 @@ export const CONNECTOR_CATALOG: CatalogEntry[] = [
     'comm',
     'Send and receive Telegram bot messages.',
     ['bot'],
-    [{ name: 'telegram_send_message', description: 'Send a Telegram message' }],
-    { authType: 'bearer' },
+    [
+      { name: 'telegram_get_me', description: 'Verify Telegram bot identity', readOnly: true, params: {} },
+      { name: 'telegram_send_message', description: 'Send a Telegram message', params: { chat_id: { type: 'string' }, text: { type: 'string' } } },
+      { name: 'telegram_get_updates', description: 'Fetch recent Telegram bot updates', readOnly: true, params: { limit: { type: 'number' }, offset: { type: 'number' } } },
+    ],
+    {
+      authType: 'bearer',
+      connectionMode: 'token',
+      composioToolkit: 'telegram',
+      authFields: [
+        { key: 'token', label: 'Bot Token (@BotFather)', labelZh: 'Bot Token (@BotFather)', type: 'password', placeholder: '123456:ABC-DEF...', required: true },
+      ],
+      tokenGuideUrl: 'https://t.me/BotFather',
+    },
   ),
   oauthEntry(
     'feishu',
     'Feishu / Lark',
     'comm',
-    'Connect Feishu/Lark docs, chats, and notifications.',
-    ['im:message', 'docx:document:readonly'],
-    [{ name: 'feishu_send_message', description: 'Send a Feishu message' }],
+    'Connect Feishu/Lark docs, chats, drive, and notifications.',
+    ['im:message', 'im:chat:readonly', 'docx:document:readonly', 'drive:drive:readonly'],
+    [
+      { name: 'feishu_list_chats', description: 'List Feishu/Lark chats the bot has joined', readOnly: true, params: { page_size: { type: 'number' } } },
+      { name: 'feishu_send_message', description: 'Send a Feishu/Lark text message', params: { receive_id: { type: 'string' }, receive_id_type: { type: 'string' }, text: { type: 'string' } } },
+      { name: 'feishu_list_messages', description: 'List messages in a Feishu/Lark chat', readOnly: true, params: { container_id: { type: 'string' }, page_size: { type: 'number' } } },
+      { name: 'feishu_read_doc', description: 'Read raw text content of a Feishu/Lark docx document', readOnly: true, params: { document_id: { type: 'string' } } },
+      { name: 'feishu_create_doc', description: 'Create a new Feishu/Lark docx document', params: { title: { type: 'string' }, folder_token: { type: 'string' } } },
+      { name: 'feishu_search_drive', description: 'Search files in Feishu/Lark Drive', readOnly: true, params: { query: { type: 'string' }, count: { type: 'number' } } },
+    ],
+    {
+      featured: true,
+      connectionMode: 'app-secret',
+      composioToolkit: 'lark',
+      oauthProvider: {
+        authorizeUrl: 'https://open.feishu.cn/open-apis/authen/v1/authorize',
+        tokenUrl: 'https://open.feishu.cn/open-apis/authen/v2/oauth/token',
+        scopes: ['im:message', 'im:chat:readonly', 'docx:document:readonly'],
+        tokenEndpointAuthMethod: 'client_secret_post',
+        docsUrl: 'https://open.feishu.cn/app',
+      },
+      authFields: [
+        {
+          key: 'region',
+          label: 'Region',
+          labelZh: '区域',
+          type: 'select',
+          defaultValue: 'feishu',
+          options: [
+            { value: 'feishu', label: '飞书国内 (open.feishu.cn)' },
+            { value: 'lark', label: 'Lark 海外 (open.larksuite.com)' },
+          ],
+        },
+        { key: 'appId', label: 'App ID', labelZh: 'App ID', type: 'text', placeholder: 'cli_...', required: true },
+        { key: 'appSecret', label: 'App Secret', labelZh: 'App Secret', type: 'password', placeholder: 'App Secret', required: true },
+        { key: 'accessToken', label: 'User Access Token (Optional)', labelZh: 'User Access Token（可选）', type: 'password', placeholder: 'u-...' },
+      ],
+      tokenGuideUrl: 'https://open.feishu.cn/app',
+    },
+  ),
+  oauthEntry(
+    'dingtalk',
+    'DingTalk',
+    'comm',
+    'Send DingTalk group notifications and connect internal enterprise apps.',
+    ['robot'],
+    [
+      { name: 'dingtalk_send_message', description: 'Send a DingTalk robot message', params: { text: { type: 'string' }, title: { type: 'string' } } },
+    ],
+    {
+      connectionMode: 'app-secret',
+      authFields: [
+        { key: 'appKey', label: 'AppKey / Client ID', labelZh: 'AppKey', type: 'text', placeholder: 'ding...' },
+        { key: 'appSecret', label: 'AppSecret / Client Secret', labelZh: 'AppSecret', type: 'password', placeholder: 'AppSecret' },
+        { key: 'webhookUrl', label: 'Custom Robot Webhook URL', labelZh: '群机器人 Webhook 地址', type: 'url', placeholder: 'https://oapi.dingtalk.com/robot/send?access_token=...' },
+      ],
+      tokenGuideUrl: 'https://open-dev.dingtalk.com/',
+    },
+  ),
+  oauthEntry(
+    'wecom',
+    'WeCom',
+    'comm',
+    'Connect WeCom (企业微信) enterprise apps and group webhooks.',
+    ['message'],
+    [
+      { name: 'wecom_send_message', description: 'Send a WeCom app or webhook message', params: { text: { type: 'string' }, touser: { type: 'string' } } },
+    ],
+    {
+      connectionMode: 'app-secret',
+      authFields: [
+        { key: 'corpId', label: 'Corp ID', labelZh: '企业 ID (CorpID)', type: 'text', placeholder: 'ww...' },
+        { key: 'agentId', label: 'Agent ID', labelZh: '应用 AgentId', type: 'text', placeholder: '1000002' },
+        { key: 'corpSecret', label: 'Corp Secret', labelZh: '应用 Secret', type: 'password', placeholder: 'Secret' },
+        { key: 'webhookUrl', label: 'Group Bot Webhook URL', labelZh: '群机器人 Webhook 地址', type: 'url', placeholder: 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...' },
+      ],
+      tokenGuideUrl: 'https://work.weixin.qq.com/wework_admin/frame',
+    },
   ),
 
-  /* ---------------------- Dev (4) ---------------------- */
+  /* ---------------------- Dev (6) ---------------------- */
   oauthEntry(
     'github',
     'GitHub',
@@ -590,11 +933,28 @@ export const CONNECTOR_CATALOG: CatalogEntry[] = [
     'Search repositories, inspect pull requests, issues, and CI runs.',
     ['repo', 'read:user'],
     [
-      { name: 'github_list_repos', description: 'List repositories for the connected GitHub account', readOnly: true },
-      { name: 'github_list_issues', description: 'List issues in a GitHub repository', readOnly: true, params: { repo: { type: 'string' } } },
+      { name: 'github_list_repos', description: 'List repositories for the connected GitHub account', readOnly: true, params: { per_page: { type: 'number' } } },
+      { name: 'github_list_issues', description: 'List issues in a GitHub repository', readOnly: true, params: { repo: { type: 'string' }, state: { type: 'string' } } },
       { name: 'github_create_issue', description: 'Create a GitHub issue', params: { repo: { type: 'string' }, title: { type: 'string' }, body: { type: 'string' } } },
     ],
-    { featured: true },
+    {
+      featured: true,
+      connectionMode: 'remote-mcp-oauth',
+      mcpEndpointUrl: 'https://api.githubcopilot.com/mcp/',
+      supportsDcr: true,
+      composioToolkit: 'github',
+      oauthProvider: {
+        authorizeUrl: 'https://github.com/login/oauth/authorize',
+        tokenUrl: 'https://github.com/login/oauth/access_token',
+        scopes: ['repo', 'read:user'],
+        tokenEndpointAuthMethod: 'client_secret_post',
+        docsUrl: 'https://github.com/settings/developers',
+      },
+      authFields: [
+        { key: 'token', label: 'Personal Access Token (PAT)', labelZh: '个人访问令牌 (PAT)', type: 'password', placeholder: 'ghp_... / github_pat_...', required: true },
+      ],
+      tokenGuideUrl: 'https://github.com/settings/tokens',
+    },
   ),
   oauthEntry(
     'linear',
@@ -606,14 +966,45 @@ export const CONNECTOR_CATALOG: CatalogEntry[] = [
       { name: 'linear_search_issues', description: 'Search Linear issues', readOnly: true },
       { name: 'linear_create_issue', description: 'Create a Linear issue' },
     ],
+    {
+      connectionMode: 'remote-mcp-oauth',
+      mcpEndpointUrl: 'https://mcp.linear.app/mcp',
+      supportsDcr: true,
+      composioToolkit: 'linear',
+      oauthProvider: {
+        authorizeUrl: 'https://linear.app/oauth/authorize',
+        tokenUrl: 'https://api.linear.app/oauth/token',
+        scopes: ['read', 'write'],
+        tokenEndpointAuthMethod: 'client_secret_post',
+        docsUrl: 'https://linear.app/settings/api',
+      },
+      authFields: [
+        { key: 'token', label: 'Linear API Key', labelZh: 'Linear API Key', type: 'password', placeholder: 'lin_api_...', required: true },
+      ],
+      tokenGuideUrl: 'https://linear.app/settings/api',
+    },
   ),
   oauthEntry(
     'jira',
     'Jira',
     'dev',
     'Query Jira projects, sprints, and issues.',
-    ['read:jira-work', 'write:jira-work'],
+    ['read:jira-work', 'write:jira-work', 'offline_access'],
     [{ name: 'jira_search_issues', description: 'Search Jira issues with JQL', readOnly: true }],
+    {
+      connectionMode: 'remote-mcp-oauth',
+      mcpEndpointUrl: 'https://mcp.atlassian.com/v2/mcp',
+      supportsDcr: true,
+      composioToolkit: 'jira',
+      oauthProvider: {
+        authorizeUrl: 'https://auth.atlassian.com/authorize',
+        tokenUrl: 'https://auth.atlassian.com/oauth/token',
+        scopes: ['read:jira-work', 'write:jira-work', 'offline_access'],
+        tokenEndpointAuthMethod: 'client_secret_post',
+        extraAuthParams: { audience: 'api.atlassian.com', prompt: 'consent' },
+        docsUrl: 'https://developer.atlassian.com/console/myapps/',
+      },
+    },
   ),
   oauthEntry(
     'sentry',
@@ -622,10 +1013,74 @@ export const CONNECTOR_CATALOG: CatalogEntry[] = [
     'Inspect Sentry error issues, stack traces, and release health.',
     ['event:read', 'project:read'],
     [{ name: 'sentry_list_issues', description: 'List recent Sentry issues', readOnly: true }],
-    { authType: 'bearer' },
+    {
+      authType: 'oauth',
+      connectionMode: 'remote-mcp-oauth',
+      mcpEndpointUrl: 'https://mcp.sentry.dev/mcp',
+      supportsDcr: true,
+      composioToolkit: 'sentry',
+      authFields: [
+        { key: 'token', label: 'Auth Token', labelZh: 'Sentry Auth Token', type: 'password', placeholder: 'sntrys_...', required: true },
+      ],
+      tokenGuideUrl: 'https://sentry.io/settings/account/api/auth-tokens/',
+    },
+  ),
+  oauthEntry(
+    'cloudflare',
+    'Cloudflare',
+    'dev',
+    'Inspect Cloudflare Workers, docs, DNS, and edge deployments via MCP.',
+    ['account:read'],
+    [{ name: 'cloudflare_docs_search', description: 'Search Cloudflare documentation', readOnly: true }],
+    {
+      connectionMode: 'remote-mcp-oauth',
+      mcpEndpointUrl: 'https://docs.mcp.cloudflare.com/mcp',
+      supportsDcr: true,
+      composioToolkit: 'cloudflare',
+      authFields: [
+        { key: 'token', label: 'API Token', labelZh: 'Cloudflare API Token', type: 'password', placeholder: 'cfut_...' },
+      ],
+      tokenGuideUrl: 'https://dash.cloudflare.com/profile/api-tokens',
+    },
+  ),
+  oauthEntry(
+    'vercel',
+    'Vercel',
+    'dev',
+    'Inspect Vercel projects, deployments, logs, and previews via official MCP.',
+    ['read'],
+    [{ name: 'vercel_list_deployments', description: 'List Vercel deployments', readOnly: true }],
+    {
+      connectionMode: 'remote-mcp-oauth',
+      mcpEndpointUrl: 'https://mcp.vercel.com',
+      supportsDcr: true,
+      composioToolkit: 'vercel',
+      authFields: [
+        { key: 'token', label: 'Access Token', labelZh: 'Vercel Access Token', type: 'password', placeholder: 'vercel_...' },
+      ],
+      tokenGuideUrl: 'https://vercel.com/account/tokens',
+    },
   ),
 
-  /* ---------------------- Data (2) ---------------------- */
+  /* ---------------------- Data (3) ---------------------- */
+  oauthEntry(
+    'supabase',
+    'Supabase',
+    'data',
+    'Manage Supabase databases, schemas, Edge Functions, and logs via MCP.',
+    ['database:read'],
+    [{ name: 'supabase_list_tables', description: 'List Supabase database tables', readOnly: true }],
+    {
+      connectionMode: 'remote-mcp-oauth',
+      mcpEndpointUrl: 'https://mcp.supabase.com/mcp',
+      supportsDcr: true,
+      composioToolkit: 'supabase',
+      authFields: [
+        { key: 'token', label: 'Personal Access Token', labelZh: 'Supabase PAT', type: 'password', placeholder: 'sbp_...' },
+      ],
+      tokenGuideUrl: 'https://supabase.com/dashboard/account/tokens',
+    },
+  ),
   oauthEntry(
     'postgresql',
     'PostgreSQL',
@@ -633,7 +1088,13 @@ export const CONNECTOR_CATALOG: CatalogEntry[] = [
     'Inspect schemas and run read-only analytics queries on PostgreSQL.',
     ['db:read'],
     [{ name: 'pg_query', description: 'Execute a read-only SQL query against PostgreSQL', readOnly: true }],
-    { authType: 'custom' },
+    {
+      authType: 'custom',
+      connectionMode: 'token',
+      authFields: [
+        { key: 'connectionString', label: 'Connection String', labelZh: '数据库连接串', type: 'password', placeholder: 'postgres://user:pass@host:5432/db', required: true },
+      ],
+    },
   ),
   oauthEntry(
     'duckdb',
@@ -642,10 +1103,10 @@ export const CONNECTOR_CATALOG: CatalogEntry[] = [
     'Run analytical SQL queries over local Parquet, CSV, and DuckDB datasets.',
     ['db:read'],
     [{ name: 'duckdb_query', description: 'Execute a read-only analytical query in DuckDB', readOnly: true }],
-    { authType: 'none' },
+    { authType: 'none', connectionMode: 'local-mcp' },
   ),
 
-  /* ---------------------- Sales (2) ---------------------- */
+  /* ---------------------- Sales (4) ---------------------- */
   oauthEntry(
     'hubspot',
     'HubSpot',
@@ -653,6 +1114,22 @@ export const CONNECTOR_CATALOG: CatalogEntry[] = [
     'Search CRM contacts, companies, and deals in HubSpot.',
     ['crm.objects.contacts.read'],
     [{ name: 'hubspot_search_contacts', description: 'Search HubSpot CRM contacts', readOnly: true }],
+    {
+      connectionMode: 'remote-mcp-oauth',
+      mcpEndpointUrl: 'https://mcp.hubspot.com',
+      supportsDcr: true,
+      composioToolkit: 'hubspot',
+      oauthProvider: {
+        authorizeUrl: 'https://app.hubspot.com/oauth/authorize',
+        tokenUrl: 'https://api.hubapi.com/oauth/v1/token',
+        scopes: ['crm.objects.contacts.read'],
+        tokenEndpointAuthMethod: 'client_secret_post',
+        docsUrl: 'https://developers.hubspot.com/',
+      },
+      authFields: [
+        { key: 'token', label: 'Private App Token', labelZh: 'Private App Token', type: 'password', placeholder: 'pat-na1-...' },
+      ],
+    },
   ),
   oauthEntry(
     'salesforce',
@@ -661,6 +1138,49 @@ export const CONNECTOR_CATALOG: CatalogEntry[] = [
     'Query Salesforce accounts, leads, and opportunities via SOQL.',
     ['api', 'refresh_token'],
     [{ name: 'salesforce_query', description: 'Run a Salesforce SOQL query', readOnly: true }],
+    {
+      connectionMode: 'gateway',
+      composioToolkit: 'salesforce',
+      oauthProvider: {
+        authorizeUrl: 'https://login.salesforce.com/services/oauth2/authorize',
+        tokenUrl: 'https://login.salesforce.com/services/oauth2/token',
+        scopes: ['api', 'refresh_token'],
+        tokenEndpointAuthMethod: 'client_secret_post',
+        docsUrl: 'https://help.salesforce.com/s/articleView?id=sf.connected_app_overview.htm',
+      },
+    },
+  ),
+  oauthEntry(
+    'intercom',
+    'Intercom',
+    'sales',
+    'Search customer conversations, contacts, and help center articles via MCP.',
+    ['read'],
+    [{ name: 'intercom_search_conversations', description: 'Search Intercom conversations', readOnly: true }],
+    {
+      connectionMode: 'remote-mcp-oauth',
+      mcpEndpointUrl: 'https://mcp.intercom.com/mcp',
+      supportsDcr: true,
+      composioToolkit: 'intercom',
+      authFields: [
+        { key: 'token', label: 'Access Token', labelZh: 'Intercom Access Token', type: 'password', placeholder: 'dG9r...' },
+      ],
+    },
+  ),
+  oauthEntry(
+    'zendesk',
+    'Zendesk',
+    'sales',
+    'Query support tickets, users, and help desk queues in Zendesk.',
+    ['read'],
+    [{ name: 'zendesk_search_tickets', description: 'Search Zendesk tickets', readOnly: true }],
+    {
+      connectionMode: 'gateway',
+      composioToolkit: 'zendesk',
+      authFields: [
+        { key: 'token', label: 'API Token', labelZh: 'Zendesk API Token', type: 'password', placeholder: 'Zendesk API token' },
+      ],
+    },
   ),
 
   /* ---------------------- Finance (1) ---------------------- */
@@ -671,7 +1191,17 @@ export const CONNECTOR_CATALOG: CatalogEntry[] = [
     'Inspect Stripe customers, charges, subscriptions, and invoices.',
     ['read_only'],
     [{ name: 'stripe_list_charges', description: 'List recent Stripe charges', readOnly: true }],
-    { authType: 'api-key' },
+    {
+      authType: 'oauth',
+      connectionMode: 'remote-mcp-oauth',
+      mcpEndpointUrl: 'https://mcp.stripe.com',
+      supportsDcr: true,
+      composioToolkit: 'stripe',
+      authFields: [
+        { key: 'apiKey', label: 'Restricted API Key', labelZh: 'Stripe Restricted Key', type: 'password', placeholder: 'rk_live_... / rk_test_...', required: true },
+      ],
+      tokenGuideUrl: 'https://dashboard.stripe.com/apikeys',
+    },
   ),
 
   /* ---------------------- Design (1) ---------------------- */
@@ -682,6 +1212,23 @@ export const CONNECTOR_CATALOG: CatalogEntry[] = [
     'Inspect Figma files, design tokens, components, and comments.',
     ['file_read'],
     [{ name: 'figma_get_file', description: 'Read Figma file structure and styles', readOnly: true }],
+    {
+      connectionMode: 'remote-mcp-oauth',
+      mcpEndpointUrl: 'https://mcp.figma.com/mcp',
+      supportsDcr: true,
+      composioToolkit: 'figma',
+      oauthProvider: {
+        authorizeUrl: 'https://www.figma.com/oauth',
+        tokenUrl: 'https://api.figma.com/v1/oauth/token',
+        scopes: ['file_read'],
+        tokenEndpointAuthMethod: 'client_secret_basic',
+        docsUrl: 'https://www.figma.com/developers/apps',
+      },
+      authFields: [
+        { key: 'token', label: 'Personal Access Token', labelZh: '个人访问令牌 (PAT)', type: 'password', placeholder: 'figd_...', required: true },
+      ],
+      tokenGuideUrl: 'https://www.figma.com/developers/api#access-tokens',
+    },
   ),
 ];
 

@@ -150,6 +150,7 @@ export function buildRokBotAppUiDirective(publicUrl?: string, opts?: { boxMode?:
     '### 2. Skills drawer, connectors & in-app actions (universal links)',
     '- `[技能](sand-skill:list)` (expands the current Bot right drawer directly to 技能 / Skills; for a specific skill use `sand-skill:<skillId>`)',
     '- `[插件与连接器](rokbot://app/v1/connectors?tab=catalog)`, `[桌面控制 (CUA)](rokbot://app/v1/connectors?tab=cua)`, `[账号授权](rokbot://app/v1/connectors?tab=accounts)`, `[工具权限](rokbot://app/v1/connectors?tab=permissions)`',
+    '- When the user asks to connect a third-party app (e.g. Gmail, Google Calendar, Notion, Slack, Feishu/Lark, GitHub, Linear, Jira, Figma, Telegram, Stripe), call `request_connector_auth` to display an interactive authorization card directly in chat.',
     actionLine,
     '- `[全局搜索](rokbot://app/v1/search)`, `[打开画布](rokbot://app/v1/canvas/<canvasId>)`, `[Bot 名](rokbot://app/v1/agent/<agentId>)`',
     ...adminSection,

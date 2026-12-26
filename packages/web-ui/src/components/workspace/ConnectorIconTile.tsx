@@ -741,6 +741,94 @@ export const ConnectorIconTile: React.FC<ConnectorIconTileProps> = ({
       break;
     }
 
+    case 'asana': {
+      bg = 'linear-gradient(145deg, #FF6D7B 0%, #F06A6A 100%)';
+      isDarkTile = true;
+      glyph = (
+        <svg width={icon} height={icon} viewBox="0 0 24 24" fill="none">
+          <circle cx="12" cy="7.5" r="3.2" fill="#FFFFFF" />
+          <circle cx="7.2" cy="15.5" r="3.2" fill="#FFFFFF" />
+          <circle cx="16.8" cy="15.5" r="3.2" fill="#FFFFFF" />
+        </svg>
+      );
+      break;
+    }
+
+    case 'trello': {
+      bg = 'linear-gradient(145deg, #0079BF 0%, #026AA7 100%)';
+      isDarkTile = true;
+      glyph = (
+        <svg width={icon} height={icon} viewBox="0 0 24 24" fill="none">
+          <rect x="4" y="4" width="16" height="16" rx="2.5" fill="rgba(255,255,255,0.22)" />
+          <rect x="6.5" y="6.5" width="4.5" height="10" rx="1.2" fill="#FFFFFF" />
+          <rect x="13" y="6.5" width="4.5" height="6.2" rx="1.2" fill="#FFFFFF" />
+        </svg>
+      );
+      break;
+    }
+
+    case 'intercom': {
+      bg = 'linear-gradient(145deg, #286EFA 0%, #1F54C7 100%)';
+      isDarkTile = true;
+      glyph = (
+        <svg width={icon} height={icon} viewBox="0 0 24 24" fill="none">
+          <path d="M7.5 8v5.5M10.5 6.8v7.7M13.5 6.8v7.7M16.5 8v5.5" stroke="#FFFFFF" strokeWidth="1.7" strokeLinecap="round" />
+          <path d="M7 16.5c1.5 1.3 3.2 2 5 2s3.5-.7 5-2" stroke="#FFFFFF" strokeWidth="1.7" strokeLinecap="round" />
+        </svg>
+      );
+      break;
+    }
+
+    case 'zendesk': {
+      bg = '#03363D';
+      isDarkTile = true;
+      glyph = (
+        <svg width={icon} height={icon} viewBox="0 0 24 24" fill="none">
+          <path d="M4.5 6.5h6l-6 7.5V6.5z" fill="#FFFFFF" />
+          <path d="M19.5 17.5h-6l6-7.5v7.5z" fill="#FFFFFF" />
+          <circle cx="7.5" cy="17.5" r="2.7" fill="#FFFFFF" />
+          <circle cx="16.5" cy="6.5" r="2.7" fill="#FFFFFF" />
+        </svg>
+      );
+      break;
+    }
+
+    case 'dingtalk': {
+      bg = 'linear-gradient(145deg, #1677FF 0%, #0066EE 100%)';
+      isDarkTile = true;
+      glyph = (
+        <svg width={icon} height={icon} viewBox="0 0 24 24" fill="none">
+          <path d="M17.8 9.1c-1.8-.5-4.3-1.4-6.9-2.8-1.4-.7-2.6-.2-2.7 1 0 .7.5 1.5 1.2 2.2-1.7-.4-3-.9-3.9-1.2-.8-.2-1.5.5-1.2 1.3.7 1.8 2.4 3.4 4.8 4.4l-1.3 3.1 2.7-1.7c.7.2 1.4.3 2.1.3l-.9 3.6 4.7-4.7c.7-.7 1.1-1.6 1.2-2.4.1-.8 0-1.6-.2-2.1z" fill="#FFFFFF" />
+        </svg>
+      );
+      break;
+    }
+
+    case 'wecom': {
+      bg = 'linear-gradient(145deg, #2B7BFF 0%, #17B26A 100%)';
+      isDarkTile = true;
+      glyph = (
+        <svg width={icon} height={icon} viewBox="0 0 24 24" fill="none">
+          <path d="M12 4.8c-4.3 0-7.7 2.8-7.7 6.3 0 2 .9 3.7 2.6 4.9l-.6 2.8 3-1.5c.8.2 1.7.3 2.7.3 4.3 0 7.7-2.8 7.7-6.3S16.3 4.8 12 4.8z" fill="#FFFFFF" />
+          <circle cx="9.5" cy="10.8" r="1.1" fill="#17B26A" />
+          <circle cx="14.5" cy="10.8" r="1.1" fill="#2B7BFF" />
+        </svg>
+      );
+      break;
+    }
+
+    case 'composio': {
+      bg = 'linear-gradient(145deg, #111827 0%, #374151 100%)';
+      isDarkTile = true;
+      glyph = (
+        <svg width={icon} height={icon} viewBox="0 0 24 24" fill="none">
+          <path d="M12 4.5l6.5 3.7v7.6L12 19.5l-6.5-3.7V8.2L12 4.5z" stroke="#FFFFFF" strokeWidth="1.8" strokeLinejoin="round" />
+          <circle cx="12" cy="12" r="2.6" fill="#38BDF8" />
+        </svg>
+      );
+      break;
+    }
+
     default: {
       const [c1, c2] = hashColorPair(key || name || 'app');
       bg = `linear-gradient(145deg, ${c1} 0%, ${c2} 100%)`;

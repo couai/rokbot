@@ -141,10 +141,19 @@ export function applyDesktopDeepLink(
     ui.setRoute('workspace');
     actions.openSettings(mapDeepLinkAnchor(link.anchor));
   } else if (link.kind === 'oauth-callback') {
-    window.dispatchEvent(new CustomEvent('rokbot:oauth-callback', { detail: link }));
+    const ok = !link.error && link.status !== 'error';
+    window.dispatchEvent(
+      new CustomEvent('rokbot:oauth-callback', {
+        detail: {
+          ...link,
+          ok,
+        },
+      }),
+    );
     if (link.error) {
       useUiStore.getState().pushToast(link.error, 'danger');
     } else {
+      window.dispatchEvent(new CustomEvent('rokbot:connectors-updated', { detail: { connectorId: link.connectorId } }));
       useUiStore.getState().pushToast('OAuth connected', 'success');
     }
   } else if (link.kind === 'template-import') {

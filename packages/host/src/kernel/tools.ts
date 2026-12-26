@@ -849,7 +849,7 @@ export const KERNEL_TOOL_SPECS: ToolSpec[] = [
   {
     name: 'render_card',
     description:
-      'Render a structured interactive domain card (weather, calendar-event, finance-quote, finance-holdings, x-post, order-receipt, shipment, event-ticket, reservation, places, flights, hotels, draft-message, mcp-app) without pasting raw JSON in chat.',
+      'Render a structured interactive domain card (weather, calendar-event, finance-quote, finance-holdings, x-post, order-receipt, shipment, event-ticket, reservation, places, flights, hotels, draft-message, mcp-app, connector-auth) without pasting raw JSON in chat.',
     parameters: {
       type: 'object',
       properties: {
@@ -860,6 +860,20 @@ export const KERNEL_TOOL_SPECS: ToolSpec[] = [
         data: { type: 'object' },
       },
       required: ['cardType', 'data'],
+    },
+  },
+  {
+    name: 'request_connector_auth',
+    description:
+      'Show an interactive in-chat authorization card asking the user to connect a third-party app (e.g. gmail, google-calendar, notion, slack, feishu, github, linear, jira, figma, telegram, stripe, hubspot, salesforce). Use whenever the user asks to connect an app or a tool needs account authorization.',
+    parameters: {
+      type: 'object',
+      properties: {
+        connectorId: { type: 'string', description: 'Catalog id or name of the app to connect (e.g. "notion", "google-calendar", "feishu").' },
+        reason: { type: 'string', description: 'Brief explanation shown on the card for why authorization is requested.' },
+        scopes: { type: 'array', items: { type: 'string' }, description: 'Optional requested scopes.' },
+      },
+      required: ['connectorId'],
     },
   },
   {
@@ -5309,14 +5323,97 @@ export class ToolRunner {
       }
     }
 
+    if (toolName === 'request_connector_auth') {
+      const rawQuery = String(args.connectorId ?? args.app ?? args.name ?? '').trim();
+      if (!rawQuery) {
+        return { output: { error: 'connectorId is required' }, isError: true };
+      }
+      const qLower = rawQuery.toLowerCase();
+      const catalog = this.connectors?.listCatalog() ?? [];
+      const catEntry =
+        this.connectors?.findCatalogEntry(rawQuery) ??
+        catalog.find(
+          (c) =>
+            c.id.toLowerCase() === qLower ||
+            c.name.toLowerCase() === qLower ||
+            c.name.toLowerCase().includes(qLower) ||
+            c.id.toLowerCase().includes(qLower),
+        );
+      if (!catEntry) {
+        return {
+          output: { error: `Unknown connector: ${rawQuery}. Open rokbot://app/v1/connectors?tab=catalog to browse available apps.` },
+          isError: true,
+        };
+      }
+      const callerRole: 'admin' | 'member' = this.db.getUserById(userId)?.role === 'admin' ? 'admin' : 'member';
+      const installed = this.connectors?.getConnectorForUser(catEntry.id, userId, callerRole) ?? null;
+      const alreadyConnected = Boolean(installed && installed.accounts.some((a) => a.status === 'active'));
+      if (alreadyConnected) {
+        return {
+          output: {
+            ok: true,
+            alreadyConnected: true,
+            connectorId: catEntry.id,
+            name: catEntry.name,
+            message: `${catEntry.name} is already connected.`,
+          },
+        };
+      }
+      const reason =
+        typeof args.reason === 'string' && args.reason.trim()
+          ? args.reason.trim()
+          : `Authorize ${catEntry.name} so the bot can access it on your behalf.`;
+      return {
+        output: {
+          ok: true,
+          status: 'auth_requested',
+          connectorId: catEntry.id,
+          name: catEntry.name,
+          reason,
+        },
+        renderedCard: {
+          cardType: 'connector-auth',
+          title: catEntry.name,
+          subtitle: reason,
+          data: {
+            connectorId: catEntry.id,
+            name: catEntry.name,
+            description: catEntry.description,
+            connectionMode: catEntry.connectionMode ?? (catEntry.mcpEndpointUrl ? 'remote-mcp-oauth' : 'oauth'),
+            composioToolkit: catEntry.composioToolkit,
+            status: 'auth-required',
+            reason,
+          },
+        },
+      };
+    }
+
     if (this.connectors) {
       const callerRole: 'admin' | 'member' = this.db.getUserById(userId)?.role === 'admin' ? 'admin' : 'member';
       const owner = this.connectors.findToolOwner(toolName, { userId, role: callerRole });
       if (owner) {
-        return await this.connectors.executeTool(owner.connector.id, owner.tool.name, args, {
+        const execOut = await this.connectors.executeTool(owner.connector.id, owner.tool.name, args, {
           userId,
           role: callerRole,
         });
+        if (execOut.authRequired) {
+          return {
+            output: execOut.output,
+            isError: true,
+            renderedCard: {
+              cardType: 'connector-auth',
+              title: execOut.authRequired.connectorName,
+              subtitle: execOut.authRequired.reason,
+              data: {
+                connectorId: execOut.authRequired.connectorId,
+                name: execOut.authRequired.connectorName,
+                status: 'auth-required',
+                reason: execOut.authRequired.reason,
+              },
+            },
+          };
+        }
+        return execOut;
       }
     }
 

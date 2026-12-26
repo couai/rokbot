@@ -51,7 +51,7 @@ export interface StageItem {
   diffNew?: string;
 }
 
-export type ConnectorsTab = 'catalog' | 'cua' | 'accounts' | 'permissions';
+export type ConnectorsTab = 'catalog' | 'cua' | 'accounts' | 'permissions' | 'gateways';
 
 export type SettingsAnchor =
   | 'account'

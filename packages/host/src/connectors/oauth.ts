@@ -4,11 +4,16 @@ import type { HostDatabase } from '../storage/db.js';
 import { badRequest, notFound } from '../util/http.js';
 import { newToken } from '../util/ids.js';
 import { assertSafeEndpointUrlSync, assertSafeFetchUrl, type DnsLookupFn } from '../util/ssrf.js';
+import { decryptVaultSecret, encryptVaultSecret, type EncryptedSecretBlob } from '../util/vault-crypto.js';
+import type { ComposioGatewayManager } from './composio.js';
 import type { ConnectorsManager } from './manager.js';
 
 /**
- * Cleanroom OAuth 2.1 PKCE (`S256`) Flow Manager for Connectors & MCP Apps.
+ * Cleanroom OAuth 2.1 PKCE (`S256`) + MCP Discovery / DCR (RFC 9728 / RFC 8414 / RFC 7591)
+ * + Saved Pre-registered OAuth Apps + Composio Connect Link State Manager.
  */
+
+export type TokenEndpointAuthMethod = 'client_secret_post' | 'client_secret_basic' | 'none';
 
 export interface PendingOAuthState {
   state: string;
@@ -19,12 +24,86 @@ export interface PendingOAuthState {
   redirectUri: string;
   tokenUrl?: string;
   clientId?: string;
+  clientSecret?: string;
+  tokenEndpointAuthMethod?: TokenEndpointAuthMethod;
+  resource?: string;
+  authProvider?: 'oauth' | 'mcp-oauth' | 'composio';
+  mcpEndpointUrl?: string;
+  toolkitSlug?: string;
+  connectedAccountId?: string;
+  label?: string;
+  returnTo?: string;
   scopes: string[];
   createdAtMs: number;
   expiresAtMs: number;
 }
 
+export interface CompletedOAuthState {
+  state: string;
+  userId: string;
+  connectorId: string;
+  status: 'completed' | 'error';
+  accountId?: string;
+  error?: string;
+  completedAtMs: number;
+}
+
+export interface StoredOAuthAppRecord {
+  clientId: string;
+  sealedClientSecret?: EncryptedSecretBlob;
+  authorizeUrl?: string;
+  tokenUrl?: string;
+  scopes?: string[];
+  tokenEndpointAuthMethod?: TokenEndpointAuthMethod;
+  updatedAtMs: number;
+}
+
+export interface ResolvedOAuthAppConfig {
+  clientId: string;
+  clientSecret?: string;
+  authorizeUrl?: string;
+  tokenUrl?: string;
+  scopes?: string[];
+  tokenEndpointAuthMethod?: TokenEndpointAuthMethod;
+  source: 'db' | 'env';
+}
+
+export interface OAuthAppPublicMeta {
+  configured: boolean;
+  clientId?: string;
+  hasClientSecret: boolean;
+  authorizeUrl?: string;
+  tokenUrl?: string;
+  scopes?: string[];
+  tokenEndpointAuthMethod?: TokenEndpointAuthMethod;
+  source: 'db' | 'env' | 'none';
+}
+
+interface StoredDcrClientRecord {
+  clientId: string;
+  sealedClientSecret?: EncryptedSecretBlob;
+  tokenEndpointAuthMethod: TokenEndpointAuthMethod;
+  registrationUrl: string;
+  createdAtMs: number;
+}
+
+export interface McpOAuthDiscoveryResult {
+  ok: boolean;
+  authorizeUrl?: string;
+  tokenUrl?: string;
+  registrationUrl?: string;
+  resource?: string;
+  scopes?: string[];
+  clientId?: string;
+  clientSecret?: string;
+  tokenEndpointAuthMethod?: TokenEndpointAuthMethod;
+  reason?: string;
+}
+
 const OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
+const COMPLETED_STATE_TTL_MS = 2 * 60 * 1000;
+const OAUTH_APPS_SCOPE = 'connector_oauth_apps';
+const DCR_CLIENTS_SCOPE = 'connector_dcr_clients';
 
 export function generatePkcePair(): { codeVerifier: string; codeChallenge: string } {
   const codeVerifier = randomBytes(32).toString('base64url');
@@ -40,8 +119,35 @@ function validateOAuthEndpointUrl(raw: string, label: string): URL {
   }
 }
 
+function envPrefixForConnector(connectorId: string): string {
+  return `ROKBOT_OAUTH_${connectorId.toUpperCase().replace(/[^A-Z0-9]+/g, '_')}`;
+}
+
+function parseTokenResponseText(text: string, contentType: string): Record<string, unknown> {
+  const ct = contentType.toLowerCase();
+  if (ct.includes('application/x-www-form-urlencoded') || (!text.trim().startsWith('{') && text.includes('='))) {
+    const sp = new URLSearchParams(text);
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of sp.entries()) {
+      out[k] = k === 'expires_in' && /^\d+$/.test(v) ? Number(v) : v;
+    }
+    return out;
+  }
+  return JSON.parse(text) as Record<string, unknown>;
+}
+
+function parseResourceMetadataHeader(wwwAuth: string | null): string | null {
+  if (!wwwAuth) return null;
+  const m = /resource_metadata\s*=\s*(?:"([^"]+)"|([^\s,;]+))/i.exec(wwwAuth);
+  const url = (m?.[1] ?? m?.[2] ?? '').trim();
+  return url || null;
+}
+
 export class OAuthPkceManager {
   private readonly states = new Map<string, PendingOAuthState>();
+  private readonly completedStates = new Map<string, CompletedOAuthState>();
+  private readonly inflightRefreshes = new Map<string, Promise<{ ok: true; expiresAtMs: number }>>();
+  private composio?: ComposioGatewayManager;
 
   constructor(
     private readonly db: HostDatabase,
@@ -50,12 +156,413 @@ export class OAuthPkceManager {
     private readonly lookupFn?: DnsLookupFn,
   ) {}
 
+  setComposioGateway(composio: ComposioGatewayManager): void {
+    this.composio = composio;
+  }
+
+  /* ---------------------- Saved OAuth App Configs ---------------------- */
+
+  getOAuthAppConfig(connectorId: string): ResolvedOAuthAppConfig | null {
+    const map = this.db.getJsonScope<Record<string, StoredOAuthAppRecord>>(OAUTH_APPS_SCOPE, {});
+    const stored = map[connectorId];
+    if (stored && stored.clientId) {
+      let clientSecret: string | undefined;
+      if (stored.sealedClientSecret) {
+        try {
+          clientSecret = decryptVaultSecret(this.db.dataDir, stored.sealedClientSecret);
+        } catch {
+          clientSecret = undefined;
+        }
+      }
+      return {
+        clientId: stored.clientId,
+        ...(clientSecret ? { clientSecret } : {}),
+        ...(stored.authorizeUrl ? { authorizeUrl: stored.authorizeUrl } : {}),
+        ...(stored.tokenUrl ? { tokenUrl: stored.tokenUrl } : {}),
+        ...(stored.scopes ? { scopes: stored.scopes } : {}),
+        ...(stored.tokenEndpointAuthMethod ? { tokenEndpointAuthMethod: stored.tokenEndpointAuthMethod } : {}),
+        source: 'db',
+      };
+    }
+    const prefix = envPrefixForConnector(connectorId);
+    const envClientId = (process.env[`${prefix}_CLIENT_ID`] ?? '').trim();
+    if (envClientId) {
+      const envSecret = (process.env[`${prefix}_CLIENT_SECRET`] ?? '').trim();
+      const envAuthUrl = (process.env[`${prefix}_AUTHORIZE_URL`] ?? '').trim();
+      const envTokenUrl = (process.env[`${prefix}_TOKEN_URL`] ?? '').trim();
+      const envScopes = (process.env[`${prefix}_SCOPES`] ?? '')
+        .split(/[,\s]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      return {
+        clientId: envClientId,
+        ...(envSecret ? { clientSecret: envSecret } : {}),
+        ...(envAuthUrl ? { authorizeUrl: envAuthUrl } : {}),
+        ...(envTokenUrl ? { tokenUrl: envTokenUrl } : {}),
+        ...(envScopes.length > 0 ? { scopes: envScopes } : {}),
+        source: 'env',
+      };
+    }
+    return null;
+  }
+
+  getOAuthAppPublicMeta(connectorId: string): OAuthAppPublicMeta {
+    const resolved = this.getOAuthAppConfig(connectorId);
+    if (!resolved) {
+      return { configured: false, hasClientSecret: false, source: 'none' };
+    }
+    return {
+      configured: true,
+      clientId: resolved.clientId,
+      hasClientSecret: Boolean(resolved.clientSecret),
+      ...(resolved.authorizeUrl ? { authorizeUrl: resolved.authorizeUrl } : {}),
+      ...(resolved.tokenUrl ? { tokenUrl: resolved.tokenUrl } : {}),
+      ...(resolved.scopes ? { scopes: resolved.scopes } : {}),
+      ...(resolved.tokenEndpointAuthMethod ? { tokenEndpointAuthMethod: resolved.tokenEndpointAuthMethod } : {}),
+      source: resolved.source,
+    };
+  }
+
+  saveOAuthAppConfig(
+    connectorId: string,
+    input: {
+      clientId: string;
+      clientSecret?: string | null;
+      authorizeUrl?: string;
+      tokenUrl?: string;
+      scopes?: string[];
+      tokenEndpointAuthMethod?: TokenEndpointAuthMethod;
+    },
+  ): OAuthAppPublicMeta {
+    const cleanClientId = input.clientId.trim();
+    if (!cleanClientId) throw badRequest('clientId is required');
+    const map = this.db.getJsonScope<Record<string, StoredOAuthAppRecord>>(OAUTH_APPS_SCOPE, {});
+    const prev = map[connectorId];
+    let authorizeUrl = input.authorizeUrl?.trim() || prev?.authorizeUrl;
+    let tokenUrl = input.tokenUrl?.trim() || prev?.tokenUrl;
+    if (authorizeUrl) validateOAuthEndpointUrl(authorizeUrl, 'authorizeUrl');
+    if (tokenUrl) validateOAuthEndpointUrl(tokenUrl, 'tokenUrl');
+
+    let sealedClientSecret = prev?.sealedClientSecret;
+    if (input.clientSecret === null) {
+      sealedClientSecret = undefined;
+    } else if (typeof input.clientSecret === 'string' && input.clientSecret.trim()) {
+      sealedClientSecret = encryptVaultSecret(this.db.dataDir, input.clientSecret.trim());
+    }
+
+    const next: StoredOAuthAppRecord = {
+      clientId: cleanClientId,
+      ...(sealedClientSecret ? { sealedClientSecret } : {}),
+      ...(authorizeUrl ? { authorizeUrl } : {}),
+      ...(tokenUrl ? { tokenUrl } : {}),
+      ...(Array.isArray(input.scopes) ? { scopes: input.scopes.map((s) => s.trim()).filter(Boolean) } : prev?.scopes ? { scopes: prev.scopes } : {}),
+      ...(input.tokenEndpointAuthMethod
+        ? { tokenEndpointAuthMethod: input.tokenEndpointAuthMethod }
+        : prev?.tokenEndpointAuthMethod
+          ? { tokenEndpointAuthMethod: prev.tokenEndpointAuthMethod }
+          : {}),
+      updatedAtMs: Date.now(),
+    };
+    this.db.setJsonScope(OAUTH_APPS_SCOPE, { ...map, [connectorId]: next });
+    return this.getOAuthAppPublicMeta(connectorId);
+  }
+
+  deleteOAuthAppConfig(connectorId: string): void {
+    const map = this.db.getJsonScope<Record<string, StoredOAuthAppRecord>>(OAUTH_APPS_SCOPE, {});
+    if (connectorId in map) {
+      const next = { ...map };
+      delete next[connectorId];
+      this.db.setJsonScope(OAUTH_APPS_SCOPE, next);
+    }
+  }
+
+  /* -------------- MCP OAuth 2.1 Discovery & DCR (RFC 9728/8414/7591) -------------- */
+
+  private async safeFetchJson(rawUrl: string): Promise<{ ok: boolean; status: number; headers: Headers; json: Record<string, unknown> | null }> {
+    await assertSafeFetchUrl(rawUrl, false, this.lookupFn);
+    const resp = await this.fetchImpl(rawUrl, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+    });
+    let json: Record<string, unknown> | null = null;
+    try {
+      const text = await resp.text();
+      if (text.trim()) {
+        const parsed = JSON.parse(text);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          json = parsed as Record<string, unknown>;
+        }
+      }
+    } catch {
+      json = null;
+    }
+    return { ok: resp.ok, status: resp.status, headers: resp.headers, json };
+  }
+
+  async discoverAndRegisterMcpOAuth(params: {
+    connectorId: string;
+    endpointUrl: string;
+    redirectUri: string;
+    clientName?: string;
+  }): Promise<McpOAuthDiscoveryResult> {
+    let parsedEndpoint: URL;
+    try {
+      parsedEndpoint = await assertSafeFetchUrl(params.endpointUrl, false, this.lookupFn);
+    } catch (err) {
+      return { ok: false, reason: err instanceof Error ? err.message : 'Unsafe MCP endpoint URL' };
+    }
+
+    const origin = parsedEndpoint.origin;
+    const pathPart = parsedEndpoint.pathname === '/' ? '' : parsedEndpoint.pathname.replace(/\/+$/, '');
+    const candidateResourceMetaUrls: string[] = [];
+
+    // 1. Probe MCP endpoint for WWW-Authenticate resource_metadata hint
+    try {
+      const probeResp = await this.fetchImpl(parsedEndpoint.toString(), {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 'probe',
+          method: 'initialize',
+          params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'rokbot-host', version: '0.1.0' } },
+        }),
+      });
+      const hinted = parseResourceMetadataHeader(probeResp.headers.get('www-authenticate'));
+      if (hinted) candidateResourceMetaUrls.push(hinted);
+    } catch {
+      // continue to well-known probes
+    }
+
+    if (pathPart) {
+      candidateResourceMetaUrls.push(`${origin}/.well-known/oauth-protected-resource${pathPart}`);
+    }
+    candidateResourceMetaUrls.push(`${origin}/.well-known/oauth-protected-resource`);
+
+    let resourceMeta: Record<string, unknown> | null = null;
+    for (const metaUrl of candidateResourceMetaUrls) {
+      try {
+        const res = await this.safeFetchJson(metaUrl);
+        if (res.ok && res.json) {
+          resourceMeta = res.json;
+          break;
+        }
+      } catch {
+        // try next candidate
+      }
+    }
+
+    const authServers = Array.isArray(resourceMeta?.authorization_servers)
+      ? resourceMeta!.authorization_servers.map(String).filter(Boolean)
+      : [];
+    const resource =
+      typeof resourceMeta?.resource === 'string' && resourceMeta.resource.trim()
+        ? resourceMeta.resource.trim()
+        : parsedEndpoint.toString();
+    const resourceScopes = Array.isArray(resourceMeta?.scopes_supported)
+      ? resourceMeta!.scopes_supported.map(String).filter(Boolean)
+      : undefined;
+
+    const asBase = (authServers[0] ?? origin).replace(/\/+$/, '');
+    let asMeta: Record<string, unknown> | null = null;
+    let asOrigin = asBase;
+    try {
+      const asUrl = new URL(asBase);
+      asOrigin = asUrl.origin;
+      const asPath = asUrl.pathname === '/' ? '' : asUrl.pathname.replace(/\/+$/, '');
+      const candidates = [
+        ...(asPath ? [`${asOrigin}/.well-known/oauth-authorization-server${asPath}`] : []),
+        `${asOrigin}/.well-known/oauth-authorization-server`,
+        ...(asPath ? [`${asOrigin}/.well-known/openid-configuration${asPath}`] : []),
+        `${asOrigin}/.well-known/openid-configuration`,
+      ];
+      for (const cand of candidates) {
+        try {
+          const res = await this.safeFetchJson(cand);
+          if (res.ok && res.json && typeof res.json.authorization_endpoint === 'string') {
+            asMeta = res.json;
+            break;
+          }
+        } catch {
+          // try next
+        }
+      }
+    } catch {
+      return { ok: false, reason: `Invalid authorization server URL: ${asBase}` };
+    }
+
+    if (!asMeta) {
+      return { ok: false, resource, scopes: resourceScopes, reason: 'Remote MCP server did not expose OAuth authorization server metadata' };
+    }
+
+    const authorizeUrl = String(asMeta.authorization_endpoint ?? '').trim();
+    const tokenUrl = String(asMeta.token_endpoint ?? '').trim();
+    const registrationUrl = typeof asMeta.registration_endpoint === 'string' ? asMeta.registration_endpoint.trim() : '';
+    const scopes =
+      resourceScopes ??
+      (Array.isArray(asMeta.scopes_supported) ? asMeta.scopes_supported.map(String).filter(Boolean) : undefined);
+
+    if (!authorizeUrl || !tokenUrl) {
+      return { ok: false, authorizeUrl: authorizeUrl || undefined, tokenUrl: tokenUrl || undefined, resource, scopes, reason: 'Missing authorization_endpoint or token_endpoint in metadata' };
+    }
+
+    try {
+      validateOAuthEndpointUrl(authorizeUrl, 'authorizeUrl');
+      validateOAuthEndpointUrl(tokenUrl, 'tokenUrl');
+    } catch (err) {
+      return { ok: false, resource, scopes, reason: err instanceof Error ? err.message : 'Unsafe discovered OAuth endpoint' };
+    }
+
+    const authMethods = Array.isArray(asMeta.token_endpoint_auth_methods_supported)
+      ? asMeta.token_endpoint_auth_methods_supported.map((s) => String(s).toLowerCase())
+      : [];
+    const preferredMethod: TokenEndpointAuthMethod = authMethods.includes('none')
+      ? 'none'
+      : authMethods.includes('client_secret_basic')
+        ? 'client_secret_basic'
+        : 'client_secret_post';
+
+    // Check cached DCR client registration
+    const cacheKey = `${params.connectorId}::${params.redirectUri}`;
+    const dcrMap = this.db.getJsonScope<Record<string, StoredDcrClientRecord>>(DCR_CLIENTS_SCOPE, {});
+    const cachedDcr = dcrMap[cacheKey];
+    if (cachedDcr && cachedDcr.clientId && cachedDcr.registrationUrl === registrationUrl) {
+      let cachedSecret: string | undefined;
+      if (cachedDcr.sealedClientSecret) {
+        try {
+          cachedSecret = decryptVaultSecret(this.db.dataDir, cachedDcr.sealedClientSecret);
+        } catch {
+          cachedSecret = undefined;
+        }
+      }
+      return {
+        ok: true,
+        authorizeUrl,
+        tokenUrl,
+        registrationUrl,
+        resource,
+        scopes,
+        clientId: cachedDcr.clientId,
+        ...(cachedSecret ? { clientSecret: cachedSecret } : {}),
+        tokenEndpointAuthMethod: cachedDcr.tokenEndpointAuthMethod,
+      };
+    }
+
+    if (!registrationUrl) {
+      return {
+        ok: false,
+        authorizeUrl,
+        tokenUrl,
+        resource,
+        scopes,
+        tokenEndpointAuthMethod: preferredMethod,
+        reason: 'Server does not advertise Dynamic Client Registration (registration_endpoint). Please configure Client ID manually.',
+      };
+    }
+
+    try {
+      await assertSafeFetchUrl(registrationUrl, false, this.lookupFn);
+      const regResp = await this.fetchImpl(registrationUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({
+          client_name: params.clientName || 'RokBot',
+          redirect_uris: [params.redirectUri],
+          grant_types: ['authorization_code', 'refresh_token'],
+          response_types: ['code'],
+          token_endpoint_auth_method: preferredMethod,
+        }),
+      });
+      if (!regResp.ok) {
+        const errText = await regResp.text();
+        return {
+          ok: false,
+          authorizeUrl,
+          tokenUrl,
+          registrationUrl,
+          resource,
+          scopes,
+          reason: `Dynamic Client Registration failed (${regResp.status}): ${errText.slice(0, 160)}`,
+        };
+      }
+      const regJson = (await regResp.json()) as Record<string, unknown>;
+      const clientId = String(regJson.client_id ?? '').trim();
+      const clientSecret = typeof regJson.client_secret === 'string' && regJson.client_secret.trim()
+        ? regJson.client_secret.trim()
+        : undefined;
+      const actualMethodRaw = String(regJson.token_endpoint_auth_method ?? preferredMethod).toLowerCase();
+      const tokenEndpointAuthMethod: TokenEndpointAuthMethod =
+        actualMethodRaw === 'none'
+          ? 'none'
+          : actualMethodRaw === 'client_secret_basic'
+            ? 'client_secret_basic'
+            : clientSecret
+              ? 'client_secret_post'
+              : 'none';
+      if (!clientId) {
+        return {
+          ok: false,
+          authorizeUrl,
+          tokenUrl,
+          registrationUrl,
+          resource,
+          scopes,
+          reason: 'DCR response did not include client_id',
+        };
+      }
+      this.db.setJsonScope(DCR_CLIENTS_SCOPE, {
+        ...dcrMap,
+        [cacheKey]: {
+          clientId,
+          ...(clientSecret ? { sealedClientSecret: encryptVaultSecret(this.db.dataDir, clientSecret) } : {}),
+          tokenEndpointAuthMethod,
+          registrationUrl,
+          createdAtMs: Date.now(),
+        },
+      });
+      return {
+        ok: true,
+        authorizeUrl,
+        tokenUrl,
+        registrationUrl,
+        resource,
+        scopes,
+        clientId,
+        ...(clientSecret ? { clientSecret } : {}),
+        tokenEndpointAuthMethod,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        authorizeUrl,
+        tokenUrl,
+        registrationUrl,
+        resource,
+        scopes,
+        reason: err instanceof Error ? err.message : 'DCR registration error',
+      };
+    }
+  }
+
+  /* ---------------------- PKCE & Composio State Flows ---------------------- */
+
   startAuthorization(params: {
     userId: string;
     connectorId: string;
     authorizeUrl: string;
     tokenUrl?: string;
     clientId: string;
+    clientSecret?: string;
+    tokenEndpointAuthMethod?: TokenEndpointAuthMethod;
+    resource?: string;
+    extraAuthParams?: Record<string, string>;
+    authProvider?: 'oauth' | 'mcp-oauth';
+    mcpEndpointUrl?: string;
+    label?: string;
+    returnTo?: string;
     redirectUri: string;
     scopes?: string[];
   }): { state: string; codeChallenge: string; codeChallengeMethod: 'S256'; authorizeUrl: string } {
@@ -76,6 +583,13 @@ export class OAuthPkceManager {
       redirectUri: params.redirectUri,
       tokenUrl: params.tokenUrl,
       clientId: params.clientId,
+      clientSecret: params.clientSecret,
+      tokenEndpointAuthMethod: params.tokenEndpointAuthMethod,
+      resource: params.resource,
+      authProvider: params.authProvider ?? 'oauth',
+      mcpEndpointUrl: params.mcpEndpointUrl,
+      label: params.label,
+      returnTo: params.returnTo,
       scopes: params.scopes ?? [],
       createdAtMs: now,
       expiresAtMs: now + OAUTH_STATE_TTL_MS,
@@ -90,6 +604,16 @@ export class OAuthPkceManager {
     if (params.scopes && params.scopes.length > 0) {
       authUrl.searchParams.set('scope', params.scopes.join(' '));
     }
+    if (params.resource) {
+      authUrl.searchParams.set('resource', params.resource);
+    }
+    if (params.extraAuthParams) {
+      for (const [k, v] of Object.entries(params.extraAuthParams)) {
+        if (k && typeof v === 'string' && !authUrl.searchParams.has(k)) {
+          authUrl.searchParams.set(k, v);
+        }
+      }
+    }
 
     return {
       state,
@@ -99,11 +623,87 @@ export class OAuthPkceManager {
     };
   }
 
+  registerPendingComposioState(params: {
+    state?: string;
+    userId: string;
+    connectorId: string;
+    toolkitSlug: string;
+    connectedAccountId?: string;
+    redirectUri: string;
+    label?: string;
+    returnTo?: string;
+  }): { state: string } {
+    this.pruneExpired();
+    const state = params.state || newToken();
+    const now = Date.now();
+    this.states.set(state, {
+      state,
+      userId: params.userId,
+      connectorId: params.connectorId,
+      codeVerifier: '',
+      codeChallenge: '',
+      redirectUri: params.redirectUri,
+      authProvider: 'composio',
+      toolkitSlug: params.toolkitSlug,
+      connectedAccountId: params.connectedAccountId,
+      label: params.label,
+      returnTo: params.returnTo,
+      scopes: [],
+      createdAtMs: now,
+      expiresAtMs: now + OAUTH_STATE_TTL_MS,
+    });
+    return { state };
+  }
+
+  getPendingStateMeta(state: string): { returnTo?: string; connectorId: string; authProvider?: string } | null {
+    this.pruneExpired();
+    const entry = this.states.get(state);
+    if (!entry) return null;
+    return { returnTo: entry.returnTo, connectorId: entry.connectorId, authProvider: entry.authProvider };
+  }
+
+  getStateStatus(state: string, userId: string): CompletedOAuthState | { state: string; userId: string; connectorId: string; status: 'pending' } | null {
+    this.pruneExpired();
+    const done = this.completedStates.get(state);
+    if (done) {
+      if (done.userId !== userId) return null;
+      return done;
+    }
+    const pending = this.states.get(state);
+    if (pending) {
+      if (pending.userId !== userId) return null;
+      return {
+        state: pending.state,
+        userId: pending.userId,
+        connectorId: pending.connectorId,
+        status: 'pending',
+      };
+    }
+    return null;
+  }
+
+  recordFailedCallback(state: string, error: string): void {
+    if (!state) return;
+    const pending = this.states.get(state);
+    if (pending) {
+      this.states.delete(state);
+      this.completedStates.set(state, {
+        state,
+        userId: pending.userId,
+        connectorId: pending.connectorId,
+        status: 'error',
+        error,
+        completedAtMs: Date.now(),
+      });
+    }
+  }
+
   async completeCallback(params: {
     state: string;
     code: string;
     label?: string;
-  }): Promise<{ ok: true; connectorId: string; accountId: string }> {
+    connectedAccountId?: string;
+  }): Promise<{ ok: true; connectorId: string; accountId: string; returnTo?: string }> {
     this.pruneExpired();
     const entry = this.states.get(params.state);
     if (!entry || entry.expiresAtMs <= Date.now()) {
@@ -111,7 +711,98 @@ export class OAuthPkceManager {
       throw notFound('invalid or expired OAuth state');
     }
     this.states.delete(params.state);
+
+    // Composio Connect Link completion
+    if (entry.authProvider === 'composio') {
+      const extId = params.connectedAccountId?.trim() || entry.connectedAccountId || '';
+      if (!extId) {
+        this.completedStates.set(params.state, {
+          state: params.state,
+          userId: entry.userId,
+          connectorId: entry.connectorId,
+          status: 'error',
+          error: 'Missing Composio connectedAccountId',
+          completedAtMs: Date.now(),
+        });
+        throw badRequest('Composio connectedAccountId is required');
+      }
+      let email: string | undefined;
+      if (this.composio && this.composio.isEnabled()) {
+        try {
+          const acctInfo = await this.composio.getConnectedAccount(extId);
+          const status = String(acctInfo.status ?? 'ACTIVE').toUpperCase();
+          if (status === 'FAILED' || status === 'EXPIRED' || status === 'REVOKED') {
+            throw new Error(`Composio connection status is ${status}`);
+          }
+          const stateObj = acctInfo.state && typeof acctInfo.state === 'object' ? (acctInfo.state as Record<string, unknown>) : null;
+          if (typeof stateObj?.email === 'string') email = stateObj.email;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          this.completedStates.set(params.state, {
+            state: params.state,
+            userId: entry.userId,
+            connectorId: entry.connectorId,
+            status: 'error',
+            error: msg,
+            completedAtMs: Date.now(),
+          });
+          throw badRequest(msg);
+        }
+      }
+
+      const entryUser = this.db.getUserById(entry.userId);
+      const account = this.connectors.addAccount(entry.connectorId, {
+        label: params.label?.trim() || entry.label || `${entry.connectorId} (Composio)`,
+        ...(email ? { email } : {}),
+        authProvider: 'composio',
+        externalAccountId: extId,
+        setDefault: true,
+        ownerUserId: entryUser?.role === 'admin' ? null : entry.userId,
+        extraCredentials: {
+          authProvider: 'composio',
+          externalAccountId: extId,
+          toolkitSlug: entry.toolkitSlug,
+        },
+      });
+
+      if (this.composio && entry.toolkitSlug) {
+        try {
+          const tools = await this.composio.listToolkitTools(entry.toolkitSlug, 30);
+          if (tools.length > 0) {
+            this.connectors.updateConnector(entry.connectorId, { tools });
+          }
+        } catch {
+          // Keep default catalog tools if live sync fails
+        }
+      }
+
+      this.completedStates.set(params.state, {
+        state: params.state,
+        userId: entry.userId,
+        connectorId: entry.connectorId,
+        status: 'completed',
+        accountId: account.id,
+        completedAtMs: Date.now(),
+      });
+      this.db.recordSecurityAudit({
+        eventType: 'oauth_composio_completed',
+        actorUserId: entry.userId,
+        targetId: entry.connectorId,
+        outcome: 'allowed',
+        detail: { accountId: account.id, externalAccountId: extId },
+      });
+      return { ok: true, connectorId: entry.connectorId, accountId: account.id, returnTo: entry.returnTo };
+    }
+
     if (!params.code.trim()) {
+      this.completedStates.set(params.state, {
+        state: params.state,
+        userId: entry.userId,
+        connectorId: entry.connectorId,
+        status: 'error',
+        error: 'authorization code is required',
+        completedAtMs: Date.now(),
+      });
       throw badRequest('authorization code is required');
     }
 
@@ -127,7 +818,16 @@ export class OAuthPkceManager {
       try {
         await assertSafeFetchUrl(entry.tokenUrl, false, this.lookupFn);
       } catch (err) {
-        throw badRequest(`tokenUrl blocked: ${err instanceof Error ? err.message : 'unsafe URL'}`);
+        const msg = `tokenUrl blocked: ${err instanceof Error ? err.message : 'unsafe URL'}`;
+        this.completedStates.set(params.state, {
+          state: params.state,
+          userId: entry.userId,
+          connectorId: entry.connectorId,
+          status: 'error',
+          error: msg,
+          completedAtMs: Date.now(),
+        });
+        throw badRequest(msg);
       }
       const form = new URLSearchParams({
         grant_type: 'authorization_code',
@@ -136,41 +836,104 @@ export class OAuthPkceManager {
         client_id: entry.clientId,
         code_verifier: entry.codeVerifier,
       });
+      if (entry.resource) {
+        form.set('resource', entry.resource);
+      }
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Accept: 'application/json',
+      };
+      const authMethod: TokenEndpointAuthMethod =
+        entry.tokenEndpointAuthMethod ?? (entry.clientSecret ? 'client_secret_post' : 'none');
+      if (entry.clientSecret && authMethod === 'client_secret_basic') {
+        const basic = Buffer.from(`${entry.clientId}:${entry.clientSecret}`, 'utf8').toString('base64');
+        headers.Authorization = `Basic ${basic}`;
+      } else if (entry.clientSecret && authMethod === 'client_secret_post') {
+        form.set('client_secret', entry.clientSecret);
+      }
+
       const resp = await this.fetchImpl(entry.tokenUrl, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
+        headers,
         body: form.toString(),
       });
+      const rawText = await resp.text();
       if (!resp.ok) {
-        const errText = await resp.text();
-        throw badRequest(`OAuth token exchange failed (${resp.status}): ${errText.slice(0, 200)}`);
+        const msg = `OAuth token exchange failed (${resp.status}): ${rawText.slice(0, 200)}`;
+        this.completedStates.set(params.state, {
+          state: params.state,
+          userId: entry.userId,
+          connectorId: entry.connectorId,
+          status: 'error',
+          error: msg,
+          completedAtMs: Date.now(),
+        });
+        throw badRequest(msg);
       }
-      const tokJson = (await resp.json()) as Record<string, unknown>;
+      const tokJson = parseTokenResponseText(rawText, resp.headers.get('content-type') ?? '');
+      const accessTok = String(tokJson.access_token ?? '');
+      if (!accessTok) {
+        const msg = `OAuth token response missing access_token`;
+        this.completedStates.set(params.state, {
+          state: params.state,
+          userId: entry.userId,
+          connectorId: entry.connectorId,
+          status: 'error',
+          error: msg,
+          completedAtMs: Date.now(),
+        });
+        throw badRequest(msg);
+      }
       tokenPayload = {
-        accessToken: String(tokJson.access_token ?? ''),
+        accessToken: accessTok,
         ...(typeof tokJson.refresh_token === 'string' ? { refreshToken: tokJson.refresh_token } : {}),
         tokenType: String(tokJson.token_type ?? 'Bearer'),
         expiresAtMs:
           typeof tokJson.expires_in === 'number' ? Date.now() + tokJson.expires_in * 1000 : Date.now() + 3600_000,
         tokenUrl: entry.tokenUrl,
         clientId: entry.clientId,
+        ...(entry.clientSecret ? { clientSecret: entry.clientSecret } : {}),
+        tokenEndpointAuthMethod: authMethod,
+        ...(entry.resource ? { resource: entry.resource } : {}),
+        ...(entry.mcpEndpointUrl ? { mcpEndpointUrl: entry.mcpEndpointUrl } : {}),
       };
     }
 
     const entryUser = this.db.getUserById(entry.userId);
     const account = this.connectors.addAccount(entry.connectorId, {
-      label: params.label?.trim() || 'OAuth 2.1 Account',
+      label: params.label?.trim() || entry.label || 'OAuth 2.1 Account',
       accessToken: String(tokenPayload.accessToken ?? ''),
       refreshToken: typeof tokenPayload.refreshToken === 'string' ? tokenPayload.refreshToken : undefined,
       expiresAtMs: typeof tokenPayload.expiresAtMs === 'number' ? tokenPayload.expiresAtMs : Date.now() + 3600_000,
       scopes: entry.scopes,
+      authProvider: entry.authProvider ?? 'oauth',
       setDefault: true,
       ownerUserId: entryUser?.role === 'admin' ? null : entry.userId,
       extraCredentials: {
+        authProvider: entry.authProvider ?? 'oauth',
         tokenType: tokenPayload.tokenType ?? 'Bearer',
         ...(typeof tokenPayload.tokenUrl === 'string' ? { tokenUrl: tokenPayload.tokenUrl } : {}),
         ...(typeof tokenPayload.clientId === 'string' ? { clientId: tokenPayload.clientId } : {}),
+        ...(typeof tokenPayload.clientSecret === 'string' ? { clientSecret: tokenPayload.clientSecret } : {}),
+        ...(typeof tokenPayload.tokenEndpointAuthMethod === 'string'
+          ? { tokenEndpointAuthMethod: tokenPayload.tokenEndpointAuthMethod }
+          : {}),
+        ...(typeof tokenPayload.resource === 'string' ? { resource: tokenPayload.resource } : {}),
+        ...(typeof tokenPayload.mcpEndpointUrl === 'string' ? { mcpEndpointUrl: tokenPayload.mcpEndpointUrl } : {}),
       },
+    });
+
+    if (entry.authProvider === 'mcp-oauth') {
+      await this.connectors.testConnector(entry.connectorId).catch(() => {});
+    }
+
+    this.completedStates.set(params.state, {
+      state: params.state,
+      userId: entry.userId,
+      connectorId: entry.connectorId,
+      status: 'completed',
+      accountId: account.id,
+      completedAtMs: Date.now(),
     });
 
     this.db.recordSecurityAudit({
@@ -178,10 +941,23 @@ export class OAuthPkceManager {
       actorUserId: entry.userId,
       targetId: entry.connectorId,
       outcome: 'allowed',
-      detail: { accountId: account.id },
+      detail: { accountId: account.id, authProvider: entry.authProvider ?? 'oauth' },
     });
 
-    return { ok: true, connectorId: entry.connectorId, accountId: account.id };
+    return { ok: true, connectorId: entry.connectorId, accountId: account.id, returnTo: entry.returnTo };
+  }
+
+  async ensureFreshAccountToken(params: {
+    userId: string;
+    connectorId: string;
+    accountId: string;
+  }): Promise<void> {
+    const acct = this.connectors.listAccounts(params.connectorId).find((a) => a.id === params.accountId);
+    if (!acct || !acct.expiresAtMs) return;
+    if (acct.expiresAtMs - Date.now() > 60_000) return;
+    const creds = this.connectors.getAccountCredentials(params.accountId);
+    if (typeof creds.refreshToken !== 'string' || !creds.refreshToken) return;
+    await this.refreshAccountToken(params);
   }
 
   async refreshAccountToken(params: {
@@ -189,58 +965,93 @@ export class OAuthPkceManager {
     connectorId: string;
     accountId: string;
   }): Promise<{ ok: true; expiresAtMs: number }> {
-    const creds = this.connectors.getAccountCredentials(params.accountId);
-    const refreshToken = typeof creds.refreshToken === 'string' ? creds.refreshToken : '';
-    const tokenUrl = typeof creds.tokenUrl === 'string' ? creds.tokenUrl : '';
-    const clientId = typeof creds.clientId === 'string' ? creds.clientId : '';
-    if (!refreshToken) {
-      throw badRequest('account has no refreshToken');
-    }
+    const existing = this.inflightRefreshes.get(params.accountId);
+    if (existing) return existing;
 
-    let nextAccess = `oauth2-refreshed-${newToken().slice(0, 16)}`;
-    let nextRefresh = refreshToken;
-    let nextExp = Date.now() + 3600_000;
-
-    if (tokenUrl && clientId) {
-      try {
-        await assertSafeFetchUrl(tokenUrl, false, this.lookupFn);
-      } catch (err) {
-        throw badRequest(`tokenUrl blocked: ${err instanceof Error ? err.message : 'unsafe URL'}`);
+    const promise = (async () => {
+      const creds = this.connectors.getAccountCredentials(params.accountId);
+      const refreshToken = typeof creds.refreshToken === 'string' ? creds.refreshToken : '';
+      const tokenUrl = typeof creds.tokenUrl === 'string' ? creds.tokenUrl : '';
+      const clientId = typeof creds.clientId === 'string' ? creds.clientId : '';
+      const clientSecret = typeof creds.clientSecret === 'string' ? creds.clientSecret : '';
+      const resource = typeof creds.resource === 'string' ? creds.resource : '';
+      const authMethod = (
+        typeof creds.tokenEndpointAuthMethod === 'string'
+          ? creds.tokenEndpointAuthMethod
+          : clientSecret
+            ? 'client_secret_post'
+            : 'none'
+      ) as TokenEndpointAuthMethod;
+      if (!refreshToken) {
+        throw badRequest('account has no refreshToken');
       }
-      const form = new URLSearchParams({
-        grant_type: 'refresh_token',
-        refresh_token: refreshToken,
-        client_id: clientId,
-      });
-      const resp = await this.fetchImpl(tokenUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
-        body: form.toString(),
-      });
-      if (!resp.ok) {
-        throw badRequest(`OAuth token refresh failed (${resp.status})`);
-      }
-      const json = (await resp.json()) as Record<string, unknown>;
-      nextAccess = String(json.access_token ?? nextAccess);
-      if (typeof json.refresh_token === 'string') nextRefresh = json.refresh_token;
-      if (typeof json.expires_in === 'number') nextExp = Date.now() + json.expires_in * 1000;
-    }
 
-    this.connectors.updateAccountCredentials(params.connectorId, params.accountId, {
-      accessToken: nextAccess,
-      refreshToken: nextRefresh,
-      expiresAtMs: nextExp,
-      status: 'active',
-      extraCredentials: { ...creds },
-    });
-    void params.userId;
-    return { ok: true, expiresAtMs: nextExp };
+      let nextAccess = `oauth2-refreshed-${newToken().slice(0, 16)}`;
+      let nextRefresh = refreshToken;
+      let nextExp = Date.now() + 3600_000;
+
+      if (tokenUrl && clientId) {
+        try {
+          await assertSafeFetchUrl(tokenUrl, false, this.lookupFn);
+        } catch (err) {
+          throw badRequest(`tokenUrl blocked: ${err instanceof Error ? err.message : 'unsafe URL'}`);
+        }
+        const form = new URLSearchParams({
+          grant_type: 'refresh_token',
+          refresh_token: refreshToken,
+          client_id: clientId,
+        });
+        if (resource) form.set('resource', resource);
+        const headers: Record<string, string> = {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Accept: 'application/json',
+        };
+        if (clientSecret && authMethod === 'client_secret_basic') {
+          headers.Authorization = `Basic ${Buffer.from(`${clientId}:${clientSecret}`, 'utf8').toString('base64')}`;
+        } else if (clientSecret && authMethod === 'client_secret_post') {
+          form.set('client_secret', clientSecret);
+        }
+        const resp = await this.fetchImpl(tokenUrl, {
+          method: 'POST',
+          headers,
+          body: form.toString(),
+        });
+        const rawText = await resp.text();
+        if (!resp.ok) {
+          throw badRequest(`OAuth token refresh failed (${resp.status})`);
+        }
+        const json = parseTokenResponseText(rawText, resp.headers.get('content-type') ?? '');
+        nextAccess = String(json.access_token ?? nextAccess);
+        if (typeof json.refresh_token === 'string') nextRefresh = json.refresh_token;
+        if (typeof json.expires_in === 'number') nextExp = Date.now() + json.expires_in * 1000;
+      }
+
+      this.connectors.updateAccountCredentials(params.connectorId, params.accountId, {
+        accessToken: nextAccess,
+        refreshToken: nextRefresh,
+        expiresAtMs: nextExp,
+        status: 'active',
+        extraCredentials: { ...creds },
+      });
+      void params.userId;
+      return { ok: true as const, expiresAtMs: nextExp };
+    })();
+
+    this.inflightRefreshes.set(params.accountId, promise);
+    try {
+      return await promise;
+    } finally {
+      this.inflightRefreshes.delete(params.accountId);
+    }
   }
 
   private pruneExpired(): void {
     const now = Date.now();
     for (const [k, v] of this.states) {
       if (v.expiresAtMs <= now) this.states.delete(k);
+    }
+    for (const [k, v] of this.completedStates) {
+      if (v.completedAtMs + COMPLETED_STATE_TTL_MS <= now) this.completedStates.delete(k);
     }
   }
 }

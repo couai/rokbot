@@ -18,6 +18,7 @@ import {
   validateInstaboxBaseUrl,
 } from '../box/instabox.js';
 import { assertNoPersistedApiKey, redactBoxSecrets } from '../box/registry.js';
+import type { ComposioGatewayManager } from '../connectors/composio.js';
 import type { ConnectorsManager } from '../connectors/manager.js';
 import type { OAuthPkceManager } from '../connectors/oauth.js';
 import { handleConnectorRoutes } from '../connectors/routes.js';
@@ -105,6 +106,7 @@ export interface AdminDeps {
   scheduler: AutomationScheduler;
   connectors: ConnectorsManager;
   oauth?: OAuthPkceManager;
+  composio?: ComposioGatewayManager;
   cuaRelay: CuaRelay;
   updates?: HostUpdatesService;
   boxUpdater?: BoxUpdaterService;
@@ -4081,6 +4083,8 @@ export async function handleAdminApi(
     const connSub = sub.slice('/connectors'.length);
     const handled = await handleConnectorRoutes(req, res, url, connSub, deps.connectors, deps.cuaRelay, {
       oauth: deps.oauth,
+      composio: deps.composio,
+      bus: deps.bus,
       userId: auth.user.id,
       role: auth.user.role,
       origin: deps.origin,

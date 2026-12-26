@@ -8,6 +8,7 @@ import { hashPassword, verifyPassword } from '../auth/passwords.js';
 import { AuthService, WEB_COOKIE_NAME, type AuthContext } from '../auth/service.js';
 import { BoxManager, type BoxMode } from '../box/client.js';
 import { BoxUpdaterService } from '../box/updater.js';
+import { ComposioGatewayManager } from '../connectors/composio.js';
 import { ConnectorsManager } from '../connectors/manager.js';
 import { OAuthPkceManager } from '../connectors/oauth.js';
 import { EventBus } from '../events/bus.js';
@@ -192,6 +193,7 @@ export class HostServer {
   readonly magpiePlugins: MagpiePluginHost;
   readonly boxManager: BoxManager;
   readonly connectors: ConnectorsManager;
+  readonly composio: ComposioGatewayManager;
   readonly cuaRelay: CuaRelay;
   readonly attachments: AttachmentService;
   readonly kernel: AgentKernel;
@@ -300,7 +302,12 @@ export class HostServer {
       hostVersion: HOST_VERSION,
       fetchImpl: opts.fetchImpl as typeof fetch | undefined,
     });
-    this.connectors = new ConnectorsManager(this.db, { fetchImpl: opts.fetchImpl });
+    this.connectors = new ConnectorsManager(this.db, {
+      fetchImpl: opts.fetchImpl,
+      lookupFn: opts.linkPreviewLookupFn,
+      bus: this.bus,
+    });
+    this.composio = new ComposioGatewayManager(this.db, opts.fetchImpl, opts.linkPreviewLookupFn);
     this.cuaRelay = new CuaRelay(this.db);
     this.attachments = new AttachmentService(this.db);
     this.push = new PushDispatcher(this.db, opts.fetchImpl);
@@ -346,7 +353,9 @@ export class HostServer {
     this.vnc = new VncProxy(this.boxManager, this.db);
     this.teach = new TeachRecordingService(this.db, this.bus, this.boxManager);
     this.localExec = new LocalExecBridge();
-    this.oauth = new OAuthPkceManager(this.db, this.connectors, opts.fetchImpl);
+    this.oauth = new OAuthPkceManager(this.db, this.connectors, opts.fetchImpl, opts.linkPreviewLookupFn);
+    this.oauth.setComposioGateway(this.composio);
+    this.connectors.setRuntimeDeps({ bus: this.bus, oauth: this.oauth, composio: this.composio });
     this.linkPreview = new LinkPreviewService(this.db.linkPreviewCacheDir, {
       lookupFn: opts.linkPreviewLookupFn,
     });
@@ -450,6 +459,10 @@ export class HostServer {
         }),
     });
     this.agyBridge = new AgyRemoteEventBridge(this.db, this.bus, pluginEngine, this.agyRuntime, this.pluginTriggers);
+    pluginEngine.attachConnectorsReloader(() => {
+      this.connectors.reloadPlugins();
+    });
+    this.connectors.startWatching();
     this.rpc = new RpcRouter({
       db: this.db,
       auth: this.auth,
@@ -699,6 +712,7 @@ export class HostServer {
     this.scheduler.stop();
     this.kernel.proactive.stop();
     this.kernel.backgroundWatchdog.stop();
+    this.connectors.stopWatching();
     this.updates.stop();
     this.agyBridge.stop();
     await this.tailcat.close().catch(() => {});
@@ -936,6 +950,7 @@ export class HostServer {
           scheduler: this.scheduler,
           connectors: this.connectors,
           oauth: this.oauth,
+          composio: this.composio,
           cuaRelay: this.cuaRelay,
           updates: this.updates,
           boxUpdater: this.boxUpdater,
@@ -1124,6 +1139,10 @@ export class HostServer {
       if (pathname === '/oauth/callback' && method === 'GET') {
         const state = url.searchParams.get('state') ?? '';
         const code = url.searchParams.get('code') ?? '';
+        const connectedAccountId =
+          url.searchParams.get('connectedAccountId') ??
+          url.searchParams.get('connected_account_id') ??
+          undefined;
         const oauthErr = url.searchParams.get('error') ?? '';
         const oauthErrDesc = url.searchParams.get('error_description') ?? '';
         const renderOAuthHtml = (opts: {
@@ -1135,11 +1154,15 @@ export class HostServer {
           postMessageType: 'rokbot-model-oauth-callback' | 'rokbot-oauth-callback';
           postMessageExtra?: Record<string, unknown>;
           deepLinkUrl?: string;
+          autoDeepLink?: boolean;
         }) => {
           const safeTitle = escapeHtml(opts.title);
           const safeDetail = escapeHtml(opts.detail);
           const safeProvider = escapeHtml(opts.providerLabel ?? '');
           const safeDeepLink = opts.deepLinkUrl ? escapeHtml(opts.deepLinkUrl) : '';
+          const safeDeepLinkJs = opts.deepLinkUrl
+            ? JSON.stringify(opts.deepLinkUrl).replace(/</g, '\\u003c').replace(/>/g, '\\u003e')
+            : 'null';
           const payload = JSON.stringify({
             type: opts.postMessageType,
             ok: opts.ok,
@@ -1177,11 +1200,19 @@ export class HostServer {
   </div>
   <script>
     (function () {
+      var hasOpener = false;
       try {
         if (window.opener && typeof window.opener.postMessage === 'function') {
-          window.opener.postMessage(${payload}, window.location.origin);
+          hasOpener = true;
+          window.opener.postMessage(${payload}, '*');
         }
       } catch (e) {}
+      var dl = ${safeDeepLinkJs};
+      if (!hasOpener && ${opts.autoDeepLink ? 'true' : 'false'} && dl) {
+        try {
+          setTimeout(function () { window.location.href = dl; }, 120);
+        } catch (e) {}
+      }
     })();
   </script>
 </body>
@@ -1225,10 +1256,12 @@ export class HostServer {
           return;
         }
 
+        const pendingMeta = state ? this.oauth.getPendingStateMeta(state) : null;
         const acceptHeader = String(req.headers.accept ?? '').toLowerCase();
         const prefersJson = acceptHeader.includes('application/json') && !acceptHeader.includes('text/html');
         if (oauthErr) {
           const detail = oauthErrDesc ? `${oauthErr}: ${oauthErrDesc}` : oauthErr;
+          if (state) this.oauth.recordFailedCallback(state, detail);
           if (prefersJson) {
             sendJson(res, 400, { ok: false, error: oauthErr, ...(oauthErrDesc ? { errorDescription: oauthErrDesc } : {}) });
             return;
@@ -1242,13 +1275,19 @@ export class HostServer {
             postMessageType: 'rokbot-oauth-callback',
             postMessageExtra: { state, error: detail, status: 'error' },
             deepLinkUrl: dl,
+            autoDeepLink: pendingMeta?.returnTo === 'client',
           });
           return;
         }
 
         const label = url.searchParams.get('label') ?? undefined;
         try {
-          const result = await this.oauth.completeCallback({ state, code, label });
+          const result = await this.oauth.completeCallback({
+            state,
+            code,
+            label,
+            connectedAccountId,
+          });
           if (prefersJson) {
             sendJson(res, 200, result);
             return;
@@ -1265,14 +1304,15 @@ export class HostServer {
               connectorId: result.connectorId,
               accountId: result.accountId,
               state,
-              code,
               status: 'success',
             },
             deepLinkUrl: dl,
+            autoDeepLink: result.returnTo === 'client',
           });
         } catch (err) {
-          if (prefersJson) throw err;
           const msg = err instanceof Error ? err.message : String(err);
+          if (state) this.oauth.recordFailedCallback(state, msg);
+          if (prefersJson) throw err;
           const st = err instanceof HttpError ? err.status : 400;
           renderOAuthHtml({
             statusCode: st,
@@ -1934,6 +1974,7 @@ export class HostServer {
             localExec: this.localExec,
             agyRuntime: this.agyRuntime,
             oauth: this.oauth,
+            composio: this.composio,
             modelOAuth: this.modelOAuth,
             linkPreview: this.linkPreview,
             updates: this.updates,

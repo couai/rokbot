@@ -219,6 +219,59 @@ export interface PluginRuntimeDeepLink {
   icon?: string;
 }
 
+export interface PluginConnectorHttpActionDef {
+  method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
+  urlTemplate: string;
+  headers?: Record<string, string>;
+  queryParams?: Record<string, string>;
+  bodyTemplate?: unknown;
+  authPlacement?: 'bearer' | 'header' | 'query' | 'none';
+  authHeaderName?: string;
+  authPrefix?: string;
+}
+
+export interface PluginConnectorDef {
+  id: string;
+  name: string;
+  description?: string;
+  category?: string;
+  transport?: string;
+  authType?: 'none' | 'oauth' | 'api-key' | 'bearer' | 'header' | 'custom';
+  connectionMode?: 'remote-mcp-oauth' | 'oauth' | 'gateway' | 'token' | 'app-secret' | 'local-mcp' | 'builtin';
+  endpointUrl?: string;
+  mcpEndpointUrl?: string;
+  supportsDcr?: boolean;
+  composioToolkit?: string;
+  scopes?: string[];
+  oauth?: {
+    authorizeUrl: string;
+    tokenUrl: string;
+    scopes?: string[];
+    tokenEndpointAuthMethod?: 'client_secret_post' | 'client_secret_basic' | 'none';
+    extraAuthParams?: Record<string, string>;
+    docsUrl?: string;
+  };
+  authFields?: Array<{
+    key: string;
+    label: string;
+    labelZh?: string;
+    type?: 'text' | 'password' | 'url' | 'select';
+    placeholder?: string;
+    required?: boolean;
+    options?: Array<{ value: string; label: string }>;
+    defaultValue?: string;
+  }>;
+  tokenGuideUrl?: string;
+  defaultTools?: Array<{
+    name: string;
+    description?: string;
+    readOnlyHint?: boolean;
+    inputSchema?: Record<string, unknown>;
+  }>;
+  httpActions?: Record<string, PluginConnectorHttpActionDef>;
+  tags?: string[];
+}
+
 export interface PluginManifest {
   id: string;
   apiVersion?: 1 | 2;
@@ -234,6 +287,7 @@ export interface PluginManifest {
   chatCard?: PluginChatCardDef;
   proxy?: PluginProxyDef;
   deepLinks?: PluginDeepLinkDef[];
+  connectors?: PluginConnectorDef[];
   ui?: {
     themeTokens?: Record<string, string>;
     slots?: PluginSlotDef[];
@@ -760,6 +814,155 @@ export function validatePluginManifest(raw: unknown, opts: { allowBuiltinId?: bo
     };
   }
 
+  let connectors: PluginConnectorDef[] | undefined;
+  if (obj.connectors !== undefined) {
+    if (!Array.isArray(obj.connectors)) {
+      throw badRequest('manifest.connectors must be an array');
+    }
+    const RESERVED_CONNECTOR_IDS = new Set([
+      'mcp-filesystem',
+      'mcp-git',
+      'mcp-sqlite',
+      'mcp-fetch',
+      'cua-driver',
+    ]);
+    const validHttpUrl = (raw: string, label: string): string => {
+      let parsed: URL;
+      try {
+        parsed = new URL(raw);
+      } catch {
+        throw badRequest(`${label} must be a valid URL`);
+      }
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+        throw badRequest(`${label} must use http or https protocol`);
+      }
+      return parsed.toString();
+    };
+    const VALID_HTTP_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
+    connectors = obj.connectors.map((rawConn, idx) => {
+      const cObj = asObject(rawConn, `manifest.connectors[${idx}]`);
+      const cid = requireNonEmptyString(cObj.id, `manifest.connectors[${idx}].id`, 64).toLowerCase();
+      if (!/^[a-z0-9][a-z0-9._-]{1,63}$/.test(cid)) {
+        throw badRequest(`manifest.connectors[${idx}].id invalid: ${cid}`);
+      }
+      if (RESERVED_CONNECTOR_IDS.has(cid)) {
+        throw badRequest(`manifest.connectors[${idx}].id "${cid}" is reserved`);
+      }
+      const cname = requireNonEmptyString(cObj.name, `manifest.connectors[${idx}].name`, 120);
+      const endpointUrl =
+        typeof cObj.endpointUrl === 'string' && cObj.endpointUrl.trim()
+          ? validHttpUrl(cObj.endpointUrl.trim(), `manifest.connectors[${idx}].endpointUrl`)
+          : undefined;
+      const mcpEndpointUrl =
+        typeof cObj.mcpEndpointUrl === 'string' && cObj.mcpEndpointUrl.trim()
+          ? validHttpUrl(cObj.mcpEndpointUrl.trim(), `manifest.connectors[${idx}].mcpEndpointUrl`)
+          : undefined;
+      let oauth: PluginConnectorDef['oauth'] | undefined;
+      if (cObj.oauth !== undefined) {
+        const oObj = asObject(cObj.oauth, `manifest.connectors[${idx}].oauth`);
+        const authUrl = validHttpUrl(
+          requireNonEmptyString(oObj.authorizeUrl, `manifest.connectors[${idx}].oauth.authorizeUrl`, 512),
+          `manifest.connectors[${idx}].oauth.authorizeUrl`,
+        );
+        const tokenUrl = validHttpUrl(
+          requireNonEmptyString(oObj.tokenUrl, `manifest.connectors[${idx}].oauth.tokenUrl`, 512),
+          `manifest.connectors[${idx}].oauth.tokenUrl`,
+        );
+        oauth = {
+          authorizeUrl: authUrl,
+          tokenUrl,
+          ...(Array.isArray(oObj.scopes) ? { scopes: oObj.scopes.map(String) } : {}),
+          ...(oObj.tokenEndpointAuthMethod === 'client_secret_post' ||
+          oObj.tokenEndpointAuthMethod === 'client_secret_basic' ||
+          oObj.tokenEndpointAuthMethod === 'none'
+            ? { tokenEndpointAuthMethod: oObj.tokenEndpointAuthMethod }
+            : {}),
+          ...(oObj.extraAuthParams && typeof oObj.extraAuthParams === 'object' && !Array.isArray(oObj.extraAuthParams)
+            ? { extraAuthParams: Object.fromEntries(Object.entries(oObj.extraAuthParams as Record<string, unknown>).map(([k, v]) => [k, String(v)])) }
+            : {}),
+          ...(typeof oObj.docsUrl === 'string' && oObj.docsUrl.trim()
+            ? { docsUrl: validHttpUrl(oObj.docsUrl.trim(), `manifest.connectors[${idx}].oauth.docsUrl`) }
+            : {}),
+        };
+      }
+      let httpActions: Record<string, PluginConnectorHttpActionDef> | undefined;
+      if (cObj.httpActions !== undefined) {
+        const haObj = asObject(cObj.httpActions, `manifest.connectors[${idx}].httpActions`);
+        httpActions = {};
+        for (const [actName, rawAct] of Object.entries(haObj)) {
+          const aObj = asObject(rawAct, `manifest.connectors[${idx}].httpActions.${actName}`);
+          const method = String(aObj.method ?? 'GET').toUpperCase();
+          if (!VALID_HTTP_METHODS.has(method)) {
+            throw badRequest(`manifest.connectors[${idx}].httpActions.${actName}.method invalid: ${method}`);
+          }
+          const urlTemplate = requireNonEmptyString(
+            aObj.urlTemplate,
+            `manifest.connectors[${idx}].httpActions.${actName}.urlTemplate`,
+            1024,
+          );
+          if (!/^https?:\/\//i.test(urlTemplate)) {
+            throw badRequest(`manifest.connectors[${idx}].httpActions.${actName}.urlTemplate must start with http(s)://`);
+          }
+          httpActions[actName] = {
+            method: method as PluginConnectorHttpActionDef['method'],
+            urlTemplate,
+            ...(aObj.headers && typeof aObj.headers === 'object' && !Array.isArray(aObj.headers)
+              ? { headers: Object.fromEntries(Object.entries(aObj.headers as Record<string, unknown>).map(([k, v]) => [k, String(v)])) }
+              : {}),
+            ...(aObj.queryParams && typeof aObj.queryParams === 'object' && !Array.isArray(aObj.queryParams)
+              ? { queryParams: Object.fromEntries(Object.entries(aObj.queryParams as Record<string, unknown>).map(([k, v]) => [k, String(v)])) }
+              : {}),
+            ...(aObj.bodyTemplate !== undefined ? { bodyTemplate: aObj.bodyTemplate } : {}),
+            ...(aObj.authPlacement === 'bearer' ||
+            aObj.authPlacement === 'header' ||
+            aObj.authPlacement === 'query' ||
+            aObj.authPlacement === 'none'
+              ? { authPlacement: aObj.authPlacement }
+              : {}),
+            ...(typeof aObj.authHeaderName === 'string' ? { authHeaderName: aObj.authHeaderName } : {}),
+            ...(typeof aObj.authPrefix === 'string' ? { authPrefix: aObj.authPrefix } : {}),
+          };
+        }
+      }
+      const defaultTools = Array.isArray(cObj.defaultTools)
+        ? cObj.defaultTools.map((rawT, ti) => {
+            const tObj = asObject(rawT, `manifest.connectors[${idx}].defaultTools[${ti}]`);
+            return {
+              name: requireNonEmptyString(tObj.name, `manifest.connectors[${idx}].defaultTools[${ti}].name`, 80),
+              description: typeof tObj.description === 'string' ? tObj.description.slice(0, 400) : '',
+              ...(typeof tObj.readOnlyHint === 'boolean' ? { readOnlyHint: tObj.readOnlyHint } : {}),
+              inputSchema:
+                tObj.inputSchema && typeof tObj.inputSchema === 'object' && !Array.isArray(tObj.inputSchema)
+                  ? (tObj.inputSchema as Record<string, unknown>)
+                  : { type: 'object', properties: {} },
+            };
+          })
+        : undefined;
+      return {
+        id: cid,
+        name: cname,
+        ...(typeof cObj.description === 'string' ? { description: cObj.description.slice(0, 500) } : {}),
+        ...(typeof cObj.category === 'string' ? { category: cObj.category.slice(0, 40) } : {}),
+        ...(typeof cObj.transport === 'string' ? { transport: cObj.transport.slice(0, 40) } : {}),
+        ...(typeof cObj.authType === 'string' ? { authType: cObj.authType as PluginConnectorDef['authType'] } : {}),
+        ...(typeof cObj.connectionMode === 'string' ? { connectionMode: cObj.connectionMode as PluginConnectorDef['connectionMode'] } : {}),
+        ...(endpointUrl ? { endpointUrl } : {}),
+        ...(mcpEndpointUrl ? { mcpEndpointUrl } : {}),
+        ...(typeof cObj.supportsDcr === 'boolean' ? { supportsDcr: cObj.supportsDcr } : {}),
+        ...(typeof cObj.composioToolkit === 'string' ? { composioToolkit: cObj.composioToolkit.slice(0, 80) } : {}),
+        ...(Array.isArray(cObj.scopes) ? { scopes: cObj.scopes.map(String) } : {}),
+        ...(oauth ? { oauth } : {}),
+        ...(Array.isArray(cObj.authFields) ? { authFields: cObj.authFields as PluginConnectorDef['authFields'] } : {}),
+        ...(typeof cObj.tokenGuideUrl === 'string' && cObj.tokenGuideUrl.trim()
+          ? { tokenGuideUrl: validHttpUrl(cObj.tokenGuideUrl.trim(), `manifest.connectors[${idx}].tokenGuideUrl`) }
+          : {}),
+        ...(defaultTools ? { defaultTools } : {}),
+        ...(httpActions ? { httpActions } : {}),
+        ...(Array.isArray(cObj.tags) ? { tags: cObj.tags.map(String).slice(0, 16) } : {}),
+      } satisfies PluginConnectorDef;
+    });
+  }
+
   return {
     id,
     ...(apiVersion !== undefined ? { apiVersion } : {}),
@@ -775,6 +978,7 @@ export function validatePluginManifest(raw: unknown, opts: { allowBuiltinId?: bo
     ...(chatCard ? { chatCard } : {}),
     ...(proxy ? { proxy } : {}),
     ...(deepLinks ? { deepLinks } : {}),
+    ...(connectors ? { connectors } : {}),
     ...(ui ? { ui } : {}),
     ...(tools ? { tools } : {}),
     ...(slashCommands ? { slashCommands } : {}),
