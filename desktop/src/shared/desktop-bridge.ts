@@ -177,6 +177,9 @@ export type DesktopUpdateKind =
   | 'bundle-delta'
   | 'asar-delta'
   | 'asar-full'
+  | 'appimage-delta'
+  | 'appimage-full'
+  | 'deb-full'
   | 'zip-delta'
   | 'zip-full'
   | 'installer';

@@ -51,6 +51,17 @@ export interface UpdateBundleDeltaEntry {
   size: number;
 }
 
+export interface UpdateLinuxArchVariant {
+  appImageUrl?: string;
+  appImageSha256?: string;
+  appImageSize?: number;
+  debUrl?: string;
+  debSha256?: string;
+  debSize?: number;
+  latestAppImageUrl?: string;
+  latestDebUrl?: string;
+}
+
 export interface UpdateManifest {
   ok?: boolean;
   disabled?: boolean;
@@ -65,6 +76,15 @@ export interface UpdateManifest {
   exeUrl?: string;
   installerUrl?: string;
   portableUrl?: string;
+  appImageUrl?: string;
+  appImageSha256?: string;
+  appImageSize?: number;
+  debUrl?: string;
+  debSha256?: string;
+  debSize?: number;
+  latestAppImageUrl?: string;
+  latestDebUrl?: string;
+  arm64?: UpdateLinuxArchVariant;
   sha256?: string;
   size?: number;
   notarized?: boolean;
@@ -704,19 +724,177 @@ async function downloadToBufferWithProgress(
   return full;
 }
 
+export interface LinuxUpdateArtifact {
+  mode: 'appimage' | 'deb';
+  url: string;
+  sha256?: string;
+  size: number;
+}
+
+function isAppImageUrl(u?: string): boolean {
+  if (!u || typeof u !== 'string') return false;
+  try {
+    return new URL(u).pathname.toLowerCase().endsWith('.appimage');
+  } catch {
+    return u.toLowerCase().split('?')[0]!.endsWith('.appimage');
+  }
+}
+
+/**
+ * Resolves the appropriate Linux artifact (AppImage vs .deb, x64 vs arm64) from a Linux update manifest.
+ */
+export function resolveLinuxUpdateArtifact(
+  manifest: UpdateManifest,
+  opts: { arch?: string; appImagePath?: string; hasDpkg?: boolean } = {},
+): LinuxUpdateArtifact | null {
+  const arch = (opts.arch ?? process.arch).trim().toLowerCase();
+  const isArm64 = arch === 'arm64';
+  const manifestArch =
+    typeof (manifest as { arch?: unknown }).arch === 'string'
+      ? (manifest as { arch: string }).arch.trim().toLowerCase()
+      : '';
+
+  let variant: UpdateLinuxArchVariant | UpdateManifest;
+  if (isArm64) {
+    if (!manifest.arm64) return null;
+    variant = manifest.arm64;
+  } else if (arch === 'x64') {
+    if (manifestArch && manifestArch !== 'x64') return null;
+    variant = manifest;
+  } else {
+    if (manifestArch !== arch) return null;
+    variant = manifest;
+  }
+
+  const fallbackAppImageUrl = !isArm64
+    ? isAppImageUrl(manifest.downloadUrl)
+      ? manifest.downloadUrl
+      : isAppImageUrl(manifest.url)
+        ? manifest.url
+        : undefined
+    : undefined;
+  const appImageUrl = variant.appImageUrl ?? fallbackAppImageUrl;
+  const appImageSha256 =
+    variant.appImageSha256 ?? (!variant.appImageUrl && fallbackAppImageUrl ? manifest.sha256 : undefined);
+  const appImageSize =
+    variant.appImageSize ?? (!variant.appImageUrl && fallbackAppImageUrl ? manifest.size : undefined) ?? 0;
+
+  if (opts.appImagePath && opts.appImagePath.trim()) {
+    return appImageUrl
+      ? { mode: 'appimage', url: appImageUrl, sha256: appImageSha256, size: appImageSize }
+      : null;
+  }
+
+  if (opts.hasDpkg && variant.debUrl) {
+    return {
+      mode: 'deb',
+      url: variant.debUrl,
+      sha256: variant.debSha256,
+      size: variant.debSize ?? 0,
+    };
+  }
+
+  if (appImageUrl) {
+    return { mode: 'appimage', url: appImageUrl, sha256: appImageSha256, size: appImageSize };
+  }
+
+  if (variant.debUrl) {
+    return {
+      mode: 'deb',
+      url: variant.debUrl,
+      sha256: variant.debSha256,
+      size: variant.debSize ?? 0,
+    };
+  }
+
+  return null;
+}
+
+async function detectLinuxHasDpkg(): Promise<boolean> {
+  for (const bin of ['/usr/bin/dpkg', '/bin/dpkg']) {
+    try {
+      await fs.access(bin, fsConstants.X_OK);
+      return true;
+    } catch {
+      // try next
+    }
+  }
+  return false;
+}
+
+export type LinuxDebElevation = 'direct' | 'sudo' | 'pkexec';
+
+async function resolveLinuxDebElevation(): Promise<LinuxDebElevation | null> {
+  if (typeof process.getuid === 'function' && process.getuid() === 0) {
+    return 'direct';
+  }
+  try {
+    await execFileAsync('sudo', ['-n', 'true'], { timeout: 3000 });
+    return 'sudo';
+  } catch {
+    // passwordless sudo not available
+  }
+  if (process.env.DISPLAY || process.env.WAYLAND_DISPLAY) {
+    for (const bin of ['/usr/bin/pkexec', '/bin/pkexec']) {
+      try {
+        await fs.access(bin, fsConstants.X_OK);
+        return 'pkexec';
+      } catch {
+        // try next
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Extracts safe user-facing CLI flags from `process.argv` to preserve across Linux relaunch
+ * (e.g. `--password-store=gnome-libsecret`, `--ozone-platform=...`), filtering out internal
+ * Electron/Chromium subprocess flags and positional file paths.
+ */
+export function extractLinuxRelaunchArgs(argv: readonly string[]): string[] {
+  const allowedPrefixes = [
+    '--password-store=',
+    '--ozone-platform=',
+    '--ozone-platform-hint=',
+    '--enable-features=',
+    '--disable-features=',
+    '--lang=',
+    '--proxy-server=',
+  ];
+  const allowedExact = new Set([
+    '--no-sandbox',
+    '--disable-gpu',
+    '--disable-gpu-sandbox',
+    '--disable-gpu-compositing',
+    '--use-gl=swiftshader',
+  ]);
+  const out: string[] = [];
+  for (const arg of argv.slice(1)) {
+    if (allowedExact.has(arg) || allowedPrefixes.some((p) => arg.startsWith(p))) {
+      out.push(arg);
+    }
+  }
+  return out;
+}
+
 /**
  * Stages a desktop update package strictly in-app using:
  * 0) macOS `bundle-delta` (RBBUNDLE1 against installed RokBot.app bundle)
  * 1) Windows `asar-delta` (RBDELTA1 against installed resources/app.asar)
  * 2) Windows `asar-full` (gzipped resources/app.asar)
- * 3) ZIP `zip-delta` (RBDELTA1 against cached baseline ZIP)
- * 4) Full ZIP `zip-full` (signed macOS .zip or full Windows .zip)
+ * 3) Linux `appimage-delta` / `appimage-full` / `deb-full`
+ * 4) ZIP `zip-delta` (RBDELTA1 against cached baseline ZIP)
+ * 5) Full ZIP `zip-full` (signed macOS .zip or full Windows .zip)
  */
 export async function stageDesktopUpdatePackage(options: {
   manifest: UpdateManifest;
   baselinePath?: string;
   outPath: string;
   platform?: DesktopPlatform;
+  arch?: string;
+  appImagePath?: string;
+  hasDpkg?: boolean;
   currentElectronVersion?: string;
   installedAsarPath?: string;
   installedAppPath?: string;
@@ -894,6 +1072,88 @@ export async function stageDesktopUpdatePackage(options: {
         // Fall through cleanly to ZIP delta/full
       }
     }
+  }
+
+  // 2.5) Linux AppImage (RBDELTA1 delta or full) and .deb package staging
+  if (options.platform === 'linux') {
+    const arch = options.arch ?? process.arch;
+    const appImagePath =
+      options.appImagePath ?? (process.platform === 'linux' ? process.env.APPIMAGE : undefined);
+    const hasDpkg =
+      options.hasDpkg ?? (process.platform === 'linux' ? await detectLinuxHasDpkg() : false);
+    const artifact = resolveLinuxUpdateArtifact(options.manifest, { arch, appImagePath, hasDpkg });
+    if (!artifact) {
+      throw new Error(`Linux update manifest has no compatible package URL for arch: ${arch}`);
+    }
+    const expectedSha = artifact.sha256?.toLowerCase();
+    if (artifact.mode === 'deb' && !expectedSha) {
+      throw new Error('Linux .deb update manifest is missing required debSha256');
+    }
+
+    if (
+      artifact.mode === 'appimage' &&
+      appImagePath &&
+      expectedSha &&
+      Array.isArray(options.manifest.deltas) &&
+      options.manifest.deltas.length > 0
+    ) {
+      try {
+        const baseBuf = await fs.readFile(appImagePath);
+        const baseSha = crypto.createHash('sha256').update(baseBuf).digest('hex');
+        const match = options.manifest.deltas.find(
+          (d) => (d.fromSha256 ?? d.baseSha256 ?? '').toLowerCase() === baseSha && Boolean(d.url),
+        );
+        if (match) {
+          const deltaBuf = await downloadToBufferWithProgress(
+            match.url,
+            f,
+            match.size || 0,
+            (dl, tot, pct) => emit('downloading', dl, tot, pct, true, 'appimage-delta'),
+          );
+          emit('verifying', deltaBuf.length, match.size || deltaBuf.length, 100, true, 'appimage-delta');
+          const deltaSha = crypto.createHash('sha256').update(deltaBuf).digest('hex');
+          if (!match.sha256 || deltaSha === match.sha256.toLowerCase()) {
+            const recon = applyRbDeltaBuffer(baseBuf, deltaBuf);
+            const reconSha = crypto.createHash('sha256').update(recon).digest('hex');
+            if (reconSha === expectedSha) {
+              await fs.mkdir(path.dirname(options.outPath), { recursive: true });
+              await fs.writeFile(options.outPath, recon, { mode: 0o755 });
+              return {
+                usedDelta: true,
+                updateKind: 'appimage-delta',
+                downloadBytes: deltaBuf.length,
+                sha256: reconSha,
+                outPath: options.outPath,
+              };
+            }
+          }
+        }
+      } catch {
+        // Fall through cleanly to full AppImage download
+      }
+    }
+
+    const updateKind: DesktopUpdateKind = artifact.mode === 'deb' ? 'deb-full' : 'appimage-full';
+    const pkgBuf = await downloadToBufferWithProgress(
+      artifact.url,
+      f,
+      artifact.size || 0,
+      (dl, tot, pct) => emit('downloading', dl, tot, pct, false, updateKind),
+    );
+    emit('verifying', pkgBuf.length, artifact.size || pkgBuf.length, 100, false, updateKind);
+    const pkgSha = crypto.createHash('sha256').update(pkgBuf).digest('hex');
+    if (expectedSha && pkgSha !== expectedSha) {
+      throw new Error(`Downloaded Linux ${artifact.mode} SHA-256 mismatch`);
+    }
+    await fs.mkdir(path.dirname(options.outPath), { recursive: true });
+    await fs.writeFile(options.outPath, pkgBuf, artifact.mode === 'appimage' ? { mode: 0o755 } : undefined);
+    return {
+      usedDelta: false,
+      updateKind,
+      downloadBytes: pkgBuf.length,
+      sha256: pkgSha,
+      outPath: options.outPath,
+    };
   }
 
   // 3) RBDELTA1 ZIP delta
@@ -1366,6 +1626,93 @@ export function buildMacAppUpdateScript(params: {
   ].join('\n');
 }
 
+export function buildLinuxAppImageUpdateScript(params: {
+  parentPid: number;
+  stagedAppImagePath: string;
+  targetAppImagePath: string;
+  launchArgs?: readonly string[];
+}): string {
+  const newPath = `${params.targetAppImagePath}.new`;
+  const prevPath = `${params.targetAppImagePath}.prev`;
+  const relaunchArgs = (params.launchArgs ?? []).map(shQuote).join(' ');
+  const relaunchLine = relaunchArgs
+    ? `nohup "$TARGET" ${relaunchArgs} >/dev/null 2>&1 &`
+    : 'nohup "$TARGET" >/dev/null 2>&1 &';
+  return [
+    '#!/bin/sh',
+    'set -u',
+    `PARENT_PID=${shQuote(String(params.parentPid))}`,
+    `STAGED=${shQuote(params.stagedAppImagePath)}`,
+    `TARGET=${shQuote(params.targetAppImagePath)}`,
+    `NEW_PATH=${shQuote(newPath)}`,
+    `PREV=${shQuote(prevPath)}`,
+    'i=0',
+    'while [ "$i" -lt 15 ] && kill -0 "$PARENT_PID" 2>/dev/null; do',
+    '  sleep 1',
+    '  i=$((i + 1))',
+    'done',
+    'rm -f "$NEW_PATH" "$PREV"',
+    'if [ -f "$STAGED" ]; then',
+    '  if cp -f "$STAGED" "$NEW_PATH" && chmod 755 "$NEW_PATH"; then',
+    '    if [ -f "$TARGET" ]; then',
+    '      if mv -f "$TARGET" "$PREV"; then',
+    '        if mv -f "$NEW_PATH" "$TARGET"; then',
+    '          rm -f "$PREV" "$STAGED"',
+    '        else',
+    '          [ -f "$PREV" ] && mv -f "$PREV" "$TARGET"',
+    '        fi',
+    '      fi',
+    '    elif mv -f "$NEW_PATH" "$TARGET"; then',
+    '      rm -f "$STAGED"',
+    '    fi',
+    '  fi',
+    'fi',
+    'rm -f "$NEW_PATH"',
+    relaunchLine,
+    'rm -f "$0"',
+    '',
+  ].join('\n');
+}
+
+export function buildLinuxDebUpdateScript(params: {
+  parentPid: number;
+  stagedDebPath: string;
+  execPath: string;
+  elevate: LinuxDebElevation;
+  launchArgs?: readonly string[];
+}): string {
+  const dpkgCmd =
+    params.elevate === 'direct'
+      ? 'dpkg -i "$STAGED"'
+      : params.elevate === 'sudo'
+        ? 'sudo -n dpkg -i "$STAGED"'
+        : 'pkexec dpkg -i "$STAGED"';
+  const relaunchArgs = (params.launchArgs ?? []).map(shQuote).join(' ');
+  const relaunchLine = relaunchArgs
+    ? `nohup "$EXEC_PATH" ${relaunchArgs} >/dev/null 2>&1 &`
+    : 'nohup "$EXEC_PATH" >/dev/null 2>&1 &';
+  return [
+    '#!/bin/sh',
+    'set -u',
+    `PARENT_PID=${shQuote(String(params.parentPid))}`,
+    `STAGED=${shQuote(params.stagedDebPath)}`,
+    `EXEC_PATH=${shQuote(params.execPath)}`,
+    'i=0',
+    'while [ "$i" -lt 15 ] && kill -0 "$PARENT_PID" 2>/dev/null; do',
+    '  sleep 1',
+    '  i=$((i + 1))',
+    'done',
+    'if [ -f "$STAGED" ]; then',
+    `  if ${dpkgCmd} >/dev/null 2>&1; then`,
+    '    rm -f "$STAGED"',
+    '  fi',
+    'fi',
+    relaunchLine,
+    'rm -f "$0"',
+    '',
+  ].join('\n');
+}
+
 export async function applyStagedDesktopUpdate(params: {
   platform: DesktopPlatform;
   execPath: string;
@@ -1374,9 +1721,12 @@ export async function applyStagedDesktopUpdate(params: {
   version: string;
   parentPid: number;
   stagingDir: string;
+  appImagePath?: string;
+  launchArgs?: readonly string[];
+  linuxDebElevation?: LinuxDebElevation;
 }): Promise<void> {
   const ts = Date.now();
-  await fs.mkdir(params.stagingDir, { recursive: true });
+  await fs.mkdir(params.stagingDir, { recursive: true, mode: 0o700 });
   const baselineZipPath = path.join(params.stagingDir, 'installed-baseline.zip');
 
   if (params.platform === 'win32') {
@@ -1444,6 +1794,70 @@ export async function applyStagedDesktopUpdate(params: {
     });
     child.unref();
     return;
+  }
+
+  if (params.platform === 'linux') {
+    if (params.updateKind === 'appimage-delta' || params.updateKind === 'appimage-full') {
+      const targetAppImagePath = (params.appImagePath ?? process.env.APPIMAGE ?? '').trim();
+      if (!targetAppImagePath) {
+        throw new Error(
+          `Cannot locate running AppImage path (APPIMAGE env missing). Replace manually using: ${params.stagedPath}`,
+        );
+      }
+      try {
+        await fs.access(path.dirname(targetAppImagePath), fsConstants.W_OK);
+      } catch {
+        throw new Error(
+          `No write permission for ${path.dirname(targetAppImagePath)}. Move the AppImage to a writable directory or replace it manually using: ${params.stagedPath}`,
+        );
+      }
+      const scriptPath = path.join(
+        params.stagingDir,
+        `rokbot-update-${ts}-${crypto.randomBytes(6).toString('hex')}.sh`,
+      );
+      const script = buildLinuxAppImageUpdateScript({
+        parentPid: params.parentPid,
+        stagedAppImagePath: params.stagedPath,
+        targetAppImagePath,
+        launchArgs: params.launchArgs,
+      });
+      await fs.writeFile(scriptPath, script, { encoding: 'utf8', mode: 0o700, flag: 'wx' });
+      const child = spawn('/bin/sh', [scriptPath], {
+        detached: true,
+        stdio: 'ignore',
+      });
+      child.unref();
+      return;
+    }
+
+    if (params.updateKind === 'deb-full') {
+      const elevate = params.linuxDebElevation ?? (await resolveLinuxDebElevation());
+      if (!elevate) {
+        throw new Error(
+          `Linux .deb auto-update requires root, passwordless sudo, or pkexec in a GUI session. Staged package saved at ${params.stagedPath}; run: sudo dpkg -i ${shQuote(params.stagedPath)}`,
+        );
+      }
+      const scriptPath = path.join(
+        params.stagingDir,
+        `rokbot-update-${ts}-${crypto.randomBytes(6).toString('hex')}.sh`,
+      );
+      const script = buildLinuxDebUpdateScript({
+        parentPid: params.parentPid,
+        stagedDebPath: params.stagedPath,
+        execPath: params.execPath,
+        elevate,
+        launchArgs: params.launchArgs,
+      });
+      await fs.writeFile(scriptPath, script, { encoding: 'utf8', mode: 0o700, flag: 'wx' });
+      const child = spawn('/bin/sh', [scriptPath], {
+        detached: true,
+        stdio: 'ignore',
+      });
+      child.unref();
+      return;
+    }
+
+    throw new Error(`Unsupported Linux update package kind: ${params.updateKind}`);
   }
 
   throw new Error(`In-app auto-update is not implemented for platform: ${params.platform}`);
@@ -1559,6 +1973,9 @@ async function fetchUpdateManifestResult(options: {
   manifestUrl?: string;
   disableFallback?: boolean;
   fetchImpl?: typeof fetch;
+  arch?: string;
+  appImagePath?: string;
+  hasDpkg?: boolean;
 }): Promise<{ info: DesktopUpdateInfo; manifest: UpdateManifest | null }> {
   const slug = updatePlatformSlug(options.platform);
   const track: DesktopUpdateTrack = normalizeUpdateTrack(options.track, 'update');
@@ -1643,20 +2060,40 @@ async function fetchUpdateManifestResult(options: {
     };
   }
 
+  let linuxArtifact: LinuxUpdateArtifact | null = null;
+  if (options.platform === 'linux') {
+    const linuxArch = options.arch ?? process.arch;
+    const linuxAppImagePath =
+      options.appImagePath ?? (process.platform === 'linux' ? process.env.APPIMAGE : undefined);
+    const linuxHasDpkg =
+      options.hasDpkg ?? (process.platform === 'linux' ? await detectLinuxHasDpkg() : false);
+    linuxArtifact = resolveLinuxUpdateArtifact(manifest, {
+      arch: linuxArch,
+      appImagePath: linuxAppImagePath,
+      hasDpkg: linuxHasDpkg,
+    });
+  }
+
   const archMismatch =
-    options.platform === process.platform &&
-    (options.platform === 'darwin' || options.platform === 'win32') &&
-    typeof (manifest as { arch?: unknown }).arch === 'string' &&
-    Boolean((manifest as { arch: string }).arch.trim()) &&
-    (manifest as { arch: string }).arch.trim().toLowerCase() !== process.arch;
+    options.platform === 'linux'
+      ? !linuxArtifact
+      : options.platform === process.platform &&
+        (options.platform === 'darwin' || options.platform === 'win32') &&
+        typeof (manifest as { arch?: unknown }).arch === 'string' &&
+        Boolean((manifest as { arch: string }).arch.trim()) &&
+        (manifest as { arch: string }).arch.trim().toLowerCase() !== process.arch;
   const newer = !archMismatch && compareSemver(resolvedVersion, options.currentVersion) > 0;
+  const resolvedDownloadUrl =
+    options.platform === 'linux'
+      ? linuxArtifact?.url
+      : manifest.downloadUrl ?? manifest.url;
   return {
     info: {
       available: newer,
       currentVersion: options.currentVersion,
       latestVersion: resolvedVersion,
       notes: manifest.notes ?? manifest.releaseNotes,
-      downloadUrl: manifest.downloadUrl ?? manifest.url,
+      downloadUrl: resolvedDownloadUrl,
       track,
       status: newer ? 'available' : 'idle',
     },
@@ -1672,6 +2109,9 @@ export async function checkUpdateManifest(options: {
   manifestUrl?: string;
   disableFallback?: boolean;
   fetchImpl?: typeof fetch;
+  arch?: string;
+  appImagePath?: string;
+  hasDpkg?: boolean;
 }): Promise<DesktopUpdateInfo> {
   const { info } = await fetchUpdateManifestResult(options);
   return info;
@@ -1693,6 +2133,9 @@ export class UpdaterController {
   private readonly execPath?: string;
   private readonly installedAsarPath?: string;
   private readonly installedAppPath?: string;
+  private readonly appImagePath?: string;
+  private readonly arch?: string;
+  private readonly hasDpkg?: boolean;
   private readonly currentElectronVersion?: string;
   private readonly verifyBundleSignature?: boolean;
   private readonly applyUpdate?: (params: {
@@ -1727,6 +2170,9 @@ export class UpdaterController {
     execPath?: string;
     installedAsarPath?: string;
     installedAppPath?: string;
+    appImagePath?: string;
+    arch?: string;
+    hasDpkg?: boolean;
     currentElectronVersion?: string;
     verifyBundleSignature?: boolean;
     applyUpdate?: (params: {
@@ -1750,6 +2196,9 @@ export class UpdaterController {
     this.execPath = options.execPath;
     this.installedAsarPath = options.installedAsarPath;
     this.installedAppPath = options.installedAppPath;
+    this.appImagePath = options.appImagePath;
+    this.arch = options.arch;
+    this.hasDpkg = options.hasDpkg;
     this.currentElectronVersion = options.currentElectronVersion;
     this.verifyBundleSignature = options.verifyBundleSignature;
     this.applyUpdate = options.applyUpdate;
@@ -1826,6 +2275,9 @@ export class UpdaterController {
           track: prefs.track,
           manifestUrl: this.manifestUrl,
           fetchImpl: this.fetchImpl,
+          arch: this.arch,
+          appImagePath: this.appImagePath,
+          hasDpkg: this.hasDpkg,
         });
         this.lastManifest = manifest;
         this.status = info.available ? 'available' : 'idle';
@@ -1888,7 +2340,30 @@ export class UpdaterController {
         try {
           const isWinAsarCandidate =
             this.platform === 'win32' && Boolean(this.lastManifest.asar?.sha256);
-          const ext = isWinAsarCandidate ? 'bin' : 'zip';
+          const linuxAppImage =
+            this.platform === 'linux'
+              ? this.appImagePath ?? (process.platform === 'linux' ? process.env.APPIMAGE : undefined)
+              : undefined;
+          const linuxHasDpkg =
+            this.platform === 'linux'
+              ? this.hasDpkg ?? (process.platform === 'linux' ? await detectLinuxHasDpkg() : false)
+              : false;
+          const linuxArtifact =
+            this.platform === 'linux'
+              ? resolveLinuxUpdateArtifact(this.lastManifest, {
+                  arch: this.arch ?? process.arch,
+                  appImagePath: linuxAppImage,
+                  hasDpkg: linuxHasDpkg,
+                })
+              : null;
+          const ext =
+            this.platform === 'linux'
+              ? linuxArtifact?.mode === 'deb'
+                ? 'deb'
+                : 'AppImage'
+              : isWinAsarCandidate
+                ? 'bin'
+                : 'zip';
           const targetVer = info.latestVersion ?? 'next';
           const outPath = path.join(this.stagingDir, `staged-${targetVer}.${ext}`);
           const baselinePath = path.join(this.stagingDir, 'installed-baseline.zip');
@@ -1909,6 +2384,9 @@ export class UpdaterController {
             baselinePath,
             outPath,
             platform: this.platform,
+            arch: this.arch,
+            appImagePath: linuxAppImage,
+            hasDpkg: linuxHasDpkg,
             currentElectronVersion: this.currentElectronVersion,
             installedAsarPath: this.installedAsarPath,
             installedAppPath,
