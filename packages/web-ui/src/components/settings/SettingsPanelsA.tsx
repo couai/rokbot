@@ -153,6 +153,7 @@ const SCENARIOS: Array<{ key: ScenarioKey; zh: string; en: string }> = [
   { key: 'subagent', zh: '子 Agent 执行', en: 'Subagent execution' },
   { key: 'automation', zh: '定时任务', en: 'Automations' },
   { key: 'proactive', zh: '主动互动', en: 'Proactive check-ins' },
+  { key: 'voiceCall', zh: '语音通话', en: 'Voice call' },
 ];
 
 const TIMEZONES = [

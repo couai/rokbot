@@ -50,7 +50,8 @@ export const ADMIN_UI_CORE_JS = `
     { key: 'memory', zh: '记忆提取', en: 'Memory extraction' },
     { key: 'autoReview', zh: '自动审核', en: 'Auto review' },
     { key: 'subagent', zh: '子 Agent 执行', en: 'Subagent execution' },
-    { key: 'automation', zh: '定时任务', en: 'Automations' }
+    { key: 'automation', zh: '定时任务', en: 'Automations' },
+    { key: 'voiceCall', zh: '语音通话', en: 'Voice call' }
   ];
 
   var BOT_STYLES = [

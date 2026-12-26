@@ -3889,6 +3889,7 @@ private struct ModelsSettingsView: View {
         ("autoReview", "自动审核", "Auto Review"),
         ("subagent", "子代理", "Subagent"),
         ("automation", "自动化任务", "Automation"),
+        ("voiceCall", "语音通话", "Voice Call"),
     ]
 
     var body: some View {

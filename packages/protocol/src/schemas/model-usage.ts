@@ -11,6 +11,7 @@ export const ScenarioKeySchema = z.enum([
   'subagent',
   'automation',
   'proactive',
+  'voiceCall',
 ]);
 export type ScenarioKey = z.infer<typeof ScenarioKeySchema>;
 

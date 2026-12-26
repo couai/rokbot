@@ -2507,7 +2507,8 @@ private val MODEL_SCENARIO_LIST = listOf(
     ScenarioMeta("autoReview", "自动审核", "Auto review"),
     ScenarioMeta("subagent", "子 Agent 执行", "Subagent execution"),
     ScenarioMeta("automation", "定时任务", "Automations"),
-    ScenarioMeta("proactive", "主动互动", "Proactive check-ins")
+    ScenarioMeta("proactive", "主动互动", "Proactive check-ins"),
+    ScenarioMeta("voiceCall", "语音通话", "Voice call")
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
