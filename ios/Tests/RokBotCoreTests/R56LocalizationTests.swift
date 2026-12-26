@@ -55,6 +55,8 @@ struct R56LocalizationTests {
     @Test("AppSessionViewModel setLanguage survives bootstrap without reverting to system")
     @MainActor
     func setLanguageSurvivesBootstrap() async throws {
+        let prevLang = L10n.language
+        defer { L10n.language = prevLang }
         let store = try PersistenceStore(databaseURL: nil)
         let session = AppSessionViewModel(store: store)
         session.setLanguage(.ja)

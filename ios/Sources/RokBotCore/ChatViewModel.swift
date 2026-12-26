@@ -1800,7 +1800,7 @@ public final class ChatViewModel {
     }
 
     private func currentSuggestionCacheKey() -> String {
-        "\(hostId)|\(agentId)|\(currentSuggestionStateKey())|\(L10n.effectiveLocaleCode)"
+        "\(hostId)|\(agentId)|\(currentSuggestionStateKey())|\(session.effectiveLocaleCode)"
     }
 
     public func dismissSuggestions() {
@@ -1854,7 +1854,7 @@ public final class ChatViewModel {
             }
         }
         let lastId = entries.last?.id
-        let locale = L10n.effectiveLocaleCode
+        let locale = session.effectiveLocaleCode
         let quotes: [(String, String)] = quote.map { [($0.entryId, $0.excerpt)] } ?? []
         // Always send prefetch=false so legacy Hosts return HTTP 200 with full payload into client cache.
         guard let json = try? await http.fetchSuggestions(
